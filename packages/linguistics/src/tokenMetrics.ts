@@ -32,6 +32,14 @@ export function estimateTokenCount(text: string): number {
   return total;
 }
 
+export function stripLoreBoilerplateLines(loreScriptText: string): string {
+  return (loreScriptText || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//') && !line.startsWith('(|keyterms:'))
+    .join('\n');
+}
+
 /**
  * Compares verbose raw input against high-density `@LORE_CONTEXT 1` and LoreScript representations.
  */
@@ -40,12 +48,13 @@ export function computeCompressionMetrics(
   loreContextText: string,
   loreScriptText: string,
 ): TokenCompressionMetrics {
+  const cleanLoreScript = stripLoreBoilerplateLines(loreScriptText);
   const rawTokens = Math.max(1, estimateTokenCount(rawText));
   const rawBytes = Math.max(1, Buffer.byteLength(rawText, 'utf8'));
   const loreContextTokens = estimateTokenCount(loreContextText);
   const loreContextBytes = Buffer.byteLength(loreContextText, 'utf8');
-  const loreScriptTokens = estimateTokenCount(loreScriptText);
-  const loreScriptBytes = Buffer.byteLength(loreScriptText, 'utf8');
+  const loreScriptTokens = estimateTokenCount(cleanLoreScript);
+  const loreScriptBytes = Buffer.byteLength(cleanLoreScript, 'utf8');
 
   const compactTokens = loreScriptTokens > 0 && loreScriptTokens < loreContextTokens
     ? loreScriptTokens

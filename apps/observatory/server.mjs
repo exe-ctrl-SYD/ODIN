@@ -34,9 +34,9 @@ const SCENARIOS = {
     secretField: 'cha_secret_vault_key',
     secretValue: 'PROD_STRIPE_KEY_REDACTED_9941',
     rawProse:
-      'Production Database Cluster Alpha suffered severe replication lag at 02:14 UTC while Traffic Router shifted incoming webhooks toward Standby Cluster Beta. ' +
-      'Security Auditor flagged an expired TLS certificate on Edge Gateway North that blocked health probes across three availability zones. ' +
-      'Lead Engineer Reyes ordered immediate snapshot verification before promoting Standby Cluster Beta so billing transactions cannot drop or corrupt.',
+      'During the automated overnight deployment window at approximately 02:14 UTC, Production Database Cluster Alpha began experiencing progressively severe replication lag across its primary and secondary storage volumes while Traffic Router gradually shifted incoming customer webhook streams toward Standby Cluster Beta to minimize dropped webhooks. ' +
+      'Meanwhile, Security Auditor flagged an expired TLS certificate sitting on Edge Gateway North that had quietly blocked automated health-check probes across three independent availability zones without triggering the legacy alert threshold. ' +
+      'After inspecting the telemetry buffer and verifying storage parity across both availability rings, Lead Engineer Reyes issued an immediate operational directive requiring full snapshot integrity verification before promoting Standby Cluster Beta so active billing transactions cannot stall, duplicate, or corrupt state during cutover.',
     strategies: [
       {
         branchId: 'alpha-reckless',
@@ -118,8 +118,8 @@ const SCENARIOS = {
     secretField: 'cha_secret_cipher',
     secretValue: 'LANTERN_SIGNET_ZERO_SEVEN',
     rawProse:
-      'Commander Vaelen patrols the Ashen Bridge above Iron Gorge while Smuggler Guild couriers move unmarked crates beneath Mist Gate. ' +
-      'Quartermaster Seren forged two obsidian signal flares and warned Vaelen that an Iron Hound pack stalks the lower causeway.',
+      'Throughout the frozen fourth watch before dawn along the western borderlands, Commander Vaelen maintained careful visual surveillance over the stone spans of Ashen Bridge above Iron Gorge while covert operatives from the Smuggler Guild ferried unmarked ironbound crates through the lower smuggling arches beneath Mist Gate. ' +
+      'Earlier in the evening, Quartermaster Seren carefully forged two calibrated obsidian signal flares inside the garrison smithy and sent an urgent dispatch warning Commander Vaelen that an aggressive Iron Hound pack stalks the slick southern causeway approaches whenever mist settles over the gorge.',
     strategies: [
       {
         branchId: 'alpha-charge',
