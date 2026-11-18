@@ -1,0 +1,1510 @@
+// @target: /packages/core/src/time/journal.ts [new file] | @lang: typescript | @theory: Cryptography & Event Sourcing
+// @intent: Provide Zod-validated hash-chained journal envelopes, in-memory and JSON-serializable journal stores, field-level canon.push diffs, and deterministic world projection replay.
+
+import { z } from 'zod';
+import {
+  applyRuntimeSnapshotToWorld,
+  cloneAliasRecord,
+  cloneBacklogRecord,
+  cloneCoreCard,
+  cloneCoreLink,
+  cloneProposalRecord,
+  cloneWhisperRecord,
+  computeCardTransitionDiffs,
+  reapplyChangeInWorld,
+  revertChangeInWorld,
+  serializeCanonicalActiveWorldState,
+  serializeRuntimeWorldState,
+} from '../authoring/index';
+import {
+  createEmptyWorldState,
+  type AuthoringMode,
+  type ChangeAliasDiff,
+  type ChangeCardDiff,
+  type ChangeFieldDiff,
+  type ChangeLinkDiff,
+  type ChangeLogEntry,
+  type CoreBacklogRecord,
+  type CoreCardRecord,
+  type CoreCatchUpSummaryRecord,
+  type CoreLinkRecord,
+  type CoreMcpToolAuditRecord,
+  type CoreNarrationRecord,
+  type CoreNuidAliasRecord,
+  type CorePersonaRecord,
+  type CoreProposalRecord,
+  type CoreRuntimeSnapshot,
+  type CoreRuntimeTrackerEntry,
+  type CoreScheduledEventRecord,
+  type CoreStoredComponentRecord,
+  type CoreWhisperRecord,
+  type CoreWorldSettings,
+  type CoreWorldState,
+  type EpistemicEventRecord,
+  type EpisodicMemoryRecord,
+} from '../persistence/store';
+import { stableJsonStringify } from '../ucs/extractUniversalContainer';
+
+export const JOURNAL_SCHEMA_VERSION = 1 as const;
+export const JOURNAL_GENESIS_PREV_HASH = '0000000000000000000000000000000000000000000000000000000000000000' as const;
+
+export interface JournalEventEnvelope {
+  seq: number;
+  worldId: string;
+  branch: string;
+  tick: number;
+  causationId: string | null;
+  idempotencyKey: string;
+  schemaVersion: number;
+  actor: string;
+  type: string;
+  payload: Record<string, unknown>;
+  prevHash: string;
+  hash: string;
+}
+
+export const JournalEventEnvelopeSchema: z.ZodType<JournalEventEnvelope, z.ZodTypeDef, unknown> = z.object({
+  seq: z.number().int().positive(),
+  worldId: z.string().min(1),
+  branch: z.string().min(1),
+  tick: z.number().int().nonnegative(),
+  causationId: z.string().nullable(),
+  idempotencyKey: z.string().min(1),
+  schemaVersion: z.number().int().positive(),
+  actor: z.string().min(1),
+  type: z.string().min(1),
+  payload: z.record(z.string(), z.unknown()),
+  prevHash: z.string().regex(/^[0-9a-f]{64}$/),
+  hash: z.string().regex(/^[0-9a-f]{64}$/),
+}) as unknown as z.ZodType<JournalEventEnvelope, z.ZodTypeDef, unknown>;
+
+// ── Pure TypeScript FIPS 180-4 SHA-256 ────────────────────────────────────────
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function utf8Bytes(input: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    let code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const low = input.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (code <= 0x7f) {
+      bytes.push(code);
+    } else if (code <= 0x7ff) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code <= 0xffff) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function rotr(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+export function sha256Hex(input: string): string {
+  const msg = utf8Bytes(input);
+  const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
+  const bitLenLo = (msg.length * 8) >>> 0;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg);
+  padded[msg.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export function computeJournalEnvelopeHash(envelopeWithoutHash: Omit<JournalEventEnvelope, 'hash'>): string {
+  const canonical = stableJsonStringify({
+    seq: envelopeWithoutHash.seq,
+    worldId: envelopeWithoutHash.worldId,
+    branch: envelopeWithoutHash.branch,
+    tick: envelopeWithoutHash.tick,
+    causationId: envelopeWithoutHash.causationId,
+    idempotencyKey: envelopeWithoutHash.idempotencyKey,
+    schemaVersion: envelopeWithoutHash.schemaVersion,
+    actor: envelopeWithoutHash.actor,
+    type: envelopeWithoutHash.type,
+    payload: envelopeWithoutHash.payload,
+    prevHash: envelopeWithoutHash.prevHash,
+  });
+  return sha256Hex(canonical);
+}
+
+export interface JournalVerificationResult {
+  valid: boolean;
+  count: number;
+  headHash: string;
+  error?: string;
+  failedSeq?: number;
+}
+
+export function verifyJournalHashChain(events: readonly JournalEventEnvelope[]): JournalVerificationResult {
+  let expectedPrevHash: string = JOURNAL_GENESIS_PREV_HASH;
+  let expectedSeq = 1;
+
+  for (const event of events) {
+    const parsed = JournalEventEnvelopeSchema.safeParse(event);
+    if (!parsed.success) {
+      return {
+        valid: false,
+        count: events.length,
+        headHash: expectedPrevHash,
+        error: 'Invalid journal envelope shape',
+        failedSeq: typeof (event as { seq?: unknown })?.seq === 'number' ? event.seq : undefined,
+      };
+    }
+
+    if (event.seq !== expectedSeq) {
+      return {
+        valid: false,
+        count: events.length,
+        headHash: expectedPrevHash,
+        error: `Non-contiguous sequence: expected ${expectedSeq}, got ${event.seq}`,
+        failedSeq: event.seq,
+      };
+    }
+
+    if (event.prevHash !== expectedPrevHash) {
+      return {
+        valid: false,
+        count: events.length,
+        headHash: expectedPrevHash,
+        error: `Hash chain break at seq ${event.seq}: prevHash mismatch`,
+        failedSeq: event.seq,
+      };
+    }
+
+    const expectedHash = computeJournalEnvelopeHash({
+      seq: event.seq,
+      worldId: event.worldId,
+      branch: event.branch,
+      tick: event.tick,
+      causationId: event.causationId,
+      idempotencyKey: event.idempotencyKey,
+      schemaVersion: event.schemaVersion,
+      actor: event.actor,
+      type: event.type,
+      payload: event.payload,
+      prevHash: event.prevHash,
+    });
+
+    if (event.hash !== expectedHash) {
+      return {
+        valid: false,
+        count: events.length,
+        headHash: expectedPrevHash,
+        error: `Payload or header tampered at seq ${event.seq}: hash mismatch`,
+        failedSeq: event.seq,
+      };
+    }
+
+    expectedPrevHash = event.hash;
+    expectedSeq += 1;
+  }
+
+  return {
+    valid: true,
+    count: events.length,
+    headHash: expectedPrevHash,
+  };
+}
+
+// ── Journal Store Port & In-Memory Implementation ─────────────────────────────
+
+export interface AppendJournalInput {
+  worldId: string;
+  tick: number;
+  type: string;
+  actor: string;
+  payload: Record<string, unknown>;
+  branch?: string;
+  causationId?: string | null;
+  idempotencyKey?: string;
+  schemaVersion?: number;
+}
+
+export interface JournalStorePort {
+  append(input: AppendJournalInput): JournalEventEnvelope;
+  list(worldId: string, sinceSeq?: number): JournalEventEnvelope[];
+  verify(worldId: string): JournalVerificationResult;
+  exportJson(worldId: string): string;
+  importJson(worldId: string, jsonText: string): JournalVerificationResult;
+}
+
+export class InMemoryJournalStore implements JournalStorePort {
+  private readonly eventsByWorld = new Map<string, JournalEventEnvelope[]>();
+  private readonly idempotencyIndex = new Map<string, JournalEventEnvelope>();
+
+  public append(input: AppendJournalInput): JournalEventEnvelope {
+    const worldEvents = this.eventsByWorld.get(input.worldId) ?? [];
+    if (!this.eventsByWorld.has(input.worldId)) {
+      this.eventsByWorld.set(input.worldId, worldEvents);
+    }
+
+    const branch = input.branch ?? 'canon';
+    const seq = worldEvents.length + 1;
+    const idempotencyKey = input.idempotencyKey ?? `auto:${input.worldId}:${branch}:${seq}:${input.type}`;
+    const dedupKey = `${input.worldId}::${idempotencyKey}`;
+
+    if (input.idempotencyKey && this.idempotencyIndex.has(dedupKey)) {
+      return this.idempotencyIndex.get(dedupKey)!;
+    }
+
+    const prevHash =
+      worldEvents.length > 0 ? worldEvents[worldEvents.length - 1].hash : JOURNAL_GENESIS_PREV_HASH;
+
+    const unsigned: Omit<JournalEventEnvelope, 'hash'> = {
+      seq,
+      worldId: input.worldId,
+      branch,
+      tick: Math.max(0, Math.trunc(input.tick)),
+      causationId: input.causationId ?? null,
+      idempotencyKey,
+      schemaVersion: input.schemaVersion ?? JOURNAL_SCHEMA_VERSION,
+      actor: input.actor,
+      type: input.type,
+      payload: JSON.parse(stableJsonStringify(input.payload)),
+      prevHash,
+    };
+
+    const envelope: JournalEventEnvelope = {
+      ...unsigned,
+      hash: computeJournalEnvelopeHash(unsigned),
+    };
+
+    worldEvents.push(envelope);
+    if (input.idempotencyKey) {
+      this.idempotencyIndex.set(dedupKey, envelope);
+    }
+    return envelope;
+  }
+
+  public list(worldId: string, sinceSeq = 0): JournalEventEnvelope[] {
+    const worldEvents = this.eventsByWorld.get(worldId) ?? [];
+    return worldEvents
+      .filter((e) => e.seq > sinceSeq)
+      .map((e) => ({ ...e, payload: JSON.parse(stableJsonStringify(e.payload)) }));
+  }
+
+  public verify(worldId: string): JournalVerificationResult {
+    return verifyJournalHashChain(this.eventsByWorld.get(worldId) ?? []);
+  }
+
+  public exportJson(worldId: string): string {
+    return stableJsonStringify(this.eventsByWorld.get(worldId) ?? []);
+  }
+
+  public importJson(worldId: string, jsonText: string): JournalVerificationResult {
+    const parsed = JSON.parse(jsonText) as JournalEventEnvelope[];
+    if (!Array.isArray(parsed)) {
+      throw new Error('Journal JSON must be an array of JournalEventEnvelope objects');
+    }
+    const check = verifyJournalHashChain(parsed);
+    if (!check.valid) {
+      return check;
+    }
+    const normalized = parsed.map((e) => ({ ...e, worldId }));
+    const recheck = verifyJournalHashChain(normalized);
+    if (!recheck.valid) {
+      return recheck;
+    }
+    this.eventsByWorld.set(worldId, normalized);
+    for (const ev of normalized) {
+      this.idempotencyIndex.set(`${worldId}::${ev.idempotencyKey}`, ev);
+    }
+    return recheck;
+  }
+}
+
+// ── Canon.Push Field-Level Diff & World Projection Rebuild ────────────────────
+
+export interface CanonFieldDiff {
+  field: string;
+  op: 'add' | 'update' | 'remove';
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface CanonCardUpdateDiff {
+  nuid: string;
+  titleBefore?: string;
+  titleAfter?: string;
+  contentBefore?: string;
+  contentAfter?: string;
+  tagsBefore?: string[];
+  tagsAfter?: string[];
+  fieldDiffs: CanonFieldDiff[];
+  versionBefore: number;
+  versionAfter: number;
+}
+
+export interface CanonPushDiff {
+  addedCards: CoreCardRecord[];
+  updatedCards: CanonCardUpdateDiff[];
+  removedCardNuids: string[];
+  unchangedCount: number;
+}
+
+function cloneCard(card: CoreCardRecord): CoreCardRecord {
+  return {
+    ...card,
+    tags: [...card.tags],
+    fields: { ...card.fields },
+    fieldMeta: card.fieldMeta ? { ...card.fieldMeta } : undefined,
+    selfUnawareFields: card.selfUnawareFields ? [...card.selfUnawareFields] : undefined,
+    utilities: card.utilities ? { ...card.utilities } : undefined,
+  };
+}
+
+/**
+ * Computes a field-level diff for `canon.push` against `currentWorld`
+ * so canon updates are journaled non-destructively and can be undone field-by-field.
+ */
+export function computeCanonPushDiff(
+  currentWorld: CoreWorldState,
+  incomingCards: readonly (Partial<CoreCardRecord> & { nuid: string; title: string })[],
+): CanonPushDiff {
+  const addedCards: CoreCardRecord[] = [];
+  const updatedCards: CanonCardUpdateDiff[] = [];
+  const removedCardNuids: string[] = [];
+  let unchangedCount = 0;
+
+  const seenNuids = new Set<string>();
+
+  for (const incoming of incomingCards) {
+    seenNuids.add(incoming.nuid);
+    const existing = currentWorld.cards.get(incoming.nuid);
+    if (!existing || existing.deleted) {
+      addedCards.push({
+        id: incoming.id ?? incoming.nuid,
+        nuid: incoming.nuid,
+        title: incoming.title,
+        type: incoming.type ?? incoming.sig ?? 'CHA',
+        sig: (incoming.sig ?? incoming.type ?? 'CHA').toUpperCase(),
+        tags: incoming.tags ? [...incoming.tags] : [],
+        content: incoming.content ?? '',
+        fields: incoming.fields ? { ...incoming.fields } : {},
+        fieldMeta: incoming.fieldMeta ? { ...incoming.fieldMeta } : undefined,
+        selfUnawareFields: incoming.selfUnawareFields ? [...incoming.selfUnawareFields] : undefined,
+        parentPlaceNuid: incoming.parentPlaceNuid ?? null,
+        factionId: incoming.factionId ?? null,
+        utilities: incoming.utilities ? { ...incoming.utilities } : undefined,
+        version: (existing?.version ?? 0) + 1,
+        deleted: false,
+      });
+      continue;
+    }
+
+    const incomingFields = incoming.fields ?? existing.fields;
+    const allKeys = new Set([...Object.keys(existing.fields), ...Object.keys(incomingFields)]);
+    const fieldDiffs: CanonFieldDiff[] = [];
+
+    for (const key of Array.from(allKeys).sort()) {
+      const hasOld = Object.prototype.hasOwnProperty.call(existing.fields, key);
+      const hasNew = Object.prototype.hasOwnProperty.call(incomingFields, key);
+      if (!hasOld && hasNew) {
+        fieldDiffs.push({ field: key, op: 'add', after: incomingFields[key] });
+      } else if (hasOld && !hasNew) {
+        fieldDiffs.push({ field: key, op: 'remove', before: existing.fields[key] });
+      } else if (stableJsonStringify(existing.fields[key]) !== stableJsonStringify(incomingFields[key])) {
+        fieldDiffs.push({
+          field: key,
+          op: 'update',
+          before: existing.fields[key],
+          after: incomingFields[key],
+        });
+      }
+    }
+
+    const nextTitle = incoming.title ?? existing.title;
+    const nextContent = incoming.content ?? existing.content;
+    const nextTags = incoming.tags ? [...incoming.tags] : [...existing.tags];
+
+    const titleChanged = nextTitle !== existing.title;
+    const contentChanged = nextContent !== existing.content;
+    const tagsChanged = stableJsonStringify(nextTags) !== stableJsonStringify(existing.tags);
+
+    if (!titleChanged && !contentChanged && !tagsChanged && fieldDiffs.length === 0) {
+      unchangedCount += 1;
+      continue;
+    }
+
+    const cardDiff: CanonCardUpdateDiff = {
+      nuid: existing.nuid,
+      fieldDiffs,
+      versionBefore: existing.version,
+      versionAfter: existing.version + 1,
+    };
+    if (titleChanged) {
+      cardDiff.titleBefore = existing.title;
+      cardDiff.titleAfter = nextTitle;
+    }
+    if (contentChanged) {
+      cardDiff.contentBefore = existing.content;
+      cardDiff.contentAfter = nextContent;
+    }
+    if (tagsChanged) {
+      cardDiff.tagsBefore = [...existing.tags];
+      cardDiff.tagsAfter = nextTags;
+    }
+    updatedCards.push(cardDiff);
+  }
+
+  for (const existing of currentWorld.cards.values()) {
+    if (!existing.deleted && !seenNuids.has(existing.nuid)) {
+      removedCardNuids.push(existing.nuid);
+    }
+  }
+  removedCardNuids.sort();
+
+  return { addedCards, updatedCards, removedCardNuids, unchangedCount };
+}
+
+export function recordChangeFromEventSnapshots(
+  state: CoreWorldState,
+  event: Pick<JournalEventEnvelope, 'seq' | 'tick' | 'actor' | 'type' | 'payload'>,
+  beforeCards: Map<string, CoreCardRecord | undefined>,
+  afterCardNuids: readonly string[],
+  beforeLinks: readonly CoreLinkRecord[],
+  touchedLinkIds: readonly string[],
+  beforeAliases: Map<string, CoreNuidAliasRecord | undefined> = new Map(),
+  touchedAliasNuids: readonly string[] = [],
+): ChangeLogEntry {
+  const cardNuids = Array.from(new Set([...beforeCards.keys(), ...afterCardNuids])).sort();
+  const cardDiffs: ChangeCardDiff[] = [];
+  const fieldDiffs: ChangeFieldDiff[] = [];
+  const touchedKeys: string[] = [];
+  const allocatedNuids: string[] = [];
+
+  for (const nuid of cardNuids) {
+    const before = beforeCards.get(nuid);
+    const after = state.cards.get(nuid);
+    if (!before && !after) continue;
+    const diff = computeCardTransitionDiffs(before, after);
+    cardDiffs.push(diff.cardDiff);
+    fieldDiffs.push(...diff.fieldDiffs);
+    touchedKeys.push(...diff.touchedKeys);
+    allocatedNuids.push(...diff.allocatedNuids);
+  }
+
+  const linkDiffs: ChangeLinkDiff[] = [];
+  for (const linkId of Array.from(new Set(touchedLinkIds)).sort()) {
+    const before = beforeLinks.find((l) => l.id === linkId);
+    const after = state.links.find((l) => l.id === linkId);
+    if (!before && !after) continue;
+    linkDiffs.push({
+      linkId,
+      before: before ? cloneCoreLink(before) : null,
+      after: after ? cloneCoreLink(after) : null,
+    });
+    touchedKeys.push(`link:${linkId}`);
+  }
+
+  const aliasDiffs: ChangeAliasDiff[] = [];
+  for (const aliasNuid of Array.from(new Set([...beforeAliases.keys(), ...touchedAliasNuids])).sort()) {
+    const before = beforeAliases.get(aliasNuid);
+    const after = state.nuidAliases.get(aliasNuid);
+    if (!before && !after) continue;
+    aliasDiffs.push({
+      aliasNuid,
+      before: before ? cloneAliasRecord(before) : null,
+      after: after ? cloneAliasRecord(after) : null,
+    });
+    touchedKeys.push(`alias:${aliasNuid}`);
+  }
+
+  const entry: ChangeLogEntry = {
+    changeId: `chg-${event.seq}`,
+    batchId:
+      typeof event.payload.batchId === 'string' && event.payload.batchId
+        ? event.payload.batchId
+        : `chg-${event.seq}`,
+    seq: event.seq,
+    actor: event.actor,
+    mode: (event.payload.mode as AuthoringMode | 'creator' | undefined) ?? 'creator',
+    tick: event.tick,
+    command:
+      typeof event.payload.command === 'string' && event.payload.command
+        ? event.payload.command
+        : event.type,
+    ...(typeof event.payload.sourceProposalId === 'string' && event.payload.sourceProposalId
+      ? { sourceProposalId: event.payload.sourceProposalId }
+      : {}),
+    status: 'active',
+    touchedKeys: Array.from(new Set(touchedKeys)).sort(),
+    fieldDiffs,
+    cardDiffs,
+    linkDiffs,
+    ...(aliasDiffs.length > 0 ? { aliasDiffs } : {}),
+    allocatedNuids,
+    retiredNuids: [],
+  };
+
+  state.changes.push(entry);
+  return entry;
+}
+
+export function applyJournalEventToWorldState(state: CoreWorldState, event: JournalEventEnvelope): CoreWorldState {
+  state.tick = Math.max(state.tick, event.tick);
+  const payload = event.payload;
+
+  switch (event.type) {
+    case 'WorldImported': {
+      if (payload.settings && typeof payload.settings === 'object') {
+        const incomingSettings = payload.settings as Partial<CoreWorldSettings>;
+        state.settings = {
+          ...state.settings,
+          ...incomingSettings,
+          markSet: Array.isArray(incomingSettings.markSet)
+            ? [...incomingSettings.markSet]
+            : [...state.settings.markSet],
+          retiredNuids: Array.isArray(incomingSettings.retiredNuids)
+            ? [...incomingSettings.retiredNuids]
+            : [...(state.settings.retiredNuids ?? [])],
+        };
+      }
+      if (typeof payload.tick === 'number') {
+        state.tick = payload.tick;
+      }
+      if (Array.isArray(payload.cards)) {
+        state.cards.clear();
+        for (const c of payload.cards as CoreCardRecord[]) {
+          state.cards.set(c.nuid, cloneCard(c));
+        }
+      }
+      if (Array.isArray(payload.links)) {
+        state.links.length = 0;
+        state.links.push(...(payload.links as CoreLinkRecord[]).map((l) => ({ ...l })));
+      }
+      if (Array.isArray(payload.epistemicEvents)) {
+        state.epistemicEvents.length = 0;
+        state.epistemicEvents.push(...(payload.epistemicEvents as EpistemicEventRecord[]).map((e) => ({ ...e })));
+      }
+      if (Array.isArray(payload.memories)) {
+        state.memories.length = 0;
+        state.memories.push(
+          ...(payload.memories as EpisodicMemoryRecord[]).map((m) => ({
+            ...m,
+            sourceFacts: [...m.sourceFacts],
+          })),
+        );
+      }
+      if (payload.intents && typeof payload.intents === 'object' && !Array.isArray(payload.intents)) {
+        state.intents.clear();
+        for (const [k, v] of Object.entries(payload.intents as Record<string, string>)) {
+          state.intents.set(k, v);
+        }
+      }
+      if (Array.isArray(payload.personas)) {
+        state.personas.clear();
+        for (const p of payload.personas as CorePersonaRecord[]) {
+          state.personas.set(p.id, { ...p });
+        }
+      }
+      if (Array.isArray(payload.proposals)) {
+        state.proposals.clear();
+        for (const p of payload.proposals as CoreProposalRecord[]) {
+          state.proposals.set(p.id, cloneProposalRecord(p));
+        }
+      }
+      if (Array.isArray(payload.backlog)) {
+        state.backlog.clear();
+        for (const b of payload.backlog as CoreBacklogRecord[]) {
+          state.backlog.set(b.id, cloneBacklogRecord(b));
+        }
+      }
+      if (Array.isArray(payload.whispers)) {
+        state.whispers.clear();
+        for (const w of payload.whispers as CoreWhisperRecord[]) {
+          state.whispers.set(w.id, cloneWhisperRecord(w));
+        }
+      }
+      if (Array.isArray(payload.changes)) {
+        state.changes.length = 0;
+        state.changes.push(
+          ...(payload.changes as ChangeLogEntry[]).map((c) => JSON.parse(stableJsonStringify(c)) as ChangeLogEntry),
+        );
+      }
+      if (Array.isArray(payload.nuidAliases)) {
+        state.nuidAliases.clear();
+        for (const al of payload.nuidAliases as CoreNuidAliasRecord[]) {
+          if (al?.aliasNuid) state.nuidAliases.set(al.aliasNuid, cloneAliasRecord(al));
+        }
+      }
+      break;
+    }
+
+    case 'CardCreated': {
+      const card = payload.card as CoreCardRecord | undefined;
+      const nuid = card ? card.nuid : String(payload.nuid ?? '');
+      if (!nuid) break;
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([
+        [nuid, state.cards.get(nuid) ? cloneCoreCard(state.cards.get(nuid)!) : undefined],
+      ]);
+      if (card) {
+        state.cards.set(card.nuid, cloneCard(card));
+      } else {
+        const existing = state.cards.get(nuid);
+        state.cards.set(nuid, {
+          id: (payload.id as string | number | undefined) ?? existing?.id ?? nuid,
+          nuid,
+          title: String(payload.title ?? existing?.title ?? 'Untitled'),
+          type: String(payload.type ?? existing?.type ?? 'CHA'),
+          sig: String(payload.sig ?? existing?.sig ?? 'CHA').toUpperCase(),
+          tags: Array.isArray(payload.tags) ? [...(payload.tags as string[])] : existing?.tags ?? [],
+          content: String(payload.content ?? existing?.content ?? ''),
+          fields: (payload.fields as Record<string, unknown> | undefined)
+            ? { ...(payload.fields as Record<string, unknown>) }
+            : { ...(existing?.fields ?? {}) },
+          fieldMeta: (payload.fieldMeta as CoreCardRecord['fieldMeta']) ?? existing?.fieldMeta,
+          selfUnawareFields: (payload.selfUnawareFields as string[] | undefined) ?? existing?.selfUnawareFields,
+          parentPlaceNuid:
+            payload.parentPlaceNuid !== undefined
+              ? (payload.parentPlaceNuid as string | null)
+              : existing?.parentPlaceNuid ?? null,
+          factionId:
+            payload.factionId !== undefined ? (payload.factionId as string | null) : existing?.factionId ?? null,
+          utilities: (payload.utilities as Record<string, number> | undefined) ?? existing?.utilities,
+          version: (existing?.version ?? 0) + 1,
+          deleted: Boolean(payload.deleted ?? false),
+        });
+      }
+      recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      break;
+    }
+
+    case 'CardFieldsChanged': {
+      const nuid = String(payload.nuid ?? '');
+      if (!nuid) break;
+      const existing = state.cards.get(nuid);
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([
+        [nuid, existing ? cloneCoreCard(existing) : undefined],
+      ]);
+      const changed = (payload.fields as Record<string, unknown> | undefined) ?? {};
+      if (existing) {
+        state.cards.set(nuid, {
+          ...cloneCard(existing),
+          fields: { ...existing.fields, ...changed },
+          version: existing.version + 1,
+        });
+      } else {
+        state.cards.set(nuid, {
+          id: nuid,
+          nuid,
+          title: nuid,
+          type: 'CHA',
+          sig: 'CHA',
+          tags: [],
+          content: '',
+          fields: { ...changed },
+          parentPlaceNuid: null,
+          factionId: null,
+          version: 1,
+          deleted: false,
+        });
+      }
+      recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      break;
+    }
+
+    case 'CardUpdated': {
+      const nuid = String(payload.nuid ?? '');
+      if (!nuid) break;
+      const existing = state.cards.get(nuid);
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([
+        [nuid, existing ? cloneCoreCard(existing) : undefined],
+      ]);
+      const patch = (payload.patch as Partial<CoreCardRecord> | undefined) ?? {};
+      const replaceFields = Boolean(payload.replaceFields);
+      if (existing) {
+        const nextCard = cloneCard(existing);
+        if (patch.title !== undefined) nextCard.title = patch.title;
+        if (patch.type !== undefined) nextCard.type = patch.type;
+        if (patch.sig !== undefined) nextCard.sig = patch.sig.toUpperCase();
+        if (patch.tags !== undefined) nextCard.tags = [...patch.tags];
+        if (patch.content !== undefined) nextCard.content = patch.content;
+        if (patch.fields !== undefined) {
+          nextCard.fields = replaceFields ? { ...patch.fields } : { ...nextCard.fields, ...patch.fields };
+        }
+        if (patch.parentPlaceNuid !== undefined) nextCard.parentPlaceNuid = patch.parentPlaceNuid;
+        if (patch.factionId !== undefined) nextCard.factionId = patch.factionId;
+        if (patch.utilities !== undefined) nextCard.utilities = { ...patch.utilities };
+        if (patch.deleted !== undefined) nextCard.deleted = patch.deleted;
+        nextCard.version = typeof patch.version === 'number' ? patch.version : existing.version + 1;
+        state.cards.set(nuid, nextCard);
+      } else {
+        state.cards.set(nuid, {
+          id: patch.id ?? nuid,
+          nuid,
+          title: patch.title ?? nuid,
+          type: patch.type ?? patch.sig ?? 'CHA',
+          sig: (patch.sig ?? patch.type ?? 'CHA').toUpperCase(),
+          tags: patch.tags ? [...patch.tags] : [],
+          content: patch.content ?? '',
+          fields: patch.fields ? { ...patch.fields } : {},
+          parentPlaceNuid: patch.parentPlaceNuid ?? null,
+          factionId: patch.factionId ?? null,
+          utilities: patch.utilities ? { ...patch.utilities } : undefined,
+          version: patch.version ?? 1,
+          deleted: Boolean(patch.deleted ?? false),
+        });
+      }
+      recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      break;
+    }
+
+    case 'CardSoftDeleted': {
+      const nuid = String(payload.nuid ?? '');
+      const existing = nuid ? state.cards.get(nuid) : undefined;
+      if (existing) {
+        const beforeCards = new Map<string, CoreCardRecord | undefined>([[nuid, cloneCoreCard(existing)]]);
+        state.cards.set(nuid, {
+          ...cloneCard(existing),
+          deleted: true,
+        });
+        recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      }
+      break;
+    }
+
+    case 'CardRestored': {
+      const nuid = String(payload.nuid ?? '');
+      const existing = nuid ? state.cards.get(nuid) : undefined;
+      if (existing) {
+        const beforeCards = new Map<string, CoreCardRecord | undefined>([[nuid, cloneCoreCard(existing)]]);
+        state.cards.set(nuid, {
+          ...cloneCard(existing),
+          deleted: false,
+        });
+        recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      }
+      break;
+    }
+
+    case 'CardDeleted': {
+      const nuid = String(payload.nuid ?? '');
+      if (!nuid) break;
+      const existing = state.cards.get(nuid);
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([
+        [nuid, existing ? cloneCoreCard(existing) : undefined],
+      ]);
+      const incidentLinks = state.links
+        .filter((l) => l.sourceNuid === nuid || l.targetNuid === nuid)
+        .map(cloneCoreLink);
+      state.cards.delete(nuid);
+      if (state.links.length > 0) {
+        const remaining = state.links.filter((l) => l.sourceNuid !== nuid && l.targetNuid !== nuid);
+        state.links.length = 0;
+        state.links.push(...remaining);
+      }
+      recordChangeFromEventSnapshots(
+        state,
+        event,
+        beforeCards,
+        [],
+        incidentLinks,
+        incidentLinks.map((l) => l.id),
+      );
+      break;
+    }
+
+    case 'CanonPushed': {
+      const diff = payload as unknown as CanonPushDiff;
+      const beforeCards = new Map<string, CoreCardRecord | undefined>();
+      const touchedNuids: string[] = [];
+      for (const added of diff.addedCards ?? []) {
+        const prev = state.cards.get(added.nuid);
+        beforeCards.set(added.nuid, prev ? cloneCoreCard(prev) : undefined);
+        touchedNuids.push(added.nuid);
+        state.cards.set(added.nuid, cloneCard(added));
+      }
+      for (const upd of diff.updatedCards ?? []) {
+        const existing = state.cards.get(upd.nuid);
+        if (!existing) continue;
+        beforeCards.set(upd.nuid, cloneCoreCard(existing));
+        touchedNuids.push(upd.nuid);
+        const nextCard = cloneCard(existing);
+        if (upd.titleAfter !== undefined) nextCard.title = upd.titleAfter;
+        if (upd.contentAfter !== undefined) nextCard.content = upd.contentAfter;
+        if (upd.tagsAfter !== undefined) nextCard.tags = [...upd.tagsAfter];
+        for (const fd of upd.fieldDiffs) {
+          if (fd.op === 'remove') delete nextCard.fields[fd.field];
+          else nextCard.fields[fd.field] = fd.after;
+        }
+        nextCard.version = upd.versionAfter ?? existing.version + 1;
+        state.cards.set(upd.nuid, nextCard);
+      }
+      for (const removedNuid of diff.removedCardNuids ?? []) {
+        const existing = state.cards.get(removedNuid);
+        if (existing) {
+          beforeCards.set(removedNuid, cloneCoreCard(existing));
+          touchedNuids.push(removedNuid);
+          state.cards.set(removedNuid, {
+            ...cloneCard(existing),
+            deleted: true,
+            version: existing.version + 1,
+          });
+        }
+      }
+      recordChangeFromEventSnapshots(state, event, beforeCards, touchedNuids, [], []);
+      break;
+    }
+
+    case 'LinkCreated': {
+      const link = payload as unknown as CoreLinkRecord;
+      if (link.id && link.sourceNuid && link.targetNuid) {
+        const cleanLink: CoreLinkRecord = {
+          id: link.id,
+          sourceNuid: link.sourceNuid,
+          targetNuid: link.targetNuid,
+          relationshipType: link.relationshipType,
+          ...(link.isBidirectional !== undefined ? { isBidirectional: link.isBidirectional } : {}),
+          ...(link.isSecret !== undefined ? { isSecret: link.isSecret } : {}),
+        };
+        const prev = state.links.find((l) => l.id === cleanLink.id);
+        state.links.push(cleanLink);
+        recordChangeFromEventSnapshots(
+          state,
+          event,
+          new Map(),
+          [],
+          prev ? [cloneCoreLink(prev)] : [],
+          [cleanLink.id],
+        );
+      }
+      break;
+    }
+
+    case 'LinkUpdated': {
+      const linkId = String(payload.id ?? '');
+      const updates = (payload.updates as Partial<CoreLinkRecord> | undefined) ?? {};
+      const existing = linkId ? state.links.find((l) => l.id === linkId) : undefined;
+      if (existing) {
+        const before = cloneCoreLink(existing);
+        Object.assign(existing, updates);
+        recordChangeFromEventSnapshots(state, event, new Map(), [], [before], [linkId]);
+      }
+      break;
+    }
+
+    case 'LinkDeleted': {
+      const linkId = String(payload.id ?? '');
+      if (!linkId) break;
+      const idx = state.links.findIndex((l) => l.id === linkId);
+      if (idx !== -1) {
+        const before = cloneCoreLink(state.links[idx]);
+        state.links.splice(idx, 1);
+        recordChangeFromEventSnapshots(state, event, new Map(), [], [before], [linkId]);
+      }
+      break;
+    }
+
+    case 'ChangeUndone': {
+      const undoChangeId = String(payload.undoChangeId ?? `undo-${event.seq}`);
+      const undoneIds = Array.isArray(payload.undoneIds) ? (payload.undoneIds as string[]) : [];
+      const undoneSet = new Set(undoneIds);
+      for (const targetId of undoneIds) {
+        const chg = state.changes.find((c) => c.changeId === targetId);
+        if (chg && chg.status === 'active') {
+          revertChangeInWorld(state, chg, undoChangeId, undoneSet);
+        }
+      }
+      break;
+    }
+
+    case 'ChangeRedone': {
+      const redoChangeId = String(payload.redoChangeId ?? `redo-${event.seq}`);
+      const redoneIds = Array.isArray(payload.redoneIds) ? (payload.redoneIds as string[]) : [];
+      for (const targetId of redoneIds) {
+        const chg = state.changes.find((c) => c.changeId === targetId);
+        if (chg && chg.status === 'undone') {
+          reapplyChangeInWorld(state, chg);
+          chg.redoneOfChangeId = redoChangeId;
+        }
+      }
+      break;
+    }
+
+    case 'WorldSettingsChanged':
+    case 'AuthoringModeChanged':
+    case 'ShadowPolicyChanged':
+    case 'TimeModeChanged': {
+      const updates = (payload.settings as Partial<CoreWorldSettings> | undefined) ?? payload;
+      if (updates.authoringMode === 'outline' || updates.authoringMode === 'discovery') {
+        state.settings.authoringMode = updates.authoringMode;
+      }
+      if (updates.maxPersonaMode === 'outline' || updates.maxPersonaMode === 'discovery') {
+        state.settings.maxPersonaMode = updates.maxPersonaMode;
+      } else if (updates.maxPersonaMode === null) {
+        delete state.settings.maxPersonaMode;
+      }
+      if (typeof updates.shadowEnabled === 'boolean') {
+        state.settings.shadowEnabled = updates.shadowEnabled;
+      }
+      if (typeof updates.shadowPurpose === 'string') {
+        state.settings.shadowPurpose = updates.shadowPurpose;
+      } else if (updates.shadowPurpose === null) {
+        delete state.settings.shadowPurpose;
+      }
+      if (updates.timeMode === 'paused' || updates.timeMode === 'step' || updates.timeMode === 'live') {
+        state.settings.timeMode = updates.timeMode;
+      }
+      if (typeof updates.timeScale === 'number') state.settings.timeScale = updates.timeScale;
+      if (updates.catchupPolicy === 'off' || updates.catchupPolicy === 'offer' || updates.catchupPolicy === 'auto') {
+        state.settings.catchupPolicy = updates.catchupPolicy;
+      }
+      if (typeof updates.catchupMaxSpan === 'number') state.settings.catchupMaxSpan = updates.catchupMaxSpan;
+      if (typeof updates.catchupMaxEvents === 'number') state.settings.catchupMaxEvents = updates.catchupMaxEvents;
+      if (typeof updates.catchupMaxAgentSteps === 'number') {
+        state.settings.catchupMaxAgentSteps = updates.catchupMaxAgentSteps;
+      }
+      if (Array.isArray(updates.markSet)) {
+        state.settings.markSet = [...(updates.markSet as string[])];
+      }
+      state.ecsStateCache = null;
+      break;
+    }
+
+    case 'TickAdvanced': {
+      if (typeof payload.toTick === 'number') {
+        state.tick = Math.max(state.tick, payload.toTick);
+      }
+      if (payload.runtimeAfter && typeof payload.runtimeAfter === 'object') {
+        applyRuntimeSnapshotToWorld(state, payload.runtimeAfter as CoreRuntimeSnapshot);
+        state.changes.push({
+          changeId: `chg-${event.seq}`,
+          batchId:
+            typeof payload.batchId === 'string' && payload.batchId ? payload.batchId : `chg-${event.seq}`,
+          seq: event.seq,
+          actor: event.actor,
+          mode: 'creator',
+          tick: event.tick,
+          command: 'time.advance.catchup',
+          status: 'active',
+          touchedKeys: ['runtime:catchup'],
+          fieldDiffs: [],
+          cardDiffs: [],
+          linkDiffs: [],
+          runtimeSnapshotBefore: payload.runtimeBefore as CoreRuntimeSnapshot | undefined,
+          runtimeSnapshotAfter: payload.runtimeAfter as CoreRuntimeSnapshot,
+          allocatedNuids: [],
+          retiredNuids: [],
+        });
+      }
+      break;
+    }
+
+    case 'PersonaUpserted': {
+      const persona = payload.persona as CorePersonaRecord | undefined;
+      if (persona?.id) {
+        state.personas.set(persona.id, { ...persona });
+      }
+      break;
+    }
+
+    case 'ProposalCreated': {
+      const proposal = payload.proposal as CoreProposalRecord | undefined;
+      if (proposal?.id) {
+        state.proposals.set(proposal.id, cloneProposalRecord(proposal));
+      }
+      break;
+    }
+
+    case 'ProposalApproved': {
+      const proposalId = String(payload.proposalId ?? '');
+      const proposal = proposalId ? state.proposals.get(proposalId) : undefined;
+      if (proposal) {
+        proposal.status = 'approved';
+      }
+      break;
+    }
+
+    case 'ProposalRejected': {
+      const proposalId = String(payload.proposalId ?? '');
+      const proposal = proposalId ? state.proposals.get(proposalId) : undefined;
+      if (proposal) {
+        proposal.status = 'rejected';
+      }
+      break;
+    }
+
+    case 'ProposalArchived': {
+      const proposalId = String(payload.proposalId ?? '');
+      const proposal = proposalId ? state.proposals.get(proposalId) : undefined;
+      if (proposal) {
+        proposal.status = 'archived';
+      }
+      const backlogItem = payload.backlogItem as CoreBacklogRecord | undefined;
+      if (backlogItem?.id) {
+        state.backlog.set(backlogItem.id, cloneBacklogRecord(backlogItem));
+      }
+      break;
+    }
+
+    case 'WhisperRaised': {
+      const whisper = payload.whisper as CoreWhisperRecord | undefined;
+      if (whisper?.id) {
+        state.whispers.set(whisper.id, cloneWhisperRecord(whisper));
+      }
+      break;
+    }
+
+    case 'WhisperDismissed': {
+      const whisperId = String(payload.whisperId ?? '');
+      const whisper = whisperId ? state.whispers.get(whisperId) : undefined;
+      if (whisper) {
+        whisper.dismissed = true;
+      }
+      break;
+    }
+
+    case 'BrowserStorageMigrated': {
+      const proposals = Array.isArray(payload.proposals) ? (payload.proposals as CoreProposalRecord[]) : [];
+      for (const p of proposals) {
+        if (p?.id && !state.proposals.has(p.id)) {
+          state.proposals.set(p.id, cloneProposalRecord(p));
+        }
+      }
+      const backlogItems = Array.isArray(payload.backlog) ? (payload.backlog as CoreBacklogRecord[]) : [];
+      for (const b of backlogItems) {
+        if (b?.id && !state.backlog.has(b.id)) {
+          state.backlog.set(b.id, cloneBacklogRecord(b));
+        }
+      }
+      const whispers = Array.isArray(payload.whispers) ? (payload.whispers as CoreWhisperRecord[]) : [];
+      for (const w of whispers) {
+        if (w?.id && !state.whispers.has(w.id)) {
+          state.whispers.set(w.id, cloneWhisperRecord(w));
+        }
+      }
+      if (Array.isArray(payload.addedMarks)) {
+        for (const m of payload.addedMarks as string[]) {
+          if (!state.settings.markSet.includes(m)) {
+            state.settings.markSet.push(m);
+          }
+        }
+      }
+      break;
+    }
+
+    case 'KnowledgeAsserted': {
+      const ev = payload as unknown as EpistemicEventRecord;
+      if (ev.id && ev.subjectNuid) {
+        state.epistemicEvents.push({ ...ev });
+      }
+      break;
+    }
+
+    case 'MemoryRecorded': {
+      const mem = payload as unknown as EpisodicMemoryRecord;
+      if (mem.id && mem.ownerNuid) {
+        state.memories.push({ ...mem, sourceFacts: [...(mem.sourceFacts ?? [])] });
+      }
+      break;
+    }
+
+    case 'IntentSet': {
+      const entityNuid = String(payload.entityNuid ?? '');
+      const goalId = payload.goalId as string | null;
+      if (!entityNuid) break;
+      if (goalId === null || goalId === undefined) state.intents.delete(entityNuid);
+      else state.intents.set(entityNuid, goalId);
+      break;
+    }
+
+    case 'TimelineBranched':
+      break;
+
+    case 'ComponentAdded':
+    case 'ComponentRemoved':
+    case 'ComponentUpgraded': {
+      const nuid = String(payload.nuid ?? '');
+      const existing = nuid ? state.cards.get(nuid) : undefined;
+      if (!existing) break;
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([[nuid, cloneCoreCard(existing)]]);
+      const next = cloneCoreCard(existing);
+      if (payload.afterComponents && typeof payload.afterComponents === 'object') {
+        next.components = JSON.parse(
+          stableJsonStringify(payload.afterComponents),
+        ) as Record<string, CoreStoredComponentRecord>;
+      }
+      if (payload.afterFields && typeof payload.afterFields === 'object') {
+        next.fields = { ...next.fields, ...(payload.afterFields as Record<string, unknown>) };
+      }
+      next.version = typeof payload.afterVersion === 'number' ? payload.afterVersion : existing.version + 1;
+      state.cards.set(nuid, next);
+      recordChangeFromEventSnapshots(state, event, beforeCards, [nuid], [], []);
+      break;
+    }
+
+    case 'EntityMerged': {
+      const sourceNuid = String(payload.sourceNuid ?? '');
+      const targetNuid = String(payload.targetNuid ?? '');
+      const srcCard = sourceNuid ? state.cards.get(sourceNuid) : undefined;
+      const tgtCard = targetNuid ? state.cards.get(targetNuid) : undefined;
+      if (!srcCard || !tgtCard) break;
+      const beforeCards = new Map<string, CoreCardRecord | undefined>([
+        [sourceNuid, cloneCoreCard(srcCard)],
+        [targetNuid, cloneCoreCard(tgtCard)],
+      ]);
+      const beforeAliases = new Map<string, CoreNuidAliasRecord | undefined>([
+        [sourceNuid, state.nuidAliases.get(sourceNuid) ? cloneAliasRecord(state.nuidAliases.get(sourceNuid)!) : undefined],
+      ]);
+      const nextTarget = cloneCoreCard(tgtCard);
+      if (payload.targetAfterComponents && typeof payload.targetAfterComponents === 'object') {
+        nextTarget.components = JSON.parse(
+          stableJsonStringify(payload.targetAfterComponents),
+        ) as Record<string, CoreStoredComponentRecord>;
+      }
+      if (payload.targetAfterFields && typeof payload.targetAfterFields === 'object') {
+        nextTarget.fields = { ...(payload.targetAfterFields as Record<string, unknown>) };
+      }
+      nextTarget.version =
+        typeof payload.targetAfterVersion === 'number' ? payload.targetAfterVersion : tgtCard.version + 1;
+      state.cards.set(targetNuid, nextTarget);
+      state.cards.delete(sourceNuid);
+      const aliasRec = payload.aliasRecord as CoreNuidAliasRecord | undefined;
+      if (aliasRec?.aliasNuid) {
+        state.nuidAliases.set(aliasRec.aliasNuid, cloneAliasRecord(aliasRec));
+      }
+      recordChangeFromEventSnapshots(
+        state,
+        event,
+        beforeCards,
+        [targetNuid],
+        [],
+        [],
+        beforeAliases,
+        aliasRec?.aliasNuid ? [aliasRec.aliasNuid] : [],
+      );
+      break;
+    }
+
+    case 'ComponentsMigrated': {
+      const cardUpdates = Array.isArray(payload.cardUpdates)
+        ? (payload.cardUpdates as Array<{ nuid: string; afterComponents: Record<string, CoreStoredComponentRecord> }>)
+        : [];
+      const merges = Array.isArray(payload.merges)
+        ? (payload.merges as Array<{
+            sourceNuid: string;
+            targetNuid: string;
+            targetAfterComponents: Record<string, CoreStoredComponentRecord>;
+            targetAfterFields?: Record<string, unknown>;
+            targetAfterVersion?: number;
+            aliasRecord: CoreNuidAliasRecord;
+          }>)
+        : [];
+      const beforeCards = new Map<string, CoreCardRecord | undefined>();
+      const afterCardNuids = new Set<string>();
+      const beforeAliases = new Map<string, CoreNuidAliasRecord | undefined>();
+      const afterAliasNuids: string[] = [];
+
+      for (const cu of cardUpdates) {
+        const existing = state.cards.get(cu.nuid);
+        if (!existing) continue;
+        beforeCards.set(cu.nuid, cloneCoreCard(existing));
+        const next = cloneCoreCard(existing);
+        next.components = JSON.parse(
+          stableJsonStringify(cu.afterComponents),
+        ) as Record<string, CoreStoredComponentRecord>;
+        state.cards.set(cu.nuid, next);
+        afterCardNuids.add(cu.nuid);
+      }
+
+      for (const m of merges) {
+        const src = state.cards.get(m.sourceNuid);
+        const tgt = state.cards.get(m.targetNuid);
+        if (!src || !tgt) continue;
+        if (!beforeCards.has(m.sourceNuid)) beforeCards.set(m.sourceNuid, cloneCoreCard(src));
+        if (!beforeCards.has(m.targetNuid)) beforeCards.set(m.targetNuid, cloneCoreCard(tgt));
+        beforeAliases.set(
+          m.sourceNuid,
+          state.nuidAliases.get(m.sourceNuid) ? cloneAliasRecord(state.nuidAliases.get(m.sourceNuid)!) : undefined,
+        );
+        const nextTgt = cloneCoreCard(tgt);
+        nextTgt.components = JSON.parse(
+          stableJsonStringify(m.targetAfterComponents),
+        ) as Record<string, CoreStoredComponentRecord>;
+        if (m.targetAfterFields) {
+          nextTgt.fields = { ...m.targetAfterFields };
+        }
+        nextTgt.version = m.targetAfterVersion ?? nextTgt.version + 1;
+        state.cards.set(m.targetNuid, nextTgt);
+        state.cards.delete(m.sourceNuid);
+        afterCardNuids.add(m.targetNuid);
+        afterCardNuids.delete(m.sourceNuid);
+        if (m.aliasRecord?.aliasNuid) {
+          state.nuidAliases.set(m.aliasRecord.aliasNuid, cloneAliasRecord(m.aliasRecord));
+          afterAliasNuids.push(m.aliasRecord.aliasNuid);
+        }
+      }
+
+      recordChangeFromEventSnapshots(
+        state,
+        event,
+        beforeCards,
+        Array.from(afterCardNuids),
+        [],
+        [],
+        beforeAliases,
+        afterAliasNuids,
+      );
+      break;
+    }
+
+    case 'RuntimeTrackerSet': {
+      const nuid = String(payload.nuid ?? '');
+      const label = String(payload.label ?? '');
+      const tracker = payload.tracker as CoreRuntimeTrackerEntry | undefined;
+      if (nuid && label && tracker) {
+        const bag = state.runtimeTrackers.get(nuid) ?? {};
+        bag[label] = { ...tracker };
+        state.runtimeTrackers.set(nuid, bag);
+      }
+      break;
+    }
+
+    case 'EventScheduled': {
+      const ev = payload.scheduled as CoreScheduledEventRecord | undefined;
+      if (ev?.id) {
+        state.scheduledEvents.set(ev.id, { ...ev });
+      }
+      break;
+    }
+
+    case 'EventCancelled': {
+      const eventId = String(payload.eventId ?? '');
+      if (eventId) {
+        state.scheduledEvents.delete(eventId);
+      }
+      break;
+    }
+
+    case 'CatchUpSummarized': {
+      const summary = payload.summary as CoreCatchUpSummaryRecord | undefined;
+      if (summary?.batchId) {
+        const already = state.runtimeState.catchupSummaries.some((s) => s.batchId === summary.batchId);
+        if (!already) {
+          state.runtimeState.catchupSummaries.push(
+            JSON.parse(stableJsonStringify(summary)) as CoreCatchUpSummaryRecord,
+          );
+        }
+      }
+      break;
+    }
+
+    case 'CatchUpTruncated':
+      break;
+
+    case 'NarrationProduced':
+    case 'NarrationRefused': {
+      const rec = payload.narration as CoreNarrationRecord | undefined;
+      if (rec?.id) {
+        state.narrations.push({ ...rec, sourceEventIds: [...(rec.sourceEventIds ?? [])] });
+      }
+      break;
+    }
+
+    case 'McpToolCalled': {
+      const rec = payload.audit as CoreMcpToolAuditRecord | undefined;
+      if (rec?.tool) {
+        state.mcpToolAudit.push({ ...rec });
+      }
+      break;
+    }
+  }
+
+  return state;
+}
+
+export function rebuildWorldProjectionFromJournal(
+  worldId: string,
+  events: readonly JournalEventEnvelope[],
+  toSeq?: number,
+): CoreWorldState {
+  const state = createEmptyWorldState(worldId);
+  for (const event of events) {
+    if (toSeq !== undefined && event.seq > toSeq) break;
+    applyJournalEventToWorldState(state, event);
+  }
+  return state;
+}
+
+export function serializeWorldProjection(state: CoreWorldState): string {
+  const cardsObj: Record<string, CoreCardRecord> = {};
+  for (const nuid of Array.from(state.cards.keys()).sort()) {
+    const card = state.cards.get(nuid)!;
+    cardsObj[nuid] = {
+      id: card.id,
+      nuid: card.nuid,
+      title: card.title,
+      type: card.type,
+      sig: card.sig,
+      tags: [...card.tags],
+      content: card.content,
+      fields: { ...card.fields },
+      ...(card.fieldMeta ? { fieldMeta: card.fieldMeta } : {}),
+      ...(card.components !== undefined ? { components: card.components } : {}),
+      ...(card.selfUnawareFields ? { selfUnawareFields: [...card.selfUnawareFields] } : {}),
+      parentPlaceNuid: card.parentPlaceNuid ?? null,
+      factionId: card.factionId ?? null,
+      ...(card.utilities ? { utilities: { ...card.utilities } } : {}),
+      version: card.version,
+      deleted: Boolean(card.deleted),
+    };
+  }
+  const intentsObj: Record<string, string> = {};
+  for (const nuid of Array.from(state.intents.keys()).sort()) {
+    intentsObj[nuid] = state.intents.get(nuid)!;
+  }
+  const personasObj: Record<string, CorePersonaRecord> = {};
+  for (const pid of Array.from(state.personas.keys()).sort()) {
+    personasObj[pid] = { ...state.personas.get(pid)! };
+  }
+  const proposalsObj: Record<string, CoreProposalRecord> = {};
+  for (const id of Array.from(state.proposals.keys()).sort()) {
+    proposalsObj[id] = cloneProposalRecord(state.proposals.get(id)!);
+  }
+  const backlogObj: Record<string, CoreBacklogRecord> = {};
+  for (const id of Array.from(state.backlog.keys()).sort()) {
+    backlogObj[id] = cloneBacklogRecord(state.backlog.get(id)!);
+  }
+  const whispersObj: Record<string, CoreWhisperRecord> = {};
+  for (const id of Array.from(state.whispers.keys()).sort()) {
+    whispersObj[id] = cloneWhisperRecord(state.whispers.get(id)!);
+  }
+  const aliasesObj: Record<string, CoreNuidAliasRecord> = {};
+  for (const id of Array.from(state.nuidAliases.keys()).sort()) {
+    aliasesObj[id] = cloneAliasRecord(state.nuidAliases.get(id)!);
+  }
+  const trackersObj: Record<string, Record<string, CoreRuntimeTrackerEntry>> = {};
+  for (const nuid of Array.from(state.runtimeTrackers.keys()).sort()) {
+    const rec = state.runtimeTrackers.get(nuid)!;
+    const sorted: Record<string, CoreRuntimeTrackerEntry> = {};
+    for (const k of Object.keys(rec).sort()) sorted[k] = { ...rec[k] };
+    trackersObj[nuid] = sorted;
+  }
+  const scheduledArr = Array.from(state.scheduledEvents.values())
+    .map((ev) => ({ ...ev }))
+    .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : a.id.localeCompare(b.id)));
+  const hasRuntimeState =
+    state.runtimeState.catchupSummaries.length > 0 || Object.keys(state.runtimeState.drives).length > 0;
+
+  return stableJsonStringify({
+    worldId: state.worldId,
+    settings: state.settings,
+    tick: state.tick,
+    cards: cardsObj,
+    links: state.links,
+    epistemicEvents: state.epistemicEvents,
+    memories: state.memories,
+    intents: intentsObj,
+    personas: personasObj,
+    proposals: proposalsObj,
+    backlog: backlogObj,
+    whispers: whispersObj,
+    changes: state.changes,
+    ...(state.nuidAliases.size > 0 ? { nuidAliases: aliasesObj } : {}),
+    ...(state.runtimeTrackers.size > 0 ? { runtimeTrackers: trackersObj } : {}),
+    ...(scheduledArr.length > 0 ? { scheduledEvents: scheduledArr } : {}),
+    ...(hasRuntimeState ? { runtimeState: state.runtimeState } : {}),
+    ...(state.narrations.length > 0 ? { narrations: state.narrations } : {}),
+  });
+}
+
+export function computeWorldProjectionHash(state: CoreWorldState): string {
+  return sha256Hex(serializeWorldProjection(state));
+}
+
+export function computeCanonicalWorldHash(state: CoreWorldState): string {
+  return sha256Hex(serializeCanonicalActiveWorldState(state));
+}
+
+export function computeRuntimeWorldHash(state: CoreWorldState): string {
+  return sha256Hex(serializeRuntimeWorldState(state));
+}

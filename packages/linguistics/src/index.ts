@@ -1,0 +1,7 @@
+// @target: /packages/linguistics/src/index.ts [new file] | @lang: typescript | @theory: Computational Linguistics & Automata Theory
+// @intent: Export Odin's deterministic Textacy ingestion engine, @LORE_CONTEXT token compression metrics, SplitMix64 Tracery synthesizer, and loopback-only SLM bridge.
+
+export * from './textacyProseEngine';
+export * from './traceryEngine';
+export * from './tokenMetrics';
+export * from './localModelBridge';

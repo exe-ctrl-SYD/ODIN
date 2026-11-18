@@ -1,0 +1,100 @@
+export const LORE_CONTEXT_VERSION = 1 as const;
+export type LoreContextVersion = typeof LORE_CONTEXT_VERSION;
+export type LoreScalar = string | number | boolean | null;
+export type LoreCanonicalFacts = Readonly<Record<string, LoreScalar>>;
+
+export interface LoreContextNode {
+  id: string;
+  type: string;
+  label: string;
+  canonicalFacts: LoreCanonicalFacts;
+  tags: readonly string[];
+  utilities: Readonly<Record<string, number>>;
+}
+
+export interface LoreContextEdge {
+  id: string;
+  source: string;
+  relation: string;
+  target: string;
+  direction: 'forward' | 'reverse' | 'bidirectional';
+}
+
+export interface LoreSimulationState {
+  cycleId: string;
+  cycleIndex: number;
+  seed: number;
+}
+
+export interface LoreActiveEvent {
+  id: string;
+  type: string;
+  subjectId: string;
+  participantIds: readonly string[];
+  facts: LoreCanonicalFacts;
+}
+
+export interface LoreMemoryReference {
+  id: string;
+  summary: string;
+  sourceEventIds: readonly string[];
+  /** Immutable source revision, when this memory is canon-backed. */
+  contextRevision?: number;
+  /** Provider-neutral origin retained for audit and replay. */
+  provenance?: string;
+}
+
+export interface LoreShadowBlock {
+  purpose: string;
+  systemNote: string;
+  fields: Readonly<Record<string, string>>;
+}
+
+export interface LoreContextDocument {
+  version: LoreContextVersion;
+  nodes: readonly LoreContextNode[];
+  edges: readonly LoreContextEdge[];
+  simulationState: LoreSimulationState | null;
+  activeEvent: LoreActiveEvent | null;
+  memoryReferences: readonly LoreMemoryReference[];
+  shadowBlock?: LoreShadowBlock;
+}
+
+export interface LoreContextDiagnostic {
+  line: number;
+  severity: 'warning' | 'error';
+  code:
+    | 'MISSING_VERSION'
+    | 'UNSUPPORTED_VERSION'
+    | 'MALFORMED_JSON'
+    | 'INVALID_NODE'
+    | 'INVALID_EDGE'
+    | 'INVALID_SIMULATION_STATE'
+    | 'INVALID_ACTIVE_EVENT'
+    | 'INVALID_MEMORY_REFERENCES'
+    | 'INVALID_SHADOW'
+    | 'DUPLICATE_NODE'
+    | 'DUPLICATE_EDGE'
+    | 'DUPLICATE_BLOCK'
+    | 'UNKNOWN_DIRECTIVE'
+    | 'LEGACY_CONTEXT';
+  message: string;
+}
+
+export interface LoreContextParseResult {
+  mode: 'context' | 'legacy';
+  valid: boolean;
+  document: LoreContextDocument;
+  diagnostics: readonly LoreContextDiagnostic[];
+}
+
+export function emptyLoreContext(): LoreContextDocument {
+  return {
+    version: LORE_CONTEXT_VERSION,
+    nodes: [],
+    edges: [],
+    simulationState: null,
+    activeEvent: null,
+    memoryReferences: [],
+  };
+}

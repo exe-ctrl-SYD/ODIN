@@ -1,0 +1,4 @@
+// @target: /packages/core/src/intent/norn/index.ts [new file] | @lang: typescript | @theory: Automata Theory
+// @intent: Barrel export for the Norn Fate Weaver GOAP engine.
+
+export * from './nornEngine';

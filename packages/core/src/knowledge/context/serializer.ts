@@ -1,0 +1,56 @@
+import type { LoreContextDocument } from './types';
+
+function sortRecord(record: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).sort(([left], [right]) => left.localeCompare(right)));
+}
+
+export function serializeLoreContext(document: LoreContextDocument): string {
+  const lines = [`@LORE_CONTEXT ${document.version}`];
+  for (const node of [...document.nodes].sort((a, b) => a.id.localeCompare(b.id))) {
+    lines.push(`@NODE ${JSON.stringify({
+      id: node.id,
+      type: node.type,
+      label: node.label,
+      canonicalFacts: sortRecord(node.canonicalFacts),
+      tags: [...node.tags].sort(),
+      utilities: sortRecord(node.utilities),
+    })}`);
+  }
+  if (document.edges.length > 0) {
+    lines.push(`@EDGES ${JSON.stringify([...document.edges].sort((a, b) => a.id.localeCompare(b.id)))}`);
+  }
+  if (document.simulationState) {
+    lines.push(`@SIMULATION_STATE ${JSON.stringify(document.simulationState)}`);
+  }
+  if (document.activeEvent) {
+    lines.push(`@ACTIVE_EVENT ${JSON.stringify({
+      ...document.activeEvent,
+      participantIds: [...document.activeEvent.participantIds].sort(),
+      facts: sortRecord(document.activeEvent.facts),
+    })}`);
+  }
+  if (document.memoryReferences.length > 0) {
+    lines.push(`@MEMORY_REFERENCES ${JSON.stringify(
+      [...document.memoryReferences]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(reference => ({
+          id: reference.id,
+          summary: reference.summary,
+          sourceEventIds: [...reference.sourceEventIds].sort(),
+          ...(reference.contextRevision === undefined ? {} : { contextRevision: reference.contextRevision }),
+          ...(reference.provenance === undefined ? {} : { provenance: reference.provenance }),
+        })),
+    )}`);
+  }
+  if (document.shadowBlock) {
+    lines.push(
+      `@SHADOW ${JSON.stringify({
+        purpose: document.shadowBlock.purpose,
+        systemNote: document.shadowBlock.systemNote,
+        fields: sortRecord(document.shadowBlock.fields),
+      })}`,
+    );
+  }
+  return lines.join('\n');
+}
+

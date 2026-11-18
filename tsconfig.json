@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@workspace/core": ["./packages/core/src/index.ts"],
+      "@workspace/core/*": ["./packages/core/src/*.ts", "./packages/core/src/*/index.ts"],
+      "@workspace/core-store-json": ["./packages/core-store-json/src/index.ts"],
+      "@workspace/play": ["./packages/play/src/index.ts"],
+      "@workspace/linguistics": ["./packages/linguistics/src/index.ts"],
+      "@workspace/swarm": ["./packages/swarm/src/index.ts"]
+    }
+  },
+  "include": ["packages/**/*", "apps/**/*", "scripts/**/*"]
+}

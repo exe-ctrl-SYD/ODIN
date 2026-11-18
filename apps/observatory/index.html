@@ -1,0 +1,936 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ODIN • Neuro-Symbolic Brain Observatory</title>
+  <style>
+    :root {
+      --bg: #07090e;
+      --panel: #0c101a;
+      --panel-elev: #111827;
+      --border: #1e293b;
+      --border-gold: rgba(245, 184, 65, 0.38);
+      --gold: #f5b841;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --crimson: #ef4444;
+      --violet: #a78bfa;
+      --text: #e2e8f0;
+      --muted: #7c8ca3;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-rows: 56px 1fr;
+      height: 100vh;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      background: linear-gradient(180deg, #0d1320 0%, #090c14 100%);
+      border-bottom: 1px solid var(--border);
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .odin-glyph {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: radial-gradient(circle at 35% 35%, rgba(245,184,65,0.35), rgba(34,211,238,0.12));
+      border: 1px solid var(--border-gold);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      color: var(--gold);
+      letter-spacing: 0.04em;
+      font-size: 13px;
+      box-shadow: 0 0 18px rgba(245, 184, 65, 0.16);
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #f8fafc;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.8);
+      color: var(--muted);
+    }
+
+    .pill.safe { border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
+    .pill.gold { border-color: var(--border-gold); color: var(--gold); }
+    .pill.cyan { border-color: rgba(34, 211, 238, 0.35); color: #67e8f9; }
+    .pill.crimson { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+
+    .topbar-metrics {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr 440px;
+      height: calc(100vh - 56px);
+      overflow: hidden;
+    }
+
+    /* Brain Visualization Stage */
+    .brain-stage {
+      position: relative;
+      background:
+        radial-gradient(circle at 46% 48%, rgba(34, 211, 238, 0.06), transparent 52%),
+        radial-gradient(circle at 75% 44%, rgba(245, 184, 65, 0.07), transparent 45%),
+        radial-gradient(#131b2b 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 26px 26px;
+      border-right: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .stage-hud {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .stage-hud > * { pointer-events: auto; }
+
+    .legend {
+      display: flex;
+      gap: 12px;
+      padding: 6px 12px;
+      background: rgba(10, 14, 24, 0.86);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 5px;
+    }
+
+    .svg-wrap {
+      flex: 1;
+      width: 100%;
+      height: 100%;
+    }
+
+    svg.brain-svg {
+      width: 100%;
+      height: 100%;
+      user-select: none;
+    }
+
+    .axon {
+      fill: none;
+      stroke: #1e293b;
+      stroke-width: 2;
+      transition: stroke 0.25s ease, stroke-width 0.25s ease, opacity 0.25s ease;
+    }
+
+    .axon.active-cyan {
+      stroke: var(--cyan);
+      stroke-width: 2.5;
+      filter: drop-shadow(0 0 6px rgba(34, 211, 238, 0.45));
+    }
+
+    .axon.active-gold {
+      stroke: var(--gold);
+      stroke-width: 3;
+      filter: drop-shadow(0 0 8px rgba(245, 184, 65, 0.55));
+    }
+
+    .axon.active-emerald {
+      stroke: var(--emerald);
+      stroke-width: 2.6;
+      filter: drop-shadow(0 0 7px rgba(16, 185, 129, 0.45));
+    }
+
+    .axon.failed {
+      stroke: rgba(239, 68, 68, 0.45);
+      stroke-dasharray: 5 5;
+      stroke-width: 1.8;
+    }
+
+    .cortex-node {
+      cursor: pointer;
+      transition: transform 0.16s ease;
+    }
+
+    .cortex-node:hover .node-ring {
+      stroke-width: 2.8;
+      filter: drop-shadow(0 0 10px rgba(245, 184, 65, 0.45));
+    }
+
+    .cortex-node.selected .node-ring {
+      stroke: #ffffff !important;
+      stroke-width: 2.6;
+    }
+
+    .node-label {
+      fill: #f1f5f9;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-anchor: middle;
+    }
+
+    .node-sub {
+      fill: #94a3b8;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      text-anchor: middle;
+    }
+
+    .stage-footer-bar {
+      position: absolute;
+      bottom: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      background: rgba(11, 16, 26, 0.9);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .voice-output {
+      color: #fef3c7;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+    }
+
+    /* Right Control & Inspector Rail */
+    .rail {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .controls-box {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    select, textarea, input {
+      background: #070a11;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 7px 9px;
+      outline: none;
+    }
+
+    select:focus, textarea:focus, input:focus {
+      border-color: var(--gold);
+    }
+
+    textarea {
+      width: 100%;
+      height: 76px;
+      resize: none;
+      line-height: 1.4;
+      font-family: var(--sans);
+      font-size: 12px;
+    }
+
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    button {
+      cursor: pointer;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel-elev);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 11.5px;
+      padding: 8px 10px;
+      transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    button:hover { border-color: #475569; background: #172033; }
+    button:active { transform: translateY(1px) scale(0.99); }
+    button.primary {
+      border-color: rgba(34, 211, 238, 0.45);
+      background: rgba(34, 211, 238, 0.11);
+      color: #a5f3fc;
+    }
+    button.gold {
+      border-color: rgba(245, 184, 65, 0.55);
+      background: rgba(245, 184, 65, 0.14);
+      color: #fde68a;
+    }
+    button.crimson {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.1);
+      color: #fca5a5;
+    }
+
+    .tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: #090d16;
+    }
+
+    .tab-btn {
+      flex: 1;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 9px 6px;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .tab-btn.active {
+      color: var(--gold);
+      border-bottom-color: var(--gold);
+      background: rgba(245, 184, 65, 0.04);
+    }
+
+    .inspector-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .telemetry-block {
+      background: #070a11;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .telemetry-title {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    pre.code {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 0;
+      border-bottom: 1px dashed rgba(30, 41, 59, 0.7);
+    }
+
+    .badge-ok { color: #34d399; font-weight: 700; }
+    .badge-warn { color: #fbbf24; font-weight: 700; }
+    .badge-fail { color: #f87171; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="odin-glyph">ODN</div>
+        <div>
+          <div class="brand-title">Odin Cognitive Observatory</div>
+        </div>
+        <span class="pill safe">100% LOCAL AIR-GAPPED • 127.0.0.1:3100</span>
+      </div>
+      <div class="topbar-metrics">
+        <span id="metric-compression" class="pill cyan">Tokens: --</span>
+        <span id="metric-tick" class="pill">Tick: 0</span>
+        <span id="metric-hash" class="pill gold">Canon: --------</span>
+        <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:6px;">
+          Huginn Lens:
+          <select id="observer-select">
+            <option value="creator:odin|creator">creator:odin (Author)</option>
+            <option value="agent:ops-gamma|npc-agent">agent:ops-gamma (Sub-Agent)</option>
+            <option value="external:untrusted|npc-agent">external:untrusted (Fail-Closed)</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <div class="main-grid">
+      <section class="brain-stage">
+        <div class="stage-hud">
+          <div class="legend">
+            <span><span class="dot" style="background:var(--cyan)"></span>Textacy / Muninn Signal</span>
+            <span><span class="dot" style="background:var(--emerald)"></span>Verified Core Canon</span>
+            <span><span class="dot" style="background:var(--gold)"></span>Overwhelming Winner / Adaptation</span>
+            <span><span class="dot" style="background:var(--crimson)"></span>Pruned / Blocked</span>
+          </div>
+          <span id="huginn-status" class="pill safe">Huginn Secrets: Author Clearance</span>
+        </div>
+
+        <div class="svg-wrap">
+          <svg id="brain-svg" class="brain-svg" viewBox="0 0 920 620" preserveAspectRatio="xMidYMid meet">
+            <defs>
+              <radialGradient id="coreHalo" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#f5b841" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#07090e" stop-opacity="0" />
+              </radialGradient>
+              <filter id="glow">
+                <feGaussianBlur stdDeviation="3.5" result="coloredBlur" />
+                <feMerge>
+                  <feMergeNode in="coloredBlur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+
+            <!-- Cortical Perimeter Ring -->
+            <ellipse cx="455" cy="295" rx="390" ry="230" fill="none" stroke="#121a29" stroke-width="1.5" stroke-dasharray="4 6" />
+            <circle cx="445" cy="295" r="145" fill="url(#coreHalo)" />
+
+            <!-- Synaptic Axons -->
+            <g id="axons-layer">
+              <path id="axon-textacy-muninn" class="axon" d="M 120 185 C 185 185, 195 255, 255 255" />
+              <path id="axon-muninn-huginn" class="axon" d="M 255 255 C 315 255, 315 295, 385 295" />
+              <path id="axon-huginn-drives" class="axon" d="M 385 295 C 420 220, 465 185, 510 185" />
+              <path id="axon-huginn-norn" class="axon" d="M 385 295 L 545 295" />
+              <path id="axon-drives-norn" class="axon" d="M 510 185 C 535 220, 540 250, 545 295" />
+
+              <!-- Speculative Branch Dendrites -->
+              <path id="axon-norn-alpha" class="axon" d="M 545 295 C 625 265, 650 155, 745 155" />
+              <path id="axon-norn-beta" class="axon" d="M 545 295 C 635 295, 650 295, 745 295" />
+              <path id="axon-norn-gamma" class="axon" d="M 545 295 C 625 325, 650 435, 745 435" />
+
+              <!-- Winning Return & Tracery Motor Spine -->
+              <path id="axon-winner-core" class="axon" d="M 745 435 C 640 500, 495 450, 445 385" />
+              <path id="axon-norn-tracery" class="axon" d="M 545 295 C 535 375, 485 435, 445 435" />
+              <path id="axon-core-journal" class="axon" d="M 385 295 C 350 385, 290 455, 225 455" />
+            </g>
+
+            <!-- Live Pulse Particles Layer -->
+            <g id="pulses-layer"></g>
+
+            <!-- Cortical Nodes -->
+            <g id="nodes-layer">
+              <g class="cortex-node" data-node="textacy" transform="translate(120,185)">
+                <circle class="node-ring" r="40" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
+                <text class="node-label" y="-4">TEXTACY</text>
+                <text id="sub-textacy" class="node-sub" y="12">NLP + 80 SIG</text>
+              </g>
+
+              <g class="cortex-node" data-node="muninn" transform="translate(255,255)">
+                <circle class="node-ring" r="40" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
+                <text class="node-label" y="-4">MUNINN</text>
+                <text id="sub-muninn" class="node-sub" y="12">Memory / -0%</text>
+              </g>
+
+              <g class="cortex-node" data-node="huginn" transform="translate(385,295)">
+                <circle class="node-ring" r="44" fill="#0b111d" stroke="#10b981" stroke-width="2.2" />
+                <text class="node-label" y="-4">HUGINN</text>
+                <text id="sub-huginn" class="node-sub" y="12">Epistemic Gate</text>
+              </g>
+
+              <g class="cortex-node" data-node="drives" transform="translate(510,185)">
+                <circle class="node-ring" r="38" fill="#0b111d" stroke="#a78bfa" stroke-width="2" />
+                <text class="node-label" y="-4">CORE DRIVES</text>
+                <text id="sub-drives" class="node-sub" y="12">500 / 500</text>
+              </g>
+
+              <g class="cortex-node" data-node="norn" transform="translate(545,295)">
+                <circle class="node-ring" r="44" fill="#0d1322" stroke="#f5b841" stroke-width="2.2" />
+                <text class="node-label" y="-4">NORN GOAP</text>
+                <text id="sub-norn" class="node-sub" y="12">A* Planner</text>
+              </g>
+
+              <g class="cortex-node" data-node="tracery" transform="translate(445,435)">
+                <circle class="node-ring" r="38" fill="#0b111d" stroke="#f5b841" stroke-width="2" />
+                <text class="node-label" y="-4">TRACERY</text>
+                <text id="sub-tracery" class="node-sub" y="12">Seeded Motor</text>
+              </g>
+
+              <g class="cortex-node" data-node="journal" transform="translate(225,455)">
+                <circle class="node-ring" r="40" fill="#0b111d" stroke="#10b981" stroke-width="2" />
+                <text class="node-label" y="-4">JOURNAL</text>
+                <text id="sub-journal" class="node-sub" y="12">Hash Chain</text>
+              </g>
+
+              <!-- 3 Speculative Sub-Agent Branch Dendrites -->
+              <g id="node-branch-0" class="cortex-node" data-node="branch-0" transform="translate(745,155)">
+                <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
+                <text id="b0-title" class="node-label" y="-6">SPECULATIVE A</text>
+                <text id="b0-sub" class="node-sub" y="12">Idle Future</text>
+              </g>
+
+              <g id="node-branch-1" class="cortex-node" data-node="branch-1" transform="translate(745,295)">
+                <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
+                <text id="b1-title" class="node-label" y="-6">SPECULATIVE B</text>
+                <text id="b1-sub" class="node-sub" y="12">Idle Future</text>
+              </g>
+
+              <g id="node-branch-2" class="cortex-node" data-node="branch-2" transform="translate(745,435)">
+                <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
+                <text id="b2-title" class="node-label" y="-6">SPECULATIVE C</text>
+                <text id="b2-sub" class="node-sub" y="12">Idle Future</text>
+              </g>
+            </g>
+          </svg>
+        </div>
+
+        <div class="stage-footer-bar">
+          <span class="pill gold">TRACERY / MOTOR</span>
+          <div id="voice-output" class="voice-output">Ready. Click "Deploy Sub-Agent Swarm" to watch speculative timelines diverge and merge.</div>
+          <button id="btn-resynth" style="padding:4px 10px; font-size:11px;">Re-Synthesize</button>
+        </div>
+      </section>
+
+      <aside class="rail">
+        <div class="controls-box">
+          <div class="row" style="justify-content:space-between;">
+            <select id="scenario-select" style="flex:1;">
+              <option value="ops">Incident Response Agent (DevOps)</option>
+              <option value="world">Tactical Recon Agent (Frontier)</option>
+            </select>
+            <button id="btn-reset">Reset</button>
+          </div>
+
+          <textarea id="raw-input" placeholder="Paste any unstructured ops log, text, or instructions..."></textarea>
+
+          <div class="btn-grid">
+            <button id="btn-ingest" class="primary">1. Ingest &amp; Compress</button>
+            <button id="btn-swarm" class="gold">2. Deploy Sub-Agents</button>
+            <button id="btn-cherry" class="gold">3. Cherry-Pick Winner</button>
+            <button id="btn-undo" class="crimson">Undo Last Merge</button>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="brain">Inspector</button>
+          <button class="tab-btn" data-tab="context">Tokens &amp; Lens</button>
+          <button class="tab-btn" data-tab="journal">Hash Chain</button>
+        </div>
+
+        <div id="inspector-scroll" class="inspector-scroll"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    let appState = null;
+    let activeTab = 'brain';
+    let selectedNode = 'norn';
+
+    function getObserverParams() {
+      const val = document.getElementById('observer-select').value;
+      const [observer, role] = val.split('|');
+      return { observer, role };
+    }
+
+    async function api(path, method = 'GET', body = null) {
+      const { observer, role } = getObserverParams();
+      const sep = path.includes('?') ? '&' : '?';
+      const url = method === 'GET' ? `${path}${sep}observer=${encodeURIComponent(observer)}&role=${encodeURIComponent(role)}` : path;
+      const res = await fetch(url, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify({ ...body, observer, role }) : undefined,
+      });
+      return res.json();
+    }
+
+    function spawnPulse(axonId, color) {
+      const pathEl = document.getElementById(axonId);
+      const layer = document.getElementById('pulses-layer');
+      if (!pathEl || !layer || typeof pathEl.getTotalLength !== 'function') return;
+      const len = pathEl.getTotalLength();
+      const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      dot.setAttribute('r', '5');
+      dot.setAttribute('fill', color);
+      dot.setAttribute('filter', 'url(#glow)');
+      layer.appendChild(dot);
+
+      const start = performance.now();
+      const duration = 620;
+      function frame(now) {
+        const t = Math.min(1, (now - start) / duration);
+        const pt = pathEl.getPointAtLength(t * len);
+        dot.setAttribute('cx', pt.x);
+        dot.setAttribute('cy', pt.y);
+        dot.setAttribute('opacity', String(1 - t * 0.2));
+        if (t < 1) {
+          requestAnimationFrame(frame);
+        } else {
+          dot.remove();
+        }
+      }
+      requestAnimationFrame(frame);
+    }
+
+    function animateStagePulses(stage) {
+      if (stage === 'ingested') {
+        spawnPulse('axon-textacy-muninn', '#22d3ee');
+        setTimeout(() => spawnPulse('axon-muninn-huginn', '#10b981'), 220);
+      } else if (stage === 'swarmed') {
+        spawnPulse('axon-huginn-drives', '#a78bfa');
+        spawnPulse('axon-huginn-norn', '#f5b841');
+        setTimeout(() => {
+          spawnPulse('axon-norn-alpha', '#ef4444');
+          spawnPulse('axon-norn-beta', '#22d3ee');
+          spawnPulse('axon-norn-gamma', '#f5b841');
+          spawnPulse('axon-norn-tracery', '#f5b841');
+        }, 250);
+      } else if (stage === 'merged' || stage === 'undone') {
+        spawnPulse('axon-winner-core', '#f5b841');
+        setTimeout(() => spawnPulse('axon-core-journal', '#10b981'), 240);
+      }
+    }
+
+    function renderGraph(st) {
+      document.getElementById('metric-tick').textContent = `Tick: ${st.tick}`;
+      document.getElementById('metric-hash').textContent = `Canon: ${st.canonicalHash.slice(0, 10)}`;
+
+      if (st.compression) {
+        document.getElementById('metric-compression').textContent =
+          `Tokens: ${st.compression.loreScriptTokens} vs ${st.compression.rawTokens} (-${st.compression.tokenSavingsPct}%)`;
+        document.getElementById('sub-muninn').textContent = `-${st.compression.tokenSavingsPct}% tokens`;
+      }
+
+      if (st.textacy) {
+        document.getElementById('sub-textacy').textContent = `${st.textacy.entities.length} SIGs / ${st.textacy.svoTriples.length} SVO`;
+      }
+
+      const huginnBadge = document.getElementById('huginn-status');
+      if (!st.observerView.allowed) {
+        huginnBadge.className = 'pill crimson';
+        huginnBadge.textContent = `Huginn Blocked (${st.observerView.observer})`;
+        document.getElementById('sub-huginn').textContent = 'FAIL-CLOSED LOCKED';
+        document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#ef4444');
+      } else if (st.observerView.secretVisible) {
+        huginnBadge.className = 'pill safe';
+        huginnBadge.textContent = 'Huginn Secrets: Author Clearance';
+        document.getElementById('sub-huginn').textContent = 'Full Author View';
+        document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#10b981');
+      } else {
+        huginnBadge.className = 'pill cyan';
+        huginnBadge.textContent = 'Huginn Filtered: Secrets Stripped';
+        document.getElementById('sub-huginn').textContent = 'Secrets Stripped';
+        document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#22d3ee');
+      }
+
+      const weightsJson = st.observerView.focalFields?.odin_drive_weights_json;
+      if (weightsJson) {
+        try {
+          const w = JSON.parse(weightsJson);
+          document.getElementById('sub-drives').textContent = `S:${w.safety ?? '-'} C:${w.curiosity ?? '-'}`;
+        } catch {}
+      }
+
+      document.getElementById('sub-journal').textContent = `seq:${st.journalCount} (${st.journalValid ? 'VALID' : 'ERR'})`;
+
+      const axonIds = ['axon-textacy-muninn', 'axon-muninn-huginn', 'axon-huginn-drives', 'axon-huginn-norn', 'axon-drives-norn', 'axon-norn-alpha', 'axon-norn-beta', 'axon-norn-gamma', 'axon-winner-core', 'axon-norn-tracery', 'axon-core-journal'];
+      axonIds.forEach((id) => {
+        document.getElementById(id).className.baseVal = 'axon';
+      });
+      if (st.stage !== 'idle') {
+        document.getElementById('axon-textacy-muninn').classList.add('active-cyan');
+        document.getElementById('axon-muninn-huginn').classList.add(st.observerView.allowed ? 'active-emerald' : 'failed');
+        document.getElementById('axon-core-journal').classList.add('active-emerald');
+      }
+
+      const branchMap = st.swarm?.branches ?? [];
+      const bAxons = ['axon-norn-alpha', 'axon-norn-beta', 'axon-norn-gamma'];
+      for (let i = 0; i < 3; i += 1) {
+        const titleEl = document.getElementById(`b${i}-title`);
+        const subEl = document.getElementById(`b${i}-sub`);
+        const rect = document.querySelector(`#node-branch-${i} .node-ring`);
+        const b = branchMap[i];
+        if (!b) {
+          titleEl.textContent = `SPECULATIVE ${String.fromCharCode(65 + i)}`;
+          subEl.textContent = 'Ready to fork';
+          rect.setAttribute('stroke', '#334155');
+        } else {
+          titleEl.textContent = b.branchId.toUpperCase();
+          subEl.textContent = `${b.score.totalScore}/100 • ${b.score.verdict.replace('_', ' ')}`;
+          const isWinner = b.branchId === st.swarm.winnerBranchId;
+          const ax = document.getElementById(bAxons[i]);
+          if (b.score.verdict === 'failed') {
+            rect.setAttribute('stroke', '#ef4444');
+            ax.classList.add('failed');
+          } else if (isWinner) {
+            rect.setAttribute('stroke', '#f5b841');
+            ax.classList.add('active-gold');
+          } else {
+            rect.setAttribute('stroke', '#22d3ee');
+            ax.classList.add('active-cyan');
+          }
+        }
+      }
+
+      if (st.swarm?.winnerBranchId) {
+        document.getElementById('axon-huginn-drives').classList.add('active-cyan');
+        document.getElementById('axon-huginn-norn').classList.add('active-gold');
+        document.getElementById('axon-norn-tracery').classList.add('active-gold');
+        if (st.stage === 'merged') {
+          document.getElementById('axon-winner-core').classList.add('active-gold');
+        }
+      }
+
+      if (st.lastSynthesis?.prose) {
+        document.getElementById('voice-output').textContent = `[${st.lastSynthesis.mode}] ${st.lastSynthesis.prose}`;
+      }
+    }
+
+    function renderInspector(st) {
+      const container = document.getElementById('inspector-scroll');
+      if (activeTab === 'context') {
+        const c = st.compression;
+        container.innerHTML = `
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Token Compression Proof</span><span class="badge-ok">${c ? '-' + c.tokenSavingsPct + '% tokens' : '--'}</span></div>
+            <div class="kv-row"><span>Raw Prose Tokens / Bytes</span><span>${c?.rawTokens ?? 0} tok / ${c?.rawBytes ?? 0} B</span></div>
+            <div class="kv-row"><span>LoreScript Compressed</span><span>${c?.loreScriptTokens ?? 0} tok / ${c?.loreScriptBytes ?? 0} B</span></div>
+            <div class="kv-row"><span>Huginn @LORE_CONTEXT 1</span><span>${c?.loreContextTokens ?? 0} tok (${st.observerView.allowed ? 'Allowed' : 'Blocked'})</span></div>
+          </div>
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Huginn Epistemic @LORE_CONTEXT 1</span><span class="${st.observerView.secretVisible ? 'badge-warn' : 'badge-ok'}">${st.observerView.secretVisible ? 'SECRET VISIBLE' : 'SECRET STRIPPED'}</span></div>
+            <pre class="code">${escapeHtml(st.observerView.loreContextText || '(Fail-closed: observer has no epistemic link to this node)')}</pre>
+          </div>
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>LoreScript IR (From Textacy)</span><span></span></div>
+            <pre class="code">${escapeHtml(st.textacy?.loreScriptContext || '')}</pre>
+          </div>
+        `;
+        return;
+      }
+
+      if (activeTab === 'journal') {
+        const rows = st.journalTail.slice().reverse().map((ev) => `
+          <div class="kv-row">
+            <span>#${ev.seq} ${ev.type}</span>
+            <span style="color:var(--gold)">t${ev.tick} • ${ev.hash}</span>
+          </div>
+        `).join('');
+        container.innerHTML = `
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Cryptographic Hash Chain</span><span class="badge-ok">${st.journalValid ? 'VERIFIED' : 'INVALID'}</span></div>
+            <div class="kv-row"><span>Canonical Hash</span><span>${st.canonicalHash.slice(0, 18)}...</span></div>
+            <div class="kv-row"><span>Runtime Hash</span><span>${st.runtimeHash.slice(0, 18)}...</span></div>
+            <div class="kv-row"><span>Active Undo Batches</span><span>${st.mergedBatches.length}</span></div>
+          </div>
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Recent Journal Envelopes</span><span>${st.journalCount} total</span></div>
+            ${rows}
+          </div>
+        `;
+        return;
+      }
+
+      // Default tab: Brain Inspector
+      let html = '';
+      if (selectedNode.startsWith('branch-') && st.swarm?.branches) {
+        const idx = Number(selectedNode.split('-')[1]);
+        const b = st.swarm.branches[idx];
+        if (b) {
+          const badgeClass = b.score.verdict === 'overwhelming_success' ? 'badge-ok' : b.score.verdict === 'failed' ? 'badge-fail' : 'badge-warn';
+          html += `
+            <div class="telemetry-block">
+              <div class="telemetry-title"><span>${escapeHtml(b.name)}</span><span class="${badgeClass}">${b.score.totalScore}/100 (${b.score.verdict})</span></div>
+              <div class="kv-row"><span>Drive / Goal</span><span>${b.selectedDriveId ?? 'none'} → ${b.selectedGoalId ?? 'none'}</span></div>
+              <div class="kv-row"><span>Norn GOAP Chain</span><span>${b.planSteps.join(' -> ') || '(Blocked)'}</span></div>
+              <div class="kv-row"><span>Scores (G / S / E)</span><span>${b.score.goalScore} / ${b.score.safetyScore} / ${b.score.efficiencyScore}</span></div>
+              <pre class="code" style="margin-top:8px; color:#94a3b8;">${escapeHtml(b.score.reasons.join('\n'))}</pre>
+            </div>
+            <div class="telemetry-block">
+              <div class="telemetry-title"><span>Speculative Diffs on Branch</span><span>${b.changes.length} commits</span></div>
+              <pre class="code">${escapeHtml(JSON.stringify(b.changes.flatMap((c) => c.fieldDiffs), null, 2))}</pre>
+            </div>
+          `;
+        }
+      }
+
+      if (!html) {
+        const entitiesSummary = (st.textacy?.entities ?? [])
+          .map((e) => `${e.name} -> @${e.sig} (${Math.round(e.confidence * 100)}%)`)
+          .join('\n');
+        const winner = st.swarm?.branches?.find((b) => b.branchId === st.swarm?.winnerBranchId);
+        html += `
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Region: ${selectedNode.toUpperCase()}</span><span class="badge-ok">Stage: ${st.stage}</span></div>
+            <div class="kv-row"><span>Focal Entity</span><span>${escapeHtml(st.scenario.focalNuid)}</span></div>
+            <div class="kv-row"><span>Swarm Canon Safety</span><span>${st.swarm ? (st.swarm.mainCanonHashBefore === st.swarm.mainCanonHashAfter ? '0 Pollution' : 'Merged') : 'Idle'}</span></div>
+            <div class="kv-row"><span>Winning Branch</span><span>${winner ? `${winner.branchId} (${winner.score.totalScore}/100)` : 'Run swarm to compare'}</span></div>
+          </div>
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Textacy + 80-SIG Utility Classifier</span><span></span></div>
+            <pre class="code">${escapeHtml(entitiesSummary || 'No entities ingested')}</pre>
+          </div>
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Core Odin Parameters (Visible to Observer)</span><span></span></div>
+            <pre class="code">${escapeHtml(JSON.stringify(st.observerView.focalFields, null, 2))}</pre>
+          </div>
+        `;
+      }
+      container.innerHTML = html;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function applyState(st, animate = false) {
+      appState = st;
+      if (document.activeElement !== document.getElementById('raw-input')) {
+        document.getElementById('raw-input').value = st.rawText || '';
+      }
+      document.getElementById('scenario-select').value = st.scenario.id;
+      renderGraph(st);
+      renderInspector(st);
+      if (animate) animateStagePulses(st.stage);
+    }
+
+    document.querySelectorAll('.cortex-node').forEach((node) => {
+      node.addEventListener('click', () => {
+        document.querySelectorAll('.cortex-node').forEach((n) => n.classList.remove('selected'));
+        node.classList.add('selected');
+        selectedNode = node.getAttribute('data-node');
+        if (appState) renderInspector(appState);
+      });
+    });
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeTab = btn.getAttribute('data-tab');
+        if (appState) renderInspector(appState);
+      });
+    });
+
+    document.getElementById('observer-select').addEventListener('change', async () => {
+      applyState(await api('/api/state'));
+    });
+
+    document.getElementById('scenario-select').addEventListener('change', async (e) => {
+      applyState(await api('/api/reset', 'POST', { scenarioId: e.target.value }), true);
+    });
+
+    document.getElementById('btn-reset').addEventListener('click', async () => {
+      const scenarioId = document.getElementById('scenario-select').value;
+      applyState(await api('/api/reset', 'POST', { scenarioId }), true);
+    });
+
+    document.getElementById('btn-ingest').addEventListener('click', async () => {
+      const rawText = document.getElementById('raw-input').value;
+      applyState(await api('/api/ingest', 'POST', { rawText }), true);
+    });
+
+    document.getElementById('btn-swarm').addEventListener('click', async () => {
+      const st = await api('/api/swarm', 'POST', { seed: 42 });
+      selectedNode = 'branch-2';
+      applyState(st, true);
+    });
+
+    document.getElementById('btn-cherry').addEventListener('click', async () => {
+      const st = await api('/api/cherry-pick', 'POST', { adaptParameters: true });
+      applyState(st, true);
+    });
+
+    document.getElementById('btn-undo').addEventListener('click', async () => {
+      applyState(await api('/api/undo', 'POST', {}), true);
+    });
+
+    document.getElementById('btn-resynth').addEventListener('click', async () => {
+      applyState(await api('/api/synthesize', 'POST', { seed: Math.floor(Math.random() * 1000) }), false);
+    });
+
+    api('/api/state').then((st) => applyState(st, true));
+  </script>
+</body>
+</html>

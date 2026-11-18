@@ -1,0 +1,294 @@
+import {
+  LORE_CONTEXT_VERSION,
+  emptyLoreContext,
+  type LoreActiveEvent,
+  type LoreCanonicalFacts,
+  type LoreContextDiagnostic,
+  type LoreContextDocument,
+  type LoreContextEdge,
+  type LoreContextNode,
+  type LoreContextParseResult,
+  type LoreMemoryReference,
+  type LoreShadowBlock,
+  type LoreSimulationState,
+} from './types';
+
+const CONTEXT_DIRECTIVE = /^@(LORE_CONTEXT|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
+const KNOWN_DIRECTIVE = /^@([A-Z_]+)\b/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isScalar(value: unknown): value is string | number | boolean | null {
+  return value === null || typeof value === 'string' || typeof value === 'boolean'
+    || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function parseFacts(value: unknown): LoreCanonicalFacts | null {
+  if (value === undefined) return {};
+  if (!isRecord(value) || !Object.values(value).every(isScalar)) return null;
+  return { ...value } as LoreCanonicalFacts;
+}
+
+function parseJson(line: string, directive: string): unknown {
+  const raw = line.slice(directive.length).trim();
+  if (!raw) throw new Error('missing JSON payload');
+  return JSON.parse(raw) as unknown;
+}
+
+function parseNode(value: unknown): LoreContextNode | null {
+  if (!isRecord(value)) return null;
+  const { id, type, label } = value;
+  const facts = parseFacts(value.canonicalFacts);
+  const tags = value.tags ?? [];
+  const utilities = value.utilities ?? {};
+  if (
+    typeof id !== 'string' || !id.trim()
+    || typeof type !== 'string' || !type.trim()
+    || typeof label !== 'string' || !label.trim()
+    || facts === null
+    || !Array.isArray(tags) || !tags.every(tag => typeof tag === 'string' && tag.trim())
+    || !isRecord(utilities)
+    || !Object.entries(utilities).every(([key, score]) => (
+      key.trim() && typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 1
+    ))
+  ) return null;
+  return {
+    id: id.trim(),
+    type: type.trim(),
+    label: label.trim(),
+    canonicalFacts: facts,
+    tags: [...new Set(tags.map(tag => tag.trim()))].sort(),
+    utilities: Object.fromEntries(Object.entries(utilities).sort(([a], [b]) => a.localeCompare(b))) as Record<string, number>,
+  };
+}
+
+function parseEdge(value: unknown): LoreContextEdge | null {
+  if (!isRecord(value)) return null;
+  const { source, relation, target } = value;
+  const direction = value.direction ?? 'forward';
+  if (
+    typeof source !== 'string' || !source.trim()
+    || typeof relation !== 'string' || !relation.trim()
+    || typeof target !== 'string' || !target.trim()
+    || !['forward', 'reverse', 'bidirectional'].includes(String(direction))
+  ) return null;
+  const id = typeof value.id === 'string' && value.id.trim()
+    ? value.id.trim()
+    : `${source.trim()}::${relation.trim()}::${target.trim()}::${direction}`;
+  return {
+    id,
+    source: source.trim(),
+    relation: relation.trim(),
+    target: target.trim(),
+    direction: direction as LoreContextEdge['direction'],
+  };
+}
+
+function parseSimulationState(value: unknown): LoreSimulationState | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.cycleId !== 'string' || !value.cycleId.trim()
+    || !Number.isInteger(value.cycleIndex) || (value.cycleIndex as number) < 0
+    || !Number.isInteger(value.seed)
+  ) return null;
+  return {
+    cycleId: value.cycleId.trim(),
+    cycleIndex: value.cycleIndex as number,
+    seed: value.seed as number,
+  };
+}
+
+function parseActiveEvent(value: unknown): LoreActiveEvent | null {
+  if (!isRecord(value)) return null;
+  const facts = parseFacts(value.facts);
+  const participants = value.participantIds ?? [];
+  if (
+    typeof value.id !== 'string' || !value.id.trim()
+    || typeof value.type !== 'string' || !value.type.trim()
+    || typeof value.subjectId !== 'string' || !value.subjectId.trim()
+    || !Array.isArray(participants) || !participants.every(id => typeof id === 'string' && id.trim())
+    || facts === null
+  ) return null;
+  return {
+    id: value.id.trim(),
+    type: value.type.trim(),
+    subjectId: value.subjectId.trim(),
+    participantIds: [...new Set(participants.map(id => id.trim()))].sort(),
+    facts,
+  };
+}
+
+function parseMemoryReferences(value: unknown): LoreMemoryReference[] | null {
+  if (!Array.isArray(value)) return null;
+  const references: LoreMemoryReference[] = [];
+  for (const candidate of value) {
+    if (
+      !isRecord(candidate)
+      || typeof candidate.id !== 'string' || !candidate.id.trim()
+      || typeof candidate.summary !== 'string'
+      || !Array.isArray(candidate.sourceEventIds)
+      || !candidate.sourceEventIds.every(id => typeof id === 'string' && id.trim())
+       || (candidate.contextRevision !== undefined
+         && (!Number.isInteger(candidate.contextRevision) || (candidate.contextRevision as number) < 0))
+       || (candidate.provenance !== undefined
+         && (typeof candidate.provenance !== 'string' || !candidate.provenance.trim()))
+    ) return null;
+    const reference: LoreMemoryReference = {
+      id: candidate.id.trim(),
+      summary: candidate.summary,
+      sourceEventIds: [...new Set(candidate.sourceEventIds.map(id => id.trim()))].sort(),
+    };
+    if (candidate.contextRevision !== undefined) reference.contextRevision = candidate.contextRevision as number;
+    if (candidate.provenance !== undefined) reference.provenance = (candidate.provenance as string).trim();
+    references.push(reference);
+  }
+  return references;
+}
+
+export function parseLoreContext(text: string): LoreContextParseResult {
+  const lines = text.split(/\r?\n/);
+  const hasContextDirective = lines.some(line => CONTEXT_DIRECTIVE.test(line.trim()));
+  if (!hasContextDirective) {
+    return {
+      mode: 'legacy',
+      valid: true,
+      document: emptyLoreContext(),
+      diagnostics: [{
+        line: 1,
+        severity: 'warning',
+        code: 'LEGACY_CONTEXT',
+        message: 'No Lore context directives found; use the existing inline LoreScript parser.',
+      }],
+    };
+  }
+
+  const diagnostics: LoreContextDiagnostic[] = [];
+  const nodes: LoreContextNode[] = [];
+  const edges: LoreContextEdge[] = [];
+  const nodeIds = new Set<string>();
+  const edgeIds = new Set<string>();
+  let versionSeen = false;
+  let simulationState: LoreSimulationState | null = null;
+  let simulationStateSeen = false;
+  let activeEvent: LoreActiveEvent | null = null;
+  let activeEventSeen = false;
+  let memoryReferences: LoreMemoryReference[] = [];
+  let memoryReferencesSeen = false;
+  let shadowBlock: LoreShadowBlock | undefined;
+  let shadowBlockSeen = false;
+
+  const error = (line: number, code: LoreContextDiagnostic['code'], message: string) => {
+    diagnostics.push({ line, severity: 'error', code, message });
+  };
+
+  lines.forEach((sourceLine, index) => {
+    const lineNumber = index + 1;
+    const line = sourceLine.trim();
+    if (!line || line.startsWith('//')) return;
+    if (line.startsWith('@LORE_CONTEXT')) {
+      const match = /^@LORE_CONTEXT\s+(\d+)$/.exec(line);
+      if (!match) return error(lineNumber, 'UNSUPPORTED_VERSION', 'Expected @LORE_CONTEXT 1.');
+      if (versionSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Lore context version may appear only once.');
+      versionSeen = true;
+      if (Number(match[1]) !== LORE_CONTEXT_VERSION) {
+        error(lineNumber, 'UNSUPPORTED_VERSION', `Unsupported Lore context version ${match[1]}.`);
+      }
+      return;
+    }
+
+    const directive = CONTEXT_DIRECTIVE.exec(line)?.[1];
+    if (!directive) {
+      const unknown = KNOWN_DIRECTIVE.exec(line)?.[1];
+      if (unknown) error(lineNumber, 'UNKNOWN_DIRECTIVE', `Unknown context directive @${unknown}.`);
+      return;
+    }
+    try {
+      const value = parseJson(line, `@${directive}`);
+      if (directive === 'NODE') {
+        const node = parseNode(value);
+        if (!node) return error(lineNumber, 'INVALID_NODE', 'Node requires id, type, label, scalar canonicalFacts, string tags, and 0..1 utilities.');
+        if (nodeIds.has(node.id)) return error(lineNumber, 'DUPLICATE_NODE', `Duplicate node id ${node.id}.`);
+        nodeIds.add(node.id);
+        nodes.push(node);
+      } else if (directive === 'EDGES') {
+        const values = Array.isArray(value) ? value : [value];
+        for (const candidate of values) {
+          const edge = parseEdge(candidate);
+          if (!edge) {
+            error(lineNumber, 'INVALID_EDGE', 'Edge requires source, relation, target, and a valid direction.');
+            continue;
+          }
+          if (edgeIds.has(edge.id)) {
+            error(lineNumber, 'DUPLICATE_EDGE', `Duplicate edge id ${edge.id}.`);
+            continue;
+          }
+          edgeIds.add(edge.id);
+          edges.push(edge);
+        }
+      } else if (directive === 'SIMULATION_STATE') {
+        if (simulationStateSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Simulation state may appear only once.');
+        simulationStateSeen = true;
+        simulationState = parseSimulationState(value);
+        if (!simulationState) error(lineNumber, 'INVALID_SIMULATION_STATE', 'Simulation state requires cycleId, non-negative cycleIndex, and integer seed.');
+      } else if (directive === 'ACTIVE_EVENT') {
+        if (activeEventSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Active event may appear only once.');
+        activeEventSeen = true;
+        activeEvent = parseActiveEvent(value);
+        if (!activeEvent) error(lineNumber, 'INVALID_ACTIVE_EVENT', 'Active event requires id, type, subjectId, participantIds, and scalar facts.');
+      } else if (directive === 'MEMORY_REFERENCES') {
+        if (memoryReferencesSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Memory references may appear only once.');
+        memoryReferencesSeen = true;
+        const parsed = parseMemoryReferences(value);
+        if (!parsed) error(lineNumber, 'INVALID_MEMORY_REFERENCES', 'Memory references require id, summary, and sourceEventIds.');
+        else memoryReferences = parsed;
+      } else if (directive === 'SHADOW') {
+        if (shadowBlockSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Shadow block may appear only once.');
+        shadowBlockSeen = true;
+        if (
+          !isRecord(value) ||
+          typeof value.purpose !== 'string' ||
+          typeof value.systemNote !== 'string' ||
+          !isRecord(value.fields)
+        ) {
+          error(lineNumber, 'INVALID_SHADOW', 'Shadow block requires purpose, systemNote, and string fields.');
+        } else {
+          shadowBlock = {
+            purpose: value.purpose,
+            systemNote: value.systemNote,
+            fields: Object.fromEntries(
+              Object.entries(value.fields)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([k, v]) => [k, String(v ?? '')]),
+            ),
+          };
+        }
+      }
+    } catch (caught) {
+      error(lineNumber, 'MALFORMED_JSON', caught instanceof Error ? caught.message : 'Malformed JSON payload.');
+    }
+  });
+
+  if (!versionSeen) error(1, 'MISSING_VERSION', 'Context documents must begin with @LORE_CONTEXT 1.');
+  for (const edge of edges) {
+    if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
+      error(1, 'INVALID_EDGE', `Edge ${edge.id} references a missing node.`);
+    }
+  }
+  const document: LoreContextDocument = {
+    version: LORE_CONTEXT_VERSION,
+    nodes,
+    edges,
+    simulationState,
+    activeEvent,
+    memoryReferences,
+    ...(shadowBlock ? { shadowBlock } : {}),
+  };
+  return {
+    mode: 'context',
+    valid: !diagnostics.some(diagnostic => diagnostic.severity === 'error'),
+    document,
+    diagnostics,
+  };
+}

@@ -1,0 +1,267 @@
+// @target: /packages/core/src/sim/decisionPipeline.ts [new file] | @lang: typescript | @theory: Deterministic Agent Simulation & Fixed-Point Utility AI
+// @intent: Score drives in fixed-point milli-units, select drives with deterministic tie-breaking, and plan GOAP goals.
+
+import type { EventBus } from '../time/eventBus';
+import {
+  SIMULATION_CONTRACT_VERSION,
+  applyEffects,
+  clampUnit,
+  fingerprintFacts,
+  satisfiesAll,
+  type ActionDefinition,
+  type ActionPlan,
+  type FactState,
+  type GoalDefinition,
+  type PlanResult,
+  type SimulationCycle,
+  type UtilityDrive,
+  type UtilityScoreExplanation,
+} from './contracts';
+
+export interface DriveSelection {
+  selected: UtilityScoreExplanation | null;
+  scores: readonly UtilityScoreExplanation[];
+}
+
+function deterministicRank(seed: number, key: string): number {
+  let hash = seed | 0;
+  for (let index = 0; index < key.length; index += 1) {
+    hash = Math.imul(hash ^ key.charCodeAt(index), 0x45d9f3b);
+    hash ^= hash >>> 16;
+  }
+  return hash >>> 0;
+}
+
+export function scoreDrive(drive: UtilityDrive, facts: FactState): UtilityScoreExplanation {
+  const baseScoreMilli = Math.max(0, Math.min(1000, Math.round(clampUnit(drive.baseScore) * 1000)));
+  const baseScore = baseScoreMilli / 1000;
+  let totalWeightMilli = 1000;
+  let totalWeightedScoreMilli = baseScoreMilli;
+
+  const contributions = drive.considerations.map((consideration) => {
+    const matched = satisfiesAll(facts, [consideration.predicate]);
+    const weightMilli = Math.max(
+      0,
+      Number.isFinite(consideration.weight) ? Math.round(consideration.weight * 1000) : 0,
+    );
+    const scoreMilli = Math.max(
+      0,
+      Math.min(
+        1000,
+        Math.round(
+          clampUnit(matched ? consideration.scoreWhenTrue : consideration.scoreWhenFalse) * 1000,
+        ),
+      ),
+    );
+    const weightedScoreMilli = Math.floor((weightMilli * scoreMilli) / 1000);
+    totalWeightMilli += weightMilli;
+    totalWeightedScoreMilli += weightedScoreMilli;
+
+    return {
+      considerationId: consideration.id,
+      matched,
+      weight: weightMilli / 1000,
+      score: scoreMilli / 1000,
+      weightedScore: weightedScoreMilli / 1000,
+    };
+  });
+
+  const finalScoreMilli = Math.max(
+    0,
+    Math.min(1000, Math.floor((totalWeightedScoreMilli * 1000) / totalWeightMilli)),
+  );
+
+  return {
+    driveId: drive.id,
+    goalId: drive.goalId,
+    baseScore,
+    score: finalScoreMilli / 1000,
+    contributions,
+  };
+}
+
+export function selectDrive(
+  drives: readonly UtilityDrive[],
+  facts: FactState,
+  seed: number,
+): DriveSelection {
+  const scores = drives.map((drive) => scoreDrive(drive, facts));
+  const ranked = [...scores].sort((left, right) => {
+    const leftMilli = Math.round(left.score * 1000);
+    const rightMilli = Math.round(right.score * 1000);
+    if (rightMilli !== leftMilli) return rightMilli - leftMilli;
+    const rankDifference =
+      deterministicRank(seed, left.driveId) - deterministicRank(seed, right.driveId);
+    return rankDifference || left.driveId.localeCompare(right.driveId);
+  });
+  return {
+    selected: ranked[0] && Math.round(ranked[0].score * 1000) > 0 ? ranked[0] : null,
+    scores,
+  };
+}
+
+interface SearchNode {
+  facts: FactState;
+  steps: string[];
+  cost: number;
+}
+
+function makePlanId(
+  entityId: string,
+  cycleId: string,
+  goalId: string,
+  actionIds: readonly string[],
+): string {
+  return `plan:${entityId}:${cycleId}:${goalId}:${actionIds.join('>') || 'satisfied'}`;
+}
+
+export function planGoal(options: {
+  entityId: string;
+  cycle: SimulationCycle;
+  facts: FactState;
+  goal: GoalDefinition | undefined;
+  actions: readonly ActionDefinition[];
+  maxExploredStates?: number;
+}): PlanResult {
+  const { entityId, cycle, facts, goal } = options;
+  if (!goal) {
+    return {
+      ok: false,
+      failure: {
+        entityId,
+        cycleId: cycle.id,
+        goalId: 'unknown',
+        reason: 'unknown_goal',
+        exploredStates: 0,
+      },
+    };
+  }
+  if (satisfiesAll(facts, goal.desiredFacts)) {
+    return {
+      ok: false,
+      failure: {
+        entityId,
+        cycleId: cycle.id,
+        goalId: goal.id,
+        reason: 'goal_already_satisfied',
+        exploredStates: 0,
+      },
+    };
+  }
+
+  const actionById = new Map(options.actions.map((action) => [action.id, action]));
+  const orderedActions = [...options.actions].sort(
+    (left, right) => left.cost - right.cost || left.id.localeCompare(right.id),
+  );
+  const searchLimit = Math.max(1, options.maxExploredStates ?? 1_000);
+  const frontier: SearchNode[] = [{ facts, steps: [], cost: 0 }];
+  const bestCostByState = new Map([[fingerprintFacts(facts), 0]]);
+  let exploredStates = 0;
+
+  while (frontier.length > 0 && exploredStates < searchLimit) {
+    frontier.sort(
+      (left, right) =>
+        left.cost - right.cost || left.steps.join('>').localeCompare(right.steps.join('>')),
+    );
+    const current = frontier.shift()!;
+    exploredStates += 1;
+
+    for (const action of orderedActions) {
+      if (
+        !Number.isFinite(action.cost) ||
+        action.cost < 0 ||
+        !satisfiesAll(current.facts, action.preconditions)
+      ) {
+        continue;
+      }
+      const nextFacts = applyEffects(current.facts, action.effects);
+      const nextSteps = [...current.steps, action.id];
+      const nextCost = current.cost + action.cost;
+      if (satisfiesAll(nextFacts, goal.desiredFacts)) {
+        const plan: ActionPlan = {
+          contractVersion: SIMULATION_CONTRACT_VERSION,
+          id: makePlanId(entityId, cycle.id, goal.id, nextSteps),
+          entityId,
+          cycleId: cycle.id,
+          goalId: goal.id,
+          initialStateFingerprint: fingerprintFacts(facts),
+          steps: nextSteps.map((actionId) => ({
+            actionId,
+            cost: actionById.get(actionId)!.cost,
+          })),
+          totalCost: nextCost,
+        };
+        return { ok: true, plan };
+      }
+      const fingerprint = fingerprintFacts(nextFacts);
+      const knownCost = bestCostByState.get(fingerprint);
+      if (knownCost !== undefined && knownCost <= nextCost) continue;
+      bestCostByState.set(fingerprint, nextCost);
+      frontier.push({ facts: nextFacts, steps: nextSteps, cost: nextCost });
+    }
+  }
+
+  return {
+    ok: false,
+    failure: {
+      entityId,
+      cycleId: cycle.id,
+      goalId: goal.id,
+      reason: frontier.length > 0 ? 'search_limit_reached' : 'no_plan',
+      exploredStates,
+    },
+  };
+}
+
+export function validatePlan(
+  plan: ActionPlan,
+  facts: FactState,
+  actions: readonly ActionDefinition[],
+  fromStep = 0,
+): boolean {
+  if (fromStep === 0 && plan.initialStateFingerprint !== fingerprintFacts(facts)) return false;
+  const actionById = new Map(actions.map((action) => [action.id, action]));
+  let projected = facts;
+  for (let index = fromStep; index < plan.steps.length; index += 1) {
+    const action = actionById.get(plan.steps[index].actionId);
+    if (!action || !satisfiesAll(projected, action.preconditions)) return false;
+    projected = applyEffects(projected, action.effects);
+  }
+  return true;
+}
+
+export function runDecisionCycle(options: {
+  entityId: string;
+  cycle: SimulationCycle;
+  facts: FactState;
+  drives: readonly UtilityDrive[];
+  goals: readonly GoalDefinition[];
+  actions: readonly ActionDefinition[];
+  bus: EventBus;
+  maxExploredStates?: number;
+}): { selection: DriveSelection; planResult: PlanResult | null } {
+  const selection = selectDrive(options.drives, options.facts, options.cycle.seed);
+  options.bus.publish('simulation:utility_evaluated', {
+    entityId: options.entityId,
+    cycleId: options.cycle.id,
+    selectedDriveId: selection.selected?.driveId ?? null,
+    scores: selection.scores,
+  });
+  if (!selection.selected) return { selection, planResult: null };
+
+  const goal = options.goals.find((candidate) => candidate.id === selection.selected!.goalId);
+  const planResult = planGoal({
+    entityId: options.entityId,
+    cycle: options.cycle,
+    facts: options.facts,
+    goal,
+    actions: options.actions,
+    maxExploredStates: options.maxExploredStates,
+  });
+  if (planResult.ok === true) {
+    options.bus.publish('simulation:plan_created', planResult.plan);
+  } else if ('failure' in planResult) {
+    options.bus.publish('simulation:plan_failed', planResult.failure);
+  }
+  return { selection, planResult };
+}

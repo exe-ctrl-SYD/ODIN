@@ -1,0 +1,2741 @@
+// @target: /packages/core-store-json/src/index.ts [new file] | @lang: typescript | @theory: Data-Oriented Execution & Universal Container Persistence
+// @intent: Implement the extracted JSON-file persistence adapter (LoreDatabase, per-world database paths, and hash-chained journal persistence) backed by @workspace/core.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  InMemoryJournalStore,
+  createEngine,
+  evaluateLoreScript,
+  nexusUid,
+  rebuildWorldProjectionFromJournal,
+  resolveSigil,
+  verifyJournalHashChain,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type JournalEventEnvelope,
+  type JournalVerificationResult,
+  type LoreEngineInstance,
+} from '@workspace/core';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export type CreativeDiscipline =
+  | 'narrative'
+  | 'mechanics'
+  | 'worldbuilding'
+  | 'encounters'
+  | 'assets'
+  | 'playtesting'
+  | 'other';
+
+export type TaskStatus = 'backlog' | 'in_progress' | 'review' | 'done';
+export type TaskPriority = 'low' | 'medium' | 'high' | 'critical';
+export type TaskSourceOrigin = 'manual' | 'vault_import' | 'unresolved_wikilink' | 'todo_tag' | 'empty_field';
+
+export interface ProjectTaskRecord {
+  id: string;
+  projectId?: string;
+  title: string;
+  description?: string;
+  completed: boolean;
+  status: TaskStatus;
+  priority: TaskPriority;
+  discipline: CreativeDiscipline;
+  milestone?: string;
+  targetEntityId?: string | number;
+  targetEntityTitle?: string;
+  targetChapterId?: string;
+  targetChapterTitle?: string;
+  targetWordCount?: number;
+  currentWordCount?: number;
+  sourceOrigin?: TaskSourceOrigin;
+  tags?: string[];
+  dueDate?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskAutoScanResults {
+  unlinkedWikilinks: Array<{ targetName: string; sourceEntryTitle: string; sourceEntryId: number }>;
+  incompleteCards: Array<{ entryId: number; title: string; type: string; missingFields: string[] }>;
+  markdownTodos: Array<{ text: string; sourceTitle: string; sourceId: number }>;
+  suggestedTasks: Partial<ProjectTaskRecord>[];
+}
+
+export interface CinematicSceneRecord {
+  id: string;
+  canvasKey: string;
+  title: string;
+  description: string;
+  nodes: any[];
+  edges: any[];
+  variables: Record<string, any>;
+  entryRefs: number[];
+  mediaRefs: string[];
+  startNodeId: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublishedManifestRecord {
+  id: string;
+  title: string;
+  description: string;
+  icon: string;
+  colorTheme?: string;
+  isEnabled: boolean;
+  type?: 'cinematic' | 'sandbox' | 'ruleset' | 'starter-kit';
+  isPremium?: boolean;
+  templatePayload?: any;
+  version?: string;
+  entryCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+  [key: string]: any;
+}
+
+export interface SetRecord {
+  id: number;
+  name: string;
+  createdAt: string;
+}
+
+export interface DeckRecord {
+  id: number;
+  name: string;
+  description: string;
+  tags: string[];
+  pinnedEntryId: number | null;
+  setId: number | null;
+  canvasX: number | null;
+  canvasY: number | null;
+  width: number | null;
+  height: number | null;
+  createdAt: string;
+}
+
+export interface EntryRecord {
+  id: number;
+  title: string;
+  body: string;
+  color: string;
+  x: number;
+  y: number;
+  width: number | null;
+  height: number | null;
+  deckId: number | null;
+  setId: number | null;
+  type: string;
+  tags: string[];
+  content: string;
+  isPinned: boolean;
+  deckSlotIndex: number | null;
+  sourceEntryId: number | null;
+  fields: Record<string, any>;
+  components?: Record<string, any>;
+  version: number;
+  deletedAt: string | null;
+  isPlacedOnTabletop: boolean;
+  rulesetId: string | null;
+  computedState: { bindings: Record<string, unknown>; errors: unknown[] };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConnectionRecord {
+  id: number;
+  sourceId: number;
+  targetId: number;
+  type: string;
+  label: string;
+  isBidirectional: boolean;
+  routing?: 'curved' | 'squared' | 'straight';
+  lineStyle?: 'solid' | 'dashed' | 'dotted' | 'double';
+  animated?: boolean;
+  flowType?: 'directed' | 'bidirectional' | 'divergent' | 'merging';
+  color?: string;
+  createdAt: string;
+}
+
+export interface CanvasObjectRecord {
+  id: number;
+  type: string;
+  label: string;
+  canvasX: number;
+  canvasY: number;
+  width: number | null;
+  height: number | null;
+  data: Record<string, unknown>;
+  version?: number;
+  canvasKey?: string;
+  createdAt: string;
+}
+
+export interface TagRecord {
+  id: number;
+  name: string;
+  aiModifiers?: Record<string, number>;
+  logicSnippet?: string;
+  description?: string;
+  category?: string;
+  color?: string;
+  createdAt: string;
+}
+
+export interface TagModifierRecord {
+  stat: string;
+  operation: 'add' | 'multiply' | 'set' | 'min' | 'max';
+  value: number;
+}
+
+export interface TagDefinitionRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  category: 'physical' | 'mental' | 'social' | 'location' | 'condition' | 'faction' | string;
+  color: string;
+  description: string;
+  modifiers: TagModifierRecord[];
+  conflicts: string[];
+  requires: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LinkTypeRecord {
+  id: number;
+  name: string;
+  createdAt: string;
+}
+
+export interface MapRecord {
+  id: string;
+  title: string;
+  name: string;
+  description: string;
+  scaleType: string;
+  gridType: string;
+  gridSize: number;
+  backgroundData: Record<string, unknown>;
+  parentMapId: string | null;
+  projectId: string | null;
+  scale: number;
+  width: number;
+  height: number;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MapPinRecord {
+  id: string;
+  mapId: string;
+  entityId: string | number | null;
+  title: string;
+  label: string;
+  x: number;
+  y: number;
+  icon: string | null;
+  childMapId: string | null;
+  tags: string[];
+  color: string | null;
+  createdAt: string;
+}
+
+export interface BookRecord {
+  id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  bookType: string;
+  coverData: any;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  chapters?: BookChapterRecord[];
+}
+
+export interface BookChapterRecord {
+  id: string;
+  bookId: string;
+  title: string;
+  description: string;
+  position: number;
+  createdAt: string;
+  updatedAt: string;
+  blocks?: BookBlockRecord[];
+}
+
+export interface BookBlockRecord {
+  id: string;
+  chapterId: string;
+  blockType: string;
+  position: number;
+  content: any;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MapZoneRecord {
+  id: string;
+  mapId: string;
+  title: string;
+  label: string;
+  polygonPoints: Array<{ x: number; y: number }>;
+  polygon: Array<{ x: number; y: number }>;
+  fillColor: string | null;
+  color: string | null;
+  inheritableTags: string[];
+  entityId?: string | null;
+  createdAt: string;
+}
+
+export interface LoreScriptDoc {
+  id: string;
+  title: string;
+  rawText: string;
+  updatedAt: number;
+  languageVersion?: '3.0';
+  revision?: number;
+  checksum?: string;
+}
+
+export interface LoreScriptVar {
+  name: string;
+  value: number;
+  updatedAt: number;
+}
+
+export interface LoreScriptTask {
+  id: string;
+  documentId: string;
+  text: string;
+  status: string;
+  position: number;
+  updatedAt: number;
+}
+
+export interface LoreScriptStat {
+  id: string;
+  documentId: string;
+  value: number;
+  position: number;
+  updatedAt: number;
+}
+
+export interface MediaAsset {
+  storageKey: string;
+  mimeType: string;
+  dataBase64: string;
+  entryId: number | null;
+  createdAt: string;
+}
+
+export interface LoreDatabaseOptions {
+  dbPath?: string;
+  journalPath?: string;
+}
+
+export function getDatabaseDirectory(): string {
+  const canvasDir = path.resolve(process.cwd(), 'artifacts/canvas-app');
+  if (fs.existsSync(canvasDir) && fs.statSync(canvasDir).isDirectory()) {
+    return canvasDir;
+  }
+  return process.cwd();
+}
+
+export function getDatabasePath(worldId: string): string {
+  const dir = getDatabaseDirectory();
+  const safeId = String(worldId || 'default').replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
+  const filename = safeId === 'default' ? 'local_database.json' : `local_database_${safeId}.json`;
+  return path.resolve(dir, filename);
+}
+
+export function getJournalPathFromDatabasePath(dbPath: string): string {
+  if (dbPath.endsWith('.json')) {
+    return `${dbPath.slice(0, -5)}.journal.json`;
+  }
+  return `${dbPath}.journal.json`;
+}
+
+export function getJournalPath(worldId: string): string {
+  return getJournalPathFromDatabasePath(getDatabasePath(worldId));
+}
+
+export class LoreDatabase {
+  private sets: SetRecord[] = [];
+  private decks: DeckRecord[] = [];
+  private entries: EntryRecord[] = [];
+  private connections: ConnectionRecord[] = [];
+  private canvasObjects: CanvasObjectRecord[] = [];
+  private tags: TagRecord[] = [];
+  private tagDefinitions: TagDefinitionRecord[] = [];
+  private linkTypes: LinkTypeRecord[] = [];
+  private maps: MapRecord[] = [];
+  private mapPins: MapPinRecord[] = [];
+  private mapZones: MapZoneRecord[] = [];
+  private mediaAssets: Map<string, MediaAsset> = new Map();
+  private cinematicScenes: CinematicSceneRecord[] = [];
+
+  private publishedManifests: PublishedManifestRecord[] = [];
+
+  private loreScriptGeneration = 0;
+  private loreScriptDocuments: LoreScriptDoc[] = [];
+  private loreScriptVariables: LoreScriptVar[] = [];
+  private loreScriptTasks: LoreScriptTask[] = [];
+  private loreScriptStats: LoreScriptStat[] = [];
+
+  private projectTasks: ProjectTaskRecord[] = [];
+
+  private books: BookRecord[] = [];
+  private bookChapters: BookChapterRecord[] = [];
+  private bookBlocks: BookBlockRecord[] = [];
+
+  private nextSetId = 1;
+  private nextDeckId = 1;
+  private nextEntryId = 1;
+  private nextConnectionId = 1;
+  private nextCanvasObjectId = 1;
+  private nextTagId = 1;
+  private nextLinkTypeId = 1;
+  private nextCinematicSceneId = 1;
+
+  private catalogPayload: unknown = null;
+
+  private dbPath: string;
+  private journalPath: string;
+
+  private logicalTick = 0;
+  private journalStore: InMemoryJournalStore;
+  private engine: LoreEngineInstance;
+  private entryIdToCoreNuid = new Map<number, string>();
+  private coreNuidToEntryId = new Map<string, number>();
+  private lastJournalVerification: JournalVerificationResult = {
+    valid: true,
+    count: 0,
+    headHash: '0000000000000000000000000000000000000000000000000000000000000000',
+  };
+
+  public worldId: string;
+  public worldName: string = '';
+
+  constructor(worldId: string = 'default', options: LoreDatabaseOptions = {}) {
+    this.worldId = worldId;
+    this.dbPath = options.dbPath ?? getDatabasePath(worldId);
+    this.journalPath = options.journalPath ?? getJournalPathFromDatabasePath(this.dbPath);
+    this.journalStore = new InMemoryJournalStore();
+    this.engine = createEngine({
+      journal: this.journalStore,
+      clock: () => {
+        this.logicalTick += 1;
+        return this.logicalTick;
+      },
+    });
+    this.loadCatalog();
+    if (!this.loadState()) {
+      if (worldId === 'default' && !options.dbPath) {
+        this.seedDefaultData();
+      } else {
+        this.resetToFresh();
+      }
+    }
+  }
+
+  public getEngine(): LoreEngineInstance {
+    return this.engine;
+  }
+
+  public getDatabaseFilePath(): string {
+    return this.dbPath;
+  }
+
+  public getJournalFilePath(): string {
+    return this.journalPath;
+  }
+
+  public getJournalEvents(sinceSeq = 0): JournalEventEnvelope[] {
+    return this.engine.journal.list(this.worldId, sinceSeq) as JournalEventEnvelope[];
+  }
+
+  public verifyJournal(): JournalVerificationResult {
+    const events = this.getJournalEvents();
+    this.lastJournalVerification = verifyJournalHashChain(events);
+    return this.lastJournalVerification;
+  }
+
+  public replayJournal(toSeq?: number): ReturnType<LoreEngineInstance['queries']['replay']> {
+    return this.engine.queries.replay({ worldId: this.worldId, toSeq });
+  }
+
+  public getChanges(filter?: {
+    sinceSeq?: number;
+    actor?: string;
+    batchId?: string;
+    nuid?: string;
+    includeUndone?: boolean;
+  }) {
+    return this.engine.queries.changes.list({ worldId: this.worldId, ...filter });
+  }
+
+  public undoChange(targetId: string, actor = 'creator', cascade = false) {
+    return this.engine.commands.change.undo({ worldId: this.worldId, actor, targetId, cascade });
+  }
+
+  public redoChange(targetId: string, actor = 'creator') {
+    return this.engine.commands.change.redo({ worldId: this.worldId, actor, targetId });
+  }
+
+  public getProposals(status?: 'pending' | 'approved' | 'rejected' | 'archived') {
+    return this.engine.queries.proposals.list({ worldId: this.worldId, status });
+  }
+
+  public getWhispers(includeDismissed = false) {
+    return this.engine.queries.whispers.list({ worldId: this.worldId, includeDismissed });
+  }
+
+  public importBrowserStorage(
+    payload: Parameters<LoreEngineInstance['commands']['migration']['importBrowserStorage']>[0]['payload'],
+    actor = 'creator',
+  ) {
+    return this.engine.commands.migration.importBrowserStorage({ worldId: this.worldId, actor, payload });
+  }
+
+  public advanceTime(ticks: number, actor = 'creator', reason: 'step' | 'live' | 'catch-up' | 'narrative' = 'step') {
+    return this.engine.commands.time.advance({ worldId: this.worldId, actor, ticks, reason });
+  }
+
+  public getEcsStateCache() {
+    return this.engine.queries.time.ecsState({ worldId: this.worldId });
+  }
+
+  public clearEcsStateCache(): void {
+    this.engine.commands.time.deleteEcsCache({ worldId: this.worldId });
+  }
+
+  public migrateComponents(actor = 'creator', mode?: 'outline' | 'discovery' | 'world') {
+    const res = this.engine.commands.entity.migrateWorldComponents({ worldId: this.worldId, actor, mode });
+    const world = this.engine.store.getWorld(this.worldId);
+    for (const entry of this.entries) {
+      const nuid = this.resolveCoreNuid(entry);
+      const card = world.cards.get(nuid);
+      if (card && !card.deleted) {
+        if (card.components !== undefined) {
+          entry.components = JSON.parse(JSON.stringify(card.components));
+        }
+        entry.fields = { ...card.fields };
+        entry.version = card.version;
+      } else if (!card && entry.deletedAt === null) {
+        entry.deletedAt = new Date().toISOString();
+      }
+    }
+    return res;
+  }
+
+  private resolveCoreNuid(entry: EntryRecord): string {
+    const existing = this.entryIdToCoreNuid.get(entry.id);
+    if (existing) return existing;
+
+    const rawNuid = String(
+      entry.fields?.nexus_uid ||
+        nexusUid({
+          id: entry.id,
+          title: entry.title ?? '',
+          type: entry.type ?? 'CHA',
+          fields: entry.fields,
+        }),
+    );
+
+    const owner = this.coreNuidToEntryId.get(rawNuid);
+    const uniqueNuid = owner === undefined || owner === entry.id ? rawNuid : `${rawNuid}#${entry.id}`;
+    this.entryIdToCoreNuid.set(entry.id, uniqueNuid);
+    this.coreNuidToEntryId.set(uniqueNuid, entry.id);
+    return uniqueNuid;
+  }
+
+  private toCoreCardRecord(entry: EntryRecord): CoreCardRecord {
+    const nuid = this.resolveCoreNuid(entry);
+    const parentRaw = entry.fields?.parent_container_id;
+    const factionRaw = entry.fields?.faction;
+    return {
+      id: entry.id,
+      nuid,
+      title: entry.title ?? '',
+      type: entry.type ?? 'CHA',
+      sig: resolveSigil(entry.type ?? 'CHA'),
+      tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+      content: entry.content ?? '',
+      fields: { ...(entry.fields ?? {}) },
+      ...(entry.components !== undefined ? { components: JSON.parse(JSON.stringify(entry.components)) } : {}),
+      parentPlaceNuid: typeof parentRaw === 'string' && parentRaw.trim() ? parentRaw : null,
+      factionId: typeof factionRaw === 'string' && factionRaw.trim() ? factionRaw : null,
+      version: entry.version ?? 1,
+      deleted: entry.deletedAt !== null,
+    };
+  }
+
+  private toCoreLinkRecord(conn: ConnectionRecord): CoreLinkRecord {
+    const src = this.entryIdToCoreNuid.get(conn.sourceId) ?? String(conn.sourceId);
+    const tgt = this.entryIdToCoreNuid.get(conn.targetId) ?? String(conn.targetId);
+    return {
+      id: `conn-${conn.id}`,
+      sourceNuid: src,
+      targetNuid: tgt,
+      relationshipType: conn.type || 'lore',
+      isBidirectional: Boolean(conn.isBidirectional),
+      isSecret: false,
+    };
+  }
+
+  private rebuildCoreEngineFromLoadedState(): void {
+    this.logicalTick = 0;
+    this.entryIdToCoreNuid.clear();
+    this.coreNuidToEntryId.clear();
+    this.journalStore = new InMemoryJournalStore();
+    this.engine = createEngine({
+      journal: this.journalStore,
+      clock: () => {
+        this.logicalTick += 1;
+        return this.logicalTick;
+      },
+    });
+
+    for (const entry of this.entries) {
+      const card = this.toCoreCardRecord(entry);
+      this.engine.store.upsertCard(this.worldId, card, {
+        replaceFields: true,
+        preserveVersion: true,
+      });
+    }
+    for (const conn of this.connections) {
+      this.engine.store.addLink(this.worldId, this.toCoreLinkRecord(conn));
+    }
+
+    if (fs.existsSync(this.journalPath)) {
+      try {
+        const journalRaw = fs.readFileSync(this.journalPath, 'utf-8');
+        const verification = this.journalStore.importJson(this.worldId, journalRaw);
+        this.lastJournalVerification = verification;
+        if (verification.valid) {
+          const events = this.getJournalEvents();
+          const maxTick = events.reduce((acc, ev) => Math.max(acc, ev.tick), 0);
+          this.logicalTick = Math.max(this.logicalTick, maxTick, events.length);
+          const world = this.engine.store.getWorld(this.worldId);
+          const replayed = rebuildWorldProjectionFromJournal(this.worldId, events);
+          world.tick = Math.max(replayed.tick, this.logicalTick);
+          world.settings = {
+            ...replayed.settings,
+            markSet: [...replayed.settings.markSet],
+            retiredNuids: [...replayed.settings.retiredNuids],
+          };
+          world.personas = new Map(replayed.personas);
+          world.proposals = new Map(replayed.proposals);
+          world.backlog = new Map(replayed.backlog);
+          world.whispers = new Map(replayed.whispers);
+          world.changes = replayed.changes.map((c) => ({ ...c }));
+          world.nuidAliases = new Map(replayed.nuidAliases);
+          world.runtimeTrackers = new Map(
+            Array.from(replayed.runtimeTrackers.entries()).map(([k, v]) => [
+              k,
+              JSON.parse(JSON.stringify(v)),
+            ]),
+          );
+          world.scheduledEvents = new Map(
+            Array.from(replayed.scheduledEvents.entries()).map(([k, v]) => [k, { ...v }]),
+          );
+          world.runtimeState = JSON.parse(JSON.stringify(replayed.runtimeState));
+          world.narrations = replayed.narrations.map((n) => ({
+            ...n,
+            sourceEventIds: [...n.sourceEventIds],
+          }));
+          world.mcpToolAudit = replayed.mcpToolAudit.map((m) => ({ ...m }));
+          for (const [nuid, rCard] of replayed.cards.entries()) {
+            const cur = world.cards.get(nuid);
+            if (cur && rCard.components !== undefined) {
+              cur.components = JSON.parse(JSON.stringify(rCard.components));
+            }
+          }
+        }
+        return;
+      } catch {
+        this.lastJournalVerification = {
+          valid: false,
+          count: 0,
+          headHash: '0000000000000000000000000000000000000000000000000000000000000000',
+          error: 'Failed to read persisted journal JSON',
+        };
+        return;
+      }
+    }
+
+    this.engine.commands.world.importGenesis({
+      worldId: this.worldId,
+      actor: 'system:genesis',
+      idempotencyKey: `genesis:${this.worldId}`,
+    });
+    this.lastJournalVerification = this.verifyJournal();
+  }
+
+  public resetToFresh(): void {
+    this.sets = [];
+    this.decks = [];
+    this.entries = [];
+    this.connections = [];
+    this.canvasObjects = [];
+    this.books = [];
+    this.bookChapters = [];
+    this.bookBlocks = [];
+    this.mediaAssets.clear();
+    this.cinematicScenes = [];
+    this.loreScriptDocuments = [];
+    this.loreScriptVariables = [];
+    this.loreScriptTasks = [];
+    this.loreScriptStats = [];
+    this.projectTasks = [];
+    this.nextSetId = 1;
+    this.nextDeckId = 1;
+    this.nextEntryId = 1;
+    this.nextConnectionId = 1;
+    this.nextCanvasObjectId = 1;
+    this.logicalTick = 0;
+    this.entryIdToCoreNuid.clear();
+    this.coreNuidToEntryId.clear();
+    this.journalStore = new InMemoryJournalStore();
+    this.engine = createEngine({
+      journal: this.journalStore,
+      clock: () => {
+        this.logicalTick += 1;
+        return this.logicalTick;
+      },
+    });
+    this.engine.commands.world.importGenesis({
+      worldId: this.worldId,
+      actor: 'system:reset',
+      idempotencyKey: `reset:${this.worldId}`,
+    });
+    this.lastJournalVerification = this.verifyJournal();
+    this.saveState();
+  }
+
+  public saveState(): void {
+    const state = {
+      worldId: this.worldId,
+      worldName: this.worldName || this.worldId,
+      sets: this.sets,
+      decks: this.decks,
+      entries: this.entries,
+      connections: this.connections,
+      canvasObjects: this.canvasObjects,
+      tags: this.tags,
+      tagDefinitions: this.tagDefinitions,
+      linkTypes: this.linkTypes,
+
+      books: this.books,
+      bookChapters: this.bookChapters,
+      bookBlocks: this.bookBlocks,
+
+      maps: this.maps,
+      mapPins: this.mapPins,
+      mapZones: this.mapZones,
+      mediaAssets: Array.from(this.mediaAssets.entries()),
+      cinematicScenes: this.cinematicScenes,
+      publishedManifests: this.publishedManifests,
+      loreScriptGeneration: this.loreScriptGeneration,
+      loreScriptDocuments: this.loreScriptDocuments,
+      loreScriptVariables: this.loreScriptVariables,
+      loreScriptTasks: this.loreScriptTasks,
+      loreScriptStats: this.loreScriptStats,
+      projectTasks: this.projectTasks,
+      nextSetId: this.nextSetId,
+      nextDeckId: this.nextDeckId,
+      nextEntryId: this.nextEntryId,
+      nextConnectionId: this.nextConnectionId,
+      nextCanvasObjectId: this.nextCanvasObjectId,
+      nextTagId: this.nextTagId,
+      nextLinkTypeId: this.nextLinkTypeId,
+      nextCinematicSceneId: this.nextCinematicSceneId,
+    };
+    try {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      fs.writeFileSync(this.dbPath, JSON.stringify(state, null, 2));
+      fs.writeFileSync(this.journalPath, this.journalStore.exportJson(this.worldId));
+    } catch (e) {
+      console.error('Failed to save state to local_database.json', e);
+    }
+  }
+
+  public exportSnapshot(): Record<string, unknown> {
+    return {
+      worldId: this.worldId,
+      exportedAt: new Date().toISOString(),
+      sets: this.sets,
+      decks: this.decks,
+      entries: this.entries,
+      connections: this.connections,
+      canvasObjects: this.canvasObjects,
+      tags: this.tags,
+      tagDefinitions: this.tagDefinitions,
+      linkTypes: this.linkTypes,
+      books: this.books,
+      bookChapters: this.bookChapters,
+      bookBlocks: this.bookBlocks,
+      maps: this.maps,
+      mapPins: this.mapPins,
+      mapZones: this.mapZones,
+      mediaAssets: Array.from(this.mediaAssets.entries()),
+      cinematicScenes: this.cinematicScenes,
+      publishedManifests: this.publishedManifests,
+      loreScriptGeneration: this.loreScriptGeneration,
+      loreScriptDocuments: this.loreScriptDocuments,
+      loreScriptVariables: this.loreScriptVariables,
+      loreScriptTasks: this.loreScriptTasks,
+      loreScriptStats: this.loreScriptStats,
+      projectTasks: this.projectTasks,
+    };
+  }
+
+  private loadState(): boolean {
+    if (fs.existsSync(this.dbPath)) {
+      try {
+        const raw = fs.readFileSync(this.dbPath, 'utf-8');
+        const state = JSON.parse(raw);
+        this.worldName = state.worldName || '';
+        this.sets = state.sets || [];
+        this.decks = state.decks || [];
+        this.entries = state.entries || [];
+        this.connections = state.connections || [];
+        this.canvasObjects = state.canvasObjects || [];
+        this.tags = state.tags || [];
+        this.tagDefinitions = state.tagDefinitions || [];
+        this.linkTypes = state.linkTypes || [];
+
+        this.books = state.books || [];
+        this.bookChapters = state.bookChapters || [];
+        this.bookBlocks = state.bookBlocks || [];
+
+        this.maps = state.maps || [];
+        this.mapPins = state.mapPins || [];
+        this.mapZones = state.mapZones || [];
+        this.mediaAssets = new Map(state.mediaAssets || []);
+        this.cinematicScenes = state.cinematicScenes || [];
+        this.publishedManifests = state.publishedManifests || [];
+        this.loreScriptGeneration = state.loreScriptGeneration || 0;
+        this.loreScriptDocuments = state.loreScriptDocuments || [];
+        this.loreScriptVariables = state.loreScriptVariables || [];
+        this.loreScriptTasks = state.loreScriptTasks || [];
+        this.loreScriptStats = state.loreScriptStats || [];
+        this.projectTasks = state.projectTasks || [];
+        this.nextSetId = state.nextSetId || 1;
+        this.nextDeckId = state.nextDeckId || 1;
+        this.nextEntryId = state.nextEntryId || 1;
+        this.nextConnectionId = state.nextConnectionId || 1;
+        this.nextCanvasObjectId = state.nextCanvasObjectId || 1;
+        this.nextTagId = state.nextTagId || 1;
+        this.nextLinkTypeId = state.nextLinkTypeId || 1;
+        this.nextCinematicSceneId = state.nextCinematicSceneId || 1;
+
+        const defaultManifests = [
+          { id: 'genesis', title: 'Scenario: Genesis', description: 'An immersive onboarding campaign. Awaken in the void, build your avatar, and dominate reality.', icon: 'Skull', colorTheme: 'amber', isEnabled: true, type: 'cinematic' },
+          { id: 'sandbox', title: 'Sandbox', description: 'A blank canvas. Open the Forge, define the rules of physics, and build a world from scratch.', icon: 'Sparkles', colorTheme: 'blue', isEnabled: true, type: 'sandbox' },
+          { id: 'fantasy-starter', title: 'Starter Kit: Fantasy', description: 'A comprehensive foundational manifest containing base lore cards for classic fantasy monsters, playable races, basic classes, and standard items.', icon: 'Swords', colorTheme: 'emerald', isEnabled: true, type: 'sandbox' },
+        ];
+        defaultManifests.forEach((dm) => {
+          if (!this.publishedManifests.find((m) => m.id === dm.id)) {
+            this.publishedManifests.push(dm as any);
+          }
+        });
+
+        if (this.projectTasks.length === 0) {
+          const now = new Date().toISOString();
+          this.projectTasks = [
+            {
+              id: 'task-seed-1',
+              projectId: this.worldId,
+              title: 'Draft Act I Climax: Breach of the Sunken Gate',
+              description: 'Detail the dramatic arrival at the flooded sanctuary and the confrontation with the Frost Remnants.',
+              completed: false,
+              status: 'in_progress',
+              priority: 'high',
+              discipline: 'narrative',
+              milestone: 'Act I: The Sunken Gate',
+              targetEntityTitle: "Kaelen's Hold",
+              targetWordCount: 1500,
+              currentWordCount: 450,
+              sourceOrigin: 'manual',
+              tags: ['climax', 'prose', 'encounter'],
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: 'task-seed-2',
+              projectId: this.worldId,
+              title: 'Balance Frost Goblin Pack Tactics & Cold Hazard',
+              description: 'Tune AC, HP, and the hypothermia saving throw DC for low-level party survival.',
+              completed: false,
+              status: 'review',
+              priority: 'critical',
+              discipline: 'mechanics',
+              milestone: 'Act I: The Sunken Gate',
+              targetEntityTitle: 'Frost Goblin',
+              sourceOrigin: 'manual',
+              tags: ['statblock', 'dnd35', 'balance'],
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: 'task-seed-3',
+              projectId: this.worldId,
+              title: "Map the Smuggler's Sea Caverns",
+              description: 'Layout tidal rooms, submerged chests, and line-of-sight obstacles for the tactical grid.',
+              completed: false,
+              status: 'backlog',
+              priority: 'medium',
+              discipline: 'encounters',
+              milestone: 'Act II: Archipelago',
+              sourceOrigin: 'manual',
+              tags: ['map', 'tactical', 'hazards'],
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: 'task-seed-4',
+              projectId: this.worldId,
+              title: 'Define Heraldic Standards for the High Sun Order',
+              description: 'Establish the solar heraldry, crest colors, and formal mottoes of the five paladin houses.',
+              completed: true,
+              status: 'done',
+              priority: 'low',
+              discipline: 'worldbuilding',
+              milestone: 'World Lore Foundation',
+              sourceOrigin: 'manual',
+              tags: ['lore', 'heraldry', 'factions'],
+              createdAt: now,
+              updatedAt: now,
+            },
+          ];
+        }
+
+        this.rebuildCoreEngineFromLoadedState();
+        return true;
+      } catch (e) {
+        console.error('Failed to load state from local_database.json', e);
+      }
+    }
+    return false;
+  }
+
+  private loadCatalog(): void {
+    const candidatePaths = [
+      path.resolve(process.cwd(), 'artifacts/api-server/python/resources/toolkit-catalog.v1.json'),
+      path.resolve(process.cwd(), 'python/resources/toolkit-catalog.v1.json'),
+      path.resolve(process.cwd(), 'packages/core/src/cards/toolkit-catalog.v1.json'),
+      path.resolve(MODULE_DIR, '../../../artifacts/api-server/python/resources/toolkit-catalog.v1.json'),
+      path.resolve(MODULE_DIR, '../../core/src/cards/toolkit-catalog.v1.json'),
+    ];
+
+    for (const p of candidatePaths) {
+      if (fs.existsSync(p)) {
+        try {
+          const raw = fs.readFileSync(p, 'utf-8');
+          this.catalogPayload = JSON.parse(raw);
+          return;
+        } catch (e) {
+          console.error('Failed to read catalog from', p, e);
+        }
+      }
+    }
+
+    this.catalogPayload = {
+      manifest: { name: 'LoreEngine Toolkit', version: '1.0.0' },
+      categories: [
+        'Cosmic Bodies',
+        'Locations',
+        'Species / Ecosystems',
+        'Lore & History',
+        'Society & Civilization',
+        'Magic & Items',
+        'Characters',
+        'Narrative',
+        'TTRPG Homebrew',
+      ],
+      types: [
+        {
+          sig: 'SEC',
+          label: 'Sector / Cluster',
+          category: 'Cosmic Bodies',
+          sourceHeading: 'The Galactic Atlas (SEC)',
+          sections: [],
+        },
+        {
+          sig: 'CHA',
+          label: 'Character',
+          category: 'Characters',
+          sourceHeading: 'Dramatis Personae (CHA)',
+          sections: [],
+        },
+        {
+          sig: 'LOC',
+          label: 'Location',
+          category: 'Locations',
+          sourceHeading: 'Cartography & Locations (LOC)',
+          sections: [],
+        },
+      ],
+    };
+  }
+
+  private seedDefaultData(): void {
+    const defaultLinkTypes = ['lore', 'reference', 'relationship', 'logic', 'ally', 'rival', 'parent', 'child'];
+    for (const name of defaultLinkTypes) {
+      this.linkTypes.push({
+        id: this.nextLinkTypeId++,
+        name,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const defaultTags = ['Core', 'WIP', 'Canon', 'Draft', 'NPC', 'Quest'];
+    for (const name of defaultTags) {
+      this.tags.push({
+        id: this.nextTagId++,
+        name,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    this.publishedManifests.push(
+      {
+        id: 'genesis',
+        title: 'Scenario: Genesis',
+        description: 'An immersive onboarding campaign. Awaken in the void, build your avatar, and dominate reality.',
+        icon: 'Skull',
+        colorTheme: 'amber',
+        isEnabled: true,
+        type: 'cinematic',
+      },
+      {
+        id: 'sandbox',
+        title: 'Sandbox',
+        description: 'A blank canvas. Open the Forge, define the rules of physics, and build a world from scratch.',
+        icon: 'Sparkles',
+        colorTheme: 'blue',
+        isEnabled: true,
+        type: 'sandbox',
+      },
+      {
+        id: 'fantasy-starter',
+        title: 'Starter Kit: Fantasy',
+        description: 'A comprehensive foundational manifest containing base lore cards for classic fantasy monsters, playable races, basic classes, and standard items.',
+        icon: 'Swords',
+        colorTheme: 'emerald',
+        isEnabled: true,
+        type: 'sandbox',
+      },
+    );
+
+    const defaultTagDefs: Array<Omit<TagDefinitionRecord, 'id' | 'projectId' | 'createdAt' | 'updatedAt'> & { id: string }> = [
+      {
+        id: 'tag-fortified',
+        name: 'Fortified',
+        category: 'physical',
+        color: '#3b82f6',
+        description: 'Heavy armor plating and fortified defensive bulwarks.',
+        modifiers: [{ stat: 'defense', operation: 'add', value: 2 }],
+        conflicts: ['Ruined', 'Destroyed'],
+        requires: [],
+      },
+      {
+        id: 'tag-ruined',
+        name: 'Ruined',
+        category: 'condition',
+        color: '#ef4444',
+        description: 'Decayed, breached, or structurally compromised.',
+        modifiers: [{ stat: 'defense', operation: 'add', value: -2 }],
+        conflicts: ['Fortified'],
+        requires: [],
+      },
+      {
+        id: 'tag-garrison',
+        name: 'Garrison',
+        category: 'location',
+        color: '#10b981',
+        description: 'Stationed armed force maintaining military presence.',
+        modifiers: [
+          { stat: 'defense', operation: 'add', value: 3 },
+          { stat: 'attack', operation: 'add', value: 1 },
+        ],
+        conflicts: [],
+        requires: ['Fortified'],
+      },
+      {
+        id: 'tag-agile',
+        name: 'Agile',
+        category: 'physical',
+        color: '#06b6d4',
+        description: 'Enhanced reaction speed and dexterous maneuvers.',
+        modifiers: [{ stat: 'speed', operation: 'add', value: 3 }],
+        conflicts: ['Sluggish'],
+        requires: [],
+      },
+      {
+        id: 'tag-sluggish',
+        name: 'Sluggish',
+        category: 'condition',
+        color: '#f59e0b',
+        description: 'Movement hindered by weight, mud, or fatigue.',
+        modifiers: [{ stat: 'speed', operation: 'multiply', value: 0.5 }],
+        conflicts: ['Agile'],
+        requires: [],
+      },
+      {
+        id: 'tag-blessed',
+        name: 'Blessed',
+        category: 'condition',
+        color: '#eab308',
+        description: 'Empowered by celestial favor or sacred rituals.',
+        modifiers: [{ stat: 'power', operation: 'add', value: 4 }],
+        conflicts: ['Cursed'],
+        requires: [],
+      },
+      {
+        id: 'tag-cursed',
+        name: 'Cursed',
+        category: 'condition',
+        color: '#a855f7',
+        description: 'Afflicted by malevolent shadow corruption.',
+        modifiers: [{ stat: 'power', operation: 'multiply', value: 0.8 }],
+        conflicts: ['Blessed'],
+        requires: [],
+      },
+      {
+        id: 'tag-poisoned',
+        name: 'Poisoned',
+        category: 'condition',
+        color: '#22c55e',
+        description: 'Venom coursing through vitals, sapping health and stamina.',
+        modifiers: [{ stat: 'health', operation: 'add', value: -3 }],
+        conflicts: [],
+        requires: [],
+      },
+      {
+        id: 'tag-burning',
+        name: 'Burning',
+        category: 'condition',
+        color: '#f97316',
+        description: 'Engulfed in flames, inflicting continual thermal damage.',
+        modifiers: [{ stat: 'health', operation: 'add', value: -4 }],
+        conflicts: ['Frozen'],
+        requires: [],
+      },
+      {
+        id: 'tag-frozen',
+        name: 'Frozen',
+        category: 'condition',
+        color: '#38bdf8',
+        description: 'Deep glacial freeze severely impeding physical motion.',
+        modifiers: [{ stat: 'speed', operation: 'multiply', value: 0.25 }],
+        conflicts: ['Burning'],
+        requires: [],
+      },
+      {
+        id: 'tag-berserk',
+        name: 'Berserk',
+        category: 'condition',
+        color: '#dc2626',
+        description: 'Unchecked bloodlust trading defense for raw lethal attack power.',
+        modifiers: [
+          { stat: 'attack', operation: 'add', value: 5 },
+          { stat: 'defense', operation: 'add', value: -3 },
+        ],
+        conflicts: ['Calm'],
+        requires: [],
+      },
+      {
+        id: 'tag-stealthy',
+        name: 'Stealthy',
+        category: 'physical',
+        color: '#6366f1',
+        description: 'Unseen stalker with heightened speed and ambush readiness.',
+        modifiers: [{ stat: 'speed', operation: 'add', value: 2 }],
+        conflicts: ['Loud'],
+        requires: [],
+      },
+      {
+        id: 'tag-shield',
+        name: 'Shield',
+        category: 'equipment',
+        color: '#3b82f6',
+        description: 'Defensive arm guard deflecting kinetic and projectile blows.',
+        modifiers: [{ stat: 'defense', operation: 'add', value: 2 }],
+        conflicts: ['Two-Handed'],
+        requires: [],
+      },
+      {
+        id: 'tag-plate-armor',
+        name: 'Plate Armor',
+        category: 'equipment',
+        color: '#64748b',
+        description: 'Interlocking steel plates providing maximum defense at the cost of mobility.',
+        modifiers: [
+          { stat: 'defense', operation: 'add', value: 5 },
+          { stat: 'speed', operation: 'add', value: -1 },
+        ],
+        conflicts: [],
+        requires: [],
+      },
+      {
+        id: 'tag-arcane',
+        name: 'Arcane',
+        category: 'power',
+        color: '#8b5cf6',
+        description: 'Attuned to raw cosmic weave, amplifying magical power.',
+        modifiers: [{ stat: 'power', operation: 'add', value: 3 }],
+        conflicts: ['Anti-Magic'],
+        requires: [],
+      },
+      {
+        id: 'tag-divine',
+        name: 'Divine',
+        category: 'power',
+        color: '#fbbf24',
+        description: 'Radiant holy power fortifying defenses and smiting evil.',
+        modifiers: [
+          { stat: 'defense', operation: 'add', value: 2 },
+          { stat: 'power', operation: 'add', value: 2 },
+        ],
+        conflicts: [],
+        requires: [],
+      },
+      {
+        id: 'tag-regenerating',
+        name: 'Regenerating',
+        category: 'condition',
+        color: '#10b981',
+        description: 'Continuous cell or arcane repair restoring vital integrity.',
+        modifiers: [{ stat: 'health', operation: 'add', value: 2 }],
+        conflicts: [],
+        requires: [],
+      },
+      {
+        id: 'tag-flying',
+        name: 'Flying',
+        category: 'physical',
+        color: '#0ea5e9',
+        description: 'Airborne trajectory bypassing ground obstacles with superior speed.',
+        modifiers: [{ stat: 'speed', operation: 'add', value: 4 }],
+        conflicts: ['Grounded'],
+        requires: [],
+      },
+    ];
+
+    const now = new Date().toISOString();
+    for (const def of defaultTagDefs) {
+      this.tagDefinitions.push({
+        ...def,
+        projectId: 'default',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const starterGalaxyId = 'map-galaxy-core';
+    const starterPlanetId = 'map-planet-eldoria';
+
+    this.maps.push({
+      id: starterGalaxyId,
+      title: 'The Known Reach',
+      name: 'The Known Reach',
+      description: 'The chartered galactic sector containing the core civilization worlds.',
+      scaleType: 'galaxy',
+      gridType: 'hex',
+      gridSize: 48,
+      backgroundData: {
+        strokes: [
+          {
+            id: 'stroke-spiral-1',
+            kind: 'coastline',
+            points: [
+              { x: 300, y: 700 }, { x: 500, y: 550 }, { x: 800, y: 480 },
+              { x: 1100, y: 520 }, { x: 1400, y: 650 }, { x: 1700, y: 800 },
+            ],
+          },
+          {
+            id: 'stroke-spiral-2',
+            kind: 'river',
+            points: [
+              { x: 400, y: 850 }, { x: 700, y: 880 }, { x: 1000, y: 820 },
+              { x: 1300, y: 700 }, { x: 1600, y: 550 },
+            ],
+          },
+        ],
+      },
+      parentMapId: null,
+      projectId: 'default',
+      scale: 1,
+      width: 2000,
+      height: 1400,
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.maps.push({
+      id: starterPlanetId,
+      title: 'Eldoria Prime',
+      name: 'Eldoria Prime',
+      description: 'A temperate terrestrial planet with vast continental shelf oceans and ancient spires.',
+      scaleType: 'planet',
+      gridType: 'none',
+      gridSize: 32,
+      backgroundData: {
+        strokes: [
+          {
+            id: 'stroke-coast-1',
+            kind: 'coastline',
+            points: [
+              { x: 400, y: 300 }, { x: 650, y: 280 }, { x: 900, y: 380 },
+              { x: 1100, y: 500 }, { x: 1050, y: 750 }, { x: 850, y: 900 },
+              { x: 600, y: 880 }, { x: 450, y: 700 }, { x: 400, y: 480 },
+              { x: 400, y: 300 },
+            ],
+          },
+          {
+            id: 'stroke-ridge-1',
+            kind: 'ridge',
+            points: [
+              { x: 550, y: 450 }, { x: 700, y: 520 }, { x: 820, y: 650 }, { x: 900, y: 780 },
+            ],
+          },
+          {
+            id: 'stroke-river-1',
+            kind: 'river',
+            points: [
+              { x: 700, y: 520 }, { x: 620, y: 620 }, { x: 500, y: 720 }, { x: 450, y: 700 },
+            ],
+          },
+        ],
+      },
+      parentMapId: starterGalaxyId,
+      projectId: 'default',
+      scale: 1,
+      width: 2000,
+      height: 1400,
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.mapPins.push({
+      id: 'pin-eldoria-portal',
+      mapId: starterGalaxyId,
+      entityId: null,
+      title: 'Eldoria System',
+      label: 'Eldoria System',
+      x: 1000,
+      y: 680,
+      icon: 'pin_default',
+      childMapId: starterPlanetId,
+      tags: ['habitable', 'core-world'],
+      color: '#38bdf8',
+      createdAt: now,
+    });
+
+    this.mapPins.push({
+      id: 'pin-sol-sanctum',
+      mapId: starterPlanetId,
+      entityId: null,
+      title: 'Citadel of Sol',
+      label: 'Citadel of Sol',
+      x: 750,
+      y: 580,
+      icon: 'pin_default',
+      childMapId: null,
+      tags: ['capital', 'high-tech'],
+      color: '#f59e0b',
+      createdAt: now,
+    });
+
+    this.mapZones.push({
+      id: 'zone-wilds',
+      mapId: starterPlanetId,
+      title: 'The Ashen Wastes',
+      label: 'The Ashen Wastes',
+      polygonPoints: [
+        { x: 500, y: 400 }, { x: 720, y: 380 }, { x: 680, y: 550 }, { x: 480, y: 520 },
+      ],
+      polygon: [
+        { x: 500, y: 400 }, { x: 720, y: 380 }, { x: 680, y: 550 }, { x: 480, y: 520 },
+      ],
+      fillColor: 'rgba(239, 68, 68, 0.25)',
+      color: 'rgba(239, 68, 68, 0.25)',
+      inheritableTags: ['Blight-Zone', 'Contested'],
+      createdAt: now,
+    });
+
+    this.engine.commands.world.importGenesis({
+      worldId: this.worldId,
+      actor: 'system:seed',
+      idempotencyKey: `seed:${this.worldId}`,
+    });
+    this.lastJournalVerification = this.verifyJournal();
+  }
+
+  getCatalog(): unknown {
+    return this.catalogPayload;
+  }
+
+  getTemplateSig(query: string): { found: boolean; template?: unknown; error?: string } {
+    if (!this.catalogPayload || typeof this.catalogPayload !== 'object') {
+      return { found: false, error: 'Catalog not loaded' };
+    }
+    const cat = this.catalogPayload as { types?: Array<{ sig: string; label: string; category: string; sourceHeading?: string; sections: unknown }> };
+    if (!Array.isArray(cat.types)) {
+      return { found: false, error: 'No templates found in catalog' };
+    }
+    const q = query.trim().toUpperCase();
+    const found = cat.types.find(
+      (t) => t.sig.toUpperCase() === q || t.label.toUpperCase() === q || t.label.toUpperCase().includes(q),
+    );
+    if (!found) {
+      return { found: false, error: `Template SIG '${query}' not found in toolkit catalog.` };
+    }
+    return {
+      found: true,
+      template: {
+        sig: found.sig,
+        label: found.label,
+        category: found.category,
+        sourceHeading: found.sourceHeading,
+        sections: found.sections,
+      },
+    };
+  }
+
+  listSets(): SetRecord[] {
+    return [...this.sets];
+  }
+
+  createSet(name: string): SetRecord {
+    const record: SetRecord = {
+      id: this.nextSetId++,
+      name,
+      createdAt: new Date().toISOString(),
+    };
+    this.sets.push(record);
+    return record;
+  }
+
+  deleteSet(id: number): void {
+    this.sets = this.sets.filter((s) => s.id !== id);
+    for (const deck of this.decks) {
+      if (deck.setId === id) deck.setId = null;
+    }
+    for (const entry of this.entries) {
+      if (entry.setId === id) entry.setId = null;
+    }
+  }
+
+  listDecks(): DeckRecord[] {
+    return [...this.decks];
+  }
+
+  createDeck(data: Partial<DeckRecord> & { name: string }): DeckRecord {
+    const record: DeckRecord = {
+      id: this.nextDeckId++,
+      name: data.name,
+      description: data.description ?? '',
+      tags: Array.isArray(data.tags) ? data.tags : [],
+      pinnedEntryId: data.pinnedEntryId ?? null,
+      setId: data.setId ?? null,
+      canvasX: data.canvasX ?? null,
+      canvasY: data.canvasY ?? null,
+      width: data.width ?? null,
+      height: data.height ?? null,
+      createdAt: new Date().toISOString(),
+    };
+    this.decks.push(record);
+    return record;
+  }
+
+  updateDeck(id: number, updates: Partial<DeckRecord>): DeckRecord | null {
+    const deck = this.decks.find((d) => d.id === id);
+    if (!deck) return null;
+    Object.assign(deck, updates);
+    return deck;
+  }
+
+  deleteDeck(id: number): void {
+    this.decks = this.decks.filter((d) => d.id !== id);
+    for (const entry of this.entries) {
+      if (entry.deckId === id) {
+        entry.deckId = null;
+        entry.deckSlotIndex = null;
+      }
+    }
+  }
+
+  listEntries(deckId?: number | null, includeTrashed = false): EntryRecord[] {
+    return this.entries.filter((e) => {
+      if (!includeTrashed && e.deletedAt !== null) return false;
+      if (deckId !== undefined && deckId !== null && e.deckId !== deckId) return false;
+      return true;
+    });
+  }
+
+  listTrashedEntries(): EntryRecord[] {
+    return this.entries.filter((e) => e.deletedAt !== null);
+  }
+
+  getEntry(id: number): EntryRecord | null {
+    return this.entries.find((e) => e.id === id) ?? null;
+  }
+
+  createEntry(data: Partial<EntryRecord> & { actor?: string }): EntryRecord {
+    const now = new Date().toISOString();
+    const content = data.content ?? '';
+    const computedState = this.evaluateComputedState(content);
+    const entryId = this.nextEntryId++;
+
+    const fields = { ...(data.fields ?? {}) };
+    if (!fields.nexus_uid) {
+      fields.nexus_uid = nexusUid({
+        id: entryId,
+        title: data.title ?? '',
+        type: data.type ?? 'CHA',
+        fields,
+      });
+    }
+
+    const record: EntryRecord = {
+      id: entryId,
+      title: data.title ?? '',
+      body: data.body ?? '',
+      color: data.color ?? 'bg-indigo-500',
+      x: data.x ?? 0,
+      y: data.y ?? 0,
+      width: data.width ?? null,
+      height: data.height ?? null,
+      deckId: data.deckId ?? null,
+      setId: data.setId ?? null,
+      type: data.type ?? 'CHA',
+      tags: Array.isArray(data.tags) ? data.tags : [],
+      content,
+      isPinned: data.isPinned ?? false,
+      deckSlotIndex: data.deckSlotIndex ?? null,
+      sourceEntryId: data.sourceEntryId ?? null,
+      fields,
+      ...(data.components !== undefined ? { components: JSON.parse(JSON.stringify(data.components)) } : {}),
+      version: 1,
+      deletedAt: null,
+      isPlacedOnTabletop: data.isPlacedOnTabletop ?? true,
+      rulesetId: data.rulesetId ?? null,
+      computedState,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.entries.push(record);
+    this.engine.commands.card.create({
+      worldId: this.worldId,
+      actor: data.actor ?? 'creator',
+      card: this.toCoreCardRecord(record),
+    });
+    this.syncLoreScriptLinks(record.id, record.content);
+    return record;
+  }
+
+  updateEntry(
+    id: number,
+    updates: Partial<EntryRecord> & { expectedVersion?: number; actor?: string },
+  ): { entry?: EntryRecord; conflict?: boolean } {
+    const entry = this.entries.find((e) => e.id === id);
+    if (!entry) return {};
+
+    if (updates.expectedVersion !== undefined && entry.version !== updates.expectedVersion) {
+      return { conflict: true };
+    }
+
+    entry.version += 1;
+    const now = new Date().toISOString();
+
+    const { expectedVersion: _expectedVersion, actor, ...cleanUpdates } = updates;
+    Object.assign(entry, cleanUpdates);
+    entry.updatedAt = now;
+
+    if (cleanUpdates.content !== undefined) {
+      entry.computedState = this.evaluateComputedState(entry.content);
+    }
+
+    const coreNuid = this.resolveCoreNuid(entry);
+    this.engine.commands.card.update({
+      worldId: this.worldId,
+      actor: actor ?? 'creator',
+      nuid: coreNuid,
+      patch: this.toCoreCardRecord(entry),
+      replaceFields: true,
+    });
+
+    if (cleanUpdates.content !== undefined) {
+      this.syncLoreScriptLinks(entry.id, entry.content);
+
+      if (entry.deckSlotIndex == null) {
+        for (const duplicate of this.entries) {
+          if (duplicate.sourceEntryId === entry.id && duplicate.deckSlotIndex != null) {
+            duplicate.title = entry.title;
+            duplicate.body = entry.body;
+            duplicate.color = entry.color;
+            duplicate.tags = [...entry.tags];
+            duplicate.type = entry.type;
+            duplicate.content = entry.content;
+            duplicate.computedState = entry.computedState;
+            duplicate.updatedAt = now;
+            duplicate.version += 1;
+
+            const dupCoreNuid = this.resolveCoreNuid(duplicate);
+            this.engine.commands.card.update({
+              worldId: this.worldId,
+              actor: actor ?? 'creator',
+              nuid: dupCoreNuid,
+              patch: this.toCoreCardRecord(duplicate),
+              replaceFields: true,
+            });
+          }
+        }
+      }
+    }
+
+    return { entry };
+  }
+
+  restoreEntry(id: number, actor = 'creator'): EntryRecord | null {
+    const entry = this.entries.find((e) => e.id === id);
+    if (!entry) return null;
+    entry.deletedAt = null;
+    entry.updatedAt = new Date().toISOString();
+    const coreNuid = this.resolveCoreNuid(entry);
+    this.engine.commands.card.restore({
+      worldId: this.worldId,
+      actor,
+      nuid: coreNuid,
+    });
+    return entry;
+  }
+
+  softDeleteEntry(id: number, actor = 'creator'): void {
+    const entry = this.entries.find((e) => e.id === id);
+    if (entry) {
+      entry.deletedAt = new Date().toISOString();
+      const coreNuid = this.resolveCoreNuid(entry);
+      this.engine.commands.card.softDelete({
+        worldId: this.worldId,
+        actor,
+        nuid: coreNuid,
+      });
+    }
+  }
+
+  permanentDeleteEntry(id: number, actor = 'creator'): void {
+    const target = this.entries.find((e) => e.id === id);
+    const coreNuid = target ? this.entryIdToCoreNuid.get(id) ?? this.resolveCoreNuid(target) : null;
+    this.entries = this.entries.filter((e) => e.id !== id);
+    this.connections = this.connections.filter((c) => c.sourceId !== id && c.targetId !== id);
+    for (const deck of this.decks) {
+      if (deck.pinnedEntryId === id) deck.pinnedEntryId = null;
+    }
+    for (const entry of this.entries) {
+      if (entry.sourceEntryId === id) entry.sourceEntryId = null;
+    }
+    if (coreNuid) {
+      this.engine.commands.card.permanentDelete({
+        worldId: this.worldId,
+        actor,
+        nuid: coreNuid,
+      });
+      this.entryIdToCoreNuid.delete(id);
+      this.coreNuidToEntryId.delete(coreNuid);
+    }
+  }
+
+  private evaluateComputedState(content: string): { bindings: Record<string, unknown>; errors: unknown[] } {
+    const evaluated = evaluateLoreScript(content);
+    return {
+      bindings: { ...evaluated.stringBindings, ...evaluated.bindings },
+      errors: evaluated.errors,
+    };
+  }
+
+  private syncLoreScriptLinks(_entryId: number, content: string): void {
+    if (!content) return;
+    const linkRegex = /\[\[([^\]]+)\]\]\s*(>>|<<|<>|↔)\s*(?:([a-zA-Z0-9_ -]+)\s*(?:>>|<<|<>|↔))?\s*\[\[([^\]]+)\]\]/g;
+    let match: RegExpExecArray | null;
+
+    while ((match = linkRegex.exec(content)) !== null) {
+      const sourceTitle = match[1].trim().toLowerCase();
+      const targetTitle = match[4].trim().toLowerCase();
+      const rawRel = match[2];
+      const typeName = (match[3] || 'lore').trim();
+
+      const source = this.entries.find((e) => e.deletedAt == null && e.title.trim().toLowerCase() === sourceTitle);
+      const target = this.entries.find((e) => e.deletedAt == null && e.title.trim().toLowerCase() === targetTitle);
+
+      if (!source || !target) continue;
+
+      const isBidirectional = rawRel === '<>' || rawRel === '↔';
+      const fromId = rawRel === '<<' ? target.id : source.id;
+      const toId = rawRel === '<<' ? source.id : target.id;
+
+      this.createConnection({
+        sourceId: fromId,
+        targetId: toId,
+        type: typeName,
+        isBidirectional,
+      });
+    }
+  }
+
+  listConnections(): ConnectionRecord[] {
+    return [...this.connections];
+  }
+
+  createConnection(
+    data: Partial<ConnectionRecord> & { sourceId: number; targetId: number; actor?: string },
+  ): ConnectionRecord {
+    const type = data.type || 'lore';
+    const isBidirectional = Boolean(data.isBidirectional);
+
+    const existing = this.connections.find((c) => {
+      if (c.type !== type || c.isBidirectional !== isBidirectional) return false;
+      if (c.sourceId === data.sourceId && c.targetId === data.targetId) return true;
+      if (isBidirectional && c.sourceId === data.targetId && c.targetId === data.sourceId) return true;
+      return false;
+    });
+
+    if (existing) return existing;
+
+    const { actor, ...cleanData } = data;
+    const record: ConnectionRecord = {
+      id: this.nextConnectionId++,
+      sourceId: data.sourceId,
+      targetId: data.targetId,
+      type,
+      label: data.label ?? '',
+      isBidirectional,
+      routing: data.routing,
+      lineStyle: data.lineStyle,
+      animated: data.animated,
+      flowType: data.flowType,
+      color: data.color,
+      createdAt: new Date().toISOString(),
+      ...(cleanData as any),
+    };
+    this.connections.push(record);
+    this.engine.commands.link.create({
+      worldId: this.worldId,
+      actor: actor ?? 'creator',
+      link: this.toCoreLinkRecord(record),
+    });
+    return record;
+  }
+
+  updateConnection(
+    id: number,
+    updates: Partial<ConnectionRecord> & { actor?: string },
+  ): ConnectionRecord | null {
+    const conn = this.connections.find((c) => c.id === id);
+    if (!conn) return null;
+    const { actor, ...cleanUpdates } = updates;
+    Object.assign(conn, cleanUpdates);
+    const coreLink = this.toCoreLinkRecord(conn);
+    this.engine.commands.link.update({
+      worldId: this.worldId,
+      actor: actor ?? 'creator',
+      id: coreLink.id,
+      updates: {
+        sourceNuid: coreLink.sourceNuid,
+        targetNuid: coreLink.targetNuid,
+        relationshipType: coreLink.relationshipType,
+        isBidirectional: coreLink.isBidirectional,
+      },
+    });
+    return conn;
+  }
+
+  deleteConnection(id: number, actor = 'creator'): void {
+    this.connections = this.connections.filter((c) => c.id !== id);
+    this.engine.commands.link.delete({
+      worldId: this.worldId,
+      actor,
+      id: `conn-${id}`,
+    });
+  }
+
+  listCanvasObjects(): CanvasObjectRecord[] {
+    return [...this.canvasObjects];
+  }
+
+  createCanvasObject(data: Partial<CanvasObjectRecord> & { type: string }): CanvasObjectRecord {
+    const record: CanvasObjectRecord = {
+      id: this.nextCanvasObjectId++,
+      type: data.type,
+      label: data.label ?? '',
+      canvasX: data.canvasX ?? 0,
+      canvasY: data.canvasY ?? 0,
+      width: data.width ?? null,
+      height: data.height ?? null,
+      data: data.data ?? {},
+      version: 1,
+      canvasKey: data.canvasKey ?? 'default',
+      createdAt: new Date().toISOString(),
+    };
+    this.canvasObjects.push(record);
+    return record;
+  }
+
+  updateCanvasObject(id: number, updates: Partial<CanvasObjectRecord> & { expectedVersion?: number }): CanvasObjectRecord | null {
+    const obj = this.canvasObjects.find((o) => o.id === id);
+    if (!obj) return null;
+    const { expectedVersion: _expectedVersion, ...rest } = updates;
+    Object.assign(obj, rest);
+    obj.version = (obj.version ?? 0) + 1;
+    return obj;
+  }
+
+  deleteCanvasObject(id: number): void {
+    this.canvasObjects = this.canvasObjects.filter((o) => o.id !== id);
+  }
+
+  listTags(): Array<TagRecord & { usageCount: number }> {
+    return this.tags.map((t) => ({
+      ...t,
+      usageCount: this.entries.filter((e) => e.tags.includes(t.name)).length,
+    }));
+  }
+
+  createTag(
+    name: string,
+    aiModifiers?: Record<string, number>,
+    logicSnippet?: string,
+    description?: string,
+    category?: string,
+    color?: string,
+  ): TagRecord | null {
+    const trimmed = name.trim();
+    if (!trimmed || this.tags.some((t) => t.name === trimmed)) return null;
+    const record: TagRecord = {
+      id: this.nextTagId++,
+      name: trimmed,
+      aiModifiers: aiModifiers || {},
+      logicSnippet: logicSnippet || '',
+      description: description || '',
+      category: category || 'behavioral',
+      color: color || '#10b981',
+      createdAt: new Date().toISOString(),
+    };
+    this.tags.push(record);
+    return record;
+  }
+
+  renameTag(
+    id: number,
+    newName?: string,
+    aiModifiers?: Record<string, number>,
+    logicSnippet?: string,
+    description?: string,
+    category?: string,
+    color?: string,
+  ): TagRecord | null {
+    const tag = this.tags.find((t) => t.id === id);
+    if (!tag) return null;
+
+    if (newName !== undefined) {
+      const trimmed = newName.trim();
+      if (!trimmed) return null;
+
+      const oldName = tag.name;
+      tag.name = trimmed;
+
+      for (const entry of this.entries) {
+        if (entry.tags.includes(oldName)) {
+          entry.tags = Array.from(new Set(entry.tags.map((t) => (t === oldName ? trimmed : t))));
+        }
+      }
+    }
+
+    if (aiModifiers !== undefined) tag.aiModifiers = aiModifiers;
+    if (logicSnippet !== undefined) tag.logicSnippet = logicSnippet;
+    if (description !== undefined) tag.description = description;
+    if (category !== undefined) tag.category = category;
+    if (color !== undefined) tag.color = color;
+
+    return tag;
+  }
+
+  deleteTag(id: number, force = false): boolean {
+    const tag = this.tags.find((t) => t.id === id);
+    if (!tag) return false;
+    const usage = this.entries.filter((e) => e.tags.includes(tag.name)).length;
+    if (usage > 0 && !force) return false;
+
+    if (usage > 0) {
+      for (const entry of this.entries) {
+        entry.tags = entry.tags.filter((t) => t !== tag.name);
+      }
+    }
+
+    this.tags = this.tags.filter((t) => t.id !== id);
+    return true;
+  }
+
+  listTagDefinitions(projectId = 'default'): TagDefinitionRecord[] {
+    return this.tagDefinitions.filter(
+      (td) => td.projectId === projectId || td.projectId === 'default',
+    );
+  }
+
+  getTagDefinition(idOrName: string): TagDefinitionRecord | null {
+    const query = idOrName.toLowerCase().trim();
+    return (
+      this.tagDefinitions.find(
+        (td) => td.id.toLowerCase() === query || td.name.toLowerCase() === query,
+      ) || null
+    );
+  }
+
+  createTagDefinition(data: Partial<TagDefinitionRecord>, projectId = 'default'): TagDefinitionRecord | null {
+    const name = (data.name || '').trim();
+    if (!name) return null;
+
+    const existing = this.tagDefinitions.find(
+      (td) => td.projectId === projectId && td.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (existing) return null;
+
+    const now = new Date().toISOString();
+    const id = data.id || `tag-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const record: TagDefinitionRecord = {
+      id,
+      projectId,
+      name,
+      category: data.category || 'physical',
+      color: data.color || '#666666',
+      description: data.description || '',
+      modifiers: Array.isArray(data.modifiers) ? data.modifiers : [],
+      conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+      requires: Array.isArray(data.requires) ? data.requires : [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.tagDefinitions.push(record);
+    return record;
+  }
+
+  updateTagDefinition(idOrName: string, data: Partial<TagDefinitionRecord>): TagDefinitionRecord | null {
+    const item = this.getTagDefinition(idOrName);
+    if (!item) return null;
+
+    if (data.name !== undefined) {
+      const trimmed = data.name.trim();
+      if (!trimmed) return null;
+      const dup = this.tagDefinitions.find(
+        (td) =>
+          td.projectId === item.projectId &&
+          td.id !== item.id &&
+          td.name.toLowerCase() === trimmed.toLowerCase(),
+      );
+      if (dup) return null;
+      item.name = trimmed;
+    }
+
+    if (data.category !== undefined) item.category = data.category;
+    if (data.color !== undefined) item.color = data.color;
+    if (data.description !== undefined) item.description = data.description;
+    if (Array.isArray(data.modifiers)) item.modifiers = data.modifiers;
+    if (Array.isArray(data.conflicts)) item.conflicts = data.conflicts;
+    if (Array.isArray(data.requires)) item.requires = data.requires;
+    item.updatedAt = new Date().toISOString();
+
+    return item;
+  }
+
+  deleteTagDefinition(idOrName: string): boolean {
+    const item = this.getTagDefinition(idOrName);
+    if (!item) return false;
+    this.tagDefinitions = this.tagDefinitions.filter((td) => td.id !== item.id);
+    return true;
+  }
+
+  validateTags(activeTagNamesOrIds: string[]): {
+    valid: boolean;
+    conflicts: string[];
+    missingRequirements: string[];
+  } {
+    const activeKeys = new Set<string>();
+    const activeDefs: TagDefinitionRecord[] = [];
+
+    const map = new Map<string, TagDefinitionRecord>();
+    for (const td of this.tagDefinitions) {
+      map.set(td.id.toLowerCase(), td);
+      map.set(td.name.toLowerCase(), td);
+    }
+
+    for (const raw of activeTagNamesOrIds) {
+      const clean = String(raw).trim().toLowerCase();
+      if (!clean) continue;
+      activeKeys.add(clean);
+      const def = map.get(clean);
+      if (def) {
+        activeDefs.push(def);
+        activeKeys.add(def.id.toLowerCase());
+        activeKeys.add(def.name.toLowerCase());
+      }
+    }
+
+    const conflicts: string[] = [];
+    const missingRequirements: string[] = [];
+
+    for (const def of activeDefs) {
+      for (const conf of def.conflicts) {
+        const confClean = conf.trim().toLowerCase();
+        if (confClean && activeKeys.has(confClean)) {
+          const confDef = map.get(confClean);
+          const confName = confDef ? confDef.name : conf;
+          const msg = `${def.name} conflicts with ${confName}`;
+          if (!conflicts.includes(msg)) conflicts.push(msg);
+        }
+      }
+
+      for (const req of def.requires) {
+        const reqClean = req.trim().toLowerCase();
+        if (reqClean && !activeKeys.has(reqClean)) {
+          const reqDef = map.get(reqClean);
+          const reqName = reqDef ? reqDef.name : req;
+          const msg = `${def.name} requires ${reqName}`;
+          if (!missingRequirements.includes(msg)) missingRequirements.push(msg);
+        }
+      }
+    }
+
+    return {
+      valid: conflicts.length === 0 && missingRequirements.length === 0,
+      conflicts,
+      missingRequirements,
+    };
+  }
+
+  listLinkTypes(): Array<LinkTypeRecord & { usageCount: number }> {
+    return this.linkTypes.map((lt) => ({
+      ...lt,
+      usageCount: this.connections.filter((c) => c.type === lt.name).length,
+    }));
+  }
+
+  createLinkType(name: string): LinkTypeRecord | null {
+    const trimmed = name.trim();
+    if (!trimmed || this.linkTypes.some((lt) => lt.name === trimmed)) return null;
+    const record: LinkTypeRecord = {
+      id: this.nextLinkTypeId++,
+      name: trimmed,
+      createdAt: new Date().toISOString(),
+    };
+    this.linkTypes.push(record);
+    return record;
+  }
+
+  renameLinkType(id: number, newName: string): LinkTypeRecord | null {
+    const lt = this.linkTypes.find((l) => l.id === id);
+    if (!lt) return null;
+    const trimmed = newName.trim();
+    if (!trimmed) return null;
+
+    const oldName = lt.name;
+    lt.name = trimmed;
+
+    for (const conn of this.connections) {
+      if (conn.type === oldName) {
+        conn.type = trimmed;
+      }
+    }
+
+    return lt;
+  }
+
+  deleteLinkType(id: number, force = false): boolean {
+    const lt = this.linkTypes.find((l) => l.id === id);
+    if (!lt) return false;
+    const usage = this.connections.filter((c) => c.type === lt.name).length;
+    if (usage > 0 && !force) return false;
+
+    if (usage > 0) {
+      for (const conn of this.connections) {
+        if (conn.type === lt.name) {
+          conn.type = 'lore';
+        }
+      }
+    }
+
+    this.linkTypes = this.linkTypes.filter((l) => l.id !== id);
+    return true;
+  }
+
+  listMaps(parentMapId?: string | null, projectId?: string | null): MapRecord[] {
+    return this.maps.filter((m) => {
+      if (parentMapId !== undefined && parentMapId !== null && parentMapId !== '') {
+        if (parentMapId === 'root' && m.parentMapId !== null) return false;
+        if (parentMapId !== 'root' && m.parentMapId !== parentMapId) return false;
+      }
+      if (projectId !== undefined && projectId !== null && projectId !== '' && m.projectId !== projectId) return false;
+      return true;
+    });
+  }
+
+  getMap(id: string): (MapRecord & { pins: MapPinRecord[]; zones: MapZoneRecord[] }) | null {
+    const map = this.maps.find((m) => m.id === id);
+    if (!map) return null;
+    const pins = this.mapPins.filter((p) => p.mapId === id);
+    const zones = this.mapZones.filter((z) => z.mapId === id);
+    return { ...map, pins, zones };
+  }
+
+  getMapHierarchy(id: string): MapRecord[] {
+    const chain: MapRecord[] = [];
+    const seen = new Set<string>();
+    let current = this.maps.find((m) => m.id === id);
+
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      chain.push(current);
+      current = current.parentMapId ? this.maps.find((m) => m.id === current?.parentMapId) : undefined;
+    }
+
+    return chain.reverse();
+  }
+
+  createMap(data: any): MapRecord {
+    const now = new Date().toISOString();
+    const title = data.title || data.name || 'New World';
+    const record: MapRecord = {
+      id: randomUUID(),
+      title,
+      name: title,
+      description: data.description ?? '',
+      scaleType: data.scaleType ?? 'planet',
+      gridType: data.gridType ?? 'none',
+      gridSize: typeof data.gridSize === 'number' ? data.gridSize : 32,
+      backgroundData: data.backgroundData ?? {},
+      parentMapId: data.parentMapId ?? null,
+      projectId: data.projectId ?? 'default',
+      scale: typeof data.scale === 'number' ? data.scale : 1,
+      width: typeof data.width === 'number' ? data.width : 2000,
+      height: typeof data.height === 'number' ? data.height : 1400,
+      metadata: data.metadata ?? {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.maps.push(record);
+    return record;
+  }
+
+  updateMap(id: string, updates: any): MapRecord | null {
+    const map = this.maps.find((m) => m.id === id);
+    if (!map) return null;
+    if (updates.title && !updates.name) updates.name = updates.title;
+    if (updates.name && !updates.title) updates.title = updates.name;
+    Object.assign(map, updates);
+    map.updatedAt = new Date().toISOString();
+    return map;
+  }
+
+  deleteMap(id: string): void {
+    const deleted = this.maps.find((m) => m.id === id);
+    const nextParentId = deleted?.parentMapId ?? null;
+    this.maps = this.maps
+      .filter((m) => m.id !== id)
+      .map((m) => (m.parentMapId === id ? { ...m, parentMapId: nextParentId } : m));
+    this.mapPins = this.mapPins
+      .filter((p) => p.mapId !== id)
+      .map((p) => (p.childMapId === id ? { ...p, childMapId: null } : p));
+    this.mapZones = this.mapZones.filter((z) => z.mapId !== id);
+  }
+
+  listMapPins(mapId?: string | null, entityId?: string | null): MapPinRecord[] {
+    return this.mapPins.filter((p) => {
+      if (mapId && p.mapId !== mapId) return false;
+      if (entityId && String(p.entityId) !== String(entityId)) return false;
+      return true;
+    });
+  }
+
+  createMapPin(mapId: string, data: any): MapPinRecord {
+    const title = data.title || data.label || 'New Pin';
+    const record: MapPinRecord = {
+      id: randomUUID(),
+      mapId,
+      entityId: data.entityId ?? null,
+      title,
+      label: title,
+      x: Number(data.x) || 0,
+      y: Number(data.y) || 0,
+      icon: data.icon ?? 'pin_default',
+      childMapId: data.childMapId ?? null,
+      tags: Array.isArray(data.tags) ? data.tags : [],
+      color: data.color ?? null,
+      createdAt: new Date().toISOString(),
+    };
+    this.mapPins.push(record);
+    return record;
+  }
+
+  updateMapPin(id: string, updates: any): MapPinRecord | null {
+    const pin = this.mapPins.find((p) => p.id === id);
+    if (!pin) return null;
+    if (updates.title && !updates.label) updates.label = updates.title;
+    if (updates.label && !updates.title) updates.title = updates.label;
+    Object.assign(pin, updates);
+    return pin;
+  }
+
+  deleteMapPin(id: string): void {
+    this.mapPins = this.mapPins.filter((p) => p.id !== id);
+  }
+
+  listMapZones(mapId?: string | null): MapZoneRecord[] {
+    return this.mapZones.filter((z) => {
+      if (mapId && z.mapId !== mapId) return false;
+      return true;
+    });
+  }
+
+  createMapZone(mapId: string, data: any): MapZoneRecord {
+    const title = data.title || data.label || 'New Zone';
+    const polygon = data.polygonPoints ?? data.polygon ?? [];
+    const color = data.fillColor ?? data.color ?? 'rgba(255, 0, 0, 0.2)';
+    const record: MapZoneRecord = {
+      id: randomUUID(),
+      mapId,
+      title,
+      label: title,
+      polygonPoints: polygon,
+      polygon,
+      fillColor: color,
+      color,
+      inheritableTags: Array.isArray(data.inheritableTags) ? data.inheritableTags : [],
+      entityId: data.entityId ? String(data.entityId) : null,
+      createdAt: new Date().toISOString(),
+    };
+    this.mapZones.push(record);
+    return record;
+  }
+
+  updateMapZone(id: string, updates: any): MapZoneRecord | null {
+    const zone = this.mapZones.find((z) => z.id === id);
+    if (!zone) return null;
+    if (updates.title && !updates.label) updates.label = updates.title;
+    if (updates.label && !updates.title) updates.title = updates.label;
+    if (updates.polygonPoints && !updates.polygon) updates.polygon = updates.polygonPoints;
+    if (updates.polygon && !updates.polygonPoints) updates.polygonPoints = updates.polygon;
+    if (updates.fillColor && !updates.color) updates.color = updates.fillColor;
+    if (updates.color && !updates.fillColor) updates.fillColor = updates.color;
+    if (updates.entityId !== undefined) updates.entityId = updates.entityId ? String(updates.entityId) : null;
+    Object.assign(zone, updates);
+    return zone;
+  }
+
+  deleteMapZone(id: string): void {
+    this.mapZones = this.mapZones.filter((z) => z.id !== id);
+  }
+
+  listPublishedManifests(): PublishedManifestRecord[] {
+    return this.publishedManifests;
+  }
+
+  createPublishedManifest(input: any): PublishedManifestRecord {
+    const id = input.id || `manifest-${Date.now().toString(36)}`;
+    const manifest: PublishedManifestRecord = {
+      id,
+      title: input.title || 'Untitled Manifest',
+      description: input.description || '',
+      icon: input.icon || 'Sparkles',
+      version: input.version || '1.0.0',
+      isEnabled: input.isEnabled ?? true,
+      entryCount: input.entryCount || 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...input,
+    };
+    this.publishedManifests.push(manifest);
+    return manifest;
+  }
+
+  getPublishedManifest(id: string): PublishedManifestRecord | null {
+    return this.publishedManifests.find((m) => m.id === id) ?? null;
+  }
+
+  updatePublishedManifest(id: string, updates: Partial<PublishedManifestRecord>): PublishedManifestRecord | null {
+    const idx = this.publishedManifests.findIndex((m) => m.id === id);
+    if (idx !== -1) {
+      this.publishedManifests[idx] = { ...this.publishedManifests[idx], ...updates, updatedAt: new Date().toISOString() };
+      return this.publishedManifests[idx];
+    }
+    return null;
+  }
+
+  deletePublishedManifest(id: string): boolean {
+    const prevLen = this.publishedManifests.length;
+    this.publishedManifests = this.publishedManifests.filter((m) => m.id !== id);
+    return this.publishedManifests.length < prevLen;
+  }
+
+  getLoreScriptSnapshot(): {
+    generation: number;
+    documents: LoreScriptDoc[];
+    variables: LoreScriptVar[];
+    tasks: LoreScriptTask[];
+    stats: LoreScriptStat[];
+  } {
+    return {
+      generation: this.loreScriptGeneration,
+      documents: [...this.loreScriptDocuments],
+      variables: [...this.loreScriptVariables],
+      tasks: [...this.loreScriptTasks],
+      stats: [...this.loreScriptStats],
+    };
+  }
+
+  pushLoreScriptSnapshot(data: {
+    expectedGeneration?: number;
+    documents: LoreScriptDoc[];
+    variables: LoreScriptVar[];
+    tasks: LoreScriptTask[];
+    stats: LoreScriptStat[];
+    actor?: string;
+  }): { conflict?: boolean; snapshot?: ReturnType<LoreDatabase['getLoreScriptSnapshot']> } {
+    if (data.expectedGeneration !== undefined && data.expectedGeneration !== this.loreScriptGeneration) {
+      return { conflict: true };
+    }
+
+    this.loreScriptGeneration += 1;
+    this.loreScriptDocuments = [...data.documents];
+    this.loreScriptVariables = [...data.variables];
+    this.loreScriptTasks = [...data.tasks];
+    this.loreScriptStats = [...data.stats];
+
+    const world = this.engine.store.getWorld(this.worldId);
+    this.logicalTick = Math.max(world.tick, this.logicalTick) + 1;
+    world.tick = this.logicalTick;
+    this.engine.journal.append({
+      worldId: this.worldId,
+      tick: this.logicalTick,
+      type: 'LoreScriptSnapshotPushed',
+      actor: data.actor ?? 'creator',
+      payload: {
+        generation: this.loreScriptGeneration,
+        documentCount: this.loreScriptDocuments.length,
+        variableCount: this.loreScriptVariables.length,
+      },
+    });
+
+    return { snapshot: this.getLoreScriptSnapshot() };
+  }
+
+  storeMedia(storageKey: string, mimeType: string, dataBase64: string, entryId: number | null): void {
+    this.mediaAssets.set(storageKey, {
+      storageKey,
+      mimeType,
+      dataBase64,
+      entryId,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  getMedia(storageKey: string): MediaAsset | null {
+    return this.mediaAssets.get(storageKey) ?? null;
+  }
+
+  listCinematicScenes(canvasKey?: string): CinematicSceneRecord[] {
+    if (canvasKey) {
+      return this.cinematicScenes.filter((s) => s.canvasKey === canvasKey);
+    }
+    return this.cinematicScenes;
+  }
+
+  createCinematicScene(input: any): CinematicSceneRecord {
+    const scene: CinematicSceneRecord = {
+      id: input.id || `cinematic-${this.nextCinematicSceneId++}`,
+      canvasKey: input.canvasKey || 'default',
+      title: input.title || 'Untitled Scene',
+      description: input.description || '',
+      nodes: input.nodes || [],
+      edges: input.edges || [],
+      variables: input.variables || {},
+      entryRefs: input.entryRefs || [],
+      mediaRefs: input.mediaRefs || [],
+      startNodeId: input.startNodeId || null,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.cinematicScenes.push(scene);
+    return scene;
+  }
+
+  getCinematicScene(id: string): CinematicSceneRecord | null {
+    return this.cinematicScenes.find((s) => s.id === id) ?? null;
+  }
+
+  updateCinematicScene(id: string, updates: Partial<CinematicSceneRecord>): CinematicSceneRecord | null {
+    const scene = this.cinematicScenes.find((s) => s.id === id);
+    if (!scene) return null;
+    Object.assign(scene, updates);
+    scene.updatedAt = new Date().toISOString();
+    scene.version = (scene.version || 1) + 1;
+    return scene;
+  }
+
+  deleteCinematicScene(id: string): boolean {
+    const prevLen = this.cinematicScenes.length;
+    this.cinematicScenes = this.cinematicScenes.filter((s) => s.id !== id);
+    return this.cinematicScenes.length < prevLen;
+  }
+
+  duplicateCinematicScene(id: string): CinematicSceneRecord | null {
+    const orig = this.getCinematicScene(id);
+    if (!orig) return null;
+    return this.createCinematicScene({
+      ...orig,
+      id: undefined,
+      title: `${orig.title} (Copy)`,
+      nodes: JSON.parse(JSON.stringify(orig.nodes || [])),
+      edges: JSON.parse(JSON.stringify(orig.edges || [])),
+    });
+  }
+
+  listBooks(): any[] {
+    return this.books.map((b) => this.getBook(b.id));
+  }
+
+  getBook(id: string): any {
+    const b = this.books.find((x) => x.id === id);
+    if (!b) return null;
+    return {
+      ...b,
+      chapters: this.bookChapters
+        .filter((c) => c.bookId === id)
+        .sort((a, x) => a.position - x.position)
+        .map((c) => ({
+          ...c,
+          blocks: this.bookBlocks.filter((bk) => bk.chapterId === c.id).sort((a, x) => a.position - x.position),
+        })),
+    };
+  }
+
+  createBook(data: any): any {
+    const book = {
+      id: randomUUID(),
+      title: data.title || 'Untitled book',
+      subtitle: data.subtitle || '',
+      description: data.description || '',
+      bookType: data.bookType || 'story',
+      coverData: data.coverData || {},
+      version: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.books.push(book);
+    return this.getBook(book.id);
+  }
+
+  updateBook(id: string, data: any): any {
+    const book = this.books.find((x) => x.id === id);
+    if (book) {
+      Object.assign(book, data);
+      book.updatedAt = new Date().toISOString();
+      book.version++;
+    }
+    return this.getBook(id);
+  }
+
+  deleteBook(id: string): void {
+    this.books = this.books.filter((x) => x.id !== id);
+    this.bookChapters = this.bookChapters.filter((x) => x.bookId !== id);
+  }
+
+  duplicateBook(id: string): any {
+    const book = this.getBook(id);
+    if (!book) return null;
+    const newBook = this.createBook({ ...book, title: `${book.title} (Copy)` });
+    for (const c of book.chapters) {
+      const newC = this.createBookChapter(newBook.id, { ...c });
+      for (const b of c.blocks) {
+        this.createBookBlock(newC.id, { ...b });
+      }
+    }
+    return this.getBook(newBook.id);
+  }
+
+  createBookChapter(bookId: string, data: any): any {
+    const count = this.bookChapters.filter((c) => c.bookId === bookId).length;
+    const pos = data.position !== undefined ? data.position : count;
+    this.bookChapters.filter((c) => c.bookId === bookId && c.position >= pos).forEach((c) => c.position++);
+    const chapter = {
+      id: randomUUID(),
+      bookId,
+      title: data.title || 'Untitled Chapter',
+      description: data.description || '',
+      position: pos,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.bookChapters.push(chapter);
+    return chapter;
+  }
+
+  updateBookChapter(id: string, data: any): any {
+    const chapter = this.bookChapters.find((x) => x.id === id);
+    if (chapter) {
+      Object.assign(chapter, data);
+      chapter.updatedAt = new Date().toISOString();
+    }
+    return chapter;
+  }
+
+  deleteBookChapter(id: string): void {
+    this.bookChapters = this.bookChapters.filter((x) => x.id !== id);
+    this.bookBlocks = this.bookBlocks.filter((x) => x.chapterId !== id);
+  }
+
+  createBookBlock(chapterId: string, data: any): any {
+    const count = this.bookBlocks.filter((b) => b.chapterId === chapterId).length;
+    const pos = data.position !== undefined ? data.position : count;
+    this.bookBlocks.filter((b) => b.chapterId === chapterId && b.position >= pos).forEach((b) => b.position++);
+    const block = {
+      id: randomUUID(),
+      chapterId,
+      blockType: data.blockType || 'prose',
+      content: data.content || {},
+      position: pos,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.bookBlocks.push(block);
+    return block;
+  }
+
+  updateBookBlock(id: string, data: any): any {
+    const block = this.bookBlocks.find((x) => x.id === id);
+    if (block) {
+      Object.assign(block, data);
+      block.updatedAt = new Date().toISOString();
+    }
+    return block;
+  }
+
+  deleteBookBlock(id: string): void {
+    this.bookBlocks = this.bookBlocks.filter((x) => x.id !== id);
+  }
+
+  listProjectTasks(filter?: { discipline?: string; status?: string; milestone?: string }): ProjectTaskRecord[] {
+    let result = [...this.projectTasks];
+    if (filter?.discipline && filter.discipline !== 'all') {
+      result = result.filter((t) => t.discipline === filter.discipline);
+    }
+    if (filter?.status && filter.status !== 'all') {
+      result = result.filter((t) => t.status === filter.status);
+    }
+    if (filter?.milestone && filter.milestone !== 'all') {
+      result = result.filter((t) => t.milestone === filter.milestone);
+    }
+    return result;
+  }
+
+  getProjectTask(id: string): ProjectTaskRecord | undefined {
+    return this.projectTasks.find((t) => t.id === id);
+  }
+
+  createProjectTask(data: Partial<ProjectTaskRecord>): ProjectTaskRecord {
+    const now = new Date().toISOString();
+    const task: ProjectTaskRecord = {
+      id: data.id || `task-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      projectId: data.projectId || this.worldId,
+      title: data.title || 'Untitled Task',
+      description: data.description || '',
+      completed: Boolean(data.completed || data.status === 'done'),
+      status: data.status || (data.completed ? 'done' : 'backlog'),
+      priority: data.priority || 'medium',
+      discipline: data.discipline || 'worldbuilding',
+      milestone: data.milestone || 'General',
+      targetEntityId: data.targetEntityId,
+      targetEntityTitle: data.targetEntityTitle,
+      targetChapterId: data.targetChapterId,
+      targetChapterTitle: data.targetChapterTitle,
+      targetWordCount: data.targetWordCount,
+      currentWordCount: data.currentWordCount || 0,
+      sourceOrigin: data.sourceOrigin || 'manual',
+      tags: data.tags || [],
+      dueDate: data.dueDate,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.projectTasks.unshift(task);
+    this.saveState();
+    return task;
+  }
+
+  updateProjectTask(id: string, updates: Partial<ProjectTaskRecord>): ProjectTaskRecord | null {
+    const idx = this.projectTasks.findIndex((t) => t.id === id);
+    if (idx === -1) return null;
+    const existing = this.projectTasks[idx];
+    const isCompleted = updates.completed !== undefined ? updates.completed : (updates.status ? updates.status === 'done' : existing.completed);
+    const updated: ProjectTaskRecord = {
+      ...existing,
+      ...updates,
+      completed: isCompleted,
+      status: updates.status || (updates.completed ? 'done' : existing.status === 'done' && !updates.completed ? 'backlog' : existing.status),
+      updatedAt: new Date().toISOString(),
+    };
+    this.projectTasks[idx] = updated;
+    this.saveState();
+    return updated;
+  }
+
+  deleteProjectTask(id: string): boolean {
+    const initialLen = this.projectTasks.length;
+    this.projectTasks = this.projectTasks.filter((t) => t.id !== id);
+    if (this.projectTasks.length !== initialLen) {
+      this.saveState();
+      return true;
+    }
+    return false;
+  }
+
+  batchCreateProjectTasks(tasks: Partial<ProjectTaskRecord>[]): ProjectTaskRecord[] {
+    const created: ProjectTaskRecord[] = [];
+    for (const t of tasks) {
+      created.push(this.createProjectTask(t));
+    }
+    return created;
+  }
+
+  scanProjectPendingTasks(): TaskAutoScanResults {
+    const existingTitles = new Set(this.entries.map((e) => (e.title || '').trim().toLowerCase()));
+    const existingTaskTitles = new Set(this.projectTasks.map((t) => (t.title || '').trim().toLowerCase()));
+
+    const unlinkedWikilinks: Array<{ targetName: string; sourceEntryTitle: string; sourceEntryId: number }> = [];
+    const incompleteCards: Array<{ entryId: number; title: string; type: string; missingFields: string[] }> = [];
+    const markdownTodos: Array<{ text: string; sourceTitle: string; sourceId: number }> = [];
+    const suggestedTasks: Partial<ProjectTaskRecord>[] = [];
+
+    for (const entry of this.entries) {
+      const text = `${entry.body || ''} ${entry.content || ''}`;
+
+      const linkMatches = text.matchAll(/\[\[(.*?)\]\]/g);
+      for (const m of linkMatches) {
+        const target = m[1].trim();
+        if (target && !existingTitles.has(target.toLowerCase())) {
+          unlinkedWikilinks.push({
+            targetName: target,
+            sourceEntryTitle: entry.title || 'Untitled Card',
+            sourceEntryId: entry.id,
+          });
+          const candidateTitle = `Create Lore Card: [[${target}]]`;
+          if (!existingTaskTitles.has(candidateTitle.toLowerCase())) {
+            suggestedTasks.push({
+              title: candidateTitle,
+              description: `Referenced in card "${entry.title}" (${entry.type || 'Card'}) as an unlinked wikilink.`,
+              discipline: 'worldbuilding',
+              milestone: 'Unresolved Lore References',
+              priority: 'high',
+              targetEntityId: entry.id,
+              targetEntityTitle: entry.title,
+              sourceOrigin: 'unresolved_wikilink',
+              tags: ['wikilink', 'unlinked', entry.type || 'SIG'],
+            });
+            existingTaskTitles.add(candidateTitle.toLowerCase());
+          }
+        }
+      }
+
+      const missing: string[] = [];
+      const tags = Array.isArray(entry.tags) ? entry.tags : [];
+      if (!entry.body || entry.body.trim().length < 20) {
+        missing.push('Prose Lore Body');
+      }
+      if (tags.includes('WIP') || tags.includes('draft') || tags.includes('todo')) {
+        missing.push('Card flagged as WIP/Draft');
+      }
+      if (missing.length > 0) {
+        incompleteCards.push({
+          entryId: entry.id,
+          title: entry.title || 'Untitled Card',
+          type: entry.type || 'SIG',
+          missingFields: missing,
+        });
+        const candidateTitle = `Flesh out: "${entry.title || 'Untitled Card'}"`;
+        if (!existingTaskTitles.has(candidateTitle.toLowerCase())) {
+          suggestedTasks.push({
+            title: candidateTitle,
+            description: `Card is incomplete (${missing.join(', ')}). Add attributes, mechanical tags, or narrative summary.`,
+            discipline: entry.type === 'CHA' || entry.type === 'ITM' ? 'mechanics' : 'worldbuilding',
+            milestone: 'Incomplete Cards & Drafts',
+            priority: 'medium',
+            targetEntityId: entry.id,
+            targetEntityTitle: entry.title,
+            sourceOrigin: 'empty_field',
+            tags: ['card-audit', entry.type || 'SIG'],
+          });
+          existingTaskTitles.add(candidateTitle.toLowerCase());
+        }
+      }
+
+      const lines = text.split('\n');
+      for (const line of lines) {
+        const todoMatch = line.match(/^[-*]\s*\[\s*\]\s*(.+)$/i) || line.match(/TODO:\s*(.+)$/i);
+        if (todoMatch) {
+          const itemText = todoMatch[1].trim();
+          markdownTodos.push({
+            text: itemText,
+            sourceTitle: entry.title || 'Untitled Card',
+            sourceId: entry.id,
+          });
+          if (!existingTaskTitles.has(itemText.toLowerCase())) {
+            suggestedTasks.push({
+              title: itemText,
+              description: `Extracted from checklist in "${entry.title}".`,
+              discipline: 'narrative',
+              milestone: 'Draft Notes & To-Dos',
+              priority: 'medium',
+              targetEntityId: entry.id,
+              targetEntityTitle: entry.title,
+              sourceOrigin: 'todo_tag',
+              tags: ['checklist', 'note-todo'],
+            });
+            existingTaskTitles.add(itemText.toLowerCase());
+          }
+        }
+      }
+    }
+
+    return {
+      unlinkedWikilinks,
+      incompleteCards,
+      markdownTodos,
+      suggestedTasks,
+    };
+  }
+}
+
+export const dbInstances = new Map<string, LoreDatabase>();
+
+export function getDatabase(worldId: string = 'default', options?: LoreDatabaseOptions): LoreDatabase {
+  if (options?.dbPath || options?.journalPath) {
+    return new LoreDatabase(worldId, options);
+  }
+  if (!dbInstances.has(worldId)) {
+    dbInstances.set(worldId, new LoreDatabase(worldId));
+  }
+  return dbInstances.get(worldId)!;
+}
+
+export const db = getDatabase('default');

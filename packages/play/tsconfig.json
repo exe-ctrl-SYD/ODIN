@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": [],
+    "strict": false,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "baseUrl": ".",
+    "paths": {
+      "@workspace/core": ["../core/src/index.ts"],
+      "@workspace/core/cards/toolkit-catalog.v1.json": ["../core/src/cards/toolkit-catalog.v1.json"],
+      "@workspace/core/cards/toolkit-catalog.v2.json": ["../core/src/cards/toolkit-catalog.v2.json"],
+      "@workspace/core/*": ["../core/src/*.ts", "../core/src/*/index.ts"]
+    }
+  },
+  "include": ["src/**/*"]
+}
