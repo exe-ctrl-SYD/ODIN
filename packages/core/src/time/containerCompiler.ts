@@ -1,4 +1,9 @@
 // @target: /packages/core/src/time/containerCompiler.ts [new file] | @lang: typescript | @theory: Type Theory
-// @intent: Re-export extractUniversalContainer and UniversalContainer for ECS container compilation.
+// @intent: Re-export CognitiveNodeView / extractCognitiveNode alongside legacy UniversalContainer for ECS compilation.
 
-export { extractUniversalContainer, type UniversalContainer } from '../ucs/extractUniversalContainer';
+export {
+  extractCognitiveNode,
+  extractUniversalContainer,
+  type UniversalContainer,
+} from '../ucs/extractUniversalContainer';
+export type { CognitiveNodeView } from '../ucs/cognitiveNodeSchema';

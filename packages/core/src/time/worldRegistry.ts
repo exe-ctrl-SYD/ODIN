@@ -27,6 +27,10 @@ import {
   computeContainerChecksum,
   type UniversalContainer,
 } from '../ucs/extractUniversalContainer';
+import {
+  type CognitiveNodeView,
+  fromLegacyUniversalContainer,
+} from '../ucs/cognitiveNodeSchema';
 
 export interface WorldSnapshot {
   version: '1.0.0';
@@ -659,6 +663,130 @@ export class WorldRegistry {
         this.entityIds.add(k);
       }
     }
+  }
+
+  /**
+   * Ingests a domain-general 5-pillar CognitiveNodeView ("UCS Lid") directly into the ECS
+   * without requiring legacy VTT vitals/morphology fields.
+   */
+  public ingestCognitiveNode(node: CognitiveNodeView): EntityId {
+    const entityId = node.identity.id;
+    this.createEntity(entityId);
+    const now = this.clock();
+
+    this.setComponent(entityId, 'identity', {
+      entityId,
+      title: node.identity.title,
+      sigil: node.identity.sig,
+      phylum: node.identity.phylum,
+      mark: node.identity.mark,
+      sourceType: 'cognitive_node',
+      checksum: node.identity.checksum,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const permMilli = Number.isFinite(node.boundary.epistemicPermMilli)
+      ? Math.max(0, Math.min(1000, Math.round(node.boundary.epistemicPermMilli)))
+      : 500;
+
+    this.setComponent(entityId, 'envelope', {
+      entityId,
+      insulationRating: (1000 - permMilli) / 1000,
+      permeabilityRating: permMilli / 1000,
+      thermalConductivity: 0,
+      radiationShielding: node.boundary.state === 'sealed' ? 1 : 0,
+      corrosionResistance: 0,
+    });
+
+    const stats: Record<string, { key: string; base: number; modifier: number; current: number }> = {};
+    for (const gauge of node.state.gauges) {
+      stats[gauge.label] = {
+        key: gauge.label,
+        base: typeof gauge.ceiling === 'number' ? gauge.ceiling : gauge.current,
+        modifier: 0,
+        current: gauge.current,
+      };
+    }
+    if (Object.keys(stats).length > 0) {
+      this.setComponent(entityId, 'attributes', { entityId, stats });
+    }
+
+    for (const tag of node.identity.tags) {
+      this.addTag(entityId, tag);
+    }
+
+    return entityId;
+  }
+
+  /**
+   * Projects an ECS entity back into a domain-general 5-pillar CognitiveNodeView.
+   */
+  public exportCognitiveNode(entityId: EntityId): CognitiveNodeView | null {
+    const identity = this.getComponent(entityId, 'identity');
+    if (!identity) return null;
+
+    if (identity.sourceType === 'cognitive_node') {
+      const env = this.getComponent(entityId, 'envelope');
+      const attrs = this.getComponent(entityId, 'attributes');
+      const tagComp = this.getComponent(entityId, 'tags');
+      const gauges: CognitiveNodeView['state']['gauges'] = [];
+      if (attrs) {
+        for (const [label, v] of Object.entries(attrs.stats)) {
+          gauges.push({
+            label,
+            current: v.current,
+            ceiling: v.base,
+            saturated: v.current >= v.base,
+          });
+        }
+      }
+      const permMilli = env ? Math.max(0, Math.min(1000, Math.round(env.permeabilityRating * 1000))) : 500;
+      const boundaryState = permMilli === 0 ? 'sealed' : permMilli >= 800 ? 'open' : 'permeable';
+      return {
+        identity: {
+          id: entityId,
+          title: identity.title,
+          sig: identity.sigil,
+          phylum: identity.phylum,
+          mark: identity.mark,
+          tags: tagComp ? Array.from(tagComp.tags) : [],
+          authority: 'Derived',
+          provenance: 'world_registry',
+          checksum: identity.checksum,
+        },
+        state: {
+          facts: {},
+          gauges,
+          unresolvedTbd: [],
+          openTasks: [],
+        },
+        boundary: {
+          state: boundaryState,
+          epistemicPermMilli: permMilli,
+          causalPermMilli: permMilli,
+          kineticPermMilli: permMilli,
+          physicalPermMilli: permMilli,
+          clearance: boundaryState === 'sealed' ? 'secret' : 'public',
+          shadowGated: false,
+          summaryDigest: identity.title,
+          rolledUpTbdCount: 0,
+          rolledUpRiskMilli: 0,
+        },
+        topology: {
+          parentsByAxis: {},
+          childrenByAxis: {},
+          lateralEdges: [],
+        },
+        kinetics: {
+          activeRspTraces: [],
+        },
+        facets: {},
+      };
+    }
+
+    const legacyUcs = this.exportUniversalContainer(entityId);
+    return legacyUcs ? fromLegacyUniversalContainer(legacyUcs) : null;
   }
 
   /**

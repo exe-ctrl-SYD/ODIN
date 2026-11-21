@@ -3,9 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Headless LoreEngine core. Narrative and worldbuilding logic with no UI, browser, or play-module imports.",
+  "description": "Headless Odin cognitive core. Domain-general NCCLM, LoreScript, Huginn, Muninn, Norn, Yggdrasil, and opt-in legacy VTT vault.",
   "exports": {
     ".": "./src/index.ts",
+    "./legacy": "./src/legacy/index.ts",
     "./kernel": "./src/kernel/index.ts",
     "./kernel/fixedMath": "./src/kernel/fixedMath.ts",
     "./lorescript/v3": "./src/lorescript/v3/index.ts",

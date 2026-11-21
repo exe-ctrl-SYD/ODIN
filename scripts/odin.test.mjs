@@ -114,6 +114,11 @@ import {
   projectCognitiveNodeForObserver,
   toLegacyUniversalContainer,
   weaveCognitiveNodeFate,
+  WorldRuntime,
+  CORE_SIGIL_CATEGORIES,
+  LEGACY_VTT_SIGIL_CATEGORIES,
+  ODIN_COGNITIVE_ACTION_CARDS,
+  legacy,
   linguisticLabelToMilli,
   loadWorldIntoArena,
   milliToLinguisticLabel,
@@ -4255,4 +4260,83 @@ test('Unified Core Phase 9: Cognitive Nodes (Card Box · UCS Lid · LoreScript E
   );
   assert.equal(report.missingSigFields.length, 1);
   assert.ok(report.missingSigFields[0].promptQuestion.includes(qField.field.questions[0]));
+});
+
+test('Unified Core Phase 10: Modernized WorldRuntime, CommandBus, Norn Cognitive Defaults & Legacy Vault', () => {
+  // 1. Default WorldRuntime boots domain-general Odin systems only (no VTT combat systems)
+  const runtime = new WorldRuntime();
+  const defaultSystems = runtime.diagnostics.systemNames;
+  assert.ok(defaultSystems.includes('cognitive_node'));
+  assert.ok(defaultSystems.includes('osmotic_bleed'));
+  assert.equal(defaultSystems.includes('vitals'), false);
+  assert.equal(defaultSystems.includes('environmental_hazards'), false);
+  assert.equal(defaultSystems.includes('macro_travel'), false);
+  assert.equal(defaultSystems.includes('emergent_behavior'), false);
+
+  // 2. WorldRegistry + CognitiveNodeSystem native CognitiveNodeView ingestion & round-trip
+  runtime.start();
+  const cogNode = extractCognitiveNode({
+    nuid: 'ODIN-SYS-AUTH1-FE-SYD',
+    title: 'Auth Service',
+    sig: 'SYS',
+    tags: ['service', 'tbd_unresolved'],
+    boundary: {
+      state: 'permeable',
+      epistemicPermMilli: 600,
+      causalPermMilli: 600,
+      kineticPermMilli: 600,
+      physicalPermMilli: 600,
+      clearance: 'public',
+      shadowGated: false,
+    },
+    fields: { latency_ms: 42 },
+  });
+  runtime.cognitiveNodes.upsertNode(cogNode);
+  const exported = runtime.registry.exportCognitiveNode(cogNode.identity.id);
+  assert.ok(exported);
+  assert.equal(exported.identity.title, 'Auth Service');
+  assert.equal(exported.identity.sig, 'SYS');
+  assert.equal(exported.boundary.epistemicPermMilli, 600);
+
+  // 3. CommandBus defaults to Odin cognitive actions
+  assert.ok(ODIN_COGNITIVE_ACTION_CARDS.length >= 6);
+  const tbdRes = runtime.commands.executeCommand(`> EXE @ACT:resolve_tbd Target:${cogNode.identity.id}`, cogNode.identity.id);
+  assert.equal(tbdRes.success, true);
+  runtime.stepTurn(100);
+  const afterTags = runtime.registry.getComponent(cogNode.identity.id, 'tags');
+  assert.ok(afterTags && afterTags.tags.has('tbd_verified'));
+  assert.equal(afterTags.tags.has('tbd_unresolved'), false);
+  runtime.stop();
+
+  // 4. Opt-in Legacy VTT Runtime & Actions preserved in @workspace/core/legacy
+  const vttRuntime = new WorldRuntime({ enableLegacyVttSystems: true });
+  const vttSystems = vttRuntime.diagnostics.systemNames;
+  assert.ok(vttSystems.includes('vitals'));
+  assert.ok(vttSystems.includes('environmental_hazards'));
+  assert.ok(vttSystems.includes('macro_travel'));
+  assert.ok(vttSystems.includes('emergent_behavior'));
+  assert.ok(vttRuntime.commands.listRegisteredActions().some((a) => a.id === '@ACT:attack_melee'));
+
+  // 5. Norn defaults to cognitive domain with #quarantine and #decompose cartridges
+  const quarantineFate = weaveNornFate({
+    actorName: 'Auth Service',
+    tags: ['#quarantine'],
+  });
+  assert.equal(quarantineFate.domain, 'cognitive');
+  assert.ok(quarantineFate.plannedSteps.length >= 1);
+
+  const decomposeFate = weaveNornFate({
+    actorName: 'Auth Service',
+    tags: ['#decompose'],
+  });
+  assert.equal(decomposeFate.domain, 'cognitive');
+  assert.ok(decomposeFate.plannedSteps.length >= 1);
+
+  // 6. Legacy vault exports preserved VTT cartridges, field keys, fantasy tags, & sigil categories
+  const archerCart = legacy.getLegacyVttBehavioralCartridge('#archer');
+  assert.ok(archerCart && archerCart.domain === 'vtt_tactical');
+  assert.ok(Object.keys(legacy.LEGACY_FIELD_KEYS).length > 100);
+  assert.ok(Array.isArray(legacy.FANTASY_TAG_LIBRARY) && legacy.FANTASY_TAG_LIBRARY.length > 0);
+  assert.ok(CORE_SIGIL_CATEGORIES.includes('Technology'));
+  assert.ok(LEGACY_VTT_SIGIL_CATEGORIES.includes('TTRPG Mechanics'));
 });

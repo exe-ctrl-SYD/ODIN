@@ -12,6 +12,7 @@ export * from './worldRuntime';
 export * from './services/proximitySensor';
 export * from './systems/vitalsSystem';
 export * from './systems/spatialGraph';
+export * from './systems/cognitiveNodeSystem';
 export * from './systems/macroTravelSystem';
 export * from './systems/emergentBehaviorSystem';
 export * from './systems/hazardSystem';

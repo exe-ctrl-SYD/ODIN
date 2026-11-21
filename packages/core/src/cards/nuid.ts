@@ -37,6 +37,27 @@ export interface SigilDefinition {
   description?: string;
 }
 
+/** Domain-general Odin primary sigil categories. */
+export const CORE_SIGIL_CATEGORIES = [
+  'General Purpose',
+  'Personal & Research',
+  'Technology',
+  'Locations',
+  'Society & Culture',
+  'Species & Ecosystems',
+  'Lore & History',
+  'Characters & Profiles',
+  'Narrative',
+  'Cosmic Bodies',
+  'Faith & Belief',
+] as const;
+
+/** Preserved legacy VTT/TTRPG sigil categories (opt-in). */
+export const LEGACY_VTT_SIGIL_CATEGORIES = [
+  'TTRPG Mechanics',
+  'Magic & Items',
+] as const;
+
 export const SIGIL_CATEGORIES = [
   'Cosmic Bodies',
   'Locations',

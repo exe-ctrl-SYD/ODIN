@@ -5,13 +5,68 @@ import { openStream, requireSeed } from '../rng/stream';
 import { parseAndEvaluate } from '../lorescript/mathParser';
 import { EventBus } from './eventBus';
 import type { WorldRegistry } from './worldRegistry';
-import { STANDARD_ACTION_CARDS } from './systems/utilityAI';
+import type { ActionCard } from './types';
 import { resolveVitalCollision } from '../tags/tagCollision';
 
 export interface CommandResult {
   success: boolean;
   message: string;
 }
+
+/**
+ * Domain-general Odin cognitive actions registered on CommandBus by default.
+ * Legacy VTT combat actions (`STANDARD_ACTION_CARDS`) remain opt-in via `legacy.registerLegacyVttActions(bus)`.
+ */
+export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
+  {
+    id: '@ACT:inspect_lid',
+    name: 'Inspect Cognitive Lid',
+    category: 'utility',
+    preconditions: { requiresTarget: true },
+    utilityWeights: { baseScore: 30, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsSelfTags: ['lid_inspected'] },
+  },
+  {
+    id: '@ACT:walk_graph',
+    name: 'Traverse Huginn Graph',
+    category: 'utility',
+    preconditions: { requiresTarget: false },
+    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsSelfTags: ['graph_walked'] },
+  },
+  {
+    id: '@ACT:resolve_tbd',
+    name: 'Resolve TBD Frontier',
+    category: 'utility',
+    preconditions: { requiresTarget: true },
+    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsTargetTags: ['tbd_verified'], removesTargetTags: ['tbd_unresolved'] },
+  },
+  {
+    id: '@ACT:synthesize_note',
+    name: 'Synthesize Knowledge Node',
+    category: 'utility',
+    preconditions: { requiresTarget: false },
+    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsSelfTags: ['synthesized'] },
+  },
+  {
+    id: '@ACT:quarantine_node',
+    name: 'Seal & Quarantine Boundary',
+    category: 'utility',
+    preconditions: { requiresTarget: true },
+    utilityWeights: { baseScore: 45, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsTargetTags: ['sealed', 'quarantined'] },
+  },
+  {
+    id: '@ACT:verify_claim',
+    name: 'Verify Symbolic Claim',
+    category: 'utility',
+    preconditions: { requiresTarget: true },
+    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0 },
+    postconditions: { addsTargetTags: ['verified'] },
+  },
+];
 
 function rollDiceExpression(expr: string, worldSeed: string, entity: string): number {
   // NdM faces are drawn in order from this action's named stream. The rest of the expression stays arithmetic.
@@ -36,15 +91,34 @@ function rollDiceExpression(expr: string, worldSeed: string, entity: string): nu
 }
 
 export class CommandBus {
+  private readonly actionRegistry: Map<string, ActionCard> = new Map();
+
   constructor(
     private registry: WorldRegistry,
     private bus: EventBus,
-    private worldSeed = 'tabletop',
-  ) {}
+    private worldSeed = 'odin',
+    initialActions: readonly ActionCard[] = ODIN_COGNITIVE_ACTION_CARDS,
+  ) {
+    this.registerActionCards(initialActions);
+  }
+
+  public registerActionCard(card: ActionCard): void {
+    this.actionRegistry.set(card.id, card);
+  }
+
+  public registerActionCards(cards: readonly ActionCard[]): void {
+    for (const card of cards) {
+      this.actionRegistry.set(card.id, card);
+    }
+  }
+
+  public listRegisteredActions(): ActionCard[] {
+    return Array.from(this.actionRegistry.values());
+  }
 
   /**
    * Executes a universal text command in the ECS.
-   * e.g., "> EXE @ACT:flee Target:entity-1"
+   * e.g., "> EXE @ACT:resolve_tbd Target:entity-1"
    */
   public executeCommand(commandStr: string, initiatorId?: string): CommandResult {
     const trimmed = commandStr.trim();
@@ -77,7 +151,7 @@ export class CommandBus {
    * All ActionCard postconditions are resolved here rather than by planners.
    */
   public executeAction(actionId: string, initiatorId: string, targetId?: string): CommandResult {
-    let action = STANDARD_ACTION_CARDS.find(candidate => candidate.id === actionId);
+    let action = this.actionRegistry.get(actionId);
     if (!action) {
       const behaviors = this.registry.getComponent(initiatorId, 'behaviors');
       action = behaviors?.actionCards.find(candidate => candidate.id === actionId);

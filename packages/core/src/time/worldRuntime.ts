@@ -3,14 +3,11 @@
 
 import { EventBus, type EventHandlerError, type EventPayloads, type PublishReport } from './eventBus';
 import { WorldRegistry } from './worldRegistry';
-import { VitalsSystem } from './systems/vitalsSystem';
 import { SpatialGraphSystem, SpatialSystem, type SpatialDiagnostic } from './systems/spatialGraph';
-import { MacroTravelSystem } from './systems/macroTravelSystem';
-import { EmergentBehaviorSystem } from './systems/emergentBehaviorSystem';
-import { HazardSystem } from './systems/hazardSystem';
 import { OsmoticBleedSystem } from './systems/osmoticBleedSystem';
-import { InfluenceMapSystem } from './systems/influenceMapSystem';
+import { CognitiveNodeSystem } from './systems/cognitiveNodeSystem';
 import { CommandBus } from './commandBus';
+import { registerLegacyVttActions, registerLegacyVttSystems, VitalsSystem } from '../legacy/vttSystems';
 
 export interface WorldSystem {
   name: string;
@@ -46,6 +43,7 @@ export class WorldRuntime {
   public readonly registry: WorldRegistry;
   public readonly bus: EventBus;
   public readonly spatial: SpatialSystem;
+  public readonly cognitiveNodes: CognitiveNodeSystem;
   public readonly commands: CommandBus;
   private readonly systems: WorldSystem[];
   private started = false;
@@ -57,6 +55,9 @@ export class WorldRuntime {
     registry?: WorldRegistry;
     bus?: EventBus;
     systems?: WorldSystem[];
+    /** Opt-in: mount legacy VTT combat/vitals/hazard/travel systems and combat action cards. */
+    enableLegacyVttSystems?: boolean;
+    /** Legacy compatibility flag: explicitly request VitalsSystem without the full VTT suite. */
     includeVitalsSystem?: boolean;
     includeSpatialSystem?: boolean;
     worldSeed?: string;
@@ -64,32 +65,37 @@ export class WorldRuntime {
     this.registry = options.registry ?? new WorldRegistry();
     this.bus = options.bus ?? new EventBus();
     this.systems = options.systems ? [...options.systems] : [];
-    if (options.includeVitalsSystem !== false && !this.systems.some(system => system.name === 'vitals')) {
-      this.systems.unshift(new VitalsSystem());
+
+    // Domain-general Odin default systems: CognitiveNodeSystem + OsmoticBleedSystem + SpatialGraphSystem
+    const configuredCognitive = this.systems.find(
+      (system): system is CognitiveNodeSystem => system instanceof CognitiveNodeSystem,
+    );
+    const cognitiveSystem = configuredCognitive ?? new CognitiveNodeSystem();
+    this.cognitiveNodes = cognitiveSystem;
+    if (!configuredCognitive) {
+      this.systems.push(cognitiveSystem);
     }
-    if (!this.systems.some(system => system.name === 'macro_travel')) {
-      this.systems.push(new MacroTravelSystem(this.registry, this.bus));
-    }
-    if (!this.systems.some(system => system.name === 'influence_map')) {
-      this.systems.push(new InfluenceMapSystem());
-    }
-    if (!this.systems.some(system => system.name === 'emergent_behavior')) {
-      this.systems.push(new EmergentBehaviorSystem());
-    }
-    if (!this.systems.some(system => system.name === 'environmental_hazards')) {
-      this.systems.push(new HazardSystem());
-    }
+
     if (!this.systems.some(system => system.name === 'osmotic_bleed')) {
       this.systems.push(new OsmoticBleedSystem());
     }
+
     const configuredSpatial = this.systems.find(
       (system): system is SpatialGraphSystem => system instanceof SpatialGraphSystem,
     );
     const spatialSystem = configuredSpatial ?? new SpatialGraphSystem();
     this.spatial = spatialSystem.graph;
-    this.commands = new CommandBus(this.registry, this.bus, options.worldSeed ?? 'tabletop');
+    this.commands = new CommandBus(this.registry, this.bus, options.worldSeed ?? 'odin');
     if (options.includeSpatialSystem !== false && !configuredSpatial) {
       this.systems.push(spatialSystem);
+    }
+
+    // Opt-in legacy VTT systems & combat actions (preserved under packages/core/src/legacy/)
+    if (options.enableLegacyVttSystems) {
+      registerLegacyVttSystems(this);
+      registerLegacyVttActions(this.commands);
+    } else if (options.includeVitalsSystem === true && !this.systems.some(system => system.name === 'vitals')) {
+      this.systems.unshift(new VitalsSystem());
     }
   }
 
