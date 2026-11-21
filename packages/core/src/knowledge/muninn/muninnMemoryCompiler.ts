@@ -90,6 +90,11 @@ export function serializeNodeToLoreScript(
   if (fields.loc_hazard_rating) attrs.push(`hazard: ${JSON.stringify(fields.loc_hazard_rating)}`);
   if (fields.loc_region) attrs.push(`region: ${JSON.stringify(fields.loc_region)}`);
   if (fields.itm_creator || fields.creator) attrs.push(`creator: ${JSON.stringify(fields.itm_creator || fields.creator)}`);
+  if (fields.boundary_state !== undefined) attrs.push(`boundary_state: ${JSON.stringify(fields.boundary_state)}`);
+  if (fields.epistemic_perm !== undefined) attrs.push(`epistemic_perm: ${JSON.stringify(fields.epistemic_perm)}`);
+  if (fields.causal_perm !== undefined) attrs.push(`causal_perm: ${JSON.stringify(fields.causal_perm)}`);
+  if (fields.summary_digest !== undefined) attrs.push(`summary_digest: ${JSON.stringify(String(fields.summary_digest).slice(0, 140))}`);
+  if (fields.open_tasks !== undefined) attrs.push(`open_tasks: ${JSON.stringify(fields.open_tasks)}`);
 
   if (attrs.length > 0) {
     lines.push(`  (|${attrs.join(', ')}|)`);
@@ -97,7 +102,13 @@ export function serializeNodeToLoreScript(
 
   const outEdges = corridorEdges.filter((e) => e.source === node.nuid);
   for (const edge of outEdges) {
-    lines.push(`  -> ${edge.relationshipType}: [[${edge.target}]]`);
+    const arrow =
+      edge.direction === 'bidirectional'
+        ? `<<${edge.relationshipType}>>`
+        : edge.direction === 'reverse'
+          ? `<<${edge.relationshipType}<<`
+          : `>>${edge.relationshipType}>>`;
+    lines.push(`  [[${node.nuid}]] ${arrow} [[${edge.target}]]`);
   }
 
   if (node.missingFields && node.missingFields.length > 0) {
@@ -191,7 +202,9 @@ export class MuninnMemoryCompiler {
     if (corridorEdges.length > 0) {
       payloadLines.push('\nTOPOLOGICAL_EDGES:');
       for (const e of corridorEdges.slice(0, 10)) {
-        payloadLines.push(`  [[${e.source}]] >>${e.relationshipType}>> [[${e.target}]]`);
+        const leftArrow = e.direction === 'forward' ? '>>' : '<<';
+        const rightArrow = e.direction === 'reverse' ? '<<' : '>>';
+        payloadLines.push(`  [[${e.source}]] ${leftArrow}${e.relationshipType}${rightArrow} [[${e.target}]]`);
       }
     }
 

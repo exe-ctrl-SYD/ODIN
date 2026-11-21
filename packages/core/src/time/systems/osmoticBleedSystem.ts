@@ -39,7 +39,15 @@ export class OsmoticBleedSystem implements WorldSystem {
       const outerTraces = parentContents.ambientTraces || [];
       const innerTraces = contents.ambientTraces || [];
 
-      const permeability = Math.max(0, Math.min(1.0, envelope.permeabilityRating));
+      const rawPerm = Number(envelope.permeabilityRating ?? 1.0);
+      const permeability =
+        !Number.isFinite(rawPerm) || rawPerm <= 0
+          ? 0
+          : rawPerm <= 1.0
+            ? rawPerm
+            : rawPerm <= 100
+              ? rawPerm / 100
+              : Math.min(1.0, rawPerm / 1000);
       if (permeability <= 0) continue;
 
       let stateMutated = false;

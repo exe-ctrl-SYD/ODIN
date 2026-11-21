@@ -1,16 +1,28 @@
 // @target: /packages/core/src/import/index.ts [new file] | @lang: typescript | @theory: Compiler Theory & Event Sourcing
-// @intent: Provide deterministic headless vault/markdown import planning (import.plan) and atomic pre-commit validation (import.commit) in core.
+// @intent: Provide the Yggdrasil Import Wizard's deterministic headless vault/markdown import planning (yggdrasil.plan / import.plan) and atomic pre-commit validation (yggdrasil.commit / import.commit) in core.
 
 import { isCreatorActor } from '../authoring/index';
 import { ALCHEMICAL_MARKS, NexusRegistry, resolveSigil } from '../cards/nuid';
 import { classifyEntitySig } from '../cards/sigClassifier';
+import {
+  buildTemplateFieldMetaPatch,
+  getDefaultTemplateForSig,
+  getTemplateById,
+  getTemplateFieldQuestions,
+  isShadowTemplate,
+  resolveTemplateField,
+} from '../cards/templateRegistry';
 import { isShadowFieldKey } from '../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
+
+export const YGGDRASIL_WIZARD_ID = 'yggdrasil' as const;
+export const YGGDRASIL_WIZARD_NAME = 'Yggdrasil' as const;
 
 export interface ImportMarkdownInput {
   path?: string;
   title?: string;
   sig?: string;
+  templateId?: string;
   nuid?: string;
   content: string;
 }
@@ -18,6 +30,7 @@ export interface ImportMarkdownInput {
 export interface ImportCardInput extends Partial<CoreCardRecord> {
   title: string;
   nuid?: string;
+  templateId?: string;
 }
 
 export interface ImportCollision {
@@ -34,6 +47,7 @@ export interface ImportTbdGap {
 }
 
 export interface ImportPlan {
+  wizard: typeof YGGDRASIL_WIZARD_NAME;
   valid: boolean;
   cards: Array<Partial<CoreCardRecord> & { nuid: string; title: string }>;
   links: CoreLinkRecord[];
@@ -65,6 +79,7 @@ function parseMarkdownToImportCard(doc: ImportMarkdownInput): ImportCardInput {
   const normalized = doc.content.replace(/\r\n/g, '\n');
   let title = doc.title?.trim() ?? '';
   let sig = doc.sig?.trim().toUpperCase() ?? '';
+  let templateId = doc.templateId?.trim() ?? '';
   let nuid = doc.nuid?.trim().toUpperCase() ?? '';
   const tags: string[] = [];
   const fields: Record<string, unknown> = {};
@@ -79,9 +94,14 @@ function parseMarkdownToImportCard(doc: ImportMarkdownInput): ImportCardInput {
       const val = m[2].trim().replace(/^["']|["']$/g, '');
       if (key === 'title' || key === 'name') title ||= val;
       else if (key === 'sig' || key === 'type') sig ||= resolveSigil(val);
+      else if (key === 'template' || key === 'template_id') templateId ||= val;
       else if (key === 'nexus_uid' || key === 'nuid') nuid ||= val.toUpperCase();
       else fields[key] = val;
     }
+  }
+  if (!sig && templateId) {
+    const tpl = getTemplateById(templateId);
+    if (tpl?.sig) sig = tpl.sig.toUpperCase();
   }
 
   for (const line of body.split('\n')) {
@@ -102,7 +122,10 @@ function parseMarkdownToImportCard(doc: ImportMarkdownInput): ImportCardInput {
     const fieldM = /^\*\s+\*\*([^*]+?):\*\*\s*(.*)$/.exec(t);
     if (fieldM) {
       const targetSig = sig || 'CHA';
-      fields[toFieldKeySlug(targetSig, fieldM[1])] = fieldM[2].trim();
+      const rawLabel = fieldM[1].trim();
+      const resolvedTplField = resolveTemplateField(templateId || targetSig, rawLabel);
+      const fieldKey = resolvedTplField?.path ?? toFieldKeySlug(targetSig, rawLabel);
+      fields[fieldKey] = fieldM[2].trim();
       continue;
     }
     for (const tm of t.matchAll(/(?:^|\s)(#[A-Za-z][A-Za-z0-9_/-]*)/g)) {
@@ -116,16 +139,23 @@ function parseMarkdownToImportCard(doc: ImportMarkdownInput): ImportCardInput {
   if (!sig) {
     const cls = classifyEntitySig({ title, path: doc.path, tags, body });
     sig = cls.sig;
+    if (!templateId && cls.templateId) templateId = cls.templateId;
+  } else if (!templateId) {
+    templateId = getDefaultTemplateForSig(sig)?.id ?? '';
   }
+
+  const fieldMeta = buildTemplateFieldMetaPatch(templateId || sig, fields);
 
   return {
     ...(nuid ? { nuid } : {}),
+    ...(templateId ? { templateId } : {}),
     title,
     type: sig,
     sig,
     tags,
     content: body.trim(),
     fields,
+    ...(fieldMeta ? { fieldMeta } : {}),
   };
 }
 
@@ -242,8 +272,14 @@ export function planVaultImport(world: CoreWorldState, input: PlanVaultImportInp
     seenBatchNuids.add(nuid);
 
     const fields = { ...(item.fields ?? {}) };
+    const templateId = item.templateId ?? getDefaultTemplateForSig(sig)?.id;
+    const fieldMeta = buildTemplateFieldMetaPatch(templateId ?? sig, fields, item.fieldMeta);
     if (!world.settings.shadowEnabled && !isCreatorActor(input.actor)) {
-      if (sig === 'SEX' || Object.keys(fields).some((fk) => isShadowFieldKey(fk))) {
+      if (
+        sig === 'SEX' ||
+        (templateId && isShadowTemplate(templateId)) ||
+        Object.keys(fields).some((fk) => isShadowFieldKey(fk) || Boolean(fieldMeta?.[fk]?.shadow))
+      ) {
         errors.push(`LS3136: World has not opted in to Shadow ("${nuid}")`);
       }
     }
@@ -252,13 +288,15 @@ export function planVaultImport(world: CoreWorldState, input: PlanVaultImportInp
     for (const fk of proposedFields[nuid]) {
       const fv = fields[fk];
       if (typeof fv === 'string' && /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]$/i.test(fv.trim())) {
-        const q = /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]$/i.exec(fv.trim())?.[1]?.trim();
+        const inlineQ = /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]$/i.exec(fv.trim())?.[1]?.trim();
+        const q = inlineQ || getTemplateFieldQuestions(templateId ?? sig, fk)[0];
         tbdGaps.push({ nuid, field: fk, ...(q ? { question: q } : {}) });
       }
     }
 
     cards.push({
       ...item,
+      ...(templateId ? { templateId } : {}),
       nuid,
       title,
       type: item.type ?? sig,
@@ -266,6 +304,7 @@ export function planVaultImport(world: CoreWorldState, input: PlanVaultImportInp
       tags: item.tags ? [...item.tags] : [],
       content: item.content ?? '',
       fields,
+      ...(fieldMeta ? { fieldMeta } : {}),
     });
   }
 
@@ -279,6 +318,7 @@ export function planVaultImport(world: CoreWorldState, input: PlanVaultImportInp
   }
 
   return {
+    wizard: YGGDRASIL_WIZARD_NAME,
     valid: errors.length === 0,
     cards,
     links,
@@ -321,7 +361,11 @@ export function validateImportCommitAtomically(
 
     const sig = resolveSigil(card.sig ?? card.type ?? 'CHA');
     if (!world.settings.shadowEnabled && !isCreatorActor(input.actor)) {
-      if (sig === 'SEX' || Object.keys(card.fields ?? {}).some((fk) => isShadowFieldKey(fk))) {
+      if (
+        sig === 'SEX' ||
+        isShadowTemplate(card.templateId ?? '') ||
+        Object.keys(card.fields ?? {}).some((fk) => isShadowFieldKey(fk) || Boolean(card.fieldMeta?.[fk]?.shadow))
+      ) {
         errors.push(`LS3136: World has not opted in to Shadow ("${nuid}")`);
       }
     }
@@ -337,3 +381,13 @@ export function validateImportCommitAtomically(
 
   return { valid: errors.length === 0, errors };
 }
+
+export type YggdrasilMarkdownInput = ImportMarkdownInput;
+export type YggdrasilCardInput = ImportCardInput;
+export type YggdrasilCollision = ImportCollision;
+export type YggdrasilTbdGap = ImportTbdGap;
+export type YggdrasilImportPlan = ImportPlan;
+export type PlanYggdrasilImportInput = PlanVaultImportInput;
+
+export const planYggdrasilImport = planVaultImport;
+export const validateYggdrasilCommitAtomically = validateImportCommitAtomically;

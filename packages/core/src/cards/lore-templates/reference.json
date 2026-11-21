@@ -1,0 +1,1100 @@
+{
+  "uid_format": {
+    "pattern": "WORLD-SIG-NAME-MARK-CREATOR",
+    "parts": {
+      "WORLD": "3-4 letter code for the setting or collection",
+      "SIG": "3-letter template code (see sig_table)",
+      "NAME": "4-6 letters derived from the entry name",
+      "MARK": "disambiguator for entries with the same NAME (see marks)",
+      "CREATOR": "3-4 letter author code"
+    }
+  },
+  "sig_table": [
+    {
+      "sig": "SEC",
+      "template_id": "sector-cluster",
+      "template": "Sector / Cluster",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "SYS",
+      "template_id": "solar-system",
+      "template": "Solar System",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "STR",
+      "template_id": "star",
+      "template": "Star",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "PLN",
+      "template_id": "planet",
+      "template": "Planet",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "SAT",
+      "template_id": "satellite",
+      "template": "Satellite (Moon / Station)",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "POI",
+      "template_id": "celestial-poi",
+      "template": "Celestial Point of Interest",
+      "category": "Cosmic Bodies",
+      "status": "source"
+    },
+    {
+      "sig": "WLD",
+      "template_id": "world-atlas",
+      "template": "World Atlas",
+      "category": "Locations",
+      "status": "source"
+    },
+    {
+      "sig": "REG",
+      "template_id": "region",
+      "template": "Region",
+      "category": "Locations",
+      "status": "source"
+    },
+    {
+      "sig": "HEX",
+      "template_id": "wilderness-area",
+      "template": "Wilderness Area",
+      "category": "Locations",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Wildlands Hex'"
+    },
+    {
+      "sig": "LOC",
+      "template_id": "settlement",
+      "template": "Settlement",
+      "category": "Locations",
+      "status": "source"
+    },
+    {
+      "sig": "DST",
+      "template_id": "district",
+      "template": "District",
+      "category": "Locations",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'District'"
+    },
+    {
+      "sig": "LMK",
+      "template_id": "point-of-interest",
+      "template": "Point of Interest (Landmark)",
+      "category": "Locations",
+      "status": "source"
+    },
+    {
+      "sig": "INT",
+      "template_id": "interior",
+      "template": "Interior / Floorplan",
+      "category": "Locations",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Interior'"
+    },
+    {
+      "sig": "LHG",
+      "template_id": "lore-history-guide",
+      "template": "Lore & History Toolkit Guide",
+      "category": "Lore & History",
+      "status": "proposed",
+      "note": "guide page; not in catalog"
+    },
+    {
+      "sig": "LIX",
+      "template_id": "lore-index",
+      "template": "Lore Topic Index",
+      "category": "Lore & History",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Lore Index'"
+    },
+    {
+      "sig": "LOR",
+      "template_id": "lore-module",
+      "template": "Lore Module",
+      "category": "Lore & History",
+      "status": "source"
+    },
+    {
+      "sig": "MYT",
+      "template_id": "myth-legend-analysis",
+      "template": "Myth & Legend Analysis",
+      "category": "Lore & History",
+      "status": "source"
+    },
+    {
+      "sig": "MYT",
+      "template_id": "myth-legend-entry",
+      "template": "Myth & Legend Entry",
+      "category": "Lore & History",
+      "status": "source"
+    },
+    {
+      "sig": "DIV",
+      "template_id": "prophetic-system",
+      "template": "Prophetic System",
+      "category": "Lore & History",
+      "status": "proposed",
+      "note": "catalog folded Laws of Divination into PRO; split out so each template has its own code"
+    },
+    {
+      "sig": "PRO",
+      "template_id": "prophecy",
+      "template": "Prophecy",
+      "category": "Lore & History",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Prophecy' (catalog merges Oracle's Decree + Laws of Divination)"
+    },
+    {
+      "sig": "CON",
+      "template_id": "secret-conspiracy",
+      "template": "Secret / Conspiracy",
+      "category": "Lore & History",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Conspiracy/Secret'"
+    },
+    {
+      "sig": "EVN",
+      "template_id": "event",
+      "template": "Event",
+      "category": "Lore & History",
+      "status": "source"
+    },
+    {
+      "sig": "CAL",
+      "template_id": "calendar",
+      "template": "Calendar / Timekeeping",
+      "category": "Lore & History",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Calendar / Time'"
+    },
+    {
+      "sig": "SPO",
+      "template_id": "species-overview",
+      "template": "Species Overview",
+      "category": "Species & Ecosystems",
+      "status": "proposed",
+      "note": "overview; not in catalog"
+    },
+    {
+      "sig": "FAU",
+      "template_id": "fauna",
+      "template": "Fauna",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "FAU",
+      "template_id": "fauna-v2-1",
+      "template": "Fauna (Quick Bestiary)",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "FLO",
+      "template_id": "flora",
+      "template": "Flora",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "FLO",
+      "template_id": "flora-v2-1",
+      "template": "Flora (Quick Compendium)",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "RAC",
+      "template_id": "race",
+      "template": "People / Sentient Species",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "RAC",
+      "template_id": "race-v2-1",
+      "template": "People / Sentient Species (Quick Digest)",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "ECO",
+      "template_id": "ecosystem",
+      "template": "Ecosystem",
+      "category": "Species & Ecosystems",
+      "status": "source"
+    },
+    {
+      "sig": "CVO",
+      "template_id": "civilization-overview",
+      "template": "Civilization Overview",
+      "category": "Civilization & Society",
+      "status": "proposed",
+      "note": "overview; not in catalog"
+    },
+    {
+      "sig": "GOV",
+      "template_id": "governance",
+      "template": "Governance",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Governance'"
+    },
+    {
+      "sig": "FAC",
+      "template_id": "faction",
+      "template": "Faction / Group",
+      "category": "Civilization & Society",
+      "status": "source"
+    },
+    {
+      "sig": "GLD",
+      "template_id": "guild-corporation",
+      "template": "Guild / Corporation",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Guild / Corporation'"
+    },
+    {
+      "sig": "CRM",
+      "template_id": "illicit-trade",
+      "template": "Illicit Trade / Black Market",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Crime / Black Market'"
+    },
+    {
+      "sig": "SOC",
+      "template_id": "education-healthcare",
+      "template": "Education & Healthcare",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Social Service'"
+    },
+    {
+      "sig": "LAW",
+      "template_id": "legal-system",
+      "template": "Legal System",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Legal System'"
+    },
+    {
+      "sig": "COM",
+      "template_id": "commerce",
+      "template": "Commerce",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Commerce / Economics' (catalog merges commerce + economics)"
+    },
+    {
+      "sig": "ECN",
+      "template_id": "economics",
+      "template": "Economic Framework",
+      "category": "Civilization & Society",
+      "status": "proposed",
+      "note": "catalog folded economics into COM; split out"
+    },
+    {
+      "sig": "CUL",
+      "template_id": "culture",
+      "template": "Culture",
+      "category": "Civilization & Society",
+      "status": "source"
+    },
+    {
+      "sig": "CUI",
+      "template_id": "culinary",
+      "template": "Cuisine",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Culinary'"
+    },
+    {
+      "sig": "ENT",
+      "template_id": "entertainment",
+      "template": "Entertainment & Recreation",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Entertainment'"
+    },
+    {
+      "sig": "FAS",
+      "template_id": "fashion",
+      "template": "Fashion & Adornment",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Fashion'"
+    },
+    {
+      "sig": "LAN",
+      "template_id": "language",
+      "template": "Language",
+      "category": "Civilization & Society",
+      "status": "source"
+    },
+    {
+      "sig": "ART",
+      "template_id": "art",
+      "template": "Artistic Expression",
+      "category": "Civilization & Society",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Art'"
+    },
+    {
+      "sig": "FTO",
+      "template_id": "faith-overview",
+      "template": "Faith Overview",
+      "category": "Faith & Belief",
+      "status": "proposed",
+      "note": "overview; not in catalog"
+    },
+    {
+      "sig": "REL",
+      "template_id": "faith",
+      "template": "Faith / Belief System",
+      "category": "Faith & Belief",
+      "status": "source"
+    },
+    {
+      "sig": "DEI",
+      "template_id": "deity",
+      "template": "Deity",
+      "category": "Faith & Belief",
+      "status": "source"
+    },
+    {
+      "sig": "BEI",
+      "template_id": "entity",
+      "template": "Supernatural Entity",
+      "category": "Faith & Belief",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Entity (Non-Deity)'"
+    },
+    {
+      "sig": "TCO",
+      "template_id": "technology-overview",
+      "template": "Technology Overview",
+      "category": "Technology",
+      "status": "proposed",
+      "note": "overview; not in catalog"
+    },
+    {
+      "sig": "LTC",
+      "template_id": "lost-technology",
+      "template": "Lost Technology",
+      "category": "Technology",
+      "status": "proposed",
+      "note": "not in catalog"
+    },
+    {
+      "sig": "TEC",
+      "template_id": "modern-technology",
+      "template": "Current Technology",
+      "category": "Technology",
+      "status": "proposed",
+      "note": "not in catalog"
+    },
+    {
+      "sig": "BIO",
+      "template_id": "biotechnology",
+      "template": "Biotechnology",
+      "category": "Technology",
+      "status": "proposed",
+      "note": "not in catalog"
+    },
+    {
+      "sig": "VEH",
+      "template_id": "vehicle",
+      "template": "Vehicle",
+      "category": "Technology",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Vehicle Codex' (catalog notes it was supplemental)"
+    },
+    {
+      "sig": "MGS",
+      "template_id": "magic-system",
+      "template": "Magic System",
+      "category": "Magic & Supernatural Systems",
+      "status": "source"
+    },
+    {
+      "sig": "SRC",
+      "template_id": "magic-source",
+      "template": "Magic Source",
+      "category": "Magic & Supernatural Systems",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'The Source'"
+    },
+    {
+      "sig": "SPL",
+      "template_id": "spell",
+      "template": "Spell / Ritual",
+      "category": "Magic & Supernatural Systems",
+      "status": "source"
+    },
+    {
+      "sig": "FMG",
+      "template_id": "forbidden-magic",
+      "template": "Forbidden Practice",
+      "category": "Magic & Supernatural Systems",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Forbidden Magic'"
+    },
+    {
+      "sig": "ITO",
+      "template_id": "items-overview",
+      "template": "Items Overview",
+      "category": "Items & Objects",
+      "status": "proposed",
+      "note": "overview; not in catalog"
+    },
+    {
+      "sig": "ITM",
+      "template_id": "mundane-item",
+      "template": "Mundane Item",
+      "category": "Items & Objects",
+      "status": "source"
+    },
+    {
+      "sig": "IMA",
+      "template_id": "magic-item",
+      "template": "Magic Item",
+      "category": "Items & Objects",
+      "status": "source"
+    },
+    {
+      "sig": "ARF",
+      "template_id": "artifact",
+      "template": "Artifact / Relic",
+      "category": "Items & Objects",
+      "status": "source"
+    },
+    {
+      "sig": "CHA",
+      "template_id": "character-profile",
+      "template": "Character Profile",
+      "category": "Characters & People",
+      "status": "source"
+    },
+    {
+      "sig": "CHA",
+      "template_id": "character-page",
+      "template": "Character Page (Quick Reference)",
+      "category": "Characters & People",
+      "status": "source"
+    },
+    {
+      "sig": "LNK",
+      "template_id": "connection-dossier",
+      "template": "Connection Dossier",
+      "category": "Characters & People",
+      "status": "source"
+    },
+    {
+      "sig": "RPG",
+      "template_id": "ttrpg-system",
+      "template": "TTRPG System",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "RUL",
+      "template_id": "homebrew-rules",
+      "template": "Homebrew Rules",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Homebrew Rule'"
+    },
+    {
+      "sig": "CLS",
+      "template_id": "custom-class",
+      "template": "Custom Class",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "INV",
+      "template_id": "inventory-system",
+      "template": "Inventory System",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Inventory System'"
+    },
+    {
+      "sig": "SPD",
+      "template_id": "spell-description",
+      "template": "Spell Description (Game Mechanics)",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Spell Description'"
+    },
+    {
+      "sig": "QST",
+      "template_id": "quest",
+      "template": "Quest",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "SKL",
+      "template_id": "skill",
+      "template": "Skill",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Skill'"
+    },
+    {
+      "sig": "FET",
+      "template_id": "perk-feat",
+      "template": "Perk / Feat",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Feat / Perk'"
+    },
+    {
+      "sig": "MEC",
+      "template_id": "homebrew-mechanic",
+      "template": "Homebrew Mechanic",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Homebrew Mechanic'"
+    },
+    {
+      "sig": "CMB",
+      "template_id": "combat-mechanics",
+      "template": "Combat Mechanics",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Combat Mechanics'"
+    },
+    {
+      "sig": "AFL",
+      "template_id": "affliction",
+      "template": "Affliction",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Affliction'"
+    },
+    {
+      "sig": "BIA",
+      "template_id": "biological-ability",
+      "template": "Biological Ability",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Biological Ability'"
+    },
+    {
+      "sig": "CPN",
+      "template_id": "campaign-planning",
+      "template": "Campaign Planning",
+      "category": "Game Design (TTRPG)",
+      "status": "proposed",
+      "note": "not in catalog (CMP avoided: too close to CMB)"
+    },
+    {
+      "sig": "ENC",
+      "template_id": "encounter",
+      "template": "Encounter",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Encounter'"
+    },
+    {
+      "sig": "FOE",
+      "template_id": "foe",
+      "template": "Foe / Adversary",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "NPC",
+      "template_id": "npc",
+      "template": "Non-Player Character",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "ADS",
+      "template_id": "adventure-site",
+      "template": "Adventure Site",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Adventure Site' (catalog files it under Locations)"
+    },
+    {
+      "sig": "TRP",
+      "template_id": "trap-puzzle",
+      "template": "Trap & Puzzle",
+      "category": "Game Design (TTRPG)",
+      "status": "source"
+    },
+    {
+      "sig": "TRS",
+      "template_id": "treasure-generation",
+      "template": "Treasure Generation",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Treasure Generation'"
+    },
+    {
+      "sig": "CND",
+      "template_id": "condition",
+      "template": "Condition",
+      "category": "Game Design (TTRPG)",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Condition'"
+    },
+    {
+      "sig": "NAR",
+      "template_id": "narrative-blueprint",
+      "template": "Narrative Blueprint",
+      "category": "Narrative & Writing",
+      "status": "source"
+    },
+    {
+      "sig": "ARC",
+      "template_id": "character-arc",
+      "template": "Character Arc",
+      "category": "Narrative & Writing",
+      "status": "source"
+    },
+    {
+      "sig": "EVO",
+      "template_id": "world-evolution",
+      "template": "World Evolution Ledger",
+      "category": "Narrative & Writing",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'World Evolution'"
+    },
+    {
+      "sig": "NST",
+      "template_id": "narrative-structure",
+      "template": "Narrative Structure",
+      "category": "Narrative & Writing",
+      "status": "proposed",
+      "note": "catalog folded it into THM ('NAR variant'); split out so Theme keeps THM"
+    },
+    {
+      "sig": "CHP",
+      "template_id": "chapter-plan",
+      "template": "Chapter Plan",
+      "category": "Narrative & Writing",
+      "status": "catalog",
+      "confidence": "high",
+      "note": "catalog 'Chapter Planning'"
+    },
+    {
+      "sig": "SCN",
+      "template_id": "scene",
+      "template": "Scene",
+      "category": "Narrative & Writing",
+      "status": "source"
+    },
+    {
+      "sig": "THM",
+      "template_id": "theme",
+      "template": "Theme",
+      "category": "Narrative & Writing",
+      "status": "catalog",
+      "confidence": "medium",
+      "note": "catalog 'Theme', but that catalog entry is the Narrative Structure codex with a theme section appended"
+    },
+    {
+      "sig": "EDC",
+      "template_id": "editing-checklist",
+      "template": "Editing Checklist",
+      "category": "Narrative & Writing",
+      "status": "proposed",
+      "note": "checklist; not in catalog"
+    },
+    {
+      "sig": "PER",
+      "template_id": "person",
+      "template": "Person",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "ORG",
+      "template_id": "organization",
+      "template": "Organization",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "PRJ",
+      "template_id": "project",
+      "template": "Project",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "REF",
+      "template_id": "source-document",
+      "template": "Source Document",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "CPT",
+      "template_id": "concept",
+      "template": "Concept / Idea",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "MOD",
+      "template_id": "code-module",
+      "template": "Code Module",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    },
+    {
+      "sig": "RLT",
+      "template_id": "relationship",
+      "template": "Relationship",
+      "category": "General Purpose",
+      "status": "proposed",
+      "note": "new general-purpose template"
+    }
+  ],
+  "sig_table_note": "One SIG per template. status: source = from the document's SIG table; catalog = matched from toolkit-catalog.v1.json (LoreEngine repo); proposed = new code, not in the catalog. Components carry no SIG.",
+  "source_sig_table": [
+    {
+      "category": "Cosmic Bodies",
+      "template": "Sector / Cluster",
+      "sig": "SEC"
+    },
+    {
+      "category": "Cosmic Bodies",
+      "template": "Solar System",
+      "sig": "SYS"
+    },
+    {
+      "category": "Cosmic Bodies",
+      "template": "Star",
+      "sig": "STR"
+    },
+    {
+      "category": "Cosmic Bodies",
+      "template": "Planet",
+      "sig": "PLN"
+    },
+    {
+      "category": "Cosmic Bodies",
+      "template": "Satellite (Moon, Station)",
+      "sig": "SAT"
+    },
+    {
+      "category": "Cosmic Bodies",
+      "template": "Celestial POI",
+      "sig": "POI"
+    },
+    {
+      "category": "Locations",
+      "template": "World Atlas",
+      "sig": "WLD"
+    },
+    {
+      "category": "Locations",
+      "template": "Region",
+      "sig": "REG"
+    },
+    {
+      "category": "Locations",
+      "template": "Local (Settlement)",
+      "sig": "LOC"
+    },
+    {
+      "category": "Locations",
+      "template": "Landmark (Point of Interest)",
+      "sig": "LMK"
+    },
+    {
+      "category": "Species/Ecosystems",
+      "template": "Flora",
+      "sig": "FLO"
+    },
+    {
+      "category": "Species/Ecosystems",
+      "template": "Fauna",
+      "sig": "FAU"
+    },
+    {
+      "category": "Species/Ecosystems",
+      "template": "Race",
+      "sig": "RAC"
+    },
+    {
+      "category": "Species/Ecosystems",
+      "template": "Ecosystem",
+      "sig": "ECO"
+    },
+    {
+      "category": "Lore & History",
+      "template": "Lore Module",
+      "sig": "LOR"
+    },
+    {
+      "category": "Lore & History",
+      "template": "Myth & Legend",
+      "sig": "MYT"
+    },
+    {
+      "category": "Lore & History",
+      "template": "Event Chronicle",
+      "sig": "EVN"
+    },
+    {
+      "category": "Society/Civilization",
+      "template": "Culture",
+      "sig": "CUL"
+    },
+    {
+      "category": "Society/Civilization",
+      "template": "Faction",
+      "sig": "FAC"
+    },
+    {
+      "category": "Society/Civilization",
+      "template": "Religion / Faith",
+      "sig": "REL"
+    },
+    {
+      "category": "Society/Civilization",
+      "template": "Deity",
+      "sig": "DEI"
+    },
+    {
+      "category": "Society/Civilization",
+      "template": "Language",
+      "sig": "LAN"
+    },
+    {
+      "category": "Magic & Items",
+      "template": "Magic System",
+      "sig": "MGS"
+    },
+    {
+      "category": "Magic & Items",
+      "template": "Spell / Ritual",
+      "sig": "SPL"
+    },
+    {
+      "category": "Magic & Items",
+      "template": "Mundane Item",
+      "sig": "ITM"
+    },
+    {
+      "category": "Magic & Items",
+      "template": "Magic Item",
+      "sig": "IMA"
+    },
+    {
+      "category": "Magic & Items",
+      "template": "Artifact & Relic",
+      "sig": "ARF"
+    },
+    {
+      "category": "Characters",
+      "template": "Character Profile",
+      "sig": "CHA"
+    },
+    {
+      "category": "Characters",
+      "template": "Connections Dossier",
+      "sig": "LNK"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "TTRPG System",
+      "sig": "RPG"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Custom Class",
+      "sig": "CLS"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Foe (Adversary)",
+      "sig": "FOE"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Non-Player Character",
+      "sig": "NPC"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Trap",
+      "sig": "TRP"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Puzzle",
+      "sig": "PZL"
+    },
+    {
+      "category": "TTRPG Homebrew",
+      "template": "Quest",
+      "sig": "QST"
+    },
+    {
+      "category": "Narrative",
+      "template": "Narrative Blueprint",
+      "sig": "NAR"
+    },
+    {
+      "category": "Narrative",
+      "template": "Character Arc",
+      "sig": "ARC"
+    },
+    {
+      "category": "Narrative",
+      "template": "Scene",
+      "sig": "SCN"
+    }
+  ],
+  "catalog_codes_unassigned": [
+    {
+      "sig": "PHY",
+      "catalog_label": "Physiological Profile",
+      "note": "character add-on component; components carry no SIG"
+    },
+    {
+      "sig": "PSY",
+      "catalog_label": "Psychological Profile",
+      "note": "character add-on component; components carry no SIG"
+    },
+    {
+      "sig": "BEH",
+      "catalog_label": "Behavioral Profile",
+      "note": "character add-on component; components carry no SIG"
+    },
+    {
+      "sig": "SEX",
+      "catalog_label": "Sexual Profile",
+      "note": "character add-on component; components carry no SIG"
+    },
+    {
+      "sig": "PZL",
+      "catalog_label": "Puzzle",
+      "note": "in catalog, no matching template in this document"
+    }
+  ],
+  "components": [
+    {
+      "template_id": "physiological-profile",
+      "component_of": "character-profile"
+    },
+    {
+      "template_id": "psychological-profile",
+      "component_of": "character-profile"
+    },
+    {
+      "template_id": "sexuality-profile",
+      "component_of": "character-profile"
+    },
+    {
+      "template_id": "behavioral-profile",
+      "component_of": "character-profile"
+    }
+  ],
+  "marks": {
+    "description": "Assigned sequentially to entries that share a WORLD-SIG-NAME. A collection may define its own sequence.",
+    "standard": [
+      {
+        "order": 1,
+        "code": "FE",
+        "name": "Iron"
+      },
+      {
+        "order": 2,
+        "code": "CU",
+        "name": "Copper"
+      },
+      {
+        "order": 3,
+        "code": "AG",
+        "name": "Silver"
+      },
+      {
+        "order": 4,
+        "code": "AU",
+        "name": "Gold"
+      },
+      {
+        "order": 5,
+        "code": "PT",
+        "name": "Platinum"
+      },
+      {
+        "order": 6,
+        "code": "PB",
+        "name": "Lead"
+      }
+    ]
+  },
+  "entry_flags": [
+    "CONTINUITY CHECK",
+    "LORE EXTRAPOLATION",
+    "LORE GAP",
+    "TO BE DETERMINED"
+  ]
+}

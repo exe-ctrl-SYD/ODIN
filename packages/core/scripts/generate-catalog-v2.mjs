@@ -8,8 +8,12 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const v1Path = path.join(root, 'src', 'cards', 'toolkit-catalog.v1.json');
 const v2Path = path.join(root, 'src', 'cards', 'toolkit-catalog.v2.json');
+const templatesPath = path.join(root, 'src', 'cards', 'lore-templates', 'templates.json');
+const referencePath = path.join(root, 'src', 'cards', 'lore-templates', 'reference.json');
 
 const v1Catalog = JSON.parse(fs.readFileSync(v1Path, 'utf8'));
+const loreTemplates = JSON.parse(fs.readFileSync(templatesPath, 'utf8'));
+const loreReference = JSON.parse(fs.readFileSync(referencePath, 'utf8'));
 
 export const COMPONENT_DEFINITIONS = [
   { id: 'core.Identity', shortName: 'Identity', name: 'Identity', layer: 'core', version: 1, ucs: 1, default_visibility: 'public', mandatory: true, shadowGated: false, structural: false, description: 'Canonical entity name, aliases, classification, kind, and summary.', canonicalSlots: ['name', 'aliases', 'summary', 'kind', 'affiliation'] },
@@ -48,6 +52,7 @@ export const COMPONENT_DEFINITIONS = [
   { id: 'core.Sources', shortName: 'Sources', name: 'Sources', layer: 'core', version: 1, ucs: 1, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Auditable links and citations pointing to Reference (REF) cards.', canonicalSlots: ['sources'] },
   { id: 'core.Citation', shortName: 'Citation', name: 'Citation', layer: 'core', version: 1, ucs: 1, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Bibliographic locator, publisher, access date, reliability, and rights.', canonicalSlots: ['locator'] },
   { id: 'software.Interface', shortName: 'Interface', name: 'Interface', layer: 'software', version: 1, ucs: 2, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Software module exports, API contracts, and dependency surface.', canonicalSlots: ['exports'] },
+  { id: 'core.Technology', shortName: 'Technology', name: 'Technology', layer: 'core', version: 1, ucs: 2, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Hardware, engineering, lost tech, biotech, and technological systems.', canonicalSlots: [] },
   // Play & Ruleset Components (dormant in core when play is disabled)
   { id: 'play.Rules', shortName: 'Rules', name: 'play.Rules', layer: 'play', version: 1, ucs: 2, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Tabletop rules text for RPG/RUL/MEC/CMB/INV presets.', canonicalSlots: [] },
   { id: 'play.Actions', shortName: 'Actions', name: 'play.Actions', layer: 'play', version: 1, ucs: 2, default_visibility: 'public', mandatory: false, shadowGated: false, structural: false, description: 'Game action economy, casting time, attack, and damage definitions.', canonicalSlots: [] },
@@ -231,6 +236,13 @@ const EXPLICIT_CANONICAL_SLOTS = {
   // Identity.summary
   loc_gm_s_summary: 'summary',
   sec_gm_s_summary: 'summary',
+  // General Purpose & Technology canonical slots
+  org_name: 'name',
+  prj_name: 'name',
+  cpt_term: 'name',
+  tec_technology_name_designations: 'name',
+  ltc_technology_name_designations: 'name',
+  bio_biotechnology_name_designations: 'name',
   // Place.parent
   loc_parent_region: 'parent',
   pln_system_link: 'parent',
@@ -325,7 +337,7 @@ function classifyField(sig, sectionLabel, field) {
   }
 
   // Chronology
-  if (sig === 'CAL' || /calendar|epoch|era|month|solstice|equinox|reckoning|timekeeping|timeline/.test(text)) {
+  if (sig === 'CAL' || /calendar|epoch|\bera\b|month|solstice|equinox|reckoning|timekeeping|timeline/.test(text)) {
     return 'core.Chronology';
   }
 
@@ -564,8 +576,259 @@ fieldDefinitionsByKey.set('shadow_purpose', {
   componentId: 'core.Shadow',
   originSig: 'CORE',
   canonicalSlot: 'shadow_purpose',
-  aliases: ['shadow_purpose', 'purpose'],
+  aliases: ['shadow_purpose'],
+  shadowFlag: true,
 });
+
+// Integrate all 105 canonical templates and 2,970 dotted paths from lore-templates/templates.json
+const COMPONENT_TEMPLATE_MAP = {
+  'physiological-profile': 'core.Physiology',
+  'psychological-profile': 'core.Psyche',
+  'behavioral-profile': 'core.Behavior',
+  'sexuality-profile': 'core.Intimacy',
+};
+const COMPONENT_LEGACY_SIG = {
+  'physiological-profile': 'PHY',
+  'psychological-profile': 'PSY',
+  'behavioral-profile': 'BEH',
+  'sexuality-profile': 'SEX',
+};
+
+function classifyTemplateLibraryField(tpl, sectionTitle, field, shadow) {
+  if (shadow) {
+    return tpl.id === 'sexuality-profile' ? 'core.Intimacy' : 'core.Shadow';
+  }
+  if (COMPONENT_TEMPLATE_MAP[tpl.id]) {
+    return COMPONENT_TEMPLATE_MAP[tpl.id];
+  }
+  const sig = (tpl.sig || 'LOR').toUpperCase();
+  const fidLower = field.id.toLowerCase();
+  const secLower = sectionTitle.toLowerCase();
+  const labelLower = field.label.toLowerCase();
+  const text = `${secLower} ${labelLower} ${fidLower}`;
+
+  if (sig === 'MOD') {
+    if (/dependen|relation/.test(text)) return 'core.Relationships';
+    if (/public_api|inputs_outputs|interface/.test(text)) return 'software.Interface';
+    if (/name|responsibility|owner|status|identity/.test(text)) return 'core.Identity';
+    if (/known_issues|tech_debt|hazard/.test(text)) return 'core.Secrets';
+    if (/decision_history|origin/.test(text)) return 'core.History';
+    return 'core.Technology';
+  }
+  if (sig === 'REF') {
+    if (/^(?:title|type|creator)/.test(fidLower)) return 'core.Identity';
+    if (/date/.test(fidLower)) return 'core.Chronology';
+    if (/provenance/.test(fidLower)) return 'core.History';
+    if (/supports_contradicts|key_claims|summary/.test(text)) return 'core.Knowledge';
+    return 'core.Citation';
+  }
+  if (sig === 'PER') {
+    if (/relationship|organization/.test(text)) return 'core.Relationships';
+    if (/\bsources?\b/.test(fidLower)) return 'core.Sources';
+    if (/full_name|relation_to_author|life_dates|occupation/.test(fidLower)) return 'core.Identity';
+    if (/places/.test(fidLower)) return 'core.Place';
+    if (/privacy_consent|open_questions/.test(fidLower)) return 'core.Secrets';
+    return 'core.History';
+  }
+  if (sig === 'ORG') {
+    if (/name|type|mission_purpose|founded_status/.test(fidLower)) return 'core.Identity';
+    if (/leadership|units_teams/.test(fidLower)) return 'core.Governance';
+    if (/size_resources/.test(fidLower)) return 'core.Economy';
+    if (/culture_norms/.test(fidLower)) return 'core.Culture';
+    if (/key_relationships/.test(fidLower)) return 'core.Relationships';
+    if (/timeline/.test(fidLower)) return 'core.History';
+    if (/current_challenges/.test(fidLower)) return 'core.Hooks';
+    if (/sources/.test(fidLower)) return 'core.Sources';
+    return 'core.Governance';
+  }
+  if (sig === 'PRJ') {
+    if (/name|goal|motivation|scope|status/.test(fidLower)) return 'core.Identity';
+    if (/owner|contributors/.test(fidLower)) return 'core.Relationships';
+    if (/budget_constraints/.test(fidLower)) return 'core.Economy';
+    if (/milestones|decisions_log/.test(fidLower)) return 'core.Chronology';
+    if (/risks_dependencies/.test(fidLower)) return 'core.Hooks';
+    if (/outcome_lessons/.test(fidLower)) return 'core.History';
+    return 'core.Intent';
+  }
+  if (sig === 'CPT') {
+    if (/term|definition|scope_domain|not_to_be_confused/.test(fidLower)) return 'core.Identity';
+    if (/related_concepts/.test(fidLower)) return 'core.Relationships';
+    if (/open_questions/.test(fidLower)) return 'core.Hooks';
+    if (/origin/.test(fidLower)) return 'core.History';
+    return 'core.Knowledge';
+  }
+  if (sig === 'RLT') {
+    if (/sources|confidence/.test(fidLower)) return 'core.Sources';
+    if (/start_end|key_moments/.test(fidLower)) return 'core.Chronology';
+    return 'core.Relationships';
+  }
+  if (['TEC', 'LTC', 'BIO', 'TCO'].includes(sig)) {
+    if (/^(?:name|title|designation|classification|overview|summary)/.test(fidLower)) return 'core.Identity';
+    if (/history|origin|creation|discovery|legacy|ancient/.test(text)) return 'core.History';
+    if (/hook|conflict|dilemma|future|threat|risk/.test(text)) return 'core.Hooks';
+    if (/secret|restricted|forbidden|classified/.test(text)) return 'core.Secrets';
+    if (/ethic|culture|society|regulation|law/.test(text)) return 'core.Culture';
+    if (/cost|fuel|limitation|power_source|side_effect/.test(text)) return 'core.Esoteric';
+    return 'core.Technology';
+  }
+  return classifyField(sig, sectionTitle, { key: `${sig.toLowerCase()}_${field.id}`, label: field.label });
+}
+
+const templatesBySig = new Map();
+for (const tpl of loreTemplates) {
+  const sig = (tpl.sig || COMPONENT_LEGACY_SIG[tpl.id] || '').toUpperCase();
+  if (!sig) continue;
+  if (!templatesBySig.has(sig)) templatesBySig.set(sig, []);
+  templatesBySig.get(sig).push(tpl);
+}
+
+for (const tpl of loreTemplates) {
+  const sigUpper = (tpl.sig || COMPONENT_LEGACY_SIG[tpl.id] || 'CORE').toUpperCase();
+  const sigLower = sigUpper.toLowerCase();
+  const componentSet = new Set(['core.Identity']);
+  const extensionFields = {};
+  const sectionLayout = [];
+
+  for (const sec of tpl.sections) {
+    const secShadow = Boolean(tpl.content_flag === 'shadow' || sec.content_flag === 'shadow');
+    const secFieldKeys = [];
+    const subPairs = [
+      ...sec.fields.map((f) => ({ f, subShadow: false })),
+      ...(sec.subsections || []).flatMap((sub) =>
+        sub.fields.map((f) => ({ f, subShadow: Boolean(sub.content_flag === 'shadow') })),
+      ),
+    ];
+
+    for (const { f, subShadow } of subPairs) {
+      const isShadow = secShadow || subShadow || f.content_flag === 'shadow';
+      const shortSlug = f.id.toLowerCase().startsWith(`${sigLower}_`) ? f.id.toLowerCase() : `${sigLower}_${f.id}`;
+      const existingV1 = fieldDefinitionsByKey.get(shortSlug);
+      let compId = classifyTemplateLibraryField(tpl, sec.title, f, isShadow);
+
+      if (existingV1 && existingV1.originSig === sigUpper) {
+        const prevCompId = existingV1.componentId;
+        if (isShadow) {
+          existingV1.shadowFlag = true;
+          if (prevCompId !== compId) {
+            existingV1.componentId = compId;
+            const preset = presets[sigUpper];
+            if (preset) {
+              if (preset.extensions[prevCompId]) {
+                preset.extensions[prevCompId] = preset.extensions[prevCompId].filter((k) => k !== shortSlug);
+                if (preset.extensions[prevCompId].length === 0) {
+                  delete preset.extensions[prevCompId];
+                  if (prevCompId !== 'core.Identity') {
+                    preset.components = preset.components.filter((c) => c !== prevCompId);
+                  }
+                }
+              }
+              if (!preset.extensions[compId]) preset.extensions[compId] = [];
+              if (!preset.extensions[compId].includes(shortSlug)) preset.extensions[compId].push(shortSlug);
+              if (!preset.optional) preset.optional = [];
+              if (!preset.optional.includes(compId)) preset.optional.push(compId);
+            }
+          }
+        } else if (prevCompId === 'core.Shadow' || prevCompId === 'core.Intimacy') {
+          existingV1.componentId = compId;
+          delete existingV1.shadowFlag;
+          const preset = presets[sigUpper];
+          if (preset) {
+            if (preset.extensions[prevCompId]) {
+              preset.extensions[prevCompId] = preset.extensions[prevCompId].filter((k) => k !== shortSlug);
+              if (preset.extensions[prevCompId].length === 0) {
+                delete preset.extensions[prevCompId];
+                preset.components = preset.components.filter((c) => c !== prevCompId);
+              }
+            }
+            if (!preset.extensions[compId]) preset.extensions[compId] = [];
+            if (!preset.extensions[compId].includes(shortSlug)) preset.extensions[compId].push(shortSlug);
+            if (!preset.components.includes(compId)) preset.components.push(compId);
+            if (!preset.optional) preset.optional = [];
+            if (!preset.optional.includes(prevCompId)) preset.optional.push(prevCompId);
+          }
+        } else {
+          compId = prevCompId;
+        }
+      }
+
+      if (!isShadow) {
+        componentSet.add(compId);
+      }
+
+      const defKey = f.path;
+      const canonicalSlot = EXPLICIT_CANONICAL_SLOTS[shortSlug] || (f.id === 'name' || f.id === 'full_name' || f.id === 'term' ? 'name' : null);
+
+      const entry = {
+        key: defKey,
+        label: f.label,
+        type: f.type || 'text',
+        originSig: sigUpper,
+        componentId: compId,
+        canonicalSlot,
+        aliases: Array.from(new Set([f.id, shortSlug, ...(canonicalSlot ? [canonicalSlot] : [])])),
+        path: f.path,
+        templateId: tpl.id,
+        ...(f.links_to && f.links_to.length > 0 ? { linksTo: f.links_to } : {}),
+        ...(isShadow ? { shadowFlag: true } : {}),
+      };
+      fieldDefinitionsByKey.set(defKey, entry);
+      secFieldKeys.push(f.path);
+
+      if (!extensionFields[compId]) extensionFields[compId] = [];
+      extensionFields[compId].push(f.path);
+    }
+
+    sectionLayout.push({
+      label: sec.title,
+      fields: secFieldKeys,
+    });
+  }
+
+  // Enrich existing preset or synthesize new preset for the 18 template-library SIGs
+  if (tpl.sig && presets[sigUpper]) {
+    const existingPreset = presets[sigUpper];
+    if (!existingPreset.templateId && !tpl.supersedes) {
+      existingPreset.templateId = tpl.id;
+      existingPreset.kind = tpl.kind || 'template';
+      existingPreset.domains = tpl.domains;
+      existingPreset.purpose = tpl.purpose;
+    }
+    existingPreset.templateIds = Array.from(new Set([...(existingPreset.templateIds || []), tpl.id]));
+    const optSet = new Set(existingPreset.optional || []);
+    for (const cid of componentSet) {
+      if (!optSet.has(cid) && cid !== 'core.Shadow' && cid !== 'core.Intimacy' && !existingPreset.components.includes(cid)) {
+        existingPreset.components.push(cid);
+      }
+    }
+  } else if (tpl.sig && !presets[sigUpper]) {
+    if (['TEC', 'LTC', 'BIO', 'TCO'].includes(sigUpper)) {
+      componentSet.add('core.Technology');
+    }
+    const optional = [];
+    if (sigUpper === 'ORG' || sigUpper === 'PRJ') {
+      optional.push('core.Secrets', 'core.Shadow');
+    } else if (['TEC', 'LTC', 'BIO'].includes(sigUpper)) {
+      optional.push('core.Secrets', 'core.Esoteric', 'core.Shadow');
+    } else {
+      optional.push('core.Shadow');
+    }
+    presets[sigUpper] = {
+      sig: sigUpper,
+      label: tpl.title,
+      category: tpl.category,
+      sourceHeading: `${tpl.title} (${sigUpper})`,
+      templateId: tpl.id,
+      templateIds: [tpl.id],
+      kind: tpl.kind || 'template',
+      domains: tpl.domains,
+      purpose: tpl.purpose,
+      components: Array.from(componentSet),
+      optional,
+      extensions: extensionFields,
+      section_layout: sectionLayout,
+    };
+  }
+}
 
 const components = COMPONENT_DEFINITIONS.map((def) => {
   const fields = [];
@@ -575,11 +838,15 @@ const components = COMPONENT_DEFINITIONS.map((def) => {
         key: f.key,
         label: f.label,
         type: f.type,
-        multiline: f.multiline,
-        guidance: f.guidance,
+        ...(f.multiline ? { multiline: true } : {}),
+        ...(f.guidance ? { guidance: f.guidance } : {}),
         originSig: f.originSig,
         canonicalSlot: f.canonicalSlot,
         aliases: f.aliases,
+        ...(f.path ? { path: f.path } : {}),
+        ...(f.templateId ? { templateId: f.templateId } : {}),
+        ...(f.linksTo ? { linksTo: f.linksTo } : {}),
+        ...(f.shadowFlag ? { shadowFlag: true } : {}),
       });
     }
   }
@@ -589,22 +856,35 @@ const components = COMPONENT_DEFINITIONS.map((def) => {
   };
 });
 
+const allExtendedCategories = Array.from(
+  new Set([
+    ...v1Catalog.categories,
+    'Personal & Research',
+    ...loreTemplates.map((t) => t.category),
+  ]),
+);
+
 const v2Catalog = {
-  schemaVersion: '2.0.0',
+  schemaVersion: '2.1.0',
   v1SchemaVersion: v1Catalog.schemaVersion,
   source: v1Catalog.source,
+  templateLibrarySource: {
+    templatesCount: loreTemplates.length,
+    sigTableCount: loreReference.sig_table.length,
+    entryFlags: loreReference.entry_flags,
+  },
   uidRules: v1Catalog.uidRules,
   marks: v1Catalog.marks,
   scribe: v1Catalog.scribe,
   categories: v1Catalog.categories,
-  extendedCategories: [...v1Catalog.categories, 'Personal & Research'],
+  extendedCategories: allExtendedCategories,
   // Preserve v1 types[] unchanged for backward compatibility
   types: v1Catalog.types,
   components,
   presets,
 };
 
-fs.writeFileSync(v2Path, JSON.stringify(v2Catalog, null, 2));
+fs.writeFileSync(v2Path, JSON.stringify(v2Catalog));
 console.log(
-  `Generated ${path.relative(root, v2Path)}: ${components.length} components, ${Object.keys(presets).length} presets, ${fieldDefinitionsByKey.size} catalog fields, ${v1Catalog.types.length} v1 types preserved.`,
+  `Generated ${path.relative(root, v2Path)}: ${components.length} components, ${Object.keys(presets).length} presets, ${fieldDefinitionsByKey.size} catalog fields, ${loreTemplates.length} templates, ${v1Catalog.types.length} v1 types preserved (${fs.statSync(v2Path).size} bytes).`,
 );

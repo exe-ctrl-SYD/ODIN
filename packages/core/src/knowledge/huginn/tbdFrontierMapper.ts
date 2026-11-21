@@ -6,6 +6,11 @@ import {
   type HuginnPathNode,
   type HuginnPathEdge,
 } from './contracts';
+import {
+  getDefaultTemplateForSig,
+  listTemplateFields,
+  resolveTemplateField,
+} from '../../cards/templateRegistry';
 import { calculateTagDistance } from './huginnNavigator';
 
 export interface FrontierScanOptions {
@@ -75,9 +80,26 @@ export class TbdFrontierMapper {
       }
 
       if (node.missingFields && node.missingFields.length > 0) {
+        const sigType = 'sigType' in node ? (node as { sigType?: string }).sigType : undefined;
+        const tpl = sigType ? getDefaultTemplateForSig(sigType) : undefined;
+        const tplFields = tpl ? listTemplateFields(tpl.id) : [];
+
         for (const field of node.missingFields) {
           let prompt = `Unresolved ${field}: Please define canonical details for "${node.title}".`;
-          if (field === 'lineage') {
+          const resolvedField = sigType ? resolveTemplateField(tpl?.id ?? sigType, field) : undefined;
+          const fieldLower = field.toLowerCase();
+          const matchedField =
+            resolvedField ??
+            tplFields.find(
+              (f) =>
+                f.field.id.toLowerCase() === fieldLower ||
+                f.field.label.toLowerCase() === fieldLower ||
+                f.path.toLowerCase().endsWith(`.${fieldLower}`),
+            );
+
+          if (matchedField?.field.questions && matchedField.field.questions.length > 0) {
+            prompt = `${matchedField.field.label}: ${matchedField.field.questions[0]}`;
+          } else if (field === 'lineage') {
             prompt = `Unresolved Lineage: Who are the parents or ancestors of "${node.title}"?`;
           } else if (field === 'role') {
             prompt = `Unresolved Archetype: What is the primary role, class, or calling of "${node.title}"?`;

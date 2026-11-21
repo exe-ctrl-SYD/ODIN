@@ -3,6 +3,37 @@
 
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
 import { getNexusUID, tryParseUID } from '../cards/nuid';
+import { getDefaultYggdrasilLexicon } from '../cognition/yggdrasilLexicalGraph';
+import { deriveEntityComponentsOnRead } from '../cards/componentRegistry';
+import {
+  getTemplateFieldQuestions,
+  validateCardFieldsAgainstTemplate,
+} from '../cards/templateRegistry';
+import { FIXED_SCALE } from '../kernel/fixedMath';
+import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
+import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
+import type {
+  ContainmentAxis,
+  CoreCardRecord,
+  CoreFieldMeta,
+  CoreLinkRecord,
+  CoreNodeBoundary,
+  EdgeDirection,
+  FieldVisibility,
+  NodeContainmentState,
+} from '../persistence/store';
+import {
+  computeCognitiveNodeChecksum,
+  defaultPermsForBoundaryState,
+  fromLegacyUniversalContainer,
+  normalizePermeabilityToMilli,
+  type CognitiveNodeEdge,
+  type CognitiveNodeFacets,
+  type CognitiveNodeGauge,
+  type CognitiveNodeIdentity,
+  type CognitiveNodeTbdItem,
+  type CognitiveNodeView,
+} from './cognitiveNodeSchema';
 import { UniversalContainerSchema, type UniversalContainer } from './schemas';
 
 export { UniversalContainerSchema, type UniversalContainer };
@@ -189,18 +220,33 @@ export function extractUniversalContainer(
       : [];
 
   const rawType = entry.type || 'Concept';
+  const lexicalTaxon = entry.title
+    ? getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(String(entry.title), {
+        contextTags: tags,
+        contextText: String(loreText || ''),
+      })
+    : null;
+  const enrichedTags =
+    lexicalTaxon && lexicalTaxon.inheritedTags.length > 0
+      ? Array.from(new Set([...tags, ...lexicalTaxon.inheritedTags]))
+      : tags;
+  const resolvedPhylum =
+    fields.phylum ||
+    (lexicalTaxon && (rawType === 'Concept' || rawType.toUpperCase() === lexicalTaxon.sig)
+      ? lexicalTaxon.phylum
+      : rawType);
 
   const baseContainer: UniversalContainer = {
     identity: {
       nuid,
       id: entry.id ?? 'UNKNOWN',
       title: entry.title || 'Untitled Container',
-      phylum: rawType,
+      phylum: String(resolvedPhylum),
       sigil: parsed?.sigil || 'LOR',
       mark: parsed?.mark || 'FE',
       creator: parsed?.creator || 'SYD',
       world: parsed?.world || 'AETH',
-      tags,
+      tags: enrichedTags,
       createdAt: entry.createdAt || entry.created_at || '1970-01-01T00:00:00.000Z',
       updatedAt: entry.updatedAt || entry.updated_at || entry.createdAt || entry.created_at || '1970-01-01T00:00:00.000Z',
     },
@@ -331,15 +377,24 @@ export function extractUniversalContainer(
         }
         return item;
       }),
-      nestedSubEntities: (Object.prototype.hasOwnProperty.call(structContents, 'nestedSubEntities')
-        ? arrayField(structContents.nestedSubEntities, [])
-        : arrayField(fields.sub_entities, [])
-      ).map((item: any) => {
-        if (entriesMap && item.id && entriesMap.has(item.id)) {
-          return { ...item, container: extractUniversalContainer(entriesMap.get(item.id)!, entriesMap) };
+      nestedSubEntities: (() => {
+        const rawNested = (Object.prototype.hasOwnProperty.call(structContents, 'nestedSubEntities')
+          ? arrayField(structContents.nestedSubEntities, [])
+          : arrayField(fields.sub_entities, [])
+        ).map((item: any) => {
+          if (entriesMap && item.id && entriesMap.has(item.id)) {
+            return { ...item, container: extractUniversalContainer(entriesMap.get(item.id)!, entriesMap) };
+          }
+          return item;
+        });
+        if (rawNested.length === 0 && lexicalTaxon && lexicalTaxon.meronymParts.length > 0) {
+          return lexicalTaxon.meronymParts.map((part) => ({
+            id: `part:${part}`,
+            label: part,
+          }));
         }
-        return item;
-      }),
+        return rawNested;
+      })(),
       ambientTraces: arrayField(
         fields.ambientTraces ??
           fields.ambient_traces ??
@@ -384,6 +439,669 @@ export function extractUniversalContainer(
 
   const detectedSig = parsed?.sigil || entry.type || (fields.sig as string) || (fields.type as string) || '';
   return activeSigEnrichmentPort.enrichUniversalContainerWithSig(baseContainer, detectedSig, fields);
+}
+
+export interface ExtractableCognitiveCardInput {
+  id?: string | number;
+  nuid?: string;
+  templateId?: string | null;
+  title: string;
+  type?: string;
+  sig?: string;
+  tags?: readonly string[];
+  content?: string;
+  fields?: Record<string, unknown>;
+  fieldMeta?: Record<string, CoreFieldMeta>;
+  boundary?: CoreNodeBoundary;
+  parentPlaceNuid?: string | null;
+  factionId?: string | null;
+  links?: readonly CoreLinkRecord[];
+  components?: CoreCardRecord['components'];
+  createdAt?: string;
+  updatedAt?: string;
+  provenance?: string;
+}
+
+export interface ExtractCognitiveNodeOptions {
+  entriesMap?: Map<string, any> | Record<string, any>;
+  playEnabled?: boolean;
+  shadowEnabled?: boolean;
+  includeVttEmbodiment?: boolean;
+  zoomDepth?: 0 | 1 | 2;
+  links?: readonly CoreLinkRecord[];
+}
+
+const DOMAIN_PHYLUM_MAP: Record<string, string> = {
+  SYS: 'SystemArchitecture',
+  API: 'InterfaceContract',
+  SVC: 'ServiceNode',
+  MOD: 'SoftwareModule',
+  CMP: 'SoftwareComponent',
+  INF: 'InfrastructureNode',
+  PRJ: 'ProjectInitiative',
+  TSK: 'ExecutableTask',
+  BUG: 'DefectTrace',
+  RES: 'ResearchInquiry',
+  EXP: 'EmpiricalExperiment',
+  HYP: 'ScientificHypothesis',
+  DAT: 'DatasetArtifact',
+  DOC: 'KnowledgeDocument',
+  CIT: 'CitationAnchor',
+  DEC: 'ArchitecturalDecision',
+  LOG: 'TelemetryLog',
+  LEX: 'LexicalConcept',
+  SYN: 'SynsetNode',
+  CHR: 'AutonomousAgent',
+  CHA: 'AutonomousAgent',
+  AGT: 'AutonomousAgent',
+  PLC: 'SpatialContainer',
+  LOC: 'SpatialContainer',
+  FCT: 'OrganizationContainer',
+  ORG: 'OrganizationContainer',
+  CPT: 'AbstractConcept',
+  LOR: 'KnowledgeNode',
+};
+
+const VTT_LEGACY_SIGS = new Set(['MOB', 'WPN', 'ARM', 'POT']);
+const VTT_FIELD_MARKERS = [
+  'hp',
+  'max_hp',
+  'stamina',
+  'mana',
+  'ac',
+  'armor_class',
+  'insulation_type',
+  'permeability_rating',
+  'containment_state',
+  'morphology',
+  'slotted_items',
+  'nested_sub_entities',
+];
+
+const INVERTED_CONTAINMENT_VERBS = new Set([
+  'contains',
+  'has_part',
+  'hypernym_of',
+  'holonym_of',
+  'composed_of',
+  'contains_subtype',
+]);
+
+const HIERARCHICAL_CONTAINMENT_VERBS = new Set([
+  'located_in',
+  'inside',
+  'within',
+  'in_place',
+  'at_location',
+  'is_a',
+  'subtype_of',
+  'hyponym_of',
+  'instance_of',
+  'kind_of',
+  'part_of',
+  'meronym_of',
+  'component_of',
+  'in_scope',
+  'member_of',
+  'belongs_to',
+  'in_deck',
+  'in_codex',
+]);
+
+function pushAxisRef(
+  bucket: Partial<Record<ContainmentAxis, string[]>>,
+  axis: ContainmentAxis,
+  ref: string,
+): void {
+  const clean = ref.trim();
+  if (!clean) return;
+  const list = (bucket[axis] ??= []);
+  if (!list.includes(clean)) list.push(clean);
+}
+
+/**
+ * Projects a persisted Card Box (`CoreCardRecord` or authored entry) and its embedded
+ * LoreScript v4.1 code into Odin's domain-general 5-pillar Cognitive Node ("UCS Lid")
+ * with lazy domain facets and zero VTT bloat unless requested or legacy-present.
+ */
+export function extractCognitiveNode(
+  card: ExtractableCognitiveCardInput,
+  options: ExtractCognitiveNodeOptions = {},
+): CognitiveNodeView {
+  const fields: Record<string, unknown> =
+    card.fields && typeof card.fields === 'object' && !Array.isArray(card.fields)
+      ? card.fields
+      : {};
+  const sig = String(card.sig || card.type || fields.sig || fields.type || 'CPT')
+    .trim()
+    .toUpperCase();
+  const rawId = card.id ?? card.nuid ?? fields.nexus_uid ?? fields.nuid ?? card.title ?? 'UNKN';
+  const nuidCandidate = String(
+    card.nuid || fields.nexus_uid || fields.nuid || (tryParseUID(String(rawId)) ? rawId : '') || getNexusUID(String(rawId), sig),
+  );
+  const title = String(card.title || fields.name || nuidCandidate);
+  const loreText = typeof card.content === 'string' ? card.content : '';
+
+  const evalRes = loreText ? evaluateLoreScript(loreText) : null;
+  const tokens = evalRes?.tokens ?? [];
+  const bundle = loreText ? compileUnifiedLoreScriptBundle(loreText) : null;
+
+  const tagSet = new Set<string>();
+  for (const t of card.tags ?? []) {
+    const clean = String(t).replace(/^#/, '').trim();
+    if (clean) tagSet.add(clean);
+  }
+  for (const tok of tokens) {
+    if (tok.kind === 'tag') {
+      const clean = tok.tag.replace(/^#/, '').trim();
+      if (clean) tagSet.add(clean);
+    }
+  }
+  for (const ts of bundle?.tagsets ?? []) {
+    for (const t of ts.tags) {
+      const clean = t.replace(/^#/, '').trim();
+      if (clean) tagSet.add(clean);
+    }
+  }
+
+  let phylum = typeof fields.phylum === 'string' && fields.phylum.trim()
+    ? fields.phylum.trim()
+    : DOMAIN_PHYLUM_MAP[sig] ?? '';
+  if (!phylum) {
+    const lexMatch = getDefaultYggdrasilLexicon().disambiguateWordSense(title);
+    phylum = lexMatch?.category || 'CognitiveConcept';
+  }
+
+  const facts: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null) {
+      facts[k] = v;
+    }
+  }
+  if (evalRes) {
+    for (const [k, v] of Object.entries(evalRes.bindings)) {
+      facts[k] = v;
+    }
+    for (const [k, v] of Object.entries(evalRes.stringBindings)) {
+      facts[k] = v;
+    }
+    if (evalRes.tbdBindings) {
+      for (const [k, v] of Object.entries(evalRes.tbdBindings)) {
+        facts[k] = v || '[TBD]';
+      }
+    }
+  }
+  for (const tr of bundle?.traits ?? []) {
+    for (const [k, v] of Object.entries(tr.attrBindings)) {
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null) {
+        facts[k] = v;
+      }
+    }
+  }
+
+  const gauges: CognitiveNodeGauge[] = extractTrackers(tokens).map((tr) => {
+    const rawCeil = tr.ceilingExpr.trim();
+    let ceiling: number | string = rawCeil;
+    if (rawCeil.startsWith('$') && evalRes) {
+      const varName = rawCeil.slice(1);
+      if (varName in evalRes.bindings) {
+        ceiling = evalRes.bindings[varName];
+      }
+    } else if (/^-?\d+(?:\.\d+)?$/.test(rawCeil)) {
+      ceiling = Number(rawCeil);
+    }
+    const saturated = typeof ceiling === 'number' && Number.isFinite(ceiling) ? tr.current >= ceiling : false;
+    return {
+      label: tr.label,
+      current: tr.current,
+      ceiling,
+      ...(tr.dieFace !== null ? { dieFace: tr.dieFace } : {}),
+      saturated,
+    };
+  });
+
+  const valReport = validateCardFieldsAgainstTemplate(
+    { sig, templateId: card.templateId, fields },
+    { shadowEnabled: options.shadowEnabled },
+  );
+  const tbdByKey = new Map<string, CognitiveNodeTbdItem>();
+  for (const q of valReport.tbdQuestions) {
+    tbdByKey.set(q.field, {
+      key: q.field,
+      question:
+        q.question ||
+        getTemplateFieldQuestions(card.templateId ?? sig, q.field)[0] ||
+        `What is the canonical value for "${q.field}" on "${title}"?`,
+      source: 'template',
+    });
+  }
+  for (const [k, v] of Object.entries(fields)) {
+    const isTbdStr = typeof v === 'string' && /\[(?:TBD|To Be Determined)/i.test(v);
+    const isTbdObj = Boolean(v && typeof v === 'object' && (v as { kind?: unknown }).kind === 'tbd');
+    if ((isTbdStr || isTbdObj) && !tbdByKey.has(k)) {
+      const qHint = isTbdObj && typeof (v as { question?: unknown }).question === 'string'
+        ? String((v as { question?: string }).question)
+        : getTemplateFieldQuestions(card.templateId ?? sig, k)[0];
+      tbdByKey.set(k, {
+        key: k,
+        question: qHint || `Resolve [TBD] field "${k}" on "${title}".`,
+        source: 'field',
+      });
+    }
+  }
+  if (evalRes?.tbdBindings) {
+    for (const k of Object.keys(evalRes.tbdBindings)) {
+      if (!tbdByKey.has(k)) {
+        tbdByKey.set(k, {
+          key: k,
+          question:
+            getTemplateFieldQuestions(card.templateId ?? sig, k)[0] ||
+            `Resolve [TBD] LoreScript variable "$${k}" on "${title}".`,
+          source: 'lorescript',
+        });
+      }
+    }
+  }
+  let inlineTbdIdx = 0;
+  for (const tok of tokens) {
+    if (tok.kind === 'tbd') {
+      inlineTbdIdx += 1;
+      const key = tok.hint ? `tbd:${tok.hint}` : `inline_tbd_${inlineTbdIdx}`;
+      if (!tbdByKey.has(key)) {
+        tbdByKey.set(key, {
+          key,
+          question: tok.hint
+            ? `Resolve [TBD: ${tok.hint}] on "${title}".`
+            : `Resolve inline [TBD] marker #${inlineTbdIdx} on "${title}".`,
+          source: 'lorescript',
+        });
+      }
+    }
+  }
+  const unresolvedTbd = Array.from(tbdByKey.values());
+
+  const openTasks: string[] = [];
+  const closedRefs: string[] = [];
+  const transcludedRefs: string[] = [];
+  const adjacentNodes: string[] = [];
+  let localCoordinates: { x: number; y: number; z?: number } | undefined;
+
+  for (const tok of tokens) {
+    if (tok.kind === 'task') {
+      openTasks.push(tok.label);
+    } else if (tok.kind === 'entity') {
+      const clean = tok.label.split('|')[0].trim();
+      if (clean && !closedRefs.includes(clean)) closedRefs.push(clean);
+    } else if (tok.kind === 'embed') {
+      const clean = tok.label.split('|')[0].trim();
+      if (clean && !transcludedRefs.includes(clean)) transcludedRefs.push(clean);
+    } else if (tok.kind === 'container_chain') {
+      for (const item of tok.chain) {
+        const clean = item.split('|')[0].trim();
+        if (clean && !transcludedRefs.includes(clean)) transcludedRefs.push(clean);
+      }
+    } else if (tok.kind === 'spatial_coord' && !localCoordinates) {
+      localCoordinates = { x: tok.x, y: tok.y, z: tok.z };
+    }
+  }
+
+  // Boundary precedence: explicit card.boundary -> @SCOPE block -> legacy fields -> default open
+  const scopeBoundary = bundle?.scopes[0];
+  let boundaryState: NodeContainmentState = 'open';
+  let boundaryPerms = defaultPermsForBoundaryState('open');
+  let clearance: FieldVisibility = 'public';
+  let shadowGated = sig === 'SEX';
+  let summaryDigest = `${title} (${sig})`;
+
+  if (card.boundary) {
+    boundaryState = card.boundary.state;
+    boundaryPerms = {
+      epistemicPermMilli: normalizePermeabilityToMilli(card.boundary.epistemicPermMilli, defaultPermsForBoundaryState(boundaryState).epistemicPermMilli),
+      causalPermMilli: normalizePermeabilityToMilli(card.boundary.causalPermMilli, defaultPermsForBoundaryState(boundaryState).causalPermMilli),
+      kineticPermMilli: normalizePermeabilityToMilli(card.boundary.kineticPermMilli, defaultPermsForBoundaryState(boundaryState).kineticPermMilli),
+      physicalPermMilli: normalizePermeabilityToMilli(card.boundary.physicalPermMilli, defaultPermsForBoundaryState(boundaryState).physicalPermMilli),
+    };
+    clearance = card.boundary.clearance ?? 'public';
+    shadowGated = Boolean(card.boundary.shadowGated ?? (sig === 'SEX'));
+    summaryDigest = card.boundary.summaryDigest ?? scopeBoundary?.summaryDigest ?? summaryDigest;
+  } else if (scopeBoundary) {
+    boundaryState = scopeBoundary.state;
+    boundaryPerms = {
+      epistemicPermMilli: scopeBoundary.epistemicPermMilli,
+      causalPermMilli: scopeBoundary.causalPermMilli,
+      kineticPermMilli: scopeBoundary.kineticPermMilli,
+      physicalPermMilli: scopeBoundary.physicalPermMilli,
+    };
+    clearance = scopeBoundary.clearance;
+    shadowGated = scopeBoundary.shadowGated || sig === 'SEX';
+    summaryDigest = scopeBoundary.summaryDigest || summaryDigest;
+  } else if (typeof fields.containment_state === 'string' || typeof fields.permeability_rating === 'number') {
+    const rawCs = String(fields.containment_state ?? 'Open').toLowerCase();
+    boundaryState =
+      rawCs === 'sealed'
+        ? 'sealed'
+        : rawCs === 'isolated'
+          ? 'isolated'
+          : rawCs === 'breached'
+            ? 'breached'
+            : rawCs === 'ethereal' || rawCs === 'abstract'
+              ? 'abstract'
+              : 'open';
+    boundaryPerms = defaultPermsForBoundaryState(boundaryState);
+    if (typeof fields.permeability_rating === 'number') {
+      const m = normalizePermeabilityToMilli(fields.permeability_rating, boundaryPerms.physicalPermMilli);
+      boundaryPerms.physicalPermMilli = m;
+      boundaryPerms.kineticPermMilli = m;
+    }
+  }
+
+  // Topology: parentPlaceNuid + compiled LoreScript edges + persisted CoreLinkRecord[]
+  const parentsByAxis: Partial<Record<ContainmentAxis, string[]>> = {};
+  const childrenByAxis: Partial<Record<ContainmentAxis, string[]>> = {};
+  const lateralEdges: CognitiveNodeEdge[] = [];
+  const edgeDedup = new Set<string>();
+
+  if (card.parentPlaceNuid) {
+    pushAxisRef(parentsByAxis, 'spatial', card.parentPlaceNuid);
+  }
+
+  const selfLower = title.toLowerCase();
+  const nuidLower = nuidCandidate.toLowerCase();
+  const isSelfRef = (ref: string): boolean => {
+    const r = ref.trim().toLowerCase();
+    return r === nuidLower || r === selfLower;
+  };
+
+  const compiledEdges = loreText ? compileLoreScriptEdges(loreText, nuidCandidate) : [];
+  for (const edge of compiledEdges) {
+    const relNorm = edge.relType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const isInv = INVERTED_CONTAINMENT_VERBS.has(relNorm);
+    const isHier = HIERARCHICAL_CONTAINMENT_VERBS.has(relNorm) || isInv;
+
+    if (isHier && (edge.axis === 'spatial' || edge.axis === 'taxonomic' || edge.axis === 'compositional' || edge.axis === 'scope')) {
+      if (isInv) {
+        if (isSelfRef(edge.source)) pushAxisRef(childrenByAxis, edge.axis, edge.target);
+        else if (isSelfRef(edge.target)) pushAxisRef(parentsByAxis, edge.axis, edge.source);
+      } else {
+        if (isSelfRef(edge.source)) pushAxisRef(parentsByAxis, edge.axis, edge.target);
+        else if (isSelfRef(edge.target)) pushAxisRef(childrenByAxis, edge.axis, edge.source);
+      }
+    }
+
+    let otherRef = edge.authoredTarget;
+    let arrow: '>>' | '<<' | '<< >>' = edge.arrow;
+    let dir: EdgeDirection = edge.direction;
+    if (isSelfRef(edge.authoredSource)) {
+      otherRef = edge.authoredTarget;
+    } else if (isSelfRef(edge.authoredTarget)) {
+      otherRef = edge.authoredSource;
+      if (edge.direction === 'forward') {
+        dir = 'reverse';
+        arrow = '<<';
+      } else if (edge.direction === 'reverse') {
+        dir = 'forward';
+        arrow = '>>';
+      }
+    }
+    const key = `${otherRef}:${edge.relType}:${dir}:${edge.axis}`;
+    if (!edgeDedup.has(key)) {
+      edgeDedup.add(key);
+      lateralEdges.push({
+        targetNuid: otherRef,
+        relation: edge.relType,
+        direction: dir,
+        axis: edge.axis,
+        arrow,
+        ...(edge.isSecret ? { isSecret: true } : {}),
+        weightMilli: edge.weightMilli,
+      });
+      if (!adjacentNodes.includes(otherRef) && !isSelfRef(otherRef)) {
+        adjacentNodes.push(otherRef);
+      }
+    }
+  }
+
+  for (const link of [...(card.links ?? []), ...(options.links ?? [])]) {
+    const srcSelf = isSelfRef(link.sourceNuid);
+    const tgtSelf = isSelfRef(link.targetNuid);
+    if (!srcSelf && !tgtSelf) continue;
+
+    const dir: EdgeDirection = link.direction ?? (link.isBidirectional ? 'bidirectional' : 'forward');
+    const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+    const relNorm = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const isInv = INVERTED_CONTAINMENT_VERBS.has(relNorm);
+    const isHier = HIERARCHICAL_CONTAINMENT_VERBS.has(relNorm) || isInv;
+
+    const travSrcSelf = dir === 'reverse' ? tgtSelf : srcSelf;
+    const otherRef = srcSelf ? link.targetNuid : link.sourceNuid;
+
+    if (isHier && (axis === 'spatial' || axis === 'taxonomic' || axis === 'compositional' || axis === 'scope')) {
+      if (isInv) {
+        if (travSrcSelf) pushAxisRef(childrenByAxis, axis, otherRef);
+        else pushAxisRef(parentsByAxis, axis, otherRef);
+      } else {
+        if (travSrcSelf) pushAxisRef(parentsByAxis, axis, otherRef);
+        else pushAxisRef(childrenByAxis, axis, otherRef);
+      }
+    }
+
+    let effDir: EdgeDirection = dir;
+    if (!srcSelf && tgtSelf) {
+      if (dir === 'forward') effDir = 'reverse';
+      else if (dir === 'reverse') effDir = 'forward';
+    }
+    const arrow: '>>' | '<<' | '<< >>' =
+      effDir === 'bidirectional' ? '<< >>' : effDir === 'reverse' ? '<<' : '>>';
+    const key = `${otherRef}:${link.relationshipType}:${effDir}:${axis}`;
+    if (!edgeDedup.has(key)) {
+      edgeDedup.add(key);
+      lateralEdges.push({
+        targetNuid: otherRef,
+        relation: link.relationshipType,
+        direction: effDir,
+        axis,
+        arrow,
+        ...(link.isSecret ? { isSecret: true } : {}),
+        ...(typeof link.weightMilli === 'number' ? { weightMilli: link.weightMilli } : {}),
+      });
+      if (!adjacentNodes.includes(otherRef) && !isSelfRef(otherRef)) {
+        adjacentNodes.push(otherRef);
+      }
+    }
+  }
+
+  // Kinetics
+  const activeRspTraces: Array<{ id: string; ppm: number; kineticMilli: number }> = [];
+  for (const tr of bundle?.traces ?? []) {
+    for (const s of tr.stimuli) {
+      activeRspTraces.push({
+        id: s.id,
+        ppm: s.deltaPpm,
+        kineticMilli: Math.min(FIXED_SCALE, Math.abs(s.deltaPpm)),
+      });
+    }
+  }
+  for (const s of bundle?.rspInitialStimuli ?? []) {
+    if (!activeRspTraces.some((t) => t.id === s.id)) {
+      activeRspTraces.push({
+        id: s.id,
+        ppm: s.deltaPpm,
+        kineticMilli: Math.min(FIXED_SCALE, Math.abs(s.deltaPpm)),
+      });
+    }
+  }
+
+  let causalRiskMilli = 0;
+  for (const tag of tagSet) {
+    const lt = tag.toLowerCase();
+    if (lt === 'degraded' || lt === 'outage' || lt === 'contradicted' || lt === 'critical') {
+      causalRiskMilli = Math.max(causalRiskMilli, 700);
+    } else if (lt === 'single_point_of_failure' || lt === 'bottleneck') {
+      causalRiskMilli = Math.max(causalRiskMilli, 500);
+    }
+  }
+  if (typeof facts.risk_score === 'number' && Number.isFinite(facts.risk_score)) {
+    causalRiskMilli = Math.max(causalRiskMilli, Math.min(FIXED_SCALE, Math.round(facts.risk_score * 10)));
+  }
+
+  // Lazy domain facets (zero VTT bloat unless requested or legacy-present)
+  const facets: CognitiveNodeFacets = {};
+  const derivedComps = deriveEntityComponentsOnRead(
+    {
+      id: rawId,
+      nuid: nuidCandidate,
+      templateId: card.templateId,
+      title,
+      sig,
+      content: loreText,
+      fields,
+      fieldMeta: card.fieldMeta,
+      components: card.components,
+    },
+    { playEnabled: options.playEnabled, shadowEnabled: options.shadowEnabled },
+  );
+  const activeCompIds = new Set(derivedComps.componentIds);
+  for (const tr of bundle?.traits ?? []) {
+    for (const ac of tr.addComponents) activeCompIds.add(ac);
+    for (const rc of tr.removeComponents) activeCompIds.delete(rc);
+  }
+  const compBag: Record<string, Record<string, unknown>> = {};
+  for (const cid of activeCompIds) {
+    const inst = derivedComps.components[cid];
+    if (inst && Object.keys(inst.fields).length > 0) {
+      compBag[cid] = { ...inst.fields };
+    } else if (!inst && bundle?.traits.some((tr) => tr.addComponents.includes(cid))) {
+      compBag[cid] = {};
+    }
+  }
+  if (Object.keys(compBag).length > 0) {
+    facets.components = compBag;
+  }
+
+  if (
+    ['SYS', 'API', 'SVC', 'MOD', 'CMP', 'INF', 'PRJ', 'TSK', 'BUG'].includes(sig) ||
+    fields.public_api !== undefined ||
+    fields.dependencies !== undefined ||
+    fields.sla_target !== undefined ||
+    fields.tech_debt !== undefined
+  ) {
+    facets.engineering = {
+      ...(fields.public_api !== undefined ? { publicApi: fields.public_api } : {}),
+      ...(fields.dependencies !== undefined ? { dependencies: fields.dependencies } : {}),
+      ...(fields.tech_debt !== undefined ? { techDebt: fields.tech_debt } : {}),
+      ...(fields.sla_target !== undefined ? { slaTarget: fields.sla_target } : {}),
+      ...(typeof fields.rollback_ready === 'boolean' ? { rollbackReady: fields.rollback_ready } : {}),
+      ...(typeof fields.owner === 'string' ? { owner: fields.owner } : {}),
+    };
+  }
+
+  if (
+    ['RES', 'EXP', 'HYP', 'DAT', 'DOC', 'CIT', 'LOG'].includes(sig) ||
+    fields.hypothesis !== undefined ||
+    fields.citations !== undefined ||
+    fields.sample_size !== undefined ||
+    fields.replication_status !== undefined
+  ) {
+    facets.research = {
+      ...(fields.hypothesis !== undefined ? { hypothesis: fields.hypothesis } : {}),
+      ...(fields.citations !== undefined ? { citations: fields.citations } : {}),
+      ...(fields.sample_size !== undefined ? { sampleSize: fields.sample_size } : {}),
+      ...(typeof fields.replication_status === 'string' ? { replicationStatus: fields.replication_status } : {}),
+      ...(fields.confounders !== undefined ? { confounders: fields.confounders } : {}),
+    };
+  }
+
+  if (
+    ['CHR', 'CHA', 'AGT', 'FCT', 'ORG'].includes(sig) ||
+    fields.primary_drive !== undefined ||
+    fields.alignment !== undefined
+  ) {
+    facets.agency = {
+      ...(typeof fields.primary_drive === 'string' ? { primaryDrive: fields.primary_drive } : {}),
+      ...(typeof fields.alignment === 'string' ? { alignment: fields.alignment } : {}),
+      clearance,
+    };
+  }
+
+  const hasLegacyVttMarkers =
+    Boolean(options.includeVttEmbodiment) ||
+    VTT_LEGACY_SIGS.has(sig) ||
+    VTT_FIELD_MARKERS.some((k) => k in fields);
+  if (hasLegacyVttMarkers) {
+    const legacyUcs = extractUniversalContainer(
+      card as Parameters<typeof extractUniversalContainer>[0],
+      options.entriesMap,
+    );
+    const converted = fromLegacyUniversalContainer(legacyUcs);
+    if (converted.facets?.vttEmbodiment) {
+      facets.vttEmbodiment = converted.facets.vttEmbodiment;
+    }
+  }
+
+  const identityWithoutChecksum: Omit<CognitiveNodeIdentity, 'checksum'> = {
+    nuid: nuidCandidate,
+    id: rawId,
+    title,
+    sig,
+    phylum,
+    tags: Array.from(tagSet).sort(),
+    authority: 'authored',
+    provenance: card.provenance || (typeof fields.provenance === 'string' ? fields.provenance : 'core-card'),
+    ...(card.createdAt ? { createdAt: card.createdAt } : {}),
+    ...(card.updatedAt ? { updatedAt: card.updatedAt } : {}),
+  };
+
+  const payloadWithoutChecksum: Omit<CognitiveNodeView, 'identity'> & {
+    identity: Omit<CognitiveNodeIdentity, 'checksum'>;
+  } = {
+    identity: identityWithoutChecksum,
+    state: {
+      facts,
+      gauges,
+      unresolvedTbd,
+      openTasks,
+      ...(options.zoomDepth !== undefined ? { zoomDepth: options.zoomDepth } : {}),
+    },
+    boundary: {
+      state: boundaryState,
+      epistemicPermMilli: boundaryPerms.epistemicPermMilli,
+      causalPermMilli: boundaryPerms.causalPermMilli,
+      kineticPermMilli: boundaryPerms.kineticPermMilli,
+      physicalPermMilli: boundaryPerms.physicalPermMilli,
+      clearance,
+      shadowGated,
+      summaryDigest,
+      rolledUpTbdCount: unresolvedTbd.length,
+      rolledUpRiskMilli: causalRiskMilli,
+    },
+    topology: {
+      parentsByAxis,
+      childrenByAxis,
+      lateralEdges,
+      closedRefs,
+      transcludedRefs,
+      ...(localCoordinates ? { localCoordinates } : {}),
+      adjacentNodes,
+    },
+    kinetics: {
+      activeRspTraces,
+      influence: {
+        tbdUncertaintyMilli: Math.min(FIXED_SCALE, unresolvedTbd.length * 250),
+        causalRiskMilli,
+        salienceMilli: Math.min(FIXED_SCALE, lateralEdges.length * 100 + openTasks.length * 100),
+      },
+      epistemicStatus: unresolvedTbd.length > 0 ? 'tbd' : 'authored',
+    },
+    ...(Object.keys(facets).length > 0 ? { facets } : {}),
+  };
+
+  return {
+    ...payloadWithoutChecksum,
+    identity: {
+      ...payloadWithoutChecksum.identity,
+      checksum: computeCognitiveNodeChecksum(payloadWithoutChecksum),
+    },
+  };
 }
 
 /**

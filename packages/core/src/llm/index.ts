@@ -400,6 +400,54 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
       });
     },
 
+    lore_templates(
+      ctx: McpToolContext,
+      params: {
+        id?: string;
+        sig?: string;
+        category?: string;
+        domain?: string;
+        kind?: 'template' | 'guide' | 'index' | 'checklist' | 'component';
+        query?: string;
+      } = {},
+    ) {
+      audit(ctx, 'lore_templates');
+      const worldId = ctx.worldId ?? 'default';
+      const world = engine.store.getWorld(worldId);
+      const includeShadow =
+        Boolean(world.settings.shadowEnabled) &&
+        (ctx.role === 'creator' || (ctx.role === 'writing-assistant' && ctx.actingForCreator !== false));
+      if (params.id) {
+        const tpl = engine.queries.templates.get({
+          worldId,
+          idOrSig: params.id,
+          includeShadow,
+        });
+        if (!tpl) return null;
+        return {
+          template: tpl,
+          components: engine.queries.templates.componentsFor({
+            templateId: tpl.id,
+            worldId,
+            includeShadow,
+          }),
+        };
+      }
+      return {
+        categories: engine.queries.templates.categories(),
+        entryFlags: engine.queries.templates.entryFlags(),
+        templates: engine.queries.templates.list({
+          worldId,
+          sig: params.sig,
+          category: params.category,
+          domain: params.domain,
+          kind: params.kind,
+          query: params.query,
+          includeShadow,
+        }),
+      };
+    },
+
     plan_preview(ctx: McpToolContext, params: { entityNuid: string; drives?: Record<string, number> }) {
       audit(ctx, 'plan_preview');
       const worldId = ctx.worldId ?? 'default';

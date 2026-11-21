@@ -5,3 +5,4 @@ export * from './textacyProseEngine';
 export * from './traceryEngine';
 export * from './tokenMetrics';
 export * from './localModelBridge';
+export * from './cognitiveBenchmarks';

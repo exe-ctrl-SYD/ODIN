@@ -14,10 +14,23 @@ export function serializeLoreContext(document: LoreContextDocument): string {
       canonicalFacts: sortRecord(node.canonicalFacts),
       tags: [...node.tags].sort(),
       utilities: sortRecord(node.utilities),
+      ...(node.zoom !== undefined ? { zoom: node.zoom } : {}),
+      ...(node.boundary !== undefined ? { boundary: sortRecord(node.boundary as unknown as Record<string, unknown>) } : {}),
+      ...(node.axes !== undefined ? { axes: [...node.axes] } : {}),
+      ...(node.gauges !== undefined ? { gauges: node.gauges } : {}),
+      ...(node.kinetics !== undefined ? { kinetics: sortRecord(node.kinetics as unknown as Record<string, unknown>) } : {}),
+      ...(node.tbdCount !== undefined ? { tbdCount: node.tbdCount } : {}),
+      ...(node.openTaskCount !== undefined ? { openTaskCount: node.openTaskCount } : {}),
     })}`);
   }
   if (document.edges.length > 0) {
-    lines.push(`@EDGES ${JSON.stringify([...document.edges].sort((a, b) => a.id.localeCompare(b.id)))}`);
+    lines.push(`@EDGES ${JSON.stringify(
+      [...document.edges]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((e) => (e.axis !== undefined
+          ? { id: e.id, source: e.source, relation: e.relation, target: e.target, direction: e.direction, axis: e.axis }
+          : { id: e.id, source: e.source, relation: e.relation, target: e.target, direction: e.direction })),
+    )}`);
   }
   if (document.simulationState) {
     lines.push(`@SIMULATION_STATE ${JSON.stringify(document.simulationState)}`);

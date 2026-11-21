@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Odin: 100% local Neuro-Symbolic Cognitive Engine built on @workspace/core, Textacy, Seeded Tracery, Norn GOAP, Huginn/Muninn, and Speculative Sub-Agent Branching.",
+  "description": "Odin: 100% local Neuro-Symbolic Cognitive Engine built on @workspace/core, Textacy, Seeded Tracery, Norn GOAP, Huginn/Muninn, Yggdrasil Import Wizard, and Speculative Sub-Agent Branching.",
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -16,7 +16,16 @@
     "build:swarm": "node --max-old-space-size=96 --max-semi-space-size=2 packages/swarm/scripts/build-dist.mjs",
     "test:odin": "node --max-old-space-size=96 --max-semi-space-size=2 --test --test-concurrency=1 scripts/odin.test.mjs",
     "test:core": "node --max-old-space-size=96 --max-semi-space-size=2 --test --test-concurrency=1 packages/core/scripts/purity-guard.test.mjs packages/core/scripts/core-engine.test.mjs",
-    "observatory": "node --max-old-space-size=96 --max-semi-space-size=2 apps/observatory/server.mjs"
+    "bench:graphwalks": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/graphwalks-bench.mjs",
+    "bench:gauntlet": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs",
+    "bench:zebralogic": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs --suite zebralogic",
+    "bench:babilong": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs --suite babilong",
+    "bench:tom": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs --suite tom",
+    "bench:planbench": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs --suite planbench",
+    "bench:cladder": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs --suite cladder",
+    "fetch:graphwalks": "node scripts/fetch-graphwalks-sample.mjs",
+    "fetch:benchmarks": "node scripts/fetch-benchmarks.mjs",
+    "dev": "node --max-old-space-size=96 --max-semi-space-size=2 apps/observatory/server.mjs"
   },
   "dependencies": {
     "zod": "^3.25.0"

@@ -1,6 +1,7 @@
 // @target: /packages/core/src/sim/decisionPipeline.ts [new file] | @lang: typescript | @theory: Deterministic Agent Simulation & Fixed-Point Utility AI
 // @intent: Score drives in fixed-point milli-units, select drives with deterministic tie-breaking, and plan GOAP goals.
 
+import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
 import type { EventBus } from '../time/eventBus';
 import {
   SIMULATION_CONTRACT_VERSION,
@@ -11,6 +12,7 @@ import {
   type ActionDefinition,
   type ActionPlan,
   type FactState,
+  type FuzzyUtilityCurve,
   type GoalDefinition,
   type PlanResult,
   type SimulationCycle,
@@ -53,6 +55,96 @@ export function scoreDrive(drive: UtilityDrive, facts: FactState): UtilityScoreE
         ),
       ),
     );
+    const weightedScoreMilli = Math.floor((weightMilli * scoreMilli) / 1000);
+    totalWeightMilli += weightMilli;
+    totalWeightedScoreMilli += weightedScoreMilli;
+
+    return {
+      considerationId: consideration.id,
+      matched,
+      weight: weightMilli / 1000,
+      score: scoreMilli / 1000,
+      weightedScore: weightedScoreMilli / 1000,
+    };
+  });
+
+  const finalScoreMilli = Math.max(
+    0,
+    Math.min(1000, Math.floor((totalWeightedScoreMilli * 1000) / totalWeightMilli)),
+  );
+
+  return {
+    driveId: drive.id,
+    goalId: drive.goalId,
+    baseScore,
+    score: finalScoreMilli / 1000,
+    contributions,
+  };
+}
+
+function evalCurveMilli(xMilli: number, curve: FuzzyUtilityCurve): number {
+  const x = Math.trunc(xMilli);
+  if (x <= curve.a) {
+    if (curve.leftShoulder) return FIXED_SCALE;
+    return x === curve.a && curve.a === curve.b ? FIXED_SCALE : 0;
+  }
+  if (x >= curve.d) {
+    if (curve.rightShoulder) return FIXED_SCALE;
+    return x === curve.d && curve.c === curve.d ? FIXED_SCALE : 0;
+  }
+  if (x >= curve.b && x <= curve.c) return FIXED_SCALE;
+  if (x < curve.b) {
+    const span = Math.max(1, curve.b - curve.a);
+    return Math.max(0, Math.min(FIXED_SCALE, Math.floor(((x - curve.a) * FIXED_SCALE) / span)));
+  }
+  const span = Math.max(1, curve.d - curve.c);
+  return Math.max(0, Math.min(FIXED_SCALE, Math.floor(((curve.d - x) * FIXED_SCALE) / span)));
+}
+
+/**
+ * Evaluates a UtilityDrive with smooth trapezoidal fuzzy curves when `consideration.fuzzyCurve`
+ * is provided, preserving crisp `[TBD]` non-coercion (`[TBD]` never collapses to `0` input).
+ */
+export function scoreDriveFuzzy(drive: UtilityDrive, facts: FactState): UtilityScoreExplanation {
+  const baseScoreMilli = Math.max(0, Math.min(1000, Math.round(clampUnit(drive.baseScore) * 1000)));
+  const baseScore = baseScoreMilli / 1000;
+  let totalWeightMilli = 1000;
+  let totalWeightedScoreMilli = baseScoreMilli;
+
+  const contributions = drive.considerations.map((consideration) => {
+    const weightMilli = Math.max(
+      0,
+      Number.isFinite(consideration.weight) ? Math.round(consideration.weight * 1000) : 0,
+    );
+    const rawVal = facts[consideration.predicate.fact];
+    const isTbdVal =
+      rawVal === '[TBD]' ||
+      (typeof rawVal === 'string' && rawVal.trim().startsWith('[TBD')) ||
+      (typeof rawVal === 'number' && isTbdSentinel(rawVal));
+
+    let matched = false;
+    let scoreMilli = 0;
+
+    if (consideration.fuzzyCurve && !isTbdVal && typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+      const muMilli = evalCurveMilli(Math.round(rawVal * FIXED_SCALE), consideration.fuzzyCurve);
+      matched = muMilli > 0;
+      const falseMilli = Math.max(0, Math.min(1000, Math.round(clampUnit(consideration.scoreWhenFalse) * 1000)));
+      const trueMilli = Math.max(0, Math.min(1000, Math.round(clampUnit(consideration.scoreWhenTrue) * 1000)));
+      scoreMilli = Math.max(
+        0,
+        Math.min(1000, Math.floor((falseMilli * (1000 - muMilli) + trueMilli * muMilli) / 1000)),
+      );
+    } else if (!isTbdVal) {
+      matched = satisfiesAll(facts, [consideration.predicate]);
+      scoreMilli = Math.max(
+        0,
+        Math.min(
+          1000,
+          Math.round(clampUnit(matched ? consideration.scoreWhenTrue : consideration.scoreWhenFalse) * 1000),
+        ),
+      );
+    }
+
     const weightedScoreMilli = Math.floor((weightMilli * scoreMilli) / 1000);
     totalWeightMilli += weightMilli;
     totalWeightedScoreMilli += weightedScoreMilli;

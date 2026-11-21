@@ -54,6 +54,9 @@ export type SigilCategory = (typeof SIGIL_CATEGORIES)[number];
 export const EXTENDED_SIGIL_CATEGORIES = [
   ...SIGIL_CATEGORIES,
   'Personal & Research',
+  'General Purpose',
+  'Technology',
+  'Faith & Belief',
 ] as const;
 
 export type ExtendedSigilCategory = (typeof EXTENDED_SIGIL_CATEGORIES)[number];
@@ -182,9 +185,129 @@ export const PERSONAL_RESEARCH_SIGILS: Record<string, SigilDefinition> = {
   },
 };
 
+/**
+ * Additional SIGs introduced by the canonical Lore Templates library (reference.json).
+ */
+export const TEMPLATE_LIBRARY_SIGILS: Record<string, SigilDefinition> = {
+  // General Purpose
+  ORG: {
+    sigil: 'ORG',
+    category: 'General Purpose',
+    label: 'Organization',
+    description: 'Company, nonprofit, team, agency, club, or institution with structure and history.',
+  },
+  PRJ: {
+    sigil: 'PRJ',
+    category: 'General Purpose',
+    label: 'Project',
+    description: 'Bounded effort with a goal, scope, people, milestones, risks, and outcomes.',
+  },
+  CPT: {
+    sigil: 'CPT',
+    category: 'General Purpose',
+    label: 'Concept / Idea',
+    description: 'Precise definition, scope, properties, examples, and related concepts.',
+  },
+  RLT: {
+    sigil: 'RLT',
+    category: 'General Purpose',
+    label: 'Relationship',
+    description: 'Directed or mutual relationship between two entries with history and evidence.',
+  },
+
+  // Technology
+  TCO: {
+    sigil: 'TCO',
+    category: 'Technology',
+    label: 'Technology Overview',
+    description: 'Overview and guiding framework for world technological eras.',
+  },
+  LTC: {
+    sigil: 'LTC',
+    category: 'Technology',
+    label: 'Lost Technology',
+    description: 'Ancient or lost technological artifact, system, or relic.',
+  },
+  TEC: {
+    sigil: 'TEC',
+    category: 'Technology',
+    label: 'Current Technology',
+    description: 'Active modern or contemporary engineering and technical systems.',
+  },
+  BIO: {
+    sigil: 'BIO',
+    category: 'Technology',
+    label: 'Biotechnology',
+    description: 'Biological engineering, genetic systems, symbionts, and bio-augments.',
+  },
+
+  // Split & Guide SIGs from Lore Templates Library
+  DIV: {
+    sigil: 'DIV',
+    category: 'Lore & History',
+    label: 'Prophetic System',
+    description: 'Laws of divination and prophetic mechanics split out from PRO.',
+  },
+  ECN: {
+    sigil: 'ECN',
+    category: 'Civilization & Society',
+    label: 'Economic Framework',
+    description: 'Macroeconomic framework split out from COM.',
+  },
+  NST: {
+    sigil: 'NST',
+    category: 'Narrative & Writing',
+    label: 'Narrative Structure',
+    description: 'Three-act and structural plotting model split out from THM.',
+  },
+  CPN: {
+    sigil: 'CPN',
+    category: 'Game Design (TTRPG)',
+    label: 'Campaign Planning',
+    description: 'Campaign arcs, session zero, world stakes, and safety tools.',
+  },
+  EDC: {
+    sigil: 'EDC',
+    category: 'Narrative & Writing',
+    label: 'Editing Checklist',
+    description: 'Revision and continuity editing checklist across narrative and world drafts.',
+  },
+  LHG: {
+    sigil: 'LHG',
+    category: 'Lore & History',
+    label: 'Lore & History Toolkit Guide',
+    description: 'Workflow guide for indexing, chronology, and lore consistency.',
+  },
+  SPO: {
+    sigil: 'SPO',
+    category: 'Species & Ecosystems',
+    label: 'Species Overview',
+    description: 'Taxonomic overview connecting flora, fauna, sentient species, and biomes.',
+  },
+  CVO: {
+    sigil: 'CVO',
+    category: 'Civilization & Society',
+    label: 'Civilization Overview',
+    description: 'Macro societal architecture overview across governance, law, and culture.',
+  },
+  FTO: {
+    sigil: 'FTO',
+    category: 'Faith & Belief',
+    label: 'Faith Overview',
+    description: 'Comparative overview of faiths, deities, and metaphysical entities.',
+  },
+  ITO: {
+    sigil: 'ITO',
+    category: 'Items & Objects',
+    label: 'Items Overview',
+    description: 'Classification overview for mundane items, magic items, and artifacts.',
+  },
+};
+
 export const ALL_RECOGNIZED_SIGILS: Record<string, SigilDefinition> = {
   ...MASTER_SIGILS,
   ...PERSONAL_RESEARCH_SIGILS,
+  ...TEMPLATE_LIBRARY_SIGILS,
 };
 
 export type SigilCode = keyof typeof MASTER_SIGILS;
@@ -663,6 +786,23 @@ export const LEGACY_TYPE_TO_SIGIL_MAP: Record<string, string> = {
   landmark: 'LMK',
   interior: 'INT',
   adventuresite: 'ADS',
+  organization: 'ORG',
+  project: 'PRJ',
+  relationship: 'RLT',
+  person: 'PER',
+  concept: 'CPT',
+  module: 'MOD',
+  codemodule: 'MOD',
+  source: 'REF',
+  sourcedocument: 'REF',
+  technology: 'TEC',
+  losttechnology: 'LTC',
+  biotechnology: 'BIO',
+  economics: 'ECN',
+  propheticsystem: 'DIV',
+  narrativestructure: 'NST',
+  campaign: 'CPN',
+  checklist: 'EDC',
 };
 
 export function resolveSigil(typeOrSig: string | undefined | null): string {

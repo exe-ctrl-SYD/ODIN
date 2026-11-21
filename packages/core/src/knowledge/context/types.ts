@@ -10,6 +10,22 @@ export interface LoreContextNode {
   canonicalFacts: LoreCanonicalFacts;
   tags: readonly string[];
   utilities: Readonly<Record<string, number>>;
+  zoom?: 0 | 1 | 2;
+  boundary?: {
+    state: 'open' | 'sealed' | 'isolated' | 'breached' | 'abstract';
+    epistemicPermMilli: number;
+    causalPermMilli: number;
+    summaryDigest?: string;
+  };
+  axes?: readonly string[];
+  gauges?: ReadonlyArray<{ label: string; current: number; ceiling: number | string }>;
+  kinetics?: {
+    tbdUncertaintyMilli: number;
+    causalRiskMilli: number;
+    salienceMilli: number;
+  };
+  tbdCount?: number;
+  openTaskCount?: number;
 }
 
 export interface LoreContextEdge {
@@ -18,6 +34,7 @@ export interface LoreContextEdge {
   relation: string;
   target: string;
   direction: 'forward' | 'reverse' | 'bidirectional';
+  axis?: 'spatial' | 'taxonomic' | 'compositional' | 'scope' | 'causal' | 'associative';
 }
 
 export interface LoreSimulationState {

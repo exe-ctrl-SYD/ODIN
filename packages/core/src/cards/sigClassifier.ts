@@ -1,8 +1,10 @@
 // @target: /packages/core/src/cards/sigClassifier.ts [1-6] | @lang: typescript | @theory: Non-Generative AI Utility Scoring & Information Theory
-// @intent: Mathematical Utility AI classifier and semantic relation synthesizer covering all 80 SIG catalog taxonomies across 9 canonical categories.
+// @intent: Mathematical Utility AI classifier and semantic relation synthesizer covering all 101 SIG catalog taxonomies across 13 canonical categories.
 
-import fallbackCatalog from './toolkit-catalog.v1.json';
+import { CATALOG_V2 } from './componentRegistry';
+import { getDefaultTemplateForSig } from './templateRegistry';
 import { lookupMasterTag } from '../tags/masterTagLibrary';
+import { getDefaultYggdrasilLexicon, type ResolvedLexicalTaxon } from '../cognition/yggdrasilLexicalGraph';
 
 export interface CatalogFieldDef {
   key: string;
@@ -22,6 +24,7 @@ export interface SigMeta {
   category: string;
   categoryIndex: number;
   sourceHeading: string;
+  templateId?: string;
   color: string;
   sections: CatalogSectionDef[];
   keywords: string[];
@@ -32,6 +35,7 @@ export interface ClassificationResult {
   label: string;
   category: string;
   categoryIndex: number;
+  templateId?: string;
   confidence: number; // 0.0 to 1.0
   color: string;
   topCandidates: Array<{
@@ -43,31 +47,70 @@ export interface ClassificationResult {
   suggestedFields: Record<string, string>;
 }
 
-// ── 9 Canonical Categories & Tactical Color Palette ─────────────────────────
+// ── 13 Canonical Categories & Tactical Color Palette ─────────────────────────
 export const CANONICAL_CATEGORIES = [
-  'Cosmic Bodies',          // 0: Cyan / Celestial
-  'Locations',              // 1: Sapphire / Map Blue
-  'Species / Ecosystems',   // 2: Emerald Green
-  'Lore & History',         // 3: Royal Violet
-  'Society & Civilization', // 4: Imperial Purple
-  'Magic & Items',          // 5: Amber Radiant
-  'Characters',             // 6: Crimson Rose
-  'Narrative',              // 7: Hot Pink / Magenta
-  'TTRPG Homebrew',         // 8: Teal / Dice Steel
+  'Cosmic Bodies',                // 0: Cyan / Celestial
+  'Locations',                    // 1: Sapphire / Map Blue
+  'Species & Ecosystems',         // 2: Emerald Green
+  'Lore & History',               // 3: Royal Violet
+  'Civilization & Society',       // 4: Imperial Purple
+  'Magic & Supernatural Systems', // 5: Amber Radiant
+  'Characters & People',          // 6: Crimson Rose
+  'Narrative & Writing',          // 7: Hot Pink / Magenta
+  'Game Design (TTRPG)',          // 8: Teal / Dice Steel
+  'Faith & Belief',               // 9: Indigo
+  'Technology',                   // 10: Steel Cyan
+  'Items & Objects',              // 11: Warm Gold
+  'General Purpose',              // 12: Slate Sky
+  'Personal & Research',          // 13: Mint Slate
 ] as const;
 
 export type CanonicalCategory = typeof CANONICAL_CATEGORIES[number];
 
 export const CATEGORY_COLORS: Record<string, string> = {
-  'Cosmic Bodies': '#38bdf8',          // sky-400
-  'Locations': '#0ea5e9',              // sky-500
-  'Species / Ecosystems': '#10b981',   // emerald-500
-  'Lore & History': '#8b5cf6',         // violet-500
-  'Society & Civilization': '#a855f7', // purple-500
-  'Magic & Items': '#f59e0b',          // amber-500
-  'Characters': '#f43f5e',             // rose-500
-  'Narrative': '#ec4899',              // pink-500
-  'TTRPG Homebrew': '#14b8a6',         // teal-500
+  'Cosmic Bodies': '#38bdf8',
+  'Locations': '#0ea5e9',
+  'Species / Ecosystems': '#10b981',
+  'Species & Ecosystems': '#10b981',
+  'Lore & History': '#8b5cf6',
+  'Society & Civilization': '#a855f7',
+  'Civilization & Society': '#a855f7',
+  'Faith & Belief': '#6366f1',
+  'Technology': '#06b6d4',
+  'Magic & Items': '#f59e0b',
+  'Magic & Supernatural Systems': '#f59e0b',
+  'Items & Objects': '#eab308',
+  'Characters': '#f43f5e',
+  'Characters & People': '#f43f5e',
+  'Narrative': '#ec4899',
+  'Narrative & Writing': '#ec4899',
+  'TTRPG Homebrew': '#14b8a6',
+  'Game Design (TTRPG)': '#14b8a6',
+  'General Purpose': '#60a5fa',
+  'Personal & Research': '#2dd4bf',
+};
+
+const CATEGORY_INDEX_LOOKUP: Record<string, number> = {
+  'Cosmic Bodies': 0,
+  'Locations': 1,
+  'Species / Ecosystems': 2,
+  'Species & Ecosystems': 2,
+  'Lore & History': 3,
+  'Society & Civilization': 4,
+  'Civilization & Society': 4,
+  'Magic & Items': 5,
+  'Magic & Supernatural Systems': 5,
+  'Characters': 6,
+  'Characters & People': 6,
+  'Narrative': 7,
+  'Narrative & Writing': 7,
+  'TTRPG Homebrew': 8,
+  'Game Design (TTRPG)': 8,
+  'Faith & Belief': 9,
+  'Technology': 10,
+  'Items & Objects': 11,
+  'General Purpose': 12,
+  'Personal & Research': 13,
 };
 
 // Domain keywords and lexical weights for each SIG to power Non-Generative Utility AI
@@ -169,10 +212,37 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   AFL: ['affliction', 'curse', 'disease', 'madness', 'corruption', 'blight', 'infection', 'plague', 'virulence'],
   BIA: ['biological ability', 'mutation', 'adaptation', 'innate power', 'breath weapon', 'regeneration', 'natural weapons'],
   VEH: ['vehicle', 'ship', 'starship', 'airship', 'vessel', 'carriage', 'mount', 'crew', 'hull integrity', 'speed acceleration'],
+
+  // Personal, Research & General Purpose (§10.3 + Template Library)
+  PER: ['memoir', 'biography', 'oral history', 'interviewee', 'real person', 'life dates', 'privacy consent'],
+  MOD: ['code module', 'microservice', 'library', 'package', 'public api', 'tech debt', 'exports contracts', 'error handling', 'dependency surface'],
+  REF: ['reference source', 'source document', 'bibliography', 'locator url', 'doi', 'citation', 'primary record', 'chain of custody'],
+  ORG: ['company', 'nonprofit', 'institution', 'agency', 'startup', 'enterprise', 'foundation', 'club', 'units teams', 'mission purpose'],
+  PRJ: ['project', 'deliverable', 'milestone', 'roadmap', 'scope', 'sprint', 'initiative', 'project owner', 'risks dependencies'],
+  CPT: ['concept', 'principle', 'theorem', 'definition', 'counterexample', 'mental model', 'scope domain', 'not to be confused with'],
+  RLT: ['relationship record', 'entry a', 'entry b', 'relationship type', 'symmetrical', 'turning point'],
+
+  // Technology & Split Narrative/World SIGs
+  TEC: ['current technology', 'hardware', 'software', 'power source', 'infrastructure', 'automation', 'scientific breakthrough', 'electronics'],
+  LTC: ['lost technology', 'ancient tech', 'precursor artifact', 'forgotten machine', 'archaic reactor', 'dormant relic'],
+  BIO: ['biotechnology', 'genetic engineering', 'symbiont', 'bio-augment', 'clone', 'synthetic biology', 'neural implant'],
+  TCO: ['technology overview', 'technological framework', 'tech level overview'],
+  DIV: ['prophetic system', 'laws of divination', 'augury rules', 'oracle mechanics', 'fate reading'],
+  ECN: ['economic framework', 'macroeconomics', 'inflation', 'monetary policy', 'supply demand', 'fiscal system'],
+  NST: ['narrative structure', 'three act structure', 'plot point', 'inciting incident', 'midpoint', 'denouement'],
+  CPN: ['campaign planning', 'session zero', 'campaign arc', 'adventure hook', 'table safety'],
+  EDC: ['editing checklist', 'developmental edit', 'line edit', 'proofread checklist', 'continuity check'],
+  LHG: ['lore history guide', 'worldbuilding workflow'],
+  SPO: ['species overview', 'taxonomy overview'],
+  CVO: ['civilization overview', 'society overview'],
+  FTO: ['faith overview', 'religion overview'],
+  ITO: ['items overview', 'gear overview'],
 };
 
-// ── Build Indexed Catalog Registry ──────────────────────────────────────────
-const rawTypes = (fallbackCatalog as any).types as Array<{
+const META_GUIDE_SIGS = new Set(['LHG', 'SPO', 'CVO', 'FTO', 'TCO', 'ITO', 'EDC']);
+
+// ── Build Indexed Catalog Registry (101 SIGs) ───────────────────────────────
+const rawTypes = CATALOG_V2.types as Array<{
   sig: string;
   label: string;
   category: string;
@@ -180,12 +250,15 @@ const rawTypes = (fallbackCatalog as any).types as Array<{
   sections?: CatalogSectionDef[];
 }>;
 
-export const ALL_80_SIGS: SigMeta[] = rawTypes.map((t) => {
-  const catIndex = CANONICAL_CATEGORIES.indexOf(t.category as any);
-  const color = CATEGORY_COLORS[t.category] || '#64748b';
-  const customKws = SIG_CUSTOM_KEYWORDS[t.sig.toUpperCase()] || [];
+const metasBySig = new Map<string, SigMeta>();
 
-  // Extract field labels & guidance as secondary lexical keywords
+for (const t of rawTypes) {
+  const upperSig = t.sig.toUpperCase();
+  const catIndex = CATEGORY_INDEX_LOOKUP[t.category] ?? 0;
+  const color = CATEGORY_COLORS[t.category] || '#64748b';
+  const customKws = SIG_CUSTOM_KEYWORDS[upperSig] || [];
+  const defaultTpl = getDefaultTemplateForSig(upperSig);
+
   const fieldKws: string[] = [];
   if (t.sections) {
     for (const sec of t.sections) {
@@ -198,30 +271,72 @@ export const ALL_80_SIGS: SigMeta[] = rawTypes.map((t) => {
 
   const allKws = Array.from(
     new Set([
-      t.sig.toLowerCase(),
+      upperSig.toLowerCase(),
       t.label.toLowerCase(),
       t.category.toLowerCase(),
       ...customKws.map((k) => k.toLowerCase()),
       ...fieldKws.map((k) => k.toLowerCase()),
-    ])
+    ]),
   );
 
-  return {
-    sig: t.sig.toUpperCase(),
+  metasBySig.set(upperSig, {
+    sig: upperSig,
     label: t.label,
     category: t.category,
-    categoryIndex: catIndex >= 0 ? catIndex : 0,
+    categoryIndex: catIndex,
     sourceHeading: t.sourceHeading,
+    ...(defaultTpl ? { templateId: defaultTpl.id } : {}),
     color,
     sections: t.sections || [],
     keywords: allKws,
-  };
-});
+  });
+}
+
+for (const preset of Object.values(CATALOG_V2.presets)) {
+  const upperSig = preset.sig.toUpperCase();
+  if (metasBySig.has(upperSig)) continue;
+  const defaultTpl = getDefaultTemplateForSig(upperSig);
+  const catIndex = CATEGORY_INDEX_LOOKUP[preset.category] ?? 12;
+  const color = CATEGORY_COLORS[preset.category] || '#60a5fa';
+  const customKws = SIG_CUSTOM_KEYWORDS[upperSig] || [];
+  const fieldKws: string[] = [];
+  if (defaultTpl) {
+    for (const sec of defaultTpl.sections) {
+      fieldKws.push(sec.title.toLowerCase());
+      for (const f of sec.fields) fieldKws.push(f.label.toLowerCase());
+      for (const sub of sec.subsections ?? []) {
+        for (const f of sub.fields) fieldKws.push(f.label.toLowerCase());
+      }
+    }
+  }
+  metasBySig.set(upperSig, {
+    sig: upperSig,
+    label: preset.label,
+    category: preset.category,
+    categoryIndex: catIndex,
+    sourceHeading: preset.sourceHeading ?? `${preset.label} (${upperSig})`,
+    ...(defaultTpl || preset.templateId ? { templateId: defaultTpl?.id ?? preset.templateId } : {}),
+    color,
+    sections: [],
+    keywords: Array.from(
+      new Set([
+        upperSig.toLowerCase(),
+        preset.label.toLowerCase(),
+        preset.category.toLowerCase(),
+        ...customKws.map((k) => k.toLowerCase()),
+        ...fieldKws,
+      ]),
+    ),
+  });
+}
+
+export const ALL_SIGS: SigMeta[] = Array.from(metasBySig.values());
+export const ALL_80_SIGS: SigMeta[] = ALL_SIGS;
 
 export const SIG_LOOKUP = new Map<string, SigMeta>();
 export const SIG_BY_CATEGORY = new Map<string, SigMeta[]>();
 
-for (const meta of ALL_80_SIGS) {
+for (const meta of ALL_SIGS) {
   SIG_LOOKUP.set(meta.sig, meta);
   const list = SIG_BY_CATEGORY.get(meta.category) || [];
   list.push(meta);
@@ -271,7 +386,36 @@ const ALIAS_TO_SIG: Record<string, string> = {
   cabal: 'FAC',
   alliance: 'FAC',
   coalition: 'FAC',
-  organization: 'FAC',
+  organization: 'ORG',
+  company: 'ORG',
+  agency: 'ORG',
+  nonprofit: 'ORG',
+  institution: 'ORG',
+  project: 'PRJ',
+  initiative: 'PRJ',
+  roadmap: 'PRJ',
+  concept: 'CPT',
+  principle: 'CPT',
+  relationship: 'RLT',
+  biography: 'PER',
+  memoir: 'PER',
+  module: 'MOD',
+  codemodule: 'MOD',
+  package: 'MOD',
+  service: 'MOD',
+  reference: 'REF',
+  sourcedocument: 'REF',
+  source: 'REF',
+  citation: 'REF',
+  technology: 'TEC',
+  tech: 'TEC',
+  biotech: 'BIO',
+  biotechnology: 'BIO',
+  losttech: 'LTC',
+  economics: 'ECN',
+  divination: 'DIV',
+  campaign: 'CPN',
+  checklist: 'EDC',
 
   item: 'ITM',
   gear: 'ITM',
@@ -639,10 +783,41 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     scores.set('FOE', (scores.get('FOE') || 0) + 60.0);
     scores.set('BEI', (scores.get('BEI') || 0) + 45.0);
   }
+  if (/\b(module|service|package|api|router|compiler|daemon|microservice)\b/i.test(lowerTitle) || /\bpublic\s+api\b|\btech\s+debt\b|\bexports\s+&\s+public\s+contracts\b/i.test(lowerBody)) {
+    scores.set('MOD', (scores.get('MOD') || 0) + 60.0);
+  }
+  if (/\b(corp|corporation|company|agency|nonprofit|institute|foundation|inc\.|llc)\b/i.test(lowerTitle)) {
+    scores.set('ORG', (scores.get('ORG') || 0) + 55.0);
+  }
+  if (/\b(project|migration|initiative|launch\s+plan|milestone)\b/i.test(lowerTitle) || /\bmilestones\b.*\brisks\s*&\s*dependencies\b/is.test(lowerBody)) {
+    scores.set('PRJ', (scores.get('PRJ') || 0) + 55.0);
+  }
+  if (/\b(biotech|biotechnology|genetic|symbiont|bio-augment|neural\s+implant)\b/i.test(lowerTitle)) {
+    scores.set('BIO', (scores.get('BIO') || 0) + 60.0);
+  }
+  if (/\b(lost\s+tech|ancient\s+tech|precursor\s+tech|relic\s+tech)\b/i.test(lowerTitle)) {
+    scores.set('LTC', (scores.get('LTC') || 0) + 60.0);
+  }
+
+  // 5b. Yggdrasil Fractal Lexical Taxonomic Walk (Hypernyms -> SIG Root)
+  const combinedText = `${lowerTitle} ${lowerPath} ${lowerTags.join(' ')} ${lowerBody.slice(0, 10000)}`;
+  let lexicalTaxon: ResolvedLexicalTaxon | null = null;
+  if (lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
+    lexicalTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(lowerTitle, {
+      contextTags: lowerTags,
+      contextText: combinedText,
+    });
+    if (lexicalTaxon && lexicalTaxon.sig && lexicalTaxon.sig !== 'CPT') {
+      const currentTopScore = Math.max(...Array.from(scores.values()));
+      if (currentTopScore < 75.0) {
+        scores.set(lexicalTaxon.sig, (scores.get(lexicalTaxon.sig) || 0) + 65.0);
+      }
+    }
+  }
 
   // 6. Non-Generative Keyword Overlap (TF Scoring)
-  const combinedText = `${lowerTitle} ${lowerPath} ${lowerTags.join(' ')} ${lowerBody.slice(0, 10000)}`;
-  for (const sigMeta of ALL_80_SIGS) {
+  const explicitMetaIntent = /\b(overview|guide|checklist)\b/.test(`${lowerTitle} ${lowerType} ${lowerTags.join(' ')}`);
+  for (const sigMeta of ALL_SIGS) {
     let kwScore = 0;
     for (const kw of sigMeta.keywords) {
       if (kw.length < 3) continue;
@@ -651,7 +826,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       }
     }
     if (kwScore > 0) {
-      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + Math.min(kwScore, 30.0));
+      const cap = META_GUIDE_SIGS.has(sigMeta.sig) && !explicitMetaIntent ? 6.0 : 30.0;
+      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + Math.min(kwScore, cap));
     }
   }
 
@@ -694,12 +870,19 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       }
     }
   }
+  if (lexicalTaxon) {
+    if (lexicalTaxon.phylum) suggestedFields.taxonomic_phylum = lexicalTaxon.phylum;
+    if (lexicalTaxon.meronymParts.length > 0) {
+      suggestedFields.meronym_parts = lexicalTaxon.meronymParts.join(', ');
+    }
+  }
 
   return {
     sig: meta.sig,
     label: meta.label,
     category: meta.category,
     categoryIndex: meta.categoryIndex,
+    ...(meta.templateId ? { templateId: meta.templateId } : {}),
     confidence: Math.round(confidence * 100) / 100,
     color: meta.color,
     topCandidates,
@@ -789,6 +972,13 @@ export function inferSemanticRelationVerb(
 
   // Monster / Foe -> Location
   if (s === 'FOE' && tCat === 'Locations') return 'inhabits';
+
+  // Technology & General Purpose domain interactions
+  if (s === 'MOD' && t === 'MOD') return 'depends_on';
+  if (s === 'PRJ' && t === 'MOD') return 'modifies';
+  if ((s === 'PER' || s === 'CHA') && (t === 'ORG' || t === 'FAC')) return 'member_of';
+  if (s === 'REF') return 'attests';
+  if ((s === 'CHA' || s === 'PER') && ['TEC', 'BIO', 'LTC'].includes(t)) return 'operates';
 
   // Default systemic relation
   return 'references';

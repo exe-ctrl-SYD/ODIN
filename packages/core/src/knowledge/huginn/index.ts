@@ -6,3 +6,4 @@ export * from './epistemology';
 export * from './huginnNavigator';
 export * from './tbdFrontierMapper';
 export * from './chokePoint';
+export * from './graphWalkEngine';

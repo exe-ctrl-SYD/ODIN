@@ -9,6 +9,7 @@ import {
   type ChangeLogEntry,
   type CoreBacklogRecord,
   type CoreCardRecord,
+  type CoreFieldMeta,
   type CoreEcsEntityCacheEntry,
   type CoreEcsStateCache,
   type CoreLinkRecord,
@@ -48,16 +49,28 @@ export interface JournalPortMinimal {
 }
 
 export function cloneCoreCard(card: CoreCardRecord): CoreCardRecord {
+  let clonedFieldMeta: Record<string, CoreFieldMeta> | undefined;
+  if (card.fieldMeta) {
+    clonedFieldMeta = {};
+    for (const [k, v] of Object.entries(card.fieldMeta)) {
+      if (!v || typeof v !== 'object') continue;
+      clonedFieldMeta[k] = {
+        ...v,
+        ...(v.linksTo ? { linksTo: [...v.linksTo] } : {}),
+      };
+    }
+  }
   return {
     ...card,
     tags: [...card.tags],
     fields: { ...card.fields },
-    fieldMeta: card.fieldMeta ? { ...card.fieldMeta } : undefined,
+    fieldMeta: clonedFieldMeta,
     ...(card.components !== undefined
       ? { components: JSON.parse(stableJsonStringify(card.components)) as Record<string, CoreStoredComponentRecord> }
       : {}),
     selfUnawareFields: card.selfUnawareFields ? [...card.selfUnawareFields] : undefined,
     utilities: card.utilities ? { ...card.utilities } : undefined,
+    ...(card.boundary !== undefined ? { boundary: { ...card.boundary } } : {}),
   };
 }
 
@@ -200,6 +213,9 @@ export function computeCardTransitionDiffs(
     if (before.type !== after.type || before.sig !== after.sig) {
       touchedKeys.push(`card:type:${nuid}`);
     }
+    if ((before.templateId ?? null) !== (after.templateId ?? null)) {
+      touchedKeys.push(`card:template:${nuid}`);
+    }
     if ((before.parentPlaceNuid ?? null) !== (after.parentPlaceNuid ?? null)) {
       touchedKeys.push(`card:parentPlace:${nuid}`);
     }
@@ -208,6 +224,9 @@ export function computeCardTransitionDiffs(
     }
     if (stableJsonStringify(before.components ?? null) !== stableJsonStringify(after.components ?? null)) {
       touchedKeys.push(`card:components:${nuid}`);
+    }
+    if (stableJsonStringify(before.boundary ?? null) !== stableJsonStringify(after.boundary ?? null)) {
+      touchedKeys.push(`card:boundary:${nuid}`);
     }
   }
 

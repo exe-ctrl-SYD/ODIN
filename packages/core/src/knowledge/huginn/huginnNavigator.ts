@@ -225,6 +225,13 @@ export class HuginnNavigator {
       if (toNode?.isTbd) tbdWaypoints.push(curr);
       if (fromNode?.isTbd && prevInfo.fromNuid === originNuid) tbdWaypoints.push(originNuid);
 
+      const edgeDir = prevInfo.edge.direction;
+      const causalArrow =
+        edgeDir === 'bidirectional'
+          ? `<<${prevInfo.edge.relationshipType}>>`
+          : edgeDir === 'reverse' || prevInfo.fromNuid === prevInfo.edge.target
+            ? `<<${prevInfo.edge.relationshipType}<<`
+            : `>>${prevInfo.edge.relationshipType}>>`;
       stepsReversed.push({
         stepIndex: 0,
         fromNuid: prevInfo.fromNuid,
@@ -233,7 +240,7 @@ export class HuginnNavigator {
         relationshipType: prevInfo.edge.relationshipType,
         segmentCost: edgeCost(prevInfo.fromNuid, curr, prevInfo.edge),
         accumulatedCost: gScore.get(curr) || 0,
-        narrativeCausality: `${fromNode?.title || prevInfo.fromNuid} >>${prevInfo.edge.relationshipType}>> ${toNode?.title || curr}`,
+        narrativeCausality: `${fromNode?.title || prevInfo.fromNuid} ${causalArrow} ${toNode?.title || curr}`,
       });
 
       pathNuids.unshift(prevInfo.fromNuid);
@@ -643,7 +650,9 @@ export function convertEntriesToHuginnGraph<TEntry extends Record<string, any> =
         source: sourceNuid,
         target: targetNuid,
         relationshipType: c.type || c.label || 'connected_to',
-        direction: c.isBidirectional ? 'bidirectional' : 'forward',
+        direction:
+          (c as { direction?: 'forward' | 'reverse' | 'bidirectional' }).direction ??
+          (c.isBidirectional ? 'bidirectional' : 'forward'),
         baseWeight: typeof (c as any).weight === 'number' ? (c as any).weight : 1.0,
         conductivity: 1.0,
         prerequisites: [],

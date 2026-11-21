@@ -74,8 +74,29 @@ export const ComponentInstanceSchema: CoreSchema<ComponentInstanceShape> =
 
 export type ComponentInstance = z.infer<typeof ComponentInstanceSchema>;
 
+export interface FieldMetaShape {
+  visibility?: 'public' | 'known-to-related' | 'hidden' | 'author-only';
+  self?: 'aware' | 'unaware';
+  shadow?: boolean;
+  componentId?: string;
+  templatePath?: string;
+  fieldType?: 'text' | 'list' | 'link' | 'number' | 'checklist';
+  linksTo?: string[];
+}
+
+export const FieldMetaSchema: CoreSchema<FieldMetaShape> = objectSchema<FieldMetaShape>({
+  visibility: z.enum(['public', 'known-to-related', 'hidden', 'author-only']).optional(),
+  self: z.enum(['aware', 'unaware']).optional(),
+  shadow: z.boolean().optional(),
+  componentId: z.string().optional(),
+  templatePath: z.string().optional(),
+  fieldType: z.enum(['text', 'list', 'link', 'number', 'checklist']).optional(),
+  linksTo: z.array(z.string()).optional(),
+});
+
 export interface CardShape {
   id: number;
+  templateId?: string | null;
   title: string;
   body: string;
   color: string;
@@ -95,6 +116,7 @@ export interface CardShape {
   isPlacedOnTabletop: boolean;
   rulesetId?: string | null;
   fields?: Record<string, ComponentFieldValue>;
+  fieldMeta?: Record<string, FieldMetaShape>;
   components?: Record<string, ComponentInstance>;
   version: number;
   computedState?: Record<string, unknown>;
@@ -107,6 +129,7 @@ export interface CardShape {
  */
 export const CardSchema: CoreSchema<CardShape> = objectSchema<CardShape>({
   id: z.number(),
+  templateId: z.string().nullish(),
   title: z.string(),
   body: z.string(),
   color: z.string(),
@@ -126,6 +149,7 @@ export const CardSchema: CoreSchema<CardShape> = objectSchema<CardShape>({
   isPlacedOnTabletop: z.boolean(),
   rulesetId: z.string().nullish(),
   fields: z.record(z.string(), ComponentFieldValueSchema).optional(),
+  fieldMeta: z.record(z.string(), FieldMetaSchema).optional(),
   components: z.record(z.string(), ComponentInstanceSchema).optional(),
   version: z.number(),
   computedState: z.record(z.string(), z.unknown()).optional(),

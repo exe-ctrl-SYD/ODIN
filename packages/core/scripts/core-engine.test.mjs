@@ -83,6 +83,9 @@ import {
   runNarrationLoop,
   createMcpToolDispatcher,
   planVaultImport,
+  YGGDRASIL_WIZARD_ID,
+  YGGDRASIL_WIZARD_NAME,
+  planYggdrasilImport,
   clampTrackerWrite,
   computeRoundOrder,
 } from '../dist/index.js';
@@ -2080,10 +2083,26 @@ test('Step 9: headless vault import.plan dry-run, atomic rollback, and Discovery
     ],
   });
 
+  assert.equal(plan.wizard, 'Yggdrasil');
   assert.equal(plan.valid, true);
   assert.equal(plan.cards.length, 2);
   assert.ok(plan.collisions.some((c) => c.reason === 'title_match' && c.existingNuid === 'EMB-CHA-LYRAVA-FE-SYD'));
   assert.ok(plan.tbdGaps.some((g) => g.nuid === 'EMB-CHA-KELASH-FE-SYD' && g.field === 'cha_goal'));
+  assert.equal(engine.queries.canonicalHash(), beforeHash);
+  assert.equal(engine.journal.list('default').length, journalBeforePlan);
+
+  const yggPlan = engine.queries.yggdrasil.plan({
+    worldId: 'default',
+    actor: 'creator:syd',
+    observer: 'creator:syd',
+    role: 'creator',
+    cards: [{ nuid: 'EMB-ITM-BELLFN-FE-SYD', title: 'Foundry Bell', sig: 'ITM' }],
+  });
+  assert.equal(YGGDRASIL_WIZARD_ID, 'yggdrasil');
+  assert.equal(YGGDRASIL_WIZARD_NAME, 'Yggdrasil');
+  assert.equal(yggPlan.wizard, 'Yggdrasil');
+  assert.equal(yggPlan.valid, true);
+  assert.equal(planYggdrasilImport, planVaultImport);
   assert.equal(engine.queries.canonicalHash(), beforeHash);
   assert.equal(engine.journal.list('default').length, journalBeforePlan);
 
@@ -2122,6 +2141,7 @@ test('Step 9: headless vault import.plan dry-run, atomic rollback, and Discovery
       },
     ],
   });
+  assert.equal(committed.wizard, 'Yggdrasil');
   assert.equal(committed.applied, true);
   assert.deepEqual(committed.importedNuids, ['EMB-CHA-KELASH-FE-SYD', 'EMB-LOC-ASHFRD-FE-SYD']);
   assert.ok(engine.queries.card.get({ nuid: 'EMB-LOC-ASHFRD-FE-SYD', observer: 'creator:syd', role: 'creator' }));
@@ -2132,6 +2152,26 @@ test('Step 9: headless vault import.plan dry-run, atomic rollback, and Discovery
   });
   assert.equal(undone.ok, true);
   assert.equal(engine.queries.card.get({ nuid: 'EMB-LOC-ASHFRD-FE-SYD', observer: 'creator:syd', role: 'creator' }), null);
+  assert.equal(engine.queries.canonicalHash(), beforeHash);
+
+  // 4. Yggdrasil alias commits cleanly and reports wizard: 'Yggdrasil'
+  const yggCommitted = engine.commands.yggdrasil.commit({
+    worldId: 'default',
+    actor: 'scribe:importer',
+    mode: 'discovery',
+    batchId: 'batch-yggdrasil-1',
+    cards: [{ nuid: 'EMB-ITM-BELLFN-FE-SYD', title: 'Foundry Bell', sig: 'ITM' }],
+  });
+  assert.equal(yggCommitted.wizard, 'Yggdrasil');
+  assert.equal(yggCommitted.applied, true);
+  assert.deepEqual(yggCommitted.importedNuids, ['EMB-ITM-BELLFN-FE-SYD']);
+  assert.ok(engine.queries.card.get({ nuid: 'EMB-ITM-BELLFN-FE-SYD', observer: 'creator:syd', role: 'creator' }));
+
+  const yggUndone = engine.commands.change.undo({
+    actor: 'creator:syd',
+    targetId: 'batch-yggdrasil-1',
+  });
+  assert.equal(yggUndone.ok, true);
   assert.equal(engine.queries.canonicalHash(), beforeHash);
 });
 

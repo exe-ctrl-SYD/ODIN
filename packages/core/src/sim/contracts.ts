@@ -44,12 +44,22 @@ export type FactEffect =
   | { fact: string; operation: 'remove' }
   | { fact: string; operation: 'increment'; value: number };
 
+export interface FuzzyUtilityCurve {
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+  readonly leftShoulder?: boolean;
+  readonly rightShoulder?: boolean;
+}
+
 export interface UtilityConsideration {
   id: string;
   predicate: FactPredicate;
   weight: number;
   scoreWhenTrue: number;
   scoreWhenFalse: number;
+  fuzzyCurve?: FuzzyUtilityCurve;
 }
 
 export interface UtilityDrive {

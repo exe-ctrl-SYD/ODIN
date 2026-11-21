@@ -2,6 +2,7 @@
 // @intent: Implement pure LoreScript v4.1 Addendum A4-A14 structural diagnostics, AST nodes, tracker clamp, round ordering, latency cancellation, UID/unfilled checks, and integrity helpers.
 
 import { CATALOG_V2, getPresetBundle, resolveEntityField } from '../../cards/componentRegistry';
+import { getDefaultTemplateForSig, listTemplateFields } from '../../cards/templateRegistry';
 import { NexusRegistry, parseUID } from '../../cards/nuid';
 import { evaluateRuleset, detectLoreScriptVersion, type LoreScriptVersionMode } from '../loreScriptRuleset';
 import { parseLoreScript } from '../parseLoreScript';
@@ -51,7 +52,13 @@ export type LoreAstNode =
     }
   | { kind: 'rule'; scope: 'level' | 'edge'; guard: string; target?: string; consequences: string[]; line: number }
   | { kind: 'entity'; sig: string; name: string; uid: string; provisional: boolean; line: number }
-  | { kind: 'tbd'; target?: string; question?: string; line: number };
+  | { kind: 'tbd'; target?: string; question?: string; line: number }
+  | {
+      kind: 'cognition_block';
+      blockKind: 'TASK' | 'METHOD' | 'STORYLET' | 'FUZZY' | 'BAYES' | 'CONSTRAINT' | 'RSP';
+      name: string;
+      line: number;
+    };
 
 export interface DeclaredEntityInfo {
   name: string;
@@ -216,6 +223,10 @@ function getSigCatalogFields(sig: string): string[] {
   const typeEntry = CATALOG_V2.types.find((t) => t.sig.toUpperCase() === normalized);
   if (typeEntry) {
     return typeEntry.sections.flatMap((s) => s.fields.map((f) => f.key));
+  }
+  const tpl = getDefaultTemplateForSig(normalized);
+  if (tpl) {
+    return listTemplateFields(tpl.id).map((f) => f.path);
   }
   const preset = getPresetBundle(normalized);
   return preset ? preset.section_layout.flatMap((s) => s.fields) : [];
@@ -493,8 +504,8 @@ export function analyzeLoreScriptDocument(
       }
     }
 
-    // Block directives: @FSM, @ACT, @ROUND, @TRAIT, @SCOPE, @TRACE, @TAGSET, @STYLE
-    const blockStartMatch = /^@(FSM|ACT|ROUND|TRAIT|SCOPE|TRACE|TAGSET|STYLE)(?::([^\s[{]+))?(.*)$/.exec(trimmed);
+    // Block directives: @FSM, @ACT, @ROUND, @TRAIT, @SCOPE, @TRACE, @TAGSET, @STYLE, @TASK, @METHOD, @STORYLET, @FUZZY, @BAYES, @CONSTRAINT, @RSP
+    const blockStartMatch = /^@(FSM|ACT|ROUND|TRAIT|SCOPE|TRACE|TAGSET|STYLE|TASK|METHOD|STORYLET|FUZZY|BAYES|CONSTRAINT|RSP)(?::([^\s[{]+))?(.*)$/.exec(trimmed);
     if (blockStartMatch && rawLine.includes('{')) {
       const kind = blockStartMatch[1];
       const blockName = blockStartMatch[2] ?? kind.toLowerCase();
@@ -626,6 +637,25 @@ export function analyzeLoreScriptDocument(
             initial: initMatch?.[1],
             quarantined: false,
             transitions,
+            line: lineNum,
+          });
+        }
+      } else if (
+        kind === 'TASK' ||
+        kind === 'METHOD' ||
+        kind === 'STORYLET' ||
+        kind === 'FUZZY' ||
+        kind === 'BAYES' ||
+        kind === 'CONSTRAINT' ||
+        kind === 'RSP'
+      ) {
+        if (blockHadError) {
+          quarantinedBlocks.push({ kind, name: blockName, line: lineNum });
+        } else {
+          ast.push({
+            kind: 'cognition_block',
+            blockKind: kind,
+            name: blockName,
             line: lineNum,
           });
         }

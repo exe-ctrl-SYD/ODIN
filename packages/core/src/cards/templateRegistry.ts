@@ -1,0 +1,636 @@
+// @target: /packages/core/src/cards/templateRegistry.ts [new file] | @lang: typescript | @theory: Type Theory
+// @intent: Provide a zero-mutation, pure canonical registry over the 105 Lore Templates, 2,970 dotted field paths, guiding questions, examples, links_to graphs, and Shadow annotations.
+
+import rawTemplates from './lore-templates/templates.json';
+import rawReference from './lore-templates/reference.json';
+import type { CoreFieldMeta } from '../persistence/store';
+
+export type LoreTemplateFieldType = 'text' | 'list' | 'link' | 'number' | 'checklist';
+export type LoreTemplateContentFlag = 'shadow';
+export type LoreTemplateKind = 'template' | 'guide' | 'index' | 'checklist' | 'component';
+export type LoreTemplateSigStatus = 'source' | 'catalog' | 'proposed' | 'component';
+
+export interface LoreTemplateFieldDef {
+  id: string;
+  label: string;
+  description: string;
+  type: LoreTemplateFieldType;
+  path: string;
+  questions?: string[];
+  examples?: string[];
+  links_to?: string[];
+  content_flag?: LoreTemplateContentFlag;
+}
+
+export interface LoreTemplateSubsectionDef {
+  id: string;
+  title: string;
+  description?: string;
+  questions?: string[];
+  fields: LoreTemplateFieldDef[];
+  content_flag?: LoreTemplateContentFlag;
+}
+
+export interface LoreTemplateSectionDef {
+  id: string;
+  title: string;
+  display_name?: string;
+  description?: string;
+  questions?: string[];
+  fields: LoreTemplateFieldDef[];
+  subsections?: LoreTemplateSubsectionDef[];
+  content_flag?: LoreTemplateContentFlag;
+}
+
+export interface LoreTemplateTableDef {
+  columns: string[];
+  rows: string[][];
+  section?: string;
+}
+
+export interface LoreTemplateDef {
+  id: string;
+  title: string;
+  display_name?: string;
+  category: string;
+  sig: string | null;
+  version: string | null;
+  supersedes?: string;
+  origin: 'source' | 'new';
+  kind?: LoreTemplateKind;
+  domains: string[];
+  purpose: string;
+  sections: LoreTemplateSectionDef[];
+  media?: string[];
+  tables?: LoreTemplateTableDef[];
+  example_entry?: string[];
+  source_lines?: [number, number];
+  component_of?: string;
+  sig_status: LoreTemplateSigStatus;
+  sig_confidence?: 'high' | 'medium' | 'low';
+  sig_note?: string;
+  content_flag?: LoreTemplateContentFlag;
+}
+
+export interface LoreTemplateReference {
+  uid_format: {
+    pattern: string;
+    parts: Record<string, string>;
+  };
+  sig_table: Array<{
+    sig: string;
+    template_id: string;
+    template: string;
+    category: string;
+    status: string;
+    confidence?: string;
+    note?: string;
+  }>;
+  catalog_codes_unassigned: Array<{
+    sig: string;
+    catalog_label: string;
+    note: string;
+  }>;
+  components: Array<{
+    template_id: string;
+    component_of: string;
+  }>;
+  marks: {
+    description: string;
+    standard: Array<{ order: number; code: string; name: string }>;
+  };
+  entry_flags: string[];
+}
+
+export interface LoreIndexedField {
+  path: string;
+  templateId: string;
+  sig: string | null;
+  sectionId: string;
+  sectionTitle: string;
+  subsectionId: string | null;
+  subsectionTitle: string | null;
+  field: LoreTemplateFieldDef;
+  shadow: boolean;
+  slugKey: string;
+  sectionSlugKey: string;
+}
+
+export interface LoreTemplateListFilter {
+  category?: string;
+  sig?: string;
+  domain?: string;
+  kind?: LoreTemplateKind;
+  includeComponents?: boolean;
+  includeShadow?: boolean;
+  query?: string;
+}
+
+export interface TemplateFieldValidationIssue {
+  field: string;
+  path?: string;
+  expectedType?: LoreTemplateFieldType;
+  code: 'LS1602' | 'LS3136' | 'TEMPLATE_TYPE_MISMATCH';
+  severity: 'info' | 'warning' | 'error';
+  message: string;
+}
+
+export interface TemplateFieldValidationReport {
+  templateId: string | null;
+  sig: string;
+  valid: boolean;
+  resolvedPaths: Record<string, string>;
+  expectedLinkTargets: string[];
+  issues: TemplateFieldValidationIssue[];
+  tbdQuestions: Array<{ field: string; path?: string; question?: string }>;
+}
+
+export const LORE_TEMPLATES: readonly LoreTemplateDef[] = rawTemplates as unknown as LoreTemplateDef[];
+export const LORE_TEMPLATE_REFERENCE: LoreTemplateReference =
+  rawReference as unknown as LoreTemplateReference;
+
+export const LORE_ENTRY_FLAGS: readonly string[] = LORE_TEMPLATE_REFERENCE.entry_flags ?? [];
+
+export const LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID: Readonly<Record<string, string>> = {
+  PHY: 'physiological-profile',
+  PSY: 'psychological-profile',
+  BEH: 'behavioral-profile',
+  SEX: 'sexuality-profile',
+};
+
+const TEMPLATE_ID_TO_LEGACY_SIG: Readonly<Record<string, string>> = {
+  'physiological-profile': 'PHY',
+  'psychological-profile': 'PSY',
+  'behavioral-profile': 'BEH',
+  'sexuality-profile': 'SEX',
+};
+
+export const TEMPLATE_ID_TO_COMPONENT_ID: Readonly<Record<string, string>> = {
+  'physiological-profile': 'core.Physiology',
+  'psychological-profile': 'core.Psyche',
+  'behavioral-profile': 'core.Behavior',
+  'sexuality-profile': 'core.Intimacy',
+};
+
+const CATEGORY_LIST: string[] = [];
+const CATEGORY_SEEN = new Set<string>();
+const TEMPLATE_BY_ID = new Map<string, LoreTemplateDef>();
+const TEMPLATES_BY_SIG = new Map<string, LoreTemplateDef[]>();
+const COMPONENT_TEMPLATES_BY_PARENT = new Map<string, LoreTemplateDef[]>();
+const FIELD_BY_PATH = new Map<string, LoreIndexedField>();
+const FIELDS_BY_TEMPLATE = new Map<string, LoreIndexedField[]>();
+const FIELD_LOOKUP_BY_TEMPLATE = new Map<string, Map<string, LoreIndexedField>>();
+const FIELD_LOOKUP_BY_SIG = new Map<string, Map<string, LoreIndexedField>>();
+const SHADOW_TEMPLATE_IDS = new Set<string>();
+const SHADOW_FIELD_KEYS = new Set<string>();
+
+function toSnakeSlug(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function registerAlias(map: Map<string, LoreIndexedField>, alias: string, indexed: LoreIndexedField): void {
+  const clean = alias.trim().toLowerCase();
+  if (!clean) return;
+  if (!map.has(clean)) {
+    map.set(clean, indexed);
+  }
+}
+
+for (const tpl of LORE_TEMPLATES) {
+  TEMPLATE_BY_ID.set(tpl.id, tpl);
+  if (!CATEGORY_SEEN.has(tpl.category)) {
+    CATEGORY_SEEN.add(tpl.category);
+    CATEGORY_LIST.push(tpl.category);
+  }
+  if (tpl.content_flag === 'shadow') {
+    SHADOW_TEMPLATE_IDS.add(tpl.id);
+  }
+  if (tpl.sig) {
+    const upperSig = tpl.sig.toUpperCase();
+    const list = TEMPLATES_BY_SIG.get(upperSig) ?? [];
+    list.push(tpl);
+    TEMPLATES_BY_SIG.set(upperSig, list);
+  }
+  if (tpl.kind === 'component' && tpl.component_of) {
+    const compList = COMPONENT_TEMPLATES_BY_PARENT.get(tpl.component_of) ?? [];
+    compList.push(tpl);
+    COMPONENT_TEMPLATES_BY_PARENT.set(tpl.component_of, compList);
+  }
+
+  const effectiveSig =
+    (tpl.sig ?? TEMPLATE_ID_TO_LEGACY_SIG[tpl.id] ?? 'CORE').toLowerCase();
+  const tplFields: LoreIndexedField[] = [];
+  const tplLookup = new Map<string, LoreIndexedField>();
+  const sigKey = tpl.sig
+    ? tpl.sig.toUpperCase()
+    : TEMPLATE_ID_TO_LEGACY_SIG[tpl.id];
+  const sigLookup = sigKey
+    ? (FIELD_LOOKUP_BY_SIG.get(sigKey) ?? new Map<string, LoreIndexedField>())
+    : null;
+  if (sigKey && sigLookup && !FIELD_LOOKUP_BY_SIG.has(sigKey)) {
+    FIELD_LOOKUP_BY_SIG.set(sigKey, sigLookup);
+  }
+
+  const pushField = (
+    section: LoreTemplateSectionDef,
+    subsection: LoreTemplateSubsectionDef | null,
+    field: LoreTemplateFieldDef,
+    shadow: boolean,
+  ): void => {
+    const slugKey = `${effectiveSig}_${field.id}`;
+    const sectionSlugKey = `${effectiveSig}_${section.id}_${field.id}`;
+    const indexed: LoreIndexedField = {
+      path: field.path,
+      templateId: tpl.id,
+      sig: tpl.sig,
+      sectionId: section.id,
+      sectionTitle: section.title,
+      subsectionId: subsection?.id ?? null,
+      subsectionTitle: subsection?.title ?? null,
+      field,
+      shadow,
+      slugKey,
+      sectionSlugKey,
+    };
+    FIELD_BY_PATH.set(field.path.toLowerCase(), indexed);
+    tplFields.push(indexed);
+
+    const aliases = [
+      field.path.toLowerCase(),
+      field.id.toLowerCase(),
+      slugKey.toLowerCase(),
+      sectionSlugKey.toLowerCase(),
+      `${section.id}_${field.id}`.toLowerCase(),
+      toSnakeSlug(field.label),
+      `${effectiveSig}_${toSnakeSlug(field.label)}`,
+    ];
+    for (const a of aliases) {
+      registerAlias(tplLookup, a, indexed);
+      if (sigLookup) registerAlias(sigLookup, a, indexed);
+    }
+
+    if (shadow) {
+      SHADOW_FIELD_KEYS.add(field.path.toLowerCase());
+      SHADOW_FIELD_KEYS.add(slugKey.toLowerCase());
+      SHADOW_FIELD_KEYS.add(sectionSlugKey.toLowerCase());
+      if (tpl.id === 'sexuality-profile' || tpl.content_flag === 'shadow') {
+        SHADOW_FIELD_KEYS.add(field.id.toLowerCase());
+      }
+    }
+  };
+
+  for (const section of tpl.sections) {
+    const secShadow = Boolean(tpl.content_flag === 'shadow' || section.content_flag === 'shadow');
+    for (const field of section.fields) {
+      pushField(section, null, field, secShadow || field.content_flag === 'shadow');
+    }
+    for (const sub of section.subsections ?? []) {
+      const subShadow = secShadow || sub.content_flag === 'shadow';
+      for (const field of sub.fields) {
+        pushField(section, sub, field, subShadow || field.content_flag === 'shadow');
+      }
+    }
+  }
+
+  FIELDS_BY_TEMPLATE.set(tpl.id, tplFields);
+  FIELD_LOOKUP_BY_TEMPLATE.set(tpl.id, tplLookup);
+}
+
+for (const [legacySig, templateId] of Object.entries(LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID)) {
+  const tpl = TEMPLATE_BY_ID.get(templateId);
+  if (tpl && !TEMPLATES_BY_SIG.has(legacySig)) {
+    TEMPLATES_BY_SIG.set(legacySig, [tpl]);
+  }
+}
+
+export const LORE_TEMPLATE_CATEGORIES: readonly string[] = CATEGORY_LIST;
+
+export function getTemplateById(id: string): LoreTemplateDef | undefined {
+  const norm = String(id ?? '').trim().toLowerCase();
+  if (!norm) return undefined;
+  return TEMPLATE_BY_ID.get(norm);
+}
+
+export function getTemplatesForSig(sig: string): LoreTemplateDef[] {
+  const upper = String(sig ?? '').trim().toUpperCase();
+  if (!upper) return [];
+  return [...(TEMPLATES_BY_SIG.get(upper) ?? [])];
+}
+
+export function getDefaultTemplateForSig(sig: string): LoreTemplateDef | undefined {
+  const list = getTemplatesForSig(sig);
+  if (list.length === 0) return undefined;
+  return list.find((t) => !t.supersedes) ?? list[0];
+}
+
+export function getLatestTemplateForSig(sig: string): LoreTemplateDef | undefined {
+  const list = getTemplatesForSig(sig);
+  if (list.length === 0) return undefined;
+  const superseding = list.find((t) => Boolean(t.supersedes));
+  return superseding ?? getDefaultTemplateForSig(sig);
+}
+
+export function listTemplates(filter: LoreTemplateListFilter = {}): LoreTemplateDef[] {
+  const includeComponents = filter.includeComponents ?? true;
+  const includeShadow = filter.includeShadow ?? false;
+  const catNorm = filter.category?.trim().toLowerCase();
+  const sigNorm = filter.sig?.trim().toUpperCase();
+  const domainNorm = filter.domain?.trim().toLowerCase();
+  const qNorm = filter.query?.trim().toLowerCase();
+
+  return LORE_TEMPLATES.filter((tpl) => {
+    if (!includeShadow && tpl.content_flag === 'shadow') return false;
+    if (!includeComponents && tpl.kind === 'component') return false;
+    if (filter.kind && (tpl.kind ?? 'template') !== filter.kind) return false;
+    if (catNorm && tpl.category.toLowerCase() !== catNorm) return false;
+    if (sigNorm) {
+      const legacyId = LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID[sigNorm];
+      const matchesSig = tpl.sig?.toUpperCase() === sigNorm || (legacyId !== undefined && tpl.id === legacyId);
+      if (!matchesSig) return false;
+    }
+    if (domainNorm && !tpl.domains.some((d) => d.toLowerCase() === domainNorm)) return false;
+    if (qNorm) {
+      const hay = `${tpl.id} ${tpl.title} ${tpl.sig ?? ''} ${tpl.category} ${tpl.purpose}`.toLowerCase();
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+}
+
+export function getComponentTemplatesFor(
+  parentTemplateId: string,
+  options: { includeShadow?: boolean } = {},
+): LoreTemplateDef[] {
+  const list = COMPONENT_TEMPLATES_BY_PARENT.get(String(parentTemplateId ?? '').trim().toLowerCase()) ?? [];
+  if (options.includeShadow) return [...list];
+  return list.filter((t) => t.content_flag !== 'shadow');
+}
+
+export function getTemplateFieldByPath(fieldPath: string): LoreIndexedField | undefined {
+  const norm = String(fieldPath ?? '').trim().toLowerCase();
+  if (!norm) return undefined;
+  return FIELD_BY_PATH.get(norm);
+}
+
+export function getTotalTemplateFieldCount(): number {
+  return FIELD_BY_PATH.size;
+}
+
+export function listTemplateFields(
+  templateId: string,
+  options: { includeShadow?: boolean } = {},
+): LoreIndexedField[] {
+  const all = FIELDS_BY_TEMPLATE.get(String(templateId ?? '').trim().toLowerCase()) ?? [];
+  if (options.includeShadow) return [...all];
+  return all.filter((f) => !f.shadow);
+}
+
+export function resolveTemplateField(
+  sigOrTemplateId: string,
+  fieldKeyOrPath: string,
+): LoreIndexedField | undefined {
+  const rawQuery = String(fieldKeyOrPath ?? '').trim().toLowerCase();
+  if (!rawQuery) return undefined;
+
+  const byPath = FIELD_BY_PATH.get(rawQuery);
+  if (byPath) return byPath;
+
+  const owner = String(sigOrTemplateId ?? '').trim();
+  const tpl = getTemplateById(owner) ?? getDefaultTemplateForSig(owner);
+  const candidatesToTry = [rawQuery, rawQuery.replace(/^[a-z]{3}_/, '')];
+
+  if (tpl) {
+    const tplMap = FIELD_LOOKUP_BY_TEMPLATE.get(tpl.id);
+    if (tplMap) {
+      for (const cand of candidatesToTry) {
+        const hit = tplMap.get(cand);
+        if (hit) return hit;
+      }
+    }
+    if (tpl.sig) {
+      const sigMap = FIELD_LOOKUP_BY_SIG.get(tpl.sig.toUpperCase());
+      if (sigMap) {
+        for (const cand of candidatesToTry) {
+          const hit = sigMap.get(cand);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+
+  const upperSig = owner.toUpperCase();
+  const sigMap = FIELD_LOOKUP_BY_SIG.get(upperSig);
+  if (sigMap) {
+    for (const cand of candidatesToTry) {
+      const hit = sigMap.get(cand);
+      if (hit) return hit;
+    }
+  }
+
+  return undefined;
+}
+
+export function isShadowTemplate(templateIdOrSig: string): boolean {
+  const raw = String(templateIdOrSig ?? '').trim();
+  if (!raw) return false;
+  if (raw.toUpperCase() === 'SEX') return true;
+  return SHADOW_TEMPLATE_IDS.has(raw.toLowerCase());
+}
+
+export function isShadowTemplateFieldKey(pathOrKey: string): boolean {
+  const norm = String(pathOrKey ?? '').trim().toLowerCase();
+  if (!norm) return false;
+  return SHADOW_FIELD_KEYS.has(norm);
+}
+
+export function getTemplateFieldLinksTo(sigOrTemplateId: string, fieldKeyOrPath: string): string[] {
+  const hit = resolveTemplateField(sigOrTemplateId, fieldKeyOrPath);
+  return hit?.field.links_to ? [...hit.field.links_to] : [];
+}
+
+export function getTemplateFieldQuestions(sigOrTemplateId: string, fieldKeyOrPath: string): string[] {
+  const hit = resolveTemplateField(sigOrTemplateId, fieldKeyOrPath);
+  return hit?.field.questions ? [...hit.field.questions] : [];
+}
+
+function cloneMetaEntry(meta: CoreFieldMeta): CoreFieldMeta {
+  return {
+    ...meta,
+    ...(meta.linksTo ? { linksTo: [...meta.linksTo] } : {}),
+  };
+}
+
+export function buildTemplateFieldMetaPatch(
+  sigOrTemplateId: string,
+  fields: Record<string, unknown>,
+  existingMeta?: Record<string, CoreFieldMeta>,
+): Record<string, CoreFieldMeta> | undefined {
+  const out: Record<string, CoreFieldMeta> = {};
+  let hasAny = false;
+
+  if (existingMeta) {
+    for (const [k, v] of Object.entries(existingMeta)) {
+      if (v && typeof v === 'object') {
+        out[k] = cloneMetaEntry(v);
+        hasAny = true;
+      }
+    }
+  }
+
+  for (const key of Object.keys(fields)) {
+    const resolved = resolveTemplateField(sigOrTemplateId, key);
+    if (!resolved) continue;
+    const prev = Object.prototype.hasOwnProperty.call(out, key) ? out[key] : undefined;
+    const linksTo = prev?.linksTo ?? resolved.field.links_to;
+    const nextEntry: CoreFieldMeta = {
+      ...(prev ?? {}),
+      templatePath: prev?.templatePath ?? resolved.path,
+      fieldType: prev?.fieldType ?? resolved.field.type,
+      ...(linksTo && linksTo.length > 0 ? { linksTo: [...linksTo] } : {}),
+      ...(resolved.shadow
+        ? {
+            shadow: prev?.shadow ?? true,
+            visibility: prev?.visibility ?? 'hidden',
+          }
+        : {}),
+    };
+    out[key] = nextEntry;
+    hasAny = true;
+  }
+
+  return hasAny ? out : undefined;
+}
+
+function extractTbdInfo(value: unknown): { isTbd: boolean; question?: string } {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const rec = value as { kind?: unknown; question?: unknown };
+    if (rec.kind === 'tbd') {
+      return {
+        isTbd: true,
+        ...(typeof rec.question === 'string' && rec.question.trim() ? { question: rec.question.trim() } : {}),
+      };
+    }
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const match = /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]\.?$/i.exec(trimmed);
+    if (match) {
+      return {
+        isTbd: true,
+        ...(match[1]?.trim() ? { question: match[1].trim() } : {}),
+      };
+    }
+    if (/^TBD$/i.test(trimmed)) {
+      return { isTbd: true };
+    }
+  }
+  return { isTbd: false };
+}
+
+function matchesFieldType(expectedType: LoreTemplateFieldType, value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string' && value.trim() === '') return true;
+  switch (expectedType) {
+    case 'number':
+      if (typeof value === 'number') return Number.isFinite(value);
+      if (typeof value === 'string') return /^-?\d+(?:[_,]?\d+)*(?:\.\d+)?$/.test(value.trim());
+      return false;
+    case 'list':
+      return Array.isArray(value) || typeof value === 'string';
+    case 'link':
+      return Array.isArray(value) || typeof value === 'string';
+    case 'checklist':
+      return typeof value === 'boolean' || Array.isArray(value) || typeof value === 'string';
+    case 'text':
+      return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+  }
+}
+
+export function validateCardFieldsAgainstTemplate(
+  card: { sig?: string; type?: string; templateId?: string | null; fields?: Record<string, unknown> },
+  options: { shadowEnabled?: boolean } = {},
+): TemplateFieldValidationReport {
+  const sig = String(card.sig || card.type || 'CHA').trim().toUpperCase();
+  const explicitId = typeof card.templateId === 'string' && card.templateId.trim() ? card.templateId.trim() : undefined;
+  const tpl = (explicitId ? getTemplateById(explicitId) : undefined) ?? getDefaultTemplateForSig(sig);
+  const templateId = tpl?.id ?? explicitId ?? null;
+  const shadowAllowed = options.shadowEnabled ?? true;
+
+  const resolvedPaths: Record<string, string> = {};
+  const expectedLinkSet = new Set<string>();
+  const issues: TemplateFieldValidationIssue[] = [];
+  const tbdQuestions: Array<{ field: string; path?: string; question?: string }> = [];
+
+  if (!shadowAllowed && isShadowTemplate(templateId ?? sig)) {
+    issues.push({
+      field: '*',
+      code: 'LS3136',
+      severity: 'error',
+      message: `LS3136: World has not opted in to Shadow template "${templateId ?? sig}"`,
+    });
+  }
+
+  for (const [key, value] of Object.entries(card.fields ?? {})) {
+    const resolved = resolveTemplateField(templateId ?? sig, key);
+    if (resolved) {
+      resolvedPaths[key] = resolved.path;
+      for (const target of resolved.field.links_to ?? []) {
+        expectedLinkSet.add(target);
+      }
+    }
+
+    const isShadow = resolved ? resolved.shadow : isShadowTemplateFieldKey(key);
+    if (!shadowAllowed && isShadow) {
+      issues.push({
+        field: key,
+        ...(resolved ? { path: resolved.path } : {}),
+        code: 'LS3136',
+        severity: 'error',
+        message: `LS3136: Shadow field "${key}" blocked while world shadowEnabled is false`,
+      });
+    }
+
+    const tbd = extractTbdInfo(value);
+    if (tbd.isTbd) {
+      const q = tbd.question ?? resolved?.field.questions?.[0];
+      tbdQuestions.push({
+        field: key,
+        ...(resolved ? { path: resolved.path } : {}),
+        ...(q ? { question: q } : {}),
+      });
+      issues.push({
+        field: key,
+        ...(resolved ? { path: resolved.path, expectedType: resolved.field.type } : {}),
+        code: 'LS1602',
+        severity: 'info',
+        message: `LS1602: Field "${key}" holds unresolved [TBD]${q ? ` (${q})` : ''}`,
+      });
+      continue;
+    }
+
+    if (resolved && !matchesFieldType(resolved.field.type, value)) {
+      issues.push({
+        field: key,
+        path: resolved.path,
+        expectedType: resolved.field.type,
+        code: 'TEMPLATE_TYPE_MISMATCH',
+        severity: 'warning',
+        message: `Field "${key}" (${resolved.path}) expects type "${resolved.field.type}"`,
+      });
+    }
+  }
+
+  return {
+    templateId,
+    sig,
+    valid: !issues.some((i) => i.severity === 'error' || i.severity === 'warning'),
+    resolvedPaths,
+    expectedLinkTargets: Array.from(expectedLinkSet).sort(),
+    issues,
+    tbdQuestions,
+  };
+}

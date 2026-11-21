@@ -1,7 +1,7 @@
 // @target: /packages/linguistics/src/traceryEngine.ts [new file] | @lang: typescript | @theory: Formal Grammars & Computability Theory
 // @intent: Provide a deterministic SplitMix64 counter-addressed Tracery grammar synthesizer bound strictly to Huginn-filtered @LORE_CONTEXT facts and Norn GOAP plans.
 
-import { openStream, parseLoreContext } from '@workspace/core';
+import { getDefaultYggdrasilLexicon, openStream, parseLoreContext } from '@workspace/core';
 
 export type TraceryGrammar = Record<string, string | readonly string[]>;
 
@@ -91,7 +91,15 @@ export function expandTraceryGrammar(
       return stack[stack.length - 1];
     }
     const raw = grammar[key];
-    if (raw === undefined) return `((${key}))`;
+    if (raw === undefined) {
+      if (key.toLowerCase().startsWith('lex:')) {
+        const pool = getDefaultYggdrasilLexicon().queryLexicalPool(key.slice(4));
+        if (pool.length > 0) {
+          return pickOption(key, pool);
+        }
+      }
+      return `((${key}))`;
+    }
     const list = Array.isArray(raw) ? (raw as readonly string[]) : [String(raw)];
     return pickOption(key, list);
   };

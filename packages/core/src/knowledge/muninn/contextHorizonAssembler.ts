@@ -1,9 +1,20 @@
 // @target: /packages/core/src/knowledge/muninn/contextHorizonAssembler.ts [new file] | @lang: typescript | @theory: Information Theory
 // @intent: Compress ECS state relative to a focal entity within a hop horizon while preserving vertical containment, RSP kinetics, and epistemic boundaries.
 
+import type { FractalTopologyIndex, NodeBoundaryTable } from '../../cognition/cognitiveNode';
+import type { CoreWorldState } from '../../persistence/store';
 import { WorldRegistry } from '../../time/worldRegistry';
 import { evaluateMediumKinetics } from '../../sim/rsp/rspKineticsEngine';
 import type { RSPMediumState, RSPTrace } from '../../sim/rsp/types';
+import type { CognitiveNodeView } from '../../ucs/cognitiveNodeSchema';
+import { serializeLoreContext } from '../context/serializer';
+import type {
+  LoreCanonicalFacts,
+  LoreContextDocument,
+  LoreContextEdge,
+  LoreContextNode,
+} from '../context/types';
+import { projectCognitiveNodeForObserver, type ReadObserverContext } from '../huginn/chokePoint';
 
 export interface EpistemicKnowledgeSnapshot {
   clearanceLevel: string;
@@ -142,4 +153,239 @@ export function assembleContextHorizon(
   }
 
   return snapshot;
+}
+
+export interface FractalHorizonOptions {
+  maxZoom?: 0 | 1 | 2;
+  maxNeighbors?: number;
+  includeVttEmbodiment?: boolean;
+  cycleId?: string;
+  cycleIndex?: number;
+  seed?: number;
+  topology?: FractalTopologyIndex;
+  boundaries?: NodeBoundaryTable;
+}
+
+export interface FractalHorizonResult {
+  allowed: boolean;
+  focalNode: CognitiveNodeView | null;
+  zoomMap: Record<string, 0 | 1 | 2>;
+  document: LoreContextDocument;
+  text: string;
+}
+
+function clampUnitScore(milli: number): number {
+  if (!Number.isFinite(milli)) return 0;
+  return Number(Math.max(0, Math.min(1, milli / 1000)).toFixed(3));
+}
+
+function resolveWorldCardNuid(world: CoreWorldState, ref: string): string | null {
+  const clean = ref.trim();
+  if (!clean) return null;
+  if (world.cards.has(clean) && !world.cards.get(clean)!.deleted) return clean;
+  const low = clean.toLowerCase();
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    if (
+      card.nuid.toLowerCase() === low ||
+      String(card.id).toLowerCase() === low ||
+      card.title.trim().toLowerCase() === low
+    ) {
+      return card.nuid;
+    }
+  }
+  return null;
+}
+
+function cognitiveNodeToLoreContextNode(node: CognitiveNodeView, zoom: 0 | 1 | 2): LoreContextNode {
+  const canonicalFacts: LoreCanonicalFacts = {};
+  for (const [k, v] of Object.entries(node.state.facts)) {
+    if (
+      typeof v === 'string' ||
+      typeof v === 'boolean' ||
+      v === null ||
+      (typeof v === 'number' && Number.isFinite(v))
+    ) {
+      canonicalFacts[k] = v;
+    }
+  }
+
+  const axisSet = new Set<string>([
+    ...Object.keys(node.topology.parentsByAxis),
+    ...Object.keys(node.topology.childrenByAxis),
+    ...node.topology.lateralEdges.map((e) => e.axis),
+  ]);
+
+  return {
+    id: node.identity.nuid,
+    type: node.identity.sig,
+    label: node.identity.title,
+    canonicalFacts,
+    tags: [...node.identity.tags],
+    utilities: {
+      risk: clampUnitScore(node.kinetics.influence.causalRiskMilli),
+      salience: clampUnitScore(node.kinetics.influence.salienceMilli),
+      tbd_uncertainty: clampUnitScore(node.kinetics.influence.tbdUncertaintyMilli),
+    },
+    zoom,
+    boundary: {
+      state: node.boundary.state,
+      epistemicPermMilli: node.boundary.epistemicPermMilli,
+      causalPermMilli: node.boundary.causalPermMilli,
+      ...(node.boundary.summaryDigest ? { summaryDigest: node.boundary.summaryDigest } : {}),
+    },
+    ...(axisSet.size > 0 ? { axes: Array.from(axisSet).sort() } : {}),
+    ...(node.state.gauges.length > 0
+      ? {
+          gauges: node.state.gauges.map((g) => ({
+            label: g.label,
+            current: g.current,
+            ceiling: g.ceiling,
+          })),
+        }
+      : {}),
+    kinetics: {
+      tbdUncertaintyMilli: node.kinetics.influence.tbdUncertaintyMilli,
+      causalRiskMilli: node.kinetics.influence.causalRiskMilli,
+      salienceMilli: node.kinetics.influence.salienceMilli,
+    },
+    tbdCount: node.boundary.rolledUpTbdCount,
+    openTaskCount: node.state.openTasks.length,
+  };
+}
+
+/**
+ * Assembles a Huginn-gated fractal Zoom 0 (`[[A]]` closed lid) / Zoom 1 (`![[B]]` open box)
+ * `@LORE_CONTEXT 1` horizon document without leaking sealed or hidden child nodes.
+ */
+export function assembleFractalHorizon(
+  world: CoreWorldState,
+  focalNuid: string,
+  observerCtx: ReadObserverContext,
+  options: FractalHorizonOptions = {},
+): FractalHorizonResult {
+  const maxZoom: 0 | 1 | 2 = options.maxZoom ?? 1;
+  const maxNeighbors = Math.max(0, Math.trunc(options.maxNeighbors ?? 24));
+
+  const focalNode = projectCognitiveNodeForObserver(world, focalNuid, observerCtx, {
+    zoom: maxZoom,
+    topology: options.topology,
+    boundaries: options.boundaries,
+    includeVttEmbodiment: options.includeVttEmbodiment,
+  });
+
+  if (!focalNode) {
+    const emptyDoc: LoreContextDocument = {
+      version: 1,
+      nodes: [],
+      edges: [],
+      simulationState: null,
+      activeEvent: null,
+      memoryReferences: [],
+    };
+    return {
+      allowed: false,
+      focalNode: null,
+      zoomMap: {},
+      document: emptyDoc,
+      text: '',
+    };
+  }
+
+  const neighborZoom = new Map<string, 0 | 1>();
+  const registerNeighbor = (rawRef: string, requestedZoom: 0 | 1) => {
+    const resolved = resolveWorldCardNuid(world, rawRef);
+    if (!resolved || resolved === focalNode.identity.nuid) return;
+    const capped = Math.min(requestedZoom, maxZoom) as 0 | 1;
+    const prev = neighborZoom.get(resolved);
+    if (prev === undefined || capped > prev) {
+      neighborZoom.set(resolved, capped);
+    }
+  };
+
+  for (const ref of focalNode.topology.transcludedRefs) {
+    registerNeighbor(ref, 1);
+  }
+  for (const ref of focalNode.topology.closedRefs) {
+    registerNeighbor(ref, 0);
+  }
+  for (const list of Object.values(focalNode.topology.parentsByAxis)) {
+    for (const ref of list ?? []) registerNeighbor(ref, 0);
+  }
+  for (const list of Object.values(focalNode.topology.childrenByAxis)) {
+    for (const ref of list ?? []) registerNeighbor(ref, 0);
+  }
+  for (const edge of focalNode.topology.lateralEdges) {
+    registerNeighbor(edge.targetNuid, 0);
+  }
+  for (const ref of focalNode.topology.adjacentNodes) {
+    registerNeighbor(ref, 0);
+  }
+
+  const zoomMap: Record<string, 0 | 1 | 2> = {
+    [focalNode.identity.nuid]: maxZoom,
+  };
+  const visibleViews = new Map<string, CognitiveNodeView>([[focalNode.identity.nuid, focalNode]]);
+  const contextNodes: LoreContextNode[] = [cognitiveNodeToLoreContextNode(focalNode, maxZoom)];
+
+  let addedNeighbors = 0;
+  for (const [nNuid, z] of neighborZoom.entries()) {
+    if (addedNeighbors >= maxNeighbors) break;
+    const projected = projectCognitiveNodeForObserver(world, nNuid, observerCtx, {
+      zoom: z,
+      topology: options.topology,
+      boundaries: options.boundaries,
+      includeVttEmbodiment: options.includeVttEmbodiment,
+    });
+    if (!projected) continue;
+    visibleViews.set(projected.identity.nuid, projected);
+    zoomMap[projected.identity.nuid] = z;
+    contextNodes.push(cognitiveNodeToLoreContextNode(projected, z));
+    addedNeighbors += 1;
+  }
+
+  const edges: LoreContextEdge[] = [];
+  const edgeDedup = new Set<string>();
+  for (const view of visibleViews.values()) {
+    const srcNuid = view.identity.nuid;
+    for (const e of view.topology.lateralEdges) {
+      const tgtNuid = resolveWorldCardNuid(world, e.targetNuid);
+      if (!tgtNuid || !visibleViews.has(tgtNuid)) continue;
+      const key = `${srcNuid}::${e.relation}::${tgtNuid}::${e.direction}::${e.axis}`;
+      if (edgeDedup.has(key)) continue;
+      edgeDedup.add(key);
+      edges.push({
+        id: `${srcNuid}:${e.relation}:${tgtNuid}`,
+        source: srcNuid,
+        relation: e.relation,
+        target: tgtNuid,
+        direction: e.direction,
+        axis: e.axis,
+      });
+    }
+  }
+
+  const document: LoreContextDocument = {
+    version: 1,
+    nodes: contextNodes,
+    edges,
+    simulationState:
+      options.cycleId !== undefined
+        ? {
+            cycleId: options.cycleId,
+            cycleIndex: options.cycleIndex ?? world.tick,
+            seed: options.seed ?? 1,
+          }
+        : null,
+    activeEvent: null,
+    memoryReferences: [],
+  };
+
+  return {
+    allowed: true,
+    focalNode,
+    zoomMap,
+    document,
+    text: serializeLoreContext(document),
+  };
 }

@@ -1,0 +1,1567 @@
+// @target: /packages/core/src/cognition/cognitiveNode.ts [new file] | @lang: typescript | @theory: Data-Oriented Design, Graph Theory & Automata Theory
+// @intent: Implement Odin's flat SoA FractalTopologyIndex (6 axes + >>/<< / << >> edge semantics), NodeBoundaryTable (fixed-point permeabilities), LoreScript Box-to-Lid compiler, @FSM runner, and boundary-attenuated container rollups.
+
+import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
+import { evaluateCondition } from '../lorescript/loreScriptCondition';
+import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
+import { parseLoreScript } from '../lorescript/parseLoreScript';
+import type {
+  ContainmentAxis,
+  CoreCardRecord,
+  CoreLinkRecord,
+  CoreNodeBoundary,
+  EdgeDirection,
+  FieldVisibility,
+  NodeContainmentState,
+} from '../persistence/store';
+import {
+  defaultPermsForBoundaryState,
+  normalizePermeabilityToMilli,
+  type CognitiveNodeEdge,
+} from '../ucs/cognitiveNodeSchema';
+import {
+  CognitiveSymbolTable,
+  FactArena,
+  FactAuthority,
+  FactKind,
+  FactVisibilityCode,
+  loadCardIntoArena,
+  type FactVisibilityValue,
+} from './arena';
+import type { CognitiveOntologyRegistry } from './cognitiveOntology';
+import {
+  compileUnifiedLoreScriptBundle,
+  type CompiledFsmDef,
+  type CompiledReactiveRuleDef,
+  type CompiledTraitDef,
+} from './loreScriptCompiler';
+import type { MetacognitiveRspEngine } from './metacognitiveRsp';
+import type { LeanReteEngine } from './rete';
+
+const AXIS_TO_CODE: Record<ContainmentAxis, number> = {
+  spatial: 0,
+  taxonomic: 1,
+  compositional: 2,
+  scope: 3,
+  causal: 4,
+  associative: 5,
+};
+
+const CODE_TO_AXIS: readonly ContainmentAxis[] = [
+  'spatial',
+  'taxonomic',
+  'compositional',
+  'scope',
+  'causal',
+  'associative',
+];
+
+const STATE_TO_CODE: Record<NodeContainmentState, number> = {
+  open: 0,
+  sealed: 1,
+  isolated: 2,
+  breached: 3,
+  abstract: 4,
+};
+
+const CODE_TO_STATE: readonly NodeContainmentState[] = [
+  'open',
+  'sealed',
+  'isolated',
+  'breached',
+  'abstract',
+];
+
+const CLEARANCE_TO_CODE: Record<FieldVisibility, number> = {
+  public: 0,
+  'known-to-related': 1,
+  hidden: 2,
+  'author-only': 3,
+};
+
+const CODE_TO_CLEARANCE: readonly FieldVisibility[] = [
+  'public',
+  'known-to-related',
+  'hidden',
+  'author-only',
+];
+
+const SPATIAL_VERBS = new Set([
+  'located_in',
+  'inside',
+  'within',
+  'contains',
+  'in_place',
+  'at_location',
+]);
+
+const TAXONOMIC_VERBS = new Set([
+  'is_a',
+  'subtype_of',
+  'hyponym_of',
+  'instance_of',
+  'kind_of',
+  'hypernym_of',
+]);
+
+const COMPOSITIONAL_VERBS = new Set([
+  'part_of',
+  'has_part',
+  'meronym_of',
+  'holonym_of',
+  'component_of',
+  'composed_of',
+]);
+
+const SCOPE_VERBS = new Set([
+  'in_scope',
+  'member_of',
+  'belongs_to',
+  'in_deck',
+  'in_codex',
+  'contains_subtype',
+]);
+
+const CAUSAL_VERBS = new Set([
+  'depends_on',
+  'causes',
+  'controls',
+  'blocks',
+  'triggers',
+  'enables',
+  'mitigates',
+  'inhibits',
+]);
+
+export function classifyEdgeVerbToAxis(relType: string): ContainmentAxis {
+  const norm = String(relType ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (SPATIAL_VERBS.has(norm)) return 'spatial';
+  if (TAXONOMIC_VERBS.has(norm)) return 'taxonomic';
+  if (COMPOSITIONAL_VERBS.has(norm)) return 'compositional';
+  if (SCOPE_VERBS.has(norm)) return 'scope';
+  if (CAUSAL_VERBS.has(norm)) return 'causal';
+  return 'associative';
+}
+
+export interface CompiledLoreEdge {
+  /** Traversal source after normalizing reverse (`<<rel<<`) arrows (`B <<rel<< A` => traversal `A -> B`). */
+  readonly source: string;
+  /** Traversal target after normalizing reverse (`<<rel<<`) arrows. */
+  readonly target: string;
+  /** Original authored left-hand side of `[[A]] ... [[B]]`. */
+  readonly authoredSource: string;
+  /** Original authored right-hand side of `[[A]] ... [[B]]`. */
+  readonly authoredTarget: string;
+  readonly relType: string;
+  readonly direction: EdgeDirection;
+  readonly arrow: '>>' | '<<' | '<< >>';
+  readonly axis: ContainmentAxis;
+  readonly isSecret: boolean;
+  readonly weightMilli: number;
+}
+
+function normalizeEndpointRef(raw: string, selfLabelOrNuid?: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '%Self%' && selfLabelOrNuid) return selfLabelOrNuid;
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx > 0) return trimmed.slice(0, pipeIdx).trim();
+  return trimmed;
+}
+
+/**
+ * Extracts `[[A]] >>rel>> [[B]]`, `[[A]] <<rel<< [[B]]`, `[[A]] <<rel>> [[B]]`
+ * (including trailing `(|secret: true, weight: 800, axis: causal|)` blocks)
+ * and `![[Parent]] contains: ![[Child]]` container chains from LoreScript text.
+ */
+export function compileLoreScriptEdges(
+  source: string,
+  selfLabelOrNuid?: string,
+): CompiledLoreEdge[] {
+  if (!source || typeof source !== 'string') return [];
+  const tokens = parseLoreScript(source);
+  const edges: CompiledLoreEdge[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.kind === 'container_chain') {
+      for (let c = 0; c + 1 < tok.chain.length; c += 1) {
+        const parent = normalizeEndpointRef(tok.chain[c], selfLabelOrNuid);
+        const child = normalizeEndpointRef(tok.chain[c + 1], selfLabelOrNuid);
+        if (!parent || !child || parent === child) continue;
+        edges.push({
+          source: child,
+          target: parent,
+          authoredSource: parent,
+          authoredTarget: child,
+          relType: 'located_in',
+          direction: 'forward',
+          arrow: '>>',
+          axis: 'spatial',
+          isSecret: false,
+          weightMilli: FIXED_SCALE,
+        });
+      }
+      continue;
+    }
+
+    if (tok.kind === 'relationship') {
+      const lhs = normalizeEndpointRef(tok.source, selfLabelOrNuid);
+      const rhs = normalizeEndpointRef(tok.target, selfLabelOrNuid);
+      if (!lhs || !rhs) continue;
+
+      let attrs: Record<string, string> | null = null;
+      const next = tokens[i + 1];
+      const nextAfterSpace =
+        next?.kind === 'plain' && !next.text.trim() ? tokens[i + 2] : next;
+      if (nextAfterSpace?.kind === 'attribute_block') {
+        attrs = nextAfterSpace.attributes;
+      }
+
+      const secretRaw = attrs?.secret?.trim().toLowerCase();
+      const isSecret = secretRaw === 'true' || secretRaw === '1';
+      const rawWeight = attrs?.weight ? Number(attrs.weight) : attrs?.weight_milli ? Number(attrs.weight_milli) : undefined;
+      const weightMilli =
+        typeof rawWeight === 'number' && Number.isFinite(rawWeight)
+          ? rawWeight > 10
+            ? Math.max(0, Math.min(10000, Math.round(rawWeight)))
+            : Math.max(0, Math.min(10000, Math.round(rawWeight * FIXED_SCALE)))
+          : FIXED_SCALE;
+      const rawAxis = attrs?.axis?.trim().toLowerCase();
+      const axis: ContainmentAxis =
+        rawAxis === 'spatial' ||
+        rawAxis === 'taxonomic' ||
+        rawAxis === 'compositional' ||
+        rawAxis === 'scope' ||
+        rawAxis === 'causal' ||
+        rawAxis === 'associative'
+          ? rawAxis
+          : classifyEdgeVerbToAxis(tok.relType);
+
+      const direction = tok.direction;
+      const arrow: '>>' | '<<' | '<< >>' =
+        direction === 'bidirectional' ? '<< >>' : direction === 'reverse' ? '<<' : '>>';
+      const traversalSource = direction === 'reverse' ? rhs : lhs;
+      const traversalTarget = direction === 'reverse' ? lhs : rhs;
+
+      edges.push({
+        source: traversalSource,
+        target: traversalTarget,
+        authoredSource: lhs,
+        authoredTarget: rhs,
+        relType: tok.relType.trim(),
+        direction,
+        arrow,
+        axis,
+        isSecret,
+        weightMilli,
+      });
+    }
+  }
+
+  return edges;
+}
+
+export interface TopologyDiagnostic {
+  readonly code:
+    | 'spatial-self-containment'
+    | 'spatial-multiple-parents'
+    | 'spatial-cycle'
+    | 'dag-self-containment'
+    | 'dag-cycle';
+  readonly axis: ContainmentAxis;
+  readonly source: string;
+  readonly target: string;
+  readonly message: string;
+}
+
+export interface StoredTopologyEdge {
+  readonly sourceId: number;
+  readonly targetId: number;
+  readonly source: string;
+  readonly target: string;
+  readonly axis: ContainmentAxis;
+  readonly relType: string;
+  readonly direction: EdgeDirection;
+  readonly arrow: '>>' | '<<' | '<< >>';
+  readonly weightMilli: number;
+  readonly isSecret: boolean;
+}
+
+/**
+ * Zero-GC-friendly multi-axis container & graph index backed by `CognitiveSymbolTable`
+ * integer entity IDs and typed arrays.
+ */
+export class FractalTopologyIndex {
+  public readonly symbols: CognitiveSymbolTable;
+
+  private capacity = 256;
+  private count = 0;
+  private edgeSrc: Int32Array;
+  private edgeTgt: Int32Array;
+  private edgeAxis: Uint8Array;
+  private edgeDir: Uint8Array;
+  private edgeRelSym: Int32Array;
+  private edgeWeightMilli: Int32Array;
+  private edgeSecret: Uint8Array;
+
+  private readonly outByNode = new Map<number, number[]>();
+  private readonly inByNode = new Map<number, number[]>();
+  private readonly spatialParentByChild = new Map<number, number>();
+  private readonly edgeDedup = new Set<string>();
+  private readonly diagnostics: TopologyDiagnostic[] = [];
+
+  public constructor(symbols?: CognitiveSymbolTable) {
+    this.symbols = symbols ?? new CognitiveSymbolTable();
+    this.edgeSrc = new Int32Array(this.capacity);
+    this.edgeTgt = new Int32Array(this.capacity);
+    this.edgeAxis = new Uint8Array(this.capacity);
+    this.edgeDir = new Uint8Array(this.capacity);
+    this.edgeRelSym = new Int32Array(this.capacity);
+    this.edgeWeightMilli = new Int32Array(this.capacity);
+    this.edgeSecret = new Uint8Array(this.capacity);
+  }
+
+  private ensureEdgeCapacity(): void {
+    if (this.count < this.capacity) return;
+    const nextCap = this.capacity * 2;
+    const growI32 = (src: Int32Array) => {
+      const dst = new Int32Array(nextCap);
+      dst.set(src);
+      return dst;
+    };
+    const growU8 = (src: Uint8Array) => {
+      const dst = new Uint8Array(nextCap);
+      dst.set(src);
+      return dst;
+    };
+    this.edgeSrc = growI32(this.edgeSrc);
+    this.edgeTgt = growI32(this.edgeTgt);
+    this.edgeAxis = growU8(this.edgeAxis);
+    this.edgeDir = growU8(this.edgeDir);
+    this.edgeRelSym = growI32(this.edgeRelSym);
+    this.edgeWeightMilli = growI32(this.edgeWeightMilli);
+    this.edgeSecret = growU8(this.edgeSecret);
+    this.capacity = nextCap;
+  }
+
+  public clear(): void {
+    this.count = 0;
+    this.outByNode.clear();
+    this.inByNode.clear();
+    this.spatialParentByChild.clear();
+    this.edgeDedup.clear();
+    this.diagnostics.length = 0;
+  }
+
+  public get edgeCount(): number {
+    return this.count;
+  }
+
+  public getDiagnostics(): readonly TopologyDiagnostic[] {
+    return [...this.diagnostics];
+  }
+
+  private createsAxisCycle(childId: number, parentId: number, axisCode: number): boolean {
+    if (childId === parentId) return true;
+    const visited = new Set<number>([parentId]);
+    const stack: number[] = [parentId];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const out = this.outByNode.get(cur);
+      if (!out) continue;
+      for (const eIdx of out) {
+        if (this.edgeAxis[eIdx] !== axisCode) continue;
+        const nextParent = this.edgeTgt[eIdx];
+        if (nextParent === childId) return true;
+        if (!visited.has(nextParent)) {
+          visited.add(nextParent);
+          stack.push(nextParent);
+        }
+      }
+    }
+    return false;
+  }
+
+  private isInvertedContainmentVerb(relType: string): boolean {
+    const low = relType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    return low === 'has_part' || low === 'contains' || low === 'contains_subtype';
+  }
+
+  public addEdge(input: {
+    source: string;
+    target: string;
+    relType: string;
+    axis?: ContainmentAxis;
+    direction?: EdgeDirection;
+    weightMilli?: number;
+    isSecret?: boolean;
+  }): boolean {
+    const cleanSrc = input.source.trim();
+    const cleanTgt = input.target.trim();
+    if (!cleanSrc || !cleanTgt) return false;
+
+    const axis = input.axis ?? classifyEdgeVerbToAxis(input.relType);
+    const axisCode = AXIS_TO_CODE[axis];
+    const dir: EdgeDirection = input.direction ?? 'forward';
+    const dirCode = dir === 'bidirectional' ? 2 : dir === 'reverse' ? 1 : 0;
+
+    // For parent->child verbs like has_part / contains, child -> parent hierarchy puts the parent as tgt.
+    const normalizeHierarchical =
+      (axis === 'spatial' || axis === 'taxonomic' || axis === 'compositional' || axis === 'scope') &&
+      this.isInvertedContainmentVerb(input.relType);
+
+    const effSrcStr = normalizeHierarchical ? cleanTgt : cleanSrc;
+    const effTgtStr = normalizeHierarchical ? cleanSrc : cleanTgt;
+
+    const srcId = this.symbols.internEntity(effSrcStr);
+    const tgtId = this.symbols.internEntity(effTgtStr);
+    const relSymId = this.symbols.internSymbol(input.relType.trim() || 'related_to');
+
+    if (axis === 'spatial') {
+      if (srcId === tgtId) {
+        this.diagnostics.push({
+          code: 'spatial-self-containment',
+          axis,
+          source: effSrcStr,
+          target: effTgtStr,
+          message: `Entity "${effSrcStr}" cannot spatially contain itself.`,
+        });
+        return false;
+      }
+      const existingParent = this.spatialParentByChild.get(srcId);
+      if (existingParent !== undefined && existingParent !== tgtId) {
+        this.diagnostics.push({
+          code: 'spatial-multiple-parents',
+          axis,
+          source: effSrcStr,
+          target: effTgtStr,
+          message: `"${effSrcStr}" already sits in "${this.symbols.getEntityName(existingParent)}"; rejected second spatial parent "${effTgtStr}".`,
+        });
+        return false;
+      }
+      if (this.createsAxisCycle(srcId, tgtId, axisCode)) {
+        this.diagnostics.push({
+          code: 'spatial-cycle',
+          axis,
+          source: effSrcStr,
+          target: effTgtStr,
+          message: `Spatial edge "${effSrcStr} -> ${effTgtStr}" would create a containment cycle.`,
+        });
+        return false;
+      }
+    } else if (axis === 'taxonomic' || axis === 'compositional' || axis === 'scope') {
+      if (srcId === tgtId) {
+        this.diagnostics.push({
+          code: 'dag-self-containment',
+          axis,
+          source: effSrcStr,
+          target: effTgtStr,
+          message: `Entity "${effSrcStr}" cannot contain itself on axis "${axis}".`,
+        });
+        return false;
+      }
+      if (this.createsAxisCycle(srcId, tgtId, axisCode)) {
+        this.diagnostics.push({
+          code: 'dag-cycle',
+          axis,
+          source: effSrcStr,
+          target: effTgtStr,
+          message: `Edge "${effSrcStr} -> ${effTgtStr}" would create a cycle on DAG axis "${axis}".`,
+        });
+        return false;
+      }
+    }
+
+    const dedupKey = `${srcId}:${tgtId}:${axisCode}:${relSymId}:${dirCode}`;
+    if (this.edgeDedup.has(dedupKey)) return false;
+    this.edgeDedup.add(dedupKey);
+
+    this.ensureEdgeCapacity();
+    const idx = this.count;
+    this.count += 1;
+
+    this.edgeSrc[idx] = srcId;
+    this.edgeTgt[idx] = tgtId;
+    this.edgeAxis[idx] = axisCode;
+    this.edgeDir[idx] = dirCode;
+    this.edgeRelSym[idx] = relSymId;
+    this.edgeWeightMilli[idx] = Math.max(0, Math.round(input.weightMilli ?? FIXED_SCALE));
+    this.edgeSecret[idx] = input.isSecret ? 1 : 0;
+
+    if (axis === 'spatial') {
+      this.spatialParentByChild.set(srcId, tgtId);
+    }
+
+    let out = this.outByNode.get(srcId);
+    if (!out) {
+      out = [];
+      this.outByNode.set(srcId, out);
+    }
+    out.push(idx);
+
+    let inc = this.inByNode.get(tgtId);
+    if (!inc) {
+      inc = [];
+      this.inByNode.set(tgtId, inc);
+    }
+    inc.push(idx);
+
+    return true;
+  }
+
+  public getEdgeAt(idx: number): StoredTopologyEdge | null {
+    if (idx < 0 || idx >= this.count) return null;
+    const sId = this.edgeSrc[idx];
+    const tId = this.edgeTgt[idx];
+    const dirCode = this.edgeDir[idx];
+    const dir: EdgeDirection = dirCode === 2 ? 'bidirectional' : dirCode === 1 ? 'reverse' : 'forward';
+    const arrow: '>>' | '<<' | '<< >>' =
+      dir === 'bidirectional' ? '<< >>' : dir === 'reverse' ? '<<' : '>>';
+    return {
+      sourceId: sId,
+      targetId: tId,
+      source: this.symbols.getEntityName(sId) ?? String(sId),
+      target: this.symbols.getEntityName(tId) ?? String(tId),
+      axis: CODE_TO_AXIS[this.edgeAxis[idx]] ?? 'associative',
+      relType: this.symbols.getSymbolName(this.edgeRelSym[idx]) ?? 'related_to',
+      direction: dir,
+      arrow,
+      weightMilli: this.edgeWeightMilli[idx],
+      isSecret: this.edgeSecret[idx] !== 0,
+    };
+  }
+
+  public getParents(nuidOrId: string | number, axis?: ContainmentAxis): string[] {
+    const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
+    if (nid < 0) return [];
+    const out = this.outByNode.get(nid);
+    if (!out) return [];
+    const axisFilter = axis !== undefined ? AXIS_TO_CODE[axis] : -1;
+    const seen = new Set<string>();
+    const parents: string[] = [];
+    for (const idx of out) {
+      const ax = this.edgeAxis[idx];
+      if (axisFilter >= 0 && ax !== axisFilter) continue;
+      if (ax > 3) continue; // Only structural containment/taxonomic/compositional/scope parents
+      const tgt = this.symbols.getEntityName(this.edgeTgt[idx]);
+      if (tgt && !seen.has(tgt)) {
+        seen.add(tgt);
+        parents.push(tgt);
+      }
+    }
+    return parents.sort();
+  }
+
+  public getChildren(nuidOrId: string | number, axis?: ContainmentAxis): string[] {
+    const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
+    if (nid < 0) return [];
+    const inc = this.inByNode.get(nid);
+    if (!inc) return [];
+    const axisFilter = axis !== undefined ? AXIS_TO_CODE[axis] : -1;
+    const seen = new Set<string>();
+    const children: string[] = [];
+    for (const idx of inc) {
+      const ax = this.edgeAxis[idx];
+      if (axisFilter >= 0 && ax !== axisFilter) continue;
+      if (ax > 3) continue;
+      const src = this.symbols.getEntityName(this.edgeSrc[idx]);
+      if (src && !seen.has(src)) {
+        seen.add(src);
+        children.push(src);
+      }
+    }
+    return children.sort();
+  }
+
+  public getAncestors(nuidOrId: string | number, axis?: ContainmentAxis, maxDepth = 16): string[] {
+    const start = typeof nuidOrId === 'number' ? this.symbols.getEntityName(nuidOrId) : nuidOrId;
+    if (!start) return [];
+    const visited = new Set<string>([start]);
+    const queue: Array<{ nuid: string; depth: number }> = [{ nuid: start, depth: 0 }];
+    const out: string[] = [];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur.depth >= maxDepth) continue;
+      for (const p of this.getParents(cur.nuid, axis)) {
+        if (!visited.has(p)) {
+          visited.add(p);
+          out.push(p);
+          queue.push({ nuid: p, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return out;
+  }
+
+  public getDescendants(nuidOrId: string | number, axis?: ContainmentAxis, maxDepth = 16): string[] {
+    const start = typeof nuidOrId === 'number' ? this.symbols.getEntityName(nuidOrId) : nuidOrId;
+    if (!start) return [];
+    const visited = new Set<string>([start]);
+    const queue: Array<{ nuid: string; depth: number }> = [{ nuid: start, depth: 0 }];
+    const out: string[] = [];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur.depth >= maxDepth) continue;
+      for (const c of this.getChildren(cur.nuid, axis)) {
+        if (!visited.has(c)) {
+          visited.add(c);
+          out.push(c);
+          queue.push({ nuid: c, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return out;
+  }
+
+  public getLateralEdges(
+    nuidOrId: string | number,
+    options: { includeSecret?: boolean } = {},
+  ): CognitiveNodeEdge[] {
+    const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
+    if (nid < 0) return [];
+    const includeSecret = Boolean(options.includeSecret);
+    const out: CognitiveNodeEdge[] = [];
+    const seen = new Set<string>();
+
+    for (const idx of this.outByNode.get(nid) ?? []) {
+      const e = this.getEdgeAt(idx);
+      if (!e) continue;
+      if (e.isSecret && !includeSecret) continue;
+      const key = `${e.target}:${e.relation}:${e.direction}:${e.axis}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        targetNuid: e.target,
+        relation: e.relType,
+        direction: e.direction,
+        axis: e.axis,
+        arrow: e.arrow,
+        ...(e.isSecret ? { isSecret: true } : {}),
+        weightMilli: e.weightMilli,
+      });
+    }
+
+    for (const idx of this.inByNode.get(nid) ?? []) {
+      const e = this.getEdgeAt(idx);
+      if (!e || e.direction !== 'bidirectional') continue;
+      if (e.isSecret && !includeSecret) continue;
+      const key = `${e.source}:${e.relation}:bidirectional:${e.axis}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        targetNuid: e.source,
+        relation: e.relType,
+        direction: 'bidirectional',
+        axis: e.axis,
+        arrow: '<< >>',
+        ...(e.isSecret ? { isSecret: true } : {}),
+        weightMilli: e.weightMilli,
+      });
+    }
+
+    return out;
+  }
+
+  public hasChild(parentRef: string, childRef: string, axis?: ContainmentAxis): boolean {
+    const targetLower = childRef.trim().toLowerCase();
+    return this.getChildren(parentRef, axis).some((c) => c.toLowerCase() === targetLower);
+  }
+
+  public isInContainer(itemRef: string, containerRef: string, axis?: ContainmentAxis): boolean {
+    const itemId = this.symbols.getEntityId(itemRef);
+    const contLower = containerRef.trim().toLowerCase();
+    if (itemId >= 0) {
+      for (const anc of this.getAncestors(itemId, axis)) {
+        if (anc.toLowerCase() === contLower) return true;
+      }
+    }
+    return false;
+  }
+
+  public isLinkedTo(sourceRef: string, targetRef: string): boolean {
+    const srcId = this.symbols.getEntityId(sourceRef);
+    const tgtLower = targetRef.trim().toLowerCase();
+    if (srcId < 0) return false;
+    for (const idx of this.outByNode.get(srcId) ?? []) {
+      const tgtName = this.symbols.getEntityName(this.edgeTgt[idx]) ?? '';
+      if (tgtName.toLowerCase() === tgtLower) return true;
+    }
+    for (const idx of this.inByNode.get(srcId) ?? []) {
+      if (this.edgeDir[idx] === 2) {
+        const srcName = this.symbols.getEntityName(this.edgeSrc[idx]) ?? '';
+        if (srcName.toLowerCase() === tgtLower) return true;
+      }
+    }
+    return false;
+  }
+
+  public detectCausalCycles(): string[][] {
+    const causalCode = AXIS_TO_CODE.causal;
+    const state = new Map<number, number>(); // 1=visiting, 2=done
+    const stack: number[] = [];
+    const cycles: string[][] = [];
+
+    const dfs = (u: number) => {
+      state.set(u, 1);
+      stack.push(u);
+      for (const idx of this.outByNode.get(u) ?? []) {
+        if (this.edgeAxis[idx] !== causalCode) continue;
+        const v = this.edgeTgt[idx];
+        const st = state.get(v) ?? 0;
+        if (st === 1) {
+          const pos = stack.indexOf(v);
+          if (pos >= 0) {
+            cycles.push(stack.slice(pos).map((id) => this.symbols.getEntityName(id) ?? String(id)));
+          }
+        } else if (st === 0) {
+          dfs(v);
+        }
+      }
+      stack.pop();
+      state.set(u, 2);
+    };
+
+    for (const nid of this.outByNode.keys()) {
+      if ((state.get(nid) ?? 0) === 0) dfs(nid);
+    }
+    return cycles;
+  }
+
+  public toTopologyLookup(): {
+    hasChild(parent: string, child: string): boolean;
+    isInContainer(item: string, container: string): boolean;
+    isLinkedTo(source: string, target: string): boolean;
+  } {
+    return {
+      hasChild: (parent: string, child: string) => this.hasChild(parent, child),
+      isInContainer: (item: string, container: string) => this.isInContainer(item, container),
+      isLinkedTo: (source: string, target: string) => this.isLinkedTo(source, target),
+    };
+  }
+}
+
+export interface NodeFsmRuntime {
+  readonly id: string;
+  currentState: string;
+  readonly def: CompiledFsmDef;
+}
+
+export interface NodeBoundaryRecord {
+  readonly state: NodeContainmentState;
+  readonly epistemicPermMilli: number;
+  readonly causalPermMilli: number;
+  readonly kineticPermMilli: number;
+  readonly physicalPermMilli: number;
+  readonly clearance: FieldVisibility;
+  readonly shadowGated: boolean;
+  readonly summaryDigest: string;
+  readonly tbdSelfCount: number;
+  readonly tbdRollupCount: number;
+  readonly secretTbdRollupCount: number;
+  readonly openTaskCount: number;
+  readonly riskSelfMilli: number;
+  readonly riskRollupMilli: number;
+}
+
+/**
+ * Flat typed-array table storing UCS Lid boundary membranes, permeabilities,
+ * TBD/risk rollups, facets, and compiled per-node `@FSM`s keyed by integer `nodeId`.
+ */
+export class NodeBoundaryTable {
+  private capacity = 256;
+  private stateCode = new Uint8Array(this.capacity);
+  private epistemicPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
+  private causalPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
+  private kineticPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
+  private physicalPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
+  private clearanceCode = new Uint8Array(this.capacity);
+  private shadowFlag = new Uint8Array(this.capacity);
+  private tbdSelfCount = new Int32Array(this.capacity);
+  private tbdRollupCount = new Int32Array(this.capacity);
+  private secretTbdRollupCount = new Int32Array(this.capacity);
+  private openTaskCount = new Int32Array(this.capacity);
+  private riskSelfMilli = new Int32Array(this.capacity);
+  private riskRollupMilli = new Int32Array(this.capacity);
+
+  private readonly configuredNodes = new Set<number>();
+  private readonly summaryByNode = new Map<number, string>();
+  private readonly facetsByNode = new Map<number, Set<string>>();
+  private readonly tasksByNode = new Map<number, string[]>();
+  private readonly closedRefsByNode = new Map<number, string[]>();
+  private readonly transcludedRefsByNode = new Map<number, string[]>();
+  private readonly fsmsByNode = new Map<number, NodeFsmRuntime[]>();
+  private readonly reactiveRulesByNode = new Map<number, CompiledReactiveRuleDef[]>();
+
+  private ensureCapacity(nodeId: number): void {
+    if (nodeId < this.capacity) return;
+    let nextCap = this.capacity;
+    while (nextCap <= nodeId) nextCap *= 2;
+    const growU8 = (src: Uint8Array) => {
+      const dst = new Uint8Array(nextCap);
+      dst.set(src);
+      return dst;
+    };
+    const growI32 = (src: Int32Array, fill = 0) => {
+      const dst = new Int32Array(nextCap).fill(fill);
+      dst.set(src);
+      return dst;
+    };
+    this.stateCode = growU8(this.stateCode);
+    this.epistemicPermMilli = growI32(this.epistemicPermMilli, FIXED_SCALE);
+    this.causalPermMilli = growI32(this.causalPermMilli, FIXED_SCALE);
+    this.kineticPermMilli = growI32(this.kineticPermMilli, FIXED_SCALE);
+    this.physicalPermMilli = growI32(this.physicalPermMilli, FIXED_SCALE);
+    this.clearanceCode = growU8(this.clearanceCode);
+    this.shadowFlag = growU8(this.shadowFlag);
+    this.tbdSelfCount = growI32(this.tbdSelfCount);
+    this.tbdRollupCount = growI32(this.tbdRollupCount);
+    this.secretTbdRollupCount = growI32(this.secretTbdRollupCount);
+    this.openTaskCount = growI32(this.openTaskCount);
+    this.riskSelfMilli = growI32(this.riskSelfMilli);
+    this.riskRollupMilli = growI32(this.riskRollupMilli);
+    this.capacity = nextCap;
+  }
+
+  public clear(): void {
+    this.stateCode.fill(0);
+    this.epistemicPermMilli.fill(FIXED_SCALE);
+    this.causalPermMilli.fill(FIXED_SCALE);
+    this.kineticPermMilli.fill(FIXED_SCALE);
+    this.physicalPermMilli.fill(FIXED_SCALE);
+    this.clearanceCode.fill(0);
+    this.shadowFlag.fill(0);
+    this.tbdSelfCount.fill(0);
+    this.tbdRollupCount.fill(0);
+    this.secretTbdRollupCount.fill(0);
+    this.openTaskCount.fill(0);
+    this.riskSelfMilli.fill(0);
+    this.riskRollupMilli.fill(0);
+    this.configuredNodes.clear();
+    this.summaryByNode.clear();
+    this.facetsByNode.clear();
+    this.tasksByNode.clear();
+    this.closedRefsByNode.clear();
+    this.transcludedRefsByNode.clear();
+    this.fsmsByNode.clear();
+    this.reactiveRulesByNode.clear();
+  }
+
+  public setBoundary(nodeId: number, b: CoreNodeBoundary): void {
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    this.configuredNodes.add(nodeId);
+    this.stateCode[nodeId] = STATE_TO_CODE[b.state] ?? 0;
+    this.epistemicPermMilli[nodeId] = normalizePermeabilityToMilli(b.epistemicPermMilli, FIXED_SCALE);
+    this.causalPermMilli[nodeId] = normalizePermeabilityToMilli(b.causalPermMilli, FIXED_SCALE);
+    this.kineticPermMilli[nodeId] = normalizePermeabilityToMilli(b.kineticPermMilli, FIXED_SCALE);
+    this.physicalPermMilli[nodeId] = normalizePermeabilityToMilli(b.physicalPermMilli, FIXED_SCALE);
+    this.clearanceCode[nodeId] = b.clearance ? (CLEARANCE_TO_CODE[b.clearance] ?? 0) : 0;
+    this.shadowFlag[nodeId] = b.shadowGated ? 1 : 0;
+    if (b.summaryDigest !== undefined) {
+      this.summaryByNode.set(nodeId, b.summaryDigest);
+    }
+  }
+
+  public getBoundary(nodeId: number): NodeBoundaryRecord {
+    if (nodeId < 0 || nodeId >= this.capacity) {
+      return {
+        state: 'open',
+        epistemicPermMilli: FIXED_SCALE,
+        causalPermMilli: FIXED_SCALE,
+        kineticPermMilli: FIXED_SCALE,
+        physicalPermMilli: FIXED_SCALE,
+        clearance: 'public',
+        shadowGated: false,
+        summaryDigest: '',
+        tbdSelfCount: 0,
+        tbdRollupCount: 0,
+        secretTbdRollupCount: 0,
+        openTaskCount: 0,
+        riskSelfMilli: 0,
+        riskRollupMilli: 0,
+      };
+    }
+    return {
+      state: CODE_TO_STATE[this.stateCode[nodeId]] ?? 'open',
+      epistemicPermMilli: this.epistemicPermMilli[nodeId],
+      causalPermMilli: this.causalPermMilli[nodeId],
+      kineticPermMilli: this.kineticPermMilli[nodeId],
+      physicalPermMilli: this.physicalPermMilli[nodeId],
+      clearance: CODE_TO_CLEARANCE[this.clearanceCode[nodeId]] ?? 'public',
+      shadowGated: this.shadowFlag[nodeId] !== 0,
+      summaryDigest: this.summaryByNode.get(nodeId) ?? '',
+      tbdSelfCount: this.tbdSelfCount[nodeId],
+      tbdRollupCount: this.tbdRollupCount[nodeId],
+      secretTbdRollupCount: this.secretTbdRollupCount[nodeId],
+      openTaskCount: this.openTaskCount[nodeId],
+      riskSelfMilli: this.riskSelfMilli[nodeId],
+      riskRollupMilli: this.riskRollupMilli[nodeId],
+    };
+  }
+
+  public setStateAndPerms(
+    nodeId: number,
+    patch: Partial<Pick<NodeBoundaryRecord, 'state' | 'epistemicPermMilli' | 'causalPermMilli' | 'kineticPermMilli' | 'physicalPermMilli' | 'clearance' | 'shadowGated'>>,
+  ): void {
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    if (patch.state !== undefined) {
+      this.configuredNodes.add(nodeId);
+      this.stateCode[nodeId] = STATE_TO_CODE[patch.state] ?? 0;
+    }
+    if (patch.epistemicPermMilli !== undefined) {
+      this.epistemicPermMilli[nodeId] = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(patch.epistemicPermMilli)));
+    }
+    if (patch.causalPermMilli !== undefined) {
+      this.causalPermMilli[nodeId] = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(patch.causalPermMilli)));
+    }
+    if (patch.kineticPermMilli !== undefined) {
+      this.kineticPermMilli[nodeId] = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(patch.kineticPermMilli)));
+    }
+    if (patch.physicalPermMilli !== undefined) {
+      this.physicalPermMilli[nodeId] = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(patch.physicalPermMilli)));
+    }
+    if (patch.clearance !== undefined) {
+      this.clearanceCode[nodeId] = CLEARANCE_TO_CODE[patch.clearance] ?? 0;
+    }
+    if (patch.shadowGated !== undefined) {
+      this.shadowFlag[nodeId] = patch.shadowGated ? 1 : 0;
+    }
+  }
+
+  public setSelfMetrics(
+    nodeId: number,
+    metrics: { tbdSelfCount?: number; openTaskCount?: number; riskSelfMilli?: number },
+  ): void {
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    if (metrics.tbdSelfCount !== undefined) {
+      this.tbdSelfCount[nodeId] = Math.max(0, Math.trunc(metrics.tbdSelfCount));
+    }
+    if (metrics.openTaskCount !== undefined) {
+      this.openTaskCount[nodeId] = Math.max(0, Math.trunc(metrics.openTaskCount));
+    }
+    if (metrics.riskSelfMilli !== undefined) {
+      this.riskSelfMilli[nodeId] = Math.max(0, Math.trunc(metrics.riskSelfMilli));
+    }
+  }
+
+  public setRollups(
+    nodeId: number,
+    rollups: { tbdRollupCount: number; secretTbdRollupCount: number; riskRollupMilli: number },
+  ): void {
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    this.tbdRollupCount[nodeId] = Math.max(0, Math.trunc(rollups.tbdRollupCount));
+    this.secretTbdRollupCount[nodeId] = Math.max(0, Math.trunc(rollups.secretTbdRollupCount));
+    this.riskRollupMilli[nodeId] = Math.max(0, Math.trunc(rollups.riskRollupMilli));
+  }
+
+  public addFacet(nodeId: number, facet: string): void {
+    const clean = facet.trim();
+    if (!clean) return;
+    let set = this.facetsByNode.get(nodeId);
+    if (!set) {
+      set = new Set();
+      this.facetsByNode.set(nodeId, set);
+    }
+    set.add(clean);
+  }
+
+  public removeFacet(nodeId: number, facet: string): void {
+    this.facetsByNode.get(nodeId)?.delete(facet.trim());
+  }
+
+  public getFacets(nodeId: number): string[] {
+    return Array.from(this.facetsByNode.get(nodeId) ?? []).sort();
+  }
+
+  public setNodeTasksAndRefs(
+    nodeId: number,
+    tasks: readonly string[],
+    closedRefs: readonly string[],
+    transcludedRefs: readonly string[],
+  ): void {
+    if (tasks.length > 0) this.tasksByNode.set(nodeId, [...tasks]);
+    else this.tasksByNode.delete(nodeId);
+    if (closedRefs.length > 0) this.closedRefsByNode.set(nodeId, [...closedRefs]);
+    else this.closedRefsByNode.delete(nodeId);
+    if (transcludedRefs.length > 0) this.transcludedRefsByNode.set(nodeId, [...transcludedRefs]);
+    else this.transcludedRefsByNode.delete(nodeId);
+  }
+
+  public getOpenTasks(nodeId: number): string[] {
+    return [...(this.tasksByNode.get(nodeId) ?? [])];
+  }
+
+  public getClosedRefs(nodeId: number): string[] {
+    return [...(this.closedRefsByNode.get(nodeId) ?? [])];
+  }
+
+  public getTranscludedRefs(nodeId: number): string[] {
+    return [...(this.transcludedRefsByNode.get(nodeId) ?? [])];
+  }
+
+  public setNodeFsms(nodeId: number, defs: readonly CompiledFsmDef[]): void {
+    if (defs.length === 0) {
+      this.fsmsByNode.delete(nodeId);
+      return;
+    }
+    this.fsmsByNode.set(
+      nodeId,
+      defs.map((d) => ({ id: d.id, currentState: d.initial, def: d })),
+    );
+  }
+
+  public getNodeFsms(nodeId: number): NodeFsmRuntime[] {
+    return this.fsmsByNode.get(nodeId) ?? [];
+  }
+
+  public setNodeReactiveRules(nodeId: number, rules: readonly CompiledReactiveRuleDef[]): void {
+    if (rules.length > 0) this.reactiveRulesByNode.set(nodeId, [...rules]);
+    else this.reactiveRulesByNode.delete(nodeId);
+  }
+
+  public getNodeReactiveRules(nodeId: number): readonly CompiledReactiveRuleDef[] {
+    return this.reactiveRulesByNode.get(nodeId) ?? [];
+  }
+
+  public getCausalPermArray(nodeCount: number): Int32Array {
+    const n = Math.max(0, Math.trunc(nodeCount));
+    const arr = new Int32Array(n).fill(FIXED_SCALE);
+    const copyLen = Math.min(n, this.capacity);
+    for (let i = 0; i < copyLen; i += 1) {
+      arr[i] = this.causalPermMilli[i];
+    }
+    return arr;
+  }
+
+  public countSealedBoundaries(): number {
+    let n = 0;
+    for (const nid of this.configuredNodes) {
+      const st = this.stateCode[nid];
+      if (st === 1 || st === 2 || this.epistemicPermMilli[nid] === 0) n += 1;
+    }
+    return n;
+  }
+}
+
+export interface NodeCompilationContext {
+  arena: FactArena;
+  topology: FractalTopologyIndex;
+  boundaries: NodeBoundaryTable;
+  rete?: LeanReteEngine;
+  ontology?: CognitiveOntologyRegistry;
+  rsp?: MetacognitiveRspEngine;
+  /** Optional title/alias -> NUID map for resolving inline wikilink edge endpoints to canonical NUIDs. */
+  refToNuid?: ReadonlyMap<string, string>;
+}
+
+function resolveRefTarget(raw: string, ctx: NodeCompilationContext): string {
+  const clean = raw.trim();
+  const byExact = ctx.refToNuid?.get(clean.toLowerCase());
+  return byExact ?? clean;
+}
+
+function resolveTargetedStatRefs(
+  loreText: string,
+  nodeId: number,
+  ctx: NodeCompilationContext,
+): number {
+  const tokens = parseLoreScript(loreText);
+  let resolved = 0;
+  for (const tok of tokens) {
+    if (tok.kind !== 'targeted_stat') continue;
+    const targetNuid = resolveRefTarget(tok.entityLabel, ctx);
+    const targetEid = ctx.arena.symbols.getEntityId(targetNuid);
+    if (targetEid < 0) continue;
+    const factVal = ctx.arena.getFactValue(targetEid, ctx.arena.symbols.internKey(tok.statName));
+    if (factVal !== undefined) {
+      const aliasKey = `ref_${tok.entityLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${tok.statName}`;
+      ctx.arena.setScalar(nodeId, ctx.arena.symbols.internKey(aliasKey), factVal, {
+        authority: FactAuthority.DERIVED,
+        visibility: FactVisibilityCode.PUBLIC,
+      });
+      resolved += 1;
+    }
+  }
+  return resolved;
+}
+
+function resolveTraitMutations(nodeId: number, traits: readonly CompiledTraitDef[], ctx: NodeCompilationContext): void {
+  for (const tr of traits) {
+    for (const addC of tr.addComponents) {
+      ctx.boundaries.addFacet(nodeId, addC);
+    }
+    for (const remC of tr.removeComponents) {
+      ctx.boundaries.removeFacet(nodeId, remC);
+    }
+    for (const [k, v] of Object.entries(tr.attrBindings)) {
+      ctx.arena.setScalar(nodeId, ctx.arena.symbols.internKey(k), v, {
+        authority: FactAuthority.AUTHORED,
+        visibility: FactVisibilityCode.PUBLIC,
+      });
+    }
+  }
+}
+
+/**
+ * Compiles one Card Box (`CoreCardRecord`) + its embedded LoreScript v4.1 code into
+ * Odin's zero-GC SoA runtime (FactArena + NodeBoundaryTable + FractalTopologyIndex + Rete + RSP).
+ */
+export function compileCardLoreScriptToNode(
+  card: CoreCardRecord,
+  ctx: NodeCompilationContext,
+): { nodeId: number; tbdCount: number; openTaskCount: number; edgeCount: number } {
+  loadCardIntoArena(card, ctx.arena);
+  const nodeId = ctx.arena.symbols.internEntity(card.nuid);
+
+  if (card.parentPlaceNuid) {
+    ctx.topology.addEdge({
+      source: card.nuid,
+      target: card.parentPlaceNuid,
+      relType: 'located_in',
+      axis: 'spatial',
+      direction: 'forward',
+    });
+  }
+
+  let tbdCount = 0;
+  for (const val of Object.values(card.fields ?? {})) {
+    if (typeof val === 'string' && /\[(?:TBD|To Be Determined)/i.test(val)) {
+      tbdCount += 1;
+    } else if (val && typeof val === 'object' && (val as { kind?: unknown }).kind === 'tbd') {
+      tbdCount += 1;
+    }
+  }
+
+  const loreText = card.content || '';
+  const tokens = loreText ? parseLoreScript(loreText) : [];
+  const ruleset = loreText ? evaluateLoreScript(loreText) : null;
+  const bundle = loreText ? compileUnifiedLoreScriptBundle(loreText) : null;
+
+  const openTasks: string[] = [];
+  const closedRefs: string[] = [];
+  const transcludedRefs: string[] = [];
+
+  for (const tok of tokens) {
+    if (tok.kind === 'task') {
+      openTasks.push(tok.label);
+    } else if (tok.kind === 'entity') {
+      const target = resolveRefTarget(tok.label.split('|')[0].trim(), ctx);
+      if (!closedRefs.includes(target)) closedRefs.push(target);
+    } else if (tok.kind === 'embed') {
+      const target = resolveRefTarget(tok.label.split('|')[0].trim(), ctx);
+      if (!transcludedRefs.includes(target)) transcludedRefs.push(target);
+    } else if (tok.kind === 'tbd') {
+      tbdCount += 1;
+    } else if (tok.kind === 'tag') {
+      const clean = tok.tag.replace(/^#/, '').trim().toLowerCase();
+      if (clean) {
+        ctx.arena.setBool(nodeId, ctx.arena.symbols.internKey(`tag:${clean}`), true);
+      }
+    }
+  }
+
+  if (ruleset) {
+    for (const [k, v] of Object.entries(ruleset.bindings)) {
+      const kid = ctx.arena.symbols.internKey(k);
+      if (isTbdSentinel(v)) {
+        ctx.arena.setTbd(nodeId, kid, { authority: FactAuthority.UNRESOLVED });
+      } else {
+        ctx.arena.setScalar(nodeId, kid, v, {
+          authority: FactAuthority.DERIVED,
+          visibility: FactVisibilityCode.PUBLIC,
+        });
+      }
+    }
+    for (const [k, sVal] of Object.entries(ruleset.stringBindings)) {
+      ctx.arena.setScalar(nodeId, ctx.arena.symbols.internKey(k), sVal, {
+        authority: FactAuthority.AUTHORED,
+        visibility: FactVisibilityCode.PUBLIC,
+      });
+    }
+    if (ruleset.tbdBindings) {
+      for (const k of Object.keys(ruleset.tbdBindings)) {
+        ctx.arena.setTbd(nodeId, ctx.arena.symbols.internKey(k), { authority: FactAuthority.UNRESOLVED });
+        tbdCount += 1;
+      }
+    }
+    for (const tr of extractTrackers(tokens)) {
+      ctx.arena.setMilli(nodeId, ctx.arena.symbols.internKey(`tracker:${tr.label}`), Math.round(tr.current * FIXED_SCALE), {
+        authority: FactAuthority.RUNTIME,
+        visibility: FactVisibilityCode.PUBLIC,
+      });
+    }
+  }
+
+  resolveTargetedStatRefs(loreText, nodeId, ctx);
+
+  // Boundary priority: card.boundary -> @SCOPE directive -> default open
+  const scopeBoundary = bundle?.scopes[0];
+  if (card.boundary) {
+    ctx.boundaries.setBoundary(nodeId, card.boundary);
+  } else if (scopeBoundary) {
+    ctx.boundaries.setBoundary(nodeId, {
+      state: scopeBoundary.state,
+      epistemicPermMilli: scopeBoundary.epistemicPermMilli,
+      causalPermMilli: scopeBoundary.causalPermMilli,
+      kineticPermMilli: scopeBoundary.kineticPermMilli,
+      physicalPermMilli: scopeBoundary.physicalPermMilli,
+      clearance: scopeBoundary.clearance,
+      shadowGated: scopeBoundary.shadowGated,
+      ...(scopeBoundary.summaryDigest ? { summaryDigest: scopeBoundary.summaryDigest } : {}),
+    });
+  } else {
+    const perms = defaultPermsForBoundaryState('open');
+    ctx.boundaries.setBoundary(nodeId, {
+      state: 'open',
+      ...perms,
+      clearance: 'public',
+      shadowGated: card.sig.toUpperCase() === 'SEX',
+      summaryDigest: `${card.title} (${card.sig})`,
+    });
+  }
+
+  if (bundle) {
+    resolveTraitMutations(nodeId, bundle.traits, ctx);
+    for (const ts of bundle.tagsets) {
+      for (const t of ts.tags) {
+        ctx.arena.setBool(nodeId, ctx.arena.symbols.internKey(`tag:${t}`), true);
+      }
+    }
+    for (const tr of bundle.traces) {
+      if (ctx.rsp) {
+        ctx.rsp.stimulateBatch(tr.stimuli);
+      }
+    }
+    for (const prim of bundle.rspPrimitives) {
+      ctx.ontology?.registerPrimitive(prim);
+    }
+    if (bundle.rspInitialStimuli.length > 0) {
+      ctx.rsp?.stimulateBatch(bundle.rspInitialStimuli);
+    }
+    if (bundle.fsms.length > 0) {
+      ctx.boundaries.setNodeFsms(nodeId, bundle.fsms);
+    }
+    if (bundle.reactiveRules.length > 0) {
+      ctx.boundaries.setNodeReactiveRules(nodeId, bundle.reactiveRules);
+      if (ctx.rete) {
+        for (const r of bundle.reactiveRules) {
+          if (r.conditions.length > 0) {
+            ctx.rete.addRule({
+              id: `${card.nuid}:${r.id}`,
+              salience: r.scope === 'edge' ? 850 : 750,
+              conditions: r.conditions,
+              target: 'rule',
+              payloadId: r.actions[0] ?? r.id,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Extract inline relationships (>>, <<, << >>) and container_chain into FractalTopologyIndex
+  const inlineEdges = loreText ? compileLoreScriptEdges(loreText, card.nuid) : [];
+  let addedEdges = 0;
+  for (const edge of inlineEdges) {
+    const src = resolveRefTarget(edge.source, ctx);
+    const tgt = resolveRefTarget(edge.target, ctx);
+    const added = ctx.topology.addEdge({
+      source: src,
+      target: tgt,
+      relType: edge.relType,
+      axis: edge.axis,
+      direction: edge.direction,
+      weightMilli: edge.weightMilli,
+      isSecret: edge.isSecret,
+    });
+    if (added) addedEdges += 1;
+  }
+
+  let riskSelfMilli = 0;
+  const isIsolated = ctx.boundaries.getBoundary(nodeId).state === 'isolated';
+  for (const tag of card.tags ?? []) {
+    const lt = tag.replace(/^#/, '').toLowerCase();
+    if (lt === 'degraded' || lt === 'outage' || lt === 'contradicted' || lt === 'critical') {
+      riskSelfMilli = Math.max(riskSelfMilli, 700);
+    } else if (lt === 'single_point_of_failure' || lt === 'bottleneck') {
+      riskSelfMilli = Math.max(riskSelfMilli, 500);
+    }
+  }
+  const riskFact = ctx.arena.getNumericMilli(nodeId, ctx.arena.symbols.internKey('risk_score'));
+  if (!isTbdSentinel(riskFact) && riskFact > 0) {
+    riskSelfMilli = Math.max(riskSelfMilli, Math.min(FIXED_SCALE, Math.round(riskFact / 100)));
+  }
+  if (isIsolated && riskSelfMilli === 0) {
+    riskSelfMilli = 0;
+  }
+
+  ctx.boundaries.setSelfMetrics(nodeId, {
+    tbdSelfCount: tbdCount,
+    openTaskCount: openTasks.length,
+    riskSelfMilli,
+  });
+  ctx.boundaries.setNodeTasksAndRefs(nodeId, openTasks, closedRefs, transcludedRefs);
+
+  return {
+    nodeId,
+    tbdCount,
+    openTaskCount: openTasks.length,
+    edgeCount: addedEdges,
+  };
+}
+
+/**
+ * Ingests persisted `CoreLinkRecord[]` edges into `FractalTopologyIndex`, honoring
+ * `link.direction` (`forward`, `reverse`, `bidirectional`) and `link.axis`.
+ */
+export function ingestCoreLinksIntoTopology(
+  links: readonly CoreLinkRecord[],
+  topology: FractalTopologyIndex,
+): number {
+  let added = 0;
+  for (const link of links) {
+    const dir: EdgeDirection =
+      link.direction ?? (link.isBidirectional ? 'bidirectional' : 'forward');
+    const src = dir === 'reverse' ? link.targetNuid : link.sourceNuid;
+    const tgt = dir === 'reverse' ? link.sourceNuid : link.targetNuid;
+    const ok = topology.addEdge({
+      source: src,
+      target: tgt,
+      relType: link.relationshipType,
+      axis: link.axis,
+      direction: dir,
+      weightMilli: link.weightMilli,
+      isSecret: link.isSecret,
+    });
+    if (ok) added += 1;
+  }
+  return added;
+}
+
+function isBoundaryHiddenOrSealed(bnd: NodeBoundaryRecord): boolean {
+  return (
+    bnd.epistemicPermMilli === 0 ||
+    bnd.shadowGated ||
+    bnd.clearance === 'hidden' ||
+    bnd.clearance === 'author-only' ||
+    bnd.state === 'sealed' ||
+    bnd.state === 'isolated'
+  );
+}
+
+/**
+ * Rolls up `[TBD]` counts (separating secret-shielded children, including descendants
+ * sitting inside any sealed/isolated ancestor) and causal risk pressure upward along
+ * hierarchical parent links, attenuated by child & parent `causalPermMilli`.
+ */
+export function propagateContainerRollups(
+  topology: FractalTopologyIndex,
+  boundaries: NodeBoundaryTable,
+  rsp?: MetacognitiveRspEngine,
+): { nodesProcessed: number; aggregateRiskMilli: number; totalTbdRollup: number } {
+  const n = topology.symbols.entityCount;
+  let aggregateRiskMilli = 0;
+  let totalTbdRollup = 0;
+
+  for (let nodeId = 0; nodeId < n; nodeId += 1) {
+    const nuid = topology.symbols.getEntityName(nodeId);
+    if (!nuid) continue;
+    const selfBnd = boundaries.getBoundary(nodeId);
+    const selfSealed = isBoundaryHiddenOrSealed(selfBnd);
+    let tbdSum = selfSealed ? 0 : selfBnd.tbdSelfCount;
+    let secretTbdSum = selfSealed ? selfBnd.tbdSelfCount : 0;
+    let riskSum = selfBnd.riskSelfMilli;
+
+    const visited = new Set<number>([nodeId]);
+    const queue: Array<{ id: number; underSeal: boolean }> = [];
+    for (const childNuid of topology.getChildren(nodeId)) {
+      const cid = topology.symbols.getEntityId(childNuid);
+      if (cid >= 0 && !visited.has(cid)) {
+        visited.add(cid);
+        queue.push({ id: cid, underSeal: selfSealed });
+      }
+    }
+
+    let depthGuard = 0;
+    while (queue.length > 0 && depthGuard < 512) {
+      depthGuard += 1;
+      const cur = queue.shift()!;
+      const dBnd = boundaries.getBoundary(cur.id);
+      const isHiddenDesc = cur.underSeal || isBoundaryHiddenOrSealed(dBnd);
+      if (isHiddenDesc) {
+        secretTbdSum += dBnd.tbdSelfCount;
+      } else {
+        tbdSum += dBnd.tbdSelfCount;
+      }
+
+      const attenuatedPerm = Math.min(dBnd.causalPermMilli, selfBnd.causalPermMilli);
+      if (attenuatedPerm > 0 && dBnd.riskSelfMilli > 0) {
+        riskSum += Math.trunc((dBnd.riskSelfMilli * attenuatedPerm) / FIXED_SCALE);
+      }
+
+      for (const nextNuid of topology.getChildren(cur.id)) {
+        const nextId = topology.symbols.getEntityId(nextNuid);
+        if (nextId >= 0 && !visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push({ id: nextId, underSeal: isHiddenDesc });
+        }
+      }
+    }
+
+    const cappedRisk = Math.min(FIXED_SCALE, riskSum);
+    boundaries.setRollups(nodeId, {
+      tbdRollupCount: tbdSum + secretTbdSum,
+      secretTbdRollupCount: secretTbdSum,
+      riskRollupMilli: cappedRisk,
+    });
+    aggregateRiskMilli = Math.max(aggregateRiskMilli, cappedRisk);
+    totalTbdRollup += tbdSum + secretTbdSum;
+  }
+
+  if (rsp) {
+    const stimuli: Array<{ id: string; deltaPpm: number }> = [];
+    if (aggregateRiskMilli >= 250) {
+      stimuli.push({ id: 'cascade', deltaPpm: Math.min(350_000, aggregateRiskMilli * 300) });
+      stimuli.push({ id: 'urgency', deltaPpm: Math.min(300_000, aggregateRiskMilli * 250) });
+    }
+    if (totalTbdRollup > 0) {
+      stimuli.push({ id: 'unobserved', deltaPpm: Math.min(250_000, totalTbdRollup * 40_000) });
+    }
+    if (stimuli.length > 0) {
+      rsp.stimulateBatch(stimuli);
+    }
+  }
+
+  return { nodesProcessed: n, aggregateRiskMilli, totalTbdRollup };
+}
+
+function evalFsmGuardInArena(
+  guard: string,
+  nodeId: number,
+  arena: FactArena,
+  topology: FractalTopologyIndex,
+): boolean {
+  const nuid = arena.symbols.getEntityName(nodeId) ?? '';
+  const stateMap = arena.toFactStateForEntity(nodeId);
+  const rawClauses = guard.split(/\s+\bAND\b\s+/i).map((s) => s.trim()).filter(Boolean);
+
+  for (const clause of rawClauses) {
+    const tbdCheck = /^\$?([A-Za-z_][A-Za-z0-9_]*)\s+IS\s+TBD$/i.exec(clause);
+    if (tbdCheck) {
+      const f = arena.getFact(nodeId, arena.symbols.internKey(tbdCheck[1]));
+      if (f.kind !== FactKind.TBD) return false;
+      continue;
+    }
+    const notTbdCheck = /^\$?([A-Za-z_][A-Za-z0-9_]*)\s+IS\s+NOT\s+TBD$/i.exec(clause);
+    if (notTbdCheck) {
+      const f = arena.getFact(nodeId, arena.symbols.internKey(notTbdCheck[1]));
+      if (f.kind === FactKind.TBD || f.kind === FactKind.UNSET) return false;
+      continue;
+    }
+
+    const condNormalized = clause.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, '%$1%').replace(/==/g, '=');
+    const bindings: Record<string, number | string> = {};
+    for (const [k, v] of Object.entries(stateMap)) {
+      if (typeof v === 'number') bindings[k] = v;
+      else if (typeof v === 'boolean') bindings[k] = v ? 1 : 0;
+      else if (typeof v === 'string') bindings[k] = v;
+    }
+    const res = evaluateCondition(condNormalized, {
+      actor: nuid,
+      target: null,
+      self: nuid,
+      bindings,
+      topologyLookup: topology.toTopologyLookup(),
+    });
+    if (!res.value) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Advances all compiled `@FSM` state machines attached to `nodeId`, updating `FactArena`,
+ * `NodeBoundaryTable` permeabilities, and optional `MetacognitiveRspEngine` traces.
+ */
+export function stepNodeFsms(
+  nodeId: number,
+  arena: FactArena,
+  topology: FractalTopologyIndex,
+  boundaries: NodeBoundaryTable,
+  rsp?: MetacognitiveRspEngine,
+): Array<{ fsmId: string; from: string; to: string; actionsRun: string[] }> {
+  const fsms = boundaries.getNodeFsms(nodeId);
+  const transitionsApplied: Array<{ fsmId: string; from: string; to: string; actionsRun: string[] }> = [];
+
+  for (const fsm of fsms) {
+    for (const tr of fsm.def.transitions) {
+      if (tr.from.toLowerCase() !== fsm.currentState.toLowerCase()) continue;
+      if (!evalFsmGuardInArena(tr.guard, nodeId, arena, topology)) continue;
+
+      const actionsRun: string[] = [];
+      for (const act of tr.actions) {
+        const clean = act.trim();
+        if (!clean) continue;
+        actionsRun.push(clean);
+        const setCausal = /^set_causal_perm\s*\(\s*(\d+)\s*\)$/i.exec(clean);
+        if (setCausal) {
+          boundaries.setStateAndPerms(nodeId, { causalPermMilli: Number(setCausal[1]) });
+          continue;
+        }
+        const setEpistemic = /^set_epistemic_perm\s*\(\s*(\d+)\s*\)$/i.exec(clean);
+        if (setEpistemic) {
+          boundaries.setStateAndPerms(nodeId, { epistemicPermMilli: Number(setEpistemic[1]) });
+          continue;
+        }
+        const stim = /^stimulate\s*\(\s*#?([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(-?\d+)\s*\)$/i.exec(clean);
+        if (stim && rsp) {
+          rsp.stimulate(stim[1], Number(stim[2]));
+          continue;
+        }
+        const low = clean.toLowerCase();
+        if (low === 'isolate' || low === 'isolate_envelope') {
+          boundaries.setStateAndPerms(nodeId, {
+            state: 'isolated',
+            epistemicPermMilli: 0,
+            causalPermMilli: 0,
+            kineticPermMilli: 0,
+          });
+        } else if (low === 'seal' || low === 'seal_envelope') {
+          boundaries.setStateAndPerms(nodeId, {
+            state: 'sealed',
+            epistemicPermMilli: 0,
+          });
+        } else if (low === 'open' || low === 'open_envelope' || low === 'recover') {
+          boundaries.setStateAndPerms(nodeId, {
+            state: 'open',
+            epistemicPermMilli: FIXED_SCALE,
+            causalPermMilli: FIXED_SCALE,
+            kineticPermMilli: FIXED_SCALE,
+          });
+        } else {
+          arena.setBool(nodeId, arena.symbols.internKey(`fsm_action:${low}`), true, {
+            authority: FactAuthority.RUNTIME,
+            visibility: FactVisibilityCode.PUBLIC,
+          });
+        }
+      }
+
+      const prevState = fsm.currentState;
+      fsm.currentState = tr.to;
+      arena.setSymbol(nodeId, arena.symbols.internKey(`fsm:${fsm.id}`), tr.to, {
+        authority: FactAuthority.RUNTIME,
+        visibility: FactVisibilityCode.PUBLIC,
+      });
+      transitionsApplied.push({ fsmId: fsm.id, from: prevState, to: tr.to, actionsRun });
+      break;
+    }
+  }
+
+  return transitionsApplied;
+}

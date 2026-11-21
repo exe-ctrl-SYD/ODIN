@@ -4,6 +4,7 @@
 import { parseLoreScript } from '../lorescript/parseLoreScript';
 import { evaluateRuleset } from '../lorescript/loreScriptRuleset';
 import type { ActionCard } from '../time/types';
+import type { ActionDefinition, FactEffect, FactPredicate, FactValue } from './contracts';
 
 const TARGET_SIGS = ['SPL', 'BIA', 'MEC', 'IMA'];
 
@@ -126,6 +127,280 @@ export function compileCanvasAbilities(cards: Record<string, any>): ActionCard[]
     };
 
     actions.push(action);
+  }
+
+  return actions;
+}
+
+// ── Domain-General LoreScript @ACT -> STRIPS GOAP Action Compiler ─────────────
+
+export interface CompiledLoreGoapAction extends ActionDefinition {
+  name: string;
+  domain: string;
+  tags: string[];
+  loreScriptSource: string;
+}
+
+export function parseFactScalar(raw: string): FactValue {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  const low = s.toLowerCase();
+  if (low === 'true') return true;
+  if (low === 'false') return false;
+  if (low === 'null') return null;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  return s;
+}
+
+export function splitClauseList(raw: string): string[] {
+  const items: string[] = [];
+  let cur = '';
+  let inQuotes: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if ((ch === '"' || ch === "'") && raw[i - 1] !== '\\') {
+      if (inQuotes === ch) inQuotes = null;
+      else if (!inQuotes) inQuotes = ch;
+      cur += ch;
+      continue;
+    }
+    if (!inQuotes && (ch === ',' || ch === ';')) {
+      if (cur.trim()) items.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) items.push(cur.trim());
+  return items;
+}
+
+export function parseFactPredicateToken(raw: string): FactPredicate | null {
+  const s = raw.trim();
+  if (!s) return null;
+
+  const negMatch = /^(?:!|not\s+)([A-Za-z_][A-Za-z0-9_.:-]*)$/i.exec(s);
+  if (negMatch) {
+    return { fact: negMatch[1], operator: 'falsy' };
+  }
+
+  const cmpMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)\s*(==|!=|>=|<=|=|>|<)\s*(.+)$/.exec(s);
+  if (cmpMatch) {
+    const fact = cmpMatch[1];
+    const opRaw = cmpMatch[2];
+    const value = parseFactScalar(cmpMatch[3]);
+    const operator: FactPredicate['operator'] =
+      opRaw === '==' || opRaw === '='
+        ? 'equals'
+        : opRaw === '!='
+          ? 'not_equals'
+          : opRaw === '>='
+            ? 'greater_than_or_equal'
+            : opRaw === '<='
+              ? 'less_than_or_equal'
+              : opRaw === '>'
+                ? 'greater_than'
+                : 'less_than';
+    return { fact, operator, value };
+  }
+
+  const identMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)$/.exec(s);
+  if (identMatch) {
+    return { fact: identMatch[1], operator: 'truthy' };
+  }
+  return null;
+}
+
+export function parseFactEffectToken(raw: string): FactEffect | null {
+  const s = raw.trim();
+  if (!s) return null;
+
+  const remMatch = /^(?:remove|unset|!)\s*([A-Za-z_][A-Za-z0-9_.:-]*)$/i.exec(s);
+  if (remMatch) {
+    return { fact: remMatch[1], operation: 'remove' };
+  }
+
+  const incDecMatch = /^(?:(?:inc|dec)\s+)?([A-Za-z_][A-Za-z0-9_.:-]*)\s*(\+=|-=)\s*(-?\d+(?:\.\d+)?)$/i.exec(s);
+  if (incDecMatch) {
+    const fact = incDecMatch[1];
+    const num = Number(incDecMatch[3]);
+    if (!Number.isFinite(num)) return null;
+    const isDec = incDecMatch[2] === '-=' || /^dec\b/i.test(s);
+    return { fact, operation: 'increment', value: isDec ? -num : num };
+  }
+
+  const setMatch = /^(?:set\s+)?([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(.+)$/i.exec(s);
+  if (setMatch) {
+    return { fact: setMatch[1], operation: 'set', value: parseFactScalar(setMatch[2]) };
+  }
+
+  const bareMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)$/.exec(s);
+  if (bareMatch) {
+    return { fact: bareMatch[1], operation: 'set', value: true };
+  }
+  return null;
+}
+
+/**
+ * Compiles domain-general LoreScript `@ACT:<id> { ... }` blocks and inline
+ * `(|goap_pre: ..., goap_eff: ...|)` directives into STRIPS `ActionDefinition`s
+ * directly executable by `planGoal`.
+ */
+export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAction[] {
+  if (!source || typeof source !== 'string') return [];
+  const actions: CompiledLoreGoapAction[] = [];
+  const seenIds = new Set<string>();
+
+  const actHeaderRe = /@ACT\s*:\s*([A-Za-z0-9_.:-]+)(?:\s+"([^"]+)")?\s*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = actHeaderRe.exec(source)) !== null) {
+    const actId = m[1].trim();
+    const headerTitle = m[2]?.trim();
+    const openBraceIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let inQuotes: string | null = null;
+    let closeBraceIdx = -1;
+    for (let i = openBraceIdx; i < source.length; i += 1) {
+      const ch = source[i];
+      if ((ch === '"' || ch === "'") && source[i - 1] !== '\\') {
+        if (inQuotes === ch) inQuotes = null;
+        else if (!inQuotes) inQuotes = ch;
+        continue;
+      }
+      if (inQuotes) continue;
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closeBraceIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeBraceIdx === -1) continue;
+
+    const rawBlock = source.slice(m.index, closeBraceIdx + 1);
+    const body = source.slice(openBraceIdx + 1, closeBraceIdx);
+    let name = headerTitle ?? actId;
+    let domain = 'general';
+    let cost = 1;
+    const tags: string[] = [];
+    const preconditions: FactPredicate[] = [];
+    const effects: FactEffect[] = [];
+
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('//')) continue;
+      const colonIdx = line.indexOf(':');
+      if (colonIdx < 0) continue;
+      const key = line.slice(0, colonIdx).trim().toLowerCase();
+      const val = line.slice(colonIdx + 1).trim();
+
+      if (key === 'name' || key === 'label') {
+        name = String(parseFactScalar(val));
+      } else if (key === 'domain') {
+        domain = String(parseFactScalar(val));
+      } else if (key === 'cost') {
+        const parsedCost = Number(val);
+        if (Number.isFinite(parsedCost) && parsedCost >= 0) cost = parsedCost;
+      } else if (key === 'tags') {
+        for (const t of val.split(',').map((x) => x.trim()).filter(Boolean)) {
+          tags.push(t.replace(/^#/, ''));
+        }
+      } else if (key === 'pre' || key === 'precondition' || key === 'preconditions') {
+        for (const clause of splitClauseList(val)) {
+          const pred = parseFactPredicateToken(clause);
+          if (pred) preconditions.push(pred);
+        }
+      } else if (key === 'eff' || key === 'effect' || key === 'effects') {
+        for (const clause of splitClauseList(val)) {
+          const eff = parseFactEffectToken(clause);
+          if (eff) effects.push(eff);
+        }
+      }
+    }
+
+    if (!seenIds.has(actId)) {
+      seenIds.add(actId);
+      actions.push({
+        id: actId,
+        name,
+        domain,
+        cost,
+        tags,
+        preconditions,
+        effects,
+        loreScriptSource: rawBlock,
+      });
+    }
+    actHeaderRe.lastIndex = closeBraceIdx + 1;
+  }
+
+  return actions;
+}
+
+/**
+ * Extracts domain-general GOAP `ActionDefinition`s from any card collection
+ * (supports `@ACT:<id> { ... }` blocks and inline `(|goap_pre: ..., goap_eff: ...|)` attributes).
+ */
+export function compileCardGoapActions(
+  cards: Record<string, any> | Iterable<any>,
+): CompiledLoreGoapAction[] {
+  const list = Symbol.iterator in Object(cards)
+    ? Array.from(cards as Iterable<any>)
+    : Object.values(cards as Record<string, any>);
+  const actions: CompiledLoreGoapAction[] = [];
+  const seenIds = new Set<string>();
+
+  for (const card of list) {
+    if (!card || card.deleted || typeof card.content !== 'string' || !card.content.trim()) continue;
+
+    for (const act of compileLoreScriptGoapActions(card.content)) {
+      if (!seenIds.has(act.id)) {
+        seenIds.add(act.id);
+        actions.push(act);
+      }
+    }
+
+    const tokens = parseLoreScript(card.content);
+    for (const tok of tokens) {
+      if (tok.kind !== 'attribute_block') continue;
+      const attrs = tok.attributes;
+      const hasGoap = Boolean(attrs['goap_pre'] || attrs['goap_eff'] || attrs['act_id']);
+      const isAction = attrs['is_action'] === 'true' || attrs['is_action'] === '1' || hasGoap;
+      if (!isAction || !hasGoap) continue;
+
+      const id = String(attrs['act_id'] ?? card.nuid ?? card.id ?? `act_${actions.length + 1}`).trim();
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const preconditions: FactPredicate[] = [];
+      for (const clause of splitClauseList(attrs['goap_pre'] ?? '')) {
+        const pred = parseFactPredicateToken(clause);
+        if (pred) preconditions.push(pred);
+      }
+      const effects: FactEffect[] = [];
+      for (const clause of splitClauseList(attrs['goap_eff'] ?? '')) {
+        const eff = parseFactEffectToken(clause);
+        if (eff) effects.push(eff);
+      }
+      const costVal = Number(attrs['goap_cost'] ?? 1);
+      actions.push({
+        id,
+        name: String(attrs['act_name'] ?? card.title ?? id),
+        domain: String(attrs['domain'] ?? 'general'),
+        cost: Number.isFinite(costVal) && costVal >= 0 ? costVal : 1,
+        tags: Array.isArray(card.tags) ? [...card.tags] : [],
+        preconditions,
+        effects,
+        loreScriptSource: tok.raw,
+      });
+    }
   }
 
   return actions;

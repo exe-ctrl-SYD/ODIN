@@ -1,7 +1,7 @@
 // @target: /artifacts/canvas-app/src/lib/textacyProseEngine.ts [1-620] | @lang: typescript | @theory: Computational Linguistics, Dependency Grammar & Textacy Information Extraction
 // @intent: Implements deterministic Textacy-style linguistic prose analysis (POS tagging, Noun Chunks, SVO Triples, Coreference Resolution, Direct Quotations, and SGRank Keyterms) to build LoreScript context directly from natural language rules.
 
-import { classifyEntitySig, SIG_LOOKUP } from '@workspace/core';
+import { classifyEntitySig, getDefaultYggdrasilLexicon, SIG_LOOKUP } from '@workspace/core';
 
 export type POSCategory =
   | 'PROPN'
@@ -142,7 +142,7 @@ const SPEECH_CUE_VERBS = new Set([
 ]);
 
 // High-signal transitive action verbs and their normalized LoreScript lemmas
-const VERB_LEMMA_MAP: Record<string, string> = {
+const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
   guards: 'guards', guarded: 'guards', guarding: 'guards', guard: 'guards',
   commands: 'commands', commanded: 'commands', commanding: 'commands', command: 'commands',
   leads: 'leads', led: 'leads', leading: 'leads', lead: 'leads',
@@ -229,7 +229,11 @@ const VERB_LEMMA_MAP: Record<string, string> = {
   envelops: 'envelops', enveloped: 'envelops', enveloping: 'envelops',
   harbors: 'harbors', harbored: 'harbors', harboring: 'harbors',
   overlooks: 'overlooks', overlooked: 'overlooks', overlooking: 'overlooks',
-};
+});
+
+function lookupVerbLemma(word: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(VERB_LEMMA_MAP, word) ? VERB_LEMMA_MAP[word] : undefined;
+}
 
 const HONORIFIC_PREFIXES = new Set([
   'captain', 'lord', 'lady', 'king', 'queen', 'prince', 'princess', 'duke', 'duchess',
@@ -364,7 +368,10 @@ export function segmentProseSentences(text: string): string[] {
 
 export function lemmatizeVerb(word: string): string {
   const lower = word.toLowerCase().replace(/[^a-z]/g, '');
-  if (VERB_LEMMA_MAP[lower]) return VERB_LEMMA_MAP[lower];
+  const mapped = lookupVerbLemma(lower);
+  if (mapped) return mapped;
+  const lexHit = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
+  if (lexHit && lexHit.pos === 'VERB') return lexHit.lemma;
   if (lower.endsWith('ied') && lower.length > 4) return lower.slice(0, -3) + 'y';
   if (lower.endsWith('ies') && lower.length > 4) return lower.slice(0, -3) + 'y';
   if (lower.endsWith('ed') && lower.length > 4) return lower.slice(0, -2);
@@ -375,7 +382,7 @@ export function lemmatizeVerb(word: string): string {
 }
 
 function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
-  if (VERB_LEMMA_MAP[lower] || SPEECH_CUE_VERBS.has(lower)) return true;
+  if (lookupVerbLemma(lower) || SPEECH_CUE_VERBS.has(lower)) return true;
   if (prevToken && (prevToken.pos === 'AUX' || prevToken.lower === 'to')) return true;
   if (
     (lower.endsWith('ed') || lower.endsWith('ing') || lower.endsWith('ize') || lower.endsWith('ises') || lower.endsWith('ates')) &&
@@ -447,13 +454,25 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
     } else if (looksLikeAdjective(lower)) {
       pos = 'ADJ';
     } else {
-      pos = 'NOUN';
+      const lexHit = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
+      pos =
+        lexHit && ['NOUN', 'VERB', 'ADJ', 'ADV', 'ADP', 'PRON', 'DET'].includes(lexHit.pos)
+          ? (lexHit.pos as POSCategory)
+          : 'NOUN';
     }
+
+    const lexEntry = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
+    const resolvedLemma =
+      pos === 'VERB'
+        ? lemmatizeVerb(lower)
+        : lexEntry && (pos === 'NOUN' || pos === 'ADJ')
+          ? lexEntry.lemma
+          : lower;
 
     tokens.push({
       text: clean,
       lower,
-      lemma: pos === 'VERB' ? lemmatizeVerb(lower) : lower,
+      lemma: resolvedLemma,
       pos,
       index: tokens.length,
       isCapitalized: isCap,
@@ -586,7 +605,7 @@ function isSalientEntityPhrase(phrase: string): boolean {
   ]);
   if (INVALID_TRAILING_WORDS.has(lastLower)) return false;
 
-  if (VERB_LEMMA_MAP[lastLower] || SPEECH_CUE_VERBS.has(lastLower) || (lastLower.endsWith('ly') && lastLower.length > 4)) {
+  if (lookupVerbLemma(lastLower) || SPEECH_CUE_VERBS.has(lastLower) || (lastLower.endsWith('ly') && lastLower.length > 4)) {
     return false;
   }
   // Reject possessive + lowercase abstract noun fragments (e.g. "Umbra's consciousness")
@@ -753,7 +772,7 @@ export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[
           .map(t => t.text)
           .join(' ');
 
-        const baseLemma = VERB_LEMMA_MAP[tok.lower] || tok.lemma;
+        const baseLemma = lookupVerbLemma(tok.lower) || tok.lemma;
         const predicate = prep && !['the', 'a'].includes(prep) && !baseLemma.includes('_')
           ? `${baseLemma}_${prep}`
           : baseLemma;
@@ -787,6 +806,9 @@ export function inferNounChunkSig(chunkText: string, headLower: string, prepBefo
   if (LOCATION_HEAD_NOUNS.has(headLower)) return 'LOC';
   if (ARTIFACT_HEAD_NOUNS.has(headLower)) return 'ITM';
   if (CREATURE_HEAD_NOUNS.has(headLower)) return 'BEI';
+
+  const lexTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
+  if (lexTaxon && lexTaxon.sig && lexTaxon.sig !== 'CPT') return lexTaxon.sig;
 
   if (prepBefore && ['in', 'at', 'inside', 'into', 'across', 'through', 'towards', 'near', 'beneath'].includes(prepBefore)) {
     if (/^[A-Z]/.test(words[0])) return 'LOC';
@@ -1109,5 +1131,231 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
     entities,
     loreScriptContext,
     loreScriptSummary: loreScriptContext,
+  };
+}
+
+export interface ChunkedProseOptions {
+  maxChunkChars?: number;
+  maxChunks?: number;
+  maxEntities?: number;
+}
+
+export interface ChunkedTextacyProseAnalysis extends TextacyProseAnalysis {
+  chunkCount: number;
+  sampledChars: number;
+  totalChars: number;
+}
+
+function splitParagraphChunks(text: string, maxChunkChars: number): string[] {
+  const normalized = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
+  const paragraphs = normalized.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  if (paragraphs.length === 0) return [normalized.slice(0, maxChunkChars)];
+
+  const chunks: string[] = [];
+  let current = '';
+  for (const para of paragraphs) {
+    if (para.length > maxChunkChars) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      for (let off = 0; off < para.length; off += maxChunkChars) {
+        chunks.push(para.slice(off, off + maxChunkChars));
+      }
+      continue;
+    }
+    const candidate = current ? `${current}\n\n${para}` : para;
+    if (candidate.length > maxChunkChars && current) {
+      chunks.push(current);
+      current = para;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * Memory-safe, chapter/paragraph-chunked Textacy analyzer for full books and large papers
+ * inside Odin's 96 MB heap budget. Samples evenly across the document when chunk count exceeds `maxChunks`.
+ */
+export function analyzeLargeProseInChunks(
+  text: string,
+  options: ChunkedProseOptions = {},
+): ChunkedTextacyProseAnalysis {
+  const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
+  const maxChunks = Math.max(1, Math.trunc(options.maxChunks ?? 12));
+  const maxEntities = Math.max(1, Math.trunc(options.maxEntities ?? 60));
+  const totalChars = text.length;
+
+  if (totalChars <= maxChunkChars) {
+    const single = analyzeProseWithTextacy(text);
+    return {
+      ...single,
+      chunkCount: 1,
+      sampledChars: totalChars,
+      totalChars,
+    };
+  }
+
+  const allChunks = splitParagraphChunks(text, maxChunkChars);
+  let selectedChunks: string[];
+  if (allChunks.length <= maxChunks) {
+    selectedChunks = allChunks;
+  } else {
+    selectedChunks = [];
+    for (let i = 0; i < maxChunks; i += 1) {
+      const idx = Math.min(allChunks.length - 1, Math.floor((i * (allChunks.length - 1)) / Math.max(1, maxChunks - 1)));
+      selectedChunks.push(allChunks[idx]);
+    }
+  }
+
+  let sentenceCount = 0;
+  let tokenCount = 0;
+  let sampledChars = 0;
+  const entityMap = new Map<string, TextacyExtractedEntity>();
+  const svoSeen = new Set<string>();
+  const svoTriples: TextacySVOTriple[] = [];
+  const chunkMap = new Map<string, TextacyNounChunk>();
+  const quoteSeen = new Set<string>();
+  const quotations: TextacyQuotation[] = [];
+  const keytermMap = new Map<string, TextacyKeyterm>();
+
+  for (const chunk of selectedChunks) {
+    sampledChars += chunk.length;
+    const res = analyzeProseWithTextacy(chunk);
+    sentenceCount += res.sentenceCount;
+    tokenCount += res.tokenCount;
+
+    for (const triple of res.svoTriples) {
+      const k = `${triple.subject.toLowerCase()}|${triple.predicate}|${triple.object.toLowerCase()}`;
+      if (!svoSeen.has(k)) {
+        svoSeen.add(k);
+        svoTriples.push(triple);
+      }
+    }
+
+    for (const nc of res.nounChunks) {
+      const k = nc.text.toLowerCase();
+      const prev = chunkMap.get(k);
+      if (prev) prev.count += nc.count;
+      else chunkMap.set(k, { ...nc, modifiers: [...nc.modifiers] });
+    }
+
+    for (const q of res.quotations) {
+      const k = `${q.speaker.toLowerCase()}|${q.quotation}`;
+      if (!quoteSeen.has(k)) {
+        quoteSeen.add(k);
+        quotations.push(q);
+      }
+    }
+
+    for (const kt of res.keyterms) {
+      const k = kt.term.toLowerCase();
+      const prev = keytermMap.get(k);
+      if (prev) {
+        prev.score = Math.max(prev.score, kt.score);
+        prev.count += kt.count;
+      } else {
+        keytermMap.set(k, { ...kt });
+      }
+    }
+
+    for (const ent of res.entities) {
+      const key = ent.name.trim().toLowerCase();
+      const prev = entityMap.get(key);
+      if (!prev) {
+        entityMap.set(key, {
+          ...ent,
+          rolesAndTitles: [...ent.rolesAndTitles],
+          adjectives: [...ent.adjectives],
+          actionsPerformed: [...ent.actionsPerformed],
+          actionsReceived: [...ent.actionsReceived],
+          associatedItems: [...ent.associatedItems],
+          associatedLocations: [...ent.associatedLocations],
+          quotations: [...ent.quotations],
+          evidenceSentences: [...ent.evidenceSentences],
+          rspTraces: [...ent.rspTraces],
+          fields: { ...ent.fields },
+        });
+      } else {
+        if (ent.confidence > prev.confidence) {
+          prev.confidence = ent.confidence;
+          prev.sig = ent.sig;
+          prev.sigLabel = ent.sigLabel;
+          prev.category = ent.category;
+          prev.color = ent.color;
+        }
+        const mergeStr = (target: string[], incoming: string[], cap = 16) => {
+          for (const item of incoming) {
+            if (target.length >= cap) break;
+            if (!target.includes(item)) target.push(item);
+          }
+        };
+        mergeStr(prev.rolesAndTitles, ent.rolesAndTitles, 10);
+        mergeStr(prev.adjectives, ent.adjectives, 12);
+        mergeStr(prev.associatedItems, ent.associatedItems, 12);
+        mergeStr(prev.associatedLocations, ent.associatedLocations, 12);
+        mergeStr(prev.quotations, ent.quotations, 8);
+        mergeStr(prev.evidenceSentences, ent.evidenceSentences, 5);
+        for (const ap of ent.actionsPerformed) {
+          if (prev.actionsPerformed.length >= 20) break;
+          if (!prev.actionsPerformed.some((x) => x.verb === ap.verb && x.target === ap.target)) {
+            prev.actionsPerformed.push(ap);
+          }
+        }
+        for (const ar of ent.actionsReceived) {
+          if (prev.actionsReceived.length >= 20) break;
+          if (!prev.actionsReceived.some((x) => x.source === ar.source && x.verb === ar.verb)) {
+            prev.actionsReceived.push(ar);
+          }
+        }
+        for (const [fk, fv] of Object.entries(ent.fields)) {
+          if (!prev.fields[fk] && fv) prev.fields[fk] = fv;
+        }
+      }
+    }
+  }
+
+  const entities = Array.from(entityMap.values())
+    .sort((a, b) => {
+      const evDiff = b.evidenceSentences.length - a.evidenceSentences.length;
+      if (evDiff !== 0) return evDiff;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return a.name.localeCompare(b.name);
+    })
+    .slice(0, maxEntities);
+
+  const keyterms = Array.from(keytermMap.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 24);
+  const nounChunks = Array.from(chunkMap.values()).slice(0, 120);
+
+  const contextLines: string[] = [
+    `# TEXTACY CHUNKED BOOK CONTEXT (Chunks: ${selectedChunks.length} | Sentences: ${sentenceCount} | Triples: ${svoTriples.length})`,
+    keyterms.length > 0 ? `(|keyterms: "${keyterms.slice(0, 6).map(k => k.term).join(', ')}"|)` : '',
+    '',
+    ...entities.map(e => `@${e.sigLabel.replace(/[^a-zA-Z0-9]/g, '') || e.sig}:[${e.name}] #${e.sig.toLowerCase()}`),
+    '',
+    ...svoTriples.slice(0, 120).map(t => `[[${t.subject}]] >>${t.predicate}>> [[${t.object}]]`),
+    ...quotations.slice(0, 40).map(q => `? "${q.quotation}" -> [[${q.speaker}]]`),
+  ].filter(Boolean);
+
+  const loreScriptContext = contextLines.join('\n');
+  return {
+    engine: 'textacy-linguistic-v1',
+    sentenceCount,
+    tokenCount,
+    svoTriples,
+    nounChunks,
+    quotations,
+    keyterms,
+    entities,
+    loreScriptContext,
+    loreScriptSummary: loreScriptContext,
+    chunkCount: selectedChunks.length,
+    sampledChars,
+    totalChars,
   };
 }

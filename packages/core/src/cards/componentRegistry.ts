@@ -3,18 +3,40 @@
 
 import rawCatalogV2 from './toolkit-catalog.v2.json';
 import { resolveSigil } from './nuid';
+import {
+  getDefaultTemplateForSig,
+  isShadowTemplate,
+  isShadowTemplateFieldKey,
+  resolveTemplateField,
+  TEMPLATE_ID_TO_COMPONENT_ID,
+} from './templateRegistry';
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
-import type { FieldVisibility } from '../persistence/store';
+import type { CoreFieldMeta, FieldVisibility } from '../persistence/store';
 
 export interface CatalogV2FieldDef {
   key: string;
   label: string;
-  type: 'text' | 'richtext' | 'int' | 'bool' | 'enum' | 'ref' | 'list' | 'date';
+  type:
+    | 'text'
+    | 'richtext'
+    | 'int'
+    | 'number'
+    | 'bool'
+    | 'enum'
+    | 'ref'
+    | 'link'
+    | 'list'
+    | 'checklist'
+    | 'date';
   multiline?: boolean;
   guidance?: string;
   originSig: string;
   canonicalSlot: string | null;
   aliases: string[];
+  path?: string;
+  templateId?: string;
+  linksTo?: string[];
+  shadowFlag?: boolean;
 }
 
 export interface CatalogV2ComponentDef {
@@ -39,6 +61,12 @@ export interface CatalogV2PresetDef {
   label: string;
   category: string;
   sourceHeading?: string;
+  templateId?: string;
+  templateIds?: string[];
+  kind?: string;
+  domains?: string[];
+  purpose?: string;
+  componentOf?: string;
   components: string[];
   optional: string[];
   extensions: Record<string, string[]>;
@@ -69,6 +97,7 @@ export const CATALOG_V2: CatalogV2Payload = rawCatalogV2 as unknown as CatalogV2
 const componentsById = new Map<string, CatalogV2ComponentDef>();
 const componentsByLowerRef = new Map<string, CatalogV2ComponentDef>();
 const fieldOwnerByKey = new Map<string, { componentId: string; field: CatalogV2FieldDef }>();
+const fieldByPathLower = new Map<string, { componentId: string; field: CatalogV2FieldDef }>();
 
 for (const comp of CATALOG_V2.components) {
   componentsById.set(comp.id, comp);
@@ -77,6 +106,12 @@ for (const comp of CATALOG_V2.components) {
   componentsByLowerRef.set(comp.name.toLowerCase(), comp);
   for (const field of comp.fields) {
     fieldOwnerByKey.set(field.key.toLowerCase(), { componentId: comp.id, field });
+    if (field.path) {
+      fieldByPathLower.set(field.path.toLowerCase(), { componentId: comp.id, field });
+      if (!fieldOwnerByKey.has(field.path.toLowerCase())) {
+        fieldOwnerByKey.set(field.path.toLowerCase(), { componentId: comp.id, field });
+      }
+    }
   }
 }
 
@@ -113,6 +148,7 @@ export interface DerivedComponentInstance {
 export interface DerivedEntityComponents {
   nuid: string;
   presetSig: string;
+  templateId?: string;
   playEnabled: boolean;
   shadowEnabled: boolean;
   components: Record<string, DerivedComponentInstance>;
@@ -151,6 +187,7 @@ const NON_COMPONENT_META_KEYS = new Set([
   'adjacentnodes',
   'inventory',
   'sub_entities',
+  'template_id',
 ]);
 
 function parseInlineComponentClauses(content: string): Array<{ op: '+' | '-'; compRef: string }> {
@@ -186,11 +223,13 @@ export function deriveEntityComponentsOnRead(
   card: {
     id?: string | number;
     nuid?: string;
+    templateId?: string | null;
     title?: string;
     type?: string;
     sig?: string;
     content?: string;
     fields?: Record<string, unknown>;
+    fieldMeta?: Record<string, CoreFieldMeta>;
     components?: Record<
       string,
       {
@@ -212,6 +251,12 @@ export function deriveEntityComponentsOnRead(
   const fields = normalizeFieldBag(card.fields);
   const presetSig = resolveSigil(card.sig || card.type || (fields.sig as string) || (fields.type as string) || 'LOR');
   const nuid = String(card.nuid || fields.nexus_uid || fields.nuid || card.id || card.title || 'UNKN');
+  const resolvedTemplateId =
+    (typeof card.templateId === 'string' && card.templateId.trim()
+      ? card.templateId.trim()
+      : typeof fields.template_id === 'string' && fields.template_id.trim()
+        ? fields.template_id.trim()
+        : undefined) ?? getDefaultTemplateForSig(presetSig)?.id;
   const preset = CATALOG_V2.presets[presetSig];
 
   const activeSet = new Set<string>(['core.Identity']);
@@ -219,6 +264,9 @@ export function deriveEntityComponentsOnRead(
     for (const cid of preset.components) {
       activeSet.add(cid);
     }
+  }
+  if (resolvedTemplateId && TEMPLATE_ID_TO_COMPONENT_ID[resolvedTemplateId]) {
+    activeSet.add(TEMPLATE_ID_TO_COMPONENT_ID[resolvedTemplateId]);
   }
 
   // Inline `(|components: +X, -Y|)` facets
@@ -262,6 +310,39 @@ export function deriveEntityComponentsOnRead(
     if (owner) {
       activeSet.add(owner.componentId);
       ensureBucket(owner.componentId)[key] = value;
+      continue;
+    }
+
+    const metaPath = card.fieldMeta?.[key]?.templatePath?.toLowerCase();
+    if (metaPath) {
+      const metaOwner = fieldByPathLower.get(metaPath);
+      if (metaOwner) {
+        activeSet.add(metaOwner.componentId);
+        ensureBucket(metaOwner.componentId)[key] = value;
+        continue;
+      }
+    }
+
+    const tplField = resolveTemplateField(resolvedTemplateId ?? presetSig, key);
+    if (tplField) {
+      const tplOwner = fieldByPathLower.get(tplField.path.toLowerCase());
+      const cid =
+        tplOwner?.componentId ??
+        (tplField.shadow
+          ? tplField.templateId === 'sexuality-profile'
+            ? 'core.Intimacy'
+            : 'core.Shadow'
+          : undefined);
+      if (cid) {
+        activeSet.add(cid);
+        ensureBucket(cid)[key] = value;
+        continue;
+      }
+    }
+
+    if (card.fieldMeta?.[key]?.shadow || isShadowTemplateFieldKey(lowerKey)) {
+      activeSet.add('core.Shadow');
+      ensureBucket('core.Shadow')[key] = value;
       continue;
     }
 
@@ -324,6 +405,7 @@ export function deriveEntityComponentsOnRead(
   return {
     nuid,
     presetSig,
+    ...(resolvedTemplateId ? { templateId: resolvedTemplateId } : {}),
     playEnabled,
     shadowEnabled,
     components,
@@ -335,11 +417,13 @@ export function hasEntityComponent(
   card: {
     id?: string | number;
     nuid?: string;
+    templateId?: string | null;
     title?: string;
     type?: string;
     sig?: string;
     content?: string;
     fields?: Record<string, unknown>;
+    fieldMeta?: Record<string, CoreFieldMeta>;
   },
   componentRef: string,
   options: DeriveComponentsOptions = {},
@@ -465,31 +549,38 @@ function findMatchingFieldsInComponent(
   inst: DerivedComponentInstance,
   fieldQueryLower: string,
   presetSig: string,
-): Array<{ componentId: string; fieldKey: string; canonicalSlot: string | null; defMatch: CatalogV2FieldDef | null }> {
+  resolvedTemplateId?: string,
+): Array<{ componentId: string; fieldKey: string; canonicalSlot: string | null; defMatch: CatalogV2FieldDef | null; present: boolean }> {
   const matches: Array<{
     componentId: string;
     fieldKey: string;
     canonicalSlot: string | null;
     defMatch: CatalogV2FieldDef | null;
+    present: boolean;
   }> = [];
 
   for (const f of def.fields) {
     // Only consider catalog fields belonging to the entity's preset OR actually present on the entity OR canonical slots
     const isPresentOnEntity = Object.prototype.hasOwnProperty.call(inst.fields, f.key);
+    if (!isPresentOnEntity && f.templateId && resolvedTemplateId && f.originSig === presetSig && f.templateId !== resolvedTemplateId) {
+      continue;
+    }
     const belongsToPreset = f.originSig === presetSig || f.originSig === 'CORE' || f.originSig === def.originSig;
     if (!isPresentOnEntity && !belongsToPreset && !f.canonicalSlot) {
       continue;
     }
 
     const matchesKey = f.key.toLowerCase() === fieldQueryLower;
+    const matchesPath = Boolean(f.path && f.path.toLowerCase() === fieldQueryLower);
     const matchesSlot = f.canonicalSlot !== null && f.canonicalSlot.toLowerCase() === fieldQueryLower;
     const matchesAlias = f.aliases.some((a) => a.toLowerCase() === fieldQueryLower);
-    if (matchesKey || matchesSlot || matchesAlias) {
+    if (matchesKey || matchesPath || matchesSlot || matchesAlias) {
       matches.push({
         componentId: def.id,
         fieldKey: f.key,
         canonicalSlot: f.canonicalSlot,
         defMatch: f,
+        present: isPresentOnEntity,
       });
     }
   }
@@ -499,17 +590,51 @@ function findMatchingFieldsInComponent(
     if (matches.some((m) => m.fieldKey === existingKey)) continue;
     const lowerKey = existingKey.toLowerCase();
     const shortStripped = lowerKey.replace(/^[a-z]{3}_(?:x_)?/, '');
-    if (lowerKey === fieldQueryLower || shortStripped === fieldQueryLower) {
+    const lastSegment = lowerKey.includes('.') ? lowerKey.slice(lowerKey.lastIndexOf('.') + 1) : '';
+    if (lowerKey === fieldQueryLower || shortStripped === fieldQueryLower || lastSegment === fieldQueryLower) {
       matches.push({
         componentId: def.id,
         fieldKey: existingKey,
         canonicalSlot: null,
         defMatch: null,
+        present: true,
       });
     }
   }
 
+  matches.sort((a, b) => Number(b.present) - Number(a.present));
   return matches;
+}
+
+function readFieldValueFromInstance(
+  inst: DerivedComponentInstance,
+  fieldKey: string,
+  defMatch: CatalogV2FieldDef | null,
+  canonicalSlot: string | null,
+  defId: string,
+  cardTitle?: string,
+): unknown {
+  if (Object.prototype.hasOwnProperty.call(inst.fields, fieldKey)) {
+    return inst.fields[fieldKey];
+  }
+  if (defMatch) {
+    if (defMatch.path && Object.prototype.hasOwnProperty.call(inst.fields, defMatch.path)) {
+      return inst.fields[defMatch.path];
+    }
+    for (const alias of defMatch.aliases) {
+      if (Object.prototype.hasOwnProperty.call(inst.fields, alias)) {
+        return inst.fields[alias];
+      }
+      const prefixed = `${defMatch.originSig.toLowerCase()}_${alias}`;
+      if (Object.prototype.hasOwnProperty.call(inst.fields, prefixed)) {
+        return inst.fields[prefixed];
+      }
+    }
+  }
+  if (defId === 'core.Identity' && canonicalSlot === 'name') {
+    return cardTitle ?? '';
+  }
+  return undefined;
 }
 
 /**
@@ -520,11 +645,13 @@ export function resolveEntityField(
   card: {
     id?: string | number;
     nuid?: string;
+    templateId?: string | null;
     title?: string;
     type?: string;
     sig?: string;
     content?: string;
     fields?: Record<string, unknown>;
+    fieldMeta?: Record<string, CoreFieldMeta>;
     components?: Record<
       string,
       {
@@ -610,6 +737,7 @@ export function resolveEntityField(
         inst,
         fieldPart.toLowerCase(),
         derived.presetSig,
+        derived.templateId,
       );
       if (matches.length === 0) {
         // Check if it's a valid canonical slot fallback on Identity
@@ -634,11 +762,14 @@ export function resolveEntityField(
       }
 
       const chosen = matches[0];
-      const val = Object.prototype.hasOwnProperty.call(inst.fields, chosen.fieldKey)
-        ? inst.fields[chosen.fieldKey]
-        : targetDef.id === 'core.Identity' && chosen.canonicalSlot === 'name'
-          ? card.title ?? ''
-          : undefined;
+      const val = readFieldValueFromInstance(
+        inst,
+        chosen.fieldKey,
+        chosen.defMatch,
+        chosen.canonicalSlot,
+        targetDef.id,
+        card.title,
+      );
 
       return {
         found: true,
@@ -703,13 +834,16 @@ export function resolveEntityField(
     const inst = derived.components[cid];
     if (!def || !inst) continue;
 
-    const hits = findMatchingFieldsInComponent(def, inst, q, derived.presetSig);
+    const hits = findMatchingFieldsInComponent(def, inst, q, derived.presetSig, derived.templateId);
     for (const hit of hits) {
-      const val = Object.prototype.hasOwnProperty.call(inst.fields, hit.fieldKey)
-        ? inst.fields[hit.fieldKey]
-        : def.id === 'core.Identity' && hit.canonicalSlot === 'name'
-          ? card.title ?? ''
-          : undefined;
+      const val = readFieldValueFromInstance(
+        inst,
+        hit.fieldKey,
+        hit.defMatch,
+        hit.canonicalSlot,
+        def.id,
+        card.title,
+      );
       componentMatches.push({
         componentId: hit.componentId,
         fieldKey: hit.fieldKey,
@@ -717,6 +851,40 @@ export function resolveEntityField(
         dormant: inst.dormant,
         value: val,
       });
+    }
+  }
+
+  if (componentMatches.length === 0) {
+    const resolvedTpl = resolveTemplateField(derived.templateId ?? derived.presetSig, cleanRef);
+    if (resolvedTpl) {
+      const owner = fieldByPathLower.get(resolvedTpl.path.toLowerCase());
+      const compId = owner?.componentId;
+      const inst = compId ? derived.components[compId] : undefined;
+      if (resolvedTpl.shadow && excludeShadow) {
+        diagnostics.push({
+          code: 'LS3136',
+          severity: 'warning',
+          message: `LS3136: Shadow content "${resolvedTpl.path}" excluded (world not opted in)`,
+        });
+        return { found: false, kind: 'missing', fieldKey: resolvedTpl.path, diagnostics };
+      }
+      if (inst && compId) {
+        const val = readFieldValueFromInstance(
+          inst,
+          resolvedTpl.path,
+          owner?.field ?? null,
+          owner?.field.canonicalSlot ?? null,
+          compId,
+          card.title,
+        );
+        componentMatches.push({
+          componentId: compId,
+          fieldKey: resolvedTpl.path,
+          canonicalSlot: owner?.field.canonicalSlot ?? null,
+          dormant: inst.dormant,
+          value: val,
+        });
+      }
     }
   }
 

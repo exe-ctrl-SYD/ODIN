@@ -3,28 +3,47 @@
 
 import {
   CORE_ACTION_PACK,
+  CognitiveSymbolTable,
+  FactArena,
+  FractalTopologyIndex,
+  NodeBoundaryTable,
   compareRank,
+  compileCardLoreScriptToNode,
   createCoreDrives,
   createEngine,
   createInMemoryStore,
+  createMctsTreePool,
   deriveEntityComponentsOnRead,
+  ingestCoreLinksIntoTopology,
+  loadWorldIntoArena,
   planCoreNarrativeFromDrives,
   planGoal,
+  runMctsSearch,
+  satisfiesPredicatesInArena,
   selectDrive,
   type ActionDefinition,
   type ChangeLogEntry,
   type CoreCardRecord,
+  type CoreNodeBoundary,
+  type CoreWorldState,
   type FactValue,
   type GoalDefinition,
   type LoreEngineInstance,
+  type MctsAlternativeBranch,
   type UtilityDrive,
 } from '@workspace/core';
-import { synthesizeGroundedResponse } from '@workspace/linguistics';
+import {
+  synthesizeGroundedResponse,
+  type NeuroCognitiveGraphWalkResult,
+} from '@workspace/linguistics';
 
 export interface SubAgentCandidateWrite {
   targetNuid: string;
   title?: string;
   sig?: string;
+  content?: string;
+  parentPlaceNuid?: string | null;
+  boundary?: CoreNodeBoundary;
   fields?: Record<string, unknown>;
   trackerUpdates?: ReadonlyArray<{ label: string; value: number; min?: number; max?: number }>;
 }
@@ -33,6 +52,7 @@ export interface SubAgentStrategy {
   branchId: string;
   name: string;
   actor: string;
+  scopeRootNuid?: string;
   driveWeights: Record<string, number>;
   facts: Record<string, FactValue>;
   goals?: readonly GoalDefinition[];
@@ -98,15 +118,69 @@ export interface SpeculativeSwarmResult {
 
 /**
  * Forks an isolated in-memory engine copy from `mainEngine` without mutating `mainEngine`.
+ * When `scopeRootNuid` is provided, performs subtree copy-on-write cloning only the container
+ * root and its descendants + internal edges/events/memories.
  */
 export function forkSpeculativeBranch(
   mainEngine: LoreEngineInstance,
-  options: { worldId?: string } = {},
+  options: { worldId?: string; scopeRootNuid?: string } = {},
 ): LoreEngineInstance {
   const worldId = options.worldId ?? 'default';
   const sourceWorld = mainEngine.store.getWorld(worldId);
 
-  const cards = Array.from(sourceWorld.cards.values()).map((c) => JSON.parse(JSON.stringify(c)) as CoreCardRecord);
+  let cards: CoreCardRecord[];
+  let links: CoreWorldState['links'];
+  let epistemicEvents: CoreWorldState['epistemicEvents'];
+  let memories: CoreWorldState['memories'];
+
+  if (options.scopeRootNuid && sourceWorld.cards.has(options.scopeRootNuid)) {
+    const subtree = new Set<string>([options.scopeRootNuid]);
+    const queue: string[] = [options.scopeRootNuid];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const card of sourceWorld.cards.values()) {
+        if (!subtree.has(card.nuid) && card.parentPlaceNuid === cur) {
+          subtree.add(card.nuid);
+          queue.push(card.nuid);
+        }
+      }
+      for (const link of sourceWorld.links) {
+        const relLow = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+        if (link.sourceNuid === cur && ['contains', 'has_part', 'contains_subtype'].includes(relLow)) {
+          if (!subtree.has(link.targetNuid)) {
+            subtree.add(link.targetNuid);
+            queue.push(link.targetNuid);
+          }
+        } else if (
+          link.targetNuid === cur &&
+          ['located_in', 'inside', 'within', 'in_scope', 'part_of'].includes(relLow)
+        ) {
+          if (!subtree.has(link.sourceNuid)) {
+            subtree.add(link.sourceNuid);
+            queue.push(link.sourceNuid);
+          }
+        }
+      }
+    }
+    cards = Array.from(sourceWorld.cards.values())
+      .filter((c) => subtree.has(c.nuid))
+      .map((c) => JSON.parse(JSON.stringify(c)) as CoreCardRecord);
+    links = sourceWorld.links
+      .filter((l) => subtree.has(l.sourceNuid) && subtree.has(l.targetNuid))
+      .map((l) => ({ ...l }));
+    epistemicEvents = sourceWorld.epistemicEvents
+      .filter((e) => subtree.has(e.subjectNuid))
+      .map((e) => ({ ...e }));
+    memories = sourceWorld.memories
+      .filter((m) => subtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && subtree.has(m.subjectNuid)))
+      .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
+  } else {
+    cards = Array.from(sourceWorld.cards.values()).map((c) => JSON.parse(JSON.stringify(c)) as CoreCardRecord);
+    links = sourceWorld.links.map((l) => ({ ...l }));
+    epistemicEvents = sourceWorld.epistemicEvents.map((e) => ({ ...e }));
+    memories = sourceWorld.memories.map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
+  }
+
   const branchStore = createInMemoryStore({
     [worldId]: {
       settings: {
@@ -116,9 +190,9 @@ export function forkSpeculativeBranch(
       },
       tick: sourceWorld.tick,
       cards,
-      links: sourceWorld.links.map((l) => ({ ...l })),
-      epistemicEvents: sourceWorld.epistemicEvents.map((e) => ({ ...e })),
-      memories: sourceWorld.memories.map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] })),
+      links,
+      epistemicEvents,
+      memories,
     },
   });
 
@@ -136,6 +210,53 @@ export function forkSpeculativeBranch(
   return createEngine({ store: branchStore });
 }
 
+export function validateSwarmBoundaryInvariants(
+  world: CoreWorldState,
+  options?: { actor?: string; changedNuids?: readonly string[]; mainWorld?: CoreWorldState },
+): { ok: boolean; violations: string[] } {
+  const symbols = new CognitiveSymbolTable();
+  const arena = new FactArena({ symbols, initialCapacity: Math.max(128, world.cards.size * 2) });
+  const topology = new FractalTopologyIndex(symbols);
+  const boundaries = new NodeBoundaryTable();
+  const violations: string[] = [];
+
+  const refToNuid = new Map<string, string>();
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    refToNuid.set(card.nuid.toLowerCase(), card.nuid);
+    refToNuid.set(String(card.id).toLowerCase(), card.nuid);
+    refToNuid.set(card.title.trim().toLowerCase(), card.nuid);
+  }
+
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    compileCardLoreScriptToNode(card, { arena, topology, boundaries, refToNuid });
+  }
+  ingestCoreLinksIntoTopology(world.links, topology);
+
+  for (const diag of topology.getDiagnostics()) {
+    violations.push(`Topology invariant (${diag.code}): ${diag.message}`);
+  }
+  for (const cycle of topology.detectCausalCycles()) {
+    violations.push(`Causal cycle detected: ${cycle.join(' -> ')}`);
+  }
+
+  const isAuthor = !options?.actor || options.actor.startsWith('creator:');
+  if (!isAuthor && options?.changedNuids && options.mainWorld) {
+    for (const nuid of options.changedNuids) {
+      const prev = options.mainWorld.cards.get(nuid);
+      const curr = world.cards.get(nuid);
+      const prevState = prev?.boundary?.state;
+      const currState = curr?.boundary?.state;
+      if (prevState === 'isolated' || currState === 'isolated') {
+        violations.push(`Boundary breach: attempted mutation of isolated node "${nuid}"`);
+      }
+    }
+  }
+
+  return { ok: violations.length === 0, violations };
+}
+
 export function deploySubAgent(
   mainEngine: LoreEngineInstance,
   options: {
@@ -143,12 +264,15 @@ export function deploySubAgent(
     focalNuid: string;
     strategy: SubAgentStrategy;
     seed?: number;
+    scopeRootNuid?: string;
   },
 ): SubAgentBranchResult {
   const worldId = options.worldId ?? 'default';
   const seed = options.seed ?? 42;
   const strategy = options.strategy;
-  const branchEngine = forkSpeculativeBranch(mainEngine, { worldId });
+  const scopeRootNuid = options.scopeRootNuid ?? strategy.scopeRootNuid;
+  const mainWorld = mainEngine.store.getWorld(worldId);
+  const branchEngine = forkSpeculativeBranch(mainEngine, { worldId, scopeRootNuid });
   const branchWorld = branchEngine.store.getWorld(worldId);
 
   // Force Discovery mode inside the isolated sandbox branch so diffs materialize directly on the branch
@@ -273,11 +397,17 @@ export function deploySubAgent(
             nuid: write.targetNuid,
             title: write.title ?? write.targetNuid,
             sig: write.sig ?? 'LOR',
+            ...(write.content !== undefined ? { content: write.content } : {}),
+            ...(write.parentPlaceNuid !== undefined ? { parentPlaceNuid: write.parentPlaceNuid } : {}),
             fields: write.fields,
           },
           batchId,
           mode: 'discovery',
         });
+        if (write.boundary) {
+          const created = branchWorld.cards.get(write.targetNuid);
+          if (created) created.boundary = { ...write.boundary };
+        }
       }
     }
     for (const tr of write.trackerUpdates ?? []) {
@@ -295,6 +425,18 @@ export function deploySubAgent(
         reasons.push(`Tracker "${tr.label}" hit ${res.bound} clamp (${res.stored})`);
       }
     }
+  }
+
+  const changedNuids = Array.from(new Set(strategy.candidateWrites.map((w) => w.targetNuid)));
+  const boundaryCheck = validateSwarmBoundaryInvariants(branchWorld, {
+    actor: strategy.actor,
+    changedNuids,
+    mainWorld,
+  });
+  if (!boundaryCheck.ok) {
+    constraintFailed = true;
+    forbiddenViolation = true;
+    reasons.push(...boundaryCheck.violations);
   }
 
   const riskScore = strategy.constraints?.riskScore ?? 0;
@@ -515,4 +657,382 @@ export function cherryPickBranchToCanon(
     canonHashBefore,
     canonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
   };
+}
+
+// ── Self-Curating Verified Training Data Refinery (SFT & DPO) ────────────────
+
+export interface TrainingTrajectoryRecord {
+  id: string;
+  format: 'sft' | 'dpo';
+  source: 'swarm' | 'graphwalks';
+  system: string;
+  prompt: string;
+  chosen: string;
+  rejected?: string;
+  metadata: Record<string, unknown>;
+}
+
+function formatBranchTrajectory(branch: SubAgentBranchResult): string {
+  const diffs = branch.changes.flatMap((c) =>
+    c.fieldDiffs.map((fd) => `(|target: "${fd.nuid}", field: "${fd.field}", op: "${fd.op}", value: ${JSON.stringify(fd.after)}|)`),
+  );
+  const lines = [
+    `# Branch: ${branch.branchId} (${branch.name})`,
+    `# Drive: ${branch.selectedDriveId ?? 'none'} | Goal: ${branch.selectedGoalId ?? 'none'}`,
+    `# Plan: ${branch.planSteps.join(' -> ') || 'none'}`,
+    ...diffs,
+    `# Grounded Synthesis: ${branch.synthesisProse}`,
+    `# Verdict: ${branch.score.verdict} (${branch.score.totalScore}/100)`,
+  ];
+  if (branch.score.reasons.length > 0) {
+    lines.push(`# Reasons: ${branch.score.reasons.join('; ')}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Exports verified speculative swarm outcomes into SFT (winning branch) and
+ * DPO preference pairs (winning vs. failed/suboptimal branches) so Odin builds
+ * zero-collapse training trajectories from its own deterministic verifiers.
+ */
+export function exportSwarmTrainingTrajectories(
+  swarm: SpeculativeSwarmResult,
+  options: { includeSft?: boolean; includeDpo?: boolean } = {},
+): TrainingTrajectoryRecord[] {
+  const winner = swarm.winner;
+  if (!winner) return [];
+
+  const includeSft = options.includeSft !== false;
+  const includeDpo = options.includeDpo !== false;
+  const records: TrainingTrajectoryRecord[] = [];
+  const system =
+    'Odin Neuro-Cognitive Engine: synthesize constraint-safe LoreScript diffs and Norn GOAP plans grounded in canon.';
+  const prompt = [
+    `Focal NUID: ${swarm.focalNuid}`,
+    `World: ${swarm.worldId}`,
+    `Main Canon Hash: ${swarm.mainCanonHashBefore}`,
+    `Goal: ${winner.selectedGoalId ?? 'resolve_invariant'}`,
+    `Drive Weights: ${JSON.stringify(winner.strategy.driveWeights)}`,
+    'Produce a verified LoreScript candidate plan and field diff without violating forbidden fields or risk ceilings.',
+  ].join('\n');
+
+  const chosen = formatBranchTrajectory(winner);
+
+  if (includeSft) {
+    records.push({
+      id: `sft-${swarm.focalNuid}-${winner.branchId}`,
+      format: 'sft',
+      source: 'swarm',
+      system,
+      prompt,
+      chosen,
+      metadata: {
+        worldId: swarm.worldId,
+        focalNuid: swarm.focalNuid,
+        branchId: winner.branchId,
+        totalScore: winner.score.totalScore,
+        verdict: winner.score.verdict,
+        planSteps: winner.planSteps,
+        marginOverRunnerUp: swarm.marginOverRunnerUp,
+      },
+    });
+  }
+
+  if (includeDpo) {
+    for (const branch of swarm.branches) {
+      if (branch.branchId === winner.branchId) continue;
+      records.push({
+        id: `dpo-${swarm.focalNuid}-${winner.branchId}-vs-${branch.branchId}`,
+        format: 'dpo',
+        source: 'swarm',
+        system,
+        prompt,
+        chosen,
+        rejected: formatBranchTrajectory(branch),
+        metadata: {
+          worldId: swarm.worldId,
+          focalNuid: swarm.focalNuid,
+          chosenBranchId: winner.branchId,
+          chosenScore: winner.score.totalScore,
+          rejectedBranchId: branch.branchId,
+          rejectedScore: branch.score.totalScore,
+          rejectedVerdict: branch.score.verdict,
+          rejectedReasons: branch.score.reasons,
+        },
+      });
+    }
+  }
+
+  return records;
+}
+
+/**
+ * Exports a GraphWalk execution into a verified SFT trajectory teaching a small LM
+ * to translate natural-language graph operations into exact LoreScript `@QUERY` directives
+ * and deterministic `Final Answer: [...]` outputs.
+ */
+export function exportGraphWalkTrainingTrajectory(
+  run: NeuroCognitiveGraphWalkResult,
+): TrainingTrajectoryRecord {
+  if (run.mode === 'cognitive-loop' && run.cognitiveTurns && run.cognitiveTurns.length > 0) {
+    const turnBlocks: string[] = [];
+    for (const t of run.cognitiveTurns) {
+      turnBlocks.push(`# Turn ${t.turn} (LM Thought)`);
+      turnBlocks.push(t.lmThoughtAndReply.trim());
+      if (t.huginnInjectionText) {
+        turnBlocks.push(t.huginnInjectionText.trim());
+      }
+    }
+    if (run.loreScriptProof) {
+      turnBlocks.push('', '# Huginn Proof:', run.loreScriptProof);
+    }
+    return {
+      id: `gw-${run.taskId}`,
+      format: 'sft',
+      source: 'graphwalks',
+      system:
+        'Odin NCCLM Closed-Loop Cognitive Mind: think step-by-step using @QUERY recalls to Huginn memory, read Huginn Recalled facts, and author a verified Final Answer: [...].',
+      prompt: run.queryText,
+      chosen: turnBlocks.join('\n'),
+      metadata: {
+        taskId: run.taskId,
+        mode: run.mode,
+        operation: run.query?.op ?? 'unknown',
+        nodeCount: run.nodeCount,
+        edgeCount: run.edgeCount,
+        rawPromptTokens: run.rawPromptTokens,
+        lmInputTokens: run.lmInputTokens,
+        contextReductionPct: run.contextReductionPct,
+        cognitiveTurns: run.cognitiveTurns.length,
+        totalHuginnRecalls: run.totalHuginnRecalls ?? 0,
+        groundedPct: run.groundedPct ?? 100,
+        hallucinatedCount: run.hallucinatedNodes?.length ?? 0,
+        ...(run.evaluation ? { f1: run.evaluation.f1, precision: run.evaluation.precision, recall: run.evaluation.recall } : {}),
+      },
+    };
+  }
+
+  const chosenLines = [
+    run.loreScriptQuery || '# Unable to parse @QUERY',
+    run.finalAnswerLine,
+  ];
+  if (run.loreScriptProof) {
+    chosenLines.push('', '# Huginn Proof:', run.loreScriptProof);
+  }
+  return {
+    id: `gw-${run.taskId}`,
+    format: 'sft',
+    source: 'graphwalks',
+    system:
+      'Odin NCCLM GraphWalk Compiler: translate graph operation queries into exact LoreScript @QUERY directives for Huginn traversal.',
+    prompt: run.queryText,
+    chosen: chosenLines.join('\n'),
+    metadata: {
+      taskId: run.taskId,
+      mode: run.mode,
+      operation: run.query?.op ?? 'unknown',
+      nodeCount: run.nodeCount,
+      edgeCount: run.edgeCount,
+      rawPromptTokens: run.rawPromptTokens,
+      lmInputTokens: run.lmInputTokens,
+      contextReductionPct: run.contextReductionPct,
+      ...(run.evaluation ? { f1: run.evaluation.f1, precision: run.evaluation.precision, recall: run.evaluation.recall } : {}),
+    },
+  };
+}
+
+export function serializeTrainingTrajectoriesJsonl(
+  records: readonly TrainingTrajectoryRecord[],
+): string {
+  if (!records || records.length === 0) return '';
+  return `${records.map((r) => JSON.stringify(r)).join('\n')}\n`;
+}
+
+// ── Data-Oriented MCTS / ISMCTS Speculative Swarm (Zero JSON Cloning) ───────
+
+export interface MctsSpeculativeSwarmOptions {
+  worldId?: string;
+  focalNuid: string;
+  actions: readonly ActionDefinition[];
+  goal: GoalDefinition;
+  maxIterations?: number;
+  maxRolloutDepth?: number;
+  seed?: number;
+  forbiddenFields?: readonly string[];
+  targetRiskCeiling?: number;
+  determinize?: (arena: FactArena, iterSeed: number) => void;
+}
+
+export interface MctsSpeculativeSwarmResult {
+  worldId: string;
+  focalNuid: string;
+  mainCanonHashBefore: string;
+  mainCanonHashAfter: string;
+  bestSequence: string[];
+  bestScoreMilli: number;
+  bestVerdict: 'overwhelming_success' | 'viable' | 'failed';
+  alternatives: MctsAlternativeBranch[];
+  iterationsRun: number;
+  treeNodesUsed: number;
+  goalId: string;
+  violations: string[];
+}
+
+export function runMctsSpeculativeSwarm(
+  mainEngine: LoreEngineInstance,
+  options: MctsSpeculativeSwarmOptions,
+): MctsSpeculativeSwarmResult {
+  const worldId = options.worldId ?? 'default';
+  const mainCanonHashBefore = mainEngine.queries.canonicalHash({ worldId });
+  const sourceWorld = mainEngine.store.getWorld(worldId);
+
+  const arena = new FactArena({ initialCapacity: 1024 });
+  loadWorldIntoArena(sourceWorld, arena);
+  arena.consumeDirtySlots();
+  const entityId = arena.symbols.internEntity(options.focalNuid);
+
+  const forbiddenSet = new Set((options.forbiddenFields ?? []).map((f) => f.toLowerCase()));
+  const riskCeiling = options.targetRiskCeiling ?? 100;
+  const riskKeyId = arena.symbols.internKey('risk_score');
+  const violations = new Set<string>();
+
+  const pool = createMctsTreePool(2048);
+  const res = runMctsSearch({
+    arena,
+    entityId,
+    actions: options.actions,
+    goal: options.goal,
+    maxIterations: options.maxIterations ?? 96,
+    maxRolloutDepth: options.maxRolloutDepth ?? 6,
+    seed: options.seed ?? 1337,
+    pool,
+    determinize: options.determinize,
+    cycleId: `swarm-mcts-${worldId}`,
+    evaluator: (evalArena, evalEid, steps, depth) => {
+      for (const act of steps) {
+        for (const eff of act.effects) {
+          if (forbiddenSet.has(eff.fact.toLowerCase())) {
+            const msg = `Forbidden field "${eff.fact}" mutated by "${act.id}"`;
+            violations.add(msg);
+            return { scoreMilli: 0, terminal: true, violation: msg };
+          }
+        }
+      }
+      const riskMilli = evalArena.getNumericMilli(evalEid, riskKeyId);
+      if (riskMilli >= 0 && riskMilli > riskCeiling * 1000) {
+        const msg = `Risk ${Math.round(riskMilli / 1000)} exceeded ceiling ${riskCeiling}`;
+        violations.add(msg);
+        return { scoreMilli: 0, terminal: true, violation: msg };
+      }
+
+      const goalMet = satisfiesPredicatesInArena(evalArena, evalEid, options.goal.desiredFacts);
+      if (goalMet) {
+        const riskBonus = riskMilli >= 0 ? Math.min(150, Math.floor(riskMilli / 1000)) : 0;
+        const score = Math.max(500, 1000 - depth * 40 - riskBonus);
+        return { scoreMilli: score, terminal: true };
+      }
+      return { scoreMilli: Math.max(0, 200 - depth * 20), terminal: false };
+    },
+  });
+
+  const mainCanonHashAfter = mainEngine.queries.canonicalHash({ worldId });
+
+  return {
+    worldId,
+    focalNuid: options.focalNuid,
+    mainCanonHashBefore,
+    mainCanonHashAfter,
+    bestSequence: res.bestSequence,
+    bestScoreMilli: res.bestScoreMilli,
+    bestVerdict: res.bestVerdict,
+    alternatives: res.alternatives,
+    iterationsRun: res.iterationsRun,
+    treeNodesUsed: res.treeNodesUsed,
+    goalId: options.goal.id,
+    violations: Array.from(violations).sort(),
+  };
+}
+
+/**
+ * Exports verified MCTS swarm outcomes as step-level SFT (winning trajectory only when verified)
+ * and DPO pairs (winning sequence vs. pruned or constraint-violating subtrees).
+ */
+export function exportMctsTrainingTrajectories(
+  result: MctsSpeculativeSwarmResult,
+  options: { includeSft?: boolean; includeDpo?: boolean } = {},
+): TrainingTrajectoryRecord[] {
+  if (result.bestVerdict === 'failed' || result.bestSequence.length === 0 || result.bestScoreMilli < 500) {
+    return [];
+  }
+
+  const includeSft = options.includeSft !== false;
+  const includeDpo = options.includeDpo !== false;
+  const records: TrainingTrajectoryRecord[] = [];
+  const system =
+    'Odin MCTS Trajectory Synthesizer: produce multi-step verified LoreScript action plans respecting safety ceilings and forbidden fields.';
+  const prompt = [
+    `Focal NUID: ${result.focalNuid}`,
+    `World: ${result.worldId}`,
+    `Canon Hash: ${result.mainCanonHashBefore}`,
+    `Goal: ${result.goalId}`,
+    'Synthesize the highest-value safe multi-step plan sequence.',
+  ].join('\n');
+
+  const chosen = [
+    `# MCTS Winning Plan (${result.bestScoreMilli}/1000, verdict=${result.bestVerdict})`,
+    `# Sequence: ${result.bestSequence.join(' -> ')}`,
+    `# Iterations: ${result.iterationsRun} | Tree Nodes: ${result.treeNodesUsed}`,
+  ].join('\n');
+
+  if (includeSft) {
+    records.push({
+      id: `mcts-sft-${result.focalNuid}-${result.goalId}`,
+      format: 'sft',
+      source: 'swarm',
+      system,
+      prompt,
+      chosen,
+      metadata: {
+        worldId: result.worldId,
+        focalNuid: result.focalNuid,
+        goalId: result.goalId,
+        bestScoreMilli: result.bestScoreMilli,
+        bestVerdict: result.bestVerdict,
+        steps: result.bestSequence,
+        treeNodesUsed: result.treeNodesUsed,
+      },
+    });
+  }
+
+  if (includeDpo) {
+    for (let i = 0; i < result.alternatives.length; i += 1) {
+      const alt = result.alternatives[i];
+      if (alt.meanValueMilli >= result.bestScoreMilli && !alt.violation) continue;
+      const rejected = [
+        `# Rejected MCTS Subtree (${alt.meanValueMilli}/1000, visits=${alt.visits})`,
+        `# Sequence: ${alt.actionSequence.join(' -> ') || 'none'}`,
+        `# Reason: ${alt.reason}`,
+      ].join('\n');
+
+      records.push({
+        id: `mcts-dpo-${result.focalNuid}-${result.goalId}-${i + 1}`,
+        format: 'dpo',
+        source: 'swarm',
+        system,
+        prompt,
+        chosen,
+        rejected,
+        metadata: {
+          worldId: result.worldId,
+          focalNuid: result.focalNuid,
+          goalId: result.goalId,
+          chosenScoreMilli: result.bestScoreMilli,
+          rejectedScoreMilli: alt.meanValueMilli,
+          ...(alt.violation ? { violation: alt.violation } : {}),
+        },
+      });
+    }
+  }
+
+  return records;
 }

@@ -26,6 +26,7 @@ import {
   type ChangeLogEntry,
   type CoreBacklogRecord,
   type CoreCardRecord,
+  type CoreFieldMeta,
   type CoreCatchUpSummaryRecord,
   type CoreLinkRecord,
   type CoreMcpToolAuditRecord,
@@ -430,14 +431,33 @@ export interface CanonPushDiff {
   unchangedCount: number;
 }
 
+function cloneFieldMetaRecord(
+  meta: Record<string, CoreFieldMeta> | undefined,
+): Record<string, CoreFieldMeta> | undefined {
+  if (!meta) return undefined;
+  const out: Record<string, CoreFieldMeta> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (!v || typeof v !== 'object') continue;
+    out[k] = {
+      ...v,
+      ...(v.linksTo ? { linksTo: [...v.linksTo] } : {}),
+    };
+  }
+  return out;
+}
+
 function cloneCard(card: CoreCardRecord): CoreCardRecord {
   return {
     ...card,
     tags: [...card.tags],
     fields: { ...card.fields },
-    fieldMeta: card.fieldMeta ? { ...card.fieldMeta } : undefined,
+    fieldMeta: cloneFieldMetaRecord(card.fieldMeta),
+    ...(card.components !== undefined
+      ? { components: JSON.parse(stableJsonStringify(card.components)) as Record<string, CoreStoredComponentRecord> }
+      : {}),
     selfUnawareFields: card.selfUnawareFields ? [...card.selfUnawareFields] : undefined,
     utilities: card.utilities ? { ...card.utilities } : undefined,
+    ...(card.boundary !== undefined ? { boundary: { ...card.boundary } } : {}),
   };
 }
 
@@ -463,6 +483,7 @@ export function computeCanonPushDiff(
       addedCards.push({
         id: incoming.id ?? incoming.nuid,
         nuid: incoming.nuid,
+        ...(incoming.templateId ? { templateId: incoming.templateId } : {}),
         title: incoming.title,
         type: incoming.type ?? incoming.sig ?? 'CHA',
         sig: (incoming.sig ?? incoming.type ?? 'CHA').toUpperCase(),
@@ -474,6 +495,7 @@ export function computeCanonPushDiff(
         parentPlaceNuid: incoming.parentPlaceNuid ?? null,
         factionId: incoming.factionId ?? null,
         utilities: incoming.utilities ? { ...incoming.utilities } : undefined,
+        ...(incoming.boundary !== undefined ? { boundary: { ...incoming.boundary } } : {}),
         version: (existing?.version ?? 0) + 1,
         deleted: false,
       });
@@ -733,6 +755,11 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
         state.cards.set(nuid, {
           id: (payload.id as string | number | undefined) ?? existing?.id ?? nuid,
           nuid,
+          ...(payload.templateId !== undefined
+            ? { templateId: payload.templateId ? String(payload.templateId) : undefined }
+            : existing?.templateId
+              ? { templateId: existing.templateId }
+              : {}),
           title: String(payload.title ?? existing?.title ?? 'Untitled'),
           type: String(payload.type ?? existing?.type ?? 'CHA'),
           sig: String(payload.sig ?? existing?.sig ?? 'CHA').toUpperCase(),
@@ -741,7 +768,7 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
           fields: (payload.fields as Record<string, unknown> | undefined)
             ? { ...(payload.fields as Record<string, unknown>) }
             : { ...(existing?.fields ?? {}) },
-          fieldMeta: (payload.fieldMeta as CoreCardRecord['fieldMeta']) ?? existing?.fieldMeta,
+          fieldMeta: cloneFieldMetaRecord(payload.fieldMeta as CoreCardRecord['fieldMeta']) ?? cloneFieldMetaRecord(existing?.fieldMeta),
           selfUnawareFields: (payload.selfUnawareFields as string[] | undefined) ?? existing?.selfUnawareFields,
           parentPlaceNuid:
             payload.parentPlaceNuid !== undefined
@@ -750,6 +777,11 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
           factionId:
             payload.factionId !== undefined ? (payload.factionId as string | null) : existing?.factionId ?? null,
           utilities: (payload.utilities as Record<string, number> | undefined) ?? existing?.utilities,
+          ...(payload.boundary !== undefined
+            ? { boundary: { ...(payload.boundary as CoreCardRecord['boundary']) } as CoreCardRecord['boundary'] }
+            : existing?.boundary !== undefined
+              ? { boundary: { ...existing.boundary } }
+              : {}),
           version: (existing?.version ?? 0) + 1,
           deleted: Boolean(payload.deleted ?? false),
         });
@@ -766,22 +798,29 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
         [nuid, existing ? cloneCoreCard(existing) : undefined],
       ]);
       const changed = (payload.fields as Record<string, unknown> | undefined) ?? {};
+      const nextMeta = cloneFieldMetaRecord(payload.fieldMeta as CoreCardRecord['fieldMeta']);
       if (existing) {
         state.cards.set(nuid, {
           ...cloneCard(existing),
+          ...(payload.templateId ? { templateId: String(payload.templateId) } : {}),
           fields: { ...existing.fields, ...changed },
+          ...(nextMeta
+            ? { fieldMeta: { ...(cloneFieldMetaRecord(existing.fieldMeta) ?? {}), ...nextMeta } }
+            : {}),
           version: existing.version + 1,
         });
       } else {
         state.cards.set(nuid, {
           id: nuid,
           nuid,
+          ...(payload.templateId ? { templateId: String(payload.templateId) } : {}),
           title: nuid,
           type: 'CHA',
           sig: 'CHA',
           tags: [],
           content: '',
           fields: { ...changed },
+          ...(nextMeta ? { fieldMeta: nextMeta } : {}),
           parentPlaceNuid: null,
           factionId: null,
           version: 1,
@@ -803,6 +842,7 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
       const replaceFields = Boolean(payload.replaceFields);
       if (existing) {
         const nextCard = cloneCard(existing);
+        if (patch.templateId !== undefined) nextCard.templateId = patch.templateId;
         if (patch.title !== undefined) nextCard.title = patch.title;
         if (patch.type !== undefined) nextCard.type = patch.type;
         if (patch.sig !== undefined) nextCard.sig = patch.sig.toUpperCase();
@@ -811,9 +851,16 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
         if (patch.fields !== undefined) {
           nextCard.fields = replaceFields ? { ...patch.fields } : { ...nextCard.fields, ...patch.fields };
         }
+        if (patch.fieldMeta !== undefined) {
+          const clonedPatchMeta = cloneFieldMetaRecord(patch.fieldMeta) ?? {};
+          nextCard.fieldMeta = replaceFields
+            ? clonedPatchMeta
+            : { ...(cloneFieldMetaRecord(nextCard.fieldMeta) ?? {}), ...clonedPatchMeta };
+        }
         if (patch.parentPlaceNuid !== undefined) nextCard.parentPlaceNuid = patch.parentPlaceNuid;
         if (patch.factionId !== undefined) nextCard.factionId = patch.factionId;
         if (patch.utilities !== undefined) nextCard.utilities = { ...patch.utilities };
+        if (patch.boundary !== undefined) nextCard.boundary = { ...patch.boundary };
         if (patch.deleted !== undefined) nextCard.deleted = patch.deleted;
         nextCard.version = typeof patch.version === 'number' ? patch.version : existing.version + 1;
         state.cards.set(nuid, nextCard);
@@ -821,15 +868,18 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
         state.cards.set(nuid, {
           id: patch.id ?? nuid,
           nuid,
+          ...(patch.templateId ? { templateId: patch.templateId } : {}),
           title: patch.title ?? nuid,
           type: patch.type ?? patch.sig ?? 'CHA',
           sig: (patch.sig ?? patch.type ?? 'CHA').toUpperCase(),
           tags: patch.tags ? [...patch.tags] : [],
           content: patch.content ?? '',
           fields: patch.fields ? { ...patch.fields } : {},
+          ...(patch.fieldMeta ? { fieldMeta: cloneFieldMetaRecord(patch.fieldMeta) } : {}),
           parentPlaceNuid: patch.parentPlaceNuid ?? null,
           factionId: patch.factionId ?? null,
           utilities: patch.utilities ? { ...patch.utilities } : undefined,
+          ...(patch.boundary !== undefined ? { boundary: { ...patch.boundary } } : {}),
           version: patch.version ?? 1,
           deleted: Boolean(patch.deleted ?? false),
         });
@@ -943,6 +993,9 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
           sourceNuid: link.sourceNuid,
           targetNuid: link.targetNuid,
           relationshipType: link.relationshipType,
+          ...(link.direction !== undefined ? { direction: link.direction } : {}),
+          ...(link.axis !== undefined ? { axis: link.axis } : {}),
+          ...(link.weightMilli !== undefined ? { weightMilli: link.weightMilli } : {}),
           ...(link.isBidirectional !== undefined ? { isBidirectional: link.isBidirectional } : {}),
           ...(link.isSecret !== undefined ? { isSecret: link.isSecret } : {}),
         };
@@ -1422,6 +1475,7 @@ export function serializeWorldProjection(state: CoreWorldState): string {
     cardsObj[nuid] = {
       id: card.id,
       nuid: card.nuid,
+      ...(card.templateId ? { templateId: card.templateId } : {}),
       title: card.title,
       type: card.type,
       sig: card.sig,

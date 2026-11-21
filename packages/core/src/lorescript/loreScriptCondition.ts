@@ -10,6 +10,11 @@ export interface ExecutionContext {
   bindings: Record<string, number | string>;
   actorInventory?: string[];
   actorLinks?: string[];
+  topologyLookup?: {
+    hasChild(parent: string, child: string): boolean;
+    isInContainer(item: string, container: string): boolean;
+    isLinkedTo(source: string, target: string): boolean;
+  };
 }
 
 export type ConditionError =
@@ -328,23 +333,38 @@ class ConditionEvaluator {
     return false;
   }
 
-  private checkHas(_left: OperandValue, right: OperandValue): boolean {
-    const item = this.operandToScalar(right);
+  private checkHas(left: OperandValue, right: OperandValue): boolean {
+    const item = String(this.operandToScalar(right));
+    if (this.ctx.topologyLookup) {
+      const owner = String(this.operandToScalar(left) || this.ctx.actor || this.ctx.self || '');
+      if (owner && this.ctx.topologyLookup.hasChild(owner, item)) return true;
+      if (this.ctx.actor && this.ctx.topologyLookup.hasChild(this.ctx.actor, item)) return true;
+      if (this.ctx.self && this.ctx.topologyLookup.hasChild(this.ctx.self, item)) return true;
+    }
     const inv = this.ctx.actorInventory ?? [];
-    return inv.includes(String(item));
+    return inv.includes(item);
   }
 
   private checkIsIn(left: OperandValue, right: OperandValue): boolean {
-    const item = this.operandToScalar(left);
-    const collection = this.operandToScalar(right);
+    const item = String(this.operandToScalar(left));
+    const collection = String(this.operandToScalar(right));
+    if (this.ctx.topologyLookup && this.ctx.topologyLookup.isInContainer(item, collection)) {
+      return true;
+    }
     const inv = this.ctx.actorInventory ?? [];
-    return inv.includes(String(item)) || String(item) === String(collection);
+    return inv.includes(item) || item === collection;
   }
 
-  private checkIsLinkedTo(_left: OperandValue, right: OperandValue): boolean {
-    const target = this.operandToScalar(right);
+  private checkIsLinkedTo(left: OperandValue, right: OperandValue): boolean {
+    const target = String(this.operandToScalar(right));
+    if (this.ctx.topologyLookup) {
+      const source = String(this.operandToScalar(left) || this.ctx.actor || this.ctx.self || '');
+      if (source && this.ctx.topologyLookup.isLinkedTo(source, target)) return true;
+      if (this.ctx.actor && this.ctx.topologyLookup.isLinkedTo(this.ctx.actor, target)) return true;
+      if (this.ctx.self && this.ctx.topologyLookup.isLinkedTo(this.ctx.self, target)) return true;
+    }
     const links = this.ctx.actorLinks ?? [];
-    return links.includes(String(target));
+    return links.includes(target);
   }
 }
 

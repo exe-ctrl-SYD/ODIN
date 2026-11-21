@@ -2,4 +2,5 @@
 // @intent: Re-export the canonical 10-category Universal Container Zod schemas, extraction logic, and checksum helpers.
 
 export * from './schemas';
+export * from './cognitiveNodeSchema';
 export * from './extractUniversalContainer';

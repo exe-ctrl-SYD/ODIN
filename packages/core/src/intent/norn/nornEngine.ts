@@ -21,8 +21,9 @@ import type {
   SimulationCycle,
   UtilityDrive,
 } from '../../sim/contracts';
+import type { CognitiveNodeView } from '../../ucs/cognitiveNodeSchema';
 
-export type NornDomain = 'vtt_tactical' | 'emergent_lore' | 'hybrid';
+export type NornDomain = 'vtt_tactical' | 'emergent_lore' | 'cognitive' | 'hybrid';
 
 export interface NornWorkingMemoryFact {
   key: string;
@@ -36,8 +37,8 @@ export interface NornWorkingMemoryFact {
 export interface NornGoapAction extends ActionDefinition {
   label: string;
   sourceTag: string;
-  domain: 'vtt_tactical' | 'emergent_lore';
-  primitive: 'Goto' | 'AnimateAct' | 'UseSmartObject' | 'WeaveLoreRelation';
+  domain: 'vtt_tactical' | 'emergent_lore' | 'cognitive';
+  primitive: 'Goto' | 'AnimateAct' | 'UseSmartObject' | 'WeaveLoreRelation' | 'GraphWalk' | 'SynthesizeKnowledge';
   vttBark: string;
   loreScriptVerb?: string;
   rspDelta?: { tag: string; ppmDelta: number };
@@ -47,14 +48,14 @@ export interface NornGoapAction extends ActionDefinition {
 export interface NornGoapGoal extends GoalDefinition {
   label: string;
   sourceTag: string;
-  domain: 'vtt_tactical' | 'emergent_lore';
+  domain: 'vtt_tactical' | 'emergent_lore' | 'cognitive';
   description: string;
 }
 
 export interface NornCartridge {
   tag: string;
-  category: 'behavioral' | 'rsp_story' | 'encyclopedia';
-  domain: 'vtt_tactical' | 'emergent_lore';
+  category: 'behavioral' | 'rsp_story' | 'encyclopedia' | 'cognitive';
+  domain: 'vtt_tactical' | 'emergent_lore' | 'cognitive';
   drives: UtilityDrive[];
   goals: NornGoapGoal[];
   actions: NornGoapAction[];
@@ -934,6 +935,223 @@ function getEncyclopediaTagCartridge(rawTag: string): NornCartridge | null {
   };
 }
 
+function getCognitiveTagCartridge(rawTag: string): NornCartridge | null {
+  const clean = rawTag.replace(/^[#@]/, '').trim().toLowerCase();
+  if (clean === 'graphwalk' || clean === 'traversal' || clean === 'bfs' || clean === 'parents') {
+    const tag = `#${clean}`;
+    return {
+      tag,
+      category: 'cognitive',
+      domain: 'cognitive',
+      drives: [
+        {
+          id: 'drive_cognitive_graphwalk',
+          goalId: 'goal_exact_graph_answer',
+          baseScore: 0.9,
+          considerations: [
+            { id: 'c_graph_loaded', predicate: { fact: 'graph_loaded', operator: 'truthy' }, weight: 1.5, scoreWhenTrue: 0.98, scoreWhenFalse: 0.1 },
+            { id: 'c_query_parsed', predicate: { fact: 'query_parsed', operator: 'truthy' }, weight: 1.4, scoreWhenTrue: 0.96, scoreWhenFalse: 0.2 },
+          ],
+        },
+      ],
+      goals: [
+        {
+          id: 'goal_exact_graph_answer',
+          label: `Execute Deterministic GraphWalk (${tag})`,
+          sourceTag: tag,
+          domain: 'cognitive',
+          description: 'Index the raw edge list outside the LM window, execute exact Huginn traversal, and ground the final answer.',
+          desiredFacts: [{ fact: 'graph_answer_grounded', operator: 'truthy' }],
+        },
+      ],
+      actions: [
+        {
+          id: 'act_cog_index_graph',
+          label: 'Index Directed Graph Off-Window',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'GraphWalk',
+          cost: 1,
+          preconditions: [{ fact: 'graph_loaded', operator: 'truthy' }],
+          effects: [{ fact: 'graph_indexed', operation: 'set', value: true }],
+          vttBark: '"Indexing directed edge topology outside LM context."',
+          loreScriptVerb: 'indexes_graph_of',
+          narrativeBeat: 'interns every edge into Huginn integer adjacency buffers without burning LM tokens',
+        },
+        {
+          id: 'act_cog_huginn_walk',
+          label: 'Run Exact BFS / Parents Traversal',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'GraphWalk',
+          cost: 1,
+          preconditions: [
+            { fact: 'graph_indexed', operator: 'truthy' },
+            { fact: 'query_parsed', operator: 'truthy' },
+          ],
+          effects: [{ fact: 'traversal_verified', operation: 'set', value: true }],
+          vttBark: '"Executing exact Huginn shortest-depth walk."',
+          loreScriptVerb: 'traverses_exact_subgraph_of',
+          narrativeBeat: 'computes the exact target node set and proof edges deterministically',
+        },
+        {
+          id: 'act_cog_ground_answer',
+          label: 'Emit Grounded LoreScript Answer',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'SynthesizeKnowledge',
+          cost: 1,
+          preconditions: [{ fact: 'traversal_verified', operator: 'truthy' }],
+          effects: [{ fact: 'graph_answer_grounded', operation: 'set', value: true }],
+          vttBark: '"Final Answer verified from Huginn proof."',
+          loreScriptVerb: 'grounds_answer_for',
+          narrativeBeat: 'emits the exact Final Answer set and compact @LORE_CONTEXT proof',
+        },
+      ],
+    };
+  }
+
+  if (clean === 'research' || clean === 'synthesis' || clean === 'knowledge') {
+    const tag = `#${clean}`;
+    return {
+      tag,
+      category: 'cognitive',
+      domain: 'cognitive',
+      drives: [
+        {
+          id: 'drive_cognitive_synthesis',
+          goalId: 'goal_verified_knowledge_base',
+          baseScore: 0.85,
+          considerations: [
+            { id: 'c_tbd_gaps', predicate: { fact: 'tbd_gaps_present', operator: 'truthy' }, weight: 1.4, scoreWhenTrue: 0.94, scoreWhenFalse: 0.45 },
+          ],
+        },
+      ],
+      goals: [
+        {
+          id: 'goal_verified_knowledge_base',
+          label: `Synthesize Verified Knowledge Base (${tag})`,
+          sourceTag: tag,
+          domain: 'cognitive',
+          description: 'Extract structured claims from documents, map [TBD] frontiers, and verify before merging to canon.',
+          desiredFacts: [{ fact: 'knowledge_base_synthesized', operator: 'truthy' }],
+        },
+      ],
+      actions: [
+        {
+          id: 'act_cog_extract_claims',
+          label: 'Extract Structured Claims & Entities',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'SynthesizeKnowledge',
+          cost: 1,
+          preconditions: [],
+          effects: [{ fact: 'claims_extracted', operation: 'set', value: true }],
+          vttBark: '"Decomposing prose into SIG nodes and SVO relations."',
+          loreScriptVerb: 'extracts_claims_from',
+          narrativeBeat: 'decomposes raw documents into LoreScript entities and relational triples',
+        },
+        {
+          id: 'act_cog_map_tbd',
+          label: 'Map [TBD] Epistemic Frontiers',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'GraphWalk',
+          cost: 1,
+          preconditions: [{ fact: 'claims_extracted', operator: 'truthy' }],
+          effects: [{ fact: 'frontiers_mapped', operation: 'set', value: true }],
+          vttBark: '"Mapping [TBD] gaps and Physarum concept veins."',
+          loreScriptVerb: 'maps_frontiers_of',
+          narrativeBeat: 'surfaces unresolved gaps and cross-chapter connection candidates',
+        },
+        {
+          id: 'act_cog_verify_merge',
+          label: 'Verify & Merge into Canon Journal',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'SynthesizeKnowledge',
+          cost: 1,
+          preconditions: [{ fact: 'frontiers_mapped', operator: 'truthy' }],
+          effects: [{ fact: 'knowledge_base_synthesized', operation: 'set', value: true }],
+          vttBark: '"Verified diff merged under undoable batch."',
+          loreScriptVerb: 'commits_verified_knowledge_to',
+          narrativeBeat: 'commits the verified synthesis into the hash-chained persistent world',
+        },
+      ],
+    };
+  }
+
+  if (clean === 'verify' || clean === 'contradiction' || clean === 'audit') {
+    const tag = `#${clean}`;
+    return {
+      tag,
+      category: 'cognitive',
+      domain: 'cognitive',
+      drives: [
+        {
+          id: 'drive_cognitive_verify',
+          goalId: 'goal_contradictions_resolved',
+          baseScore: 0.88,
+          considerations: [],
+        },
+      ],
+      goals: [
+        {
+          id: 'goal_contradictions_resolved',
+          label: `Audit Causal Ripples & Contradictions (${tag})`,
+          sourceTag: tag,
+          domain: 'cognitive',
+          description: 'Trace causal ripples in speculative branches and cherry-pick only invariant-preserving diffs.',
+          desiredFacts: [{ fact: 'contradictions_resolved', operator: 'truthy' }],
+        },
+      ],
+      actions: [
+        {
+          id: 'act_cog_trace_ripples',
+          label: 'Trace Muninn Causal Ripples',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'GraphWalk',
+          cost: 1,
+          preconditions: [],
+          effects: [{ fact: 'ripples_traced', operation: 'set', value: true }],
+          vttBark: '"Evaluating causal ripple impact across canon."',
+          loreScriptVerb: 'traces_ripples_across',
+          narrativeBeat: 'evaluates downstream route and invariant impacts before committing',
+        },
+        {
+          id: 'act_cog_branch_verify',
+          label: 'Verify in Isolated Speculative Branch',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'SynthesizeKnowledge',
+          cost: 1,
+          preconditions: [{ fact: 'ripples_traced', operator: 'truthy' }],
+          effects: [{ fact: 'branch_verified', operation: 'set', value: true }],
+          vttBark: '"Speculative branch cleared all invariants."',
+          loreScriptVerb: 'verifies_branch_for',
+          narrativeBeat: 'validates candidate diffs inside an isolated zero-pollution sandbox',
+        },
+        {
+          id: 'act_cog_cherry_pick',
+          label: 'Cherry-Pick Verified Diff',
+          sourceTag: tag,
+          domain: 'cognitive',
+          primitive: 'SynthesizeKnowledge',
+          cost: 1,
+          preconditions: [{ fact: 'branch_verified', operator: 'truthy' }],
+          effects: [{ fact: 'contradictions_resolved', operation: 'set', value: true }],
+          vttBark: '"Cherry-picked verified diff and exported trajectory."',
+          loreScriptVerb: 'cherry_picks_verified_diff_for',
+          narrativeBeat: 'promotes the winning verified diff and logs a training trajectory',
+        },
+      ],
+    };
+  }
+
+  return null;
+}
+
 export function compileNornCartridgesForTags(
   tags: readonly string[],
   rspKineticScores: Record<string, number> = {},
@@ -946,6 +1164,12 @@ export function compileNornCartridgesForTags(
     const norm = raw.replace(/^[#@]/, '').trim().toLowerCase();
     if (!norm || seenTags.has(norm)) continue;
     seenTags.add(norm);
+
+    const cCart = getCognitiveTagCartridge(norm);
+    if (cCart) {
+      cartridges.push(cCart);
+      continue;
+    }
 
     const bCart = getBehavioralTagCartridge(norm);
     if (bCart) {
@@ -1082,6 +1306,24 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
       category: 'rsp_drive',
       confidence: 0.92,
     },
+    {
+      key: 'graph_loaded',
+      value: true,
+      category: 'sensor',
+      confidence: 1.0,
+    },
+    {
+      key: 'query_parsed',
+      value: true,
+      category: 'sensor',
+      confidence: 1.0,
+    },
+    {
+      key: 'tbd_gaps_present',
+      value: true,
+      category: 'lore_relation',
+      confidence: 0.9,
+    },
   ];
 
   for (const c of activeCartridges) {
@@ -1178,10 +1420,64 @@ export function listEstablishedNornTags(): {
   behavioral: string[];
   rspStory: string[];
   encyclopedia: string[];
+  cognitive: string[];
 } {
   return {
     behavioral: DEFAULT_BEHAVIORAL_TAGS.map(t => `#${t.name}`),
     rspStory: RSP_ELEMENTS.map(e => e.tag),
     encyclopedia: TAG_ENCYCLOPEDIA.map(t => `#${t.name}`),
+    cognitive: ['#graphwalk', '#research', '#verify'],
   };
+}
+
+/**
+ * Feeds a domain-general 5-pillar Cognitive Node ("UCS Lid") into Norn's GOAP + RSP engine
+ * without any VTT-only assumptions.
+ */
+export function weaveCognitiveNodeFate(
+  node: CognitiveNodeView,
+  options: {
+    targetName?: string;
+    locationName?: string;
+    domain?: NornDomain;
+    preferredGoalId?: string;
+    seed?: number;
+  } = {},
+): NornWeaveResult {
+  const tags = new Set<string>(node.identity.tags.map((t) => (t.startsWith('#') ? t : `#${t}`)));
+  if (node.state.unresolvedTbd.length > 0 || node.boundary.rolledUpTbdCount > 0) {
+    tags.add('#verify');
+  }
+  if (node.state.openTasks.length > 0) {
+    tags.add('#research');
+  }
+  if (tags.size === 0) {
+    tags.add('#graphwalk');
+  }
+
+  const rspTraces: Record<string, number> = {};
+  for (const tr of node.kinetics.activeRspTraces) {
+    const k = tr.id.startsWith('#') ? tr.id : `#${tr.id}`;
+    rspTraces[k] = tr.ppm > 0 ? tr.ppm : 250_000;
+  }
+
+  const locationName =
+    options.locationName ??
+    node.topology.parentsByAxis.spatial?.[0] ??
+    node.identity.title;
+  const targetName =
+    options.targetName ??
+    node.topology.lateralEdges[0]?.targetNuid ??
+    node.identity.title;
+
+  return weaveNornFate({
+    actorName: node.identity.title,
+    targetName,
+    locationName,
+    tags: Array.from(tags),
+    rspTraces,
+    domain: options.domain ?? 'cognitive',
+    preferredGoalId: options.preferredGoalId,
+    seed: options.seed,
+  });
 }

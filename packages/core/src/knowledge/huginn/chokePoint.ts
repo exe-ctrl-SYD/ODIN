@@ -2,13 +2,23 @@
 // @intent: Implement the single Huginn epistemic choke point enforcing {observer, role}, implicit self-knowledge with self:unaware overrides, and fail-closed epistemic event filtering for all other observers.
 
 import { CATALOG_V2 } from '../../cards/componentRegistry';
+import { isShadowTemplate, isShadowTemplateFieldKey } from '../../cards/templateRegistry';
+import { classifyEdgeVerbToAxis, type FractalTopologyIndex, type NodeBoundaryTable } from '../../cognition/cognitiveNode';
+import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
 import type {
+  ContainmentAxis,
   CoreCardRecord,
   CoreStoredComponentRecord,
   CoreWorldState,
+  EdgeDirection,
   EpisodicMemoryRecord,
   FieldVisibility,
 } from '../../persistence/store';
+import {
+  computeCognitiveNodeChecksum,
+  type CognitiveNodeView,
+} from '../../ucs/cognitiveNodeSchema';
+import { extractCognitiveNode } from '../../ucs/extractUniversalContainer';
 
 const CATALOG_SHADOW_FIELD_KEYS = new Set<string>(
   CATALOG_V2.components
@@ -57,6 +67,7 @@ export function isShadowFieldKey(key: string): boolean {
   const lower = key.toLowerCase();
   return (
     CATALOG_SHADOW_FIELD_KEYS.has(lower) ||
+    isShadowTemplateFieldKey(lower) ||
     lower.startsWith('sex_') ||
     lower.startsWith('shadow_') ||
     lower === 'shadow_purpose' ||
@@ -75,6 +86,7 @@ export function isShadowFieldKey(key: string): boolean {
 export function isShadowField(key: string, card?: CoreCardRecord): boolean {
   const meta = card?.fieldMeta?.[key];
   if (meta?.shadow !== undefined) return meta.shadow;
+  if (meta?.templatePath && isShadowTemplateFieldKey(meta.templatePath)) return true;
   if (meta?.componentId === 'core.Shadow' || meta?.componentId === 'core.Intimacy') return true;
   if (card?.components?.['core.Shadow']?.fields && key in card.components['core.Shadow'].fields) return true;
   if (card?.components?.['core.Intimacy']?.fields && key in card.components['core.Intimacy'].fields) return true;
@@ -178,7 +190,10 @@ export function evaluateEpistemicAccess(
   if (subjectCard.deleted) {
     return { allowed: false, level: 'none', revealedFields: new Set(), sources: [] };
   }
-  if (!world.settings.shadowEnabled && subjectCard.sig.toUpperCase() === 'SEX') {
+  if (
+    !world.settings.shadowEnabled &&
+    (subjectCard.sig.toUpperCase() === 'SEX' || isShadowTemplate(subjectCard.templateId ?? ''))
+  ) {
     return { allowed: false, level: 'none', revealedFields: new Set(), sources: [] };
   }
 
@@ -198,6 +213,45 @@ export function evaluateEpistemicAccess(
       normId(ctx.observer) === normId(subjectCard.title))
   ) {
     return { allowed: true, level: 'self', revealedFields: new Set(['*']), sources: ['self_implicit'] };
+  }
+
+  // Sealed/Isolated ancestor inheritance check (co-located insiders & direct EpistemicEventRecord bypass)
+  const sealedAncestors = collectSealedContainerAncestors(world, subjectCard);
+  if (sealedAncestors.length > 0) {
+    const observerAncestors = observerCard ? collectAncestorNuidSet(world, observerCard) : new Set<string>();
+    if (observerCard) observerAncestors.add(normId(observerCard.nuid));
+
+    const isCoLocatedInsideAllSealed = sealedAncestors.every((anc) =>
+      observerAncestors.has(normId(anc.nuid)),
+    );
+
+    const hasDirectEpistemicReveal = world.epistemicEvents.some((ev) => {
+      if (ev.kind === 'common_knowledge') return false;
+      const evSubj = normId(ev.subjectNuid);
+      if (evSubj !== subjectNuidNorm && evSubj !== subjectIdNorm && evSubj !== normId(subjectCard.title)) {
+        return false;
+      }
+      const evObs = normId(ev.observerNuid);
+      if (evObs !== observerNuidNorm && evObs !== normId(ctx.observer)) {
+        return false;
+      }
+      if (ev.revealedFields && ev.revealedFields.length > 0) {
+        const visible = ev.revealedFields.filter(
+          (f) => world.settings.shadowEnabled || !isShadowField(f, subjectCard),
+        );
+        if (visible.length === 0) return false;
+      }
+      return true;
+    });
+
+    if (!isCoLocatedInsideAllSealed && !hasDirectEpistemicReveal) {
+      return {
+        allowed: false,
+        level: 'none',
+        revealedFields: new Set(),
+        sources: ['blocked_by_sealed_ancestor'],
+      };
+    }
   }
 
   let highestRank = 0;
@@ -227,20 +281,34 @@ export function evaluateEpistemicAccess(
     }
   }
 
-  // 2. Defined relationship (non-secret edge in world.links)
+  // 2. Defined relationship (non-secret edge in world.links, honoring direction)
   for (const link of world.links) {
     if (link.isSecret) continue;
     const srcNorm = normId(link.sourceNuid);
     const tgtNorm = normId(link.targetNuid);
-    const matchesForward =
-      (srcNorm === observerNuidNorm || srcNorm === normId(ctx.observer)) &&
-      (tgtNorm === subjectNuidNorm || tgtNorm === subjectIdNorm);
-    const matchesReverse =
-      Boolean(link.isBidirectional ?? true) &&
-      (tgtNorm === observerNuidNorm || tgtNorm === normId(ctx.observer)) &&
-      (srcNorm === subjectNuidNorm || srcNorm === subjectIdNorm);
+    const obsNorm = normId(ctx.observer);
+    const isObserverAtSrc = srcNorm === observerNuidNorm || srcNorm === obsNorm;
+    const isObserverAtTgt = tgtNorm === observerNuidNorm || tgtNorm === obsNorm;
+    const isSubjectAtTgt = tgtNorm === subjectNuidNorm || tgtNorm === subjectIdNorm;
+    const isSubjectAtSrc = srcNorm === subjectNuidNorm || srcNorm === subjectIdNorm;
 
-    if (matchesForward || matchesReverse) {
+    const dir: EdgeDirection | undefined = link.direction;
+    let linked = false;
+    if (dir === 'reverse') {
+      linked =
+        (isObserverAtTgt && isSubjectAtSrc) ||
+        (Boolean(link.isBidirectional) && isObserverAtSrc && isSubjectAtTgt);
+    } else if (dir === 'forward') {
+      linked =
+        (isObserverAtSrc && isSubjectAtTgt) ||
+        (Boolean(link.isBidirectional) && isObserverAtTgt && isSubjectAtSrc);
+    } else {
+      linked =
+        (isObserverAtSrc && isSubjectAtTgt) ||
+        (Boolean(link.isBidirectional ?? true) && isObserverAtTgt && isSubjectAtSrc);
+    }
+
+    if (linked) {
       promote('known-to-related', `relationship:${link.relationshipType}`);
     }
   }
@@ -405,7 +473,7 @@ export function filterMemoriesForObserver(
   const matched = world.memories.filter((mem) => {
     const subjCard = mem.subjectNuid ? findCardByObserverRef(world, mem.subjectNuid) : undefined;
     if (!shadowAllowed) {
-      if (subjCard && subjCard.sig.toUpperCase() === 'SEX') {
+      if (subjCard && (subjCard.sig.toUpperCase() === 'SEX' || isShadowTemplate(subjCard.templateId ?? ''))) {
         return false;
       }
       if (mem.sourceFacts.some((fact) => isShadowField(fact, subjCard))) {
@@ -481,4 +549,274 @@ export function findUnlinkedEpistemicEntities(world: CoreWorldState): string[] {
   }
 
   return unlinked.sort();
+}
+
+const ANCESTOR_AXES = new Set<ContainmentAxis>(['spatial', 'scope', 'compositional', 'taxonomic']);
+const INV_PARENT_VERBS = new Set([
+  'contains',
+  'has_part',
+  'hypernym_of',
+  'holonym_of',
+  'composed_of',
+  'contains_subtype',
+]);
+const DIRECT_PARENT_VERBS = new Set([
+  'located_in',
+  'inside',
+  'within',
+  'in_place',
+  'at_location',
+  'is_a',
+  'subtype_of',
+  'hyponym_of',
+  'instance_of',
+  'kind_of',
+  'part_of',
+  'meronym_of',
+  'component_of',
+  'in_scope',
+  'member_of',
+  'belongs_to',
+  'in_deck',
+  'in_codex',
+]);
+
+function resolveCardByRef(world: CoreWorldState, ref: string): CoreCardRecord | undefined {
+  const direct = world.cards.get(ref);
+  if (direct && !direct.deleted) return direct;
+  return findCardByObserverRef(world, ref);
+}
+
+function getDirectContainerParents(world: CoreWorldState, card: CoreCardRecord): CoreCardRecord[] {
+  const parents: CoreCardRecord[] = [];
+  const seen = new Set<string>([normId(card.nuid)]);
+  const cardNuidNorm = normId(card.nuid);
+  const cardIdNorm = normId(card.id);
+
+  if (card.parentPlaceNuid) {
+    const p = resolveCardByRef(world, card.parentPlaceNuid);
+    if (p && !seen.has(normId(p.nuid))) {
+      seen.add(normId(p.nuid));
+      parents.push(p);
+    }
+  }
+
+  for (const link of world.links) {
+    const axis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+    if (!ANCESTOR_AXES.has(axis)) continue;
+    const relNorm = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const isInv = INV_PARENT_VERBS.has(relNorm);
+    const isDirect = DIRECT_PARENT_VERBS.has(relNorm);
+    if (!isInv && !isDirect) continue;
+
+    const dir = link.direction ?? 'forward';
+    const logicalChild = isInv
+      ? dir === 'reverse'
+        ? link.sourceNuid
+        : link.targetNuid
+      : dir === 'reverse'
+        ? link.targetNuid
+        : link.sourceNuid;
+    const logicalParent = logicalChild === link.sourceNuid ? link.targetNuid : link.sourceNuid;
+
+    const childNorm = normId(logicalChild);
+    if (childNorm !== cardNuidNorm && childNorm !== cardIdNorm) continue;
+
+    const p = resolveCardByRef(world, logicalParent);
+    if (p && !seen.has(normId(p.nuid))) {
+      seen.add(normId(p.nuid));
+      parents.push(p);
+    }
+  }
+
+  return parents;
+}
+
+function collectAncestorNuidSet(world: CoreWorldState, startCard: CoreCardRecord): Set<string> {
+  const ancestors = new Set<string>();
+  const visited = new Set<string>([normId(startCard.nuid)]);
+  const queue: CoreCardRecord[] = [startCard];
+
+  while (queue.length > 0 && visited.size < 64) {
+    const cur = queue.shift()!;
+    for (const parent of getDirectContainerParents(world, cur)) {
+      const pNorm = normId(parent.nuid);
+      if (!visited.has(pNorm)) {
+        visited.add(pNorm);
+        ancestors.add(pNorm);
+        queue.push(parent);
+      }
+    }
+  }
+  return ancestors;
+}
+
+function isCardBoundarySealed(card: CoreCardRecord, shadowEnabled: boolean): boolean {
+  const b = card.boundary;
+  if (!b) return false;
+  if (b.state === 'sealed' || b.state === 'isolated') return true;
+  if (b.epistemicPermMilli === 0) return true;
+  if (b.shadowGated && !shadowEnabled) return true;
+  return false;
+}
+
+function collectSealedContainerAncestors(world: CoreWorldState, subjectCard: CoreCardRecord): CoreCardRecord[] {
+  const sealed: CoreCardRecord[] = [];
+  const visited = new Set<string>([normId(subjectCard.nuid)]);
+  const queue: CoreCardRecord[] = [subjectCard];
+
+  while (queue.length > 0 && visited.size < 64) {
+    const cur = queue.shift()!;
+    for (const parent of getDirectContainerParents(world, cur)) {
+      const pNorm = normId(parent.nuid);
+      if (visited.has(pNorm)) continue;
+      visited.add(pNorm);
+      if (isCardBoundarySealed(parent, world.settings.shadowEnabled)) {
+        sealed.push(parent);
+      }
+      queue.push(parent);
+    }
+  }
+
+  return sealed;
+}
+
+export interface ProjectCognitiveNodeOptions {
+  zoom?: 0 | 1 | 2;
+  playEnabled?: boolean;
+  includeVttEmbodiment?: boolean;
+  boundaries?: NodeBoundaryTable;
+  topology?: FractalTopologyIndex;
+  rsp?: MetacognitiveRspEngine;
+}
+
+/**
+ * Single Huginn-gated Cognitive Node projection ("UCS Lid").
+ * Masks closed-zoom secrets, `secretTbdRollupCount`, and hidden/sealed child NUIDs
+ * according to the observer's `{observer, role}` clearance and requested zoom depth.
+ */
+export function projectCognitiveNodeForObserver(
+  world: CoreWorldState,
+  nuidOrRef: string,
+  ctx: ReadObserverContext,
+  options: ProjectCognitiveNodeOptions = {},
+): CognitiveNodeView | null {
+  const rawCard = resolveCardByRef(world, nuidOrRef);
+  if (!rawCard || rawCard.deleted) return null;
+
+  const access = evaluateEpistemicAccess(world, rawCard, ctx);
+  if (!access.allowed) return null;
+
+  const filteredCard = filterCardForObserver(world, rawCard, ctx);
+  if (!filteredCard) return null;
+
+  const zoom = options.zoom ?? 1;
+  const worldLinks = world.links.filter(
+    (l) => normId(l.sourceNuid) === normId(rawCard.nuid) || normId(l.targetNuid) === normId(rawCard.nuid),
+  );
+
+  const isPrivileged = access.level === 'author' || access.level === 'self';
+  const node = extractCognitiveNode(
+    {
+      ...filteredCard,
+      // For outsiders looking at a sealed box lid, avoid leaking raw interior LoreScript lines
+      content: !isPrivileged && isCardBoundarySealed(rawCard, world.settings.shadowEnabled) ? '' : filteredCard.content,
+    },
+    {
+      entriesMap: world.cards,
+      playEnabled: options.playEnabled,
+      shadowEnabled: world.settings.shadowEnabled,
+      includeVttEmbodiment: options.includeVttEmbodiment,
+      zoomDepth: zoom,
+      links: worldLinks,
+    },
+  );
+
+  // Overlay SoA runtime telemetry if available
+  const nodeId = options.boundaries
+    ? (options.topology?.symbols.getEntityId(rawCard.nuid) ?? -1)
+    : -1;
+  if (options.boundaries && nodeId >= 0) {
+    const rtBnd = options.boundaries.getBoundary(nodeId);
+    node.boundary.state = rtBnd.state;
+    node.boundary.epistemicPermMilli = rtBnd.epistemicPermMilli;
+    node.boundary.causalPermMilli = rtBnd.causalPermMilli;
+    node.boundary.kineticPermMilli = rtBnd.kineticPermMilli;
+    node.boundary.physicalPermMilli = rtBnd.physicalPermMilli;
+    node.boundary.clearance = rtBnd.clearance;
+    node.boundary.shadowGated = rtBnd.shadowGated;
+    if (rtBnd.summaryDigest) node.boundary.summaryDigest = rtBnd.summaryDigest;
+    node.boundary.rolledUpRiskMilli = rtBnd.riskRollupMilli;
+    node.boundary.rolledUpTbdCount = isPrivileged
+      ? Math.max(node.state.unresolvedTbd.length, rtBnd.tbdRollupCount)
+      : Math.max(0, rtBnd.tbdRollupCount - rtBnd.secretTbdRollupCount);
+    node.identity.nodeId = nodeId;
+  }
+
+  if (options.topology && nodeId >= 0) {
+    const rtEdges = options.topology.getLateralEdges(nodeId, { includeSecret: isPrivileged });
+    for (const e of rtEdges) {
+      if (!node.topology.lateralEdges.some((x) => x.targetNuid === e.targetNuid && x.relation === e.relation)) {
+        node.topology.lateralEdges.push(e);
+      }
+    }
+  }
+
+  if (!isPrivileged) {
+    const canSeeRef = (ref: string): boolean => {
+      const target = resolveCardByRef(world, ref);
+      if (!target) return true;
+      return evaluateEpistemicAccess(world, target, ctx).allowed;
+    };
+
+    for (const ax of Object.keys(node.topology.childrenByAxis) as ContainmentAxis[]) {
+      const list = node.topology.childrenByAxis[ax];
+      if (list) {
+        const filtered = list.filter(canSeeRef);
+        if (filtered.length > 0) node.topology.childrenByAxis[ax] = filtered;
+        else delete node.topology.childrenByAxis[ax];
+      }
+    }
+    for (const ax of Object.keys(node.topology.parentsByAxis) as ContainmentAxis[]) {
+      const list = node.topology.parentsByAxis[ax];
+      if (list) {
+        const filtered = list.filter(canSeeRef);
+        if (filtered.length > 0) node.topology.parentsByAxis[ax] = filtered;
+        else delete node.topology.parentsByAxis[ax];
+      }
+    }
+
+    node.topology.lateralEdges = node.topology.lateralEdges.filter(
+      (e) => !e.isSecret && canSeeRef(e.targetNuid),
+    );
+    node.topology.closedRefs = node.topology.closedRefs.filter(canSeeRef);
+    node.topology.transcludedRefs = node.topology.transcludedRefs.filter(canSeeRef);
+    node.topology.adjacentNodes = node.topology.adjacentNodes.filter(canSeeRef);
+  }
+
+  const isSealedToObserver = !isPrivileged && isCardBoundarySealed(rawCard, world.settings.shadowEnabled);
+  if (isSealedToObserver || zoom === 0) {
+    // Zoom 0 or sealed exterior Lid: return compact lid summary & rollups without heavy internals
+    node.topology.transcludedRefs = [];
+    if (isSealedToObserver) {
+      node.state.facts = {};
+      node.state.gauges = [];
+      node.state.openTasks = [];
+      node.state.unresolvedTbd = [];
+      node.topology.childrenByAxis = {};
+      if (node.facets) delete node.facets.vttEmbodiment;
+    } else if (zoom === 0) {
+      node.state.facts = {};
+      if (node.facets) delete node.facets.vttEmbodiment;
+    }
+  }
+
+  const { checksum: _old, ...identityRest } = node.identity;
+  const recomputed = computeCognitiveNodeChecksum({
+    ...node,
+    identity: identityRest,
+  });
+  node.identity.checksum = recomputed;
+
+  return node;
 }

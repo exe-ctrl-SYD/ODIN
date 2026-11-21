@@ -28,6 +28,7 @@ export interface CoreProposalRecord {
   status: 'pending' | 'approved' | 'rejected' | 'archived';
   targetNuid: string;
   targetField?: string;
+  templateId?: string;
   title: string;
   sig: string;
   content: string;
@@ -166,11 +167,38 @@ export interface CoreFieldMeta {
   self?: 'aware' | 'unaware';
   shadow?: boolean;
   componentId?: string;
+  templatePath?: string;
+  fieldType?: 'text' | 'list' | 'link' | 'number' | 'checklist';
+  linksTo?: string[];
+}
+
+export type ContainmentAxis =
+  | 'spatial'
+  | 'taxonomic'
+  | 'compositional'
+  | 'scope'
+  | 'causal'
+  | 'associative';
+
+export type EdgeDirection = 'forward' | 'reverse' | 'bidirectional';
+
+export type NodeContainmentState = 'open' | 'sealed' | 'isolated' | 'breached' | 'abstract';
+
+export interface CoreNodeBoundary {
+  state: NodeContainmentState;
+  epistemicPermMilli: number;
+  causalPermMilli: number;
+  kineticPermMilli: number;
+  physicalPermMilli: number;
+  clearance?: FieldVisibility;
+  shadowGated?: boolean;
+  summaryDigest?: string;
 }
 
 export interface CoreCardRecord {
   id: number | string;
   nuid: string;
+  templateId?: string;
   title: string;
   type: string;
   sig: string;
@@ -183,6 +211,7 @@ export interface CoreCardRecord {
   parentPlaceNuid?: string | null;
   factionId?: string | null;
   utilities?: Record<string, number>;
+  boundary?: CoreNodeBoundary;
   version: number;
   deleted?: boolean;
 }
@@ -192,6 +221,9 @@ export interface CoreLinkRecord {
   sourceNuid: string;
   targetNuid: string;
   relationshipType: string;
+  direction?: EdgeDirection;
+  axis?: ContainmentAxis;
+  weightMilli?: number;
   isBidirectional?: boolean;
   isSecret?: boolean;
 }
@@ -381,6 +413,21 @@ export function createEmptyWorldState(worldId: string, settings?: Partial<CoreWo
   };
 }
 
+function cloneFieldMetaMap(
+  meta: Record<string, CoreFieldMeta> | undefined,
+): Record<string, CoreFieldMeta> | undefined {
+  if (!meta) return undefined;
+  const out: Record<string, CoreFieldMeta> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (!v || typeof v !== 'object') continue;
+    out[k] = {
+      ...v,
+      ...(v.linksTo ? { linksTo: [...v.linksTo] } : {}),
+    };
+  }
+  return out;
+}
+
 export function createInMemoryStore(
   initialWorlds: Record<
     string,
@@ -413,13 +460,14 @@ export function createInMemoryStore(
       const record: CoreCardRecord = {
         id: c.id ?? c.nuid,
         nuid: c.nuid,
+        ...(c.templateId ? { templateId: c.templateId } : {}),
         title: c.title,
         type: c.type ?? c.sig ?? 'CHA',
         sig: (c.sig ?? c.type ?? 'CHA').toUpperCase(),
         tags: c.tags ? [...c.tags] : [],
         content: c.content ?? '',
         fields: c.fields ? { ...c.fields } : {},
-        fieldMeta: c.fieldMeta ? { ...c.fieldMeta } : undefined,
+        fieldMeta: cloneFieldMetaMap(c.fieldMeta),
         ...(c.components !== undefined
           ? { components: JSON.parse(JSON.stringify(c.components)) as Record<string, CoreStoredComponentRecord> }
           : {}),
@@ -427,6 +475,7 @@ export function createInMemoryStore(
         parentPlaceNuid: c.parentPlaceNuid ?? (c.fields?.parent_container_id as string | undefined) ?? null,
         factionId: c.factionId ?? (c.fields?.faction as string | undefined) ?? null,
         utilities: c.utilities ? { ...c.utilities } : undefined,
+        ...(c.boundary !== undefined ? { boundary: { ...c.boundary } } : {}),
         version: c.version ?? 1,
         deleted: Boolean(c.deleted),
       };
@@ -454,18 +503,23 @@ export function createInMemoryStore(
       const nextVersion = options?.preserveVersion
         ? (card.version ?? existing?.version ?? 1)
         : (existing?.version ?? 0) + 1;
+      const nextTemplateId = card.templateId !== undefined ? card.templateId : existing?.templateId;
+      const mergedFieldMeta = card.fieldMeta
+        ? options?.replaceFields
+          ? cloneFieldMetaMap(card.fieldMeta)
+          : { ...(cloneFieldMetaMap(existing?.fieldMeta) ?? {}), ...(cloneFieldMetaMap(card.fieldMeta) ?? {}) }
+        : cloneFieldMetaMap(existing?.fieldMeta);
       const merged: CoreCardRecord = {
         id: card.id ?? existing?.id ?? card.nuid,
         nuid: card.nuid,
+        ...(nextTemplateId ? { templateId: nextTemplateId } : {}),
         title: card.title ?? existing?.title ?? 'Untitled',
         type: card.type ?? existing?.type ?? card.sig ?? 'CHA',
         sig: (card.sig ?? existing?.sig ?? card.type ?? 'CHA').toUpperCase(),
         tags: card.tags ? [...card.tags] : existing?.tags ? [...existing.tags] : [],
         content: card.content ?? existing?.content ?? '',
         fields: nextFields,
-        fieldMeta: card.fieldMeta
-          ? { ...(existing?.fieldMeta ?? {}), ...card.fieldMeta }
-          : existing?.fieldMeta,
+        fieldMeta: mergedFieldMeta,
         ...(card.components !== undefined
           ? { components: JSON.parse(JSON.stringify(card.components)) as Record<string, CoreStoredComponentRecord> }
           : existing?.components !== undefined
@@ -485,6 +539,11 @@ export function createInMemoryStore(
             : existing?.parentPlaceNuid ?? null,
         factionId: card.factionId !== undefined ? card.factionId : existing?.factionId ?? null,
         utilities: card.utilities ? { ...(existing?.utilities ?? {}), ...card.utilities } : existing?.utilities,
+        ...(card.boundary !== undefined
+          ? { boundary: { ...card.boundary } }
+          : existing?.boundary !== undefined
+            ? { boundary: { ...existing.boundary } }
+            : {}),
         version: nextVersion,
         deleted: card.deleted ?? existing?.deleted ?? false,
       };

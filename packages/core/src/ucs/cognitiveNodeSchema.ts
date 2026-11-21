@@ -1,0 +1,639 @@
+// @target: /packages/core/src/ucs/cognitiveNodeSchema.ts [new file] | @lang: typescript | @theory: Type Theory & Category Theory
+// @intent: Define Odin's domain-general 5-pillar Cognitive Node ("UCS Lid") Zod schemas, lazy domain facets, fixed-point permeability normalization, and bidirectional lazy VTT adapter.
+
+import { z } from 'zod';
+import type {
+  ContainmentAxis,
+  EdgeDirection,
+  FieldVisibility,
+  NodeContainmentState,
+} from '../persistence/store';
+import type { UniversalContainer } from './schemas';
+
+export type CognitiveSchema<T> = z.ZodType<T, z.ZodTypeDef, unknown>;
+
+function objSchema<T>(shape: Record<string, z.ZodTypeAny>, catchall?: z.ZodTypeAny): CognitiveSchema<T> {
+  const base = z.object(shape);
+  return (catchall ? base.catchall(catchall) : base) as unknown as CognitiveSchema<T>;
+}
+
+export type CognitiveAuthorityLayer =
+  | 'authored'
+  | 'inherited'
+  | 'derived'
+  | 'runtime'
+  | 'perceived'
+  | 'believed'
+  | 'proposed'
+  | 'unresolved'
+  | 'presentation'
+  | 'historical';
+
+export interface CognitiveNodeIdentity {
+  nodeId?: number;
+  nuid: string;
+  id: string | number;
+  title: string;
+  sig: string;
+  phylum: string;
+  tags: string[];
+  authority: CognitiveAuthorityLayer;
+  provenance: string;
+  checksum: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CognitiveNodeGauge {
+  label: string;
+  current: number;
+  ceiling: number | string;
+  min?: number;
+  dieFace?: number | null;
+  saturated: boolean;
+}
+
+export interface CognitiveNodeTbdItem {
+  key: string;
+  question: string;
+  source: string;
+}
+
+export interface CognitiveNodeState {
+  facts: Record<string, string | number | boolean | null>;
+  gauges: CognitiveNodeGauge[];
+  unresolvedTbd: CognitiveNodeTbdItem[];
+  openTasks: string[];
+  zoomDepth?: 0 | 1 | 2;
+}
+
+export interface CognitiveNodeBoundary {
+  state: NodeContainmentState;
+  epistemicPermMilli: number;
+  causalPermMilli: number;
+  kineticPermMilli: number;
+  physicalPermMilli: number;
+  clearance: FieldVisibility;
+  shadowGated: boolean;
+  summaryDigest: string;
+  rolledUpTbdCount: number;
+  rolledUpRiskMilli: number;
+}
+
+export interface CognitiveNodeEdge {
+  targetNuid: string;
+  relation: string;
+  direction: EdgeDirection;
+  axis: ContainmentAxis;
+  arrow: '>>' | '<<' | '<< >>';
+  isSecret?: boolean;
+  weightMilli?: number;
+}
+
+export interface CognitiveNodeTopology {
+  parentsByAxis: Partial<Record<ContainmentAxis, string[]>>;
+  childrenByAxis: Partial<Record<ContainmentAxis, string[]>>;
+  lateralEdges: CognitiveNodeEdge[];
+  closedRefs: string[];
+  transcludedRefs: string[];
+  localCoordinates?: { x: number; y: number; z?: number };
+  adjacentNodes: string[];
+}
+
+export interface CognitiveNodeKinetics {
+  activeRspTraces: Array<{ id: string; ppm: number; kineticMilli: number }>;
+  influence: {
+    tbdUncertaintyMilli: number;
+    causalRiskMilli: number;
+    salienceMilli: number;
+  };
+  epistemicStatus: 'observed' | 'inferred' | 'assumed' | 'tbd' | 'verified' | 'authored';
+}
+
+export interface CognitiveNodeFacets {
+  lexical?: {
+    synsetId: string;
+    pos: string;
+    gloss: string;
+    synonyms: string[];
+    antonyms: string[];
+    inflections: string[];
+    arity?: number;
+    preconditions?: string[];
+    effects?: string[];
+    contextCueTags: string[];
+    status: 'seed' | 'tbd' | 'verified';
+  };
+  engineering?: {
+    publicApi?: unknown;
+    dependencies?: unknown;
+    techDebt?: unknown;
+    slaTarget?: unknown;
+    rollbackReady?: boolean;
+    owner?: string;
+  };
+  research?: {
+    hypothesis?: unknown;
+    citations?: unknown;
+    sampleSize?: unknown;
+    replicationStatus?: string;
+    confounders?: unknown;
+  };
+  agency?: {
+    primaryDrive?: string;
+    alignment?: string;
+    utilityWeights?: Record<string, number>;
+    behavioralTags?: string[];
+    clearance?: string;
+  };
+  vttEmbodiment?: {
+    morphology: UniversalContainer['morphology'];
+    psychology: UniversalContainer['psychology'];
+    demeanor: UniversalContainer['demeanor'];
+    socialMatrix: UniversalContainer['socialMatrix'];
+    slottedItems: UniversalContainer['contents']['slottedItems'];
+    nestedSubEntities: UniversalContainer['contents']['nestedSubEntities'];
+    environmentalResistances: string[];
+    insulationType: string;
+    capacity: number;
+    zoneContext: string;
+  };
+  components?: Record<string, Record<string, unknown>>;
+}
+
+export interface CognitiveNodeView {
+  identity: CognitiveNodeIdentity;
+  state: CognitiveNodeState;
+  boundary: CognitiveNodeBoundary;
+  topology: CognitiveNodeTopology;
+  kinetics: CognitiveNodeKinetics;
+  facets?: CognitiveNodeFacets;
+}
+
+export const ContainmentAxisSchema: CognitiveSchema<ContainmentAxis> = z.enum([
+  'spatial',
+  'taxonomic',
+  'compositional',
+  'scope',
+  'causal',
+  'associative',
+]);
+
+export const EdgeDirectionSchema: CognitiveSchema<EdgeDirection> = z.enum([
+  'forward',
+  'reverse',
+  'bidirectional',
+]);
+
+export const NodeContainmentStateSchema: CognitiveSchema<NodeContainmentState> = z.enum([
+  'open',
+  'sealed',
+  'isolated',
+  'breached',
+  'abstract',
+]);
+
+export const AuthorityLayerSchema: CognitiveSchema<CognitiveAuthorityLayer> = z.enum([
+  'authored',
+  'inherited',
+  'derived',
+  'runtime',
+  'perceived',
+  'believed',
+  'proposed',
+  'unresolved',
+  'presentation',
+  'historical',
+]);
+
+export const CognitiveNodeIdentitySchema: CognitiveSchema<CognitiveNodeIdentity> = objSchema({
+  nodeId: z.number().optional(),
+  nuid: z.string(),
+  id: z.union([z.string(), z.number()] as [z.ZodTypeAny, z.ZodTypeAny]),
+  title: z.string(),
+  sig: z.string(),
+  phylum: z.string(),
+  tags: z.array(z.string()),
+  authority: AuthorityLayerSchema,
+  provenance: z.string(),
+  checksum: z.string(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+
+export const CognitiveNodeGaugeSchema: CognitiveSchema<CognitiveNodeGauge> = objSchema({
+  label: z.string(),
+  current: z.number(),
+  ceiling: z.union([z.number(), z.string()] as [z.ZodTypeAny, z.ZodTypeAny]),
+  min: z.number().optional(),
+  dieFace: z.number().nullish(),
+  saturated: z.boolean(),
+});
+
+export const CognitiveNodeTbdSchema: CognitiveSchema<CognitiveNodeTbdItem> = objSchema({
+  key: z.string(),
+  question: z.string(),
+  source: z.string(),
+});
+
+const FactValueScalarSchema: z.ZodTypeAny = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.null(),
+] as [z.ZodTypeAny, z.ZodTypeAny, z.ZodTypeAny, z.ZodTypeAny]);
+
+export const CognitiveNodeStateSchema: CognitiveSchema<CognitiveNodeState> = objSchema({
+  facts: z.record(z.string(), FactValueScalarSchema),
+  gauges: z.array(CognitiveNodeGaugeSchema),
+  unresolvedTbd: z.array(CognitiveNodeTbdSchema),
+  openTasks: z.array(z.string()),
+  zoomDepth: z.union([z.literal(0), z.literal(1), z.literal(2)] as [z.ZodTypeAny, z.ZodTypeAny, z.ZodTypeAny]).optional(),
+});
+
+export const CognitiveNodeBoundarySchema: CognitiveSchema<CognitiveNodeBoundary> = objSchema({
+  state: NodeContainmentStateSchema,
+  epistemicPermMilli: z.number(),
+  causalPermMilli: z.number(),
+  kineticPermMilli: z.number(),
+  physicalPermMilli: z.number(),
+  clearance: z.enum(['public', 'known-to-related', 'hidden', 'author-only']),
+  shadowGated: z.boolean(),
+  summaryDigest: z.string(),
+  rolledUpTbdCount: z.number(),
+  rolledUpRiskMilli: z.number(),
+});
+
+export const CognitiveNodeEdgeSchema: CognitiveSchema<CognitiveNodeEdge> = objSchema({
+  targetNuid: z.string(),
+  relation: z.string(),
+  direction: EdgeDirectionSchema,
+  axis: ContainmentAxisSchema,
+  arrow: z.enum(['>>', '<<', '<< >>']),
+  isSecret: z.boolean().optional(),
+  weightMilli: z.number().optional(),
+});
+
+export const CognitiveNodeTopologySchema: CognitiveSchema<CognitiveNodeTopology> = objSchema({
+  parentsByAxis: z.record(z.string(), z.array(z.string())),
+  childrenByAxis: z.record(z.string(), z.array(z.string())),
+  lateralEdges: z.array(CognitiveNodeEdgeSchema),
+  closedRefs: z.array(z.string()),
+  transcludedRefs: z.array(z.string()),
+  localCoordinates: z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).optional(),
+  adjacentNodes: z.array(z.string()),
+});
+
+export const CognitiveNodeKineticsSchema: CognitiveSchema<CognitiveNodeKinetics> = objSchema({
+  activeRspTraces: z.array(
+    z.object({
+      id: z.string(),
+      ppm: z.number(),
+      kineticMilli: z.number(),
+    }),
+  ),
+  influence: z.object({
+    tbdUncertaintyMilli: z.number(),
+    causalRiskMilli: z.number(),
+    salienceMilli: z.number(),
+  }),
+  epistemicStatus: z.enum(['observed', 'inferred', 'assumed', 'tbd', 'verified', 'authored']),
+});
+
+export const CognitiveNodeFacetsSchema: CognitiveSchema<CognitiveNodeFacets> = z.record(
+  z.string(),
+  z.unknown(),
+) as unknown as CognitiveSchema<CognitiveNodeFacets>;
+
+export const CognitiveNodeViewSchema: CognitiveSchema<CognitiveNodeView> = objSchema<CognitiveNodeView>({
+  identity: CognitiveNodeIdentitySchema,
+  state: CognitiveNodeStateSchema,
+  boundary: CognitiveNodeBoundarySchema,
+  topology: CognitiveNodeTopologySchema,
+  kinetics: CognitiveNodeKineticsSchema,
+  facets: CognitiveNodeFacetsSchema.optional(),
+});
+
+/**
+ * Normalizes legacy permeability scales (`0..1` fraction, `0..100` percentage, or `0..1000` milli-units)
+ * into Odin's fixed-point `0..1000` integer range.
+ */
+export function normalizePermeabilityToMilli(raw: number | undefined, fallbackMilli = 500): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return Math.max(0, Math.min(1000, Math.trunc(fallbackMilli)));
+  }
+  if (raw <= 0) return 0;
+  if (raw <= 1) return Math.round(raw * 1000);
+  if (raw <= 100) return Math.round(raw * 10);
+  return Math.min(1000, Math.round(raw));
+}
+
+function stableSortValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableSortValue);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [k, stableSortValue(v)]),
+    );
+  }
+  return value;
+}
+
+export function computeCognitiveNodeChecksum(payload: unknown): string {
+  const json = JSON.stringify(stableSortValue(payload));
+  let hash = 0;
+  for (let i = 0; i < json.length; i += 1) {
+    hash = ((hash << 5) - hash) + json.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash).toString(16).padStart(8, '0').toUpperCase();
+}
+
+function defaultPermsForState(state: NodeContainmentState): {
+  epistemic: number;
+  causal: number;
+  kinetic: number;
+  physical: number;
+} {
+  if (state === 'isolated') return { epistemic: 0, causal: 0, kinetic: 0, physical: 0 };
+  if (state === 'sealed') return { epistemic: 0, causal: 250, kinetic: 250, physical: 0 };
+  if (state === 'abstract') return { epistemic: 1000, causal: 1000, kinetic: 1000, physical: 0 };
+  return { epistemic: 1000, causal: 1000, kinetic: 1000, physical: 1000 };
+}
+
+export function defaultPermsForBoundaryState(state: NodeContainmentState): {
+  epistemicPermMilli: number;
+  causalPermMilli: number;
+  kineticPermMilli: number;
+  physicalPermMilli: number;
+} {
+  const p = defaultPermsForState(state);
+  return {
+    epistemicPermMilli: p.epistemic,
+    causalPermMilli: p.causal,
+    kineticPermMilli: p.kinetic,
+    physicalPermMilli: p.physical,
+  };
+}
+
+function parseNuidParts(nuid: string): { world: string; sigil: string; mark: string; creator: string } {
+  const parts = String(nuid ?? '').split('-');
+  if (parts.length === 5) {
+    return {
+      world: parts[0] || 'ODIN',
+      sigil: parts[1] || 'CPT',
+      mark: parts[3] || 'FE',
+      creator: parts[4] || 'SYD',
+    };
+  }
+  return { world: 'ODIN', sigil: 'CPT', mark: 'FE', creator: 'SYD' };
+}
+
+function mapContainmentToLegacyState(state: NodeContainmentState): UniversalContainer['envelope']['containmentState'] {
+  if (state === 'sealed' || state === 'isolated') return 'Sealed';
+  if (state === 'breached') return 'Breached';
+  if (state === 'abstract') return 'Ethereal';
+  return 'Open';
+}
+
+function mapLegacyContainmentToState(
+  state: UniversalContainer['envelope']['containmentState'],
+): NodeContainmentState {
+  if (state === 'Sealed') return 'sealed';
+  if (state === 'Breached') return 'breached';
+  if (state === 'Ethereal') return 'abstract';
+  return 'open';
+}
+
+/**
+ * Lazy VTT Adapter: projects a 5-pillar Cognitive Node onto the legacy 10-category
+ * `UniversalContainer` schema without forcing VTT fields onto the domain-general core.
+ */
+export function toLegacyUniversalContainer(node: CognitiveNodeView): UniversalContainer {
+  const vtt = node.facets?.vttEmbodiment;
+  const lex = node.facets?.lexical;
+  const agency = node.facets?.agency;
+  const parsedNuid = parseNuidParts(node.identity.nuid);
+
+  const attrs: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(node.state.facts)) {
+    if (v !== null) attrs[k] = v;
+  }
+  if (lex) {
+    attrs.pos = lex.pos;
+    attrs.synsetId = lex.synsetId;
+    attrs.gloss = lex.gloss;
+    attrs.arity = lex.arity ?? 0;
+    attrs.status = lex.status;
+  }
+
+  const meronymChildren = (node.topology.childrenByAxis.compositional ?? []).map((id) => ({
+    id: id.startsWith('part:') ? id : `part:${id}`,
+    label: id.replace(/^part:/, ''),
+  }));
+
+  const parentId =
+    node.topology.parentsByAxis.spatial?.[0] ??
+    node.topology.parentsByAxis.taxonomic?.[0] ??
+    node.topology.parentsByAxis.scope?.[0] ??
+    null;
+
+  return {
+    identity: {
+      nuid: node.identity.nuid,
+      id: node.identity.id,
+      title: node.identity.title,
+      phylum: node.identity.phylum,
+      sigil: node.identity.sig || parsedNuid.sigil,
+      mark: parsedNuid.mark,
+      creator: parsedNuid.creator,
+      world: parsedNuid.world,
+      tags: [...node.identity.tags],
+      ...(node.identity.createdAt ? { createdAt: node.identity.createdAt } : {}),
+      ...(node.identity.updatedAt ? { updatedAt: node.identity.updatedAt } : {}),
+    },
+    attributes: attrs,
+    vitals:
+      node.state.gauges.length > 0
+        ? node.state.gauges.map((g) => ({
+            label: g.label,
+            current: g.current,
+            ceiling: g.ceiling,
+            ...(g.dieFace !== undefined ? { dieFace: g.dieFace } : {}),
+            burnout: g.saturated,
+          }))
+        : [{ label: 'Integrity', current: 100, ceiling: 100, burnout: false }],
+    morphology: vtt?.morphology ?? {
+      formFactor: lex ? (lex.pos === 'VERB' ? 'Action Operator' : 'Taxonomic Concept') : 'Cognitive Node',
+      sizeCategory: 'Abstract',
+      primaryMaterial: lex ? (lex.pos === 'VERB' ? 'Kinematic Process' : 'Conceptual') : 'Symbolic IR',
+      integrityPct: 100,
+      color: '#60a5fa',
+    },
+    envelope: {
+      insulationType:
+        vtt?.insulationType ?? (lex ? 'Lexical Semantic Membrane' : 'Cognitive Boundary Membrane'),
+      permeabilityRating: Math.round(node.boundary.kineticPermMilli / 10),
+      environmentalResistances: vtt?.environmentalResistances ?? (lex ? ['PolysemyDrift'] : ['CascadeDrift']),
+      containmentState: mapContainmentToLegacyState(node.boundary.state),
+    },
+    psychology: vtt?.psychology ?? {
+      primaryDrive: agency?.primaryDrive ?? lex?.gloss ?? node.boundary.summaryDigest ?? 'Coherence',
+      alignment: agency?.alignment ?? 'Deterministic',
+      utilityWeights: agency?.utilityWeights ?? { precision: 0.9, recall: 0.8 },
+      behavioralTags: agency?.behavioralTags ?? lex?.preconditions ?? ['Adaptive'],
+    },
+    demeanor: vtt?.demeanor ?? {
+      auraSignature: `${node.identity.phylum} [${node.identity.sig}]`,
+      threatRating: Math.round(node.boundary.rolledUpRiskMilli / 100),
+      sensoryResonance: lex?.contextCueTags.join(', ') || node.boundary.summaryDigest || 'Harmonic Ambient',
+      perceivedStance: 'Neutral',
+    },
+    socialMatrix: vtt?.socialMatrix ?? {
+      faction: lex ? 'Yggdrasil Lexicon' : 'Odin Cognitive Core',
+      hierarchyRank: agency?.clearance ?? node.boundary.clearance,
+      reputationScore: 100,
+      allegiances: lex?.synonyms ?? [],
+      debts: lex?.antonyms ?? [],
+    },
+    contents: {
+      capacity: vtt?.capacity ?? Math.max(10, meronymChildren.length * 2),
+      slottedItems: vtt?.slottedItems ?? [],
+      nestedSubEntities:
+        vtt?.nestedSubEntities && vtt.nestedSubEntities.length > 0 ? vtt.nestedSubEntities : meronymChildren,
+      ambientTraces: node.kinetics.activeRspTraces.map((t) => ({
+        tag: t.id,
+        ppm: t.ppm,
+        kineticMilli: t.kineticMilli,
+      })),
+    },
+    spatial: {
+      localCoordinates: node.topology.localCoordinates ?? { x: 0, y: 0, z: 0 },
+      parentContainerId: parentId,
+      adjacentNodes: [...node.topology.adjacentNodes],
+      zoneContext: vtt?.zoneContext ?? `${parsedNuid.world}::${node.identity.sig}`,
+    },
+  };
+}
+
+/**
+ * Wraps a legacy 10-category `UniversalContainer` into a 5-pillar `CognitiveNodeView`
+ * with `facets.vttEmbodiment` populated cleanly.
+ */
+export function fromLegacyUniversalContainer(ucs: UniversalContainer): CognitiveNodeView {
+  const boundaryState = mapLegacyContainmentToState(ucs.envelope.containmentState);
+  const physicalMilli = normalizePermeabilityToMilli(ucs.envelope.permeabilityRating, 500);
+  const perms = defaultPermsForState(boundaryState);
+
+  const facts: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(ucs.attributes ?? {})) {
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null) {
+      facts[k] = v;
+    }
+  }
+
+  const compChildren = (ucs.contents.nestedSubEntities ?? []).map((n) => String(n.id));
+  const spatialParents =
+    ucs.spatial.parentContainerId != null ? [String(ucs.spatial.parentContainerId)] : [];
+
+  const nodeWithoutChecksum: Omit<CognitiveNodeView, 'identity'> & {
+    identity: Omit<CognitiveNodeIdentity, 'checksum'>;
+  } = {
+    identity: {
+      nuid: ucs.identity.nuid,
+      id: ucs.identity.id,
+      title: ucs.identity.title,
+      sig: ucs.identity.sigil,
+      phylum: ucs.identity.phylum,
+      tags: [...ucs.identity.tags],
+      authority: 'authored',
+      provenance: 'legacy-ucs-adapter',
+      ...(ucs.identity.createdAt ? { createdAt: ucs.identity.createdAt } : {}),
+      ...(ucs.identity.updatedAt ? { updatedAt: ucs.identity.updatedAt } : {}),
+    },
+    state: {
+      facts,
+      gauges: ucs.vitals.map((v) => ({
+        label: v.label,
+        current: v.current,
+        ceiling: v.ceiling,
+        ...(v.dieFace !== undefined ? { dieFace: v.dieFace } : {}),
+        saturated: Boolean(v.burnout),
+      })),
+      unresolvedTbd: [],
+      openTasks: [],
+    },
+    boundary: {
+      state: boundaryState,
+      epistemicPermMilli: perms.epistemic,
+      causalPermMilli: physicalMilli,
+      kineticPermMilli: physicalMilli,
+      physicalPermMilli: physicalMilli,
+      clearance: 'public',
+      shadowGated: false,
+      summaryDigest: `${ucs.identity.title} (${ucs.identity.sigil})`,
+      rolledUpTbdCount: 0,
+      rolledUpRiskMilli: Math.max(0, Math.round((ucs.demeanor.threatRating ?? 0) * 100)),
+    },
+    topology: {
+      parentsByAxis: spatialParents.length > 0 ? { spatial: spatialParents } : {},
+      childrenByAxis: compChildren.length > 0 ? { compositional: compChildren } : {},
+      lateralEdges: [],
+      closedRefs: [],
+      transcludedRefs: [],
+      localCoordinates: { ...ucs.spatial.localCoordinates },
+      adjacentNodes: [...ucs.spatial.adjacentNodes],
+    },
+    kinetics: {
+      activeRspTraces: (ucs.contents.ambientTraces ?? []).map((t) => ({
+        id: String(t.tag),
+        ppm: Number(t.ppm) || 0,
+        kineticMilli: Number(t.kineticMilli ?? 0),
+      })),
+      influence: {
+        tbdUncertaintyMilli: 0,
+        causalRiskMilli: Math.max(0, Math.round((ucs.demeanor.threatRating ?? 0) * 100)),
+        salienceMilli: 0,
+      },
+      epistemicStatus: 'authored',
+    },
+    facets: {
+      agency: {
+        primaryDrive: ucs.psychology.primaryDrive,
+        alignment: ucs.psychology.alignment,
+        utilityWeights: { ...ucs.psychology.utilityWeights },
+        behavioralTags: [...ucs.psychology.behavioralTags],
+        clearance: 'public',
+      },
+      vttEmbodiment: {
+        morphology: { ...ucs.morphology },
+        psychology: {
+          ...ucs.psychology,
+          utilityWeights: { ...ucs.psychology.utilityWeights },
+          behavioralTags: [...ucs.psychology.behavioralTags],
+        },
+        demeanor: { ...ucs.demeanor },
+        socialMatrix: {
+          ...ucs.socialMatrix,
+          allegiances: [...ucs.socialMatrix.allegiances],
+          debts: [...ucs.socialMatrix.debts],
+        },
+        slottedItems: [...ucs.contents.slottedItems],
+        nestedSubEntities: [...ucs.contents.nestedSubEntities],
+        environmentalResistances: [...ucs.envelope.environmentalResistances],
+        insulationType: ucs.envelope.insulationType,
+        capacity: ucs.contents.capacity,
+        zoneContext: ucs.spatial.zoneContext,
+      },
+    },
+  };
+
+  return {
+    ...nodeWithoutChecksum,
+    identity: {
+      ...nodeWithoutChecksum.identity,
+      checksum: computeCognitiveNodeChecksum(nodeWithoutChecksum),
+    },
+  };
+}

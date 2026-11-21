@@ -44,3 +44,23 @@ fs.writeFileSync(
   'declare const catalogV2: any;\nexport default catalogV2;\n',
   'utf8',
 );
+
+const loreTemplatesSrcDir = path.join(root, 'src', 'cards', 'lore-templates');
+const loreTemplatesDistDir = path.join(targetDir, 'lore-templates');
+fs.mkdirSync(loreTemplatesDistDir, { recursive: true });
+for (const filename of ['templates.json', 'reference.json', 'templates.schema.json', 'fields.jsonl']) {
+  const srcFile = path.join(loreTemplatesSrcDir, filename);
+  if (fs.existsSync(srcFile)) {
+    fs.copyFileSync(srcFile, path.join(loreTemplatesDistDir, filename));
+  }
+}
+fs.writeFileSync(
+  path.join(loreTemplatesDistDir, 'templates.d.ts'),
+  'declare const templates: any[];\nexport default templates;\n',
+  'utf8',
+);
+fs.writeFileSync(
+  path.join(loreTemplatesDistDir, 'reference.d.ts'),
+  'declare const reference: any;\nexport default reference;\n',
+  'utf8',
+);

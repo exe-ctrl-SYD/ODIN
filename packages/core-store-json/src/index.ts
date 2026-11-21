@@ -18,6 +18,8 @@ import {
   type JournalEventEnvelope,
   type JournalVerificationResult,
   type LoreEngineInstance,
+  type MimirMemorySnapshot,
+  type YggdrasilLexiconSnapshot,
 } from '@workspace/core';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -132,6 +134,7 @@ export interface EntryRecord {
   type: string;
   tags: string[];
   content: string;
+  templateId?: string;
   isPinned: boolean;
   deckSlotIndex: number | null;
   sourceEntryId: number | null;
@@ -563,6 +566,7 @@ export class LoreDatabase {
     return {
       id: entry.id,
       nuid,
+      ...(entry.templateId ? { templateId: entry.templateId } : {}),
       title: entry.title ?? '',
       type: entry.type ?? 'CHA',
       sig: resolveSigil(entry.type ?? 'CHA'),
@@ -929,6 +933,8 @@ export class LoreDatabase {
 
   private loadCatalog(): void {
     const candidatePaths = [
+      path.resolve(process.cwd(), 'packages/core/src/cards/toolkit-catalog.v2.json'),
+      path.resolve(MODULE_DIR, '../../core/src/cards/toolkit-catalog.v2.json'),
       path.resolve(process.cwd(), 'artifacts/api-server/python/resources/toolkit-catalog.v1.json'),
       path.resolve(process.cwd(), 'python/resources/toolkit-catalog.v1.json'),
       path.resolve(process.cwd(), 'packages/core/src/cards/toolkit-catalog.v1.json'),
@@ -2739,3 +2745,49 @@ export function getDatabase(worldId: string = 'default', options?: LoreDatabaseO
 }
 
 export const db = getDatabase('default');
+
+export function saveMimirMemoryToDisk(filePath: string, snapshot: MimirMemorySnapshot): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, JSON.stringify(snapshot, null, 2), 'utf8');
+}
+
+export function loadMimirMemoryFromDisk(filePath: string): MimirMemorySnapshot | null {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.version === 1 &&
+      Array.isArray(parsed.assimilatedPatterns) &&
+      Array.isArray(parsed.assimilatedCases)
+    ) {
+      return parsed as MimirMemorySnapshot;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveYggdrasilLexiconToDisk(filePath: string, snapshot: YggdrasilLexiconSnapshot): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, JSON.stringify(snapshot, null, 2), 'utf8');
+}
+
+export function loadYggdrasilLexiconFromDisk(filePath: string): YggdrasilLexiconSnapshot | null {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.version === 1 && Array.isArray(parsed.synsets)) {
+      return parsed as YggdrasilLexiconSnapshot;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

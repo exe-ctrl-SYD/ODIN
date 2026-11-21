@@ -41,6 +41,7 @@ import {
   type BrowserStorageMigrationResult,
 } from '../authoring/index';
 import {
+  YGGDRASIL_WIZARD_NAME,
   planVaultImport,
   validateImportCommitAtomically,
   type ImportPlan,
@@ -54,6 +55,7 @@ import {
   type CoreCardRecord,
   type CoreCatchUpSummaryRecord,
   type CoreEcsStateCache,
+  type CoreFieldMeta,
   type CoreLinkRecord,
   type CoreMcpToolAuditRecord,
   type CoreNarrationRecord,
@@ -90,6 +92,24 @@ import {
 import { detectLoreScriptVersion, evaluateLoreScript } from '../lorescript/loreScriptRuleset';
 import { parseLoreScript } from '../lorescript/parseLoreScript';
 import { resolveSigil, tryParseUID } from '../cards/nuid';
+import {
+  LORE_ENTRY_FLAGS,
+  LORE_TEMPLATE_CATEGORIES,
+  LORE_TEMPLATE_REFERENCE,
+  buildTemplateFieldMetaPatch,
+  getComponentTemplatesFor,
+  getDefaultTemplateForSig,
+  getTemplateById,
+  getTemplateFieldQuestions,
+  getTemplatesForSig,
+  isShadowTemplate,
+  listTemplates,
+  validateCardFieldsAgainstTemplate,
+  type LoreTemplateDef,
+  type LoreTemplateListFilter,
+  type LoreTemplateReference,
+  type TemplateFieldValidationReport,
+} from '../cards/templateRegistry';
 import { stableJsonStringify } from '../ucs/extractUniversalContainer';
 import {
   InMemoryJournalStore,
@@ -163,6 +183,26 @@ function toScalarRecord(fields: Record<string, unknown>): Record<string, LoreSca
   return out;
 }
 
+export interface ImportCommitInput {
+  worldId?: string;
+  actor: string;
+  mode?: AuthoringMode | 'world';
+  batchId?: string;
+  source?: string;
+  cards: ReadonlyArray<Partial<CoreCardRecord> & { nuid: string; title: string }>;
+  links?: ReadonlyArray<CoreLinkRecord>;
+}
+
+export interface ImportCommitResult {
+  wizard: typeof YGGDRASIL_WIZARD_NAME;
+  applied: boolean;
+  mode: AuthoringMode | 'creator';
+  cappedByWorld: boolean;
+  batchId: string;
+  proposals: CoreProposalRecord[];
+  importedNuids: string[];
+}
+
 export function createEngine(options: CreateEngineOptions = {}) {
   const store = options.store ?? createInMemoryStore();
   const journal = options.journal ?? createInMemoryJournal();
@@ -199,6 +239,43 @@ export function createEngine(options: CreateEngineOptions = {}) {
       }
     }
     return undefined;
+  };
+
+  const enrichCardStorageMetadata = (
+    cardInput: {
+      sig?: string;
+      type?: string;
+      templateId?: string;
+      fields?: Record<string, unknown>;
+      fieldMeta?: Record<string, CoreFieldMeta>;
+    },
+    existing?: CoreCardRecord,
+    replaceFields = false,
+  ): { templateId?: string; fieldMeta?: Record<string, CoreFieldMeta> } => {
+    const effectiveSig = resolveSigil(cardInput.sig ?? existing?.sig ?? cardInput.type ?? existing?.type ?? 'CHA');
+    const resolvedTplId = cardInput.templateId ?? existing?.templateId ?? getDefaultTemplateForSig(effectiveSig)?.id;
+    const baseMeta = replaceFields ? undefined : existing?.fieldMeta;
+    const patchedMeta = buildTemplateFieldMetaPatch(
+      resolvedTplId ?? effectiveSig,
+      cardInput.fields ?? {},
+      baseMeta,
+    );
+    let mergedMeta = patchedMeta;
+    if (cardInput.fieldMeta) {
+      mergedMeta = { ...(mergedMeta ?? {}) };
+      for (const [k, v] of Object.entries(cardInput.fieldMeta)) {
+        if (!v || typeof v !== 'object') continue;
+        mergedMeta[k] = {
+          ...(mergedMeta[k] ?? {}),
+          ...v,
+          ...(v.linksTo ? { linksTo: [...v.linksTo] } : {}),
+        };
+      }
+    }
+    return {
+      ...(resolvedTplId ? { templateId: resolvedTplId } : {}),
+      ...(mergedMeta ? { fieldMeta: mergedMeta } : {}),
+    };
   };
 
   const queries = {
@@ -634,18 +711,20 @@ export function createEngine(options: CreateEngineOptions = {}) {
             if (isShadowField(k, card)) hasShadow = true;
             if (typeof v === 'string' && /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]$/i.test(v.trim())) {
               const qm = /^\[(?:TBD|To Be Determined)(?::\s*([^\]]*))?\]$/i.exec(v.trim());
+              const q = qm?.[1]?.trim() || getTemplateFieldQuestions(card.templateId ?? card.sig, k)[0];
               entries.push({
                 nuid: card.nuid,
                 field: k,
                 reason: 'explicit_tbd',
-                ...(qm?.[1]?.trim() ? { question: qm[1].trim() } : {}),
+                ...(q ? { question: q } : {}),
               });
             } else if (v && typeof v === 'object' && (v as { kind?: unknown }).kind === 'tbd') {
+              const q = (v as { question?: string }).question || getTemplateFieldQuestions(card.templateId ?? card.sig, k)[0];
               entries.push({
                 nuid: card.nuid,
                 field: k,
                 reason: 'explicit_tbd',
-                ...((v as { question?: string }).question ? { question: (v as { question?: string }).question } : {}),
+                ...(q ? { question: q } : {}),
               });
             }
           }
@@ -708,6 +787,55 @@ export function createEngine(options: CreateEngineOptions = {}) {
 
       evaluate(params: { source: string; versionMode?: '3.0' | '4.0' | '4.1' }) {
         return evaluateLoreScript(params.source, { versionMode: params.versionMode });
+      },
+    },
+
+    templates: {
+      categories(): readonly string[] {
+        return LORE_TEMPLATE_CATEGORIES;
+      },
+      entryFlags(): readonly string[] {
+        return LORE_ENTRY_FLAGS;
+      },
+      reference(): LoreTemplateReference {
+        return LORE_TEMPLATE_REFERENCE;
+      },
+      list(params: LoreTemplateListFilter & { worldId?: string } = {}): LoreTemplateDef[] {
+        const world = params.worldId ? store.getWorld(params.worldId) : undefined;
+        const includeShadow = params.includeShadow ?? Boolean(world?.settings.shadowEnabled);
+        return listTemplates({ ...params, includeShadow });
+      },
+      get(params: { idOrSig: string; worldId?: string; includeShadow?: boolean }): LoreTemplateDef | null {
+        const world = params.worldId ? store.getWorld(params.worldId) : undefined;
+        const includeShadow = params.includeShadow ?? Boolean(world?.settings.shadowEnabled);
+        const tpl = getTemplateById(params.idOrSig) ?? getDefaultTemplateForSig(params.idOrSig);
+        if (!tpl) return null;
+        if (!includeShadow && tpl.content_flag === 'shadow') return null;
+        return tpl;
+      },
+      forSig(params: { sig: string; worldId?: string; includeShadow?: boolean }): LoreTemplateDef[] {
+        const world = params.worldId ? store.getWorld(params.worldId) : undefined;
+        const includeShadow = params.includeShadow ?? Boolean(world?.settings.shadowEnabled);
+        return getTemplatesForSig(params.sig).filter((t) => includeShadow || t.content_flag !== 'shadow');
+      },
+      componentsFor(params: { templateId: string; worldId?: string; includeShadow?: boolean }): LoreTemplateDef[] {
+        const world = params.worldId ? store.getWorld(params.worldId) : undefined;
+        const includeShadow = params.includeShadow ?? Boolean(world?.settings.shadowEnabled);
+        return getComponentTemplatesFor(params.templateId, { includeShadow });
+      },
+      validateCard(
+        params: { worldId?: string; nuid: string } & ReadObserverContext,
+      ): TemplateFieldValidationReport | null {
+        const ctx = requireObserverContext(params);
+        const worldId = params.worldId ?? 'default';
+        const world = store.getWorld(worldId);
+        const raw = resolveCardRaw(worldId, params.nuid);
+        if (!raw) return null;
+        const filtered = filterCardForObserver(world, raw, ctx);
+        if (!filtered) return null;
+        return validateCardFieldsAgainstTemplate(filtered, {
+          shadowEnabled: world.settings.shadowEnabled,
+        });
       },
     },
 
@@ -862,6 +990,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
         requireObserverContext(params);
         const world = store.getWorld(params.worldId ?? 'default');
         return planVaultImport(world, params);
+      },
+    },
+
+    yggdrasil: {
+      plan(params: { worldId?: string } & PlanVaultImportInput & ReadObserverContext): ImportPlan {
+        return queries.import.plan(params);
       },
     },
 
@@ -1079,7 +1213,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [params.card.nuid, existing ? cloneCoreCard(existing) : undefined],
         ]);
-        const created = store.upsertCard(worldId, params.card);
+        const enriched = enrichCardStorageMetadata(params.card, existing, false);
+        const cardToStore: Partial<CoreCardRecord> & { nuid: string; title: string } = {
+          ...params.card,
+          ...enriched,
+        };
+        const created = store.upsertCard(worldId, cardToStore);
         const tick = advanceWorldTick(worldId);
         const envelope = journal.append({
           worldId,
@@ -1089,6 +1228,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           payload: {
             nuid: created.nuid,
             title: created.title,
+            ...(created.templateId ? { templateId: created.templateId } : {}),
             card: created,
             ...(params.batchId ? { batchId: params.batchId } : {}),
             ...(params.mode ? { mode: params.mode } : {}),
@@ -1118,11 +1258,20 @@ export function createEngine(options: CreateEngineOptions = {}) {
           [existing.nuid, cloneCoreCard(existing)],
         ]);
         const nextVersion = params.patch.version ?? existing.version + 1;
+        const enriched = enrichCardStorageMetadata(
+          params.patch,
+          existing,
+          Boolean(params.replaceFields),
+        );
+        const patchWithMeta: Partial<CoreCardRecord> = {
+          ...params.patch,
+          ...enriched,
+        };
         const updated = store.upsertCard(
           worldId,
           {
             ...existing,
-            ...params.patch,
+            ...patchWithMeta,
             nuid: existing.nuid,
             title: params.patch.title ?? existing.title,
             version: nextVersion,
@@ -1136,7 +1285,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           actor: params.actor,
           payload: {
             nuid: updated.nuid,
-            patch: { ...params.patch, version: nextVersion },
+            patch: { ...patchWithMeta, version: nextVersion },
             replaceFields: Boolean(params.replaceFields),
             ...(params.batchId ? { batchId: params.batchId } : {}),
             ...(params.mode ? { mode: params.mode } : {}),
@@ -1273,8 +1422,19 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [targetNuid, existing ? cloneCoreCard(existing) : undefined],
         ]);
+        const enriched = enrichCardStorageMetadata(
+          {
+            sig: existing?.sig,
+            type: existing?.type,
+            templateId: existing?.templateId,
+            fields: params.fields,
+          },
+          existing,
+          false,
+        );
         const updated = store.upsertCard(worldId, {
           ...(existing ?? { nuid: targetNuid, title: targetNuid }),
+          ...enriched,
           fields: { ...(existing?.fields ?? {}), ...params.fields },
         });
         const envelope = journal.append({
@@ -1285,6 +1445,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
           payload: {
             nuid: updated.nuid,
             fields: params.fields,
+            ...(enriched.templateId ? { templateId: enriched.templateId } : {}),
+            ...(enriched.fieldMeta ? { fieldMeta: enriched.fieldMeta } : {}),
             ...(params.batchId ? { batchId: params.batchId } : {}),
             ...(params.mode ? { mode: params.mode } : {}),
             ...(params.sourceProposalId ? { sourceProposalId: params.sourceProposalId } : {}),
@@ -1387,6 +1549,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         actor: string;
         kind?: 'card.create' | 'card.update' | 'field.update';
         targetNuid: string;
+        templateId?: string;
         title?: string;
         sig?: string;
         content?: string;
@@ -1409,6 +1572,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           !world.settings.shadowEnabled &&
           !isCreatorActor(params.actor) &&
           (params.sig?.toUpperCase() === 'SEX' ||
+            isShadowTemplate(params.templateId ?? params.sig ?? '') ||
             Object.keys(params.fields ?? {}).some((fk) => isShadowField(fk)))
         ) {
           throw new Error('LS3136: World has not opted in to Shadow; personas cannot suggest Shadow material');
@@ -1420,13 +1584,16 @@ export function createEngine(options: CreateEngineOptions = {}) {
         if (eff.mode === 'outline') {
           const tick = advanceWorldTick(worldId);
           const nextSeq = journal.list(worldId).length + 1;
+          const resolvedSig = resolveSigil(params.sig ?? existing?.sig ?? 'CHA');
+          const resolvedTplId = params.templateId ?? existing?.templateId ?? getDefaultTemplateForSig(resolvedSig)?.id;
           const proposal: CoreProposalRecord = {
             id: `prop-${nextSeq}`,
             kind,
             status: 'pending',
             targetNuid: existing?.nuid ?? params.targetNuid,
+            ...(resolvedTplId ? { templateId: resolvedTplId } : {}),
             title: params.title ?? existing?.title ?? params.targetNuid,
-            sig: resolveSigil(params.sig ?? existing?.sig ?? 'CHA'),
+            sig: resolvedSig,
             content: params.content ?? '',
             tags: params.tags ? [...params.tags] : [],
             fields: params.fields ? { ...params.fields } : {},
@@ -1453,6 +1620,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             actor: params.actor,
             card: {
               nuid: params.targetNuid,
+              ...(params.templateId ? { templateId: params.templateId } : {}),
               title: params.title ?? params.targetNuid,
               type: params.sig ?? 'CHA',
               sig: resolveSigil(params.sig ?? 'CHA'),
@@ -1467,12 +1635,13 @@ export function createEngine(options: CreateEngineOptions = {}) {
         }
 
         const card =
-          params.title !== undefined || params.content !== undefined || params.tags !== undefined
+          params.title !== undefined || params.content !== undefined || params.tags !== undefined || params.templateId !== undefined
             ? commands.card.update({
                 worldId,
                 actor: params.actor,
                 nuid: params.targetNuid,
                 patch: {
+                  ...(params.templateId !== undefined ? { templateId: params.templateId } : {}),
                   ...(params.title !== undefined ? { title: params.title } : {}),
                   ...(params.content !== undefined ? { content: params.content } : {}),
                   ...(params.tags !== undefined ? { tags: params.tags } : {}),
@@ -1495,22 +1664,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
     },
 
     import: {
-      commit(params: {
-        worldId?: string;
-        actor: string;
-        mode?: AuthoringMode | 'world';
-        batchId?: string;
-        source?: string;
-        cards: ReadonlyArray<Partial<CoreCardRecord> & { nuid: string; title: string }>;
-        links?: ReadonlyArray<CoreLinkRecord>;
-      }): {
-        applied: boolean;
-        mode: AuthoringMode | 'creator';
-        cappedByWorld: boolean;
-        batchId: string;
-        proposals: CoreProposalRecord[];
-        importedNuids: string[];
-      } {
+      commit(params: ImportCommitInput): ImportCommitResult {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
         const atomicCheck = validateImportCommitAtomically(world, {
@@ -1534,6 +1688,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
               actor: params.actor,
               kind: existing ? 'card.update' : 'card.create',
               targetNuid: item.nuid,
+              templateId: item.templateId,
               title: item.title,
               sig: item.sig ?? item.type,
               content: item.content,
@@ -1546,6 +1701,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             if (res.proposal) proposals.push(res.proposal);
           }
           return {
+            wizard: YGGDRASIL_WIZARD_NAME,
             applied: false,
             mode: eff.mode,
             cappedByWorld: eff.cappedByWorld,
@@ -1589,6 +1745,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         }
 
         return {
+          wizard: YGGDRASIL_WIZARD_NAME,
           applied: true,
           mode: eff.mode,
           cappedByWorld: eff.cappedByWorld,
@@ -1596,6 +1753,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
           proposals,
           importedNuids,
         };
+      },
+    },
+
+    yggdrasil: {
+      commit(params: ImportCommitInput): ImportCommitResult {
+        return commands.import.commit(params);
       },
     },
 
@@ -1735,6 +1898,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             actor: params.actor,
             card: {
               nuid: existingProp.targetNuid,
+              ...(existingProp.templateId ? { templateId: existingProp.templateId } : {}),
               title: existingProp.title,
               type: existingProp.sig,
               sig: existingProp.sig,
@@ -1762,6 +1926,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             actor: params.actor,
             nuid: existingProp.targetNuid,
             patch: {
+              ...(existingProp.templateId ? { templateId: existingProp.templateId } : {}),
               title: existingProp.title,
               sig: existingProp.sig,
               type: existingProp.sig,
@@ -3477,7 +3642,7 @@ export function runCoreCliArgs(engine: LoreEngineInstance, argv: readonly string
     return { exitCode: 0, stdout: JSON.stringify(res), stderr: '' };
   }
 
-  if (subcommand === 'import') {
+  if (subcommand === 'import' || subcommand === 'yggdrasil') {
     const worldId = readFlag('--world', 'default')!;
     const jsonRaw = readFlag('--json', '{"cards":[]}')!;
     const parsed = JSON.parse(jsonRaw) as {

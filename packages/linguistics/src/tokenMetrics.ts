@@ -14,20 +14,50 @@ export interface TokenCompressionMetrics {
 }
 
 /**
- * Deterministic GPT-style subword/punctuation token estimator (runs with zero external native tokenizer binaries).
+ * Deterministic GPT-style subword/punctuation token estimator (single-pass zero-allocation loop,
+ * safe on multi-megabyte GraphWalks prompts under 96 MB heap limits).
  */
 export function estimateTokenCount(text: string): number {
-  const clean = (text || '').trim();
-  if (!clean) return 0;
-  const parts = clean.match(/[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g);
-  if (!parts) return 0;
+  if (!text) return 0;
   let total = 0;
-  for (const part of parts) {
-    if (part.length <= 4) {
-      total += 1;
-    } else {
-      total += Math.ceil(part.length / 4);
+  let runLen = 0;
+  const len = text.length;
+
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    const isWord =
+      (c >= 48 && c <= 57) || // 0-9
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 97 && c <= 122) || // a-z
+      c === 95; // _
+
+    if (isWord) {
+      runLen += 1;
+      continue;
     }
+
+    if (runLen > 0) {
+      total += runLen <= 4 ? 1 : Math.ceil(runLen / 4);
+      runLen = 0;
+    }
+
+    const isWs =
+      c === 32 ||
+      c === 10 ||
+      c === 13 ||
+      c === 9 ||
+      c === 11 ||
+      c === 12 ||
+      c === 160 ||
+      (c > 127 && /\s/.test(text[i]));
+
+    if (!isWs) {
+      total += 1;
+    }
+  }
+
+  if (runLen > 0) {
+    total += runLen <= 4 ? 1 : Math.ceil(runLen / 4);
   }
   return total;
 }

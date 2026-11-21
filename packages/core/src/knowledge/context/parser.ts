@@ -37,6 +37,9 @@ function parseJson(line: string, directive: string): unknown {
   return JSON.parse(raw) as unknown;
 }
 
+const VALID_BOUNDARY_STATES = new Set(['open', 'sealed', 'isolated', 'breached', 'abstract']);
+const VALID_CONTAINMENT_AXES = new Set(['spatial', 'taxonomic', 'compositional', 'scope', 'causal', 'associative']);
+
 function parseNode(value: unknown): LoreContextNode | null {
   if (!isRecord(value)) return null;
   const { id, type, label } = value;
@@ -54,7 +57,8 @@ function parseNode(value: unknown): LoreContextNode | null {
       key.trim() && typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 1
     ))
   ) return null;
-  return {
+
+  const node: LoreContextNode = {
     id: id.trim(),
     type: type.trim(),
     label: label.trim(),
@@ -62,6 +66,74 @@ function parseNode(value: unknown): LoreContextNode | null {
     tags: [...new Set(tags.map(tag => tag.trim()))].sort(),
     utilities: Object.fromEntries(Object.entries(utilities).sort(([a], [b]) => a.localeCompare(b))) as Record<string, number>,
   };
+
+  if (value.zoom !== undefined) {
+    if (value.zoom !== 0 && value.zoom !== 1 && value.zoom !== 2) return null;
+    node.zoom = value.zoom;
+  }
+
+  if (value.boundary !== undefined) {
+    if (!isRecord(value.boundary)) return null;
+    const { state, epistemicPermMilli, causalPermMilli, summaryDigest } = value.boundary;
+    if (
+      typeof state !== 'string' || !VALID_BOUNDARY_STATES.has(state)
+      || typeof epistemicPermMilli !== 'number' || !Number.isFinite(epistemicPermMilli)
+      || typeof causalPermMilli !== 'number' || !Number.isFinite(causalPermMilli)
+      || (summaryDigest !== undefined && typeof summaryDigest !== 'string')
+    ) return null;
+    node.boundary = {
+      state: state as NonNullable<LoreContextNode['boundary']>['state'],
+      epistemicPermMilli,
+      causalPermMilli,
+      ...(summaryDigest !== undefined ? { summaryDigest } : {}),
+    };
+  }
+
+  if (value.axes !== undefined) {
+    if (!Array.isArray(value.axes) || !value.axes.every(a => typeof a === 'string' && a.trim())) return null;
+    node.axes = value.axes.map(a => (a as string).trim());
+  }
+
+  if (value.gauges !== undefined) {
+    if (!Array.isArray(value.gauges)) return null;
+    const parsedGauges: Array<{ label: string; current: number; ceiling: number | string }> = [];
+    for (const g of value.gauges) {
+      if (!isRecord(g)) return null;
+      const gLabel = g.label;
+      const gCur = g.current;
+      const gCeil = g.ceiling;
+      if (
+        typeof gLabel !== 'string' || !gLabel.trim()
+        || typeof gCur !== 'number' || !Number.isFinite(gCur)
+        || !(typeof gCeil === 'string' || (typeof gCeil === 'number' && Number.isFinite(gCeil)))
+      ) return null;
+      parsedGauges.push({ label: gLabel.trim(), current: gCur, ceiling: gCeil });
+    }
+    node.gauges = parsedGauges;
+  }
+
+  if (value.kinetics !== undefined) {
+    if (!isRecord(value.kinetics)) return null;
+    const { tbdUncertaintyMilli, causalRiskMilli, salienceMilli } = value.kinetics;
+    if (
+      typeof tbdUncertaintyMilli !== 'number' || !Number.isFinite(tbdUncertaintyMilli)
+      || typeof causalRiskMilli !== 'number' || !Number.isFinite(causalRiskMilli)
+      || typeof salienceMilli !== 'number' || !Number.isFinite(salienceMilli)
+    ) return null;
+    node.kinetics = { tbdUncertaintyMilli, causalRiskMilli, salienceMilli };
+  }
+
+  if (value.tbdCount !== undefined) {
+    if (!Number.isInteger(value.tbdCount) || (value.tbdCount as number) < 0) return null;
+    node.tbdCount = value.tbdCount as number;
+  }
+
+  if (value.openTaskCount !== undefined) {
+    if (!Number.isInteger(value.openTaskCount) || (value.openTaskCount as number) < 0) return null;
+    node.openTaskCount = value.openTaskCount as number;
+  }
+
+  return node;
 }
 
 function parseEdge(value: unknown): LoreContextEdge | null {
@@ -74,6 +146,9 @@ function parseEdge(value: unknown): LoreContextEdge | null {
     || typeof target !== 'string' || !target.trim()
     || !['forward', 'reverse', 'bidirectional'].includes(String(direction))
   ) return null;
+  if (value.axis !== undefined && (typeof value.axis !== 'string' || !VALID_CONTAINMENT_AXES.has(value.axis))) {
+    return null;
+  }
   const id = typeof value.id === 'string' && value.id.trim()
     ? value.id.trim()
     : `${source.trim()}::${relation.trim()}::${target.trim()}::${direction}`;
@@ -83,6 +158,7 @@ function parseEdge(value: unknown): LoreContextEdge | null {
     relation: relation.trim(),
     target: target.trim(),
     direction: direction as LoreContextEdge['direction'],
+    ...(value.axis !== undefined ? { axis: value.axis as LoreContextEdge['axis'] } : {}),
   };
 }
 
