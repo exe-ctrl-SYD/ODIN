@@ -3,9 +3,14 @@
 ## 1. Mission & Architecture (Neuro-Cognitive Contextual LM)
 - Odin evolved from LoreEngine (TTRPG) into a general-purpose **Neuro-Cognitive Contextual Language Model (NCCLM)**: offload persistent memory, indexing, graph traversal, math, spatial topology, and planning out of the transformer context window so lightweight local LMs act strictly as linguistic/code transducers.
 - Keep new actions, Norn cartridges, and schemas **domain-general** (research, engineering, ops, knowledge synthesis, GraphWalks) rather than restricting logic to legacy TTRPG combat SIGs or `health`/`attack`/`flee` assumptions.
+- **Unified Cognitive Node ("Box & Lid" Paradigm)**:
+  - **Card = The Box**: Stores raw prose and executable LoreScript source.
+  - **UCS (`CognitiveNodeView`) = The Label on the Lid**: Projects every node into 5 universal domain-general pillars (`identity`, `state`, `boundary`, `topology`, `kinetics`) via `extractCognitiveNode`, keeping legacy VTT sheets/stats strictly opt-in under `facets.legacyVtt` (`toLegacyUniversalContainer`).
+  - **Sealed Boundary Inheritance**: `FractalTopologyIndex`, `NodeBoundaryTable`, `propagateContainerRollups`, and Huginn `chokePoint` must enforce downward seal inheritance so sealed containers mask internal/descendant `[TBD]` counts and secret facts from unauthorized observers.
 
 ## 2. LoreScript as an Executable Symbolic Language
-- Treat **LoreScript** as a full executable, prose-embedded programming language—not passive Mermaid-like formatting. It compiles directly into reactive math DAGs (`loreScriptRuleset`), immutable semantic graphs (`v3/builder`), 3D/topological containment (`spatialGraph`), state machines (`@FSM`), graph queries (`@QUERY:parents|bfs|path`), and domain-general STRIPS GOAP actions (`@ACT`).
+- Treat **LoreScript** as Odin's internal executable symbolic language—not passive Mermaid-like formatting. It compiles directly into reactive math DAGs (`loreScriptRuleset`), unified cognitive blocks (`@SCOPE`, `@TRAIT`, `@TAGSET`, `@TRACE`, `@FSM`, `@TASK`, `@METHOD`, `@STORYLET`, `@FUZZY`, `@BAYES`, `@CONSTRAINT`, `@RSP`), immutable semantic graphs (`v3/builder`), 3D/topological containment (`spatialGraph`), graph/lid queries (`@QUERY:parents|bfs|path|lid|children|open`), and STRIPS GOAP actions (`@ACT`).
+- **Directional Edge Syntax**: Always preserve exact directional link operators across Huginn, Muninn, and `@LORE_CONTEXT 1` serialization: forward (`[[A]]>>rel>>[[B]]`), reverse (`[[A]]<<rel<<[[B]]`), and bidirectional (`[[A]]<<rel>>[[B]]`), along with link `axis` (`spatial`, `causal`, `composition`, `taxonomic`, `epistemic`, `temporal`, `semantic`) and `weightMilli`.
 - Never silently coerce `[TBD]` unknowns to `0` or strip provenance; preserve `TBD_SENTINEL` and `LS*` diagnostics.
 
 ## 3. Speculative Branching & Verified Training Data Refinery
@@ -25,3 +30,7 @@
 ## 6. Air-Gap & Prototype-Safe Lookup Maps
 - Keep any external LM HTTP calls gated by `isLoopbackEndpoint()` (`127.0.0.1`, `localhost`, `::1` only) with deterministic offline fallback when unreachable or syntactically invalid.
 - Construct prose-keyed dictionary objects (such as `VERB_LEMMA_MAP`) with `Object.create(null)` and guard lookups with `Object.prototype.hasOwnProperty.call(...)` so English/code tokens like `constructor` or `toString` never resolve to `Object.prototype` functions.
+
+## 7. Verification Discipline & No-Benchmark Guardrail
+- **Standard Verification Gate**: Verify changes using `node packages/core/scripts/purity-guard.mjs`, `node --test packages/core/scripts/purity-guard.test.mjs`, dependency-ordered `npm run build:*`, and `npm run test:odin`.
+- **Benchmarks Are Strictly Manual-Only (Never Run by Agent)**: Never execute `npm run bench:gauntlet`, `npm run bench:graphwalks`, `scripts/odin-gauntlet.mjs`, `scripts/graphwalks-bench.mjs`, or Observatory benchmark endpoints (`/api/graphwalks/benchmark`). The user runs all benchmarks manually out-of-band to avoid excessive token consumption.
