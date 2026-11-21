@@ -58,6 +58,7 @@ import {
 import { AiDirector, StoryletDeck, type SelectedStorylet } from './storylets';
 import { YggdrasilLexicalGraph, getDefaultYggdrasilLexicon } from './yggdrasilLexicalGraph';
 import { SpatialSystem, type SpatialRelationshipTriple } from '../time/systems/spatialGraph';
+import type { WorldRegistry } from '../time/worldRegistry';
 
 export interface UnifiedCoreTelemetry {
   arena: ReturnType<FactArena['getTelemetry']>;
@@ -191,6 +192,10 @@ export interface UnifiedCognitiveCore {
     influence: ReturnType<UnifiedCognitiveCore['computeInfluenceFields']>;
   };
   stepNodeFsmsForEntity(entityNuid: string): ReturnType<typeof stepNodeFsms>;
+  syncWithEdda(edda: WorldRegistry, world: CoreWorldState, ctx: ReadObserverContext): {
+    syncedNodes: number;
+    boundariesSynced: number;
+  };
   getTelemetry(): UnifiedCoreTelemetry;
 }
 
@@ -657,6 +662,22 @@ export function createUnifiedCognitiveCore(
       const nid = symbols.getEntityId(entityNuid);
       if (nid < 0) return [];
       return stepNodeFsms(nid, arena, topology, boundaries, rsp);
+    },
+
+    syncWithEdda(edda, world, ctx) {
+      let syncedNodes = 0;
+      let boundariesSynced = 0;
+      for (const card of world.cards.values()) {
+        if (card.deleted) continue;
+        const view = core.projectNode(world, card.nuid, ctx);
+        if (!view) continue;
+        edda.ingestCognitiveNode(view);
+        syncedNodes += 1;
+        if (view.boundary.state === 'sealed' || view.boundary.state === 'isolated') {
+          boundariesSynced += 1;
+        }
+      }
+      return { syncedNodes, boundariesSynced };
     },
 
     getTelemetry(): UnifiedCoreTelemetry {

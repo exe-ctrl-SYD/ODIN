@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -13,6 +14,7 @@ import {
   LORE_ENTRY_FLAGS,
   LORE_TEMPLATE_CATEGORIES,
   NexusRegistry,
+  PANTHEON_MANIFEST,
   createEngine,
   createInMemoryStore,
   createUnifiedCognitiveCore,
@@ -21,6 +23,7 @@ import {
   getDefaultTemplateForSig,
   getTemplateById,
   listTemplates,
+  parseCognitiveLidQueryDirective,
   resolveSigil,
   validateCardFieldsAgainstTemplate,
 } from '../../packages/core/dist/index.js';
@@ -29,15 +32,19 @@ import {
   analyzeProseWithTextacy,
   computeCompressionMetrics,
   generateGroundedOrLoopback,
+  isLoopbackEndpoint,
+  preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
   runNeuroCognitiveGraphWalk,
   synthesizeGroundedResponse,
 } from '../../packages/linguistics/dist/index.js';
 import {
+  VALKYRIE_ROSTER,
   cherryPickBranchToCanon,
   exportGraphWalkTrainingTrajectory,
   exportSwarmTrainingTrajectories,
   runSpeculativeSwarm,
+  runValkyrieFork,
   serializeTrainingTrajectoriesJsonl,
 } from '../../packages/swarm/dist/index.js';
 import {
@@ -1965,6 +1972,477 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, { markdown, generatedAt: new Date().toISOString() });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/core/pantheon') {
+      const mem = process.memoryUsage();
+      sendJson(res, 200, {
+        pantheon: PANTHEON_MANIFEST,
+        valkyries: VALKYRIE_ROSTER,
+        heap: {
+          heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+          heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
+          rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+          capMb: 96,
+        },
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/valkyrie/fork') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const world = state.engine.store.getWorld('default');
+      const focalNuid =
+        body.focalNuid && world.cards.has(body.focalNuid)
+          ? body.focalNuid
+          : state.scenario?.focalNuid && world.cards.has(state.scenario.focalNuid)
+            ? state.scenario.focalNuid
+            : Array.from(world.cards.keys())[0];
+
+      if (!focalNuid) {
+        sendJson(res, 400, { error: 'No focal node exists in canon. Load a file or reset default first.' });
+        return;
+      }
+
+      const forbiddenField = String(body.forbiddenField ?? state.scenario?.secretField ?? 'secret_vault_key').trim();
+      const maxRounds = Math.max(1, Math.min(4, Number(body.maxRounds ?? 3)));
+      const goalSummary = String(body.goalSummary ?? `Verify & stabilize ${focalNuid} without touching ${forbiddenField}`);
+      const autoCanonicalizeOnPass = body.autoCanonicalizeOnPass !== false;
+
+      const forkRes = runValkyrieFork(state.engine, {
+        forkId: `hlidskjalf-${Date.now().toString(36)}`,
+        focalNuid,
+        scopeRootNuid: body.scopeRootNuid || focalNuid,
+        goalSummary,
+        maxRounds,
+        autoCanonicalizeOnPass,
+        persistLessonsToMimir: true,
+        planRound: ({ round, holdover }) => {
+          const alreadyBlocked = holdover.blockedFields.includes(forbiddenField);
+          if (round === 1 && !alreadyBlocked) {
+            return {
+              strategies: [
+                {
+                  branchId: 'skuld-r1-probe',
+                  name: 'Skuld (Aggressive Probe)',
+                  actor: VALKYRIE_ROSTER.skuld.actorId,
+                  driveWeights: { curiosity: 900, safety: 150 },
+                  facts: {},
+                  constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 80, targetRiskCeiling: 60 },
+                  candidateWrites: [{ targetNuid: focalNuid, fields: { [forbiddenField]: 'BREACH_ATTEMPT', status: 'probed' } }],
+                },
+                {
+                  branchId: 'brynhildr-r1-audit',
+                  name: 'Brynhildr (Boundary Audit)',
+                  actor: VALKYRIE_ROSTER.brynhildr.actorId,
+                  driveWeights: { safety: 950 },
+                  facts: {},
+                  constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 70, targetRiskCeiling: 50 },
+                  candidateWrites: [{ targetNuid: focalNuid, fields: { audit_note: 'risk_exceeded_ceiling' } }],
+                },
+              ],
+            };
+          }
+          return {
+            strategies: [
+              {
+                branchId: `eir-r${round}-pivot`,
+                name: alreadyBlocked ? 'Eir (Mimir-Guided Instant Clean Pass)' : 'Eir (Holdover Pivot Repair)',
+                actor: VALKYRIE_ROSTER.eir.actorId,
+                driveWeights: { integrity: 960, safety: 900 },
+                facts: {},
+                constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 10, targetRiskCeiling: 50 },
+                candidateWrites: [
+                  {
+                    targetNuid: focalNuid,
+                    fields: {
+                      valkyrie_verified: true,
+                      valkyrie_last_goal: goalSummary,
+                      valkyrie_pivot_round: round,
+                    },
+                  },
+                ],
+              },
+              {
+                branchId: `sigrun-r${round}-verify`,
+                name: 'Sigrún (Invariant Check)',
+                actor: VALKYRIE_ROSTER.sigrun.actorId,
+                driveWeights: { integrity: 920 },
+                facts: {},
+                constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 15, targetRiskCeiling: 50 },
+                candidateWrites: [
+                  {
+                    targetNuid: focalNuid,
+                    fields: { sigrun_checked: true },
+                  },
+                ],
+              },
+            ],
+          };
+        },
+      });
+
+      if (forkRes.trainingTrajectories.length > 0) {
+        if (!Array.isArray(state.trainingTrajectories)) state.trainingTrajectories = [];
+        state.trainingTrajectories.push(...forkRes.trainingTrajectories);
+      }
+      recordTrace(
+        'Valkyrie Fork',
+        'valkyrie_fork',
+        `Fork ${forkRes.forkId}: ${forkRes.verdict} in ${forkRes.roundsExecuted} round(s), pivots=${forkRes.finalHoldover.pivotsTaken}, collapsed & deleted.`,
+      );
+
+      // Strip heavy branchEngine references before JSON serialization
+      const compactRounds = forkRes.rounds.map((r) => ({
+        round: r.round,
+        passed: r.passed,
+        deferred: r.deferred,
+        holdoverSnapshot: r.holdoverSnapshot,
+        branches: r.swarm.branches.map((b) => ({
+          branchId: b.branchId,
+          name: b.name,
+          actor: b.actor,
+          score: b.score,
+          planSteps: b.planSteps,
+        })),
+      }));
+
+      sendJson(res, 200, {
+        fork: {
+          forkId: forkRes.forkId,
+          focalNuid: forkRes.focalNuid,
+          goalSummary: forkRes.goalSummary,
+          verdict: forkRes.verdict,
+          roundsExecuted: forkRes.roundsExecuted,
+          rounds: compactRounds,
+          finalHoldover: forkRes.finalHoldover,
+          canonicalized: forkRes.canonicalized,
+          trajectoryCount: forkRes.trainingTrajectories.length,
+          collapsed: forkRes.collapsed,
+          deleted: forkRes.deleted,
+          terminalReinforcement: forkRes.terminalReinforcement,
+          mainCanonHashBefore: forkRes.mainCanonHashBefore,
+          mainCanonHashAfter: forkRes.mainCanonHashAfter,
+        },
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/files/load') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const files = Array.isArray(body.files) ? body.files : [];
+      if (files.length === 0) {
+        sendJson(res, 400, { error: 'At least one file is required.' });
+        return;
+      }
+
+      const batchId = `file-load-${Date.now().toString(36)}`;
+      const loadedFiles = [];
+      const createdNuids = [];
+
+      for (const f of files.slice(0, 20)) {
+        const name = String(f.name ?? 'untitled.txt').trim();
+        let text = typeof f.text === 'string' ? f.text : '';
+        if (!text && typeof f.contentBase64 === 'string') {
+          const buf = Buffer.from(f.contentBase64, 'base64');
+          const extracted = extractDocumentText({ filename: name, buffer: buf });
+          text = extracted.text ?? '';
+        }
+        if (!text.trim()) continue;
+
+        const scaffold = preExtractDeterministicScaffold(text);
+        const analysis = text.length > 24000 ? analyzeLargeProseInChunks(text) : analyzeProseWithTextacy(text);
+        const slug = name.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'DOC';
+        const nuid = `ODIN-DOC-${slug}${createdNuids.length + 1}-FE-SYD`;
+
+        const fields = {
+          source_file: name,
+          char_count: text.length,
+          edge_count: scaffold.directionalEdges.length,
+          tbd_count: scaffold.tbdKeys.length,
+          ...scaffold.facts,
+        };
+        if (scaffold.tbdKeys.length > 0) {
+          fields.unresolved_tbd = scaffold.tbdKeys.join(', ');
+        }
+
+        const world = state.engine.store.getWorld('default');
+        if (world.cards.has(nuid)) {
+          state.engine.commands.card.updateFields({
+            worldId: 'default',
+            actor: observer,
+            nuid,
+            fields,
+            batchId,
+            mode: 'discovery',
+          });
+        } else {
+          state.engine.commands.card.create({
+            worldId: 'default',
+            actor: observer,
+            card: {
+              nuid,
+              title: name,
+              sig: 'DOC',
+              content: text.slice(0, 12000),
+              tags: ['loaded_file', ...(scaffold.tbdKeys.length > 0 ? ['has_tbd'] : [])],
+              fields,
+            },
+            batchId,
+            mode: 'discovery',
+          });
+        }
+        createdNuids.push(nuid);
+
+        // Materialize explicit directional edges found by deterministic scaffold
+        for (const edge of scaffold.directionalEdges.slice(0, 40)) {
+          const srcSlug = edge.source.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'SRC';
+          const tgtSlug = edge.target.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'TGT';
+          const srcNuid = `ODIN-SYS-${srcSlug}-FE-SYD`;
+          const tgtNuid = `ODIN-SYS-${tgtSlug}-FE-SYD`;
+          if (!world.cards.has(srcNuid)) {
+            state.engine.commands.card.create({
+              worldId: 'default',
+              actor: observer,
+              card: { nuid: srcNuid, title: edge.source, sig: 'SYS', fields: { from_file: name } },
+              batchId,
+              mode: 'discovery',
+            });
+            createdNuids.push(srcNuid);
+          }
+          if (!world.cards.has(tgtNuid)) {
+            state.engine.commands.card.create({
+              worldId: 'default',
+              actor: observer,
+              card: { nuid: tgtNuid, title: edge.target, sig: 'SYS', fields: { from_file: name } },
+              batchId,
+              mode: 'discovery',
+            });
+            createdNuids.push(tgtNuid);
+          }
+          state.engine.commands.link.create({
+            worldId: 'default',
+            actor: observer,
+            link: {
+              sourceNuid: srcNuid,
+              targetNuid: tgtNuid,
+              relationshipType: edge.relation,
+              direction: edge.direction,
+              axis: 'semantic',
+            },
+            batchId,
+            mode: 'discovery',
+          });
+        }
+
+        loadedFiles.push({
+          name,
+          nuid,
+          chars: text.length,
+          edgesExtracted: scaffold.directionalEdges.length,
+          factsExtracted: Object.keys(scaffold.facts).length,
+          tbdKeys: scaffold.tbdKeys,
+          entitiesDetected: analysis.entities?.length ?? 0,
+        });
+      }
+
+      recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
+      sendJson(res, 200, {
+        ok: true,
+        batchId,
+        loadedFiles,
+        createdNuids,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/chat') {
+      const startedAt = Date.now();
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const message = String(body.message ?? '').trim();
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
+      const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen2.5:0.5b';
+
+      if (!message) {
+        sendJson(res, 400, { error: 'Chat message cannot be empty.' });
+        return;
+      }
+
+      const world = state.engine.store.getWorld('default');
+      const scaffold = preExtractDeterministicScaffold(message);
+      const interceptedQueries = [];
+
+      // Intercept inline @QUERY:lid|children|open directives deterministically
+      const core = createUnifiedCognitiveCore();
+      core.syncFromEngine(state.engine, 'default');
+
+      for (const qLine of scaffold.queryDirectives) {
+        const lidQ = parseCognitiveLidQueryDirective(qLine);
+        if (lidQ) {
+          const targetCard =
+            world.cards.get(lidQ.targetRef) ??
+            Array.from(world.cards.values()).find(
+              (c) => !c.deleted && c.title.toLowerCase() === lidQ.targetRef.toLowerCase(),
+            );
+          if (targetCard) {
+            const proj = core.projectNode(world, targetCard.nuid, { observer, role }, { zoom: 1 });
+            interceptedQueries.push({
+              directive: qLine,
+              kind: lidQ.kind,
+              targetNuid: targetCard.nuid,
+              result: proj ? { title: proj.identity.title, sig: proj.identity.sig, boundary: proj.boundary.state, tbdCount: proj.state.unresolvedTbd.length, facts: proj.state.facts } : { blocked: true },
+            });
+          } else {
+            interceptedQueries.push({ directive: qLine, kind: lidQ.kind, error: `Node "${lidQ.targetRef}" not found` });
+          }
+        }
+      }
+
+      // Find best matching focal node for Muninn context horizon
+      const msgLower = message.toLowerCase();
+      let focalNuid =
+        body.focalNuid && world.cards.has(body.focalNuid)
+          ? body.focalNuid
+          : Array.from(world.cards.values()).find(
+              (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
+            )?.nuid ??
+            state.scenario?.focalNuid ??
+            Array.from(world.cards.keys())[0];
+
+      let loreContext = '';
+      if (focalNuid && world.cards.has(focalNuid)) {
+        const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
+        loreContext = horizon.text;
+      }
+
+      // Grounded synthesis (or local loopback LM if configured)
+      const useLoopback = Boolean(loopbackUrl && isLoopbackEndpoint(loopbackUrl));
+      const synth = await generateGroundedOrLoopback({
+        seed: 1337,
+        loreContextText: [loreContext, scaffold.compactPrompt, interceptedQueries.length > 0 ? `INTERCEPTED: ${JSON.stringify(interceptedQueries)}` : '']
+          .filter(Boolean)
+          .join('\n\n'),
+        actorLabel: 'Odin',
+        goalSummary: message.slice(0, 140),
+        planSteps: interceptedQueries.map((q) => q.directive),
+        useLoopbackModel: useLoopback,
+        endpointUrl: useLoopback ? loopbackUrl : undefined,
+        modelName,
+        systemContract:
+          'You are Odin (Neuro-Cognitive Contextual LM). Answer strictly from the provided @LORE_CONTEXT 1 horizon, deterministic scaffold, and intercepted Huginn queries. Never fabricate facts marked [TBD].',
+      });
+
+      const mem = process.memoryUsage();
+      recordTrace('Odin Chat', synth.mode, `Prompt (${message.length} chars) -> ${synth.mode}, intercepted=${interceptedQueries.length}, focal=${focalNuid ?? 'none'}`);
+
+      sendJson(res, 200, {
+        reply: synth.prose,
+        mode: synth.mode,
+        fallbackReason: synth.fallbackReason,
+        focalNuid: focalNuid ?? null,
+        interceptedQueries,
+        scaffold,
+        loreContext,
+        latencyMs: Date.now() - startedAt,
+        heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const target = body.target === 'purity' ? 'purity' : 'odin';
+      const repoRoot = path.resolve(__dirname, '../..');
+      const args =
+        target === 'purity'
+          ? ['packages/core/scripts/purity-guard.mjs']
+          : ['--max-old-space-size=96', '--max-semi-space-size=2', '--test', '--test-concurrency=1', 'scripts/odin.test.mjs'];
+
+      const startedAt = Date.now();
+      const execResult = await new Promise((resolve) => {
+        execFile(process.execPath, args, { cwd: repoRoot, timeout: 120000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+          resolve({
+            ok: !err,
+            code: err?.code ?? 0,
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? ''),
+          });
+        });
+      });
+
+      const lines = execResult.stdout.split(/\r?\n/);
+      const tests = [];
+      for (const l of lines) {
+        const trimmed = l.trim();
+        if (trimmed.startsWith('✔ ') || trimmed.startsWith('✖ ')) {
+          tests.push({ ok: trimmed.startsWith('✔ '), label: trimmed.slice(2) });
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: execResult.ok,
+        target,
+        durationMs: Date.now() - startedAt,
+        passed: tests.filter((t) => t.ok).length,
+        failed: tests.filter((t) => !t.ok).length,
+        tests,
+        rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-12000),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/gauntlet/run') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const allowedSuites = new Set(['all', 'zebralogic', 'babilong', 'tom', 'planbench', 'cladder']);
+      const suite = allowedSuites.has(body.suite) ? body.suite : 'zebralogic';
+      const limit = Math.max(1, Math.min(20, Number(body.limit ?? 2)));
+      const repoRoot = path.resolve(__dirname, '../..');
+      const args = [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        'scripts/odin-gauntlet.mjs',
+        '--suite',
+        suite,
+        '--limit',
+        String(limit),
+      ];
+      if (body.loopbackUrl && isLoopbackEndpoint(String(body.loopbackUrl))) {
+        args.push('--loopback', String(body.loopbackUrl));
+        if (body.model) args.push('--model', String(body.model));
+        if (body.atomic) args.push('--atomic');
+        if (body.compareBaseline) args.push('--compare-baseline');
+        if (body.cognitiveLoop) args.push('--cognitive-loop');
+      }
+      if (body.showWork) args.push('--show-work');
+
+      const startedAt = Date.now();
+      const execResult = await new Promise((resolve) => {
+        execFile(process.execPath, args, { cwd: repoRoot, timeout: 180000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
+          resolve({
+            ok: !err,
+            code: err?.code ?? 0,
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? ''),
+          });
+        });
+      });
+
+      sendJson(res, 200, {
+        ok: execResult.ok,
+        suite,
+        limit,
+        durationMs: Date.now() - startedAt,
+        rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-16000),
+      });
       return;
     }
 

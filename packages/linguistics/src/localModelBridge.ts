@@ -1116,3 +1116,135 @@ export async function runNeuroCognitiveGraphWalk(
     ...(evaluation ? { evaluation } : {}),
   };
 }
+
+// ── Deterministic-First Hybrid Transducer Pre-Pass ──────────────────────────
+
+export interface ScaffoldDirectionalEdge {
+  source: string;
+  relation: string;
+  target: string;
+  direction: 'forward' | 'reverse' | 'bidirectional';
+  operator: '>>' | '<<' | '<< >>';
+}
+
+export interface DeterministicScaffoldResult {
+  directionalEdges: ScaffoldDirectionalEdge[];
+  facts: Record<string, string | number | boolean>;
+  tbdKeys: string[];
+  queryDirectives: string[];
+  actionDirectives: string[];
+  compactPrompt: string;
+}
+
+/**
+ * Single-pass deterministic pre-extraction of explicit directional LoreScript edges
+ * (`[[A]]>>rel>>[[B]]`, `[[A]]<<rel<<[[B]]`, `[[A]]<<rel>>[[B]]`), `key: value` pairs,
+ * `[TBD]` sentinels, and inline `@QUERY` / `@ACT` directives before invoking a local LM.
+ * Reduces tiny-model syntax/schema failures by letting the LM fill only unresolved slots.
+ */
+export function preExtractDeterministicScaffold(prose: string): DeterministicScaffoldResult {
+  const directionalEdges: ScaffoldDirectionalEdge[] = [];
+  const facts: Record<string, string | number | boolean> = Object.create(null);
+  const tbdKeys: string[] = [];
+  const queryDirectives: string[] = [];
+  const actionDirectives: string[] = [];
+  const seenTbd = new Set<string>();
+
+  const len = prose.length;
+  let pos = 0;
+  while (pos < len) {
+    let end = prose.indexOf('\n', pos);
+    if (end === -1) end = len;
+    const line = prose.slice(pos, end).trim();
+    pos = end + 1;
+    if (!line) continue;
+
+    // 1. Inline @QUERY and @ACT directives
+    if (line.includes('@QUERY:')) {
+      const qIdx = line.indexOf('@QUERY:');
+      queryDirectives.push(line.slice(qIdx).trim());
+    }
+    if (line.includes('@ACT:')) {
+      const aIdx = line.indexOf('@ACT:');
+      actionDirectives.push(line.slice(aIdx).trim());
+    }
+
+    // 2. Directional edge syntax: [[A]]>>rel>>[[B]], [[A]]<<rel<<[[B]], [[A]]<<rel>>[[B]]
+    const edgeRe = /\[\[([^\]]+)\]\]\s*(>>|<<)([A-Za-z0-9_\- ]+)(>>|<<)\s*\[\[([^\]]+)\]\]/g;
+    let m: RegExpExecArray | null;
+    while ((m = edgeRe.exec(line)) !== null) {
+      const leftOp = m[2];
+      const rightOp = m[4];
+      const direction: ScaffoldDirectionalEdge['direction'] =
+        leftOp === '<<' && rightOp === '>>'
+          ? 'bidirectional'
+          : leftOp === '<<' && rightOp === '<<'
+            ? 'reverse'
+            : 'forward';
+      const operator: ScaffoldDirectionalEdge['operator'] =
+        direction === 'bidirectional' ? '<< >>' : direction === 'reverse' ? '<<' : '>>';
+      directionalEdges.push({
+        source: m[1].trim(),
+        relation: m[3].trim(),
+        target: m[5].trim(),
+        direction,
+        operator,
+      });
+    }
+
+    // 3. Explicit key: value pairs & [TBD] sentinels
+    const kvMatch = /^([A-Za-z_][A-Za-z0-9_.\- ]{0,48}):\s*(.+)$/.exec(line);
+    if (kvMatch && !line.startsWith('@') && !line.startsWith('http')) {
+      const key = kvMatch[1].trim().replace(/\s+/g, '_').toLowerCase();
+      const rawVal = kvMatch[2].trim();
+      if (/^\[?\s*TBD\s*\]?$/i.test(rawVal) || rawVal.includes('[TBD]')) {
+        if (!seenTbd.has(key)) {
+          seenTbd.add(key);
+          tbdKeys.push(key);
+        }
+      } else if (/^-?\d+(?:\.\d+)?$/.test(rawVal)) {
+        facts[key] = Number(rawVal);
+      } else if (/^(true|false)$/i.test(rawVal)) {
+        facts[key] = rawVal.toLowerCase() === 'true';
+      } else if (rawVal.length <= 160) {
+        facts[key] = rawVal;
+      }
+    } else if (line.includes('[TBD]') && !seenTbd.has('inline_tbd')) {
+      seenTbd.add('inline_tbd');
+      tbdKeys.push('inline_tbd');
+    }
+  }
+
+  const lines: string[] = [];
+  if (directionalEdges.length > 0) {
+    lines.push(
+      'EDGES: ' +
+        directionalEdges
+          .slice(0, 16)
+          .map((e) =>
+            e.direction === 'bidirectional'
+              ? `[[${e.source}]]<<${e.relation}>>[[${e.target}]]`
+              : e.direction === 'reverse'
+                ? `[[${e.source}]]<<${e.relation}<<[[${e.target}]]`
+                : `[[${e.source}]]>>${e.relation}>>[[${e.target}]]`,
+          )
+          .join('; '),
+    );
+  }
+  const factKeys = Object.keys(facts);
+  if (factKeys.length > 0) {
+    lines.push('FACTS: ' + factKeys.slice(0, 16).map((k) => `${k}=${facts[k]}`).join(', '));
+  }
+  if (tbdKeys.length > 0) {
+    lines.push('TBD: ' + tbdKeys.join(', '));
+  }
+
+  return {
+    directionalEdges,
+    facts,
+    tbdKeys,
+    queryDirectives,
+    actionDirectives,
+    compactPrompt: lines.join('\n'),
+  };
+}

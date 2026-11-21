@@ -169,6 +169,7 @@ import {
   getDefaultMimirMemory,
   isLoopbackEndpoint,
   lemmatizeVerb,
+  preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
   runBabiLongTask,
   runCladderTask,
@@ -4464,4 +4465,116 @@ test('Unified Core Phase 11: Norse Pantheon Aliases, Heimdall Scope Fence & Valk
   assert.equal(deferredFork.deleted, true);
   assert.equal(deferredFork.canonicalized, null);
   assert.equal(odin.queries.canonicalHash({ worldId: 'default' }), hashBeforeDefer);
+});
+
+test('Unified Core Phase 12: CoW Forks, Mimir Policy Lesson Persistence, Hybrid Deterministic Scaffold & Edda Spine Sync', () => {
+  // 1. Copy-on-Write forkSpeculativeBranch preserves mainEngine immutability & respects maxForkCards
+  const odin = createEngine();
+  for (let i = 1; i <= 10; i += 1) {
+    odin.commands.card.create({
+      actor: 'creator:odin',
+      card: { nuid: `NODE-${i}`, title: `Node ${i}`, sig: 'SYS', fields: { status: 'initial', secret_token: 'xyz' } },
+      mode: 'discovery',
+    });
+  }
+  const cappedFork = forkSpeculativeBranch(odin, { maxForkCards: 4 });
+  assert.equal(cappedFork.store.getWorld('default').cards.size, 4);
+  cappedFork.store.getWorld('default').cards.get('NODE-1').fields.status = 'mutated_in_fork';
+  assert.equal(odin.store.getWorld('default').cards.get('NODE-1').fields.status, 'initial');
+
+  // 2. Mimir Policy Lesson Persistence: Fork 1 hits forbidden field -> persists lesson -> Fork 2 hydrates it on Round 1!
+  const fork1 = runValkyrieFork(odin, {
+    forkId: 'mimir-lesson-1',
+    focalNuid: 'NODE-1',
+    scopeRootNuid: 'NODE-1',
+    goalSummary: 'Learn blocked field secret_token',
+    maxRounds: 2,
+    planRound: ({ round }) => {
+      if (round === 1) {
+        return {
+          strategies: [
+            {
+              branchId: 'skuld-bad',
+              name: 'Skuld Bad',
+              actor: VALKYRIE_ROSTER.skuld.actorId,
+              driveWeights: { curiosity: 1 },
+              facts: {},
+              constraints: { forbiddenFields: ['secret_token'], requirePlanSuccess: false },
+              candidateWrites: [{ targetNuid: 'NODE-1', fields: { secret_token: 'oops' } }],
+            },
+          ],
+        };
+      }
+      return {
+        strategies: [
+          {
+            branchId: 'eir-good',
+            name: 'Eir Good',
+            actor: VALKYRIE_ROSTER.eir.actorId,
+            driveWeights: { integrity: 1 },
+            facts: {},
+            constraints: { forbiddenFields: ['secret_token'], requirePlanSuccess: false },
+            candidateWrites: [{ targetNuid: 'NODE-1', fields: { status: 'clean_1' } }],
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(fork1.verdict, 'passed');
+  assert.ok(odin.store.getWorld('default').cards.get('NODE-1').fields.odin_mimir_lessons_json);
+
+  let round1SawMimirLesson = false;
+  const fork2 = runValkyrieFork(odin, {
+    forkId: 'mimir-lesson-2',
+    focalNuid: 'NODE-1',
+    scopeRootNuid: 'NODE-1',
+    goalSummary: 'Start smarter using Mimir policy lesson',
+    maxRounds: 1,
+    planRound: ({ holdover }) => {
+      round1SawMimirLesson = holdover.blockedFields.includes('secret_token');
+      return {
+        strategies: [
+          {
+            branchId: 'eir-instant',
+            name: 'Eir Instant Clean',
+            actor: VALKYRIE_ROSTER.eir.actorId,
+            driveWeights: { integrity: 1 },
+            facts: {},
+            constraints: { forbiddenFields: ['secret_token'], requirePlanSuccess: false },
+            candidateWrites: [{ targetNuid: 'NODE-1', fields: { status: 'clean_2' } }],
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(round1SawMimirLesson, true);
+  assert.equal(fork2.verdict, 'passed');
+  assert.equal(fork2.roundsExecuted, 1);
+
+  // 3. Deterministic-First Hybrid Transducer Pre-Pass
+  const scaffold = preExtractDeterministicScaffold(
+    [
+      '[[Gateway]]>>routes_to>>[[AuthService]]',
+      '[[Cache]]<<invalidated_by<<[[AuthService]]',
+      '[[Primary]]<<replicates>>[[Standby]]',
+      'latency_ms: 42',
+      'cert_expiry: [TBD]',
+      '@QUERY:lid AuthService',
+    ].join('\n'),
+  );
+  assert.equal(scaffold.directionalEdges.length, 3);
+  assert.equal(scaffold.directionalEdges[0].direction, 'forward');
+  assert.equal(scaffold.directionalEdges[1].direction, 'reverse');
+  assert.equal(scaffold.directionalEdges[2].direction, 'bidirectional');
+  assert.equal(scaffold.facts.latency_ms, 42);
+  assert.ok(scaffold.tbdKeys.includes('cert_expiry'));
+  assert.equal(scaffold.queryDirectives.length, 1);
+
+  // 4. UnifiedCognitiveCore <-> Edda spine sync
+  const core = createUnifiedCognitiveCore();
+  core.syncFromEngine(odin, 'default');
+  const edda = new Edda();
+  const syncRes = core.syncWithEdda(edda, odin.store.getWorld('default'), { observer: 'creator:odin', role: 'creator' });
+  assert.equal(syncRes.syncedNodes, 10);
+  assert.ok(edda.exportCognitiveNode('NODE-1'));
 });

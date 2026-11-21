@@ -2382,5 +2382,215 @@ document.getElementById('mon-clear-errors').addEventListener('click', async () =
   showToast('Error Log Cleared', 'info');
 });
 
+// ── Phase 12: Hlidskjalf Chat, File Loader, Valkyrie Fork, Manual Gauntlet & Test Runner ──
+
+async function refreshPantheonAndHeap() {
+  try {
+    const data = await api('/api/core/pantheon');
+    const heapEl = document.getElementById('metric-heap');
+    if (heapEl && data.heap) {
+      heapEl.textContent = `Heap: ${data.heap.heapUsedMb} / ${data.heap.capMb} MB`;
+      heapEl.className = `pill ${data.heap.heapUsedMb > 80 ? 'crimson' : data.heap.heapUsedMb > 60 ? 'gold' : 'safe'}`;
+    }
+    const grid = document.getElementById('mon-pantheon-grid');
+    if (grid && Array.isArray(data.pantheon)) {
+      grid.innerHTML = data.pantheon
+        .map(
+          (p) => `
+          <div class="health-card">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong style="color:var(--gold);">${escapeHtml(p.norseName)}</strong>
+              <span class="pill" style="font-size:10px;">${escapeHtml(p.technicalName)}</span>
+            </div>
+            <div class="muted" style="font-size:11px; margin-top:4px;"><em>${escapeHtml(p.meaning)}</em> — ${escapeHtml(p.role)}</div>
+          </div>`,
+        )
+        .join('');
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function appendChatBubble(roleLabel, bodyText, metaHtml = '') {
+  const box = document.getElementById('chat-messages');
+  if (!box) return;
+  const el = document.createElement('div');
+  const isUser = roleLabel === 'You';
+  el.style.cssText = `padding:10px 12px; border-radius:8px; border:1px solid ${isUser ? 'rgba(34,211,238,0.35)' : 'rgba(245,184,65,0.35)'}; background:${isUser ? 'rgba(14,26,38,0.75)' : 'rgba(20,18,12,0.75)'};`;
+  el.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+      <strong style="color:${isUser ? 'var(--cyan)' : 'var(--gold)'}; font-size:12px;">${escapeHtml(roleLabel)}</strong>
+      ${metaHtml}
+    </div>
+    <div style="white-space:pre-wrap; font-size:12.5px; line-height:1.45;">${escapeHtml(bodyText)}</div>
+  `;
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result ?? '');
+      const comma = str.indexOf(',');
+      resolve(comma >= 0 ? str.slice(comma + 1) : str);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('File read failed'));
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Loading Files...', async () => {
+    const input = document.getElementById('chat-file-input');
+    const files = Array.from(input?.files ?? []);
+    if (files.length === 0) {
+      showToast('Select one or more files first', 'info');
+      return;
+    }
+    const payloadFiles = [];
+    for (const f of files) {
+      const isPdf = f.name.toLowerCase().endsWith('.pdf');
+      if (isPdf) {
+        payloadFiles.push({ name: f.name, contentBase64: await readFileAsBase64(f) });
+      } else {
+        payloadFiles.push({ name: f.name, text: await f.text() });
+      }
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/files/load', 'POST', { files: payloadFiles, observer, role });
+    if (res.state) applyState(res.state);
+    refreshPantheonAndHeap();
+    const summaryEl = document.getElementById('chat-loaded-files-summary');
+    if (summaryEl) {
+      summaryEl.innerHTML = (res.loadedFiles ?? [])
+        .map(
+          (lf) =>
+            `<div>✔ <strong>${escapeHtml(lf.name)}</strong> → <code>${escapeHtml(lf.nuid)}</code> (${lf.edgesExtracted} edges, ${lf.factsExtracted} facts, ${lf.tbdKeys.length} TBD)</div>`,
+        )
+        .join('');
+    }
+    showToast(`Loaded ${res.loadedFiles?.length ?? 0} file(s) into Odin`, 'ok', `Batch ${res.batchId}`);
+  }),
+);
+
+async function sendOdinChatMessage() {
+  const input = document.getElementById('chat-input');
+  const message = String(input?.value ?? '').trim();
+  if (!message) return;
+  input.value = '';
+  appendChatBubble('You', message);
+  const { observer, role } = getObserverParams();
+  const loopbackUrl = document.getElementById('chat-loopback-url')?.value?.trim() || '';
+  const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:0.5b';
+  const res = await api('/api/chat', 'POST', { message, observer, role, loopbackUrl, model });
+  const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>`;
+  let replyText = res.reply || '(empty reply)';
+  if (res.interceptedQueries?.length) {
+    replyText += `\n\n[Intercepted Huginn Queries]\n${JSON.stringify(res.interceptedQueries, null, 2)}`;
+  }
+  appendChatBubble('Odin', replyText, badges);
+  refreshPantheonAndHeap();
+}
+
+document.getElementById('chat-btn-send')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Thinking...', sendOdinChatMessage),
+);
+document.getElementById('chat-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    document.getElementById('chat-btn-send')?.click();
+  }
+});
+document.getElementById('chat-btn-clear')?.addEventListener('click', () => {
+  const box = document.getElementById('chat-messages');
+  if (box) box.innerHTML = '';
+});
+
+document.getElementById('chat-btn-valkyrie-fork')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Running Valkyrie Fork...', async () => {
+    const { observer, role } = getObserverParams();
+    const goalSummary = document.getElementById('fork-goal-input')?.value?.trim() || undefined;
+    const res = await api('/api/valkyrie/fork', 'POST', { observer, role, goalSummary });
+    if (res.state) applyState(res.state);
+    refreshPantheonAndHeap();
+    const out = document.getElementById('chat-fork-output');
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = JSON.stringify(res.fork, null, 2);
+    }
+    showToast(
+      `Valkyrie Fork: ${res.fork.verdict}`,
+      res.fork.verdict === 'passed' ? 'ok' : 'info',
+      `${res.fork.roundsExecuted} round(s) • pivots=${res.fork.finalHoldover.pivotsTaken} • ${res.fork.terminalReinforcement}`,
+    );
+  }),
+);
+
+document.getElementById('gauntlet-btn-run')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Running Gauntlet...', async () => {
+    const payload = {
+      suite: document.getElementById('gauntlet-suite')?.value || 'zebralogic',
+      limit: Number(document.getElementById('gauntlet-limit')?.value || 2),
+      loopbackUrl: document.getElementById('gauntlet-loopback')?.value?.trim() || '',
+      model: document.getElementById('gauntlet-model')?.value?.trim() || 'qwen2.5:0.5b',
+      atomic: Boolean(document.getElementById('gauntlet-atomic')?.checked),
+      compareBaseline: Boolean(document.getElementById('gauntlet-baseline')?.checked),
+      cognitiveLoop: Boolean(document.getElementById('gauntlet-loop')?.checked),
+      showWork: Boolean(document.getElementById('gauntlet-work')?.checked),
+    };
+    const res = await api('/api/gauntlet/run', 'POST', payload);
+    const pane = document.getElementById('gw-results-pane');
+    if (pane) {
+      pane.innerHTML = `
+        <div class="panel-card">
+          <div class="panel-header">
+            <span class="panel-title">Manual Gauntlet Output — ${escapeHtml(res.suite)} (limit ${res.limit})</span>
+            <span class="pill ${res.ok ? 'safe' : 'crimson'}">${res.ok ? 'COMPLETED' : 'FAILED'} • ${res.durationMs} ms</span>
+          </div>
+          <pre class="code telemetry-block" style="max-height:560px; overflow:auto; font-size:11.5px;">${escapeHtml(res.rawOutput)}</pre>
+        </div>
+      `;
+    }
+    refreshPantheonAndHeap();
+    showToast('Manual Gauntlet Finished', res.ok ? 'ok' : 'error', `${res.suite} in ${res.durationMs} ms`);
+  }),
+);
+
+async function runMonitorVerificationTarget(btn, target, loadingLabel) {
+  return withButtonLoading(btn, loadingLabel, async () => {
+    const res = await api('/api/diagnostics/run-tests', 'POST', { target });
+    const out = document.getElementById('mon-test-runner-output');
+    if (out) {
+      const rows = (res.tests ?? [])
+        .map(
+          (t) =>
+            `<div style="font-size:12px; color:${t.ok ? '#6ee7b7' : '#fca5a5'};">${t.ok ? '✔' : '✖'} ${escapeHtml(t.label)}</div>`,
+        )
+        .join('');
+      out.innerHTML = `
+        <div class="pill ${res.ok ? 'safe' : 'crimson'}" style="align-self:flex-start;">
+          ${escapeHtml(target.toUpperCase())}: ${res.ok ? 'PASS' : 'FAIL'} (${res.passed} pass / ${res.failed} fail • ${res.durationMs} ms)
+        </div>
+        ${rows || `<pre class="code telemetry-block" style="max-height:220px; overflow:auto;">${escapeHtml(res.rawOutput)}</pre>`}
+      `;
+    }
+    refreshPantheonAndHeap();
+    showToast(`${target} verification ${res.ok ? 'passed' : 'failed'}`, res.ok ? 'ok' : 'error', `${res.durationMs} ms`);
+  });
+}
+
+document.getElementById('mon-run-purity')?.addEventListener('click', (e) =>
+  runMonitorVerificationTarget(e.currentTarget, 'purity', 'Checking Purity...'),
+);
+document.getElementById('mon-run-odin-tests')?.addEventListener('click', (e) =>
+  runMonitorVerificationTarget(e.currentTarget, 'odin', 'Running Odin Suite...'),
+);
+
 // Boot
-api('/api/state').then((st) => applyState(st, true));
+api('/api/state').then((st) => {
+  applyState(st, true);
+  refreshPantheonAndHeap();
+});

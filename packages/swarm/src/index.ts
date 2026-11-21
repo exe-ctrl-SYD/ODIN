@@ -117,15 +117,30 @@ export interface SpeculativeSwarmResult {
 }
 
 /**
+ * Shallow copy-on-write card overlay avoiding full `JSON.parse(JSON.stringify(...))`
+ * heap spikes under Odin's 96 MB heap budget.
+ */
+function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
+  return {
+    ...c,
+    tags: c.tags ? [...c.tags] : [],
+    fields: c.fields ? { ...c.fields } : {},
+    ...(c.fieldMeta ? { fieldMeta: { ...c.fieldMeta } } : {}),
+    ...(c.boundary ? { boundary: { ...c.boundary } } : {}),
+  };
+}
+
+/**
  * Forks an isolated in-memory engine copy from `mainEngine` without mutating `mainEngine`.
- * When `scopeRootNuid` is provided, performs subtree copy-on-write cloning only the container
- * root and its descendants + internal edges/events/memories.
+ * Uses shallow copy-on-write card overlays to stay strictly under the 96 MB heap cap.
+ * When `scopeRootNuid` is provided, clones only the container root and its descendants + internal edges/events/memories.
  */
 export function forkSpeculativeBranch(
   mainEngine: LoreEngineInstance,
-  options: { worldId?: string; scopeRootNuid?: string } = {},
+  options: { worldId?: string; scopeRootNuid?: string; maxForkCards?: number } = {},
 ): LoreEngineInstance {
   const worldId = options.worldId ?? 'default';
+  const maxForkCards = options.maxForkCards ?? 500;
   const sourceWorld = mainEngine.store.getWorld(worldId);
 
   let cards: CoreCardRecord[];
@@ -164,7 +179,8 @@ export function forkSpeculativeBranch(
     }
     cards = Array.from(sourceWorld.cards.values())
       .filter((c) => subtree.has(c.nuid))
-      .map((c) => JSON.parse(JSON.stringify(c)) as CoreCardRecord);
+      .slice(0, maxForkCards)
+      .map(cloneCardCopyOnWrite);
     links = sourceWorld.links
       .filter((l) => subtree.has(l.sourceNuid) && subtree.has(l.targetNuid))
       .map((l) => ({ ...l }));
@@ -175,10 +191,18 @@ export function forkSpeculativeBranch(
       .filter((m) => subtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && subtree.has(m.subjectNuid)))
       .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
   } else {
-    cards = Array.from(sourceWorld.cards.values()).map((c) => JSON.parse(JSON.stringify(c)) as CoreCardRecord);
-    links = sourceWorld.links.map((l) => ({ ...l }));
-    epistemicEvents = sourceWorld.epistemicEvents.map((e) => ({ ...e }));
-    memories = sourceWorld.memories.map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
+    const allCards = Array.from(sourceWorld.cards.values()).slice(0, maxForkCards);
+    const includedNuids = new Set(allCards.map((c) => c.nuid));
+    cards = allCards.map(cloneCardCopyOnWrite);
+    links = sourceWorld.links
+      .filter((l) => includedNuids.has(l.sourceNuid) && includedNuids.has(l.targetNuid))
+      .map((l) => ({ ...l }));
+    epistemicEvents = sourceWorld.epistemicEvents
+      .filter((e) => includedNuids.has(e.subjectNuid))
+      .map((e) => ({ ...e }));
+    memories = sourceWorld.memories
+      .filter((m) => includedNuids.has(m.ownerNuid))
+      .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
   }
 
   const branchStore = createInMemoryStore({
@@ -1148,6 +1172,8 @@ export interface ValkyrieForkOptions {
   maxRounds?: number;
   seed?: number;
   autoCanonicalizeOnPass?: boolean;
+  /** Persist learned blocked fields & winning policy summary to Mimir/focal card on collapse (default true). */
+  persistLessonsToMimir?: boolean;
   /**
    * Produces the Valkyrie sub-agent strategies for `round` (1-indexed), receiving the
    * fork's ephemeral `holdover` memory so the fork can pivot away from failed approaches
@@ -1220,6 +1246,19 @@ export function runValkyrieFork(
   const abandonedApproaches = new Set<string>();
   const blockedFields = new Set<string>();
   let pivotsTaken = 0;
+
+  // Hydrate prior Mimir policy lessons from central Odin canon into Round 1 holdover memory
+  const priorFocal = mainEngine.store.getWorld(worldId).cards.get(options.focalNuid);
+  const rawPriorLessons = priorFocal?.fields?.odin_mimir_lessons_json;
+  if (typeof rawPriorLessons === 'string' && rawPriorLessons.length > 0) {
+    try {
+      const parsed = JSON.parse(rawPriorLessons) as { blockedFields?: string[]; abandonedApproaches?: string[] };
+      for (const f of parsed.blockedFields ?? []) blockedFields.add(f);
+      for (const a of parsed.abandonedApproaches ?? []) abandonedApproaches.add(a);
+    } catch {
+      // Ignore malformed historical policy JSON
+    }
+  }
 
   const snapshotHoldover = (): HoldoverMemorySnapshot => ({
     worked: worked.map((l) => ({ ...l, reasons: [...l.reasons] })),
@@ -1344,11 +1383,36 @@ export function runValkyrieFork(
 
     // Collapse & Canonicalization (Freya promotes verified outcome to Odin's central core)
     let canonicalized: CherryPickResult | null = null;
+    const forkBatchId = `valkyrie-fork-${options.forkId}`;
     if (verdict === 'passed' && winningBranch && options.autoCanonicalizeOnPass !== false) {
       canonicalized = cherryPickBranchToCanon(mainEngine, winningBranch, {
         worldId,
         actor: VALKYRIE_ROSTER.freya.actorId,
-        batchId: `valkyrie-fork-${options.forkId}`,
+        batchId: forkBatchId,
+      });
+    }
+
+    // Mimir Policy Lesson Persistence: record compact verified policy lessons onto Odin's focal card
+    if (
+      options.persistLessonsToMimir !== false &&
+      verdict !== 'deferred_needs_info' &&
+      (blockedFields.size > 0 || abandonedApproaches.size > 0) &&
+      mainEngine.store.getWorld(worldId).cards.has(options.focalNuid)
+    ) {
+      const lessonPayload = {
+        lastForkId: options.forkId,
+        verdict,
+        blockedFields: Array.from(blockedFields).slice(0, 24),
+        abandonedApproaches: Array.from(abandonedApproaches).slice(0, 24),
+        winningBranch: winningBranch?.branchId ?? null,
+      };
+      mainEngine.commands.card.updateFields({
+        worldId,
+        actor: VALKYRIE_ROSTER.freya.actorId,
+        nuid: options.focalNuid,
+        fields: { odin_mimir_lessons_json: JSON.stringify(lessonPayload) },
+        batchId: forkBatchId,
+        mode: 'discovery',
       });
     }
 

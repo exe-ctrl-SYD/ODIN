@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ODIN • Dev Observatory &amp; Yggdrasil Core Workbench</title>
+  <title>ODIN • Hlidskjalf Workbench &amp; Yggdrasil Core</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -12,23 +12,25 @@
       <div class="brand">
         <div class="odin-glyph">ODN</div>
         <div>
-          <div class="brand-title">Odin Dev Observatory</div>
+          <div class="brand-title">Odin • Hlidskjalf</div>
         </div>
         <span class="pill safe">LOCAL • 127.0.0.1</span>
       </div>
 
       <nav class="nav-tabs" aria-label="Observatory Workspaces">
-        <button class="nav-tab active" data-workspace="brain">Brain Visualizer</button>
+        <button class="nav-tab active" data-workspace="brain">Brain &amp; Valkyries</button>
+        <button class="nav-tab" data-workspace="chat">Chat &amp; Files</button>
         <button class="nav-tab ygg-tab" data-workspace="yggdrasil">Yggdrasil Import</button>
-        <button class="nav-tab" data-workspace="workbench">Core Workbench</button>
-        <button class="nav-tab" data-workspace="graphwalks">GraphWalks Lab</button>
-        <button class="nav-tab" data-workspace="monitor">Monitor &amp; Errors</button>
+        <button class="nav-tab" data-workspace="workbench">Box &amp; Lid Core</button>
+        <button class="nav-tab" data-workspace="graphwalks">Benchmarks &amp; GraphWalks</button>
+        <button class="nav-tab" data-workspace="monitor">Tests &amp; Monitor</button>
       </nav>
 
       <div class="topbar-metrics">
         <span id="metric-cards" class="pill">Cards: --</span>
         <span id="metric-links" class="pill">Links: --</span>
         <span id="metric-tick" class="pill">Tick: 0</span>
+        <span id="metric-heap" class="pill safe">Heap: -- / 96 MB</span>
         <span id="metric-hash" class="pill gold">Canon: --------</span>
         <span id="metric-compression" class="pill cyan">Tokens: --</span>
         <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:5px;">
@@ -460,9 +462,79 @@
               </div>
               <button id="gw-btn-run" class="emerald">Run Neuro-Cognitive GraphWalk</button>
             </div>
+
+            <div class="panel-card">
+              <span class="panel-title">Manual Cognitive Gauntlet Runner</span>
+              <div class="muted" style="font-size:11px;">Run any of Odin's 5 cognitive organ benchmarks manually (offline symbolic or against your local loopback LM).</div>
+              <div class="row">
+                <select id="gauntlet-suite" style="flex:1;">
+                  <option value="zebralogic">ZebraLogic (CSP)</option>
+                  <option value="babilong">BABILong (Long Context)</option>
+                  <option value="tom">Theory of Mind (Heimdall)</option>
+                  <option value="planbench">PlanBench (GOAP/STRIPS)</option>
+                  <option value="cladder">CLadder (Causal Bayes)</option>
+                  <option value="all">All 5 Organs</option>
+                </select>
+                <input id="gauntlet-limit" type="number" min="1" max="20" value="2" style="width:62px;" title="Cases per suite" />
+              </div>
+              <input id="gauntlet-loopback" type="text" placeholder="Optional loopback URL (e.g. http://127.0.0.1:11434/api/generate)" style="width:100%;" />
+              <input id="gauntlet-model" type="text" placeholder="Model (e.g. qwen2.5:0.5b)" value="qwen2.5:0.5b" style="width:100%;" />
+              <div class="row" style="flex-wrap:wrap; font-size:11px;">
+                <label><input id="gauntlet-atomic" type="checkbox" checked /> Atomic</label>
+                <label><input id="gauntlet-baseline" type="checkbox" checked /> Compare Raw LM</label>
+                <label><input id="gauntlet-loop" type="checkbox" checked /> Reflex Loop</label>
+                <label><input id="gauntlet-work" type="checkbox" /> Show Work</label>
+              </div>
+              <button id="gauntlet-btn-run" class="gold">Run Manual Gauntlet Benchmark</button>
+            </div>
           </aside>
 
           <div id="gw-results-pane" class="pane-scroll"></div>
+        </div>
+      </section>
+
+      <!-- ── WORKSPACE 6: ODIN CHAT & DIRECT FILE LOADER ── -->
+      <section id="ws-chat" class="workspace">
+        <div class="ygg-layout" style="grid-template-columns: 340px 1fr;">
+          <aside class="pane-scroll" style="display:flex; flex-direction:column; gap:12px;">
+            <div class="panel-card">
+              <span class="panel-title">Direct File Loader (Box &amp; Lid)</span>
+              <div class="muted" style="font-size:11px;">Load real <code>.txt</code>, <code>.md</code>, <code>.json</code>, <code>.ts</code>, <code>.js</code>, or <code>.pdf</code> files directly into Odin. Extracts directional edges (<code>&gt;&gt;rel&gt;&gt;</code>), facts, and <code>[TBD]</code> markers deterministically.</div>
+              <input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.ts,.js,.mjs,.pdf,.csv" style="width:100%;" />
+              <button id="chat-btn-load-files" class="teal">Load Files into Odin</button>
+              <div id="chat-loaded-files-summary" class="muted" style="font-size:11px;"></div>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">Loopback LM (Optional)</span>
+              <input id="chat-loopback-url" type="text" placeholder="http://127.0.0.1:11434/api/generate (blank = offline)" style="width:100%;" />
+              <input id="chat-loopback-model" type="text" placeholder="Model name" value="qwen2.5:0.5b" style="width:100%;" />
+              <div class="muted" style="font-size:11px;">Strictly loopback-only (<code>127.0.0.1</code> / <code>localhost</code>). Blank runs 100% deterministic offline grounding.</div>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">Valkyrie Goal-Bound Fork</span>
+              <div class="muted" style="font-size:11px;">Run a multi-round Valkyrie fork (Skuld/Brynhildr → Holdover Learning → Eir/Sigrún Pivot → Freya Merge → Terminal Deletion).</div>
+              <input id="fork-goal-input" type="text" placeholder="Fork goal (optional)" style="width:100%;" />
+              <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
+              <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
+            </div>
+          </aside>
+
+          <div class="panel-card" style="display:flex; flex-direction:column; height:100%; min-height:520px; gap:10px;">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">Odin Closed-Loop Chat</div>
+                <div class="muted" style="font-size:11px;">Supports inline LoreScript directives like <code>@QUERY:lid &lt;node&gt;</code>, directional edges, and Heimdall observer lens filtering.</div>
+              </div>
+              <button id="chat-btn-clear" class="sm">Clear Chat</button>
+            </div>
+            <div id="chat-messages" class="pane-scroll" style="flex:1; display:flex; flex-direction:column; gap:10px; padding:8px; background:rgba(7,9,14,0.55); border-radius:8px; min-height:320px;"></div>
+            <div class="row" style="gap:8px; align-items:flex-end;">
+              <textarea id="chat-input" rows="2" style="flex:1;" placeholder="Ask Odin about loaded files, or type @QUERY:lid <title> ..."></textarea>
+              <button id="chat-btn-send" class="emerald">Send</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -470,10 +542,34 @@
       <section id="ws-monitor" class="workspace">
         <div class="monitor-layout">
           <div class="panel-header">
-            <span class="panel-title">System Health &amp; Telemetry</span>
+            <span class="panel-title">System Health, Pantheon &amp; Local Test Runner</span>
             <button id="mon-refresh" class="sm primary">Refresh Telemetry</button>
           </div>
           <div id="mon-health-grid" class="health-grid"></div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">One-Click Verification Gate (No Benchmarks)</div>
+                <div class="muted">Run Odin's Purity Guard and full 26-test integration suite under the 96 MB heap cap directly from Hlidskjalf.</div>
+              </div>
+              <div class="row">
+                <button id="mon-run-purity" class="teal">Run Purity Guard</button>
+                <button id="mon-run-odin-tests" class="emerald">Run Odin Test Suite</button>
+              </div>
+            </div>
+            <div id="mon-test-runner-output" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <div class="panel-title">Norse Pantheon &amp; Valkyrie Roster</div>
+                <div class="muted">Live system map loaded from <code>@workspace/core/pantheon</code> and <code>@workspace/swarm</code>.</div>
+              </div>
+            </div>
+            <div id="mon-pantheon-grid" class="health-grid"></div>
+          </div>
 
           <div class="monitor-cols">
             <div class="panel-card">
