@@ -30,4 +30,5 @@ export * from './api/index';
 export * from './import/index';
 export * from './llm/index';
 export * from './cognition/index';
+export * from './pantheon';
 export * as legacy from './legacy/index';

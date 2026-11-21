@@ -115,6 +115,17 @@ import {
   toLegacyUniversalContainer,
   weaveCognitiveNodeFate,
   WorldRuntime,
+  CommandBus,
+  Midgard,
+  Edda,
+  Gungnir,
+  Bifrost,
+  Heimdall,
+  Huginn,
+  Muninn,
+  Norn,
+  Yggdrasil,
+  PANTHEON_MANIFEST,
   CORE_SIGIL_CATEGORIES,
   LEGACY_VTT_SIGIL_CATEGORIES,
   ODIN_COGNITIVE_ACTION_CARDS,
@@ -177,6 +188,8 @@ import {
   forkSpeculativeBranch,
   runMctsSpeculativeSwarm,
   runSpeculativeSwarm,
+  runValkyrieFork,
+  VALKYRIE_ROSTER,
   serializeTrainingTrajectoriesJsonl,
   validateSwarmBoundaryInvariants,
 } from '../packages/swarm/dist/index.js';
@@ -4339,4 +4352,116 @@ test('Unified Core Phase 10: Modernized WorldRuntime, CommandBus, Norn Cognitive
   assert.ok(Array.isArray(legacy.FANTASY_TAG_LIBRARY) && legacy.FANTASY_TAG_LIBRARY.length > 0);
   assert.ok(CORE_SIGIL_CATEGORIES.includes('Technology'));
   assert.ok(LEGACY_VTT_SIGIL_CATEGORIES.includes('TTRPG Mechanics'));
+});
+
+test('Unified Core Phase 11: Norse Pantheon Aliases, Heimdall Scope Fence & Valkyrie Goal-Bound Forks', () => {
+  // 1. Pantheon aliases map identically to core subsystems
+  assert.equal(Midgard, WorldRuntime);
+  assert.equal(Edda, WorldRegistry);
+  assert.equal(Gungnir, CommandBus);
+  assert.equal(Bifrost, EventBus);
+  assert.ok(Heimdall.NodeBoundaryTable && Heimdall.projectCognitiveNodeForObserver);
+  assert.ok(Huginn.navigator && Muninn.assembleFractalHorizon && Norn.weaveFate && Yggdrasil.getDefaultLexicon);
+  assert.ok(PANTHEON_MANIFEST.length >= 13);
+  assert.equal(Object.keys(VALKYRIE_ROSTER).length, 6);
+
+  // 2. Setup central Odin core with a scoped subtree + out-of-scope node
+  const odin = createEngine();
+  odin.commands.card.create({
+    actor: 'creator:odin',
+    card: { nuid: 'SCOPE-ROOT', title: 'Auth Subsystem', sig: 'SYS', fields: { status: 'tbd', secret_key: 'do_not_touch' } },
+    mode: 'discovery',
+  });
+  odin.commands.card.create({
+    actor: 'creator:odin',
+    card: { nuid: 'OUTSIDE-NODE', title: 'Billing Subsystem', sig: 'SYS', fields: { status: 'stable' } },
+    mode: 'discovery',
+  });
+
+  // 3. Heimdall Scope Fence blocks out-of-scope writes inside a Valkyrie branch
+  const fencedSwarm = runSpeculativeSwarm(odin, {
+    focalNuid: 'SCOPE-ROOT',
+    strategies: [
+      {
+        branchId: 'out-of-scope-attempt',
+        name: 'Rogue Scout',
+        actor: VALKYRIE_ROSTER.rota.actorId,
+        scopeRootNuid: 'SCOPE-ROOT',
+        driveWeights: { integrity: 1 },
+        facts: {},
+        candidateWrites: [{ targetNuid: 'OUTSIDE-NODE', fields: { status: 'hijacked' } }],
+      },
+    ],
+  });
+  assert.equal(fencedSwarm.branches[0].score.verdict, 'failed');
+  assert.ok(fencedSwarm.branches[0].score.reasons.some((r) => r.includes('Heimdall scope breach')));
+  assert.equal(odin.store.getWorld('default').cards.get('OUTSIDE-NODE').fields.status, 'stable');
+
+  // 4. Valkyrie Goal-Bound Fork: Round 1 fails -> holdover memory records blocked field -> Round 2 pivots & passes -> Freya canonicalizes -> Fork deleted
+  const forkRes = runValkyrieFork(odin, {
+    forkId: 'auth-repair-1',
+    focalNuid: 'SCOPE-ROOT',
+    scopeRootNuid: 'SCOPE-ROOT',
+    goalSummary: 'Verify Auth Subsystem without touching secret_key',
+    maxRounds: 3,
+    planRound: ({ round, holdover }) => {
+      if (round === 1) {
+        return {
+          strategies: [
+            {
+              branchId: 'skuld-r1',
+              name: 'Skuld R1 (hits forbidden field)',
+              actor: VALKYRIE_ROSTER.skuld.actorId,
+              driveWeights: { curiosity: 1 },
+              facts: {},
+              constraints: { forbiddenFields: ['secret_key'], requirePlanSuccess: false },
+              candidateWrites: [{ targetNuid: 'SCOPE-ROOT', fields: { secret_key: 'leaked', status: 'attempted' } }],
+            },
+          ],
+        };
+      }
+      // Round 2 uses holdover memory to see that `secret_key` was blocked in round 1 and pivots via Eir!
+      assert.ok(holdover.blockedFields.includes('secret_key'));
+      assert.ok(holdover.abandonedApproaches.includes('skuld-r1'));
+      return {
+        strategies: [
+          {
+            branchId: 'eir-r2-pivot',
+            name: 'Eir R2 (clean pivot)',
+            actor: VALKYRIE_ROSTER.eir.actorId,
+            driveWeights: { integrity: 1 },
+            facts: {},
+            constraints: { forbiddenFields: ['secret_key'], requirePlanSuccess: false },
+            candidateWrites: [{ targetNuid: 'SCOPE-ROOT', fields: { status: 'verified_clean' } }],
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(forkRes.verdict, 'passed');
+  assert.equal(forkRes.roundsExecuted, 2);
+  assert.equal(forkRes.finalHoldover.pivotsTaken, 1);
+  assert.equal(forkRes.collapsed, true);
+  assert.equal(forkRes.deleted, true);
+  assert.equal(forkRes.terminalReinforcement, 'collapsed_and_deleted');
+  assert.ok(forkRes.canonicalized && forkRes.canonicalized.ok);
+  assert.equal(odin.store.getWorld('default').cards.get('SCOPE-ROOT').fields.status, 'verified_clean');
+  assert.equal(odin.store.getWorld('default').cards.get('SCOPE-ROOT').fields.secret_key, 'do_not_touch');
+  assert.ok(forkRes.trainingTrajectories.length >= 1);
+
+  // 5. Valkyrie Fork deferral when insufficient info exists (leaves canon untouched & deletes fork)
+  const hashBeforeDefer = odin.queries.canonicalHash({ worldId: 'default' });
+  const deferredFork = runValkyrieFork(odin, {
+    forkId: 'auth-defer-2',
+    focalNuid: 'SCOPE-ROOT',
+    scopeRootNuid: 'SCOPE-ROOT',
+    goalSummary: 'Await external cert',
+    planRound: () => ({ strategies: [], defer: true, deferReason: 'Missing root CA cert [TBD]' }),
+  });
+  assert.equal(deferredFork.verdict, 'deferred_needs_info');
+  assert.equal(deferredFork.collapsed, true);
+  assert.equal(deferredFork.deleted, true);
+  assert.equal(deferredFork.canonicalized, null);
+  assert.equal(odin.queries.canonicalHash({ worldId: 'default' }), hashBeforeDefer);
 });

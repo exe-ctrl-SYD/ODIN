@@ -364,8 +364,23 @@ export function deploySubAgent(
   let forbiddenViolation = false;
   let clampedViolation = false;
   const forbiddenSet = new Set((strategy.constraints?.forbiddenFields ?? []).map((f) => f.toLowerCase()));
+  const allowedScopeNuids = scopeRootNuid ? new Set(branchWorld.cards.keys()) : null;
 
   for (const write of strategy.candidateWrites) {
+    // Heimdall Scope Fence: locked sub-agents cannot mutate or spawn nodes outside their assigned subtree
+    if (allowedScopeNuids) {
+      const targetInScope = allowedScopeNuids.has(write.targetNuid);
+      const parentInScope = Boolean(write.parentPlaceNuid && allowedScopeNuids.has(write.parentPlaceNuid));
+      if (!targetInScope && !parentInScope) {
+        forbiddenViolation = true;
+        constraintFailed = true;
+        reasons.push(`Heimdall scope breach: target "${write.targetNuid}" is outside assigned scope "${scopeRootNuid}"`);
+        continue;
+      }
+      if (!targetInScope && parentInScope) {
+        allowedScopeNuids.add(write.targetNuid);
+      }
+    }
     if (write.fields) {
       for (const fk of Object.keys(write.fields)) {
         if (forbiddenSet.has(fk.toLowerCase())) {
@@ -1035,4 +1050,346 @@ export function exportMctsTrainingTrajectories(
   }
 
   return records;
+}
+
+// ── Valkyrie Roster & Goal-Bound Forks (Holdover Learning + Terminal Deletion) ──
+
+export type ValkyrieName = 'freya' | 'skuld' | 'sigrun' | 'brynhildr' | 'rota' | 'eir';
+
+export interface ValkyrieProfile {
+  name: ValkyrieName;
+  displayName: string;
+  meaning: string;
+  role: string;
+  actorId: string;
+}
+
+/**
+ * Canonical Valkyrie roster for Odin's speculative branch & goal-bound fork lifecycle.
+ * Only Odin's central core holds long-term memory; Valkyries are disposable scoped workers.
+ */
+export const VALKYRIE_ROSTER: Record<ValkyrieName, ValkyrieProfile> = {
+  freya: {
+    name: 'freya',
+    displayName: 'Freya',
+    meaning: 'Leader of the Valkyries',
+    role: 'Swarm Arbiter — scores branches, collapses forks, promotes verified diffs under one undoable batchId, and exports SFT/DPO trajectories.',
+    actorId: 'valkyrie:freya',
+  },
+  skuld: {
+    name: 'skuld',
+    displayName: 'Skuld',
+    meaning: 'What Shall Be',
+    role: 'Forward Explorer — rolls out speculative GOAP/MCTS branches toward the target goal.',
+    actorId: 'valkyrie:skuld',
+  },
+  sigrun: {
+    name: 'sigrun',
+    displayName: 'Sigrún',
+    meaning: 'Victory Rune',
+    role: 'Symbolic Verifier — validates LoreScript invariants, math DAGs, and constraint satisfaction.',
+    actorId: 'valkyrie:sigrun',
+  },
+  brynhildr: {
+    name: 'brynhildr',
+    displayName: 'Brynhildr',
+    meaning: 'Armored Guardian',
+    role: 'Boundary Auditor — enforces Heimdall sealed/isolated boundaries and flags leaks or contradictions.',
+    actorId: 'valkyrie:brynhildr',
+  },
+  rota: {
+    name: 'rota',
+    displayName: 'Róta',
+    meaning: 'Storm Scout',
+    role: 'GraphWalk & TBD Scout — explores subgraphs and maps unresolved [TBD] frontiers.',
+    actorId: 'valkyrie:rota',
+  },
+  eir: {
+    name: 'eir',
+    displayName: 'Eir',
+    meaning: 'Healer / Mender',
+    role: 'Reflex Repair Worker — pivots failed branches using fork holdover memory to produce clean repairs.',
+    actorId: 'valkyrie:eir',
+  },
+};
+
+export interface HoldoverLesson {
+  round: number;
+  branchId: string;
+  valkyrie: ValkyrieName | string;
+  outcome: 'worked' | 'failed';
+  score: number;
+  reasons: string[];
+  failedApproachKey?: string;
+}
+
+export interface HoldoverMemorySnapshot {
+  worked: HoldoverLesson[];
+  failed: HoldoverLesson[];
+  abandonedApproaches: string[];
+  blockedFields: string[];
+  pivotsTaken: number;
+}
+
+export interface ValkyrieForkRoundResult {
+  round: number;
+  swarm: SpeculativeSwarmResult;
+  passed: boolean;
+  deferred: boolean;
+  holdoverSnapshot: HoldoverMemorySnapshot;
+}
+
+export interface ValkyrieForkOptions {
+  forkId: string;
+  worldId?: string;
+  focalNuid: string;
+  scopeRootNuid?: string;
+  goalSummary: string;
+  maxRounds?: number;
+  seed?: number;
+  autoCanonicalizeOnPass?: boolean;
+  /**
+   * Produces the Valkyrie sub-agent strategies for `round` (1-indexed), receiving the
+   * fork's ephemeral `holdover` memory so the fork can pivot away from failed approaches
+   * or return `{ defer: true, reason }` if more information is needed before continuing.
+   */
+  planRound: (ctx: {
+    round: number;
+    forkEngine: LoreEngineInstance;
+    holdover: HoldoverMemorySnapshot;
+  }) => {
+    strategies: readonly SubAgentStrategy[];
+    defer?: boolean;
+    deferReason?: string;
+  };
+  /** Optional goal pass predicate evaluated against the round's winning branch. */
+  evaluatePass?: (ctx: {
+    round: number;
+    winner: SubAgentBranchResult | null;
+    forkEngine: LoreEngineInstance;
+    holdover: HoldoverMemorySnapshot;
+  }) => boolean;
+}
+
+export interface ValkyrieForkResult {
+  forkId: string;
+  worldId: string;
+  focalNuid: string;
+  scopeRootNuid?: string;
+  goalSummary: string;
+  verdict: 'passed' | 'failed' | 'deferred_needs_info';
+  deferReason?: string;
+  roundsExecuted: number;
+  rounds: ValkyrieForkRoundResult[];
+  finalHoldover: HoldoverMemorySnapshot;
+  canonicalized: CherryPickResult | null;
+  trainingTrajectories: TrainingTrajectoryRecord[];
+  /** Terminal reinforcement: fork sandbox is always collapsed and its ephemeral store wiped. */
+  collapsed: true;
+  deleted: true;
+  terminalReinforcement: 'collapsed_and_deleted';
+  mainCanonHashBefore: string;
+  mainCanonHashAfter: string;
+}
+
+/**
+ * Executes Odin's Goal-Bound Valkyrie Fork lifecycle:
+ * `core -> knowledge -> plan -> fork -> (knowledge -> plan -> Valkyrie branches -> pass/fail + holdover learning) -> Freya collapse -> canonicalize -> terminal deletion`.
+ *
+ * Only `mainEngine` holds long-term memory. Once the fork reaches pass, fail, or deferral,
+ * Freya merges any verified discoveries into `mainEngine` under one undoable `batchId` and
+ * immediately wipes & deletes the fork sandbox as terminal reinforcement.
+ */
+export function runValkyrieFork(
+  mainEngine: LoreEngineInstance,
+  options: ValkyrieForkOptions,
+): ValkyrieForkResult {
+  const worldId = options.worldId ?? 'default';
+  const maxRounds = Math.max(1, Math.min(8, options.maxRounds ?? 3));
+  const baseSeed = options.seed ?? 1337;
+  const mainCanonHashBefore = mainEngine.queries.canonicalHash({ worldId });
+
+  // Spawn isolated goal-bound fork sandbox (never mutates mainEngine until Freya collapses)
+  let forkEngine: LoreEngineInstance | null = forkSpeculativeBranch(mainEngine, {
+    worldId,
+    scopeRootNuid: options.scopeRootNuid,
+  });
+
+  const worked: HoldoverLesson[] = [];
+  const failed: HoldoverLesson[] = [];
+  const abandonedApproaches = new Set<string>();
+  const blockedFields = new Set<string>();
+  let pivotsTaken = 0;
+
+  const snapshotHoldover = (): HoldoverMemorySnapshot => ({
+    worked: worked.map((l) => ({ ...l, reasons: [...l.reasons] })),
+    failed: failed.map((l) => ({ ...l, reasons: [...l.reasons] })),
+    abandonedApproaches: Array.from(abandonedApproaches),
+    blockedFields: Array.from(blockedFields),
+    pivotsTaken,
+  });
+
+  const rounds: ValkyrieForkRoundResult[] = [];
+  const trainingTrajectories: TrainingTrajectoryRecord[] = [];
+  let verdict: ValkyrieForkResult['verdict'] = 'failed';
+  let deferReason: string | undefined;
+  let winningBranch: SubAgentBranchResult | null = null;
+
+  try {
+    for (let round = 1; round <= maxRounds; round += 1) {
+      const planOut = options.planRound({
+        round,
+        forkEngine,
+        holdover: snapshotHoldover(),
+      });
+
+      if (planOut.defer || planOut.strategies.length === 0) {
+        verdict = 'deferred_needs_info';
+        deferReason = planOut.deferReason ?? 'Insufficient information in current scope; deferring goal until TBD frontier is resolved.';
+        rounds.push({
+          round,
+          swarm: {
+            worldId,
+            focalNuid: options.focalNuid,
+            mainCanonHashBefore: forkEngine.queries.canonicalHash({ worldId }),
+            mainCanonHashAfter: forkEngine.queries.canonicalHash({ worldId }),
+            branches: [],
+            winner: null,
+            marginOverRunnerUp: 0,
+            recommendAutoCherryPick: false,
+          },
+          passed: false,
+          deferred: true,
+          holdoverSnapshot: snapshotHoldover(),
+        });
+        break;
+      }
+
+      if (round > 1) {
+        pivotsTaken += 1;
+      }
+
+      const scopedStrategies = options.scopeRootNuid
+        ? planOut.strategies.map((s) => ({ ...s, scopeRootNuid: s.scopeRootNuid ?? options.scopeRootNuid }))
+        : planOut.strategies;
+
+      const swarm = runSpeculativeSwarm(forkEngine, {
+        worldId,
+        focalNuid: options.focalNuid,
+        strategies: scopedStrategies,
+        seed: baseSeed + round * 101,
+      });
+
+      // Record ephemeral holdover lessons from this round's Valkyrie branches
+      for (const br of swarm.branches) {
+        const isWin = br.score.verdict !== 'failed';
+        const lesson: HoldoverLesson = {
+          round,
+          branchId: br.branchId,
+          valkyrie: br.actor.replace(/^valkyrie:/, ''),
+          outcome: isWin ? 'worked' : 'failed',
+          score: br.score.totalScore,
+          reasons: [...br.score.reasons],
+          failedApproachKey: isWin ? undefined : `${br.branchId}:${br.selectedGoalId ?? 'none'}`,
+        };
+        if (isWin) {
+          worked.push(lesson);
+        } else {
+          failed.push(lesson);
+          abandonedApproaches.add(br.branchId);
+          for (const reason of br.score.reasons) {
+            const match = /forbidden field "([^"]+)"/i.exec(reason);
+            if (match?.[1]) blockedFields.add(match[1]);
+          }
+        }
+      }
+
+      if (swarm.winner) {
+        trainingTrajectories.push(...exportSwarmTrainingTrajectories(swarm));
+      }
+
+      const passed = options.evaluatePass
+        ? options.evaluatePass({
+            round,
+            winner: swarm.winner,
+            forkEngine,
+            holdover: snapshotHoldover(),
+          })
+        : Boolean(swarm.winner && swarm.winner.score.verdict !== 'failed');
+
+      rounds.push({
+        round,
+        swarm,
+        passed,
+        deferred: false,
+        holdoverSnapshot: snapshotHoldover(),
+      });
+
+      if (passed && swarm.winner) {
+        verdict = 'passed';
+        winningBranch = swarm.winner;
+        break;
+      }
+
+      // If a viable partial winner exists and we have more rounds, apply it only inside the ephemeral fork so next round builds on it
+      if (swarm.winner && round < maxRounds) {
+        cherryPickBranchToCanon(forkEngine, swarm.winner, {
+          worldId,
+          actor: VALKYRIE_ROSTER.freya.actorId,
+          adaptCoreParameters: false,
+          batchId: `fork-round-${options.forkId}-${round}`,
+        });
+      }
+    }
+
+    // Collapse & Canonicalization (Freya promotes verified outcome to Odin's central core)
+    let canonicalized: CherryPickResult | null = null;
+    if (verdict === 'passed' && winningBranch && options.autoCanonicalizeOnPass !== false) {
+      canonicalized = cherryPickBranchToCanon(mainEngine, winningBranch, {
+        worldId,
+        actor: VALKYRIE_ROSTER.freya.actorId,
+        batchId: `valkyrie-fork-${options.forkId}`,
+      });
+    }
+
+    const finalHoldover = snapshotHoldover();
+
+    return {
+      forkId: options.forkId,
+      worldId,
+      focalNuid: options.focalNuid,
+      scopeRootNuid: options.scopeRootNuid,
+      goalSummary: options.goalSummary,
+      verdict,
+      ...(deferReason ? { deferReason } : {}),
+      roundsExecuted: rounds.length,
+      rounds,
+      finalHoldover,
+      canonicalized,
+      trainingTrajectories,
+      collapsed: true,
+      deleted: true,
+      terminalReinforcement: 'collapsed_and_deleted',
+      mainCanonHashBefore,
+      mainCanonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+    };
+  } finally {
+    // Deletion as Terminal Reinforcement: wipe the ephemeral fork world & sever all references
+    if (forkEngine) {
+      const forkWorld = forkEngine.store.getWorld(worldId);
+      forkWorld.cards.clear();
+      forkWorld.links.length = 0;
+      forkWorld.epistemicEvents.length = 0;
+      forkWorld.memories.length = 0;
+      forkWorld.intents.clear();
+      forkWorld.personas.clear();
+      forkWorld.runtimeTrackers.clear();
+      forkWorld.scheduledEvents.clear();
+      forkEngine = null;
+    }
+    worked.length = 0;
+    failed.length = 0;
+    abandonedApproaches.clear();
+    blockedFields.clear();
+  }
 }
