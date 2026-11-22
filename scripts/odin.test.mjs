@@ -169,6 +169,9 @@ import {
   getDefaultMimirMemory,
   isLoopbackEndpoint,
   lemmatizeVerb,
+  LocalSemanticIndex,
+  extractImplicitRelationsWithLoopback,
+  learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
   runBabiLongTask,
@@ -4577,4 +4580,47 @@ test('Unified Core Phase 12: CoW Forks, Mimir Policy Lesson Persistence, Hybrid 
   const syncRes = core.syncWithEdda(edda, odin.store.getWorld('default'), { observer: 'creator:odin', role: 'creator' });
   assert.equal(syncRes.syncedNodes, 10);
   assert.ok(edda.exportCognitiveNode('NODE-1'));
+});
+
+test('Unified Core Phase 13: LocalSemanticIndex Quantized Recall, Yggdrasil Self-Teaching Loop & Pass-2 Hybrid Extraction', async () => {
+  // 1. LocalSemanticIndex quantized Int8Array recall matches paraphrases & Yggdrasil hypernyms offline
+  const idx = new LocalSemanticIndex();
+  idx.upsert('ODIN-SYS-PAY1-FE-SYD', 'Stripe Webhook Latency', 'Customer billing payment gateway stalled during failover', ['billing', 'payments']);
+  idx.upsert('ODIN-FAU-DOG1-FE-SYD', 'Poodle Companion', 'A curly-haired poodle trotting along the garden path', ['poodle']);
+  idx.upsert('ODIN-LOC-ICE1-FE-SYD', 'Glacier Station', 'Subzero arctic weather telemetry tower', ['arctic']);
+
+  const payHits = idx.search('why did customer payments stall?', 3);
+  assert.ok(payHits.length >= 1);
+  assert.equal(payHits[0].nuid, 'ODIN-SYS-PAY1-FE-SYD');
+
+  const canineHits = idx.search('canine animal mammal', 3);
+  assert.ok(canineHits.length >= 1);
+  assert.equal(canineHits[0].nuid, 'ODIN-FAU-DOG1-FE-SYD');
+
+  // 2. Demand-driven Self-Teaching Loop: unknown word -> verify -> commit to Yggdrasil -> emit SFT record
+  const offlineGap = await learnUnknownConceptLoop('persimmon_test_fruit');
+  assert.equal(offlineGap.status, 'queued_tbd_offline');
+
+  const learned = await learnUnknownConceptLoop('persimmon_test_fruit', {
+    manualCandidate: {
+      pos: 'noun',
+      hypernym: 'dog',
+      definition: 'A sweet orange edible berry tested for lexical assimilation.',
+      meronyms: ['skin', 'pulp', 'seed'],
+    },
+  });
+  assert.equal(learned.status, 'learned_and_committed');
+  assert.ok(learned.sftRecord && learned.sftRecord.format === 'sft');
+
+  const secondCheck = await learnUnknownConceptLoop('persimmon_test_fruit');
+  assert.equal(secondCheck.status, 'already_known');
+
+  // 3. Pass-2 hybrid implicit extraction falls back cleanly offline and blocks non-loopback endpoints
+  const pass1 = preExtractDeterministicScaffold('[[A]]>>calls>>[[B]]\nstatus: [TBD]');
+  const pass2 = await extractImplicitRelationsWithLoopback('A calls B and waits for C.', pass1, {
+    endpointUrl: 'https://evil.example.com/api/generate',
+  });
+  assert.equal(pass2.mode, 'offline-deterministic');
+  assert.equal(pass2.edges.length, 1);
+  assert.ok(pass2.fallbackReason && pass2.fallbackReason.includes('non-loopback'));
 });

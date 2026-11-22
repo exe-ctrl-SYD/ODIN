@@ -21,6 +21,7 @@ import {
   generateSyntheticGraphWalkTask,
   getComponentTemplatesFor,
   getDefaultTemplateForSig,
+  getDefaultYggdrasilLexicon,
   getTemplateById,
   listTemplates,
   parseCognitiveLidQueryDirective,
@@ -28,16 +29,23 @@ import {
   validateCardFieldsAgainstTemplate,
 } from '../../packages/core/dist/index.js';
 import {
+  LocalSemanticIndex,
   analyzeLargeProseInChunks,
   analyzeProseWithTextacy,
   computeCompressionMetrics,
+  extractImplicitRelationsWithLoopback,
   generateGroundedOrLoopback,
   isLoopbackEndpoint,
+  learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
   runNeuroCognitiveGraphWalk,
   synthesizeGroundedResponse,
 } from '../../packages/linguistics/dist/index.js';
+import {
+  loadYggdrasilLexiconFromDisk,
+  saveYggdrasilLexiconToDisk,
+} from '../../packages/core-store-json/dist/index.js';
 import {
   VALKYRIE_ROSTER,
   cherryPickBranchToCanon,
@@ -64,6 +72,52 @@ const errorStore = createErrorLogStore({
   logFilePath: path.resolve(__dirname, '../../data/odin-error-log.jsonl'),
   maxEntries: 150,
 });
+
+const YGGDRASIL_DISK_PATH = path.resolve(__dirname, '../../data/odin-yggdrasil-lexicon.json');
+const REFINERY_JSONL_PATH = path.resolve(__dirname, '../../data/odin-training-refinery.jsonl');
+const semanticIndex = new LocalSemanticIndex();
+
+// Auto-hydrate persisted Yggdrasil learned concepts on startup
+try {
+  if (fs.existsSync(YGGDRASIL_DISK_PATH)) {
+    loadYggdrasilLexiconFromDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+  }
+} catch {
+  // Ignore corrupted/first-run lexicon cache
+}
+
+function reindexWorldSemantics() {
+  if (!state?.engine) return 0;
+  semanticIndex.clear();
+  const world = state.engine.store.getWorld('default');
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    const fieldText = Object.entries(card.fields ?? {})
+      .map(([k, v]) => `${k} ${String(v ?? '')}`)
+      .join(' ');
+    semanticIndex.upsert(card.nuid, card.title, `${card.content ?? ''} ${fieldText}`, card.tags ?? []);
+  }
+  return semanticIndex.size;
+}
+
+function appendRefineryRecord(record) {
+  try {
+    fs.mkdirSync(path.dirname(REFINERY_JSONL_PATH), { recursive: true });
+    fs.appendFileSync(REFINERY_JSONL_PATH, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+function countRefineryRecords() {
+  try {
+    if (!fs.existsSync(REFINERY_JSONL_PATH)) return 0;
+    const raw = fs.readFileSync(REFINERY_JSONL_PATH, 'utf8').trim();
+    return raw ? raw.split(/\r?\n/).length : 0;
+  } catch {
+    return 0;
+  }
+}
 
 const STATIC_ASSETS = new Map([
   ['/', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
@@ -1980,12 +2034,59 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         pantheon: PANTHEON_MANIFEST,
         valkyries: VALKYRIE_ROSTER,
+        refineryCount: countRefineryRecords(),
+        semanticIndexedCards: reindexWorldSemantics(),
+        yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
         heap: {
           heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
           heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
           rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
           capMb: 96,
         },
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/refinery/download') {
+      const content = fs.existsSync(REFINERY_JSONL_PATH) ? fs.readFileSync(REFINERY_JSONL_PATH, 'utf8') : '';
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="odin-training-refinery.jsonl"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(content);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const term = String(body.term ?? '').trim();
+      if (!term) {
+        sendJson(res, 400, { error: 'Concept term is required.' });
+        return;
+      }
+      const learned = await learnUnknownConceptLoop(term, {
+        contextProse: typeof body.contextProse === 'string' ? body.contextProse : undefined,
+        endpointUrl: typeof body.loopbackUrl === 'string' ? body.loopbackUrl : undefined,
+        modelName: typeof body.model === 'string' ? body.model : 'qwen2.5:1.5b',
+        manualCandidate: body.manualCandidate,
+      });
+      if (learned.status === 'learned_and_committed') {
+        try {
+          saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+        } catch {
+          // non-fatal
+        }
+        if (learned.sftRecord) {
+          appendRefineryRecord(learned.sftRecord);
+        }
+        reindexWorldSemantics();
+      }
+      recordTrace('Yggdrasil Learn', learned.status, `Concept "${term}" -> ${learned.status} (${learned.mode})`);
+      sendJson(res, 200, {
+        learned,
+        yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+        refineryCount: countRefineryRecords(),
       });
       return;
     }
@@ -2157,6 +2258,16 @@ const server = http.createServer(async (req, res) => {
         if (!text.trim()) continue;
 
         const scaffold = preExtractDeterministicScaffold(text);
+        let activeEdges = scaffold.directionalEdges;
+        let activeTbd = scaffold.tbdKeys;
+        if (body.deepLmExtract && body.loopbackUrl) {
+          const pass2 = await extractImplicitRelationsWithLoopback(text, scaffold, {
+            endpointUrl: String(body.loopbackUrl),
+            modelName: String(body.model || 'qwen2.5:1.5b'),
+          });
+          activeEdges = pass2.edges;
+          activeTbd = pass2.tbdKeys;
+        }
         const analysis = text.length > 24000 ? analyzeLargeProseInChunks(text) : analyzeProseWithTextacy(text);
         const slug = name.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'DOC';
         const nuid = `ODIN-DOC-${slug}${createdNuids.length + 1}-FE-SYD`;
@@ -2164,12 +2275,12 @@ const server = http.createServer(async (req, res) => {
         const fields = {
           source_file: name,
           char_count: text.length,
-          edge_count: scaffold.directionalEdges.length,
-          tbd_count: scaffold.tbdKeys.length,
+          edge_count: activeEdges.length,
+          tbd_count: activeTbd.length,
           ...scaffold.facts,
         };
-        if (scaffold.tbdKeys.length > 0) {
-          fields.unresolved_tbd = scaffold.tbdKeys.join(', ');
+        if (activeTbd.length > 0) {
+          fields.unresolved_tbd = activeTbd.join(', ');
         }
 
         const world = state.engine.store.getWorld('default');
@@ -2252,6 +2363,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      reindexWorldSemantics();
       recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
       sendJson(res, 200, {
         ok: true,
@@ -2307,16 +2419,40 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Find best matching focal node for Muninn context horizon
+      // Find best matching focal node via LocalSemanticIndex (quantized cosine + Yggdrasil hypernyms)
+      reindexWorldSemantics();
+      const semanticHits = semanticIndex.search(message, 5);
       const msgLower = message.toLowerCase();
       let focalNuid =
         body.focalNuid && world.cards.has(body.focalNuid)
           ? body.focalNuid
-          : Array.from(world.cards.values()).find(
+          : semanticHits[0]?.nuid ??
+            Array.from(world.cards.values()).find(
               (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
             )?.nuid ??
             state.scenario?.focalNuid ??
             Array.from(world.cards.keys())[0];
+
+      // Optional demand-driven self-teaching if user explicitly asks "learn <word>" or "what is <word>" with autoLearn
+      let learnedConcept = null;
+      const learnMatch = /^(?:learn|define|what is an?|teach yourself)\s+([A-Za-z][A-Za-z0-9_-]{2,32})/i.exec(message);
+      if (learnMatch && body.autoLearn !== false) {
+        learnedConcept = await learnUnknownConceptLoop(learnMatch[1], {
+          contextProse: message,
+          endpointUrl: loopbackUrl || undefined,
+          modelName,
+        });
+        if (learnedConcept.status === 'learned_and_committed') {
+          try {
+            saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+          } catch {
+            // non-fatal
+          }
+          if (learnedConcept.sftRecord) {
+            appendRefineryRecord(learnedConcept.sftRecord);
+          }
+        }
+      }
 
       let loreContext = '';
       if (focalNuid && world.cards.has(focalNuid)) {
@@ -2349,6 +2485,9 @@ const server = http.createServer(async (req, res) => {
         mode: synth.mode,
         fallbackReason: synth.fallbackReason,
         focalNuid: focalNuid ?? null,
+        semanticHits,
+        learnedConcept,
+        refineryCount: countRefineryRecords(),
         interceptedQueries,
         scaffold,
         loreContext,

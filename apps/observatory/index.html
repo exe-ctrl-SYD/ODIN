@@ -501,14 +501,20 @@
               <span class="panel-title">Direct File Loader (Box &amp; Lid)</span>
               <div class="muted" style="font-size:11px;">Load real <code>.txt</code>, <code>.md</code>, <code>.json</code>, <code>.ts</code>, <code>.js</code>, or <code>.pdf</code> files directly into Odin. Extracts directional edges (<code>&gt;&gt;rel&gt;&gt;</code>), facts, and <code>[TBD]</code> markers deterministically.</div>
               <input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.ts,.js,.mjs,.pdf,.csv" style="width:100%;" />
+              <label style="font-size:11px;"><input id="chat-deep-lm-extract" type="checkbox" /> Deep LM Extract (Pass-2 via Loopback)</label>
               <button id="chat-btn-load-files" class="teal">Load Files into Odin</button>
               <div id="chat-loaded-files-summary" class="muted" style="font-size:11px;"></div>
             </div>
 
             <div class="panel-card">
-              <span class="panel-title">Loopback LM (Optional)</span>
+              <span class="panel-title">Loopback LM &amp; Self-Teaching</span>
               <input id="chat-loopback-url" type="text" placeholder="http://127.0.0.1:11434/api/generate (blank = offline)" style="width:100%;" />
-              <input id="chat-loopback-model" type="text" placeholder="Model name" value="qwen2.5:0.5b" style="width:100%;" />
+              <input id="chat-loopback-model" type="text" placeholder="Model name" value="qwen2.5:1.5b" style="width:100%;" />
+              <label style="font-size:11px;"><input id="chat-auto-learn" type="checkbox" checked /> Auto-Learn Unknown Words (Yggdrasil + Mimir)</label>
+              <div class="row" style="justify-content:space-between; align-items:center; margin-top:4px;">
+                <span id="metric-refinery" class="pill cyan" style="font-size:10px;">Refinery: 0 SFT</span>
+                <a href="/api/refinery/download" class="pill gold" style="font-size:10px; text-decoration:none;">Download JSONL</a>
+              </div>
               <div class="muted" style="font-size:11px;">Strictly loopback-only (<code>127.0.0.1</code> / <code>localhost</code>). Blank runs 100% deterministic offline grounding.</div>
             </div>
 

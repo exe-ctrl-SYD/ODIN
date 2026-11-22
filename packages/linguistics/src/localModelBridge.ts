@@ -6,6 +6,7 @@ import {
   buildDirectedGraphIndex,
   executeLoreGraphQuery,
   extractGraphWalkPromptParts,
+  getDefaultYggdrasilLexicon,
   parseAllLoreScriptQueryDirectives,
   parseFinalAnswerList,
   parseGraphWalkQuery,
@@ -1246,5 +1247,274 @@ export function preExtractDeterministicScaffold(prose: string): DeterministicSca
     queryDirectives,
     actionDirectives,
     compactPrompt: lines.join('\n'),
+  };
+}
+
+// ── Pass-2 Implicit Relation Extraction & Demand-Driven Concept Learning ─────
+
+export interface ImplicitExtractionResult {
+  mode: 'offline-deterministic' | 'loopback-slm';
+  edges: ScaffoldDirectionalEdge[];
+  tbdKeys: string[];
+  fallbackReason?: string;
+}
+
+/**
+ * Opt-in Pass-2 structuring helper: asks a local loopback LM (1.5B-3B) to extract implicit
+ * directional relationships (`[[A]]>>rel>>[[B]]`) and `[TBD]` gaps from messy prose that
+ * deterministic regex/POS missed. Falls back cleanly to Pass-1 scaffold offline.
+ */
+export async function extractImplicitRelationsWithLoopback(
+  prose: string,
+  scaffold: DeterministicScaffoldResult,
+  options: { endpointUrl?: string; modelName?: string; timeoutMs?: number } = {},
+): Promise<ImplicitExtractionResult> {
+  const endpointUrl = options.endpointUrl?.trim();
+  if (!endpointUrl || !isLoopbackEndpoint(endpointUrl)) {
+    return {
+      mode: 'offline-deterministic',
+      edges: [...scaffold.directionalEdges],
+      tbdKeys: [...scaffold.tbdKeys],
+      fallbackReason: endpointUrl ? 'Blocked non-loopback endpoint' : 'No loopback endpoint configured',
+    };
+  }
+
+  const prompt = [
+    'Extract implicit entity relationships as LoreScript directional edges.',
+    'Use ONLY lines of the form: [[EntityA]]>>relation>>[[EntityB]] or key: [TBD].',
+    'Already extracted:',
+    scaffold.compactPrompt || '(none)',
+    '',
+    'Prose:',
+    prose.slice(0, 3000),
+  ].join('\n');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
+  try {
+    const resp = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: options.modelName || 'qwen2.5:1.5b',
+        prompt,
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return {
+        mode: 'offline-deterministic',
+        edges: [...scaffold.directionalEdges],
+        tbdKeys: [...scaffold.tbdKeys],
+        fallbackReason: `HTTP ${resp.status}`,
+      };
+    }
+    const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+    const text = String(data.response ?? data.choices?.[0]?.message?.content ?? '');
+    const lmScaffold = preExtractDeterministicScaffold(text);
+
+    // Merge Pass-1 and Pass-2 edges without duplicates
+    const seen = new Set(scaffold.directionalEdges.map((e) => `${e.source}|${e.relation}|${e.target}|${e.direction}`.toLowerCase()));
+    const mergedEdges = [...scaffold.directionalEdges];
+    for (const e of lmScaffold.directionalEdges) {
+      const k = `${e.source}|${e.relation}|${e.target}|${e.direction}`.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        mergedEdges.push(e);
+      }
+    }
+    const mergedTbd = Array.from(new Set([...scaffold.tbdKeys, ...lmScaffold.tbdKeys]));
+    return { mode: 'loopback-slm', edges: mergedEdges, tbdKeys: mergedTbd };
+  } catch (err) {
+    return {
+      mode: 'offline-deterministic',
+      edges: [...scaffold.directionalEdges],
+      tbdKeys: [...scaffold.tbdKeys],
+      fallbackReason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface LearnedConceptResult {
+  term: string;
+  status: 'already_known' | 'learned_and_committed' | 'rejected_by_verifier' | 'queued_tbd_offline';
+  mode: 'yggdrasil-cache' | 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
+  synsetId?: string;
+  hypernym?: string;
+  definition?: string;
+  meronyms?: string[];
+  violations?: string[];
+  sftRecord?: {
+    id: string;
+    format: 'sft';
+    source: 'yggdrasil_learning';
+    system: string;
+    prompt: string;
+    chosen: string;
+    metadata: Record<string, unknown>;
+  };
+}
+
+/**
+ * Demand-Driven Self-Teaching Loop ("give Odin the word `apple` -> ask local LM -> verify -> commit to Yggdrasil -> emit SFT record").
+ * Never hallucinates definitions offline: if no loopback LM or manual candidate is provided, returns `queued_tbd_offline`.
+ */
+export async function learnUnknownConceptLoop(
+  rawTerm: string,
+  options: {
+    contextProse?: string;
+    endpointUrl?: string;
+    modelName?: string;
+    manualCandidate?: {
+      pos?: 'noun' | 'verb' | 'adj' | 'adv';
+      hypernym: string;
+      definition: string;
+      meronyms?: string[];
+      synonyms?: string[];
+    };
+    timeoutMs?: number;
+  } = {},
+): Promise<LearnedConceptResult> {
+  const term = rawTerm.trim().toLowerCase();
+  const lexicon = getDefaultYggdrasilLexicon();
+  const gap = lexicon.detectLexicalKnowledgeGap(term);
+  if (!gap.isGap) {
+    const existing = lexicon.lookupSynsetsForWord(term);
+    return {
+      term,
+      status: 'already_known',
+      mode: 'yggdrasil-cache',
+      synsetId: existing[0]?.id,
+    };
+  }
+
+  let candidate = options.manualCandidate ?? null;
+  let mode: LearnedConceptResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
+
+  if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
+    const prompt = [
+      `Define the English concept "${term}" strictly as compact JSON with keys:`,
+      '{"pos":"noun","hypernym":"<one-word known parent category e.g. fruit, animal, tool, place, concept>","definition":"<one concise sentence>","meronyms":["part1","part2"],"synonyms":["syn1"]}',
+      options.contextProse ? `Context: ${options.contextProse.slice(0, 400)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
+    try {
+      const resp = await fetch(options.endpointUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: options.modelName || 'qwen2.5:1.5b',
+          prompt,
+          stream: false,
+        }),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+        const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '');
+        const jsonMatch = /\{[\s\S]*\}/.exec(raw);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as {
+            pos?: 'noun' | 'verb' | 'adj' | 'adv';
+            hypernym?: string;
+            definition?: string;
+            meronyms?: string[];
+            synonyms?: string[];
+          };
+          if (parsed.hypernym && parsed.definition) {
+            candidate = {
+              pos: parsed.pos ?? 'noun',
+              hypernym: String(parsed.hypernym).trim().toLowerCase(),
+              definition: String(parsed.definition).trim(),
+              meronyms: Array.isArray(parsed.meronyms) ? parsed.meronyms.map((m) => String(m).trim().toLowerCase()).filter(Boolean) : [],
+              synonyms: Array.isArray(parsed.synonyms) ? parsed.synonyms.map((s) => String(s).trim().toLowerCase()).filter(Boolean) : [],
+            };
+            mode = 'loopback-slm';
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly to queued_tbd_offline
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (!candidate) {
+    return {
+      term,
+      status: 'queued_tbd_offline',
+      mode: 'offline-tbd',
+    };
+  }
+
+  const posMap: Record<string, 'NOUN' | 'VERB' | 'ADJ' | 'ADV'> = {
+    noun: 'NOUN',
+    verb: 'VERB',
+    adj: 'ADJ',
+    adv: 'ADV',
+  };
+  const pos = posMap[(candidate.pos ?? 'noun').toLowerCase()] ?? 'NOUN';
+  const hypernymLookup = lexicon.lookupSynsetsForWord(candidate.hypernym);
+  const parentSynsetId = hypernymLookup[0]?.id ?? 'entity.n.01';
+
+  const proposal = {
+    lemma: term,
+    pos,
+    gloss: candidate.definition,
+    hypernymId: parentSynsetId,
+    meronymParts: candidate.meronyms ?? [],
+    synonyms: candidate.synonyms ?? [],
+    actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
+    rationale: `Demand-driven concept learning (${mode})`,
+  };
+
+  const commitRes = lexicon.commitLexicalProposal(proposal);
+  if (!commitRes.evaluation.ok || !commitRes.committedSynset) {
+    return {
+      term,
+      status: 'rejected_by_verifier',
+      mode,
+      hypernym: candidate.hypernym,
+      definition: candidate.definition,
+      violations: commitRes.evaluation.reasons,
+    };
+  }
+
+  const synsetId = commitRes.committedSynset.id;
+
+  const sftRecord = {
+    id: `sft-lex-${term}`,
+    format: 'sft' as const,
+    source: 'yggdrasil_learning' as const,
+    system: 'Odin Yggdrasil Lexical Transducer: emit verified hypernym, definition, and meronyms for unknown concepts.',
+    prompt: `Define unknown concept "${term}" for Yggdrasil lexical graph.`,
+    chosen: JSON.stringify({
+      word: term,
+      pos,
+      hypernym: candidate.hypernym,
+      parentSynsetId,
+      definition: candidate.definition,
+      meronyms: candidate.meronyms ?? [],
+    }),
+    metadata: { term, synsetId, parentSynsetId, mode },
+  };
+
+  return {
+    term,
+    status: 'learned_and_committed',
+    mode,
+    synsetId,
+    hypernym: candidate.hypernym,
+    definition: candidate.definition,
+    meronyms: candidate.meronyms ?? [],
+    sftRecord,
   };
 }

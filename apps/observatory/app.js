@@ -2392,6 +2392,10 @@ async function refreshPantheonAndHeap() {
       heapEl.textContent = `Heap: ${data.heap.heapUsedMb} / ${data.heap.capMb} MB`;
       heapEl.className = `pill ${data.heap.heapUsedMb > 80 ? 'crimson' : data.heap.heapUsedMb > 60 ? 'gold' : 'safe'}`;
     }
+    const refEl = document.getElementById('metric-refinery');
+    if (refEl && typeof data.refineryCount === 'number') {
+      refEl.textContent = `Refinery: ${data.refineryCount} SFT`;
+    }
     const grid = document.getElementById('mon-pantheon-grid');
     if (grid && Array.isArray(data.pantheon)) {
       grid.innerHTML = data.pantheon
@@ -2460,7 +2464,10 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
       }
     }
     const { observer, role } = getObserverParams();
-    const res = await api('/api/files/load', 'POST', { files: payloadFiles, observer, role });
+    const deepLmExtract = Boolean(document.getElementById('chat-deep-lm-extract')?.checked);
+    const loopbackUrl = document.getElementById('chat-loopback-url')?.value?.trim() || '';
+    const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:1.5b';
+    const res = await api('/api/files/load', 'POST', { files: payloadFiles, observer, role, deepLmExtract, loopbackUrl, model });
     if (res.state) applyState(res.state);
     refreshPantheonAndHeap();
     const summaryEl = document.getElementById('chat-loaded-files-summary');
@@ -2484,10 +2491,18 @@ async function sendOdinChatMessage() {
   appendChatBubble('You', message);
   const { observer, role } = getObserverParams();
   const loopbackUrl = document.getElementById('chat-loopback-url')?.value?.trim() || '';
-  const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:0.5b';
-  const res = await api('/api/chat', 'POST', { message, observer, role, loopbackUrl, model });
+  const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:1.5b';
+  const autoLearn = Boolean(document.getElementById('chat-auto-learn')?.checked);
+  const res = await api('/api/chat', 'POST', { message, observer, role, loopbackUrl, model, autoLearn });
   const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>`;
   let replyText = res.reply || '(empty reply)';
+  if (res.semanticHits?.length) {
+    const topHits = res.semanticHits.slice(0, 3).map((h) => `${h.title} (${h.scoreMilli}/1000)`).join(', ');
+    replyText += `\n\n[Semantic Recall] ${topHits}`;
+  }
+  if (res.learnedConcept) {
+    replyText += `\n[Yggdrasil Self-Teaching] "${res.learnedConcept.term}" -> ${res.learnedConcept.status}${res.learnedConcept.hypernym ? ` (hypernym: ${res.learnedConcept.hypernym})` : ''}`;
+  }
   if (res.interceptedQueries?.length) {
     replyText += `\n\n[Intercepted Huginn Queries]\n${JSON.stringify(res.interceptedQueries, null, 2)}`;
   }
