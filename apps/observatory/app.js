@@ -2396,6 +2396,16 @@ async function refreshPantheonAndHeap() {
     if (refEl && typeof data.refineryCount === 'number') {
       refEl.textContent = `Refinery: ${data.refineryCount} SFT`;
     }
+    try {
+      const vst = await api('/api/vault/status');
+      const vEl = document.getElementById('metric-vault');
+      if (vEl && vst) {
+        vEl.textContent = vst.exists ? `Vault: ${vst.cards} Saved` : 'Vault: Session';
+        vEl.className = `pill ${vst.exists ? 'safe' : 'cyan'}`;
+      }
+    } catch {
+      // non-fatal
+    }
     const grid = document.getElementById('mon-pantheon-grid');
     if (grid && Array.isArray(data.pantheon)) {
       grid.innerHTML = data.pantheon
@@ -2503,6 +2513,9 @@ async function sendOdinChatMessage() {
   if (res.learnedConcept) {
     replyText += `\n[Yggdrasil Self-Teaching] "${res.learnedConcept.term}" -> ${res.learnedConcept.status}${res.learnedConcept.hypernym ? ` (hypernym: ${res.learnedConcept.hypernym})` : ''}`;
   }
+  if (res.loreScriptResult) {
+    replyText += `\n[LoreScript v${res.loreScriptResult.version}] ${JSON.stringify(res.loreScriptResult)}`;
+  }
   if (res.interceptedQueries?.length) {
     replyText += `\n\n[Intercepted Huginn Queries]\n${JSON.stringify(res.interceptedQueries, null, 2)}`;
   }
@@ -2602,6 +2615,118 @@ document.getElementById('mon-run-purity')?.addEventListener('click', (e) =>
 );
 document.getElementById('mon-run-odin-tests')?.addEventListener('click', (e) =>
   runMonitorVerificationTarget(e.currentTarget, 'odin', 'Running Odin Suite...'),
+);
+
+// LoreScript v5.0 Thinking Tree & Skill Lab listeners
+document.getElementById('ls-preset-tree')?.addEventListener('click', () => {
+  const el = document.getElementById('ls-lab-input');
+  if (!el) return;
+  el.value = [
+    '---',
+    'lorescript: "5.0"',
+    'world: ODIN',
+    '---',
+    '$Confidence = [850]',
+    '@ACT:scan_inputs "Scan Inputs" {',
+    '  domain: cognitive',
+    '  cost: 1',
+    '  pre: inputs_ready',
+    '  eff: set scan_done = true',
+    '}',
+    '@ACT:emit_summary "Emit Summary" {',
+    '  domain: cognitive',
+    '  cost: 1',
+    '  pre: scan_done',
+    '  eff: set goal_complete = true',
+    '}',
+    '@TASK:analyze_topic "Analyze Topic" {',
+    '  domain: cognitive',
+    '}',
+    '@METHOD:m_analyze {',
+    '  task: analyze_topic',
+    '  priority: 10',
+    '  subtasks: [scan_inputs, emit_summary]',
+    '}',
+  ].join('\n');
+});
+
+document.getElementById('ls-preset-concept')?.addEventListener('click', () => {
+  const el = document.getElementById('ls-lab-input');
+  if (!el) return;
+  el.value = [
+    '---',
+    'lorescript: "5.0"',
+    '---',
+    '@CONCEPT:pomegranate {',
+    '  pos: noun',
+    '  hypernym: dog',
+    '  gloss: "A ruby-seeded fruit added directly to Yggdrasil via LoreScript v5.0."',
+    '  meronyms: [rind, aril, membrane]',
+    '}',
+    '[[pomegranate]] >>compositional:has_part>> [[aril]]',
+    '@QUERY:recall(query: "payments gateway stall", topK: 3)',
+  ].join('\n');
+});
+
+document.getElementById('ls-preset-fork')?.addEventListener('click', () => {
+  const el = document.getElementById('ls-lab-input');
+  if (!el) return;
+  el.value = [
+    '---',
+    'lorescript: "5.0"',
+    '---',
+    '@FORK:ops_audit "Verify Ops Coordinator safely" {',
+    '  focal: "ODIN-CHA-INCOPS-FE-SYD"',
+    '  scope: "ODIN-CHA-INCOPS-FE-SYD"',
+    '  goal: "Stabilize routing without touching cha_secret_vault_key"',
+    '  max_rounds: 3',
+    '  forbidden: [cha_secret_vault_key]',
+    '  valkyries: [skuld, eir, sigrun]',
+    '  auto_merge: true',
+    '}',
+  ].join('\n');
+});
+
+document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Compiling...', async () => {
+    const source = document.getElementById('ls-lab-input')?.value?.trim() || '';
+    if (!source) {
+      showToast('Enter or choose a LoreScript v5.0 snippet first', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const saveAsSkill = Boolean(document.getElementById('ls-save-skill')?.checked);
+    const skillTitle = document.getElementById('ls-skill-title')?.value?.trim() || undefined;
+    const res = await api('/api/lorescript/run', 'POST', { source, saveAsSkill, skillTitle, observer, role });
+    if (res.state) applyState(res.state);
+    refreshPantheonAndHeap();
+    const out = document.getElementById('ls-lab-output');
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = JSON.stringify(
+        {
+          ok: res.ok,
+          version: res.version,
+          conceptsCommitted: res.conceptsCommitted?.map((c) => c.conceptId),
+          edgesAdded: res.edgesAdded,
+          htnPlan: res.htnPlan?.ok ? res.htnPlan.plan?.steps : res.htnPlan?.reason,
+          recallResults: res.recallResults,
+          forkResults: res.forkResults,
+          savedSkillNuid: res.savedSkillNuid,
+          actionsCompiled: res.actionsCompiled,
+          ruleset: res.ruleset,
+          diagnosticsCount: res.diagnostics?.length ?? 0,
+        },
+        null,
+        2,
+      );
+    }
+    showToast(
+      `LoreScript v${res.version} executed`,
+      res.ok ? 'ok' : 'error',
+      `concepts=${res.conceptsCommitted?.length ?? 0}, edges=${res.edgesAdded ?? 0}, refinery=${res.refineryCount ?? 0}`,
+    );
+  }),
 );
 
 // Boot

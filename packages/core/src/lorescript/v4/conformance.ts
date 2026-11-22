@@ -55,7 +55,21 @@ export type LoreAstNode =
   | { kind: 'tbd'; target?: string; question?: string; line: number }
   | {
       kind: 'cognition_block';
-      blockKind: 'TASK' | 'METHOD' | 'STORYLET' | 'FUZZY' | 'BAYES' | 'CONSTRAINT' | 'RSP';
+      blockKind:
+        | 'TASK'
+        | 'METHOD'
+        | 'STORYLET'
+        | 'FUZZY'
+        | 'BAYES'
+        | 'CONSTRAINT'
+        | 'RSP'
+        | 'CONCEPT'
+        | 'FORK'
+        | 'ACT'
+        | 'SCOPE'
+        | 'TRAIT'
+        | 'TAGSET'
+        | 'TRACE';
       name: string;
       line: number;
     };
@@ -504,8 +518,8 @@ export function analyzeLoreScriptDocument(
       }
     }
 
-    // Block directives: @FSM, @ACT, @ROUND, @TRAIT, @SCOPE, @TRACE, @TAGSET, @STYLE, @TASK, @METHOD, @STORYLET, @FUZZY, @BAYES, @CONSTRAINT, @RSP
-    const blockStartMatch = /^@(FSM|ACT|ROUND|TRAIT|SCOPE|TRACE|TAGSET|STYLE|TASK|METHOD|STORYLET|FUZZY|BAYES|CONSTRAINT|RSP)(?::([^\s[{]+))?(.*)$/.exec(trimmed);
+    // Block directives: @FSM, @ACT, @ROUND, @TRAIT, @SCOPE, @TRACE, @TAGSET, @STYLE, @TASK, @METHOD, @STORYLET, @FUZZY, @BAYES, @CONSTRAINT, @RSP, @CONCEPT, @FORK
+    const blockStartMatch = /^@(FSM|ACT|ROUND|TRAIT|SCOPE|TRACE|TAGSET|STYLE|TASK|METHOD|STORYLET|FUZZY|BAYES|CONSTRAINT|RSP|CONCEPT|FORK)(?::([^\s[{]+))?(.*)$/.exec(trimmed);
     if (blockStartMatch && rawLine.includes('{')) {
       const kind = blockStartMatch[1];
       const blockName = blockStartMatch[2] ?? kind.toLowerCase();
@@ -647,7 +661,14 @@ export function analyzeLoreScriptDocument(
         kind === 'FUZZY' ||
         kind === 'BAYES' ||
         kind === 'CONSTRAINT' ||
-        kind === 'RSP'
+        kind === 'RSP' ||
+        kind === 'CONCEPT' ||
+        kind === 'FORK' ||
+        kind === 'ACT' ||
+        kind === 'SCOPE' ||
+        kind === 'TRAIT' ||
+        kind === 'TAGSET' ||
+        kind === 'TRACE'
       ) {
         if (blockHadError) {
           quarantinedBlocks.push({ kind, name: blockName, line: lineNum });

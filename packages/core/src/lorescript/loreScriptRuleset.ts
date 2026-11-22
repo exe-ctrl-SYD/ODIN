@@ -31,7 +31,7 @@ export type RulesetError =
       message: string;
     };
 
-export type LoreScriptVersionMode = '3.0' | '4.0' | '4.1';
+export type LoreScriptVersionMode = '3.0' | '4.0' | '4.1' | '5.0';
 
 export interface RulesetDiagnostic {
   code: 'LS1402' | 'LS1602' | 'LS4110' | 'LS5102' | 'LS5104';
@@ -77,8 +77,8 @@ class FormulaEvalError extends Error {
 }
 
 /**
- * Addendum A4.1: Detects frontmatter `lorescript: "4.1"` or `"4.0"` / `"4"` at byte 0.
- * No pragma (or no frontmatter) means v3 ('3.0').
+ * Detects frontmatter `lorescript: "5.0"`, `"4.1"`, or `"4.0"` / `"4"` at byte 0.
+ * No pragma (or no frontmatter) defaults to `'3.0'`.
  */
 export function detectLoreScriptVersion(text: string): LoreScriptVersionMode {
   const normalized = text.replace(/^\uFEFF/, '');
@@ -87,6 +87,7 @@ export function detectLoreScriptVersion(text: string): LoreScriptVersionMode {
   const versionLine = /^\s*lorescript\s*:\s*["']?([^"'\s#]+)["']?/m.exec(fmMatch[1]);
   if (!versionLine) return '3.0';
   const raw = versionLine[1].trim();
+  if (raw === '5' || raw === '5.0') return '5.0';
   if (raw === '4.1') return '4.1';
   if (raw === '4' || raw === '4.0') return '4.0';
   return '3.0';
@@ -379,7 +380,7 @@ export function evaluateRuleset(
   options: EvaluateRulesetOptions = {},
 ): RulesetEvaluation {
   const versionMode: LoreScriptVersionMode = options.versionMode ?? '3.0';
-  const integerMode = versionMode === '4.0' || versionMode === '4.1';
+  const integerMode = versionMode === '4.0' || versionMode === '4.1' || versionMode === '5.0';
 
   const decls = tokens.filter((t): t is VariableDeclToken => t.kind === 'variable_decl');
   const formulas = tokens.filter((t): t is FormulaToken => t.kind === 'formula');

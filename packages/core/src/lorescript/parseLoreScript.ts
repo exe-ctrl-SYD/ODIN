@@ -37,7 +37,7 @@ export type LoreToken =
   | { kind: 'stat';              label: string; raw: string }
   | { kind: 'variable';          label: string; raw: string }
   | { kind: 'task';              label: string; raw: string }
-  | { kind: 'relationship';      source: string; relType: string; target: string; direction: 'forward' | 'reverse' | 'bidirectional'; raw: string }
+  | { kind: 'relationship';      source: string; relType: string; target: string; direction: 'forward' | 'reverse' | 'bidirectional'; axis?: string; raw: string }
   | { kind: 'variable_decl';     name: string; value: string; raw: string }
   | { kind: 'formula';           name: string; expr: string; deps: string[]; raw: string }
   | { kind: 'tracker';           label: string; current: number; ceilingExpr: string; dieFace: number | null; raw: string }
@@ -94,7 +94,7 @@ const TOKEN_RE = new RegExp(
   '|(' + '!\\[\\[[^\\]\\[\\n]+\\]\\](?:\\s*contains:\\s*!\\[\\[[^\\]\\[\\n]+\\]\\])+' + ')' +
   '|(' + '!\\[\\[[^\\]\\[\\n]+\\]\\]' + ')' +
   '|(' + '\\|\\|([^|\\n]+)\\|\\|' + ')' +
-  '|(' + '\\[\\[[^\\]\\[\\n]+\\]\\]\\s*(?:<<|>>)\\s*(?:[\\w][\\w -]{0,62}[\\w]|[\\w])\\s*(?:<<|>>)\\s*\\[\\[[^\\]\\[\\n]+\\]\\]' + ')' +
+  '|(' + '\\[\\[[^\\]\\[\\n]+\\]\\]\\s*(?:<<|>>)\\s*(?:[A-Za-z]+:)?(?:[\\w][\\w -]{0,62}[\\w]|[\\w])\\s*(?:<<|>>)\\s*\\[\\[[^\\]\\[\\n]+\\]\\]' + ')' +
   '|(' + '\\[\\[[^\\]\\[\\n]+\\]\\]' + ')' +
   '|(' + '\\{\\[\\[([^\\]\\[\\n]+)\\]\\]\\.([A-Za-z_][A-Za-z0-9_]*)\\}' + ')' +
   '|(' + '\\[[^\\[\\]:\\n/]+:\\s*-?\\d+\\s*\\/\\s*(?:\\d+|\\$[A-Za-z_][A-Za-z0-9_]*)(?:\\(d\\d+\\))?\\]' + ')' +
@@ -118,8 +118,8 @@ const DEFINE_AREA_RE = /^DEFINE\s+AREA\s+([A-Za-z0-9_ -]+)$/i;
 
 // ── Detail extractors ────────────────────────────────────────────────────────
 
-// Relationship triple
-const REL_DETAIL_RE = /^\[\[([^\]\[\n]+)\]\]\s*(<<|>>)\s*([\w][\w -]{0,62}[\w]|[\w])\s*(<<|>>)\s*\[\[([^\]\[\n]+)\]\]$/;
+// Relationship triple (optional axis: prefix in v5.0 e.g. >>causal:triggers>>)
+const REL_DETAIL_RE = /^\[\[([^\]\[\n]+)\]\]\s*(<<|>>)\s*(?:([A-Za-z]+):)?([\w][\w -]{0,62}[\w]|[\w])\s*(<<|>>)\s*\[\[([^\]\[\n]+)\]\]$/;
 
 // Formula: $Name = { expr }
 const FORMULA_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{([^{}\n]+)\}$/;
@@ -297,7 +297,7 @@ function parseLoreScriptInner(text: string): LoreToken[] {
       if (!parts) {
         tokens.push({ kind: 'plain', text: raw });
       } else {
-        const [, src, openArrow, relType, closeArrow, tgt] = parts;
+        const [, src, openArrow, axisOpt, relType, closeArrow, tgt] = parts;
         if (openArrow === '>>' && closeArrow === '<<') {
           tokens.push({ kind: 'plain', text: raw });
         } else {
@@ -305,7 +305,16 @@ function parseLoreScriptInner(text: string): LoreToken[] {
             openArrow === '>>' ? 'forward'
             : closeArrow === '<<' ? 'reverse'
             : 'bidirectional';
-          tokens.push({ kind: 'relationship', source: src.trim(), relType: relType.trim(), target: tgt.trim(), direction, raw });
+          const cleanAxis = axisOpt ? axisOpt.trim().toLowerCase() : undefined;
+          tokens.push({
+            kind: 'relationship',
+            source: src.trim(),
+            relType: relType.trim(),
+            target: tgt.trim(),
+            direction,
+            ...(cleanAxis ? { axis: cleanAxis } : {}),
+            raw,
+          });
         }
       }
 

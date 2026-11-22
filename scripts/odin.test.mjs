@@ -63,6 +63,9 @@ import {
   classifyEntitySig,
   collapseSuperpositions,
   combineChannels,
+  compileLoreScriptProgram,
+  formatConceptId,
+  isConceptId,
   compileAfferentSensoryFrame,
   compileBayesianNetwork,
   compileCardLoreScriptToNode,
@@ -193,14 +196,17 @@ import {
   runMctsSpeculativeSwarm,
   runSpeculativeSwarm,
   runValkyrieFork,
+  runValkyrieForkFromLoreScript,
   VALKYRIE_ROSTER,
   serializeTrainingTrajectoriesJsonl,
   validateSwarmBoundaryInvariants,
 } from '../packages/swarm/dist/index.js';
 import {
   loadMimirMemoryFromDisk,
+  loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
   saveMimirMemoryToDisk,
+  saveWorldVaultToDisk,
   saveYggdrasilLexiconToDisk,
 } from '../packages/core-store-json/dist/index.js';
 
@@ -4623,4 +4629,115 @@ test('Unified Core Phase 13: LocalSemanticIndex Quantized Recall, Yggdrasil Self
   assert.equal(pass2.mode, 'offline-deterministic');
   assert.equal(pass2.edges.length, 1);
   assert.ok(pass2.fallbackReason && pass2.fallbackReason.includes('non-loopback'));
+});
+
+test('Unified Core Phase 14: LoreScript v5.0 Unified Compiler, Organ Round-Trips (@CONCEPT/@TASK/@FORK/@QUERY:recall) & Persistent Vault', () => {
+  // 1. Canonical fuzzy Concept IDs without alchemical mark fragmentation
+  assert.equal(formatConceptId('Apple', 1), 'CONCEPT:apple.01');
+  assert.equal(isConceptId('CONCEPT:apple.01'), true);
+  assert.equal(isConceptId('ODIN-ITM-APPLE-FE-SYD'), false);
+
+  // 2. Single-pass compileLoreScriptProgram unifies ruleset, edges+axis, @CONCEPT, @SCOPE, @TASK/@METHOD, @ACT, @FORK, and @QUERY:recall
+  const loreV5Source = [
+    '---',
+    'lorescript: "5.0"',
+    'world: ODIN',
+    'creator: SYD',
+    '---',
+    '$BaseLatency = [10]',
+    '$Budget = { $BaseLatency * 3 }',
+    '$Gap = [TBD]',
+    '[[Gateway]] >>causal:routes_to>> [[AuthService]]',
+    '@SCOPE:GatewayScope { state: open, clearance: public, summary_digest: "API Gateway" }',
+    '@CONCEPT:nectarine_v5 {',
+    '  pos: noun',
+    '  hypernym: dog',
+    '  gloss: "A smooth-skinned peach variety tested in v5.0."',
+    '  meronyms: [skin, pit]',
+    '}',
+    '@ACT:collect_traces "Collect Traces" {',
+    '  domain: ops',
+    '  cost: 1',
+    '  eff: set traces_ready = true',
+    '}',
+    '@ACT:verify_latency "Verify Latency" {',
+    '  domain: ops',
+    '  cost: 1',
+    '  pre: traces_ready == true',
+    '  eff: set latency_ok = true',
+    '}',
+    '@TASK:diagnose_gw "Diagnose Gateway" { domain: ops }',
+    '@METHOD:m_diagnose {',
+    '  task: diagnose_gw',
+    '  priority: 10',
+    '  subtasks: [collect_traces, verify_latency]',
+    '}',
+    '@FORK:repair_gw "Safely verify gateway" {',
+    '  focal: "GW-ROOT"',
+    '  scope: "GW-ROOT"',
+    '  goal: "Verify gateway without leaking secret_key"',
+    '  max_rounds: 2',
+    '  forbidden: [secret_key]',
+    '  valkyries: [skuld, eir]',
+    '  auto_merge: true',
+    '}',
+    '@QUERY:recall(query: "payments stall", topK: 3)',
+  ].join('\n');
+
+  const program = compileLoreScriptProgram(loreV5Source);
+  assert.equal(program.version, '5.0');
+  assert.equal(program.ok, true);
+  assert.equal(program.ruleset.bindings.Budget, 30);
+  assert.equal(program.ruleset.bindings.Gap, TBD_SENTINEL);
+  assert.equal(program.edges.length, 1);
+  assert.equal(program.edges[0].axis, 'causal');
+  assert.equal(program.edges[0].relation, 'routes_to');
+  assert.equal(program.concepts.length, 1);
+  assert.equal(program.concepts[0].conceptId, 'CONCEPT:nectarine_v5.01');
+  assert.equal(program.forks.length, 1);
+  assert.equal(program.forks[0].forkId, 'repair_gw');
+  assert.ok(program.queries.some((q) => q.kind === 'recall' && q.queryText === 'payments stall' && q.topK === 3));
+  assert.equal(program.legacyVttTokensDetected, 0);
+
+  // 3. UnifiedCognitiveCore executes full v5.0 program: commits @CONCEPT to Yggdrasil + solves Thinking Tree + round-trips Yggdrasil.toLoreScript
+  const core = createUnifiedCognitiveCore();
+  const execRes = core.executeLoreScriptProgram(loreV5Source);
+  assert.equal(execRes.conceptsCommitted.length, 1);
+  assert.equal(execRes.edgesAdded, 1);
+  assert.ok(execRes.htnPlan && execRes.htnPlan.ok);
+  assert.deepEqual(
+    execRes.htnPlan.plan.steps.map((s) => s.actionId),
+    ['collect_traces', 'verify_latency'],
+  );
+  const conceptLore = core.lexicon.toLoreScript('nectarine_v5');
+  assert.ok(conceptLore && conceptLore.includes('@CONCEPT:nectarine_v5') && conceptLore.includes('>>taxonomic:is_a>>'));
+
+  // 4. Swarm executes declarative @FORK directly from LoreScript, collapses & deletes fork
+  const odin = createEngine();
+  odin.commands.card.create({
+    actor: 'creator:odin',
+    card: { nuid: 'GW-ROOT', title: 'Gateway Root', sig: 'SYS', fields: { secret_key: 'keep_safe' } },
+    mode: 'discovery',
+  });
+  const forkRes = runValkyrieForkFromLoreScript(odin, loreV5Source);
+  assert.ok(forkRes);
+  assert.equal(forkRes.verdict, 'passed');
+  assert.equal(forkRes.collapsed, true);
+  assert.equal(forkRes.deleted, true);
+  assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.fork_goal_resolved, 'Verify gateway without leaking secret_key');
+  assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.secret_key, 'keep_safe');
+
+  // 5. Persistent Personal Vault save & load round-trip
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-vault-'));
+  try {
+    const vaultPath = path.join(tmpDir, 'personal-vault.json');
+    saveWorldVaultToDisk(vaultPath, odin.store.getWorld('default'));
+    const loadedVault = loadWorldVaultFromDisk(vaultPath);
+    assert.ok(loadedVault);
+    assert.equal(loadedVault.version, 1);
+    assert.equal(loadedVault.cards.length, 1);
+    assert.equal(loadedVault.cards[0].nuid, 'GW-ROOT');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

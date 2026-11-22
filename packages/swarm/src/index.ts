@@ -9,6 +9,7 @@ import {
   NodeBoundaryTable,
   compareRank,
   compileCardLoreScriptToNode,
+  compileLoreScriptProgram,
   createCoreDrives,
   createEngine,
   createInMemoryStore,
@@ -23,6 +24,7 @@ import {
   selectDrive,
   type ActionDefinition,
   type ChangeLogEntry,
+  type CompiledValkyrieForkSpec,
   type CoreCardRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
@@ -1456,4 +1458,79 @@ export function runValkyrieFork(
     abandonedApproaches.clear();
     blockedFields.clear();
   }
+}
+
+/**
+ * Executes a Valkyrie Goal-Bound Fork compiled directly from a LoreScript v5.0 `@FORK` block
+ * (`compileLoreScriptProgram`) or `CompiledValkyrieForkSpec`.
+ */
+export function runValkyrieForkFromLoreScript(
+  mainEngine: LoreEngineInstance,
+  sourceOrSpec: string | CompiledValkyrieForkSpec,
+  options: { worldId?: string; seed?: number; planRound?: ValkyrieForkOptions['planRound'] } = {},
+): ValkyrieForkResult | null {
+  const spec =
+    typeof sourceOrSpec === 'string'
+      ? compileLoreScriptProgram(sourceOrSpec).forks[0] ?? null
+      : sourceOrSpec;
+  if (!spec) return null;
+
+  const worldId = options.worldId ?? 'default';
+  const defaultPlanRound: ValkyrieForkOptions['planRound'] = ({ round, holdover }) => {
+    const primaryValkyrie = spec.valkyries[0] ?? 'skuld';
+    const repairValkyrie = spec.valkyries.includes('eir') ? 'eir' : primaryValkyrie;
+    const forbidden = [...spec.forbiddenFields];
+    const hasHistoryBlock = forbidden.some((f) => holdover.blockedFields.includes(f));
+
+    if (round === 1 && !hasHistoryBlock && forbidden.length > 0 && spec.maxRounds > 1) {
+      return {
+        strategies: [
+          {
+            branchId: `${primaryValkyrie}-r1`,
+            name: `${primaryValkyrie} R1`,
+            actor: `valkyrie:${primaryValkyrie}`,
+            driveWeights: { curiosity: 800, safety: 300 },
+            facts: {},
+            constraints: { forbiddenFields: forbidden, requirePlanSuccess: false },
+            candidateWrites: [{ targetNuid: spec.focal, fields: { [forbidden[0]]: 'probed_in_fork' } }],
+          },
+        ],
+      };
+    }
+
+    return {
+      strategies: [
+        {
+          branchId: `${repairValkyrie}-r${round}`,
+          name: `${repairValkyrie} R${round}`,
+          actor: `valkyrie:${repairValkyrie}`,
+          driveWeights: { integrity: 950, safety: 900 },
+          facts: {},
+          constraints: { forbiddenFields: forbidden, requirePlanSuccess: false },
+          candidateWrites: [
+            {
+              targetNuid: spec.focal,
+              fields: {
+                fork_goal_resolved: spec.goal,
+                fork_id: spec.forkId,
+                fork_round: round,
+              },
+            },
+          ],
+        },
+      ],
+    };
+  };
+
+  return runValkyrieFork(mainEngine, {
+    forkId: spec.forkId,
+    worldId,
+    focalNuid: spec.focal,
+    scopeRootNuid: spec.scope ?? spec.focal,
+    goalSummary: spec.goal,
+    maxRounds: spec.maxRounds,
+    seed: options.seed,
+    autoCanonicalizeOnPass: spec.autoMerge,
+    planRound: options.planRound ?? defaultPlanRound,
+  });
 }

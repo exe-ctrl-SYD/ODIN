@@ -1,12 +1,12 @@
-# LoreScript Complete Language Reference (`3.0` → `4.1`)
+# LoreScript Complete Language Reference (`v5.0 "Odin Native"` + `v3.0`–`v4.1` Compat)
 
-**LoreScript** is Odin's prose-embedded executable symbolic programming language and Neuro-Cognitive IR. Unlike passive markup, LoreScript compiles directly into:
-* **Reactive fixed-point math DAGs** (`loreScriptRuleset.ts`, `mathParser.ts`, `fixedMath.ts`)
-* **Lossless source ASTs & immutable semantic graphs** (`v3/sourceParser.ts`, `v3/sourceCompiler.ts`, `v3/builder.ts`)
-* **Conforming ASTs, `[TBD]` superposition checks, finite state machines (`@FSM`), and deterministic ordering** (`v4/conformance.ts`)
-* **Domain-general STRIPS GOAP actions (`@ACT`)** (`sim/abilityCompiler.ts`)
-* **3D/topological containment & adjacency graphs** (`SpatialSystem` in `spatialGraph.ts`)
-* **Deterministic directed graph queries (`@QUERY`)** (`graphWalkEngine.ts`)
+**LoreScript** is Odin's internal, prose-embedded executable symbolic programming language and Neuro-Cognitive IR. Compile any complete LoreScript v5.0 program in one call via **`compileLoreScriptProgram(source)`** (`@workspace/core/lorescript/v5`) or execute it against live core organs via **`core.executeLoreScriptProgram(source)`**. Under the hood, LoreScript compiles directly into:
+* **Yggdrasil concept assimilation (`@CONCEPT`)** (`CONCEPT:<lemma>.01` without alchemical mark fragmentation)
+* **Thinking Trees (`@TASK` / `@METHOD`) & Domain-General STRIPS GOAP Actions (`@ACT`)** (`Norn`, `htn.ts`, `abilityCompiler.ts`)
+* **Valkyrie Goal-Bound Forks (`@FORK`)** (`runValkyrieForkFromLoreScript` with holdover learning & terminal deletion)
+* **Boundaries, Reactive Automata & Probabilistic/CSP Solvers** (`@SCOPE`, `@FSM`, `@FUZZY`, `@BAYES`, `@CONSTRAINT`, `@RSP`, `@STORYLET`, `@TRAIT`, `@TAGSET`, `@TRACE`)
+* **Reactive fixed-point math DAGs & Kleene `[TBD]` logic** (`loreScriptRuleset.ts`, `mathParser.ts`, `fixedMath.ts`)
+* **Deterministic graph & semantic vector queries (`@QUERY:parents|bfs|path|lid|children|open|recall`)** (`graphWalkEngine.ts`, `LocalSemanticIndex`)
 * **Epistemic context exchange (`@LORE_CONTEXT 1`)** (`knowledge/context/parser.ts` & `serializer.ts`)
 
 ---
@@ -17,7 +17,7 @@ When a document begins with YAML frontmatter at byte 0 (`detectLoreScriptVersion
 
 ```yaml
 ---
-lorescript: "4.1"
+lorescript: "5.0"
 module: incident-ops
 world: ODIN
 creator: SYD
@@ -27,7 +27,7 @@ tbd_policy: warn
 
 | Frontmatter Key | Allowed Values | Default | Behavior |
 |---|---|---|---|
-| `lorescript` | `"3.0"`, `"4"` / `"4.0"`, `"4.1"` | `"3.0"` | Selects numeric/precision mode in `evaluateRuleset` (`"4"` normalizes to `"4.0"`). |
+| `lorescript` | `"3.0"`, `"4"` / `"4.0"`, `"4.1"`, `"5.0"` | `"3.0"` | `"5.0"` enables strict fixed-point math, `[TBD]` Kleene logic, typed `>>axis:rel>>` edges, `@CONCEPT`, `@FORK`, and `@QUERY:recall`. |
 | `world` | 3–4 char world code | `"WLD"` | Uppercased; used when deriving provisional NUIDs. |
 | `creator` | 3–4 char creator code | `"SYD"` | Uppercased; used when deriving provisional NUIDs. |
 | `tbd_policy` | `"allow"`, `"warn"`, `"deny"` | `"allow"` | Controls severity of `LS1602` for explicit `[TBD]` fields (`info` / `warning` / `error`). |
@@ -238,6 +238,39 @@ Used in single-turn LM compilation, closed-loop multi-hop cognition, and world g
 Relationship triples fed to `spatialGraph.rebuildGraph(triples)`:
 * **Containment verbs:** `'inside'`, `'contains'`, `'within'` — **all three treat `source` as the child placed inside `target` (`src.containerId = tgt.id`)**. Self-containment (`self-containment`), cycles (`containment-cycle`), and assigning a second parent (`multiple-parents`) are rejected with diagnostics while keeping the first parent. Optional `{ x, y, z? }` local vector is accumulated up the tree by `resolveMacroVector(id)`.
 * **Adjacency verbs:** `'adjacent'`, `'connected'`, `'borders'` — create symmetric undirected links between `source` and `target`.
+* **Containment note (`SpatialSystem` vs. `FractalTopologyIndex`):** Legacy `SpatialSystem.rebuildGraph` places `source` inside `target` for `'contains'` as well as `'inside'`; LoreScript v5.0 and `FractalTopologyIndex` treat `[[Parent]] >>contains>> [[Child]]` consistently as Parent containing Child.
+
+### 6.6 LoreScript v5.0 Odin-Native Primitives (`v5/compiler.ts`)
+* **Unified Compilation & Execution:** Call `compileLoreScriptProgram(source)` for a complete IR (`version`, `ruleset`, `conformance`, `bundle`, `edges`, `concepts`, `forks`, `queries`, `legacyVttTokensDetected`), or `core.executeLoreScriptProgram(source)` to assimilate concepts, load cognitive blocks, ingest edges, and decompose `@TASK` Thinking Trees.
+* **Canonical Concept Blocks (`@CONCEPT`) & Concept IDs:** Generic lexical concepts map to `CONCEPT:<lemma>.01` (`formatConceptId`) without alchemical mark fragmentation (`Yggdrasil.toLoreScript(word)` round-trips concepts back to LoreScript):
+  ```lorescript
+  @CONCEPT:apple {
+    pos: noun
+    hypernym: fruit
+    gloss: "A crisp pome fruit."
+    meronyms: [skin, flesh, core]
+  }
+  ```
+* **Declarative Valkyrie Forks (`@FORK`):** Executed cleanly by `runValkyrieForkFromLoreScript`:
+  ```lorescript
+  @FORK:repair_gw "Safely verify gateway" {
+    focal: "ODIN-SYS-GW1-FE-SYD"
+    scope: "ODIN-SYS-GW1-FE-SYD"
+    goal: "Stabilize routing without touching secret_key"
+    max_rounds: 3
+    forbidden: [secret_key]
+    valkyries: [skuld, sigrun, eir]
+    auto_merge: true
+  }
+  ```
+* **Semantic Recall Queries (`@QUERY:recall`) & Typed Axes (`>>axis:rel>>`):**
+  - `@QUERY:recall(query: "why did payments stall", topK: 5)` routes to `LocalSemanticIndex`.
+  - Optional axis prefix `[[Gateway]] >>causal:routes_to>> [[AuthService]]` attaches the ontology axis directly to the directional edge.
+
+---
+
+## Appendix: Legacy VTT Compatibility Syntax
+Legacy tabletop RPG inline forms (`{DC 15}`, `{WIS save DC 14}`, `{2d6+3}`, `||Roll Table||`, `SPAWN {T} AT (x,y,z)`, `@ROUND`, and `['SPL', 'BIA', 'MEC', 'IMA']` canvas ability packs) remain supported for backward compatibility in `3.0`–`4.1` documents and are counted under `legacyVttTokensDetected` when migrating to LoreScript v5.0.
 
 ---
 

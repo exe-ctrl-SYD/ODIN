@@ -59,6 +59,12 @@ import { AiDirector, StoryletDeck, type SelectedStorylet } from './storylets';
 import { YggdrasilLexicalGraph, getDefaultYggdrasilLexicon } from './yggdrasilLexicalGraph';
 import { SpatialSystem, type SpatialRelationshipTriple } from '../time/systems/spatialGraph';
 import type { WorldRegistry } from '../time/worldRegistry';
+import {
+  compileLoreScriptProgram,
+  type CompiledConceptBlock,
+  type LoreScriptProgram,
+} from '../lorescript/v5/compiler';
+import type { AnalyzeLoreScriptOptions } from '../lorescript/v4/conformance';
 
 export interface UnifiedCoreTelemetry {
   arena: ReturnType<FactArena['getTelemetry']>;
@@ -161,6 +167,20 @@ export interface UnifiedCognitiveCore {
   setBayesNet(net: CompiledBayesNet | null): void;
   getConstraintProblems(): readonly CspProblem[];
   loadLoreScriptBundle(source: string): UnifiedLoreScriptBundle;
+  executeLoreScriptProgram(
+    source: string,
+    options?: {
+      entityId?: string;
+      taskName?: string;
+      seed?: number;
+      analyzeOptions?: AnalyzeLoreScriptOptions;
+    },
+  ): {
+    program: LoreScriptProgram;
+    conceptsCommitted: CompiledConceptBlock[];
+    edgesAdded: number;
+    htnPlan: HtnPlanResult | null;
+  };
   syncFromEngine(engine: LoreEngineInstance, worldId?: string): { dirtySlotCount: number; nodeCount: number; edgeCount: number };
   ingestJournalChanges(changes: readonly ChangeLogEntry[]): { dirtySlotCount: number; agenda: ReteAgendaItem[] };
   computeInfluenceFields(options?: { iterations?: number; topK?: number }): {
@@ -338,6 +358,88 @@ export function createUnifiedCognitiveCore(
         rsp.stimulateBatch(bundle.rspInitialStimuli);
       }
       return bundle;
+    },
+
+    executeLoreScriptProgram(source, execOpts = {}) {
+      const program = compileLoreScriptProgram(source, execOpts.analyzeOptions);
+      core.loadLoreScriptBundle(source);
+
+      // Load ruleset numeric/bool bindings into FactArena for the execution entity
+      const entityNuid = execOpts.entityId ?? 'odin:self';
+      const entNum = symbols.internEntity(entityNuid);
+      for (const [k, v] of Object.entries(program.ruleset.bindings)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          arena.setMilli(entNum, k, Math.trunc(v * FIXED_SCALE));
+        }
+      }
+
+      // Commit @CONCEPT blocks into Yggdrasil
+      const conceptsCommitted: CompiledConceptBlock[] = [];
+      for (const concept of program.concepts) {
+        const hyperSynsets = lexicon.lookupSynsetsForWord(concept.hypernym);
+        const parentId = hyperSynsets[0]?.id ?? 'entity.n.01';
+        const res = lexicon.commitLexicalProposal({
+          lemma: concept.lemma,
+          pos: concept.pos,
+          gloss: concept.gloss,
+          hypernymId: parentId,
+          meronymParts: [...concept.meronyms],
+          synonyms: [...concept.synonyms],
+          tags: [...concept.tags],
+          actor: 'lorescript:v5',
+          rationale: `Compiled from @CONCEPT:${concept.lemma}`,
+        });
+        if (res.evaluation.ok) {
+          conceptsCommitted.push(concept);
+        }
+      }
+
+      // Ingest typed directional edges into FractalTopologyIndex
+      let edgesAdded = 0;
+      for (const edge of program.edges) {
+        if (
+          topology.addEdge({
+            source: edge.source,
+            target: edge.target,
+            relType: edge.relation,
+            axis: edge.axis,
+            direction: edge.direction,
+          })
+        ) {
+          edgesAdded += 1;
+        }
+      }
+
+      // Execute requested or first declared @TASK Thinking Tree
+      const taskKeys = Object.keys(htnDomain.tasks);
+      const targetTaskId =
+        execOpts.taskName && Object.prototype.hasOwnProperty.call(htnDomain.tasks, execOpts.taskName)
+          ? execOpts.taskName
+          : Object.keys(program.bundle.htnDomain.tasks)[0] ?? taskKeys[0];
+
+      let htnPlan: HtnPlanResult | null = null;
+      if (targetTaskId) {
+        htnPlan = planHtnTask({
+          domain: htnDomain,
+          rootTaskId: targetTaskId,
+          arena,
+          entityId: entNum,
+          cycle: {
+            contractVersion: 1,
+            id: 'lorescript-v5',
+            index: 1,
+            seed: execOpts.seed ?? 1337,
+            elapsedMs: 0,
+          },
+        });
+      }
+
+      return {
+        program,
+        conceptsCommitted,
+        edgesAdded,
+        htnPlan,
+      };
     },
 
     syncFromEngine(engine: LoreEngineInstance, worldId = 'default') {

@@ -309,6 +309,8 @@ export function compileLoreScriptHtnTasks(source: string): HtnDomain {
         }
       } else if (key === 'subtasks' || key === 'tasks' || key === 'steps') {
         subtasks = value
+          .replace(/^\[/, '')
+          .replace(/\]$/, '')
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);

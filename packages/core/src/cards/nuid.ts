@@ -936,3 +936,21 @@ export function getNexusUID(target?: NexusUIDTarget | string | null): string {
 }
 
 export const nexusUid = getNexusUID;
+
+/**
+ * Formats a canonical fuzzy Concept ID (`CONCEPT:<lemma>.01`) without fragmenting
+ * generic concepts across legacy alchemical marks (`FE`/`CU`/`AG`).
+ */
+export function formatConceptId(lemma: string, senseIndex = 1): string {
+  const clean = String(lemma ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'concept';
+  const idx = Math.max(1, Math.min(99, Math.trunc(senseIndex)));
+  return `CONCEPT:${clean}.${String(idx).padStart(2, '0')}`;
+}
+
+export function isConceptId(id: string): boolean {
+  return /^CONCEPT:[a-z0-9_-]+\.\d{2}$/i.test(String(id ?? '').trim());
+}

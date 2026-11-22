@@ -31,6 +31,7 @@
         <span id="metric-links" class="pill">Links: --</span>
         <span id="metric-tick" class="pill">Tick: 0</span>
         <span id="metric-heap" class="pill safe">Heap: -- / 96 MB</span>
+        <span id="metric-vault" class="pill cyan" title="Persistent Personal Vault status">Vault: Local</span>
         <span id="metric-hash" class="pill gold">Canon: --------</span>
         <span id="metric-compression" class="pill cyan">Tokens: --</span>
         <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:5px;">
@@ -524,6 +525,21 @@
               <input id="fork-goal-input" type="text" placeholder="Fork goal (optional)" style="width:100%;" />
               <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
               <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">LoreScript v5.0 Thinking Tree &amp; Skill Lab</span>
+              <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
+              <div class="row" style="flex-wrap:wrap; gap:4px;">
+                <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
+                <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
+                <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
+              </div>
+              <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
+              <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
+              <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
+              <button id="ls-lab-run" class="emerald">Compile &amp; Execute LoreScript</button>
+              <pre id="ls-lab-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
             </div>
           </aside>
 

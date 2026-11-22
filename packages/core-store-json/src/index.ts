@@ -15,6 +15,10 @@ import {
   verifyJournalHashChain,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreWorldSettings,
+  type CoreWorldState,
+  type EpistemicEventRecord,
+  type EpisodicMemoryRecord,
   type JournalEventEnvelope,
   type JournalVerificationResult,
   type LoreEngineInstance,
@@ -2785,6 +2789,58 @@ export function loadYggdrasilLexiconFromDisk(filePath: string): YggdrasilLexicon
     const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
     if (parsed && typeof parsed === 'object' && parsed.version === 1 && Array.isArray(parsed.synsets)) {
       return parsed as YggdrasilLexiconSnapshot;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface WorldVaultSnapshot {
+  version: 1;
+  savedAt: string;
+  worldId: string;
+  tick: number;
+  settings: CoreWorldSettings;
+  cards: CoreCardRecord[];
+  links: CoreLinkRecord[];
+  epistemicEvents: EpistemicEventRecord[];
+  memories: EpisodicMemoryRecord[];
+}
+
+export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
+  const resolved = path.resolve(filePath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true });
+  const snapshot: WorldVaultSnapshot = {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    worldId: world.worldId,
+    tick: world.tick,
+    settings: world.settings,
+    cards: Array.from(world.cards.values()).filter((c) => !c.deleted),
+    links: world.links,
+    epistemicEvents: world.epistemicEvents,
+    memories: world.memories,
+  };
+  const tmpPath = `${resolved}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
+  fs.renameSync(tmpPath, resolved);
+}
+
+export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | null {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.version === 1 &&
+      Array.isArray(parsed.cards) &&
+      Array.isArray(parsed.links)
+    ) {
+      return parsed as WorldVaultSnapshot;
     }
     return null;
   } catch {

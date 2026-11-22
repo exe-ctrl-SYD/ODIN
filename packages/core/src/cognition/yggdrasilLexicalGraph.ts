@@ -2919,6 +2919,34 @@ export class YggdrasilLexicalGraph {
     };
   }
 
+  /**
+   * Serializes any known word or synset into canonical LoreScript v5.0 `@CONCEPT` + typed directional edges.
+   */
+  public toLoreScript(wordOrSynsetId: string): string | null {
+    const clean = normalizeToken(wordOrSynsetId);
+    const node = this.synsets.get(clean) ?? this.lookupSynsetsForWord(clean)[0];
+    if (!node) return null;
+
+    const parent = node.hypernymId ? this.synsets.get(node.hypernymId) : undefined;
+    const parentLemma = parent?.lemma ?? 'entity';
+    const meronymLemmas = node.meronymPartIds
+      .map((pid) => this.synsets.get(pid)?.lemma ?? pid.split('.')[0])
+      .filter(Boolean);
+    const lines = [
+      `@CONCEPT:${node.lemma} {`,
+      `  concept_id: CONCEPT:${node.lemma}.01`,
+      `  pos: ${node.pos.toLowerCase()}`,
+      `  hypernym: ${parentLemma}`,
+      `  gloss: ${JSON.stringify(node.gloss)}`,
+      ...(meronymLemmas.length > 0 ? [`  meronyms: [${meronymLemmas.join(', ')}]`] : []),
+      ...(node.synonyms.length > 0 ? [`  synonyms: [${node.synonyms.join(', ')}]`] : []),
+      '}',
+      `[[${node.lemma}]] >>taxonomic:is_a>> [[${parentLemma}]]`,
+      ...meronymLemmas.map((part) => `[[${node.lemma}]] >>compositional:has_part>> [[${part}]]`),
+    ];
+    return lines.join('\n');
+  }
+
   public exportSnapshot(): YggdrasilLexiconSnapshot {
     const synsets = Array.from(this.synsets.values())
       .sort((a, b) => a.id.localeCompare(b.id))

@@ -15,6 +15,7 @@ import {
   LORE_TEMPLATE_CATEGORIES,
   NexusRegistry,
   PANTHEON_MANIFEST,
+  compileLoreScriptProgram,
   createEngine,
   createInMemoryStore,
   createUnifiedCognitiveCore,
@@ -43,7 +44,9 @@ import {
   synthesizeGroundedResponse,
 } from '../../packages/linguistics/dist/index.js';
 import {
+  loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
+  saveWorldVaultToDisk,
   saveYggdrasilLexiconToDisk,
 } from '../../packages/core-store-json/dist/index.js';
 import {
@@ -53,6 +56,7 @@ import {
   exportSwarmTrainingTrajectories,
   runSpeculativeSwarm,
   runValkyrieFork,
+  runValkyrieForkFromLoreScript,
   serializeTrainingTrajectoriesJsonl,
 } from '../../packages/swarm/dist/index.js';
 import {
@@ -75,6 +79,7 @@ const errorStore = createErrorLogStore({
 
 const YGGDRASIL_DISK_PATH = path.resolve(__dirname, '../../data/odin-yggdrasil-lexicon.json');
 const REFINERY_JSONL_PATH = path.resolve(__dirname, '../../data/odin-training-refinery.jsonl');
+const PERSONAL_VAULT_PATH = path.resolve(__dirname, '../../data/odin-personal-vault.json');
 const semanticIndex = new LocalSemanticIndex();
 
 // Auto-hydrate persisted Yggdrasil learned concepts on startup
@@ -468,8 +473,41 @@ function runIngestion(rawText) {
   );
 }
 
-// Pre-ingest default ops scenario once so initial screen is rich and alive
+// Pre-ingest default ops scenario once, then hydrate persisted Personal Vault if it exists
 runIngestion(state.rawText);
+
+let personalVaultLoaded = false;
+function persistPersonalVault() {
+  try {
+    saveWorldVaultToDisk(PERSONAL_VAULT_PATH, state.engine.store.getWorld('default'));
+  } catch {
+    // non-fatal
+  }
+}
+
+try {
+  const vault = loadWorldVaultFromDisk(PERSONAL_VAULT_PATH);
+  if (vault && Array.isArray(vault.cards) && vault.cards.length > 0) {
+    const world = state.engine.store.getWorld('default');
+    world.cards.clear();
+    for (const c of vault.cards) {
+      if (c && c.nuid) world.cards.set(c.nuid, c);
+    }
+    world.links.length = 0;
+    for (const l of vault.links ?? []) world.links.push(l);
+    world.epistemicEvents.length = 0;
+    for (const ev of vault.epistemicEvents ?? []) world.epistemicEvents.push(ev);
+    world.memories.length = 0;
+    for (const mem of vault.memories ?? []) world.memories.push(mem);
+    if (typeof vault.tick === 'number') world.tick = vault.tick;
+    if (vault.settings) world.settings = vault.settings;
+    personalVaultLoaded = true;
+    reindexWorldSemantics();
+    recordTrace('Personal Vault', 'hydrated', `Loaded persisted vault (${world.cards.size} cards, ${world.links.length} links).`);
+  }
+} catch {
+  // Fallback cleanly to ops baseline
+}
 
 function isAuthorObserver(observer, role) {
   if (role === 'creator' || role === 'system') return true;
@@ -815,6 +853,14 @@ const server = http.createServer(async (req, res) => {
       if (clearErrors) {
         errorStore.clear({ clearDisk: clearErrorLogFile });
       }
+      if (body.clearPersonalVault !== false) {
+        try {
+          if (fs.existsSync(PERSONAL_VAULT_PATH)) fs.unlinkSync(PERSONAL_VAULT_PATH);
+        } catch {
+          // ignore
+        }
+        personalVaultLoaded = false;
+      }
       if (state.rawText.trim().length > 0 && !body.skipIngest) {
         runIngestion(state.rawText);
       }
@@ -880,6 +926,7 @@ const server = http.createServer(async (req, res) => {
       state.lastCherryPick = resPick;
       state.mergedBatches.push(resPick.batchId);
       state.stage = 'merged';
+      persistPersonalVault();
 
       const ctx = state.engine.queries.context.loreContext({
         focalNuid: state.scenario.focalNuid,
@@ -1458,6 +1505,8 @@ const server = http.createServer(async (req, res) => {
         recordTrace('Core Workbench', state.stage, `Created card "${title}" (${nuid}).`);
       }
 
+      reindexWorldSemantics();
+      persistPersonalVault();
       sendJson(res, 200, { result, state: buildStatePayload(observer, role) });
       return;
     }
@@ -1504,6 +1553,7 @@ const server = http.createServer(async (req, res) => {
         },
       });
       recordTrace('Core Workbench', state.stage, `Linked ${sourceNuid} -[${relationshipType}]-> ${targetNuid}.`);
+      persistPersonalVault();
       sendJson(res, 200, { link, state: buildStatePayload(observer, role) });
       return;
     }
@@ -2195,6 +2245,7 @@ const server = http.createServer(async (req, res) => {
         'valkyrie_fork',
         `Fork ${forkRes.forkId}: ${forkRes.verdict} in ${forkRes.roundsExecuted} round(s), pivots=${forkRes.finalHoldover.pivotsTaken}, collapsed & deleted.`,
       );
+      persistPersonalVault();
 
       // Strip heavy branchEngine references before JSON serialization
       const compactRounds = forkRes.rounds.map((r) => ({
@@ -2364,6 +2415,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       reindexWorldSemantics();
+      persistPersonalVault();
       recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
       sendJson(res, 200, {
         ok: true,
@@ -2454,6 +2506,48 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      // Intercept full LoreScript v5.0 inline blocks & @QUERY:recall(...) inside chat
+      let loreScriptResult = null;
+      if (/@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP|QUERY\s*:\s*recall)/i.test(message)) {
+        const lsExec = core.executeLoreScriptProgram(message);
+        const recallMatches = [];
+        for (const q of lsExec.program.queries) {
+          if (q.kind === 'recall') {
+            recallMatches.push({
+              queryText: q.queryText,
+              hits: semanticIndex.search(q.queryText, q.topK),
+            });
+          }
+        }
+        if (lsExec.conceptsCommitted.length > 0) {
+          try {
+            saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+          } catch {
+            // non-fatal
+          }
+        }
+        const forkOutcomes = [];
+        for (const fk of lsExec.program.forks) {
+          if (world.cards.has(fk.focal)) {
+            const fRes = runValkyrieForkFromLoreScript(state.engine, fk);
+            if (fRes) {
+              forkOutcomes.push({ forkId: fRes.forkId, verdict: fRes.verdict, deleted: fRes.deleted });
+            }
+          }
+        }
+        if (forkOutcomes.length > 0) persistPersonalVault();
+        loreScriptResult = {
+          version: lsExec.program.version,
+          ok: lsExec.program.ok,
+          conceptsCommitted: lsExec.conceptsCommitted.map((c) => c.conceptId),
+          edgesAdded: lsExec.edgesAdded,
+          htnPlanSteps: lsExec.htnPlan?.ok ? lsExec.htnPlan.plan?.steps.map((s) => s.actionId) ?? [] : [],
+          recallMatches,
+          forkOutcomes,
+          bindings: lsExec.program.ruleset.bindings,
+        };
+      }
+
       let loreContext = '';
       if (focalNuid && world.cards.has(focalNuid)) {
         const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
@@ -2487,6 +2581,7 @@ const server = http.createServer(async (req, res) => {
         focalNuid: focalNuid ?? null,
         semanticHits,
         learnedConcept,
+        loreScriptResult,
         refineryCount: countRefineryRecords(),
         interceptedQueries,
         scaffold,
@@ -2581,6 +2676,181 @@ const server = http.createServer(async (req, res) => {
         limit,
         durationMs: Date.now() - startedAt,
         rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-16000),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/vault/status') {
+      const world = state.engine.store.getWorld('default');
+      sendJson(res, 200, {
+        exists: fs.existsSync(PERSONAL_VAULT_PATH),
+        hydratedFromVault: personalVaultLoaded,
+        path: 'data/odin-personal-vault.json',
+        cards: Array.from(world.cards.values()).filter((c) => !c.deleted).length,
+        links: world.links.length,
+        yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+        refineryCount: countRefineryRecords(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/vault/save') {
+      persistPersonalVault();
+      try {
+        saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+      } catch {
+        // non-fatal
+      }
+      const world = state.engine.store.getWorld('default');
+      sendJson(res, 200, {
+        ok: true,
+        savedAt: new Date().toISOString(),
+        cards: Array.from(world.cards.values()).filter((c) => !c.deleted).length,
+        links: world.links.length,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES).catch(() => ({}));
+      const source = String(body.source ?? '').trim();
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      if (!source) {
+        sendJson(res, 400, { error: 'LoreScript source cannot be empty.' });
+        return;
+      }
+
+      const core = createUnifiedCognitiveCore();
+      core.syncFromEngine(state.engine, 'default');
+      const exec = core.executeLoreScriptProgram(source, {
+        taskName: typeof body.taskName === 'string' && body.taskName.trim() ? body.taskName.trim() : undefined,
+      });
+
+      if (exec.conceptsCommitted.length > 0) {
+        try {
+          saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+        } catch {
+          // non-fatal
+        }
+        for (const c of exec.conceptsCommitted) {
+          appendRefineryRecord({
+            id: `sft-concept-${c.lemma}-${Date.now().toString(36)}`,
+            format: 'sft',
+            source: 'lorescript_v5',
+            system: 'Odin LoreScript v5.0 Compiler: compile @CONCEPT into Yggdrasil.',
+            prompt: `Compile concept "${c.lemma}" in LoreScript v5.0`,
+            chosen: source.slice(0, 2000),
+            metadata: { conceptId: c.conceptId, hypernym: c.hypernym },
+          });
+        }
+      }
+
+      reindexWorldSemantics();
+      const recallResults = exec.program.queries
+        .filter((q) => q.kind === 'recall')
+        .map((q) => ({
+          queryText: q.queryText,
+          topK: q.topK,
+          hits: semanticIndex.search(q.queryText, q.topK),
+        }));
+
+      const world = state.engine.store.getWorld('default');
+      const forkResults = [];
+      for (const fk of exec.program.forks) {
+        if (!world.cards.has(fk.focal)) {
+          forkResults.push({ forkId: fk.forkId, verdict: 'skipped_missing_focal', focal: fk.focal });
+          continue;
+        }
+        const fRes = runValkyrieForkFromLoreScript(state.engine, fk);
+        if (fRes) {
+          if (fRes.trainingTrajectories.length > 0) {
+            appendTrainingTrajectories(fRes.trainingTrajectories);
+          }
+          forkResults.push({
+            forkId: fRes.forkId,
+            verdict: fRes.verdict,
+            roundsExecuted: fRes.roundsExecuted,
+            pivotsTaken: fRes.finalHoldover.pivotsTaken,
+            collapsed: fRes.collapsed,
+            deleted: fRes.deleted,
+          });
+        }
+      }
+
+      let savedSkillNuid = null;
+      if (body.saveAsSkill) {
+        const rawTitle = String(body.skillTitle ?? 'Custom LoreScript Skill').trim() || 'Custom LoreScript Skill';
+        const slug = rawTitle.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6).padEnd(4, 'X');
+        savedSkillNuid = `ODIN-SKL-${slug}-FE-SYD`;
+        const fields = {
+          lorescript_version: exec.program.version,
+          tasks_defined: Object.keys(exec.program.bundle.htnDomain.tasks).join(', '),
+          actions_defined: exec.program.bundle.actions.map((a) => a.id).join(', '),
+        };
+        if (world.cards.has(savedSkillNuid)) {
+          state.engine.commands.card.update({
+            actor: observer,
+            nuid: savedSkillNuid,
+            patch: { title: rawTitle, sig: 'SKL', type: 'SKL', content: source, fields },
+            mode: 'discovery',
+          });
+        } else {
+          state.engine.commands.card.create({
+            actor: observer,
+            card: {
+              nuid: savedSkillNuid,
+              title: rawTitle,
+              sig: 'SKL',
+              type: 'SKL',
+              tags: ['skill', 'lorescript-v5'],
+              content: source,
+              fields,
+            },
+            mode: 'discovery',
+          });
+        }
+        reindexWorldSemantics();
+      }
+
+      if (exec.program.ok && (exec.htnPlan?.ok || exec.program.bundle.actions.length > 0 || body.saveAsSkill)) {
+        appendRefineryRecord({
+          id: `sft-ls-${Date.now().toString(36)}`,
+          format: 'sft',
+          source: 'lorescript_v5',
+          system: 'Odin LoreScript v5.0 Compiler: emit valid cognitive @TASK/@METHOD/@ACT/@CONCEPT/@FORK.',
+          prompt: `Execute LoreScript program${body.skillTitle ? ` (${body.skillTitle})` : ''}`,
+          chosen: source,
+          metadata: {
+            version: exec.program.version,
+            htnOk: exec.htnPlan?.ok ?? null,
+            actionCount: exec.program.bundle.actions.length,
+          },
+        });
+      }
+
+      persistPersonalVault();
+      recordTrace('LoreScript v5.0', 'executed', `Compiled v${exec.program.version} (concepts=${exec.conceptsCommitted.length}, edges=${exec.edgesAdded}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`);
+
+      sendJson(res, 200, {
+        ok: exec.program.ok,
+        version: exec.program.version,
+        conceptsCommitted: exec.conceptsCommitted,
+        edgesAdded: exec.edgesAdded,
+        htnPlan: exec.htnPlan,
+        recallResults,
+        forkResults,
+        savedSkillNuid,
+        actionsCompiled: exec.program.bundle.actions.map((a) => ({ id: a.id, name: a.name, domain: a.domain })),
+        ruleset: {
+          bindings: exec.program.ruleset.bindings,
+          tbdBindings: exec.program.ruleset.tbdBindings,
+          errors: exec.program.ruleset.errors,
+        },
+        diagnostics: exec.program.conformance.diagnostics,
+        legacyVttTokensDetected: exec.program.legacyVttTokensDetected,
+        refineryCount: countRefineryRecords(),
+        state: buildStatePayload(observer, role),
       });
       return;
     }

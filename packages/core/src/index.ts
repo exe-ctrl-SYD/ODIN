@@ -11,6 +11,7 @@ export * from './lorescript/mathParser';
 export * from './lorescript/loreScriptCondition';
 export * from './lorescript/v3/index';
 export * from './lorescript/v4/index';
+export * from './lorescript/v5/index';
 export * from './knowledge/index';
 export * from './cards/nuid';
 export * from './cards/sigClassifier';

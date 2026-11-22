@@ -17,6 +17,8 @@
     "./lorescript/v3/sourceCompiler": "./src/lorescript/v3/sourceCompiler.ts",
     "./lorescript/v4": "./src/lorescript/v4/index.ts",
     "./lorescript/v4/conformance": "./src/lorescript/v4/conformance.ts",
+    "./lorescript/v5": "./src/lorescript/v5/index.ts",
+    "./lorescript/v5/compiler": "./src/lorescript/v5/compiler.ts",
     "./lorescript/parseLoreScript": "./src/lorescript/parseLoreScript.ts",
     "./lorescript/loreScriptRuleset": "./src/lorescript/loreScriptRuleset.ts",
     "./lorescript/mathParser": "./src/lorescript/mathParser.ts",
