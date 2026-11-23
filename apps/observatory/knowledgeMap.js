@@ -25,6 +25,17 @@
     synset: '#14b8a6',
     hybrid: '#22d3ee',
     frontier: '#fb923c',
+    thesis_preview: '#34d399',
+  };
+
+  const ROLE_COLORS = {
+    axiom_concept: '#14b8a6',
+    empirical_claim: '#38bdf8',
+    epistemic_question: '#fb923c',
+    causal_mechanism: '#f5b841',
+    dialectical_tension: '#f43f5e',
+    action_plan: '#a78bfa',
+    emergent_thesis: '#34d399',
   };
 
   const AXIS_COLORS = {
@@ -130,6 +141,9 @@
   }
 
   function colorForNode(node) {
+    if (km.colorBy === 'role') {
+      return ROLE_COLORS[node.epistemicRole] || '#38bdf8';
+    }
     if (km.colorBy === 'kind') {
       return KIND_COLORS[node.kind] || '#94a3b8';
     }
@@ -1353,6 +1367,289 @@
     });
   }
 
+  // ── Lens 5: In-House Binary Space Partitioned (BSP) Cognitive Tiling ────────
+
+  function computeLocalBspRects(items, width, height) {
+    if (!items || items.length === 0) return [];
+    const sorted = [...items].sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1));
+    const rects = [];
+    const split = (slice, x, y, w, h, depth) => {
+      if (slice.length === 0) return;
+      if (slice.length === 1) {
+        rects.push({ node: slice[0], x, y, w, h, depth });
+        return;
+      }
+      let total = 0;
+      for (const s of slice) total += Math.max(0.5, s.salienceScore || 1);
+      const half = total / 2;
+      let acc = 0;
+      let idx = 1;
+      for (let i = 0; i < slice.length - 1; i += 1) {
+        acc += Math.max(0.5, slice[i].salienceScore || 1);
+        idx = i + 1;
+        if (acc >= half) break;
+      }
+      const left = slice.slice(0, idx);
+      const right = slice.slice(idx);
+      let leftSum = 0;
+      for (const s of left) leftSum += Math.max(0.5, s.salienceScore || 1);
+      const ratio = total > 0 ? Math.max(0.24, Math.min(0.76, leftSum / total)) : 0.5;
+      if (w >= h) {
+        const wL = w * ratio;
+        split(left, x, y, wL, h, depth + 1);
+        split(right, x + wL, y, w - wL, h, depth + 1);
+      } else {
+        const hT = h * ratio;
+        split(left, x, y, w, hT, depth + 1);
+        split(right, x, y + hT, w, h - hT, depth + 1);
+      }
+    };
+    split(sorted, 0, 0, width, height, 0);
+    return rects;
+  }
+
+  async function promoteOrDismissThesis(proposalId, action = 'promote') {
+    const { observer, role } = getObs();
+    const res = await fetch('/api/synthesis/promote', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proposalId, action, observer, role }),
+    }).then((r) => r.json());
+    if (res.state) window.OdinObservatory?.applyState?.(res.state, true);
+    await fetchKnowledgeMap({ preservePositions: true });
+    if (action === 'promote' && res.ok) {
+      notifyToast('Emergent Thesis Promoted to Vault', 'ok', `${res.title} (${res.thesisNuid})`);
+    } else if (action === 'dismiss') {
+      notifyToast('Staged Thesis Dismissed', 'info', proposalId);
+    }
+  }
+
+  function renderBspTilingLens() {
+    const host = document.getElementById('kmap-svg-host');
+    const viewport = document.getElementById('kmap-viewport');
+    if (!host || !viewport) return;
+    renderBreadcrumbs();
+    renderLegend();
+
+    const candidateNodes = km.filteredNodes
+      .filter((n) => n.id !== 'ODIN-RUNE-ROOT-FE-SYD' && (!n.isStub || n.kind === 'frontier' || n.kind === 'thesis_preview'))
+      .sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1))
+      .slice(0, 36);
+
+    if (candidateNodes.length === 0) {
+      host.innerHTML = '<div class="muted" style="padding:24px;">No active cognitive nodes match current filter for BSP Tiling.</div>';
+      return;
+    }
+
+    const rect = viewport.getBoundingClientRect();
+    const W = Math.max(540, rect.width - 20);
+    const H = Math.max(420, rect.height - 20);
+    const tiles = computeLocalBspRects(candidateNodes, W, H);
+    const tileCenterById = new Map();
+    for (const t of tiles) {
+      tileCenterById.set(t.node.id, { cx: t.x + t.w / 2, cy: t.y + t.h / 2 });
+    }
+
+    const tilesHtml = tiles
+      .map((t) => {
+        const n = t.node;
+        const col = ROLE_COLORS[n.epistemicRole] || colorForNode(n);
+        const isSel = km.selectedNodeId === n.id;
+        const isThesisPreview = n.kind === 'thesis_preview';
+        const tagsHtml = (n.tags ?? [])
+          .slice(0, 4)
+          .map((tg) => `<span class="pill" style="font-size:9px; padding:0 5px; background:rgba(15,23,42,0.7);">${escapeHtml(tg)}</span>`)
+          .join('');
+        return `
+          <div class="km-bsp-tile" data-bsp-node="${escapeHtml(n.id)}" style="position:absolute; left:${Math.round(t.x + 3)}px; top:${Math.round(t.y + 3)}px; width:${Math.max(40, Math.round(t.w - 6))}px; height:${Math.max(36, Math.round(t.h - 6))}px; border:1.5px solid ${isSel ? '#f8fafc' : col}; border-top:3.5px solid ${col}; border-radius:8px; background:${isThesisPreview ? 'rgba(16,185,129,0.13)' : 'rgba(15,23,42,0.86)'}; padding:7px 9px; overflow:hidden; display:flex; flex-direction:column; justify-content:space-between; cursor:pointer; box-sizing:border-box; transition:border-color 0.14s, transform 0.12s;">
+            <div>
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:4px; flex-wrap:wrap;">
+                <span class="pill" style="font-size:9px; padding:1px 5px; border-color:${col}; color:${col};">${escapeHtml(n.roleShortLabel || n.epistemicRole || n.kind)}</span>
+                <span class="pill gold" style="font-size:9px; padding:1px 5px;">${escapeHtml(n.sig)}</span>
+              </div>
+              <div style="font-weight:700; font-size:12.5px; color:#f8fafc; margin-top:4px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(n.label)}</div>
+              ${t.h >= 88 && n.summary ? `<div class="muted" style="font-size:10.5px; margin-top:3px; line-height:1.3; display:-webkit-box; -webkit-line-clamp:${t.h >= 150 ? 3 : 2}; -webkit-box-orient:vertical; overflow:hidden;">${escapeHtml(n.summary)}</div>` : ''}
+            </div>
+            <div>
+              ${t.h >= 115 && n.muninnAnnotation ? `<div style="font-size:9.5px; color:#67e8f9; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(n.muninnAnnotation)}</div>` : ''}
+              ${t.h >= 100 && tagsHtml ? `<div style="display:flex; gap:3px; flex-wrap:wrap;">${tagsHtml}</div>` : ''}
+              ${isThesisPreview && t.h >= 95 ? `<div class="row" style="gap:4px; margin-top:4px;"><button type="button" class="sm emerald" style="font-size:9.5px; padding:1px 6px;" data-km-promote-thesis="${escapeHtml(n.thesisProposalId || n.id)}">✓ Solidify to Vault</button><button type="button" class="sm crimson" style="font-size:9.5px; padding:1px 6px;" data-km-dismiss-thesis="${escapeHtml(n.thesisProposalId || n.id)}">✖</button></div>` : ''}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    host.innerHTML = `
+      <div style="position:relative; width:${Math.round(W)}px; height:${Math.round(H)}px; margin:8px auto;">
+        ${tilesHtml}
+        <svg id="km-bsp-beams" width="${Math.round(W)}" height="${Math.round(H)}" style="position:absolute; inset:0; pointer-events:none; z-index:4;"></svg>
+      </div>
+    `;
+
+    const drawHoverBeams = (focusId) => {
+      const svg = document.getElementById('km-bsp-beams');
+      if (!svg) return;
+      if (!focusId || !tileCenterById.has(focusId)) {
+        svg.innerHTML = '';
+        return;
+      }
+      const c0 = tileCenterById.get(focusId);
+      const beamLines = [];
+      for (const e of km.filteredEdges) {
+        if (e.source !== focusId && e.target !== focusId) continue;
+        const otherId = e.source === focusId ? e.target : e.source;
+        const c1 = tileCenterById.get(otherId);
+        if (!c1) continue;
+        const isTension = e.kind === 'dialectical_tension' || e.relation === 'dialectical_contrast' || e.relation === 'contrasts_with';
+        const isSynth = e.kind === 'synthesis_bridge' || e.relation === 'synthesizes';
+        const stroke = isTension ? '#f43f5e' : isSynth ? '#34d399' : '#22d3ee';
+        const dash = isTension ? 'stroke-dasharray="5,4"' : isSynth ? 'stroke-dasharray="2,2"' : '';
+        const mx = (c0.cx + c1.cx) / 2;
+        const my = (c0.cy + c1.cy) / 2;
+        beamLines.push(
+          `<line x1="${c0.cx}" y1="${c0.cy}" x2="${c1.cx}" y2="${c1.cy}" stroke="${stroke}" stroke-width="2.2" stroke-opacity="0.88" ${dash} />`,
+          `<rect x="${mx - 38}" y="${my - 9}" width="76" height="16" rx="4" fill="rgba(2,6,23,0.88)" stroke="${stroke}" stroke-width="1" />`,
+          `<text x="${mx}" y="${my + 3}" text-anchor="middle" fill="#f8fafc" font-size="9.5" font-family="monospace">${escapeHtml(String(e.relation || e.axis).slice(0, 14))}</text>`,
+        );
+      }
+      svg.innerHTML = beamLines.join('');
+    };
+
+    if (km.selectedNodeId) drawHoverBeams(km.selectedNodeId);
+
+    host.querySelectorAll('[data-bsp-node]').forEach((tile) => {
+      const id = tile.getAttribute('data-bsp-node');
+      tile.addEventListener('mouseenter', () => drawHoverBeams(id));
+      tile.addEventListener('mouseleave', () => drawHoverBeams(km.selectedNodeId));
+      tile.addEventListener('click', (ev) => {
+        if (ev.target.closest('button')) return;
+        km.selectedNodeId = id;
+        km.selectedSig = null;
+        km.selectedRibbon = null;
+        renderInspector();
+        renderBspTilingLens();
+      });
+    });
+
+    host.querySelectorAll('[data-km-promote-thesis]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        promoteOrDismissThesis(btn.getAttribute('data-km-promote-thesis'), 'promote');
+      });
+    });
+    host.querySelectorAll('[data-km-dismiss-thesis]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        promoteOrDismissThesis(btn.getAttribute('data-km-dismiss-thesis'), 'dismiss');
+      });
+    });
+  }
+
+  // ── Lens 6: In-House Epistemic Kanban (7 Odin Cognitive Pillars) ────────────
+
+  function renderEpistemicKanbanLens() {
+    const host = document.getElementById('kmap-svg-host');
+    if (!host) return;
+    renderBreadcrumbs();
+    renderLegend();
+
+    const columns = [
+      { role: 'emergent_thesis', label: 'Emergent Theses', axis: 'semantic', color: ROLE_COLORS.emergent_thesis },
+      { role: 'dialectical_tension', label: 'Dialectical Tensions', axis: 'epistemic', color: ROLE_COLORS.dialectical_tension },
+      { role: 'axiom_concept', label: 'Axioms & @CONCEPT', axis: 'taxonomic', color: ROLE_COLORS.axiom_concept },
+      { role: 'empirical_claim', label: 'Empirical Claims', axis: 'epistemic', color: ROLE_COLORS.empirical_claim },
+      { role: 'causal_mechanism', label: 'Causal Mechanisms', axis: 'causal', color: ROLE_COLORS.causal_mechanism },
+      { role: 'action_plan', label: 'Thinking Trees & Plans', axis: 'causal', color: ROLE_COLORS.action_plan },
+      { role: 'epistemic_question', label: 'Epistemic [TBD] Frontier', axis: 'epistemic', color: ROLE_COLORS.epistemic_question },
+    ];
+
+    const activeNodes = km.filteredNodes.filter((n) => n.id !== 'ODIN-RUNE-ROOT-FE-SYD');
+
+    host.innerHTML = `
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(215px, 1fr)); gap:10px; padding:12px; width:100%; height:100%; overflow:auto; box-sizing:border-box; align-items:start;">
+        ${columns
+          .map((col) => {
+            const colItems = activeNodes
+              .filter((n) => (n.epistemicRole || 'empirical_claim') === col.role)
+              .sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1))
+              .slice(0, 24);
+            return `
+              <div class="panel-card" style="border-top:3px solid ${col.color}; padding:9px; display:flex; flex-direction:column; gap:7px; min-height:180px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
+                  <strong style="font-size:12px; color:${col.color};">${escapeHtml(col.label)}</strong>
+                  <span class="pill" style="font-size:9.5px;">${colItems.length}</span>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                  ${
+                    colItems.length === 0
+                      ? `<div class="muted" style="font-size:10.5px; padding:8px 0;">No nodes in this pillar.</div>`
+                      : colItems
+                          .map((n) => {
+                            const isSel = km.selectedNodeId === n.id;
+                            const isThesisPreview = n.kind === 'thesis_preview';
+                            return `
+                              <div class="telemetry-block" data-kanban-node="${escapeHtml(n.id)}" style="padding:7px 8px; cursor:pointer; border:1px solid ${isSel ? '#f8fafc' : 'rgba(148,163,184,0.18)'}; background:${isThesisPreview ? 'rgba(16,185,129,0.12)' : 'rgba(15,23,42,0.65)'};">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
+                                  <strong style="font-size:11.5px; color:#f8fafc;">${escapeHtml(n.label)}</strong>
+                                  <span class="pill gold" style="font-size:9px; padding:0 5px;">${escapeHtml(n.sig)}</span>
+                                </div>
+                                ${n.summary ? `<div class="muted" style="font-size:10.5px; margin-top:3px; line-height:1.3;">${escapeHtml(n.summary.slice(0, 110))}</div>` : ''}
+                                ${n.muninnAnnotation ? `<div style="font-size:9.5px; color:#67e8f9; margin-top:3px;">${escapeHtml(n.muninnAnnotation)}</div>` : ''}
+                                ${
+                                  n.tags?.length
+                                    ? `<div style="display:flex; gap:3px; flex-wrap:wrap; margin-top:4px;">${n.tags
+                                        .slice(0, 4)
+                                        .map((t) => `<span class="pill" style="font-size:8.5px; padding:0 4px;">${escapeHtml(t)}</span>`)
+                                        .join('')}</div>`
+                                    : ''
+                                }
+                                ${
+                                  isThesisPreview
+                                    ? `<div class="row" style="gap:4px; margin-top:5px;">
+                                        <button type="button" class="sm emerald" style="font-size:9.5px; padding:1px 6px;" data-km-promote-thesis="${escapeHtml(n.thesisProposalId || n.id)}">✓ Solidify Card</button>
+                                        <button type="button" class="sm crimson" style="font-size:9.5px; padding:1px 6px;" data-km-dismiss-thesis="${escapeHtml(n.thesisProposalId || n.id)}">Dismiss</button>
+                                      </div>`
+                                    : ''
+                                }
+                              </div>
+                            `;
+                          })
+                          .join('')
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+
+    host.querySelectorAll('[data-kanban-node]').forEach((cardEl) => {
+      cardEl.addEventListener('click', (ev) => {
+        if (ev.target.closest('button')) return;
+        km.selectedNodeId = cardEl.getAttribute('data-kanban-node');
+        km.selectedSig = null;
+        km.selectedRibbon = null;
+        renderInspector();
+        renderEpistemicKanbanLens();
+      });
+    });
+
+    host.querySelectorAll('[data-km-promote-thesis]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        promoteOrDismissThesis(btn.getAttribute('data-km-promote-thesis'), 'promote');
+      });
+    });
+    host.querySelectorAll('[data-km-dismiss-thesis]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        promoteOrDismissThesis(btn.getAttribute('data-km-dismiss-thesis'), 'dismiss');
+      });
+    });
+  }
+
   // ── Inspector Rail Renderer ─────────────────────────────────────────────────
 
   function renderInspector() {
@@ -1376,10 +1673,20 @@
           <div class="whisper-meta-chips">
             <span class="pill gold">${escapeHtml(n.sig)} • ${escapeHtml(n.sigLabel)}</span>
             <span class="pill cyan">${escapeHtml(n.kind)}</span>
+            ${n.roleLabel ? `<span class="pill emerald">${escapeHtml(n.roleLabel)}</span>` : ''}
             ${n.pos ? `<span class="pill">${escapeHtml(n.pos)}</span>` : ''}
             <span class="pill ${n.boundaryState === 'sealed' ? 'crimson' : 'safe'}">${escapeHtml(n.boundaryState)}</span>
           </div>
+          ${n.muninnAnnotation ? `<div style="font-size:11px; color:#67e8f9;">${escapeHtml(n.muninnAnnotation)}</div>` : ''}
           ${n.summary ? `<div style="font-size:12px; color:#e2e8f0; line-height:1.45;">${escapeHtml(n.summary)}</div>` : ''}
+          ${
+            n.kind === 'thesis_preview'
+              ? `<div class="row" style="gap:6px; margin-top:4px;">
+                  <button id="km-insp-promote-thesis" class="emerald sm" type="button" style="flex:1;">✓ Solidify Thesis → Vault Card</button>
+                  <button id="km-insp-dismiss-thesis" class="crimson sm" type="button">Dismiss</button>
+                </div>`
+              : ''
+          }
           <div>
             <div style="display:flex; justify-content:space-between; font-size:10.5px; margin-bottom:3px;">
               <span class="muted">Template Coverage (${escapeHtml(n.templateId || 'none')})</span>
@@ -1450,6 +1757,12 @@
       document.getElementById('km-insp-deselect')?.addEventListener('click', () => {
         const wasEgo = km.egoOnly;
         resetToOverview({ clearFilters: false, switchToConstellation: false, refit: wasEgo });
+      });
+      document.getElementById('km-insp-promote-thesis')?.addEventListener('click', () => {
+        promoteOrDismissThesis(n.thesisProposalId || n.id, 'promote');
+      });
+      document.getElementById('km-insp-dismiss-thesis')?.addEventListener('click', () => {
+        promoteOrDismissThesis(n.thesisProposalId || n.id, 'dismiss');
       });
       document.getElementById('km-btn-path-a')?.addEventListener('click', () => {
         km.pathStartId = n.id;
@@ -1769,16 +2082,30 @@
     const host = document.getElementById('kmap-svg-host');
     if (!canvas || !host) return;
 
+    const synthStatus = document.getElementById('kmap-synth-status');
+    if (synthStatus && km.data) {
+      const stCnt = km.data.stagedTheses?.length ?? 0;
+      const clCnt = km.data.synthesisClusters?.length ?? 0;
+      const modeLbl = (km.data.passiveSynthesisMode || 'manual').toUpperCase();
+      synthStatus.textContent = `${modeLbl} • ${stCnt} staged thesis · ${clCnt} resonant cluster(s)`;
+    }
+    const synthModeSel = document.getElementById('kmap-synth-mode');
+    if (synthModeSel && km.data?.passiveSynthesisMode) {
+      synthModeSel.value = km.data.passiveSynthesisMode;
+    }
+
     if (km.lens === 'constellation') {
       canvas.style.display = 'block';
       host.style.display = 'none';
       renderConstellationNow();
     } else {
       canvas.style.display = 'none';
-      host.style.display = km.lens === 'atlas' ? 'block' : 'flex';
+      host.style.display = km.lens === 'atlas' || km.lens === 'tiling' || km.lens === 'kanban' ? 'block' : 'flex';
       if (km.lens === 'sunburst') renderSunburst();
       else if (km.lens === 'atlas') renderSigAtlas();
       else if (km.lens === 'chord') renderChordDiagram();
+      else if (km.lens === 'tiling') renderBspTilingLens();
+      else if (km.lens === 'kanban') renderEpistemicKanbanLens();
     }
   }
 
@@ -1786,7 +2113,9 @@
     stopAnimationLoop();
     km.draggingNode = null;
     km.panning = false;
-    km.lens = ['constellation', 'sunburst', 'atlas', 'chord'].includes(nextLens) ? nextLens : 'constellation';
+    km.lens = ['constellation', 'sunburst', 'atlas', 'chord', 'tiling', 'kanban'].includes(nextLens)
+      ? nextLens
+      : 'constellation';
     document.querySelectorAll('[data-kmap-lens]').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-kmap-lens') === km.lens);
     });
@@ -2101,6 +2430,102 @@
 
     document.getElementById('kmap-btn-export-png')?.addEventListener('click', exportPng);
     document.getElementById('kmap-btn-export-json')?.addEventListener('click', exportJson);
+
+    document.getElementById('kmap-synth-mode')?.addEventListener('change', async (e) => {
+      const mode = e.target.value === 'passive' ? 'passive' : 'manual';
+      const { observer, role } = getObs();
+      const res = await fetch('/api/synthesis/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, observer, role }),
+      }).then((r) => r.json());
+      if (res.state) window.OdinObservatory?.applyState?.(res.state, false);
+      await fetchKnowledgeMap({ preservePositions: true });
+      notifyToast(
+        `In-House Synthesis: ${mode.toUpperCase()}`,
+        'ok',
+        mode === 'passive'
+          ? 'Passive neuro-symbolic cluster & thesis synthesis active.'
+          : 'Switched to manual synthesis trigger.',
+      );
+    });
+
+    document.getElementById('kmap-btn-ingest-thought')?.addEventListener('click', async () => {
+      const inp = document.getElementById('kmap-thought-input');
+      const text = inp?.value?.trim() || '';
+      if (!text) {
+        notifyToast('Enter a Thought or Claim First', 'info');
+        return;
+      }
+      const { observer, role } = getObs();
+      const res = await fetch('/api/synthesis/ingest-thought', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, observer, role }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        notifyToast('Ingest Failed', 'error', res.error || 'Could not ingest thought.');
+        return;
+      }
+      if (inp) inp.value = '';
+      if (res.state) window.OdinObservatory?.applyState?.(res.state, true);
+      await fetchKnowledgeMap({ preservePositions: true });
+      if (res.cardNuid && km.nodesById.has(res.cardNuid)) {
+        km.selectedNodeId = res.cardNuid;
+        renderInspector();
+        renderActiveLens();
+      }
+      notifyToast(
+        `Ingested: ${res.title} (${res.sig})`,
+        'ok',
+        `${res.roleLabel} • +${res.tags?.length ?? 0} tags • ${res.edgesCreated ?? 0} link(s)`,
+      );
+    });
+
+    document.getElementById('kmap-btn-synthesize')?.addEventListener('click', async () => {
+      const { observer, role } = getObs();
+      const selectedNuids = [];
+      if (km.selectedNodeId && km.nodesById.get(km.selectedNodeId)?.nuid) {
+        selectedNuids.push(km.nodesById.get(km.selectedNodeId).nuid);
+      }
+      if (km.pathStartId && km.nodesById.get(km.pathStartId)?.nuid && !selectedNuids.includes(km.nodesById.get(km.pathStartId).nuid)) {
+        selectedNuids.push(km.nodesById.get(km.pathStartId).nuid);
+      }
+      if (km.pathEndId && km.nodesById.get(km.pathEndId)?.nuid && !selectedNuids.includes(km.nodesById.get(km.pathEndId).nuid)) {
+        selectedNuids.push(km.nodesById.get(km.pathEndId).nuid);
+      }
+      const res = await fetch('/api/synthesis/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          selectedNuids: selectedNuids.length >= 2 ? selectedNuids : [],
+          commitMode: 'stage',
+          useLoopbackLm: false,
+          maxNew: 2,
+          observer,
+          role,
+        }),
+      }).then((r) => r.json());
+      if (res.state) window.OdinObservatory?.applyState?.(res.state, false);
+      await fetchKnowledgeMap({ preservePositions: true });
+      const firstStaged = res.staged?.[0] ?? res.stagedTheses?.[0];
+      if (firstStaged && km.nodesById.has(firstStaged.id)) {
+        km.selectedNodeId = firstStaged.id;
+        if (km.lens !== 'tiling' && km.lens !== 'kanban') {
+          setLens('tiling');
+        } else {
+          renderInspector();
+          renderActiveLens();
+        }
+      }
+      notifyToast(
+        'In-House Thesis Synthesized',
+        (res.staged?.length ?? 0) > 0 ? 'ok' : 'info',
+        firstStaged
+          ? `Staged "${firstStaged.title}" (${firstStaged.sig}) — click Solidify to commit to Vault.`
+          : `Scanned ${res.discoveredClusters ?? 0} cluster(s).`,
+      );
+    });
 
     document.getElementById('kmap-btn-reconcile')?.addEventListener('click', async () => {
       try {

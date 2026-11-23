@@ -3,6 +3,7 @@
 
 import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
 import { getDefaultTemplateForSig, listTemplateFields } from '../cards/templateRegistry';
+import { isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord } from '../persistence/store';
 import {
   defaultRootSynsetForPos,
@@ -71,6 +72,8 @@ export interface ReconciliationProposal {
       value: string;
       mode: 'fill_tbd' | 'merge_list' | 'append_note';
     };
+    appendTags?: string[];
+    appendContextCues?: string[];
     contradiction?: {
       severity: 'high' | 'medium';
       conflictType:
@@ -277,6 +280,11 @@ function isBadHypernymTerm(
 ): boolean {
   const clean = term.trim().toLowerCase();
   if (!clean || clean.length < 2) return true;
+  const posRootId = defaultRootSynsetForPos(pos);
+  const posRootLemma = posRootId.split('.')[0] || 'entity';
+  if (clean === posRootLemma || clean === posRootId || RECONCILE_ROOT_IDS.has(clean)) {
+    return false;
+  }
   if (RECONCILE_STOPWORDS.has(clean)) return true;
   if (!CLOSED_CLASS_POS.has(pos)) {
     const allSyns = lexicon.lookupSynsetsForWord(clean);
@@ -440,7 +448,7 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
 
   for (const card of activeCards) {
     cardByNuid.set(card.nuid, card);
-    if (card.nuid === 'ODIN-RUNE-ROOT-FE-SYD' || String(card.sig || card.type).toUpperCase() === 'RUNE') {
+    if (isSystemProtectedCard(card)) {
       continue;
     }
     const synId = typeof card.fields?.cpt_synset_id === 'string' ? card.fields.cpt_synset_id.trim().toLowerCase() : '';
@@ -589,7 +597,7 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
 
   // ── Pass 3 & Pass 4: Card Re-SIG, Contradictions, Auto-Links & Appends ──────
   for (const card of activeCards) {
-    if (card.nuid === 'ODIN-RUNE-ROOT-FE-SYD') continue;
+    if (isSystemProtectedCard(card)) continue;
     const curSig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
     if (curSig === 'RUNE') continue;
 
@@ -859,6 +867,71 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       }
     }
 
+    // 4C. Multi-Layer Semantic & Taxonomic Tag Backfill for Sparse Cards
+    const genericTagSet = new Set<string>([
+      'concept', 'noun', 'verb', 'adj', 'adv', 'pron', 'adp', 'prep', 'conj', 'det', 'intj',
+      'auto-hypernym', 'whisper-discovered', 'card', 'entity',
+    ]);
+    const normalizeTagToken = (rawTag: string): string => {
+      const low = String(rawTag ?? '').trim().toLowerCase();
+      if (!low) return '';
+      if (low.startsWith('part:')) {
+        const rest = low.slice(5).trim().replace(/\s+/g, '_');
+        return rest ? `part:${rest}` : '';
+      }
+      return low.replace(/\s+/g, '_');
+    };
+    const currentCardTags = (card.tags ?? []).map(normalizeTagToken).filter(Boolean);
+    const currentTagSet = new Set<string>(currentCardTags);
+    const substantiveTagCount = currentCardTags.filter((t) => !genericTagSet.has(t)).length;
+    if (substantiveTagCount < 3) {
+      const derivedTagging = input.lexicon.deriveSemanticTagsForSynset({
+        lemma: pairedSynset?.lemma ?? card.title,
+        pos: pairedSynset?.pos ?? rawPos ?? 'NOUN',
+        gloss: `${bodyText} ${pairedSynset?.gloss ?? ''}`.trim(),
+        sig: cls.confidence >= 0.85 && cls.sig !== 'CPT' ? cls.sig : curSig,
+        hypernymId:
+          pairedSynset?.hypernymId ??
+          (typeof card.fields?.cpt_hypernym === 'string' ? card.fields.cpt_hypernym : null),
+        meronymParts:
+          pairedSynset && pairedSynset.meronymPartIds.length > 0
+            ? pairedSynset.meronymPartIds
+            : splitCommaTerms(card.fields?.cpt_meronyms),
+        synonyms: pairedSynset?.synonyms ?? splitCommaTerms(card.fields?.cpt_synonyms),
+        existingTags: pairedSynset?.tags ?? [],
+        existingContextCues: pairedSynset?.contextCueTags ?? [],
+      });
+      const missingTags = derivedTagging.tags
+        .map(normalizeTagToken)
+        .filter((t) => Boolean(t) && !currentTagSet.has(t) && !genericTagSet.has(t));
+      if (missingTags.length >= 2) {
+        const tagSlice = missingTags.slice(0, 6);
+        pushProposal({
+          id: `append:${card.nuid}:odin_tags`,
+          kind: 'append_card_fact',
+          confidence: 0.91,
+          tier: assignConfidenceTier(0.91, highThreshold),
+          safeToAutoApply: true,
+          targetCardNuid: card.nuid,
+          ...(pairedSynset ? { targetSynsetId: pairedSynset.id } : {}),
+          targetTitle: card.title,
+          summary: `Enrich semantic tags on "${card.title}": +${tagSlice.join(', ')}`,
+          evidence: [
+            `Derived from Yggdrasil taxonomic lineage, SIG domain (${curSig}), and gloss keywords (${substantiveTagCount} substantive tag(s) currently present)`,
+          ],
+          payload: {
+            appendField: {
+              fieldKey: 'odin_tags',
+              value: tagSlice.join(', '),
+              mode: 'merge_list',
+            },
+            appendTags: tagSlice,
+            appendContextCues: derivedTagging.contextCueTags.slice(0, 8),
+          },
+        });
+      }
+    }
+
     // Check incomplete template fields with links_to against discovered/existing linked cards
     const tplId =
       typeof card.templateId === 'string' && card.templateId.trim()
@@ -922,6 +995,35 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
     if (!w || !w.whisperId) continue;
     const normPos = normalizeLexicalPos(String(w.pos ?? 'NOUN')) ?? 'NOUN';
 
+    // 5A.0 Dismiss staged whispers targeting system-protected cards or reserved SIG/Pantheon terms
+    const targetSystemCard = w.targetNuid ? cardByNuid.get(w.targetNuid) : undefined;
+    const hasReservedTarget =
+      isSystemProtectedCard(targetSystemCard) ||
+      (w.kind === 'lexical_gap' && Boolean(w.lemma) && isReservedSigOrSystemRef(w.lemma!, { strictUppercaseSig: false })) ||
+      (w.kind === 'unlinked_mention' && Boolean(w.title) && isReservedSigOrSystemRef(w.title!, { strictUppercaseSig: true }));
+    if (hasReservedTarget) {
+      pushProposal({
+        id: `whisper:resolved:${w.whisperId}`,
+        kind: 'whisper_fact_check',
+        confidence: 0.98,
+        tier: 'high',
+        safeToAutoApply: true,
+        sourceWhisperId: w.whisperId,
+        targetTitle: w.lemma || w.title || w.whisperId,
+        summary: `Dismiss system/reserved-term whisper "${w.lemma || w.title || w.whisperId}"`,
+        evidence: ['Protected Odin system cards, SIG codes, and Pantheon terms are excluded from world-lore whispers'],
+        payload: {
+          whisperAction: 'dismiss_resolved',
+          contradiction: {
+            severity: 'medium',
+            conflictType: 'stale_whisper_resolved',
+            opposingTokens: [],
+          },
+        },
+      });
+      continue;
+    }
+
     // 5A. Check if whisper was already resolved in canon since staging
     if (w.kind === 'lexical_gap' && w.lemma) {
       const existingKnown = input.lexicon.lookupSynsetsForWord(w.lemma.trim().toLowerCase()).filter((s) => !isSyntheticStub(s));
@@ -975,9 +1077,13 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       }
     }
 
-    // 5B. Check staged whisper for closed-class / bad hypernym
-    if (w.hypernym && isBadHypernymTerm(w.hypernym, normPos, input.lexicon)) {
-      const cleanRootHyp = defaultRootSynsetForPos(normPos).split('.')[0] || 'entity';
+    // 5B. Check staged whisper for closed-class / bad hypernym (never repair a canonical POS root into itself)
+    const cleanRootHyp = defaultRootSynsetForPos(normPos).split('.')[0] || 'entity';
+    if (
+      w.hypernym &&
+      w.hypernym.trim().toLowerCase() !== cleanRootHyp &&
+      isBadHypernymTerm(w.hypernym, normPos, input.lexicon)
+    ) {
       pushProposal({
         id: `whisper:bad-hyp:${w.whisperId}`,
         kind: 'whisper_fact_check',

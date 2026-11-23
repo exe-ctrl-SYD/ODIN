@@ -637,8 +637,8 @@
                   </div>
                 </div>
                 <label style="font-size:11px; display:flex; align-items:center; gap:6px; cursor:pointer;">
-                  <input id="sleep-use-lm" type="checkbox" />
-                  Resolve Whispers via Loopback LM (fact-checked before promote)
+                  <input id="sleep-use-lm" type="checkbox" checked />
+                  Run on Main Whisper Queue (#1 → #N via Loopback LM, fact-checked)
                 </label>
                 <div id="sleep-usage-bar" class="muted" style="font-size:10.5px;">DB: -- • Idle</div>
                 <div class="row" style="gap:6px;">
@@ -680,26 +680,30 @@
 
               <div class="panel-card">
                 <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
-                  <div class="row" style="gap:8px; align-items:center;">
-                    <span class="panel-title">Active Whispers Queue</span>
+                  <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
+                    <span class="panel-title">Grouped Whispers &amp; Main Linear Queue</span>
                     <span id="wh-active-count" class="pill gold">0 active</span>
+                    <span id="wh-lm-mutex-pill" class="pill safe" title="Global Single-Flight Loopback LM Lock (MaxConcurrency = 1)">LM Lock: Idle</span>
                   </div>
                   <div class="row" style="gap:6px; flex-wrap:wrap;">
                     <select id="wh-filter" style="min-width:165px;">
-                      <option value="all">All Whispers</option>
-                      <option value="missing_sig_field">Missing SIG Questions</option>
-                      <option value="lexical_gap">Lexical Gaps (Words)</option>
-                      <option value="synset_enrichment">Synset Enrichment</option>
-                      <option value="unlinked_mention">Unlinked [[Mentions]]</option>
-                      <option value="contradiction">Contradictions</option>
-                      <option value="tbd_field">Legacy [TBD] Fields</option>
+                      <option value="all">All Whispers (Linear Feed)</option>
+                      <option value="sig_questions">1. SIG &amp; [TBD] Questions</option>
+                      <option value="synset_enrichment">2. Synset Enrichments</option>
+                      <option value="lexical_gap">3. Lexical Gaps (Words)</option>
+                      <option value="unlinked_mention">4. Unlinked [[Mentions]]</option>
+                      <option value="fact_check">5. Fact-Checks &amp; Conflicts</option>
                       <option value="staged">Staged Proposals</option>
+                      <option value="deferred">Deferred / Quarantined</option>
                     </select>
+                    <button id="wh-btn-reset-deferred" class="sm gold" style="display:none;" title="Move quarantined/unresolved whispers back into the Main Linear Queue">Re-Queue Deferred</button>
                     <button id="wh-btn-resolve-selected" class="sm cyan">Ask LM on Checked</button>
                     <button id="wh-btn-approve-all" class="sm emerald">Approve All Staged</button>
                     <button id="wh-btn-dismiss-selected" class="sm crimson">Dismiss Checked</button>
                   </div>
                 </div>
+                <div id="wh-group-feeders" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:6px; margin-top:8px;"></div>
+                <div id="wh-linear-queue-strip" class="telemetry-block" style="margin-top:8px; padding:7px 10px;"></div>
                 <div id="wh-list" style="display:flex; flex-direction:column; gap:8px; margin-top:8px;"></div>
               </div>
             </div>
@@ -794,7 +798,26 @@
                 <button type="button" class="mode-seg" data-kmap-lens="sunburst" title="Zoomable concentric radial taxonomy tree of Yggdrasil">Yggdrasil Tree</button>
                 <button type="button" class="mode-seg" data-kmap-lens="atlas" title="Domain cluster tiles with template &amp; epistemic coverage bars">SIG Atlas</button>
                 <button type="button" class="mode-seg" data-kmap-lens="chord" title="Cross-SIG relationship flow chords across cognitive domains">Relation Chord</button>
+                <button type="button" class="mode-seg" data-kmap-lens="tiling" title="In-house Binary Space Partitioned (BSP) spatial cognitive canvas sized by salience &amp; tension">BSP Tiling</button>
+                <button type="button" class="mode-seg" data-kmap-lens="kanban" title="7 native Odin Epistemic Role columns (Axioms, Claims, [TBD], Mechanisms, Tensions, Plans, Theses)">Epistemic Kanban</button>
               </div>
+            </div>
+
+            <div class="panel-card" id="kmap-synthesis-card">
+              <div class="panel-header">
+                <span class="panel-title">In-House Idea Synthesis</span>
+                <select id="kmap-synth-mode" style="font-size:10.5px; padding:2px 6px; width:auto;" title="Manual vs Passive background cognitive synthesis">
+                  <option value="manual">Manual Mode</option>
+                  <option value="passive">Passive Mode</option>
+                </select>
+              </div>
+              <div class="muted" style="font-size:10.5px;">Ingest thoughts directly through Textacy + Yggdrasil 9-POS and weave emergent Theses via Scored Tracery &amp; antonym dialectics.</div>
+              <textarea id="kmap-thought-input" rows="2" style="width:100%;" placeholder="Drop a thought, claim, question, or [[A]] >>rel>> [[B]]..."></textarea>
+              <div class="row" style="gap:6px;">
+                <button id="kmap-btn-ingest-thought" class="sm teal" type="button" style="flex:1;">+ Ingest to Canvas</button>
+                <button id="kmap-btn-synthesize" class="sm gold" type="button" style="flex:1;" title="Weave emergent Thesis across selected node(s) or top unbridged cluster">Synthesize Thesis</button>
+              </div>
+              <div id="kmap-synth-status" class="muted" style="font-size:10.5px;">Ready • 0 staged theses</div>
             </div>
 
             <div class="panel-card">
@@ -816,6 +839,7 @@
                   <label class="field-label" for="kmap-color-by">Color By</label>
                   <select id="kmap-color-by" style="width:100%;">
                     <option value="category">SIG Domain Category</option>
+                    <option value="role">Epistemic Role (7 Pillars)</option>
                     <option value="kind">Node Kind (Card/Syn/Gap)</option>
                     <option value="boundary">Heimdall Boundary</option>
                     <option value="completeness">Template Coverage</option>

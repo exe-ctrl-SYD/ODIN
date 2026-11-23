@@ -179,7 +179,7 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   FAS: ['fashion', 'attire', 'clothing', 'garments', 'regalia', 'fashion style', 'dress style', 'apparel', 'dress code', 'armor aesthetic', 'costume'],
   CUI: ['culinary', 'food', 'cuisine', 'delicacy', 'beverage', 'feast', 'brew', 'ration', 'tavern food', 'gastronomy', 'dish', 'meal', 'recipe', 'snack', 'tortilla', 'bread', 'meat', 'cheese', 'fruit', 'vegetable', 'spice', 'soup', 'stew', 'dessert', 'ingredient', 'street food'],
   ART: ['art', 'music', 'theater', 'sculpture', 'painting', 'literature', 'hymn', 'masterpiece', 'song', 'performance'],
-  LAN: ['language', 'dialect', 'script', 'lexicon', 'tongue', 'runes', 'phonetics', 'alphabet', 'glyphs', 'linguistics', 'grammar', 'syntax', 'semantics', 'vocabulary', 'morphology', 'etymology'],
+  LAN: ['language', 'dialect', 'script', 'lexicon', 'tongue', 'runes', 'phonetics', 'alphabet', 'glyphs', 'linguistics', 'grammar', 'syntax', 'semantics', 'vocabulary', 'morphology', 'etymology', 'conjunction', 'determiner', 'pronoun', 'preposition', 'interjection', 'adjective', 'adverb', 'clause', 'subordinate', 'coordinating', 'demonstrative', 'singular', 'plural', 'sentence', 'phrase', 'phonology', 'phoneme', 'morpheme', 'syllable', 'inflection', 'participle', 'orthography', 'pragmatics'],
 
   // Magic & Items
   MGS: ['magic system', 'mana', 'aether', 'weave', 'spellcraft', 'sorcery', 'arcana', 'rules of magic', 'magical source'],
@@ -202,7 +202,7 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   NAR: ['narrative blueprint', 'narrative structure', 'plot outline', 'storyline', 'premise', 'central conflict', 'inciting incident'],
   ARC: ['character arc', 'growth', 'transformation', 'fall', 'redemption', 'internal struggle', 'climax arc', 'catharsis'],
   EVO: ['world evolution', 'timeline', 'world progress', 'shift', 'turning point', 'age of upheaval', 'historical transition'],
-  CHP: ['chapter planning', 'chapter', 'act', 'prologue', 'epilogue', 'chronicle', 'session recap', 'book 1', 'book 2', 'interlude', 'synopsis goal', 'key events pacing'],
+  CHP: ['chapter planning', 'chapter', 'act i', 'act ii', 'act iii', 'story act', 'three-act', 'prologue', 'epilogue', 'chronicle', 'session recap', 'book 1', 'book 2', 'interlude', 'synopsis goal', 'key events pacing'],
   SCN: ['scene', 'beat', 'climax', 'confrontation', 'negotiation', 'showdown', 'cliffhanger', 'dialogue scene', 'dramatic beat'],
   THM: ['theme', 'motif', 'symbolism', 'leitmotif', 'allegory', 'central thesis', 'subtext', 'thematic resonance'],
 
@@ -631,6 +631,8 @@ export interface ClassifyInput {
   body?: string;
   pos?: LexicalPos;
   ignoreSelfLexicalSig?: boolean;
+  /** When true (general lexical concepts), require stronger domain evidence (>=12 raw pts & >=0.72 conf) before leaving CPT. */
+  lexicalConceptMode?: boolean;
 }
 
 const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
@@ -673,7 +675,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       scores.set(upperTag, (scores.get(upperTag) || 0) + 50.0);
     } else if (ALIAS_TO_SIG[tag]) {
       const sig = ALIAS_TO_SIG[tag];
-      scores.set(sig, (scores.get(sig) || 0) + 32.0);
+      const tagAliasWeight = tag === 'concept' ? 4.0 : 32.0;
+      scores.set(sig, (scores.get(sig) || 0) + tagAliasWeight);
     } else {
       // Check master tag library semantic classification (balanced guidance)
       const master = lookupMasterTag(tag);
@@ -798,7 +801,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   }
 
   // 5a. Title & Path Specific Lexical Triggers (Moderated Additive Cues: 18.0 to 60.0)
-  if (/^(chapter|act|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
+  if (/^(chapter|act\s+(?:\d+|[ivx]+)|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
     scores.set('CHP', (scores.get('CHP') || 0) + 34.0);
   }
   if (/species description template|race description template|species template|race template|the loom of life/i.test(lowerTitle) || /species description template|race description template|species template|race template|the loom of life/i.test(lowerBody)) {
@@ -931,7 +934,13 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     }
   }
 
-  // 6. Whole-Word Keyword Overlap (TF Scoring)
+  // 6. Whole-Word Keyword Overlap (TF Scoring) + Direct Domain Title Match Bonus
+  const AMBIGUOUS_TITLE_KW_EXCLUSIONS = new Set([
+    'act', 'order', 'group', 'class', 'rule', 'condition', 'state', 'source',
+    'point', 'range', 'scope', 'level', 'index', 'record', 'note', 'term',
+    'item', 'plan', 'task', 'role', 'mind', 'core', 'root', 'link', 'power',
+    'force', 'theme', 'scene',
+  ]);
   const explicitMetaIntent = /\b(overview|guide|checklist)\b/.test(`${lowerTitle} ${lowerType} ${lowerTags.join(' ')}`);
   const paddedText = ` ${combinedText.replace(/[^a-z0-9]+/g, ' ').trim()} `;
   for (const sigMeta of ALL_SIGS) {
@@ -941,6 +950,21 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       if (kwNorm.length < 3) continue;
       if (paddedText.includes(` ${kwNorm} `)) {
         kwScore += kwNorm.length > 5 ? 2.5 : 1.2;
+      }
+    }
+    if (
+      lowerTitle.length >= 4 &&
+      !AMBIGUOUS_TITLE_KW_EXCLUSIONS.has(lowerTitle) &&
+      !META_GUIDE_SIGS.has(sigMeta.sig) &&
+      sigMeta.sig !== 'LOR' &&
+      sigMeta.sig !== 'CPT' &&
+      sigMeta.category !== 'TTRPG Homebrew' &&
+      sigMeta.category !== 'Game Design (TTRPG)' &&
+      Object.prototype.hasOwnProperty.call(SIG_CUSTOM_KEYWORDS, sigMeta.sig)
+    ) {
+      const customList = SIG_CUSTOM_KEYWORDS[sigMeta.sig];
+      if (customList.some((kw) => kw.toLowerCase() === lowerTitle)) {
+        kwScore += 14.0;
       }
     }
     if (kwScore > 0) {
@@ -962,20 +986,28 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const bestEntry = sorted[0];
   const maxScore = Math.max(bestEntry[1], 1.0);
 
-  // Pick best or default to 'CPT' (for non-noun lexical POS) / 'LOR' (for general cards)
-  const chosenSig = (
-    bestEntry[1] > (hasNonNounGuard ? 8.0 : 0)
-      ? bestEntry[0]
-      : hasNonNounGuard
-        ? 'CPT'
-        : 'LOR'
-  ).toUpperCase();
-  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get('LOR')!;
-
   // Confidence calculation using softmax-like separation between 1st and 2nd
   const secondScore = sorted[1] ? sorted[1][1] : 0;
   const rawConfidence = bestEntry[1] > 40 ? 0.95 : Math.min(0.95, 0.4 + (bestEntry[1] - secondScore) / 40);
   const confidence = Math.max(0.5, Math.min(0.99, rawConfidence));
+
+  // Pick best or default to 'CPT' (for non-noun lexical POS / weak lexical concepts) or 'LOR' (for general cards)
+  const isWeakLexicalConcept = Boolean(
+    input.lexicalConceptMode &&
+    !SIG_LOOKUP.has(normType) &&
+    !ALIAS_TO_SIG[lowerType] &&
+    (bestEntry[1] < 12.0 || confidence < 0.72),
+  );
+  const chosenSig = (
+    isWeakLexicalConcept
+      ? 'CPT'
+      : bestEntry[1] > (hasNonNounGuard ? 8.0 : 0)
+        ? bestEntry[0]
+        : hasNonNounGuard || input.lexicalConceptMode
+          ? 'CPT'
+          : 'LOR'
+  ).toUpperCase();
+  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get('LOR')!;
 
   const topCandidates = sorted
     .filter(([sig]) => SIG_LOOKUP.has(sig))

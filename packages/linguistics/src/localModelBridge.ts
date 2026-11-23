@@ -10,6 +10,8 @@ import {
   executeLoreGraphQuery,
   extractGraphWalkPromptParts,
   getDefaultYggdrasilLexicon,
+  isNuidOrLoreDirective,
+  isReservedSigOrSystemRef,
   normalizeLexicalPos,
   parseAllLoreScriptQueryDirectives,
   parseFinalAnswerList,
@@ -42,6 +44,134 @@ export function isLoopbackEndpoint(rawUrl: string): boolean {
     return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
+  }
+}
+
+// ── Global Loopback LM Single-Flight Mutex & Priority FIFO Queue ──────────────
+
+export type LoopbackLmPriority = 'high' | 'normal' | 'passive';
+
+export interface LoopbackLmLockMeta {
+  source: string;
+  label: string;
+  priority?: LoopbackLmPriority;
+}
+
+export interface LoopbackLmMutexStatus {
+  inFlight: boolean;
+  activeSource: string | null;
+  activeLabel: string | null;
+  startedAt: number | null;
+  queueDepth: number;
+  queuedItems: Array<{ id: string; source: string; label: string; priority: LoopbackLmPriority }>;
+  totalCompleted: number;
+  maxConcurrentObserved: number;
+  lastError: string | null;
+}
+
+interface LoopbackQueueWaiter {
+  id: string;
+  source: string;
+  label: string;
+  priority: LoopbackLmPriority;
+  priorityRank: number;
+  enqueuedSeq: number;
+  grant: () => void;
+}
+
+const PRIORITY_RANK: Record<LoopbackLmPriority, number> = {
+  high: 3,
+  normal: 2,
+  passive: 1,
+};
+
+const loopbackMutexState = {
+  inFlight: false,
+  activeCount: 0,
+  maxConcurrentObserved: 0,
+  activeSource: null as string | null,
+  activeLabel: null as string | null,
+  startedAt: null as number | null,
+  seqCounter: 0,
+  totalCompleted: 0,
+  lastError: null as string | null,
+  waiters: [] as LoopbackQueueWaiter[],
+};
+
+export function getLoopbackLmMutexStatus(): LoopbackLmMutexStatus {
+  return {
+    inFlight: loopbackMutexState.inFlight,
+    activeSource: loopbackMutexState.activeSource,
+    activeLabel: loopbackMutexState.activeLabel,
+    startedAt: loopbackMutexState.startedAt,
+    queueDepth: loopbackMutexState.waiters.length,
+    queuedItems: loopbackMutexState.waiters.slice(0, 12).map((w) => ({
+      id: w.id,
+      source: w.source,
+      label: w.label,
+      priority: w.priority,
+    })),
+    totalCompleted: loopbackMutexState.totalCompleted,
+    maxConcurrentObserved: loopbackMutexState.maxConcurrentObserved,
+    lastError: loopbackMutexState.lastError,
+  };
+}
+
+/**
+ * Serializes all local loopback LM requests through a single-flight priority FIFO lock
+ * so two LM requests can never fire concurrently against Ollama or OpenAI-compat servers.
+ */
+export async function withLoopbackLmLock<T>(
+  meta: LoopbackLmLockMeta,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const priority: LoopbackLmPriority = meta.priority ?? 'normal';
+  const seq = (loopbackMutexState.seqCounter += 1);
+  const id = `lm-lock-${seq}`;
+
+  if (loopbackMutexState.inFlight) {
+    await new Promise<void>((resolve) => {
+      loopbackMutexState.waiters.push({
+        id,
+        source: meta.source,
+        label: meta.label,
+        priority,
+        priorityRank: PRIORITY_RANK[priority],
+        enqueuedSeq: seq,
+        grant: resolve,
+      });
+      loopbackMutexState.waiters.sort(
+        (a, b) => b.priorityRank - a.priorityRank || a.enqueuedSeq - b.enqueuedSeq,
+      );
+    });
+  }
+
+  loopbackMutexState.inFlight = true;
+  loopbackMutexState.activeCount += 1;
+  if (loopbackMutexState.activeCount > loopbackMutexState.maxConcurrentObserved) {
+    loopbackMutexState.maxConcurrentObserved = loopbackMutexState.activeCount;
+  }
+  loopbackMutexState.activeSource = meta.source;
+  loopbackMutexState.activeLabel = meta.label;
+  loopbackMutexState.startedAt = Date.now();
+
+  try {
+    return await fn();
+  } catch (err) {
+    loopbackMutexState.lastError = err instanceof Error ? err.message : String(err);
+    throw err;
+  } finally {
+    loopbackMutexState.activeCount = Math.max(0, loopbackMutexState.activeCount - 1);
+    loopbackMutexState.totalCompleted += 1;
+    const nextWaiter = loopbackMutexState.waiters.shift();
+    if (nextWaiter) {
+      nextWaiter.grant();
+    } else {
+      loopbackMutexState.inFlight = false;
+      loopbackMutexState.activeSource = null;
+      loopbackMutexState.activeLabel = null;
+      loopbackMutexState.startedAt = null;
+    }
   }
 }
 
@@ -89,49 +219,59 @@ export async function generateGroundedOrLoopback(
     ? `${req.loreContextText}\n\nUser Question: ${req.userPrompt}\nAnswer concisely using ONLY the grounded facts above:`
     : `${req.loreContextText}\n\n#VERIFIED_PLAN: ${(req.planSteps ?? []).join(' -> ')}\n#SEEDED_DRAFT: ${traceryResult.text}\nRewrite in one tight sentence preserving exact facts:`;
   const isOpenAi = req.apiFormat === 'openai-compat' || req.endpointUrl.includes('/chat/completions');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120_000);
+  const endpointUrl = req.endpointUrl;
 
   try {
-    const res = await fetch(req.endpointUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        isOpenAi
-          ? {
-            model: req.modelName ?? 'qwen2.5:0.5b',
-            messages: [
-              { role: 'system', content: systemText },
-              { role: 'user', content: userText },
-            ],
+    return await withLoopbackLmLock(
+      { source: 'tracery-synthesis', label: req.focalTitle || 'synthesis', priority: 'normal' },
+      async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 120_000);
+        try {
+          const res = await fetch(endpointUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              isOpenAi
+                ? {
+                  model: req.modelName ?? 'qwen2.5:0.5b',
+                  messages: [
+                    { role: 'system', content: systemText },
+                    { role: 'user', content: userText },
+                  ],
+                }
+                : {
+                  model: req.modelName ?? 'qwen2.5:0.5b',
+                  stream: false,
+                  system: systemText,
+                  prompt: userText,
+                },
+            ),
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
           }
-          : {
-            model: req.modelName ?? 'qwen2.5:0.5b',
-            stream: false,
-            system: systemText,
-            prompt: userText,
-          },
-      ),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const payload = (await res.json()) as {
-      response?: string;
-      text?: string;
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const prose = String(payload.response ?? payload.text ?? payload.choices?.[0]?.message?.content ?? '').trim();
-    if (!prose) {
-      throw new Error('Empty loopback model response');
-    }
-    return {
-      mode: 'loopback-slm',
-      prose,
-      endpoint: req.endpointUrl,
-      usedSymbols: traceryResult.usedSymbols,
-    };
+          const payload = (await res.json()) as {
+            response?: string;
+            text?: string;
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const prose = String(payload.response ?? payload.text ?? payload.choices?.[0]?.message?.content ?? '').trim();
+          if (!prose) {
+            throw new Error('Empty loopback model response');
+          }
+          return {
+            mode: 'loopback-slm' as const,
+            prose,
+            endpoint: endpointUrl,
+            usedSymbols: traceryResult.usedSymbols,
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    );
   } catch (err) {
     return {
       mode: 'offline-tracery',
@@ -139,8 +279,6 @@ export async function generateGroundedOrLoopback(
       usedSymbols: traceryResult.usedSymbols,
       fallbackReason: `Loopback SLM unavailable (${err instanceof Error ? err.message : String(err)}); used deterministic fallback.`,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1325,26 +1463,35 @@ export async function extractImplicitRelationsWithLoopback(
   ].join('\n');
 
   const isOpenAi = options.apiFormat === 'openai-compat' || endpointUrl.includes('/chat/completions');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
   try {
-    const resp = await fetch(endpointUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        isOpenAi
-          ? {
-            model: options.modelName || 'qwen2.5:0.5b',
-            messages: [{ role: 'user', content: prompt }],
-          }
-          : {
-            model: options.modelName || 'qwen2.5:0.5b',
-            prompt,
-            stream: false,
-          },
-      ),
-      signal: controller.signal,
-    });
+    const resp = await withLoopbackLmLock(
+      { source: 'pass2-extract', label: 'implicit-relations', priority: 'normal' },
+      async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+        try {
+          return await fetch(endpointUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              isOpenAi
+                ? {
+                  model: options.modelName || 'qwen2.5:0.5b',
+                  messages: [{ role: 'user', content: prompt }],
+                }
+                : {
+                  model: options.modelName || 'qwen2.5:0.5b',
+                  prompt,
+                  stream: false,
+                },
+            ),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    );
     if (!resp.ok) {
       return {
         mode: 'offline-deterministic',
@@ -1376,8 +1523,6 @@ export async function extractImplicitRelationsWithLoopback(
       tbdKeys: [...scaffold.tbdKeys],
       fallbackReason: err instanceof Error ? err.message : String(err),
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1392,6 +1537,8 @@ export interface LearnedConceptResult {
   definition?: string;
   meronyms?: string[];
   synonyms?: string[];
+  tags?: string[];
+  contextCueTags?: string[];
   violations?: string[];
   errorReason?: string;
   sftRecord?: {
@@ -1425,7 +1572,41 @@ const META_NOISE_MERONYMS = new Set([
   'noun', 'verb', 'adjective', 'adverb', 'pronoun', 'preposition', 'conjunction', 'determiner', 'interjection',
   'word', 'words', 'type', 'kind', 'sort', 'form', 'phase', 'component', 'element', 'concept', 'category',
   'object', 'thing', 'item', 'sense', 'term', 'entity',
+  'taxon', 'species', 'organism', 'classification', 'part', 'subpart', 'subcomponent',
 ]);
+
+/**
+ * Detects CJK/Cyrillic/Arabic/Hangul leakage, replacement glyphs, control chars,
+ * or stray non-ASCII leading diacritic corruption (e.g. `ļ Water...`) in English glosses.
+ */
+export function hasCorruptedOrForeignScript(text: string): boolean {
+  const s = String(text ?? '').trim();
+  if (!s) return false;
+  if (/[\uFFFD\x00-\x08\x0B\x0C\x0E-\x1F]/.test(s)) return true;
+  if (/[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(s)) {
+    return true;
+  }
+  if (/^[^\x20-\x7E]\s*[A-Za-z]{2,}/.test(s)) return true;
+  return false;
+}
+
+function inferPosFromGlossIfClashing(pos: LexicalPos, gloss: string): LexicalPos {
+  if (pos !== 'NOUN') return pos;
+  const g = String(gloss ?? '').trim();
+  if (/^(?:a|an|the)?\s*verb\s+(?:that|which|used|describing)\b/i.test(g) || /\bis\s+a\s+verb\b/i.test(g)) {
+    return 'VERB';
+  }
+  if (
+    /^(?:a|an|the)?\s*adjective\s+(?:that|which|used|describing)\b/i.test(g) ||
+    /^(?:having|capable\s+of|characterized\s+by|relating\s+to|pertaining\s+to|marked\s+by|belonging\s+to)\b/i.test(g)
+  ) {
+    return 'ADJ';
+  }
+  if (/^(?:a|an|the)?\s*adverb\s+(?:that|which|used)\b/i.test(g) || /^in\s+(?:a|an)\s+[a-z-]+\s+manner\b/i.test(g)) {
+    return 'ADV';
+  }
+  return pos;
+}
 
 export function sanitizeContextForPrompt(raw?: string): string {
   if (!raw) return '';
@@ -1448,11 +1629,15 @@ const GLOSS_FILLER_STOPWORDS = new Set([
 export function isMetaPlaceholderGloss(defText: string): boolean {
   const clean = String(defText ?? '').trim();
   if (!clean) return false;
+  if (/^\.{2,}\s*/.test(clean)) return true;
   if (/^(?:a|an|the)?\s*(?:noun|verb|adjective|adverb|pronoun|preposition|conjunction|determiner|interjection|word|term)\s+(?:or\s+\w+\s+)?that\s+represents\b/i.test(clean)) {
     return true;
   }
-  if (/^component\/phase\s+of\b/i.test(clean)) return true;
-  if (/^taxonomic\s+category\s+containing\b/i.test(clean)) return true;
+  if (/^(?:a|an|the)?\s*component\s*(?:\/|or)\s*phase\s+of\b/i.test(clean)) return true;
+  if (/^(?:a|an|the)?\s*taxonomic\s+category\b/i.test(clean)) return true;
+  if (/^(?:a|an|the)?\s*unlinked\s+reference\b/i.test(clean)) return true;
+  if (/^\[?[A-Z]{2,5}\]?\s+is\s+(?:an?\s+)?unlinked\s+reference\b/i.test(clean)) return true;
+  if (/@(?:lore_context|query|concept|act|task|method)\b|\b(?:odin\s+core|anchored\s+domain\s+nodes)\b/i.test(clean)) return true;
   if (/^a\s+specific\s+(?:object|concept|thing|entity|word)\s*\.?$/i.test(clean)) return true;
   if (/^(?:this\s+word\s+)?refers\s+to\s+(?:a|the)\s+(?:word|term)\s+used\b/i.test(clean)) return true;
   return false;
@@ -1707,6 +1892,14 @@ export async function learnUnknownConceptLoop(
   } = {},
 ): Promise<LearnedConceptResult> {
   const term = rawTerm.trim().toLowerCase();
+  if (isReservedSigOrSystemRef(term, { strictUppercaseSig: false })) {
+    return {
+      term,
+      status: 'rejected_by_verifier',
+      mode: 'yggdrasil-cache',
+      violations: ['Reserved Odin/SIG/system identifier cannot be defined as a lexical concept.'],
+    };
+  }
   const lexicon = getDefaultYggdrasilLexicon();
   const gap = lexicon.detectLexicalKnowledgeGap(term);
   if (!options.forceRefresh && !gap.isGap) {
@@ -1749,30 +1942,40 @@ export async function learnUnknownConceptLoop(
     };
 
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+    const endpointUrl = options.endpointUrl;
     try {
-      const resp = await fetch(options.endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isOpenAi
-            ? {
-              model: options.modelName || 'qwen2.5:0.5b',
-              messages: [{ role: 'user', content: prompt }],
-              temperature: 0.1,
-              max_tokens: 160,
-            }
-            : {
-              model: options.modelName || 'qwen2.5:0.5b',
-              prompt,
-              format: conceptSchema,
-              stream: false,
-              options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160 },
-            },
-        ),
-        signal: controller.signal,
-      });
+      const resp = await withLoopbackLmLock(
+        { source: 'learn-concept', label: term, priority: 'normal' },
+        async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+          try {
+            return await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(
+                isOpenAi
+                  ? {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    messages: [{ role: 'user', content: prompt }],
+                    temperature: 0.1,
+                    max_tokens: 160,
+                  }
+                  : {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    prompt,
+                    format: conceptSchema,
+                    stream: false,
+                    options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160 },
+                  },
+              ),
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      );
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
         errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
@@ -1807,8 +2010,6 @@ export async function learnUnknownConceptLoop(
       }
     } catch (err) {
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
-    } finally {
-      clearTimeout(timer);
     }
   } else if (!candidate) {
     errorReason = options.endpointUrl
@@ -1825,8 +2026,12 @@ export async function learnUnknownConceptLoop(
     };
   }
 
-  const pos: LexicalPos = normalizeLexicalPos(candidate.pos ?? 'noun') ?? 'NOUN';
+  const rawParsedPos: LexicalPos = normalizeLexicalPos(candidate.pos ?? 'noun') ?? 'NOUN';
+  const pos: LexicalPos = inferPosFromGlossIfClashing(rawParsedPos, candidate.definition);
   const violations: string[] = [];
+  if (hasCorruptedOrForeignScript(candidate.definition)) {
+    violations.push('Gloss contains corrupted leading characters or non-English script');
+  }
   if (isCircularOrLowInfoGloss(term, candidate.definition)) {
     violations.push('Gloss is circular or lacks substantive definition beyond repeating the term');
   }
@@ -1854,17 +2059,24 @@ export async function learnUnknownConceptLoop(
 
   const rootFallback = defaultRootSynsetForPos(pos);
   const defaultHypLemma = defaultHypernymLemmaForPos(pos);
-  const hypernymLookup = lexicon.lookupSynsetsForWord(cleanHypernym, pos);
+  const isStubSynset = (s: LexicalSynsetNode): boolean =>
+    s.id.endsWith('.part') || s.tags.includes('auto-hypernym') || s.status === 'tbd';
+  const hypernymLookup = lexicon.lookupSynsetsForWord(cleanHypernym, pos).filter((s) => !isStubSynset(s));
   let parentSynsetId = hypernymLookup[0]?.id;
 
   if (options.stageOnly) {
     const resolvedParentId = parentSynsetId ?? rootFallback;
     const parentNode = resolvedParentId ? lexicon.getSynset(resolvedParentId) : undefined;
-    const parentHasSpecificSig = Boolean(parentNode && parentNode.sig && parentNode.sig !== 'CPT');
+    const parentHasSpecificSig = Boolean(parentNode && !isStubSynset(parentNode) && parentNode.sig && parentNode.sig !== 'CPT');
     let parentSig: string | undefined;
     if (!parentHasSpecificSig && cleanHypernym && cleanHypernym !== defaultHypLemma && cleanHypernym !== 'entity' && cleanHypernym !== 'act') {
-      const parentCls = classifyEntitySig({ title: cleanHypernym, body: candidate.definition, pos });
-      if (parentCls.confidence >= 0.6 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT') {
+      const parentCls = classifyEntitySig({
+        title: cleanHypernym,
+        body: candidate.definition,
+        pos,
+        lexicalConceptMode: true,
+      });
+      if (parentCls.confidence >= 0.72 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT') {
         parentSig = parentCls.sig;
       }
     }
@@ -1875,9 +2087,12 @@ export async function learnUnknownConceptLoop(
         pos,
         tags: cleanHypernym ? [cleanHypernym] : [],
         body: `${cleanHypernym} ${candidate.definition} ${cleanMeronyms.join(' ')} ${cleanSynonyms.join(' ')}`,
+        lexicalConceptMode: true,
       });
     const stagedSig =
-      (termSigCls && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT' ? termSigCls.sig : undefined) ?? parentSig;
+      (termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
+        ? termSigCls.sig
+        : undefined) ?? parentSig;
     const stagedProposal = {
       lemma: term,
       pos,
@@ -1914,6 +2129,8 @@ export async function learnUnknownConceptLoop(
       definition: candidate.definition,
       meronyms: cleanMeronyms,
       synonyms: cleanSynonyms,
+      tags: evaluation.normalizedSynset.tags,
+      contextCueTags: evaluation.normalizedSynset.contextCueTags,
     };
   }
 
@@ -1926,9 +2143,14 @@ export async function learnUnknownConceptLoop(
     cleanHypernym !== term &&
     /^[a-z][a-z_-]{1,22}$/.test(cleanHypernym)
   ) {
-    const parentCls = classifyEntitySig({ title: cleanHypernym, body: candidate.definition, pos });
+    const parentCls = classifyEntitySig({
+      title: cleanHypernym,
+      body: candidate.definition,
+      pos,
+      lexicalConceptMode: true,
+    });
     const parentSig =
-      parentCls.confidence >= 0.6 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
+      parentCls.confidence >= 0.72 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
         ? parentCls.sig
         : undefined;
     const parentCommit = lexicon.commitLexicalProposal({
@@ -1947,7 +2169,7 @@ export async function learnUnknownConceptLoop(
   parentSynsetId = parentSynsetId ?? rootFallback;
 
   const parentNode = parentSynsetId ? lexicon.getSynset(parentSynsetId) : undefined;
-  const parentHasSpecificSig = Boolean(parentNode && parentNode.sig && parentNode.sig !== 'CPT');
+  const parentHasSpecificSig = Boolean(parentNode && !isStubSynset(parentNode) && parentNode.sig && parentNode.sig !== 'CPT');
   const termSigCls = parentHasSpecificSig
     ? null
     : classifyEntitySig({
@@ -1955,9 +2177,10 @@ export async function learnUnknownConceptLoop(
       pos,
       tags: cleanHypernym ? [cleanHypernym] : [],
       body: `${cleanHypernym} ${candidate.definition} ${cleanMeronyms.join(' ')} ${cleanSynonyms.join(' ')}`,
+      lexicalConceptMode: true,
     });
   const explicitSig =
-    termSigCls && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
+    termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
       ? termSigCls.sig
       : undefined;
 
@@ -2020,6 +2243,8 @@ export async function learnUnknownConceptLoop(
     definition: candidate.definition,
     meronyms: cleanMeronyms,
     synonyms: cleanSynonyms,
+    tags: commitRes.committedSynset.tags,
+    contextCueTags: commitRes.committedSynset.contextCueTags,
     sftRecord,
   };
 }
@@ -2152,9 +2377,15 @@ function parseTemplateFieldJsonOrSalvage(raw: string): Record<string, unknown> |
   return { value, listItems, linkedTargets, confidence: 0.6, reasoning };
 }
 
-function cleanShortEntityNameList(raw: unknown, cap: number, selfTitle: string): string[] {
+function cleanShortEntityNameList(
+  raw: unknown,
+  cap: number,
+  selfTitle: string,
+  forbiddenRefs: readonly string[] = [],
+): string[] {
   if (!Array.isArray(raw)) return [];
   const selfLow = selfTitle.trim().toLowerCase();
+  const forbiddenSet = new Set(forbiddenRefs.map((r) => String(r ?? '').trim().toLowerCase()).filter(Boolean));
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
@@ -2164,6 +2395,8 @@ function cleanShortEntityNameList(raw: unknown, cap: number, selfTitle: string):
     if (clean.length < 2 || clean.length > 48) continue;
     const low = clean.toLowerCase();
     if (low === selfLow || low === 'unknown' || low === 'none' || low === 'n/a' || low === 'tbd') continue;
+    if (forbiddenSet.has(low)) continue;
+    if (isReservedSigOrSystemRef(clean, { strictUppercaseSig: true }) || isNuidOrLoreDirective(clean)) continue;
     if (seen.has(low)) continue;
     seen.add(low);
     out.push(clean);
@@ -2197,34 +2430,44 @@ export async function resolveTemplateFieldGapWithLoopback(
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
+    const endpointUrl = options.endpointUrl;
     try {
-      const resp = await fetch(options.endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isOpenAi
-            ? {
-              model: options.modelName || 'qwen2.5:0.5b',
-              messages: [
-                { role: 'system', content: promptPkg.system },
-                { role: 'user', content: promptPkg.prompt },
-              ],
-              temperature: 0.1,
-              max_tokens: 220,
-            }
-            : {
-              model: options.modelName || 'qwen2.5:0.5b',
-              system: promptPkg.system,
-              prompt: promptPkg.prompt,
-              format: promptPkg.jsonSchema,
-              stream: false,
-              options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 220 },
-            },
-        ),
-        signal: controller.signal,
-      });
+      const resp = await withLoopbackLmLock(
+        { source: 'sig-template-field', label: `${gap.cardTitle}.${gap.fieldKey}`, priority: 'normal' },
+        async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
+          try {
+            return await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(
+                isOpenAi
+                  ? {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    messages: [
+                      { role: 'system', content: promptPkg.system },
+                      { role: 'user', content: promptPkg.prompt },
+                    ],
+                    temperature: 0.1,
+                    max_tokens: 220,
+                  }
+                  : {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    system: promptPkg.system,
+                    prompt: promptPkg.prompt,
+                    format: promptPkg.jsonSchema,
+                    stream: false,
+                    options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 220 },
+                  },
+              ),
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      );
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
         errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
@@ -2250,8 +2493,6 @@ export async function resolveTemplateFieldGapWithLoopback(
       }
     } catch (err) {
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
-    } finally {
-      clearTimeout(timer);
     }
   } else if (!candidate) {
     errorReason = options.endpointUrl
@@ -2308,7 +2549,13 @@ export async function resolveTemplateFieldGapWithLoopback(
 
   const lowVal = suggestedValue.toLowerCase();
   const q0 = (gap.questions?.[0] ?? '').trim().toLowerCase();
-  if (lowVal.includes('guiding questions:') || (q0 && q0.length >= 12 && lowVal === q0)) {
+  if (
+    hasCorruptedOrForeignScript(suggestedValue) ||
+    /@(?:lore_context|query|concept|act|task|method)\b|\b(?:odin\s+core|anchored\s+domain\s+nodes)\b/i.test(suggestedValue) ||
+    /^[A-Z]{2,4}(?:\s*[,/|]\s*[A-Z]{2,4})+$/.test(suggestedValue.trim()) ||
+    lowVal.includes('guiding questions:') ||
+    (q0 && q0.length >= 12 && lowVal === q0)
+  ) {
     return {
       ok: false,
       status: 'rejected',
@@ -2322,7 +2569,7 @@ export async function resolveTemplateFieldGapWithLoopback(
       confidence: 0,
       reasoning: candidate.reasoning ?? '',
       promptPreview,
-      errorReason: 'Rejected echoed prompt question instead of factual answer.',
+      errorReason: 'Rejected system directive, SIG echo, corrupted script, or echoed prompt question.',
     };
   }
 
@@ -2368,6 +2615,7 @@ export async function resolveTemplateFieldGapWithLoopback(
             : [],
         3,
         gap.cardTitle,
+        gap.linksTo,
       )
       : [];
 
@@ -2436,11 +2684,19 @@ export async function enrichSynsetGapWithLoopback(
   let errorReason: string | undefined;
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
+    const isPlaceholderStub =
+      synset.status === 'tbd' ||
+      synset.id.endsWith('.part') ||
+      synset.tags.includes('auto-hypernym') ||
+      /^Component\/phase of\b/i.test(synset.gloss) ||
+      /^Taxonomic category containing\b/i.test(synset.gloss);
     const prompt = [
       `Concept: "${synset.lemma}" (POS: ${synset.pos}, SIG: ${synset.sig}, Synset ID: ${synset.id})`,
-      synset.gloss ? `Current Gloss: ${synset.gloss}` : '',
-      synset.hypernymId ? `Current Hypernym: ${synset.hypernymId}` : '',
-      `Yggdrasil Field Gap (${gap.fieldLabel}): ${gap.question}`,
+      !isPlaceholderStub && synset.gloss ? `Current Gloss: ${synset.gloss}` : '',
+      !isPlaceholderStub && synset.hypernymId ? `Current Hypernym: ${synset.hypernymId}` : '',
+      isPlaceholderStub && gap.field === 'definition'
+        ? `Define the real-world English word "${synset.lemma}" (${synset.pos}) from scratch. Never write "taxonomic category" or "component or phase".`
+        : `Yggdrasil Field Gap (${gap.fieldLabel}): ${gap.question}`,
       gap.field === 'definition'
         ? 'Respond in JSON with factual dictionary definition, single-word hypernym, up to 4 single-word meronyms, and up to 2 synonyms.'
         : gap.field === 'meronym_parts'
@@ -2481,30 +2737,40 @@ export async function enrichSynsetGapWithLoopback(
           };
 
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
+    const endpointUrl = options.endpointUrl;
     try {
-      const resp = await fetch(options.endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isOpenAi
-            ? {
-              model: options.modelName || 'qwen2.5:0.5b',
-              messages: [{ role: 'user', content: prompt }],
-              temperature: 0.1,
-              max_tokens: 180,
-            }
-            : {
-              model: options.modelName || 'qwen2.5:0.5b',
-              prompt,
-              format: schema,
-              stream: false,
-              options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180 },
-            },
-        ),
-        signal: controller.signal,
-      });
+      const resp = await withLoopbackLmLock(
+        { source: 'synset-enrichment', label: `${synset.id}:${gap.field}`, priority: 'normal' },
+        async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
+          try {
+            return await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(
+                isOpenAi
+                  ? {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    messages: [{ role: 'user', content: prompt }],
+                    temperature: 0.1,
+                    max_tokens: 180,
+                  }
+                  : {
+                    model: options.modelName || 'qwen2.5:0.5b',
+                    prompt,
+                    format: schema,
+                    stream: false,
+                    options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180 },
+                  },
+              ),
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      );
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
         errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
@@ -2546,8 +2812,6 @@ export async function enrichSynsetGapWithLoopback(
       }
     } catch (err) {
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
-    } finally {
-      clearTimeout(timer);
     }
   } else if (!candidate) {
     errorReason = options.endpointUrl
@@ -2570,7 +2834,13 @@ export async function enrichSynsetGapWithLoopback(
 
   if (gap.field === 'definition') {
     const def = String(candidate.definition ?? '').trim();
-    if (!def || isEchoDefinition(def) || isCircularOrLowInfoGloss(synset.lemma, def) || isMetaPlaceholderGloss(def)) {
+    if (
+      !def ||
+      hasCorruptedOrForeignScript(def) ||
+      isEchoDefinition(def) ||
+      isCircularOrLowInfoGloss(synset.lemma, def) ||
+      isMetaPlaceholderGloss(def)
+    ) {
       return {
         ok: false,
         status: 'rejected',
@@ -2579,7 +2849,7 @@ export async function enrichSynsetGapWithLoopback(
         lemma: synset.lemma,
         field: gap.field,
         question: gap.question,
-        errorReason: 'Synset definition is empty, circular, or meta-placeholder.',
+        errorReason: 'Synset definition is empty, circular, corrupted, or meta-placeholder.',
       };
     }
     const cleanHyp = resolveCleanHypernym(candidate.hypernym ?? '', def, synset.lemma, synset.pos, lexicon);

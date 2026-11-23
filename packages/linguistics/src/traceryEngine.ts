@@ -926,3 +926,95 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
     grammarSymbolsUsed: Array.from(used),
   };
 }
+
+export interface SynthesizedClusterThesisInput {
+  clusterId: string;
+  kind: 'convergent_bridge' | 'dialectical_tension' | 'epistemic_closure';
+  focalNodes: ReadonlyArray<{
+    id: string;
+    title: string;
+    sig: string;
+    epistemicRole: string;
+  }>;
+  dominantSig: string;
+  secondarySig?: string;
+  sharedAnchors: readonly string[];
+  tensionTokens: readonly string[];
+  proposedThesisTitle: string;
+  proposedThesisSig: string;
+  proposedThesisSummary: string;
+  proposedThesisTags: readonly string[];
+  proposedLoreScript: string;
+  confidence: number;
+}
+
+export interface SynthesizedClusterThesisResult {
+  clusterId: string;
+  kind: SynthesizedClusterThesisInput['kind'];
+  title: string;
+  sig: string;
+  thesisStatement: string;
+  scoredSentence: ScoredSentenceResult;
+  tags: string[];
+  loreScript: string;
+  confidence: number;
+}
+
+/**
+ * Weaves an in-house grounded Thesis statement from a discovered cognitive cluster
+ * by combining Yggdrasil 9-POS empirical affinities, antonym contrast polarity,
+ * and deterministic SplitMix64 Tracery sentence scoring.
+ */
+export function synthesizeCognitiveThesisFromCluster(
+  cluster: SynthesizedClusterThesisInput,
+  options: { seed?: string | number } = {},
+): SynthesizedClusterThesisResult {
+  const lexicon = getDefaultYggdrasilLexicon();
+  const nodeA = cluster.focalNodes[0]?.title ?? 'Concept A';
+  const nodeB = cluster.focalNodes[1]?.title ?? 'Concept B';
+  const focusTerm = cluster.sharedAnchors[0] ?? nodeA;
+  const promptContext = [
+    cluster.proposedThesisSummary,
+    nodeA,
+    nodeB,
+    ...cluster.sharedAnchors,
+    ...cluster.tensionTokens,
+  ].join(' ');
+
+  const scoredSentence = synthesizeScoredSentence({
+    focusTerm,
+    targetSig: cluster.dominantSig,
+    promptText: promptContext,
+    seed: options.seed ?? cluster.clusterId,
+    includeInterjection: false,
+    includeAntonymContrast: cluster.kind === 'dialectical_tension',
+    maxClauses: 2,
+  });
+
+  const thesisStatement = `${cluster.proposedThesisSummary} ${scoredSentence.text}`.trim();
+  const derived = lexicon.deriveSemanticTagsForSynset({
+    lemma: cluster.proposedThesisTitle,
+    pos: 'NOUN',
+    gloss: thesisStatement,
+    sig: cluster.proposedThesisSig,
+    hypernymId: cluster.sharedAnchors[0] ?? null,
+    existingTags: [...cluster.proposedThesisTags, 'emergent-thesis'],
+  });
+
+  const updatedLoreScript = cluster.proposedLoreScript.replace(
+    /gloss:\s*"[^"]*"/,
+    `gloss: ${JSON.stringify(thesisStatement)}`,
+  );
+
+  return {
+    clusterId: cluster.clusterId,
+    kind: cluster.kind,
+    title: cluster.proposedThesisTitle,
+    sig: cluster.proposedThesisSig,
+    thesisStatement,
+    scoredSentence,
+    tags: derived.tags,
+    loreScript: updatedLoreScript,
+    confidence: cluster.confidence,
+  };
+}

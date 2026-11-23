@@ -4383,10 +4383,45 @@ async function loadWhispersPane() {
 function renderWhispersPane(data) {
   const whispers = data?.whispers ?? [];
   const runner = data?.runner ?? {};
+  const gq = runner.groupedQueue ?? null;
+  const lmMutex = runner.lmMutex ?? null;
   ensureWhisperPollingIfRunning(runner);
+  if (gq && lastSleepStatus) {
+    lastSleepStatus.whisperQueue = {
+      ...(lastSleepStatus.whisperQueue ?? {}),
+      queuedCount: gq.queuedCount,
+      stagedCount: gq.stagedCount,
+      deferredCount: gq.deferredCount,
+      nextWhisper: gq.mainQueuePreview?.[0] ?? null,
+    };
+    renderSleepCyclePane(lastSleepStatus);
+  }
 
   const cntEl = document.getElementById('wh-active-count');
-  if (cntEl) cntEl.textContent = `${whispers.length} active (${runner.stagedCount ?? 0} staged)`;
+  if (cntEl) {
+    const qCnt = gq?.queuedCount ?? whispers.length;
+    const stCnt = runner.stagedCount ?? gq?.stagedCount ?? 0;
+    const defCnt = gq?.deferredCount ?? 0;
+    cntEl.textContent = `${whispers.length} total (${qCnt} queued · ${stCnt} staged${defCnt > 0 ? ` · ${defCnt} deferred` : ''})`;
+  }
+
+  const mutexPill = document.getElementById('wh-lm-mutex-pill');
+  if (mutexPill) {
+    if (lmMutex?.inFlight) {
+      mutexPill.textContent = `LM Lock: Busy (${lmMutex.activeLabel || lmMutex.activeSource || '1 active'}${lmMutex.queueDepth > 0 ? ` • ${lmMutex.queueDepth} waiting` : ''})`;
+      mutexPill.className = 'pill cyan';
+    } else {
+      mutexPill.textContent = `LM Lock: Idle (single-flight${lmMutex?.totalCompleted ? ` • ${lmMutex.totalCompleted} done` : ''})`;
+      mutexPill.className = 'pill safe';
+    }
+  }
+
+  const resetDefBtn = document.getElementById('wh-btn-reset-deferred');
+  if (resetDefBtn) {
+    const defCnt = gq?.deferredCount ?? 0;
+    resetDefBtn.style.display = defCnt > 0 ? 'inline-flex' : 'none';
+    resetDefBtn.textContent = `Re-Queue Deferred (${defCnt})`;
+  }
 
   const statusPill = document.getElementById('wh-runner-status');
   if (statusPill) {
@@ -4408,17 +4443,127 @@ function renderWhispersPane(data) {
     const parts = [
       `Heap: ${runner.heapUsedMb ?? '--'}/${runner.heapGuardMb ?? 76} MB guard`,
       `Cooldown: >= 1500 ms`,
-      `Single-flight lock`,
+      `Global LM Single-Flight Mutex`,
     ];
     if (runner.pauseReason) parts.push(`Note: ${runner.pauseReason}`);
     safetyEl.textContent = parts.join(' • ');
   }
 
   const filterVal = document.getElementById('wh-filter')?.value || 'all';
+
+  // Render the 5 Whisper Group Feeder Cards
+  const feedersEl = document.getElementById('wh-group-feeders');
+  if (feedersEl && gq?.groups) {
+    feedersEl.innerHTML = gq.groups
+      .map((g) => {
+        const isFocused = filterVal === g.key;
+        return `
+          <div class="telemetry-block" style="padding:7px 9px; border:1px solid ${isFocused ? 'rgba(34,211,238,0.65)' : 'rgba(148,163,184,0.16)'}; opacity:${g.enabled ? '1' : '0.58'};">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
+              <label style="display:flex; align-items:center; gap:5px; font-size:11.5px; font-weight:700; cursor:pointer;">
+                <input type="checkbox" data-wh-group-toggle="${escapeHtml(g.key)}" ${g.enabled ? 'checked' : ''} title="Feed this group into the Main Linear Queue" />
+                <span class="pill ${escapeHtml(g.color)}" style="font-size:9.5px; padding:1px 6px;">#${g.order}</span>
+                <span>${escapeHtml(g.shortLabel)}</span>
+              </label>
+              <button type="button" class="sm" style="padding:1px 6px; font-size:9.5px;" data-wh-group-top="${escapeHtml(g.key)}" title="Move this group to #1 feeder priority">↑ Top</button>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:5px; font-size:10.5px;">
+              <span class="muted">${g.queuedCount} queued · ${g.stagedCount} staged${g.deferredCount > 0 ? ` · ${g.deferredCount} def` : ''}</span>
+              <button type="button" class="sm ${isFocused ? 'cyan' : ''}" style="padding:1px 6px; font-size:9.5px;" data-wh-group-filter="${escapeHtml(g.key)}">${isFocused ? 'Showing' : 'View'}</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    feedersEl.querySelectorAll('[data-wh-group-toggle]').forEach((cb) => {
+      cb.addEventListener('change', async () => {
+        const groupKey = cb.getAttribute('data-wh-group-toggle');
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/whispers/queue', 'POST', {
+          action: 'toggle_group',
+          groupKey,
+          enabled: cb.checked,
+          observer,
+          role,
+        });
+        renderWhispersPane(res);
+      });
+    });
+
+    feedersEl.querySelectorAll('[data-wh-group-top]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const groupKey = btn.getAttribute('data-wh-group-top');
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/whispers/queue', 'POST', {
+          action: 'prioritize_group',
+          groupKey,
+          observer,
+          role,
+        });
+        renderWhispersPane(res);
+        showToast('Group Prioritized to #1 Feeder', 'info', groupKey);
+      });
+    });
+
+    feedersEl.querySelectorAll('[data-wh-group-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const groupKey = btn.getAttribute('data-wh-group-filter');
+        const sel = document.getElementById('wh-filter');
+        if (sel) {
+          sel.value = sel.value === groupKey ? 'all' : groupKey;
+          loadWhispersPane();
+        }
+      });
+    });
+  }
+
+  // Render the Main Linear Execution Queue Strip (#1 -> #2 -> #3...)
+  const stripEl = document.getElementById('wh-linear-queue-strip');
+  if (stripEl) {
+    const preview = gq?.mainQueuePreview ?? [];
+    if (preview.length === 0) {
+      stripEl.innerHTML = `<div class="muted" style="font-size:11px;"><strong>Main Linear Feed:</strong> Queue empty (${gq?.stagedCount ?? 0} staged for review${gq?.deferredCount ? `, ${gq.deferredCount} in deferred quarantine` : ''}).</div>`;
+    } else {
+      const chipsHtml = preview
+        .slice(0, 10)
+        .map(
+          (item, idx) => `
+          <span class="pill ${idx === 0 ? 'emerald' : item.groupColor || 'cyan'}" style="font-size:10px;" title="${escapeHtml(item.groupLabel)}: ${escapeHtml(item.question || item.label)}">
+            <strong>#${item.queuePosition}${idx === 0 ? ' NEXT' : ''}</strong> ${escapeHtml(String(item.label).slice(0, 26))}
+          </span>`,
+        )
+        .join('<span class="muted" style="font-size:10px;">→</span>');
+      const moreCnt = Math.max(0, (gq?.queuedCount ?? preview.length) - 10);
+      stripEl.innerHTML = `
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <strong style="font-size:11px; color:#5eead4;">Main Linear Queue (${gq?.queuedCount ?? preview.length}):</strong>
+          ${chipsHtml}
+          ${moreCnt > 0 ? `<span class="muted" style="font-size:10.5px;">+${moreCnt} more</span>` : ''}
+        </div>
+      `;
+    }
+  }
+
+  const queuePosMap = new Map((gq?.mainQueuePreview ?? []).map((x) => [x.id, x.queuePosition]));
+  if (gq?.mainQueueIds) {
+    gq.mainQueueIds.forEach((id, idx) => queuePosMap.set(id, idx + 1));
+  }
+
   const filtered = whispers.filter((w) => {
     if (filterVal === 'staged') return Boolean(w.stagedProposal);
-    if (filterVal !== 'all') return w.kind === filterVal;
+    if (filterVal === 'deferred') return !w.stagedProposal && Boolean(w.attemptInfo);
+    if (filterVal === 'sig_questions') return w.kind === 'missing_sig_field' || w.kind === 'tbd_field';
+    if (filterVal === 'fact_check') return w.kind === 'contradiction' || Boolean(w.stagedProposal?.factCheckStatus);
+    if (filterVal !== 'all') return w.kind === filterVal || w.groupKey === filterVal;
     return true;
+  });
+
+  // Sort in exact linear queue order first, then staged, then deferred
+  filtered.sort((a, b) => {
+    const posA = queuePosMap.get(a.id) ?? (a.stagedProposal ? 10_000 : 20_000);
+    const posB = queuePosMap.get(b.id) ?? (b.stagedProposal ? 10_000 : 20_000);
+    return posA - posB;
   });
 
   const listEl = document.getElementById('wh-list');
@@ -4458,6 +4603,12 @@ function renderWhispersPane(data) {
               : w.term || (w.targetTitle ? `${w.targetTitle}.${w.field}` : w.id);
 
       const chips = [];
+      const qPos = queuePosMap.get(w.id);
+      if (qPos !== undefined) {
+        chips.unshift(`<span class="pill ${qPos === 1 ? 'emerald' : 'cyan'}" style="font-size:9.5px;">Queue #${qPos}${qPos === 1 ? ' (UP NEXT)' : ''}</span>`);
+      } else if (!staged && w.attemptInfo) {
+        chips.unshift(`<span class="pill warn" style="font-size:9.5px;" title="${escapeHtml(w.attemptInfo.error || w.attemptInfo.status)}">Deferred (${escapeHtml(w.attemptInfo.status)})</span>`);
+      }
       if ((w.templateTitle || w.templateId) && (w.kind === 'missing_sig_field' || w.kind === 'tbd_field')) {
         chips.push(`<span class="pill" style="font-size:9.5px;">${escapeHtml(w.templateTitle || w.templateId)} [${escapeHtml(w.cardSig || 'CARD')}]</span>`);
       }
@@ -4534,6 +4685,19 @@ function renderWhispersPane(data) {
                 <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
               </div>
             </div>`;
+      } else if (staged && staged.kind === 'contradiction' && p) {
+        stagedHtml = `
+            <div class="whisper-staged-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="color:#67e8f9;">Contradiction Resolution (${escapeHtml(p.targetTitle || p.targetNuid)})</strong>
+                <span class="pill gold" style="font-size:10px;">${escapeHtml(p.prevSig || 'CPT')} → ${escapeHtml(p.recommendedSig || 'CPT')}</span>
+              </div>
+              <div>${escapeHtml(p.resolutionNote || '')}</div>
+              <div class="row" style="gap:6px; margin-top:4px;">
+                <button type="button" class="sm emerald" data-wh-approve="${escapeHtml(w.id)}">✓ Apply Resolution</button>
+                <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
+              </div>
+            </div>`;
       }
       if (staged?.factCheckStatus && stagedHtml) {
         const fcCol =
@@ -4561,6 +4725,7 @@ function renderWhispersPane(data) {
               <span>${escapeHtml(heading)}</span>
             </label>
             <div class="row" style="gap:5px; flex-wrap:wrap;">
+              ${!staged ? `<button type="button" class="sm" data-wh-pin="${escapeHtml(w.id)}" title="Move this whisper to #1 in the Main Linear Queue">↑ #1</button>` : ''}
               ${!staged ? `<button type="button" class="sm cyan" data-wh-ask="${escapeHtml(w.id)}">Ask LM</button>` : ''}
               ${w.kind === 'lexical_gap' ? `<button type="button" class="sm" data-wh-teach="${escapeHtml(w.id)}">Teach Manually</button>` : w.targetNuid ? `<button type="button" class="sm" data-wh-open-card="${escapeHtml(w.targetNuid)}">Open Card</button>` : ''}
               <button type="button" class="sm crimson" data-wh-dismiss="${escapeHtml(w.id)}">Dismiss</button>
@@ -4574,6 +4739,21 @@ function renderWhispersPane(data) {
         </div>`;
     })
     .join('');
+
+  listEl.querySelectorAll('[data-wh-pin]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wid = btn.getAttribute('data-wh-pin');
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/whispers/queue', 'POST', {
+        action: 'pin_whisper',
+        whisperId: wid,
+        observer,
+        role,
+      });
+      renderWhispersPane(res);
+      showToast('Pinned to #1 in Main Linear Queue', 'ok', wid);
+    });
+  });
 
   listEl.querySelectorAll('[data-wh-ask]').forEach((btn) => {
     btn.addEventListener('click', (e) =>
@@ -4658,6 +4838,17 @@ function renderWhispersPane(data) {
 }
 
 document.getElementById('wh-filter')?.addEventListener('change', () => loadWhispersPane());
+
+document.getElementById('wh-btn-reset-deferred')?.addEventListener('click', async () => {
+  const { observer, role } = getObserverParams();
+  const res = await api('/api/whispers/queue', 'POST', {
+    action: 'reset_deferred',
+    observer,
+    role,
+  });
+  renderWhispersPane(res);
+  showToast('Deferred Whispers Re-Queued', 'ok', 'Returned to Main Linear Queue.');
+});
 
 document.getElementById('wh-btn-scan-vault')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Scanning...', async () => {
@@ -4773,6 +4964,7 @@ document.getElementById('wh-btn-auto-stop')?.addEventListener('click', async () 
 
 // ── Mimir Canon Reconciliation & Overnight Sleep Cycle Controllers ──────────
 let lastReconcileData = { proposals: [], summary: null, canUndo: false };
+let lastSleepStatus = null;
 let sleepPollTimer = null;
 
 function stopSleepPolling() {
@@ -4851,7 +5043,7 @@ function renderReconciliationPane(data) {
         const res = await api('/api/reconcile/apply', 'POST', { proposalIds: [id], observer, role });
         if (res.state) applyState(res.state, true);
         renderReconciliationPane(res);
-        if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+        if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
         if (activeWorkspace === 'kmap') window.OdinKnowledgeMap?.refresh?.();
         showToast('Applied Reconciliation Proposal', 'ok', `${res.applied?.length ?? 0} applied`);
       }),
@@ -4908,7 +5100,7 @@ function ensureSleepPollingIfRunning(status) {
           if (data.status) renderSleepCyclePane(data.status);
           if (data.reconcile) renderReconciliationPane(data.reconcile);
           if (data.whispers && activeWorkspace === 'yggdrasil' && activeYggSub === 'whispers') {
-            renderWhispersPane({ whispers: data.whispers, runner: {} });
+            renderWhispersPane({ whispers: data.whispers, runner: data.runner });
           }
           if (!data.status?.running) {
             stopSleepPolling();
@@ -4927,6 +5119,7 @@ function ensureSleepPollingIfRunning(status) {
 
 function renderSleepCyclePane(status) {
   if (!status) return;
+  lastSleepStatus = status;
   ensureSleepPollingIfRunning(status);
   const stPill = document.getElementById('sleep-runner-status');
   if (stPill) {
@@ -4948,11 +5141,17 @@ function renderSleepCyclePane(status) {
     const db = status.dbUsage ?? {};
     const caps = status.caps ?? {};
     const st = status.stats ?? {};
+    const wq = status.whisperQueue ?? {};
+    const nextStr = wq.nextWhisper
+      ? ` • #1 NEXT: <strong>${escapeHtml(String(wq.nextWhisper.label).slice(0, 26))}</strong> [${escapeHtml(wq.nextWhisper.groupLabel || wq.nextWhisper.kind)}]`
+      : '';
     usageEl.innerHTML = [
       `DB: ${db.cards ?? 0}/${caps.maxTotalCards ?? 500}c · ${db.synsets ?? 0}/${caps.maxTotalSynsets ?? 800}s · ${db.links ?? 0}/${caps.maxTotalLinks ?? 2500}l · ${db.heapUsedMb ?? '--'}/${caps.heapGuardMb ?? 72}MB`,
+      `<br>Main Queue: <strong>${wq.queuedCount ?? 0}</strong> queued${nextStr} · ${wq.stagedCount ?? 0} staged · ${wq.deferredCount ?? 0} deferred`,
       st.cyclesRun > 0
-        ? `<br>Cycles=${st.cyclesRun}, Applied=${st.reconciliationsApplied} (links=${st.linksAdded}, reparent=${st.reparentsApplied}, reSIG=${st.sigsUpdated}), LM=${st.whispersResolved}, StaleDismissed=${st.whispersDismissedStale}, New=${st.newWhispersDiscovered}, Conflicts=${st.contradictionsFlagged}`
+        ? `<br>Cycles=${st.cyclesRun}, QueueLM=${st.whispersResolved ?? 0}${st.whispersPromoted ? ` (promoted=${st.whispersPromoted})` : ''}${st.whispersDeferred ? `, Deferred=${st.whispersDeferred}` : ''}, Applied=${st.reconciliationsApplied} (links=${st.linksAdded}, reparent=${st.reparentsApplied}, reSIG=${st.sigsUpdated}), StaleDismissed=${st.whispersDismissedStale}, New=${st.newWhispersDiscovered}, Conflicts=${st.contradictionsFlagged}`
         : '',
+      st.lastWhisperLabel ? `<br>Last Queue Item: <code>${escapeHtml(st.lastWhisperLabel)}</code>` : '',
       st.stopReason ? `<br><strong>Stop note:</strong> ${escapeHtml(st.stopReason)}` : '',
     ].join('');
   }
@@ -4965,7 +5164,7 @@ document.getElementById('rec-btn-scan')?.addEventListener('click', (e) =>
     const { observer, role } = getObserverParams();
     const res = await api('/api/reconcile/scan', 'POST', { observer, role });
     renderReconciliationPane(res);
-    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
     showToast(
       'Canon Fact-Check Complete',
       res.summary?.contradictions > 0 ? 'warn' : 'ok',
@@ -4985,7 +5184,7 @@ document.getElementById('rec-btn-apply-sel')?.addEventListener('click', (e) =>
     const res = await api('/api/reconcile/apply', 'POST', { proposalIds: ids, observer, role });
     if (res.state) applyState(res.state, true);
     renderReconciliationPane(res);
-    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
     showToast('Applied Selected Proposals', 'ok', `${res.applied?.length ?? 0} applied in undoable batch ${res.batchId || ''}`);
   }),
 );
@@ -4996,7 +5195,7 @@ document.getElementById('rec-btn-apply-hi')?.addEventListener('click', (e) =>
     const res = await api('/api/reconcile/apply', 'POST', { applyHighConfidence: true, minConfidence: 0.85, observer, role });
     if (res.state) applyState(res.state, true);
     renderReconciliationPane(res);
-    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
     showToast(
       'High-Confidence Proposals Applied',
       res.applied?.length > 0 ? 'ok' : 'info',
@@ -5011,6 +5210,7 @@ document.getElementById('rec-btn-undo')?.addEventListener('click', (e) =>
     const res = await api('/api/reconcile/undo', 'POST', { observer, role });
     if (res.state) applyState(res.state, true);
     renderReconciliationPane(res);
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
     showToast('Reconciliation Undone', 'info', `Restored batch ${res.undoneBatchId || ''}.`);
   }),
 );
@@ -5023,11 +5223,12 @@ document.getElementById('sleep-btn-step')?.addEventListener('click', (e) =>
     if (res.state) applyState(res.state, true);
     if (res.reconcile) renderReconciliationPane(res.reconcile);
     if (res.status) renderSleepCyclePane(res.status);
-    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
+    const qNote = res.dequeuedWhisper ? `, queue#1=${res.dequeuedWhisper.label} (${res.dequeuedWhisper.status})` : '';
     showToast(
       `Sleep Cycle #${res.cycle ?? 1} Complete`,
       'ok',
-      `actions=${res.cycleActions ?? 0}, new=${res.newlyDiscovered ?? 0}, conflicts=${res.newlyContradicted ?? 0}`,
+      `actions=${res.cycleActions ?? 0}${qNote}, new=${res.newlyDiscovered ?? 0}, conflicts=${res.newlyContradicted ?? 0}`,
     );
   }),
 );
@@ -5036,13 +5237,15 @@ document.getElementById('sleep-btn-start')?.addEventListener('click', async () =
   const cfg = readSleepConfigFromDom();
   const res = await api('/api/sleep-cycle', 'POST', { action: 'start', ...cfg });
   if (res.status) renderSleepCyclePane(res.status);
-  showToast('Closed-Loop Sleep Cycle Started', 'ok', `policy=${cfg.commitPolicy}, maxCycles=${cfg.maxCycles}`);
+  if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
+  showToast('Closed-Loop Sleep Cycle Started', 'ok', `Running on Main Whisper Queue • policy=${cfg.commitPolicy}, maxCycles=${cfg.maxCycles}`);
 });
 
 document.getElementById('sleep-btn-stop')?.addEventListener('click', async () => {
   const res = await api('/api/sleep-cycle', 'POST', { action: 'stop' });
   stopSleepPolling();
   if (res.status) renderSleepCyclePane(res.status);
+  if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
   showToast('Sleep Cycle Stopped', 'info');
 });
 

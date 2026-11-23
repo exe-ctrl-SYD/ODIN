@@ -16,6 +16,12 @@ import {
   type YggdrasilLexicalGraph,
 } from '../../cognition/yggdrasilLexicalGraph';
 import type { CoreCardRecord } from '../../persistence/store';
+import {
+  isLexicalConceptCard,
+  isNuidOrLoreDirective,
+  isReservedSigOrSystemRef,
+  isSystemProtectedCard,
+} from './systemBoundaryGuard';
 
 export interface MissingTemplateFieldGap {
   cardNuid: string;
@@ -94,7 +100,10 @@ const GAP_SCANNER_STOPWORDS = new Set<string>([
   'everything', 'nothing', 'person', 'entity', 'object', 'concept', 'category', 'meaning', 'sense',
   'containing', 'consisting', 'composed', 'comprising', 'including', 'relating', 'related', 'characterized',
   'associated', 'designed', 'intended', 'built', 'formed', 'found', 'known', 'called', 'defined', 'capable',
-  'fr' + 'om', 'wh' + 'ere', 'nor', 'yet', 'per', 'via', 'non', 'etc',
+  'refers', 'refer', 'indicating', 'indicate', 'following', 'aspects', 'aspect', 'different', 'specific',
+  'basic', 'measured', 'changing', 'attached', 'together', 'independent', 'whole', 'unit', 'units',
+  'sequence', 'group', 'large', 'small', 'short', 'long', 'upper', 'lower', 'central', 'entries', 'entry',
+  'unlinked', 'linked', 'anchored', 'fr' + 'om', 'wh' + 'ere', 'nor', 'yet', 'per', 'via', 'non', 'etc',
 ]);
 
 interface TbdCheck {
@@ -161,10 +170,12 @@ export function scanCardMissingTemplateFields(
 
   for (const card of cards) {
     if (!card || card.deleted) continue;
+    if (isSystemProtectedCard(card)) continue;
     if (targetNorm && card.nuid.toLowerCase() !== targetNorm && card.id.toLowerCase() !== targetNorm) {
       continue;
     }
 
+    const lexicalCard = isLexicalConceptCard(card);
     const sig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
     const explicitTplId =
       typeof card.templateId === 'string' && card.templateId.trim() ? card.templateId.trim() : undefined;
@@ -230,6 +241,9 @@ export function scanCardMissingTemplateFields(
           continue;
         }
         const explicit = explicitTbdByPath.get(indexed.path);
+        if (lexicalCard && !explicit) {
+          continue;
+        }
         const questions = (indexed.field.questions ?? []).map((q) => String(q).trim()).filter(Boolean);
         const examples = (indexed.field.examples ?? []).map((ex) => String(ex).trim()).filter(Boolean);
         const linksTo = (indexed.field.links_to ?? []).map((lt) => String(lt).trim()).filter(Boolean);
@@ -351,6 +365,7 @@ export function scanUnlinkedCardMentions(
   for (const card of cards) {
     if (out.length >= maxTotal) break;
     if (!card || card.deleted) continue;
+    if (isSystemProtectedCard(card)) continue;
     if (targetNorm && card.nuid.toLowerCase() !== targetNorm && card.id.toLowerCase() !== targetNorm) {
       continue;
     }
@@ -358,6 +373,9 @@ export function scanUnlinkedCardMentions(
     const sig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
     const recordRef = (ref: string): void => {
       if (out.length >= maxTotal) return;
+      if (isReservedSigOrSystemRef(ref, { strictUppercaseSig: true }) || isNuidOrLoreDirective(ref)) {
+        return;
+      }
       const low = ref.toLowerCase();
       if (knownRefs.has(low)) return;
       const pairKey = `${card.nuid.toLowerCase()}::${low}`;
@@ -458,6 +476,7 @@ export function scanLexicalSeedAndGlossGaps(
 
   if (maxSynsetGaps > 0) {
     for (const syn of synsets) {
+      if (isReservedSigOrSystemRef(syn.lemma, { strictUppercaseSig: false })) continue;
       const glossTrimmed = String(syn.gloss ?? '').trim();
       const isPlaceholderStub =
         syn.status === 'tbd' ||
@@ -535,11 +554,43 @@ export function scanLexicalSeedAndGlossGaps(
   const allTerms: string[] = [];
 
   const isKnownOrIgnored = (word: string): boolean => {
-    if (GAP_SCANNER_STOPWORDS.has(word) || cardTitles.has(word)) return true;
+    if (
+      GAP_SCANNER_STOPWORDS.has(word) ||
+      cardTitles.has(word) ||
+      isReservedSigOrSystemRef(word, { strictUppercaseSig: false })
+    ) {
+      return true;
+    }
     if (Object.prototype.hasOwnProperty.call(knownWordCache, word)) {
       return knownWordCache[word];
     }
-    const known = Boolean(lexicon.lookupWordProfile(word)) || lexicon.lookupSynsetsForWord(word).length > 0;
+    const hitsLexicon = (candidate: string): boolean =>
+      Boolean(lexicon.lookupWordProfile(candidate)) || lexicon.lookupSynsetsForWord(candidate).length > 0;
+    let known = hitsLexicon(word);
+    if (!known && word.length >= 4) {
+      const stems: string[] = [];
+      if (word.endsWith('ies') && word.length > 4) stems.push(`${word.slice(0, -3)}y`);
+      if (word.endsWith('es') && word.length > 4) {
+        stems.push(word.slice(0, -2));
+        stems.push(word.slice(0, -1));
+      }
+      if (word.endsWith('s') && !word.endsWith('ss')) stems.push(word.slice(0, -1));
+      if (word.endsWith('ed') && word.length > 4) {
+        stems.push(word.slice(0, -2));
+        stems.push(word.slice(0, -1));
+      }
+      if (word.endsWith('ing') && word.length > 5) {
+        stems.push(word.slice(0, -3));
+        stems.push(`${word.slice(0, -3)}e`);
+      }
+      if (word.endsWith('ly') && word.length > 5) stems.push(word.slice(0, -2));
+      for (const st of stems) {
+        if (st.length >= 3 && hitsLexicon(st)) {
+          known = true;
+          break;
+        }
+      }
+    }
     knownWordCache[word] = known;
     return known;
   };
@@ -588,8 +639,9 @@ export function scanLexicalSeedAndGlossGaps(
   if (includeVaultProse && cards.length > 0) {
     for (const card of cards) {
       if (!card || card.deleted) continue;
-      const titleSlice = String(card.title ?? '').slice(0, 160);
-      const bodySlice = String(card.content ?? '').slice(0, 4000);
+      if (isSystemProtectedCard(card)) continue;
+      const titleSlice = String(card.title ?? '').slice(0, 160).replace(/@[a-z0-9_:-]+/gi, ' ');
+      const bodySlice = String(card.content ?? '').slice(0, 4000).replace(/@[a-z0-9_:-]+/gi, ' ');
       const snippet = `Card "${card.title}" (${card.sig}): ${(bodySlice || titleSlice).replace(/\s+/g, ' ').slice(0, 160)}`;
       if (titleSlice) scanAlphaWords(titleSlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
       if (bodySlice) scanAlphaWords(bodySlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
