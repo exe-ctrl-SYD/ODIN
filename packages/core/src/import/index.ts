@@ -214,7 +214,7 @@ export function planVaultImport(world: CoreWorldState, input: PlanVaultImportInp
       continue;
     }
 
-    const sig = resolveSigil(item.sig ?? item.type ?? 'CHA');
+    const sig = resolveSigil(item.sig ?? item.type ?? 'CPT');
     let nuid = item.nuid?.trim().toUpperCase() ?? '';
     if (!nuid) {
       nuid = registry.register(worldCode, sig, title, creatorCode);
@@ -359,7 +359,7 @@ export function validateImportCommitAtomically(
     }
     seenNuids.add(nuid);
 
-    const sig = resolveSigil(card.sig ?? card.type ?? 'CHA');
+    const sig = resolveSigil(card.sig ?? card.type ?? 'CPT');
     if (!world.settings.shadowEnabled && !isCreatorActor(input.actor)) {
       if (
         sig === 'SEX' ||

@@ -1,0 +1,2256 @@
+// @target: /apps/observatory/knowledgeMap.js [new file] | @lang: javascript | @theory: Graph Drawing & Visual Analytics
+// @intent: 100% local, zero-CDN 4-lens interactive Knowledge Map (Force Constellation, Yggdrasil Sunburst, SIG Atlas, Relation Chord) for Hlidskjalf Observatory.
+
+(() => {
+  'use strict';
+
+  const CATEGORY_PALETTE = [
+    '#14b8a6', // teal
+    '#22d3ee', // cyan
+    '#f5b841', // gold
+    '#34d399', // emerald
+    '#a78bfa', // violet
+    '#fb7185', // rose
+    '#38bdf8', // sky
+    '#fbbf24', // amber
+    '#4ade80', // green
+    '#c084fc', // purple
+    '#f97316', // orange
+    '#2dd4bf', // turquoise
+    '#f472b6', // pink
+  ];
+
+  const KIND_COLORS = {
+    card: '#f5b841',
+    synset: '#14b8a6',
+    hybrid: '#22d3ee',
+    frontier: '#fb923c',
+  };
+
+  const AXIS_COLORS = {
+    taxonomic: '#14b8a6',
+    compositional: '#22d3ee',
+    causal: '#f5b841',
+    spatial: '#a78bfa',
+    scope: '#fb923c',
+    associative: '#94a3b8',
+  };
+
+  const BOUNDARY_COLORS = {
+    open: '#10b981',
+    sealed: '#ef4444',
+    isolated: '#f43f5e',
+    breached: '#f97316',
+    abstract: '#38bdf8',
+  };
+
+  function hashString(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function escapeHtml(raw) {
+    return String(raw ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function categoryColor(cat) {
+    const clean = String(cat || 'General Purpose');
+    return CATEGORY_PALETTE[hashString(clean) % CATEGORY_PALETTE.length];
+  }
+
+  const km = {
+    lens: 'constellation',
+    scope: 'unified',
+    colorBy: 'category',
+    sigFilter: 'ALL',
+    search: '',
+    includeWhispers: true,
+    includeMeronyms: true,
+    includeSynonyms: false,
+    showLabels: true,
+    animateFlow: true,
+    enabledAxes: new Set(['taxonomic', 'compositional', 'causal', 'spatial', 'scope', 'associative']),
+    physicsRunning: true,
+    egoOnly: false,
+    data: null,
+    nodesById: new Map(),
+    adjMap: new Map(),
+    simNodes: [],
+    simNodeById: new Map(),
+    filteredNodes: [],
+    filteredNodeSet: new Set(),
+    filteredEdges: [],
+    selectedNodeId: null,
+    hoveredNodeId: null,
+    selectedSig: null,
+    selectedRibbon: null,
+    pathStartId: null,
+    pathEndId: null,
+    pathNodeIds: new Set(),
+    pathEdgeKeys: new Set(),
+    pathOrdered: [],
+    sunburstTrail: [],
+    camera: { x: 0, y: 0, zoom: 1 },
+    alpha: 1,
+    draggingNode: null,
+    panning: false,
+    pointerDownPos: null,
+    lastPointerPos: { x: 0, y: 0 },
+    pointerMoved: false,
+    rafId: 0,
+    lastFrameMs: 0,
+    packetPhase: 0,
+    initialized: false,
+    needsFit: true,
+    fetchSeq: 0,
+  };
+
+  function getObs() {
+    if (window.OdinObservatory?.getObserverParams) {
+      return window.OdinObservatory.getObserverParams();
+    }
+    const sel = document.getElementById('observer-select');
+    const [observer = 'creator:odin', role = 'creator'] = String(sel?.value || 'creator:odin|creator').split('|');
+    return { observer, role };
+  }
+
+  function notifyToast(title, kind, detail) {
+    if (window.OdinObservatory?.showToast) {
+      window.OdinObservatory.showToast(title, kind, detail);
+    }
+  }
+
+  function colorForNode(node) {
+    if (km.colorBy === 'kind') {
+      return KIND_COLORS[node.kind] || '#94a3b8';
+    }
+    if (km.colorBy === 'boundary') {
+      return BOUNDARY_COLORS[node.boundaryState] || '#38bdf8';
+    }
+    if (km.colorBy === 'completeness') {
+      const pct = Number(node.completenessPct ?? 0);
+      if (pct >= 80) return '#10b981';
+      if (pct >= 40) return '#f5b841';
+      return '#fb7185';
+    }
+    return categoryColor(node.category || node.sig);
+  }
+
+  function colorForCompleteness(pct) {
+    if (pct >= 80) return '#10b981';
+    if (pct >= 40) return '#f5b841';
+    return '#fb7185';
+  }
+
+  async function fetchKnowledgeMap({ preservePositions = true } = {}) {
+    const seq = ++km.fetchSeq;
+    const { observer, role } = getObs();
+    const qs = new URLSearchParams({
+      observer,
+      role,
+      scope: km.scope,
+      includeWhispers: String(km.includeWhispers),
+      includeMeronyms: String(km.includeMeronyms),
+      includeSynonyms: String(km.includeSynonyms),
+    });
+    const res = await fetch(`/api/knowledge-map?${qs.toString()}`);
+    if (!res.ok) return;
+    const payload = await res.json();
+    if (seq !== km.fetchSeq) return;
+
+    const prevPos = new Map();
+    if (preservePositions) {
+      for (const sn of km.simNodes) {
+        prevPos.set(sn.id, { x: sn.x, y: sn.y, vx: sn.vx, vy: sn.vy });
+      }
+    }
+
+    km.data = payload;
+    km.nodesById = new Map((payload.nodes ?? []).map((n) => [n.id, n]));
+    populateSigFilterOptions(payload.sigAtlas ?? []);
+    rebuildSimulationNodes(prevPos);
+    applyFiltersAndPaths();
+    updateHudKpis();
+    renderInspector();
+    renderActiveLens();
+  }
+
+  function populateSigFilterOptions(sigAtlas) {
+    const sel = document.getElementById('kmap-sig-filter');
+    if (!sel) return;
+    const prev = km.sigFilter || 'ALL';
+    const opts = [
+      `<option value="ALL">All Active SIGs (${sigAtlas.length})</option>`,
+      ...sigAtlas.map(
+        (b) => `<option value="${escapeHtml(b.sig)}">${escapeHtml(b.sig)} — ${escapeHtml(b.label)} (${b.totalCount})</option>`,
+      ),
+    ];
+    sel.innerHTML = opts.join('');
+    if (Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = 'ALL';
+      km.sigFilter = 'ALL';
+    }
+  }
+
+  function rebuildSimulationNodes(prevPos = new Map()) {
+    const rawNodes = km.data?.nodes ?? [];
+    const sigOrder = new Map();
+    const sigBuckets = new Map();
+    for (const n of rawNodes) {
+      if (!sigOrder.has(n.sig)) sigOrder.set(n.sig, sigOrder.size);
+      const list = sigBuckets.get(n.sig) ?? [];
+      list.push(n);
+      sigBuckets.set(n.sig, list);
+    }
+
+    const totalSigs = Math.max(1, sigOrder.size);
+    const nextSimNodes = [];
+    const nextMap = new Map();
+
+    for (const [sig, list] of sigBuckets.entries()) {
+      const sigIdx = sigOrder.get(sig) ?? 0;
+      const baseAngle = (sigIdx / totalSigs) * Math.PI * 2;
+      const baseRadius = totalSigs === 1 ? 0 : 190;
+      const cx = Math.cos(baseAngle) * baseRadius;
+      const cy = Math.sin(baseAngle) * baseRadius;
+
+      list.forEach((n, idx) => {
+        const old = prevPos.get(n.id);
+        let x = old?.x;
+        let y = old?.y;
+        if (x === undefined || y === undefined) {
+          if (n.kind === 'hybrid' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
+            x = (cx * 0.35) + Math.cos(idx * 2.39996) * 28;
+            y = (cy * 0.35) + Math.sin(idx * 2.39996) * 28;
+          } else {
+            const localR = 24 + Math.sqrt(idx + 1) * 22;
+            const localTheta = idx * 2.39996323;
+            x = cx + Math.cos(localTheta) * localR;
+            y = cy + Math.sin(localTheta) * localR;
+          }
+        }
+        const simNode = {
+          ...n,
+          x,
+          y,
+          vx: old?.vx ?? 0,
+          vy: old?.vy ?? 0,
+          radius:
+            n.id === 'ODIN-RUNE-ROOT-FE-SYD'
+              ? 17
+              : n.kind === 'frontier'
+                ? 8.5
+                : Math.max(6.5, Math.min(16, 6.5 + Math.sqrt(n.degree || 0) * 1.6)),
+        };
+        nextSimNodes.push(simNode);
+        nextMap.set(n.id, simNode);
+      });
+    }
+
+    km.simNodes = nextSimNodes;
+    km.simNodeById = nextMap;
+    km.alpha = prevPos.size > 0 ? 0.35 : 0.95;
+    if (prevPos.size === 0) km.needsFit = true;
+  }
+
+  function recomputeShortestPath() {
+    km.pathNodeIds = new Set();
+    km.pathEdgeKeys = new Set();
+    km.pathOrdered = [];
+    const startEl = document.getElementById('kmap-path-start');
+    const endEl = document.getElementById('kmap-path-end');
+    const resEl = document.getElementById('kmap-path-result');
+
+    const startNode = km.pathStartId ? km.nodesById.get(km.pathStartId) : null;
+    const endNode = km.pathEndId ? km.nodesById.get(km.pathEndId) : null;
+    if (startEl) startEl.textContent = startNode ? startNode.label : '—';
+    if (endEl) endEl.textContent = endNode ? endNode.label : '—';
+
+    if (!startNode || !endNode) {
+      if (resEl) resEl.textContent = 'Select two nodes to compute Huginn path.';
+      return;
+    }
+    if (startNode.id === endNode.id) {
+      km.pathNodeIds.add(startNode.id);
+      km.pathOrdered = [startNode.id];
+      if (resEl) resEl.textContent = `0 hops (${startNode.label})`;
+      return;
+    }
+
+    const queue = [startNode.id];
+    const parent = new Map([[startNode.id, null]]);
+    let found = false;
+    while (queue.length > 0 && !found) {
+      const cur = queue.shift();
+      for (const edge of km.filteredEdges) {
+        let nxt = null;
+        if (edge.source === cur) nxt = edge.target;
+        else if (edge.target === cur) nxt = edge.source;
+        if (!nxt || parent.has(nxt)) continue;
+        parent.set(nxt, { prev: cur, relation: edge.relation, edge });
+        if (nxt === endNode.id) {
+          found = true;
+          break;
+        }
+        queue.push(nxt);
+      }
+    }
+
+    if (!found) {
+      if (resEl) resEl.textContent = 'No connected path under active filters.';
+      return;
+    }
+
+    const steps = [];
+    let cur = endNode.id;
+    while (cur) {
+      km.pathNodeIds.add(cur);
+      steps.unshift(cur);
+      const pInfo = parent.get(cur);
+      if (!pInfo) break;
+      km.pathEdgeKeys.add(`${pInfo.edge.source}::${pInfo.edge.target}`);
+      km.pathEdgeKeys.add(`${pInfo.edge.target}::${pInfo.edge.source}`);
+      cur = pInfo.prev;
+    }
+    km.pathOrdered = steps;
+    if (resEl) {
+      const names = steps.map((id) => km.nodesById.get(id)?.label ?? id);
+      resEl.textContent = `${steps.length - 1} hop(s): ${names.join(' → ')}`;
+    }
+  }
+
+  function applyFiltersAndPaths() {
+    const q = km.search.trim().toLowerCase();
+    const rawEdges = km.data?.edges ?? [];
+    const baseMatch = new Set();
+
+    for (const n of km.simNodes) {
+      if (km.sigFilter !== 'ALL' && n.sig !== km.sigFilter) continue;
+      if (q) {
+        const hay = `${n.label} ${n.id} ${n.synsetId || ''} ${n.sig} ${n.category} ${(n.tags ?? []).join(' ')} ${n.summary}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      baseMatch.add(n.id);
+    }
+
+    // Build filtered edge set connecting kept nodes & allowed axes
+    let visibleSet = new Set(baseMatch);
+    if (km.egoOnly && km.selectedNodeId && km.simNodeById.has(km.selectedNodeId)) {
+      const hop1 = new Set([km.selectedNodeId]);
+      const hop2 = new Set([km.selectedNodeId]);
+      for (const e of rawEdges) {
+        if (!km.enabledAxes.has(e.axis)) continue;
+        if (e.source === km.selectedNodeId) hop1.add(e.target);
+        if (e.target === km.selectedNodeId) hop1.add(e.source);
+      }
+      for (const e of rawEdges) {
+        if (!km.enabledAxes.has(e.axis)) continue;
+        if (hop1.has(e.source)) hop2.add(e.target);
+        if (hop1.has(e.target)) hop2.add(e.source);
+      }
+      visibleSet = new Set([...hop2].filter((id) => baseMatch.has(id) || id === km.selectedNodeId));
+    }
+
+    km.filteredNodeSet = visibleSet;
+    km.filteredNodes = km.simNodes.filter((n) => visibleSet.has(n.id));
+    km.filteredEdges = rawEdges.filter(
+      (e) => km.enabledAxes.has(e.axis) && visibleSet.has(e.source) && visibleSet.has(e.target),
+    );
+
+    const adj = new Map();
+    for (const n of km.filteredNodes) adj.set(n.id, []);
+    for (const e of km.filteredEdges) {
+      adj.get(e.source)?.push({ edge: e, neighborId: e.target, dir: 'out' });
+      adj.get(e.target)?.push({ edge: e, neighborId: e.source, dir: 'in' });
+    }
+    km.adjMap = adj;
+
+    const metaEl = document.getElementById('kmap-search-meta');
+    if (metaEl) {
+      metaEl.textContent = q || km.sigFilter !== 'ALL' || km.egoOnly
+        ? `Showing ${km.filteredNodes.length} of ${km.simNodes.length} nodes (${km.filteredEdges.length} edges)`
+        : '';
+    }
+
+    recomputeShortestPath();
+  }
+
+  function updateHudKpis() {
+    const sum = km.data?.summary ?? {};
+    const nEl = document.getElementById('kmap-kpi-nodes');
+    const eEl = document.getElementById('kmap-kpi-edges');
+    const sEl = document.getElementById('kmap-kpi-sigs');
+    const fEl = document.getElementById('kmap-kpi-frontier');
+    const scEl = document.getElementById('kmap-kpi-sealed');
+    if (nEl) nEl.textContent = `Nodes: ${km.filteredNodes.length} (C:${sum.cardCount ?? 0} H:${sum.hybridCount ?? 0} S:${sum.synsetCount ?? 0})`;
+    if (eEl) eEl.textContent = `Edges: ${km.filteredEdges.length}`;
+    if (sEl) sEl.textContent = `SIGs: ${sum.activeSigCount ?? 0}`;
+    if (fEl) fEl.textContent = `Frontier: ${(sum.frontierCount ?? 0) + (sum.whisperNodesCount ?? 0)}`;
+    if (scEl) scEl.textContent = `Sealed: ${sum.sealedCount ?? 0}`;
+
+    renderLegend();
+    renderBreadcrumbs();
+  }
+
+  function renderLegend() {
+    const legEl = document.getElementById('kmap-legend');
+    if (!legEl) return;
+    if (km.lens === 'chord') {
+      legEl.innerHTML = Object.entries(AXIS_COLORS)
+        .map(([ax, col]) => `<span><span class="dot" style="background:${col}"></span>${escapeHtml(ax)}</span>`)
+        .join('');
+      return;
+    }
+    if (km.colorBy === 'kind') {
+      legEl.innerHTML = [
+        ['Vault Card', KIND_COLORS.card],
+        ['Hybrid (Card+Syn)', KIND_COLORS.hybrid],
+        ['Yggdrasil Synset', KIND_COLORS.synset],
+        ['Whisper Frontier', KIND_COLORS.frontier],
+      ]
+        .map(([lbl, col]) => `<span><span class="dot" style="background:${col}"></span>${lbl}</span>`)
+        .join('');
+      return;
+    }
+    if (km.colorBy === 'boundary') {
+      legEl.innerHTML = [
+        ['Open', BOUNDARY_COLORS.open],
+        ['Abstract (Lexicon)', BOUNDARY_COLORS.abstract],
+        ['Sealed (Heimdall)', BOUNDARY_COLORS.sealed],
+      ]
+        .map(([lbl, col]) => `<span><span class="dot" style="background:${col}"></span>${lbl}</span>`)
+        .join('');
+      return;
+    }
+    if (km.colorBy === 'completeness') {
+      legEl.innerHTML = [
+        ['High (>=80%)', '#10b981'],
+        ['Partial (40-79%)', '#f5b841'],
+        ['Sparse / Stub (<40%)', '#fb7185'],
+      ]
+        .map(([lbl, col]) => `<span><span class="dot" style="background:${col}"></span>${lbl}</span>`)
+        .join('');
+      return;
+    }
+    const topCats = Array.from(new Set((km.data?.sigAtlas ?? []).slice(0, 5).map((b) => b.category)));
+    legEl.innerHTML = topCats
+      .map((cat) => `<span><span class="dot" style="background:${categoryColor(cat)}"></span>${escapeHtml(cat)}</span>`)
+      .join('');
+  }
+
+  function renderBreadcrumbs() {
+    const bcEl = document.getElementById('kmap-breadcrumbs');
+    if (!bcEl) return;
+    const parts = [];
+    if (km.lens !== 'constellation') {
+      parts.push(`<button type="button" class="sm teal" data-km-nav="main">← Main Map</button>`);
+    }
+    const isNarrowed = km.sigFilter !== 'ALL' || Boolean(km.search.trim()) || km.egoOnly || km.enabledAxes.size < 6;
+    if (isNarrowed) {
+      parts.push(`<button type="button" class="sm gold" data-km-nav="reset">Reset Filters (Full Map)</button>`);
+    }
+    if (km.lens === 'sunburst' && km.data?.taxonomyTree) {
+      const items =
+        findSubtreePath(
+          km.data.taxonomyTree,
+          km.sunburstTrail[km.sunburstTrail.length - 1] || km.data.taxonomyTree.id,
+        ) ?? [km.data.taxonomyTree];
+      parts.push(
+        items
+          .map(
+            (node, idx) =>
+              `${idx > 0 ? '<span class="muted">›</span>' : ''}<button type="button" class="sm ${idx === items.length - 1 ? 'gold' : ''}" data-km-crumb="${escapeHtml(node.id)}">${escapeHtml(node.label)}</button>`,
+          )
+          .join(''),
+      );
+    }
+    bcEl.innerHTML = parts.join('');
+    bcEl.querySelector('[data-km-nav="main"]')?.addEventListener('click', () => {
+      setLens('constellation');
+    });
+    bcEl.querySelector('[data-km-nav="reset"]')?.addEventListener('click', () => {
+      resetToOverview({ clearFilters: true, switchToConstellation: false, refit: true });
+    });
+    bcEl.querySelectorAll('[data-km-crumb]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-km-crumb');
+        if (id === km.data.taxonomyTree.id) km.sunburstTrail = [];
+        else km.sunburstTrail = [id];
+        renderBreadcrumbs();
+        renderSunburst();
+      });
+    });
+  }
+
+  // ── LENS 1: Physics Force-Directed Constellation (Canvas 2D) ──────────────────
+
+  function fitToScreen() {
+    const canvas = document.getElementById('kmap-canvas');
+    if (!canvas || km.filteredNodes.length === 0) {
+      km.camera = { x: 0, y: 0, zoom: 1 };
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, rect.width || 800);
+    const h = Math.max(240, rect.height || 540);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of km.filteredNodes) {
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX) || !Number.isFinite(minY) || !Number.isFinite(maxY)) {
+      km.camera = { x: 0, y: 0, zoom: 1 };
+      return;
+    }
+    const spanX = Math.max(120, maxX - minX + 90);
+    const spanY = Math.max(120, maxY - minY + 90);
+    const zoom = Math.max(0.18, Math.min(1.65, Math.min(w / spanX, h / spanY) * 0.88));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    km.camera.x = Number.isFinite(cx) ? cx : 0;
+    km.camera.y = Number.isFinite(cy) ? cy : 0;
+    km.camera.zoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+    km.needsFit = false;
+  }
+
+  function centerOnNode(node) {
+    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
+    km.camera.x = node.x;
+    km.camera.y = node.y;
+    if (!Number.isFinite(km.camera.zoom) || km.camera.zoom < 1.05) km.camera.zoom = 1.25;
+  }
+
+  function stepPhysics() {
+    const nodes = km.filteredNodes;
+    const count = nodes.length;
+    if (count === 0 || !km.physicsRunning || km.alpha < 0.008) return;
+
+    const alpha = km.alpha;
+    const repulsion = 2100;
+    const cellSize = 110;
+    const grid = new Map();
+
+    for (let i = 0; i < count; i += 1) {
+      const n = nodes[i];
+      const gx = Math.floor(n.x / cellSize);
+      const gy = Math.floor(n.y / cellSize);
+      const key = `${gx},${gy}`;
+      let arr = grid.get(key);
+      if (!arr) {
+        arr = [];
+        grid.set(key, arr);
+      }
+      arr.push(n);
+    }
+
+    for (let i = 0; i < count; i += 1) {
+      const a = nodes[i];
+      const gx = Math.floor(a.x / cellSize);
+      const gy = Math.floor(a.y / cellSize);
+      for (let dxCell = -2; dxCell <= 2; dxCell += 1) {
+        for (let dyCell = -2; dyCell <= 2; dyCell += 1) {
+          const cellNodes = grid.get(`${gx + dxCell},${gy + dyCell}`);
+          if (!cellNodes) continue;
+          for (let j = 0; j < cellNodes.length; j += 1) {
+            const b = cellNodes[j];
+            if (b === a) continue;
+            let dx = a.x - b.x;
+            let dy = a.y - b.y;
+            let d2 = dx * dx + dy * dy;
+            if (d2 < 4) {
+              dx = ((hashString(a.id) % 7) - 3) || 1.2;
+              dy = ((hashString(b.id) % 7) - 3) || -1.2;
+              d2 = dx * dx + dy * dy;
+            }
+            if (d2 > 48000) continue;
+            const dist = Math.sqrt(d2);
+            const minSep = a.radius + b.radius + 16;
+            const f = (repulsion / Math.max(d2, minSep * minSep)) * alpha * 0.45;
+            a.vx += (dx / dist) * f;
+            a.vy += (dy / dist) * f;
+          }
+        }
+      }
+      // Soft radial gravity toward center
+      a.vx += -a.x * 0.018 * alpha;
+      a.vy += -a.y * 0.018 * alpha;
+    }
+
+    // Spring forces along active edges
+    for (let i = 0; i < km.filteredEdges.length; i += 1) {
+      const e = km.filteredEdges[i];
+      const s = km.simNodeById.get(e.source);
+      const t = km.simNodeById.get(e.target);
+      if (!s || !t) continue;
+      const dx = t.x - s.x;
+      const dy = t.y - s.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const restLen = e.kind === 'meronym' ? 68 : e.kind === 'whisper_link' ? 92 : e.kind === 'vault_link' ? 110 : 84;
+      const k = e.kind === 'vault_link' ? 0.055 : 0.042;
+      const stretch = (dist - restLen) * k * alpha;
+      const fx = (dx / dist) * stretch;
+      const fy = (dy / dist) * stretch;
+      if (s !== km.draggingNode) {
+        s.vx += fx;
+        s.vy += fy;
+      }
+      if (t !== km.draggingNode) {
+        t.vx -= fx;
+        t.vy -= fy;
+      }
+    }
+
+    for (let i = 0; i < count; i += 1) {
+      const n = nodes[i];
+      if (n === km.draggingNode) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
+      n.vx *= 0.82;
+      n.vy *= 0.82;
+      const maxSpeed = 16;
+      const sp = Math.sqrt(n.vx * n.vx + n.vy * n.vy);
+      if (sp > maxSpeed) {
+        n.vx = (n.vx / sp) * maxSpeed;
+        n.vy = (n.vy / sp) * maxSpeed;
+      }
+      n.x += n.vx;
+      n.y += n.vy;
+    }
+
+    km.alpha *= 0.985;
+  }
+
+  function screenToWorld(clientX, clientY, canvas) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      x: (sx - rect.width / 2) / km.camera.zoom + km.camera.x,
+      y: (sy - rect.height / 2) / km.camera.zoom + km.camera.y,
+      sx,
+      sy,
+    };
+  }
+
+  function drawNodeShape(ctx, node, r) {
+    if (node.kind === 'card' || node.kind === 'hybrid') {
+      // Hexagon
+      ctx.beginPath();
+      for (let i = 0; i < 6; i += 1) {
+        const ang = (Math.PI / 3) * i - Math.PI / 6;
+        const px = node.x + Math.cos(ang) * r;
+        const py = node.y + Math.sin(ang) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      return;
+    }
+    if (node.kind === 'frontier') {
+      // Diamond
+      ctx.beginPath();
+      ctx.moveTo(node.x, node.y - r * 1.15);
+      ctx.lineTo(node.x + r * 1.15, node.y);
+      ctx.lineTo(node.x, node.y + r * 1.15);
+      ctx.lineTo(node.x - r * 1.15, node.y);
+      ctx.closePath();
+      return;
+    }
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
+  }
+
+  function drawConstellationFrame(nowMs) {
+    const canvas = document.getElementById('kmap-canvas');
+    if (!canvas || km.lens !== 'constellation') return;
+    const parent = canvas.parentElement;
+    if (!parent || parent.clientWidth === 0 || parent.clientHeight === 0) return;
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = parent.clientWidth;
+    const h = parent.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    if (km.needsFit && km.filteredNodes.length > 0) {
+      fitToScreen();
+    }
+
+    stepPhysics();
+    const dt = km.lastFrameMs ? Math.min(50, nowMs - km.lastFrameMs) : 16;
+    km.lastFrameMs = nowMs;
+    km.packetPhase = (km.packetPhase + dt * 0.00055) % 1;
+
+    if (!Number.isFinite(km.camera.x) || !Number.isFinite(km.camera.y) || !Number.isFinite(km.camera.zoom) || km.camera.zoom <= 0) {
+      km.camera = { x: 0, y: 0, zoom: 1 };
+      if (km.filteredNodes.length > 0) fitToScreen();
+    }
+
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle coordinate grid in world space
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(km.camera.zoom, km.camera.zoom);
+    ctx.translate(-km.camera.x, -km.camera.y);
+
+    const activeFocusId = km.hoveredNodeId || km.selectedNodeId;
+    const neighborSet = new Set();
+    if (activeFocusId) {
+      neighborSet.add(activeFocusId);
+      for (const nItem of km.adjMap.get(activeFocusId) ?? []) {
+        neighborSet.add(nItem.neighborId);
+      }
+    }
+
+    // Draw Edges
+    for (let i = 0; i < km.filteredEdges.length; i += 1) {
+      const e = km.filteredEdges[i];
+      const s = km.simNodeById.get(e.source);
+      const t = km.simNodeById.get(e.target);
+      if (!s || !t) continue;
+      const onPath = km.pathEdgeKeys.has(`${e.source}::${e.target}`);
+      const isFocused = activeFocusId && (e.source === activeFocusId || e.target === activeFocusId);
+      const baseColor = AXIS_COLORS[e.axis] || '#64748b';
+
+      let alpha = activeFocusId ? (isFocused ? 0.92 : 0.1) : 0.42;
+      if (onPath) alpha = 0.98;
+
+      const dx = t.x - s.x;
+      const dy = t.y - s.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const curveOffset = Math.min(20, dist * 0.08);
+      const cx = (s.x + t.x) / 2 + nx * curveOffset;
+      const cy = (s.y + t.y) / 2 + ny * curveOffset;
+
+      ctx.save();
+      ctx.strokeStyle = onPath ? '#fde047' : baseColor;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = onPath ? 2.8 / Math.sqrt(km.camera.zoom) : isFocused ? 1.9 : 1.1;
+      if (e.kind === 'whisper_link' || e.isSecret) {
+        ctx.setLineDash([4, 4]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.quadraticCurveTo(cx, cy, t.x, t.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Directional arrowhead near target node
+      const arrowT = 0.84;
+      const px = (1 - arrowT) * (1 - arrowT) * s.x + 2 * (1 - arrowT) * arrowT * cx + arrowT * arrowT * t.x;
+      const py = (1 - arrowT) * (1 - arrowT) * s.y + 2 * (1 - arrowT) * arrowT * cy + arrowT * arrowT * t.y;
+      const tx = 2 * (1 - arrowT) * (cx - s.x) + 2 * arrowT * (t.x - cx);
+      const ty = 2 * (1 - arrowT) * (cy - s.y) + 2 * arrowT * (t.y - cy);
+      const ang = Math.atan2(ty, tx);
+      const arrowLen = onPath ? 7 : 5;
+      ctx.fillStyle = onPath ? '#fde047' : baseColor;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px - arrowLen * Math.cos(ang - 0.45), py - arrowLen * Math.sin(ang - 0.45));
+      ctx.lineTo(px - arrowLen * Math.cos(ang + 0.45), py - arrowLen * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fill();
+
+      // Edge label for selected focus or shortest path
+      if ((isFocused || onPath) && km.camera.zoom > 0.48) {
+        ctx.globalAlpha = 0.9;
+        ctx.font = `600 ${Math.max(8, 9.5 / Math.sqrt(km.camera.zoom))}px ui-monospace, monospace`;
+        ctx.fillStyle = onPath ? '#fef08a' : '#cbd5e1';
+        ctx.textAlign = 'center';
+        ctx.fillText(e.relation, cx, cy - 3);
+      }
+
+      // Animated light packet along active or shortest-path edges
+      if (km.animateFlow && (isFocused || onPath)) {
+        const ptT = (km.packetPhase + (i % 5) * 0.17) % 1;
+        const inv = 1 - ptT;
+        const dotX = inv * inv * s.x + 2 * inv * ptT * cx + ptT * ptT * t.x;
+        const dotY = inv * inv * s.y + 2 * inv * ptT * cy + ptT * ptT * t.y;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = onPath ? '#fef08a' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, onPath ? 3.2 : 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Draw Nodes
+    const showAllLabels = km.showLabels && (km.camera.zoom > 0.72 || km.filteredNodes.length <= 45);
+    const pulseAmt = (Math.sin(nowMs * 0.005) + 1) * 0.5;
+
+    for (let i = 0; i < km.filteredNodes.length; i += 1) {
+      const node = km.filteredNodes[i];
+      const isSelected = node.id === km.selectedNodeId;
+      const isHovered = node.id === km.hoveredNodeId;
+      const onPath = km.pathNodeIds.has(node.id);
+      const isDimmed = activeFocusId && !neighborSet.has(node.id) && !onPath;
+      const col = colorForNode(node);
+
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.18 : 1;
+
+      // Epistemic whisper curiosity pulse ring
+      if ((node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
+        ctx.save();
+        ctx.strokeStyle = '#fb923c';
+        ctx.globalAlpha = isDimmed ? 0.12 : 0.35 + pulseAmt * 0.45;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 3.5 + pulseAmt * 2.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Heimdall sealed/isolated dashed shield ring
+      if (node.boundaryState === 'sealed' || node.boundaryState === 'isolated') {
+        ctx.save();
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([3, 2.5]);
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Main fill
+      drawNodeShape(ctx, node, node.radius);
+      ctx.fillStyle = '#0b1220';
+      ctx.fill();
+      ctx.fillStyle = col;
+      ctx.globalAlpha = isDimmed ? 0.15 : node.kind === 'synset' ? 0.82 : 0.94;
+      ctx.fill();
+
+      ctx.globalAlpha = isDimmed ? 0.2 : 1;
+      ctx.lineWidth = isSelected || isHovered || onPath ? 2.6 : node.kind === 'hybrid' ? 2.2 : 1.3;
+      ctx.strokeStyle = onPath
+        ? '#fde047'
+        : isSelected || isHovered
+          ? '#ffffff'
+          : node.kind === 'hybrid'
+            ? '#f5b841'
+            : '#0f172a';
+      ctx.stroke();
+
+      // Label
+      const shouldLabel =
+        isSelected ||
+        isHovered ||
+        onPath ||
+        neighborSet.has(node.id) ||
+        node.kind === 'card' ||
+        node.kind === 'hybrid' ||
+        node.whisperCount > 0 ||
+        showAllLabels;
+      if (shouldLabel && km.showLabels) {
+        const label = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
+        ctx.font = `${isSelected || node.kind !== 'synset' ? '700' : '500'} ${Math.max(9, 10.5 / Math.sqrt(Math.max(0.55, km.camera.zoom)))}px Inter, system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(6, 9, 15, 0.85)';
+        ctx.fillText(label, node.x + 0.8, node.y + node.radius + 11.8);
+        ctx.fillStyle = isSelected || onPath ? '#fde68a' : node.kind === 'frontier' ? '#fed7aa' : '#e2e8f0';
+        ctx.fillText(label, node.x, node.y + node.radius + 11);
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function stopAnimationLoop() {
+    if (km.rafId) {
+      cancelAnimationFrame(km.rafId);
+      km.rafId = 0;
+    }
+  }
+
+  function startAnimationLoop() {
+    if (km.rafId) return;
+    const tick = (now) => {
+      km.rafId = 0;
+      const ws = document.getElementById('ws-kmap');
+      if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
+      drawConstellationFrame(now);
+      const shouldKeepTicking =
+        (km.physicsRunning && km.alpha >= 0.008) ||
+        km.draggingNode !== null ||
+        (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0)) ||
+        km.includeWhispers;
+      if (shouldKeepTicking) {
+        km.rafId = requestAnimationFrame(tick);
+      }
+    };
+    km.rafId = requestAnimationFrame(tick);
+  }
+
+  function renderConstellationNow() {
+    const ws = document.getElementById('ws-kmap');
+    const canvas = document.getElementById('kmap-canvas');
+    const parent = canvas?.parentElement;
+    if (ws && ws.classList.contains('active') && km.lens === 'constellation') {
+      if (!parent || parent.clientWidth === 0 || parent.clientHeight === 0) {
+        requestAnimationFrame(() => {
+          if (km.needsFit && km.filteredNodes.length > 0) fitToScreen();
+          drawConstellationFrame(performance.now());
+        });
+      } else {
+        drawConstellationFrame(performance.now());
+      }
+    }
+    startAnimationLoop();
+  }
+
+  function findNodeAtWorldPos(wx, wy) {
+    for (let i = km.filteredNodes.length - 1; i >= 0; i -= 1) {
+      const n = km.filteredNodes[i];
+      const dx = wx - n.x;
+      const dy = wy - n.y;
+      const hitR = Math.max(10, n.radius + 4 / Math.max(0.5, km.camera.zoom));
+      if (dx * dx + dy * dy <= hitR * hitR) return n;
+    }
+    return null;
+  }
+
+  function showTooltip(html, sx, sy) {
+    const tip = document.getElementById('kmap-tooltip');
+    if (!tip) return;
+    tip.innerHTML = html;
+    tip.style.display = 'block';
+    const host = document.getElementById('kmap-viewport');
+    const maxW = (host?.clientWidth || 700) - 290;
+    const maxH = (host?.clientHeight || 500) - 110;
+    tip.style.left = `${Math.max(10, Math.min(maxW, sx + 14))}px`;
+    tip.style.top = `${Math.max(10, Math.min(maxH, sy + 14))}px`;
+  }
+
+  function hideTooltip() {
+    const tip = document.getElementById('kmap-tooltip');
+    if (tip) tip.style.display = 'none';
+  }
+
+  function nodeTooltipHtml(n) {
+    return `
+      <div style="display:flex; justify-content:space-between; gap:8px; align-items:center; margin-bottom:4px;">
+        <strong style="color:#fde68a;">${escapeHtml(n.label)}</strong>
+        <span class="pill gold" style="padding:0 5px; font-size:9.5px;">${escapeHtml(n.sig)} • ${escapeHtml(n.kind)}</span>
+      </div>
+      <div class="muted" style="font-size:10.5px;">${escapeHtml(n.category)} • deg ${n.degree} • cov ${n.completenessPct}%</div>
+      ${n.whisperCount ? `<div style="color:#fdba74; font-size:10.5px; margin-top:2px;">⚠ ${n.whisperCount} active epistemic whisper(s)</div>` : ''}
+      ${n.summary ? `<div style="margin-top:4px; color:#e2e8f0;">${escapeHtml(n.summary.slice(0, 140))}</div>` : ''}
+    `;
+  }
+
+  // ── LENS 2: Yggdrasil Radial Sunburst (Interactive SVG) ─────────────────────
+
+  function findSubtreeById(node, targetId) {
+    if (!node) return null;
+    if (node.id === targetId || node.nodeId === targetId) return node;
+    for (const c of node.children ?? []) {
+      const hit = findSubtreeById(c, targetId);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function findSubtreePath(node, targetId, trail = []) {
+    if (!node) return null;
+    const nextTrail = [...trail, node];
+    if (node.id === targetId || node.nodeId === targetId) return nextTrail;
+    for (const c of node.children ?? []) {
+      const hit = findSubtreePath(c, targetId, nextTrail);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function polarToCartesian(cx, cy, r, angleRad) {
+    return {
+      x: cx + r * Math.cos(angleRad),
+      y: cy + r * Math.sin(angleRad),
+    };
+  }
+
+  function describeAnnularSector(cx, cy, rIn, rOut, startAng, endAng) {
+    const span = endAng - startAng;
+    if (span >= Math.PI * 1.999) {
+      const mid = startAng + Math.PI;
+      return `${describeAnnularSector(cx, cy, rIn, rOut, startAng, mid)} ${describeAnnularSector(cx, cy, rIn, rOut, mid, endAng)}`;
+    }
+    const p1 = polarToCartesian(cx, cy, rOut, startAng);
+    const p2 = polarToCartesian(cx, cy, rOut, endAng);
+    const p3 = polarToCartesian(cx, cy, rIn, endAng);
+    const p4 = polarToCartesian(cx, cy, rIn, startAng);
+    const largeArc = span > Math.PI ? 1 : 0;
+    return [
+      `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`,
+      `A ${rOut.toFixed(2)} ${rOut.toFixed(2)} 0 ${largeArc} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`,
+      `L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)}`,
+      `A ${rIn.toFixed(2)} ${rIn.toFixed(2)} 0 ${largeArc} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)}`,
+      'Z',
+    ].join(' ');
+  }
+
+  function renderSunburst() {
+    const host = document.getElementById('kmap-svg-host');
+    if (!host || !km.data?.taxonomyTree) return;
+    const rootTree = km.data.taxonomyTree;
+    const focusId = km.sunburstTrail[km.sunburstTrail.length - 1] || rootTree.id;
+    const activeRoot = findSubtreeById(rootTree, focusId) || rootTree;
+
+    const size = Math.max(460, Math.min(host.clientWidth || 680, host.clientHeight || 620) - 24);
+    const cx = size / 2;
+    const cy = size / 2;
+    const maxRings = 5;
+    const innerHubR = size * 0.125;
+    const ringStep = (size * 0.45 - innerHubR) / maxRings;
+
+    const wedges = [];
+    const walk = (node, depth, a0, a1) => {
+      if (depth > maxRings) return;
+      const children = node.children ?? [];
+      if (depth > 0) {
+        const kmMatch = node.nodeId ? km.nodesById.get(node.nodeId) : null;
+        const fillCol = kmMatch
+          ? colorForNode(kmMatch)
+          : km.colorBy === 'kind'
+            ? KIND_COLORS[node.kind] || '#14b8a6'
+            : categoryColor(node.category || node.sig);
+        wedges.push({ node, depth, a0, a1, fillCol });
+      }
+      if (children.length === 0 || depth >= maxRings) return;
+      const totalW = children.reduce((acc, c) => acc + Math.max(1, c.leafWeight), 0);
+      let cursor = a0;
+      for (const ch of children) {
+        const span = ((a1 - a0) * Math.max(1, ch.leafWeight)) / totalW;
+        walk(ch, depth + 1, cursor, cursor + span);
+        cursor += span;
+      }
+    };
+    walk(activeRoot, 0, -Math.PI / 2, Math.PI * 1.5);
+
+    const sectorsSvg = wedges
+      .map((w) => {
+        const rIn = innerHubR + (w.depth - 1) * ringStep + 2;
+        const rOut = innerHubR + w.depth * ringStep - 1.5;
+        const span = w.a1 - w.a0;
+        const pad = Math.min(0.012, span * 0.08);
+        const sA = w.a0 + pad;
+        const eA = w.a1 - pad;
+        if (eA <= sA) return '';
+        const d = describeAnnularSector(cx, cy, rIn, rOut, sA, eA);
+        const midA = (sA + eA) / 2;
+        const midR = (rIn + rOut) / 2;
+        const labelPos = polarToCartesian(cx, cy, midR, midA);
+        const arcPx = midR * (eA - sA);
+        const showTxt = arcPx > 26;
+        let rotDeg = (midA * 180) / Math.PI;
+        if (rotDeg > 90 && rotDeg < 270) rotDeg += 180;
+        const labelTxt = w.node.label.length > 13 ? `${w.node.label.slice(0, 11)}…` : w.node.label;
+        const strokeCol = w.node.whisperCount > 0 || w.node.isStub ? '#fb923c' : '#06090f';
+        const strokeW = w.node.whisperCount > 0 || w.node.isStub ? 2.1 : 1.1;
+        return `
+          <g class="km-sb-wedge" data-sb-id="${escapeHtml(w.node.id)}" data-sb-node="${escapeHtml(w.node.nodeId || '')}" style="cursor:pointer;">
+            <path d="${d}" fill="${w.fillCol}" fill-opacity="0.86" stroke="${strokeCol}" stroke-width="${strokeW}" />
+            ${showTxt ? `<text x="${labelPos.x.toFixed(1)}" y="${labelPos.y.toFixed(1)}" fill="#06090f" font-size="10" font-weight="700" text-anchor="middle" dominant-baseline="middle" transform="rotate(${rotDeg.toFixed(1)} ${labelPos.x.toFixed(1)} ${labelPos.y.toFixed(1)})">${escapeHtml(labelTxt)}</text>` : ''}
+          </g>
+        `;
+      })
+      .join('');
+
+    const rootLabel = activeRoot.label.length > 16 ? `${activeRoot.label.slice(0, 14)}…` : activeRoot.label;
+    host.innerHTML = `
+      <svg id="kmap-active-svg" viewBox="0 0 ${size} ${size}" style="width:100%; max-width:${size}px; max-height:100%; height:auto;">
+        <g id="kmap-sb-up" style="cursor:pointer;">
+          <circle cx="${cx}" cy="${cy}" r="${innerHubR - 3}" fill="#0f172a" stroke="#f5b841" stroke-width="2" />
+          <text x="${cx}" y="${cy - 6}" fill="#fde68a" font-size="11.5" font-weight="700" text-anchor="middle">${escapeHtml(rootLabel)}</text>
+          <text x="${cx}" y="${cy + 11}" fill="#94a3b8" font-size="9.5" text-anchor="middle">${activeRoot.id !== rootTree.id ? 'Click center ↑ up' : `${activeRoot.leafWeight} leaves`}</text>
+        </g>
+        ${sectorsSvg}
+      </svg>
+    `;
+
+    document.getElementById('kmap-sb-up')?.addEventListener('click', () => {
+      if (activeRoot.id === rootTree.id) return;
+      const trail = findSubtreePath(rootTree, activeRoot.id) ?? [];
+      if (trail.length >= 2) {
+        const parent = trail[trail.length - 2];
+        km.sunburstTrail = parent.id === rootTree.id ? [] : [parent.id];
+      } else {
+        km.sunburstTrail = [];
+      }
+      renderBreadcrumbs();
+      renderSunburst();
+    });
+
+    host.querySelectorAll('.km-sb-wedge').forEach((g) => {
+      const sbId = g.getAttribute('data-sb-id');
+      const nodeId = g.getAttribute('data-sb-node');
+      g.addEventListener('mouseenter', (ev) => {
+        const sub = findSubtreeById(rootTree, sbId);
+        if (!sub) return;
+        const rect = document.getElementById('kmap-viewport')?.getBoundingClientRect();
+        const sx = rect ? ev.clientX - rect.left : 40;
+        const sy = rect ? ev.clientY - rect.top : 40;
+        const kmMatch = nodeId ? km.nodesById.get(nodeId) : null;
+        showTooltip(
+          kmMatch
+            ? nodeTooltipHtml(kmMatch)
+            : `<strong>${escapeHtml(sub.label)}</strong><br><span class="muted">${escapeHtml(sub.sig)} • ${sub.children?.length ?? 0} direct subtypes • ${sub.leafWeight} descendants</span>`,
+          sx,
+          sy,
+        );
+      });
+      g.addEventListener('mouseleave', hideTooltip);
+      g.addEventListener('click', () => {
+        hideTooltip();
+        const sub = findSubtreeById(rootTree, sbId);
+        if (nodeId && km.nodesById.has(nodeId)) {
+          km.selectedNodeId = nodeId;
+          km.selectedSig = null;
+          km.selectedRibbon = null;
+          renderInspector();
+        }
+        if (sub && (sub.children?.length ?? 0) > 0) {
+          km.sunburstTrail = [sub.id];
+          renderBreadcrumbs();
+          renderSunburst();
+        }
+      });
+    });
+  }
+
+  // ── LENS 3: SIG Galaxy & Coverage Atlas ─────────────────────────────────────
+
+  function renderSigAtlas() {
+    const host = document.getElementById('kmap-svg-host');
+    if (!host) return;
+    const clusters = (km.data?.sigAtlas ?? []).filter((b) => {
+      if (km.sigFilter !== 'ALL' && b.sig !== km.sigFilter) return false;
+      if (km.search.trim()) {
+        const q = km.search.trim().toLowerCase();
+        return (
+          b.sig.toLowerCase().includes(q) ||
+          b.label.toLowerCase().includes(q) ||
+          b.category.toLowerCase().includes(q) ||
+          b.items.some((it) => it.label.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    });
+
+    if (clusters.length === 0) {
+      host.innerHTML = '<div class="muted">No SIG domains match the current filter.</div>';
+      return;
+    }
+
+    const maxCount = Math.max(1, ...clusters.map((c) => c.totalCount));
+    host.innerHTML = `
+      <div class="kmap-atlas-grid" style="align-self:flex-start;">
+        ${clusters
+          .map((c) => {
+            const relSize = Math.sqrt(c.totalCount / maxCount);
+            const minW = Math.round(180 + relSize * 140);
+            const catCol = categoryColor(c.category);
+            const covCol = colorForCompleteness(c.avgCompletenessPct);
+            const isSel = km.selectedSig === c.sig;
+            return `
+            <div class="kmap-atlas-tile ${isSel ? 'selected' : ''}" data-atlas-sig="${escapeHtml(c.sig)}" style="flex: ${Math.max(1, Math.round(relSize * 3))} 1 ${minW}px; border-top: 3px solid ${catCol};">
+              <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                  <span class="pill" style="border-color:${catCol}; color:${catCol}; font-size:11px; font-weight:700;">${escapeHtml(c.sig)}</span>
+                  <span class="pill gold" style="font-size:10px;">${c.totalCount} node${c.totalCount === 1 ? '' : 's'}</span>
+                </div>
+                <div style="font-weight:700; font-size:12.5px; color:#f8fafc; margin-top:6px;">${escapeHtml(c.label)}</div>
+                <div class="muted" style="font-size:10.5px;">${escapeHtml(c.category)}</div>
+              </div>
+              <div style="display:flex; flex-direction:column; gap:5px;">
+                <div style="display:flex; justify-content:space-between; font-size:10.5px; font-family:var(--mono);">
+                  <span>Cards:${c.cardCount + c.hybridCount} • Syn:${c.synsetCount} • Gaps:${c.whisperCount + c.frontierCount}</span>
+                  <span style="color:${covCol};">${c.avgCompletenessPct}%</span>
+                </div>
+                <div class="kmap-progress"><div class="kmap-progress-fill" style="width:${c.avgCompletenessPct}%; background:${covCol};"></div></div>
+                <div class="muted" style="font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                  Top: ${escapeHtml(c.items.slice(0, 3).map((x) => x.label).join(', '))}
+                </div>
+              </div>
+            </div>`;
+          })
+          .join('')}
+      </div>
+    `;
+
+    host.querySelectorAll('[data-atlas-sig]').forEach((tile) => {
+      tile.addEventListener('click', () => {
+        km.selectedSig = tile.getAttribute('data-atlas-sig');
+        km.selectedNodeId = null;
+        km.selectedRibbon = null;
+        renderSigAtlas();
+        renderInspector();
+      });
+    });
+  }
+
+  // ── LENS 4: Cross-SIG Relation Chord Diagram (Interactive SVG) ──────────────
+
+  function renderChordDiagram() {
+    const host = document.getElementById('kmap-svg-host');
+    if (!host || !km.data?.chordMatrix) return;
+    const { domains = [], ribbons = [] } = km.data.chordMatrix;
+    if (domains.length === 0) {
+      host.innerHTML = '<div class="muted">No SIG relations to display yet.</div>';
+      return;
+    }
+
+    const size = Math.max(460, Math.min(host.clientWidth || 660, host.clientHeight || 600) - 24);
+    const cx = size / 2;
+    const cy = size / 2;
+    const rOut = size * 0.4;
+    const rIn = rOut - 18;
+    const totalWeight = domains.reduce((acc, d) => acc + Math.max(1, d.edgeVolume || d.nodeCount), 0);
+    const gapAng = Math.min(0.06, 0.4 / Math.max(2, domains.length));
+    const usableSpan = Math.PI * 2 - gapAng * domains.length;
+
+    const arcInfo = new Map();
+    let curAng = -Math.PI / 2;
+    for (const d of domains) {
+      const span = (usableSpan * Math.max(1, d.edgeVolume || d.nodeCount)) / totalWeight;
+      const midAng = curAng + span / 2;
+      arcInfo.set(d.sig, {
+        ...d,
+        a0: curAng,
+        a1: curAng + span,
+        midAng,
+        color: categoryColor(d.category),
+      });
+      curAng += span + gapAng;
+    }
+
+    const ribbonsSvg = ribbons
+      .map((rb, idx) => {
+        const a = arcInfo.get(rb.sourceSig);
+        const b = arcInfo.get(rb.targetSig);
+        if (!a || !b) return '';
+        if (!km.enabledAxes.has(rb.dominantAxis)) return '';
+        const col = AXIS_COLORS[rb.dominantAxis] || '#94a3b8';
+        const sw = Math.max(1.8, Math.min(12, 1.4 + Math.sqrt(rb.count) * 2.2));
+
+        if (rb.sourceSig === rb.targetSig) {
+          const p1 = polarToCartesian(cx, cy, rIn - 2, a.a0 + (a.a1 - a.a0) * 0.3);
+          const p2 = polarToCartesian(cx, cy, rIn - 2, a.a0 + (a.a1 - a.a0) * 0.7);
+          const ctrl = polarToCartesian(cx, cy, rIn * 0.55, a.midAng);
+          return `<path class="km-chord-ribbon" data-ribbon-idx="${idx}" data-sigs="${escapeHtml(rb.sourceSig)}" d="M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${ctrl.x.toFixed(1)} ${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}" fill="none" stroke="${col}" stroke-opacity="0.45" stroke-width="${sw.toFixed(1)}" style="cursor:pointer;" />`;
+        }
+        const p1 = polarToCartesian(cx, cy, rIn - 2, a.midAng);
+        const p2 = polarToCartesian(cx, cy, rIn - 2, b.midAng);
+        return `<path class="km-chord-ribbon" data-ribbon-idx="${idx}" data-sigs="${escapeHtml(rb.sourceSig)},${escapeHtml(rb.targetSig)}" d="M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${cx} ${cy} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}" fill="none" stroke="${col}" stroke-opacity="0.52" stroke-width="${sw.toFixed(1)}" style="cursor:pointer;" />`;
+      })
+      .join('');
+
+    const arcsSvg = Array.from(arcInfo.values())
+      .map((arc) => {
+        const dPath = describeAnnularSector(cx, cy, rIn, rOut, arc.a0, arc.a1);
+        const lblPt = polarToCartesian(cx, cy, rOut + 14, arc.midAng);
+        const anchor = Math.cos(arc.midAng) > 0.2 ? 'start' : Math.cos(arc.midAng) < -0.2 ? 'end' : 'middle';
+        return `
+          <g class="km-chord-arc" data-chord-sig="${escapeHtml(arc.sig)}" style="cursor:pointer;">
+            <path d="${dPath}" fill="${arc.color}" fill-opacity="0.88" stroke="#06090f" stroke-width="1.2" />
+            <text x="${lblPt.x.toFixed(1)}" y="${lblPt.y.toFixed(1)}" fill="#e2e8f0" font-size="10.5" font-weight="700" text-anchor="${anchor}" dominant-baseline="middle">${escapeHtml(arc.sig)} (${arc.nodeCount})</text>
+          </g>
+        `;
+      })
+      .join('');
+
+    host.innerHTML = `
+      <svg id="kmap-active-svg" viewBox="0 0 ${size} ${size}" style="width:100%; max-width:${size}px; max-height:100%; height:auto;">
+        ${ribbonsSvg}
+        ${arcsSvg}
+      </svg>
+    `;
+
+    const highlightSig = (sig) => {
+      host.querySelectorAll('.km-chord-ribbon').forEach((el) => {
+        const sigs = (el.getAttribute('data-sigs') || '').split(',');
+        el.setAttribute('stroke-opacity', !sig || sigs.includes(sig) ? '0.88' : '0.08');
+      });
+    };
+
+    host.querySelectorAll('.km-chord-arc').forEach((el) => {
+      const sig = el.getAttribute('data-chord-sig');
+      el.addEventListener('mouseenter', (ev) => {
+        highlightSig(sig);
+        const arc = arcInfo.get(sig);
+        const rect = document.getElementById('kmap-viewport')?.getBoundingClientRect();
+        showTooltip(
+          `<strong>${escapeHtml(sig)} — ${escapeHtml(arc?.label || '')}</strong><br><span class="muted">${arc?.nodeCount ?? 0} nodes • ${arc?.edgeVolume ?? 0} edge endpoints</span>`,
+          rect ? ev.clientX - rect.left : 40,
+          rect ? ev.clientY - rect.top : 40,
+        );
+      });
+      el.addEventListener('mouseleave', () => {
+        highlightSig(null);
+        hideTooltip();
+      });
+      el.addEventListener('click', () => {
+        km.selectedSig = sig;
+        km.selectedRibbon = null;
+        km.selectedNodeId = null;
+        renderInspector();
+      });
+    });
+
+    host.querySelectorAll('.km-chord-ribbon').forEach((el) => {
+      const idx = Number(el.getAttribute('data-ribbon-idx'));
+      const rb = ribbons[idx];
+      if (!rb) return;
+      el.addEventListener('mouseenter', (ev) => {
+        host.querySelectorAll('.km-chord-ribbon').forEach((other) => {
+          other.setAttribute('stroke-opacity', other === el ? '0.96' : '0.08');
+        });
+        const rect = document.getElementById('kmap-viewport')?.getBoundingClientRect();
+        showTooltip(
+          `<strong>${escapeHtml(rb.sourceSig)} ↔ ${escapeHtml(rb.targetSig)}</strong><br><span class="muted">${rb.count} link(s) • dominant axis: ${escapeHtml(rb.dominantAxis)}</span><br><span style="color:#fde68a;">Relations: ${escapeHtml((rb.sampleRelations || []).join(', '))}</span>`,
+          rect ? ev.clientX - rect.left : 40,
+          rect ? ev.clientY - rect.top : 40,
+        );
+      });
+      el.addEventListener('mouseleave', () => {
+        highlightSig(null);
+        hideTooltip();
+      });
+      el.addEventListener('click', () => {
+        km.selectedRibbon = rb;
+        km.selectedSig = null;
+        km.selectedNodeId = null;
+        renderInspector();
+      });
+    });
+  }
+
+  // ── Inspector Rail Renderer ─────────────────────────────────────────────────
+
+  function renderInspector() {
+    const box = document.getElementById('kmap-inspector');
+    if (!box) return;
+
+    if (km.selectedNodeId && km.nodesById.has(km.selectedNodeId)) {
+      const n = km.nodesById.get(km.selectedNodeId);
+      const neighbors = (km.adjMap.get(n.id) ?? []).slice(0, 32);
+      const covCol = colorForCompleteness(n.completenessPct);
+
+      box.innerHTML = `
+        <div class="panel-card">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+            <div>
+              <div class="panel-title" style="font-size:14.5px;">${escapeHtml(n.label)}</div>
+              <div class="muted" style="font-size:10.5px; font-family:var(--mono);">${escapeHtml(n.id)}</div>
+            </div>
+            <button id="km-insp-deselect" class="sm" type="button">Overview</button>
+          </div>
+          <div class="whisper-meta-chips">
+            <span class="pill gold">${escapeHtml(n.sig)} • ${escapeHtml(n.sigLabel)}</span>
+            <span class="pill cyan">${escapeHtml(n.kind)}</span>
+            ${n.pos ? `<span class="pill">${escapeHtml(n.pos)}</span>` : ''}
+            <span class="pill ${n.boundaryState === 'sealed' ? 'crimson' : 'safe'}">${escapeHtml(n.boundaryState)}</span>
+          </div>
+          ${n.summary ? `<div style="font-size:12px; color:#e2e8f0; line-height:1.45;">${escapeHtml(n.summary)}</div>` : ''}
+          <div>
+            <div style="display:flex; justify-content:space-between; font-size:10.5px; margin-bottom:3px;">
+              <span class="muted">Template Coverage (${escapeHtml(n.templateId || 'none')})</span>
+              <strong style="color:${covCol};">${n.populatedFields}/${n.totalTemplateFields} (${n.completenessPct}%)</strong>
+            </div>
+            <div class="kmap-progress"><div class="kmap-progress-fill" style="width:${n.completenessPct}%; background:${covCol};"></div></div>
+          </div>
+          ${n.tags?.length ? `<div class="muted" style="font-size:10.5px;">Tags: ${escapeHtml(n.tags.join(', '))}</div>` : ''}
+          <div class="btn-grid">
+            <button id="km-btn-path-a" class="sm cyan" type="button">Set Path Start</button>
+            <button id="km-btn-path-b" class="sm gold" type="button">Set Path Target</button>
+            <button id="km-btn-ego" class="sm ${km.egoOnly ? 'emerald' : ''}" type="button">${km.egoOnly ? 'Show Full Graph' : 'Focus 2-Hop Ego'}</button>
+            <button id="km-btn-fly" class="sm" type="button">Center Camera</button>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+            ${n.nuid ? `<button id="km-btn-open-wb" class="teal sm" type="button">Open Card in Box &amp; Lid Workbench →</button>` : ''}
+            ${n.nuid ? `<button id="km-btn-scan-sig" class="gold sm" type="button">Scan Missing SIG Questions →</button>` : ''}
+            ${n.synsetId ? `<button id="km-btn-open-ygg" class="primary sm" type="button">Inspect Synset in Yggdrasil →</button>` : ''}
+          </div>
+        </div>
+
+        ${
+          n.whisperSummaries?.length
+            ? `
+        <div class="panel-card">
+          <div class="panel-header">
+            <span class="panel-title">Open Whispers (${n.whisperCount})</span>
+            <button id="km-btn-open-whispers" class="sm gold" type="button">Open Queue →</button>
+          </div>
+          ${n.whisperSummaries
+            .map(
+              (ws) => `
+            <div class="telemetry-block" style="padding:7px 9px;">
+              <div style="font-size:10.5px; font-weight:700; color:#fde68a;">${escapeHtml(ws.field || ws.kind)} ${ws.staged ? '• STAGED' : ''}</div>
+              <div class="muted" style="font-size:10.5px;">${escapeHtml(ws.question)}</div>
+            </div>`,
+            )
+            .join('')}
+        </div>`
+            : ''
+        }
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <span class="panel-title">Connected Neighbors (${neighbors.length})</span>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            ${
+              neighbors.length === 0
+                ? '<div class="muted" style="font-size:11px;">No visible edges under active axis filters.</div>'
+                : neighbors
+                    .map((nb) => {
+                      const target = km.nodesById.get(nb.neighborId);
+                      if (!target) return '';
+                      const arrow = nb.dir === 'out' ? '→' : '←';
+                      return `
+                    <button type="button" class="kmap-neighbor-btn" data-km-jump="${escapeHtml(target.id)}">
+                      <span><strong style="color:#f8fafc;">${arrow} ${escapeHtml(target.label)}</strong> <span class="muted" style="font-family:var(--mono); font-size:10px;">[${escapeHtml(nb.edge.relation)}]</span></span>
+                      <span class="pill" style="padding:0 5px; font-size:9.5px;">${escapeHtml(target.sig)}</span>
+                    </button>`;
+                    })
+                    .join('')
+            }
+          </div>
+        </div>
+      `;
+
+      document.getElementById('km-insp-deselect')?.addEventListener('click', () => {
+        const wasEgo = km.egoOnly;
+        resetToOverview({ clearFilters: false, switchToConstellation: false, refit: wasEgo });
+      });
+      document.getElementById('km-btn-path-a')?.addEventListener('click', () => {
+        km.pathStartId = n.id;
+        recomputeShortestPath();
+        renderActiveLens();
+      });
+      document.getElementById('km-btn-path-b')?.addEventListener('click', () => {
+        km.pathEndId = n.id;
+        recomputeShortestPath();
+        renderActiveLens();
+      });
+      document.getElementById('km-btn-ego')?.addEventListener('click', () => {
+        km.egoOnly = !km.egoOnly;
+        applyFiltersAndPaths();
+        updateHudKpis();
+        renderInspector();
+        renderActiveLens();
+      });
+      document.getElementById('km-btn-fly')?.addEventListener('click', () => {
+        setLens('constellation');
+        const simN = km.simNodeById.get(n.id);
+        centerOnNode(simN);
+        renderConstellationNow();
+      });
+      document.getElementById('km-btn-open-wb')?.addEventListener('click', () => {
+        window.OdinObservatory?.openCardInWorkbench?.(n.nuid);
+      });
+      document.getElementById('km-btn-open-ygg')?.addEventListener('click', () => {
+        window.OdinObservatory?.switchWorkspace?.('yggdrasil');
+        window.OdinObservatory?.switchYggSubtab?.('lexicon');
+        window.OdinObservatory?.inspectLexiconConcept?.(n.synsetId);
+      });
+      document.getElementById('km-btn-open-whispers')?.addEventListener('click', () => {
+        window.OdinObservatory?.switchWorkspace?.('yggdrasil');
+        window.OdinObservatory?.switchYggSubtab?.('whispers');
+      });
+      document.getElementById('km-btn-scan-sig')?.addEventListener('click', async () => {
+        const { observer, role } = getObs();
+        const r = await fetch('/api/whispers/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetNuid: n.nuid,
+            sources: ['missing_sig_fields', 'unlinked_mentions'],
+            maxPerCard: 6,
+            observer,
+            role,
+          }),
+        }).then((x) => x.json());
+        if (r.state) window.OdinObservatory?.applyState?.(r.state);
+        await fetchKnowledgeMap();
+        notifyToast('Scanned SIG Questions', 'ok', `${r.addedCount ?? 0} new whisper(s) raised for ${n.label}.`);
+      });
+      box.querySelectorAll('[data-km-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const jId = btn.getAttribute('data-km-jump');
+          jumpToNode(jId, { forceConstellation: false });
+        });
+      });
+      return;
+    }
+
+    if (km.selectedSig) {
+      const bucket = (km.data?.sigAtlas ?? []).find((b) => b.sig === km.selectedSig);
+      if (bucket) {
+        box.innerHTML = `
+          <div class="panel-card">
+            <div class="panel-header">
+              <span class="panel-title">${escapeHtml(bucket.sig)} — ${escapeHtml(bucket.label)}</span>
+              <button id="km-sig-close" class="sm" type="button">Overview</button>
+            </div>
+            <div class="muted" style="font-size:11px;">${escapeHtml(bucket.category)} • Avg Coverage ${bucket.avgCompletenessPct}%</div>
+            <button id="km-sig-filter-constellation" class="teal sm" type="button">View "${escapeHtml(bucket.sig)}" in Constellation →</button>
+            <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
+              ${bucket.items
+                .map(
+                  (it) => `
+                <button type="button" class="kmap-neighbor-btn" data-km-jump="${escapeHtml(it.id)}">
+                  <span><strong>${escapeHtml(it.label)}</strong> <span class="muted">(${escapeHtml(it.kind)})</span></span>
+                  <span class="pill ${it.whisperCount > 0 ? 'whisper-active' : 'safe'}" style="padding:0 5px; font-size:9.5px;">${it.whisperCount > 0 ? `${it.whisperCount} Qs` : `${it.completenessPct}%`}</span>
+                </button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+        `;
+        document.getElementById('km-sig-close')?.addEventListener('click', () => {
+          const wasFilteredToBucket = km.sigFilter === bucket.sig;
+          resetToOverview({
+            clearFilters: wasFilteredToBucket,
+            switchToConstellation: false,
+            refit: wasFilteredToBucket,
+          });
+        });
+        document.getElementById('km-sig-filter-constellation')?.addEventListener('click', () => {
+          km.sigFilter = bucket.sig;
+          const sel = document.getElementById('kmap-sig-filter');
+          if (sel) sel.value = bucket.sig;
+          setLens('constellation');
+          km.needsFit = true;
+          applyFiltersAndPaths();
+          updateHudKpis();
+          renderInspector();
+          renderConstellationNow();
+        });
+        box.querySelectorAll('[data-km-jump]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            jumpToNode(btn.getAttribute('data-km-jump'), { forceConstellation: true });
+          });
+        });
+        return;
+      }
+    }
+
+    if (km.selectedRibbon) {
+      const rb = km.selectedRibbon;
+      const matchingEdges = (km.data?.edges ?? [])
+        .filter((e) => {
+          const sSig = km.nodesById.get(e.source)?.sig;
+          const tSig = km.nodesById.get(e.target)?.sig;
+          return (
+            (sSig === rb.sourceSig && tSig === rb.targetSig) ||
+            (sSig === rb.targetSig && tSig === rb.sourceSig)
+          );
+        })
+        .slice(0, 25);
+      box.innerHTML = `
+        <div class="panel-card">
+          <div class="panel-header">
+            <span class="panel-title">${escapeHtml(rb.sourceSig)} ↔ ${escapeHtml(rb.targetSig)}</span>
+            <button id="km-rb-close" class="sm" type="button">Overview</button>
+          </div>
+          <div class="muted" style="font-size:11px;">${rb.count} cross-domain connection(s) • Dominant Axis: <strong>${escapeHtml(rb.dominantAxis)}</strong></div>
+          <div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
+            ${matchingEdges
+              .map((e) => {
+                const s = km.nodesById.get(e.source);
+                const t = km.nodesById.get(e.target);
+                return `
+                <button type="button" class="kmap-neighbor-btn" data-km-jump="${escapeHtml(e.source)}">
+                  <span><strong>${escapeHtml(s?.label || e.source)}</strong> <code>${escapeHtml(e.relation)}</code> <strong>${escapeHtml(t?.label || e.target)}</strong></span>
+                  <span class="pill" style="padding:0 5px; font-size:9.5px;">${escapeHtml(e.axis)}</span>
+                </button>`;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+      document.getElementById('km-rb-close')?.addEventListener('click', () => {
+        resetToOverview({ clearFilters: false, switchToConstellation: false, refit: false });
+      });
+      box.querySelectorAll('[data-km-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          jumpToNode(btn.getAttribute('data-km-jump'), { forceConstellation: true });
+        });
+      });
+      return;
+    }
+
+    // Default Overview Inspector
+    const hubs = km.simNodes.slice().sort((a, b) => b.degree - a.degree).slice(0, 8);
+    const hotspots = km.simNodes.filter((n) => n.whisperCount > 0 || n.isStub).slice(0, 8);
+    const sum = km.data?.summary ?? {};
+    const hasNarrowedFilters =
+      km.sigFilter !== 'ALL' || Boolean(km.search.trim()) || km.egoOnly || km.enabledAxes.size < 6;
+    box.innerHTML = `
+      <div class="panel-card">
+        <div class="panel-title">Knowledge Map Overview</div>
+        <div class="muted" style="font-size:11px;">
+          Lens: <strong>${escapeHtml(km.lens)}</strong> • Observer: <code>${escapeHtml(sum.observer || 'creator:odin')}</code> • Avg degree: <strong>${sum.avgDegree ?? 0}</strong>
+        </div>
+        <div class="muted" style="font-size:11px;">
+          Click any node, sunburst wedge, SIG tile, or chord ribbon to inspect relationships, edit cards in Workbench, or trace Huginn shortest paths.
+        </div>
+        ${
+          km.lens !== 'constellation' || hasNarrowedFilters
+            ? `<div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
+                ${km.lens !== 'constellation' ? '<button id="km-ov-main" class="teal sm" type="button">← Return to Main Constellation</button>' : ''}
+                ${hasNarrowedFilters ? '<button id="km-ov-reset" class="gold sm" type="button">Reset Filters &amp; Fit Full Map</button>' : ''}
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-title">Top Knowledge Hubs</div>
+        <div style="display:flex; flex-direction:column; gap:5px;">
+          ${hubs
+            .map(
+              (n) => `
+            <button type="button" class="kmap-neighbor-btn" data-km-jump="${escapeHtml(n.id)}">
+              <span><strong>${escapeHtml(n.label)}</strong> <span class="muted">(${escapeHtml(n.kind)})</span></span>
+              <span class="pill cyan" style="padding:0 5px; font-size:9.5px;">deg ${n.degree}</span>
+            </button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-title">Epistemic Frontier Hotspots</div>
+        <div style="display:flex; flex-direction:column; gap:5px;">
+          ${
+            hotspots.length === 0
+              ? '<div class="muted" style="font-size:11px;">No active gaps or stubs in current view.</div>'
+              : hotspots
+                  .map(
+                    (n) => `
+                <button type="button" class="kmap-neighbor-btn" data-km-jump="${escapeHtml(n.id)}">
+                  <span><strong>${escapeHtml(n.label)}</strong></span>
+                  <span class="pill whisper-active" style="padding:0 5px; font-size:9.5px;">${n.whisperCount ? `${n.whisperCount} Q` : 'stub'}</span>
+                </button>`,
+                  )
+                  .join('')
+          }
+        </div>
+      </div>
+    `;
+    document.getElementById('km-ov-main')?.addEventListener('click', () => {
+      setLens('constellation');
+    });
+    document.getElementById('km-ov-reset')?.addEventListener('click', () => {
+      resetToOverview({ clearFilters: true, switchToConstellation: km.lens !== 'constellation', refit: true });
+    });
+    box.querySelectorAll('[data-km-jump]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        jumpToNode(btn.getAttribute('data-km-jump'), { forceConstellation: true });
+      });
+    });
+  }
+
+  // ── Lens Switching & DOM Event Binding ──────────────────────────────────────
+
+  function resetToOverview({ clearFilters = false, switchToConstellation = false, refit = true } = {}) {
+    km.selectedNodeId = null;
+    km.selectedSig = null;
+    km.selectedRibbon = null;
+    km.hoveredNodeId = null;
+    km.egoOnly = false;
+    km.draggingNode = null;
+    km.panning = false;
+    hideTooltip();
+
+    if (clearFilters) {
+      km.sigFilter = 'ALL';
+      const sigSel = document.getElementById('kmap-sig-filter');
+      if (sigSel) sigSel.value = 'ALL';
+      km.search = '';
+      const searchInp = document.getElementById('kmap-search');
+      if (searchInp) searchInp.value = '';
+      km.sunburstTrail = [];
+      if (km.enabledAxes.size === 0) {
+        km.enabledAxes = new Set(['taxonomic', 'compositional', 'causal', 'spatial', 'scope', 'associative']);
+        document.querySelectorAll('[data-kmap-axis]').forEach((chip) => chip.classList.add('active'));
+      }
+    }
+
+    applyFiltersAndPaths();
+    if (switchToConstellation && km.lens !== 'constellation') {
+      stopAnimationLoop();
+      km.lens = 'constellation';
+      document.querySelectorAll('[data-kmap-lens]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-kmap-lens') === 'constellation');
+      });
+    }
+    if (refit) km.needsFit = true;
+
+    updateHudKpis();
+    renderInspector();
+    renderActiveLens();
+    if (km.lens === 'constellation') {
+      requestAnimationFrame(() => {
+        if (km.needsFit) fitToScreen();
+        renderConstellationNow();
+      });
+    }
+  }
+
+  function jumpToNode(nodeId, { forceConstellation = false } = {}) {
+    if (!nodeId || !km.nodesById.has(nodeId)) return;
+    km.selectedSig = null;
+    km.selectedRibbon = null;
+    km.selectedNodeId = nodeId;
+
+    if (!km.filteredNodeSet.has(nodeId)) {
+      const node = km.nodesById.get(nodeId);
+      if (km.sigFilter !== 'ALL' && node && node.sig !== km.sigFilter) {
+        km.sigFilter = 'ALL';
+        const sigSel = document.getElementById('kmap-sig-filter');
+        if (sigSel) sigSel.value = 'ALL';
+      }
+      if (km.search.trim()) {
+        km.search = '';
+        const searchInp = document.getElementById('kmap-search');
+        if (searchInp) searchInp.value = '';
+      }
+      if (km.egoOnly) {
+        km.egoOnly = false;
+      }
+      applyFiltersAndPaths();
+      updateHudKpis();
+    }
+
+    if (forceConstellation && km.lens !== 'constellation') {
+      setLens('constellation');
+    }
+    const sn = km.simNodeById.get(nodeId);
+    if (sn && km.lens === 'constellation') {
+      centerOnNode(sn);
+    }
+    renderInspector();
+    renderActiveLens();
+  }
+
+  function renderActiveLens() {
+    const canvas = document.getElementById('kmap-canvas');
+    const host = document.getElementById('kmap-svg-host');
+    if (!canvas || !host) return;
+
+    if (km.lens === 'constellation') {
+      canvas.style.display = 'block';
+      host.style.display = 'none';
+      renderConstellationNow();
+    } else {
+      canvas.style.display = 'none';
+      host.style.display = km.lens === 'atlas' ? 'block' : 'flex';
+      if (km.lens === 'sunburst') renderSunburst();
+      else if (km.lens === 'atlas') renderSigAtlas();
+      else if (km.lens === 'chord') renderChordDiagram();
+    }
+  }
+
+  function setLens(nextLens) {
+    stopAnimationLoop();
+    km.draggingNode = null;
+    km.panning = false;
+    km.lens = ['constellation', 'sunburst', 'atlas', 'chord'].includes(nextLens) ? nextLens : 'constellation';
+    document.querySelectorAll('[data-kmap-lens]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-kmap-lens') === km.lens);
+    });
+    hideTooltip();
+    updateHudKpis();
+    renderInspector();
+    renderActiveLens();
+    if (km.lens === 'constellation') {
+      requestAnimationFrame(() => {
+        if (km.needsFit) fitToScreen();
+        renderConstellationNow();
+      });
+    }
+  }
+
+  function exportPng() {
+    if (km.lens === 'constellation') {
+      const canvas = document.getElementById('kmap-canvas');
+      if (!canvas) return;
+      const a = document.createElement('a');
+      a.download = `odin-knowledge-constellation-${Date.now()}.png`;
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+      return;
+    }
+    const svg = document.getElementById('kmap-active-svg');
+    if (!svg) {
+      notifyToast('Export JSON instead', 'info', 'SIG Atlas exports cleanest as JSON.');
+      return;
+    }
+    const xml = new XMLSerializer().serializeToString(svg);
+    const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.width || 900;
+      c.height = img.height || 900;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#07090e';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0);
+      URL.revokeObjectURL(url);
+      const a = document.createElement('a');
+      a.download = `odin-knowledge-${km.lens}-${Date.now()}.png`;
+      a.href = c.toDataURL('image/png');
+      a.click();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      const a = document.createElement('a');
+      a.download = `odin-knowledge-${km.lens}-${Date.now()}.svg`;
+      a.href = URL.createObjectURL(svgBlob);
+      a.click();
+    };
+    img.src = url;
+  }
+
+  function exportJson() {
+    if (!km.data) return;
+    const blob = new Blob([JSON.stringify(km.data, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.download = `odin-knowledge-map-${km.scope}-${Date.now()}.json`;
+    a.href = URL.createObjectURL(blob);
+    a.click();
+  }
+
+  function bindCanvasInteraction() {
+    const canvas = document.getElementById('kmap-canvas');
+    if (!canvas) return;
+
+    canvas.addEventListener('mousedown', (ev) => {
+      const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
+      km.pointerDownPos = { x: ev.clientX, y: ev.clientY };
+      km.lastPointerPos = { x: ev.clientX, y: ev.clientY };
+      km.pointerMoved = false;
+      const hit = findNodeAtWorldPos(pt.x, pt.y);
+      if (hit) {
+        km.draggingNode = hit;
+        km.alpha = Math.max(km.alpha, 0.28);
+        startAnimationLoop();
+      } else {
+        km.panning = true;
+      }
+    });
+
+    window.addEventListener('mousemove', (ev) => {
+      if (km.lens !== 'constellation') return;
+      if (km.draggingNode) {
+        const dx = ev.clientX - km.lastPointerPos.x;
+        const dy = ev.clientY - km.lastPointerPos.y;
+        if (Math.hypot(ev.clientX - km.pointerDownPos.x, ev.clientY - km.pointerDownPos.y) > 4) {
+          km.pointerMoved = true;
+        }
+        km.draggingNode.x += dx / km.camera.zoom;
+        km.draggingNode.y += dy / km.camera.zoom;
+        km.lastPointerPos = { x: ev.clientX, y: ev.clientY };
+        km.alpha = Math.max(km.alpha, 0.16);
+        startAnimationLoop();
+        return;
+      }
+      if (km.panning) {
+        const dx = ev.clientX - km.lastPointerPos.x;
+        const dy = ev.clientY - km.lastPointerPos.y;
+        if (Math.hypot(ev.clientX - km.pointerDownPos.x, ev.clientY - km.pointerDownPos.y) > 4) {
+          km.pointerMoved = true;
+        }
+        km.camera.x -= dx / km.camera.zoom;
+        km.camera.y -= dy / km.camera.zoom;
+        km.lastPointerPos = { x: ev.clientX, y: ev.clientY };
+        drawConstellationFrame(performance.now());
+        return;
+      }
+    });
+
+    canvas.addEventListener('mousemove', (ev) => {
+      if (km.draggingNode || km.panning) {
+        hideTooltip();
+        return;
+      }
+      const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
+      const hit = findNodeAtWorldPos(pt.x, pt.y);
+      const nextId = hit?.id ?? null;
+      if (nextId !== km.hoveredNodeId) {
+        km.hoveredNodeId = nextId;
+        canvas.style.cursor = hit ? 'pointer' : 'grab';
+        renderConstellationNow();
+      }
+      if (hit) {
+        showTooltip(nodeTooltipHtml(hit), pt.sx, pt.sy);
+      } else {
+        hideTooltip();
+      }
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      if (km.hoveredNodeId !== null) {
+        km.hoveredNodeId = null;
+        renderConstellationNow();
+      }
+      hideTooltip();
+    });
+
+    window.addEventListener('mouseup', (ev) => {
+      const wasDrag = km.draggingNode;
+      const wasPan = km.panning;
+      km.draggingNode = null;
+      km.panning = false;
+      if ((wasDrag || wasPan) && !km.pointerMoved && ev.target === canvas) {
+        const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
+        const hit = findNodeAtWorldPos(pt.x, pt.y);
+        km.selectedNodeId = hit?.id ?? null;
+        km.selectedSig = null;
+        km.selectedRibbon = null;
+        if (!hit && km.egoOnly) {
+          km.egoOnly = false;
+          applyFiltersAndPaths();
+          updateHudKpis();
+        }
+        renderInspector();
+        renderConstellationNow();
+      }
+    });
+
+    canvas.addEventListener('dblclick', (ev) => {
+      const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
+      const hit = findNodeAtWorldPos(pt.x, pt.y);
+      if (hit) {
+        km.selectedNodeId = hit.id;
+        centerOnNode(hit);
+        renderInspector();
+        renderConstellationNow();
+      }
+    });
+
+    canvas.addEventListener(
+      'wheel',
+      (ev) => {
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
+        const rect = canvas.getBoundingClientRect();
+        const sx = ev.clientX - rect.left;
+        const sy = ev.clientY - rect.top;
+        const beforeX = (sx - rect.width / 2) / km.camera.zoom + km.camera.x;
+        const beforeY = (sy - rect.height / 2) / km.camera.zoom + km.camera.y;
+        km.camera.zoom = Math.max(0.15, Math.min(4.2, km.camera.zoom * factor));
+        km.camera.x = beforeX - (sx - rect.width / 2) / km.camera.zoom;
+        km.camera.y = beforeY - (sy - rect.height / 2) / km.camera.zoom;
+        drawConstellationFrame(performance.now());
+      },
+      { passive: false },
+    );
+  }
+
+  function initOnce() {
+    if (km.initialized) return;
+    km.initialized = true;
+
+    document.querySelectorAll('[data-kmap-lens]').forEach((btn) => {
+      btn.addEventListener('click', () => setLens(btn.getAttribute('data-kmap-lens')));
+    });
+
+    document.getElementById('kmap-search')?.addEventListener('input', (e) => {
+      km.search = e.target.value || '';
+      applyFiltersAndPaths();
+      updateHudKpis();
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-scope')?.addEventListener('change', (e) => {
+      km.scope = e.target.value || 'unified';
+      km.sunburstTrail = [];
+      km.needsFit = true;
+      fetchKnowledgeMap({ preservePositions: false });
+    });
+
+    document.getElementById('kmap-color-by')?.addEventListener('change', (e) => {
+      km.colorBy = e.target.value || 'category';
+      updateHudKpis();
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-sig-filter')?.addEventListener('change', (e) => {
+      km.sigFilter = e.target.value || 'ALL';
+      applyFiltersAndPaths();
+      updateHudKpis();
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-opt-whispers')?.addEventListener('change', (e) => {
+      km.includeWhispers = Boolean(e.target.checked);
+      fetchKnowledgeMap({ preservePositions: true });
+    });
+
+    document.getElementById('kmap-opt-meronyms')?.addEventListener('change', (e) => {
+      km.includeMeronyms = Boolean(e.target.checked);
+      fetchKnowledgeMap({ preservePositions: true });
+    });
+
+    document.getElementById('kmap-opt-synonyms')?.addEventListener('change', (e) => {
+      km.includeSynonyms = Boolean(e.target.checked);
+      fetchKnowledgeMap({ preservePositions: true });
+    });
+
+    document.getElementById('kmap-opt-labels')?.addEventListener('change', (e) => {
+      km.showLabels = Boolean(e.target.checked);
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-opt-flow')?.addEventListener('change', (e) => {
+      km.animateFlow = Boolean(e.target.checked);
+      renderActiveLens();
+    });
+
+    document.querySelectorAll('[data-kmap-axis]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const ax = chip.getAttribute('data-kmap-axis');
+        if (km.enabledAxes.has(ax)) {
+          km.enabledAxes.delete(ax);
+          chip.classList.remove('active');
+        } else {
+          km.enabledAxes.add(ax);
+          chip.classList.add('active');
+        }
+        applyFiltersAndPaths();
+        updateHudKpis();
+        renderActiveLens();
+      });
+    });
+
+    document.getElementById('kmap-btn-clear-path')?.addEventListener('click', () => {
+      km.pathStartId = null;
+      km.pathEndId = null;
+      recomputeShortestPath();
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-btn-refresh')?.addEventListener('click', () => {
+      fetchKnowledgeMap({ preservePositions: true });
+    });
+
+    document.getElementById('kmap-btn-fit')?.addEventListener('click', () => {
+      if (km.lens === 'sunburst') {
+        km.sunburstTrail = [];
+        renderBreadcrumbs();
+        renderSunburst();
+        return;
+      }
+      fitToScreen();
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-btn-physics')?.addEventListener('click', (e) => {
+      km.physicsRunning = !km.physicsRunning;
+      e.currentTarget.textContent = km.physicsRunning ? 'Pause Physics' : 'Resume Physics';
+      if (km.physicsRunning) {
+        km.alpha = Math.max(km.alpha, 0.35);
+        startAnimationLoop();
+      }
+    });
+
+    document.getElementById('kmap-btn-relayout')?.addEventListener('click', () => {
+      if (!km.data) return;
+      if (km.lens !== 'constellation') setLens('constellation');
+      rebuildSimulationNodes(new Map());
+      applyFiltersAndPaths();
+      km.alpha = 1;
+      km.needsFit = true;
+      fitToScreen();
+      renderConstellationNow();
+    });
+
+    document.getElementById('kmap-btn-export-png')?.addEventListener('click', exportPng);
+    document.getElementById('kmap-btn-export-json')?.addEventListener('click', exportJson);
+
+    document.getElementById('kmap-btn-reconcile')?.addEventListener('click', async () => {
+      try {
+        const { observer, role } = getObs();
+        const scan = await fetch('/api/reconcile/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ observer, role }),
+        }).then((r) => r.json());
+        const sum = scan.summary ?? {};
+        const byKind = sum.byKind ?? {};
+        notifyToast(
+          'Canon Fact-Check Complete',
+          sum.contradictions > 0 ? 'warn' : 'ok',
+          `${sum.total ?? 0} proposals (links=${byKind.auto_link ?? 0}, reparent=${byKind.reparent_synset ?? 0}, reSIG=${byKind.reclassify_sig ?? 0}, conflicts=${sum.contradictions ?? 0})`,
+        );
+
+        const box = document.getElementById('kmap-inspector');
+        const proposals = scan.proposals ?? [];
+        if (box) {
+          box.innerHTML = `
+            <div class="panel-card">
+              <div class="panel-header">
+                <span class="panel-title">Canon Fact-Check (${proposals.length})</span>
+                <button id="km-rec-back" class="sm" type="button">Overview</button>
+              </div>
+              <div class="muted" style="font-size:11px;">
+                Auto-Links=${byKind.auto_link ?? 0} • Reparents=${byKind.reparent_synset ?? 0} • Re-SIG=${byKind.reclassify_sig ?? 0} • Appends=${byKind.append_card_fact ?? 0} • Conflicts=${sum.contradictions ?? 0}
+              </div>
+              <div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
+                ${sum.highConfidence > 0 ? '<button id="km-rec-apply-hi" class="emerald sm" type="button">Apply All High-Confidence (≥85%) →</button>' : ''}
+                <button id="km-rec-open-ygg" class="teal sm" type="button">Open Full Review &amp; Sleep Cycle →</button>
+              </div>
+              <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
+                ${proposals.length === 0 ? '<div class="muted" style="font-size:11px;">Canon is clean — no unresolved proposals found.</div>' : proposals.slice(0, 20).map((p) => `
+                  <div class="telemetry-block" style="padding:6px 8px;">
+                    <div style="display:flex; justify-content:space-between; gap:4px; align-items:center;">
+                      <span class="pill ${p.kind === 'contradiction_flag' ? 'crimson' : 'cyan'}" style="font-size:9px;">${escapeHtml(p.kind.replace(/_/g, ' '))} (${Math.round((p.confidence || 0) * 100)}%)</span>
+                      ${p.kind !== 'contradiction_flag' ? `<button type="button" class="sm emerald" data-km-rec-apply="${escapeHtml(p.id)}">Apply</button>` : ''}
+                    </div>
+                    <div style="font-size:11px; margin-top:3px;">${escapeHtml(p.summary)}</div>
+                  </div>`).join('')}
+              </div>
+            </div>
+          `;
+          document.getElementById('km-rec-back')?.addEventListener('click', () => renderInspector());
+          document.getElementById('km-rec-open-ygg')?.addEventListener('click', () => {
+            window.OdinObservatory?.switchWorkspace?.('yggdrasil');
+            window.OdinObservatory?.switchYggSubtab?.('whispers');
+          });
+          document.getElementById('km-rec-apply-hi')?.addEventListener('click', async () => {
+            const res = await fetch('/api/reconcile/apply', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ applyHighConfidence: true, minConfidence: 0.85, observer, role }),
+            }).then((r) => r.json());
+            if (res.state) window.OdinObservatory?.applyState?.(res.state, true);
+            await fetchKnowledgeMap({ preservePositions: true });
+            notifyToast('High-Confidence Proposals Applied', 'ok', `${res.applied?.length ?? 0} applied.`);
+          });
+          box.querySelectorAll('[data-km-rec-apply]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const id = btn.getAttribute('data-km-rec-apply');
+              const res = await fetch('/api/reconcile/apply', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ proposalIds: [id], observer, role }),
+              }).then((r) => r.json());
+              if (res.state) window.OdinObservatory?.applyState?.(res.state, true);
+              await fetchKnowledgeMap({ preservePositions: true });
+              notifyToast('Applied Proposal', 'ok', `${res.applied?.length ?? 0} applied.`);
+            });
+          });
+        }
+      } catch (err) {
+        notifyToast('Reconcile Scan Failed', 'error', err.message || 'Unknown error');
+      }
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      const ws = document.getElementById('ws-kmap');
+      if (!ws || !ws.classList.contains('active')) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (km.selectedNodeId || km.selectedSig || km.selectedRibbon || km.egoOnly) {
+        const wasEgo = km.egoOnly;
+        resetToOverview({ clearFilters: false, switchToConstellation: false, refit: wasEgo });
+      }
+    });
+
+    bindCanvasInteraction();
+
+    const viewport = document.getElementById('kmap-viewport');
+    if (viewport && typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => {
+        const ws = document.getElementById('ws-kmap');
+        if (ws && ws.classList.contains('active')) {
+          renderActiveLens();
+        }
+      });
+      ro.observe(viewport);
+    }
+  }
+
+  window.OdinKnowledgeMap = {
+    async onActivate() {
+      initOnce();
+      await fetchKnowledgeMap({ preservePositions: Boolean(km.data) });
+      requestAnimationFrame(() => {
+        if (km.needsFit) fitToScreen();
+        renderActiveLens();
+      });
+    },
+    async refresh() {
+      if (!km.initialized) return;
+      await fetchKnowledgeMap({ preservePositions: true });
+    },
+    async resetForWorkspaceChange() {
+      stopAnimationLoop();
+      km.data = null;
+      km.selectedNodeId = null;
+      km.selectedSig = null;
+      km.selectedRibbon = null;
+      km.hoveredNodeId = null;
+      km.egoOnly = false;
+      km.sigFilter = 'ALL';
+      km.search = '';
+      km.sunburstTrail = [];
+      km.pathStartId = null;
+      km.pathEndId = null;
+      km.pathNodeIds = new Set();
+      km.pathEdgeKeys = new Set();
+      km.pathOrdered = [];
+      km.draggingNode = null;
+      km.panning = false;
+      km.needsFit = true;
+      const sigSel = document.getElementById('kmap-sig-filter');
+      if (sigSel) sigSel.value = 'ALL';
+      const searchInp = document.getElementById('kmap-search');
+      if (searchInp) searchInp.value = '';
+      hideTooltip();
+      const ws = document.getElementById('ws-kmap');
+      if (km.initialized && ws && ws.classList.contains('active')) {
+        await fetchKnowledgeMap({ preservePositions: false });
+        requestAnimationFrame(() => {
+          if (km.needsFit) fitToScreen();
+          renderActiveLens();
+        });
+      }
+    },
+  };
+})();

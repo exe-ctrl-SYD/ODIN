@@ -1,6 +1,7 @@
 // @target: /packages/core/src/cognition/yggdrasilLexicalGraph.ts [new file] | @lang: typescript | @theory: Fractal Ontologies, Lexical Semantics & Neuro-Symbolic Self-Training
 // @intent: Implement Odin's Yggdrasil Fractal Lexical Graph where words/synsets live inside the same container, LoreCard, Link, and DirectedGraphIndex network as world entities, with native [TBD] frontier detection and 3-agent proposal/swarm self-training verification.
 
+import { ALL_RECOGNIZED_SIGILS } from '../cards/nuid';
 import type {
   LoreTemplateDef,
   TemplateFieldValidationIssue,
@@ -24,8 +25,62 @@ import {
   type CognitiveNodeView,
 } from '../ucs/cognitiveNodeSchema';
 
-export type LexicalPos = 'NOUN' | 'VERB' | 'ADJ' | 'ADV' | 'ADP' | 'PRON' | 'DET' | 'CONJ';
+export type LexicalPos = 'NOUN' | 'PRON' | 'VERB' | 'ADJ' | 'ADV' | 'ADP' | 'CONJ' | 'DET' | 'INTJ';
+export const ALL_NINE_LEXICAL_POS: readonly LexicalPos[] = [
+  'NOUN',
+  'PRON',
+  'VERB',
+  'ADJ',
+  'ADV',
+  'ADP',
+  'CONJ',
+  'DET',
+  'INTJ',
+] as const;
 export type LexicalStatus = 'seed' | 'tbd' | 'verified';
+
+export interface SigAffinityContributor {
+  token: string;
+  weight: number;
+}
+
+export interface SigAntonymPenalty {
+  token: string;
+  opposes: string;
+  weight: number;
+}
+
+export interface SigAffinityScore {
+  sig: string;
+  score: number;
+  directScore: number;
+  neighborScore: number;
+  antonymPenalty: number;
+  contributors: SigAffinityContributor[];
+  antonymPenalties: SigAntonymPenalty[];
+}
+
+export interface SlotScoringOptions {
+  pos: LexicalPos | string;
+  targetSig?: string;
+  contextTokens?: readonly string[];
+  focusTerm?: string;
+  roleTag?: string;
+  polarity?: 'affirmative' | 'contrast';
+  exclude?: readonly string[];
+  limit?: number;
+}
+
+export interface ScoredSlotCandidate {
+  lemma: string;
+  synsetId: string;
+  pos: LexicalPos;
+  sig: string;
+  score: number;
+  positiveScore: number;
+  negativePenalty: number;
+  reasons: string[];
+}
 
 export interface LexicalSynsetNode {
   id: string;
@@ -71,6 +126,8 @@ export interface LexicalAssimilationProposal {
   effects?: string[];
   targetSynsetId?: string;
   mergeIntoSynsetId?: string;
+  overwrite?: boolean;
+  materializeMeronymStubs?: boolean;
   actor?: string;
   branchId?: string;
   rationale?: string;
@@ -161,6 +218,18 @@ export interface ResolvedLexicalTaxon {
   chain: LexicalSynsetNode[];
 }
 
+export interface YggdrasilWordProfile {
+  lemma: string;
+  pos: LexicalPos;
+  sig: string;
+  synsetId: string;
+  gloss: string;
+  hypernym: string | null;
+  meronyms: string[];
+  inflections: string[];
+  isAnimate: boolean;
+}
+
 export interface YggdrasilLexiconSnapshot {
   version: 1;
   synsets: LexicalSynsetNode[];
@@ -201,11 +270,11 @@ export const YGGDRASIL_LEXICAL_TEMPLATE: LoreTemplateDef = {
         {
           id: 'pos',
           label: 'Part of Speech',
-          description: 'Primary syntactic category (NOUN, VERB, ADJ, ADV, ADP).',
+          description: 'Primary syntactic category (NOUN, PRON, VERB, ADJ, ADV, ADP/PREP, CONJ, DET, INTJ).',
           type: 'text',
           path: 'yggdrasil-lexical-node.lexical_identity.pos',
-          questions: ['What part of speech (NOUN, VERB, ADJ, ADV, ADP) does this word sense belong to?'],
-          examples: ['NOUN', 'VERB'],
+          questions: ['What part of speech (NOUN, PRON, VERB, ADJ, ADV, ADP/PREP, CONJ, DET, INTJ) does this word sense belong to?'],
+          examples: ['NOUN', 'VERB', 'ADJ', 'ADV', 'ADP', 'CONJ', 'DET', 'PRON', 'INTJ'],
         },
         {
           id: 'definition',
@@ -380,45 +449,152 @@ export const YGGDRASIL_LEXICAL_TEMPLATE: LoreTemplateDef = {
   ],
 };
 
-const SIG_CATEGORY_LABELS: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
-  SEC: 'Cosmic Bodies',
-  SYS: 'Cosmic Bodies',
-  STR: 'Cosmic Bodies',
-  PLN: 'Cosmic Bodies',
-  SAT: 'Cosmic Bodies',
-  POI: 'Cosmic Bodies',
-  WLD: 'Locations',
-  REG: 'Locations',
-  HEX: 'Locations',
-  LOC: 'Locations',
-  DST: 'Locations',
-  LMK: 'Locations',
-  INT: 'Locations',
-  ADS: 'Locations',
-  FLO: 'Species / Ecosystems',
-  FAU: 'Species / Ecosystems',
-  RAC: 'Species / Ecosystems',
-  ECO: 'Species / Ecosystems',
-  LOR: 'Lore & History',
-  FAC: 'Society & Civilization',
-  GOV: 'Society & Civilization',
-  GLD: 'Society & Civilization',
-  COM: 'Society & Civilization',
-  CAL: 'Lore & History',
-  LAN: 'Society & Civilization',
-  MGS: 'Magic & Items',
-  SPL: 'Magic & Items',
-  ITM: 'Magic & Items',
-  ARF: 'Magic & Items',
-  CHA: 'Characters',
-  PHY: 'Characters',
-  NPC: 'TTRPG Homebrew',
-  FOE: 'TTRPG Homebrew',
-  TEC: 'Technology',
-  CPT: 'General Purpose',
+const SIG_CATEGORY_LABELS: Record<string, string> = (() => {
+  const map = Object.create(null) as Record<string, string>;
+  for (const [code, def] of Object.entries(ALL_RECOGNIZED_SIGILS)) {
+    map[code] = def.category;
+  }
+  return map;
+})();
+
+const ABSTRACT_META_ROOTS = new Set([
+  'entity',
+  'organism',
+  'object',
+  'state_property',
+  'act',
+  'manner_modifier',
+  'spatial_relation',
+  'pronoun',
+  'clause_connector',
+  'specifier',
+  'utterance_cue',
+]);
+
+const ROOT_SYNSET_IDS = new Set([
+  'entity.n.01',
+  'act.v.01',
+  'state_property.a.01',
+  'manner_modifier.r.01',
+  'spatial_relation.p.01',
+  'pronoun.prn.01',
+  'clause_connector.c.01',
+  'specifier.d.01',
+  'utterance_cue.i.01',
+]);
+
+const POS_ALIAS_LOOKUP: Record<string, LexicalPos> = Object.assign(Object.create(null) as Record<string, LexicalPos>, {
+  noun: 'NOUN',
+  n: 'NOUN',
+  propn: 'NOUN',
+  proper_noun: 'NOUN',
+  pron: 'PRON',
+  pronoun: 'PRON',
+  prn: 'PRON',
+  verb: 'VERB',
+  v: 'VERB',
+  aux: 'VERB',
+  auxiliary: 'VERB',
+  adj: 'ADJ',
+  adjective: 'ADJ',
+  a: 'ADJ',
+  adv: 'ADV',
+  adverb: 'ADV',
+  r: 'ADV',
+  adp: 'ADP',
+  prep: 'ADP',
+  preposition: 'ADP',
+  adposition: 'ADP',
+  p: 'ADP',
+  conj: 'CONJ',
+  conjunction: 'CONJ',
+  cconj: 'CONJ',
+  sconj: 'CONJ',
+  c: 'CONJ',
+  det: 'DET',
+  determiner: 'DET',
+  art: 'DET',
+  article: 'DET',
+  d: 'DET',
+  intj: 'INTJ',
+  interjection: 'INTJ',
+  exclamation: 'INTJ',
+  i: 'INTJ',
 });
 
-const ABSTRACT_META_ROOTS = new Set(['entity', 'organism', 'object', 'state_property', 'act']);
+export function normalizeLexicalPos(raw: string): LexicalPos | null {
+  const clean = String(raw ?? '').trim().toLowerCase();
+  if (!clean) return null;
+  return Object.prototype.hasOwnProperty.call(POS_ALIAS_LOOKUP, clean) ? POS_ALIAS_LOOKUP[clean] : null;
+}
+
+export function defaultRootSynsetForPos(pos: LexicalPos): string {
+  switch (pos) {
+    case 'VERB':
+      return 'act.v.01';
+    case 'ADJ':
+      return 'state_property.a.01';
+    case 'ADV':
+      return 'manner_modifier.r.01';
+    case 'ADP':
+      return 'spatial_relation.p.01';
+    case 'PRON':
+      return 'pronoun.prn.01';
+    case 'CONJ':
+      return 'clause_connector.c.01';
+    case 'DET':
+      return 'specifier.d.01';
+    case 'INTJ':
+      return 'utterance_cue.i.01';
+    default:
+      return 'entity.n.01';
+  }
+}
+
+const META_NOISE_MERONYMS = new Set([
+  'noun', 'verb', 'adjective', 'adverb', 'pronoun', 'preposition', 'conjunction', 'determiner', 'interjection',
+  'word', 'words', 'type', 'kind', 'sort', 'form', 'phase', 'component', 'element', 'concept', 'category',
+  'object', 'thing', 'item', 'sense', 'term', 'entity',
+]);
+
+const AFFINITY_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'two', 'three',
+  'our', 'out', 'what', 'when', 'where', 'which', 'who', 'whom', 'whose', 'why', 'how', 'that', 'this',
+  'with', 'have', 'has', 'been', 'will', 'would', 'could', 'should', 'may', 'might', 'must', 'shall',
+  'about', 'above', 'across', 'after', 'against', 'along', 'among', 'around', 'before', 'behind', 'below',
+  'beneath', 'beside', 'between', 'beyond', 'during', 'except', 'inside', 'into', 'near', 'onto', 'outside',
+  'over', 'past', 'since', 'through', 'throughout', 'toward', 'under', 'underneath', 'until', 'upon',
+  'within', 'without', 'than', 'then', 'them', 'they', 'their', 'theirs', 'there', 'these', 'those',
+  'she', 'him', 'his', 'hers', 'its', 'itself', 'themselves', 'ourselves', 'yourself', 'myself',
+  'such', 'some', 'any', 'each', 'every', 'both', 'few', 'many', 'more', 'most', 'much', 'several',
+  'other', 'another', 'same', 'own', 'only', 'also', 'even', 'just', 'still', 'very', 'well', 'often',
+  'usually', 'typically', 'generally', 'especially', 'sometimes', 'always', 'never', 'here', 'whereby',
+  'being', 'having', 'doing', 'making', 'used', 'using', 'use', 'uses', 'made', 'make', 'makes',
+  'type', 'kind', 'sort', 'form', 'way', 'ways', 'thing', 'things', 'something', 'someone', 'anything',
+  'everything', 'nothing', 'noun', 'verb', 'adj', 'adv', 'adp', 'prep', 'pron', 'conj', 'det', 'intj',
+  'fr' + 'om', 'nor', 'yet', 'per', 'via', 'non', 'etc',
+]);
+
+const SIG_NEIGHBORHOODS: Record<string, ReadonlyArray<{ sig: string; weight: number }>> = Object.assign(
+  Object.create(null) as Record<string, ReadonlyArray<{ sig: string; weight: number }>>,
+  {
+    FLO: [{ sig: 'ECO', weight: 0.35 }, { sig: 'REG', weight: 0.2 }, { sig: 'CUI', weight: 0.15 }],
+    FAU: [{ sig: 'ECO', weight: 0.35 }, { sig: 'RAC', weight: 0.25 }, { sig: 'BEI', weight: 0.25 }],
+    ECO: [{ sig: 'FLO', weight: 0.3 }, { sig: 'FAU', weight: 0.3 }, { sig: 'REG', weight: 0.3 }, { sig: 'LOC', weight: 0.2 }],
+    LOC: [{ sig: 'REG', weight: 0.35 }, { sig: 'ECO', weight: 0.25 }, { sig: 'WLD', weight: 0.2 }],
+    REG: [{ sig: 'LOC', weight: 0.35 }, { sig: 'ECO', weight: 0.3 }, { sig: 'WLD', weight: 0.25 }, { sig: 'FLO', weight: 0.15 }],
+    ITM: [{ sig: 'ARF', weight: 0.35 }, { sig: 'TEC', weight: 0.25 }, { sig: 'MEC', weight: 0.25 }],
+    ARF: [{ sig: 'ITM', weight: 0.35 }, { sig: 'LOR', weight: 0.25 }, { sig: 'MGS', weight: 0.2 }],
+    TEC: [{ sig: 'MOD', weight: 0.35 }, { sig: 'ITM', weight: 0.25 }, { sig: 'MEC', weight: 0.25 }, { sig: 'BIO', weight: 0.2 }],
+    MOD: [{ sig: 'TEC', weight: 0.35 }, { sig: 'PRJ', weight: 0.25 }, { sig: 'SKL', weight: 0.2 }],
+    CHA: [{ sig: 'PER', weight: 0.4 }, { sig: 'FAC', weight: 0.2 }, { sig: 'ORG', weight: 0.2 }],
+    PER: [{ sig: 'CHA', weight: 0.4 }, { sig: 'ORG', weight: 0.25 }, { sig: 'REF', weight: 0.15 }],
+    ORG: [{ sig: 'FAC', weight: 0.4 }, { sig: 'PRJ', weight: 0.25 }, { sig: 'GOV', weight: 0.25 }],
+    FAC: [{ sig: 'ORG', weight: 0.4 }, { sig: 'GOV', weight: 0.25 }, { sig: 'CHA', weight: 0.15 }],
+    CUI: [{ sig: 'FLO', weight: 0.2 }, { sig: 'ITM', weight: 0.2 }, { sig: 'SKL', weight: 0.15 }],
+    LOR: [{ sig: 'EVN', weight: 0.3 }, { sig: 'REF', weight: 0.25 }, { sig: 'WLD', weight: 0.2 }],
+  },
+);
 
 function hasOwn<T>(obj: Record<string, T>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -456,7 +632,46 @@ function posSuffix(pos: LexicalPos): string {
   if (pos === 'VERB') return 'v';
   if (pos === 'ADJ') return 'a';
   if (pos === 'ADV') return 'r';
+  if (pos === 'ADP') return 'p';
+  if (pos === 'PRON') return 'prn';
+  if (pos === 'CONJ') return 'c';
+  if (pos === 'DET') return 'd';
+  if (pos === 'INTJ') return 'i';
   return 'n';
+}
+
+const ANIMATE_SIG_SET = new Set(['CHA', 'PER', 'FAU', 'NPC', 'FOE', 'DEI', 'RAC']);
+
+function generateRegularInflections(lemma: string, pos: LexicalPos): string[] {
+  const clean = lemma.trim().toLowerCase();
+  if (clean.length < 2 || !/^[a-z]+$/.test(clean)) return [];
+  const out: string[] = [];
+  if (pos === 'NOUN') {
+    if (/(?:s|sh|ch|x|z)$/.test(clean)) out.push(`${clean}es`);
+    else if (/[^aeiou]y$/.test(clean)) out.push(`${clean.slice(0, -1)}ies`);
+    else out.push(`${clean}s`);
+  } else if (pos === 'VERB') {
+    if (/[^aeiou]y$/.test(clean)) {
+      const stem = clean.slice(0, -1);
+      out.push(`${stem}ies`, `${stem}ied`, `${clean}ing`);
+    } else if (/(?:s|sh|ch|x|z|o)$/.test(clean)) {
+      out.push(`${clean}es`, `${clean}ed`, `${clean}ing`);
+    } else if (clean.endsWith('e') && !/(?:ee|ye|oe)$/.test(clean)) {
+      out.push(`${clean}s`, `${clean}d`, `${clean.slice(0, -1)}ing`);
+    } else {
+      out.push(`${clean}s`, `${clean}ed`, `${clean}ing`);
+    }
+  } else if (pos === 'ADJ' && clean.length <= 9) {
+    if (/[^aeiou]y$/.test(clean)) {
+      const stem = clean.slice(0, -1);
+      out.push(`${stem}ier`, `${stem}iest`);
+    } else if (clean.endsWith('e')) {
+      out.push(`${clean}r`, `${clean}st`);
+    } else {
+      out.push(`${clean}er`, `${clean}est`);
+    }
+  }
+  return dedupeStrings(out).filter((w) => w !== clean);
 }
 
 interface SeedInit {
@@ -1326,7 +1541,7 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'kitchen.n.01', lemma: 'kitchen', pos: 'NOUN', gloss: 'Room equipped for cooking and food preparation.', sig: 'INT', hypernymId: 'room.n.01' }),
   mkSeed({ id: 'bedroom.n.01', lemma: 'bedroom', pos: 'NOUN', gloss: 'Private sleeping room.', sig: 'INT', hypernymId: 'room.n.01' }),
   mkSeed({ id: 'bathroom.n.01', lemma: 'bathroom', pos: 'NOUN', gloss: 'Sanitary washing room.', sig: 'INT', hypernymId: 'room.n.01' }),
-  mkSeed({ id: 'office.n.01', lemma: 'office', pos: 'NOUN', gloss: 'Administrative work study.', sig: 'INT', hypernymId: 'room.n.01' }),
+  mkSeed({ id: 'office.n.01', lemma: 'office', pos: 'NOUN', gloss: 'Administrative workspace or private office room.', sig: 'INT', hypernymId: 'room.n.01' }),
   mkSeed({ id: 'garden.n.01', lemma: 'garden', pos: 'NOUN', gloss: 'Cultivated botanical courtyard.', sig: 'LOC', hypernymId: 'place.n.01' }),
   mkSeed({ id: 'hallway.n.01', lemma: 'hallway', pos: 'NOUN', gloss: 'Connecting interior passage.', sig: 'INT', hypernymId: 'room.n.01', synonyms: ['corridor', 'passageway'] }),
   mkSeed({ id: 'laboratory.n.01', lemma: 'laboratory', pos: 'NOUN', gloss: 'Controlled chamber fitted for scientific experimentation.', sig: 'INT', hypernymId: 'room.n.01' }),
@@ -1336,10 +1551,12 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
     id: 'organization.n.01',
     lemma: 'organization',
     pos: 'NOUN',
-    gloss: 'Structured social group pursuing shared objectives.',
-    sig: 'FAC',
+    gloss: 'Structured social group or institution pursuing shared objectives.',
+    sig: 'ORG',
     hypernymId: 'entity.n.01',
-    tags: ['faction', 'social'],
+    synonyms: ['company', 'team'],
+    inflections: ['organizations', 'companies', 'teams'],
+    tags: ['organization', 'enterprise', 'team', 'social'],
   }),
   mkSeed({
     id: 'institution.n.01',
@@ -1380,6 +1597,17 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'time_period.n.01', lemma: 'time_period', pos: 'NOUN', gloss: 'Measurable interval or epoch of temporal flow.', sig: 'CAL', hypernymId: 'entity.n.01', tags: ['temporal'] }),
   mkSeed({ id: 'season.n.01', lemma: 'season', pos: 'NOUN', gloss: 'Annual climatic and solar subdivision of the calendar.', sig: 'CAL', hypernymId: 'time_period.n.01', inflections: ['seasons'] }),
   mkSeed({
+    id: 'language.n.01',
+    lemma: 'language',
+    pos: 'NOUN',
+    gloss: 'Structured human communication system of words, grammar, syntax, and speech.',
+    sig: 'LAN',
+    hypernymId: 'entity.n.01',
+    inflections: ['languages'],
+    tags: ['language', 'communication'],
+    contextCueTags: ['grammar', 'syntax', 'semantics', 'phonetics', 'vocabulary', 'linguistics', 'dialect'],
+  }),
+  mkSeed({
     id: 'spring.n.01',
     lemma: 'spring',
     pos: 'NOUN',
@@ -1388,6 +1616,85 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
     hypernymId: 'season.n.01',
     tags: ['calendar', 'season'],
     contextCueTags: ['season', 'calendar', 'equinox', 'winter', 'summer', 'bloom', 'harvest', 'vernal'],
+  }),
+
+  // ── Domain-General Roots (Culinary, Vehicles, Software, Research, Projects) ──
+  mkSeed({
+    id: 'food.n.01',
+    lemma: 'food',
+    pos: 'NOUN',
+    gloss: 'Prepared dish or nourishing substance consumed for sustenance or pleasure.',
+    sig: 'CUI',
+    hypernymId: 'entity.n.01',
+    synonyms: ['dish', 'meal', 'cuisine'],
+    inflections: ['foods', 'dishes', 'meals'],
+    tags: ['culinary', 'food', 'edible'],
+  }),
+  mkSeed({
+    id: 'vehicle.n.01',
+    lemma: 'vehicle',
+    pos: 'NOUN',
+    gloss: 'Wheeled, marine, or aerial conveyance engineered to transport passengers or cargo.',
+    sig: 'VEH',
+    hypernymId: 'object.n.01',
+    synonyms: ['transport', 'conveyance'],
+    inflections: ['vehicles'],
+    tags: ['vehicle', 'transport', 'mobility'],
+  }),
+  mkSeed({
+    id: 'software.n.01',
+    lemma: 'software',
+    pos: 'NOUN',
+    gloss: 'Executable computer program, library module, or digital service system.',
+    sig: 'MOD',
+    hypernymId: 'entity.n.01',
+    synonyms: ['program', 'module', 'codebase'],
+    inflections: ['programs', 'modules'],
+    tags: ['code', 'software', 'computing'],
+  }),
+  mkSeed({
+    id: 'document.n.01',
+    lemma: 'document',
+    pos: 'NOUN',
+    gloss: 'Written, printed, or digital primary source recording attestable evidence.',
+    sig: 'REF',
+    hypernymId: 'object.n.01',
+    synonyms: ['record', 'paper', 'manuscript'],
+    inflections: ['documents', 'records', 'papers'],
+    tags: ['reference', 'source', 'document'],
+  }),
+  mkSeed({
+    id: 'project.n.01',
+    lemma: 'project',
+    pos: 'NOUN',
+    gloss: 'Bounded collaborative initiative organized around milestones and deliverables.',
+    sig: 'PRJ',
+    hypernymId: 'entity.n.01',
+    synonyms: ['initiative', 'effort'],
+    inflections: ['projects', 'initiatives'],
+    tags: ['project', 'milestone', 'planning'],
+  }),
+  mkSeed({
+    id: 'skill.n.01',
+    lemma: 'skill',
+    pos: 'NOUN',
+    gloss: 'Learned procedural competence or repeatable execution capability.',
+    sig: 'SKL',
+    hypernymId: 'entity.n.01',
+    synonyms: ['proficiency', 'ability', 'craft'],
+    inflections: ['skills', 'abilities'],
+    tags: ['skill', 'competence'],
+  }),
+  mkSeed({
+    id: 'event.n.01',
+    lemma: 'event',
+    pos: 'NOUN',
+    gloss: 'Observable occurrence or milestone anchored in temporal succession.',
+    sig: 'EVN',
+    hypernymId: 'entity.n.01',
+    synonyms: ['occurrence', 'incident', 'happening'],
+    inflections: ['events', 'incidents'],
+    tags: ['event', 'chronicle', 'timeline'],
   }),
 
   // ── Verbs & Action Meronyms (Valency + Preconditions + Effects) ──────────
@@ -1590,6 +1897,201 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
     arity: 0,
     contextCueTags: ['hand', 'harmony', 'vacant'],
   }),
+  mkSeed({
+    id: 'sturdy.a.01',
+    lemma: 'sturdy',
+    pos: 'ADJ',
+    gloss: 'Strong, solidly built, and able to endure stress.',
+    sig: 'FLO',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['fragile', 'brittle', 'weak'],
+    tags: ['durable', 'structural'],
+    contextCueTags: ['tree', 'oak', 'wood', 'trunk', 'structure', 'building'],
+  }),
+  mkSeed({
+    id: 'leafy.a.01',
+    lemma: 'leafy',
+    pos: 'ADJ',
+    gloss: 'Covered with abundant foliage and green leaves.',
+    sig: 'FLO',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['barren', 'leafless', 'bare'],
+    tags: ['foliage', 'botanical'],
+    contextCueTags: ['tree', 'plant', 'forest', 'oak', 'canopy', 'branch'],
+  }),
+  mkSeed({
+    id: 'living.a.01',
+    lemma: 'living',
+    pos: 'ADJ',
+    gloss: 'Possessing active biological life and organic growth.',
+    sig: 'FAU',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['dead', 'inanimate', 'synthetic', 'artificial'],
+    tags: ['biological', 'organic'],
+    contextCueTags: ['organism', 'animal', 'plant', 'flora', 'fauna'],
+  }),
+  mkSeed({
+    id: 'wooden.a.01',
+    lemma: 'wooden',
+    pos: 'ADJ',
+    gloss: 'Composed of natural timber or woody plant fiber.',
+    sig: 'FLO',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['metallic', 'synthetic', 'plastic'],
+    tags: ['timber', 'wood'],
+    contextCueTags: ['tree', 'oak', 'bark', 'branch', 'timber'],
+  }),
+  mkSeed({
+    id: 'metallic.a.01',
+    lemma: 'metallic',
+    pos: 'ADJ',
+    gloss: 'Made of refined metal or conductive alloy.',
+    sig: 'ITM',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['wooden', 'organic', 'botanical'],
+    tags: ['alloy', 'metal'],
+    contextCueTags: ['tool', 'weapon', 'blade', 'device', 'machine', 'armor'],
+  }),
+  mkSeed({
+    id: 'synthetic.a.01',
+    lemma: 'synthetic',
+    pos: 'ADJ',
+    gloss: 'Engineered or manufactured artificially rather than grown biologically.',
+    sig: 'TEC',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['natural', 'organic', 'living', 'wild'],
+    tags: ['manufactured', 'engineered'],
+    contextCueTags: ['device', 'module', 'apparatus', 'machine', 'chemical'],
+  }),
+  mkSeed({
+    id: 'savory.a.01',
+    lemma: 'savory',
+    pos: 'ADJ',
+    gloss: 'Richly seasoned and appetizing in culinary flavor.',
+    sig: 'CUI',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['bland', 'inedible'],
+    tags: ['culinary', 'flavor'],
+    contextCueTags: ['food', 'dish', 'meal', 'recipe', 'culinary'],
+  }),
+  mkSeed({
+    id: 'ancient.a.01',
+    lemma: 'ancient',
+    pos: 'ADJ',
+    gloss: 'Belonging to a distant historical era.',
+    sig: 'LOR',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['modern', 'recent', 'new'],
+    tags: ['historical', 'archaic'],
+    contextCueTags: ['ruin', 'history', 'relic', 'chronicle', 'oak'],
+  }),
+  mkSeed({
+    id: 'fragile.a.01',
+    lemma: 'fragile',
+    pos: 'ADJ',
+    gloss: 'Delicate and easily fractured under impact.',
+    sig: 'ITM',
+    hypernymId: 'state_property.a.01',
+    antonyms: ['sturdy', 'durable', 'resilient'],
+    tags: ['delicate', 'brittle'],
+    contextCueTags: ['glass', 'vial', 'crystal', 'ceramic'],
+  }),
+  mkSeed({
+    id: 'thrive.v.01',
+    lemma: 'thrive',
+    pos: 'VERB',
+    gloss: 'Grow vigorously and flourish within a habitat.',
+    sig: 'FLO',
+    hypernymId: 'act.v.01',
+    synonyms: ['flourish', 'prosper'],
+    antonyms: ['wither', 'decay', 'perish'],
+    inflections: ['thrives', 'thrived', 'thriving'],
+    arity: 1,
+    tags: ['growth', 'biological'],
+    contextCueTags: ['tree', 'plant', 'flora', 'forest', 'organism', 'valley'],
+  }),
+  mkSeed({
+    id: 'shelter.v.01',
+    lemma: 'shelter',
+    pos: 'VERB',
+    gloss: 'Shield or protect inhabitants within an enclosure or canopy.',
+    sig: 'LOC',
+    hypernymId: 'act.v.01',
+    antonyms: ['expose', 'endanger'],
+    inflections: ['shelters', 'sheltered', 'sheltering'],
+    arity: 2,
+    tags: ['protection', 'habitat'],
+    contextCueTags: ['tree', 'canopy', 'fortress', 'haven', 'structure'],
+  }),
+
+  // ── 9-POS Foundational Roots & Entries (ADV, ADP/PREP, PRON, CONJ, DET, INTJ) ──
+  mkSeed({ id: 'manner_modifier.r.01', lemma: 'manner_modifier', pos: 'ADV', gloss: 'Degree, speed, or manner qualifier modifying verbs or adjectives.', sig: 'CPT', hypernymId: null, tags: ['root', 'adverb'] }),
+  mkSeed({ id: 'cleanly.r.01', lemma: 'cleanly', pos: 'ADV', gloss: 'With precision, order, and zero unwanted residue.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['messily'], tags: ['precision', 'manner'] }),
+  mkSeed({ id: 'swiftly.r.01', lemma: 'swiftly', pos: 'ADV', gloss: 'At high velocity or without hesitation.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', synonyms: ['quickly'], antonyms: ['slowly'], tags: ['speed', 'motion'], contextCueTags: ['run', 'move', 'jump'] }),
+  mkSeed({ id: 'steadily.r.01', lemma: 'steadily', pos: 'ADV', gloss: 'At an even, continuous, and balanced pace.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['erratically'], tags: ['continuity', 'balance'], contextCueTags: ['tree', 'plant', 'grow', 'thrive'] }),
+  mkSeed({ id: 'quietly.r.01', lemma: 'quietly', pos: 'ADV', gloss: 'With minimal sound or disturbance.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', synonyms: ['silently'], antonyms: ['loudly'], tags: ['calm', 'subtle'], contextCueTags: ['forest', 'animal', 'bird'] }),
+  mkSeed({ id: 'firmly.r.01', lemma: 'firmly', pos: 'ADV', gloss: 'With resolute strength and solid anchorage.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['weakly'], tags: ['stability', 'strength'], contextCueTags: ['root', 'trunk', 'stand', 'structure'] }),
+  mkSeed({ id: 'deeply.r.01', lemma: 'deeply', pos: 'ADV', gloss: 'Extending far beneath an outer boundary or intensely.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['shallowly'], tags: ['depth'], contextCueTags: ['root', 'soil', 'ocean', 'forest'] }),
+  mkSeed({ id: 'naturally.r.01', lemma: 'naturally', pos: 'ADV', gloss: 'Through biological or organic processes without artificial intervention.', sig: 'FLO', hypernymId: 'manner_modifier.r.01', antonyms: ['artificially'], tags: ['organic', 'nature'], contextCueTags: ['plant', 'tree', 'animal', 'flora', 'fauna', 'organic'] }),
+  mkSeed({ id: 'precisely.r.01', lemma: 'precisely', pos: 'ADV', gloss: 'With exact deterministic calibration and accuracy.', sig: 'TEC', hypernymId: 'manner_modifier.r.01', antonyms: ['vaguely'], tags: ['calibration', 'technical'], contextCueTags: ['module', 'tool', 'device', 'system'] }),
+  mkSeed({ id: 'gradually.r.01', lemma: 'gradually', pos: 'ADV', gloss: 'Proceeding step by step over successive stages.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['suddenly'], tags: ['progression'] }),
+  mkSeed({ id: 'readily.r.01', lemma: 'readily', pos: 'ADV', gloss: 'Promptly and without resistance.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['reluctantly'], tags: ['ease'] }),
+
+  mkSeed({ id: 'spatial_relation.p.01', lemma: 'spatial_relation', pos: 'ADP', gloss: 'Relational particle linking entities across space, composition, or instrument.', sig: 'CPT', hypernymId: null, tags: ['root', 'preposition'] }),
+  mkSeed({ id: 'with.p.01', lemma: 'with', pos: 'ADP', gloss: 'Accompanied by, containing, or employing as an instrument or part.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['without'], tags: ['compositional', 'instrumental'] }),
+  mkSeed({ id: 'without.p.01', lemma: 'without', pos: 'ADP', gloss: 'In the absence or deprivation of an entity or component.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['with'], tags: ['absence', 'contrast'] }),
+  mkSeed({ id: 'in.p.01', lemma: 'in', pos: 'ADP', gloss: 'Situated inside an enclosing space, region, or condition.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'containment'] }),
+  mkSeed({ id: 'on.p.01', lemma: 'on', pos: 'ADP', gloss: 'Supported atop or in contact with a supporting plane.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'support'] }),
+  mkSeed({ id: 'under.p.01', lemma: 'under', pos: 'ADP', gloss: 'Positioned lower than or beneath an overlying canopy or cover.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['over'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'over.p.01', lemma: 'over', pos: 'ADP', gloss: 'Extending above or spanning across an entity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['under'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'through.p.01', lemma: 'through', pos: 'ADP', gloss: 'Passing via the interior of a medium or passage.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'path'] }),
+  mkSeed({ id: 'across.p.01', lemma: 'across', pos: 'ADP', gloss: 'Spanning opposite sides or traversing an extent.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'path'] }),
+  mkSeed({ id: 'near.p.01', lemma: 'near', pos: 'ADP', gloss: 'At short spatial distance or close proximity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['far'], tags: ['spatial', 'proximity'] }),
+  mkSeed({ id: 'inside.p.01', lemma: 'inside', pos: 'ADP', gloss: 'Contained within an enclosing interior boundary.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['outside'], tags: ['spatial', 'containment'] }),
+  mkSeed({ id: 'among.p.01', lemma: 'among', pos: 'ADP', gloss: 'Surrounded by or distributed amidst a group of entities.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'collective'] }),
+  mkSeed({ id: 'by.p.01', lemma: 'by', pos: 'ADP', gloss: 'Identifying agency, means, or adjacent proximity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['instrumental', 'agency'] }),
+
+  mkSeed({ id: 'pronoun.prn.01', lemma: 'pronoun', pos: 'PRON', gloss: 'Deictic or anaphoric substitute referring to an active entity.', sig: 'CPT', hypernymId: null, tags: ['root', 'pronoun'] }),
+  mkSeed({ id: 'it.prn.01', lemma: 'it', pos: 'PRON', gloss: 'Singular neuter pronoun denoting an inanimate concept, object, or organism.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'singular', 'subject', 'object'] }),
+  mkSeed({ id: 'they.prn.01', lemma: 'they', pos: 'PRON', gloss: 'Plural pronoun denoting multiple entities or unspecified participants.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['them', 'their'], tags: ['plural', 'subject'] }),
+  mkSeed({ id: 'he.prn.01', lemma: 'he', pos: 'PRON', gloss: 'Singular masculine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['him', 'his'], tags: ['animate', 'singular', 'subject'] }),
+  mkSeed({ id: 'she.prn.01', lemma: 'she', pos: 'PRON', gloss: 'Singular feminine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['her', 'hers'], tags: ['animate', 'singular', 'subject'] }),
+  mkSeed({ id: 'we.prn.01', lemma: 'we', pos: 'PRON', gloss: 'First-person plural animate inclusive pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['us', 'our'], tags: ['animate', 'plural', 'subject'] }),
+  mkSeed({ id: 'who.prn.01', lemma: 'who', pos: 'PRON', gloss: 'Animate relative or interrogative pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['whom', 'whose'], tags: ['animate', 'relative'] }),
+  mkSeed({ id: 'which.prn.01', lemma: 'which', pos: 'PRON', gloss: 'Inanimate relative or selective pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'relative'] }),
+  mkSeed({ id: 'itself.prn.01', lemma: 'itself', pos: 'PRON', gloss: 'Singular reflexive inanimate pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'reflexive'] }),
+
+  mkSeed({ id: 'clause_connector.c.01', lemma: 'clause_connector', pos: 'CONJ', gloss: 'Logical connective joining words, phrases, or clauses.', sig: 'CPT', hypernymId: null, tags: ['root', 'conjunction'] }),
+  mkSeed({ id: 'and.c.01', lemma: 'and', pos: 'CONJ', gloss: 'Coordinating conjunction joining additive elements or parallel clauses.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'additive'] }),
+  mkSeed({ id: 'but.c.01', lemma: 'but', pos: 'CONJ', gloss: 'Coordinating conjunction introducing contrast or qualification.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'contrast'] }),
+  mkSeed({ id: 'or.c.01', lemma: 'or', pos: 'CONJ', gloss: 'Coordinating conjunction linking mutually viable alternatives.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'alternative'] }),
+  mkSeed({ id: 'yet.c.01', lemma: 'yet', pos: 'CONJ', gloss: 'Coordinating conjunction marking unexpected contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'contrast'] }),
+  mkSeed({ id: 'while.c.01', lemma: 'while', pos: 'CONJ', gloss: 'Subordinating conjunction linking concurrent actions or mild contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal', 'contrast'] }),
+  mkSeed({ id: 'because.c.01', lemma: 'because', pos: 'CONJ', gloss: 'Subordinating conjunction introducing causal explanation.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'causal'] }),
+  mkSeed({ id: 'although.c.01', lemma: 'although', pos: 'CONJ', gloss: 'Subordinating conjunction introducing concessive contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'contrast'] }),
+  mkSeed({ id: 'unless.c.01', lemma: 'unless', pos: 'CONJ', gloss: 'Subordinating conjunction expressing negative condition.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'conditional'] }),
+  mkSeed({ id: 'until.c.01', lemma: 'until', pos: 'CONJ', gloss: 'Subordinating conjunction marking temporal boundary.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal'] }),
+  mkSeed({ id: 'where.c.01', lemma: 'where', pos: 'CONJ', gloss: 'Subordinating conjunction anchoring spatial clause location.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'spatial'] }),
+
+  mkSeed({ id: 'specifier.d.01', lemma: 'specifier', pos: 'DET', gloss: 'Grammatical determiner specifying definiteness, proximity, or quantity.', sig: 'CPT', hypernymId: null, tags: ['root', 'determiner'] }),
+  mkSeed({ id: 'the.d.01', lemma: 'the', pos: 'DET', gloss: 'Definite article marking an identifiable or previously grounded referent.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['definite'] }),
+  mkSeed({ id: 'a.d.01', lemma: 'a', pos: 'DET', gloss: 'Indefinite singular article preceding consonant-initial sounds.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['indefinite', 'singular', 'consonant'] }),
+  mkSeed({ id: 'an.d.01', lemma: 'an', pos: 'DET', gloss: 'Indefinite singular article preceding vowel-initial sounds.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['indefinite', 'singular', 'vowel'] }),
+  mkSeed({ id: 'this.d.01', lemma: 'this', pos: 'DET', gloss: 'Proximal singular demonstrative determiner.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['demonstrative', 'singular', 'proximal'] }),
+  mkSeed({ id: 'that.d.01', lemma: 'that', pos: 'DET', gloss: 'Distal singular demonstrative determiner.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['demonstrative', 'singular', 'distal'] }),
+  mkSeed({ id: 'these.d.01', lemma: 'these', pos: 'DET', gloss: 'Proximal plural demonstrative determiner.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['demonstrative', 'plural', 'proximal'] }),
+  mkSeed({ id: 'those.d.01', lemma: 'those', pos: 'DET', gloss: 'Distal plural demonstrative determiner.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['demonstrative', 'plural', 'distal'] }),
+  mkSeed({ id: 'every.d.01', lemma: 'every', pos: 'DET', gloss: 'Universal distributive quantifier over all members.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'singular'] }),
+  mkSeed({ id: 'each.d.01', lemma: 'each', pos: 'DET', gloss: 'Distributive quantifier highlighting individual instances.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'singular'] }),
+  mkSeed({ id: 'some.d.01', lemma: 'some', pos: 'DET', gloss: 'Unspecified partitive quantifier.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'indefinite'] }),
+
+  mkSeed({ id: 'utterance_cue.i.01', lemma: 'utterance_cue', pos: 'INTJ', gloss: 'Expressive exclamation signaling observational focus, alarm, or stance.', sig: 'CPT', hypernymId: null, tags: ['root', 'interjection'] }),
+  mkSeed({ id: 'behold.i.01', lemma: 'behold', pos: 'INTJ', gloss: 'Formal observational interjection calling attention to an entity or event.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'formal'] }),
+  mkSeed({ id: 'hark.i.01', lemma: 'hark', pos: 'INTJ', gloss: 'Formal alert interjection directing immediate sensory attention.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['alert', 'formal'] }),
+  mkSeed({ id: 'alas.i.01', lemma: 'alas', pos: 'INTJ', gloss: 'Solemn interjection expressing regret, hazard, or loss.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['solemn', 'lament'] }),
+  mkSeed({ id: 'bravo.i.01', lemma: 'bravo', pos: 'INTJ', gloss: 'Affirmative interjection applauding achievement or precision.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['affirmative', 'praise'] }),
+  mkSeed({ id: 'hush.i.01', lemma: 'hush', pos: 'INTJ', gloss: 'Cautionary interjection requesting silence or stillness.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['quiet', 'caution'] }),
+  mkSeed({ id: 'lo.i.01', lemma: 'lo', pos: 'INTJ', gloss: 'Archaic observational interjection introducing a notable sight.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'archaic'] }),
 ];
 
 function cloneSynset(s: LexicalSynsetNode): LexicalSynsetNode {
@@ -1685,6 +2187,13 @@ export function validateLexicalCardAgainstTemplate(card: {
 export class YggdrasilLexicalGraph {
   private synsets = new Map<string, LexicalSynsetNode>();
   private surfaceToSynsetIds: Record<string, string[]> = Object.create(null);
+  private wordSigRawWeights: Record<string, Record<string, number>> = Object.create(null);
+  private wordTotalWeight: Record<string, number> = Object.create(null);
+  private wordSigSpread: Record<string, number> = Object.create(null);
+  private wordSigNegativeWeights: Record<string, Record<string, { weight: number; opposes: string }>> = Object.create(null);
+  private antonymPairs: Record<string, string[]> = Object.create(null);
+  private wordCollocations: Record<string, Record<string, number>> = Object.create(null);
+  private knownSigCount = 1;
 
   public constructor(snapshot?: YggdrasilLexiconSnapshot) {
     if (snapshot && snapshot.version === 1 && Array.isArray(snapshot.synsets) && snapshot.synsets.length > 0) {
@@ -1721,8 +2230,117 @@ export class YggdrasilLexicalGraph {
     }
   }
 
+  private isSyntheticStubNode(s: LexicalSynsetNode): boolean {
+    if (s.status === 'tbd' || s.id.endsWith('.part') || s.tags.includes('auto-hypernym')) {
+      return true;
+    }
+    const g = String(s.gloss ?? '').trim();
+    return /^Component\/phase of\b/i.test(g) || /^Taxonomic category containing\b/i.test(g);
+  }
+
+  private resolveEffectiveSigInternal(synset: LexicalSynsetNode): string {
+    if (synset.sig && synset.sig !== 'CPT') return synset.sig;
+    const visited = new Set<string>([synset.id]);
+    let curId = synset.hypernymId;
+    while (curId && !visited.has(curId)) {
+      visited.add(curId);
+      const parent = this.synsets.get(curId);
+      if (!parent) break;
+      if (parent.sig && parent.sig !== 'CPT') return parent.sig;
+      curId = parent.hypernymId;
+    }
+    return synset.sig || 'CPT';
+  }
+
+  private addRawSigEvidence(token: string, sig: string, weight: number, activeSigs: Set<string>): void {
+    const clean = token.trim().toLowerCase();
+    if (clean.length < 2 || AFFINITY_STOPWORDS.has(clean)) return;
+    if (!hasOwn(this.wordSigRawWeights, clean)) {
+      this.wordSigRawWeights[clean] = Object.create(null) as Record<string, number>;
+    }
+    const map = this.wordSigRawWeights[clean];
+    map[sig] = (hasOwn(map, sig) ? map[sig] : 0) + weight;
+    this.wordTotalWeight[clean] = (hasOwn(this.wordTotalWeight, clean) ? this.wordTotalWeight[clean] : 0) + weight;
+    activeSigs.add(sig);
+  }
+
+  private addCollocation(a: string, b: string, weight: number): void {
+    const ca = a.trim().toLowerCase();
+    const cb = b.trim().toLowerCase();
+    if (ca.length < 2 || cb.length < 2 || ca === cb) return;
+    if (AFFINITY_STOPWORDS.has(ca) || AFFINITY_STOPWORDS.has(cb)) return;
+    if (!hasOwn(this.wordCollocations, ca)) {
+      this.wordCollocations[ca] = Object.create(null) as Record<string, number>;
+    }
+    if (!hasOwn(this.wordCollocations, cb)) {
+      this.wordCollocations[cb] = Object.create(null) as Record<string, number>;
+    }
+    this.wordCollocations[ca][cb] = (hasOwn(this.wordCollocations[ca], cb) ? this.wordCollocations[ca][cb] : 0) + weight;
+    this.wordCollocations[cb][ca] = (hasOwn(this.wordCollocations[cb], ca) ? this.wordCollocations[cb][ca] : 0) + weight;
+  }
+
+  private addAntonymPair(a: string, b: string): void {
+    const ca = a.trim().toLowerCase();
+    const cb = b.trim().toLowerCase();
+    if (ca.length < 2 || cb.length < 2 || ca === cb) return;
+    const listA = hasOwn(this.antonymPairs, ca) ? this.antonymPairs[ca] : [];
+    if (!listA.includes(cb)) {
+      listA.push(cb);
+      this.antonymPairs[ca] = listA;
+    }
+    const listB = hasOwn(this.antonymPairs, cb) ? this.antonymPairs[cb] : [];
+    if (!listB.includes(ca)) {
+      listB.push(ca);
+      this.antonymPairs[cb] = listB;
+    }
+  }
+
+  private scanAlphaTokensFast(text: string, onToken: (tok: string) => void): void {
+    const len = text.length;
+    let start = -1;
+    for (let i = 0; i <= len; i += 1) {
+      const code = i < len ? text.charCodeAt(i) : 0;
+      const isAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+      if (isAlpha) {
+        if (start === -1) start = i;
+      } else if (start !== -1) {
+        const wLen = i - start;
+        if (wLen >= 2 && wLen <= 24) {
+          onToken(text.slice(start, i).toLowerCase());
+        }
+        start = -1;
+      }
+    }
+  }
+
+  private lookupAffinityMapKey(dict: Record<string, unknown>, word: string): string | null {
+    const clean = word.trim().toLowerCase();
+    if (!clean) return null;
+    if (hasOwn(dict, clean)) return clean;
+    if (clean.endsWith('ies') && clean.length > 4) {
+      const yForm = `${clean.slice(0, -3)}y`;
+      if (hasOwn(dict, yForm)) return yForm;
+    }
+    if (clean.endsWith('es') && clean.length > 4) {
+      const noEs = clean.slice(0, -2);
+      if (hasOwn(dict, noEs)) return noEs;
+    }
+    if (clean.endsWith('s') && !clean.endsWith('ss') && clean.length > 3) {
+      const noS = clean.slice(0, -1);
+      if (hasOwn(dict, noS)) return noS;
+    }
+    return null;
+  }
+
   private rebuildIndices(): void {
     this.surfaceToSynsetIds = Object.create(null);
+    this.wordSigRawWeights = Object.create(null);
+    this.wordTotalWeight = Object.create(null);
+    this.wordSigSpread = Object.create(null);
+    this.wordSigNegativeWeights = Object.create(null);
+    this.antonymPairs = Object.create(null);
+    this.wordCollocations = Object.create(null);
+
     for (const s of this.synsets.values()) {
       s.hyponymIds = [];
     }
@@ -1745,10 +2363,405 @@ export class YggdrasilLexicalGraph {
           wholeNode.meronymPartIds.push(s.id);
         }
       }
-      this.registerSurface(s.lemma, s.id);
-      for (const syn of s.synonyms) this.registerSurface(syn, s.id);
-      for (const inf of s.inflections) this.registerSurface(inf, s.id);
+      if (s.status !== 'tbd') {
+        this.registerSurface(s.lemma, s.id);
+        for (const syn of s.synonyms) this.registerSurface(syn, s.id);
+        for (const inf of s.inflections) this.registerSurface(inf, s.id);
+      }
     }
+
+    const activeSigs = new Set<string>();
+    const antonymQueue: Array<{ lemma: string; sig: string; antonym: string }> = [];
+
+    for (const s of this.synsets.values()) {
+      if (this.isSyntheticStubNode(s)) continue;
+      if (ROOT_SYNSET_IDS.has(s.id)) continue;
+
+      const effSig = this.resolveEffectiveSigInternal(s);
+      const lemmaClean = s.lemma.replace(/_/g, ' ').trim().toLowerCase();
+
+      for (const ant of s.antonyms) {
+        this.addAntonymPair(s.lemma, ant);
+        if (effSig && effSig !== 'CPT') {
+          antonymQueue.push({ lemma: s.lemma, sig: effSig, antonym: ant });
+        }
+      }
+
+      const collocationBag: string[] = [];
+      const addCueToken = (raw: string, sigW: number, colTokWeight: number) => {
+        this.scanAlphaTokensFast(raw, (tok) => {
+          if (tok.length < 3 || AFFINITY_STOPWORDS.has(tok)) return;
+          if (effSig && effSig !== 'CPT') {
+            this.addRawSigEvidence(tok, effSig, sigW, activeSigs);
+          }
+          if (colTokWeight > 0 && collocationBag.length < 24 && !collocationBag.includes(tok)) {
+            collocationBag.push(tok);
+          }
+        });
+      };
+
+      addCueToken(lemmaClean, 3.0, 1);
+      for (const syn of s.synonyms) addCueToken(syn.replace(/_/g, ' '), 2.6, 1);
+      for (const inf of s.inflections) addCueToken(inf.replace(/_/g, ' '), 2.0, 1);
+      for (const tag of s.tags) {
+        const cleanTag = tag.startsWith('part:') ? tag.slice(5) : tag;
+        addCueToken(cleanTag.replace(/_/g, ' '), tag.startsWith('part:') ? 2.4 : 1.8, 1);
+      }
+      for (const cue of s.contextCueTags) addCueToken(cue.replace(/_/g, ' '), 1.8, 1);
+
+      for (const pid of s.meronymPartIds) {
+        const pNode = this.synsets.get(pid);
+        const partLabel = pNode ? pNode.lemma : pid.replace(/\.(?:[nvrapcdi]|prn)\..*$/, '');
+        addCueToken(partLabel.replace(/_/g, ' '), 2.4, 1);
+        if (pNode) {
+          for (const pinf of pNode.inflections) addCueToken(pinf, 1.8, 1);
+        }
+      }
+      for (const hid of s.holonymIds) {
+        const hNode = this.synsets.get(hid);
+        if (hNode) addCueToken(hNode.lemma.replace(/_/g, ' '), 2.0, 1);
+      }
+
+      if (s.hypernymId) {
+        const parent = this.synsets.get(s.hypernymId);
+        if (parent && !ROOT_SYNSET_IDS.has(parent.id) && !ABSTRACT_META_ROOTS.has(parent.lemma)) {
+          addCueToken(parent.lemma.replace(/_/g, ' '), 1.6, 1);
+        }
+      }
+
+      if (s.gloss) {
+        addCueToken(s.gloss, 1.0, 1);
+      }
+
+      for (let i = 0; i < collocationBag.length; i += 1) {
+        const a = collocationBag[i];
+        const aIsMain = a === s.lemma || s.synonyms.includes(a);
+        for (let j = i + 1; j < collocationBag.length; j += 1) {
+          const b = collocationBag[j];
+          const bIsMain = b === s.lemma || s.synonyms.includes(b);
+          const w = aIsMain || bIsMain ? 1.2 : 0.4;
+          this.addCollocation(a, b, w);
+        }
+      }
+    }
+
+    this.knownSigCount = Math.max(1, activeSigs.size);
+    for (const token of Object.keys(this.wordSigRawWeights)) {
+      if (!hasOwn(this.wordSigRawWeights, token)) continue;
+      this.wordSigSpread[token] = Math.max(1, Object.keys(this.wordSigRawWeights[token]).length);
+    }
+
+    for (const entry of antonymQueue) {
+      const antClean = entry.antonym.replace(/_/g, ' ').trim().toLowerCase();
+      this.scanAlphaTokensFast(antClean, (tok) => {
+        if (tok.length < 3 || AFFINITY_STOPWORDS.has(tok)) return;
+        const rawPos =
+          hasOwn(this.wordSigRawWeights, tok) && hasOwn(this.wordSigRawWeights[tok], entry.sig)
+            ? this.wordSigRawWeights[tok][entry.sig]
+            : 0;
+        if (rawPos >= 1.5) return;
+        if (!hasOwn(this.wordSigNegativeWeights, tok)) {
+          this.wordSigNegativeWeights[tok] = Object.create(null) as Record<string, { weight: number; opposes: string }>;
+        }
+        const negMap = this.wordSigNegativeWeights[tok];
+        const prev = hasOwn(negMap, entry.sig) ? negMap[entry.sig] : { weight: 0, opposes: entry.lemma };
+        negMap[entry.sig] = {
+          weight: Math.min(8.0, prev.weight + 2.2),
+          opposes: prev.opposes,
+        };
+      });
+    }
+  }
+
+  public getAntonyms(word: string): string[] {
+    const clean = normalizeToken(word);
+    if (!clean) return [];
+    const direct = hasOwn(this.antonymPairs, clean) ? [...this.antonymPairs[clean]] : [];
+    const syn = this.lookupSynsetsForWord(clean)[0];
+    if (syn) {
+      for (const a of syn.antonyms) {
+        if (!direct.includes(a)) direct.push(a);
+      }
+    }
+    return direct;
+  }
+
+  public getWordSigAffinities(
+    word: string,
+  ): Array<{ sig: string; weight: number; negativeWeights?: Array<{ sig: string; weight: number; opposes: string }> }> {
+    const clean = word.trim().toLowerCase();
+    const posKey = this.lookupAffinityMapKey(this.wordSigRawWeights, clean);
+    const out: Array<{
+      sig: string;
+      weight: number;
+      negativeWeights?: Array<{ sig: string; weight: number; opposes: string }>;
+    }> = [];
+    const negKey = this.lookupAffinityMapKey(this.wordSigNegativeWeights, clean);
+    const negList: Array<{ sig: string; weight: number; opposes: string }> = [];
+    if (negKey) {
+      const negMap = this.wordSigNegativeWeights[negKey];
+      for (const sig of Object.keys(negMap)) {
+        if (!hasOwn(negMap, sig)) continue;
+        negList.push({ sig, weight: Math.round(negMap[sig].weight * 1000) / 1000, opposes: negMap[sig].opposes });
+      }
+    }
+    if (posKey) {
+      const rawMap = this.wordSigRawWeights[posKey];
+      const total = this.wordTotalWeight[posKey] || 1;
+      const spread = this.wordSigSpread[posKey] || 1;
+      const icf = Math.log(1 + this.knownSigCount / spread);
+      for (const sig of Object.keys(rawMap)) {
+        if (!hasOwn(rawMap, sig)) continue;
+        const r = rawMap[sig];
+        const w = Math.log(1 + r) * (r / (total + 1.5)) * icf;
+        out.push({
+          sig,
+          weight: Math.round(w * 1000) / 1000,
+          ...(negList.length > 0 ? { negativeWeights: negList } : {}),
+        });
+      }
+      out.sort((a, b) => b.weight - a.weight || a.sig.localeCompare(b.sig));
+    }
+    return out;
+  }
+
+  public scoreTextSigAffinities(
+    input: string | readonly string[],
+    options: { posHint?: LexicalPos; includeNeighbors?: boolean; titleTokens?: readonly string[] } = {},
+  ): SigAffinityScore[] {
+    const tokenCounts = Object.create(null) as Record<string, number>;
+    const uniqueTokens: string[] = [];
+    const titleSet = new Set<string>((options.titleTokens ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean));
+
+    const pushToken = (tok: string) => {
+      if (tok.length < 2 || AFFINITY_STOPWORDS.has(tok)) return;
+      if (!hasOwn(tokenCounts, tok)) {
+        tokenCounts[tok] = 0;
+        uniqueTokens.push(tok);
+      }
+      tokenCounts[tok] += 1;
+    };
+
+    if (Array.isArray(input)) {
+      for (const piece of input) {
+        this.scanAlphaTokensFast(String(piece ?? ''), pushToken);
+      }
+    } else {
+      this.scanAlphaTokensFast(String(input ?? ''), pushToken);
+    }
+
+    const directScores = Object.create(null) as Record<string, number>;
+    const neighborScores = Object.create(null) as Record<string, number>;
+    const antonymPenaltiesMap = Object.create(null) as Record<string, number>;
+    const contributorsMap = Object.create(null) as Record<string, SigAffinityContributor[]>;
+    const penaltiesDetailMap = Object.create(null) as Record<string, SigAntonymPenalty[]>;
+    const candidateSigs = new Set<string>();
+    const includeNeighbors = options.includeNeighbors !== false;
+
+    for (const tok of uniqueTokens) {
+      const cnt = tokenCounts[tok];
+      const mult = (1 + 0.25 * Math.min(3, cnt - 1)) * (titleSet.has(tok) ? 1.5 : 1.0);
+
+      const posKey = this.lookupAffinityMapKey(this.wordSigRawWeights, tok);
+      if (posKey) {
+        const rawMap = this.wordSigRawWeights[posKey];
+        const total = this.wordTotalWeight[posKey] || 1;
+        const spread = this.wordSigSpread[posKey] || 1;
+        const icf = Math.log(1 + this.knownSigCount / spread);
+
+        for (const sig of Object.keys(rawMap)) {
+          if (!hasOwn(rawMap, sig)) continue;
+          const r = rawMap[sig];
+          const w = Math.log(1 + r) * (r / (total + 1.5)) * icf * mult;
+          if (w <= 0) continue;
+          candidateSigs.add(sig);
+          directScores[sig] = (hasOwn(directScores, sig) ? directScores[sig] : 0) + w;
+          const cList = hasOwn(contributorsMap, sig) ? contributorsMap[sig] : [];
+          cList.push({ token: tok, weight: Math.round(w * 1000) / 1000 });
+          contributorsMap[sig] = cList;
+
+          if (includeNeighbors && hasOwn(SIG_NEIGHBORHOODS, sig)) {
+            for (const nb of SIG_NEIGHBORHOODS[sig]) {
+              const nw = w * nb.weight;
+              if (nw <= 0.02) continue;
+              candidateSigs.add(nb.sig);
+              neighborScores[nb.sig] = (hasOwn(neighborScores, nb.sig) ? neighborScores[nb.sig] : 0) + nw;
+            }
+          }
+        }
+      }
+
+      const negKey = this.lookupAffinityMapKey(this.wordSigNegativeWeights, tok);
+      if (negKey) {
+        const negMap = this.wordSigNegativeWeights[negKey];
+        for (const sig of Object.keys(negMap)) {
+          if (!hasOwn(negMap, sig)) continue;
+          const pen = negMap[sig].weight * 0.65 * mult;
+          candidateSigs.add(sig);
+          antonymPenaltiesMap[sig] = (hasOwn(antonymPenaltiesMap, sig) ? antonymPenaltiesMap[sig] : 0) + pen;
+          const pList = hasOwn(penaltiesDetailMap, sig) ? penaltiesDetailMap[sig] : [];
+          pList.push({ token: tok, opposes: negMap[sig].opposes, weight: Math.round(pen * 1000) / 1000 });
+          penaltiesDetailMap[sig] = pList;
+        }
+      }
+    }
+
+    const results: SigAffinityScore[] = [];
+    for (const sig of candidateSigs) {
+      const d = hasOwn(directScores, sig) ? directScores[sig] : 0;
+      const n = hasOwn(neighborScores, sig) ? neighborScores[sig] : 0;
+      const p = hasOwn(antonymPenaltiesMap, sig) ? antonymPenaltiesMap[sig] : 0;
+      if (d <= 0 && n <= 0 && p <= 0) continue;
+      const contribs = (hasOwn(contributorsMap, sig) ? contributorsMap[sig] : [])
+        .sort((a, b) => b.weight - a.weight || a.token.localeCompare(b.token))
+        .slice(0, 6);
+      const pens = (hasOwn(penaltiesDetailMap, sig) ? penaltiesDetailMap[sig] : [])
+        .sort((a, b) => b.weight - a.weight || a.token.localeCompare(b.token))
+        .slice(0, 4);
+      results.push({
+        sig,
+        score: Math.round((d + n - p) * 1000) / 1000,
+        directScore: Math.round(d * 1000) / 1000,
+        neighborScore: Math.round(n * 1000) / 1000,
+        antonymPenalty: Math.round(p * 1000) / 1000,
+        contributors: contribs,
+        antonymPenalties: pens,
+      });
+    }
+
+    results.sort((a, b) => b.score - a.score || b.directScore - a.directScore || a.sig.localeCompare(b.sig));
+    return results;
+  }
+
+  public scoreCandidateWordsForSlot(options: SlotScoringOptions): ScoredSlotCandidate[] {
+    const pos = normalizeLexicalPos(String(options.pos ?? 'NOUN')) ?? 'NOUN';
+    const targetSig = options.targetSig ? options.targetSig.trim().toUpperCase() : '';
+    const polarity = options.polarity ?? 'affirmative';
+    const limit = Math.max(1, Math.min(30, Math.round(options.limit ?? 8)));
+    const excludeSet = new Set((options.exclude ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean));
+    const ctxTokens: string[] = [];
+    for (const t of options.contextTokens ?? []) {
+      this.scanAlphaTokensFast(String(t ?? ''), (tok) => {
+        if (tok.length >= 2 && !ctxTokens.includes(tok)) ctxTokens.push(tok);
+      });
+    }
+    const focusClean = options.focusTerm ? normalizeToken(options.focusTerm) : '';
+    if (focusClean && !ctxTokens.includes(focusClean)) ctxTokens.unshift(focusClean);
+
+    const activeAntonymTargets = new Set<string>();
+    if (focusClean) {
+      for (const a of this.getAntonyms(focusClean)) activeAntonymTargets.add(a);
+    }
+    for (const ct of ctxTokens) {
+      for (const a of this.getAntonyms(ct)) activeAntonymTargets.add(a);
+    }
+
+    const neighborTargets = new Map<string, number>();
+    if (targetSig && hasOwn(SIG_NEIGHBORHOODS, targetSig)) {
+      for (const nb of SIG_NEIGHBORHOODS[targetSig]) {
+        neighborTargets.set(nb.sig, nb.weight);
+      }
+    }
+
+    const scored: ScoredSlotCandidate[] = [];
+    const seenLemmas = new Set<string>();
+
+    for (const s of this.synsets.values()) {
+      if (s.pos !== pos) continue;
+      if (this.isSyntheticStubNode(s) || ROOT_SYNSET_IDS.has(s.id)) continue;
+      const lemmaLow = s.lemma.toLowerCase();
+      if (excludeSet.has(lemmaLow) || seenLemmas.has(lemmaLow)) continue;
+      seenLemmas.add(lemmaLow);
+
+      const effSig = this.resolveEffectiveSigInternal(s);
+      let positiveScore = 0.25;
+      let negativePenalty = 0;
+      const reasons: string[] = [];
+
+      if (targetSig) {
+        if (effSig === targetSig) {
+          positiveScore += 3.5;
+          reasons.push(`sig=${targetSig}`);
+        } else if (neighborTargets.has(effSig)) {
+          const nw = neighborTargets.get(effSig)!;
+          positiveScore += 3.0 * nw;
+          reasons.push(`neighbor-sig=${effSig}`);
+        }
+        const aff = this.getWordSigAffinities(lemmaLow).find((a) => a.sig === targetSig);
+        if (aff && aff.weight > 0) {
+          const affPts = Math.min(3.5, aff.weight * 2.5);
+          positiveScore += affPts;
+          reasons.push(`affinity=${aff.weight.toFixed(2)}`);
+        }
+      }
+
+      if (options.roleTag) {
+        const rt = options.roleTag.trim().toLowerCase();
+        if (s.tags.includes(rt) || s.contextCueTags.includes(rt)) {
+          positiveScore += 4.0;
+          reasons.push(`role=${rt}`);
+        }
+      }
+
+      const cuePool = new Set<string>([...s.tags, ...s.contextCueTags]);
+      const colMap = hasOwn(this.wordCollocations, lemmaLow) ? this.wordCollocations[lemmaLow] : null;
+      let ctxHits = 0;
+      for (const ct of ctxTokens) {
+        if (cuePool.has(ct)) {
+          positiveScore += 1.6;
+          ctxHits += 1;
+        } else if (colMap && hasOwn(colMap, ct)) {
+          positiveScore += Math.min(2.4, colMap[ct] * 1.1);
+          ctxHits += 1;
+        }
+      }
+      if (ctxHits > 0) reasons.push(`context-cues=${ctxHits}`);
+
+      const isDirectAntonymConflict =
+        activeAntonymTargets.has(lemmaLow) ||
+        s.antonyms.some((a) => ctxTokens.includes(a) || a === focusClean);
+      const negSigWeight =
+        targetSig &&
+          hasOwn(this.wordSigNegativeWeights, lemmaLow) &&
+          hasOwn(this.wordSigNegativeWeights[lemmaLow], targetSig)
+          ? this.wordSigNegativeWeights[lemmaLow][targetSig].weight
+          : 0;
+
+      if (polarity === 'contrast') {
+        if (isDirectAntonymConflict) {
+          positiveScore += 5.5;
+          reasons.push('contrast-antonym');
+        }
+        if (negSigWeight > 0) {
+          positiveScore += Math.min(3.0, negSigWeight * 0.75);
+          reasons.push(`opposes-${targetSig}`);
+        }
+      } else {
+        if (isDirectAntonymConflict) {
+          negativePenalty += 6.5;
+          reasons.push('antonym-conflict');
+        }
+        if (negSigWeight > 0) {
+          negativePenalty += Math.min(4.0, negSigWeight);
+          reasons.push(`negative-${targetSig}`);
+        }
+      }
+
+      const netScore = Math.round((positiveScore - negativePenalty) * 1000) / 1000;
+      scored.push({
+        lemma: s.lemma.replace(/_/g, ' '),
+        synsetId: s.id,
+        pos: s.pos,
+        sig: effSig,
+        score: netScore,
+        positiveScore: Math.round(positiveScore * 1000) / 1000,
+        negativePenalty: Math.round(negativePenalty * 1000) / 1000,
+        reasons,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.positiveScore - a.positiveScore || a.lemma.localeCompare(b.lemma));
+    return scored.slice(0, limit);
   }
 
   public lookupSynsetsForWord(word: string, posFilter?: LexicalPos): LexicalSynsetNode[] {
@@ -1814,10 +2827,18 @@ export class YggdrasilLexicalGraph {
     for (const node of chain) {
       for (const pid of node.meronymPartIds) {
         const partNode = this.synsets.get(pid);
-        const label = partNode ? partNode.lemma : pid.replace(/\.[nvra]\.\d+$/, '');
+        const label = partNode ? partNode.lemma : pid.replace(/\.(?:[nvrapcdi]|prn)\.\d+$/, '');
         if (!seen.has(label)) {
           seen.add(label);
           parts.push(label);
+        }
+      }
+      for (const t of node.tags) {
+        if (!t.startsWith('part:')) continue;
+        const pLabel = t.slice(5);
+        if (pLabel && !seen.has(pLabel)) {
+          seen.add(pLabel);
+          parts.push(pLabel);
         }
       }
     }
@@ -1844,8 +2865,8 @@ export class YggdrasilLexicalGraph {
   }
 
   /**
-   * Resolves polysemy deterministically by intersecting candidate sense context cues
-   * and inherited taxonomic tags against Muninn's active context horizon.
+   * Resolves polysemy deterministically by intersecting candidate sense context cues,
+   * collocation affinities, and antonym negative weights against Muninn's context horizon.
    */
   public disambiguateWordSense(
     word: string,
@@ -1864,9 +2885,18 @@ export class YggdrasilLexicalGraph {
       (options.contextTags ?? []).map((t) => normalizeToken(t.replace(/^#/, ''))).filter(Boolean),
     );
     const lowCtx = (options.contextText ?? '').toLowerCase();
+    const paddedCtx = lowCtx ? ` ${lowCtx.replace(/[^a-z0-9]+/g, ' ').trim()} ` : '';
+    const ctxTokens: string[] = [];
+    if (lowCtx) {
+      this.scanAlphaTokensFast(lowCtx, (tok) => {
+        if (tok.length >= 3 && !AFFINITY_STOPWORDS.has(tok) && !ctxTokens.includes(tok)) {
+          ctxTokens.push(tok);
+        }
+      });
+    }
 
     let best = candidates[0];
-    let bestScore = -1;
+    let bestScore = -Infinity;
     for (const cand of candidates) {
       let score = cand.lemma === clean ? 2 : 0;
       const chain = this.walkHypernymChain(cand.id);
@@ -1884,6 +2914,32 @@ export class YggdrasilLexicalGraph {
           score += 6;
         }
       }
+
+      if (ctxTokens.length > 0) {
+        const colKey = this.lookupAffinityMapKey(this.wordCollocations, cand.lemma);
+        if (colKey) {
+          const colMap = this.wordCollocations[colKey];
+          let colSum = 0;
+          for (const ct of ctxTokens) {
+            if (hasOwn(colMap, ct)) colSum += colMap[ct];
+          }
+          score += Math.min(8, colSum * 1.2);
+        }
+      }
+
+      // Antonym negative weight against conflicting surrounding context (unless negated/contrasted)
+      if (paddedCtx && cand.antonyms.length > 0) {
+        const hasContrastCue = /\b(?:not|never|but|yet|although|unlike|without)\b/.test(paddedCtx);
+        if (!hasContrastCue) {
+          for (const ant of cand.antonyms) {
+            const cleanAnt = ant.replace(/_/g, ' ').trim().toLowerCase();
+            if (cleanAnt.length >= 3 && paddedCtx.includes(` ${cleanAnt} `)) {
+              score -= 4.0;
+            }
+          }
+        }
+      }
+
       if (score > bestScore) {
         bestScore = score;
         best = cand;
@@ -1946,13 +3002,80 @@ export class YggdrasilLexicalGraph {
     };
   }
 
+  public lookupWordProfile(
+    word: string,
+    options: { pos?: LexicalPos; contextTags?: readonly string[]; contextText?: string } = {},
+  ): YggdrasilWordProfile | null {
+    const clean = String(word ?? '').trim();
+    if (!clean) return null;
+    const synset = this.disambiguateWordSense(clean, options);
+    if (!synset) return null;
+    const chain = this.walkHypernymChain(synset.id);
+    let resolvedSig = synset.sig;
+    if (resolvedSig === 'CPT') {
+      for (const ancestor of chain) {
+        if (ancestor.sig && ancestor.sig !== 'CPT') {
+          resolvedSig = ancestor.sig;
+          break;
+        }
+      }
+    }
+    const parentNode = synset.hypernymId ? this.synsets.get(synset.hypernymId) : undefined;
+    const isAnimate =
+      ANIMATE_SIG_SET.has(resolvedSig) ||
+      chain.some((n) => n.lemma === 'animal' || n.lemma === 'person' || n.lemma === 'organism');
+    return {
+      lemma: synset.lemma,
+      pos: synset.pos,
+      sig: resolvedSig,
+      synsetId: synset.id,
+      gloss: synset.gloss,
+      hypernym: parentNode?.lemma ?? null,
+      meronyms: this.collectInheritedMeronyms(synset.id),
+      inflections: [...synset.inflections],
+      isAnimate,
+    };
+  }
+
   /**
-   * Answers Tracery dynamic `lex:<target>.<relation>` queries deterministically.
-   * Examples: `canine.hyponym`, `dog.meronym`, `jump.synonym`, `jump.antonym`, `FAU.sig`.
+   * Answers Tracery dynamic `lex:<target>.<relation>` and `lex:score:<POS>:<SIG_OR_TERM>` queries deterministically.
+   * Examples: `canine.hyponym`, `dog.meronym`, `jump.synonym`, `FAU.sig`, `VERB.pos`, `PREP.pos`, `score:ADJ:FLO`, `taco.gloss`.
    */
   public queryLexicalPool(expr: string): string[] {
     const trimmed = String(expr ?? '').trim();
     if (!trimmed) return [];
+
+    if (trimmed.toLowerCase().startsWith('score:')) {
+      const parts = trimmed.split(':').map((p) => p.trim());
+      const posArg = normalizeLexicalPos(parts[1] ?? 'ADJ') ?? 'ADJ';
+      const targetArg = parts[2] ?? '';
+      const upperTarget = targetArg.toUpperCase();
+      const focusNode = targetArg ? this.disambiguateWordSense(targetArg) : null;
+      const resolvedSig =
+        upperTarget && this.knownSigCount > 0 && /^[A-Z]{3,4}$/.test(upperTarget)
+          ? upperTarget
+          : focusNode
+            ? this.resolveEffectiveSigInternal(focusNode)
+            : '';
+      const ctxTokens = focusNode
+        ? [focusNode.lemma, ...focusNode.tags, ...this.collectInheritedMeronyms(focusNode.id)]
+        : targetArg
+          ? [targetArg.toLowerCase()]
+          : [];
+      const ranked = this.scoreCandidateWordsForSlot({
+        pos: posArg,
+        ...(resolvedSig && resolvedSig !== 'CPT' ? { targetSig: resolvedSig } : {}),
+        ...(focusNode ? { focusTerm: focusNode.lemma } : {}),
+        contextTokens: ctxTokens,
+        limit: 5,
+      });
+      if (ranked.length === 0) return [];
+      const topScore = ranked[0].score;
+      const minThreshold = topScore >= 2 ? Math.max(1.0, topScore * 0.5) : topScore - 0.25;
+      const strong = ranked.filter((c) => c.score >= minThreshold);
+      return (strong.length > 0 ? strong : ranked.slice(0, 1)).map((c) => c.lemma);
+    }
+
     const dotIdx = trimmed.lastIndexOf('.');
     if (dotIdx <= 0) {
       const node = this.disambiguateWordSense(trimmed);
@@ -1964,7 +3087,22 @@ export class YggdrasilLexicalGraph {
     if (rel === 'sig') {
       const upperSig = target.toUpperCase();
       return Array.from(this.synsets.values())
-        .filter((s) => s.sig === upperSig)
+        .filter((s) => !this.isSyntheticStubNode(s) && this.resolveEffectiveSigInternal(s) === upperSig)
+        .map((s) => s.lemma.replace(/_/g, ' '));
+    }
+
+    if (rel === 'pos') {
+      const normPos = normalizeLexicalPos(target) ?? target.toUpperCase();
+      return Array.from(this.synsets.values())
+        .filter((s) => !this.isSyntheticStubNode(s) && s.pos === normPos)
+        .map((s) => s.lemma.replace(/_/g, ' '));
+    }
+
+    if (rel === 'tag' || rel === 'tags') {
+      const cleanTag = normalizeToken(target);
+      if (!cleanTag) return [];
+      return Array.from(this.synsets.values())
+        .filter((s) => !this.isSyntheticStubNode(s) && (s.tags.includes(cleanTag) || s.contextCueTags.includes(cleanTag)))
         .map((s) => s.lemma.replace(/_/g, ' '));
     }
 
@@ -1987,6 +3125,19 @@ export class YggdrasilLexicalGraph {
       return this.walkHypernymChain(synset.id)
         .slice(1)
         .map((n) => n.lemma.replace(/_/g, ' '));
+    }
+    if (rel === 'gloss' || rel === 'definition') {
+      return synset.gloss ? [synset.gloss] : [];
+    }
+    if (rel === 'phylum') {
+      const phylum = this.buildPhylumPath(this.walkHypernymChain(synset.id));
+      return phylum ? [phylum] : [];
+    }
+    if (rel === 'category') {
+      return [SIG_CATEGORY_LABELS[synset.sig] ?? 'General Purpose'];
+    }
+    if (rel === 'inflection' || rel === 'inflections') {
+      return synset.inflections.map((s) => s.replace(/_/g, ' '));
     }
     return [];
   }
@@ -2148,7 +3299,7 @@ export class YggdrasilLexicalGraph {
         source: 'yggdrasil-lexicon',
       });
     }
-    if (!node.hypernymId && node.id !== 'entity.n.01' && node.id !== 'act.v.01') {
+    if (!node.hypernymId && !ROOT_SYNSET_IDS.has(node.id)) {
       unresolvedTbd.push({
         key: 'hypernym',
         question: `What is the parent taxonomic hypernym for "${node.lemma}"?`,
@@ -2441,27 +3592,27 @@ export class YggdrasilLexicalGraph {
 
     const frontierNodes: TbdHorizonNode[] = isGap
       ? [
-          {
-            id: `tbd-lex-missing-def-${clean}`,
-            kind: 'missing_sig_field',
-            authorityLayer: 'Unresolved',
-            anchorSourceNuid: options.anchorNuid ?? provisionalNuid,
-            fieldKey: 'cpt_definition',
-            promptQuestion: `Lexical gap "${word.trim()}": What is its meaning, parent category (hypernym), and constituent parts (meronyms)?`,
-            inferredTags: ['lexical-gap', targetPos.toLowerCase(), clean],
-            resolutionMode: 'scribe_proposal',
-          },
-          {
-            id: `tbd-lex-unlinked-${clean}`,
-            kind: 'unlinked_mention',
-            authorityLayer: 'Unresolved',
-            anchorSourceNuid: options.anchorNuid ?? provisionalNuid,
-            unlinkedTarget: word.trim(),
-            promptQuestion: `Uncharted concept "${word.trim()}": Link to an existing Yggdrasil hypernym card or propose a new Synset Container.`,
-            inferredTags: ['unlinked-mention', clean],
-            resolutionMode: 'scribe_proposal',
-          },
-        ]
+        {
+          id: `tbd-lex-missing-def-${clean}`,
+          kind: 'missing_sig_field',
+          authorityLayer: 'Unresolved',
+          anchorSourceNuid: options.anchorNuid ?? provisionalNuid,
+          fieldKey: 'cpt_definition',
+          promptQuestion: `Lexical gap "${word.trim()}": What is its meaning, parent category (hypernym), and constituent parts (meronyms)?`,
+          inferredTags: ['lexical-gap', targetPos.toLowerCase(), clean],
+          resolutionMode: 'scribe_proposal',
+        },
+        {
+          id: `tbd-lex-unlinked-${clean}`,
+          kind: 'unlinked_mention',
+          authorityLayer: 'Unresolved',
+          anchorSourceNuid: options.anchorNuid ?? provisionalNuid,
+          unlinkedTarget: word.trim(),
+          promptQuestion: `Uncharted concept "${word.trim()}": Link to an existing Yggdrasil hypernym card or propose a new Synset Container.`,
+          inferredTags: ['unlinked-mention', clean],
+          resolutionMode: 'scribe_proposal',
+        },
+      ]
       : [];
 
     const proposalKind: CoreProposalRecord['kind'] = knownAll.length > 0 ? 'card.update' : 'card.create';
@@ -2539,7 +3690,9 @@ export class YggdrasilLexicalGraph {
     const candidateId = (
       proposal.targetSynsetId ??
       proposal.mergeIntoSynsetId ??
-      `${cleanLemma}.${posSuffix(proposal.pos)}.${String(nextIdx).padStart(2, '0')}`
+      (proposal.overwrite && existingSamePos.length > 0
+        ? existingSamePos[0].id
+        : `${cleanLemma}.${posSuffix(proposal.pos)}.${String(nextIdx).padStart(2, '0')}`)
     ).toLowerCase();
 
     // 1. Cycle Check (LS-LEX-CYCLE)
@@ -2566,12 +3719,23 @@ export class YggdrasilLexicalGraph {
     }
 
     // 3. Meronym Inversion & Self-Containment Check (LS-LEX-MERONYM)
-    const rawMeronyms = dedupeStrings(proposal.meronymParts ?? []);
-    const normalizedMeronymIds = rawMeronyms.map((m) => {
-      if (this.synsets.has(m)) return m;
+    const rawMeronyms = dedupeStrings(proposal.meronymParts ?? []).filter((m) => !META_NOISE_MERONYMS.has(m));
+    const unmaterializedPartTags: string[] = [];
+    const normalizedMeronymIds: string[] = [];
+    for (const m of rawMeronyms) {
+      if (this.synsets.has(m)) {
+        normalizedMeronymIds.push(m);
+        continue;
+      }
       const hit = this.disambiguateWordSense(m);
-      return hit ? hit.id : `${m}.${posSuffix(proposal.pos)}.part`;
-    });
+      if (hit) {
+        normalizedMeronymIds.push(hit.id);
+      } else if (proposal.materializeMeronymStubs !== false) {
+        normalizedMeronymIds.push(`${m}.${posSuffix(proposal.pos)}.part`);
+      } else {
+        unmaterializedPartTags.push(`part:${m}`);
+      }
+    }
     if (!diagnosticCode && rawMeronyms.length > 0) {
       const ancestorIds = new Set<string>(
         hypernymNode ? this.walkHypernymChain(hypernymNode.id).map((a) => a.id) : [],
@@ -2656,27 +3820,30 @@ export class YggdrasilLexicalGraph {
 
     const normalizedSynset: LexicalSynsetNode | undefined = ok
       ? {
-          id: candidateId,
-          lemma: cleanLemma,
-          pos: proposal.pos,
-          gloss: proposal.gloss.trim(),
-          sig: resolvedSig,
-          hypernymId: hypernymNode ? hypernymNode.id : proposal.hypernymId?.toLowerCase() ?? null,
-          hyponymIds: [],
-          meronymPartIds: normalizedMeronymIds,
-          holonymIds: dedupeStrings(proposal.holonyms ?? []),
-          synonyms,
-          antonyms,
-          inflections: dedupeStrings(proposal.inflections ?? []),
-          tags: dedupeStrings(proposal.tags ?? []),
-          contextCueTags: dedupeStrings(proposal.contextCueTags ?? []),
-          ...(proposal.arity !== undefined ? { arity: proposal.arity } : {}),
-          ...(proposal.hasSurfaceAnchor !== undefined ? { hasSurfaceAnchor: proposal.hasSurfaceAnchor } : {}),
-          ...(proposal.preconditions ? { preconditions: dedupeStrings(proposal.preconditions) } : {}),
-          ...(proposal.effects ? { effects: dedupeStrings(proposal.effects) } : {}),
-          status: 'verified',
-          provenance: proposal.actor ?? 'self-trained-swarm',
-        }
+        id: candidateId,
+        lemma: cleanLemma,
+        pos: proposal.pos,
+        gloss: proposal.gloss.trim(),
+        sig: resolvedSig,
+        hypernymId: hypernymNode ? hypernymNode.id : proposal.hypernymId?.toLowerCase() ?? null,
+        hyponymIds: [],
+        meronymPartIds: normalizedMeronymIds,
+        holonymIds: dedupeStrings(proposal.holonyms ?? []),
+        synonyms,
+        antonyms,
+        inflections: dedupeStrings([
+          ...(proposal.inflections ?? []),
+          ...generateRegularInflections(cleanLemma, proposal.pos),
+        ]),
+        tags: dedupeStrings([...(proposal.tags ?? []), ...unmaterializedPartTags]),
+        contextCueTags: dedupeStrings(proposal.contextCueTags ?? []),
+        ...(proposal.arity !== undefined ? { arity: proposal.arity } : {}),
+        ...(proposal.hasSurfaceAnchor !== undefined ? { hasSurfaceAnchor: proposal.hasSurfaceAnchor } : {}),
+        ...(proposal.preconditions ? { preconditions: dedupeStrings(proposal.preconditions) } : {}),
+        ...(proposal.effects ? { effects: dedupeStrings(proposal.effects) } : {}),
+        status: 'verified',
+        provenance: proposal.actor ?? 'self-trained-swarm',
+      }
       : undefined;
 
     const targetNuid = normalizedSynset
@@ -2736,36 +3903,71 @@ export class YggdrasilLexicalGraph {
 
     const next = evaluation.normalizedSynset;
 
-    // Ensure stub nodes exist for any brand-new meronym part lemmas so the graph stays connected
-    for (let i = 0; i < next.meronymPartIds.length; i += 1) {
-      const partId = next.meronymPartIds[i];
-      if (!this.synsets.has(partId)) {
-        const rawPartName = proposal.meronymParts?.[i] ?? partId.replace(/\.[nvra]\..*$/, '');
-        const cleanPart = normalizeToken(rawPartName);
-        if (cleanPart) {
-          this.synsets.set(partId, {
-            id: partId,
-            lemma: cleanPart,
-            pos: next.pos,
-            gloss: `Component/phase of ${next.lemma}.`,
-            sig: next.sig,
-            hypernymId: next.pos === 'VERB' ? 'act.v.01' : 'object.n.01',
-            hyponymIds: [],
-            meronymPartIds: [],
-            holonymIds: [next.id],
-            synonyms: [],
-            antonyms: [],
-            inflections: [],
-            tags: ['meronym-part', next.lemma],
-            contextCueTags: [next.lemma],
-            status: 'verified',
-            provenance: next.provenance,
-          });
+    // Ensure stub nodes exist ONLY when materializeMeronymStubs !== false (and stamp them tbd so they never pollute affinity/lookup indices)
+    if (proposal.materializeMeronymStubs !== false) {
+      for (let i = 0; i < next.meronymPartIds.length; i += 1) {
+        const partId = next.meronymPartIds[i];
+        if (!this.synsets.has(partId)) {
+          const rawPartName = proposal.meronymParts?.[i] ?? partId.replace(/\.(?:[nvrapcdi]|prn)\..*$/, '');
+          const cleanPart = normalizeToken(rawPartName);
+          if (cleanPart && !META_NOISE_MERONYMS.has(cleanPart)) {
+            this.synsets.set(partId, {
+              id: partId,
+              lemma: cleanPart,
+              pos: next.pos,
+              gloss: `Component/phase of ${next.lemma}.`,
+              sig: next.sig,
+              hypernymId: defaultRootSynsetForPos(next.pos),
+              hyponymIds: [],
+              meronymPartIds: [],
+              holonymIds: [next.id],
+              synonyms: [],
+              antonyms: [],
+              inflections: [],
+              tags: ['meronym-part', next.lemma],
+              contextCueTags: [next.lemma],
+              status: 'tbd',
+              provenance: next.provenance,
+            });
+          }
         }
       }
     }
 
     const existing = this.synsets.get(next.id);
+    if (existing && proposal.overwrite === true) {
+      const nextPartSet = new Set(next.meronymPartIds);
+      for (const node of this.synsets.values()) {
+        if (node.holonymIds.includes(existing.id) && !nextPartSet.has(node.id)) {
+          node.holonymIds = node.holonymIds.filter((hid) => hid !== existing.id);
+        }
+      }
+      existing.lemma = next.lemma;
+      existing.pos = next.pos;
+      existing.gloss = next.gloss;
+      existing.sig = next.sig;
+      existing.hypernymId = next.hypernymId;
+      existing.meronymPartIds = [...next.meronymPartIds];
+      existing.holonymIds = dedupeStrings([...existing.holonymIds, ...next.holonymIds]);
+      existing.synonyms = [...next.synonyms];
+      existing.antonyms = [...next.antonyms];
+      existing.inflections = [...next.inflections];
+      existing.tags = [...next.tags];
+      existing.contextCueTags = [...next.contextCueTags];
+      existing.preconditions = next.preconditions ? [...next.preconditions] : undefined;
+      existing.effects = next.effects ? [...next.effects] : undefined;
+      existing.provenance = next.provenance;
+      existing.status = 'verified';
+      this.rebuildIndices();
+      const committed = cloneSynset(existing);
+      return {
+        evaluation,
+        committedSynset: committed,
+        committedCard: this.toCoreCardRecord(committed)!,
+        committedLinks: this.toCoreLinks(committed.id),
+      };
+    }
+
     if (existing && (evaluation.proposalKind === 'field.update' || evaluation.proposalKind === 'entity.merge')) {
       existing.meronymPartIds = dedupeStrings([...existing.meronymPartIds, ...next.meronymPartIds]);
       existing.holonymIds = dedupeStrings([...existing.holonymIds, ...next.holonymIds]);
@@ -2920,11 +4122,82 @@ export class YggdrasilLexicalGraph {
   }
 
   /**
+   * Deletes a non-root synset by ID, reparenting any children to the deleted synset's parent (or root)
+   * and scrubbing dangling meronym/holonym references before rebuilding indices.
+   */
+  public deleteSynset(synsetId: string): boolean {
+    const cleanId = String(synsetId ?? '').trim().toLowerCase();
+    if (!cleanId || ROOT_SYNSET_IDS.has(cleanId)) {
+      return false;
+    }
+    const target = this.synsets.get(cleanId);
+    if (!target) {
+      return false;
+    }
+    this.synsets.delete(cleanId);
+    const fallbackParent =
+      target.hypernymId && this.synsets.has(target.hypernymId)
+        ? target.hypernymId
+        : defaultRootSynsetForPos(target.pos);
+    for (const s of this.synsets.values()) {
+      if (s.hypernymId === cleanId) {
+        s.hypernymId = fallbackParent;
+      }
+      if (s.meronymPartIds.includes(cleanId)) {
+        s.meronymPartIds = s.meronymPartIds.filter((pid) => pid !== cleanId);
+      }
+      if (s.holonymIds.includes(cleanId)) {
+        s.holonymIds = s.holonymIds.filter((hid) => hid !== cleanId);
+      }
+    }
+    this.rebuildIndices();
+    return true;
+  }
+
+  /**
+   * Safely prunes unenriched `.part` stubs and placeholder `auto-hypernym` boilerplate nodes.
+   */
+  public pruneSyntheticStubs(): { removedIds: string[] } {
+    const targets: string[] = [];
+    for (const s of this.synsets.values()) {
+      if (ROOT_SYNSET_IDS.has(s.id)) continue;
+      if (s.id.endsWith('.part') && (s.status === 'tbd' || /^Component\/phase of\b/i.test(s.gloss))) {
+        targets.push(s.id);
+      } else if (s.tags.includes('auto-hypernym') && /^Taxonomic category containing\b/i.test(s.gloss)) {
+        targets.push(s.id);
+      }
+    }
+    const removedIds: string[] = [];
+    for (const tid of targets) {
+      const target = this.synsets.get(tid);
+      if (!target) continue;
+      this.synsets.delete(tid);
+      const fallbackParent =
+        target.hypernymId && this.synsets.has(target.hypernymId)
+          ? target.hypernymId
+          : defaultRootSynsetForPos(target.pos);
+      for (const s of this.synsets.values()) {
+        if (s.hypernymId === tid) s.hypernymId = fallbackParent;
+        if (s.meronymPartIds.includes(tid)) {
+          s.meronymPartIds = s.meronymPartIds.filter((pid) => pid !== tid);
+        }
+        if (s.holonymIds.includes(tid)) {
+          s.holonymIds = s.holonymIds.filter((hid) => hid !== tid);
+        }
+      }
+      removedIds.push(tid);
+    }
+    if (removedIds.length > 0) this.rebuildIndices();
+    return { removedIds };
+  }
+
+  /**
    * Serializes any known word or synset into canonical LoreScript v5.0 `@CONCEPT` + typed directional edges.
    */
   public toLoreScript(wordOrSynsetId: string): string | null {
+    const raw = String(wordOrSynsetId ?? '').trim().toLowerCase();
     const clean = normalizeToken(wordOrSynsetId);
-    const node = this.synsets.get(clean) ?? this.lookupSynsetsForWord(clean)[0];
+    const node = this.synsets.get(raw) ?? this.synsets.get(clean) ?? this.lookupSynsetsForWord(clean)[0];
     if (!node) return null;
 
     const parent = node.hypernymId ? this.synsets.get(node.hypernymId) : undefined;
@@ -2936,6 +4209,7 @@ export class YggdrasilLexicalGraph {
       `@CONCEPT:${node.lemma} {`,
       `  concept_id: CONCEPT:${node.lemma}.01`,
       `  pos: ${node.pos.toLowerCase()}`,
+      `  sig: ${node.sig || 'CPT'}`,
       `  hypernym: ${parentLemma}`,
       `  gloss: ${JSON.stringify(node.gloss)}`,
       ...(meronymLemmas.length > 0 ? [`  meronyms: [${meronymLemmas.join(', ')}]`] : []),
@@ -2963,6 +4237,21 @@ export class YggdrasilLexicalGraph {
     for (const raw of snapshot.synsets) {
       if (!raw || typeof raw.id !== 'string' || typeof raw.lemma !== 'string') continue;
       this.synsets.set(raw.id.toLowerCase(), cloneSynset({ ...raw, id: raw.id.toLowerCase() }));
+    }
+    for (const seed of SEED_SYNSETS) {
+      const existing = this.synsets.get(seed.id);
+      if (!existing) {
+        this.synsets.set(seed.id, cloneSynset(seed));
+      } else if (
+        seed.sig !== 'CPT' &&
+        (existing.sig === 'CPT' || existing.provenance === 'seed' || existing.tags.includes('auto-hypernym'))
+      ) {
+        existing.sig = seed.sig;
+        if (existing.tags.includes('auto-hypernym') && seed.gloss) {
+          existing.gloss = seed.gloss;
+          existing.tags = dedupeStrings([...seed.tags, ...existing.tags.filter((t) => t !== 'auto-hypernym')]);
+        }
+      }
     }
     this.rebuildIndices();
   }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ODIN • Hlidskjalf Workbench &amp; Yggdrasil Core</title>
+  <title>ODIN • Hlidskjalf Knowledge Studio &amp; Yggdrasil Core</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -18,12 +18,13 @@
       </div>
 
       <nav class="nav-tabs" aria-label="Observatory Workspaces">
-        <button class="nav-tab active" data-workspace="brain">Brain &amp; Valkyries</button>
+        <button class="nav-tab active" data-workspace="brain">Brain &amp; Organs</button>
         <button class="nav-tab" data-workspace="chat">Chat &amp; Files</button>
-        <button class="nav-tab ygg-tab" data-workspace="yggdrasil">Yggdrasil Import</button>
+        <button class="nav-tab ygg-tab" data-workspace="yggdrasil">Yggdrasil Lexicon &amp; Import</button>
+        <button class="nav-tab kmap-tab" data-workspace="kmap">Knowledge Map</button>
         <button class="nav-tab" data-workspace="workbench">Box &amp; Lid Core</button>
         <button class="nav-tab" data-workspace="graphwalks">Benchmarks &amp; GraphWalks</button>
-        <button class="nav-tab" data-workspace="monitor">Tests &amp; Monitor</button>
+        <button class="nav-tab" data-workspace="monitor">Vault, Refinery &amp; Tests</button>
       </nav>
 
       <div class="topbar-metrics">
@@ -31,7 +32,9 @@
         <span id="metric-links" class="pill">Links: --</span>
         <span id="metric-tick" class="pill">Tick: 0</span>
         <span id="metric-heap" class="pill safe">Heap: -- / 96 MB</span>
-        <span id="metric-vault" class="pill cyan" title="Persistent Personal Vault status">Vault: Local</span>
+        <button id="metric-vault" class="pill cyan clickable" title="Click to persist current Vault &amp; Yggdrasil Lexicon to disk">Vault: Session</button>
+        <button id="metric-whispers" class="pill clickable" title="Open Odin Whispers &amp; Paced Auto-Learner">Whispers: 0</button>
+        <button id="metric-lm" class="pill clickable" title="Configure shared local loopback LM endpoint (127.0.0.1 only)">LM: Offline</button>
         <span id="metric-hash" class="pill gold">Canon: --------</span>
         <span id="metric-compression" class="pill cyan">Tokens: --</span>
         <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:5px;">
@@ -43,22 +46,81 @@
           </select>
         </label>
         <button id="metric-errors" class="pill safe clickable" title="Open System Monitor &amp; AI Error Reporter">0 Errors</button>
-        <button id="btn-global-reset" class="pill crimson clickable" title="Reset Odin memory, cards, ticks, benchmarks, trajectories, and error logs back to factory default baseline">Reset Default</button>
+        <button id="btn-global-reset" class="pill crimson clickable" title="Start a clean empty vault with 1 Odin Core root card">New Clean Vault</button>
       </div>
     </header>
 
+    <!-- Shared Loopback LM Connector Drawer -->
+    <section id="lm-connector-drawer" class="lm-drawer" style="display:none;">
+      <div class="row" style="flex-wrap:wrap; width:100%; justify-content:space-between;">
+        <div class="row" style="flex-wrap:wrap;">
+          <strong style="font-size:12px; color:var(--cyan);">Shared Local LM Connector (127.0.0.1 Only)</strong>
+          <label style="font-size:11.5px; display:flex; align-items:center; gap:5px; cursor:pointer;">
+            <input id="lm-use-loopback" type="checkbox" />
+            Enable Local LM
+          </label>
+          <select id="lm-api-format">
+            <option value="ollama">Ollama (/api/generate)</option>
+            <option value="openai-compat">OpenAI-Compat (/v1/chat/completions)</option>
+          </select>
+          <input id="lm-endpoint-url" type="text" value="http://127.0.0.1:11434/api/generate" style="width:255px;" placeholder="http://127.0.0.1:11434/api/generate" />
+          <input id="lm-model-name" type="text" value="qwen2.5:0.5b" style="width:145px;" placeholder="Model name" />
+          <select id="lm-detected-models" style="display:none; width:160px;"></select>
+          <button id="lm-btn-probe" class="cyan sm">Test Connection</button>
+          <span id="lm-probe-status" class="pill" style="font-size:10.5px;">Not checked</span>
+        </div>
+        <button id="lm-btn-close" class="sm">Close</button>
+      </div>
+    </section>
+
+    <!-- Fractal Subject Workspace Manager Drawer -->
+    <section id="workspace-manager-drawer" class="lm-drawer" style="display:none;">
+      <div style="display:flex; flex-direction:column; gap:8px; width:100%;">
+        <div class="row" style="flex-wrap:wrap; width:100%; justify-content:space-between; gap:8px;">
+          <div class="row" style="flex-wrap:wrap; gap:8px; align-items:center;">
+            <strong style="font-size:12px; color:var(--emerald);">Fractal Subject Workspaces (3D Vaults)</strong>
+            <span id="ws-active-pill" class="pill safe" style="font-size:11px;">Active: Default Canon Vault</span>
+            <button id="ws-btn-save" class="emerald sm">Save Active</button>
+            <input id="ws-save-as-name" type="text" placeholder="Clone / Save As name..." style="width:170px;" />
+            <button id="ws-btn-save-as" class="cyan sm">Save As</button>
+          </div>
+          <div class="row" style="flex-wrap:wrap; gap:6px; align-items:center;">
+            <label style="font-size:11px; color:var(--muted);">Switch:</label>
+            <select id="ws-select-list" style="min-width:190px;"></select>
+            <button id="ws-btn-load" class="gold sm">Load</button>
+            <button id="ws-btn-delete" class="crimson sm">Delete</button>
+            <button id="ws-btn-close" class="sm">Close</button>
+          </div>
+        </div>
+        <div class="row" style="flex-wrap:wrap; gap:8px; align-items:center; padding-top:6px; border-top:1px solid rgba(148,163,184,0.14);">
+          <strong style="font-size:11px; color:var(--cyan);">New Workspace:</strong>
+          <input id="ws-new-name" type="text" placeholder="Subject name (e.g. Botany Field Notes)" style="width:210px;" />
+          <input id="ws-new-subject" type="text" placeholder="Focus/purpose (optional)" style="width:190px;" />
+          <select id="ws-new-template" style="width:220px;">
+            <option value="blank">Blank Slate (Root Only)</option>
+          </select>
+          <select id="ws-new-lexicon-mode" style="width:195px;">
+            <option value="seeded-9pos">Full 9-POS Seed Lexicon</option>
+            <option value="minimal-glue">Minimal 9-POS Glue Only (Clean)</option>
+            <option value="clone-current">Clone Active Vocabulary</option>
+          </select>
+          <button id="ws-btn-create" class="teal sm">Create &amp; Open</button>
+        </div>
+      </div>
+    </section>
+
     <main class="workspace-container">
-      <!-- ── WORKSPACE 1: BRAIN VISUALIZER ── -->
+      <!-- ── WORKSPACE 1: BRAIN & ORGANS ── -->
       <section id="ws-brain" class="workspace active">
         <div class="main-grid">
           <div class="brain-stage">
             <div class="stage-hud">
               <div class="legend">
-                <span><span class="dot" style="background:var(--teal)"></span>Yggdrasil Import</span>
+                <span><span class="dot" style="background:var(--teal)"></span>Yggdrasil Lexicon</span>
                 <span><span class="dot" style="background:var(--cyan)"></span>Textacy / Muninn</span>
-                <span><span class="dot" style="background:var(--emerald)"></span>Verified Core Canon</span>
-                <span><span class="dot" style="background:var(--gold)"></span>Winner / Adaptation</span>
-                <span><span class="dot" style="background:var(--crimson)"></span>Pruned / Blocked</span>
+                <span><span class="dot" style="background:var(--emerald)"></span>Huginn / Heimdall</span>
+                <span><span class="dot" style="background:var(--gold)"></span>Norn / Valkyries</span>
+                <span><span class="dot" style="background:var(--crimson)"></span>Blocked / Pruned</span>
               </div>
               <span id="huginn-status" class="pill safe">Huginn Secrets: Author Clearance</span>
             </div>
@@ -105,43 +167,43 @@
                   <g class="cortex-node" data-node="yggdrasil" transform="translate(85,295)">
                     <circle class="node-ring" r="40" fill="#09161a" stroke="#14b8a6" stroke-width="2.2" />
                     <text class="node-label" y="-4">YGGDRASIL</text>
-                    <text id="sub-yggdrasil" class="node-sub" y="12">Import Tree</text>
+                    <text id="sub-yggdrasil" class="node-sub" y="12">Lexicon</text>
                   </g>
 
                   <g class="cortex-node" data-node="textacy" transform="translate(185,185)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
                     <text class="node-label" y="-4">TEXTACY</text>
-                    <text id="sub-textacy" class="node-sub" y="12">NLP + 80 SIG</text>
+                    <text id="sub-textacy" class="node-sub" y="12">102 SIG + POS/SVO</text>
                   </g>
 
                   <g class="cortex-node" data-node="muninn" transform="translate(305,255)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
                     <text class="node-label" y="-4">MUNINN</text>
-                    <text id="sub-muninn" class="node-sub" y="12">Memory / -0%</text>
+                    <text id="sub-muninn" class="node-sub" y="12">Memory + Index</text>
                   </g>
 
                   <g class="cortex-node" data-node="huginn" transform="translate(425,295)">
                     <circle class="node-ring" r="42" fill="#0b111d" stroke="#10b981" stroke-width="2.2" />
                     <text class="node-label" y="-4">HUGINN</text>
-                    <text id="sub-huginn" class="node-sub" y="12">Epistemic Gate</text>
+                    <text id="sub-huginn" class="node-sub" y="12">Heimdall Gate</text>
                   </g>
 
                   <g class="cortex-node" data-node="drives" transform="translate(550,185)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#a78bfa" stroke-width="2" />
                     <text class="node-label" y="-4">CORE DRIVES</text>
-                    <text id="sub-drives" class="node-sub" y="12">500 / 500</text>
+                    <text id="sub-drives" class="node-sub" y="12">Weights</text>
                   </g>
 
                   <g class="cortex-node" data-node="norn" transform="translate(585,295)">
                     <circle class="node-ring" r="42" fill="#0d1322" stroke="#f5b841" stroke-width="2.2" />
-                    <text class="node-label" y="-4">NORN GOAP</text>
-                    <text id="sub-norn" class="node-sub" y="12">A* Planner</text>
+                    <text class="node-label" y="-4">NORN</text>
+                    <text id="sub-norn" class="node-sub" y="12">HTN / GOAP</text>
                   </g>
 
-                  <g class="cortex-node" data-node="tracery" transform="translate(485,435)">
+                  <g class="cortex-node" data-node="refinery" transform="translate(485,435)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#f5b841" stroke-width="2" />
-                    <text class="node-label" y="-4">TRACERY</text>
-                    <text id="sub-tracery" class="node-sub" y="12">Seeded Motor</text>
+                    <text class="node-label" y="-4">REFINERY</text>
+                    <text id="sub-refinery" class="node-sub" y="12">0 SFT/DPO</text>
                   </g>
 
                   <g class="cortex-node" data-node="journal" transform="translate(275,455)">
@@ -152,55 +214,51 @@
 
                   <g id="node-branch-0" class="cortex-node" data-node="branch-0" transform="translate(790,155)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
-                    <text id="b0-title" class="node-label" y="-6">SPECULATIVE A</text>
-                    <text id="b0-sub" class="node-sub" y="12">Idle Future</text>
+                    <text id="b0-title" class="node-label" y="-6">SKULD • EXPLORE</text>
+                    <text id="b0-sub" class="node-sub" y="12">Ready</text>
                   </g>
 
                   <g id="node-branch-1" class="cortex-node" data-node="branch-1" transform="translate(790,295)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
-                    <text id="b1-title" class="node-label" y="-6">SPECULATIVE B</text>
-                    <text id="b1-sub" class="node-sub" y="12">Idle Future</text>
+                    <text id="b1-title" class="node-label" y="-6">EIR • REPAIR</text>
+                    <text id="b1-sub" class="node-sub" y="12">Ready</text>
                   </g>
 
                   <g id="node-branch-2" class="cortex-node" data-node="branch-2" transform="translate(790,435)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
-                    <text id="b2-title" class="node-label" y="-6">SPECULATIVE C</text>
-                    <text id="b2-sub" class="node-sub" y="12">Idle Future</text>
+                    <text id="b2-title" class="node-label" y="-6">SIGRÚN • VERIFY</text>
+                    <text id="b2-sub" class="node-sub" y="12">Ready</text>
                   </g>
                 </g>
               </svg>
             </div>
 
             <div class="stage-footer-bar">
-              <span class="pill gold">TRACERY / MOTOR</span>
-              <div id="voice-output" class="voice-output">Ready. Click "2. Deploy Sub-Agents" to watch speculative timelines diverge and merge.</div>
-              <button id="btn-resynth" class="sm">Re-Synthesize</button>
+              <span class="pill gold">VAULT STATUS</span>
+              <div id="voice-output" class="voice-output">Vault ready. Paste knowledge or LoreScript on the right, use Chat &amp; Files, or teach concepts in Yggdrasil.</div>
+              <button id="btn-resynth" class="sm">Synthesize Context</button>
             </div>
           </div>
 
           <aside class="rail">
             <div class="controls-box">
               <div class="row" style="justify-content:space-between;">
-                <select id="scenario-select" style="flex:1;">
-                  <option value="ops">Incident Response Agent (DevOps)</option>
-                  <option value="world">Tactical Recon Agent (Frontier)</option>
-                  <option value="blank">Clean Blank Baseline (0 Ingested Memory)</option>
-                </select>
-                <button id="btn-reset">Reset</button>
+                <select id="brain-focal-select" style="flex:1;" title="Select Focal Card in your Odin Vault"></select>
+                <button id="btn-save-vault" class="teal sm">Save Vault</button>
               </div>
 
-              <textarea id="raw-input" placeholder="Paste any unstructured ops log, text, or instructions..."></textarea>
+              <textarea id="raw-input" placeholder="Paste knowledge prose, entity notes, or LoreScript v5.0 ([[A]] >>causal:triggers>> [[B]], @CONCEPT, @TASK) to ingest directly into Odin..."></textarea>
 
               <div class="btn-grid">
-                <button id="btn-ingest" class="primary">1. Ingest &amp; Compress</button>
-                <button id="btn-swarm" class="gold">2. Deploy Sub-Agents</button>
-                <button id="btn-cherry" class="gold">3. Cherry-Pick Winner</button>
-                <button id="btn-undo" class="crimson">Undo Last Merge</button>
+                <button id="btn-ingest" class="primary">1. Ingest Knowledge</button>
+                <button id="btn-swarm" class="gold">2. Valkyrie Check</button>
+                <button id="btn-cherry" class="gold">3. Merge Winner</button>
+                <button id="btn-undo" class="crimson">Undo Last Batch</button>
               </div>
             </div>
 
             <div class="tabs">
-              <button class="tab-btn active" data-tab="brain">Inspector</button>
+              <button class="tab-btn active" data-tab="brain">Organ Inspector</button>
               <button class="tab-btn" data-tab="trace">Thought Stream</button>
               <button class="tab-btn" data-tab="context">Tokens &amp; Lens</button>
               <button class="tab-btn" data-tab="journal">Hash Chain</button>
@@ -211,83 +269,637 @@
         </div>
       </section>
 
-      <!-- ── WORKSPACE 2: YGGDRASIL IMPORT WIZARD ── -->
+      <!-- ── WORKSPACE 2: CHAT, FILES & LORESCRIPT LAB ── -->
+      <section id="ws-chat" class="workspace">
+        <div class="ygg-layout" style="grid-template-columns: 360px 1fr;">
+          <aside class="pane-scroll" style="display:flex; flex-direction:column; gap:12px;">
+            <div class="panel-card">
+              <span class="panel-title">Direct File Loader (Box &amp; Lid)</span>
+              <div class="muted" style="font-size:11px;">Load real <code>.txt</code>, <code>.md</code>, <code>.json</code>, <code>.ts</code>, <code>.js</code>, or <code>.pdf</code> files directly into Odin. Extracts directional edges (<code>&gt;&gt;rel&gt;&gt;</code>), facts, LoreScript v5.0 blocks, and <code>[TBD]</code> markers deterministically.</div>
+              <input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.ts,.js,.mjs,.pdf,.csv" style="width:100%;" />
+              <label style="font-size:11px;"><input id="chat-deep-lm-extract" type="checkbox" /> Deep LM Extract (Pass-2 via Shared Loopback)</label>
+              <button id="chat-btn-load-files" class="teal">Load Files into Odin</button>
+              <div id="chat-loaded-files-summary" class="muted" style="font-size:11px;"></div>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">LM &amp; Self-Teaching Pipeline</span>
+              <div id="chat-lm-summary" class="muted" style="font-size:11px;">Loopback LM: Offline (using 100% deterministic Odin grounding)</div>
+              <div class="row" style="justify-content:space-between;">
+                <button id="chat-btn-open-lm" class="sm cyan">Configure Local LM</button>
+                <span id="metric-refinery" class="pill cyan" style="font-size:10px;">Refinery: 0 SFT</span>
+              </div>
+              <label style="font-size:11px;"><input id="chat-auto-learn" type="checkbox" checked /> Auto-Learn Unknown Words (<code>"learn &lt;word&gt;"</code>)</label>
+              <div id="chat-whisper-summary" class="muted" style="font-size:11px;">Whispers: 0 pending • Auto: Off</div>
+              <div class="row" style="gap:6px;">
+                <button id="chat-btn-open-whispers" class="sm gold" style="flex:1;">Open Whispers →</button>
+                <button id="chat-btn-run-1-whisper" class="sm teal" style="flex:1;">Learn 1 Whisper</button>
+              </div>
+              <a href="/api/refinery/download" class="pill gold" style="font-size:10px; text-decoration:none; align-self:flex-start;">Download Refinery JSONL</a>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">Valkyrie Goal-Bound Fork</span>
+              <div class="muted" style="font-size:11px;">Speculatively test candidate field writes against Huginn/Heimdall boundaries before merging into canon.</div>
+              <select id="fork-focal-select" style="width:100%;" title="Target Card for Valkyrie Fork"></select>
+              <input id="fork-goal-input" type="text" placeholder="Fork goal (e.g. Stabilize node parameters)" style="width:100%;" />
+              <input id="fork-forbidden-input" type="text" placeholder="Forbidden fields (comma-separated, auto-detected from hidden meta)" style="width:100%;" />
+              <textarea id="fork-writes-input" rows="2" placeholder="Optional proposed writes (key=value per line)"></textarea>
+              <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
+              <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">LoreScript v5.0 Thinking Tree &amp; Skill Lab</span>
+              <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, typed edges, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
+              <div class="row" style="flex-wrap:wrap; gap:4px;">
+                <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
+                <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
+                <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
+              </div>
+              <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
+              <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
+              <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
+              <button id="ls-lab-run" class="emerald">Compile &amp; Execute LoreScript</button>
+              <div id="ls-lab-links" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+              <pre id="ls-lab-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
+            </div>
+          </aside>
+
+          <div class="panel-card" style="display:flex; flex-direction:column; height:100%; min-height:520px; gap:10px;">
+            <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+              <div>
+                <div class="panel-title">Odin Closed-Loop &amp; Dual Backend Chat</div>
+                <div id="chat-backend-desc" class="muted" style="font-size:11px;">Odin Direct: 100% deterministic Yggdrasil + Textacy + Tracery + Huginn (zero external LM calls).</div>
+              </div>
+              <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+                <div id="chat-backend-mode-group" class="mode-seg-group" role="group" aria-label="Chat Backend Interface">
+                  <button type="button" class="mode-seg active" data-chat-mode="odin-direct" title="Talk directly to Odin (Yggdrasil + Textacy + Tracery + Huginn) without any LM">Odin Direct</button>
+                  <button type="button" class="mode-seg" data-chat-mode="odin-plus-ai" title="Odin builds grounded horizon, synsets &amp; Tracery scaffold first, then local AI verbalizes strictly from Odin">Odin + AI</button>
+                  <button type="button" class="mode-seg" data-chat-mode="lm-first" title="Prompt local LM directly first, with side-by-side Odin Direct comparison &amp; term verification">LM-First</button>
+                </div>
+                <span id="chat-backend-pill" class="pill safe" style="font-size:10.5px;">BACKEND: ODIN DIRECT</span>
+                <button id="chat-btn-clear" class="sm">Clear Chat</button>
+              </div>
+            </div>
+            <div id="chat-messages" class="pane-scroll" style="flex:1; display:flex; flex-direction:column; gap:10px; padding:8px; background:rgba(7,9,14,0.55); border-radius:8px; min-height:280px;"></div>
+            <div id="chat-teach-drawer" class="chat-teach-drawer" style="display:none;">
+              <div class="panel-header" style="margin-bottom:6px;">
+                <span class="panel-title" style="color:var(--teal);">Inline Teach Odin (Yggdrasil + Vault Concept)</span>
+                <button type="button" id="chat-teach-close" class="sm">Close</button>
+              </div>
+              <div class="form-grid-2" style="gap:6px;">
+                <div>
+                  <label class="field-label" for="chat-teach-lemma">Word / Lemma</label>
+                  <input id="chat-teach-lemma" type="text" placeholder="e.g. espresso" style="width:100%;" />
+                </div>
+                <div class="form-grid-2" style="gap:6px;">
+                  <div>
+                    <label class="field-label" for="chat-teach-pos">POS</label>
+                    <select id="chat-teach-pos" style="width:100%;">
+                      <option value="NOUN">NOUN (Noun)</option>
+                      <option value="PRON">PRON (Pronoun)</option>
+                      <option value="VERB">VERB (Verb)</option>
+                      <option value="ADJ">ADJ (Adjective)</option>
+                      <option value="ADV">ADV (Adverb)</option>
+                      <option value="ADP">PREP (Preposition)</option>
+                      <option value="CONJ">CONJ (Conjunction)</option>
+                      <option value="DET">DET (Determiner)</option>
+                      <option value="INTJ">INTJ (Interjection)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="chat-teach-sig">SIG</label>
+                    <select id="chat-teach-sig" style="width:100%;">
+                      <option value="AUTO">AUTO (Inherit / Classify)</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="chat-teach-hypernym">Parent Hypernym (is_a)</label>
+                  <input id="chat-teach-hypernym" list="ygg-hypernym-list" type="text" placeholder="e.g. food.n.01 or entity" style="width:100%;" />
+                </div>
+                <div>
+                  <label class="field-label" for="chat-teach-parts">Parts / Meronyms (comma sep)</label>
+                  <input id="chat-teach-parts" type="text" placeholder="e.g. crema, water, coffee" style="width:100%;" />
+                </div>
+              </div>
+              <div style="margin-top:6px;">
+                <label class="field-label" for="chat-teach-gloss">Grounded Definition (Gloss)</label>
+                <input id="chat-teach-gloss" type="text" placeholder="Clear factual definition of the concept..." style="width:100%;" />
+              </div>
+              <div class="row" style="margin-top:8px; justify-content:flex-end; gap:8px;">
+                <button type="button" id="chat-teach-ask-lm" class="sm cyan">Ask Local AI to Learn</button>
+                <button type="button" id="chat-teach-commit" class="sm emerald">Commit Directly to Odin</button>
+              </div>
+            </div>
+            <div class="row" style="gap:8px; align-items:flex-end;">
+              <textarea id="chat-input" rows="2" style="flex:1;" placeholder="Ask Odin directly, type &quot;teach &lt;word&gt; is a &lt;hypernym&gt;: &lt;definition&gt;&quot;, @QUERY:lid &lt;title&gt;, or multi-sentence prose..."></textarea>
+              <button type="button" id="chat-btn-toggle-teach" class="teal" title="Open inline concept teaching drawer">+ Teach Word</button>
+              <button id="chat-btn-send" class="emerald">Send</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── WORKSPACE 3: YGGDRASIL LEXICON STUDIO & IMPORT WIZARD ── -->
       <section id="ws-yggdrasil" class="workspace">
-        <div class="ygg-layout">
-          <aside class="pane-scroll ygg-sidebar">
+        <div style="display:flex; flex-direction:column; height:100%;">
+          <div class="subtabs">
+            <button class="subtab active" data-ygg-sub="lexicon">Lexicon &amp; Concept Teacher</button>
+            <button class="subtab" data-ygg-sub="whispers">Odin Whispers &amp; Auto-Learner</button>
+            <button class="subtab" data-ygg-sub="import">Document Import Wizard (.MD / .TXT / .PDF)</button>
+          </div>
+
+          <!-- Sub-pane 3A: Lexicon & Concept Teacher -->
+          <div id="ygg-pane-lexicon" class="ygg-layout" style="flex:1; min-height:0;">
+            <aside class="pane-scroll ygg-sidebar" style="gap:10px;">
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">Yggdrasil Lexicon Browser</span>
+                  <span id="ygg-lex-count" class="pill teal">0 synsets</span>
+                </div>
+                <input id="ygg-lex-search" type="text" placeholder="Search concepts, synonyms, gloss..." style="width:100%;" />
+                <div class="row">
+                  <select id="ygg-lex-pos" style="flex:1;">
+                    <option value="ALL">All 9 POS</option>
+                    <option value="NOUN">NOUN (Noun)</option>
+                    <option value="PRON">PRON (Pronoun)</option>
+                    <option value="VERB">VERB (Verb)</option>
+                    <option value="ADJ">ADJ (Adjective)</option>
+                    <option value="ADV">ADV (Adverb)</option>
+                    <option value="ADP">PREP (Preposition)</option>
+                    <option value="CONJ">CONJ (Conjunction)</option>
+                    <option value="DET">DET (Determiner)</option>
+                    <option value="INTJ">INTJ (Interjection)</option>
+                  </select>
+                  <select id="ygg-lex-sig" style="flex:1;">
+                    <option value="ALL">All SIGs</option>
+                  </select>
+                  <select id="ygg-lex-status" style="flex:1;">
+                    <option value="all">All Status</option>
+                    <option value="verified">Verified / Learned</option>
+                    <option value="seed">Seed Taxonomy</option>
+                  </select>
+                </div>
+                <div id="ygg-lex-list" style="display:flex; flex-direction:column; gap:5px; max-height:220px; overflow-y:auto;"></div>
+              </div>
+
+              <div class="panel-card">
+                <span class="panel-title">Gap Check &amp; Loopback LM Teach</span>
+                <div class="row">
+                  <input id="ygg-gap-term" type="text" placeholder="Enter unknown word (e.g. pomegranate)" style="flex:1;" />
+                  <button id="ygg-btn-gap" class="sm">Gap Check</button>
+                  <button id="ygg-btn-lm-learn" class="sm cyan">Ask LM</button>
+                </div>
+                <div id="ygg-gap-output" class="muted" style="font-size:11px;"></div>
+              </div>
+
+              <div class="panel-card">
+                <span class="panel-title">Teach / Commit Verified Concept</span>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="ygg-teach-lemma">Lemma</label>
+                    <input id="ygg-teach-lemma" type="text" placeholder="e.g. citrus" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="ygg-teach-pos">POS (9 Word Types)</label>
+                    <select id="ygg-teach-pos" style="width:100%;">
+                      <option value="NOUN">NOUN (Noun)</option>
+                      <option value="PRON">PRON (Pronoun)</option>
+                      <option value="VERB">VERB (Verb)</option>
+                      <option value="ADJ">ADJ (Adjective)</option>
+                      <option value="ADV">ADV (Adverb)</option>
+                      <option value="ADP">PREP (Preposition)</option>
+                      <option value="CONJ">CONJ (Conjunction)</option>
+                      <option value="DET">DET (Determiner)</option>
+                      <option value="INTJ">INTJ (Interjection)</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="ygg-teach-hypernym">Parent Hypernym (Synset ID or word)</label>
+                  <input id="ygg-teach-hypernym" list="ygg-hypernym-list" type="text" placeholder="e.g. plant.n.01 or entity.n.01" style="width:100%;" />
+                  <datalist id="ygg-hypernym-list"></datalist>
+                </div>
+                <div>
+                  <label class="field-label" for="ygg-teach-gloss">Grounded Definition (Gloss)</label>
+                  <textarea id="ygg-teach-gloss" rows="2" placeholder="Clear factual definition of this concept..."></textarea>
+                </div>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="ygg-teach-meronyms">Parts / Meronyms (comma sep)</label>
+                    <input id="ygg-teach-meronyms" type="text" placeholder="rind, pulp, seed" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="ygg-teach-synonyms">Synonyms (comma sep)</label>
+                    <input id="ygg-teach-synonyms" type="text" placeholder="alias1, alias2" style="width:100%;" />
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="ygg-teach-sig">SIG Classification (AUTO inherits parent or classifies)</label>
+                  <select id="ygg-teach-sig" style="width:100%;">
+                    <option value="AUTO">AUTO — Inherit Parent / Auto-Classify</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="ygg-teach-tags">Domain Tags (comma sep)</label>
+                  <input id="ygg-teach-tags" type="text" placeholder="botany, food" style="width:100%;" />
+                </div>
+                <label style="font-size:11px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input id="ygg-teach-materialize" type="checkbox" checked />
+                  Also materialize Vault Card (<code>CONCEPT:&lt;lemma&gt;.01</code> with resolved SIG &amp; template)
+                </label>
+                <button id="ygg-btn-commit-concept" class="emerald">Verify &amp; Commit Concept to Yggdrasil</button>
+              </div>
+            </aside>
+
+            <div class="pane-scroll" style="display:flex; flex-direction:column; gap:10px;">
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">9-POS Linguistic Lab &amp; Empirical Affinity Scorer</span>
+                  <button id="ygg-btn-lab-run" class="sm teal">Analyze &amp; Synthesize</button>
+                </div>
+                <textarea id="ygg-lab-input" rows="2" style="width:100%;" placeholder="Enter a sentence using any of the 9 word types...">Hark! An oak is a sturdy tree with bark, branches, and leaves, and it thrives steadily in the valley.</textarea>
+                <div class="row" style="gap:12px; align-items:center; font-size:11px; margin-top:4px;">
+                  <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input id="ygg-lab-intj" type="checkbox" checked /> Include Interjection (INTJ)</label>
+                  <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input id="ygg-lab-contrast" type="checkbox" /> Include Antonym Negative Contrast</label>
+                </div>
+                <div id="ygg-lab-output" class="muted" style="font-size:11.5px; margin-top:6px;">Click <strong>Analyze &amp; Synthesize</strong> to inspect 9-POS Textacy tagging, word-to-SIG empirical affinities (with antonym negative weights), and Tracery scored sentence synthesis.</div>
+              </div>
+              <div id="ygg-lex-inspector"></div>
+            </div>
+          </div>
+
+          <!-- Sub-pane 3W: Odin Whispers & Paced Auto-Learner -->
+          <div id="ygg-pane-whispers" class="ygg-layout" style="flex:1; min-height:0; display:none;">
+            <aside class="pane-scroll ygg-sidebar" style="gap:10px;">
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">Paced Whisper Auto-Learner</span>
+                  <span id="wh-runner-status" class="pill">Idle</span>
+                </div>
+                <div class="muted" style="font-size:11px;">Odin automatically raises journaled whispers for unknown words &amp; <code>[TBD]</code> gaps. Pick items manually or run 1-at-a-time paced requests with cooldown, cap &amp; heap guard.</div>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="wh-cooldown">Cooldown (ms)</label>
+                    <input id="wh-cooldown" type="number" min="1500" max="30000" step="500" value="3500" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="wh-max-run">Max Per Run</label>
+                    <input id="wh-max-run" type="number" min="1" max="25" value="5" style="width:100%;" />
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" for="wh-approval-mode">Commit Safety Mode</label>
+                  <select id="wh-approval-mode" style="width:100%;">
+                    <option value="stage-review">Stage for Approval (Recommended)</option>
+                    <option value="auto-commit">Auto-Commit Verified Words</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="wh-kind-filter">Auto-Run Scope</label>
+                  <select id="wh-kind-filter" style="width:100%;">
+                    <option value="all">All Actionable Whispers (SIG + Synset + Words)</option>
+                    <option value="missing_sig_field">Missing SIG Field Questions Only</option>
+                    <option value="lexical_gap">Lexical Gaps Only (Words)</option>
+                    <option value="synset_enrichment">Yggdrasil Synset Enrichments Only</option>
+                    <option value="unlinked_mention">Unlinked [[Mentions]] Only</option>
+                  </select>
+                </div>
+                <div class="row" style="gap:8px;">
+                  <button id="wh-btn-auto-start" class="emerald" style="flex:1;">Start Paced Auto</button>
+                  <button id="wh-btn-auto-stop" class="crimson" style="flex:1;" disabled>Stop</button>
+                </div>
+                <div id="wh-safety-bar" class="muted" style="font-size:10.5px;"></div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">Epistemic Self-Scan</span>
+                  <span class="pill teal" style="font-size:10px;">1,210 Questions</span>
+                </div>
+                <div class="scan-check-list">
+                  <label><input id="wh-scan-sig-fields" type="checkbox" checked /> Missing &amp; [TBD] SIG Template Questions</label>
+                  <label><input id="wh-scan-seed-glosses" type="checkbox" checked /> Seeded Gloss Closure (Frequency-Ranked)</label>
+                  <label><input id="wh-scan-synset-stubs" type="checkbox" checked /> Yggdrasil Stubs &amp; Missing Parts</label>
+                  <label><input id="wh-scan-unlinked" type="checkbox" checked /> Vault Prose &amp; Unlinked [[Mentions]]</label>
+                </div>
+                <div class="row" style="justify-content:space-between; gap:8px;">
+                  <label class="field-label" for="wh-scan-max-per-card" style="margin:0;">Max Qs / Card</label>
+                  <input id="wh-scan-max-per-card" type="number" min="1" max="8" value="4" style="width:68px;" />
+                </div>
+                <button id="wh-btn-scan-vault" class="teal">Run Epistemic Self-Scan</button>
+                <label class="field-label" for="wh-wordlist-input" style="margin-top:4px;">Queue Custom Words / Paragraph</label>
+                <textarea id="wh-wordlist-input" rows="3" placeholder="Paste comma/newline words (e.g. glacier, compass, ferment) or prose to harvest lexical whispers..."></textarea>
+                <button id="wh-btn-queue-words" class="gold">Add Words to Whispers Queue</button>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">Closed-Loop Overnight Sleep Cycle</span>
+                  <span id="sleep-runner-status" class="pill safe">Idle</span>
+                </div>
+                <div class="muted" style="font-size:10.5px;">Fact-checks whispers, reparents stubs, links related cards, and harvests new gaps under strict cycle &amp; DB caps.</div>
+                <div>
+                  <label class="field-label" for="sleep-commit-policy">Safety &amp; Auto-Commit Policy</label>
+                  <select id="sleep-commit-policy" style="width:100%;">
+                    <option value="stage-review">Stage All for Morning Review (Safest)</option>
+                    <option value="auto-high-confidence">Auto-Apply High-Confidence (≥85%) + Stage Ambiguous</option>
+                  </select>
+                </div>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="sleep-cooldown">Cooldown (ms)</label>
+                    <input id="sleep-cooldown" type="number" min="2000" max="60000" step="500" value="6000" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sleep-max-cycles">Max Cycles</label>
+                    <input id="sleep-max-cycles" type="number" min="1" max="500" value="40" style="width:100%;" />
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="sleep-cap-cards">Cap: Cards</label>
+                    <input id="sleep-cap-cards" type="number" min="10" max="10000" value="500" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sleep-cap-synsets">Cap: Synsets</label>
+                    <input id="sleep-cap-synsets" type="number" min="20" max="15000" value="800" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sleep-cap-links">Cap: Links</label>
+                    <input id="sleep-cap-links" type="number" min="20" max="50000" value="2500" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sleep-cap-heap">Heap Guard (MB)</label>
+                    <input id="sleep-cap-heap" type="number" min="40" max="86" value="72" style="width:100%;" />
+                  </div>
+                </div>
+                <label style="font-size:11px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input id="sleep-use-lm" type="checkbox" />
+                  Resolve Whispers via Loopback LM (fact-checked before promote)
+                </label>
+                <div id="sleep-usage-bar" class="muted" style="font-size:10.5px;">DB: -- • Idle</div>
+                <div class="row" style="gap:6px;">
+                  <button id="sleep-btn-step" class="sm cyan">Run 1 Cycle</button>
+                  <button id="sleep-btn-start" class="sm emerald" style="flex:1;">Start Sleep Cycle</button>
+                  <button id="sleep-btn-stop" class="sm crimson" disabled>Stop</button>
+                </div>
+              </div>
+            </aside>
+
+            <div class="pane-scroll" id="ygg-whispers-pane">
+              <div class="panel-card" style="margin-bottom:10px;">
+                <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+                  <div class="row" style="gap:8px; align-items:center;">
+                    <span class="panel-title">Mimir Canon Fact-Check &amp; Auto-Link</span>
+                    <span id="rec-summary-pill" class="pill cyan">0 proposals</span>
+                  </div>
+                  <div class="row" style="gap:6px; flex-wrap:wrap;">
+                    <select id="rec-kind-filter" style="min-width:155px;">
+                      <option value="all">All Proposals</option>
+                      <option value="auto_link">Auto-Links</option>
+                      <option value="reparent_synset">Reparent Taxon</option>
+                      <option value="reclassify_sig">Re-SIG Upgrades</option>
+                      <option value="append_card_fact">Append Card Facts</option>
+                      <option value="contradiction_flag">Contradictions</option>
+                      <option value="whisper_fact_check">Whisper Fact-Check</option>
+                      <option value="prune_stub">Prune Stubs</option>
+                    </select>
+                    <button id="rec-btn-scan" class="sm teal">Fact-Check &amp; Scan Canon</button>
+                    <button id="rec-btn-apply-sel" class="sm cyan">Apply Checked</button>
+                    <button id="rec-btn-apply-hi" class="sm emerald">Apply High-Confidence (≥85%)</button>
+                    <button id="rec-btn-undo" class="sm" disabled>Undo Last Batch</button>
+                  </div>
+                </div>
+                <div id="rec-list" style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+                  <div class="muted" style="font-size:11.5px;">Click <strong>Fact-Check &amp; Scan Canon</strong> to detect retroactive hypernym reparents, SIG drift, missing cross-links, incomplete card facts, and contradictions across all cards &amp; whispers.</div>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+                  <div class="row" style="gap:8px; align-items:center;">
+                    <span class="panel-title">Active Whispers Queue</span>
+                    <span id="wh-active-count" class="pill gold">0 active</span>
+                  </div>
+                  <div class="row" style="gap:6px; flex-wrap:wrap;">
+                    <select id="wh-filter" style="min-width:165px;">
+                      <option value="all">All Whispers</option>
+                      <option value="missing_sig_field">Missing SIG Questions</option>
+                      <option value="lexical_gap">Lexical Gaps (Words)</option>
+                      <option value="synset_enrichment">Synset Enrichment</option>
+                      <option value="unlinked_mention">Unlinked [[Mentions]]</option>
+                      <option value="contradiction">Contradictions</option>
+                      <option value="tbd_field">Legacy [TBD] Fields</option>
+                      <option value="staged">Staged Proposals</option>
+                    </select>
+                    <button id="wh-btn-resolve-selected" class="sm cyan">Ask LM on Checked</button>
+                    <button id="wh-btn-approve-all" class="sm emerald">Approve All Staged</button>
+                    <button id="wh-btn-dismiss-selected" class="sm crimson">Dismiss Checked</button>
+                  </div>
+                </div>
+                <div id="wh-list" style="display:flex; flex-direction:column; gap:8px; margin-top:8px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-pane 3B: Document Import Wizard -->
+          <div id="ygg-pane-import" class="ygg-layout" style="flex:1; min-height:0; display:none;">
+            <aside class="pane-scroll ygg-sidebar">
+              <div class="panel-card">
+                <div class="panel-header">
+                  <span class="panel-title">Yggdrasil Document Uploader</span>
+                  <span class="pill teal">.MD • .TXT • .PDF</span>
+                </div>
+                <p class="muted" style="margin:0;">
+                  Drop real Markdown notes, text files, or PDFs here. Yggdrasil runs a zero-write dry-run plan first so you inspect every extracted card, SIG type, and collision before committing.
+                </p>
+
+                <div id="ygg-dropzone" class="dropzone" tabindex="0">
+                  <div style="font-weight:700; color:#99f6e4; margin-bottom:4px;">Drop .md, .txt, or .pdf files here</div>
+                  <div class="muted">or click to browse multiple files (max 12 MB per PDF)</div>
+                  <input id="ygg-file-input" type="file" accept=".md,.markdown,.txt,.pdf" multiple style="display:none;" />
+                </div>
+
+                <div class="row">
+                  <button id="ygg-toggle-paste" class="sm" style="flex:1;">+ Add Pasted Note</button>
+                </div>
+
+                <div id="ygg-paste-box" class="telemetry-block" style="display:none; flex-direction:column; gap:6px;">
+                  <span class="field-label">Note Name (e.g. architecture.md or spec.txt)</span>
+                  <input id="ygg-paste-name" type="text" value="note.md" />
+                  <span class="field-label">Paste Text or Markdown</span>
+                  <textarea id="ygg-paste-content" rows="4" placeholder="Paste Markdown frontmatter or raw prose..."></textarea>
+                  <button id="ygg-paste-add" class="teal sm">Queue Note for Yggdrasil</button>
+                </div>
+
+                <div>
+                  <div class="telemetry-title"><span>Queued Files</span><span id="ygg-queue-count">0 files</span></div>
+                  <div id="ygg-queue-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <span class="panel-title">Import Plan &amp; Commit Options</span>
+                <div>
+                  <label class="field-label" for="ygg-parse-mode">Extraction Mode</label>
+                  <select id="ygg-parse-mode" style="width:100%;">
+                    <option value="auto">Auto: Markdown Frontmatter + Textacy Entity Extraction</option>
+                    <option value="raw">Raw: 1 Card per Uploaded Document</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="ygg-commit-mode">Authoring Mode on Commit</label>
+                  <select id="ygg-commit-mode" style="width:100%;">
+                    <option value="discovery">Discovery (Commit Directly as 1 Undoable Batch)</option>
+                    <option value="outline">Outline (Stage as Pending Proposals for Review)</option>
+                  </select>
+                </div>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" for="ygg-world-code">World Code</label>
+                    <input id="ygg-world-code" type="text" value="ODIN" maxlength="6" style="width:100%;" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="ygg-creator-code">Creator Code</label>
+                    <input id="ygg-creator-code" type="text" value="SYD" maxlength="6" style="width:100%;" />
+                  </div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
+                  <button id="ygg-btn-plan" class="teal">1. Dry-Run Plan (0 Writes)</button>
+                  <button id="ygg-btn-commit" class="gold" disabled>2. Commit Checked Cards to Core</button>
+                </div>
+              </div>
+            </aside>
+
+            <div id="ygg-results-pane" class="pane-scroll"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── WORKSPACE 3K: INTERACTIVE KNOWLEDGE MAP & MULTI-LENS GRAPH VISUALIZER ── -->
+      <section id="ws-kmap" class="workspace">
+        <div class="kmap-layout">
+          <aside class="pane-scroll kmap-sidebar">
             <div class="panel-card">
               <div class="panel-header">
-                <span class="panel-title">Yggdrasil Document Uploader</span>
-                <span class="pill teal">.MD • .TXT • .PDF</span>
+                <span class="panel-title">Visualization Lens</span>
+                <span class="pill teal" style="font-size:10px;">100% LOCAL</span>
               </div>
-              <p class="muted" style="margin:0;">
-                Drop worldbuilding notes, Markdown cards, or PDFs here. Yggdrasil always runs a zero-write dry-run plan first so you can inspect every card and collision before committing.
-              </p>
-
-              <div id="ygg-dropzone" class="dropzone" tabindex="0">
-                <div style="font-weight:700; color:#99f6e4; margin-bottom:4px;">Drop .md, .txt, or .pdf files here</div>
-                <div class="muted">or click to browse multiple files (max 12 MB per PDF)</div>
-                <input id="ygg-file-input" type="file" accept=".md,.markdown,.txt,.pdf" multiple style="display:none;" />
-              </div>
-
-              <div class="row">
-                <button id="ygg-load-samples" class="sm" style="flex:1;">Load Sample Docs (.md + .txt)</button>
-                <button id="ygg-toggle-paste" class="sm" style="flex:1;">+ Add Pasted Note</button>
-              </div>
-
-              <div id="ygg-paste-box" class="telemetry-block" style="display:none; flex-direction:column; gap:6px;">
-                <span class="field-label">Quick Note Name (e.g. tavern-lore.md or field-report.txt)</span>
-                <input id="ygg-paste-name" type="text" value="field-note.md" />
-                <span class="field-label">Paste Text or Markdown</span>
-                <textarea id="ygg-paste-content" rows="4" placeholder="Paste Markdown frontmatter or raw prose..."></textarea>
-                <button id="ygg-paste-add" class="teal sm">Queue Note for Yggdrasil</button>
-              </div>
-
-              <div>
-                <div class="telemetry-title"><span>Queued Files</span><span id="ygg-queue-count">0 files</span></div>
-                <div id="ygg-queue-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+              <div class="kmap-lens-grid">
+                <button type="button" class="mode-seg active" data-kmap-lens="constellation" title="Interactive physics force-directed node &amp; relation graph">Constellation</button>
+                <button type="button" class="mode-seg" data-kmap-lens="sunburst" title="Zoomable concentric radial taxonomy tree of Yggdrasil">Yggdrasil Tree</button>
+                <button type="button" class="mode-seg" data-kmap-lens="atlas" title="Domain cluster tiles with template &amp; epistemic coverage bars">SIG Atlas</button>
+                <button type="button" class="mode-seg" data-kmap-lens="chord" title="Cross-SIG relationship flow chords across cognitive domains">Relation Chord</button>
               </div>
             </div>
 
             <div class="panel-card">
-              <span class="panel-title">Import Plan &amp; Commit Options</span>
+              <span class="panel-title">Graph Filters &amp; Layers</span>
               <div>
-                <label class="field-label" for="ygg-parse-mode">Extraction Mode</label>
-                <select id="ygg-parse-mode" style="width:100%;">
-                  <option value="auto">Auto: Markdown Frontmatter + Textacy Entity Extraction</option>
-                  <option value="raw">Raw: 1 Card per Uploaded Document</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="ygg-commit-mode">Authoring Mode on Commit</label>
-                <select id="ygg-commit-mode" style="width:100%;">
-                  <option value="discovery">Discovery (Commit Directly as 1 Undoable Batch)</option>
-                  <option value="outline">Outline (Stage as Pending Proposals for Review)</option>
-                </select>
+                <input id="kmap-search" type="search" placeholder="Search node title, synset, SIG, or tag..." style="width:100%;" />
+                <div id="kmap-search-meta" class="muted" style="font-size:10.5px; margin-top:3px;"></div>
               </div>
               <div class="form-grid-2">
                 <div>
-                  <label class="field-label" for="ygg-world-code">World Code</label>
-                  <input id="ygg-world-code" type="text" value="ODIN" maxlength="6" style="width:100%;" />
+                  <label class="field-label" for="kmap-scope">Scope</label>
+                  <select id="kmap-scope" style="width:100%;">
+                    <option value="unified">Unified (Vault + Yggdrasil)</option>
+                    <option value="vault">Personal Vault Only</option>
+                    <option value="lexicon">Yggdrasil Lexicon Only</option>
+                  </select>
                 </div>
                 <div>
-                  <label class="field-label" for="ygg-creator-code">Creator Code</label>
-                  <input id="ygg-creator-code" type="text" value="SYD" maxlength="6" style="width:100%;" />
+                  <label class="field-label" for="kmap-color-by">Color By</label>
+                  <select id="kmap-color-by" style="width:100%;">
+                    <option value="category">SIG Domain Category</option>
+                    <option value="kind">Node Kind (Card/Syn/Gap)</option>
+                    <option value="boundary">Heimdall Boundary</option>
+                    <option value="completeness">Template Coverage</option>
+                  </select>
                 </div>
               </div>
+              <div>
+                <label class="field-label" for="kmap-sig-filter">Filter by SIG</label>
+                <select id="kmap-sig-filter" style="width:100%;">
+                  <option value="ALL">All Active SIGs</option>
+                </select>
+              </div>
+              <div class="scan-check-list">
+                <label><input id="kmap-opt-whispers" type="checkbox" checked /> Epistemic Frontier &amp; Whispers Overlay</label>
+                <label><input id="kmap-opt-meronyms" type="checkbox" checked /> Yggdrasil Meronym Parts (<code>has_part</code>)</label>
+                <label><input id="kmap-opt-synonyms" type="checkbox" /> Synonym Links (<code>synonym_of</code>)</label>
+                <label><input id="kmap-opt-labels" type="checkbox" checked /> Node Labels</label>
+                <label><input id="kmap-opt-flow" type="checkbox" checked /> Animate Relation Packets</label>
+              </div>
+              <div>
+                <div class="field-label">Relation Axes</div>
+                <div id="kmap-axis-filters" class="kmap-axis-row">
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="taxonomic">taxonomic</button>
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="compositional">compositional</button>
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="causal">causal</button>
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="spatial">spatial</button>
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="scope">scope</button>
+                  <button type="button" class="kmap-axis-chip active" data-kmap-axis="associative">associative</button>
+                </div>
+              </div>
+            </div>
 
-              <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
-                <button id="ygg-btn-plan" class="teal">1. Dry-Run Plan (0 Writes)</button>
-                <button id="ygg-btn-commit" class="gold" disabled>2. Commit Checked Cards to Core</button>
+            <div class="panel-card" id="kmap-path-box">
+              <div class="panel-header">
+                <span class="panel-title">Huginn Path Tracer</span>
+                <button id="kmap-btn-clear-path" class="sm" type="button">Clear</button>
+              </div>
+              <div class="muted" style="font-size:10.5px;">Select a node and click <strong>Set Path Start / End</strong> in the Inspector to trace the shortest cognitive path.</div>
+              <div class="kv-row"><span>Start</span><span id="kmap-path-start">—</span></div>
+              <div class="kv-row"><span>Target</span><span id="kmap-path-end">—</span></div>
+              <div id="kmap-path-result" class="muted" style="font-size:11px;">No path active.</div>
+            </div>
+
+            <div class="panel-card">
+              <span class="panel-title">Camera &amp; Export</span>
+              <div class="btn-grid">
+                <button id="kmap-btn-refresh" class="teal sm" type="button">Refresh Graph</button>
+                <button id="kmap-btn-fit" class="primary sm" type="button">Fit View</button>
+                <button id="kmap-btn-physics" class="sm" type="button">Pause Physics</button>
+                <button id="kmap-btn-relayout" class="gold sm" type="button">Re-Layout</button>
+                <button id="kmap-btn-export-png" class="emerald sm" type="button">Export PNG</button>
+                <button id="kmap-btn-export-json" class="sm" type="button">Export JSON</button>
+                <button id="kmap-btn-reconcile" class="cyan sm" type="button" style="grid-column:span 2;" title="Fact-check SIGs, reparent stubs &amp; find missing links">Fact-Check &amp; Auto-Link</button>
               </div>
             </div>
           </aside>
 
-          <div id="ygg-results-pane" class="pane-scroll"></div>
+          <div class="kmap-stage">
+            <div class="kmap-hud">
+              <div class="row" style="gap:6px; flex-wrap:wrap; align-items:center;">
+                <span id="kmap-kpi-nodes" class="pill cyan">Nodes: --</span>
+                <span id="kmap-kpi-edges" class="pill">Edges: --</span>
+                <span id="kmap-kpi-sigs" class="pill gold">SIGs: --</span>
+                <span id="kmap-kpi-frontier" class="pill whisper-active">Frontier: --</span>
+                <span id="kmap-kpi-sealed" class="pill safe">Sealed: --</span>
+              </div>
+              <div id="kmap-breadcrumbs" class="kmap-breadcrumbs"></div>
+              <div id="kmap-legend" class="legend"></div>
+            </div>
+
+            <div id="kmap-viewport" class="kmap-viewport">
+              <canvas id="kmap-canvas"></canvas>
+              <div id="kmap-svg-host" class="kmap-svg-host" style="display:none;"></div>
+              <div id="kmap-tooltip" class="kmap-tooltip" style="display:none;"></div>
+            </div>
+          </div>
+
+          <aside class="kmap-inspector-rail">
+            <div id="kmap-inspector" class="pane-scroll"></div>
+          </aside>
         </div>
       </section>
 
-      <!-- ── WORKSPACE 3: CORE WORKBENCH ── -->
+      <!-- ── WORKSPACE 4: BOX & LID CORE WORKBENCH ── -->
       <section id="ws-workbench" class="workspace">
         <div class="workbench-layout">
           <aside class="wb-col wb-left">
@@ -311,8 +923,12 @@
             <div class="pane-scroll">
               <div class="panel-card">
                 <div class="panel-header">
-                  <span class="panel-title">Core World Controls</span>
-                  <button id="wb-export-btn" class="sm">Export JSON</button>
+                  <span class="panel-title">Vault I/O &amp; Core Controls</span>
+                  <div class="row">
+                    <button id="wb-import-btn" class="sm teal">Import JSON</button>
+                    <button id="wb-export-btn" class="sm">Export JSON</button>
+                    <input id="wb-import-file" type="file" accept=".json" style="display:none;" />
+                  </div>
                 </div>
                 <div>
                   <label class="field-label" for="wb-authoring-mode">Authoring Mode</label>
@@ -320,12 +936,6 @@
                     <option value="discovery">Discovery (Direct Undoable Writes)</option>
                     <option value="outline">Outline (Require Proposal Approval)</option>
                   </select>
-                </div>
-                <div class="row" style="justify-content:space-between;">
-                  <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
-                    <input id="wb-shadow-enabled" type="checkbox" />
-                    Shadow Opt-In (SEX / Mature)
-                  </label>
                 </div>
                 <div class="row">
                   <div style="flex:1;">
@@ -340,6 +950,13 @@
                     <button id="wb-tick-btn" class="primary">+1 Tick</button>
                   </div>
                 </div>
+                <details>
+                  <summary>Advanced World Policy</summary>
+                  <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:8px;">
+                    <input id="wb-shadow-enabled" type="checkbox" />
+                    Enable Shadow Restricted Templates (Opt-In)
+                  </label>
+                </details>
               </div>
 
               <div class="panel-card">
@@ -362,7 +979,7 @@
         </div>
       </section>
 
-      <!-- ── WORKSPACE 4: GRAPHWALKS NCCLM LAB & TRAINING DATA REFINERY ── -->
+      <!-- ── WORKSPACE 5: GRAPHWALKS NCCLM LAB & BENCHMARKS ── -->
       <section id="ws-graphwalks" class="workspace">
         <div class="ygg-layout">
           <aside class="pane-scroll ygg-sidebar gw-sidebar">
@@ -372,7 +989,7 @@
                 <span class="pill cyan">127.0.0.1 ONLY</span>
               </div>
               <p class="muted" style="margin:0; font-size:11px;">
-                The LM sees only ~30–95 tokens of query text and compiles it into LoreScript <code>@QUERY</code>. Huginn walks 128k–256k+ edges outside the context window.
+                The LM sees only ~30–95 tokens of query text and compiles it into LoreScript <code>@QUERY</code>. Huginn walks 128k–256k+ edges outside the context window. Synced with Shared Topbar LM Connector.
               </p>
               <label style="font-size:11.5px; display:flex; align-items:center; gap:6px; cursor:pointer;">
                 <input id="gw-use-loopback" type="checkbox" />
@@ -437,11 +1054,11 @@
 
             <div class="panel-card">
               <div class="panel-header">
-                <span class="panel-title">Verified Training Data Refinery</span>
+                <span class="panel-title">Session Training Trajectories</span>
                 <span id="gw-traj-count" class="pill safe">0 trajectories</span>
               </div>
               <button id="gw-btn-export-jsonl" class="primary" disabled>Export Training JSONL</button>
-              <button id="gw-btn-clear-baseline" class="crimson sm">Reset Odin Baseline</button>
+              <button id="gw-btn-clear-baseline" class="crimson sm">Reset Session Memory</button>
             </div>
 
             <div class="panel-card">
@@ -466,7 +1083,7 @@
 
             <div class="panel-card">
               <span class="panel-title">Manual Cognitive Gauntlet Runner</span>
-              <div class="muted" style="font-size:11px;">Run any of Odin's 5 cognitive organ benchmarks manually (offline symbolic or against your local loopback LM).</div>
+              <div class="muted" style="font-size:11px;">Run any of Odin's 5 cognitive organ benchmarks manually (offline symbolic or against your shared loopback LM).</div>
               <div class="row">
                 <select id="gauntlet-suite" style="flex:1;">
                   <option value="zebralogic">ZebraLogic (CSP)</option>
@@ -478,8 +1095,6 @@
                 </select>
                 <input id="gauntlet-limit" type="number" min="1" max="20" value="2" style="width:62px;" title="Cases per suite" />
               </div>
-              <input id="gauntlet-loopback" type="text" placeholder="Optional loopback URL (e.g. http://127.0.0.1:11434/api/generate)" style="width:100%;" />
-              <input id="gauntlet-model" type="text" placeholder="Model (e.g. qwen2.5:0.5b)" value="qwen2.5:0.5b" style="width:100%;" />
               <div class="row" style="flex-wrap:wrap; font-size:11px;">
                 <label><input id="gauntlet-atomic" type="checkbox" checked /> Atomic</label>
                 <label><input id="gauntlet-baseline" type="checkbox" checked /> Compare Raw LM</label>
@@ -494,77 +1109,11 @@
         </div>
       </section>
 
-      <!-- ── WORKSPACE 6: ODIN CHAT & DIRECT FILE LOADER ── -->
-      <section id="ws-chat" class="workspace">
-        <div class="ygg-layout" style="grid-template-columns: 340px 1fr;">
-          <aside class="pane-scroll" style="display:flex; flex-direction:column; gap:12px;">
-            <div class="panel-card">
-              <span class="panel-title">Direct File Loader (Box &amp; Lid)</span>
-              <div class="muted" style="font-size:11px;">Load real <code>.txt</code>, <code>.md</code>, <code>.json</code>, <code>.ts</code>, <code>.js</code>, or <code>.pdf</code> files directly into Odin. Extracts directional edges (<code>&gt;&gt;rel&gt;&gt;</code>), facts, and <code>[TBD]</code> markers deterministically.</div>
-              <input id="chat-file-input" type="file" multiple accept=".txt,.md,.json,.ts,.js,.mjs,.pdf,.csv" style="width:100%;" />
-              <label style="font-size:11px;"><input id="chat-deep-lm-extract" type="checkbox" /> Deep LM Extract (Pass-2 via Loopback)</label>
-              <button id="chat-btn-load-files" class="teal">Load Files into Odin</button>
-              <div id="chat-loaded-files-summary" class="muted" style="font-size:11px;"></div>
-            </div>
-
-            <div class="panel-card">
-              <span class="panel-title">Loopback LM &amp; Self-Teaching</span>
-              <input id="chat-loopback-url" type="text" placeholder="http://127.0.0.1:11434/api/generate (blank = offline)" style="width:100%;" />
-              <input id="chat-loopback-model" type="text" placeholder="Model name" value="qwen2.5:1.5b" style="width:100%;" />
-              <label style="font-size:11px;"><input id="chat-auto-learn" type="checkbox" checked /> Auto-Learn Unknown Words (Yggdrasil + Mimir)</label>
-              <div class="row" style="justify-content:space-between; align-items:center; margin-top:4px;">
-                <span id="metric-refinery" class="pill cyan" style="font-size:10px;">Refinery: 0 SFT</span>
-                <a href="/api/refinery/download" class="pill gold" style="font-size:10px; text-decoration:none;">Download JSONL</a>
-              </div>
-              <div class="muted" style="font-size:11px;">Strictly loopback-only (<code>127.0.0.1</code> / <code>localhost</code>). Blank runs 100% deterministic offline grounding.</div>
-            </div>
-
-            <div class="panel-card">
-              <span class="panel-title">Valkyrie Goal-Bound Fork</span>
-              <div class="muted" style="font-size:11px;">Run a multi-round Valkyrie fork (Skuld/Brynhildr → Holdover Learning → Eir/Sigrún Pivot → Freya Merge → Terminal Deletion).</div>
-              <input id="fork-goal-input" type="text" placeholder="Fork goal (optional)" style="width:100%;" />
-              <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
-              <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
-            </div>
-
-            <div class="panel-card">
-              <span class="panel-title">LoreScript v5.0 Thinking Tree &amp; Skill Lab</span>
-              <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
-              <div class="row" style="flex-wrap:wrap; gap:4px;">
-                <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
-                <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
-                <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
-              </div>
-              <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
-              <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
-              <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
-              <button id="ls-lab-run" class="emerald">Compile &amp; Execute LoreScript</button>
-              <pre id="ls-lab-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
-            </div>
-          </aside>
-
-          <div class="panel-card" style="display:flex; flex-direction:column; height:100%; min-height:520px; gap:10px;">
-            <div class="panel-header">
-              <div>
-                <div class="panel-title">Odin Closed-Loop Chat</div>
-                <div class="muted" style="font-size:11px;">Supports inline LoreScript directives like <code>@QUERY:lid &lt;node&gt;</code>, directional edges, and Heimdall observer lens filtering.</div>
-              </div>
-              <button id="chat-btn-clear" class="sm">Clear Chat</button>
-            </div>
-            <div id="chat-messages" class="pane-scroll" style="flex:1; display:flex; flex-direction:column; gap:10px; padding:8px; background:rgba(7,9,14,0.55); border-radius:8px; min-height:320px;"></div>
-            <div class="row" style="gap:8px; align-items:flex-end;">
-              <textarea id="chat-input" rows="2" style="flex:1;" placeholder="Ask Odin about loaded files, or type @QUERY:lid <title> ..."></textarea>
-              <button id="chat-btn-send" class="emerald">Send</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ── WORKSPACE 5: MONITOR & AI ERROR REPORTER ── -->
+      <!-- ── WORKSPACE 6: VAULT, REFINERY & VERIFICATION MONITOR ── -->
       <section id="ws-monitor" class="workspace">
         <div class="monitor-layout">
           <div class="panel-header">
-            <span class="panel-title">System Health, Pantheon &amp; Local Test Runner</span>
+            <span class="panel-title">System Health, Personal Vault, SFT/DPO Refinery &amp; Verification</span>
             <button id="mon-refresh" class="sm primary">Refresh Telemetry</button>
           </div>
           <div id="mon-health-grid" class="health-grid"></div>
@@ -572,8 +1121,24 @@
           <div class="panel-card">
             <div class="panel-header">
               <div>
+                <div class="panel-title">Persistent Personal Vault &amp; SFT/DPO Training Refinery</div>
+                <div class="muted">Inspect saved disk vault (<code>odin-personal-vault.json</code>), Yggdrasil lexicon (<code>odin-yggdrasil-lexicon.json</code>), and training data accumulated in <code>odin-training-refinery.jsonl</code>.</div>
+              </div>
+              <div class="row">
+                <button id="mon-vault-save" class="teal sm">Save Vault Now</button>
+                <button id="mon-refinery-refresh" class="primary sm">Refresh Refinery</button>
+                <a href="/api/refinery/download" class="pill gold" style="text-decoration:none;">Download Refinery JSONL</a>
+                <button id="mon-refinery-clear" class="crimson sm">Clear Refinery</button>
+              </div>
+            </div>
+            <div id="mon-refinery-body" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
                 <div class="panel-title">One-Click Verification Gate (No Benchmarks)</div>
-                <div class="muted">Run Odin's Purity Guard and full 26-test integration suite under the 96 MB heap cap directly from Hlidskjalf.</div>
+                <div class="muted">Run Odin's Purity Guard and full Odin integration test suite under the 96 MB heap cap directly from Hlidskjalf.</div>
               </div>
               <div class="row">
                 <button id="mon-run-purity" class="teal">Run Purity Guard</button>
@@ -615,7 +1180,7 @@
                   <div class="muted">Describe anything that looked wrong in plain English, then copy the complete system snapshot + trace + errors to paste directly to your coding AI.</div>
                 </div>
               </div>
-              <textarea id="mon-user-note" rows="4" placeholder="Example: I uploaded lore.pdf in Yggdrasil and expected 4 character cards, or clicking Save gave an error..."></textarea>
+              <textarea id="mon-user-note" rows="4" placeholder="Describe any unexpected behavior to attach to the diagnostic bundle..."></textarea>
               <div class="row" style="flex-wrap:wrap;">
                 <button id="mon-copy-ai-report" class="gold">Copy Complete Report for Coding AI</button>
                 <button id="mon-download-ai-report" class="primary">Download Report (.md)</button>
@@ -642,6 +1207,7 @@
 
   <div id="toast-stack" class="toast-stack"></div>
 
+  <script src="/knowledgeMap.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -1,7 +1,18 @@
 // @target: /packages/linguistics/src/traceryEngine.ts [new file] | @lang: typescript | @theory: Formal Grammars & Computability Theory
 // @intent: Provide a deterministic SplitMix64 counter-addressed Tracery grammar synthesizer bound strictly to Huginn-filtered @LORE_CONTEXT facts and Norn GOAP plans.
 
-import { getDefaultYggdrasilLexicon, openStream, parseLoreContext } from '@workspace/core';
+import {
+  ALL_NINE_LEXICAL_POS,
+  getCategoryForSig,
+  getDefaultYggdrasilLexicon,
+  normalizeLexicalPos,
+  openStream,
+  parseLoreContext,
+  type LexicalPos,
+  type ScoredSlotCandidate,
+  type YggdrasilWordProfile,
+} from '@workspace/core';
+import { analyzeProseWithTextacy, type TextacyProseAnalysis } from './textacyProseEngine';
 
 export type TraceryGrammar = Record<string, string | readonly string[]>;
 
@@ -13,6 +24,57 @@ export interface TraceryExpansionResult {
 }
 
 const VOWELS = new Set(['a', 'e', 'i', 'o', 'u']);
+
+const IRREGULAR_PAST: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  be: 'was',
+  go: 'went',
+  run: 'ran',
+  take: 'took',
+  make: 'made',
+  build: 'built',
+  hold: 'held',
+  keep: 'kept',
+  give: 'gave',
+  get: 'got',
+  see: 'saw',
+  say: 'said',
+  know: 'knew',
+  think: 'thought',
+  grow: 'grew',
+  rise: 'rose',
+  fall: 'fell',
+  break: 'broke',
+  speak: 'spoke',
+  steal: 'stole',
+  leap: 'leapt',
+  find: 'found',
+  bind: 'bound',
+});
+
+function lookupYggdrasilInflection(word: string, kind: 's' | 'ed' | 'ing'): string | null {
+  const clean = word.trim().toLowerCase();
+  if (!clean) return null;
+  const lex = getDefaultYggdrasilLexicon();
+  const hit = lex.disambiguateWordSense(clean, { pos: kind === 's' ? undefined : 'VERB' });
+  if (!hit) return null;
+  const stemPrefix = hit.lemma.slice(0, Math.min(2, hit.lemma.length));
+  if (kind === 'ed') {
+    if (Object.prototype.hasOwnProperty.call(IRREGULAR_PAST, hit.lemma)) {
+      return IRREGULAR_PAST[hit.lemma];
+    }
+    const edMatch = hit.inflections.find(
+      (inf) => inf.startsWith(stemPrefix) && (inf.endsWith('ed') || inf.endsWith('d') || inf === IRREGULAR_PAST[hit.lemma]),
+    );
+    if (edMatch) return edMatch;
+  } else if (kind === 'ing') {
+    const ingMatch = hit.inflections.find((inf) => inf.startsWith(stemPrefix) && inf.endsWith('ing'));
+    if (ingMatch) return ingMatch;
+  } else if (kind === 's') {
+    const sMatch = hit.inflections.find((inf) => inf.startsWith(stemPrefix) && inf.endsWith('s') && !inf.endsWith('ss'));
+    if (sMatch) return sMatch;
+  }
+  return null;
+}
 
 const MODIFIERS: Record<string, (input: string) => string> = {
   capitalize(s: string): string {
@@ -36,6 +98,8 @@ const MODIFIERS: Record<string, (input: string) => string> = {
   s(s: string): string {
     const t = s.trim();
     if (!t) return t;
+    const fromLex = lookupYggdrasilInflection(t, 's');
+    if (fromLex) return fromLex;
     if (/(?:s|sh|ch|x|z)$/i.test(t)) return `${t}es`;
     if (/[^aeiou]y$/i.test(t)) return `${t.slice(0, -1)}ies`;
     return `${t}s`;
@@ -43,11 +107,40 @@ const MODIFIERS: Record<string, (input: string) => string> = {
   ed(s: string): string {
     const t = s.trim();
     if (!t) return t;
+    const low = t.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(IRREGULAR_PAST, low)) return IRREGULAR_PAST[low];
+    const fromLex = lookupYggdrasilInflection(t, 'ed');
+    if (fromLex) return fromLex;
     if (t.endsWith('e')) return `${t}d`;
     if (/[^aeiou]y$/i.test(t)) return `${t.slice(0, -1)}ied`;
     return `${t}ed`;
   },
+  ing(s: string): string {
+    const t = s.trim();
+    if (!t) return t;
+    const fromLex = lookupYggdrasilInflection(t, 'ing');
+    if (fromLex) return fromLex;
+    if (t.endsWith('e') && !/(?:ee|ye|oe)$/i.test(t)) return `${t.slice(0, -1)}ing`;
+    return `${t}ing`;
+  },
+  possessive(s: string): string {
+    const t = s.trim();
+    if (!t) return t;
+    return t.endsWith('s') || t.endsWith('S') ? `${t}'` : `${t}'s`;
+  },
 };
+
+const LEX_POOL_RELATIONS = new Set([
+  'sig', 'pos', 'tag', 'tags',
+  'hyponym', 'hyponyms', 'children',
+  'meronym', 'meronyms', 'parts',
+  'synonym', 'synonyms',
+  'antonym', 'antonyms',
+  'hypernym', 'hypernyms',
+  'gloss', 'definition',
+  'phylum', 'category',
+  'inflection', 'inflections',
+]);
 
 function applyModifiers(value: string, modList: readonly string[]): string {
   let out = value;
@@ -135,12 +228,34 @@ export function expandTraceryGrammar(
         }
       }
 
-      // Symbol expansion: #symbol.mod1.mod2#
+      // Symbol expansion: #symbol.mod1.mod2# (preserving #lex:<target>.<rel># pool queries)
       if (ch === '#') {
         const closeIdx = template.indexOf('#', i + 1);
         if (closeIdx > i + 1) {
           const expr = template.slice(i + 1, closeIdx);
-          const [rawKey, ...mods] = expr.split('.').map((p) => p.trim()).filter(Boolean);
+          const parts = expr.split('.').map((p) => p.trim()).filter(Boolean);
+          let rawKey = parts[0] ?? '';
+          let mods = parts.slice(1);
+          if (rawKey.toLowerCase().startsWith('lex:score:')) {
+            mods = parts.slice(1);
+          } else if (rawKey.toLowerCase().startsWith('lex:') && parts.length >= 2) {
+            let consumed = 1;
+            while (consumed < parts.length) {
+              const segLow = parts[consumed].toLowerCase();
+              if (LEX_POOL_RELATIONS.has(segLow)) {
+                rawKey = `${rawKey}.${parts[consumed]}`;
+                consumed += 1;
+                break;
+              }
+              if (/^(?:[nvrapcdi]|prn)$/.test(segLow) || /^\d{2}$/.test(segLow)) {
+                rawKey = `${rawKey}.${parts[consumed]}`;
+                consumed += 1;
+                continue;
+              }
+              break;
+            }
+            mods = parts.slice(consumed);
+          }
           if (rawKey) {
             if (!usedSymbols.includes(rawKey)) usedSymbols.push(rawKey);
             const selected = resolveKey(rawKey);
@@ -237,4 +352,577 @@ export function synthesizeGroundedResponse(input: GroundedSynthesisInput): Trace
     branch_id: input.branchId ?? 'canon',
     branch_score: String(input.branchScore ?? 100),
   });
+}
+
+/**
+ * Dynamically compiles a Tracery grammar directly from the live Yggdrasil lexicon so
+ * every newly learned word across all 9 POS classes, SIGs, hypernyms, and meronyms
+ * automatically expands Tracery's vocabulary.
+ */
+export function buildYggdrasilTraceryGrammar(options: {
+  focusTerms?: readonly string[];
+  extraRules?: TraceryGrammar;
+} = {}): TraceryGrammar {
+  const lexicon = getDefaultYggdrasilLexicon();
+  const allSynsets = lexicon.listSynsets().filter((s) => !s.id.endsWith('.part') && s.status !== 'tbd');
+  const posBuckets: Record<LexicalPos, string[]> = {
+    NOUN: [],
+    PRON: [],
+    VERB: [],
+    ADJ: [],
+    ADV: [],
+    ADP: [],
+    CONJ: [],
+    DET: [],
+    INTJ: [],
+  };
+  const bySig = new Map<string, string[]>();
+  const bySigPos = new Map<string, string[]>();
+
+  for (const s of allSynsets) {
+    const clean = s.lemma.replace(/_/g, ' ');
+    if (s.pos in posBuckets && !posBuckets[s.pos].includes(clean)) {
+      posBuckets[s.pos].push(clean);
+    }
+
+    const sigLow = (s.sig || 'CPT').toLowerCase();
+    const sigKey = `ygg_sig_${sigLow}`;
+    const list = bySig.get(sigKey) ?? [];
+    if (!list.includes(clean)) list.push(clean);
+    bySig.set(sigKey, list);
+
+    const spKey = `ygg_sig_${sigLow}_${s.pos.toLowerCase()}`;
+    const spList = bySigPos.get(spKey) ?? [];
+    if (!spList.includes(clean)) spList.push(clean);
+    bySigPos.set(spKey, spList);
+  }
+
+  const grammar: Record<string, string[]> = {
+    ygg_noun: posBuckets.NOUN.length > 0 ? posBuckets.NOUN : ['entity'],
+    ygg_pron: posBuckets.PRON.length > 0 ? posBuckets.PRON : ['it'],
+    ygg_verb: posBuckets.VERB.length > 0 ? posBuckets.VERB : ['act'],
+    ygg_adj: posBuckets.ADJ.length > 0 ? posBuckets.ADJ : ['clear'],
+    ygg_adv: posBuckets.ADV.length > 0 ? posBuckets.ADV : ['cleanly'],
+    ygg_prep: posBuckets.ADP.length > 0 ? posBuckets.ADP : ['with'],
+    ygg_adp: posBuckets.ADP.length > 0 ? posBuckets.ADP : ['with'],
+    ygg_conj: posBuckets.CONJ.length > 0 ? posBuckets.CONJ : ['and'],
+    ygg_det: posBuckets.DET.length > 0 ? posBuckets.DET : ['the'],
+    ygg_intj: posBuckets.INTJ.length > 0 ? posBuckets.INTJ : ['behold'],
+    idea_identity: ['#focus_term.a.capitalize# is a #focus_sig# (#focus_category#) concept under #focus_hypernym#: #focus_gloss#'],
+    idea_parts: ['Structurally, #focus_term# comprises #focus_meronyms#.'],
+    idea_relation: ['In context, #relation_chain#.'],
+    origin: ['#idea_identity#', '#idea_identity# #idea_parts#'],
+  };
+
+  for (const [k, pool] of bySig.entries()) {
+    grammar[k] = pool;
+  }
+  for (const [k, pool] of bySigPos.entries()) {
+    grammar[k] = pool;
+  }
+
+  for (const rawTerm of options.focusTerms ?? []) {
+    const prof = lexicon.lookupWordProfile(rawTerm);
+    if (!prof) continue;
+    const keyBase = prof.lemma.replace(/[^a-z0-9_]/gi, '_');
+    grammar[`${keyBase}_gloss`] = [prof.gloss];
+    grammar[`${keyBase}_sig`] = [prof.sig];
+    grammar[`${keyBase}_hypernym`] = [prof.hypernym ?? 'entity'];
+    grammar[`${keyBase}_meronym`] = prof.meronyms.length > 0 ? prof.meronyms : ['unspecified part'];
+  }
+
+  if (options.extraRules) {
+    for (const [k, v] of Object.entries(options.extraRules)) {
+      grammar[k] = Array.isArray(v) ? [...v] : [String(v)];
+    }
+  }
+  return grammar;
+}
+
+export interface ScoredSentenceInput {
+  focusTerm?: string;
+  targetSig?: string;
+  promptText?: string;
+  loreContextText?: string;
+  seed?: string | number;
+  includeInterjection?: boolean;
+  includeContrast?: boolean;
+  maxClauses?: number;
+}
+
+export interface ScoredSlotDecision {
+  slot: string;
+  pos: LexicalPos;
+  chosen: string;
+  score: number;
+  source: 'canon-fact' | 'yggdrasil-scored' | 'grammar-agreement';
+  topAlternatives: Array<{ lemma: string; score: number }>;
+}
+
+export interface ScoredSentenceResult {
+  text: string;
+  clauses: string[];
+  targetSig: string;
+  posUsed: LexicalPos[];
+  slotDecisions: ScoredSlotDecision[];
+  affinityEvidence: Array<{ token: string; sig: string; weight: number }>;
+}
+
+function chooseDeterministicallyFromScored(
+  candidates: readonly ScoredSlotCandidate[],
+  seed: string | number,
+  slotName: string,
+  fallback: string,
+): { chosen: string; score: number; topAlternatives: Array<{ lemma: string; score: number }>; usedFallback: boolean } {
+  const viable = candidates.filter((c) => c.score > 0);
+  if (viable.length === 0) {
+    return { chosen: fallback, score: 0, topAlternatives: [], usedFallback: true };
+  }
+  const topScore = viable[0].score;
+  const nearTop = viable.filter((c) => c.score >= topScore - 1.25).slice(0, 3);
+  const idx =
+    nearTop.length === 1
+      ? 0
+      : openStream(String(seed), 'tracery-slot', slotName).int(nearTop.length);
+  const picked = nearTop[idx] ?? nearTop[0];
+  return {
+    chosen: picked.lemma,
+    score: picked.score,
+    topAlternatives: viable.slice(0, 4).map((c) => ({ lemma: c.lemma, score: c.score })),
+    usedFallback: false,
+  };
+}
+
+/**
+ * Synthesizes a multi-clause English sentence grounded in Yggdrasil & `@LORE_CONTEXT` facts
+ * by scoring every syntactic slot across all 9 word types using the same positive SIG affinity,
+ * collocation, and antonym-negative decision engine used during parsing and classification.
+ */
+export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSentenceResult {
+  const lexicon = getDefaultYggdrasilLexicon();
+  const seed = input.seed ?? 42;
+  const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
+  const textacy = input.promptText?.trim() ? analyzeProseWithTextacy(input.promptText) : undefined;
+  const focalNode = parsed?.document.nodes[0];
+  const primaryEnt = textacy?.entities[0];
+  const primaryTaxon = textacy?.taxonomicAssertions?.[0];
+
+  const rawFocus =
+    input.focusTerm?.trim() ||
+    primaryTaxon?.subject ||
+    primaryEnt?.name ||
+    focalNode?.label ||
+    textacy?.keyterms[0]?.term ||
+    'entity';
+
+  const focusProfile =
+    lexicon.lookupWordProfile(rawFocus, { contextText: input.promptText }) ??
+    (() => {
+      const parts = rawFocus.trim().split(/\s+/);
+      const last = parts[parts.length - 1] ?? '';
+      return last.length >= 2 ? lexicon.lookupWordProfile(last, { contextText: input.promptText }) : null;
+    })();
+
+  const combinedText = [
+    rawFocus,
+    focusProfile?.gloss ?? '',
+    focusProfile?.hypernym ?? '',
+    ...(focusProfile?.meronyms ?? []),
+    input.promptText ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const affinities = lexicon.scoreTextSigAffinities(combinedText, {
+    includeNeighbors: true,
+    titleTokens: [rawFocus.toLowerCase()],
+  });
+
+  const targetSig = (
+    input.targetSig ||
+    (focusProfile?.sig && focusProfile.sig !== 'CPT' ? focusProfile.sig : '') ||
+    (affinities[0]?.score > 0.3 ? affinities[0].sig : '') ||
+    primaryEnt?.sig ||
+    'CPT'
+  ).toUpperCase();
+
+  const contextTokens: string[] = [];
+  for (const tok of [
+    rawFocus,
+    focusProfile?.lemma ?? '',
+    focusProfile?.hypernym ?? '',
+    ...(focusProfile?.meronyms ?? []),
+    ...(textacy?.keyterms.map((k) => k.term) ?? []),
+  ]) {
+    for (const w of tok.toLowerCase().split(/[^a-z]+/)) {
+      if (w.length >= 3 && !contextTokens.includes(w)) contextTokens.push(w);
+    }
+  }
+
+  const slotDecisions: ScoredSlotDecision[] = [];
+  const posUsed = new Set<LexicalPos>();
+  const recordDecision = (
+    slot: string,
+    pos: LexicalPos,
+    chosen: string,
+    score: number,
+    source: ScoredSlotDecision['source'],
+    topAlternatives: Array<{ lemma: string; score: number }> = [],
+  ) => {
+    posUsed.add(pos);
+    slotDecisions.push({ slot, pos, chosen, score, source, topAlternatives });
+  };
+
+  const focusLemma = focusProfile?.lemma ?? rawFocus.toLowerCase();
+  const focusDisplay = focusLemma.replace(/_/g, ' ');
+  const hypernymDisplay = (focusProfile?.hypernym ?? primaryTaxon?.hypernym ?? 'concept').replace(/_/g, ' ');
+  const meronyms = (
+    focusProfile?.meronyms && focusProfile.meronyms.length > 0
+      ? focusProfile.meronyms
+      : primaryTaxon?.parts ?? []
+  ).slice(0, 4);
+
+  // 1. Choose descriptive ADJ (affirmative polarity — antonyms negatively penalized!)
+  const adjCands = lexicon.scoreCandidateWordsForSlot({
+    pos: 'ADJ',
+    targetSig,
+    focusTerm: focusLemma,
+    contextTokens,
+    polarity: 'affirmative',
+    exclude: ['state_property', 'empty', 'clear'],
+    limit: 6,
+  });
+  const pickedAdj = chooseDeterministicallyFromScored(adjCands, seed, 'lead_adj', '');
+  const adjWord = pickedAdj.score > 1.2 ? pickedAdj.chosen : '';
+  if (adjWord) {
+    recordDecision('lead_adj', 'ADJ', adjWord, pickedAdj.score, 'yggdrasil-scored', pickedAdj.topAlternatives);
+  }
+
+  // 2. Grammatical DET agreement ("an" before vowel sound, "a" before consonant sound)
+  const startsVowel = /^[aeiou]/i.test(focusDisplay);
+  const subjectDet = startsVowel ? 'an' : 'a';
+  recordDecision('subject_det', 'DET', subjectDet, 1.0, 'grammar-agreement');
+  recordDecision('subject_noun', 'NOUN', focusDisplay, 10.0, 'canon-fact');
+
+  const secondDeterminantTarget = adjWord || hypernymDisplay;
+  const predDet = /^[aeiou]/i.test(secondDeterminantTarget) ? 'an' : 'a';
+  recordDecision('predicate_det', 'DET', predDet, 1.0, 'grammar-agreement');
+  recordDecision('hypernym_noun', 'NOUN', hypernymDisplay, 10.0, 'canon-fact');
+
+  const clauses: string[] = [];
+  if (input.includeInterjection) {
+    const intjCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'INTJ',
+      targetSig,
+      focusTerm: focusLemma,
+      contextTokens,
+      roleTag: targetSig === 'LOR' ? 'solemn' : 'observational',
+      limit: 5,
+    });
+    const pickedIntj = chooseDeterministicallyFromScored(intjCands, seed, 'interjection', 'behold');
+    const intjWord = MODIFIERS.capitalize(pickedIntj.chosen);
+    recordDecision('interjection', 'INTJ', pickedIntj.chosen, pickedIntj.score, 'yggdrasil-scored', pickedIntj.topAlternatives);
+    clauses.push(`${intjWord}!`);
+  }
+
+  let clause1 = `${MODIFIERS.capitalize(subjectDet)} ${focusDisplay} is ${predDet}${adjWord ? ` ${adjWord}` : ''} ${hypernymDisplay}`;
+  if (meronyms.length > 0) {
+    const prepCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'ADP',
+      targetSig,
+      focusTerm: focusLemma,
+      contextTokens,
+      roleTag: 'compositional',
+      exclude: ['without'],
+      limit: 4,
+    });
+    const pickedPrep = chooseDeterministicallyFromScored(prepCands, seed, 'parts_prep', 'with');
+    recordDecision('parts_prep', 'ADP', pickedPrep.chosen, pickedPrep.score, 'yggdrasil-scored', pickedPrep.topAlternatives);
+
+    const additiveConjCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'CONJ',
+      roleTag: 'additive',
+      exclude: ['but', 'yet', 'although', 'unless'],
+      limit: 3,
+    });
+    const pickedAnd = chooseDeterministicallyFromScored(additiveConjCands, seed, 'parts_conj', 'and');
+    recordDecision('parts_conj', 'CONJ', pickedAnd.chosen, pickedAnd.score, 'yggdrasil-scored', pickedAnd.topAlternatives);
+
+    const formattedParts =
+      meronyms.length === 1
+        ? meronyms[0]
+        : meronyms.length === 2
+          ? `${meronyms[0]} ${pickedAnd.chosen} ${meronyms[1]}`
+          : `${meronyms.slice(0, -1).join(', ')}, ${pickedAnd.chosen} ${meronyms[meronyms.length - 1]}`;
+    clause1 += ` ${pickedPrep.chosen} ${formattedParts}`;
+  }
+
+  const maxClauses = Math.max(1, input.maxClauses ?? 2);
+  if (maxClauses >= 2) {
+    const conjCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'CONJ',
+      targetSig,
+      contextTokens,
+      roleTag: 'additive',
+      exclude: ['but', 'yet', 'although', 'unless', 'or'],
+      limit: 4,
+    });
+    const pickedConj = chooseDeterministicallyFromScored(conjCands, seed, 'clause_conj', 'and');
+    recordDecision('clause_conj', 'CONJ', pickedConj.chosen, pickedConj.score, 'yggdrasil-scored', pickedConj.topAlternatives);
+
+    const pronRole = focusProfile?.isAnimate ? 'animate' : 'inanimate';
+    const pronCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'PRON',
+      roleTag: pronRole,
+      exclude: ['who', 'which', 'itself', 'they', 'we'],
+      limit: 4,
+    });
+    const pickedPron = chooseDeterministicallyFromScored(
+      pronCands,
+      seed,
+      'anaphoric_pron',
+      focusProfile?.isAnimate ? 'he' : 'it',
+    );
+    recordDecision('anaphoric_pron', 'PRON', pickedPron.chosen, pickedPron.score, 'grammar-agreement', pickedPron.topAlternatives);
+
+    const advCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'ADV',
+      targetSig,
+      focusTerm: focusLemma,
+      contextTokens,
+      polarity: 'affirmative',
+      limit: 5,
+    });
+    const pickedAdv = chooseDeterministicallyFromScored(advCands, seed, 'clause_adv', 'steadily');
+    recordDecision('clause_adv', 'ADV', pickedAdv.chosen, pickedAdv.score, 'yggdrasil-scored', pickedAdv.topAlternatives);
+
+    const tripleVerb = textacy?.svoTriples[0]?.verbLemma;
+    const verbCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'VERB',
+      targetSig,
+      focusTerm: focusLemma,
+      contextTokens,
+      polarity: 'affirmative',
+      exclude: ['crouch', 'propel', 'unstack'],
+      limit: 6,
+    });
+    const pickedVerb = chooseDeterministicallyFromScored(verbCands, seed, 'clause_verb', tripleVerb || 'act');
+    const inflectedVerb = MODIFIERS.s(pickedVerb.chosen);
+    recordDecision(
+      'clause_verb',
+      'VERB',
+      pickedVerb.chosen,
+      pickedVerb.score,
+      pickedVerb.usedFallback ? 'canon-fact' : 'yggdrasil-scored',
+      pickedVerb.topAlternatives,
+    );
+
+    const spatialPrepCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'ADP',
+      targetSig,
+      contextTokens,
+      roleTag: 'spatial',
+      exclude: ['without'],
+      limit: 5,
+    });
+    const pickedSpatialPrep = chooseDeterministicallyFromScored(spatialPrepCands, seed, 'spatial_prep', 'in');
+    recordDecision('spatial_prep', 'ADP', pickedSpatialPrep.chosen, pickedSpatialPrep.score, 'yggdrasil-scored', pickedSpatialPrep.topAlternatives);
+
+    const sigCategory = getCategoryForSig(targetSig).toLowerCase();
+    const firstSvoObj = textacy?.svoTriples[0]?.object;
+    const relationTarget =
+      firstSvoObj && firstSvoObj.toLowerCase() !== focusDisplay.toLowerCase()
+        ? firstSvoObj
+        : `the ${sigCategory} domain`;
+
+    clause1 += `, ${pickedConj.chosen} ${pickedPron.chosen} ${pickedAdv.chosen} ${inflectedVerb} ${pickedSpatialPrep.chosen} ${relationTarget}`;
+  }
+
+  if (input.includeContrast) {
+    const contrastAdjCands = lexicon.scoreCandidateWordsForSlot({
+      pos: 'ADJ',
+      targetSig,
+      focusTerm: focusLemma,
+      contextTokens: [...contextTokens, adjWord].filter(Boolean),
+      polarity: 'contrast',
+      exclude: ['state_property', adjWord].filter(Boolean),
+      limit: 5,
+    });
+    const contrastPick = chooseDeterministicallyFromScored(contrastAdjCands, seed, 'contrast_adj', '');
+    if (contrastPick.chosen && contrastPick.score >= 3.0) {
+      const contrastConjCands = lexicon.scoreCandidateWordsForSlot({
+        pos: 'CONJ',
+        roleTag: 'contrast',
+        limit: 4,
+      });
+      const pickedContrastConj = chooseDeterministicallyFromScored(contrastConjCands, seed, 'contrast_conj', 'yet');
+      recordDecision('contrast_conj', 'CONJ', pickedContrastConj.chosen, pickedContrastConj.score, 'yggdrasil-scored', pickedContrastConj.topAlternatives);
+      recordDecision('contrast_adj', 'ADJ', contrastPick.chosen, contrastPick.score, 'yggdrasil-scored', contrastPick.topAlternatives);
+      clause1 += `, ${pickedContrastConj.chosen} it is not ${contrastPick.chosen}`;
+    }
+  }
+
+  clauses.push(`${clause1}.`);
+  const affinityEvidence: Array<{ token: string; sig: string; weight: number }> = [];
+  for (const a of affinities.slice(0, 3)) {
+    for (const c of a.contributors.slice(0, 3)) {
+      affinityEvidence.push({ token: c.token, sig: a.sig, weight: c.weight });
+    }
+  }
+
+  return {
+    text: clauses.join(' '),
+    clauses,
+    targetSig,
+    posUsed: ALL_NINE_LEXICAL_POS.filter((p) => posUsed.has(p)),
+    slotDecisions,
+    affinityEvidence,
+  };
+}
+
+export interface MultiSentenceSynthesisInput {
+  loreContextText?: string;
+  promptText?: string;
+  seed?: string | number;
+  focalTitle?: string;
+  maxSentences?: number;
+  tbdQuestions?: readonly string[];
+}
+
+export interface MultiSentenceSynthesisResult {
+  text: string;
+  sentences: string[];
+  detectedEntities: Array<{ name: string; sig: string; category: string }>;
+  lexicalProfiles: YggdrasilWordProfile[];
+  textacyAnalysis?: TextacyProseAnalysis;
+  scoredSentence?: ScoredSentenceResult;
+  grammarSymbolsUsed: string[];
+}
+
+/**
+ * Combines Yggdrasil word/POS/SIG inheritance, Textacy multi-sentence extraction & coreference,
+ * and deterministic Tracery expansion into a multi-sentence grounded summary with zero hallucination.
+ */
+export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInput): MultiSentenceSynthesisResult {
+  const lexicon = getDefaultYggdrasilLexicon();
+  const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
+  const textacyAnalysis = input.promptText?.trim() ? analyzeProseWithTextacy(input.promptText) : undefined;
+  const focalNode = parsed?.document.nodes[0];
+
+  const candidateTerms: string[] = [];
+  if (input.focalTitle) candidateTerms.push(input.focalTitle);
+  if (focalNode?.label) candidateTerms.push(focalNode.label);
+  for (const ent of textacyAnalysis?.entities ?? []) {
+    if (!candidateTerms.includes(ent.name)) candidateTerms.push(ent.name);
+  }
+  for (const kt of textacyAnalysis?.keyterms ?? []) {
+    if (!candidateTerms.includes(kt.term)) candidateTerms.push(kt.term);
+  }
+
+  const profileMap = new Map<string, YggdrasilWordProfile>();
+  for (const term of candidateTerms) {
+    const prof = lexicon.lookupWordProfile(term, { contextText: input.promptText }) ??
+      (() => {
+        const words = term.trim().split(/\s+/);
+        const tail = words[words.length - 1] ?? '';
+        return tail.length >= 3 ? lexicon.lookupWordProfile(tail, { contextText: input.promptText }) : null;
+      })();
+    if (prof && !profileMap.has(prof.lemma)) {
+      profileMap.set(prof.lemma, prof);
+    }
+  }
+
+  const lexicalProfiles = Array.from(profileMap.values());
+  const detectedEntities = (textacyAnalysis?.entities ?? []).map((e) => ({
+    name: e.name,
+    sig: e.sig,
+    category: e.category,
+  }));
+
+  const primaryEnt = textacyAnalysis?.entities[0];
+  const primaryProf = lexicalProfiles[0];
+  const focusLabel = input.focalTitle ?? primaryEnt?.name ?? focalNode?.label ?? primaryProf?.lemma ?? 'Unknown';
+  const focusSig = primaryEnt?.sig ?? (focalNode?.type || undefined) ?? primaryProf?.sig ?? 'CPT';
+  const focusCat = primaryEnt?.category ?? getCategoryForSig(focusSig);
+  const focusHypernym = primaryProf?.hypernym ?? 'entity';
+  const focusGloss = primaryProf?.gloss ?? focalNode?.canonicalFacts?.description ?? `tracked under ${focusCat}`;
+  const meronymStr = primaryProf && primaryProf.meronyms.length > 0 ? primaryProf.meronyms.slice(0, 5).join(', ') : '';
+
+  const relationDescriptions: string[] = [];
+  for (const e of parsed?.document.edges ?? []) {
+    if (relationDescriptions.length >= 3) break;
+    relationDescriptions.push(`${e.source} ${e.relation.replace(/_/g, ' ')} ${e.target}`);
+  }
+  for (const t of textacyAnalysis?.svoTriples ?? []) {
+    if (relationDescriptions.length >= 4) break;
+    const desc = `${t.subject} ${t.predicate.replace(/_/g, ' ')} ${t.object}`;
+    if (!relationDescriptions.includes(desc)) relationDescriptions.push(desc);
+  }
+
+  const grammar = buildYggdrasilTraceryGrammar({
+    focusTerms: lexicalProfiles.map((p) => p.lemma),
+  });
+  const seed = input.seed ?? 42;
+  const sentences: string[] = [];
+  const used = new Set<string>();
+
+  const s1 = expandTraceryGrammar(grammar, 'idea_identity', seed, {
+    focus_term: focusLabel,
+    focus_sig: focusSig,
+    focus_category: focusCat,
+    focus_hypernym: focusHypernym,
+    focus_gloss: String(focusGloss),
+  });
+  sentences.push(s1.text);
+  s1.usedSymbols.forEach((sym) => used.add(sym));
+
+  if (meronymStr || relationDescriptions.length > 0) {
+    if (meronymStr) {
+      const s2 = expandTraceryGrammar(grammar, 'idea_parts', `${seed}-parts`, {
+        focus_term: focusLabel,
+        focus_meronyms: meronymStr,
+      });
+      sentences.push(s2.text);
+      s2.usedSymbols.forEach((sym) => used.add(sym));
+    }
+    if (relationDescriptions.length > 0) {
+      const s3 = expandTraceryGrammar(grammar, 'idea_relation', `${seed}-rel`, {
+        relation_chain: relationDescriptions.join('; '),
+      });
+      sentences.push(s3.text);
+      s3.usedSymbols.forEach((sym) => used.add(sym));
+    }
+  }
+
+  const maxS = Math.max(1, input.maxSentences ?? 4);
+  const scoredSentence =
+    focusLabel && focusLabel !== 'Unknown'
+      ? synthesizeScoredSentence({
+          focusTerm: focusLabel,
+          targetSig: focusSig,
+          promptText: input.promptText,
+          loreContextText: input.loreContextText,
+          seed,
+          maxClauses: 2,
+        })
+      : undefined;
+
+  if (scoredSentence && scoredSentence.text && sentences.length < maxS) {
+    sentences.push(scoredSentence.text);
+  }
+
+  if ((input.tbdQuestions?.length ?? 0) > 0 && sentences.length < maxS) {
+    sentences.push(`Open [TBD] frontier: ${input.tbdQuestions!.slice(0, 2).join('; ')}.`);
+  }
+
+  const clipped = sentences.slice(0, maxS);
+  return {
+    text: clipped.join(' '),
+    sentences: clipped,
+    detectedEntities,
+    lexicalProfiles,
+    ...(textacyAnalysis ? { textacyAnalysis } : {}),
+    ...(scoredSentence ? { scoredSentence } : {}),
+    grammarSymbolsUsed: Array.from(used),
+  };
 }

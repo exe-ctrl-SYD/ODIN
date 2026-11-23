@@ -20,6 +20,7 @@ import {
 } from '../apps/observatory/diagnostics.mjs';
 
 import {
+  ALL_NINE_LEXICAL_POS,
   ALL_RECOGNIZED_SIGILS,
   AiDirector,
   BdiAgentRuntime,
@@ -35,6 +36,7 @@ import {
   FactKind,
   FractalTopologyIndex,
   HtnPlannerExtension,
+  LORE_ENTRY_FLAGS,
   LORE_TEMPLATES,
   LORE_TEMPLATE_CATEGORIES,
   LeanReteEngine,
@@ -43,6 +45,8 @@ import {
   MetacognitiveRspEngine,
   MimirAfferentMemory,
   NodeBoundaryTable,
+  ODIN_CORE_SIGILS,
+  ODIN_RUNE_TEMPLATE,
   OsmoticBleedSystem,
   PERSONAL_RESEARCH_SIGILS,
   RESEARCH_SCIENCE_PACK,
@@ -64,6 +68,7 @@ import {
   collapseSuperpositions,
   combineChannels,
   compileLoreScriptProgram,
+  defaultRootSynsetForPos,
   formatConceptId,
   isConceptId,
   compileAfferentSensoryFrame,
@@ -88,6 +93,8 @@ import {
   createUnifiedCognitiveCore,
   deriveEntityComponentsOnRead,
   diffuseActiveRspOverGraph,
+  evaluateDatabaseCapStatus,
+  reconcileCanon,
   diffuseChannel,
   evalFuzzyMembership,
   evaluateCondition,
@@ -95,6 +102,7 @@ import {
   evaluateFuzzyRuleSet,
   executeLoreGraphQuery,
   extractCognitiveNode,
+  extractEntryFlags,
   extractUniversalContainer,
   findCommonParents,
   findGrandparents,
@@ -104,14 +112,18 @@ import {
   fuzzyNot,
   fuzzyOr,
   generateSyntheticGraphWalkTask,
+  generateUID,
   getComponentTemplatesFor,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
+  getLatestTemplateForSig,
+  getTemplateById,
   getTotalTemplateFieldCount,
   huginnNavigator,
   inferPosteriors,
   interveneAndInfer,
   listTemplateFields,
+  normalizeLexicalPos,
   parseCognitiveLidQueryDirective,
   parseLoreContext,
   projectCognitiveNodeForObserver,
@@ -145,16 +157,22 @@ import {
   resetDefaultYggdrasilLexicon,
   resolveEntityField,
   resolveRegisterExpression,
+  resolveSigil,
   runBlackboardCycle,
   runCoreCliArgs,
   runMctsSearch,
+  scanCardMissingTemplateFields,
+  scanLexicalSeedAndGlossGaps,
+  scanUnlinkedCardMentions,
   scoreDriveFuzzy,
   seedChannel,
   splitMix64Draw,
   topKInfluencedNodes,
   validateCardFieldsAgainstTemplate,
+  validateCardLinksAgainstTemplate,
   validateLexicalCardAgainstTemplate,
   validateLmProposalAgainstProprioception,
+  validateUID,
   weaveNornFate,
 } from '../packages/core/dist/index.js';
 import {
@@ -164,9 +182,12 @@ import {
   buildBlocksworldDomain,
   buildCladderBuiltInTasks,
   buildPlanBenchBuiltInTasks,
+  buildTargetedTemplateQuestionPrompt,
   buildTheoryOfMindBuiltInTasks,
+  buildYggdrasilTraceryGrammar,
   buildZebraLogicBuiltInTasks,
   computeCompressionMetrics,
+  enrichSynsetGapWithLoopback,
   expandTraceryGrammar,
   generateGroundedOrLoopback,
   getDefaultMimirMemory,
@@ -177,6 +198,8 @@ import {
   learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
+  resolvePronounCoreferences,
+  resolveTemplateFieldGapWithLoopback,
   runBabiLongTask,
   runCladderTask,
   runNeuroCognitiveGraphWalk,
@@ -184,6 +207,8 @@ import {
   runTheoryOfMindTask,
   runZebraLogicTask,
   synthesizeGroundedResponse,
+  synthesizeMultiSentenceResponse,
+  synthesizeScoredSentence,
   tagSentencePOS,
   verifyStripsPlan,
 } from '../packages/linguistics/dist/index.js';
@@ -202,11 +227,18 @@ import {
   validateSwarmBoundaryInvariants,
 } from '../packages/swarm/dist/index.js';
 import {
+  FRACTAL_WORKSPACE_TEMPLATES,
+  deleteFractalWorkspace,
+  listFractalWorkspaces,
   loadMimirMemoryFromDisk,
   loadWorldVaultFromDisk,
+  loadWorkspaceManifest,
   loadYggdrasilLexiconFromDisk,
+  resolveWorkspacePaths,
+  sanitizeWorkspaceSlug,
   saveMimirMemoryToDisk,
   saveWorldVaultToDisk,
+  saveWorkspaceManifest,
   saveYggdrasilLexiconToDisk,
 } from '../packages/core-store-json/dist/index.js';
 
@@ -1437,7 +1469,7 @@ test('Odin 13: Canonical 105 Lore Templates, 101 SIGs, storage fieldMeta enrichm
   assert.equal(Object.keys(MASTER_SIGILS).length, 80);
   assert.deepEqual(Object.keys(PERSONAL_RESEARCH_SIGILS).sort(), ['MOD', 'PER', 'REF']);
   assert.equal(Object.keys(TEMPLATE_LIBRARY_SIGILS).length, 18);
-  assert.equal(Object.keys(ALL_RECOGNIZED_SIGILS).length, 101);
+  assert.equal(Object.keys(ALL_RECOGNIZED_SIGILS).length, 102);
   assert.equal(Object.keys(CATALOG_V2.presets).length, 101);
   assert.equal(getTotalTemplateFieldCount(), 2970);
 
@@ -3568,42 +3600,42 @@ test('Unified Core Phase 7: Afferent Nervous System, Spatial Proprioception, Mim
         if (prompt.includes('JSON {"nodes"') || prompt.includes('Fix the JSON nodes object')) {
           reply = hasErr
             ? JSON.stringify({
-                nodes: [
-                  { id: 'F', states: ['yes', 'no'], parents: [], cpt: [20, 980] },
-                  { id: 'A', states: ['yes', 'no'], parents: ['F'], cpt: [900, 100, 100, 900] },
-                ],
-              })
+              nodes: [
+                { id: 'F', states: ['yes', 'no'], parents: [], cpt: [20, 980] },
+                { id: 'A', states: ['yes', 'no'], parents: ['F'], cpt: [900, 100, 100, 900] },
+              ],
+            })
             : JSON.stringify({
-                nodes: [{ id: 'F', states: ['yes', 'no'], parents: [], cpt: [20, 980] }],
-              });
+              nodes: [{ id: 'F', states: ['yes', 'no'], parents: [], cpt: [20, 980] }],
+            });
         } else {
           reply = hasErr
             ? JSON.stringify({
-                kind: 'prob',
-                rung: 'association',
-                treatment: '',
-                outcome: 'F',
-                state: 'yes',
-                treat: 'yes',
-                control: 'no',
-                evidence: 'A=yes',
-                do_expr: '',
-                factual: '',
-                expect: 'gt_half',
-              })
+              kind: 'prob',
+              rung: 'association',
+              treatment: '',
+              outcome: 'F',
+              state: 'yes',
+              treat: 'yes',
+              control: 'no',
+              evidence: 'A=yes',
+              do_expr: '',
+              factual: '',
+              expect: 'gt_half',
+            })
             : JSON.stringify({
-                kind: 'prob',
-                rung: 'counterfactual',
-                treatment: 'F',
-                outcome: 'F',
-                state: 'yes',
-                treat: 'yes',
-                control: 'no',
-                evidence: 'X=yes',
-                do_expr: '',
-                factual: '',
-                expect: 'gt_half',
-              });
+              kind: 'prob',
+              rung: 'counterfactual',
+              treatment: 'F',
+              outcome: 'F',
+              state: 'yes',
+              treat: 'yes',
+              control: 'no',
+              evidence: 'X=yes',
+              do_expr: '',
+              factual: '',
+              expect: 'gt_half',
+            });
         }
       }
 
@@ -4739,5 +4771,828 @@ test('Unified Core Phase 14: LoreScript v5.0 Unified Compiler, Organ Round-Trips
     assert.equal(loadedVault.cards[0].nuid, 'GW-ROOT');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Odin Phase 15: RUNE core SIG, v2.1 template defaults, whole-word SIG classification, links_to/flags, and Yggdrasil -> Textacy -> Tracery loop', () => {
+  try {
+    resetDefaultYggdrasilLexicon();
+
+    // 1. RUNE sovereign core SIG & UID validation (registered 3-4 letter SIGs only)
+    assert.ok(ODIN_CORE_SIGILS.RUNE);
+    assert.equal(ODIN_RUNE_TEMPLATE.id, 'odin-rune');
+    assert.equal(getTemplateById('odin-rune')?.sig, 'RUNE');
+    assert.equal(getDefaultTemplateForSig('RUNE')?.id, 'odin-rune');
+    assert.equal(validateUID('ODIN-RUNE-ROOT-FE-SYD').isValid, true);
+    assert.equal(validateUID('ODIN-DOC-TEST-FE-SYD').isValid, false);
+    const generatedRuneUid = generateUID({ world: 'ODIN', sigil: 'RUNE', creator: 'SYD', name: 'Root', mark: 'FE' });
+    assert.ok(generatedRuneUid.includes('-RUNE-'));
+    assert.equal(validateUID(generatedRuneUid).isValid, true);
+    assert.equal(resolveSigil('doc'), 'REF');
+    assert.equal(resolveSigil('food'), 'CUI');
+    assert.equal(resolveSigil('rune'), 'RUNE');
+
+    // 2. Word-boundary classifyEntitySig (never false-positive on STR/FLO/CON substrings or *-style phrases)
+    const tacoCls = classifyEntitySig({
+      title: 'Taco',
+      body: 'Mexican street food consisting of a folded tortilla filled with beef and salsa.',
+    });
+    assert.equal(tacoCls.sig, 'CUI');
+    assert.equal(
+      classifyEntitySig({
+        title: 'Taco',
+        tags: ['food'],
+        body: 'a type of Mexican-style taco.',
+      }).sig,
+      'CUI',
+    );
+
+    // 2b. Legacy Yggdrasil snapshot upgrades stale auto-hypernym stubs & restores missing seed roots
+    const legacyLex = new YggdrasilLexicalGraph({
+      version: 1,
+      synsets: [
+        {
+          id: 'entity.n.01',
+          lemma: 'entity',
+          pos: 'NOUN',
+          gloss: 'Something having distinct, independent existence.',
+          sig: 'CPT',
+          hypernymId: null,
+          hyponymIds: ['food.n.01'],
+          meronymPartIds: [],
+          holonymIds: [],
+          synonyms: [],
+          antonyms: [],
+          inflections: [],
+          tags: ['entity'],
+          contextCueTags: [],
+          status: 'verified',
+          provenance: 'seed',
+        },
+        {
+          id: 'food.n.01',
+          lemma: 'food',
+          pos: 'NOUN',
+          gloss: 'Taxonomic category containing concepts such as taco.',
+          sig: 'CPT',
+          hypernymId: 'entity.n.01',
+          hyponymIds: ['taco.n.01'],
+          meronymPartIds: [],
+          holonymIds: [],
+          synonyms: [],
+          antonyms: [],
+          inflections: [],
+          tags: ['auto-hypernym'],
+          contextCueTags: [],
+          status: 'verified',
+          provenance: 'loopback:slm',
+        },
+        {
+          id: 'taco.n.01',
+          lemma: 'taco',
+          pos: 'NOUN',
+          gloss: 'a type of Mexican-style taco.',
+          sig: 'CPT',
+          hypernymId: 'food.n.01',
+          hyponymIds: [],
+          meronymPartIds: [],
+          holonymIds: [],
+          synonyms: [],
+          antonyms: [],
+          inflections: ['tacos'],
+          tags: [],
+          contextCueTags: [],
+          status: 'verified',
+          provenance: 'loopback:slm',
+        },
+      ],
+    });
+    assert.equal(legacyLex.getSynset('food.n.01')?.sig, 'CUI');
+    assert.ok(legacyLex.getSynset('food.n.01')?.hyponymIds.includes('taco.n.01'));
+    assert.equal(legacyLex.lookupWordProfile('taco')?.sig, 'CUI');
+    assert.equal(legacyLex.getSynset('vehicle.n.01')?.sig, 'VEH');
+
+    // 3. Superseding v2.1 template defaults for FAU, FLO, RAC
+    assert.equal(getDefaultTemplateForSig('FAU')?.id, 'fauna-v2-1');
+    assert.equal(getDefaultTemplateForSig('FAU')?.id, getLatestTemplateForSig('FAU')?.id);
+    assert.equal(getDefaultTemplateForSig('FLO')?.id, 'flora-v2-1');
+    assert.equal(getDefaultTemplateForSig('RAC')?.id, 'race-v2-1');
+
+    // 4. Entry flags & template links_to validation
+    assert.ok(LORE_ENTRY_FLAGS.length >= 2);
+    const sampleFlagA = LORE_ENTRY_FLAGS[0];
+    const sampleFlagB = LORE_ENTRY_FLAGS[1];
+    const detectedFlags = extractEntryFlags(`Notes: ${sampleFlagA} and also ${sampleFlagB}.`);
+    assert.ok(detectedFlags.includes(sampleFlagA));
+    assert.ok(detectedFlags.includes(sampleFlagB));
+
+    const anchorField = listTemplateFields('odin-rune').find((f) => (f.field?.links_to?.length ?? 0) > 0);
+    assert.ok(anchorField, 'odin-rune template should expose at least one links_to field');
+    const linkChecks = validateCardLinksAgainstTemplate(
+      { sig: 'RUNE', templateId: 'odin-rune', fields: { [anchorField.slugKey]: 'ODIN-CPT-TEST-FE-SYD' } },
+      [
+        { targetNuid: 'ODIN-CPT-TEST-FE-SYD', targetSig: anchorField.field.links_to[0], fieldKey: anchorField.slugKey },
+        { targetNuid: 'ODIN-FAU-WOLF-FE-SYD', targetSig: 'FAU', fieldKey: anchorField.slugKey },
+      ],
+    );
+    assert.equal(linkChecks.length, 2);
+    assert.equal(linkChecks[0].ok, true);
+    assert.equal(linkChecks[1].ok, false);
+    assert.ok(linkChecks[1].warning && linkChecks[1].warning.includes('FAU'));
+
+    // 5. Self-upgrading Yggdrasil -> Textacy -> Tracery multi-sentence loop
+    const lexicon = getDefaultYggdrasilLexicon();
+    const tacoCommit = lexicon.commitLexicalProposal({
+      lemma: 'taco',
+      pos: 'NOUN',
+      hypernymId: 'food.n.01',
+      sig: 'CUI',
+      gloss: 'A folded tortilla filled with savory ingredients.',
+      meronymParts: ['tortilla', 'filling', 'salsa'],
+    });
+    assert.equal(tacoCommit.evaluation.ok, true);
+    const braiseCommit = lexicon.commitLexicalProposal({
+      lemma: 'braise',
+      pos: 'VERB',
+      hypernymId: 'act.v.01',
+      gloss: 'To fry lightly and then stew slowly in a closed container.',
+    });
+    assert.equal(braiseCommit.evaluation.ok, true);
+
+    const tacoProfile = lexicon.lookupWordProfile('tacos');
+    assert.ok(tacoProfile);
+    assert.equal(tacoProfile.lemma, 'taco');
+    assert.equal(tacoProfile.sig, 'CUI');
+
+    const posTokens = tagSentencePOS('Chefs braise fresh tacos.');
+    const braiseTok = posTokens.find((t) => t.lemma === 'braise' || t.lower === 'braise');
+    const tacosTok = posTokens.find((t) => t.lemma === 'taco' || t.lower === 'tacos');
+    assert.equal(braiseTok?.pos, 'VERB');
+    assert.equal(tacosTok?.pos, 'NOUN');
+
+    const coref = resolvePronounCoreferences([
+      'Tacos are street food.',
+      'They stay warm.',
+      'It tastes crisp.',
+    ]);
+    assert.ok((coref.get(1) ?? '').toLowerCase().includes('taco'));
+    assert.ok((coref.get(2) ?? '').toLowerCase().includes('taco'));
+
+    const proseAnalysis = analyzeProseWithTextacy(
+      'Tacos are traditional street food. They contain tortilla, filling, and salsa. It tastes delicious.',
+    );
+    const tacoEntity = proseAnalysis.entities.find((e) => e.name.toLowerCase().includes('taco'));
+    assert.ok(tacoEntity, 'Textacy should detect taco/tacos using Yggdrasil CUI noun knowledge');
+    assert.equal(tacoEntity.sig, 'CUI');
+    assert.equal(Object.keys(tacoEntity.fields ?? {}).some((k) => k.startsWith('fac_')), false);
+
+    const dynGrammar = {
+      cui_word: ['#lex:CUI.sig#'],
+      cui_cap: ['#lex:CUI.sig.capitalize#'],
+      verb_word: ['#lex:VERB.pos#'],
+      taco_def: ['#lex:taco.gloss#'],
+      act: ['run'],
+      past_act: ['#act.ed#'],
+    };
+    assert.equal(expandTraceryGrammar(dynGrammar, 'taco_def', 1).text, 'A folded tortilla filled with savory ingredients.');
+    const cuiExpanded = expandTraceryGrammar(dynGrammar, 'cui_word', 2).text;
+    assert.ok(cuiExpanded.length > 0 && !cuiExpanded.startsWith('(('), `Expected valid CUI pool expansion, got ${cuiExpanded}`);
+    const cuiCapExpanded = expandTraceryGrammar(dynGrammar, 'cui_cap', 2).text;
+    assert.ok(/^[A-Z]/.test(cuiCapExpanded) && !cuiCapExpanded.startsWith('(('), `Expected capitalized CUI pool expansion, got ${cuiCapExpanded}`);
+    const verbExpanded = expandTraceryGrammar(dynGrammar, 'verb_word', 3).text;
+    assert.ok(verbExpanded.length > 0 && !verbExpanded.startsWith('(('), `Expected valid VERB pool expansion, got ${verbExpanded}`);
+    assert.equal(expandTraceryGrammar(dynGrammar, 'past_act', 4).text, 'ran');
+
+    const builtGrammar = buildYggdrasilTraceryGrammar({ focusTerms: ['taco'] });
+    assert.ok(Array.isArray(builtGrammar.ygg_sig_cui) && builtGrammar.ygg_sig_cui.includes('taco'));
+    assert.deepEqual(builtGrammar.taco_gloss, ['A folded tortilla filled with savory ingredients.']);
+
+    const multiSynth = synthesizeMultiSentenceResponse({
+      promptText: 'Tacos are traditional street food. They contain salsa and filling. It tastes crisp.',
+    });
+    assert.ok(multiSynth.sentences.length >= 2);
+    assert.ok(multiSynth.detectedEntities.some((e) => e.sig === 'CUI'));
+    assert.ok(multiSynth.text.includes('CUI'));
+  } finally {
+    resetDefaultYggdrasilLexicon();
+  }
+});
+
+test('Odin Phase 16: Anti-circular gloss guard, stageOnly whisper preview, and active whisper vault persistence', async () => {
+  try {
+    resetDefaultYggdrasilLexicon();
+    const lex = getDefaultYggdrasilLexicon();
+
+    // 1. Circular / low-info gloss rejection
+    const circularRes = await learnUnknownConceptLoop('taco', {
+      forceRefresh: true,
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'food',
+        definition: 'a type of Mexican-style taco.',
+      },
+    });
+    assert.equal(circularRes.status, 'rejected_by_verifier');
+    assert.ok((circularRes.violations ?? []).some((v) => v.toLowerCase().includes('circular')));
+
+    // 2. stageOnly returns staged_for_review with resolved SIG without mutating Yggdrasil
+    const countBefore = lex.size;
+    const stagedRes = await learnUnknownConceptLoop('glacier', {
+      stageOnly: true,
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'ice',
+        definition: 'A slow-moving river of dense persistent ice formed over many years.',
+        meronyms: ['ice', 'crevasse'],
+      },
+    });
+    assert.equal(stagedRes.status, 'staged_for_review');
+    assert.equal(stagedRes.pos, 'NOUN');
+    assert.equal(lex.size, countBefore, 'stageOnly must not commit synsets into Yggdrasil');
+
+    const foodStaged = await learnUnknownConceptLoop('risotto', {
+      stageOnly: true,
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'food',
+        definition: 'A northern Italian rice dish cooked gradually with broth until creamy.',
+        meronyms: ['rice', 'broth'],
+      },
+    });
+    assert.equal(foodStaged.status, 'staged_for_review');
+    assert.equal(foodStaged.sig, 'CUI');
+
+    // 3. saveWorldVaultToDisk / loadWorldVaultFromDisk preserves active whispers and omits dismissed ones
+    const eng = createEngine();
+    eng.commands.whisper.raise({ id: 'w-keep', actor: 'ygg', message: '[LEXICAL_GAP] term="risotto"' });
+    eng.commands.whisper.raise({ id: 'w-drop', actor: 'ygg', message: '[LEXICAL_GAP] term="old"' });
+    eng.commands.whisper.dismiss({ actor: 'creator:odin', whisperId: 'w-drop' });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-whisper-vault-'));
+    try {
+      const vp = path.join(tmpDir, 'vault.json');
+      saveWorldVaultToDisk(vp, eng.store.getWorld('default'));
+      const loaded = loadWorldVaultFromDisk(vp);
+      assert.ok(loaded && Array.isArray(loaded.whispers));
+      assert.equal(loaded.whispers.length, 1);
+      assert.equal(loaded.whispers[0].id, 'w-keep');
+      assert.equal(loaded.whispers[0].dismissed, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    resetDefaultYggdrasilLexicon();
+  }
+});
+
+test('Odin Phase 17: Question-driven epistemic gap scanner, seeded gloss closure, and targeted SIG template resolution', async () => {
+  try {
+    resetDefaultYggdrasilLexicon();
+    const lex = getDefaultYggdrasilLexicon();
+    const engine = createEngine({ store: createInMemoryStore() });
+
+    const orgFields = listTemplateFields('organization');
+    const linksField = orgFields.find((f) => (f.field.questions?.length ?? 0) > 0 && (f.field.links_to?.length ?? 0) > 0);
+    const questionOnlyField = orgFields.find(
+      (f) => (f.field.questions?.length ?? 0) > 0 && (f.field.links_to?.length ?? 0) === 0,
+    );
+    const plainDescField = orgFields.find(
+      (f) =>
+        (f.field.questions?.length ?? 0) === 0 &&
+        (f.field.links_to?.length ?? 0) === 0 &&
+        Boolean(f.field.description),
+    );
+    const populatedField = orgFields.find((f) => f !== linksField && f !== questionOnlyField && f !== plainDescField);
+    assert.ok(linksField && questionOnlyField, 'organization template should expose both links_to and question-only fields');
+
+    const guild = engine.commands.card.create({
+      actor: 'creator:odin',
+      mode: 'discovery',
+      card: {
+        nuid: 'ODIN-ORG-GUILD-FE-SYD',
+        title: 'Clockwork Guild',
+        sig: 'ORG',
+        templateId: 'organization',
+        content: 'Collaborates with [[Missing Citadel]] and [[Known Node]]. Works on constructor and toString prototypes.',
+        fields: {
+          ...(populatedField ? { [populatedField.path]: 'Populated alias value' } : {}),
+          ...(plainDescField ? { [plainDescField.slugKey]: '[TBD: Explicit urgency check?]' } : {}),
+        },
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:odin',
+      mode: 'discovery',
+      card: {
+        nuid: 'ODIN-CPT-KNOWN-FE-SYD',
+        title: 'Known Node',
+        sig: 'CPT',
+        content: 'Already exists in vault.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:odin',
+      mode: 'discovery',
+      card: {
+        nuid: 'ODIN-SEX-SHAD-FE-SYD',
+        title: 'Restricted Shadow Card',
+        sig: 'SEX',
+        templateId: 'sexuality-profile',
+        content: 'Should remain hidden while shadowEnabled is false.',
+      },
+    });
+
+    // 1. Priority ordering, alias dedup, shadowEnabled:false blocking, maxPerCard cap, and unlinked [[refs]]
+    const epistemic = engine.queries.tbd.epistemicGaps({
+      observer: 'creator:odin',
+      role: 'creator',
+      maxPerCard: 4,
+      maxTotal: 25,
+    });
+    const guildGaps = epistemic.missingTemplateFields.filter((g) => g.cardNuid === guild.nuid);
+    assert.ok(guildGaps.length > 0 && guildGaps.length <= 4, 'maxPerCard=4 must cap missing fields per card');
+    if (plainDescField) {
+      assert.equal(guildGaps[0].fieldPath, plainDescField.path, 'explicit [TBD] must rank highest (priority 100)');
+      assert.equal(guildGaps[0].priority, 100);
+      assert.equal(guildGaps[0].reason, 'explicit_tbd');
+    }
+    assert.ok(guildGaps.some((g) => g.fieldPath === linksField.path), 'missing links_to+question field should surface');
+    if (populatedField) {
+      assert.equal(
+        guildGaps.some((g) => g.fieldPath === populatedField.path),
+        false,
+        'already-populated dotted path or slug alias must not be re-asked',
+      );
+    }
+    assert.equal(
+      epistemic.missingTemplateFields.some((g) => g.cardNuid === 'ODIN-SEX-SHAD-FE-SYD'),
+      false,
+      'shadow template fields must be excluded when shadowEnabled is false',
+    );
+    assert.deepEqual(
+      epistemic.unlinkedMentions.map((u) => u.targetRef),
+      ['Missing Citadel'],
+      'scanUnlinkedCardMentions must surface [[Missing Citadel]] and skip existing [[Known Node]]',
+    );
+    const frontierLegacy = engine.queries.tbd.frontier({ observer: 'creator:odin', role: 'creator' });
+    assert.ok(Array.isArray(frontierLegacy), 'legacy tbd.frontier query remains intact');
+
+    // 2. Direct single-pass scanner helpers
+    const unlinkedDirect = scanUnlinkedCardMentions([guild], { maxTotal: 5 });
+    assert.ok(unlinkedDirect.some((u) => u.targetRef === 'Missing Citadel'));
+    const perCard1 = scanCardMissingTemplateFields([guild], { shadowEnabled: false, maxPerCard: 1, maxTotal: 10 });
+    assert.equal(perCard1.length, 1);
+
+    // 3. Yggdrasil stub discovery, template question lookup, frequency ranking & prototype-safe tokenization
+    lex.commitLexicalProposal({
+      lemma: 'sampleword',
+      pos: 'NOUN',
+      hypernymId: 'entity.n.01',
+      gloss: 'A test noun made of unseededpart components.',
+      meronymParts: ['unseededpart'],
+    });
+    const seedScan = scanLexicalSeedAndGlossGaps(lex, [guild], {
+      maxSynsetGaps: 20,
+      maxGlossGaps: 40,
+      includeSeedGlosses: true,
+      includeVaultProse: true,
+    });
+    const partStub = seedScan.synsetGaps.find((g) => g.synsetId.endsWith('.part'));
+    assert.ok(partStub, 'should detect .part placeholder synset stub');
+    const lexTemplateDefQ = YGGDRASIL_LEXICAL_TEMPLATE.sections[0].fields.find((f) => f.id === 'definition')?.questions?.[0];
+    assert.ok(lexTemplateDefQ && partStub.question.includes(lexTemplateDefQ), 'stub gap must reuse YGGDRASIL_LEXICAL_TEMPLATE question');
+
+    const surfaceGap = seedScan.glossClosureGaps.find((g) => g.term === 'surface');
+    assert.ok(surfaceGap && surfaceGap.frequency >= 5, 'high-frequency undefined seed word "surface" must appear near top');
+    assert.equal(seedScan.glossClosureGaps[0].frequency >= surfaceGap.frequency, true, 'glossClosureGaps must be sorted frequency-descending');
+
+    // 4. Targeted SIG template prompt & loopback resolution (staged without mutating card)
+    const targetGap = guildGaps.find((g) => g.fieldPath === linksField.path) ?? guildGaps[0];
+    const promptPkg = buildTargetedTemplateQuestionPrompt(targetGap, '@LORE_CONTEXT 1\nnode [[ODIN-ORG-GUILD-FE-SYD]]');
+    assert.ok(promptPkg.prompt.includes('@LORE_CONTEXT 1'));
+    assert.ok(promptPkg.prompt.includes(targetGap.questions[0]));
+
+    const unknownRes = await resolveTemplateFieldGapWithLoopback(targetGap, {
+      loreContextText: '@LORE_CONTEXT 1',
+      manualCandidate: { value: 'UNKNOWN', confidence: 0 },
+    });
+    assert.equal(unknownRes.ok, false);
+    assert.equal(unknownRes.status, 'unresolved');
+
+    const stagedFieldRes = await resolveTemplateFieldGapWithLoopback(targetGap, {
+      loreContextText: '@LORE_CONTEXT 1',
+      manualCandidate: {
+        value: 'Master Horologist',
+        linkedTargets: ['Master Horologist'],
+        confidence: 0.9,
+        reasoning: 'Inferred from guild context',
+      },
+    });
+    assert.equal(stagedFieldRes.ok, true);
+    assert.equal(stagedFieldRes.status, 'staged_for_review');
+    assert.deepEqual(stagedFieldRes.linkedTargets, ['Master Horologist']);
+
+    // 5. Synset enrichment anti-circular validation & non-mutation
+    const stubSyn = lex.getSynset(partStub.synsetId);
+    assert.ok(stubSyn);
+    const circEnrich = await enrichSynsetGapWithLoopback(stubSyn, partStub, {
+      manualCandidate: { definition: `a kind of ${stubSyn.lemma}` },
+    });
+    assert.equal(circEnrich.ok, false);
+    assert.equal(circEnrich.status, 'rejected');
+
+    const goodEnrich = await enrichSynsetGapWithLoopback(stubSyn, partStub, {
+      manualCandidate: {
+        hypernym: 'object',
+        definition: 'A distinct structural component belonging to a mechanical assembly.',
+        meronyms: ['pin', 'casing'],
+      },
+    });
+    assert.equal(goodEnrich.ok, true);
+    assert.equal(goodEnrich.status, 'staged_for_review');
+    assert.equal(lex.getSynset(stubSyn.id)?.gloss, stubSyn.gloss, 'enrichSynsetGapWithLoopback must not mutate synset before approval');
+  } finally {
+    resetDefaultYggdrasilLexicon();
+  }
+});
+
+test('Odin Phase 18: 9-POS Yggdrasil, empirical positive/negative antonym affinity, drift guards, 9-POS Textacy, scored Tracery synthesis & fractal workspaces', async () => {
+  try {
+    resetDefaultYggdrasilLexicon();
+    const lex = getDefaultYggdrasilLexicon();
+
+    // 1. All 9 Word Types & PREP/ADP normalization + Tracery pool queries
+    assert.equal(ALL_NINE_LEXICAL_POS.length, 9);
+    assert.equal(normalizeLexicalPos('prep'), 'ADP');
+    assert.equal(normalizeLexicalPos('preposition'), 'ADP');
+    assert.equal(normalizeLexicalPos('exclamation'), 'INTJ');
+    for (const p of ALL_NINE_LEXICAL_POS) {
+      assert.ok(lex.queryLexicalPool(`${p}.pos`).length > 0, `Expected non-empty seeded pool for ${p}`);
+    }
+    assert.ok(lex.queryLexicalPool('PREP.pos').includes('with'));
+    assert.ok(lex.queryLexicalPool('INTJ.pos').includes('hark'));
+
+    const intjCommit = lex.commitLexicalProposal({
+      lemma: 'eureka',
+      pos: 'INTJ',
+      gloss: 'Interjection celebrating a sudden verified discovery.',
+      hypernymId: defaultRootSynsetForPos('INTJ'),
+    });
+    assert.equal(intjCommit.evaluation.ok, true);
+    assert.equal(intjCommit.committedSynset?.id, 'eureka.i.01');
+
+    // 2. Smooth Vocabulary Affinity + Cross-Category Neighbor Spill + Antonym Negative Weights + Verb CHP Guard
+    const alderCls = classifyEntitySig({
+      title: 'alder',
+      body: 'An alder is a type of tree with bark, branches, and leaves.',
+      pos: 'NOUN',
+    });
+    assert.equal(alderCls.sig, 'FLO');
+    assert.ok(
+      alderCls.affinityBreakdown?.some((b) => b.sig === 'FLO' && b.topWords.some((w) => ['tree', 'bark', 'leaves', 'branch'].includes(w.token))),
+      'Expected FLO affinityBreakdown driven by oak/tree/leaf cohort words',
+    );
+    assert.ok(
+      alderCls.affinityBreakdown?.some((b) => b.sig === 'ECO' && b.neighborScore > 0),
+      'Expected FLO affinity to softly lift related neighbor ECO',
+    );
+
+    const beforeCanopyScore = lex.scoreTextSigAffinities('a tall frond under the canopy').find((a) => a.sig === 'FLO')?.score ?? 0;
+    lex.commitLexicalProposal({
+      lemma: 'fern',
+      pos: 'NOUN',
+      sig: 'FLO',
+      hypernymId: 'plant.n.01',
+      gloss: 'Seedless vascular plant with feathery frond leaves thriving beneath a shaded canopy.',
+      meronymParts: ['frond', 'rhizome'],
+      materializeMeronymStubs: false,
+    });
+    lex.commitLexicalProposal({
+      lemma: 'redwood',
+      pos: 'NOUN',
+      sig: 'FLO',
+      hypernymId: 'tree.n.01',
+      gloss: 'Towering coastal tree forming an elevated evergreen frond canopy.',
+      materializeMeronymStubs: false,
+    });
+    const afterCanopyScore = lex.scoreTextSigAffinities('a tall frond under the canopy').find((a) => a.sig === 'FLO')?.score ?? 0;
+    assert.ok(afterCanopyScore > beforeCanopyScore, 'Adding new FLO entries mentioning frond/canopy must increase empirical FLO weight');
+
+    const oppAff = lex.scoreTextSigAffinities('A metallic synthetic apparatus');
+    const floAff = oppAff.find((a) => a.sig === 'FLO');
+    assert.ok(floAff && floAff.antonymPenalty > 0 && floAff.antonymPenalties.length > 0, 'metallic/synthetic must apply negative antonym penalty against FLO');
+
+    for (const verbWord of ['surface', 'action', 'supporting']) {
+      const vCls = classifyEntitySig({ title: verbWord, body: `${verbWord} executes a physical operation.`, pos: 'VERB' });
+      assert.notEqual(vCls.sig, 'CHP', `Verb "${verbWord}" must not misclassify into CHP`);
+    }
+
+    // 3. Context-Drift Hardening & Gated Stubs
+    const bleedRes = await learnUnknownConceptLoop('pork', {
+      contextProse: 'Seed "bacon" (NOUN): A type of food consisting mainly of lean meat (usually pork) with a crispy skin.',
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'food',
+        definition: 'A type of food consisting mainly of lean meat with a crispy skin.',
+      },
+    });
+    assert.equal(bleedRes.status, 'rejected_by_verifier');
+    assert.ok((bleedRes.violations ?? []).some((v) => v.toLowerCase().includes('bleed')));
+
+    const metaRes = await learnUnknownConceptLoop('ham_drift_test', {
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'food',
+        definition: 'a noun or verb that represents a specific object.',
+      },
+    });
+    assert.equal(metaRes.status, 'rejected_by_verifier');
+    assert.ok((metaRes.violations ?? []).some((v) => v.toLowerCase().includes('meta-placeholder')));
+
+    const slmCommit = await learnUnknownConceptLoop('compost_test', {
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'matter',
+        definition: 'Decayed organic plant material used to enrich garden soil.',
+        meronyms: ['noun', 'verb', 'humus_layer'],
+      },
+    });
+    assert.equal(slmCommit.status, 'learned_and_committed');
+    assert.equal(lex.listSynsets().some((s) => s.id.endsWith('.part')), false, 'SLM learning must not spawn .part stub synsets');
+
+    // Manual stub with .part must NOT leak fake "phase" / "taxonomic" words into glossClosureGaps
+    lex.commitLexicalProposal({
+      lemma: 'sprocket_demo',
+      pos: 'NOUN',
+      hypernymId: 'entity.n.01',
+      gloss: 'Toothed wheel engaging a chain.',
+      meronymParts: ['unseededtooth'],
+    });
+    const stubScan = scanLexicalSeedAndGlossGaps(lex, [], { maxSynsetGaps: 15, maxGlossGaps: 60 });
+    assert.equal(stubScan.glossClosureGaps.some((g) => g.term === 'phase'), false);
+    assert.equal(stubScan.glossClosureGaps.some((g) => g.term === 'taxonomic'), false);
+
+    // 4. Full 9-POS Textacy Parsing & Dynamic Coverage Improvement
+    const sample9Pos = 'Hark! An oak is a sturdy tree with bark, branches, and leaves, and it thrives steadily in the valley.';
+    const analysis9 = analyzeProseWithTextacy(sample9Pos);
+    for (const p of ALL_NINE_LEXICAL_POS) {
+      assert.ok((analysis9.posDistribution?.[p] ?? 0) >= 1, `Expected ${p} detected in 9-POS sentence`);
+    }
+    assert.ok(analysis9.prepositionalPhrases?.some((pp) => pp.preposition === 'with' && pp.semanticRole === 'compositional'));
+    assert.ok(analysis9.prepositionalPhrases?.some((pp) => pp.preposition === 'in' && pp.semanticRole === 'spatial'));
+    assert.ok(analysis9.clauseRelations?.some((cr) => cr.conjunction === 'and' && cr.relationType === 'additive'));
+    assert.ok(analysis9.adverbialModifiers?.some((am) => am.adverb === 'steadily' && am.target === 'thrive'));
+    assert.ok(analysis9.interjections?.some((ij) => ij.word === 'hark'));
+    const oakTaxon = analysis9.taxonomicAssertions?.find((ta) => ta.subject.toLowerCase() === 'oak');
+    assert.ok(oakTaxon, 'Should extract taxonomic assertion for oak');
+    assert.equal(oakTaxon.hypernym, 'tree');
+    assert.equal(oakTaxon.inferredSig, 'FLO');
+    assert.ok(oakTaxon.parts.includes('bark') && oakTaxon.parts.includes('branches') && oakTaxon.parts.includes('leaves'));
+
+    const unseenSent = 'Golden citrus shrubs flourish briskly amidst quiet hillsides.';
+    const beforeCov = analyzeProseWithTextacy(unseenSent).lexicalCoverage?.groundedTokens ?? 0;
+    lex.commitLexicalProposal({ lemma: 'citrus', pos: 'NOUN', sig: 'FLO', hypernymId: 'plant.n.01', gloss: 'Aromatic fruiting tree or shrub genus.', materializeMeronymStubs: false });
+    lex.commitLexicalProposal({ lemma: 'briskly', pos: 'ADV', hypernymId: defaultRootSynsetForPos('ADV'), gloss: 'In an energetic, quick manner.' });
+    lex.commitLexicalProposal({ lemma: 'amidst', pos: 'ADP', hypernymId: defaultRootSynsetForPos('ADP'), gloss: 'Surrounded by or in the middle of.', tags: ['spatial'] });
+    const afterAnalysis = analyzeProseWithTextacy(unseenSent);
+    assert.ok((afterAnalysis.lexicalCoverage?.groundedTokens ?? 0) > beforeCov, 'Teaching new words across POS types must increase Textacy coverage');
+    assert.ok(tagSentencePOS(unseenSent).some((t) => t.lower === 'amidst' && t.pos === 'ADP' && t.fromYggdrasil));
+
+    // 5. Affinity-Scored Tracery 9-POS Sentence Synthesis (Deterministic + Antonym Negative Penalty)
+    const gram9 = buildYggdrasilTraceryGrammar();
+    for (const key of ['ygg_noun', 'ygg_pron', 'ygg_verb', 'ygg_adj', 'ygg_adv', 'ygg_prep', 'ygg_conj', 'ygg_det', 'ygg_intj']) {
+      assert.ok(Array.isArray(gram9[key]) && gram9[key].length > 0, `Tracery grammar missing ${key}`);
+    }
+    const prepExpanded = expandTraceryGrammar({ o: ['#lex:PREP.pos#'] }, 'o', 7);
+    assert.ok(!prepExpanded.text.includes('((lex:'));
+    const scoredAdjExpanded = expandTraceryGrammar({ o: ['#lex:score:ADJ:FLO#'] }, 'o', 9);
+    assert.ok(['sturdy', 'leafy', 'wooden'].includes(scoredAdjExpanded.text), `Expected FLO adjective from #lex:score:ADJ:FLO#, got ${scoredAdjExpanded.text}`);
+
+    const synthA = synthesizeScoredSentence({ focusTerm: 'oak', seed: 42, includeInterjection: true, includeContrast: true });
+    const synthB = synthesizeScoredSentence({ focusTerm: 'oak', seed: 42, includeInterjection: true, includeContrast: true });
+    assert.equal(synthA.text, synthB.text, 'Scored Tracery synthesis must be deterministic for fixed seed');
+    assert.equal(synthA.targetSig, 'FLO');
+    assert.ok(synthA.posUsed.length >= 8, `Expected >= 8 POS used in comprehensive sentence, got ${synthA.posUsed.length}`);
+    const leadAdjDecision = synthA.slotDecisions.find((d) => d.slot === 'lead_adj');
+    assert.ok(leadAdjDecision && !['fragile', 'metallic', 'synthetic'].includes(leadAdjDecision.chosen));
+    const contrastAdjDecision = synthA.slotDecisions.find((d) => d.slot === 'contrast_adj');
+    assert.ok(contrastAdjDecision, 'includeContrast should select a contrast antonym via negative/contrast polarity');
+
+    // 6. Fractal Subject Workspaces Persistence & Path Safety
+    assert.ok(FRACTAL_WORKSPACE_TEMPLATES.length >= 6);
+    assert.equal(sanitizeWorkspaceSlug('../../etc/passwd'), 'etc-passwd');
+    const tmpWsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-fractal-ws-'));
+    try {
+      const defPaths = resolveWorkspacePaths(tmpWsRoot, 'default');
+      assert.equal(defPaths.isDefault, true);
+      const botPaths = resolveWorkspacePaths(tmpWsRoot, 'Botany Research!');
+      assert.equal(botPaths.id, 'botany-research');
+      assert.equal(botPaths.isDefault, false);
+
+      const eng = createEngine();
+      saveWorldVaultToDisk(botPaths.vaultPath, eng.store.getWorld('default'));
+      saveYggdrasilLexiconToDisk(botPaths.lexiconPath, lex.exportSnapshot());
+      saveWorkspaceManifest(botPaths.manifestPath, {
+        version: 1,
+        id: botPaths.id,
+        name: 'Botany Research',
+        subject: 'Flora & Ecosystems',
+        templateId: 'natural-sciences',
+        lexiconMode: 'seeded-9pos',
+        createdAt: '2026-11-23T00:00:00.000Z',
+        updatedAt: '2026-11-23T00:00:00.000Z',
+      });
+
+      const loadedMan = loadWorkspaceManifest(botPaths.manifestPath);
+      assert.equal(loadedMan?.name, 'Botany Research');
+      const wsList = listFractalWorkspaces(tmpWsRoot);
+      assert.equal(wsList.some((w) => w.id === 'default' && w.isDefault), true);
+      const botEntry = wsList.find((w) => w.id === 'botany-research');
+      assert.ok(botEntry && botEntry.synsetCount >= 180);
+      assert.equal(deleteFractalWorkspace(tmpWsRoot, 'default'), false);
+      assert.equal(deleteFractalWorkspace(tmpWsRoot, 'botany-research'), true);
+      assert.equal(listFractalWorkspaces(tmpWsRoot).some((w) => w.id === 'botany-research'), false);
+    } finally {
+      fs.rmSync(tmpWsRoot, { recursive: true, force: true });
+    }
+  } finally {
+    resetDefaultYggdrasilLexicon();
+  }
+});
+
+test('Odin Phase 19: Function-word hypernym guard, Mimir Canon Reconciliation (reparent/re-SIG/auto-link/append/contradiction/whisper fact-check) & database cap guards', async () => {
+  try {
+    resetDefaultYggdrasilLexicon();
+    const lex = getDefaultYggdrasilLexicon();
+
+    // 1. Closed-class function word hypernym guard in learnUnknownConceptLoop
+    const learnedLing = await learnUnknownConceptLoop('linguistics', {
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'the study and',
+        definition: 'The study and analysis of human language, grammar, vocabulary, syntax, semantics, and phonetics.',
+        synonyms: ['language studies'],
+      },
+    });
+    assert.equal(learnedLing.status, 'learned_and_committed');
+    assert.equal(Boolean(lex.getSynset('and.n.01')), false, 'Function word "and" must never become a noun hypernym stub');
+
+    // 2. SIG classification: academic "study" + language cues classify as LAN (not INT)
+    const lingCls = classifyEntitySig({
+      title: 'linguistics',
+      body: 'The study and analysis of the language used in a particular context, including grammar rules, vocabulary, syntax, semantics, phonetics, and cultural aspects.',
+      pos: 'NOUN',
+    });
+    assert.equal(lingCls.sig, 'LAN', `Expected linguistics to classify as LAN, got ${lingCls.sig}`);
+
+    // 3. Mimir Canon Reconciliation across stubs, reparenting, re-SIG, pinned SIG, auto-link, append, contradiction & staged whispers
+    lex.commitLexicalProposal({
+      targetSynsetId: 'and.n.01',
+      lemma: 'and',
+      pos: 'NOUN',
+      sig: 'INT',
+      hypernymId: 'entity.n.01',
+      gloss: 'Taxonomic category containing concepts such as linguistics.',
+      tags: ['auto-hypernym'],
+      materializeMeronymStubs: false,
+      overwrite: true,
+    });
+    lex.commitLexicalProposal({
+      targetSynsetId: 'linguistics.n.01',
+      lemma: 'linguistics',
+      pos: 'NOUN',
+      sig: 'INT',
+      hypernymId: 'and.n.01',
+      gloss: 'The study and analysis of human language, grammar, syntax, semantics, and phonetics.',
+      synonyms: ['language studies'],
+      materializeMeronymStubs: false,
+      overwrite: true,
+    });
+    lex.commitLexicalProposal({
+      targetSynsetId: 'phonetics.n.01',
+      lemma: 'phonetics',
+      pos: 'NOUN',
+      sig: 'LAN',
+      hypernymId: 'entity.n.01',
+      gloss: 'Branch of language science dealing with speech sounds.',
+      materializeMeronymStubs: false,
+      overwrite: true,
+    });
+    lex.commitLexicalProposal({
+      targetSynsetId: 'language.n.01',
+      lemma: 'language',
+      pos: 'NOUN',
+      sig: 'LAN',
+      hypernymId: 'entity.n.01',
+      gloss: 'Structured human communication system of words, grammar, syntax, and speech.',
+      materializeMeronymStubs: false,
+      overwrite: true,
+    });
+
+    const eng = createEngine();
+    eng.commands.card.create({
+      actor: 'creator:odin',
+      card: {
+        nuid: 'CONCEPT:linguistics.01',
+        title: 'linguistics',
+        sig: 'INT',
+        type: 'INT',
+        templateId: 'interior',
+        tags: ['concept'],
+        content: 'The study and analysis of language, including grammar, syntax, semantics, and phonetics.',
+        fields: {
+          cpt_synset_id: 'linguistics.n.01',
+          cpt_hypernym: 'and.n.01',
+          cpt_synonyms: '',
+        },
+      },
+    });
+    eng.commands.card.create({
+      actor: 'creator:odin',
+      card: {
+        nuid: 'CONCEPT:language.01',
+        title: 'language',
+        sig: 'LAN',
+        type: 'LAN',
+        templateId: 'language',
+        tags: ['concept'],
+        content: 'Structured system of spoken and written communication.',
+        fields: { cpt_synset_id: 'language.n.01', cpt_hypernym: 'entity.n.01' },
+      },
+    });
+    eng.commands.card.create({
+      actor: 'creator:odin',
+      card: {
+        nuid: 'ODIN-PER-PINNED-FE-SYD',
+        title: 'pinned study card',
+        sig: 'INT',
+        type: 'INT',
+        templateId: 'interior',
+        tags: ['test'],
+        content: 'Grammar and syntax study.',
+        fields: { odin_sig_locked: 'true' },
+      },
+    });
+    eng.commands.card.create({
+      actor: 'creator:odin',
+      card: {
+        nuid: 'ODIN-FLO-CONTRA-FE-SYD',
+        title: 'clockwork timber',
+        sig: 'FLO',
+        type: 'FLO',
+        tags: ['test'],
+        content: 'A metallic synthetic apparatus engineered cleanly.',
+        fields: {},
+      },
+    });
+
+    const world = eng.store.getWorld('default');
+    const report = reconcileCanon({
+      cards: Array.from(world.cards.values()),
+      links: world.links,
+      lexicon: lex,
+      stagedWhispers: [
+        { whisperId: 'w:resolved', kind: 'lexical_gap', lemma: 'oak', pos: 'NOUN', sig: 'FLO', hypernym: 'tree', definition: 'Deciduous tree.' },
+        { whisperId: 'w:badhyp', kind: 'lexical_gap', lemma: 'semantics', pos: 'NOUN', sig: 'LAN', hypernym: 'and', definition: 'Study of meaning in language.' },
+        { whisperId: 'w:contra', kind: 'lexical_gap', lemma: 'alloy', pos: 'NOUN', sig: 'FLO', hypernym: 'entity', definition: 'A metallic synthetic alloy material.' },
+      ],
+    });
+
+    assert.ok(report.proposals.some((p) => p.kind === 'prune_stub' && p.payload.pruneSynsetId === 'and.n.01'));
+    assert.ok(report.proposals.some((p) => p.kind === 'reparent_synset' && p.targetSynsetId === 'linguistics.n.01' && p.payload.nextHypernymId === 'language.n.01'));
+    assert.ok(report.proposals.some((p) => p.kind === 'reclassify_sig' && p.targetCardNuid === 'CONCEPT:linguistics.01' && p.payload.nextSig === 'LAN'));
+    assert.equal(report.proposals.some((p) => p.kind === 'reclassify_sig' && p.targetCardNuid === 'ODIN-PER-PINNED-FE-SYD'), false, 'Locked SIG card must not receive reclassify_sig');
+    assert.ok(report.proposals.some((p) => p.kind === 'auto_link' && p.payload.link?.sourceNuid === 'CONCEPT:linguistics.01' && p.payload.link?.targetNuid === 'CONCEPT:language.01'));
+    assert.ok(report.proposals.some((p) => p.kind === 'append_card_fact' && p.targetCardNuid === 'CONCEPT:linguistics.01' && p.payload.appendField?.fieldKey === 'cpt_synonyms'));
+    assert.ok(report.proposals.some((p) => p.kind === 'contradiction_flag' && p.targetCardNuid === 'ODIN-FLO-CONTRA-FE-SYD'));
+    assert.ok(report.proposals.some((p) => p.kind === 'whisper_fact_check' && p.sourceWhisperId === 'w:resolved' && p.payload.whisperAction === 'dismiss_resolved'));
+    assert.ok(report.proposals.some((p) => p.kind === 'whisper_fact_check' && p.sourceWhisperId === 'w:badhyp' && p.payload.whisperAction === 'repair_hypernym'));
+    assert.ok(report.proposals.some((p) => p.kind === 'contradiction_flag' && p.sourceWhisperId === 'w:contra'));
+
+    // 4. Hard Database & Heap Cap Guard
+    const capOk = evaluateDatabaseCapStatus(
+      { cards: 10, synsets: 200, links: 5, whispers: 3, heapUsedMb: 42 },
+      { maxTotalCards: 500, maxTotalSynsets: 800, maxTotalLinks: 2500, maxActiveWhispers: 80, heapGuardMb: 72 },
+    );
+    assert.equal(capOk.canCreateCard, true);
+    assert.equal(capOk.anyGrowthCapHit, false);
+
+    const capHit = evaluateDatabaseCapStatus(
+      { cards: 500, synsets: 200, links: 2500, whispers: 80, heapUsedMb: 42 },
+      { maxTotalCards: 500, maxTotalSynsets: 800, maxTotalLinks: 2500, maxActiveWhispers: 80, heapGuardMb: 72 },
+    );
+    assert.equal(capHit.canCreateCard, false);
+    assert.equal(capHit.canCreateLink, false);
+    assert.equal(capHit.canRaiseWhisper, false);
+    assert.equal(capHit.anyGrowthCapHit, true);
+
+    const heapHit = evaluateDatabaseCapStatus(
+      { cards: 10, synsets: 10, links: 10, whispers: 1, heapUsedMb: 73 },
+      { maxTotalCards: 500, maxTotalSynsets: 800, maxTotalLinks: 2500, maxActiveWhispers: 80, heapGuardMb: 72 },
+    );
+    assert.equal(heapHit.heapExceeded, true);
+    assert.equal(heapHit.canCreateLink, false);
+  } finally {
+    resetDefaultYggdrasilLexicon();
   }
 });

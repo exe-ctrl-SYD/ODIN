@@ -15,6 +15,7 @@ import {
   verifyJournalHashChain,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreWhisperRecord,
   type CoreWorldSettings,
   type CoreWorldState,
   type EpistemicEventRecord,
@@ -2806,6 +2807,7 @@ export interface WorldVaultSnapshot {
   links: CoreLinkRecord[];
   epistemicEvents: EpistemicEventRecord[];
   memories: EpisodicMemoryRecord[];
+  whispers?: CoreWhisperRecord[];
 }
 
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
@@ -2822,6 +2824,7 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     links: world.links,
     epistemicEvents: world.epistemicEvents,
     memories: world.memories,
+    whispers: Array.from(world.whispers.values()).filter((w) => !w.dismissed).slice(-200),
   };
   const tmpPath = `${resolved}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
@@ -2846,4 +2849,429 @@ export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | n
   } catch {
     return null;
   }
+}
+
+// ── Fractal Subject Workspaces (Save / Load / New from Template or Blank) ────
+
+export type WorkspaceLexiconMode = 'seeded-9pos' | 'minimal-glue' | 'clone-current';
+
+export interface FractalWorkspaceManifest {
+  version: 1;
+  id: string;
+  name: string;
+  subject: string;
+  templateId: string;
+  lexiconMode: WorkspaceLexiconMode;
+  createdAt: string;
+  updatedAt: string;
+  notes?: string;
+}
+
+export interface WorkspaceTemplateAnchorCard {
+  slug: string;
+  title: string;
+  sig: string;
+  templateId?: string;
+  content: string;
+  relationToRoot: string;
+  axis: 'taxonomic' | 'compositional' | 'spatial' | 'associative';
+}
+
+export interface WorkspaceTemplateDef {
+  id: string;
+  name: string;
+  description: string;
+  defaultSubject: string;
+  anchorCards: readonly WorkspaceTemplateAnchorCard[];
+}
+
+export const FRACTAL_WORKSPACE_TEMPLATES: readonly WorkspaceTemplateDef[] = [
+  {
+    id: 'blank',
+    name: 'Blank Slate (Root Only)',
+    description: 'Clean 1-card Odin Core (RUNE) root anchor ready for freeform knowledge capture.',
+    defaultSubject: 'General Knowledge',
+    anchorCards: [],
+  },
+  {
+    id: 'general-research',
+    name: 'Research & Synthesis',
+    description: 'Structured containers for Research Initiatives (PRJ), Primary Sources (REF), Core Concepts (CPT), and Institutions (ORG).',
+    defaultSubject: 'Research & Knowledge Synthesis',
+    anchorCards: [
+      {
+        slug: 'RESEARCH',
+        title: 'Research Initiatives',
+        sig: 'PRJ',
+        templateId: 'project',
+        content: 'Active research questions, experiments, and hypotheses.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'SOURCES',
+        title: 'Primary Sources',
+        sig: 'REF',
+        templateId: 'reference-source',
+        content: 'Verified papers, logs, documentation, and primary references.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'CONCEPTS',
+        title: 'Core Concepts',
+        sig: 'CPT',
+        content: 'Grounded domain terminology and theoretical definitions.',
+        relationToRoot: 'anchors_domain',
+        axis: 'taxonomic',
+      },
+      {
+        slug: 'ORGS',
+        title: 'Organizations & Teams',
+        sig: 'ORG',
+        templateId: 'organization',
+        content: 'Research institutions, working groups, and collaborators.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+    ],
+  },
+  {
+    id: 'engineering-systems',
+    name: 'Software & Systems Engineering',
+    description: 'Containers for System Architecture (PRJ), Core Modules (MOD), Tooling & Infrastructure (TEC), and Runbooks (SKL).',
+    defaultSubject: 'Software & Systems Engineering',
+    anchorCards: [
+      {
+        slug: 'ARCH',
+        title: 'System Architecture',
+        sig: 'PRJ',
+        templateId: 'project',
+        content: 'Top-level engineering milestones, specs, and architectural decisions.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'MODULES',
+        title: 'Core Modules',
+        sig: 'MOD',
+        templateId: 'code-module',
+        content: 'Public contracts, libraries, services, and module boundaries.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'INFRA',
+        title: 'Tooling & Infrastructure',
+        sig: 'TEC',
+        templateId: 'modern-technology',
+        content: 'Build toolchains, storage engines, hardware, and protocols.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+      {
+        slug: 'RUNBOOKS',
+        title: 'Operational Runbooks',
+        sig: 'SKL',
+        content: 'Repeatable debugging workflows, verification checks, and deployment playbooks.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+    ],
+  },
+  {
+    id: 'natural-sciences',
+    name: 'Natural Sciences (Flora, Fauna & Ecology)',
+    description: 'Containers for Ecosystems (ECO), Flora (FLO), Fauna (FAU), and Bioregions (REG).',
+    defaultSubject: 'Botany, Ecology & Natural History',
+    anchorCards: [
+      {
+        slug: 'ECOLOGY',
+        title: 'Ecosystems & Biomes',
+        sig: 'ECO',
+        content: 'Trophic networks, climates, habitats, and ecological balances.',
+        relationToRoot: 'anchors_domain',
+        axis: 'spatial',
+      },
+      {
+        slug: 'FLORA',
+        title: 'Flora Taxonomy',
+        sig: 'FLO',
+        templateId: 'flora-v2-1',
+        content: 'Trees, herbs, fungi, botanical anatomy, and growth cycles.',
+        relationToRoot: 'anchors_domain',
+        axis: 'taxonomic',
+      },
+      {
+        slug: 'FAUNA',
+        title: 'Fauna Taxonomy',
+        sig: 'FAU',
+        templateId: 'fauna-v2-1',
+        content: 'Animal species, behavior, physiology, and ecological niches.',
+        relationToRoot: 'anchors_domain',
+        axis: 'taxonomic',
+      },
+      {
+        slug: 'REGIONS',
+        title: 'Natural Regions',
+        sig: 'REG',
+        content: 'Geographic basins, valleys, watersheds, and terrain zones.',
+        relationToRoot: 'anchors_domain',
+        axis: 'spatial',
+      },
+    ],
+  },
+  {
+    id: 'culinary-craft',
+    name: 'Culinary & Material Craft',
+    description: 'Containers for Culinary Traditions (CUI), Ingredients & Tools (ITM), and Craft Techniques (SKL).',
+    defaultSubject: 'Culinary Arts & Material Craft',
+    anchorCards: [
+      {
+        slug: 'CUISINE',
+        title: 'Culinary Traditions',
+        sig: 'CUI',
+        content: 'Dishes, flavor profiles, regional cuisine, and fermentation methods.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'TOOLS',
+        title: 'Ingredients & Tools',
+        sig: 'ITM',
+        content: 'Raw ingredients, utensils, vessels, and thermal equipment.',
+        relationToRoot: 'anchors_domain',
+        axis: 'compositional',
+      },
+      {
+        slug: 'TECHNIQUE',
+        title: 'Preparation Techniques',
+        sig: 'SKL',
+        content: 'Cooking temperatures, knife cuts, timing sequences, and safety steps.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+    ],
+  },
+  {
+    id: 'worldbuilding-canon',
+    name: 'Creative Worldbuilding & Lore',
+    description: 'Containers for Realm (WLD), Key Locations (LOC), Factions (FAC), Characters (CHA), and Historical Events (EVN).',
+    defaultSubject: 'Creative Worldbuilding Canon',
+    anchorCards: [
+      {
+        slug: 'REALM',
+        title: 'Primary Realm',
+        sig: 'WLD',
+        content: 'Cosmology, continents, physical laws, and overarching setting canon.',
+        relationToRoot: 'anchors_domain',
+        axis: 'spatial',
+      },
+      {
+        slug: 'LOCATIONS',
+        title: 'Key Locations',
+        sig: 'LOC',
+        content: 'Cities, landmarks, citadels, and navigable spatial containers.',
+        relationToRoot: 'anchors_domain',
+        axis: 'spatial',
+      },
+      {
+        slug: 'FACTIONS',
+        title: 'Factions & Orders',
+        sig: 'FAC',
+        content: 'Guilds, dynasties, polities, and alliances.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+      {
+        slug: 'CHARACTERS',
+        title: 'Key Figures',
+        sig: 'CHA',
+        content: 'Protagonists, historical actors, and active entities.',
+        relationToRoot: 'anchors_domain',
+        axis: 'associative',
+      },
+      {
+        slug: 'TIMELINE',
+        title: 'Historical Chronicle',
+        sig: 'EVN',
+        content: 'Canonical eras, treaties, conflicts, and turning points.',
+        relationToRoot: 'anchors_domain',
+        axis: 'taxonomic',
+      },
+    ],
+  },
+];
+
+export interface FractalWorkspacePaths {
+  id: string;
+  dir: string;
+  manifestPath: string;
+  vaultPath: string;
+  lexiconPath: string;
+  refineryPath: string;
+  isDefault: boolean;
+}
+
+export interface FractalWorkspaceSummary extends FractalWorkspaceManifest {
+  isDefault: boolean;
+  cardCount: number;
+  linkCount: number;
+  synsetCount: number;
+  whisperCount: number;
+  refineryCount: number;
+}
+
+export function sanitizeWorkspaceSlug(rawName: string): string {
+  const clean = String(rawName ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  if (!clean || clean === '.' || clean === '..') {
+    return 'workspace';
+  }
+  return clean;
+}
+
+export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string): FractalWorkspacePaths {
+  const resolvedRoot = path.resolve(dataRootDir);
+  const raw = String(workspaceId ?? 'default').trim().toLowerCase();
+  if (!raw || raw === 'default') {
+    return {
+      id: 'default',
+      dir: resolvedRoot,
+      manifestPath: path.join(resolvedRoot, 'odin-default-workspace.json'),
+      vaultPath: path.join(resolvedRoot, 'odin-personal-vault.json'),
+      lexiconPath: path.join(resolvedRoot, 'odin-yggdrasil-lexicon.json'),
+      refineryPath: path.join(resolvedRoot, 'odin-training-refinery.jsonl'),
+      isDefault: true,
+    };
+  }
+  const safeId = sanitizeWorkspaceSlug(raw);
+  const wsBaseDir = path.join(resolvedRoot, 'workspaces');
+  const wsDir = path.resolve(wsBaseDir, safeId);
+  const rel = path.relative(wsBaseDir, wsDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Invalid workspace slug "${workspaceId}"`);
+  }
+  return {
+    id: safeId,
+    dir: wsDir,
+    manifestPath: path.join(wsDir, 'workspace.json'),
+    vaultPath: path.join(wsDir, 'vault.json'),
+    lexiconPath: path.join(wsDir, 'lexicon.json'),
+    refineryPath: path.join(wsDir, 'refinery.jsonl'),
+    isDefault: false,
+  };
+}
+
+export function saveWorkspaceManifest(manifestPath: string, manifest: FractalWorkspaceManifest): void {
+  const resolved = path.resolve(manifestPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2), 'utf8');
+  fs.renameSync(tmpPath, resolved);
+}
+
+export function loadWorkspaceManifest(manifestPath: string): FractalWorkspaceManifest | null {
+  const resolved = path.resolve(manifestPath);
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.version === 1 && typeof parsed.id === 'string') {
+      return parsed as FractalWorkspaceManifest;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function inspectWorkspaceStats(paths: FractalWorkspacePaths): {
+  cardCount: number;
+  linkCount: number;
+  synsetCount: number;
+  whisperCount: number;
+  refineryCount: number;
+} {
+  let cardCount = 0;
+  let linkCount = 0;
+  let whisperCount = 0;
+  let synsetCount = 0;
+  let refineryCount = 0;
+  const vault = loadWorldVaultFromDisk(paths.vaultPath);
+  if (vault) {
+    cardCount = (vault.cards ?? []).filter((c) => !c.deleted).length;
+    linkCount = (vault.links ?? []).length;
+    whisperCount = (vault.whispers ?? []).filter((w) => !w.dismissed).length;
+  }
+  const lex = loadYggdrasilLexiconFromDisk(paths.lexiconPath);
+  if (lex) {
+    synsetCount = (lex.synsets ?? []).length;
+  }
+  if (fs.existsSync(paths.refineryPath)) {
+    try {
+      const txt = fs.readFileSync(paths.refineryPath, 'utf8');
+      refineryCount = txt.split('\n').filter((line) => line.trim().length > 0).length;
+    } catch {
+      refineryCount = 0;
+    }
+  }
+  return { cardCount, linkCount, synsetCount, whisperCount, refineryCount };
+}
+
+export function listFractalWorkspaces(dataRootDir: string): FractalWorkspaceSummary[] {
+  const resolvedRoot = path.resolve(dataRootDir);
+  const out: FractalWorkspaceSummary[] = [];
+
+  const defaultPaths = resolveWorkspacePaths(resolvedRoot, 'default');
+  const defaultManifest = loadWorkspaceManifest(defaultPaths.manifestPath);
+  const defaultStats = inspectWorkspaceStats(defaultPaths);
+  const nowIso = new Date().toISOString();
+  out.push({
+    version: 1,
+    id: 'default',
+    name: defaultManifest?.name ?? 'Default Canon Vault',
+    subject: defaultManifest?.subject ?? 'Primary Odin Knowledge Canon',
+    templateId: defaultManifest?.templateId ?? 'blank',
+    lexiconMode: defaultManifest?.lexiconMode ?? 'seeded-9pos',
+    createdAt: defaultManifest?.createdAt ?? nowIso,
+    updatedAt: defaultManifest?.updatedAt ?? nowIso,
+    ...(defaultManifest?.notes ? { notes: defaultManifest.notes } : {}),
+    isDefault: true,
+    ...defaultStats,
+  });
+
+  const wsBase = path.join(resolvedRoot, 'workspaces');
+  if (fs.existsSync(wsBase)) {
+    for (const ent of fs.readdirSync(wsBase, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      try {
+        const wsPaths = resolveWorkspacePaths(resolvedRoot, ent.name);
+        const manifest = loadWorkspaceManifest(wsPaths.manifestPath);
+        if (!manifest) continue;
+        const stats = inspectWorkspaceStats(wsPaths);
+        out.push({
+          ...manifest,
+          isDefault: false,
+          ...stats,
+        });
+      } catch {
+        // Skip invalid directory names
+      }
+    }
+  }
+
+  return out;
+}
+
+export function deleteFractalWorkspace(dataRootDir: string, workspaceId: string): boolean {
+  const raw = String(workspaceId ?? '').trim().toLowerCase();
+  if (!raw || raw === 'default') return false;
+  const wsPaths = resolveWorkspacePaths(dataRootDir, raw);
+  if (wsPaths.isDefault || !fs.existsSync(wsPaths.dir)) return false;
+  fs.rmSync(wsPaths.dir, { recursive: true, force: true });
+  return true;
 }

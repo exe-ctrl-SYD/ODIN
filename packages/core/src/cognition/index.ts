@@ -18,4 +18,5 @@ export * from './mcts';
 export * from './sensoryProprioception';
 export * from './cognitiveNode';
 export * from './yggdrasilLexicalGraph';
+export * from './canonReconciler';
 export * from './unifiedCore';

@@ -172,6 +172,78 @@ export const TEMPLATE_ID_TO_COMPONENT_ID: Readonly<Record<string, string>> = {
   'sexuality-profile': 'core.Intimacy',
 };
 
+export const ODIN_RUNE_TEMPLATE: LoreTemplateDef = {
+  id: 'odin-rune',
+  title: 'Odin Core Rune',
+  display_name: 'Odin Sovereign Rune (RUNE)',
+  category: 'General Purpose',
+  sig: 'RUNE',
+  version: '1.0',
+  origin: 'new',
+  kind: 'template',
+  domains: ['core', 'cognition', 'general'],
+  purpose: 'Sovereign cognitive anchor connecting Odin organs, personal knowledge vaults, and domain cards.',
+  sig_status: 'proposed',
+  sig_confidence: 'high',
+  sections: [
+    {
+      id: 'core_identity',
+      title: '1. Core Identity & Drives',
+      fields: [
+        {
+          id: 'role',
+          label: 'Role',
+          description: 'Primary sovereign function of this core rune.',
+          type: 'text',
+          path: 'odin-rune.core_identity.role',
+          questions: ['What cognitive role does this Odin rune anchor?'],
+          examples: ['Cognitive Knowledge Root'],
+        },
+        {
+          id: 'scope',
+          label: 'Scope',
+          description: 'Boundary and operational scope of the anchored vault.',
+          type: 'text',
+          path: 'odin-rune.core_identity.scope',
+          questions: ['Which domains or systems fall within this rune scope?'],
+          examples: ['Personal Knowledge & Research Vault'],
+        },
+        {
+          id: 'drive_weights',
+          label: 'Odin Drive Weights',
+          description: 'Baseline fixed-point utility weights (safety, curiosity, integrity).',
+          type: 'text',
+          path: 'odin-rune.core_identity.drive_weights',
+          questions: ['What baseline utility weights govern this rune?'],
+        },
+      ],
+    },
+    {
+      id: 'cognitive_wiring',
+      title: '2. Cognitive Wiring & Typed Links',
+      fields: [
+        {
+          id: 'organs',
+          label: 'Active Pantheon Organs',
+          description: 'Connected Odin organs (Huginn, Muninn, Yggdrasil, Norn, Mimir, Heimdall).',
+          type: 'list',
+          path: 'odin-rune.cognitive_wiring.organs',
+          questions: ['Which Odin cognitive organs are bound to this rune?'],
+        },
+        {
+          id: 'linked_nodes',
+          label: 'Anchored Domain Nodes',
+          description: 'Top-level domain cards, modules, projects, and concepts linked to Odin Core.',
+          type: 'link',
+          path: 'odin-rune.cognitive_wiring.linked_nodes',
+          links_to: ['CPT', 'MOD', 'REF', 'ORG', 'PRJ', 'SKL', 'LIX'],
+          questions: ['Which foundational projects, modules, or concepts anchor here?'],
+        },
+      ],
+    },
+  ],
+};
+
 const CATEGORY_LIST: string[] = [];
 const CATEGORY_SEEN = new Set<string>();
 const TEMPLATE_BY_ID = new Map<string, LoreTemplateDef>();
@@ -200,7 +272,7 @@ function registerAlias(map: Map<string, LoreIndexedField>, alias: string, indexe
   }
 }
 
-for (const tpl of LORE_TEMPLATES) {
+function registerTemplateInIndices(tpl: LoreTemplateDef, indexPathsGlobally: boolean): void {
   TEMPLATE_BY_ID.set(tpl.id, tpl);
   if (!CATEGORY_SEEN.has(tpl.category)) {
     CATEGORY_SEEN.add(tpl.category);
@@ -256,7 +328,9 @@ for (const tpl of LORE_TEMPLATES) {
       slugKey,
       sectionSlugKey,
     };
-    FIELD_BY_PATH.set(field.path.toLowerCase(), indexed);
+    if (indexPathsGlobally) {
+      FIELD_BY_PATH.set(field.path.toLowerCase(), indexed);
+    }
     tplFields.push(indexed);
 
     const aliases = [
@@ -300,6 +374,11 @@ for (const tpl of LORE_TEMPLATES) {
   FIELD_LOOKUP_BY_TEMPLATE.set(tpl.id, tplLookup);
 }
 
+for (const tpl of LORE_TEMPLATES) {
+  registerTemplateInIndices(tpl, true);
+}
+registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
+
 for (const [legacySig, templateId] of Object.entries(LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID)) {
   const tpl = TEMPLATE_BY_ID.get(templateId);
   if (tpl && !TEMPLATES_BY_SIG.has(legacySig)) {
@@ -324,7 +403,7 @@ export function getTemplatesForSig(sig: string): LoreTemplateDef[] {
 export function getDefaultTemplateForSig(sig: string): LoreTemplateDef | undefined {
   const list = getTemplatesForSig(sig);
   if (list.length === 0) return undefined;
-  return list.find((t) => !t.supersedes) ?? list[0];
+  return list.find((t) => Boolean(t.supersedes)) ?? list[0];
 }
 
 export function getLatestTemplateForSig(sig: string): LoreTemplateDef | undefined {
@@ -633,4 +712,79 @@ export function validateCardFieldsAgainstTemplate(
     issues,
     tbdQuestions,
   };
+}
+
+export function extractEntryFlags(textOrFields: string | Record<string, unknown>): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const hay =
+    typeof textOrFields === 'string'
+      ? textOrFields.toUpperCase()
+      : Object.values(textOrFields ?? {})
+          .map((v) => (typeof v === 'string' ? v : ''))
+          .join('\n')
+          .toUpperCase();
+  if (!hay) return found;
+  for (const flag of LORE_ENTRY_FLAGS) {
+    const upperFlag = flag.toUpperCase();
+    if (hay.includes(upperFlag) && !seen.has(upperFlag)) {
+      seen.add(upperFlag);
+      found.push(flag);
+    }
+  }
+  return found;
+}
+
+export interface TemplateLinkValidationResult {
+  field?: string;
+  targetNuid: string;
+  targetSig: string;
+  expectedSigs: string[];
+  ok: boolean;
+  warning?: string;
+}
+
+export function validateCardLinksAgainstTemplate(
+  card: { sig?: string; templateId?: string | null; fields?: Record<string, unknown> },
+  linkedTargets: ReadonlyArray<{ targetNuid: string; targetSig: string; fieldKey?: string }>,
+): TemplateLinkValidationResult[] {
+  const sig = String(card.sig || 'CPT').trim().toUpperCase();
+  const explicitId = typeof card.templateId === 'string' && card.templateId.trim() ? card.templateId.trim() : undefined;
+  const tpl = (explicitId ? getTemplateById(explicitId) : undefined) ?? getDefaultTemplateForSig(sig);
+  const owner = tpl?.id ?? sig;
+
+  const normalizeExpectedSig = (rawTarget: string): string => {
+    const targetTpl = getTemplateById(rawTarget);
+    if (targetTpl?.sig) return targetTpl.sig.toUpperCase();
+    return String(rawTarget ?? '').trim().toUpperCase();
+  };
+
+  const report = validateCardFieldsAgainstTemplate(card);
+  const defaultExpectedSigs = Array.from(
+    new Set(report.expectedLinkTargets.map(normalizeExpectedSig).filter(Boolean)),
+  );
+
+  const results: TemplateLinkValidationResult[] = [];
+  for (const item of linkedTargets) {
+    const actualSig = String(item.targetSig || '').trim().toUpperCase();
+    let expectedSigs = defaultExpectedSigs;
+    if (item.fieldKey) {
+      const perField = getTemplateFieldLinksTo(owner, item.fieldKey).map(normalizeExpectedSig).filter(Boolean);
+      if (perField.length > 0) expectedSigs = Array.from(new Set(perField));
+    }
+    const ok = expectedSigs.length === 0 || !actualSig || expectedSigs.includes(actualSig);
+    results.push({
+      ...(item.fieldKey ? { field: item.fieldKey } : {}),
+      targetNuid: item.targetNuid,
+      targetSig: actualSig,
+      expectedSigs,
+      ok,
+      ...(!ok
+        ? {
+            warning: `Target "${item.targetNuid}" (${actualSig}) does not match template links_to [${expectedSigs.join(', ')}].`,
+          }
+        : {}),
+    });
+  }
+  return results;
 }

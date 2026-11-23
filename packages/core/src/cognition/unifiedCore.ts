@@ -376,13 +376,22 @@ export function createUnifiedCognitiveCore(
       // Commit @CONCEPT blocks into Yggdrasil
       const conceptsCommitted: CompiledConceptBlock[] = [];
       for (const concept of program.concepts) {
-        const hyperSynsets = lexicon.lookupSynsetsForWord(concept.hypernym);
-        const parentId = hyperSynsets[0]?.id ?? 'entity.n.01';
+        const hyperSynsets = lexicon.lookupSynsetsForWord(concept.hypernym, concept.pos);
+        const fallbackParent =
+          concept.pos === 'VERB'
+            ? 'act.v.01'
+            : concept.pos === 'ADJ'
+              ? 'state_property.a.01'
+              : concept.pos === 'NOUN'
+                ? 'entity.n.01'
+                : undefined;
+        const parentId = hyperSynsets[0]?.id ?? fallbackParent;
         const res = lexicon.commitLexicalProposal({
           lemma: concept.lemma,
           pos: concept.pos,
           gloss: concept.gloss,
-          hypernymId: parentId,
+          ...(concept.sig ? { sig: concept.sig } : {}),
+          ...(parentId ? { hypernymId: parentId } : {}),
           meronymParts: [...concept.meronyms],
           synonyms: [...concept.synonyms],
           tags: [...concept.tags],

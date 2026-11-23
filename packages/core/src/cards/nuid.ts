@@ -325,10 +325,20 @@ export const TEMPLATE_LIBRARY_SIGILS: Record<string, SigilDefinition> = {
   },
 };
 
+export const ODIN_CORE_SIGILS: Record<string, SigilDefinition> = {
+  RUNE: {
+    sigil: 'RUNE',
+    category: 'General Purpose',
+    label: 'Odin Core / System Rune',
+    description: 'Sovereign cognitive core anchor, runtime system organ, or Odin control rune.',
+  },
+};
+
 export const ALL_RECOGNIZED_SIGILS: Record<string, SigilDefinition> = {
   ...MASTER_SIGILS,
   ...PERSONAL_RESEARCH_SIGILS,
   ...TEMPLATE_LIBRARY_SIGILS,
+  ...ODIN_CORE_SIGILS,
 };
 
 export type SigilCode = keyof typeof MASTER_SIGILS;
@@ -491,7 +501,7 @@ export function generateNameCode(rawName: string, minLen = 4, maxLen = 6): strin
 
 // ── 6. Validation & Parser ─────────────────────────────────────────────────────
 export const NEXUS_UID_REGEX =
-  /^([A-Z0-9]{3,4})-([A-Z]{3})-([A-Z0-9]{4,6})-([A-Z]{2})-([A-Z0-9]{3,4})$/;
+  /^([A-Z0-9]{3,4})-([A-Z]{3,4})-([A-Z0-9]{4,6})-([A-Z]{2})-([A-Z0-9]{3,4})$/;
 
 export function validateUID(
   uidString: string,
@@ -523,8 +533,8 @@ export function validateUID(
   }
 
   const knownPool = options?.strictV1Only ? MASTER_SIGILS : ALL_RECOGNIZED_SIGILS;
-  if (sigil.length !== 3) {
-    errors.push(`SIG component "${sigil}" must be exactly 3 uppercase letters.`);
+  if (sigil.length < 3 || sigil.length > 4) {
+    errors.push(`SIG component "${sigil}" must be 3 uppercase letters (or registered 4-letter Odin rune).`);
   } else if (!knownPool[sigil]) {
     if (options?.allowCustomSigils) {
       warnings.push(`LS3111: Unregistered SIG "${sigil}" accepted under allow_custom_sigils.`);
@@ -778,18 +788,25 @@ export const globalNexusRegistry = new NexusRegistry();
 // ── 9. Type Mapping & Universal Entity / Lore Card UID Resolver ───────────────
 export const LEGACY_TYPE_TO_SIGIL_MAP: Record<string, string> = {
   character: 'CHA',
-  person: 'CHA',
+  person: 'PER',
+  biography: 'PER',
+  memoir: 'PER',
   location: 'LOC',
+  settlement: 'LOC',
   item: 'ITM',
   event: 'EVN',
   faction: 'FAC',
-  concept: 'LOR',
   lore: 'LOR',
+  concept: 'CPT',
+  idea: 'CPT',
   magic: 'MGS',
   spell: 'SPL',
   quest: 'QST',
   rule: 'RUL',
   mechanic: 'MEC',
+  skill: 'SKL',
+  ability: 'SKL',
+  workflow: 'SKL',
   species: 'RAC',
   culture: 'CUL',
   religion: 'REL',
@@ -808,14 +825,59 @@ export const LEGACY_TYPE_TO_SIGIL_MAP: Record<string, string> = {
   interior: 'INT',
   adventuresite: 'ADS',
   organization: 'ORG',
+  company: 'ORG',
+  startup: 'ORG',
+  team: 'ORG',
+  agency: 'ORG',
+  institution: 'ORG',
+  nonprofit: 'ORG',
   project: 'PRJ',
+  initiative: 'PRJ',
+  milestone: 'PRJ',
+  task: 'PRJ',
   relationship: 'RLT',
-  person: 'PER',
-  concept: 'CPT',
   module: 'MOD',
   codemodule: 'MOD',
+  code: 'MOD',
+  software: 'MOD',
+  library: 'MOD',
+  package: 'MOD',
+  service: 'MOD',
+  api: 'MOD',
+  microservice: 'MOD',
   source: 'REF',
   sourcedocument: 'REF',
+  reference: 'REF',
+  document: 'REF',
+  doc: 'REF',
+  paper: 'REF',
+  article: 'REF',
+  book: 'REF',
+  note: 'REF',
+  citation: 'REF',
+  food: 'CUI',
+  culinary: 'CUI',
+  cuisine: 'CUI',
+  dish: 'CUI',
+  meal: 'CUI',
+  recipe: 'CUI',
+  beverage: 'CUI',
+  drink: 'CUI',
+  vehicle: 'VEH',
+  car: 'VEH',
+  bike: 'VEH',
+  bicycle: 'VEH',
+  ship: 'VEH',
+  aircraft: 'VEH',
+  rune: 'RUNE',
+  odincore: 'RUNE',
+  systemroot: 'RUNE',
+  language: 'LAN',
+  art: 'ART',
+  law: 'LAW',
+  government: 'GOV',
+  commerce: 'COM',
+  guild: 'GLD',
   technology: 'TEC',
   losttechnology: 'LTC',
   biotechnology: 'BIO',
@@ -831,18 +893,16 @@ export function resolveSigil(typeOrSig: string | undefined | null): string {
   const trimmed = typeOrSig.trim();
   const upper = trimmed.toUpperCase();
 
-  if (ALL_RECOGNIZED_SIGILS[upper]) {
+  if (Object.prototype.hasOwnProperty.call(ALL_RECOGNIZED_SIGILS, upper)) {
     return upper;
   }
 
   const cleanKey = trimmed.toLowerCase().replace(/[^a-z]/g, '');
-  const mapped = LEGACY_TYPE_TO_SIGIL_MAP[cleanKey];
-  if (mapped && ALL_RECOGNIZED_SIGILS[mapped]) {
-    return mapped;
-  }
-
-  if (/^[A-Z0-9]{3}$/.test(upper)) {
-    return upper;
+  if (Object.prototype.hasOwnProperty.call(LEGACY_TYPE_TO_SIGIL_MAP, cleanKey)) {
+    const mapped = LEGACY_TYPE_TO_SIGIL_MAP[cleanKey];
+    if (mapped && Object.prototype.hasOwnProperty.call(ALL_RECOGNIZED_SIGILS, mapped)) {
+      return mapped;
+    }
   }
 
   return 'LOR';

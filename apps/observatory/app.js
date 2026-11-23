@@ -1,8 +1,9 @@
-// @target: /apps/observatory/app.js [new file] | @lang: javascript | @theory: User Interface & Observability
-// @intent: Client controller for Odin Dev Observatory, Yggdrasil Document Uploader, Core Workbench, and AI-Ready Error Reporter.
+// @target: /apps/observatory/app.js [modified] | @lang: javascript | @theory: User Interface & Observability
+// @intent: Client controller for Odin Hlidskjalf Knowledge Studio, Yggdrasil Lexicon & Import Studio, Box & Lid Workbench, Training Refinery, and AI Diagnostics.
 
 let appState = null;
 let activeWorkspace = 'brain';
+let activeYggSub = 'lexicon';
 let activeTab = 'brain';
 let selectedNode = 'norn';
 
@@ -13,15 +14,228 @@ let yggLastCommit = null;
 let selectedBenchmarkIdx = 0;
 let expandAllBenchmarkProofs = false;
 
+const lexiconState = {
+  synsets: [],
+  total: 0,
+  matched: 0,
+  selectedId: 'plant.n.01',
+  inspectData: null,
+};
+
+let wbTemplatesCache = [];
 const wbState = {
   search: '',
   sigFilter: 'ALL',
   selectedNuid: null,
   detail: null,
+  cognitiveNode: null,
+  cognitiveZoom: 1,
   isNewCard: false,
   draftFields: [],
+  draftFieldMeta: {},
+  draftBoundary: null,
   draftCard: null,
 };
+
+const LM_STORAGE_KEY = 'odin_loopback_config_v1';
+const CHAT_MODE_STORAGE_KEY = 'odin.observatory.chatBackendMode.v1';
+const CHAT_BACKEND_META = {
+  'odin-direct': {
+    label: 'Odin • Direct Backend',
+    pillText: 'BACKEND: ODIN DIRECT',
+    pillClass: 'pill safe',
+    desc: 'Odin Direct: 100% deterministic Yggdrasil + Textacy + Tracery + Huginn (zero external LM calls).',
+    placeholder: 'Ask Odin directly, type "teach <word> is a <hypernym>: <definition>", @QUERY:lid <title>, or multi-sentence prose...',
+  },
+  'odin-plus-ai': {
+    label: 'Odin + AI Backend',
+    pillText: 'BACKEND: ODIN + AI',
+    pillClass: 'pill cyan',
+    desc: 'Odin + AI: Odin extracts entities, Yggdrasil synsets & Tracery scaffold first, then local AI verbalizes strictly from Odin.',
+    placeholder: 'Ask Odin + Local AI (auto-learns unknown words, answers strictly from @LORE_CONTEXT 1 + Yggdrasil)...',
+  },
+  'lm-first': {
+    label: 'LM-First Backend (Odin Audited)',
+    pillText: 'BACKEND: LM-FIRST',
+    pillClass: 'pill gold',
+    desc: 'LM-First: Prompts your local LM directly first without Odin grounding, then shows Odin Direct comparison & term audit below.',
+    placeholder: 'Prompt the local LM directly first to compare raw LM output vs Odin side-by-side...',
+  },
+};
+let chatBackendMode = (() => {
+  try {
+    const saved = localStorage.getItem(CHAT_MODE_STORAGE_KEY);
+    if (saved && CHAT_BACKEND_META[saved]) return saved;
+  } catch {
+    // ignore storage access issues
+  }
+  return 'odin-direct';
+})();
+let lastChatUserMessage = '';
+
+function populateDynamicSigSelects(availableSigs) {
+  if (!Array.isArray(availableSigs) || availableSigs.length === 0) return;
+  const targets = [
+    { id: 'ygg-lex-sig', defaultVal: 'ALL', defaultLabel: 'All SIGs' },
+    { id: 'ygg-teach-sig', defaultVal: 'AUTO', defaultLabel: 'AUTO — Inherit Parent / Auto-Classify' },
+    { id: 'chat-teach-sig', defaultVal: 'AUTO', defaultLabel: 'AUTO (Inherit / Classify)' },
+  ];
+  for (const cfg of targets) {
+    const sel = document.getElementById(cfg.id);
+    if (!sel) continue;
+    const prev = sel.value || cfg.defaultVal;
+    const opts = [
+      `<option value="${escapeHtml(cfg.defaultVal)}">${escapeHtml(cfg.defaultLabel)}</option>`,
+      ...availableSigs.map(
+        (s) => `<option value="${escapeHtml(s.sig)}">${escapeHtml(s.sig)} — ${escapeHtml(s.label)}</option>`,
+      ),
+    ];
+    sel.innerHTML = opts.join('');
+    if (Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = cfg.defaultVal;
+    }
+  }
+}
+
+const hasExplicitSavedLmConfig = (() => {
+  try {
+    return Boolean(localStorage.getItem(LM_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+})();
+const loopbackConfig = (() => {
+  const defaults = {
+    useLoopback: false,
+    apiFormat: 'ollama',
+    endpointUrl: 'http://127.0.0.1:11434/api/generate',
+    modelName: 'qwen2.5:0.5b',
+    detectedModels: [],
+    connected: false,
+    probeStatusText: 'Offline / Not tested',
+  };
+  try {
+    const saved = localStorage.getItem(LM_STORAGE_KEY);
+    if (saved) return { ...defaults, ...JSON.parse(saved) };
+  } catch {
+    // ignore storage access issues
+  }
+  return defaults;
+})();
+
+async function autoDetectLoopbackLm() {
+  try {
+    const data = await fetch('/api/graphwalks/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpointUrl: loopbackConfig.endpointUrl,
+        apiFormat: loopbackConfig.apiFormat,
+      }),
+    }).then((r) => r.json());
+    const probe = data?.probe;
+    if (probe?.reachable) {
+      loopbackConfig.connected = true;
+      loopbackConfig.detectedModels = probe.models ?? [];
+      loopbackConfig.probeStatusText = `Connected (${probe.models.length} model${probe.models.length === 1 ? '' : 's'}, ${probe.latencyMs}ms)`;
+      if (probe.models.length > 0 && !probe.models.includes(loopbackConfig.modelName)) {
+        loopbackConfig.modelName = probe.models[0];
+      }
+      if (!hasExplicitSavedLmConfig || loopbackConfig.useLoopback) {
+        loopbackConfig.useLoopback = true;
+      }
+      syncLoopbackControlsToDom();
+    }
+  } catch {
+    // Silent best-effort auto-detection on startup
+  }
+}
+
+function saveLoopbackConfig() {
+  try {
+    localStorage.setItem(
+      LM_STORAGE_KEY,
+      JSON.stringify({
+        useLoopback: loopbackConfig.useLoopback,
+        apiFormat: loopbackConfig.apiFormat,
+        endpointUrl: loopbackConfig.endpointUrl,
+        modelName: loopbackConfig.modelName,
+      }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function syncLoopbackControlsToDom() {
+  const topPill = document.getElementById('metric-lm');
+  if (topPill) {
+    if (loopbackConfig.useLoopback) {
+      topPill.textContent = `LM: ${loopbackConfig.modelName || 'Local'}`;
+      topPill.className = `pill ${loopbackConfig.connected ? 'safe' : 'gold'} clickable`;
+    } else {
+      topPill.textContent = 'LM: Offline';
+      topPill.className = 'pill clickable';
+    }
+  }
+
+  const chatSum = document.getElementById('chat-lm-summary');
+  if (chatSum) {
+    chatSum.innerHTML = loopbackConfig.useLoopback
+      ? `Loopback LM: <strong>${escapeHtml(loopbackConfig.modelName)}</strong> @ <code>${escapeHtml(loopbackConfig.endpointUrl)}</code>`
+      : 'Loopback LM: <strong>Offline</strong> (using 100% deterministic Odin grounding)';
+  }
+
+  const pairs = [
+    ['lm-use-loopback', 'gw-use-loopback'],
+    ['lm-api-format', 'gw-api-format'],
+    ['lm-endpoint-url', 'gw-endpoint-url'],
+    ['lm-model-name', 'gw-model-name'],
+  ];
+  for (const [idA, idB] of pairs) {
+    const elA = document.getElementById(idA);
+    const elB = document.getElementById(idB);
+    if (idA.endsWith('use-loopback')) {
+      if (elA) elA.checked = loopbackConfig.useLoopback;
+      if (elB) elB.checked = loopbackConfig.useLoopback;
+    } else if (idA.endsWith('api-format')) {
+      if (elA) elA.value = loopbackConfig.apiFormat;
+      if (elB) elB.value = loopbackConfig.apiFormat;
+    } else if (idA.endsWith('endpoint-url')) {
+      if (elA && document.activeElement !== elA) elA.value = loopbackConfig.endpointUrl;
+      if (elB && document.activeElement !== elB) elB.value = loopbackConfig.endpointUrl;
+    } else if (idA.endsWith('model-name')) {
+      if (elA && document.activeElement !== elA) elA.value = loopbackConfig.modelName;
+      if (elB && document.activeElement !== elB) elB.value = loopbackConfig.modelName;
+    }
+  }
+
+  const statusIds = ['lm-probe-status', 'gw-probe-status'];
+  for (const sid of statusIds) {
+    const el = document.getElementById(sid);
+    if (el) {
+      el.textContent = loopbackConfig.probeStatusText;
+      el.className = `pill ${loopbackConfig.connected ? 'safe' : ''}`;
+    }
+  }
+
+  const modelSelIds = ['lm-detected-models', 'gw-detected-models'];
+  for (const mid of modelSelIds) {
+    const sel = document.getElementById(mid);
+    if (!sel) continue;
+    if (loopbackConfig.detectedModels.length > 0) {
+      sel.style.display = 'block';
+      sel.innerHTML = loopbackConfig.detectedModels
+        .map((m) => `<option value="${escapeHtml(m)}" ${m === loopbackConfig.modelName ? 'selected' : ''}>${escapeHtml(m)}</option>`)
+        .join('');
+    } else {
+      sel.style.display = 'none';
+    }
+  }
+  syncChatBackendModeUi();
+}
 
 async function withButtonLoading(btnOrId, loadingText, fn) {
   const btn = typeof btnOrId === 'string' ? document.getElementById(btnOrId) : btnOrId;
@@ -88,7 +302,7 @@ async function copyToClipboard(text) {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch {}
+  } catch { }
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.style.position = 'fixed';
@@ -98,6 +312,19 @@ async function copyToClipboard(text) {
   const ok = document.execCommand('copy');
   ta.remove();
   return ok;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error(`Failed reading file ${file.name}`));
+    reader.readAsDataURL(file);
+  });
 }
 
 let reportingClientError = false;
@@ -187,7 +414,6 @@ async function api(path, method = 'GET', body = null) {
       'Inspect / Copy for AI',
       () => switchWorkspace('monitor'),
     );
-    // Refresh error counter & error list in background
     fetch('/api/errors')
       .then((r) => r.json())
       .then((errPayload) => {
@@ -198,7 +424,7 @@ async function api(path, method = 'GET', body = null) {
           if (activeWorkspace === 'monitor') renderMonitorWorkspace(appState);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     const wrapped = new Error(errMsg);
     wrapped.handledByObservatory = true;
     throw wrapped;
@@ -273,7 +499,7 @@ function animateStagePulses(stage) {
   } else if (stage === 'ingested') {
     spawnPulse('axon-textacy-muninn', '#22d3ee');
     setTimeout(() => spawnPulse('axon-muninn-huginn', '#10b981'), 220);
-  } else if (stage === 'swarmed') {
+  } else if (stage === 'swarmed' || stage === 'valkyrie_fork') {
     spawnPulse('axon-huginn-drives', '#a78bfa');
     spawnPulse('axon-huginn-norn', '#f5b841');
     setTimeout(() => {
@@ -282,10 +508,27 @@ function animateStagePulses(stage) {
       spawnPulse('axon-norn-gamma', '#f5b841');
       spawnPulse('axon-norn-tracery', '#f5b841');
     }, 250);
-  } else if (stage === 'merged' || stage === 'undone') {
+  } else if (stage === 'merged' || stage === 'undone' || stage === 'executed') {
     spawnPulse('axon-winner-core', '#f5b841');
     setTimeout(() => spawnPulse('axon-core-journal', '#10b981'), 240);
   }
+}
+
+function populateFocalCardSelect(selectEl, cards, preferredNuid) {
+  if (!selectEl) return;
+  const current = selectEl.value;
+  const list = Array.isArray(cards) ? cards : [];
+  if (list.length === 0) {
+    selectEl.innerHTML = '<option value="">No visible cards in vault</option>';
+    return;
+  }
+  const targetVal =
+    (current && list.some((c) => c.nuid === current) ? current : null) ??
+    (preferredNuid && list.some((c) => c.nuid === preferredNuid) ? preferredNuid : list[0].nuid);
+  selectEl.innerHTML = list
+    .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} [${escapeHtml(c.sig)}] (${escapeHtml(c.nuid)})</option>`)
+    .join('');
+  selectEl.value = targetVal;
 }
 
 function renderTopMetrics(st) {
@@ -294,11 +537,50 @@ function renderTopMetrics(st) {
   document.getElementById('metric-tick').textContent = `Tick: ${st.tick}`;
   document.getElementById('metric-hash').textContent = `Canon: ${st.canonicalHash.slice(0, 8)}`;
 
+  if (st.systemHealth?.heapUsedMB !== undefined) {
+    const heapEl = document.getElementById('metric-heap');
+    if (heapEl) {
+      heapEl.textContent = `Heap: ${st.systemHealth.heapUsedMB} / ${st.systemHealth.heapCapMB ?? 96} MB`;
+      heapEl.className = `pill ${st.systemHealth.heapUsedMB > 80 ? 'crimson' : st.systemHealth.heapUsedMB > 60 ? 'gold' : 'safe'}`;
+    }
+  }
+
+  const vEl = document.getElementById('metric-vault');
+  if (vEl && st.vaultStatus) {
+    const wsName = st.activeWorkspace?.name || 'Default Canon Vault';
+    vEl.textContent = `Vault: ${wsName} (${st.vaultStatus.cards})`;
+    vEl.className = `pill ${st.vaultStatus.exists ? 'safe' : 'cyan'} clickable`;
+  }
+  const wsActivePill = document.getElementById('ws-active-pill');
+  if (wsActivePill && st.activeWorkspace) {
+    wsActivePill.textContent = `Active: ${st.activeWorkspace.name} [${st.activeWorkspace.id}]`;
+  }
+
+  const refEl = document.getElementById('metric-refinery');
+  if (refEl && st.vaultStatus) {
+    refEl.textContent = `Refinery: ${st.vaultStatus.refineryCount} SFT`;
+  }
+
+  const whCount = Array.isArray(st.whispers) ? st.whispers.length : (st.systemHealth?.activeWhispers ?? 0);
+  const wr = st.whisperRunner;
+  const whBtn = document.getElementById('metric-whispers');
+  if (whBtn) {
+    whBtn.textContent = wr?.running
+      ? `Whispers: ${whCount} (${wr.processedInRun}/${wr.maxPerRun} Auto)`
+      : `Whispers: ${whCount}`;
+    whBtn.className = `pill ${wr?.running ? 'whisper-active' : whCount > 0 ? 'gold' : ''} clickable`;
+  }
+  const chatWhSum = document.getElementById('chat-whisper-summary');
+  if (chatWhSum) {
+    const stagedCnt = wr?.stagedCount ?? 0;
+    chatWhSum.textContent = `Whispers: ${whCount} active${stagedCnt ? ` (${stagedCnt} staged)` : ''} • Auto: ${wr?.running ? `Running (${wr.processedInRun}/${wr.maxPerRun})` : 'Off'}`;
+  }
+
   if (st.compression) {
     document.getElementById('metric-compression').textContent =
       `Tokens: ${st.compression.loreScriptTokens} vs ${st.compression.rawTokens} (-${st.compression.tokenSavingsPct}%)`;
   } else {
-    document.getElementById('metric-compression').textContent = 'Tokens: --';
+    document.getElementById('metric-compression').textContent = `Synsets: ${st.vaultStatus?.yggdrasilSynsets ?? '--'}`;
   }
 
   const errBtn = document.getElementById('metric-errors');
@@ -318,39 +600,38 @@ function renderTopMetrics(st) {
 
 function renderGraph(st) {
   renderTopMetrics(st);
+  populateFocalCardSelect(document.getElementById('brain-focal-select'), st.cards, st.scenario?.focalNuid);
 
-  const yggBatches = st.yggdrasilHistory?.length ?? 0;
+  const synCount = st.vaultStatus?.yggdrasilSynsets ?? 0;
   const totalCards = st.cards?.length ?? 0;
-  document.getElementById('sub-yggdrasil').textContent = `${yggBatches} batch / ${totalCards} cards`;
+  document.getElementById('sub-yggdrasil').textContent = `${synCount} syn • ${totalCards} cards`;
 
-  if (st.compression) {
-    document.getElementById('sub-muninn').textContent = `-${st.compression.tokenSavingsPct}% tokens`;
-  } else {
-    document.getElementById('sub-muninn').textContent = 'idle';
-  }
+  const sigTypes = Object.keys(st.sigDistribution ?? {}).length;
+  const svoCount = st.textacy?.svoTriples?.length ?? 0;
+  document.getElementById('sub-textacy').textContent = `${sigTypes} SIGs • ${svoCount} SVO`;
 
-  if (st.textacy) {
-    document.getElementById('sub-textacy').textContent = `${st.textacy.entities.length} SIGs / ${st.textacy.svoTriples.length} SVO`;
-  } else {
-    document.getElementById('sub-textacy').textContent = '0 SIGs / 0 SVO';
-  }
+  const indexed = st.vaultStatus?.semanticIndexedCards ?? totalCards;
+  document.getElementById('sub-muninn').textContent = st.compression
+    ? `${indexed} idx • -${st.compression.tokenSavingsPct}%`
+    : `${indexed} indexed`;
 
   const huginnBadge = document.getElementById('huginn-status');
+  const sealedCount = st.observerView?.sealedNodeCount ?? 0;
   if (!st.observerView.allowed) {
     huginnBadge.className = 'pill crimson';
     huginnBadge.textContent = `Huginn Blocked (${st.observerView.observer})`;
-    document.getElementById('sub-huginn').textContent = 'FAIL-CLOSED LOCKED';
-    document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#ef4444');
+    document.getElementById('sub-huginn').textContent = 'FAIL-CLOSED';
+    document.querySelector('[data-node="huginn"] .node-ring')?.setAttribute('stroke', '#ef4444');
   } else if (st.observerView.secretVisible) {
     huginnBadge.className = 'pill safe';
-    huginnBadge.textContent = 'Huginn Secrets: Author Clearance';
-    document.getElementById('sub-huginn').textContent = 'Full Author View';
-    document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#10b981');
+    huginnBadge.textContent = `Huginn: Author (${sealedCount} sealed)`;
+    document.getElementById('sub-huginn').textContent = `${sealedCount} sealed • Author`;
+    document.querySelector('[data-node="huginn"] .node-ring')?.setAttribute('stroke', '#10b981');
   } else {
     huginnBadge.className = 'pill cyan';
     huginnBadge.textContent = 'Huginn Filtered: Secrets Stripped';
-    document.getElementById('sub-huginn').textContent = 'Secrets Stripped';
-    document.querySelector('[data-node="huginn"] .node-ring').setAttribute('stroke', '#22d3ee');
+    document.getElementById('sub-huginn').textContent = 'Filtered Lens';
+    document.querySelector('[data-node="huginn"] .node-ring')?.setAttribute('stroke', '#22d3ee');
   }
 
   const weightsJson = st.observerView.focalFields?.odin_drive_weights_json;
@@ -358,9 +639,14 @@ function renderGraph(st) {
     try {
       const w = JSON.parse(weightsJson);
       document.getElementById('sub-drives').textContent = `S:${w.safety ?? '-'} C:${w.curiosity ?? '-'}`;
-    } catch {}
+    } catch { }
+  } else {
+    document.getElementById('sub-drives').textContent = `${(st.cards ?? []).filter((c) => c.hasTbd).length} TBD cards`;
   }
 
+  const skillCount = (st.cards ?? []).filter((c) => c.sig === 'SKL').length;
+  document.getElementById('sub-norn').textContent = `${skillCount} SKL • HTN/GOAP`;
+  document.getElementById('sub-refinery').textContent = `${st.vaultStatus?.refineryCount ?? 0} SFT/DPO`;
   document.getElementById('sub-journal').textContent = `seq:${st.journalCount} (${st.journalValid ? 'VALID' : 'ERR'})`;
 
   const axonIds = [
@@ -382,16 +668,15 @@ function renderGraph(st) {
     if (el) el.className.baseVal = 'axon';
   });
 
-  if (st.stage !== 'idle') {
-    if (st.stage.startsWith('yggdrasil') || yggBatches > 0) {
-      document.getElementById('axon-yggdrasil-textacy').classList.add('active-teal');
-    }
-    document.getElementById('axon-textacy-muninn').classList.add('active-cyan');
-    document.getElementById('axon-muninn-huginn').classList.add(st.observerView.allowed ? 'active-emerald' : 'failed');
-    document.getElementById('axon-core-journal').classList.add('active-emerald');
+  if (totalCards > 1 || st.stage !== 'idle') {
+    document.getElementById('axon-yggdrasil-textacy')?.classList.add('active-teal');
+    document.getElementById('axon-textacy-muninn')?.classList.add('active-cyan');
+    document.getElementById('axon-muninn-huginn')?.classList.add(st.observerView.allowed ? 'active-emerald' : 'failed');
+    document.getElementById('axon-core-journal')?.classList.add('active-emerald');
   }
 
-  const branchMap = st.swarm?.branches ?? [];
+  const forkLastRound = st.lastFork?.rounds?.[st.lastFork.rounds.length - 1];
+  const branchMap = st.swarm?.branches ?? forkLastRound?.branches ?? [];
   const winIdx = branchMap.findIndex((b) => b.branchId === st.swarm?.winnerBranchId);
   const winnerAxonEl = document.getElementById('axon-winner-core');
   if (winnerAxonEl) {
@@ -400,8 +685,9 @@ function renderGraph(st) {
       'M 790 295 C 680 340, 550 355, 485 385',
       'M 790 435 C 680 505, 535 450, 485 385',
     ];
-    winnerAxonEl.setAttribute('d', winnerPaths[winIdx >= 0 ? winIdx : 2]);
+    winnerAxonEl.setAttribute('d', winnerPaths[winIdx >= 0 ? winIdx : 1]);
   }
+  const defaultTitles = ['SKULD • EXPLORE', 'EIR • REPAIR', 'SIGRÚN • VERIFY'];
   const bAxons = ['axon-norn-alpha', 'axon-norn-beta', 'axon-norn-gamma'];
   for (let i = 0; i < 3; i += 1) {
     const titleEl = document.getElementById(`b${i}-title`);
@@ -409,33 +695,33 @@ function renderGraph(st) {
     const rect = document.querySelector(`#node-branch-${i} .node-ring`);
     const b = branchMap[i];
     if (!b) {
-      titleEl.textContent = `SPECULATIVE ${String.fromCharCode(65 + i)}`;
-      subEl.textContent = 'Ready to fork';
-      rect.setAttribute('stroke', '#334155');
+      titleEl.textContent = defaultTitles[i];
+      subEl.textContent = 'Ready';
+      rect?.setAttribute('stroke', '#334155');
     } else {
-      titleEl.textContent = b.branchId.toUpperCase();
+      titleEl.textContent = b.branchId.toUpperCase().slice(0, 18);
       subEl.textContent = `${b.score.totalScore}/100 • ${b.score.verdict.replace('_', ' ')}`;
-      const isWinner = b.branchId === st.swarm.winnerBranchId;
+      const isWinner = b.branchId === st.swarm?.winnerBranchId;
       const ax = document.getElementById(bAxons[i]);
       if (b.score.verdict === 'failed') {
-        rect.setAttribute('stroke', '#ef4444');
-        ax.classList.add('failed');
-      } else if (isWinner) {
-        rect.setAttribute('stroke', '#f5b841');
-        ax.classList.add('active-gold');
+        rect?.setAttribute('stroke', '#ef4444');
+        ax?.classList.add('failed');
+      } else if (isWinner || b.score.totalScore >= 80) {
+        rect?.setAttribute('stroke', '#f5b841');
+        ax?.classList.add('active-gold');
       } else {
-        rect.setAttribute('stroke', '#22d3ee');
-        ax.classList.add('active-cyan');
+        rect?.setAttribute('stroke', '#22d3ee');
+        ax?.classList.add('active-cyan');
       }
     }
   }
 
-  if (st.swarm?.winnerBranchId) {
-    document.getElementById('axon-huginn-drives').classList.add('active-cyan');
-    document.getElementById('axon-huginn-norn').classList.add('active-gold');
-    document.getElementById('axon-norn-tracery').classList.add('active-gold');
-    if (st.stage === 'merged') {
-      document.getElementById('axon-winner-core').classList.add('active-gold');
+  if (branchMap.length > 0) {
+    document.getElementById('axon-huginn-drives')?.classList.add('active-cyan');
+    document.getElementById('axon-huginn-norn')?.classList.add('active-gold');
+    document.getElementById('axon-norn-tracery')?.classList.add('active-gold');
+    if (st.stage === 'merged' || st.lastFork?.canonicalized) {
+      document.getElementById('axon-winner-core')?.classList.add('active-gold');
     }
   }
 
@@ -445,7 +731,8 @@ function renderGraph(st) {
     voiceEl.textContent = msg;
     voiceEl.title = `${msg} (Click to expand/collapse)`;
   } else if (voiceEl) {
-    voiceEl.textContent = 'Tracery Voice idle — click "Deploy Sub-Agents" or "Synthesize" to generate grounded output.';
+    const vStat = st.vaultStatus;
+    voiceEl.textContent = `Vault: ${totalCards} card(s), ${st.links?.length ?? 0} link(s), ${synCount} Yggdrasil synsets, ${vStat?.refineryCount ?? 0} Refinery SFT records (${vStat?.exists ? 'Saved on disk' : 'Session only'}).`;
     voiceEl.title = '';
     voiceEl.classList.remove('expanded');
   }
@@ -457,7 +744,7 @@ function renderInspector(st) {
   if (activeTab === 'trace') {
     const items = st.pipelineTrace ?? [];
     container.innerHTML = items.length === 0
-      ? '<div class="telemetry-block muted">No pipeline trace events yet.</div>'
+      ? '<div class="telemetry-block muted">No pipeline trace events yet. Ingest text, teach a concept, or load a file.</div>'
       : items.map((tr) => `
         <div class="telemetry-block">
           <div class="telemetry-title">
@@ -474,19 +761,20 @@ function renderInspector(st) {
     const c = st.compression;
     container.innerHTML = `
       <div class="telemetry-block">
-        <div class="telemetry-title"><span>Token Compression Proof</span><span class="badge-ok">${c ? '-' + c.tokenSavingsPct + '% tokens' : '--'}</span></div>
-        <div class="kv-row"><span>Raw Prose Tokens / Bytes</span><span>${c?.rawTokens ?? 0} tok / ${c?.rawBytes ?? 0} B</span></div>
-        <div class="kv-row"><span>LoreScript Compressed</span><span>${c?.loreScriptTokens ?? 0} tok / ${c?.loreScriptBytes ?? 0} B</span></div>
-        <div class="kv-row"><span>Huginn @LORE_CONTEXT 1</span><span>${c?.loreContextTokens ?? 0} tok (${st.observerView.allowed ? 'Allowed' : 'Blocked'})</span></div>
+        <div class="telemetry-title"><span>Muninn Context Metrics</span><span class="badge-ok">${c ? '-' + c.tokenSavingsPct + '% tokens' : `${st.vaultStatus?.semanticIndexedCards ?? 0} indexed`}</span></div>
+        <div class="kv-row"><span>Focal Entity</span><span>${escapeHtml(st.scenario.focalNuid)}</span></div>
+        <div class="kv-row"><span>Semantic Index Entries</span><span>${st.vaultStatus?.semanticIndexedCards ?? 0}</span></div>
+        ${c ? `<div class="kv-row"><span>Last Ingest Compression</span><span>${c.loreScriptTokens} vs ${c.rawTokens} tok (-${c.tokenSavingsPct}%)</span></div>` : ''}
       </div>
       <div class="telemetry-block">
-        <div class="telemetry-title"><span>Huginn Epistemic @LORE_CONTEXT 1</span><span class="${st.observerView.secretVisible ? 'badge-warn' : 'badge-ok'}">${st.observerView.secretVisible ? 'SECRET VISIBLE' : 'SECRET STRIPPED'}</span></div>
-        <pre class="code">${escapeHtml(st.observerView.loreContextText || '(Fail-closed: observer has no epistemic link to this node)')}</pre>
+        <div class="telemetry-title"><span>Huginn Epistemic @LORE_CONTEXT 1</span><span class="${st.observerView.secretVisible ? 'badge-warn' : 'badge-ok'}">${st.observerView.allowed ? (st.observerView.secretVisible ? 'AUTHOR CLEARANCE' : 'FILTERED') : 'BLOCKED'}</span></div>
+        <pre class="code">${escapeHtml(st.observerView.loreContextText || '(Fail-closed: observer has no epistemic clearance on this node)')}</pre>
       </div>
-      <div class="telemetry-block">
-        <div class="telemetry-title"><span>LoreScript IR (From Textacy)</span><span></span></div>
-        <pre class="code">${escapeHtml(st.textacy?.loreScriptContext || '')}</pre>
-      </div>
+      ${st.textacy?.loreScriptContext ? `
+        <div class="telemetry-block">
+          <div class="telemetry-title"><span>Last Textacy LoreScript IR</span><span></span></div>
+          <pre class="code">${escapeHtml(st.textacy.loreScriptContext)}</pre>
+        </div>` : ''}
     `;
     return;
   }
@@ -531,81 +819,442 @@ function renderInspector(st) {
     return;
   }
 
-  // Default tab: Brain Inspector
-  let html = '';
+  // Brain Organ Inspector
   if (selectedNode === 'yggdrasil') {
     const lp = st.lastYggdrasilPlan;
-    html = `
+    container.innerHTML = `
       <div class="telemetry-block">
-        <div class="telemetry-title"><span>YGGDRASIL IMPORT TREE</span><span class="badge-ok">${st.yggdrasilHistory?.length ?? 0} batches</span></div>
-        <div class="kv-row"><span>Last Dry-Run Plan</span><span>${lp ? `${lp.cardCount} cards, ${lp.linkCount} links` : 'None yet'}</span></div>
-        <div class="kv-row"><span>Collisions / TBDs</span><span>${lp ? `${lp.collisionCount} / ${lp.tbdCount}` : '--'}</span></div>
-        <div style="margin-top:8px;"><button class="teal sm" id="insp-open-ygg">Open Yggdrasil Import Wizard →</button></div>
+        <div class="telemetry-title"><span>YGGDRASIL LEXICON &amp; IMPORT</span><span class="badge-ok">${st.vaultStatus?.yggdrasilSynsets ?? 0} synsets</span></div>
+        <div class="kv-row"><span>Vault Cards</span><span>${st.cards?.length ?? 0}</span></div>
+        <div class="kv-row"><span>Concept Cards (CONCEPT:*)</span><span>${(st.cards ?? []).filter((c) => c.nuid.startsWith('CONCEPT:')).length}</span></div>
+        <div class="kv-row"><span>Last Document Import Plan</span><span>${lp ? `${lp.cardCount} cards, ${lp.linkCount} links` : 'None yet'}</span></div>
+        <div class="row" style="margin-top:8px;">
+          <button class="teal sm" id="insp-open-ygg-lex">Teach Concepts</button>
+          <button class="sm" id="insp-open-ygg-imp">Document Import</button>
+        </div>
       </div>
     `;
-    container.innerHTML = html;
-    document.getElementById('insp-open-ygg')?.addEventListener('click', () => switchWorkspace('yggdrasil'));
+    document.getElementById('insp-open-ygg-lex')?.addEventListener('click', () => {
+      switchYggSubtab('lexicon');
+      switchWorkspace('yggdrasil');
+    });
+    document.getElementById('insp-open-ygg-imp')?.addEventListener('click', () => {
+      switchYggSubtab('import');
+      switchWorkspace('yggdrasil');
+    });
     return;
   }
 
-  if (selectedNode.startsWith('branch-') && st.swarm?.branches) {
+  if (selectedNode === 'textacy') {
+    const sigLines = Object.entries(st.sigDistribution ?? {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([sig, count]) => `${sig}: ${count} card(s)`)
+      .join('\n');
+    const entLines = (st.textacy?.entities ?? [])
+      .map((e) => `${e.name} -> @${e.sig} (${Math.round(e.confidence * 100)}%)`)
+      .join('\n');
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>TEXTACY &amp; 102-SIG DISTRIBUTION (RUNE + 101 Catalog)</span><span>${st.cards?.length ?? 0} cards</span></div>
+        <pre class="code">${escapeHtml(sigLines || 'No cards in vault')}</pre>
+      </div>
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>Last Prose Extraction</span><span>${st.textacy?.svoTriples?.length ?? 0} SVO</span></div>
+        <pre class="code">${escapeHtml(entLines || 'Paste prose above and click Ingest Knowledge.')}</pre>
+      </div>
+    `;
+    return;
+  }
+
+  if (selectedNode === 'muninn') {
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>MUNINN SEMANTIC MEMORY</span><span>${st.vaultStatus?.semanticIndexedCards ?? 0} indexed</span></div>
+        <div class="kv-row"><span>256-dim Int8 Quantized Cards</span><span>${st.vaultStatus?.semanticIndexedCards ?? 0}</span></div>
+        <div class="kv-row"><span>Focal Node</span><span>${escapeHtml(st.scenario.focalNuid)}</span></div>
+      </div>
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>Focal @LORE_CONTEXT 1 Horizon</span><span></span></div>
+        <pre class="code">${escapeHtml(st.observerView.loreContextText || '(No visible context)')}</pre>
+      </div>
+    `;
+    return;
+  }
+
+  if (selectedNode === 'huginn') {
+    const sealedCards = (st.cards ?? []).filter((c) => c.boundaryState === 'sealed' || c.boundaryState === 'isolated');
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>HUGINN &amp; HEIMDALL GATE</span><span class="badge-ok">${escapeHtml(st.observerView.observer)}</span></div>
+        <div class="kv-row"><span>Observer Clearance</span><span>${st.observerView.allowed ? 'Allowed' : 'Fail-Closed Blocked'}</span></div>
+        <div class="kv-row"><span>Sealed / Isolated Containers</span><span>${sealedCards.length}</span></div>
+        <div class="kv-row"><span>Hidden / Author-Only Fields</span><span>${st.observerView.hiddenFieldKeysCount ?? 0}</span></div>
+      </div>
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>Protected Containers</span><span></span></div>
+        <pre class="code">${escapeHtml(sealedCards.map((c) => `${c.nuid} (${c.title}) [${c.boundaryState}]`).join('\n') || 'None sealed yet. Set Boundaries in Box & Lid Core.')}</pre>
+      </div>
+    `;
+    return;
+  }
+
+  if (selectedNode === 'refinery') {
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>SFT / DPO TRAINING REFINERY</span><span class="badge-ok">${st.vaultStatus?.refineryCount ?? 0} records</span></div>
+        <div class="kv-row"><span>Disk JSONL Records</span><span>${st.vaultStatus?.refineryCount ?? 0}</span></div>
+        <div class="kv-row"><span>Session Trajectories</span><span>${st.trainingTrajectoryCount ?? 0}</span></div>
+        <div class="row" style="margin-top:8px;">
+          <a href="/api/refinery/download" class="pill gold" style="text-decoration:none;">Download JSONL</a>
+          <button class="sm primary" id="insp-open-refinery">Open Refinery Monitor</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('insp-open-refinery')?.addEventListener('click', () => switchWorkspace('monitor'));
+    return;
+  }
+
+  if (selectedNode === 'journal') {
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>MIMIR &amp; JOURNAL</span><span class="${st.journalValid ? 'badge-ok' : 'badge-fail'}">${st.journalValid ? 'VALID' : 'ERR'}</span></div>
+        <div class="kv-row"><span>Canonical Hash</span><span>${escapeHtml(st.canonicalHash.slice(0, 18))}...</span></div>
+        <div class="kv-row"><span>Journal Envelopes</span><span>${st.journalCount}</span></div>
+        <div class="kv-row"><span>Vault Saved on Disk</span><span>${st.vaultStatus?.exists ? 'Yes' : 'Session Only'}</span></div>
+      </div>
+    `;
+    return;
+  }
+
+  if (selectedNode.startsWith('branch-')) {
+    const forkLastRound = st.lastFork?.rounds?.[st.lastFork.rounds.length - 1];
+    const branches = st.swarm?.branches ?? forkLastRound?.branches ?? [];
     const idx = Number(selectedNode.split('-')[1]);
-    const b = st.swarm.branches[idx];
+    const b = branches[idx];
     if (b) {
       const badgeClass = b.score.verdict === 'overwhelming_success' ? 'badge-ok' : b.score.verdict === 'failed' ? 'badge-fail' : 'badge-warn';
-      html += `
+      container.innerHTML = `
         <div class="telemetry-block">
           <div class="telemetry-title"><span>${escapeHtml(b.name)}</span><span class="${badgeClass}">${b.score.totalScore}/100 (${escapeHtml(b.score.verdict)})</span></div>
-          <div class="kv-row"><span>Drive / Goal</span><span>${escapeHtml(b.selectedDriveId ?? 'none')} → ${escapeHtml(b.selectedGoalId ?? 'none')}</span></div>
-          <div class="kv-row"><span>Norn GOAP Chain</span><span>${escapeHtml(b.planSteps.join(' -> ') || '(Blocked)')}</span></div>
+          <div class="kv-row"><span>Actor</span><span>${escapeHtml(b.actor)}</span></div>
           <div class="kv-row"><span>Scores (G / S / E)</span><span>${b.score.goalScore} / ${b.score.safetyScore} / ${b.score.efficiencyScore}</span></div>
-          <pre class="code" style="margin-top:8px; color:#94a3b8;">${escapeHtml(b.score.reasons.join('\n'))}</pre>
+          <pre class="code" style="margin-top:8px; color:#94a3b8;">${escapeHtml((b.score.reasons ?? []).join('\n'))}</pre>
         </div>
-        <div class="telemetry-block">
-          <div class="telemetry-title"><span>Speculative Diffs on Branch</span><span>${b.changes.length} commits</span></div>
-          <pre class="code">${escapeHtml(JSON.stringify(b.changes.flatMap((c) => c.fieldDiffs), null, 2))}</pre>
-        </div>
+        ${b.changes ? `
+          <div class="telemetry-block">
+            <div class="telemetry-title"><span>Speculative Field Diffs</span><span>${b.changes.length} commits</span></div>
+            <pre class="code">${escapeHtml(JSON.stringify(b.changes.flatMap((c) => c.fieldDiffs), null, 2))}</pre>
+          </div>` : ''}
       `;
+      return;
     }
   }
 
-  if (!html) {
-    const entitiesSummary = (st.textacy?.entities ?? [])
-      .map((e) => `${e.name} -> @${e.sig} (${Math.round(e.confidence * 100)}%)`)
-      .join('\n');
-    const winner = st.swarm?.branches?.find((b) => b.branchId === st.swarm?.winnerBranchId);
-    html += `
-      <div class="telemetry-block">
-        <div class="telemetry-title"><span>Region: ${escapeHtml(selectedNode.toUpperCase())}</span><span class="badge-ok">Stage: ${escapeHtml(st.stage)}</span></div>
-        <div class="kv-row"><span>Focal Entity</span><span>${escapeHtml(st.scenario.focalNuid)}</span></div>
-        <div class="kv-row"><span>Swarm Canon Safety</span><span>${st.swarm ? (st.swarm.mainCanonHashBefore === st.swarm.mainCanonHashAfter ? '0 Pollution' : 'Merged') : 'Idle'}</span></div>
-        <div class="kv-row"><span>Winning Branch</span><span>${winner ? `${escapeHtml(winner.branchId)} (${winner.score.totalScore}/100)` : 'Run swarm to compare'}</span></div>
-      </div>
-      <div class="telemetry-block">
-        <div class="telemetry-title"><span>Textacy + 80-SIG Utility Classifier</span><span></span></div>
-        <pre class="code">${escapeHtml(entitiesSummary || 'No entities ingested')}</pre>
-      </div>
-      <div class="telemetry-block">
-        <div class="telemetry-title"><span>Core Odin Parameters (Visible to Observer)</span><span></span></div>
-        <pre class="code">${escapeHtml(JSON.stringify(st.observerView.focalFields, null, 2))}</pre>
-      </div>
-    `;
-  }
-  container.innerHTML = html;
+  // Default: Norn / Core Drives / Focal Overview
+  const skillCards = (st.cards ?? []).filter((c) => c.sig === 'SKL');
+  const winner = st.swarm?.branches?.find((b) => b.branchId === st.swarm?.winnerBranchId);
+  container.innerHTML = `
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>Region: ${escapeHtml(selectedNode.toUpperCase())}</span><span class="badge-ok">${st.cards?.length ?? 0} Cards</span></div>
+      <div class="kv-row"><span>Focal Card</span><span>${escapeHtml(st.scenario.focalTitle)} (${escapeHtml(st.scenario.focalNuid)})</span></div>
+      <div class="kv-row"><span>Skill (SKL) Cards</span><span>${skillCards.length}</span></div>
+      <div class="kv-row"><span>Open [TBD] Items</span><span>${st.tbdFrontier?.length ?? 0}</span></div>
+      <div class="kv-row"><span>Last Swarm Winner</span><span>${winner ? `${escapeHtml(winner.branchId)} (${winner.score.totalScore}/100)` : 'Idle'}</span></div>
+    </div>
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>Skill Cards &amp; Thinking Trees (SKL)</span><span></span></div>
+      <pre class="code">${escapeHtml(skillCards.map((s) => `${s.title} (${s.nuid})`).join('\n') || 'No SKL cards saved yet. Build one in Chat & Files -> LoreScript v5.0 Lab.')}</pre>
+    </div>
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>Focal Card Visible Fields (${escapeHtml(st.observerView.observer)})</span><span></span></div>
+      <pre class="code">${escapeHtml(JSON.stringify(st.observerView.focalFields, null, 2))}</pre>
+    </div>
+  `;
 }
 
-// ── Workspace 2: Yggdrasil Document Import Wizard ────────────────────────────
+// ── Workspace 2: Chat, Files & LoreScript v5.0 ───────────────────────────────
 
-function readFileAsBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? '');
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error || new Error(`Failed reading file ${file.name}`));
-    reader.readAsDataURL(file);
+function syncChatBackendModeUi() {
+  const meta = CHAT_BACKEND_META[chatBackendMode] || CHAT_BACKEND_META['odin-direct'];
+  document.querySelectorAll('[data-chat-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-chat-mode') === chatBackendMode);
+  });
+  const descEl = document.getElementById('chat-backend-desc');
+  if (descEl) {
+    descEl.textContent =
+      chatBackendMode === 'odin-direct'
+        ? meta.desc
+        : `${meta.desc} (${loopbackConfig.modelName || 'qwen2.5:0.5b'} @ ${loopbackConfig.endpointUrl})`;
+  }
+  const pillEl = document.getElementById('chat-backend-pill');
+  if (pillEl) {
+    pillEl.textContent = meta.pillText;
+    pillEl.className = meta.pillClass;
+    pillEl.style.fontSize = '10.5px';
+  }
+  const inp = document.getElementById('chat-input');
+  if (inp) inp.placeholder = meta.placeholder;
+}
+
+function setChatBackendMode(nextMode) {
+  if (!CHAT_BACKEND_META[nextMode]) return;
+  chatBackendMode = nextMode;
+  try {
+    localStorage.setItem(CHAT_MODE_STORAGE_KEY, nextMode);
+  } catch {
+    // ignore
+  }
+  syncChatBackendModeUi();
+}
+
+function renderChatWorkspace(st) {
+  syncLoopbackControlsToDom();
+  syncChatBackendModeUi();
+  const forkSel = document.getElementById('fork-focal-select');
+  populateFocalCardSelect(forkSel, st.cards, st.scenario?.focalNuid);
+  autoPopulateForkForbidden(st);
+}
+
+async function autoPopulateForkForbidden(st) {
+  const focalNuid = document.getElementById('fork-focal-select')?.value;
+  const forbEl = document.getElementById('fork-forbidden-input');
+  if (!focalNuid || !forbEl || forbEl.dataset.userEdited === '1') return;
+  try {
+    const detail = await api(`/api/core/card?nuid=${encodeURIComponent(focalNuid)}`, 'GET');
+    const hidden = [];
+    for (const [k, meta] of Object.entries(detail.card?.fieldMeta ?? {})) {
+      if (meta?.visibility === 'hidden' || meta?.visibility === 'author-only') hidden.push(k);
+    }
+    forbEl.value = hidden.join(', ');
+  } catch {
+    // ignore
+  }
+}
+
+// ── Workspace 3: Yggdrasil Lexicon Studio & Document Import Wizard ───────────
+
+function switchYggSubtab(sub) {
+  activeYggSub = sub === 'import' ? 'import' : sub === 'whispers' ? 'whispers' : 'lexicon';
+  document.querySelectorAll('[data-ygg-sub]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-ygg-sub') === activeYggSub);
+  });
+  const lexPane = document.getElementById('ygg-pane-lexicon');
+  const whPane = document.getElementById('ygg-pane-whispers');
+  const impPane = document.getElementById('ygg-pane-import');
+  if (lexPane) lexPane.style.display = activeYggSub === 'lexicon' ? 'grid' : 'none';
+  if (whPane) whPane.style.display = activeYggSub === 'whispers' ? 'grid' : 'none';
+  if (impPane) impPane.style.display = activeYggSub === 'import' ? 'grid' : 'none';
+
+  if (activeYggSub === 'lexicon') {
+    loadLexiconList();
+  } else if (activeYggSub === 'whispers') {
+    loadWhispersPane();
+  } else {
+    renderYggdrasilImportPane(appState);
+  }
+}
+
+async function loadLexiconList() {
+  const q = document.getElementById('ygg-lex-search')?.value?.trim() || '';
+  const pos = document.getElementById('ygg-lex-pos')?.value || 'ALL';
+  const sig = document.getElementById('ygg-lex-sig')?.value || 'ALL';
+  const status = document.getElementById('ygg-lex-status')?.value || 'all';
+  const params = new URLSearchParams({ q, pos, sig, status, limit: '250' });
+  const data = await api(`/api/lexicon?${params.toString()}`, 'GET');
+  lexiconState.synsets = data.synsets ?? [];
+  lexiconState.total = data.total ?? 0;
+  lexiconState.matched = data.matched ?? 0;
+
+  const countEl = document.getElementById('ygg-lex-count');
+  if (countEl) countEl.textContent = `${lexiconState.matched}/${lexiconState.total}`;
+
+  const dl = document.getElementById('ygg-hypernym-list');
+  if (dl && dl.options.length === 0 && !q) {
+    dl.innerHTML = lexiconState.synsets
+      .slice(0, 150)
+      .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.lemma)} (${escapeHtml(s.pos)}) — ${escapeHtml(s.gloss.slice(0, 50))}</option>`)
+      .join('');
+  }
+
+  const listEl = document.getElementById('ygg-lex-list');
+  if (listEl) {
+    listEl.innerHTML =
+      lexiconState.synsets.length === 0
+        ? '<div class="muted" style="font-size:11px;">No synsets match your filter. Use Teach Concept below to add it!</div>'
+        : lexiconState.synsets
+          .map(
+            (s) => `
+          <div class="card-list-item ${lexiconState.selectedId === s.id ? 'selected' : ''}" data-lex-id="${escapeHtml(s.id)}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <strong style="font-size:12px;">${escapeHtml(s.lemma)}</strong>
+              <span class="row" style="gap:4px;">
+                <span class="pill gold" style="padding:1px 5px; font-size:10px;">${escapeHtml(s.sig || 'CPT')}</span>
+                <span class="pill ${s.status === 'verified' ? 'safe' : ''}" style="padding:1px 6px; font-size:10px;">${escapeHtml(s.pos)} • ${escapeHtml(s.status)}</span>
+              </span>
+            </div>
+            <div class="muted" style="font-family:var(--mono); font-size:10px;">${escapeHtml(s.conceptId)} • is_a: ${escapeHtml(s.hypernymId || 'root')}</div>
+          </div>`,
+          )
+          .join('');
+    listEl.querySelectorAll('[data-lex-id]').forEach((row) => {
+      row.addEventListener('click', () => inspectLexiconConcept(row.getAttribute('data-lex-id')));
+    });
+  }
+
+  if (lexiconState.selectedId) {
+    if (!lexiconState.inspectData || lexiconState.inspectData.synset?.id !== lexiconState.selectedId) {
+      await inspectLexiconConcept(lexiconState.selectedId);
+    }
+  } else if (lexiconState.synsets[0]) {
+    await inspectLexiconConcept(lexiconState.synsets[0].id);
+  }
+}
+
+async function inspectLexiconConcept(idOrWord) {
+  if (!idOrWord) return;
+  lexiconState.selectedId = idOrWord;
+  try {
+    const data = await api(`/api/lexicon/inspect?id=${encodeURIComponent(idOrWord)}`, 'GET');
+    lexiconState.inspectData = data;
+    document.querySelectorAll('[data-lex-id]').forEach((row) => {
+      row.classList.toggle('selected', row.getAttribute('data-lex-id') === data.synset?.id);
+    });
+    renderLexiconInspector(data);
+  } catch {
+    renderLexiconInspector(null);
+  }
+}
+
+function renderLexiconInspector(data) {
+  const pane = document.getElementById('ygg-lex-inspector');
+  if (!pane) return;
+  if (!data || !data.synset) {
+    pane.innerHTML = '<div class="panel-card"><div class="panel-title">Select a Yggdrasil Concept</div><p class="muted">Click any synset on the left to inspect its taxonomic chain, meronyms, and LoreScript v5.0 definition.</p></div>';
+    return;
+  }
+  const s = data.synset;
+  const chainPills = (data.hypernymChain ?? [])
+    .map((h) => `<span class="pill cyan clickable" data-jump-synset="${escapeHtml(h.id)}">${escapeHtml(h.lemma)} (${escapeHtml(h.id)})</span>`)
+    .join(' → ');
+  const hyponymPills = (data.descendantHyponyms ?? [])
+    .slice(0, 30)
+    .map((hid) => `<span class="pill teal clickable" data-jump-synset="${escapeHtml(hid)}">${escapeHtml(hid)}</span>`)
+    .join(' ');
+
+  pane.innerHTML = `
+    <div class="panel-card">
+      <div class="panel-header">
+        <div>
+          <span class="panel-title" style="font-size:15px;">${escapeHtml(s.lemma)}</span>
+          <span class="pill gold" style="margin-left:8px;">${escapeHtml(data.conceptId)}</span>
+        </div>
+        <div class="row" style="gap:6px; align-items:center;">
+          <span class="pill ${s.status === 'verified' ? 'safe' : ''}">${escapeHtml(s.pos)} • ${escapeHtml(s.sig)} • ${escapeHtml(s.status)}</span>
+          <button id="ygg-insp-edit" class="sm">Edit in Form</button>
+          <button id="ygg-insp-relearn" class="sm cyan">Re-Learn via LM</button>
+          ${!['entity.n.01', 'act.v.01', 'state_property.a.01'].includes(s.id) ? '<button id="ygg-insp-delete" class="sm crimson">Delete</button>' : ''}
+        </div>
+      </div>
+      <div style="font-size:13px; color:#f1f5f9;">${escapeHtml(s.gloss)}</div>
+      <div class="kv-row"><span>Synset ID</span><span>${escapeHtml(s.id)}</span></div>
+      <div class="kv-row"><span>Resolved SIG &amp; Phylum</span><span>${escapeHtml(data.wordProfile?.sig ?? s.sig)}${data.wordProfile?.category ? ` (${escapeHtml(data.wordProfile.category)})` : ''}</span></div>
+      <div class="kv-row"><span>Inflections</span><span>${escapeHtml((s.inflections ?? []).join(', ') || 'none')}</span></div>
+      <div class="kv-row"><span>Inherited Meronyms (Parts)</span><span>${escapeHtml((data.inheritedMeronyms ?? []).join(', ') || 'none')}</span></div>
+      <div class="kv-row"><span>Synonyms</span><span>${escapeHtml((s.synonyms ?? []).join(', ') || 'none')}</span></div>
+      <div class="kv-row"><span>Tags</span><span>${escapeHtml((s.tags ?? []).join(', ') || 'none')}</span></div>
+    </div>
+
+    ${data.traceryPreview ? `
+    <div class="panel-card">
+      <div class="panel-title">Live Tracery Lexical Pools (<code>#lex:&lt;target&gt;.&lt;rel&gt;#</code>)</div>
+      <div class="kv-row"><span><code>${escapeHtml(data.traceryPreview.glossRule)}</code></span><span>${escapeHtml(data.traceryPreview.glossExpanded)}</span></div>
+      <div class="kv-row"><span><code>${escapeHtml(data.traceryPreview.sigRule)}</code></span><span>${escapeHtml(data.traceryPreview.sigExpanded)}</span></div>
+      <div class="kv-row"><span><code>${escapeHtml(data.traceryPreview.posRule)}</code></span><span>${escapeHtml(data.traceryPreview.posExpanded)}</span></div>
+      <div class="kv-row"><span><code>${escapeHtml(data.traceryPreview.inflectionRule)}</code></span><span>${escapeHtml(data.traceryPreview.inflectionExpanded)}</span></div>
+    </div>` : ''}
+
+    <div class="panel-card">
+      <div class="panel-title">Taxonomic Chain (Yggdrasil <code>&gt;&gt;taxonomic:is_a&gt;&gt;</code>)</div>
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">${chainPills || '<span class="muted">Root synset</span>'}</div>
+      ${hyponymPills ? `<div style="margin-top:8px;"><div class="telemetry-title"><span>Descendant Hyponyms (${data.descendantHyponyms.length})</span><span></span></div><div style="display:flex; flex-wrap:wrap; gap:6px;">${hyponymPills}</div></div>` : ''}
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-header">
+        <span class="panel-title">Executable LoreScript v5.0 Representation</span>
+        <div class="row">
+          <button id="ygg-insp-copy-ls" class="sm">Copy LoreScript</button>
+          <button id="ygg-insp-send-lab" class="sm teal">Open in LoreScript Lab →</button>
+        </div>
+      </div>
+      <pre class="code telemetry-block">${escapeHtml(data.loreScript || '')}</pre>
+      ${data.cognitiveNode ? `<details><summary>Inspect 5-Pillar UCS Cognitive Node JSON</summary><pre class="code telemetry-block" style="margin-top:6px;">${escapeHtml(JSON.stringify(data.cognitiveNode, null, 2))}</pre></details>` : ''}
+    </div>
+  `;
+
+  pane.querySelectorAll('[data-jump-synset]').forEach((el) => {
+    el.addEventListener('click', () => inspectLexiconConcept(el.getAttribute('data-jump-synset')));
+  });
+  document.getElementById('ygg-insp-edit')?.addEventListener('click', () => {
+    const lemEl = document.getElementById('ygg-teach-lemma');
+    const posEl = document.getElementById('ygg-teach-pos');
+    const hypEl = document.getElementById('ygg-teach-hypernym');
+    const sigEl = document.getElementById('ygg-teach-sig');
+    const gloEl = document.getElementById('ygg-teach-gloss');
+    const merEl = document.getElementById('ygg-teach-meronyms');
+    const synEl = document.getElementById('ygg-teach-synonyms');
+    const tagEl = document.getElementById('ygg-teach-tags');
+    if (lemEl) lemEl.value = s.lemma || '';
+    if (posEl) posEl.value = s.pos || 'NOUN';
+    if (hypEl) hypEl.value = s.hypernymId || '';
+    if (sigEl && Array.from(sigEl.options).some((o) => o.value === (s.sig || 'AUTO'))) sigEl.value = s.sig || 'AUTO';
+    if (gloEl) gloEl.value = s.gloss || '';
+    if (merEl) merEl.value = (s.meronymPartIds ?? []).map((pid) => pid.replace(/\.(?:[nvrapcdi]|prn)\..*$/, '')).join(', ');
+    if (synEl) synEl.value = (s.synonyms ?? []).join(', ');
+    if (tagEl) tagEl.value = (s.tags ?? []).join(', ');
+    gloEl?.focus();
+    showToast('Loaded into Edit Form', 'info', 'Save via Verify & Commit to overwrite this concept.');
+  });
+  document.getElementById('ygg-insp-relearn')?.addEventListener('click', (e) =>
+    withButtonLoading(e.currentTarget, 'Re-Learning...', async () => {
+      const materializeCard = Boolean(document.getElementById('ygg-teach-materialize')?.checked);
+      const res = await api('/api/learn-concept', 'POST', {
+        term: s.lemma,
+        forceRefresh: true,
+        loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+        apiFormat: loopbackConfig.apiFormat,
+        model: loopbackConfig.modelName,
+        materializeCard,
+      });
+      const lr = res.learned ?? {};
+      if (res.state) applyState(res.state, lr.status === 'learned_and_committed');
+      await loadLexiconList();
+      await inspectLexiconConcept(lr.synsetId || s.id);
+      showToast(
+        `Re-Learned "${s.lemma}": ${lr.status || 'done'}`,
+        lr.status === 'learned_and_committed' ? 'ok' : 'warn',
+        lr.errorReason || lr.hypernym || '',
+      );
+    }),
+  );
+  document.getElementById('ygg-insp-delete')?.addEventListener('click', async () => {
+    if (!window.confirm(`Delete concept "${s.lemma}" (${s.id}) from Yggdrasil?`)) return;
+    const res = await api(`/api/lexicon?id=${encodeURIComponent(s.id)}`, 'DELETE');
+    lexiconState.selectedId = null;
+    lexiconState.inspectData = null;
+    if (res.state) applyState(res.state, true);
+    await loadLexiconList();
+    showToast('Concept Deleted', 'info', `${s.lemma} (${s.id}) removed.`);
+  });
+  document.getElementById('ygg-insp-copy-ls')?.addEventListener('click', async () => {
+    const ok = await copyToClipboard(data.loreScript || '');
+    showToast(ok ? 'Copied LoreScript' : 'Copy Failed', ok ? 'ok' : 'error');
+  });
+  document.getElementById('ygg-insp-send-lab')?.addEventListener('click', () => {
+    const lab = document.getElementById('ls-lab-input');
+    if (lab) lab.value = `---\nlorescript: "5.0"\n---\n${data.loreScript || ''}`;
+    switchWorkspace('chat');
+    showToast('Loaded into LoreScript v5.0 Lab', 'ok');
   });
 }
 
@@ -641,9 +1290,10 @@ function renderYggQueue() {
   const countEl = document.getElementById('ygg-queue-count');
   const planBtn = document.getElementById('ygg-btn-plan');
   if (planBtn) planBtn.disabled = yggQueue.length === 0;
-  countEl.textContent = `${yggQueue.length} file${yggQueue.length === 1 ? '' : 's'}`;
+  if (countEl) countEl.textContent = `${yggQueue.length} file${yggQueue.length === 1 ? '' : 's'}`;
+  if (!listEl) return;
   if (yggQueue.length === 0) {
-    listEl.innerHTML = '<div class="muted" style="font-size:11.5px;">No files queued yet. Drop .md, .txt, or .pdf above or load samples.</div>';
+    listEl.innerHTML = '<div class="muted" style="font-size:11.5px;">No files queued yet. Drop .md, .txt, or .pdf above or paste a note.</div>';
     return;
   }
   listEl.innerHTML = yggQueue.map((item) => `
@@ -666,14 +1316,17 @@ function renderYggQueue() {
   });
 }
 
-function renderYggdrasilWorkspace(st) {
+function renderYggdrasilImportPane(st) {
   renderYggQueue();
   const commitBtn = document.getElementById('ygg-btn-commit');
   const checkedCount = yggDraftPlan ? yggDraftPlan.editableCards.filter((c) => c.include).length : 0;
-  commitBtn.disabled = !yggDraftPlan || checkedCount === 0;
-  commitBtn.textContent = checkedCount > 0 ? `2. Commit ${checkedCount} Checked Card${checkedCount === 1 ? '' : 's'} to Core` : '2. Commit Checked Cards to Core';
+  if (commitBtn) {
+    commitBtn.disabled = !yggDraftPlan || checkedCount === 0;
+    commitBtn.textContent = checkedCount > 0 ? `2. Commit ${checkedCount} Checked Card${checkedCount === 1 ? '' : 's'} to Core` : '2. Commit Checked Cards to Core';
+  }
 
   const pane = document.getElementById('ygg-results-pane');
+  if (!pane || !st) return;
   const chunks = [];
 
   if (yggLastCommit) {
@@ -692,10 +1345,10 @@ function renderYggdrasilWorkspace(st) {
         </div>
         <div class="muted">
           ${c.applied
-            ? `Committed ${c.importedNuids.length} card(s) directly in Discovery mode. Click any NUID below to inspect it in Core Workbench:`
-            : `Staged ${c.proposals.length} proposal(s) in Outline mode. Approve them in Core Workbench -> Pending Proposals.`}
+        ? `Committed ${c.importedNuids.length} card(s) directly in Discovery mode. Click any NUID below to inspect it in Box &amp; Lid Core:`
+        : `Staged ${c.proposals.length} proposal(s) in Outline mode. Approve them in Box &amp; Lid Core -> Pending Proposals.`}
         </div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px;">${linksList || '<span class="muted">See Pending Proposals in Core Workbench.</span>'}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">${linksList || '<span class="muted">See Pending Proposals in Box &amp; Lid Core.</span>'}</div>
       </div>
     `);
   }
@@ -703,11 +1356,11 @@ function renderYggdrasilWorkspace(st) {
   if (!yggDraftPlan) {
     chunks.push(`
       <div class="panel-card">
-        <div class="panel-title">Ready to Plan a Yggdrasil Import</div>
+        <div class="panel-title">Ready to Plan a Document Import</div>
         <p class="muted" style="margin:0;">
-          1. Drop <strong>.md</strong>, <strong>.txt</strong>, or <strong>.pdf</strong> documents in the left panel (or click <strong>Load Sample Docs</strong>).<br/>
-          2. Click <strong>1. Dry-Run Plan (0 Writes)</strong> to extract entities, classify 80-SIG types, detect collisions &amp; <code>[TBD]</code> gaps without touching your world.<br/>
-          3. Edit titles/types or uncheck cards, then click <strong>2. Commit Checked Cards to Core</strong>.
+          1. Drop <strong>.md</strong>, <strong>.txt</strong>, or <strong>.pdf</strong> documents in the left panel or click <strong>+ Add Pasted Note</strong>.<br/>
+          2. Click <strong>1. Dry-Run Plan (0 Writes)</strong> to extract entities, classify 101-SIG types, detect collisions &amp; <code>[TBD]</code> gaps without mutating your vault.<br/>
+          3. Review/edit extracted cards, then click <strong>2. Commit Checked Cards to Core</strong> to save them permanently.
         </p>
       </div>
     `);
@@ -829,7 +1482,7 @@ function renderYggdrasilWorkspace(st) {
                 <td>${escapeHtml(h.mode)}</td>
                 <td class="muted">${escapeHtml((h.fileNames ?? []).join(', ') || 'manual')}</td>
                 <td>${h.applied ? `${h.importedNuids.length} cards` : `${h.proposalCount} proposals`}</td>
-                <td>${h.undone ? '<span class="muted">Undone</span>' : h.applied ? `<button class="crimson sm" data-undo-batch="${escapeHtml(h.batchId)}">Undo Batch</button>` : '<span class="muted">Review in Workbench</span>'}</td>
+                <td>${h.undone ? '<span class="muted">Undone</span>' : h.applied ? `<button class="crimson sm" data-undo-batch="${escapeHtml(h.batchId)}">Undo Batch</button>` : '<span class="muted">Review in Box &amp; Lid</span>'}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -841,9 +1494,7 @@ function renderYggdrasilWorkspace(st) {
   pane.innerHTML = chunks.join('');
 
   pane.querySelectorAll('[data-jump-card]').forEach((el) => {
-    el.addEventListener('click', () => {
-      openCardInWorkbench(el.getAttribute('data-jump-card'));
-    });
+    el.addEventListener('click', () => openCardInWorkbench(el.getAttribute('data-jump-card')));
   });
 
   document.getElementById('ygg-undo-last-commit')?.addEventListener('click', async () => {
@@ -852,20 +1503,18 @@ function renderYggdrasilWorkspace(st) {
   });
 
   pane.querySelectorAll('[data-undo-batch]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await undoBatchById(btn.getAttribute('data-undo-batch'));
-    });
+    btn.addEventListener('click', async () => undoBatchById(btn.getAttribute('data-undo-batch')));
   });
 
   document.getElementById('ygg-check-all')?.addEventListener('click', () => {
     if (!yggDraftPlan) return;
     yggDraftPlan.editableCards.forEach((c) => { c.include = true; });
-    renderYggdrasilWorkspace(appState);
+    renderYggdrasilImportPane(appState);
   });
   document.getElementById('ygg-uncheck-all')?.addEventListener('click', () => {
     if (!yggDraftPlan) return;
     yggDraftPlan.editableCards.forEach((c) => { c.include = false; });
-    renderYggdrasilWorkspace(appState);
+    renderYggdrasilImportPane(appState);
   });
 
   pane.querySelectorAll('[data-ygg-chk]').forEach((chk) => {
@@ -873,7 +1522,7 @@ function renderYggdrasilWorkspace(st) {
       const idx = Number(chk.getAttribute('data-ygg-chk'));
       if (yggDraftPlan?.editableCards[idx]) {
         yggDraftPlan.editableCards[idx].include = chk.checked;
-        renderYggdrasilWorkspace(appState);
+        renderYggdrasilImportPane(appState);
       }
     });
   });
@@ -903,7 +1552,18 @@ async function undoBatchById(batchId) {
   if (res.state) applyState(res.state, true);
 }
 
-// ── Workspace 3: Stripped-Down Core Workbench ────────────────────────────────
+// ── Workspace 4: Box & Lid Core Workbench ────────────────────────────────────
+
+async function ensureWbTemplatesLoaded() {
+  if (wbTemplatesCache.length > 0) return wbTemplatesCache;
+  try {
+    const res = await api('/api/core/templates', 'GET');
+    wbTemplatesCache = res.templates ?? [];
+  } catch {
+    wbTemplatesCache = [];
+  }
+  return wbTemplatesCache;
+}
 
 async function openCardInWorkbench(nuid) {
   wbState.selectedNuid = nuid;
@@ -916,24 +1576,38 @@ async function openCardInWorkbench(nuid) {
 async function loadSelectedCardDetail(nuid) {
   if (!nuid) {
     wbState.detail = null;
+    wbState.cognitiveNode = null;
     wbState.draftFields = [];
+    wbState.draftFieldMeta = {};
+    wbState.draftBoundary = null;
     wbState.draftCard = null;
     renderWorkbenchEditor(appState);
     return;
   }
   try {
-    const detail = await api(`/api/core/card?nuid=${encodeURIComponent(nuid)}`, 'GET');
+    await ensureWbTemplatesLoaded();
+    const [detail, cog] = await Promise.all([
+      api(`/api/core/card?nuid=${encodeURIComponent(nuid)}`, 'GET'),
+      api(`/api/core/cognitive-node?nuid=${encodeURIComponent(nuid)}&zoom=${wbState.cognitiveZoom}`, 'GET').catch(() => null),
+    ]);
     wbState.detail = detail;
+    wbState.cognitiveNode = cog;
     wbState.isNewCard = false;
     wbState.draftCard = null;
+    wbState.draftFieldMeta = { ...(detail.card.fieldMeta ?? {}) };
+    wbState.draftBoundary = detail.card.boundary ? { ...detail.card.boundary } : { state: 'open', clearance: 'public', summaryDigest: detail.card.title };
     wbState.draftFields = Object.entries(detail.card.fields ?? {}).map(([key, value]) => ({
       key,
       value: typeof value === 'string' ? value : JSON.stringify(value),
+      visibility: wbState.draftFieldMeta[key]?.visibility ?? 'public',
     }));
     renderWorkbenchEditor(appState);
   } catch {
     wbState.detail = null;
+    wbState.cognitiveNode = null;
     wbState.draftFields = [];
+    wbState.draftFieldMeta = {};
+    wbState.draftBoundary = null;
     wbState.draftCard = null;
     renderWorkbenchEditor(appState);
   }
@@ -942,24 +1616,36 @@ async function loadSelectedCardDetail(nuid) {
 function captureWorkbenchFormDraft() {
   const titleEl = document.getElementById('wb-edit-title');
   const sigEl = document.getElementById('wb-edit-sig');
+  const tplEl = document.getElementById('wb-edit-template');
   const nuidEl = document.getElementById('wb-edit-nuid');
   const tagsEl = document.getElementById('wb-edit-tags');
   const contentEl = document.getElementById('wb-edit-content');
+  const bStateEl = document.getElementById('wb-bnd-state');
+  const bClearEl = document.getElementById('wb-bnd-clearance');
+  const bDigestEl = document.getElementById('wb-bnd-digest');
   if (!titleEl || !sigEl) return;
   wbState.draftCard = {
     title: titleEl.value,
     sig: sigEl.value,
+    templateId: tplEl ? tplEl.value : '',
     nuid: nuidEl ? nuidEl.value : '',
     tags: tagsEl
       ? tagsEl.value.split(',').map((t) => t.trim()).filter(Boolean)
       : [],
     content: contentEl ? contentEl.value : '',
   };
+  if (bStateEl) {
+    wbState.draftBoundary = {
+      ...(wbState.draftBoundary ?? {}),
+      state: bStateEl.value,
+      clearance: bClearEl?.value || 'public',
+      summaryDigest: bDigestEl?.value || '',
+    };
+  }
 }
 
 function renderWorkbenchWorkspace(st) {
-  // 1. Left column: SIG chips + filtered card list
-  const quickSigs = ['ALL', 'CHA', 'LOC', 'ITM', 'FAC', 'LOR', 'EVN', 'NPC', 'QST'];
+  const quickSigs = ['ALL', 'RUNE', 'CPT', 'MOD', 'REF', 'ORG', 'PRJ', 'PER', 'TEC', 'CUI', 'VEH', 'SKL', 'CHA', 'LOC', 'LOR', 'EVN'];
   const chipsEl = document.getElementById('wb-sig-chips');
   chipsEl.innerHTML = quickSigs.map((s) =>
     `<button class="sig-chip ${wbState.sigFilter === s ? 'active' : ''}" data-wb-sig="${s}">${s}</button>`
@@ -995,7 +1681,7 @@ function renderWorkbenchWorkspace(st) {
         </div>
         <div style="display:flex; justify-content:space-between; font-family:var(--mono); font-size:10px; color:var(--muted);">
           <span>${escapeHtml(c.nuid)}</span>
-          <span>${c.hasTbd ? '<span class="badge-warn">[TBD]</span>' : `v${c.version}`}</span>
+          <span>${c.boundaryState && c.boundaryState !== 'open' ? `[${escapeHtml(c.boundaryState)}] ` : ''}${c.hasTbd ? '<span class="badge-warn">[TBD]</span>' : `v${c.version}`}</span>
         </div>
       </div>
     `).join('');
@@ -1010,7 +1696,6 @@ function renderWorkbenchWorkspace(st) {
     });
   });
 
-  // Auto-select first card if none selected
   if (!wbState.isNewCard && !wbState.selectedNuid && filteredCards.length > 0) {
     wbState.selectedNuid = filteredCards[0].nuid;
     loadSelectedCardDetail(wbState.selectedNuid);
@@ -1018,7 +1703,6 @@ function renderWorkbenchWorkspace(st) {
     renderWorkbenchEditor(st);
   }
 
-  // 3. Right column: World Settings, Proposals, TBD Frontier
   document.getElementById('wb-authoring-mode').value = st.worldSettings?.authoringMode ?? 'discovery';
   document.getElementById('wb-shadow-enabled').checked = Boolean(st.worldSettings?.shadowEnabled);
   document.getElementById('wb-time-mode').value = st.worldSettings?.timeMode ?? 'step';
@@ -1027,7 +1711,7 @@ function renderWorkbenchWorkspace(st) {
   document.getElementById('wb-proposals-count').textContent = String(pendingProposals.length);
   const propList = document.getElementById('wb-proposals-list');
   propList.innerHTML = pendingProposals.length === 0
-    ? '<div class="muted" style="font-size:11.5px;">No pending proposals. Switch Authoring Mode to Outline to test proposal staging.</div>'
+    ? '<div class="muted" style="font-size:11.5px;">No pending proposals. Switch Authoring Mode to Outline to stage edits for approval.</div>'
     : pendingProposals.map((p) => `
       <div class="telemetry-block">
         <div class="telemetry-title"><span>${escapeHtml(p.kind)} • ${escapeHtml(p.sig)}</span><span>t${p.tick}</span></div>
@@ -1074,39 +1758,60 @@ function renderWorkbenchWorkspace(st) {
 
 function renderWorkbenchEditor(st) {
   const editor = document.getElementById('wb-card-editor');
-  if (!st) return;
+  if (!st || !editor) return;
 
   if (!wbState.isNewCard && !wbState.detail) {
     editor.innerHTML = `
       <div class="panel-card">
-        <div class="panel-title">Core Card Inspector</div>
-        <p class="muted" style="margin:0;">Select any card on the left or click <strong>+ New</strong> to author a card directly inside <code>@workspace/core</code>.</p>
+        <div class="panel-title">Box &amp; Lid Cognitive Editor</div>
+        <p class="muted" style="margin:0;">Select any card on the left or click <strong>+ New</strong> to author a Box (Markdown + LoreScript v5.0 + structured fields) and inspect its live 5-pillar UCS Lid.</p>
       </div>
     `;
     return;
   }
 
   const baseCard = wbState.isNewCard
-    ? { nuid: '', title: '', sig: 'CHA', tags: [], content: '', version: 0 }
+    ? { nuid: '', title: '', sig: 'CPT', templateId: '', tags: [], content: '', version: 0 }
     : wbState.detail.card;
   const card = wbState.draftCard ? { ...baseCard, ...wbState.draftCard } : baseCard;
+  const bnd = wbState.draftBoundary ?? card.boundary ?? { state: 'open', clearance: 'public', summaryDigest: card.title };
 
   const sigOpts = (st.availableSigs ?? []).map((s) =>
     `<option value="${escapeHtml(s.sig)}" ${s.sig === card.sig ? 'selected' : ''}>${escapeHtml(s.sig)} — ${escapeHtml(s.label)}</option>`
   ).join('');
 
+  const curTplId = card.templateId ?? wbState.detail?.template?.id ?? '';
+  const tplOpts = [
+    `<option value="">Auto / Default for SIG (${escapeHtml(card.sig)})</option>`,
+    ...wbTemplatesCache.map(
+      (t) => `<option value="${escapeHtml(t.id)}" ${t.id === curTplId ? 'selected' : ''}>${escapeHtml(t.title)} [${escapeHtml(t.sig || 'COMP')}] (${t.fieldCount} fields)</option>`,
+    ),
+  ].join('');
+
   const linkTargets = (st.cards ?? [])
     .filter((c) => c.nuid !== card.nuid)
-    .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} (${escapeHtml(c.nuid)})</option>`)
+    .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} [${escapeHtml(c.sig)}] (${escapeHtml(c.nuid)})</option>`)
     .join('');
 
+  const visOptions = ['public', 'known-to-related', 'hidden', 'author-only'];
   const fieldRowsHtml = wbState.draftFields.map((f, idx) => {
     const isTbd = /^\[(?:TBD|To Be Determined)(?::[^\]]*)?\]$/i.test(String(f.value).trim());
-    const isSecret = /secret|shadow|intimacy|sex_/i.test(f.key);
+    const vis = f.visibility || 'public';
+    const isSecret = vis === 'hidden' || vis === 'author-only' || /secret|shadow/i.test(f.key);
+    const linksToHint = wbState.draftFieldMeta?.[f.key]?.linksTo;
+    const linksHintHtml = Array.isArray(linksToHint) && linksToHint.length > 0
+      ? `<span class="muted" style="font-size:10px; font-family:var(--mono);">links_to: ${escapeHtml(linksToHint.join(', '))}</span>`
+      : '';
     return `
-      <div class="field-row ${isTbd ? 'is-tbd' : ''} ${isSecret ? 'is-secret' : ''}">
-        <input type="text" data-fld-key="${idx}" value="${escapeHtml(f.key)}" placeholder="field_key" />
+      <div class="field-row with-meta ${isTbd ? 'is-tbd' : ''} ${isSecret ? 'is-secret' : ''}">
+        <div style="display:flex; flex-direction:column; gap:2px;">
+          <input type="text" data-fld-key="${idx}" value="${escapeHtml(f.key)}" placeholder="field_key" />
+          ${linksHintHtml}
+        </div>
         <input type="text" data-fld-val="${idx}" value="${escapeHtml(f.value)}" placeholder="value or [TBD: question?]" />
+        <select data-fld-vis="${idx}" title="Heimdall Field Visibility">
+          ${visOptions.map((v) => `<option value="${v}" ${vis === v ? 'selected' : ''}>${v}</option>`).join('')}
+        </select>
         <div class="row" style="gap:4px;">
           <button class="sm" data-fld-tbd="${idx}" title="Set to [TBD]">TBD</button>
           <button class="crimson sm" data-fld-del="${idx}">×</button>
@@ -1115,26 +1820,69 @@ function renderWorkbenchEditor(st) {
     `;
   }).join('');
 
-  const componentsList = wbState.detail?.components?.componentIds ?? [];
   const linksList = wbState.detail?.links ?? [];
-  const loreCtxText = wbState.detail?.loreContext?.allowed
-    ? wbState.detail.loreContext.text
-    : '(Blocked by Huginn for current observer lens)';
+  const tplVal = wbState.detail?.templateValidation;
+  const entryFlags = wbState.detail?.entryFlags ?? [];
+  const attachableComponents = wbState.detail?.attachableComponents ?? [];
+  const linkValidation = wbState.detail?.linkValidation ?? [];
+  const linkWarnByTarget = new Map(linkValidation.filter((lv) => !lv.ok).map((lv) => [lv.targetNuid, lv.warning]));
+  const cogNode = wbState.cognitiveNode?.node;
+  const cogHorizon = wbState.cognitiveNode?.horizon;
+
+  const ucsHtml = !wbState.isNewCard && cogNode ? `
+    <div class="panel-card">
+      <div class="panel-header">
+        <div>
+          <span class="panel-title">The Lid — Live 5-Pillar UCS Projection (<code>CognitiveNodeView</code>)</span>
+          <div class="muted" style="font-size:11px;">Phylum: <code>${escapeHtml(cogNode.identity.phylum)}</code> • Epistemic: <strong>${escapeHtml(cogNode.kinetics.epistemicStatus)}</strong></div>
+        </div>
+        <div class="row">
+          ${[0, 1, 2].map((z) => `<button class="sm ${wbState.cognitiveZoom === z ? 'gold' : ''}" data-ucs-zoom="${z}">Zoom ${z}</button>`).join('')}
+        </div>
+      </div>
+      <div class="ucs-pillar-grid">
+        <div class="ucs-pillar-card">
+          <div class="telemetry-title"><span>1. Identity</span><span>${escapeHtml(cogNode.identity.authority)}</span></div>
+          <div style="font-size:11px; font-family:var(--mono);">${escapeHtml(cogNode.identity.nuid)} • ${escapeHtml(cogNode.identity.sig)}</div>
+          <div class="muted" style="font-size:11px;">Checksum: ${escapeHtml(cogNode.identity.checksum)}</div>
+        </div>
+        <div class="ucs-pillar-card">
+          <div class="telemetry-title"><span>2. State</span><span>${Object.keys(cogNode.state.facts ?? {}).length} facts • ${cogNode.state.unresolvedTbd?.length ?? 0} TBD</span></div>
+          <div class="muted" style="font-size:11px;">Tasks: ${escapeHtml((cogNode.state.openTasks ?? []).join(', ') || 'none')}</div>
+          <div class="muted" style="font-size:11px;">Gauges: ${escapeHtml((cogNode.state.gauges ?? []).map((g) => `${g.label}=${g.current}/${g.ceiling}`).join(', ') || 'none')}</div>
+        </div>
+        <div class="ucs-pillar-card">
+          <div class="telemetry-title"><span>3. Boundary (Heimdall)</span><span class="pill" style="padding:1px 6px; font-size:10px;">${escapeHtml(cogNode.boundary.state)}</span></div>
+          <div class="muted" style="font-size:11px;">Clearance: ${escapeHtml(cogNode.boundary.clearance)} • Rolled TBD: ${cogNode.boundary.rolledUpTbdCount} • Risk: ${cogNode.boundary.rolledUpRiskMilli}/1000</div>
+          <div class="muted" style="font-size:10.5px;">Perms (E/C/K/P): ${cogNode.boundary.epistemicPermMilli}/${cogNode.boundary.causalPermMilli}/${cogNode.boundary.kineticPermMilli}/${cogNode.boundary.physicalPermMilli}</div>
+        </div>
+        <div class="ucs-pillar-card">
+          <div class="telemetry-title"><span>4. Topology &amp; 5. Kinetics</span><span>${cogNode.topology.lateralEdges?.length ?? 0} lateral edges</span></div>
+          <div class="muted" style="font-size:11px;">Parents: ${escapeHtml(JSON.stringify(cogNode.topology.parentsByAxis))}</div>
+          <div class="muted" style="font-size:11px;">Uncertainty: ${cogNode.kinetics.influence.tbdUncertaintyMilli} • Salience: ${cogNode.kinetics.influence.salienceMilli}</div>
+        </div>
+      </div>
+      <details>
+        <summary>Fractal Horizon @LORE_CONTEXT Preview (Zoom ${wbState.cognitiveZoom})</summary>
+        <pre class="code telemetry-block" style="margin-top:6px;">${escapeHtml(cogHorizon?.text || '(No horizon text available for this observer lens)')}</pre>
+      </details>
+    </div>
+  ` : '';
 
   editor.innerHTML = `
     <div class="panel-card">
       <div class="panel-header">
-        <span class="panel-title">${wbState.isNewCard ? 'Create New Core Card' : `Editing ${escapeHtml(card.title)}`}</span>
-        <div class="row">
-          ${wbState.isNewCard ? '' : `<span class="pill">v${card.version}</span><button id="wb-delete-card" class="crimson sm">Soft Delete</button>`}
-          <button id="wb-save-card" class="gold">${st.worldSettings?.authoringMode === 'outline' ? 'Propose Write (Outline)' : 'Save to Core'}</button>
+        <span class="panel-title">${wbState.isNewCard ? 'Create New Box Card' : `The Box — ${escapeHtml(card.title)}`}</span>
+        <div class="row" style="gap:6px; flex-wrap:wrap;">
+          ${wbState.isNewCard ? '' : `<span class="pill">v${card.version}</span><button id="wb-scan-sig-whispers" class="sm teal" title="Raise Whispers from this card's missing SIG template questions">Scan Missing SIG Questions</button><button id="wb-delete-card" class="crimson sm">Soft Delete</button>`}
+          <button id="wb-save-card" class="gold">${st.worldSettings?.authoringMode === 'outline' ? 'Propose Write (Outline)' : 'Save to Vault'}</button>
         </div>
       </div>
 
       <div class="form-grid-2">
         <div>
           <label class="field-label" for="wb-edit-title">Title</label>
-          <input id="wb-edit-title" type="text" value="${escapeHtml(card.title)}" style="width:100%;" placeholder="Entity title..." />
+          <input id="wb-edit-title" type="text" value="${escapeHtml(card.title)}" style="width:100%;" placeholder="Node title..." />
         </div>
         <div>
           <label class="field-label" for="wb-edit-sig">101-SIG Type</label>
@@ -1142,10 +1890,21 @@ function renderWorkbenchEditor(st) {
         </div>
       </div>
 
+      <div class="row">
+        <div style="flex:1;">
+          <label class="field-label" for="wb-edit-template">Lore Template (${wbTemplatesCache.length} available)</label>
+          <select id="wb-edit-template" style="width:100%;">${tplOpts}</select>
+        </div>
+        <button id="wb-apply-template" class="sm teal" style="align-self:flex-end;">Apply Template Fields</button>
+      </div>
+      ${entryFlags.length ? `<div class="row" style="gap:6px; flex-wrap:wrap;"><span class="muted" style="font-size:11px;">Entry Flags:</span>${entryFlags.map((fl) => `<span class="pill gold" style="padding:1px 6px; font-size:10px;">${escapeHtml(fl)}</span>`).join('')}</div>` : ''}
+      ${attachableComponents.length ? `<div class="row" style="gap:6px; flex-wrap:wrap; align-items:center;"><span class="muted" style="font-size:11px;">Attach Components:</span>${attachableComponents.map((comp) => `<button class="sm" data-apply-comp="${escapeHtml(comp.id)}">+ ${escapeHtml(comp.title)}</button>`).join('')}</div>` : ''}
+      ${tplVal && tplVal.issues?.length ? `<div class="muted" style="font-size:11px; color:var(--gold);">Template notices: ${escapeHtml(tplVal.issues.map((i) => i.message).slice(0, 3).join(' | '))}</div>` : ''}
+
       <div class="form-grid-2">
         <div>
-          <label class="field-label" for="wb-edit-nuid">NUID ${wbState.isNewCard ? '(leave blank to auto-allocate)' : '(immutable)'}</label>
-          <input id="wb-edit-nuid" type="text" value="${escapeHtml(card.nuid)}" ${wbState.isNewCard ? '' : 'readonly'} style="width:100%; opacity:${wbState.isNewCard ? '1' : '0.75'};" placeholder="ODIN-CHA-NAME-FE-SYD" />
+          <label class="field-label" for="wb-edit-nuid">NUID ${wbState.isNewCard ? '(blank = auto, or type CONCEPT:name.01)' : '(immutable)'}</label>
+          <input id="wb-edit-nuid" type="text" value="${escapeHtml(card.nuid)}" ${wbState.isNewCard ? '' : 'readonly'} style="width:100%; opacity:${wbState.isNewCard ? '1' : '0.75'};" placeholder="Auto or CONCEPT:word.01" />
         </div>
         <div>
           <label class="field-label" for="wb-edit-tags">Tags (comma separated)</label>
@@ -1154,52 +1913,92 @@ function renderWorkbenchEditor(st) {
       </div>
 
       <div>
-        <label class="field-label" for="wb-edit-content">Narrative / Content</label>
-        <textarea id="wb-edit-content" rows="3" placeholder="Card lore or description...">${escapeHtml(card.content ?? '')}</textarea>
+        <div class="telemetry-title">
+          <span>Card Content (Prose &amp; Executable LoreScript v5.0 Source)</span>
+          <div class="row">
+            <button id="wb-lore-validate" class="sm">Validate LoreScript</button>
+            <button id="wb-lore-run" class="sm emerald">Execute LoreScript</button>
+          </div>
+        </div>
+        <textarea id="wb-edit-content" rows="4" placeholder="Write prose, typed edges ([[A]] >>causal:triggers>> [[B]]), @CONCEPT, @ACT, @TASK...">${escapeHtml(card.content ?? '')}</textarea>
+        <pre id="wb-lore-check-output" class="code telemetry-block" style="display:none; margin-top:6px; font-size:11px;"></pre>
       </div>
 
       <div>
         <div class="telemetry-title">
-          <span>Structured Fields (${wbState.draftFields.length})</span>
+          <span>Structured Fields (${wbState.draftFields.length}) — with Heimdall Visibility</span>
           <button id="wb-add-field" class="sm teal">+ Add Field</button>
         </div>
         <div id="wb-fields-container" style="display:flex; flex-direction:column; gap:6px;">
-          ${fieldRowsHtml || '<div class="muted" style="font-size:11px;">No fields yet. Click + Add Field.</div>'}
+          ${fieldRowsHtml || '<div class="muted" style="font-size:11px;">No fields yet. Click + Add Field or Apply Template Fields.</div>'}
+        </div>
+      </div>
+
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>Heimdall Containment Boundary</span><span>Masks internal TBDs/secrets when sealed</span></div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="wb-bnd-state">Boundary State</label>
+            <select id="wb-bnd-state" style="width:100%;">
+              ${['open', 'sealed', 'isolated', 'breached', 'abstract'].map((s) => `<option value="${s}" ${bnd.state === s ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wb-bnd-clearance">Clearance</label>
+            <select id="wb-bnd-clearance" style="width:100%;">
+              ${visOptions.map((c) => `<option value="${c}" ${bnd.clearance === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:6px;">
+          <label class="field-label" for="wb-bnd-digest">Boundary Summary Digest (Safe summary shown above seal)</label>
+          <input id="wb-bnd-digest" type="text" value="${escapeHtml(bnd.summaryDigest ?? '')}" style="width:100%;" placeholder="Short summary exposed when sealed" />
         </div>
       </div>
     </div>
 
+    ${ucsHtml}
+
     ${wbState.isNewCard ? '' : `
       <div class="panel-card">
-        <div class="telemetry-title"><span>Derived ECS Components (${componentsList.length})</span><span>Template: ${escapeHtml(card.templateId ?? wbState.detail?.template?.id ?? 'auto')}</span></div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px;">
-          ${componentsList.map((cid) => `<span class="pill cyan">${escapeHtml(cid)}</span>`).join('') || '<span class="muted">None</span>'}
-        </div>
-      </div>
-
-      <div class="panel-card">
-        <div class="telemetry-title"><span>Connected Links (${linksList.length})</span><span>Graph Topology</span></div>
+        <div class="telemetry-title"><span>Connected Links (${linksList.length})</span><span>Typed Directional Knowledge Graph</span></div>
         <div style="display:flex; flex-direction:column; gap:4px;">
-          ${linksList.map((l) => `
+          ${linksList.map((l) => {
+    const dir = l.direction ?? (l.isBidirectional ? 'bidirectional' : 'forward');
+    const arrow = dir === 'reverse' ? '<<' : dir === 'bidirectional' ? '<< >>' : '>>';
+    const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
+    const warnMsg = linkWarnByTarget.get(otherNuid);
+    return `
             <div class="kv-row">
-              <span>${escapeHtml(l.sourceNuid)} —[<strong>${escapeHtml(l.relationshipType)}</strong>]→ ${escapeHtml(l.targetNuid)}</span>
-              <span class="muted">${l.isSecret ? 'SECRET' : l.isBidirectional ? 'bidirectional' : 'forward'}</span>
-            </div>
-          `).join('') || '<div class="muted" style="font-size:11px;">No links attached yet.</div>'}
+              <span>${escapeHtml(l.sourceNuid)} <code>${arrow}${escapeHtml(l.axis ?? 'associative')}:${escapeHtml(l.relationshipType)}${arrow}</code> ${escapeHtml(l.targetNuid)}${warnMsg ? ` <span class="pill warn" style="padding:1px 5px; font-size:9.5px;" title="${escapeHtml(warnMsg)}">links_to mismatch</span>` : ''}</span>
+              <div class="row" style="gap:6px;">
+                <span class="muted">${l.isSecret ? 'SECRET' : dir}</span>
+                ${l.id ? `<button class="sm crimson" data-del-link="${escapeHtml(l.id)}" title="Delete link">×</button>` : ''}
+              </div>
+            </div>`;
+  }).join('') || '<div class="muted" style="font-size:11px;">No links attached yet.</div>'}
         </div>
-        <div class="row" style="margin-top:6px;">
-          <select id="wb-link-target" style="flex:1;" ${linkTargets ? '' : 'disabled'}>${linkTargets || '<option value="">No other visible cards</option>'}</select>
-          <input id="wb-link-rel" type="text" value="ALLY_OF" placeholder="RELATION_TYPE" style="width:150px;" />
+        <div class="form-grid-2" style="margin-top:6px;">
+          <select id="wb-link-target" ${linkTargets ? '' : 'disabled'}>${linkTargets || '<option value="">No other visible cards</option>'}</select>
+          <input id="wb-link-rel" type="text" value="relates_to" placeholder="relation (e.g. causes, part_of)" />
+        </div>
+        <div class="row" style="margin-top:4px; flex-wrap:wrap;">
+          <select id="wb-link-dir" style="width:140px;">
+            <option value="forward">forward (&gt;&gt;)</option>
+            <option value="reverse">reverse (&lt;&lt;)</option>
+            <option value="bidirectional">bidirectional (&lt;&lt; &gt;&gt;)</option>
+          </select>
+          <select id="wb-link-axis" style="width:140px;">
+            <option value="associative">associative</option>
+            <option value="causal">causal</option>
+            <option value="taxonomic">taxonomic</option>
+            <option value="compositional">compositional</option>
+            <option value="spatial">spatial</option>
+            <option value="scope">scope</option>
+          </select>
+          <label style="font-size:11px;"><input id="wb-link-secret" type="checkbox" /> Secret</label>
           <button id="wb-add-link" class="primary sm" ${linkTargets ? '' : 'disabled'}>+ Add Link</button>
         </div>
-      </div>
-
-      <div class="panel-card">
-        <div class="telemetry-title">
-          <span>Live Huginn @LORE_CONTEXT 1 Preview</span>
-          <span class="pill">${escapeHtml(st.observerView.observer)}</span>
-        </div>
-        <pre class="code">${escapeHtml(loreCtxText)}</pre>
       </div>
     `}
   `;
@@ -1212,6 +2011,12 @@ function renderWorkbenchEditor(st) {
   editor.querySelectorAll('[data-fld-val]').forEach((inp) => {
     inp.addEventListener('input', () => {
       wbState.draftFields[Number(inp.getAttribute('data-fld-val'))].value = inp.value;
+    });
+  });
+  editor.querySelectorAll('[data-fld-vis]').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const idx = Number(sel.getAttribute('data-fld-vis'));
+      wbState.draftFields[idx].visibility = sel.value;
     });
   });
   editor.querySelectorAll('[data-fld-tbd]').forEach((btn) => {
@@ -1230,28 +2035,180 @@ function renderWorkbenchEditor(st) {
     });
   });
 
+  editor.querySelectorAll('[data-ucs-zoom]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      wbState.cognitiveZoom = Number(btn.getAttribute('data-ucs-zoom') || 1);
+      if (card.nuid) await loadSelectedCardDetail(card.nuid);
+    });
+  });
+
+  editor.querySelectorAll('[data-del-link]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const linkId = btn.getAttribute('data-del-link');
+      const res = await api(`/api/core/link?id=${encodeURIComponent(linkId)}`, 'DELETE');
+      showToast('Link Removed', 'info', linkId);
+      if (res.state) applyState(res.state);
+      if (card.nuid) await loadSelectedCardDetail(card.nuid);
+    });
+  });
+
   document.getElementById('wb-add-field')?.addEventListener('click', () => {
     captureWorkbenchFormDraft();
-    wbState.draftFields.push({ key: `custom_field_${wbState.draftFields.length + 1}`, value: '' });
+    wbState.draftFields.push({ key: `field_${wbState.draftFields.length + 1}`, value: '', visibility: 'public' });
     renderWorkbenchEditor(appState);
   });
+
+  document.getElementById('wb-apply-template')?.addEventListener('click', async () => {
+    captureWorkbenchFormDraft();
+    const tplId = document.getElementById('wb-edit-template')?.value || '';
+    const sig = document.getElementById('wb-edit-sig')?.value || 'CPT';
+    const data = await api(`/api/core/template?${tplId ? `id=${encodeURIComponent(tplId)}` : `sig=${encodeURIComponent(sig)}`}`, 'GET');
+    const tpl = data.template;
+    if (!tpl) return;
+    const existingKeys = new Set(wbState.draftFields.map((f) => f.key));
+    let added = 0;
+    for (const sec of tpl.sections ?? []) {
+      for (const fld of sec.fields ?? []) {
+        if (!existingKeys.has(fld.key)) {
+          wbState.draftFields.push({
+            key: fld.key,
+            value: `[TBD: ${fld.question || fld.label || fld.key}]`,
+            visibility: fld.visibility ?? 'public',
+          });
+          existingKeys.add(fld.key);
+          added += 1;
+        }
+      }
+    }
+    if (wbState.draftCard) wbState.draftCard.templateId = tpl.id;
+    showToast('Template Applied', 'ok', `${tpl.title}: added ${added} structured field(s)`);
+    renderWorkbenchEditor(appState);
+  });
+
+  editor.querySelectorAll('[data-apply-comp]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      captureWorkbenchFormDraft();
+      const compId = btn.getAttribute('data-apply-comp');
+      const data = await api(`/api/core/template?id=${encodeURIComponent(compId)}`, 'GET');
+      const comp = data.template;
+      if (!comp) return;
+      const existingKeys = new Set(wbState.draftFields.map((f) => f.key));
+      let added = 0;
+      for (const sec of comp.sections ?? []) {
+        for (const fld of sec.fields ?? []) {
+          const key = fld.key || fld.path || fld.id;
+          if (!key || existingKeys.has(key)) continue;
+          const isShad = comp.content_flag === 'shadow' || sec.content_flag === 'shadow' || fld.content_flag === 'shadow';
+          wbState.draftFields.push({
+            key,
+            value: `[TBD: ${fld.questions?.[0] || fld.label || key}]`,
+            visibility: isShad ? 'hidden' : 'public',
+          });
+          existingKeys.add(key);
+          added += 1;
+        }
+      }
+      showToast('Component Attached', 'ok', `${comp.title}: added ${added} field(s)`);
+      renderWorkbenchEditor(appState);
+    });
+  });
+
+  document.getElementById('wb-lore-validate')?.addEventListener('click', async () => {
+    const source = document.getElementById('wb-edit-content')?.value || '';
+    const out = document.getElementById('wb-lore-check-output');
+    const res = await api('/api/core/card/lore-check', 'POST', { source });
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = JSON.stringify(res, null, 2);
+    }
+  });
+
+  document.getElementById('wb-lore-run')?.addEventListener('click', async () => {
+    const source = document.getElementById('wb-edit-content')?.value?.trim() || '';
+    if (!source) {
+      showToast('Card content is empty', 'info');
+      return;
+    }
+    const res = await api('/api/lorescript/run', 'POST', { source });
+    if (res.state) applyState(res.state, true);
+    const out = document.getElementById('wb-lore-check-output');
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = JSON.stringify(
+        { ok: res.ok, version: res.version, persistedEdges: res.persistedEdges, conceptsCommitted: res.conceptsCommitted?.length, htnPlan: res.htnPlan },
+        null,
+        2,
+      );
+    }
+    if (card.nuid) await loadSelectedCardDetail(card.nuid);
+    showToast('Executed Card LoreScript', res.ok ? 'ok' : 'error', `edges=${res.persistedEdges}, concepts=${res.conceptsCommitted?.length ?? 0}`);
+  });
+
+  document.getElementById('wb-scan-sig-whispers')?.addEventListener('click', (e) =>
+    withButtonLoading(e.currentTarget, 'Scanning SIG Qs...', async () => {
+      if (!card.nuid) return;
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/whispers/scan', 'POST', {
+        targetNuid: card.nuid,
+        sources: ['missing_sig_fields', 'unlinked_mentions'],
+        maxPerCard: 6,
+        observer,
+        role,
+      });
+      if (res.state) applyState(res.state);
+      switchWorkspace('yggdrasil');
+      switchYggSubtab('whispers');
+      const filterEl = document.getElementById('wh-filter');
+      if (filterEl) filterEl.value = 'all';
+      renderWhispersPane(res);
+      showToast(
+        `Scanned "${card.title}" SIG Template`,
+        'ok',
+        `${res.addedCount} new question whisper(s) raised.`,
+      );
+    }),
+  );
 
   document.getElementById('wb-save-card')?.addEventListener('click', async () => {
     const title = document.getElementById('wb-edit-title').value.trim();
     const sig = document.getElementById('wb-edit-sig').value;
+    const templateId = document.getElementById('wb-edit-template')?.value || undefined;
     const nuid = document.getElementById('wb-edit-nuid').value.trim();
     const tags = document.getElementById('wb-edit-tags').value;
     const content = document.getElementById('wb-edit-content').value;
     const fields = {};
+    const fieldMeta = {};
     for (const row of wbState.draftFields) {
       const k = row.key.trim();
-      if (k) fields[k] = row.value;
+      if (k) {
+        fields[k] = row.value;
+        fieldMeta[k] = {
+          ...(wbState.draftFieldMeta[k] ?? {}),
+          visibility: row.visibility || 'public',
+        };
+      }
     }
+    const boundary = {
+      state: document.getElementById('wb-bnd-state')?.value || 'open',
+      clearance: document.getElementById('wb-bnd-clearance')?.value || 'public',
+      summaryDigest: document.getElementById('wb-bnd-digest')?.value || title,
+    };
 
-    const res = await api('/api/core/card', 'POST', { nuid, title, sig, tags, content, fields, replaceFields: true });
+    const res = await api('/api/core/card', 'POST', {
+      nuid,
+      title,
+      sig,
+      templateId,
+      tags,
+      content,
+      fields,
+      fieldMeta,
+      boundary,
+      replaceFields: true,
+    });
     wbState.draftCard = null;
     if (res.result?.applied) {
-      showToast('Card Saved', 'ok', `${res.result.card.title} (${res.result.card.nuid})`);
+      showToast('Card Saved to Vault', 'ok', `${res.result.card.title} (${res.result.card.nuid})`);
       wbState.selectedNuid = res.result.card.nuid;
       wbState.isNewCard = false;
     } else {
@@ -1267,17 +2224,24 @@ function renderWorkbenchEditor(st) {
     showToast('Card Soft-Deleted', 'info', card.nuid);
     wbState.selectedNuid = null;
     wbState.detail = null;
+    wbState.cognitiveNode = null;
     if (res.state) applyState(res.state);
   });
 
   document.getElementById('wb-add-link')?.addEventListener('click', async () => {
     const targetNuid = document.getElementById('wb-link-target').value;
     const relationshipType = document.getElementById('wb-link-rel').value.trim();
+    const direction = document.getElementById('wb-link-dir').value;
+    const axis = document.getElementById('wb-link-axis').value;
+    const isSecret = Boolean(document.getElementById('wb-link-secret')?.checked);
     if (!targetNuid) return;
     const res = await api('/api/core/link', 'POST', {
       sourceNuid: card.nuid,
       targetNuid,
       relationshipType,
+      direction,
+      axis,
+      isSecret,
     });
     showToast('Link Created', 'ok', `${card.nuid} -> ${targetNuid}`);
     if (res.state) applyState(res.state);
@@ -1285,109 +2249,7 @@ function renderWorkbenchEditor(st) {
   });
 }
 
-// ── Workspace 4: System Monitor & AI Error Reporter ──────────────────────────
-
-function renderMonitorWorkspace(st) {
-  const h = st.systemHealth ?? {};
-  const memPct = Math.min(100, Math.round(((h.heapUsedMB ?? 0) / (h.heapCapMB ?? 96)) * 100));
-  const errCounts = st.errorCounts ?? { error: 0, warn: 0 };
-
-  document.getElementById('mon-health-grid').innerHTML = `
-    <div class="health-card">
-      <div class="telemetry-title"><span>Node Heap Memory</span><span>${memPct}%</span></div>
-      <div class="health-value">${h.heapUsedMB ?? 0} / ${h.heapCapMB ?? 96} MB</div>
-      <div class="muted">RSS: ${h.rssMB ?? 0} MB • Uptime: ${h.uptimeSec ?? 0}s</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${memPct}%; background:${memPct > 80 ? 'var(--crimson)' : 'var(--cyan)'};"></div></div>
-    </div>
-    <div class="health-card">
-      <div class="telemetry-title"><span>Journal Hash Chain</span><span class="${h.journalValid ? 'badge-ok' : 'badge-fail'}">${h.journalValid ? 'VALID' : 'BROKEN'}</span></div>
-      <div class="health-value">${h.journalCount ?? 0} Events</div>
-      <div class="muted">Canon: ${escapeHtml((st.canonicalHash ?? '').slice(0, 14))}...</div>
-    </div>
-    <div class="health-card">
-      <div class="telemetry-title"><span>World Scale</span><span>Tick ${st.tick}</span></div>
-      <div class="health-value">${h.totalCards ?? 0} Cards</div>
-      <div class="muted">${h.totalLinks ?? 0} Links • ${h.pendingProposals ?? 0} Proposals • ${h.tbdCount ?? 0} TBDs</div>
-    </div>
-    <div class="health-card">
-      <div class="telemetry-title"><span>Captured Diagnostics</span><span>JSONL Logged</span></div>
-      <div class="health-value" style="color:${errCounts.error > 0 ? '#fca5a5' : '#6ee7b7'};">${errCounts.error} Errors</div>
-      <div class="muted">${errCounts.warn} Warnings • Saved to data/odin-error-log.jsonl</div>
-    </div>
-  `;
-
-  // Self-test results
-  const stBody = document.getElementById('mon-selftest-body');
-  const failCopyBtn = document.getElementById('mon-copy-fail-ai');
-  const stRes = st.lastSelfTest;
-  if (!stRes) {
-    failCopyBtn.style.display = 'none';
-    stBody.innerHTML = '<div class="muted">Click <strong>Run Core Self-Tests</strong> to verify all 5 Core pillars in ~20ms.</div>';
-  } else {
-    failCopyBtn.style.display = stRes.failed > 0 ? 'inline-block' : 'none';
-    stBody.innerHTML = `
-      <div class="kv-row">
-        <span>Last Run (${escapeHtml(stRes.ranAt.slice(11, 19))})</span>
-        <span class="${stRes.ok ? 'badge-ok' : 'badge-fail'}">${stRes.passed}/${stRes.total} Passed (${stRes.durationMs} ms)</span>
-      </div>
-      ${stRes.checks.map((c) => `
-        <div class="check-row">
-          <div>
-            <div style="font-weight:700; font-size:12px;">${c.ok ? '<span class="badge-ok">PASS</span>' : '<span class="badge-fail">FAIL</span>'} ${escapeHtml(c.name)}</div>
-            <div class="muted" style="font-size:11px;">${escapeHtml(c.detail)}</div>
-          </div>
-          <span class="pill" style="font-size:10px;">${c.durationMs} ms</span>
-        </div>
-      `).join('')}
-    `;
-  }
-
-  // Error console
-  const errors = st.recentErrors ?? [];
-  const listEl = document.getElementById('mon-errors-list');
-  if (errors.length === 0) {
-    listEl.innerHTML = '<div class="muted">No errors or warnings captured in this session. You are clean!</div>';
-  } else {
-    listEl.innerHTML = errors.map((err, idx) => `
-      <div class="error-card ${escapeHtml(err.severity)}">
-        <div class="panel-header">
-          <div class="row">
-            <span class="pill ${err.severity === 'warn' ? 'warn' : 'crimson'}">${escapeHtml(err.severity.toUpperCase())} • ${escapeHtml(err.source)}</span>
-            <span class="muted" style="font-family:var(--mono); font-size:11px;">${escapeHtml(err.timestamp)}</span>
-            ${err.route ? `<span class="pill">${escapeHtml(err.route)}</span>` : ''}
-          </div>
-          <button class="sm gold" data-copy-single-err="${idx}">Copy for Coding AI</button>
-        </div>
-        <div style="font-size:12.5px; color:#f8fafc;"><strong>What happened:</strong> ${escapeHtml(err.plainEnglish)}</div>
-        <div class="muted"><strong>Suggested fix:</strong> ${escapeHtml(err.suggestion)}</div>
-        <details>
-          <summary>Technical details (${escapeHtml(err.message)})</summary>
-          <pre class="code" style="margin-top:6px;">${escapeHtml(JSON.stringify({ id: err.id, code: err.code, statusCode: err.statusCode, message: err.message, context: err.context }, null, 2))}${err.stack ? '\n\n' + escapeHtml(err.stack) : ''}</pre>
-        </details>
-      </div>
-    `).join('');
-
-    listEl.querySelectorAll('[data-copy-single-err]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const err = errors[Number(btn.getAttribute('data-copy-single-err'))];
-        const md = [
-          `# Odin Error Report (${err.id})`,
-          `- **Time:** ${err.timestamp}`,
-          `- **Severity:** ${err.severity.toUpperCase()}`,
-          `- **Source:** ${err.source}${err.route ? ` (${err.route})` : ''}`,
-          `- **Plain English:** ${err.plainEnglish}`,
-          `- **Exact Message:** \`${err.message}\``,
-          err.context ? `\n**Context:**\n\`\`\`json\n${JSON.stringify(err.context, null, 2)}\n\`\`\`` : '',
-          err.stack ? `\n**Stack Trace:**\n\`\`\`\n${err.stack}\n\`\`\`` : '',
-        ].filter(Boolean).join('\n');
-        const ok = await copyToClipboard(md);
-        showToast(ok ? 'Copied Error Report' : 'Copy Failed', ok ? 'ok' : 'error', 'Paste directly into your coding AI chat.');
-      });
-    });
-  }
-}
-
-// ── State Application & Event Wiring ─────────────────────────────────────────
+// ── Workspace 5: GraphWalks Lab & Benchmarks ─────────────────────────────────
 
 function renderGraphWalkProofCard(entry, headingTitle) {
   const isFailed = entry.mode === 'strict-lm-failed' || entry.mode === 'cognitive-loop-failed';
@@ -1496,16 +2358,13 @@ function renderGraphWalkProofCard(entry, headingTitle) {
 }
 
 function renderGraphWalksWorkspace(st) {
+  syncLoopbackControlsToDom();
   const pane = document.getElementById('gw-results-pane');
   const trajPill = document.getElementById('gw-traj-count');
   const exportBtn = document.getElementById('gw-btn-export-jsonl');
   const cnt = st.trainingTrajectoryCount ?? 0;
-  if (trajPill) {
-    trajPill.textContent = `${cnt} trajector${cnt === 1 ? 'y' : 'ies'}`;
-  }
-  if (exportBtn) {
-    exportBtn.disabled = cnt === 0;
-  }
+  if (trajPill) trajPill.textContent = `${cnt} trajector${cnt === 1 ? 'y' : 'ies'}`;
+  if (exportBtn) exportBtn.disabled = cnt === 0;
   if (!pane) return;
 
   const bm = st.lastBenchmark;
@@ -1520,7 +2379,7 @@ function renderGraphWalksWorkspace(st) {
           <span class="pill gold">Zero-Window Graph Traversal</span>
         </div>
         <p class="muted" style="margin:0;">
-          Click <strong>Run Multi-Scale Benchmark</strong> on the left to evaluate 4k → 128k/256k token directed graph reasoning tasks (Parents &amp; exact-depth BFS with few-shot decoys), or run a 16k sample / custom prompt to inspect the LoreScript <code>@QUERY</code>, <code>Final Answer: [...]</code>, and Huginn proof subgraph.
+          Use <strong>Run Multi-Scale Benchmark</strong> on the left to evaluate 4k → 128k/256k token directed graph reasoning tasks, or run a single 16k/custom prompt to inspect the LoreScript <code>@QUERY</code>, <code>Final Answer: [...]</code>, and Huginn proof subgraph.
         </p>
       </div>
     `;
@@ -1540,7 +2399,6 @@ function renderGraphWalksWorkspace(st) {
   let timeHeapLabel = 'Execution Latency';
   let timeHeap = '--';
   let timeHeapSub = '';
-
   let savedValNum = null;
 
   if (showSingle) {
@@ -1566,15 +2424,9 @@ function renderGraphWalksWorkspace(st) {
     f1Val = bm.macroF1.toFixed(4);
     f1Sub = `${bm.tasks} tasks • ${bm.cognitiveLoopCount ? `${bm.cognitiveLoopCount} cognitive / ` : ''}${bm.loopbackCount ?? 0} LM / ${bm.fallbackCount ?? 0} parser / ${(bm.strictFailedCount ?? 0) + (bm.cognitiveFailedCount ?? 0)} failed${bm.rawBaselineCount ? ` / ${bm.rawBaselineCount} raw-LLM` : ''}`;
     rawTok = maxRow?.rawPromptTokens ?? 0;
-    rawSub = bm.rawLmBaseline
-      ? 'Sent directly to LLM (No offload)'
-      : `Max task (${maxRow?.scale ?? 'max'}) bypassed LM window`;
+    rawSub = bm.rawLmBaseline ? 'Sent directly to LLM (No offload)' : `Max task (${maxRow?.scale ?? 'max'}) bypassed LM window`;
     lmTok = maxRow?.lmInputTokens ?? 0;
-    lmSub = bm.rawLmBaseline
-      ? 'Full raw prompt in LLM window'
-      : bm.cognitiveLoop
-        ? 'Cumulative LM context across turns'
-        : 'Max task query tokens';
+    lmSub = bm.rawLmBaseline ? 'Full raw prompt in LLM window' : bm.cognitiveLoop ? 'Cumulative LM context across turns' : 'Max task query tokens';
     savedValNum = bm.meanContextReductionPct;
     savedPct = `${bm.meanContextReductionPct.toFixed(2)}%`;
     savedSub = bm.rawLmBaseline ? '0% offloaded (LLM ran alone)' : `Mean across ${bm.tasks} tasks`;
@@ -1587,42 +2439,18 @@ function renderGraphWalksWorkspace(st) {
 
   let alertBanner = '';
   if (!showSingle && bm?.rawLmBaseline) {
-    alertBanner = `
-      <div class="gw-alert-banner warn">
-        <strong>Raw LLM Baseline Active (LLM Alone • No Huginn Offload):</strong> The full raw graph prompt (${Number(rawTok).toLocaleString()} max tokens) was pushed directly into the LLM attention window. Token savings = <code>0.00%</code>.
-      </div>
-    `;
+    alertBanner = `<div class="gw-alert-banner warn"><strong>Raw LLM Baseline Active:</strong> Full raw graph pushed directly to LLM window. Token savings = <code>0.00%</code>.</div>`;
   } else if (!showSingle && bm?.usedLoopbackRequest) {
     if ((bm.cognitiveFailedCount ?? 0) > 0) {
-      alertBanner = `
-        <div class="gw-alert-banner fail">
-          <strong>Closed-Loop Cognitive Failures (${bm.cognitiveFailedCount}/${bm.tasks}):</strong> ${escapeHtml(bm.firstFallbackReason || 'Cognitive loop did not complete Final Answer: [...].')}
-        </div>
-      `;
+      alertBanner = `<div class="gw-alert-banner fail"><strong>Closed-Loop Cognitive Failures (${bm.cognitiveFailedCount}/${bm.tasks}):</strong> ${escapeHtml(bm.firstFallbackReason || 'Cognitive loop failed.')}</div>`;
     } else if ((bm.strictFailedCount ?? 0) > 0) {
-      alertBanner = `
-        <div class="gw-alert-banner fail">
-          <strong>Strict LM-Only Failures (${bm.strictFailedCount}/${bm.tasks}):</strong> ${escapeHtml(bm.firstFallbackReason || 'Loopback tiny LM did not return valid @QUERY syntax.')}
-        </div>
-      `;
+      alertBanner = `<div class="gw-alert-banner fail"><strong>Strict LM-Only Failures (${bm.strictFailedCount}/${bm.tasks}):</strong> ${escapeHtml(bm.firstFallbackReason || 'Loopback tiny LM failed.')}</div>`;
     } else if ((bm.fallbackCount ?? 0) > 0) {
-      alertBanner = `
-        <div class="gw-alert-banner warn">
-          <strong>Loopback Fallback Notice (${bm.fallbackCount}/${bm.tasks} used deterministic-parser):</strong> ${escapeHtml(bm.firstFallbackReason || 'Local loopback server was unreachable; deterministic LoreScript parser handled the queries.')}
-        </div>
-      `;
+      alertBanner = `<div class="gw-alert-banner warn"><strong>Loopback Fallback (${bm.fallbackCount}/${bm.tasks}):</strong> ${escapeHtml(bm.firstFallbackReason || 'Fell back to deterministic parser.')}</div>`;
     } else if ((bm.cognitiveLoopCount ?? 0) === bm.tasks && bm.tasks > 0) {
-      alertBanner = `
-        <div class="gw-alert-banner ok">
-          <strong>Verified Closed-Loop Cognitive Run (${bm.cognitiveLoopCount}/${bm.tasks}):</strong> Your local LM queried Huginn mid-thought via <code>@QUERY</code>, read compact memory injections, and authored every <code>Final Answer: [...]</code> itself.
-        </div>
-      `;
+      alertBanner = `<div class="gw-alert-banner ok"><strong>Verified Closed-Loop Cognitive Run (${bm.cognitiveLoopCount}/${bm.tasks}):</strong> LM queried Huginn mid-thought via <code>@QUERY</code>.</div>`;
     } else if ((bm.loopbackCount ?? 0) === bm.tasks && bm.tasks > 0) {
-      alertBanner = `
-        <div class="gw-alert-banner ok">
-          <strong>Verified Live Loopback Tiny-LM Run (${bm.loopbackCount}/${bm.tasks}):</strong> Every query was compiled by your local LM in <code>loopback-slm</code> mode with zero fallbacks${bm.paraphraseQuery ? ' (Paraphrased Anti-Regex English)' : ''}.
-        </div>
-      `;
+      alertBanner = `<div class="gw-alert-banner ok"><strong>Verified Live Loopback Run (${bm.loopbackCount}/${bm.tasks})</strong></div>`;
     }
   }
 
@@ -1630,36 +2458,12 @@ function renderGraphWalksWorkspace(st) {
   let html = `
     ${alertBanner}
     <div class="gw-kpi-grid">
-      <div class="health-card">
-        <div class="muted">${showSingle ? 'Task Set F1' : 'Benchmark Macro F1'}</div>
-        <div class="health-value" style="color:${f1Val === '0.0000' ? 'var(--crimson)' : 'var(--emerald)'};">${escapeHtml(f1Val)}</div>
-        <div class="muted">${escapeHtml(f1Sub)}</div>
-      </div>
-      <div class="health-card">
-        <div class="muted">${showSingle ? 'Raw Graph Prompt Tokens' : 'Max-Scale Raw Tokens'}</div>
-        <div class="health-value">${Number(rawTok).toLocaleString()}</div>
-        <div class="muted">${escapeHtml(rawSub)}</div>
-      </div>
-      <div class="health-card">
-        <div class="muted">${showSingle ? 'Tiny LM Context Tokens' : 'Max-Scale LM Tokens'}</div>
-        <div class="health-value" style="color:var(--cyan);">${Number(lmTok).toLocaleString()}</div>
-        <div class="muted">${escapeHtml(lmSub)}</div>
-      </div>
-      <div class="health-card">
-        <div class="muted">${showSingle ? 'Context Eliminated' : 'Mean Context Eliminated'}</div>
-        <div class="health-value" style="color:${savedColor};">${escapeHtml(savedPct)}</div>
-        <div class="muted">${escapeHtml(savedSub)}</div>
-      </div>
-      <div class="health-card">
-        <div class="muted">Graph Scale (Nodes / Edges)</div>
-        <div class="health-value">${escapeHtml(graphScale)}</div>
-        <div class="muted">${escapeHtml(graphSub)}</div>
-      </div>
-      <div class="health-card">
-        <div class="muted">${escapeHtml(timeHeapLabel)}</div>
-        <div class="health-value">${escapeHtml(timeHeap)}</div>
-        <div class="muted">${escapeHtml(timeHeapSub)}</div>
-      </div>
+      <div class="health-card"><div class="muted">${showSingle ? 'Task Set F1' : 'Benchmark Macro F1'}</div><div class="health-value" style="color:${f1Val === '0.0000' ? 'var(--crimson)' : 'var(--emerald)'};">${escapeHtml(f1Val)}</div><div class="muted">${escapeHtml(f1Sub)}</div></div>
+      <div class="health-card"><div class="muted">${showSingle ? 'Raw Graph Prompt Tokens' : 'Max-Scale Raw Tokens'}</div><div class="health-value">${Number(rawTok).toLocaleString()}</div><div class="muted">${escapeHtml(rawSub)}</div></div>
+      <div class="health-card"><div class="muted">${showSingle ? 'Tiny LM Context Tokens' : 'Max-Scale LM Tokens'}</div><div class="health-value" style="color:var(--cyan);">${Number(lmTok).toLocaleString()}</div><div class="muted">${escapeHtml(lmSub)}</div></div>
+      <div class="health-card"><div class="muted">${showSingle ? 'Context Eliminated' : 'Mean Context Eliminated'}</div><div class="health-value" style="color:${savedColor};">${escapeHtml(savedPct)}</div><div class="muted">${escapeHtml(savedSub)}</div></div>
+      <div class="health-card"><div class="muted">Graph Scale (Nodes / Edges)</div><div class="health-value">${escapeHtml(graphScale)}</div><div class="muted">${escapeHtml(graphSub)}</div></div>
+      <div class="health-card"><div class="muted">${escapeHtml(timeHeapLabel)}</div><div class="health-value">${escapeHtml(timeHeap)}</div><div class="muted">${escapeHtml(timeHeapSub)}</div></div>
     </div>
   `;
 
@@ -1675,57 +2479,31 @@ function renderGraphWalksWorkspace(st) {
             <button id="gw-toggle-all-proofs" class="sm ${expandAllBenchmarkProofs ? 'gold' : ''}">${expandAllBenchmarkProofs ? 'Show Selected Row Only' : `Expand All Proofs (${bm.rows.length})`}</button>
           </div>
         </div>
-        <div class="muted" style="font-size:11px; margin-bottom:6px;">
-          Click any test row below to inspect Odin’s exact LM thought/reply, compiled <code>@QUERY</code>, predicted vs. expected nodes, and Huginn proof subgraph.
-        </div>
         <div style="overflow-x:auto;">
           <table class="ygg-table">
-            <thead>
-              <tr>
-                <th>Task</th>
-                <th>Op</th>
-                <th>Mode</th>
-                <th>Nodes</th>
-                <th>Edges</th>
-                <th>Raw Tok</th>
-                <th>LM Tok</th>
-                <th>Saved %</th>
-                <th>F1</th>
-                <th>Time</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Task</th><th>Op</th><th>Mode</th><th>Nodes</th><th>Edges</th><th>Raw Tok</th><th>LM Tok</th><th>Saved %</th><th>F1</th><th>Time</th></tr></thead>
             <tbody>
               ${bm.rows.map((r, idx) => {
-                const isInspected = expandAllBenchmarkProofs || idx === safeIdx;
-                return `
-                  <tr class="gw-row-clickable ${!expandAllBenchmarkProofs && idx === safeIdx ? 'gw-row-selected' : ''}" data-bm-idx="${idx}" title="Click to inspect full proof and LM thought for ${escapeHtml(r.taskId)}">
+      const isInspected = expandAllBenchmarkProofs || idx === safeIdx;
+      return `
+                  <tr class="gw-row-clickable ${!expandAllBenchmarkProofs && idx === safeIdx ? 'gw-row-selected' : ''}" data-bm-idx="${idx}">
                     <td><span class="gw-proof-badge">${isInspected ? '▾' : '▸'}</span><strong>${escapeHtml(r.taskId)}</strong></td>
                     <td><code>${escapeHtml(r.op)}</code></td>
-                    <td><span class="pill ${r.mode === 'cognitive-loop' ? 'safe' : r.mode === 'loopback-slm' ? 'gold' : r.mode === 'strict-lm-failed' || r.mode === 'cognitive-loop-failed' || r.mode === 'raw-lm-baseline' ? 'crimson' : 'cyan'}" style="padding:1px 6px; font-size:10px;">${escapeHtml(r.mode)}</span></td>
-                    <td>${r.nodeCount}</td>
-                    <td>${r.edgeCount}</td>
-                    <td>${Number(r.rawPromptTokens).toLocaleString()}</td>
-                    <td>${r.lmInputTokens}</td>
+                    <td><span class="pill ${r.mode === 'cognitive-loop' ? 'safe' : r.mode === 'loopback-slm' ? 'gold' : 'cyan'}" style="padding:1px 6px; font-size:10px;">${escapeHtml(r.mode)}</span></td>
+                    <td>${r.nodeCount}</td><td>${r.edgeCount}</td><td>${Number(r.rawPromptTokens).toLocaleString()}</td><td>${r.lmInputTokens}</td>
                     <td style="color:${r.contextReductionPct === 0 ? 'var(--crimson)' : 'var(--gold)'};">${r.contextReductionPct.toFixed(2)}%</td>
-                    <td class="${r.f1 >= 0.999 ? 'badge-ok' : r.f1 === 0 ? 'badge-fail' : 'badge-warn'}">${r.f1.toFixed(3)}</td>
+                    <td class="${r.f1 >= 0.999 ? 'badge-ok' : 'badge-fail'}">${r.f1.toFixed(3)}</td>
                     <td>${r.timingMs.toFixed(1)} ms</td>
-                  </tr>
-                `;
-              }).join('')}
+                  </tr>`;
+    }).join('')}
             </tbody>
           </table>
         </div>
       </div>
     `;
-
-    if (expandAllBenchmarkProofs) {
-      html += `<div class="gw-proof-stack">${bm.rows.map((r, i) => renderGraphWalkProofCard(r, `Proof #${i + 1}: ${r.taskId}`)).join('')}</div>`;
-    } else {
-      html += renderGraphWalkProofCard(
-        bm.rows[safeIdx],
-        `Task Proof & LM Thought: ${bm.rows[safeIdx].taskId} (Click any row above to switch)`,
-      );
-    }
+    html += expandAllBenchmarkProofs
+      ? `<div class="gw-proof-stack">${bm.rows.map((r, i) => renderGraphWalkProofCard(r, `Proof #${i + 1}: ${r.taskId}`)).join('')}</div>`
+      : renderGraphWalkProofCard(bm.rows[safeIdx], `Task Proof & LM Thought: ${bm.rows[safeIdx].taskId}`);
   }
 
   if (run) {
@@ -1738,7 +2516,6 @@ function renderGraphWalksWorkspace(st) {
     expandAllBenchmarkProofs = !expandAllBenchmarkProofs;
     if (appState) renderGraphWalksWorkspace(appState);
   });
-
   pane.querySelectorAll('tr[data-bm-idx]').forEach((tr) => {
     tr.addEventListener('click', () => {
       const idx = Number.parseInt(tr.getAttribute('data-bm-idx') || '0', 10);
@@ -1749,32 +2526,169 @@ function renderGraphWalksWorkspace(st) {
   });
 }
 
+// ── Workspace 6: Vault, Refinery & Verification Monitor ──────────────────────
+
+async function refreshRefineryPreview() {
+  const body = document.getElementById('mon-refinery-body');
+  if (!body) return;
+  try {
+    const [vst, refData] = await Promise.all([api('/api/vault/status', 'GET'), api('/api/refinery/preview', 'GET')]);
+    const bySource = Object.entries(refData.bySource ?? {})
+      .map(([k, v]) => `<span class="pill cyan">${escapeHtml(k)}: ${v}</span>`)
+      .join(' ');
+    const rows = (refData.recentRecords ?? [])
+      .map(
+        (r) => `
+      <div class="telemetry-block" style="padding:8px 10px;">
+        <div class="telemetry-title"><span>${escapeHtml(r.source ?? 'sft')} • ${escapeHtml(r.format ?? 'sft')}</span><span>${escapeHtml(r.id ?? '')}</span></div>
+        <div style="font-size:11.5px; color:#f8fafc;"><strong>Prompt:</strong> ${escapeHtml(r.prompt ?? '')}</div>
+        <pre class="code" style="margin-top:4px; color:#94a3b8;">${escapeHtml(String(r.chosen ?? '').slice(0, 280))}</pre>
+      </div>`,
+      )
+      .join('');
+    body.innerHTML = `
+      <div class="row" style="flex-wrap:wrap;">
+        <span class="pill ${vst.exists ? 'safe' : 'warn'}">${vst.exists ? 'Vault Saved on Disk' : 'Vault Not Yet Saved to Disk'} (${vst.cards} cards, ${vst.links} links)</span>
+        <span class="pill teal">Yggdrasil Synsets: ${vst.yggdrasilSynsets}</span>
+        <span class="pill gold">Refinery Total: ${refData.totalCount} (Disk SFT: ${refData.diskCount} • Session Swarm/GW: ${refData.sessionCount})</span>
+      </div>
+      ${bySource ? `<div class="row" style="flex-wrap:wrap;">${bySource}</div>` : ''}
+      ${rows || '<div class="muted">No SFT refinery records persisted yet. Teach concepts in Yggdrasil or run LoreScript programs to accumulate training data.</div>'}
+    `;
+  } catch {
+    body.innerHTML = '<div class="muted">Unable to load refinery preview.</div>';
+  }
+}
+
+function renderMonitorWorkspace(st) {
+  const h = st.systemHealth ?? {};
+  const memPct = Math.min(100, Math.round(((h.heapUsedMB ?? 0) / (h.heapCapMB ?? 96)) * 100));
+  const errCounts = st.errorCounts ?? { error: 0, warn: 0 };
+
+  document.getElementById('mon-health-grid').innerHTML = `
+    <div class="health-card">
+      <div class="telemetry-title"><span>Node Heap Memory</span><span>${memPct}%</span></div>
+      <div class="health-value">${h.heapUsedMB ?? 0} / ${h.heapCapMB ?? 96} MB</div>
+      <div class="muted">RSS: ${h.rssMB ?? 0} MB • Uptime: ${h.uptimeSec ?? 0}s</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${memPct}%; background:${memPct > 80 ? 'var(--crimson)' : 'var(--cyan)'};"></div></div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Journal Hash Chain</span><span class="${h.journalValid ? 'badge-ok' : 'badge-fail'}">${h.journalValid ? 'VALID' : 'BROKEN'}</span></div>
+      <div class="health-value">${h.journalCount ?? 0} Events</div>
+      <div class="muted">Canon: ${escapeHtml((st.canonicalHash ?? '').slice(0, 14))}...</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Vault Scale</span><span>Tick ${st.tick}</span></div>
+      <div class="health-value">${h.totalCards ?? 0} Cards</div>
+      <div class="muted">${h.totalLinks ?? 0} Links • ${h.yggdrasilSynsets ?? 0} Synsets • ${h.tbdCount ?? 0} TBDs</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Captured Diagnostics</span><span>JSONL Logged</span></div>
+      <div class="health-value" style="color:${errCounts.error > 0 ? '#fca5a5' : '#6ee7b7'};">${errCounts.error} Errors</div>
+      <div class="muted">${errCounts.warn} Warnings • Saved to data/odin-error-log.jsonl</div>
+    </div>
+  `;
+
+  refreshRefineryPreview();
+
+  const stBody = document.getElementById('mon-selftest-body');
+  const failCopyBtn = document.getElementById('mon-copy-fail-ai');
+  const stRes = st.lastSelfTest;
+  if (!stRes) {
+    failCopyBtn.style.display = 'none';
+    stBody.innerHTML = '<div class="muted">Click <strong>Run Core Self-Tests</strong> to verify all 5 Core pillars in ~20ms.</div>';
+  } else {
+    failCopyBtn.style.display = stRes.failed > 0 ? 'inline-block' : 'none';
+    stBody.innerHTML = `
+      <div class="kv-row">
+        <span>Last Run (${escapeHtml(stRes.ranAt.slice(11, 19))})</span>
+        <span class="${stRes.ok ? 'badge-ok' : 'badge-fail'}">${stRes.passed}/${stRes.total} Passed (${stRes.durationMs} ms)</span>
+      </div>
+      ${stRes.checks.map((c) => `
+        <div class="check-row">
+          <div>
+            <div style="font-weight:700; font-size:12px;">${c.ok ? '<span class="badge-ok">PASS</span>' : '<span class="badge-fail">FAIL</span>'} ${escapeHtml(c.name)}</div>
+            <div class="muted" style="font-size:11px;">${escapeHtml(c.detail)}</div>
+          </div>
+          <span class="pill" style="font-size:10px;">${c.durationMs} ms</span>
+        </div>
+      `).join('')}
+    `;
+  }
+
+  const errors = st.recentErrors ?? [];
+  const listEl = document.getElementById('mon-errors-list');
+  if (errors.length === 0) {
+    listEl.innerHTML = '<div class="muted">No errors or warnings captured in this session. You are clean!</div>';
+  } else {
+    listEl.innerHTML = errors.map((err, idx) => `
+      <div class="error-card ${escapeHtml(err.severity)}">
+        <div class="panel-header">
+          <div class="row">
+            <span class="pill ${err.severity === 'warn' ? 'warn' : 'crimson'}">${escapeHtml(err.severity.toUpperCase())} • ${escapeHtml(err.source)}</span>
+            <span class="muted" style="font-family:var(--mono); font-size:11px;">${escapeHtml(err.timestamp)}</span>
+            ${err.route ? `<span class="pill">${escapeHtml(err.route)}</span>` : ''}
+          </div>
+          <button class="sm gold" data-copy-single-err="${idx}">Copy for Coding AI</button>
+        </div>
+        <div style="font-size:12.5px; color:#f8fafc;"><strong>What happened:</strong> ${escapeHtml(err.plainEnglish)}</div>
+        <div class="muted"><strong>Suggested fix:</strong> ${escapeHtml(err.suggestion)}</div>
+        <details>
+          <summary>Technical details (${escapeHtml(err.message)})</summary>
+          <pre class="code" style="margin-top:6px;">${escapeHtml(JSON.stringify({ id: err.id, code: err.code, statusCode: err.statusCode, message: err.message, context: err.context }, null, 2))}${err.stack ? '\n\n' + escapeHtml(err.stack) : ''}</pre>
+        </details>
+      </div>
+    `).join('');
+
+    listEl.querySelectorAll('[data-copy-single-err]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const err = errors[Number(btn.getAttribute('data-copy-single-err'))];
+        const md = [
+          `# Odin Error Report (${err.id})`,
+          `- **Time:** ${err.timestamp}`,
+          `- **Severity:** ${err.severity.toUpperCase()}`,
+          `- **Source:** ${err.source}${err.route ? ` (${err.route})` : ''}`,
+          `- **Plain English:** ${err.plainEnglish}`,
+          `- **Exact Message:** \`${err.message}\``,
+          err.context ? `\n**Context:**\n\`\`\`json\n${JSON.stringify(err.context, null, 2)}\n\`\`\`` : '',
+          err.stack ? `\n**Stack Trace:**\n\`\`\`\n${err.stack}\n\`\`\`` : '',
+        ].filter(Boolean).join('\n');
+        const ok = await copyToClipboard(md);
+        showToast(ok ? 'Copied Error Report' : 'Copy Failed', ok ? 'ok' : 'error', 'Paste directly into your coding AI chat.');
+      });
+    });
+  }
+}
+
+// ── State Application & Event Wiring ─────────────────────────────────────────
+
 function renderActiveWorkspace() {
   if (!appState) return;
+  renderTopMetrics(appState);
   if (activeWorkspace === 'brain') {
     renderGraph(appState);
     renderInspector(appState);
+  } else if (activeWorkspace === 'chat') {
+    renderChatWorkspace(appState);
   } else if (activeWorkspace === 'yggdrasil') {
-    renderTopMetrics(appState);
-    renderYggdrasilWorkspace(appState);
+    switchYggSubtab(activeYggSub);
+  } else if (activeWorkspace === 'kmap') {
+    window.OdinKnowledgeMap?.onActivate?.(appState);
   } else if (activeWorkspace === 'workbench') {
-    renderTopMetrics(appState);
     renderWorkbenchWorkspace(appState);
   } else if (activeWorkspace === 'graphwalks') {
-    renderTopMetrics(appState);
     renderGraphWalksWorkspace(appState);
   } else if (activeWorkspace === 'monitor') {
-    renderTopMetrics(appState);
     renderMonitorWorkspace(appState);
   }
 }
 
 function applyState(st, animate = false) {
   appState = st;
-  if (document.activeElement !== document.getElementById('raw-input')) {
-    document.getElementById('raw-input').value = st.rawText || '';
+  populateDynamicSigSelects(st.availableSigs);
+  if (document.activeElement !== document.getElementById('raw-input') && st.rawText) {
+    document.getElementById('raw-input').value = st.rawText;
   }
-  document.getElementById('scenario-select').value = st.scenario.id;
   renderGraph(st);
   renderInspector(st);
   if (activeWorkspace !== 'brain') {
@@ -1782,6 +2696,291 @@ function applyState(st, animate = false) {
   }
   if (animate) animateStagePulses(st.stage);
 }
+
+// Shared Topbar, Workspace Manager & Loopback LM Connector Listeners
+let workspaceDrawerState = { workspaces: [], templates: [], loaded: false };
+
+function renderWorkspaceManagerDrawer(data) {
+  if (data) {
+    workspaceDrawerState = {
+      workspaces: data.workspaces ?? [],
+      templates: data.templates ?? [],
+      loaded: true,
+    };
+  }
+  const selEl = document.getElementById('ws-select-list');
+  if (selEl && workspaceDrawerState.workspaces.length > 0) {
+    const activeId = appState?.activeWorkspace?.id || 'default';
+    selEl.innerHTML = workspaceDrawerState.workspaces
+      .map(
+        (w) =>
+          `<option value="${escapeHtml(w.id)}" ${w.id === activeId ? 'selected' : ''}>${escapeHtml(w.name)} (${w.cardCount} cards · ${w.synsetCount} synsets)${w.isDefault ? ' [Default]' : ''}</option>`,
+      )
+      .join('');
+  }
+  const tplEl = document.getElementById('ws-new-template');
+  if (tplEl && workspaceDrawerState.templates.length > 0) {
+    const prev = tplEl.value || 'blank';
+    tplEl.innerHTML = workspaceDrawerState.templates
+      .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`)
+      .join('');
+    if (workspaceDrawerState.templates.some((t) => t.id === prev)) tplEl.value = prev;
+  }
+}
+
+async function refreshWorkspacesDrawer() {
+  try {
+    const data = await api('/api/workspaces', 'GET');
+    renderWorkspaceManagerDrawer(data);
+  } catch {
+    // ignore transient fetch errors
+  }
+}
+
+document.getElementById('metric-vault')?.addEventListener('click', () => {
+  const drawer = document.getElementById('workspace-manager-drawer');
+  if (drawer) {
+    const opening = drawer.style.display === 'none';
+    drawer.style.display = opening ? 'block' : 'none';
+    if (opening) refreshWorkspacesDrawer();
+  }
+});
+
+document.getElementById('ws-btn-close')?.addEventListener('click', () => {
+  const drawer = document.getElementById('workspace-manager-drawer');
+  if (drawer) drawer.style.display = 'none';
+});
+
+document.getElementById('ws-btn-save')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Saving...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/workspaces/save', 'POST', { observer, role });
+    if (res.state) applyState(res.state);
+    renderWorkspaceManagerDrawer(res);
+    showToast('Workspace Saved', 'ok', `${res.workspace?.name || 'Active'} saved to disk.`);
+  }),
+);
+
+document.getElementById('ws-btn-save-as')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Cloning...', async () => {
+    const saveAsName = document.getElementById('ws-save-as-name')?.value?.trim() || '';
+    if (!saveAsName) {
+      showToast('Enter a Name for Save As', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/workspaces/save', 'POST', { saveAsName, observer, role });
+    if (res.state) applyState(res.state);
+    renderWorkspaceManagerDrawer(res);
+    document.getElementById('ws-save-as-name').value = '';
+    showToast('Workspace Saved As New Copy', 'ok', `${res.workspace?.name} (${res.workspace?.id})`);
+  }),
+);
+
+document.getElementById('ws-btn-load')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Loading...', async () => {
+    const workspaceId = document.getElementById('ws-select-list')?.value || 'default';
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/workspaces/load', 'POST', { workspaceId, observer, role });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderWorkspaceManagerDrawer(res);
+    if (activeWorkspace === 'yggdrasil') await loadLexiconList();
+    showToast('Workspace Loaded', 'ok', `${res.workspace?.name || workspaceId}`);
+  }),
+);
+
+document.getElementById('ws-btn-delete')?.addEventListener('click', (e) => {
+  const workspaceId = document.getElementById('ws-select-list')?.value || '';
+  if (!workspaceId || workspaceId === 'default') {
+    showToast('Default Workspace Protected', 'info', 'The default canon vault cannot be deleted.');
+    return;
+  }
+  if (!window.confirm(`Delete fractal workspace "${workspaceId}" from disk?`)) return;
+  return withButtonLoading(e.currentTarget, 'Deleting...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/workspaces/delete', 'POST', { workspaceId, observer, role });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderWorkspaceManagerDrawer(res);
+    if (activeWorkspace === 'yggdrasil') await loadLexiconList();
+    showToast('Workspace Deleted', 'info', workspaceId);
+  });
+});
+
+document.getElementById('ws-btn-create')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Creating...', async () => {
+    const name = document.getElementById('ws-new-name')?.value?.trim() || '';
+    const subject = document.getElementById('ws-new-subject')?.value?.trim() || '';
+    const templateId = document.getElementById('ws-new-template')?.value || 'blank';
+    const lexiconMode = document.getElementById('ws-new-lexicon-mode')?.value || 'seeded-9pos';
+    if (!name) {
+      showToast('Enter a Subject Name', 'info', 'Give the new workspace a subject or title.');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/workspaces/new', 'POST', {
+      name,
+      subject,
+      templateId,
+      lexiconMode,
+      observer,
+      role,
+    });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderWorkspaceManagerDrawer(res);
+    document.getElementById('ws-new-name').value = '';
+    document.getElementById('ws-new-subject').value = '';
+    if (activeWorkspace === 'yggdrasil') await loadLexiconList();
+    showToast('New Subject Workspace Ready', 'ok', `${res.workspace?.name} (${res.workspace?.templateId})`);
+  }),
+);
+
+document.getElementById('metric-lm')?.addEventListener('click', () => {
+  const drawer = document.getElementById('lm-connector-drawer');
+  if (drawer) {
+    drawer.style.display = drawer.style.display === 'none' ? 'block' : 'none';
+    syncLoopbackControlsToDom();
+  }
+});
+
+document.getElementById('lm-btn-close')?.addEventListener('click', () => {
+  const drawer = document.getElementById('lm-connector-drawer');
+  if (drawer) drawer.style.display = 'none';
+});
+
+document.getElementById('chat-btn-open-lm')?.addEventListener('click', () => {
+  const drawer = document.getElementById('lm-connector-drawer');
+  if (drawer) {
+    drawer.style.display = 'block';
+    syncLoopbackControlsToDom();
+  }
+});
+
+document.getElementById('metric-whispers')?.addEventListener('click', () => {
+  switchYggSubtab('whispers');
+  switchWorkspace('yggdrasil');
+});
+
+document.getElementById('chat-btn-open-whispers')?.addEventListener('click', () => {
+  switchYggSubtab('whispers');
+  switchWorkspace('yggdrasil');
+});
+
+document.getElementById('chat-btn-run-1-whisper')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Asking LM...', async () => {
+    const whData = await api('/api/whispers', 'GET');
+    const nextW = (whData.whispers ?? []).find((w) => w.kind === 'lexical_gap' && !w.stagedProposal) ?? (whData.whispers ?? []).find((w) => !w.stagedProposal);
+    if (!nextW) {
+      showToast('No Pending Whispers', 'info', 'Chat, ingest text, or queue words first.');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/whispers/resolve', 'POST', {
+      whisperId: nextW.id,
+      approvalMode: document.getElementById('wh-approval-mode')?.value || 'stage-review',
+      loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+      observer,
+      role,
+    });
+    if (res.state) applyState(res.state, true);
+    const first = res.results?.[0];
+    if (first?.ok) {
+      showToast(`Whisper "${first.term || nextW.id}": ${first.status}`, 'ok', first.status === 'staged_for_review' ? 'Review in Odin Whispers tab' : '');
+    } else {
+      showToast('Whisper Resolve Failed', 'warn', first?.error || 'Could not resolve whisper');
+    }
+  }),
+);
+
+async function probeSharedLoopbackLm(btn) {
+  return withButtonLoading(btn, 'Testing...', async () => {
+    const data = await api('/api/graphwalks/probe', 'POST', {
+      endpointUrl: loopbackConfig.endpointUrl,
+      apiFormat: loopbackConfig.apiFormat,
+    });
+    const probe = data.probe;
+    if (probe.reachable) {
+      loopbackConfig.connected = true;
+      loopbackConfig.useLoopback = true;
+      loopbackConfig.detectedModels = probe.models ?? [];
+      loopbackConfig.probeStatusText = `Connected (${probe.models.length} model${probe.models.length === 1 ? '' : 's'}, ${probe.latencyMs}ms)`;
+      if (probe.models.length > 0 && !probe.models.includes(loopbackConfig.modelName)) {
+        loopbackConfig.modelName = probe.models[0];
+      }
+      saveLoopbackConfig();
+      syncLoopbackControlsToDom();
+      showToast('Loopback LM Connected & Active', 'ok', `${loopbackConfig.modelName} (${probe.models.join(', ')})`);
+    } else {
+      loopbackConfig.connected = false;
+      loopbackConfig.detectedModels = [];
+      loopbackConfig.probeStatusText = 'Offline / Unreachable';
+      syncLoopbackControlsToDom();
+      showToast('Loopback LM Offline', 'error', probe.error || `Could not reach ${loopbackConfig.endpointUrl}`);
+    }
+  });
+}
+
+function bindSharedLmInputPair(chkIdA, chkIdB, fmtIdA, fmtIdB, urlIdA, urlIdB, modIdA, modIdB, selIdA, selIdB) {
+  [chkIdA, chkIdB].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', (e) => {
+      loopbackConfig.useLoopback = Boolean(e.target.checked);
+      saveLoopbackConfig();
+      syncLoopbackControlsToDom();
+    });
+  });
+  [fmtIdA, fmtIdB].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', (e) => {
+      loopbackConfig.apiFormat = e.target.value;
+      const ollamaDef = 'http://127.0.0.1:11434/api/generate';
+      const openaiDef = 'http://127.0.0.1:11434/v1/chat/completions';
+      if (loopbackConfig.apiFormat === 'openai-compat' && (!loopbackConfig.endpointUrl || loopbackConfig.endpointUrl === ollamaDef)) {
+        loopbackConfig.endpointUrl = openaiDef;
+      } else if (loopbackConfig.apiFormat === 'ollama' && (!loopbackConfig.endpointUrl || loopbackConfig.endpointUrl === openaiDef)) {
+        loopbackConfig.endpointUrl = ollamaDef;
+      }
+      saveLoopbackConfig();
+      syncLoopbackControlsToDom();
+    });
+  });
+  [urlIdA, urlIdB].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', (e) => {
+      loopbackConfig.endpointUrl = e.target.value.trim();
+      saveLoopbackConfig();
+      syncLoopbackControlsToDom();
+    });
+  });
+  [modIdA, modIdB].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', (e) => {
+      loopbackConfig.modelName = e.target.value.trim();
+      saveLoopbackConfig();
+      syncLoopbackControlsToDom();
+    });
+  });
+  [selIdA, selIdB].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', (e) => {
+      if (e.target.value) {
+        loopbackConfig.modelName = e.target.value;
+        saveLoopbackConfig();
+        syncLoopbackControlsToDom();
+      }
+    });
+  });
+}
+
+bindSharedLmInputPair(
+  'lm-use-loopback', 'gw-use-loopback',
+  'lm-api-format', 'gw-api-format',
+  'lm-endpoint-url', 'gw-endpoint-url',
+  'lm-model-name', 'gw-model-name',
+  'lm-detected-models', 'gw-detected-models',
+);
+
+document.getElementById('lm-btn-probe')?.addEventListener('click', (e) => probeSharedLoopbackLm(e.currentTarget));
+document.getElementById('gw-btn-probe')?.addEventListener('click', (e) => probeSharedLoopbackLm(e.currentTarget));
 
 // Brain Visualizer Listeners
 document.querySelectorAll('.cortex-node').forEach((node) => {
@@ -1806,26 +3005,21 @@ document.getElementById('observer-select').addEventListener('change', async () =
   applyState(await api('/api/state'));
   if (activeWorkspace === 'workbench' && wbState.selectedNuid) {
     loadSelectedCardDetail(wbState.selectedNuid);
+  } else if (activeWorkspace === 'kmap') {
+    window.OdinKnowledgeMap?.refresh?.();
   }
 });
 
-async function resetOdinToBaseline({
-  scenarioId = 'ops',
-  resetLens = true,
-  clearErrors = true,
-  clearErrorLogFile = true,
-  toastTitle = 'Odin Reset to Default Baseline',
-} = {}) {
-  if (resetLens) {
-    const obsSel = document.getElementById('observer-select');
-    if (obsSel) obsSel.value = 'creator:odin|creator';
-  }
+async function resetOdinToCleanVault({ clearPersonalVault = false, clearErrors = true } = {}) {
   wbState.search = '';
   wbState.sigFilter = 'ALL';
   wbState.selectedNuid = null;
   wbState.detail = null;
+  wbState.cognitiveNode = null;
   wbState.isNewCard = false;
   wbState.draftFields = [];
+  wbState.draftFieldMeta = {};
+  wbState.draftBoundary = null;
   wbState.draftCard = null;
   const wbSearch = document.getElementById('wb-search');
   if (wbSearch) wbSearch.value = '';
@@ -1838,68 +3032,51 @@ async function resetOdinToBaseline({
   expandAllBenchmarkProofs = false;
   renderYggQueue();
 
-  const gwRawPrompt = document.getElementById('gw-raw-prompt');
-  if (gwRawPrompt) gwRawPrompt.value = '';
-  const gwTruthNodes = document.getElementById('gw-truth-nodes');
-  if (gwTruthNodes) gwTruthNodes.value = '';
-  const monUserNote = document.getElementById('mon-user-note');
-  if (monUserNote) monUserNote.value = '';
-
-  selectedNode = 'norn';
-  document.querySelectorAll('.cortex-node').forEach((n) => {
-    n.classList.toggle('selected', n.getAttribute('data-node') === 'norn');
-  });
-
+  const rawInp = document.getElementById('raw-input');
+  if (rawInp) rawInp.value = '';
   const st = await api('/api/reset', 'POST', {
-    scenarioId,
     clearErrors,
-    clearErrorLogFile,
+    clearErrorLogFile: clearErrors,
+    clearPersonalVault,
   });
+  await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
   applyState(st, true);
-  showToast(
-    toastTitle,
-    'ok',
-    `Baseline: ${st.scenario.id} • Canon ${st.canonicalHash.slice(0, 8)} • Tick ${st.tick} • ${st.cards.length} Cards • 0 Trajectories`,
-  );
+  showToast('Clean Odin Vault Ready', 'ok', `Canon ${st.canonicalHash.slice(0, 8)} • ${st.cards.length} Root Card`);
   return st;
 }
 
-document.getElementById('scenario-select').addEventListener('change', (e) =>
-  resetOdinToBaseline({
-    scenarioId: e.target.value,
-    resetLens: false,
-    clearErrors: false,
-    clearErrorLogFile: false,
-    toastTitle: 'Scenario Loaded',
+document.getElementById('btn-global-reset')?.addEventListener('click', (e) => {
+  if (!window.confirm('Start a clean empty vault with 1 Odin Core root card?')) return;
+  const clearDisk = window.confirm('Also remove saved data/odin-personal-vault.json from disk? Click Cancel to keep disk backup.');
+  withButtonLoading(e.currentTarget, 'Resetting...', () => resetOdinToCleanVault({ clearPersonalVault: clearDisk }));
+});
+
+document.getElementById('btn-save-vault')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Saving...', async () => {
+    const res = await api('/api/vault/save', 'POST', {});
+    if (res.state) applyState(res.state);
+    showToast('Vault Saved', 'ok', `${res.cards} cards, ${res.links} links saved.`);
   }),
 );
 
-document.getElementById('btn-reset').addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Resetting...', () =>
-    resetOdinToBaseline({
-      scenarioId: document.getElementById('scenario-select').value,
-      toastTitle: 'World Reset to Baseline',
-    }),
-  ),
+document.getElementById('btn-ingest').addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Ingesting...', async () => {
+    const rawText = document.getElementById('raw-input').value.trim();
+    if (!rawText) {
+      showToast('Enter text or LoreScript v5.0 to ingest', 'info');
+      return;
+    }
+    const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
+    const res = await api('/api/ingest', 'POST', { rawText, focalNuid });
+    applyState(res, true);
+    showToast('Knowledge Ingested', 'ok', `${res.ingestResult?.createdNuids?.length ?? 0} new cards, ${res.ingestResult?.linkedSvoCount ?? 0} SVO links`);
+  }),
 );
-
-document.getElementById('btn-global-reset')?.addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Resetting...', () =>
-    resetOdinToBaseline({
-      scenarioId: 'ops',
-      toastTitle: 'Factory Default Restored',
-    }),
-  ),
-);
-
-document.getElementById('btn-ingest').addEventListener('click', async () => {
-  const rawText = document.getElementById('raw-input').value;
-  applyState(await api('/api/ingest', 'POST', { rawText }), true);
-});
 
 document.getElementById('btn-swarm').addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Forking Swarm...', async () => {
-    const st = await api('/api/swarm', 'POST', { seed: 42 });
+  withButtonLoading(e.currentTarget, 'Evaluating...', async () => {
+    const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
+    const st = await api('/api/swarm', 'POST', { focalNuid, seed: 42 });
     const winIdx = st.swarm?.branches?.findIndex((b) => b.branchId === st.swarm?.winnerBranchId) ?? -1;
     selectedNode = `branch-${winIdx >= 0 ? winIdx : 0}`;
     document.querySelectorAll('.cortex-node').forEach((n) => {
@@ -1923,46 +3100,259 @@ document.getElementById('btn-undo').addEventListener('click', async () => {
 });
 
 document.getElementById('btn-resynth').addEventListener('click', async () => {
-  applyState(await api('/api/synthesize', 'POST', { seed: Math.floor(Math.random() * 1000) }), false);
+  const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
+  applyState(
+    await api('/api/synthesize', 'POST', {
+      focalNuid,
+      seed: Math.floor(Math.random() * 1000),
+      useLoopbackModel: loopbackConfig.useLoopback,
+      endpointUrl: loopbackConfig.endpointUrl,
+      modelName: loopbackConfig.modelName,
+    }),
+    false,
+  );
 });
 
-// Yggdrasil Listeners
+// Yggdrasil Subtab & Concept Teacher Listeners
+document.querySelectorAll('[data-ygg-sub]').forEach((btn) => {
+  btn.addEventListener('click', () => switchYggSubtab(btn.getAttribute('data-ygg-sub')));
+});
+
+document.getElementById('ygg-lex-search')?.addEventListener('input', () => loadLexiconList());
+document.getElementById('ygg-lex-pos')?.addEventListener('change', () => loadLexiconList());
+document.getElementById('ygg-lex-sig')?.addEventListener('change', () => loadLexiconList());
+document.getElementById('ygg-lex-status')?.addEventListener('change', () => loadLexiconList());
+
+document.getElementById('ygg-btn-gap')?.addEventListener('click', async () => {
+  const term = document.getElementById('ygg-gap-term')?.value?.trim() || '';
+  if (!term) {
+    showToast('Enter a word to check', 'info');
+    return;
+  }
+  const res = await api('/api/lexicon/gap', 'POST', { term });
+  const out = document.getElementById('ygg-gap-output');
+  if (out) {
+    if (res.known) {
+      out.innerHTML = `<span class="badge-ok">Known in Yggdrasil:</span> ${res.existingSynsets.map((s) => `<span class="clickable-link" data-jump-syn="${escapeHtml(s.id)}">${escapeHtml(s.conceptId)}</span>`).join(', ')}`;
+      out.querySelectorAll('[data-jump-syn]').forEach((el) => {
+        el.addEventListener('click', () => inspectLexiconConcept(el.getAttribute('data-jump-syn')));
+      });
+    } else if (res.gap) {
+      const qs = (res.gap.tbdQuestions ?? []).join(' • ');
+      out.innerHTML = `<span class="badge-warn">Lexical Gap Detected:</span> ${escapeHtml(qs)}`;
+      const lemInp = document.getElementById('ygg-teach-lemma');
+      if (lemInp && !lemInp.value.trim()) lemInp.value = term;
+    }
+  }
+});
+
+document.getElementById('ygg-btn-lm-learn')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Asking LM...', async () => {
+    const term = document.getElementById('ygg-gap-term')?.value?.trim() || '';
+    if (!term) {
+      showToast('Enter a word to learn', 'info');
+      return;
+    }
+    const materializeCard = Boolean(document.getElementById('ygg-teach-materialize')?.checked);
+    const res = await api('/api/learn-concept', 'POST', {
+      term,
+      loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+      materializeCard,
+    });
+    const lr = res.learned ?? {};
+    const out = document.getElementById('ygg-gap-output');
+    if (out) {
+      if (lr.status === 'learned_and_committed') {
+        const parts = Array.isArray(lr.meronyms) && lr.meronyms.length ? ` • parts: ${lr.meronyms.join(', ')}` : '';
+        out.innerHTML =
+          `<span class="badge-ok">Learned &amp; Committed</span> (${escapeHtml(lr.mode)})<br/>` +
+          `<strong>${escapeHtml(res.conceptId || term)}</strong> — ${escapeHtml(lr.definition || '')}<br/>` +
+          `<span class="muted">is_a: ${escapeHtml(lr.hypernym || 'entity')}${escapeHtml(parts)}${res.cardNuid ? ` • Vault card: ${escapeHtml(res.cardNuid)}` : ''}</span>`;
+      } else if (lr.status === 'already_known') {
+        out.innerHTML =
+          `<div class="row" style="justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">` +
+          `<span><span class="badge-ok">Already Known</span>: <strong>${escapeHtml(lr.synsetId || term)}</strong></span>` +
+          `<button id="ygg-gap-force-relearn" class="sm cyan">Re-Learn &amp; Overwrite via LM</button>` +
+          `</div>`;
+        document.getElementById('ygg-gap-force-relearn')?.addEventListener('click', (ev) =>
+          withButtonLoading(ev.currentTarget, 'Re-Learning...', async () => {
+            const reRes = await api('/api/learn-concept', 'POST', {
+              term,
+              forceRefresh: true,
+              loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+              apiFormat: loopbackConfig.apiFormat,
+              model: loopbackConfig.modelName,
+              materializeCard,
+            });
+            const reLr = reRes.learned ?? {};
+            if (reLr.status === 'learned_and_committed') {
+              const parts = Array.isArray(reLr.meronyms) && reLr.meronyms.length ? ` • parts: ${reLr.meronyms.join(', ')}` : '';
+              out.innerHTML =
+                `<span class="badge-ok">Re-Learned &amp; Overwritten</span> (${escapeHtml(reLr.mode)})<br/>` +
+                `<strong>${escapeHtml(reRes.conceptId || term)}</strong> — ${escapeHtml(reLr.definition || '')}<br/>` +
+                `<span class="muted">is_a: ${escapeHtml(reLr.hypernym || 'entity')}${escapeHtml(parts)}${reRes.cardNuid ? ` • Vault card: ${escapeHtml(reRes.cardNuid)}` : ''}</span>`;
+            } else {
+              const reason = reLr.errorReason || (reLr.violations ?? []).join('; ') || 'Local LM failed to overwrite.';
+              out.innerHTML = `<span class="badge-warn">${escapeHtml(reLr.status || 'failed')}</span>: ${escapeHtml(reason)}`;
+            }
+            if (reRes.state) applyState(reRes.state, reLr.status === 'learned_and_committed');
+            await loadLexiconList();
+            if (reLr.synsetId) await inspectLexiconConcept(reLr.synsetId);
+            showToast(
+              `Concept "${term}": ${reLr.status || 'updated'}`,
+              reLr.status === 'learned_and_committed' ? 'ok' : 'warn',
+              reLr.errorReason || reLr.hypernym || '',
+            );
+          }),
+        );
+      } else {
+        const reason = lr.errorReason || (lr.violations ?? []).join('; ') || 'Local LM unreachable or did not return valid JSON.';
+        out.innerHTML = `<span class="badge-warn">${escapeHtml(lr.status)}</span>: ${escapeHtml(reason)} — fill the form below to teach manually.`;
+        const lemInp = document.getElementById('ygg-teach-lemma');
+        if (lemInp) lemInp.value = term;
+      }
+    }
+    if (res.state) applyState(res.state, lr.status === 'learned_and_committed');
+    await loadLexiconList();
+    if (lr.synsetId) await inspectLexiconConcept(lr.synsetId);
+    showToast(
+      `Concept "${term}": ${lr.status}`,
+      lr.status === 'learned_and_committed' || lr.status === 'already_known' ? 'ok' : 'warn',
+      lr.errorReason || lr.hypernym || '',
+    );
+  }),
+);
+
+document.getElementById('ygg-btn-commit-concept')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Verifying...', async () => {
+    const lemma = document.getElementById('ygg-teach-lemma')?.value?.trim() || '';
+    const pos = document.getElementById('ygg-teach-pos')?.value || 'NOUN';
+    const sig = document.getElementById('ygg-teach-sig')?.value || 'AUTO';
+    const hypernymId = document.getElementById('ygg-teach-hypernym')?.value?.trim() || '';
+    const gloss = document.getElementById('ygg-teach-gloss')?.value?.trim() || '';
+    const meronymParts = document.getElementById('ygg-teach-meronyms')?.value || '';
+    const synonyms = document.getElementById('ygg-teach-synonyms')?.value || '';
+    const tags = document.getElementById('ygg-teach-tags')?.value || '';
+    const materializeCard = Boolean(document.getElementById('ygg-teach-materialize')?.checked);
+
+    const res = await api('/api/lexicon/commit', 'POST', {
+      lemma,
+      pos,
+      sig,
+      hypernymId,
+      gloss,
+      meronymParts,
+      synonyms,
+      tags,
+      materializeCard,
+      overwrite: true,
+    });
+    if (res.state) applyState(res.state, true);
+    document.getElementById('ygg-teach-lemma').value = '';
+    document.getElementById('ygg-teach-gloss').value = '';
+    document.getElementById('ygg-teach-meronyms').value = '';
+    document.getElementById('ygg-teach-synonyms').value = '';
+    const sigSel = document.getElementById('ygg-teach-sig');
+    if (sigSel) sigSel.value = 'AUTO';
+    await loadLexiconList();
+    if (res.synset?.id) await inspectLexiconConcept(res.synset.id);
+    showToast('Concept Committed to Yggdrasil', 'ok', `${res.conceptId} [${res.synset?.sig ?? sig}]${res.cardNuid ? ` + Vault card ${res.cardNuid}` : ''}`);
+  }),
+);
+
+async function runLinguisticLabAnalysis() {
+  const out = document.getElementById('ygg-lab-output');
+  const text = document.getElementById('ygg-lab-input')?.value?.trim() || '';
+  if (!text) {
+    if (out) out.innerHTML = '<span class="badge-warn">Enter a sentence or prose snippet first.</span>';
+    return;
+  }
+  const includeInterjection = Boolean(document.getElementById('ygg-lab-intj')?.checked);
+  const includeContrast = Boolean(document.getElementById('ygg-lab-contrast')?.checked);
+  const data = await api('/api/linguistics/lab', 'POST', {
+    text,
+    includeInterjection,
+    includeContrast,
+    seed: 42,
+  });
+  if (!out) return;
+
+  const tokenHtml = (data.tokens ?? [])
+    .slice(0, 48)
+    .map(
+      (t) =>
+        `<span class="pill ${t.fromYggdrasil ? 'safe' : ''}" title="${escapeHtml(t.lemma)} (${escapeHtml(t.synsetId || 'ungrounded')})" style="font-size:10px; padding:1px 5px;">${escapeHtml(t.text)} <strong style="color:var(--gold);">${escapeHtml(t.pos === 'ADP' ? 'PREP' : t.pos)}</strong></span>`,
+    )
+    .join(' ');
+
+  const affHtml = (data.affinityScores ?? [])
+    .slice(0, 4)
+    .map((a) => {
+      const words = (a.contributors ?? []).slice(0, 4).map((w) => `${w.token}(+${w.weight.toFixed(2)})`).join(', ');
+      const negs = (a.antonymPenalties ?? []).slice(0, 2).map((n) => `${n.token}(-${n.weight.toFixed(2)} vs ${n.opposes})`).join(', ');
+      return `<div class="kv-row"><span><strong>${escapeHtml(a.sig)}</strong> net=${a.score.toFixed(2)} (dir=${a.directScore.toFixed(2)}, nb=${a.neighborScore.toFixed(2)}, neg=${a.antonymPenalty.toFixed(2)})</span><span class="muted">${escapeHtml(words || 'neighbor spill')}${negs ? ` | <span style="color:#f87171;">antonym: ${escapeHtml(negs)}</span>` : ''}</span></div>`;
+    })
+    .join('');
+
+  const slotHtml = (data.scoredSentence?.slotDecisions ?? [])
+    .slice(0, 12)
+    .map((d) => `<span class="pill" style="font-size:10px;">${escapeHtml(d.slot)}[${escapeHtml(d.pos === 'ADP' ? 'PREP' : d.pos)}]=<strong>${escapeHtml(d.chosen)}</strong>(${d.score.toFixed(1)})</span>`)
+    .join(' ');
+
+  const cov = data.lexicalCoverage ?? { groundedTokens: 0, contentTokens: 0, ratio: 0 };
+  out.innerHTML = `
+    <div style="display:flex; flex-direction:column; gap:6px;">
+      <div style="font-size:11px;"><strong>9-POS Tokens</strong> (Yggdrasil Coverage: ${cov.groundedTokens}/${cov.contentTokens} = ${Math.round((cov.ratio || 0) * 100)}%):</div>
+      <div style="display:flex; flex-wrap:wrap; gap:4px;">${tokenHtml}</div>
+      ${affHtml ? `<div><strong style="font-size:11px;">Empirical Word→SIG Affinities (Classification: ${escapeHtml(data.classification?.sig || 'CPT')}):</strong>${affHtml}</div>` : ''}
+      ${data.scoredSentence?.text ? `<div><strong style="font-size:11px;">Scored Tracery Synthesis:</strong> <span style="color:#e2e8f0;">${escapeHtml(data.scoredSentence.text)}</span></div><div style="display:flex; flex-wrap:wrap; gap:4px;">${slotHtml}</div>` : ''}
+    </div>
+  `;
+}
+
+document.getElementById('ygg-btn-lab-run')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Scoring...', () => runLinguisticLabAnalysis()),
+);
+
+// Yggdrasil Document Import Listeners
 const dropzone = document.getElementById('ygg-dropzone');
 const fileInput = document.getElementById('ygg-file-input');
 
-dropzone.addEventListener('click', () => fileInput.click());
-dropzone.addEventListener('keydown', (e) => {
+dropzone?.addEventListener('click', () => fileInput.click());
+dropzone?.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
     fileInput.click();
   }
 });
-dropzone.addEventListener('dragover', (e) => {
+dropzone?.addEventListener('dragover', (e) => {
   e.preventDefault();
   dropzone.classList.add('dragover');
 });
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
-dropzone.addEventListener('drop', async (e) => {
+dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+dropzone?.addEventListener('drop', async (e) => {
   e.preventDefault();
   dropzone.classList.remove('dragover');
   if (e.dataTransfer?.files?.length) {
     await queueBrowserFiles(e.dataTransfer.files);
   }
 });
-fileInput.addEventListener('change', async () => {
+fileInput?.addEventListener('change', async () => {
   if (fileInput.files?.length) {
     await queueBrowserFiles(fileInput.files);
     fileInput.value = '';
   }
 });
 
-document.getElementById('ygg-toggle-paste').addEventListener('click', () => {
+document.getElementById('ygg-toggle-paste')?.addEventListener('click', () => {
   const box = document.getElementById('ygg-paste-box');
   box.style.display = box.style.display === 'none' ? 'flex' : 'none';
 });
 
-document.getElementById('ygg-paste-add').addEventListener('click', () => {
-  const name = document.getElementById('ygg-paste-name').value.trim() || 'quick-note.md';
+document.getElementById('ygg-paste-add')?.addEventListener('click', () => {
+  const name = document.getElementById('ygg-paste-name').value.trim() || 'note.md';
   const text = document.getElementById('ygg-paste-content').value;
   if (!text.trim()) {
     showToast('Empty Note', 'warn', 'Paste some Markdown or prose text first.');
@@ -1981,37 +3371,7 @@ document.getElementById('ygg-paste-add').addEventListener('click', () => {
   renderYggQueue();
 });
 
-document.getElementById('ygg-load-samples').addEventListener('click', () => {
-  yggQueueSeq += 1;
-  yggQueue.push({
-    id: `qf-${yggQueueSeq}`,
-    name: 'ember-lighthouse-warden.md',
-    size: 290,
-    format: 'md',
-    text: [
-      '---',
-      'title: Warden Sorin',
-      'sig: CHA',
-      'cha_role: Storm Beacon Keeper',
-      'cha_secret_oath: "[TBD: Which sunken vessel did Sorin swear to protect?]"',
-      '---',
-      'Guards the prism tower above Grey Shoals against raiders.',
-    ].join('\n'),
-  });
-  yggQueueSeq += 1;
-  yggQueue.push({
-    id: `qf-${yggQueueSeq}`,
-    name: 'grey-shoals-chronicle.txt',
-    size: 320,
-    format: 'txt',
-    text:
-      'Captain Mirek commanded the Brass Lantern Guild across Grey Shoals Harbor while Scholar Talia studied the Sunstone Astrolabe inside the Tidal Observatory.',
-  });
-  renderYggQueue();
-  showToast('Sample Docs Queued', 'ok', 'Click "1. Dry-Run Plan (0 Writes)" to inspect.');
-});
-
-document.getElementById('ygg-btn-plan').addEventListener('click', (e) =>
+document.getElementById('ygg-btn-plan')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Planning Dry-Run...', async () => {
     const extractWithTextacy = document.getElementById('ygg-parse-mode').value === 'auto';
     const worldCode = document.getElementById('ygg-world-code').value.trim() || 'ODIN';
@@ -2052,7 +3412,7 @@ document.getElementById('ygg-btn-plan').addEventListener('click', (e) =>
   }),
 );
 
-document.getElementById('ygg-btn-commit').addEventListener('click', (e) =>
+document.getElementById('ygg-btn-commit')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Committing...', async () => {
     if (!yggDraftPlan) return;
     const selectedCards = yggDraftPlan.editableCards
@@ -2082,12 +3442,16 @@ document.getElementById('wb-search').addEventListener('input', (e) => {
   if (appState) renderWorkbenchWorkspace(appState);
 });
 
-document.getElementById('wb-new-card-btn').addEventListener('click', () => {
+document.getElementById('wb-new-card-btn').addEventListener('click', async () => {
+  await ensureWbTemplatesLoaded();
   wbState.isNewCard = true;
   wbState.selectedNuid = null;
   wbState.detail = null;
+  wbState.cognitiveNode = null;
   wbState.draftCard = null;
-  wbState.draftFields = [{ key: 'cha_role', value: '[TBD: Describe role]' }];
+  wbState.draftFieldMeta = {};
+  wbState.draftBoundary = { state: 'open', clearance: 'public', summaryDigest: '' };
+  wbState.draftFields = [{ key: 'summary', value: '[TBD: Summarize this node]', visibility: 'public' }];
   renderWorkbenchWorkspace(appState);
 });
 
@@ -2100,6 +3464,7 @@ document.getElementById('wb-authoring-mode').addEventListener('change', async (e
 document.getElementById('wb-shadow-enabled').addEventListener('change', async (e) => {
   const res = await api('/api/core/settings', 'POST', { settings: { shadowEnabled: e.target.checked } });
   showToast('Shadow Policy Updated', 'ok', e.target.checked ? 'Enabled' : 'Disabled');
+  wbTemplatesCache = [];
   if (res.state) applyState(res.state);
 });
 
@@ -2118,112 +3483,67 @@ document.getElementById('wb-export-btn').addEventListener('click', () => {
   window.location.href = '/api/core/export';
 });
 
-// GraphWalks Lab & Training Refinery Listeners
+document.getElementById('wb-import-btn')?.addEventListener('click', () => {
+  document.getElementById('wb-import-file')?.click();
+});
+
+document.getElementById('wb-import-file')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const snapshot = JSON.parse(raw);
+    const merge = window.confirm('Click OK to REPLACE current in-memory vault with this snapshot, or Cancel to MERGE into your existing cards.') ? false : true;
+    const res = await api('/api/vault/import', 'POST', { snapshot, merge });
+    if (res.state) applyState(res.state, true);
+    showToast('Vault Imported', 'ok', `${res.importedCards} card(s), ${res.importedLinks} link(s) ${res.merged ? 'merged' : 'restored'}.`);
+  } catch (err) {
+    showToast('Import Failed', 'error', err instanceof Error ? err.message : String(err));
+  }
+});
+
+// GraphWalks Lab & Benchmarks Listeners
 function getGraphWalksLoopbackOpts() {
   const rawLmBaseline = Boolean(document.getElementById('gw-raw-baseline')?.checked);
   const cognitiveLoop = !rawLmBaseline && Boolean(document.getElementById('gw-cognitive-loop')?.checked);
   return {
-    useLoopbackModel:
-      Boolean(document.getElementById('gw-use-loopback')?.checked) || rawLmBaseline || cognitiveLoop,
+    useLoopbackModel: loopbackConfig.useLoopback || rawLmBaseline || cognitiveLoop,
     strictLmOnly: Boolean(document.getElementById('gw-strict-lm')?.checked),
     rawLmBaseline,
     cognitiveLoop,
-    apiFormat: document.getElementById('gw-api-format')?.value || 'ollama',
-    endpointUrl: document.getElementById('gw-endpoint-url')?.value?.trim() || '',
-    modelName: document.getElementById('gw-model-name')?.value?.trim() || 'qwen2.5:0.5b',
+    apiFormat: loopbackConfig.apiFormat,
+    endpointUrl: loopbackConfig.endpointUrl,
+    modelName: loopbackConfig.modelName || 'qwen2.5:0.5b',
   };
 }
 
 function enableClosedLoopUi() {
   const cogChk = document.getElementById('gw-cognitive-loop');
-  const loopbackChk = document.getElementById('gw-use-loopback');
   const rawChk = document.getElementById('gw-raw-baseline');
   if (cogChk) cogChk.checked = true;
-  if (loopbackChk) loopbackChk.checked = true;
   if (rawChk) rawChk.checked = false;
+  loopbackConfig.useLoopback = true;
+  saveLoopbackConfig();
+  syncLoopbackControlsToDom();
 }
 
 document.getElementById('gw-cognitive-loop')?.addEventListener('change', (e) => {
-  if (e.target.checked) {
-    enableClosedLoopUi();
-  }
+  if (e.target.checked) enableClosedLoopUi();
 });
 
 document.getElementById('gw-raw-baseline')?.addEventListener('change', (e) => {
-  const loopbackChk = document.getElementById('gw-use-loopback');
   const cogChk = document.getElementById('gw-cognitive-loop');
   if (e.target.checked) {
-    if (loopbackChk) loopbackChk.checked = true;
     if (cogChk) cogChk.checked = false;
+    loopbackConfig.useLoopback = true;
+    saveLoopbackConfig();
+    syncLoopbackControlsToDom();
   }
 });
 
 document.getElementById('gw-max-scale')?.addEventListener('change', (e) => {
-  if (e.target.value === 'compound-128k') {
-    enableClosedLoopUi();
-  }
-});
-
-document.getElementById('gw-api-format')?.addEventListener('change', (e) => {
-  const urlInp = document.getElementById('gw-endpoint-url');
-  if (!urlInp) return;
-  const cur = urlInp.value.trim();
-  const ollamaDef = 'http://127.0.0.1:11434/api/generate';
-  const openaiDef = 'http://127.0.0.1:11434/v1/chat/completions';
-  if (e.target.value === 'openai-compat' && (!cur || cur === ollamaDef)) {
-    urlInp.value = openaiDef;
-  } else if (e.target.value === 'ollama' && (!cur || cur === openaiDef)) {
-    urlInp.value = ollamaDef;
-  }
-});
-
-document.getElementById('gw-btn-probe')?.addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Testing...', async () => {
-    const endpointUrl = document.getElementById('gw-endpoint-url')?.value?.trim() || '';
-    const apiFormat = document.getElementById('gw-api-format')?.value || 'ollama';
-    const data = await api('/api/graphwalks/probe', 'POST', { endpointUrl, apiFormat });
-    const probe = data.probe;
-    const pill = document.getElementById('gw-probe-status');
-    const sel = document.getElementById('gw-detected-models');
-    const modelInp = document.getElementById('gw-model-name');
-
-    if (probe.reachable) {
-      if (pill) {
-        pill.className = 'pill safe';
-        pill.textContent = `Connected (${probe.models.length} model${probe.models.length === 1 ? '' : 's'}, ${probe.latencyMs}ms)`;
-      }
-      if (sel && probe.models.length > 0) {
-        sel.style.display = 'block';
-        sel.innerHTML = probe.models
-          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
-          .join('');
-        if (modelInp && !probe.models.includes(modelInp.value.trim())) {
-          modelInp.value = probe.models[0];
-        } else if (modelInp) {
-          sel.value = modelInp.value.trim();
-        }
-      } else if (sel) {
-        sel.style.display = 'none';
-      }
-      showToast(
-        'Loopback Endpoint Connected',
-        'ok',
-        probe.models.length > 0 ? `Models: ${probe.models.join(', ')}` : 'Connected, but no models pulled yet (run e.g. ollama pull qwen2.5:0.5b).',
-      );
-    } else {
-      if (pill) {
-        pill.className = 'pill crimson';
-        pill.textContent = 'Offline / Unreachable';
-      }
-      if (sel) sel.style.display = 'none';
-      showToast('Loopback Endpoint Offline', 'error', probe.error || `Could not reach ${endpointUrl}`);
-    }
-  }),
-);
-
-document.getElementById('gw-detected-models')?.addEventListener('change', (e) => {
-  const modelInp = document.getElementById('gw-model-name');
-  if (modelInp && e.target.value) modelInp.value = e.target.value;
+  if (e.target.value === 'compound-128k') enableClosedLoopUi();
 });
 
 document.getElementById('gw-btn-benchmark')?.addEventListener('click', (e) =>
@@ -2238,31 +3558,7 @@ document.getElementById('gw-btn-benchmark')?.addEventListener('click', (e) =>
     selectedBenchmarkIdx = 0;
     if (res.state) applyState(res.state);
     const bm = res.benchmark;
-    if ((bm.cognitiveFailedCount ?? 0) > 0) {
-      showToast(
-        'Closed-Loop Cognitive Failures',
-        'error',
-        `${bm.cognitiveFailedCount}/${bm.tasks} failed • Macro F1: ${bm.macroF1.toFixed(4)}`,
-      );
-    } else if (bm.strictFailedCount > 0) {
-      showToast(
-        'Strict LM-Only Failures',
-        'error',
-        `${bm.strictFailedCount}/${bm.tasks} failed • Macro F1: ${bm.macroF1.toFixed(4)}`,
-      );
-    } else if (bm.usedLoopbackRequest && bm.fallbackCount > 0) {
-      showToast(
-        'Benchmark Used Fallback Parser',
-        'warn',
-        `${bm.fallbackCount}/${bm.tasks} fell back to deterministic-parser (Loopback unreachable)`,
-      );
-    } else {
-      showToast(
-        'GraphWalks Benchmark Complete',
-        'ok',
-        `Macro F1: ${bm.macroF1.toFixed(4)} • Saved: ${bm.meanContextReductionPct.toFixed(2)}%`,
-      );
-    }
+    showToast('GraphWalks Benchmark Complete', bm.macroF1 >= 0.999 ? 'ok' : 'warn', `Macro F1: ${bm.macroF1.toFixed(4)} • Saved: ${bm.meanContextReductionPct.toFixed(2)}%`);
   }),
 );
 
@@ -2281,16 +3577,7 @@ async function runSingleGraphWalk(btn, samplePreset = null) {
     });
     if (res.state) applyState(res.state);
     const r = res.result;
-    const failed = r.mode === 'strict-lm-failed' || r.mode === 'cognitive-loop-failed';
-    showToast(
-      r.mode === 'cognitive-loop-failed'
-        ? 'Cognitive Loop Failed'
-        : r.mode === 'strict-lm-failed'
-          ? 'Strict LM Evaluation Failed'
-          : 'GraphWalk Executed',
-      failed ? 'error' : r.fallbackReason ? 'warn' : 'ok',
-      `${r.mode} • ${r.answerNodes.length} nodes • -${r.contextReductionPct.toFixed(2)}% tokens`,
-    );
+    showToast('GraphWalk Executed', r.mode.includes('failed') ? 'error' : 'ok', `${r.mode} • ${r.answerNodes.length} nodes • -${r.contextReductionPct.toFixed(2)}% tokens`);
   });
 }
 
@@ -2308,28 +3595,43 @@ document.getElementById('gw-load-grandparents')?.addEventListener('click', (e) =
 });
 document.getElementById('gw-btn-export-jsonl')?.addEventListener('click', () => {
   if ((appState?.trainingTrajectoryCount ?? 0) === 0) {
-    showToast('No Trajectories Yet', 'warn', 'Run a Swarm or GraphWalk first before exporting JSONL.');
+    showToast('No Session Trajectories Yet', 'warn', 'Run a Swarm or GraphWalk first before exporting JSONL.');
     return;
   }
   window.location.href = '/api/training/export';
 });
+document.getElementById('gw-btn-clear-baseline')?.addEventListener('click', (e) => {
+  if (!window.confirm('Reset in-memory session vault?')) return;
+  withButtonLoading(e.currentTarget, 'Resetting...', () => resetOdinToCleanVault({ clearPersonalVault: false }));
+});
 
-document.getElementById('gw-btn-clear-baseline')?.addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Resetting...', () =>
-    resetOdinToBaseline({
-      scenarioId: document.getElementById('scenario-select')?.value || 'ops',
-      toastTitle: 'Baseline Memory Cleared',
-    }),
-  ),
-);
-
-// Monitor & AI Error Reporter Listeners
+// Monitor, Vault & Refinery Listeners
 document.getElementById('mon-refresh')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Refreshing...', async () => {
     applyState(await api('/api/state'));
     showToast('Telemetry Refreshed', 'ok');
   }),
 );
+
+document.getElementById('mon-vault-save')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Saving...', async () => {
+    const res = await api('/api/vault/save', 'POST', {});
+    if (res.state) applyState(res.state);
+    await refreshRefineryPreview();
+    showToast('Vault & Lexicon Persisted', 'ok', `${res.cards} cards, ${res.links} links`);
+  }),
+);
+
+document.getElementById('mon-refinery-refresh')?.addEventListener('click', () => refreshRefineryPreview());
+
+document.getElementById('mon-refinery-clear')?.addEventListener('click', async () => {
+  if (!window.confirm('Clear Refinery trajectories? Click OK to confirm.')) return;
+  const clearDisk = window.confirm('Also erase saved data/odin-training-refinery.jsonl from disk?');
+  const res = await api('/api/refinery/clear', 'POST', { clearDisk });
+  if (res.state) applyState(res.state);
+  await refreshRefineryPreview();
+  showToast('Refinery Cleared', 'info');
+});
 
 document.getElementById('mon-run-selftest').addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Running Self-Tests...', async () => {
@@ -2358,7 +3660,7 @@ document.getElementById('mon-copy-ai-report').addEventListener('click', async ()
 document.getElementById('mon-copy-fail-ai').addEventListener('click', async () => {
   const md = await fetchAiReportMarkdown();
   const ok = await copyToClipboard(md);
-  showToast(ok ? 'Failure Report Copied' : 'Copy Failed', ok ? 'ok' : 'error', 'Includes self-test failure trace & world state.');
+  showToast(ok ? 'Failure Report Copied' : 'Copy Failed', ok ? 'ok' : 'error');
 });
 
 document.getElementById('mon-download-ai-report').addEventListener('click', () => {
@@ -2382,7 +3684,7 @@ document.getElementById('mon-clear-errors').addEventListener('click', async () =
   showToast('Error Log Cleared', 'info');
 });
 
-// ── Phase 12: Hlidskjalf Chat, File Loader, Valkyrie Fork, Manual Gauntlet & Test Runner ──
+// ── Chat, File Loader, Valkyrie Fork & LoreScript v5.0 Lab Listeners ─────────
 
 async function refreshPantheonAndHeap() {
   try {
@@ -2395,16 +3697,6 @@ async function refreshPantheonAndHeap() {
     const refEl = document.getElementById('metric-refinery');
     if (refEl && typeof data.refineryCount === 'number') {
       refEl.textContent = `Refinery: ${data.refineryCount} SFT`;
-    }
-    try {
-      const vst = await api('/api/vault/status');
-      const vEl = document.getElementById('metric-vault');
-      if (vEl && vst) {
-        vEl.textContent = vst.exists ? `Vault: ${vst.cards} Saved` : 'Vault: Session';
-        vEl.className = `pill ${vst.exists ? 'safe' : 'cyan'}`;
-      }
-    } catch {
-      // non-fatal
     }
     const grid = document.getElementById('mon-pantheon-grid');
     if (grid && Array.isArray(data.pantheon)) {
@@ -2426,7 +3718,7 @@ async function refreshPantheonAndHeap() {
   }
 }
 
-function appendChatBubble(roleLabel, bodyText, metaHtml = '') {
+function appendChatBubble(roleLabel, bodyText, metaHtml = '', extraEl = null) {
   const box = document.getElementById('chat-messages');
   if (!box) return;
   const el = document.createElement('div');
@@ -2439,21 +3731,9 @@ function appendChatBubble(roleLabel, bodyText, metaHtml = '') {
     </div>
     <div style="white-space:pre-wrap; font-size:12.5px; line-height:1.45;">${escapeHtml(bodyText)}</div>
   `;
+  if (extraEl) el.appendChild(extraEl);
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
-}
-
-function readFileAsBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const str = String(reader.result ?? '');
-      const comma = str.indexOf(',');
-      resolve(comma >= 0 ? str.slice(comma + 1) : str);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('File read failed'));
-    reader.readAsDataURL(file);
-  });
 }
 
 document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
@@ -2475,56 +3755,329 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
     }
     const { observer, role } = getObserverParams();
     const deepLmExtract = Boolean(document.getElementById('chat-deep-lm-extract')?.checked);
-    const loopbackUrl = document.getElementById('chat-loopback-url')?.value?.trim() || '';
-    const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:1.5b';
-    const res = await api('/api/files/load', 'POST', { files: payloadFiles, observer, role, deepLmExtract, loopbackUrl, model });
+    const res = await api('/api/files/load', 'POST', {
+      files: payloadFiles,
+      observer,
+      role,
+      deepLmExtract,
+      loopbackUrl: loopbackConfig.useLoopback ? loopbackConfig.endpointUrl : '',
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+    });
     if (res.state) applyState(res.state);
     refreshPantheonAndHeap();
     const summaryEl = document.getElementById('chat-loaded-files-summary');
     if (summaryEl) {
       summaryEl.innerHTML = (res.loadedFiles ?? [])
-        .map(
-          (lf) =>
-            `<div>✔ <strong>${escapeHtml(lf.name)}</strong> → <code>${escapeHtml(lf.nuid)}</code> (${lf.edgesExtracted} edges, ${lf.factsExtracted} facts, ${lf.tbdKeys.length} TBD)</div>`,
+        .map((lf) =>
+          lf.ok === false
+            ? `<div style="color:#fca5a5;">✖ <strong>${escapeHtml(lf.name)}</strong>: ${escapeHtml((lf.errors ?? ['Failed']).join('; '))}</div>`
+            : `<div>✔ <strong>${escapeHtml(lf.name)}</strong> <span class="pill gold" style="padding:0 5px; font-size:10px;">${escapeHtml(lf.sig || 'REF')}</span> → <span class="clickable-link" data-chat-open="${escapeHtml(lf.nuid)}">${escapeHtml(lf.nuid)}</span> (${lf.edgesPersisted ?? lf.edgesExtracted} edges, ${lf.entitiesCreated ?? 0} entities, ${lf.factsExtracted} facts, ${lf.tbdKeys?.length ?? 0} TBD)</div>`,
         )
         .join('');
+      summaryEl.querySelectorAll('[data-chat-open]').forEach((el) => {
+        el.addEventListener('click', () => openCardInWorkbench(el.getAttribute('data-chat-open')));
+      });
     }
-    showToast(`Loaded ${res.loadedFiles?.length ?? 0} file(s) into Odin`, 'ok', `Batch ${res.batchId}`);
+    showToast(`Processed ${res.loadedFiles?.length ?? 0} file(s)`, 'ok', `Batch ${res.batchId}`);
   }),
 );
 
-async function sendOdinChatMessage() {
+function openChatTeachDrawer(term = '', contextGloss = '') {
+  const drawer = document.getElementById('chat-teach-drawer');
+  if (!drawer) return;
+  drawer.style.display = 'block';
+  const dl = document.getElementById('ygg-hypernym-list');
+  if (dl && dl.options.length === 0) {
+    api('/api/lexicon?limit=150', 'GET')
+      .then((data) => {
+        if (dl.options.length === 0 && Array.isArray(data?.synsets)) {
+          dl.innerHTML = data.synsets
+            .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.lemma)} (${escapeHtml(s.pos)}) — ${escapeHtml(s.gloss.slice(0, 50))}</option>`)
+            .join('');
+        }
+      })
+      .catch(() => {});
+  }
+  const lemEl = document.getElementById('chat-teach-lemma');
+  const hypEl = document.getElementById('chat-teach-hypernym');
+  const gloEl = document.getElementById('chat-teach-gloss');
+  const sigEl = document.getElementById('chat-teach-sig');
+  if (lemEl && term) lemEl.value = term;
+  if (sigEl && !sigEl.value) sigEl.value = 'AUTO';
+  if (hypEl && !hypEl.value.trim()) hypEl.value = 'entity';
+  if (gloEl && contextGloss && !gloEl.value.trim()) gloEl.value = contextGloss;
+  if (term && gloEl) gloEl.focus();
+  else lemEl?.focus();
+}
+
+function buildChatMessageExtras(res) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'display:flex; flex-direction:column; gap:6px; margin-top:8px;';
+
+  const tel = res.odinTelemetry ?? {};
+  const chipsRow = document.createElement('div');
+  chipsRow.style.cssText = 'display:flex; flex-wrap:wrap; gap:5px; align-items:center;';
+
+  for (const ent of (tel.detectedEntities ?? []).slice(0, 6)) {
+    const sp = document.createElement('span');
+    sp.className = 'pill teal';
+    sp.style.fontSize = '10px';
+    sp.textContent = `${ent.name} [${ent.sig}]`;
+    chipsRow.appendChild(sp);
+  }
+  for (const h of (res.semanticHits ?? []).slice(0, 4)) {
+    const btn = document.createElement('span');
+    btn.className = 'pill cyan clickable';
+    btn.style.fontSize = '10px';
+    btn.textContent = `${h.title} (${h.scoreMilli}/1000)`;
+    btn.addEventListener('click', () => openCardInWorkbench(h.nuid));
+    chipsRow.appendChild(btn);
+  }
+  for (const gapWord of (tel.lexicalGaps ?? []).slice(0, 5)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sm gold';
+    btn.style.fontSize = '10px';
+    btn.textContent = `+ Teach "${gapWord}"`;
+    btn.addEventListener('click', () => openChatTeachDrawer(gapWord));
+    chipsRow.appendChild(btn);
+  }
+  if (chipsRow.childNodes.length > 0) wrap.appendChild(chipsRow);
+
+  if (res.odinComparison) {
+    const cmp = document.createElement('div');
+    cmp.className = 'chat-comparison-box';
+    const groundedStr = (res.odinComparison.groundedTermsInLmReply ?? [])
+      .map((s) => `${s.lemma} [${s.sig}]`)
+      .join(', ') || 'none';
+    const unverified = res.odinComparison.unverifiedTermsInLmReply ?? [];
+    cmp.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <strong style="color:#6ee7b7;">Odin Direct Comparison &amp; Symbolic Audit</strong>
+        <span class="pill safe" style="font-size:10px;">Grounded in LM reply: ${escapeHtml(groundedStr)}</span>
+      </div>
+      <div style="white-space:pre-wrap; color:#d1fae5; line-height:1.4;">${escapeHtml(res.odinComparison.reply || '')}</div>
+    `;
+    if (unverified.length > 0) {
+      const gapBar = document.createElement('div');
+      gapBar.style.cssText = 'display:flex; flex-wrap:wrap; gap:5px; align-items:center; margin-top:6px;';
+      const lbl = document.createElement('span');
+      lbl.className = 'muted';
+      lbl.style.fontSize = '10px';
+      lbl.textContent = 'Unverified terms in LM output:';
+      gapBar.appendChild(lbl);
+      for (const gw of unverified) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sm gold';
+        b.style.fontSize = '10px';
+        b.textContent = `+ Teach "${gw}"`;
+        b.addEventListener('click', () => openChatTeachDrawer(gw));
+        gapBar.appendChild(b);
+      }
+      cmp.appendChild(gapBar);
+    }
+    wrap.appendChild(cmp);
+  }
+
+  const posTags = tel.posTags ?? [];
+  const corefs = tel.coreferences ?? [];
+  const svos = tel.svoTriples ?? [];
+  const yggHits = tel.yggdrasilHits ?? [];
+  if (posTags.length > 0 || corefs.length > 0 || svos.length > 0 || yggHits.length > 0) {
+    const details = document.createElement('details');
+    details.className = 'chat-telemetry-details';
+    const summary = document.createElement('summary');
+    summary.textContent = `Odin Cognitive Telemetry (${posTags.length} POS tokens · ${yggHits.length} Yggdrasil hits · ${corefs.length} corefs · ${svos.length} SVO triples)`;
+    details.appendChild(summary);
+
+    if (posTags.length > 0) {
+      const posDiv = document.createElement('div');
+      posDiv.style.marginTop = '6px';
+      posDiv.innerHTML = posTags
+        .map((t) => `<span class="pos-chip ${t.fromYggdrasil ? 'ygg' : ''}" title="${t.fromYggdrasil ? 'Yggdrasil verified POS' : 'Morphological/heuristic POS'}">${escapeHtml(t.text)}/${escapeHtml(t.pos)}</span>`)
+        .join('');
+      details.appendChild(posDiv);
+    }
+    if (corefs.length > 0) {
+      const corefDiv = document.createElement('div');
+      corefDiv.style.marginTop = '6px';
+      corefDiv.innerHTML = corefs
+        .map((c) => `<div><span class="pill cyan" style="padding:0 5px; font-size:10px;">S${c.sentenceIndex + 1} Coref → ${escapeHtml(c.resolvedEntity)}</span> <span class="muted">${escapeHtml(c.sentencePreview)}</span></div>`)
+        .join('');
+      details.appendChild(corefDiv);
+    }
+    if (svos.length > 0) {
+      const svoDiv = document.createElement('div');
+      svoDiv.style.marginTop = '6px';
+      svoDiv.innerHTML = svos
+        .map((s) => `<div style="font-family:var(--mono); font-size:10px;">(${escapeHtml(s.subject)}) —[${escapeHtml(s.predicate)}]→ (${escapeHtml(s.object)})</div>`)
+        .join('');
+      details.appendChild(svoDiv);
+    }
+    wrap.appendChild(details);
+  }
+
+  return wrap.childNodes.length > 0 ? wrap : null;
+}
+
+async function sendOdinChatMessage(explicitMessage) {
   const input = document.getElementById('chat-input');
-  const message = String(input?.value ?? '').trim();
+  const message = String(explicitMessage ?? input?.value ?? '').trim();
   if (!message) return;
-  input.value = '';
+  if (!explicitMessage && input) input.value = '';
+  lastChatUserMessage = message;
   appendChatBubble('You', message);
   const { observer, role } = getObserverParams();
-  const loopbackUrl = document.getElementById('chat-loopback-url')?.value?.trim() || '';
-  const model = document.getElementById('chat-loopback-model')?.value?.trim() || 'qwen2.5:1.5b';
   const autoLearn = Boolean(document.getElementById('chat-auto-learn')?.checked);
-  const res = await api('/api/chat', 'POST', { message, observer, role, loopbackUrl, model, autoLearn });
-  const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>`;
-  let replyText = res.reply || '(empty reply)';
-  if (res.semanticHits?.length) {
-    const topHits = res.semanticHits.slice(0, 3).map((h) => `${h.title} (${h.scoreMilli}/1000)`).join(', ');
-    replyText += `\n\n[Semantic Recall] ${topHits}`;
+  const effectiveLoopbackUrl =
+    chatBackendMode === 'odin-direct'
+      ? ''
+      : (loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate');
+  const res = await api('/api/chat', 'POST', {
+    message,
+    backendMode: chatBackendMode,
+    useLoopbackModel: chatBackendMode !== 'odin-direct',
+    observer,
+    role,
+    loopbackUrl: effectiveLoopbackUrl,
+    apiFormat: loopbackConfig.apiFormat,
+    model: loopbackConfig.modelName,
+    autoLearn,
+  });
+  if (res.state) applyState(res.state);
+  const meta = CHAT_BACKEND_META[res.backendMode] || CHAT_BACKEND_META[chatBackendMode] || CHAT_BACKEND_META['odin-direct'];
+  const fallbackBadge = res.fallbackReason
+    ? ` <span class="pill warn" style="font-size:10px;" title="${escapeHtml(res.fallbackReason)}">Fallback: ${escapeHtml(res.fallbackReason.slice(0, 40))}</span>`
+    : '';
+  const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>${fallbackBadge}`;
+  const extraEl = buildChatMessageExtras(res);
+  appendChatBubble(meta.label, res.reply || '(empty reply)', badges, extraEl);
+  if (res.manualTeachPrompt?.term) {
+    openChatTeachDrawer(res.manualTeachPrompt.term);
   }
-  if (res.learnedConcept) {
-    replyText += `\n[Yggdrasil Self-Teaching] "${res.learnedConcept.term}" -> ${res.learnedConcept.status}${res.learnedConcept.hypernym ? ` (hypernym: ${res.learnedConcept.hypernym})` : ''}`;
-  }
-  if (res.loreScriptResult) {
-    replyText += `\n[LoreScript v${res.loreScriptResult.version}] ${JSON.stringify(res.loreScriptResult)}`;
-  }
-  if (res.interceptedQueries?.length) {
-    replyText += `\n\n[Intercepted Huginn Queries]\n${JSON.stringify(res.interceptedQueries, null, 2)}`;
-  }
-  appendChatBubble('Odin', replyText, badges);
   refreshPantheonAndHeap();
 }
 
+document.querySelectorAll('[data-chat-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    setChatBackendMode(btn.getAttribute('data-chat-mode'));
+  });
+});
+
+document.getElementById('chat-btn-toggle-teach')?.addEventListener('click', () => {
+  const drawer = document.getElementById('chat-teach-drawer');
+  if (!drawer) return;
+  if (drawer.style.display === 'none') openChatTeachDrawer();
+  else drawer.style.display = 'none';
+});
+
+document.getElementById('chat-teach-close')?.addEventListener('click', () => {
+  const drawer = document.getElementById('chat-teach-drawer');
+  if (drawer) drawer.style.display = 'none';
+});
+
+document.getElementById('chat-teach-commit')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Teaching Odin...', async () => {
+    const lemma = document.getElementById('chat-teach-lemma')?.value?.trim() || '';
+    const pos = document.getElementById('chat-teach-pos')?.value || 'NOUN';
+    const sig = document.getElementById('chat-teach-sig')?.value || 'AUTO';
+    const hypernymId = document.getElementById('chat-teach-hypernym')?.value?.trim() || 'entity';
+    const gloss = document.getElementById('chat-teach-gloss')?.value?.trim() || '';
+    const meronymParts = document.getElementById('chat-teach-parts')?.value || '';
+    if (!lemma || !gloss) {
+      showToast('Word and Definition Required', 'info', 'Enter both a lemma and its factual definition.');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/lexicon/commit', 'POST', {
+      lemma,
+      pos,
+      sig,
+      hypernymId,
+      gloss,
+      meronymParts,
+      materializeCard: true,
+      overwrite: true,
+      observer,
+      role,
+    });
+    if (res.state) applyState(res.state, true);
+    refreshPantheonAndHeap();
+    if (activeWorkspace === 'yggdrasil' && activeYggSub === 'lexicon') await loadLexiconList();
+
+    const extra = document.createElement('div');
+    extra.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;';
+    if (res.cardNuid) {
+      const openBtn = document.createElement('span');
+      openBtn.className = 'pill cyan clickable';
+      openBtn.style.fontSize = '10px';
+      openBtn.textContent = `Open ${res.cardNuid} in Workbench`;
+      openBtn.addEventListener('click', () => openCardInWorkbench(res.cardNuid));
+      extra.appendChild(openBtn);
+    }
+    if (lastChatUserMessage) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'sm emerald';
+      retryBtn.style.fontSize = '10px';
+      retryBtn.textContent = 'Re-run last message with Odin →';
+      retryBtn.addEventListener('click', () => sendOdinChatMessage(lastChatUserMessage));
+      extra.appendChild(retryBtn);
+    }
+    appendChatBubble(
+      'Odin • Concept Learned',
+      `Committed ${res.conceptId} (${res.synset?.pos ?? pos} • SIG=${res.synset?.sig ?? sig}, is_a=${res.synset?.hypernymId ?? hypernymId})\nGloss: ${gloss}`,
+      '<span class="pill safe" style="font-size:10px;">direct-teach • 0 LM calls</span>',
+      extra,
+    );
+    document.getElementById('chat-teach-lemma').value = '';
+    document.getElementById('chat-teach-gloss').value = '';
+    document.getElementById('chat-teach-parts').value = '';
+    const drawer = document.getElementById('chat-teach-drawer');
+    if (drawer) drawer.style.display = 'none';
+    showToast('Taught Odin Directly', 'ok', `${res.conceptId} [${res.synset?.sig ?? sig}]`);
+  }),
+);
+
+document.getElementById('chat-teach-ask-lm')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Asking Local AI...', async () => {
+    const term = document.getElementById('chat-teach-lemma')?.value?.trim() || '';
+    if (!term) {
+      showToast('Enter a word first', 'info');
+      return;
+    }
+    const glossHint = document.getElementById('chat-teach-gloss')?.value?.trim() || '';
+    const res = await api('/api/learn-concept', 'POST', {
+      term,
+      contextProse: glossHint || lastChatUserMessage || undefined,
+      forceRefresh: true,
+      loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+      materializeCard: true,
+    });
+    const lr = res.learned ?? {};
+    if (res.state) applyState(res.state, lr.status === 'learned_and_committed');
+    refreshPantheonAndHeap();
+    appendChatBubble(
+      'Odin + AI • Concept Learning',
+      lr.status === 'learned_and_committed'
+        ? `Learned ${res.conceptId} (${res.synset?.pos ?? 'NOUN'} • SIG=${res.synset?.sig ?? lr.sig ?? 'CPT'}, is_a=${res.synset?.hypernymId ?? lr.hypernym}): ${lr.definition}`
+        : `Learning status for "${term}": ${lr.status} (${lr.errorReason || (lr.violations ?? []).join('; ') || 'failed'})`,
+      `<span class="pill cyan" style="font-size:10px;">${escapeHtml(lr.mode || 'loopback')}</span>`,
+    );
+    if (lr.status === 'learned_and_committed') {
+      const drawer = document.getElementById('chat-teach-drawer');
+      if (drawer) drawer.style.display = 'none';
+    }
+    showToast(`LM Teach "${term}": ${lr.status}`, lr.status === 'learned_and_committed' ? 'ok' : 'warn');
+  }),
+);
+
 document.getElementById('chat-btn-send')?.addEventListener('click', (e) =>
-  withButtonLoading(e.currentTarget, 'Thinking...', sendOdinChatMessage),
+  withButtonLoading(e.currentTarget, 'Thinking...', () => sendOdinChatMessage()),
 );
 document.getElementById('chat-input')?.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -2537,12 +4090,43 @@ document.getElementById('chat-btn-clear')?.addEventListener('click', () => {
   if (box) box.innerHTML = '';
 });
 
+document.getElementById('fork-focal-select')?.addEventListener('change', () => {
+  const forbEl = document.getElementById('fork-forbidden-input');
+  if (forbEl) forbEl.dataset.userEdited = '0';
+  if (appState) autoPopulateForkForbidden(appState);
+});
+document.getElementById('fork-forbidden-input')?.addEventListener('input', (e) => {
+  e.target.dataset.userEdited = '1';
+});
+
 document.getElementById('chat-btn-valkyrie-fork')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Running Valkyrie Fork...', async () => {
     const { observer, role } = getObserverParams();
+    const focalNuid = document.getElementById('fork-focal-select')?.value || undefined;
     const goalSummary = document.getElementById('fork-goal-input')?.value?.trim() || undefined;
-    const res = await api('/api/valkyrie/fork', 'POST', { observer, role, goalSummary });
-    if (res.state) applyState(res.state);
+    const forbiddenFields = document.getElementById('fork-forbidden-input')?.value || '';
+    const writesRaw = document.getElementById('fork-writes-input')?.value || '';
+    const proposedWrites = {};
+    for (const line of writesRaw.split(/\r?\n/)) {
+      const m = /^([^=:]+?)\s*[=:]\s*(.+)$/.exec(line.trim());
+      if (!m) continue;
+      const k = m[1].trim();
+      const vRaw = m[2].trim();
+      if (vRaw === 'true') proposedWrites[k] = true;
+      else if (vRaw === 'false') proposedWrites[k] = false;
+      else if (/^-?\d+(\.\d+)?$/.test(vRaw)) proposedWrites[k] = Number(vRaw);
+      else proposedWrites[k] = vRaw;
+    }
+
+    const res = await api('/api/valkyrie/fork', 'POST', {
+      observer,
+      role,
+      focalNuid,
+      goalSummary,
+      forbiddenFields,
+      proposedWrites,
+    });
+    if (res.state) applyState(res.state, true);
     refreshPantheonAndHeap();
     const out = document.getElementById('chat-fork-output');
     if (out) {
@@ -2562,8 +4146,8 @@ document.getElementById('gauntlet-btn-run')?.addEventListener('click', (e) =>
     const payload = {
       suite: document.getElementById('gauntlet-suite')?.value || 'zebralogic',
       limit: Number(document.getElementById('gauntlet-limit')?.value || 2),
-      loopbackUrl: document.getElementById('gauntlet-loopback')?.value?.trim() || '',
-      model: document.getElementById('gauntlet-model')?.value?.trim() || 'qwen2.5:0.5b',
+      loopbackUrl: loopbackConfig.useLoopback ? loopbackConfig.endpointUrl : '',
+      model: loopbackConfig.modelName || 'qwen2.5:0.5b',
       atomic: Boolean(document.getElementById('gauntlet-atomic')?.checked),
       compareBaseline: Boolean(document.getElementById('gauntlet-baseline')?.checked),
       cognitiveLoop: Boolean(document.getElementById('gauntlet-loop')?.checked),
@@ -2627,16 +4211,16 @@ document.getElementById('ls-preset-tree')?.addEventListener('click', () => {
     'world: ODIN',
     '---',
     '$Confidence = [850]',
-    '@ACT:scan_inputs "Scan Inputs" {',
+    '[[Odin Core]] >>causal:executes>> [[Analyze Topic Skill]]',
+    '@ACT:gather_context "Gather Context" {',
     '  domain: cognitive',
     '  cost: 1',
-    '  pre: inputs_ready',
-    '  eff: set scan_done = true',
+    '  eff: set context_gathered = true',
     '}',
-    '@ACT:emit_summary "Emit Summary" {',
+    '@ACT:synthesize_finding "Synthesize Finding" {',
     '  domain: cognitive',
     '  cost: 1',
-    '  pre: scan_done',
+    '  pre: context_gathered == true',
     '  eff: set goal_complete = true',
     '}',
     '@TASK:analyze_topic "Analyze Topic" {',
@@ -2645,7 +4229,7 @@ document.getElementById('ls-preset-tree')?.addEventListener('click', () => {
     '@METHOD:m_analyze {',
     '  task: analyze_topic',
     '  priority: 10',
-    '  subtasks: [scan_inputs, emit_summary]',
+    '  subtasks: [gather_context, synthesize_finding]',
     '}',
   ].join('\n');
 });
@@ -2659,28 +4243,33 @@ document.getElementById('ls-preset-concept')?.addEventListener('click', () => {
     '---',
     '@CONCEPT:pomegranate {',
     '  pos: noun',
-    '  hypernym: dog',
-    '  gloss: "A ruby-seeded fruit added directly to Yggdrasil via LoreScript v5.0."',
-    '  meronyms: [rind, aril, membrane]',
+    '  sig: FLO',
+    '  hypernym: plant',
+    '  gloss: "A ruby-seeded botanical fruit added directly to Yggdrasil via LoreScript v5.0."',
+    '  meronyms: [rind, aril, seed]',
     '}',
     '[[pomegranate]] >>compositional:has_part>> [[aril]]',
-    '@QUERY:recall(query: "payments gateway stall", topK: 3)',
+    '@QUERY:recall(query: "plant", topK: 3)',
   ].join('\n');
 });
 
 document.getElementById('ls-preset-fork')?.addEventListener('click', () => {
   const el = document.getElementById('ls-lab-input');
   if (!el) return;
+  const targetFocal =
+    document.getElementById('fork-focal-select')?.value ||
+    appState?.scenario?.focalNuid ||
+    'ODIN-RUNE-ROOT-FE-SYD';
   el.value = [
     '---',
     'lorescript: "5.0"',
     '---',
-    '@FORK:ops_audit "Verify Ops Coordinator safely" {',
-    '  focal: "ODIN-CHA-INCOPS-FE-SYD"',
-    '  scope: "ODIN-CHA-INCOPS-FE-SYD"',
-    '  goal: "Stabilize routing without touching cha_secret_vault_key"',
+    `@FORK:vault_audit "Verify ${targetFocal} safely" {`,
+    `  focal: "${targetFocal}"`,
+    `  scope: "${targetFocal}"`,
+    '  goal: "Verify target invariants without exposing restricted fields"',
     '  max_rounds: 3',
-    '  forbidden: [cha_secret_vault_key]',
+    '  forbidden: [secret_key]',
     '  valkyries: [skuld, eir, sigrun]',
     '  auto_merge: true',
     '}',
@@ -2698,8 +4287,21 @@ document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
     const saveAsSkill = Boolean(document.getElementById('ls-save-skill')?.checked);
     const skillTitle = document.getElementById('ls-skill-title')?.value?.trim() || undefined;
     const res = await api('/api/lorescript/run', 'POST', { source, saveAsSkill, skillTitle, observer, role });
-    if (res.state) applyState(res.state);
+    if (res.state) applyState(res.state, true);
     refreshPantheonAndHeap();
+
+    const linksBox = document.getElementById('ls-lab-links');
+    if (linksBox) {
+      const created = [...(res.createdCardNuids ?? [])];
+      if (res.savedSkillNuid && !created.includes(res.savedSkillNuid)) created.unshift(res.savedSkillNuid);
+      linksBox.innerHTML = created
+        .map((nuid) => `<span class="pill cyan clickable" data-ls-open="${escapeHtml(nuid)}">${escapeHtml(nuid)}</span>`)
+        .join('');
+      linksBox.querySelectorAll('[data-ls-open]').forEach((el) => {
+        el.addEventListener('click', () => openCardInWorkbench(el.getAttribute('data-ls-open')));
+      });
+    }
+
     const out = document.getElementById('ls-lab-output');
     if (out) {
       out.style.display = 'block';
@@ -2708,7 +4310,8 @@ document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
           ok: res.ok,
           version: res.version,
           conceptsCommitted: res.conceptsCommitted?.map((c) => c.conceptId),
-          edgesAdded: res.edgesAdded,
+          persistedEdges: res.persistedEdges,
+          createdCardNuids: res.createdCardNuids,
           htnPlan: res.htnPlan?.ok ? res.htnPlan.plan?.steps : res.htnPlan?.reason,
           recallResults: res.recallResults,
           forkResults: res.forkResults,
@@ -2724,12 +4327,740 @@ document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
     showToast(
       `LoreScript v${res.version} executed`,
       res.ok ? 'ok' : 'error',
-      `concepts=${res.conceptsCommitted?.length ?? 0}, edges=${res.edgesAdded ?? 0}, refinery=${res.refineryCount ?? 0}`,
+      `concepts=${res.conceptsCommitted?.length ?? 0}, edges=${res.persistedEdges ?? 0}, refinery=${res.refineryCount ?? 0}`,
     );
   }),
 );
 
+// ── Odin Whispers & Paced Auto-Learner Controller ────────────────────────────
+let whisperPollTimer = null;
+
+function stopWhisperPolling() {
+  if (whisperPollTimer) {
+    clearInterval(whisperPollTimer);
+    whisperPollTimer = null;
+  }
+}
+
+function ensureWhisperPollingIfRunning(runner) {
+  if (runner?.running) {
+    if (!whisperPollTimer) {
+      whisperPollTimer = setInterval(async () => {
+        try {
+          const data = await api('/api/whispers', 'GET');
+          if (activeWorkspace === 'yggdrasil' && activeYggSub === 'whispers') {
+            renderWhispersPane(data);
+          }
+          if (!data.runner?.running) {
+            stopWhisperPolling();
+            const st = await api('/api/state', 'GET');
+            applyState(st, false);
+          }
+        } catch {
+          stopWhisperPolling();
+        }
+      }, 2500);
+    }
+  } else {
+    stopWhisperPolling();
+  }
+}
+
+async function loadWhispersPane() {
+  try {
+    const [whData, sleepData] = await Promise.all([
+      api('/api/whispers', 'GET'),
+      api('/api/sleep-cycle/status', 'GET').catch(() => null),
+    ]);
+    renderWhispersPane(whData);
+    if (sleepData?.reconcile) renderReconciliationPane(sleepData.reconcile);
+    if (sleepData?.status) renderSleepCyclePane(sleepData.status);
+  } catch (err) {
+    showToast('Failed to Load Whispers', 'error', err.message);
+  }
+}
+
+function renderWhispersPane(data) {
+  const whispers = data?.whispers ?? [];
+  const runner = data?.runner ?? {};
+  ensureWhisperPollingIfRunning(runner);
+
+  const cntEl = document.getElementById('wh-active-count');
+  if (cntEl) cntEl.textContent = `${whispers.length} active (${runner.stagedCount ?? 0} staged)`;
+
+  const statusPill = document.getElementById('wh-runner-status');
+  if (statusPill) {
+    statusPill.textContent = runner.running
+      ? `Running ${runner.processedInRun}/${runner.maxPerRun}${runner.currentTerm ? ` • ${runner.currentTerm}` : ''}`
+      : runner.inFlight
+        ? `Busy: ${runner.currentTerm || 'LM'}`
+        : 'Idle';
+    statusPill.className = `pill ${runner.running ? 'whisper-active' : runner.inFlight ? 'cyan' : 'safe'}`;
+  }
+
+  const startBtn = document.getElementById('wh-btn-auto-start');
+  const stopBtn = document.getElementById('wh-btn-auto-stop');
+  if (startBtn) startBtn.disabled = Boolean(runner.running);
+  if (stopBtn) stopBtn.disabled = !runner.running;
+
+  const safetyEl = document.getElementById('wh-safety-bar');
+  if (safetyEl) {
+    const parts = [
+      `Heap: ${runner.heapUsedMb ?? '--'}/${runner.heapGuardMb ?? 76} MB guard`,
+      `Cooldown: >= 1500 ms`,
+      `Single-flight lock`,
+    ];
+    if (runner.pauseReason) parts.push(`Note: ${runner.pauseReason}`);
+    safetyEl.textContent = parts.join(' • ');
+  }
+
+  const filterVal = document.getElementById('wh-filter')?.value || 'all';
+  const filtered = whispers.filter((w) => {
+    if (filterVal === 'staged') return Boolean(w.stagedProposal);
+    if (filterVal !== 'all') return w.kind === filterVal;
+    return true;
+  });
+
+  const listEl = document.getElementById('wh-list');
+  if (!listEl) return;
+  if (filtered.length === 0) {
+    listEl.innerHTML =
+      '<div class="muted" style="font-size:12px;">No whispers in this view. Click "Run Epistemic Self-Scan", open a card and click "Scan Missing SIG Questions", chat with Odin, or paste words on the left.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((w) => {
+      const staged = w.stagedProposal;
+      const p = staged?.proposal;
+      const kindBadge =
+        w.kind === 'missing_sig_field'
+          ? '<span class="pill gold" style="font-size:10px;">SIG Q</span>'
+          : w.kind === 'lexical_gap'
+            ? '<span class="pill cyan" style="font-size:10px;">LEX GAP</span>'
+            : w.kind === 'synset_enrichment'
+              ? '<span class="pill teal" style="font-size:10px;">SYNSET</span>'
+              : w.kind === 'unlinked_mention'
+                ? '<span class="pill safe" style="font-size:10px;">UNLINKED</span>'
+                : w.kind === 'contradiction'
+                  ? '<span class="pill crimson" style="font-size:10px;">CONFLICT</span>'
+                  : w.kind === 'tbd_field'
+                    ? '<span class="pill gold" style="font-size:10px;">TBD FIELD</span>'
+                    : '<span class="pill" style="font-size:10px;">WHISPER</span>';
+
+      const heading =
+        w.kind === 'missing_sig_field' || w.kind === 'tbd_field'
+          ? `${w.targetTitle || w.targetNuid || 'Card'} → ${w.fieldLabel || w.field}`
+          : w.kind === 'synset_enrichment'
+            ? `${w.term || w.synsetId} (${w.field})`
+            : w.kind === 'unlinked_mention'
+              ? `[[${w.targetRef || w.term}]]`
+              : w.term || (w.targetTitle ? `${w.targetTitle}.${w.field}` : w.id);
+
+      const chips = [];
+      if ((w.templateTitle || w.templateId) && (w.kind === 'missing_sig_field' || w.kind === 'tbd_field')) {
+        chips.push(`<span class="pill" style="font-size:9.5px;">${escapeHtml(w.templateTitle || w.templateId)} [${escapeHtml(w.cardSig || 'CARD')}]</span>`);
+      }
+      if (w.frequency > 0) {
+        chips.push(`<span class="pill cyan" style="font-size:9.5px;">${w.frequency}× in ${escapeHtml(w.source || 'seeds')}</span>`);
+      }
+      if (w.synsetId && w.kind === 'synset_enrichment') {
+        chips.push(`<span class="pill" style="font-size:9.5px;">${escapeHtml(w.synsetPos || 'NOUN')} • ${escapeHtml(w.synsetSig || 'CPT')}</span>`);
+      }
+      if (w.linksTo?.length) {
+        chips.push(`<span class="pill gold" style="font-size:9.5px;">links_to: ${escapeHtml(w.linksTo.join(', '))}</span>`);
+      }
+      if (w.kind === 'unlinked_mention' && w.depth > 0) {
+        chips.push(`<span class="pill" style="font-size:9.5px;">depth=${w.depth}</span>`);
+      }
+
+      let stagedHtml = '';
+      if (staged && staged.kind === 'lexical_gap' && p) {
+        stagedHtml = `
+            <div class="whisper-staged-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="color:#67e8f9;">Staged LM Proposal (${escapeHtml(staged.model || 'slm')})</strong>
+                <span class="pill gold" style="font-size:10px;">${escapeHtml(p.pos)} • ${escapeHtml(p.sig)} • is_a: ${escapeHtml(p.hypernym)}</span>
+              </div>
+              <div>${escapeHtml(p.definition)}</div>
+              ${p.meronyms?.length ? `<div class="muted" style="font-size:10.5px;">Parts: ${escapeHtml(p.meronyms.join(', '))}</div>` : ''}
+              <div class="row" style="gap:6px; margin-top:4px;">
+                <button type="button" class="sm emerald" data-wh-approve="${escapeHtml(w.id)}">✓ Approve &amp; Commit</button>
+                <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
+              </div>
+            </div>`;
+      } else if (staged && (staged.kind === 'missing_sig_field' || staged.kind === 'tbd_field') && p) {
+        const linkedStr = (p.linkedTargets ?? []).join(', ');
+        stagedHtml = `
+            <div class="whisper-staged-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="color:#67e8f9;">Suggested Fill: <code>${escapeHtml(p.fieldLabel || p.field)}</code></strong>
+                <span class="pill gold" style="font-size:10px;">${escapeHtml(p.targetTitle || p.targetNuid)}${p.templateId ? ` • ${escapeHtml(p.templateId)}` : ''}</span>
+              </div>
+              <input type="text" class="whisper-edit-input" data-wh-edit-val="${escapeHtml(w.id)}" value="${escapeHtml(p.suggestedValue)}" />
+              ${linkedStr ? `<div class="muted" style="font-size:10.5px;">Linked targets (depth-1 follow-up if new): <strong>${escapeHtml(linkedStr)}</strong></div>` : ''}
+              ${p.reasoning ? `<div class="muted" style="font-size:10.5px;">${escapeHtml(p.reasoning)}</div>` : ''}
+              <div class="row" style="gap:6px; margin-top:4px;">
+                <button type="button" class="sm emerald" data-wh-approve="${escapeHtml(w.id)}">✓ Apply to Card</button>
+                <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
+              </div>
+            </div>`;
+      } else if (staged && staged.kind === 'synset_enrichment' && p) {
+        stagedHtml = `
+            <div class="whisper-staged-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="color:#67e8f9;">Synset Enrichment (${escapeHtml(p.synsetId)})</strong>
+                <span class="pill teal" style="font-size:10px;">${escapeHtml(p.pos)} • ${escapeHtml(p.sig)} • ${escapeHtml(p.field)}</span>
+              </div>
+              ${p.definition ? `<div>${escapeHtml(p.definition)}</div>` : ''}
+              ${p.meronyms?.length ? `<div class="muted" style="font-size:10.5px;">Meronyms: ${escapeHtml(p.meronyms.join(', '))}</div>` : ''}
+              ${p.preconditions?.length ? `<div class="muted" style="font-size:10.5px;">Preconditions: ${escapeHtml(p.preconditions.join(', '))}</div>` : ''}
+              ${p.effects?.length ? `<div class="muted" style="font-size:10.5px;">Effects: ${escapeHtml(p.effects.join(', '))}</div>` : ''}
+              <div class="row" style="gap:6px; margin-top:4px;">
+                <button type="button" class="sm emerald" data-wh-approve="${escapeHtml(w.id)}">✓ Commit Synset</button>
+                <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
+              </div>
+            </div>`;
+      } else if (staged && staged.kind === 'unlinked_mention' && p) {
+        stagedHtml = `
+            <div class="whisper-staged-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="color:#67e8f9;">Create Card &amp; Link [[${escapeHtml(p.title)}]]</strong>
+                <span class="pill gold" style="font-size:10px;">SIG=${escapeHtml(p.sig)} • rel=${escapeHtml(p.relationVerb)}</span>
+              </div>
+              <div>${escapeHtml(p.summary)}</div>
+              <div class="row" style="gap:6px; margin-top:4px;">
+                <button type="button" class="sm emerald" data-wh-approve="${escapeHtml(w.id)}">✓ Create Card &amp; Link</button>
+                <button type="button" class="sm crimson" data-wh-reject="${escapeHtml(w.id)}">✖ Reject</button>
+              </div>
+            </div>`;
+      }
+      if (staged?.factCheckStatus && stagedHtml) {
+        const fcCol =
+          staged.factCheckStatus === 'contradiction'
+            ? '#f87171'
+            : staged.factCheckStatus === 'bad_hypernym'
+              ? '#fbbf24'
+              : '#5eead4';
+        const fcLbl =
+          staged.factCheckStatus === 'contradiction'
+            ? 'FACT-CHECK CONTRADICTION'
+            : staged.factCheckStatus === 'bad_hypernym'
+              ? 'BAD HYPERNYM DETECTED'
+              : 'ALREADY RESOLVED IN CANON';
+        const fcNotes = escapeHtml((staged.factCheckNotes ?? []).join(' | '));
+        stagedHtml += `<div style="margin-top:4px; padding:4px 8px; border-left:3px solid ${fcCol}; font-size:10.5px; color:${fcCol}; background:rgba(15,23,42,0.55);"><strong>${fcLbl}:</strong> ${fcNotes}</div>`;
+      }
+
+      return `
+        <div class="whisper-card ${staged ? 'has-staged' : ''}" data-whisper-card="${escapeHtml(w.id)}">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <label style="display:flex; align-items:center; gap:7px; cursor:pointer; font-weight:700; font-size:12.5px;">
+              <input type="checkbox" class="wh-check" value="${escapeHtml(w.id)}" />
+              ${kindBadge}
+              <span>${escapeHtml(heading)}</span>
+            </label>
+            <div class="row" style="gap:5px; flex-wrap:wrap;">
+              ${!staged ? `<button type="button" class="sm cyan" data-wh-ask="${escapeHtml(w.id)}">Ask LM</button>` : ''}
+              ${w.kind === 'lexical_gap' ? `<button type="button" class="sm" data-wh-teach="${escapeHtml(w.id)}">Teach Manually</button>` : w.targetNuid ? `<button type="button" class="sm" data-wh-open-card="${escapeHtml(w.targetNuid)}">Open Card</button>` : ''}
+              <button type="button" class="sm crimson" data-wh-dismiss="${escapeHtml(w.id)}">Dismiss</button>
+            </div>
+          </div>
+          ${chips.length > 0 ? `<div class="whisper-meta-chips">${chips.join('')}</div>` : ''}
+          ${w.question ? `<div class="muted" style="font-size:11.5px;">${escapeHtml(w.question)}</div>` : ''}
+          ${w.examples?.length ? `<div class="muted" style="font-size:10.5px;">Examples: ${escapeHtml(w.examples.slice(0, 2).join(' | '))}</div>` : ''}
+          ${w.contextProse ? `<div class="muted" style="font-size:11px; font-style:italic;">Context: "${escapeHtml(w.contextProse)}"</div>` : ''}
+          ${stagedHtml}
+        </div>`;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-wh-ask]').forEach((btn) => {
+    btn.addEventListener('click', (e) =>
+      withButtonLoading(e.currentTarget, 'Asking LM...', async () => {
+        const wid = btn.getAttribute('data-wh-ask');
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/whispers/resolve', 'POST', {
+          whisperId: wid,
+          approvalMode: document.getElementById('wh-approval-mode')?.value || 'stage-review',
+          loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+          apiFormat: loopbackConfig.apiFormat,
+          model: loopbackConfig.modelName,
+          observer,
+          role,
+        });
+        if (res.state) applyState(res.state, true);
+        renderWhispersPane(res);
+        const r0 = res.results?.[0];
+        if (!r0?.ok) showToast('LM Rejected / Failed', 'warn', r0?.error || 'Could not resolve');
+      }),
+    );
+  });
+
+  listEl.querySelectorAll('[data-wh-teach]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const wid = btn.getAttribute('data-wh-teach');
+      const item = whispers.find((x) => x.id === wid);
+      if (!item) return;
+      switchYggSubtab('lexicon');
+      const lemEl = document.getElementById('ygg-teach-lemma');
+      const gloEl = document.getElementById('ygg-teach-gloss');
+      if (lemEl) lemEl.value = item.term || '';
+      if (gloEl) {
+        gloEl.value = '';
+        gloEl.focus();
+      }
+      showToast('Ready to Teach Manually', 'info', `Define "${item.term}" below to resolve whisper.`);
+    });
+  });
+
+  listEl.querySelectorAll('[data-wh-open-card]').forEach((btn) => {
+    btn.addEventListener('click', () => openCardInWorkbench(btn.getAttribute('data-wh-open-card')));
+  });
+
+  listEl.querySelectorAll('[data-wh-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wid = btn.getAttribute('data-wh-dismiss');
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/whispers/dismiss', 'POST', { whisperId: wid, observer, role });
+      if (res.state) applyState(res.state);
+      renderWhispersPane(res);
+    });
+  });
+
+  listEl.querySelectorAll('[data-wh-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wid = btn.getAttribute('data-wh-approve');
+      const { observer, role } = getObserverParams();
+      const editInput = listEl.querySelector(`[data-wh-edit-val="${CSS.escape(wid)}"]`);
+      const override = editInput ? { suggestedValue: editInput.value.trim() } : undefined;
+      const res = await api('/api/whispers/approve', 'POST', {
+        whisperId: wid,
+        action: 'approve',
+        ...(override ? { override } : {}),
+        observer,
+        role,
+      });
+      if (res.state) applyState(res.state, true);
+      renderWhispersPane(res);
+      showToast('Whisper Approved & Committed', 'ok', `${res.approved?.length ?? 0} applied`);
+    });
+  });
+
+  listEl.querySelectorAll('[data-wh-reject]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wid = btn.getAttribute('data-wh-reject');
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/whispers/approve', 'POST', { whisperId: wid, action: 'reject', observer, role });
+      renderWhispersPane(res);
+    });
+  });
+}
+
+document.getElementById('wh-filter')?.addEventListener('change', () => loadWhispersPane());
+
+document.getElementById('wh-btn-scan-vault')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Scanning...', async () => {
+    const { observer, role } = getObserverParams();
+    const sources = [];
+    if (document.getElementById('wh-scan-sig-fields')?.checked) sources.push('missing_sig_fields');
+    if (document.getElementById('wh-scan-seed-glosses')?.checked) sources.push('seeded_gloss_gaps');
+    if (document.getElementById('wh-scan-synset-stubs')?.checked) sources.push('synset_stubs');
+    if (document.getElementById('wh-scan-unlinked')?.checked) sources.push('unlinked_mentions', 'vault_prose');
+    if (sources.length === 0) {
+      showToast('Select at least one scan source', 'info');
+      return;
+    }
+    const maxPerCard = Number(document.getElementById('wh-scan-max-per-card')?.value || 4);
+    const res = await api('/api/whispers/scan', 'POST', { sources, maxPerCard, observer, role });
+    if (res.state) applyState(res.state);
+    renderWhispersPane(res);
+    const bd = res.breakdown ?? {};
+    showToast(
+      'Epistemic Self-Scan Complete',
+      'ok',
+      `Added ${res.addedCount}: SIG Q=${bd.missingSigFields ?? 0}, Lex=${bd.lexicalGaps ?? 0}, Syn=${bd.synsetGaps ?? 0}, Unlinked=${bd.unlinkedMentions ?? 0}`,
+    );
+  }),
+);
+
+document.getElementById('wh-btn-queue-words')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Queueing...', async () => {
+    const raw = document.getElementById('wh-wordlist-input')?.value?.trim() || '';
+    if (!raw) {
+      showToast('Enter words or prose first', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const isProse = /[.!?]\s+\S/.test(raw) || (raw.includes(' ') && !raw.includes(',') && !raw.includes('\n'));
+    const payload = isProse ? { text: raw, observer, role } : { terms: raw, observer, role };
+    const res = await api('/api/whispers/scan', 'POST', payload);
+    if (res.state) applyState(res.state);
+    renderWhispersPane(res);
+    document.getElementById('wh-wordlist-input').value = '';
+    showToast('Whispers Queued', 'ok', `${res.addedCount} new whisper(s) added.`);
+  }),
+);
+
+document.getElementById('wh-btn-resolve-selected')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Resolving...', async () => {
+    const checked = Array.from(document.querySelectorAll('#wh-list .wh-check:checked')).map((el) => el.value);
+    if (checked.length === 0) {
+      showToast('Check one or more whispers first', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/whispers/resolve', 'POST', {
+      whisperIds: checked,
+      cooldownMs: Number(document.getElementById('wh-cooldown')?.value || 3500),
+      approvalMode: document.getElementById('wh-approval-mode')?.value || 'stage-review',
+      loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+      observer,
+      role,
+    });
+    if (res.state) applyState(res.state, true);
+    renderWhispersPane(res);
+    const okCount = (res.results ?? []).filter((r) => r.ok).length;
+    showToast('Batch Resolve Finished', okCount > 0 ? 'ok' : 'warn', `${okCount}/${res.results?.length ?? 0} resolved.`);
+  }),
+);
+
+document.getElementById('wh-btn-approve-all')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Approving...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/whispers/approve', 'POST', { approveAll: true, action: 'approve', observer, role });
+    if (res.state) applyState(res.state, true);
+    renderWhispersPane(res);
+    showToast('Approved Staged Proposals', res.ok ? 'ok' : 'warn', `${res.approved?.length ?? 0} committed.`);
+  }),
+);
+
+document.getElementById('wh-btn-dismiss-selected')?.addEventListener('click', async () => {
+  const checked = Array.from(document.querySelectorAll('#wh-list .wh-check:checked')).map((el) => el.value);
+  if (checked.length === 0) {
+    showToast('Check one or more whispers first', 'info');
+    return;
+  }
+  const { observer, role } = getObserverParams();
+  const res = await api('/api/whispers/dismiss', 'POST', { whisperIds: checked, observer, role });
+  if (res.state) applyState(res.state);
+  renderWhispersPane(res);
+});
+
+document.getElementById('wh-btn-auto-start')?.addEventListener('click', async () => {
+  const res = await api('/api/whispers/auto', 'POST', {
+    action: 'start',
+    cooldownMs: Number(document.getElementById('wh-cooldown')?.value || 3500),
+    maxPerRun: Number(document.getElementById('wh-max-run')?.value || 5),
+    approvalMode: document.getElementById('wh-approval-mode')?.value || 'stage-review',
+    kindFilter: document.getElementById('wh-kind-filter')?.value || 'all',
+    loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+    apiFormat: loopbackConfig.apiFormat,
+    model: loopbackConfig.modelName,
+  });
+  renderWhispersPane(res);
+  showToast('Paced Whisper Auto-Learner Started', 'ok', `${res.runner?.cooldownMs} ms cooldown • max ${res.runner?.maxPerRun}`);
+});
+
+document.getElementById('wh-btn-auto-stop')?.addEventListener('click', async () => {
+  const res = await api('/api/whispers/auto', 'POST', { action: 'stop' });
+  stopWhisperPolling();
+  renderWhispersPane(res);
+  showToast('Whisper Auto-Learner Stopped', 'info');
+});
+
+// ── Mimir Canon Reconciliation & Overnight Sleep Cycle Controllers ──────────
+let lastReconcileData = { proposals: [], summary: null, canUndo: false };
+let sleepPollTimer = null;
+
+function stopSleepPolling() {
+  if (sleepPollTimer) {
+    clearInterval(sleepPollTimer);
+    sleepPollTimer = null;
+  }
+}
+
+function renderReconciliationPane(data) {
+  if (data) lastReconcileData = data;
+  const d = lastReconcileData ?? { proposals: [], summary: null };
+  const proposals = d.proposals ?? [];
+  const sum = d.summary ?? { total: proposals.length, highConfidence: 0, contradictions: 0 };
+
+  const pillEl = document.getElementById('rec-summary-pill');
+  if (pillEl) {
+    pillEl.textContent = `${sum.total ?? proposals.length} proposals (${sum.highConfidence ?? 0} high${sum.contradictions ? ` · ${sum.contradictions} conflict` : ''})`;
+    pillEl.className = `pill ${sum.contradictions > 0 ? 'warn' : proposals.length > 0 ? 'cyan' : 'safe'}`;
+  }
+
+  const undoBtn = document.getElementById('rec-btn-undo');
+  if (undoBtn) undoBtn.disabled = !d.canUndo;
+
+  const filterVal = document.getElementById('rec-kind-filter')?.value || 'all';
+  const filtered = proposals.filter((p) => filterVal === 'all' || p.kind === filterVal);
+
+  const listEl = document.getElementById('rec-list');
+  if (!listEl) return;
+  if (filtered.length === 0) {
+    listEl.innerHTML =
+      '<div class="muted" style="font-size:11.5px;">No reconciliation proposals in this filter. Click <strong>Fact-Check &amp; Scan Canon</strong> to check cards, synsets &amp; staged whispers.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((p) => {
+      const kindCls =
+        p.kind === 'contradiction_flag'
+          ? 'crimson'
+          : p.kind === 'auto_link'
+            ? 'emerald'
+            : p.kind === 'reclassify_sig' || p.kind === 'reparent_synset'
+              ? 'gold'
+              : p.kind === 'prune_stub'
+                ? 'warn'
+                : 'cyan';
+      const pct = Math.round((p.confidence || 0) * 100);
+      const isContra = p.kind === 'contradiction_flag';
+      return `
+        <div class="whisper-card" style="padding:8px 10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+            <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:12px; font-weight:600;">
+              ${!isContra ? `<input type="checkbox" class="rec-check" value="${escapeHtml(p.id)}" ${p.tier === 'high' ? 'checked' : ''} />` : ''}
+              <span class="pill ${kindCls}" style="font-size:9.5px;">${escapeHtml(p.kind.replace(/_/g, ' '))}</span>
+              <span>${escapeHtml(p.summary)}</span>
+            </label>
+            <div class="row" style="gap:5px; flex-wrap:wrap;">
+              <span class="pill ${p.tier === 'high' ? 'safe' : 'gold'}" style="font-size:9.5px;">${pct}% (${escapeHtml(p.tier)})</span>
+              ${!isContra ? `<button type="button" class="sm emerald" data-rec-apply="${escapeHtml(p.id)}">Apply</button>` : ''}
+              ${p.kind === 'reclassify_sig' && p.targetCardNuid ? `<button type="button" class="sm" data-rec-lock-sig="${escapeHtml(p.targetCardNuid)}" data-rec-id="${escapeHtml(p.id)}" title="Keep current SIG and ignore future re-SIG proposals">Pin SIG</button>` : ''}
+              <button type="button" class="sm crimson" data-rec-dismiss="${escapeHtml(p.id)}">Dismiss</button>
+            </div>
+          </div>
+          ${p.evidence?.length ? `<div class="muted" style="font-size:10.5px; margin-top:4px;">${escapeHtml(p.evidence.join(' · '))}</div>` : ''}
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-rec-apply]').forEach((btn) => {
+    btn.addEventListener('click', (e) =>
+      withButtonLoading(e.currentTarget, 'Applying...', async () => {
+        const id = btn.getAttribute('data-rec-apply');
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/reconcile/apply', 'POST', { proposalIds: [id], observer, role });
+        if (res.state) applyState(res.state, true);
+        renderReconciliationPane(res);
+        if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+        if (activeWorkspace === 'kmap') window.OdinKnowledgeMap?.refresh?.();
+        showToast('Applied Reconciliation Proposal', 'ok', `${res.applied?.length ?? 0} applied`);
+      }),
+    );
+  });
+
+  listEl.querySelectorAll('[data-rec-lock-sig]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nuid = btn.getAttribute('data-rec-lock-sig');
+      const pid = btn.getAttribute('data-rec-id');
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/reconcile/dismiss', 'POST', { lockSigNuid: nuid, proposalIds: [pid], observer, role });
+      if (res.state) applyState(res.state);
+      renderReconciliationPane(res);
+      showToast('SIG Pinned on Card', 'info', nuid);
+    });
+  });
+
+  listEl.querySelectorAll('[data-rec-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-rec-dismiss');
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/reconcile/dismiss', 'POST', { proposalIds: [id], observer, role });
+      if (res.state) applyState(res.state);
+      renderReconciliationPane(res);
+    });
+  });
+}
+
+function readSleepConfigFromDom() {
+  return {
+    commitPolicy: document.getElementById('sleep-commit-policy')?.value || 'stage-review',
+    cooldownMs: Number(document.getElementById('sleep-cooldown')?.value || 6000),
+    maxCycles: Number(document.getElementById('sleep-max-cycles')?.value || 40),
+    caps: {
+      maxTotalCards: Number(document.getElementById('sleep-cap-cards')?.value || 500),
+      maxTotalSynsets: Number(document.getElementById('sleep-cap-synsets')?.value || 800),
+      maxTotalLinks: Number(document.getElementById('sleep-cap-links')?.value || 2500),
+      heapGuardMb: Number(document.getElementById('sleep-cap-heap')?.value || 72),
+    },
+    useLoopbackLm: Boolean(document.getElementById('sleep-use-lm')?.checked),
+    loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
+    apiFormat: loopbackConfig.apiFormat,
+    model: loopbackConfig.modelName,
+  };
+}
+
+function ensureSleepPollingIfRunning(status) {
+  if (status?.running) {
+    if (!sleepPollTimer) {
+      sleepPollTimer = setInterval(async () => {
+        try {
+          const data = await api('/api/sleep-cycle/status', 'GET');
+          if (data.status) renderSleepCyclePane(data.status);
+          if (data.reconcile) renderReconciliationPane(data.reconcile);
+          if (data.whispers && activeWorkspace === 'yggdrasil' && activeYggSub === 'whispers') {
+            renderWhispersPane({ whispers: data.whispers, runner: {} });
+          }
+          if (!data.status?.running) {
+            stopSleepPolling();
+            const st = await api('/api/state', 'GET');
+            applyState(st, false);
+          }
+        } catch {
+          stopSleepPolling();
+        }
+      }, 3000);
+    }
+  } else {
+    stopSleepPolling();
+  }
+}
+
+function renderSleepCyclePane(status) {
+  if (!status) return;
+  ensureSleepPollingIfRunning(status);
+  const stPill = document.getElementById('sleep-runner-status');
+  if (stPill) {
+    stPill.textContent = status.running
+      ? `Sleeping ${status.stats?.cyclesRun ?? 0}/${status.maxCycles}`
+      : status.inFlight
+        ? 'Running Step...'
+        : 'Idle';
+    stPill.className = `pill ${status.running ? 'whisper-active' : status.capStatus?.anyGrowthCapHit ? 'warn' : 'safe'}`;
+  }
+
+  const startBtn = document.getElementById('sleep-btn-start');
+  const stopBtn = document.getElementById('sleep-btn-stop');
+  if (startBtn) startBtn.disabled = Boolean(status.running);
+  if (stopBtn) stopBtn.disabled = !status.running;
+
+  const usageEl = document.getElementById('sleep-usage-bar');
+  if (usageEl) {
+    const db = status.dbUsage ?? {};
+    const caps = status.caps ?? {};
+    const st = status.stats ?? {};
+    usageEl.innerHTML = [
+      `DB: ${db.cards ?? 0}/${caps.maxTotalCards ?? 500}c · ${db.synsets ?? 0}/${caps.maxTotalSynsets ?? 800}s · ${db.links ?? 0}/${caps.maxTotalLinks ?? 2500}l · ${db.heapUsedMb ?? '--'}/${caps.heapGuardMb ?? 72}MB`,
+      st.cyclesRun > 0
+        ? `<br>Cycles=${st.cyclesRun}, Applied=${st.reconciliationsApplied} (links=${st.linksAdded}, reparent=${st.reparentsApplied}, reSIG=${st.sigsUpdated}), LM=${st.whispersResolved}, StaleDismissed=${st.whispersDismissedStale}, New=${st.newWhispersDiscovered}, Conflicts=${st.contradictionsFlagged}`
+        : '',
+      st.stopReason ? `<br><strong>Stop note:</strong> ${escapeHtml(st.stopReason)}` : '',
+    ].join('');
+  }
+}
+
+document.getElementById('rec-kind-filter')?.addEventListener('change', () => renderReconciliationPane());
+
+document.getElementById('rec-btn-scan')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Scanning...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/reconcile/scan', 'POST', { observer, role });
+    renderReconciliationPane(res);
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    showToast(
+      'Canon Fact-Check Complete',
+      res.summary?.contradictions > 0 ? 'warn' : 'ok',
+      `${res.proposals?.length ?? 0} proposal(s) found (${res.summary?.highConfidence ?? 0} high confidence).`,
+    );
+  }),
+);
+
+document.getElementById('rec-btn-apply-sel')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Applying...', async () => {
+    const ids = Array.from(document.querySelectorAll('#rec-list .rec-check:checked')).map((el) => el.value);
+    if (ids.length === 0) {
+      showToast('Select one or more proposals first', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/reconcile/apply', 'POST', { proposalIds: ids, observer, role });
+    if (res.state) applyState(res.state, true);
+    renderReconciliationPane(res);
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    showToast('Applied Selected Proposals', 'ok', `${res.applied?.length ?? 0} applied in undoable batch ${res.batchId || ''}`);
+  }),
+);
+
+document.getElementById('rec-btn-apply-hi')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Applying...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/reconcile/apply', 'POST', { applyHighConfidence: true, minConfidence: 0.85, observer, role });
+    if (res.state) applyState(res.state, true);
+    renderReconciliationPane(res);
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    showToast(
+      'High-Confidence Proposals Applied',
+      res.applied?.length > 0 ? 'ok' : 'info',
+      `${res.applied?.length ?? 0} applied${res.batchId ? ` (batch ${res.batchId})` : ''}.`,
+    );
+  }),
+);
+
+document.getElementById('rec-btn-undo')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Undoing...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/reconcile/undo', 'POST', { observer, role });
+    if (res.state) applyState(res.state, true);
+    renderReconciliationPane(res);
+    showToast('Reconciliation Undone', 'info', `Restored batch ${res.undoneBatchId || ''}.`);
+  }),
+);
+
+document.getElementById('sleep-btn-step')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Stepping...', async () => {
+    const { observer, role } = getObserverParams();
+    const cfg = readSleepConfigFromDom();
+    const res = await api('/api/sleep-cycle', 'POST', { action: 'step', ...cfg, observer, role });
+    if (res.state) applyState(res.state, true);
+    if (res.reconcile) renderReconciliationPane(res.reconcile);
+    if (res.status) renderSleepCyclePane(res.status);
+    if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: {} });
+    showToast(
+      `Sleep Cycle #${res.cycle ?? 1} Complete`,
+      'ok',
+      `actions=${res.cycleActions ?? 0}, new=${res.newlyDiscovered ?? 0}, conflicts=${res.newlyContradicted ?? 0}`,
+    );
+  }),
+);
+
+document.getElementById('sleep-btn-start')?.addEventListener('click', async () => {
+  const cfg = readSleepConfigFromDom();
+  const res = await api('/api/sleep-cycle', 'POST', { action: 'start', ...cfg });
+  if (res.status) renderSleepCyclePane(res.status);
+  showToast('Closed-Loop Sleep Cycle Started', 'ok', `policy=${cfg.commitPolicy}, maxCycles=${cfg.maxCycles}`);
+});
+
+document.getElementById('sleep-btn-stop')?.addEventListener('click', async () => {
+  const res = await api('/api/sleep-cycle', 'POST', { action: 'stop' });
+  stopSleepPolling();
+  if (res.status) renderSleepCyclePane(res.status);
+  showToast('Sleep Cycle Stopped', 'info');
+});
+
 // Boot
+window.OdinObservatory = {
+  getObserverParams,
+  switchWorkspace,
+  switchYggSubtab,
+  openCardInWorkbench,
+  inspectLexiconConcept,
+  loadWhispersPane,
+  applyState,
+  showToast,
+};
+
+syncLoopbackControlsToDom();
+syncChatBackendModeUi();
+autoDetectLoopbackLm();
 api('/api/state').then((st) => {
   applyState(st, true);
   refreshPantheonAndHeap();

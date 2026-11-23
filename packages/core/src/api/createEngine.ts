@@ -22,6 +22,11 @@ import {
   type ReadObserverContext,
 } from '../knowledge/huginn/chokePoint';
 import {
+  scanCardMissingTemplateFields,
+  scanUnlinkedCardMentions,
+  type EpistemicGapScanResult,
+} from '../knowledge/huginn/epistemicGapScanner';
+import {
   assertNuidNotRetired,
   captureRuntimeSnapshotFromWorld,
   cloneAliasRecord,
@@ -252,7 +257,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
     existing?: CoreCardRecord,
     replaceFields = false,
   ): { templateId?: string; fieldMeta?: Record<string, CoreFieldMeta> } => {
-    const effectiveSig = resolveSigil(cardInput.sig ?? existing?.sig ?? cardInput.type ?? existing?.type ?? 'CHA');
+    const effectiveSig = resolveSigil(cardInput.sig ?? existing?.sig ?? cardInput.type ?? existing?.type ?? 'CPT');
     const resolvedTplId = cardInput.templateId ?? existing?.templateId ?? getDefaultTemplateForSig(effectiveSig)?.id;
     const baseMeta = replaceFields ? undefined : existing?.fieldMeta;
     const patchedMeta = buildTemplateFieldMetaPatch(
@@ -747,6 +752,38 @@ export function createEngine(options: CreateEngineOptions = {}) {
           }
         }
         return entries;
+      },
+
+      epistemicGaps(
+        params: {
+          worldId?: string;
+          targetNuid?: string;
+          maxPerCard?: number;
+          maxTotal?: number;
+          includeNonQuestionFields?: boolean;
+        } & ReadObserverContext,
+      ): EpistemicGapScanResult {
+        const ctx = requireObserverContext(params);
+        const worldId = params.worldId ?? 'default';
+        const world = store.getWorld(worldId);
+        const visibleCards = queries.card.list({ worldId, ...ctx });
+        const shadowEnabled = Boolean(world.settings.shadowEnabled);
+        return {
+          missingTemplateFields: scanCardMissingTemplateFields(visibleCards, {
+            shadowEnabled,
+            ...(params.targetNuid ? { targetNuid: params.targetNuid } : {}),
+            ...(params.maxPerCard !== undefined ? { maxPerCard: params.maxPerCard } : {}),
+            ...(params.maxTotal !== undefined ? { maxTotal: params.maxTotal } : {}),
+            ...(params.includeNonQuestionFields !== undefined
+              ? { includeNonQuestionFields: params.includeNonQuestionFields }
+              : {}),
+          }),
+          unlinkedMentions: scanUnlinkedCardMentions(visibleCards, {
+            shadowEnabled,
+            ...(params.targetNuid ? { targetNuid: params.targetNuid } : {}),
+            ...(params.maxTotal !== undefined ? { maxTotal: params.maxTotal } : {}),
+          }),
+        };
       },
     },
 
@@ -1584,7 +1621,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         if (eff.mode === 'outline') {
           const tick = advanceWorldTick(worldId);
           const nextSeq = journal.list(worldId).length + 1;
-          const resolvedSig = resolveSigil(params.sig ?? existing?.sig ?? 'CHA');
+          const resolvedSig = resolveSigil(params.sig ?? existing?.sig ?? 'CPT');
           const resolvedTplId = params.templateId ?? existing?.templateId ?? getDefaultTemplateForSig(resolvedSig)?.id;
           const proposal: CoreProposalRecord = {
             id: `prop-${nextSeq}`,
@@ -1622,8 +1659,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
               nuid: params.targetNuid,
               ...(params.templateId ? { templateId: params.templateId } : {}),
               title: params.title ?? params.targetNuid,
-              type: params.sig ?? 'CHA',
-              sig: resolveSigil(params.sig ?? 'CHA'),
+              type: params.sig ?? 'CPT',
+              sig: resolveSigil(params.sig ?? 'CPT'),
               tags: params.tags ?? [],
               content: params.content ?? '',
               fields: params.fields ?? {},

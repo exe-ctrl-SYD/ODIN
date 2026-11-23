@@ -4,7 +4,11 @@
 import { CATALOG_V2 } from './componentRegistry';
 import { getDefaultTemplateForSig } from './templateRegistry';
 import { lookupMasterTag } from '../tags/masterTagLibrary';
-import { getDefaultYggdrasilLexicon, type ResolvedLexicalTaxon } from '../cognition/yggdrasilLexicalGraph';
+import {
+  getDefaultYggdrasilLexicon,
+  type LexicalPos,
+  type ResolvedLexicalTaxon,
+} from '../cognition/yggdrasilLexicalGraph';
 
 export interface CatalogFieldDef {
   key: string;
@@ -30,6 +34,16 @@ export interface SigMeta {
   keywords: string[];
 }
 
+export interface ClassificationAffinityEntry {
+  sig: string;
+  score: number;
+  directScore: number;
+  neighborScore: number;
+  antonymPenalty: number;
+  topWords: Array<{ token: string; weight: number }>;
+  antonymPenalties: Array<{ token: string; opposes: string; weight: number }>;
+}
+
 export interface ClassificationResult {
   sig: string;
   label: string;
@@ -45,6 +59,7 @@ export interface ClassificationResult {
     score: number;
   }>;
   suggestedFields: Record<string, string>;
+  affinityBreakdown?: ClassificationAffinityEntry[];
 }
 
 // ── 13 Canonical Categories & Tactical Color Palette ─────────────────────────
@@ -130,7 +145,7 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   LOC: ['settlement', 'town', 'city', 'village', 'haven', 'tavern', 'citadel', 'keep', 'fortress', 'castle', 'capital', 'hamlet', 'metropolis', 'location name', 'defenses', 'demographics', 'layout infrastructure', 'landmarks'],
   DST: ['district', 'quarter', 'ward', 'borough', 'slums', 'market district', 'waterfront', 'citadel ward'],
   LMK: ['landmark', 'monument', 'statue', 'shrine', 'ruin', 'tower', 'bridge', 'colossus', 'monolith', 'lighthouse', 'point of interest'],
-  INT: ['interior', 'room', 'chamber', 'hall', 'vault', 'cellar', 'throne room', 'sanctum', 'study', 'dungeon room', 'corridor'],
+  INT: ['interior', 'room', 'chamber', 'hall', 'vault', 'cellar', 'throne room', 'sanctum', 'home study', 'study room', 'dungeon room', 'corridor'],
   ADS: ['adventure site', 'dungeon', 'tomb', 'crypt', 'ruins', 'lair', 'caverns', 'sanctuary', 'stronghold', 'depths', 'labyrinth', 'megadungeon'],
 
   // Species / Ecosystems
@@ -161,10 +176,10 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   LAW: ['legal system', 'laws', 'judiciary', 'code of law', 'statute', 'decree', 'magistrate', 'punishment', 'trials'],
   COM: ['commerce', 'economics', 'trade', 'trade route', 'currency', 'market', 'coinage', 'tariff', 'treasury', 'merchants'],
   ENT: ['entertainment', 'games', 'sports', 'colosseum', 'festival', 'gladiatorial', 'circus', 'theater', 'spectacle'],
-  FAS: ['fashion', 'attire', 'clothing', 'garments', 'regalia', 'style', 'dress code', 'armor aesthetic', 'costume'],
-  CUI: ['culinary', 'food', 'cuisine', 'delicacy', 'beverage', 'feast', 'brew', 'ration', 'tavern food', 'gastronomy'],
+  FAS: ['fashion', 'attire', 'clothing', 'garments', 'regalia', 'fashion style', 'dress style', 'apparel', 'dress code', 'armor aesthetic', 'costume'],
+  CUI: ['culinary', 'food', 'cuisine', 'delicacy', 'beverage', 'feast', 'brew', 'ration', 'tavern food', 'gastronomy', 'dish', 'meal', 'recipe', 'snack', 'tortilla', 'bread', 'meat', 'cheese', 'fruit', 'vegetable', 'spice', 'soup', 'stew', 'dessert', 'ingredient', 'street food'],
   ART: ['art', 'music', 'theater', 'sculpture', 'painting', 'literature', 'hymn', 'masterpiece', 'song', 'performance'],
-  LAN: ['language', 'dialect', 'script', 'lexicon', 'tongue', 'runes', 'phonetics', 'alphabet', 'glyphs', 'linguistics'],
+  LAN: ['language', 'dialect', 'script', 'lexicon', 'tongue', 'runes', 'phonetics', 'alphabet', 'glyphs', 'linguistics', 'grammar', 'syntax', 'semantics', 'vocabulary', 'morphology', 'etymology'],
 
   // Magic & Items
   MGS: ['magic system', 'mana', 'aether', 'weave', 'spellcraft', 'sorcery', 'arcana', 'rules of magic', 'magical source'],
@@ -211,11 +226,12 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   CND: ['condition', 'status effect', 'stunned', 'poisoned', 'blinded', 'paralyzed', 'charmed', 'frightened', 'exhaustion'],
   AFL: ['affliction', 'curse', 'disease', 'madness', 'corruption', 'blight', 'infection', 'plague', 'virulence'],
   BIA: ['biological ability', 'mutation', 'adaptation', 'innate power', 'breath weapon', 'regeneration', 'natural weapons'],
-  VEH: ['vehicle', 'ship', 'starship', 'airship', 'vessel', 'carriage', 'mount', 'crew', 'hull integrity', 'speed acceleration'],
+  VEH: ['vehicle', 'ship', 'starship', 'airship', 'vessel', 'carriage', 'mount', 'crew', 'hull integrity', 'speed acceleration', 'bicycle', 'bike', 'car', 'automobile', 'motorcycle', 'train', 'airplane', 'boat', 'wheeled', 'pedal'],
 
-  // Personal, Research & General Purpose (§10.3 + Template Library)
+  // Personal, Research & General Purpose (§10.3 + Template Library + Odin Core)
+  RUNE: ['odin core', 'system rune', 'cognitive root', 'control rune', 'pantheon anchor', 'cognitive knowledge root'],
   PER: ['memoir', 'biography', 'oral history', 'interviewee', 'real person', 'life dates', 'privacy consent'],
-  MOD: ['code module', 'microservice', 'library', 'package', 'public api', 'tech debt', 'exports contracts', 'error handling', 'dependency surface'],
+  MOD: ['code module', 'microservice', 'library', 'package', 'software', 'public api', 'tech debt', 'exports contracts', 'error handling', 'dependency surface'],
   REF: ['reference source', 'source document', 'bibliography', 'locator url', 'doi', 'citation', 'primary record', 'chain of custody'],
   ORG: ['company', 'nonprofit', 'institution', 'agency', 'startup', 'enterprise', 'foundation', 'club', 'units teams', 'mission purpose'],
   PRJ: ['project', 'deliverable', 'milestone', 'roadmap', 'scope', 'sprint', 'initiative', 'project owner', 'risks dependencies'],
@@ -271,7 +287,6 @@ for (const t of rawTypes) {
 
   const allKws = Array.from(
     new Set([
-      upperSig.toLowerCase(),
       t.label.toLowerCase(),
       t.category.toLowerCase(),
       ...customKws.map((k) => k.toLowerCase()),
@@ -320,13 +335,27 @@ for (const preset of Object.values(CATALOG_V2.presets)) {
     sections: [],
     keywords: Array.from(
       new Set([
-        upperSig.toLowerCase(),
         preset.label.toLowerCase(),
         preset.category.toLowerCase(),
         ...customKws.map((k) => k.toLowerCase()),
         ...fieldKws,
       ]),
     ),
+  });
+}
+
+if (!metasBySig.has('RUNE')) {
+  const runeTpl = getDefaultTemplateForSig('RUNE');
+  metasBySig.set('RUNE', {
+    sig: 'RUNE',
+    label: 'Odin Core / System Rune',
+    category: 'General Purpose',
+    categoryIndex: 12,
+    sourceHeading: 'Odin Core / System Rune (RUNE)',
+    ...(runeTpl ? { templateId: runeTpl.id } : {}),
+    color: '#f59e0b',
+    sections: [],
+    keywords: [...(SIG_CUSTOM_KEYWORDS.RUNE ?? []), 'odin core rune', 'general purpose'],
   });
 }
 
@@ -347,7 +376,7 @@ for (const meta of ALL_SIGS) {
 const ALIAS_TO_SIG: Record<string, string> = {
   character: 'CHA',
   char: 'CHA',
-  person: 'CHA',
+  person: 'PER',
   hero: 'CHA',
   pc: 'CHA',
   protagonist: 'CHA',
@@ -358,6 +387,43 @@ const ALIAS_TO_SIG: Record<string, string> = {
   adversary: 'FOE',
   commander: 'CHA',
   profile: 'CHA',
+  rune: 'RUNE',
+  odincore: 'RUNE',
+  food: 'CUI',
+  dish: 'CUI',
+  meal: 'CUI',
+  cuisine: 'CUI',
+  culinary: 'CUI',
+  recipe: 'CUI',
+  snack: 'CUI',
+  beverage: 'CUI',
+  drink: 'CUI',
+  fruit: 'CUI',
+  sandwich: 'CUI',
+  bicycle: 'VEH',
+  bike: 'VEH',
+  car: 'VEH',
+  automobile: 'VEH',
+  truck: 'VEH',
+  train: 'VEH',
+  aircraft: 'VEH',
+  boat: 'VEH',
+  software: 'MOD',
+  code: 'MOD',
+  library: 'MOD',
+  api: 'MOD',
+  compiler: 'MOD',
+  document: 'REF',
+  doc: 'REF',
+  paper: 'REF',
+  article: 'REF',
+  book: 'REF',
+  note: 'REF',
+  ability: 'SKL',
+  workflow: 'SKL',
+  company: 'ORG',
+  startup: 'ORG',
+  team: 'ORG',
 
   location: 'LOC',
   place: 'LOC',
@@ -563,14 +629,19 @@ export interface ClassifyInput {
   path?: string;
   frontmatter?: Record<string, any>;
   body?: string;
+  pos?: LexicalPos;
+  ignoreSelfLexicalSig?: boolean;
 }
 
+const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
+
 /**
- * Mathematically scores all 80 SIG catalog taxonomies against the input entity data.
- * Pure deterministic non-generative utility evaluation. Zero API calls, zero hallucination.
+ * Mathematically scores all SIG catalog taxonomies against the input entity data.
+ * Uses Tier 1 explicit overrides, moderated structural/alias weights, Yggdrasil empirical
+ * positive + neighbor + antonym-negative vocabulary affinities, and POS safety guards.
  */
 export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
-  const { title = '', type = '', tags = [], path = '', frontmatter = {}, body = '' } = input;
+  const { title = '', type = '', tags = [], path = '', frontmatter = {}, body = '', pos } = input;
 
   const scores = new Map<string, number>();
   for (const s of ALL_80_SIGS) {
@@ -584,25 +655,25 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const lowerTags = tags.map((t) => t.trim().toLowerCase());
   const lowerBody = body.trim().toLowerCase();
 
-  // 1. Direct SIG Code Match (Weight: 100.0)
+  // 1. Direct SIG Code Match (Authoritative Weight: 100.0)
   if (SIG_LOOKUP.has(normType)) {
     scores.set(normType, (scores.get(normType) || 0) + 100.0);
   }
 
-  // 2. Exact Type Alias Match (Weight: 70.0)
+  // 2. Exact Type Alias Match (Weight: 55.0)
   if (ALIAS_TO_SIG[lowerType]) {
     const targetSig = ALIAS_TO_SIG[lowerType];
-    scores.set(targetSig, (scores.get(targetSig) || 0) + 70.0);
+    scores.set(targetSig, (scores.get(targetSig) || 0) + 55.0);
   }
 
-  // 3. Tag Matches (Weight: 40.0 to 60.0 per tag match, cross-referenced with Master Tag Ontology)
+  // 3. Tag Matches (Weight: 32.0 to 50.0 per tag match, cross-referenced with Master Tag Ontology)
   for (const tag of lowerTags) {
     const upperTag = tag.toUpperCase();
     if (SIG_LOOKUP.has(upperTag)) {
-      scores.set(upperTag, (scores.get(upperTag) || 0) + 60.0);
+      scores.set(upperTag, (scores.get(upperTag) || 0) + 50.0);
     } else if (ALIAS_TO_SIG[tag]) {
       const sig = ALIAS_TO_SIG[tag];
-      scores.set(sig, (scores.get(sig) || 0) + 40.0);
+      scores.set(sig, (scores.get(sig) || 0) + 32.0);
     } else {
       // Check master tag library semantic classification (balanced guidance)
       const master = lookupMasterTag(tag);
@@ -610,34 +681,33 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
         const sec = master.section || '';
         const cat = (master.category || '').toLowerCase();
         if (sec === 'Entity' && (cat.includes('class') || cat.includes('role') || cat.includes('archetype'))) {
-          scores.set('CHA', (scores.get('CHA') || 0) + 18.0);
+          scores.set('CHA', (scores.get('CHA') || 0) + 16.0);
         } else if (cat.includes('ancestry') || cat.includes('lineage') || cat.includes('race')) {
-          scores.set('RAC', (scores.get('RAC') || 0) + 18.0);
+          scores.set('RAC', (scores.get('RAC') || 0) + 16.0);
         } else if (sec === 'Location' && (cat.includes('environment') || cat.includes('site'))) {
-          scores.set('LOC', (scores.get('LOC') || 0) + 18.0);
+          scores.set('LOC', (scores.get('LOC') || 0) + 16.0);
         } else if (sec === 'Magic' && (cat.includes('spell') || cat.includes('arcana'))) {
-          scores.set('SPL', (scores.get('SPL') || 0) + 18.0);
+          scores.set('SPL', (scores.get('SPL') || 0) + 16.0);
         } else if ((sec === 'Defense' || sec === 'Offense') && (cat.includes('item') || cat.includes('equipment'))) {
-          scores.set('ITM', (scores.get('ITM') || 0) + 18.0);
+          scores.set('ITM', (scores.get('ITM') || 0) + 16.0);
         } else if (sec === 'Factions' || (sec === 'Social' && (cat.includes('order') || cat.includes('guild') || cat.includes('faction') || cat.includes('structure')))) {
-          scores.set('FAC', (scores.get('FAC') || 0) + 20.0);
+          scores.set('FAC', (scores.get('FAC') || 0) + 18.0);
         }
       }
     }
   }
 
-  // 4. Catalog Field Key Prefixes in Frontmatter or Body (Weight: 45.0)
+  // 4. Catalog Field Key Prefixes in Frontmatter or Body (Weight: 40.0 per key, capped at 3)
   const fmKeys = Object.keys(frontmatter).map((k) => k.toLowerCase());
   for (const sigMeta of ALL_80_SIGS) {
     const prefix = `${sigMeta.sig.toLowerCase()}_`;
     const matchedFmKeys = fmKeys.filter((k) => k.startsWith(prefix));
     if (matchedFmKeys.length > 0) {
-      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + 45.0 * Math.min(matchedFmKeys.length, 3));
+      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + 40.0 * Math.min(matchedFmKeys.length, 3));
     }
   }
 
-  // 5. Structural Profile Field Header Detection (High-Confidence Deterministic Weights: 50.0 to 85.0)
-  // Detect structural markers in headers, bullet keys, bold keys, or frontmatter
+  // 5. Structural Profile Field Header Detection (Smooth additive weights up to 60.0)
   const charFieldMarkers = [
     'apparent age', 'distinguishing features', 'core drives', 'fears and flaws',
     'relationships & affiliations', 'relationships and affiliations', 'notable equipment',
@@ -649,7 +719,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker) || lowerTitle.includes(marker)) charHitCount++;
   }
   if (charHitCount >= 2 || (charHitCount >= 1 && (lowerPath.includes('character') || lowerTags.includes('character')))) {
-    scores.set('CHA', (scores.get('CHA') || 0) + Math.min(charHitCount * 30.0, 90.0));
+    scores.set('CHA', (scores.get('CHA') || 0) + Math.min(charHitCount * 18.0, 60.0));
   }
 
   const locFieldMarkers = [
@@ -662,7 +732,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker) || lowerTitle.includes(marker)) locHitCount++;
   }
   if (locHitCount >= 2 || (locHitCount >= 1 && (lowerPath.includes('location') || lowerTags.includes('location')))) {
-    scores.set('LOC', (scores.get('LOC') || 0) + Math.min(locHitCount * 30.0, 85.0));
+    scores.set('LOC', (scores.get('LOC') || 0) + Math.min(locHitCount * 18.0, 56.0));
   }
 
   const facFieldMarkers = [
@@ -675,7 +745,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker) || lowerTitle.includes(marker)) facHitCount++;
   }
   if (facHitCount >= 2 || (facHitCount >= 1 && (lowerPath.includes('faction') || lowerTags.includes('faction')))) {
-    scores.set('FAC', (scores.get('FAC') || 0) + Math.min(facHitCount * 30.0, 85.0));
+    scores.set('FAC', (scores.get('FAC') || 0) + Math.min(facHitCount * 18.0, 56.0));
   }
 
   const itmFieldMarkers = [
@@ -687,7 +757,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker) || lowerTitle.includes(marker)) itmHitCount++;
   }
   if (itmHitCount >= 2 || (itmHitCount >= 1 && (lowerPath.includes('item') || lowerTags.includes('item')))) {
-    scores.set('ITM', (scores.get('ITM') || 0) + Math.min(itmHitCount * 30.0, 85.0));
+    scores.set('ITM', (scores.get('ITM') || 0) + Math.min(itmHitCount * 18.0, 56.0));
   }
 
   const splFieldMarkers = [
@@ -699,7 +769,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker)) splHitCount++;
   }
   if (splHitCount >= 2) {
-    scores.set('SPL', (scores.get('SPL') || 0) + Math.min(splHitCount * 30.0, 85.0));
+    scores.set('SPL', (scores.get('SPL') || 0) + Math.min(splHitCount * 18.0, 56.0));
   }
 
   const foeFieldMarkers = [
@@ -711,7 +781,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker)) foeHitCount++;
   }
   if (foeHitCount >= 2) {
-    scores.set('FOE', (scores.get('FOE') || 0) + Math.min(foeHitCount * 30.0, 85.0));
+    scores.set('FOE', (scores.get('FOE') || 0) + Math.min(foeHitCount * 18.0, 56.0));
   }
 
   const racFieldMarkers = [
@@ -724,105 +794,153 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     if (lowerBody.includes(marker) || lowerTitle.includes(marker)) racHitCount++;
   }
   if (racHitCount >= 2 || (racHitCount >= 1 && (lowerPath.includes('race') || lowerPath.includes('species') || lowerTags.includes('race') || lowerTags.includes('species')))) {
-    scores.set('RAC', (scores.get('RAC') || 0) + Math.min(racHitCount * 30.0, 90.0));
+    scores.set('RAC', (scores.get('RAC') || 0) + Math.min(racHitCount * 18.0, 60.0));
   }
 
-// @target: artifacts/canvas-app/src/lib/sigClassifier.ts [495-545] | @lang: ts | @theory: Non-Generative AI Utility Scoring & Information Theory
-// @intent: Strengthen lexical cues for race/species, locations, factions, and character profiles so entities are classified deterministically without misattribution.
-  // 5. Title & Path Specific Lexical Triggers (Weight: 20.0 to 60.0)
+  // 5a. Title & Path Specific Lexical Triggers (Moderated Additive Cues: 18.0 to 60.0)
   if (/^(chapter|act|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
-    scores.set('CHP', (scores.get('CHP') || 0) + 55.0);
+    scores.set('CHP', (scores.get('CHP') || 0) + 34.0);
   }
   if (/species description template|race description template|species template|race template|the loom of life/i.test(lowerTitle) || /species description template|race description template|species template|race template|the loom of life/i.test(lowerBody)) {
-    scores.set('RAC', (scores.get('RAC') || 0) + 85.0);
+    scores.set('RAC', (scores.get('RAC') || 0) + 60.0);
   } else if (/^(the loom of life|race codex|species description|species profile|race profile)/i.test(lowerTitle)) {
-    scores.set('RAC', (scores.get('RAC') || 0) + 75.0);
+    scores.set('RAC', (scores.get('RAC') || 0) + 52.0);
   }
   if (/\b(dungeon|crypt|tomb|catacomb|caverns|ruins)\b/i.test(lowerTitle) || lowerPath.includes('dungeon')) {
-    scores.set('ADS', (scores.get('ADS') || 0) + 30.0);
+    scores.set('ADS', (scores.get('ADS') || 0) + 26.0);
   }
-  if (/\b(syndicate|empire|kingdom|cabal|order of|brotherhood|faction)\b/i.test(lowerTitle) || /a faction template|faction template|the fabric of power/i.test(lowerTitle) || /a faction template|faction template|faction identification/i.test(lowerBody) || /\b(faction:)\b/i.test(lowerTitle) || /\b(faction:)\b/i.test(lowerBody)) {
-    scores.set('FAC', (scores.get('FAC') || 0) + 65.0);
+  if (/a faction template|faction template|the fabric of power/i.test(lowerTitle) || /a faction template|faction template|faction identification/i.test(lowerBody) || /\b(faction:)\b/i.test(lowerTitle) || /\b(faction:)\b/i.test(lowerBody)) {
+    scores.set('FAC', (scores.get('FAC') || 0) + 60.0);
+  } else if (/\b(syndicate|empire|kingdom|cabal|order of|brotherhood|faction)\b/i.test(lowerTitle)) {
+    scores.set('FAC', (scores.get('FAC') || 0) + 36.0);
   }
-  if (/\b(lord|lady|captain|sir|dame|king|queen|prince|empress|keeper|scholar|master|father|brother|sister|elder|doctor|prof|professor)\b/i.test(lowerTitle) || /character profile:/i.test(lowerTitle) || /character profile:/i.test(lowerBody) || lowerPath.includes('characters/')) {
-    scores.set('CHA', (scores.get('CHA') || 0) + 65.0);
+  if (/character profile:/i.test(lowerTitle) || /character profile:/i.test(lowerBody) || lowerPath.includes('characters/')) {
+    scores.set('CHA', (scores.get('CHA') || 0) + 55.0);
+  } else if (/\b(lord|lady|captain|sir|dame|king|queen|prince|empress|keeper|scholar|master|father|brother|sister|elder|doctor|prof|professor)\b/i.test(lowerTitle)) {
+    scores.set('CHA', (scores.get('CHA') || 0) + 34.0);
   }
   if (/\b(sword|blade|staff|bow|dagger|shield|ring of|amulet of|talisman)\b/i.test(lowerTitle)) {
-    scores.set('ARF', (scores.get('ARF') || 0) + 25.0);
-    scores.set('ITM', (scores.get('ITM') || 0) + 20.0);
+    scores.set('ARF', (scores.get('ARF') || 0) + 22.0);
+    scores.set('ITM', (scores.get('ITM') || 0) + 18.0);
   }
   if (/primal dragons|the living echoes of power/i.test(lowerTitle) || /primal dragons/i.test(lowerBody)) {
-    scores.set('BEI', (scores.get('BEI') || 0) + 55.0);
+    scores.set('BEI', (scores.get('BEI') || 0) + 36.0);
   }
   if (lowerPath.includes('location') || lowerPath.includes('cities/') || lowerPath.includes('settlements/')) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 45.0);
+    scores.set('LOC', (scores.get('LOC') || 0) + 32.0);
   }
   if (/^(city-state|city|town|settlement|port|haven):/i.test(lowerTitle) || /city-state:|port city|shifting port|locations template/i.test(lowerBody) || /\* location name:/i.test(lowerBody)) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 60.0);
+    scores.set('LOC', (scores.get('LOC') || 0) + 46.0);
   }
   if (/^(land|region|continent|caldera|isle):/i.test(lowerTitle) || /large continental landmass|realm dossier/i.test(lowerBody)) {
-    scores.set('REG', (scores.get('REG') || 0) + 50.0);
-    scores.set('WLD', (scores.get('WLD') || 0) + 40.0);
+    scores.set('REG', (scores.get('REG') || 0) + 36.0);
+    scores.set('WLD', (scores.get('WLD') || 0) + 28.0);
   }
   if (/\b(fleet|armada|flotilla|navy|conclave|cabal|syndicate)\b/i.test(lowerTitle)) {
-    scores.set('FAC', (scores.get('FAC') || 0) + 60.0);
-    scores.set('VEH', (scores.get('VEH') || 0) + 45.0);
+    scores.set('FAC', (scores.get('FAC') || 0) + 34.0);
+    scores.set('VEH', (scores.get('VEH') || 0) + 28.0);
   }
   if (/\b(haven|city|town|port|citadel|fortress|sanctum|isle|valley|oakhaven)\b/i.test(lowerTitle) || lowerTitle.endsWith('haven') || lowerTitle.endsWith('port') || lowerTitle.endsWith('ford') || lowerTitle.endsWith('shire') || lowerTitle.endsWith('burg')) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 60.0);
+    scores.set('LOC', (scores.get('LOC') || 0) + 36.0);
   }
   if (/\b(runes?|ward-runes?|sigils?|glyphs?|wards?)\b/i.test(lowerTitle)) {
-    scores.set('ARF', (scores.get('ARF') || 0) + 60.0);
-    scores.set('SPL', (scores.get('SPL') || 0) + 45.0);
+    scores.set('ARF', (scores.get('ARF') || 0) + 34.0);
+    scores.set('SPL', (scores.get('SPL') || 0) + 26.0);
   }
   if (/\b(mire|aether-mire|swamp|marsh|tide|abyss|fog|trench)\b/i.test(lowerTitle)) {
-    scores.set('ECO', (scores.get('ECO') || 0) + 55.0);
-    scores.set('MGS', (scores.get('MGS') || 0) + 45.0);
+    scores.set('ECO', (scores.get('ECO') || 0) + 34.0);
+    scores.set('MGS', (scores.get('MGS') || 0) + 26.0);
   }
   if (/\b(wraith|wraiths|specter|specters|phantom|ghost|monster|leviathan)\b/i.test(lowerTitle)) {
-    scores.set('FOE', (scores.get('FOE') || 0) + 60.0);
-    scores.set('BEI', (scores.get('BEI') || 0) + 45.0);
+    scores.set('FOE', (scores.get('FOE') || 0) + 36.0);
+    scores.set('BEI', (scores.get('BEI') || 0) + 26.0);
   }
   if (/\b(module|service|package|api|router|compiler|daemon|microservice)\b/i.test(lowerTitle) || /\bpublic\s+api\b|\btech\s+debt\b|\bexports\s+&\s+public\s+contracts\b/i.test(lowerBody)) {
-    scores.set('MOD', (scores.get('MOD') || 0) + 60.0);
+    scores.set('MOD', (scores.get('MOD') || 0) + 36.0);
   }
   if (/\b(corp|corporation|company|agency|nonprofit|institute|foundation|inc\.|llc)\b/i.test(lowerTitle)) {
-    scores.set('ORG', (scores.get('ORG') || 0) + 55.0);
+    scores.set('ORG', (scores.get('ORG') || 0) + 34.0);
   }
   if (/\b(project|migration|initiative|launch\s+plan|milestone)\b/i.test(lowerTitle) || /\bmilestones\b.*\brisks\s*&\s*dependencies\b/is.test(lowerBody)) {
-    scores.set('PRJ', (scores.get('PRJ') || 0) + 55.0);
+    scores.set('PRJ', (scores.get('PRJ') || 0) + 34.0);
   }
   if (/\b(biotech|biotechnology|genetic|symbiont|bio-augment|neural\s+implant)\b/i.test(lowerTitle)) {
-    scores.set('BIO', (scores.get('BIO') || 0) + 60.0);
+    scores.set('BIO', (scores.get('BIO') || 0) + 38.0);
   }
   if (/\b(lost\s+tech|ancient\s+tech|precursor\s+tech|relic\s+tech)\b/i.test(lowerTitle)) {
-    scores.set('LTC', (scores.get('LTC') || 0) + 60.0);
+    scores.set('LTC', (scores.get('LTC') || 0) + 36.0);
   }
 
-  // 5b. Yggdrasil Fractal Lexical Taxonomic Walk (Hypernyms -> SIG Root)
+  // 5b. Yggdrasil Fractal Lexical Taxonomic Walk (Direct/Head Inheritance)
+  const lexicon = getDefaultYggdrasilLexicon();
   const combinedText = `${lowerTitle} ${lowerPath} ${lowerTags.join(' ')} ${lowerBody.slice(0, 10000)}`;
   let lexicalTaxon: ResolvedLexicalTaxon | null = null;
   if (lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
-    lexicalTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(lowerTitle, {
+    lexicalTaxon = lexicon.resolveInheritedSigAndTags(lowerTitle, {
+      ...(pos ? { pos } : {}),
       contextTags: lowerTags,
       contextText: combinedText,
     });
     if (lexicalTaxon && lexicalTaxon.sig && lexicalTaxon.sig !== 'CPT') {
-      const currentTopScore = Math.max(...Array.from(scores.values()));
-      if (currentTopScore < 75.0) {
-        scores.set(lexicalTaxon.sig, (scores.get(lexicalTaxon.sig) || 0) + 65.0);
+      const isSelfLemma = lexicalTaxon.synset.lemma === lowerTitle.replace(/\s+/g, '_');
+      if (input.ignoreSelfLexicalSig && isSelfLemma) {
+        const parentNode = lexicalTaxon.chain[1];
+        if (parentNode && parentNode.sig && parentNode.sig !== 'CPT' && !parentNode.tags.includes('auto-hypernym')) {
+          const currentTopScore = Math.max(...Array.from(scores.values()));
+          if (currentTopScore < 75.0) {
+            scores.set(parentNode.sig, (scores.get(parentNode.sig) || 0) + 30.0);
+          }
+        }
+      } else {
+        const currentTopScore = Math.max(...Array.from(scores.values()));
+        if (currentTopScore < 75.0) {
+          const yggBoost = isSelfLemma ? 46.0 : 30.0;
+          scores.set(lexicalTaxon.sig, (scores.get(lexicalTaxon.sig) || 0) + yggBoost);
+        }
       }
     }
   }
 
-  // 6. Non-Generative Keyword Overlap (TF Scoring)
+  // 5c. Yggdrasil Empirical Vocabulary Affinity + Soft Cross-Category Spill + Antonym Negative Weights
+  const titleTokens = `${lowerTitle} ${lowerTags.join(' ')}`
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2);
+  const affinityScores = lexicon.scoreTextSigAffinities(combinedText, {
+    ...(pos ? { posHint: pos } : {}),
+    includeNeighbors: true,
+    titleTokens,
+  });
+  const affinityBreakdown: ClassificationAffinityEntry[] = [];
+  for (const aff of affinityScores) {
+    if (!SIG_LOOKUP.has(aff.sig)) continue;
+    const directPts = Math.min(44.0, aff.directScore * 8.5);
+    const neighborPts = Math.min(16.0, aff.neighborScore * 6.5);
+    const penaltyPts = Math.min(24.0, aff.antonymPenalty * 7.0);
+    const nextVal = Math.max(0, (scores.get(aff.sig) || 0) + directPts + neighborPts - penaltyPts);
+    scores.set(aff.sig, nextVal);
+    if (affinityBreakdown.length < 6) {
+      affinityBreakdown.push({
+        sig: aff.sig,
+        score: aff.score,
+        directScore: aff.directScore,
+        neighborScore: aff.neighborScore,
+        antonymPenalty: aff.antonymPenalty,
+        topWords: aff.contributors,
+        antonymPenalties: aff.antonymPenalties,
+      });
+    }
+  }
+
+  // 6. Whole-Word Keyword Overlap (TF Scoring)
   const explicitMetaIntent = /\b(overview|guide|checklist)\b/.test(`${lowerTitle} ${lowerType} ${lowerTags.join(' ')}`);
+  const paddedText = ` ${combinedText.replace(/[^a-z0-9]+/g, ' ').trim()} `;
   for (const sigMeta of ALL_SIGS) {
     let kwScore = 0;
     for (const kw of sigMeta.keywords) {
-      if (kw.length < 3) continue;
-      if (combinedText.includes(kw)) {
-        kwScore += kw.length > 5 ? 2.5 : 1.2;
+      const kwNorm = kw.replace(/[^a-z0-9]+/g, ' ').trim();
+      if (kwNorm.length < 3) continue;
+      if (paddedText.includes(` ${kwNorm} `)) {
+        kwScore += kwNorm.length > 5 ? 2.5 : 1.2;
       }
     }
     if (kwScore > 0) {
@@ -831,18 +949,32 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     }
   }
 
+  // 7. POS Safety Guard: non-noun lexical entries (verbs, adverbs, function words) cannot snap to narrative doc SIGs
+  const hasNonNounGuard = Boolean(pos && pos !== 'NOUN' && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]);
+  if (hasNonNounGuard) {
+    for (const docSig of NARRATIVE_DOC_SIGS) {
+      if (scores.has(docSig)) scores.set(docSig, 0);
+    }
+  }
+
   // Rank all candidate SIGs
   const sorted = Array.from(scores.entries()).sort((a, b) => b[1] - a[1]);
   const bestEntry = sorted[0];
   const maxScore = Math.max(bestEntry[1], 1.0);
 
-  // Pick best or default to 'LOR' (Lore Module)
-  const chosenSig = (bestEntry[1] > 0 ? bestEntry[0] : 'LOR').toUpperCase();
+  // Pick best or default to 'CPT' (for non-noun lexical POS) / 'LOR' (for general cards)
+  const chosenSig = (
+    bestEntry[1] > (hasNonNounGuard ? 8.0 : 0)
+      ? bestEntry[0]
+      : hasNonNounGuard
+        ? 'CPT'
+        : 'LOR'
+  ).toUpperCase();
   const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get('LOR')!;
 
   // Confidence calculation using softmax-like separation between 1st and 2nd
   const secondScore = sorted[1] ? sorted[1][1] : 0;
-  const rawConfidence = bestEntry[1] > 50 ? 0.95 : Math.min(0.95, 0.4 + (bestEntry[1] - secondScore) / 40);
+  const rawConfidence = bestEntry[1] > 40 ? 0.95 : Math.min(0.95, 0.4 + (bestEntry[1] - secondScore) / 40);
   const confidence = Math.max(0.5, Math.min(0.99, rawConfidence));
 
   const topCandidates = sorted
@@ -887,6 +1019,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     color: meta.color,
     topCandidates,
     suggestedFields,
+    ...(affinityBreakdown.length > 0 ? { affinityBreakdown } : {}),
   };
 }
 
@@ -906,18 +1039,23 @@ export function inferSemanticRelationVerb(
 
   const sCat = SIG_LOOKUP.get(s)?.category;
   const tCat = SIG_LOOKUP.get(t)?.category;
+  const isCharCat = (c?: string): boolean => c === 'Characters' || c === 'Characters & People' || c === 'Personal & Research';
+  const isSocCat = (c?: string): boolean => c === 'Society & Civilization' || c === 'Civilization & Society';
+  const isItemCat = (c?: string): boolean => c === 'Magic & Items' || c === 'Items & Objects';
+  const isLocCat = (c?: string): boolean => c === 'Locations' || c === 'Cosmic Bodies';
+  const isNarCat = (c?: string): boolean => c === 'Narrative' || c === 'Narrative & Writing';
 
   // Target-aware contextual matching
-  if (tCat === 'Magic & Items' || ['ITM', 'ARF', 'IMA'].includes(t)) {
+  if (isItemCat(tCat) || ['ITM', 'ARF', 'IMA'].includes(t)) {
     if (ctx.includes('wield') || ctx.includes('bears') || ctx.includes('carries')) return 'wields';
     return 'possesses';
   }
 
-  if (tCat === 'Society & Civilization' || ['FAC', 'GLD', 'CRM', 'GOV', 'REL'].includes(t)) {
+  if (isSocCat(tCat) || ['FAC', 'GLD', 'CRM', 'GOV', 'REL', 'ORG'].includes(t)) {
     if (ctx.includes('serves') || ctx.includes('pledged') || ctx.includes('member') || ctx.includes('loyal')) return 'pledged_to';
     if (ctx.includes('rules') || ctx.includes('leads') || ctx.includes('governs')) return 'leads';
     if (ctx.includes('opposes') || ctx.includes('rebels') || ctx.includes('enemy')) return 'rival_of';
-    return 'pledged_to';
+    return isCharCat(sCat) ? 'member_of' : 'pledged_to';
   }
 
   // General explicit text context overrides
@@ -934,51 +1072,46 @@ export function inferSemanticRelationVerb(
   if (ctx.includes('rules') || ctx.includes('governs') || ctx.includes('leads')) return 'leads';
   if (ctx.includes('born') || ctx.includes('native')) return 'native_of';
 
-  // Domain Category Interactions
-  // Character -> Faction
-  if (sCat === 'Characters' && tCat === 'Society & Civilization') return 'pledged_to';
-  if (sCat === 'Society & Civilization' && tCat === 'Characters') return 'patron_of';
+  // Domain Category Interactions (supports both legacy & canonical 101-SIG categories)
+  if (sCat && isCharCat(sCat) && isSocCat(tCat)) return 'pledged_to';
+  if (isSocCat(sCat) && isCharCat(tCat)) return 'patron_of';
 
-  // Character -> Location
-  if (sCat === 'Characters' && (tCat === 'Locations' || tCat === 'Cosmic Bodies')) return 'resides_in';
-  if ((tCat === 'Locations' || tCat === 'Cosmic Bodies') && sCat === 'Characters') return 'harbors';
+  if (isCharCat(sCat) && isLocCat(tCat)) return 'resides_in';
+  if (isLocCat(sCat) && isCharCat(tCat)) return 'harbors';
 
-  // Character -> Item / Magic
-  if (sCat === 'Characters' && tCat === 'Magic & Items') return 'wields';
+  if (isCharCat(sCat) && isItemCat(tCat)) return 'wields';
+  if (isCharCat(sCat) && t === 'CUI') return 'prepares';
+  if (isCharCat(sCat) && t === 'VEH') return 'operates';
+  if (s === 'CUI' && t === 'CUI') return 'paired_with';
+  if (isCharCat(sCat) && isCharCat(tCat)) return 'associated_with';
 
-  // Character -> Character
-  if (sCat === 'Characters' && tCat === 'Characters') return 'associated_with';
-
-  // Chapter -> Anything
-  if (s === 'CHP' || sCat === 'Narrative') {
-    if (tCat === 'Characters') return 'features';
+  if (s === 'CHP' || isNarCat(sCat)) {
+    if (isCharCat(tCat)) return 'features';
     if (tCat === 'Locations') return 'set_in';
     return 'chronicles';
   }
 
-  // Faction -> Faction
-  if (sCat === 'Society & Civilization' && tCat === 'Society & Civilization') return 'treaty_with';
+  if (isSocCat(sCat) && isSocCat(tCat)) return 'treaty_with';
+  if (isSocCat(sCat) && tCat === 'Locations') return 'controls';
 
-  // Faction -> Location
-  if (sCat === 'Society & Civilization' && tCat === 'Locations') return 'controls';
-
-  // Quest -> Anything
   if (s === 'QST' || s === 'ENC') {
-    if (t === 'FOE' || tCat === 'Characters') return 'targets';
+    if (t === 'FOE' || isCharCat(tCat)) return 'targets';
     if (tCat === 'Locations') return 'located_at';
-    if (tCat === 'Magic & Items') return 'rewards';
+    if (isItemCat(tCat)) return 'rewards';
     return 'involves';
   }
 
-  // Monster / Foe -> Location
   if (s === 'FOE' && tCat === 'Locations') return 'inhabits';
 
-  // Technology & General Purpose domain interactions
+  // Technology, Research & General Purpose domain interactions
   if (s === 'MOD' && t === 'MOD') return 'depends_on';
   if (s === 'PRJ' && t === 'MOD') return 'modifies';
+  if (s === 'PRJ' && (t === 'ORG' || t === 'FAC')) return 'owned_by';
+  if (s === 'ORG' && t === 'PRJ') return 'executes';
+  if (s === 'CPT' && t === 'CPT') return 'relates_to';
   if ((s === 'PER' || s === 'CHA') && (t === 'ORG' || t === 'FAC')) return 'member_of';
   if (s === 'REF') return 'attests';
-  if ((s === 'CHA' || s === 'PER') && ['TEC', 'BIO', 'LTC'].includes(t)) return 'operates';
+  if ((s === 'CHA' || s === 'PER') && ['TEC', 'BIO', 'LTC', 'MOD'].includes(t)) return 'operates';
 
   // Default systemic relation
   return 'references';

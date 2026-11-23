@@ -32,6 +32,7 @@ export interface CompiledConceptBlock {
   readonly conceptId: string;
   readonly lemma: string;
   readonly pos: 'NOUN' | 'VERB' | 'ADJ' | 'ADV';
+  readonly sig?: string;
   readonly hypernym: string;
   readonly gloss: string;
   readonly meronyms: readonly string[];
@@ -202,6 +203,7 @@ export function compileLoreScriptConcepts(source: string): CompiledConceptBlock[
     const posRaw = unquoteScalar(kv.get('pos') ?? 'NOUN').toUpperCase();
     const pos: CompiledConceptBlock['pos'] =
       posRaw === 'VERB' || posRaw === 'ADJ' || posRaw === 'ADV' ? posRaw : 'NOUN';
+    const rawSig = kv.has('sig') ? unquoteScalar(kv.get('sig')!).toUpperCase() : '';
     const senseNum = Number.parseInt(unquoteScalar(kv.get('sense') ?? '1'), 10);
     const conceptId = formatConceptId(lemma, Number.isFinite(senseNum) && senseNum > 0 ? senseNum : 1);
     const hypernym = unquoteScalar(kv.get('hypernym') ?? kv.get('parent') ?? 'entity').toLowerCase();
@@ -214,6 +216,7 @@ export function compileLoreScriptConcepts(source: string): CompiledConceptBlock[
       conceptId,
       lemma,
       pos,
+      ...(rawSig ? { sig: rawSig } : {}),
       hypernym,
       gloss,
       meronyms,

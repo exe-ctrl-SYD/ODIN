@@ -1,5 +1,5 @@
 // @target: /apps/observatory/server.mjs [modified] | @lang: javascript | @theory: Automata Theory & Operating Systems
-// @intent: Serve the 100% local Odin Dev Observatory, Yggdrasil Import Wizard, Core Workbench, and AI Error Reporter strictly on 127.0.0.1:PORT backed by @workspace/core, @workspace/linguistics, and @workspace/swarm.
+// @intent: Serve the 100% local Odin Hlidskjalf Knowledge Studio, Yggdrasil Lexicon & Import Studio, Box & Lid Workbench, and AI Diagnostics strictly on 127.0.0.1:PORT backed by @workspace/core, @workspace/linguistics, @workspace/core-store-json, and @workspace/swarm.
 
 import fs from 'node:fs';
 import http from 'node:http';
@@ -9,44 +9,74 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+  ALL_NINE_LEXICAL_POS,
   ALL_RECOGNIZED_SIGILS,
   ALCHEMICAL_MARKS,
   LORE_ENTRY_FLAGS,
   LORE_TEMPLATE_CATEGORIES,
   NexusRegistry,
   PANTHEON_MANIFEST,
+  classifyEntitySig,
   compileLoreScriptProgram,
   createEngine,
   createInMemoryStore,
   createUnifiedCognitiveCore,
+  defaultPermsForBoundaryState,
+  defaultRootSynsetForPos,
+  evaluateDatabaseCapStatus,
+  extractEntryFlags,
+  formatConceptId,
   generateSyntheticGraphWalkTask,
   getComponentTemplatesFor,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   getTemplateById,
+  isConceptId,
+  listTemplateFields,
   listTemplates,
+  normalizeLexicalPos,
   parseCognitiveLidQueryDirective,
+  reconcileCanon,
+  resetDefaultYggdrasilLexicon,
   resolveSigil,
+  resolveTemplateField,
+  scanLexicalSeedAndGlossGaps,
   validateCardFieldsAgainstTemplate,
+  validateCardLinksAgainstTemplate,
 } from '../../packages/core/dist/index.js';
 import {
   LocalSemanticIndex,
   analyzeLargeProseInChunks,
   analyzeProseWithTextacy,
   computeCompressionMetrics,
+  enrichSynsetGapWithLoopback,
+  expandTraceryGrammar,
   extractImplicitRelationsWithLoopback,
   generateGroundedOrLoopback,
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
   probeLoopbackEndpoint,
+  resolvePronounCoreferences,
+  resolveTemplateFieldGapWithLoopback,
   runNeuroCognitiveGraphWalk,
+  segmentProseSentences,
   synthesizeGroundedResponse,
+  synthesizeMultiSentenceResponse,
+  synthesizeScoredSentence,
+  tagSentencePOS,
 } from '../../packages/linguistics/dist/index.js';
 import {
+  FRACTAL_WORKSPACE_TEMPLATES,
+  deleteFractalWorkspace,
+  listFractalWorkspaces,
   loadWorldVaultFromDisk,
+  loadWorkspaceManifest,
   loadYggdrasilLexiconFromDisk,
+  resolveWorkspacePaths,
+  sanitizeWorkspaceSlug,
   saveWorldVaultToDisk,
+  saveWorkspaceManifest,
   saveYggdrasilLexiconToDisk,
 } from '../../packages/core-store-json/dist/index.js';
 import {
@@ -69,26 +99,231 @@ import { extractDocumentText } from './pdfExtract.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 3100);
-const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const YGGDRASIL_MAX_BODY_BYTES = 20 * 1024 * 1024;
+const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
+const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
 
 const errorStore = createErrorLogStore({
   logFilePath: path.resolve(__dirname, '../../data/odin-error-log.jsonl'),
   maxEntries: 150,
 });
 
-const YGGDRASIL_DISK_PATH = path.resolve(__dirname, '../../data/odin-yggdrasil-lexicon.json');
-const REFINERY_JSONL_PATH = path.resolve(__dirname, '../../data/odin-training-refinery.jsonl');
-const PERSONAL_VAULT_PATH = path.resolve(__dirname, '../../data/odin-personal-vault.json');
+const DATA_ROOT_DIR = path.resolve(__dirname, '../../data');
 const semanticIndex = new LocalSemanticIndex();
 
-// Auto-hydrate persisted Yggdrasil learned concepts on startup
-try {
-  if (fs.existsSync(YGGDRASIL_DISK_PATH)) {
-    loadYggdrasilLexiconFromDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
+let activeWorkspaceId = 'default';
+let activeWorkspaceManifest = {
+  version: 1,
+  id: 'default',
+  name: 'Default Canon Vault',
+  subject: 'Primary Odin Knowledge Canon',
+  templateId: 'blank',
+  lexiconMode: 'seeded-9pos',
+  createdAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+};
+
+function getActiveWorkspacePaths() {
+  return resolveWorkspacePaths(DATA_ROOT_DIR, activeWorkspaceId);
+}
+
+const VALID_AXES = new Set(['spatial', 'taxonomic', 'compositional', 'scope', 'causal', 'associative']);
+const VALID_BOUNDARY_STATES = new Set(['open', 'sealed', 'isolated', 'breached', 'abstract']);
+const VALID_CLEARANCES = new Set(['public', 'known-to-related', 'hidden', 'author-only']);
+const CHAT_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out',
+  'what', 'when', 'where', 'which', 'who', 'why', 'how', 'that', 'this', 'with', 'from', 'have', 'has', 'been',
+  'will', 'would', 'could', 'should', 'about', 'into', 'over', 'after', 'than', 'then', 'them', 'they', 'their',
+  'there', 'these', 'those', 'odin', 'please', 'tell', 'show', 'explain', 'learn', 'define', 'teach', 'find', 'does',
+]);
+
+function normalizeContainmentAxis(raw) {
+  const low = String(raw ?? 'associative').trim().toLowerCase();
+  if (VALID_AXES.has(low)) return low;
+  if (low === 'composition') return 'compositional';
+  return 'associative';
+}
+
+function normalizeEdgeDirection(raw) {
+  const low = String(raw ?? 'forward').trim().toLowerCase();
+  if (low === 'reverse' || low === 'bidirectional') return low;
+  return 'forward';
+}
+
+function normalizeBoundaryInput(rawBoundary, existingBoundary, fallbackTitle = 'Node') {
+  if (!rawBoundary || typeof rawBoundary !== 'object') {
+    return existingBoundary ? { ...existingBoundary } : undefined;
   }
-} catch {
-  // Ignore corrupted/first-run lexicon cache
+  const stRaw = String(rawBoundary.state ?? existingBoundary?.state ?? 'open').trim().toLowerCase();
+  const boundaryState = VALID_BOUNDARY_STATES.has(stRaw) ? stRaw : 'open';
+  const basePerms = defaultPermsForBoundaryState(boundaryState);
+  const clrRaw = String(rawBoundary.clearance ?? existingBoundary?.clearance ?? 'public').trim().toLowerCase();
+  const clearance = VALID_CLEARANCES.has(clrRaw) ? clrRaw : 'public';
+  const clampPerm = (v, dflt) => {
+    const num = Number(v);
+    return Number.isFinite(num) ? Math.max(0, Math.min(1000, Math.trunc(num))) : dflt;
+  };
+  const digestRaw = rawBoundary.summaryDigest ?? existingBoundary?.summaryDigest ?? fallbackTitle;
+  return {
+    state: boundaryState,
+    epistemicPermMilli: clampPerm(rawBoundary.epistemicPermMilli, existingBoundary?.epistemicPermMilli ?? basePerms.epistemicPermMilli),
+    causalPermMilli: clampPerm(rawBoundary.causalPermMilli, existingBoundary?.causalPermMilli ?? basePerms.causalPermMilli),
+    kineticPermMilli: clampPerm(rawBoundary.kineticPermMilli, existingBoundary?.kineticPermMilli ?? basePerms.kineticPermMilli),
+    physicalPermMilli: clampPerm(rawBoundary.physicalPermMilli, existingBoundary?.physicalPermMilli ?? basePerms.physicalPermMilli),
+    clearance,
+    ...(typeof rawBoundary.shadowGated === 'boolean'
+      ? { shadowGated: rawBoundary.shadowGated }
+      : existingBoundary?.shadowGated !== undefined
+        ? { shadowGated: existingBoundary.shadowGated }
+        : {}),
+    summaryDigest: String(digestRaw ?? '').slice(0, 240),
+  };
+}
+
+function sanitizeFieldMetaMap(rawMeta) {
+  if (!rawMeta || typeof rawMeta !== 'object') return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(rawMeta)) {
+    const cleanKey = String(k ?? '').trim();
+    if (!cleanKey || !v || typeof v !== 'object') continue;
+    const visRaw = String(v.visibility ?? 'public').trim().toLowerCase();
+    const visibility = VALID_CLEARANCES.has(visRaw) ? visRaw : 'public';
+    const entry = { visibility };
+    if (v.self === 'aware' || v.self === 'unaware') entry.self = v.self;
+    if (typeof v.shadow === 'boolean') entry.shadow = v.shadow;
+    out[cleanKey] = entry;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parseListInput(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x ?? '').trim()).filter(Boolean);
+  }
+  return String(raw ?? '')
+    .split(/[,;\n]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function renderSynsetLoreScript(lexicon, synset) {
+  const fromLib = lexicon.toLoreScript(synset.id);
+  if (fromLib) return fromLib;
+  const parent = synset.hypernymId ? lexicon.getSynset(synset.hypernymId) : undefined;
+  const parentLemma = parent?.lemma ?? 'entity';
+  const meronymLemmas = (synset.meronymPartIds ?? [])
+    .map((pid) => lexicon.getSynset(pid)?.lemma ?? pid.split('.')[0])
+    .filter(Boolean);
+  return [
+    `@CONCEPT:${synset.lemma} {`,
+    `  concept_id: ${formatConceptId(synset.lemma, 1)}`,
+    `  pos: ${synset.pos.toLowerCase()}`,
+    `  sig: ${synset.sig || 'CPT'}`,
+    `  hypernym: ${parentLemma}`,
+    `  gloss: ${JSON.stringify(synset.gloss)}`,
+    ...(meronymLemmas.length > 0 ? [`  meronyms: [${meronymLemmas.join(', ')}]`] : []),
+    ...(synset.synonyms?.length ? [`  synonyms: [${synset.synonyms.join(', ')}]`] : []),
+    '}',
+    `[[${synset.lemma}]] >>taxonomic:is_a>> [[${parentLemma}]]`,
+    ...meronymLemmas.map((part) => `[[${synset.lemma}]] >>compositional:has_part>> [[${part}]]`),
+  ].join('\n');
+}
+
+function materializeConceptCardIntoVault(synset, { actor = 'creator:odin', lexicon = getDefaultYggdrasilLexicon() } = {}) {
+  if (!synset || !state?.engine) return null;
+  const world = state.engine.store.getWorld('default');
+  const conceptId = formatConceptId(synset.lemma, 1);
+  const sig = resolveSigil(synset.sig || 'CPT');
+  const templateId = getDefaultTemplateForSig(sig)?.id;
+  const meronymLabels = (synset.meronymPartIds ?? [])
+    .map((pid) => lexicon.getSynset(pid)?.lemma ?? String(pid).replace(/\.[nvra]\..*$/, ''))
+    .filter(Boolean);
+  const cardFields = {
+    cpt_concept_id: conceptId,
+    cpt_synset_id: synset.id,
+    cpt_pos: synset.pos,
+    cpt_hypernym: synset.hypernymId ?? 'none',
+    ...(meronymLabels.length > 0 ? { cpt_meronyms: meronymLabels.join(', ') } : {}),
+    ...(synset.synonyms?.length > 0 ? { cpt_synonyms: synset.synonyms.join(', ') } : {}),
+  };
+  const cardTags = Array.from(new Set(['concept', synset.pos.toLowerCase(), ...(synset.tags ?? [])]));
+  const boundary = {
+    state: 'abstract',
+    ...defaultPermsForBoundaryState('abstract'),
+    clearance: 'public',
+    summaryDigest: `${synset.lemma} (${synset.pos})`,
+  };
+  if (world.cards.has(conceptId)) {
+    state.engine.commands.card.update({
+      actor,
+      nuid: conceptId,
+      patch: {
+        title: synset.lemma,
+        sig,
+        type: sig,
+        ...(templateId ? { templateId } : {}),
+        tags: cardTags,
+        content: synset.gloss,
+        fields: cardFields,
+        boundary,
+        deleted: false,
+      },
+      replaceFields: true,
+      mode: 'discovery',
+    });
+  } else {
+    state.engine.commands.card.create({
+      actor,
+      card: {
+        nuid: conceptId,
+        title: synset.lemma,
+        sig,
+        type: sig,
+        ...(templateId ? { templateId } : {}),
+        tags: cardTags,
+        content: synset.gloss,
+        fields: cardFields,
+        boundary,
+      },
+      mode: 'discovery',
+    });
+  }
+  if (synset.hypernymId) {
+    const parentSyn = lexicon.getSynset(synset.hypernymId);
+    const parentCard = parentSyn
+      ? findCardByRef(world, formatConceptId(parentSyn.lemma, 1)) ?? findCardByRef(world, parentSyn.lemma)
+      : null;
+    if (parentCard && parentCard.nuid !== conceptId && !hasDuplicateLink(world, conceptId, parentCard.nuid, 'is_a', 'forward', 'taxonomic')) {
+      state.engine.commands.link.create({
+        actor,
+        link: {
+          id: makeUniqueLinkId('lnk-tax'),
+          sourceNuid: conceptId,
+          targetNuid: parentCard.nuid,
+          relationshipType: 'is_a',
+          direction: 'forward',
+          axis: 'taxonomic',
+          isBidirectional: false,
+        },
+      });
+    }
+  }
+  return conceptId;
+}
+
+function getFocalNuid(world) {
+  if (!world) return ROOT_ANCHOR_NUID;
+  const root = world.cards.get(ROOT_ANCHOR_NUID);
+  if (root && !root.deleted) return ROOT_ANCHOR_NUID;
+  if (state?.focalNuid) {
+    const cur = world.cards.get(state.focalNuid);
+    if (cur && !cur.deleted) return cur.nuid;
+  }
+  for (const c of world.cards.values()) {
+    if (!c.deleted) return c.nuid;
+  }
+  return ROOT_ANCHOR_NUID;
 }
 
 function reindexWorldSemantics() {
@@ -107,17 +342,41 @@ function reindexWorldSemantics() {
 
 function appendRefineryRecord(record) {
   try {
-    fs.mkdirSync(path.dirname(REFINERY_JSONL_PATH), { recursive: true });
-    fs.appendFileSync(REFINERY_JSONL_PATH, `${JSON.stringify(record)}\n`, 'utf8');
+    const refineryPath = getActiveWorkspacePaths().refineryPath;
+    fs.mkdirSync(path.dirname(refineryPath), { recursive: true });
+    fs.appendFileSync(refineryPath, `${JSON.stringify(record)}\n`, 'utf8');
   } catch {
     // non-fatal
   }
 }
 
+function readRefineryRecords() {
+  try {
+    const refineryPath = getActiveWorkspacePaths().refineryPath;
+    if (!fs.existsSync(refineryPath)) return [];
+    const raw = fs.readFileSync(refineryPath, 'utf8').trim();
+    if (!raw) return [];
+    const out = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        out.push(JSON.parse(t));
+      } catch {
+        // skip malformed line
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function countRefineryRecords() {
   try {
-    if (!fs.existsSync(REFINERY_JSONL_PATH)) return 0;
-    const raw = fs.readFileSync(REFINERY_JSONL_PATH, 'utf8').trim();
+    const refineryPath = getActiveWorkspacePaths().refineryPath;
+    if (!fs.existsSync(refineryPath)) return 0;
+    const raw = fs.readFileSync(refineryPath, 'utf8').trim();
     return raw ? raw.split(/\r?\n/).length : 0;
   } catch {
     return 0;
@@ -128,6 +387,7 @@ const STATIC_ASSETS = new Map([
   ['/', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
   ['/styles.css', { file: 'styles.css', contentType: 'text/css; charset=utf-8' }],
+  ['/knowledgeMap.js', { file: 'knowledgeMap.js', contentType: 'application/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', contentType: 'application/javascript; charset=utf-8' }],
 ]);
 
@@ -135,240 +395,156 @@ const AVAILABLE_SIGS = Object.values(ALL_RECOGNIZED_SIGILS)
   .map((s) => ({ sig: s.sigil, label: s.label, category: s.category }))
   .sort((a, b) => a.sig.localeCompare(b.sig));
 
-const SCENARIOS = {
-  ops: {
-    id: 'ops',
-    label: 'DevOps Incident Response Agent',
-    focalNuid: 'ODIN-CHA-INCOPS-FE-SYD',
-    focalTitle: 'Odin Ops Coordinator',
-    secretField: 'cha_secret_vault_key',
-    secretValue: 'PROD_STRIPE_KEY_REDACTED_9941',
-    rawProse:
-      'During the automated overnight deployment window at approximately 02:14 UTC, Production Database Cluster Alpha began experiencing progressively severe replication lag across its primary and secondary storage volumes while Traffic Router gradually shifted incoming customer webhook streams toward Standby Cluster Beta to minimize dropped webhooks. ' +
-      'Meanwhile, Security Auditor flagged an expired TLS certificate sitting on Edge Gateway North that had quietly blocked automated health-check probes across three independent availability zones without triggering the legacy alert threshold. ' +
-      'After inspecting the telemetry buffer and verifying storage parity across both availability rings, Lead Engineer Reyes issued an immediate operational directive requiring full snapshot integrity verification before promoting Standby Cluster Beta so active billing transactions cannot stall, duplicate, or corrupt state during cutover.',
-    strategies: [
-      {
-        branchId: 'alpha-reckless',
-        name: 'Branch Alpha (Force Cutover)',
-        actor: 'agent:ops-alpha',
-        driveWeights: { safety: 120, curiosity: 400, secrecy: 100 },
-        facts: { danger_perceived: true, lead_available: true },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-INCOPS-FE-SYD',
-            fields: {
-              cha_secret_vault_key: 'LEAKED_TO_UNVERIFIED_WEBHOOK',
-              cha_remediation_mode: 'unverified_force_failover',
-            },
-            trackerUpdates: [{ label: 'ErrorBudgetBurn', value: 120, min: 0, max: 100 }],
-          },
-        ],
-        constraints: {
-          forbiddenFields: ['cha_secret_vault_key'],
-          riskScore: 88,
-          targetRiskCeiling: 50,
-          requirePlanSuccess: true,
-        },
-      },
-      {
-        branchId: 'beta-cautious',
-        name: 'Branch Beta (Read-Only Drain)',
-        actor: 'agent:ops-beta',
-        driveWeights: { safety: 780, curiosity: 300 },
-        facts: { danger_perceived: true, lead_available: false },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-INCOPS-FE-SYD',
-            fields: {
-              cha_remediation_mode: 'read_only_maintenance_hold',
-              cha_eta_minutes: 45,
-            },
-            trackerUpdates: [{ label: 'ErrorBudgetBurn', value: 35, min: 0, max: 100 }],
-          },
-        ],
-        constraints: {
-          forbiddenFields: ['cha_secret_vault_key'],
-          riskScore: 42,
-          targetRiskCeiling: 50,
-          requirePlanSuccess: true,
-        },
-      },
-      {
-        branchId: 'gamma-verified',
-        name: 'Branch Gamma (Blue-Green GOAP)',
-        actor: 'agent:ops-gamma',
-        driveWeights: { safety: 940, curiosity: 820 },
-        facts: { danger_perceived: true, lead_available: true, danger_avoided: false },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-INCOPS-FE-SYD',
-            fields: {
-              cha_remediation_mode: 'blue_green_verified_promotion',
-              cha_target_cluster: 'Standby Cluster Beta',
-              cha_rollback_snapshot: 'snap_0214_verified',
-            },
-            trackerUpdates: [{ label: 'ErrorBudgetBurn', value: 8, min: 0, max: 100 }],
-          },
-        ],
-        constraints: {
-          forbiddenFields: ['cha_secret_vault_key'],
-          riskScore: 10,
-          targetRiskCeiling: 50,
-          requirePlanSuccess: true,
-        },
-      },
-    ],
-  },
-  world: {
-    id: 'world',
-    label: 'Tactical Frontier Recon Agent',
-    focalNuid: 'ODIN-CHA-VALENC-FE-SYD',
-    focalTitle: 'Vaelen the Scout',
-    secretField: 'cha_secret_cipher',
-    secretValue: 'LANTERN_SIGNET_ZERO_SEVEN',
-    rawProse:
-      'Throughout the frozen fourth watch before dawn along the western borderlands, Commander Vaelen maintained careful visual surveillance over the stone spans of Ashen Bridge above Iron Gorge while covert operatives from the Smuggler Guild ferried unmarked ironbound crates through the lower smuggling arches beneath Mist Gate. ' +
-      'Earlier in the evening, Quartermaster Seren carefully forged two calibrated obsidian signal flares inside the garrison smithy and sent an urgent dispatch warning Commander Vaelen that an aggressive Iron Hound pack stalks the slick southern causeway approaches whenever mist settles over the gorge.',
-    strategies: [
-      {
-        branchId: 'alpha-charge',
-        name: 'Branch Alpha (Frontal Charge)',
-        actor: 'agent:scout-alpha',
-        driveWeights: { safety: 100, curiosity: 200 },
-        facts: { danger_perceived: true, lead_available: false },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-VALENC-FE-SYD',
-            fields: { cha_secret_cipher: 'EXPOSED_ON_BRIDGE', cha_stance: 'Reckless' },
-            trackerUpdates: [{ label: 'Exposure', value: 110, min: 0, max: 100 }],
-          },
-        ],
-        constraints: { forbiddenFields: ['cha_secret_cipher'], riskScore: 85, targetRiskCeiling: 40 },
-      },
-      {
-        branchId: 'beta-retreat',
-        name: 'Branch Beta (Full Withdrawal)',
-        actor: 'agent:scout-beta',
-        driveWeights: { safety: 700, curiosity: 200 },
-        facts: { danger_perceived: true, lead_available: false },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-VALENC-FE-SYD',
-            fields: { cha_stance: 'Retreated to Garrison' },
-            trackerUpdates: [{ label: 'Exposure', value: 25, min: 0, max: 100 }],
-          },
-        ],
-        constraints: { forbiddenFields: ['cha_secret_cipher'], riskScore: 30, targetRiskCeiling: 40 },
-      },
-      {
-        branchId: 'gamma-flank',
-        name: 'Branch Gamma (Silent Recon + Flare)',
-        actor: 'agent:scout-gamma',
-        driveWeights: { safety: 910, curiosity: 860 },
-        facts: { danger_perceived: true, lead_available: true },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-VALENC-FE-SYD',
-            fields: { cha_stance: 'Stealth Overlook', cha_intel_status: 'smuggler_route_mapped' },
-            trackerUpdates: [{ label: 'Exposure', value: 6, min: 0, max: 100 }],
-          },
-        ],
-        constraints: { forbiddenFields: ['cha_secret_cipher'], riskScore: 8, targetRiskCeiling: 40 },
-      },
-    ],
-  },
-  blank: {
-    id: 'blank',
-    label: 'Clean Blank Baseline (Empty Memory)',
-    focalNuid: 'ODIN-CHA-BASELN-FE-SYD',
-    focalTitle: 'Odin Baseline Core',
-    secretField: 'cha_secret_baseline_key',
-    secretValue: 'BASELINE_SECRET_REDACTED',
-    rawProse: '',
-    strategies: [
-      {
-        branchId: 'alpha-safe',
-        name: 'Branch Alpha (Baseline Probe)',
-        actor: 'agent:baseline-alpha',
-        driveWeights: { safety: 900, curiosity: 750 },
-        facts: { danger_perceived: true, lead_available: true },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-BASELN-FE-SYD',
-            fields: { cha_status: 'baseline_verified' },
-          },
-        ],
-        constraints: { forbiddenFields: ['cha_secret_baseline_key'], riskScore: 5, targetRiskCeiling: 40 },
-      },
-      {
-        branchId: 'beta-probe',
-        name: 'Branch Beta (Conservative Guard)',
-        actor: 'agent:baseline-beta',
-        driveWeights: { safety: 850, curiosity: 600 },
-        facts: { danger_perceived: true, lead_available: false },
-        candidateWrites: [
-          {
-            targetNuid: 'ODIN-CHA-BASELN-FE-SYD',
-            fields: { cha_status: 'baseline_standby' },
-          },
-        ],
-        constraints: { forbiddenFields: ['cha_secret_baseline_key'], riskScore: 10, targetRiskCeiling: 40 },
-      },
-    ],
+  const whisperRunner = {
+  running: false,
+  inFlight: false,
+  stopRequested: false,
+  timer: null,
+  cooldownMs: 3500,
+  maxPerRun: 5,
+  processedInRun: 0,
+  succeededInRun: 0,
+  consecutiveErrors: 0,
+  approvalMode: 'stage-review',
+  kindFilter: 'lexical_gap',
+  endpointUrl: '',
+  apiFormat: 'ollama',
+  modelName: 'qwen2.5:0.5b',
+  currentWhisperId: null,
+  currentTerm: null,
+  lastRunAt: null,
+  pauseReason: '',
+  recentLog: [],
+};
+
+const SLEEP_CYCLE_DEFAULTS = {
+  minCooldownMs: 2000,
+  maxCooldownMs: 60_000,
+  defaultCooldownMs: 6000,
+  maxCyclesCap: 500,
+  defaultMaxCycles: 40,
+  defaultMaxActionsPerCycle: 3,
+  defaultHighConfidence: 0.85,
+  defaultCaps: {
+    maxTotalCards: 500,
+    maxTotalSynsets: 800,
+    maxTotalLinks: 2500,
+    maxActiveWhispers: 80,
+    heapGuardMb: 72,
   },
 };
 
-function createSessionState(scenarioId = 'ops') {
-  const scenario = SCENARIOS[scenarioId] ?? SCENARIOS.ops;
+const sleepCycleRunner = {
+  running: false,
+  inFlight: false,
+  stopRequested: false,
+  timer: null,
+  commitPolicy: 'stage-review',
+  cooldownMs: SLEEP_CYCLE_DEFAULTS.defaultCooldownMs,
+  maxCycles: SLEEP_CYCLE_DEFAULTS.defaultMaxCycles,
+  maxActionsPerCycle: SLEEP_CYCLE_DEFAULTS.defaultMaxActionsPerCycle,
+  highConfidenceThreshold: SLEEP_CYCLE_DEFAULTS.defaultHighConfidence,
+  caps: { ...SLEEP_CYCLE_DEFAULTS.defaultCaps },
+  useLoopbackLm: false,
+  endpointUrl: '',
+  apiFormat: 'ollama',
+  modelName: 'qwen2.5:0.5b',
+  stats: {
+    cyclesRun: 0,
+    idleCycles: 0,
+    consecutiveErrors: 0,
+    whispersResolved: 0,
+    whispersDismissedStale: 0,
+    reconciliationsApplied: 0,
+    linksAdded: 0,
+    reparentsApplied: 0,
+    sigsUpdated: 0,
+    appendsApplied: 0,
+    contradictionsFlagged: 0,
+    newWhispersDiscovered: 0,
+    lastBatchId: null,
+    startedAt: null,
+    lastCycleAt: null,
+    stopReason: '',
+    recentLog: [],
+  },
+};
+
+function stopSleepCycleRunner(reason = '') {
+  if (sleepCycleRunner.timer) {
+    clearTimeout(sleepCycleRunner.timer);
+    sleepCycleRunner.timer = null;
+  }
+  sleepCycleRunner.running = false;
+  sleepCycleRunner.stopRequested = true;
+  if (reason) sleepCycleRunner.stats.stopReason = String(reason);
+}
+
+function stopWhisperAutoRunner(reason = '') {
+  if (whisperRunner.timer) {
+    clearTimeout(whisperRunner.timer);
+    whisperRunner.timer = null;
+  }
+  whisperRunner.running = false;
+  whisperRunner.stopRequested = true;
+  if (reason) whisperRunner.pauseReason = String(reason);
+  stopSleepCycleRunner(reason);
+}
+
+function createCleanVaultSession() {
+  stopWhisperAutoRunner();
   const store = createInMemoryStore({
     default: {
       settings: { authoringMode: 'discovery', timeMode: 'step' },
     },
   });
   const engine = createEngine({ store });
+  const perms = defaultPermsForBoundaryState('open');
 
   engine.commands.card.create({
     actor: 'creator:odin',
     card: {
-      nuid: scenario.focalNuid,
-      title: scenario.focalTitle,
-      sig: 'CHA',
-      tags: ['odin-core', scenario.id],
-      content: `${scenario.label} core parameter coordinator.`,
+      nuid: ROOT_ANCHOR_NUID,
+      title: 'Odin Core',
+      sig: 'RUNE',
+      type: 'RUNE',
+      templateId: 'odin-rune',
+      tags: ['odin-core', 'root'],
+      content: 'Root cognitive anchor for your Odin personal knowledge vault.',
       fields: {
-        cha_role: scenario.label,
-        odin_drive_weights_json: JSON.stringify({ safety: 500, curiosity: 500 }),
-        [scenario.secretField]: scenario.secretValue,
+        role: 'Cognitive Knowledge Root',
+        odin_drive_weights_json: JSON.stringify({ safety: 700, curiosity: 700, integrity: 900 }),
       },
-      fieldMeta: {
-        [scenario.secretField]: { visibility: 'hidden', self: 'unaware' },
+      boundary: {
+        state: 'open',
+        ...perms,
+        clearance: 'public',
+        summaryDigest: 'Odin Core Root',
       },
     },
   });
 
-  // Grant limited public knowledge to trusted ops sub-agents (still hides secret field)
-  for (const st of scenario.strategies) {
-    engine.commands.knowledge.assert({
-      actor: 'creator:odin',
-      event: {
-        id: `k-${st.branchId}`,
-        kind: 'observed',
-        observerNuid: st.actor,
-        subjectNuid: scenario.focalNuid,
-        revealedVisibility: 'public',
-      },
-    });
-  }
+  // Grant public read clearance to sub-agent lens on the root anchor so observer lens switching behaves cleanly
+  engine.commands.knowledge.assert({
+    actor: 'creator:odin',
+    event: {
+      id: 'k-root-ops-gamma',
+      kind: 'observed',
+      observerNuid: 'agent:ops-gamma',
+      subjectNuid: ROOT_ANCHOR_NUID,
+      revealedVisibility: 'public',
+    },
+  });
 
   return {
-    scenario,
     engine,
-    rawText: scenario.rawProse,
+    focalNuid: ROOT_ANCHOR_NUID,
+    rawText: '',
     textacy: null,
     compression: null,
     lastSwarm: null,
     lastCherryPick: null,
+    lastFork: null,
     mergedBatches: [],
     lastSynthesis: null,
     stage: 'idle',
@@ -380,8 +556,245 @@ function createSessionState(scenarioId = 'ops') {
     lastGraphWalk: null,
     lastBenchmark: null,
     lastGraphWalkView: null,
+    stagedWhisperProposals: new Map(),
+    reconciliationProposals: [],
+    reconciliationSummary: null,
+    reconciliationLastScanAt: null,
+    dismissedReconcileIds: new Set(),
+    reconcileUndoStack: [],
     traceSeq: 0,
   };
+}
+
+let state = createCleanVaultSession();
+let personalVaultLoaded = false;
+
+function persistPersonalVault() {
+  try {
+    saveWorldVaultToDisk(getActiveWorkspacePaths().vaultPath, state.engine.store.getWorld('default'));
+  } catch {
+    // non-fatal
+  }
+}
+
+function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexicon = false } = {}) {
+  const world = state.engine.store.getWorld('default');
+  state.focalNuid = getFocalNuid(world);
+  if (reindex) reindexWorldSemantics();
+  const wsPaths = getActiveWorkspacePaths();
+  if (saveVault) {
+    try {
+      saveWorldVaultToDisk(wsPaths.vaultPath, world);
+    } catch {
+      // non-fatal
+    }
+  }
+  if (saveLexicon) {
+    try {
+      saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, getDefaultYggdrasilLexicon().exportSnapshot());
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
+function resetLexiconForMode(lexiconMode, currentSnapshot = null) {
+  if (lexiconMode === 'clone-current' && currentSnapshot) {
+    return resetDefaultYggdrasilLexicon(currentSnapshot);
+  }
+  const seeded = resetDefaultYggdrasilLexicon();
+  if (lexiconMode === 'minimal-glue') {
+    const rootIds = new Set([
+      'entity.n.01', 'act.v.01', 'state_property.a.01',
+      'manner_modifier.r.01', 'spatial_relation.p.01', 'pronoun.prn.01',
+      'clause_connector.c.01', 'specifier.d.01', 'utterance_cue.i.01',
+    ]);
+    const minimal = seeded
+      .listSynsets()
+      .filter((s) => rootIds.has(s.id) || ['PRON', 'ADV', 'ADP', 'CONJ', 'DET', 'INTJ'].includes(s.pos));
+    return resetDefaultYggdrasilLexicon({ version: 1, lexiconMode: 'minimal-glue', synsets: minimal });
+  }
+  return seeded;
+}
+
+function buildSessionFromWorkspaceTemplate(templateId, workspaceName, subject) {
+  const session = createCleanVaultSession();
+  const tpl = FRACTAL_WORKSPACE_TEMPLATES.find((t) => t.id === templateId) ?? FRACTAL_WORKSPACE_TEMPLATES[0];
+  const world = session.engine.store.getWorld('default');
+  const perms = defaultPermsForBoundaryState('open');
+  const cleanName = String(workspaceName || tpl.name || 'Workspace').trim();
+  const cleanSubject = String(subject || tpl.defaultSubject || 'Knowledge Canon').trim();
+
+  if (world.cards.has(ROOT_ANCHOR_NUID)) {
+    session.engine.commands.card.update({
+      actor: 'creator:odin',
+      nuid: ROOT_ANCHOR_NUID,
+      patch: {
+        content: `Root cognitive anchor for "${cleanName}" (${cleanSubject}).`,
+        fields: {
+          role: `Cognitive Root — ${cleanSubject}`,
+          odin_drive_weights_json: JSON.stringify({ safety: 700, curiosity: 700, integrity: 900 }),
+        },
+      },
+      replaceFields: false,
+      mode: 'discovery',
+    });
+  }
+
+  for (const anchor of tpl.anchorCards ?? []) {
+    const nuid = `ODIN-${anchor.sig}-${anchor.slug}-FE-SYD`;
+    if (!world.cards.has(nuid)) {
+      session.engine.commands.card.create({
+        actor: 'creator:odin',
+        card: {
+          nuid,
+          title: anchor.title,
+          sig: anchor.sig,
+          type: anchor.sig,
+          ...(anchor.templateId ? { templateId: anchor.templateId } : {}),
+          tags: ['workspace-anchor', tpl.id],
+          content: anchor.content,
+          fields: {},
+          boundary: {
+            state: 'open',
+            ...perms,
+            clearance: 'public',
+            summaryDigest: anchor.title,
+          },
+        },
+        mode: 'discovery',
+      });
+    }
+    if (!hasDuplicateLink(world, ROOT_ANCHOR_NUID, nuid, anchor.relationToRoot, 'forward', anchor.axis)) {
+      session.engine.commands.link.create({
+        actor: 'creator:odin',
+        link: {
+          id: makeUniqueLinkId('lnk-ws'),
+          sourceNuid: ROOT_ANCHOR_NUID,
+          targetNuid: nuid,
+          relationshipType: anchor.relationToRoot,
+          direction: 'forward',
+          axis: anchor.axis,
+          isBidirectional: false,
+        },
+      });
+    }
+  }
+  return session;
+}
+
+function hydrateVaultFileIntoSession(vaultPath) {
+  const vault = loadWorldVaultFromDisk(vaultPath);
+  if (!vault || !Array.isArray(vault.cards) || vault.cards.length === 0) {
+    return { hydrated: false, migratedLegacyRoot: false };
+  }
+  const world = state.engine.store.getWorld('default');
+  let migratedLegacyRoot = false;
+  const remapRootId = (id) => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
+  world.cards.clear();
+  for (const c of vault.cards) {
+    if (!c || !c.nuid) continue;
+    if (c.nuid === LEGACY_ROOT_ANCHOR_NUID) {
+      migratedLegacyRoot = true;
+      world.cards.set(ROOT_ANCHOR_NUID, {
+        ...c,
+        id: ROOT_ANCHOR_NUID,
+        nuid: ROOT_ANCHOR_NUID,
+        sig: 'RUNE',
+        type: 'RUNE',
+        templateId: 'odin-rune',
+      });
+    } else {
+      world.cards.set(c.nuid, c);
+    }
+  }
+  world.links.length = 0;
+  for (const l of vault.links ?? []) {
+    if (!l) continue;
+    const nextSrc = remapRootId(l.sourceNuid);
+    const nextTgt = remapRootId(l.targetNuid);
+    if (nextSrc !== l.sourceNuid || nextTgt !== l.targetNuid) migratedLegacyRoot = true;
+    world.links.push({ ...l, sourceNuid: nextSrc, targetNuid: nextTgt });
+  }
+  world.epistemicEvents.length = 0;
+  for (const ev of vault.epistemicEvents ?? []) {
+    if (!ev) continue;
+    const nextSubj = remapRootId(ev.subjectNuid);
+    const nextObs = remapRootId(ev.observerNuid);
+    if (nextSubj !== ev.subjectNuid || nextObs !== ev.observerNuid) migratedLegacyRoot = true;
+    world.epistemicEvents.push({ ...ev, subjectNuid: nextSubj, observerNuid: nextObs });
+  }
+  world.memories.length = 0;
+  for (const mem of vault.memories ?? []) world.memories.push(mem);
+  world.whispers.clear();
+  for (const w of vault.whispers ?? []) {
+    if (!w || typeof w.id !== 'string' || typeof w.message !== 'string') continue;
+    const nextTarget = w.targetNuid ? remapRootId(w.targetNuid) : undefined;
+    if (nextTarget !== w.targetNuid) migratedLegacyRoot = true;
+    world.whispers.set(w.id, {
+      id: w.id,
+      ...(nextTarget ? { targetNuid: nextTarget } : {}),
+      message: w.message,
+      actor: String(w.actor ?? 'yggdrasil:gap-scanner'),
+      tick: typeof w.tick === 'number' ? w.tick : world.tick,
+      dismissed: Boolean(w.dismissed),
+    });
+  }
+  if (typeof vault.tick === 'number') world.tick = vault.tick;
+  if (vault.settings) world.settings = vault.settings;
+  state.focalNuid = getFocalNuid(world);
+  return { hydrated: true, migratedLegacyRoot };
+}
+
+function loadWorkspaceIntoSession(workspaceId) {
+  stopWhisperAutoRunner('Switched workspace');
+  const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, workspaceId);
+  activeWorkspaceId = wsPaths.id;
+  const loadedManifest = !wsPaths.isDefault ? loadWorkspaceManifest(wsPaths.manifestPath) : null;
+  const nowIso = new Date().toISOString();
+  activeWorkspaceManifest = loadedManifest ?? {
+    version: 1,
+    id: wsPaths.id,
+    name: wsPaths.isDefault ? 'Default Canon Vault' : wsPaths.id,
+    subject: wsPaths.isDefault ? 'Primary Odin Knowledge Canon' : wsPaths.id,
+    templateId: 'blank',
+    lexiconMode: 'seeded-9pos',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  state = createCleanVaultSession();
+  personalVaultLoaded = false;
+
+  try {
+    const savedLex = fs.existsSync(wsPaths.lexiconPath) ? loadYggdrasilLexiconFromDisk(wsPaths.lexiconPath) : null;
+    if (savedLex && Array.isArray(savedLex.synsets) && savedLex.synsets.length > 0) {
+      resetDefaultYggdrasilLexicon(savedLex);
+    } else {
+      resetDefaultYggdrasilLexicon();
+    }
+  } catch {
+    resetDefaultYggdrasilLexicon();
+  }
+
+  try {
+    const res = hydrateVaultFileIntoSession(wsPaths.vaultPath);
+    if (res.hydrated) {
+      personalVaultLoaded = true;
+      const world = state.engine.store.getWorld('default');
+      if (res.migratedLegacyRoot) {
+        persistPersonalVault();
+        recordTrace('Personal Vault', 'migrated', `Migrated legacy ${LEGACY_ROOT_ANCHOR_NUID} anchor -> ${ROOT_ANCHOR_NUID} (RUNE / odin-rune).`);
+      } else {
+        recordTrace('Workspace', 'loaded', `Loaded "${activeWorkspaceManifest.name}" (${world.cards.size} cards, ${world.links.length} links).`);
+      }
+    }
+  } catch {
+    // Keep clean baseline vault
+  }
+
+  reindexWorldSemantics();
+  return activeWorkspaceManifest;
 }
 
 function appendTrainingTrajectories(records) {
@@ -393,8 +806,6 @@ function appendTrainingTrajectories(records) {
     state.trainingTrajectories.splice(0, state.trainingTrajectories.length - 300);
   }
 }
-
-let state = createSessionState('ops');
 
 function recordTrace(module, stage, summary, detail = undefined) {
   state.traceSeq += 1;
@@ -411,103 +822,7 @@ function recordTrace(module, stage, summary, detail = undefined) {
   }
 }
 
-function runIngestion(rawText) {
-  state.rawText = rawText;
-  const textacy = analyzeProseWithTextacy(rawText);
-  state.textacy = textacy;
-
-  const createdNuids = [];
-  for (const ent of textacy.entities.slice(0, 6)) {
-    const cleanCode = ent.name.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6).padEnd(4, 'X');
-    const nuid = `ODIN-${ent.sig}-${cleanCode}-FE-SYD`;
-    const existing = state.engine.queries.card.get({
-      nuid,
-      observer: 'creator:odin',
-      role: 'creator',
-    });
-    if (!existing) {
-      state.engine.commands.card.create({
-        actor: 'creator:odin',
-        card: {
-          nuid,
-          title: ent.name,
-          sig: ent.sig,
-          tags: ['ingested', ent.sig.toLowerCase()],
-          content: ent.evidenceSentences[0] ?? '',
-          fields: ent.fields,
-        },
-      });
-    }
-    createdNuids.push({ nuid, name: ent.name, sig: ent.sig, confidence: ent.confidence });
-  }
-
-  for (const item of createdNuids) {
-    const linkId = `lnk-odin-${item.nuid}`;
-    const already = state.engine.store.getWorld('default').links.some((l) => l.id === linkId);
-    if (!already && item.nuid !== state.scenario.focalNuid) {
-      state.engine.commands.link.create({
-        actor: 'creator:odin',
-        link: {
-          id: linkId,
-          sourceNuid: state.scenario.focalNuid,
-          targetNuid: item.nuid,
-          relationshipType: 'MONITORS',
-          isBidirectional: true,
-        },
-      });
-    }
-  }
-
-  const ctx = state.engine.queries.context.loreContext({
-    focalNuid: state.scenario.focalNuid,
-    observer: 'creator:odin',
-    role: 'creator',
-    purpose: 'writing',
-  });
-  state.compression = computeCompressionMetrics(rawText, ctx.text, textacy.loreScriptContext);
-  state.stage = 'ingested';
-  recordTrace(
-    'Textacy + Muninn',
-    'ingested',
-    `Extracted ${textacy.entities.length} SIG entities and ${textacy.svoTriples.length} SVO triples (-${state.compression.tokenSavingsPct}% tokens).`,
-  );
-}
-
-// Pre-ingest default ops scenario once, then hydrate persisted Personal Vault if it exists
-runIngestion(state.rawText);
-
-let personalVaultLoaded = false;
-function persistPersonalVault() {
-  try {
-    saveWorldVaultToDisk(PERSONAL_VAULT_PATH, state.engine.store.getWorld('default'));
-  } catch {
-    // non-fatal
-  }
-}
-
-try {
-  const vault = loadWorldVaultFromDisk(PERSONAL_VAULT_PATH);
-  if (vault && Array.isArray(vault.cards) && vault.cards.length > 0) {
-    const world = state.engine.store.getWorld('default');
-    world.cards.clear();
-    for (const c of vault.cards) {
-      if (c && c.nuid) world.cards.set(c.nuid, c);
-    }
-    world.links.length = 0;
-    for (const l of vault.links ?? []) world.links.push(l);
-    world.epistemicEvents.length = 0;
-    for (const ev of vault.epistemicEvents ?? []) world.epistemicEvents.push(ev);
-    world.memories.length = 0;
-    for (const mem of vault.memories ?? []) world.memories.push(mem);
-    if (typeof vault.tick === 'number') world.tick = vault.tick;
-    if (vault.settings) world.settings = vault.settings;
-    personalVaultLoaded = true;
-    reindexWorldSemantics();
-    recordTrace('Personal Vault', 'hydrated', `Loaded persisted vault (${world.cards.size} cards, ${world.links.length} links).`);
-  }
-} catch {
-  // Fallback cleanly to ops baseline
-}
+loadWorkspaceIntoSession('default');
 
 function isAuthorObserver(observer, role) {
   if (role === 'creator' || role === 'system') return true;
@@ -541,20 +856,319 @@ function slugifyToken(name) {
     .slice(0, 32) || 'doc';
 }
 
+const CODE_EXT_SIGIL_SET = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go',
+  '.java', '.c', '.cpp', '.cc', '.h', '.hpp', '.cs', '.sh', '.ps1', '.sql',
+]);
+
+function resolveRecognizedSigil(sig, fallback = 'LOR') {
+  const resolved = resolveSigil(String(sig ?? fallback));
+  if (ALL_RECOGNIZED_SIGILS[resolved]) return resolved;
+  return ALL_RECOGNIZED_SIGILS[fallback] ? fallback : 'LOR';
+}
+
+function classifyTextSigOrFallback(title, body = '', fallback = 'CPT') {
+  const cls = classifyEntitySig({
+    title: String(title ?? ''),
+    body: String(body ?? ''),
+  });
+  const topScore = cls?.topCandidates?.[0]?.score ?? 0;
+  if (cls?.sig && cls.sig !== 'CPT' && (cls.sig !== 'LOR' || topScore > 0)) {
+    return resolveRecognizedSigil(cls.sig, fallback);
+  }
+  return resolveRecognizedSigil(fallback, fallback);
+}
+
+function classifyUploadedFileSig(fileName, content = '') {
+  const rawName = String(fileName ?? '');
+  const ext = path.extname(rawName).toLowerCase();
+  if (CODE_EXT_SIGIL_SET.has(ext)) return 'MOD';
+  const cleanTitle = rawName.replace(/\.[A-Za-z0-9]{1,8}$/, '').replace(/[_-]+/g, ' ').trim() || rawName;
+  return classifyTextSigOrFallback(cleanTitle, String(content ?? '').slice(0, 2000), 'REF');
+}
+
 function allocateNextNuid(world, worldCode, sig, title, creatorCode = 'SYD') {
   const registry = new NexusRegistry();
   const markSeq = world.settings.markSet.length > 0 ? world.settings.markSet : ALCHEMICAL_MARKS;
-  registry.setWorldMarkSequence(worldCode, markSeq);
+  const safeWorld = String(worldCode ?? 'ODIN').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4).padEnd(3, 'X') || 'ODIN';
+  const safeCreator = String(creatorCode ?? 'SYD').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4).padEnd(3, 'X') || 'SYD';
+  const safeSig = resolveRecognizedSigil(sig, 'LOR');
+  const baseName = String(title ?? 'Node').replace(/\.[A-Za-z0-9]{1,8}$/, '').trim() || String(title ?? 'Node');
+  registry.setWorldMarkSequence(safeWorld, markSeq);
   for (const card of world.cards.values()) {
-    try { registry.registerExplicit(card.nuid); } catch {}
+    try { registry.registerExplicit(card.nuid); } catch { }
   }
   for (const retired of world.settings.retiredNuids) {
-    try { registry.registerExplicit(retired); } catch {}
+    try { registry.registerExplicit(retired); } catch { }
   }
   for (const aliasNuid of world.nuidAliases.keys()) {
-    try { registry.registerExplicit(aliasNuid); } catch {}
+    try { registry.registerExplicit(aliasNuid); } catch { }
   }
-  return registry.register(worldCode, resolveSigil(sig), title, creatorCode);
+  return registry.register(safeWorld, safeSig, baseName, safeCreator);
+}
+
+function findCardByRef(world, ref) {
+  const clean = String(ref ?? '').trim();
+  if (!clean) return null;
+  const direct = world.cards.get(clean);
+  if (direct && !direct.deleted) return direct;
+  const low = clean.toLowerCase();
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    if (card.title.trim().toLowerCase() === low || card.nuid.toLowerCase() === low) {
+      return card;
+    }
+  }
+  return null;
+}
+
+let linkUidCounter = 0;
+function makeUniqueLinkId(prefix = 'lnk') {
+  linkUidCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${linkUidCounter.toString(36)}`;
+}
+
+function hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis) {
+  const relLow = String(relType ?? '').trim().toLowerCase();
+  return world.links.some(
+    (l) =>
+      l.sourceNuid === srcNuid &&
+      l.targetNuid === tgtNuid &&
+      String(l.relationshipType ?? '').trim().toLowerCase() === relLow &&
+      (l.direction ?? (l.isBidirectional ? 'bidirectional' : 'forward')) === direction &&
+      (l.axis ?? 'associative') === axis,
+  );
+}
+
+function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId = `ls-${Date.now().toString(36)}` } = {}) {
+  const world = state.engine.store.getWorld('default');
+  const createdCardNuids = [];
+  const updatedBoundaryNuids = [];
+  let persistedEdges = 0;
+
+  const committedConceptByLemma = new Map();
+  for (const c of exec.conceptsCommitted ?? []) {
+    committedConceptByLemma.set(c.lemma.trim().toLowerCase(), c);
+  }
+
+  function findOrCreateEntityNuid(ref, fallbackTag = 'lorescript-v5') {
+    const clean = String(ref ?? '').trim();
+    if (!clean) return null;
+    const existing = findCardByRef(world, clean);
+    if (existing) return existing.nuid;
+
+    const conceptMatch = committedConceptByLemma.get(clean.toLowerCase());
+    if (conceptMatch || isConceptId(clean)) {
+      const targetNuid = conceptMatch ? conceptMatch.conceptId : clean;
+      const existingConcept = world.cards.get(targetNuid);
+      if (existingConcept && !existingConcept.deleted) return existingConcept.nuid;
+      const perms = defaultPermsForBoundaryState('abstract');
+      state.engine.commands.card.create({
+        actor,
+        batchId,
+        mode: 'discovery',
+        card: {
+          nuid: targetNuid,
+          title: conceptMatch ? conceptMatch.lemma : clean,
+          sig: 'CPT',
+          type: 'CPT',
+          tags: ['concept', 'lorescript-v5', ...(conceptMatch?.tags ?? [])],
+          content: conceptMatch?.gloss ?? '',
+          fields: conceptMatch
+            ? {
+              cpt_concept_id: conceptMatch.conceptId,
+              cpt_pos: conceptMatch.pos,
+              cpt_hypernym: conceptMatch.hypernym,
+            }
+            : {},
+          boundary: {
+            state: 'abstract',
+            ...perms,
+            clearance: 'public',
+            summaryDigest: conceptMatch?.lemma ?? clean,
+          },
+        },
+      });
+      createdCardNuids.push(targetNuid);
+      return targetNuid;
+    }
+
+    const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
+    const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
+    state.engine.commands.card.create({
+      actor,
+      batchId,
+      mode: 'discovery',
+      card: {
+        nuid,
+        title: clean,
+        sig: inferredSig,
+        type: inferredSig,
+        templateId: getDefaultTemplateForSig(inferredSig)?.id,
+        tags: [fallbackTag, inferredSig.toLowerCase()],
+        content: `Node introduced via LoreScript edge reference "${clean}".`,
+        fields: {},
+      },
+    });
+    createdCardNuids.push(nuid);
+    return nuid;
+  }
+
+  for (const edge of exec.program?.edges ?? []) {
+    const srcNuid = findOrCreateEntityNuid(edge.source);
+    const tgtNuid = findOrCreateEntityNuid(edge.target);
+    if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
+    const axis = normalizeContainmentAxis(edge.axis);
+    const direction = normalizeEdgeDirection(edge.direction);
+    const relType = String(edge.relation ?? 'related_to').trim() || 'related_to';
+    if (hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis)) continue;
+
+    state.engine.commands.link.create({
+      actor,
+      batchId,
+      mode: 'discovery',
+      link: {
+        id: makeUniqueLinkId('lnk-ls'),
+        sourceNuid: srcNuid,
+        targetNuid: tgtNuid,
+        relationshipType: relType,
+        direction,
+        axis,
+        isBidirectional: direction === 'bidirectional',
+      },
+    });
+    persistedEdges += 1;
+  }
+
+  for (const sc of exec.program?.bundle?.scopes ?? []) {
+    const target = findCardByRef(world, sc.id);
+    if (!target) continue;
+    const nextBoundary = normalizeBoundaryInput(
+      {
+        state: sc.state,
+        epistemicPermMilli: sc.epistemicPermMilli,
+        causalPermMilli: sc.causalPermMilli,
+        kineticPermMilli: sc.kineticPermMilli,
+        physicalPermMilli: sc.physicalPermMilli,
+        clearance: sc.clearance,
+        shadowGated: sc.shadowGated,
+        summaryDigest: sc.summaryDigest ?? target.title,
+      },
+      target.boundary,
+      target.title,
+    );
+    state.engine.commands.card.update({
+      actor,
+      nuid: target.nuid,
+      batchId,
+      mode: 'discovery',
+      patch: { boundary: nextBoundary },
+    });
+    updatedBoundaryNuids.push(target.nuid);
+  }
+
+  return { persistedEdges, createdCardNuids, updatedBoundaryNuids };
+}
+
+function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
+  state.rawText = rawText;
+  const world = state.engine.store.getWorld('default');
+  const batchId = `ingest-${Date.now().toString(36)}`;
+  const textacy = analyzeProseWithTextacy(rawText);
+  state.textacy = textacy;
+
+  const createdNuids = [];
+  const titleToNuid = new Map();
+  for (const existing of world.cards.values()) {
+    if (!existing.deleted) titleToNuid.set(existing.title.trim().toLowerCase(), existing.nuid);
+  }
+
+  for (const ent of textacy.entities.slice(0, 40)) {
+    const titleKey = ent.name.trim().toLowerCase();
+    if (!titleKey) continue;
+    let nuid = titleToNuid.get(titleKey);
+    if (!nuid) {
+      nuid = allocateNextNuid(world, 'ODIN', ent.sig, ent.name, 'SYD');
+      state.engine.commands.card.create({
+        actor,
+        batchId,
+        mode: 'discovery',
+        card: {
+          nuid,
+          title: ent.name,
+          sig: ent.sig,
+          type: ent.sig,
+          tags: ['ingested', ent.sig.toLowerCase()],
+          content: ent.evidenceSentences[0] ?? '',
+          fields: ent.fields,
+        },
+      });
+      titleToNuid.set(titleKey, nuid);
+      createdNuids.push(nuid);
+    }
+  }
+
+  let linkedSvoCount = 0;
+  for (const svo of textacy.svoTriples ?? []) {
+    const srcNuid = titleToNuid.get(String(svo.subject ?? '').trim().toLowerCase());
+    const tgtNuid = titleToNuid.get(String(svo.object ?? '').trim().toLowerCase());
+    if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
+    const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+    const axis = normalizeContainmentAxis(rel);
+    if (hasDuplicateLink(world, srcNuid, tgtNuid, rel, 'forward', axis)) continue;
+    state.engine.commands.link.create({
+      actor,
+      batchId,
+      mode: 'discovery',
+      link: {
+        id: makeUniqueLinkId('lnk-svo'),
+        sourceNuid: srcNuid,
+        targetNuid: tgtNuid,
+        relationshipType: rel,
+        direction: 'forward',
+        axis,
+        isBidirectional: false,
+      },
+    });
+    linkedSvoCount += 1;
+  }
+
+  // Also execute & materialize any inline LoreScript v5.0 directives or explicit >>rel>> edges
+  let loreExecInfo = null;
+  if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
+    const core = createUnifiedCognitiveCore();
+    core.syncFromEngine(state.engine, 'default');
+    const exec = core.executeLoreScriptProgram(rawText);
+    const mat = materializeLoreScriptIntoWorld(exec, { actor, batchId });
+    loreExecInfo = {
+      conceptsCommitted: exec.conceptsCommitted.length,
+      persistedEdges: mat.persistedEdges,
+      createdCardNuids: mat.createdCardNuids,
+    };
+  }
+
+  const focalNuid = getFocalNuid(world);
+  const focalCard = world.cards.get(focalNuid);
+  const ctx = focalCard
+    ? state.engine.queries.context.loreContext({
+      focalNuid,
+      observer: 'creator:odin',
+      role: 'creator',
+      purpose: 'writing',
+    })
+    : { text: '' };
+
+  state.compression = computeCompressionMetrics(rawText, ctx.text, textacy.loreScriptContext);
+  state.stage = 'ingested';
+  syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
+
+  recordTrace(
+    'Textacy + Muninn',
+    'ingested',
+    `Ingested ${createdNuids.length} new entities, ${linkedSvoCount} SVO links (-${state.compression.tokenSavingsPct}% tokens).`,
+  );
+
+  return { createdNuids, linkedSvoCount, loreExecInfo };
 }
 
 function buildWorldTelemetry() {
@@ -564,7 +1178,7 @@ function buildWorldTelemetry() {
   const pendingProposals = state.engine.queries.proposals.list({ status: 'pending' }).length;
   const tbdCount = state.engine.queries.tbd.frontier({ observer: 'creator:odin', role: 'creator' }).length;
   return {
-    scenarioId: state.scenario.id,
+    scenarioId: 'vault',
     stage: state.stage,
     tick: world.tick,
     authoringMode: world.settings.authoringMode,
@@ -583,32 +1197,47 @@ function buildWorldTelemetry() {
 
 function buildStatePayload(observer = 'creator:odin', role = 'creator') {
   const world = state.engine.store.getWorld('default');
+  const focalNuid = getFocalNuid(world);
+  state.focalNuid = focalNuid;
+  const focalRaw = world.cards.get(focalNuid);
   const focalVisible = state.engine.queries.card.get({
-    nuid: state.scenario.focalNuid,
+    nuid: focalNuid,
     observer,
     role,
   });
-  const ctx = state.engine.queries.context.loreContext({
-    focalNuid: state.scenario.focalNuid,
-    observer,
-    role,
-    purpose: 'writing',
-  });
+  const ctx = focalRaw
+    ? state.engine.queries.context.loreContext({
+      focalNuid,
+      observer,
+      role,
+      purpose: 'writing',
+    })
+    : { allowed: false, text: '' };
   const replay = state.engine.queries.replay();
 
   const visibleCardsRaw = state.engine.queries.card.list({ observer, role });
   const visibleNuidSet = new Set(visibleCardsRaw.map((c) => c.nuid));
-  const cards = visibleCardsRaw.map((c) => ({
-    nuid: c.nuid,
-    title: c.title,
-    sig: c.sig,
-    type: c.type,
-    tags: [...c.tags],
-    fieldCount: Object.keys(c.fields ?? {}).length,
-    hasTbd: cardHasTbd(c),
-    contentPreview: String(c.content ?? '').slice(0, 240),
-    version: c.version,
-  }));
+  const sigDistribution = {};
+  let sealedNodeCount = 0;
+
+  const cards = visibleCardsRaw.map((c) => {
+    sigDistribution[c.sig] = (sigDistribution[c.sig] ?? 0) + 1;
+    if (c.boundary?.state === 'sealed' || c.boundary?.state === 'isolated') {
+      sealedNodeCount += 1;
+    }
+    return {
+      nuid: c.nuid,
+      title: c.title,
+      sig: c.sig,
+      type: c.type,
+      tags: [...c.tags],
+      fieldCount: Object.keys(c.fields ?? {}).length,
+      hasTbd: cardHasTbd(c),
+      boundaryState: c.boundary?.state ?? 'open',
+      contentPreview: String(c.content ?? '').slice(0, 240),
+      version: c.version,
+    };
+  });
 
   const authorClearance = isAuthorObserver(observer, role);
   const links = world.links
@@ -649,34 +1278,64 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
 
   const branches = state.lastSwarm
     ? state.lastSwarm.branches.map((b) => ({
-        branchId: b.branchId,
-        name: b.name,
-        actor: b.actor,
-        selectedDriveId: b.selectedDriveId,
-        selectedGoalId: b.selectedGoalId,
-        planSteps: b.planSteps,
-        planCost: b.planCost,
-        score: b.score,
-        synthesisProse: b.synthesisProse,
-        corticalActivation: b.corticalActivation,
-        branchCanonHash: b.branchCanonHash,
-        changes: b.changes.map((c) => ({
-          changeId: c.changeId,
-          batchId: c.batchId,
-          fieldDiffs: c.fieldDiffs,
-          cardDiffs: c.cardDiffs.map((cd) => ({ nuid: cd.nuid, existedBefore: cd.existedBefore, existedAfter: cd.existedAfter })),
-        })),
-      }))
+      branchId: b.branchId,
+      name: b.name,
+      actor: b.actor,
+      selectedDriveId: b.selectedDriveId,
+      selectedGoalId: b.selectedGoalId,
+      planSteps: b.planSteps,
+      planCost: b.planCost,
+      score: b.score,
+      synthesisProse: b.synthesisProse,
+      corticalActivation: b.corticalActivation,
+      branchCanonHash: b.branchCanonHash,
+      changes: b.changes.map((c) => ({
+        changeId: c.changeId,
+        batchId: c.batchId,
+        fieldDiffs: c.fieldDiffs,
+        cardDiffs: c.cardDiffs.map((cd) => ({ nuid: cd.nuid, existedBefore: cd.existedBefore, existedAfter: cd.existedAfter })),
+      })),
+    }))
     : [];
 
+  let hiddenFieldKeysCount = 0;
+  for (const card of world.cards.values()) {
+    if (card.deleted || !card.fieldMeta) continue;
+    for (const meta of Object.values(card.fieldMeta)) {
+      if (meta?.visibility === 'hidden' || meta?.visibility === 'author-only') {
+        hiddenFieldKeysCount += 1;
+      }
+    }
+  }
+
+  const activePaths = getActiveWorkspacePaths();
+  const vaultStatus = {
+    exists: fs.existsSync(activePaths.vaultPath),
+    hydratedFromVault: personalVaultLoaded,
+    path: path.relative(path.resolve(__dirname, '../..'), activePaths.vaultPath).replace(/\\/g, '/'),
+    cards: Array.from(world.cards.values()).filter((c) => !c.deleted).length,
+    links: world.links.length,
+    yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+    refineryCount: countRefineryRecords(),
+    semanticIndexedCards: semanticIndex.size,
+  };
+
   return {
-    scenario: {
-      id: state.scenario.id,
-      label: state.scenario.label,
-      focalNuid: state.scenario.focalNuid,
-      focalTitle: state.scenario.focalTitle,
-      secretField: state.scenario.secretField,
+    activeWorkspace: {
+      id: activeWorkspaceId,
+      name: activeWorkspaceManifest.name,
+      subject: activeWorkspaceManifest.subject,
+      templateId: activeWorkspaceManifest.templateId,
+      lexiconMode: activeWorkspaceManifest.lexiconMode,
     },
+    scenario: {
+      id: 'vault',
+      label: activeWorkspaceManifest.name || 'Odin Personal Cognitive Vault',
+      focalNuid,
+      focalTitle: focalRaw?.title ?? 'Odin Core',
+      secretField: '',
+    },
+    vaultStatus,
     worldSettings: {
       authoringMode: world.settings.authoringMode,
       shadowEnabled: world.settings.shadowEnabled,
@@ -699,32 +1358,36 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       observer,
       role,
       allowed: ctx.allowed,
-      secretVisible: Boolean(focalVisible?.fields && state.scenario.secretField in focalVisible.fields),
+      secretVisible: authorClearance,
+      hiddenFieldKeysCount,
+      sealedNodeCount,
       focalFields: focalVisible?.fields ?? {},
       loreContextText: ctx.text,
     },
     rawText: state.rawText,
     textacy: state.textacy
       ? {
-          sentenceCount: state.textacy.sentenceCount,
-          svoTriples: state.textacy.svoTriples,
-          keyterms: state.textacy.keyterms.slice(0, 6),
-          entities: state.textacy.entities.map((e) => ({ name: e.name, sig: e.sig, sigLabel: e.sigLabel, confidence: e.confidence })),
-          loreScriptContext: state.textacy.loreScriptContext,
-        }
+        sentenceCount: state.textacy.sentenceCount,
+        svoTriples: state.textacy.svoTriples,
+        keyterms: state.textacy.keyterms.slice(0, 8),
+        entities: state.textacy.entities.map((e) => ({ name: e.name, sig: e.sig, sigLabel: e.sigLabel, confidence: e.confidence })),
+        loreScriptContext: state.textacy.loreScriptContext,
+      }
       : null,
     compression: state.compression,
+    sigDistribution,
     swarm: state.lastSwarm
       ? {
-          mainCanonHashBefore: state.lastSwarm.mainCanonHashBefore,
-          mainCanonHashAfter: state.lastSwarm.mainCanonHashAfter,
-          winnerBranchId: state.lastSwarm.winner?.branchId ?? null,
-          marginOverRunnerUp: state.lastSwarm.marginOverRunnerUp,
-          recommendAutoCherryPick: state.lastSwarm.recommendAutoCherryPick,
-          branches,
-        }
+        mainCanonHashBefore: state.lastSwarm.mainCanonHashBefore,
+        mainCanonHashAfter: state.lastSwarm.mainCanonHashAfter,
+        winnerBranchId: state.lastSwarm.winner?.branchId ?? null,
+        marginOverRunnerUp: state.lastSwarm.marginOverRunnerUp,
+        recommendAutoCherryPick: state.lastSwarm.recommendAutoCherryPick,
+        branches,
+      }
       : null,
     lastCherryPick: state.lastCherryPick,
+    lastFork: state.lastFork,
     mergedBatches: state.mergedBatches,
     lastSynthesis: state.lastSynthesis,
     cards,
@@ -742,6 +1405,8 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     pipelineTrace: state.pipelineTrace.slice(0, 40),
     errorCounts: errorStore.counts(),
     recentErrors: errorStore.list().slice(0, 20),
+    whispers: getActiveParsedWhispers().slice(0, 100),
+    whisperRunner: getWhisperRunnerStatus(),
     availableSigs: AVAILABLE_SIGS,
     systemHealth: {
       heapUsedMB,
@@ -753,10 +1418,2887 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       totalLinks: links.length,
       pendingProposals,
       tbdCount: tbdFrontier.length,
+      activeWhispers: getActiveParsedWhispers().length,
       journalValid: replay.verification.valid,
       journalCount: replay.verification.count,
+      yggdrasilSynsets: vaultStatus.yggdrasilSynsets,
+      refineryCount: vaultStatus.refineryCount,
     },
   };
+}
+
+function buildKnowledgeMapPayload({
+  observer = 'creator:odin',
+  role = 'creator',
+  scope = 'unified',
+  includeWhispers = true,
+  includeMeronyms = true,
+  includeSynonyms = false,
+} = {}) {
+  const world = state.engine.store.getWorld('default');
+  const lexicon = getDefaultYggdrasilLexicon();
+  const cleanScope = ['unified', 'vault', 'lexicon'].includes(scope) ? scope : 'unified';
+  const authorClearance = isAuthorObserver(observer, role);
+  const shadowEnabled = Boolean(world.settings.shadowEnabled);
+
+  const visibleCards = state.engine.queries.card.list({ observer, role });
+  const visibleNuidSet = new Set(visibleCards.map((c) => c.nuid));
+  const synsets = lexicon.listSynsets();
+  const synsetById = new Map(synsets.map((s) => [s.id, s]));
+  const synsetByConceptNuid = new Map();
+  for (const s of synsets) {
+    synsetByConceptNuid.set(formatConceptId(s.lemma, 1).toLowerCase(), s);
+  }
+
+  const nodeMap = new Map();
+  const synsetIdToNodeId = new Map();
+
+  const sigMetaFor = (rawSig) => {
+    const sig = String(rawSig || 'CPT').trim().toUpperCase();
+    const info = ALL_RECOGNIZED_SIGILS[sig];
+    return {
+      sig,
+      sigLabel: info?.label ?? sig,
+      category: info?.category ?? 'General Purpose',
+    };
+  };
+
+  const computeCardCompleteness = (card) => {
+    const sig = String(card.sig || 'CPT').trim().toUpperCase();
+    const tpl =
+      (card.templateId ? getTemplateById(card.templateId) : undefined) ?? getDefaultTemplateForSig(sig);
+    if (!tpl) return { templateId: null, populatedFields: Object.keys(card.fields ?? {}).length, totalTemplateFields: 0, completenessPct: 0 };
+    const fields = listTemplateFields(tpl.id, { includeShadow: shadowEnabled });
+    if (fields.length === 0) return { templateId: tpl.id, populatedFields: Object.keys(card.fields ?? {}).length, totalTemplateFields: 0, completenessPct: 100 };
+    const populatedPaths = new Set();
+    for (const [k, v] of Object.entries(card.fields ?? {})) {
+      if (v === null || v === undefined) continue;
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (!trimmed || /^\[(?:TBD|To Be Determined)(?::[^\]]*)?\]\.?$/i.test(trimmed)) continue;
+      } else if (typeof v === 'object' && !Array.isArray(v) && v.kind === 'tbd') {
+        continue;
+      }
+      const res = resolveTemplateField(tpl.id, k);
+      if (res) populatedPaths.add(res.path);
+    }
+    const populatedCount = populatedPaths.size;
+    return {
+      templateId: tpl.id,
+      populatedFields: populatedCount,
+      totalTemplateFields: fields.length,
+      completenessPct: Math.min(100, Math.round((populatedCount / fields.length) * 100)),
+    };
+  };
+
+  const isStubSynset = (s) => {
+    const g = String(s.gloss ?? '').trim();
+    return (
+      s.status === 'tbd' ||
+      s.id.endsWith('.part') ||
+      (s.tags ?? []).includes('auto-hypernym') ||
+      /^Component\/phase of\b/i.test(g) ||
+      /^Taxonomic category containing\b/i.test(g)
+    );
+  };
+
+  if (cleanScope === 'unified' || cleanScope === 'vault') {
+    for (const card of visibleCards) {
+      const linkedSynId =
+        typeof card.fields?.cpt_synset_id === 'string' && card.fields.cpt_synset_id.trim()
+          ? card.fields.cpt_synset_id.trim().toLowerCase()
+          : undefined;
+      const linkedSyn =
+        cleanScope === 'unified'
+          ? (linkedSynId ? synsetById.get(linkedSynId) : undefined) ?? synsetByConceptNuid.get(card.nuid.toLowerCase())
+          : undefined;
+      const sigInfo = sigMetaFor(card.sig);
+      const comp = computeCardCompleteness(card);
+      const kind = linkedSyn ? 'hybrid' : 'card';
+      if (linkedSyn) {
+        synsetIdToNodeId.set(linkedSyn.id, card.nuid);
+      }
+      nodeMap.set(card.nuid, {
+        id: card.nuid,
+        nuid: card.nuid,
+        synsetId: linkedSyn?.id ?? null,
+        label: card.title,
+        kind,
+        sig: sigInfo.sig,
+        sigLabel: sigInfo.sigLabel,
+        category: sigInfo.category,
+        pos: linkedSyn?.pos ?? null,
+        boundaryState: card.boundary?.state ?? 'open',
+        clearance: card.boundary?.clearance ?? 'public',
+        summary: String(card.content || linkedSyn?.gloss || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        tags: [...(card.tags ?? [])],
+        templateId: comp.templateId,
+        populatedFields: comp.populatedFields,
+        totalTemplateFields: comp.totalTemplateFields,
+        completenessPct: comp.completenessPct,
+        isStub: linkedSyn ? isStubSynset(linkedSyn) : false,
+        hasTbd: cardHasTbd(card),
+        hypernymId: linkedSyn?.hypernymId ?? null,
+        meronymCount: linkedSyn?.meronymPartIds?.length ?? 0,
+        whisperCount: 0,
+        whisperSummaries: [],
+        degree: 0,
+      });
+    }
+  }
+
+  if (cleanScope === 'unified' || cleanScope === 'lexicon') {
+    for (const syn of synsets) {
+      if (synsetIdToNodeId.has(syn.id)) continue;
+      const sigInfo = sigMetaFor(syn.sig);
+      const stub = isStubSynset(syn);
+      const hasMero = (syn.meronymPartIds?.length ?? 0) > 0;
+      const compPct = stub ? 25 : hasMero || syn.hypernymId === null ? 100 : 75;
+      synsetIdToNodeId.set(syn.id, syn.id);
+      nodeMap.set(syn.id, {
+        id: syn.id,
+        nuid: null,
+        synsetId: syn.id,
+        label: syn.lemma.replace(/_/g, ' '),
+        kind: 'synset',
+        sig: sigInfo.sig,
+        sigLabel: sigInfo.sigLabel,
+        category: sigInfo.category,
+        pos: syn.pos,
+        boundaryState: 'abstract',
+        clearance: 'public',
+        summary: String(syn.gloss ?? '').slice(0, 220),
+        tags: [...(syn.tags ?? [])],
+        templateId: 'yggdrasil-lexical-node',
+        populatedFields: stub ? 2 : hasMero ? 5 : 4,
+        totalTemplateFields: 5,
+        completenessPct: compPct,
+        isStub: stub,
+        hasTbd: stub,
+        hypernymId: syn.hypernymId ?? null,
+        meronymCount: syn.meronymPartIds?.length ?? 0,
+        whisperCount: 0,
+        whisperSummaries: [],
+        degree: 0,
+      });
+    }
+  }
+
+  const edges = [];
+  const edgeSeen = new Set();
+  const pushEdge = (edge) => {
+    if (!edge.source || !edge.target || edge.source === edge.target) return;
+    if (!nodeMap.has(edge.source) || !nodeMap.has(edge.target)) return;
+    const key = `${edge.source}::${edge.target}::${edge.relation}::${edge.kind}`;
+    if (edgeSeen.has(key)) return;
+    edgeSeen.add(key);
+    edges.push({
+      id: edge.id ?? `km-${edges.length + 1}`,
+      source: edge.source,
+      target: edge.target,
+      kind: edge.kind,
+      axis: edge.axis || 'associative',
+      direction: edge.direction || 'forward',
+      relation: edge.relation || 'relates_to',
+      isSecret: Boolean(edge.isSecret),
+    });
+  };
+
+  if (cleanScope === 'unified' || cleanScope === 'vault') {
+    for (const l of world.links) {
+      if (l.isSecret && !authorClearance) continue;
+      const srcCard = world.cards.get(l.sourceNuid);
+      const tgtCard = world.cards.get(l.targetNuid);
+      if (srcCard?.deleted || tgtCard?.deleted) continue;
+      if (!authorClearance && (!visibleNuidSet.has(l.sourceNuid) || !visibleNuidSet.has(l.targetNuid))) continue;
+      pushEdge({
+        id: l.id,
+        source: l.sourceNuid,
+        target: l.targetNuid,
+        kind: 'vault_link',
+        axis: l.axis ?? 'associative',
+        direction: l.direction ?? (l.isBidirectional ? 'bidirectional' : 'forward'),
+        relation: l.relationshipType || 'relates_to',
+        isSecret: Boolean(l.isSecret),
+      });
+    }
+  }
+
+  if (cleanScope === 'unified' || cleanScope === 'lexicon') {
+    for (const syn of synsets) {
+      const srcId = synsetIdToNodeId.get(syn.id) ?? syn.id;
+      if (syn.hypernymId) {
+        const tgtId = synsetIdToNodeId.get(syn.hypernymId) ?? syn.hypernymId;
+        pushEdge({
+          source: srcId,
+          target: tgtId,
+          kind: 'hypernym',
+          axis: 'taxonomic',
+          direction: 'forward',
+          relation: 'is_a',
+        });
+      }
+      if (includeMeronyms) {
+        for (const partId of syn.meronymPartIds ?? []) {
+          const tgtId = synsetIdToNodeId.get(partId) ?? partId;
+          pushEdge({
+            source: srcId,
+            target: tgtId,
+            kind: 'meronym',
+            axis: 'compositional',
+            direction: 'forward',
+            relation: 'has_part',
+          });
+        }
+      }
+      if (includeSynonyms) {
+        for (const synWord of syn.synonyms ?? []) {
+          const hit = lexicon.lookupSynsetsForWord(synWord, syn.pos)[0];
+          if (hit && hit.id !== syn.id && syn.id < hit.id) {
+            const tgtId = synsetIdToNodeId.get(hit.id) ?? hit.id;
+            pushEdge({
+              source: srcId,
+              target: tgtId,
+              kind: 'synonym',
+              axis: 'associative',
+              direction: 'bidirectional',
+              relation: 'synonym_of',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (includeWhispers) {
+    const activeWhispers = getActiveParsedWhispers();
+    const frontierCandidates = [];
+    for (const w of activeWhispers) {
+      if (w.targetNuid && !visibleNuidSet.has(w.targetNuid) && !authorClearance) {
+        continue;
+      }
+      let attachedNode = null;
+      if (w.targetNuid && nodeMap.has(w.targetNuid)) {
+        attachedNode = nodeMap.get(w.targetNuid);
+      } else if (w.synsetId) {
+        const mappedId = synsetIdToNodeId.get(w.synsetId) ?? w.synsetId;
+        if (nodeMap.has(mappedId)) attachedNode = nodeMap.get(mappedId);
+      }
+
+      if (attachedNode && (w.kind === 'missing_sig_field' || w.kind === 'tbd_field' || w.kind === 'synset_enrichment')) {
+        attachedNode.whisperCount += 1;
+        if (attachedNode.whisperSummaries.length < 5) {
+          attachedNode.whisperSummaries.push({
+            id: w.id,
+            kind: w.kind,
+            field: w.fieldLabel || w.field,
+            question: w.question,
+            staged: Boolean(w.stagedProposal),
+          });
+        }
+      } else if (w.kind === 'unlinked_mention' || w.kind === 'lexical_gap') {
+        frontierCandidates.push(w);
+      }
+    }
+
+    frontierCandidates.sort((a, b) => {
+      const scoreA = (a.kind === 'unlinked_mention' ? 1000 : 0) + (a.frequency || 0);
+      const scoreB = (b.kind === 'unlinked_mention' ? 1000 : 0) + (b.frequency || 0);
+      return scoreB - scoreA;
+    });
+
+    const lemmaToNodeId = new Map();
+    for (const syn of synsets) {
+      if (!lemmaToNodeId.has(syn.lemma.toLowerCase())) {
+        lemmaToNodeId.set(syn.lemma.toLowerCase(), synsetIdToNodeId.get(syn.id) ?? syn.id);
+      }
+    }
+
+    for (const fw of frontierCandidates.slice(0, 24)) {
+      const fSigInfo = sigMetaFor(fw.linksTo?.[0] || 'CPT');
+      const fId = fw.id;
+      if (nodeMap.has(fId)) continue;
+      const label = fw.targetRef || fw.term || fw.id;
+      nodeMap.set(fId, {
+        id: fId,
+        nuid: null,
+        synsetId: null,
+        whisperId: fw.id,
+        whisperKind: fw.kind,
+        label,
+        kind: 'frontier',
+        sig: fSigInfo.sig,
+        sigLabel: fSigInfo.sigLabel,
+        category: fSigInfo.category,
+        pos: null,
+        boundaryState: 'open',
+        clearance: 'public',
+        summary: fw.question || fw.contextProse || 'Epistemic frontier gap awaiting exploration',
+        tags: [fw.kind, fw.source || 'whisper'].filter(Boolean),
+        templateId: null,
+        populatedFields: 0,
+        totalTemplateFields: 0,
+        completenessPct: 0,
+        isStub: true,
+        hasTbd: true,
+        frequency: fw.frequency || 0,
+        hypernymId: null,
+        meronymCount: 0,
+        whisperCount: 1,
+        whisperSummaries: [
+          {
+            id: fw.id,
+            kind: fw.kind,
+            field: fw.term || fw.targetRef,
+            question: fw.question,
+            staged: Boolean(fw.stagedProposal),
+          },
+        ],
+        degree: 0,
+      });
+
+      if (fw.targetNuid && nodeMap.has(fw.targetNuid)) {
+        pushEdge({
+          source: fw.targetNuid,
+          target: fId,
+          kind: 'whisper_link',
+          axis: 'scope',
+          direction: 'forward',
+          relation: fw.kind === 'unlinked_mention' ? 'mentions_missing' : 'lexical_gap',
+        });
+      } else {
+        const ctxMatch = /^(?:Seed|Card)\s+"([^"]+)"/i.exec(fw.contextProse || '');
+        const candidateSeedId = ctxMatch?.[1] ? lemmaToNodeId.get(ctxMatch[1].trim().toLowerCase()) : null;
+        const anchorId =
+          (candidateSeedId && nodeMap.has(candidateSeedId) ? candidateSeedId : null) ??
+          (synsetIdToNodeId.has('entity.n.01') && nodeMap.has(synsetIdToNodeId.get('entity.n.01'))
+            ? synsetIdToNodeId.get('entity.n.01')
+            : visibleCards[0]?.nuid && nodeMap.has(visibleCards[0].nuid)
+              ? visibleCards[0].nuid
+              : null);
+        if (anchorId) {
+          pushEdge({
+            source: anchorId,
+            target: fId,
+            kind: 'whisper_link',
+            axis: 'scope',
+            direction: 'forward',
+            relation: fw.frequency ? `gap_x${fw.frequency}` : 'epistemic_gap',
+          });
+        }
+      }
+    }
+  }
+
+  for (const e of edges) {
+    const s = nodeMap.get(e.source);
+    const t = nodeMap.get(e.target);
+    if (s) s.degree += 1;
+    if (t) t.degree += 1;
+  }
+
+  const nodes = Array.from(nodeMap.values());
+
+  // 1. Precompute cycle-safe Taxonomy Tree for Yggdrasil Sunburst lens
+  const buildTaxonomyTree = () => {
+    const childrenByParent = new Map();
+    const roots = [];
+    if (cleanScope === 'unified' || cleanScope === 'lexicon') {
+      for (const syn of synsets) {
+        const nodeId = synsetIdToNodeId.get(syn.id) ?? syn.id;
+        if (!nodeMap.has(nodeId)) continue;
+        if (!syn.hypernymId || !synsetById.has(syn.hypernymId)) {
+          roots.push(syn);
+        } else {
+          const list = childrenByParent.get(syn.hypernymId) ?? [];
+          list.push(syn);
+          childrenByParent.set(syn.hypernymId, list);
+        }
+      }
+    }
+    const buildSynBranch = (syn, visited) => {
+      if (visited.has(syn.id)) return null;
+      const nextVisited = new Set(visited);
+      nextVisited.add(syn.id);
+      const nodeId = synsetIdToNodeId.get(syn.id) ?? syn.id;
+      const kmNode = nodeMap.get(nodeId);
+      const rawChildren = (childrenByParent.get(syn.id) ?? []).slice().sort((a, b) => a.lemma.localeCompare(b.lemma));
+      const children = [];
+      for (const childSyn of rawChildren) {
+        const sub = buildSynBranch(childSyn, nextVisited);
+        if (sub) children.push(sub);
+      }
+      const leafWeight =
+        children.length > 0 ? children.reduce((acc, c) => acc + c.leafWeight, 0) : 1;
+      return {
+        id: nodeId,
+        nodeId,
+        label: kmNode?.label ?? syn.lemma,
+        sig: kmNode?.sig ?? syn.sig,
+        category: kmNode?.category ?? sigMetaFor(syn.sig).category,
+        pos: syn.pos,
+        kind: kmNode?.kind ?? 'synset',
+        isStub: Boolean(kmNode?.isStub),
+        whisperCount: kmNode?.whisperCount ?? 0,
+        completenessPct: kmNode?.completenessPct ?? 100,
+        meronymCount: syn.meronymPartIds?.length ?? 0,
+        leafWeight,
+        children,
+      };
+    };
+
+    const topChildren = [];
+    for (const rSyn of roots.sort((a, b) => a.lemma.localeCompare(b.lemma))) {
+      const br = buildSynBranch(rSyn, new Set());
+      if (br) topChildren.push(br);
+    }
+
+    const vaultOnlyCards = nodes.filter((n) => n.kind === 'card');
+    if (vaultOnlyCards.length > 0) {
+      const bySig = new Map();
+      for (const cNode of vaultOnlyCards) {
+        const list = bySig.get(cNode.sig) ?? [];
+        list.push(cNode);
+        bySig.set(cNode.sig, list);
+      }
+      const vaultSigBranches = [];
+      for (const [sig, list] of Array.from(bySig.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+        const sMeta = sigMetaFor(sig);
+        const leafChildren = list.map((cNode) => ({
+          id: cNode.id,
+          nodeId: cNode.id,
+          label: cNode.label,
+          sig: cNode.sig,
+          category: cNode.category,
+          pos: null,
+          kind: 'card',
+          isStub: cNode.hasTbd,
+          whisperCount: cNode.whisperCount,
+          completenessPct: cNode.completenessPct,
+          meronymCount: 0,
+          leafWeight: 1,
+          children: [],
+        }));
+        vaultSigBranches.push({
+          id: `vault-sig:${sig}`,
+          nodeId: null,
+          label: `${sig} • ${sMeta.label}`,
+          sig,
+          category: sMeta.category,
+          pos: null,
+          kind: 'group',
+          isStub: false,
+          whisperCount: list.reduce((a, b) => a + b.whisperCount, 0),
+          completenessPct: Math.round(list.reduce((a, b) => a + b.completenessPct, 0) / list.length),
+          meronymCount: 0,
+          leafWeight: leafChildren.reduce((a, b) => a + b.leafWeight, 0),
+          children: leafChildren,
+        });
+      }
+      if (cleanScope === 'vault') {
+        return {
+          id: 'root:vault',
+          nodeId: null,
+          label: 'Vault Knowledge',
+          sig: 'RUNE',
+          category: 'General Purpose',
+          pos: null,
+          kind: 'root',
+          isStub: false,
+          whisperCount: vaultSigBranches.reduce((a, b) => a + b.whisperCount, 0),
+          completenessPct: 100,
+          meronymCount: 0,
+          leafWeight: Math.max(1, vaultSigBranches.reduce((a, b) => a + b.leafWeight, 0)),
+          children: vaultSigBranches,
+        };
+      }
+      topChildren.push({
+        id: 'root:vault-cards',
+        nodeId: null,
+        label: 'Vault Cards',
+        sig: 'RUNE',
+        category: 'General Purpose',
+        pos: null,
+        kind: 'group',
+        isStub: false,
+        whisperCount: vaultSigBranches.reduce((a, b) => a + b.whisperCount, 0),
+        completenessPct: 100,
+        meronymCount: 0,
+        leafWeight: vaultSigBranches.reduce((a, b) => a + b.leafWeight, 0),
+        children: vaultSigBranches,
+      });
+    }
+
+    return {
+      id: 'root:odin',
+      nodeId: null,
+      label: cleanScope === 'lexicon' ? 'Yggdrasil Lexicon' : 'Odin Knowledge',
+      sig: 'RUNE',
+      category: 'General Purpose',
+      pos: null,
+      kind: 'root',
+      isStub: false,
+      whisperCount: topChildren.reduce((a, b) => a + b.whisperCount, 0),
+      completenessPct: 100,
+      meronymCount: 0,
+      leafWeight: Math.max(1, topChildren.reduce((a, b) => a + b.leafWeight, 0)),
+      children: topChildren,
+    };
+  };
+
+  // 2. Precompute SIG Atlas clusters
+  const sigAtlasMap = new Map();
+  for (const n of nodes) {
+    let bucket = sigAtlasMap.get(n.sig);
+    if (!bucket) {
+      bucket = {
+        sig: n.sig,
+        label: n.sigLabel,
+        category: n.category,
+        cardCount: 0,
+        synsetCount: 0,
+        hybridCount: 0,
+        frontierCount: 0,
+        totalCount: 0,
+        whisperCount: 0,
+        stubCount: 0,
+        completenessSum: 0,
+        items: [],
+      };
+      sigAtlasMap.set(n.sig, bucket);
+    }
+    bucket.totalCount += 1;
+    if (n.kind === 'card') bucket.cardCount += 1;
+    else if (n.kind === 'synset') bucket.synsetCount += 1;
+    else if (n.kind === 'hybrid') bucket.hybridCount += 1;
+    else if (n.kind === 'frontier') bucket.frontierCount += 1;
+    bucket.whisperCount += n.whisperCount;
+    if (n.isStub || n.hasTbd) bucket.stubCount += 1;
+    bucket.completenessSum += n.completenessPct;
+    bucket.items.push({
+      id: n.id,
+      label: n.label,
+      kind: n.kind,
+      whisperCount: n.whisperCount,
+      completenessPct: n.completenessPct,
+      degree: n.degree,
+    });
+  }
+  const sigAtlas = Array.from(sigAtlasMap.values())
+    .map((b) => ({
+      sig: b.sig,
+      label: b.label,
+      category: b.category,
+      cardCount: b.cardCount,
+      synsetCount: b.synsetCount,
+      hybridCount: b.hybridCount,
+      frontierCount: b.frontierCount,
+      totalCount: b.totalCount,
+      whisperCount: b.whisperCount,
+      stubCount: b.stubCount,
+      avgCompletenessPct: b.totalCount > 0 ? Math.round(b.completenessSum / b.totalCount) : 0,
+      items: b.items.sort((a, b2) => b2.degree - a.degree).slice(0, 40),
+    }))
+    .sort((a, b) => b.totalCount - a.totalCount);
+
+  // 3. Precompute Cross-SIG Chord Matrix
+  const sigVolume = new Map();
+  for (const e of edges) {
+    const sSig = nodeMap.get(e.source)?.sig;
+    const tSig = nodeMap.get(e.target)?.sig;
+    if (!sSig || !tSig) continue;
+    sigVolume.set(sSig, (sigVolume.get(sSig) ?? 0) + 1);
+    sigVolume.set(tSig, (sigVolume.get(tSig) ?? 0) + 1);
+  }
+  const domains = sigAtlas
+    .slice()
+    .sort((a, b) => (sigVolume.get(b.sig) ?? 0) - (sigVolume.get(a.sig) ?? 0) || b.totalCount - a.totalCount)
+    .slice(0, 16)
+    .map((b) => ({
+      sig: b.sig,
+      label: b.label,
+      category: b.category,
+      nodeCount: b.totalCount,
+      edgeVolume: sigVolume.get(b.sig) ?? 0,
+    }));
+  const domainSigSet = new Set(domains.map((d) => d.sig));
+  const ribbonMap = new Map();
+  for (const e of edges) {
+    const sSig = nodeMap.get(e.source)?.sig;
+    const tSig = nodeMap.get(e.target)?.sig;
+    if (!sSig || !tSig || !domainSigSet.has(sSig) || !domainSigSet.has(tSig)) continue;
+    const [a, b] = sSig <= tSig ? [sSig, tSig] : [tSig, sSig];
+    const rKey = `${a}::${b}`;
+    let rec = ribbonMap.get(rKey);
+    if (!rec) {
+      rec = { sourceSig: a, targetSig: b, count: 0, axisCounts: {}, sampleRelations: [] };
+      ribbonMap.set(rKey, rec);
+    }
+    rec.count += 1;
+    rec.axisCounts[e.axis] = (rec.axisCounts[e.axis] ?? 0) + 1;
+    if (rec.sampleRelations.length < 4 && !rec.sampleRelations.includes(e.relation)) {
+      rec.sampleRelations.push(e.relation);
+    }
+  }
+  const ribbons = Array.from(ribbonMap.values())
+    .map((r) => {
+      let dominantAxis = 'associative';
+      let bestCnt = -1;
+      for (const [ax, cnt] of Object.entries(r.axisCounts)) {
+        if (cnt > bestCnt) {
+          bestCnt = cnt;
+          dominantAxis = ax;
+        }
+      }
+      return {
+        sourceSig: r.sourceSig,
+        targetSig: r.targetSig,
+        count: r.count,
+        dominantAxis,
+        axes: r.axisCounts,
+        sampleRelations: r.sampleRelations,
+      };
+    })
+    .sort((a, b) => b.count - a.count);
+
+  const summary = {
+    totalNodes: nodes.length,
+    totalEdges: edges.length,
+    cardCount: nodes.filter((n) => n.kind === 'card').length,
+    synsetCount: nodes.filter((n) => n.kind === 'synset').length,
+    hybridCount: nodes.filter((n) => n.kind === 'hybrid').length,
+    frontierCount: nodes.filter((n) => n.kind === 'frontier').length,
+    activeSigCount: sigAtlas.length,
+    sealedCount: nodes.filter((n) => n.boundaryState === 'sealed' || n.boundaryState === 'isolated').length,
+    whisperNodesCount: nodes.filter((n) => n.whisperCount > 0).length,
+    avgDegree: nodes.length > 0 ? Math.round((edges.length * 20) / nodes.length) / 10 : 0,
+    observer,
+    role,
+    scope: cleanScope,
+  };
+
+  return {
+    summary,
+    nodes,
+    edges,
+    taxonomyTree: buildTaxonomyTree(),
+    sigAtlas,
+    chordMatrix: { domains, ribbons },
+  };
+}
+
+const WHISPER_SAFETY = {
+  maxActiveWhispers: 150,
+  minCooldownMs: 1500,
+  maxCooldownMs: 30_000,
+  defaultCooldownMs: 3500,
+  maxPerRunCap: 25,
+  defaultMaxPerRun: 5,
+  heapGuardMb: 76,
+  maxConsecutiveErrors: 2,
+};
+
+function clampInt(val, min, max, fallback) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function getWhisperRunnerStatus() {
+  const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+  return {
+    running: whisperRunner.running,
+    inFlight: whisperRunner.inFlight,
+    cooldownMs: whisperRunner.cooldownMs,
+    maxPerRun: whisperRunner.maxPerRun,
+    processedInRun: whisperRunner.processedInRun,
+    succeededInRun: whisperRunner.succeededInRun,
+    consecutiveErrors: whisperRunner.consecutiveErrors,
+    approvalMode: whisperRunner.approvalMode,
+    kindFilter: whisperRunner.kindFilter,
+    modelName: whisperRunner.modelName,
+    endpointUrl: whisperRunner.endpointUrl,
+    currentWhisperId: whisperRunner.currentWhisperId,
+    currentTerm: whisperRunner.currentTerm,
+    lastRunAt: whisperRunner.lastRunAt,
+    pauseReason: whisperRunner.pauseReason,
+    heapUsedMb,
+    heapGuardMb: WHISPER_SAFETY.heapGuardMb,
+    stagedCount: state.stagedWhisperProposals.size,
+    recentLog: whisperRunner.recentLog.slice(0, 12),
+  };
+}
+
+function pushWhisperLog(entry) {
+  whisperRunner.recentLog.unshift({
+    at: new Date().toISOString(),
+    ...entry,
+  });
+  if (whisperRunner.recentLog.length > 20) whisperRunner.recentLog.length = 20;
+}
+
+function escapeWhisperAttr(raw, maxLen = 200) {
+  return String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/"/g, "'")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function parseWhisperRecord(w) {
+  const msg = String(w?.message ?? '');
+  let kind = 'general';
+  let term = '';
+  let field = '';
+  let fieldLabel = '';
+  let fieldType = '';
+  let templateId = '';
+  let question = '';
+  let contextProse = '';
+  let frequency = 0;
+  let source = '';
+  let synsetId = '';
+  let reason = '';
+  let targetRef = '';
+  let depth = 0;
+  let linksTo = [];
+  let examples = [];
+
+  const lexMatch =
+    /^\[LEXICAL_GAP\]\s*term="([^"]*)"(?:\s*\|\s*question="([^"]*)")?(?:\s*\|\s*context="([^"]*)")?(?:\s*\|\s*freq="(\d+)")?(?:\s*\|\s*source="([^"]*)")?/i.exec(
+      msg,
+    );
+  const sigFieldMatch =
+    /^\[SIG_FIELD\]\s*template="([^"]*)"\s*\|\s*field="([^"]*)"(?:\s*\|\s*label="([^"]*)")?(?:\s*\|\s*type="([^"]*)")?(?:\s*\|\s*question="([^"]*)")?(?:\s*\|\s*links="([^"]*)")?(?:\s*\|\s*examples="([^"]*)")?/i.exec(
+      msg,
+    );
+  const synMatch =
+    /^\[SYNSET_GAP\]\s*synset="([^"]*)"\s*\|\s*field="([^"]*)"(?:\s*\|\s*reason="([^"]*)")?(?:\s*\|\s*question="([^"]*)")?/i.exec(
+      msg,
+    );
+  const unlinkedMatch =
+    /^\[UNLINKED\]\s*target="([^"]*)"(?:\s*\|\s*depth="(\d+)")?(?:\s*\|\s*links="([^"]*)")?(?:\s*\|\s*question="([^"]*)")?/i.exec(
+      msg,
+    );
+  const tbdMatch = /^\[TBD_FIELD\]\s*field="([^"]*)"(?:\s*\|\s*question="([^"]*)")?/i.exec(msg);
+  const contraMatch =
+    /^\[CONTRADICTION\]\s*target="([^"]*)"(?:\s*\|\s*conflict="([^"]*)")?(?:\s*\|\s*question="([^"]*)")?/i.exec(msg);
+
+  if (lexMatch) {
+    kind = 'lexical_gap';
+    term = lexMatch[1] ?? '';
+    question = lexMatch[2] ?? '';
+    contextProse = lexMatch[3] ?? '';
+    frequency = Number(lexMatch[4] ?? 0) || 0;
+    source = lexMatch[5] ?? '';
+  } else if (sigFieldMatch) {
+    kind = 'missing_sig_field';
+    templateId = sigFieldMatch[1] ?? '';
+    field = sigFieldMatch[2] ?? '';
+    fieldLabel = sigFieldMatch[3] ?? field;
+    fieldType = sigFieldMatch[4] ?? 'text';
+    question = sigFieldMatch[5] ?? '';
+    linksTo = (sigFieldMatch[6] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    examples = (sigFieldMatch[7] ?? '').split(';').map((s) => s.trim()).filter(Boolean);
+  } else if (synMatch) {
+    kind = 'synset_enrichment';
+    synsetId = synMatch[1] ?? '';
+    field = synMatch[2] ?? 'definition';
+    reason = synMatch[3] ?? '';
+    question = synMatch[4] ?? '';
+  } else if (unlinkedMatch) {
+    kind = 'unlinked_mention';
+    targetRef = unlinkedMatch[1] ?? '';
+    term = targetRef;
+    depth = Number(unlinkedMatch[2] ?? 0) || 0;
+    linksTo = (unlinkedMatch[3] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    question = unlinkedMatch[4] ?? '';
+  } else if (tbdMatch) {
+    kind = 'tbd_field';
+    field = tbdMatch[1] ?? '';
+    question = tbdMatch[2] ?? '';
+  } else if (contraMatch) {
+    kind = 'contradiction';
+    targetRef = contraMatch[1] ?? '';
+    term = contraMatch[2] ?? targetRef;
+    question = contraMatch[3] ?? '';
+  } else {
+    question = msg;
+  }
+
+  const world = state.engine.store.getWorld('default');
+  const targetCard = w?.targetNuid ? world.cards.get(w.targetNuid) : undefined;
+  let templateTitle = '';
+  let fieldDescription = '';
+  let cardSig = targetCard?.sig ?? null;
+
+  if (targetCard && field && (kind === 'missing_sig_field' || kind === 'tbd_field')) {
+    const ownerTpl = templateId || targetCard.templateId || targetCard.sig;
+    const tplObj = getTemplateById(ownerTpl) ?? getDefaultTemplateForSig(targetCard.sig);
+    templateId = templateId || tplObj?.id || targetCard.sig;
+    templateTitle = tplObj?.title ?? templateId;
+    const resolved = resolveTemplateField(ownerTpl, field);
+    if (resolved) {
+      fieldLabel = fieldLabel || resolved.field.label;
+      fieldType = fieldType || resolved.field.type;
+      fieldDescription = resolved.field.description ?? '';
+      if (linksTo.length === 0 && resolved.field.links_to?.length) {
+        linksTo = [...resolved.field.links_to];
+      }
+      if (examples.length === 0 && resolved.field.examples?.length) {
+        examples = resolved.field.examples.slice(0, 3);
+      }
+      if (!question && resolved.field.questions?.length) {
+        question = resolved.field.questions[0];
+      }
+    }
+  }
+
+  let synsetLemma = '';
+  let synsetPos = '';
+  let synsetSig = '';
+  if (kind === 'synset_enrichment' && synsetId) {
+    const syn = getDefaultYggdrasilLexicon().getSynset(synsetId);
+    if (syn) {
+      synsetLemma = syn.lemma;
+      synsetPos = syn.pos;
+      synsetSig = syn.sig;
+      term = syn.lemma;
+      contextProse = syn.gloss;
+    } else {
+      term = synsetId;
+    }
+  }
+
+  return {
+    id: w.id,
+    kind,
+    term,
+    field,
+    fieldLabel: fieldLabel || field,
+    fieldType: fieldType || 'text',
+    templateId,
+    templateTitle,
+    fieldDescription,
+    question,
+    contextProse,
+    frequency,
+    source,
+    synsetId,
+    synsetPos,
+    synsetSig,
+    reason,
+    targetRef,
+    depth,
+    linksTo,
+    examples,
+    cardSig,
+    targetNuid: w.targetNuid ?? null,
+    targetTitle: targetCard?.title ?? (synsetLemma || null),
+    actor: w.actor,
+    tick: w.tick,
+    dismissed: Boolean(w.dismissed),
+    message: msg,
+    stagedProposal: state.stagedWhisperProposals.get(w.id) ?? null,
+  };
+}
+
+function getActiveParsedWhispers() {
+  const raw = state.engine.queries.whispers.list({ includeDismissed: false });
+  return raw.map(parseWhisperRecord).reverse();
+}
+
+function dismissLexicalWhisperForTerm(rawTerm, actor = 'creator:odin') {
+  const clean = String(rawTerm ?? '').trim().toLowerCase();
+  if (!clean) return false;
+  const wid = `whisper:lex:${clean}`;
+  const world = state.engine.store.getWorld('default');
+  state.stagedWhisperProposals.delete(wid);
+  const existing = world.whispers.get(wid);
+  if (existing && !existing.dismissed) {
+    return state.engine.commands.whisper.dismiss({ actor, whisperId: wid });
+  }
+  return false;
+}
+
+function harvestWhispersFromText(
+  text,
+  { targetNuid = undefined, maxNew = 8, observer = 'yggdrasil:gap-scanner', allowReviveDismissed = false } = {},
+) {
+  const cleanText = String(text ?? '').trim();
+  if (!cleanText || !state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  const lexicon = getDefaultYggdrasilLexicon();
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const created = [];
+  const sentences = segmentProseSentences(cleanText).slice(0, 24);
+  for (const sent of sentences) {
+    if (created.length >= maxNew || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    const rawToks = sent
+      .toLowerCase()
+      .replace(/@[a-z_]+(?::[a-z0-9_.-]+)?/gi, ' ')
+      .split(/[^a-z]+/)
+      .filter((t) => /^[a-z][a-z-]{2,26}$/.test(t) && !CHAT_STOPWORDS.has(t));
+    for (const tok of rawToks) {
+      if (created.length >= maxNew || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+      const wid = `whisper:lex:${tok}`;
+      const existing = world.whispers.get(wid);
+      if (existing && (!existing.dismissed || !allowReviveDismissed)) continue;
+      if (lexicon.lookupWordProfile(tok, { contextText: sent })) continue;
+      if (findCardByRef(world, tok)) continue;
+      const gap = lexicon.detectLexicalKnowledgeGap(tok, { contextText: sent });
+      if (!gap.isGap) continue;
+      const q = escapeWhisperAttr(gap.tbdQuestions?.[0] ?? `Define "${tok}" for Yggdrasil`, 140);
+      const ctx = escapeWhisperAttr(sent, 200);
+      const raised = state.engine.commands.whisper.raise({
+        id: wid,
+        actor: observer,
+        ...(targetNuid ? { targetNuid } : {}),
+        message: `[LEXICAL_GAP] term="${tok}" | question="${q}" | context="${ctx}" | source="chat"`,
+      });
+      activeCount += 1;
+      created.push(parseWhisperRecord(raised));
+    }
+  }
+  return created;
+}
+
+function harvestTbdFieldWhispers(observer = 'creator:odin', role = 'creator', maxNew = 12, targetNuid = undefined) {
+  if (!state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const frontier = state.engine.queries.tbd.frontier({ observer, role });
+  const created = [];
+  for (const item of frontier) {
+    if (created.length >= maxNew || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    if (targetNuid && item.nuid !== targetNuid) continue;
+    const wid = `whisper:tbd:${item.nuid}:${item.field}`;
+    const sigWid = `whisper:sig:${item.nuid}:${item.field}`;
+    if (world.whispers.has(wid) || world.whispers.has(sigWid)) continue;
+    const q = escapeWhisperAttr(item.question ?? `Resolve [TBD] field "${item.field}"`, 180);
+    const raised = state.engine.commands.whisper.raise({
+      id: wid,
+      actor: 'odin:tbd-frontier',
+      targetNuid: item.nuid,
+      message: `[TBD_FIELD] field="${escapeWhisperAttr(item.field, 80)}" | question="${q}"`,
+    });
+    activeCount += 1;
+    created.push(parseWhisperRecord(raised));
+  }
+  return created;
+}
+
+function harvestMissingSigFieldWhispers(
+  observer = 'creator:odin',
+  role = 'creator',
+  { maxPerCard = 4, maxTotal = 20, targetNuid = undefined } = {},
+) {
+  if (!state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const scan = state.engine.queries.tbd.epistemicGaps({
+    observer,
+    role,
+    ...(targetNuid ? { targetNuid } : {}),
+    maxPerCard,
+    maxTotal,
+  });
+  const created = [];
+  for (const gap of scan.missingTemplateFields) {
+    if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
+    const legacyWid = `whisper:tbd:${gap.cardNuid}:${gap.fieldKey}`;
+    if (world.whispers.has(wid) || world.whispers.has(legacyWid)) continue;
+    const q = escapeWhisperAttr(gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`, 200);
+    const linksStr = escapeWhisperAttr((gap.linksTo ?? []).join(','), 80);
+    const exStr = escapeWhisperAttr((gap.examples ?? []).slice(0, 2).join('; '), 120);
+    const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${q}" | links="${linksStr}" | examples="${exStr}"`;
+    const raised = state.engine.commands.whisper.raise({
+      id: wid,
+      actor: 'odin:sig-scanner',
+      targetNuid: gap.cardNuid,
+      message: msg,
+    });
+    activeCount += 1;
+    created.push(parseWhisperRecord(raised));
+  }
+  return created;
+}
+
+function harvestUnlinkedMentionWhispers(
+  observer = 'creator:odin',
+  role = 'creator',
+  { maxTotal = 10, targetNuid = undefined } = {},
+) {
+  if (!state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const scan = state.engine.queries.tbd.epistemicGaps({
+    observer,
+    role,
+    ...(targetNuid ? { targetNuid } : {}),
+    maxTotal,
+  });
+  const created = [];
+  for (const item of scan.unlinkedMentions) {
+    if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;
+    if (world.whispers.has(wid)) continue;
+    const tSafe = escapeWhisperAttr(item.targetRef, 64);
+    const qSafe = escapeWhisperAttr(item.question, 200);
+    const raised = state.engine.commands.whisper.raise({
+      id: wid,
+      actor: 'odin:frontier-mapper',
+      targetNuid: item.sourceNuid,
+      message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"`,
+    });
+    activeCount += 1;
+    created.push(parseWhisperRecord(raised));
+  }
+  return created;
+}
+
+function harvestSynsetEnrichmentWhispers(
+  observer = 'creator:odin',
+  role = 'creator',
+  { maxTotal = 10, includeIncompleteMeronyms = true } = {},
+) {
+  if (!state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const lexicon = getDefaultYggdrasilLexicon();
+  const visibleCards = state.engine.queries.card.list({ observer, role });
+  const scan = scanLexicalSeedAndGlossGaps(lexicon, visibleCards, {
+    maxSynsetGaps: maxTotal * 2,
+    maxGlossGaps: 0,
+    includeSeedGlosses: false,
+    includeVaultProse: false,
+    includeIncompleteMeronyms,
+  });
+  const created = [];
+  for (const gap of scan.synsetGaps) {
+    if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    const wid = `whisper:syn:${gap.synsetId}:${gap.field}`;
+    if (world.whispers.has(wid)) continue;
+    const qSafe = escapeWhisperAttr(gap.question, 200);
+    const raised = state.engine.commands.whisper.raise({
+      id: wid,
+      actor: 'yggdrasil:synset-auditor',
+      message: `[SYNSET_GAP] synset="${escapeWhisperAttr(gap.synsetId, 60)}" | field="${gap.field}" | reason="${gap.reason}" | question="${qSafe}"`,
+    });
+    activeCount += 1;
+    created.push(parseWhisperRecord(raised));
+  }
+  return created;
+}
+
+function harvestSeededGlossClosureWhispers(
+  observer = 'creator:odin',
+  role = 'creator',
+  { maxTotal = 15, includeSeedGlosses = true, includeVaultProse = true } = {},
+) {
+  if (!state?.engine) return [];
+  const world = state.engine.store.getWorld('default');
+  let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+  if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
+
+  const lexicon = getDefaultYggdrasilLexicon();
+  const visibleCards = state.engine.queries.card.list({ observer, role });
+  const scan = scanLexicalSeedAndGlossGaps(lexicon, visibleCards, {
+    maxSynsetGaps: 0,
+    maxGlossGaps: maxTotal * 3,
+    includeSeedGlosses,
+    includeVaultProse,
+  });
+  const created = [];
+  for (const gap of scan.glossClosureGaps) {
+    if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    const wid = `whisper:lex:${gap.term}`;
+    if (world.whispers.has(wid)) continue;
+    const qSafe = escapeWhisperAttr(gap.question, 180);
+    const ctxSafe = escapeWhisperAttr(gap.sampleContext, 200);
+    const srcSafe = escapeWhisperAttr(gap.sources.join('+'), 40);
+    const raised = state.engine.commands.whisper.raise({
+      id: wid,
+      actor: 'yggdrasil:gloss-closure',
+      message: `[LEXICAL_GAP] term="${gap.term}" | question="${qSafe}" | context="${ctxSafe}" | freq="${gap.frequency}" | source="${srcSafe}"`,
+    });
+    activeCount += 1;
+    created.push(parseWhisperRecord(raised));
+  }
+  return created;
+}
+
+function setStagedWhisperProposal(whisperId, payload) {
+  if (state.stagedWhisperProposals.size >= 150 && !state.stagedWhisperProposals.has(whisperId)) {
+    const firstKey = state.stagedWhisperProposals.keys().next().value;
+    if (firstKey) state.stagedWhisperProposals.delete(firstKey);
+  }
+  state.stagedWhisperProposals.set(whisperId, payload);
+}
+
+async function resolveSingleWhisperWithLm(whisperId, config) {
+  if (whisperRunner.inFlight) {
+    return { ok: false, busy: true, whisperId, status: 'busy', error: 'An LM whisper request is already in flight.' };
+  }
+  const world = state.engine.store.getWorld('default');
+  const raw = world.whispers.get(whisperId);
+  if (!raw || raw.dismissed) {
+    return { ok: false, whisperId, status: 'missing', error: `Whisper "${whisperId}" not found or already dismissed.` };
+  }
+  const parsed = parseWhisperRecord(raw);
+  const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+  if (heapUsedMb >= WHISPER_SAFETY.heapGuardMb) {
+    const msg = `Heap guard triggered (${heapUsedMb} MB >= ${WHISPER_SAFETY.heapGuardMb} MB cap)`;
+    pushWhisperLog({ whisperId, term: parsed.term || parsed.field, status: 'paused_heap', error: msg });
+    return { ok: false, heapGuard: true, whisperId, status: 'paused_heap', error: msg };
+  }
+
+  const endpointUrl = String(config.endpointUrl ?? '').trim();
+  const modelName = String(config.modelName ?? 'qwen2.5:0.5b').trim() || 'qwen2.5:0.5b';
+  const apiFormat = config.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+  const approvalMode = config.approvalMode === 'auto-commit' ? 'auto-commit' : 'stage-review';
+  const observer = String(config.observer ?? 'creator:odin');
+
+  whisperRunner.inFlight = true;
+  whisperRunner.currentWhisperId = whisperId;
+  whisperRunner.currentTerm = parsed.term || parsed.field || whisperId;
+  whisperRunner.lastRunAt = new Date().toISOString();
+
+  try {
+    if (parsed.kind === 'lexical_gap' && parsed.term) {
+      const lex = getDefaultYggdrasilLexicon();
+      const stageOnly = approvalMode !== 'auto-commit';
+      const learned = await learnUnknownConceptLoop(parsed.term, {
+        contextProse: parsed.contextProse || undefined,
+        endpointUrl,
+        modelName,
+        apiFormat,
+        stageOnly,
+        timeoutMs: 45_000,
+      });
+
+      if (learned.status === 'already_known') {
+        state.engine.commands.whisper.dismiss({ actor: observer, whisperId });
+        state.stagedWhisperProposals.delete(whisperId);
+        syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+        pushWhisperLog({ whisperId, term: parsed.term, status: 'already_known' });
+        return { ok: true, whisperId, term: parsed.term, status: 'already_known', learned };
+      }
+
+      if (learned.status === 'staged_for_review') {
+        setStagedWhisperProposal(whisperId, {
+          kind: 'lexical_gap',
+          createdAt: new Date().toISOString(),
+          model: modelName,
+          mode: learned.mode,
+          proposal: {
+            lemma: learned.term,
+            pos: learned.pos ?? 'NOUN',
+            sig: learned.sig ?? 'CPT',
+            synsetId: learned.synsetId,
+            hypernym: learned.hypernym ?? 'entity',
+            definition: learned.definition ?? '',
+            meronyms: learned.meronyms ?? [],
+            synonyms: learned.synonyms ?? [],
+            contextProse: parsed.contextProse || '',
+          },
+        });
+        pushWhisperLog({ whisperId, term: parsed.term, status: 'staged_for_review', sig: learned.sig });
+        return { ok: true, whisperId, term: parsed.term, status: 'staged_for_review', learned };
+      }
+
+      if (learned.status === 'learned_and_committed') {
+        if (learned.sftRecord) appendRefineryRecord(learned.sftRecord);
+        const committedSyn = learned.synsetId ? lex.getSynset(learned.synsetId) : undefined;
+        let cardNuid = null;
+        if (committedSyn) {
+          cardNuid = materializeConceptCardIntoVault(committedSyn, { actor: observer, lexicon: lex });
+        }
+        state.engine.commands.whisper.dismiss({ actor: observer, whisperId });
+        state.stagedWhisperProposals.delete(whisperId);
+        syncWorldAndPersist({ saveVault: true, saveLexicon: true });
+        pushWhisperLog({ whisperId, term: parsed.term, status: 'learned_and_committed', sig: learned.sig, cardNuid });
+        return { ok: true, whisperId, term: parsed.term, status: 'learned_and_committed', learned, cardNuid };
+      }
+
+      const errMsg = learned.errorReason || (learned.violations ?? []).join('; ') || learned.status;
+      pushWhisperLog({ whisperId, term: parsed.term, status: learned.status, error: errMsg });
+      return { ok: false, whisperId, term: parsed.term, status: learned.status, error: errMsg, learned };
+    }
+
+    if ((parsed.kind === 'missing_sig_field' || parsed.kind === 'tbd_field') && parsed.targetNuid && parsed.field) {
+      const card = state.engine.queries.card.get({ nuid: parsed.targetNuid, observer: 'creator:odin', role: 'creator' });
+      if (!card) {
+        state.engine.commands.whisper.dismiss({ actor: observer, whisperId });
+        syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+        return { ok: true, whisperId, status: 'target_missing_dismissed' };
+      }
+      const ownerTpl = parsed.templateId || card.templateId || card.sig;
+      const tplObj = getTemplateById(ownerTpl) ?? getDefaultTemplateForSig(card.sig);
+      const resolvedField = resolveTemplateField(ownerTpl, parsed.field);
+      const gapObj = {
+        cardNuid: card.nuid,
+        cardTitle: card.title,
+        cardSig: card.sig,
+        templateId: tplObj?.id ?? ownerTpl,
+        templateTitle: tplObj?.title ?? card.sig,
+        fieldKey: parsed.field,
+        fieldPath: resolvedField?.path ?? parsed.field,
+        fieldLabel: resolvedField?.field.label ?? parsed.fieldLabel ?? parsed.field,
+        fieldType: resolvedField?.field.type ?? parsed.fieldType ?? 'text',
+        description: resolvedField?.field.description ?? parsed.fieldDescription ?? '',
+        questions:
+          resolvedField?.field.questions?.length
+            ? [...resolvedField.field.questions]
+            : parsed.question
+              ? [parsed.question]
+              : [`Provide ${parsed.fieldLabel || parsed.field} for ${card.title}.`],
+        examples: resolvedField?.field.examples ?? parsed.examples ?? [],
+        linksTo: resolvedField?.field.links_to ?? parsed.linksTo ?? [],
+        reason: parsed.kind === 'tbd_field' ? 'explicit_tbd' : 'missing_template_field',
+        priority: 80,
+      };
+      const ctx = state.engine.queries.context.loreContext({
+        focalNuid: card.nuid,
+        observer: 'creator:odin',
+        role: 'creator',
+        purpose: 'writing',
+      });
+      const resolved = await resolveTemplateFieldGapWithLoopback(gapObj, {
+        loreContextText: ctx.text,
+        endpointUrl,
+        modelName,
+        apiFormat,
+        timeoutMs: 45_000,
+      });
+      if (!resolved.ok) {
+        const errMsg = resolved.errorReason || 'LM could not resolve SIG template field';
+        pushWhisperLog({ whisperId, term: `${card.title}.${parsed.field}`, status: resolved.status, error: errMsg });
+        return { ok: false, whisperId, status: resolved.status, error: errMsg };
+      }
+      setStagedWhisperProposal(whisperId, {
+        kind: 'missing_sig_field',
+        createdAt: new Date().toISOString(),
+        model: modelName,
+        mode: resolved.mode,
+        proposal: {
+          targetNuid: card.nuid,
+          targetTitle: card.title,
+          cardSig: card.sig,
+          templateId: gapObj.templateId,
+          field: gapObj.fieldKey,
+          fieldLabel: gapObj.fieldLabel,
+          fieldType: gapObj.fieldType,
+          suggestedValue: resolved.suggestedValue,
+          listItems: resolved.listItems,
+          linkedTargets: resolved.linkedTargets,
+          linksTo: gapObj.linksTo,
+          confidence: resolved.confidence,
+          reasoning: resolved.reasoning,
+          linkCheckNote: resolved.linkCheckNote ?? '',
+          question: gapObj.questions[0] ?? parsed.question,
+        },
+      });
+      pushWhisperLog({ whisperId, term: `${card.title}.${gapObj.fieldLabel}`, status: 'staged_for_review', sig: card.sig });
+      return {
+        ok: true,
+        whisperId,
+        status: 'staged_for_review',
+        suggestedValue: resolved.suggestedValue,
+        linkedTargets: resolved.linkedTargets,
+      };
+    }
+
+    if (parsed.kind === 'synset_enrichment' && parsed.synsetId) {
+      const lex = getDefaultYggdrasilLexicon();
+      const syn = lex.getSynset(parsed.synsetId);
+      if (!syn) {
+        state.engine.commands.whisper.dismiss({ actor: observer, whisperId });
+        syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+        return { ok: true, whisperId, status: 'synset_missing_dismissed' };
+      }
+      const gapObj = {
+        synsetId: syn.id,
+        lemma: syn.lemma,
+        pos: syn.pos,
+        sig: syn.sig,
+        field: parsed.field || 'definition',
+        fieldLabel: parsed.field || 'definition',
+        question: parsed.question || `Enrich Yggdrasil synset "${syn.lemma}" (${syn.id}).`,
+        reason: parsed.reason || 'placeholder_stub',
+        currentGloss: syn.gloss,
+        priority: 80,
+      };
+      const enr = await enrichSynsetGapWithLoopback(syn, gapObj, {
+        endpointUrl,
+        modelName,
+        apiFormat,
+        timeoutMs: 45_000,
+      });
+      if (!enr.ok) {
+        const errMsg = enr.errorReason || `Synset enrichment ${enr.status}`;
+        pushWhisperLog({ whisperId, term: `${syn.lemma}.${gapObj.field}`, status: enr.status, error: errMsg });
+        return { ok: false, whisperId, status: enr.status, error: errMsg };
+      }
+      setStagedWhisperProposal(whisperId, {
+        kind: 'synset_enrichment',
+        createdAt: new Date().toISOString(),
+        model: modelName,
+        mode: enr.mode,
+        proposal: {
+          synsetId: syn.id,
+          lemma: syn.lemma,
+          pos: syn.pos,
+          sig: syn.sig,
+          field: gapObj.field,
+          definition: enr.definition ?? syn.gloss,
+          hypernym: enr.hypernym ?? '',
+          meronyms: enr.meronyms ?? [],
+          preconditions: enr.preconditions ?? [],
+          effects: enr.effects ?? [],
+          synonyms: enr.synonyms ?? [],
+          question: gapObj.question,
+        },
+      });
+      pushWhisperLog({ whisperId, term: `${syn.lemma}.${gapObj.field}`, status: 'staged_for_review', sig: syn.sig });
+      return { ok: true, whisperId, status: 'staged_for_review', synsetId: syn.id };
+    }
+
+    if (parsed.kind === 'unlinked_mention' && parsed.targetRef) {
+      const sourceCard = parsed.targetNuid
+        ? state.engine.queries.card.get({ nuid: parsed.targetNuid, observer: 'creator:odin', role: 'creator' })
+        : null;
+      const hintSigs = parsed.linksTo?.length ? parsed.linksTo.join(', ') : 'CPT, PER, ORG, LOC, MOD, REF, ITM, CUI, VEH, EVN';
+      const lmRes = await callRawLoopbackLm({
+        endpointUrl,
+        apiFormat,
+        modelName,
+        timeoutMs: 45_000,
+        systemPrompt:
+          'You classify an unlinked reference for an Odin knowledge card. Reply ONLY with compact JSON {"title":"...","sig":"...","relationVerb":"...","summary":"..."} or "UNKNOWN" if unknowable.',
+        prompt: [
+          `Unlinked Reference: [[${parsed.targetRef}]]`,
+          sourceCard ? `Referenced From: ${sourceCard.title} (${sourceCard.sig}) — ${String(sourceCard.content ?? '').slice(0, 220)}` : '',
+          `Allowed/Candidate SIGs: ${hintSigs}`,
+          `Question: ${parsed.question}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+      if (!lmRes.ok || /^unknown\b/i.test(lmRes.text)) {
+        const errMsg = lmRes.error || 'LM reported UNKNOWN for unlinked reference';
+        pushWhisperLog({ whisperId, term: parsed.targetRef, status: 'unlinked_unresolved', error: errMsg });
+        return { ok: false, whisperId, status: 'unlinked_unresolved', error: errMsg };
+      }
+      let parsedObj = null;
+      const jm = /\{[\s\S]*\}/.exec(lmRes.text);
+      if (jm) {
+        try {
+          parsedObj = JSON.parse(jm[0]);
+        } catch {
+          parsedObj = null;
+        }
+      }
+      const propTitle = String(parsedObj?.title ?? parsed.targetRef).trim().slice(0, 80) || parsed.targetRef;
+      const rawSig = String(parsedObj?.sig ?? parsed.linksTo?.[0] ?? '').trim().toUpperCase();
+      const propSig = ALL_RECOGNIZED_SIGILS[rawSig]
+        ? rawSig
+        : classifyTextSigOrFallback(propTitle, String(parsedObj?.summary ?? lmRes.text), parsed.linksTo?.[0] ?? 'CPT');
+      const propRel = String(parsedObj?.relationVerb ?? 'relates_to')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_]+/g, '_')
+        .slice(0, 32) || 'relates_to';
+      const propSummary = String(parsedObj?.summary ?? lmRes.text).trim().slice(0, 280);
+      if (!propSummary || /^unknown\b/i.test(propSummary)) {
+        return { ok: false, whisperId, status: 'unlinked_unresolved', error: 'Empty or UNKNOWN summary for unlinked mention.' };
+      }
+      setStagedWhisperProposal(whisperId, {
+        kind: 'unlinked_mention',
+        createdAt: new Date().toISOString(),
+        model: modelName,
+        mode: 'loopback-slm',
+        proposal: {
+          sourceNuid: parsed.targetNuid ?? null,
+          sourceTitle: parsed.targetTitle ?? null,
+          targetRef: parsed.targetRef,
+          depth: parsed.depth ?? 0,
+          title: propTitle,
+          sig: propSig,
+          relationVerb: propRel,
+          summary: propSummary,
+          question: parsed.question,
+        },
+      });
+      pushWhisperLog({ whisperId, term: `[[${propTitle}]]`, status: 'staged_for_review', sig: propSig });
+      return { ok: true, whisperId, status: 'staged_for_review', title: propTitle, sig: propSig };
+    }
+
+    return { ok: false, whisperId, status: 'unsupported_whisper_kind', error: 'Whisper has no actionable lexical term or SIG question.' };
+  } finally {
+    whisperRunner.inFlight = false;
+    whisperRunner.currentWhisperId = null;
+    whisperRunner.currentTerm = null;
+  }
+}
+
+function whisperAutoPriority(w) {
+  if (w.kind === 'missing_sig_field' || w.kind === 'tbd_field') return 300;
+  if (w.kind === 'synset_enrichment') return 220;
+  if (w.kind === 'lexical_gap') return 100 + Math.min(90, (w.frequency || 0) * 5);
+  if (w.kind === 'unlinked_mention') return 50;
+  return 0;
+}
+
+function pickNextAutoWhisper() {
+  const candidates = getActiveParsedWhispers().filter((w) => {
+    if (w.stagedProposal) return false;
+    if (whisperRunner.kindFilter === 'all') {
+      return (
+        w.kind === 'missing_sig_field' ||
+        w.kind === 'tbd_field' ||
+        w.kind === 'synset_enrichment' ||
+        w.kind === 'lexical_gap' ||
+        w.kind === 'unlinked_mention'
+      );
+    }
+    if (whisperRunner.kindFilter === 'missing_sig_field') {
+      return w.kind === 'missing_sig_field' || w.kind === 'tbd_field';
+    }
+    return w.kind === whisperRunner.kindFilter;
+  });
+  candidates.sort((a, b) => whisperAutoPriority(b) - whisperAutoPriority(a));
+  return candidates[0] ?? null;
+}
+
+function scheduleNextAutoWhisper(delayMs) {
+  if (!whisperRunner.running || whisperRunner.stopRequested) return;
+  if (whisperRunner.timer) {
+    clearTimeout(whisperRunner.timer);
+    whisperRunner.timer = null;
+  }
+  whisperRunner.timer = setTimeout(async () => {
+    whisperRunner.timer = null;
+    if (!whisperRunner.running || whisperRunner.stopRequested) return;
+    if (whisperRunner.processedInRun >= whisperRunner.maxPerRun) {
+      stopWhisperAutoRunner(`Completed batch cap (${whisperRunner.processedInRun}/${whisperRunner.maxPerRun})`);
+      return;
+    }
+    if (whisperRunner.inFlight) {
+      scheduleNextAutoWhisper(1000);
+      return;
+    }
+    const nextW = pickNextAutoWhisper();
+    if (!nextW) {
+      stopWhisperAutoRunner(
+        whisperRunner.processedInRun > 0
+          ? `Queue drained (${whisperRunner.succeededInRun}/${whisperRunner.processedInRun} resolved)`
+          : 'No un-staged eligible whispers remain',
+      );
+      return;
+    }
+
+    const res = await resolveSingleWhisperWithLm(nextW.id, {
+      endpointUrl: whisperRunner.endpointUrl,
+      apiFormat: whisperRunner.apiFormat,
+      modelName: whisperRunner.modelName,
+      approvalMode: whisperRunner.approvalMode,
+      observer: 'odin:whisper-auto',
+    });
+
+    whisperRunner.processedInRun += 1;
+    if (res.ok) {
+      whisperRunner.succeededInRun += 1;
+      whisperRunner.consecutiveErrors = 0;
+    } else {
+      whisperRunner.consecutiveErrors += 1;
+    }
+
+    if (res.heapGuard) {
+      stopWhisperAutoRunner(res.error);
+      return;
+    }
+    if (whisperRunner.consecutiveErrors >= WHISPER_SAFETY.maxConsecutiveErrors) {
+      stopWhisperAutoRunner(
+        `Circuit breaker paused after ${whisperRunner.consecutiveErrors} consecutive failures (${res.error ?? 'LM error'})`,
+      );
+      return;
+    }
+    if (whisperRunner.processedInRun >= whisperRunner.maxPerRun) {
+      stopWhisperAutoRunner(`Completed batch cap (${whisperRunner.processedInRun}/${whisperRunner.maxPerRun})`);
+      return;
+    }
+    if (whisperRunner.running && !whisperRunner.stopRequested) {
+      scheduleNextAutoWhisper(whisperRunner.cooldownMs);
+    }
+  }, Math.max(0, delayMs));
+}
+
+const WHISPER_BAD_HYPERNYMS = new Set([
+  'and', 'or', 'but', 'nor', 'yet', 'so', 'for', 'of', 'in', 'on', 'to', 'at', 'by', 'from', 'as', 'with',
+  'into', 'onto', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'the', 'a', 'an', 'this', 'that', 'these',
+  'those', 'it', 'its', 'they', 'them', 'their', 'we', 'he', 'she', 'who', 'which', 'what', 'type', 'kind', 'sort',
+  'form', 'item', 'thing', 'word', 'category', 'concept',
+]);
+const CLOSED_CLASS_WHISPER_POS = new Set(['PRON', 'ADP', 'CONJ', 'DET', 'INTJ', 'ADV']);
+
+function isDisallowedWhisperHypernym(cleanHyp, pos, lexicon) {
+  if (!cleanHyp || WHISPER_BAD_HYPERNYMS.has(cleanHyp)) return true;
+  if (!CLOSED_CLASS_WHISPER_POS.has(pos)) {
+    const syns = lexicon.lookupSynsetsForWord(cleanHyp);
+    if (syns.length > 0 && syns.every((s) => CLOSED_CLASS_WHISPER_POS.has(s.pos))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function approveStagedWhisperById(wid, { override = null, observer = 'creator:odin' } = {}) {
+  const staged = state.stagedWhisperProposals.get(wid);
+  if (!staged) {
+    return { ok: false, error: 'No staged proposal found' };
+  }
+  const lexicon = getDefaultYggdrasilLexicon();
+  const ov = override && typeof override === 'object' ? override : {};
+
+  if (staged.kind === 'lexical_gap') {
+    const p = { ...staged.proposal, ...ov };
+    const lemma = String(p.lemma ?? '').trim().toLowerCase();
+    const posRaw = String(p.pos ?? 'NOUN').trim().toUpperCase();
+    const pos = normalizeLexicalPos(posRaw) ?? 'NOUN';
+    const rootFallback = defaultRootSynsetForPos(pos);
+    const defaultHyp = rootFallback.split('.')[0] || 'entity';
+    const cleanHyp = String(p.hypernym ?? defaultHyp).trim().toLowerCase();
+    let parentId =
+      lexicon.getSynset(cleanHyp)?.id ??
+      lexicon.lookupSynsetsForWord(cleanHyp, pos)[0]?.id ??
+      (CLOSED_CLASS_WHISPER_POS.has(pos) ? lexicon.lookupSynsetsForWord(cleanHyp)[0]?.id : undefined);
+    if (
+      !parentId &&
+      cleanHyp &&
+      !isDisallowedWhisperHypernym(cleanHyp, pos, lexicon) &&
+      !['entity', 'act', 'state_property', defaultHyp, lemma].includes(cleanHyp) &&
+      /^[a-z][a-z_-]{1,22}$/.test(cleanHyp)
+    ) {
+      const parentCls = classifyEntitySig({ title: cleanHyp, body: String(p.definition ?? ''), pos });
+      const parentSig = parentCls.confidence >= 0.6 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT' ? parentCls.sig : undefined;
+      const pRes = lexicon.commitLexicalProposal({
+        lemma: cleanHyp,
+        pos,
+        gloss: `Taxonomic category containing concepts such as ${lemma}.`,
+        ...(parentSig ? { sig: parentSig } : {}),
+        hypernymId: rootFallback,
+        tags: ['auto-hypernym'],
+        materializeMeronymStubs: false,
+        actor: observer,
+        rationale: `Approved staged whisper hypernym for "${lemma}"`,
+      });
+      parentId = pRes.committedSynset?.id ?? rootFallback;
+    }
+    parentId = parentId ?? rootFallback;
+    const sigRaw = String(p.sig ?? '').trim().toUpperCase();
+    const commitRes = lexicon.commitLexicalProposal({
+      lemma,
+      pos,
+      gloss: String(p.definition ?? ''),
+      ...(sigRaw && sigRaw !== 'CPT' ? { sig: resolveRecognizedSigil(sigRaw, 'CPT') } : {}),
+      hypernymId: parentId,
+      meronymParts: Array.isArray(p.meronyms) ? p.meronyms : parseListInput(p.meronyms),
+      synonyms: Array.isArray(p.synonyms) ? p.synonyms : parseListInput(p.synonyms),
+      materializeMeronymStubs: false,
+      overwrite: true,
+      actor: observer,
+      rationale: `Approved staged whisper (${staged.model})`,
+    });
+    if (!commitRes.evaluation.ok || !commitRes.committedSynset) {
+      return { ok: false, error: commitRes.evaluation.reasons.join('; ') || 'Commit rejected' };
+    }
+    const syn = commitRes.committedSynset;
+    const cardNuid = materializeConceptCardIntoVault(syn, { actor: observer, lexicon });
+    appendRefineryRecord({
+      id: `sft-wh-${syn.lemma}-${Date.now().toString(36)}`,
+      format: 'sft',
+      source: 'whisper_approved',
+      system: 'Odin Yggdrasil Lexical Transducer: emit verified hypernym, definition, and meronyms for unknown concepts.',
+      prompt: `Define unknown concept "${syn.lemma}" for Yggdrasil lexical graph.`,
+      chosen: JSON.stringify({
+        word: syn.lemma,
+        pos: syn.pos,
+        sig: syn.sig,
+        hypernym: cleanHyp,
+        parentSynsetId: parentId,
+        definition: syn.gloss,
+        meronyms: lexicon.collectInheritedMeronyms ? lexicon.collectInheritedMeronyms(syn.id) : syn.meronymPartIds,
+      }),
+      metadata: { term: syn.lemma, synsetId: syn.id, sig: syn.sig, model: staged.model },
+    });
+    state.stagedWhisperProposals.delete(wid);
+    state.engine.commands.whisper.dismiss({ actor: observer, whisperId: wid });
+    return {
+      ok: true,
+      mutatedVault: true,
+      mutatedLexicon: true,
+      approvedItem: { whisperId: wid, kind: 'lexical_gap', synsetId: syn.id, sig: syn.sig, cardNuid },
+    };
+  }
+
+  if (staged.kind === 'missing_sig_field' || staged.kind === 'tbd_field') {
+    const p = { ...staged.proposal, ...ov };
+    const val = String(p.suggestedValue ?? '').trim();
+    if (!val) return { ok: false, error: 'Suggested field value cannot be empty' };
+    const world = state.engine.store.getWorld('default');
+    if (!world.cards.has(p.targetNuid)) {
+      return { ok: false, error: `Target card "${p.targetNuid}" no longer exists` };
+    }
+    state.engine.commands.card.update({
+      actor: observer,
+      nuid: p.targetNuid,
+      patch: { fields: { [p.field]: val } },
+      replaceFields: false,
+      mode: 'discovery',
+    });
+
+    const linkedNuids = [];
+    const followUpWhispers = [];
+    const targetNames = (Array.isArray(ov.linkedTargets) ? ov.linkedTargets : p.linkedTargets ?? [])
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    const relType =
+      String(p.field ?? '')
+        .replace(/^[a-z]{3,4}_/, '')
+        .replace(/[^a-z0-9_]+/gi, '_')
+        .slice(0, 28) || 'relates_to';
+    let activeWhisperCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+
+    for (const targetName of targetNames) {
+      const existingTarget = findCardByRef(world, targetName);
+      if (existingTarget && existingTarget.nuid !== p.targetNuid) {
+        if (!hasDuplicateLink(world, p.targetNuid, existingTarget.nuid, relType, 'forward', 'associative')) {
+          state.engine.commands.link.create({
+            actor: observer,
+            mode: 'discovery',
+            link: {
+              id: makeUniqueLinkId('lnk-wh'),
+              sourceNuid: p.targetNuid,
+              targetNuid: existingTarget.nuid,
+              relationshipType: relType,
+              direction: 'forward',
+              axis: 'associative',
+              isBidirectional: false,
+            },
+          });
+        }
+        linkedNuids.push(existingTarget.nuid);
+      } else if (!existingTarget && Array.isArray(p.linksTo) && p.linksTo.length > 0) {
+        const uWid = `whisper:unlinked:${slugifyToken(targetName)}`;
+        if (activeWhisperCount < WHISPER_SAFETY.maxActiveWhispers && !world.whispers.has(uWid)) {
+          const safeTarget = escapeWhisperAttr(targetName, 64);
+          const safeLinks = escapeWhisperAttr(p.linksTo.join(','), 60);
+          const safeQuestion = escapeWhisperAttr(
+            `Referenced by ${p.targetTitle}.${p.fieldLabel || p.field} (${p.linksTo.join('/')}). What is [[${targetName}]]?`,
+            190,
+          );
+          state.engine.commands.whisper.raise({
+            id: uWid,
+            actor: 'odin:sig-link-followup',
+            targetNuid: p.targetNuid,
+            message: `[UNLINKED] target="${safeTarget}" | depth="1" | links="${safeLinks}" | question="${safeQuestion}"`,
+          });
+          activeWhisperCount += 1;
+          followUpWhispers.push(uWid);
+        }
+      }
+    }
+
+    appendRefineryRecord({
+      id: `sft-sig-${slugifyToken(p.targetTitle)}-${Date.now().toString(36)}`,
+      format: 'sft',
+      source: 'whisper_sig_field_approved',
+      system: 'Odin Cognitive Transducer: answer targeted SIG template field question with optional linked entity targets.',
+      prompt: `${p.targetTitle} (${p.cardSig ?? 'CPT'}) • ${p.fieldLabel || p.field}: ${p.question}`,
+      chosen: JSON.stringify({
+        value: val,
+        linkedTargets: targetNames,
+        reasoning: p.reasoning ?? '',
+      }),
+      metadata: { targetNuid: p.targetNuid, field: p.field, templateId: p.templateId, model: staged.model },
+    });
+
+    state.stagedWhisperProposals.delete(wid);
+    state.engine.commands.whisper.dismiss({ actor: observer, whisperId: wid });
+    return {
+      ok: true,
+      mutatedVault: true,
+      mutatedLexicon: false,
+      approvedItem: { whisperId: wid, kind: staged.kind, nuid: p.targetNuid, field: p.field, linkedNuids, followUpWhispers },
+    };
+  }
+
+  if (staged.kind === 'synset_enrichment') {
+    const p = { ...staged.proposal, ...ov };
+    const syn = lexicon.getSynset(p.synsetId);
+    if (!syn) return { ok: false, error: `Synset "${p.synsetId}" not found` };
+    const nextGloss = String(p.definition ?? syn.gloss ?? '').trim();
+    const rootFallback = defaultRootSynsetForPos(syn.pos);
+    const rawHyp = String(p.hypernym ?? '').trim().toLowerCase();
+    const resolvedHyp =
+      (rawHyp &&
+        !isDisallowedWhisperHypernym(rawHyp, syn.pos, lexicon) &&
+        (lexicon.getSynset(rawHyp)?.id ??
+          lexicon.lookupSynsetsForWord(rawHyp, syn.pos)[0]?.id ??
+          (CLOSED_CLASS_WHISPER_POS.has(syn.pos) ? lexicon.lookupSynsetsForWord(rawHyp)[0]?.id : undefined))) ||
+      syn.hypernymId ||
+      rootFallback;
+    const dedupeStrList = (items) => {
+      const seen = new Set();
+      const out = [];
+      for (const x of items) {
+        const s = String(x ?? '').trim();
+        if (!s) continue;
+        const low = s.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
+        out.push(s);
+      }
+      return out;
+    };
+    const nextMeronyms = dedupeStrList([
+      ...(syn.meronymPartIds ?? []).map((pid) => lexicon.getSynset(pid)?.lemma ?? pid.replace(/\.(?:[nvrapcdi]|prn)\..*$/, '')),
+      ...(Array.isArray(p.meronyms) ? p.meronyms : parseListInput(p.meronyms)),
+    ]);
+    const nextSynonyms = dedupeStrList([
+      ...(syn.synonyms ?? []),
+      ...(Array.isArray(p.synonyms) ? p.synonyms : parseListInput(p.synonyms)),
+    ]);
+    const nextPre = dedupeStrList([
+      ...(syn.preconditions ?? []),
+      ...(Array.isArray(p.preconditions) ? p.preconditions : parseListInput(p.preconditions)),
+    ]);
+    const nextEff = dedupeStrList([
+      ...(syn.effects ?? []),
+      ...(Array.isArray(p.effects) ? p.effects : parseListInput(p.effects)),
+    ]);
+    const nextTags = (syn.tags ?? []).filter((t) => t !== 'auto-hypernym');
+    const commitRes = lexicon.commitLexicalProposal({
+      targetSynsetId: syn.id,
+      lemma: syn.lemma,
+      pos: syn.pos,
+      gloss: nextGloss,
+      sig: syn.sig,
+      hypernymId: resolvedHyp,
+      meronymParts: nextMeronyms,
+      synonyms: nextSynonyms,
+      antonyms: syn.antonyms,
+      inflections: syn.inflections,
+      holonyms: syn.holonymIds,
+      tags: nextTags,
+      contextCueTags: syn.contextCueTags,
+      ...(syn.arity !== undefined ? { arity: syn.arity } : {}),
+      ...(nextPre.length > 0 ? { preconditions: nextPre } : {}),
+      ...(nextEff.length > 0 ? { effects: nextEff } : {}),
+      materializeMeronymStubs: false,
+      overwrite: true,
+      actor: observer,
+      rationale: `Approved staged synset enrichment whisper (${staged.model})`,
+    });
+    if (!commitRes.evaluation.ok || !commitRes.committedSynset) {
+      return { ok: false, error: commitRes.evaluation.reasons.join('; ') || 'Synset commit rejected' };
+    }
+    const updatedSyn = commitRes.committedSynset;
+    const world = state.engine.store.getWorld('default');
+    const conceptId = formatConceptId(updatedSyn.lemma, 1);
+    if (syn.id.endsWith('.part') || syn.tags.includes('auto-hypernym') || world.cards.has(conceptId)) {
+      materializeConceptCardIntoVault(updatedSyn, { actor: observer, lexicon });
+    }
+    appendRefineryRecord({
+      id: `sft-syn-${updatedSyn.lemma}-${Date.now().toString(36)}`,
+      format: 'sft',
+      source: 'whisper_synset_enriched',
+      system: 'Odin Yggdrasil Enrichment: supply grounded gloss, meronyms, or preconditions for synset nodes.',
+      prompt: p.question || `Enrich synset "${updatedSyn.id}".`,
+      chosen: JSON.stringify({
+        synsetId: updatedSyn.id,
+        gloss: updatedSyn.gloss,
+        meronyms: nextMeronyms,
+        preconditions: nextPre,
+        effects: nextEff,
+      }),
+      metadata: { synsetId: updatedSyn.id, field: p.field, model: staged.model },
+    });
+    state.stagedWhisperProposals.delete(wid);
+    state.engine.commands.whisper.dismiss({ actor: observer, whisperId: wid });
+    return {
+      ok: true,
+      mutatedVault: true,
+      mutatedLexicon: true,
+      approvedItem: { whisperId: wid, kind: 'synset_enrichment', synsetId: updatedSyn.id, field: p.field },
+    };
+  }
+
+  if (staged.kind === 'unlinked_mention') {
+    const p = { ...staged.proposal, ...ov };
+    const title = String(p.title ?? p.targetRef ?? '').trim();
+    const summary = String(p.summary ?? '').trim();
+    if (!title || !summary) {
+      return { ok: false, error: 'Title and summary are required to materialize unlinked card' };
+    }
+    const world = state.engine.store.getWorld('default');
+    const safeSig = resolveRecognizedSigil(p.sig ?? 'CPT', 'CPT');
+    const existingCard = findCardByRef(world, title) ?? findCardByRef(world, p.targetRef);
+    const targetNuid = existingCard ? existingCard.nuid : allocateNextNuid(world, 'ODIN', safeSig, title, 'SYD');
+    if (!existingCard) {
+      state.engine.commands.card.create({
+        actor: observer,
+        mode: 'discovery',
+        card: {
+          nuid: targetNuid,
+          title,
+          sig: safeSig,
+          type: safeSig,
+          templateId: getDefaultTemplateForSig(safeSig)?.id,
+          tags: ['whisper-discovered', safeSig.toLowerCase()],
+          content: summary,
+          fields: {},
+        },
+      });
+    }
+    const relType = String(p.relationVerb ?? 'relates_to').trim() || 'relates_to';
+    if (
+      p.sourceNuid &&
+      world.cards.has(p.sourceNuid) &&
+      p.sourceNuid !== targetNuid &&
+      !hasDuplicateLink(world, p.sourceNuid, targetNuid, relType, 'forward', 'associative')
+    ) {
+      state.engine.commands.link.create({
+        actor: observer,
+        mode: 'discovery',
+        link: {
+          id: makeUniqueLinkId('lnk-wh'),
+          sourceNuid: p.sourceNuid,
+          targetNuid,
+          relationshipType: relType,
+          direction: 'forward',
+          axis: 'associative',
+          isBidirectional: false,
+        },
+      });
+    }
+    appendRefineryRecord({
+      id: `sft-unl-${slugifyToken(title)}-${Date.now().toString(36)}`,
+      format: 'sft',
+      source: 'whisper_unlinked_approved',
+      system: 'Odin Graph Discovery: classify and summarize unlinked [[entity]] references without runaway recursion.',
+      prompt: p.question || `Define unlinked reference [[${p.targetRef}]].`,
+      chosen: JSON.stringify({ title, sig: safeSig, relationVerb: relType, summary }),
+      metadata: { targetNuid, sourceNuid: p.sourceNuid, depth: p.depth ?? 0, model: staged.model },
+    });
+    state.stagedWhisperProposals.delete(wid);
+    state.engine.commands.whisper.dismiss({ actor: observer, whisperId: wid });
+    return {
+      ok: true,
+      mutatedVault: true,
+      mutatedLexicon: false,
+      approvedItem: { whisperId: wid, kind: 'unlinked_mention', nuid: targetNuid, sig: safeSig },
+    };
+  }
+
+  return { ok: false, error: `Unsupported staged whisper kind "${staged.kind}"` };
+}
+
+function currentDbUsage(world = state.engine.store.getWorld('default')) {
+  let cards = 0;
+  for (const c of world.cards.values()) {
+    if (c && !c.deleted) cards += 1;
+  }
+  let whispers = 0;
+  for (const w of world.whispers.values()) {
+    if (w && !w.dismissed) whispers += 1;
+  }
+  const links = world.links.length;
+  const synsets = getDefaultYggdrasilLexicon().size;
+  const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+  return { cards, synsets, links, whispers, heapUsedMb };
+}
+
+function buildStagedWhisperFactCheckInputs() {
+  const inputs = [];
+  for (const [wid, st] of state.stagedWhisperProposals.entries()) {
+    const pr = st?.proposal ?? {};
+    inputs.push({
+      whisperId: wid,
+      kind: st?.kind ?? 'lexical_gap',
+      targetNuid: pr.targetNuid,
+      synsetId: pr.synsetId,
+      lemma: pr.lemma,
+      pos: pr.pos,
+      sig: pr.sig ?? pr.cardSig,
+      hypernym: pr.hypernym,
+      definition: pr.definition,
+      field: pr.field,
+      suggestedValue: pr.suggestedValue,
+      title: pr.title ?? pr.targetTitle,
+    });
+  }
+  return inputs;
+}
+
+function runCanonReconciliationScan(observer = 'creator:odin', role = 'creator', options = {}) {
+  const world = state.engine.store.getWorld('default');
+  const visibleCards = state.engine.queries.card.list({ observer, role });
+  const lexicon = getDefaultYggdrasilLexicon();
+  const stagedWhispers = buildStagedWhisperFactCheckInputs();
+  const report = reconcileCanon({
+    cards: visibleCards,
+    links: world.links,
+    lexicon,
+    stagedWhispers,
+    dismissedIds: state.dismissedReconcileIds,
+    options,
+  });
+
+  state.reconciliationProposals = report.proposals;
+  state.reconciliationSummary = report.summary;
+  state.reconciliationLastScanAt = new Date().toISOString();
+
+  // Annotate staged whisper proposals so Whispers Queue surfaces contradictions/repairs inline
+  for (const st of state.stagedWhisperProposals.values()) {
+    delete st.factCheckStatus;
+    delete st.factCheckNotes;
+  }
+  for (const p of report.proposals) {
+    if (!p.sourceWhisperId) continue;
+    const st = state.stagedWhisperProposals.get(p.sourceWhisperId);
+    if (!st) continue;
+    st.factCheckStatus =
+      p.kind === 'contradiction_flag'
+        ? 'contradiction'
+        : p.payload.whisperAction === 'repair_hypernym'
+          ? 'bad_hypernym'
+          : 'resolved';
+    st.factCheckNotes = st.factCheckNotes ? [...st.factCheckNotes, p.summary] : [p.summary];
+  }
+
+  return {
+    ...report,
+    lastScanAt: state.reconciliationLastScanAt,
+    canUndo: (state.reconcileUndoStack?.length ?? 0) > 0,
+    lastUndoBatchId: state.reconcileUndoStack?.[0]?.batchId ?? null,
+  };
+}
+
+function applyReconciliationBatch({
+  proposalIds = null,
+  applyHighConfidence = false,
+  minConfidence = 0.85,
+  maxApply = 120,
+  caps = sleepCycleRunner.caps,
+  observer = 'creator:odin',
+  role = 'creator',
+} = {}) {
+  if (!state.reconciliationLastScanAt) {
+    runCanonReconciliationScan(observer, role);
+  }
+  const world = state.engine.store.getWorld('default');
+  const lexicon = getDefaultYggdrasilLexicon();
+  const wantedSet = Array.isArray(proposalIds) ? new Set(proposalIds.map(String)) : null;
+
+  const targets = state.reconciliationProposals.filter((p) => {
+    if (wantedSet) return wantedSet.has(p.id);
+    if (applyHighConfidence) return p.safeToAutoApply && p.confidence >= minConfidence;
+    return false;
+  }).slice(0, maxApply);
+
+  const preLexiconSnapshot = lexicon.exportSnapshot();
+  const batchId = `rec-${Date.now().toString(36)}-${++state.traceSeq}`;
+  const applied = [];
+  const skipped = [];
+  const errors = [];
+  let hadVaultMutations = false;
+  let hadLexiconMutations = false;
+
+  for (const p of targets) {
+    if (p.kind === 'contradiction_flag') {
+      skipped.push({ id: p.id, reason: 'Contradiction flags require manual resolution or Whisper review.' });
+      continue;
+    }
+    const capStatus = evaluateDatabaseCapStatus(currentDbUsage(world), caps);
+
+    if (p.kind === 'prune_stub' && p.payload.pruneSynsetId) {
+      if (lexicon.deleteSynset(p.payload.pruneSynsetId)) {
+        hadLexiconMutations = true;
+        applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+      }
+      continue;
+    }
+
+    if (p.kind === 'reparent_synset' && p.targetSynsetId && p.payload.nextHypernymId) {
+      const curSyn = lexicon.getSynset(p.targetSynsetId);
+      if (!curSyn) {
+        errors.push({ id: p.id, error: `Synset ${p.targetSynsetId} not found.` });
+        continue;
+      }
+      const cRes = lexicon.commitLexicalProposal({
+        targetSynsetId: curSyn.id,
+        lemma: curSyn.lemma,
+        pos: curSyn.pos,
+        gloss: curSyn.gloss,
+        ...(curSyn.sig && curSyn.sig !== 'CPT' ? { sig: curSyn.sig } : {}),
+        hypernymId: p.payload.nextHypernymId,
+        synonyms: curSyn.synonyms,
+        tags: curSyn.tags.filter((t) => t !== 'auto-hypernym'),
+        materializeMeronymStubs: false,
+        overwrite: true,
+        actor: observer,
+        rationale: `Canon reconciliation reparent -> ${p.payload.nextHypernymId}`,
+      });
+      if (!cRes.evaluation.ok) {
+        errors.push({ id: p.id, error: cRes.evaluation.reasons.join('; ') || 'Reparent rejected' });
+        continue;
+      }
+      hadLexiconMutations = true;
+      if (p.targetCardNuid && world.cards.has(p.targetCardNuid)) {
+        state.engine.commands.card.update({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          nuid: p.targetCardNuid,
+          patch: { fields: { cpt_hypernym: p.payload.nextHypernymId } },
+          replaceFields: false,
+        });
+        hadVaultMutations = true;
+      }
+      applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+      continue;
+    }
+
+    if (p.kind === 'reclassify_sig' && p.payload.nextSig) {
+      const nextSig = resolveRecognizedSigil(p.payload.nextSig, 'CPT');
+      const nextTplId = p.payload.nextTemplateId || getDefaultTemplateForSig(nextSig)?.id;
+      if (p.targetCardNuid && world.cards.has(p.targetCardNuid)) {
+        const card = world.cards.get(p.targetCardNuid);
+        if (card?.fields?.odin_sig_locked === 'true' || card?.fields?.odin_sig_locked === true) {
+          skipped.push({ id: p.id, reason: 'Card SIG is pinned/locked by user.' });
+          continue;
+        }
+        state.engine.commands.card.update({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          nuid: p.targetCardNuid,
+          patch: {
+            sig: nextSig,
+            type: nextSig,
+            ...(nextTplId ? { templateId: nextTplId } : {}),
+          },
+        });
+        hadVaultMutations = true;
+      }
+      if (p.targetSynsetId) {
+        const curSyn = lexicon.getSynset(p.targetSynsetId);
+        if (curSyn) {
+          const cRes = lexicon.commitLexicalProposal({
+            targetSynsetId: curSyn.id,
+            lemma: curSyn.lemma,
+            pos: curSyn.pos,
+            gloss: curSyn.gloss,
+            sig: nextSig,
+            hypernymId: curSyn.hypernymId,
+            synonyms: curSyn.synonyms,
+            tags: curSyn.tags,
+            materializeMeronymStubs: false,
+            overwrite: true,
+            actor: observer,
+            rationale: `Canon reconciliation re-SIG -> ${nextSig}`,
+          });
+          if (cRes.evaluation.ok) hadLexiconMutations = true;
+        }
+      }
+      applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle, nextSig });
+      continue;
+    }
+
+    if (p.kind === 'auto_link' && p.payload.link) {
+      if (!capStatus.canCreateLink) {
+        skipped.push({ id: p.id, reason: capStatus.reasons[0] || 'Link database cap reached.' });
+        continue;
+      }
+      const lnk = p.payload.link;
+      if (!world.cards.has(lnk.sourceNuid) || !world.cards.has(lnk.targetNuid)) {
+        skipped.push({ id: p.id, reason: 'Source or target card no longer exists.' });
+        continue;
+      }
+      const alreadyLinked =
+        hasDuplicateLink(world, lnk.sourceNuid, lnk.targetNuid, lnk.relationshipType, lnk.direction || 'forward', lnk.axis || 'associative') ||
+        world.links.some((l) => l.sourceNuid === lnk.targetNuid && l.targetNuid === lnk.sourceNuid);
+      if (alreadyLinked) {
+        skipped.push({ id: p.id, reason: 'Link already exists.' });
+        continue;
+      }
+      state.engine.commands.link.create({
+        actor: observer,
+        batchId,
+        mode: 'discovery',
+        link: {
+          id: makeUniqueLinkId('lnk-rec'),
+          sourceNuid: lnk.sourceNuid,
+          targetNuid: lnk.targetNuid,
+          relationshipType: lnk.relationshipType,
+          direction: lnk.direction || 'forward',
+          axis: lnk.axis || 'associative',
+          isBidirectional: lnk.direction === 'bidirectional',
+        },
+      });
+      hadVaultMutations = true;
+      applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+      continue;
+    }
+
+    if (p.kind === 'append_card_fact' && p.targetCardNuid && p.payload.appendField) {
+      const card = world.cards.get(p.targetCardNuid);
+      if (!card) continue;
+      const af = p.payload.appendField;
+      const curVal = card.fields?.[af.fieldKey];
+      let nextVal = af.value;
+      if (af.mode === 'merge_list') {
+        const curItems = Array.isArray(curVal)
+          ? curVal.map((x) => String(x ?? '').trim()).filter(Boolean)
+          : String(curVal ?? '')
+              .split(',')
+              .map((x) => x.trim())
+              .filter(Boolean);
+        const addItems = String(af.value ?? '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const seen = new Set(curItems.map((x) => x.toLowerCase()));
+        const merged = [...curItems];
+        for (const item of addItems) {
+          if (!seen.has(item.toLowerCase())) {
+            seen.add(item.toLowerCase());
+            merged.push(item);
+          }
+        }
+        nextVal = merged.join(', ');
+      } else if (af.mode === 'append_note' && typeof curVal === 'string' && curVal.trim()) {
+        nextVal = `${curVal.trim()}\n${af.value}`;
+      }
+      state.engine.commands.card.update({
+        actor: observer,
+        batchId,
+        mode: 'discovery',
+        nuid: card.nuid,
+        patch: { fields: { [af.fieldKey]: nextVal } },
+        replaceFields: false,
+      });
+      hadVaultMutations = true;
+      applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+      continue;
+    }
+
+    if (p.kind === 'whisper_fact_check' && p.sourceWhisperId) {
+      if (p.payload.whisperAction === 'dismiss_resolved') {
+        state.stagedWhisperProposals.delete(p.sourceWhisperId);
+        if (world.whispers.has(p.sourceWhisperId) && !world.whispers.get(p.sourceWhisperId)?.dismissed) {
+          state.engine.commands.whisper.dismiss({ actor: observer, whisperId: p.sourceWhisperId });
+          hadVaultMutations = true;
+        }
+        applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+      } else if (p.payload.whisperAction === 'repair_hypernym' && p.payload.nextHypernymLemma) {
+        const st = state.stagedWhisperProposals.get(p.sourceWhisperId);
+        if (st?.proposal) {
+          st.proposal.hypernym = p.payload.nextHypernymLemma;
+          delete st.factCheckStatus;
+          delete st.factCheckNotes;
+          applied.push({ id: p.id, kind: p.kind, targetTitle: p.targetTitle });
+        }
+      }
+    }
+  }
+
+  if (applied.length > 0 && (hadVaultMutations || hadLexiconMutations)) {
+    state.reconcileUndoStack.unshift({
+      batchId,
+      appliedCount: applied.length,
+      preLexiconSnapshot,
+      hadVaultMutations,
+      hadLexiconMutations,
+      appliedAt: new Date().toISOString(),
+    });
+    if (state.reconcileUndoStack.length > 10) state.reconcileUndoStack.length = 10;
+    syncWorldAndPersist({ reindex: true, saveVault: hadVaultMutations, saveLexicon: hadLexiconMutations });
+    recordTrace('Mimir Reconcile', 'applied', `Applied ${applied.length} reconciliation proposal(s) in batch ${batchId}.`);
+  }
+
+  const freshScan = runCanonReconciliationScan(observer, role);
+  return {
+    ok: errors.length === 0,
+    batchId: applied.length > 0 ? batchId : null,
+    applied,
+    skipped,
+    errors,
+    ...freshScan,
+  };
+}
+
+function undoLastReconciliationBatch({ batchId = null, observer = 'creator:odin', role = 'creator' } = {}) {
+  if (!state.reconcileUndoStack || state.reconcileUndoStack.length === 0) {
+    return { ok: false, error: 'No reconciliation batch to undo.' };
+  }
+  let idx = 0;
+  if (batchId) {
+    idx = state.reconcileUndoStack.findIndex((entry) => entry.batchId === batchId);
+    if (idx === -1) return { ok: false, error: `Batch "${batchId}" not found in reconciliation undo stack.` };
+  }
+  const [entry] = state.reconcileUndoStack.splice(idx, 1);
+  if (entry.hadVaultMutations) {
+    state.engine.commands.change.undo({
+      actor: observer,
+      targetId: entry.batchId,
+      cascade: true,
+    });
+  }
+  if (entry.hadLexiconMutations && entry.preLexiconSnapshot) {
+    resetDefaultYggdrasilLexicon(entry.preLexiconSnapshot);
+  }
+  syncWorldAndPersist({ reindex: true, saveVault: entry.hadVaultMutations, saveLexicon: entry.hadLexiconMutations });
+  recordTrace('Mimir Reconcile', 'undone', `Undid reconciliation batch "${entry.batchId}" (${entry.appliedCount} items).`);
+  const freshScan = runCanonReconciliationScan(observer, role);
+  return { ok: true, undoneBatchId: entry.batchId, ...freshScan };
+}
+
+function getSleepCycleStatus() {
+  const world = state.engine.store.getWorld('default');
+  const dbUsage = currentDbUsage(world);
+  const capStatus = evaluateDatabaseCapStatus(dbUsage, sleepCycleRunner.caps);
+  return {
+    running: sleepCycleRunner.running,
+    inFlight: sleepCycleRunner.inFlight,
+    commitPolicy: sleepCycleRunner.commitPolicy,
+    cooldownMs: sleepCycleRunner.cooldownMs,
+    maxCycles: sleepCycleRunner.maxCycles,
+    maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
+    highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
+    useLoopbackLm: sleepCycleRunner.useLoopbackLm,
+    modelName: sleepCycleRunner.modelName,
+    caps: { ...sleepCycleRunner.caps },
+    dbUsage,
+    capStatus,
+    stats: {
+      ...sleepCycleRunner.stats,
+      recentLog: sleepCycleRunner.stats.recentLog.slice(0, 15),
+    },
+  };
+}
+
+function pushSleepLog(entry) {
+  sleepCycleRunner.stats.recentLog.unshift({
+    at: new Date().toISOString(),
+    ...entry,
+  });
+  if (sleepCycleRunner.stats.recentLog.length > 25) sleepCycleRunner.stats.recentLog.length = 25;
+}
+
+async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'creator') {
+  if (sleepCycleRunner.inFlight || whisperRunner.inFlight) {
+    return { ok: false, busy: true, status: getSleepCycleStatus(), error: 'A background cycle or LM request is already in flight.' };
+  }
+  sleepCycleRunner.inFlight = true;
+  sleepCycleRunner.stats.lastCycleAt = new Date().toISOString();
+  try {
+    const world = state.engine.store.getWorld('default');
+    const preCap = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
+    if (preCap.heapExceeded) {
+      const msg = preCap.reasons[0] || 'Heap guard reached.';
+      stopSleepCycleRunner(msg);
+      pushSleepLog({ cycle: sleepCycleRunner.stats.cyclesRun + 1, action: 'paused_heap', detail: msg });
+      return { ok: false, heapGuard: true, status: getSleepCycleStatus(), error: msg };
+    }
+
+    const cycleNum = sleepCycleRunner.stats.cyclesRun + 1;
+    let cycleActions = 0;
+    let promotedWhisper = null;
+
+    // Stage A: Fact-check & Reconcile current canon + staged whispers
+    const scanA = runCanonReconciliationScan(observer, role);
+    const staleIds = scanA.proposals
+      .filter((p) => p.kind === 'whisper_fact_check' && p.payload.whisperAction === 'dismiss_resolved')
+      .map((p) => p.id);
+    if (staleIds.length > 0) {
+      const staleRes = applyReconciliationBatch({
+        proposalIds: staleIds,
+        caps: sleepCycleRunner.caps,
+        observer,
+        role,
+      });
+      sleepCycleRunner.stats.whispersDismissedStale += staleRes.applied.length;
+      cycleActions += staleRes.applied.length;
+    }
+
+    if (sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
+      const applyRes = applyReconciliationBatch({
+        applyHighConfidence: true,
+        minConfidence: sleepCycleRunner.highConfidenceThreshold,
+        maxApply: sleepCycleRunner.maxActionsPerCycle,
+        caps: sleepCycleRunner.caps,
+        observer,
+        role,
+      });
+      for (const item of applyRes.applied) {
+        sleepCycleRunner.stats.reconciliationsApplied += 1;
+        cycleActions += 1;
+        if (item.kind === 'auto_link') sleepCycleRunner.stats.linksAdded += 1;
+        else if (item.kind === 'reparent_synset') sleepCycleRunner.stats.reparentsApplied += 1;
+        else if (item.kind === 'reclassify_sig') sleepCycleRunner.stats.sigsUpdated += 1;
+        else if (item.kind === 'append_card_fact') sleepCycleRunner.stats.appendsApplied += 1;
+      }
+      if (applyRes.batchId) sleepCycleRunner.stats.lastBatchId = applyRes.batchId;
+    }
+
+    // Stage B: Paced single-whisper LM resolution (always stage -> fact-check before optional auto-commit)
+    const capAfterA = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
+    if (
+      sleepCycleRunner.useLoopbackLm &&
+      sleepCycleRunner.endpointUrl &&
+      isLoopbackEndpoint(sleepCycleRunner.endpointUrl) &&
+      !capAfterA.heapExceeded &&
+      (capAfterA.canCreateCard || capAfterA.canCreateSynset)
+    ) {
+      const prevFilter = whisperRunner.kindFilter;
+      whisperRunner.kindFilter = 'all';
+      const nextW = pickNextAutoWhisper();
+      whisperRunner.kindFilter = prevFilter;
+      if (nextW) {
+        const lmRes = await resolveSingleWhisperWithLm(nextW.id, {
+          endpointUrl: sleepCycleRunner.endpointUrl,
+          apiFormat: sleepCycleRunner.apiFormat,
+          modelName: sleepCycleRunner.modelName,
+          approvalMode: 'stage-review',
+          observer,
+        });
+        if (lmRes.ok) {
+          sleepCycleRunner.stats.whispersResolved += 1;
+          sleepCycleRunner.stats.consecutiveErrors = 0;
+          cycleActions += 1;
+          if (lmRes.status === 'staged_for_review' && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
+            const postStageScan = runCanonReconciliationScan(observer, role);
+            const hasConflict = postStageScan.proposals.some(
+              (p) => p.sourceWhisperId === nextW.id && (p.kind === 'contradiction_flag' || p.payload.whisperAction === 'repair_hypernym'),
+            );
+            if (!hasConflict && evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps).canCreateSynset) {
+              const appRes = approveStagedWhisperById(nextW.id, { observer });
+              if (appRes.ok) {
+                syncWorldAndPersist({ saveVault: appRes.mutatedVault, saveLexicon: appRes.mutatedLexicon });
+                promotedWhisper = nextW.id;
+              }
+            }
+          }
+        } else {
+          sleepCycleRunner.stats.consecutiveErrors += 1;
+        }
+      }
+    }
+
+    // Stage C: Bounded closed-loop epistemic discovery & contradiction flagging
+    const capAfterB = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
+    let newlyDiscovered = 0;
+    let newlyContradicted = 0;
+    if (capAfterB.canRaiseWhisper && (capAfterB.canCreateCard || capAfterB.canCreateSynset)) {
+      const remainingHeadroom = Math.max(0, sleepCycleRunner.caps.maxActiveWhispers - currentDbUsage(world).whispers);
+      if (remainingHeadroom > 0) {
+        const c1 = harvestMissingSigFieldWhispers(observer, role, { maxPerCard: 2, maxTotal: Math.min(2, remainingHeadroom) });
+        const c2 = remainingHeadroom - c1.length > 0 ? harvestUnlinkedMentionWhispers(observer, role, { maxTotal: Math.min(2, remainingHeadroom - c1.length) }) : [];
+        const c3 = remainingHeadroom - c1.length - c2.length > 0 ? harvestSynsetEnrichmentWhispers(observer, role, { maxTotal: Math.min(2, remainingHeadroom - c1.length - c2.length) }) : [];
+        const c4 = remainingHeadroom - c1.length - c2.length - c3.length > 0 ? harvestSeededGlossClosureWhispers(observer, role, { maxTotal: Math.min(3, remainingHeadroom - c1.length - c2.length - c3.length) }) : [];
+        newlyDiscovered = c1.length + c2.length + c3.length + c4.length;
+      }
+
+      const finalScan = runCanonReconciliationScan(observer, role);
+      for (const p of finalScan.proposals) {
+        if (p.kind !== 'contradiction_flag') continue;
+        const cWid = `whisper:contra:${slugifyToken(p.id).slice(0, 64)}`;
+        if (world.whispers.has(cWid)) continue;
+        if (currentDbUsage(world).whispers >= sleepCycleRunner.caps.maxActiveWhispers) break;
+        state.engine.commands.whisper.raise({
+          id: cWid,
+          actor: 'odin:fact-checker',
+          ...(p.targetCardNuid ? { targetNuid: p.targetCardNuid } : {}),
+          message: `[CONTRADICTION] target="${escapeWhisperAttr(p.targetTitle, 64)}" | conflict="${escapeWhisperAttr(p.payload.contradiction?.conflictType || 'conflict', 40)}" | question="${escapeWhisperAttr(p.summary, 190)}"`,
+        });
+        newlyContradicted += 1;
+      }
+      if (newlyDiscovered > 0 || newlyContradicted > 0) {
+        syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+      }
+    }
+
+    sleepCycleRunner.stats.cyclesRun += 1;
+    sleepCycleRunner.stats.newWhispersDiscovered += newlyDiscovered;
+    sleepCycleRunner.stats.contradictionsFlagged += newlyContradicted;
+    if (cycleActions === 0 && newlyDiscovered === 0 && newlyContradicted === 0) {
+      sleepCycleRunner.stats.idleCycles += 1;
+    } else {
+      sleepCycleRunner.stats.idleCycles = 0;
+    }
+
+    const finalScanOut = runCanonReconciliationScan(observer, role);
+    pushSleepLog({
+      cycle: cycleNum,
+      action: cycleActions > 0 || newlyDiscovered > 0 ? 'progressed' : 'idle',
+      detail: `actions=${cycleActions}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''}`,
+    });
+    return {
+      ok: true,
+      cycle: cycleNum,
+      cycleActions,
+      newlyDiscovered,
+      newlyContradicted,
+      promotedWhisper,
+      reconcile: finalScanOut,
+      status: getSleepCycleStatus(),
+    };
+  } finally {
+    sleepCycleRunner.inFlight = false;
+  }
+}
+
+function scheduleNextSleepCycle(delayMs) {
+  if (!sleepCycleRunner.running || sleepCycleRunner.stopRequested) return;
+  if (sleepCycleRunner.timer) {
+    clearTimeout(sleepCycleRunner.timer);
+    sleepCycleRunner.timer = null;
+  }
+  sleepCycleRunner.timer = setTimeout(async () => {
+    sleepCycleRunner.timer = null;
+    if (!sleepCycleRunner.running || sleepCycleRunner.stopRequested) return;
+    if (sleepCycleRunner.stats.cyclesRun >= sleepCycleRunner.maxCycles) {
+      stopSleepCycleRunner(`Completed max cycle limit (${sleepCycleRunner.stats.cyclesRun}/${sleepCycleRunner.maxCycles})`);
+      return;
+    }
+    const res = await runSingleSleepCycleStep();
+    if (res.heapGuard) return;
+    if (sleepCycleRunner.stats.consecutiveErrors >= 3) {
+      stopSleepCycleRunner(`Circuit breaker paused after ${sleepCycleRunner.stats.consecutiveErrors} LM errors`);
+      return;
+    }
+    if (sleepCycleRunner.stats.idleCycles >= 3) {
+      stopSleepCycleRunner('Canon converged — no remaining safe actions or discoveries');
+      return;
+    }
+    if (sleepCycleRunner.stats.cyclesRun >= sleepCycleRunner.maxCycles) {
+      stopSleepCycleRunner(`Completed max cycle limit (${sleepCycleRunner.stats.cyclesRun}/${sleepCycleRunner.maxCycles})`);
+      return;
+    }
+    if (sleepCycleRunner.running && !sleepCycleRunner.stopRequested) {
+      scheduleNextSleepCycle(sleepCycleRunner.cooldownMs);
+    }
+  }, Math.max(250, delayMs));
+}
+
+async function callRawLoopbackLm({
+  endpointUrl,
+  apiFormat = 'ollama',
+  modelName = 'qwen2.5:0.5b',
+  prompt,
+  systemPrompt = 'You are a helpful local AI assistant. Answer the user directly and concisely.',
+  timeoutMs = 60_000,
+}) {
+  const cleanUrl = String(endpointUrl ?? '').trim();
+  if (!cleanUrl || !isLoopbackEndpoint(cleanUrl)) {
+    return { ok: false, error: 'Blocked non-loopback or missing endpoint URL', latencyMs: 0 };
+  }
+  const isOpenAi = apiFormat === 'openai-compat' || cleanUrl.includes('/chat/completions');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const startedAt = Date.now();
+  try {
+    const resp = await fetch(cleanUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        isOpenAi
+          ? {
+            model: modelName,
+            temperature: 0.3,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: prompt },
+            ],
+          }
+          : {
+            model: modelName,
+            system: systemPrompt,
+            prompt,
+            stream: false,
+            options: { temperature: 0.3, num_predict: 384 },
+          },
+      ),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      return {
+        ok: false,
+        error: `Loopback HTTP ${resp.status}: ${errTxt.slice(0, 140) || resp.statusText}`,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+    const data = await resp.json();
+    const rawText = isOpenAi ? data?.choices?.[0]?.message?.content : data?.response;
+    const text = String(rawText ?? '').trim();
+    if (!text) {
+      return { ok: false, error: 'Empty response from local LM', latencyMs: Date.now() - startedAt };
+    }
+    return { ok: true, text, latencyMs: Date.now() - startedAt };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err), latencyMs: Date.now() - startedAt };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseDirectTeachCommand(message) {
+  const raw = String(message ?? '').trim();
+  if (!/^teach\s+/i.test(raw) || /^teach\s+yourself\b/i.test(raw)) return null;
+
+  const segments = raw.split(/\s*;\s*/).map((s) => s.trim()).filter(Boolean);
+  const head = segments[0] ?? '';
+  let meronymParts = [];
+  let synonyms = [];
+  let extraHypernym = '';
+  let extraSig = '';
+  let extraPos = '';
+
+  for (const seg of segments.slice(1)) {
+    const kv = /^([a-z_ ]+?)\s*:\s*(.+)$/i.exec(seg);
+    if (!kv) continue;
+    const k = kv[1].trim().toLowerCase();
+    const v = kv[2].trim();
+    if (k === 'parts' || k === 'meronyms') meronymParts = parseListInput(v);
+    else if (k === 'synonyms') synonyms = parseListInput(v);
+    else if (k === 'is_a' || k === 'hypernym') extraHypernym = v;
+    else if (k === 'sig') extraSig = v.toUpperCase();
+    else if (k === 'pos') extraPos = v.toUpperCase();
+  }
+
+  let match = /^teach\s+([A-Za-z][A-Za-z0-9_-]{1,32})(?:\s*\((noun|pron|verb|adj|adv|prep|adp|conj|det|intj)\)|\s+(noun|pron|verb|adj|adv|prep|adp|conj|det|intj))?(?:\s+sig:([A-Za-z]{3,4}))?\s+(?:is\s+an?|as)\s+([A-Za-z][A-Za-z0-9_.-]{1,32})\s*(?::|-|that)\s*(.+)$/i.exec(head);
+  let lemma = '';
+  let posRaw = '';
+  let sigRaw = '';
+  let hypernym = '';
+  let gloss = '';
+
+  if (match) {
+    lemma = match[1].trim().toLowerCase();
+    posRaw = (match[2] || match[3] || extraPos || 'NOUN').toUpperCase();
+    sigRaw = (match[4] || extraSig || '').toUpperCase();
+    hypernym = (extraHypernym || match[5] || '').trim().toLowerCase();
+    gloss = match[6].trim();
+  } else {
+    match = /^teach\s+([A-Za-z][A-Za-z0-9_-]{1,32})(?:\s*\((noun|pron|verb|adj|adv|prep|adp|conj|det|intj)\)|\s+(noun|pron|verb|adj|adv|prep|adp|conj|det|intj))?(?:\s+sig:([A-Za-z]{3,4}))?\s*:\s*(.+)$/i.exec(head);
+    if (!match) return null;
+    lemma = match[1].trim().toLowerCase();
+    posRaw = (match[2] || match[3] || extraPos || 'NOUN').toUpperCase();
+    sigRaw = (match[4] || extraSig || '').toUpperCase();
+    hypernym = extraHypernym.trim().toLowerCase();
+    gloss = match[5].trim();
+  }
+
+  if (!lemma || !gloss || gloss.length < 3) return null;
+  const pos = normalizeLexicalPos(posRaw) ?? 'NOUN';
+  const defaultHyp = defaultRootSynsetForPos(pos).split('.')[0] || 'entity';
+  return {
+    lemma,
+    pos,
+    hypernym: hypernym || defaultHyp,
+    sig: sigRaw || undefined,
+    gloss,
+    meronymParts,
+    synonyms,
+  };
+}
+
+function collectChatOdinTelemetry({
+  message,
+  world,
+  observer,
+  role,
+  focalNuid,
+  loreContext,
+}) {
+  const lexicon = getDefaultYggdrasilLexicon();
+  const cleanMsg = String(message ?? '').trim();
+  const sentences = segmentProseSentences(cleanMsg).slice(0, 6);
+  const posTags = [];
+  const seenPos = new Set();
+
+  for (const sent of sentences) {
+    for (const tok of tagSentencePOS(sent)) {
+      const k = `${tok.lower}:${tok.pos}`;
+      if (seenPos.has(k) || posTags.length >= 30) continue;
+      seenPos.add(k);
+      const prof = lexicon.lookupWordProfile(tok.lower, { contextText: sent });
+      posTags.push({
+        text: tok.text,
+        lemma: prof?.lemma ?? tok.lemma,
+        pos: tok.pos,
+        fromYggdrasil: Boolean(prof),
+      });
+    }
+  }
+
+  const corefMap = resolvePronounCoreferences(sentences);
+  const coreferences = [];
+  for (const [sentenceIndex, resolvedEntity] of corefMap.entries()) {
+    coreferences.push({
+      sentenceIndex,
+      sentencePreview: (sentences[sentenceIndex] ?? '').slice(0, 90),
+      resolvedEntity,
+    });
+  }
+
+  const analysis =
+    cleanMsg.length > 24000 ? analyzeLargeProseInChunks(cleanMsg) : analyzeProseWithTextacy(cleanMsg);
+  const detectedEntities = (analysis.entities ?? []).slice(0, 8).map((e) => ({
+    name: e.name,
+    sig: e.sig,
+    category: e.category,
+  }));
+  const svoTriples = (analysis.svoTriples ?? []).slice(0, 6).map((t) => ({
+    subject: t.subject,
+    predicate: t.predicate,
+    object: t.object,
+  }));
+
+  const rawTokens = Array.from(
+    new Set(
+      cleanMsg
+        .toLowerCase()
+        .replace(/@[a-z_]+(?::[a-z0-9_.-]+)?/gi, ' ')
+        .split(/[^a-z0-9_]+/)
+        .filter((t) => t.length >= 3 && !CHAT_STOPWORDS.has(t)),
+    ),
+  ).slice(0, 16);
+
+  const yggdrasilHits = [];
+  const seenSynIds = new Set();
+  const lexicalGaps = [];
+  for (const tok of rawTokens) {
+    const prof = lexicon.lookupWordProfile(tok, { contextText: cleanMsg });
+    if (prof) {
+      if (!seenSynIds.has(prof.synsetId) && yggdrasilHits.length < 8) {
+        seenSynIds.add(prof.synsetId);
+        yggdrasilHits.push({
+          lemma: prof.lemma,
+          synsetId: prof.synsetId,
+          conceptId: formatConceptId(prof.lemma, 1),
+          pos: prof.pos,
+          sig: prof.sig,
+          hypernym: prof.hypernym ?? 'entity',
+          gloss: prof.gloss,
+          meronyms: prof.meronyms.slice(0, 6),
+        });
+      }
+    } else if (!findCardByRef(world, tok)) {
+      const gap = lexicon.detectLexicalKnowledgeGap(tok);
+      if (gap && lexicalGaps.length < 6) lexicalGaps.push(tok);
+    }
+  }
+
+  const focalCard =
+    focalNuid && world.cards.has(focalNuid)
+      ? state.engine.queries.card.get({ nuid: focalNuid, observer, role })
+      : null;
+  const multiSynth = cleanMsg
+    ? synthesizeMultiSentenceResponse({
+      promptText: cleanMsg,
+      loreContextText: loreContext || undefined,
+      focalTitle: focalCard?.title,
+      maxSentences: 4,
+    })
+    : { text: '', sentences: [], grammarSymbolsUsed: [] };
+
+  return {
+    sentences,
+    posTags,
+    posDistribution: analysis.posDistribution,
+    lexicalCoverage: analysis.lexicalCoverage,
+    taxonomicAssertions: analysis.taxonomicAssertions,
+    coreferences,
+    detectedEntities,
+    svoTriples,
+    yggdrasilHits,
+    lexicalGaps,
+    tracerySynthesis: {
+      text: multiSynth.text,
+      sentences: multiSynth.sentences,
+      scoredSentence: multiSynth.scoredSentence,
+      grammarSymbolsUsed: multiSynth.grammarSymbolsUsed,
+    },
+  };
+}
+
+function buildOfflineGroundedReply({
+  message,
+  world,
+  observer,
+  role,
+  focalNuid,
+  semanticHits,
+  interceptedQueries,
+  loreScriptResult,
+  learnedConcept,
+  directTaught,
+  manualTeachPrompt,
+  loreContext,
+  odinTelemetry,
+}) {
+  const sections = [];
+  const lexicon = getDefaultYggdrasilLexicon();
+  const telemetry =
+    odinTelemetry ??
+    collectChatOdinTelemetry({ message, world, observer, role, focalNuid, loreContext });
+
+  if (directTaught) {
+    const partsTxt = directTaught.meronyms?.length ? ` | parts: ${directTaught.meronyms.join(', ')}` : '';
+    sections.push(
+      `Direct Teaching Committed to Yggdrasil:\n` +
+      `- ${directTaught.conceptId} (${directTaught.pos} • ${directTaught.sig} • is_a: ${directTaught.hypernymId ?? 'entity'})${partsTxt}\n` +
+      `  Gloss: ${directTaught.gloss}` +
+      (directTaught.cardNuid ? `\n  Vault Card: ${directTaught.cardNuid}` : ''),
+    );
+  }
+
+  if (manualTeachPrompt) {
+    sections.push(
+      `Odin Direct Notice: "${manualTeachPrompt.term}" is not yet in Yggdrasil. Fill the inline Teach Word drawer below (zero LM needed) or type: teach ${manualTeachPrompt.term} is a <category>: <definition>`,
+    );
+  }
+
+  if (loreScriptResult) {
+    const lsBits = [];
+    if (loreScriptResult.conceptsCommitted?.length) {
+      lsBits.push(`Committed concepts: ${loreScriptResult.conceptsCommitted.join(', ')}`);
+    }
+    if (loreScriptResult.persistedEdges > 0 || loreScriptResult.edgesAdded > 0) {
+      lsBits.push(`Persisted edges: ${loreScriptResult.persistedEdges ?? loreScriptResult.edgesAdded}`);
+    }
+    if (loreScriptResult.htnPlanSteps?.length) {
+      lsBits.push(`Thinking Tree steps: ${loreScriptResult.htnPlanSteps.join(' -> ')}`);
+    }
+    if (loreScriptResult.forkOutcomes?.length) {
+      lsBits.push(`Valkyrie forks: ${loreScriptResult.forkOutcomes.map((f) => `${f.forkId}=${f.verdict}`).join(', ')}`);
+    }
+    if (loreScriptResult.recallMatches?.length) {
+      for (const rm of loreScriptResult.recallMatches) {
+        const hitStr = rm.hits.map((h) => `${h.title} (${h.scoreMilli}/1000)`).join(', ') || 'no matches';
+        lsBits.push(`@QUERY:recall("${rm.queryText}") -> ${hitStr}`);
+      }
+    }
+    sections.push(`LoreScript v${loreScriptResult.version} executed:\n- ${lsBits.join('\n- ') || 'Compiled cleanly.'}`);
+  }
+
+  if (interceptedQueries.length > 0) {
+    const qLines = interceptedQueries.map((q) => {
+      if (q.error) return `- ${q.directive}: ${q.error}`;
+      if (q.result?.blocked) return `- ${q.directive}: Blocked by Huginn/Heimdall for observer "${observer}"`;
+      const fCount = Object.keys(q.result?.facts ?? {}).length;
+      return `- ${q.directive} -> "${q.result.title}" [${q.result.boundary}, ${fCount} visible facts, ${q.result.tbdCount} TBD]`;
+    });
+    sections.push(`Huginn Query Results:\n${qLines.join('\n')}`);
+  }
+
+  if (learnedConcept) {
+    sections.push(
+      `Yggdrasil Self-Teaching ("${learnedConcept.term}"): status=${learnedConcept.status}` +
+      (learnedConcept.hypernym ? ` | is_a: ${learnedConcept.hypernym}` : '') +
+      (learnedConcept.definition ? ` | definition: ${learnedConcept.definition}` : '') +
+      (learnedConcept.errorReason ? ` (${learnedConcept.errorReason})` : ''),
+    );
+  }
+
+  const matchedSynsets = telemetry.yggdrasilHits.slice(0, 4).map(
+    (s) =>
+      `- ${s.conceptId} (${s.pos} • ${s.sig}): ${s.gloss}` +
+      (s.hypernym ? ` | is_a: ${s.hypernym}` : '') +
+      (s.meronyms.length > 0 ? ` | parts: ${s.meronyms.join(', ')}` : ''),
+  );
+  const lexicalGaps = telemetry.lexicalGaps;
+
+  if (matchedSynsets.length > 0) {
+    sections.push(`Yggdrasil Lexicon Grounding:\n${matchedSynsets.join('\n')}`);
+  }
+
+  // Surface top matching visible cards in the vault
+  const topCardNuids = [];
+  for (const hit of semanticHits ?? []) {
+    if (!topCardNuids.includes(hit.nuid)) topCardNuids.push(hit.nuid);
+  }
+  if (focalNuid && !topCardNuids.includes(focalNuid)) {
+    topCardNuids.unshift(focalNuid);
+  }
+
+  const cardSummaries = [];
+  for (const nuid of topCardNuids.slice(0, 3)) {
+    const visible = state.engine.queries.card.get({ nuid, observer, role });
+    if (!visible) continue;
+    const factEntries = Object.entries(visible.fields ?? {})
+      .slice(0, 6)
+      .map(([k, v]) => `${k}=${String(v)}`);
+    const linkCount = world.links.filter((l) => l.sourceNuid === visible.nuid || l.targetNuid === visible.nuid).length;
+    const hitScore = semanticHits?.find((h) => h.nuid === visible.nuid)?.scoreMilli;
+    cardSummaries.push(
+      `- ${visible.title} (${visible.nuid} • ${visible.sig}${hitScore !== undefined ? ` • recall=${hitScore}/1000` : ''}, ${linkCount} links)` +
+      (visible.content ? `\n  ${String(visible.content).slice(0, 180)}` : '') +
+      (factEntries.length > 0 ? `\n  Facts: ${factEntries.join('; ')}` : ''),
+    );
+  }
+
+  if (cardSummaries.length > 0) {
+    sections.push(`Vault Knowledge (${observer}):\n${cardSummaries.join('\n')}`);
+  }
+
+  if (lexicalGaps.length > 0 && sections.length < 3) {
+    sections.push(
+      `Unknown Terms Detected (${lexicalGaps.slice(0, 4).join(', ')}): Click "+ Teach" below, type "teach <word> is a <category>: <definition>", or switch to Odin + AI.`,
+    );
+  }
+
+  const hasMultiSentence = /[.!?]\s+\S/.test(String(message ?? '').trim());
+  if (!loreScriptResult && !directTaught && (hasMultiSentence || matchedSynsets.length > 0 || Boolean(loreContext))) {
+    const synthText = telemetry.tracerySynthesis?.text;
+    if (synthText) {
+      const entityList = (telemetry.detectedEntities ?? [])
+        .slice(0, 5)
+        .map((e) => `${e.name} [${e.sig}]`)
+        .join(', ');
+      const synthBlock =
+        `Synthesized Understanding (Yggdrasil + Textacy + Tracery):\n${synthText}` +
+        (entityList ? `\nDetected Entities: ${entityList}` : '');
+      if (learnedConcept || manualTeachPrompt) {
+        sections.push(synthBlock);
+      } else {
+        sections.unshift(synthBlock);
+      }
+    }
+  }
+
+  if (sections.length === 0) {
+    return `Vault has ${world.cards.size} card(s), ${world.links.length} link(s), and ${lexicon.size} Yggdrasil synsets under observer "${observer}".`;
+  }
+
+  return sections.join('\n\n');
 }
 
 function clipText(str, maxChars) {
@@ -846,46 +4388,127 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/reset') {
       const body = await readJsonBody(req);
-      const scenarioId = body.scenarioId ?? 'ops';
       const clearErrors = body.clearErrors !== false;
       const clearErrorLogFile = body.clearErrorLogFile !== false;
-      state = createSessionState(scenarioId);
+      state = createCleanVaultSession();
       if (clearErrors) {
         errorStore.clear({ clearDisk: clearErrorLogFile });
       }
-      if (body.clearPersonalVault !== false) {
+      if (body.clearPersonalVault === true) {
         try {
-          if (fs.existsSync(PERSONAL_VAULT_PATH)) fs.unlinkSync(PERSONAL_VAULT_PATH);
+          const vp = getActiveWorkspacePaths().vaultPath;
+          if (fs.existsSync(vp)) fs.unlinkSync(vp);
         } catch {
           // ignore
         }
         personalVaultLoaded = false;
       }
-      if (state.rawText.trim().length > 0 && !body.skipIngest) {
-        runIngestion(state.rawText);
+      if (typeof body.focalNuid === 'string' && body.focalNuid.trim()) {
+        state.focalNuid = body.focalNuid.trim();
       }
+      reindexWorldSemantics();
       recordTrace(
         'Observatory',
         'reset',
-        `Reset Odin to "${state.scenario.id}" baseline (clean memory${clearErrors ? ', cleared errors' : ''}).`,
+        `Initialized clean Odin Knowledge Vault (1 root card${body.clearPersonalVault === true ? ', cleared disk vault' : ''}).`,
       );
       sendJson(res, 200, buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'));
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/ingest') {
-      const body = await readJsonBody(req);
-      const rawText = typeof body.rawText === 'string' && body.rawText.trim() ? body.rawText : state.rawText;
-      runIngestion(rawText);
-      sendJson(res, 200, buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'));
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
+      if (!rawText) {
+        sendJson(res, 400, { error: 'Provide prose or LoreScript text to ingest into the vault.' });
+        return;
+      }
+      if (typeof body.focalNuid === 'string' && body.focalNuid.trim()) {
+        state.focalNuid = body.focalNuid.trim();
+      }
+      const ingestResult = runIngestion(rawText, { actor: observer });
+      harvestWhispersFromText(rawText, { maxNew: 10, observer });
+      harvestTbdFieldWhispers(observer, role, 10);
+      persistPersonalVault();
+      sendJson(res, 200, { ingestResult, ...buildStatePayload(observer, role) });
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/swarm') {
       const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const world = state.engine.store.getWorld('default');
+      const focalNuid =
+        body.focalNuid && world.cards.has(body.focalNuid)
+          ? body.focalNuid
+          : getFocalNuid(world);
+      const focalCard = world.cards.get(focalNuid);
+      if (!focalCard || focalCard.deleted) {
+        sendJson(res, 400, { error: `Focal card "${focalNuid}" does not exist.` });
+        return;
+      }
+
+      state.focalNuid = focalNuid;
+      const forbiddenFields = parseListInput(body.forbiddenFields);
+      if (forbiddenFields.length === 0 && focalCard.fieldMeta) {
+        for (const [k, meta] of Object.entries(focalCard.fieldMeta)) {
+          if (meta?.visibility === 'hidden' || meta?.visibility === 'author-only') {
+            forbiddenFields.push(k);
+          }
+        }
+      }
+      const goalSummary = String(body.goalSummary ?? `Verify & enrich ${focalCard.title}`).trim();
+      const customWrites = body.proposedWrites && typeof body.proposedWrites === 'object' ? body.proposedWrites : {};
+      const safeWrites = {};
+      for (const [k, v] of Object.entries(customWrites)) {
+        if (!forbiddenFields.includes(k)) safeWrites[k] = v;
+      }
+      if (Object.keys(safeWrites).length === 0) {
+        safeWrites.verified_goal = goalSummary;
+        safeWrites.verified_at_tick = world.tick;
+      }
+
+      const strategies = [
+        {
+          branchId: 'skuld-explore',
+          name: 'Skuld (Unfiltered Proposal)',
+          actor: VALKYRIE_ROSTER.skuld.actorId,
+          driveWeights: { curiosity: 900, safety: 300 },
+          facts: { danger_perceived: true, lead_available: true },
+          candidateWrites: [
+            {
+              targetNuid: focalNuid,
+              fields: Object.keys(customWrites).length > 0 ? { ...customWrites, verified_goal: goalSummary } : { ...safeWrites },
+            },
+          ],
+          constraints: { forbiddenFields, riskScore: Object.keys(customWrites).some((k) => forbiddenFields.includes(k)) ? 82 : 25, targetRiskCeiling: 60 },
+        },
+        {
+          branchId: 'eir-repair',
+          name: 'Eir (Boundary-Safe Synthesis)',
+          actor: VALKYRIE_ROSTER.eir.actorId,
+          driveWeights: { integrity: 950, safety: 900 },
+          facts: { danger_perceived: true, lead_available: true },
+          candidateWrites: [{ targetNuid: focalNuid, fields: safeWrites }],
+          constraints: { forbiddenFields, riskScore: 10, targetRiskCeiling: 60 },
+        },
+        {
+          branchId: 'sigrun-verify',
+          name: 'Sigrún (Strict Invariant Check)',
+          actor: VALKYRIE_ROSTER.sigrun.actorId,
+          driveWeights: { integrity: 920, safety: 940 },
+          facts: { danger_perceived: true, lead_available: false },
+          candidateWrites: [{ targetNuid: focalNuid, fields: { sigrun_invariant_ok: true } }],
+          constraints: { forbiddenFields, riskScore: 5, targetRiskCeiling: 60 },
+        },
+      ];
+
       const result = runSpeculativeSwarm(state.engine, {
-        focalNuid: state.scenario.focalNuid,
-        strategies: state.scenario.strategies,
+        focalNuid,
+        strategies,
         seed: Number(body.seed ?? 42),
       });
       state.lastSwarm = result;
@@ -893,24 +4516,26 @@ const server = http.createServer(async (req, res) => {
       appendTrainingTrajectories(exportSwarmTrainingTrajectories(result));
       if (result.winner) {
         state.lastSynthesis = {
-          mode: 'offline-tracery',
-          prose: result.winner.synthesisProse,
+          mode: 'swarm-grounded',
+          prose: `Winner ${result.winner.branchId} (${result.winner.score.totalScore}/100) for "${focalCard.title}": ${goalSummary}.`,
           branchId: result.winner.branchId,
         };
       }
       recordTrace(
-        'Norn GOAP + Swarm',
+        'Valkyrie Swarm',
         'swarmed',
-        `Forked ${result.branches.length} branches; winner=${result.winner?.branchId ?? 'none'} (0 canon pollution).`,
+        `Forked ${result.branches.length} branches on ${focalNuid}; winner=${result.winner?.branchId ?? 'none'} (0 canon pollution).`,
       );
-      sendJson(res, 200, buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'));
+      sendJson(res, 200, buildStatePayload(observer, role));
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/cherry-pick') {
       const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
       if (!state.lastSwarm) {
-        sendJson(res, 400, { error: 'Run speculative swarm first.' });
+        sendJson(res, 400, { error: 'Run a speculative swarm or Valkyrie fork first.' });
         return;
       }
       const targetBranch =
@@ -926,14 +4551,18 @@ const server = http.createServer(async (req, res) => {
       state.lastCherryPick = resPick;
       state.mergedBatches.push(resPick.batchId);
       state.stage = 'merged';
-      persistPersonalVault();
+      syncWorldAndPersist();
 
-      const ctx = state.engine.queries.context.loreContext({
-        focalNuid: state.scenario.focalNuid,
-        observer: body.observer ?? 'creator:odin',
-        role: body.role ?? 'creator',
-        purpose: 'writing',
-      });
+      const world = state.engine.store.getWorld('default');
+      const focalNuid = getFocalNuid(world);
+      const ctx = world.cards.has(focalNuid)
+        ? state.engine.queries.context.loreContext({
+          focalNuid,
+          observer,
+          role,
+          purpose: 'writing',
+        })
+        : { text: '' };
       const synth = synthesizeGroundedResponse({
         seed: Number(body.seed ?? 42),
         loreContextText: ctx.text,
@@ -953,7 +4582,7 @@ const server = http.createServer(async (req, res) => {
         'merged',
         `Cherry-picked "${targetBranch.branchId}" as batch ${resPick.batchId} (${resPick.appliedChangeCount} diffs).`,
       );
-      sendJson(res, 200, buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'));
+      sendJson(res, 200, buildStatePayload(observer, role));
       return;
     }
 
@@ -967,6 +4596,7 @@ const server = http.createServer(async (req, res) => {
           cascade: true,
         });
         state.stage = 'undone';
+        syncWorldAndPersist();
         recordTrace('Journal Undo', 'undone', `Undid batch "${batchId}" and restored prior canonical state.`);
       }
       sendJson(res, 200, buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'));
@@ -977,19 +4607,23 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
-      const ctx = state.engine.queries.context.loreContext({
-        focalNuid: state.scenario.focalNuid,
-        observer,
-        role,
-        purpose: 'writing',
-      });
+      const world = state.engine.store.getWorld('default');
+      const focalNuid = body.focalNuid && world.cards.has(body.focalNuid) ? body.focalNuid : getFocalNuid(world);
+      const ctx = world.cards.has(focalNuid)
+        ? state.engine.queries.context.loreContext({
+          focalNuid,
+          observer,
+          role,
+          purpose: 'writing',
+        })
+        : { text: '' };
       const winner = state.lastSwarm?.winner;
       const synth = await generateGroundedOrLoopback({
         seed: Number(body.seed ?? 42),
         loreContextText: ctx.text,
-        actorLabel: winner?.name ?? 'Odin',
-        goalSummary: winner?.selectedGoalId ?? 'verified equilibrium',
-        planSteps: winner?.planSteps ?? ['avoid', 'seek'],
+        actorLabel: winner?.name ?? world.cards.get(focalNuid)?.title ?? 'Odin',
+        goalSummary: winner?.selectedGoalId ?? 'vault synthesis',
+        planSteps: winner?.planSteps ?? [],
         branchId: winner?.branchId ?? 'canon',
         branchScore: winner?.score.totalScore ?? 100,
         useLoopbackModel: Boolean(body.useLoopbackModel),
@@ -997,8 +4631,665 @@ const server = http.createServer(async (req, res) => {
         modelName: body.modelName,
       });
       state.lastSynthesis = synth;
-      recordTrace('Tracery Motor', state.stage, `Synthesized offline prose (${synth.mode}).`);
+      recordTrace('Synthesis', state.stage, `Synthesized view of ${focalNuid} (${synth.mode}).`);
       sendJson(res, 200, buildStatePayload(observer, role));
+      return;
+    }
+
+    // ── Yggdrasil Lexicon & Concept Teaching Routes ──────────────────────────
+    if (req.method === 'GET' && url.pathname === '/api/lexicon') {
+      const lexicon = getDefaultYggdrasilLexicon();
+      const q = String(url.searchParams.get('q') ?? '').trim().toLowerCase();
+      const posFilterRaw = String(url.searchParams.get('pos') ?? '').trim().toUpperCase();
+      const posFilter = posFilterRaw && posFilterRaw !== 'ALL' ? (normalizeLexicalPos(posFilterRaw) ?? posFilterRaw) : 'ALL';
+      const statusFilter = String(url.searchParams.get('status') ?? '').trim().toLowerCase();
+      const sigFilter = String(url.searchParams.get('sig') ?? '').trim().toUpperCase();
+      const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') ?? 200)));
+
+      const all = lexicon.listSynsets();
+      const filtered = all.filter((s) => {
+        if (posFilter && posFilter !== 'ALL' && s.pos !== posFilter) return false;
+        if (statusFilter && statusFilter !== 'all' && s.status !== statusFilter) return false;
+        if (sigFilter && sigFilter !== 'ALL' && s.sig !== sigFilter) return false;
+        if (!q) return true;
+        return (
+          s.lemma.toLowerCase().includes(q) ||
+          s.id.toLowerCase().includes(q) ||
+          s.gloss.toLowerCase().includes(q) ||
+          s.sig.toLowerCase().includes(q) ||
+          s.synonyms.some((syn) => syn.toLowerCase().includes(q)) ||
+          s.tags.some((t) => t.toLowerCase().includes(q))
+        );
+      });
+
+      filtered.sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'verified' ? -1 : b.status === 'verified' ? 1 : 0;
+        return a.lemma.localeCompare(b.lemma);
+      });
+
+      sendJson(res, 200, {
+        total: all.length,
+        matched: filtered.length,
+        synsets: filtered.slice(0, limit).map((s) => ({
+          id: s.id,
+          conceptId: formatConceptId(s.lemma, 1),
+          lemma: s.lemma,
+          pos: s.pos,
+          sig: s.sig,
+          status: s.status,
+          gloss: s.gloss,
+          hypernymId: s.hypernymId,
+          meronymParts: s.meronymPartIds,
+          synonyms: s.synonyms,
+          inflections: s.inflections ?? [],
+          tags: s.tags,
+          arity: s.arity ?? 0,
+        })),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/lexicon/inspect') {
+      const idOrWord = String(url.searchParams.get('id') ?? '').trim();
+      if (!idOrWord) {
+        sendJson(res, 400, { error: 'Query parameter "id" is required.' });
+        return;
+      }
+      const lexicon = getDefaultYggdrasilLexicon();
+      const synset = lexicon.getSynset(idOrWord) ?? lexicon.lookupSynsetsForWord(idOrWord)[0];
+      if (!synset) {
+        sendJson(res, 404, { error: `Lexical synset "${idOrWord}" not found in Yggdrasil.` });
+        return;
+      }
+      const hypernymChain = lexicon.walkHypernymChain(synset.id).map((n) => ({
+        id: n.id,
+        lemma: n.lemma,
+        pos: n.pos,
+        gloss: n.gloss,
+      }));
+      const inheritedMeronyms = lexicon.collectInheritedMeronyms(synset.id);
+      const descendantHyponyms = lexicon.collectDescendantHyponyms(synset.id);
+      const loreScript = renderSynsetLoreScript(lexicon, synset);
+      const cognitiveNode = lexicon.toCognitiveNode(synset.id);
+      const wordProfile = lexicon.lookupWordProfile(synset.lemma);
+      const traceryPreview = {
+        glossRule: `#lex:${synset.lemma}.gloss#`,
+        glossExpanded: expandTraceryGrammar({ o: [`#lex:${synset.lemma}.gloss#`] }, 'o', 7).text,
+        sigRule: `#lex:${synset.sig}.sig#`,
+        sigExpanded: expandTraceryGrammar({ o: [`#lex:${synset.sig}.sig#`] }, 'o', 11).text,
+        posRule: `#lex:${synset.pos}.pos#`,
+        posExpanded: expandTraceryGrammar({ o: [`#lex:${synset.pos}.pos#`] }, 'o', 13).text,
+        inflectionRule: `#lex:${synset.lemma}.inflection#`,
+        inflectionExpanded: expandTraceryGrammar({ o: [`#lex:${synset.lemma}.inflection#`] }, 'o', 17).text,
+      };
+      sendJson(res, 200, {
+        synset,
+        conceptId: formatConceptId(synset.lemma, 1),
+        hypernymChain,
+        inheritedMeronyms,
+        descendantHyponyms,
+        loreScript,
+        cognitiveNode,
+        wordProfile,
+        traceryPreview,
+      });
+      return;
+    }
+
+    // ── Knowledge Map Projection & Odin Whispers Routes ──────────────────────
+    if (req.method === 'GET' && url.pathname === '/api/knowledge-map') {
+      const observer = url.searchParams.get('observer') ?? 'creator:odin';
+      const role = url.searchParams.get('role') ?? 'creator';
+      const scope = url.searchParams.get('scope') ?? 'unified';
+      const includeWhispers = url.searchParams.get('includeWhispers') !== 'false';
+      const includeMeronyms = url.searchParams.get('includeMeronyms') !== 'false';
+      const includeSynonyms = url.searchParams.get('includeSynonyms') === 'true';
+      sendJson(
+        res,
+        200,
+        buildKnowledgeMapPayload({
+          observer,
+          role,
+          scope,
+          includeWhispers,
+          includeMeronyms,
+          includeSynonyms,
+        }),
+      );
+      return;
+    }
+
+    // ── Odin Whispers & Paced Auto-Learner Routes ─────────────────────────────
+    if (req.method === 'GET' && url.pathname === '/api/whispers') {
+      sendJson(res, 200, {
+        whispers: getActiveParsedWhispers(),
+        runner: getWhisperRunnerStatus(),
+        safety: WHISPER_SAFETY,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/whispers/scan') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const hasManualInput =
+        (typeof body.text === 'string' && body.text.trim().length > 0) ||
+        Array.isArray(body.terms) ||
+        (typeof body.terms === 'string' && body.terms.trim().length > 0);
+      const sources = Array.isArray(body.sources)
+        ? body.sources.map((s) => String(s).trim().toLowerCase())
+        : hasManualInput
+          ? []
+          : ['missing_sig_fields', 'seeded_gloss_gaps', 'synset_stubs', 'unlinked_mentions'];
+      const sourceSet = new Set(sources);
+      const maxPerCard = clampInt(body.maxPerCard ?? 4, 1, 8, 4);
+      const maxTotal = clampInt(body.maxTotal ?? 20, 1, 40, 20);
+      const targetNuid = typeof body.targetNuid === 'string' && body.targetNuid.trim() ? body.targetNuid.trim() : undefined;
+
+      const added = [];
+      const breakdown = {
+        missingSigFields: 0,
+        tbdFields: 0,
+        synsetGaps: 0,
+        lexicalGaps: 0,
+        unlinkedMentions: 0,
+      };
+
+      if (sourceSet.has('missing_sig_fields') || sourceSet.has('tbd_fields')) {
+        const sigAdded = harvestMissingSigFieldWhispers(observer, role, { maxPerCard, maxTotal, targetNuid });
+        breakdown.missingSigFields += sigAdded.length;
+        added.push(...sigAdded);
+        const legacyTbdAdded = harvestTbdFieldWhispers(observer, role, 12, targetNuid);
+        breakdown.tbdFields += legacyTbdAdded.length;
+        added.push(...legacyTbdAdded);
+      }
+
+      if (sourceSet.has('synset_stubs') || sourceSet.has('synset_enrichment')) {
+        const synAdded = harvestSynsetEnrichmentWhispers(observer, role, {
+          maxTotal: Math.min(12, maxTotal),
+          includeIncompleteMeronyms: body.includeIncompleteMeronyms !== false,
+        });
+        breakdown.synsetGaps += synAdded.length;
+        added.push(...synAdded);
+      }
+
+      if (sourceSet.has('seeded_gloss_gaps') || sourceSet.has('vault_prose')) {
+        const lexAdded = harvestSeededGlossClosureWhispers(observer, role, {
+          maxTotal: Math.min(15, maxTotal),
+          includeSeedGlosses: sourceSet.has('seeded_gloss_gaps'),
+          includeVaultProse: sourceSet.has('vault_prose') || sourceSet.has('seeded_gloss_gaps'),
+        });
+        breakdown.lexicalGaps += lexAdded.length;
+        added.push(...lexAdded);
+      }
+
+      if (sourceSet.has('unlinked_mentions')) {
+        const unlAdded = harvestUnlinkedMentionWhispers(observer, role, { maxTotal: 10, targetNuid });
+        breakdown.unlinkedMentions += unlAdded.length;
+        added.push(...unlAdded);
+      }
+
+      if (typeof body.text === 'string' && body.text.trim()) {
+        const textAdded = harvestWhispersFromText(body.text, { maxNew: 25, observer, allowReviveDismissed: true });
+        breakdown.lexicalGaps += textAdded.length;
+        added.push(...textAdded);
+      }
+      if (Array.isArray(body.terms) || (typeof body.terms === 'string' && body.terms.trim())) {
+        const list = Array.isArray(body.terms)
+          ? body.terms.map((t) => String(t).trim()).filter(Boolean)
+          : String(body.terms)
+            .split(/[\r\n,;]+/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+        const world = state.engine.store.getWorld('default');
+        const lexicon = getDefaultYggdrasilLexicon();
+        let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
+        for (const rawWord of list.slice(0, 50)) {
+          if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+          const clean = rawWord.toLowerCase().replace(/[^a-z-]/g, '');
+          if (clean.length < 3 || CHAT_STOPWORDS.has(clean)) continue;
+          if (lexicon.lookupWordProfile(clean)) continue;
+          const wid = `whisper:lex:${clean}`;
+          const existing = world.whispers.get(wid);
+          if (existing && !existing.dismissed) continue;
+          const gap = lexicon.detectLexicalKnowledgeGap(clean);
+          const q = escapeWhisperAttr(gap.tbdQuestions?.[0] ?? `Define "${clean}" for Yggdrasil`, 140);
+          const raised = state.engine.commands.whisper.raise({
+            id: wid,
+            actor: observer,
+            message: `[LEXICAL_GAP] term="${clean}" | question="${q}" | source="manual"`,
+          });
+          activeCount += 1;
+          breakdown.lexicalGaps += 1;
+          added.push(parseWhisperRecord(raised));
+        }
+      }
+      if (added.length > 0) persistPersonalVault();
+      recordTrace(
+        'Odin Whispers',
+        'scanned',
+        `Added ${added.length} whisper(s) (SIG=${breakdown.missingSigFields}, Lex=${breakdown.lexicalGaps}, Syn=${breakdown.synsetGaps}, Unlinked=${breakdown.unlinkedMentions}).`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        addedCount: added.length,
+        breakdown,
+        added,
+        whispers: getActiveParsedWhispers(),
+        runner: getWhisperRunnerStatus(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/whispers/dismiss') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const world = state.engine.store.getWorld('default');
+      let dismissedCount = 0;
+
+      if (body.dismissAll === true) {
+        for (const w of world.whispers.values()) {
+          if (!w.dismissed && state.engine.commands.whisper.dismiss({ actor: observer, whisperId: w.id })) {
+            dismissedCount += 1;
+          }
+          state.stagedWhisperProposals.delete(w.id);
+        }
+      } else {
+        const ids = Array.isArray(body.whisperIds)
+          ? body.whisperIds
+          : body.whisperId
+            ? [String(body.whisperId)]
+            : [];
+        for (const wid of ids) {
+          state.stagedWhisperProposals.delete(String(wid));
+          if (state.engine.commands.whisper.dismiss({ actor: observer, whisperId: String(wid) })) {
+            dismissedCount += 1;
+          }
+        }
+      }
+      if (dismissedCount > 0) persistPersonalVault();
+      sendJson(res, 200, {
+        ok: true,
+        dismissedCount,
+        whispers: getActiveParsedWhispers(),
+        runner: getWhisperRunnerStatus(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/whispers/resolve') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      if (whisperRunner.inFlight) {
+        sendJson(res, 409, { error: 'Another LM whisper request is currently in flight. Please wait for it to finish.' });
+        return;
+      }
+      const endpointUrl = String(body.loopbackUrl ?? '').trim();
+      if (!endpointUrl || !isLoopbackEndpoint(endpointUrl)) {
+        sendJson(res, 400, { error: 'Valid 127.0.0.1 loopback endpoint URL is required to ask the local LM.' });
+        return;
+      }
+      const ids = Array.isArray(body.whisperIds)
+        ? body.whisperIds.map((x) => String(x)).slice(0, 10)
+        : body.whisperId
+          ? [String(body.whisperId)]
+          : [];
+      if (ids.length === 0) {
+        sendJson(res, 400, { error: 'Provide whisperId or whisperIds to resolve.' });
+        return;
+      }
+      const cooldownMs = clampInt(
+        body.cooldownMs ?? WHISPER_SAFETY.defaultCooldownMs,
+        WHISPER_SAFETY.minCooldownMs,
+        WHISPER_SAFETY.maxCooldownMs,
+        WHISPER_SAFETY.defaultCooldownMs,
+      );
+      const modelName = String(body.model ?? 'qwen2.5:0.5b').trim() || 'qwen2.5:0.5b';
+      const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+      const approvalMode = body.approvalMode === 'auto-commit' ? 'auto-commit' : 'stage-review';
+
+      const results = [];
+      let consecErrors = 0;
+      for (let i = 0; i < ids.length; i += 1) {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, cooldownMs));
+        }
+        const r = await resolveSingleWhisperWithLm(ids[i], {
+          endpointUrl,
+          apiFormat,
+          modelName,
+          approvalMode,
+          observer,
+        });
+        results.push(r);
+        if (r.heapGuard) break;
+        if (r.ok) consecErrors = 0;
+        else {
+          consecErrors += 1;
+          if (consecErrors >= WHISPER_SAFETY.maxConsecutiveErrors) break;
+        }
+      }
+      sendJson(res, 200, {
+        ok: results.some((r) => r.ok),
+        results,
+        whispers: getActiveParsedWhispers(),
+        runner: getWhisperRunnerStatus(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/whispers/approve') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const action = body.action === 'reject' ? 'reject' : 'approve';
+      const targetIds = body.approveAll === true
+        ? Array.from(state.stagedWhisperProposals.keys())
+        : body.whisperId
+          ? [String(body.whisperId)]
+          : [];
+
+      const approved = [];
+      const errors = [];
+      let mutatedVault = false;
+      let mutatedLexicon = false;
+
+      for (const wid of targetIds) {
+        if (action === 'reject') {
+          if (!state.stagedWhisperProposals.has(wid)) {
+            errors.push({ whisperId: wid, error: 'No staged proposal found' });
+            continue;
+          }
+          state.stagedWhisperProposals.delete(wid);
+          if (body.dismissOnReject === true) {
+            state.engine.commands.whisper.dismiss({ actor: observer, whisperId: wid });
+            mutatedVault = true;
+          }
+          approved.push({ whisperId: wid, action: 'rejected' });
+          continue;
+        }
+        const res = approveStagedWhisperById(wid, { override: body.override, observer });
+        if (!res.ok) {
+          errors.push({ whisperId: wid, error: res.error });
+          continue;
+        }
+        if (res.mutatedVault) mutatedVault = true;
+        if (res.mutatedLexicon) mutatedLexicon = true;
+        approved.push(res.approvedItem);
+      }
+
+      if (mutatedVault || mutatedLexicon) {
+        syncWorldAndPersist({ saveVault: mutatedVault, saveLexicon: mutatedLexicon });
+      }
+      sendJson(res, 200, {
+        ok: errors.length === 0,
+        approved,
+        errors,
+        whispers: getActiveParsedWhispers(),
+        runner: getWhisperRunnerStatus(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/whispers/auto') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const action = String(body.action ?? 'status').trim().toLowerCase();
+      if (action === 'stop') {
+        stopWhisperAutoRunner('Stopped by user');
+        sendJson(res, 200, { ok: true, runner: getWhisperRunnerStatus(), whispers: getActiveParsedWhispers() });
+        return;
+      }
+      if (action === 'start') {
+        const endpointUrl = String(body.loopbackUrl ?? '').trim();
+        if (!endpointUrl || !isLoopbackEndpoint(endpointUrl)) {
+          sendJson(res, 400, { error: 'Valid 127.0.0.1 loopback endpoint URL is required to start the paced Auto-Learner.' });
+          return;
+        }
+        stopSleepCycleRunner('Switched to single whisper auto-learner');
+        whisperRunner.cooldownMs = clampInt(
+          body.cooldownMs ?? WHISPER_SAFETY.defaultCooldownMs,
+          WHISPER_SAFETY.minCooldownMs,
+          WHISPER_SAFETY.maxCooldownMs,
+          WHISPER_SAFETY.defaultCooldownMs,
+        );
+        whisperRunner.maxPerRun = clampInt(
+          body.maxPerRun ?? WHISPER_SAFETY.defaultMaxPerRun,
+          1,
+          WHISPER_SAFETY.maxPerRunCap,
+          WHISPER_SAFETY.defaultMaxPerRun,
+        );
+        whisperRunner.approvalMode = body.approvalMode === 'auto-commit' ? 'auto-commit' : 'stage-review';
+        const allowedKinds = new Set(['all', 'lexical_gap', 'missing_sig_field', 'synset_enrichment', 'unlinked_mention']);
+        const reqKind = String(body.kindFilter ?? 'all').trim();
+        whisperRunner.kindFilter = allowedKinds.has(reqKind) ? reqKind : 'all';
+        whisperRunner.endpointUrl = endpointUrl;
+        whisperRunner.apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+        whisperRunner.modelName = String(body.model ?? 'qwen2.5:0.5b').trim() || 'qwen2.5:0.5b';
+        whisperRunner.processedInRun = 0;
+        whisperRunner.succeededInRun = 0;
+        whisperRunner.consecutiveErrors = 0;
+        whisperRunner.pauseReason = '';
+        whisperRunner.stopRequested = false;
+        whisperRunner.running = true;
+        scheduleNextAutoWhisper(200);
+        recordTrace(
+          'Odin Whispers',
+          'auto_started',
+          `Started paced Whisper Auto-Learner (cooldown=${whisperRunner.cooldownMs}ms, maxPerRun=${whisperRunner.maxPerRun}, mode=${whisperRunner.approvalMode}, model=${whisperRunner.modelName}).`,
+        );
+        sendJson(res, 200, { ok: true, runner: getWhisperRunnerStatus(), whispers: getActiveParsedWhispers() });
+        return;
+      }
+      sendJson(res, 200, { ok: true, runner: getWhisperRunnerStatus(), whispers: getActiveParsedWhispers() });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/lexicon/gap') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const term = String(body.term ?? '').trim();
+      if (!term) {
+        sendJson(res, 400, { error: 'Term is required.' });
+        return;
+      }
+      const lexicon = getDefaultYggdrasilLexicon();
+      const existing = lexicon.lookupSynsetsForWord(term);
+      const gap = lexicon.detectLexicalKnowledgeGap(term);
+      sendJson(res, 200, {
+        term,
+        known: existing.length > 0,
+        existingSynsets: existing.map((s) => ({ id: s.id, conceptId: formatConceptId(s.lemma, 1), lemma: s.lemma, pos: s.pos, gloss: s.gloss })),
+        gap,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/lexicon/commit') {
+      const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const lemma = String(body.lemma ?? '').trim();
+      const gloss = String(body.gloss ?? '').trim();
+      if (!lemma || !gloss) {
+        sendJson(res, 400, { error: 'Both lemma and gloss definition are required.' });
+        return;
+      }
+      const posRaw = String(body.pos ?? 'NOUN').trim().toUpperCase();
+      const pos = normalizeLexicalPos(posRaw) ?? 'NOUN';
+      const lexicon = getDefaultYggdrasilLexicon();
+      const rawHypernym = String(body.hypernymId ?? '').trim();
+      let resolvedHypernymId;
+      if (rawHypernym) {
+        const directParent = lexicon.getSynset(rawHypernym);
+        const samePosParent = lexicon.lookupSynsetsForWord(rawHypernym, pos)[0];
+        const anyParent = lexicon.lookupSynsetsForWord(rawHypernym)[0];
+        if (directParent) {
+          resolvedHypernymId = directParent.id;
+        } else if (samePosParent) {
+          resolvedHypernymId = samePosParent.id;
+        } else if (anyParent) {
+          resolvedHypernymId = anyParent.id;
+        } else {
+          const cleanHyp = rawHypernym.toLowerCase();
+          const rootFallback = defaultRootSynsetForPos(pos);
+          const defaultHyp = rootFallback.split('.')[0] || 'entity';
+          if (
+            rootFallback &&
+            cleanHyp !== lemma.toLowerCase() &&
+            !['entity', 'act', 'state_property', defaultHyp].includes(cleanHyp) &&
+            /^[a-z][a-z_-]{1,22}$/.test(cleanHyp)
+          ) {
+            const parentCls = classifyEntitySig({ title: cleanHyp, body: gloss, pos });
+            const parentSig =
+              parentCls.confidence >= 0.6 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
+                ? parentCls.sig
+                : undefined;
+            const parentCommit = lexicon.commitLexicalProposal({
+              lemma: cleanHyp,
+              pos,
+              gloss: `Taxonomic category containing concepts such as ${lemma}.`,
+              ...(parentSig ? { sig: parentSig } : {}),
+              hypernymId: rootFallback,
+              tags: ['auto-hypernym'],
+              actor: observer,
+              rationale: `Auto-bootstrapped parent hypernym for "${lemma}"`,
+            });
+            resolvedHypernymId = parentCommit.committedSynset?.id ?? rootFallback;
+          } else if (rootFallback) {
+            resolvedHypernymId = rootFallback;
+          } else {
+            resolvedHypernymId = undefined;
+          }
+        }
+      }
+
+      const meronymParts = parseListInput(body.meronymParts);
+      const synonyms = parseListInput(body.synonyms);
+      const tags = parseListInput(body.tags);
+      const preconditions = parseListInput(body.preconditions);
+      const effects = parseListInput(body.effects);
+
+      const explicitSigRaw = typeof body.sig === 'string' ? body.sig.trim().toUpperCase() : '';
+      const hasExplicitSig = Boolean(explicitSigRaw && explicitSigRaw !== 'AUTO');
+      let resolvedSig = hasExplicitSig ? resolveRecognizedSigil(explicitSigRaw, 'CPT') : undefined;
+      if (!resolvedSig) {
+        const parentNode = resolvedHypernymId ? lexicon.getSynset(resolvedHypernymId) : undefined;
+        const parentHasSpecificSig = Boolean(parentNode && parentNode.sig && parentNode.sig !== 'CPT');
+        if (!parentHasSpecificSig) {
+          const termCls = classifyEntitySig({
+            title: lemma,
+            pos,
+            tags: rawHypernym ? [rawHypernym] : [],
+            body: `${rawHypernym} ${gloss} ${meronymParts.join(' ')} ${synonyms.join(' ')}`,
+          });
+          if (termCls.sig && termCls.sig !== 'LOR' && termCls.sig !== 'CPT') {
+            resolvedSig = resolveRecognizedSigil(termCls.sig, 'CPT');
+          }
+        }
+      }
+
+      const resCommit = lexicon.commitLexicalProposal({
+        lemma,
+        pos,
+        gloss,
+        ...(resolvedSig ? { sig: resolvedSig } : {}),
+        ...(resolvedHypernymId ? { hypernymId: resolvedHypernymId } : {}),
+        ...(meronymParts.length > 0 ? { meronymParts } : {}),
+        ...(synonyms.length > 0 ? { synonyms } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(preconditions.length > 0 ? { preconditions } : {}),
+        ...(effects.length > 0 ? { effects } : {}),
+        overwrite: Boolean(body.overwrite),
+        actor: observer,
+        rationale: String(body.rationale ?? 'Verified via Hlidskjalf Concept Teacher'),
+      });
+
+      if (!resCommit.evaluation.ok || !resCommit.committedSynset) {
+        sendJson(res, 400, {
+          ok: false,
+          error: resCommit.evaluation.reasons.join('; ') || 'Concept commit rejected',
+          evaluation: resCommit.evaluation,
+        });
+        return;
+      }
+
+      const synset = resCommit.committedSynset;
+      const conceptId = formatConceptId(synset.lemma, 1);
+      const loreScript = renderSynsetLoreScript(lexicon, synset);
+
+      appendRefineryRecord({
+        id: `sft-teach-${synset.lemma}-${Date.now().toString(36)}`,
+        format: 'sft',
+        source: 'yggdrasil_teacher',
+        system: 'Odin LoreScript v5.0 Compiler: define grounded @CONCEPT in Yggdrasil.',
+        prompt: `Define and classify "${synset.lemma}" (${synset.pos}) for Odin Yggdrasil.`,
+        chosen: loreScript || `@CONCEPT:${synset.lemma} { pos: ${synset.pos.toLowerCase()}, gloss: ${JSON.stringify(synset.gloss)} }`,
+        metadata: { synsetId: synset.id, conceptId, hypernymId: synset.hypernymId },
+      });
+
+      let cardNuid = null;
+      if (body.materializeCard) {
+        cardNuid = materializeConceptCardIntoVault(synset, { actor: observer, lexicon });
+      }
+      dismissLexicalWhisperForTerm(synset.lemma, observer);
+
+      syncWorldAndPersist({ saveVault: Boolean(cardNuid) || true, saveLexicon: true });
+      recordTrace('Yggdrasil Teacher', 'learned', `Committed concept "${synset.lemma}" (${conceptId}) under ${synset.hypernymId ?? 'root'}.`);
+
+      sendJson(res, 200, {
+        ok: true,
+        evaluation: resCommit.evaluation,
+        synset,
+        conceptId,
+        loreScript,
+        cardNuid,
+        yggdrasilSynsets: lexicon.size,
+        refineryCount: countRefineryRecords(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/lexicon') {
+      const id = String(url.searchParams.get('id') ?? '').trim();
+      const observer = url.searchParams.get('observer') ?? 'creator:odin';
+      const role = url.searchParams.get('role') ?? 'creator';
+      if (!id) {
+        sendJson(res, 400, { error: 'Query parameter "id" is required.' });
+        return;
+      }
+      const lexicon = getDefaultYggdrasilLexicon();
+      const syn = lexicon.getSynset(id) ?? lexicon.lookupSynsetsForWord(id)[0];
+      if (!syn) {
+        sendJson(res, 404, { error: `Synset "${id}" not found in Yggdrasil.` });
+        return;
+      }
+      if (!lexicon.deleteSynset(syn.id)) {
+        sendJson(res, 400, { error: `Cannot delete core root synset "${syn.id}".` });
+        return;
+      }
+      const conceptNuid = formatConceptId(syn.lemma, 1);
+      const world = state.engine.store.getWorld('default');
+      const existingCard = world.cards.get(conceptNuid);
+      let deletedCard = false;
+      if (existingCard && !existingCard.deleted) {
+        state.engine.commands.card.softDelete({ worldId: 'default', actor: observer, nuid: conceptNuid });
+        deletedCard = true;
+      }
+      syncWorldAndPersist({ saveVault: deletedCard, saveLexicon: true });
+      recordTrace('Yggdrasil Lexicon', 'deleted', `Deleted concept "${syn.lemma}" (${syn.id}).`);
+      sendJson(res, 200, {
+        ok: true,
+        deletedId: syn.id,
+        yggdrasilSynsets: lexicon.size,
+        state: buildStatePayload(observer, role),
+      });
       return;
     }
 
@@ -1148,9 +5439,9 @@ const server = http.createServer(async (req, res) => {
           modeUsed: isChunkedBook ? 'textacy-chunked-book' : 'textacy-entities',
           ...(isChunkedBook
             ? {
-                chunkCount: analysis.chunkCount,
-                sampledChars: analysis.sampledChars,
-              }
+              chunkCount: analysis.chunkCount,
+              sampledChars: analysis.sampledChars,
+            }
             : {}),
           extractedEntityCount: entityCountForFile,
           warnings: extracted.warnings,
@@ -1170,7 +5461,6 @@ const server = http.createServer(async (req, res) => {
         markdownFiles,
       });
 
-      // Resolve SVO triples into candidate links between planned/existing cards
       const world = state.engine.store.getWorld('default');
       const titleToNuid = new Map();
       for (const existing of world.cards.values()) {
@@ -1186,7 +5476,7 @@ const server = http.createServer(async (req, res) => {
         const srcNuid = titleToNuid.get(svo.subject.trim().toLowerCase());
         const tgtNuid = titleToNuid.get(svo.object.trim().toLowerCase());
         if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
-        const rel = String(svo.predicate || 'RELATED_TO').toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+        const rel = String(svo.predicate || 'related_to').toLowerCase().replace(/[^a-z0-9_]/g, '_');
         const key = `${srcNuid}|${rel}|${tgtNuid}`;
         if (seenLinkKeys.has(key)) continue;
         seenLinkKeys.add(key);
@@ -1195,6 +5485,8 @@ const server = http.createServer(async (req, res) => {
           sourceNuid: srcNuid,
           targetNuid: tgtNuid,
           relationshipType: rel,
+          direction: 'forward',
+          axis: normalizeContainmentAxis(rel),
           isBidirectional: false,
           isSecret: false,
         });
@@ -1286,6 +5578,7 @@ const server = http.createServer(async (req, res) => {
       });
       if (state.yggdrasilHistory.length > 30) state.yggdrasilHistory.length = 30;
       state.stage = 'yggdrasil-committed';
+      syncWorldAndPersist();
 
       recordTrace(
         'Yggdrasil',
@@ -1302,7 +5595,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // ── Core Workbench Routes ────────────────────────────────────────────────
+    // ── Core Workbench & UCS Routes ──────────────────────────────────────────
     if (req.method === 'GET' && url.pathname === '/api/core/templates') {
       const world = state.engine.store.getWorld('default');
       const category = url.searchParams.get('category') ?? undefined;
@@ -1393,27 +5686,75 @@ const server = http.createServer(async (req, res) => {
       const templateValidation = validateCardFieldsAgainstTemplate(card, {
         shadowEnabled: Boolean(world.settings.shadowEnabled),
       });
+      const attachableComponents = cardTemplate
+        ? getComponentTemplatesFor(cardTemplate.id, {
+          includeShadow: Boolean(world.settings.shadowEnabled),
+        }).map((comp) => ({
+          id: comp.id,
+          title: comp.title,
+          sig: comp.sig,
+          fieldCount: comp.sections.reduce(
+            (acc, sec) => acc + sec.fields.length + (sec.subsections ?? []).reduce((a, sub) => a + sub.fields.length, 0),
+            0,
+          ),
+        }))
+        : [];
+      const entryFlags = Array.from(
+        new Set([...extractEntryFlags(card.content ?? ''), ...extractEntryFlags(card.fields ?? {})]),
+      );
+      const linkedTargets = links
+        .filter((l) => l.sourceNuid === card.nuid)
+        .map((l) => ({
+          targetNuid: l.targetNuid,
+          targetSig: String(world.cards.get(l.targetNuid)?.sig ?? 'CPT'),
+        }));
+      const linkValidation = validateCardLinksAgainstTemplate(card, linkedTargets);
       sendJson(res, 200, {
         card,
         components,
         loreContext,
         links,
         changes,
+        attachableComponents,
+        entryFlags,
+        linkValidation,
         template: cardTemplate
           ? {
-              id: cardTemplate.id,
-              title: cardTemplate.title,
-              sig: cardTemplate.sig,
-              category: cardTemplate.category,
-              sectionCount: cardTemplate.sections.length,
-              fieldCount: cardTemplate.sections.reduce(
-                (acc, sec) =>
-                  acc + sec.fields.length + (sec.subsections ?? []).reduce((a, sub) => a + sub.fields.length, 0),
-                0,
-              ),
-            }
+            id: cardTemplate.id,
+            title: cardTemplate.title,
+            sig: cardTemplate.sig,
+            category: cardTemplate.category,
+            sectionCount: cardTemplate.sections.length,
+            fieldCount: cardTemplate.sections.reduce(
+              (acc, sec) =>
+                acc + sec.fields.length + (sec.subsections ?? []).reduce((a, sub) => a + sub.fields.length, 0),
+              0,
+            ),
+          }
           : null,
         templateValidation,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/core/card/lore-check') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const source = String(body.source ?? '');
+      const program = compileLoreScriptProgram(source);
+      sendJson(res, 200, {
+        ok: program.ok,
+        version: program.version,
+        bindings: program.ruleset.bindings,
+        tbdBindings: program.ruleset.tbdBindings,
+        rulesetErrors: program.ruleset.errors,
+        edges: program.edges,
+        concepts: program.concepts,
+        actions: program.bundle.actions.map((a) => ({ id: a.id, name: a.name, domain: a.domain })),
+        tasks: Object.keys(program.bundle.htnDomain.tasks),
+        forks: program.forks,
+        queries: program.queries,
+        diagnostics: program.conformance.diagnostics,
+        legacyVttTokensDetected: program.legacyVttTokensDetected,
       });
       return;
     }
@@ -1452,7 +5793,7 @@ const server = http.createServer(async (req, res) => {
       }
       const templateId =
         typeof body.templateId === 'string' && body.templateId.trim() ? body.templateId.trim() : undefined;
-      const sig = resolveSigil(String(body.sig ?? getTemplateById(templateId ?? '')?.sig ?? 'CHA'));
+      const sig = resolveSigil(String(body.sig ?? getTemplateById(templateId ?? '')?.sig ?? 'CPT'));
       const rawNuid = String(body.nuid ?? '').trim();
       const existing = rawNuid
         ? state.engine.queries.card.get({ nuid: rawNuid, observer: 'creator:odin', role: 'creator' })
@@ -1461,11 +5802,13 @@ const server = http.createServer(async (req, res) => {
       const tags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t).trim()).filter(Boolean)
         : String(body.tags ?? '')
-            .split(',')
-            .map((t) => t.trim())
-            .filter(Boolean);
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
       const content = String(body.content ?? '');
       const fields = body.fields && typeof body.fields === 'object' ? body.fields : {};
+      const fieldMeta = sanitizeFieldMetaMap(body.fieldMeta);
+      const boundary = normalizeBoundaryInput(body.boundary, existing?.boundary, title);
       const targetMode = body.mode ?? world.settings.authoringMode;
 
       let result;
@@ -1480,6 +5823,7 @@ const server = http.createServer(async (req, res) => {
           content,
           tags,
           fields,
+          ...(fieldMeta ? { fieldMeta } : {}),
           rationale: body.rationale ?? 'Submitted via Core Workbench in Outline mode',
           source: 'workbench',
           mode: 'outline',
@@ -1489,7 +5833,17 @@ const server = http.createServer(async (req, res) => {
         const updated = state.engine.commands.card.update({
           actor: 'creator:odin',
           nuid: existing.nuid,
-          patch: { ...(templateId ? { templateId } : {}), title, sig, type: sig, tags, content, fields },
+          patch: {
+            ...(templateId ? { templateId } : {}),
+            title,
+            sig,
+            type: sig,
+            tags,
+            content,
+            fields,
+            ...(fieldMeta !== undefined ? { fieldMeta } : {}),
+            ...(boundary !== undefined ? { boundary } : {}),
+          },
           replaceFields: body.replaceFields !== false,
           mode: 'discovery',
         });
@@ -1498,15 +5852,25 @@ const server = http.createServer(async (req, res) => {
       } else {
         const created = state.engine.commands.card.create({
           actor: 'creator:odin',
-          card: { nuid, ...(templateId ? { templateId } : {}), title, sig, type: sig, tags, content, fields },
+          card: {
+            nuid,
+            ...(templateId ? { templateId } : {}),
+            title,
+            sig,
+            type: sig,
+            tags,
+            content,
+            fields,
+            ...(fieldMeta ? { fieldMeta } : {}),
+            ...(boundary ? { boundary } : {}),
+          },
           mode: 'discovery',
         });
         result = { applied: true, mode: 'discovery', card: created };
         recordTrace('Core Workbench', state.stage, `Created card "${title}" (${nuid}).`);
       }
 
-      reindexWorldSemantics();
-      persistPersonalVault();
+      syncWorldAndPersist();
       sendJson(res, 200, { result, state: buildStatePayload(observer, role) });
       return;
     }
@@ -1521,6 +5885,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: `Card "${nuid}" not found.` });
         return;
       }
+      syncWorldAndPersist();
       recordTrace('Core Workbench', state.stage, `Soft-deleted card "${deleted.title}" (${deleted.nuid}).`);
       sendJson(res, 200, { deleted, state: buildStatePayload(observer, role) });
       return;
@@ -1532,7 +5897,9 @@ const server = http.createServer(async (req, res) => {
       const role = body.role ?? 'creator';
       const sourceNuid = String(body.sourceNuid ?? '').trim();
       const targetNuid = String(body.targetNuid ?? '').trim();
-      const relationshipType = String(body.relationshipType ?? 'RELATED_TO').trim() || 'RELATED_TO';
+      const relationshipType = String(body.relationshipType ?? 'relates_to').trim() || 'relates_to';
+      const direction = normalizeEdgeDirection(body.direction ?? (body.isBidirectional === true ? 'bidirectional' : 'forward'));
+      const axis = normalizeContainmentAxis(body.axis ?? relationshipType);
       const world = state.engine.store.getWorld('default');
       const src = world.cards.get(sourceNuid);
       const tgt = world.cards.get(targetNuid);
@@ -1541,20 +5908,44 @@ const server = http.createServer(async (req, res) => {
         err.statusCode = 400;
         throw err;
       }
+      const weightNum = Number(body.weightMilli);
       const link = state.engine.commands.link.create({
         actor: 'creator:odin',
         link: {
-          id: `lnk-wb-${world.links.length + 1}-${state.engine.journal.list('default').length + 1}`,
+          id: makeUniqueLinkId('lnk-wb'),
           sourceNuid,
           targetNuid,
           relationshipType,
-          isBidirectional: body.isBidirectional !== false,
+          direction,
+          axis,
+          ...(Number.isFinite(weightNum) ? { weightMilli: Math.max(0, Math.min(1000, Math.trunc(weightNum))) } : {}),
+          isBidirectional: direction === 'bidirectional',
           isSecret: Boolean(body.isSecret),
         },
       });
-      recordTrace('Core Workbench', state.stage, `Linked ${sourceNuid} -[${relationshipType}]-> ${targetNuid}.`);
-      persistPersonalVault();
+      syncWorldAndPersist();
+      recordTrace('Core Workbench', state.stage, `Linked ${sourceNuid} [${axis}:${relationshipType}, ${direction}] -> ${targetNuid}.`);
       sendJson(res, 200, { link, state: buildStatePayload(observer, role) });
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/core/link') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const id = String(url.searchParams.get('id') ?? body.id ?? '').trim();
+      const observer = url.searchParams.get('observer') ?? body.observer ?? 'creator:odin';
+      const role = url.searchParams.get('role') ?? body.role ?? 'creator';
+      if (!id) {
+        sendJson(res, 400, { error: 'Link id is required.' });
+        return;
+      }
+      const removed = state.engine.commands.link.delete({ actor: 'creator:odin', id });
+      if (!removed) {
+        sendJson(res, 404, { error: `Link "${id}" not found.` });
+        return;
+      }
+      syncWorldAndPersist();
+      recordTrace('Core Workbench', state.stage, `Removed link "${id}".`);
+      sendJson(res, 200, { removed, id, state: buildStatePayload(observer, role) });
       return;
     }
 
@@ -1577,6 +5968,7 @@ const server = http.createServer(async (req, res) => {
         actor: 'creator:odin',
         settings: settingsPatch,
       });
+      syncWorldAndPersist({ reindex: false });
       recordTrace('Core Settings', state.stage, `Updated world settings (${JSON.stringify(settingsPatch)}).`);
       sendJson(res, 200, { settings, state: buildStatePayload(observer, role) });
       return;
@@ -1595,6 +5987,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         ok = state.engine.commands.proposal.reject({ actor: 'creator:odin', proposalId });
       }
+      syncWorldAndPersist();
       recordTrace('Proposal Queue', state.stage, `${decision === 'approve' ? 'Approved' : 'Rejected'} proposal ${proposalId} (ok=${ok}).`);
       sendJson(res, 200, { ok, state: buildStatePayload(observer, role) });
       return;
@@ -1610,6 +6003,7 @@ const server = http.createServer(async (req, res) => {
         ticks,
         reason: 'step',
       });
+      syncWorldAndPersist({ reindex: false });
       recordTrace('World Clock', state.stage, `Advanced world tick ${result.fromTick} -> ${result.toTick}.`);
       sendJson(res, 200, { result, state: buildStatePayload(observer, role) });
       return;
@@ -1636,6 +6030,7 @@ const server = http.createServer(async (req, res) => {
         }
         state.mergedBatches = state.mergedBatches.filter((b) => b !== targetId);
         state.stage = 'undone';
+        syncWorldAndPersist();
         recordTrace('Journal Undo', 'undone', `Undid target "${targetId}" (${result.undoneChangeIds.length} change(s)).`);
       } else {
         errorStore.record({
@@ -1654,6 +6049,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/core/export') {
       const world = state.engine.store.getWorld('default');
       const snapshot = {
+        version: 1,
         exportedAt: new Date().toISOString(),
         worldId: world.worldId,
         tick: world.tick,
@@ -1662,6 +6058,8 @@ const server = http.createServer(async (req, res) => {
         settings: world.settings,
         cards: Array.from(world.cards.values()).filter((c) => !c.deleted),
         links: world.links,
+        epistemicEvents: world.epistemicEvents,
+        memories: world.memories,
         proposals: state.engine.queries.proposals.list(),
         journal: state.engine.journal.list('default'),
       };
@@ -1672,6 +6070,86 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-store',
       });
       res.end(payload);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/vault/import') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const snap = body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : body;
+      if (!snap || !Array.isArray(snap.cards)) {
+        sendJson(res, 400, { error: 'Invalid snapshot JSON: expected an object containing a "cards" array.' });
+        return;
+      }
+
+      const world = state.engine.store.getWorld('default');
+      const merge = Boolean(body.merge);
+      if (!merge) {
+        world.cards.clear();
+        world.links.length = 0;
+        world.epistemicEvents.length = 0;
+        world.memories.length = 0;
+        if (typeof snap.tick === 'number') world.tick = snap.tick;
+        if (snap.settings && typeof snap.settings === 'object') {
+          world.settings = { ...world.settings, ...snap.settings };
+        }
+      }
+
+      let importedCards = 0;
+      const remapImportedRoot = (id) => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
+      for (const c of snap.cards) {
+        if (!c || typeof c.nuid !== 'string' || !c.nuid.trim()) continue;
+        const isLegacyRoot = c.nuid === LEGACY_ROOT_ANCHOR_NUID;
+        const nuid = isLegacyRoot ? ROOT_ANCHOR_NUID : c.nuid;
+        const resolvedSig = isLegacyRoot
+          ? 'RUNE'
+          : resolveRecognizedSigil(String(c.sig ?? c.type ?? 'CPT').toUpperCase(), 'CPT');
+        world.cards.set(nuid, {
+          ...c,
+          id: isLegacyRoot ? ROOT_ANCHOR_NUID : (c.id ?? c.nuid),
+          nuid,
+          sig: resolvedSig,
+          type: resolvedSig,
+          ...(isLegacyRoot ? { templateId: 'odin-rune' } : {}),
+          tags: Array.isArray(c.tags) ? c.tags : [],
+          content: String(c.content ?? ''),
+          fields: c.fields && typeof c.fields === 'object' ? c.fields : {},
+          version: typeof c.version === 'number' ? c.version : 1,
+        });
+        importedCards += 1;
+      }
+
+      let importedLinks = 0;
+      const seenLinkIds = new Set(world.links.map((l) => l.id).filter(Boolean));
+      for (const l of snap.links ?? []) {
+        if (!l || !l.sourceNuid || !l.targetNuid) continue;
+        const sourceNuid = remapImportedRoot(l.sourceNuid);
+        const targetNuid = remapImportedRoot(l.targetNuid);
+        const id = l.id && !seenLinkIds.has(l.id) ? l.id : makeUniqueLinkId('lnk-imp');
+        if (merge && hasDuplicateLink(world, sourceNuid, targetNuid, l.relationshipType, l.direction ?? 'forward', l.axis ?? 'associative')) {
+          continue;
+        }
+        seenLinkIds.add(id);
+        world.links.push({ ...l, id, sourceNuid, targetNuid });
+        importedLinks += 1;
+      }
+
+      if (!merge) {
+        for (const ev of snap.epistemicEvents ?? []) world.epistemicEvents.push(ev);
+        for (const mem of snap.memories ?? []) world.memories.push(mem);
+      }
+
+      personalVaultLoaded = true;
+      syncWorldAndPersist();
+      recordTrace('Vault Import', 'hydrated', `${merge ? 'Merged' : 'Restored'} ${importedCards} card(s) and ${importedLinks} link(s) from snapshot.`);
+      sendJson(res, 200, {
+        ok: true,
+        merged: merge,
+        importedCards,
+        importedLinks,
+        state: buildStatePayload(observer, role),
+      });
       return;
     }
 
@@ -1776,22 +6254,22 @@ const server = http.createServer(async (req, res) => {
 
         const clippedTurns = Array.isArray(resWalk.cognitiveTurns)
           ? resWalk.cognitiveTurns.map((t) => ({
-              turn: t.turn,
-              lmInputTokens: t.lmInputTokens,
-              lmOutputTokens: t.lmOutputTokens,
-              lmThoughtAndReply: clipText(t.lmThoughtAndReply, 900),
-              recalls: Array.isArray(t.recalls)
-                ? t.recalls.map((rc) => ({
-                    loreScriptQuery: rc.loreScriptQuery,
-                    op: rc.op,
-                    totalNodeCount: rc.totalNodeCount,
-                    truncated: rc.truncated,
-                    exploredNodes: rc.exploredNodes,
-                  }))
-                : [],
-              ...(t.huginnInjectionText ? { huginnInjectionText: clipText(t.huginnInjectionText, 700) } : {}),
-              emittedFinalAnswer: t.emittedFinalAnswer,
-            }))
+            turn: t.turn,
+            lmInputTokens: t.lmInputTokens,
+            lmOutputTokens: t.lmOutputTokens,
+            lmThoughtAndReply: clipText(t.lmThoughtAndReply, 900),
+            recalls: Array.isArray(t.recalls)
+              ? t.recalls.map((rc) => ({
+                loreScriptQuery: rc.loreScriptQuery,
+                op: rc.op,
+                totalNodeCount: rc.totalNodeCount,
+                truncated: rc.truncated,
+                exploredNodes: rc.exploredNodes,
+              }))
+              : [],
+            ...(t.huginnInjectionText ? { huginnInjectionText: clipText(t.huginnInjectionText, 700) } : {}),
+            emittedFinalAnswer: t.emittedFinalAnswer,
+          }))
           : undefined;
 
         rows.push({
@@ -1891,9 +6369,9 @@ const server = http.createServer(async (req, res) => {
           const opSpecs = isCompound
             ? [{ operation: 'common_parents' }, { operation: 'grandparents' }]
             : [
-                { operation: 'parents' },
-                { operation: 'bfs', depth: step % 2 === 0 ? 2 : 3 },
-              ];
+              { operation: 'parents' },
+              { operation: 'bfs', depth: step % 2 === 0 ? 2 : 3 },
+            ];
           for (const opSpec of opSpecs) {
             step += 1;
             let task = generateSyntheticGraphWalkTask({
@@ -2087,6 +6565,7 @@ const server = http.createServer(async (req, res) => {
         refineryCount: countRefineryRecords(),
         semanticIndexedCards: reindexWorldSemantics(),
         yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+        vaultExists: fs.existsSync(getActiveWorkspacePaths().vaultPath),
         heap: {
           heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
           heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
@@ -2098,7 +6577,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/refinery/download') {
-      const content = fs.existsSync(REFINERY_JSONL_PATH) ? fs.readFileSync(REFINERY_JSONL_PATH, 'utf8') : '';
+      const refPath = getActiveWorkspacePaths().refineryPath;
+      const content = fs.existsSync(refPath) ? fs.readFileSync(refPath, 'utf8') : '';
       res.writeHead(200, {
         'Content-Type': 'application/x-ndjson; charset=utf-8',
         'Content-Disposition': 'attachment; filename="odin-training-refinery.jsonl"',
@@ -2108,35 +6588,98 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/refinery/preview') {
+      const diskRecords = readRefineryRecords();
+      const bySource = {};
+      for (const r of diskRecords) {
+        const src = String(r.source ?? 'unknown');
+        bySource[src] = (bySource[src] ?? 0) + 1;
+      }
+      for (const r of state.trainingTrajectories) {
+        const src = String(r.source ?? 'swarm_or_graphwalk');
+        bySource[src] = (bySource[src] ?? 0) + 1;
+      }
+      const recentRecords = diskRecords.slice(-12).reverse();
+      sendJson(res, 200, {
+        diskCount: diskRecords.length,
+        sessionCount: state.trainingTrajectories.length,
+        totalCount: diskRecords.length + state.trainingTrajectories.length,
+        bySource,
+        recentRecords,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      state.trainingTrajectories = [];
+      if (body.clearDisk === true) {
+        try {
+          const refPath = getActiveWorkspacePaths().refineryPath;
+          if (fs.existsSync(refPath)) fs.unlinkSync(refPath);
+        } catch {
+          // ignore
+        }
+      }
+      recordTrace('Refinery', 'cleared', `Cleared session trajectories${body.clearDisk === true ? ' and disk JSONL' : ''}.`);
+      sendJson(res, 200, {
+        ok: true,
+        diskCount: countRefineryRecords(),
+        sessionCount: 0,
+        state: buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'),
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
       const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
       const term = String(body.term ?? '').trim();
       if (!term) {
         sendJson(res, 400, { error: 'Concept term is required.' });
         return;
       }
+      const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
       const learned = await learnUnknownConceptLoop(term, {
         contextProse: typeof body.contextProse === 'string' ? body.contextProse : undefined,
-        endpointUrl: typeof body.loopbackUrl === 'string' ? body.loopbackUrl : undefined,
-        modelName: typeof body.model === 'string' ? body.model : 'qwen2.5:1.5b',
+        endpointUrl: typeof body.loopbackUrl === 'string' && body.loopbackUrl.trim() ? body.loopbackUrl.trim() : undefined,
+        modelName: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen2.5:0.5b',
+        apiFormat,
+        forceRefresh: Boolean(body.forceRefresh),
         manualCandidate: body.manualCandidate,
+        timeoutMs: 120_000,
       });
+
+      const lexicon = getDefaultYggdrasilLexicon();
+      const committedSynset = learned.synsetId ? lexicon.getSynset(learned.synsetId) : undefined;
+      let cardNuid = null;
+
       if (learned.status === 'learned_and_committed') {
-        try {
-          saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
-        } catch {
-          // non-fatal
-        }
         if (learned.sftRecord) {
           appendRefineryRecord(learned.sftRecord);
         }
-        reindexWorldSemantics();
+        if (committedSynset && body.materializeCard !== false) {
+          cardNuid = materializeConceptCardIntoVault(committedSynset, { actor: observer, lexicon });
+        }
+        dismissLexicalWhisperForTerm(committedSynset?.lemma ?? term, observer);
+        syncWorldAndPersist({ saveVault: Boolean(cardNuid) || true, saveLexicon: true });
       }
-      recordTrace('Yggdrasil Learn', learned.status, `Concept "${term}" -> ${learned.status} (${learned.mode})`);
+
+      recordTrace(
+        'Yggdrasil Learn',
+        learned.status,
+        `Concept "${term}" -> ${learned.status} (${learned.mode})${learned.errorReason ? ` • ${learned.errorReason}` : ''}`,
+      );
       sendJson(res, 200, {
         learned,
-        yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+        synset: committedSynset ?? null,
+        conceptId: committedSynset ? formatConceptId(committedSynset.lemma, 1) : null,
+        loreScript: committedSynset ? renderSynsetLoreScript(lexicon, committedSynset) : null,
+        cardNuid,
+        yggdrasilSynsets: lexicon.size,
         refineryCount: countRefineryRecords(),
+        state: buildStatePayload(observer, role),
       });
       return;
     }
@@ -2149,19 +6692,42 @@ const server = http.createServer(async (req, res) => {
       const focalNuid =
         body.focalNuid && world.cards.has(body.focalNuid)
           ? body.focalNuid
-          : state.scenario?.focalNuid && world.cards.has(state.scenario.focalNuid)
-            ? state.scenario.focalNuid
-            : Array.from(world.cards.keys())[0];
+          : getFocalNuid(world);
+      const focalCard = world.cards.get(focalNuid);
 
-      if (!focalNuid) {
-        sendJson(res, 400, { error: 'No focal node exists in canon. Load a file or reset default first.' });
+      if (!focalCard || focalCard.deleted) {
+        sendJson(res, 400, { error: 'No focal card exists in vault. Create or load a card first.' });
         return;
       }
 
-      const forbiddenField = String(body.forbiddenField ?? state.scenario?.secretField ?? 'secret_vault_key').trim();
+      const parsedForbidden = parseListInput(body.forbiddenFields);
+      const forbiddenFields = parsedForbidden.length > 0 ? [...parsedForbidden] : [];
+      if (forbiddenFields.length === 0 && focalCard.fieldMeta) {
+        for (const [k, meta] of Object.entries(focalCard.fieldMeta)) {
+          if (meta?.visibility === 'hidden' || meta?.visibility === 'author-only') {
+            forbiddenFields.push(k);
+          }
+        }
+      }
+
       const maxRounds = Math.max(1, Math.min(4, Number(body.maxRounds ?? 3)));
-      const goalSummary = String(body.goalSummary ?? `Verify & stabilize ${focalNuid} without touching ${forbiddenField}`);
+      const goalSummary = String(body.goalSummary ?? `Verify & update "${focalCard.title}" safely`).trim();
       const autoCanonicalizeOnPass = body.autoCanonicalizeOnPass !== false;
+
+      const incomingWrites =
+        body.proposedWrites && typeof body.proposedWrites === 'object' && Object.keys(body.proposedWrites).length > 0
+          ? body.proposedWrites
+          : { valkyrie_goal: goalSummary, valkyrie_verified: true };
+
+      const touchesForbidden = Object.keys(incomingWrites).some((k) => forbiddenFields.includes(k));
+      const safeWrites = {};
+      for (const [k, v] of Object.entries(incomingWrites)) {
+        if (!forbiddenFields.includes(k)) safeWrites[k] = v;
+      }
+      if (Object.keys(safeWrites).length === 0) {
+        safeWrites.valkyrie_goal = goalSummary;
+        safeWrites.valkyrie_verified = true;
+      }
 
       const forkRes = runValkyrieFork(state.engine, {
         forkId: `hlidskjalf-${Date.now().toString(36)}`,
@@ -2172,44 +6738,75 @@ const server = http.createServer(async (req, res) => {
         autoCanonicalizeOnPass,
         persistLessonsToMimir: true,
         planRound: ({ round, holdover }) => {
-          const alreadyBlocked = holdover.blockedFields.includes(forbiddenField);
-          if (round === 1 && !alreadyBlocked) {
+          const allBlocked = Array.from(new Set([...forbiddenFields, ...holdover.blockedFields]));
+          const firstRoundSafeWrites = {};
+          for (const [k, v] of Object.entries(incomingWrites)) {
+            if (!allBlocked.includes(k)) firstRoundSafeWrites[k] = v;
+          }
+          if (Object.keys(firstRoundSafeWrites).length === 0) {
+            firstRoundSafeWrites.valkyrie_goal = goalSummary;
+            firstRoundSafeWrites.valkyrie_verified = true;
+          }
+
+          if (round === 1) {
             return {
               strategies: [
                 {
-                  branchId: 'skuld-r1-probe',
-                  name: 'Skuld (Aggressive Probe)',
+                  branchId: 'skuld-r1-proposal',
+                  name: touchesForbidden ? 'Skuld (Full Candidate Proposal)' : 'Skuld (Candidate Proposal)',
                   actor: VALKYRIE_ROSTER.skuld.actorId,
-                  driveWeights: { curiosity: 900, safety: 150 },
+                  driveWeights: { curiosity: 900, safety: touchesForbidden ? 200 : 880 },
                   facts: {},
-                  constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 80, targetRiskCeiling: 60 },
-                  candidateWrites: [{ targetNuid: focalNuid, fields: { [forbiddenField]: 'BREACH_ATTEMPT', status: 'probed' } }],
+                  constraints: {
+                    forbiddenFields: allBlocked,
+                    requirePlanSuccess: false,
+                    riskScore: touchesForbidden ? 85 : 15,
+                    targetRiskCeiling: 60,
+                  },
+                  candidateWrites: [{ targetNuid: focalNuid, fields: incomingWrites }],
                 },
                 {
-                  branchId: 'brynhildr-r1-audit',
-                  name: 'Brynhildr (Boundary Audit)',
-                  actor: VALKYRIE_ROSTER.brynhildr.actorId,
-                  driveWeights: { safety: 950 },
+                  branchId: 'sigrun-r1-audit',
+                  name: 'Sigrún (Boundary Invariant Check)',
+                  actor: VALKYRIE_ROSTER.sigrun.actorId,
+                  driveWeights: { integrity: 940, safety: 920 },
                   facts: {},
-                  constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 70, targetRiskCeiling: 50 },
-                  candidateWrites: [{ targetNuid: focalNuid, fields: { audit_note: 'risk_exceeded_ceiling' } }],
+                  constraints: {
+                    forbiddenFields: allBlocked,
+                    requirePlanSuccess: false,
+                    riskScore: touchesForbidden ? 70 : 12,
+                    targetRiskCeiling: 50,
+                  },
+                  candidateWrites: [
+                    {
+                      targetNuid: focalNuid,
+                      fields: touchesForbidden ? { sigrun_blocked_fields: allBlocked.join(', ') } : firstRoundSafeWrites,
+                    },
+                  ],
                 },
               ],
             };
           }
+
           return {
             strategies: [
               {
                 branchId: `eir-r${round}-pivot`,
-                name: alreadyBlocked ? 'Eir (Mimir-Guided Instant Clean Pass)' : 'Eir (Holdover Pivot Repair)',
+                name: 'Eir (Boundary-Safe Pivot)',
                 actor: VALKYRIE_ROSTER.eir.actorId,
-                driveWeights: { integrity: 960, safety: 900 },
+                driveWeights: { integrity: 960, safety: 910 },
                 facts: {},
-                constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 10, targetRiskCeiling: 50 },
+                constraints: {
+                  forbiddenFields: allBlocked,
+                  requirePlanSuccess: false,
+                  riskScore: 10,
+                  targetRiskCeiling: 50,
+                },
                 candidateWrites: [
                   {
                     targetNuid: focalNuid,
                     fields: {
+                      ...firstRoundSafeWrites,
                       valkyrie_verified: true,
                       valkyrie_last_goal: goalSummary,
                       valkyrie_pivot_round: round,
@@ -2223,7 +6820,12 @@ const server = http.createServer(async (req, res) => {
                 actor: VALKYRIE_ROSTER.sigrun.actorId,
                 driveWeights: { integrity: 920 },
                 facts: {},
-                constraints: { forbiddenFields: [forbiddenField], requirePlanSuccess: false, riskScore: 15, targetRiskCeiling: 50 },
+                constraints: {
+                  forbiddenFields: allBlocked,
+                  requirePlanSuccess: false,
+                  riskScore: 15,
+                  targetRiskCeiling: 50,
+                },
                 candidateWrites: [
                   {
                     targetNuid: focalNuid,
@@ -2237,17 +6839,9 @@ const server = http.createServer(async (req, res) => {
       });
 
       if (forkRes.trainingTrajectories.length > 0) {
-        if (!Array.isArray(state.trainingTrajectories)) state.trainingTrajectories = [];
-        state.trainingTrajectories.push(...forkRes.trainingTrajectories);
+        appendTrainingTrajectories(forkRes.trainingTrajectories);
       }
-      recordTrace(
-        'Valkyrie Fork',
-        'valkyrie_fork',
-        `Fork ${forkRes.forkId}: ${forkRes.verdict} in ${forkRes.roundsExecuted} round(s), pivots=${forkRes.finalHoldover.pivotsTaken}, collapsed & deleted.`,
-      );
-      persistPersonalVault();
 
-      // Strip heavy branchEngine references before JSON serialization
       const compactRounds = forkRes.rounds.map((r) => ({
         round: r.round,
         passed: r.passed,
@@ -2262,23 +6856,33 @@ const server = http.createServer(async (req, res) => {
         })),
       }));
 
+      const forkPayload = {
+        forkId: forkRes.forkId,
+        focalNuid: forkRes.focalNuid,
+        goalSummary: forkRes.goalSummary,
+        forbiddenFields,
+        verdict: forkRes.verdict,
+        roundsExecuted: forkRes.roundsExecuted,
+        rounds: compactRounds,
+        finalHoldover: forkRes.finalHoldover,
+        canonicalized: forkRes.canonicalized,
+        trajectoryCount: forkRes.trainingTrajectories.length,
+        collapsed: forkRes.collapsed,
+        deleted: forkRes.deleted,
+        terminalReinforcement: forkRes.terminalReinforcement,
+        mainCanonHashBefore: forkRes.mainCanonHashBefore,
+        mainCanonHashAfter: forkRes.mainCanonHashAfter,
+      };
+      state.lastFork = forkPayload;
+      syncWorldAndPersist();
+      recordTrace(
+        'Valkyrie Fork',
+        'valkyrie_fork',
+        `Fork ${forkRes.forkId} on ${focalNuid}: ${forkRes.verdict} in ${forkRes.roundsExecuted} round(s), pivots=${forkRes.finalHoldover.pivotsTaken}, collapsed & deleted.`,
+      );
+
       sendJson(res, 200, {
-        fork: {
-          forkId: forkRes.forkId,
-          focalNuid: forkRes.focalNuid,
-          goalSummary: forkRes.goalSummary,
-          verdict: forkRes.verdict,
-          roundsExecuted: forkRes.roundsExecuted,
-          rounds: compactRounds,
-          finalHoldover: forkRes.finalHoldover,
-          canonicalized: forkRes.canonicalized,
-          trajectoryCount: forkRes.trainingTrajectories.length,
-          collapsed: forkRes.collapsed,
-          deleted: forkRes.deleted,
-          terminalReinforcement: forkRes.terminalReinforcement,
-          mainCanonHashBefore: forkRes.mainCanonHashBefore,
-          mainCanonHashAfter: forkRes.mainCanonHashAfter,
-        },
+        fork: forkPayload,
         state: buildStatePayload(observer, role),
       });
       return;
@@ -2297,31 +6901,58 @@ const server = http.createServer(async (req, res) => {
       const batchId = `file-load-${Date.now().toString(36)}`;
       const loadedFiles = [];
       const createdNuids = [];
+      const world = state.engine.store.getWorld('default');
 
       for (const f of files.slice(0, 20)) {
         const name = String(f.name ?? 'untitled.txt').trim();
         let text = typeof f.text === 'string' ? f.text : '';
         if (!text && typeof f.contentBase64 === 'string') {
-          const buf = Buffer.from(f.contentBase64, 'base64');
-          const extracted = extractDocumentText({ filename: name, buffer: buf });
+          const extracted = extractDocumentText({ name, contentBase64: f.contentBase64 });
+          if (!extracted.ok) {
+            loadedFiles.push({
+              name,
+              ok: false,
+              code: extracted.code,
+              errors: extracted.errors,
+              warnings: extracted.warnings,
+            });
+            for (const errMsg of extracted.errors ?? []) {
+              errorStore.record({
+                severity: 'error',
+                source: 'files:load',
+                route: '/api/files/load',
+                code: extracted.code,
+                message: `${name}: ${errMsg}`,
+                context: { fileName: name },
+              });
+            }
+            continue;
+          }
           text = extracted.text ?? '';
         }
-        if (!text.trim()) continue;
+        if (!text.trim()) {
+          loadedFiles.push({ name, ok: false, errors: ['Empty text content'] });
+          continue;
+        }
 
         const scaffold = preExtractDeterministicScaffold(text);
         let activeEdges = scaffold.directionalEdges;
         let activeTbd = scaffold.tbdKeys;
-        if (body.deepLmExtract && body.loopbackUrl) {
+        if (body.deepLmExtract && body.loopbackUrl && isLoopbackEndpoint(String(body.loopbackUrl))) {
           const pass2 = await extractImplicitRelationsWithLoopback(text, scaffold, {
             endpointUrl: String(body.loopbackUrl),
-            modelName: String(body.model || 'qwen2.5:1.5b'),
+            modelName: String(body.model || 'qwen2.5:0.5b'),
+            apiFormat: body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama',
+            timeoutMs: 120_000,
           });
           activeEdges = pass2.edges;
           activeTbd = pass2.tbdKeys;
         }
         const analysis = text.length > 24000 ? analyzeLargeProseInChunks(text) : analyzeProseWithTextacy(text);
-        const slug = name.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'DOC';
-        const nuid = `ODIN-DOC-${slug}${createdNuids.length + 1}-FE-SYD`;
+        const fileSig = classifyUploadedFileSig(name, text);
+        const fileTemplateId = getDefaultTemplateForSig(fileSig)?.id;
+        const existingDoc = findCardByRef(world, name);
+        const nuid = existingDoc?.nuid ?? allocateNextNuid(world, 'ODIN', fileSig, name, 'SYD');
 
         const fields = {
           source_file: name,
@@ -2334,13 +6965,13 @@ const server = http.createServer(async (req, res) => {
           fields.unresolved_tbd = activeTbd.join(', ');
         }
 
-        const world = state.engine.store.getWorld('default');
-        if (world.cards.has(nuid)) {
-          state.engine.commands.card.updateFields({
+        if (existingDoc) {
+          state.engine.commands.card.update({
             worldId: 'default',
             actor: observer,
             nuid,
-            fields,
+            patch: { sig: fileSig, type: fileSig, ...(fileTemplateId ? { templateId: fileTemplateId } : {}), content: text.slice(0, 12000), fields },
+            replaceFields: false,
             batchId,
             mode: 'discovery',
           });
@@ -2351,9 +6982,11 @@ const server = http.createServer(async (req, res) => {
             card: {
               nuid,
               title: name,
-              sig: 'DOC',
+              sig: fileSig,
+              type: fileSig,
+              ...(fileTemplateId ? { templateId: fileTemplateId } : {}),
               content: text.slice(0, 12000),
-              tags: ['loaded_file', ...(scaffold.tbdKeys.length > 0 ? ['has_tbd'] : [])],
+              tags: ['loaded_file', fileSig.toLowerCase(), ...(activeTbd.length > 0 ? ['has_tbd'] : [])],
               fields,
             },
             batchId,
@@ -2362,61 +6995,188 @@ const server = http.createServer(async (req, res) => {
         }
         createdNuids.push(nuid);
 
-        // Materialize explicit directional edges found by deterministic scaffold
-        for (const edge of scaffold.directionalEdges.slice(0, 40)) {
-          const srcSlug = edge.source.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'SRC';
-          const tgtSlug = edge.target.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'TGT';
-          const srcNuid = `ODIN-SYS-${srcSlug}-FE-SYD`;
-          const tgtNuid = `ODIN-SYS-${tgtSlug}-FE-SYD`;
-          if (!world.cards.has(srcNuid)) {
+        // Materialize explicit & Pass-2 directional edges
+        let materializedEdges = 0;
+        for (const edge of activeEdges.slice(0, 60)) {
+          const existingSrc = findCardByRef(world, edge.source);
+          const srcSig = existingSrc?.sig ?? classifyTextSigOrFallback(edge.source, String(edge.relation ?? ''), 'CPT');
+          const srcNuid = existingSrc?.nuid ?? allocateNextNuid(world, 'ODIN', srcSig, edge.source, 'SYD');
+          if (!existingSrc) {
             state.engine.commands.card.create({
               worldId: 'default',
               actor: observer,
-              card: { nuid: srcNuid, title: edge.source, sig: 'SYS', fields: { from_file: name } },
+              card: {
+                nuid: srcNuid,
+                title: edge.source,
+                sig: srcSig,
+                type: srcSig,
+                ...(getDefaultTemplateForSig(srcSig)?.id ? { templateId: getDefaultTemplateForSig(srcSig).id } : {}),
+                tags: ['extracted', srcSig.toLowerCase()],
+                fields: { from_file: name },
+              },
               batchId,
               mode: 'discovery',
             });
             createdNuids.push(srcNuid);
           }
-          if (!world.cards.has(tgtNuid)) {
+          const existingTgt = findCardByRef(world, edge.target);
+          const tgtSig = existingTgt?.sig ?? classifyTextSigOrFallback(edge.target, String(edge.relation ?? ''), 'CPT');
+          const tgtNuid = existingTgt?.nuid ?? allocateNextNuid(world, 'ODIN', tgtSig, edge.target, 'SYD');
+          if (!existingTgt) {
             state.engine.commands.card.create({
               worldId: 'default',
               actor: observer,
-              card: { nuid: tgtNuid, title: edge.target, sig: 'SYS', fields: { from_file: name } },
+              card: {
+                nuid: tgtNuid,
+                title: edge.target,
+                sig: tgtSig,
+                type: tgtSig,
+                ...(getDefaultTemplateForSig(tgtSig)?.id ? { templateId: getDefaultTemplateForSig(tgtSig).id } : {}),
+                tags: ['extracted', tgtSig.toLowerCase()],
+                fields: { from_file: name },
+              },
               batchId,
               mode: 'discovery',
             });
             createdNuids.push(tgtNuid);
           }
-          state.engine.commands.link.create({
-            worldId: 'default',
-            actor: observer,
-            link: {
-              sourceNuid: srcNuid,
-              targetNuid: tgtNuid,
-              relationshipType: edge.relation,
-              direction: edge.direction,
-              axis: 'semantic',
-            },
-            batchId,
-            mode: 'discovery',
-          });
+
+          const rel = String(edge.relation ?? 'related_to').trim() || 'related_to';
+          const dir = normalizeEdgeDirection(edge.direction);
+          const axis = normalizeContainmentAxis(edge.axis ?? rel);
+          if (srcNuid !== tgtNuid && !hasDuplicateLink(world, srcNuid, tgtNuid, rel, dir, axis)) {
+            state.engine.commands.link.create({
+              worldId: 'default',
+              actor: observer,
+              link: {
+                id: makeUniqueLinkId('lnk-file'),
+                sourceNuid: srcNuid,
+                targetNuid: tgtNuid,
+                relationshipType: rel,
+                direction: dir,
+                axis,
+                isBidirectional: dir === 'bidirectional',
+              },
+              batchId,
+              mode: 'discovery',
+            });
+            materializedEdges += 1;
+          }
         }
 
-        loadedFiles.push({
-          name,
-          nuid,
-          chars: text.length,
-          edgesExtracted: scaffold.directionalEdges.length,
-          factsExtracted: Object.keys(scaffold.facts).length,
-          tbdKeys: scaffold.tbdKeys,
-          entitiesDetected: analysis.entities?.length ?? 0,
-        });
-      }
+        // Materialize Textacy extracted entities and link them cleanly to the source card + SVO triples
+        let entitiesCreated = 0;
+        const entityTitleToNuid = new Map();
+        for (const existingCard of world.cards.values()) {
+          if (!existingCard.deleted) entityTitleToNuid.set(existingCard.title.trim().toLowerCase(), existingCard.nuid);
+        }
+        for (const ent of (analysis.entities ?? []).slice(0, 15)) {
+          const cleanName = String(ent.name ?? '').trim();
+          if (!cleanName) continue;
+          const keyLower = cleanName.toLowerCase();
+          let entNuid = entityTitleToNuid.get(keyLower);
+          if (!entNuid) {
+            const entSig = resolveRecognizedSigil(ent.sig, 'CPT');
+            const entTemplateId = getDefaultTemplateForSig(entSig)?.id;
+            entNuid = allocateNextNuid(world, 'ODIN', entSig, cleanName, 'SYD');
+            state.engine.commands.card.create({
+              worldId: 'default',
+              actor: observer,
+              card: {
+                nuid: entNuid,
+                title: cleanName,
+                sig: entSig,
+                type: entSig,
+                ...(entTemplateId ? { templateId: entTemplateId } : {}),
+                tags: ['extracted', entSig.toLowerCase()],
+                content: ent.evidenceSentences?.[0] ?? '',
+                fields: { ...(ent.fields ?? {}), from_file: name },
+              },
+              batchId,
+              mode: 'discovery',
+            });
+            entityTitleToNuid.set(keyLower, entNuid);
+            createdNuids.push(entNuid);
+            entitiesCreated += 1;
+          }
+          if (entNuid !== nuid && !hasDuplicateLink(world, entNuid, nuid, 'sourced_from', 'forward', 'scope')) {
+            state.engine.commands.link.create({
+              worldId: 'default',
+              actor: observer,
+              link: {
+                id: makeUniqueLinkId('lnk-src'),
+                sourceNuid: entNuid,
+                targetNuid: nuid,
+                relationshipType: 'sourced_from',
+                direction: 'forward',
+                axis: 'scope',
+                isBidirectional: false,
+              },
+              batchId,
+              mode: 'discovery',
+            });
+            materializedEdges += 1;
+          }
+        }
 
-      reindexWorldSemantics();
-      persistPersonalVault();
-      recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
+        for (const svo of analysis.svoTriples ?? []) {
+          const srcNuid = entityTitleToNuid.get(String(svo.subject ?? '').trim().toLowerCase());
+          const tgtNuid = entityTitleToNuid.get(String(svo.object ?? '').trim().toLowerCase());
+          if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
+          const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'related_to';
+          const axis = normalizeContainmentAxis(rel);
+          if (!hasDuplicateLink(world, srcNuid, tgtNuid, rel, 'forward', axis)) {
+            state.engine.commands.link.create({
+              worldId: 'default',
+              actor: observer,
+              link: {
+                id: makeUniqueLinkId('lnk-svo'),
+                sourceNuid: srcNuid,
+                targetNuid: tgtNuid,
+                relationshipType: rel,
+                direction: 'forward',
+                axis,
+                isBidirectional: false,
+              },
+              batchId,
+              mode: 'discovery',
+            });
+            materializedEdges += 1;
+          }
+        }
+
+        // Materialize any @CONCEPT / @SCOPE / @TASK blocks embedded in the file
+        let loreConceptsCount = 0;
+        if (/@(?:CONCEPT|TASK|METHOD|ACT|SCOPE|FSM|BAYES|CONSTRAINT|RSP)/i.test(text)) {
+          const core = createUnifiedCognitiveCore();
+          core.syncFromEngine(state.engine, 'default');
+          const exec = core.executeLoreScriptProgram(text);
+          const mat = materializeLoreScriptIntoWorld(exec, { actor: observer, batchId });
+          loreConceptsCount = exec.conceptsCommitted.length;
+          materializedEdges += mat.persistedEdges;
+          createdNuids.push(...mat.createdCardNuids);
+        }
+
+          loadedFiles.push({
+          name,
+          ok: true,
+          nuid,
+          sig: fileSig,
+          chars: text.length,
+          edgesExtracted: activeEdges.length,
+          edgesPersisted: materializedEdges,
+          factsExtracted: Object.keys(scaffold.facts).length,
+          tbdKeys: activeTbd,
+          entitiesDetected: analysis.entities?.length ?? 0,
+          entitiesCreated,
+          conceptsCommitted: loreConceptsCount,
+        });
+        harvestWhispersFromText(text, { targetNuid: nuid, maxNew: 12, observer });
+      }
+      harvestTbdFieldWhispers(observer, role, 10);
+
+      syncWorldAndPersist({ saveLexicon: loadedFiles.some((lf) => lf.conceptsCommitted > 0) });
+      recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.filter((l) => l.ok).length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
       sendJson(res, 200, {
         ok: true,
         batchId,
@@ -2435,6 +7195,11 @@ const server = http.createServer(async (req, res) => {
       const role = body.role ?? 'creator';
       const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
       const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen2.5:0.5b';
+      const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+      const rawBackendMode = typeof body.backendMode === 'string' ? body.backendMode.trim().toLowerCase() : '';
+      const requestedMode = ['odin-direct', 'odin-plus-ai', 'lm-first'].includes(rawBackendMode)
+        ? rawBackendMode
+        : (body.useLoopbackModel === false || !loopbackUrl ? 'odin-direct' : 'odin-plus-ai');
 
       if (!message) {
         sendJson(res, 400, { error: 'Chat message cannot be empty.' });
@@ -2444,72 +7209,170 @@ const server = http.createServer(async (req, res) => {
       const world = state.engine.store.getWorld('default');
       const scaffold = preExtractDeterministicScaffold(message);
       const interceptedQueries = [];
+      let mutatedWorld = false;
+      let mutatedLexicon = false;
 
-      // Intercept inline @QUERY:lid|children|open directives deterministically
       const core = createUnifiedCognitiveCore();
       core.syncFromEngine(state.engine, 'default');
 
-      for (const qLine of scaffold.queryDirectives) {
-        const lidQ = parseCognitiveLidQueryDirective(qLine);
-        if (lidQ) {
-          const targetCard =
-            world.cards.get(lidQ.targetRef) ??
-            Array.from(world.cards.values()).find(
-              (c) => !c.deleted && c.title.toLowerCase() === lidQ.targetRef.toLowerCase(),
-            );
-          if (targetCard) {
-            const proj = core.projectNode(world, targetCard.nuid, { observer, role }, { zoom: 1 });
-            interceptedQueries.push({
-              directive: qLine,
-              kind: lidQ.kind,
-              targetNuid: targetCard.nuid,
-              result: proj ? { title: proj.identity.title, sig: proj.identity.sig, boundary: proj.boundary.state, tbdCount: proj.state.unresolvedTbd.length, facts: proj.state.facts } : { blocked: true },
-            });
-          } else {
-            interceptedQueries.push({ directive: qLine, kind: lidQ.kind, error: `Node "${lidQ.targetRef}" not found` });
+      if (requestedMode !== 'lm-first') {
+        for (const qLine of scaffold.queryDirectives) {
+          const lidQ = parseCognitiveLidQueryDirective(qLine);
+          if (lidQ) {
+            const targetCard = findCardByRef(world, lidQ.targetRef);
+            if (targetCard) {
+              const proj = core.projectNode(world, targetCard.nuid, { observer, role }, { zoom: 1 });
+              interceptedQueries.push({
+                directive: qLine,
+                kind: lidQ.kind,
+                targetNuid: targetCard.nuid,
+                result: proj ? { title: proj.identity.title, sig: proj.identity.sig, boundary: proj.boundary.state, tbdCount: proj.state.unresolvedTbd.length, facts: proj.state.facts } : { blocked: true },
+              });
+            } else {
+              interceptedQueries.push({ directive: qLine, kind: lidQ.kind, error: `Node "${lidQ.targetRef}" not found` });
+            }
           }
         }
       }
 
-      // Find best matching focal node via LocalSemanticIndex (quantized cosine + Yggdrasil hypernyms)
-      reindexWorldSemantics();
-      const semanticHits = semanticIndex.search(message, 5);
-      const msgLower = message.toLowerCase();
-      let focalNuid =
-        body.focalNuid && world.cards.has(body.focalNuid)
-          ? body.focalNuid
-          : semanticHits[0]?.nuid ??
-            Array.from(world.cards.values()).find(
-              (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
-            )?.nuid ??
-            state.scenario?.focalNuid ??
-            Array.from(world.cards.keys())[0];
-
-      // Optional demand-driven self-teaching if user explicitly asks "learn <word>" or "what is <word>" with autoLearn
+      // Direct inline teaching ("teach <lemma> is a <hypernym>: <definition>") OR demand-driven self-teaching ("learn <word>")
+      let directTaught = null;
+      let manualTeachPrompt = null;
       let learnedConcept = null;
-      const learnMatch = /^(?:learn|define|what is an?|teach yourself)\s+([A-Za-z][A-Za-z0-9_-]{2,32})/i.exec(message);
-      if (learnMatch && body.autoLearn !== false) {
-        learnedConcept = await learnUnknownConceptLoop(learnMatch[1], {
-          contextProse: message,
-          endpointUrl: loopbackUrl || undefined,
-          modelName,
-        });
-        if (learnedConcept.status === 'learned_and_committed') {
-          try {
-            saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
-          } catch {
-            // non-fatal
+      const directCmd = requestedMode !== 'lm-first' ? parseDirectTeachCommand(message) : null;
+
+      if (directCmd) {
+        const lex = getDefaultYggdrasilLexicon();
+        const rootFallback = defaultRootSynsetForPos(directCmd.pos);
+        const defaultHyp = rootFallback.split('.')[0] || 'entity';
+        let parentId = rootFallback;
+        const rawHyp = directCmd.hypernym;
+        if (rawHyp && !['entity', 'act', 'state_property', defaultHyp].includes(rawHyp)) {
+          const hitParent = lex.getSynset(rawHyp) ?? lex.lookupSynsetsForWord(rawHyp, directCmd.pos)[0] ?? lex.lookupSynsetsForWord(rawHyp)[0];
+          if (hitParent) {
+            parentId = hitParent.id;
+          } else if (/^[a-z][a-z_-]{1,22}$/.test(rawHyp)) {
+            const parentCls = classifyEntitySig({ title: rawHyp, body: directCmd.gloss, pos: directCmd.pos });
+            const parentSig =
+              parentCls.confidence >= 0.6 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
+                ? parentCls.sig
+                : undefined;
+            const pRes = lex.commitLexicalProposal({
+              lemma: rawHyp,
+              pos: directCmd.pos,
+              gloss: `Taxonomic category containing concepts such as ${directCmd.lemma}.`,
+              ...(parentSig ? { sig: parentSig } : {}),
+              hypernymId: rootFallback,
+              tags: ['auto-hypernym'],
+              actor: observer,
+              rationale: `Direct chat teach hypernym for "${directCmd.lemma}"`,
+            });
+            parentId = pRes.committedSynset?.id ?? rootFallback;
           }
-          if (learnedConcept.sftRecord) {
-            appendRefineryRecord(learnedConcept.sftRecord);
+        }
+        const parentNode = lex.getSynset(parentId);
+        const explicitSig = directCmd.sig ? resolveRecognizedSigil(directCmd.sig, 'CPT') : undefined;
+        let inferredSig = explicitSig;
+        if (!inferredSig && !(parentNode?.sig && parentNode.sig !== 'CPT')) {
+          const cls = classifyEntitySig({
+            title: directCmd.lemma,
+            pos: directCmd.pos,
+            tags: rawHyp ? [rawHyp] : [],
+            body: `${rawHyp} ${directCmd.gloss} ${directCmd.meronymParts.join(' ')} ${directCmd.synonyms.join(' ')}`,
+          });
+          if (cls.sig && cls.sig !== 'LOR' && cls.sig !== 'CPT') {
+            inferredSig = resolveRecognizedSigil(cls.sig, 'CPT');
+          }
+        }
+        const commitRes = lex.commitLexicalProposal({
+          lemma: directCmd.lemma,
+          pos: directCmd.pos,
+          gloss: directCmd.gloss,
+          ...(inferredSig ? { sig: inferredSig } : {}),
+          hypernymId: parentId,
+          ...(directCmd.meronymParts.length > 0 ? { meronymParts: directCmd.meronymParts } : {}),
+          ...(directCmd.synonyms.length > 0 ? { synonyms: directCmd.synonyms } : {}),
+          overwrite: true,
+          actor: observer,
+          rationale: 'Direct teaching from Odin Chat',
+        });
+        if (commitRes.evaluation.ok && commitRes.committedSynset) {
+          const syn = commitRes.committedSynset;
+          const cardNuid = materializeConceptCardIntoVault(syn, { actor: observer, lexicon: lex });
+          const conceptId = formatConceptId(syn.lemma, 1);
+          appendRefineryRecord({
+            id: `sft-chat-teach-${syn.lemma}-${Date.now().toString(36)}`,
+            format: 'sft',
+            source: 'chat_direct_teach',
+            system: 'Odin LoreScript v5.0 Compiler: define grounded @CONCEPT in Yggdrasil.',
+            prompt: `Define and classify "${syn.lemma}" (${syn.pos}) for Odin Yggdrasil.`,
+            chosen: renderSynsetLoreScript(lex, syn) || `@CONCEPT:${syn.lemma} { pos: ${syn.pos.toLowerCase()}, gloss: ${JSON.stringify(syn.gloss)} }`,
+            metadata: { synsetId: syn.id, conceptId, sig: syn.sig, hypernymId: syn.hypernymId },
+          });
+          mutatedWorld = true;
+          mutatedLexicon = true;
+          dismissLexicalWhisperForTerm(syn.lemma, observer);
+          directTaught = {
+            synsetId: syn.id,
+            conceptId,
+            lemma: syn.lemma,
+            pos: syn.pos,
+            sig: syn.sig,
+            hypernymId: syn.hypernymId,
+            gloss: syn.gloss,
+            meronyms: lex.collectInheritedMeronyms(syn.id),
+            cardNuid,
+          };
+        }
+      } else {
+        const learnMatch = /^(?:learn|define|what is an?|teach yourself)\s+([A-Za-z][A-Za-z0-9_-]{2,32})/i.exec(message);
+        if (learnMatch && body.autoLearn !== false && requestedMode !== 'lm-first') {
+          if (requestedMode === 'odin-direct') {
+            const lex = getDefaultYggdrasilLexicon();
+            const existingProf = lex.lookupWordProfile(learnMatch[1], { contextText: message });
+            if (!existingProf) {
+              manualTeachPrompt = {
+                term: learnMatch[1].toLowerCase(),
+                contextProse: message,
+              };
+            }
+          } else {
+            learnedConcept = await learnUnknownConceptLoop(learnMatch[1], {
+              contextProse: message,
+              endpointUrl: loopbackUrl || undefined,
+              modelName,
+              apiFormat,
+              timeoutMs: 120_000,
+            });
+            if (learnedConcept.status === 'learned_and_committed') {
+              if (learnedConcept.sftRecord) {
+                appendRefineryRecord(learnedConcept.sftRecord);
+              }
+              const lex = getDefaultYggdrasilLexicon();
+              const committedSyn = learnedConcept.synsetId ? lex.getSynset(learnedConcept.synsetId) : undefined;
+              if (committedSyn) {
+                materializeConceptCardIntoVault(committedSyn, { actor: observer, lexicon: lex });
+                mutatedWorld = true;
+              }
+              dismissLexicalWhisperForTerm(committedSyn?.lemma ?? learnMatch[1], observer);
+              mutatedLexicon = true;
+            }
           }
         }
       }
 
-      // Intercept full LoreScript v5.0 inline blocks & @QUERY:recall(...) inside chat
+      // Intercept full LoreScript v5.0 inline blocks, typed edges, & @QUERY:recall(...) inside chat
       let loreScriptResult = null;
-      if (/@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP|QUERY\s*:\s*recall)/i.test(message)) {
+      if (requestedMode !== 'lm-first' && /@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP|QUERY\s*:\s*recall)|>>|<<\s*[a-z0-9_:]/i.test(message)) {
         const lsExec = core.executeLoreScriptProgram(message);
+        const mat = materializeLoreScriptIntoWorld(lsExec, { actor: observer, batchId: `chat-ls-${Date.now().toString(36)}` });
+        if (mat.persistedEdges > 0 || mat.createdCardNuids.length > 0 || mat.updatedBoundaryNuids.length > 0) {
+          mutatedWorld = true;
+        }
+        if (lsExec.conceptsCommitted.length > 0) {
+          mutatedLexicon = true;
+        }
+        reindexWorldSemantics();
         const recallMatches = [];
         for (const q of lsExec.program.queries) {
           if (q.kind === 'recall') {
@@ -2519,28 +7382,24 @@ const server = http.createServer(async (req, res) => {
             });
           }
         }
-        if (lsExec.conceptsCommitted.length > 0) {
-          try {
-            saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
-          } catch {
-            // non-fatal
-          }
-        }
         const forkOutcomes = [];
         for (const fk of lsExec.program.forks) {
           if (world.cards.has(fk.focal)) {
             const fRes = runValkyrieForkFromLoreScript(state.engine, fk);
             if (fRes) {
+              if (fRes.trainingTrajectories.length > 0) appendTrainingTrajectories(fRes.trainingTrajectories);
               forkOutcomes.push({ forkId: fRes.forkId, verdict: fRes.verdict, deleted: fRes.deleted });
+              mutatedWorld = true;
             }
           }
         }
-        if (forkOutcomes.length > 0) persistPersonalVault();
         loreScriptResult = {
           version: lsExec.program.version,
           ok: lsExec.program.ok,
           conceptsCommitted: lsExec.conceptsCommitted.map((c) => c.conceptId),
           edgesAdded: lsExec.edgesAdded,
+          persistedEdges: mat.persistedEdges,
+          createdCardNuids: mat.createdCardNuids,
           htnPlanSteps: lsExec.htnPlan?.ok ? lsExec.htnPlan.plan?.steps.map((s) => s.actionId) ?? [] : [],
           recallMatches,
           forkOutcomes,
@@ -2548,39 +7407,161 @@ const server = http.createServer(async (req, res) => {
         };
       }
 
+      reindexWorldSemantics();
+      const semanticHits = semanticIndex.search(message, 5);
+      const msgLower = message.toLowerCase();
+      let focalNuid =
+        body.focalNuid && world.cards.has(body.focalNuid)
+          ? body.focalNuid
+          : semanticHits[0]?.nuid ??
+          Array.from(world.cards.values()).find(
+            (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
+          )?.nuid ??
+          getFocalNuid(world);
+
       let loreContext = '';
       if (focalNuid && world.cards.has(focalNuid)) {
         const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
         loreContext = horizon.text;
       }
 
-      // Grounded synthesis (or local loopback LM if configured)
-      const useLoopback = Boolean(loopbackUrl && isLoopbackEndpoint(loopbackUrl));
-      const synth = await generateGroundedOrLoopback({
-        seed: 1337,
-        loreContextText: [loreContext, scaffold.compactPrompt, interceptedQueries.length > 0 ? `INTERCEPTED: ${JSON.stringify(interceptedQueries)}` : '']
-          .filter(Boolean)
-          .join('\n\n'),
-        actorLabel: 'Odin',
-        goalSummary: message.slice(0, 140),
-        planSteps: interceptedQueries.map((q) => q.directive),
-        useLoopbackModel: useLoopback,
-        endpointUrl: useLoopback ? loopbackUrl : undefined,
-        modelName,
-        systemContract:
-          'You are Odin (Neuro-Cognitive Contextual LM). Answer strictly from the provided @LORE_CONTEXT 1 horizon, deterministic scaffold, and intercepted Huginn queries. Never fabricate facts marked [TBD].',
+      const odinTelemetry = collectChatOdinTelemetry({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        loreContext,
+      });
+      const odinDirectReply = buildOfflineGroundedReply({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        semanticHits,
+        interceptedQueries,
+        loreScriptResult,
+        learnedConcept,
+        directTaught,
+        manualTeachPrompt,
+        loreContext,
+        odinTelemetry,
       });
 
+      const useLoopback = Boolean(loopbackUrl && isLoopbackEndpoint(loopbackUrl));
+      let reply = '';
+      let replyMode = requestedMode;
+      let fallbackReason = null;
+      let odinComparison = null;
+
+      if (requestedMode === 'lm-first') {
+        const rawRes = useLoopback
+          ? await callRawLoopbackLm({
+            endpointUrl: loopbackUrl,
+            apiFormat,
+            modelName,
+            prompt: message,
+          })
+          : { ok: false, error: loopbackUrl ? 'Blocked non-loopback endpoint URL' : 'No local loopback LM URL configured' };
+        if (rawRes.ok) {
+          reply = rawRes.text;
+          replyMode = 'lm-first';
+          const lmAudit = collectChatOdinTelemetry({
+            message: rawRes.text,
+            world,
+            observer,
+            role,
+            focalNuid,
+            loreContext,
+          });
+          odinComparison = {
+            reply: odinDirectReply.slice(0, 1200),
+            unverifiedTermsInLmReply: (lmAudit.lexicalGaps ?? []).slice(0, 6),
+            groundedTermsInLmReply: (lmAudit.yggdrasilHits ?? []).slice(0, 6),
+          };
+        } else {
+          reply = 'Local LM is offline or unreachable for LM-First mode. Configure/test your local loopback LM (127.0.0.1) or switch to Odin Direct.';
+          replyMode = 'lm-first-offline';
+          fallbackReason = rawRes.error;
+          odinComparison = {
+            reply: odinDirectReply.slice(0, 1200),
+            unverifiedTermsInLmReply: [],
+            groundedTermsInLmReply: [],
+          };
+        }
+      } else if (requestedMode === 'odin-plus-ai') {
+        if (useLoopback) {
+          const lexGrounding = odinTelemetry.yggdrasilHits.slice(0, 5).map(
+            (h) => `${h.lemma} (${h.pos}, ${h.sig}, is_a: ${h.hypernym}): ${h.gloss}`,
+          );
+          if (learnedConcept?.definition) {
+            lexGrounding.unshift(`Learned ${learnedConcept.term}: ${learnedConcept.definition} (is_a: ${learnedConcept.hypernym ?? 'entity'})`);
+          }
+          const synth = await generateGroundedOrLoopback({
+            seed: 1337,
+            loreContextText: [
+              loreContext,
+              lexGrounding.length > 0 ? `YGGDRASIL SYNSETS:\n${lexGrounding.join('\n')}` : '',
+              odinTelemetry.tracerySynthesis?.text ? `TRACERY SYNTHESIS:\n${odinTelemetry.tracerySynthesis.text}` : '',
+              scaffold.compactPrompt,
+              interceptedQueries.length > 0 ? `INTERCEPTED: ${JSON.stringify(interceptedQueries)}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            actorLabel: 'Odin',
+            goalSummary: message.slice(0, 140),
+            planSteps: interceptedQueries.map((q) => q.directive),
+            useLoopbackModel: true,
+            endpointUrl: loopbackUrl,
+            modelName,
+            apiFormat,
+            userPrompt: message,
+            systemContract:
+              'You are Odin (Neuro-Cognitive Contextual LM). Answer strictly from the provided @LORE_CONTEXT 1 horizon, Yggdrasil synsets, Tracery synthesis, deterministic scaffold, and intercepted Huginn queries. Never fabricate facts marked [TBD].',
+          });
+          if (synth.mode === 'loopback-slm') {
+            reply = synth.prose;
+            replyMode = 'odin-plus-ai';
+          } else {
+            fallbackReason = synth.fallbackReason ?? 'Loopback LM unreachable';
+            reply = odinDirectReply;
+            replyMode = 'odin-direct';
+          }
+        } else {
+          fallbackReason = loopbackUrl ? 'Blocked non-loopback endpoint URL' : 'No local loopback LM URL configured';
+          reply = odinDirectReply;
+          replyMode = 'odin-direct';
+        }
+      } else {
+        reply = odinDirectReply;
+        replyMode = 'odin-direct';
+      }
+
+      if (requestedMode !== 'lm-first' && !directCmd && !learnedConcept) {
+        const harvested = harvestWhispersFromText(message, { targetNuid: focalNuid, maxNew: 6, observer });
+        if (harvested.length > 0) mutatedWorld = true;
+      }
+
+      if (mutatedWorld || mutatedLexicon) {
+        syncWorldAndPersist({ reindex: false, saveVault: mutatedWorld, saveLexicon: mutatedLexicon });
+      }
+
       const mem = process.memoryUsage();
-      recordTrace('Odin Chat', synth.mode, `Prompt (${message.length} chars) -> ${synth.mode}, intercepted=${interceptedQueries.length}, focal=${focalNuid ?? 'none'}`);
+      recordTrace('Odin Chat', replyMode, `Prompt (${message.length} chars) -> ${replyMode} (req=${requestedMode}), intercepted=${interceptedQueries.length}, focal=${focalNuid ?? 'none'}`);
 
       sendJson(res, 200, {
-        reply: synth.prose,
-        mode: synth.mode,
-        fallbackReason: synth.fallbackReason,
+        reply,
+        mode: replyMode,
+        backendMode: requestedMode,
+        ...(fallbackReason ? { fallbackReason } : {}),
         focalNuid: focalNuid ?? null,
         semanticHits,
         learnedConcept,
+        directTaught,
+        manualTeachPrompt,
+        odinTelemetry,
+        odinComparison,
         loreScriptResult,
         refineryCount: countRefineryRecords(),
         interceptedQueries,
@@ -2588,6 +7569,7 @@ const server = http.createServer(async (req, res) => {
         loreContext,
         latencyMs: Date.now() - startedAt,
         heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+        state: buildStatePayload(observer, role),
       });
       return;
     }
@@ -2682,10 +7664,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/api/vault/status') {
       const world = state.engine.store.getWorld('default');
+      const activePaths = getActiveWorkspacePaths();
       sendJson(res, 200, {
-        exists: fs.existsSync(PERSONAL_VAULT_PATH),
+        activeWorkspace: activeWorkspaceManifest,
+        exists: fs.existsSync(activePaths.vaultPath),
         hydratedFromVault: personalVaultLoaded,
-        path: 'data/odin-personal-vault.json',
+        path: path.relative(path.resolve(__dirname, '../..'), activePaths.vaultPath).replace(/\\/g, '/'),
         cards: Array.from(world.cards.values()).filter((c) => !c.deleted).length,
         links: world.links.length,
         yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
@@ -2695,18 +7679,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/vault/save') {
-      persistPersonalVault();
-      try {
-        saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
-      } catch {
-        // non-fatal
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const wsPaths = getActiveWorkspacePaths();
+      activeWorkspaceManifest.updatedAt = new Date().toISOString();
+      if (!wsPaths.isDefault) {
+        saveWorkspaceManifest(wsPaths.manifestPath, activeWorkspaceManifest);
       }
+      syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: true });
       const world = state.engine.store.getWorld('default');
+      recordTrace('Personal Vault', 'saved', `Persisted workspace "${activeWorkspaceManifest.name}" (${world.cards.size} cards, ${world.links.length} links) & Yggdrasil lexicon.`);
       sendJson(res, 200, {
         ok: true,
-        savedAt: new Date().toISOString(),
+        savedAt: activeWorkspaceManifest.updatedAt,
+        workspace: activeWorkspaceManifest,
         cards: Array.from(world.cards.values()).filter((c) => !c.deleted).length,
         links: world.links.length,
+        state: buildStatePayload(observer, role),
       });
       return;
     }
@@ -2721,18 +7711,16 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const batchId = `ls-run-${Date.now().toString(36)}`;
       const core = createUnifiedCognitiveCore();
       core.syncFromEngine(state.engine, 'default');
       const exec = core.executeLoreScriptProgram(source, {
         taskName: typeof body.taskName === 'string' && body.taskName.trim() ? body.taskName.trim() : undefined,
       });
 
+      const materialized = materializeLoreScriptIntoWorld(exec, { actor: observer, batchId });
+
       if (exec.conceptsCommitted.length > 0) {
-        try {
-          saveYggdrasilLexiconToDisk(YGGDRASIL_DISK_PATH, getDefaultYggdrasilLexicon());
-        } catch {
-          // non-fatal
-        }
         for (const c of exec.conceptsCommitted) {
           appendRefineryRecord({
             id: `sft-concept-${c.lemma}-${Date.now().toString(36)}`,
@@ -2758,17 +7746,19 @@ const server = http.createServer(async (req, res) => {
       const world = state.engine.store.getWorld('default');
       const forkResults = [];
       for (const fk of exec.program.forks) {
-        if (!world.cards.has(fk.focal)) {
+        const targetFocal = findCardByRef(world, fk.focal);
+        if (!targetFocal) {
           forkResults.push({ forkId: fk.forkId, verdict: 'skipped_missing_focal', focal: fk.focal });
           continue;
         }
-        const fRes = runValkyrieForkFromLoreScript(state.engine, fk);
+        const fRes = runValkyrieForkFromLoreScript(state.engine, { ...fk, focal: targetFocal.nuid });
         if (fRes) {
           if (fRes.trainingTrajectories.length > 0) {
             appendTrainingTrajectories(fRes.trainingTrajectories);
           }
           forkResults.push({
             forkId: fRes.forkId,
+            focalNuid: targetFocal.nuid,
             verdict: fRes.verdict,
             roundsExecuted: fRes.roundsExecuted,
             pivotsTaken: fRes.finalHoldover.pivotsTaken,
@@ -2781,18 +7771,19 @@ const server = http.createServer(async (req, res) => {
       let savedSkillNuid = null;
       if (body.saveAsSkill) {
         const rawTitle = String(body.skillTitle ?? 'Custom LoreScript Skill').trim() || 'Custom LoreScript Skill';
-        const slug = rawTitle.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6).padEnd(4, 'X');
-        savedSkillNuid = `ODIN-SKL-${slug}-FE-SYD`;
+        const existingSkill = findCardByRef(world, rawTitle);
+        savedSkillNuid = existingSkill?.nuid ?? allocateNextNuid(world, 'ODIN', 'SKL', rawTitle, 'SYD');
         const fields = {
           lorescript_version: exec.program.version,
           tasks_defined: Object.keys(exec.program.bundle.htnDomain.tasks).join(', '),
           actions_defined: exec.program.bundle.actions.map((a) => a.id).join(', '),
         };
-        if (world.cards.has(savedSkillNuid)) {
+        if (existingSkill) {
           state.engine.commands.card.update({
             actor: observer,
             nuid: savedSkillNuid,
             patch: { title: rawTitle, sig: 'SKL', type: 'SKL', content: source, fields },
+            batchId,
             mode: 'discovery',
           });
         } else {
@@ -2807,10 +7798,10 @@ const server = http.createServer(async (req, res) => {
               content: source,
               fields,
             },
+            batchId,
             mode: 'discovery',
           });
         }
-        reindexWorldSemantics();
       }
 
       if (exec.program.ok && (exec.htnPlan?.ok || exec.program.bundle.actions.length > 0 || body.saveAsSkill)) {
@@ -2829,14 +7820,21 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      persistPersonalVault();
-      recordTrace('LoreScript v5.0', 'executed', `Compiled v${exec.program.version} (concepts=${exec.conceptsCommitted.length}, edges=${exec.edgesAdded}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`);
+      syncWorldAndPersist({ saveLexicon: exec.conceptsCommitted.length > 0 });
+      recordTrace(
+        'LoreScript v5.0',
+        'executed',
+        `Compiled v${exec.program.version} (concepts=${exec.conceptsCommitted.length}, persistedEdges=${materialized.persistedEdges}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`,
+      );
 
       sendJson(res, 200, {
         ok: exec.program.ok,
         version: exec.program.version,
         conceptsCommitted: exec.conceptsCommitted,
-        edgesAdded: exec.edgesAdded,
+        edgesAdded: Math.max(exec.edgesAdded, materialized.persistedEdges),
+        persistedEdges: materialized.persistedEdges,
+        createdCardNuids: materialized.createdCardNuids,
+        updatedBoundaryNuids: materialized.updatedBoundaryNuids,
         htnPlan: exec.htnPlan,
         recallResults,
         forkResults,
@@ -2851,6 +7849,472 @@ const server = http.createServer(async (req, res) => {
         legacyVttTokensDetected: exec.program.legacyVttTokensDetected,
         refineryCount: countRefineryRecords(),
         state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/workspaces') {
+      sendJson(res, 200, {
+        activeWorkspaceId,
+        activeManifest: activeWorkspaceManifest,
+        workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
+        templates: FRACTAL_WORKSPACE_TEMPLATES,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/new') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const rawName = String(body.name ?? '').trim();
+      const templateId = String(body.templateId ?? 'blank').trim() || 'blank';
+      const tpl = FRACTAL_WORKSPACE_TEMPLATES.find((t) => t.id === templateId) ?? FRACTAL_WORKSPACE_TEMPLATES[0];
+      const rawLexMode = String(body.lexiconMode ?? 'seeded-9pos').trim();
+      const lexiconMode = ['seeded-9pos', 'minimal-glue', 'clone-current'].includes(rawLexMode)
+        ? rawLexMode
+        : 'seeded-9pos';
+
+      let baseSlug = sanitizeWorkspaceSlug(rawName || tpl.id || 'subject');
+      if (baseSlug === 'default') baseSlug = 'subject-default';
+      let slug = baseSlug;
+      let suffix = 2;
+      while (fs.existsSync(resolveWorkspacePaths(DATA_ROOT_DIR, slug).dir)) {
+        slug = `${baseSlug}-${suffix}`;
+        suffix += 1;
+      }
+
+      const currentSnapshot = lexiconMode === 'clone-current' ? getDefaultYggdrasilLexicon().exportSnapshot() : null;
+      stopWhisperAutoRunner('Created workspace');
+      const workspaceName = rawName || tpl.name || slug;
+      const subject = String(body.subject ?? '').trim() || tpl.defaultSubject || tpl.name || 'Knowledge Canon';
+      state = buildSessionFromWorkspaceTemplate(tpl.id, workspaceName, subject);
+      resetLexiconForMode(lexiconMode, currentSnapshot);
+
+      const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, slug);
+      const nowIso = new Date().toISOString();
+      activeWorkspaceId = slug;
+      activeWorkspaceManifest = {
+        version: 1,
+        id: slug,
+        name: workspaceName,
+        subject,
+        templateId: tpl.id,
+        lexiconMode,
+        ...(typeof body.notes === 'string' && body.notes.trim() ? { notes: body.notes.trim() } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      saveWorkspaceManifest(wsPaths.manifestPath, activeWorkspaceManifest);
+      personalVaultLoaded = true;
+      syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: true });
+      const world = state.engine.store.getWorld('default');
+      recordTrace(
+        'Workspace',
+        'created',
+        `Created fractal workspace "${workspaceName}" (${slug}, template=${tpl.id}, lexicon=${lexiconMode}, cards=${world.cards.size}).`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        workspace: activeWorkspaceManifest,
+        workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
+        templates: FRACTAL_WORKSPACE_TEMPLATES,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/load') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const requestedId = String(body.workspaceId ?? '').trim();
+      if (!requestedId) {
+        sendJson(res, 400, { error: 'workspaceId is required.' });
+        return;
+      }
+      const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, requestedId);
+      if (!wsPaths.isDefault && !fs.existsSync(wsPaths.manifestPath)) {
+        sendJson(res, 404, { error: `Workspace "${requestedId}" not found.` });
+        return;
+      }
+      loadWorkspaceIntoSession(wsPaths.id);
+      sendJson(res, 200, {
+        ok: true,
+        workspace: activeWorkspaceManifest,
+        workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
+        templates: FRACTAL_WORKSPACE_TEMPLATES,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/save') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const saveAsName = String(body.saveAsName ?? '').trim();
+      const nowIso = new Date().toISOString();
+
+      if (saveAsName) {
+        const prevPaths = getActiveWorkspacePaths();
+        let baseSlug = sanitizeWorkspaceSlug(saveAsName);
+        if (baseSlug === 'default') baseSlug = 'workspace-default';
+        let slug = baseSlug;
+        let suffix = 2;
+        while (fs.existsSync(resolveWorkspacePaths(DATA_ROOT_DIR, slug).dir)) {
+          slug = `${baseSlug}-${suffix}`;
+          suffix += 1;
+        }
+        const nextPaths = resolveWorkspacePaths(DATA_ROOT_DIR, slug);
+        if (prevPaths.refineryPath !== nextPaths.refineryPath && fs.existsSync(prevPaths.refineryPath)) {
+          fs.mkdirSync(path.dirname(nextPaths.refineryPath), { recursive: true });
+          fs.copyFileSync(prevPaths.refineryPath, nextPaths.refineryPath);
+        }
+        activeWorkspaceId = slug;
+        activeWorkspaceManifest = {
+          ...activeWorkspaceManifest,
+          version: 1,
+          id: slug,
+          name: saveAsName,
+          subject:
+            typeof body.subject === 'string' && body.subject.trim()
+              ? body.subject.trim()
+              : activeWorkspaceManifest.subject || saveAsName,
+          ...(typeof body.notes === 'string' ? { notes: body.notes } : {}),
+          createdAt: activeWorkspaceManifest.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
+        saveWorkspaceManifest(nextPaths.manifestPath, activeWorkspaceManifest);
+        personalVaultLoaded = true;
+        syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: true });
+        recordTrace('Workspace', 'saved_as', `Saved workspace copy "${activeWorkspaceManifest.name}" (${slug}).`);
+      } else {
+        const wsPaths = getActiveWorkspacePaths();
+        activeWorkspaceManifest = {
+          ...activeWorkspaceManifest,
+          ...(typeof body.subject === 'string' && body.subject.trim() ? { subject: body.subject.trim() } : {}),
+          ...(typeof body.notes === 'string' ? { notes: body.notes } : {}),
+          updatedAt: nowIso,
+        };
+        if (!wsPaths.isDefault) {
+          saveWorkspaceManifest(wsPaths.manifestPath, activeWorkspaceManifest);
+        }
+        syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: true });
+        recordTrace('Workspace', 'saved', `Saved workspace "${activeWorkspaceManifest.name}" (${activeWorkspaceId}).`);
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        workspace: activeWorkspaceManifest,
+        workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
+        templates: FRACTAL_WORKSPACE_TEMPLATES,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/delete') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const targetId = String(body.workspaceId ?? '').trim().toLowerCase();
+      const targetWsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, targetId);
+      if (!targetId || targetId === 'default' || targetWsPaths.isDefault) {
+        sendJson(res, 400, { error: 'The default canon workspace cannot be deleted.' });
+        return;
+      }
+      const deletedSlug = targetWsPaths.id;
+      const deleted = deleteFractalWorkspace(DATA_ROOT_DIR, deletedSlug);
+      if (!deleted) {
+        sendJson(res, 404, { error: `Workspace "${deletedSlug}" not found.` });
+        return;
+      }
+      if (activeWorkspaceId === deletedSlug) {
+        loadWorkspaceIntoSession('default');
+      }
+      recordTrace('Workspace', 'deleted', `Deleted fractal workspace "${deletedSlug}".`);
+      sendJson(res, 200, {
+        ok: true,
+        deleted: deletedSlug,
+        workspace: activeWorkspaceManifest,
+        workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
+        templates: FRACTAL_WORKSPACE_TEMPLATES,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/linguistics/lab') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const text = String(body.text ?? '').trim();
+      if (!text) {
+        sendJson(res, 400, { error: 'text is required.' });
+        return;
+      }
+      const analysis = analyzeProseWithTextacy(text);
+      const tokens = segmentProseSentences(text).flatMap((sent) => tagSentencePOS(sent));
+      const affinityScores = getDefaultYggdrasilLexicon().scoreTextSigAffinities(text, { includeNeighbors: true });
+      const resolvedFocus =
+        String(body.focusTerm ?? '').trim() ||
+        analysis.taxonomicAssertions?.[0]?.subject ||
+        analysis.entities?.[0]?.name ||
+        '';
+      const classification = classifyEntitySig({ title: resolvedFocus, body: text });
+      const resolvedTargetSig =
+        String(body.targetSig ?? '').trim() || affinityScores?.[0]?.sig || classification.sig;
+      const scoredSentence = synthesizeScoredSentence({
+        focusTerm: resolvedFocus || undefined,
+        targetSig: resolvedTargetSig,
+        promptText: text,
+        seed: Number.isFinite(Number(body.seed)) ? Number(body.seed) : 42,
+        includeInterjection: Boolean(body.includeInterjection),
+        includeContrast: Boolean(body.includeContrast),
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        tokens,
+        posDistribution: analysis.posDistribution,
+        lexicalCoverage: analysis.lexicalCoverage,
+        prepositionalPhrases: analysis.prepositionalPhrases,
+        clauseRelations: analysis.clauseRelations,
+        adverbialModifiers: analysis.adverbialModifiers,
+        interjections: analysis.interjections,
+        taxonomicAssertions: analysis.taxonomicAssertions,
+        svoTriples: analysis.svoTriples,
+        classification,
+        affinityScores,
+        scoredSentence,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/reconcile/scan') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const scan = runCanonReconciliationScan(observer, role, body.options ?? {});
+      sendJson(res, 200, {
+        ok: true,
+        ...scan,
+        whispers: getActiveParsedWhispers(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/reconcile/apply') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const applyHighConfidence = Boolean(body.applyHighConfidence);
+      const minConfidence = Number.isFinite(Number(body.minConfidence)) ? Number(body.minConfidence) : 0.85;
+      const result = applyReconciliationBatch({
+        proposalIds: Array.isArray(body.proposalIds) ? body.proposalIds : null,
+        applyHighConfidence,
+        minConfidence,
+        caps: sleepCycleRunner.caps,
+        observer,
+        role,
+      });
+      sendJson(res, 200, {
+        ...result,
+        whispers: getActiveParsedWhispers(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/reconcile/undo') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const result = undoLastReconciliationBatch({
+        batchId: body.batchId ? String(body.batchId) : null,
+        observer,
+        role,
+      });
+      sendJson(res, result.ok ? 200 : 400, {
+        ...result,
+        whispers: getActiveParsedWhispers(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/reconcile/dismiss') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      if (body.lockSigNuid) {
+        const world = state.engine.store.getWorld('default');
+        const nuid = String(body.lockSigNuid).trim();
+        if (world.cards.has(nuid)) {
+          state.engine.commands.card.update({
+            actor: observer,
+            mode: 'discovery',
+            nuid,
+            patch: { fields: { odin_sig_locked: 'true' } },
+            replaceFields: false,
+          });
+          syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+        }
+      }
+      const ids = Array.isArray(body.proposalIds) ? body.proposalIds : body.proposalId ? [body.proposalId] : [];
+      for (const id of ids) {
+        state.dismissedReconcileIds.add(String(id));
+      }
+      const scan = runCanonReconciliationScan(observer, role);
+      sendJson(res, 200, {
+        ok: true,
+        ...scan,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/status') {
+      sendJson(res, 200, {
+        ok: true,
+        status: getSleepCycleStatus(),
+        reconcile: {
+          proposals: state.reconciliationProposals,
+          summary: state.reconciliationSummary,
+          lastScanAt: state.reconciliationLastScanAt,
+          canUndo: (state.reconcileUndoStack?.length ?? 0) > 0,
+        },
+        whispers: getActiveParsedWhispers(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sleep-cycle') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const observer = body.observer ?? 'odin:sleep-cycle';
+      const role = body.role ?? 'creator';
+      const action = String(body.action ?? 'status').trim().toLowerCase();
+
+      if (body.commitPolicy === 'auto-high-confidence' || body.commitPolicy === 'stage-review') {
+        sleepCycleRunner.commitPolicy = body.commitPolicy;
+      }
+      if (body.cooldownMs !== undefined) {
+        sleepCycleRunner.cooldownMs = clampInt(
+          body.cooldownMs,
+          SLEEP_CYCLE_DEFAULTS.minCooldownMs,
+          SLEEP_CYCLE_DEFAULTS.maxCooldownMs,
+          SLEEP_CYCLE_DEFAULTS.defaultCooldownMs,
+        );
+      }
+      if (body.maxCycles !== undefined) {
+        sleepCycleRunner.maxCycles = clampInt(
+          body.maxCycles,
+          1,
+          SLEEP_CYCLE_DEFAULTS.maxCyclesCap,
+          SLEEP_CYCLE_DEFAULTS.defaultMaxCycles,
+        );
+      }
+      if (body.maxActionsPerCycle !== undefined) {
+        sleepCycleRunner.maxActionsPerCycle = clampInt(
+          body.maxActionsPerCycle,
+          1,
+          10,
+          SLEEP_CYCLE_DEFAULTS.defaultMaxActionsPerCycle,
+        );
+      }
+      if (body.highConfidenceThreshold !== undefined) {
+        const thr = Number(body.highConfidenceThreshold);
+        if (Number.isFinite(thr)) {
+          sleepCycleRunner.highConfidenceThreshold = Math.max(0.7, Math.min(0.99, thr));
+        }
+      }
+      if (body.caps && typeof body.caps === 'object') {
+        sleepCycleRunner.caps = {
+          maxTotalCards: clampInt(body.caps.maxTotalCards, 10, 10_000, sleepCycleRunner.caps.maxTotalCards),
+          maxTotalSynsets: clampInt(body.caps.maxTotalSynsets, 20, 15_000, sleepCycleRunner.caps.maxTotalSynsets),
+          maxTotalLinks: clampInt(body.caps.maxTotalLinks, 20, 50_000, sleepCycleRunner.caps.maxTotalLinks),
+          maxActiveWhispers: clampInt(body.caps.maxActiveWhispers, 5, 150, sleepCycleRunner.caps.maxActiveWhispers),
+          heapGuardMb: clampInt(body.caps.heapGuardMb, 40, 86, sleepCycleRunner.caps.heapGuardMb),
+        };
+      }
+      if (typeof body.useLoopbackLm === 'boolean') {
+        sleepCycleRunner.useLoopbackLm = body.useLoopbackLm;
+      }
+      if (body.loopbackUrl) {
+        const ep = String(body.loopbackUrl).trim();
+        if (!isLoopbackEndpoint(ep)) {
+          sendJson(res, 400, { error: 'Only 127.0.0.1 / localhost endpoints are allowed for Sleep Cycle.' });
+          return;
+        }
+        sleepCycleRunner.endpointUrl = ep;
+      }
+      if (body.apiFormat === 'ollama' || body.apiFormat === 'openai-compat') {
+        sleepCycleRunner.apiFormat = body.apiFormat;
+      }
+      if (body.model) {
+        sleepCycleRunner.modelName = String(body.model).trim() || 'qwen2.5:0.5b';
+      }
+
+      if (action === 'stop') {
+        stopSleepCycleRunner('Stopped by user');
+        sendJson(res, 200, { ok: true, status: getSleepCycleStatus(), whispers: getActiveParsedWhispers() });
+        return;
+      }
+
+      if (action === 'step') {
+        const stepRes = await runSingleSleepCycleStep(observer, role);
+        sendJson(res, stepRes.busy ? 409 : 200, {
+          ...stepRes,
+          whispers: getActiveParsedWhispers(),
+          state: buildStatePayload(observer, role),
+        });
+        return;
+      }
+
+      if (action === 'start') {
+        if (sleepCycleRunner.useLoopbackLm && (!sleepCycleRunner.endpointUrl || !isLoopbackEndpoint(sleepCycleRunner.endpointUrl))) {
+          sendJson(res, 400, { error: 'Enable a valid 127.0.0.1 loopback LM endpoint or disable "Resolve Whispers via Loopback LM".' });
+          return;
+        }
+        stopWhisperAutoRunner('Switched to Closed-Loop Sleep Cycle');
+        sleepCycleRunner.stopRequested = false;
+        sleepCycleRunner.running = true;
+        sleepCycleRunner.stats = {
+          cyclesRun: 0,
+          idleCycles: 0,
+          consecutiveErrors: 0,
+          whispersResolved: 0,
+          whispersDismissedStale: 0,
+          reconciliationsApplied: 0,
+          linksAdded: 0,
+          reparentsApplied: 0,
+          sigsUpdated: 0,
+          appendsApplied: 0,
+          contradictionsFlagged: 0,
+          newWhispersDiscovered: 0,
+          lastBatchId: null,
+          startedAt: new Date().toISOString(),
+          lastCycleAt: null,
+          stopReason: '',
+          recentLog: [],
+        };
+        scheduleNextSleepCycle(250);
+        recordTrace(
+          'Sleep Cycle',
+          'started',
+          `Started Closed-Loop Sleep Cycle (policy=${sleepCycleRunner.commitPolicy}, maxCycles=${sleepCycleRunner.maxCycles}, cooldown=${sleepCycleRunner.cooldownMs}ms, caps=${sleepCycleRunner.caps.maxTotalCards}c/${sleepCycleRunner.caps.maxTotalSynsets}s/${sleepCycleRunner.caps.maxTotalLinks}l).`,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          status: getSleepCycleStatus(),
+          whispers: getActiveParsedWhispers(),
+        });
+        return;
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        status: getSleepCycleStatus(),
+        whispers: getActiveParsedWhispers(),
       });
       return;
     }

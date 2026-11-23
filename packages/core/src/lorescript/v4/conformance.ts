@@ -247,7 +247,7 @@ function getSigCatalogFields(sig: string): string[] {
 }
 
 export function computeCardUnfilledReport(card: LoreScriptCardContext): UnfilledCardReport {
-  const sig = String(card.sig ?? 'CHA').toUpperCase();
+  const sig = String(card.sig ?? 'CPT').toUpperCase();
   const catalogKeys = getSigCatalogFields(sig);
   const fields = card.fields ?? {};
   const keySet = Array.from(new Set([...catalogKeys, ...Object.keys(fields)]));

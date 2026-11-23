@@ -1,7 +1,17 @@
 // @target: /artifacts/canvas-app/src/lib/textacyProseEngine.ts [1-620] | @lang: typescript | @theory: Computational Linguistics, Dependency Grammar & Textacy Information Extraction
 // @intent: Implements deterministic Textacy-style linguistic prose analysis (POS tagging, Noun Chunks, SVO Triples, Coreference Resolution, Direct Quotations, and SGRank Keyterms) to build LoreScript context directly from natural language rules.
 
-import { classifyEntitySig, getDefaultYggdrasilLexicon, SIG_LOOKUP } from '@workspace/core';
+import {
+  ALL_NINE_LEXICAL_POS,
+  classifyEntitySig,
+  extractEntryFlags,
+  getDefaultYggdrasilLexicon,
+  getLatestTemplateForSig,
+  listTemplateFields,
+  SIG_LOOKUP,
+  type LexicalPos,
+  type SigAffinityScore,
+} from '@workspace/core';
 
 export type POSCategory =
   | 'PROPN'
@@ -14,9 +24,39 @@ export type POSCategory =
   | 'DET'
   | 'PRON'
   | 'CCONJ'
+  | 'SCONJ'
+  | 'INTJ'
   | 'PART'
   | 'NUM'
   | 'PUNCT';
+
+export function toNineWordType(pos: POSCategory): LexicalPos | null {
+  switch (pos) {
+    case 'PROPN':
+    case 'NOUN':
+      return 'NOUN';
+    case 'PRON':
+      return 'PRON';
+    case 'VERB':
+    case 'AUX':
+      return 'VERB';
+    case 'ADJ':
+      return 'ADJ';
+    case 'ADV':
+      return 'ADV';
+    case 'ADP':
+      return 'ADP';
+    case 'CCONJ':
+    case 'SCONJ':
+      return 'CONJ';
+    case 'DET':
+      return 'DET';
+    case 'INTJ':
+      return 'INTJ';
+    default:
+      return null;
+  }
+}
 
 export interface LinguisticToken {
   text: string;
@@ -25,6 +65,10 @@ export interface LinguisticToken {
   pos: POSCategory;
   index: number;
   isCapitalized: boolean;
+  ninePos?: LexicalPos | null;
+  synsetId?: string;
+  inferredSig?: string;
+  fromYggdrasil?: boolean;
 }
 
 export interface TextacySVOTriple {
@@ -85,6 +129,41 @@ export interface TextacyExtractedEntity {
   fields: Record<string, string>;
 }
 
+export interface TextacyPrepositionalPhrase {
+  preposition: string;
+  objectPhrase: string;
+  semanticRole: 'compositional' | 'spatial' | 'instrumental' | 'temporal' | 'relational';
+  sentence: string;
+}
+
+export interface TextacyClauseRelation {
+  conjunction: string;
+  relationType: 'additive' | 'contrast' | 'causal' | 'temporal' | 'conditional' | 'alternative';
+  leftClause: string;
+  rightClause: string;
+}
+
+export interface TextacyAdverbialModifier {
+  adverb: string;
+  target: string;
+  targetPos: POSCategory;
+}
+
+export interface TextacyInterjection {
+  word: string;
+  tone: string;
+  sentence: string;
+}
+
+export interface TextacyTaxonomicAssertion {
+  subject: string;
+  hypernym: string;
+  parts: string[];
+  inferredSig: string;
+  affinityScores: SigAffinityScore[];
+  sentence: string;
+}
+
 export interface TextacyProseAnalysis {
   engine: 'textacy-linguistic-v1';
   sentenceCount: number;
@@ -96,6 +175,17 @@ export interface TextacyProseAnalysis {
   entities: TextacyExtractedEntity[];
   loreScriptContext: string;
   loreScriptSummary: string;
+  posDistribution?: Record<LexicalPos, number>;
+  lexicalCoverage?: {
+    groundedTokens: number;
+    contentTokens: number;
+    ratio: number;
+  };
+  prepositionalPhrases?: TextacyPrepositionalPhrase[];
+  clauseRelations?: TextacyClauseRelation[];
+  adverbialModifiers?: TextacyAdverbialModifier[];
+  interjections?: TextacyInterjection[];
+  taxonomicAssertions?: TextacyTaxonomicAssertion[];
 }
 
 export type TextacyAnalysisResult = TextacyProseAnalysis;
@@ -109,7 +199,7 @@ const DETERMINERS = new Set([
 
 const PRONOUNS_SUBJECT = new Set(['he', 'she', 'they', 'it', 'we', 'i', 'who']);
 const PRONOUNS_POSSESSIVE = new Set(['his', 'her', 'their', 'its', 'our', 'my', 'whose']);
-const PRONOUNS_OBJECT = new Set(['him', 'her', 'them', 'it', 'us', 'me', 'whom']);
+const PRONOUNS_OBJECT = new Set(['him', 'her', 'them', 'it', 'us', 'me', 'whom', 'which', 'itself']);
 
 const AUXILIARIES = new Set([
   'is', 'are', 'was', 'were', 'be', 'been', 'being',
@@ -125,9 +215,15 @@ const PREPOSITIONS = new Set([
   'beside', 'toward', 'towards', 'unto', 'around', 'along',
 ]);
 
-const CONJUNCTIONS = new Set([
-  'and', 'but', 'or', 'nor', 'for', 'yet', 'so', 'while', 'although', 'though',
-  'because', 'since', 'unless', 'until', 'when', 'whenever', 'where', 'wherever',
+const COORDINATING_CONJUNCTIONS = new Set(['and', 'but', 'or', 'nor', 'yet', 'so']);
+const SUBORDINATING_CONJUNCTIONS = new Set([
+  'while', 'although', 'though', 'because', 'since', 'unless', 'until',
+  'when', 'whenever', 'where', 'wherever', 'whereas', 'if',
+]);
+const CONJUNCTIONS = new Set([...COORDINATING_CONJUNCTIONS, ...SUBORDINATING_CONJUNCTIONS]);
+
+const INTERJECTIONS = new Set([
+  'oh', 'ah', 'alas', 'hey', 'whoa', 'hush', 'hark', 'bravo', 'lo', 'behold', 'wow', 'ugh', 'oops',
 ]);
 
 const NEGATIONS = new Set(['not', 'never', 'no', 'neither', "n't", 'cannot']);
@@ -383,6 +479,7 @@ export function lemmatizeVerb(word: string): string {
 
 function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
   if (lookupVerbLemma(lower) || SPEECH_CUE_VERBS.has(lower)) return true;
+  if (getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower)?.pos === 'VERB') return true;
   if (prevToken && (prevToken.pos === 'AUX' || prevToken.lower === 'to')) return true;
   if (
     (lower.endsWith('ed') || lower.endsWith('ing') || lower.endsWith('ize') || lower.endsWith('ises') || lower.endsWith('ates')) &&
@@ -396,6 +493,7 @@ function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
 
 function looksLikeAdjective(lower: string): boolean {
   if (COMMON_ADJECTIVES.has(lower)) return true;
+  if (getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower)?.pos === 'ADJ') return true;
   if (
     lower.endsWith('ous') ||
     lower.endsWith('ful') ||
@@ -414,6 +512,7 @@ function looksLikeAdjective(lower: string): boolean {
 export function tagSentencePOS(sentence: string): LinguisticToken[] {
   const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[A-Za-z0-9_'’-]+|[.,!?;:"“”()]/g) || [];
   const tokens: LinguisticToken[] = [];
+  const lexicon = getDefaultYggdrasilLexicon();
 
   for (let i = 0; i < rawMatches.length; i++) {
     const raw = rawMatches[i];
@@ -424,6 +523,16 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
     const isPunct = /^[.,!?;:"“”()]$/.test(raw);
     const isCap = /^[A-Z]/.test(clean);
     const prev = tokens[tokens.length - 1];
+    const nextRaw = rawMatches[i + 1] ?? '';
+    const prevWasBoundary = !prev || prev.pos === 'PUNCT';
+
+    const lexProfile = !isPunct && !/^\d/.test(clean) ? lexicon.lookupWordProfile(lower, { contextText: sentence }) : null;
+    const lexHit = !isPunct && !/^\d/.test(clean) ? lexicon.lookupLemmaAndPos(lower) : null;
+    const allSenses = !isPunct && !/^\d/.test(clean) ? lexicon.lookupSynsetsForWord(lower) : [];
+    const lexSyn = lexProfile ? lexicon.getSynset(lexProfile.synsetId) : null;
+    const detOrAdjBefore = Boolean(prev && (prev.pos === 'DET' || prev.pos === 'ADJ'));
+    const hasNounSense = allSenses.some((s) => s.pos === 'NOUN');
+    const hasAdjSense = allSenses.some((s) => s.pos === 'ADJ');
 
     let pos: POSCategory = 'NOUN';
 
@@ -433,40 +542,70 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
       pos = 'NUM';
     } else if (raw.startsWith('[[') && raw.endsWith(']]')) {
       pos = 'PROPN';
-    } else if (DETERMINERS.has(lower)) {
+    } else if (
+      (prevWasBoundary && (nextRaw === '!' || nextRaw === ',') && (INTERJECTIONS.has(lower) || lexProfile?.pos === 'INTJ')) ||
+      (lexProfile?.pos === 'INTJ' && !detOrAdjBefore)
+    ) {
+      pos = 'INTJ';
+    } else if (DETERMINERS.has(lower) || (lexProfile?.pos === 'DET' && !isCap)) {
       pos = 'DET';
-    } else if (PRONOUNS_SUBJECT.has(lower) || PRONOUNS_OBJECT.has(lower) || PRONOUNS_POSSESSIVE.has(lower)) {
+    } else if (
+      PRONOUNS_SUBJECT.has(lower) ||
+      PRONOUNS_OBJECT.has(lower) ||
+      PRONOUNS_POSSESSIVE.has(lower) ||
+      (lexProfile?.pos === 'PRON' && !isCap)
+    ) {
       pos = 'PRON';
     } else if (AUXILIARIES.has(lower)) {
       pos = 'AUX';
-    } else if (PREPOSITIONS.has(lower)) {
+    } else if (PREPOSITIONS.has(lower) || (lexProfile?.pos === 'ADP' && !detOrAdjBefore && !(isCap && !prevWasBoundary))) {
       pos = 'ADP';
-    } else if (CONJUNCTIONS.has(lower)) {
+    } else if (
+      SUBORDINATING_CONJUNCTIONS.has(lower) ||
+      (lexProfile?.pos === 'CONJ' && lexSyn?.tags.includes('subordinating'))
+    ) {
+      pos = 'SCONJ';
+    } else if (COORDINATING_CONJUNCTIONS.has(lower) || lexProfile?.pos === 'CONJ') {
       pos = 'CCONJ';
     } else if (NEGATIONS.has(lower)) {
       pos = 'PART';
-    } else if (lower.endsWith('ly') && lower.length > 4) {
+    } else if (lexProfile?.pos === 'ADV' && !detOrAdjBefore && !(isCap && !prevWasBoundary)) {
       pos = 'ADV';
-    } else if (looksLikeVerb(lower, prev) && !(isCap && i > 0 && prev?.pos === 'DET')) {
+    } else if (lower.endsWith('ly') && lower.length > 4 && lexProfile?.pos !== 'NOUN' && !detOrAdjBefore) {
+      pos = 'ADV';
+    } else if (detOrAdjBefore && lexProfile?.pos === 'VERB' && (hasNounSense || hasAdjSense)) {
+      pos = hasAdjSense && !isCap ? 'ADJ' : 'NOUN';
+    } else if (lexProfile?.pos === 'VERB' && !(isCap && i > 0 && prev?.pos === 'DET')) {
       pos = 'VERB';
+    } else if (lexProfile?.pos === 'ADJ' && !isCap) {
+      pos = 'ADJ';
+    } else if (looksLikeVerb(lower, prev) && !(isCap && i > 0 && prev?.pos === 'DET') && !detOrAdjBefore) {
+      pos = 'VERB';
+    } else if (INTERJECTIONS.has(lower) && (nextRaw === '!' || prevWasBoundary)) {
+      pos = 'INTJ';
     } else if (isCap && (i > 0 || !STOP_SENTENCE_STARTERS.has(clean))) {
       pos = 'PROPN';
     } else if (looksLikeAdjective(lower)) {
       pos = 'ADJ';
+    } else if (lexProfile?.pos === 'NOUN') {
+      pos = 'NOUN';
+    } else if (lexHit) {
+      if (lexHit.pos === 'CONJ') {
+        pos = SUBORDINATING_CONJUNCTIONS.has(lower) ? 'SCONJ' : 'CCONJ';
+      } else {
+        pos = lexHit.pos as POSCategory;
+      }
     } else {
-      const lexHit = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
-      pos =
-        lexHit && ['NOUN', 'VERB', 'ADJ', 'ADV', 'ADP', 'PRON', 'DET'].includes(lexHit.pos)
-          ? (lexHit.pos as POSCategory)
-          : 'NOUN';
+      pos = 'NOUN';
     }
 
-    const lexEntry = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
     const resolvedLemma =
       pos === 'VERB'
-        ? lemmatizeVerb(lower)
-        : lexEntry && (pos === 'NOUN' || pos === 'ADJ')
-          ? lexEntry.lemma
+        ? lexProfile?.pos === 'VERB'
+          ? lexProfile.lemma
+          : lemmatizeVerb(lower)
+        : lexProfile
+          ? lexProfile.lemma
           : lower;
 
     tokens.push({
@@ -476,6 +615,16 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
       pos,
       index: tokens.length,
       isCapitalized: isCap,
+      ninePos: toNineWordType(pos),
+      ...(lexProfile
+        ? {
+            synsetId: lexProfile.synsetId,
+            inferredSig: lexProfile.sig,
+            fromYggdrasil: true,
+          }
+        : lexHit
+          ? { synsetId: lexHit.synsetId, fromYggdrasil: true }
+          : { fromYggdrasil: false }),
     });
   }
 
@@ -485,33 +634,88 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
 // ── 2. Pronoun / Anaphora Coreference Resolution ─────────────────────────────
 
 export function resolvePronounCoreferences(sentences: string[]): Map<number, string> {
-  // Maps sentence index -> last salient singular character/entity subject
+  // Maps sentence index -> active antecedent resolved across animate (He/She), inanimate (It/This/That), and plural (They/These/Those) channels
   const resolvedSubjectBySentence = new Map<number, string>();
-  let currentFocalCharacter: string | null = null;
+  const lexicon = getDefaultYggdrasilLexicon();
+  let lastAnimateSubject: string | null = null;
+  let lastInanimateSubject: string | null = null;
+  let lastPluralSubject: string | null = null;
+  let lastAnySubject: string | null = null;
 
   for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
     const sent = sentences[sIdx];
-    const startsWithPronoun = /^(?:He|She|They)\b/.test(sent.trim());
+    let animateSetInSentence = false;
+    let inanimateSetInSentence = false;
+    let pluralSetInSentence = false;
+    const leadPronMatch = /^(He|She|It|Its|This|That|They|These|Those)\b/i.exec(sent.trim());
 
-    if (startsWithPronoun && currentFocalCharacter) {
-      resolvedSubjectBySentence.set(sIdx, currentFocalCharacter);
-      continue;
-    }
-
-    // Look for explicit Proper Noun / Character subject in the sentence
-    const explicitMatch = sent.match(
-      /\b((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Keeper|Elder|General|Master|High Cleric)\s+)?[A-Z][a-z]{2,}(?:\s+[A-Z][a-z’']+)?)\b/
-    );
-
-    if (explicitMatch) {
-      const candidate = explicitMatch[1].trim();
-      if (!STOP_SENTENCE_STARTERS.has(candidate)) {
-        currentFocalCharacter = candidate;
+    if (leadPronMatch) {
+      const pLow = leadPronMatch[1].toLowerCase();
+      if ((pLow === 'he' || pLow === 'she') && (lastAnimateSubject || lastAnySubject)) {
+        resolvedSubjectBySentence.set(sIdx, (lastAnimateSubject ?? lastAnySubject)!);
+      } else if ((pLow === 'it' || pLow === 'its' || pLow === 'this' || pLow === 'that') && (lastInanimateSubject || lastAnySubject)) {
+        resolvedSubjectBySentence.set(sIdx, (lastInanimateSubject ?? lastAnySubject)!);
+      } else if ((pLow === 'they' || pLow === 'these' || pLow === 'those') && (lastPluralSubject || lastInanimateSubject || lastAnySubject)) {
+        resolvedSubjectBySentence.set(sIdx, (lastPluralSubject ?? lastInanimateSubject ?? lastAnySubject)!);
       }
     }
 
-    if (currentFocalCharacter) {
-      resolvedSubjectBySentence.set(sIdx, currentFocalCharacter);
+    // Track explicit Proper Noun / Character / Entity candidates in this sentence
+    const explicitMatch = sent.match(
+      /\b((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Keeper|Elder|General|Master|High Cleric)\s+)?[A-Z][a-z]{2,}(?:\s+[A-Z][a-z’']+)?)\b/,
+    );
+    if (explicitMatch) {
+      const candidate = explicitMatch[1].trim();
+      if (!STOP_SENTENCE_STARTERS.has(candidate)) {
+        const lastWord = candidate.split(/\s+/).pop()?.toLowerCase() ?? '';
+        const firstWord = candidate.split(/\s+/)[0]?.toLowerCase() ?? '';
+        const lexProf = lexicon.lookupWordProfile(lastWord, { contextText: sent });
+        const clsSig = classifyEntitySig({ title: candidate, body: sent }).sig;
+        const isAnim =
+          HONORIFIC_PREFIXES.has(firstWord) ||
+          ROLE_HEAD_NOUNS.has(lastWord) ||
+          lexProf?.isAnimate ||
+          ['CHA', 'PER', 'FAU', 'NPC', 'FOE', 'DEI', 'RAC'].includes(clsSig);
+        if (isAnim) {
+          lastAnimateSubject = candidate;
+          animateSetInSentence = true;
+        } else {
+          lastInanimateSubject = candidate;
+          inanimateSetInSentence = true;
+          if (lastWord.endsWith('s') && !lastWord.endsWith('ss')) {
+            lastPluralSubject = candidate;
+            pluralSetInSentence = true;
+          }
+        }
+        lastAnySubject = candidate;
+      }
+    }
+
+    // Track salient Yggdrasil-recognized concept nouns (including plurals like "tacos", "bicycles")
+    const toks = tagSentencePOS(sent);
+    for (let t = 0; t < toks.length; t++) {
+      if (toks[t].pos !== 'NOUN' && toks[t].pos !== 'PROPN') continue;
+      const prof = lexicon.lookupWordProfile(toks[t].lower, { contextText: sent });
+      if (!prof || GENERIC_NON_ENTITY_SINGLE_WORDS.has(prof.lemma)) continue;
+      const phrase = toks[t].text;
+      if (toks[t].lower.endsWith('s') && !toks[t].lower.endsWith('ss') && !pluralSetInSentence) {
+        lastPluralSubject = phrase;
+        pluralSetInSentence = true;
+      }
+      if (prof.isAnimate) {
+        if (!animateSetInSentence) {
+          lastAnimateSubject = phrase;
+          animateSetInSentence = true;
+        }
+      } else if (!inanimateSetInSentence) {
+        lastInanimateSubject = phrase;
+        inanimateSetInSentence = true;
+      }
+      lastAnySubject = lastAnySubject ?? phrase;
+    }
+
+    if (!resolvedSubjectBySentence.has(sIdx) && lastAnySubject) {
+      resolvedSubjectBySentence.set(sIdx, lastAnySubject);
     }
   }
 
@@ -620,7 +824,9 @@ function isSalientEntityPhrase(phrase: string): boolean {
     FACTION_HEAD_NOUNS.has(lastLower) ||
     ARTIFACT_HEAD_NOUNS.has(lastLower) ||
     CREATURE_HEAD_NOUNS.has(lastLower);
-  return hasCap || hasDomainHead;
+  const lexHead = getDefaultYggdrasilLexicon().lookupWordProfile(lastLower);
+  const hasKnownLexHead = Boolean(lexHead && lexHead.pos === 'NOUN' && !GENERIC_NON_ENTITY_SINGLE_WORDS.has(lastLower));
+  return hasCap || hasDomainHead || hasKnownLexHead;
 }
 
 export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[] {
@@ -722,7 +928,11 @@ export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[
       if (subjEnd < 0) continue;
 
       let subjectText = '';
-      if (tokens[subjEnd].pos === 'PRON' && PRONOUNS_SUBJECT.has(tokens[subjEnd].lower)) {
+      const subjLower = tokens[subjEnd].lower;
+      if (
+        (tokens[subjEnd].pos === 'PRON' && PRONOUNS_SUBJECT.has(subjLower)) ||
+        ['it', 'this', 'that', 'these', 'those'].includes(subjLower)
+      ) {
         subjectText = corefMap.get(sIdx) || '';
       } else {
         let subjStart = subjEnd;
@@ -801,14 +1011,14 @@ export function inferNounChunkSig(chunkText: string, headLower: string, prepBefo
   const words = chunkText.split(/\s+/);
   const firstLower = words[0]?.toLowerCase() || '';
 
+  const lexTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
+  if (lexTaxon && lexTaxon.sig && lexTaxon.sig !== 'CPT') return lexTaxon.sig;
+
   if (HONORIFIC_PREFIXES.has(firstLower) || ROLE_HEAD_NOUNS.has(headLower)) return 'CHA';
   if (FACTION_HEAD_NOUNS.has(headLower) || /\b(?:order|clan|synod|guild|council|house|ministry|legion)\b/i.test(chunkText)) return 'FAC';
   if (LOCATION_HEAD_NOUNS.has(headLower)) return 'LOC';
   if (ARTIFACT_HEAD_NOUNS.has(headLower)) return 'ITM';
   if (CREATURE_HEAD_NOUNS.has(headLower)) return 'BEI';
-
-  const lexTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
-  if (lexTaxon && lexTaxon.sig && lexTaxon.sig !== 'CPT') return lexTaxon.sig;
 
   if (prepBefore && ['in', 'at', 'inside', 'into', 'across', 'through', 'towards', 'near', 'beneath'].includes(prepBefore)) {
     if (/^[A-Z]/.test(words[0])) return 'LOC';
@@ -818,7 +1028,7 @@ export function inferNounChunkSig(chunkText: string, headLower: string, prepBefo
   }
 
   const classified = classifyEntitySig({ title: chunkText, body: chunkText });
-  return classified.sig || 'CHA';
+  return classified.sig || 'CPT';
 }
 
 export function extractNounChunks(text: string): TextacyNounChunk[] {
@@ -921,6 +1131,219 @@ export function extractKeyterms(text: string, topN = 12): TextacyKeyterm[] {
   return scored.sort((a, b) => b.score - a.score).slice(0, topN);
 }
 
+// ── 6b. 9-POS Structural Extractors (ADP, CONJ, ADV, INTJ & Taxonomic Cues) ─
+
+export function extractPrepositionalPhrases(text: string): TextacyPrepositionalPhrase[] {
+  const sentences = segmentProseSentences(text);
+  const out: TextacyPrepositionalPhrase[] = [];
+  for (const sent of sentences) {
+    const tokens = tagSentencePOS(sent);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.pos !== 'ADP') continue;
+      let j = i + 1;
+      if (j < tokens.length && tokens[j].pos === 'DET') j += 1;
+      const objParts: string[] = [];
+      while (
+        j < tokens.length &&
+        (tokens[j].pos === 'ADJ' ||
+          tokens[j].pos === 'NOUN' ||
+          tokens[j].pos === 'PROPN' ||
+          tokens[j].pos === 'NUM' ||
+          (tokens[j].text === ',' && j + 1 < tokens.length) ||
+          (tokens[j].lower === 'and' && j + 1 < tokens.length && (tokens[j + 1].pos === 'NOUN' || tokens[j + 1].pos === 'ADJ')))
+      ) {
+        if (tokens[j].pos !== 'PUNCT') objParts.push(tokens[j].text);
+        j += 1;
+        if (objParts.length >= 6) break;
+      }
+      if (objParts.length === 0) continue;
+      const prep = tok.lower;
+      const semanticRole: TextacyPrepositionalPhrase['semanticRole'] =
+        prep === 'with' || prep === 'of' || prep === 'without'
+          ? 'compositional'
+          : ['in', 'on', 'under', 'over', 'across', 'through', 'near', 'inside', 'among', 'at', 'beneath', 'behind', 'beyond'].includes(prep)
+            ? 'spatial'
+            : prep === 'by' || prep === 'via'
+              ? 'instrumental'
+              : ['during', 'before', 'after', 'until', 'since'].includes(prep)
+                ? 'temporal'
+                : 'relational';
+      out.push({
+        preposition: prep,
+        objectPhrase: objParts.join(' '),
+        semanticRole,
+        sentence: sent,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractClauseRelations(text: string): TextacyClauseRelation[] {
+  const sentences = segmentProseSentences(text);
+  const out: TextacyClauseRelation[] = [];
+  for (const sent of sentences) {
+    const tokens = tagSentencePOS(sent);
+    for (let i = 1; i < tokens.length - 1; i += 1) {
+      const tok = tokens[i];
+      if (tok.pos !== 'CCONJ' && tok.pos !== 'SCONJ') continue;
+      const prevWasComma = tokens[i - 1]?.text === ',';
+      const rightHasVerbOrPron = tokens
+        .slice(i + 1, Math.min(tokens.length, i + 7))
+        .some((t) => t.pos === 'VERB' || t.pos === 'AUX' || t.pos === 'PRON');
+      if (!prevWasComma && tok.pos === 'CCONJ' && !rightHasVerbOrPron) continue;
+      const leftText = tokens
+        .slice(0, prevWasComma ? i - 1 : i)
+        .filter((t) => t.pos !== 'PUNCT')
+        .map((t) => t.text)
+        .join(' ')
+        .trim();
+      const rightText = tokens
+        .slice(i + 1)
+        .filter((t) => t.pos !== 'PUNCT')
+        .map((t) => t.text)
+        .join(' ')
+        .trim();
+      if (leftText.length < 4 || rightText.length < 4) continue;
+      const c = tok.lower;
+      const relationType: TextacyClauseRelation['relationType'] =
+        c === 'but' || c === 'yet' || c === 'although' || c === 'though' || c === 'whereas'
+          ? 'contrast'
+          : c === 'because' || c === 'since'
+            ? 'causal'
+            : c === 'while' || c === 'when' || c === 'whenever' || c === 'until'
+              ? 'temporal'
+              : c === 'unless' || c === 'if'
+                ? 'conditional'
+                : c === 'or' || c === 'nor'
+                  ? 'alternative'
+                  : 'additive';
+      out.push({
+        conjunction: c,
+        relationType,
+        leftClause: leftText,
+        rightClause: rightText,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractAdverbialModifiers(text: string): TextacyAdverbialModifier[] {
+  const sentences = segmentProseSentences(text);
+  const out: TextacyAdverbialModifier[] = [];
+  for (const sent of sentences) {
+    const tokens = tagSentencePOS(sent);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.pos !== 'ADV') continue;
+      const prev = i > 0 ? tokens[i - 1] : undefined;
+      const next = i + 1 < tokens.length ? tokens[i + 1] : undefined;
+      const target =
+        prev && (prev.pos === 'VERB' || prev.pos === 'AUX')
+          ? prev
+          : next && (next.pos === 'VERB' || next.pos === 'ADJ')
+            ? next
+            : prev && prev.pos === 'ADJ'
+              ? prev
+              : null;
+      if (target) {
+        out.push({
+          adverb: tok.lemma,
+          target: target.lemma,
+          targetPos: target.pos,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function extractInterjections(text: string): TextacyInterjection[] {
+  const sentences = segmentProseSentences(text);
+  const lexicon = getDefaultYggdrasilLexicon();
+  const out: TextacyInterjection[] = [];
+  for (const sent of sentences) {
+    const tokens = tagSentencePOS(sent);
+    for (const tok of tokens) {
+      if (tok.pos !== 'INTJ') continue;
+      const syn = tok.synsetId ? lexicon.getSynset(tok.synsetId) : lexicon.disambiguateWordSense(tok.lower, { pos: 'INTJ' });
+      const tone = syn?.tags.find((t) => t !== 'interjection' && t !== 'root') ?? 'observational';
+      out.push({
+        word: tok.lower,
+        tone,
+        sentence: sent,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractTaxonomicAssertions(text: string): TextacyTaxonomicAssertion[] {
+  const sentences = segmentProseSentences(text);
+  const lexicon = getDefaultYggdrasilLexicon();
+  const assertions: TextacyTaxonomicAssertion[] = [];
+  const pattern =
+    /^(?:(?:The|An?|This|That)\s+)?([A-Za-z][A-Za-z0-9_-]{1,30})\s+(?:is|are)\s+(?:a|an|the)\s+(?:(?:type|kind|form|sort)\s+of\s+)?([A-Za-z][A-Za-z\s-]{1,40}?)(?:\s+(?:with|having|comprising|containing)\s+(.+?))?(?:(?:,\s*(?:and|but|while|yet)\s+(?:it|they|he|she|we|this|that|which)\b)|[.;]|$)/i;
+
+  for (const sent of sentences) {
+    const m = pattern.exec(sent.trim());
+    if (!m) continue;
+    const rawSubj = cleanEntityPhrase(m[1]);
+    if (!rawSubj || STOP_SENTENCE_STARTERS.has(rawSubj)) continue;
+    const hypWords = m[2]
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => /^[a-z][a-z_-]*$/.test(w));
+    if (hypWords.length === 0) continue;
+    let hypernym = hypWords[hypWords.length - 1];
+    for (let idx = hypWords.length - 1; idx >= 0; idx -= 1) {
+      if (lexicon.lookupSynsetsForWord(hypWords[idx], 'NOUN').length > 0) {
+        hypernym = hypWords[idx];
+        break;
+      }
+    }
+
+    const parts: string[] = [];
+    if (m[3]) {
+      const partSegments = m[3]
+        .split(/,\s*(?:and\s+)?|\s+and\s+/i)
+        .map((s) => cleanEntityPhrase(s).toLowerCase())
+        .filter((s) => s.length >= 2 && s.length <= 32);
+      for (const p of partSegments) {
+        if (!parts.includes(p)) parts.push(p);
+      }
+    }
+
+    const affinityScores = lexicon.scoreTextSigAffinities(sent, {
+      includeNeighbors: true,
+      titleTokens: [rawSubj.toLowerCase(), hypernym],
+    });
+    const cls = classifyEntitySig({
+      title: rawSubj,
+      tags: [hypernym],
+      body: sent,
+      pos: 'NOUN',
+    });
+    const inferredSig =
+      affinityScores[0] && affinityScores[0].score > 0.35 && (cls.sig === 'LOR' || cls.sig === 'CPT')
+        ? affinityScores[0].sig
+        : cls.sig;
+
+    assertions.push({
+      subject: rawSubj,
+      hypernym,
+      parts,
+      inferredSig,
+      affinityScores: affinityScores.slice(0, 5),
+      sentence: sent,
+    });
+  }
+  return assertions;
+}
+
 // ── 7. Full Textacy Prose Context Synthesis ──────────────────────────────────
 
 export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis {
@@ -929,6 +1352,39 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
   const nounChunks = extractNounChunks(proseText);
   const quotations = extractDirectQuotations(proseText);
   const keyterms = extractKeyterms(proseText, 12);
+  const prepositionalPhrases = extractPrepositionalPhrases(proseText);
+  const clauseRelations = extractClauseRelations(proseText);
+  const adverbialModifiers = extractAdverbialModifiers(proseText);
+  const interjections = extractInterjections(proseText);
+  const taxonomicAssertions = extractTaxonomicAssertions(proseText);
+
+  const posDistribution: Record<LexicalPos, number> = {
+    NOUN: 0,
+    PRON: 0,
+    VERB: 0,
+    ADJ: 0,
+    ADV: 0,
+    ADP: 0,
+    CONJ: 0,
+    DET: 0,
+    INTJ: 0,
+  };
+  let groundedTokens = 0;
+  let contentTokens = 0;
+  for (const sent of sentences) {
+    for (const tok of tagSentencePOS(sent)) {
+      if (tok.ninePos && tok.ninePos in posDistribution) {
+        posDistribution[tok.ninePos] += 1;
+        contentTokens += 1;
+        if (tok.fromYggdrasil) groundedTokens += 1;
+      }
+    }
+  }
+  const lexicalCoverage = {
+    groundedTokens,
+    contentTokens,
+    ratio: contentTokens > 0 ? Math.round((groundedTokens / contentTokens) * 1000) / 1000 : 0,
+  };
 
   // Consolidate discovered entities across SVO subjects/objects, quotations, and salient proper noun chunks
   const entityCandidates = new Map<
@@ -971,10 +1427,12 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
     return entry;
   };
 
+  const yggLexicon = getDefaultYggdrasilLexicon();
   for (const chunk of nounChunks) {
-    // Only promote multi-word proper chunks, repeated chunks, or chunks with domain heads
+    // Promote multi-word proper chunks, Yggdrasil-recognized concept nouns, or repeated chunks
     const isProper = /^[A-Z]/.test(chunk.text);
-    if (!isProper && chunk.count < 2) continue;
+    const isKnownLexNoun = Boolean(yggLexicon.lookupWordProfile(chunk.head.toLowerCase(), { pos: 'NOUN' }));
+    if (!isProper && !isKnownLexNoun && chunk.count < 2) continue;
     const cand = ensureCandidate(chunk.text, chunk.inferredSig);
     if (cand) {
       chunk.modifiers.forEach(m => cand.adjectives.add(m));
@@ -1026,16 +1484,19 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       body: evidenceText,
     });
 
-    // Prefer strong structural linguistic SIG inference (e.g. Honorific -> CHA, Bastion -> LOC, Synod -> FAC)
-    const strongLinguisticSigs = new Set(['CHA', 'LOC', 'FAC', 'ITM', 'ARF', 'BEI']);
+    // Prefer Yggdrasil taxon / strong linguistic SIG when classifier isn't high-confidence
+    const strongLinguisticSigs = new Set(['CHA', 'LOC', 'FAC', 'ITM', 'ARF', 'BEI', 'CUI', 'VEH', 'MOD', 'REF', 'ORG', 'PRJ', 'PER', 'TEC']);
+    const yggTaxon = yggLexicon.resolveInheritedSigAndTags(cand.name, { contextText: evidenceText });
     const finalSig =
-      strongLinguisticSigs.has(cand.sig) && classification.confidence < 0.75
-        ? cand.sig
-        : ['CHP', 'LIX', 'RPG'].includes(classification.sig)
+      yggTaxon && yggTaxon.sig && yggTaxon.sig !== 'CPT' && classification.confidence < 0.8
+        ? yggTaxon.sig
+        : strongLinguisticSigs.has(cand.sig) && classification.confidence < 0.65
           ? cand.sig
-          : classification.sig;
+          : ['CHP', 'LIX', 'RPG'].includes(classification.sig)
+            ? cand.sig
+            : classification.sig || 'CPT';
 
-    const meta = SIG_LOOKUP.get(finalSig) || SIG_LOOKUP.get('CHA')!;
+    const meta = SIG_LOOKUP.get(finalSig) || SIG_LOOKUP.get('CPT')!;
     const adjectives = Array.from(cand.adjectives);
     const roles = Array.from(cand.roles);
 
@@ -1046,9 +1507,10 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       .filter(a => ['guards', 'occupies', 'inhabits', 'rules', 'governs', 'watches'].includes(a.verb))
       .map(a => a.target);
 
+    const summaryText = evidenceSentences.slice(0, 2).join(' ');
     const fields: Record<string, string> = {
       name: cand.name,
-      description: evidenceSentences.slice(0, 2).join(' '),
+      description: summaryText,
     };
 
     if (finalSig === 'CHA') {
@@ -1066,12 +1528,42 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       if (cand.actionsIn.length > 0) {
         fields.loc_points_of_interest = cand.actionsIn.map(a => `${a.source} (${a.verb})`).join(', ');
       }
-    } else if (finalSig === 'FAC' || finalSig === 'ORG') {
+    } else if (finalSig === 'FAC') {
       fields.fac_faction_name = cand.name;
       fields.fac_core_ideology_goals = evidenceSentences[0] || '';
     } else if (finalSig === 'ITM' || finalSig === 'ARF') {
       fields.itm_item_name = cand.name;
       fields.itm_physical_appearance = evidenceSentences[0] || '';
+    } else {
+      const tpl = getLatestTemplateForSig(finalSig);
+      const tplFields = tpl ? listTemplateFields(tpl.id) : [];
+      const setFirstMatchingField = (pattern: RegExp, val: string): void => {
+        if (!val) return;
+        const hit = tplFields.find((tf) => pattern.test(tf.field.id) || pattern.test(tf.field.label));
+        if (hit && !fields[hit.path]) {
+          fields[hit.path] = val;
+        }
+      };
+      setFirstMatchingField(/(?:^name$|_name$|^title$|^term$|^concept_name$|^module_name$|^project_name$)/i, cand.name);
+      setFirstMatchingField(/(?:summary|overview|definition|description|purpose|history|background)/i, summaryText);
+      if (adjectives.length > 0) {
+        setFirstMatchingField(/(?:properties|characteristics|features|appearance|traits|attributes)/i, adjectives.join(', '));
+      }
+      if (cand.actionsOut.length > 0) {
+        setFirstMatchingField(
+          /(?:dependencies|relationships|connections|uses|applications|interactions|goals|objectives)/i,
+          cand.actionsOut.map((a) => `${a.verb.replace(/_/g, ' ')} ${a.target}`).join('; '),
+        );
+      }
+    }
+
+    if (yggTaxon) {
+      if (yggTaxon.phylum) fields.taxonomic_phylum = yggTaxon.phylum;
+      if (yggTaxon.meronymParts.length > 0) fields.meronym_parts = yggTaxon.meronymParts.join(', ');
+    }
+    const detectedFlags = extractEntryFlags(evidenceText);
+    if (detectedFlags.length > 0) {
+      fields.entry_flags = detectedFlags.join(', ');
     }
 
     const relationLines = cand.actionsOut.map(a => `[[${cand.name}]] >>${a.verb}>> [[${a.target}]]`);
@@ -1131,6 +1623,13 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
     entities,
     loreScriptContext,
     loreScriptSummary: loreScriptContext,
+    posDistribution,
+    lexicalCoverage,
+    prepositionalPhrases,
+    clauseRelations,
+    adverbialModifiers,
+    interjections,
+    taxonomicAssertions,
   };
 }
 
@@ -1214,6 +1713,16 @@ export function analyzeLargeProseInChunks(
   let sentenceCount = 0;
   let tokenCount = 0;
   let sampledChars = 0;
+  let groundedTotal = 0;
+  let contentTotal = 0;
+  const posDistribution: Record<LexicalPos, number> = {
+    NOUN: 0, PRON: 0, VERB: 0, ADJ: 0, ADV: 0, ADP: 0, CONJ: 0, DET: 0, INTJ: 0,
+  };
+  const prepositionalPhrases: TextacyPrepositionalPhrase[] = [];
+  const clauseRelations: TextacyClauseRelation[] = [];
+  const adverbialModifiers: TextacyAdverbialModifier[] = [];
+  const interjections: TextacyInterjection[] = [];
+  const taxonomicAssertions: TextacyTaxonomicAssertion[] = [];
   const entityMap = new Map<string, TextacyExtractedEntity>();
   const svoSeen = new Set<string>();
   const svoTriples: TextacySVOTriple[] = [];
@@ -1227,6 +1736,43 @@ export function analyzeLargeProseInChunks(
     const res = analyzeProseWithTextacy(chunk);
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
+    if (res.posDistribution) {
+      for (const p of ALL_NINE_LEXICAL_POS) posDistribution[p] += res.posDistribution[p] ?? 0;
+    }
+    if (res.lexicalCoverage) {
+      groundedTotal += res.lexicalCoverage.groundedTokens;
+      contentTotal += res.lexicalCoverage.contentTokens;
+    }
+    if (res.prepositionalPhrases && prepositionalPhrases.length < 80) {
+      for (const pp of res.prepositionalPhrases) {
+        if (prepositionalPhrases.length >= 80) break;
+        prepositionalPhrases.push(pp);
+      }
+    }
+    if (res.clauseRelations && clauseRelations.length < 50) {
+      for (const cr of res.clauseRelations) {
+        if (clauseRelations.length >= 50) break;
+        clauseRelations.push(cr);
+      }
+    }
+    if (res.adverbialModifiers && adverbialModifiers.length < 50) {
+      for (const am of res.adverbialModifiers) {
+        if (adverbialModifiers.length >= 50) break;
+        adverbialModifiers.push(am);
+      }
+    }
+    if (res.interjections && interjections.length < 20) {
+      for (const ij of res.interjections) {
+        if (interjections.length >= 20) break;
+        interjections.push(ij);
+      }
+    }
+    if (res.taxonomicAssertions && taxonomicAssertions.length < 40) {
+      for (const ta of res.taxonomicAssertions) {
+        if (taxonomicAssertions.length >= 40) break;
+        taxonomicAssertions.push(ta);
+      }
+    }
 
     for (const triple of res.svoTriples) {
       const k = `${triple.subject.toLowerCase()}|${triple.predicate}|${triple.object.toLowerCase()}`;
@@ -1354,6 +1900,17 @@ export function analyzeLargeProseInChunks(
     entities,
     loreScriptContext,
     loreScriptSummary: loreScriptContext,
+    posDistribution,
+    lexicalCoverage: {
+      groundedTokens: groundedTotal,
+      contentTokens: contentTotal,
+      ratio: contentTotal > 0 ? Math.round((groundedTotal / contentTotal) * 1000) / 1000 : 0,
+    },
+    prepositionalPhrases,
+    clauseRelations,
+    adverbialModifiers,
+    interjections,
+    taxonomicAssertions,
     chunkCount: selectedChunks.length,
     sampledChars,
     totalChars,
