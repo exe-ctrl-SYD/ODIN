@@ -28,9 +28,10 @@
     "dev": "node --max-old-space-size=96 --max-semi-space-size=2 apps/observatory/server.mjs"
   },
   "dependencies": {
-    "zod": "^3.25.0"
+    "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@types/node": "^26.6.6",
     "esbuild": "^0.28.2",
     "typescript": "~5.9.3"
   },
