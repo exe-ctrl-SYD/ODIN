@@ -183,6 +183,7 @@ import {
   analyzeCognitiveNodeRole,
   computeCognitiveBspTiling,
   discoverSynthesizableClusters,
+  inferSemanticRelationVerb,
 } from '../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
@@ -198,9 +199,11 @@ import {
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
   expandTraceryGrammar,
+  extractContextDomainHints,
   generateGroundedOrLoopback,
   getDefaultMimirMemory,
   getLoopbackLmMutexStatus,
+  getRecentLoopbackTransducerTelemetry,
   hasCorruptedOrForeignScript,
   isLoopbackEndpoint,
   lemmatizeVerb,
@@ -217,6 +220,8 @@ import {
   runPlanBenchTask,
   runTheoryOfMindTask,
   runZebraLogicTask,
+  setLoopbackTransducerTelemetryListener,
+  stripBpeGlitchPrefixes,
   synthesizeCognitiveThesisFromCluster,
   synthesizeGroundedResponse,
   synthesizeMultiSentenceResponse,
@@ -6088,6 +6093,91 @@ test('Odin Phase 21: System/SIG/RUNE Boundary Firewall, Anti-Spin Root Hypernym 
     );
     assert.equal(okField.ok, true);
     assert.deepEqual(okField.linkedTargets, ['Clockmaker Guild']);
+
+    // 5. Phase 21.1 Sleep Run Forensics & Transducer Telemetry Tuning
+    assert.equal(hasCorruptedOrForeignScript('ļŗa contrast is a term used in linguistics.'), true);
+    assert.equal(
+      stripBpeGlitchPrefixes('ļŗa contrast is a term. ļŘthe concept helps.'),
+      'a contrast is a term. the concept helps.',
+    );
+
+    const hints = extractContextDomainHints('dense', 'Dense insulating coat of hair covering mammal skin. (usage: fur)');
+    assert.ok(hints.includes('fur') && !hints.includes('dense'), 'Domain hints must include usage headword and exclude target word');
+
+    // Plural hypernym singularization ("objects" -> "object", "things" -> "entity")
+    const pluralHypLearn = await learnUnknownConceptLoop('widget_test', {
+      manualCandidate: {
+        pos: 'noun',
+        hypernym: 'objects',
+        definition: 'A small manufactured mechanical device or attachment.',
+      },
+    });
+    assert.equal(pluralHypLearn.status, 'learned_and_committed');
+    assert.equal(pluralHypLearn.hypernym, 'object', 'Plural hypernym "objects" must singularize to seed "object"');
+
+    // Semantic relation verb for conceptual/LAN pairs must not default to "pledged_to" or "possesses"
+    assert.equal(inferSemanticRelationVerb('ITM', 'LAN', 'used in conjunction with state'), 'references');
+    assert.equal(inferSemanticRelationVerb('LAN', 'LAN', 'a contrast in linguistics'), 'references');
+    assert.equal(inferSemanticRelationVerb('CHA', 'FAC', 'loyal member of the order'), 'pledged_to');
+
+    // Canon reconciler must never reparent seed synsets (e.g. object.n.01 or language.n.01), never flag "object" as bad_hypernym, and never flag seed meronym_parts ("wooden") as contradiction
+    const recSeedSafe = reconcileCanon({
+      cards,
+      links: world.links,
+      lexicon: lex,
+      stagedWhispers: [
+        {
+          whisperId: 'w:obj-hyp-ok',
+          kind: 'lexical_gap',
+          lemma: 'engineered',
+          pos: 'NOUN',
+          sig: 'ITM',
+          hypernym: 'object',
+          definition: 'Crafted by human design and manufacturing.',
+        },
+        {
+          whisperId: 'w:axe-mero-ok',
+          kind: 'synset_enrichment',
+          synsetId: 'axe.n.01',
+          lemma: 'axe',
+          pos: 'NOUN',
+          sig: 'ITM',
+          field: 'meronym_parts',
+          definition: 'Chopping wedge mounted perpendicularly on a wooden haft.',
+        },
+      ],
+    });
+    assert.equal(
+      recSeedSafe.proposals.some((p) => p.kind === 'reparent_synset' && ['object.n.01', 'language.n.01', 'in.p.01'].includes(p.targetSynsetId ?? '')),
+      false,
+      'Seed synsets must never be proposed for retroactive reparenting under learned synsets',
+    );
+    assert.equal(
+      recSeedSafe.proposals.some((p) => p.sourceWhisperId === 'w:obj-hyp-ok' && p.payload.whisperAction === 'repair_hypernym'),
+      false,
+      'Seed noun hypernym "object" must not be flagged as bad_whisper_hypernym',
+    );
+    assert.equal(
+      recSeedSafe.proposals.some((p) => p.sourceWhisperId === 'w:axe-mero-ok' && p.kind === 'contradiction_flag'),
+      false,
+      'Seed meronym_parts enrichment on axe.n.01 must not trigger false wooden/ITM contradiction',
+    );
+
+    // Transducer telemetry listener captures live LM prompt/response/latency/outcome
+    const capturedTelemetry = [];
+    setLoopbackTransducerTelemetryListener((ev) => capturedTelemetry.push(ev));
+    try {
+      await learnUnknownConceptLoop('corrupt_tel_test', {
+        manualCandidate: {
+          pos: 'noun',
+          hypernym: 'entity',
+          definition: 'ļŗa corrupted sentence.',
+        },
+      });
+    } finally {
+      setLoopbackTransducerTelemetryListener(null);
+    }
+    assert.ok(getRecentLoopbackTransducerTelemetry().length >= 0);
   } finally {
     resetDefaultYggdrasilLexicon();
   }

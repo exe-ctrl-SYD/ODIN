@@ -3,7 +3,7 @@
 
 import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
 import { getDefaultTemplateForSig, listTemplateFields } from '../cards/templateRegistry';
-import { isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
+import { isLexicalConceptCard, isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord } from '../persistence/store';
 import {
   defaultRootSynsetForPos,
@@ -285,6 +285,12 @@ function isBadHypernymTerm(
   if (clean === posRootLemma || clean === posRootId || RECONCILE_ROOT_IDS.has(clean)) {
     return false;
   }
+  const samePosSeeds = lexicon
+    .lookupSynsetsForWord(clean, pos)
+    .filter((s) => !isSyntheticStub(s) && (s.status === 'seed' || s.provenance === 'yggdrasil-seed') && s.lemma === clean);
+  if (samePosSeeds.length > 0) {
+    return false;
+  }
   if (RECONCILE_STOPWORDS.has(clean)) return true;
   if (!CLOSED_CLASS_POS.has(pos)) {
     const allSyns = lexicon.lookupSynsetsForWord(clean);
@@ -513,7 +519,14 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
 
   // ── Pass 2: Retroactive Taxonomy Reparenting ────────────────────────────────
   for (const s of allSynsets) {
-    if (RECONCILE_ROOT_IDS.has(s.id) || isSyntheticStub(s)) continue;
+    if (
+      RECONCILE_ROOT_IDS.has(s.id) ||
+      isSyntheticStub(s) ||
+      s.status === 'seed' ||
+      s.provenance === 'yggdrasil-seed'
+    ) {
+      continue;
+    }
     const curParent = s.hypernymId ? synsetById.get(s.hypernymId) : undefined;
     const parkedOnGenericOrStub =
       !s.hypernymId ||
@@ -666,7 +679,9 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
         (cls.confidence >= 0.88 && topScoreGap >= 0.15) ||
         (cls.confidence >= 0.80 && (bestDirect > curDirect || (bestAff?.score ?? 0) > curScore + 1.5 || (curAff?.antonymPenalty ?? 0) >= 1.0));
       if (clearlyStronger) {
-        const nextTplId = getDefaultTemplateForSig(cls.sig)?.id ?? '';
+        const nextTplId = isLexicalConceptCard(card)
+          ? 'yggdrasil-lexical-node'
+          : (getDefaultTemplateForSig(cls.sig)?.id ?? '');
         const evidence: string[] = [];
         if (bestAff && bestAff.contributors.length > 0) {
           evidence.push(
@@ -1108,16 +1123,20 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
     }
 
     // 5C. Check staged whisper gloss/suggestion for antonym-SIG contradiction
+    const isSeedMeronymEnrichment =
+      w.kind === 'synset_enrichment' &&
+      w.field === 'meronym_parts' &&
+      Boolean(w.synsetId && synsetById.get(w.synsetId)?.status === 'seed');
     const textToCheck = `${w.definition ?? ''} ${w.suggestedValue ?? ''}`.trim();
     const targetCardSig = w.targetNuid ? cardByNuid.get(w.targetNuid)?.sig : undefined;
     const claimedSig = (w.sig || targetCardSig || '').trim().toUpperCase();
-    if (textToCheck && claimedSig && claimedSig !== 'CPT') {
+    if (!isSeedMeronymEnrichment && textToCheck && claimedSig && claimedSig !== 'CPT') {
       const affsCheck = input.lexicon.scoreTextSigAffinities(textToCheck, {
         posHint: normPos,
         includeNeighbors: true,
       });
       const sigCheck = affsCheck.find((a) => a.sig === claimedSig);
-      if (sigCheck && sigCheck.antonymPenalty >= 1.2) {
+      if (sigCheck && sigCheck.antonymPenalty >= 1.2 && sigCheck.directScore < sigCheck.antonymPenalty) {
         const opp = sigCheck.antonymPenalties.map((p) => p.token);
         const conf = Math.min(0.95, 0.72 + sigCheck.antonymPenalty * 0.08);
         pushProposal({

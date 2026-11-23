@@ -63,6 +63,7 @@ import {
   extractImplicitRelationsWithLoopback,
   generateGroundedOrLoopback,
   getLoopbackLmMutexStatus,
+  getRecentLoopbackTransducerTelemetry,
   hasCorruptedOrForeignScript,
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
@@ -72,6 +73,8 @@ import {
   resolveTemplateFieldGapWithLoopback,
   runNeuroCognitiveGraphWalk,
   segmentProseSentences,
+  setLoopbackTransducerTelemetryListener,
+  stripBpeGlitchPrefixes,
   synthesizeCognitiveThesisFromCluster,
   synthesizeGroundedResponse,
   synthesizeMultiSentenceResponse,
@@ -123,6 +126,71 @@ const errorStore = createErrorLogStore({
 });
 
 const DATA_ROOT_DIR = path.resolve(__dirname, '../../data');
+const SLEEP_TELEMETRY_LOG_PATH = path.resolve(DATA_ROOT_DIR, 'odin-sleep-telemetry.jsonl');
+const MAX_SLEEP_TELEMETRY_MEMORY = 250;
+const sleepTelemetryEvents = [];
+
+function loadSleepTelemetryFromDisk() {
+  sleepTelemetryEvents.length = 0;
+  try {
+    if (!fs.existsSync(SLEEP_TELEMETRY_LOG_PATH)) return;
+    const raw = fs.readFileSync(SLEEP_TELEMETRY_LOG_PATH, 'utf8').trim();
+    if (!raw) return;
+    const lines = raw.split('\n').filter(Boolean);
+    const tail = lines.slice(-MAX_SLEEP_TELEMETRY_MEMORY);
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      try {
+        sleepTelemetryEvents.push(JSON.parse(tail[i]));
+      } catch {
+        // skip malformed line
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function appendSleepTelemetryEvent(event) {
+  const entry = {
+    id: event.id || `slp-tel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: event.timestamp || new Date().toISOString(),
+    workspaceId: activeWorkspaceId || 'default',
+    ...event,
+  };
+  sleepTelemetryEvents.unshift(entry);
+  if (sleepTelemetryEvents.length > MAX_SLEEP_TELEMETRY_MEMORY) {
+    sleepTelemetryEvents.length = MAX_SLEEP_TELEMETRY_MEMORY;
+  }
+  try {
+    fs.mkdirSync(DATA_ROOT_DIR, { recursive: true });
+    fs.appendFileSync(SLEEP_TELEMETRY_LOG_PATH, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch {
+    // non-fatal
+  }
+  return entry;
+}
+
+function clearSleepTelemetry({ clearDisk = true } = {}) {
+  sleepTelemetryEvents.length = 0;
+  if (clearDisk) {
+    try {
+      if (fs.existsSync(SLEEP_TELEMETRY_LOG_PATH)) {
+        fs.writeFileSync(SLEEP_TELEMETRY_LOG_PATH, '', 'utf8');
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
+loadSleepTelemetryFromDisk();
+setLoopbackTransducerTelemetryListener((ev) => {
+  appendSleepTelemetryEvent({
+    eventType: 'lm_transducer',
+    ...ev,
+  });
+});
+
 const semanticIndex = new LocalSemanticIndex();
 
 let activeWorkspaceId = 'default';
@@ -4093,13 +4161,15 @@ function applyReconciliationBatch({
 
     if (p.kind === 'reclassify_sig' && p.payload.nextSig) {
       const nextSig = resolveRecognizedSigil(p.payload.nextSig, 'CPT');
-      const nextTplId = p.payload.nextTemplateId || getDefaultTemplateForSig(nextSig)?.id;
       if (p.targetCardNuid && world.cards.has(p.targetCardNuid)) {
         const card = world.cards.get(p.targetCardNuid);
         if (card?.fields?.odin_sig_locked === 'true' || card?.fields?.odin_sig_locked === true) {
           skipped.push({ id: p.id, reason: 'Card SIG is pinned/locked by user.' });
           continue;
         }
+        const nextTplId = isLexicalConceptCard(card)
+          ? 'yggdrasil-lexical-node'
+          : (p.payload.nextTemplateId || getDefaultTemplateForSig(nextSig)?.id);
         state.engine.commands.card.update({
           actor: observer,
           batchId,
@@ -4390,6 +4460,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     return { ok: false, busy: true, status: getSleepCycleStatus(), error: 'A background cycle or LM request is already in flight.' };
   }
   sleepCycleRunner.inFlight = true;
+  const stepStartMs = Date.now();
   sleepCycleRunner.stats.lastCycleAt = new Date().toISOString();
   try {
     const world = state.engine.store.getWorld('default');
@@ -4407,10 +4478,55 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     let dequeuedWhisper = null;
     let whisperQueueAdvanced = false;
 
-    // Stage A0: Epistemic System Boundary Hygiene Sweep (auto-dismiss obsolete/protected/reserved whispers)
+    // Stage A0: Epistemic System Boundary Hygiene Sweep (auto-dismiss obsolete/protected/reserved whispers & repair CONCEPT:* template/BPE glitches)
     const lexicon = getDefaultYggdrasilLexicon();
     const isStubSyn = (s) => Boolean(s && (s.id.endsWith('.part') || s.tags?.includes('auto-hypernym') || s.status === 'tbd'));
     let hygieneDismissed = 0;
+    let hygieneCardsRepaired = 0;
+    let hygieneLexiconRepaired = false;
+
+    for (const card of world.cards.values()) {
+      if (!card || card.deleted || !isLexicalConceptCard(card)) continue;
+      const needsTemplateFix = card.templateId !== 'yggdrasil-lexical-node';
+      const cleanedContent = stripBpeGlitchPrefixes(card.content ?? '');
+      const needsBpeFix = Boolean(cleanedContent && cleanedContent !== card.content);
+      if (needsTemplateFix || needsBpeFix) {
+        state.engine.commands.card.update({
+          actor: observer,
+          mode: 'discovery',
+          nuid: card.nuid,
+          patch: {
+            ...(needsTemplateFix ? { templateId: 'yggdrasil-lexical-node' } : {}),
+            ...(needsBpeFix ? { content: cleanedContent } : {}),
+          },
+          replaceFields: false,
+        });
+        hygieneCardsRepaired += 1;
+        if (needsBpeFix && card.fields?.cpt_synset_id) {
+          const syn = lexicon.getSynset(String(card.fields.cpt_synset_id));
+          if (syn) {
+            lexicon.commitLexicalProposal({
+              targetSynsetId: syn.id,
+              lemma: syn.lemma,
+              pos: syn.pos,
+              gloss: cleanedContent,
+              sig: syn.sig,
+              hypernymId: syn.hypernymId,
+              meronymParts: (syn.meronymPartIds ?? []).map((pid) => lexicon.getSynset(pid)?.lemma ?? pid.split('.')[0]),
+              synonyms: syn.synonyms,
+              tags: syn.tags,
+              contextCueTags: syn.contextCueTags,
+              materializeMeronymStubs: false,
+              overwrite: true,
+              actor: observer,
+              rationale: 'Sanitized leading BPE diacritic prefix artifact',
+            });
+            hygieneLexiconRepaired = true;
+          }
+        }
+      }
+    }
+
     for (const pw of getActiveParsedWhispers()) {
       const targetCard = pw.targetNuid ? world.cards.get(pw.targetNuid) : null;
       const isProtectedTarget = isSystemProtectedCard(targetCard);
@@ -4420,19 +4536,23 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         pw.kind === 'lexical_gap' &&
         Boolean(pw.term) &&
         lexicon.lookupSynsetsForWord(pw.term.trim().toLowerCase()).some((s) => !isStubSyn(s));
+      const isAbstractMeronymWhisper =
+        pw.kind === 'synset_enrichment' &&
+        pw.field === 'meronym_parts' &&
+        Boolean(pw.synsetId && ['LAN', 'CPT'].includes(lexicon.getSynset(pw.synsetId)?.sig ?? ''));
       const isReservedUnlinked =
         pw.kind === 'unlinked_mention' && Boolean(pw.targetRef) && isReservedSigOrSystemRef(pw.targetRef, { strictUppercaseSig: true });
-      if (isProtectedTarget || isConceptTemplateLeak || isReservedLex || isAlreadyKnownLex || isReservedUnlinked) {
+      if (isProtectedTarget || isConceptTemplateLeak || isReservedLex || isAlreadyKnownLex || isAbstractMeronymWhisper || isReservedUnlinked) {
         state.stagedWhisperProposals.delete(pw.id);
         state.whisperQueueAttempted.delete(pw.id);
         state.engine.commands.whisper.dismiss({ actor: observer, whisperId: pw.id });
         hygieneDismissed += 1;
       }
     }
-    if (hygieneDismissed > 0) {
+    if (hygieneDismissed > 0 || hygieneCardsRepaired > 0) {
       sleepCycleRunner.stats.whispersDismissedStale += hygieneDismissed;
-      cycleActions += hygieneDismissed;
-      syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+      cycleActions += hygieneDismissed + hygieneCardsRepaired;
+      syncWorldAndPersist({ reindex: hygieneCardsRepaired > 0, saveVault: true, saveLexicon: hygieneLexiconRepaired });
     }
 
     const isCleanStagedForAutoPromote = (wid) => {
@@ -4697,14 +4817,37 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     const finalScanOut = runCanonReconciliationScan(observer, role);
     const postWhispers = getActiveParsedWhispers();
     const postStatus = getSleepCycleStatus(postWhispers);
+    const stepDurationMs = Date.now() - stepStartMs;
+    const stepAction = cycleActions > 0 || newlyDiscovered > 0 || whisperQueueAdvanced ? 'progressed' : 'idle';
     pushSleepLog({
       cycle: cycleNum,
-      action: cycleActions > 0 || newlyDiscovered > 0 || whisperQueueAdvanced ? 'progressed' : 'idle',
-      detail: `actions=${cycleActions}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postStatus.whisperQueue.queuedCount}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''}`,
+      action: stepAction,
+      detail: `actions=${cycleActions}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postStatus.whisperQueue.queuedCount}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''} (${stepDurationMs}ms)`,
+    });
+    appendSleepTelemetryEvent({
+      eventType: 'sleep_cycle_step',
+      cycle: cycleNum,
+      action: stepAction,
+      durationMs: stepDurationMs,
+      heapUsedMb: postStatus.dbUsage.heapUsedMb,
+      cycleActions,
+      hygieneDismissed,
+      hygieneCardsRepaired,
+      dequeuedWhisper,
+      promotedWhisper,
+      newlyDiscovered,
+      newlyContradicted,
+      queueSnapshot: {
+        queuedCount: postStatus.whisperQueue.queuedCount,
+        stagedCount: postStatus.whisperQueue.stagedCount,
+        deferredCount: postStatus.whisperQueue.deferredCount,
+      },
+      dbUsage: postStatus.dbUsage,
     });
     return {
       ok: true,
       cycle: cycleNum,
+      durationMs: stepDurationMs,
       cycleActions,
       newlyDiscovered,
       newlyContradicted,
@@ -4716,6 +4859,243 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
   } finally {
     sleepCycleRunner.inFlight = false;
   }
+}
+
+function classifyFailureBucket(rawReason) {
+  const r = String(rawReason ?? '').toLowerCase();
+  if (!r) return 'unspecified';
+  if (r.includes('context bleed')) return 'context_bleed';
+  if (r.includes('corrupted') || r.includes('non-english') || r.includes('foreign')) return 'corrupted_script';
+  if (r.includes('meta-placeholder')) return 'meta_placeholder';
+  if (r.includes('circular') || r.includes('substantive definition')) return 'circular_or_low_info';
+  if (r.includes('no valid distinct meronym')) return 'no_distinct_meronyms';
+  if (r.includes('bad whisper hypernym') || r.includes('repair bad whisper hypernym')) return 'bad_hypernym';
+  if (r.includes('contradiction') || r.includes('opposing tokens')) return 'antonym_contradiction';
+  if (r.includes('non-json')) return 'non_json_output';
+  if (r.includes('spin-loop')) return 'spin_guard_deferred';
+  if (r.includes('econnrefused') || r.includes('timeout') || r.includes('fetch failed') || r.includes('http 5')) return 'transport_error';
+  return 'other_verifier_rejection';
+}
+
+function buildSleepTelemetryAnalysisReport() {
+  const world = state.engine.store.getWorld('default');
+  const lexicon = getDefaultYggdrasilLexicon();
+  const rawWhispers = getActiveParsedWhispers();
+  const qInfo = buildGroupedWhisperQueue(rawWhispers);
+  const sleepStatus = getSleepCycleStatus(rawWhispers);
+
+  // 1. Transducer Event Aggregation (persisted + in-memory)
+  const transducerEvents = sleepTelemetryEvents.filter((e) => e.eventType === 'lm_transducer');
+  const cycleEvents = sleepTelemetryEvents.filter((e) => e.eventType === 'sleep_cycle_step');
+
+  const latencies = transducerEvents
+    .map((e) => Number(e.latencyMs))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  const avgLatencyMs =
+    latencies.length > 0 ? Math.round(latencies.reduce((acc, v) => acc + v, 0) / latencies.length) : 0;
+  const p95LatencyMs =
+    latencies.length > 0 ? latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] : 0;
+
+  const outcomeCounts = {
+    accepted: 0,
+    staged: 0,
+    rejected_by_verifier: 0,
+    unresolved: 0,
+    transport_error: 0,
+  };
+  const rejectionPareto = {};
+  const rejectionSamples = [];
+
+  for (const ev of transducerEvents) {
+    const out = ev.outcome || 'unresolved';
+    outcomeCounts[out] = (outcomeCounts[out] ?? 0) + 1;
+    if (out === 'rejected_by_verifier' || out === 'unresolved' || out === 'transport_error') {
+      const bucket = ev.rejectionCategory || classifyFailureBucket(ev.errorReason || (ev.violations ?? []).join('; '));
+      rejectionPareto[bucket] = (rejectionPareto[bucket] ?? 0) + 1;
+      if (rejectionSamples.length < 25) {
+        rejectionSamples.push({
+          id: ev.id,
+          at: ev.timestamp,
+          source: ev.source,
+          target: ev.target,
+          bucket,
+          latencyMs: ev.latencyMs ?? 0,
+          reason: ev.errorReason || (ev.violations ?? []).join('; '),
+          rawResponse: String(ev.rawResponse ?? '').slice(0, 260),
+          promptPreview: String(ev.prompt ?? '').slice(0, 220),
+          parsedCandidate: ev.parsedCandidate ?? null,
+        });
+      }
+    }
+  }
+
+  // 2. Also fold in currently active deferred & fact-check-flagged whispers (captures retrospective runs)
+  const liveDeferredBreakdown = {};
+  const liveDeferredItems = [];
+  for (const w of rawWhispers) {
+    if (w.attemptInfo) {
+      const bucket = classifyFailureBucket(w.attemptInfo.error || w.attemptInfo.status);
+      liveDeferredBreakdown[bucket] = (liveDeferredBreakdown[bucket] ?? 0) + 1;
+      liveDeferredItems.push({
+        whisperId: w.id,
+        kind: w.kind,
+        term: w.term || w.targetTitle || w.field || w.id,
+        status: w.attemptInfo.status,
+        bucket,
+        error: w.attemptInfo.error,
+        attempts: w.attemptInfo.attempts ?? 1,
+        at: w.attemptInfo.at,
+      });
+    }
+    if (w.stagedProposal?.factCheckStatus) {
+      const bucket = classifyFailureBucket((w.stagedProposal.factCheckNotes ?? []).join('; ') || w.stagedProposal.factCheckStatus);
+      liveDeferredBreakdown[bucket] = (liveDeferredBreakdown[bucket] ?? 0) + 1;
+      liveDeferredItems.push({
+        whisperId: w.id,
+        kind: w.kind,
+        term: w.term || w.targetTitle || w.field || w.id,
+        status: `staged_${w.stagedProposal.factCheckStatus}`,
+        bucket,
+        error: (w.stagedProposal.factCheckNotes ?? []).join('; ') || w.stagedProposal.factCheckStatus,
+        attempts: 1,
+        at: w.stagedProposal.createdAt,
+      });
+    }
+  }
+
+  // 3. Vault, Lexicon & Link Quality Forensics
+  const cardSigDist = {};
+  const corruptedGlossCards = [];
+  const templateDriftConceptCards = [];
+  for (const c of world.cards.values()) {
+    if (!c || c.deleted) continue;
+    cardSigDist[c.sig || 'CPT'] = (cardSigDist[c.sig || 'CPT'] ?? 0) + 1;
+    if (hasCorruptedOrForeignScript(c.content ?? '')) {
+      corruptedGlossCards.push({ nuid: c.nuid, title: c.title, sig: c.sig, sample: String(c.content ?? '').slice(0, 120) });
+    }
+    if (isLexicalConceptCard(c) && c.templateId !== 'yggdrasil-lexical-node') {
+      templateDriftConceptCards.push({ nuid: c.nuid, title: c.title, sig: c.sig, templateId: c.templateId });
+    }
+  }
+
+  const allSynsets = lexicon.listSynsets();
+  const seedSynsetCount = allSynsets.filter((s) => s.status === 'seed' || s.provenance === 'yggdrasil-seed').length;
+  const autoHypernymStubs = allSynsets
+    .filter((s) => s.tags?.includes('auto-hypernym') || s.id.endsWith('.part'))
+    .map((s) => ({ id: s.id, lemma: s.lemma, pos: s.pos, hyponymCount: (s.hyponymIds ?? []).length, gloss: s.gloss }));
+  const verifiedLearnedCount = allSynsets.length - seedSynsetCount - autoHypernymStubs.length;
+
+  const linkVerbDist = {};
+  for (const l of world.links) {
+    if (!l) continue;
+    const key = `${l.axis || 'associative'}:${l.relationshipType || 'relates_to'}`;
+    linkVerbDist[key] = (linkVerbDist[key] ?? 0) + 1;
+  }
+
+  // 4. Training Refinery Summary
+  let refineryTotal = 0;
+  const refineryBySource = {};
+  try {
+    const refPath = path.resolve(DATA_ROOT_DIR, 'odin-training-refinery.jsonl');
+    if (fs.existsSync(refPath)) {
+      const lines = fs.readFileSync(refPath, 'utf8').trim().split('\n').filter(Boolean);
+      refineryTotal = lines.length;
+      for (const line of lines) {
+        try {
+          const row = JSON.parse(line);
+          const src = row.source || row.format || 'unknown';
+          refineryBySource[src] = (refineryBySource[src] ?? 0) + 1;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const totalTransducerCalls = transducerEvents.length;
+  const passCount = outcomeCounts.accepted + outcomeCounts.staged;
+  const acceptanceRatePct =
+    totalTransducerCalls > 0 ? Math.round((passCount / totalTransducerCalls) * 1000) / 10 : null;
+
+  const combinedPareto = { ...liveDeferredBreakdown };
+  for (const [k, v] of Object.entries(rejectionPareto)) {
+    combinedPareto[k] = Math.max(combinedPareto[k] ?? 0, v);
+  }
+  const sortedPareto = Object.entries(combinedPareto)
+    .sort((a, b) => b[1] - a[1])
+    .map(([category, count]) => ({ category, count }));
+
+  const mdLines = [
+    '# Odin Sleep Cycle & 0.5B Transducer Telemetry Report',
+    `Generated: ${new Date().toISOString()}`,
+    '',
+    '## 1. Sleep Runner & LM Throughput',
+    `- Cycles Run (last session): ${sleepStatus.stats.cyclesRun} (stopReason: "${sleepStatus.stats.stopReason || (sleepStatus.running ? 'running' : 'idle')}")`,
+    `- Whispers Resolved / Promoted / Deferred: ${sleepStatus.stats.whispersResolved} resolved, ${sleepStatus.stats.whispersPromoted ?? 0} promoted, ${sleepStatus.stats.whispersDeferred ?? 0} deferred`,
+    `- Reconciliations Applied: ${sleepStatus.stats.reconciliationsApplied} (links: +${sleepStatus.stats.linksAdded}, reparents: ${sleepStatus.stats.reparentsApplied}, re-SIG: ${sleepStatus.stats.sigsUpdated})`,
+    `- LM Single-Flight Mutex: ${sleepStatus.lmMutex.totalCompleted} total completed, maxConcurrent=${sleepStatus.lmMutex.maxConcurrentObserved}`,
+    `- Transducer Telemetry Calls Logged: ${totalTransducerCalls} (avg=${avgLatencyMs}ms, p95=${p95LatencyMs}ms${acceptanceRatePct !== null ? `, passRate=${acceptanceRatePct}%` : ''})`,
+    `- Memory Footprint: ${sleepStatus.dbUsage.heapUsedMb} MB / ${sleepStatus.caps.heapGuardMb} MB guard`,
+    '',
+    '## 2. Canon & Yggdrasil Quality Metrics',
+    `- Vault Cards: ${sleepStatus.dbUsage.cards} (${Object.entries(cardSigDist).map(([k, v]) => `${k}:${v}`).join(', ')})`,
+    `- Yggdrasil Synsets: ${allSynsets.length} (${seedSynsetCount} seed, ${verifiedLearnedCount} verified learned, ${autoHypernymStubs.length} auto-hypernym/part stubs)`,
+    `- Semantic Links: ${sleepStatus.dbUsage.links} (${Object.entries(linkVerbDist).map(([k, v]) => `${k}=${v}`).join(', ')})`,
+    `- Training Refinery SFT Rows: ${refineryTotal} (${Object.entries(refineryBySource).map(([k, v]) => `${k}:${v}`).join(', ')})`,
+    `- Corrupted Gloss Cards Detected: ${corruptedGlossCards.length}`,
+    `- Concept Card Template Drift Detected: ${templateDriftConceptCards.length}`,
+    '',
+    '## 3. Verifier Rejection & Quarantine Pareto Breakdown',
+    ...(sortedPareto.length > 0
+      ? sortedPareto.map((p) => `- **${p.category}**: ${p.count}`)
+      : ['- No rejections or quarantined whispers active.']),
+    '',
+    '## 4. Sample Quarantined / Deferred Whispers',
+    ...(liveDeferredItems.slice(0, 12).map((item) => `- \`${item.whisperId}\` (${item.term}) -> [${item.bucket}] ${item.error}`)),
+  ];
+
+  return {
+    generatedAt: new Date().toISOString(),
+    logFilePath: 'data/odin-sleep-telemetry.jsonl',
+    totalEventsLogged: sleepTelemetryEvents.length,
+    runnerStats: sleepStatus.stats,
+    lmMutex: sleepStatus.lmMutex,
+    queueCounts: {
+      queuedCount: qInfo.queuedCount,
+      stagedCount: qInfo.stagedCount,
+      deferredCount: qInfo.deferredCount,
+    },
+    transducerMetrics: {
+      totalCalls: totalTransducerCalls,
+      avgLatencyMs,
+      p95LatencyMs,
+      acceptanceRatePct,
+      outcomeCounts,
+    },
+    canonQuality: {
+      cards: sleepStatus.dbUsage.cards,
+      cardSigDistribution: cardSigDist,
+      totalSynsets: allSynsets.length,
+      seedSynsetCount,
+      verifiedLearnedCount,
+      autoHypernymStubCount: autoHypernymStubs.length,
+      autoHypernymStubs: autoHypernymStubs.slice(0, 15),
+      links: sleepStatus.dbUsage.links,
+      linkVerbDistribution: linkVerbDist,
+      refineryTotal,
+      refineryBySource,
+      corruptedGlossCards,
+      templateDriftConceptCards,
+    },
+    rejectionPareto: sortedPareto,
+    liveDeferredItems: liveDeferredItems.slice(0, 30),
+    recentTransducerEvents: transducerEvents.slice(0, 25),
+    recentCycleEvents: cycleEvents.slice(0, 25),
+    markdownReport: mdLines.join('\n'),
+  };
 }
 
 function scheduleNextSleepCycle(delayMs) {
@@ -9287,6 +9667,24 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         ...scan,
         state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/telemetry') {
+      sendJson(res, 200, {
+        ok: true,
+        telemetry: buildSleepTelemetryAnalysisReport(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/telemetry/clear') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      clearSleepTelemetry({ clearDisk: body.clearDisk !== false });
+      sendJson(res, 200, {
+        ok: true,
+        telemetry: buildSleepTelemetryAnalysisReport(),
       });
       return;
     }

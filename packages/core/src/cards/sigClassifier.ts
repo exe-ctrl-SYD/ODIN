@@ -1077,17 +1077,22 @@ export function inferSemanticRelationVerb(
   const isLocCat = (c?: string): boolean => c === 'Locations' || c === 'Cosmic Bodies';
   const isNarCat = (c?: string): boolean => c === 'Narrative' || c === 'Narrative & Writing';
 
+  const isFactionSig = (sig: string): boolean => ['FAC', 'GLD', 'CRM', 'GOV', 'REL', 'ORG'].includes(sig);
+  const isActorSource = isCharCat(sCat) || ['CHA', 'PER', 'FOE', 'BEI', 'NPC', 'FAC', 'GLD', 'ORG', 'GOV'].includes(s);
+  const isFactionTarget = isFactionSig(t);
+  const isConceptualPair = s === 'CPT' || t === 'CPT' || s === 'LAN' || t === 'LAN';
+
   // Target-aware contextual matching
-  if (isItemCat(tCat) || ['ITM', 'ARF', 'IMA'].includes(t)) {
+  if (!isConceptualPair && (isItemCat(tCat) || ['ITM', 'ARF', 'IMA'].includes(t))) {
     if (ctx.includes('wield') || ctx.includes('bears') || ctx.includes('carries')) return 'wields';
-    return 'possesses';
+    if (isActorSource || isLocCat(sCat) || ['INT', 'ITM', 'VEH'].includes(s)) return 'possesses';
   }
 
-  if (isSocCat(tCat) || ['FAC', 'GLD', 'CRM', 'GOV', 'REL', 'ORG'].includes(t)) {
+  if (!isConceptualPair && isFactionTarget) {
     if (ctx.includes('serves') || ctx.includes('pledged') || ctx.includes('member') || ctx.includes('loyal')) return 'pledged_to';
     if (ctx.includes('rules') || ctx.includes('leads') || ctx.includes('governs')) return 'leads';
     if (ctx.includes('opposes') || ctx.includes('rebels') || ctx.includes('enemy')) return 'rival_of';
-    return isCharCat(sCat) ? 'member_of' : 'pledged_to';
+    if (isActorSource) return isCharCat(sCat) ? 'member_of' : 'pledged_to';
   }
 
   // General explicit text context overrides
@@ -1105,8 +1110,8 @@ export function inferSemanticRelationVerb(
   if (ctx.includes('born') || ctx.includes('native')) return 'native_of';
 
   // Domain Category Interactions (supports both legacy & canonical 101-SIG categories)
-  if (sCat && isCharCat(sCat) && isSocCat(tCat)) return 'pledged_to';
-  if (isSocCat(sCat) && isCharCat(tCat)) return 'patron_of';
+  if (sCat && isCharCat(sCat) && isFactionTarget) return 'pledged_to';
+  if (isFactionSig(s) && isCharCat(tCat)) return 'patron_of';
 
   if (isCharCat(sCat) && isLocCat(tCat)) return 'resides_in';
   if (isLocCat(sCat) && isCharCat(tCat)) return 'harbors';
@@ -1123,8 +1128,8 @@ export function inferSemanticRelationVerb(
     return 'chronicles';
   }
 
-  if (isSocCat(sCat) && isSocCat(tCat)) return 'treaty_with';
-  if (isSocCat(sCat) && tCat === 'Locations') return 'controls';
+  if (isFactionSig(s) && isFactionTarget) return 'treaty_with';
+  if (isFactionSig(s) && tCat === 'Locations') return 'controls';
 
   if (s === 'QST' || s === 'ENC') {
     if (t === 'FOE' || isCharCat(tCat)) return 'targets';

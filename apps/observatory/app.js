@@ -5249,6 +5249,139 @@ document.getElementById('sleep-btn-stop')?.addEventListener('click', async () =>
   showToast('Sleep Cycle Stopped', 'info');
 });
 
+let lastSleepTelemetry = null;
+
+function renderSleepTelemetryPanel(tel) {
+  if (!tel) return;
+  lastSleepTelemetry = tel;
+  const panel = document.getElementById('sleep-telemetry-panel');
+  const body = document.getElementById('sleep-telemetry-body');
+  const pill = document.getElementById('sleep-tel-summary-pill');
+  if (!panel || !body) return;
+
+  const tm = tel.transducerMetrics ?? {};
+  const cq = tel.canonQuality ?? {};
+  if (pill) {
+    const passStr = tm.acceptanceRatePct !== null && tm.acceptanceRatePct !== undefined ? ` • Pass ${tm.acceptanceRatePct}%` : '';
+    pill.textContent = `${tel.totalEventsLogged ?? 0} logged events • Avg ${tm.avgLatencyMs ?? 0}ms (P95 ${tm.p95LatencyMs ?? 0}ms)${passStr}`;
+  }
+
+  const paretoPills = (tel.rejectionPareto ?? [])
+    .map((p) => `<span class="pill crimson" style="font-size:10px;">${escapeHtml(p.category)}: ${p.count}</span>`)
+    .join(' ');
+  const sigPills = Object.entries(cq.cardSigDistribution ?? {})
+    .map(([k, v]) => `<span class="pill cyan" style="font-size:10px;">${escapeHtml(k)}: ${v}</span>`)
+    .join(' ');
+  const verbPills = Object.entries(cq.linkVerbDistribution ?? {})
+    .map(([k, v]) => `<span class="pill teal" style="font-size:10px;">${escapeHtml(k)}: ${v}</span>`)
+    .join(' ');
+
+  const recentCalls = (tel.recentTransducerEvents ?? []).slice(0, 10);
+  const deferredRows = (tel.liveDeferredItems ?? []).slice(0, 10);
+
+  body.innerHTML = `
+    <div class="row" style="gap:6px; flex-wrap:wrap;">
+      <span class="pill safe">Cards: ${cq.cards ?? 0}</span>
+      <span class="pill teal">Synsets: ${cq.totalSynsets ?? 0} (${cq.verifiedLearnedCount ?? 0} learned · ${cq.autoHypernymStubCount ?? 0} stubs)</span>
+      <span class="pill gold">Refinery SFT: ${cq.refineryTotal ?? 0}</span>
+      <span class="pill ${cq.corruptedGlossCards?.length ? 'crimson' : 'safe'}">Corrupted Glosses: ${cq.corruptedGlossCards?.length ?? 0}</span>
+      <span class="pill ${cq.templateDriftConceptCards?.length ? 'warn' : 'safe'}">Template Drift: ${cq.templateDriftConceptCards?.length ?? 0}</span>
+    </div>
+    <div>
+      <div class="field-label">Card SIG Distribution</div>
+      <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${sigPills || '<span class="muted">None</span>'}</div>
+    </div>
+    <div>
+      <div class="field-label">Semantic Link Axis &amp; Verb Distribution</div>
+      <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${verbPills || '<span class="muted">No links yet</span>'}</div>
+    </div>
+    <div>
+      <div class="field-label">Verifier Rejection &amp; Quarantine Pareto Breakdown</div>
+      <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${paretoPills || '<span class="pill safe" style="font-size:10px;">0 active rejections</span>'}</div>
+    </div>
+    ${
+      deferredRows.length > 0
+        ? `<details open>
+            <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">Quarantined / Flagged Whispers (${deferredRows.length})</summary>
+            <div style="display:flex; flex-direction:column; gap:4px; margin-top:6px;">
+              ${deferredRows
+                .map(
+                  (d) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
+                    <strong>${escapeHtml(d.term)}</strong> <span class="pill crimson" style="font-size:9.5px;">${escapeHtml(d.bucket)}</span>
+                    <span class="muted">(${escapeHtml(d.whisperId)})</span>
+                    <div class="muted" style="margin-top:2px;">${escapeHtml(d.error)}</div>
+                  </div>`,
+                )
+                .join('')}
+            </div>
+          </details>`
+        : ''
+    }
+    ${
+      recentCalls.length > 0
+        ? `<details>
+            <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">Recent 0.5B Transducer Prompt &amp; Raw Output Traces (${recentCalls.length})</summary>
+            <div style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
+              ${recentCalls
+                .map(
+                  (ev) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
+                    <div class="row" style="justify-content:space-between;">
+                      <span><strong>${escapeHtml(ev.target)}</strong> <span class="pill ${ev.outcome === 'accepted' || ev.outcome === 'staged' ? 'safe' : 'crimson'}" style="font-size:9.5px;">${escapeHtml(ev.outcome)}${ev.rejectionCategory ? ` · ${escapeHtml(ev.rejectionCategory)}` : ''}</span></span>
+                      <span class="muted">${ev.latencyMs ?? 0} ms • ${escapeHtml((ev.timestamp || '').slice(11, 19))}</span>
+                    </div>
+                    ${ev.errorReason ? `<div style="color:#fca5a5; margin-top:2px;">${escapeHtml(ev.errorReason)}</div>` : ''}
+                    <div class="muted" style="margin-top:3px; font-family:var(--mono); font-size:10px;">Raw LM: ${escapeHtml(String(ev.rawResponse || '').slice(0, 220))}</div>
+                  </div>`,
+                )
+                .join('')}
+            </div>
+          </details>`
+        : ''
+    }
+  `;
+}
+
+async function loadSleepTelemetry({ showPanel = true } = {}) {
+  const res = await api('/api/sleep-cycle/telemetry', 'GET');
+  const panel = document.getElementById('sleep-telemetry-panel');
+  if (showPanel && panel) panel.style.display = 'block';
+  if (res.telemetry) renderSleepTelemetryPanel(res.telemetry);
+  return res.telemetry;
+}
+
+document.getElementById('sleep-btn-telemetry')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Analyzing...', async () => {
+    await loadSleepTelemetry({ showPanel: true });
+  }),
+);
+
+document.getElementById('sleep-tel-refresh')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Refreshing...', async () => {
+    await loadSleepTelemetry({ showPanel: true });
+  }),
+);
+
+async function copySleepTelemetryMarkdown() {
+  const tel = lastSleepTelemetry || (await loadSleepTelemetry({ showPanel: true }));
+  if (!tel?.markdownReport) return;
+  const ok = await copyToClipboard(tel.markdownReport);
+  showToast(ok ? 'Copied Sleep Tuning Report' : 'Copy Failed', ok ? 'ok' : 'error', 'Ready to paste for analysis.');
+}
+
+document.getElementById('sleep-btn-copy-telemetry')?.addEventListener('click', copySleepTelemetryMarkdown);
+document.getElementById('sleep-tel-copy')?.addEventListener('click', copySleepTelemetryMarkdown);
+
+document.getElementById('sleep-tel-clear')?.addEventListener('click', async () => {
+  const res = await api('/api/sleep-cycle/telemetry/clear', 'POST', { clearDisk: true });
+  if (res.telemetry) renderSleepTelemetryPanel(res.telemetry);
+  showToast('Sleep Telemetry Cleared', 'info');
+});
+
+document.getElementById('sleep-tel-close')?.addEventListener('click', () => {
+  const panel = document.getElementById('sleep-telemetry-panel');
+  if (panel) panel.style.display = 'none';
+});
+
 // Boot
 window.OdinObservatory = {
   getObserverParams,

@@ -504,7 +504,8 @@ export function scanLexicalSeedAndGlossGaps(
 
       if (includeIncompleteMeronyms) {
         const isRoot = syn.hypernymId === null || syn.tags.includes('root');
-        if (!isRoot && syn.pos === 'NOUN' && syn.meronymPartIds.length === 0) {
+        const isAbstractGrammarOrConcept = syn.sig === 'LAN' || syn.sig === 'CPT';
+        if (!isRoot && !isAbstractGrammarOrConcept && syn.pos === 'NOUN' && syn.meronymPartIds.length === 0) {
           synsetGaps.push({
             synsetId: syn.id,
             lemma: syn.lemma,
@@ -645,6 +646,31 @@ export function scanLexicalSeedAndGlossGaps(
       const snippet = `Card "${card.title}" (${card.sig}): ${(bodySlice || titleSlice).replace(/\s+/g, ' ').slice(0, 160)}`;
       if (titleSlice) scanAlphaWords(titleSlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
       if (bodySlice) scanAlphaWords(bodySlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
+    }
+  }
+
+  // Fold regular plural/inflected tokens into their singular/base lemma when the base also appears in accMap
+  for (let i = allTerms.length - 1; i >= 0; i -= 1) {
+    const t = allTerms[i];
+    if (t.length < 4) continue;
+    const baseCandidates: string[] = [];
+    if (t.endsWith('ies') && t.length > 4) baseCandidates.push(`${t.slice(0, -3)}y`);
+    if (t.endsWith('es') && t.length > 4) {
+      baseCandidates.push(t.slice(0, -2));
+      baseCandidates.push(t.slice(0, -1));
+    }
+    if (t.endsWith('s') && !t.endsWith('ss')) baseCandidates.push(t.slice(0, -1));
+    const matchedBase = baseCandidates.find((b) => b.length >= 3 && Object.prototype.hasOwnProperty.call(accMap, b));
+    if (matchedBase) {
+      const srcAcc = accMap[t];
+      const dstAcc = accMap[matchedBase];
+      dstAcc.count += srcAcc.count;
+      for (const s of srcAcc.sources) dstAcc.sources.add(s);
+      for (const sid of srcAcc.sourceIds) {
+        if (dstAcc.sourceIds.length < 5 && !dstAcc.sourceIds.includes(sid)) dstAcc.sourceIds.push(sid);
+      }
+      delete accMap[t];
+      allTerms.splice(i, 1);
     }
   }
 

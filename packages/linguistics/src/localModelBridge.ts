@@ -1541,6 +1541,12 @@ export interface LearnedConceptResult {
   contextCueTags?: string[];
   violations?: string[];
   errorReason?: string;
+  telemetry?: {
+    latencyMs: number;
+    prompt: string;
+    rawResponse: string;
+    rejectionCategory?: LoopbackRejectionCategory;
+  };
   sftRecord?: {
     id: string;
     format: 'sft';
@@ -1552,6 +1558,73 @@ export interface LearnedConceptResult {
   };
 }
 
+export type LoopbackRejectionCategory =
+  | 'context_bleed'
+  | 'corrupted_script'
+  | 'circular_or_low_info'
+  | 'meta_placeholder'
+  | 'echo_definition'
+  | 'non_json'
+  | 'no_distinct_meronyms'
+  | 'reserved_term'
+  | 'structural_evaluation'
+  | 'transport_error'
+  | 'unknown_or_blank';
+
+export interface LoopbackTransducerTelemetryEvent {
+  id: string;
+  timestamp: string;
+  source: 'learn_concept' | 'synset_enrichment' | 'sig_template_field' | 'tracery_synthesis';
+  target: string;
+  model: string;
+  mode: string;
+  latencyMs: number;
+  prompt: string;
+  rawResponse: string;
+  parsedCandidate?: Record<string, unknown> | null;
+  outcome: 'accepted' | 'staged' | 'rejected_by_verifier' | 'unresolved' | 'transport_error';
+  rejectionCategory?: LoopbackRejectionCategory;
+  violations?: string[];
+  errorReason?: string;
+  metadata?: Record<string, unknown>;
+}
+
+const transducerTelemetryBuffer: LoopbackTransducerTelemetryEvent[] = [];
+let transducerTelemetrySeq = 0;
+let transducerTelemetryListener: ((event: LoopbackTransducerTelemetryEvent) => void) | null = null;
+
+export function setLoopbackTransducerTelemetryListener(
+  listener: ((event: LoopbackTransducerTelemetryEvent) => void) | null,
+): void {
+  transducerTelemetryListener = listener;
+}
+
+export function getRecentLoopbackTransducerTelemetry(): LoopbackTransducerTelemetryEvent[] {
+  return [...transducerTelemetryBuffer];
+}
+
+function emitLoopbackTransducerTelemetry(
+  event: Omit<LoopbackTransducerTelemetryEvent, 'id' | 'timestamp'>,
+): LoopbackTransducerTelemetryEvent {
+  const full: LoopbackTransducerTelemetryEvent = {
+    id: `lmt-${Date.now().toString(36)}-${(transducerTelemetrySeq += 1)}`,
+    timestamp: new Date().toISOString(),
+    ...event,
+  };
+  transducerTelemetryBuffer.unshift(full);
+  if (transducerTelemetryBuffer.length > 150) {
+    transducerTelemetryBuffer.length = 150;
+  }
+  if (transducerTelemetryListener) {
+    try {
+      transducerTelemetryListener(full);
+    } catch {
+      // Never let telemetry observer break LM execution
+    }
+  }
+  return full;
+}
+
 const HYPERNYM_STOPWORDS = new Set([
   'a', 'an', 'the', 'of', 'in', 'on', 'to', 'for', 'with', 'one',
   'and', 'or', 'but', 'nor', 'yet', 'so', 'by', 'at', 'from', 'as', 'into', 'onto',
@@ -1559,7 +1632,8 @@ const HYPERNYM_STOPWORDS = new Set([
   'that', 'this', 'these', 'those', 'it', 'its', 'they', 'them', 'their', 'we', 'he', 'she', 'who', 'which', 'what',
   'about', 'over', 'under', 'through', 'between', 'without', 'within', 'above', 'below', 'near',
   'each', 'every', 'some', 'any', 'both', 'few', 'many', 'more', 'most', 'very', 'also', 'just', 'then', 'than',
-  'type', 'kind', 'sort', 'form', 'item', 'thing', 'word', 'category', 'concept',
+  'type', 'types', 'kind', 'kinds', 'sort', 'sorts', 'form', 'forms',
+  'item', 'items', 'thing', 'things', 'word', 'words', 'category', 'categories', 'concept', 'concepts',
   'broad', 'single', 'parent', 'noun', 'verb', 'adj', 'adv', 'adp', 'prep', 'pron', 'conj', 'det', 'intj', 'english',
   'mexican', 'american', 'italian', 'traditional', 'popular', 'common',
   'small', 'large', 'short', 'long', 'simple', 'general', 'basic',
@@ -1571,19 +1645,31 @@ const CLOSED_CLASS_HYPERNYM_POS = new Set<LexicalPos>(['PRON', 'ADP', 'CONJ', 'D
 const META_NOISE_MERONYMS = new Set([
   'noun', 'verb', 'adjective', 'adverb', 'pronoun', 'preposition', 'conjunction', 'determiner', 'interjection',
   'word', 'words', 'type', 'kind', 'sort', 'form', 'phase', 'component', 'element', 'concept', 'category',
-  'object', 'thing', 'item', 'sense', 'term', 'entity',
-  'taxon', 'species', 'organism', 'classification', 'part', 'subpart', 'subcomponent',
+  'object', 'objects', 'thing', 'things', 'item', 'items', 'sense', 'term', 'entity', 'entities',
+  'taxon', 'species', 'organism', 'classification', 'part', 'parts', 'subpart', 'subcomponent',
 ]);
 
 /**
- * Detects CJK/Cyrillic/Arabic/Hangul leakage, replacement glyphs, control chars,
- * or stray non-ASCII leading diacritic corruption (e.g. `ļ Water...`) in English glosses.
+ * Strips stray 0.5B BPE token-boundary Latin-Extended prefix artifacts (e.g. `ļŗa contrast...` -> `a contrast...`)
+ * when they immediately precede a clean ASCII English word at a clause boundary.
+ */
+export function stripBpeGlitchPrefixes(text: string): string {
+  const s = String(text ?? '').trim();
+  if (!s) return '';
+  return s
+    .replace(/(^|[.!?]\s+)[\u0080-\u024F]{1,4}(?=[A-Za-z]{1,15}\b)/g, '$1')
+    .trim();
+}
+
+/**
+ * Detects CJK/Cyrillic/Arabic/Hangul/Latin-Extended BPE leakage, replacement glyphs, control chars,
+ * or stray non-ASCII leading diacritic corruption (e.g. `ļ Water...`, `ļŗa contrast`) in English glosses.
  */
 export function hasCorruptedOrForeignScript(text: string): boolean {
   const s = String(text ?? '').trim();
   if (!s) return false;
   if (/[\uFFFD\x00-\x08\x0B\x0C\x0E-\x1F]/.test(s)) return true;
-  if (/[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(s)) {
+  if (/[\u0100-\u024F\u0370-\u1FFF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(s)) {
     return true;
   }
   if (/^[^\x20-\x7E]\s*[A-Za-z]{2,}/.test(s)) return true;
@@ -1616,6 +1702,47 @@ export function sanitizeContextForPrompt(raw?: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   return text.slice(0, 240);
+}
+
+/**
+ * Extracts 2-5 non-copyable domain cue keywords (plus the usage headword if present)
+ * from raw context prose so 0.5B models receive sense disambiguation cues without
+ * copying the usage sentence verbatim as the target word's definition.
+ */
+export function extractContextDomainHints(term: string, rawContext?: string): string[] {
+  if (!rawContext) return [];
+  const cleanTerm = term.trim().toLowerCase();
+  const selfForms = new Set([
+    cleanTerm,
+    `${cleanTerm}s`,
+    `${cleanTerm}es`,
+    `${cleanTerm}ed`,
+    `${cleanTerm}ing`,
+    `${cleanTerm}ly`,
+  ]);
+  const hints: string[] = [];
+  const seen = new Set<string>();
+  const usageMatch = /\((?:usage|context)\s*:\s*([a-zA-Z0-9_-]+)\)/i.exec(rawContext);
+  if (usageMatch && usageMatch[1]) {
+    const u = usageMatch[1].trim().toLowerCase();
+    if (u.length >= 2 && !selfForms.has(u) && !GLOSS_FILLER_STOPWORDS.has(u)) {
+      seen.add(u);
+      hints.push(u);
+    }
+  }
+  const cleanSent = sanitizeContextForPrompt(rawContext);
+  const words = cleanSent
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .filter((w) => w.length >= 4 && !selfForms.has(w) && !GLOSS_FILLER_STOPWORDS.has(w) && !HYPERNYM_STOPWORDS.has(w));
+  for (const w of words) {
+    if (!seen.has(w)) {
+      seen.add(w);
+      hints.push(w);
+      if (hints.length >= 4) break;
+    }
+  }
+  return hints;
 }
 
 const GLOSS_FILLER_STOPWORDS = new Set([
@@ -1747,6 +1874,40 @@ function isEchoDefinition(defText: string): boolean {
   return false;
 }
 
+function singularizeHypernymNoun(
+  tok: string,
+  pos: LexicalPos,
+  lexicon: ReturnType<typeof getDefaultYggdrasilLexicon>,
+): string {
+  if (pos !== 'NOUN' || tok.length < 4) return tok;
+  if (lexicon.lookupSynsetsForWord(tok, 'NOUN').some((s) => s.lemma === tok)) {
+    return tok;
+  }
+  const candidates: string[] = [];
+  if (tok.endsWith('ies') && tok.length >= 5) {
+    candidates.push(`${tok.slice(0, -3)}y`);
+  }
+  if (tok.endsWith('es') && tok.length >= 5 && !tok.endsWith('sses')) {
+    candidates.push(tok.slice(0, -2));
+    candidates.push(tok.slice(0, -1));
+  }
+  if (tok.endsWith('s') && !tok.endsWith('ss') && !tok.endsWith('us') && !tok.endsWith('is') && !tok.endsWith('ics')) {
+    candidates.push(tok.slice(0, -1));
+  }
+  for (const cand of candidates) {
+    if (cand.length < 3 || HYPERNYM_STOPWORDS.has(cand)) continue;
+    if (lexicon.lookupSynsetsForWord(cand, 'NOUN').length > 0) {
+      return cand;
+    }
+  }
+  for (const cand of candidates) {
+    if (cand.length >= 4 && !HYPERNYM_STOPWORDS.has(cand)) {
+      return cand;
+    }
+  }
+  return tok;
+}
+
 function pickHeadNounFromPhrase(
   phrase: string,
   term: string,
@@ -1762,7 +1923,7 @@ function pickHeadNounFromPhrase(
   };
   const tokens = trimmedClause
     .split(/[^a-zA-Z_-]+/)
-    .map((t) => t.trim().toLowerCase())
+    .map((t) => singularizeHypernymNoun(t.trim().toLowerCase(), pos, lexicon))
     .filter(
       (t) =>
         t.length >= 2 &&
@@ -1916,18 +2077,23 @@ export async function learnUnknownConceptLoop(
   let candidate = options.manualCandidate ?? null;
   let mode: LearnedConceptResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
   let errorReason: string | undefined;
+  let telemPrompt = '';
+  let telemRawResponse = '';
+  let telemLatencyMs = 0;
+  const telemModel = options.modelName || 'qwen2.5:0.5b';
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
-    const cleanContext = sanitizeContextForPrompt(options.contextProse);
+    const domainHints = extractContextDomainHints(term, options.contextProse);
     const prompt = [
       `TARGET WORD TO DEFINE: "${term}"`,
-      cleanContext
-        ? `USAGE SENTENCE (context only — do NOT copy or define this sentence or other words in it): "${cleanContext}"`
+      domainHints.length > 0
+        ? `RELATED DOMAIN TAGS (optional sense disambiguation only — define ONLY "${term}", do NOT define these tags): ${domainHints.join(', ')}`
         : '',
-      `Return accurate English dictionary JSON for ONLY the word "${term}" (pos from noun/pron/verb/adj/adv/prep/conj/det/intj, single-word hypernym, factual definition sentence of "${term}", up to 4 real physical/structural meronyms or [], up to 2 synonyms or []).`,
+      `Return accurate English dictionary JSON for ONLY the word "${term}" (pos from noun/pron/verb/adj/adv/prep/conj/det/intj, single-word singular hypernym, factual definition sentence of "${term}", up to 4 real physical/structural meronyms or [], up to 2 synonyms or []).`,
     ]
       .filter(Boolean)
       .join('\n');
+    telemPrompt = prompt;
 
     const conceptSchema = {
       type: 'object',
@@ -1943,6 +2109,7 @@ export async function learnUnknownConceptLoop(
 
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
     const endpointUrl = options.endpointUrl;
+    const t0 = Date.now();
     try {
       const resp = await withLoopbackLmLock(
         { source: 'learn-concept', label: term, priority: 'normal' },
@@ -1956,13 +2123,13 @@ export async function learnUnknownConceptLoop(
               body: JSON.stringify(
                 isOpenAi
                   ? {
-                    model: options.modelName || 'qwen2.5:0.5b',
+                    model: telemModel,
                     messages: [{ role: 'user', content: prompt }],
                     temperature: 0.1,
                     max_tokens: 160,
                   }
                   : {
-                    model: options.modelName || 'qwen2.5:0.5b',
+                    model: telemModel,
                     prompt,
                     format: conceptSchema,
                     stream: false,
@@ -1976,12 +2143,14 @@ export async function learnUnknownConceptLoop(
           }
         },
       );
+      telemLatencyMs = Date.now() - t0;
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
         errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
       } else {
         const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
         const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '').trim();
+        telemRawResponse = raw;
         const parsed = parseConceptJsonOrSalvage(raw);
         if (!parsed) {
           errorReason = `LM returned non-JSON text: ${raw.slice(0, 120) || '(empty)'}`;
@@ -2009,6 +2178,7 @@ export async function learnUnknownConceptLoop(
         }
       }
     } catch (err) {
+      telemLatencyMs = Date.now() - t0;
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
     }
   } else if (!candidate) {
@@ -2018,30 +2188,72 @@ export async function learnUnknownConceptLoop(
   }
 
   if (!candidate) {
+    if (telemPrompt) {
+      const rejCat: LoopbackRejectionCategory =
+        errorReason && /non-JSON/i.test(errorReason)
+          ? 'non_json'
+          : errorReason && /empty or echoed/i.test(errorReason)
+            ? 'echo_definition'
+            : 'transport_error';
+      emitLoopbackTransducerTelemetry({
+        source: 'learn_concept',
+        target: term,
+        model: telemModel,
+        mode: 'offline-tbd',
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        outcome: rejCat === 'transport_error' ? 'transport_error' : 'unresolved',
+        rejectionCategory: rejCat,
+        ...(errorReason ? { errorReason } : {}),
+      });
+    }
     return {
       term,
       status: 'queued_tbd_offline',
       mode: 'offline-tbd',
       ...(errorReason ? { errorReason } : {}),
+      ...(telemPrompt ? { telemetry: { latencyMs: telemLatencyMs, prompt: telemPrompt, rawResponse: telemRawResponse } } : {}),
     };
   }
 
   const rawParsedPos: LexicalPos = normalizeLexicalPos(candidate.pos ?? 'noun') ?? 'NOUN';
   const pos: LexicalPos = inferPosFromGlossIfClashing(rawParsedPos, candidate.definition);
   const violations: string[] = [];
+  let primaryRejectionCat: LoopbackRejectionCategory | undefined;
   if (hasCorruptedOrForeignScript(candidate.definition)) {
     violations.push('Gloss contains corrupted leading characters or non-English script');
+    primaryRejectionCat = primaryRejectionCat ?? 'corrupted_script';
   }
   if (isCircularOrLowInfoGloss(term, candidate.definition)) {
     violations.push('Gloss is circular or lacks substantive definition beyond repeating the term');
+    primaryRejectionCat = primaryRejectionCat ?? 'circular_or_low_info';
   }
   if (isMetaPlaceholderGloss(candidate.definition)) {
     violations.push('Gloss uses a generic meta-placeholder template instead of a concrete definition');
+    primaryRejectionCat = primaryRejectionCat ?? 'meta_placeholder';
   }
   if (isContextBleedGloss(term, candidate.definition, options.contextProse)) {
     violations.push('Context bleed detected: candidate copied or echoed the surrounding usage context instead of defining the target word');
+    primaryRejectionCat = primaryRejectionCat ?? 'context_bleed';
   }
   if (violations.length > 0) {
+    if (mode === 'loopback-slm' || telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'learn_concept',
+        target: term,
+        model: telemModel,
+        mode,
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        parsedCandidate: { ...candidate, inferredPos: pos },
+        outcome: 'rejected_by_verifier',
+        ...(primaryRejectionCat ? { rejectionCategory: primaryRejectionCat } : {}),
+        violations,
+        errorReason: violations.join('; '),
+      });
+    }
     return {
       term,
       status: 'rejected_by_verifier',
@@ -2050,6 +2262,16 @@ export async function learnUnknownConceptLoop(
       hypernym: candidate.hypernym,
       definition: candidate.definition,
       violations,
+      ...(telemPrompt
+        ? {
+          telemetry: {
+            latencyMs: telemLatencyMs,
+            prompt: telemPrompt,
+            rawResponse: telemRawResponse,
+            ...(primaryRejectionCat ? { rejectionCategory: primaryRejectionCat } : {}),
+          },
+        }
+        : {}),
     };
   }
 
@@ -2108,6 +2330,22 @@ export async function learnUnknownConceptLoop(
     };
     const evaluation = lexicon.evaluateLexicalProposal(stagedProposal);
     if (!evaluation.ok || !evaluation.normalizedSynset) {
+      if (mode === 'loopback-slm' || telemPrompt) {
+        emitLoopbackTransducerTelemetry({
+          source: 'learn_concept',
+          target: term,
+          model: telemModel,
+          mode,
+          latencyMs: telemLatencyMs,
+          prompt: telemPrompt,
+          rawResponse: telemRawResponse,
+          parsedCandidate: { ...stagedProposal },
+          outcome: 'rejected_by_verifier',
+          rejectionCategory: 'structural_evaluation',
+          violations: evaluation.reasons,
+          errorReason: evaluation.reasons.join('; '),
+        });
+      }
       return {
         term,
         status: 'rejected_by_verifier',
@@ -2117,6 +2355,26 @@ export async function learnUnknownConceptLoop(
         definition: candidate.definition,
         violations: evaluation.reasons,
       };
+    }
+    if (mode === 'loopback-slm' || telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'learn_concept',
+        target: term,
+        model: telemModel,
+        mode,
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        parsedCandidate: {
+          pos,
+          sig: evaluation.normalizedSynset.sig,
+          hypernym: cleanHypernym,
+          definition: candidate.definition,
+          meronyms: cleanMeronyms,
+          synonyms: cleanSynonyms,
+        },
+        outcome: 'staged',
+      });
     }
     return {
       term,
@@ -2131,6 +2389,7 @@ export async function learnUnknownConceptLoop(
       synonyms: cleanSynonyms,
       tags: evaluation.normalizedSynset.tags,
       contextCueTags: evaluation.normalizedSynset.contextCueTags,
+      ...(telemPrompt ? { telemetry: { latencyMs: telemLatencyMs, prompt: telemPrompt, rawResponse: telemRawResponse } } : {}),
     };
   }
 
@@ -2200,6 +2459,22 @@ export async function learnUnknownConceptLoop(
 
   const commitRes = lexicon.commitLexicalProposal(proposal);
   if (!commitRes.evaluation.ok || !commitRes.committedSynset) {
+    if (mode === 'loopback-slm' || telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'learn_concept',
+        target: term,
+        model: telemModel,
+        mode,
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        parsedCandidate: { ...proposal },
+        outcome: 'rejected_by_verifier',
+        rejectionCategory: 'structural_evaluation',
+        violations: commitRes.evaluation.reasons,
+        errorReason: commitRes.evaluation.reasons.join('; '),
+      });
+    }
     return {
       term,
       status: 'rejected_by_verifier',
@@ -2213,6 +2488,27 @@ export async function learnUnknownConceptLoop(
 
   const synsetId = commitRes.committedSynset.id;
   const committedSig = commitRes.committedSynset.sig;
+  if (mode === 'loopback-slm' || telemPrompt) {
+    emitLoopbackTransducerTelemetry({
+      source: 'learn_concept',
+      target: term,
+      model: telemModel,
+      mode,
+      latencyMs: telemLatencyMs,
+      prompt: telemPrompt,
+      rawResponse: telemRawResponse,
+      parsedCandidate: {
+        synsetId,
+        pos,
+        sig: committedSig,
+        hypernym: cleanHypernym,
+        parentSynsetId,
+        definition: candidate.definition,
+        meronyms: cleanMeronyms,
+      },
+      outcome: 'accepted',
+    });
+  }
 
   const sftRecord = {
     id: `sft-lex-${term}`,
@@ -2682,6 +2978,10 @@ export async function enrichSynsetGapWithLoopback(
   let candidate = options.manualCandidate ?? null;
   let mode: SynsetEnrichmentResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
   let errorReason: string | undefined;
+  let telemPrompt = '';
+  let telemRawResponse = '';
+  let telemLatencyMs = 0;
+  const telemModel = options.modelName || 'qwen2.5:0.5b';
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
     const isPlaceholderStub =
@@ -2698,13 +2998,14 @@ export async function enrichSynsetGapWithLoopback(
         ? `Define the real-world English word "${synset.lemma}" (${synset.pos}) from scratch. Never write "taxonomic category" or "component or phase".`
         : `Yggdrasil Field Gap (${gap.fieldLabel}): ${gap.question}`,
       gap.field === 'definition'
-        ? 'Respond in JSON with factual dictionary definition, single-word hypernym, up to 4 single-word meronyms, and up to 2 synonyms.'
+        ? 'Respond in JSON with factual dictionary definition, single-word singular hypernym, up to 4 single-word meronyms, and up to 2 synonyms.'
         : gap.field === 'meronym_parts'
           ? `Respond in JSON with 2-5 distinct single-word physical parts or sub-components of "${synset.lemma}" in meronyms. Example: {"meronyms":["part_a","part_b","part_c"],"note":"physical parts"}.`
           : 'Respond in JSON with 1-4 concise snake_case preconditions and effects for this action verb.',
     ]
       .filter(Boolean)
       .join('\n');
+    telemPrompt = prompt;
 
     const schema =
       gap.field === 'meronym_parts'
@@ -2738,6 +3039,7 @@ export async function enrichSynsetGapWithLoopback(
 
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
     const endpointUrl = options.endpointUrl;
+    const t0 = Date.now();
     try {
       const resp = await withLoopbackLmLock(
         { source: 'synset-enrichment', label: `${synset.id}:${gap.field}`, priority: 'normal' },
@@ -2751,13 +3053,13 @@ export async function enrichSynsetGapWithLoopback(
               body: JSON.stringify(
                 isOpenAi
                   ? {
-                    model: options.modelName || 'qwen2.5:0.5b',
+                    model: telemModel,
                     messages: [{ role: 'user', content: prompt }],
                     temperature: 0.1,
                     max_tokens: 180,
                   }
                   : {
-                    model: options.modelName || 'qwen2.5:0.5b',
+                    model: telemModel,
                     prompt,
                     format: schema,
                     stream: false,
@@ -2771,6 +3073,7 @@ export async function enrichSynsetGapWithLoopback(
           }
         },
       );
+      telemLatencyMs = Date.now() - t0;
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
         errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
@@ -2780,6 +3083,7 @@ export async function enrichSynsetGapWithLoopback(
           choices?: Array<{ message?: { content?: string } }>;
         };
         const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '').trim();
+        telemRawResponse = raw;
         let parsed = parseConceptJsonOrSalvage(raw);
         if (!parsed && raw.includes('{')) {
           const salvagedMeronyms = extractJsonStringArrayField(raw, ['meronyms', 'parts', 'components']);
@@ -2811,6 +3115,7 @@ export async function enrichSynsetGapWithLoopback(
         }
       }
     } catch (err) {
+      telemLatencyMs = Date.now() - t0;
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
     }
   } else if (!candidate) {
@@ -2820,6 +3125,20 @@ export async function enrichSynsetGapWithLoopback(
   }
 
   if (!candidate) {
+    if (telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'synset_enrichment',
+        target: `${synset.id}:${gap.field}`,
+        model: telemModel,
+        mode: 'offline-tbd',
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        outcome: errorReason && /non-JSON/i.test(errorReason) ? 'unresolved' : 'transport_error',
+        rejectionCategory: errorReason && /non-JSON/i.test(errorReason) ? 'non_json' : 'transport_error',
+        ...(errorReason ? { errorReason } : {}),
+      });
+    }
     return {
       ok: false,
       status: 'unresolved',
@@ -2841,6 +3160,30 @@ export async function enrichSynsetGapWithLoopback(
       isCircularOrLowInfoGloss(synset.lemma, def) ||
       isMetaPlaceholderGloss(def)
     ) {
+      const rejCat: LoopbackRejectionCategory = !def
+        ? 'unknown_or_blank'
+        : hasCorruptedOrForeignScript(def)
+          ? 'corrupted_script'
+          : isMetaPlaceholderGloss(def)
+            ? 'meta_placeholder'
+            : isEchoDefinition(def)
+              ? 'echo_definition'
+              : 'circular_or_low_info';
+      if (mode === 'loopback-slm' || telemPrompt) {
+        emitLoopbackTransducerTelemetry({
+          source: 'synset_enrichment',
+          target: `${synset.id}:${gap.field}`,
+          model: telemModel,
+          mode,
+          latencyMs: telemLatencyMs,
+          prompt: telemPrompt,
+          rawResponse: telemRawResponse,
+          parsedCandidate: { ...candidate },
+          outcome: 'rejected_by_verifier',
+          rejectionCategory: rejCat,
+          errorReason: 'Synset definition is empty, circular, corrupted, or meta-placeholder.',
+        });
+      }
       return {
         ok: false,
         status: 'rejected',
@@ -2855,6 +3198,19 @@ export async function enrichSynsetGapWithLoopback(
     const cleanHyp = resolveCleanHypernym(candidate.hypernym ?? '', def, synset.lemma, synset.pos, lexicon);
     const cleanMeronyms = cleanConceptTermList(candidate.meronyms ?? [], 5, synset.lemma, cleanHyp);
     const cleanSynonyms = cleanConceptTermList(candidate.synonyms ?? [], 3, synset.lemma, cleanHyp);
+    if (mode === 'loopback-slm' || telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'synset_enrichment',
+        target: `${synset.id}:${gap.field}`,
+        model: telemModel,
+        mode,
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        parsedCandidate: { definition: def, hypernym: cleanHyp, meronyms: cleanMeronyms, synonyms: cleanSynonyms },
+        outcome: 'staged',
+      });
+    }
     return {
       ok: true,
       status: 'staged_for_review',
@@ -2873,6 +3229,21 @@ export async function enrichSynsetGapWithLoopback(
   if (gap.field === 'meronym_parts') {
     const cleanMeronyms = cleanConceptTermList(candidate.meronyms ?? [], 5, synset.lemma);
     if (cleanMeronyms.length === 0) {
+      if (mode === 'loopback-slm' || telemPrompt) {
+        emitLoopbackTransducerTelemetry({
+          source: 'synset_enrichment',
+          target: `${synset.id}:${gap.field}`,
+          model: telemModel,
+          mode,
+          latencyMs: telemLatencyMs,
+          prompt: telemPrompt,
+          rawResponse: telemRawResponse,
+          parsedCandidate: { ...candidate },
+          outcome: 'unresolved',
+          rejectionCategory: 'no_distinct_meronyms',
+          errorReason: 'No valid distinct meronym parts proposed.',
+        });
+      }
       return {
         ok: false,
         status: 'unresolved',
@@ -2883,6 +3254,19 @@ export async function enrichSynsetGapWithLoopback(
         question: gap.question,
         errorReason: 'No valid distinct meronym parts proposed.',
       };
+    }
+    if (mode === 'loopback-slm' || telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'synset_enrichment',
+        target: `${synset.id}:${gap.field}`,
+        model: telemModel,
+        mode,
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        parsedCandidate: { meronyms: cleanMeronyms },
+        outcome: 'staged',
+      });
     }
     return {
       ok: true,
