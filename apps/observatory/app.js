@@ -2129,7 +2129,7 @@ function renderWorkbenchEditor(st) {
       showToast('Card content is empty', 'info');
       return;
     }
-    const res = await api('/api/lorescript/run', 'POST', { source });
+    const res = await api('/api/lorescript/run', 'POST', { source, apply: true });
     if (res.state) applyState(res.state, true);
     const out = document.getElementById('wb-lore-check-output');
     if (out) {
@@ -4286,7 +4286,7 @@ document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
     const { observer, role } = getObserverParams();
     const saveAsSkill = Boolean(document.getElementById('ls-save-skill')?.checked);
     const skillTitle = document.getElementById('ls-skill-title')?.value?.trim() || undefined;
-    const res = await api('/api/lorescript/run', 'POST', { source, saveAsSkill, skillTitle, observer, role });
+    const res = await api('/api/lorescript/run', 'POST', { source, saveAsSkill, skillTitle, observer, role, apply: true });
     if (res.state) applyState(res.state, true);
     refreshPantheonAndHeap();
 

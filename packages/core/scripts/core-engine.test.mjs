@@ -312,8 +312,8 @@ test('Step 3 & 3a: matches LoreScript v4.1 integer/fixed-point conformance vecto
   assert.equal(parseAndEvaluateInteger('(-7 / 3) * 3 + (-7 MOD 3)'), -7);
   assert.equal(parseAndEvaluateInteger('clamp(-5, 0, 10) + clamp(25, 0, 10)'), 10);
 
-  assert.equal(detectLoreScriptVersion('$Ratio = { 12 / 20 }'), '3.0');
-  const v3Result = evaluateLoreScript('$HP = [12]\n$Max = [20]\n$Ratio = { HP / Max }');
+  assert.equal(detectLoreScriptVersion('$Ratio = { 12 / 20 }'), '5.0');
+  const v3Result = evaluateLoreScript('---\nlorescript: "3.0"\n---\n$HP = [12]\n$Max = [20]\n$Ratio = { HP / Max }');
   assert.equal(v3Result.versionMode, '3.0');
   assert.equal(v3Result.bindings.Ratio, 0.6);
 

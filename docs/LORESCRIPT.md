@@ -27,14 +27,14 @@ tbd_policy: warn
 
 | Frontmatter Key | Allowed Values | Default | Behavior |
 |---|---|---|---|
-| `lorescript` | `"3.0"`, `"4"` / `"4.0"`, `"4.1"`, `"5.0"` | `"3.0"` | `"5.0"` enables strict fixed-point math, `[TBD]` Kleene logic, typed `>>axis:rel>>` edges, `@CONCEPT`, `@FORK`, and `@QUERY:recall`. |
+| `lorescript` | `"3.0"`, `"4"` / `"4.0"`, `"4.1"`, `"5.0"` | `"5.0"` | Missing frontmatter selects `"5.0"`. An unknown version is an error (`LS1001` / `unknown_version`) and still evaluates as 5.0 so `[TBD]` is not coerced. `"5.0"` enables strict fixed-point math, `[TBD]` Kleene logic, typed `>>axis:rel>>` edges, `@CONCEPT`, `@FORK`, and `@QUERY:recall`. |
 | `world` | 3–4 char world code | `"WLD"` | Uppercased; used when deriving provisional NUIDs. |
 | `creator` | 3–4 char creator code | `"SYD"` | Uppercased; used when deriving provisional NUIDs. |
 | `tbd_policy` | `"allow"`, `"warn"`, `"deny"` | `"allow"` | Controls severity of `LS1602` for explicit `[TBD]` fields (`info` / `warning` / `error`). |
 | `module` | Module name string | — | Recognized frontmatter key in v4.1 headers. |
 
 ### Version Semantics & Strictness
-* **`"3.0"` (Compatibility Float Mode):** Standard JS floating-point evaluation; `[TBD]` inside math expressions falls through as `0` if unresolved; `clamp()` is unavailable unless upgraded to integer mode.
+* **`"3.0"` (Compatibility Float Mode):** Opt-in floating-point evaluation for legacy text that sets `lorescript: "3.0"`. Explicit `[TBD]` stays `TBD_SENTINEL` (it is not coerced to `0`). `clamp()` is unavailable unless upgraded to integer mode. Missing frontmatter is `"5.0"`, not this mode.
 * **`"4.0"` (Fixed-Point Migration Compat):** Enables int32 arithmetic + fixed-point milli-units (`×1000`), `[TBD]` `TBD_SENTINEL` (`Number.MIN_SAFE_INTEGER`), and emits `LS1402` warnings whenever decimal literals appear (`0.5` → `500` milli-units).
 * **`"4.1"` (Strict Deterministic Fixed-Point):** Enables int32 saturation (`LS5104`), floor `/` division, floored `MOD`, `TBD_SENTINEL` propagation, Kleene 3-valued logic, and `clamp(x, min, max)`.
 * **Compile Modes (`compileMode`):**
@@ -263,6 +263,7 @@ Relationship triples fed to `spatialGraph.rebuildGraph(triples)`:
     auto_merge: true
   }
   ```
+  Omitting `auto_merge` defaults to `false`. A merge that does run strips `fork_*` and `odin_*` bookkeeping fields instead of copying them into canon.
 * **Semantic Recall Queries (`@QUERY:recall`) & Typed Axes (`>>axis:rel>>`):**
   - `@QUERY:recall(query: "why did payments stall", topK: 5)` routes to `LocalSemanticIndex`.
   - Optional axis prefix `[[Gateway]] >>causal:routes_to>> [[AuthService]]` attaches the ontology axis directly to the directional edge.

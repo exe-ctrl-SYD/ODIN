@@ -20,6 +20,9 @@ import {
   analyzeCognitiveNodeRole,
   classifyEntitySig,
   compileLoreScriptProgram,
+  edgeIntroducedCardFields,
+  planLoreScriptCanonCommit,
+  speculativeForkMayMerge,
   computeCognitiveBspTiling,
   createEngine,
   createInMemoryStore,
@@ -100,6 +103,7 @@ import {
   cherryPickBranchToCanon,
   exportGraphWalkTrainingTrajectory,
   exportSwarmTrainingTrajectories,
+  forkSpeculativeBranch,
   runSpeculativeSwarm,
   runValkyrieFork,
   runValkyrieForkFromLoreScript,
@@ -1052,15 +1056,28 @@ function hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis) {
   );
 }
 
-function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId = `ls-${Date.now().toString(36)}` } = {}) {
-  const world = state.engine.store.getWorld('default');
+function materializeLoreScriptIntoWorld(exec, {
+  actor = 'creator:odin',
+  batchId = `ls-${Date.now().toString(36)}`,
+  source = '',
+  engine = state.engine,
+  includeEdges = true,
+  includeScopes = true,
+  includeConcepts = true,
+} = {}) {
   const createdCardNuids = [];
   const updatedBoundaryNuids = [];
   let persistedEdges = 0;
+  if (!exec?.program?.ok) {
+    return { persistedEdges, createdCardNuids, updatedBoundaryNuids, skipped: true, reason: 'program_not_ok' };
+  }
+  const world = engine.store.getWorld('default');
 
   const committedConceptByLemma = new Map();
-  for (const c of exec.conceptsCommitted ?? []) {
-    committedConceptByLemma.set(c.lemma.trim().toLowerCase(), c);
+  if (includeConcepts) {
+    for (const c of exec.conceptsCommitted ?? []) {
+      committedConceptByLemma.set(c.lemma.trim().toLowerCase(), c);
+    }
   }
 
   function findOrCreateEntityNuid(ref, fallbackTag = 'lorescript-v5') {
@@ -1075,7 +1092,7 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
       const existingConcept = world.cards.get(targetNuid);
       if (existingConcept && !existingConcept.deleted) return existingConcept.nuid;
       const perms = defaultPermsForBoundaryState('abstract');
-      state.engine.commands.card.create({
+      engine.commands.card.create({
         actor,
         batchId,
         mode: 'discovery',
@@ -1107,7 +1124,7 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
 
     const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
     const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
-    state.engine.commands.card.create({
+    engine.commands.card.create({
       actor,
       batchId,
       mode: 'discovery',
@@ -1117,16 +1134,16 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
         sig: inferredSig,
         type: inferredSig,
         templateId: getDefaultTemplateForSig(inferredSig)?.id,
-        tags: [fallbackTag, inferredSig.toLowerCase()],
+        tags: [fallbackTag, inferredSig.toLowerCase(), 'tbd'],
         content: `Node introduced via LoreScript edge reference "${clean}".`,
-        fields: {},
+        fields: edgeIntroducedCardFields(source, clean),
       },
     });
     createdCardNuids.push(nuid);
     return nuid;
   }
 
-  for (const edge of exec.program?.edges ?? []) {
+  if (includeEdges) for (const edge of exec.program?.edges ?? []) {
     const srcNuid = findOrCreateEntityNuid(edge.source);
     const tgtNuid = findOrCreateEntityNuid(edge.target);
     if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
@@ -1135,7 +1152,7 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
     const relType = String(edge.relation ?? 'related_to').trim() || 'related_to';
     if (hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis)) continue;
 
-    state.engine.commands.link.create({
+    engine.commands.link.create({
       actor,
       batchId,
       mode: 'discovery',
@@ -1152,7 +1169,7 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
     persistedEdges += 1;
   }
 
-  for (const sc of exec.program?.bundle?.scopes ?? []) {
+  if (includeScopes) for (const sc of exec.program?.bundle?.scopes ?? []) {
     const target = findCardByRef(world, sc.id);
     if (!target) continue;
     const nextBoundary = normalizeBoundaryInput(
@@ -1169,7 +1186,7 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
       target.boundary,
       target.title,
     );
-    state.engine.commands.card.update({
+    engine.commands.card.update({
       actor,
       nuid: target.nuid,
       batchId,
@@ -1179,7 +1196,107 @@ function materializeLoreScriptIntoWorld(exec, { actor = 'creator:odin', batchId 
     updatedBoundaryNuids.push(target.nuid);
   }
 
-  return { persistedEdges, createdCardNuids, updatedBoundaryNuids };
+  return { persistedEdges, createdCardNuids, updatedBoundaryNuids, skipped: false, reason: null };
+}
+
+function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId, source = '', speculative = true } = {}) {
+  const plan = planLoreScriptCanonCommit(exec.program, { speculative });
+  const empty = {
+    persistedEdges: 0,
+    createdCardNuids: [],
+    updatedBoundaryNuids: [],
+    conceptsCommitted: [],
+    skipped: true,
+    reason: plan.reason,
+    forkResults: [],
+  };
+  if (!plan.writeEdges && !plan.writeScopes && !plan.writeConcepts && !plan.stageScopesOnFork && !plan.stageConceptsOnFork && !plan.runDeclaredForks) {
+    return empty;
+  }
+
+  let conceptsCommitted = exec.conceptsCommitted ?? [];
+  if (plan.writeConcepts && conceptsCommitted.length === 0) {
+    conceptsCommitted = core.commitCompiledConcepts(exec.program.concepts);
+  }
+  const matExec = { ...exec, conceptsCommitted: plan.writeConcepts || plan.stageConceptsOnFork ? conceptsCommitted : [] };
+  const mat = materializeLoreScriptIntoWorld(matExec, {
+    actor,
+    batchId,
+    source,
+    includeEdges: plan.writeEdges,
+    includeScopes: plan.writeScopes,
+    includeConcepts: plan.writeConcepts,
+  });
+
+  const forkResults = [];
+  if (plan.runDeclaredForks) {
+    const world = state.engine.store.getWorld('default');
+    for (const fk of exec.program.forks) {
+      const targetFocal = findCardByRef(world, fk.focal);
+      if (!targetFocal) {
+        forkResults.push({ forkId: fk.forkId, verdict: 'skipped_missing_focal', focal: fk.focal });
+        continue;
+      }
+      const fRes = runValkyrieForkFromLoreScript(state.engine, { ...fk, focal: targetFocal.nuid });
+      if (fRes) {
+        if (fRes.trainingTrajectories?.length > 0) appendTrainingTrajectories(fRes.trainingTrajectories);
+        forkResults.push({
+          forkId: fRes.forkId,
+          focalNuid: targetFocal.nuid,
+          verdict: fRes.verdict,
+          roundsExecuted: fRes.roundsExecuted,
+          pivotsTaken: fRes.finalHoldover?.pivotsTaken,
+          collapsed: fRes.collapsed,
+          deleted: fRes.deleted,
+        });
+      }
+    }
+  }
+
+  if (plan.stageScopesOnFork || plan.stageConceptsOnFork) {
+    const branch = forkSpeculativeBranch(state.engine, { worldId: 'default' });
+    if (plan.stageScopesOnFork) {
+      materializeLoreScriptIntoWorld(exec, {
+        actor,
+        batchId: `${batchId}-fork`,
+        source,
+        engine: branch,
+        includeEdges: false,
+        includeScopes: true,
+        includeConcepts: false,
+      });
+    }
+    const verdicts = forkResults.map((row) => row.verdict);
+    if (speculativeForkMayMerge(exec.program, verdicts)) {
+      if (plan.stageScopesOnFork) {
+        const mergedScopes = materializeLoreScriptIntoWorld(exec, {
+          actor,
+          batchId,
+          source,
+          includeEdges: false,
+          includeScopes: true,
+          includeConcepts: false,
+        });
+        mat.updatedBoundaryNuids.push(...mergedScopes.updatedBoundaryNuids);
+      }
+      if (plan.stageConceptsOnFork && conceptsCommitted.length === 0) {
+        conceptsCommitted = core.commitCompiledConcepts(exec.program.concepts);
+        const mergedConcepts = materializeLoreScriptIntoWorld(
+          { ...exec, conceptsCommitted },
+          { actor, batchId, source, includeEdges: false, includeScopes: false, includeConcepts: true },
+        );
+        mat.createdCardNuids.push(...mergedConcepts.createdCardNuids);
+      }
+    }
+  }
+
+  return {
+    ...mat,
+    conceptsCommitted,
+    skipped: false,
+    reason: plan.reason,
+    forkResults,
+  };
 }
 
 function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
@@ -1250,12 +1367,14 @@ function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
   if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
     const core = createUnifiedCognitiveCore();
     core.syncFromEngine(state.engine, 'default');
-    const exec = core.executeLoreScriptProgram(rawText);
-    const mat = materializeLoreScriptIntoWorld(exec, { actor, batchId });
+    const exec = core.executeLoreScriptProgram(rawText, { commitConcepts: false });
+    const mat = applyLoreScriptFromEntry(core, exec, { actor, batchId, source: rawText, speculative: true });
     loreExecInfo = {
-      conceptsCommitted: exec.conceptsCommitted.length,
+      conceptsCommitted: mat.conceptsCommitted.length,
       persistedEdges: mat.persistedEdges,
       createdCardNuids: mat.createdCardNuids,
+      skipped: mat.skipped,
+      reason: mat.reason,
     };
   }
 
@@ -8642,9 +8761,9 @@ const server = http.createServer(async (req, res) => {
         if (/@(?:CONCEPT|TASK|METHOD|ACT|SCOPE|FSM|BAYES|CONSTRAINT|RSP)/i.test(text)) {
           const core = createUnifiedCognitiveCore();
           core.syncFromEngine(state.engine, 'default');
-          const exec = core.executeLoreScriptProgram(text);
-          const mat = materializeLoreScriptIntoWorld(exec, { actor: observer, batchId });
-          loreConceptsCount = exec.conceptsCommitted.length;
+          const exec = core.executeLoreScriptProgram(text, { commitConcepts: false });
+          const mat = applyLoreScriptFromEntry(core, exec, { actor: observer, batchId, source: text, speculative: true });
+          loreConceptsCount = mat.conceptsCommitted.length;
           materializedEdges += mat.persistedEdges;
           createdNuids.push(...mat.createdCardNuids);
         }
@@ -8856,12 +8975,17 @@ const server = http.createServer(async (req, res) => {
       // Intercept full LoreScript v5.0 inline blocks, typed edges, & @QUERY:recall(...) inside chat
       let loreScriptResult = null;
       if (requestedMode !== 'lm-first' && /@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP|QUERY\s*:\s*recall)|>>|<<\s*[a-z0-9_:]/i.test(message)) {
-        const lsExec = core.executeLoreScriptProgram(message);
-        const mat = materializeLoreScriptIntoWorld(lsExec, { actor: observer, batchId: `chat-ls-${Date.now().toString(36)}` });
+        const lsExec = core.executeLoreScriptProgram(message, { commitConcepts: false });
+        const mat = applyLoreScriptFromEntry(core, lsExec, {
+          actor: observer,
+          batchId: `chat-ls-${Date.now().toString(36)}`,
+          source: message,
+          speculative: true,
+        });
         if (mat.persistedEdges > 0 || mat.createdCardNuids.length > 0 || mat.updatedBoundaryNuids.length > 0) {
           mutatedWorld = true;
         }
-        if (lsExec.conceptsCommitted.length > 0) {
+        if (mat.conceptsCommitted.length > 0) {
           mutatedLexicon = true;
         }
         reindexWorldSemantics();
@@ -8874,21 +8998,12 @@ const server = http.createServer(async (req, res) => {
             });
           }
         }
-        const forkOutcomes = [];
-        for (const fk of lsExec.program.forks) {
-          if (world.cards.has(fk.focal)) {
-            const fRes = runValkyrieForkFromLoreScript(state.engine, fk);
-            if (fRes) {
-              if (fRes.trainingTrajectories.length > 0) appendTrainingTrajectories(fRes.trainingTrajectories);
-              forkOutcomes.push({ forkId: fRes.forkId, verdict: fRes.verdict, deleted: fRes.deleted });
-              mutatedWorld = true;
-            }
-          }
-        }
+        const forkOutcomes = mat.forkResults;
+        if (forkOutcomes.length > 0) mutatedWorld = true;
         loreScriptResult = {
           version: lsExec.program.version,
           ok: lsExec.program.ok,
-          conceptsCommitted: lsExec.conceptsCommitted.map((c) => c.conceptId),
+          conceptsCommitted: mat.conceptsCommitted.map((c) => c.conceptId),
           edgesAdded: lsExec.edgesAdded,
           persistedEdges: mat.persistedEdges,
           createdCardNuids: mat.createdCardNuids,
@@ -9206,14 +9321,21 @@ const server = http.createServer(async (req, res) => {
       const batchId = `ls-run-${Date.now().toString(36)}`;
       const core = createUnifiedCognitiveCore();
       core.syncFromEngine(state.engine, 'default');
+      const applyCanon = body.apply === true;
       const exec = core.executeLoreScriptProgram(source, {
         taskName: typeof body.taskName === 'string' && body.taskName.trim() ? body.taskName.trim() : undefined,
+        commitConcepts: false,
       });
 
-      const materialized = materializeLoreScriptIntoWorld(exec, { actor: observer, batchId });
+      const materialized = applyLoreScriptFromEntry(core, exec, {
+        actor: observer,
+        batchId,
+        source,
+        speculative: !applyCanon,
+      });
 
-      if (exec.conceptsCommitted.length > 0) {
-        for (const c of exec.conceptsCommitted) {
+      if (materialized.conceptsCommitted.length > 0) {
+        for (const c of materialized.conceptsCommitted) {
           appendRefineryRecord({
             id: `sft-concept-${c.lemma}-${Date.now().toString(36)}`,
             format: 'sft',
@@ -9236,32 +9358,10 @@ const server = http.createServer(async (req, res) => {
         }));
 
       const world = state.engine.store.getWorld('default');
-      const forkResults = [];
-      for (const fk of exec.program.forks) {
-        const targetFocal = findCardByRef(world, fk.focal);
-        if (!targetFocal) {
-          forkResults.push({ forkId: fk.forkId, verdict: 'skipped_missing_focal', focal: fk.focal });
-          continue;
-        }
-        const fRes = runValkyrieForkFromLoreScript(state.engine, { ...fk, focal: targetFocal.nuid });
-        if (fRes) {
-          if (fRes.trainingTrajectories.length > 0) {
-            appendTrainingTrajectories(fRes.trainingTrajectories);
-          }
-          forkResults.push({
-            forkId: fRes.forkId,
-            focalNuid: targetFocal.nuid,
-            verdict: fRes.verdict,
-            roundsExecuted: fRes.roundsExecuted,
-            pivotsTaken: fRes.finalHoldover.pivotsTaken,
-            collapsed: fRes.collapsed,
-            deleted: fRes.deleted,
-          });
-        }
-      }
+      const forkResults = materialized.forkResults;
 
       let savedSkillNuid = null;
-      if (body.saveAsSkill) {
+      if (body.saveAsSkill && exec.program.ok) {
         const rawTitle = String(body.skillTitle ?? 'Custom LoreScript Skill').trim() || 'Custom LoreScript Skill';
         const existingSkill = findCardByRef(world, rawTitle);
         savedSkillNuid = existingSkill?.nuid ?? allocateNextNuid(world, 'ODIN', 'SKL', rawTitle, 'SYD');
@@ -9312,17 +9412,19 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      syncWorldAndPersist({ saveLexicon: exec.conceptsCommitted.length > 0 });
+      syncWorldAndPersist({ saveLexicon: materialized.conceptsCommitted.length > 0 });
       recordTrace(
         'LoreScript v5.0',
         'executed',
-        `Compiled v${exec.program.version} (concepts=${exec.conceptsCommitted.length}, persistedEdges=${materialized.persistedEdges}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`,
+        `Compiled v${exec.program.version} (concepts=${materialized.conceptsCommitted.length}, persistedEdges=${materialized.persistedEdges}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`,
       );
 
       sendJson(res, 200, {
         ok: exec.program.ok,
         version: exec.program.version,
-        conceptsCommitted: exec.conceptsCommitted,
+        skipped: materialized.skipped,
+        reason: materialized.reason,
+        conceptsCommitted: materialized.conceptsCommitted,
         edgesAdded: Math.max(exec.edgesAdded, materialized.persistedEdges),
         persistedEdges: materialized.persistedEdges,
         createdCardNuids: materialized.createdCardNuids,

@@ -3,6 +3,8 @@
 
 import {
   TBD_SENTINEL,
+  fxDiv,
+  fxMul,
   intAdd,
   intDivFloor,
   intModFloor,
@@ -28,6 +30,11 @@ export type RulesetError =
       /** The formula whose evaluation failed (bound to 0). */
       formula: string;
       reason: 'division_by_zero' | 'unsafe_expression' | 'non_finite_result' | 'eval_error';
+      message: string;
+    }
+  | {
+      type: 'unknown_version';
+      version: string;
       message: string;
     };
 
@@ -76,28 +83,60 @@ class FormulaEvalError extends Error {
   }
 }
 
+export interface LoreScriptVersionInspection {
+  /** Version used for evaluation. Missing frontmatter selects 5.0. */
+  version: LoreScriptVersionMode;
+  /** Set when frontmatter names a version this compiler does not accept. */
+  unknownVersion: string | null;
+}
+
+const EXPLICIT_TBD_RE = /^(?:\[)?(?:TBD|To Be Determined)(?::[^\]]*)?\]?$/i;
+
+export function unknownLoreScriptVersionError(rawVersion: string): RulesetError {
+  return {
+    type: 'unknown_version',
+    version: rawVersion,
+    message: `Unknown LoreScript version "${rawVersion}". Expected "3.0", "4.0", "4.1", or "5.0".`,
+  };
+}
+
 /**
- * Detects frontmatter `lorescript: "5.0"`, `"4.1"`, or `"4.0"` / `"4"` at byte 0.
- * No pragma (or no frontmatter) defaults to `'3.0'`.
+ * Reads frontmatter `lorescript:` at byte 0.
+ * Missing frontmatter or a missing key selects `'5.0'` so `[TBD]` is never coerced.
+ * An explicit `"3.0"` / `"4.0"` / `"4.1"` / `"5.0"` is honored.
+ * Any other value is reported as `unknownVersion` and still evaluates as 5.0 (fail closed, no float coercion).
  */
-export function detectLoreScriptVersion(text: string): LoreScriptVersionMode {
+export function inspectLoreScriptVersion(text: string): LoreScriptVersionInspection {
   const normalized = text.replace(/^\uFEFF/, '');
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(normalized);
-  if (!fmMatch) return '3.0';
+  if (!fmMatch) return { version: '5.0', unknownVersion: null };
   const versionLine = /^\s*lorescript\s*:\s*["']?([^"'\s#]+)["']?/m.exec(fmMatch[1]);
-  if (!versionLine) return '3.0';
+  if (!versionLine) return { version: '5.0', unknownVersion: null };
   const raw = versionLine[1].trim();
-  if (raw === '5' || raw === '5.0') return '5.0';
-  if (raw === '4.1') return '4.1';
-  if (raw === '4' || raw === '4.0') return '4.0';
-  return '3.0';
+  if (raw === '5' || raw === '5.0') return { version: '5.0', unknownVersion: null };
+  if (raw === '4.1') return { version: '4.1', unknownVersion: null };
+  if (raw === '4' || raw === '4.0') return { version: '4.0', unknownVersion: null };
+  if (raw === '3' || raw === '3.0') return { version: '3.0', unknownVersion: null };
+  return { version: '5.0', unknownVersion: raw };
+}
+
+/** Detects the LoreScript version. Missing frontmatter is `'5.0'`. Unknown versions also report as `'5.0'` here; use `inspectLoreScriptVersion` for the error. */
+export function detectLoreScriptVersion(text: string): LoreScriptVersionMode {
+  return inspectLoreScriptVersion(text).version;
+}
+
+type ScaledValue = { value: number; milli: boolean };
+
+function scaledTbd(): ScaledValue {
+  return { value: TBD_SENTINEL, milli: false };
 }
 
 function evaluateExpressionStrict(
   expr: string,
   scope: Record<string, number>,
   integerMode = false,
-): number {
+  milliNames?: ReadonlySet<string>,
+): ScaledValue {
   let pos = 0;
   const input = expr;
 
@@ -105,7 +144,7 @@ function evaluateExpressionStrict(
     while (pos < input.length && /\s/.test(input[pos])) pos++;
   }
 
-  function parseAtom(): number {
+  function parseAtom(): ScaledValue {
     skipWs();
     if (input[pos] === '(') {
       pos++;
@@ -118,7 +157,7 @@ function evaluateExpressionStrict(
     const tbdBracketMatch = /^\[(?:TBD|To Be Determined)(?::[^\]]*)?\]/i.exec(input.slice(pos));
     if (tbdBracketMatch) {
       pos += tbdBracketMatch[0].length;
-      return TBD_SENTINEL;
+      return scaledTbd();
     }
     const diceMatch = /^(?:(\d+)?d(\d+))\b/i.exec(input.slice(pos));
     if (diceMatch) {
@@ -131,7 +170,7 @@ function evaluateExpressionStrict(
       if (!Number.isFinite(expected)) {
         throw new FormulaEvalError('non-finite dice result', 'non_finite_result');
       }
-      return expected;
+      return { value: expected, milli: false };
     }
     const numPattern = integerMode
       ? /^(0|[1-9](?:_?\d)*)(\.\d+)?/
@@ -144,21 +183,23 @@ function evaluateExpressionStrict(
       }
       pos += numMatch[0].length;
       if (integerMode) {
-        return numMatch[2]
-          ? parseFixedLiteral(numMatch[0])
-          : Number.parseInt(numMatch[1].replace(/_/g, ''), 10);
+        const milli = Boolean(numMatch[2]);
+        return {
+          value: milli ? parseFixedLiteral(numMatch[0]) : Number.parseInt(numMatch[1].replace(/_/g, ''), 10),
+          milli,
+        };
       }
       const value = Number(numMatch[0]);
       if (!Number.isFinite(value)) {
         throw new FormulaEvalError('non-finite literal', 'non_finite_result');
       }
-      return value;
+      return { value, milli: false };
     }
     const nameMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(input.slice(pos));
     if (nameMatch) {
       pos += nameMatch[0].length;
       if (nameMatch[0].toUpperCase() === 'TBD') {
-        return TBD_SENTINEL;
+        return scaledTbd();
       }
       skipWs();
       if (input[pos] === '(') {
@@ -170,7 +211,7 @@ function evaluateExpressionStrict(
           throw new FormulaEvalError(`function not allowed: ${nameMatch[0]}`, 'unsafe_expression');
         }
         pos++;
-        const args: number[] = [];
+        const args: ScaledValue[] = [];
         skipWs();
         if (input[pos] !== ')') {
           for (;;) {
@@ -193,46 +234,83 @@ function evaluateExpressionStrict(
         if (['min', 'max'].includes(helper) && args.length < 1) {
           throw new FormulaEvalError(`${helper}() expects at least 1 argument`, 'unsafe_expression');
         }
-        if (args.some(isTbdSentinel)) return TBD_SENTINEL;
-        if (helper === 'floor') return Math.floor(args[0]);
-        if (helper === 'ceil') return Math.ceil(args[0]);
-        if (helper === 'round') return Math.round(args[0]);
-        if (helper === 'abs') return Math.abs(args[0]);
-        if (helper === 'clamp') return Math.max(args[1], Math.min(args[2], args[0]));
-        return helper === 'min' ? Math.min(...args) : Math.max(...args);
+        if (args.some((arg) => isTbdSentinel(arg.value))) return scaledTbd();
+        const nums = args.map((arg) => arg.value);
+        const milli = integerMode && args.some((arg) => arg.milli);
+        if (helper === 'floor') return { value: Math.floor(nums[0]), milli };
+        if (helper === 'ceil') return { value: Math.ceil(nums[0]), milli };
+        if (helper === 'round') return { value: Math.round(nums[0]), milli };
+        if (helper === 'abs') return { value: Math.abs(nums[0]), milli };
+        if (helper === 'clamp') return { value: Math.max(nums[1], Math.min(nums[2], nums[0])), milli };
+        return { value: helper === 'min' ? Math.min(...nums) : Math.max(...nums), milli };
       }
       if (input[pos] === '.') {
         throw new FormulaEvalError(`member access not allowed: ${nameMatch[0]}`, 'unsafe_expression');
       }
-      const v = scope[nameMatch[0].toLowerCase()];
-      if (v !== undefined && isTbdSentinel(v)) return TBD_SENTINEL;
-      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+      const key = nameMatch[0].toLowerCase();
+      const v = scope[key];
+      if (v !== undefined && isTbdSentinel(v)) return scaledTbd();
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        return { value: v, milli: integerMode && (milliNames?.has(key) ?? false) };
+      }
+      return { value: 0, milli: false };
     }
     throw new FormulaEvalError(`unexpected character at ${pos}`);
   }
 
-  function parsePower(): number {
+  function mulScaled(left: ScaledValue, right: ScaledValue): ScaledValue {
+    if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) return scaledTbd();
+    if (!integerMode) return { value: left.value * right.value, milli: false };
+    if (left.milli && right.milli) return { value: fxMul(left.value, right.value), milli: true };
+    return { value: intMul(left.value, right.value), milli: left.milli || right.milli };
+  }
+
+  function divScaled(left: ScaledValue, right: ScaledValue, floorOnly: boolean): ScaledValue {
+    if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) return scaledTbd();
+    if (right.value === 0) {
+      throw new FormulaEvalError(floorOnly ? 'floor division by zero' : 'division by zero', 'division_by_zero');
+    }
+    if (!integerMode) {
+      const quotient = left.value / right.value;
+      return { value: floorOnly ? Math.floor(quotient) : quotient, milli: false };
+    }
+    if (left.milli && right.milli) return { value: fxDiv(left.value, right.value).value, milli: true };
+    if (left.milli) return { value: intDivFloor(left.value, right.value).value, milli: true };
+    return { value: intDivFloor(left.value, right.value).value, milli: false };
+  }
+
+  function modScaled(left: ScaledValue, right: ScaledValue, integer: boolean): ScaledValue {
+    if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) return scaledTbd();
+    if (right.value === 0) throw new FormulaEvalError('modulo by zero', 'division_by_zero');
+    if (!integer) {
+      return { value: ((left.value % right.value) + right.value) % right.value, milli: false };
+    }
+    return { value: intModFloor(left.value, right.value).value, milli: left.milli && !right.milli };
+  }
+
+  function parsePower(): ScaledValue {
     const base = parseAtom();
     skipWs();
     if (input[pos] === '*' && input[pos + 1] === '*') {
       pos += 2;
       const exp = parseUnary();
-      if (isTbdSentinel(base) || isTbdSentinel(exp)) return TBD_SENTINEL;
-      if (Math.abs(exp) > MAX_POW_EXPONENT) {
+      if (isTbdSentinel(base.value) || isTbdSentinel(exp.value)) return scaledTbd();
+      if (Math.abs(exp.value) > MAX_POW_EXPONENT) {
         throw new FormulaEvalError('exponent too large', 'unsafe_expression');
       }
-      const powered = base ** exp;
-      return integerMode ? Math.floor(powered) : powered;
+      const powered = base.value ** exp.value;
+      return { value: integerMode ? Math.floor(powered) : powered, milli: base.milli };
     }
     return base;
   }
 
-  function parseUnary(): number {
+  function parseUnary(): ScaledValue {
     skipWs();
     if (input[pos] === '-') {
       pos++;
       const inner = parseUnary();
-      return isTbdSentinel(inner) ? TBD_SENTINEL : -inner;
+      if (isTbdSentinel(inner.value)) return scaledTbd();
+      return { value: -inner.value, milli: inner.milli };
     }
     if (input[pos] === '+') {
       pos++;
@@ -241,68 +319,48 @@ function evaluateExpressionStrict(
     return parsePower();
   }
 
-  function parseTerm(): number {
+  function parseTerm(): ScaledValue {
     let v = parseUnary();
     for (;;) {
       skipWs();
       if (input[pos] === '*' && input[pos + 1] !== '*') {
         pos++;
-        const rhs = parseUnary();
-        v = integerMode ? intMul(v, rhs) : v * rhs;
+        v = mulScaled(v, parseUnary());
       } else if (input[pos] === '/' && input[pos + 1] === '/') {
         pos += 2;
-        const d = parseUnary();
-        if (isTbdSentinel(v) || isTbdSentinel(d)) {
-          v = TBD_SENTINEL;
-        } else {
-          if (d === 0) throw new FormulaEvalError('floor division by zero', 'division_by_zero');
-          v = Math.floor(v / d);
-        }
+        v = divScaled(v, parseUnary(), true);
       } else if (input[pos] === '/') {
         pos++;
-        const d = parseUnary();
-        if (isTbdSentinel(v) || isTbdSentinel(d)) {
-          v = TBD_SENTINEL;
-        } else {
-          if (d === 0) throw new FormulaEvalError('division by zero', 'division_by_zero');
-          v = integerMode ? intDivFloor(v, d).value : v / d;
-        }
+        v = divScaled(v, parseUnary(), false);
       } else if (input[pos] === '%') {
         pos++;
-        const d = parseUnary();
-        if (isTbdSentinel(v) || isTbdSentinel(d)) {
-          v = TBD_SENTINEL;
-        } else {
-          if (d === 0) throw new FormulaEvalError('modulo by zero', 'division_by_zero');
-          v = integerMode ? intModFloor(v, d).value : ((v % d) + d) % d;
-        }
+        v = modScaled(v, parseUnary(), integerMode);
       } else if (integerMode && /^MOD\b/i.test(input.slice(pos))) {
         pos += 3;
-        const d = parseUnary();
-        if (isTbdSentinel(v) || isTbdSentinel(d)) {
-          v = TBD_SENTINEL;
-        } else {
-          if (d === 0) throw new FormulaEvalError('modulo by zero', 'division_by_zero');
-          v = intModFloor(v, d).value;
-        }
+        v = modScaled(v, parseUnary(), true);
       } else break;
     }
     return v;
   }
 
-  function parseExpr(): number {
+  function parseExpr(): ScaledValue {
     let v = parseTerm();
     for (;;) {
       skipWs();
       const ch = input[pos];
-      if (ch === '+') {
+      if (ch === '+' || ch === '-') {
         pos++;
         const rhs = parseTerm();
-        v = integerMode ? intAdd(v, rhs) : v + rhs;
-      } else if (ch === '-') {
-        pos++;
-        const rhs = parseTerm();
-        v = integerMode ? intSub(v, rhs) : v - rhs;
+        if (isTbdSentinel(v.value) || isTbdSentinel(rhs.value)) {
+          v = scaledTbd();
+        } else if (!integerMode) {
+          v = { value: ch === '+' ? v.value + rhs.value : v.value - rhs.value, milli: false };
+        } else {
+          v = {
+            value: ch === '+' ? intAdd(v.value, rhs.value) : intSub(v.value, rhs.value),
+            milli: v.milli || rhs.milli,
+          };
+        }
       } else break;
     }
     return v;
@@ -311,7 +369,7 @@ function evaluateExpressionStrict(
   const result = parseExpr();
   skipWs();
   if (pos !== input.length) throw new FormulaEvalError('trailing input');
-  if (!isTbdSentinel(result) && !Number.isFinite(result)) {
+  if (!isTbdSentinel(result.value) && !Number.isFinite(result.value)) {
     throw new FormulaEvalError('non-finite result', 'non_finite_result');
   }
   return result;
@@ -321,16 +379,18 @@ function evaluateExpression(
   expr: string,
   scope: Record<string, number>,
   integerMode = false,
+  milliNames?: ReadonlySet<string>,
 ):
-  | { ok: true; value: number }
-  | { ok: false; value: 0; reason: FormulaFailureReason; message: string } {
+  | { ok: true; value: number; milli: boolean }
+  | { ok: false; value: 0; milli: false; reason: FormulaFailureReason; message: string } {
   try {
-    return { ok: true, value: evaluateExpressionStrict(expr, scope, integerMode) };
+    const scaled = evaluateExpressionStrict(expr, scope, integerMode, milliNames);
+    return { ok: true, value: scaled.value, milli: scaled.milli && !isTbdSentinel(scaled.value) };
   } catch (err) {
     if (err instanceof FormulaEvalError) {
-      return { ok: false, value: 0, reason: err.reason, message: err.message };
+      return { ok: false, value: 0, milli: false, reason: err.reason, message: err.message };
     }
-    return { ok: false, value: 0, reason: 'eval_error', message: String(err) };
+    return { ok: false, value: 0, milli: false, reason: 'eval_error', message: String(err) };
   }
 }
 
@@ -379,7 +439,7 @@ export function evaluateRuleset(
   tokens: LoreToken[],
   options: EvaluateRulesetOptions = {},
 ): RulesetEvaluation {
-  const versionMode: LoreScriptVersionMode = options.versionMode ?? '3.0';
+  const versionMode: LoreScriptVersionMode = options.versionMode ?? '5.0';
   const integerMode = versionMode === '4.0' || versionMode === '4.1' || versionMode === '5.0';
 
   const decls = tokens.filter((t): t is VariableDeclToken => t.kind === 'variable_decl');
@@ -390,13 +450,11 @@ export function evaluateRuleset(
   const tbdBindings: Record<string, string> = {};
   const diagnostics: RulesetDiagnostic[] = [];
   const errors: RulesetEvaluation['errors'] = [];
+  const milliNames = new Set<string>();
 
   for (const d of decls) {
     const trimmed = d.value.trim();
-    if (
-      integerMode &&
-      (/^TBD$/i.test(trimmed) || /^\[(?:TBD|To Be Determined)(?::[^\]]*)?\]$/i.test(trimmed))
-    ) {
+    if (EXPLICIT_TBD_RE.test(trimmed)) {
       bindings[d.name] = TBD_SENTINEL;
       tbdBindings[d.name] = trimmed;
       diagnostics.push({
@@ -411,6 +469,7 @@ export function evaluateRuleset(
     if (integerMode) {
       if (/^-?(?:0|[1-9](?:_?\d)*)\.\d+$/.test(trimmed)) {
         bindings[d.name] = parseFixedLiteral(trimmed);
+        milliNames.add(d.name.toLowerCase());
         if (versionMode === '4.0') {
           diagnostics.push({
             code: 'LS1402',
@@ -488,7 +547,8 @@ export function evaluateRuleset(
     const scope = Object.fromEntries(
       Object.entries(bindings).map(([bindingName, value]) => [bindingName.toLowerCase(), value]),
     );
-    const result = evaluateExpression(exprClean, scope, integerMode);
+    const result = evaluateExpression(exprClean, scope, integerMode, milliNames);
+    if (result.ok && result.milli) milliNames.add(name.toLowerCase());
     if (result.ok && isTbdSentinel(result.value)) {
       bindings[name] = TBD_SENTINEL;
       tbdBindings[name] = '[TBD]';
@@ -527,14 +587,19 @@ export function evaluateRuleset(
   return { bindings, stringBindings, tbdBindings, diagnostics, versionMode, errors };
 }
 
-/** Convenience: parse raw text and evaluate in one call (auto-detects v4.0/v4.1 pragma). */
+/** Convenience: parse raw text and evaluate in one call. Missing frontmatter is v5.0. */
 export function evaluateLoreScript(
   text: string,
   options: EvaluateRulesetOptions = {},
 ): RulesetEvaluation & { tokens: LoreToken[] } {
-  const versionMode = options.versionMode ?? detectLoreScriptVersion(text);
+  const inspected = inspectLoreScriptVersion(text);
+  const versionMode = options.versionMode ?? inspected.version;
   const tokens = parseLoreScript(text);
-  return { tokens, ...evaluateRuleset(tokens, { versionMode }) };
+  const evaluated = evaluateRuleset(tokens, { versionMode });
+  if (options.versionMode === undefined && inspected.unknownVersion) {
+    evaluated.errors.push(unknownLoreScriptVersionError(inspected.unknownVersion));
+  }
+  return { tokens, ...evaluated };
 }
 
 /** Pull all tracker tokens out of a token stream. */

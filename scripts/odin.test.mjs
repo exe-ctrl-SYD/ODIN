@@ -4774,7 +4774,8 @@ test('Unified Core Phase 14: LoreScript v5.0 Unified Compiler, Organ Round-Trips
   assert.equal(forkRes.verdict, 'passed');
   assert.equal(forkRes.collapsed, true);
   assert.equal(forkRes.deleted, true);
-  assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.fork_goal_resolved, 'Verify gateway without leaking secret_key');
+  assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.fork_goal_resolved, undefined);
+  assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.odin_winning_branch, undefined);
   assert.equal(odin.store.getWorld('default').cards.get('GW-ROOT').fields.secret_key, 'keep_safe');
 
   // 5. Persistent Personal Vault save & load round-trip
