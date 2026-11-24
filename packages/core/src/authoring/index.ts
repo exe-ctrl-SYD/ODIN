@@ -80,6 +80,8 @@ export function cloneAliasRecord(alias: CoreNuidAliasRecord): CoreNuidAliasRecor
     targetNuid: alias.targetNuid,
     componentId: alias.componentId,
     mark: alias.mark,
+    ...(alias.surface ? { surface: alias.surface } : {}),
+    ...(alias.scope ? { scope: alias.scope } : {}),
     ...(alias.sourceCardSnapshot ? { sourceCardSnapshot: cloneCoreCard(alias.sourceCardSnapshot) } : {}),
   };
 }

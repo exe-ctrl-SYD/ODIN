@@ -18,6 +18,57 @@ export const ALCHEMICAL_MARKS = ['FE', 'CU', 'AG', 'AU', 'PT', 'PB', 'SN', 'HG']
 
 export type AlchemicalMark = (typeof ALCHEMICAL_MARKS)[number];
 
+/**
+ * All 118 element symbols, atomic-number order.
+ * Used only after a world's own marks, so existing IDs keep the marks they were minted with.
+ */
+export const PERIODIC_TABLE_MARKS: readonly string[] = [
+  'H', 'HE', 'LI', 'BE', 'B', 'C', 'N', 'O', 'F', 'NE',
+  'NA', 'MG', 'AL', 'SI', 'P', 'S', 'CL', 'AR', 'K', 'CA',
+  'SC', 'TI', 'V', 'CR', 'MN', 'FE', 'CO', 'NI', 'CU', 'ZN',
+  'GA', 'GE', 'AS', 'SE', 'BR', 'KR', 'RB', 'SR', 'Y', 'ZR',
+  'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG', 'CD', 'IN', 'SN',
+  'SB', 'TE', 'I', 'XE', 'CS', 'BA', 'LA', 'CE', 'PR', 'ND',
+  'PM', 'SM', 'EU', 'GD', 'TB', 'DY', 'HO', 'ER', 'TM', 'YB',
+  'LU', 'HF', 'TA', 'W', 'RE', 'OS', 'IR', 'PT', 'AU', 'HG',
+  'TL', 'PB', 'BI', 'PO', 'AT', 'RN', 'FR', 'RA', 'AC', 'TH',
+  'PA', 'U', 'NP', 'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM',
+  'MD', 'NO', 'LR', 'RF', 'DB', 'SG', 'BH', 'HS', 'MT', 'DS',
+  'RG', 'CN', 'NH', 'FL', 'MC', 'LV', 'TS', 'OG',
+];
+
+/**
+ * A world's mark sequence, then every remaining element symbol.
+ * The world's own marks stay first and in their current order.
+ */
+export function expandMarkSequence(marks: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of marks) {
+    const mark = String(raw ?? '').trim().toUpperCase();
+    if (!mark || seen.has(mark)) continue;
+    seen.add(mark);
+    out.push(mark);
+  }
+  for (const mark of PERIODIC_TABLE_MARKS) {
+    if (seen.has(mark)) continue;
+    seen.add(mark);
+    out.push(mark);
+  }
+  return out;
+}
+
+/** FE2 → FE. A bare mark is returned unchanged. Suffix 1 is never minted. */
+export function markBaseSymbol(mark: string): string {
+  let end = mark.length;
+  while (end > 0) {
+    const code = mark.charCodeAt(end - 1);
+    if (code < 48 || code > 57) break;
+    end -= 1;
+  }
+  return end > 0 ? mark.slice(0, end) : mark;
+}
+
 export const ALCHEMICAL_MARK_METALS: Record<AlchemicalMark, string> = {
   FE: 'Iron',
   CU: 'Copper',
@@ -501,7 +552,7 @@ export function generateNameCode(rawName: string, minLen = 4, maxLen = 6): strin
 
 // ── 6. Validation & Parser ─────────────────────────────────────────────────────
 export const NEXUS_UID_REGEX =
-  /^([A-Z0-9]{3,4})-([A-Z]{3,4})-([A-Z0-9]{4,6})-([A-Z]{2})-([A-Z0-9]{3,4})$/;
+  /^([A-Z0-9]{3,4})-([A-Z]{3,4})-([A-Z0-9]{4,6})-([A-Z]{1,2}(?:[2-9]|[1-9][0-9]+)?)-([A-Z0-9]{3,4})$/;
 
 export function validateUID(
   uidString: string,
@@ -547,10 +598,14 @@ export function validateUID(
     errors.push(`NAME component "${nameCode}" must be 4 to 6 uppercase alphanumeric characters.`);
   }
 
-  const validMarks = options?.allowedMarks ?? ALCHEMICAL_MARKS;
-  if (!validMarks.includes(mark as AlchemicalMark)) {
+  const validMarks = expandMarkSequence(options?.allowedMarks ?? ALCHEMICAL_MARKS);
+  // A numeric suffix (FE2, SE2, ...) extends a known mark once every element symbol is used.
+  // Suffix 1 is rejected by the pattern so FE and FE1 can never be confused.
+  const baseMark = markBaseSymbol(mark);
+  if (!validMarks.includes(baseMark)) {
+    const preview = (options?.allowedMarks ?? ALCHEMICAL_MARKS).join(', ');
     errors.push(
-      `MARK component "${mark}" is invalid. Expected one of: ${validMarks.join(', ')}.`
+      `MARK component "${mark}" is invalid. Expected one of the world's marks (${preview}), then an element symbol, optionally with a numeric suffix such as FE2.`
     );
   }
 
@@ -683,17 +738,34 @@ export class NexusRegistry {
 
     const baseKey = `${w}-${s}-${nameCode}`;
     const allocated = this.worldEntities.get(baseKey) ?? [];
-    const markSequence = this.getMarksForWorld(w);
+    const allocatedSet = new Set(allocated);
+    const markSequence = expandMarkSequence(this.getMarksForWorld(w));
 
     let chosenMark: string | null = null;
 
-    if (preferredMark && !allocated.includes(preferredMark.toUpperCase())) {
+    if (preferredMark && !allocatedSet.has(preferredMark.toUpperCase())) {
       chosenMark = preferredMark.toUpperCase();
     } else {
       for (const m of markSequence) {
-        if (!allocated.includes(m)) {
+        if (!allocatedSet.has(m)) {
           chosenMark = m;
           break;
+        }
+      }
+    }
+
+    // Every element symbol used: FE2, SE2, TE2, ..., then FE3, ... so IDs never run out.
+    if (!chosenMark) {
+      if (markSequence.length === 0) {
+        throw new NexusUIDCollisionOverflowError(baseKey, markSequence);
+      }
+      for (let n = 2; !chosenMark; n += 1) {
+        for (const m of markSequence) {
+          const suffixed = `${m}${n}`;
+          if (!allocatedSet.has(suffixed)) {
+            chosenMark = suffixed;
+            break;
+          }
         }
       }
     }

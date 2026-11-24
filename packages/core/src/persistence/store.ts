@@ -106,6 +106,10 @@ export interface CoreNuidAliasRecord {
   componentId: string;
   mark: string;
   sourceCardSnapshot?: CoreCardRecord;
+  /** Spoken or written form, when this alias records a mention rather than a retired card id. */
+  surface?: string;
+  /** Context scope. The same surface may alias different cards under different scopes. */
+  scope?: string;
 }
 
 export interface ChangeAliasDiff {

@@ -15,6 +15,7 @@ import {
   verifyJournalHashChain,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreNuidAliasRecord,
   type CoreWhisperRecord,
   type CoreWorldSettings,
   type CoreWorldState,
@@ -2808,6 +2809,7 @@ export interface WorldVaultSnapshot {
   epistemicEvents: EpistemicEventRecord[];
   memories: EpisodicMemoryRecord[];
   whispers?: CoreWhisperRecord[];
+  nuidAliases?: CoreNuidAliasRecord[];
 }
 
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
@@ -2825,6 +2827,7 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     epistemicEvents: world.epistemicEvents,
     memories: world.memories,
     whispers: Array.from(world.whispers.values()).filter((w) => !w.dismissed).slice(-200),
+    ...(world.nuidAliases.size > 0 ? { nuidAliases: Array.from(world.nuidAliases.values()) } : {}),
   };
   const tmpPath = `${resolved}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
