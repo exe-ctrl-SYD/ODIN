@@ -38,19 +38,21 @@ const STOP_WORDS = new Set([
 ]);
 
 function extractNormalizedTokens(text: string): string[] {
+  const folded = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const out: string[] = [];
   let start = -1;
-  for (let i = 0; i <= text.length; i += 1) {
-    const ch = i < text.length ? text.charCodeAt(i) : 32;
+  for (let i = 0; i <= folded.length; i += 1) {
+    const ch = i < folded.length ? folded.charCodeAt(i) : 32;
     const isAlnum =
       (ch >= 48 && ch <= 57) ||
       (ch >= 65 && ch <= 90) ||
       (ch >= 97 && ch <= 122) ||
-      ch === 95;
+      ch === 95 ||
+      (ch >= 0xc0 && /\p{L}/u.test(folded[i]));
     if (isAlnum) {
       if (start === -1) start = i;
     } else if (start !== -1) {
-      const tok = text.slice(start, i).toLowerCase();
+      const tok = folded.slice(start, i).toLowerCase();
       start = -1;
       if (tok.length >= 2 && !STOP_WORDS.has(tok)) {
         out.push(tok);

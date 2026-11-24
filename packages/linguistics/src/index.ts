@@ -8,3 +8,4 @@ export * from './tokenMetrics';
 export * from './localModelBridge';
 export * from './semanticIndex';
 export * from './cognitiveBenchmarks';
+export * from './odinBenchmarks';
