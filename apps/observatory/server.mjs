@@ -37,6 +37,7 @@ import {
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
   computeCognitiveBspTiling,
+  computeAdaptiveSleepSchedule,
   createActionRegistry,
   createEngine,
   createInMemoryStore,
@@ -53,20 +54,25 @@ import {
   getDefaultYggdrasilLexicon,
   getTemplateById,
   isConceptId,
+  isColdStorageCard,
   isLexicalConceptCard,
   isNuidOrLoreDirective,
   isReservedSigOrSystemRef,
   isSystemProtectedCard,
   listTemplateFields,
   listTemplates,
+  measureSleepCompounding,
   normalizeLexicalPos,
   parseCognitiveLidQueryDirective,
   reconcileCanon,
   resetDefaultYggdrasilLexicon,
   resolveSigil,
   resolveTemplateField,
+  reviveColdStorageCard,
+  runCoreSleepCycleStep,
   sanitizeWhisperTargetTitle,
   scanLexicalSeedAndGlossGaps,
+  searchColdStorageCards,
   validateCardFieldsAgainstTemplate,
   validateCardLinksAgainstTemplate,
   weaveNornFate,
@@ -510,7 +516,7 @@ function reindexWorldSemantics(force = false) {
     if (tgtRels.length < 12) tgtRels.push(`${src.title} ${rel}`);
   }
   for (const card of world.cards.values()) {
-    if (card.deleted) continue;
+    if (card.deleted || isColdStorageCard(card)) continue;
     const fieldText = Object.entries(card.fields ?? {})
       .filter(([k, v]) => !INTERNAL_SEMANTIC_FIELD_KEYS.has(k) && v !== undefined && v !== null && String(v).trim() !== '')
       .map(([k, v]) => `${k.replace(/_/g, ' ')} ${String(v)}`)
@@ -658,6 +664,15 @@ const sleepCycleRunner = {
     appendsApplied: 0,
     contradictionsFlagged: 0,
     newWhispersDiscovered: 0,
+    contextBuilt: 0,
+    confidenceRevisedUp: 0,
+    confidenceRevisedDown: 0,
+    tbdsSettled: 0,
+    cardsDiscovered: 0,
+    duplicatesMerged: 0,
+    coldStored: 0,
+    immuneBlocked: 0,
+    adaptiveDelayMs: SLEEP_CYCLE_DEFAULTS.defaultCooldownMs,
     lastWhisperId: null,
     lastWhisperLabel: null,
     lastBatchId: null,
@@ -1217,7 +1232,7 @@ function findCardByRef(world, ref) {
   const low = clean.toLowerCase();
   const folded = foldEntityName(clean);
   for (const card of world.cards.values()) {
-    if (card.deleted) continue;
+    if (card.deleted || isColdStorageCard(card)) continue;
     if (
       card.nuid.toLowerCase() === low ||
       card.title.trim().toLowerCase() === low ||
@@ -5197,6 +5212,21 @@ function getSleepCycleStatus(rawWhispers = null) {
   const capStatus = evaluateDatabaseCapStatus(dbUsage, sleepCycleRunner.caps);
   const lmMutex = getLoopbackLmMutexStatus();
   const qInfo = buildGroupedWhisperQueue(rawWhispers);
+  const adaptiveSchedule = computeAdaptiveSleepSchedule({
+    world,
+    activeWhispersCount: qInfo.queuedCount,
+    idleCycles: sleepCycleRunner.stats.idleCycles,
+    consecutiveErrors: sleepCycleRunner.stats.consecutiveErrors,
+    usage: dbUsage,
+    config: {
+      minCooldownMs: SLEEP_CYCLE_DEFAULTS.minCooldownMs,
+      maxCooldownMs: SLEEP_CYCLE_DEFAULTS.maxCooldownMs,
+      baseCooldownMs: sleepCycleRunner.cooldownMs,
+      maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
+      highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
+      caps: sleepCycleRunner.caps,
+    },
+  });
   return {
     running: sleepCycleRunner.running,
     inFlight: sleepCycleRunner.inFlight || lmMutex.inFlight,
@@ -5209,6 +5239,7 @@ function getSleepCycleStatus(rawWhispers = null) {
     modelName: sleepCycleRunner.modelName,
     passiveSynthesisMode: state.passiveSynthesisMode ?? 'manual',
     lmMutex,
+    adaptiveSchedule,
     whisperQueue: {
       queuedCount: qInfo.queuedCount,
       stagedCount: qInfo.stagedCount,
@@ -5356,7 +5387,37 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       return true;
     };
 
-    // Stage A: Fact-check & Reconcile current canon + staged whispers
+    // Stage A: Core 5-Job Sleep Consolidation & Canon Reconciliation
+    const coreSleep = runCoreSleepCycleStep({
+      engine: state.engine,
+      worldId: 'default',
+      lexicon,
+      commitPolicy: sleepCycleRunner.commitPolicy,
+      maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
+      highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
+      caps: sleepCycleRunner.caps,
+      usage: currentDbUsage(world),
+      cycleNumber: cycleNum,
+      observer,
+      role,
+    });
+    sleepCycleRunner.stats.contextBuilt += coreSleep.summary.contextBuilt;
+    sleepCycleRunner.stats.confidenceRevisedUp += coreSleep.summary.confidenceRevisedUp;
+    sleepCycleRunner.stats.confidenceRevisedDown += coreSleep.summary.confidenceRevisedDown;
+    sleepCycleRunner.stats.tbdsSettled += coreSleep.summary.tbdsSettled;
+    sleepCycleRunner.stats.cardsDiscovered += coreSleep.summary.cardsDiscovered;
+    sleepCycleRunner.stats.duplicatesMerged += coreSleep.summary.duplicatesMerged;
+    sleepCycleRunner.stats.coldStored += coreSleep.summary.coldStored;
+    sleepCycleRunner.stats.immuneBlocked += coreSleep.summary.immuneBlocked;
+    sleepCycleRunner.stats.linksAdded += coreSleep.summary.linksAdded;
+    sleepCycleRunner.stats.sigsUpdated += coreSleep.summary.reconcilerApplied;
+    sleepCycleRunner.stats.adaptiveDelayMs = coreSleep.schedule.nextCooldownMs;
+    if (coreSleep.appliedCount > 0) {
+      cycleActions += coreSleep.appliedCount;
+      if (coreSleep.batchId) sleepCycleRunner.stats.lastBatchId = coreSleep.batchId;
+      syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: false });
+    }
+
     const scanA = runCanonReconciliationScan(observer, role);
     const staleIds = scanA.proposals
       .filter((p) => p.kind === 'whisper_fact_check' && p.payload.whisperAction === 'dismiss_resolved')
@@ -5635,6 +5696,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       newlyContradicted,
       dequeuedWhisper,
       promotedWhisper,
+      coreSleep,
       reconcile: finalScanOut,
       status: postStatus,
     };
@@ -5908,7 +5970,30 @@ function scheduleNextSleepCycle(delayMs) {
       return;
     }
     if (sleepCycleRunner.running && !sleepCycleRunner.stopRequested) {
-      scheduleNextSleepCycle(sleepCycleRunner.cooldownMs);
+      const worldNow = state.engine.store.getWorld('default');
+      const dbUsageNow = currentDbUsage(worldNow);
+      const qNow = buildGroupedWhisperQueue();
+      const adaptive = computeAdaptiveSleepSchedule({
+        world: worldNow,
+        activeWhispersCount: qNow.queuedCount,
+        idleCycles: sleepCycleRunner.stats.idleCycles,
+        consecutiveErrors: sleepCycleRunner.stats.consecutiveErrors,
+        usage: dbUsageNow,
+        config: {
+          minCooldownMs: SLEEP_CYCLE_DEFAULTS.minCooldownMs,
+          maxCooldownMs: SLEEP_CYCLE_DEFAULTS.maxCooldownMs,
+          baseCooldownMs: sleepCycleRunner.cooldownMs,
+          maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
+          highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
+          caps: sleepCycleRunner.caps,
+        },
+      });
+      sleepCycleRunner.stats.adaptiveDelayMs = adaptive.nextCooldownMs;
+      if (adaptive.converged) {
+        stopSleepCycleRunner(adaptive.stopReason || 'Canon converged — adaptive sleep schedule resting');
+        return;
+      }
+      scheduleNextSleepCycle(adaptive.nextCooldownMs);
     }
   }, Math.max(250, delayMs));
 }
@@ -6530,7 +6615,7 @@ function buildOfflineGroundedReply({
   let provisionalCount = 0;
   if (isGapQuery) {
     for (const rawCard of world.cards.values()) {
-      if (rawCard.nuid === ROOT_ANCHOR_NUID) continue;
+      if (rawCard.nuid === ROOT_ANCHOR_NUID || rawCard.deleted || isColdStorageCard(rawCard)) continue;
       const visible = state.engine.queries.card.get({ nuid: rawCard.nuid, observer, role });
       if (!visible) continue;
       const fields = visible.fields ?? {};
@@ -10766,6 +10851,15 @@ const server = http.createServer(async (req, res) => {
           appendsApplied: 0,
           contradictionsFlagged: 0,
           newWhispersDiscovered: 0,
+          contextBuilt: 0,
+          confidenceRevisedUp: 0,
+          confidenceRevisedDown: 0,
+          tbdsSettled: 0,
+          cardsDiscovered: 0,
+          duplicatesMerged: 0,
+          coldStored: 0,
+          immuneBlocked: 0,
+          adaptiveDelayMs: sleepCycleRunner.cooldownMs,
           lastWhisperId: null,
           lastWhisperLabel: null,
           lastBatchId: null,
@@ -10797,6 +10891,66 @@ const server = http.createServer(async (req, res) => {
         whispers: rawWhispers,
         runner: getWhisperRunnerStatus(rawWhispers),
       });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/cold-storage') {
+      const world = state.engine.store.getWorld('default');
+      const q = String(url.searchParams.get('q') ?? '').trim();
+      const limit = Number(url.searchParams.get('limit') ?? 50);
+      const hits = searchColdStorageCards(world, q, Number.isFinite(limit) ? limit : 50);
+      sendJson(res, 200, { ok: true, count: hits.length, hits });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cold-storage/revive') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const nuid = String(body.nuid ?? '').trim();
+      if (!nuid) {
+        sendJson(res, 400, { ok: false, error: 'Missing required "nuid" to revive from cold storage.' });
+        return;
+      }
+      const actor = String(body.actor ?? 'creator:odin');
+      const revived = reviveColdStorageCard(state.engine, {
+        worldId: 'default',
+        nuid,
+        actor,
+        ...(body.restoredStatus === 'asserted' || body.restoredStatus === 'provisional'
+          ? { restoredStatus: body.restoredStatus }
+          : {}),
+      });
+      if (revived.ok) {
+        syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: false });
+      }
+      sendJson(res, revived.ok ? 200 : 404, {
+        ...revived,
+        state: buildStatePayload(actor, 'creator'),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/compounding') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const questions = Array.isArray(body.questions) ? body.questions : [];
+      if (questions.length === 0) {
+        sendJson(res, 400, { ok: false, error: 'Provide a non-empty "questions" array to measure compounding.' });
+        return;
+      }
+      const report = measureSleepCompounding({
+        engine: state.engine,
+        worldId: 'default',
+        lexicon: getDefaultYggdrasilLexicon(),
+        questions,
+        totalCycles: Number.isFinite(Number(body.totalCycles)) ? Number(body.totalCycles) : 4,
+        measureEvery: Number.isFinite(Number(body.measureEvery)) ? Number(body.measureEvery) : 2,
+        commitPolicy: body.commitPolicy === 'stage-review' ? 'stage-review' : 'auto-high-confidence',
+        observer: String(body.observer ?? 'odin:sleep-cycle'),
+        role: String(body.role ?? 'creator'),
+      });
+      if (body.commitPolicy !== 'stage-review') {
+        syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: false });
+      }
+      sendJson(res, 200, { ok: true, report });
       return;
     }
 
@@ -11273,7 +11427,7 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   return { reply, semanticHits, focalNuid };
 }
 
-export { runIngestion };
+export { runIngestion, server };
 
 if (process.env.ODIN_NO_LISTEN !== '1') {
   server.listen(PORT, HOST, () => {

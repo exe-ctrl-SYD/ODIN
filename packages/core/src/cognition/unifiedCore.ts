@@ -62,6 +62,11 @@ import {
   type SensoryProprioceptiveFrame,
 } from './sensoryProprioception';
 import { AiDirector, StoryletDeck, type SelectedStorylet } from './storylets';
+import {
+  runCoreSleepCycleStep,
+  type SleepCycleStepInput,
+  type SleepCycleStepResult,
+} from './sleepCycle';
 import { YggdrasilLexicalGraph, getDefaultYggdrasilLexicon } from './yggdrasilLexicalGraph';
 import { SpatialSystem, type SpatialRelationshipTriple } from '../time/systems/spatialGraph';
 import type { WorldRegistry } from '../time/worldRegistry';
@@ -232,6 +237,11 @@ export interface UnifiedCognitiveCore {
       actionRegistry?: ActionRegistry;
     },
   ): NornWeaveResult;
+  runSleepCycle(
+    input: Omit<SleepCycleStepInput, 'arena' | 'lexicon'> & {
+      lexicon?: YggdrasilLexicalGraph;
+    },
+  ): SleepCycleStepResult;
   getTelemetry(): UnifiedCoreTelemetry;
 }
 
@@ -900,6 +910,14 @@ export function createUnifiedCognitiveCore(
         ...opts,
         facts: mergedFacts,
         actionRegistry: opts.actionRegistry ?? actionRegistry,
+      });
+    },
+
+    runSleepCycle(input) {
+      return runCoreSleepCycleStep({
+        ...input,
+        arena,
+        lexicon: input.lexicon ?? lexicon,
       });
     },
 

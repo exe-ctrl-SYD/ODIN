@@ -22,4 +22,5 @@ export * from './cognitiveNode';
 export * from './yggdrasilLexicalGraph';
 export * from './canonReconciler';
 export * from './cognitiveIdeaSynthesizer';
+export * from './sleepCycle';
 export * from './unifiedCore';

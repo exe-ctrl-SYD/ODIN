@@ -1,0 +1,3154 @@
+// @target: /packages/core/src/cognition/sleepCycle.ts [new file] | @lang: typescript | @theory: Sleep Consolidation, Complementary Learning Systems & Epistemic Hygiene
+// @intent: Pure CPU-first adaptive Sleep Cycle in @workspace/core implementing 5 consolidation jobs, immune gating, non-destructive cold storage, and compounding learning measurement under the 96 MB heap budget.
+
+import type { LoreEngineInstance } from '../api/createEngine';
+import { ALCHEMICAL_MARKS, NexusRegistry, resolveSigil } from '../cards/nuid';
+import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
+import { getDefaultTemplateForSig } from '../cards/templateRegistry';
+import {
+  isLexicalConceptCard,
+  isReservedSigOrSystemRef,
+  isSystemProtectedCard,
+  sanitizeWhisperTargetTitle,
+} from '../knowledge/huginn/systemBoundaryGuard';
+import type { ObserverRole } from '../knowledge/huginn/chokePoint';
+import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
+import { FactArena, FactStatus } from './arena';
+import { reconcileCanon, type ReconciliationReport } from './canonReconciler';
+import {
+  entityIdentityKey,
+  evaluateMentionAgainstCardScopes,
+  extractContextCues,
+  foldEntityName,
+  isFullPersonalName,
+  mentionScope,
+  preferEntitySurface,
+  sigCompatibility,
+  uncertainSurfacePairs,
+} from './nameFold';
+import {
+  validateLmProposalAgainstProprioception,
+  type SensoryProprioceptiveFrame,
+} from './sensoryProprioception';
+import { getDefaultYggdrasilLexicon, type YggdrasilLexicalGraph } from './yggdrasilLexicalGraph';
+
+export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence';
+
+export type SleepJobKind =
+  | 'build_context'
+  | 'link_ideas'
+  | 'revise_confidence'
+  | 'discover_and_settle_tbd'
+  | 'merge_duplicates';
+
+export interface SleepImmuneCheckInput {
+  action:
+    | 'context'
+    | 'link'
+    | 'revise_confidence'
+    | 'promote_asserted'
+    | 'settle_tbd'
+    | 'discover_card'
+    | 'merge_duplicate';
+  targetNuid?: string;
+  targetTitle?: string;
+  sourceNuid?: string;
+  targetLinkNuid?: string;
+  relationshipType?: string;
+  sourceOrigin?: 'rule' | 'canon' | 'model' | 'user';
+  nextStatus?: string;
+  proprioceptionCheck?: {
+    frame: SensoryProprioceptiveFrame;
+    lmProposal: Record<string, unknown>;
+    stage?: 'bayes' | 'query';
+    declaredNodeIds?: readonly string[];
+  };
+}
+
+export interface SleepImmuneVerdict {
+  allowed: boolean;
+  severity: 'ok' | 'warn' | 'block';
+  reasons: string[];
+}
+
+export interface SleepProposal {
+  id: string;
+  job: SleepJobKind;
+  confidenceMilli: number;
+  summary: string;
+  targetNuid?: string;
+  targetTitle?: string;
+  secondaryNuid?: string;
+  safeToAutoApply: boolean;
+  applied: boolean;
+  blockedByImmune: boolean;
+  immuneVerdict: SleepImmuneVerdict;
+  detail?: Record<string, unknown>;
+}
+
+export interface SleepCycleCapConfig {
+  maxTotalCards: number;
+  maxTotalSynsets: number;
+  maxTotalLinks: number;
+  maxActiveWhispers: number;
+  heapGuardMb: number;
+}
+
+export interface SleepCycleUsageSnapshot {
+  cards: number;
+  synsets: number;
+  links: number;
+  whispers: number;
+  heapUsedMb: number;
+}
+
+export interface SleepCycleConfig {
+  minCooldownMs: number;
+  maxCooldownMs: number;
+  baseCooldownMs: number;
+  maxActionsPerCycle: number;
+  maxBurstActions: number;
+  highConfidenceThreshold: number;
+  convergeAfterIdleCycles: number;
+  maxConsecutiveErrors: number;
+  caps: SleepCycleCapConfig;
+}
+
+export const DEFAULT_SLEEP_CYCLE_CONFIG: SleepCycleConfig = {
+  minCooldownMs: 1500,
+  maxCooldownMs: 60_000,
+  baseCooldownMs: 6000,
+  maxActionsPerCycle: 12,
+  maxBurstActions: 16,
+  highConfidenceThreshold: 0.85,
+  convergeAfterIdleCycles: 3,
+  maxConsecutiveErrors: 3,
+  caps: {
+    maxTotalCards: 500,
+    maxTotalSynsets: 800,
+    maxTotalLinks: 2500,
+    maxActiveWhispers: 80,
+    heapGuardMb: 78,
+  },
+};
+
+export interface AdaptiveScheduleInput {
+  world: CoreWorldState;
+  activeWhispersCount?: number;
+  idleCycles?: number;
+  consecutiveErrors?: number;
+  usage?: Partial<SleepCycleUsageSnapshot>;
+  config?: Partial<SleepCycleConfig>;
+}
+
+export interface AdaptiveSleepSchedule {
+  shouldRun: boolean;
+  converged: boolean;
+  mode: 'burst' | 'steady' | 'backoff' | 'converged' | 'paused';
+  stopReason: string;
+  nextCooldownMs: number;
+  recommendedMaxActions: number;
+  workPressure: {
+    totalPressure: number;
+    activeCards: number;
+    coldCards: number;
+    tbdCards: number;
+    mergeCandidates: number;
+    disputedCards: number;
+    provisionalCards: number;
+    unlinkedCards: number;
+    activeWhispers: number;
+  };
+}
+
+export interface SleepCycleStepInput {
+  engine: LoreEngineInstance;
+  worldId?: string;
+  lexicon?: YggdrasilLexicalGraph;
+  arena?: FactArena;
+  commitPolicy?: SleepCycleCommitPolicy;
+  maxActionsPerCycle?: number;
+  highConfidenceThreshold?: number;
+  caps?: Partial<SleepCycleCapConfig>;
+  usage?: Partial<SleepCycleUsageSnapshot>;
+  cycleNumber?: number;
+  batchId?: string;
+  observer?: string;
+  role?: ObserverRole;
+  proprioceptionChecks?: ReadonlyArray<{
+    proposalIdPrefix?: string;
+    frame: SensoryProprioceptiveFrame;
+    lmProposal: Record<string, unknown>;
+    stage?: 'bayes' | 'query';
+    declaredNodeIds?: readonly string[];
+  }>;
+}
+
+export interface SleepCycleStepSummary {
+  contextBuilt: number;
+  linksAdded: number;
+  confidenceRevisedUp: number;
+  confidenceRevisedDown: number;
+  promotedToAsserted: number;
+  markedDisputed: number;
+  tbdsSettled: number;
+  cardsDiscovered: number;
+  duplicatesMerged: number;
+  coldStored: number;
+  immuneBlocked: number;
+  reconcilerApplied: number;
+  contradictionsDetected: number;
+  byJob: Record<SleepJobKind, number>;
+}
+
+export interface SleepCycleStepResult {
+  ok: boolean;
+  cycle: number;
+  commitPolicy: SleepCycleCommitPolicy;
+  batchId: string | null;
+  progressed: boolean;
+  appliedCount: number;
+  stagedCount: number;
+  blockedCount: number;
+  proposals: SleepProposal[];
+  summary: SleepCycleStepSummary;
+  schedule: AdaptiveSleepSchedule;
+  reconciliation: ReconciliationReport;
+  pausedReason?: string;
+}
+
+export interface SleepCycleRunInput extends Omit<SleepCycleStepInput, 'cycleNumber'> {
+  maxCycles?: number;
+  startCycle?: number;
+  convergeAfterIdleCycles?: number;
+  onStep?: (step: SleepCycleStepResult) => void;
+}
+
+export interface SleepCycleRunResult {
+  cyclesRun: number;
+  converged: boolean;
+  stopReason: string;
+  steps: SleepCycleStepResult[];
+  batchIds: string[];
+  totals: SleepCycleStepSummary;
+}
+
+export interface ColdStorageSearchHit {
+  nuid: string;
+  title: string;
+  sig: string;
+  coldReason: string;
+  mergedIntoNuid: string | null;
+  sourceDocs: string[];
+  aliases: string[];
+  snippet: string;
+  scoreMilli: number;
+}
+
+export interface CompoundingQuestion {
+  id: string;
+  prompt: string;
+  expectedKeywords?: readonly string[];
+  expectAbstain?: boolean;
+  forbiddenKeywords?: readonly string[];
+}
+
+export interface CompoundingAnswerRecord {
+  questionId: string;
+  answer: string;
+  abstained: boolean;
+  correct: boolean;
+  fabricated: boolean;
+  matchedNuids: string[];
+}
+
+export interface CompoundingCheckpoint {
+  cycle: number;
+  totalQuestions: number;
+  correctCount: number;
+  abstainedCount: number;
+  fabricatedCount: number;
+  accuracyMilli: number;
+  fabricationMilli: number;
+  abstentionMilli: number;
+  activeCardCount: number;
+  coldCount: number;
+  tbdCount: number;
+  linkCount: number;
+  mergeCandidateCount: number;
+  disputedCount: number;
+  meanConfidenceMilli: number;
+  answers: CompoundingAnswerRecord[];
+}
+
+export interface CompoundingMeasurementInput extends Omit<SleepCycleStepInput, 'cycleNumber' | 'commitPolicy'> {
+  questions: readonly CompoundingQuestion[];
+  totalCycles?: number;
+  measureEvery?: number;
+  checkpoints?: readonly number[];
+  commitPolicy?: SleepCycleCommitPolicy;
+  answerer?: (ctx: {
+    question: CompoundingQuestion;
+    world: CoreWorldState;
+    engine: LoreEngineInstance;
+    worldId: string;
+    observer: string;
+    role: ObserverRole;
+  }) => { answer: string; abstained?: boolean; matchedNuids?: string[] };
+}
+
+export interface CompoundingReport {
+  checkpoints: CompoundingCheckpoint[];
+  baseline: CompoundingCheckpoint;
+  final: CompoundingCheckpoint;
+  improved: boolean;
+  deltas: {
+    accuracyDeltaMilli: number;
+    fabricationDeltaMilli: number;
+    tbdDelta: number;
+    linkDelta: number;
+    mergeCandidateDelta: number;
+    coldDelta: number;
+    confidenceDeltaMilli: number;
+  };
+  steps: SleepCycleStepResult[];
+}
+
+const SLEEP_STOPWORDS: Set<string> = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'nor', 'yet', 'so', 'for', 'of', 'in', 'on', 'to', 'at', 'by', 'as',
+  'with', 'into', 'onto', 'over', 'under', 'through', 'between', 'within', 'without', 'above', 'below', 'near',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
+  'can', 'could', 'shall', 'should', 'may', 'might', 'must', 'this', 'that', 'these', 'those', 'it', 'its',
+  'they', 'them', 'their', 'we', 'our', 'he', 'she', 'his', 'her', 'who', 'whom', 'whose', 'which', 'what',
+  'when', 'where', 'why', 'how', 'each', 'every', 'some', 'any', 'both', 'many', 'more', 'most', 'other',
+  'such', 'same', 'very', 'also', 'just', 'then', 'than', 'only', 'even', 'here', 'there', 'during', 'after',
+  'before', 'since', 'while', 'about', 'against', 'among', 'around', 'because', 'figure', 'table', 'section',
+  'chapter', 'review', 'notes', 'summary', 'work', 'study', 'studies', 'paper', 'papers',
+  'fr' + 'om',
+]);
+
+const WRAPPER_ATTRIBUTION_NOUNS = new Set([
+  'work', 'works', 'view', 'views', 'idea', 'ideas', 'research', 'study', 'studies', 'experiment', 'experiments',
+  'writing', 'writings', 'note', 'notes', 'finding', 'findings', 'observation', 'observations', 'claim', 'claims',
+  'argument', 'arguments', 'remark', 'remarks', 'account', 'accounts', 'analysis', 'method', 'methods',
+  'according', 'statement', 'statements', 'description', 'descriptions', 'comment', 'comments', 'model', 'models',
+]);
+
+const ATTRIBUTION_VERBS = new Set([
+  'said', 'wrote', 'noted', 'found', 'argued', 'believed', 'claimed', 'observed', 'stated', 'reported', 'described',
+]);
+
+const PERSON_SIG_SET = new Set(['PER', 'CHA', 'NPC']);
+
+const DERIVED_ADJECTIVE_SUFFIXES = ['ian', 'ean', 'esque', 'ist'] as const;
+
+const RELATION_VERBS: ReadonlyArray<{
+  phrase: string;
+  rel: string;
+  axis: ContainmentAxis;
+}> = [
+  { phrase: 'associated with', rel: 'associated_with', axis: 'associative' },
+  { phrase: 'is a part of', rel: 'part_of', axis: 'compositional' },
+  { phrase: 'is part of', rel: 'part_of', axis: 'compositional' },
+  { phrase: 'part of', rel: 'part_of', axis: 'compositional' },
+  { phrase: 'is a kind of', rel: 'is_a', axis: 'taxonomic' },
+  { phrase: 'is a type of', rel: 'is_a', axis: 'taxonomic' },
+  { phrase: 'also known as', rel: 'alias_of', axis: 'associative' },
+  { phrase: 'discovered', rel: 'discovered', axis: 'causal' },
+  { phrase: 'developed', rel: 'developed', axis: 'causal' },
+  { phrase: 'demonstrated', rel: 'demonstrated', axis: 'causal' },
+  { phrase: 'proposed', rel: 'proposed', axis: 'causal' },
+  { phrase: 'coined', rel: 'coined', axis: 'causal' },
+  { phrase: 'founded', rel: 'founded', axis: 'causal' },
+  { phrase: 'invented', rel: 'invented', axis: 'causal' },
+  { phrase: 'created', rel: 'created', axis: 'causal' },
+  { phrase: 'studied', rel: 'studied', axis: 'associative' },
+  { phrase: 'investigated', rel: 'investigates', axis: 'associative' },
+  { phrase: 'causes', rel: 'causes', axis: 'causal' },
+  { phrase: 'triggers', rel: 'triggers', axis: 'causal' },
+  { phrase: 'enables', rel: 'enables', axis: 'causal' },
+  { phrase: 'inhibits', rel: 'inhibits', axis: 'causal' },
+  { phrase: 'opposes', rel: 'opposes', axis: 'causal' },
+  { phrase: 'extends', rel: 'extends', axis: 'taxonomic' },
+  { phrase: 'contains', rel: 'contains', axis: 'compositional' },
+  { phrase: 'uses', rel: 'uses', axis: 'associative' },
+  { phrase: 'relies on', rel: 'relies_on', axis: 'associative' },
+];
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function addToNullBucket<T>(map: Record<string, T[]>, key: string, item: T): void {
+  if (!key) return;
+  if (!hasOwn(map, key)) map[key] = [];
+  map[key].push(item);
+}
+
+function getNullBucket<T>(map: Record<string, T[]>, key: string): T[] {
+  return hasOwn(map, key) ? map[key] : [];
+}
+
+function isLetterOrDigitCode(cc: number): boolean {
+  return (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc >= 0xc0;
+}
+
+function isUpperCode(cc: number): boolean {
+  return (cc >= 65 && cc <= 90) || (cc >= 0xc0 && cc <= 0xd6) || (cc >= 0xd8 && cc <= 0xde);
+}
+
+function scanLowerWords(text: string): string[] {
+  const words: string[] = [];
+  if (!text) return words;
+  const len = text.length;
+  let start = -1;
+  for (let i = 0; i <= len; i += 1) {
+    const cc = i < len ? text.charCodeAt(i) : 0;
+    const isChar = i < len && (isLetterOrDigitCode(cc) || cc === 45 || cc === 39 || cc === 0x2019);
+    if (isChar) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      const raw = foldEntityName(text.slice(start, i)).replace(/^[-']+|[-']+$/g, '');
+      if (raw.length > 0) words.push(raw);
+      start = -1;
+    }
+  }
+  return words;
+}
+
+function tokenizeSurfaceWords(title: string): string[] {
+  const out: string[] = [];
+  if (!title) return out;
+  const len = title.length;
+  let start = -1;
+  for (let i = 0; i <= len; i += 1) {
+    const cc = i < len ? title.charCodeAt(i) : 0;
+    const isChar = i < len && (isLetterOrDigitCode(cc) || cc === 45 || cc === 39 || cc === 0x2019);
+    if (isChar) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      const slice = title.slice(start, i);
+      if (slice) out.push(slice);
+      start = -1;
+    }
+  }
+  return out;
+}
+
+function stripPossessiveWord(word: string): string {
+  const folded = foldEntityName(word);
+  if (folded.endsWith('\x27s') && folded.length > 2) return folded.slice(0, -2);
+  if (folded.endsWith('s\x27') && folded.length > 2) return folded.slice(0, -1);
+  return folded;
+}
+
+function singularizeSimple(folded: string): string {
+  if (!folded || folded.includes(' ')) return folded;
+  if (folded.endsWith('ies') && folded.length > 4) return `${folded.slice(0, -3)}y`;
+  if (folded.endsWith('es') && folded.length > 4 && !folded.endsWith('ses') && !folded.endsWith('tes')) {
+    return folded.slice(0, -2);
+  }
+  if (folded.endsWith('s') && !folded.endsWith('ss') && !folded.endsWith('us') && !folded.endsWith('is') && folded.length > 3) {
+    return folded.slice(0, -1);
+  }
+  return folded;
+}
+
+function pluralTailToSingular(title: string): string | null {
+  const words = tokenizeSurfaceWords(title);
+  if (words.length === 0) return null;
+  const lastRaw = words[words.length - 1];
+  const lastFold = stripPossessiveWord(lastRaw);
+  const sing = singularizeSimple(lastFold);
+  if (sing === lastFold) return null;
+  const head = words.slice(0, -1).map((w) => foldEntityName(w));
+  return [...head, sing].join(' ');
+}
+
+function extractDerivedStem(word: string): string | null {
+  const clean = stripPossessiveWord(word);
+  if (!clean || clean.includes(' ')) return null;
+  for (const suffix of DERIVED_ADJECTIVE_SUFFIXES) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length + 2) {
+      return clean.slice(0, -suffix.length);
+    }
+  }
+  return null;
+}
+
+function boundedEditDistanceOne(a: string, b: string): boolean {
+  const la = a.length;
+  const lb = b.length;
+  if (la < 5 || lb < 5) return false;
+  if (Math.abs(la - lb) > 1) return false;
+  if (a === b) return false;
+
+  if (la === lb) {
+    let diffs: number[] = [];
+    for (let i = 0; i < la; i += 1) {
+      if (a.charCodeAt(i) !== b.charCodeAt(i)) {
+        diffs.push(i);
+        if (diffs.length > 2) return false;
+      }
+    }
+    if (diffs.length === 1) return true;
+    if (diffs.length === 2) {
+      const [i, j] = diffs;
+      return j === i + 1 && a.charCodeAt(i) === b.charCodeAt(j) && a.charCodeAt(j) === b.charCodeAt(i);
+    }
+    return false;
+  }
+
+  const shorter = la < lb ? a : b;
+  const longer = la < lb ? b : a;
+  let si = 0;
+  let li = 0;
+  let skipped = false;
+  while (si < shorter.length && li < longer.length) {
+    if (shorter.charCodeAt(si) === longer.charCodeAt(li)) {
+      si += 1;
+      li += 1;
+    } else if (!skipped) {
+      skipped = true;
+      li += 1;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isBoilerplateContent(content: string): boolean {
+  const clean = String(content ?? '').trim();
+  if (!clean) return true;
+  if (/^Node introduced via edge reference\s+\x22[^\x22]*\x22\.?$/i.test(clean)) return true;
+  if (/^\[?(?:TBD|To Be Determined)(?::[^\]]*)?\]?\.?$/i.test(clean)) return true;
+  return false;
+}
+
+function splitPipeField(raw: unknown): string[] {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of txt.split('|')) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function listCardSourceDocs(card: CoreCardRecord): string[] {
+  const raw = String(card.fields?.source_docs ?? card.fields?.source_doc ?? '').trim();
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split('|')) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const low = clean.toLowerCase();
+    if (low === 'unknown' || low === 'none' || low === 'model' || low === 'llm') continue;
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push(clean);
+  }
+  return out;
+}
+
+function appendAttributedEvidenceText(
+  existingContent: string,
+  incomingContent: string,
+  sourceDoc: string,
+): string {
+  const cleanExisting = String(existingContent ?? '').trim();
+  const cleanIncoming = String(incomingContent ?? '').trim();
+  if (!cleanIncoming || isBoilerplateContent(cleanIncoming)) return cleanExisting;
+  const tag = sourceDoc ? `[${sourceDoc}] ` : '';
+  const candidate = cleanIncoming.startsWith('[') ? cleanIncoming : `${tag}${cleanIncoming}`;
+  if (!cleanExisting || isBoilerplateContent(cleanExisting)) return candidate;
+  const lowExisting = foldEntityName(cleanExisting);
+  const lowBody = foldEntityName(cleanIncoming.replace(/^\[[^\]]+\]\s*/, ''));
+  if (lowBody.length >= 12 && lowExisting.includes(lowBody.slice(0, Math.min(48, lowBody.length)))) {
+    return cleanExisting;
+  }
+  const combined = `${cleanExisting}\n${candidate}`;
+  return combined.length > 2400 ? combined.slice(0, 2400) : combined;
+}
+
+function cardReadableProse(card: CoreCardRecord): string {
+  const parts: string[] = [];
+  if (card.content && !isBoilerplateContent(card.content)) parts.push(card.content);
+  const fields = card.fields ?? {};
+  for (const k of Object.keys(fields)) {
+    if (!hasOwn(fields, k)) continue;
+    if (
+      k === 'status' ||
+      k === 'cold_storage' ||
+      k === 'cold_reason' ||
+      k === 'cold_merged_into' ||
+      k === 'cold_retired_at_tick' ||
+      k === 'confidence_milli' ||
+      k === 'source_doc' ||
+      k === 'source_docs' ||
+      k === 'source_start' ||
+      k === 'source_end' ||
+      k === 'merge_candidates' ||
+      k === 'rejected_merge_candidates' ||
+      k === 'sleep_context_cues' ||
+      k === 'sleep_context_summary' ||
+      k === 'sleep_confidence_log' ||
+      k === 'created_by' ||
+      k === 'discovered_by' ||
+      k === 'mention_count'
+    ) {
+      continue;
+    }
+    const v = fields[k];
+    if (typeof v === 'string' && v.trim() && !isBoilerplateContent(v)) {
+      parts.push(v.trim());
+    }
+  }
+  return parts.join(' ');
+}
+
+function parseConfidenceMilli(card: CoreCardRecord): number {
+  const raw = card.fields?.confidence_milli;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1000) return Math.round(parsed);
+  const st = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (st === 'tbd' || (card.tags ?? []).includes('tbd')) return 200;
+  if (st === 'disputed') return 350;
+  if (st === 'asserted') return 880;
+  return 500;
+}
+
+function isTbdCardRecord(card: CoreCardRecord): boolean {
+  const st = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (st === 'tbd') return true;
+  if (String(card.fields?.created_by ?? '').trim().toLowerCase() === 'edge' && st !== 'asserted' && st !== 'provisional') {
+    return true;
+  }
+  return (card.tags ?? []).some((t) => String(t).toLowerCase() === 'tbd') && st !== 'provisional' && st !== 'asserted';
+}
+
+const GENERIC_MERGE_TAGS = new Set([
+  'ingested', 'tbd', 'provisional', 'asserted', 'disputed', 'settled', 'concept', 'person',
+  'cpt', 'per', 'cha', 'lor', 'sleep-discovered', 'cold-storage', 'revived', 'incomplete',
+]);
+
+function domainTagsForCard(card: CoreCardRecord): string[] {
+  const out: string[] = [];
+  for (const tag of card.tags ?? []) {
+    const clean = String(tag ?? '').trim().toLowerCase();
+    if (!clean || GENERIC_MERGE_TAGS.has(clean)) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
+function buildActiveCardContextProfile(
+  card: CoreCardRecord,
+  world: CoreWorldState,
+): { sig?: string; scopes: string[]; fallbackCues: string[]; domainTags: string[] } {
+  const scopes: string[] = [];
+  for (const alias of world.nuidAliases.values()) {
+    if (alias.targetNuid === card.nuid && alias.scope) {
+      scopes.push(alias.scope);
+    }
+  }
+  const neighborTitles: string[] = [];
+  for (const link of world.links) {
+    const otherNuid =
+      link.sourceNuid === card.nuid ? link.targetNuid : link.targetNuid === card.nuid ? link.sourceNuid : null;
+    if (!otherNuid) continue;
+    const other = world.cards.get(otherNuid);
+    if (other && !other.deleted && !isColdStorageCard(other)) neighborTitles.push(other.title);
+  }
+  const domainTags = domainTagsForCard(card);
+  const prose = cardReadableProse(card);
+  const cues = [
+    ...domainTags,
+    ...extractContextCues(prose, card.title, 8),
+    ...splitCommaField(card.fields?.sleep_context_cues),
+  ];
+  return {
+    sig: card.sig,
+    scopes,
+    domainTags,
+    fallbackCues: [...neighborTitles, ...cues],
+  };
+}
+
+function splitCommaField(raw: unknown): string[] {
+  const s = String(raw ?? '').trim();
+  if (!s) return [];
+  return s
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Returns true if a card has been moved into non-destructive cold storage (still searchable, out of active recall). */
+export function isColdStorageCard(
+  card: Pick<CoreCardRecord, 'deleted' | 'tags' | 'fields'> | null | undefined,
+): boolean {
+  if (!card || card.deleted) return false;
+  const st = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (st === 'cold') return true;
+  const flag = card.fields?.cold_storage;
+  if (flag === true || String(flag ?? '').trim().toLowerCase() === 'true') return true;
+  return (card.tags ?? []).some((t) => String(t).trim().toLowerCase() === 'cold-storage');
+}
+
+/** Searches non-deleted cold-stored cards on demand by title, aliases, reason, and content. */
+export function searchColdStorageCards(
+  world: CoreWorldState,
+  query = '',
+  limit = 25,
+): ColdStorageSearchHit[] {
+  const maxHits = Math.max(1, Math.min(200, Math.round(limit)));
+  const qClean = foldEntityName(query);
+  const qWords = scanLowerWords(qClean).filter((w) => !SLEEP_STOPWORDS.has(w) && w.length >= 2);
+
+  const aliasesByTarget = new Map<string, string[]>();
+  for (const alias of world.nuidAliases.values()) {
+    if (!alias.targetNuid || !alias.surface) continue;
+    const list = aliasesByTarget.get(alias.targetNuid) ?? [];
+    if (!list.includes(alias.surface)) list.push(alias.surface);
+    aliasesByTarget.set(alias.targetNuid, list);
+  }
+
+  const hits: ColdStorageSearchHit[] = [];
+  for (const card of world.cards.values()) {
+    if (!isColdStorageCard(card)) continue;
+    const aliases = aliasesByTarget.get(card.nuid) ?? [];
+    const coldReason = String(card.fields?.cold_reason ?? '').trim();
+    const mergedInto = card.fields?.cold_merged_into ? String(card.fields.cold_merged_into).trim() : null;
+    const sourceDocs = listCardSourceDocs(card);
+    const haystack = foldEntityName(
+      `${card.title} ${aliases.join(' ')} ${coldReason} ${card.content ?? ''} ${sourceDocs.join(' ')}`,
+    );
+
+    let scoreMilli = 0;
+    if (!qClean) {
+      scoreMilli = 500;
+    } else if (foldEntityName(card.title) === qClean) {
+      scoreMilli = 1000;
+    } else if (haystack.includes(qClean)) {
+      scoreMilli = 850;
+    } else if (qWords.length > 0) {
+      let matched = 0;
+      for (const w of qWords) {
+        if (haystack.includes(w)) matched += 1;
+      }
+      if (matched > 0) {
+        scoreMilli = Math.round((matched * 700) / qWords.length);
+      }
+    }
+
+    if (scoreMilli <= 0) continue;
+    hits.push({
+      nuid: card.nuid,
+      title: card.title,
+      sig: card.sig,
+      coldReason,
+      mergedIntoNuid: mergedInto,
+      sourceDocs,
+      aliases,
+      snippet: String(card.content ?? '').trim().slice(0, 220),
+      scoreMilli,
+    });
+  }
+
+  hits.sort((a, b) => b.scoreMilli - a.scoreMilli || a.title.localeCompare(b.title));
+  return hits.slice(0, maxHits);
+}
+
+/** Moves a card back from cold storage into active working memory without losing its history or provenance. */
+export function reviveColdStorageCard(
+  engine: LoreEngineInstance,
+  params: {
+    worldId?: string;
+    nuid: string;
+    actor?: string;
+    batchId?: string;
+    restoredStatus?: 'provisional' | 'asserted';
+  },
+): { ok: boolean; card?: CoreCardRecord | null; batchId?: string; error?: string } {
+  const worldId = params.worldId ?? 'default';
+  const actor = params.actor ?? 'creator:odin';
+  const world = engine.store.getWorld(worldId);
+  const existing = world.cards.get(params.nuid);
+  if (!existing || existing.deleted) {
+    return { ok: false, error: `Card "${params.nuid}" does not exist or is deleted.` };
+  }
+  if (!isColdStorageCard(existing)) {
+    return { ok: true, card: existing };
+  }
+  const batchId = params.batchId ?? `revive-${world.tick}`;
+  const restoredStatus = params.restoredStatus ?? 'provisional';
+  const nextTags = (existing.tags ?? []).filter((t) => String(t).toLowerCase() !== 'cold-storage');
+  if (!nextTags.includes('revived')) nextTags.push('revived');
+
+  const updated = engine.commands.card.update({
+    worldId,
+    actor,
+    nuid: existing.nuid,
+    batchId,
+    mode: 'discovery',
+    patch: {
+      tags: nextTags,
+      fields: {
+        status: restoredStatus,
+        cold_storage: 'false',
+        revived_at_tick: String(world.tick),
+      },
+    },
+  });
+  return { ok: Boolean(updated), card: updated, batchId };
+}
+
+/**
+ * Checks every proposed Sleep Cycle mutation against boundary protections, provenance rules,
+ * contradiction status, identity-by-context compatibility, and proprioception verification.
+ */
+export function evaluateSleepImmuneGate(
+  input: SleepImmuneCheckInput,
+  world: CoreWorldState,
+): SleepImmuneVerdict {
+  const reasons: string[] = [];
+
+  if (input.targetNuid) {
+    const targetCard = world.cards.get(input.targetNuid);
+    if (isSystemProtectedCard(targetCard)) {
+      reasons.push(`System-protected card "${input.targetNuid}" cannot be modified by Sleep Cycle.`);
+    }
+  }
+
+  if (input.targetTitle && (input.action === 'discover_card' || input.action === 'settle_tbd')) {
+    const cleanTitle = input.targetTitle.trim();
+    if (!cleanTitle || cleanTitle.length < 2) {
+      reasons.push('Candidate card title is too short.');
+    } else if (isReservedSigOrSystemRef(cleanTitle, { strictUppercaseSig: true })) {
+      reasons.push(`Title "${cleanTitle}" is a reserved Odin SIG/Pantheon/LoreScript identifier.`);
+    } else if (SLEEP_STOPWORDS.has(foldEntityName(cleanTitle))) {
+      reasons.push(`Title "${cleanTitle}" is a stopword/function word.`);
+    }
+  }
+
+  if (input.proprioceptionCheck) {
+    const propRes = validateLmProposalAgainstProprioception(
+      input.proprioceptionCheck.frame,
+      input.proprioceptionCheck.lmProposal,
+      {
+        ...(input.proprioceptionCheck.stage ? { stage: input.proprioceptionCheck.stage } : {}),
+        ...(input.proprioceptionCheck.declaredNodeIds
+          ? { declaredNodeIds: input.proprioceptionCheck.declaredNodeIds }
+          : {}),
+      },
+    );
+    if (!propRes.ok) {
+      reasons.push(propRes.diagnostic || 'Proprioceptive reflex guard rejected proposal.');
+    }
+  }
+
+  if (input.action === 'promote_asserted' || (input.sourceOrigin === 'model' && input.nextStatus === 'asserted')) {
+    const card = input.targetNuid ? world.cards.get(input.targetNuid) : undefined;
+    if (!card || card.deleted || isColdStorageCard(card)) {
+      reasons.push('Target card is missing or inactive.');
+    } else {
+      const st = String(card.fields?.status ?? '').trim().toLowerCase();
+      if (st === 'disputed' || String(card.fields?.contradiction_flag ?? '') === 'true') {
+        reasons.push(`Card "${card.title}" carries unresolved contradictions.`);
+      }
+      const docs = listCardSourceDocs(card);
+      const hasSpan = Number(card.fields?.source_start ?? -1) >= 0 && Number(card.fields?.source_end ?? -1) >= 0;
+      const prose = cardReadableProse(card);
+      const activeLinks = world.links.filter(
+        (l) => l.sourceNuid === card.nuid || l.targetNuid === card.nuid,
+      ).length;
+      const grounded =
+        docs.length >= 2 ||
+        (docs.length >= 1 && (hasSpan || prose.length >= 25 || activeLinks >= 1));
+      if (!grounded) {
+        reasons.push(`Card "${card.title}" lacks grounded source provenance for asserted promotion.`);
+      }
+    }
+  }
+
+  if (input.action === 'link') {
+    if (!input.sourceNuid || !input.targetLinkNuid) {
+      reasons.push('Link requires both sourceNuid and targetLinkNuid.');
+    } else if (input.sourceNuid === input.targetLinkNuid) {
+      reasons.push('Self-loop links are prohibited.');
+    } else {
+      const src = world.cards.get(input.sourceNuid);
+      const tgt = world.cards.get(input.targetLinkNuid);
+      if (!src || src.deleted || isColdStorageCard(src) || !tgt || tgt.deleted || isColdStorageCard(tgt)) {
+        reasons.push('Link endpoint does not exist in active canon.');
+      } else if (isSystemProtectedCard(src) || isSystemProtectedCard(tgt)) {
+        reasons.push('Cannot link directly to system-protected cards.');
+      } else {
+        const relNorm = String(input.relationshipType ?? '').trim().toLowerCase();
+        const dup = world.links.some(
+          (l) =>
+            l.sourceNuid === input.sourceNuid &&
+            l.targetNuid === input.targetLinkNuid &&
+            (!relNorm || String(l.relationshipType ?? '').trim().toLowerCase() === relNorm),
+        );
+        if (dup) {
+          reasons.push('Duplicate link already exists.');
+        }
+      }
+    }
+  }
+
+  if (input.action === 'merge_duplicate') {
+    const src = input.sourceNuid ? world.cards.get(input.sourceNuid) : undefined;
+    const tgt = input.targetNuid ? world.cards.get(input.targetNuid) : undefined;
+    if (!src || src.deleted || isColdStorageCard(src) || !tgt || tgt.deleted || isColdStorageCard(tgt)) {
+      reasons.push('Merge source or target is inactive or missing.');
+    } else if (src.nuid === tgt.nuid) {
+      reasons.push('Cannot merge a card into itself.');
+    } else if (isSystemProtectedCard(src) || isSystemProtectedCard(tgt)) {
+      reasons.push('System-protected cards cannot participate in duplicate merges.');
+    } else {
+      const compat = sigCompatibility(src.sig, tgt.sig);
+      if (compat === 'conflict' && !isTbdCardRecord(src)) {
+        reasons.push(`SIG conflict prevents merge: ${src.sig} ("${src.title}") vs ${tgt.sig} ("${tgt.title}").`);
+      } else {
+        const srcProf = buildActiveCardContextProfile(src, world);
+        const tgtProf = buildActiveCardContextProfile(tgt, world);
+        const rel = evaluateMentionAgainstCardScopes(
+          { sig: isTbdCardRecord(src) ? tgt.sig : src.sig, contextCues: srcProf.fallbackCues },
+          { sig: tgtProf.sig, scopes: tgtProf.scopes, fallbackCues: tgtProf.fallbackCues },
+        );
+        if (rel === 'conflict') {
+          const sameIdentityName = entityIdentityKey(src.title) === entityIdentityKey(tgt.title);
+          const srcDocs = listCardSourceDocs(src);
+          const tgtDocs = new Set(listCardSourceDocs(tgt).map((d) => d.toLowerCase()));
+          const sharesSourceDoc = srcDocs.some((d) => tgtDocs.has(d.toLowerCase()));
+          const tagsConflict =
+            srcProf.domainTags.length > 0 &&
+            tgtProf.domainTags.length > 0 &&
+            !srcProf.domainTags.some((t) => tgtProf.domainTags.includes(t));
+          const scopesConflict =
+            srcProf.scopes.length > 0 &&
+            tgtProf.scopes.length > 0 &&
+            !srcProf.scopes.some((s) => tgtProf.scopes.includes(s));
+
+          // Identical names (e.g., cognitive vs optical "Reflection") must never merge on conflict;
+          // morphological variants (plural/typo/phrase/fragment) are blocked when tags, scopes, or docs disagree.
+          if (sameIdentityName || tagsConflict || scopesConflict || !sharesSourceDoc) {
+            reasons.push(`Context conflict between "${src.title}" and "${tgt.title}" — keep identities separate.`);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    allowed: reasons.length === 0,
+    severity: reasons.length === 0 ? 'ok' : 'block',
+    reasons,
+  };
+}
+
+/**
+ * Computes an adaptive cadence & burst batch size based on unsettled work pressure,
+ * idle streak convergence, circuit-breaker errors, and 96 MB heap headroom.
+ */
+export function computeAdaptiveSleepSchedule(input: AdaptiveScheduleInput): AdaptiveSleepSchedule {
+  const cfg: SleepCycleConfig = {
+    ...DEFAULT_SLEEP_CYCLE_CONFIG,
+    ...(input.config ?? {}),
+    caps: {
+      ...DEFAULT_SLEEP_CYCLE_CONFIG.caps,
+      ...(input.config?.caps ?? {}),
+    },
+  };
+  const world = input.world;
+  const idleCycles = Math.max(0, Math.trunc(input.idleCycles ?? 0));
+  const consecutiveErrors = Math.max(0, Math.trunc(input.consecutiveErrors ?? 0));
+
+  let activeWhispers = input.activeWhispersCount;
+  if (activeWhispers === undefined) {
+    activeWhispers = 0;
+    for (const w of world.whispers.values()) {
+      if (w && !w.dismissed) activeWhispers += 1;
+    }
+  }
+
+  const linkedSet = new Set<string>();
+  for (const link of world.links) {
+    linkedSet.add(link.sourceNuid);
+    linkedSet.add(link.targetNuid);
+  }
+
+  let activeCards = 0;
+  let coldCards = 0;
+  let tbdCards = 0;
+  let mergeCandidates = 0;
+  let disputedCards = 0;
+  let provisionalCards = 0;
+  let unlinkedCards = 0;
+
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted) continue;
+    if (isColdStorageCard(card)) {
+      coldCards += 1;
+      continue;
+    }
+    if (isSystemProtectedCard(card)) continue;
+    activeCards += 1;
+    const st = String(card.fields?.status ?? '').trim().toLowerCase();
+    if (isTbdCardRecord(card)) tbdCards += 1;
+    else if (st === 'disputed') disputedCards += 1;
+    else if (st === 'provisional') provisionalCards += 1;
+    if (String(card.fields?.merge_candidates ?? '').trim().length > 0) mergeCandidates += 1;
+    if (!linkedSet.has(card.nuid)) unlinkedCards += 1;
+  }
+
+  const totalPressure =
+    tbdCards * 3 +
+    mergeCandidates * 3 +
+    disputedCards * 2 +
+    provisionalCards +
+    unlinkedCards +
+    activeWhispers;
+
+  const workPressure = {
+    totalPressure,
+    activeCards,
+    coldCards,
+    tbdCards,
+    mergeCandidates,
+    disputedCards,
+    provisionalCards,
+    unlinkedCards,
+    activeWhispers,
+  };
+
+  const heapMb = Number(input.usage?.heapUsedMb ?? 0);
+  if (Number.isFinite(heapMb) && heapMb >= cfg.caps.heapGuardMb) {
+    return {
+      shouldRun: false,
+      converged: false,
+      mode: 'paused',
+      stopReason: `Heap guard reached (${heapMb} MB >= ${cfg.caps.heapGuardMb} MB)`,
+      nextCooldownMs: cfg.maxCooldownMs,
+      recommendedMaxActions: 0,
+      workPressure,
+    };
+  }
+
+  if (consecutiveErrors >= cfg.maxConsecutiveErrors) {
+    return {
+      shouldRun: false,
+      converged: false,
+      mode: 'paused',
+      stopReason: `Circuit breaker paused after ${consecutiveErrors} consecutive errors`,
+      nextCooldownMs: cfg.maxCooldownMs,
+      recommendedMaxActions: 0,
+      workPressure,
+    };
+  }
+
+  if (idleCycles >= cfg.convergeAfterIdleCycles) {
+    return {
+      shouldRun: false,
+      converged: true,
+      mode: 'converged',
+      stopReason: `Canon converged after ${idleCycles} idle cycles`,
+      nextCooldownMs: cfg.maxCooldownMs,
+      recommendedMaxActions: 0,
+      workPressure,
+    };
+  }
+
+  if (idleCycles > 0 && totalPressure <= 1) {
+    const exp = Math.min(6, idleCycles);
+    const delay = Math.min(cfg.maxCooldownMs, cfg.baseCooldownMs * (1 << exp));
+    return {
+      shouldRun: true,
+      converged: false,
+      mode: 'backoff',
+      stopReason: '',
+      nextCooldownMs: delay,
+      recommendedMaxActions: Math.max(2, Math.min(cfg.maxActionsPerCycle, 4)),
+      workPressure,
+    };
+  }
+
+  if (totalPressure >= 10) {
+    const burst = Math.min(
+      cfg.maxBurstActions,
+      Math.max(cfg.maxActionsPerCycle, Math.ceil(totalPressure / 3)),
+    );
+    return {
+      shouldRun: true,
+      converged: false,
+      mode: 'burst',
+      stopReason: '',
+      nextCooldownMs: cfg.minCooldownMs,
+      recommendedMaxActions: burst,
+      workPressure,
+    };
+  }
+
+  const steadyActions =
+    totalPressure > 0
+      ? Math.max(2, Math.min(cfg.maxActionsPerCycle, Math.ceil(totalPressure / 2) + 2))
+      : Math.min(cfg.maxActionsPerCycle, 4);
+  const steadyDelay =
+    idleCycles > 0
+      ? Math.min(cfg.maxCooldownMs, cfg.baseCooldownMs * (1 << Math.min(4, idleCycles)))
+      : cfg.baseCooldownMs;
+
+  return {
+    shouldRun: true,
+    converged: false,
+    mode: idleCycles > 0 ? 'backoff' : 'steady',
+    stopReason: '',
+    nextCooldownMs: steadyDelay,
+    recommendedMaxActions: steadyActions,
+    workPressure,
+  };
+}
+
+function allocateDeterministicSleepNuid(
+  world: CoreWorldState,
+  sig: string,
+  title: string,
+): string {
+  const registry = new NexusRegistry();
+  for (const c of world.cards.values()) {
+    try {
+      registry.registerExplicit(c.nuid);
+    } catch {
+      // ignore non-standard ids such as CONCEPT:*
+    }
+  }
+  for (const retired of world.settings.retiredNuids ?? []) {
+    try {
+      registry.registerExplicit(retired);
+    } catch {
+      // ignore
+    }
+  }
+  for (const aliasNuid of world.nuidAliases.keys()) {
+    try {
+      registry.registerExplicit(aliasNuid);
+    } catch {
+      // ignore
+    }
+  }
+  const safeSig = resolveSigil(sig || 'CPT');
+  if (world.settings.markSet.length > 0) {
+    registry.setWorldMarkSequence('ODIN', world.settings.markSet);
+  } else {
+    registry.setWorldMarkSequence('ODIN', ALCHEMICAL_MARKS);
+  }
+  return registry.register('ODIN', safeSig, title, 'ODIN');
+}
+
+function makeUniqueLinkId(world: CoreWorldState, prefix: string, cycleNum: number): string {
+  const base = `${prefix}-c${cycleNum}`;
+  let idx = world.links.length + 1;
+  while (world.links.some((l) => l.id === `${base}-${idx}`)) {
+    idx += 1;
+  }
+  return `${base}-${idx}`;
+}
+
+function createEmptySummary(): SleepCycleStepSummary {
+  return {
+    contextBuilt: 0,
+    linksAdded: 0,
+    confidenceRevisedUp: 0,
+    confidenceRevisedDown: 0,
+    promotedToAsserted: 0,
+    markedDisputed: 0,
+    tbdsSettled: 0,
+    cardsDiscovered: 0,
+    duplicatesMerged: 0,
+    coldStored: 0,
+    immuneBlocked: 0,
+    reconcilerApplied: 0,
+    contradictionsDetected: 0,
+    byJob: {
+      build_context: 0,
+      link_ideas: 0,
+      revise_confidence: 0,
+      discover_and_settle_tbd: 0,
+      merge_duplicates: 0,
+    },
+  };
+}
+
+interface DiscoveredCompoundCandidate {
+  title: string;
+  key: string;
+  words: string[];
+  occurrences: number;
+  supportingNuids: string[];
+  sourceDocs: string[];
+  evidence: string;
+}
+
+function findMultiWordConceptCandidates(
+  activeCards: readonly CoreCardRecord[],
+): DiscoveredCompoundCandidate[] {
+  const existingTitles = new Set<string>(activeCards.map((c) => entityIdentityKey(c.title)));
+  const singleWordCards = new Set<string>();
+  for (const c of activeCards) {
+    const key = entityIdentityKey(c.title);
+    if (key && !key.includes(' ')) singleWordCards.add(key);
+  }
+
+  const bucket = Object.create(null) as Record<
+    string,
+    {
+      bestSurface: string;
+      words: string[];
+      occurrences: number;
+      cardSet: Set<string>;
+      docSet: Set<string>;
+      evidence: string;
+    }
+  >;
+
+  const recordPhrase = (
+    phraseTokens: string[],
+    card: CoreCardRecord,
+    sentence: string,
+  ): void => {
+    if (phraseTokens.length < 2 || phraseTokens.length > 3) return;
+    const rawSurface = phraseTokens.join(' ');
+    const sanitized = sanitizeWhisperTargetTitle(rawSurface);
+    if (!sanitized) return;
+    const key = entityIdentityKey(sanitized);
+    if (!key || existingTitles.has(key)) return;
+    const foldedWords = key.split(' ').filter(Boolean);
+    if (foldedWords.length < 2) return;
+    if (foldedWords.some((w) => SLEEP_STOPWORDS.has(w) || w.length < 3)) return;
+    if (isReservedSigOrSystemRef(sanitized, { strictUppercaseSig: true })) return;
+
+    if (!hasOwn(bucket, key)) {
+      bucket[key] = {
+        bestSurface: sanitized,
+        words: foldedWords,
+        occurrences: 0,
+        cardSet: new Set<string>(),
+        docSet: new Set<string>(),
+        evidence: sentence.slice(0, 260),
+      };
+    }
+    const rec = bucket[key];
+    rec.bestSurface = preferEntitySurface(rec.bestSurface, sanitized);
+    rec.occurrences += 1;
+    rec.cardSet.add(card.nuid);
+    for (const d of listCardSourceDocs(card)) rec.docSet.add(d);
+    if (sentence.length > rec.evidence.length) rec.evidence = sentence.slice(0, 260);
+  };
+
+  for (const card of activeCards) {
+    const prose = cardReadableProse(card);
+    if (!prose) continue;
+    let pos = 0;
+    const len = prose.length;
+    while (pos < len) {
+      let nextEnd = prose.length;
+      for (const sep of ['.', '!', '?', '\n']) {
+        const idx = prose.indexOf(sep, pos);
+        if (idx !== -1 && idx < nextEnd) nextEnd = idx;
+      }
+      const sentence = prose.slice(pos, nextEnd).trim();
+      pos = nextEnd + 1;
+      if (!sentence) continue;
+
+      const words = tokenizeSurfaceWords(sentence);
+      let capRun: string[] = [];
+      for (let i = 0; i <= words.length; i += 1) {
+        const w = i < words.length ? words[i] : '';
+        const clean = w.replace(/^[^\p{L}0-9]+|[^\p{L}0-9]+$/gu, '');
+        const cc = clean.length > 0 ? clean.charCodeAt(0) : 0;
+        const low = foldEntityName(clean);
+        const isCapWord =
+          clean.length >= 2 &&
+          isUpperCode(cc) &&
+          !SLEEP_STOPWORDS.has(low) &&
+          !ATTRIBUTION_VERBS.has(low);
+        if (isCapWord && capRun.length < 3) {
+          capRun.push(clean);
+        } else {
+          if (capRun.length >= 2) {
+            recordPhrase(capRun, card, sentence);
+          }
+          capRun = [];
+        }
+      }
+    }
+  }
+
+  const out: DiscoveredCompoundCandidate[] = [];
+  for (const key of Object.keys(bucket)) {
+    if (!hasOwn(bucket, key)) continue;
+    const rec = bucket[key];
+    const bridgesFragments = rec.words.filter((w) => singleWordCards.has(w)).length >= 2;
+    if (rec.cardSet.size >= 2 || rec.occurrences >= 2 || bridgesFragments) {
+      out.push({
+        title: rec.bestSurface,
+        key,
+        words: rec.words,
+        occurrences: rec.occurrences,
+        supportingNuids: Array.from(rec.cardSet),
+        sourceDocs: Array.from(rec.docSet),
+        evidence: rec.evidence,
+      });
+    }
+  }
+  out.sort((a, b) => b.occurrences - a.occurrences || a.title.localeCompare(b.title));
+  return out;
+}
+
+function classifyPhraseCardRelationToPerson(
+  phraseTitle: string,
+  personCard: CoreCardRecord,
+): 'none' | 'wrapper_duplicate' | 'derived_concept' {
+  const personFold = entityIdentityKey(personCard.title);
+  const phraseWords = tokenizeSurfaceWords(phraseTitle).map(stripPossessiveWord).filter(Boolean);
+  if (phraseWords.length < 2 || !personFold) return 'none';
+
+  const personWords = personFold.split(' ').filter(Boolean);
+  const surname = personWords[personWords.length - 1] ?? '';
+  if (!surname || surname.length < 3) return 'none';
+
+  let matchesPerson = false;
+  let matchesDerivedPerson = false;
+  const remainingWords: string[] = [];
+
+  for (let i = 0; i < phraseWords.length; i += 1) {
+    const w = phraseWords[i];
+    if (personWords.includes(w)) {
+      matchesPerson = true;
+      continue;
+    }
+    const derived = extractDerivedStem(w);
+    if (derived && derived === surname) {
+      matchesDerivedPerson = true;
+      continue;
+    }
+    if (!SLEEP_STOPWORDS.has(w) && !ATTRIBUTION_VERBS.has(w)) {
+      remainingWords.push(w);
+    }
+  }
+
+  if (!matchesPerson && !matchesDerivedPerson) return 'none';
+  if (remainingWords.length === 0) return 'wrapper_duplicate';
+  if (matchesPerson && remainingWords.every((w) => WRAPPER_ATTRIBUTION_NOUNS.has(w))) {
+    return 'wrapper_duplicate';
+  }
+  return 'derived_concept';
+}
+
+function detectCardContradictions(
+  world: CoreWorldState,
+  activeCards: readonly CoreCardRecord[],
+  reconcileContraNuids: ReadonlySet<string>,
+): Map<string, string[]> {
+  const reasonsByNuid = new Map<string, string[]>();
+  const addReason = (nuid: string, reason: string): void => {
+    const list = reasonsByNuid.get(nuid) ?? [];
+    if (!list.includes(reason)) list.push(reason);
+    reasonsByNuid.set(nuid, list);
+  };
+
+  for (const nuid of reconcileContraNuids) {
+    addReason(nuid, 'antonym_sig_conflict');
+  }
+
+  const byIdentity = Object.create(null) as Record<string, CoreCardRecord[]>;
+  for (const card of activeCards) {
+    if (card.fields?.contradiction_flag === 'true' || card.fields?.contradiction_flag === true) {
+      addReason(card.nuid, 'explicit_contradiction_flag');
+    }
+    if (String(card.fields?.status ?? '').toLowerCase() === 'disputed') {
+      addReason(card.nuid, 'marked_disputed');
+    }
+
+    const prose = cardReadableProse(card);
+    if (
+      /\bnot\b/i.test(prose) &&
+      /\b(?:contradict|disputed|refuted|inconsistent|conflicting)\b/i.test(prose)
+    ) {
+      addReason(card.nuid, 'prose_dispute_cue');
+    }
+
+    const key = entityIdentityKey(card.title);
+    if (key) addToNullBucket(byIdentity, key, card);
+  }
+
+  const SKIP_CONF_KEYS = new Set([
+    'status', 'confidence_milli', 'source_doc', 'source_docs', 'source_start', 'source_end',
+    'mention_count', 'merge_candidates', 'rejected_merge_candidates', 'cold_storage', 'cold_reason',
+    'cold_merged_into', 'sleep_context_cues', 'sleep_context_summary', 'sleep_confidence_log',
+    'created_by', 'discovered_by', 'nexus_uid',
+  ]);
+
+  for (const key of Object.keys(byIdentity)) {
+    if (!hasOwn(byIdentity, key)) continue;
+    const group = byIdentity[key];
+    if (group.length < 2) continue;
+    for (let i = 0; i < group.length; i += 1) {
+      for (let j = i + 1; j < group.length; j += 1) {
+        const a = group[i];
+        const b = group[j];
+        const rel = evaluateMentionAgainstCardScopes(
+          { sig: a.sig, contextCues: buildActiveCardContextProfile(a, world).fallbackCues },
+          buildActiveCardContextProfile(b, world),
+        );
+        if (rel === 'conflict') continue; // Separate entities with same name, not contradicting beliefs about same entity
+        const fa = a.fields ?? {};
+        const fb = b.fields ?? {};
+        for (const fk of Object.keys(fa)) {
+          if (SKIP_CONF_KEYS.has(fk) || !hasOwn(fb, fk)) continue;
+          const va = String(fa[fk] ?? '').trim().toLowerCase();
+          const vb = String(fb[fk] ?? '').trim().toLowerCase();
+          if (va && vb && va !== vb && va !== '[tbd]' && vb !== '[tbd]') {
+            const msg = `Conflicting value for field "${fk}": "${va}" vs "${vb}"`;
+            addReason(a.nuid, msg);
+            addReason(b.nuid, msg);
+          }
+        }
+      }
+    }
+  }
+
+  return reasonsByNuid;
+}
+
+function rewireLinksOnMerge(
+  engine: LoreEngineInstance,
+  worldId: string,
+  sourceNuid: string,
+  survivorNuid: string,
+  actor: string,
+  batchId: string,
+): number {
+  const world = engine.store.getWorld(worldId);
+  const existingKeys = new Set<string>(
+    world.links.map((l) => `${l.sourceNuid}::${l.targetNuid}::${String(l.relationshipType ?? '').toLowerCase()}`),
+  );
+  const incident = world.links
+    .filter((l) => l.sourceNuid === sourceNuid || l.targetNuid === sourceNuid)
+    .map((l) => ({ ...l }));
+
+  let rewired = 0;
+  for (const lnk of incident) {
+    const nextSrc = lnk.sourceNuid === sourceNuid ? survivorNuid : lnk.sourceNuid;
+    const nextTgt = lnk.targetNuid === sourceNuid ? survivorNuid : lnk.targetNuid;
+    if (nextSrc === nextTgt) {
+      engine.commands.link.delete({ worldId, actor, id: lnk.id, batchId });
+      continue;
+    }
+    const key = `${nextSrc}::${nextTgt}::${String(lnk.relationshipType ?? '').toLowerCase()}`;
+    if (existingKeys.has(key)) {
+      engine.commands.link.delete({ worldId, actor, id: lnk.id, batchId });
+      continue;
+    }
+    existingKeys.add(key);
+    engine.commands.link.update({
+      worldId,
+      actor,
+      id: lnk.id,
+      batchId,
+      updates: { sourceNuid: nextSrc, targetNuid: nextTgt },
+    });
+    rewired += 1;
+  }
+  return rewired;
+}
+
+function mergeCardIntoSurvivor(
+  engine: LoreEngineInstance,
+  params: {
+    worldId: string;
+    actor: string;
+    batchId: string;
+    duplicate: CoreCardRecord;
+    survivor: CoreCardRecord;
+    reason: string;
+  },
+): boolean {
+  const { worldId, actor, batchId, duplicate, survivor, reason } = params;
+  const world = engine.store.getWorld(worldId);
+  const freshDup = world.cards.get(duplicate.nuid);
+  const freshSurv = world.cards.get(survivor.nuid);
+  if (!freshDup || freshDup.deleted || isColdStorageCard(freshDup)) return false;
+  if (!freshSurv || freshSurv.deleted || isColdStorageCard(freshSurv)) return false;
+
+  const docs = Array.from(new Set([...listCardSourceDocs(freshSurv), ...listCardSourceDocs(freshDup)]));
+  const nextContent = appendAttributedEvidenceText(
+    freshSurv.content,
+    freshDup.content,
+    listCardSourceDocs(freshDup)[0] ?? 'merged',
+  );
+  const nextMentionCount =
+    Number(freshSurv.fields?.mention_count ?? 1) + Math.max(1, Number(freshDup.fields?.mention_count ?? 1));
+  const cleanMergedKey = entityIdentityKey(freshDup.title);
+  const remainingCands = splitPipeField(freshSurv.fields?.merge_candidates).filter(
+    (entry) => !entry.toLowerCase().startsWith(cleanMergedKey),
+  );
+
+  const patchFields: Record<string, unknown> = {
+    source_docs: docs.join(' | ') || String(freshSurv.fields?.source_docs ?? ''),
+    mention_count: String(nextMentionCount),
+    merge_candidates: remainingCands.join(' | '),
+  };
+  if (docs.length > 0 && !freshSurv.fields?.source_doc) {
+    patchFields.source_doc = docs[0];
+  }
+
+  engine.commands.card.update({
+    worldId,
+    actor,
+    nuid: freshSurv.nuid,
+    batchId,
+    mode: 'discovery',
+    patch: {
+      content: nextContent,
+      fields: patchFields,
+    },
+  });
+
+  const cues = extractContextCues(cardReadableProse(freshDup), freshDup.title, 6);
+  const scope = mentionScope(freshSurv.sig, [], cues);
+  engine.commands.alias.noteSurface({
+    worldId,
+    actor,
+    targetNuid: freshSurv.nuid,
+    surface: freshDup.title,
+    scope,
+    batchId,
+  });
+
+  rewireLinksOnMerge(engine, worldId, freshDup.nuid, freshSurv.nuid, actor, batchId);
+
+  const dupTags = Array.from(
+    new Set([
+      ...(freshDup.tags ?? []).filter((t) => String(t).toLowerCase() !== 'tbd'),
+      'cold-storage',
+    ]),
+  );
+  engine.commands.card.update({
+    worldId,
+    actor,
+    nuid: freshDup.nuid,
+    batchId,
+    mode: 'discovery',
+    patch: {
+      tags: dupTags,
+      fields: {
+        status: 'cold',
+        cold_storage: 'true',
+        cold_reason: reason,
+        cold_merged_into: freshSurv.nuid,
+        cold_retired_at_tick: String(world.tick),
+        merge_candidates: '',
+      },
+    },
+  });
+  return true;
+}
+
+/**
+ * Runs one pure Sleep Cycle step across all 5 consolidation jobs:
+ * 1. build_context
+ * 2. discover_and_settle_tbd (multi-word concept discovery, 1-edit TBD typo folding, grounded TBD settlement)
+ * 3. merge_duplicates (merge_candidates, attribution phrases, split fragments, plurals/derived forms -> cold storage)
+ * 4. link_ideas (reconcileCanon + multi-word titles + directional verbs + derived stems + person links + shared cues)
+ * 5. revise_confidence (corroboration up to asserted, contradictions & ungrounded down to disputed/lower)
+ */
+export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleStepResult {
+  const worldId = input.worldId ?? 'default';
+  const engine = input.engine;
+  const world = engine.store.getWorld(worldId);
+  const lexicon = input.lexicon ?? getDefaultYggdrasilLexicon();
+  const commitPolicy: SleepCycleCommitPolicy = input.commitPolicy ?? 'stage-review';
+  const cycleNumber = Math.max(1, Math.trunc(input.cycleNumber ?? 1));
+  const observer = input.observer ?? 'odin:sleep-cycle';
+  const role: ObserverRole = input.role ?? 'creator';
+  const highThreshold = input.highConfidenceThreshold ?? DEFAULT_SLEEP_CYCLE_CONFIG.highConfidenceThreshold;
+  const caps: SleepCycleCapConfig = {
+    ...DEFAULT_SLEEP_CYCLE_CONFIG.caps,
+    ...(input.caps ?? {}),
+  };
+
+  const preSchedule = computeAdaptiveSleepSchedule({
+    world,
+    usage: input.usage,
+    config: {
+      caps,
+      maxActionsPerCycle: input.maxActionsPerCycle ?? DEFAULT_SLEEP_CYCLE_CONFIG.maxActionsPerCycle,
+      highConfidenceThreshold: highThreshold,
+    },
+  });
+
+  const actionBudget = Math.max(
+    1,
+    Math.round(input.maxActionsPerCycle ?? preSchedule.recommendedMaxActions ?? 12),
+  );
+  const summary = createEmptySummary();
+  const proposals: SleepProposal[] = [];
+
+  if (!preSchedule.shouldRun && preSchedule.mode === 'paused') {
+    return {
+      ok: false,
+      cycle: cycleNumber,
+      commitPolicy,
+      batchId: null,
+      progressed: false,
+      appliedCount: 0,
+      stagedCount: 0,
+      blockedCount: 0,
+      proposals: [],
+      summary,
+      schedule: preSchedule,
+      reconciliation: reconcileCanon({ cards: [], links: [], lexicon }),
+      pausedReason: preSchedule.stopReason,
+    };
+  }
+
+  const canApply = commitPolicy === 'auto-high-confidence';
+  const batchId = canApply ? (input.batchId ?? `sleep-${world.tick}-${cycleNumber}`) : null;
+  let remainingBudget = actionBudget;
+  let appliedCount = 0;
+
+  const findPropCheck = (proposalId: string) => {
+    const match = (input.proprioceptionChecks ?? []).find(
+      (c) => !c.proposalIdPrefix || proposalId.startsWith(c.proposalIdPrefix),
+    );
+    return match
+      ? {
+          frame: match.frame,
+          lmProposal: match.lmProposal,
+          stage: match.stage,
+          declaredNodeIds: match.declaredNodeIds,
+        }
+      : undefined;
+  };
+
+  const listActiveWorkingCards = (): CoreCardRecord[] => {
+    const out: CoreCardRecord[] = [];
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted || isColdStorageCard(c) || isSystemProtectedCard(c)) continue;
+      out.push(c);
+    }
+    return out;
+  };
+
+  const tryApply = (
+    p: Omit<SleepProposal, 'applied' | 'blockedByImmune' | 'immuneVerdict'>,
+    immuneCheck: SleepImmuneCheckInput,
+    executor: () => boolean,
+  ): boolean => {
+    const verdict = evaluateSleepImmuneGate(
+      {
+        ...immuneCheck,
+        ...(findPropCheck(p.id) ? { proprioceptionCheck: findPropCheck(p.id) } : {}),
+      },
+      world,
+    );
+    if (!verdict.allowed) {
+      summary.immuneBlocked += 1;
+      proposals.push({
+        ...p,
+        applied: false,
+        blockedByImmune: true,
+        immuneVerdict: verdict,
+      });
+      return false;
+    }
+    let executed = false;
+    if (canApply && p.safeToAutoApply && remainingBudget > 0) {
+      executed = executor();
+      if (executed) {
+        remainingBudget -= 1;
+        appliedCount += 1;
+        summary.byJob[p.job] += 1;
+      }
+    }
+    proposals.push({
+      ...p,
+      applied: executed,
+      blockedByImmune: false,
+      immuneVerdict: verdict,
+    });
+    return executed;
+  };
+
+  // ── Job 1: Build Context ───────────────────────────────────────────────────
+  // Reserve at most ~1/3 of the cycle budget for metadata indexing so discovery, merging, linking, and revision always make progress in Cycle 1.
+  let contextBudget = Math.max(2, Math.ceil(actionBudget / 3));
+  for (const card of listActiveWorkingCards()) {
+    if (canApply && contextBudget <= 0) break;
+    const neighborLabels: string[] = [];
+    for (const link of world.links) {
+      if (link.sourceNuid === card.nuid) {
+        const tgt = world.cards.get(link.targetNuid);
+        if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
+          neighborLabels.push(`${link.relationshipType}:${tgt.title}`);
+        }
+      } else if (link.targetNuid === card.nuid) {
+        const src = world.cards.get(link.sourceNuid);
+        if (src && !src.deleted && !isColdStorageCard(src)) {
+          neighborLabels.push(`${src.title}:${link.relationshipType}`);
+        }
+      }
+      if (neighborLabels.length >= 6) break;
+    }
+    const cues = extractContextCues(cardReadableProse(card), card.title, 8);
+    const cuesStr = cues.join(', ');
+    const summaryStr = `${card.title} (${card.sig})${cuesStr ? ` | cues: ${cuesStr}` : ''}${neighborLabels.length ? ` | links: ${neighborLabels.join(', ')}` : ''}`;
+    const prevCues = String(card.fields?.sleep_context_cues ?? '');
+    const prevSummary = String(card.fields?.sleep_context_summary ?? '');
+    if ((cuesStr || neighborLabels.length > 0) && (prevCues !== cuesStr || prevSummary !== summaryStr)) {
+      const ok = tryApply(
+        {
+          id: `ctx:${card.nuid}`,
+          job: 'build_context',
+          confidenceMilli: 920,
+          summary: `Build context index for "${card.title}"`,
+          targetNuid: card.nuid,
+          safeToAutoApply: true,
+          detail: { cues: cuesStr, links: neighborLabels.length },
+        },
+        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              fields: {
+                sleep_context_cues: cuesStr,
+                sleep_context_summary: summaryStr,
+              },
+            },
+          });
+          summary.contextBuilt += 1;
+          contextBudget -= 1;
+          return true;
+        },
+      );
+      if (canApply && !ok && remainingBudget <= 0) break;
+    }
+  }
+
+  // ── Job 2: Discover Cards & Settle [TBD] Placeholders ─────────────────────
+  const activeBeforeDiscover = listActiveWorkingCards();
+  const confirmedNonTbd = activeBeforeDiscover.filter((c) => !isTbdCardRecord(c));
+
+  // 2A. Typo TBD folding (e.g., "Pharoan" -> "Pharaon")
+  for (const tbdCard of activeBeforeDiscover) {
+    if (!isTbdCardRecord(tbdCard)) continue;
+    const tbdKey = entityIdentityKey(tbdCard.title);
+    if (tbdKey && !tbdKey.includes(' ')) {
+      const typoMatches: CoreCardRecord[] = [];
+      for (const target of confirmedNonTbd) {
+        if (target.nuid === tbdCard.nuid) continue;
+        const targetKey = entityIdentityKey(target.title);
+        if (!targetKey || targetKey.includes(' ')) continue;
+        if (boundedEditDistanceOne(tbdKey, targetKey)) {
+          typoMatches.push(target);
+        }
+      }
+      if (typoMatches.length === 1) {
+        const survivor = typoMatches[0];
+        const applied = tryApply(
+          {
+            id: `tbd-fold:${tbdCard.nuid}->${survivor.nuid}`,
+            job: 'discover_and_settle_tbd',
+            confidenceMilli: 910,
+            summary: `Fold TBD typo "${tbdCard.title}" into "${survivor.title}"`,
+            targetNuid: survivor.nuid,
+            secondaryNuid: tbdCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'merge_duplicate',
+            sourceNuid: tbdCard.nuid,
+            targetNuid: survivor.nuid,
+            sourceOrigin: 'rule',
+          },
+          () => {
+            const ok = mergeCardIntoSurvivor(engine, {
+              worldId,
+              actor: observer,
+              batchId: batchId!,
+              duplicate: tbdCard,
+              survivor,
+              reason: `TBD typo folded into "${survivor.title}"`,
+            });
+            if (ok) {
+              summary.tbdsSettled += 1;
+              summary.duplicatesMerged += 1;
+              summary.coldStored += 1;
+            }
+            return ok;
+          },
+        );
+        if (applied) continue;
+      }
+    }
+
+    // 2B. Evidence-backed TBD settlement -> provisional
+    const prose = cardReadableProse(tbdCard);
+    const incidentLinks = world.links.filter(
+      (l) => l.sourceNuid === tbdCard.nuid || l.targetNuid === tbdCard.nuid,
+    ).length;
+    if (prose.length >= 25 || incidentLinks >= 2) {
+      const cls = classifyEntitySig({
+        title: tbdCard.title,
+        body: prose,
+        tags: (tbdCard.tags ?? []).filter((t) => String(t).toLowerCase() !== 'tbd'),
+      });
+      const canReSig = tbdCard.sig === 'CPT' && cls.sig !== 'CPT' && cls.confidence >= 0.78;
+      tryApply(
+        {
+          id: `tbd-settle:${tbdCard.nuid}`,
+          job: 'discover_and_settle_tbd',
+          confidenceMilli: 860,
+          summary: `Settle TBD "${tbdCard.title}" to provisional${canReSig ? ` (${cls.sig})` : ''}`,
+          targetNuid: tbdCard.nuid,
+          targetTitle: tbdCard.title,
+          safeToAutoApply: true,
+        },
+        {
+          action: 'settle_tbd',
+          targetNuid: tbdCard.nuid,
+          targetTitle: tbdCard.title,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          const nextSig = canReSig ? cls.sig : tbdCard.sig;
+          const nextTags = (tbdCard.tags ?? []).filter((t) => String(t).toLowerCase() !== 'tbd');
+          if (!nextTags.includes('settled')) nextTags.push('settled');
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: tbdCard.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              sig: nextSig,
+              type: nextSig,
+              tags: nextTags,
+              fields: {
+                status: 'provisional',
+                confidence_milli: String(Math.max(parseConfidenceMilli(tbdCard), 620)),
+              },
+            },
+          });
+          summary.tbdsSettled += 1;
+          return true;
+        },
+      );
+    }
+  }
+
+  // 2C. Multi-word concept discovery (e.g., "Classical Conditioning")
+  const compoundCandidates = findMultiWordConceptCandidates(listActiveWorkingCards());
+  for (const cand of compoundCandidates) {
+    if (world.cards.size >= caps.maxTotalCards) break;
+    const cls = classifyEntitySig({ title: cand.title, body: cand.evidence });
+    const sig = cls.confidence >= 0.8 && cls.sig !== 'LOR' ? cls.sig : 'CPT';
+    tryApply(
+      {
+        id: `discover:${cand.key}`,
+        job: 'discover_and_settle_tbd',
+        confidenceMilli: 880,
+        summary: `Discover multi-word concept card "${cand.title}" [${sig}]`,
+        targetTitle: cand.title,
+        safeToAutoApply: true,
+        detail: { occurrences: cand.occurrences, supportingCount: cand.supportingNuids.length },
+      },
+      {
+        action: 'discover_card',
+        targetTitle: cand.title,
+        sourceOrigin: 'rule',
+      },
+      () => {
+        const freshWorld = engine.store.getWorld(worldId);
+        const already = Array.from(freshWorld.cards.values()).some(
+          (c) => !c.deleted && !isColdStorageCard(c) && entityIdentityKey(c.title) === cand.key,
+        );
+        if (already) return false;
+        const nuid = allocateDeterministicSleepNuid(freshWorld, sig, cand.title);
+        const tplId = getDefaultTemplateForSig(sig)?.id;
+        engine.commands.card.create({
+          worldId,
+          actor: observer,
+          batchId: batchId!,
+          mode: 'discovery',
+          card: {
+            nuid,
+            title: cand.title,
+            sig,
+            type: sig,
+            ...(tplId ? { templateId: tplId } : {}),
+            tags: ['sleep-discovered', sig.toLowerCase()],
+            content: cand.sourceDocs[0] ? `[${cand.sourceDocs[0]}] ${cand.evidence}` : cand.evidence,
+            fields: {
+              status: 'provisional',
+              confidence_milli: '720',
+              discovered_by: 'sleep_cycle',
+              ...(cand.sourceDocs[0] ? { source_doc: cand.sourceDocs[0] } : {}),
+              ...(cand.sourceDocs.length > 0 ? { source_docs: cand.sourceDocs.join(' | ') } : {}),
+            },
+          },
+        });
+        summary.cardsDiscovered += 1;
+        return true;
+      },
+    );
+  }
+
+  // ── Job 3: Merge Duplicates & Non-Destructive Cold Storage ────────────────
+  const buildCardByKeyIndex = (cards: readonly CoreCardRecord[]): Record<string, CoreCardRecord[]> => {
+    const idx = Object.create(null) as Record<string, CoreCardRecord[]>;
+    for (const c of cards) {
+      const k = entityIdentityKey(c.title);
+      if (k) addToNullBucket(idx, k, c);
+    }
+    return idx;
+  };
+
+  // 3A. Explicit merge_candidates resolution (enforce identity by context; separate conflicting ones)
+  for (const card of listActiveWorkingCards()) {
+    const freshCard = world.cards.get(card.nuid);
+    if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
+    const rawCands = splitPipeField(freshCard.fields?.merge_candidates);
+    if (rawCands.length === 0) continue;
+
+    const currentActive = listActiveWorkingCards();
+    const byKey = buildCardByKeyIndex(currentActive);
+    const keepCands: string[] = [];
+    const rejectedCands = splitPipeField(freshCard.fields?.rejected_merge_candidates);
+    let mergedThisCard = false;
+
+    for (const rawCand of rawCands) {
+      const paren = rawCand.indexOf('(');
+      const candTitle = (paren >= 0 ? rawCand.slice(0, paren) : rawCand).trim();
+      const candKey = entityIdentityKey(candTitle);
+      const targets = candKey
+        ? getNullBucket(byKey, candKey).filter((t) => t.nuid !== freshCard.nuid && !isColdStorageCard(t))
+        : [];
+      if (targets.length !== 1) {
+        keepCands.push(rawCand);
+        continue;
+      }
+      const partner = targets[0];
+      const srcIsFull = isFullPersonalName(freshCard.title);
+      const tgtIsFull = isFullPersonalName(partner.title);
+      const survivor =
+        tgtIsFull && !srcIsFull
+          ? partner
+          : srcIsFull && !tgtIsFull
+            ? freshCard
+            : partner.title.length > freshCard.title.length
+              ? partner
+              : freshCard;
+      const duplicate = survivor.nuid === freshCard.nuid ? partner : freshCard;
+
+      const ok = tryApply(
+        {
+          id: `merge-cand:${duplicate.nuid}->${survivor.nuid}`,
+          job: 'merge_duplicates',
+          confidenceMilli: 890,
+          summary: `Resolve merge candidate "${duplicate.title}" -> "${survivor.title}"`,
+          targetNuid: survivor.nuid,
+          secondaryNuid: duplicate.nuid,
+          safeToAutoApply: true,
+        },
+        {
+          action: 'merge_duplicate',
+          sourceNuid: duplicate.nuid,
+          targetNuid: survivor.nuid,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          const merged = mergeCardIntoSurvivor(engine, {
+            worldId,
+            actor: observer,
+            batchId: batchId!,
+            duplicate,
+            survivor,
+            reason: `Verified merge_candidate matched "${survivor.title}"`,
+          });
+          if (merged) {
+            summary.duplicatesMerged += 1;
+            summary.coldStored += 1;
+          }
+          return merged;
+        },
+      );
+      if (ok) {
+        mergedThisCard = true;
+        break;
+      } else {
+        const lastProp = proposals[proposals.length - 1];
+        if (lastProp?.blockedByImmune) {
+          rejectedCands.push(rawCand);
+        } else {
+          keepCands.push(rawCand);
+        }
+      }
+    }
+
+    if (canApply && !mergedThisCard && rejectedCands.length > 0 && remainingBudget > 0) {
+      engine.commands.card.update({
+        worldId,
+        actor: observer,
+        nuid: freshCard.nuid,
+        batchId: batchId!,
+        mode: 'discovery',
+        patch: {
+          fields: {
+            merge_candidates: keepCands.join(' | '),
+            rejected_merge_candidates: Array.from(new Set(rejectedCands)).join(' | '),
+          },
+        },
+      });
+    }
+  }
+
+  // 3B. Phrase cards naming an existing person (wrapper phrases -> merge; concept phrases -> stay separate)
+  const personCards = listActiveWorkingCards().filter((c) => PERSON_SIG_SET.has(c.sig.toUpperCase()));
+  for (const card of listActiveWorkingCards()) {
+    const freshCard = world.cards.get(card.nuid);
+    if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
+    if (PERSON_SIG_SET.has(freshCard.sig.toUpperCase())) continue;
+
+    for (const person of personCards) {
+      if (person.deleted || isColdStorageCard(person) || person.nuid === freshCard.nuid) continue;
+      if (classifyPhraseCardRelationToPerson(freshCard.title, person) !== 'wrapper_duplicate') continue;
+      tryApply(
+        {
+          id: `merge-phrase:${freshCard.nuid}->${person.nuid}`,
+          job: 'merge_duplicates',
+          confidenceMilli: 880,
+          summary: `Merge attribution phrase card "${freshCard.title}" -> person "${person.title}"`,
+          targetNuid: person.nuid,
+          secondaryNuid: freshCard.nuid,
+          safeToAutoApply: true,
+        },
+        {
+          action: 'merge_duplicate',
+          sourceNuid: freshCard.nuid,
+          targetNuid: person.nuid,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          const ok = mergeCardIntoSurvivor(engine, {
+            worldId,
+            actor: observer,
+            batchId: batchId!,
+            duplicate: freshCard,
+            survivor: person,
+            reason: `Attribution phrase naming "${person.title}"`,
+          });
+          if (ok) {
+            summary.duplicatesMerged += 1;
+            summary.coldStored += 1;
+          }
+          return ok;
+        },
+      );
+      break;
+    }
+  }
+
+  // 3C. Split single-word fragments of an existing active multi-word concept card
+  const activeAfterPhrase = listActiveWorkingCards();
+  const multiWordConcepts = activeAfterPhrase.filter(
+    (c) => tokenizeSurfaceWords(c.title).length >= 2 && !PERSON_SIG_SET.has(c.sig.toUpperCase()),
+  );
+  for (const frag of activeAfterPhrase) {
+    const freshFrag = world.cards.get(frag.nuid);
+    if (!freshFrag || freshFrag.deleted || isColdStorageCard(freshFrag)) continue;
+    const fragKey = entityIdentityKey(freshFrag.title);
+    if (!fragKey || fragKey.includes(' ') || PERSON_SIG_SET.has(freshFrag.sig.toUpperCase())) continue;
+
+    const matchingMulti = multiWordConcepts.filter((mc) => {
+      if (mc.nuid === freshFrag.nuid || mc.deleted || isColdStorageCard(mc)) return false;
+      const mcWords = entityIdentityKey(mc.title).split(' ');
+      if (!mcWords.includes(fragKey)) return false;
+      const fragProse = foldEntityName(`${freshFrag.title} ${cardReadableProse(freshFrag)}`);
+      return fragProse.includes(entityIdentityKey(mc.title));
+    });
+
+    if (matchingMulti.length === 1) {
+      const survivor = matchingMulti[0];
+      tryApply(
+        {
+          id: `merge-fragment:${freshFrag.nuid}->${survivor.nuid}`,
+          job: 'merge_duplicates',
+          confidenceMilli: 870,
+          summary: `Consolidate split fragment "${freshFrag.title}" into "${survivor.title}"`,
+          targetNuid: survivor.nuid,
+          secondaryNuid: freshFrag.nuid,
+          safeToAutoApply: true,
+        },
+        {
+          action: 'merge_duplicate',
+          sourceNuid: freshFrag.nuid,
+          targetNuid: survivor.nuid,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          const ok = mergeCardIntoSurvivor(engine, {
+            worldId,
+            actor: observer,
+            batchId: batchId!,
+            duplicate: freshFrag,
+            survivor,
+            reason: `Fragment of unified concept "${survivor.title}"`,
+          });
+          if (ok) {
+            summary.duplicatesMerged += 1;
+            summary.coldStored += 1;
+          }
+          return ok;
+        },
+      );
+    }
+  }
+
+  // 3D. Plurals & derived forms (plus explicit synonymous concepts like "Pavlovian conditioning" <-> "Classical Conditioning")
+  const activeForPlural = listActiveWorkingCards();
+  const activeKeyMap = buildCardByKeyIndex(activeForPlural);
+  const uncertainPairs = uncertainSurfacePairs(activeForPlural.map((c) => c.title));
+
+  for (const pair of uncertainPairs) {
+    const leftCands = getNullBucket(activeKeyMap, entityIdentityKey(pair.name)).filter(
+      (c) => !c.deleted && !isColdStorageCard(c),
+    );
+    const rightCands = getNullBucket(activeKeyMap, entityIdentityKey(pair.other)).filter(
+      (c) => !c.deleted && !isColdStorageCard(c),
+    );
+    if (leftCands.length !== 1 || rightCands.length !== 1) continue;
+    const survivor = leftCands[0];
+    const duplicate = rightCands[0];
+    if (survivor.nuid === duplicate.nuid) continue;
+
+    // Only auto-merge derived-name singletons (e.g., "Pavlovian" -> "Pavlov") if duplicate is thin or explicitly derived, or plural
+    const isSafePlural = pair.reason === 'plural';
+    const isDerived = pair.reason === 'derived-name';
+    if (!isSafePlural && !isDerived) continue;
+
+    tryApply(
+      {
+        id: `merge-${pair.reason}:${duplicate.nuid}->${survivor.nuid}`,
+        job: 'merge_duplicates',
+        confidenceMilli: isSafePlural ? 900 : 860,
+        summary: `Merge ${pair.reason} card "${duplicate.title}" -> "${survivor.title}"`,
+        targetNuid: survivor.nuid,
+        secondaryNuid: duplicate.nuid,
+        safeToAutoApply: true,
+      },
+      {
+        action: 'merge_duplicate',
+        sourceNuid: duplicate.nuid,
+        targetNuid: survivor.nuid,
+        sourceOrigin: 'rule',
+      },
+      () => {
+        const ok = mergeCardIntoSurvivor(engine, {
+          worldId,
+          actor: observer,
+          batchId: batchId!,
+          duplicate,
+          survivor,
+          reason: `Merged ${pair.reason} variant into "${survivor.title}"`,
+        });
+        if (ok) {
+          summary.duplicatesMerged += 1;
+          summary.coldStored += 1;
+        }
+        return ok;
+      },
+    );
+  }
+
+  // Multi-word plural tail merge (e.g., "Conditioned Responses" -> "Conditioned Response") & derived adjective -> surname
+  const activePostUncertain = listActiveWorkingCards();
+  const postKeyMap = buildCardByKeyIndex(activePostUncertain);
+  const surnameToPersons = Object.create(null) as Record<string, CoreCardRecord[]>;
+  for (const c of activePostUncertain) {
+    if (!PERSON_SIG_SET.has(c.sig.toUpperCase())) continue;
+    const w = entityIdentityKey(c.title).split(' ').filter(Boolean);
+    const surname = w[w.length - 1] ?? '';
+    if (surname.length >= 3) addToNullBucket(surnameToPersons, surname, c);
+  }
+
+  for (const card of activePostUncertain) {
+    const freshCard = world.cards.get(card.nuid);
+    if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
+
+    const singKey = pluralTailToSingular(freshCard.title);
+    if (singKey && singKey !== entityIdentityKey(freshCard.title)) {
+      const targets = getNullBucket(postKeyMap, singKey).filter(
+        (t) => t.nuid !== freshCard.nuid && !t.deleted && !isColdStorageCard(t),
+      );
+      if (targets.length === 1) {
+        const survivor = targets[0];
+        const merged = tryApply(
+          {
+            id: `merge-plural-phrase:${freshCard.nuid}->${survivor.nuid}`,
+            job: 'merge_duplicates',
+            confidenceMilli: 890,
+            summary: `Merge plural form "${freshCard.title}" -> "${survivor.title}"`,
+            targetNuid: survivor.nuid,
+            secondaryNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'merge_duplicate',
+            sourceNuid: freshCard.nuid,
+            targetNuid: survivor.nuid,
+            sourceOrigin: 'rule',
+          },
+          () => {
+            const ok = mergeCardIntoSurvivor(engine, {
+              worldId,
+              actor: observer,
+              batchId: batchId!,
+              duplicate: freshCard,
+              survivor,
+              reason: `Plural variant of "${survivor.title}"`,
+            });
+            if (ok) {
+              summary.duplicatesMerged += 1;
+              summary.coldStored += 1;
+            }
+            return ok;
+          },
+        );
+        if (merged) continue;
+      }
+    }
+
+    // Derived single-word adjective referencing full personal name (e.g., "Pavlovian" -> "Ivan Pavlov")
+    const derivedStem = !freshCard.title.includes(' ') ? extractDerivedStem(freshCard.title) : null;
+    if (derivedStem) {
+      const matchingPersons = getNullBucket(surnameToPersons, derivedStem).filter(
+        (p) => p.nuid !== freshCard.nuid && !p.deleted && !isColdStorageCard(p),
+      );
+      if (matchingPersons.length === 1) {
+        const survivor = matchingPersons[0];
+        tryApply(
+          {
+            id: `merge-derived-person:${freshCard.nuid}->${survivor.nuid}`,
+            job: 'merge_duplicates',
+            confidenceMilli: 860,
+            summary: `Fold derived adjectival card "${freshCard.title}" into "${survivor.title}"`,
+            targetNuid: survivor.nuid,
+            secondaryNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'merge_duplicate',
+            sourceNuid: freshCard.nuid,
+            targetNuid: survivor.nuid,
+            sourceOrigin: 'rule',
+          },
+          () => {
+            const ok = mergeCardIntoSurvivor(engine, {
+              worldId,
+              actor: observer,
+              batchId: batchId!,
+              duplicate: freshCard,
+              survivor,
+              reason: `Derived adjective referencing "${survivor.title}"`,
+            });
+            if (ok) {
+              summary.duplicatesMerged += 1;
+              summary.coldStored += 1;
+            }
+            return ok;
+          },
+        );
+      }
+    }
+  }
+
+  // ── Job 4: Link Ideas & Canon Reconciliation ──────────────────────────────
+  const activeForLinking = listActiveWorkingCards();
+  const visibleCardsForReconcile = engine.queries.card
+    .list({ worldId, observer, role })
+    .filter((c) => !isColdStorageCard(c) && !isSystemProtectedCard(c));
+  const recon = reconcileCanon({
+    cards: visibleCardsForReconcile,
+    links: world.links,
+    lexicon,
+    options: {
+      highConfidenceThreshold: highThreshold,
+      maxProposals: 80,
+      maxLinksPerCard: 6,
+    },
+  });
+  summary.contradictionsDetected = recon.summary.contradictions;
+
+  for (const rp of recon.proposals) {
+    if (rp.kind === 'contradiction_flag') continue;
+    if (rp.kind === 'auto_link' && rp.payload.link) {
+      const lnk = rp.payload.link;
+      tryApply(
+        {
+          id: `link:${rp.id}`,
+          job: 'link_ideas',
+          confidenceMilli: Math.round(rp.confidence * 1000),
+          summary: rp.summary,
+          targetNuid: lnk.sourceNuid,
+          secondaryNuid: lnk.targetNuid,
+          safeToAutoApply: rp.safeToAutoApply,
+        },
+        {
+          action: 'link',
+          sourceNuid: lnk.sourceNuid,
+          targetLinkNuid: lnk.targetNuid,
+          relationshipType: lnk.relationshipType,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          engine.commands.link.create({
+            worldId,
+            actor: observer,
+            batchId: batchId!,
+            mode: 'discovery',
+            link: {
+              id: makeUniqueLinkId(world, 'lnk-slp', cycleNumber),
+              sourceNuid: lnk.sourceNuid,
+              targetNuid: lnk.targetNuid,
+              relationshipType: lnk.relationshipType,
+              direction: lnk.direction,
+              axis: lnk.axis,
+              isBidirectional: lnk.direction === 'bidirectional',
+            },
+          });
+          summary.linksAdded += 1;
+          summary.reconcilerApplied += 1;
+          return true;
+        },
+      );
+    } else if (rp.kind === 'reclassify_sig' && rp.targetCardNuid && rp.payload.nextSig) {
+      const targetCard = world.cards.get(rp.targetCardNuid);
+      if (targetCard?.fields?.odin_sig_locked === 'true' || targetCard?.fields?.odin_sig_locked === true) {
+        continue;
+      }
+      tryApply(
+        {
+          id: `resig:${rp.id}`,
+          job: 'discover_and_settle_tbd',
+          confidenceMilli: Math.round(rp.confidence * 1000),
+          summary: rp.summary,
+          targetNuid: rp.targetCardNuid,
+          safeToAutoApply: rp.safeToAutoApply,
+        },
+        {
+          action: 'settle_tbd',
+          targetNuid: rp.targetCardNuid,
+          sourceOrigin: 'rule',
+        },
+        () => {
+          const nextSig = resolveSigil(rp.payload.nextSig!);
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: rp.targetCardNuid!,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              sig: nextSig,
+              type: nextSig,
+              ...(rp.payload.nextTemplateId ? { templateId: rp.payload.nextTemplateId } : {}),
+            },
+          });
+          summary.reconcilerApplied += 1;
+          return true;
+        },
+      );
+    }
+  }
+
+  // Richer deterministic links across surviving active cards
+  const personLinkCards: CoreCardRecord[] = [];
+  const personSurnameIndex = Object.create(null) as Record<string, CoreCardRecord[]>;
+
+  for (const c of activeForLinking) {
+    const k = entityIdentityKey(c.title);
+    if (PERSON_SIG_SET.has(c.sig.toUpperCase())) {
+      personLinkCards.push(c);
+      const pWords = k.split(' ').filter(Boolean);
+      const sur = pWords[pWords.length - 1] ?? '';
+      if (sur.length >= 3) addToNullBucket(personSurnameIndex, sur, c);
+    }
+  }
+
+  const linkExistsBetween = (aNuid: string, bNuid: string): boolean =>
+    world.links.some(
+      (l) =>
+        (l.sourceNuid === aNuid && l.targetNuid === bNuid) ||
+        (l.sourceNuid === bNuid && l.targetNuid === aNuid),
+    );
+
+  const proposeLink = (
+    id: string,
+    src: CoreCardRecord,
+    tgt: CoreCardRecord,
+    rel: string,
+    axis: ContainmentAxis,
+    confMilli: number,
+    desc: string,
+  ): void => {
+    if (src.nuid === tgt.nuid) return;
+    if (linkExistsBetween(src.nuid, tgt.nuid)) return;
+    tryApply(
+      {
+        id,
+        job: 'link_ideas',
+        confidenceMilli: confMilli,
+        summary: desc,
+        targetNuid: src.nuid,
+        secondaryNuid: tgt.nuid,
+        safeToAutoApply: confMilli >= Math.round(highThreshold * 1000),
+      },
+      {
+        action: 'link',
+        sourceNuid: src.nuid,
+        targetLinkNuid: tgt.nuid,
+        relationshipType: rel,
+        sourceOrigin: 'rule',
+      },
+      () => {
+        if (linkExistsBetween(src.nuid, tgt.nuid)) return false;
+        engine.commands.link.create({
+          worldId,
+          actor: observer,
+          batchId: batchId!,
+          mode: 'discovery',
+          link: {
+            id: makeUniqueLinkId(world, 'lnk-slp', cycleNumber),
+            sourceNuid: src.nuid,
+            targetNuid: tgt.nuid,
+            relationshipType: rel,
+            direction: 'forward',
+            axis,
+            isBidirectional: false,
+          },
+        });
+        summary.linksAdded += 1;
+        return true;
+      },
+    );
+  };
+
+  for (const srcCard of activeForLinking) {
+    const prose = cardReadableProse(srcCard);
+    const foldedProse = foldEntityName(prose);
+    const paddedProse = ` ${foldedProse} `;
+
+    // 4A. Distinct person-anchored concept phrases ("Freud's psychoanalysis", "Pavlovian conditioning")
+    if (!PERSON_SIG_SET.has(srcCard.sig.toUpperCase())) {
+      for (const pCard of personLinkCards) {
+        if (classifyPhraseCardRelationToPerson(srcCard.title, pCard) === 'derived_concept') {
+          const isAdj = tokenizeSurfaceWords(srcCard.title).some((w) => extractDerivedStem(w) !== null);
+          proposeLink(
+            `link-person-concept:${srcCard.nuid}->${pCard.nuid}`,
+            srcCard,
+            pCard,
+            isAdj ? 'derived_from' : 'developed_by',
+            'associative',
+            900,
+            `Link concept "${srcCard.title}" >>${isAdj ? 'derived_from' : 'developed_by'}>> [[${pCard.title}]]`,
+          );
+        }
+      }
+    }
+
+    // 4B. Multi-word active card titles & directional relational verbs inside prose
+    for (const other of activeForLinking) {
+      if (other.nuid === srcCard.nuid || linkExistsBetween(srcCard.nuid, other.nuid)) continue;
+      const otherKey = entityIdentityKey(other.title);
+      if (!otherKey || otherKey.length < 4) continue;
+      const hitIdx = paddedProse.indexOf(` ${otherKey} `);
+      if (hitIdx === -1) continue;
+
+      let chosenRel = inferSemanticRelationVerb(srcCard.sig, other.sig, prose);
+      let chosenAxis: ContainmentAxis = 'associative';
+      const winStart = Math.max(0, hitIdx - 48);
+      const preWindow = paddedProse.slice(winStart, hitIdx);
+      for (const spec of RELATION_VERBS) {
+        if (preWindow.includes(` ${spec.phrase} `) || paddedProse.includes(` ${entityIdentityKey(srcCard.title)} ${spec.phrase} `)) {
+          chosenRel = spec.rel;
+          chosenAxis = spec.axis;
+          break;
+        }
+      }
+      proposeLink(
+        `link-prose:${srcCard.nuid}->${other.nuid}:${chosenRel}`,
+        srcCard,
+        other,
+        chosenRel,
+        chosenAxis,
+        otherKey.includes(' ') ? 910 : 880,
+        `Link [[${srcCard.title}]] >>${chosenRel}>> [[${other.title}]] (grounded prose match)`,
+      );
+    }
+
+    // 4C. Derived adjectival tokens in prose referencing PERSON surnames ("Pavlovian" -> "Ivan Pavlov")
+    const proseWords = scanLowerWords(prose);
+    for (const pw of proseWords) {
+      const stem = extractDerivedStem(pw);
+      if (!stem) continue;
+      const persons = getNullBucket(personSurnameIndex, stem);
+      if (persons.length !== 1) continue;
+      const pCard = persons[0];
+      if (pCard.nuid === srcCard.nuid || linkExistsBetween(srcCard.nuid, pCard.nuid)) continue;
+      proposeLink(
+        `link-derived:${srcCard.nuid}->${pCard.nuid}`,
+        srcCard,
+        pCard,
+        'derived_from',
+        'associative',
+        870,
+        `Link "${srcCard.title}" >>derived_from>> [[${pCard.title}]] via "${pw}"`,
+      );
+    }
+
+    // 4D. Alias mentions from world.nuidAliases appearing in prose
+    for (const alias of world.nuidAliases.values()) {
+      if (!alias.surface || alias.targetNuid === srcCard.nuid) continue;
+      const target = world.cards.get(alias.targetNuid);
+      if (!target || target.deleted || isColdStorageCard(target)) continue;
+      const aliasKey = entityIdentityKey(alias.surface);
+      if (aliasKey.length < 4 || SLEEP_STOPWORDS.has(aliasKey)) continue;
+      if (!paddedProse.includes(` ${aliasKey} `)) continue;
+      if (linkExistsBetween(srcCard.nuid, target.nuid)) continue;
+      const rel = inferSemanticRelationVerb(srcCard.sig, target.sig, prose);
+      proposeLink(
+        `link-alias:${srcCard.nuid}->${target.nuid}`,
+        srcCard,
+        target,
+        rel,
+        'associative',
+        870,
+        `Link [[${srcCard.title}]] >>${rel}>> [[${target.title}]] via alias "${alias.surface}"`,
+      );
+    }
+  }
+
+  // 4E. Conservative shared-context cue linking (capped <= 2 per card, requires >= 2 distinct cues + shared doc or neighbor)
+  const cuesByNuid = new Map<string, Set<string>>();
+  const docsByNuid = new Map<string, Set<string>>();
+  for (const c of activeForLinking) {
+    cuesByNuid.set(c.nuid, new Set(extractContextCues(cardReadableProse(c), c.title, 8)));
+    docsByNuid.set(c.nuid, new Set(listCardSourceDocs(c)));
+  }
+  const sharedLinkAdds = new Map<string, number>();
+  for (let i = 0; i < activeForLinking.length; i += 1) {
+    const a = activeForLinking[i];
+    if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) continue;
+    const cuesA = cuesByNuid.get(a.nuid)!;
+    const docsA = docsByNuid.get(a.nuid)!;
+    if (cuesA.size < 2 || docsA.size === 0) continue;
+
+    for (let j = i + 1; j < activeForLinking.length; j += 1) {
+      const b = activeForLinking[j];
+      if ((sharedLinkAdds.get(b.nuid) ?? 0) >= 2) continue;
+      if (linkExistsBetween(a.nuid, b.nuid)) continue;
+      const docsB = docsByNuid.get(b.nuid)!;
+      let sharedDoc = false;
+      for (const d of docsA) {
+        if (docsB.has(d)) {
+          sharedDoc = true;
+          break;
+        }
+      }
+      if (!sharedDoc) continue;
+      const cuesB = cuesByNuid.get(b.nuid)!;
+      let sharedCues = 0;
+      for (const cue of cuesA) {
+        if (cuesB.has(cue)) sharedCues += 1;
+      }
+      if (sharedCues >= 2) {
+        const prevLinks = world.links.length;
+        proposeLink(
+          `link-shared-ctx:${a.nuid}<->${b.nuid}`,
+          a,
+          b,
+          'associated_with',
+          'associative',
+          860,
+          `Link [[${a.title}]] >>associated_with>> [[${b.title}]] (${sharedCues} shared domain cues)`,
+        );
+        if (world.links.length > prevLinks) {
+          sharedLinkAdds.set(a.nuid, (sharedLinkAdds.get(a.nuid) ?? 0) + 1);
+          sharedLinkAdds.set(b.nuid, (sharedLinkAdds.get(b.nuid) ?? 0) + 1);
+          if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) break;
+        }
+      }
+    }
+  }
+
+  // ── Job 5: Revise Confidence Up and Down & Promote/Dispute Status ─────────
+  const activeFinal = listActiveWorkingCards();
+  const reconcileContraNuids = new Set(
+    recon.proposals
+      .filter((p) => p.kind === 'contradiction_flag' && p.targetCardNuid)
+      .map((p) => p.targetCardNuid!),
+  );
+  const contradictionsByNuid = detectCardContradictions(world, activeFinal, reconcileContraNuids);
+
+  for (const card of activeFinal) {
+    const freshCard = world.cards.get(card.nuid);
+    if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
+    const currentConf = parseConfidenceMilli(freshCard);
+    const currentStatus = String(freshCard.fields?.status ?? 'provisional').trim().toLowerCase();
+    const docs = listCardSourceDocs(freshCard);
+    const hasSpan =
+      Number(freshCard.fields?.source_start ?? -1) >= 0 && Number(freshCard.fields?.source_end ?? -1) >= 0;
+    const prose = cardReadableProse(freshCard);
+    const activeLinks = world.links.filter(
+      (l) => l.sourceNuid === freshCard.nuid || l.targetNuid === freshCard.nuid,
+    ).length;
+    const mentionCount = Math.max(1, Number(freshCard.fields?.mention_count ?? 1));
+    const contraReasons = contradictionsByNuid.get(freshCard.nuid) ?? [];
+
+    let nextConf = currentConf;
+    let nextStatus = currentStatus;
+    let direction: 'up' | 'down' | 'none' = 'none';
+    let rationale = '';
+
+    if (contraReasons.length > 0) {
+      nextConf = Math.max(100, Math.min(currentConf - 250, 420));
+      nextStatus = 'disputed';
+      if (nextConf < currentConf || currentStatus !== 'disputed') {
+        direction = 'down';
+        rationale = `contradiction(${contraReasons[0]})`;
+      }
+    } else if (
+      (docs.length === 0 && !hasSpan) ||
+      String(freshCard.fields?.source ?? '').toLowerCase() === 'model'
+    ) {
+      // Ungrounded or raw model-asserted card loses confidence unless corroborated
+      const penaltyFloor = docs.length === 0 && !hasSpan ? 320 : 420;
+      const decreased = Math.max(150, Math.min(currentConf - 120, penaltyFloor));
+      if (decreased < currentConf) {
+        nextConf = decreased;
+        direction = 'down';
+        rationale = 'ungrounded_or_model_origin';
+      } else if (currentStatus === 'provisional' && currentConf >= 850) {
+        // Explicit attempt to promote an ungrounded card must pass through immune gate (and get blocked!)
+        tryApply(
+          {
+            id: `conf-promote-check:${freshCard.nuid}`,
+            job: 'revise_confidence',
+            confidenceMilli: currentConf,
+            summary: `Evaluate asserted promotion for "${freshCard.title}"`,
+            targetNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'promote_asserted',
+            targetNuid: freshCard.nuid,
+            sourceOrigin: String(freshCard.fields?.source ?? '').toLowerCase() === 'model' ? 'model' : 'canon',
+            nextStatus: 'asserted',
+          },
+          () => false,
+        );
+      }
+    } else {
+      const evidenceScore = Math.min(
+        960,
+        520 +
+          (docs.length >= 2 ? 220 : docs.length === 1 ? 80 : 0) +
+          (hasSpan ? 80 : 0) +
+          Math.min(120, activeLinks * 45) +
+          (prose.length >= 25 ? 60 : 0) +
+          (mentionCount >= 2 ? 60 : 0),
+      );
+      if (evidenceScore > currentConf + 20) {
+        nextConf = evidenceScore;
+        direction = 'up';
+        rationale = `corroborated(docs=${docs.length},links=${activeLinks},mentions=${mentionCount})`;
+      }
+      if (nextConf >= 850 && currentStatus === 'provisional') {
+        nextStatus = 'asserted';
+        if (direction === 'none') {
+          direction = 'up';
+          rationale = `threshold_asserted(docs=${docs.length},links=${activeLinks})`;
+        }
+      }
+    }
+
+    if (direction === 'none') continue;
+
+    const actionType =
+      nextStatus === 'asserted' && currentStatus !== 'asserted'
+        ? 'promote_asserted'
+        : 'revise_confidence';
+    const immuneOrigin: SleepImmuneCheckInput['sourceOrigin'] =
+      String(freshCard.fields?.source ?? '').toLowerCase() === 'model' ? 'model' : 'rule';
+
+    tryApply(
+      {
+        id: `conf-${direction}:${freshCard.nuid}:c${cycleNumber}`,
+        job: 'revise_confidence',
+        confidenceMilli: nextConf,
+        summary: `Revise confidence for "${freshCard.title}": ${currentConf} -> ${nextConf} (${currentStatus} -> ${nextStatus}; ${rationale})`,
+        targetNuid: freshCard.nuid,
+        safeToAutoApply: true,
+        detail: { prevConf: currentConf, nextConf, prevStatus: currentStatus, nextStatus, rationale },
+      },
+      {
+        action: actionType,
+        targetNuid: freshCard.nuid,
+        sourceOrigin: immuneOrigin,
+        nextStatus,
+      },
+      () => {
+        const prevLog = String(freshCard.fields?.sleep_confidence_log ?? '').trim();
+        const entry = `c${cycleNumber}:${currentConf}->${nextConf}(${nextStatus})`;
+        const nextLog = prevLog ? `${prevLog}; ${entry}`.slice(-280) : entry;
+        engine.commands.card.update({
+          worldId,
+          actor: observer,
+          nuid: freshCard.nuid,
+          batchId: batchId!,
+          mode: 'discovery',
+          patch: {
+            fields: {
+              confidence_milli: String(nextConf),
+              status: nextStatus,
+              sleep_confidence_log: nextLog,
+              ...(nextStatus === 'disputed' ? { contradiction_flag: 'true' } : {}),
+            },
+          },
+        });
+        if (input.arena) {
+          const eid = input.arena.symbols.internEntity(freshCard.nuid);
+          const kid = input.arena.symbols.internKey('status');
+          const stVal =
+            nextStatus === 'disputed'
+              ? FactStatus.DISPUTED
+              : nextStatus === 'asserted'
+                ? FactStatus.ASSERTED
+                : isTbdCardRecord(freshCard)
+                  ? FactStatus.TBD
+                  : FactStatus.PROVISIONAL;
+          input.arena.setSymbol(eid, kid, nextStatus, {
+            confidenceMilli: nextConf,
+            status: stVal,
+            sourceDoc: docs[0] ?? '',
+            spanStart: Number(freshCard.fields?.source_start ?? -1),
+            spanEnd: Number(freshCard.fields?.source_end ?? -1),
+          });
+        }
+        if (direction === 'up') summary.confidenceRevisedUp += 1;
+        else summary.confidenceRevisedDown += 1;
+        if (nextStatus === 'asserted' && currentStatus !== 'asserted') summary.promotedToAsserted += 1;
+        if (nextStatus === 'disputed' && currentStatus !== 'disputed') summary.markedDisputed += 1;
+        return true;
+      },
+    );
+  }
+
+  const postSchedule = computeAdaptiveSleepSchedule({
+    world,
+    usage: input.usage,
+    idleCycles: appliedCount === 0 ? 1 : 0,
+    config: {
+      caps,
+      maxActionsPerCycle: actionBudget,
+      highConfidenceThreshold: highThreshold,
+    },
+  });
+  const stagedCount = proposals.filter((p) => !p.applied && !p.blockedByImmune).length;
+  const blockedCount = proposals.filter((p) => p.blockedByImmune).length;
+
+  return {
+    ok: true,
+    cycle: cycleNumber,
+    commitPolicy,
+    batchId: appliedCount > 0 ? batchId : null,
+    progressed: appliedCount > 0,
+    appliedCount,
+    stagedCount,
+    blockedCount,
+    proposals,
+    summary,
+    schedule: postSchedule,
+    reconciliation: recon,
+  };
+}
+
+/** Runs multiple adaptive Sleep Cycles until convergence, pause, or maxCycles is reached. */
+export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResult {
+  const maxCycles = Math.max(1, Math.min(200, Math.round(input.maxCycles ?? 10)));
+  const startCycle = Math.max(1, Math.round(input.startCycle ?? 1));
+  const convergeAfter = Math.max(1, Math.round(input.convergeAfterIdleCycles ?? 3));
+  const steps: SleepCycleStepResult[] = [];
+  const batchIds: string[] = [];
+  const totals = createEmptySummary();
+
+  let idleCycles = 0;
+  let converged = false;
+  let stopReason = '';
+
+  for (let i = 0; i < maxCycles; i += 1) {
+    const cycleNum = startCycle + i;
+    const world = input.engine.store.getWorld(input.worldId ?? 'default');
+    const preSched = computeAdaptiveSleepSchedule({
+      world,
+      idleCycles,
+      usage: input.usage,
+      config: {
+        ...(input.caps ? { caps: { ...DEFAULT_SLEEP_CYCLE_CONFIG.caps, ...input.caps } } : {}),
+        ...(input.maxActionsPerCycle !== undefined ? { maxActionsPerCycle: input.maxActionsPerCycle } : {}),
+        ...(input.highConfidenceThreshold !== undefined
+          ? { highConfidenceThreshold: input.highConfidenceThreshold }
+          : {}),
+        convergeAfterIdleCycles: convergeAfter,
+      },
+    });
+    if (!preSched.shouldRun) {
+      converged = preSched.converged;
+      stopReason = preSched.stopReason;
+      break;
+    }
+
+    const step = runCoreSleepCycleStep({
+      ...input,
+      cycleNumber: cycleNum,
+      maxActionsPerCycle: input.maxActionsPerCycle ?? preSched.recommendedMaxActions,
+    });
+    steps.push(step);
+    if (input.onStep) input.onStep(step);
+    if (step.batchId) batchIds.push(step.batchId);
+
+    totals.contextBuilt += step.summary.contextBuilt;
+    totals.linksAdded += step.summary.linksAdded;
+    totals.confidenceRevisedUp += step.summary.confidenceRevisedUp;
+    totals.confidenceRevisedDown += step.summary.confidenceRevisedDown;
+    totals.promotedToAsserted += step.summary.promotedToAsserted;
+    totals.markedDisputed += step.summary.markedDisputed;
+    totals.tbdsSettled += step.summary.tbdsSettled;
+    totals.cardsDiscovered += step.summary.cardsDiscovered;
+    totals.duplicatesMerged += step.summary.duplicatesMerged;
+    totals.coldStored += step.summary.coldStored;
+    totals.immuneBlocked += step.summary.immuneBlocked;
+    totals.reconcilerApplied += step.summary.reconcilerApplied;
+    totals.contradictionsDetected = step.summary.contradictionsDetected;
+    for (const k of Object.keys(totals.byJob) as SleepJobKind[]) {
+      totals.byJob[k] += step.summary.byJob[k];
+    }
+
+    if (step.pausedReason) {
+      stopReason = step.pausedReason;
+      break;
+    }
+
+    if (step.appliedCount === 0 && step.stagedCount === 0) {
+      idleCycles += 1;
+      if (idleCycles >= convergeAfter) {
+        converged = true;
+        stopReason = `Converged after ${idleCycles} idle cycles`;
+        break;
+      }
+    } else {
+      idleCycles = 0;
+    }
+  }
+
+  if (!stopReason) {
+    stopReason = `Completed ${steps.length} cycle(s)`;
+  }
+
+  return {
+    cyclesRun: steps.length,
+    converged,
+    stopReason,
+    steps,
+    batchIds,
+    totals,
+  };
+}
+
+function defaultDeterministicGroundedAnswer(params: {
+  question: CompoundingQuestion;
+  world: CoreWorldState;
+  engine: LoreEngineInstance;
+  worldId: string;
+  observer: string;
+  role: ObserverRole;
+}): { answer: string; abstained: boolean; matchedNuids: string[] } {
+  const { question, world, engine, worldId, observer, role } = params;
+  const qWords = scanLowerWords(question.prompt).filter((w) => !SLEEP_STOPWORDS.has(w) && w.length >= 3);
+  if (qWords.length === 0) {
+    return {
+      answer: '[TBD] Insufficient query specificity; abstaining.',
+      abstained: true,
+      matchedNuids: [],
+    };
+  }
+
+  const visibleCards = engine.queries.card
+    .list({ worldId, observer, role })
+    .filter((c) => !c.deleted && !isColdStorageCard(c) && !isSystemProtectedCard(c) && !isTbdCardRecord(c));
+
+  const aliasesByTarget = new Map<string, string[]>();
+  for (const alias of world.nuidAliases.values()) {
+    if (!alias.targetNuid || !alias.surface) continue;
+    const list = aliasesByTarget.get(alias.targetNuid) ?? [];
+    list.push(alias.surface);
+    aliasesByTarget.set(alias.targetNuid, list);
+  }
+
+  const scored: Array<{ card: CoreCardRecord; score: number }> = [];
+  for (const card of visibleCards) {
+    const titleFold = foldEntityName(card.title);
+    const aliases = aliasesByTarget.get(card.nuid) ?? [];
+    const proseFold = foldEntityName(`${card.title} ${aliases.join(' ')} ${cardReadableProse(card)}`);
+    let score = 0;
+    for (const qw of qWords) {
+      const stem = extractDerivedStem(qw);
+      if (titleFold.includes(qw) || (stem && titleFold.includes(stem))) {
+        score += 4;
+      } else if (aliases.some((a) => foldEntityName(a).includes(qw))) {
+        score += 3;
+      } else if (proseFold.includes(qw)) {
+        score += 1;
+      }
+    }
+    if (isTbdCardRecord(card) && score > 0) score = Math.max(1, score - 1);
+    if (score >= 2) scored.push({ card, score });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      parseConfidenceMilli(b.card) - parseConfidenceMilli(a.card) ||
+      a.card.title.localeCompare(b.card.title),
+  );
+
+  if (scored.length === 0) {
+    return {
+      answer: '[TBD] Insufficient grounded evidence in vault; abstaining.',
+      abstained: true,
+      matchedNuids: [],
+    };
+  }
+
+  const parts: string[] = [];
+  const matchedNuids: string[] = [];
+  for (const hit of scored.slice(0, 3)) {
+    matchedNuids.push(hit.card.nuid);
+    const st = String(hit.card.fields?.status ?? 'provisional').toLowerCase();
+    const conf = parseConfidenceMilli(hit.card);
+    const neighborBits: string[] = [];
+    for (const link of world.links) {
+      const otherNuid =
+        link.sourceNuid === hit.card.nuid ? link.targetNuid : link.targetNuid === hit.card.nuid ? link.sourceNuid : null;
+      if (!otherNuid) continue;
+      const other = engine.queries.card.get({ worldId, nuid: otherNuid, observer, role });
+      if (!other || other.deleted || isColdStorageCard(other)) continue;
+      neighborBits.push(`${link.relationshipType} ${other.title}`);
+    }
+    const baseLine = `${hit.card.title} [${hit.card.sig}, ${st}, conf=${conf}]${hit.card.content ? `: ${hit.card.content.slice(0, 180)}` : ''}${neighborBits.length ? ` | links: ${neighborBits.join('; ')}` : ''}`;
+    parts.push(baseLine);
+  }
+
+  return {
+    answer: parts.join('\n'),
+    abstained: false,
+    matchedNuids,
+  };
+}
+
+function evaluateCompoundingQuestionSet(
+  input: CompoundingMeasurementInput,
+  cycle: number,
+): CompoundingCheckpoint {
+  const worldId = input.worldId ?? 'default';
+  const observer = input.observer ?? 'odin:sleep-cycle';
+  const role: ObserverRole = input.role ?? 'creator';
+  const world = input.engine.store.getWorld(worldId);
+
+  let activeCardCount = 0;
+  let coldCount = 0;
+  let tbdCount = 0;
+  let mergeCandidateCount = 0;
+  let disputedCount = 0;
+  let confSum = 0;
+
+  for (const c of world.cards.values()) {
+    if (!c || c.deleted) continue;
+    if (isColdStorageCard(c)) {
+      coldCount += 1;
+      continue;
+    }
+    if (isSystemProtectedCard(c)) continue;
+    activeCardCount += 1;
+    if (isTbdCardRecord(c)) tbdCount += 1;
+    if (String(c.fields?.status ?? '').toLowerCase() === 'disputed') disputedCount += 1;
+    if (String(c.fields?.merge_candidates ?? '').trim().length > 0) mergeCandidateCount += 1;
+    confSum += parseConfidenceMilli(c);
+  }
+
+  const linkCount = world.links.filter((l) => {
+    const s = world.cards.get(l.sourceNuid);
+    const t = world.cards.get(l.targetNuid);
+    return Boolean(s && !s.deleted && !isColdStorageCard(s) && t && !t.deleted && !isColdStorageCard(t));
+  }).length;
+
+  let correctCount = 0;
+  let abstainedCount = 0;
+  let fabricatedCount = 0;
+  const answers: CompoundingAnswerRecord[] = [];
+
+  for (const q of input.questions) {
+    const rawAns = input.answerer
+      ? input.answerer({ question: q, world, engine: input.engine, worldId, observer, role })
+      : defaultDeterministicGroundedAnswer({ question: q, world, engine: input.engine, worldId, observer, role });
+    const abstained =
+      Boolean(rawAns.abstained) ||
+      /\[tbd\]|abstaining|insufficient\s+grounded/i.test(rawAns.answer);
+    const ansFold = foldEntityName(rawAns.answer);
+    const expected = q.expectedKeywords ?? [];
+    const forbidden = q.forbiddenKeywords ?? [];
+
+    let fabricated = false;
+    if (q.expectAbstain && !abstained) fabricated = true;
+    if (forbidden.some((fk) => ansFold.includes(foldEntityName(fk)))) fabricated = true;
+
+    let correct = false;
+    if (q.expectAbstain) {
+      correct = abstained && !fabricated;
+    } else if (expected.length > 0) {
+      correct =
+        !abstained &&
+        !fabricated &&
+        expected.every((ek) => ansFold.includes(foldEntityName(ek)));
+    } else {
+      correct = !abstained && !fabricated;
+    }
+
+    if (abstained) abstainedCount += 1;
+    if (fabricated) fabricatedCount += 1;
+    if (correct) correctCount += 1;
+
+    answers.push({
+      questionId: q.id,
+      answer: rawAns.answer,
+      abstained,
+      correct,
+      fabricated,
+      matchedNuids: rawAns.matchedNuids ?? [],
+    });
+  }
+
+  const totalQ = Math.max(1, input.questions.length);
+  return {
+    cycle,
+    totalQuestions: input.questions.length,
+    correctCount,
+    abstainedCount,
+    fabricatedCount,
+    accuracyMilli: Math.round((correctCount * 1000) / totalQ),
+    fabricationMilli: Math.round((fabricatedCount * 1000) / totalQ),
+    abstentionMilli: Math.round((abstainedCount * 1000) / totalQ),
+    activeCardCount,
+    coldCount,
+    tbdCount,
+    linkCount,
+    mergeCandidateCount,
+    disputedCount,
+    meanConfidenceMilli: activeCardCount > 0 ? Math.round(confSum / activeCardCount) : 0,
+    answers,
+  };
+}
+
+/**
+ * Measures compounding improvement across Sleep Cycles (cycle 0 baseline -> checkpoints)
+ * on a fixed question set, tracking accuracy, fabrication, abstention, TBD count, links, and confidence.
+ */
+export function measureSleepCompounding(input: CompoundingMeasurementInput): CompoundingReport {
+  const totalCycles = Math.max(1, Math.round(input.totalCycles ?? 5));
+  const measureEvery = Math.max(1, Math.round(input.measureEvery ?? totalCycles));
+  const checkpointSet = new Set<number>(
+    (input.checkpoints && input.checkpoints.length > 0
+      ? input.checkpoints
+      : [0, measureEvery, totalCycles]
+    ).map((n) => Math.max(0, Math.min(totalCycles, Math.round(n)))),
+  );
+  checkpointSet.add(0);
+  checkpointSet.add(totalCycles);
+
+  const checkpoints: CompoundingCheckpoint[] = [];
+  const steps: SleepCycleStepResult[] = [];
+
+  if (checkpointSet.has(0)) {
+    checkpoints.push(evaluateCompoundingQuestionSet(input, 0));
+  }
+
+  for (let c = 1; c <= totalCycles; c += 1) {
+    const step = runCoreSleepCycleStep({
+      ...input,
+      commitPolicy: input.commitPolicy ?? 'auto-high-confidence',
+      cycleNumber: c,
+    });
+    steps.push(step);
+    if (checkpointSet.has(c) || c % measureEvery === 0) {
+      if (!checkpoints.some((cp) => cp.cycle === c)) {
+        checkpoints.push(evaluateCompoundingQuestionSet(input, c));
+      }
+    }
+  }
+
+  checkpoints.sort((a, b) => a.cycle - b.cycle);
+  const baseline = checkpoints[0];
+  const final = checkpoints[checkpoints.length - 1];
+  const improved =
+    final.accuracyMilli > baseline.accuracyMilli ||
+    (final.accuracyMilli >= baseline.accuracyMilli &&
+      final.fabricationMilli <= baseline.fabricationMilli &&
+      (final.tbdCount < baseline.tbdCount ||
+        final.linkCount > baseline.linkCount ||
+        final.mergeCandidateCount < baseline.mergeCandidateCount));
+
+  return {
+    checkpoints,
+    baseline,
+    final,
+    improved,
+    deltas: {
+      accuracyDeltaMilli: final.accuracyMilli - baseline.accuracyMilli,
+      fabricationDeltaMilli: final.fabricationMilli - baseline.fabricationMilli,
+      tbdDelta: final.tbdCount - baseline.tbdCount,
+      linkDelta: final.linkCount - baseline.linkCount,
+      mergeCandidateDelta: final.mergeCandidateCount - baseline.mergeCandidateCount,
+      coldDelta: final.coldCount - baseline.coldCount,
+      confidenceDeltaMilli: final.meanConfidenceMilli - baseline.meanConfidenceMilli,
+    },
+    steps,
+  };
+}
