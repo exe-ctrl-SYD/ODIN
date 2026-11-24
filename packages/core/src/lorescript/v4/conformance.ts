@@ -486,7 +486,7 @@ export function analyzeLoreScriptDocument(
   const integrityErrors: Array<{ code: string; message: string; name?: string }> = [];
   for (const err of evalResult.errors) {
     integrityErrors.push({
-      code: err.type === 'cyclic_dependency' ? 'cyclic_dependency' : err.reason,
+      code: err.type === 'cyclic_dependency' ? 'cyclic_dependency' : 'reason' in err ? err.reason : err.type,
       message: err.message,
       name: err.type === 'formula_error' ? err.formula : undefined,
     });

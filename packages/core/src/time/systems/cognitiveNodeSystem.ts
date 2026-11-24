@@ -25,7 +25,7 @@ export class CognitiveNodeSystem implements WorldSystem {
 
   /** Registers or updates a CognitiveNodeView lid for an entity and mirrors its identity/tags into WorldRegistry. */
   public upsertNode(node: CognitiveNodeView): void {
-    const id = node.identity.id;
+    const id: EntityId = String(node.identity.id);
     this.nodes.set(id, node);
     if (this.registry) {
       this.registry.ingestCognitiveNode(node);

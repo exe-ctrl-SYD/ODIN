@@ -2,6 +2,7 @@
   "name": "odin",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Odin: 100% local Neuro-Symbolic Cognitive Engine built on @workspace/core, Textacy, Seeded Tracery, Norn GOAP, Huginn/Muninn, Yggdrasil Import Wizard, and Speculative Sub-Agent Branching.",
   "workspaces": [
@@ -9,6 +10,7 @@
     "apps/*"
   ],
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build:core": "node --max-old-space-size=96 --max-semi-space-size=2 packages/core/scripts/copy-catalog.mjs",
     "build:store": "node --max-old-space-size=96 --max-semi-space-size=2 packages/core-store-json/scripts/finalize-dist.mjs",
     "build:play": "node --max-old-space-size=96 --max-semi-space-size=2 packages/play/scripts/build-dist.mjs",

@@ -453,7 +453,6 @@ const ALIAS_TO_SIG: Record<string, string> = {
   alliance: 'FAC',
   coalition: 'FAC',
   organization: 'ORG',
-  company: 'ORG',
   agency: 'ORG',
   nonprofit: 'ORG',
   institution: 'ORG',

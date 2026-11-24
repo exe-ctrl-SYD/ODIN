@@ -2215,8 +2215,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
         if (!plan.ok) {
           return {
             ok: false,
-            reason: plan.reason,
-            blockingChangeIds: plan.blockingChangeIds,
+            reason: 'reason' in plan ? plan.reason : 'not_found',
+            blockingChangeIds: 'blockingChangeIds' in plan ? plan.blockingChangeIds : undefined,
             undoneChangeIds: [],
           };
         }
@@ -2265,8 +2265,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
         if (!plan.ok) {
           return {
             ok: false,
-            reason: plan.reason,
-            blockingChangeIds: plan.blockingChangeIds,
+            reason: 'reason' in plan ? plan.reason : 'not_found',
+            blockingChangeIds: 'blockingChangeIds' in plan ? plan.blockingChangeIds : undefined,
             redoneChangeIds: [],
           };
         }
@@ -2734,7 +2734,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             fromBranch: params.fromBranch ?? 'canon',
             forkedFromSeq,
           },
-        });
+        } as Parameters<JournalStorePort['append']>[0]) as JournalEventEnvelope;
       },
     },
 

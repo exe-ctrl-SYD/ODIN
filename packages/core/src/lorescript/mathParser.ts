@@ -257,7 +257,7 @@ function parseExpressionInternal(
       if (syntaxOnly) return { value: 0, milli: false };
       if (integerMode && base.milli && !exponent.milli && exponent.value >= 0) {
         const count = Math.trunc(exponent.value);
-        let acc = FIXED_SCALE;
+        let acc: number = FIXED_SCALE;
         for (let k = 0; k < count; k += 1) {
           acc = fxMul(acc, base.value);
         }

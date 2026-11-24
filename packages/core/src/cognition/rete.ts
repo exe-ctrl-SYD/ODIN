@@ -2,7 +2,7 @@
 // @intent: Provide a lean delta-driven Alpha/Lazy-Beta Rete matcher synchronized incrementally from FactArena dirty slots.
 
 import { FIXED_SCALE, TBD_SENTINEL } from '../kernel/fixedMath';
-import { CognitiveSymbolTable, FactArena, FactKind, type ArenaFactView } from './arena';
+import { CognitiveSymbolTable, FactArena, FactKind, FactStatus, type ArenaFactView } from './arena';
 
 export type ReteOp =
   | 'eq'
@@ -262,10 +262,21 @@ export class LeanReteEngine {
     const targetEntities = entityIds ?? Array.from({ length: arena.symbols.entityCount }, (_, i) => i);
     for (const eid of targetEntities) {
       this.knownEntities.add(eid);
-      arena.forEachEntityFact(eid, (kid, kind, val, rev) => {
+      arena.forEachEntityFact(eid, (kid, kind, val, rev, authority, visibility) => {
         const alphas = this.keyToAlphas.get(kid);
         if (!alphas) return;
-        const fact: ArenaFactView = { kind, value: val, rev };
+        const fact: ArenaFactView = {
+          kind,
+          value: val,
+          rev,
+          authority,
+          visibility,
+          confidenceMilli: 1000,
+          status: kind === FactKind.TBD ? FactStatus.TBD : FactStatus.ASSERTED,
+          sourceDoc: '',
+          spanStart: -1,
+          spanEnd: -1,
+        };
         for (let a = 0; a < alphas.length; a += 1) {
           const alpha = alphas[a];
           if (evaluateAlphaMatch(alpha, fact, this.symbols)) {

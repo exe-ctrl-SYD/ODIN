@@ -987,7 +987,7 @@ export function synthesizeCognitiveThesisFromCluster(
     promptText: promptContext,
     seed: options.seed ?? cluster.clusterId,
     includeInterjection: false,
-    includeAntonymContrast: cluster.kind === 'dialectical_tension',
+    includeContrast: cluster.kind === 'dialectical_tension',
     maxClauses: 2,
   });
 

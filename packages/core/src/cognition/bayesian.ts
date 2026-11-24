@@ -562,7 +562,7 @@ export function inferPosteriors(
       continue;
     }
 
-    let factors = baseFactors.map((f) => ({
+    let factors: Factor[] = baseFactors.map((f) => ({
       vars: [...f.vars],
       strides: [...f.strides],
       values: new Int32Array(f.values),
@@ -607,7 +607,7 @@ export function inferPosteriors(
     }
 
     const finalFactors = factors.filter((f) => f.vars.includes(queryIdx));
-    let combined = finalFactors[0];
+    let combined: Factor = finalFactors[0];
     for (let k = 1; k < finalFactors.length; k += 1) {
       const mulRes = multiplyFactors(combined, finalFactors[k], net.stateCounts, maxFactorSize);
       if (!mulRes.ok) {

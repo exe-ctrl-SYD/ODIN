@@ -153,8 +153,11 @@ export function createPlayHost(engine: LoreEngineInstance) {
   };
 
   const recomputeTurnOrder = (session: PlaySessionState): string[] => {
-    const ordered = computeRoundOrder(session.participants, [{ key: 'initiative', dir: 'desc' }]);
-    session.turnOrder = ordered.map((p) => p.id);
+    const ordered = computeRoundOrder(
+      session.participants.map((p) => ({ ...p })),
+      [{ key: 'initiative', dir: 'desc' }],
+    );
+    session.turnOrder = ordered.map((p) => String(p.id));
     return [...session.turnOrder];
   };
 

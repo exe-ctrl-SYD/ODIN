@@ -535,7 +535,8 @@ function extractZebraConstraintLines(rawReply: string): string[] {
 function constraintRefsVars(c: CspConstraintDef, conflictSet: Set<string>): boolean {
   if (c.kind === 'unary_allow' || c.kind === 'unary_forbid') return conflictSet.has(c.variable);
   if (c.kind === 'all_different') return c.variables.some((v) => conflictSet.has(v));
-  return conflictSet.has(c.left) || conflictSet.has(c.right);
+  if ('left' in c && 'right' in c) return conflictSet.has(c.left) || conflictSet.has(c.right);
+  return false;
 }
 
 async function runAtomicZebraTransducer(
@@ -717,8 +718,8 @@ async function runAtomicZebraTransducer(
           lmOutputTokens: totalOut,
           contextReductionPct: 0,
           timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-          rawModelReply: res.reply,
-          fallbackReason: `Clue "${clue}" failed: ${res.err}`,
+          rawModelReply: 'reply' in res ? res.reply : '',
+          fallbackReason: `Clue "${clue}" failed: ${'err' in res ? res.err : 'invalid clue'}`,
           turns,
         };
       }
@@ -867,7 +868,7 @@ export async function runZebraLogicTask(
         lmOutputTokens: 0,
         contextReductionPct: 0,
         timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        fallbackReason: lb.reason,
+        fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
       };
     }
     const sys =
@@ -969,7 +970,7 @@ export async function runZebraLogicTask(
       lmOutputTokens: 0,
       contextReductionPct: 0,
       timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      fallbackReason: lb.reason,
+      fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
     };
   }
 
@@ -1907,7 +1908,7 @@ export async function runBabiLongTask(
         lmOutputTokens: 0,
         contextReductionPct: 0,
         timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        fallbackReason: lb.reason,
+        fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
       };
     }
     const prompt = `${task.context}\n\nQuestion: ${task.question}\nAnswer concisely in one or two words:`;
@@ -2012,7 +2013,7 @@ export async function runBabiLongTask(
       lmOutputTokens: 0,
       contextReductionPct: 0,
       timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      fallbackReason: lb.reason,
+      fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
     };
   }
 
@@ -2526,7 +2527,7 @@ export async function runTheoryOfMindTask(
         lmOutputTokens: 0,
         contextReductionPct: 0,
         timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        fallbackReason: lb.reason,
+        fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
       };
     }
     const sys = 'Track what each person saw or missed carefully. Answer the question with ONLY the container/location name.';
@@ -2614,7 +2615,7 @@ export async function runTheoryOfMindTask(
       lmOutputTokens: 0,
       contextReductionPct: 0,
       timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      fallbackReason: lb.reason,
+      fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
     };
   }
 
@@ -3478,8 +3479,8 @@ async function runAtomicPlanBenchTransducer(
           lmOutputTokens: totalOut,
           contextReductionPct: 0,
           timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-          rawModelReply: r.reply,
-          fallbackReason: `Init clause "${c}" failed: ${r.err}`,
+          rawModelReply: 'reply' in r ? r.reply : '',
+          fallbackReason: `Init clause "${c}" failed: ${'err' in r ? r.err : 'invalid clause'}`,
           turns,
         };
       }
@@ -3503,8 +3504,8 @@ async function runAtomicPlanBenchTransducer(
           lmOutputTokens: totalOut,
           contextReductionPct: 0,
           timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-          rawModelReply: r.reply,
-          fallbackReason: `Goal clause "${c}" failed: ${r.err}`,
+          rawModelReply: 'reply' in r ? r.reply : '',
+          fallbackReason: `Goal clause "${c}" failed: ${'err' in r ? r.err : 'invalid clause'}`,
           turns,
         };
       }
@@ -3615,7 +3616,7 @@ export async function runPlanBenchTask(
         maxExploredStates: 6000,
       });
       if (goapRes.ok) steps = goapRes.plan.steps.map((s) => s.actionId);
-      else reason = goapRes.failure.reason;
+      else reason = 'failure' in goapRes ? goapRes.failure.reason : 'goap_failed';
     } else {
       const htnRes = solveBlocksworldHtn(initFacts, goalPreds, task.blocks, actions, mystery);
       if (htnRes.ok) steps = htnRes.steps;
@@ -3643,7 +3644,7 @@ export async function runPlanBenchTask(
         lmOutputTokens: 0,
         contextReductionPct: 0,
         timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        fallbackReason: lb.reason,
+        fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
       };
     }
     const actionIds = actions.map((a) => a.id);
@@ -3736,7 +3737,7 @@ export async function runPlanBenchTask(
       lmOutputTokens: 0,
       contextReductionPct: 0,
       timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      fallbackReason: lb.reason,
+      fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
     };
   }
 
@@ -4712,7 +4713,7 @@ async function runTwoStageCladderTransducer(
             details: { rung: task.rung, valueMilli: evalRes.valueMilli },
           };
         }
-        lastDiag = evalRes.error;
+        lastDiag = 'error' in evalRes ? evalRes.error : 'Invalid causal spec';
       }
 
       turns.push({ turn: turns.length + 1, lmInputTokens: inTok, lmOutputTokens: outTok, lmReply: rawReply, diagnostic: lastDiag, accepted: false });
@@ -4780,7 +4781,7 @@ export async function runCladderTask(
         lmOutputTokens: 0,
         contextReductionPct: 0,
         timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        fallbackReason: lb.reason,
+        fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
       };
     }
     const sys = 'Solve the causal/probabilistic question directly. End your reply with ONLY "Answer: yes" or "Answer: no".';
@@ -4875,7 +4876,7 @@ export async function runCladderTask(
       details: {
         rung: task.rung,
         valueMilli: evalRes.ok ? evalRes.valueMilli : undefined,
-        ...(evalRes.ok ? {} : { error: evalRes.error }),
+        ...(evalRes.ok ? {} : { error: 'error' in evalRes ? evalRes.error : 'Causal evaluation failed' }),
       },
     };
   }
@@ -4895,7 +4896,7 @@ export async function runCladderTask(
       lmOutputTokens: 0,
       contextReductionPct: 0,
       timingMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      fallbackReason: lb.reason,
+      fallbackReason: 'reason' in lb ? lb.reason : 'Loopback unavailable',
     };
   }
 
@@ -4977,7 +4978,7 @@ export async function runCladderTask(
           details: { rung: task.rung, valueMilli: evalRes.valueMilli },
         };
       }
-      lastDiag = evalRes.error;
+      lastDiag = 'error' in evalRes ? evalRes.error : 'Causal evaluation failed';
     }
 
     turns.push({ turn, lmInputTokens: inTok, lmOutputTokens: outTok, lmReply: rawReply, diagnostic: lastDiag, accepted: false });

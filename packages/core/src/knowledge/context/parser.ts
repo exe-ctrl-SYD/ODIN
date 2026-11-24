@@ -81,11 +81,12 @@ function parseNode(value: unknown): LoreContextNode | null {
       || typeof causalPermMilli !== 'number' || !Number.isFinite(causalPermMilli)
       || (summaryDigest !== undefined && typeof summaryDigest !== 'string')
     ) return null;
+    const cleanSummaryDigest = typeof summaryDigest === 'string' ? summaryDigest : undefined;
     node.boundary = {
       state: state as NonNullable<LoreContextNode['boundary']>['state'],
       epistemicPermMilli,
       causalPermMilli,
-      ...(summaryDigest !== undefined ? { summaryDigest } : {}),
+      ...(cleanSummaryDigest !== undefined ? { summaryDigest: cleanSummaryDigest } : {}),
     };
   }
 

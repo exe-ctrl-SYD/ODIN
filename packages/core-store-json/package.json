@@ -2,6 +2,7 @@
   "name": "@workspace/core-store-json",
   "version": "0.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "JSON-file persistence adapter (LoreDatabase + hash-chained journal files) for the headless LoreEngine core.",
   "exports": {

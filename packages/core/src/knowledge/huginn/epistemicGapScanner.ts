@@ -171,7 +171,7 @@ export function scanCardMissingTemplateFields(
   for (const card of cards) {
     if (!card || card.deleted) continue;
     if (isSystemProtectedCard(card)) continue;
-    if (targetNorm && card.nuid.toLowerCase() !== targetNorm && card.id.toLowerCase() !== targetNorm) {
+    if (targetNorm && card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
       continue;
     }
 
@@ -354,7 +354,7 @@ export function scanUnlinkedCardMentions(
   for (const card of cards) {
     if (!card || card.deleted) continue;
     knownRefs.add(card.nuid.trim().toLowerCase());
-    knownRefs.add(card.id.trim().toLowerCase());
+    knownRefs.add(String(card.id).trim().toLowerCase());
     const cleanTitle = card.title.trim().toLowerCase();
     if (cleanTitle) knownRefs.add(cleanTitle);
   }
@@ -366,7 +366,7 @@ export function scanUnlinkedCardMentions(
     if (out.length >= maxTotal) break;
     if (!card || card.deleted) continue;
     if (isSystemProtectedCard(card)) continue;
-    if (targetNorm && card.nuid.toLowerCase() !== targetNorm && card.id.toLowerCase() !== targetNorm) {
+    if (targetNorm && card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
       continue;
     }
 

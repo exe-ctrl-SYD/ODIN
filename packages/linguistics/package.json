@@ -2,6 +2,7 @@
   "name": "@workspace/linguistics",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Odin deterministic Textacy NLP ingestion, @LORE_CONTEXT token compression metrics, seeded SplitMix64 Tracery synthesizer, and loopback-only model bridge.",
   "exports": {

@@ -670,7 +670,7 @@ export class WorldRegistry {
    * without requiring legacy VTT vitals/morphology fields.
    */
   public ingestCognitiveNode(node: CognitiveNodeView): EntityId {
-    const entityId = node.identity.id;
+    const entityId: EntityId = String(node.identity.id);
     this.createEntity(entityId);
     const now = this.clock();
 
@@ -679,7 +679,7 @@ export class WorldRegistry {
       title: node.identity.title,
       sigil: node.identity.sig,
       phylum: node.identity.phylum,
-      mark: node.identity.mark,
+      mark: node.identity.nuid.split('-')[3] || 'FE',
       sourceType: 'cognitive_node',
       checksum: node.identity.checksum,
       createdAt: now,
@@ -742,16 +742,16 @@ export class WorldRegistry {
         }
       }
       const permMilli = env ? Math.max(0, Math.min(1000, Math.round(env.permeabilityRating * 1000))) : 500;
-      const boundaryState = permMilli === 0 ? 'sealed' : permMilli >= 800 ? 'open' : 'permeable';
+      const boundaryState = permMilli === 0 ? 'sealed' : 'open';
       return {
         identity: {
+          nuid: entityId,
           id: entityId,
           title: identity.title,
           sig: identity.sigil,
           phylum: identity.phylum,
-          mark: identity.mark,
           tags: tagComp ? Array.from(tagComp.tags) : [],
-          authority: 'Derived',
+          authority: 'derived',
           provenance: 'world_registry',
           checksum: identity.checksum,
         },
@@ -767,7 +767,7 @@ export class WorldRegistry {
           causalPermMilli: permMilli,
           kineticPermMilli: permMilli,
           physicalPermMilli: permMilli,
-          clearance: boundaryState === 'sealed' ? 'secret' : 'public',
+          clearance: boundaryState === 'sealed' ? 'hidden' : 'public',
           shadowGated: false,
           summaryDigest: identity.title,
           rolledUpTbdCount: 0,
@@ -777,9 +777,14 @@ export class WorldRegistry {
           parentsByAxis: {},
           childrenByAxis: {},
           lateralEdges: [],
+          closedRefs: [],
+          transcludedRefs: [],
+          adjacentNodes: [],
         },
         kinetics: {
           activeRspTraces: [],
+          influence: { tbdUncertaintyMilli: 0, causalRiskMilli: 0, salienceMilli: 0 },
+          epistemicStatus: 'inferred',
         },
         facets: {},
       };

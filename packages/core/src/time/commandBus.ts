@@ -23,7 +23,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Inspect Cognitive Lid',
     category: 'utility',
     preconditions: { requiresTarget: true },
-    utilityWeights: { baseScore: 30, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 30, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsSelfTags: ['lid_inspected'] },
   },
   {
@@ -31,7 +31,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Traverse Huginn Graph',
     category: 'utility',
     preconditions: { requiresTarget: false },
-    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsSelfTags: ['graph_walked'] },
   },
   {
@@ -39,7 +39,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Resolve TBD Frontier',
     category: 'utility',
     preconditions: { requiresTarget: true },
-    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsTargetTags: ['tbd_verified'], removesTargetTags: ['tbd_unresolved'] },
   },
   {
@@ -47,7 +47,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Synthesize Knowledge Node',
     category: 'utility',
     preconditions: { requiresTarget: false },
-    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 35, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsSelfTags: ['synthesized'] },
   },
   {
@@ -55,7 +55,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Seal & Quarantine Boundary',
     category: 'utility',
     preconditions: { requiresTarget: true },
-    utilityWeights: { baseScore: 45, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 45, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsTargetTags: ['sealed', 'quarantined'] },
   },
   {
@@ -63,7 +63,7 @@ export const ODIN_COGNITIVE_ACTION_CARDS: ActionCard[] = [
     name: 'Verify Symbolic Claim',
     category: 'utility',
     preconditions: { requiresTarget: true },
-    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0 },
+    utilityWeights: { baseScore: 40, healthFactor: 0, threatFactor: 0, aggressionFactor: 0, selfPreservationFactor: 0 },
     postconditions: { addsTargetTags: ['verified'] },
   },
 ];

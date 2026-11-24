@@ -174,6 +174,7 @@ export interface TagComponent {
 export interface ActionCard {
   id: string;
   name: string;
+  category?: string;
   preconditions: {
     requiresTarget?: boolean;
     minDistance?: number;

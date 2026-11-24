@@ -2,6 +2,7 @@
   "name": "@workspace/core",
   "version": "0.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Headless Odin cognitive core. Domain-general NCCLM, LoreScript, Huginn, Muninn, Norn, Yggdrasil, and opt-in legacy VTT vault.",
   "exports": {

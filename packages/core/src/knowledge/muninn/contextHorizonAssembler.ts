@@ -198,7 +198,7 @@ function resolveWorldCardNuid(world: CoreWorldState, ref: string): string | null
 }
 
 function cognitiveNodeToLoreContextNode(node: CognitiveNodeView, zoom: 0 | 1 | 2): LoreContextNode {
-  const canonicalFacts: LoreCanonicalFacts = {};
+  const canonicalFacts: Record<string, LoreCanonicalFacts[string]> = {};
   for (const [k, v] of Object.entries(node.state.facts)) {
     if (
       typeof v === 'string' ||

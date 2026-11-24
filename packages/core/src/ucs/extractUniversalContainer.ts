@@ -576,8 +576,10 @@ export function extractCognitiveNode(
     .trim()
     .toUpperCase();
   const rawId = card.id ?? card.nuid ?? fields.nexus_uid ?? fields.nuid ?? card.title ?? 'UNKN';
+  const safeId: string | number =
+    typeof rawId === 'string' || typeof rawId === 'number' ? rawId : String(rawId);
   const nuidCandidate = String(
-    card.nuid || fields.nexus_uid || fields.nuid || (tryParseUID(String(rawId)) ? rawId : '') || getNexusUID(String(rawId), sig),
+    card.nuid || fields.nexus_uid || fields.nuid || (tryParseUID(String(rawId)) ? rawId : '') || getNexusUID(String(rawId)),
   );
   const title = String(card.title || fields.name || nuidCandidate);
   const loreText = typeof card.content === 'string' ? card.content : '';
@@ -609,13 +611,15 @@ export function extractCognitiveNode(
     : DOMAIN_PHYLUM_MAP[sig] ?? '';
   if (!phylum) {
     const lexMatch = getDefaultYggdrasilLexicon().disambiguateWordSense(title);
-    phylum = lexMatch?.category || 'CognitiveConcept';
+    phylum = lexMatch?.sig ? (DOMAIN_PHYLUM_MAP[lexMatch.sig] ?? 'CognitiveConcept') : 'CognitiveConcept';
   }
 
   const facts: Record<string, string | number | boolean | null> = {};
   for (const [k, v] of Object.entries(fields)) {
-    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null) {
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
       facts[k] = v;
+    } else if (v === null) {
+      facts[k] = null;
     }
   }
   if (evalRes) {
@@ -948,7 +952,7 @@ export function extractCognitiveNode(
   const facets: CognitiveNodeFacets = {};
   const derivedComps = deriveEntityComponentsOnRead(
     {
-      id: rawId,
+      id: safeId,
       nuid: nuidCandidate,
       templateId: card.templateId,
       title,
@@ -1028,9 +1032,15 @@ export function extractCognitiveNode(
     VTT_LEGACY_SIGS.has(sig) ||
     VTT_FIELD_MARKERS.some((k) => k in fields);
   if (hasLegacyVttMarkers) {
+    const entriesMapArg =
+      options.entriesMap instanceof Map
+        ? options.entriesMap
+        : options.entriesMap
+          ? new Map<string | number, Record<string, any>>(Object.entries(options.entriesMap))
+          : undefined;
     const legacyUcs = extractUniversalContainer(
       card as Parameters<typeof extractUniversalContainer>[0],
-      options.entriesMap,
+      entriesMapArg,
     );
     const converted = fromLegacyUniversalContainer(legacyUcs);
     if (converted.facets?.vttEmbodiment) {
@@ -1040,7 +1050,7 @@ export function extractCognitiveNode(
 
   const identityWithoutChecksum: Omit<CognitiveNodeIdentity, 'checksum'> = {
     nuid: nuidCandidate,
-    id: rawId,
+    id: safeId,
     title,
     sig,
     phylum,

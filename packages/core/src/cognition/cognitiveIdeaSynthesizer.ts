@@ -21,7 +21,7 @@ export type OdinEpistemicRole =
 
 export const ODIN_EPISTEMIC_ROLE_META: Record<
   OdinEpistemicRole,
-  { label: string; shortLabel: string; axis: ContainmentAxis; description: string }
+  { label: string; shortLabel: string; axis: ContainmentAxis | 'epistemic' | 'semantic'; description: string }
 > = {
   axiom_concept: {
     label: 'Axiom & @CONCEPT',
@@ -554,10 +554,10 @@ export function discoverSynthesizableClusters(input: {
         : inferSemanticRelationVerb(a.sig, b.sig, `${a.title} ${b.title} ${anchorStr}`);
     const relAxis: ContainmentAxis =
       kind === 'dialectical_tension'
-        ? 'epistemic'
+        ? 'scope'
         : sameSig && a.hypernymId === b.hypernymId
           ? 'taxonomic'
-          : 'semantic';
+          : 'associative';
 
     const proposedThesisSummary =
       kind === 'dialectical_tension'

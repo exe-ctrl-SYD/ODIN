@@ -363,7 +363,6 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
   arrested: 'arrests', arrest: 'arrests', arrests: 'arrests',
   imprisoned: 'imprisons', imprison: 'imprisons', imprisons: 'imprisons',
   married: 'marries', marry: 'marries', marries: 'marries',
-  commanded: 'commands', command: 'commands', commands: 'commands',
   died: 'dies', die: 'dies', dies: 'dies',
   boarded: 'boards', board: 'boards', boards: 'boards',
   nursed: 'nurses', nurse: 'nurses', nurses: 'nurses',

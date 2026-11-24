@@ -630,7 +630,7 @@ export class FractalTopologyIndex {
       const e = this.getEdgeAt(idx);
       if (!e) continue;
       if (e.isSecret && !includeSecret) continue;
-      const key = `${e.target}:${e.relation}:${e.direction}:${e.axis}`;
+      const key = `${e.target}:${e.relType}:${e.direction}:${e.axis}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({
@@ -648,7 +648,7 @@ export class FractalTopologyIndex {
       const e = this.getEdgeAt(idx);
       if (!e || e.direction !== 'bidirectional') continue;
       if (e.isSecret && !includeSecret) continue;
-      const key = `${e.source}:${e.relation}:bidirectional:${e.axis}`;
+      const key = `${e.source}:${e.relType}:bidirectional:${e.axis}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({

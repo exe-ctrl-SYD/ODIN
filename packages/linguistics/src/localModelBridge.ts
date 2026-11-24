@@ -176,6 +176,7 @@ export async function withLoopbackLmLock<T>(
 }
 
 export interface LocalModelSynthesisRequest extends GroundedSynthesisInput {
+  focalTitle?: string;
   useLoopbackModel?: boolean;
   endpointUrl?: string;
   modelName?: string;
