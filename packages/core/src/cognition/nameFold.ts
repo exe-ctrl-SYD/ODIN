@@ -1,6 +1,24 @@
 // @target: /packages/core/src/cognition/nameFold.ts [new file] | @lang: typescript | @theory: Unicode Normalization
 // @intent: Fold accent and case variants of a name onto one identity key, and pick the clearest written form.
 
+const CONTEXT_CUE_STOPWORDS = new Set([
+  'about', 'above', 'after', 'again', 'against', 'almost', 'alone', 'along', 'already', 'also',
+  'although', 'always', 'among', 'another', 'around', 'because', 'become', 'becomes', 'became',
+  'been', 'before', 'behind', 'being', 'below', 'beneath', 'beside', 'between', 'beyond', 'both',
+  'called', 'could', 'describe', 'described', 'describes', 'does', 'doing', 'done', 'down', 'during',
+  'each', 'either', 'else', 'even', 'ever', 'every', 'example', 'examples', 'figure', 'first',
+  'following', 'found', 'fr' + 'om', 'further', 'given', 'have', 'having', 'here', 'hers',
+  'herself', 'himself', 'however', 'including', 'into', 'itself', 'just', 'known', 'last', 'less',
+  'like', 'made', 'make', 'makes', 'many', 'might', 'more', 'most', 'much', 'must', 'neither',
+  'never', 'next', 'none', 'only', 'other', 'others', 'otherwise', 'ours', 'ourselves', 'over',
+  'paper', 'papers', 'result', 'results', 'same', 'section', 'several', 'shall', 'should', 'show',
+  'shown', 'shows', 'since', 'some', 'studied', 'studies', 'study', 'such', 'table', 'than',
+  'that', 'their', 'theirs', 'them', 'themselves', 'then', 'there', 'these', 'they', 'this',
+  'those', 'though', 'through', 'thus', 'under', 'until', 'used', 'uses', 'using', 'very', 'were',
+  'what', 'whatever', 'when', 'where', 'whereas', 'whether', 'which', 'while', 'whom', 'whose',
+  'will', 'with', 'within', 'without', 'would', 'your', 'yours', 'yourself', 'yourselves',
+]);
+
 /**
  * Identity key for a name. Accent marks and case differences fold together,
  * so Dantès, Dantes, and DANTÈS share one key. Apostrophe glyphs fold together too.
@@ -214,10 +232,124 @@ export function relateMentionContext(
   return 'ambiguous';
 }
 
+function isCueCharCode(cp: number): boolean {
+  return (
+    (cp >= 65 && cp <= 90) ||
+    (cp >= 97 && cp <= 122) ||
+    (cp >= 48 && cp <= 57) ||
+    cp === 45 ||
+    cp >= 0xc0
+  );
+}
+
+/**
+ * Single-pass extractor of meaningful lowercase context cues from evidence text,
+ * excluding stopwords, short tokens, numbers, and words from the entity's own name.
+ */
+export function extractContextCues(text: string, excludeName = '', limit = 8): string[] {
+  if (!text || limit <= 0) return [];
+  const excluded = new Set<string>();
+  if (excludeName) {
+    for (const part of neighbourKeys([excludeName])) excluded.add(part);
+    const cleaned = foldEntityName(stripTrailingPossessive(excludeName));
+    let s = -1;
+    for (let i = 0; i <= cleaned.length; i += 1) {
+      const cp = i < cleaned.length ? cleaned.charCodeAt(i) : 32;
+      if (i < cleaned.length && isCueCharCode(cp)) {
+        if (s < 0) s = i;
+      } else if (s >= 0) {
+        const tok = cleaned.slice(s, i);
+        if (tok) excluded.add(tok);
+        s = -1;
+      }
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let start = -1;
+  const len = text.length;
+  for (let i = 0; i <= len; i += 1) {
+    const cp = i < len ? text.charCodeAt(i) : 32;
+    if (i < len && isCueCharCode(cp)) {
+      if (start < 0) start = i;
+      continue;
+    }
+    if (start < 0) continue;
+    const rawTok = text.slice(start, i);
+    start = -1;
+    const folded = foldEntityName(stripTrailingPossessive(rawTok));
+    let clean = folded;
+    while (clean.startsWith('-')) clean = clean.slice(1);
+    while (clean.endsWith('-')) clean = clean.slice(0, -1);
+    if (clean.length < 4) continue;
+    let digitsOnly = true;
+    for (let k = 0; k < clean.length; k += 1) {
+      const c = clean.charCodeAt(k);
+      if (c < 48 || c > 57) {
+        digitsOnly = false;
+        break;
+      }
+    }
+    if (digitsOnly) continue;
+    if (CONTEXT_CUE_STOPWORDS.has(clean) || excluded.has(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export interface MentionContextInput {
+  sig?: string;
+  neighbours?: readonly string[];
+  contextCues?: readonly string[];
+}
+
+export interface CardScopeCandidate {
+  sig?: string;
+  scopes: readonly string[];
+  fallbackCues?: readonly string[];
+}
+
+function parseScopeCues(scope: string): string[] {
+  const colon = scope.indexOf(':');
+  const head = colon >= 0 ? scope.slice(colon + 1) : scope;
+  if (!head || head === 'none') return [];
+  return head.split('+').filter(Boolean);
+}
+
+/** Check an incoming mention against every recorded context scope (plus fallback cues) of a card. */
+export function evaluateMentionAgainstCardScopes(
+  incoming: MentionContextInput,
+  candidate: CardScopeCandidate,
+): 'support' | 'conflict' | 'ambiguous' {
+  if (sigCompatibility(incoming.sig, candidate.sig) === 'conflict') return 'conflict';
+  const incomingKeys = neighbourKeys([
+    ...(incoming.neighbours ?? []),
+    ...(incoming.contextCues ?? []),
+  ]);
+  const candidateCues = new Set<string>();
+  for (const scope of candidate.scopes) {
+    for (const cue of parseScopeCues(scope)) candidateCues.add(cue);
+  }
+  for (const cue of neighbourKeys(candidate.fallbackCues)) {
+    candidateCues.add(cue);
+  }
+  if (incomingKeys.length === 0 || candidateCues.size === 0) return 'ambiguous';
+  return incomingKeys.some((key) => candidateCues.has(key)) ? 'support' : 'conflict';
+}
+
 /** Scope key so the same surface can name different cards in different contexts. */
-export function mentionScope(sig: string | undefined, neighbours: readonly string[] | undefined): string {
-  const keys = neighbourKeys(neighbours).sort();
-  const head = keys.slice(0, 6).join('+') || 'none';
+export function mentionScope(
+  sig: string | undefined,
+  neighbours: readonly string[] | undefined,
+  contextCues?: readonly string[],
+): string {
+  const keys = neighbourKeys([
+    ...(neighbours ?? []),
+    ...(contextCues ?? []),
+  ]).sort();
+  const head = keys.slice(0, 8).join('+') || 'none';
   const sigPart = String(sig ?? 'CPT').trim().toUpperCase() || 'CPT';
   return `${sigPart}:${head}`;
 }

@@ -14,7 +14,7 @@
     "build:play": "node --max-old-space-size=96 --max-semi-space-size=2 packages/play/scripts/build-dist.mjs",
     "build:linguistics": "node --max-old-space-size=96 --max-semi-space-size=2 packages/linguistics/scripts/build-dist.mjs",
     "build:swarm": "node --max-old-space-size=96 --max-semi-space-size=2 packages/swarm/scripts/build-dist.mjs",
-    "test:odin": "node --max-old-space-size=96 --max-semi-space-size=2 --test --test-concurrency=1 scripts/odin.test.mjs scripts/lorescript-safety.test.mjs scripts/ingestion-provenance.test.mjs scripts/ingest-tightening.test.mjs",
+    "test:odin": "node --max-old-space-size=96 --max-semi-space-size=2 --test --test-concurrency=1 scripts/odin.test.mjs scripts/lorescript-safety.test.mjs scripts/ingestion-provenance.test.mjs scripts/ingest-tightening.test.mjs scripts/research-papers-identity.test.mjs",
     "test:core": "node --max-old-space-size=96 --max-semi-space-size=2 --test --test-concurrency=1 packages/core/scripts/purity-guard.test.mjs packages/core/scripts/core-engine.test.mjs",
     "bench:graphwalks": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/graphwalks-bench.mjs",
     "bench:gauntlet": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/odin-gauntlet.mjs",
