@@ -210,6 +210,7 @@ export interface TextacyProseAnalysis {
   adverbialModifiers?: TextacyAdverbialModifier[];
   interjections?: TextacyInterjection[];
   taxonomicAssertions?: TextacyTaxonomicAssertion[];
+  discoveredWordCount?: number;
 }
 
 export type TextacyAnalysisResult = TextacyProseAnalysis;
@@ -816,10 +817,10 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
       ninePos: toNineWordType(pos),
       ...(lexProfile
         ? {
-            synsetId: lexProfile.synsetId,
-            inferredSig: lexProfile.sig,
-            fromYggdrasil: true,
-          }
+          synsetId: lexProfile.synsetId,
+          inferredSig: lexProfile.sig,
+          fromYggdrasil: true,
+        }
         : lexHit
           ? { synsetId: lexHit.synsetId, fromYggdrasil: true }
           : { fromYggdrasil: false }),

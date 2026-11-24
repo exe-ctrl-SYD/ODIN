@@ -99,6 +99,12 @@ import { parseLoreScript } from '../lorescript/parseLoreScript';
 import { resolveSigil, tryParseUID } from '../cards/nuid';
 import { surfaceAliasKey } from '../cognition/nameFold';
 import {
+  isColdStorageCard,
+  reviveColdStorageCard,
+  searchColdStorageCards,
+  type ColdStorageSearchHit,
+} from '../cognition/sleepCycle';
+import {
   LORE_ENTRY_FLAGS,
   LORE_TEMPLATE_CATEGORIES,
   LORE_TEMPLATE_REFERENCE,
@@ -295,12 +301,14 @@ export function createEngine(options: CreateEngineOptions = {}) {
         return filterCardForObserver(world, raw, ctx);
       },
 
-      list(params: { worldId?: string } & ReadObserverContext): CoreCardRecord[] {
+      list(params: { worldId?: string; includeCold?: boolean } & ReadObserverContext): CoreCardRecord[] {
         const ctx = requireObserverContext(params);
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
+        const includeCold = Boolean(params.includeCold);
         const visible: CoreCardRecord[] = [];
         for (const card of world.cards.values()) {
+          if (!includeCold && isColdStorageCard(card)) continue;
           const filtered = filterCardForObserver(world, card, ctx);
           if (filtered) visible.push(filtered);
         }
@@ -313,6 +321,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           query?: string;
           sig?: string;
           tags?: string[];
+          includeCold?: boolean;
         } & ReadObserverContext,
       ): CoreCardRecord[] {
         const ctx = requireObserverContext(params);
@@ -342,6 +351,24 @@ export function createEngine(options: CreateEngineOptions = {}) {
             .join(' ')
             .toLowerCase();
           return haystack.includes(q);
+        });
+      },
+
+      searchCold(
+        params: {
+          worldId?: string;
+          query?: string;
+          limit?: number;
+        } & ReadObserverContext,
+      ): ColdStorageSearchHit[] {
+        const ctx = requireObserverContext(params);
+        const worldId = params.worldId ?? 'default';
+        const world = store.getWorld(worldId);
+        const rawHits = searchColdStorageCards(world, params.query ?? '', params.limit ?? 25);
+        return rawHits.filter((hit) => {
+          const card = world.cards.get(hit.nuid);
+          if (!card) return false;
+          return Boolean(filterCardForObserver(world, card, ctx));
         });
       },
 
@@ -1399,6 +1426,53 @@ export function createEngine(options: CreateEngineOptions = {}) {
         recordChangeFromEventSnapshots(world, envelope, beforeCards, [existing.nuid], [], []);
         world.ecsStateCache = null;
         return updated;
+      },
+
+      moveToCold(params: {
+        worldId?: string;
+        actor: string;
+        nuid: string;
+        reason?: string;
+        mergedIntoNuid?: string;
+        batchId?: string;
+      }): CoreCardRecord | null {
+        const worldId = params.worldId ?? 'default';
+        const world = store.getWorld(worldId);
+        const existing = resolveCardRaw(worldId, params.nuid) ?? world.cards.get(params.nuid);
+        if (!existing || existing.deleted) return null;
+        const nextTags = Array.from(
+          new Set([
+            ...(existing.tags ?? []).filter((t) => String(t).toLowerCase() !== 'tbd'),
+            'cold-storage',
+          ]),
+        );
+        return commands.card.update({
+          worldId,
+          actor: params.actor,
+          nuid: existing.nuid,
+          ...(params.batchId ? { batchId: params.batchId } : {}),
+          mode: 'discovery',
+          patch: {
+            tags: nextTags,
+            fields: {
+              status: 'cold',
+              cold_storage: 'true',
+              cold_reason: params.reason ?? 'Archived to cold storage',
+              ...(params.mergedIntoNuid ? { cold_merged_into: params.mergedIntoNuid } : {}),
+              cold_retired_at_tick: String(world.tick),
+            },
+          },
+        });
+      },
+
+      reviveFromCold(params: {
+        worldId?: string;
+        actor: string;
+        nuid: string;
+        restoredStatus?: 'provisional' | 'asserted';
+        batchId?: string;
+      }): { ok: boolean; card?: CoreCardRecord | null; batchId?: string; error?: string } {
+        return reviveColdStorageCard(facade, params);
       },
 
       permanentDelete(params: {
@@ -3610,7 +3684,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
     },
   };
 
-  return {
+  const facade = {
     store,
     journal,
     rng,
@@ -3618,6 +3692,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
     queries,
     commands,
   };
+  return facade;
 }
 
 export type LoreEngineInstance = ReturnType<typeof createEngine>;

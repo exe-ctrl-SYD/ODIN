@@ -59,11 +59,24 @@ export const FactStatus = {
   TBD: 2,
   DISPUTED: 3,
   RETIRED: 4,
+  COLD: 5,
 } as const;
 
 export type FactStatusValue = (typeof FactStatus)[keyof typeof FactStatus];
 
-export const FACT_STATUS_NAMES = ['asserted', 'provisional', 'tbd', 'disputed', 'retired'] as const;
+export const FACT_STATUS_NAMES = ['asserted', 'provisional', 'tbd', 'disputed', 'retired', 'cold'] as const;
+
+export interface ColdFactSearchHit {
+  entity: string;
+  key: string;
+  kindName: string;
+  valueLabel: string;
+  confidenceMilli: number;
+  sourceDoc: string;
+  spanStart: number;
+  spanEnd: number;
+  rev: number;
+}
 
 export interface FactWriteMeta {
   authority?: FactAuthorityValue;
@@ -1104,6 +1117,93 @@ export class FactArena {
     return this.symbols.getSymbolName(this.slotVal[idx]) ?? '';
   }
 
+  /**
+   * Moves an active fact into non-destructive cold storage (`FactStatus.COLD`).
+   * The prior active belief stays recorded in `readFactHistory` and journal history.
+   */
+  public moveFactToCold(
+    entityId: number,
+    keyId: number,
+    meta?: Pick<FactWriteMeta, 'sourceDoc' | 'spanStart' | 'spanEnd'>,
+  ): boolean {
+    const idx = this.findSlot(entityId, keyId);
+    if (idx < 0) return false;
+    const kind = this.slotKind[idx] as FactKindValue;
+    if (kind === FactKind.UNSET) return false;
+    if (this.slotStatus[idx] === FactStatus.COLD) return true;
+    const val = this.slotVal[idx];
+    this.setFact(entityId, keyId, kind, val, {
+      ...meta,
+      status: FactStatus.COLD,
+    });
+    return true;
+  }
+
+  /** Restores a cold-stored fact back into active memory while retaining its cold revision in history. */
+  public reviveColdFact(
+    entityId: number,
+    keyId: number,
+    restoredStatus: FactStatusValue = FactStatus.PROVISIONAL,
+    meta?: Pick<FactWriteMeta, 'confidenceMilli' | 'sourceDoc' | 'spanStart' | 'spanEnd'>,
+  ): boolean {
+    const idx = this.findSlot(entityId, keyId);
+    if (idx < 0) return false;
+    const kind = this.slotKind[idx] as FactKindValue;
+    if (kind === FactKind.UNSET || this.slotStatus[idx] !== FactStatus.COLD) return false;
+    const val = this.slotVal[idx];
+    this.setFact(entityId, keyId, kind, val, {
+      ...meta,
+      status: restoredStatus,
+    });
+    return true;
+  }
+
+  /** Searches cold-stored fact slots by entity name, key, value label, or source document. */
+  public searchColdFacts(query = '', limit = 25): ColdFactSearchHit[] {
+    const maxHits = Math.max(1, Math.min(200, Math.round(limit)));
+    const qLower = query.trim().toLowerCase();
+    const hits: ColdFactSearchHit[] = [];
+
+    for (let i = 0; i < this.capacity; i += 1) {
+      const eid = this.slotEntity[i];
+      const kind = this.slotKind[i];
+      if (eid < 0 || kind === FactKind.UNSET || this.slotStatus[i] !== FactStatus.COLD) continue;
+      const entity = this.symbols.getEntityName(eid) ?? '';
+      const key = this.symbols.getKeyName(this.slotKey[i]) ?? '';
+      const valueLabel = this.valueLabel(kind, this.slotVal[i]);
+      const docId = this.slotSourceDoc[i];
+      const sourceDoc = docId >= 0 ? this.symbols.getSymbolName(docId) ?? '' : '';
+      if (qLower) {
+        const hay = `${entity} ${key} ${valueLabel} ${sourceDoc}`.toLowerCase();
+        if (!hay.includes(qLower)) continue;
+      }
+      const kindName =
+        kind === FactKind.TBD
+          ? 'tbd'
+          : kind === FactKind.BOOL
+            ? 'bool'
+            : kind === FactKind.MILLI
+              ? 'milli'
+              : kind === FactKind.SYMBOL
+                ? 'symbol'
+                : 'unset';
+      hits.push({
+        entity,
+        key,
+        kindName,
+        valueLabel,
+        confidenceMilli: this.slotConfidence[i],
+        sourceDoc,
+        spanStart: this.slotSpanStart[i],
+        spanEnd: this.slotSpanEnd[i],
+        rev: this.slotRev[i],
+      });
+      if (hits.length >= maxHits) break;
+    }
+
+    return hits;
+  }
+
   public forEachEntityFact(
     entityId: number,
     visitor: (
@@ -1133,16 +1233,26 @@ export class FactArena {
     }
   }
 
-  public toFactStateForEntity(entityId: number): Record<string, FactValue> {
+  public toFactStateForEntity(entityId: number, options?: { includeCold?: boolean }): Record<string, FactValue> {
     const out: Record<string, FactValue> = Object.create(null);
-    this.forEachEntityFact(entityId, (keyId, kind, val) => {
-      const keyName = this.symbols.getKeyName(keyId);
-      if (!keyName) return;
-      if (kind === FactKind.TBD) out[keyName] = '[TBD]';
-      else if (kind === FactKind.BOOL) out[keyName] = val !== 0;
-      else if (kind === FactKind.MILLI) out[keyName] = val / FIXED_SCALE;
-      else if (kind === FactKind.SYMBOL) out[keyName] = this.symbols.getSymbolName(val) ?? '';
-    });
+    const includeCold = Boolean(options?.includeCold);
+    if (entityId < 0 || entityId >= this.entityHeadSlot.length) return out;
+    let slot = this.entityHeadSlot[entityId];
+    while (slot >= 0) {
+      const kind = this.slotKind[slot] as FactKindValue;
+      const status = this.slotStatus[slot];
+      if (kind !== FactKind.UNSET && (includeCold || status !== FactStatus.COLD)) {
+        const keyName = this.symbols.getKeyName(this.slotKey[slot]);
+        if (keyName) {
+          const val = this.slotVal[slot];
+          if (kind === FactKind.TBD) out[keyName] = '[TBD]';
+          else if (kind === FactKind.BOOL) out[keyName] = val !== 0;
+          else if (kind === FactKind.MILLI) out[keyName] = val / FIXED_SCALE;
+          else if (kind === FactKind.SYMBOL) out[keyName] = this.symbols.getSymbolName(val) ?? '';
+        }
+      }
+      slot = this.slotNextInEntity[slot];
+    }
     return out;
   }
 

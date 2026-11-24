@@ -1512,6 +1512,62 @@ export class LoreDatabase {
     return this.entries.filter((e) => e.deletedAt !== null);
   }
 
+  listColdEntries(query = ''): EntryRecord[] {
+    const qLower = String(query ?? '').trim().toLowerCase();
+    return this.entries.filter((e) => {
+      if (e.deletedAt !== null) return false;
+      const st = String(e.fields?.status ?? '').trim().toLowerCase();
+      const isCold =
+        st === 'cold' ||
+        e.fields?.cold_storage === 'true' ||
+        (e.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage');
+      if (!isCold) return false;
+      if (!qLower) return true;
+      const hay = `${e.title ?? ''} ${e.content ?? ''} ${e.fields?.cold_reason ?? ''}`.toLowerCase();
+      return hay.includes(qLower);
+    });
+  }
+
+  moveEntryToCold(id: number, reason = 'Archived to cold storage', actor = 'creator'): EntryRecord | null {
+    const entry = this.entries.find((e) => e.id === id && e.deletedAt === null);
+    if (!entry) return null;
+    const coreNuid = this.resolveCoreNuid(entry);
+    const updatedCard = this.engine.commands.card.moveToCold({
+      worldId: this.worldId,
+      actor,
+      nuid: coreNuid,
+      reason,
+    });
+    if (!updatedCard) return null;
+    entry.fields = { ...(updatedCard.fields ?? {}) };
+    entry.tags = [...updatedCard.tags];
+    entry.version = updatedCard.version;
+    entry.updatedAt = new Date().toISOString();
+    return entry;
+  }
+
+  reviveEntryFromCold(
+    id: number,
+    restoredStatus: 'provisional' | 'asserted' = 'provisional',
+    actor = 'creator',
+  ): EntryRecord | null {
+    const entry = this.entries.find((e) => e.id === id && e.deletedAt === null);
+    if (!entry) return null;
+    const coreNuid = this.resolveCoreNuid(entry);
+    const revived = this.engine.commands.card.reviveFromCold({
+      worldId: this.worldId,
+      actor,
+      nuid: coreNuid,
+      restoredStatus,
+    });
+    if (!revived.ok || !revived.card) return null;
+    entry.fields = { ...(revived.card.fields ?? {}) };
+    entry.tags = [...revived.card.tags];
+    entry.version = revived.card.version;
+    entry.updatedAt = new Date().toISOString();
+    return entry;
+  }
+
   getEntry(id: number): EntryRecord | null {
     return this.entries.find((e) => e.id === id) ?? null;
   }
@@ -2822,6 +2878,16 @@ export interface WorldVaultSnapshot {
   whispers?: CoreWhisperRecord[];
   nuidAliases?: CoreNuidAliasRecord[];
   actions?: RegisteredActionRecord[];
+}
+
+export function filterColdCards(cards: readonly CoreCardRecord[]): CoreCardRecord[] {
+  return cards.filter(
+    (c) =>
+      !c.deleted &&
+      (String(c.fields?.status ?? '').toLowerCase() === 'cold' ||
+        c.fields?.cold_storage === 'true' ||
+        (c.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage')),
+  );
 }
 
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
