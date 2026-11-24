@@ -5,9 +5,11 @@ import {
   ALL_NINE_LEXICAL_POS,
   classifyEntitySig,
   extractEntryFlags,
+  foldEntityName,
   getDefaultYggdrasilLexicon,
   getLatestTemplateForSig,
   listTemplateFields,
+  preferEntitySurface,
   SIG_LOOKUP,
   type LexicalPos,
   type SigAffinityScore,
@@ -81,6 +83,11 @@ export interface TextacySVOTriple {
   passive: boolean;
   sentence: string;
   confidence: number;
+  /** Character offsets into the analyzed document. -1 when the sentence could not be located. */
+  spanStart: number;
+  spanEnd: number;
+  status: 'provisional' | 'asserted' | 'tbd';
+  sourceDoc?: string;
 }
 
 export interface TextacyNounChunk {
@@ -127,6 +134,14 @@ export interface TextacyExtractedEntity {
   rspTraces: string[];
   loreScript: string;
   fields: Record<string, string>;
+  /** Other writings of this same name (accent or case). */
+  aliases: string[];
+  /** Accent or case variants folded onto this entity. */
+  mergeCandidates: Array<{ name: string; reason: 'accent-or-case' }>;
+  spanStart: number;
+  spanEnd: number;
+  status: 'provisional' | 'asserted' | 'tbd';
+  sourceDoc?: string;
 }
 
 export interface TextacyPrepositionalPhrase {
@@ -325,6 +340,39 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
   envelops: 'envelops', enveloped: 'envelops', enveloping: 'envelops',
   harbors: 'harbors', harbored: 'harbors', harboring: 'harbors',
   overlooks: 'overlooks', overlooked: 'overlooks', overlooking: 'overlooks',
+  brought: 'brings', bring: 'brings', brings: 'brings',
+  gave: 'gives', give: 'gives', given: 'gives', gives: 'gives',
+  left: 'leaves', leave: 'leaves', leaves: 'leaves',
+  wrote: 'writes', write: 'writes', written: 'writes', writes: 'writes',
+  drank: 'drinks', drink: 'drinks', drinks: 'drinks',
+  wept: 'weeps', weep: 'weeps', weeps: 'weeps',
+  met: 'meets', meet: 'meets', meets: 'meets',
+  owned: 'owns', own: 'owns', owns: 'owns',
+  belonged: 'belongs', belong: 'belongs', belongs: 'belongs',
+  sailed: 'sails', sail: 'sails', sails: 'sails',
+  arrested: 'arrests', arrest: 'arrests', arrests: 'arrests',
+  imprisoned: 'imprisons', imprison: 'imprisons', imprisons: 'imprisons',
+  married: 'marries', marry: 'marries', marries: 'marries',
+  commanded: 'commands', command: 'commands', commands: 'commands',
+  died: 'dies', die: 'dies', dies: 'dies',
+  boarded: 'boards', board: 'boards', boards: 'boards',
+  nursed: 'nurses', nurse: 'nurses', nurses: 'nurses',
+  entrusted: 'entrusts', entrust: 'entrusts', entrusts: 'entrusts',
+  suspected: 'suspects', suspect: 'suspects', suspects: 'suspects',
+  refused: 'refuses', refuse: 'refuses', refuses: 'refuses',
+  mourned: 'mourns', mourn: 'mourns', mourns: 'mourns',
+  comforted: 'comforts', comfort: 'comforts', comforts: 'comforts',
+  postponed: 'postpones', postpone: 'postpones', postpones: 'postpones',
+  condemned: 'condemns', condemn: 'condemns', condemns: 'condemns',
+  visited: 'visits', visit: 'visits', visits: 'visits',
+  starved: 'starves', starve: 'starves', starves: 'starves',
+  escaped: 'escapes', escape: 'escapes', escapes: 'escapes',
+  proposed: 'proposes', propose: 'proposes', proposes: 'proposes',
+  whispered: 'whispers',
+  swore: 'swears', swear: 'swears', swears: 'swears',
+  promised: 'promises', promise: 'promises', promises: 'promises',
+  touched: 'touches', touch: 'touches', touches: 'touches',
+  signalled: 'signals', signaled: 'signals', signals: 'signals', signal: 'signals',
 });
 
 function lookupVerbLemma(word: string): string | undefined {
@@ -451,7 +499,7 @@ export function segmentProseSentences(text: string): string[] {
     const cleanPara = para.replace(/\n+/g, ' ').trim();
     if (!cleanPara) continue;
     // Split on sentence boundaries while respecting common abbreviations (Dr., Mr., St., etc.)
-    const parts = cleanPara.split(/(?<=[.!?]["”']?)\s+(?=[A-Z"“‘])/);
+    const parts = cleanPara.split(/(?<=[.!?]["”']?)\s+(?=\p{Lu}|["“‘])/u);
     for (const part of parts) {
       const trimmed = part.trim();
       if (trimmed.length >= 4) {
@@ -509,8 +557,24 @@ function looksLikeAdjective(lower: string): boolean {
   return false;
 }
 
+function startsWithCapital(word: string): boolean {
+  const ch = word.codePointAt(0);
+  if (ch === undefined) return false;
+  const s = String.fromCodePoint(ch);
+  const lower = s.toLowerCase();
+  const upper = s.toUpperCase();
+  return lower !== upper && s === upper;
+}
+
+const UWORD = "[\\p{L}\\p{M}][\\p{L}\\p{M}0-9_'’-]{0,40}";
+
+function uPhrase(maxExtraWords: number): string {
+  if (maxExtraWords <= 0) return UWORD;
+  return `${UWORD}(?:\\s+${UWORD}){0,${maxExtraWords}}`;
+}
+
 export function tagSentencePOS(sentence: string): LinguisticToken[] {
-  const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[A-Za-z0-9_'’-]+|[.,!?;:"“”()]/g) || [];
+  const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[\p{L}\p{M}0-9_'’-]+|[.,!?;:"“”()]/gu) || [];
   const tokens: LinguisticToken[] = [];
   const lexicon = getDefaultYggdrasilLexicon();
 
@@ -521,7 +585,7 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
 
     const lower = clean.toLowerCase();
     const isPunct = /^[.,!?;:"“”()]$/.test(raw);
-    const isCap = /^[A-Z]/.test(clean);
+    const isCap = startsWithCapital(clean);
     const prev = tokens[tokens.length - 1];
     const nextRaw = rawMatches[i + 1] ?? '';
     const prevWasBoundary = !prev || prev.pos === 'PUNCT';
@@ -662,7 +726,7 @@ export function resolvePronounCoreferences(sentences: string[]): Map<number, str
 
     // Track explicit Proper Noun / Character / Entity candidates in this sentence
     const explicitMatch = sent.match(
-      /\b((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Keeper|Elder|General|Master|High Cleric)\s+)?[A-Z][a-z]{2,}(?:\s+[A-Z][a-z’']+)?)\b/,
+      /(?<![\p{L}\p{M}])((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Monsieur|M)\s+)?[\p{Lu}][\p{Ll}\p{M}]{1,}(?:\s+[\p{Lu}][\p{Ll}\p{M}'’]+)*)/u,
     );
     if (explicitMatch) {
       const candidate = explicitMatch[1].trim();
@@ -743,11 +807,11 @@ export function extractDirectQuotations(text: string): TextacyQuotation[] {
 
     // Pattern A: "...," shouted Captain Vaelen / said the Tribal Elder
     const afterSpeakerMatch = remainder.match(
-      /\b(said|says|shouted|shouts|whispered|whispers|asked|replied|muttered|declared|warned|commanded|cried|growled|murmured|called|snapped|demanded|spoke)\s+(?:the\s+)?([A-Z][A-Za-z0-9_'’ -]{2,35})/i
+      new RegExp(`\\b(said|says|shouted|shouts|whispered|whispers|asked|replied|muttered|declared|warned|commanded|cried|growled|murmured|called|snapped|demanded|spoke)\\s+(?:the\\s+)?(${uPhrase(2)})`, 'iu'),
     );
     // Pattern B: Tribal Elder: "..." or Captain Vaelen whispered, "..."
     const beforeSpeakerMatch = remainder.match(
-      /([A-Z][A-Za-z0-9_'’ -]{2,35}?)\s*(?::|\b(said|says|shouted|shouts|whispered|whispers|asked|replied|muttered|declared|warned|commanded|cried|growled|murmured|called|snapped|demanded|spoke)\b)/i
+      new RegExp(`(${uPhrase(2)})\\s*(?::|\\b(said|says|shouted|shouts|whispered|whispers|asked|replied|muttered|declared|warned|commanded|cried|growled|murmured|called|snapped|demanded|spoke)\\b)`, 'iu'),
     );
 
     if (afterSpeakerMatch) {
@@ -789,6 +853,10 @@ function isSalientEntityPhrase(phrase: string): boolean {
   const clean = cleanEntityPhrase(phrase);
   if (!clean || clean.length < 3 || clean.length > 50) return false;
   if (STOP_SENTENCE_STARTERS.has(clean)) return false;
+  // Auxiliaries, conjunctions, and prepositions glued onto a name are fragments, not entities.
+  if (/^(?:and|or|but|nor|had|have|has|been|being|did|does)\b/i.test(clean)) return false;
+  if (/\b(?:and|or|but|nor|had|have|has|been|did|does|to|from|into|with|for)\b/i.test(clean)) return false;
+  if (/\s(?:a|an|the)\s/i.test(clean)) return false;
   if (/^\d+$/.test(clean)) return false;
 
   // Reject comparative and prepositional lead fragments (e.g. "As Prince", "Such as", "Much as")
@@ -817,7 +885,7 @@ function isSalientEntityPhrase(phrase: string): boolean {
     return false;
   }
   // Either contains a capitalized word or a known domain head noun
-  const hasCap = words.some(w => /^[A-Z]/.test(w) && !STOP_SENTENCE_STARTERS.has(w));
+  const hasCap = words.some(w => startsWithCapital(w) && !STOP_SENTENCE_STARTERS.has(w));
   const hasDomainHead =
     ROLE_HEAD_NOUNS.has(lastLower) ||
     LOCATION_HEAD_NOUNS.has(lastLower) ||
@@ -829,38 +897,177 @@ function isSalientEntityPhrase(phrase: string): boolean {
   return hasCap || hasDomainHead || hasKnownLexHead;
 }
 
-export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[] {
+const KINSHIP_HEADS = new Set([
+  'son', 'daughter', 'father', 'mother', 'wife', 'husband', 'cousin', 'brother', 'sister',
+  'uncle', 'aunt', 'nephew', 'niece', 'captain', 'owner', 'pilot', 'supercargo', 'mate',
+  'neighbour', 'neighbor', 'betrothed', 'commander', 'shipowner', 'prosecutor', 'magistrate',
+]);
+
+function isCopulaComplement(phrase: string): boolean {
+  const clean = cleanEntityPhrase(phrase);
+  if (!clean || clean.length < 3 || clean.length > 48) return false;
+  if (/^(?:of|on|in|at|to|for|with|from|by|into|over|under|after|before|about|and|or)\b/i.test(clean)) return false;
+  const words = clean.split(/\s+/);
+  if (words.length > 5) return false;
+  const last = words[words.length - 1].toLowerCase();
+  if (words.length === 1 && GENERIC_NON_ENTITY_SINGLE_WORDS.has(last)) return false;
+  if (STOP_SENTENCE_STARTERS.has(clean)) return false;
+  return true;
+}
+
+export function segmentProseSentencesWithSpans(text: string): Array<{ text: string; start: number; end: number }> {
   const sentences = segmentProseSentences(text);
+  const located: Array<{ text: string; start: number; end: number }> = [];
+  let cursor = 0;
+  for (const sentence of sentences) {
+    const idx = text.indexOf(sentence, cursor);
+    if (idx >= 0) {
+      located.push({ text: sentence, start: idx, end: idx + sentence.length });
+      cursor = idx + sentence.length;
+      continue;
+    }
+    const probe = sentence.slice(0, 40);
+    const idx2 = probe.length >= 12 ? text.indexOf(probe, cursor) : -1;
+    if (idx2 >= 0) {
+      located.push({ text: sentence, start: idx2, end: idx2 + probe.length });
+      cursor = idx2 + probe.length;
+    } else {
+      located.push({ text: sentence, start: -1, end: -1 });
+    }
+  }
+  return located;
+}
+
+function harvestClosedRelationPatterns(
+  unquoted: string,
+  sentence: string,
+  sentenceStart: number,
+  addTriple: (t: TextacySVOTriple) => void,
+): void {
+  const loc = (match: RegExpExecArray): { spanStart: number; spanEnd: number } => {
+    if (sentenceStart < 0) return { spanStart: -1, spanEnd: -1 };
+    return { spanStart: sentenceStart + match.index, spanEnd: sentenceStart + match.index + match[0].length };
+  };
+
+  const copula = new RegExp(
+    `(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(?:is|are|was|were)\\s+(?:not\\s+|never\\s+)?(?:an?|the)\\s+(${uPhrase(3)})`,
+    'giu',
+  );
+  let m: RegExpExecArray | null;
+  while ((m = copula.exec(unquoted)) !== null) {
+    const complement = m[2].replace(/\s+of\s+.+$/i, '').trim();
+    addTriple({
+      subject: m[1],
+      verb: m[0].includes(' not ') || m[0].includes(' never ') ? 'is_not' : 'is',
+      verbLemma: 'is',
+      predicate: 'is_a',
+      object: complement,
+      negated: /\b(?:not|never)\b/i.test(m[0]),
+      passive: false,
+      sentence,
+      confidence: 0.9,
+      status: 'provisional',
+      ...loc(m),
+    });
+  }
+
+  const possessive = new RegExp(
+    `(?<![\\p{L}\\p{M}])(${uPhrase(2)})['’]s\\s+(${uPhrase(2)})`,
+    'gu',
+  );
+  while ((m = possessive.exec(unquoted)) !== null) {
+    const owned = cleanEntityPhrase(m[2]);
+    const head = owned.split(/\s+/).pop()?.toLowerCase() ?? '';
+    const predicate = KINSHIP_HEADS.has(head) ? `${head}_of` : 'has';
+    const subject = KINSHIP_HEADS.has(head) ? owned : m[1];
+    const object = KINSHIP_HEADS.has(head) ? m[1] : owned;
+    addTriple({
+      subject,
+      verb: predicate,
+      verbLemma: predicate,
+      predicate,
+      object,
+      negated: false,
+      passive: false,
+      sentence,
+      confidence: 0.86,
+      status: 'provisional',
+      ...loc(m),
+    });
+  }
+
+  const narrative = new RegExp(
+    `(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(owned|owns|loved|loves|married|betrayed|commanded|sailed|arrested|hired|met|embraced|gave|left|reached|brought|wrote|told)\\s+(?:to\\s+|from\\s+|in\\s+|into\\s+|on\\s+|at\\s+|with\\s+|for\\s+)?(?:the\\s+|a\\s+|an\\s+)?(${uPhrase(3)})`,
+    'giu',
+  );
+  while ((m = narrative.exec(unquoted)) !== null) {
+    const verb = m[2].toLowerCase();
+    const lemma = lookupVerbLemma(verb) || lemmatizeVerb(verb);
+    addTriple({
+      subject: m[1],
+      verb,
+      verbLemma: lemma,
+      predicate: lemma,
+      object: m[3],
+      negated: false,
+      passive: false,
+      sentence,
+      confidence: 0.86,
+      status: 'provisional',
+      ...loc(m),
+    });
+  }
+}
+
+export function extractSubjectVerbObjectTriples(
+  text: string,
+  options: { spanOffset?: number; sourceDoc?: string } = {},
+): TextacySVOTriple[] {
+  const spanned = segmentProseSentencesWithSpans(text);
+  const sentences = spanned.map((s) => s.text);
   const corefMap = resolvePronounCoreferences(sentences);
   const triples: TextacySVOTriple[] = [];
   const seenKeys = new Set<string>();
+  const offset = options.spanOffset ?? 0;
 
   const addTriple = (t: TextacySVOTriple) => {
     const subj = cleanEntityPhrase(t.subject);
     const obj = cleanEntityPhrase(t.object);
-    if (!subj || !obj || subj.toLowerCase() === obj.toLowerCase()) return;
-    if (!isSalientEntityPhrase(subj) || !isSalientEntityPhrase(obj)) return;
+    if (!subj || !obj || foldEntityName(subj) === foldEntityName(obj)) return;
+    const objectOk = isSalientEntityPhrase(obj) || KINSHIP_HEADS.has(obj.toLowerCase()) || (t.predicate === 'is_a' && isCopulaComplement(obj));
+    if (!isSalientEntityPhrase(subj) || !objectOk) return;
 
-    const key = `${subj.toLowerCase()}>>${t.predicate}>>${obj.toLowerCase()}`;
+    const key = `${foldEntityName(subj)}>>${t.predicate}>>${foldEntityName(obj)}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
 
+    const start = t.spanStart >= 0 ? t.spanStart + offset : -1;
+    const end = t.spanEnd >= 0 ? t.spanEnd + offset : -1;
     triples.push({
       ...t,
       subject: subj,
       object: obj,
+      spanStart: start,
+      spanEnd: end,
+      status: t.status ?? 'provisional',
+      ...(options.sourceDoc ? { sourceDoc: options.sourceDoc } : {}),
     });
   };
 
-  for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
-    const sentence = sentences[sIdx];
+  for (let sIdx = 0; sIdx < spanned.length; sIdx++) {
+    const sentence = spanned[sIdx].text;
+    const sentenceStart = spanned[sIdx].start;
+    const sentenceEnd = spanned[sIdx].end;
     // Strip direct quotes so internal dialogue doesn't confuse structural SVO
     const unquoted = sentence.replace(/[“"][^"”]+[”"]/g, '').trim();
     if (!unquoted) continue;
 
     // 1. Passive Voice Rule: "[Object] was/is [Verb-ed] by [Subject]"
-    const passiveRegex =
-      /\b((?:(?:The|the)\s+)?(?:\[\[[^\]]+\]\]|[A-Z][A-Za-z0-9_'’-]+(?:\s+[A-Z][A-Za-z0-9_'’-]+)*))\s+(?:is|are|was|were|been)\s+(not\s+|never\s+)?([a-z]{4,18}ed|guarded|held|led|built|forged|slain|bound|hidden|stolen)\s+by\s+((?:(?:the|The)\s+)?(?:\[\[[^\]]+\]\]|[A-Z][A-Za-z0-9_'’-]+(?:\s+[A-Z][A-Za-z0-9_'’-]+)*))/g;
+    const namePhrase = uPhrase(3);
+    const passiveRegex = new RegExp(
+      `(?<![\\p{L}\\p{M}])((?:(?:The|the)\\s+)?(?:\\[\\[[^\\]]+\\]\\]|${namePhrase}))\\s+(?:is|are|was|were|been)\\s+(not\\s+|never\\s+)?([a-z]{4,18}ed|guarded|held|led|built|forged|slain|bound|hidden|stolen)\\s+by\\s+((?:(?:the|The)\\s+)?(?:\\[\\[[^\\]]+\\]\\]|${namePhrase}))`,
+      'gu',
+    );
     let pMatch: RegExpExecArray | null;
     while ((pMatch = passiveRegex.exec(unquoted)) !== null) {
       const rawObj = pMatch[1];
@@ -879,12 +1086,17 @@ export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[
         passive: true,
         sentence,
         confidence: 0.92,
+        spanStart: sentenceStart,
+        spanEnd: sentenceEnd,
+        status: 'provisional',
       });
     }
 
     // 2. Appositive / Role Copula Rule: "[Subject], (the|a) [Role] of [Target]," or "[Subject] is the [Role] of [Target]"
-    const roleOfRegex =
-      /\b(\[\[[^\]]+\]\]|[A-Z][A-Za-z0-9_'’-]+(?:\s+[A-Z][A-Za-z0-9_'’-]+){0,2})(?:,\s+|\s+(?:is|was)\s+)(?:the|a|an)\s+([A-Za-z ]{3,25}?)\s+of\s+(?:the\s+)?(\[\[[^\]]+\]\]|[A-Z][A-Za-z0-9_'’-]+(?:\s+[A-Z][A-Za-z0-9_'’-]+){0,3})/g;
+    const roleOfRegex = new RegExp(
+      `(?<![\\p{L}\\p{M}])(\\[\\[[^\\]]+\\]\\]|${uPhrase(2)})(?:,\\s+|\\s+(?:is|was)\\s+)(?:the|a|an)\\s+([\\p{L}\\p{M} ]{3,32}?)\\s+of\\s+(?:the\\s+)?(\\[\\[[^\\]]+\\]\\]|${uPhrase(3)})`,
+      'gu',
+    );
     let rMatch: RegExpExecArray | null;
     while ((rMatch = roleOfRegex.exec(unquoted)) !== null) {
       const subj = rMatch[1];
@@ -900,6 +1112,9 @@ export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[
         passive: false,
         sentence,
         confidence: 0.94,
+        spanStart: sentenceStart >= 0 ? sentenceStart + rMatch.index : -1,
+        spanEnd: sentenceStart >= 0 ? sentenceStart + rMatch.index + rMatch[0].length : -1,
+        status: 'provisional',
       });
     }
 
@@ -997,9 +1212,41 @@ export function extractSubjectVerbObjectTriples(text: string): TextacySVOTriple[
           passive: false,
           sentence,
           confidence: 0.88,
+          spanStart: sentenceStart,
+          spanEnd: sentenceEnd,
+          status: 'provisional',
         });
+        if (objEnd < tokens.length && tokens[objEnd].lower === 'and') {
+          let scan = objEnd + 1;
+          while (scan < tokens.length && tokens[scan].pos === 'DET') scan += 1;
+          const start2 = scan;
+          while (
+            scan < tokens.length &&
+            (tokens[scan].pos === 'PROPN' || tokens[scan].pos === 'NOUN' || tokens[scan].pos === 'ADJ')
+          ) {
+            scan += 1;
+          }
+          if (scan > start2) {
+            addTriple({
+              subject: subjectText,
+              verb: tok.text,
+              verbLemma: baseLemma,
+              predicate: negated ? `not_${predicate}` : predicate,
+              object: tokens.slice(start2, scan).map((t) => t.text).join(' '),
+              negated,
+              passive: false,
+              sentence,
+              confidence: 0.84,
+              spanStart: sentenceStart,
+              spanEnd: sentenceEnd,
+              status: 'provisional',
+            });
+          }
+        }
       }
     }
+
+    harvestClosedRelationPatterns(unquoted, sentence, sentenceStart, addTriple);
   }
 
   return triples;
@@ -1285,7 +1532,7 @@ export function extractTaxonomicAssertions(text: string): TextacyTaxonomicAssert
   const lexicon = getDefaultYggdrasilLexicon();
   const assertions: TextacyTaxonomicAssertion[] = [];
   const pattern =
-    /^(?:(?:The|An?|This|That)\s+)?([A-Za-z][A-Za-z0-9_-]{1,30})\s+(?:is|are)\s+(?:a|an|the)\s+(?:(?:type|kind|form|sort)\s+of\s+)?([A-Za-z][A-Za-z\s-]{1,40}?)(?:\s+(?:with|having|comprising|containing)\s+(.+?))?(?:(?:,\s*(?:and|but|while|yet)\s+(?:it|they|he|she|we|this|that|which)\b)|[.;]|$)/i;
+    /^(?:(?:The|An?|This|That)\s+)?([\p{L}][\p{L}\p{M}0-9_-]{1,40})\s+(?:is|are)\s+(?:a|an|the)\s+(?:(?:type|kind|form|sort)\s+of\s+)?([\p{L}][\p{L}\p{M}\s-]{1,48}?)(?:\s+(?:with|having|comprising|containing)\s+(.+?))?(?:(?:,\s*(?:and|but|while|yet)\s+(?:it|they|he|she|we|this|that|which)\b)|[.;]|$)/iu;
 
   for (const sent of sentences) {
     const m = pattern.exec(sent.trim());
@@ -1296,7 +1543,7 @@ export function extractTaxonomicAssertions(text: string): TextacyTaxonomicAssert
       .trim()
       .toLowerCase()
       .split(/\s+/)
-      .filter((w) => /^[a-z][a-z_-]*$/.test(w));
+      .filter((w) => /^[\p{L}][\p{L}\p{M}_-]*$/u.test(w));
     if (hypWords.length === 0) continue;
     let hypernym = hypWords[hypWords.length - 1];
     for (let idx = hypWords.length - 1; idx >= 0; idx -= 1) {
@@ -1346,9 +1593,20 @@ export function extractTaxonomicAssertions(text: string): TextacyTaxonomicAssert
 
 // ── 7. Full Textacy Prose Context Synthesis ──────────────────────────────────
 
-export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis {
+export interface TextacyAnalyzeOptions {
+  sourceDoc?: string;
+  spanOffset?: number;
+}
+
+export function analyzeProseWithTextacy(
+  proseText: string,
+  options: TextacyAnalyzeOptions = {},
+): TextacyProseAnalysis {
   const sentences = segmentProseSentences(proseText);
-  const svoTriples = extractSubjectVerbObjectTriples(proseText);
+  const svoTriples = extractSubjectVerbObjectTriples(proseText, {
+    sourceDoc: options.sourceDoc,
+    spanOffset: options.spanOffset,
+  });
   const nounChunks = extractNounChunks(proseText);
   const quotations = extractDirectQuotations(proseText);
   const keyterms = extractKeyterms(proseText, 12);
@@ -1399,13 +1657,18 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       quotes: string[];
       sentences: Set<string>;
       count: number;
+      aliases: Set<string>;
+      mergeCandidates: Array<{ name: string; reason: 'accent-or-case' }>;
+      spanStart: number;
+      spanEnd: number;
     }
   >();
 
   const ensureCandidate = (rawName: string, hintSig?: string) => {
     const clean = cleanEntityPhrase(rawName);
     if (!clean || !isSalientEntityPhrase(clean)) return null;
-    const key = clean.toLowerCase();
+    const key = foldEntityName(clean);
+    if (!key) return null;
     let entry = entityCandidates.get(key);
     if (!entry) {
       const headWord = clean.split(/\s+/).pop()?.toLowerCase() || '';
@@ -1420,8 +1683,21 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
         quotes: [],
         sentences: new Set(),
         count: 0,
+        aliases: new Set(),
+        mergeCandidates: [],
+        spanStart: -1,
+        spanEnd: -1,
       };
       entityCandidates.set(key, entry);
+    } else if (entry.name !== clean) {
+      const previous = entry.name;
+      const preferred = preferEntitySurface(previous, clean);
+      const other = preferred === clean ? previous : clean;
+      if (!entry.aliases.has(other)) {
+        entry.aliases.add(other);
+        entry.mergeCandidates.push({ name: other, reason: 'accent-or-case' });
+      }
+      entry.name = preferred;
     }
     entry.count++;
     return entry;
@@ -1430,7 +1706,7 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
   const yggLexicon = getDefaultYggdrasilLexicon();
   for (const chunk of nounChunks) {
     // Promote multi-word proper chunks, Yggdrasil-recognized concept nouns, or repeated chunks
-    const isProper = /^[A-Z]/.test(chunk.text);
+    const isProper = startsWithCapital(chunk.text);
     const isKnownLexNoun = Boolean(yggLexicon.lookupWordProfile(chunk.head.toLowerCase(), { pos: 'NOUN' }));
     if (!isProper && !isKnownLexNoun && chunk.count < 2) continue;
     const cand = ensureCandidate(chunk.text, chunk.inferredSig);
@@ -1445,10 +1721,18 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
     if (sCand) {
       sCand.actionsOut.push({ verb: triple.predicate, target: triple.object });
       sCand.sentences.add(triple.sentence);
+      if (sCand.spanStart < 0 && triple.spanStart >= 0) {
+        sCand.spanStart = triple.spanStart;
+        sCand.spanEnd = triple.spanEnd;
+      }
     }
     if (oCand) {
       oCand.actionsIn.push({ source: triple.subject, verb: triple.predicate });
       oCand.sentences.add(triple.sentence);
+      if (oCand.spanStart < 0 && triple.spanStart >= 0) {
+        oCand.spanStart = triple.spanStart;
+        oCand.spanEnd = triple.spanEnd;
+      }
     }
   }
 
@@ -1580,6 +1864,17 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       .filter(Boolean)
       .join('\n');
 
+    if (cand.aliases.size > 0) {
+      fields.aliases = Array.from(cand.aliases).join(' | ');
+    }
+    fields.status = 'provisional';
+    fields.confidence_milli = String(Math.round(Math.max(0.85, classification.confidence) * 1000));
+    if (options.sourceDoc) fields.source_doc = options.sourceDoc;
+    if (cand.spanStart >= 0) {
+      fields.source_start = String(cand.spanStart);
+      fields.source_end = String(cand.spanEnd);
+    }
+
     entities.push({
       name: cand.name,
       sig: finalSig,
@@ -1598,6 +1893,11 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
       rspTraces: [],
       loreScript,
       fields,
+      aliases: Array.from(cand.aliases),
+      mergeCandidates: cand.mergeCandidates,
+      spanStart: cand.spanStart,
+      spanEnd: cand.spanEnd,
+      status: 'provisional',
     });
   }
 
@@ -1635,80 +1935,191 @@ export function analyzeProseWithTextacy(proseText: string): TextacyProseAnalysis
 
 export interface ChunkedProseOptions {
   maxChunkChars?: number;
+  /** When set, only this many chunks are read, spread across the document. Omit it to read every chunk. */
   maxChunks?: number;
+  /** When set, only this many entities are kept. Omit it to keep every extracted entity. */
   maxEntities?: number;
+  sourceDoc?: string;
+}
+
+export interface IngestionCoverage {
+  fullyRead: boolean;
+  chunksTotal: number;
+  chunksRead: number;
+  charsAnalyzed: number;
+  totalChars: number;
+  coverage: number;
+  explicitCaps: {
+    maxChunks: number | null;
+    maxEntities: number | null;
+  };
+  entitiesBeforeCap: number;
+  entitiesKept: number;
 }
 
 export interface ChunkedTextacyProseAnalysis extends TextacyProseAnalysis {
   chunkCount: number;
   sampledChars: number;
   totalChars: number;
+  ingestion: IngestionCoverage;
 }
 
-function splitParagraphChunks(text: string, maxChunkChars: number): string[] {
-  const normalized = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
-  const paragraphs = normalized.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
-  if (paragraphs.length === 0) return [normalized.slice(0, maxChunkChars)];
+interface TextChunk {
+  text: string;
+  start: number;
+  end: number;
+}
 
-  const chunks: string[] = [];
-  let current = '';
-  for (const para of paragraphs) {
-    if (para.length > maxChunkChars) {
-      if (current) {
-        chunks.push(current);
-        current = '';
+function isChunkWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function splitParagraphChunks(text: string, maxChunkChars: number): TextChunk[] {
+  const normalized = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
+  const n = normalized.length;
+  const paras: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  while (i < n) {
+    while (i < n && isChunkWhitespace(normalized.charCodeAt(i))) i += 1;
+    if (i >= n) break;
+    let j = i;
+    while (j < n) {
+      if (normalized.charCodeAt(j) === 10) {
+        let k = j + 1;
+        while (k < n && (normalized.charCodeAt(k) === 32 || normalized.charCodeAt(k) === 9 || normalized.charCodeAt(k) === 13)) k += 1;
+        if (k < n && normalized.charCodeAt(k) === 10) break;
       }
-      for (let off = 0; off < para.length; off += maxChunkChars) {
-        chunks.push(para.slice(off, off + maxChunkChars));
+      j += 1;
+    }
+    let end = j;
+    while (end > i && isChunkWhitespace(normalized.charCodeAt(end - 1))) end -= 1;
+    if (end > i) paras.push({ start: i, end });
+    while (j < n && normalized.charCodeAt(j) !== 10) j += 1;
+    i = j + 1;
+  }
+  if (paras.length === 0) {
+    return n === 0 ? [] : [{ text: normalized, start: 0, end: n }];
+  }
+
+  const chunks: TextChunk[] = [];
+  let curStart = -1;
+  let curEnd = -1;
+  const flush = () => {
+    if (curStart >= 0 && curEnd > curStart) {
+      chunks.push({ text: normalized.slice(curStart, curEnd), start: curStart, end: curEnd });
+    }
+    curStart = -1;
+    curEnd = -1;
+  };
+  for (const para of paras) {
+    const len = para.end - para.start;
+    if (len > maxChunkChars) {
+      flush();
+      for (let off = para.start; off < para.end; off += maxChunkChars) {
+        const sliceEnd = Math.min(para.end, off + maxChunkChars);
+        chunks.push({ text: normalized.slice(off, sliceEnd), start: off, end: sliceEnd });
       }
       continue;
     }
-    const candidate = current ? `${current}\n\n${para}` : para;
-    if (candidate.length > maxChunkChars && current) {
-      chunks.push(current);
-      current = para;
+    if (curStart < 0) {
+      curStart = para.start;
+      curEnd = para.end;
+      continue;
+    }
+    if (para.end - curStart > maxChunkChars) {
+      flush();
+      curStart = para.start;
+      curEnd = para.end;
     } else {
-      current = candidate;
+      curEnd = para.end;
     }
   }
-  if (current) chunks.push(current);
+  flush();
   return chunks;
 }
 
+function coverageReport(input: {
+  fullyRead: boolean;
+  chunksTotal: number;
+  chunksRead: number;
+  charsAnalyzed: number;
+  totalChars: number;
+  maxChunks: number | null;
+  maxEntities: number | null;
+  entitiesBeforeCap: number;
+  entitiesKept: number;
+}): IngestionCoverage {
+  const coverage = input.totalChars === 0
+    ? 1
+    : input.fullyRead
+      ? 1
+      : Math.round((input.charsAnalyzed / input.totalChars) * 1000) / 1000;
+  return {
+    fullyRead: input.fullyRead,
+    chunksTotal: input.chunksTotal,
+    chunksRead: input.chunksRead,
+    charsAnalyzed: input.charsAnalyzed,
+    totalChars: input.totalChars,
+    coverage,
+    explicitCaps: { maxChunks: input.maxChunks, maxEntities: input.maxEntities },
+    entitiesBeforeCap: input.entitiesBeforeCap,
+    entitiesKept: input.entitiesKept,
+  };
+}
+
 /**
- * Memory-safe, chapter/paragraph-chunked Textacy analyzer for full books and large papers
- * inside Odin's 96 MB heap budget. Samples evenly across the document when chunk count exceeds `maxChunks`.
+ * Memory-safe, paragraph-chunked Textacy analyzer. Every chunk is read unless
+ * `maxChunks` or `maxEntities` is passed explicitly. A cap is reported on `ingestion`.
  */
 export function analyzeLargeProseInChunks(
   text: string,
   options: ChunkedProseOptions = {},
 ): ChunkedTextacyProseAnalysis {
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
-  const maxChunks = Math.max(1, Math.trunc(options.maxChunks ?? 12));
-  const maxEntities = Math.max(1, Math.trunc(options.maxEntities ?? 60));
+  const chunkCap = options.maxChunks !== undefined ? Math.max(1, Math.trunc(options.maxChunks)) : null;
+  const entityCap = options.maxEntities !== undefined ? Math.max(1, Math.trunc(options.maxEntities)) : null;
   const totalChars = text.length;
+  const sourceDoc = options.sourceDoc ?? 'document';
 
   if (totalChars <= maxChunkChars) {
-    const single = analyzeProseWithTextacy(text);
+    const single = analyzeProseWithTextacy(text, { sourceDoc });
+    const before = single.entities.length;
+    const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
     return {
       ...single,
+      entities,
       chunkCount: 1,
       sampledChars: totalChars,
       totalChars,
+      ingestion: coverageReport({
+        fullyRead: true,
+        chunksTotal: 1,
+        chunksRead: 1,
+        charsAnalyzed: totalChars,
+        totalChars,
+        maxChunks: chunkCap,
+        maxEntities: entityCap,
+        entitiesBeforeCap: before,
+        entitiesKept: entities.length,
+      }),
     };
   }
 
   const allChunks = splitParagraphChunks(text, maxChunkChars);
-  let selectedChunks: string[];
-  if (allChunks.length <= maxChunks) {
+  let selectedChunks: TextChunk[];
+  if (chunkCap === null || allChunks.length <= chunkCap) {
     selectedChunks = allChunks;
   } else {
     selectedChunks = [];
-    for (let i = 0; i < maxChunks; i += 1) {
-      const idx = Math.min(allChunks.length - 1, Math.floor((i * (allChunks.length - 1)) / Math.max(1, maxChunks - 1)));
+    const seen = new Set<number>();
+    for (let i = 0; i < chunkCap; i += 1) {
+      const idx = Math.min(allChunks.length - 1, Math.floor((i * (allChunks.length - 1)) / Math.max(1, chunkCap - 1)));
+      if (seen.has(idx)) continue;
+      seen.add(idx);
       selectedChunks.push(allChunks[idx]);
     }
   }
+  const fullyRead = selectedChunks.length === allChunks.length;
 
   let sentenceCount = 0;
   let tokenCount = 0;
@@ -1732,8 +2143,8 @@ export function analyzeLargeProseInChunks(
   const keytermMap = new Map<string, TextacyKeyterm>();
 
   for (const chunk of selectedChunks) {
-    sampledChars += chunk.length;
-    const res = analyzeProseWithTextacy(chunk);
+    sampledChars += chunk.end - chunk.start;
+    const res = analyzeProseWithTextacy(chunk.text, { sourceDoc, spanOffset: chunk.start });
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
     if (res.posDistribution) {
@@ -1775,7 +2186,7 @@ export function analyzeLargeProseInChunks(
     }
 
     for (const triple of res.svoTriples) {
-      const k = `${triple.subject.toLowerCase()}|${triple.predicate}|${triple.object.toLowerCase()}`;
+      const k = `${foldEntityName(triple.subject)}|${triple.predicate}|${foldEntityName(triple.object)}`;
       if (!svoSeen.has(k)) {
         svoSeen.add(k);
         svoTriples.push(triple);
@@ -1809,11 +2220,13 @@ export function analyzeLargeProseInChunks(
     }
 
     for (const ent of res.entities) {
-      const key = ent.name.trim().toLowerCase();
+      const key = foldEntityName(ent.name.trim());
       const prev = entityMap.get(key);
       if (!prev) {
         entityMap.set(key, {
           ...ent,
+          aliases: [...(ent.aliases ?? [])],
+          mergeCandidates: [...(ent.mergeCandidates ?? [])],
           rolesAndTitles: [...ent.rolesAndTitles],
           adjectives: [...ent.adjectives],
           actionsPerformed: [...ent.actionsPerformed],
@@ -1826,6 +2239,19 @@ export function analyzeLargeProseInChunks(
           fields: { ...ent.fields },
         });
       } else {
+        if (prev.name !== ent.name) {
+          const previous = prev.name;
+          const preferred = preferEntitySurface(previous, ent.name);
+          const other = preferred === ent.name ? previous : ent.name;
+          if (!prev.aliases.includes(other)) {
+            prev.aliases.push(other);
+            prev.mergeCandidates.push({ name: other, reason: 'accent-or-case' });
+          }
+          prev.name = preferred;
+        }
+        for (const alias of ent.aliases ?? []) {
+          if (alias !== prev.name && !prev.aliases.includes(alias)) prev.aliases.push(alias);
+        }
         if (ent.confidence > prev.confidence) {
           prev.confidence = ent.confidence;
           prev.sig = ent.sig;
@@ -1864,22 +2290,37 @@ export function analyzeLargeProseInChunks(
     }
   }
 
-  const entities = Array.from(entityMap.values())
+  const rankedEntities = Array.from(entityMap.values())
     .sort((a, b) => {
       const evDiff = b.evidenceSentences.length - a.evidenceSentences.length;
       if (evDiff !== 0) return evDiff;
       if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-      return a.name.localeCompare(b.name);
-    })
-    .slice(0, maxEntities);
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+  const entitiesBeforeCap = rankedEntities.length;
+  const entities = entityCap ? rankedEntities.slice(0, entityCap) : rankedEntities;
 
   const keyterms = Array.from(keytermMap.values())
     .sort((a, b) => b.score - a.score)
     .slice(0, 24);
   const nounChunks = Array.from(chunkMap.values()).slice(0, 120);
+  const ingestion = coverageReport({
+    fullyRead,
+    chunksTotal: allChunks.length,
+    chunksRead: selectedChunks.length,
+    charsAnalyzed: sampledChars,
+    totalChars,
+    maxChunks: chunkCap,
+    maxEntities: entityCap,
+    entitiesBeforeCap,
+    entitiesKept: entities.length,
+  });
+  const capNote = fullyRead
+    ? 'full document'
+    : `CAPPED chunks ${selectedChunks.length}/${allChunks.length}`;
 
   const contextLines: string[] = [
-    `# TEXTACY CHUNKED BOOK CONTEXT (Chunks: ${selectedChunks.length} | Sentences: ${sentenceCount} | Triples: ${svoTriples.length})`,
+    `# TEXTACY CHUNKED BOOK CONTEXT (${capNote} | Chunks: ${selectedChunks.length}/${allChunks.length} | Sentences: ${sentenceCount} | Triples: ${svoTriples.length})`,
     keyterms.length > 0 ? `(|keyterms: "${keyterms.slice(0, 6).map(k => k.term).join(', ')}"|)` : '',
     '',
     ...entities.map(e => `@${e.sigLabel.replace(/[^a-zA-Z0-9]/g, '') || e.sig}:[${e.name}] #${e.sig.toLowerCase()}`),
@@ -1914,5 +2355,6 @@ export function analyzeLargeProseInChunks(
     chunkCount: selectedChunks.length,
     sampledChars,
     totalChars,
+    ingestion,
   };
 }

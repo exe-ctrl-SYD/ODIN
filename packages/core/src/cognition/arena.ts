@@ -53,9 +53,28 @@ export const FactVisibilityCode = {
 
 export type FactVisibilityValue = (typeof FactVisibilityCode)[keyof typeof FactVisibilityCode];
 
+export const FactStatus = {
+  ASSERTED: 0,
+  PROVISIONAL: 1,
+  TBD: 2,
+  DISPUTED: 3,
+  RETIRED: 4,
+} as const;
+
+export type FactStatusValue = (typeof FactStatus)[keyof typeof FactStatus];
+
+export const FACT_STATUS_NAMES = ['asserted', 'provisional', 'tbd', 'disputed', 'retired'] as const;
+
 export interface FactWriteMeta {
   authority?: FactAuthorityValue;
   visibility?: FactVisibilityValue;
+  /** 0–1000. Omitted writes keep the previous confidence, or 1000 on a new asserted fact. */
+  confidenceMilli?: number;
+  status?: FactStatusValue;
+  /** Document or message id. Interned; empty means no source. */
+  sourceDoc?: string;
+  spanStart?: number;
+  spanEnd?: number;
 }
 
 export interface ArenaCheckpoint {
@@ -63,6 +82,7 @@ export interface ArenaCheckpoint {
   readonly revision: number;
   readonly dirtyLen: number;
   readonly epoch: number;
+  readonly histLen: number;
 }
 
 export interface ArenaFactView {
@@ -71,7 +91,35 @@ export interface ArenaFactView {
   readonly rev: number;
   readonly authority?: FactAuthorityValue;
   readonly visibility?: FactVisibilityValue;
+  readonly confidenceMilli: number;
+  readonly status: FactStatusValue;
+  readonly sourceDoc: string;
+  readonly spanStart: number;
+  readonly spanEnd: number;
 }
+
+/** Prior belief captured before a slot is revised. The current value stays in the table. */
+export interface FactRevisionNote {
+  entityId: number;
+  keyId: number;
+  entity: string;
+  key: string;
+  kind: FactKindValue;
+  kindName: string;
+  value: number;
+  valueLabel: string;
+  rev: number;
+  authority: FactAuthorityValue;
+  visibility: FactVisibilityValue;
+  confidenceMilli: number;
+  status: FactStatusValue;
+  statusName: string;
+  sourceDoc: string;
+  spanStart: number;
+  spanEnd: number;
+}
+
+export type FactRevisionRecorder = (note: FactRevisionNote) => void;
 
 export interface ArenaTelemetry {
   capacity: number;
@@ -86,8 +134,29 @@ export interface ArenaTelemetry {
   symbolCount: number;
 }
 
-const MAX_ARENA_CAPACITY = 262_144;
+/**
+ * Open-addressed slots. The old 262_144 ceiling stopped growth and the probe then
+ * spun forever. This ceiling is a power of two that still fits the 96 MB heap;
+ * reaching it throws instead of hanging. 2^20 slots hold a whole-book fact table
+ * with room to spare (a book is thousands of facts, not hundreds of thousands).
+ */
+export const ARENA_GROWTH_CEILING = 1 << 20;
 const MAX_MILLI_SAFE_INPUT = 2_147_483;
+
+export class FactArenaFullError extends Error {
+  readonly capacity: number;
+  readonly activeCount: number;
+
+  public constructor(capacity: number, activeCount: number) {
+    super(
+      `FactArena is full (${activeCount} live facts in ${capacity} slots) and refused to grow. ` +
+        'The write was rejected instead of hanging.',
+    );
+    this.name = 'FactArenaFullError';
+    this.capacity = capacity;
+    this.activeCount = activeCount;
+  }
+}
 
 function hashPair(a: number, b: number): number {
   let h = Math.imul(a ^ 0x9e3779b9, 0x85ebca6b);
@@ -96,12 +165,31 @@ function hashPair(a: number, b: number): number {
   return h >>> 0;
 }
 
-function nextPowerOfTwo(n: number): number {
+function clampPowerOfTwo(n: number, ceiling: number): number {
+  const limit = Math.min(ceiling, Math.max(64, Math.trunc(n) || 64));
   let cap = 64;
-  while (cap < n && cap < MAX_ARENA_CAPACITY) {
-    cap <<= 1;
+  while (cap < limit && cap < ceiling) {
+    const next = cap << 1;
+    if (next <= 0 || next > ceiling) break;
+    cap = next;
   }
   return cap;
+}
+
+function clampConfidence(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const t = Math.trunc(n);
+  if (t < 0) return 0;
+  if (t > 1000) return 1000;
+  return t;
+}
+
+function clampSpan(n: number | undefined, fallback: number): number {
+  if (n === undefined || !Number.isFinite(n)) return fallback;
+  const t = Math.trunc(n);
+  if (t < -1) return -1;
+  if (t > 0x7fffffff) return 0x7fffffff;
+  return t;
 }
 
 export function isTbdMarker(value: unknown): boolean {
@@ -203,6 +291,7 @@ export class FactArena {
   public readonly symbols: CognitiveSymbolTable;
 
   private capacity: number;
+  private readonly growthCeiling: number;
   private mask: number;
   private slotEntity: Int32Array;
   private slotKey: Int32Array;
@@ -211,8 +300,29 @@ export class FactArena {
   private slotVisibility: Uint8Array;
   private slotVal: Int32Array;
   private slotRev: Uint32Array;
+  private slotConfidence: Uint16Array;
+  private slotStatus: Uint8Array;
+  private slotSourceDoc: Int32Array;
+  private slotSpanStart: Int32Array;
+  private slotSpanEnd: Int32Array;
   private slotNextInEntity: Int32Array;
   private entityHeadSlot: Int32Array;
+  private revisionRecorder: FactRevisionRecorder | null = null;
+
+  private histCapacity: number;
+  private histLen = 0;
+  private histEntity: Int32Array;
+  private histKey: Int32Array;
+  private histKind: Uint8Array;
+  private histVal: Int32Array;
+  private histRev: Uint32Array;
+  private histAuthority: Uint8Array;
+  private histVisibility: Uint8Array;
+  private histConfidence: Uint16Array;
+  private histStatus: Uint8Array;
+  private histSourceDoc: Int32Array;
+  private histSpanStart: Int32Array;
+  private histSpanEnd: Int32Array;
 
   private occupiedCount = 0;
   private activeCount = 0;
@@ -229,6 +339,11 @@ export class FactArena {
   private trailPrevVisibility: Uint8Array;
   private trailPrevVal: Int32Array;
   private trailPrevRev: Uint32Array;
+  private trailPrevConfidence: Uint16Array;
+  private trailPrevStatus: Uint8Array;
+  private trailPrevSourceDoc: Int32Array;
+  private trailPrevSpanStart: Int32Array;
+  private trailPrevSpanEnd: Int32Array;
   private trailLen = 0;
   private trailHighWaterMark = 0;
 
@@ -240,9 +355,12 @@ export class FactArena {
     symbols?: CognitiveSymbolTable;
     initialCapacity?: number;
     initialTrailCapacity?: number;
+    /** Power-of-two slot ceiling. Past this, writes throw instead of looping. */
+    growthCeiling?: number;
   } = {}) {
     this.symbols = options.symbols ?? new CognitiveSymbolTable();
-    this.capacity = nextPowerOfTwo(options.initialCapacity ?? 4096);
+    this.growthCeiling = clampPowerOfTwo(options.growthCeiling ?? ARENA_GROWTH_CEILING, ARENA_GROWTH_CEILING);
+    this.capacity = clampPowerOfTwo(options.initialCapacity ?? 4096, this.growthCeiling);
     this.mask = this.capacity - 1;
 
     this.slotEntity = new Int32Array(this.capacity).fill(-1);
@@ -252,8 +370,27 @@ export class FactArena {
     this.slotVisibility = new Uint8Array(this.capacity);
     this.slotVal = new Int32Array(this.capacity);
     this.slotRev = new Uint32Array(this.capacity);
+    this.slotConfidence = new Uint16Array(this.capacity);
+    this.slotStatus = new Uint8Array(this.capacity);
+    this.slotSourceDoc = new Int32Array(this.capacity).fill(-1);
+    this.slotSpanStart = new Int32Array(this.capacity).fill(-1);
+    this.slotSpanEnd = new Int32Array(this.capacity).fill(-1);
     this.slotNextInEntity = new Int32Array(this.capacity).fill(-1);
     this.entityHeadSlot = new Int32Array(256).fill(-1);
+
+    this.histCapacity = 256;
+    this.histEntity = new Int32Array(this.histCapacity);
+    this.histKey = new Int32Array(this.histCapacity);
+    this.histKind = new Uint8Array(this.histCapacity);
+    this.histVal = new Int32Array(this.histCapacity);
+    this.histRev = new Uint32Array(this.histCapacity);
+    this.histAuthority = new Uint8Array(this.histCapacity);
+    this.histVisibility = new Uint8Array(this.histCapacity);
+    this.histConfidence = new Uint16Array(this.histCapacity);
+    this.histStatus = new Uint8Array(this.histCapacity);
+    this.histSourceDoc = new Int32Array(this.histCapacity);
+    this.histSpanStart = new Int32Array(this.histCapacity);
+    this.histSpanEnd = new Int32Array(this.histCapacity);
 
     this.trailCapacity = Math.max(256, options.initialTrailCapacity ?? 2048);
     this.trailSlot = new Int32Array(this.trailCapacity);
@@ -265,8 +402,21 @@ export class FactArena {
     this.trailPrevVisibility = new Uint8Array(this.trailCapacity);
     this.trailPrevVal = new Int32Array(this.trailCapacity);
     this.trailPrevRev = new Uint32Array(this.trailCapacity);
+    this.trailPrevConfidence = new Uint16Array(this.trailCapacity);
+    this.trailPrevStatus = new Uint8Array(this.trailCapacity);
+    this.trailPrevSourceDoc = new Int32Array(this.trailCapacity);
+    this.trailPrevSpanStart = new Int32Array(this.trailCapacity);
+    this.trailPrevSpanEnd = new Int32Array(this.trailCapacity);
 
     this.dirtyBuffer = new Int32Array(1024);
+  }
+
+  /**
+   * Optional committed-history sink. Speculative arenas leave this unset so a
+   * rollback does not have to unwind a hash chain. Ingest binds the journal.
+   */
+  public bindRevisionRecorder(recorder: FactRevisionRecorder | null): void {
+    this.revisionRecorder = recorder;
   }
 
   public setDirtyTracking(enabled: boolean): void {
@@ -279,6 +429,7 @@ export class FactArena {
       revision: this.revision,
       dirtyLen: this.dirtyLen,
       epoch: this.epoch,
+      histLen: this.histLen,
     };
   }
 
@@ -295,6 +446,11 @@ export class FactArena {
         const prevVis = this.trailPrevVisibility[t];
         const prevVal = this.trailPrevVal[t];
         const prevRev = this.trailPrevRev[t];
+        const prevConf = this.trailPrevConfidence[t];
+        const prevStatus = this.trailPrevStatus[t];
+        const prevDoc = this.trailPrevSourceDoc[t];
+        const prevStart = this.trailPrevSpanStart[t];
+        const prevEnd = this.trailPrevSpanEnd[t];
         const currKind = this.slotKind[slot];
 
         if (prevEntity === -1) {
@@ -310,6 +466,11 @@ export class FactArena {
           this.slotVisibility[slot] = FactVisibilityCode.PUBLIC;
           this.slotVal[slot] = 0;
           this.slotRev[slot] = 0;
+          this.slotConfidence[slot] = 0;
+          this.slotStatus[slot] = FactStatus.ASSERTED;
+          this.slotSourceDoc[slot] = -1;
+          this.slotSpanStart[slot] = -1;
+          this.slotSpanEnd[slot] = -1;
           this.occupiedCount -= 1;
           if (currKind !== FactKind.UNSET) {
             this.activeCount -= 1;
@@ -322,6 +483,11 @@ export class FactArena {
           this.slotVisibility[slot] = prevVis;
           this.slotVal[slot] = prevVal;
           this.slotRev[slot] = prevRev;
+          this.slotConfidence[slot] = prevConf;
+          this.slotStatus[slot] = prevStatus;
+          this.slotSourceDoc[slot] = prevDoc;
+          this.slotSpanStart[slot] = prevStart;
+          this.slotSpanEnd[slot] = prevEnd;
           if (currKind === FactKind.UNSET && prevKind !== FactKind.UNSET) {
             this.activeCount += 1;
           } else if (currKind !== FactKind.UNSET && prevKind === FactKind.UNSET) {
@@ -342,6 +508,11 @@ export class FactArena {
         const prevVis = this.trailPrevVisibility[t];
         const prevVal = this.trailPrevVal[t];
         const prevRev = this.trailPrevRev[t];
+        const prevConf = this.trailPrevConfidence[t];
+        const prevStatus = this.trailPrevStatus[t];
+        const prevDoc = this.trailPrevSourceDoc[t];
+        const prevStart = this.trailPrevSpanStart[t];
+        const prevEnd = this.trailPrevSpanEnd[t];
         const slot = this.findSlot(targetEntity, prevKey);
         if (slot >= 0) {
           const currKind = this.slotKind[slot];
@@ -351,6 +522,11 @@ export class FactArena {
           this.slotVisibility[slot] = prevEntity === -1 ? FactVisibilityCode.PUBLIC : prevVis;
           this.slotVal[slot] = prevEntity === -1 ? 0 : prevVal;
           this.slotRev[slot] = prevEntity === -1 ? 0 : prevRev;
+          this.slotConfidence[slot] = prevEntity === -1 ? 0 : prevConf;
+          this.slotStatus[slot] = prevEntity === -1 ? FactStatus.ASSERTED : prevStatus;
+          this.slotSourceDoc[slot] = prevEntity === -1 ? -1 : prevDoc;
+          this.slotSpanStart[slot] = prevEntity === -1 ? -1 : prevStart;
+          this.slotSpanEnd[slot] = prevEntity === -1 ? -1 : prevEnd;
           if (currKind === FactKind.UNSET && restoreKind !== FactKind.UNSET) {
             this.activeCount += 1;
           } else if (currKind !== FactKind.UNSET && restoreKind === FactKind.UNSET) {
@@ -363,6 +539,9 @@ export class FactArena {
     this.revision = mark.revision;
     if (mark.dirtyLen <= this.dirtyLen) {
       this.dirtyLen = mark.dirtyLen;
+    }
+    if (mark.histLen <= this.histLen) {
+      this.histLen = mark.histLen;
     }
   }
 
@@ -407,6 +586,11 @@ export class FactArena {
         dst.set(src);
         return dst;
       };
+      const growU16 = (src: Uint16Array) => {
+        const dst = new Uint16Array(nextCap);
+        dst.set(src);
+        return dst;
+      };
       this.trailSlot = growI32(this.trailSlot);
       this.trailTargetEntity = growI32(this.trailTargetEntity);
       this.trailPrevEntity = growI32(this.trailPrevEntity);
@@ -416,6 +600,11 @@ export class FactArena {
       this.trailPrevVisibility = growU8(this.trailPrevVisibility);
       this.trailPrevVal = growI32(this.trailPrevVal);
       this.trailPrevRev = growU32(this.trailPrevRev);
+      this.trailPrevConfidence = growU16(this.trailPrevConfidence);
+      this.trailPrevStatus = growU8(this.trailPrevStatus);
+      this.trailPrevSourceDoc = growI32(this.trailPrevSourceDoc);
+      this.trailPrevSpanStart = growI32(this.trailPrevSpanStart);
+      this.trailPrevSpanEnd = growI32(this.trailPrevSpanEnd);
       this.trailCapacity = nextCap;
     }
     const t = this.trailLen;
@@ -428,6 +617,11 @@ export class FactArena {
     this.trailPrevVisibility[t] = prevVis;
     this.trailPrevVal[t] = prevVal;
     this.trailPrevRev[t] = prevRev;
+    this.trailPrevConfidence[t] = this.slotConfidence[slot] ?? 0;
+    this.trailPrevStatus[t] = this.slotStatus[slot] ?? 0;
+    this.trailPrevSourceDoc[t] = this.slotSourceDoc[slot] ?? -1;
+    this.trailPrevSpanStart[t] = this.slotSpanStart[slot] ?? -1;
+    this.trailPrevSpanEnd[t] = this.slotSpanEnd[slot] ?? -1;
     this.trailLen += 1;
     if (this.trailLen > this.trailHighWaterMark) {
       this.trailHighWaterMark = this.trailLen;
@@ -448,16 +642,23 @@ export class FactArena {
 
   private findSlot(entityId: number, keyId: number): number {
     let idx = hashPair(entityId, keyId) & this.mask;
-    while (true) {
+    for (let steps = 0; steps < this.capacity; steps += 1) {
       const e = this.slotEntity[idx];
       if (e === -1) return -1;
       if (e === entityId && this.slotKey[idx] === keyId) return idx;
       idx = (idx + 1) & this.mask;
     }
+    return -1;
   }
 
-  private rehash(): void {
-    if (this.capacity >= MAX_ARENA_CAPACITY) return;
+  /**
+   * Double the table, or compact tombstones into the same size when already at the ceiling.
+   * Returns false when nothing changed.
+   */
+  private rehash(targetCap: number): boolean {
+    const newCap = clampPowerOfTwo(targetCap, this.growthCeiling);
+    if (newCap < this.capacity) return false;
+    if (newCap === this.capacity && this.occupiedCount === this.activeCount) return false;
     const oldCap = this.capacity;
     const oldEntity = this.slotEntity;
     const oldKey = this.slotKey;
@@ -466,8 +667,12 @@ export class FactArena {
     const oldVisibility = this.slotVisibility;
     const oldVal = this.slotVal;
     const oldRev = this.slotRev;
+    const oldConf = this.slotConfidence;
+    const oldStatus = this.slotStatus;
+    const oldDoc = this.slotSourceDoc;
+    const oldStart = this.slotSpanStart;
+    const oldEnd = this.slotSpanEnd;
 
-    const newCap = Math.min(MAX_ARENA_CAPACITY, oldCap * 2);
     this.capacity = newCap;
     this.mask = newCap - 1;
     this.slotEntity = new Int32Array(newCap).fill(-1);
@@ -477,6 +682,11 @@ export class FactArena {
     this.slotVisibility = new Uint8Array(newCap);
     this.slotVal = new Int32Array(newCap);
     this.slotRev = new Uint32Array(newCap);
+    this.slotConfidence = new Uint16Array(newCap);
+    this.slotStatus = new Uint8Array(newCap);
+    this.slotSourceDoc = new Int32Array(newCap).fill(-1);
+    this.slotSpanStart = new Int32Array(newCap).fill(-1);
+    this.slotSpanEnd = new Int32Array(newCap).fill(-1);
     this.slotNextInEntity = new Int32Array(newCap).fill(-1);
     this.entityHeadSlot.fill(-1);
 
@@ -490,8 +700,13 @@ export class FactArena {
       if (eid < 0 || kind === FactKind.UNSET) continue;
       const kid = oldKey[i];
       let idx = hashPair(eid, kid) & this.mask;
-      while (this.slotEntity[idx] !== -1) {
+      let steps = 0;
+      while (this.slotEntity[idx] !== -1 && steps < newCap) {
         idx = (idx + 1) & this.mask;
+        steps += 1;
+      }
+      if (this.slotEntity[idx] !== -1) {
+        throw new FactArenaFullError(newCap, this.activeCount);
       }
       this.slotEntity[idx] = eid;
       this.slotKey[idx] = kid;
@@ -500,12 +715,166 @@ export class FactArena {
       this.slotVisibility[idx] = oldVisibility[i];
       this.slotVal[idx] = oldVal[i];
       this.slotRev[idx] = oldRev[i];
+      this.slotConfidence[idx] = oldConf[i];
+      this.slotStatus[idx] = oldStatus[i];
+      this.slotSourceDoc[idx] = oldDoc[i];
+      this.slotSpanStart[idx] = oldStart[i];
+      this.slotSpanEnd[idx] = oldEnd[i];
       this.ensureEntityHeadCapacity(eid);
       this.slotNextInEntity[idx] = this.entityHeadSlot[eid];
       this.entityHeadSlot[eid] = idx;
       this.occupiedCount += 1;
       this.activeCount += 1;
     }
+    return true;
+  }
+
+  private growForInsert(): boolean {
+    if (this.capacity < this.growthCeiling) {
+      return this.rehash(Math.min(this.growthCeiling, this.capacity * 2));
+    }
+    if (this.occupiedCount > this.activeCount) {
+      return this.rehash(this.capacity);
+    }
+    return false;
+  }
+
+  private sourceDocId(meta: FactWriteMeta | undefined, fallback: number): number {
+    if (meta?.sourceDoc === undefined) return fallback;
+    const doc = meta.sourceDoc.trim();
+    if (!doc) return -1;
+    return this.symbols.internSymbol(doc);
+  }
+
+  private valueLabel(kind: number, value: number): string {
+    if (kind === FactKind.TBD) return '[TBD]';
+    if (kind === FactKind.BOOL) return value !== 0 ? 'true' : 'false';
+    if (kind === FactKind.SYMBOL) return this.symbols.getSymbolName(value) ?? '';
+    if (kind === FactKind.UNSET) return '';
+    return String(value);
+  }
+
+  private rememberPrior(
+    entityId: number,
+    keyId: number,
+    kind: number,
+    value: number,
+    rev: number,
+    authority: number,
+    visibility: number,
+    confidenceMilli: number,
+    status: number,
+    sourceDocId: number,
+    spanStart: number,
+    spanEnd: number,
+  ): void {
+    if (kind === FactKind.UNSET) return;
+    if (this.histLen >= this.histCapacity) {
+      const nextCap = this.histCapacity * 2;
+      const growI32 = (src: Int32Array) => {
+        const dst = new Int32Array(nextCap);
+        dst.set(src);
+        return dst;
+      };
+      const growU32 = (src: Uint32Array) => {
+        const dst = new Uint32Array(nextCap);
+        dst.set(src);
+        return dst;
+      };
+      const growU16 = (src: Uint16Array) => {
+        const dst = new Uint16Array(nextCap);
+        dst.set(src);
+        return dst;
+      };
+      const growU8 = (src: Uint8Array) => {
+        const dst = new Uint8Array(nextCap);
+        dst.set(src);
+        return dst;
+      };
+      this.histEntity = growI32(this.histEntity);
+      this.histKey = growI32(this.histKey);
+      this.histKind = growU8(this.histKind);
+      this.histVal = growI32(this.histVal);
+      this.histRev = growU32(this.histRev);
+      this.histAuthority = growU8(this.histAuthority);
+      this.histVisibility = growU8(this.histVisibility);
+      this.histConfidence = growU16(this.histConfidence);
+      this.histStatus = growU8(this.histStatus);
+      this.histSourceDoc = growI32(this.histSourceDoc);
+      this.histSpanStart = growI32(this.histSpanStart);
+      this.histSpanEnd = growI32(this.histSpanEnd);
+      this.histCapacity = nextCap;
+    }
+    const h = this.histLen;
+    this.histEntity[h] = entityId;
+    this.histKey[h] = keyId;
+    this.histKind[h] = kind;
+    this.histVal[h] = value;
+    this.histRev[h] = rev;
+    this.histAuthority[h] = authority;
+    this.histVisibility[h] = visibility;
+    this.histConfidence[h] = confidenceMilli;
+    this.histStatus[h] = status;
+    this.histSourceDoc[h] = sourceDocId;
+    this.histSpanStart[h] = spanStart;
+    this.histSpanEnd[h] = spanEnd;
+    this.histLen += 1;
+    if (this.revisionRecorder) {
+      const kindName =
+        kind === FactKind.TBD ? 'tbd' : kind === FactKind.BOOL ? 'bool' : kind === FactKind.MILLI ? 'milli' : kind === FactKind.SYMBOL ? 'symbol' : 'unset';
+      const statusName = FACT_STATUS_NAMES[status] ?? 'asserted';
+      this.revisionRecorder({
+        entityId,
+        keyId,
+        entity: this.symbols.getEntityName(entityId) ?? '',
+        key: this.symbols.getKeyName(keyId) ?? '',
+        kind: kind as FactKindValue,
+        kindName,
+        value,
+        valueLabel: this.valueLabel(kind, value),
+        rev,
+        authority: authority as FactAuthorityValue,
+        visibility: visibility as FactVisibilityValue,
+        confidenceMilli,
+        status: status as FactStatusValue,
+        statusName,
+        sourceDoc: sourceDocId >= 0 ? this.symbols.getSymbolName(sourceDocId) ?? '' : '',
+        spanStart,
+        spanEnd,
+      });
+    }
+  }
+
+  public readFactHistory(entityId: number, keyId: number): FactRevisionNote[] {
+    const out: FactRevisionNote[] = [];
+    for (let i = 0; i < this.histLen; i += 1) {
+      if (this.histEntity[i] !== entityId || this.histKey[i] !== keyId) continue;
+      const kind = this.histKind[i];
+      const status = this.histStatus[i];
+      const docId = this.histSourceDoc[i];
+      const kindName =
+        kind === FactKind.TBD ? 'tbd' : kind === FactKind.BOOL ? 'bool' : kind === FactKind.MILLI ? 'milli' : kind === FactKind.SYMBOL ? 'symbol' : 'unset';
+      out.push({
+        entityId,
+        keyId,
+        entity: this.symbols.getEntityName(entityId) ?? '',
+        key: this.symbols.getKeyName(keyId) ?? '',
+        kind: kind as FactKindValue,
+        kindName,
+        value: this.histVal[i],
+        valueLabel: this.valueLabel(kind, this.histVal[i]),
+        rev: this.histRev[i],
+        authority: this.histAuthority[i] as FactAuthorityValue,
+        visibility: this.histVisibility[i] as FactVisibilityValue,
+        confidenceMilli: this.histConfidence[i],
+        status: status as FactStatusValue,
+        statusName: FACT_STATUS_NAMES[status] ?? 'asserted',
+        sourceDoc: docId >= 0 ? this.symbols.getSymbolName(docId) ?? '' : '',
+        spanStart: this.histSpanStart[i],
+        spanEnd: this.histSpanEnd[i],
+      });
+    }
+    return out;
   }
 
   public setFact(
@@ -514,19 +883,25 @@ export class FactArena {
     kind: FactKindValue,
     val: number,
     meta?: FactWriteMeta,
+    attempt = 0,
   ): number {
     if ((this.occupiedCount + 1) * 10 > this.capacity * 6) {
-      this.rehash();
+      this.growForInsert();
     }
     const cleanVal = kind === FactKind.TBD ? 0 : Math.trunc(val) | 0;
     const nextAuth: FactAuthorityValue =
       meta?.authority ?? (kind === FactKind.TBD ? FactAuthority.UNRESOLVED : FactAuthority.AUTHORED);
     const nextVis: FactVisibilityValue = meta?.visibility ?? FactVisibilityCode.PUBLIC;
     let idx = hashPair(entityId, keyId) & this.mask;
-    while (true) {
+    for (let steps = 0; steps < this.capacity; steps += 1) {
       const e = this.slotEntity[idx];
       if (e === -1) {
         if (kind === FactKind.UNSET) return -1;
+        const nextStatus: FactStatusValue = kind === FactKind.TBD ? FactStatus.TBD : meta?.status ?? FactStatus.ASSERTED;
+        const nextConf = clampConfidence(meta?.confidenceMilli ?? (kind === FactKind.TBD ? 0 : 1000));
+        const nextDoc = this.sourceDocId(meta, -1);
+        const nextStart = clampSpan(meta?.spanStart, -1);
+        const nextEnd = clampSpan(meta?.spanEnd, -1);
         this.pushTrail(idx, entityId, -1, keyId, FactKind.UNSET, FactAuthority.AUTHORED, FactVisibilityCode.PUBLIC, 0, 0);
         this.revision += 1;
         this.slotEntity[idx] = entityId;
@@ -536,6 +911,11 @@ export class FactArena {
         this.slotVisibility[idx] = nextVis;
         this.slotVal[idx] = cleanVal;
         this.slotRev[idx] = this.revision;
+        this.slotConfidence[idx] = nextConf;
+        this.slotStatus[idx] = nextStatus;
+        this.slotSourceDoc[idx] = nextDoc;
+        this.slotSpanStart[idx] = nextStart;
+        this.slotSpanEnd[idx] = nextEnd;
         this.ensureEntityHeadCapacity(entityId);
         this.slotNextInEntity[idx] = this.entityHeadSlot[entityId];
         this.entityHeadSlot[entityId] = idx;
@@ -550,10 +930,49 @@ export class FactArena {
         const prevVis = this.slotVisibility[idx];
         const prevVal = this.slotVal[idx];
         const prevRev = this.slotRev[idx];
+        const prevConf = this.slotConfidence[idx];
+        const prevStatus = this.slotStatus[idx] as FactStatusValue;
+        const prevDoc = this.slotSourceDoc[idx];
+        const prevStart = this.slotSpanStart[idx];
+        const prevEnd = this.slotSpanEnd[idx];
         const resolvedAuth = meta?.authority !== undefined ? meta.authority : kind === FactKind.TBD ? FactAuthority.UNRESOLVED : prevAuth;
         const resolvedVis = meta?.visibility !== undefined ? meta.visibility : prevVis;
-        if (prevKind === kind && prevVal === cleanVal && prevAuth === resolvedAuth && prevVis === resolvedVis) {
+        const resolvedStatus: FactStatusValue =
+          kind === FactKind.TBD ? FactStatus.TBD : meta?.status !== undefined ? meta.status : prevKind === FactKind.UNSET ? FactStatus.ASSERTED : prevStatus;
+        const resolvedConf = clampConfidence(
+          meta?.confidenceMilli !== undefined ? meta.confidenceMilli : prevKind === FactKind.UNSET ? (kind === FactKind.TBD ? 0 : 1000) : prevConf,
+        );
+        const resolvedDoc = this.sourceDocId(meta, prevKind === FactKind.UNSET ? -1 : prevDoc);
+        const resolvedStart = clampSpan(meta?.spanStart, prevKind === FactKind.UNSET ? -1 : prevStart);
+        const resolvedEnd = clampSpan(meta?.spanEnd, prevKind === FactKind.UNSET ? -1 : prevEnd);
+        if (
+          prevKind === kind &&
+          prevVal === cleanVal &&
+          prevAuth === resolvedAuth &&
+          prevVis === resolvedVis &&
+          prevConf === resolvedConf &&
+          prevStatus === resolvedStatus &&
+          prevDoc === resolvedDoc &&
+          prevStart === resolvedStart &&
+          prevEnd === resolvedEnd
+        ) {
           return idx;
+        }
+        if (prevKind !== FactKind.UNSET) {
+          this.rememberPrior(
+            entityId,
+            keyId,
+            prevKind,
+            prevVal,
+            prevRev,
+            prevAuth,
+            prevVis,
+            prevConf,
+            prevStatus,
+            prevDoc,
+            prevStart,
+            prevEnd,
+          );
         }
         this.pushTrail(idx, entityId, e, keyId, prevKind, prevAuth, prevVis, prevVal, prevRev);
         this.revision += 1;
@@ -562,6 +981,11 @@ export class FactArena {
         this.slotVisibility[idx] = resolvedVis;
         this.slotVal[idx] = cleanVal;
         this.slotRev[idx] = this.revision;
+        this.slotConfidence[idx] = resolvedConf;
+        this.slotStatus[idx] = resolvedStatus;
+        this.slotSourceDoc[idx] = resolvedDoc;
+        this.slotSpanStart[idx] = resolvedStart;
+        this.slotSpanEnd[idx] = resolvedEnd;
         if (prevKind === FactKind.UNSET && kind !== FactKind.UNSET) {
           this.activeCount += 1;
         } else if (prevKind !== FactKind.UNSET && kind === FactKind.UNSET) {
@@ -572,6 +996,10 @@ export class FactArena {
       }
       idx = (idx + 1) & this.mask;
     }
+    if (attempt === 0 && this.growForInsert()) {
+      return this.setFact(entityId, keyId, kind, val, meta, 1);
+    }
+    throw new FactArenaFullError(this.capacity, this.activeCount);
   }
 
   public setMilli(entityId: number, keyId: number, milli: number, meta?: FactWriteMeta): number {
@@ -621,8 +1049,7 @@ export class FactArena {
     return this.setSymbol(entityId, keyId, JSON.stringify(value), meta);
   }
 
-  public getFact(entityId: number, keyId: number): ArenaFactView {
-    const idx = this.findSlot(entityId, keyId);
+  private viewAt(idx: number): ArenaFactView {
     if (idx < 0) {
       return {
         kind: FactKind.UNSET,
@@ -630,15 +1057,30 @@ export class FactArena {
         rev: 0,
         authority: FactAuthority.AUTHORED,
         visibility: FactVisibilityCode.PUBLIC,
+        confidenceMilli: 0,
+        status: FactStatus.ASSERTED,
+        sourceDoc: '',
+        spanStart: -1,
+        spanEnd: -1,
       };
     }
+    const docId = this.slotSourceDoc[idx];
     return {
       kind: this.slotKind[idx] as FactKindValue,
       value: this.slotVal[idx],
       rev: this.slotRev[idx],
       authority: this.slotAuthority[idx] as FactAuthorityValue,
       visibility: this.slotVisibility[idx] as FactVisibilityValue,
+      confidenceMilli: this.slotConfidence[idx],
+      status: this.slotStatus[idx] as FactStatusValue,
+      sourceDoc: docId >= 0 ? this.symbols.getSymbolName(docId) ?? '' : '',
+      spanStart: this.slotSpanStart[idx],
+      spanEnd: this.slotSpanEnd[idx],
     };
+  }
+
+  public getFact(entityId: number, keyId: number): ArenaFactView {
+    return this.viewAt(this.findSlot(entityId, keyId));
   }
 
   public getNumericMilli(entityId: number, keyId: number): number {
