@@ -2,7 +2,7 @@
 // @intent: Unify Arena, Fuzzy, CSR Influence Maps, Bayesian VoI, CSP/WFC, Lean Rete, Epistemic Blackboard, BDI, HTN, Storylets/Director, and MCTS behind one deterministic runtime facade.
 
 import type { LoreEngineInstance } from '../api/createEngine';
-import { FIXED_SCALE } from '../kernel/fixedMath';
+import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
 import {
   projectCognitiveNodeForObserver,
   type ObserverRole,
@@ -167,6 +167,7 @@ export interface UnifiedCognitiveCore {
   setBayesNet(net: CompiledBayesNet | null): void;
   getConstraintProblems(): readonly CspProblem[];
   loadLoreScriptBundle(source: string): UnifiedLoreScriptBundle;
+  commitCompiledConcepts(concepts: readonly CompiledConceptBlock[]): CompiledConceptBlock[];
   executeLoreScriptProgram(
     source: string,
     options?: {
@@ -174,6 +175,8 @@ export interface UnifiedCognitiveCore {
       taskName?: string;
       seed?: number;
       analyzeOptions?: AnalyzeLoreScriptOptions;
+      /** When false, @CONCEPT blocks stay in the program IR and are not written to Yggdrasil. */
+      commitConcepts?: boolean;
     },
   ): {
     program: LoreScriptProgram;
@@ -263,6 +266,36 @@ export function createUnifiedCognitiveCore(
   let constraintProblems: CspProblem[] = [];
   let csrGraph: CsrGraph | null = null;
   let influenceFields: GraphInfluenceFieldSet | null = null;
+
+  function commitCompiledConcepts(concepts: readonly CompiledConceptBlock[]): CompiledConceptBlock[] {
+    const committed: CompiledConceptBlock[] = [];
+    for (const concept of concepts) {
+      const hyperSynsets = lexicon.lookupSynsetsForWord(concept.hypernym, concept.pos);
+      const fallbackParent =
+        concept.pos === 'VERB'
+          ? 'act.v.01'
+          : concept.pos === 'ADJ'
+            ? 'state_property.a.01'
+            : concept.pos === 'NOUN'
+              ? 'entity.n.01'
+              : undefined;
+      const parentId = hyperSynsets[0]?.id ?? fallbackParent;
+      const res = lexicon.commitLexicalProposal({
+        lemma: concept.lemma,
+        pos: concept.pos,
+        gloss: concept.gloss,
+        ...(concept.sig ? { sig: concept.sig } : {}),
+        ...(parentId ? { hypernymId: parentId } : {}),
+        meronymParts: [...concept.meronyms],
+        synonyms: [...concept.synonyms],
+        tags: [...concept.tags],
+        actor: 'lorescript:v5',
+        rationale: `Compiled from @CONCEPT:${concept.lemma}`,
+      });
+      if (res.evaluation.ok) committed.push(concept);
+    }
+    return committed;
+  }
 
   const core: UnifiedCognitiveCore = {
     symbols,
@@ -360,50 +393,42 @@ export function createUnifiedCognitiveCore(
       return bundle;
     },
 
+    commitCompiledConcepts,
+
     executeLoreScriptProgram(source, execOpts = {}) {
       const program = compileLoreScriptProgram(source, execOpts.analyzeOptions);
+      if (!program.ok) {
+        return { program, conceptsCommitted: [], edgesAdded: 0, htnPlan: null };
+      }
       core.loadLoreScriptBundle(source);
 
-      // Load ruleset numeric/bool bindings into FactArena for the execution entity
+      // Load ruleset bindings into FactArena under interned keys so HTN preconditions can see them.
       const entityNuid = execOpts.entityId ?? 'odin:self';
       const entNum = symbols.internEntity(entityNuid);
-      for (const [k, v] of Object.entries(program.ruleset.bindings)) {
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          arena.setMilli(entNum, k, Math.trunc(v * FIXED_SCALE));
+      {
+        for (const [k, v] of Object.entries(program.ruleset.bindings)) {
+          const kid = symbols.internKey(k);
+          if (isTbdSentinel(v)) {
+            arena.setTbd(entNum, kid);
+          } else if (typeof v === 'number' && Number.isFinite(v)) {
+            arena.setScalar(entNum, kid, v);
+          }
+        }
+        for (const [k, sVal] of Object.entries(program.ruleset.stringBindings)) {
+          const kid = symbols.internKey(k);
+          const low = sVal.trim().toLowerCase();
+          if (low === 'true' || low === 'false') {
+            arena.setBool(entNum, kid, low === 'true');
+          } else {
+            arena.setScalar(entNum, kid, sVal);
+          }
         }
       }
 
-      // Commit @CONCEPT blocks into Yggdrasil
-      const conceptsCommitted: CompiledConceptBlock[] = [];
-      for (const concept of program.concepts) {
-        const hyperSynsets = lexicon.lookupSynsetsForWord(concept.hypernym, concept.pos);
-        const fallbackParent =
-          concept.pos === 'VERB'
-            ? 'act.v.01'
-            : concept.pos === 'ADJ'
-              ? 'state_property.a.01'
-              : concept.pos === 'NOUN'
-                ? 'entity.n.01'
-                : undefined;
-        const parentId = hyperSynsets[0]?.id ?? fallbackParent;
-        const res = lexicon.commitLexicalProposal({
-          lemma: concept.lemma,
-          pos: concept.pos,
-          gloss: concept.gloss,
-          ...(concept.sig ? { sig: concept.sig } : {}),
-          ...(parentId ? { hypernymId: parentId } : {}),
-          meronymParts: [...concept.meronyms],
-          synonyms: [...concept.synonyms],
-          tags: [...concept.tags],
-          actor: 'lorescript:v5',
-          rationale: `Compiled from @CONCEPT:${concept.lemma}`,
-        });
-        if (res.evaluation.ok) {
-          conceptsCommitted.push(concept);
-        }
-      }
+      const conceptsCommitted =
+        execOpts.commitConcepts === false ? [] : commitCompiledConcepts(program.concepts);
 
-      // Ingest typed directional edges into FractalTopologyIndex
+      // Ingest typed directional edges into FractalTopologyIndex.
       let edgesAdded = 0;
       for (const edge of program.edges) {
         if (

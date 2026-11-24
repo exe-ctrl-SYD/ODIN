@@ -597,6 +597,10 @@ export function runSpeculativeSwarm(
   };
 }
 
+function isCanonBookkeepingField(field: string): boolean {
+  return field.startsWith('fork_') || field.startsWith('odin_');
+}
+
 export interface CherryPickResult {
   ok: boolean;
   batchId: string;
@@ -648,12 +652,12 @@ export function cherryPickBranchToCanon(
 
     const fieldPatchByNuid = new Map<string, Record<string, unknown>>();
     for (const fd of chg.fieldDiffs) {
-      if (fd.op === 'add' || fd.op === 'update') {
-        const bag = fieldPatchByNuid.get(fd.nuid) ?? {};
-        bag[fd.field] = fd.after;
-        promotedFields[`${fd.nuid}.${fd.field}`] = fd.after;
-        fieldPatchByNuid.set(fd.nuid, bag);
-      }
+      if (fd.op !== 'add' && fd.op !== 'update') continue;
+      if (isCanonBookkeepingField(fd.field)) continue;
+      const bag = fieldPatchByNuid.get(fd.nuid) ?? {};
+      bag[fd.field] = fd.after;
+      promotedFields[`${fd.nuid}.${fd.field}`] = fd.after;
+      fieldPatchByNuid.set(fd.nuid, bag);
     }
     for (const [nuid, fields] of fieldPatchByNuid.entries()) {
       mainEngine.commands.card.updateFields({
@@ -1391,6 +1395,7 @@ export function runValkyrieFork(
         worldId,
         actor: VALKYRIE_ROSTER.freya.actorId,
         batchId: forkBatchId,
+        adaptCoreParameters: false,
       });
     }
 

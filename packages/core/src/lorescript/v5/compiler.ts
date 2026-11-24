@@ -15,8 +15,9 @@ import {
 } from '../../knowledge/huginn/graphWalkEngine';
 import type { ContainmentAxis, EdgeDirection } from '../../persistence/store';
 import {
-  detectLoreScriptVersion,
   evaluateRuleset,
+  inspectLoreScriptVersion,
+  unknownLoreScriptVersionError,
   type LoreScriptVersionMode,
   type RulesetEvaluation,
 } from '../loreScriptRuleset';
@@ -242,8 +243,8 @@ export function compileLoreScriptForks(source: string): CompiledValkyrieForkSpec
     const maxRounds = Number.isFinite(roundsRaw) ? Math.max(1, Math.min(8, roundsRaw)) : 3;
     const forbiddenFields = parseListValue(kv.get('forbidden') ?? kv.get('forbidden_fields') ?? '');
     const valkyries = parseListValue(kv.get('valkyries') ?? '[skuld, sigrun, eir]');
-    const autoMergeRaw = unquoteScalar(kv.get('auto_merge') ?? 'true').toLowerCase();
-    const autoMerge = autoMergeRaw !== 'false' && autoMergeRaw !== '0' && autoMergeRaw !== 'no';
+    const autoMergeRaw = unquoteScalar(kv.get('auto_merge') ?? 'false').toLowerCase();
+    const autoMerge = autoMergeRaw === 'true' || autoMergeRaw === '1' || autoMergeRaw === 'yes';
     out.push({
       forkId: blk.id,
       focal,
@@ -330,9 +331,13 @@ export function compileLoreScriptProgram(
   source: string,
   options: AnalyzeLoreScriptOptions = {},
 ): LoreScriptProgram {
-  const version = detectLoreScriptVersion(source);
+  const inspected = inspectLoreScriptVersion(source);
+  const version = inspected.version;
   const tokens = parseLoreScript(source);
   const ruleset = evaluateRuleset(tokens, { versionMode: version });
+  if (inspected.unknownVersion) {
+    ruleset.errors.push(unknownLoreScriptVersionError(inspected.unknownVersion));
+  }
   const conformance = analyzeLoreScriptDocument(source, options);
   const bundle = compileUnifiedLoreScriptBundle(source);
   const concepts = compileLoreScriptConcepts(source);

@@ -53,6 +53,15 @@ export interface HtnPlanResult {
   reason?: string;
 }
 
+function factValuesEqual(actual: unknown, expected: unknown): boolean {
+  if (actual === expected) return true;
+  if (expected === true && (actual === 1 || actual === 'true')) return true;
+  if (expected === false && (actual === 0 || actual === 'false')) return true;
+  if (actual === true && expected === 1) return true;
+  if (actual === false && expected === 0) return true;
+  return false;
+}
+
 function evaluatePredicateInArena(
   arena: FactArena,
   entityId: number,
@@ -77,9 +86,9 @@ function evaluatePredicateInArena(
 
   switch (predicate.operator) {
     case 'equals':
-      return actual === predicate.value;
+      return factValuesEqual(actual, predicate.value);
     case 'not_equals':
-      return actual !== predicate.value;
+      return !factValuesEqual(actual, predicate.value);
     case 'greater_than':
       return typeof actual === 'number' && typeof predicate.value === 'number' && actual > predicate.value;
     case 'greater_than_or_equal':

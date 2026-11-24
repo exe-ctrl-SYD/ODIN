@@ -851,6 +851,8 @@ export function compileLoreScriptScopeBoundaries(source: string): CompiledScopeB
         const s = String(parseFactScalar(cleanVal)).toLowerCase();
         if (s === 'open' || s === 'sealed' || s === 'isolated' || s === 'breached' || s === 'abstract') {
           state = s;
+        } else {
+          state = 'sealed';
         }
       } else if (key === 'epistemic_perm' || key === 'epistemic_perm_milli' || key === 'epistemic') {
         epistemicOverride = parseScopePermValue(cleanVal);
@@ -862,14 +864,16 @@ export function compileLoreScriptScopeBoundaries(source: string): CompiledScopeB
         physicalOverride = parseScopePermValue(cleanVal);
       } else if (key === 'clearance' || key === 'visibility') {
         const v = String(parseFactScalar(cleanVal)).toLowerCase();
-        if (v === 'restricted' || v === 'hidden' || v === 'top_secret' || v === 'secret') {
+        if (v === 'public' || v === 'open') {
+          clearance = 'public';
+        } else if (v === 'restricted' || v === 'hidden' || v === 'top_secret' || v === 'secret') {
           clearance = 'hidden';
         } else if (v === 'author-only' || v === 'author') {
           clearance = 'author-only';
         } else if (v === 'known-to-related' || v === 'related' || v === 'guild') {
           clearance = 'known-to-related';
         } else {
-          clearance = 'public';
+          clearance = 'hidden';
         }
       } else if (key === 'shadow' || key === 'shadow_gated') {
         shadowGated = parseFactScalar(cleanVal) === true;

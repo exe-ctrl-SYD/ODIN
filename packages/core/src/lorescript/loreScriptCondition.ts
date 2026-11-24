@@ -1,6 +1,7 @@
 // @target: /packages/core/src/lorescript/loreScriptCondition.ts [new file] | @lang: typescript | @theory: Compiler Theory
 // @intent: Recursive-descent condition parser and evaluator for LoreScript conditional triggers and behavioral tag rules.
 
+import { isTbdSentinel } from '../kernel/fixedMath';
 import type { LoreToken } from './parseLoreScript';
 
 export interface ExecutionContext {
@@ -21,8 +22,13 @@ export type ConditionError =
   | { type: 'parse_error'; message: string }
   | { type: 'runtime_error'; message: string };
 
+export type KleeneValue = 'true' | 'false' | 'unknown';
+
 export interface ConditionResult {
+  /** True only for Kleene true. Unknown is false here so `NOT [TBD]` does not pass a boolean guard. */
   value: boolean;
+  /** Three-valued result. `NOT` of unknown stays unknown. */
+  kleene: KleeneValue;
   error?: ConditionError;
 }
 
@@ -30,7 +36,31 @@ type OperandValue =
   | { tag: 'number'; v: number }
   | { tag: 'string'; v: string }
   | { tag: 'entity'; label: string }
-  | { tag: 'stat'; label: string };
+  | { tag: 'stat'; label: string }
+  | { tag: 'unknown' };
+
+type Kleene = KleeneValue;
+
+function kleeneNot(value: Kleene): Kleene {
+  if (value === 'unknown') return 'unknown';
+  return value === 'true' ? 'false' : 'true';
+}
+
+function kleeneAnd(left: Kleene, right: Kleene): Kleene {
+  if (left === 'false' || right === 'false') return 'false';
+  if (left === 'unknown' || right === 'unknown') return 'unknown';
+  return 'true';
+}
+
+function kleeneOr(left: Kleene, right: Kleene): Kleene {
+  if (left === 'true' || right === 'true') return 'true';
+  if (left === 'unknown' || right === 'unknown') return 'unknown';
+  return 'false';
+}
+
+function kleeneFromBool(value: boolean): Kleene {
+  return value ? 'true' : 'false';
+}
 
 class ConditionParseError extends Error {
   constructor(msg: string) {
@@ -147,7 +177,7 @@ class ConditionEvaluator {
     return t;
   }
 
-  parseCondition(): boolean {
+  parseCondition(): Kleene {
     const v = this.parseOrExpr();
     if (this.peek().type !== 'EOF') {
       throw new ConditionParseError(`unexpected token: ${JSON.stringify(this.peek())}`);
@@ -155,38 +185,36 @@ class ConditionEvaluator {
     return v;
   }
 
-  private parseOrExpr(): boolean {
+  private parseOrExpr(): Kleene {
     let v = this.parseAndExpr();
     while (this.peek().type === 'OR') {
       this.advance();
-      const right = this.parseAndExpr();
-      v = v || right;
+      v = kleeneOr(v, this.parseAndExpr());
     }
     return v;
   }
 
-  private parseAndExpr(): boolean {
+  private parseAndExpr(): Kleene {
     let v = this.parseNotExpr();
     while (this.peek().type === 'AND') {
       this.advance();
-      const right = this.parseNotExpr();
-      v = v && right;
+      v = kleeneAnd(v, this.parseNotExpr());
     }
     return v;
   }
 
-  private parseNotExpr(): boolean {
+  private parseNotExpr(): Kleene {
     if (this.peek().type === 'NOT') {
       this.advance();
-      return !this.parseNotExpr();
+      return kleeneNot(this.parseNotExpr());
     }
     return this.parsePredicate();
   }
 
-  private parsePredicate(): boolean {
+  private parsePredicate(): Kleene {
     if (this.peek().type === 'ELSE') {
       this.advance();
-      return true;
+      return 'true';
     }
 
     const left = this.parseOperand();
@@ -201,20 +229,24 @@ class ConditionEvaluator {
     if (op.type === 'HAS') {
       this.advance();
       const right = this.parseOperand();
-      return this.checkHas(left, right);
+      if (this.isUnknownOperand(left) || this.isUnknownOperand(right)) return 'unknown';
+      return kleeneFromBool(this.checkHas(left, right));
     }
     if (op.type === 'IS_IN') {
       this.advance();
       const right = this.parseOperand();
-      return this.checkIsIn(left, right);
+      if (this.isUnknownOperand(left) || this.isUnknownOperand(right)) return 'unknown';
+      return kleeneFromBool(this.checkIsIn(left, right));
     }
     if (op.type === 'IS_LINKED_TO') {
       this.advance();
       const right = this.parseOperand();
-      return this.checkIsLinkedTo(left, right);
+      if (this.isUnknownOperand(left) || this.isUnknownOperand(right)) return 'unknown';
+      return kleeneFromBool(this.checkIsLinkedTo(left, right));
     }
 
-    return this.operandTruthy(left);
+    if (this.isUnknownOperand(left)) return 'unknown';
+    return kleeneFromBool(this.operandTruthy(left));
   }
 
   private parseOperand(): OperandValue {
@@ -240,8 +272,14 @@ class ConditionEvaluator {
       this.advance();
       if (this.ctx.bindings && Object.prototype.hasOwnProperty.call(this.ctx.bindings, t.value)) {
         const bound = this.ctx.bindings[t.value];
-        if (typeof bound === 'number') return { tag: 'number', v: bound };
-        if (typeof bound === 'string') return { tag: 'string', v: bound };
+        if (typeof bound === 'number') {
+          if (isTbdSentinel(bound)) return { tag: 'unknown' };
+          return { tag: 'number', v: bound };
+        }
+        if (typeof bound === 'string') {
+          if (this.isTbdText(bound)) return { tag: 'unknown' };
+          return { tag: 'string', v: bound };
+        }
       }
       return { tag: 'string', v: t.value };
     }
@@ -268,10 +306,27 @@ class ConditionEvaluator {
     }
 
     const bound = this.ctx.bindings[name];
-    if (typeof bound === 'number') return { tag: 'number', v: bound };
-    if (typeof bound === 'string') return { tag: 'string', v: bound };
+    if (typeof bound === 'number') {
+      if (isTbdSentinel(bound)) return { tag: 'unknown' };
+      return { tag: 'number', v: bound };
+    }
+    if (typeof bound === 'string') {
+      if (this.isTbdText(bound)) return { tag: 'unknown' };
+      return { tag: 'string', v: bound };
+    }
 
     return { tag: 'string', v: '' };
+  }
+
+  private isTbdText(value: string): boolean {
+    return /^(?:\[)?(?:TBD|To Be Determined)(?::[^\]]*)?\]?$/i.test(value.trim());
+  }
+
+  private isUnknownOperand(op: OperandValue): boolean {
+    if (op.tag === 'unknown') return true;
+    if (op.tag === 'number' && isTbdSentinel(op.v)) return true;
+    if (op.tag === 'string' && this.isTbdText(op.v)) return true;
+    return false;
   }
 
   private operandToScalar(op: OperandValue): number | string {
@@ -284,6 +339,8 @@ class ConditionEvaluator {
         return op.label;
       case 'stat':
         return op.label;
+      case 'unknown':
+        return '';
     }
   }
 
@@ -293,24 +350,25 @@ class ConditionEvaluator {
     return s !== '';
   }
 
-  private compareOperands(left: OperandValue, op: string, right: OperandValue): boolean {
+  private compareOperands(left: OperandValue, op: string, right: OperandValue): Kleene {
+    if (this.isUnknownOperand(left) || this.isUnknownOperand(right)) return 'unknown';
     const l = this.operandToScalar(left);
     const r = this.operandToScalar(right);
 
     if (typeof l === 'number' && typeof r === 'number') {
       switch (op) {
         case '=':
-          return l === r;
+          return kleeneFromBool(l === r);
         case '!=':
-          return l !== r;
+          return kleeneFromBool(l !== r);
         case '<':
-          return l < r;
+          return kleeneFromBool(l < r);
         case '>':
-          return l > r;
+          return kleeneFromBool(l > r);
         case '<=':
-          return l <= r;
+          return kleeneFromBool(l <= r);
         case '>=':
-          return l >= r;
+          return kleeneFromBool(l >= r);
       }
     }
 
@@ -318,19 +376,19 @@ class ConditionEvaluator {
     const rs = String(r);
     switch (op) {
       case '=':
-        return ls === rs;
+        return kleeneFromBool(ls === rs);
       case '!=':
-        return ls !== rs;
+        return kleeneFromBool(ls !== rs);
       case '<':
-        return ls < rs;
+        return kleeneFromBool(ls < rs);
       case '>':
-        return ls > rs;
+        return kleeneFromBool(ls > rs);
       case '<=':
-        return ls <= rs;
+        return kleeneFromBool(ls <= rs);
       case '>=':
-        return ls >= rs;
+        return kleeneFromBool(ls >= rs);
     }
-    return false;
+    return 'false';
   }
 
   private checkHas(left: OperandValue, right: OperandValue): boolean {
@@ -370,17 +428,17 @@ class ConditionEvaluator {
 
 export function evaluateCondition(conditionText: string, ctx: ExecutionContext): ConditionResult {
   if (!conditionText.trim()) {
-    return { value: false, error: { type: 'parse_error', message: 'empty condition' } };
+    return { value: false, kleene: 'false', error: { type: 'parse_error', message: 'empty condition' } };
   }
   try {
     const evaluator = new ConditionEvaluator(conditionText, ctx);
-    const value = evaluator.parseCondition();
-    return { value };
+    const kleene = evaluator.parseCondition();
+    return { value: kleene === 'true', kleene };
   } catch (err) {
     if (err instanceof ConditionParseError) {
-      return { value: false, error: { type: 'parse_error', message: err.message } };
+      return { value: false, kleene: 'false', error: { type: 'parse_error', message: err.message } };
     }
-    return { value: false, error: { type: 'runtime_error', message: String(err) } };
+    return { value: false, kleene: 'false', error: { type: 'runtime_error', message: String(err) } };
   }
 }
 

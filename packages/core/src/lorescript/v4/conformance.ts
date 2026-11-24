@@ -4,7 +4,7 @@
 import { CATALOG_V2, getPresetBundle, resolveEntityField } from '../../cards/componentRegistry';
 import { getDefaultTemplateForSig, listTemplateFields } from '../../cards/templateRegistry';
 import { NexusRegistry, parseUID } from '../../cards/nuid';
-import { evaluateRuleset, detectLoreScriptVersion, type LoreScriptVersionMode } from '../loreScriptRuleset';
+import { evaluateRuleset, inspectLoreScriptVersion, unknownLoreScriptVersionError, type LoreScriptVersionMode } from '../loreScriptRuleset';
 import { parseLoreScript } from '../parseLoreScript';
 
 export type LoreScriptCompileMode = 'draft' | 'strict';
@@ -414,7 +414,8 @@ export function analyzeLoreScriptDocument(
 ): LoreScriptAnalysisResult {
   const normalized = source.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const compileMode: LoreScriptCompileMode = options.compileMode ?? 'draft';
-  const versionMode = detectLoreScriptVersion(normalized);
+  const inspectedVersion = inspectLoreScriptVersion(normalized);
+  const versionMode = inspectedVersion.version;
   const fm = extractFrontmatterMeta(normalized);
   const worldCode = (options.worldCode ?? fm.worldCode ?? 'WLD').toUpperCase();
   const creatorCode = (options.creatorCode ?? fm.creatorCode ?? 'SYD').toUpperCase();
@@ -423,6 +424,15 @@ export function analyzeLoreScriptDocument(
   const lines = normalized.split('\n');
   const ast: LoreAstNode[] = [];
   const diagnostics: LoreDiagnostic[] = [];
+  if (inspectedVersion.unknownVersion) {
+    diagnostics.push({
+      code: 'LS1001',
+      severity: 'error',
+      line: 1,
+      column: 1,
+      message: unknownLoreScriptVersionError(inspectedVersion.unknownVersion).message,
+    });
+  }
   const quarantinedBlocks: Array<{ kind: string; name: string; line: number }> = [];
   const entities: DeclaredEntityInfo[] = [];
   const declaredVars = new Map<string, number>();
