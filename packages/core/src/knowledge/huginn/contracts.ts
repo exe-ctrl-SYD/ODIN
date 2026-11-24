@@ -64,6 +64,7 @@ export interface CausalRippleReport {
     brokenPrerequisite: string;
     repairOptions: Array<'mark_tbd' | 'reroute_via_bridge' | 'branch_timeline' | 'archive_in_branch'>;
   }>;
+  incrementalExpansions?: number;
 }
 
 export const CausalRippleReportSchema: HuginnSchema<CausalRippleReport> = z.object({
@@ -86,6 +87,7 @@ export const CausalRippleReportSchema: HuginnSchema<CausalRippleReport> = z.obje
       repairOptions: z.array(z.enum(['mark_tbd', 'reroute_via_bridge', 'branch_timeline', 'archive_in_branch'])),
     }),
   ),
+  incrementalExpansions: z.number().optional(),
 }) as unknown as HuginnSchema<CausalRippleReport>;
 
 export interface MuninnCompressedContext {

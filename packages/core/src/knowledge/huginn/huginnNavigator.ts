@@ -34,19 +34,131 @@ export function calculateTagDistance(tagsA: string[], tagsB: string[]): number {
   return 1 - intersectionCount / unionCount;
 }
 
+function keyLessThan(a: [number, number], b: [number, number]): boolean {
+  const eps = 1e-9;
+  if (a[0] < b[0] - eps) return true;
+  if (a[0] > b[0] + eps) return false;
+  return a[1] < b[1] - eps;
+}
+
+function costEquals(a: number, b: number): boolean {
+  if (a === b) return true;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  return Math.abs(a - b) <= 1e-9;
+}
+
+function edgePassesLens(edge: HuginnPathEdge, options: PathfindingOptions): boolean {
+  if (options.lens && options.lens.type !== 'omniscient') {
+    const relLow = edge.relationshipType.toLowerCase();
+    const isSecret = relLow.includes('secret') || relLow.includes('covert');
+    if (isSecret && (options.lens.channelAcuity['true-sight'] || 0) < 4) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeNormalizedEdgeCost(
+  fromNuid: string,
+  toNuid: string,
+  edge: HuginnPathEdge,
+  nodes: Map<string, HuginnPathNode>,
+  options: PathfindingOptions,
+): number {
+  if (edge.isBlocked) return Infinity;
+  let cost = edge.baseWeight > 0 ? edge.baseWeight : 1.0;
+
+  if (options.biasPreset === 'direct') {
+    cost = Math.max(0.5, cost);
+  } else if (options.biasPreset === 'concord') {
+    const fromNode = nodes.get(fromNuid);
+    const toNode = nodes.get(toNuid);
+    if (fromNode?.factionId && toNode?.factionId && fromNode.factionId !== toNode.factionId) {
+      cost *= 2.0;
+    }
+  } else if (options.biasPreset === 'dramatic') {
+    cost = 1.0 / (cost + 0.1);
+  }
+
+  if (edge.conductivity && edge.conductivity > 1.0) {
+    cost /= Math.min(3.0, edge.conductivity);
+  }
+
+  return cost;
+}
+
+/** O(log N) binary min-heap keyed by lexicographic [k1, k2] pairs with O(1) membership lookup. */
 class PriorityQueue<T> {
-  private items: Array<{ item: T; key: [number, number] }> = [];
+  private readonly items: Array<{ item: T; key: [number, number] }> = [];
+  private readonly indexByItem = new Map<T, number>();
+
+  private swap(i: number, j: number): void {
+    const a = this.items[i];
+    const b = this.items[j];
+    this.items[i] = b;
+    this.items[j] = a;
+    this.indexByItem.set(b.item, i);
+    this.indexByItem.set(a.item, j);
+  }
+
+  private siftUp(idx: number): void {
+    let i = idx;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!keyLessThan(this.items[i].key, this.items[parent].key)) break;
+      this.swap(i, parent);
+      i = parent;
+    }
+  }
+
+  private siftDown(idx: number): void {
+    let i = idx;
+    const len = this.items.length;
+    while (true) {
+      const left = (i << 1) + 1;
+      const right = left + 1;
+      let smallest = i;
+      if (left < len && keyLessThan(this.items[left].key, this.items[smallest].key)) {
+        smallest = left;
+      }
+      if (right < len && keyLessThan(this.items[right].key, this.items[smallest].key)) {
+        smallest = right;
+      }
+      if (smallest === i) break;
+      this.swap(i, smallest);
+      i = smallest;
+    }
+  }
+
+  public has(item: T): boolean {
+    return this.indexByItem.has(item);
+  }
 
   public push(item: T, key: [number, number]): void {
+    const existing = this.indexByItem.get(item);
+    if (existing !== undefined) {
+      this.items[existing].key = key;
+      this.siftUp(existing);
+      this.siftDown(this.indexByItem.get(item)!);
+      return;
+    }
+    const idx = this.items.length;
     this.items.push({ item, key });
-    this.items.sort((a, b) => {
-      if (a.key[0] !== b.key[0]) return a.key[0] - b.key[0];
-      return a.key[1] - b.key[1];
-    });
+    this.indexByItem.set(item, idx);
+    this.siftUp(idx);
   }
 
   public pop(): T | undefined {
-    return this.items.shift()?.item;
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0].item;
+    this.indexByItem.delete(top);
+    const last = this.items.pop()!;
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      this.indexByItem.set(last.item, 0);
+      this.siftDown(0);
+    }
+    return top;
   }
 
   public topKey(): [number, number] {
@@ -58,8 +170,433 @@ class PriorityQueue<T> {
     return this.items.length === 0;
   }
 
+  public removeItem(item: T): void {
+    const idx = this.indexByItem.get(item);
+    if (idx === undefined) return;
+    this.indexByItem.delete(item);
+    const last = this.items.pop()!;
+    if (idx < this.items.length) {
+      this.items[idx] = last;
+      this.indexByItem.set(last.item, idx);
+      this.siftUp(idx);
+      const curIdx = this.indexByItem.get(last.item);
+      if (curIdx !== undefined) this.siftDown(curIdx);
+    }
+  }
+
   public remove(predicate: (item: T) => boolean): void {
-    this.items = this.items.filter((entry) => !predicate(entry.item));
+    const remaining = this.items.filter((entry) => !predicate(entry.item));
+    this.items.length = 0;
+    this.indexByItem.clear();
+    for (const entry of remaining) {
+      this.push(entry.item, entry.key);
+    }
+  }
+}
+
+export interface DStarLiteRepairResult extends HuginnPathResult {
+  nodesExpandedInitial: number;
+  nodesExpandedThisRepair: number;
+  km: number;
+  repairedLocally: boolean;
+}
+
+/**
+ * Koenig & Likhachev (2002) incremental D* Lite replanner supporting directed graphs,
+ * epistemic edge lenses, moving start vertices (km key shifting), and localized edge repair.
+ */
+export class DStarLitePlanner {
+  private sStart: string;
+  private sLast: string;
+  private readonly sGoal: string;
+  private km = 0;
+  private readonly g = new Map<string, number>();
+  private readonly rhs = new Map<string, number>();
+  private readonly queue = new PriorityQueue<string>();
+  private readonly nodes: Map<string, HuginnPathNode>;
+  private readonly options: PathfindingOptions;
+  private readonly edgesById = new Map<string, HuginnPathEdge>();
+  private readonly succ = new Map<string, Array<{ edgeId: string; to: string }>>();
+  private readonly pred = new Map<string, Array<{ edgeId: string; from: string }>>();
+  private readonly minEdgeFloor: number;
+  public nodesExpandedInitial = 0;
+  public nodesExpandedLastRepair = 0;
+
+  public constructor(
+    originNuid: string,
+    targetNuid: string,
+    nodes: Map<string, HuginnPathNode>,
+    edges: HuginnPathEdge[],
+    options: PathfindingOptions = {},
+  ) {
+    this.sStart = originNuid;
+    this.sLast = originNuid;
+    this.sGoal = targetNuid;
+    this.nodes = nodes;
+    this.options = options;
+
+    let minCost = Infinity;
+    for (const id of nodes.keys()) {
+      this.g.set(id, Infinity);
+      this.rhs.set(id, Infinity);
+      this.succ.set(id, []);
+      this.pred.set(id, []);
+    }
+
+    for (const rawEdge of edges) {
+      if (!edgePassesLens(rawEdge, options)) continue;
+      const copy: HuginnPathEdge = { ...rawEdge };
+      this.edgesById.set(copy.id, copy);
+      if (!this.succ.has(copy.source)) this.succ.set(copy.source, []);
+      if (!this.succ.has(copy.target)) this.succ.set(copy.target, []);
+      if (!this.pred.has(copy.source)) this.pred.set(copy.source, []);
+      if (!this.pred.has(copy.target)) this.pred.set(copy.target, []);
+
+      if (copy.direction === 'forward' || copy.direction === 'bidirectional') {
+        this.succ.get(copy.source)!.push({ edgeId: copy.id, to: copy.target });
+        this.pred.get(copy.target)!.push({ edgeId: copy.id, from: copy.source });
+        const c = computeNormalizedEdgeCost(copy.source, copy.target, copy, this.nodes, this.options);
+        if (Number.isFinite(c) && c > 0 && c < minCost) minCost = c;
+      }
+      if (copy.direction === 'reverse' || copy.direction === 'bidirectional') {
+        this.succ.get(copy.target)!.push({ edgeId: copy.id, to: copy.source });
+        this.pred.get(copy.source)!.push({ edgeId: copy.id, from: copy.target });
+        const c = computeNormalizedEdgeCost(copy.target, copy.source, copy, this.nodes, this.options);
+        if (Number.isFinite(c) && c > 0 && c < minCost) minCost = c;
+      }
+    }
+
+    this.minEdgeFloor = Number.isFinite(minCost) ? Math.max(0.05, minCost) : 0.5;
+
+    if (nodes.has(this.sStart) && nodes.has(this.sGoal) && this.sStart !== this.sGoal) {
+      this.rhs.set(this.sGoal, 0);
+      this.queue.push(this.sGoal, this.calculateKey(this.sGoal));
+      this.nodesExpandedInitial = this.computeShortestPath();
+      this.nodesExpandedLastRepair = this.nodesExpandedInitial;
+    } else if (this.sStart === this.sGoal && nodes.has(this.sGoal)) {
+      this.g.set(this.sGoal, 0);
+      this.rhs.set(this.sGoal, 0);
+    }
+  }
+
+  private heuristic(aNuid: string, bNuid: string): number {
+    if (aNuid === bNuid) return 0;
+    const a = this.nodes.get(aNuid);
+    const b = this.nodes.get(bNuid);
+    if (!a || !b) return 0;
+    // Bounded strictly below minEdgeFloor to preserve consistency & optimality across arbitrary graphs.
+    const tagTerm = calculateTagDistance(a.tags, b.tags);
+    let spatialTerm = 0;
+    if (a.coordinates && b.coordinates) {
+      const dx = a.coordinates.x - b.coordinates.x;
+      const dy = a.coordinates.y - b.coordinates.y;
+      spatialTerm = Math.min(1.0, Math.hypot(dx, dy) / 400);
+    }
+    return this.minEdgeFloor * 0.5 * (0.5 * tagTerm + 0.5 * spatialTerm);
+  }
+
+  private calculateKey(u: string): [number, number] {
+    const gu = this.g.get(u) ?? Infinity;
+    const rhsu = this.rhs.get(u) ?? Infinity;
+    const minVal = Math.min(gu, rhsu);
+    return [minVal + this.heuristic(this.sStart, u) + this.km, minVal];
+  }
+
+  private edgeCost(u: string, edgeId: string, v: string): number {
+    const edge = this.edgesById.get(edgeId);
+    if (!edge) return Infinity;
+    return computeNormalizedEdgeCost(u, v, edge, this.nodes, this.options);
+  }
+
+  private updateVertex(u: string): void {
+    if (u !== this.sGoal) {
+      let best = Infinity;
+      for (const s of this.succ.get(u) ?? []) {
+        const c = this.edgeCost(u, s.edgeId, s.to);
+        if (!Number.isFinite(c)) continue;
+        const gs = this.g.get(s.to) ?? Infinity;
+        if (c + gs < best) best = c + gs;
+      }
+      this.rhs.set(u, best);
+    }
+    this.queue.removeItem(u);
+    const gu = this.g.get(u) ?? Infinity;
+    const rhsu = this.rhs.get(u) ?? Infinity;
+    if (!costEquals(gu, rhsu)) {
+      this.queue.push(u, this.calculateKey(u));
+    }
+  }
+
+  private computeShortestPath(): number {
+    let expanded = 0;
+    const maxIters = Math.max(4096, this.nodes.size * 24);
+    while (
+      !this.queue.isEmpty() &&
+      expanded < maxIters &&
+      (keyLessThan(this.queue.topKey(), this.calculateKey(this.sStart)) ||
+        !costEquals(this.rhs.get(this.sStart) ?? Infinity, this.g.get(this.sStart) ?? Infinity))
+    ) {
+      const kOld = this.queue.topKey();
+      const u = this.queue.pop()!;
+      expanded += 1;
+      const kNew = this.calculateKey(u);
+
+      if (keyLessThan(kOld, kNew)) {
+        this.queue.push(u, kNew);
+      } else {
+        const gu = this.g.get(u) ?? Infinity;
+        const rhsu = this.rhs.get(u) ?? Infinity;
+        if (gu > rhsu) {
+          this.g.set(u, rhsu);
+          for (const p of this.pred.get(u) ?? []) {
+            this.updateVertex(p.from);
+          }
+        } else {
+          this.g.set(u, Infinity);
+          for (const p of this.pred.get(u) ?? []) {
+            this.updateVertex(p.from);
+          }
+          this.updateVertex(u);
+        }
+      }
+    }
+    return expanded;
+  }
+
+  public getKm(): number {
+    return this.km;
+  }
+
+  public getStartNuid(): string {
+    return this.sStart;
+  }
+
+  public updateEdgeCost(
+    edgeId: string,
+    isBlocked: boolean,
+    newWeight?: number,
+  ): DStarLiteRepairResult {
+    const edge = this.edgesById.get(edgeId);
+    if (!edge) {
+      const cur = this.getCurrentPath(0);
+      return { ...cur, repairedLocally: false };
+    }
+    edge.isBlocked = isBlocked;
+    if (newWeight !== undefined && Number.isFinite(newWeight)) {
+      edge.baseWeight = newWeight;
+    }
+
+    if (edge.direction === 'forward' || edge.direction === 'bidirectional') {
+      this.updateVertex(edge.source);
+    }
+    if (edge.direction === 'reverse' || edge.direction === 'bidirectional') {
+      this.updateVertex(edge.target);
+    }
+
+    this.nodesExpandedLastRepair = this.computeShortestPath();
+    return { ...this.getCurrentPath(this.nodesExpandedLastRepair), repairedLocally: true };
+  }
+
+  public updateNodeIncidentEdges(
+    nodeNuid: string,
+    isBlocked: boolean,
+    newWeight?: number,
+  ): DStarLiteRepairResult {
+    const touchedVertices = new Set<string>();
+    for (const edge of this.edgesById.values()) {
+      if (edge.source !== nodeNuid && edge.target !== nodeNuid) continue;
+      edge.isBlocked = isBlocked;
+      if (newWeight !== undefined && Number.isFinite(newWeight)) {
+        edge.baseWeight = newWeight;
+      }
+      if (edge.direction === 'forward' || edge.direction === 'bidirectional') {
+        touchedVertices.add(edge.source);
+      }
+      if (edge.direction === 'reverse' || edge.direction === 'bidirectional') {
+        touchedVertices.add(edge.target);
+      }
+    }
+    for (const v of touchedVertices) {
+      this.updateVertex(v);
+    }
+    this.nodesExpandedLastRepair = this.computeShortestPath();
+    return { ...this.getCurrentPath(this.nodesExpandedLastRepair), repairedLocally: true };
+  }
+
+  public moveStart(nextStartNuid: string): DStarLiteRepairResult {
+    if (!this.nodes.has(nextStartNuid)) {
+      return { ...this.getCurrentPath(0), repairedLocally: false };
+    }
+    this.km += this.heuristic(this.sLast, nextStartNuid);
+    this.sLast = nextStartNuid;
+    this.sStart = nextStartNuid;
+    this.nodesExpandedLastRepair = this.computeShortestPath();
+    return { ...this.getCurrentPath(this.nodesExpandedLastRepair), repairedLocally: true };
+  }
+
+  public getCurrentPath(lastRepairExpansions = this.nodesExpandedLastRepair): DStarLiteRepairResult {
+    const layer = this.options.layer || 'spatial';
+    if (!this.nodes.has(this.sStart) || !this.nodes.has(this.sGoal)) {
+      return {
+        found: false,
+        pathNuids: [],
+        steps: [],
+        totalCost: 0,
+        nodesVisited: lastRepairExpansions,
+        layer,
+        causalBottlenecks: [],
+        tbdWaypointsEncountered: [],
+        nodesExpandedInitial: this.nodesExpandedInitial,
+        nodesExpandedThisRepair: lastRepairExpansions,
+        km: this.km,
+        repairedLocally: true,
+      };
+    }
+
+    if (this.sStart === this.sGoal) {
+      const n = this.nodes.get(this.sStart);
+      return {
+        found: true,
+        pathNuids: [this.sStart],
+        steps: [],
+        totalCost: 0,
+        nodesVisited: 1,
+        layer,
+        causalBottlenecks: [],
+        tbdWaypointsEncountered: n?.isTbd ? [this.sStart] : [],
+        nodesExpandedInitial: this.nodesExpandedInitial,
+        nodesExpandedThisRepair: lastRepairExpansions,
+        km: this.km,
+        repairedLocally: true,
+      };
+    }
+
+    const startG = this.g.get(this.sStart) ?? Infinity;
+    if (!Number.isFinite(startG)) {
+      return {
+        found: false,
+        pathNuids: [],
+        steps: [],
+        totalCost: 0,
+        nodesVisited: lastRepairExpansions,
+        layer,
+        causalBottlenecks: [],
+        tbdWaypointsEncountered: [],
+        nodesExpandedInitial: this.nodesExpandedInitial,
+        nodesExpandedThisRepair: lastRepairExpansions,
+        km: this.km,
+        repairedLocally: true,
+      };
+    }
+
+    const pathNuids: string[] = [this.sStart];
+    const steps: HuginnPathStep[] = [];
+    const seen = new Set<string>([this.sStart]);
+    const tbdWaypoints: string[] = [];
+    let curr = this.sStart;
+    let totalCost = 0;
+
+    if (this.nodes.get(curr)?.isTbd) tbdWaypoints.push(curr);
+
+    const maxHops = Math.max(8, this.nodes.size + 2);
+    while (curr !== this.sGoal && steps.length < maxHops) {
+      let bestNext: string | null = null;
+      let bestEdge: HuginnPathEdge | null = null;
+      let bestSegCost = 0;
+      let bestScore = Infinity;
+
+      for (const s of this.succ.get(curr) ?? []) {
+        if (seen.has(s.to)) continue;
+        const c = this.edgeCost(curr, s.edgeId, s.to);
+        const gs = this.g.get(s.to) ?? Infinity;
+        if (!Number.isFinite(c) || !Number.isFinite(gs)) continue;
+        const score = c + gs;
+        if (score < bestScore - 1e-9 || (costEquals(score, bestScore) && bestNext !== null && s.to < bestNext)) {
+          bestScore = score;
+          bestNext = s.to;
+          bestEdge = this.edgesById.get(s.edgeId) ?? null;
+          bestSegCost = c;
+        }
+      }
+
+      if (!bestNext || !bestEdge) {
+        return {
+          found: false,
+          pathNuids: [],
+          steps: [],
+          totalCost: 0,
+          nodesVisited: lastRepairExpansions,
+          layer,
+          causalBottlenecks: [],
+          tbdWaypointsEncountered: [],
+          nodesExpandedInitial: this.nodesExpandedInitial,
+          nodesExpandedThisRepair: lastRepairExpansions,
+          km: this.km,
+          repairedLocally: true,
+        };
+      }
+
+      seen.add(bestNext);
+      totalCost += bestSegCost;
+      const fromNode = this.nodes.get(curr);
+      const toNode = this.nodes.get(bestNext);
+      if (toNode?.isTbd) tbdWaypoints.push(bestNext);
+
+      const edgeDir = bestEdge.direction;
+      const causalArrow =
+        edgeDir === 'bidirectional'
+          ? `<<${bestEdge.relationshipType}>>`
+          : edgeDir === 'reverse' || curr === bestEdge.target
+            ? `<<${bestEdge.relationshipType}<<`
+            : `>>${bestEdge.relationshipType}>>`;
+
+      steps.push({
+        stepIndex: steps.length + 1,
+        fromNuid: curr,
+        toNuid: bestNext,
+        edgeId: bestEdge.id,
+        relationshipType: bestEdge.relationshipType,
+        segmentCost: bestSegCost,
+        accumulatedCost: totalCost,
+        narrativeCausality: `${fromNode?.title || curr} ${causalArrow} ${toNode?.title || bestNext}`,
+      });
+      pathNuids.push(bestNext);
+      curr = bestNext;
+    }
+
+    if (curr !== this.sGoal) {
+      return {
+        found: false,
+        pathNuids: [],
+        steps: [],
+        totalCost: 0,
+        nodesVisited: lastRepairExpansions,
+        layer,
+        causalBottlenecks: [],
+        tbdWaypointsEncountered: [],
+        nodesExpandedInitial: this.nodesExpandedInitial,
+        nodesExpandedThisRepair: lastRepairExpansions,
+        km: this.km,
+        repairedLocally: true,
+      };
+    }
+
+    return {
+      found: true,
+      pathNuids,
+      steps,
+      totalCost,
+      nodesVisited: lastRepairExpansions,
+      layer,
+      causalBottlenecks: pathNuids.filter(
+        (id) => (this.succ.get(id)?.length || 0) <= 2 && id !== this.sStart && id !== this.sGoal,
+      ),
+      tbdWaypointsEncountered: Array.from(new Set(tbdWaypoints)),
+      nodesExpandedInitial: this.nodesExpandedInitial,
+      nodesExpandedThisRepair: lastRepairExpansions,
+      km: this.km,
+      repairedLocally: true,
+    };
   }
 }
 
@@ -411,6 +948,16 @@ export class HuginnNavigator {
     };
   }
 
+  public createDStarLiteSession(
+    originNuid: string,
+    targetNuid: string,
+    nodes: Map<string, HuginnPathNode>,
+    edges: HuginnPathEdge[],
+    options: PathfindingOptions = {},
+  ): DStarLitePlanner {
+    return new DStarLitePlanner(originNuid, targetNuid, nodes, edges, options);
+  }
+
   public evaluateDynamicRipple(
     changedEdgeId: string,
     isBlocked: boolean,
@@ -418,41 +965,49 @@ export class HuginnNavigator {
     nodes: Map<string, HuginnPathNode>,
     edges: HuginnPathEdge[],
     monitoredRoutes: Array<{ fromNuid: string; toNuid: string; currentPath: string[] }>,
+    sessions?: Map<string, DStarLitePlanner>,
   ): {
     rerouted: Array<{ fromNuid: string; toNuid: string; newPath: string[]; costDelta: number }>;
     brokenRoutes: Array<{ fromNuid: string; toNuid: string }>;
+    incrementalExpansions: number;
   } {
-    const updatedEdges = edges.map((e) =>
-      e.id === changedEdgeId ? { ...e, isBlocked, baseWeight: newWeight } : e,
-    );
-
     const rerouted: Array<{ fromNuid: string; toNuid: string; newPath: string[]; costDelta: number }> = [];
     const brokenRoutes: Array<{ fromNuid: string; toNuid: string }> = [];
+    let incrementalExpansions = 0;
 
     for (const route of monitoredRoutes) {
       const usesChangedEdge = route.currentPath.length >= 2;
       if (!usesChangedEdge) continue;
 
-      const newResult = this.findLorePath(route.fromNuid, route.toNuid, nodes, updatedEdges);
-      if (!newResult.found) {
+      const routeKey = `${route.fromNuid}=>${route.toNuid}`;
+      let session = sessions?.get(routeKey);
+      if (!session) {
+        session = new DStarLitePlanner(route.fromNuid, route.toNuid, nodes, edges);
+        sessions?.set(routeKey, session);
+      }
+
+      const repaired = session.updateEdgeCost(changedEdgeId, isBlocked, newWeight);
+      incrementalExpansions += repaired.nodesExpandedThisRepair;
+
+      if (!repaired.found) {
         brokenRoutes.push({ fromNuid: route.fromNuid, toNuid: route.toNuid });
       } else {
         const pathChanged =
-          newResult.pathNuids.length !== route.currentPath.length ||
-          newResult.pathNuids.some((id, idx) => id !== route.currentPath[idx]);
+          repaired.pathNuids.length !== route.currentPath.length ||
+          repaired.pathNuids.some((id, idx) => id !== route.currentPath[idx]);
 
         if (pathChanged) {
           rerouted.push({
             fromNuid: route.fromNuid,
             toNuid: route.toNuid,
-            newPath: newResult.pathNuids,
-            costDelta: newResult.totalCost,
+            newPath: repaired.pathNuids,
+            costDelta: repaired.totalCost,
           });
         }
       }
     }
 
-    return { rerouted, brokenRoutes };
+    return { rerouted, brokenRoutes, incrementalExpansions };
   }
 }
 

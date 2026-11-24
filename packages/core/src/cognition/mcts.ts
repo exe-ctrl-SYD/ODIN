@@ -507,6 +507,98 @@ export function runMctsSearch(options: {
   }
 }
 
+export interface HiddenFactCandidate {
+  entityId?: number;
+  factKey: string;
+  values: ReadonlyArray<{ value: boolean | number | string; weightMilli: number }>;
+}
+
+export interface SoIsmctsResult extends MctsSearchResult {
+  determinizationsSampled: number;
+  worldsAgreementMilli: number;
+}
+
+/**
+ * Single-Observer Information-Set MCTS: samples determinized belief worlds across
+ * unknown/[TBD] hidden candidates strictly consistent with what the observer knows,
+ * leaving the caller's FactArena byte-identical on return.
+ */
+export function runSoIsmctsSearch(options: {
+  arena: FactArena;
+  entityId: number;
+  actions: readonly ActionDefinition[];
+  goal: GoalDefinition;
+  hiddenCandidates: readonly HiddenFactCandidate[];
+  evaluator?: (
+    arena: FactArena,
+    entityId: number,
+    steps: readonly ActionDefinition[],
+    depth: number,
+  ) => MctsEvaluationOutcome;
+  priorScorer?: (arena: FactArena, entityId: number, action: ActionDefinition) => number;
+  maxIterations?: number;
+  maxRolloutDepth?: number;
+  explorationMilli?: number;
+  seed?: number;
+  pool?: MctsTreePool;
+  cycleId?: string;
+}): SoIsmctsResult {
+  const maxIterations = Math.max(1, Math.min(1024, Math.trunc(options.maxIterations ?? 96)));
+  const candidates = options.hiddenCandidates;
+  const sampledWorlds = new Set<string>();
+
+  const res = runMctsSearch({
+    arena: options.arena,
+    entityId: options.entityId,
+    actions: options.actions,
+    goal: options.goal,
+    evaluator: options.evaluator,
+    priorScorer: options.priorScorer,
+    maxIterations,
+    maxRolloutDepth: options.maxRolloutDepth,
+    explorationMilli: options.explorationMilli,
+    seed: options.seed,
+    pool: options.pool,
+    cycleId: options.cycleId,
+    determinize: (arena, iterSeed) => {
+      const worldSignature: string[] = [];
+      for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+        const cand = candidates[cIdx];
+        if (!cand.values.length) continue;
+        const targetEid = cand.entityId ?? options.entityId;
+        const keyId = arena.symbols.internKey(cand.factKey);
+        let totalW = 0;
+        for (const opt of cand.values) {
+          totalW += Math.max(1, Math.trunc(opt.weightMilli));
+        }
+        const draw = Number(splitMix64Draw(iterSeed, cIdx + 1) % BigInt(totalW));
+        let cum = 0;
+        let chosen = cand.values[0].value;
+        for (const opt of cand.values) {
+          cum += Math.max(1, Math.trunc(opt.weightMilli));
+          if (draw < cum) {
+            chosen = opt.value;
+            break;
+          }
+        }
+        arena.setScalar(targetEid, keyId, chosen);
+        worldSignature.push(`${cand.factKey}=${String(chosen)}`);
+      }
+      sampledWorlds.add(worldSignature.join('|'));
+    },
+  });
+
+  const agreement = Math.max(
+    0,
+    Math.min(FIXED_SCALE, Math.round((res.bestVisits * FIXED_SCALE) / Math.max(1, res.iterationsRun))),
+  );
+  return {
+    ...res,
+    determinizationsSampled: Math.max(sampledWorlds.size, res.iterationsRun > 0 ? 1 : 0),
+    worldsAgreementMilli: agreement,
+  };
+}
+
 export class MctsPlannerExtension implements PlannerExtension {
   public readonly id = 'odin.mcts';
   public readonly kind = 'mcts' as const;

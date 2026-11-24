@@ -931,11 +931,11 @@ function toNornAction(
   const rawPrim = compiled.primitive;
   const primitive: NornGoapAction['primitive'] =
     rawPrim === 'Goto' ||
-    rawPrim === 'AnimateAct' ||
-    rawPrim === 'UseSmartObject' ||
-    rawPrim === 'WeaveLoreRelation' ||
-    rawPrim === 'GraphWalk' ||
-    rawPrim === 'SynthesizeKnowledge'
+      rawPrim === 'AnimateAct' ||
+      rawPrim === 'UseSmartObject' ||
+      rawPrim === 'WeaveLoreRelation' ||
+      rawPrim === 'GraphWalk' ||
+      rawPrim === 'SynthesizeKnowledge'
       ? rawPrim
       : 'SynthesizeKnowledge';
   const loreScriptVerb =
@@ -982,6 +982,168 @@ function toNornGoal(g: GoalDefinition | NornGoapGoal, domain: NornDomain): NornG
   };
 }
 
+export interface SmartObjectAffordance {
+  id: string;
+  objectNuid: string;
+  objectTitle: string;
+  affordanceTag: string;
+  label: string;
+  cost: number;
+  preconditions: ActionDefinition['preconditions'];
+  effects: ActionDefinition['effects'];
+  requiredActorTags?: readonly string[];
+  loreScriptVerb?: string;
+}
+
+/**
+ * Sims-style Smart Object Affordance Registry allowing world objects to advertise
+ * context-gated GOAP actions directly into Norn planning.
+ */
+export class SmartObjectAffordanceRegistry {
+  private readonly affordances = new Map<string, SmartObjectAffordance>();
+
+  public registerAffordance(aff: SmartObjectAffordance): void {
+    const reqTags = aff.requiredActorTags ? [...aff.requiredActorTags] : undefined;
+    this.affordances.set(aff.id, {
+      ...aff,
+      ...(reqTags ? { requiredActorTags: reqTags } : {}),
+      preconditions: aff.preconditions.map((p) => ({ ...p })),
+      effects: aff.effects.map((e) => ({ ...e })),
+    });
+  }
+
+  public removeAffordance(id: string): boolean {
+    return this.affordances.delete(id);
+  }
+
+  public listAffordancesForActor(actorTags: readonly string[]): SmartObjectAffordance[] {
+    const actorTagSet = new Set(actorTags.map((t) => t.replace(/^#/, '').toLowerCase()));
+    const out: SmartObjectAffordance[] = [];
+    for (const aff of this.affordances.values()) {
+      if (aff.requiredActorTags && aff.requiredActorTags.length > 0) {
+        const hasMatch = aff.requiredActorTags.some((rt) =>
+          actorTagSet.has(rt.replace(/^#/, '').toLowerCase()),
+        );
+        if (!hasMatch) continue;
+      }
+      out.push(aff);
+    }
+    return out;
+  }
+
+  public toNornActions(actorTags: readonly string[], domain: NornDomain = 'cognitive'): NornGoapAction[] {
+    const normDom: NornGoapAction['domain'] =
+      domain === 'vtt_tactical' || domain === 'emergent_lore' ? domain : 'cognitive';
+    return this.listAffordancesForActor(actorTags).map((aff) => ({
+      id: aff.id,
+      cost: aff.cost,
+      preconditions: aff.preconditions,
+      effects: aff.effects,
+      label: aff.label,
+      sourceTag: aff.affordanceTag.startsWith('#') ? aff.affordanceTag : `#${aff.affordanceTag}`,
+      domain: normDom,
+      primitive: 'UseSmartObject',
+      vttBark: `\x22Using smart object ${aff.objectTitle}: ${aff.label}.\x22`,
+      loreScriptVerb: aff.loreScriptVerb ?? aff.id.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+      narrativeBeat: `engages ${aff.objectTitle} (${aff.label})`,
+    }));
+  }
+}
+
+export interface SquadBlackboardFact {
+  id: string;
+  squadId: string;
+  authorId: string;
+  key: string;
+  value: FactValue;
+  confidenceMilli: number;
+  postedAtTick: number;
+  ttlTicks: number;
+}
+
+export interface SquadGoalClaim {
+  squadId: string;
+  goalId: string;
+  claimerId: string;
+  claimedAtTick: number;
+  ttlTicks: number;
+}
+
+/**
+ * Squad-scoped blackboard with TTL expiration and exclusive goal claims
+ * so teammates share situational facts without colliding on identical goals.
+ */
+export class SquadTacticsBoard {
+  private readonly facts = new Map<string, SquadBlackboardFact>();
+  private readonly claims = new Map<string, SquadGoalClaim>();
+
+  public postFact(fact: SquadBlackboardFact): void {
+    const storageKey = `${fact.squadId}::${fact.key}`;
+    this.facts.set(storageKey, { ...fact });
+  }
+
+  public claimGoal(claim: SquadGoalClaim): boolean {
+    const cKey = `${claim.squadId}::${claim.goalId}`;
+    const existing = this.claims.get(cKey);
+    if (
+      existing &&
+      existing.claimerId !== claim.claimerId &&
+      existing.claimedAtTick + existing.ttlTicks > claim.claimedAtTick
+    ) {
+      return false;
+    }
+    this.claims.set(cKey, { ...claim });
+    return true;
+  }
+
+  public releaseClaim(squadId: string, goalId: string, claimerId: string): boolean {
+    const cKey = `${squadId}::${goalId}`;
+    const existing = this.claims.get(cKey);
+    if (!existing || existing.claimerId !== claimerId) return false;
+    return this.claims.delete(cKey);
+  }
+
+  public isGoalClaimedByOther(squadId: string, goalId: string, agentId: string, currentTick: number): boolean {
+    const existing = this.claims.get(`${squadId}::${goalId}`);
+    if (!existing) return false;
+    if (existing.claimedAtTick + existing.ttlTicks <= currentTick) {
+      this.claims.delete(`${squadId}::${goalId}`);
+      return false;
+    }
+    return existing.claimerId !== agentId;
+  }
+
+  public queryFactsForAgent(squadId: string, currentTick: number): SquadBlackboardFact[] {
+    const out: SquadBlackboardFact[] = [];
+    for (const [k, f] of this.facts.entries()) {
+      if (f.squadId !== squadId) continue;
+      if (f.postedAtTick + f.ttlTicks <= currentTick) {
+        this.facts.delete(k);
+        continue;
+      }
+      out.push({ ...f });
+    }
+    return out;
+  }
+
+  public pruneExpired(currentTick: number): number {
+    let removed = 0;
+    for (const [k, f] of this.facts.entries()) {
+      if (f.postedAtTick + f.ttlTicks <= currentTick) {
+        this.facts.delete(k);
+        removed += 1;
+      }
+    }
+    for (const [k, c] of this.claims.entries()) {
+      if (c.claimedAtTick + c.ttlTicks <= currentTick) {
+        this.claims.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+}
+
 export interface WeaveNornOptions {
   actorName: string;
   targetName?: string;
@@ -994,6 +1156,10 @@ export interface WeaveNornOptions {
   seed?: number;
   actions?: readonly (ActionDefinition | CompiledLoreGoapAction | NornGoapAction)[];
   actionRegistry?: ActionRegistry;
+  affordanceRegistry?: SmartObjectAffordanceRegistry;
+  squadBoard?: SquadTacticsBoard;
+  squadId?: string;
+  currentTick?: number;
   facts?: FactState;
   goal?: GoalDefinition | NornGoapGoal;
   goals?: readonly (GoalDefinition | NornGoapGoal)[];
@@ -1132,6 +1298,39 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
     });
   }
 
+  if (options.affordanceRegistry) {
+    const visibleAffordances = options.affordanceRegistry.listAffordancesForActor(allInputTags);
+    for (const aff of visibleAffordances) {
+      workingMemory.push({
+        key: `affordance_${aff.id}`,
+        value: true,
+        category: 'smart_object',
+        confidence: 1.0,
+        sourceTag: aff.affordanceTag,
+        targetEntity: aff.objectTitle,
+      });
+    }
+  }
+
+  if (options.squadBoard && options.squadId) {
+    const squadFacts = options.squadBoard.queryFactsForAgent(
+      options.squadId,
+      options.currentTick ?? seed,
+    );
+    for (const sf of squadFacts) {
+      const existingIdx = workingMemory.findIndex((wm) => wm.key === sf.key);
+      const entry: NornWorkingMemoryFact = {
+        key: sf.key,
+        value: sf.value,
+        category: 'squad_blackboard',
+        confidence: Math.max(0, Math.min(1, sf.confidenceMilli / 1000)),
+        targetEntity: sf.authorId,
+      };
+      if (existingIdx >= 0) workingMemory[existingIdx] = entry;
+      else workingMemory.push(entry);
+    }
+  }
+
   if (options.facts) {
     for (const [k, v] of Object.entries(options.facts)) {
       if (v === undefined || v === null) continue;
@@ -1181,11 +1380,16 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
   }
   const registryPlanningActions = options.actionRegistry
     ? options.actionRegistry.toPlanningActions({
-        adjustCostsByHistory: options.useActionHistoryCosts !== false,
-      })
+      adjustCostsByHistory: options.useActionHistoryCosts !== false,
+    })
     : [];
   for (const rAct of registryPlanningActions) {
     mergedActionsMap.set(rAct.id, toNornAction(rAct));
+  }
+  if (options.affordanceRegistry) {
+    for (const affAct of options.affordanceRegistry.toNornActions(allInputTags, domain)) {
+      mergedActionsMap.set(affAct.id, affAct);
+    }
   }
   for (const customAct of options.actions ?? []) {
     mergedActionsMap.set(customAct.id, toNornAction(customAct));
@@ -1193,10 +1397,24 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
   const actions: NornGoapAction[] = Array.from(mergedActionsMap.values());
 
   const driveSelection = selectDrive(drives, facts, seed);
+  const nowTick = options.currentTick ?? seed;
+  const isClaimedElsewhere = (gId: string): boolean =>
+    Boolean(
+      options.squadBoard &&
+        options.squadId &&
+        options.squadBoard.isGoalClaimedByOther(options.squadId, gId, actorName, nowTick),
+    );
+  const callerGoals = (options.goals ?? []).map((g) => toNornGoal(g, domain));
+  const preferredGoal = preferredGoalId ? goals.find((g) => g.id === preferredGoalId) : undefined;
+  const driveGoal = driveSelection.selected ? goals.find((g) => g.id === driveSelection.selected!.goalId) : undefined;
+  const unclaimedCallerGoal = callerGoals.find((g) => !isClaimedElsewhere(g.id));
+  const unclaimedGoalFallback = goals.find((g) => !isClaimedElsewhere(g.id));
   const selectedGoal =
     explicitGoal ||
-    (preferredGoalId ? goals.find(g => g.id === preferredGoalId) : undefined) ||
-    (driveSelection.selected ? goals.find(g => g.id === driveSelection.selected!.goalId) : undefined) ||
+    (preferredGoal && !isClaimedElsewhere(preferredGoal.id) ? preferredGoal : undefined) ||
+    unclaimedCallerGoal ||
+    (driveGoal && !isClaimedElsewhere(driveGoal.id) ? driveGoal : undefined) ||
+    unclaimedGoalFallback ||
     goals[0] ||
     null;
 
@@ -1291,6 +1509,10 @@ export function weaveCognitiveNodeFate(
     seed?: number;
     actions?: WeaveNornOptions['actions'];
     actionRegistry?: ActionRegistry;
+    affordanceRegistry?: SmartObjectAffordanceRegistry;
+    squadBoard?: SquadTacticsBoard;
+    squadId?: string;
+    currentTick?: number;
     facts?: FactState;
     goal?: WeaveNornOptions['goal'];
     goals?: WeaveNornOptions['goals'];
@@ -1334,6 +1556,10 @@ export function weaveCognitiveNodeFate(
     seed: options.seed,
     ...(options.actions !== undefined ? { actions: options.actions } : {}),
     ...(options.actionRegistry !== undefined ? { actionRegistry: options.actionRegistry } : {}),
+    ...(options.affordanceRegistry !== undefined ? { affordanceRegistry: options.affordanceRegistry } : {}),
+    ...(options.squadBoard !== undefined ? { squadBoard: options.squadBoard } : {}),
+    ...(options.squadId !== undefined ? { squadId: options.squadId } : {}),
+    ...(options.currentTick !== undefined ? { currentTick: options.currentTick } : {}),
     ...(options.facts !== undefined ? { facts: options.facts } : {}),
     ...(options.goal !== undefined ? { goal: options.goal } : {}),
     ...(options.goals !== undefined ? { goals: options.goals } : {}),

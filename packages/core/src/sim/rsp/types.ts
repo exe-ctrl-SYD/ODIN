@@ -108,6 +108,43 @@ export function calculateEffectiveKineticEnergy(
   return Number(kineticScore.toFixed(4));
 }
 
+export interface RspReactionComponent {
+  tag: string;
+  minPpm: number;
+  consumedPpm: number;
+}
+
+export interface RspReactionProduct {
+  tag: string;
+  producedPpm: number;
+  elementId?: string;
+  volatility?: number;
+  binding?: number;
+}
+
+export interface RspChemicalReactionRule {
+  id: string;
+  name: string;
+  reactants: readonly RspReactionComponent[];
+  products: readonly RspReactionProduct[];
+  catalysts?: readonly string[];
+  inhibitors?: readonly string[];
+  activationEnergyMilli?: number;
+  enthalpyDeltaMilli?: number;
+  description?: string;
+}
+
+export interface RspReactionEvent {
+  ruleId: string;
+  name: string;
+  catalyzedBy: string[];
+  inhibitedBy: string[];
+  effectiveActivationMilli: number;
+  consumed: Record<string, number>;
+  produced: Record<string, number>;
+  enthalpyDeltaMilli: number;
+}
+
 export function calculateEquilibriumStress(
   traces: RSPTrace[],
   definitions: Map<string, RSPElementDef>,

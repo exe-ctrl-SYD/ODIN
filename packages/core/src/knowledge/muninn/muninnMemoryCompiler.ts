@@ -7,7 +7,7 @@ import {
   type HuginnPathNode,
   type HuginnPathEdge,
 } from '../huginn/contracts';
-import { huginnNavigator } from '../huginn/huginnNavigator';
+import { huginnNavigator, type DStarLitePlanner } from '../huginn/huginnNavigator';
 import { LENS_CATALOG } from '../../time/systems/epistemology';
 import type { WorldRegistry } from '../../time/worldRegistry';
 import { assembleContextHorizon } from './contextHorizonAssembler';
@@ -234,15 +234,36 @@ export class MuninnMemoryCompiler {
     nodes: Map<string, HuginnPathNode>,
     edges: HuginnPathEdge[],
     monitoredObjectives: Array<{ fromNuid: string; toNuid: string; currentPath: string[] }>,
+    options: {
+      dStarSessions?: Map<string, DStarLitePlanner>;
+      isBlocked?: boolean;
+      newWeight?: number;
+    } = {},
   ): CausalRippleReport {
     const reroutedPaths: CausalRippleReport['reroutedPaths'] = [];
     const invalidatedNodes: CausalRippleReport['invalidatedNodes'] = [];
+    let incrementalExpansions = 0;
 
     for (const obj of monitoredObjectives) {
       const usesChangedEntity = obj.currentPath.includes(changedFactNuid);
       if (!usesChangedEntity) continue;
 
-      const newRoute = huginnNavigator.findLorePath(obj.fromNuid, obj.toNuid, nodes, edges);
+      const routeKey = `${obj.fromNuid}=>${obj.toNuid}`;
+      let session = options.dStarSessions?.get(routeKey);
+      let newRoute;
+      if (session) {
+        newRoute = session.updateNodeIncidentEdges(
+          changedFactNuid,
+          Boolean(options.isBlocked),
+          options.newWeight,
+        );
+        incrementalExpansions += newRoute.nodesExpandedThisRepair;
+      } else {
+        session = huginnNavigator.createDStarLiteSession(obj.fromNuid, obj.toNuid, nodes, edges);
+        options.dStarSessions?.set(routeKey, session);
+        newRoute = session.getCurrentPath();
+        incrementalExpansions += newRoute.nodesExpandedInitial;
+      }
 
       if (!newRoute.found) {
         invalidatedNodes.push({
@@ -267,6 +288,7 @@ export class MuninnMemoryCompiler {
       mutationSummary,
       reroutedPaths,
       invalidatedNodes,
+      incrementalExpansions,
     };
   }
 }
