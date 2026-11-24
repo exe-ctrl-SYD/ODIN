@@ -27,9 +27,14 @@ export type RulesetError =
     }
   | {
       type: 'formula_error';
-      /** The formula whose evaluation failed (bound to 0). */
+      /** The formula whose evaluation failed (bound to 0 unless undeclared). */
       formula: string;
-      reason: 'division_by_zero' | 'unsafe_expression' | 'non_finite_result' | 'eval_error';
+      reason:
+        | 'division_by_zero'
+        | 'unsafe_expression'
+        | 'non_finite_result'
+        | 'undeclared_variable'
+        | 'eval_error';
       message: string;
     }
   | {
@@ -41,7 +46,7 @@ export type RulesetError =
 export type LoreScriptVersionMode = '3.0' | '4.0' | '4.1' | '5.0';
 
 export interface RulesetDiagnostic {
-  code: 'LS1402' | 'LS1602' | 'LS4110' | 'LS5102' | 'LS5104';
+  code: 'LS1402' | 'LS1602' | 'LS3123' | 'LS4110' | 'LS5102' | 'LS5104';
   severity: 'info' | 'warning' | 'error';
   name: string;
   message: string;
@@ -54,7 +59,7 @@ export interface RulesetEvaluation {
   stringBindings: Record<string, string>;
   /** Variables or formulas holding an unfilled [TBD] superposition value (Addendum A12). */
   tbdBindings?: Record<string, string>;
-  /** Structured v4.0/v4.1 diagnostics (LS1402, LS1602, LS4110, LS5104). */
+  /** Structured v4.0/v4.1 diagnostics (LS1402, LS1602, LS3123, LS4110, LS5104). */
   diagnostics?: RulesetDiagnostic[];
   /** Detected or requested language version mode. */
   versionMode?: LoreScriptVersionMode;
@@ -72,6 +77,7 @@ type FormulaFailureReason =
   | 'division_by_zero'
   | 'unsafe_expression'
   | 'non_finite_result'
+  | 'undeclared_variable'
   | 'eval_error';
 
 class FormulaEvalError extends Error {
@@ -248,12 +254,15 @@ function evaluateExpressionStrict(
         throw new FormulaEvalError(`member access not allowed: ${nameMatch[0]}`, 'unsafe_expression');
       }
       const key = nameMatch[0].toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(scope, key)) {
+        throw new FormulaEvalError(`undeclared variable: ${nameMatch[0]}`, 'undeclared_variable');
+      }
       const v = scope[key];
-      if (v !== undefined && isTbdSentinel(v)) return scaledTbd();
+      if (isTbdSentinel(v)) return scaledTbd();
       if (typeof v === 'number' && Number.isFinite(v)) {
         return { value: v, milli: integerMode && (milliNames?.has(key) ?? false) };
       }
-      return { value: 0, milli: false };
+      throw new FormulaEvalError(`non-numeric variable: ${nameMatch[0]}`, 'eval_error');
     }
     throw new FormulaEvalError(`unexpected character at ${pos}`);
   }
@@ -544,10 +553,30 @@ export function evaluateRuleset(
       });
     }
     const exprClean = f.expr.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, '$1');
-    const scope = Object.fromEntries(
-      Object.entries(bindings).map(([bindingName, value]) => [bindingName.toLowerCase(), value]),
-    );
+    const scope: Record<string, number> = Object.create(null);
+    for (const [bindingName, value] of Object.entries(bindings)) {
+      scope[bindingName.toLowerCase()] = value;
+    }
     const result = evaluateExpression(exprClean, scope, integerMode, milliNames);
+    if (!result.ok && 'reason' in result) {
+      if (result.reason === 'undeclared_variable') {
+        diagnostics.push({
+          code: 'LS3123',
+          severity: 'error',
+          name,
+          message: `Formula '${name}' references an undeclared variable (${result.message}).`,
+        });
+      } else {
+        bindings[name] = result.value;
+      }
+      errors.push({
+        type: 'formula_error',
+        formula: name,
+        reason: result.reason,
+        message: `Formula '${name}': ${result.message}`,
+      });
+      continue;
+    }
     if (result.ok && result.milli) milliNames.add(name.toLowerCase());
     if (result.ok && isTbdSentinel(result.value)) {
       bindings[name] = TBD_SENTINEL;
@@ -573,14 +602,6 @@ export function evaluateRuleset(
       }
     } else {
       bindings[name] = result.value;
-    }
-    if (!result.ok && 'reason' in result) {
-      errors.push({
-        type: 'formula_error',
-        formula: name,
-        reason: result.reason,
-        message: `Formula '${name}': ${result.message}`,
-      });
     }
   }
 

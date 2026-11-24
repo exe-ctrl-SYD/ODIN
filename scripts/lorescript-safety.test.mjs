@@ -16,8 +16,12 @@ import {
   evaluateCondition,
   evaluateLoreScript,
   getDefaultYggdrasilLexicon,
+  parseAndEvaluate,
+  parseAndEvaluateInteger,
+  parseMathExpression,
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
+  validateMathExpression,
 } from '../packages/core/dist/index.js';
 import { runValkyrieForkFromLoreScript } from '../packages/swarm/dist/index.js';
 
@@ -221,3 +225,30 @@ test('fixed-point product {0.5 * 0.5} is 0.25', () => {
 function isTbd(value) {
   return value === TBD_SENTINEL;
 }
+
+test('parseAndEvaluateInteger preserves fixed-point scaling across decimal multiplication, division, and powers', () => {
+  assert.equal(parseAndEvaluateInteger('0.5*0.5'), 250);
+  assert.equal(parseAndEvaluateInteger('1.5 * 4'), 6000);
+  assert.equal(parseAndEvaluateInteger('1.0 / 0.5'), 2000);
+  assert.equal(parseAndEvaluateInteger('0.5 ** 2'), 250);
+  assert.equal(parseAndEvaluateInteger('(-7 / 3) * 3 + (-7 MOD 3)'), -7);
+});
+
+test('undeclared LoreScript variable names emit explicit errors instead of 0 or [TBD]', () => {
+  const res = evaluateLoreScript('$Bonus = { $Missing + 5 }');
+  assert.equal(res.bindings.Bonus, undefined);
+  assert.ok(res.errors.some((err) => err.type === 'formula_error' && err.reason === 'undeclared_variable'));
+  assert.ok(res.diagnostics?.some((d) => d.code === 'LS3123' && d.severity === 'error'));
+
+  const compiled = compileLoreScriptProgram('$Bonus = { $Missing + 5 }');
+  assert.equal(compiled.ok, false);
+});
+
+test('mathParser throws explicitly on undeclared variables while syntax-only validation still passes', () => {
+  assert.throws(() => parseAndEvaluate('Missing + 1', {}), /Undeclared variable/i);
+  assert.throws(() => parseAndEvaluateInteger('Missing + 1', {}), /Undeclared variable/i);
+  const res = parseMathExpression('Missing + 1', {});
+  assert.equal(res.value, null);
+  assert.match(String(res.error ?? ''), /Undeclared variable/i);
+  assert.doesNotThrow(() => validateMathExpression('Missing + 1'));
+});

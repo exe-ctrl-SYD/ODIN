@@ -562,7 +562,7 @@ function findMatchingFieldsInComponent(
   for (const f of def.fields) {
     // Only consider catalog fields belonging to the entity's preset OR actually present on the entity OR canonical slots
     const isPresentOnEntity = Object.prototype.hasOwnProperty.call(inst.fields, f.key);
-    if (!isPresentOnEntity && f.templateId && resolvedTemplateId && f.originSig === presetSig && f.templateId !== resolvedTemplateId) {
+    if (!isPresentOnEntity && f.templateId && resolvedTemplateId && f.templateId !== resolvedTemplateId) {
       continue;
     }
     const belongsToPreset = f.originSig === presetSig || f.originSig === 'CORE' || f.originSig === def.originSig;
@@ -826,6 +826,7 @@ export function resolveEntityField(
     fieldKey: string;
     canonicalSlot: string | null;
     dormant: boolean;
+    present: boolean;
     value: unknown;
   }> = [];
 
@@ -849,6 +850,7 @@ export function resolveEntityField(
         fieldKey: hit.fieldKey,
         canonicalSlot: hit.canonicalSlot,
         dormant: inst.dormant,
+        present: hit.present,
         value: val,
       });
     }
@@ -882,6 +884,7 @@ export function resolveEntityField(
           fieldKey: resolvedTpl.path,
           canonicalSlot: owner?.field.canonicalSlot ?? null,
           dormant: inst.dormant,
+          present: Object.prototype.hasOwnProperty.call(inst.fields, resolvedTpl.path),
           value: val,
         });
       }
@@ -896,6 +899,9 @@ export function resolveEntityField(
     }
   }
   const perComponentHits = Array.from(uniqueByComponent.values());
+  const presentHits = perComponentHits.filter((m) => m.present);
+  const resolvedHits =
+    perComponentHits.length >= 2 && presentHits.length === 1 ? presentHits : perComponentHits;
 
   // 1. Attribute or tracker always wins (and warns LS3121 if shadowing a component field)
   if (attributes.has(q) || trackers.has(q)) {
@@ -916,8 +922,8 @@ export function resolveEntityField(
   }
 
   // 2. Ambiguity across two or more components on the entity -> LS3122
-  if (perComponentHits.length >= 2) {
-    const candidates = perComponentHits.map((m) => ({ componentId: m.componentId, fieldKey: m.fieldKey }));
+  if (resolvedHits.length >= 2) {
+    const candidates = resolvedHits.map((m) => ({ componentId: m.componentId, fieldKey: m.fieldKey }));
     diagnostics.push({
       code: 'LS3122',
       severity: 'error',
@@ -932,8 +938,8 @@ export function resolveEntityField(
   }
 
   // Exact unique component field / canonical slot match
-  if (perComponentHits.length === 1) {
-    const hit = perComponentHits[0];
+  if (resolvedHits.length === 1) {
+    const hit = resolvedHits[0];
     return {
       found: true,
       kind: 'field',

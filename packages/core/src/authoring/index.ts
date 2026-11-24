@@ -230,6 +230,9 @@ export function computeCardTransitionDiffs(
     if (stableJsonStringify(before.boundary ?? null) !== stableJsonStringify(after.boundary ?? null)) {
       touchedKeys.push(`card:boundary:${nuid}`);
     }
+    if (stableJsonStringify(before.fieldMeta ?? null) !== stableJsonStringify(after.fieldMeta ?? null)) {
+      touchedKeys.push(`card:fieldMeta:${nuid}`);
+    }
   }
 
   return { cardDiff, fieldDiffs, touchedKeys, allocatedNuids };
@@ -382,6 +385,27 @@ export function revertChangeInWorld(
           ) as Record<string, CoreStoredComponentRecord>;
         }
       }
+      if (changedKeys.has(`card:template:${cd.nuid}`)) {
+        if (cd.cardBefore.templateId === undefined) {
+          delete nextCard.templateId;
+        } else {
+          nextCard.templateId = cd.cardBefore.templateId;
+        }
+      }
+      if (changedKeys.has(`card:boundary:${cd.nuid}`)) {
+        if (cd.cardBefore.boundary === undefined) {
+          delete nextCard.boundary;
+        } else {
+          nextCard.boundary = { ...cd.cardBefore.boundary };
+        }
+      }
+      if (changedKeys.has(`card:fieldMeta:${cd.nuid}`)) {
+        if (cd.cardBefore.fieldMeta === undefined) {
+          delete nextCard.fieldMeta;
+        } else {
+          nextCard.fieldMeta = cloneCoreCard(cd.cardBefore).fieldMeta;
+        }
+      }
 
       for (const fd of change.fieldDiffs) {
         if (fd.nuid !== cd.nuid) continue;
@@ -469,6 +493,27 @@ export function reapplyChangeInWorld(
           nextCard.components = JSON.parse(
             stableJsonStringify(cd.cardAfter.components),
           ) as Record<string, CoreStoredComponentRecord>;
+        }
+      }
+      if (changedKeys.has(`card:template:${cd.nuid}`)) {
+        if (cd.cardAfter.templateId === undefined) {
+          delete nextCard.templateId;
+        } else {
+          nextCard.templateId = cd.cardAfter.templateId;
+        }
+      }
+      if (changedKeys.has(`card:boundary:${cd.nuid}`)) {
+        if (cd.cardAfter.boundary === undefined) {
+          delete nextCard.boundary;
+        } else {
+          nextCard.boundary = { ...cd.cardAfter.boundary };
+        }
+      }
+      if (changedKeys.has(`card:fieldMeta:${cd.nuid}`)) {
+        if (cd.cardAfter.fieldMeta === undefined) {
+          delete nextCard.fieldMeta;
+        } else {
+          nextCard.fieldMeta = cloneCoreCard(cd.cardAfter).fieldMeta;
         }
       }
 

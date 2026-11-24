@@ -4,6 +4,8 @@
 import {
   FIXED_SCALE,
   TBD_SENTINEL,
+  fxDiv,
+  fxMul,
   intAdd,
   intDivFloor,
   intModFloor,
@@ -117,9 +119,13 @@ function parseExpressionInternal(
     if (!Number.isFinite(expected)) throw new Error('Non-finite dice result');
     return String(expected);
   });
-  const normalizedScope = Object.fromEntries(
-    Object.entries(scope).map(([name, value]) => [name.toLowerCase().replace(/\$/g, ''), value]),
-  );
+  const normalizedScope: Record<string, number> = Object.create(null);
+  for (const [name, value] of Object.entries(scope)) {
+    normalizedScope[name.toLowerCase().replace(/\$/g, '')] = value;
+  }
+
+  type ScaledValue = { value: number; milli: boolean };
+  const scaledTbd = (): ScaledValue => ({ value: TBD_SENTINEL, milli: false });
 
   const tokens = tokenize(expr, integerMode);
   let pos = 0;
@@ -142,30 +148,33 @@ function parseExpressionInternal(
     return false;
   }
 
-  function parsePrimary(): number {
+  function parsePrimary(): ScaledValue {
     const token = peek();
     if (!token) throw new Error('Unexpected end of expression');
 
     if (token.type === 'number') {
       consume();
       if (integerMode) {
-        return token.isDecimal ? parseFixedLiteral(token.raw) : Math.trunc(token.value);
+        return {
+          value: token.isDecimal ? parseFixedLiteral(token.raw) : Math.trunc(token.value),
+          milli: token.isDecimal,
+        };
       }
-      return token.value;
+      return { value: token.value, milli: false };
     }
 
     if (token.type === 'identifier') {
       consume();
       const rawId = token.value;
       if (rawId.toUpperCase() === 'TBD') {
-        return TBD_SENTINEL;
+        return scaledTbd();
       }
       const id = rawId.toLowerCase().replace(/\$/g, '');
 
       // Function call?
       if (peek()?.type === 'lparen') {
         consume(); // '('
-        const args: number[] = [];
+        const args: ScaledValue[] = [];
         if (peek()?.type !== 'rparen') {
           args.push(parseExpression());
           while (match('comma')) {
@@ -181,37 +190,46 @@ function parseExpressionInternal(
           }
         };
 
-        if (args.some(isTbdSentinel)) return TBD_SENTINEL;
+        if (args.some((a) => isTbdSentinel(a.value))) return scaledTbd();
+
+        const nums = args.map((a) => a.value);
+        const milli = integerMode && args.some((a) => a.milli);
 
         switch (id) {
           case 'floor':
             requireArgs(1);
-            return Math.floor(args[0]);
+            return { value: Math.floor(nums[0]), milli };
           case 'ceil':
             requireArgs(1);
-            return Math.ceil(args[0]);
+            return { value: Math.ceil(nums[0]), milli };
           case 'round':
             requireArgs(1);
-            return Math.round(args[0]);
+            return { value: Math.round(nums[0]), milli };
           case 'abs':
             requireArgs(1);
-            return Math.abs(args[0]);
+            return { value: Math.abs(nums[0]), milli };
           case 'clamp':
             requireArgs(3);
-            return Math.max(args[1], Math.min(args[2], args[0]));
+            return { value: Math.max(nums[1], Math.min(nums[2], nums[0])), milli };
           case 'max':
             requireArgs(1, Number.MAX_SAFE_INTEGER);
-            return Math.max(...args);
+            return { value: Math.max(...nums), milli };
           case 'min':
             requireArgs(1, Number.MAX_SAFE_INTEGER);
-            return Math.min(...args);
+            return { value: Math.min(...nums), milli };
           default:
             throw new Error(`Unknown function: ${id}`);
         }
       }
 
-      // Variable
-      return normalizedScope[id] ?? 0;
+      // Variable lookup
+      if (!Object.prototype.hasOwnProperty.call(normalizedScope, id)) {
+        if (syntaxOnly) return { value: 0, milli: false };
+        throw new Error(`Undeclared variable: ${rawId}`);
+      }
+      const bound = normalizedScope[id];
+      if (isTbdSentinel(bound)) return scaledTbd();
+      return { value: bound, milli: false };
     }
 
     if (match('lparen')) {
@@ -223,7 +241,7 @@ function parseExpressionInternal(
     throw new Error(`Unexpected token: ${JSON.stringify(token)}`);
   }
 
-  function parsePower(): number {
+  function parsePower(): ScaledValue {
     const base = parsePrimary();
     if (
       peek()?.type === 'operator' &&
@@ -234,21 +252,29 @@ function parseExpressionInternal(
       consume();
       consume();
       const exponent = parseUnary();
-      if (isTbdSentinel(base) || isTbdSentinel(exponent)) return TBD_SENTINEL;
-      if (Math.abs(exponent) > 64) throw new Error('Exponent too large (max 64)');
-      if (syntaxOnly) return 0;
-      const result = base ** exponent;
+      if (isTbdSentinel(base.value) || isTbdSentinel(exponent.value)) return scaledTbd();
+      if (Math.abs(exponent.value) > 64) throw new Error('Exponent too large (max 64)');
+      if (syntaxOnly) return { value: 0, milli: false };
+      if (integerMode && base.milli && !exponent.milli && exponent.value >= 0) {
+        const count = Math.trunc(exponent.value);
+        let acc = FIXED_SCALE;
+        for (let k = 0; k < count; k += 1) {
+          acc = fxMul(acc, base.value);
+        }
+        return { value: acc, milli: true };
+      }
+      const result = base.value ** exponent.value;
       if (!Number.isFinite(result)) throw new Error('Formula result must be finite');
-      return integerMode ? Math.floor(result) : result;
+      return { value: integerMode ? Math.floor(result) : result, milli: base.milli };
     }
     return base;
   }
 
-  function parseUnary(): number {
+  function parseUnary(): ScaledValue {
     if (match('operator', '-')) {
       const inner = parseUnary();
-      if (isTbdSentinel(inner)) return TBD_SENTINEL;
-      return -inner || 0;
+      if (isTbdSentinel(inner.value)) return scaledTbd();
+      return { value: -inner.value || 0, milli: inner.milli };
     }
     if (match('operator', '+')) {
       return parseUnary();
@@ -256,7 +282,7 @@ function parseExpressionInternal(
     return parsePower();
   }
 
-  function parseMultiplicative(): number {
+  function parseMultiplicative(): ScaledValue {
     let left = parseUnary();
     while (true) {
       if (
@@ -268,7 +294,16 @@ function parseExpressionInternal(
         break;
       } else if (match('operator', '*')) {
         const right = parseUnary();
-        left = integerMode ? intMul(left, right) : cleanFloatDrift(left * right);
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
+        } else if (integerMode) {
+          left =
+            left.milli && right.milli
+              ? { value: fxMul(left.value, right.value), milli: true }
+              : { value: intMul(left.value, right.value), milli: left.milli || right.milli };
+        } else {
+          left = { value: cleanFloatDrift(left.value * right.value), milli: false };
+        }
       } else if (
         peek()?.type === 'operator' &&
         (peek() as any).value === '/' &&
@@ -278,35 +313,40 @@ function parseExpressionInternal(
         consume();
         consume();
         const right = parseUnary();
-        if (isTbdSentinel(left) || isTbdSentinel(right)) {
-          left = TBD_SENTINEL;
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
         } else {
-          if (!syntaxOnly && right === 0) throw new Error('Division by zero');
-          left = syntaxOnly ? 0 : Math.floor(left / right);
+          if (!syntaxOnly && right.value === 0) throw new Error('Division by zero');
+          left = syntaxOnly ? { value: 0, milli: false } : { value: Math.floor(left.value / right.value), milli: false };
         }
       } else if (match('operator', '/')) {
         const right = parseUnary();
-        if (isTbdSentinel(left) || isTbdSentinel(right)) {
-          left = TBD_SENTINEL;
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
         } else {
-          if (!syntaxOnly && right === 0) throw new Error('Division by zero');
-          left = syntaxOnly
-            ? 0
-            : integerMode
-              ? intDivFloor(left, right).value
-              : cleanFloatDrift(left / right);
+          if (!syntaxOnly && right.value === 0) throw new Error('Division by zero');
+          if (syntaxOnly) {
+            left = { value: 0, milli: false };
+          } else if (integerMode) {
+            left =
+              left.milli && right.milli
+                ? { value: fxDiv(left.value, right.value).value, milli: true }
+                : { value: intDivFloor(left.value, right.value).value, milli: left.milli };
+          } else {
+            left = { value: cleanFloatDrift(left.value / right.value), milli: false };
+          }
         }
       } else if (match('operator', '%') || match('operator', 'MOD')) {
         const right = parseUnary();
-        if (isTbdSentinel(left) || isTbdSentinel(right)) {
-          left = TBD_SENTINEL;
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
         } else {
-          if (!syntaxOnly && right === 0) throw new Error('Division by zero');
+          if (!syntaxOnly && right.value === 0) throw new Error('Division by zero');
           left = syntaxOnly
-            ? 0
+            ? { value: 0, milli: false }
             : integerMode
-              ? intModFloor(left, right).value
-              : ((left % right) + right) % right;
+              ? { value: intModFloor(left.value, right.value).value, milli: left.milli && !right.milli }
+              : { value: ((left.value % right.value) + right.value) % right.value, milli: false };
         }
       } else {
         break;
@@ -315,15 +355,27 @@ function parseExpressionInternal(
     return left;
   }
 
-  function parseAdditive(): number {
+  function parseAdditive(): ScaledValue {
     let left = parseMultiplicative();
     while (true) {
       if (match('operator', '+')) {
         const right = parseMultiplicative();
-        left = integerMode ? intAdd(left, right) : cleanFloatDrift(left + right);
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
+        } else if (integerMode) {
+          left = { value: intAdd(left.value, right.value), milli: left.milli || right.milli };
+        } else {
+          left = { value: cleanFloatDrift(left.value + right.value), milli: false };
+        }
       } else if (match('operator', '-')) {
         const right = parseMultiplicative();
-        left = integerMode ? intSub(left, right) : cleanFloatDrift(left - right);
+        if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
+          left = scaledTbd();
+        } else if (integerMode) {
+          left = { value: intSub(left.value, right.value), milli: left.milli || right.milli };
+        } else {
+          left = { value: cleanFloatDrift(left.value - right.value), milli: false };
+        }
       } else {
         break;
       }
@@ -331,7 +383,7 @@ function parseExpressionInternal(
     return left;
   }
 
-  function parseExpression(): number {
+  function parseExpression(): ScaledValue {
     return parseAdditive();
   }
 
@@ -341,10 +393,10 @@ function parseExpressionInternal(
   if (pos < tokens.length) {
     throw new Error(`Unexpected trailing tokens starting at: ${JSON.stringify(tokens[pos])}`);
   }
-  if (!isTbdSentinel(result) && !Number.isFinite(result)) {
+  if (!isTbdSentinel(result.value) && !Number.isFinite(result.value)) {
     throw new Error('Formula result must be finite');
   }
-  return result;
+  return result.value;
 }
 
 export function parseAndEvaluate(expr: string, scope: Record<string, number>): number {

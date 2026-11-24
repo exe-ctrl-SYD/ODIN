@@ -665,8 +665,18 @@ export class LoreDatabase {
           world.mcpToolAudit = replayed.mcpToolAudit.map((m) => ({ ...m }));
           for (const [nuid, rCard] of replayed.cards.entries()) {
             const cur = world.cards.get(nuid);
-            if (cur && rCard.components !== undefined) {
+            if (!cur) continue;
+            if (rCard.components !== undefined) {
               cur.components = JSON.parse(JSON.stringify(rCard.components));
+            }
+            if (rCard.templateId !== undefined) {
+              cur.templateId = rCard.templateId;
+            }
+            if (rCard.fieldMeta !== undefined) {
+              cur.fieldMeta = JSON.parse(JSON.stringify(rCard.fieldMeta));
+            }
+            if (rCard.boundary !== undefined) {
+              cur.boundary = { ...rCard.boundary };
             }
           }
         }
