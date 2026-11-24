@@ -7,5 +7,6 @@ export * from './execution';
 export * from './extensions';
 export * from './replay';
 export * from './abilityCompiler';
+export * from './actionRegistry';
 export * from './primitives';
 export * from './rsp';

@@ -37,6 +37,7 @@ import {
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
   computeCognitiveBspTiling,
+  createActionRegistry,
   createEngine,
   createInMemoryStore,
   createUnifiedCognitiveCore,
@@ -68,6 +69,7 @@ import {
   scanLexicalSeedAndGlossGaps,
   validateCardFieldsAgainstTemplate,
   validateCardLinksAgainstTemplate,
+  weaveNornFate,
 } from '../../packages/core/dist/index.js';
 import {
   LocalSemanticIndex,
@@ -583,7 +585,7 @@ const AVAILABLE_SIGS = Object.values(ALL_RECOGNIZED_SIGILS)
   .map((s) => ({ sig: s.sigil, label: s.label, category: s.category }))
   .sort((a, b) => a.sig.localeCompare(b.sig));
 
-  const whisperRunner = {
+const whisperRunner = {
   running: false,
   inFlight: false,
   stopRequested: false,
@@ -823,6 +825,14 @@ function persistPersonalVault() {
   }
 }
 
+function getWorldActionRegistry(world) {
+  const registry = createActionRegistry();
+  registry.hydrateFromWorld(world);
+  registry.syncFromCards(world.cards.values(), { tick: world.tick });
+  registry.syncToWorld(world);
+  return registry;
+}
+
 function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexicon = false } = {}) {
   const world = state.engine.store.getWorld('default');
   state.focalNuid = getFocalNuid(world);
@@ -994,6 +1004,13 @@ function hydrateVaultFileIntoSession(vaultPath) {
   }
   if (typeof vault.tick === 'number') world.tick = vault.tick;
   if (vault.settings) world.settings = vault.settings;
+  world.actions.clear();
+  for (const act of vault.actions ?? []) {
+    if (act && typeof act.id === 'string' && act.id.trim()) {
+      world.actions.set(act.id, act);
+    }
+  }
+  getWorldActionRegistry(world);
   state.focalNuid = getFocalNuid(world);
   resetNuidAllocator();
   return { hydrated: true, migratedLegacyRoot };
@@ -1967,6 +1984,9 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       core.syncFromEngine(state.engine, 'default');
       const exec = core.executeLoreScriptProgram(rawText, { commitConcepts: false });
       const mat = applyLoreScriptFromEntry(core, exec, { actor, batchId, source: rawText, speculative: true });
+      if (exec.program.ok && exec.program.bundle.actions.length > 0 && !mat.skipped) {
+        core.actionRegistry.syncToWorld(world);
+      }
       loreExecInfo = {
         conceptsCommitted: mat.conceptsCommitted.length,
         persistedEdges: mat.persistedEdges,
@@ -5014,9 +5034,9 @@ function applyReconciliationBatch({
         const addTags = Array.isArray(p.payload.appendTags)
           ? p.payload.appendTags
           : String(af.value ?? '')
-              .split(',')
-              .map((x) => x.trim().toLowerCase())
-              .filter(Boolean);
+            .split(',')
+            .map((x) => x.trim().toLowerCase())
+            .filter(Boolean);
         const mergedTags = Array.from(new Set([...(card.tags ?? []), ...addTags])).slice(0, 14);
         state.engine.commands.card.update({
           actor: observer,
@@ -5068,9 +5088,9 @@ function applyReconciliationBatch({
         const curItems = Array.isArray(curVal)
           ? curVal.map((x) => String(x ?? '').trim()).filter(Boolean)
           : String(curVal ?? '')
-              .split(',')
-              .map((x) => x.trim())
-              .filter(Boolean);
+            .split(',')
+            .map((x) => x.trim())
+            .filter(Boolean);
         const addItems = String(af.value ?? '')
           .split(',')
           .map((x) => x.trim())
@@ -9517,7 +9537,7 @@ const server = http.createServer(async (req, res) => {
           createdNuids.push(...mat.createdCardNuids);
         }
 
-          loadedFiles.push({
+        loadedFiles.push({
           name,
           ok: true,
           nuid,
@@ -9732,6 +9752,10 @@ const server = http.createServer(async (req, res) => {
           speculative: true,
         });
         if (mat.persistedEdges > 0 || mat.createdCardNuids.length > 0 || mat.updatedBoundaryNuids.length > 0) {
+          mutatedWorld = true;
+        }
+        if (lsExec.program.ok && lsExec.program.bundle.actions.length > 0 && !mat.skipped) {
+          core.actionRegistry.syncToWorld(world);
           mutatedWorld = true;
         }
         if (mat.conceptsCommitted.length > 0) {
@@ -10109,6 +10133,10 @@ const server = http.createServer(async (req, res) => {
       const world = state.engine.store.getWorld('default');
       const forkResults = materialized.forkResults;
 
+      if (applyCanon && exec.program.ok && exec.program.bundle.actions.length > 0) {
+        core.actionRegistry.syncToWorld(world);
+      }
+
       let savedSkillNuid = null;
       if (body.saveAsSkill && exec.program.ok) {
         const rawTitle = String(body.skillTitle ?? 'Custom LoreScript Skill').trim() || 'Custom LoreScript Skill';
@@ -10143,6 +10171,7 @@ const server = http.createServer(async (req, res) => {
             mode: 'discovery',
           });
         }
+        getWorldActionRegistry(world);
       }
 
       if (exec.program.ok && (exec.htnPlan?.ok || exec.program.bundle.actions.length > 0 || body.saveAsSkill)) {
@@ -10182,17 +10211,83 @@ const server = http.createServer(async (req, res) => {
         recallResults,
         forkResults,
         savedSkillNuid,
-        actionsCompiled: exec.program.bundle.actions.map((a) => ({ id: a.id, name: a.name, domain: a.domain })),
+        actionsCompiled: exec.program.bundle.actions.map((a) => ({ id: a.id, name: a.name, domain: a.domain, parents: a.parents })),
         ruleset: {
           bindings: exec.program.ruleset.bindings,
           tbdBindings: exec.program.ruleset.tbdBindings,
           errors: exec.program.ruleset.errors,
         },
         diagnostics: exec.program.conformance.diagnostics,
+        actionDiagnostics: exec.program.actionDiagnostics,
         legacyVttTokensDetected: exec.program.legacyVttTokensDetected,
         refineryCount: countRefineryRecords(),
         state: buildStatePayload(observer, role),
       });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/actions') {
+      const world = state.engine.store.getWorld('default');
+      const registry = getWorldActionRegistry(world);
+      const actions = registry.listActions().map((act) => ({
+        ...act,
+        reliability: registry.computeReliabilityProfile(act.id),
+      }));
+      sendJson(res, 200, { ok: true, count: actions.length, actions });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/actions/outcome') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const actionId = String(body.actionId ?? '').trim();
+      if (!actionId) {
+        sendJson(res, 400, { error: 'actionId is required.' });
+        return;
+      }
+      const world = state.engine.store.getWorld('default');
+      const registry = getWorldActionRegistry(world);
+      const updated = registry.recordOutcome(actionId, {
+        ok: body.ok !== false,
+        ...(typeof body.goalId === 'string' ? { goalId: body.goalId } : {}),
+        ...(typeof body.contextKey === 'string' ? { contextKey: body.contextKey } : {}),
+        ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+        tick: typeof body.tick === 'number' ? body.tick : world.tick,
+      });
+      if (!updated) {
+        sendJson(res, 404, { error: `Action "${actionId}" is not registered in the current vault.` });
+        return;
+      }
+      registry.syncToWorld(world);
+      persistPersonalVault();
+      sendJson(res, 200, {
+        ok: true,
+        action: updated,
+        reliability: registry.computeReliabilityProfile(actionId),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/norn/plan') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const world = state.engine.store.getWorld('default');
+      const registry = getWorldActionRegistry(world);
+      const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
+      const tags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+        : [];
+      const result = weaveNornFate({
+        actorName,
+        ...(typeof body.targetName === 'string' ? { targetName: body.targetName } : {}),
+        ...(typeof body.locationName === 'string' ? { locationName: body.locationName } : {}),
+        tags,
+        ...(body.facts && typeof body.facts === 'object' ? { facts: body.facts } : {}),
+        ...(body.goal && typeof body.goal === 'object' ? { goal: body.goal } : {}),
+        ...(typeof body.domain === 'string' ? { domain: body.domain } : {}),
+        ...(typeof body.preferredGoalId === 'string' ? { preferredGoalId: body.preferredGoalId } : {}),
+        ...(typeof body.seed === 'number' ? { seed: body.seed } : {}),
+        actionRegistry: registry,
+      });
+      sendJson(res, 200, { ok: true, result });
       return;
     }
 

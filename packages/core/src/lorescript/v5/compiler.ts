@@ -15,6 +15,10 @@ import {
 } from '../../knowledge/huginn/graphWalkEngine';
 import type { ContainmentAxis, EdgeDirection } from '../../persistence/store';
 import {
+  compileLoreScriptGoapActionsWithDiagnostics,
+  type ActionValidationDiagnostic,
+} from '../../sim/abilityCompiler';
+import {
   evaluateRuleset,
   inspectLoreScriptVersion,
   unknownLoreScriptVersionError,
@@ -75,6 +79,7 @@ export interface LoreScriptProgram {
   readonly concepts: CompiledConceptBlock[];
   readonly forks: CompiledValkyrieForkSpec[];
   readonly queries: UnifiedLoreQueryDirective[];
+  readonly actionDiagnostics: ActionValidationDiagnostic[];
   readonly legacyVttTokensDetected: number;
   readonly ok: boolean;
 }
@@ -340,6 +345,7 @@ export function compileLoreScriptProgram(
   }
   const conformance = analyzeLoreScriptDocument(source, options);
   const bundle = compileUnifiedLoreScriptBundle(source);
+  const { diagnostics: actionDiagnostics } = compileLoreScriptGoapActionsWithDiagnostics(source);
   const concepts = compileLoreScriptConcepts(source);
   const forks = compileLoreScriptForks(source);
 
@@ -385,7 +391,12 @@ export function compileLoreScriptProgram(
     }
   }
 
-  const ok = !conformance.failedInStrict && ruleset.errors.length === 0 && conformance.quarantinedBlocks.length === 0;
+  const hasActionErrors = actionDiagnostics.some((d) => d.severity === 'error');
+  const ok =
+    !conformance.failedInStrict &&
+    ruleset.errors.length === 0 &&
+    conformance.quarantinedBlocks.length === 0 &&
+    !hasActionErrors;
 
   return {
     version,
@@ -397,6 +408,7 @@ export function compileLoreScriptProgram(
     concepts,
     forks,
     queries,
+    actionDiagnostics,
     legacyVttTokensDetected,
     ok,
   };

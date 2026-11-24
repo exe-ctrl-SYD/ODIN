@@ -1,6 +1,8 @@
 // @target: /packages/core/src/persistence/store.ts [new file] | @lang: typescript | @theory: Type Theory
 // @intent: Define the headless core store port and deterministic in-memory world store for cards, links, epistemic events, and episodic memories.
 
+import type { RegisteredActionRecord } from '../sim/actionRegistry';
+
 export type AuthoringMode = 'outline' | 'discovery';
 export type PersonaAuthoringMode = AuthoringMode | 'inherit';
 export type TimeMode = 'paused' | 'step' | 'live';
@@ -346,6 +348,7 @@ export interface CoreWorldState {
   whispers: Map<string, CoreWhisperRecord>;
   changes: ChangeLogEntry[];
   nuidAliases: Map<string, CoreNuidAliasRecord>;
+  actions: Map<string, RegisteredActionRecord>;
   runtimeTrackers: Map<string, Record<string, CoreRuntimeTrackerEntry>>;
   scheduledEvents: Map<string, CoreScheduledEventRecord>;
   runtimeState: {
@@ -408,6 +411,7 @@ export function createEmptyWorldState(worldId: string, settings?: Partial<CoreWo
     whispers: new Map(),
     changes: [],
     nuidAliases: new Map(),
+    actions: new Map(),
     runtimeTrackers: new Map(),
     scheduledEvents: new Map(),
     runtimeState: { drives: {}, catchupSummaries: [] },

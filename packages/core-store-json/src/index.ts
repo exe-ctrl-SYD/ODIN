@@ -25,6 +25,7 @@ import {
   type JournalVerificationResult,
   type LoreEngineInstance,
   type MimirMemorySnapshot,
+  type RegisteredActionRecord,
   type YggdrasilLexiconSnapshot,
 } from '@workspace/core';
 
@@ -2810,6 +2811,7 @@ export interface WorldVaultSnapshot {
   memories: EpisodicMemoryRecord[];
   whispers?: CoreWhisperRecord[];
   nuidAliases?: CoreNuidAliasRecord[];
+  actions?: RegisteredActionRecord[];
 }
 
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
@@ -2828,6 +2830,7 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     memories: world.memories,
     whispers: Array.from(world.whispers.values()).filter((w) => !w.dismissed).slice(-200),
     ...(world.nuidAliases.size > 0 ? { nuidAliases: Array.from(world.nuidAliases.values()) } : {}),
+    ...(world.actions && world.actions.size > 0 ? { actions: Array.from(world.actions.values()) } : {}),
   };
   const tmpPath = `${resolved}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');

@@ -13,6 +13,8 @@ import {
   selectDrive,
   type DriveSelection,
 } from '../../sim/decisionPipeline';
+import type { CompiledLoreGoapAction } from '../../sim/abilityCompiler';
+import type { ActionRegistry } from '../../sim/actionRegistry';
 import type {
   ActionDefinition,
   FactState,
@@ -910,6 +912,76 @@ export function compileNornCartridgesForTags(
   return cartridges;
 }
 
+function isNornGoapAction(
+  a: ActionDefinition | CompiledLoreGoapAction | NornGoapAction,
+): a is NornGoapAction {
+  return 'primitive' in a && 'vttBark' in a;
+}
+
+function toNornAction(
+  act: ActionDefinition | CompiledLoreGoapAction | NornGoapAction,
+): NornGoapAction {
+  if (isNornGoapAction(act)) return act;
+  const compiled = act as CompiledLoreGoapAction;
+  const rawName = typeof compiled.name === 'string' && compiled.name.trim() ? compiled.name : act.id;
+  const rawDomain =
+    compiled.domain === 'vtt_tactical' || compiled.domain === 'emergent_lore'
+      ? compiled.domain
+      : 'cognitive';
+  const rawPrim = compiled.primitive;
+  const primitive: NornGoapAction['primitive'] =
+    rawPrim === 'Goto' ||
+    rawPrim === 'AnimateAct' ||
+    rawPrim === 'UseSmartObject' ||
+    rawPrim === 'WeaveLoreRelation' ||
+    rawPrim === 'GraphWalk' ||
+    rawPrim === 'SynthesizeKnowledge'
+      ? rawPrim
+      : 'SynthesizeKnowledge';
+  const loreScriptVerb =
+    typeof compiled.verb === 'string' && compiled.verb.trim()
+      ? compiled.verb
+      : act.id.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const vttBark =
+    typeof compiled.bark === 'string' && compiled.bark.trim()
+      ? compiled.bark
+      : `\x22Executing @ACT:${act.id} (${rawName}).\x22`;
+  const narrativeBeat =
+    typeof compiled.beat === 'string' && compiled.beat.trim()
+      ? compiled.beat
+      : `executes ${rawName}`;
+  const firstTag = compiled.tags?.[0];
+  return {
+    id: act.id,
+    cost: act.cost,
+    preconditions: act.preconditions,
+    effects: act.effects,
+    label: rawName,
+    sourceTag: firstTag ? (firstTag.startsWith('#') ? firstTag : `#${firstTag}`) : `@ACT:${act.id}`,
+    domain: rawDomain,
+    primitive,
+    vttBark,
+    loreScriptVerb,
+    narrativeBeat,
+  };
+}
+
+function toNornGoal(g: GoalDefinition | NornGoapGoal, domain: NornDomain): NornGoapGoal {
+  if ('label' in g && 'sourceTag' in g && 'description' in g) {
+    return g;
+  }
+  const normDomain: NornGoapGoal['domain'] =
+    domain === 'vtt_tactical' || domain === 'emergent_lore' ? domain : 'cognitive';
+  return {
+    id: g.id,
+    desiredFacts: g.desiredFacts,
+    label: g.id,
+    sourceTag: '@GOAL',
+    domain: normDomain,
+    description: `Satisfy goal ${g.id}`,
+  };
+}
+
 export interface WeaveNornOptions {
   actorName: string;
   targetName?: string;
@@ -920,6 +992,12 @@ export interface WeaveNornOptions {
   domain?: NornDomain;
   preferredGoalId?: string;
   seed?: number;
+  actions?: readonly (ActionDefinition | CompiledLoreGoapAction | NornGoapAction)[];
+  actionRegistry?: ActionRegistry;
+  facts?: FactState;
+  goal?: GoalDefinition | NornGoapGoal;
+  goals?: readonly (GoalDefinition | NornGoapGoal)[];
+  useActionHistoryCosts?: boolean;
 }
 
 export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
@@ -1054,18 +1132,69 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
     });
   }
 
+  if (options.facts) {
+    for (const [k, v] of Object.entries(options.facts)) {
+      if (v === undefined || v === null) continue;
+      const existingIdx = workingMemory.findIndex((wm) => wm.key === k);
+      const entry: NornWorkingMemoryFact = {
+        key: k,
+        value: v,
+        category: 'lore_relation',
+        confidence: 1.0,
+        targetEntity: targetName,
+      };
+      if (existingIdx >= 0) workingMemory[existingIdx] = entry;
+      else workingMemory.push(entry);
+    }
+  }
+
   const mutableFacts: Record<string, FactValue> = {};
   for (const wm of workingMemory) {
     mutableFacts[wm.key] = wm.value;
   }
+  if (options.facts) {
+    for (const [k, v] of Object.entries(options.facts)) {
+      if (v !== undefined) mutableFacts[k] = v;
+    }
+  }
   const facts: FactState = mutableFacts;
 
   const drives: UtilityDrive[] = activeCartridges.flatMap(c => c.drives);
-  const goals: NornGoapGoal[] = activeCartridges.flatMap(c => c.goals);
-  const actions: NornGoapAction[] = activeCartridges.flatMap(c => c.actions);
+
+  const goalsMap = new Map<string, NornGoapGoal>();
+  for (const cGoal of activeCartridges.flatMap(c => c.goals)) {
+    goalsMap.set(cGoal.id, cGoal);
+  }
+  for (const extraGoal of options.goals ?? []) {
+    const ng = toNornGoal(extraGoal, domain);
+    goalsMap.set(ng.id, ng);
+  }
+  const explicitGoal = options.goal ? toNornGoal(options.goal, domain) : null;
+  if (explicitGoal) {
+    goalsMap.set(explicitGoal.id, explicitGoal);
+  }
+  const goals: NornGoapGoal[] = Array.from(goalsMap.values());
+
+  const mergedActionsMap = new Map<string, NornGoapAction>();
+  for (const cAct of activeCartridges.flatMap(c => c.actions)) {
+    mergedActionsMap.set(cAct.id, cAct);
+  }
+  const registryPlanningActions = options.actionRegistry
+    ? options.actionRegistry.toPlanningActions({
+        adjustCostsByHistory: options.useActionHistoryCosts !== false,
+      })
+    : [];
+  for (const rAct of registryPlanningActions) {
+    mergedActionsMap.set(rAct.id, toNornAction(rAct));
+  }
+  for (const customAct of options.actions ?? []) {
+    mergedActionsMap.set(customAct.id, toNornAction(customAct));
+  }
+  const actions: NornGoapAction[] = Array.from(mergedActionsMap.values());
 
   const driveSelection = selectDrive(drives, facts, seed);
   const selectedGoal =
+    explicitGoal ||
     (preferredGoalId ? goals.find(g => g.id === preferredGoalId) : undefined) ||
     (driveSelection.selected ? goals.find(g => g.id === driveSelection.selected!.goalId) : undefined) ||
     goals[0] ||
@@ -1160,6 +1289,12 @@ export function weaveCognitiveNodeFate(
     domain?: NornDomain;
     preferredGoalId?: string;
     seed?: number;
+    actions?: WeaveNornOptions['actions'];
+    actionRegistry?: ActionRegistry;
+    facts?: FactState;
+    goal?: WeaveNornOptions['goal'];
+    goals?: WeaveNornOptions['goals'];
+    useActionHistoryCosts?: boolean;
   } = {},
 ): NornWeaveResult {
   const tags = new Set<string>(node.identity.tags.map((t) => (t.startsWith('#') ? t : `#${t}`)));
@@ -1197,5 +1332,11 @@ export function weaveCognitiveNodeFate(
     domain: options.domain ?? 'cognitive',
     preferredGoalId: options.preferredGoalId,
     seed: options.seed,
+    ...(options.actions !== undefined ? { actions: options.actions } : {}),
+    ...(options.actionRegistry !== undefined ? { actionRegistry: options.actionRegistry } : {}),
+    ...(options.facts !== undefined ? { facts: options.facts } : {}),
+    ...(options.goal !== undefined ? { goal: options.goal } : {}),
+    ...(options.goals !== undefined ? { goals: options.goals } : {}),
+    ...(options.useActionHistoryCosts !== undefined ? { useActionHistoryCosts: options.useActionHistoryCosts } : {}),
   });
 }

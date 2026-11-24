@@ -134,11 +134,35 @@ export function compileCanvasAbilities(cards: Record<string, any>): ActionCard[]
 
 // ── Domain-General LoreScript @ACT -> STRIPS GOAP Action Compiler ─────────────
 
+export interface ActionValidationDiagnostic {
+  code:
+    | 'ACT_DUPLICATE_ID'
+    | 'ACT_UNKNOWN_KEY'
+    | 'ACT_INVALID_COST'
+    | 'ACT_INVALID_PREDICATE'
+    | 'ACT_INVALID_EFFECT'
+    | 'ACT_SYNTAX_ERROR'
+    | 'ACT_UNCLOSED_BLOCK'
+    | 'ACT_NO_EFFECTS'
+    | 'ACT_INVALID_ID';
+  severity: 'error' | 'warning';
+  actionId: string;
+  message: string;
+}
+
+export type ActionAuthorKind = 'user' | 'odin' | 'model' | 'system';
+
 export interface CompiledLoreGoapAction extends ActionDefinition {
   name: string;
   domain: string;
   tags: string[];
+  parents: string[];
   loreScriptSource: string;
+  author?: ActionAuthorKind;
+  verb?: string;
+  bark?: string;
+  beat?: string;
+  primitive?: string;
 }
 
 export function parseFactScalar(raw: string): FactValue {
@@ -246,28 +270,83 @@ export function parseFactEffectToken(raw: string): FactEffect | null {
   return null;
 }
 
+const ALLOWED_ACT_KEYS = new Set([
+  'name',
+  'label',
+  'domain',
+  'cost',
+  'tags',
+  'parent',
+  'parents',
+  'family',
+  'relates_to',
+  'pre',
+  'precondition',
+  'preconditions',
+  'eff',
+  'effect',
+  'effects',
+  'author',
+  'verb',
+  'bark',
+  'beat',
+  'primitive',
+]);
+
+function parseActListValues(val: string): string[] {
+  const cleaned = val.trim().replace(/^\[/, '').replace(/\]$/, '');
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of splitClauseList(cleaned)) {
+    const scalar = String(parseFactScalar(part)).trim().replace(/^#/, '');
+    if (!scalar) continue;
+    const low = scalar.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push(scalar);
+  }
+  return out;
+}
+
+function appendUniqueItems(target: string[], additions: readonly string[]): void {
+  const seen = new Set(target.map((x) => x.toLowerCase()));
+  for (const item of additions) {
+    const low = item.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      target.push(item);
+    }
+  }
+}
+
 /**
- * Compiles domain-general LoreScript `@ACT:<id> { ... }` blocks and inline
- * `(|goap_pre: ..., goap_eff: ...|)` directives into STRIPS `ActionDefinition`s
- * directly executable by `planGoal`.
+ * Compiles domain-general LoreScript `@ACT:<id> { ... }` blocks and validates
+ * keys, IDs, duplicate definitions, numeric costs, predicates, and effects.
  */
-export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAction[] {
-  if (!source || typeof source !== 'string') return [];
+export function compileLoreScriptGoapActionsWithDiagnostics(source: string): {
+  actions: CompiledLoreGoapAction[];
+  diagnostics: ActionValidationDiagnostic[];
+} {
+  if (!source || typeof source !== 'string') {
+    return { actions: [], diagnostics: [] };
+  }
   const actions: CompiledLoreGoapAction[] = [];
+  const diagnostics: ActionValidationDiagnostic[] = [];
   const seenIds = new Set<string>();
 
-  const actHeaderRe = /@ACT\s*:\s*([A-Za-z0-9_.:-]+)(?:\s+"([^"]+)")?\s*\{/g;
+  const actHeaderRe = /@ACT([^\r\n{]*)\{/g;
+  const validHeaderRe = /^\s*:\s*([A-Za-z0-9_.:-]+)(?:\s+(?:\x22([^\x22]+)\x22|\x27([^\x27]+)\x27))?\s*$/;
   let m: RegExpExecArray | null;
   while ((m = actHeaderRe.exec(source)) !== null) {
-    const actId = m[1].trim();
-    const headerTitle = m[2]?.trim();
+    const rawHeader = m[1];
+    const headerMatch = validHeaderRe.exec(rawHeader);
     const openBraceIdx = m.index + m[0].length - 1;
     let depth = 0;
     let inQuotes: string | null = null;
     let closeBraceIdx = -1;
     for (let i = openBraceIdx; i < source.length; i += 1) {
       const ch = source[i];
-      if ((ch === '"' || ch === "'") && source[i - 1] !== '\\') {
+      if ((ch === '\x22' || ch === '\x27') && source[i - 1] !== '\\') {
         if (inQuotes === ch) inQuotes = null;
         else if (!inQuotes) inQuotes = ch;
         continue;
@@ -282,7 +361,40 @@ export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAc
         }
       }
     }
-    if (closeBraceIdx === -1) continue;
+    if (closeBraceIdx === -1) {
+      const fallbackId = headerMatch?.[1]?.trim() || rawHeader.trim() || 'unknown';
+      diagnostics.push({
+        code: 'ACT_UNCLOSED_BLOCK',
+        severity: 'error',
+        actionId: fallbackId,
+        message: `Unclosed @ACT block "${fallbackId}": missing closing "}".`,
+      });
+      break;
+    }
+
+    actHeaderRe.lastIndex = closeBraceIdx + 1;
+
+    if (!headerMatch) {
+      diagnostics.push({
+        code: 'ACT_INVALID_ID',
+        severity: 'error',
+        actionId: rawHeader.trim() || '(empty)',
+        message: `Malformed @ACT header "@ACT${rawHeader}{": expected "@ACT:<id> [\\"Title\\"] {".`,
+      });
+      continue;
+    }
+
+    const actId = headerMatch[1].trim();
+    const headerTitle = (headerMatch[2] ?? headerMatch[3])?.trim();
+    const isDuplicate = seenIds.has(actId);
+    if (isDuplicate) {
+      diagnostics.push({
+        code: 'ACT_DUPLICATE_ID',
+        severity: 'error',
+        actionId: actId,
+        message: `Duplicate @ACT definition "${actId}" in the same LoreScript document.`,
+      });
+    }
 
     const rawBlock = source.slice(m.index, closeBraceIdx + 1);
     const body = source.slice(openBraceIdx + 1, closeBraceIdx);
@@ -290,42 +402,117 @@ export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAc
     let domain = 'general';
     let cost = 1;
     const tags: string[] = [];
+    const parents: string[] = [];
     const preconditions: FactPredicate[] = [];
     const effects: FactEffect[] = [];
+    let author: ActionAuthorKind | undefined;
+    let verb: string | undefined;
+    let bark: string | undefined;
+    let beat: string | undefined;
+    let primitive: string | undefined;
 
     for (const rawLine of body.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith('//')) continue;
       const colonIdx = line.indexOf(':');
-      if (colonIdx < 0) continue;
+      if (colonIdx <= 0) {
+        diagnostics.push({
+          code: 'ACT_SYNTAX_ERROR',
+          severity: 'error',
+          actionId: actId,
+          message: `Invalid @ACT body line "${line}" on "${actId}": expected "key: value".`,
+        });
+        continue;
+      }
       const key = line.slice(0, colonIdx).trim().toLowerCase();
       const val = line.slice(colonIdx + 1).trim();
+
+      if (!ALLOWED_ACT_KEYS.has(key)) {
+        diagnostics.push({
+          code: 'ACT_UNKNOWN_KEY',
+          severity: 'error',
+          actionId: actId,
+          message: `Unknown @ACT key "${key}" on "${actId}".`,
+        });
+        continue;
+      }
 
       if (key === 'name' || key === 'label') {
         name = String(parseFactScalar(val));
       } else if (key === 'domain') {
         domain = String(parseFactScalar(val));
       } else if (key === 'cost') {
-        const parsedCost = Number(val);
-        if (Number.isFinite(parsedCost) && parsedCost >= 0) cost = parsedCost;
-      } else if (key === 'tags') {
-        for (const t of val.split(',').map((x) => x.trim()).filter(Boolean)) {
-          tags.push(t.replace(/^#/, ''));
+        const parsedCost = val.length > 0 ? Number(val) : Number.NaN;
+        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+          diagnostics.push({
+            code: 'ACT_INVALID_COST',
+            severity: 'error',
+            actionId: actId,
+            message: `Invalid @ACT cost "${val}" on "${actId}": expected non-negative number.`,
+          });
+        } else {
+          cost = parsedCost;
         }
+      } else if (key === 'tags') {
+        appendUniqueItems(tags, parseActListValues(val));
+      } else if (key === 'parent' || key === 'parents' || key === 'family' || key === 'relates_to') {
+        appendUniqueItems(parents, parseActListValues(val));
       } else if (key === 'pre' || key === 'precondition' || key === 'preconditions') {
-        for (const clause of splitClauseList(val)) {
-          const pred = parseFactPredicateToken(clause);
-          if (pred) preconditions.push(pred);
+        if (val) {
+          for (const clause of splitClauseList(val)) {
+            const pred = parseFactPredicateToken(clause);
+            if (pred) preconditions.push(pred);
+            else {
+              diagnostics.push({
+                code: 'ACT_INVALID_PREDICATE',
+                severity: 'error',
+                actionId: actId,
+                message: `Malformed precondition "${clause}" on @ACT "${actId}".`,
+              });
+            }
+          }
         }
       } else if (key === 'eff' || key === 'effect' || key === 'effects') {
-        for (const clause of splitClauseList(val)) {
-          const eff = parseFactEffectToken(clause);
-          if (eff) effects.push(eff);
+        if (val) {
+          for (const clause of splitClauseList(val)) {
+            const eff = parseFactEffectToken(clause);
+            if (eff) effects.push(eff);
+            else {
+              diagnostics.push({
+                code: 'ACT_INVALID_EFFECT',
+                severity: 'error',
+                actionId: actId,
+                message: `Malformed effect "${clause}" on @ACT "${actId}".`,
+              });
+            }
+          }
         }
+      } else if (key === 'author') {
+        const parsedAuthor = String(parseFactScalar(val)).trim().toLowerCase();
+        if (parsedAuthor === 'user' || parsedAuthor === 'odin' || parsedAuthor === 'model' || parsedAuthor === 'system') {
+          author = parsedAuthor;
+        }
+      } else if (key === 'verb') {
+        verb = String(parseFactScalar(val));
+      } else if (key === 'bark') {
+        bark = String(parseFactScalar(val));
+      } else if (key === 'beat') {
+        beat = String(parseFactScalar(val));
+      } else if (key === 'primitive') {
+        primitive = String(parseFactScalar(val));
       }
     }
 
-    if (!seenIds.has(actId)) {
+    if (effects.length === 0) {
+      diagnostics.push({
+        code: 'ACT_NO_EFFECTS',
+        severity: 'warning',
+        actionId: actId,
+        message: `@ACT "${actId}" defines zero effects and cannot advance a GOAP goal.`,
+      });
+    }
+
+    if (!isDuplicate) {
       seenIds.add(actId);
       actions.push({
         id: actId,
@@ -333,15 +520,29 @@ export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAc
         domain,
         cost,
         tags,
+        parents,
         preconditions,
         effects,
         loreScriptSource: rawBlock,
+        ...(author !== undefined ? { author } : {}),
+        ...(verb !== undefined ? { verb } : {}),
+        ...(bark !== undefined ? { bark } : {}),
+        ...(beat !== undefined ? { beat } : {}),
+        ...(primitive !== undefined ? { primitive } : {}),
       });
     }
-    actHeaderRe.lastIndex = closeBraceIdx + 1;
   }
 
-  return actions;
+  return { actions, diagnostics };
+}
+
+/**
+ * Compiles domain-general LoreScript `@ACT:<id> { ... }` blocks and inline
+ * `(|goap_pre: ..., goap_eff: ...|)` directives into STRIPS `ActionDefinition`s
+ * directly executable by `planGoal`.
+ */
+export function compileLoreScriptGoapActions(source: string): CompiledLoreGoapAction[] {
+  return compileLoreScriptGoapActionsWithDiagnostics(source).actions;
 }
 
 /**
@@ -389,6 +590,7 @@ export function compileCardGoapActions(
         const eff = parseFactEffectToken(clause);
         if (eff) effects.push(eff);
       }
+      const parents = attrs['goap_parents'] ? parseActListValues(attrs['goap_parents']) : [];
       const costVal = Number(attrs['goap_cost'] ?? 1);
       actions.push({
         id,
@@ -396,9 +598,14 @@ export function compileCardGoapActions(
         domain: String(attrs['domain'] ?? 'general'),
         cost: Number.isFinite(costVal) && costVal >= 0 ? costVal : 1,
         tags: Array.isArray(card.tags) ? [...card.tags] : [],
+        parents,
         preconditions,
         effects,
         loreScriptSource: tok.raw,
+        ...(attrs['verb'] ? { verb: String(attrs['verb']) } : {}),
+        ...(attrs['bark'] ? { bark: String(attrs['bark']) } : {}),
+        ...(attrs['beat'] ? { beat: String(attrs['beat']) } : {}),
+        ...(attrs['primitive'] ? { primitive: String(attrs['primitive']) } : {}),
       });
     }
   }

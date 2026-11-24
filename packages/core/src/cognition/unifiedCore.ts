@@ -16,7 +16,13 @@ import {
 } from '../knowledge/muninn/contextHorizonAssembler';
 import { createLatencyQueue } from '../lorescript/v4/conformance';
 import type { ChangeLogEntry, CoreWorldState } from '../persistence/store';
-import type { ActionDefinition, GoalDefinition, SimulationCycle, UtilityDrive } from '../sim/contracts';
+import type { ActionDefinition, FactValue, GoalDefinition, SimulationCycle, UtilityDrive } from '../sim/contracts';
+import { ActionRegistry, createActionRegistry } from '../sim/actionRegistry';
+import {
+  weaveNornFate,
+  type NornWeaveResult,
+  type WeaveNornOptions,
+} from '../intent/norn/nornEngine';
 import type { CognitiveNodeView } from '../ucs/cognitiveNodeSchema';
 import { CognitiveSymbolTable, FactArena, FactKind, applyJournalChangesToArena, loadWorldIntoArena } from './arena';
 import { compileBayesianNetwork, computeValueOfInformation, inferPosteriors, type BayesInferenceResult, type BayesVoiCandidate, type CompiledBayesNet } from './bayesian';
@@ -219,6 +225,13 @@ export interface UnifiedCognitiveCore {
     syncedNodes: number;
     boundariesSynced: number;
   };
+  readonly actionRegistry: ActionRegistry;
+  weaveNorn(
+    options: Omit<WeaveNornOptions, 'actionRegistry'> & {
+      entityNuid?: string;
+      actionRegistry?: ActionRegistry;
+    },
+  ): NornWeaveResult;
   getTelemetry(): UnifiedCoreTelemetry;
 }
 
@@ -257,8 +270,21 @@ export function createUnifiedCognitiveCore(
   const topology = new FractalTopologyIndex(symbols);
   const boundaries = new NodeBoundaryTable();
   const latencyQueue = createLatencyQueue();
+  const actionRegistry = createActionRegistry();
   const accumulatedTriples: SpatialRelationshipTriple[] = [];
   const spatialKnownNodes = new Set<string>();
+
+  function mergePrimitivesById(
+    ...lists: ReadonlyArray<readonly ActionDefinition[]>
+  ): ActionDefinition[] {
+    const byId = new Map<string, ActionDefinition>();
+    for (const list of lists) {
+      for (const act of list) {
+        if (act && act.id) byId.set(act.id, act);
+      }
+    }
+    return Array.from(byId.values());
+  }
 
   let htnDomain: HtnDomain = { tasks: Object.create(null), primitives: [] };
   let fuzzyRules: FuzzyRuleDef[] = [];
@@ -314,6 +340,7 @@ export function createUnifiedCognitiveCore(
     topology,
     boundaries,
     latencyQueue,
+    actionRegistry,
 
     registerOntologyPack(pack: CognitiveOntologyPack) {
       ontology.registerPack(pack);
@@ -370,9 +397,33 @@ export function createUnifiedCognitiveCore(
 
     loadLoreScriptBundle(source: string): UnifiedLoreScriptBundle {
       const bundle = compileUnifiedLoreScriptBundle(source);
+      for (const act of bundle.actions) {
+        actionRegistry.registerAction(
+          {
+            id: act.id,
+            name: act.name,
+            domain: act.domain,
+            cost: act.cost,
+            pre: act.preconditions,
+            eff: act.effects,
+            tags: act.tags,
+            parents: act.parents,
+            loreScriptSource: act.loreScriptSource,
+            author: act.author ?? 'user',
+            ...(act.verb !== undefined ? { verb: act.verb } : {}),
+            ...(act.bark !== undefined ? { bark: act.bark } : {}),
+            ...(act.beat !== undefined ? { beat: act.beat } : {}),
+            ...(act.primitive !== undefined ? { primitive: act.primitive } : {}),
+          },
+          { allowOverwrite: true },
+        );
+      }
       htnDomain = {
         tasks: { ...htnDomain.tasks, ...bundle.htnDomain.tasks },
-        primitives: [...htnDomain.primitives, ...bundle.htnDomain.primitives],
+        primitives: mergePrimitivesById(
+          htnDomain.primitives.filter((p) => !actionRegistry.getAction(p.id)),
+          actionRegistry.toPlanningActions(),
+        ),
       };
       storylets.registerAll(bundle.storylets, rete);
       fuzzyRules = [...fuzzyRules, ...bundle.fuzzyRules];
@@ -512,6 +563,17 @@ export function createUnifiedCognitiveCore(
       if (compiledDirty.length > 0) {
         rete.syncFromArenaDeltas(arena, compiledDirty);
       }
+
+      actionRegistry.hydrateFromWorld(world);
+      actionRegistry.syncFromCards(world.cards.values(), { tick: world.tick });
+      actionRegistry.syncToWorld(world);
+      htnDomain = {
+        tasks: htnDomain.tasks,
+        primitives: mergePrimitivesById(
+          htnDomain.primitives.filter((p) => !actionRegistry.getAction(p.id)),
+          actionRegistry.toPlanningActions(),
+        ),
+      };
 
       csrGraph = buildCsrFromWorld(world);
       influenceFields = createInfluenceFieldSet(csrGraph.nodeCount, ['priority']);
@@ -707,7 +769,12 @@ export function createUnifiedCognitiveCore(
       };
 
       const availableActions =
-        opts.actions && opts.actions.length > 0 ? opts.actions : htnDomain.primitives;
+        opts.actions && opts.actions.length > 0
+          ? opts.actions
+          : mergePrimitivesById(
+              htnDomain.primitives.filter((p) => !actionRegistry.getAction(p.id)),
+              actionRegistry.toPlanningActions(),
+            );
 
       const bdiResult =
         opts.drives && opts.goal
@@ -814,6 +881,26 @@ export function createUnifiedCognitiveCore(
         }
       }
       return { syncedNodes, boundariesSynced };
+    },
+
+    weaveNorn(opts) {
+      let mergedFacts: Record<string, FactValue> = {};
+      if (opts.entityNuid) {
+        const eid = symbols.getEntityId(opts.entityNuid);
+        if (eid >= 0) {
+          mergedFacts = { ...arena.toFactStateForEntity(eid) };
+        }
+      }
+      if (opts.facts) {
+        for (const [k, v] of Object.entries(opts.facts)) {
+          if (v !== undefined) mergedFacts[k] = v;
+        }
+      }
+      return weaveNornFate({
+        ...opts,
+        facts: mergedFacts,
+        actionRegistry: opts.actionRegistry ?? actionRegistry,
+      });
     },
 
     getTelemetry(): UnifiedCoreTelemetry {
