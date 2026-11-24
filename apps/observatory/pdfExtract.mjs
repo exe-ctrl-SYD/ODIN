@@ -282,6 +282,10 @@ function tokenizePdfContent(content) {
     }
     let end = i;
     while (end < len && !/[\s()<>[\]{}/%]/.test(content[end])) end += 1;
+    if (end === i) {
+      i += 1;
+      continue;
+    }
     const word = content.slice(i, end);
     i = end;
     if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
@@ -293,7 +297,37 @@ function tokenizePdfContent(content) {
   return tokens;
 }
 
-function extractTextFromContentStream(streamText, cmap) {
+function decodeLiteralWithCmap(str, activeCmap) {
+  if (!str || !activeCmap || activeCmap.size === 0) return str;
+  let out = '';
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code === 0x0a) {
+      out += '\n';
+      continue;
+    }
+    if (code < 0x20 || code >= 0x7f) {
+      const hex = code.toString(16).toUpperCase().padStart(2, '0');
+      const mapped = activeCmap.get(hex);
+      if (mapped) {
+        out += mapped;
+        continue;
+      }
+      if (code === 0x0d) {
+        out += '\r';
+        continue;
+      }
+      if (code < 0x20) {
+        out += ' ';
+        continue;
+      }
+    }
+    out += str[i];
+  }
+  return out;
+}
+
+function extractTextFromContentStream(streamText, cmap, fontCmaps) {
   if (!streamText.includes('BT') && !streamText.includes('Tj') && !streamText.includes('TJ')) {
     return '';
   }
@@ -307,11 +341,12 @@ function extractTextFromContentStream(streamText, cmap) {
     blocks.push(match[1]);
   }
   if (!foundBt) {
-    blocks.push(streamText);
+    return '';
   }
 
   const pieces = [];
   let lastTmY = null;
+  let activeCmap = cmap;
 
   for (const block of blocks) {
     const tokens = tokenizePdfContent(block);
@@ -340,16 +375,25 @@ function extractTextFromContentStream(streamText, cmap) {
       }
 
       const op = tok.value;
-      if (op === 'Tj') {
+      if (op === 'Tf') {
+        stack.pop();
+        const fontTok = stack.pop();
+        if (fontTok?.type === 'name' && fontCmaps?.has(fontTok.value)) {
+          activeCmap = fontCmaps.get(fontTok.value);
+        } else {
+          activeCmap = cmap;
+        }
+        stack.length = 0;
+      } else if (op === 'Tj') {
         const arg = stack.pop();
-        if (arg?.type === 'str') pieces.push(arg.value);
-        else if (arg?.type === 'hex') pieces.push(decodePdfHex(arg.value, cmap));
+        if (arg?.type === 'str') pieces.push(decodeLiteralWithCmap(arg.value, activeCmap));
+        else if (arg?.type === 'hex') pieces.push(decodePdfHex(arg.value, activeCmap));
       } else if (op === 'TJ') {
         const arg = stack.pop();
         if (arg?.type === 'array') {
           for (const item of arg.value) {
-            if (item.type === 'str') pieces.push(item.value);
-            else if (item.type === 'hex') pieces.push(decodePdfHex(item.value, cmap));
+            if (item.type === 'str') pieces.push(decodeLiteralWithCmap(item.value, activeCmap));
+            else if (item.type === 'hex') pieces.push(decodePdfHex(item.value, activeCmap));
             else if (item.type === 'num' && item.value < -120) pieces.push(' ');
           }
         }
@@ -360,8 +404,8 @@ function extractTextFromContentStream(streamText, cmap) {
           stack.pop();
         }
         pieces.push('\n');
-        if (arg?.type === 'str') pieces.push(arg.value);
-        else if (arg?.type === 'hex') pieces.push(decodePdfHex(arg.value, cmap));
+        if (arg?.type === 'str') pieces.push(decodeLiteralWithCmap(arg.value, activeCmap));
+        else if (arg?.type === 'hex') pieces.push(decodePdfHex(arg.value, activeCmap));
       } else if (op === 'T*') {
         pieces.push('\n');
       } else if (op === 'Td' || op === 'TD') {
@@ -398,9 +442,21 @@ function extractTextFromContentStream(streamText, cmap) {
 function normalizeExtractedText(raw) {
   return raw
     .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\u00AD/g, '')
+    .replace(/\uFB00/g, 'ff')
+    .replace(/\uFB01/g, 'fi')
+    .replace(/\uFB02/g, 'fl')
+    .replace(/\uFB03/g, 'ffi')
+    .replace(/\uFB04/g, 'ffl')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\uF0B7/g, '- ')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
     .replace(/[ \t]+/g, ' ')
     .replace(/ *\n */g, '\n')
+    .replace(/([A-Za-z]{2,})-\n([a-z]{2,})/g, '$1$2')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -461,6 +517,8 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
   const pageCount = Math.max(1, pageMatches ? pageMatches.length : 1);
 
   const decodedStreams = [];
+  const objectStreamRecords = [];
+  const cmapStreamRecords = [];
   const streamRe = /stream\r?\n/g;
   let sMatch;
   let totalDecodedChars = 0;
@@ -475,7 +533,13 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
     if (latin[streamEnd - 1] === '\r') streamEnd -= 1;
 
     const dict = findPrecedingDictionary(latin, sMatch.index);
-    if (/\/Subtype\s*\/Image\b/.test(dict)) {
+    const isObjStm = /\/Type\s*\/ObjStm\b/.test(dict);
+    if (
+      !isObjStm &&
+      /\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|OpenType|XML)\b|\/Type\s*\/XRef\b|\/Length1\b|\/(?:CCITTFaxDecode|DCTDecode|JBIG2Decode|JPXDecode)\b/.test(
+        dict,
+      )
+    ) {
       streamRe.lastIndex = endIdx + 9;
       continue;
     }
@@ -498,6 +562,42 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
     }
 
     const decodedText = streamBytes.toString('latin1');
+    if (isObjStm) {
+      const firstMatch = /\/First\s+(\d+)/.exec(dict);
+      if (firstMatch) {
+        const first = Number(firstMatch[1]);
+        const hdr = decodedText.slice(0, first).trim().split(/\s+/);
+        for (let hi = 0; hi + 1 < hdr.length; hi += 2) {
+          const objId = hdr[hi];
+          const off = first + Number(hdr[hi + 1]);
+          const nextOff = hi + 3 < hdr.length ? first + Number(hdr[hi + 3]) : decodedText.length;
+          objectStreamRecords.push({ id: objId, body: decodedText.slice(off, nextOff) });
+        }
+      }
+      streamRe.lastIndex = endIdx + 9;
+      continue;
+    }
+
+    if (
+      decodedText.startsWith('%!PS-AdobeFont') ||
+      decodedText.startsWith('OTTO') ||
+      (decodedText.includes('glyf') && decodedText.includes('hhea'))
+    ) {
+      streamRe.lastIndex = endIdx + 9;
+      continue;
+    }
+
+    if (decodedText.includes('beginbfchar') || decodedText.includes('beginbfrange')) {
+      const preObjWindow = latin.slice(Math.max(0, sMatch.index - dict.length - 64), sMatch.index);
+      let objId = null;
+      const objRe = /\b(\d+)\s+0\s+obj\b/g;
+      let om;
+      while ((om = objRe.exec(preObjWindow)) !== null) objId = om[1];
+      cmapStreamRecords.push({ objId, text: decodedText });
+      streamRe.lastIndex = endIdx + 9;
+      continue;
+    }
+
     totalDecodedChars += decodedText.length;
     decodedStreams.push(decodedText);
     streamRe.lastIndex = endIdx + 9;
@@ -508,9 +608,48 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
   }
 
   const cmap = new Map();
-  for (const st of decodedStreams) {
-    if (st.includes('beginbfchar') || st.includes('beginbfrange')) {
-      parseToUnicodeCMap(st, cmap);
+  const cmapByObjNum = new Map();
+  for (const rec of cmapStreamRecords) {
+    const single = new Map();
+    parseToUnicodeCMap(rec.text, single);
+    if (rec.objId) cmapByObjNum.set(rec.objId, single);
+    for (const [k, v] of single) {
+      if (!cmap.has(k)) cmap.set(k, v);
+    }
+  }
+
+  const fontObjToCmap = new Map();
+  for (const rec of objectStreamRecords) {
+    if (!rec.body.includes('/ToUnicode')) continue;
+    const tu = /\/ToUnicode\s+(\d+)\s+0\s+R/.exec(rec.body);
+    if (tu && cmapByObjNum.has(tu[1])) {
+      fontObjToCmap.set(rec.id, cmapByObjNum.get(tu[1]));
+    }
+  }
+  const topTuRe = /\/ToUnicode\s+(\d+)\s+0\s+R/g;
+  let tuMatch;
+  while ((tuMatch = topTuRe.exec(latin)) !== null) {
+    if (!cmapByObjNum.has(tuMatch[1])) continue;
+    const win = latin.slice(Math.max(0, tuMatch.index - 500), tuMatch.index);
+    const objRe = /\b(\d+)\s+0\s+obj\b/g;
+    let om;
+    let lastObj = null;
+    while ((om = objRe.exec(win)) !== null) lastObj = om[1];
+    if (lastObj && !fontObjToCmap.has(lastObj)) {
+      fontObjToCmap.set(lastObj, cmapByObjNum.get(tuMatch[1]));
+    }
+  }
+
+  const fontCmaps = new Map();
+  if (fontObjToCmap.size > 0) {
+    const refRe = /\/([A-Za-z0-9_+.-]+)\s+(\d+)\s+0\s+R/g;
+    for (const sourceText of [latin, ...objectStreamRecords.map((r) => r.body)]) {
+      refRe.lastIndex = 0;
+      let rm;
+      while ((rm = refRe.exec(sourceText)) !== null) {
+        const cm = fontObjToCmap.get(rm[2]);
+        if (cm) fontCmaps.set(`/${rm[1]}`, cm);
+      }
     }
   }
 
@@ -518,8 +657,7 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
   let charCount = 0;
 
   for (const st of decodedStreams) {
-    if (st.includes('beginbfchar') || st.includes('beginbfrange')) continue;
-    const extracted = extractTextFromContentStream(st, cmap);
+    const extracted = extractTextFromContentStream(st, cmap, fontCmaps);
     if (extracted) {
       textChunks.push(extracted);
       charCount += extracted.length;
@@ -532,7 +670,7 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
 
   // Fallback for plain unwrapped PDF content if no streams contained BT..ET
   if (textChunks.length === 0) {
-    const direct = extractTextFromContentStream(latin, cmap);
+    const direct = extractTextFromContentStream(latin, cmap, fontCmaps);
     if (direct.trim()) textChunks.push(direct);
   }
 

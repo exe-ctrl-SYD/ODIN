@@ -6,6 +6,7 @@ import {
   classifyEntitySig,
   clusterPersonalNames,
   entityIdentityKey,
+  extractContextCues,
   extractEntryFlags,
   foldEntityName,
   getDefaultYggdrasilLexicon,
@@ -144,6 +145,8 @@ export interface TextacyExtractedEntity {
   aliases: string[];
   /** Variants folded onto this entity, plus pairs we refused to guess about. */
   mergeCandidates: Array<{ name: string; reason: EntityMergeReason }>;
+  /** Meaningful co-occurring lowercase cues from evidence sentences and relations. */
+  contextCues?: string[];
   spanStart: number;
   spanEnd: number;
   status: 'provisional' | 'asserted' | 'tbd';
@@ -379,6 +382,11 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
   promised: 'promises', promise: 'promises', promises: 'promises',
   touched: 'touches', touch: 'touches', touches: 'touches',
   signalled: 'signals', signaled: 'signals', signals: 'signals', signal: 'signals',
+  encodes: 'encodes', encoded: 'encodes', encoding: 'encodes', encode: 'encodes',
+  retrieves: 'retrieves', retrieved: 'retrieves', retrieving: 'retrieves', retrieve: 'retrieves',
+  consolidates: 'consolidates', consolidated: 'consolidates', consolidating: 'consolidates', consolidate: 'consolidates',
+  transfers: 'transfers', transferred: 'transfers', transferring: 'transfers', transfer: 'transfers',
+  synthesizes: 'synthesizes', synthesized: 'synthesizes', synthesizing: 'synthesizes', synthesize: 'synthesizes',
 });
 
 function lookupVerbLemma(word: string): string | undefined {
@@ -508,6 +516,11 @@ export function isFurnitureLine(line: string): boolean {
   if (/^access for free at openstax\.org\b/i.test(t)) return true;
   if (/^psychology\s*2e$/i.test(t)) return true;
   if (/^openstax$/i.test(t)) return true;
+  if (/^arXiv:\s*\d{4}\.\d{4,5}/i.test(t)) return true;
+  if (/^(?:preprint|under review|published as a conference paper|proceedings of|permission to make digital|copyright\b)/i.test(t)) return true;
+  if (/^(?:page\s*)?\d{1,3}$/i.test(t)) return true;
+  if (/^https?:\/\/\S+$/i.test(t)) return true;
+  if (/\bdoi:\s*10\.\d{4,9}\/\S+/i.test(t) && t.length < 120) return true;
   if (/^(?:figure|fig\.|table|box)\s+\d/i.test(t)) return true;
   if (/^(?:learning objectives|review questions|key terms|chapter outline|critical thinking(?: questions)?|personal application questions|summary|index|glossary)$/i.test(t)) return true;
   if (/^\d+(?:\.\d+)?\s*[•·]\s+\S/.test(t) && t.length < 80) return true;
@@ -614,7 +627,7 @@ function restoreSilentE(stem: string): string | null {
   if (mapped) return mapped;
   const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(withE);
   if (lex && lex.pos === 'VERB') return lex.lemma;
-  if (/(?:iz|as|os|iv|at|us|par|volv|cis|vis|pos)$/.test(stem)) return withE;
+  if (/(?:iz|as|os|iv|at|us|par|volv|cis|vis|pos|quir)$/.test(stem)) return withE;
   return null;
 }
 
@@ -651,7 +664,7 @@ function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
   if (getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower)?.pos === 'VERB') return true;
   if (prevToken && (prevToken.pos === 'AUX' || prevToken.lower === 'to')) return true;
   if (
-    (lower.endsWith('ed') || lower.endsWith('ing') || lower.endsWith('ize') || lower.endsWith('ises') || lower.endsWith('ates')) &&
+    (lower.endsWith('ed') || lower.endsWith('ing') || lower.endsWith('ize') || lower.endsWith('izes') || lower.endsWith('ises') || lower.endsWith('ates') || lower.endsWith('ifies')) &&
     !COMMON_ADJECTIVES.has(lower) &&
     lower.length > 4
   ) {
@@ -1740,6 +1753,12 @@ const CONCEPT_NAME_WORDS = new Set([
   'skill', 'skills', 'project', 'calendar', 'food', 'culture', 'item', 'place', 'area',
   'section', 'unit', 'module', 'chapter', 'page', 'note', 'notes', 'result', 'results',
   'finding', 'findings', 'example', 'examples', 'concept', 'idea', 'ideas', 'fact', 'facts',
+  'interference', 'window', 'windows', 'period', 'experiments', 'replay', 'retrieval',
+  'reflection', 'reflections', 'architecture', 'chunking', 'impasse', 'impasses', 'neocortex',
+  'storage', 'archival', 'subgoal', 'subgoals', 'stream', 'streams', 'attention', 'weights',
+  'network', 'networks', 'reasoning', 'context', 'consolidation', 'mechanism', 'mechanisms',
+  'framework', 'algorithm', 'algorithms', 'function', 'functions', 'database', 'databases',
+  'processor', 'systems',
 ]);
 
 const TEXTBOOK_FURNITURE_TITLES = new Set([
@@ -1747,6 +1766,9 @@ const TEXTBOOK_FURNITURE_TITLES = new Set([
   'index', 'openstax', 'learning objectives', 'summary', 'critical thinking', 'glossary',
   'references', 'introduction', 'preface', 'everyday connection', 'what do you think',
   'link to learning', 'dig deeper', 'personal application questions',
+  'arxiv', 'preprint', 'proceedings', 'appendix', 'acknowledgments', 'acknowledgements',
+  'abstract', 'keywords', 'ccs concepts', 'acm reference format', 'bibliography',
+  'works cited', 'et al', 'author', 'authors', 'correspondence', 'table of contents',
 ]);
 
 function normalizedTitle(name: string): string {
@@ -1760,6 +1782,7 @@ export function isJunkEntityName(name: string): boolean {
   if (TEXTBOOK_FURNITURE_TITLES.has(lower)) return true;
   if (isFurnitureLine(clean) || (isStandaloneHeading(clean) && /^(?:figure|table|review|key terms|learning|chapter|summary|index)\b/i.test(clean))) return true;
   if (/^(?:figure|table|box|chapter|section|appendix)\b/i.test(clean) && clean.length < 48) return true;
+  if (/^(?:arxiv[:\s]|et\s+al\.?$|(?:eq|eqn|sec|fig|vol|pp|no)\.\s*\d*)/i.test(clean)) return true;
   if (/^(?:discuss|remember|recall|unlike|define|much|however|although|one popular|four notable)\b/i.test(clean)) return true;
   if (/\s[bB]$/.test(clean)) return true;
   if (/psychology\s*2e/i.test(clean)) return true;
@@ -2003,6 +2026,7 @@ function finalizeIngestGraph(
         name: canonical,
         aliases: [...(entity.aliases ?? [])],
         mergeCandidates: [...(entity.mergeCandidates ?? [])],
+        contextCues: [...(entity.contextCues ?? [])],
         evidenceSentences: [...(entity.evidenceSentences ?? [])],
         fields: { ...entity.fields, name: canonical },
       };
@@ -2022,6 +2046,10 @@ function finalizeIngestGraph(
       if (alias !== existing.name && !existing.aliases.includes(alias)) existing.aliases.push(alias);
     }
     if (entity.name !== existing.name && !existing.aliases.includes(entity.name)) existing.aliases.push(entity.name);
+    for (const cue of entity.contextCues ?? []) {
+      if (!existing.contextCues) existing.contextCues = [];
+      if (existing.contextCues.length < 12 && !existing.contextCues.includes(cue)) existing.contextCues.push(cue);
+    }
     for (const sentence of entity.evidenceSentences ?? []) {
       if (existing.evidenceSentences.length >= 4) break;
       if (!existing.evidenceSentences.includes(sentence)) existing.evidenceSentences.push(sentence);
@@ -2089,10 +2117,34 @@ export interface TextacyAnalyzeOptions {
   spanOffset?: number;
 }
 
+/**
+ * Trim a trailing References/Bibliography section from long documents so hundreds
+ * of citation lines do not become entity cards, while keeping prefix spans exact.
+ */
+export function cleanAcademicProse(rawText: string): string {
+  if (!rawText || rawText.length <= 4000) return rawText;
+  const searchFrom = Math.floor(rawText.length * 0.55);
+  const tail = rawText.slice(searchFrom);
+  const headingMatch = /(?:^|\n)\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|works\s+cited)\s*(?:\n|$)/im.exec(tail);
+  if (!headingMatch) return rawText;
+  const cutIdx = searchFrom + headingMatch.index;
+  const afterHeading = rawText.slice(cutIdx + headingMatch[0].length, cutIdx + headingMatch[0].length + 4000);
+  if (/(?:^|\n)\s*(?:chapter|part)\s+\d+\b/im.test(afterHeading)) return rawText;
+  const yearHits = afterHeading.match(/\b(?:19|20)\d{2}\b/g)?.length ?? 0;
+  const citeSignals = (afterHeading.match(/(?:et\s+al|pp\.|vol\.|proceedings|journal|arxiv|\[\d+\])/gi) ?? []).length;
+  if (yearHits >= 2 || citeSignals >= 2) {
+    return rawText.slice(0, cutIdx).trimEnd();
+  }
+  return rawText;
+}
+
 export function analyzeProseWithTextacy(
   proseText: string,
   options: TextacyAnalyzeOptions = {},
 ): TextacyProseAnalysis {
+  if (options.spanOffset === undefined) {
+    proseText = cleanAcademicProse(proseText);
+  }
   const sentences = segmentProseSentences(proseText);
   const svoTriples = extractSubjectVerbObjectTriples(proseText, {
     sourceDoc: options.sourceDoc,
@@ -2396,6 +2448,16 @@ export function analyzeProseWithTextacy(
       fields.source_end = String(cand.spanEnd);
     }
 
+    const contextCues = extractContextCues(
+      [
+        ...evidenceSentences,
+        ...cand.actionsOut.map((a) => a.target),
+        ...cand.actionsIn.map((a) => a.source),
+      ].join(' '),
+      cand.name,
+      10,
+    );
+
     entities.push({
       name: cand.name,
       sig: finalSig,
@@ -2416,6 +2478,7 @@ export function analyzeProseWithTextacy(
       fields,
       aliases: Array.from(cand.aliases),
       mergeCandidates: cand.mergeCandidates,
+      contextCues,
       spanStart: cand.spanStart,
       spanEnd: cand.spanEnd,
       status: 'provisional',
@@ -2618,14 +2681,15 @@ export function analyzeLargeProseInChunks(
   text: string,
   options: ChunkedProseOptions = {},
 ): ChunkedTextacyProseAnalysis {
+  const cleanedText = cleanAcademicProse(text);
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
   const chunkCap = options.maxChunks !== undefined ? Math.max(1, Math.trunc(options.maxChunks)) : null;
   const entityCap = options.maxEntities !== undefined ? Math.max(1, Math.trunc(options.maxEntities)) : null;
-  const totalChars = text.length;
+  const totalChars = cleanedText.length;
   const sourceDoc = options.sourceDoc ?? 'document';
 
   if (totalChars <= maxChunkChars) {
-    const single = analyzeProseWithTextacy(text, { sourceDoc });
+    const single = analyzeProseWithTextacy(cleanedText, { sourceDoc });
     const before = single.entities.length;
     const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
     return {
@@ -2648,7 +2712,7 @@ export function analyzeLargeProseInChunks(
     };
   }
 
-  const allChunks = splitParagraphChunks(text, maxChunkChars);
+  const allChunks = splitParagraphChunks(cleanedText, maxChunkChars);
   let selectedChunks: TextChunk[];
   if (chunkCap === null || allChunks.length <= chunkCap) {
     selectedChunks = allChunks;
@@ -2770,6 +2834,7 @@ export function analyzeLargeProseInChunks(
           ...ent,
           aliases: [...(ent.aliases ?? [])],
           mergeCandidates: [...(ent.mergeCandidates ?? [])],
+          contextCues: [...(ent.contextCues ?? [])],
           rolesAndTitles: [...ent.rolesAndTitles],
           adjectives: [...ent.adjectives],
           actionsPerformed: [...ent.actionsPerformed],
@@ -2794,6 +2859,13 @@ export function analyzeLargeProseInChunks(
         }
         for (const alias of ent.aliases ?? []) {
           if (alias !== prev.name && !prev.aliases.includes(alias)) prev.aliases.push(alias);
+        }
+        if (ent.contextCues?.length) {
+          if (!prev.contextCues) prev.contextCues = [];
+          for (const cue of ent.contextCues) {
+            if (prev.contextCues.length >= 12) break;
+            if (!prev.contextCues.includes(cue)) prev.contextCues.push(cue);
+          }
         }
         if (ent.confidence > prev.confidence) {
           prev.confidence = ent.confidence;

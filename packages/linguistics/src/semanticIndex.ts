@@ -19,6 +19,7 @@ interface IndexedEntry {
   vector: Int8Array;
   normSq: number;
   tokens: Set<string>;
+  titleTokens: Set<string>;
 }
 
 function fnv1a32(str: string): number {
@@ -183,8 +184,14 @@ export async function embedViaLoopback(
   }
 }
 
+export interface SemanticUpsertOptions {
+  aliases?: readonly string[];
+  relations?: readonly string[];
+}
+
 export class LocalSemanticIndex {
   private readonly entries = new Map<string, IndexedEntry>();
+  private readonly docFreq = new Map<string, number>();
 
   public get size(): number {
     return this.entries.size;
@@ -192,16 +199,49 @@ export class LocalSemanticIndex {
 
   public clear(): void {
     this.entries.clear();
+    this.docFreq.clear();
+  }
+
+  private decrementDocFreq(entry: IndexedEntry): void {
+    for (const tok of entry.tokens) {
+      const next = (this.docFreq.get(tok) ?? 0) - 1;
+      if (next <= 0) this.docFreq.delete(tok);
+      else this.docFreq.set(tok, next);
+    }
+  }
+
+  private incrementDocFreq(tokens: Set<string>): void {
+    for (const tok of tokens) {
+      this.docFreq.set(tok, (this.docFreq.get(tok) ?? 0) + 1);
+    }
   }
 
   public remove(nuid: string): void {
-    this.entries.delete(nuid);
+    const prev = this.entries.get(nuid);
+    if (prev) {
+      this.decrementDocFreq(prev);
+      this.entries.delete(nuid);
+    }
   }
 
-  public upsert(nuid: string, title: string, body = '', tags: readonly string[] = []): void {
-    const combined = `${title} ${title} ${tags.join(' ')} ${body.slice(0, 2000)}`;
+  public upsert(
+    nuid: string,
+    title: string,
+    body = '',
+    tags: readonly string[] = [],
+    extra?: SemanticUpsertOptions,
+  ): void {
+    const aliases = extra?.aliases ?? [];
+    const relations = extra?.relations ?? [];
+    const aliasText = aliases.join(' ');
+    const relationText = relations.slice(0, 12).join(' ');
+    const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const { vector, normSq, tokens } = buildOfflineSemanticVector(combined);
-    this.entries.set(nuid, { nuid, title, vector, normSq, tokens });
+    const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
+    const prev = this.entries.get(nuid);
+    if (prev) this.decrementDocFreq(prev);
+    this.incrementDocFreq(tokens);
+    this.entries.set(nuid, { nuid, title, vector, normSq, tokens, titleTokens });
   }
 
   public async upsertWithOptionalLoopback(
@@ -210,9 +250,18 @@ export class LocalSemanticIndex {
     body = '',
     tags: readonly string[] = [],
     loopback?: { endpointUrl?: string; model?: string },
+    extra?: SemanticUpsertOptions,
   ): Promise<'loopback-embedding' | 'offline-quantized'> {
-    const combined = `${title} ${tags.join(' ')} ${body.slice(0, 2000)}`;
+    const aliases = extra?.aliases ?? [];
+    const relations = extra?.relations ?? [];
+    const aliasText = aliases.join(' ');
+    const relationText = relations.slice(0, 12).join(' ');
+    const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const offline = buildOfflineSemanticVector(combined);
+    const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
+    const prev = this.entries.get(nuid);
+    if (prev) this.decrementDocFreq(prev);
+    this.incrementDocFreq(offline.tokens);
     if (loopback?.endpointUrl) {
       const emb = await embedViaLoopback(combined, loopback);
       if (emb && emb.normSq > 0) {
@@ -222,6 +271,7 @@ export class LocalSemanticIndex {
           vector: emb.vector,
           normSq: emb.normSq,
           tokens: offline.tokens,
+          titleTokens,
         });
         return 'loopback-embedding';
       }
@@ -232,6 +282,7 @@ export class LocalSemanticIndex {
       vector: offline.vector,
       normSq: offline.normSq,
       tokens: offline.tokens,
+      titleTokens,
     });
     return 'offline-quantized';
   }
@@ -241,6 +292,21 @@ export class LocalSemanticIndex {
     const q = buildOfflineSemanticVector(query);
     if (q.normSq === 0) return [];
     const qNorm = Math.sqrt(q.normSq);
+    const docCount = Math.max(1, this.entries.size);
+    const queryRawTokens = extractNormalizedTokens(query);
+    const queryUnique = Array.from(new Set(queryRawTokens));
+
+    let maxPossibleIdf = 0;
+    const tokenIdf = new Map<string, number>();
+    for (const tok of q.tokens) {
+      const df = this.docFreq.get(tok) ?? 0;
+      const idf = Math.log(1 + (docCount + 1) / (1 + df));
+      tokenIdf.set(tok, idf);
+      if (queryUnique.includes(tok)) maxPossibleIdf += idf;
+    }
+    if (maxPossibleIdf <= 0) {
+      for (const tok of q.tokens) maxPossibleIdf += tokenIdf.get(tok) ?? 1;
+    }
 
     const hits: SemanticSearchHit[] = [];
     for (const entry of this.entries.values()) {
@@ -251,14 +317,22 @@ export class LocalSemanticIndex {
       for (let i = 0; i < SEMANTIC_VECTOR_DIM; i += 1) {
         dot += a[i] * b[i];
       }
-      const cosine = dot / (qNorm * Math.sqrt(entry.normSq));
+      const cosine = Math.max(0, dot / (qNorm * Math.sqrt(entry.normSq)));
       const matchedTerms: string[] = [];
+      let matchedIdf = 0;
+      let titleBoost = 0;
       for (const tok of q.tokens) {
-        if (entry.tokens.has(tok)) matchedTerms.push(tok);
+        if (!entry.tokens.has(tok)) continue;
+        matchedTerms.push(tok);
+        const w = tokenIdf.get(tok) ?? 1;
+        matchedIdf += w * (queryUnique.includes(tok) ? 1.0 : 0.35);
+        if (entry.titleTokens.has(tok)) {
+          titleBoost += Math.min(0.18, w * 0.06);
+        }
       }
-      // Combine quantized cosine + direct/Yggdrasil token overlap boost
-      const overlapBoost = matchedTerms.length > 0 ? Math.min(0.25, matchedTerms.length * 0.08) : 0;
-      const scoreMilli = Math.max(0, Math.min(1000, Math.round((cosine + overlapBoost) * 1000)));
+      const idfRatio = maxPossibleIdf > 0 ? Math.min(1, matchedIdf / maxPossibleIdf) : 0;
+      const score = cosine * 0.45 + idfRatio * 0.45 + Math.min(0.28, titleBoost);
+      const scoreMilli = Math.max(0, Math.min(1000, Math.round(score * 1000)));
       if (scoreMilli > 50) {
         hits.push({ nuid: entry.nuid, title: entry.title, scoreMilli, matchedTerms });
       }
