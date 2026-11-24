@@ -73,17 +73,45 @@ export function speculativeForkMayMerge(
   return wantsMerge && verdicts.some((verdict) => verdict === 'passed');
 }
 
+export interface EdgePlaceholderFields {
+  status: 'tbd';
+  created_by: 'edge';
+  source_doc: string;
+  source_start: number;
+  source_end: number;
+  source_span?: string;
+}
+
+/**
+ * Placeholder card for a name that appears only as an edge endpoint.
+ * The span is a character range in `source`, or the explicit range when the
+ * caller already knows where the name sat in a document.
+ */
 export function edgeIntroducedCardFields(
   source: string,
   label: string,
-): { status: 'tbd'; created_by: 'edge'; source_span?: string } {
-  const fields: { status: 'tbd'; created_by: 'edge'; source_span?: string } = {
+  located?: { sourceDoc?: string; start?: number; end?: number },
+): EdgePlaceholderFields {
+  const sourceDoc = located?.sourceDoc?.trim() || 'lorescript';
+  let start = located?.start;
+  let end = located?.end;
+  if ((start === undefined || end === undefined) && source && label) {
+    const needle = `[[${label}]]`;
+    const at = source.indexOf(needle);
+    if (at >= 0) {
+      start = at;
+      end = at + needle.length;
+    }
+  }
+  const fields: EdgePlaceholderFields = {
     status: 'tbd',
     created_by: 'edge',
+    source_doc: sourceDoc,
+    source_start: start ?? -1,
+    source_end: end ?? -1,
   };
-  if (!source || !label) return fields;
-  const needle = `[[${label}]]`;
-  const at = source.indexOf(needle);
-  if (at < 0) return fields;
-  return { ...fields, source_span: `${at}:${at + needle.length}` };
+  if (start !== undefined && end !== undefined && start >= 0 && end >= start) {
+    fields.source_span = `${start}:${end}`;
+  }
+  return fields;
 }

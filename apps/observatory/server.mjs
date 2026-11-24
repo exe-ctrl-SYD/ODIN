@@ -20,7 +20,13 @@ import {
   analyzeCognitiveNodeRole,
   classifyEntitySig,
   compileLoreScriptProgram,
+  FactArena,
+  FactStatus,
+  InMemoryJournalStore,
+  attachFactRevisionJournal,
+  commitIngestedFacts,
   edgeIntroducedCardFields,
+  foldEntityName,
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
   computeCognitiveBspTiling,
@@ -679,7 +685,54 @@ function createCleanVaultSession() {
     dismissedReconcileIds: new Set(),
     reconcileUndoStack: [],
     traceSeq: 0,
+    factArena: null,
+    factJournal: null,
   };
+}
+
+function ensureFactBeliefStore() {
+  if (state.factArena && state.factJournal) return state.factArena;
+  const factArena = new FactArena({ initialCapacity: 4096 });
+  const factJournal = new InMemoryJournalStore();
+  attachFactRevisionJournal(factArena, factJournal, 'ingest');
+  state.factArena = factArena;
+  state.factJournal = factJournal;
+  return factArena;
+}
+
+function commitTextacyBeliefs(textacy, sourceDoc) {
+  const arena = ensureFactBeliefStore();
+  const facts = [];
+  for (const ent of textacy?.entities ?? []) {
+    if (!ent?.name) continue;
+    facts.push({
+      entity: ent.name,
+      key: 'identity',
+      value: ent.name,
+      confidenceMilli: Math.round((ent.confidence ?? 0.5) * 1000),
+      status: FactStatus.PROVISIONAL,
+      sourceDoc,
+      spanStart: ent.spanStart ?? -1,
+      spanEnd: ent.spanEnd ?? -1,
+    });
+  }
+  for (const svo of textacy?.svoTriples ?? []) {
+    const subject = String(svo.subject ?? '').trim();
+    const object = String(svo.object ?? '').trim();
+    const predicate = String(svo.predicate ?? 'related_to').trim() || 'related_to';
+    if (!subject || !object) continue;
+    facts.push({
+      entity: subject,
+      key: `rel:${predicate}:${foldEntityName(object)}`,
+      value: object,
+      confidenceMilli: Math.round((svo.confidence ?? 0.5) * 1000),
+      status: FactStatus.PROVISIONAL,
+      sourceDoc,
+      spanStart: svo.spanStart ?? -1,
+      spanEnd: svo.spanEnd ?? -1,
+    });
+  }
+  return commitIngestedFacts(arena, facts);
 }
 
 let state = createCleanVaultSession();
@@ -1029,9 +1082,10 @@ function findCardByRef(world, ref) {
   const direct = world.cards.get(clean);
   if (direct && !direct.deleted) return direct;
   const low = clean.toLowerCase();
+  const folded = foldEntityName(clean);
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
-    if (card.title.trim().toLowerCase() === low || card.nuid.toLowerCase() === low) {
+    if (card.nuid.toLowerCase() === low || card.title.trim().toLowerCase() === low || (folded && foldEntityName(card.title) === folded)) {
       return card;
     }
   }
@@ -1303,44 +1357,90 @@ function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
   state.rawText = rawText;
   const world = state.engine.store.getWorld('default');
   const batchId = `ingest-${Date.now().toString(36)}`;
-  const textacy = analyzeProseWithTextacy(rawText);
+  const textacy = rawText.length > 16000
+    ? analyzeLargeProseInChunks(rawText, { maxChunkChars: 16000, sourceDoc: 'ingest' })
+    : analyzeProseWithTextacy(rawText, { sourceDoc: 'ingest' });
   state.textacy = textacy;
 
   const createdNuids = [];
   const titleToNuid = new Map();
+  const rememberTitle = (title, nuid) => {
+    const key = foldEntityName(title);
+    if (key) titleToNuid.set(key, nuid);
+  };
   for (const existing of world.cards.values()) {
-    if (!existing.deleted) titleToNuid.set(existing.title.trim().toLowerCase(), existing.nuid);
+    if (!existing.deleted) rememberTitle(existing.title, existing.nuid);
   }
 
-  for (const ent of textacy.entities.slice(0, 40)) {
-    const titleKey = ent.name.trim().toLowerCase();
-    if (!titleKey) continue;
-    let nuid = titleToNuid.get(titleKey);
-    if (!nuid) {
-      nuid = allocateNextNuid(world, 'ODIN', ent.sig, ent.name, 'SYD');
-      state.engine.commands.card.create({
-        actor,
-        batchId,
-        mode: 'discovery',
-        card: {
-          nuid,
-          title: ent.name,
-          sig: ent.sig,
-          type: ent.sig,
-          tags: ['ingested', ent.sig.toLowerCase()],
-          content: ent.evidenceSentences[0] ?? '',
-          fields: ent.fields,
+  for (const ent of textacy.entities) {
+    const titleKey = foldEntityName(ent.name);
+    if (!titleKey || titleToNuid.has(titleKey)) continue;
+    const nuid = allocateNextNuid(world, 'ODIN', ent.sig, ent.name, 'SYD');
+    state.engine.commands.card.create({
+      actor,
+      batchId,
+      mode: 'discovery',
+      card: {
+        nuid,
+        title: ent.name,
+        sig: ent.sig,
+        type: ent.sig,
+        tags: ['ingested', ent.sig.toLowerCase()],
+        content: ent.evidenceSentences[0] ?? '',
+        fields: {
+          ...ent.fields,
+          status: 'provisional',
+          confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
+          source_doc: 'ingest',
+          source_start: String(ent.spanStart ?? -1),
+          source_end: String(ent.spanEnd ?? -1),
         },
-      });
-      titleToNuid.set(titleKey, nuid);
-      createdNuids.push(nuid);
-    }
+      },
+    });
+    rememberTitle(ent.name, nuid);
+    createdNuids.push(nuid);
   }
+
+  const ensureEndpoint = (rawName, spanStart, spanEnd) => {
+    const clean = String(rawName ?? '').trim();
+    const key = foldEntityName(clean);
+    if (!clean || !key) return null;
+    const known = titleToNuid.get(key);
+    if (known) return known;
+    const existing = findCardByRef(world, clean);
+    if (existing) {
+      rememberTitle(existing.title, existing.nuid);
+      return existing.nuid;
+    }
+    const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
+    const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
+    state.engine.commands.card.create({
+      actor,
+      batchId,
+      mode: 'discovery',
+      card: {
+        nuid,
+        title: clean,
+        sig: inferredSig,
+        type: inferredSig,
+        tags: ['ingested', 'tbd', inferredSig.toLowerCase()],
+        content: `Node introduced via edge reference "${clean}".`,
+        fields: edgeIntroducedCardFields(rawText, clean, {
+          sourceDoc: 'ingest',
+          start: spanStart,
+          end: spanEnd,
+        }),
+      },
+    });
+    rememberTitle(clean, nuid);
+    createdNuids.push(nuid);
+    return nuid;
+  };
 
   let linkedSvoCount = 0;
   for (const svo of textacy.svoTriples ?? []) {
-    const srcNuid = titleToNuid.get(String(svo.subject ?? '').trim().toLowerCase());
-    const tgtNuid = titleToNuid.get(String(svo.object ?? '').trim().toLowerCase());
+    const srcNuid = ensureEndpoint(svo.subject, svo.spanStart, svo.spanEnd);
+    const tgtNuid = ensureEndpoint(svo.object, svo.spanStart, svo.spanEnd);
     if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
     const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
     const axis = normalizeContainmentAxis(rel);
@@ -1378,6 +1478,8 @@ function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
     };
   }
 
+  const beliefsWritten = commitTextacyBeliefs(textacy, 'ingest');
+
   const focalNuid = getFocalNuid(world);
   const focalCard = world.cards.get(focalNuid);
   const ctx = focalCard
@@ -1396,7 +1498,7 @@ function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
   recordTrace(
     'Textacy + Muninn',
     'ingested',
-    `Ingested ${createdNuids.length} new entities, ${linkedSvoCount} SVO links (-${state.compression.tokenSavingsPct}% tokens).`,
+    `Ingested ${createdNuids.length} new entities, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs (-${state.compression.tokenSavingsPct}% tokens).`,
   );
 
   return { createdNuids, linkedSvoCount, loreExecInfo };
@@ -6989,16 +7091,15 @@ const server = http.createServer(async (req, res) => {
           continue;
         }
 
-        const isChunkedBook = text.length > 20000;
+        const isChunkedBook = text.length > 16000;
         const analysis = isChunkedBook
-          ? analyzeLargeProseInChunks(text, { maxChunkChars: 16000, maxChunks: 12, maxEntities: 60 })
-          : analyzeProseWithTextacy(text);
-        const entityLimit = isChunkedBook ? 60 : 25;
+          ? analyzeLargeProseInChunks(text, { maxChunkChars: 16000, sourceDoc: extracted.name })
+          : analyzeProseWithTextacy(text, { sourceDoc: extracted.name });
         let entityCountForFile = 0;
         const fileTag = `src:${slugifyToken(extracted.name)}`;
 
-        for (const ent of analysis.entities.slice(0, entityLimit)) {
-          const titleKey = ent.name.trim().toLowerCase();
+        for (const ent of analysis.entities) {
+          const titleKey = foldEntityName(ent.name);
           if (!titleKey || seenProseTitles.has(titleKey)) continue;
           seenProseTitles.add(titleKey);
           entityCountForFile += 1;
@@ -7010,6 +7111,11 @@ const server = http.createServer(async (req, res) => {
             content: ent.evidenceSentences.slice(0, 2).join(' ') || text.slice(0, 280),
             fields: {
               ...ent.fields,
+              status: 'provisional',
+              confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
+              source_doc: extracted.name,
+              source_start: String(ent.spanStart ?? -1),
+              source_end: String(ent.spanEnd ?? -1),
               yggdrasil_source_file: extracted.name,
               yggdrasil_confidence: `${Math.round(ent.confidence * 100)}%`,
             },
@@ -7038,7 +7144,26 @@ const server = http.createServer(async (req, res) => {
 
         for (const svo of analysis.svoTriples) {
           rawSvoRelations.push(svo);
+          for (const endpoint of [svo.subject, svo.object]) {
+            const titleKey = foldEntityName(endpoint);
+            if (!titleKey || seenProseTitles.has(titleKey)) continue;
+            seenProseTitles.add(titleKey);
+            entityCountForFile += 1;
+            proseCards.push({
+              title: endpoint,
+              sig: 'CPT',
+              type: 'CPT',
+              tags: ['yggdrasil', fileTag, 'tbd'],
+              content: `Node introduced via edge reference "${endpoint}".`,
+              fields: edgeIntroducedCardFields(text, endpoint, {
+                sourceDoc: extracted.name,
+                start: svo.spanStart,
+                end: svo.spanEnd,
+              }),
+            });
+          }
         }
+        commitTextacyBeliefs(analysis, extracted.name);
 
         fileReports.push({
           name: extracted.name,
@@ -7052,6 +7177,7 @@ const server = http.createServer(async (req, res) => {
             ? {
               chunkCount: analysis.chunkCount,
               sampledChars: analysis.sampledChars,
+              ingestion: analysis.ingestion,
             }
             : {}),
           extractedEntityCount: entityCountForFile,
@@ -7074,18 +7200,22 @@ const server = http.createServer(async (req, res) => {
 
       const world = state.engine.store.getWorld('default');
       const titleToNuid = new Map();
+      const rememberPlannedTitle = (title, nuid) => {
+        const key = foldEntityName(title);
+        if (key) titleToNuid.set(key, nuid);
+      };
       for (const existing of world.cards.values()) {
-        if (!existing.deleted) titleToNuid.set(existing.title.trim().toLowerCase(), existing.nuid);
+        if (!existing.deleted) rememberPlannedTitle(existing.title, existing.nuid);
       }
       for (const pc of plan.cards) {
-        titleToNuid.set(pc.title.trim().toLowerCase(), pc.nuid);
+        rememberPlannedTitle(pc.title, pc.nuid);
       }
 
       const candidateLinks = [];
       const seenLinkKeys = new Set();
       for (const svo of rawSvoRelations) {
-        const srcNuid = titleToNuid.get(svo.subject.trim().toLowerCase());
-        const tgtNuid = titleToNuid.get(svo.object.trim().toLowerCase());
+        const srcNuid = titleToNuid.get(foldEntityName(svo.subject));
+        const tgtNuid = titleToNuid.get(foldEntityName(svo.object));
         if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
         const rel = String(svo.predicate || 'related_to').toLowerCase().replace(/[^a-z0-9_]/g, '_');
         const key = `${srcNuid}|${rel}|${tgtNuid}`;
