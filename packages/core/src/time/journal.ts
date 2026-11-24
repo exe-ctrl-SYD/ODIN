@@ -1443,6 +1443,18 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
       break;
     }
 
+    case 'SurfaceAliasNoted': {
+      const aliasRec = payload.aliasRecord as CoreNuidAliasRecord | undefined;
+      if (aliasRec?.aliasNuid && aliasRec.targetNuid) {
+        const beforeAliases = new Map<string, CoreNuidAliasRecord | undefined>([
+          [aliasRec.aliasNuid, state.nuidAliases.get(aliasRec.aliasNuid) ? cloneAliasRecord(state.nuidAliases.get(aliasRec.aliasNuid)!) : undefined],
+        ]);
+        state.nuidAliases.set(aliasRec.aliasNuid, cloneAliasRecord(aliasRec));
+        recordChangeFromEventSnapshots(state, event, new Map(), [], [], [], beforeAliases, [aliasRec.aliasNuid]);
+      }
+      break;
+    }
+
     case 'McpToolCalled': {
       const rec = payload.audit as CoreMcpToolAuditRecord | undefined;
       if (rec?.tool) {

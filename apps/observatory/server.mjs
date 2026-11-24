@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import v8 from 'node:v8';
 import readline from 'node:readline';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,11 @@ import {
   attachFactRevisionJournal,
   commitIngestedFacts,
   edgeIntroducedCardFields,
+  entityIdentityKey,
   foldEntityName,
+  mentionScope,
+  relateMentionContext,
+  sigCompatibility,
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
   computeCognitiveBspTiling,
@@ -66,6 +71,7 @@ import {
   LocalSemanticIndex,
   analyzeLargeProseInChunks,
   analyzeProseWithTextacy,
+  isJunkEntityName,
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
   expandTraceryGrammar,
@@ -135,7 +141,9 @@ const errorStore = createErrorLogStore({
   maxEntries: 150,
 });
 
-const DATA_ROOT_DIR = path.resolve(__dirname, '../../data');
+const DATA_ROOT_DIR = process.env.ODIN_DATA_DIR
+  ? path.resolve(process.env.ODIN_DATA_DIR)
+  : path.resolve(__dirname, '../../data');
 const SLEEP_TELEMETRY_LOG_PATH = path.resolve(DATA_ROOT_DIR, 'odin-sleep-telemetry.jsonl');
 const MAX_SLEEP_TELEMETRY_MEMORY = 250;
 const sleepTelemetryEvents = [];
@@ -861,6 +869,12 @@ function hydrateVaultFileIntoSession(vaultPath) {
   let migratedLegacyRoot = false;
   const remapRootId = (id) => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
   world.cards.clear();
+  world.nuidAliases.clear();
+  for (const alias of vault.nuidAliases ?? []) {
+    if (!alias?.aliasNuid || !alias?.targetNuid) continue;
+    const targetNuid = remapRootId(alias.targetNuid);
+    world.nuidAliases.set(alias.aliasNuid, { ...alias, targetNuid });
+  }
   for (const c of vault.cards) {
     if (!c || !c.nuid) continue;
     if (c.nuid === LEGACY_ROOT_ANCHOR_NUID) {
@@ -912,6 +926,7 @@ function hydrateVaultFileIntoSession(vaultPath) {
   if (typeof vault.tick === 'number') world.tick = vault.tick;
   if (vault.settings) world.settings = vault.settings;
   state.focalNuid = getFocalNuid(world);
+  resetNuidAllocator();
   return { hydrated: true, migratedLegacyRoot };
 }
 
@@ -1056,24 +1071,56 @@ function classifyUploadedFileSig(fileName, content = '') {
   return classifyTextSigOrFallback(cleanTitle, String(content ?? '').slice(0, 2000), 'REF');
 }
 
+let nuidAllocator = null;
+
+function resetNuidAllocator() {
+  nuidAllocator = null;
+}
+
 function allocateNextNuid(world, worldCode, sig, title, creatorCode = 'SYD') {
-  const registry = new NexusRegistry();
   const markSeq = world.settings.markSet.length > 0 ? world.settings.markSet : ALCHEMICAL_MARKS;
   const safeWorld = String(worldCode ?? 'ODIN').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4).padEnd(3, 'X') || 'ODIN';
   const safeCreator = String(creatorCode ?? 'SYD').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4).padEnd(3, 'X') || 'SYD';
   const safeSig = resolveRecognizedSigil(sig, 'LOR');
   const baseName = String(title ?? 'Node').replace(/\.[A-Za-z0-9]{1,8}$/, '').trim() || String(title ?? 'Node');
-  registry.setWorldMarkSequence(safeWorld, markSeq);
-  for (const card of world.cards.values()) {
-    try { registry.registerExplicit(card.nuid); } catch { }
+  if (!nuidAllocator || nuidAllocator.world !== world) {
+    nuidAllocator = {
+      world,
+      registry: new NexusRegistry(),
+      known: new Set(),
+      issued: [],
+      syncedFp: -1,
+    };
   }
-  for (const retired of world.settings.retiredNuids) {
-    try { registry.registerExplicit(retired); } catch { }
+  const alloc = nuidAllocator;
+  const retired = world.settings.retiredNuids ?? [];
+  const fp = world.cards.size + retired.length + world.nuidAliases.size;
+  const issuedNow = alloc.issued.filter((id) => world.cards.has(id) || retired.includes(id) || world.nuidAliases.has(id));
+  const growthIsOurs = fp === alloc.syncedFp + issuedNow.length && issuedNow.length === alloc.issued.length;
+  if (!growthIsOurs) {
+    for (const card of world.cards.values()) {
+      if (alloc.known.has(card.nuid)) continue;
+      try { alloc.registry.registerExplicit(card.nuid); } catch { /* retired or malformed ids stay out of the pool */ }
+      alloc.known.add(card.nuid);
+    }
+    for (const id of retired) {
+      if (alloc.known.has(id)) continue;
+      try { alloc.registry.registerExplicit(id); } catch { /* ignore */ }
+      alloc.known.add(id);
+    }
+    for (const aliasNuid of world.nuidAliases.keys()) {
+      if (alloc.known.has(aliasNuid)) continue;
+      try { alloc.registry.registerExplicit(aliasNuid); } catch { /* ignore */ }
+      alloc.known.add(aliasNuid);
+    }
   }
-  for (const aliasNuid of world.nuidAliases.keys()) {
-    try { registry.registerExplicit(aliasNuid); } catch { }
-  }
-  return registry.register(safeWorld, safeSig, baseName, safeCreator);
+  alloc.issued = [];
+  alloc.syncedFp = fp;
+  alloc.registry.setWorldMarkSequence(safeWorld, markSeq);
+  const nuid = alloc.registry.register(safeWorld, safeSig, baseName, safeCreator);
+  alloc.known.add(nuid);
+  alloc.issued.push(nuid);
+  return nuid;
 }
 
 function findCardByRef(world, ref) {
@@ -1085,7 +1132,11 @@ function findCardByRef(world, ref) {
   const folded = foldEntityName(clean);
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
-    if (card.nuid.toLowerCase() === low || card.title.trim().toLowerCase() === low || (folded && foldEntityName(card.title) === folded)) {
+    if (
+      card.nuid.toLowerCase() === low ||
+      card.title.trim().toLowerCase() === low ||
+      (folded && foldEntityName(card.title) === folded)
+    ) {
       return card;
     }
   }
@@ -1353,155 +1404,394 @@ function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId,
   };
 }
 
-function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
-  state.rawText = rawText;
+function surfaceFormsOf(ent) {
+  const forms = [];
+  for (const raw of [ent?.name, ...(ent?.aliases ?? [])]) {
+    const clean = String(raw ?? '').trim();
+    if (clean && !forms.includes(clean)) forms.push(clean);
+  }
+  return forms;
+}
+
+function neighboursOfMention(ent) {
+  const neighbours = [];
+  for (const action of ent?.actionsPerformed ?? []) {
+    if (action?.target && !neighbours.includes(action.target)) neighbours.push(action.target);
+  }
+  for (const action of ent?.actionsReceived ?? []) {
+    if (action?.source && !neighbours.includes(action.source)) neighbours.push(action.source);
+  }
+  return neighbours;
+}
+
+function neighboursFromAliasScope(scope) {
+  const head = String(scope ?? '').split(':').slice(1).join(':');
+  if (!head || head === 'none') return [];
+  return head.split('+').filter(Boolean);
+}
+
+function formsRelate(left, right) {
+  const a = entityIdentityKey(left);
+  const b = entityIdentityKey(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aParts = String(left).trim().split(/\s+/);
+  const bParts = String(right).trim().split(/\s+/);
+  if (aParts.length === 1 && bParts.length >= 2 && a === entityIdentityKey(bParts[bParts.length - 1])) return true;
+  if (bParts.length === 1 && aParts.length >= 2 && b === entityIdentityKey(aParts[aParts.length - 1])) return true;
+  return false;
+}
+
+function chooseAliasTarget(world, ent, triples, batchNuids = new Set()) {
+  const forms = surfaceFormsOf(ent);
+  const neighbours = neighboursOfMention(ent);
+  const scope = mentionScope(ent.sig, neighbours);
+  const hits = [];
+  for (const record of world.nuidAliases.values()) {
+    if (record.componentId !== 'mention' || !record.surface) continue;
+    if (!forms.some((form) => formsRelate(form, record.surface))) continue;
+    const card = world.cards.get(record.targetNuid);
+    if (!card || card.deleted) continue;
+    const relation = relateMentionContext(
+      { sig: ent.sig, neighbours },
+      { sig: card.sig, neighbours: neighboursFromAliasScope(record.scope) },
+    );
+    hits.push({ nuid: card.nuid, relation, surface: record.surface });
+  }
+  const sameSurface = [];
+  for (const hit of hits) {
+    const card = world.cards.get(hit.nuid);
+    if (!forms.some((form) => entityIdentityKey(form) === entityIdentityKey(hit.surface))) continue;
+    if (sigCompatibility(ent.sig, card?.sig) === 'conflict') continue;
+    if (!sameSurface.includes(hit.nuid)) sameSurface.push(hit.nuid);
+  }
+  const overlapped = [];
+  for (const hit of hits) {
+    if (hit.relation !== 'support') continue;
+    if (sigCompatibility(ent.sig, world.cards.get(hit.nuid)?.sig) === 'conflict') continue;
+    if (!overlapped.includes(hit.nuid)) overlapped.push(hit.nuid);
+  }
+  if (overlapped.length === 1) return { action: 'attach', nuid: overlapped[0], scope, forms };
+  if (sameSurface.length === 1) {
+    const only = sameSurface[0];
+    const rel = hits.find((hit) => hit.nuid === only);
+    if (rel?.relation === 'conflict' && batchNuids.has(only)) return { action: 'create', scope, forms };
+    return { action: 'attach', nuid: only, scope, forms };
+  }
+  if (sameSurface.length > 1 || overlapped.length > 1) {
+    return { action: 'candidate', nuids: [...new Set([...sameSurface, ...overlapped])], scope, forms };
+  }
+  return { action: 'create', scope, forms };
+}
+
+function noteMentionAliases(actor, batchId, targetNuid, forms, scope) {
+  for (const surface of forms) {
+    state.engine.commands.alias.noteSurface({ actor, batchId, targetNuid, surface, scope });
+  }
+}
+
+function ingestEvidenceLine(ent) {
+  const list = ent.evidenceSentences ?? [];
+  const useful = list.find((sentence) => {
+    const text = String(sentence ?? '').trim();
+    return text.length >= 40 && !/^(?:figure|table|learning objectives|review questions)\b/i.test(text);
+  });
+  return String(useful ?? list[0] ?? '').slice(0, 400);
+}
+
+function ingestCardFields(ent) {
+  const fields = {
+    status: 'provisional',
+    confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
+    source_doc: 'ingest',
+  };
+  if (ent.spanStart >= 0 && ent.spanEnd > ent.spanStart) {
+    fields.source_start = String(ent.spanStart);
+    fields.source_end = String(ent.spanEnd);
+  }
+  const unsure = (ent.mergeCandidates ?? []).filter(
+    (candidate) => candidate.reason !== 'accent-or-case' && candidate.reason !== 'possessive',
+  );
+  if (unsure.length > 0) {
+    fields.merge_candidates = unsure.map((candidate) => `${candidate.name} (${candidate.reason})`).join(' | ');
+  }
+  return fields;
+}
+
+async function rollbackIngestBatch(actor, batchId, createdNuids) {
+  let undone = false;
+  try {
+    const undo = state.engine.commands.change.undo({
+      worldId: 'default',
+      actor,
+      targetId: batchId,
+      cascade: true,
+    });
+    undone = Boolean(undo?.ok);
+  } catch {
+    undone = false;
+  }
+  if (!undone) {
+    for (const nuid of createdNuids) {
+      try {
+        state.engine.commands.card.update({
+          actor,
+          nuid,
+          patch: {
+            tags: ['ingested', 'incomplete'],
+            fields: { ingest_status: 'incomplete', ingest_batch: batchId },
+          },
+        });
+      } catch {
+        // The card may already be gone.
+      }
+    }
+  }
+  resetNuidAllocator();
+  return undone;
+}
+
+async function runIngestion(rawText, { actor = 'creator:odin' } = {}) {
+  state.rawText = rawText.length > 250000 ? rawText.slice(0, 4000) : rawText;
   const world = state.engine.store.getWorld('default');
   const batchId = `ingest-${Date.now().toString(36)}`;
-  const textacy = rawText.length > 16000
-    ? analyzeLargeProseInChunks(rawText, { maxChunkChars: 16000, sourceDoc: 'ingest' })
-    : analyzeProseWithTextacy(rawText, { sourceDoc: 'ingest' });
-  state.textacy = textacy;
-
   const createdNuids = [];
-  const titleToNuid = new Map();
-  const rememberTitle = (title, nuid) => {
-    const key = foldEntityName(title);
-    if (key) titleToNuid.set(key, nuid);
-  };
-  for (const existing of world.cards.values()) {
-    if (!existing.deleted) rememberTitle(existing.title, existing.nuid);
-  }
+  const updatedNuids = [];
+  let arenaMark = null;
+  let beliefsWritten = 0;
+  try {
+    let analyzed = rawText.length > 16000
+      ? analyzeLargeProseInChunks(rawText, { maxChunkChars: 16000, sourceDoc: 'ingest' })
+      : analyzeProseWithTextacy(rawText, { sourceDoc: 'ingest' });
+    const entities = analyzed.entities ?? [];
+    const triples = analyzed.svoTriples ?? [];
+    const sentenceCount = analyzed.sentenceCount ?? 0;
+    const ingestion = analyzed.ingestion ?? null;
+    const loreHint = String(analyzed.loreScriptContext ?? '').slice(0, 4000);
+    analyzed = null;
 
-  for (const ent of textacy.entities) {
-    const titleKey = foldEntityName(ent.name);
-    if (!titleKey || titleToNuid.has(titleKey)) continue;
-    const nuid = allocateNextNuid(world, 'ODIN', ent.sig, ent.name, 'SYD');
-    state.engine.commands.card.create({
-      actor,
-      batchId,
-      mode: 'discovery',
-      card: {
-        nuid,
-        title: ent.name,
-        sig: ent.sig,
-        type: ent.sig,
-        tags: ['ingested', ent.sig.toLowerCase()],
-        content: ent.evidenceSentences[0] ?? '',
-        fields: {
-          ...ent.fields,
-          status: 'provisional',
-          confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
-          source_doc: 'ingest',
-          source_start: String(ent.spanStart ?? -1),
-          source_end: String(ent.spanEnd ?? -1),
-        },
-      },
-    });
-    rememberTitle(ent.name, nuid);
-    createdNuids.push(nuid);
-  }
-
-  const ensureEndpoint = (rawName, spanStart, spanEnd) => {
-    const clean = String(rawName ?? '').trim();
-    const key = foldEntityName(clean);
-    if (!clean || !key) return null;
-    const known = titleToNuid.get(key);
-    if (known) return known;
-    const existing = findCardByRef(world, clean);
-    if (existing) {
-      rememberTitle(existing.title, existing.nuid);
-      return existing.nuid;
-    }
-    const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
-    const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
-    state.engine.commands.card.create({
-      actor,
-      batchId,
-      mode: 'discovery',
-      card: {
-        nuid,
-        title: clean,
-        sig: inferredSig,
-        type: inferredSig,
-        tags: ['ingested', 'tbd', inferredSig.toLowerCase()],
-        content: `Node introduced via edge reference "${clean}".`,
-        fields: edgeIntroducedCardFields(rawText, clean, {
-          sourceDoc: 'ingest',
-          start: spanStart,
-          end: spanEnd,
-        }),
-      },
-    });
-    rememberTitle(clean, nuid);
-    createdNuids.push(nuid);
-    return nuid;
-  };
-
-  let linkedSvoCount = 0;
-  for (const svo of textacy.svoTriples ?? []) {
-    const srcNuid = ensureEndpoint(svo.subject, svo.spanStart, svo.spanEnd);
-    const tgtNuid = ensureEndpoint(svo.object, svo.spanStart, svo.spanEnd);
-    if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
-    const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
-    const axis = normalizeContainmentAxis(rel);
-    if (hasDuplicateLink(world, srcNuid, tgtNuid, rel, 'forward', axis)) continue;
-    state.engine.commands.link.create({
-      actor,
-      batchId,
-      mode: 'discovery',
-      link: {
-        id: makeUniqueLinkId('lnk-svo'),
-        sourceNuid: srcNuid,
-        targetNuid: tgtNuid,
-        relationshipType: rel,
-        direction: 'forward',
-        axis,
-        isBidirectional: false,
-      },
-    });
-    linkedSvoCount += 1;
-  }
-
-  // Also execute & materialize any inline LoreScript v5.0 directives or explicit >>rel>> edges
-  let loreExecInfo = null;
-  if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
-    const core = createUnifiedCognitiveCore();
-    core.syncFromEngine(state.engine, 'default');
-    const exec = core.executeLoreScriptProgram(rawText, { commitConcepts: false });
-    const mat = applyLoreScriptFromEntry(core, exec, { actor, batchId, source: rawText, speculative: true });
-    loreExecInfo = {
-      conceptsCommitted: mat.conceptsCommitted.length,
-      persistedEdges: mat.persistedEdges,
-      createdCardNuids: mat.createdCardNuids,
-      skipped: mat.skipped,
-      reason: mat.reason,
+    state.textacy = {
+      sentenceCount,
+      ingestion,
+      entityCount: entities.length,
+      svoCount: triples.length,
     };
+
+    const failAfter = Number(process.env.ODIN_INGEST_FAIL_AFTER ?? '');
+    let createdSinceYield = 0;
+    const batchNuids = new Set();
+    for (const ent of entities) {
+      if (!ent?.name || isJunkEntityName(ent.name)) continue;
+      const evidence = ingestEvidenceLine(ent);
+      const fields = ingestCardFields(ent);
+      const decision = chooseAliasTarget(world, ent, triples, batchNuids);
+      if (decision.action === 'candidate') {
+        const names = decision.nuids.map((nuid) => world.cards.get(nuid)?.title).filter(Boolean);
+        fields.merge_candidates = [...names, fields.merge_candidates].filter(Boolean).join(' | ');
+      }
+      if (decision.action === 'attach') {
+        const existing = world.cards.get(decision.nuid);
+        if (existing && !existing.deleted) {
+          const existingTokens = String(existing.title ?? '').split(/\s+/).filter(Boolean).length;
+          const nextTokens = String(ent.name).split(/\s+/).filter(Boolean).length;
+          const nextTitle = nextTokens > existingTokens ? ent.name : existing.title;
+          const hasSpan = Number(existing.fields?.source_start ?? -1) >= 0;
+          const nextFields = {
+            ...fields,
+            mention_count: String(Number(existing.fields?.mention_count ?? 1) + 1),
+          };
+          if (hasSpan) {
+            nextFields.source_start = String(existing.fields.source_start);
+            nextFields.source_end = String(existing.fields.source_end);
+          }
+          state.engine.commands.card.update({
+            actor,
+            nuid: existing.nuid,
+            batchId,
+            mode: 'discovery',
+            patch: {
+              title: nextTitle,
+              content: existing.content ? existing.content : evidence,
+              fields: nextFields,
+            },
+          });
+          noteMentionAliases(actor, batchId, existing.nuid, [nextTitle, ...decision.forms], decision.scope);
+          batchNuids.add(existing.nuid);
+          if (!updatedNuids.includes(existing.nuid)) updatedNuids.push(existing.nuid);
+          continue;
+        }
+      }
+      const nuid = allocateNextNuid(world, 'ODIN', ent.sig, ent.name, 'SYD');
+      state.engine.commands.card.create({
+        actor,
+        batchId,
+        mode: 'discovery',
+        card: {
+          nuid,
+          title: ent.name,
+          sig: ent.sig,
+          type: ent.sig,
+          tags: ['ingested', String(ent.sig ?? 'cpt').toLowerCase()],
+          content: evidence,
+          fields,
+        },
+      });
+      noteMentionAliases(actor, batchId, nuid, decision.forms, decision.scope);
+      batchNuids.add(nuid);
+      createdNuids.push(nuid);
+      createdSinceYield += 1;
+      if (Number.isFinite(failAfter) && failAfter > 0 && createdNuids.length >= failAfter) {
+        throw new Error(`Ingest stopped after ${createdNuids.length} cards`);
+      }
+      if (createdSinceYield >= 200) {
+        createdSinceYield = 0;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    const ensureEndpoint = (rawName, otherName, spanStart, spanEnd) => {
+      const clean = String(rawName ?? '').trim();
+      if (!clean || isJunkEntityName(clean)) return null;
+      const stub = {
+        name: clean,
+        sig: 'CPT',
+        aliases: [],
+        actionsPerformed: otherName ? [{ target: otherName }] : [],
+      };
+      const decision = chooseAliasTarget(world, stub, [], batchNuids);
+      if (decision.action === 'attach') return decision.nuid;
+      const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
+      const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
+      state.engine.commands.card.create({
+        actor,
+        batchId,
+        mode: 'discovery',
+        card: {
+          nuid,
+          title: clean,
+          sig: inferredSig,
+          type: inferredSig,
+          tags: ['ingested', 'tbd', inferredSig.toLowerCase()],
+          content: `Node introduced via edge reference "${clean}".`,
+          fields: edgeIntroducedCardFields(rawText, clean, {
+            sourceDoc: 'ingest',
+            start: spanStart,
+            end: spanEnd,
+          }),
+        },
+      });
+      noteMentionAliases(actor, batchId, nuid, [clean], decision.scope);
+      batchNuids.add(nuid);
+      createdNuids.push(nuid);
+      return nuid;
+    };
+
+    let linkedSvoCount = 0;
+    for (const svo of triples) {
+      const srcNuid = ensureEndpoint(svo.subject, svo.object, svo.spanStart, svo.spanEnd);
+      const tgtNuid = ensureEndpoint(svo.object, svo.subject, svo.spanStart, svo.spanEnd);
+      if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
+      const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+      const axis = normalizeContainmentAxis(rel);
+      if (hasDuplicateLink(world, srcNuid, tgtNuid, rel, 'forward', axis)) continue;
+      state.engine.commands.link.create({
+        actor,
+        batchId,
+        mode: 'discovery',
+        link: {
+          id: makeUniqueLinkId('lnk-svo'),
+          sourceNuid: srcNuid,
+          targetNuid: tgtNuid,
+          relationshipType: rel,
+          direction: 'forward',
+          axis,
+          isBidirectional: false,
+        },
+      });
+      linkedSvoCount += 1;
+    }
+
+    let loreExecInfo = null;
+    if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
+      const core = createUnifiedCognitiveCore();
+      core.syncFromEngine(state.engine, 'default');
+      const exec = core.executeLoreScriptProgram(rawText, { commitConcepts: false });
+      const mat = applyLoreScriptFromEntry(core, exec, { actor, batchId, source: rawText, speculative: true });
+      loreExecInfo = {
+        conceptsCommitted: mat.conceptsCommitted.length,
+        persistedEdges: mat.persistedEdges,
+        createdCardNuids: mat.createdCardNuids,
+        skipped: mat.skipped,
+        reason: mat.reason,
+      };
+    }
+
+    const beliefSource = {
+      entities: entities.map((ent) => ({
+        name: ent.name,
+        confidence: ent.confidence,
+        spanStart: ent.spanStart,
+        spanEnd: ent.spanEnd,
+      })),
+      svoTriples: triples.map((svo) => ({
+        subject: svo.subject,
+        object: svo.object,
+        predicate: svo.predicate,
+        confidence: svo.confidence,
+        spanStart: svo.spanStart,
+        spanEnd: svo.spanEnd,
+      })),
+    };
+    let factsWithSpan = 0;
+    const factsTotal = beliefSource.entities.length + beliefSource.svoTriples.length;
+    for (const row of [...beliefSource.entities, ...beliefSource.svoTriples]) {
+      if (row.spanStart >= 0 && row.spanEnd > row.spanStart) factsWithSpan += 1;
+    }
+    arenaMark = ensureFactBeliefStore().checkpoint();
+    beliefsWritten = commitTextacyBeliefs(beliefSource, 'ingest');
+
+    const focalNuid = getFocalNuid(world);
+    const focalCard = world.cards.get(focalNuid);
+    const ctx = focalCard && rawText.length <= 80000
+      ? state.engine.queries.context.loreContext({
+        focalNuid,
+        observer: 'creator:odin',
+        role: 'creator',
+        purpose: 'writing',
+      })
+      : { text: '' };
+
+    state.compression = computeCompressionMetrics(rawText.length > 80000 ? rawText.slice(0, 8000) : rawText, ctx.text, loreHint);
+    state.stage = 'ingested';
+    syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
+
+    const cardsWithSpan = [...world.cards.values()].filter((card) => !card.deleted && Number(card.fields?.source_start ?? -1) >= 0).length;
+    recordTrace(
+      'Textacy + Muninn',
+      'ingested',
+      `Ingested ${createdNuids.length} new entities, updated ${updatedNuids.length}, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs (-${state.compression.tokenSavingsPct}% tokens).`,
+    );
+
+    return {
+      createdNuids,
+      updatedNuids,
+      linkedSvoCount,
+      loreExecInfo,
+      beliefsWritten,
+      factsTotal,
+      factsWithSpan,
+      cardsWithSpan,
+      sentenceCount,
+      ingestion,
+    };
+  } catch (err) {
+    const undone = await rollbackIngestBatch(actor, batchId, createdNuids);
+    if (arenaMark && state.factArena?.rollback) {
+      try { state.factArena.rollback(arenaMark); } catch { /* the belief table is best-effort */ }
+    }
+    if (err && typeof err === 'object') err.ingestRolledBack = undone;
+    throw err;
   }
-
-  const beliefsWritten = commitTextacyBeliefs(textacy, 'ingest');
-
-  const focalNuid = getFocalNuid(world);
-  const focalCard = world.cards.get(focalNuid);
-  const ctx = focalCard
-    ? state.engine.queries.context.loreContext({
-      focalNuid,
-      observer: 'creator:odin',
-      role: 'creator',
-      purpose: 'writing',
-    })
-    : { text: '' };
-
-  state.compression = computeCompressionMetrics(rawText, ctx.text, textacy.loreScriptContext);
-  state.stage = 'ingested';
-  syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
-
-  recordTrace(
-    'Textacy + Muninn',
-    'ingested',
-    `Ingested ${createdNuids.length} new entities, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs (-${state.compression.tokenSavingsPct}% tokens).`,
-  );
-
-  return { createdNuids, linkedSvoCount, loreExecInfo };
 }
 
 function buildWorldTelemetry() {
@@ -1701,10 +1991,11 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     textacy: state.textacy
       ? {
         sentenceCount: state.textacy.sentenceCount,
-        svoTriples: state.textacy.svoTriples,
-        keyterms: state.textacy.keyterms.slice(0, 8),
-        entities: state.textacy.entities.map((e) => ({ name: e.name, sig: e.sig, sigLabel: e.sigLabel, confidence: e.confidence })),
-        loreScriptContext: state.textacy.loreScriptContext,
+        ingestion: state.textacy.ingestion ?? null,
+        svoTriples: state.textacy.svoTriples ?? [],
+        keyterms: (state.textacy.keyterms ?? []).slice(0, 8),
+        entities: (state.textacy.entities ?? []).map((e) => ({ name: e.name, sig: e.sig, sigLabel: e.sigLabel, confidence: e.confidence })),
+        loreScriptContext: state.textacy.loreScriptContext ?? '',
       }
       : null,
     compression: state.compression,
@@ -1745,7 +2036,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       heapUsedMB,
       heapTotalMB,
       rssMB,
-      heapCapMB: 96,
+      heapCapMB: Math.round(v8.getHeapStatistics().heap_size_limit / (1024 * 1024)),
       uptimeSec: Math.round(process.uptime()),
       totalCards: cards.length,
       totalLinks: links.length,
@@ -6138,7 +6429,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.focalNuid === 'string' && body.focalNuid.trim()) {
         state.focalNuid = body.focalNuid.trim();
       }
-      const ingestResult = runIngestion(rawText, { actor: observer });
+      const ingestResult = await runIngestion(rawText, { actor: observer });
       harvestWhispersFromText(rawText, { maxNew: 10, observer });
       harvestTbdFieldWhispers(observer, role, 10);
       persistPersonalVault();
@@ -10500,6 +10791,38 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
-});
+export function resetIngestSession() {
+  state = createCleanVaultSession();
+  resetNuidAllocator();
+}
+
+export function mentionAliases() {
+  const world = state.engine.store.getWorld('default');
+  return [...world.nuidAliases.values()]
+    .filter((alias) => alias.componentId === 'mention')
+    .map((alias) => ({
+      surface: alias.surface,
+      scope: alias.scope,
+      targetNuid: alias.targetNuid,
+      mark: alias.mark,
+    }));
+}
+
+export function vaultCardTitles() {
+  const world = state.engine.store.getWorld('default');
+  return [...world.cards.values()].filter((card) => !card.deleted).map((card) => ({
+    nuid: card.nuid,
+    title: card.title,
+    sig: card.sig,
+    tags: card.tags,
+    fields: card.fields,
+  }));
+}
+
+export { runIngestion };
+
+if (process.env.ODIN_NO_LISTEN !== '1') {
+  server.listen(PORT, HOST, () => {
+    console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
+  });
+}

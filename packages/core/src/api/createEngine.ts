@@ -97,6 +97,7 @@ import {
 import { detectLoreScriptVersion, evaluateLoreScript } from '../lorescript/loreScriptRuleset';
 import { parseLoreScript } from '../lorescript/parseLoreScript';
 import { resolveSigil, tryParseUID } from '../cards/nuid';
+import { surfaceAliasKey } from '../cognition/nameFold';
 import {
   LORE_ENTRY_FLAGS,
   LORE_TEMPLATE_CATEGORIES,
@@ -1492,6 +1493,55 @@ export function createEngine(options: CreateEngineOptions = {}) {
         recordChangeFromEventSnapshots(world, envelope, beforeCards, [updated.nuid], [], []);
         world.ecsStateCache = null;
         return updated;
+      },
+    },
+
+    alias: {
+      noteSurface(params: {
+        worldId?: string;
+        actor: string;
+        targetNuid: string;
+        surface: string;
+        scope: string;
+        batchId?: string;
+      }): CoreNuidAliasRecord | null {
+        const worldId = params.worldId ?? 'default';
+        const world = store.getWorld(worldId);
+        const surface = String(params.surface ?? '').trim();
+        const scope = String(params.scope ?? '').trim();
+        const target = world.cards.get(params.targetNuid);
+        if (!surface || !scope || !target || target.deleted) return null;
+        const aliasNuid = surfaceAliasKey(scope, surface);
+        const existing = world.nuidAliases.get(aliasNuid);
+        if (existing?.targetNuid === target.nuid && existing.surface === surface) return existing;
+        if (existing && existing.targetNuid !== target.nuid) return null;
+        const parsed = tryParseUID(target.nuid);
+        const record: CoreNuidAliasRecord = {
+          aliasNuid,
+          targetNuid: target.nuid,
+          componentId: 'mention',
+          mark: parsed?.mark ?? 'FE',
+          surface,
+          scope,
+        };
+        const beforeAliases = new Map<string, CoreNuidAliasRecord | undefined>([
+          [aliasNuid, existing ? cloneAliasRecord(existing) : undefined],
+        ]);
+        world.nuidAliases.set(aliasNuid, cloneAliasRecord(record));
+        const envelope = journal.append({
+          worldId,
+          tick: advanceWorldTick(worldId),
+          type: 'SurfaceAliasNoted',
+          actor: params.actor,
+          payload: {
+            aliasRecord: record,
+            ...(params.batchId ? { batchId: params.batchId } : {}),
+            mode: 'discovery',
+          },
+        });
+        recordChangeFromEventSnapshots(world, envelope, new Map(), [], [], [], beforeAliases, [aliasNuid]);
+        world.ecsStateCache = null;
+        return record;
       },
     },
 
