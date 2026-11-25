@@ -192,6 +192,8 @@ export function analyzeCognitiveNodeRole(input: {
   lexicon: YggdrasilLexicalGraph;
   links?: readonly CoreLinkRecord[];
   whispers?: readonly CoreWhisperRecord[];
+  precomputedDegree?: number;
+  precomputedWhisperCount?: number;
 }): CognitiveNodeRoleProfile {
   const { card, synset, lexicon } = input;
   const links = input.links ?? [];
@@ -208,9 +210,12 @@ export function analyzeCognitiveNodeRole(input: {
     : { text: synset?.gloss ?? '', tbdCount: synset?.status === 'tbd' ? 1 : 0 };
   const combinedBody = `${cardProse} ${synset?.gloss ?? ''}`.trim();
 
-  const activeWhisperCount = card
-    ? whispers.filter((w) => !w.dismissed && w.targetNuid === card.nuid).length
-    : 0;
+  const activeWhisperCount =
+    input.precomputedWhisperCount !== undefined
+      ? input.precomputedWhisperCount
+      : card
+        ? whispers.filter((w) => !w.dismissed && w.targetNuid === card.nuid).length
+        : 0;
   const tbdCount = rawTbd + activeWhisperCount;
 
   const cls = classifyEntitySig({
@@ -269,7 +274,9 @@ export function analyzeCognitiveNodeRole(input: {
   }
 
   let degreeCentrality = 0;
-  if (card) {
+  if (input.precomputedDegree !== undefined) {
+    degreeCentrality = input.precomputedDegree;
+  } else if (card) {
     for (const l of links) {
       if (l.sourceNuid === card.nuid || l.targetNuid === card.nuid) {
         degreeCentrality += 1;
@@ -426,11 +433,40 @@ export function discoverSynthesizableClusters(input: {
       (!selectedSet || selectedSet.has(c.nuid)),
   );
 
+  // Pre-index degree and active whisper counts in O(E + W) to avoid O(V * E) scans on large vaults
+  const degreeByNuid = new Map<string, number>();
+  for (const l of input.links) {
+    degreeByNuid.set(l.sourceNuid, (degreeByNuid.get(l.sourceNuid) ?? 0) + 1);
+    degreeByNuid.set(l.targetNuid, (degreeByNuid.get(l.targetNuid) ?? 0) + 1);
+  }
+  const whisperCountByNuid = new Map<string, number>();
+  for (const w of input.whispers ?? []) {
+    if (!w.dismissed && w.targetNuid) {
+      whisperCountByNuid.set(w.targetNuid, (whisperCountByNuid.get(w.targetNuid) ?? 0) + 1);
+    }
+  }
+
+  let candidateCards = activeCards;
+  if (!selectedSet && activeCards.length > 120) {
+    const scored = activeCards.map((c) => {
+      const deg = degreeByNuid.get(c.nuid) ?? 0;
+      const wCnt = whisperCountByNuid.get(c.nuid) ?? 0;
+      let hasTbd = 0;
+      if (c.content && c.content.includes('[TBD')) hasTbd = 1;
+      return {
+        card: c,
+        priority: deg * 3 + hasTbd * 2 + wCnt * 2,
+      };
+    });
+    scored.sort((a, b) => b.priority - a.priority || a.card.nuid.localeCompare(b.card.nuid));
+    candidateCards = scored.slice(0, 120).map((s) => s.card);
+  }
+
   // If the vault has fewer than 2 non-root cards, supplement with top domain Yggdrasil synsets
   const profiles: CognitiveNodeRoleProfile[] = [];
   const seenSynIds = new Set<string>();
 
-  for (const card of activeCards) {
+  for (const card of candidateCards) {
     const synId =
       typeof card.fields?.cpt_synset_id === 'string'
         ? card.fields.cpt_synset_id.trim().toLowerCase()
@@ -442,8 +478,8 @@ export function discoverSynthesizableClusters(input: {
         card,
         synset: pairedSyn,
         lexicon,
-        links: input.links,
-        whispers: input.whispers,
+        precomputedDegree: degreeByNuid.get(card.nuid) ?? 0,
+        precomputedWhisperCount: whisperCountByNuid.get(card.nuid) ?? 0,
       }),
     );
   }

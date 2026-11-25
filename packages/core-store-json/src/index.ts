@@ -3,9 +3,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  CATALOG_V2,
   InMemoryJournalStore,
   createEngine,
   evaluateLoreScript,
@@ -13,12 +14,17 @@ import {
   rebuildWorldProjectionFromJournal,
   resolveSigil,
   verifyJournalHashChain,
+  type ChangeLogEntry,
   type CoreCardRecord,
+  type CoreFieldMeta,
   type CoreLinkRecord,
+  type CoreNodeBoundary,
   type CoreNuidAliasRecord,
   type CoreWhisperRecord,
   type CoreWorldSettings,
   type CoreWorldState,
+  type ContainmentAxis,
+  type EdgeDirection,
   type EpistemicEventRecord,
   type EpisodicMemoryRecord,
   type JournalEventEnvelope,
@@ -28,6 +34,47 @@ import {
   type RegisteredActionRecord,
   type YggdrasilLexiconSnapshot,
 } from '@workspace/core';
+
+function writeFileAtomicSync(filePath: string, content: string): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup error
+    }
+    throw err;
+  }
+}
+
+function quarantineCorruptJsonSync(resolvedPath: string): void {
+  try {
+    if (!fs.existsSync(resolvedPath)) return;
+    const raw = fs.readFileSync(resolvedPath, 'utf8');
+    if (!raw.trim()) return;
+    const backup = `${resolvedPath}.corrupt.${Date.now()}`;
+    fs.copyFileSync(resolvedPath, backup);
+  } catch {
+    // ignore backup failure
+  }
+}
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -146,7 +193,10 @@ export interface EntryRecord {
   deckSlotIndex: number | null;
   sourceEntryId: number | null;
   fields: Record<string, any>;
+  fieldMeta?: Record<string, CoreFieldMeta>;
   components?: Record<string, any>;
+  selfUnawareFields?: string[];
+  boundary?: CoreNodeBoundary;
   version: number;
   deletedAt: string | null;
   isPlacedOnTabletop: boolean;
@@ -162,6 +212,10 @@ export interface ConnectionRecord {
   targetId: number;
   type: string;
   label: string;
+  direction?: EdgeDirection;
+  axis?: ContainmentAxis;
+  weightMilli?: number;
+  isSecret?: boolean;
   isBidirectional: boolean;
   routing?: 'curved' | 'squared' | 'straight';
   lineStyle?: 'solid' | 'dashed' | 'dotted' | 'double';
@@ -551,12 +605,12 @@ export class LoreDatabase {
 
     const rawNuid = String(
       entry.fields?.nexus_uid ||
-        nexusUid({
-          id: entry.id,
-          title: entry.title ?? '',
-          type: entry.type ?? 'CHA',
-          fields: entry.fields,
-        }),
+      nexusUid({
+        id: entry.id,
+        title: entry.title ?? '',
+        type: entry.type ?? 'CHA',
+        fields: entry.fields,
+      }),
     );
 
     const owner = this.coreNuidToEntryId.get(rawNuid);
@@ -580,7 +634,10 @@ export class LoreDatabase {
       tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
       content: entry.content ?? '',
       fields: { ...(entry.fields ?? {}) },
+      ...(entry.fieldMeta ? { fieldMeta: { ...entry.fieldMeta } } : {}),
       ...(entry.components !== undefined ? { components: JSON.parse(JSON.stringify(entry.components)) } : {}),
+      ...(entry.selfUnawareFields ? { selfUnawareFields: [...entry.selfUnawareFields] } : {}),
+      ...(entry.boundary ? { boundary: { ...entry.boundary } } : {}),
       parentPlaceNuid: typeof parentRaw === 'string' && parentRaw.trim() ? parentRaw : null,
       factionId: typeof factionRaw === 'string' && factionRaw.trim() ? factionRaw : null,
       version: entry.version ?? 1,
@@ -596,8 +653,11 @@ export class LoreDatabase {
       sourceNuid: src,
       targetNuid: tgt,
       relationshipType: conn.type || 'lore',
+      ...(conn.direction ? { direction: conn.direction } : {}),
+      ...(conn.axis ? { axis: conn.axis } : {}),
+      ...(conn.weightMilli !== undefined ? { weightMilli: conn.weightMilli } : {}),
       isBidirectional: Boolean(conn.isBidirectional),
-      isSecret: false,
+      isSecret: Boolean(conn.isSecret),
     };
   }
 
@@ -780,9 +840,8 @@ export class LoreDatabase {
       nextCinematicSceneId: this.nextCinematicSceneId,
     };
     try {
-      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-      fs.writeFileSync(this.dbPath, JSON.stringify(state, null, 2));
-      fs.writeFileSync(this.journalPath, this.journalStore.exportJson(this.worldId));
+      writeFileAtomicSync(this.dbPath, JSON.stringify(state, null, 2));
+      writeFileAtomicSync(this.journalPath, this.journalStore.exportJson(this.worldId));
     } catch (e) {
       console.error('Failed to save state to local_database.json', e);
     }
@@ -949,6 +1008,10 @@ export class LoreDatabase {
   }
 
   private loadCatalog(): void {
+    if (CATALOG_V2 && Array.isArray(CATALOG_V2.types)) {
+      this.catalogPayload = CATALOG_V2;
+      return;
+    }
     const candidatePaths = [
       path.resolve(process.cwd(), 'packages/core/src/cards/toolkit-catalog.v2.json'),
       path.resolve(MODULE_DIR, '../../core/src/cards/toolkit-catalog.v2.json'),
@@ -1607,6 +1670,9 @@ export class LoreDatabase {
       sourceEntryId: data.sourceEntryId ?? null,
       fields,
       ...(data.components !== undefined ? { components: JSON.parse(JSON.stringify(data.components)) } : {}),
+      ...(data.fieldMeta !== undefined ? { fieldMeta: JSON.parse(JSON.stringify(data.fieldMeta)) } : {}),
+      ...(data.selfUnawareFields !== undefined ? { selfUnawareFields: [...data.selfUnawareFields] } : {}),
+      ...(data.boundary !== undefined ? { boundary: { ...data.boundary } } : {}),
       version: 1,
       deletedAt: null,
       isPlacedOnTabletop: data.isPlacedOnTabletop ?? true,
@@ -2817,12 +2883,28 @@ export function getDatabase(worldId: string = 'default', options?: LoreDatabaseO
   return dbInstances.get(worldId)!;
 }
 
-export const db = getDatabase('default');
+export const db: LoreDatabase = new Proxy({} as LoreDatabase, {
+  get(_target, prop) {
+    const inst = getDatabase('default');
+    const val = Reflect.get(inst, prop, inst);
+    return typeof val === 'function' ? val.bind(inst) : val;
+  },
+  set(_target, prop, value) {
+    return Reflect.set(getDatabase('default'), prop, value);
+  },
+  has(_target, prop) {
+    return Reflect.has(getDatabase('default'), prop);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getDatabase('default'));
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(getDatabase('default'), prop);
+  },
+});
 
 export function saveMimirMemoryToDisk(filePath: string, snapshot: MimirMemorySnapshot): void {
-  const resolved = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, JSON.stringify(snapshot, null, 2), 'utf8');
+  writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
 }
 
 export function loadMimirMemoryFromDisk(filePath: string): MimirMemorySnapshot | null {
@@ -2841,14 +2923,17 @@ export function loadMimirMemoryFromDisk(filePath: string): MimirMemorySnapshot |
     }
     return null;
   } catch {
+    quarantineCorruptJsonSync(resolved);
     return null;
   }
 }
 
 export function saveYggdrasilLexiconToDisk(filePath: string, snapshot: YggdrasilLexiconSnapshot): void {
-  const resolved = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, JSON.stringify(snapshot, null, 2), 'utf8');
+  const payload =
+    snapshot.synsets.length > 1000
+      ? JSON.stringify(snapshot)
+      : JSON.stringify(snapshot, null, 2);
+  writeFileAtomicSync(filePath, payload);
 }
 
 export function loadYggdrasilLexiconFromDisk(filePath: string): YggdrasilLexiconSnapshot | null {
@@ -2861,6 +2946,7 @@ export function loadYggdrasilLexiconFromDisk(filePath: string): YggdrasilLexicon
     }
     return null;
   } catch {
+    quarantineCorruptJsonSync(resolved);
     return null;
   }
 }
@@ -2876,6 +2962,8 @@ export interface WorldVaultSnapshot {
   epistemicEvents: EpistemicEventRecord[];
   memories: EpisodicMemoryRecord[];
   whispers?: CoreWhisperRecord[];
+  dismissedWhisperIds?: string[];
+  recentChanges?: ChangeLogEntry[];
   nuidAliases?: CoreNuidAliasRecord[];
   actions?: RegisteredActionRecord[];
 }
@@ -2891,9 +2979,16 @@ export function filterColdCards(cards: readonly CoreCardRecord[]): CoreCardRecor
 }
 
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
-  const resolved = path.resolve(filePath);
-  const dir = path.dirname(resolved);
-  fs.mkdirSync(dir, { recursive: true });
+  const activeWhispers: CoreWhisperRecord[] = [];
+  const dismissedWhisperIds: string[] = [];
+  for (const w of world.whispers.values()) {
+    if (!w) continue;
+    if (w.dismissed) {
+      dismissedWhisperIds.push(w.id);
+    } else {
+      activeWhispers.push(w);
+    }
+  }
   const snapshot: WorldVaultSnapshot = {
     version: 1,
     savedAt: new Date().toISOString(),
@@ -2904,13 +2999,14 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     links: world.links,
     epistemicEvents: world.epistemicEvents,
     memories: world.memories,
-    whispers: Array.from(world.whispers.values()).filter((w) => !w.dismissed).slice(-200),
+    whispers: activeWhispers.slice(-500),
+    ...(dismissedWhisperIds.length > 0 ? { dismissedWhisperIds: dismissedWhisperIds.slice(-1000) } : {}),
+    ...(world.changes.length > 0 ? { recentChanges: world.changes.slice(-100) } : {}),
     ...(world.nuidAliases.size > 0 ? { nuidAliases: Array.from(world.nuidAliases.values()) } : {}),
     ...(world.actions && world.actions.size > 0 ? { actions: Array.from(world.actions.values()) } : {}),
   };
-  const tmpPath = `${resolved}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
-  fs.renameSync(tmpPath, resolved);
+  const useCompact = snapshot.cards.length > 500 || snapshot.links.length > 1000;
+  writeFileAtomicSync(filePath, useCompact ? JSON.stringify(snapshot) : JSON.stringify(snapshot, null, 2));
 }
 
 export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | null {
@@ -2929,6 +3025,7 @@ export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | n
     }
     return null;
   } catch {
+    quarantineCorruptJsonSync(resolved);
     return null;
   }
 }
@@ -2936,6 +3033,15 @@ export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | n
 // ── Fractal Subject Workspaces (Save / Load / New from Template or Blank) ────
 
 export type WorkspaceLexiconMode = 'seeded-9pos' | 'minimal-glue' | 'clone-current';
+
+export interface FractalWorkspaceCachedStats {
+  cardCount: number;
+  linkCount: number;
+  synsetCount: number;
+  whisperCount: number;
+  refineryCount: number;
+  savedAtMs: number;
+}
 
 export interface FractalWorkspaceManifest {
   version: 1;
@@ -2947,6 +3053,7 @@ export interface FractalWorkspaceManifest {
   createdAt: string;
   updatedAt: string;
   notes?: string;
+  cachedStats?: FractalWorkspaceCachedStats;
 }
 
 export interface WorkspaceTemplateAnchorCard {
@@ -3250,11 +3357,7 @@ export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string):
 }
 
 export function saveWorkspaceManifest(manifestPath: string, manifest: FractalWorkspaceManifest): void {
-  const resolved = path.resolve(manifestPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const tmpPath = `${resolved}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2), 'utf8');
-  fs.renameSync(tmpPath, resolved);
+  writeFileAtomicSync(manifestPath, JSON.stringify(manifest, null, 2));
 }
 
 export function loadWorkspaceManifest(manifestPath: string): FractalWorkspaceManifest | null {
@@ -3271,18 +3374,85 @@ export function loadWorkspaceManifest(manifestPath: string): FractalWorkspaceMan
   }
 }
 
-function inspectWorkspaceStats(paths: FractalWorkspacePaths): {
+export function countNonEmptyLinesFast(filePath: string): number {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return 0;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(resolved, 'r');
+    const buf = Buffer.allocUnsafe(65536);
+    let count = 0;
+    let hasNonWsOnLine = false;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      for (let i = 0; i < bytesRead; i += 1) {
+        const b = buf[i];
+        if (b === 10) {
+          if (hasNonWsOnLine) count += 1;
+          hasNonWsOnLine = false;
+        } else if (b !== 13 && b !== 32 && b !== 9) {
+          hasNonWsOnLine = true;
+        }
+      }
+    }
+    if (hasNonWsOnLine) count += 1;
+    return count;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+function maxExistingMtimeMs(filePaths: readonly string[]): number {
+  let maxMs = 0;
+  for (const fp of filePaths) {
+    try {
+      if (fs.existsSync(fp)) {
+        const st = fs.statSync(fp);
+        if (st.mtimeMs > maxMs) maxMs = st.mtimeMs;
+      }
+    } catch {
+      // ignore stat failure
+    }
+  }
+  return maxMs;
+}
+
+function inspectWorkspaceStats(
+  paths: FractalWorkspacePaths,
+  manifest?: FractalWorkspaceManifest | null,
+): {
   cardCount: number;
   linkCount: number;
   synsetCount: number;
   whisperCount: number;
   refineryCount: number;
 } {
+  const cached = manifest?.cachedStats;
+  if (cached && Number.isFinite(cached.savedAtMs)) {
+    const newestFileMs = maxExistingMtimeMs([paths.vaultPath, paths.lexiconPath, paths.refineryPath]);
+    if (cached.savedAtMs >= newestFileMs) {
+      return {
+        cardCount: cached.cardCount,
+        linkCount: cached.linkCount,
+        synsetCount: cached.synsetCount,
+        whisperCount: cached.whisperCount,
+        refineryCount: cached.refineryCount,
+      };
+    }
+  }
   let cardCount = 0;
   let linkCount = 0;
   let whisperCount = 0;
   let synsetCount = 0;
-  let refineryCount = 0;
   const vault = loadWorldVaultFromDisk(paths.vaultPath);
   if (vault) {
     cardCount = (vault.cards ?? []).filter((c) => !c.deleted).length;
@@ -3293,14 +3463,7 @@ function inspectWorkspaceStats(paths: FractalWorkspacePaths): {
   if (lex) {
     synsetCount = (lex.synsets ?? []).length;
   }
-  if (fs.existsSync(paths.refineryPath)) {
-    try {
-      const txt = fs.readFileSync(paths.refineryPath, 'utf8');
-      refineryCount = txt.split('\n').filter((line) => line.trim().length > 0).length;
-    } catch {
-      refineryCount = 0;
-    }
-  }
+  const refineryCount = countNonEmptyLinesFast(paths.refineryPath);
   return { cardCount, linkCount, synsetCount, whisperCount, refineryCount };
 }
 
@@ -3310,7 +3473,7 @@ export function listFractalWorkspaces(dataRootDir: string): FractalWorkspaceSumm
 
   const defaultPaths = resolveWorkspacePaths(resolvedRoot, 'default');
   const defaultManifest = loadWorkspaceManifest(defaultPaths.manifestPath);
-  const defaultStats = inspectWorkspaceStats(defaultPaths);
+  const defaultStats = inspectWorkspaceStats(defaultPaths, defaultManifest);
   const nowIso = new Date().toISOString();
   out.push({
     version: 1,
@@ -3334,7 +3497,7 @@ export function listFractalWorkspaces(dataRootDir: string): FractalWorkspaceSumm
         const wsPaths = resolveWorkspacePaths(resolvedRoot, ent.name);
         const manifest = loadWorkspaceManifest(wsPaths.manifestPath);
         if (!manifest) continue;
-        const stats = inspectWorkspaceStats(wsPaths);
+        const stats = inspectWorkspaceStats(wsPaths, manifest);
         out.push({
           ...manifest,
           isDefault: false,

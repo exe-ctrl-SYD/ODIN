@@ -202,7 +202,7 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   NAR: ['narrative blueprint', 'narrative structure', 'plot outline', 'storyline', 'premise', 'central conflict', 'inciting incident'],
   ARC: ['character arc', 'growth', 'transformation', 'fall', 'redemption', 'internal struggle', 'climax arc', 'catharsis'],
   EVO: ['world evolution', 'timeline', 'world progress', 'shift', 'turning point', 'age of upheaval', 'historical transition'],
-  CHP: ['chapter planning', 'chapter', 'act i', 'act ii', 'act iii', 'story act', 'three-act', 'prologue', 'epilogue', 'chronicle', 'session recap', 'book 1', 'book 2', 'interlude', 'synopsis goal', 'key events pacing'],
+  CHP: ['chapter planning', 'chapter', 'act i', 'act ii', 'act iii', 'act 1', 'act 2', 'act 3', 'story act', 'three-act', 'prologue', 'epilogue', 'chronicle', 'session recap', 'book 1', 'book 2', 'interlude', 'synopsis goal', 'key events pacing'],
   SCN: ['scene', 'beat', 'climax', 'confrontation', 'negotiation', 'showdown', 'cliffhanger', 'dialogue scene', 'dramatic beat'],
   THM: ['theme', 'motif', 'symbolism', 'leitmotif', 'allegory', 'central thesis', 'subtext', 'thematic resonance'],
 
@@ -496,7 +496,6 @@ const ALIAS_TO_SIG: Record<string, string> = {
   legendary: 'ARF',
 
   chapter: 'CHP',
-  act: 'CHP',
   session: 'CHP',
   prologue: 'CHP',
   epilogue: 'CHP',

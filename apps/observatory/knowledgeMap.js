@@ -84,6 +84,8 @@
     colorBy: 'category',
     sigFilter: 'ALL',
     search: '',
+    swarmMode: true,
+    hideOrphans: false,
     includeWhispers: true,
     includeMeronyms: true,
     includeSynonyms: false,
@@ -94,6 +96,11 @@
     egoOnly: false,
     data: null,
     nodesById: new Map(),
+    swarmClusters: [],
+    swarmClusterById: new Map(),
+    swarmBridges: [],
+    expandedSwarmIds: new Set(),
+    hoveredSwarmId: null,
     adjMap: new Map(),
     simNodes: [],
     simNodeById: new Map(),
@@ -190,6 +197,9 @@
 
     km.data = payload;
     km.nodesById = new Map((payload.nodes ?? []).map((n) => [n.id, n]));
+    km.swarmClusters = payload.swarmClusters ?? [];
+    km.swarmClusterById = new Map(km.swarmClusters.map((c) => [c.id, c]));
+    km.swarmBridges = payload.swarmBridges ?? [];
     populateSigFilterOptions(payload.sigAtlas ?? []);
     rebuildSimulationNodes(prevPos);
     applyFiltersAndPaths();
@@ -221,6 +231,7 @@
     const rawNodes = km.data?.nodes ?? [];
     const sigOrder = new Map();
     const sigBuckets = new Map();
+    const swarmIndexMap = new Map();
     for (const n of rawNodes) {
       if (!sigOrder.has(n.sig)) sigOrder.set(n.sig, sigOrder.size);
       const list = sigBuckets.get(n.sig) ?? [];
@@ -244,7 +255,34 @@
         let x = old?.x;
         let y = old?.y;
         if (x === undefined || y === undefined) {
-          if (n.kind === 'hybrid' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
+          if (km.swarmMode && Number.isFinite(n.anchorX) && Number.isFinite(n.anchorY)) {
+            const swId = n.swarmId || `swarm:sig:${n.sig}`;
+            const localIdx = swarmIndexMap.get(swId) ?? 0;
+            swarmIndexMap.set(swId, localIdx + 1);
+            const swCluster = km.swarmClusterById.get(swId);
+            const swSize = Math.max(12, swCluster?.memberCount ?? list.length);
+            const wellR = Math.max(60, n.wellRadius || 120);
+            if (n.swarmRole === 'hub') {
+              x = n.anchorX;
+              y = n.anchorY;
+            } else if (n.swarmRole === 'anchor' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
+              const rA = n.nuid === 'ODIN-RUNE-ROOT-FE-SYD' ? 0 : 20 + Math.sqrt(localIdx + 1) * 14;
+              const thA = localIdx * 2.39996323;
+              x = n.anchorX + Math.cos(thA) * rA;
+              y = n.anchorY + Math.sin(thA) * rA;
+            } else if (n.swarmRole === 'fringe') {
+              const rF = wellR * (0.64 + 0.34 * ((hashString(n.id) % 100) / 100));
+              const thF = localIdx * 2.39996323;
+              x = n.anchorX + Math.cos(thF) * rF;
+              y = n.anchorY + Math.sin(thF) * rF;
+            } else {
+              const frac = Math.min(0.84, Math.sqrt(localIdx + 1) / Math.max(3, Math.sqrt(swSize)));
+              const rM = 18 + wellR * 0.72 * frac;
+              const thM = localIdx * 2.39996323;
+              x = n.anchorX + Math.cos(thM) * rM;
+              y = n.anchorY + Math.sin(thM) * rM;
+            }
+          } else if (n.kind === 'hybrid' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
             x = (cx * 0.35) + Math.cos(idx * 2.39996) * 28;
             y = (cy * 0.35) + Math.sin(idx * 2.39996) * 28;
           } else {
@@ -263,9 +301,11 @@
           radius:
             n.id === 'ODIN-RUNE-ROOT-FE-SYD'
               ? 17
-              : n.kind === 'frontier'
-                ? 8.5
-                : Math.max(6.5, Math.min(16, 6.5 + Math.sqrt(n.degree || 0) * 1.6)),
+              : n.swarmRole === 'hub'
+                ? Math.max(9.5, Math.min(17, 9 + Math.sqrt(n.degree || 0) * 1.4))
+                : n.kind === 'frontier'
+                  ? 8.5
+                  : Math.max(6, Math.min(15.5, 6 + Math.sqrt(n.degree || 0) * 1.6)),
         };
         nextSimNodes.push(simNode);
         nextMap.set(n.id, simNode);
@@ -302,15 +342,29 @@
       return;
     }
 
+    const adj = new Map();
+    for (const edge of km.filteredEdges) {
+      let sList = adj.get(edge.source);
+      if (!sList) {
+        sList = [];
+        adj.set(edge.source, sList);
+      }
+      sList.push({ nxt: edge.target, edge });
+      let tList = adj.get(edge.target);
+      if (!tList) {
+        tList = [];
+        adj.set(edge.target, tList);
+      }
+      tList.push({ nxt: edge.source, edge });
+    }
+
     const queue = [startNode.id];
     const parent = new Map([[startNode.id, null]]);
+    let head = 0;
     let found = false;
-    while (queue.length > 0 && !found) {
-      const cur = queue.shift();
-      for (const edge of km.filteredEdges) {
-        let nxt = null;
-        if (edge.source === cur) nxt = edge.target;
-        else if (edge.target === cur) nxt = edge.source;
+    while (head < queue.length && !found) {
+      const cur = queue[head++];
+      for (const { nxt, edge } of adj.get(cur) ?? []) {
         if (!nxt || parent.has(nxt)) continue;
         parent.set(nxt, { prev: cur, relation: edge.relation, edge });
         if (nxt === endNode.id) {
@@ -351,8 +405,18 @@
 
     for (const n of km.simNodes) {
       if (km.sigFilter !== 'ALL' && n.sig !== km.sigFilter) continue;
+      if (
+        km.hideOrphans &&
+        (n.degree || 0) === 0 &&
+        n.id !== km.selectedNodeId &&
+        n.id !== 'ODIN-RUNE-ROOT-FE-SYD' &&
+        n.kind !== 'frontier' &&
+        n.kind !== 'thesis_preview'
+      ) {
+        continue;
+      }
       if (q) {
-        const hay = `${n.label} ${n.id} ${n.synsetId || ''} ${n.sig} ${n.category} ${(n.tags ?? []).join(' ')} ${n.summary}`.toLowerCase();
+        const hay = `${n.label} ${n.id} ${n.synsetId || ''} ${n.sig} ${n.category} ${n.swarmLabel || ''} ${(n.tags ?? []).join(' ')} ${n.summary}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       baseMatch.add(n.id);
@@ -392,7 +456,7 @@
 
     const metaEl = document.getElementById('kmap-search-meta');
     if (metaEl) {
-      metaEl.textContent = q || km.sigFilter !== 'ALL' || km.egoOnly
+      metaEl.textContent = q || km.sigFilter !== 'ALL' || km.egoOnly || km.hideOrphans
         ? `Showing ${km.filteredNodes.length} of ${km.simNodes.length} nodes (${km.filteredEdges.length} edges)`
         : '';
     }
@@ -535,7 +599,7 @@
     }
     const spanX = Math.max(120, maxX - minX + 90);
     const spanY = Math.max(120, maxY - minY + 90);
-    const zoom = Math.max(0.18, Math.min(1.65, Math.min(w / spanX, h / spanY) * 0.88));
+    const zoom = Math.max(0.06, Math.min(1.65, Math.min(w / spanX, h / spanY) * 0.88));
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
     km.camera.x = Number.isFinite(cx) ? cx : 0;
@@ -557,6 +621,146 @@
     if (count === 0 || !km.physicsRunning || km.alpha < 0.008) return;
 
     const alpha = km.alpha;
+
+    if (km.swarmMode && count > 800) {
+      // O(N) Grid-Centroid Separation + Predetermined Gravity Wells + Boids Swarm Flocking
+      const cellSize = 85;
+      const grid = new Map();
+      const swarmStats = new Map();
+
+      for (let i = 0; i < count; i += 1) {
+        const n = nodes[i];
+        const gx = Math.floor(n.x / cellSize);
+        const gy = Math.floor(n.y / cellSize);
+        const key = `${gx},${gy}`;
+        let cell = grid.get(key);
+        if (!cell) {
+          cell = { count: 0, sumX: 0, sumY: 0, sumVx: 0, sumVy: 0 };
+          grid.set(key, cell);
+        }
+        cell.count += 1;
+        cell.sumX += n.x;
+        cell.sumY += n.y;
+        cell.sumVx += n.vx;
+        cell.sumVy += n.vy;
+
+        const swId = n.swarmId || 'swarm:core';
+        let sw = swarmStats.get(swId);
+        if (!sw) {
+          sw = { count: 0, sumX: 0, sumY: 0 };
+          swarmStats.set(swId, sw);
+        }
+        sw.count += 1;
+        sw.sumX += n.x;
+        sw.sumY += n.y;
+      }
+
+      for (let i = 0; i < count; i += 1) {
+        const n = nodes[i];
+        if (n === km.draggingNode || n.id === 'ODIN-RUNE-ROOT-FE-SYD') continue;
+
+        const ax = Number.isFinite(n.anchorX) ? n.anchorX : 0;
+        const ay = Number.isFinite(n.anchorY) ? n.anchorY : 0;
+        const wellR = Math.max(60, n.wellRadius || 120);
+        const adx = ax - n.x;
+        const ady = ay - n.y;
+        const aDist = Math.sqrt(adx * adx + ady * ady) || 1;
+
+        // 1. Predetermined Gravity Well force (hub center, members mid, fringe outer rim)
+        if (n.swarmRole === 'hub') {
+          n.vx += adx * 0.08 * alpha;
+          n.vy += ady * 0.08 * alpha;
+        } else if (n.swarmRole === 'fringe') {
+          const targetR = wellR * 0.84;
+          const radialErr = aDist - targetR;
+          n.vx += (adx / aDist) * radialErr * 0.025 * alpha;
+          n.vy += (ady / aDist) * radialErr * 0.025 * alpha;
+        } else {
+          const wellPull = aDist > wellR * 0.72 ? 0.036 : 0.016;
+          n.vx += adx * wellPull * alpha;
+          n.vy += ady * wellPull * alpha;
+        }
+
+        // 2. Boids Swarm Cohesion toward live flock centroid
+        const sw = swarmStats.get(n.swarmId || 'swarm:core');
+        if (sw && sw.count > 1) {
+          const cx = sw.sumX / sw.count;
+          const cy = sw.sumY / sw.count;
+          n.vx += (cx - n.x) * 0.01 * alpha;
+          n.vy += (cy - n.y) * 0.01 * alpha;
+        }
+
+        // 3. Boids Local Cell Alignment & O(1) Separation from dense cell center
+        const gx = Math.floor(n.x / cellSize);
+        const gy = Math.floor(n.y / cellSize);
+        const cell = grid.get(`${gx},${gy}`);
+        if (cell && cell.count > 1) {
+          const avgVx = cell.sumVx / cell.count;
+          const avgVy = cell.sumVy / cell.count;
+          n.vx += (avgVx - n.vx) * 0.05;
+          n.vy += (avgVy - n.vy) * 0.05;
+
+          const meanX = cell.sumX / cell.count;
+          const meanY = cell.sumY / cell.count;
+          let sx = n.x - meanX;
+          let sy = n.y - meanY;
+          let d2 = sx * sx + sy * sy;
+          if (d2 < 4) {
+            sx = ((hashString(n.id) % 11) - 5) || 1.7;
+            sy = (((hashString(n.id) >> 4) % 11) - 5) || -1.7;
+            d2 = sx * sx + sy * sy;
+          }
+          const sDist = Math.sqrt(d2) || 1;
+          const press = Math.min(3.8, cell.count * 0.28) * alpha * 6.5;
+          n.vx += (sx / sDist) * press;
+          n.vy += (sy / sDist) * press;
+        }
+      }
+
+      for (let i = 0; i < km.filteredEdges.length; i += 1) {
+        const e = km.filteredEdges[i];
+        const s = km.simNodeById.get(e.source);
+        const t = km.simNodeById.get(e.target);
+        if (!s || !t) continue;
+        const dx = t.x - s.x;
+        const dy = t.y - s.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const restLen = e.kind === 'vault_link' ? 95 : 80;
+        const stretch = (dist - restLen) * 0.045 * alpha;
+        const fx = (dx / dist) * stretch;
+        const fy = (dy / dist) * stretch;
+        if (s !== km.draggingNode && s.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
+          s.vx += fx;
+          s.vy += fy;
+        }
+        if (t !== km.draggingNode && t.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
+          t.vx -= fx;
+          t.vy -= fy;
+        }
+      }
+
+      for (let i = 0; i < count; i += 1) {
+        const n = nodes[i];
+        if (n === km.draggingNode || n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+          n.vx = 0;
+          n.vy = 0;
+          continue;
+        }
+        n.vx *= 0.8;
+        n.vy *= 0.8;
+        const sp = Math.sqrt(n.vx * n.vx + n.vy * n.vy);
+        if (sp > 16) {
+          n.vx = (n.vx / sp) * 16;
+          n.vy = (n.vy / sp) * 16;
+        }
+        n.x += n.vx;
+        n.y += n.vy;
+      }
+
+      km.alpha *= 0.962;
+      return;
+    }
+
     const repulsion = 2100;
     const cellSize = 110;
     const grid = new Map();
@@ -602,9 +806,13 @@
           }
         }
       }
-      // Soft radial gravity toward center
-      a.vx += -a.x * 0.018 * alpha;
-      a.vy += -a.y * 0.018 * alpha;
+      if (km.swarmMode && Number.isFinite(a.anchorX) && Number.isFinite(a.anchorY)) {
+        a.vx += (a.anchorX - a.x) * 0.028 * alpha;
+        a.vy += (a.anchorY - a.y) * 0.028 * alpha;
+      } else {
+        a.vx += -a.x * 0.018 * alpha;
+        a.vy += -a.y * 0.018 * alpha;
+      }
     }
 
     // Spring forces along active edges
@@ -693,6 +901,33 @@
     ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
   }
 
+  function isMacroHullMode() {
+    return Boolean(
+      km.swarmMode &&
+      km.swarmClusters.length > 0 &&
+      km.filteredNodes.length > 180 &&
+      km.camera.zoom < 0.58 &&
+      !km.search.trim() &&
+      !km.egoOnly,
+    );
+  }
+
+  function findSwarmAtWorldPos(wx, wy) {
+    if (!isMacroHullMode() || !Array.isArray(km.renderedHulls)) return null;
+    let best = null;
+    let bestD2 = Infinity;
+    for (const h of km.renderedHulls) {
+      const dx = wx - h.cx;
+      const dy = wy - h.cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= h.hullR * h.hullR && d2 < bestD2) {
+        best = h;
+        bestD2 = d2;
+      }
+    }
+    return best;
+  }
+
   function drawConstellationFrame(nowMs) {
     const canvas = document.getElementById('kmap-canvas');
     if (!canvas || km.lens !== 'constellation') return;
@@ -730,6 +965,14 @@
     ctx.scale(km.camera.zoom, km.camera.zoom);
     ctx.translate(-km.camera.x, -km.camera.y);
 
+    const padWorld = 160 / Math.max(0.15, km.camera.zoom);
+    const viewMinX = km.camera.x - (w / 2) / km.camera.zoom - padWorld;
+    const viewMaxX = km.camera.x + (w / 2) / km.camera.zoom + padWorld;
+    const viewMinY = km.camera.y - (h / 2) / km.camera.zoom - padWorld;
+    const viewMaxY = km.camera.y + (h / 2) / km.camera.zoom + padWorld;
+    const inViewport = (x, y, margin = 0) =>
+      x >= viewMinX - margin && x <= viewMaxX + margin && y >= viewMinY - margin && y <= viewMaxY + margin;
+
     const activeFocusId = km.hoveredNodeId || km.selectedNodeId;
     const neighborSet = new Set();
     if (activeFocusId) {
@@ -739,12 +982,158 @@
       }
     }
 
-    // Draw Edges
+    const macroMode = isMacroHullMode();
+    km.renderedHulls = [];
+    const hullCentersBySwarm = new Map();
+
+    if (macroMode) {
+      const liveGroups = new Map();
+      for (let i = 0; i < km.filteredNodes.length; i += 1) {
+        const n = km.filteredNodes[i];
+        const swId = n.swarmId || `swarm:sig:${n.sig}`;
+        let grp = liveGroups.get(swId);
+        if (!grp) {
+          grp = { count: 0, connected: 0, sumX: 0, sumY: 0 };
+          liveGroups.set(swId, grp);
+        }
+        grp.count += 1;
+        if ((n.degree || 0) > 0) grp.connected += 1;
+        grp.sumX += n.x;
+        grp.sumY += n.y;
+      }
+
+      for (const cl of km.swarmClusters) {
+        const grp = liveGroups.get(cl.id);
+        if (!grp || grp.count === 0) continue;
+        const cx = (cl.anchorX * 0.45) + (grp.sumX / grp.count) * 0.55;
+        const cy = (cl.anchorY * 0.45) + (grp.sumY / grp.count) * 0.55;
+        const hullR = Math.max(54, Math.min(250, (cl.wellRadius || 100) * 0.92));
+        hullCentersBySwarm.set(cl.id, { cl, grp, cx, cy, hullR });
+      }
+
+      // Draw Physarum-style inter-swarm bridge arteries
+      for (let i = 0; i < km.swarmBridges.length; i += 1) {
+        const b = km.swarmBridges[i];
+        const sH = hullCentersBySwarm.get(b.sourceSwarmId);
+        const tH = hullCentersBySwarm.get(b.targetSwarmId);
+        if (!sH || !tH) continue;
+        const dx = tH.cx - sH.cx;
+        const dy = tH.cy - sH.cy;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const cx = (sH.cx + tH.cx) / 2 - (dy / dist) * Math.min(70, dist * 0.12);
+        const cy = (sH.cy + tH.cy) / 2 + (dx / dist) * Math.min(70, dist * 0.12);
+        const col = AXIS_COLORS[b.axis] || '#38bdf8';
+
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = 0.28 + Math.min(0.45, Math.log2(b.weight + 1) * 0.1);
+        ctx.lineWidth = (1.3 + Math.min(5, Math.log2(b.weight + 1) * 1.15)) / Math.sqrt(km.camera.zoom);
+        ctx.beginPath();
+        ctx.moveTo(sH.cx, sH.cy);
+        ctx.quadraticCurveTo(cx, cy, tH.cx, tH.cy);
+        ctx.stroke();
+
+        if (km.animateFlow && i < 24) {
+          const ptT = (km.packetPhase + (i % 7) * 0.13) % 1;
+          const inv = 1 - ptT;
+          const dotX = inv * inv * sH.cx + 2 * inv * ptT * cx + ptT * ptT * tH.cx;
+          const dotY = inv * inv * sH.cy + 2 * inv * ptT * cy + ptT * ptT * tH.cy;
+          ctx.globalAlpha = 0.85;
+          ctx.fillStyle = '#fde68a';
+          ctx.beginPath();
+          ctx.arc(dotX, dotY, 2.8 / Math.sqrt(km.camera.zoom), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Draw live swarm member star-points inside collapsed clusters (60 FPS batch fillRect)
+      const invZoomDot = Math.max(2.2, 2.6 / Math.sqrt(km.camera.zoom));
+      for (let i = 0; i < km.filteredNodes.length; i += 1) {
+        const n = km.filteredNodes[i];
+        const swId = n.swarmId || `swarm:sig:${n.sig}`;
+        if (km.expandedSwarmIds.has(swId)) continue;
+        if (!inViewport(n.x, n.y, 20)) continue;
+        ctx.fillStyle = colorForNode(n);
+        ctx.globalAlpha = n.swarmRole === 'fringe' ? 0.42 : 0.72;
+        ctx.fillRect(n.x - invZoomDot * 0.5, n.y - invZoomDot * 0.5, invZoomDot, invZoomDot);
+      }
+      ctx.globalAlpha = 1;
+
+      // Draw Swarm Hull rings & labels for collapsed clusters
+      for (const [swId, hInfo] of hullCentersBySwarm.entries()) {
+        if (km.expandedSwarmIds.has(swId)) continue;
+        const { cl, grp, cx, cy, hullR } = hInfo;
+        km.renderedHulls.push({ ...cl, cx, cy, hullR, visibleCount: grp.count, connected: grp.connected });
+        if (!inViewport(cx, cy, hullR)) continue;
+
+        const isHovered = km.hoveredSwarmId === swId;
+        const col = categoryColor(cl.dominantCategory || cl.dominantSig);
+        const connRatio = grp.count > 0 ? grp.connected / grp.count : 0;
+
+        ctx.save();
+        ctx.fillStyle = col;
+        ctx.globalAlpha = isHovered ? 0.19 : 0.09;
+        ctx.beginPath();
+        ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = isHovered ? '#ffffff' : col;
+        ctx.globalAlpha = isHovered ? 0.92 : 0.56;
+        ctx.lineWidth = (isHovered ? 2.6 : 1.4) / Math.sqrt(km.camera.zoom);
+        ctx.beginPath();
+        ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (connRatio > 0) {
+          ctx.strokeStyle = '#10b981';
+          ctx.globalAlpha = 0.88;
+          ctx.lineWidth = 2.6 / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          ctx.arc(cx, cy, hullR + 4 / km.camera.zoom, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * connRatio);
+          ctx.stroke();
+        }
+
+        const fontPx = Math.max(10.5, 12.5 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
+        const subFontPx = Math.max(8.5, 9.5 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
+        ctx.globalAlpha = 0.96;
+        ctx.font = `700 ${fontPx}px Inter, system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(6, 9, 15, 0.92)';
+        ctx.fillText(cl.label, cx + 1, cy - 2);
+        ctx.fillStyle = isHovered ? '#fde68a' : '#f8fafc';
+        ctx.fillText(cl.label, cx, cy - 3);
+
+        ctx.font = `600 ${subFontPx}px ui-monospace, monospace`;
+        const subText = `${grp.count} • ${grp.connected} linked`;
+        ctx.fillStyle = 'rgba(6, 9, 15, 0.9)';
+        ctx.fillText(subText, cx + 1, cy + subFontPx + 3);
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(subText, cx, cy + subFontPx + 2);
+        ctx.restore();
+      }
+    }
+
+    const shouldRenderFullEdge = (e) => {
+      if (!macroMode) return true;
+      const sNode = km.simNodeById.get(e.source);
+      const tNode = km.simNodeById.get(e.target);
+      if (!sNode || !tNode) return false;
+      if (km.expandedSwarmIds.has(sNode.swarmId) || km.expandedSwarmIds.has(tNode.swarmId)) return true;
+      return (
+        km.pathEdgeKeys.has(`${e.source}::${e.target}`) ||
+        (activeFocusId && (e.source === activeFocusId || e.target === activeFocusId))
+      );
+    };
+
+    // Draw Edges (culled to viewport)
     for (let i = 0; i < km.filteredEdges.length; i += 1) {
       const e = km.filteredEdges[i];
+      if (!shouldRenderFullEdge(e)) continue;
       const s = km.simNodeById.get(e.source);
       const t = km.simNodeById.get(e.target);
       if (!s || !t) continue;
+      if (!inViewport(s.x, s.y, 40) && !inViewport(t.x, t.y, 40)) continue;
       const onPath = km.pathEdgeKeys.has(`${e.source}::${e.target}`);
       const isFocused = activeFocusId && (e.source === activeFocusId || e.target === activeFocusId);
       const baseColor = AXIS_COLORS[e.axis] || '#64748b';
@@ -814,12 +1203,47 @@
       ctx.restore();
     }
 
-    // Draw Nodes
-    const showAllLabels = km.showLabels && (km.camera.zoom > 0.72 || km.filteredNodes.length <= 45);
+    // Collect viewport nodes & compute bounded top-degree label budget
     const pulseAmt = (Math.sin(nowMs * 0.005) + 1) * 0.5;
-
+    const detailNodes = [];
     for (let i = 0; i < km.filteredNodes.length; i += 1) {
       const node = km.filteredNodes[i];
+      if (!inViewport(node.x, node.y, node.radius + 16)) continue;
+      if (
+        macroMode &&
+        !km.expandedSwarmIds.has(node.swarmId) &&
+        node.id !== km.selectedNodeId &&
+        node.id !== km.hoveredNodeId &&
+        !km.pathNodeIds.has(node.id) &&
+        !neighborSet.has(node.id) &&
+        node.id !== 'ODIN-RUNE-ROOT-FE-SYD'
+      ) {
+        continue;
+      }
+      detailNodes.push(node);
+    }
+
+    const labelBudgetIds = new Set();
+    if (km.showLabels) {
+      if (detailNodes.length <= 45) {
+        for (const n of detailNodes) labelBudgetIds.add(n.id);
+      } else {
+        const maxAutoLabels = km.camera.zoom >= 1.1 ? 85 : 42;
+        const ranked = detailNodes
+          .slice()
+          .sort(
+            (a, b) =>
+              ((b.degree || 0) * 3 + (b.swarmRole === 'hub' ? 10 : 0) + (b.kind === 'hybrid' ? 4 : 0)) -
+              ((a.degree || 0) * 3 + (a.swarmRole === 'hub' ? 10 : 0) + (a.kind === 'hybrid' ? 4 : 0)),
+          );
+        for (let i = 0; i < ranked.length && i < maxAutoLabels; i += 1) {
+          labelBudgetIds.add(ranked[i].id);
+        }
+      }
+    }
+
+    for (let i = 0; i < detailNodes.length; i += 1) {
+      const node = detailNodes[i];
       const isSelected = node.id === km.selectedNodeId;
       const isHovered = node.id === km.hoveredNodeId;
       const onPath = km.pathNodeIds.has(node.id);
@@ -829,8 +1253,8 @@
       ctx.save();
       ctx.globalAlpha = isDimmed ? 0.18 : 1;
 
-      // Epistemic whisper curiosity pulse ring
-      if ((node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
+      // Epistemic whisper curiosity pulse ring (skip rings when >450 detail nodes visible)
+      if (detailNodes.length <= 450 && (node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
         ctx.save();
         ctx.strokeStyle = '#fb923c';
         ctx.globalAlpha = isDimmed ? 0.12 : 0.35 + pulseAmt * 0.45;
@@ -872,16 +1296,13 @@
             : '#0f172a';
       ctx.stroke();
 
-      // Label
+      // Label (focused/selected/path/neighbors or bounded top-degree budget)
       const shouldLabel =
         isSelected ||
         isHovered ||
         onPath ||
         neighborSet.has(node.id) ||
-        node.kind === 'card' ||
-        node.kind === 'hybrid' ||
-        node.whisperCount > 0 ||
-        showAllLabels;
+        labelBudgetIds.has(node.id);
       if (shouldLabel && km.showLabels) {
         const label = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
         ctx.font = `${isSelected || node.kind !== 'synset' ? '700' : '500'} ${Math.max(9, 10.5 / Math.sqrt(Math.max(0.55, km.camera.zoom)))}px Inter, system-ui, sans-serif`;
@@ -915,8 +1336,8 @@
       const shouldKeepTicking =
         (km.physicsRunning && km.alpha >= 0.008) ||
         km.draggingNode !== null ||
-        (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0)) ||
-        km.includeWhispers;
+        (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0 || isMacroHullMode())) ||
+        (km.includeWhispers && km.filteredNodes.length <= 450);
       if (shouldKeepTicking) {
         km.rafId = requestAnimationFrame(tick);
       }
@@ -942,8 +1363,12 @@
   }
 
   function findNodeAtWorldPos(wx, wy) {
+    const macro = isMacroHullMode();
     for (let i = km.filteredNodes.length - 1; i >= 0; i -= 1) {
       const n = km.filteredNodes[i];
+      if (macro && !km.expandedSwarmIds.has(n.swarmId) && n.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
+        continue;
+      }
       const dx = wx - n.x;
       const dy = wy - n.y;
       const hitR = Math.max(10, n.radius + 4 / Math.max(0.5, km.camera.zoom));
@@ -1149,6 +1574,9 @@
           km.selectedNodeId = nodeId;
           km.selectedSig = null;
           km.selectedRibbon = null;
+          renderInspector();
+        } else if (km.selectedNodeId) {
+          km.selectedNodeId = null;
           renderInspector();
         }
         if (sub && (sub.children?.length ?? 0) > 0) {
@@ -2001,6 +2429,8 @@
     km.selectedSig = null;
     km.selectedRibbon = null;
     km.hoveredNodeId = null;
+    km.hoveredSwarmId = null;
+    km.expandedSwarmIds.clear();
     km.egoOnly = false;
     km.draggingNode = null;
     km.panning = false;
@@ -2070,6 +2500,7 @@
       setLens('constellation');
     }
     const sn = km.simNodeById.get(nodeId);
+    if (sn?.swarmId) km.expandedSwarmIds.add(sn.swarmId);
     if (sn && km.lens === 'constellation') {
       centerOnNode(sn);
     }
@@ -2238,22 +2669,32 @@
       }
       const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
       const hit = findNodeAtWorldPos(pt.x, pt.y);
+      const hitSwarm = !hit ? findSwarmAtWorldPos(pt.x, pt.y) : null;
       const nextId = hit?.id ?? null;
-      if (nextId !== km.hoveredNodeId) {
+      const nextSwarmId = hitSwarm?.id ?? null;
+      if (nextId !== km.hoveredNodeId || nextSwarmId !== km.hoveredSwarmId) {
         km.hoveredNodeId = nextId;
-        canvas.style.cursor = hit ? 'pointer' : 'grab';
+        km.hoveredSwarmId = nextSwarmId;
+        canvas.style.cursor = hit || hitSwarm ? 'pointer' : 'grab';
         renderConstellationNow();
       }
       if (hit) {
         showTooltip(nodeTooltipHtml(hit), pt.sx, pt.sy);
+      } else if (hitSwarm) {
+        showTooltip(
+          `<strong>${escapeHtml(hitSwarm.label)}</strong> <span class="pill" style="padding:0 4px;font-size:9.5px;">Swarm</span><br><span class="muted">${hitSwarm.visibleCount} nodes (${hitSwarm.connected} linked) • Click to zoom &amp; expand</span>`,
+          pt.sx,
+          pt.sy,
+        );
       } else {
         hideTooltip();
       }
     });
 
     canvas.addEventListener('mouseleave', () => {
-      if (km.hoveredNodeId !== null) {
+      if (km.hoveredNodeId !== null || km.hoveredSwarmId !== null) {
         km.hoveredNodeId = null;
+        km.hoveredSwarmId = null;
         renderConstellationNow();
       }
       hideTooltip();
@@ -2267,10 +2708,29 @@
       if ((wasDrag || wasPan) && !km.pointerMoved && ev.target === canvas) {
         const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
         const hit = findNodeAtWorldPos(pt.x, pt.y);
-        km.selectedNodeId = hit?.id ?? null;
+        if (hit) {
+          km.selectedNodeId = hit.id;
+          km.selectedSig = null;
+          km.selectedRibbon = null;
+          renderInspector();
+          renderConstellationNow();
+          return;
+        }
+        const hitSwarm = findSwarmAtWorldPos(pt.x, pt.y);
+        if (hitSwarm) {
+          km.expandedSwarmIds.add(hitSwarm.id);
+          km.camera.x = hitSwarm.cx;
+          km.camera.y = hitSwarm.cy;
+          km.camera.zoom = Math.max(km.camera.zoom, 0.92);
+          km.hoveredSwarmId = null;
+          hideTooltip();
+          renderConstellationNow();
+          return;
+        }
+        km.selectedNodeId = null;
         km.selectedSig = null;
         km.selectedRibbon = null;
-        if (!hit && km.egoOnly) {
+        if (km.egoOnly) {
           km.egoOnly = false;
           applyFiltersAndPaths();
           updateHudKpis();
@@ -2301,7 +2761,7 @@
         const sy = ev.clientY - rect.top;
         const beforeX = (sx - rect.width / 2) / km.camera.zoom + km.camera.x;
         const beforeY = (sy - rect.height / 2) / km.camera.zoom + km.camera.y;
-        km.camera.zoom = Math.max(0.15, Math.min(4.2, km.camera.zoom * factor));
+        km.camera.zoom = Math.max(0.06, Math.min(4.2, km.camera.zoom * factor));
         km.camera.x = beforeX - (sx - rect.width / 2) / km.camera.zoom;
         km.camera.y = beforeY - (sy - rect.height / 2) / km.camera.zoom;
         drawConstellationFrame(performance.now());
@@ -2365,6 +2825,24 @@
       renderActiveLens();
     });
 
+    document.getElementById('kmap-opt-swarm')?.addEventListener('change', (e) => {
+      km.swarmMode = Boolean(e.target.checked);
+      km.expandedSwarmIds.clear();
+      km.hoveredSwarmId = null;
+      rebuildSimulationNodes(new Map());
+      applyFiltersAndPaths();
+      updateHudKpis();
+      km.needsFit = true;
+      renderActiveLens();
+    });
+
+    document.getElementById('kmap-opt-hide-orphans')?.addEventListener('change', (e) => {
+      km.hideOrphans = Boolean(e.target.checked);
+      applyFiltersAndPaths();
+      updateHudKpis();
+      renderActiveLens();
+    });
+
     document.getElementById('kmap-opt-flow')?.addEventListener('change', (e) => {
       km.animateFlow = Boolean(e.target.checked);
       renderActiveLens();
@@ -2404,6 +2882,8 @@
         renderSunburst();
         return;
       }
+      km.expandedSwarmIds.clear();
+      km.hoveredSwarmId = null;
       fitToScreen();
       renderActiveLens();
     });
@@ -2511,12 +2991,12 @@
       const firstStaged = res.staged?.[0] ?? res.stagedTheses?.[0];
       if (firstStaged && km.nodesById.has(firstStaged.id)) {
         km.selectedNodeId = firstStaged.id;
-        if (km.lens !== 'tiling' && km.lens !== 'kanban') {
-          setLens('tiling');
-        } else {
-          renderInspector();
-          renderActiveLens();
+        const stagedNode = km.nodesById.get(firstStaged.id);
+        if (stagedNode?.swarmId) {
+          km.expandedSwarmIds.add(stagedNode.swarmId);
         }
+        renderInspector();
+        renderActiveLens();
       }
       notifyToast(
         'In-House Thesis Synthesized',
@@ -2651,6 +3131,12 @@
       km.selectedSig = null;
       km.selectedRibbon = null;
       km.hoveredNodeId = null;
+      km.hoveredSwarmId = null;
+      km.expandedSwarmIds.clear();
+      km.swarmClusters = [];
+      km.swarmClusterById.clear();
+      km.swarmBridges = [];
+      km.renderedHulls = [];
       km.egoOnly = false;
       km.sigFilter = 'ALL';
       km.search = '';

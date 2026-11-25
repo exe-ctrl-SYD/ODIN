@@ -15,6 +15,7 @@ import {
 } from '../apps/observatory/pdfExtract.mjs';
 import {
   createErrorLogStore,
+  explainErrorPlainEnglish,
   formatAiDiagnosticReport,
   runCoreSelfTests,
 } from '../apps/observatory/diagnostics.mjs';
@@ -196,6 +197,7 @@ import {
   buildTheoryOfMindBuiltInTasks,
   buildYggdrasilTraceryGrammar,
   buildZebraLogicBuiltInTasks,
+  callLoopbackTextModel,
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
   expandTraceryGrammar,
@@ -246,6 +248,7 @@ import {
 } from '../packages/swarm/dist/index.js';
 import {
   FRACTAL_WORKSPACE_TEMPLATES,
+  LoreDatabase,
   deleteFractalWorkspace,
   listFractalWorkspaces,
   loadMimirMemoryFromDisk,
@@ -610,6 +613,227 @@ test('Odin 5: Yggdrasil PDF extractor decodes uncompressed, FlateDecode, TJ kern
   const resBadExt = extractDocumentText({ name: 'notes.docx', contentBase64: 'Zm9v' });
   assert.equal(resBadExt.ok, false);
   assert.equal(resBadExt.code, 'UNSUPPORTED_FORMAT');
+});
+
+test('Odin 5b: Streaming PDF scanner skips multi-MB image streams, explains 0-byte uploads, and streams raw HTTP uploads', async () => {
+  // 1. Large illustrated PDF (>14 MB binary JPEG/Image stream + FlateDecode text stream + ToUnicode CMap)
+  const imageBytes = Buffer.alloc(14 * 1024 * 1024, 0xff);
+  const cmapBytes = zlib.deflateSync(
+    Buffer.from(
+      [
+        '/CIDInit /ProcSet findresource begin',
+        '2 beginbfchar',
+        '<0001> <0041>', // A
+        '<0002> <0050>', // P
+        'endbfchar',
+        'endcmap',
+      ].join('\n'),
+      'latin1',
+    ),
+  );
+  const proseStream = zlib.deflateSync(
+    Buffer.from(
+      'BT /F1 12 Tf 72 720 Td <00010002> Tj 0 -14 Td (Anatomy and Physiology textbook covers cellular respiration.) Tj ET',
+      'latin1',
+    ),
+  );
+  const largePdf = Buffer.concat([
+    Buffer.from('%PDF-1.6\n1 0 obj << /Type /Page /Resources << /Font << /F1 3 0 R >> >> >> endobj\n', 'latin1'),
+    Buffer.from(`2 0 obj << /Subtype /Image /Filter /DCTDecode /Length ${imageBytes.length} >>\nstream\n`, 'latin1'),
+    imageBytes,
+    Buffer.from('\nendstream endobj\n', 'latin1'),
+    Buffer.from(`3 0 obj << /ToUnicode 4 0 R >> endobj\n`, 'latin1'),
+    Buffer.from(`4 0 obj << /Filter /FlateDecode /Length ${cmapBytes.length} >>\nstream\n`, 'latin1'),
+    cmapBytes,
+    Buffer.from('\nendstream endobj\n', 'latin1'),
+    Buffer.from(`5 0 obj << /Filter /FlateDecode /Length ${proseStream.length} >>\nstream\n`, 'latin1'),
+    proseStream,
+    Buffer.from('\nendstream endobj\n%%EOF', 'latin1'),
+  ]);
+
+  const resLarge = extractTextFromPdfBuffer(largePdf);
+  assert.equal(resLarge.ok, true);
+  assert.ok(resLarge.text.includes('AP'));
+  assert.ok(resLarge.text.includes('Anatomy and Physiology textbook covers cellular respiration.'));
+
+  // 2. Empty PDF payload returns PDF_EMPTY_PAYLOAD and plain-English diagnostic without blaming "%PDF- header"
+  const emptyRes = extractDocumentText({ name: 'anatomy-and-physiology-2e_-_WEB.pdf', contentBase64: '' });
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.code, 'PDF_EMPTY_PAYLOAD');
+  const diag = explainErrorPlainEnglish(emptyRes.errors[0], emptyRes.code);
+  assert.ok(diag.summary.includes('0 bytes'));
+  assert.equal(diag.summary.includes('%PDF- header'), false);
+
+  // 3. Live Observatory binary upload -> /api/yggdrasil/plan -> DELETE /api/uploads/binary
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pdf-upload-'));
+  process.env.ODIN_NO_LISTEN = '1';
+  process.env.ODIN_DATA_DIR = tmpData;
+  const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+  resetIngestSession();
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const uplResp = await fetch(`${base}/api/uploads/binary`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent('anatomy-sample.pdf'),
+      },
+      body: largePdf,
+    });
+    assert.equal(uplResp.status, 200);
+    const uplData = await uplResp.json();
+    assert.equal(uplData.ok, true);
+    assert.ok(uplData.uploadId);
+    assert.equal(uplData.byteLength, largePdf.length);
+
+    const planResp = await fetch(`${base}/api/yggdrasil/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        files: [{ name: 'anatomy-sample.pdf', uploadId: uplData.uploadId }],
+        extractWithTextacy: true,
+        worldCode: 'ODIN',
+        creatorCode: 'SYD',
+      }),
+    });
+    assert.equal(planResp.status, 200);
+    const planData = await planResp.json();
+    assert.equal(planData.fileReports[0]?.ok, true);
+    assert.ok(planData.fileReports[0]?.textPreview?.includes('Anatomy and Physiology'));
+    assert.ok((planData.plan?.cards?.length ?? 0) >= 1);
+
+    const delResp = await fetch(`${base}/api/uploads/binary?id=${encodeURIComponent(uplData.uploadId)}`, {
+      method: 'DELETE',
+    });
+    assert.equal(delResp.status, 200);
+    const delData = await delResp.json();
+    assert.equal(delData.deleted, true);
+
+    // Verify 0-byte HTTP upload writes diagnostic error strictly into ODIN_DATA_DIR (isolated from production data/)
+    const zeroResp = await fetch(`${base}/api/uploads/binary`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-File-Name': 'empty-audit.pdf',
+      },
+      body: Buffer.alloc(0),
+    });
+    assert.equal(zeroResp.status, 400);
+    assert.equal(fs.existsSync(path.join(tmpData, 'odin-error-log.jsonl')), true);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('Odin 5c: Knowledge Map computes deterministic semantic swarm clusters, bridges, and hierarchical paginated taxonomyTree', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-kmap-swarm-'));
+  process.env.ODIN_NO_LISTEN = '1';
+  process.env.ODIN_DATA_DIR = tmpData;
+  const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+  resetIngestSession();
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Commit 70 cards across two clear topics ("Cardiac", "Neuron") + taxonomic is_a hierarchy + cross-swarm bridge
+    const cards = [
+      { nuid: 'ODIN-CPT-CARDIACHUB-FE-SYD', title: 'Cardiac System', sig: 'CPT', type: 'CPT', tags: ['anatomy'], content: 'Core cardiac circulatory hub.', fields: {} },
+      { nuid: 'ODIN-CPT-NEURONHUB-FE-SYD', title: 'Neuron Network', sig: 'CPT', type: 'CPT', tags: ['neuro'], content: 'Core neuron signaling hub.', fields: {} },
+    ];
+    const links = [];
+    for (let i = 1; i <= 34; i += 1) {
+      const cNuid = `ODIN-CPT-CARD${i}-FE-SYD`;
+      cards.push({
+        nuid: cNuid,
+        title: `Cardiac Chamber ${i}`,
+        sig: 'CPT',
+        type: 'CPT',
+        tags: ['anatomy'],
+        content: `Cardiac tissue chamber ${i} circulates oxygenated blood.`,
+        fields: {},
+      });
+      if (i <= 24) {
+        links.push({
+          id: `lnk-c-${i}`,
+          sourceNuid: cNuid,
+          targetNuid: 'ODIN-CPT-CARDIACHUB-FE-SYD',
+          relationshipType: 'is_a',
+          direction: 'forward',
+          axis: 'taxonomic',
+          isBidirectional: false,
+          isSecret: false,
+        });
+      }
+    }
+    for (let i = 1; i <= 34; i += 1) {
+      const nNuid = `ODIN-CPT-NEUR${i}-FE-SYD`;
+      cards.push({
+        nuid: nNuid,
+        title: `Neuron Pathway ${i}`,
+        sig: 'CPT',
+        type: 'CPT',
+        tags: ['neuro'],
+        content: `Neuron synaptic pathway ${i} transmits action potentials.`,
+        fields: {},
+      });
+    }
+    links.push({
+      id: 'lnk-bridge-1',
+      sourceNuid: 'ODIN-CPT-NEURONHUB-FE-SYD',
+      targetNuid: 'ODIN-CPT-CARDIACHUB-FE-SYD',
+      relationshipType: 'regulates',
+      direction: 'forward',
+      axis: 'causal',
+      isBidirectional: false,
+      isSecret: false,
+    });
+
+    const cResp = await fetch(`${base}/api/yggdrasil/commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cards, links, mode: 'discovery' }),
+    });
+    assert.equal(cResp.status, 200);
+
+    const km1 = await fetch(`${base}/api/knowledge-map?scope=unified`).then((r) => r.json());
+    const km2 = await fetch(`${base}/api/knowledge-map?scope=unified`).then((r) => r.json());
+
+    assert.ok(Array.isArray(km1.swarmClusters) && km1.swarmClusters.length >= 2);
+    assert.ok(Array.isArray(km1.swarmBridges) && km1.swarmBridges.length >= 1);
+
+    const cNode1 = km1.nodes.find((n) => n.id === 'ODIN-CPT-CARD1-FE-SYD');
+    const cNode2 = km2.nodes.find((n) => n.id === 'ODIN-CPT-CARD1-FE-SYD');
+    assert.ok(cNode1 && Number.isFinite(cNode1.anchorX) && Number.isFinite(cNode1.anchorY));
+    assert.equal(cNode1.swarmId, cNode2.swarmId);
+    assert.equal(cNode1.anchorX, cNode2.anchorX);
+    assert.equal(cNode1.anchorY, cNode2.anchorY);
+
+    // Verify hierarchical vault nesting from is_a links and bounded Sunburst child pagination
+    const findInTree = (node, id) => {
+      if (!node) return null;
+      if (node.id === id) return node;
+      for (const ch of node.children ?? []) {
+        const hit = findInTree(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const cardiacHubTree = findInTree(km1.taxonomyTree, 'ODIN-CPT-CARDIACHUB-FE-SYD');
+    assert.ok(cardiacHubTree, 'Cardiac System hub should exist in taxonomyTree');
+    assert.equal(cardiacHubTree.leafWeight, 24, `Expected 24 nested children under Cardiac System, got ${cardiacHubTree.leafWeight}`);
+    assert.ok(cardiacHubTree.children.length <= 20, `Expected paginated children <= 20, got ${cardiacHubTree.children.length}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
 });
 
 test('Odin 6: Diagnostics error store, AI report formatting, and live Core Self-Test suite pass 5/5 checks', () => {
@@ -6181,5 +6405,503 @@ test('Odin Phase 21: System/SIG/RUNE Boundary Firewall, Anti-Spin Root Hypernym 
     assert.ok(getRecentLoopbackTransducerTelemetry().length >= 0);
   } finally {
     resetDefaultYggdrasilLexicon();
+  }
+});
+
+test('Odin Phase 23: Logic & wiring audit regressions (act!=CHP, textbook/science-PER filters, O(V+E) synthesizer, error-log isolation & V8 heap guard)', async () => {
+  const coreMod = await import('../packages/core/dist/index.js');
+  const lingMod = await import('../packages/linguistics/dist/index.js');
+
+  // 1. Bare "act" / "The act of..." / "represents" must NOT classify as Book Chapter (CHP), while "Act 1" still does
+  const repCls = classifyEntitySig({
+    title: 'represents',
+    body: 'The act of standing in for or symbolizing another concept.',
+    tags: ['act'],
+    pos: 'VERB',
+  });
+  assert.notEqual(repCls.sig, 'CHP', `Verb with hypernym "act" must not classify as CHP, got ${repCls.sig}`);
+  const actPotCls = classifyEntitySig({
+    title: 'Action Potential',
+    body: 'Rapid depolarization and repolarization across an excitable membrane.',
+  });
+  assert.notEqual(actPotCls.sig, 'CHP', `Action Potential must not classify as CHP, got ${actPotCls.sig}`);
+  const actOneCls = classifyEntitySig({
+    title: 'Act 1: The Awakening',
+    body: 'Opening chapter synopsis and pacing beats.',
+  });
+  assert.equal(actOneCls.sig, 'CHP');
+
+  // 2. Textbook imperative prompts, plural-subject + bare-verb fragments, and science-PER misclassifications
+  assert.equal(lingMod.isJunkEntityName('Describe how tendons connect bone'), true);
+  assert.equal(lingMod.isJunkEntityName('Identify four major tissue types'), true);
+  assert.equal(lingMod.isJunkEntityName('each muscle tissue type Explain contraction'), true);
+  assert.equal(lingMod.isJunkEntityName('ducts aid'), true);
+  assert.equal(lingMod.isJunkEntityName('elbow include'), true);
+  assert.notEqual(lingMod.chooseIngestSig('Action Potential', 'An action potential propagates along the axon.'), 'PER');
+  assert.notEqual(lingMod.chooseIngestSig('Atomic Number', 'Atomic number equals the proton count in a nucleus.'), 'PER');
+  assert.notEqual(lingMod.chooseIngestSig('Bacterial Flora', 'Normal bacterial flora inhabit the digestive tract.'), 'PER');
+  assert.equal(lingMod.chooseIngestSig('Ivan Pavlov', 'Ivan Pavlov studied conditioned reflexes.'), 'PER');
+  assert.equal(lingMod.chooseIngestSig('Aldous Huxley', 'Aldous Huxley wrote novels and essays.'), 'PER');
+  assert.equal(lingMod.chooseIngestSig('Eric Kandel', 'Eric Kandel researched synaptic memory.'), 'PER');
+
+  // 3. precomputedDegree / precomputedWhisperCount & >120-card discoverSynthesizableClusters scaling
+  const lex = coreMod.getDefaultYggdrasilLexicon();
+  const sampleCard = {
+    id: 'ODIN-CPT-TESTROLE-FE-SYD',
+    nuid: 'ODIN-CPT-TESTROLE-FE-SYD',
+    title: 'Homeostasis',
+    sig: 'CPT',
+    type: 'CPT',
+    tags: ['physiology', 'regulation'],
+    content: 'Dynamic equilibrium regulating internal temperature and pressure.',
+    fields: {},
+    version: 1,
+  };
+  const roleProf = coreMod.analyzeCognitiveNodeRole({
+    card: sampleCard,
+    lexicon: lex,
+    precomputedDegree: 7,
+    precomputedWhisperCount: 2,
+  });
+  assert.equal(roleProf.degreeCentrality, 7);
+  assert.equal(roleProf.tbdCount, 2);
+
+  const manyCards = [];
+  const manyLinks = [];
+  for (let i = 1; i <= 160; i += 1) {
+    const nuid = `ODIN-CPT-SCALE${i}-FE-SYD`;
+    manyCards.push({
+      id: nuid,
+      nuid,
+      title: `Membrane Receptor ${i}`,
+      sig: 'BIO',
+      type: 'BIO',
+      tags: i % 2 === 0 ? ['biology', 'signal', 'membrane'] : ['biology', 'ion', 'membrane'],
+      content: `Membrane receptor ${i} regulates ion transport across cells.`,
+      fields: {},
+      version: 1,
+    });
+    if (i > 1) {
+      manyLinks.push({
+        id: `lnk-sc-${i}`,
+        sourceNuid: nuid,
+        targetNuid: 'ODIN-CPT-SCALE1-FE-SYD',
+        relationshipType: 'regulates',
+        direction: 'forward',
+        axis: 'causal',
+        isBidirectional: false,
+      });
+    }
+  }
+  const t0 = Date.now();
+  const clusters = coreMod.discoverSynthesizableClusters({
+    cards: manyCards,
+    links: manyLinks,
+    lexicon: lex,
+    maxClusters: 6,
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.ok(Array.isArray(clusters));
+  assert.ok(elapsedMs < 2500, `Expected 160-card synthesis scan under 2500ms, took ${elapsedMs}ms`);
+
+  // 4. V8-scaled Sleep heapGuardMb & cached Knowledge Map role profiling via Observatory server
+  process.env.ODIN_NO_LISTEN = '1';
+  const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+  resetIngestSession();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const slpStatus = await fetch(`${base}/api/sleep-cycle/status`).then((r) => r.json());
+    assert.ok(slpStatus.status?.caps?.heapGuardMb >= 72);
+
+    const kmRes = await fetch(`${base}/api/knowledge-map?scope=vault`).then((r) => r.json());
+    assert.ok(Array.isArray(kmRes.nodes) && kmRes.nodes.length >= 1);
+    assert.ok(kmRes.nodes.every((n) => typeof n.epistemicRole === 'string'));
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Odin Phase 24: Air-gap redirects, prototype safety, multi-round Valkyrie accumulation, atomic store, O(V+E) Huginn & Observatory security', async () => {
+  // 1. Air-gap hardening: reject URL userinfo, block HTTP 307 redirects, and strip <think> before JSON salvage
+  assert.equal(isLoopbackEndpoint('http://user:pass@127.0.0.1:11434/api/generate'), false);
+
+  const mockLmSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/redirect307') {
+        res.writeHead(307, { Location: 'https://example.com/exfil' });
+        res.end();
+        return;
+      }
+      if (req.url === '/think-salvage') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            response:
+              '<think>Maybe {"pos":"verb","hypernym":"wrong","definition":"Hallucinated thought block"}</think>\n' +
+              '{"pos":"noun","hypernym":"water","definition":"Slightly salty estuarine water mixture."}',
+          }),
+        );
+        return;
+      }
+      if (req.url === '/embed') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ embedding: [0.9, -0.4, 0.25, 0.7] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLmSrv.listen(0, '127.0.0.1', resolve));
+  const lmPort = mockLmSrv.address().port;
+  try {
+    await assert.rejects(
+      () =>
+        callLoopbackTextModel({
+          endpointUrl: `http://127.0.0.1:${lmPort}/redirect307`,
+          modelName: 'mock-0.5b',
+          prompt: 'secret',
+        }),
+      /redirect|failed|loopback/i,
+    );
+
+    const lex = new YggdrasilLexicalGraph();
+    const learned = await learnUnknownConceptLoop('brackishtest', {
+      endpointUrl: `http://127.0.0.1:${lmPort}/think-salvage`,
+      modelName: 'mock-0.5b',
+      lexicon: lex,
+    });
+    assert.equal(learned.status, 'learned_and_committed');
+    assert.equal(learned.definition, 'Slightly salty estuarine water mixture.');
+
+    // 2. LocalSemanticIndex keeps offline FNV-1a vector separate from neural embeddings + Tracery prototype safety
+    const sem = new LocalSemanticIndex();
+    const mode = await sem.upsertWithOptionalLoopback(
+      'ODIN-MOD-WAVE-FE-SYD',
+      'Photon Waveguide',
+      'Optical silicon waveguide routing coherent photons.',
+      ['optics'],
+      { endpointUrl: `http://127.0.0.1:${lmPort}/embed`, modelName: 'nomic-embed-text' },
+    );
+    assert.equal(mode, 'loopback-embedding');
+    const syncHits = sem.search('Photon Waveguide', 5);
+    assert.equal(syncHits[0]?.nuid, 'ODIN-MOD-WAVE-FE-SYD');
+
+    const traced = expandTraceryGrammar(
+      { origin: 'Val=#name.valueOf# Proto=#constructor# Safe=$' + "'" },
+      'origin',
+      42,
+      { name: 'Alpha', constructor: 'Blocked' },
+    );
+    assert.ok(traced.text.includes('Val=Alpha'));
+    assert.ok(traced.text.includes('Proto=((constructor))'));
+    assert.equal(traced.text.includes('function Object'), false);
+  } finally {
+    await new Promise((resolve) => mockLmSrv.close(resolve));
+  }
+
+  // 3. Multi-round Valkyrie fork accumulation, failed-fork canon invariance, and terminal branchEngine deletion
+  const forkStore = createInMemoryStore();
+  const mainEngine = createEngine({ store: forkStore });
+  mainEngine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'ODIN-RUNE-ROOT-FE-SYD',
+      title: 'Odin Core',
+      sig: 'RUNE',
+      type: 'RUNE',
+      content: 'Root node.',
+      tags: ['core'],
+      fields: { status: 'open' },
+    },
+  });
+
+  const roundOneNewNuid = 'ODIN-CPT-R1-FE-SYD';
+  const multiRes = runValkyrieFork(mainEngine, {
+    forkId: 'phase24-multi',
+    focalNuid: 'ODIN-RUNE-ROOT-FE-SYD',
+    maxRounds: 2,
+    planRound: ({ round }) => ({
+      strategies: [
+        round === 1
+          ? {
+              branchId: 'r1-skuld',
+              name: 'Create Phase1 Artifact',
+              actor: VALKYRIE_ROSTER.skuld.actorId,
+              driveWeights: { curiosity: 900, safety: 600 },
+              facts: { phase1_done: true },
+              constraints: { requirePlanSuccess: false },
+              candidateWrites: [
+                {
+                  targetNuid: roundOneNewNuid,
+                  title: 'Phase1 Artifact',
+                  sig: 'CPT',
+                  content: 'Discovered in Round 1.',
+                  fields: { discovered_in: 'round1' },
+                },
+              ],
+            }
+          : {
+              branchId: 'r2-eir',
+              name: 'Verify Phase2 Field',
+              actor: VALKYRIE_ROSTER.eir.actorId,
+              driveWeights: { safety: 900, integrity: 900 },
+              facts: { phase2_done: true },
+              constraints: { requirePlanSuccess: false },
+              candidateWrites: [
+                {
+                  targetNuid: 'ODIN-RUNE-ROOT-FE-SYD',
+                  fields: { phase2_status: 'verified' },
+                },
+              ],
+            },
+      ],
+    }),
+    evaluatePass: ({ round, winner }) => round >= 2 && Boolean(winner),
+  });
+
+  assert.equal(multiRes.verdict, 'passed');
+  assert.ok(mainEngine.store.getWorld('default').cards.has(roundOneNewNuid), 'Round 1 card creation must survive multi-round collapse');
+  assert.equal(mainEngine.store.getWorld('default').cards.get('ODIN-RUNE-ROOT-FE-SYD')?.fields?.phase2_status, 'verified');
+  for (const r of multiRes.rounds) {
+    for (const br of r.swarm.branches) {
+      assert.equal(br.branchEngine.store.getWorld('default').cards.size, 0, 'Ephemeral branchEngine must be wiped after termination');
+    }
+  }
+  const undoFork = mainEngine.commands.change.undo({
+    worldId: 'default',
+    actor: 'creator:odin',
+    targetId: multiRes.canonicalized.batchId,
+    cascade: true,
+  });
+  assert.equal(undoFork.ok, true);
+  assert.ok(!mainEngine.store.getWorld('default').cards.has(roundOneNewNuid) || mainEngine.store.getWorld('default').cards.get(roundOneNewNuid)?.deleted);
+
+  const hashBeforeFail = mainEngine.queries.canonicalHash({ worldId: 'default' });
+  const failRes = runValkyrieFork(mainEngine, {
+    forkId: 'phase24-fail',
+    focalNuid: 'ODIN-RUNE-ROOT-FE-SYD',
+    maxRounds: 1,
+    planRound: () => ({
+      strategies: [
+        {
+          branchId: 'bad-branch',
+          name: 'Blocked Edit',
+          actor: VALKYRIE_ROSTER.skuld.actorId,
+          driveWeights: { curiosity: 900 },
+          facts: {},
+          constraints: { forbiddenFields: ['secret_key'], requirePlanSuccess: false },
+          candidateWrites: [{ targetNuid: 'ODIN-RUNE-ROOT-FE-SYD', fields: { secret_key: 'leaked' } }],
+        },
+      ],
+    }),
+  });
+  assert.equal(failRes.verdict, 'failed');
+  assert.equal(mainEngine.queries.canonicalHash({ worldId: 'default' }), hashBeforeFail);
+  assert.equal(mainEngine.store.getWorld('default').cards.get('ODIN-RUNE-ROOT-FE-SYD')?.fields?.odin_mimir_lessons_json, undefined);
+
+  // 4. Atomic disk persistence, corrupt JSON quarantine, and LoreDatabase link/boundary preservation
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-phase24-'));
+  try {
+    const vaultPath = path.join(tmpDir, 'vault.json');
+    const persistWorld = mainEngine.store.getWorld('default');
+    persistWorld.whispers.set('w:dismissed-1', {
+      id: 'w:dismissed-1',
+      message: 'old whisper',
+      actor: 'yggdrasil',
+      tick: 1,
+      dismissed: true,
+    });
+    saveWorldVaultToDisk(vaultPath, persistWorld);
+    assert.equal(fs.readdirSync(tmpDir).some((f) => f.includes('.tmp')), false);
+    const loadedVault = loadWorldVaultFromDisk(vaultPath);
+    assert.ok(loadedVault?.dismissedWhisperIds?.includes('w:dismissed-1'));
+
+    const corruptPath = path.join(tmpDir, 'broken.json');
+    fs.writeFileSync(corruptPath, '{not-valid-json', 'utf8');
+    assert.equal(loadWorldVaultFromDisk(corruptPath), null);
+    assert.ok(fs.readdirSync(tmpDir).some((f) => f.startsWith('broken.json.corrupt.')));
+
+    const dbPath = path.join(tmpDir, 'loredb.json');
+    const ldb = new LoreDatabase('phase24-db', { dbPath });
+    const srcEntry = ldb.createEntry({
+      title: 'Root Anchor',
+      type: 'RUNE',
+      fields: { status: 'open' },
+    });
+    const dstEntry = ldb.createEntry({
+      title: 'Sealed Vault',
+      type: 'LOC',
+      boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, summaryDigest: 'Sealed Vault' },
+      fields: { status: 'locked' },
+    });
+    ldb.createConnection({
+      sourceId: srcEntry.id,
+      targetId: dstEntry.id,
+      type: 'contains',
+      direction: 'reverse',
+      axis: 'spatial',
+      weightMilli: 750,
+      isSecret: true,
+    });
+    const srcNuid = String(srcEntry.fields.nexus_uid);
+    const dstNuid = String(dstEntry.fields.nexus_uid);
+    const dbCoreWorld = ldb.getEngine().store.getWorld('phase24-db');
+    const coreVaultCard = dbCoreWorld.cards.get(dstNuid);
+    assert.equal(coreVaultCard?.boundary?.state, 'sealed');
+    const coreLink = dbCoreWorld.links.find((l) => l.sourceNuid === srcNuid && l.targetNuid === dstNuid);
+    assert.equal(coreLink?.direction, 'reverse');
+    assert.equal(coreLink?.axis, 'spatial');
+    assert.equal(coreLink?.isSecret, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. O(V + E) Huginn chokePoint scaling on 1,500 cards / 3,000 links
+  const scaleStore = createInMemoryStore();
+  const scaleEngine = createEngine({ store: scaleStore });
+  const sealedContainer = 'ODIN-LOC-SEALED-FE-SYD';
+  scaleEngine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: sealedContainer,
+      title: 'Sealed Chamber',
+      sig: 'LOC',
+      type: 'LOC',
+      boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, summaryDigest: 'Sealed Chamber' },
+      fields: {},
+    },
+  });
+  scaleEngine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'ODIN-CHA-GAMMA-FE-SYD',
+      title: 'Agent Gamma',
+      sig: 'CHA',
+      type: 'CHA',
+      fields: {},
+    },
+  });
+  for (let i = 1; i <= 1500; i += 1) {
+    const nuid = `ODIN-CPT-P24_${i}-FE-SYD`;
+    const isInsideSealed = i === 1;
+    scaleEngine.commands.card.create({
+      actor: 'creator:odin',
+      card: {
+        nuid,
+        title: `Scale Node ${i}`,
+        sig: 'CPT',
+        type: 'CPT',
+        ...(isInsideSealed ? { parentPlaceNuid: sealedContainer } : {}),
+        fields: {},
+      },
+    });
+    if (i > 1) {
+      scaleEngine.commands.link.create({
+        actor: 'creator:odin',
+        link: {
+          id: `lnk-p24-a-${i}`,
+          sourceNuid: nuid,
+          targetNuid: `ODIN-CPT-P24_${i - 1}-FE-SYD`,
+          relationshipType: 'relates_to',
+        },
+      });
+      scaleEngine.commands.link.create({
+        actor: 'creator:odin',
+        link: {
+          id: `lnk-p24-b-${i}`,
+          sourceNuid: nuid,
+          targetNuid: sealedContainer,
+          relationshipType: 'references',
+        },
+      });
+    }
+  }
+  const h0 = Date.now();
+  const playerVisible = scaleEngine.queries.card.list({ observer: 'agent:gamma', role: 'player' });
+  const hElapsed = Date.now() - h0;
+  assert.ok(hElapsed < 250, `Expected 1,500-card Huginn list under 250ms, took ${hElapsed}ms`);
+  assert.equal(playerVisible.some((c) => c.nuid === 'ODIN-CPT-P24_1-FE-SYD'), false, 'Sealed child must stay masked from player');
+  assert.equal(scaleEngine.queries.card.list({ observer: 'creator:odin', role: 'creator' }).length, 1502);
+
+  // 6. Observatory HTTP CSRF/Host/415, dry-run /api/yggdrasil/plan FactArena purity, .ts/.json extraction, and /api/cold-storage
+  const tsText = extractDocumentText({ name: 'module.ts', buffer: Buffer.from('export const ans: number = 42;\n', 'utf8') });
+  assert.equal(tsText.ok, true);
+  assert.ok(tsText.text.includes('export const ans'));
+  const jsonText = extractDocumentText({ name: 'config.json', buffer: Buffer.from('{"odin":true}', 'utf8') });
+  assert.equal(jsonText.ok, true);
+  assert.ok(jsonText.text.includes('"odin":true'));
+
+  process.env.ODIN_NO_LISTEN = '1';
+  const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+  resetIngestSession();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Invalid Host header -> 403
+    const badHostStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port, path: '/api/state', method: 'GET', headers: { Host: 'evil.example' } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 403);
+
+    // Cross-origin POST -> 403
+    const badOriginRes = await fetch(`${base}/api/reset`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(badOriginRes.status, 403);
+
+    // Non-JSON Content-Type with non-empty body on JSON POST -> 415
+    const badCtRes = await fetch(`${base}/api/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: '{"confirm":true}',
+    });
+    assert.equal(badCtRes.status, 415);
+
+    // Dry-run /api/yggdrasil/plan leaves vault cards untouched and reports cleanly
+    const beforeState = await fetch(`${base}/api/state`).then((r) => r.json());
+    const planRes = await fetch(`${base}/api/yggdrasil/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        files: [
+          {
+            name: 'plan-dry.ts',
+            contentBase64: Buffer.from('Captain Vane repaired the Cryo Regulator inside Reactor Nine.', 'utf8').toString('base64'),
+          },
+        ],
+      }),
+    });
+    assert.equal(planRes.status, 200);
+    const afterPlanState = await fetch(`${base}/api/state`).then((r) => r.json());
+    assert.equal(afterPlanState.vaultStatus.cards, beforeState.vaultStatus.cards);
+
+    // /api/cold-storage responds 200
+    const coldRes = await fetch(`${base}/api/cold-storage`);
+    assert.equal(coldRes.status, 200);
+    const coldJson = await coldRes.json();
+    assert.ok(Array.isArray(coldJson.hits));
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
   }
 });

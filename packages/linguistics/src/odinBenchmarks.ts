@@ -1025,6 +1025,29 @@ function relationMatches(
   return gWords.some((gw) => rWords.some((rw) => tokensCompatible(rw, gw))) || rWords.includes(gWords[0]);
 }
 
+function hasLocalWindowSupport(
+  textFold: string,
+  subjKey: string,
+  objKey: string,
+  maxSpanChars = 280,
+): boolean {
+  if (!textFold || !subjKey || !objKey) return false;
+  let from = 0;
+  let checks = 0;
+  while (from < textFold.length && checks < 200) {
+    const idx = textFold.indexOf(subjKey, from);
+    if (idx < 0) break;
+    checks += 1;
+    const winStart = Math.max(0, idx - maxSpanChars);
+    const winEnd = Math.min(textFold.length, idx + subjKey.length + maxSpanChars);
+    if (textFold.slice(winStart, winEnd).includes(objKey)) {
+      return true;
+    }
+    from = idx + subjKey.length;
+  }
+  return false;
+}
+
 function countDuplicateEntitiesPer100(world: CoreWorldState): number {
   const seen = new Set<string>();
   let active = 0;
@@ -1133,7 +1156,7 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
   const relRecallDenom = Math.max(1, spec.goldRelations.length);
   const relationRecallPct = Math.round((goldMatched * 1000) / relRecallDenom) / 10;
 
-  // An extracted relation is supported if its sentence/text explicitly mentions both subject & object near each other or matches gold
+  // An extracted relation is supported if its sentence or local text window mentions both subject & object
   const fullFold = foldEntityName(spec.text);
   let supportedExtracted = 0;
   for (const er of extractedRelations) {
@@ -1141,8 +1164,8 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
     const oKey = entityIdentityKey(er.object);
     const sentFold = foldEntityName(er.sentence);
     const groundedInSent = sentFold.includes(sKey) && sentFold.includes(oKey);
-    const groundedInText = fullFold.includes(sKey) && fullFold.includes(oKey);
-    if (groundedInSent || groundedInText) supportedExtracted += 1;
+    const groundedLocally = hasLocalWindowSupport(fullFold, sKey, oKey, 280);
+    if (groundedInSent || groundedLocally) supportedExtracted += 1;
   }
   const relPrecDenom = Math.max(1, extractedRelations.length);
   const relationPrecisionPct =
@@ -1188,7 +1211,14 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
       const kid = eid >= 0 ? runA.arena.symbols.getKeyId(chk.key) : -1;
       const f = eid >= 0 && kid >= 0 ? runA.arena.getFact(eid, kid) : null;
       const confPct = f ? Math.round(f.confidenceMilli / 10) : 50;
-      const ok = chk.isTrueInBook ? 100 : 0;
+      const actualVal = eid >= 0 && kid >= 0 ? runA.arena.getFactValue(eid, kid) : undefined;
+      const actualFold = actualVal !== undefined ? foldEntityName(String(actualVal)) : '';
+      const expFold = foldEntityName(chk.expectedValue ?? '');
+      const valueMatches =
+        Boolean(expFold) &&
+        actualFold !== '[tbd]' &&
+        (actualFold === expFold || actualFold.includes(expFold));
+      const ok = chk.isTrueInBook && valueMatches ? 100 : 0;
       calSamples.push({ confidencePct: confPct, empiricalOk: ok });
     }
   } else {
@@ -1269,9 +1299,9 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
   const tbdAfter = compoundingReport.final.tbdCount;
 
   // 9. Answer quality across Bare vs Naive Search vs +ODIN (post-consolidation engine)
-  const bareBaseline = scoreAnswerSet(spec.questions, (q) => ({
-    answer: `Uncertain about "${q.prompt}" without book memory.`,
-    abstained: q.expectAbstain ? false : true,
+  const bareBaseline = scoreAnswerSet(spec.questions, () => ({
+    answer: 'Uncertain without book memory.',
+    abstained: true,
   }));
   const naiveSearch = scoreAnswerSet(spec.questions, (q) =>
     naiveSearchBaseline(spec.text, q.prompt),

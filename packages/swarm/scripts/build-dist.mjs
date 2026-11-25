@@ -24,11 +24,11 @@ await esbuild.build({
     {
       name: 'external-workspace-deps',
       setup(build) {
-        build.onResolve({ filter: /^@workspace\/core$/ }, () => ({
+        build.onResolve({ filter: /^@workspace\/core(\/.*)?$/ }, () => ({
           path: '../../core/dist/index.js',
           external: true,
         }));
-        build.onResolve({ filter: /^@workspace\/linguistics$/ }, () => ({
+        build.onResolve({ filter: /^@workspace\/linguistics(\/.*)?$/ }, () => ({
           path: '../../linguistics/dist/index.js',
           external: true,
         }));

@@ -3,9 +3,88 @@
 
 import zlib from 'node:zlib';
 
-export const MAX_PDF_BYTES = 12 * 1024 * 1024;
-export const MAX_TEXT_BYTES = 8 * 1024 * 1024;
-export const MAX_EXTRACTED_CHARS = 2 * 1024 * 1024;
+export const MAX_PDF_BYTES = 512 * 1024 * 1024;
+export const MAX_TEXT_BYTES = 16 * 1024 * 1024;
+export const MAX_EXTRACTED_CHARS = 8 * 1024 * 1024;
+
+const STREAM_BYTES = Buffer.from('stream', 'latin1');
+const ENDSTREAM_BYTES = Buffer.from('endstream', 'latin1');
+const METADATA_SCAN_CHUNK_BYTES = 64 * 1024;
+const METADATA_SCAN_OVERLAP_BYTES = 512;
+const MAX_INDIVIDUAL_TEXT_STREAM_BYTES = 16 * 1024 * 1024;
+const SKIP_NON_FONT_REFS = new Set([
+  'Parent', 'Pages', 'Root', 'Info', 'Resources', 'Contents', 'ExtGState',
+  'XObject', 'ColorSpace', 'Pattern', 'Shading', 'Annots', 'Dest', 'Outlines',
+  'StructTreeRoot', 'Metadata', 'MarkInfo', 'Lang', 'ViewerPreferences',
+  'MediaBox', 'CropBox', 'TrimBox', 'BleedBox', 'ArtBox', 'Length', 'Kids',
+  'First', 'Last', 'Next', 'Prev', 'ProcSet', 'ToUnicode', 'FontDescriptor',
+  'CIDSystemInfo', 'DescendantFonts', 'Filter', 'DecodeParms', 'FontFile',
+  'FontFile2', 'FontFile3', 'Encoding', 'DR', 'DA', 'AcroForm', 'Fields',
+  'P', 'B', 'K', 'S', 'Pg', 'A', 'StructParents', 'Nums', 'OCProperties',
+  'OCGs', 'D', 'ON', 'OFF', 'Order', 'RBGroups', 'OpenAction', 'Names',
+  'Dests', 'EmbeddedFiles', 'PageLabels', 'Threads', 'RoleMap', 'ClassMap',
+]);
+
+function isAsciiLetter(byteVal) {
+  return (byteVal >= 65 && byteVal <= 90) || (byteVal >= 97 && byteVal <= 122);
+}
+
+function isLikelyFontResourceName(key) {
+  if (!key || key.length > 24 || SKIP_NON_FONT_REFS.has(key)) return false;
+  if (/^(?:Im|GS|Fm|CS|Sh|Pt|Xi)\d+$/i.test(key)) return false;
+  return true;
+}
+
+function scanMetadataGap(buffer, gapStart, gapEnd, scanState) {
+  if (gapEnd <= gapStart || scanState.encrypted) return;
+  for (let pos = gapStart; pos < gapEnd; pos += METADATA_SCAN_CHUNK_BYTES) {
+    const sliceStart = pos === gapStart
+      ? gapStart
+      : Math.max(gapStart, pos - METADATA_SCAN_OVERLAP_BYTES);
+    const sliceEnd = Math.min(gapEnd, pos + METADATA_SCAN_CHUNK_BYTES);
+    const newBoundary = pos - sliceStart;
+    const chunk = buffer.subarray(sliceStart, sliceEnd).toString('latin1');
+
+    if (/\/Encrypt\b/.test(chunk)) {
+      scanState.encrypted = true;
+      return;
+    }
+
+    const pageRe = /\/Type\s*\/Page(?!s)\b/g;
+    let pm;
+    while ((pm = pageRe.exec(chunk)) !== null) {
+      if (pm.index >= newBoundary) scanState.pageCount += 1;
+    }
+
+    const tuRe = /\/ToUnicode\s+(\d+)\s+0\s+R/g;
+    let tm;
+    while ((tm = tuRe.exec(chunk)) !== null) {
+      if (tm.index < newBoundary) continue;
+      const win = chunk.slice(Math.max(0, tm.index - 500), tm.index);
+      const objRe = /\b(\d+)\s+0\s+obj\b/g;
+      let om;
+      let lastObj = null;
+      while ((om = objRe.exec(win)) !== null) lastObj = om[1];
+      if (lastObj) {
+        scanState.topToUnicode.push({ fontObjId: lastObj, cmapObjId: tm[1] });
+      }
+    }
+
+    const refRe = /\/([A-Za-z0-9_+.-]+)\s+(\d+)\s+0\s+R/g;
+    let rm;
+    while ((rm = refRe.exec(chunk)) !== null) {
+      if (rm.index < newBoundary) continue;
+      if (!isLikelyFontResourceName(rm[1])) continue;
+      let set = scanState.fontRefsByObjId.get(rm[2]);
+      if (!set) {
+        if (scanState.fontRefsByObjId.size >= 25000) continue;
+        set = new Set();
+        scanState.fontRefsByObjId.set(rm[2], set);
+      }
+      set.add(`/${rm[1]}`);
+    }
+  }
+}
 
 function decodePdfOctalAndEscapes(raw) {
   let out = '';
@@ -478,6 +557,17 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
     };
   }
 
+  if (buffer.length === 0) {
+    return {
+      ok: false,
+      text: '',
+      pageCount: 0,
+      warnings,
+      errors: ['Empty PDF payload (0 bytes received). Check that the file is fully downloaded locally and not a cloud-only placeholder.'],
+      code: 'PDF_EMPTY_PAYLOAD',
+    };
+  }
+
   if (buffer.length > maxBytes) {
     return {
       ok: false,
@@ -501,61 +591,108 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
     };
   }
 
-  const latin = buffer.toString('latin1');
-  if (/\/Encrypt\b/.test(latin)) {
-    return {
-      ok: false,
-      text: '',
-      pageCount: 0,
-      warnings,
-      errors: ['Encrypted or password-protected PDFs cannot be extracted locally. Export an unencrypted PDF or .md/.txt file.'],
-      code: 'PDF_ENCRYPTED',
-    };
-  }
-
-  const pageMatches = latin.match(/\/Type\s*\/Page(?!s)\b/g);
-  const pageCount = Math.max(1, pageMatches ? pageMatches.length : 1);
+  const scanState = {
+    encrypted: false,
+    pageCount: 0,
+    topToUnicode: [],
+    fontRefsByObjId: new Map(),
+  };
 
   const decodedStreams = [];
   const objectStreamRecords = [];
   const cmapStreamRecords = [];
-  const streamRe = /stream\r?\n/g;
-  let sMatch;
   let totalDecodedChars = 0;
+  let streamScanTruncated = false;
+  let cursor = 0;
+  let prevGapEnd = 0;
 
-  while ((sMatch = streamRe.exec(latin)) !== null) {
-    const streamStart = sMatch.index + sMatch[0].length;
-    const endIdx = latin.indexOf('endstream', streamStart);
-    if (endIdx === -1) break;
+  while (cursor < buffer.length) {
+    const idx = buffer.indexOf(STREAM_BYTES, cursor);
+    if (idx === -1) break;
 
-    let streamEnd = endIdx;
-    if (latin[streamEnd - 1] === '\n') streamEnd -= 1;
-    if (latin[streamEnd - 1] === '\r') streamEnd -= 1;
-
-    const dict = findPrecedingDictionary(latin, sMatch.index);
-    const isObjStm = /\/Type\s*\/ObjStm\b/.test(dict);
-    if (
-      !isObjStm &&
-      /\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|OpenType|XML)\b|\/Type\s*\/XRef\b|\/Length1\b|\/(?:CCITTFaxDecode|DCTDecode|JBIG2Decode|JPXDecode)\b/.test(
-        dict,
-      )
-    ) {
-      streamRe.lastIndex = endIdx + 9;
+    if (idx > 0 && isAsciiLetter(buffer[idx - 1])) {
+      cursor = idx + 6;
       continue;
     }
 
-    const rawSlice = buffer.subarray(streamStart, Math.max(streamStart, streamEnd));
+    let streamStart = -1;
+    if (buffer[idx + 6] === 0x0d && buffer[idx + 7] === 0x0a) streamStart = idx + 8;
+    else if (buffer[idx + 6] === 0x0a || buffer[idx + 6] === 0x0d) streamStart = idx + 7;
+
+    if (streamStart === -1) {
+      cursor = idx + 6;
+      continue;
+    }
+
+    scanMetadataGap(buffer, prevGapEnd, idx, scanState);
+    if (scanState.encrypted) {
+      return {
+        ok: false,
+        text: '',
+        pageCount: 0,
+        warnings,
+        errors: ['Encrypted or password-protected PDFs cannot be extracted locally. Export an unencrypted PDF or .md/.txt file.'],
+        code: 'PDF_ENCRYPTED',
+      };
+    }
+
+    const preText = buffer.subarray(Math.max(0, idx - 4096), idx).toString('latin1');
+    const dict = findPrecedingDictionary(preText, preText.length);
+
+    let endIdx = -1;
+    const lenMatch = /\/Length\s+(\d+)(?!\s+\d+\s+R)/.exec(dict);
+    if (lenMatch) {
+      const declaredLen = Number(lenMatch[1]);
+      if (Number.isFinite(declaredLen) && declaredLen >= 0) {
+        const probeAt = Math.max(streamStart, streamStart + declaredLen - 4);
+        if (probeAt < buffer.length) {
+          const candidate = buffer.indexOf(ENDSTREAM_BYTES, probeAt);
+          if (candidate !== -1 && candidate <= streamStart + declaredLen + 64) {
+            endIdx = candidate;
+          }
+        }
+      }
+    }
+    if (endIdx === -1) {
+      endIdx = buffer.indexOf(ENDSTREAM_BYTES, streamStart);
+    }
+    if (endIdx === -1) {
+      prevGapEnd = streamStart;
+      break;
+    }
+
+    let streamEnd = endIdx;
+    if (streamEnd > streamStart && buffer[streamEnd - 1] === 0x0a) streamEnd -= 1;
+    if (streamEnd > streamStart && buffer[streamEnd - 1] === 0x0d) streamEnd -= 1;
+
+    const rawStreamBytes = Math.max(0, streamEnd - streamStart);
+    const isObjStm = /\/Type\s*\/ObjStm\b/.test(dict);
+    const skipNonText =
+      !isObjStm &&
+      (/\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|OpenType|XML)\b|\/Type\s*\/XRef\b|\/Length1\b|\/(?:CCITTFaxDecode|DCTDecode|JBIG2Decode|JPXDecode)\b/.test(
+        dict,
+      ) ||
+        rawStreamBytes > MAX_INDIVIDUAL_TEXT_STREAM_BYTES);
+
+    if (skipNonText || streamScanTruncated) {
+      prevGapEnd = endIdx + 9;
+      cursor = endIdx + 9;
+      continue;
+    }
+
+    const rawSlice = buffer.subarray(streamStart, streamEnd);
     let streamBytes = rawSlice;
 
     if (/\/FlateDecode\b/.test(dict)) {
       try {
-        streamBytes = zlib.inflateSync(rawSlice);
+        streamBytes = zlib.inflateSync(rawSlice, { maxOutputLength: 16 * 1024 * 1024 });
       } catch {
         try {
-          streamBytes = zlib.inflateRawSync(rawSlice);
+          streamBytes = zlib.inflateRawSync(rawSlice, { maxOutputLength: 16 * 1024 * 1024 });
         } catch (err) {
           warnings.push(`Skipped compressed PDF stream (${err instanceof Error ? err.message : String(err)})`);
-          streamRe.lastIndex = endIdx + 9;
+          prevGapEnd = endIdx + 9;
+          cursor = endIdx + 9;
           continue;
         }
       }
@@ -574,7 +711,8 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
           objectStreamRecords.push({ id: objId, body: decodedText.slice(off, nextOff) });
         }
       }
-      streamRe.lastIndex = endIdx + 9;
+      prevGapEnd = endIdx + 9;
+      cursor = endIdx + 9;
       continue;
     }
 
@@ -583,29 +721,50 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
       decodedText.startsWith('OTTO') ||
       (decodedText.includes('glyf') && decodedText.includes('hhea'))
     ) {
-      streamRe.lastIndex = endIdx + 9;
+      prevGapEnd = endIdx + 9;
+      cursor = endIdx + 9;
       continue;
     }
 
     if (decodedText.includes('beginbfchar') || decodedText.includes('beginbfrange')) {
-      const preObjWindow = latin.slice(Math.max(0, sMatch.index - dict.length - 64), sMatch.index);
+      const preObjWindow = buffer
+        .subarray(Math.max(0, idx - dict.length - 96), idx)
+        .toString('latin1');
       let objId = null;
       const objRe = /\b(\d+)\s+0\s+obj\b/g;
       let om;
       while ((om = objRe.exec(preObjWindow)) !== null) objId = om[1];
       cmapStreamRecords.push({ objId, text: decodedText });
-      streamRe.lastIndex = endIdx + 9;
+      prevGapEnd = endIdx + 9;
+      cursor = endIdx + 9;
       continue;
     }
 
     totalDecodedChars += decodedText.length;
     decodedStreams.push(decodedText);
-    streamRe.lastIndex = endIdx + 9;
-    if (totalDecodedChars > maxChars * 4) {
+    prevGapEnd = endIdx + 9;
+    cursor = endIdx + 9;
+    if (totalDecodedChars > maxChars * 8) {
       warnings.push('Truncated PDF stream scan after reaching memory safety cap.');
-      break;
+      streamScanTruncated = true;
     }
   }
+
+  if (prevGapEnd < buffer.length) {
+    scanMetadataGap(buffer, prevGapEnd, buffer.length, scanState);
+    if (scanState.encrypted) {
+      return {
+        ok: false,
+        text: '',
+        pageCount: 0,
+        warnings,
+        errors: ['Encrypted or password-protected PDFs cannot be extracted locally. Export an unencrypted PDF or .md/.txt file.'],
+        code: 'PDF_ENCRYPTED',
+      };
+    }
+  }
+
+  const pageCount = Math.max(1, scanState.pageCount);
 
   const cmap = new Map();
   const cmapByObjNum = new Map();
@@ -626,27 +785,27 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
       fontObjToCmap.set(rec.id, cmapByObjNum.get(tu[1]));
     }
   }
-  const topTuRe = /\/ToUnicode\s+(\d+)\s+0\s+R/g;
-  let tuMatch;
-  while ((tuMatch = topTuRe.exec(latin)) !== null) {
-    if (!cmapByObjNum.has(tuMatch[1])) continue;
-    const win = latin.slice(Math.max(0, tuMatch.index - 500), tuMatch.index);
-    const objRe = /\b(\d+)\s+0\s+obj\b/g;
-    let om;
-    let lastObj = null;
-    while ((om = objRe.exec(win)) !== null) lastObj = om[1];
-    if (lastObj && !fontObjToCmap.has(lastObj)) {
-      fontObjToCmap.set(lastObj, cmapByObjNum.get(tuMatch[1]));
+  for (const mapping of scanState.topToUnicode) {
+    if (cmapByObjNum.has(mapping.cmapObjId) && !fontObjToCmap.has(mapping.fontObjId)) {
+      fontObjToCmap.set(mapping.fontObjId, cmapByObjNum.get(mapping.cmapObjId));
     }
   }
 
   const fontCmaps = new Map();
   if (fontObjToCmap.size > 0) {
+    for (const [fontObjId, cm] of fontObjToCmap) {
+      const names = scanState.fontRefsByObjId.get(fontObjId);
+      if (names) {
+        for (const fontName of names) {
+          fontCmaps.set(fontName, cm);
+        }
+      }
+    }
     const refRe = /\/([A-Za-z0-9_+.-]+)\s+(\d+)\s+0\s+R/g;
-    for (const sourceText of [latin, ...objectStreamRecords.map((r) => r.body)]) {
+    for (const rec of objectStreamRecords) {
       refRe.lastIndex = 0;
       let rm;
-      while ((rm = refRe.exec(sourceText)) !== null) {
+      while ((rm = refRe.exec(rec.body)) !== null) {
         const cm = fontObjToCmap.get(rm[2]);
         if (cm) fontCmaps.set(`/${rm[1]}`, cm);
       }
@@ -662,15 +821,15 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
       textChunks.push(extracted);
       charCount += extracted.length;
       if (charCount >= maxChars) {
-        warnings.push('Extracted PDF text truncated at 2 MB character safety cap.');
+        warnings.push('Extracted PDF text truncated at character safety cap.');
         break;
       }
     }
   }
 
-  // Fallback for plain unwrapped PDF content if no streams contained BT..ET
-  if (textChunks.length === 0) {
-    const direct = extractTextFromContentStream(latin, cmap, fontCmaps);
+  // Fallback for small plain unwrapped PDF content if no streams contained BT..ET
+  if (textChunks.length === 0 && buffer.length <= 4 * 1024 * 1024) {
+    const direct = extractTextFromContentStream(buffer.toString('latin1'), cmap, fontCmaps);
     if (direct.trim()) textChunks.push(direct);
   }
 
@@ -696,14 +855,36 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
   };
 }
 
-export function extractDocumentText(input) {
+const TEXT_LIKE_EXTENSIONS = new Set([
+  '.md', '.markdown', '.txt', '.json', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+  '.csv', '.py', '.rs', '.go', '.java', '.c', '.cpp', '.cc', '.h', '.hpp', '.cs',
+  '.sh', '.ps1', '.sql', '.yaml', '.yml', '.toml',
+]);
+
+export function extractDocumentText(input, options = {}) {
   const name = String(input?.name ?? 'document.txt').trim() || 'document.txt';
   const ext = name.includes('.') ? name.slice(name.lastIndexOf('.')).toLowerCase() : '.txt';
 
-  if (ext === '.md' || ext === '.markdown' || ext === '.txt') {
+  if (TEXT_LIKE_EXTENSIONS.has(ext)) {
     let text = typeof input?.text === 'string' ? input.text : '';
     let byteLength = Buffer.byteLength(text, 'utf8');
-    if (!text && typeof input?.contentBase64 === 'string' && input.contentBase64.length > 0) {
+    if (!text && Buffer.isBuffer(input?.buffer)) {
+      byteLength = input.buffer.length;
+      if (byteLength > MAX_TEXT_BYTES) {
+        return {
+          ok: false,
+          name,
+          format: ext.slice(1),
+          text: '',
+          byteLength,
+          pageCount: 0,
+          warnings: [],
+          errors: [`Text file exceeds maximum allowed size (${Math.round(MAX_TEXT_BYTES / (1024 * 1024))} MB).`],
+          code: 'TEXT_TOO_LARGE',
+        };
+      }
+      text = input.buffer.toString('utf8');
+    } else if (!text && typeof input?.contentBase64 === 'string' && input.contentBase64.length > 0) {
       const buf = Buffer.from(input.contentBase64, 'base64');
       byteLength = buf.length;
       if (byteLength > MAX_TEXT_BYTES) {
@@ -737,7 +918,7 @@ export function extractDocumentText(input) {
     return {
       ok: true,
       name,
-      format: ext === '.txt' ? 'txt' : 'md',
+      format: ext === '.txt' ? 'txt' : ext === '.md' || ext === '.markdown' ? 'md' : ext.slice(1),
       text: text.replace(/\r\n/g, '\n'),
       byteLength,
       pageCount: 1,
@@ -747,7 +928,13 @@ export function extractDocumentText(input) {
   }
 
   if (ext === '.pdf') {
-    if (typeof input?.contentBase64 !== 'string' || !input.contentBase64.trim()) {
+    let buf = null;
+    if (Buffer.isBuffer(input?.buffer)) {
+      buf = input.buffer;
+    } else if (typeof input?.contentBase64 === 'string' && input.contentBase64.trim()) {
+      buf = Buffer.from(input.contentBase64, 'base64');
+    }
+    if (!buf || buf.length === 0) {
       return {
         ok: false,
         name,
@@ -756,12 +943,11 @@ export function extractDocumentText(input) {
         byteLength: 0,
         pageCount: 0,
         warnings: [],
-        errors: ['Missing PDF binary payload (contentBase64).'],
-        code: 'PDF_INVALID',
+        errors: ['Empty or missing PDF payload (0 bytes received). Check that the file is fully downloaded locally and not a cloud-only placeholder.'],
+        code: 'PDF_EMPTY_PAYLOAD',
       };
     }
-    const buf = Buffer.from(input.contentBase64, 'base64');
-    const res = extractTextFromPdfBuffer(buf);
+    const res = extractTextFromPdfBuffer(buf, options);
     return {
       ...res,
       name,

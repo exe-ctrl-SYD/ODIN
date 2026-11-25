@@ -118,16 +118,34 @@ export interface SpeculativeSwarmResult {
   recommendAutoCherryPick: boolean;
 }
 
+function clonePlainValue<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map((item) => clonePlainValue(item)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = clonePlainValue(v);
+  }
+  return out as T;
+}
+
 /**
- * Shallow copy-on-write card overlay avoiding full `JSON.parse(JSON.stringify(...))`
- * heap spikes under Odin's 96 MB heap budget.
+ * Copy-on-write card clone isolating nested field objects/arrays without full JSON round-trips.
  */
 function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
+  const clonedFields: Record<string, unknown> = {};
+  if (c.fields) {
+    for (const [k, v] of Object.entries(c.fields)) {
+      clonedFields[k] = v !== null && typeof v === 'object' ? clonePlainValue(v) : v;
+    }
+  }
   return {
     ...c,
     tags: c.tags ? [...c.tags] : [],
-    fields: c.fields ? { ...c.fields } : {},
-    ...(c.fieldMeta ? { fieldMeta: { ...c.fieldMeta } } : {}),
+    fields: clonedFields,
+    ...(c.fieldMeta ? { fieldMeta: clonePlainValue(c.fieldMeta) } : {}),
+    ...(c.components ? { components: clonePlainValue(c.components) } : {}),
+    ...(c.selfUnawareFields ? { selfUnawareFields: [...c.selfUnawareFields] } : {}),
+    ...(c.utilities ? { utilities: { ...c.utilities } } : {}),
     ...(c.boundary ? { boundary: { ...c.boundary } } : {}),
   };
 }
@@ -188,7 +206,7 @@ export function forkSpeculativeBranch(
       .map((l) => ({ ...l }));
     epistemicEvents = sourceWorld.epistemicEvents
       .filter((e) => subtree.has(e.subjectNuid))
-      .map((e) => ({ ...e }));
+      .map((e) => clonePlainValue(e));
     memories = sourceWorld.memories
       .filter((m) => subtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && subtree.has(m.subjectNuid)))
       .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
@@ -201,7 +219,7 @@ export function forkSpeculativeBranch(
       .map((l) => ({ ...l }));
     epistemicEvents = sourceWorld.epistemicEvents
       .filter((e) => includedNuids.has(e.subjectNuid))
-      .map((e) => ({ ...e }));
+      .map((e) => clonePlainValue(e));
     memories = sourceWorld.memories
       .filter((m) => includedNuids.has(m.ownerNuid))
       .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
@@ -223,8 +241,20 @@ export function forkSpeculativeBranch(
   });
 
   const branchWorld = branchStore.getWorld(worldId);
-  branchWorld.intents = new Map(sourceWorld.intents);
-  branchWorld.personas = new Map(sourceWorld.personas);
+  for (const [k, v] of sourceWorld.intents.entries()) {
+    branchWorld.intents.set(k, clonePlainValue(v));
+  }
+  for (const [k, v] of sourceWorld.personas.entries()) {
+    branchWorld.personas.set(k, clonePlainValue(v));
+  }
+  for (const [k, v] of sourceWorld.nuidAliases.entries()) {
+    branchWorld.nuidAliases.set(k, { ...v });
+  }
+  if (sourceWorld.actions && branchWorld.actions) {
+    for (const [k, v] of sourceWorld.actions.entries()) {
+      branchWorld.actions.set(k, clonePlainValue(v));
+    }
+  }
   for (const [k, v] of sourceWorld.runtimeTrackers.entries()) {
     branchWorld.runtimeTrackers.set(k, JSON.parse(JSON.stringify(v)));
   }
@@ -408,12 +438,20 @@ export function deploySubAgent(
       }
     }
     if (write.fields) {
-      for (const fk of Object.keys(write.fields)) {
+      const safeFields: Record<string, unknown> = {};
+      let hadAllowedField = false;
+      for (const [fk, fv] of Object.entries(write.fields)) {
         if (forbiddenSet.has(fk.toLowerCase())) {
           forbiddenViolation = true;
           constraintFailed = true;
           reasons.push(`Constraint breach: touched forbidden field "${fk}"`);
+          continue;
         }
+        safeFields[fk] = fv;
+        hadAllowedField = true;
+      }
+      if (!hadAllowedField) {
+        continue;
       }
       const existing = branchEngine.queries.card.get({
         worldId,
@@ -426,10 +464,21 @@ export function deploySubAgent(
           worldId,
           actor: strategy.actor,
           nuid: existing.nuid,
-          fields: write.fields,
+          fields: safeFields,
           batchId,
           mode: 'discovery',
         });
+        if (write.boundary) {
+          branchEngine.commands.card.update({
+            worldId,
+            actor: strategy.actor,
+            nuid: existing.nuid,
+            patch: { boundary: { ...write.boundary } },
+            replaceFields: false,
+            batchId,
+            mode: 'discovery',
+          });
+        }
       } else {
         branchEngine.commands.card.create({
           worldId,
@@ -440,15 +489,12 @@ export function deploySubAgent(
             sig: write.sig ?? 'LOR',
             ...(write.content !== undefined ? { content: write.content } : {}),
             ...(write.parentPlaceNuid !== undefined ? { parentPlaceNuid: write.parentPlaceNuid } : {}),
-            fields: write.fields,
+            ...(write.boundary ? { boundary: { ...write.boundary } } : {}),
+            fields: safeFields,
           },
           batchId,
           mode: 'discovery',
         });
-        if (write.boundary) {
-          const created = branchWorld.cards.get(write.targetNuid);
-          if (created) created.boundary = { ...write.boundary };
-        }
       }
     }
     for (const tr of write.trackerUpdates ?? []) {
@@ -611,42 +657,38 @@ export interface CherryPickResult {
   canonHashAfter: string;
 }
 
-/**
- * Cherry-picks selected diffs from a winning branch into `mainEngine` as one undoable `batchId`,
- * optionally adapting the winning sub-agent's utility weights onto the core parameter entity.
- */
-export function cherryPickBranchToCanon(
-  mainEngine: LoreEngineInstance,
-  branch: SubAgentBranchResult,
-  options: {
-    worldId?: string;
-    actor?: string;
-    changeIds?: readonly string[];
-    adaptCoreParameters?: boolean;
-    batchId?: string;
-  } = {},
-): CherryPickResult {
-  const worldId = options.worldId ?? 'default';
-  const actor = options.actor ?? 'creator:odin';
-  const canonHashBefore = mainEngine.queries.canonicalHash({ worldId });
-  const batchId = options.batchId ?? `cherry-${branch.branchId}-${mainEngine.journal.list(worldId).length + 1}`;
-  const selectedIds = options.changeIds ? new Set(options.changeIds) : null;
-
-  const targetChanges = branch.changes.filter((c) => !selectedIds || selectedIds.has(c.changeId));
+function replayChangesOntoEngine(
+  targetEngine: LoreEngineInstance,
+  changes: readonly ChangeLogEntry[],
+  opts: { worldId: string; actor: string; batchId: string },
+): { appliedChangeCount: number; promotedFields: Record<string, unknown> } {
+  const { worldId, actor, batchId } = opts;
   let appliedChangeCount = 0;
   const promotedFields: Record<string, unknown> = {};
+  const targetWorld = targetEngine.store.getWorld(worldId);
 
-  for (const chg of targetChanges) {
+  for (const chg of changes) {
+    if (chg.status !== 'active') continue;
     for (const cd of chg.cardDiffs) {
       if (!cd.existedBefore && cd.existedAfter && cd.cardAfter) {
-        mainEngine.commands.card.create({
+        targetEngine.commands.card.create({
           worldId,
           actor,
-          card: cd.cardAfter,
+          card: cloneCardCopyOnWrite(cd.cardAfter),
           batchId,
           mode: 'discovery',
         });
         appliedChangeCount += 1;
+      } else if (cd.existedBefore && cd.existedAfter && cd.cardAfter?.boundary && targetWorld.cards.has(cd.nuid)) {
+        targetEngine.commands.card.update({
+          worldId,
+          actor,
+          nuid: cd.nuid,
+          patch: { boundary: { ...cd.cardAfter.boundary } },
+          replaceFields: false,
+          batchId,
+          mode: 'discovery',
+        });
       }
     }
 
@@ -660,7 +702,7 @@ export function cherryPickBranchToCanon(
       fieldPatchByNuid.set(fd.nuid, bag);
     }
     for (const [nuid, fields] of fieldPatchByNuid.entries()) {
-      mainEngine.commands.card.updateFields({
+      targetEngine.commands.card.updateFields({
         worldId,
         actor,
         nuid,
@@ -670,7 +712,60 @@ export function cherryPickBranchToCanon(
       });
       appliedChangeCount += 1;
     }
+
+    for (const ld of chg.linkDiffs ?? []) {
+      if (!ld.before && ld.after) {
+        targetEngine.commands.link.create({
+          worldId,
+          actor,
+          link: { ...ld.after },
+          batchId,
+          mode: 'discovery',
+        });
+        appliedChangeCount += 1;
+      }
+    }
   }
+  return { appliedChangeCount, promotedFields };
+}
+
+/**
+ * Cherry-picks selected diffs from a winning branch into `mainEngine` as one undoable `batchId`,
+ * optionally adapting the winning sub-agent's utility weights onto the core parameter entity.
+ */
+export function cherryPickBranchToCanon(
+  mainEngine: LoreEngineInstance,
+  branch: SubAgentBranchResult,
+  options: {
+    worldId?: string;
+    actor?: string;
+    changeIds?: readonly string[];
+    adaptCoreParameters?: boolean;
+    allowFailedOverride?: boolean;
+    batchId?: string;
+  } = {},
+): CherryPickResult {
+  const worldId = options.worldId ?? 'default';
+  const actor = options.actor ?? 'creator:odin';
+  const canonHashBefore = mainEngine.queries.canonicalHash({ worldId });
+  if (branch.score?.verdict === 'failed' && !options.allowFailedOverride) {
+    return {
+      ok: false,
+      batchId: '',
+      appliedChangeCount: 0,
+      adaptedParameters: false,
+      promotedFields: {},
+      canonHashBefore,
+      canonHashAfter: canonHashBefore,
+    };
+  }
+  const batchId = options.batchId ?? `cherry-${branch.branchId}-${mainEngine.journal.list(worldId).length + 1}`;
+  const selectedIds = options.changeIds ? new Set(options.changeIds) : null;
+
+  const targetChanges = branch.changes.filter((c) => !selectedIds || selectedIds.has(c.changeId));
+  const replay = replayChangesOntoEngine(mainEngine, targetChanges, { worldId, actor, batchId });
+  let appliedChangeCount = replay.appliedChangeCount;
+  const promotedFields = replay.promotedFields;
 
   let adaptedParameters = false;
   if (options.adaptCoreParameters !== false) {
@@ -1314,9 +1409,18 @@ export function runValkyrieFork(
         pivotsTaken += 1;
       }
 
-      const scopedStrategies = options.scopeRootNuid
-        ? planOut.strategies.map((s) => ({ ...s, scopeRootNuid: s.scopeRootNuid ?? options.scopeRootNuid }))
-        : planOut.strategies;
+      const scopedStrategies = planOut.strategies.map((s) => ({
+        ...s,
+        ...(options.scopeRootNuid ? { scopeRootNuid: s.scopeRootNuid ?? options.scopeRootNuid } : {}),
+        ...(blockedFields.size > 0
+          ? {
+              constraints: {
+                ...(s.constraints ?? {}),
+                forbiddenFields: Array.from(new Set([...(s.constraints?.forbiddenFields ?? []), ...blockedFields])),
+              },
+            }
+          : {}),
+      }));
 
       const swarm = runSpeculativeSwarm(forkEngine, {
         worldId,
@@ -1387,40 +1491,55 @@ export function runValkyrieFork(
       }
     }
 
-    // Collapse & Canonicalization (Freya promotes verified outcome to Odin's central core)
+    // Collapse & Canonicalization (Freya promotes verified multi-round outcome to Odin's central core)
     let canonicalized: CherryPickResult | null = null;
     const forkBatchId = `valkyrie-fork-${options.forkId}`;
-    if (verdict === 'passed' && winningBranch && options.autoCanonicalizeOnPass !== false) {
-      canonicalized = cherryPickBranchToCanon(mainEngine, winningBranch, {
+    if (verdict === 'passed' && winningBranch && options.autoCanonicalizeOnPass !== false && forkEngine) {
+      cherryPickBranchToCanon(forkEngine, winningBranch, {
         worldId,
         actor: VALKYRIE_ROSTER.freya.actorId,
-        batchId: forkBatchId,
+        batchId: `fork-round-${options.forkId}-final`,
         adaptCoreParameters: false,
       });
-    }
-
-    // Mimir Policy Lesson Persistence: record compact verified policy lessons onto Odin's focal card
-    if (
-      options.persistLessonsToMimir !== false &&
-      verdict !== 'deferred_needs_info' &&
-      (blockedFields.size > 0 || abandonedApproaches.size > 0) &&
-      mainEngine.store.getWorld(worldId).cards.has(options.focalNuid)
-    ) {
-      const lessonPayload = {
-        lastForkId: options.forkId,
-        verdict,
-        blockedFields: Array.from(blockedFields).slice(0, 24),
-        abandonedApproaches: Array.from(abandonedApproaches).slice(0, 24),
-        winningBranch: winningBranch?.branchId ?? null,
-      };
-      mainEngine.commands.card.updateFields({
+      const accumulatedChanges = forkEngine.queries.changes.list({ worldId }).filter((c) => c.status === 'active');
+      const replay = replayChangesOntoEngine(mainEngine, accumulatedChanges, {
         worldId,
         actor: VALKYRIE_ROSTER.freya.actorId,
-        nuid: options.focalNuid,
-        fields: { odin_mimir_lessons_json: JSON.stringify(lessonPayload) },
         batchId: forkBatchId,
-        mode: 'discovery',
       });
+      canonicalized = {
+        ok: true,
+        batchId: forkBatchId,
+        appliedChangeCount: replay.appliedChangeCount,
+        adaptedParameters: false,
+        promotedFields: replay.promotedFields,
+        canonHashBefore: mainCanonHashBefore,
+        canonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+      };
+
+      // Mimir Policy Lesson Persistence (only when passed, bundled into forkBatchId so undo stays atomic)
+      if (
+        options.persistLessonsToMimir !== false &&
+        (blockedFields.size > 0 || abandonedApproaches.size > 0) &&
+        mainEngine.store.getWorld(worldId).cards.has(options.focalNuid)
+      ) {
+        const lessonPayload = {
+          lastForkId: options.forkId,
+          verdict,
+          blockedFields: Array.from(blockedFields).slice(0, 24),
+          abandonedApproaches: Array.from(abandonedApproaches).slice(0, 24),
+          winningBranch: winningBranch.branchId,
+        };
+        mainEngine.commands.card.updateFields({
+          worldId,
+          actor: VALKYRIE_ROSTER.freya.actorId,
+          nuid: options.focalNuid,
+          fields: { odin_mimir_lessons_json: JSON.stringify(lessonPayload) },
+          batchId: forkBatchId,
+          mode: 'discovery',
+        });
+        canonicalized.canonHashAfter = mainEngine.queries.canonicalHash({ worldId });
+      }
     }
 
     const finalHoldover = snapshotHoldover();
@@ -1445,18 +1564,29 @@ export function runValkyrieFork(
       mainCanonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
     };
   } finally {
-    // Deletion as Terminal Reinforcement: wipe the ephemeral fork world & sever all references
-    if (forkEngine) {
-      const forkWorld = forkEngine.store.getWorld(worldId);
-      forkWorld.cards.clear();
-      forkWorld.links.length = 0;
-      forkWorld.epistemicEvents.length = 0;
-      forkWorld.memories.length = 0;
-      forkWorld.intents.clear();
-      forkWorld.personas.clear();
-      forkWorld.runtimeTrackers.clear();
-      forkWorld.scheduledEvents.clear();
-      forkEngine = null;
+    // Deletion as Terminal Reinforcement: wipe ephemeral fork & all sub-agent branch worlds
+    const wipeEngineWorld = (eng: LoreEngineInstance | null | undefined) => {
+      if (!eng) return;
+      try {
+        const w = eng.store.getWorld(worldId);
+        w.cards.clear();
+        w.links.length = 0;
+        w.epistemicEvents.length = 0;
+        w.memories.length = 0;
+        w.intents.clear();
+        w.personas.clear();
+        w.runtimeTrackers.clear();
+        w.scheduledEvents.clear();
+      } catch {
+        // ignore already wiped world
+      }
+    };
+    wipeEngineWorld(forkEngine);
+    forkEngine = null;
+    for (const r of rounds) {
+      for (const b of r.swarm.branches) {
+        wipeEngineWorld(b.branchEngine);
+      }
     }
     worked.length = 0;
     failed.length = 0;

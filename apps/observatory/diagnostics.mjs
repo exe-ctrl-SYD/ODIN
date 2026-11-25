@@ -60,6 +60,13 @@ const ERROR_EXPLANATIONS = [
     suggestion: 'Split the document into smaller chapters or sections before uploading to Yggdrasil.',
   },
   {
+    match: (msg, code) =>
+      code === 'PDF_EMPTY_PAYLOAD' ||
+      /Empty or missing PDF payload|Missing PDF binary payload|is 0 bytes/i.test(msg),
+    summary: 'The uploaded PDF arrived empty (0 bytes) — usually caused by an un-downloaded cloud placeholder (e.g. OneDrive) or a failed browser file read.',
+    suggestion: 'Confirm the PDF has a non-zero file size locally on disk, refresh Observatory, and drop it into Yggdrasil again.',
+  },
+  {
     match: (msg, code) => code === 'PDF_INVALID',
     summary: 'The uploaded file does not look like a valid PDF document (%PDF- header missing).',
     suggestion: 'Verify the file is a real PDF (not renamed .doc/.html) and try exporting it again.',

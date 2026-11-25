@@ -67,6 +67,7 @@ export interface BenchLmOptions {
   endpointUrl?: string;
   modelName?: string;
   apiFormat?: LoopbackApiFormat;
+  mimir?: MimirAfferentMemory;
 }
 
 export interface BenchTurnRecord {
@@ -478,6 +479,15 @@ function parseRawZebraAssignment(reply: string, task: ZebraLogicTask): Record<st
   return assignment;
 }
 
+function containsExpectedTermBoundary(haystack: string, needle: string): boolean {
+  const cleanHay = haystack.trim().toLowerCase();
+  const cleanNeedle = needle.trim().toLowerCase();
+  if (!cleanHay || !cleanNeedle) return false;
+  if (cleanHay === cleanNeedle) return true;
+  const escaped = cleanNeedle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(cleanHay);
+}
+
 function gradeZebraAssignment(
   predicted: Record<string, string>,
   truth: Record<string, string>,
@@ -486,7 +496,8 @@ function gradeZebraAssignment(
   if (keys.length === 0) return { exactMatch: false, cellAccuracy: 0 };
   let correct = 0;
   for (const k of keys) {
-    if (String(predicted[k] ?? '') === String(truth[k])) correct += 1;
+    const val = Object.prototype.hasOwnProperty.call(predicted, k) ? predicted[k] : undefined;
+    if (val !== undefined && String(val) === String(truth[k])) correct += 1;
   }
   return {
     exactMatch: correct === keys.length,
@@ -581,6 +592,7 @@ async function runAtomicZebraTransducer(
     '"P1 is 2 houses away from P3." -> {"op":"distance","left":"p1","right":"p3","number":2}',
   ].join('\n');
 
+  const activeMimir = opts.mimir ?? DEFAULT_MIMIR;
   const maxTurns = opts.cognitiveLoop ? Math.max(1, Math.min(3, Math.trunc(opts.maxCognitiveTurns ?? 3))) : 1;
   let totalIn = 0;
   let totalOut = 0;
@@ -596,36 +608,10 @@ async function runAtomicZebraTransducer(
       validSymbols: sortedValidVars,
       aliasToSymbol: aliasToVar,
       houses: task.houses,
-      mimir: DEFAULT_MIMIR,
+      mimir: activeMimir,
     });
-    const clueLeftEnum = frame.entities.length > 0 ? frame.entities : sortedValidVars;
-    const isPureUnary = frame.entities.length === 1 && frame.spatialVector.houseNumber !== null;
-    const isPureBinary = frame.entities.length >= 2 && frame.spatialVector.houseNumber === null;
-    const clueSchema: Record<string, unknown> = {
-      type: 'object',
-      properties: {
-        op: {
-          type: 'string',
-          enum: isPureUnary
-            ? ['at', 'not_at']
-            : isPureBinary
-              ? ['same', 'diff', 'left_of', 'right_of', 'next_to', 'before', 'after', 'distance']
-              : ['at', 'not_at', 'same', 'diff', 'left_of', 'right_of', 'next_to', 'before', 'after', 'distance'],
-        },
-        left: { type: 'string', enum: clueLeftEnum },
-        right: {
-          type: 'string',
-          enum: isPureUnary
-            ? ['']
-            : isPureBinary
-              ? clueLeftEnum
-              : ['', ...clueLeftEnum],
-        },
-        number: { type: 'integer', minimum: 0, maximum: task.houses },
-      },
-      required: ['op', 'left', 'right', 'number'],
-      additionalProperties: false,
-    };
+    // Option A: Use full domain zebraJsonSchema enums instead of pre-narrowing to clue entities/ops
+    const clueSchema = zebraJsonSchema;
 
     let promptNow = extraHint
       ? `Clue: "${clue}"\nProprioceptive Frame: ${frame.digestLine}\n${extraHint}\nOutput ONE corrected JSON object:`
@@ -784,10 +770,10 @@ async function runAtomicZebraTransducer(
     const graded = gradeZebraAssignment(chosen, task.groundTruth);
     const passed = countRes.status === 'unique' && graded.exactMatch;
     if (passed) {
-      DEFAULT_MIMIR.assimilateVerifiedCase(task.id, compiledSpec, 'zebralogic');
+      activeMimir.assimilateVerifiedCase(task.id, compiledSpec, 'zebralogic');
       for (const r of clueResults) {
         if (r.op && r.pattern) {
-          DEFAULT_MIMIR.assimilateVerifiedPattern(
+          activeMimir.assimilateVerifiedPattern(
             r.pattern,
             r.op as Parameters<MimirAfferentMemory['assimilateVerifiedPattern']>[1],
             'zebralogic-verified',
@@ -1925,7 +1911,7 @@ export async function runBabiLongTask(
       });
       const lmOutputTokens = estimateTokenCount(rawReply);
       const clean = stripLmWrappers(rawReply).toLowerCase();
-      const passed = clean === expectedNorm || clean.includes(expectedNorm);
+      const passed = containsExpectedTermBoundary(clean, expectedNorm);
       return {
         suite: 'babilong',
         taskId: task.id,
@@ -2234,7 +2220,7 @@ export function buildBabiLongBuiltInTasks(options: { include1M?: boolean } = {})
     },
   ];
 
-  if (options.include1M !== false) {
+  if (options.include1M === true) {
     tasks.push({
       id: 'babilong-1m-qa2',
       taskType: 'qa2',
@@ -2544,7 +2530,7 @@ export async function runTheoryOfMindTask(
       });
       const lmOutputTokens = estimateTokenCount(rawReply);
       const clean = cleanBabiNoun(stripLmWrappers(rawReply));
-      const passed = clean === expectedNorm || clean.includes(expectedNorm);
+      const passed = containsExpectedTermBoundary(clean, expectedNorm);
       return {
         suite: 'tom',
         taskId: task.id,
@@ -2939,7 +2925,11 @@ export function verifyStripsPlan(
   planSteps: readonly string[],
 ): { valid: boolean; reason?: string } {
   const byId = new Map(actions.map((a) => [a.id, a]));
-  const state: Record<string, string | number | boolean | null> = { ...initFacts };
+  const state = Object.assign(Object.create(null), initFacts) as Record<
+    string,
+    string | number | boolean | null
+  >;
+  const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
   for (let i = 0; i < planSteps.length; i += 1) {
     const stepId = planSteps[i];
@@ -2948,7 +2938,7 @@ export function verifyStripsPlan(
       return { valid: false, reason: `Unknown action "${stepId}" at step ${i + 1}.` };
     }
     for (const pre of act.preconditions) {
-      const val = state[pre.fact];
+      const val = hasOwn(state, pre.fact) ? state[pre.fact] : undefined;
       const ok = pre.operator === 'truthy' ? Boolean(val) : pre.operator === 'falsy' ? !val : val === pre.value;
       if (!ok) {
         return {
@@ -2964,7 +2954,7 @@ export function verifyStripsPlan(
   }
 
   for (const g of goalPredicates) {
-    const val = state[g.fact];
+    const val = hasOwn(state, g.fact) ? state[g.fact] : undefined;
     const ok = g.operator === 'truthy' ? Boolean(val) : g.operator === 'falsy' ? !val : val === g.value;
     if (!ok) {
       return { valid: false, reason: `Goal predicate "${g.fact}" not satisfied after executing ${planSteps.length} steps.` };
@@ -3339,37 +3329,18 @@ async function runAtomicPlanBenchTransducer(
   let totalOut = 0;
   const turns: BenchTurnRecord[] = [];
 
+  const activeMimir = opts.mimir ?? DEFAULT_MIMIR;
   const translateClause = async (
     clause: string,
   ): Promise<{ ok: true; pred: string; pattern: string; op: string } | { ok: false; err: string; reply: string }> => {
     const frame = compileAfferentSensoryFrame(clause, {
       domain: mystery ? 'mystery' : 'blocksworld',
       validSymbols: task.blocks,
-      mimir: DEFAULT_MIMIR,
+      mimir: activeMimir,
     });
-    const clauseArgs = frame.entities.length > 0 ? frame.entities : [];
-    const clausePredEnum =
-      frame.entities.length >= 2
-        ? mystery
-          ? ['craves']
-          : ['on']
-        : frame.entities.length === 0
-          ? mystery
-            ? ['harmony']
-            : ['handempty']
-          : mystery
-            ? ['planet', 'province', 'pain']
-            : ['ontable', 'clear', 'holding'];
-    const clauseSchema: Record<string, unknown> = {
-      type: 'object',
-      properties: {
-        predicate: { type: 'string', enum: clausePredEnum },
-        arg1: { type: 'string', enum: frame.entities.length === 0 ? [''] : ['', ...clauseArgs] },
-        arg2: { type: 'string', enum: frame.entities.length >= 2 ? ['', ...clauseArgs] : [''] },
-      },
-      required: ['predicate', 'arg1', 'arg2'],
-      additionalProperties: false,
-    };
+    // Option A: Keep Stage-2 JSON schema enums open to the full valid domain predicate & block set
+    // so the LM chooses predicates/arguments and sensoryProprioception verifies arity post-hoc.
+    const clauseSchema = planJsonSchema;
 
     let promptNow = `Clause: "${clause}"\nProprioceptive Frame: ${frame.digestLine}\nOutput JSON {"predicate","arg1","arg2"}:`;
     let lastErr = '';
@@ -3537,9 +3508,9 @@ async function runAtomicPlanBenchTransducer(
 
     const res = solveAndVerify(initFacts, goalFacts);
     if (res.ok) {
-      DEFAULT_MIMIR.assimilateVerifiedCase(task.id, compiledSpec, 'planbench');
+      activeMimir.assimilateVerifiedCase(task.id, compiledSpec, 'planbench');
       for (const item of assimilateItems) {
-        DEFAULT_MIMIR.assimilateVerifiedPattern(
+        activeMimir.assimilateVerifiedPattern(
           item.pattern,
           item.op as Parameters<MimirAfferentMemory['assimilateVerifiedPattern']>[1],
           'planbench-verified',
@@ -4271,7 +4242,8 @@ async function runTwoStageCladderTransducer(
     additionalProperties: false,
   };
 
-  const frame = compileAfferentSensoryFrame(task.question, { domain: 'cladder', mimir: DEFAULT_MIMIR });
+  const activeMimir = opts.mimir ?? DEFAULT_MIMIR;
+  const frame = compileAfferentSensoryFrame(task.question, { domain: 'cladder', mimir: activeMimir });
   const stage1Sys = [
     'Formalize ONLY the causal variables and probability tables from the scenario as JSON {"nodes":[...]}.',
     'Rules: root nodes have "parents": [] (never list self as parent); states=["yes","no"]; cpt uses integer milli-units (e.g. [200,800] or [900,100,100,900]). Formalize EVERY variable mentioned.',
@@ -4512,36 +4484,29 @@ async function runTwoStageCladderTransducer(
     const nodeIds = bayesNodes.map((n) => n.id);
     const allStates = Array.from(new Set(['yes', 'no', ...bayesNodes.flatMap((n) => n.states)]));
     const ch = frame.causalHint;
-    const treatNodeObj = ch?.treatmentHint ? bayesNodes.find((n) => n.id === ch.treatmentHint) : undefined;
-    const outcomeNodeObj = ch?.outcomeHint ? bayesNodes.find((n) => n.id === ch.outcomeHint) : undefined;
-    const treatStateEnum = treatNodeObj ? treatNodeObj.states : allStates;
-    const outcomeStateEnum = outcomeNodeObj ? outcomeNodeObj.states : allStates;
 
+    // Option A: Widen Stage-2 JSON schema enums to the full valid causal operator & declared variable/state domain
+    // instead of pre-clamping 1-element regex-solved arrays.
     const stage2JsonSchema: Record<string, unknown> = {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ch ? [ch.kindHint] : ['ate', 'prob', 'counterfactual'] },
-        rung: { type: 'string', enum: ch ? [ch.rung] : ['association', 'intervention', 'counterfactual'] },
+        kind: { type: 'string', enum: ['ate', 'prob', 'counterfactual'] },
+        rung: { type: 'string', enum: ['association', 'intervention', 'counterfactual'] },
         treatment: {
           type: 'string',
-          enum:
-            ch && ch.kindHint === 'prob' && ch.rung === 'association'
-              ? ['']
-              : ch?.treatmentHint && nodeIds.includes(ch.treatmentHint)
-                ? [ch.treatmentHint]
-                : ['', ...nodeIds],
+          enum: ['', ...nodeIds],
         },
         outcome: {
           type: 'string',
-          enum: ch?.outcomeHint && nodeIds.includes(ch.outcomeHint) ? [ch.outcomeHint] : nodeIds,
+          enum: nodeIds,
         },
-        state: { type: 'string', enum: outcomeStateEnum },
-        treat: { type: 'string', enum: treatStateEnum },
-        control: { type: 'string', enum: treatStateEnum },
-        evidence: { type: 'string', enum: ch?.evidenceExprHint ? [ch.evidenceExprHint] : [''] },
-        do_expr: { type: 'string', enum: ch?.doExprHint ? [ch.doExprHint] : [''] },
-        factual: { type: 'string', enum: ch?.factualExprHint ? [ch.factualExprHint] : [''] },
-        expect: { type: 'string', enum: ch ? [ch.expectHint] : ['positive', 'negative', 'gt_half', 'lt_half'] },
+        state: { type: 'string', enum: allStates },
+        treat: { type: 'string', enum: allStates },
+        control: { type: 'string', enum: allStates },
+        evidence: { type: 'string' },
+        do_expr: { type: 'string' },
+        factual: { type: 'string' },
+        expect: { type: 'string', enum: ['positive', 'negative', 'gt_half', 'lt_half'] },
       },
       required: [
         'kind',
@@ -4691,7 +4656,7 @@ async function runTwoStageCladderTransducer(
         if (evalRes.ok) {
           const passed = evalRes.answer === task.expectedAnswer;
           if (passed) {
-            DEFAULT_MIMIR.assimilateVerifiedCase(task.id, `${stage1Spec}\n${queryLine}`, 'cladder');
+            activeMimir.assimilateVerifiedCase(task.id, `${stage1Spec}\n${queryLine}`, 'cladder');
           }
           turns.push({ turn: turns.length + 1, lmInputTokens: inTok, lmOutputTokens: outTok, lmReply: rawReply, accepted: true });
           return {

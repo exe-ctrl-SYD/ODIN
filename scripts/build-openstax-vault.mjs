@@ -86,7 +86,7 @@ try {
     throw new Error(`Ingest HTTP ${response.status} after ${elapsed} ms\n${raw.slice(0, 2000)}\n${stderr.slice(-2000)}`);
   }
   const body = JSON.parse(raw);
-  const vaultPath = path.join(dataDir, 'default', 'vault.json');
+  const vaultPath = path.join(dataDir, 'odin-personal-vault.json');
   const altVault = fs.existsSync(vaultPath) ? vaultPath : findVault(dataDir);
   if (!altVault) throw new Error(`Ingest succeeded but no vault was written under ${dataDir}`);
   const vaultJson = fs.readFileSync(altVault);
@@ -113,7 +113,12 @@ try {
     gzipBytes: report.gzipBytes,
   }, null, 2));
 } finally {
-  child.kill('SIGTERM');
+  await new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    child.once('exit', resolve);
+    child.kill('SIGTERM');
+    setTimeout(resolve, 2000).unref?.();
+  });
 }
 
 function findVault(dir) {

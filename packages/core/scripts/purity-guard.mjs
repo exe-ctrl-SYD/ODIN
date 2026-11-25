@@ -16,6 +16,11 @@ const BANNED_GLOBALS = [
   { id: 'Math.random', re: /\bMath\s*\.\s*random\b/g },
   { id: 'Date.now', re: /\bDate\s*\.\s*now\b/g },
   { id: 'new Date', re: /\bnew\s+Date\s*\(/g },
+  { id: 'process', re: /\bprocess\b/g },
+  { id: 'globalThis', re: /\bglobalThis\b/g },
+  { id: 'performance.now', re: /\bperformance\s*\.\s*now\b/g },
+  { id: 'setTimeout', re: /\bsetTimeout\b/g },
+  { id: 'setInterval', re: /\bsetInterval\b/g },
 ];
 
 const SUPPRESSION = /\b(?:eslint-disable|eslint-disable-next-line|eslint-disable-line|@ts-ignore|@ts-nocheck|@ts-expect-error|biome-ignore|oxlint-disable|purity-ignore)\b/g;

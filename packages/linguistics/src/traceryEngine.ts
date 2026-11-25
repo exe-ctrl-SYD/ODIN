@@ -76,7 +76,7 @@ function lookupYggdrasilInflection(word: string, kind: 's' | 'ed' | 'ing'): stri
   return null;
 }
 
-const MODIFIERS: Record<string, (input: string) => string> = {
+const MODIFIERS: Record<string, (input: string) => string> = Object.assign(Object.create(null), {
   capitalize(s: string): string {
     return s.length === 0 ? s : s[0].toUpperCase() + s.slice(1);
   },
@@ -128,7 +128,7 @@ const MODIFIERS: Record<string, (input: string) => string> = {
     if (!t) return t;
     return t.endsWith('s') || t.endsWith('S') ? `${t}'` : `${t}'s`;
   },
-};
+});
 
 const LEX_POOL_RELATIONS = new Set([
   'sig', 'pos', 'tag', 'tags',
@@ -145,11 +145,14 @@ const LEX_POOL_RELATIONS = new Set([
 function applyModifiers(value: string, modList: readonly string[]): string {
   let out = value;
   for (const mod of modList) {
+    if (!Object.prototype.hasOwnProperty.call(MODIFIERS, mod)) continue;
     const fn = MODIFIERS[mod];
-    if (fn) out = fn(out);
+    if (typeof fn === 'function') out = fn(out);
   }
   return out;
 }
+
+const FORBIDDEN_BINDING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Expands a Tracery grammar deterministically using `@workspace/core`'s `openStream`.
@@ -163,7 +166,9 @@ export function expandTraceryGrammar(
 ): TraceryExpansionResult {
   const stacks = new Map<string, string[]>();
   for (const [k, v] of Object.entries(initialBindings)) {
-    stacks.set(k, [String(v)]);
+    if (!FORBIDDEN_BINDING_KEYS.has(k)) {
+      stacks.set(k, [String(v)]);
+    }
   }
 
   const usedSymbols: string[] = [];
@@ -183,7 +188,7 @@ export function expandTraceryGrammar(
     if (stack && stack.length > 0) {
       return stack[stack.length - 1];
     }
-    const raw = grammar[key];
+    const raw = Object.prototype.hasOwnProperty.call(grammar, key) ? grammar[key] : undefined;
     if (raw === undefined) {
       if (key.toLowerCase().startsWith('lex:')) {
         const pool = getDefaultYggdrasilLexicon().queryLexicalPool(key.slice(4));
@@ -213,14 +218,16 @@ export function expandTraceryGrammar(
           if (colonIdx > 0) {
             const varName = inner.slice(0, colonIdx).trim();
             const rawVal = inner.slice(colonIdx + 1).trim();
-            if (rawVal === 'POP') {
-              const st = stacks.get(varName);
-              if (st && st.length > 0) st.pop();
-            } else {
-              const evaluated = expandText(rawVal, depth + 1);
-              const st = stacks.get(varName) ?? [];
-              st.push(evaluated);
-              stacks.set(varName, st);
+            if (!FORBIDDEN_BINDING_KEYS.has(varName)) {
+              if (rawVal === 'POP') {
+                const st = stacks.get(varName);
+                if (st && st.length > 0) st.pop();
+              } else {
+                const evaluated = expandText(rawVal, depth + 1);
+                const st = stacks.get(varName) ?? [];
+                st.push(evaluated);
+                stacks.set(varName, st);
+              }
             }
             i = closeIdx + 1;
             continue;
@@ -273,7 +280,7 @@ export function expandTraceryGrammar(
     return out;
   };
 
-  const entry = grammar[originRule];
+  const entry = Object.prototype.hasOwnProperty.call(grammar, originRule) ? grammar[originRule] : undefined;
   const originTemplate =
     entry === undefined
       ? `#${originRule}#`
@@ -282,9 +289,9 @@ export function expandTraceryGrammar(
         : String(entry);
 
   const text = expandText(originTemplate, 0).replace(/\s+/g, ' ').trim();
-  const finalBindings: Record<string, string> = {};
+  const finalBindings: Record<string, string> = Object.create(null);
   for (const [k, st] of stacks.entries()) {
-    if (st.length > 0) finalBindings[k] = st[st.length - 1];
+    if (st.length > 0 && !FORBIDDEN_BINDING_KEYS.has(k)) finalBindings[k] = st[st.length - 1];
   }
 
   return { text, usedSymbols, drawCount, bindings: finalBindings };
@@ -1002,8 +1009,8 @@ export function synthesizeCognitiveThesisFromCluster(
   });
 
   const updatedLoreScript = cluster.proposedLoreScript.replace(
-    /gloss:\s*"[^"]*"/,
-    `gloss: ${JSON.stringify(thesisStatement)}`,
+    /gloss:\s*"(?:[^"\\]|\\.)*"/,
+    () => `gloss: ${JSON.stringify(thesisStatement)}`,
   );
 
   return {

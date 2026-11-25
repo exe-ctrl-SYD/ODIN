@@ -722,14 +722,17 @@ test('UnifiedCognitiveCore.runSleepCycle and Observatory HTTP sleep/cold-storage
     const addr = server.address();
     const base = `http://127.0.0.1:${addr.port}`;
 
-    await fetch(`${base}/api/ingest`, {
+    const ingestRes = await fetch(`${base}/api/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        text: 'Memory consolidates during sleep. Memories are retrieved by Working Memory.',
+        rawText: 'Memory consolidates during sleep. Memories are retrieved by Working Memory.',
         sourceDoc: 'sleep-smoke',
       }),
     });
+    assert.equal(ingestRes.status, 200);
+    const ingestJson = await ingestRes.json();
+    assert.ok((ingestJson.ingestResult?.createdNuids?.length ?? 0) >= 1);
 
     const stepResp = await fetch(`${base}/api/sleep-cycle`, {
       method: 'POST',

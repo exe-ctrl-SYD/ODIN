@@ -63,11 +63,22 @@ export function estimateTokenCount(text: string): number {
 }
 
 export function stripLoreBoilerplateLines(loreScriptText: string): string {
-  return (loreScriptText || '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//') && !line.startsWith('(|keyterms:'))
-    .join('\n');
+  const src = loreScriptText || '';
+  if (!src) return '';
+  const kept: string[] = [];
+  let start = 0;
+  const len = src.length;
+  while (start < len) {
+    let nl = src.indexOf('\n', start);
+    if (nl < 0) nl = len;
+    const rawEnd = nl > start && src.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = src.slice(start, rawEnd).trim();
+    if (line.length > 0 && !line.startsWith('#') && !line.startsWith('//') && !line.startsWith('(|keyterms:')) {
+      kept.push(line);
+    }
+    start = nl + 1;
+  }
+  return kept.join('\n');
 }
 
 /**

@@ -1,8 +1,10 @@
 // @target: /apps/observatory/server.mjs [modified] | @lang: javascript | @theory: Automata Theory & Operating Systems
 // @intent: Serve the 100% local Odin Hlidskjalf Knowledge Studio, Yggdrasil Lexicon & Import Studio, Box & Lid Workbench, and AI Diagnostics strictly on 127.0.0.1:PORT backed by @workspace/core, @workspace/linguistics, @workspace/core-store-json, and @workspace/swarm.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import v8 from 'node:v8';
 import readline from 'node:readline';
@@ -75,6 +77,7 @@ import {
   searchColdStorageCards,
   validateCardFieldsAgainstTemplate,
   validateCardLinksAgainstTemplate,
+  verifyJournalHashChain,
   weaveNornFate,
 } from '../../packages/core/dist/index.js';
 import {
@@ -109,6 +112,7 @@ import {
 } from '../../packages/linguistics/dist/index.js';
 import {
   FRACTAL_WORKSPACE_TEMPLATES,
+  countNonEmptyLinesFast,
   deleteFractalWorkspace,
   listFractalWorkspaces,
   loadWorldVaultFromDisk,
@@ -143,17 +147,192 @@ const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 3100);
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const YGGDRASIL_MAX_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_BINARY_UPLOAD_BYTES = 512 * 1024 * 1024;
+const UPLOAD_TTL_MS = 30 * 60 * 1000;
+const UPLOAD_TEMP_DIR = path.join(os.tmpdir(), 'odin-observatory-uploads');
 const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
 const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
 
-const errorStore = createErrorLogStore({
-  logFilePath: path.resolve(__dirname, '../../data/odin-error-log.jsonl'),
-  maxEntries: 150,
+const stagedUploads = new Map();
+const MAX_STAGED_UPLOADS = 16;
+const MAX_TOTAL_STAGED_BYTES = 1024 * 1024 * 1024;
+let sessionEpoch = 1;
+let cachedKnowledgeMap = { key: '', payload: null };
+
+function bumpSessionEpoch() {
+  sessionEpoch += 1;
+  cachedKnowledgeMap = { key: '', payload: null };
+  return sessionEpoch;
+}
+
+function cleanupStagedUpload(uploadId) {
+  if (!uploadId) return false;
+  const entry = stagedUploads.get(uploadId);
+  if (!entry) return false;
+  stagedUploads.delete(uploadId);
+  try {
+    if (fs.existsSync(entry.filePath)) fs.unlinkSync(entry.filePath);
+  } catch {
+    // ignore temp file cleanup error
+  }
+  return true;
+}
+
+function cleanupExpiredUploads(now = Date.now()) {
+  for (const [id, entry] of stagedUploads) {
+    if (now - entry.createdAt > UPLOAD_TTL_MS) {
+      cleanupStagedUpload(id);
+    }
+  }
+}
+
+function sweepAllStagedUploads() {
+  for (const id of [...stagedUploads.keys()]) {
+    cleanupStagedUpload(id);
+  }
+}
+
+process.on('exit', sweepAllStagedUploads);
+process.on('SIGINT', () => {
+  sweepAllStagedUploads();
+  process.exit(0);
 });
+process.on('SIGTERM', () => {
+  sweepAllStagedUploads();
+  process.exit(0);
+});
+
+function receiveBinaryUpload(req, rawFileName) {
+  cleanupExpiredUploads();
+  let totalStagedBytes = 0;
+  for (const entry of stagedUploads.values()) {
+    totalStagedBytes += Number(entry.byteLength ?? 0);
+  }
+  while (stagedUploads.size >= MAX_STAGED_UPLOADS) {
+    const oldestKey = stagedUploads.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = stagedUploads.get(oldestKey);
+    totalStagedBytes = Math.max(0, totalStagedBytes - Number(evicted?.byteLength ?? 0));
+    cleanupStagedUpload(oldestKey);
+  }
+  const baseName = path.basename(String(rawFileName || 'upload.pdf')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'upload.pdf';
+  const ext = baseName.includes('.') ? baseName.slice(baseName.lastIndexOf('.')).toLowerCase() : '.pdf';
+  const uploadId = `upl-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BINARY_UPLOAD_BYTES) {
+    const err = new Error(`Upload exceeds ${Math.round(MAX_BINARY_UPLOAD_BYTES / (1024 * 1024))} MB limit.`);
+    err.statusCode = 413;
+    return Promise.reject(err);
+  }
+  if (Number.isFinite(declaredLen) && totalStagedBytes + declaredLen > MAX_TOTAL_STAGED_BYTES) {
+    const err = new Error('Staged upload storage quota exceeded; commit or clear existing queued files first.');
+    err.statusCode = 429;
+    return Promise.reject(err);
+  }
+
+  fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
+  const tempPath = path.join(UPLOAD_TEMP_DIR, `${uploadId}${ext.slice(0, 12)}`);
+
+  return new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(tempPath);
+    let byteLength = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    ws.on('error', fail);
+    req.on('aborted', () => fail(new Error('Upload aborted by client.')));
+    req.on('error', fail);
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      byteLength += chunk.length;
+      if (byteLength > MAX_BINARY_UPLOAD_BYTES) {
+        const err = new Error(`Upload exceeds ${Math.round(MAX_BINARY_UPLOAD_BYTES / (1024 * 1024))} MB limit.`);
+        err.statusCode = 413;
+        req.destroy();
+        fail(err);
+        return;
+      }
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once('drain', () => {
+          if (!settled) req.resume();
+        });
+      }
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      ws.end();
+    });
+
+    ws.on('finish', () => {
+      if (settled) return;
+      if (byteLength === 0) {
+        const err = new Error(`Uploaded file "${baseName}" is 0 bytes (empty file or un-downloaded cloud placeholder).`);
+        err.statusCode = 400;
+        err.code = 'PDF_EMPTY_PAYLOAD';
+        fail(err);
+        return;
+      }
+      settled = true;
+      const entry = {
+        id: uploadId,
+        name: baseName,
+        format: ext.replace(/^\./, '') || 'pdf',
+        filePath: tempPath,
+        byteLength,
+        createdAt: Date.now(),
+      };
+      stagedUploads.set(uploadId, entry);
+      resolve({ ok: true, uploadId, name: entry.name, format: entry.format, byteLength });
+    });
+  });
+}
+
+function resolveUploadedFileInput(file) {
+  if (typeof file?.uploadId === 'string' && file.uploadId.trim()) {
+    const entry = stagedUploads.get(file.uploadId.trim());
+    const name = String(file?.name ?? entry?.name ?? 'document.pdf').trim() || 'document.pdf';
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      return {
+        name,
+        missingUpload: true,
+        error: `Staged upload "${name}" (${file.uploadId}) expired or is missing. Re-drop the file in Yggdrasil and retry.`,
+      };
+    }
+    entry.createdAt = Date.now();
+    return {
+      name,
+      buffer: fs.readFileSync(entry.filePath),
+    };
+  }
+  return file;
+}
 
 const DATA_ROOT_DIR = process.env.ODIN_DATA_DIR
   ? path.resolve(process.env.ODIN_DATA_DIR)
   : path.resolve(__dirname, '../../data');
+
+const errorStore = createErrorLogStore({
+  logFilePath: path.resolve(DATA_ROOT_DIR, 'odin-error-log.jsonl'),
+  maxEntries: 150,
+});
 const SLEEP_TELEMETRY_LOG_PATH = path.resolve(DATA_ROOT_DIR, 'odin-sleep-telemetry.jsonl');
 const MAX_SLEEP_TELEMETRY_MEMORY = 250;
 const sleepTelemetryEvents = [];
@@ -478,6 +657,53 @@ function computeSemanticWorldFingerprint(world) {
   return `${world.cards.size}:${world.links.length}:${world.nuidAliases.size}:${world.changes.length}:${world.tick}:${versionSum}`;
 }
 
+function buildSemanticCardFieldText(card) {
+  return Object.entries(card.fields ?? {})
+    .filter(([k, v]) => !INTERNAL_SEMANTIC_FIELD_KEYS.has(k) && v !== undefined && v !== null && String(v).trim() !== '')
+    .map(([k, v]) => `${k.replace(/_/g, ' ')} ${String(v)}`)
+    .join(' ');
+}
+
+function upsertSingleCardSemantics(card, world) {
+  if (!card || card.deleted || isColdStorageCard(card)) {
+    if (card?.nuid) semanticIndex.remove(card.nuid);
+  } else {
+    const aliases = [];
+    for (const al of world.nuidAliases.values()) {
+      if (al?.targetNuid === card.nuid && al.surface && !aliases.includes(al.surface)) {
+        aliases.push(al.surface);
+      }
+    }
+    const relations = [];
+    for (const link of world.links) {
+      if (relations.length >= 12) break;
+      const rel = String(link.relationshipType ?? 'related_to').replace(/_/g, ' ');
+      if (link.sourceNuid === card.nuid) {
+        const tgt = world.cards.get(link.targetNuid);
+        if (tgt && !tgt.deleted) relations.push(`${rel} ${tgt.title}`);
+      } else if (link.targetNuid === card.nuid) {
+        const src = world.cards.get(link.sourceNuid);
+        if (src && !src.deleted) relations.push(`${src.title} ${rel}`);
+      }
+    }
+    semanticIndex.upsert(
+      card.nuid,
+      card.title,
+      `${card.content ?? ''} ${buildSemanticCardFieldText(card)}`,
+      card.tags ?? [],
+      { aliases, relations },
+    );
+  }
+  lastSemanticIndexFp = computeSemanticWorldFingerprint(world);
+  return semanticIndex.size;
+}
+
+function removeSingleCardSemantics(nuid, world) {
+  if (nuid) semanticIndex.remove(nuid);
+  lastSemanticIndexFp = computeSemanticWorldFingerprint(world);
+  return semanticIndex.size;
+}
+
 function reindexWorldSemantics(force = false) {
   if (!state?.engine) return 0;
   const world = state.engine.store.getWorld('default');
@@ -517,10 +743,7 @@ function reindexWorldSemantics(force = false) {
   }
   for (const card of world.cards.values()) {
     if (card.deleted || isColdStorageCard(card)) continue;
-    const fieldText = Object.entries(card.fields ?? {})
-      .filter(([k, v]) => !INTERNAL_SEMANTIC_FIELD_KEYS.has(k) && v !== undefined && v !== null && String(v).trim() !== '')
-      .map(([k, v]) => `${k.replace(/_/g, ' ')} ${String(v)}`)
-      .join(' ');
+    const fieldText = buildSemanticCardFieldText(card);
     semanticIndex.upsert(
       card.nuid,
       card.title,
@@ -568,12 +791,23 @@ function readRefineryRecords() {
   }
 }
 
+let refineryCountCache = { path: '', size: -1, mtimeMs: -1, count: 0 };
+
 function countRefineryRecords() {
   try {
     const refineryPath = getActiveWorkspacePaths().refineryPath;
     if (!fs.existsSync(refineryPath)) return 0;
-    const raw = fs.readFileSync(refineryPath, 'utf8').trim();
-    return raw ? raw.split(/\r?\n/).length : 0;
+    const st = fs.statSync(refineryPath);
+    if (
+      refineryCountCache.path === refineryPath &&
+      refineryCountCache.size === st.size &&
+      refineryCountCache.mtimeMs === st.mtimeMs
+    ) {
+      return refineryCountCache.count;
+    }
+    const count = countNonEmptyLinesFast(refineryPath);
+    refineryCountCache = { path: refineryPath, size: st.size, mtimeMs: st.mtimeMs, count };
+    return count;
   } catch {
     return 0;
   }
@@ -616,6 +850,15 @@ const whisperRunner = {
   recentLog: [],
 };
 
+const V8_HEAP_LIMIT_MB = Math.max(
+  96,
+  Math.round((v8.getHeapStatistics().heap_size_limit || 96 * 1024 * 1024) / (1024 * 1024)),
+);
+const DEFAULT_SLEEP_HEAP_GUARD_MB = Math.min(580, Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.75)));
+const DEFAULT_WHISPER_HEAP_GUARD_MB = Math.min(590, Math.max(76, Math.round(V8_HEAP_LIMIT_MB * 0.78)));
+const MAX_SLEEP_HEAP_GUARD_MB = Math.max(86, Math.round(V8_HEAP_LIMIT_MB * 0.88));
+const nodeRoleCache = new Map();
+
 const SLEEP_CYCLE_DEFAULTS = {
   minCooldownMs: 2000,
   maxCooldownMs: 60_000,
@@ -629,7 +872,7 @@ const SLEEP_CYCLE_DEFAULTS = {
     maxTotalSynsets: 800,
     maxTotalLinks: 2500,
     maxActiveWhispers: 80,
-    heapGuardMb: 72,
+    heapGuardMb: DEFAULT_SLEEP_HEAP_GUARD_MB,
   },
 };
 
@@ -706,6 +949,8 @@ function stopWhisperAutoRunner(reason = '') {
 
 function createCleanVaultSession() {
   stopWhisperAutoRunner();
+  bumpSessionEpoch();
+  nodeRoleCache.clear();
   const store = createInMemoryStore({
     default: {
       settings: { authoringMode: 'discovery', timeMode: 'step' },
@@ -867,6 +1112,31 @@ function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexicon = f
       // non-fatal
     }
   }
+  if ((saveVault || saveLexicon) && activeWorkspaceManifest) {
+    try {
+      let activeCardCount = 0;
+      for (const c of world.cards.values()) {
+        if (!c.deleted) activeCardCount += 1;
+      }
+      let activeWhisperCount = 0;
+      for (const w of world.whispers.values()) {
+        if (w && !w.dismissed) activeWhisperCount += 1;
+      }
+      activeWorkspaceManifest.cachedStats = {
+        cardCount: activeCardCount,
+        linkCount: world.links.length,
+        synsetCount: getDefaultYggdrasilLexicon().size,
+        whisperCount: activeWhisperCount,
+        refineryCount: countRefineryRecords(),
+        savedAtMs: Date.now(),
+      };
+      if (!wsPaths.isDefault || fs.existsSync(wsPaths.manifestPath)) {
+        saveWorkspaceManifest(wsPaths.manifestPath, activeWorkspaceManifest);
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 }
 
 function resetLexiconForMode(lexiconMode, currentSnapshot = null) {
@@ -1004,6 +1274,17 @@ function hydrateVaultFileIntoSession(vaultPath) {
   world.memories.length = 0;
   for (const mem of vault.memories ?? []) world.memories.push(mem);
   world.whispers.clear();
+  for (const dWid of vault.dismissedWhisperIds ?? []) {
+    if (typeof dWid === 'string' && dWid) {
+      world.whispers.set(dWid, {
+        id: dWid,
+        message: '[DISMISSED]',
+        actor: 'yggdrasil:dismissed-tombstone',
+        tick: typeof vault.tick === 'number' ? vault.tick : world.tick,
+        dismissed: true,
+      });
+    }
+  }
   for (const w of vault.whispers ?? []) {
     if (!w || typeof w.id !== 'string' || typeof w.message !== 'string') continue;
     const nextTarget = w.targetNuid ? remapRootId(w.targetNuid) : undefined;
@@ -1016,6 +1297,12 @@ function hydrateVaultFileIntoSession(vaultPath) {
       tick: typeof w.tick === 'number' ? w.tick : world.tick,
       dismissed: Boolean(w.dismissed),
     });
+  }
+  if (Array.isArray(vault.recentChanges) && vault.recentChanges.length > 0) {
+    world.changes.length = 0;
+    for (const chg of vault.recentChanges) {
+      if (chg && typeof chg.changeId === 'string') world.changes.push(chg);
+    }
   }
   if (typeof vault.tick === 'number') world.tick = vault.tick;
   if (vault.settings) world.settings = vault.settings;
@@ -1278,6 +1565,38 @@ function materializeLoreScriptIntoWorld(exec, {
     return { persistedEdges, createdCardNuids, updatedBoundaryNuids, skipped: true, reason: 'program_not_ok' };
   }
   const world = engine.store.getWorld('default');
+  const cardByRefMap = new Map();
+  const registerCardRef = (card) => {
+    if (!card || card.deleted || isColdStorageCard(card)) return;
+    cardByRefMap.set(card.nuid, card);
+    cardByRefMap.set(card.nuid.toLowerCase(), card);
+    const tLow = card.title.trim().toLowerCase();
+    if (tLow && !cardByRefMap.has(tLow)) cardByRefMap.set(tLow, card);
+    const tFold = foldEntityName(card.title);
+    if (tFold && !cardByRefMap.has(tFold)) cardByRefMap.set(tFold, card);
+  };
+  for (const card of world.cards.values()) registerCardRef(card);
+  const linkKeySet = new Set();
+  const linkSignatureKey = (src, tgt, relType, direction, axis) =>
+    `${src}\u0000${tgt}\u0000${String(relType ?? '').trim().toLowerCase()}\u0000${direction}\u0000${axis}`;
+  for (const l of world.links) {
+    linkKeySet.add(
+      linkSignatureKey(
+        l.sourceNuid,
+        l.targetNuid,
+        l.relationshipType,
+        l.direction ?? (l.isBidirectional ? 'bidirectional' : 'forward'),
+        l.axis ?? 'associative',
+      ),
+    );
+  }
+  const fastFindCardByRef = (ref) => {
+    const clean = String(ref ?? '').trim();
+    if (!clean) return null;
+    const direct = world.cards.get(clean);
+    if (direct && !direct.deleted) return direct;
+    return cardByRefMap.get(clean.toLowerCase()) ?? cardByRefMap.get(foldEntityName(clean)) ?? null;
+  };
 
   const committedConceptByLemma = new Map();
   if (includeConcepts) {
@@ -1289,7 +1608,7 @@ function materializeLoreScriptIntoWorld(exec, {
   function findOrCreateEntityNuid(ref, fallbackTag = 'lorescript-v5') {
     const clean = String(ref ?? '').trim();
     if (!clean) return null;
-    const existing = findCardByRef(world, clean);
+    const existing = fastFindCardByRef(clean);
     if (existing) return existing.nuid;
 
     const conceptMatch = committedConceptByLemma.get(clean.toLowerCase());
@@ -1298,7 +1617,7 @@ function materializeLoreScriptIntoWorld(exec, {
       const existingConcept = world.cards.get(targetNuid);
       if (existingConcept && !existingConcept.deleted) return existingConcept.nuid;
       const perms = defaultPermsForBoundaryState('abstract');
-      engine.commands.card.create({
+      const createdConcept = engine.commands.card.create({
         actor,
         batchId,
         mode: 'discovery',
@@ -1324,13 +1643,14 @@ function materializeLoreScriptIntoWorld(exec, {
           },
         },
       });
+      registerCardRef(createdConcept);
       createdCardNuids.push(targetNuid);
       return targetNuid;
     }
 
     const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
     const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
-    engine.commands.card.create({
+    const createdNode = engine.commands.card.create({
       actor,
       batchId,
       mode: 'discovery',
@@ -1345,6 +1665,7 @@ function materializeLoreScriptIntoWorld(exec, {
         fields: edgeIntroducedCardFields(source, clean),
       },
     });
+    registerCardRef(createdNode);
     createdCardNuids.push(nuid);
     return nuid;
   }
@@ -1356,7 +1677,8 @@ function materializeLoreScriptIntoWorld(exec, {
     const axis = normalizeContainmentAxis(edge.axis);
     const direction = normalizeEdgeDirection(edge.direction);
     const relType = String(edge.relation ?? 'related_to').trim() || 'related_to';
-    if (hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis)) continue;
+    const sigKey = linkSignatureKey(srcNuid, tgtNuid, relType, direction, axis);
+    if (linkKeySet.has(sigKey)) continue;
 
     engine.commands.link.create({
       actor,
@@ -1372,11 +1694,12 @@ function materializeLoreScriptIntoWorld(exec, {
         isBidirectional: direction === 'bidirectional',
       },
     });
+    linkKeySet.add(sigKey);
     persistedEdges += 1;
   }
 
   if (includeScopes) for (const sc of exec.program?.bundle?.scopes ?? []) {
-    const target = findCardByRef(world, sc.id);
+    const target = fastFindCardByRef(sc.id);
     if (!target) continue;
     const nextBoundary = normalizeBoundaryInput(
       {
@@ -1809,9 +2132,11 @@ async function rollbackIngestBatch(actor, batchId, createdNuids) {
 }
 
 async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest' } = {}) {
+  const startEpoch = sessionEpoch;
+  const startEngine = state.engine;
   const cleanSourceDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
   state.rawText = rawText.length > 250000 ? rawText.slice(0, 4000) : rawText;
-  const world = state.engine.store.getWorld('default');
+  const world = startEngine.store.getWorld('default');
   const batchId = `ingest-${Date.now().toString(36)}`;
   const createdNuids = [];
   const updatedNuids = [];
@@ -1920,6 +2245,9 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       if (createdSinceYield >= 200) {
         createdSinceYield = 0;
         await new Promise((resolve) => setImmediate(resolve));
+        if (sessionEpoch !== startEpoch || state.engine !== startEngine) {
+          throw new Error('Ingest aborted because workspace session switched.');
+        }
       }
     }
 
@@ -2070,8 +2398,9 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       ingestion,
     };
   } catch (err) {
-    const undone = await rollbackIngestBatch(actor, batchId, createdNuids);
-    if (arenaMark && state.factArena?.rollback) {
+    const stillSameSession = sessionEpoch === startEpoch && state.engine === startEngine;
+    const undone = stillSameSession ? await rollbackIngestBatch(actor, batchId, createdNuids) : false;
+    if (stillSameSession && arenaMark && state.factArena?.rollback) {
       try { state.factArena.rollback(arenaMark); } catch { /* the belief table is best-effort */ }
     }
     if (err && typeof err === 'object') err.ingestRolledBack = undone;
@@ -2079,9 +2408,23 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
   }
 }
 
+let cachedJournalCheck = { count: -1, headHash: '', valid: true };
+
+function getJournalVerificationCached() {
+  const events = state.engine.journal.list('default');
+  const count = events.length;
+  const headHash = count > 0 ? events[count - 1].hash : '';
+  if (count === cachedJournalCheck.count && headHash === cachedJournalCheck.headHash) {
+    return cachedJournalCheck;
+  }
+  const res = verifyJournalHashChain(events);
+  cachedJournalCheck = { count: res.count, headHash, valid: res.valid };
+  return cachedJournalCheck;
+}
+
 function buildWorldTelemetry() {
   const world = state.engine.store.getWorld('default');
-  const replay = state.engine.queries.replay();
+  const journalVerification = getJournalVerificationCached();
   const activeCards = Array.from(world.cards.values()).filter((c) => !c.deleted);
   const pendingProposals = state.engine.queries.proposals.list({ status: 'pending' }).length;
   const tbdCount = state.engine.queries.tbd.frontier({ observer: 'creator:odin', role: 'creator' }).length;
@@ -2098,8 +2441,8 @@ function buildWorldTelemetry() {
     totalLinks: world.links.length,
     pendingProposals,
     tbdCount,
-    journalValid: replay.verification.valid,
-    journalCount: replay.verification.count,
+    journalValid: journalVerification.valid,
+    journalCount: journalVerification.count,
   };
 }
 
@@ -2121,7 +2464,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       purpose: 'writing',
     })
     : { allowed: false, text: '' };
-  const replay = state.engine.queries.replay();
+  const journalVerification = getJournalVerificationCached();
 
   const visibleCardsRaw = state.engine.queries.card.list({ observer, role });
   const visibleNuidSet = new Set(visibleCardsRaw.map((c) => c.nuid));
@@ -2253,8 +2596,8 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     tick: world.tick,
     canonicalHash: state.engine.queries.canonicalHash(),
     runtimeHash: state.engine.queries.time.runtimeHash(),
-    journalValid: replay.verification.valid,
-    journalCount: replay.verification.count,
+    journalValid: journalVerification.valid,
+    journalCount: journalVerification.count,
     journalTail: state.engine.journal.list('default').slice(-12).map((ev) => ({
       seq: ev.seq,
       type: ev.type,
@@ -2328,8 +2671,8 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       pendingProposals,
       tbdCount: tbdFrontier.length,
       activeWhispers: getActiveParsedWhispers().length,
-      journalValid: replay.verification.valid,
-      journalCount: replay.verification.count,
+      journalValid: journalVerification.valid,
+      journalCount: journalVerification.count,
       yggdrasilSynsets: vaultStatus.yggdrasilSynsets,
       refineryCount: vaultStatus.refineryCount,
     },
@@ -2347,6 +2690,28 @@ function buildKnowledgeMapPayload({
   const world = state.engine.store.getWorld('default');
   const lexicon = getDefaultYggdrasilLexicon();
   const cleanScope = ['unified', 'vault', 'lexicon'].includes(scope) ? scope : 'unified';
+  const kmCacheKey = [
+    activeWorkspaceId,
+    sessionEpoch,
+    cleanScope,
+    observer,
+    role,
+    includeWhispers ? 1 : 0,
+    includeMeronyms ? 1 : 0,
+    includeSynonyms ? 1 : 0,
+    world.tick,
+    state.engine.queries.canonicalHash(),
+    lexicon.size,
+    world.whispers.size,
+    state.stagedSynthesisProposals.size,
+    state.passiveSynthesisMode ?? 'manual',
+  ].join('|');
+  if (cachedKnowledgeMap.key === kmCacheKey && cachedKnowledgeMap.payload) {
+    return {
+      ...cachedKnowledgeMap.payload,
+      lmMutex: getLoopbackLmMutexStatus(),
+    };
+  }
   const authorClearance = isAuthorObserver(observer, role);
   const shadowEnabled = Boolean(world.settings.shadowEnabled);
 
@@ -2708,7 +3073,57 @@ function buildKnowledgeMapPayload({
 
   const nodes = Array.from(nodeMap.values());
 
-  // 1. Precompute cycle-safe Taxonomy Tree for Yggdrasil Sunburst lens
+  // 1. Precompute cycle-safe, hierarchical, leaf-paginated Taxonomy Tree for Yggdrasil Sunburst lens
+  const paginateTreeChildren = (rawChildren, groupPrefix, maxDirect = 20, maxPerBucket = 16) => {
+    if (!Array.isArray(rawChildren) || rawChildren.length <= maxDirect) {
+      return rawChildren ?? [];
+    }
+    const ranked = rawChildren
+      .slice()
+      .sort(
+        (a, b) =>
+          (b.leafWeight - a.leafWeight) ||
+          ((b.whisperCount || 0) - (a.whisperCount || 0)) ||
+          a.label.localeCompare(b.label),
+      );
+    const keepDirect = Math.min(14, maxDirect);
+    const direct = ranked.slice(0, keepDirect);
+    const rest = ranked.slice(keepDirect).sort((a, b) => a.label.localeCompare(b.label));
+
+    const bucketCount = Math.min(6, Math.max(2, Math.ceil(rest.length / maxPerBucket)));
+    const chunkSize = Math.ceil(rest.length / bucketCount);
+    const buckets = [];
+    for (let bi = 0; bi < rest.length; bi += chunkSize) {
+      const slice = rest.slice(bi, bi + chunkSize);
+      if (slice.length === 0) continue;
+      const firstCh = (slice[0].label || '#').slice(0, 2).toUpperCase();
+      const lastCh = (slice[slice.length - 1].label || '#').slice(0, 2).toUpperCase();
+      const rangeLabel = firstCh === lastCh ? `${firstCh} (${slice.length})` : `${firstCh}–${lastCh} (${slice.length})`;
+      const nestedChildren =
+        slice.length > maxDirect
+          ? paginateTreeChildren(slice, `${groupPrefix}:b${buckets.length}`, maxDirect, maxPerBucket)
+          : slice;
+      buckets.push({
+        id: `${groupPrefix}:b${buckets.length}`,
+        nodeId: null,
+        label: rangeLabel,
+        sig: slice[0].sig || 'CPT',
+        category: slice[0].category || 'General Purpose',
+        pos: null,
+        kind: 'group',
+        isStub: false,
+        whisperCount: slice.reduce((acc, item) => acc + (item.whisperCount || 0), 0),
+        completenessPct: Math.round(
+          slice.reduce((acc, item) => acc + (item.completenessPct ?? 100), 0) / Math.max(1, slice.length),
+        ),
+        meronymCount: 0,
+        leafWeight: slice.reduce((acc, item) => acc + Math.max(1, item.leafWeight || 1), 0),
+        children: nestedChildren,
+      });
+    }
+    return [...direct, ...buckets];
+  };
+
   const buildTaxonomyTree = () => {
     const childrenByParent = new Map();
     const roots = [];
@@ -2737,6 +3152,7 @@ function buildKnowledgeMapPayload({
         const sub = buildSynBranch(childSyn, nextVisited);
         if (sub) children.push(sub);
       }
+      const boundedChildren = paginateTreeChildren(children, `syn:${nodeId}`, 22, 16);
       const leafWeight =
         children.length > 0 ? children.reduce((acc, c) => acc + c.leafWeight, 0) : 1;
       return {
@@ -2752,7 +3168,7 @@ function buildKnowledgeMapPayload({
         completenessPct: kmNode?.completenessPct ?? 100,
         meronymCount: syn.meronymPartIds?.length ?? 0,
         leafWeight,
-        children,
+        children: boundedChildren,
       };
     };
 
@@ -2764,16 +3180,47 @@ function buildKnowledgeMapPayload({
 
     const vaultOnlyCards = nodes.filter((n) => n.kind === 'card');
     if (vaultOnlyCards.length > 0) {
-      const bySig = new Map();
-      for (const cNode of vaultOnlyCards) {
-        const list = bySig.get(cNode.sig) ?? [];
-        list.push(cNode);
-        bySig.set(cNode.sig, list);
+      const vaultCardById = new Map(vaultOnlyCards.map((c) => [c.id, c]));
+      const vaultChildrenByParent = new Map();
+      const hasVaultParent = new Set();
+
+      for (const e of edges) {
+        if (!vaultCardById.has(e.source) || !vaultCardById.has(e.target)) continue;
+        const relLower = String(e.relation || '').toLowerCase();
+        const isTaxoRel =
+          e.axis === 'taxonomic' ||
+          e.axis === 'compositional' ||
+          ['is_a', 'subtype_of', 'part_of', 'belongs_to', 'contains', 'has_part'].includes(relLower);
+        if (!isTaxoRel) continue;
+        const parentFirst = relLower === 'contains' || relLower === 'has_part';
+        const parentId = parentFirst ? e.source : e.target;
+        const childId = parentFirst ? e.target : e.source;
+        if (parentId === childId || hasVaultParent.has(childId)) continue;
+        hasVaultParent.add(childId);
+        let list = vaultChildrenByParent.get(parentId);
+        if (!list) {
+          list = [];
+          vaultChildrenByParent.set(parentId, list);
+        }
+        list.push(vaultCardById.get(childId));
       }
-      const vaultSigBranches = [];
-      for (const [sig, list] of Array.from(bySig.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
-        const sMeta = sigMetaFor(sig);
-        const leafChildren = list.map((cNode) => ({
+
+      const visitedInVaultTree = new Set();
+      const buildVaultCardBranch = (cNode, visited) => {
+        if (visited.has(cNode.id)) return null;
+        visitedInVaultTree.add(cNode.id);
+        const nextVisited = new Set(visited);
+        nextVisited.add(cNode.id);
+        const rawChildren = vaultChildrenByParent.get(cNode.id) ?? [];
+        const childBranches = [];
+        for (const ch of rawChildren) {
+          const br = buildVaultCardBranch(ch, nextVisited);
+          if (br) childBranches.push(br);
+        }
+        const boundedChildren = paginateTreeChildren(childBranches, `vc:${cNode.id}`, 20, 16);
+        const leafWeight =
+          childBranches.length > 0 ? childBranches.reduce((acc, c) => acc + c.leafWeight, 0) : 1;
+        return {
           id: cNode.id,
           nodeId: cNode.id,
           label: cNode.label,
@@ -2784,26 +3231,99 @@ function buildKnowledgeMapPayload({
           isStub: cNode.hasTbd,
           whisperCount: cNode.whisperCount,
           completenessPct: cNode.completenessPct,
-          meronymCount: 0,
-          leafWeight: 1,
-          children: [],
-        }));
-        vaultSigBranches.push({
-          id: `vault-sig:${sig}`,
+          meronymCount: childBranches.length,
+          leafWeight,
+          children: boundedChildren,
+        };
+      };
+
+      const vaultRootCards = vaultOnlyCards.filter((c) => !hasVaultParent.has(c.id));
+      // Build branches for all root vault cards, plus any cycle-locked cards not yet visited
+      const groupedByBucket = new Map();
+      const useSwarmGrouping = vaultOnlyCards.length > 60;
+      const pushToVaultBucket = (cNode) => {
+        const key = useSwarmGrouping
+          ? cNode.swarmId || `swarm:sig:${cNode.sig}`
+          : `vault-sig:${cNode.sig}`;
+        let bucket = groupedByBucket.get(key);
+        if (!bucket) {
+          const sMeta = sigMetaFor(cNode.sig);
+          bucket = {
+            id: useSwarmGrouping ? `tree:${key}` : key,
+            label: useSwarmGrouping ? cNode.swarmLabel || `${cNode.sig} • ${sMeta.label}` : `${cNode.sig} • ${sMeta.label}`,
+            sig: cNode.sig,
+            category: cNode.category || sMeta.category,
+            items: [],
+          };
+          groupedByBucket.set(key, bucket);
+        }
+        bucket.items.push(cNode);
+      };
+      for (const cNode of vaultRootCards) pushToVaultBucket(cNode);
+
+      const vaultBranchesMap = new Map();
+      const emitBucket = (bucket) => {
+        const branchNodes = [];
+        for (const rootCard of bucket.items) {
+          const br = buildVaultCardBranch(rootCard, new Set());
+          if (br) branchNodes.push(br);
+        }
+        if (branchNodes.length > 0) {
+          vaultBranchesMap.set(bucket.id, { bucket, branchNodes });
+        }
+      };
+      for (const bucket of groupedByBucket.values()) emitBucket(bucket);
+
+      for (const cNode of vaultOnlyCards) {
+        if (visitedInVaultTree.has(cNode.id)) continue;
+        const br = buildVaultCardBranch(cNode, new Set());
+        if (!br) continue;
+        const key = useSwarmGrouping
+          ? cNode.swarmId || `swarm:sig:${cNode.sig}`
+          : `vault-sig:${cNode.sig}`;
+        const bucketId = useSwarmGrouping ? `tree:${key}` : key;
+        let rec = vaultBranchesMap.get(bucketId);
+        if (!rec) {
+          const sMeta = sigMetaFor(cNode.sig);
+          rec = {
+            bucket: {
+              id: bucketId,
+              label: useSwarmGrouping ? cNode.swarmLabel || `${cNode.sig} • ${sMeta.label}` : `${cNode.sig} • ${sMeta.label}`,
+              sig: cNode.sig,
+              category: cNode.category || sMeta.category,
+            },
+            branchNodes: [],
+          };
+          vaultBranchesMap.set(bucketId, rec);
+        }
+        rec.branchNodes.push(br);
+      }
+
+      const vaultBranches = [];
+      for (const { bucket, branchNodes } of vaultBranchesMap.values()) {
+        if (branchNodes.length === 0) continue;
+        const bounded = paginateTreeChildren(branchNodes, bucket.id, 20, 16);
+        vaultBranches.push({
+          id: bucket.id,
           nodeId: null,
-          label: `${sig} • ${sMeta.label}`,
-          sig,
-          category: sMeta.category,
+          label: bucket.label,
+          sig: bucket.sig,
+          category: bucket.category,
           pos: null,
           kind: 'group',
           isStub: false,
-          whisperCount: list.reduce((a, b) => a + b.whisperCount, 0),
-          completenessPct: Math.round(list.reduce((a, b) => a + b.completenessPct, 0) / list.length),
+          whisperCount: branchNodes.reduce((a, b) => a + (b.whisperCount || 0), 0),
+          completenessPct: Math.round(
+            branchNodes.reduce((a, b) => a + (b.completenessPct ?? 100), 0) / Math.max(1, branchNodes.length),
+          ),
           meronymCount: 0,
-          leafWeight: leafChildren.reduce((a, b) => a + b.leafWeight, 0),
-          children: leafChildren,
+          leafWeight: branchNodes.reduce((a, b) => a + b.leafWeight, 0),
+          children: bounded,
         });
       }
+      vaultBranches.sort((a, b) => b.leafWeight - a.leafWeight || a.label.localeCompare(b.label));
+      const boundedVaultBranches = paginateTreeChildren(vaultBranches, 'root:vault-branches', 24, 16);
+
       if (cleanScope === 'vault') {
         return {
           id: 'root:vault',
@@ -2814,11 +3334,11 @@ function buildKnowledgeMapPayload({
           pos: null,
           kind: 'root',
           isStub: false,
-          whisperCount: vaultSigBranches.reduce((a, b) => a + b.whisperCount, 0),
+          whisperCount: vaultBranches.reduce((a, b) => a + b.whisperCount, 0),
           completenessPct: 100,
           meronymCount: 0,
-          leafWeight: Math.max(1, vaultSigBranches.reduce((a, b) => a + b.leafWeight, 0)),
-          children: vaultSigBranches,
+          leafWeight: Math.max(1, vaultBranches.reduce((a, b) => a + b.leafWeight, 0)),
+          children: boundedVaultBranches,
         };
       }
       topChildren.push({
@@ -2830,11 +3350,11 @@ function buildKnowledgeMapPayload({
         pos: null,
         kind: 'group',
         isStub: false,
-        whisperCount: vaultSigBranches.reduce((a, b) => a + b.whisperCount, 0),
+        whisperCount: vaultBranches.reduce((a, b) => a + b.whisperCount, 0),
         completenessPct: 100,
         meronymCount: 0,
-        leafWeight: vaultSigBranches.reduce((a, b) => a + b.leafWeight, 0),
-        children: vaultSigBranches,
+        leafWeight: vaultBranches.reduce((a, b) => a + b.leafWeight, 0),
+        children: boundedVaultBranches,
       });
     }
 
@@ -2851,7 +3371,7 @@ function buildKnowledgeMapPayload({
       completenessPct: 100,
       meronymCount: 0,
       leafWeight: Math.max(1, topChildren.reduce((a, b) => a + b.leafWeight, 0)),
-      children: topChildren,
+      children: paginateTreeChildren(topChildren, 'root:odin-top', 24, 16),
     };
   };
 
@@ -2971,6 +3491,9 @@ function buildKnowledgeMapPayload({
     .sort((a, b) => b.count - a.count);
 
   // Enrich every Knowledge Map node with Odin's 7 native Epistemic Roles, Muninn Lid Annotation, and salience weight
+  if (nodeRoleCache.size > 25_000) {
+    nodeRoleCache.clear();
+  }
   for (const n of nodes) {
     if (n.kind === 'frontier') {
       const eRole = n.whisperKind === 'contradiction' ? 'dialectical_tension' : 'epistemic_question';
@@ -2986,12 +3509,18 @@ function buildKnowledgeMapPayload({
     }
     const cardObj = n.nuid ? world.cards.get(n.nuid) : undefined;
     const synObj = n.synsetId ? synsetById.get(n.synsetId) : undefined;
-    const roleProf = analyzeCognitiveNodeRole({
-      card: cardObj,
-      synset: synObj,
-      lexicon,
-      links: world.links,
-    });
+    const roleCacheKey = `${n.id}::${cardObj?.version ?? 0}::${cardObj?.sig ?? ''}::${n.degree ?? 0}::${n.whisperCount ?? 0}::${synObj?.id ?? ''}::${synObj?.gloss?.length ?? 0}`;
+    let roleProf = nodeRoleCache.get(roleCacheKey);
+    if (!roleProf) {
+      roleProf = analyzeCognitiveNodeRole({
+        card: cardObj,
+        synset: synObj,
+        lexicon,
+        precomputedDegree: n.degree ?? 0,
+        precomputedWhisperCount: n.whisperCount ?? 0,
+      });
+      nodeRoleCache.set(roleCacheKey, roleProf);
+    }
     const rMeta = ODIN_EPISTEMIC_ROLE_META[roleProf.epistemicRole] ?? ODIN_EPISTEMIC_ROLE_META.empirical_claim;
     n.epistemicRole = roleProf.epistemicRole;
     n.roleLabel = roleProf.roleLabel;
@@ -3118,6 +3647,356 @@ function buildKnowledgeMapPayload({
     };
   });
 
+  const SWARM_STOPWORDS = new Set([
+    'with', 'that', 'this', 'from', 'into', 'each', 'have', 'also', 'they', 'their', 'them',
+    'which', 'when', 'where', 'what', 'your', 'more', 'than', 'some', 'such', 'only', 'very',
+    'most', 'between', 'during', 'through', 'about', 'after', 'before', 'under', 'over',
+    'other', 'these', 'those', 'there', 'here', 'many', 'much', 'used', 'using', 'uses',
+    'form', 'forms', 'part', 'parts', 'type', 'types', 'describe', 'identify', 'explain',
+    'structure', 'structures', 'system', 'systems', 'process', 'processes', 'function',
+    'functions', 'include', 'includes', 'including', 'involve', 'involves', 'component',
+    'components', 'element', 'elements', 'factor', 'factors', 'level', 'levels', 'rate',
+    'rates', 'body', 'bodies', 'area', 'areas', 'region', 'regions', 'surface', 'present',
+    'presence', 'common', 'normal', 'general', 'specific', 'primary', 'major', 'small',
+    'large', 'high', 'low', 'long', 'short', 'different', 'similar', 'several', 'various',
+    'following', 'another', 'single', 'multiple', 'double', 'main', 'basic', 'key', 'well',
+    'first', 'second', 'third', 'four', 'five', 'within', 'without', 'both', 'because',
+    'however', 'while', 'usually', 'called', 'known', 'associated', 'related', 'general_purpose',
+  ]);
+
+  const computeSwarmClusters = (allNodes, allEdges) => {
+    const extractTokens = (rawText, limit) => {
+      const out = [];
+      const matches = String(rawText || '').toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g);
+      if (!matches) return out;
+      for (const tok of matches) {
+        if (SWARM_STOPWORDS.has(tok) || /^\d+$/.test(tok)) continue;
+        if (!out.includes(tok)) {
+          out.push(tok);
+          if (out.length >= limit) break;
+        }
+      }
+      return out;
+    };
+
+    const nodeTokens = new Map();
+    const df = new Map();
+    for (const n of allNodes) {
+      const titleToks = extractTokens(n.label, 4);
+      const sumToks = extractTokens(n.summary, 6);
+      nodeTokens.set(n.id, { titleToks, sumToks });
+      const seen = new Set([...titleToks, ...sumToks]);
+      for (const tok of seen) {
+        df.set(tok, (df.get(tok) ?? 0) + 1);
+      }
+    }
+
+    // Fold regular plural tokens into singular if singular also exists in corpus
+    const normalizeTopicToken = (tok) => {
+      if (
+        tok.length >= 5 &&
+        tok.endsWith('s') &&
+        !tok.endsWith('ss') &&
+        !tok.endsWith('us') &&
+        !tok.endsWith('is')
+      ) {
+        const sing = tok.slice(0, -1);
+        if (df.has(sing)) return sing;
+      }
+      return tok;
+    };
+
+    const foldedDf = new Map();
+    for (const [tok, count] of df.entries()) {
+      const norm = normalizeTopicToken(tok);
+      foldedDf.set(norm, (foldedDf.get(norm) ?? 0) + count);
+    }
+
+    const minDf = Math.min(4, Math.max(2, Math.floor(allNodes.length / 25)));
+    const maxDf = Math.max(40, Math.floor(allNodes.length * 0.22));
+    const candidateTopics = Array.from(foldedDf.entries())
+      .filter(([, cnt]) => cnt >= minDf && cnt <= maxDf)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 32)
+      .map(([tok]) => tok);
+    const topicSet = new Set(candidateTopics);
+
+    const assignedSwarm = new Map();
+    const assignedRole = new Map();
+    const unassigned = [];
+
+    for (const n of allNodes) {
+      if (n.id === ROOT_ANCHOR_NUID || (n.kind === 'synset' && !n.hypernymId)) {
+        assignedSwarm.set(n.id, 'swarm:core');
+        assignedRole.set(n.id, 'anchor');
+        continue;
+      }
+      const { titleToks, sumToks } = nodeTokens.get(n.id) ?? { titleToks: [], sumToks: [] };
+      const scoreByTopic = new Map();
+      for (const t of titleToks) {
+        const norm = normalizeTopicToken(t);
+        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 3);
+      }
+      for (const t of sumToks) {
+        const norm = normalizeTopicToken(t);
+        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 1);
+      }
+
+      let bestTopic = null;
+      let bestScore = -1;
+      let bestDf = Infinity;
+      for (const [topic, sc] of scoreByTopic.entries()) {
+        const tDf = foldedDf.get(topic) ?? Infinity;
+        if (
+          sc > bestScore ||
+          (sc === bestScore && tDf < bestDf) ||
+          (sc === bestScore && tDf === bestDf && bestTopic !== null && topic.localeCompare(bestTopic) < 0)
+        ) {
+          bestTopic = topic;
+          bestScore = sc;
+          bestDf = tDf;
+        }
+      }
+
+      if (bestTopic) {
+        assignedSwarm.set(n.id, `swarm:topic:${bestTopic}`);
+      } else {
+        unassigned.push(n);
+      }
+    }
+
+    // Propagate topic swarms 1 hop along graph edges before SIG fallback
+    if (unassigned.length > 0 && allEdges.length > 0) {
+      const adjSwarms = new Map();
+      for (const e of allEdges) {
+        const sSwarm = assignedSwarm.get(e.source);
+        const tSwarm = assignedSwarm.get(e.target);
+        if (sSwarm && sSwarm.startsWith('swarm:topic:')) {
+          let list = adjSwarms.get(e.target);
+          if (!list) {
+            list = [];
+            adjSwarms.set(e.target, list);
+          }
+          list.push(sSwarm);
+        }
+        if (tSwarm && tSwarm.startsWith('swarm:topic:')) {
+          let list = adjSwarms.get(e.source);
+          if (!list) {
+            list = [];
+            adjSwarms.set(e.source, list);
+          }
+          list.push(tSwarm);
+        }
+      }
+      for (const n of unassigned) {
+        const votes = adjSwarms.get(n.id);
+        if (votes && votes.length > 0) {
+          const counts = new Map();
+          for (const sw of votes) counts.set(sw, (counts.get(sw) ?? 0) + 1);
+          let win = votes[0];
+          let winCount = 0;
+          for (const [sw, cnt] of counts.entries()) {
+            if (cnt > winCount || (cnt === winCount && sw.localeCompare(win) < 0)) {
+              win = sw;
+              winCount = cnt;
+            }
+          }
+          assignedSwarm.set(n.id, win);
+        } else {
+          assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
+        }
+      }
+    } else {
+      for (const n of unassigned) {
+        assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
+      }
+    }
+
+    const groups = new Map();
+    for (const n of allNodes) {
+      const swId = assignedSwarm.get(n.id) || `swarm:sig:${n.sig || 'CPT'}`;
+      let members = groups.get(swId);
+      if (!members) {
+        members = [];
+        groups.set(swId, members);
+      }
+      members.push(n);
+    }
+
+    const topicGroups = [];
+    const fallbackGroups = [];
+    let coreGroup = null;
+    for (const [swId, members] of groups.entries()) {
+      if (swId === 'swarm:core') coreGroup = { id: swId, members };
+      else if (swId.startsWith('swarm:topic:')) topicGroups.push({ id: swId, members });
+      else fallbackGroups.push({ id: swId, members });
+    }
+    topicGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
+    fallbackGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
+
+    const layoutClusters = [];
+    const pushCluster = (swId, members, anchorX, anchorY) => {
+      const wellRadius =
+        swId === 'swarm:core'
+          ? Math.max(96, Math.min(220, 60 + Math.sqrt(members.length) * 14))
+          : Math.max(70, Math.min(265, 42 + Math.sqrt(members.length) * 13));
+
+      let label = 'Core Anchors';
+      if (swId.startsWith('swarm:topic:')) {
+        const rawTopic = swId.slice('swarm:topic:'.length);
+        label = rawTopic.charAt(0).toUpperCase() + rawTopic.slice(1);
+      } else if (swId.startsWith('swarm:sig:')) {
+        const rawSig = swId.slice('swarm:sig:'.length);
+        label = `${rawSig} • ${sigMetaFor(rawSig).sigLabel}`;
+      }
+
+      // Deterministic hub selection: highest degree, then shortest clean label, then id
+      let hubNode = members[0];
+      const catCounts = new Map();
+      const sigCounts = new Map();
+      let connectedCount = 0;
+      let orphanCountForCluster = 0;
+      let whisperCount = 0;
+
+      for (const m of members) {
+        catCounts.set(m.category, (catCounts.get(m.category) ?? 0) + 1);
+        sigCounts.set(m.sig, (sigCounts.get(m.sig) ?? 0) + 1);
+        if ((m.degree || 0) > 0) connectedCount += 1;
+        else orphanCountForCluster += 1;
+        whisperCount += m.whisperCount || 0;
+        if (
+          (m.degree || 0) > (hubNode.degree || 0) ||
+          ((m.degree || 0) === (hubNode.degree || 0) &&
+            (m.label.length < hubNode.label.length ||
+              (m.label.length === hubNode.label.length && m.id.localeCompare(hubNode.id) < 0)))
+        ) {
+          hubNode = m;
+        }
+      }
+
+      let dominantCategory = 'General Purpose';
+      let bestCat = -1;
+      for (const [cat, cnt] of catCounts.entries()) {
+        if (cnt > bestCat) {
+          bestCat = cnt;
+          dominantCategory = cat;
+        }
+      }
+      let dominantSig = 'CPT';
+      let bestSig = -1;
+      for (const [sig, cnt] of sigCounts.entries()) {
+        if (cnt > bestSig) {
+          bestSig = cnt;
+          dominantSig = sig;
+        }
+      }
+
+      for (const m of members) {
+        m.swarmId = swId;
+        m.swarmLabel = label;
+        m.anchorX = anchorX;
+        m.anchorY = anchorY;
+        m.wellRadius = wellRadius;
+        if (assignedRole.get(m.id) === 'anchor') {
+          m.swarmRole = 'anchor';
+        } else if (m.id === hubNode.id) {
+          m.swarmRole = 'hub';
+        } else if ((m.degree || 0) === 0 && (m.hasTbd || m.isStub)) {
+          m.swarmRole = 'fringe';
+        } else {
+          m.swarmRole = 'member';
+        }
+      }
+
+      layoutClusters.push({
+        id: swId,
+        label,
+        kind: swId === 'swarm:core' ? 'core' : swId.startsWith('swarm:topic:') ? 'topic' : 'sig',
+        dominantSig,
+        dominantCategory,
+        anchorX: Math.round(anchorX * 10) / 10,
+        anchorY: Math.round(anchorY * 10) / 10,
+        wellRadius: Math.round(wellRadius),
+        memberCount: members.length,
+        connectedCount,
+        orphanCount: orphanCountForCluster,
+        whisperCount,
+        hubNodeId: hubNode?.id ?? null,
+        hubLabel: hubNode?.label ?? label,
+      });
+    };
+
+    if (coreGroup) {
+      pushCluster(coreGroup.id, coreGroup.members, 0, 0);
+    }
+    let maxTopicRadius = 380;
+    const goldenAngle = 2.399963229728653;
+    topicGroups.forEach((grp, idx) => {
+      const ang = idx * goldenAngle;
+      const r = 420 + Math.sqrt(idx + 1) * 300;
+      if (r > maxTopicRadius) maxTopicRadius = r;
+      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
+    });
+    fallbackGroups.forEach((grp, idx) => {
+      const ang = (idx + 0.5) * goldenAngle;
+      const r = maxTopicRadius + 340 + Math.sqrt(idx + 1) * 210;
+      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
+    });
+
+    layoutClusters.sort((a, b) => b.memberCount - a.memberCount || a.label.localeCompare(b.label));
+
+    // Aggregate Physarum-like inter-swarm bridge arteries
+    const bridgeMap = new Map();
+    for (const e of allEdges) {
+      const sNode = nodeMap.get(e.source);
+      const tNode = nodeMap.get(e.target);
+      const sSw = sNode?.swarmId;
+      const tSw = tNode?.swarmId;
+      if (!sSw || !tSw || sSw === tSw) continue;
+      const [a, b] = sSw <= tSw ? [sSw, tSw] : [tSw, sSw];
+      const key = `${a}::${b}`;
+      let rec = bridgeMap.get(key);
+      if (!rec) {
+        rec = { sourceSwarmId: a, targetSwarmId: b, weight: 0, axisCounts: {}, sampleRelations: [] };
+        bridgeMap.set(key, rec);
+      }
+      rec.weight += 1;
+      rec.axisCounts[e.axis] = (rec.axisCounts[e.axis] ?? 0) + 1;
+      if (rec.sampleRelations.length < 3 && !rec.sampleRelations.includes(e.relation)) {
+        rec.sampleRelations.push(e.relation);
+      }
+    }
+    const swarmBridges = Array.from(bridgeMap.values())
+      .map((b) => {
+        let dominantAxis = 'associative';
+        let best = -1;
+        for (const [ax, cnt] of Object.entries(b.axisCounts)) {
+          if (cnt > best) {
+            best = cnt;
+            dominantAxis = ax;
+          }
+        }
+        return {
+          sourceSwarmId: b.sourceSwarmId,
+          targetSwarmId: b.targetSwarmId,
+          weight: b.weight,
+          axis: dominantAxis,
+          sampleRelations: b.sampleRelations,
+        };
+      })
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 80);
+
+    let orphanCount = 0;
+    for (const n of allNodes) {
+      if ((n.degree || 0) === 0) orphanCount += 1;
+    }
+
+    return { swarmClusters: layoutClusters, swarmBridges, orphanCount };
+  };
+
+  const { swarmClusters, swarmBridges, orphanCount } = computeSwarmClusters(nodes, edges);
+
   const summary = {
     totalNodes: nodes.length,
     totalEdges: edges.length,
@@ -3128,6 +4007,8 @@ function buildKnowledgeMapPayload({
     thesisCount: nodes.filter((n) => n.epistemicRole === 'emergent_thesis').length,
     tensionCount: nodes.filter((n) => n.epistemicRole === 'dialectical_tension').length,
     activeSigCount: sigAtlas.length,
+    swarmCount: swarmClusters.length,
+    orphanCount,
     sealedCount: nodes.filter((n) => n.boundaryState === 'sealed' || n.boundaryState === 'isolated').length,
     whisperNodesCount: nodes.filter((n) => n.whisperCount > 0).length,
     avgDegree: nodes.length > 0 ? Math.round((edges.length * 20) / nodes.length) / 10 : 0,
@@ -3136,10 +4017,12 @@ function buildKnowledgeMapPayload({
     scope: cleanScope,
   };
 
-  return {
+  const resultPayload = {
     summary,
     nodes,
     edges,
+    swarmClusters,
+    swarmBridges,
     taxonomyTree: buildTaxonomyTree(),
     sigAtlas,
     chordMatrix: { domains, ribbons },
@@ -3150,6 +4033,8 @@ function buildKnowledgeMapPayload({
     passiveSynthesisMode: state.passiveSynthesisMode ?? 'manual',
     lmMutex: getLoopbackLmMutexStatus(),
   };
+  cachedKnowledgeMap = { key: kmCacheKey, payload: resultPayload };
+  return resultPayload;
 }
 
 const WHISPER_SAFETY = {
@@ -3159,7 +4044,7 @@ const WHISPER_SAFETY = {
   defaultCooldownMs: 3500,
   maxPerRunCap: 25,
   defaultMaxPerRun: 5,
-  heapGuardMb: 76,
+  heapGuardMb: DEFAULT_WHISPER_HEAP_GUARD_MB,
   maxConsecutiveErrors: 2,
 };
 
@@ -3859,6 +4744,7 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
     return isTransportError;
   };
 
+  const startEpoch = sessionEpoch;
   whisperRunner.inFlight = true;
   whisperRunner.currentWhisperId = whisperId;
   whisperRunner.currentTerm = parsed.term || parsed.field || whisperId;
@@ -3883,6 +4769,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         stageOnly,
         timeoutMs: 45_000,
       });
+      if (sessionEpoch !== startEpoch) {
+        return { ok: false, abortedBySessionSwitch: true, whisperId, status: 'aborted_session_switch', error: 'Session switched mid-flight' };
+      }
 
       if (learned.status === 'already_known') {
         state.engine.commands.whisper.dismiss({ actor: observer, whisperId });
@@ -4051,6 +4940,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         apiFormat,
         timeoutMs: 45_000,
       });
+      if (sessionEpoch !== startEpoch) {
+        return { ok: false, abortedBySessionSwitch: true, whisperId, status: 'aborted_session_switch', error: 'Session switched mid-flight' };
+      }
       if (!enr.ok) {
         const errMsg = enr.errorReason || `Synset enrichment ${enr.status}`;
         const isTr = markQueueAttempted(enr.status, errMsg);
@@ -4110,6 +5002,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
           .filter(Boolean)
           .join('\n'),
       });
+      if (sessionEpoch !== startEpoch) {
+        return { ok: false, abortedBySessionSwitch: true, whisperId, status: 'aborted_session_switch', error: 'Session switched mid-flight' };
+      }
       if (!lmRes.ok || /^unknown\b/i.test(lmRes.text)) {
         const errMsg = lmRes.error || 'LM reported UNKNOWN for unlinked reference';
         const isTr = markQueueAttempted('unlinked_unresolved', errMsg);
@@ -4214,6 +5109,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
           `Contradiction Flag: ${parsed.question}`,
         ].join('\n'),
       });
+      if (sessionEpoch !== startEpoch) {
+        return { ok: false, abortedBySessionSwitch: true, whisperId, status: 'aborted_session_switch', error: 'Session switched mid-flight' };
+      }
       let recSig = cls.sig !== 'CPT' ? cls.sig : targetCard.sig;
       let resNote = `Verified SIG ${recSig} via deterministic affinity & contradiction check.`;
       if (lmRes.ok) {
@@ -5410,6 +6308,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     sleepCycleRunner.stats.coldStored += coreSleep.summary.coldStored;
     sleepCycleRunner.stats.immuneBlocked += coreSleep.summary.immuneBlocked;
     sleepCycleRunner.stats.linksAdded += coreSleep.summary.linksAdded;
+    sleepCycleRunner.stats.reconciliationsApplied += coreSleep.summary.reconcilerApplied;
     sleepCycleRunner.stats.sigsUpdated += coreSleep.summary.reconcilerApplied;
     sleepCycleRunner.stats.adaptiveDelayMs = coreSleep.schedule.nextCooldownMs;
     if (coreSleep.appliedCount > 0) {
@@ -5431,26 +6330,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       });
       sleepCycleRunner.stats.whispersDismissedStale += staleRes.applied.length;
       cycleActions += staleRes.applied.length;
-    }
-
-    if (sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
-      const applyRes = applyReconciliationBatch({
-        applyHighConfidence: true,
-        minConfidence: sleepCycleRunner.highConfidenceThreshold,
-        maxApply: sleepCycleRunner.maxActionsPerCycle,
-        caps: sleepCycleRunner.caps,
-        observer,
-        role,
-      });
-      for (const item of applyRes.applied) {
-        sleepCycleRunner.stats.reconciliationsApplied += 1;
-        cycleActions += 1;
-        if (item.kind === 'auto_link') sleepCycleRunner.stats.linksAdded += 1;
-        else if (item.kind === 'reparent_synset') sleepCycleRunner.stats.reparentsApplied += 1;
-        else if (item.kind === 'reclassify_sig') sleepCycleRunner.stats.sigsUpdated += 1;
-        else if (item.kind === 'append_card_fact') sleepCycleRunner.stats.appendsApplied += 1;
-      }
-      if (applyRes.batchId) sleepCycleRunner.stats.lastBatchId = applyRes.batchId;
+      runCanonReconciliationScan(observer, role);
     }
 
     // Stage B: Consume #1 from the Main Whisper Linear Queue (respecting enabled groups, group order, pinned #1, and kindFilter)
@@ -5501,6 +6381,9 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
             observer,
             deferIfBusy: true,
           });
+          if (lmRes.abortedBySessionSwitch) {
+            return { ok: false, abortedBySessionSwitch: true, status: getSleepCycleStatus(), error: 'Workspace changed while sleep step was in flight.' };
+          }
 
           dequeuedWhisper = {
             id: nextW.id,
@@ -5728,9 +6611,11 @@ function buildSleepTelemetryAnalysisReport() {
   const qInfo = buildGroupedWhisperQueue(rawWhispers);
   const sleepStatus = getSleepCycleStatus(rawWhispers);
 
-  // 1. Transducer Event Aggregation (persisted + in-memory)
-  const transducerEvents = sleepTelemetryEvents.filter((e) => e.eventType === 'lm_transducer');
-  const cycleEvents = sleepTelemetryEvents.filter((e) => e.eventType === 'sleep_cycle_step');
+  // 1. Transducer Event Aggregation (persisted + in-memory, scoped to activeWorkspaceId)
+  const wsId = activeWorkspaceId || 'default';
+  const scopedEvents = sleepTelemetryEvents.filter((e) => !e.workspaceId || e.workspaceId === wsId);
+  const transducerEvents = scopedEvents.filter((e) => e.eventType === 'lm_transducer');
+  const cycleEvents = scopedEvents.filter((e) => e.eventType === 'sleep_cycle_step');
 
   const latencies = transducerEvents
     .map((e) => Number(e.latencyMs))
@@ -5841,7 +6726,7 @@ function buildSleepTelemetryAnalysisReport() {
   let refineryTotal = 0;
   const refineryBySource = {};
   try {
-    const refPath = path.resolve(DATA_ROOT_DIR, 'odin-training-refinery.jsonl');
+    const refPath = getActiveWorkspacePaths().refineryPath;
     if (fs.existsSync(refPath)) {
       const lines = fs.readFileSync(refPath, 'utf8').trim().split('\n').filter(Boolean);
       refineryTotal = lines.length;
@@ -6749,7 +7634,7 @@ function formatNodePreview(nodes, limit = 30) {
 
 function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
     let byteLen = 0;
     let settled = false;
     req.on('data', (chunk) => {
@@ -6757,17 +7642,30 @@ function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
       byteLen += chunk.length;
       if (byteLen > maxBytes) {
         settled = true;
+        req.destroy();
         const err = new Error(`Body too large (exceeded ${Math.round(maxBytes / (1024 * 1024))} MB limit)`);
         err.statusCode = 413;
         reject(err);
         return;
       }
-      raw += chunk.toString('utf8');
+      chunks.push(chunk);
     });
     req.on('end', () => {
       if (settled) return;
+      if (byteLen === 0) {
+        resolve({});
+        return;
+      }
+      const ctype = String(req.headers['content-type'] ?? '').toLowerCase();
+      if (ctype && !ctype.includes('application/json') && !ctype.includes('+json')) {
+        const err = new Error('Unsupported Content-Type: expected application/json.');
+        err.statusCode = 415;
+        reject(err);
+        return;
+      }
       try {
-        resolve(raw ? JSON.parse(raw) : {});
+        const raw = Buffer.concat(chunks, byteLen).toString('utf8');
+        resolve(raw.trim() ? JSON.parse(raw) : {});
       } catch (err) {
         err.statusCode = 400;
         reject(err);
@@ -6784,18 +7682,70 @@ function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
   });
   res.end(body);
 }
 
+const ALLOWED_LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function extractHostHeaderHostname(hostHeader) {
+  const raw = String(hostHeader ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    return closeIdx > 0 ? raw.slice(0, closeIdx + 1) : raw;
+  }
+  const colonIdx = raw.indexOf(':');
+  return colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+}
+
+function isOriginAllowed(req) {
+  const hostName = extractHostHeaderHostname(req.headers.host);
+  if (hostName && !ALLOWED_LOCAL_HOSTNAMES.has(hostName)) {
+    return 'Invalid Host header (local loopback only).';
+  }
+  const method = String(req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return 'Blocked cross-site mutating request (Sec-Fetch-Site).';
+    }
+    const originHeader = String(req.headers.origin ?? '').trim();
+    if (originHeader) {
+      try {
+        const origUrl = new URL(originHeader);
+        const origHost = origUrl.hostname.toLowerCase();
+        if (origHost !== '127.0.0.1' && origHost !== 'localhost' && origHost !== '::1' && origHost !== '[::1]') {
+          return 'Blocked cross-origin mutating request.';
+        }
+      } catch {
+        return 'Malformed Origin header.';
+      }
+    }
+  }
+  return null;
+}
+
 const server = http.createServer(async (req, res) => {
+  const securityViolation = isOriginAllowed(req);
+  if (securityViolation) {
+    sendJson(res, 403, { error: securityViolation });
+    return;
+  }
   const url = new URL(req.url ?? '/', `http://${HOST}:${PORT}`);
 
   const asset = req.method === 'GET' ? STATIC_ASSETS.get(url.pathname) : undefined;
   if (asset) {
     try {
       const content = fs.readFileSync(path.join(__dirname, asset.file), 'utf8');
-      res.writeHead(200, { 'Content-Type': asset.contentType, 'Cache-Control': 'no-store' });
+      res.writeHead(200, {
+        'Content-Type': asset.contentType,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+      });
       res.end(content);
     } catch (err) {
       const entry = errorStore.record({
@@ -6812,6 +7762,25 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === 'POST' && url.pathname === '/api/uploads/binary') {
+      let decodedName = 'upload.pdf';
+      try {
+        decodedName = decodeURIComponent(String(req.headers['x-file-name'] ?? 'upload.pdf'));
+      } catch {
+        decodedName = String(req.headers['x-file-name'] ?? 'upload.pdf');
+      }
+      const staged = await receiveBinaryUpload(req, decodedName);
+      sendJson(res, 200, staged);
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/uploads/binary') {
+      const id = url.searchParams.get('id') ?? '';
+      const deleted = cleanupStagedUpload(id.trim());
+      sendJson(res, 200, { ok: true, deleted });
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const observer = url.searchParams.get('observer') ?? 'creator:odin';
       const role = url.searchParams.get('role') ?? 'creator';
@@ -7205,7 +8174,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/whispers/scan') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const hasManualInput =
@@ -7321,7 +8290,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/whispers/dismiss') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const world = state.engine.store.getWorld('default');
@@ -7359,7 +8328,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/whispers/resolve') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       if (whisperRunner.inFlight) {
@@ -7422,7 +8391,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/whispers/approve') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const action = body.action === 'reject' ? 'reject' : 'approve';
@@ -7476,7 +8445,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/whispers/auto') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const action = String(body.action ?? 'status').trim().toLowerCase();
       if (action === 'stop') {
         stopWhisperAutoRunner('Stopped by user');
@@ -7529,7 +8498,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/lexicon/gap') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const term = String(body.term ?? '').trim();
       if (!term) {
         sendJson(res, 400, { error: 'Term is required.' });
@@ -7753,7 +8722,34 @@ const server = http.createServer(async (req, res) => {
       const rawSvoRelations = [];
 
       for (const file of files) {
-        const extracted = extractDocumentText(file);
+        const resolved = resolveUploadedFileInput(file);
+        if (resolved?.missingUpload) {
+          errorStore.record({
+            severity: 'error',
+            source: 'yggdrasil:extract',
+            route: '/api/yggdrasil/plan',
+            code: 'PDF_EMPTY_PAYLOAD',
+            message: resolved.error,
+            context: { fileName: resolved.name, uploadId: file?.uploadId },
+            worldSnapshot: buildWorldTelemetry(),
+          });
+          fileReports.push({
+            name: resolved.name,
+            format: 'pdf',
+            ok: false,
+            pageCount: 0,
+            byteLength: 0,
+            charCount: 0,
+            modeUsed: 'failed',
+            extractedEntityCount: 0,
+            warnings: [],
+            errors: [resolved.error],
+            code: 'PDF_EMPTY_PAYLOAD',
+            textPreview: '',
+          });
+          continue;
+        }
+        const extracted = extractDocumentText(resolved);
         for (const w of extracted.warnings ?? []) {
           errorStore.record({
             severity: 'warn',
@@ -7887,7 +8883,6 @@ const server = http.createServer(async (req, res) => {
             });
           }
         }
-        commitTextacyBeliefs(analysis, extracted.name);
 
         fileReports.push({
           name: extracted.name,
@@ -8007,6 +9002,7 @@ const server = http.createServer(async (req, res) => {
       const cards = Array.isArray(body.cards) ? body.cards : [];
       const rawLinks = Array.isArray(body.links) ? body.links : [];
       const fileNames = Array.isArray(body.fileNames) ? body.fileNames : [];
+      const uploadIds = Array.isArray(body.uploadIds) ? body.uploadIds : [];
 
       if (cards.length === 0) {
         const err = new Error('Select at least one card before committing Yggdrasil import.');
@@ -8043,6 +9039,26 @@ const server = http.createServer(async (req, res) => {
       });
       if (state.yggdrasilHistory.length > 30) state.yggdrasilHistory.length = 30;
       state.stage = 'yggdrasil-committed';
+      for (const uid of uploadIds) {
+        if (typeof uid === 'string' && uid.trim()) cleanupStagedUpload(uid.trim());
+      }
+      commitTextacyBeliefs(
+        {
+          entities: cards.map((c) => ({
+            name: c.title,
+            confidence: 0.85,
+            spanStart: Number(c.fields?.source_start ?? -1),
+            spanEnd: Number(c.fields?.source_end ?? -1),
+          })),
+          svoTriples: validLinks.map((l) => ({
+            subject: l.sourceNuid,
+            object: l.targetNuid,
+            predicate: l.relationshipType ?? 'related_to',
+            confidence: 0.85,
+          })),
+        },
+        fileNames[0] || 'yggdrasil-commit',
+      );
       syncWorldAndPersist();
 
       recordTrace(
@@ -8203,7 +9219,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/core/card/lore-check') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const source = String(body.source ?? '');
       const program = compileLoreScriptProgram(source);
       sendJson(res, 200, {
@@ -8335,13 +9351,18 @@ const server = http.createServer(async (req, res) => {
         recordTrace('Core Workbench', state.stage, `Created card "${title}" (${nuid}).`);
       }
 
-      syncWorldAndPersist();
+      if (result?.applied && result.card) {
+        upsertSingleCardSemantics(result.card, world);
+        syncWorldAndPersist({ reindex: false });
+      } else {
+        syncWorldAndPersist({ reindex: false });
+      }
       sendJson(res, 200, { result, state: buildStatePayload(observer, role) });
       return;
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/core/card') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const nuid = url.searchParams.get('nuid') ?? body.nuid ?? '';
       const observer = url.searchParams.get('observer') ?? body.observer ?? 'creator:odin';
       const role = url.searchParams.get('role') ?? body.role ?? 'creator';
@@ -8350,7 +9371,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: `Card "${nuid}" not found.` });
         return;
       }
-      syncWorldAndPersist();
+      removeSingleCardSemantics(deleted.nuid, state.engine.store.getWorld('default'));
+      syncWorldAndPersist({ reindex: false });
       recordTrace('Core Workbench', state.stage, `Soft-deleted card "${deleted.title}" (${deleted.nuid}).`);
       sendJson(res, 200, { deleted, state: buildStatePayload(observer, role) });
       return;
@@ -8395,7 +9417,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/core/link') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const id = String(url.searchParams.get('id') ?? body.id ?? '').trim();
       const observer = url.searchParams.get('observer') ?? body.observer ?? 'creator:odin';
       const role = url.searchParams.get('role') ?? body.role ?? 'creator';
@@ -8551,6 +9573,7 @@ const server = http.createServer(async (req, res) => {
       const world = state.engine.store.getWorld('default');
       const merge = Boolean(body.merge);
       if (!merge) {
+        bumpSessionEpoch();
         world.cards.clear();
         world.links.length = 0;
         world.epistemicEvents.length = 0;
@@ -8960,7 +9983,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/errors/clear') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       errorStore.clear();
       recordTrace('Error Reporter', state.stage, 'Cleared recorded diagnostic errors.');
       sendJson(res, 200, {
@@ -8972,7 +9995,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/diagnostics/selftest') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const result = runCoreSelfTests();
       state.lastSelfTest = result;
       for (const chk of result.checks) {
@@ -8999,7 +10022,7 @@ const server = http.createServer(async (req, res) => {
     if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/diagnostics/ai-report') {
       let userNote = url.searchParams.get('note') ?? '';
       if (req.method === 'POST') {
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body = await readJsonBody(req);
         if (typeof body.userNote === 'string') userNote = body.userNote;
       }
       const markdown = formatAiDiagnosticReport({
@@ -9076,7 +10099,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       state.trainingTrajectories = [];
       if (body.clearDisk === true) {
         try {
@@ -9097,7 +10120,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const term = String(body.term ?? '').trim();
@@ -9105,6 +10128,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Concept term is required.' });
         return;
       }
+      const startEpoch = sessionEpoch;
       const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
       const learned = await learnUnknownConceptLoop(term, {
         contextProse: typeof body.contextProse === 'string' ? body.contextProse : undefined,
@@ -9115,6 +10139,10 @@ const server = http.createServer(async (req, res) => {
         manualCandidate: body.manualCandidate,
         timeoutMs: 120_000,
       });
+      if (sessionEpoch !== startEpoch) {
+        sendJson(res, 409, { error: 'Workspace switched while learning concept; discarded stale result.' });
+        return;
+      }
 
       const lexicon = getDefaultYggdrasilLexicon();
       const committedSynset = learned.synsetId ? lexicon.getSynset(learned.synsetId) : undefined;
@@ -9150,7 +10178,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/valkyrie/fork') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const world = state.engine.store.getWorld('default');
@@ -9371,8 +10399,30 @@ const server = http.createServer(async (req, res) => {
       for (const f of files.slice(0, 20)) {
         const name = String(f.name ?? 'untitled.txt').trim();
         let text = typeof f.text === 'string' ? f.text : '';
-        if (!text && typeof f.contentBase64 === 'string') {
-          const extracted = extractDocumentText({ name, contentBase64: f.contentBase64 });
+        if (!text && (typeof f.contentBase64 === 'string' || typeof f.uploadId === 'string')) {
+          const resolved = resolveUploadedFileInput(f);
+          if (resolved?.missingUpload) {
+            loadedFiles.push({
+              name,
+              ok: false,
+              code: 'PDF_EMPTY_PAYLOAD',
+              errors: [resolved.error],
+              warnings: [],
+            });
+            errorStore.record({
+              severity: 'error',
+              source: 'files:load',
+              route: '/api/files/load',
+              code: 'PDF_EMPTY_PAYLOAD',
+              message: resolved.error,
+              context: { fileName: name, uploadId: f.uploadId },
+            });
+            continue;
+          }
+          const extracted = extractDocumentText(resolved);
+          if (typeof f.uploadId === 'string') {
+            cleanupStagedUpload(f.uploadId.trim());
+          }
           if (!extracted.ok) {
             loadedFiles.push({
               name,
@@ -9404,12 +10454,17 @@ const server = http.createServer(async (req, res) => {
         let activeEdges = scaffold.directionalEdges;
         let activeTbd = scaffold.tbdKeys;
         if (body.deepLmExtract && body.loopbackUrl && isLoopbackEndpoint(String(body.loopbackUrl))) {
+          const loadEpoch = sessionEpoch;
           const pass2 = await extractImplicitRelationsWithLoopback(text, scaffold, {
             endpointUrl: String(body.loopbackUrl),
             modelName: String(body.model || 'qwen2.5:0.5b'),
             apiFormat: body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama',
             timeoutMs: 120_000,
           });
+          if (sessionEpoch !== loadEpoch) {
+            sendJson(res, 409, { error: 'Workspace switched while extracting file relations.' });
+            return;
+          }
           activeEdges = pass2.edges;
           activeTbd = pass2.tbdKeys;
         }
@@ -10040,7 +11095,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const target = body.target === 'purity' ? 'purity' : 'odin';
       const repoRoot = path.resolve(__dirname, '../..');
       const args =
@@ -10082,7 +11137,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/gauntlet/run') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const allowedSuites = new Set(['all', 'zebralogic', 'babilong', 'tom', 'planbench', 'cladder']);
       const suite = allowedSuites.has(body.suite) ? body.suite : 'zebralogic';
       const limit = Math.max(1, Math.min(20, Number(body.limit ?? 2)));
@@ -10144,7 +11199,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/vault/save') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const wsPaths = getActiveWorkspacePaths();
@@ -10167,7 +11222,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
-      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES).catch(() => ({}));
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
       const source = String(body.source ?? '').trim();
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
@@ -10323,7 +11378,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/actions/outcome') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const actionId = String(body.actionId ?? '').trim();
       if (!actionId) {
         sendJson(res, 400, { error: 'actionId is required.' });
@@ -10353,7 +11408,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/norn/plan') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const world = state.engine.store.getWorld('default');
       const registry = getWorldActionRegistry(world);
       const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
@@ -10387,7 +11442,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/workspaces/new') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const rawName = String(body.name ?? '').trim();
@@ -10448,7 +11503,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/workspaces/load') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const requestedId = String(body.workspaceId ?? '').trim();
@@ -10473,7 +11528,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/workspaces/save') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const saveAsName = String(body.saveAsName ?? '').trim();
@@ -10538,7 +11593,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/workspaces/delete') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const targetId = String(body.workspaceId ?? '').trim().toLowerCase();
@@ -10569,7 +11624,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/linguistics/lab') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const text = String(body.text ?? '').trim();
       if (!text) {
         sendJson(res, 400, { error: 'text is required.' });
@@ -10614,7 +11669,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/reconcile/scan') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const scan = runCanonReconciliationScan(observer, role, body.options ?? {});
@@ -10629,7 +11684,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/reconcile/apply') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const applyHighConfidence = Boolean(body.applyHighConfidence);
@@ -10653,7 +11708,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/reconcile/undo') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const result = undoLastReconciliationBatch({
@@ -10672,7 +11727,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/reconcile/dismiss') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       if (body.lockSigNuid) {
@@ -10711,7 +11766,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/telemetry/clear') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       clearSleepTelemetry({ clearDisk: body.clearDisk !== false });
       sendJson(res, 200, {
         ok: true,
@@ -10738,7 +11793,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/sleep-cycle') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'odin:sleep-cycle';
       const role = body.role ?? 'creator';
       const action = String(body.action ?? 'status').trim().toLowerCase();
@@ -10782,7 +11837,7 @@ const server = http.createServer(async (req, res) => {
           maxTotalSynsets: clampInt(body.caps.maxTotalSynsets, 20, 15_000, sleepCycleRunner.caps.maxTotalSynsets),
           maxTotalLinks: clampInt(body.caps.maxTotalLinks, 20, 50_000, sleepCycleRunner.caps.maxTotalLinks),
           maxActiveWhispers: clampInt(body.caps.maxActiveWhispers, 5, 150, sleepCycleRunner.caps.maxActiveWhispers),
-          heapGuardMb: clampInt(body.caps.heapGuardMb, 40, 86, sleepCycleRunner.caps.heapGuardMb),
+          heapGuardMb: clampInt(body.caps.heapGuardMb, 40, MAX_SLEEP_HEAP_GUARD_MB, sleepCycleRunner.caps.heapGuardMb),
         };
       }
       if (typeof body.useLoopbackLm === 'boolean') {
@@ -10904,7 +11959,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/cold-storage/revive') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const nuid = String(body.nuid ?? '').trim();
       if (!nuid) {
         sendJson(res, 400, { ok: false, error: 'Missing required "nuid" to revive from cold storage.' });
@@ -10930,7 +11985,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/compounding') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const questions = Array.isArray(body.questions) ? body.questions : [];
       if (questions.length === 0) {
         sendJson(res, 400, { ok: false, error: 'Provide a non-empty "questions" array to measure compounding.' });
@@ -10956,7 +12011,7 @@ const server = http.createServer(async (req, res) => {
 
     // ── Grouped Whisper Main Linear Queue Control Route ──────────────────────
     if (req.method === 'POST' && url.pathname === '/api/whispers/queue') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const action = String(body.action ?? 'status').trim().toLowerCase();
@@ -11031,7 +12086,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/synthesis/mode') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const nextMode = body.mode === 'passive' ? 'passive' : 'manual';
@@ -11058,7 +12113,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/synthesis/ingest-thought') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const rawText = String(body.text ?? '').trim();
@@ -11277,7 +12332,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/synthesis/run') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const selectedNuids = Array.isArray(body.selectedNuids)
@@ -11310,7 +12365,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/synthesis/promote') {
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const proposalId = String(body.proposalId ?? body.clusterId ?? '').trim();
@@ -11372,6 +12427,7 @@ export function resetIngestSession() {
   state = createCleanVaultSession();
   semanticIndex.clear();
   lastSemanticIndexFp = '';
+  cachedJournalCheck = { count: -1, headHash: '', valid: true };
   resetNuidAllocator();
 }
 
@@ -11430,6 +12486,19 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
 export { runIngestion, server };
 
 if (process.env.ODIN_NO_LISTEN !== '1') {
+  try {
+    if (fs.existsSync(UPLOAD_TEMP_DIR)) {
+      for (const fileName of fs.readdirSync(UPLOAD_TEMP_DIR)) {
+        try {
+          fs.unlinkSync(path.join(UPLOAD_TEMP_DIR, fileName));
+        } catch {
+          // ignore leftover lock
+        }
+      }
+    }
+  } catch {
+    // ignore sweep failure
+  }
   server.listen(PORT, HOST, () => {
     console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
   });

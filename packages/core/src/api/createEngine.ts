@@ -11,6 +11,7 @@ import {
 } from '../knowledge/context/types';
 import { serializeLoreContext } from '../knowledge/context/serializer';
 import {
+  buildEpistemicWorldIndex,
   evaluateEpistemicAccess,
   filterCardForObserver,
   filterMemoriesForObserver,
@@ -306,10 +307,11 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
         const includeCold = Boolean(params.includeCold);
+        const epistemicIndex = buildEpistemicWorldIndex(world);
         const visible: CoreCardRecord[] = [];
         for (const card of world.cards.values()) {
           if (!includeCold && isColdStorageCard(card)) continue;
-          const filtered = filterCardForObserver(world, card, ctx);
+          const filtered = filterCardForObserver(world, card, ctx, epistemicIndex);
           if (filtered) visible.push(filtered);
         }
         return visible.sort((a, b) => (a.nuid < b.nuid ? -1 : a.nuid > b.nuid ? 1 : 0));
@@ -364,11 +366,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const ctx = requireObserverContext(params);
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
+        const epistemicIndex = buildEpistemicWorldIndex(world);
         const rawHits = searchColdStorageCards(world, params.query ?? '', params.limit ?? 25);
         return rawHits.filter((hit) => {
           const card = world.cards.get(hit.nuid);
           if (!card) return false;
-          return Boolean(filterCardForObserver(world, card, ctx));
+          return Boolean(filterCardForObserver(world, card, ctx, epistemicIndex));
         });
       },
 
@@ -507,7 +510,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
       if (!rawFocal) {
         return { allowed: false, focalCard: null, neighbors: [], edges: [] };
       }
-      const filteredFocal = filterCardForObserver(world, rawFocal, ctx);
+      const epistemicIndex = buildEpistemicWorldIndex(world);
+      const filteredFocal = filterCardForObserver(world, rawFocal, ctx, epistemicIndex);
       if (!filteredFocal) {
         return { allowed: false, focalCard: null, neighbors: [], edges: [] };
       }
@@ -522,20 +526,22 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const curr = queue.shift()!;
         if (curr.depth >= maxHops) continue;
 
-        for (const link of world.links) {
+        const currNorm = norm(curr.nuid);
+        const incidentLinks = epistemicIndex.linksByCardNorm.get(currNorm) ?? [];
+        for (const link of incidentLinks) {
           if (link.isSecret && !isAuthorUnfilteredRole(ctx)) continue;
           let nextNuid: string | null = null;
-          if (norm(link.sourceNuid) === norm(curr.nuid)) nextNuid = link.targetNuid;
-          else if ((link.isBidirectional ?? true) && norm(link.targetNuid) === norm(curr.nuid)) {
+          if (norm(link.sourceNuid) === currNorm) nextNuid = link.targetNuid;
+          else if ((link.isBidirectional ?? true) && norm(link.targetNuid) === currNorm) {
             nextNuid = link.sourceNuid;
           }
           if (!nextNuid) continue;
 
-          const neighborRaw = resolveCardRaw(worldId, nextNuid);
+          const neighborRaw = epistemicIndex.cardByNormRef.get(norm(nextNuid)) ?? resolveCardRaw(worldId, nextNuid);
           if (!neighborRaw || visited.has(neighborRaw.nuid)) continue;
           visited.add(neighborRaw.nuid);
 
-          const filteredNeighbor = filterCardForObserver(world, neighborRaw, ctx);
+          const filteredNeighbor = filterCardForObserver(world, neighborRaw, ctx, epistemicIndex);
           if (!filteredNeighbor) continue;
 
           visibleNuids.add(filteredNeighbor.nuid);
@@ -546,12 +552,20 @@ export function createEngine(options: CreateEngineOptions = {}) {
 
       neighbors.sort((a, b) => (a.nuid < b.nuid ? -1 : a.nuid > b.nuid ? 1 : 0));
 
-      const visibleEdges = world.links.filter((link) => {
-        if (link.isSecret && !isAuthorUnfilteredRole(ctx)) return false;
-        const srcCard = resolveCardRaw(worldId, link.sourceNuid);
-        const tgtCard = resolveCardRaw(worldId, link.targetNuid);
-        return Boolean(srcCard && tgtCard && visibleNuids.has(srcCard.nuid) && visibleNuids.has(tgtCard.nuid));
-      });
+      const seenEdges = new Set<(typeof world.links)[number]>();
+      const visibleEdges: typeof world.links = [];
+      for (const vNuid of visibleNuids) {
+        for (const link of epistemicIndex.linksByCardNorm.get(norm(vNuid)) ?? []) {
+          if (seenEdges.has(link)) continue;
+          seenEdges.add(link);
+          if (link.isSecret && !isAuthorUnfilteredRole(ctx)) continue;
+          const srcCard = epistemicIndex.cardByNormRef.get(norm(link.sourceNuid)) ?? resolveCardRaw(worldId, link.sourceNuid);
+          const tgtCard = epistemicIndex.cardByNormRef.get(norm(link.targetNuid)) ?? resolveCardRaw(worldId, link.targetNuid);
+          if (srcCard && tgtCard && visibleNuids.has(srcCard.nuid) && visibleNuids.has(tgtCard.nuid)) {
+            visibleEdges.push(link);
+          }
+        }
+      }
 
       return {
         allowed: true,

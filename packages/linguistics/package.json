@@ -6,7 +6,10 @@
   "type": "module",
   "description": "Odin deterministic Textacy NLP ingestion, @LORE_CONTEXT token compression metrics, seeded SplitMix64 Tracery synthesizer, and loopback-only model bridge.",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
   "scripts": {
     "build": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/build-dist.mjs"

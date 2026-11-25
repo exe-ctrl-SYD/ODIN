@@ -8,9 +8,11 @@ import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
 import type {
   ContainmentAxis,
   CoreCardRecord,
+  CoreLinkRecord,
   CoreStoredComponentRecord,
   CoreWorldState,
   EdgeDirection,
+  EpistemicEventRecord,
   EpisodicMemoryRecord,
   FieldVisibility,
 } from '../../persistence/store';
@@ -151,9 +153,153 @@ export function classifyFieldVisibility(key: string, card: CoreCardRecord): Fiel
   return 'public';
 }
 
-function findCardByObserverRef(world: CoreWorldState, observerRef: string): CoreCardRecord | undefined {
+export interface EpistemicWorldIndex {
+  world: CoreWorldState;
+  cardByNormRef: Map<string, CoreCardRecord>;
+  activeCardNuidsNorm: Set<string>;
+  linksByCardNorm: Map<string, CoreLinkRecord[]>;
+  eventsBySubjectNorm: Map<string, EpistemicEventRecord[]>;
+  eventParticipantNorms: Set<string>;
+  placePopulationCount: Map<string, number>;
+  directParentsCache: Map<string, CoreCardRecord[]>;
+  ancestorNuidSetCache: Map<string, Set<string>>;
+  sealedAncestorsCache: Map<string, CoreCardRecord[]>;
+}
+
+/**
+ * Builds O(V + E) lookup indices over a world snapshot so batch observer queries,
+ * sealed-boundary inheritance checks, and Huginn projections avoid O(V * (V + E)) scans.
+ */
+export function buildEpistemicWorldIndex(world: CoreWorldState): EpistemicWorldIndex {
+  const cardByNormRef = new Map<string, CoreCardRecord>();
+  const activeCardNuidsNorm = new Set<string>();
+  const linksByCardNorm = new Map<string, CoreLinkRecord[]>();
+  const eventsBySubjectNorm = new Map<string, EpistemicEventRecord[]>();
+  const eventParticipantNorms = new Set<string>();
+  const placePopulationCount = new Map<string, number>();
+
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
+    const nuidNorm = normId(card.nuid);
+    const idNorm = normId(card.id);
+    const titleNorm = normId(card.title);
+    if (nuidNorm) {
+      activeCardNuidsNorm.add(nuidNorm);
+      if (!cardByNormRef.has(nuidNorm)) cardByNormRef.set(nuidNorm, card);
+    }
+    if (idNorm && !cardByNormRef.has(idNorm)) cardByNormRef.set(idNorm, card);
+    if (titleNorm && !cardByNormRef.has(titleNorm)) cardByNormRef.set(titleNorm, card);
+
+    const placeNorm = normId(card.parentPlaceNuid);
+    if (placeNorm) {
+      placePopulationCount.set(placeNorm, (placePopulationCount.get(placeNorm) ?? 0) + 1);
+    }
+  }
+
+  for (const link of world.links) {
+    const srcNorm = normId(link.sourceNuid);
+    const tgtNorm = normId(link.targetNuid);
+    if (srcNorm) {
+      let arr = linksByCardNorm.get(srcNorm);
+      if (!arr) {
+        arr = [];
+        linksByCardNorm.set(srcNorm, arr);
+      }
+      arr.push(link);
+    }
+    if (tgtNorm && tgtNorm !== srcNorm) {
+      let arr = linksByCardNorm.get(tgtNorm);
+      if (!arr) {
+        arr = [];
+        linksByCardNorm.set(tgtNorm, arr);
+      }
+      arr.push(link);
+    }
+  }
+
+  for (const ev of world.epistemicEvents) {
+    const subjNorm = normId(ev.subjectNuid);
+    const obsNorm = normId(ev.observerNuid);
+    if (subjNorm) {
+      let arr = eventsBySubjectNorm.get(subjNorm);
+      if (!arr) {
+        arr = [];
+        eventsBySubjectNorm.set(subjNorm, arr);
+      }
+      arr.push(ev);
+      eventParticipantNorms.add(subjNorm);
+    }
+    if (obsNorm) {
+      eventParticipantNorms.add(obsNorm);
+    }
+  }
+
+  return {
+    world,
+    cardByNormRef,
+    activeCardNuidsNorm,
+    linksByCardNorm,
+    eventsBySubjectNorm,
+    eventParticipantNorms,
+    placePopulationCount,
+    directParentsCache: new Map<string, CoreCardRecord[]>(),
+    ancestorNuidSetCache: new Map<string, Set<string>>(),
+    sealedAncestorsCache: new Map<string, CoreCardRecord[]>(),
+  };
+}
+
+function getCandidateLinksForRefs(
+  world: CoreWorldState,
+  primaryNorm: string,
+  secondaryNorm: string,
+  index?: EpistemicWorldIndex,
+): readonly CoreLinkRecord[] {
+  if (!index) return world.links;
+  const primary = primaryNorm ? index.linksByCardNorm.get(primaryNorm) : undefined;
+  const secondary =
+    secondaryNorm && secondaryNorm !== primaryNorm
+      ? index.linksByCardNorm.get(secondaryNorm)
+      : undefined;
+  if (!primary && !secondary) return [];
+  if (!secondary || secondary.length === 0) return primary ?? [];
+  if (!primary || primary.length === 0) return secondary;
+  const merged = new Set<CoreLinkRecord>(primary);
+  for (const l of secondary) merged.add(l);
+  return Array.from(merged);
+}
+
+function getCandidateEventsForSubject(
+  world: CoreWorldState,
+  subjectCard: CoreCardRecord,
+  index?: EpistemicWorldIndex,
+): readonly EpistemicEventRecord[] {
+  if (!index) return world.epistemicEvents;
+  const k1 = normId(subjectCard.nuid);
+  const k2 = normId(subjectCard.id);
+  const k3 = normId(subjectCard.title);
+  const a1 = k1 ? index.eventsBySubjectNorm.get(k1) : undefined;
+  const a2 = k2 && k2 !== k1 ? index.eventsBySubjectNorm.get(k2) : undefined;
+  const a3 = k3 && k3 !== k1 && k3 !== k2 ? index.eventsBySubjectNorm.get(k3) : undefined;
+  const nonEmptyCount = (a1?.length ? 1 : 0) + (a2?.length ? 1 : 0) + (a3?.length ? 1 : 0);
+  if (nonEmptyCount === 0) return [];
+  if (nonEmptyCount === 1) return a1?.length ? a1 : a2?.length ? a2 : a3!;
+  const merged = new Set<EpistemicEventRecord>();
+  if (a1) for (const ev of a1) merged.add(ev);
+  if (a2) for (const ev of a2) merged.add(ev);
+  if (a3) for (const ev of a3) merged.add(ev);
+  return Array.from(merged);
+}
+
+function findCardByObserverRef(
+  world: CoreWorldState,
+  observerRef: string,
+  index?: EpistemicWorldIndex,
+): CoreCardRecord | undefined {
   const target = normId(observerRef);
   if (!target) return undefined;
+  if (index) {
+    return index.cardByNormRef.get(target);
+  }
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
     if (normId(card.nuid) === target || normId(card.id) === target || normId(card.title) === target) {
@@ -186,6 +332,7 @@ export function evaluateEpistemicAccess(
   world: CoreWorldState,
   subjectCard: CoreCardRecord,
   ctx: ReadObserverContext,
+  index?: EpistemicWorldIndex,
 ): EpistemicAccessEvaluation {
   if (subjectCard.deleted) {
     return { allowed: false, level: 'none', revealedFields: new Set(), sources: [] };
@@ -201,7 +348,7 @@ export function evaluateEpistemicAccess(
     return { allowed: true, level: 'author', revealedFields: new Set(['*']), sources: ['author_role'] };
   }
 
-  const observerCard = findCardByObserverRef(world, ctx.observer);
+  const observerCard = findCardByObserverRef(world, ctx.observer, index);
   const observerNuidNorm = observerCard ? normId(observerCard.nuid) : normId(ctx.observer);
   const subjectNuidNorm = normId(subjectCard.nuid);
   const subjectIdNorm = normId(subjectCard.id);
@@ -215,17 +362,22 @@ export function evaluateEpistemicAccess(
     return { allowed: true, level: 'self', revealedFields: new Set(['*']), sources: ['self_implicit'] };
   }
 
+  const candidateEvents = getCandidateEventsForSubject(world, subjectCard, index);
+
   // Sealed/Isolated ancestor inheritance check (co-located insiders & direct EpistemicEventRecord bypass)
-  const sealedAncestors = collectSealedContainerAncestors(world, subjectCard);
+  const sealedAncestors = collectSealedContainerAncestors(world, subjectCard, index);
   if (sealedAncestors.length > 0) {
-    const observerAncestors = observerCard ? collectAncestorNuidSet(world, observerCard) : new Set<string>();
-    if (observerCard) observerAncestors.add(normId(observerCard.nuid));
+    const observerAncestors = observerCard ? collectAncestorNuidSet(world, observerCard, index) : null;
 
-    const isCoLocatedInsideAllSealed = sealedAncestors.every((anc) =>
-      observerAncestors.has(normId(anc.nuid)),
-    );
+    const isCoLocatedInsideAllSealed = sealedAncestors.every((anc) => {
+      const ancNorm = normId(anc.nuid);
+      return Boolean(
+        observerCard &&
+        (ancNorm === observerNuidNorm || observerAncestors?.has(ancNorm)),
+      );
+    });
 
-    const hasDirectEpistemicReveal = world.epistemicEvents.some((ev) => {
+    const hasDirectEpistemicReveal = candidateEvents.some((ev) => {
       if (ev.kind === 'common_knowledge') return false;
       const evSubj = normId(ev.subjectNuid);
       if (evSubj !== subjectNuidNorm && evSubj !== subjectIdNorm && evSubj !== normId(subjectCard.title)) {
@@ -282,11 +434,19 @@ export function evaluateEpistemicAccess(
   }
 
   // 2. Defined relationship (non-secret edge in world.links, honoring direction)
-  for (const link of world.links) {
+  const obsNorm = normId(ctx.observer);
+  let candidateLinks: readonly CoreLinkRecord[];
+  if (index) {
+    const subjLinks = getCandidateLinksForRefs(world, subjectNuidNorm, subjectIdNorm, index);
+    const obsLinks = getCandidateLinksForRefs(world, observerNuidNorm, obsNorm, index);
+    candidateLinks = subjLinks.length <= obsLinks.length ? subjLinks : obsLinks;
+  } else {
+    candidateLinks = world.links;
+  }
+  for (const link of candidateLinks) {
     if (link.isSecret) continue;
     const srcNorm = normId(link.sourceNuid);
     const tgtNorm = normId(link.targetNuid);
-    const obsNorm = normId(ctx.observer);
     const isObserverAtSrc = srcNorm === observerNuidNorm || srcNorm === obsNorm;
     const isObserverAtTgt = tgtNorm === observerNuidNorm || tgtNorm === obsNorm;
     const isSubjectAtTgt = tgtNorm === subjectNuidNorm || tgtNorm === subjectIdNorm;
@@ -314,7 +474,7 @@ export function evaluateEpistemicAccess(
   }
 
   // 3. Journaled epistemic events
-  for (const ev of world.epistemicEvents) {
+  for (const ev of candidateEvents) {
     const evSubj = normId(ev.subjectNuid);
     if (evSubj !== subjectNuidNorm && evSubj !== subjectIdNorm && evSubj !== normId(subjectCard.title)) {
       continue;
@@ -380,8 +540,9 @@ export function filterCardForObserver(
   world: CoreWorldState,
   card: CoreCardRecord,
   ctx: ReadObserverContext,
+  index?: EpistemicWorldIndex,
 ): CoreCardRecord | null {
-  const access = evaluateEpistemicAccess(world, card, ctx);
+  const access = evaluateEpistemicAccess(world, card, ctx, index);
   if (!access.allowed) return null;
 
   const shadowAllowed = world.settings.shadowEnabled;
@@ -466,12 +627,13 @@ export function filterMemoriesForObserver(
 ): EpisodicMemoryRecord[] {
   const authorMode = isAuthorUnfilteredRole(ctx);
   const shadowAllowed = world.settings.shadowEnabled;
-  const observerCard = findCardByObserverRef(world, ctx.observer);
+  const index = buildEpistemicWorldIndex(world);
+  const observerCard = findCardByObserverRef(world, ctx.observer, index);
   const observerNuidNorm = observerCard ? normId(observerCard.nuid) : normId(ctx.observer);
   const qNorm = query?.trim().toLowerCase() ?? '';
 
   const matched = world.memories.filter((mem) => {
-    const subjCard = mem.subjectNuid ? findCardByObserverRef(world, mem.subjectNuid) : undefined;
+    const subjCard = mem.subjectNuid ? findCardByObserverRef(world, mem.subjectNuid, index) : undefined;
     if (!shadowAllowed) {
       if (subjCard && (subjCard.sig.toUpperCase() === 'SEX' || isShadowTemplate(subjCard.templateId ?? ''))) {
         return false;
@@ -487,7 +649,7 @@ export function filterMemoriesForObserver(
       if (normId(mem.ownerNuid) !== observerNuidNorm && normId(mem.ownerNuid) !== normId(ctx.observer)) {
         return false;
       }
-      if (subjCard && !evaluateEpistemicAccess(world, subjCard, ctx).allowed) {
+      if (subjCard && !evaluateEpistemicAccess(world, subjCard, ctx, index).allowed) {
         return false;
       }
     }
@@ -510,38 +672,31 @@ export function filterMemoriesForObserver(
  * Produces the §10.7 diagnostic report listing characters/entities with no epistemic links
  * (no shared place, no relationships, and no epistemic events).
  */
-export function findUnlinkedEpistemicEntities(world: CoreWorldState): string[] {
+export function findUnlinkedEpistemicEntities(
+  world: CoreWorldState,
+  index?: EpistemicWorldIndex,
+): string[] {
+  const idx = index ?? buildEpistemicWorldIndex(world);
   const unlinked: string[] = [];
-  const allCards = Array.from(world.cards.values()).filter((c) => !c.deleted);
 
-  for (const card of allCards) {
+  for (const card of world.cards.values()) {
+    if (card.deleted) continue;
     const nuidNorm = normId(card.nuid);
     const idNorm = normId(card.id);
+    const placeNorm = normId(card.parentPlaceNuid);
 
     const hasSharedPlace =
-      Boolean(card.parentPlaceNuid) &&
-      allCards.some(
-        (other) =>
-          other.nuid !== card.nuid &&
-          (normId(other.parentPlaceNuid) === normId(card.parentPlaceNuid) ||
-            normId(other.nuid) === normId(card.parentPlaceNuid)),
-      );
+      Boolean(placeNorm) &&
+      ((idx.placePopulationCount.get(placeNorm) ?? 0) > 1 ||
+        (placeNorm !== nuidNorm && idx.activeCardNuidsNorm.has(placeNorm)));
 
-    const hasLink = world.links.some(
-      (l) =>
-        normId(l.sourceNuid) === nuidNorm ||
-        normId(l.targetNuid) === nuidNorm ||
-        normId(l.sourceNuid) === idNorm ||
-        normId(l.targetNuid) === idNorm,
-    );
+    const hasLink =
+      idx.linksByCardNorm.has(nuidNorm) ||
+      (Boolean(idNorm) && idNorm !== nuidNorm && idx.linksByCardNorm.has(idNorm));
 
-    const hasEvent = world.epistemicEvents.some(
-      (e) =>
-        normId(e.subjectNuid) === nuidNorm ||
-        normId(e.observerNuid) === nuidNorm ||
-        normId(e.subjectNuid) === idNorm ||
-        normId(e.observerNuid) === idNorm,
-    );
+    const hasEvent =
+      idx.eventParticipantNorms.has(nuidNorm) ||
+      (Boolean(idNorm) && idNorm !== nuidNorm && idx.eventParticipantNorms.has(idNorm));
 
     if (!hasSharedPlace && !hasLink && !hasEvent) {
       unlinked.push(card.nuid);
@@ -581,27 +736,39 @@ const DIRECT_PARENT_VERBS = new Set([
   'in_codex',
 ]);
 
-function resolveCardByRef(world: CoreWorldState, ref: string): CoreCardRecord | undefined {
+function resolveCardByRef(
+  world: CoreWorldState,
+  ref: string,
+  index?: EpistemicWorldIndex,
+): CoreCardRecord | undefined {
   const direct = world.cards.get(ref);
   if (direct && !direct.deleted) return direct;
-  return findCardByObserverRef(world, ref);
+  return findCardByObserverRef(world, ref, index);
 }
 
-function getDirectContainerParents(world: CoreWorldState, card: CoreCardRecord): CoreCardRecord[] {
-  const parents: CoreCardRecord[] = [];
-  const seen = new Set<string>([normId(card.nuid)]);
+function getDirectContainerParents(
+  world: CoreWorldState,
+  card: CoreCardRecord,
+  index?: EpistemicWorldIndex,
+): CoreCardRecord[] {
   const cardNuidNorm = normId(card.nuid);
+  const cached = index?.directParentsCache.get(cardNuidNorm);
+  if (cached) return cached;
+
+  const parents: CoreCardRecord[] = [];
+  const seen = new Set<string>([cardNuidNorm]);
   const cardIdNorm = normId(card.id);
 
   if (card.parentPlaceNuid) {
-    const p = resolveCardByRef(world, card.parentPlaceNuid);
+    const p = resolveCardByRef(world, card.parentPlaceNuid, index);
     if (p && !seen.has(normId(p.nuid))) {
       seen.add(normId(p.nuid));
       parents.push(p);
     }
   }
 
-  for (const link of world.links) {
+  const candidateLinks = getCandidateLinksForRefs(world, cardNuidNorm, cardIdNorm, index);
+  for (const link of candidateLinks) {
     const axis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
     if (!ANCESTOR_AXES.has(axis)) continue;
     const relNorm = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -622,24 +789,33 @@ function getDirectContainerParents(world: CoreWorldState, card: CoreCardRecord):
     const childNorm = normId(logicalChild);
     if (childNorm !== cardNuidNorm && childNorm !== cardIdNorm) continue;
 
-    const p = resolveCardByRef(world, logicalParent);
+    const p = resolveCardByRef(world, logicalParent, index);
     if (p && !seen.has(normId(p.nuid))) {
       seen.add(normId(p.nuid));
       parents.push(p);
     }
   }
 
+  index?.directParentsCache.set(cardNuidNorm, parents);
   return parents;
 }
 
-function collectAncestorNuidSet(world: CoreWorldState, startCard: CoreCardRecord): Set<string> {
+function collectAncestorNuidSet(
+  world: CoreWorldState,
+  startCard: CoreCardRecord,
+  index?: EpistemicWorldIndex,
+): Set<string> {
+  const startNorm = normId(startCard.nuid);
+  const cached = index?.ancestorNuidSetCache.get(startNorm);
+  if (cached) return cached;
+
   const ancestors = new Set<string>();
-  const visited = new Set<string>([normId(startCard.nuid)]);
+  const visited = new Set<string>([startNorm]);
   const queue: CoreCardRecord[] = [startCard];
 
   while (queue.length > 0 && visited.size < 64) {
     const cur = queue.shift()!;
-    for (const parent of getDirectContainerParents(world, cur)) {
+    for (const parent of getDirectContainerParents(world, cur, index)) {
       const pNorm = normId(parent.nuid);
       if (!visited.has(pNorm)) {
         visited.add(pNorm);
@@ -648,6 +824,7 @@ function collectAncestorNuidSet(world: CoreWorldState, startCard: CoreCardRecord
       }
     }
   }
+  index?.ancestorNuidSetCache.set(startNorm, ancestors);
   return ancestors;
 }
 
@@ -660,14 +837,22 @@ function isCardBoundarySealed(card: CoreCardRecord, shadowEnabled: boolean): boo
   return false;
 }
 
-function collectSealedContainerAncestors(world: CoreWorldState, subjectCard: CoreCardRecord): CoreCardRecord[] {
+function collectSealedContainerAncestors(
+  world: CoreWorldState,
+  subjectCard: CoreCardRecord,
+  index?: EpistemicWorldIndex,
+): CoreCardRecord[] {
+  const startNorm = normId(subjectCard.nuid);
+  const cached = index?.sealedAncestorsCache.get(startNorm);
+  if (cached) return cached;
+
   const sealed: CoreCardRecord[] = [];
-  const visited = new Set<string>([normId(subjectCard.nuid)]);
+  const visited = new Set<string>([startNorm]);
   const queue: CoreCardRecord[] = [subjectCard];
 
   while (queue.length > 0 && visited.size < 64) {
     const cur = queue.shift()!;
-    for (const parent of getDirectContainerParents(world, cur)) {
+    for (const parent of getDirectContainerParents(world, cur, index)) {
       const pNorm = normId(parent.nuid);
       if (visited.has(pNorm)) continue;
       visited.add(pNorm);
@@ -678,6 +863,7 @@ function collectSealedContainerAncestors(world: CoreWorldState, subjectCard: Cor
     }
   }
 
+  index?.sealedAncestorsCache.set(startNorm, sealed);
   return sealed;
 }
 
@@ -688,6 +874,7 @@ export interface ProjectCognitiveNodeOptions {
   boundaries?: NodeBoundaryTable;
   topology?: FractalTopologyIndex;
   rsp?: MetacognitiveRspEngine;
+  index?: EpistemicWorldIndex;
 }
 
 /**
@@ -701,17 +888,18 @@ export function projectCognitiveNodeForObserver(
   ctx: ReadObserverContext,
   options: ProjectCognitiveNodeOptions = {},
 ): CognitiveNodeView | null {
-  const rawCard = resolveCardByRef(world, nuidOrRef);
+  const index = options.index ?? buildEpistemicWorldIndex(world);
+  const rawCard = resolveCardByRef(world, nuidOrRef, index);
   if (!rawCard || rawCard.deleted) return null;
 
-  const access = evaluateEpistemicAccess(world, rawCard, ctx);
+  const access = evaluateEpistemicAccess(world, rawCard, ctx, index);
   if (!access.allowed) return null;
 
-  const filteredCard = filterCardForObserver(world, rawCard, ctx);
+  const filteredCard = filterCardForObserver(world, rawCard, ctx, index);
   if (!filteredCard) return null;
 
   const zoom = options.zoom ?? 1;
-  const worldLinks = world.links.filter(
+  const worldLinks = getCandidateLinksForRefs(world, normId(rawCard.nuid), normId(rawCard.id), index).filter(
     (l) => normId(l.sourceNuid) === normId(rawCard.nuid) || normId(l.targetNuid) === normId(rawCard.nuid),
   );
 
@@ -764,9 +952,9 @@ export function projectCognitiveNodeForObserver(
 
   if (!isPrivileged) {
     const canSeeRef = (ref: string): boolean => {
-      const target = resolveCardByRef(world, ref);
+      const target = resolveCardByRef(world, ref, index);
       if (!target) return true;
-      return evaluateEpistemicAccess(world, target, ctx).allowed;
+      return evaluateEpistemicAccess(world, target, ctx, index).allowed;
     };
 
     for (const ax of Object.keys(node.topology.childrenByAxis) as ContainmentAxis[]) {

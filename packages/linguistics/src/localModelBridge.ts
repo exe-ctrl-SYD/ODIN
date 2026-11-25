@@ -41,10 +41,23 @@ export function isLoopbackEndpoint(rawUrl: string): boolean {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return false;
     }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
     return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
+}
+
+export async function loopbackFetch(rawUrl: string, init: RequestInit = {}): Promise<Response> {
+  if (!isLoopbackEndpoint(rawUrl)) {
+    throw new Error('Blocked non-loopback endpoint (Odin air-gap policy permits 127.0.0.1/localhost only).');
+  }
+  return fetch(rawUrl, {
+    ...init,
+    redirect: 'error',
+  });
 }
 
 // ── Global Loopback LM Single-Flight Mutex & Priority FIFO Queue ──────────────
@@ -136,7 +149,7 @@ export async function withLoopbackLmLock<T>(
         source: meta.source,
         label: meta.label,
         priority,
-        priorityRank: PRIORITY_RANK[priority],
+        priorityRank: PRIORITY_RANK[priority] ?? PRIORITY_RANK.normal,
         enqueuedSeq: seq,
         grant: resolve,
       });
@@ -229,7 +242,7 @@ export async function generateGroundedOrLoopback(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 120_000);
         try {
-          const res = await fetch(endpointUrl, {
+          const res = await loopbackFetch(endpointUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(
@@ -392,7 +405,7 @@ export async function probeLoopbackEndpoint(req: {
   try {
     origin = new URL(req.endpointUrl).origin;
     const probeUrl = apiFormat === 'openai-compat' ? `${origin}/v1/models` : `${origin}/api/tags`;
-    const res = await fetch(probeUrl, {
+    const res = await loopbackFetch(probeUrl, {
       method: 'GET',
       signal: AbortSignal.timeout(3000),
     });
@@ -474,43 +487,54 @@ export async function callLoopbackTextModel(req: CallLoopbackTextModelRequest): 
         prompt: req.prompt,
       };
 
-  const res = await fetch(req.endpointUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(60000),
-  });
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const errBody = (await res.json()) as { error?: string | { message?: string }; message?: string };
-      detail =
-        typeof errBody.error === 'string'
-          ? errBody.error
-          : errBody.error?.message ?? errBody.message ?? '';
-    } catch {
+  return withLoopbackLmLock(
+    { source: 'text-model', label: req.modelName ?? 'qwen2.5:0.5b', priority: 'normal' },
+    async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60_000);
       try {
-        detail = (await res.text()).slice(0, 140).trim();
-      } catch { }
-    }
-    throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
-  }
-  const payload = (await res.json()) as {
-    response?: string;
-    text?: string;
-    choices?: Array<{ message?: { content?: string }; text?: string }>;
-  };
-  const reply =
-    payload.response ??
-    payload.text ??
-    payload.choices?.[0]?.message?.content ??
-    payload.choices?.[0]?.text ??
-    '';
-  const trimmed = String(reply).trim();
-  if (!trimmed) {
-    throw new Error('Empty loopback model response');
-  }
-  return trimmed;
+        const res = await loopbackFetch(req.endpointUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const errBody = (await res.json()) as { error?: string | { message?: string }; message?: string };
+            detail =
+              typeof errBody.error === 'string'
+                ? errBody.error
+                : errBody.error?.message ?? errBody.message ?? '';
+          } catch {
+            try {
+              detail = (await res.text()).slice(0, 140).trim();
+            } catch { }
+          }
+          throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
+        }
+        const payload = (await res.json()) as {
+          response?: string;
+          text?: string;
+          choices?: Array<{ message?: { content?: string }; text?: string }>;
+        };
+        const reply =
+          payload.response ??
+          payload.text ??
+          payload.choices?.[0]?.message?.content ??
+          payload.choices?.[0]?.text ??
+          '';
+        const trimmed = String(reply).trim();
+        if (!trimmed) {
+          throw new Error('Empty loopback model response');
+        }
+        return trimmed;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
 }
 
 export interface TinyLmQueryTranslationRequest {
@@ -1465,13 +1489,13 @@ export async function extractImplicitRelationsWithLoopback(
 
   const isOpenAi = options.apiFormat === 'openai-compat' || endpointUrl.includes('/chat/completions');
   try {
-    const resp = await withLoopbackLmLock(
+    const result = await withLoopbackLmLock(
       { source: 'pass2-extract', label: 'implicit-relations', priority: 'normal' },
       async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
         try {
-          return await fetch(endpointUrl, {
+          const resp = await loopbackFetch(endpointUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(
@@ -1488,21 +1512,25 @@ export async function extractImplicitRelationsWithLoopback(
             ),
             signal: controller.signal,
           });
+          if (!resp.ok) {
+            return { ok: false as const, status: resp.status };
+          }
+          const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+          return { ok: true as const, data };
         } finally {
           clearTimeout(timer);
         }
       },
     );
-    if (!resp.ok) {
+    if (!result.ok) {
       return {
         mode: 'offline-deterministic',
         edges: [...scaffold.directionalEdges],
         tbdKeys: [...scaffold.tbdKeys],
-        fallbackReason: `HTTP ${resp.status}`,
+        fallbackReason: `HTTP ${result.status}`,
       };
     }
-    const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
-    const text = String(data.response ?? data.choices?.[0]?.message?.content ?? '');
+    const text = String(result.data.response ?? result.data.choices?.[0]?.message?.content ?? '');
     const lmScaffold = preExtractDeterministicScaffold(text);
 
     // Merge Pass-1 and Pass-2 edges without duplicates
@@ -1844,7 +1872,8 @@ function extractJsonStringArrayField(raw: string, keys: readonly string[]): stri
 }
 
 function parseConceptJsonOrSalvage(raw: string): Record<string, unknown> | null {
-  const fullMatch = /\{[\s\S]*\}/.exec(raw);
+  const cleaned = stripReasoningTags(raw);
+  const fullMatch = /\{[\s\S]*\}/.exec(cleaned);
   if (fullMatch) {
     try {
       const parsed = JSON.parse(fullMatch[0]) as unknown;
@@ -1855,13 +1884,13 @@ function parseConceptJsonOrSalvage(raw: string): Record<string, unknown> | null 
       // Fall through to partial salvage for truncated tiny-LM JSON
     }
   }
-  if (!raw.includes('{')) return null;
-  const pos = extractJsonStringField(raw, ['pos']);
-  const hypernym = extractJsonStringField(raw, ['hypernym', 'parent', 'category', 'is_a']);
-  const definition = extractJsonStringField(raw, ['definition', 'gloss', 'meaning']);
+  if (!cleaned.includes('{')) return null;
+  const pos = extractJsonStringField(cleaned, ['pos']);
+  const hypernym = extractJsonStringField(cleaned, ['hypernym', 'parent', 'category', 'is_a']);
+  const definition = extractJsonStringField(cleaned, ['definition', 'gloss', 'meaning']);
   if (!definition && !hypernym) return null;
-  const meronyms = extractJsonStringArrayField(raw, ['meronyms', 'parts']);
-  const synonyms = extractJsonStringArrayField(raw, ['synonyms']);
+  const meronyms = extractJsonStringArrayField(cleaned, ['meronyms', 'parts']);
+  const synonyms = extractJsonStringArrayField(cleaned, ['synonyms']);
   return { pos, hypernym, definition, meronyms, synonyms };
 }
 
@@ -2051,6 +2080,7 @@ export async function learnUnknownConceptLoop(
       synonyms?: string[];
     };
     timeoutMs?: number;
+    lexicon?: ReturnType<typeof getDefaultYggdrasilLexicon>;
   } = {},
 ): Promise<LearnedConceptResult> {
   const term = rawTerm.trim().toLowerCase();
@@ -2062,7 +2092,7 @@ export async function learnUnknownConceptLoop(
       violations: ['Reserved Odin/SIG/system identifier cannot be defined as a lexical concept.'],
     };
   }
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   const gap = lexicon.detectLexicalKnowledgeGap(term);
   if (!options.forceRefresh && !gap.isGap) {
     const existing = lexicon.lookupSynsetsForWord(term);
@@ -2112,13 +2142,13 @@ export async function learnUnknownConceptLoop(
     const endpointUrl = options.endpointUrl;
     const t0 = Date.now();
     try {
-      const resp = await withLoopbackLmLock(
+      const respData = await withLoopbackLmLock(
         { source: 'learn-concept', label: term, priority: 'normal' },
         async () => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
           try {
-            return await fetch(endpointUrl, {
+            const resp = await loopbackFetch(endpointUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(
@@ -2139,18 +2169,22 @@ export async function learnUnknownConceptLoop(
               ),
               signal: controller.signal,
             });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => '');
+              return { ok: false as const, status: resp.status, errBody };
+            }
+            const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+            return { ok: true as const, data };
           } finally {
             clearTimeout(timer);
           }
         },
       );
       telemLatencyMs = Date.now() - t0;
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => '');
-        errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
+      if (!respData.ok) {
+        errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
       } else {
-        const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
-        const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '').trim();
+        const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
         telemRawResponse = raw;
         const parsed = parseConceptJsonOrSalvage(raw);
         if (!parsed) {
@@ -2648,7 +2682,8 @@ export function buildTargetedTemplateQuestionPrompt(
 }
 
 function parseTemplateFieldJsonOrSalvage(raw: string): Record<string, unknown> | null {
-  const fullMatch = /\{[\s\S]*\}/.exec(raw);
+  const cleaned = stripReasoningTags(raw);
+  const fullMatch = /\{[\s\S]*\}/.exec(cleaned);
   if (fullMatch) {
     try {
       const parsed = JSON.parse(fullMatch[0]) as unknown;
@@ -2659,17 +2694,17 @@ function parseTemplateFieldJsonOrSalvage(raw: string): Record<string, unknown> |
       // fall through to salvage
     }
   }
-  if (!raw.includes('{')) {
-    const clean = stripReasoningTags(raw).trim();
+  if (!cleaned.includes('{')) {
+    const clean = cleaned.trim();
     if (clean && clean.length <= 280) {
       return { value: clean, listItems: [], linkedTargets: [], confidence: 0.55, reasoning: 'Plain-text LM answer' };
     }
     return null;
   }
-  const value = extractJsonStringField(raw, ['value', 'answer', 'suggestedValue']);
-  const listItems = extractJsonStringArrayField(raw, ['listItems', 'items', 'values']);
-  const linkedTargets = extractJsonStringArrayField(raw, ['linkedTargets', 'targets', 'links']);
-  const reasoning = extractJsonStringField(raw, ['reasoning', 'rationale']);
+  const value = extractJsonStringField(cleaned, ['value', 'answer', 'suggestedValue']);
+  const listItems = extractJsonStringArrayField(cleaned, ['listItems', 'items', 'values']);
+  const linkedTargets = extractJsonStringArrayField(cleaned, ['linkedTargets', 'targets', 'links']);
+  const reasoning = extractJsonStringField(cleaned, ['reasoning', 'rationale']);
   if (!value && listItems.length === 0) return null;
   return { value, listItems, linkedTargets, confidence: 0.6, reasoning };
 }
@@ -2729,13 +2764,13 @@ export async function resolveTemplateFieldGapWithLoopback(
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
     const endpointUrl = options.endpointUrl;
     try {
-      const resp = await withLoopbackLmLock(
+      const respData = await withLoopbackLmLock(
         { source: 'sig-template-field', label: `${gap.cardTitle}.${gap.fieldKey}`, priority: 'normal' },
         async () => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
           try {
-            return await fetch(endpointUrl, {
+            const resp = await loopbackFetch(endpointUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(
@@ -2760,20 +2795,24 @@ export async function resolveTemplateFieldGapWithLoopback(
               ),
               signal: controller.signal,
             });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => '');
+              return { ok: false as const, status: resp.status, errBody };
+            }
+            const data = (await resp.json()) as {
+              response?: string;
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            return { ok: true as const, data };
           } finally {
             clearTimeout(timer);
           }
         },
       );
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => '');
-        errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
+      if (!respData.ok) {
+        errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
       } else {
-        const data = (await resp.json()) as {
-          response?: string;
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '').trim();
+        const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
         const parsed = parseTemplateFieldJsonOrSalvage(raw);
         if (!parsed) {
           errorReason = `LM returned unusable reply: ${raw.slice(0, 120) || '(empty)'}`;
@@ -3042,13 +3081,13 @@ export async function enrichSynsetGapWithLoopback(
     const endpointUrl = options.endpointUrl;
     const t0 = Date.now();
     try {
-      const resp = await withLoopbackLmLock(
+      const respData = await withLoopbackLmLock(
         { source: 'synset-enrichment', label: `${synset.id}:${gap.field}`, priority: 'normal' },
         async () => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
           try {
-            return await fetch(endpointUrl, {
+            const resp = await loopbackFetch(endpointUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(
@@ -3069,21 +3108,25 @@ export async function enrichSynsetGapWithLoopback(
               ),
               signal: controller.signal,
             });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => '');
+              return { ok: false as const, status: resp.status, errBody };
+            }
+            const data = (await resp.json()) as {
+              response?: string;
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            return { ok: true as const, data };
           } finally {
             clearTimeout(timer);
           }
         },
       );
       telemLatencyMs = Date.now() - t0;
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => '');
-        errorReason = `Loopback HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
+      if (!respData.ok) {
+        errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
       } else {
-        const data = (await resp.json()) as {
-          response?: string;
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const raw = String(data.response ?? data.choices?.[0]?.message?.content ?? '').trim();
+        const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
         telemRawResponse = raw;
         let parsed = parseConceptJsonOrSalvage(raw);
         if (!parsed && raw.includes('{')) {

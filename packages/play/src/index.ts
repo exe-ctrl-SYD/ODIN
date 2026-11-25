@@ -176,6 +176,9 @@ export function createPlayHost(engine: LoreEngineInstance) {
       payload,
     };
     session.events.push(ev);
+    if (session.events.length > 500) {
+      session.events.splice(0, session.events.length - 500);
+    }
     return ev;
   };
 
@@ -349,11 +352,15 @@ export function createPlayHost(engine: LoreEngineInstance) {
       }
       let tracker: CoreRuntimeTrackerEntry | undefined;
       if (params.deltaTracker) {
+        const actorNorm = String(params.actor ?? '').toLowerCase();
+        const inferredRole = actorNorm === 'creator' || actorNorm.startsWith('creator:') || actorNorm === 'system' || actorNorm.startsWith('system:')
+          ? 'creator'
+          : 'player';
         const currentBag = engine.queries.runtime.getTrackers({
           worldId: session.worldId,
           nuid: params.deltaTracker.nuid,
           observer: params.actor,
-          role: 'creator',
+          role: inferredRole,
         });
         const existing = currentBag[params.deltaTracker.label];
         const nextVal = (existing?.current ?? 0) + params.deltaTracker.delta;

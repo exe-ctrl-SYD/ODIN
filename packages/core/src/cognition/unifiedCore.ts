@@ -70,11 +70,8 @@ import {
 import { YggdrasilLexicalGraph, getDefaultYggdrasilLexicon } from './yggdrasilLexicalGraph';
 import { SpatialSystem, type SpatialRelationshipTriple } from '../time/systems/spatialGraph';
 import type { WorldRegistry } from '../time/worldRegistry';
-import {
-  compileLoreScriptProgram,
-  type CompiledConceptBlock,
-  type LoreScriptProgram,
-} from '../lorescript/v5/compiler';
+import { compileLoreScriptProgram, type CompiledConceptBlock, type LoreScriptProgram } from '../lorescript/v5/compiler';
+import { foldEntityName } from './nameFold';
 import type { AnalyzeLoreScriptOptions } from '../lorescript/v4/conformance';
 
 export interface UnifiedCoreTelemetry {
@@ -541,6 +538,8 @@ export function createUnifiedCognitiveCore(
       const world = engine.store.getWorld(worldId);
       topology.clear();
       boundaries.clear();
+      accumulatedTriples.length = 0;
+      spatialKnownNodes.clear();
 
       const dirty = loadWorldIntoArena(world, arena);
       rete.syncFromArenaDeltas(arena, dirty);
@@ -551,6 +550,8 @@ export function createUnifiedCognitiveCore(
         refToNuid.set(card.nuid.toLowerCase(), card.nuid);
         refToNuid.set(String(card.id).toLowerCase(), card.nuid);
         refToNuid.set(card.title.trim().toLowerCase(), card.nuid);
+        const foldedTitle = foldEntityName(card.title);
+        if (foldedTitle) refToNuid.set(foldedTitle, card.nuid);
       }
 
       for (const card of world.cards.values()) {
@@ -567,6 +568,21 @@ export function createUnifiedCognitiveCore(
       }
 
       ingestCoreLinksIntoTopology(world.links, topology);
+      for (const l of world.links) {
+        const rel = l.relationshipType.toLowerCase();
+        if (rel === 'inside' || rel === 'contains' || rel === 'within' || rel === 'adjacent' || rel === 'connected' || rel === 'borders') {
+          accumulatedTriples.push({
+            source: l.sourceNuid,
+            target: l.targetNuid,
+            relType: l.relationshipType,
+            axis: l.axis ?? 'spatial',
+            direction: l.direction ?? (l.isBidirectional ? 'bidirectional' : 'forward'),
+          });
+          spatialKnownNodes.add(l.sourceNuid.toLowerCase());
+          spatialKnownNodes.add(l.targetNuid.toLowerCase());
+        }
+      }
+      spatial.rebuildGraph(accumulatedTriples);
       propagateContainerRollups(topology, boundaries, rsp);
 
       const compiledDirty = arena.consumeDirtySlots();
@@ -598,7 +614,16 @@ export function createUnifiedCognitiveCore(
       const dirty = applyJournalChangesToArena(changes, arena);
       let structuralChange = false;
       for (const entry of changes) {
-        if (entry.status !== 'active') continue;
+        if (entry.status !== 'active') {
+          for (const cd of entry.cardDiffs ?? []) {
+            if (cd.cardBefore?.boundary) {
+              const nid = symbols.internEntity(cd.nuid);
+              boundaries.setBoundary(nid, cd.cardBefore.boundary);
+              structuralChange = true;
+            }
+          }
+          continue;
+        }
         for (const cd of entry.cardDiffs ?? []) {
           if (cd.cardAfter?.boundary) {
             const nid = symbols.internEntity(cd.nuid);
@@ -619,6 +644,8 @@ export function createUnifiedCognitiveCore(
               weightMilli: link.weightMilli,
               isSecret: link.isSecret,
             });
+            structuralChange = true;
+          } else if (ld.before) {
             structuralChange = true;
           }
         }

@@ -24,7 +24,7 @@ await esbuild.build({
     {
       name: 'external-workspace-core',
       setup(build) {
-        build.onResolve({ filter: /^@workspace\/core$/ }, () => ({
+        build.onResolve({ filter: /^@workspace\/core(\/.*)?$/ }, () => ({
           path: '../../core/dist/index.js',
           external: true,
         }));

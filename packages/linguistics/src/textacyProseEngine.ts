@@ -571,11 +571,32 @@ function isHeadingLine(line: string, nextLine: string | null): boolean {
   return false;
 }
 
+function pushBoundedSentence(raw: string, into: string[]): void {
+  const trimmed = raw.trim();
+  if (trimmed.length < 4) return;
+  if (trimmed.length <= 600) {
+    into.push(trimmed);
+    return;
+  }
+  let pos = 0;
+  while (pos < trimmed.length) {
+    if (trimmed.length - pos <= 600) {
+      const tail = trimmed.slice(pos).trim();
+      if (tail.length >= 4) into.push(tail);
+      break;
+    }
+    let splitAt = trimmed.lastIndexOf(' ', pos + 600);
+    if (splitAt <= pos + 120) splitAt = pos + 600;
+    const piece = trimmed.slice(pos, splitAt).trim();
+    if (piece.length >= 4) into.push(piece);
+    pos = splitAt + 1;
+  }
+}
+
 function splitSentencesFromProse(cleanPara: string, into: string[]): void {
   const parts = cleanPara.split(/(?<=[.!?]["”']?)\s+(?=\p{Lu}|["“‘])/u);
   for (const part of parts) {
-    const trimmed = part.trim();
-    if (trimmed.length >= 4) into.push(trimmed);
+    pushBoundedSentence(part, into);
   }
 }
 
@@ -977,8 +998,6 @@ export function extractDirectQuotations(text: string): TextacyQuotation[] {
 
 // ── 4. Subject-Verb-Object Triple Extraction (textacy.extract.subject_verb_object_triples) ──
 
-const spellingObservations: string[] = [];
-
 function cleanEntityPhrase(phrase: string): string {
   return phrase
     .replace(/^\[\[|\]\]$/g, '')
@@ -997,26 +1016,52 @@ function isSalientEntityPhrase(phrase: string): boolean {
   if (/\s(?:a|an|the)\s/i.test(clean)) return false;
   if (/^\d+$/.test(clean)) return false;
 
-  // Reject comparative and prepositional lead fragments (e.g. "As Prince", "Such as", "Much as")
+  // Reject comparative, quantified-fragment, and imperative textbook study-prompt lead phrases
   if (/^(?:as|such as|much as|rather than|more than|like|with|about|into|through|during|without|before|after|under|around)\s+/i.test(clean)) {
+    return false;
+  }
+  if (/^(?:describe|identify|explain|compare|contrast|summarize|distinguish|differentiate|predict|calculate|evaluate|illustrate|discuss|define|recall|remember)\s+/i.test(clean)) {
+    return false;
+  }
+  if (/^(?:each|every|several|various|many|most)\s+[a-z]/.test(clean)) {
+    return false;
+  }
+  if (/\s[\p{Ll}]{2,}\s+(?:Explain|Describe|Identify|Compare|Contrast|Summarize|Discuss|Define|Review|Figure|Table|Chapter|Section|However|Although|Because)\b/u.test(clean)) {
     return false;
   }
 
   const words = clean.split(/\s+/);
   if (words.length === 1 && GENERIC_NON_ENTITY_SINGLE_WORDS.has(words[0].toLowerCase())) return false;
 
-  // Reject phrases whose trailing token is a known conjugated verb, adverb, preposition, or conjunction
-  const lastLower = words[words.length - 1].toLowerCase();
+  // Reject phrases whose trailing token is a known conjugated verb, bare finite verb, adverb, preposition, or conjunction
+  const lastWord = words[words.length - 1];
+  const lastLower = lastWord.toLowerCase();
   const INVALID_TRAILING_WORDS = new Set([
     'as', 'than', 'much', 'more', 'less', 'so', 'too', 'very', 'quite',
     'with', 'for', 'of', 'in', 'on', 'at', 'to', 'by', 'from', 'about',
     'into', 'through', 'after', 'over', 'between', 'out', 'against', 'during',
-    'without', 'before', 'under', 'around', 'among', 'and', 'or', 'but', 'nor'
+    'without', 'before', 'under', 'around', 'among', 'and', 'or', 'but', 'nor',
+    'include', 'includes', 'involve', 'involves', 'overlie', 'overlies', 'underlie', 'underlies',
+    'consist', 'consists', 'comprise', 'comprises', 'contain', 'contains', 'require', 'requires',
+    'enable', 'enables', 'allow', 'allows', 'prevent', 'prevents', 'occur', 'occurs',
+    'appear', 'appears', 'remain', 'remains', 'provide', 'provides', 'belong', 'belongs',
+    'differ', 'differs', 'vary', 'varies', 'exist', 'exists',
   ]);
   if (INVALID_TRAILING_WORDS.has(lastLower)) return false;
 
   if (lookupVerbLemma(lastLower) || SPEECH_CUE_VERBS.has(lastLower) || (lastLower.endsWith('ly') && lastLower.length > 4)) {
     return false;
+  }
+  // Reject [plural noun] + [bare lowercase verb] clause fragments (e.g. "ducts aid", "muscles produce", "fibers slow")
+  if (words.length >= 2 && /^[a-z]+$/.test(lastWord)) {
+    const prevLower = words[words.length - 2].toLowerCase();
+    if (
+      /^[a-z]{3,}s$/.test(prevLower) &&
+      !/(?:ss|us|is)$/.test(prevLower) &&
+      /^(?:aid|help|work|act|move|flow|pass|join|link|lead|cause|grow|stop|start|begin|keep|hold|make|take|give|use|need|lack|show|mean|produce|support|protect|connect|attach|cover|surround|supply|drain|carry|transport|regulate|slow)$/.test(lastLower)
+    ) {
+      return false;
+    }
   }
   // Reject possessive + lowercase abstract noun fragments (e.g. "Umbra's consciousness")
   if (words.length >= 2 && /['’]s$/i.test(words[0]) && /^[a-z]/.test(words[1]) && !ROLE_HEAD_NOUNS.has(lastLower) && !LOCATION_HEAD_NOUNS.has(lastLower) && !ARTIFACT_HEAD_NOUNS.has(lastLower)) {
@@ -1159,7 +1204,7 @@ function harvestClosedRelationPatterns(
 
 export function extractSubjectVerbObjectTriples(
   text: string,
-  options: { spanOffset?: number; sourceDoc?: string } = {},
+  options: { spanOffset?: number; sourceDoc?: string; observedSpellings?: string[] } = {},
 ): TextacySVOTriple[] {
   const spanned = segmentProseSentencesWithSpans(text);
   const sentences = spanned.map((s) => s.text);
@@ -1173,8 +1218,8 @@ export function extractSubjectVerbObjectTriples(
     const obj = cleanEntityPhrase(t.object);
     if (!subj || !obj) return;
     if (foldEntityName(subj) === foldEntityName(obj)) {
-      if (subj !== obj) {
-        spellingObservations.push(subj, obj);
+      if (subj !== obj && options.observedSpellings) {
+        options.observedSpellings.push(subj, obj);
       }
       return;
     }
@@ -1775,6 +1820,39 @@ function normalizedTitle(name: string): string {
   return name.replace(/\s+/g, ' ').trim();
 }
 
+const NON_PERSON_SCIENTIFIC_WORDS = new Set([
+  'action', 'potential', 'potentials', 'atomic', 'molecular', 'cellular', 'number', 'numbers',
+  'bacterial', 'viral', 'fungal', 'flora', 'fauna', 'acid', 'acids', 'cell', 'cells',
+  'tissue', 'tissues', 'nerve', 'nerves', 'muscle', 'muscles', 'hormone', 'hormones',
+  'factor', 'factors', 'pathway', 'pathways', 'membrane', 'membranes', 'organ', 'organs',
+  'gland', 'glands', 'vessel', 'vessels', 'artery', 'arteries', 'vein', 'veins', 'capillary',
+  'bone', 'bones', 'joint', 'joints', 'ligament', 'ligaments', 'tendon', 'tendons', 'cartilage',
+  'epithelium', 'epidermis', 'dermis', 'cavity', 'cavities', 'tract', 'tracts', 'lobe', 'lobes',
+  'cortex', 'medulla', 'ganglion', 'ganglia', 'synapse', 'synapses', 'receptor', 'receptors',
+  'protein', 'proteins', 'enzyme', 'enzymes', 'lipid', 'lipids', 'molecule', 'molecules',
+  'atom', 'atoms', 'ion', 'ions', 'compound', 'compounds', 'reaction', 'reactions',
+  'gradient', 'gradients', 'pressure', 'volume', 'rate', 'cycle', 'cycles', 'phase', 'phases',
+  'reflex', 'reflexes', 'impulse', 'impulses', 'signal', 'signals', 'fluid', 'fluids',
+  'plasma', 'serum', 'marrow', 'matrix', 'fiber', 'fibers', 'filament', 'filaments',
+  'tubule', 'tubules', 'vesicle', 'vesicles', 'organelle', 'organelles', 'nucleus', 'nuclei',
+  'ribosome', 'mitochondria', 'metabolism', 'homeostasis', 'threshold', 'output', 'input',
+  'ratio', 'constant', 'equation', 'layer', 'layers', 'zone', 'zones', 'axis', 'axes',
+  'canal', 'canals', 'duct', 'ducts', 'valve', 'valves', 'chamber', 'chambers', 'node', 'nodes',
+  'plexus', 'fossa', 'foramen', 'sulcus', 'gyrus', 'neural', 'nervous', 'skeletal', 'muscular',
+  'cardiac', 'vascular', 'cardiovascular', 'respiratory', 'digestive', 'urinary', 'reproductive',
+  'endocrine', 'lymphatic', 'immune', 'integumentary', 'sensory', 'motor', 'autonomic', 'somatic',
+  'sympathetic', 'parasympathetic', 'cranial', 'spinal', 'cerebral', 'cortical', 'epithelial',
+  'connective', 'adipose', 'osseous', 'synovial', 'chemical', 'physical', 'thermal', 'electrical',
+  'kinetic', 'osmotic', 'hydrostatic', 'atmospheric', 'arterial', 'venous', 'pulmonary', 'systemic',
+  'renal', 'hepatic', 'gastric', 'intestinal', 'pancreatic', 'adrenal', 'pituitary', 'thyroid',
+  'genetic', 'genomic', 'metabolic', 'aerobic', 'anaerobic', 'extracellular', 'intracellular',
+  'cytoplasmic', 'nuclear', 'mitochondrial', 'synaptic', 'resting', 'graded', 'refractory',
+  'anterior', 'posterior', 'superior', 'inferior', 'medial', 'lateral', 'proximal', 'distal',
+  'dorsal', 'ventral', 'parietal', 'visceral', 'thoracic', 'abdominal', 'pelvic', 'cervical',
+  'lumbar', 'sacral', 'acute', 'chronic', 'clinical', 'medical', 'anatomical', 'physiological',
+  'biological', 'biochemical', 'organic', 'inorganic', 'ionic', 'covalent', 'aqueous',
+]);
+
 export function isJunkEntityName(name: string): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(cleanEntityPhrase(name)) || name);
   if (!clean || clean.length < 3 || clean.length > 50) return true;
@@ -1783,10 +1861,29 @@ export function isJunkEntityName(name: string): boolean {
   if (isFurnitureLine(clean) || (isStandaloneHeading(clean) && /^(?:figure|table|review|key terms|learning|chapter|summary|index)\b/i.test(clean))) return true;
   if (/^(?:figure|table|box|chapter|section|appendix)\b/i.test(clean) && clean.length < 48) return true;
   if (/^(?:arxiv[:\s]|et\s+al\.?$|(?:eq|eqn|sec|fig|vol|pp|no)\.\s*\d*)/i.test(clean)) return true;
-  if (/^(?:discuss|remember|recall|unlike|define|much|however|although|one popular|four notable)\b/i.test(clean)) return true;
+  if (/^(?:discuss|remember|recall|unlike|define|much|however|although|one popular|four notable|describe|identify|explain|compare|contrast|summarize|distinguish|differentiate|predict|calculate|evaluate|illustrate)\b/i.test(clean)) return true;
+  if (/^(?:each|every|several|various|many|most)\s+[a-z]/.test(clean)) return true;
+  if (/\s[\p{Ll}]{2,}\s+(?:Explain|Describe|Identify|Compare|Contrast|Summarize|Discuss|Define|Review|Figure|Table|Chapter|Section|However|Although|Because)\b/u.test(clean)) return true;
   if (/\s[bB]$/.test(clean)) return true;
   if (/psychology\s*2e/i.test(clean)) return true;
   const words = clean.split(' ');
+  const lastWord = words[words.length - 1] ?? '';
+  const lastLower = lastWord.toLowerCase().replace(/[^a-z]/g, '');
+  if (
+    /^(?:include|includes|involve|involves|overlie|overlies|underlie|underlies|consist|consists|comprise|comprises|contain|contains|require|requires|enable|enables|allow|allows|prevent|prevents|occur|occurs|appear|appears|remain|remains|provide|provides|belong|belongs|differ|differs|vary|varies|exist|exists)$/.test(lastLower)
+  ) {
+    return true;
+  }
+  if (words.length >= 2 && /^[a-z]+$/.test(lastWord)) {
+    const prevLower = words[words.length - 2].toLowerCase().replace(/[^a-z]/g, '');
+    if (
+      /^[a-z]{3,}s$/.test(prevLower) &&
+      !/(?:ss|us|is)$/.test(prevLower) &&
+      /^(?:aid|help|work|act|move|flow|pass|join|link|lead|cause|grow|stop|start|begin|keep|hold|make|take|give|use|need|lack|show|mean|produce|support|protect|connect|attach|cover|surround|supply|drain|carry|transport|regulate|slow)$/.test(lastLower)
+    ) {
+      return true;
+    }
+  }
   let longTokens = 0;
   for (const word of words) {
     const bare = word.replace(/^[."“”]+|[."“”]+$/g, '');
@@ -1831,8 +1928,13 @@ function looksLikeIngestPerson(name: string): boolean {
   const words = clean.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
   for (const word of words) {
     if (word.length === 1) continue;
-    if (CONCEPT_NAME_WORDS.has(word.toLowerCase())) return false;
-    if (LOCATION_HEAD_NOUNS.has(word.toLowerCase())) return false;
+    const low = word.toLowerCase();
+    if (CONCEPT_NAME_WORDS.has(low)) return false;
+    if (NON_PERSON_SCIENTIFIC_WORDS.has(low)) return false;
+    if (LOCATION_HEAD_NOUNS.has(low)) return false;
+    if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(low)) {
+      return false;
+    }
   }
   return true;
 }
@@ -1841,10 +1943,14 @@ function looksLikeBareSurname(name: string): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(name) || name);
   if (!clean || clean.includes(' ')) return false;
   if (isJunkEntityName(clean)) return false;
-  if (CONCEPT_NAME_WORDS.has(clean.toLowerCase())) return false;
+  const low = clean.toLowerCase();
+  if (CONCEPT_NAME_WORDS.has(low) || NON_PERSON_SCIENTIFIC_WORDS.has(low)) return false;
+  if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(low)) {
+    return false;
+  }
   if (!startsWithCapital(clean)) return false;
   if (clean.length < 3) return false;
-  const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(clean.toLowerCase());
+  const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(low);
   if (lex && (lex.pos === 'NOUN' || lex.pos === 'ADJ' || lex.pos === 'VERB')) return false;
   return true;
 }
@@ -1896,9 +2002,14 @@ function evidenceIsUseful(sentence: string, name: string): boolean {
   return true;
 }
 
-function locateMention(text: string, name: string, offset: number): { start: number; end: number } {
+function locateMention(
+  text: string,
+  name: string,
+  offset: number,
+  precomputedHayLower?: string,
+): { start: number; end: number } {
   if (!text || !name) return { start: -1, end: -1 };
-  const hay = text.toLowerCase();
+  const hay = precomputedHayLower ?? text.toLowerCase();
   const needle = name.toLowerCase();
   let from = 0;
   let fallback = -1;
@@ -1939,8 +2050,13 @@ function citationRanges(text: string): Array<[number, number]> {
   return ranges;
 }
 
-function mentionsOutsideCitations(text: string, name: string, ranges: Array<[number, number]>): boolean {
-  const hay = text.toLowerCase();
+function mentionsOutsideCitations(
+  text: string,
+  name: string,
+  ranges: Array<[number, number]>,
+  precomputedHayLower?: string,
+): boolean {
+  const hay = precomputedHayLower ?? text.toLowerCase();
   const needle = name.toLowerCase();
   let from = 0;
   let hits = 0;
@@ -1978,12 +2094,13 @@ function finalizeIngestGraph(
   entities: TextacyExtractedEntity[],
   triples: TextacySVOTriple[],
   proseText = '',
-  options: { surname?: boolean } = {},
+  options: { surname?: boolean; proseLower?: string } = {},
 ): { entities: TextacyExtractedEntity[]; svoTriples: TextacySVOTriple[] } {
   const ranges = proseText ? citationRanges(proseText) : [];
+  const proseLower = options.proseLower ?? (ranges.length > 0 ? proseText.toLowerCase() : '');
   const preliminary = entities.filter((entity) => {
     if (!entity?.name || isJunkEntityName(entity.name)) return false;
-    if (ranges.length > 0 && !entity.name.includes(' ') && !mentionsOutsideCitations(proseText, entity.name, ranges)) {
+    if (ranges.length > 0 && !entity.name.includes(' ') && !mentionsOutsideCitations(proseText, entity.name, ranges, proseLower)) {
       return false;
     }
     return true;
@@ -2062,10 +2179,24 @@ function finalizeIngestGraph(
   });
   const uncertain = uncertainSurfacePairs([...merged.values()].map((entity) => entity.name));
   for (const pair of clustered.candidates) uncertain.push(pair);
+  const uncertainByKey = new Map<string, typeof uncertain>();
+  for (const pair of uncertain) {
+    const k1 = entityIdentityKey(pair.name);
+    const k2 = entityIdentityKey(pair.other);
+    if (k1) {
+      let arr = uncertainByKey.get(k1);
+      if (!arr) { arr = []; uncertainByKey.set(k1, arr); }
+      arr.push(pair);
+    }
+    if (k2 && k2 !== k1) {
+      let arr = uncertainByKey.get(k2);
+      if (!arr) { arr = []; uncertainByKey.set(k2, arr); }
+      arr.push(pair);
+    }
+  }
   for (const entity of merged.values()) {
-    for (const pair of uncertain) {
-      const here = entityIdentityKey(entity.name);
-      if (here !== entityIdentityKey(pair.name) && here !== entityIdentityKey(pair.other)) continue;
+    const here = entityIdentityKey(entity.name);
+    for (const pair of uncertainByKey.get(here) ?? []) {
       const other = here === entityIdentityKey(pair.name) ? pair.other : pair.name;
       if (entity.aliases.includes(other)) continue;
       if (entity.mergeCandidates.some((candidate) => entityIdentityKey(candidate.name) === entityIdentityKey(other) && candidate.reason === pair.reason)) {
@@ -2146,9 +2277,11 @@ export function analyzeProseWithTextacy(
     proseText = cleanAcademicProse(proseText);
   }
   const sentences = segmentProseSentences(proseText);
+  const localSpellingObservations: string[] = [];
   const svoTriples = extractSubjectVerbObjectTriples(proseText, {
     sourceDoc: options.sourceDoc,
     spanOffset: options.spanOffset,
+    observedSpellings: localSpellingObservations,
   });
   const nounChunks = extractNounChunks(proseText);
   const quotations = extractDirectQuotations(proseText);
@@ -2263,8 +2396,8 @@ export function analyzeProseWithTextacy(
     }
   }
 
-  for (const observed of spellingObservations) ensureCandidate(observed);
-  spellingObservations.length = 0;
+  for (const observed of localSpellingObservations) ensureCandidate(observed);
+  localSpellingObservations.length = 0;
   for (const triple of svoTriples) {
     const sCand = ensureCandidate(triple.subject, undefined, triple.object);
     const oCand = ensureCandidate(triple.object, undefined, triple.subject);
@@ -2397,7 +2530,7 @@ export function analyzeProseWithTextacy(
       const setFirstMatchingField = (pattern: RegExp, val: string): void => {
         if (!val) return;
         const hit = tplFields.find((tf) => pattern.test(tf.field.id) || pattern.test(tf.field.label));
-        if (hit && !fields[hit.path]) {
+        if (hit && !Object.prototype.hasOwnProperty.call(fields, hit.path)) {
           fields[hit.path] = val;
         }
       };
@@ -2497,9 +2630,10 @@ export function analyzeProseWithTextacy(
 
   const loreScriptContext = contextLines.join('\n');
   const offset = options.spanOffset ?? 0;
+  const proseLower = entities.length > 0 ? proseText.toLowerCase() : '';
   for (const entity of entities) {
     if (entity.spanStart >= 0 && evidenceIsUseful(entity.evidenceSentences[0] ?? '', entity.name)) continue;
-    const located = locateMention(proseText, entity.name, offset);
+    const located = locateMention(proseText, entity.name, offset, proseLower);
     if (located.start >= 0) {
       entity.spanStart = located.start;
       entity.spanEnd = located.end;
@@ -2509,6 +2643,7 @@ export function analyzeProseWithTextacy(
   }
   const finalized = finalizeIngestGraph(entities, svoTriples, proseText, {
     surname: options.spanOffset === undefined,
+    proseLower,
   });
   const finalContext = [
     `# TEXTACY LINGUISTIC PROSE CONTEXT (Sentences: ${sentences.length} | Triples: ${finalized.svoTriples.length})`,
@@ -2570,8 +2705,7 @@ export interface ChunkedTextacyProseAnalysis extends TextacyProseAnalysis {
   ingestion: IngestionCoverage;
 }
 
-interface TextChunk {
-  text: string;
+interface TextChunkRange {
   start: number;
   end: number;
 }
@@ -2580,39 +2714,45 @@ function isChunkWhitespace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13;
 }
 
-function splitParagraphChunks(text: string, maxChunkChars: number): TextChunk[] {
-  const normalized = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
-  const n = normalized.length;
-  const paras: Array<{ start: number; end: number }> = [];
+function isChunkLineBreak(code: number): boolean {
+  return code === 10 || code === 13;
+}
+
+function splitParagraphChunks(text: string, maxChunkChars: number): TextChunkRange[] {
+  const n = text.length;
+  const paras: TextChunkRange[] = [];
   let i = 0;
   while (i < n) {
-    while (i < n && isChunkWhitespace(normalized.charCodeAt(i))) i += 1;
+    while (i < n && isChunkWhitespace(text.charCodeAt(i))) i += 1;
     if (i >= n) break;
     let j = i;
     while (j < n) {
-      if (normalized.charCodeAt(j) === 10) {
+      const c = text.charCodeAt(j);
+      if (isChunkLineBreak(c)) {
         let k = j + 1;
-        while (k < n && (normalized.charCodeAt(k) === 32 || normalized.charCodeAt(k) === 9 || normalized.charCodeAt(k) === 13)) k += 1;
-        if (k < n && normalized.charCodeAt(k) === 10) break;
+        if (c === 13 && k < n && text.charCodeAt(k) === 10) k += 1;
+        while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k += 1;
+        if (k < n && isChunkLineBreak(text.charCodeAt(k))) break;
       }
       j += 1;
     }
     let end = j;
-    while (end > i && isChunkWhitespace(normalized.charCodeAt(end - 1))) end -= 1;
+    while (end > i && isChunkWhitespace(text.charCodeAt(end - 1))) end -= 1;
     if (end > i) paras.push({ start: i, end });
-    while (j < n && normalized.charCodeAt(j) !== 10) j += 1;
+    while (j < n && !isChunkLineBreak(text.charCodeAt(j))) j += 1;
+    if (j < n && text.charCodeAt(j) === 13 && j + 1 < n && text.charCodeAt(j + 1) === 10) j += 1;
     i = j + 1;
   }
   if (paras.length === 0) {
-    return n === 0 ? [] : [{ text: normalized, start: 0, end: n }];
+    return n === 0 ? [] : [{ start: 0, end: n }];
   }
 
-  const chunks: TextChunk[] = [];
+  const chunks: TextChunkRange[] = [];
   let curStart = -1;
   let curEnd = -1;
   const flush = () => {
     if (curStart >= 0 && curEnd > curStart) {
-      chunks.push({ text: normalized.slice(curStart, curEnd), start: curStart, end: curEnd });
+      chunks.push({ start: curStart, end: curEnd });
     }
     curStart = -1;
     curEnd = -1;
@@ -2623,7 +2763,7 @@ function splitParagraphChunks(text: string, maxChunkChars: number): TextChunk[] 
       flush();
       for (let off = para.start; off < para.end; off += maxChunkChars) {
         const sliceEnd = Math.min(para.end, off + maxChunkChars);
-        chunks.push({ text: normalized.slice(off, sliceEnd), start: off, end: sliceEnd });
+        chunks.push({ start: off, end: sliceEnd });
       }
       continue;
     }
@@ -2713,7 +2853,7 @@ export function analyzeLargeProseInChunks(
   }
 
   const allChunks = splitParagraphChunks(cleanedText, maxChunkChars);
-  let selectedChunks: TextChunk[];
+  let selectedChunks: TextChunkRange[];
   if (chunkCap === null || allChunks.length <= chunkCap) {
     selectedChunks = allChunks;
   } else {
@@ -2751,7 +2891,9 @@ export function analyzeLargeProseInChunks(
 
   for (const chunk of selectedChunks) {
     sampledChars += chunk.end - chunk.start;
-    const res = analyzeProseWithTextacy(chunk.text, { sourceDoc, spanOffset: chunk.start });
+    const rawSlice = cleanedText.slice(chunk.start, chunk.end);
+    const chunkText = rawSlice.indexOf('\r') !== -1 ? rawSlice.replace(/\r\n?/g, '\n') : rawSlice;
+    const res = analyzeProseWithTextacy(chunkText, { sourceDoc, spanOffset: chunk.start });
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
     if (res.posDistribution) {
@@ -2793,6 +2935,7 @@ export function analyzeLargeProseInChunks(
     }
 
     for (const triple of res.svoTriples) {
+      if (svoTriples.length >= 2500) break;
       const k = `${foldEntityName(triple.subject)}|${triple.predicate}|${foldEntityName(triple.object)}`;
       if (!svoSeen.has(k)) {
         svoSeen.add(k);
@@ -2804,7 +2947,7 @@ export function analyzeLargeProseInChunks(
       const k = nc.text.toLowerCase();
       const prev = chunkMap.get(k);
       if (prev) prev.count += nc.count;
-      else chunkMap.set(k, { ...nc, modifiers: [...nc.modifiers] });
+      else if (chunkMap.size < 500) chunkMap.set(k, { ...nc, modifiers: [...nc.modifiers] });
     }
 
     for (const q of res.quotations) {
@@ -2899,7 +3042,7 @@ export function analyzeLargeProseInChunks(
           }
         }
         for (const [fk, fv] of Object.entries(ent.fields)) {
-          if (!prev.fields[fk] && fv) prev.fields[fk] = fv;
+          if (!Object.prototype.hasOwnProperty.call(prev.fields, fk) && fv) prev.fields[fk] = fv;
         }
         const prevUseful = (prev.evidenceSentences ?? []).some((sentence) => evidenceIsUseful(sentence, prev.name));
         const nextUseful = (ent.evidenceSentences ?? []).some((sentence) => evidenceIsUseful(sentence, ent.name));

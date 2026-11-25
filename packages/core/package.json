@@ -6,7 +6,10 @@
   "type": "module",
   "description": "Headless Odin cognitive core. Domain-general NCCLM, LoreScript, Huginn, Muninn, Norn, Yggdrasil, and opt-in legacy VTT vault.",
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
     "./pantheon": "./src/pantheon.ts",
     "./legacy": "./src/legacy/index.ts",
     "./kernel": "./src/kernel/index.ts",

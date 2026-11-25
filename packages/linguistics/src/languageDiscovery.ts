@@ -515,6 +515,10 @@ export function discoverVocabularyFromProse(
   const offset = options.spanOffset ?? 0;
   const maxWords = Math.max(1, Math.min(200, Math.round(options.maxWords ?? 60)));
   const spanned = segmentProseSentencesWithSpans(text);
+  const spannedByText = new Map<string, (typeof spanned)[number]>();
+  for (const sp of spanned) {
+    if (!spannedByText.has(sp.text)) spannedByText.set(sp.text, sp);
+  }
 
   const accByKey = Object.create(null) as Record<string, CandidateAccumulator>;
   let hearstMatches = 0;
@@ -592,7 +596,7 @@ export function discoverVocabularyFromProse(
     const low = foldEntityName(tax.subject);
     if (low.includes(' ') || !isKnownInLexicon(low, lexicon)) {
       const hyp = resolveHypernymNode(tax.hypernym, lexicon);
-      const sentInfo = spanned.find((s) => s.text === tax.sentence);
+      const sentInfo = spannedByText.get(tax.sentence);
       addVote(
         acc,
         'hearst_pattern',
@@ -627,7 +631,7 @@ export function discoverVocabularyFromProse(
       kind: 'hyper_first',
     },
     {
-      regex: /([\p{L}\p{M}0-9\s,'’-]{3,120}?)\s+(?:and|or)\s+other\s+([\p{L}\p{M}-]{3,32})(?:[.;!?]|$)/giu,
+      regex: /(?<![\p{L}\p{M}])([\p{L}\p{M}0-9,'’-]{2,40}(?:(?:\s*,\s*|\s+)[\p{L}\p{M}0-9,'’-]{1,32}){0,6})\s+(?:and|or)\s+other\s+([\p{L}\p{M}-]{3,32})(?:[.;!?]|$)/giu,
       kind: 'hypos_first',
     },
   ];
@@ -668,6 +672,10 @@ export function discoverVocabularyFromProse(
     // Tag sentence tokens for selectional preference and co-occurrence vectors
     const tokens = tagSentencePOS(sent);
     const wordTokens = tokens.filter((t) => t.pos !== 'PUNCT' && !/^\d/.test(t.lower));
+    const tokIdxToWordIdx = new Map<number, number>();
+    for (let wi = 0; wi < wordTokens.length; wi += 1) {
+      tokIdxToWordIdx.set(wordTokens[wi].index, wi);
+    }
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (tok.pos === 'PUNCT' || tok.lower.length < 3 || /^\d/.test(tok.lower)) continue;
@@ -785,7 +793,7 @@ export function discoverVocabularyFromProse(
       }
 
       // Accumulate ±4 context window vector for both unknown and known words
-      const wIdx = wordTokens.findIndex((wt) => wt.index === tok.index);
+      const wIdx = tokIdxToWordIdx.get(tok.index) ?? -1;
       if (wIdx !== -1) {
         if (!hasOwn(contextVecByWord, tok.lower)) {
           contextVecByWord[tok.lower] = Object.create(null) as Record<string, number>;
@@ -817,9 +825,27 @@ export function discoverVocabularyFromProse(
   }
 
   // Pass 2: Co-occurrence vector similarity inference against known lexicon anchors in the text
+  const anchorsByCue = Object.create(null) as Record<string, string[]>;
+  for (const anchorKey of Object.keys(knownVectorByWord)) {
+    if (!hasOwn(knownVectorByWord, anchorKey)) continue;
+    const anchorVec = knownVectorByWord[anchorKey].vec;
+    for (const cue of Object.keys(anchorVec)) {
+      if (!hasOwn(anchorsByCue, cue)) anchorsByCue[cue] = [];
+      anchorsByCue[cue].push(anchorKey);
+    }
+  }
+
   for (const unkLow of Object.keys(unknownWordSurfaces)) {
     if (!hasOwn(unknownWordSurfaces, unkLow) || !hasOwn(contextVecByWord, unkLow)) continue;
     const unkVec = contextVecByWord[unkLow];
+    const candidateAnchors = new Set<string>();
+    for (const cue of Object.keys(unkVec)) {
+      if (!hasOwn(anchorsByCue, cue)) continue;
+      for (const anchorKey of anchorsByCue[cue]) {
+        candidateAnchors.add(anchorKey);
+      }
+    }
+
     let bestMatch: {
       simMilli: number;
       anchor: string;
@@ -829,7 +855,7 @@ export function discoverVocabularyFromProse(
       synsetId: string;
     } | null = null;
 
-    for (const anchorKey of Object.keys(knownVectorByWord)) {
+    for (const anchorKey of candidateAnchors) {
       if (!hasOwn(knownVectorByWord, anchorKey)) continue;
       const anchor = knownVectorByWord[anchorKey];
       const simMilli = cosineSimilarityMilli(unkVec, anchor.vec);

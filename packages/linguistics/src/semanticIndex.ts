@@ -18,6 +18,8 @@ interface IndexedEntry {
   title: string;
   vector: Int8Array;
   normSq: number;
+  neuralVector?: Int8Array;
+  neuralNormSq?: number;
   tokens: Set<string>;
   titleTokens: Set<string>;
 }
@@ -165,18 +167,20 @@ export async function embedViaLoopback(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, prompt: text.slice(0, 4000) }),
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as { embedding?: number[] };
     if (!Array.isArray(data.embedding) || data.embedding.length === 0) return null;
 
-    // Fold arbitrary embedding dimension into SEMANTIC_VECTOR_DIM via deterministic random projection
+    // Fold arbitrary embedding dimension into SEMANTIC_VECTOR_DIM via signed deterministic CountSketch
     const acc = new Float32Array(SEMANTIC_VECTOR_DIM);
     for (let i = 0; i < data.embedding.length; i += 1) {
       const val = Number(data.embedding[i]);
       if (!Number.isFinite(val)) continue;
-      acc[i & (SEMANTIC_VECTOR_DIM - 1)] += val;
+      const sign = ((Math.imul(i + 1, 2654435761) >>> 31) & 1) === 1 ? -1 : 1;
+      acc[i & (SEMANTIC_VECTOR_DIM - 1)] += val * sign;
     }
     return quantizeFloatToInt8(acc);
   } catch {
@@ -270,8 +274,10 @@ export class LocalSemanticIndex {
         this.entries.set(nuid, {
           nuid,
           title,
-          vector: emb.vector,
-          normSq: emb.normSq,
+          vector: offline.vector,
+          normSq: offline.normSq,
+          neuralVector: emb.vector,
+          neuralNormSq: emb.normSq,
           tokens: offline.tokens,
           titleTokens,
         });
@@ -287,6 +293,48 @@ export class LocalSemanticIndex {
       titleTokens,
     });
     return 'offline-quantized';
+  }
+
+  public async searchWithLoopback(
+    query: string,
+    topK = 5,
+    loopback?: { endpointUrl?: string; model?: string },
+  ): Promise<SemanticSearchHit[]> {
+    const offlineHits = this.search(query, Math.max(topK * 2, 10));
+    if (!loopback?.endpointUrl || !isLoopbackEndpoint(loopback.endpointUrl) || !query.trim()) {
+      return offlineHits.slice(0, topK);
+    }
+    const qEmb = await embedViaLoopback(query, loopback);
+    if (!qEmb || qEmb.normSq === 0) return offlineHits.slice(0, topK);
+    const qNorm = Math.sqrt(qEmb.normSq);
+    const offlineMap = new Map(offlineHits.map((h) => [h.nuid, h]));
+    const blended: SemanticSearchHit[] = [];
+    for (const entry of this.entries.values()) {
+      const base = offlineMap.get(entry.nuid);
+      let neuralCos = 0;
+      if (entry.neuralVector && entry.neuralNormSq) {
+        let dot = 0;
+        for (let i = 0; i < SEMANTIC_VECTOR_DIM; i += 1) {
+          dot += qEmb.vector[i] * entry.neuralVector[i];
+        }
+        neuralCos = Math.max(0, dot / (qNorm * Math.sqrt(entry.neuralNormSq)));
+      }
+      const baseScore = base ? base.scoreMilli : 0;
+      const neuralScore = Math.round(neuralCos * 1000);
+      const combined = baseScore > 0 && neuralScore > 0
+        ? Math.round(baseScore * 0.55 + neuralScore * 0.45)
+        : Math.max(baseScore, neuralScore);
+      if (combined > 50) {
+        blended.push({
+          nuid: entry.nuid,
+          title: entry.title,
+          scoreMilli: Math.min(1000, combined),
+          matchedTerms: base?.matchedTerms ?? [],
+        });
+      }
+    }
+    blended.sort((x, y) => y.scoreMilli - x.scoreMilli || x.nuid.localeCompare(y.nuid));
+    return blended.slice(0, topK);
   }
 
   public search(query: string, topK = 5): SemanticSearchHit[] {

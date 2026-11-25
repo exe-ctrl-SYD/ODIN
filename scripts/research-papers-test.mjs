@@ -255,5 +255,10 @@ try {
   fs.writeFileSync(reportPath, md, 'utf8');
   console.log(`\nReport written to ${reportPath}`);
 } finally {
-  child.kill('SIGTERM');
+  await new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    child.once('exit', resolve);
+    child.kill('SIGTERM');
+    setTimeout(resolve, 2000).unref?.();
+  });
 }

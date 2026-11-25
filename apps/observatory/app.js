@@ -320,11 +320,45 @@ function readFileAsBase64(file) {
     reader.onload = () => {
       const result = String(reader.result ?? '');
       const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      const b64 = comma >= 0 ? result.slice(comma + 1) : result;
+      if (file.size > 0 && !b64) {
+        reject(new Error(`Browser could not base64-encode ${file.name} (${file.size} bytes).`));
+        return;
+      }
+      resolve(b64);
     };
     reader.onerror = () => reject(reader.error || new Error(`Failed reading file ${file.name}`));
     reader.readAsDataURL(file);
   });
+}
+
+async function uploadBinaryFile(file) {
+  if (!file || file.size === 0) {
+    throw new Error(`"${file?.name || 'file'}" is 0 bytes on disk (check if it is an un-downloaded cloud placeholder).`);
+  }
+  const res = await fetch('/api/uploads/binary', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Odin-Request': '1',
+      'X-File-Name': encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    // ignore non-JSON body
+  }
+  if (!res.ok) {
+    const msg = data.error || `Binary upload failed (HTTP ${res.status})`;
+    const err = new Error(msg);
+    if (data.plainEnglish) err.plainEnglish = data.plainEnglish;
+    if (data.suggestion) err.suggestion = data.suggestion;
+    throw err;
+  }
+  return data;
 }
 
 let reportingClientError = false;
@@ -378,9 +412,11 @@ async function api(path, method = 'GET', body = null) {
 
   let res;
   try {
+    const reqHeaders = { 'X-Odin-Request': '1' };
+    if (body) reqHeaders['Content-Type'] = 'application/json';
     res = await fetch(url, {
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: reqHeaders,
       body: body ? JSON.stringify({ ...body, observer, role }) : undefined,
     });
   } catch (networkErr) {
@@ -519,15 +555,43 @@ function populateFocalCardSelect(selectEl, cards, preferredNuid) {
   const current = selectEl.value;
   const list = Array.isArray(cards) ? cards : [];
   if (list.length === 0) {
-    selectEl.innerHTML = '<option value="">No visible cards in vault</option>';
+    if (selectEl.dataset.optHash !== 'empty') {
+      selectEl.innerHTML = '<option value="">No visible cards in vault</option>';
+      selectEl.dataset.optHash = 'empty';
+    }
     return;
   }
-  const targetVal =
-    (current && list.some((c) => c.nuid === current) ? current : null) ??
-    (preferredNuid && list.some((c) => c.nuid === preferredNuid) ? preferredNuid : list[0].nuid);
-  selectEl.innerHTML = list
-    .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} [${escapeHtml(c.sig)}] (${escapeHtml(c.nuid)})</option>`)
-    .join('');
+  const currentCard = current ? list.find((c) => c.nuid === current) : null;
+  const preferredCard = preferredNuid ? list.find((c) => c.nuid === preferredNuid) : null;
+  const targetVal = currentCard?.nuid ?? preferredCard?.nuid ?? list[0].nuid;
+  const SELECT_CAP = 250;
+  let bounded;
+  if (list.length <= SELECT_CAP) {
+    bounded = list;
+  } else {
+    bounded = [];
+    const seen = new Set();
+    for (const pinned of [currentCard, preferredCard]) {
+      if (pinned && !seen.has(pinned.nuid)) {
+        seen.add(pinned.nuid);
+        bounded.push(pinned);
+      }
+    }
+    for (const c of list) {
+      if (bounded.length >= SELECT_CAP) break;
+      if (!seen.has(c.nuid)) {
+        seen.add(c.nuid);
+        bounded.push(c);
+      }
+    }
+  }
+  const optHash = `${list.length}:${bounded.map((c) => c.nuid).join('|')}`;
+  if (selectEl.dataset.optHash !== optHash) {
+    selectEl.innerHTML = bounded
+      .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} [${escapeHtml(c.sig)}] (${escapeHtml(c.nuid)})</option>`)
+      .join('');
+    selectEl.dataset.optHash = optHash;
+  }
   selectEl.value = targetVal;
 }
 
@@ -1018,7 +1082,8 @@ function renderChatWorkspace(st) {
 async function autoPopulateForkForbidden(st) {
   const focalNuid = document.getElementById('fork-focal-select')?.value;
   const forbEl = document.getElementById('fork-forbidden-input');
-  if (!focalNuid || !forbEl || forbEl.dataset.userEdited === '1') return;
+  if (!focalNuid || !forbEl || forbEl.dataset.userEdited === '1' || forbEl.dataset.lastFocalNuid === focalNuid) return;
+  forbEl.dataset.lastFocalNuid = focalNuid;
   try {
     const detail = await api(`/api/core/card?nuid=${encodeURIComponent(focalNuid)}`, 'GET');
     const hidden = [];
@@ -1027,7 +1092,7 @@ async function autoPopulateForkForbidden(st) {
     }
     forbEl.value = hidden.join(', ');
   } catch {
-    // ignore
+    forbEl.dataset.lastFocalNuid = '';
   }
 }
 
@@ -1261,8 +1326,10 @@ function renderLexiconInspector(data) {
 async function queueBrowserFiles(fileList) {
   for (const file of Array.from(fileList)) {
     const lower = file.name.toLowerCase();
-    yggQueueSeq += 1;
-    if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
+    const isPdf = lower.endsWith('.pdf');
+    const isTextLike = lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt');
+    if (isTextLike && file.size <= 2 * 1024 * 1024) {
+      yggQueueSeq += 1;
       const text = await file.text();
       yggQueue.push({
         id: `qf-${yggQueueSeq}`,
@@ -1272,14 +1339,27 @@ async function queueBrowserFiles(fileList) {
         text,
       });
     } else {
-      const contentBase64 = await readFileAsBase64(file);
-      yggQueue.push({
-        id: `qf-${yggQueueSeq}`,
-        name: file.name,
-        size: file.size,
-        format: lower.endsWith('.pdf') ? 'pdf' : 'other',
-        contentBase64,
-      });
+      if (file.size >= 5 * 1024 * 1024) {
+        showToast(
+          'Streaming Local Upload',
+          'info',
+          `Staging ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB) directly as binary...`,
+        );
+      }
+      try {
+        const uploaded = await uploadBinaryFile(file);
+        yggQueueSeq += 1;
+        yggQueue.push({
+          id: `qf-${yggQueueSeq}`,
+          name: file.name,
+          size: uploaded.byteLength ?? file.size,
+          format: isPdf ? 'pdf' : (uploaded.format || 'other'),
+          uploadId: uploaded.uploadId,
+        });
+      } catch (err) {
+        const detail = err?.plainEnglish || err?.message || String(err);
+        showToast(`Could Not Queue ${file.name}`, 'error', detail);
+      }
     }
   }
   renderYggQueue();
@@ -1296,21 +1376,31 @@ function renderYggQueue() {
     listEl.innerHTML = '<div class="muted" style="font-size:11.5px;">No files queued yet. Drop .md, .txt, or .pdf above or paste a note.</div>';
     return;
   }
-  listEl.innerHTML = yggQueue.map((item) => `
+  listEl.innerHTML = yggQueue.map((item) => {
+    const sizeLabel = item.size >= 1024 * 1024
+      ? `${(item.size / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(item.size / 1024))} KB`;
+    return `
     <div class="file-queue-item">
       <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
         <span class="pill teal" style="padding:1px 6px; font-size:10px;">.${escapeHtml(item.format)}</span>
         <span style="margin-left:5px;">${escapeHtml(item.name)}</span>
-        <span class="muted" style="font-size:10px;">(${Math.max(1, Math.round(item.size / 1024))} KB)</span>
+        <span class="muted" style="font-size:10px;">(${sizeLabel})</span>
       </div>
       <button class="sm crimson" data-remove-file="${escapeHtml(item.id)}">Remove</button>
     </div>
-  `).join('');
+  `;
+  }).join('');
   listEl.querySelectorAll('[data-remove-file]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.getAttribute('data-remove-file');
       const idx = yggQueue.findIndex((f) => f.id === id);
-      if (idx >= 0) yggQueue.splice(idx, 1);
+      if (idx >= 0) {
+        const [removed] = yggQueue.splice(idx, 1);
+        if (removed?.uploadId) {
+          fetch(`/api/uploads/binary?id=${encodeURIComponent(removed.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+        }
+      }
       renderYggQueue();
     });
   });
@@ -1414,6 +1504,10 @@ function renderYggdrasilImportPane(st) {
     `);
 
     const sigOptions = (st.availableSigs ?? []).map((s) => `<option value="${escapeHtml(s.sig)}">${escapeHtml(s.sig)} — ${escapeHtml(s.label)}</option>`).join('');
+    const YGG_CARD_PREVIEW_CAP = 150;
+    const YGG_LINK_PREVIEW_CAP = 100;
+    const previewCards = editableCards.slice(0, YGG_CARD_PREVIEW_CAP);
+    const previewLinks = plan.links.slice(0, YGG_LINK_PREVIEW_CAP);
     chunks.push(`
       <div class="panel-card">
         <div class="panel-header">
@@ -1423,13 +1517,14 @@ function renderYggdrasilImportPane(st) {
             <button class="sm" id="ygg-uncheck-all">Uncheck All</button>
           </div>
         </div>
+        ${editableCards.length > YGG_CARD_PREVIEW_CAP ? `<div class="muted" style="margin-bottom:6px; font-size:11px;">Showing first ${YGG_CARD_PREVIEW_CAP} of ${editableCards.length} proposed cards — Check All / Uncheck All and Commit apply to all ${editableCards.length} cards.</div>` : ''}
         ${editableCards.length === 0 ? '<div class="muted">No cards extracted from these files.</div>' : `
           <table class="ygg-table">
             <thead>
               <tr><th style="width:32px;">Use</th><th>Title</th><th style="width:155px;">SIG</th><th>NUID</th><th>Diagnostics</th></tr>
             </thead>
             <tbody>
-              ${editableCards.map((c, idx) => `
+              ${previewCards.map((c, idx) => `
                 <tr>
                   <td><input type="checkbox" data-ygg-chk="${idx}" ${c.include ? 'checked' : ''} /></td>
                   <td><input type="text" data-ygg-title="${idx}" value="${escapeHtml(c.title)}" /></td>
@@ -1450,9 +1545,9 @@ function renderYggdrasilImportPane(st) {
         `}
         ${plan.links.length > 0 ? `
           <div style="margin-top:8px;">
-            <div class="telemetry-title"><span>Proposed SVO Relationships (${plan.links.length})</span><span></span></div>
+            <div class="telemetry-title"><span>Proposed SVO Relationships (${plan.links.length}${plan.links.length > YGG_LINK_PREVIEW_CAP ? `, showing first ${YGG_LINK_PREVIEW_CAP}` : ''})</span><span></span></div>
             <div style="display:flex; flex-direction:column; gap:4px;">
-              ${plan.links.map((l) => `
+              ${previewLinks.map((l) => `
                 <div class="kv-row">
                   <span>${escapeHtml(l.sourceNuid)} —[<strong>${escapeHtml(l.relationshipType)}</strong>]→ ${escapeHtml(l.targetNuid)}</span>
                   <span class="muted">${escapeHtml(l.id)}</span>
@@ -1522,7 +1617,6 @@ function renderYggdrasilImportPane(st) {
       const idx = Number(chk.getAttribute('data-ygg-chk'));
       if (yggDraftPlan?.editableCards[idx]) {
         yggDraftPlan.editableCards[idx].include = chk.checked;
-        renderYggdrasilImportPane(appState);
       }
     });
   });
@@ -1671,9 +1765,19 @@ function renderWorkbenchWorkspace(st) {
 
   document.getElementById('wb-card-count').textContent = `${filteredCards.length}/${(st.cards ?? []).length}`;
   const listEl = document.getElementById('wb-card-list');
+  const WB_LIST_CAP = 200;
+  let visibleWbCards = filteredCards.slice(0, WB_LIST_CAP);
+  if (wbState.selectedNuid && !wbState.isNewCard && !visibleWbCards.some((c) => c.nuid === wbState.selectedNuid)) {
+    const selCard = filteredCards.find((c) => c.nuid === wbState.selectedNuid);
+    if (selCard) visibleWbCards = [selCard, ...visibleWbCards.slice(0, WB_LIST_CAP - 1)];
+  }
+  const truncatedNotice =
+    filteredCards.length > WB_LIST_CAP
+      ? `<div class="muted" style="padding:6px 4px; font-size:11px;">Showing ${visibleWbCards.length} of ${filteredCards.length} matching cards — refine search or SIG filter to narrow.</div>`
+      : '';
   listEl.innerHTML = filteredCards.length === 0
     ? '<div class="muted">No visible cards match your filter or current Huginn lens.</div>'
-    : filteredCards.map((c) => `
+    : visibleWbCards.map((c) => `
       <div class="card-list-item ${wbState.selectedNuid === c.nuid && !wbState.isNewCard ? 'selected' : ''}" data-wb-nuid="${escapeHtml(c.nuid)}">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
           <strong style="font-size:12px; color:#f8fafc;">${escapeHtml(c.title)}</strong>
@@ -1684,17 +1788,17 @@ function renderWorkbenchWorkspace(st) {
           <span>${c.boundaryState && c.boundaryState !== 'open' ? `[${escapeHtml(c.boundaryState)}] ` : ''}${c.hasTbd ? '<span class="badge-warn">[TBD]</span>' : `v${c.version}`}</span>
         </div>
       </div>
-    `).join('');
+    `).join('') + truncatedNotice;
 
-  listEl.querySelectorAll('[data-wb-nuid]').forEach((item) => {
-    item.addEventListener('click', () => {
-      const nuid = item.getAttribute('data-wb-nuid');
-      wbState.selectedNuid = nuid;
-      wbState.isNewCard = false;
-      renderWorkbenchWorkspace(appState);
-      loadSelectedCardDetail(nuid);
-    });
-  });
+  listEl.onclick = (ev) => {
+    const item = ev.target.closest?.('[data-wb-nuid]');
+    if (!item) return;
+    const nuid = item.getAttribute('data-wb-nuid');
+    wbState.selectedNuid = nuid;
+    wbState.isNewCard = false;
+    renderWorkbenchWorkspace(appState);
+    loadSelectedCardDetail(nuid);
+  };
 
   if (!wbState.isNewCard && !wbState.selectedNuid && filteredCards.length > 0) {
     wbState.selectedNuid = filteredCards[0].nuid;
@@ -1756,6 +1860,43 @@ function renderWorkbenchWorkspace(st) {
   });
 }
 
+async function refreshColdStorageList() {
+  const listEl = document.getElementById('wb-cold-list');
+  const countEl = document.getElementById('wb-cold-count');
+  if (!listEl) return;
+  try {
+    const res = await api('/api/cold-storage?limit=50', 'GET');
+    const hits = Array.isArray(res.hits) ? res.hits : [];
+    if (countEl) countEl.textContent = String(hits.length);
+    if (hits.length === 0) {
+      listEl.innerHTML = '<div class="muted" style="font-size:11px;">Zero cards in cold storage.</div>';
+      return;
+    }
+    listEl.innerHTML = hits.map((h) => `
+      <div class="telemetry-block" style="padding:6px 8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          <strong style="font-size:11.5px;">${escapeHtml(h.title || h.nuid)}</strong>
+          <button type="button" class="sm emerald" data-cold-revive="${escapeHtml(h.nuid)}">Revive</button>
+        </div>
+        <div class="muted" style="font-family:var(--mono); font-size:10px;">${escapeHtml(h.nuid)} • ${escapeHtml(h.coldReason || 'archived')}</div>
+      </div>
+    `).join('');
+    listEl.querySelectorAll('[data-cold-revive]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nuid = btn.getAttribute('data-cold-revive');
+        const rev = await api('/api/cold-storage/revive', 'POST', { nuid });
+        if (rev.state) applyState(rev.state, true);
+        await refreshColdStorageList();
+        showToast('Revived from Cold Storage', 'ok', nuid);
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted" style="font-size:11px;">Cold storage scan failed: ${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+  }
+}
+
+document.getElementById('wb-cold-refresh')?.addEventListener('click', () => refreshColdStorageList());
+
 function renderWorkbenchEditor(st) {
   const editor = document.getElementById('wb-card-editor');
   if (!st || !editor) return;
@@ -1790,6 +1931,7 @@ function renderWorkbenchEditor(st) {
 
   const linkTargets = (st.cards ?? [])
     .filter((c) => c.nuid !== card.nuid)
+    .slice(0, 250)
     .map((c) => `<option value="${escapeHtml(c.nuid)}">${escapeHtml(c.title)} [${escapeHtml(c.sig)}] (${escapeHtml(c.nuid)})</option>`)
     .join('');
 
@@ -3380,6 +3522,7 @@ document.getElementById('ygg-btn-plan')?.addEventListener('click', (e) =>
       name: f.name,
       ...(f.text !== undefined ? { text: f.text } : {}),
       ...(f.contentBase64 !== undefined ? { contentBase64: f.contentBase64 } : {}),
+      ...(f.uploadId !== undefined ? { uploadId: f.uploadId } : {}),
     }));
 
     const data = await api('/api/yggdrasil/plan', 'POST', {
@@ -3420,12 +3563,14 @@ document.getElementById('ygg-btn-commit')?.addEventListener('click', (e) =>
       .map(({ include, collision, tbdCount, ...card }) => card);
     const mode = document.getElementById('ygg-commit-mode').value;
     const fileNames = yggQueue.map((f) => f.name);
+    const uploadIds = yggQueue.map((f) => f.uploadId).filter(Boolean);
 
     const data = await api('/api/yggdrasil/commit', 'POST', {
       cards: selectedCards,
       links: yggDraftPlan.plan.links,
       mode,
       fileNames,
+      uploadIds,
     });
 
     yggLastCommit = { commit: data.commit, fileNames };
@@ -3745,12 +3890,15 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
       return;
     }
     const payloadFiles = [];
+    const textExts = ['.md', '.markdown', '.txt', '.json', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.csv', '.py', '.rs', '.go', '.sql', '.yaml', '.yml', '.toml'];
     for (const f of files) {
-      const isPdf = f.name.toLowerCase().endsWith('.pdf');
-      if (isPdf) {
-        payloadFiles.push({ name: f.name, contentBase64: await readFileAsBase64(f) });
-      } else {
+      const lower = f.name.toLowerCase();
+      const isTextLike = textExts.some((ext) => lower.endsWith(ext));
+      if (isTextLike && f.size <= 2 * 1024 * 1024) {
         payloadFiles.push({ name: f.name, text: await f.text() });
+      } else {
+        const uploaded = await uploadBinaryFile(f);
+        payloadFiles.push({ name: f.name, uploadId: uploaded.uploadId });
       }
     }
     const { observer, role } = getObserverParams();
@@ -5082,7 +5230,7 @@ function readSleepConfigFromDom() {
       maxTotalCards: Number(document.getElementById('sleep-cap-cards')?.value || 500),
       maxTotalSynsets: Number(document.getElementById('sleep-cap-synsets')?.value || 800),
       maxTotalLinks: Number(document.getElementById('sleep-cap-links')?.value || 2500),
-      heapGuardMb: Number(document.getElementById('sleep-cap-heap')?.value || 72),
+      heapGuardMb: Number(document.getElementById('sleep-cap-heap')?.value || 512),
     },
     useLoopbackLm: Boolean(document.getElementById('sleep-use-lm')?.checked),
     loopbackUrl: loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate',
@@ -5091,9 +5239,20 @@ function readSleepConfigFromDom() {
   };
 }
 
+let sleepHeapInputSynced = false;
+let lastPolledSleepCycles = -1;
+let lastPolledSleepMutations = -1;
+
 function ensureSleepPollingIfRunning(status) {
   if (status?.running) {
     if (!sleepPollTimer) {
+      lastPolledSleepCycles = Number(status.stats?.cyclesRun ?? 0);
+      lastPolledSleepMutations =
+        Number(status.stats?.whispersPromoted ?? 0) +
+        Number(status.stats?.reconciliationsApplied ?? 0) +
+        Number(status.stats?.linksAdded ?? 0) +
+        Number(status.stats?.cardsDiscovered ?? 0) +
+        Number(status.stats?.tbdsSettled ?? 0);
       sleepPollTimer = setInterval(async () => {
         try {
           const data = await api('/api/sleep-cycle/status', 'GET');
@@ -5102,10 +5261,31 @@ function ensureSleepPollingIfRunning(status) {
           if (data.whispers && activeWorkspace === 'yggdrasil' && activeYggSub === 'whispers') {
             renderWhispersPane({ whispers: data.whispers, runner: data.runner });
           }
+          const curCycles = Number(data.status?.stats?.cyclesRun ?? 0);
+          const curMut =
+            Number(data.status?.stats?.whispersPromoted ?? 0) +
+            Number(data.status?.stats?.reconciliationsApplied ?? 0) +
+            Number(data.status?.stats?.linksAdded ?? 0) +
+            Number(data.status?.stats?.cardsDiscovered ?? 0) +
+            Number(data.status?.stats?.tbdsSettled ?? 0);
+          if (curCycles !== lastPolledSleepCycles) {
+            lastPolledSleepCycles = curCycles;
+            if (activeWorkspace === 'kmap') {
+              window.OdinKnowledgeMap?.refresh?.();
+            }
+          }
+          if (curMut !== lastPolledSleepMutations && data.status?.running) {
+            lastPolledSleepMutations = curMut;
+            const st = await api('/api/state', 'GET');
+            applyState(st, false);
+          }
           if (!data.status?.running) {
             stopSleepPolling();
             const st = await api('/api/state', 'GET');
             applyState(st, false);
+            if (activeWorkspace === 'kmap') {
+              window.OdinKnowledgeMap?.refresh?.();
+            }
           }
         } catch {
           stopSleepPolling();
@@ -5120,6 +5300,13 @@ function ensureSleepPollingIfRunning(status) {
 function renderSleepCyclePane(status) {
   if (!status) return;
   lastSleepStatus = status;
+  if (!sleepHeapInputSynced && Number.isFinite(status.caps?.heapGuardMb)) {
+    const heapInp = document.getElementById('sleep-cap-heap');
+    if (heapInp && document.activeElement !== heapInp) {
+      heapInp.value = String(status.caps.heapGuardMb);
+      sleepHeapInputSynced = true;
+    }
+  }
   ensureSleepPollingIfRunning(status);
   const stPill = document.getElementById('sleep-runner-status');
   if (stPill) {
