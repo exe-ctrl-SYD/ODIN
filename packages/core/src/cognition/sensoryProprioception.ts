@@ -6,6 +6,8 @@ import type { SpatialRelationshipTriple } from '../time/systems/spatialGraph';
 import { FactArena } from './arena';
 import {
   getDefaultYggdrasilLexicon,
+  isSeedSynset,
+  normalizeLexicalPos,
   type LexicalKnowledgeGapReport,
   type YggdrasilLexicalGraph,
 } from './yggdrasilLexicalGraph';
@@ -1209,7 +1211,7 @@ export function compileAfferentSensoryFrame(
 export function validateLmProposalAgainstProprioception(
   frame: SensoryProprioceptiveFrame,
   proposal: Record<string, unknown>,
-  options: { declaredNodeIds?: readonly string[]; stage?: 'bayes' | 'query' } = {},
+  options: { declaredNodeIds?: readonly string[]; stage?: 'bayes' | 'query'; lexicon?: YggdrasilLexicalGraph } = {},
 ): ProprioceptiveReflexValidationResult {
   if (frame.domain === 'blocksworld' || frame.domain === 'mystery') {
     const mystery = frame.domain === 'mystery';
@@ -1435,6 +1437,78 @@ export function validateLmProposalAgainstProprioception(
         return {
           ok: false,
           diagnostic: `Proprioceptive Causal Reflex Error: Non-counterfactual Rung "${ch.rung}" query must leave "factual" empty "".`,
+        };
+      }
+    }
+  }
+
+  if (frame.domain === 'general') {
+    const lex = options.lexicon ?? getDefaultYggdrasilLexicon();
+    if (proposal.overwrite === true) {
+      if (typeof proposal.targetSynsetId === 'string' && proposal.targetSynsetId.trim()) {
+        const synId = proposal.targetSynsetId.trim().toLowerCase();
+        if (isSeedSynset(lex.getSynset(synId))) {
+          return {
+            ok: false,
+            diagnostic: `Proprioceptive Reflex Error: Cannot overwrite locked seed synset "${proposal.targetSynsetId}".`,
+          };
+        }
+      }
+      if (typeof proposal.lemma === 'string' && proposal.lemma.trim()) {
+        const cleanLemma = proposal.lemma.trim().toLowerCase();
+        const posHint = typeof proposal.pos === 'string' ? normalizeLexicalPos(proposal.pos) : undefined;
+        const hits = lex.lookupSynsetsForWord(cleanLemma, posHint);
+        if (isSeedSynset(hits[0])) {
+          return {
+            ok: false,
+            diagnostic: `Proprioceptive Reflex Error: Cannot overwrite locked seed lemma "${proposal.lemma}".`,
+          };
+        }
+      }
+    }
+
+    const kindStr = typeof proposal.kind === 'string' ? proposal.kind.trim().toLowerCase() : '';
+    const hasDefField =
+      kindStr === 'lexical_gap' ||
+      kindStr === 'synset_enrichment' ||
+      typeof proposal.definition === 'string' ||
+      typeof proposal.gloss === 'string';
+    if (hasDefField) {
+      const rawDef = String(proposal.definition ?? proposal.gloss ?? '').trim();
+      if (rawDef.length < 4 || /^\[?(?:tbd|todo|unknown|n\/a|none)\]?\.?$/i.test(rawDef)) {
+        return {
+          ok: false,
+          diagnostic: 'Proprioceptive Reflex Error: Proposal definition/gloss is empty or unresolved placeholder.',
+        };
+      }
+      const lemma = String(proposal.lemma ?? '').trim().toLowerCase();
+      const hypernym = String(proposal.hypernym ?? proposal.hypernymId ?? '').trim().toLowerCase();
+      if (lemma && hypernym && (hypernym === lemma || hypernym.split('.')[0] === lemma)) {
+        return {
+          ok: false,
+          diagnostic: `Proprioceptive Reflex Error: Circular self-hypernym "${lemma}" -> "${hypernym}".`,
+        };
+      }
+    }
+
+    if (frame.negated && String(proposal.polarity ?? '').trim().toLowerCase() === 'affirmative') {
+      return {
+        ok: false,
+        diagnostic: 'Proprioceptive Reflex Error: Negated afferent clause cannot be affirmed.',
+      };
+    }
+
+    if (
+      typeof proposal.predicate === 'string' &&
+      frame.entities.length >= 2 &&
+      (frame.spatialVector.opHint === 'on' || frame.spatialVector.opHint === 'next_to')
+    ) {
+      const arg1 = typeof proposal.arg1 === 'string' ? proposal.arg1.trim().toLowerCase() : '';
+      const arg2 = typeof proposal.arg2 === 'string' ? proposal.arg2.trim().toLowerCase() : '';
+      if (arg1 !== frame.entities[0] || arg2 !== frame.entities[1]) {
+        return {
+          ok: false,
+          diagnostic: `Proprioceptive Reflex Error: Ordered pair in clause is [${frame.entities[0]} -> ${frame.entities[1]}], not [${arg1} -> ${arg2}].`,
         };
       }
     }

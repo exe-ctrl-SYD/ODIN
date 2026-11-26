@@ -28,6 +28,7 @@ import {
   PANTHEON_MANIFEST,
   analyzeCognitiveNodeRole,
   classifyEntitySig,
+  compileAfferentSensoryFrame,
   compileLoreScriptProgram,
   FactArena,
   FactStatus,
@@ -66,6 +67,7 @@ import {
   isLexicalConceptCard,
   isNuidOrLoreDirective,
   isReservedSigOrSystemRef,
+  isSeedSynset,
   isSystemProtectedCard,
   listTemplateFields,
   listTemplates,
@@ -82,6 +84,7 @@ import {
   scanLexicalSeedAndGlossGaps,
   searchColdStorageCards,
   validateCardFieldsAgainstTemplate,
+  validateLmProposalAgainstProprioception,
   validateCardLinksAgainstTemplate,
   verifyJournalHashChain,
   weaveNornFate,
@@ -5376,6 +5379,46 @@ function isDisallowedWhisperHypernym(cleanHyp, pos, lexicon) {
   return false;
 }
 
+function validateWhisperWithProprioception(staged, mergedProposal, lexicon = getDefaultYggdrasilLexicon()) {
+  const merged = mergedProposal && typeof mergedProposal === 'object' ? mergedProposal : {};
+  const sourceText = String(
+    merged.contextProse || merged.question || merged.definition || merged.gloss || merged.suggestedValue || staged?.label || '',
+  ).trim();
+  const frame = compileAfferentSensoryFrame(sourceText, { domain: 'general', lexicon });
+  const directCheck = validateLmProposalAgainstProprioception(
+    frame,
+    {
+      kind: staged?.kind,
+      lemma: merged.lemma,
+      pos: merged.pos,
+      hypernym: merged.hypernym,
+      definition: merged.definition,
+      gloss: merged.gloss,
+      suggestedValue: merged.suggestedValue,
+      targetSynsetId: merged.synsetId,
+      overwrite: Boolean(merged.overwrite),
+      polarity: merged.polarity,
+      predicate: merged.predicate,
+      arg1: merged.arg1,
+      arg2: merged.arg2,
+    },
+    { lexicon },
+  );
+  if (!directCheck.ok) return directCheck;
+  if (staged?.proprioceptionCheck?.frame && staged?.proprioceptionCheck?.lmProposal) {
+    return validateLmProposalAgainstProprioception(
+      staged.proprioceptionCheck.frame,
+      staged.proprioceptionCheck.lmProposal,
+      {
+        lexicon,
+        ...(staged.proprioceptionCheck.stage ? { stage: staged.proprioceptionCheck.stage } : {}),
+        ...(staged.proprioceptionCheck.declaredNodeIds ? { declaredNodeIds: staged.proprioceptionCheck.declaredNodeIds } : {}),
+      },
+    );
+  }
+  return { ok: true };
+}
+
 function approveStagedWhisperById(wid, { override = null, observer = 'creator:odin' } = {}) {
   const staged = state.stagedWhisperProposals.get(wid);
   if (!staged) {
@@ -5386,6 +5429,10 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
 
   if (staged.kind === 'lexical_gap') {
     const p = { ...staged.proposal, ...ov };
+    const propCheck = validateWhisperWithProprioception(staged, p, lexicon);
+    if (!propCheck.ok) {
+      return { ok: false, error: propCheck.diagnostic || 'Rejected by proprioception guard', blockedByProprioception: true };
+    }
     const lemma = String(p.lemma ?? '').trim().toLowerCase();
     if (isReservedSigOrSystemRef(lemma, { strictUppercaseSig: false })) {
       return { ok: false, error: `Reserved Odin/SIG identifier "${lemma}" cannot be approved.` };
@@ -5437,7 +5484,7 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
       meronymParts: Array.isArray(p.meronyms) ? p.meronyms : parseListInput(p.meronyms),
       synonyms: Array.isArray(p.synonyms) ? p.synonyms : parseListInput(p.synonyms),
       materializeMeronymStubs: false,
-      overwrite: true,
+      overwrite: false,
       actor: observer,
       rationale: `Approved staged whisper (${staged.model})`,
     });
@@ -5475,6 +5522,10 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
 
   if (staged.kind === 'missing_sig_field' || staged.kind === 'tbd_field') {
     const p = { ...staged.proposal, ...ov };
+    const propCheck = validateWhisperWithProprioception(staged, p, lexicon);
+    if (!propCheck.ok) {
+      return { ok: false, error: propCheck.diagnostic || 'Rejected by proprioception guard', blockedByProprioception: true };
+    }
     const val = String(p.suggestedValue ?? '').trim();
     if (!val) return { ok: false, error: 'Suggested field value cannot be empty' };
     const world = state.engine.store.getWorld('default');
@@ -5573,6 +5624,10 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
     const p = { ...staged.proposal, ...ov };
     const syn = lexicon.getSynset(p.synsetId);
     if (!syn) return { ok: false, error: `Synset "${p.synsetId}" not found` };
+    const propCheck = validateWhisperWithProprioception(staged, p, lexicon);
+    if (!propCheck.ok) {
+      return { ok: false, error: propCheck.diagnostic || 'Rejected by proprioception guard', blockedByProprioception: true };
+    }
     const nextGloss = String(p.definition ?? syn.gloss ?? '').trim();
     const rootFallback = defaultRootSynsetForPos(syn.pos);
     const rawHyp = String(p.hypernym ?? '').trim().toLowerCase();
@@ -5613,6 +5668,15 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
       ...(syn.effects ?? []),
       ...(Array.isArray(p.effects) ? p.effects : parseListInput(p.effects)),
     ]);
+    if (
+      isSeedSynset(syn) &&
+      nextMeronyms.length <= (syn.meronymPartIds ?? []).length &&
+      nextSynonyms.length <= (syn.synonyms ?? []).length &&
+      nextPre.length <= (syn.preconditions ?? []).length &&
+      nextEff.length <= (syn.effects ?? []).length
+    ) {
+      return { ok: false, error: `Seed synset "${syn.id}" is locked and cannot be overwritten.` };
+    }
     const nextTags = (syn.tags ?? []).filter((t) => t !== 'auto-hypernym');
     const commitRes = lexicon.commitLexicalProposal({
       targetSynsetId: syn.id,
@@ -5632,7 +5696,7 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
       ...(nextPre.length > 0 ? { preconditions: nextPre } : {}),
       ...(nextEff.length > 0 ? { effects: nextEff } : {}),
       materializeMeronymStubs: false,
-      overwrite: true,
+      overwrite: !isSeedSynset(syn),
       actor: observer,
       rationale: `Approved staged synset enrichment whisper (${staged.model})`,
     });
@@ -5917,6 +5981,10 @@ function applyReconciliationBatch({
         errors.push({ id: p.id, error: `Synset ${p.targetSynsetId} not found.` });
         continue;
       }
+      if (isSeedSynset(curSyn)) {
+        skipped.push({ id: p.id, reason: 'Seed synset is locked.' });
+        continue;
+      }
       const cRes = lexicon.commitLexicalProposal({
         targetSynsetId: curSyn.id,
         lemma: curSyn.lemma,
@@ -5927,7 +5995,7 @@ function applyReconciliationBatch({
         synonyms: curSyn.synonyms,
         tags: curSyn.tags.filter((t) => t !== 'auto-hypernym'),
         materializeMeronymStubs: false,
-        overwrite: true,
+        overwrite: !isSeedSynset(curSyn),
         actor: observer,
         rationale: `Canon reconciliation reparent -> ${p.payload.nextHypernymId}`,
       });
@@ -5977,7 +6045,7 @@ function applyReconciliationBatch({
       }
       if (p.targetSynsetId) {
         const curSyn = lexicon.getSynset(p.targetSynsetId);
-        if (curSyn) {
+        if (curSyn && !isSeedSynset(curSyn)) {
           const cRes = lexicon.commitLexicalProposal({
             targetSynsetId: curSyn.id,
             lemma: curSyn.lemma,
@@ -5988,7 +6056,7 @@ function applyReconciliationBatch({
             synonyms: curSyn.synonyms,
             tags: curSyn.tags,
             materializeMeronymStubs: false,
-            overwrite: true,
+            overwrite: !isSeedSynset(curSyn),
             actor: observer,
             rationale: `Canon reconciliation re-SIG -> ${nextSig}`,
           });
@@ -6059,7 +6127,7 @@ function applyReconciliationBatch({
         hadVaultMutations = true;
         if (p.targetSynsetId) {
           const syn = lexicon.getSynset(p.targetSynsetId);
-          if (syn) {
+          if (syn && !isSeedSynset(syn)) {
             const nextSynTags = Array.from(new Set([...(syn.tags ?? []), ...addTags])).slice(0, 12);
             const nextSynCues = Array.from(
               new Set([...(syn.contextCueTags ?? []), ...(p.payload.appendContextCues ?? [])]),
@@ -6081,7 +6149,7 @@ function applyReconciliationBatch({
               tags: nextSynTags,
               contextCueTags: nextSynCues,
               materializeMeronymStubs: false,
-              overwrite: true,
+              overwrite: !isSeedSynset(syn),
               actor: observer,
               rationale: `Backfilled multi-layer semantic tags (${batchId})`,
             });
@@ -6367,7 +6435,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         hygieneCardsRepaired += 1;
         if (needsBpeFix && card.fields?.cpt_synset_id) {
           const syn = lexicon.getSynset(String(card.fields.cpt_synset_id));
-          if (syn) {
+          if (syn && !isSeedSynset(syn)) {
             lexicon.commitLexicalProposal({
               targetSynsetId: syn.id,
               lemma: syn.lemma,
@@ -6380,7 +6448,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
               tags: syn.tags,
               contextCueTags: syn.contextCueTags,
               materializeMeronymStubs: false,
-              overwrite: true,
+              overwrite: !isSeedSynset(syn),
               actor: observer,
               rationale: 'Sanitized leading BPE diacritic prefix artifact',
             });
@@ -6430,6 +6498,18 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       if (!textToCheck || hasCorruptedOrForeignScript(textToCheck) || isNuidOrLoreDirective(textToCheck)) {
         return false;
       }
+      if (st.kind === 'synset_enrichment' && pr.synsetId && isSeedSynset(lexicon.getSynset(String(pr.synsetId)))) {
+        return false;
+      }
+      if (st.kind === 'lexical_gap' && pr.lemma) {
+        const posHint = normalizeLexicalPos(String(pr.pos ?? 'NOUN')) ?? 'NOUN';
+        if (isSeedSynset(lexicon.lookupSynsetsForWord(String(pr.lemma).trim().toLowerCase(), posHint)[0])) {
+          return false;
+        }
+      }
+      if (!validateWhisperWithProprioception(st, pr, lexicon).ok) {
+        return false;
+      }
       if (st.kind === 'missing_sig_field' || st.kind === 'tbd_field') {
         const tc = pr.targetNuid ? world.cards.get(pr.targetNuid) : null;
         if (!tc || isSystemProtectedCard(tc)) return false;
@@ -6439,6 +6519,12 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
 
     if (await sleepCheckpoint('sleep_consolidate')) return stoppedStepResult();
     // Stage A: Core 5-Job Sleep Consolidation & Canon Reconciliation
+    const sleepProprioceptionChecks = [];
+    for (const stItem of state.stagedWhisperProposals.values()) {
+      if (stItem?.proprioceptionCheck?.frame && stItem?.proprioceptionCheck?.lmProposal) {
+        sleepProprioceptionChecks.push(stItem.proprioceptionCheck);
+      }
+    }
     const coreSleep = runCoreSleepCycleStep({
       engine: state.engine,
       worldId: 'default',
@@ -6451,6 +6537,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       cycleNumber: cycleNum,
       observer,
       role,
+      ...(sleepProprioceptionChecks.length > 0 ? { proprioceptionChecks: sleepProprioceptionChecks } : {}),
     });
     sleepCycleRunner.stats.contextBuilt += coreSleep.summary.contextBuilt;
     sleepCycleRunner.stats.confidenceRevisedUp += coreSleep.summary.confidenceRevisedUp;
@@ -11147,7 +11234,7 @@ const server = http.createServer(async (req, res) => {
           hypernymId: parentId,
           ...(directCmd.meronymParts.length > 0 ? { meronymParts: directCmd.meronymParts } : {}),
           ...(directCmd.synonyms.length > 0 ? { synonyms: directCmd.synonyms } : {}),
-          overwrite: true,
+          overwrite: !isSeedSynset(lex.lookupSynsetsForWord(directCmd.lemma, directCmd.pos)[0]),
           actor: observer,
           rationale: 'Direct teaching from Odin Chat',
         });
@@ -12571,7 +12658,7 @@ const server = http.createServer(async (req, res) => {
           tags: derivedTags.tags,
           contextCueTags: derivedTags.contextCueTags,
           materializeMeronymStubs: false,
-          overwrite: true,
+          overwrite: !isSeedSynset(lexicon.lookupSynsetsForWord(singleLemma, 'NOUN')[0]),
           actor: observer,
           rationale: 'Ingested via In-House Cognitive Canvas',
         });
@@ -12878,7 +12965,7 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   return { reply, semanticHits, focalNuid };
 }
 
-export { getJobSnapshot, requestStopActiveJob, runIngestion, server };
+export { approveStagedWhisperById, getJobSnapshot, requestStopActiveJob, runIngestion, server, validateWhisperWithProprioception };
 
 if (process.env.ODIN_NO_LISTEN !== '1') {
   try {

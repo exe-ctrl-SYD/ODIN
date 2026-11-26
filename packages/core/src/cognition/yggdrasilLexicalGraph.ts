@@ -40,6 +40,10 @@ export const ALL_NINE_LEXICAL_POS: readonly LexicalPos[] = [
 ] as const;
 export type LexicalStatus = 'seed' | 'tbd' | 'verified';
 
+export function isSeedSynset(node: LexicalSynsetNode | undefined | null): boolean {
+  return Boolean(node && (node.status === 'seed' || node.provenance === 'yggdrasil-seed'));
+}
+
 export interface SigAffinityContributor {
   token: string;
   weight: number;
@@ -150,7 +154,8 @@ export type LexicalDiagnosticCode =
   | 'LS-LEX-ANTONYM'
   | 'LS-LEX-ARITY'
   | 'LS-LEX-EMPTY'
-  | 'LS-LEX-RESERVED';
+  | 'LS-LEX-RESERVED'
+  | 'LS-LEX-SEED-LOCK';
 
 export interface LexicalProposalEvaluation {
   ok: boolean;
@@ -3938,6 +3943,14 @@ export class YggdrasilLexicalGraph {
         : `${cleanLemma}.${posSuffix(proposal.pos)}.${String(nextIdx).padStart(2, '0')}`)
     ).toLowerCase();
 
+    const existingTarget = this.synsets.get(candidateId);
+    if (!diagnosticCode && proposal.overwrite === true && isSeedSynset(existingTarget)) {
+      diagnosticCode = 'LS-LEX-SEED-LOCK';
+      reasons.push(
+        `Seed synset "${existingTarget!.id}" is locked ground truth and cannot be overwritten; propose a new secondary sense instead.`,
+      );
+    }
+
     // 1. Cycle Check (LS-LEX-CYCLE)
     if (!diagnosticCode && proposal.hypernymId) {
       const hyperClean = proposal.hypernymId.trim().toLowerCase();
@@ -4194,6 +4207,17 @@ export class YggdrasilLexicalGraph {
 
     const existing = this.synsets.get(next.id);
     if (existing && proposal.overwrite === true) {
+      if (isSeedSynset(existing)) {
+        return {
+          evaluation: {
+            ...evaluation,
+            ok: false,
+            decision: 'rejected',
+            diagnosticCode: 'LS-LEX-SEED-LOCK',
+            reasons: [...evaluation.reasons, `Seed synset "${existing.id}" is locked and cannot be overwritten.`],
+          },
+        };
+      }
       const nextPartSet = new Set(next.meronymPartIds);
       for (const node of this.synsets.values()) {
         if (node.holonymIds.includes(existing.id) && !nextPartSet.has(node.id)) {
@@ -4232,18 +4256,20 @@ export class YggdrasilLexicalGraph {
       existing.synonyms = dedupeStrings([...existing.synonyms, next.lemma, ...next.synonyms]);
       existing.antonyms = dedupeStrings([...existing.antonyms, ...next.antonyms]);
       existing.inflections = dedupeStrings([...existing.inflections, ...next.inflections]);
-      existing.tags = dedupeStrings([...existing.tags, ...next.tags]);
-      existing.contextCueTags = dedupeStrings([...existing.contextCueTags, ...next.contextCueTags]);
       if (next.preconditions) {
         existing.preconditions = dedupeStrings([...(existing.preconditions ?? []), ...next.preconditions]);
       }
       if (next.effects) {
         existing.effects = dedupeStrings([...(existing.effects ?? []), ...next.effects]);
       }
-      if (!existing.gloss || existing.gloss.startsWith('[TBD')) {
-        existing.gloss = next.gloss;
+      if (!isSeedSynset(existing)) {
+        existing.tags = dedupeStrings([...existing.tags, ...next.tags]);
+        existing.contextCueTags = dedupeStrings([...existing.contextCueTags, ...next.contextCueTags]);
+        if (!existing.gloss || existing.gloss.startsWith('[TBD')) {
+          existing.gloss = next.gloss;
+        }
+        existing.status = 'verified';
       }
-      existing.status = 'verified';
       this.rebuildIndices();
       const committed = cloneSynset(existing);
       return {
@@ -4254,6 +4280,17 @@ export class YggdrasilLexicalGraph {
       };
     }
 
+    if (isSeedSynset(this.synsets.get(next.id))) {
+      return {
+        evaluation: {
+          ...evaluation,
+          ok: false,
+          decision: 'rejected',
+          diagnosticCode: 'LS-LEX-SEED-LOCK',
+          reasons: [...evaluation.reasons, `Seed synset "${next.id}" is locked and cannot be replaced.`],
+        },
+      };
+    }
     this.synsets.set(next.id, cloneSynset(next));
     this.rebuildIndices();
     const committed = cloneSynset(this.synsets.get(next.id)!);

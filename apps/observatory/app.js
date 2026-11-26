@@ -3411,7 +3411,7 @@ document.getElementById('ygg-btn-commit-concept')?.addEventListener('click', (e)
       synonyms,
       tags,
       materializeCard,
-      overwrite: true,
+      overwrite: false,
     });
     if (res.state) applyState(res.state, true);
     document.getElementById('ygg-teach-lemma').value = '';
@@ -4169,7 +4169,7 @@ document.getElementById('chat-teach-commit')?.addEventListener('click', (e) =>
       gloss,
       meronymParts,
       materializeCard: true,
-      overwrite: true,
+      overwrite: false,
       observer,
       role,
     });
