@@ -17,9 +17,11 @@ import {
   SIG_LOOKUP,
   stripTrailingPossessive,
   uncertainSurfacePairs,
+  type ClosedClassGrammarSets,
   type EntityMergeReason,
   type LexicalPos,
   type SigAffinityScore,
+  type YggdrasilLexicalGraph,
 } from '@workspace/core';
 
 export type POSCategory =
@@ -215,43 +217,11 @@ export interface TextacyProseAnalysis {
 
 export type TextacyAnalysisResult = TextacyProseAnalysis;
 
-// ── Linguistic Lexicons (Rules of Language) ──────────────────────────────────
+// ── Linguistic Lexicons (Rules of Language backed by Yggdrasil Synset) ────────
 
-const DETERMINERS = new Set([
-  'the', 'a', 'an', 'this', 'that', 'these', 'those', 'every', 'each', 'some',
-  'any', 'no', 'another', 'both', 'all',
-]);
-
-const PRONOUNS_SUBJECT = new Set(['he', 'she', 'they', 'it', 'we', 'i', 'who']);
-const PRONOUNS_POSSESSIVE = new Set(['his', 'her', 'their', 'its', 'our', 'my', 'whose']);
-const PRONOUNS_OBJECT = new Set(['him', 'her', 'them', 'it', 'us', 'me', 'whom', 'which', 'itself']);
-
-const AUXILIARIES = new Set([
-  'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'has', 'have', 'had', 'do', 'does', 'did',
-  'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must',
-]);
-
-const PREPOSITIONS = new Set([
-  'in', 'on', 'at', 'by', 'for', 'with', 'about', 'against', 'between', 'into',
-  'through', 'during', 'before', 'after', 'above', 'below', 'to', 'from', 'up',
-  'down', 'of', 'off', 'over', 'under', 'near', 'inside', 'outside', 'within',
-  'without', 'across', 'behind', 'beyond', 'upon', 'amid', 'among', 'beneath',
-  'beside', 'toward', 'towards', 'unto', 'around', 'along',
-]);
-
-const COORDINATING_CONJUNCTIONS = new Set(['and', 'but', 'or', 'nor', 'yet', 'so']);
-const SUBORDINATING_CONJUNCTIONS = new Set([
-  'while', 'although', 'though', 'because', 'since', 'unless', 'until',
-  'when', 'whenever', 'where', 'wherever', 'whereas', 'if',
-]);
-const CONJUNCTIONS = new Set([...COORDINATING_CONJUNCTIONS, ...SUBORDINATING_CONJUNCTIONS]);
-
-const INTERJECTIONS = new Set([
-  'oh', 'ah', 'alas', 'hey', 'whoa', 'hush', 'hark', 'bravo', 'lo', 'behold', 'wow', 'ugh', 'oops',
-]);
-
-const NEGATIONS = new Set(['not', 'never', 'no', 'neither', "n't", 'cannot']);
+function getClosedClassGrammar(lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon()): ClosedClassGrammarSets {
+  return lexicon.getClosedClassGrammarSets();
+}
 
 const SPEECH_CUE_VERBS = new Set([
   'said', 'says', 'shouted', 'shouts', 'whispered', 'whispers', 'asked', 'asks',
@@ -641,22 +611,23 @@ export function segmentProseSentences(text: string): string[] {
   return sentences;
 }
 
-function restoreSilentE(stem: string): string | null {
+function restoreSilentE(stem: string, lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon()): string | null {
   if (!stem) return null;
   const withE = `${stem}e`;
   const mapped = lookupVerbLemma(withE);
   if (mapped) return mapped;
-  const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(withE);
+  const lex = lexicon.lookupLemmaAndPos(withE);
   if (lex && lex.pos === 'VERB') return lex.lemma;
   if (/(?:iz|as|os|iv|at|us|par|volv|cis|vis|pos|quir)$/.test(stem)) return withE;
   return null;
 }
 
-export function lemmatizeVerb(word: string): string {
+export function lemmatizeVerb(word: string, options?: { lexicon?: YggdrasilLexicalGraph }): string {
+  const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
   const lower = word.toLowerCase().replace(/[^a-z]/g, '');
   const mapped = lookupVerbLemma(lower);
   if (mapped) return mapped;
-  const lexHit = getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower);
+  const lexHit = lexicon.lookupLemmaAndPos(lower);
   if (lexHit && lexHit.pos === 'VERB') return lexHit.lemma;
   if (lower.endsWith('ied') && lower.length > 4) return `${lower.slice(0, -3)}y`;
   if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`;
@@ -665,11 +636,11 @@ export function lemmatizeVerb(word: string): string {
     if (stem.length >= 2 && stem[stem.length - 1] === stem[stem.length - 2] && !/[aeiou]/.test(stem[stem.length - 1])) {
       stem = stem.slice(0, -1);
     }
-    return restoreSilentE(stem) ?? stem;
+    return restoreSilentE(stem, lexicon) ?? stem;
   }
   if (lower.endsWith('ing') && lower.length > 5) {
     const stem = lower.slice(0, -3);
-    return restoreSilentE(stem) ?? stem;
+    return restoreSilentE(stem, lexicon) ?? stem;
   }
   // theorizes/realizes/compares keep the e. buzzes/passes/goes drop es.
   if (lower.endsWith('es') && lower.length > 4) {
@@ -680,9 +651,13 @@ export function lemmatizeVerb(word: string): string {
   return lower;
 }
 
-function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
+function looksLikeVerb(
+  lower: string,
+  prevToken?: LinguisticToken,
+  lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon(),
+): boolean {
   if (lookupVerbLemma(lower) || SPEECH_CUE_VERBS.has(lower)) return true;
-  if (getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower)?.pos === 'VERB') return true;
+  if (lexicon.lookupLemmaAndPos(lower)?.pos === 'VERB') return true;
   if (prevToken && (prevToken.pos === 'AUX' || prevToken.lower === 'to')) return true;
   if (
     (lower.endsWith('ed') || lower.endsWith('ing') || lower.endsWith('ize') || lower.endsWith('izes') || lower.endsWith('ises') || lower.endsWith('ates') || lower.endsWith('ifies')) &&
@@ -694,9 +669,9 @@ function looksLikeVerb(lower: string, prevToken?: LinguisticToken): boolean {
   return false;
 }
 
-function looksLikeAdjective(lower: string): boolean {
+function looksLikeAdjective(lower: string, lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon()): boolean {
   if (COMMON_ADJECTIVES.has(lower)) return true;
-  if (getDefaultYggdrasilLexicon().lookupLemmaAndPos(lower)?.pos === 'ADJ') return true;
+  if (lexicon.lookupLemmaAndPos(lower)?.pos === 'ADJ') return true;
   if (
     lower.endsWith('ous') ||
     lower.endsWith('ful') ||
@@ -728,10 +703,11 @@ function uPhrase(maxExtraWords: number): string {
   return `${UWORD}(?:\\s+${UWORD}){0,${maxExtraWords}}`;
 }
 
-export function tagSentencePOS(sentence: string): LinguisticToken[] {
+export function tagSentencePOS(sentence: string, options?: { lexicon?: YggdrasilLexicalGraph }): LinguisticToken[] {
   const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[\p{L}\p{M}0-9_'’-]+|[.,!?;:"“”()]/gu) || [];
   const tokens: LinguisticToken[] = [];
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
+  const grammar = getClosedClassGrammar(lexicon);
 
   for (let i = 0; i < rawMatches.length; i++) {
     const raw = rawMatches[i];
@@ -762,31 +738,26 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
     } else if (raw.startsWith('[[') && raw.endsWith(']]')) {
       pos = 'PROPN';
     } else if (
-      (prevWasBoundary && (nextRaw === '!' || nextRaw === ',') && (INTERJECTIONS.has(lower) || lexProfile?.pos === 'INTJ')) ||
+      (prevWasBoundary && (nextRaw === '!' || nextRaw === ',') && (grammar.interjections.has(lower) || lexProfile?.pos === 'INTJ')) ||
       (lexProfile?.pos === 'INTJ' && !detOrAdjBefore)
     ) {
       pos = 'INTJ';
-    } else if (DETERMINERS.has(lower) || (lexProfile?.pos === 'DET' && !isCap)) {
+    } else if (grammar.determiners.has(lower) || (lexProfile?.pos === 'DET' && !isCap)) {
       pos = 'DET';
-    } else if (
-      PRONOUNS_SUBJECT.has(lower) ||
-      PRONOUNS_OBJECT.has(lower) ||
-      PRONOUNS_POSSESSIVE.has(lower) ||
-      (lexProfile?.pos === 'PRON' && !isCap)
-    ) {
+    } else if (grammar.pronounsAll.has(lower) || (lexProfile?.pos === 'PRON' && !isCap)) {
       pos = 'PRON';
-    } else if (AUXILIARIES.has(lower)) {
+    } else if (grammar.auxiliaries.has(lower)) {
       pos = 'AUX';
-    } else if (PREPOSITIONS.has(lower) || (lexProfile?.pos === 'ADP' && !detOrAdjBefore && !(isCap && !prevWasBoundary))) {
+    } else if (grammar.prepositions.has(lower) || (lexProfile?.pos === 'ADP' && !detOrAdjBefore && !(isCap && !prevWasBoundary))) {
       pos = 'ADP';
     } else if (
-      SUBORDINATING_CONJUNCTIONS.has(lower) ||
+      grammar.subordinatingConjunctions.has(lower) ||
       (lexProfile?.pos === 'CONJ' && lexSyn?.tags.includes('subordinating'))
     ) {
       pos = 'SCONJ';
-    } else if (COORDINATING_CONJUNCTIONS.has(lower) || lexProfile?.pos === 'CONJ') {
+    } else if (grammar.coordinatingConjunctions.has(lower) || lexProfile?.pos === 'CONJ') {
       pos = 'CCONJ';
-    } else if (NEGATIONS.has(lower)) {
+    } else if (grammar.negations.has(lower)) {
       pos = 'PART';
     } else if (lexProfile?.pos === 'ADV' && !detOrAdjBefore && !(isCap && !prevWasBoundary)) {
       pos = 'ADV';
@@ -798,19 +769,19 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
       pos = 'VERB';
     } else if (lexProfile?.pos === 'ADJ' && !isCap) {
       pos = 'ADJ';
-    } else if (looksLikeVerb(lower, prev) && !(isCap && i > 0 && prev?.pos === 'DET') && !detOrAdjBefore) {
+    } else if (looksLikeVerb(lower, prev, lexicon) && !(isCap && i > 0 && prev?.pos === 'DET') && !detOrAdjBefore) {
       pos = 'VERB';
-    } else if (INTERJECTIONS.has(lower) && (nextRaw === '!' || prevWasBoundary)) {
+    } else if (grammar.interjections.has(lower) && (nextRaw === '!' || prevWasBoundary)) {
       pos = 'INTJ';
     } else if (isCap && (i > 0 || !STOP_SENTENCE_STARTERS.has(clean))) {
       pos = 'PROPN';
-    } else if (looksLikeAdjective(lower)) {
+    } else if (looksLikeAdjective(lower, lexicon)) {
       pos = 'ADJ';
     } else if (lexProfile?.pos === 'NOUN') {
       pos = 'NOUN';
     } else if (lexHit) {
       if (lexHit.pos === 'CONJ') {
-        pos = SUBORDINATING_CONJUNCTIONS.has(lower) ? 'SCONJ' : 'CCONJ';
+        pos = grammar.subordinatingConjunctions.has(lower) ? 'SCONJ' : 'CCONJ';
       } else {
         pos = lexHit.pos as POSCategory;
       }
@@ -822,7 +793,7 @@ export function tagSentencePOS(sentence: string): LinguisticToken[] {
       pos === 'VERB'
         ? lexProfile?.pos === 'VERB'
           ? lexProfile.lemma
-          : lemmatizeVerb(lower)
+          : lemmatizeVerb(lower, { lexicon })
         : lexProfile
           ? lexProfile.lemma
           : lower;
@@ -1335,7 +1306,7 @@ export function extractSubjectVerbObjectTriples(
       let subjectText = '';
       const subjLower = tokens[subjEnd].lower;
       if (
-        (tokens[subjEnd].pos === 'PRON' && PRONOUNS_SUBJECT.has(subjLower)) ||
+        (tokens[subjEnd].pos === 'PRON' && getClosedClassGrammar().pronounsSubject.has(subjLower)) ||
         ['it', 'this', 'that', 'these', 'those'].includes(subjLower)
       ) {
         subjectText = corefMap.get(sIdx) || '';
@@ -1893,12 +1864,14 @@ export function isJunkEntityName(name: string): boolean {
     longTokens += 1;
   }
   if (longTokens === 0) return true;
+  const closedGrammar = getClosedClassGrammar();
   const finite = words.some((word, idx) => {
     const token = word.toLowerCase().replace(/[^a-z]/g, '');
     if (!token || token.length < 3) return false;
     if (CONCEPT_NAME_WORDS.has(token)) return false;
+    const lexEntry = getDefaultYggdrasilLexicon().lookupLemmaAndPos(token);
     const verbish = Boolean(lookupVerbLemma(token))
-      || getDefaultYggdrasilLexicon().lookupLemmaAndPos(token)?.pos === 'VERB'
+      || (lexEntry?.pos === 'VERB' && !closedGrammar.auxiliaries.has(token))
       || /^(?:used|use|refers|refer|thought|think|says|said|learn|learned|reached|reach|rang|rings)$/.test(token);
     if (!verbish) return false;
     if (idx < words.length - 1 && (token.endsWith('ed') || token.endsWith('ing'))) return false;
@@ -1951,7 +1924,7 @@ function looksLikeBareSurname(name: string): boolean {
   if (!startsWithCapital(clean)) return false;
   if (clean.length < 3) return false;
   const lex = getDefaultYggdrasilLexicon().lookupLemmaAndPos(low);
-  if (lex && (lex.pos === 'NOUN' || lex.pos === 'ADJ' || lex.pos === 'VERB')) return false;
+  if (lex && (lex.pos === 'NOUN' || lex.pos === 'ADJ' || (lex.pos === 'VERB' && !getClosedClassGrammar().auxiliaries.has(low)))) return false;
   return true;
 }
 

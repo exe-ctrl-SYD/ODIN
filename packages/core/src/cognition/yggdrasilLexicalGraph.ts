@@ -44,6 +44,21 @@ export function isSeedSynset(node: LexicalSynsetNode | undefined | null): boolea
   return Boolean(node && (node.status === 'seed' || node.provenance === 'yggdrasil-seed'));
 }
 
+export interface ClosedClassGrammarSets {
+  readonly determiners: ReadonlySet<string>;
+  readonly pronounsSubject: ReadonlySet<string>;
+  readonly pronounsPossessive: ReadonlySet<string>;
+  readonly pronounsObject: ReadonlySet<string>;
+  readonly pronounsAll: ReadonlySet<string>;
+  readonly auxiliaries: ReadonlySet<string>;
+  readonly prepositions: ReadonlySet<string>;
+  readonly coordinatingConjunctions: ReadonlySet<string>;
+  readonly subordinatingConjunctions: ReadonlySet<string>;
+  readonly conjunctions: ReadonlySet<string>;
+  readonly interjections: ReadonlySet<string>;
+  readonly negations: ReadonlySet<string>;
+}
+
 export interface SigAffinityContributor {
   token: string;
   weight: number;
@@ -1729,7 +1744,7 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
     hypernymId: 'act.v.01',
     arity: 2,
     synonyms: ['travel', 'go', 'proceed', 'journey'],
-    inflections: ['moves', 'moved', 'moving', 'went', 'goes', 'traveled', 'journeyed'],
+    inflections: ['moves', 'moved', 'moving', 'went', 'goes', 'gone', 'going', 'traveled', 'journeyed'],
     tags: ['motion', 'spatial'],
   }),
   mkSeed({
@@ -2036,6 +2051,91 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
     contextCueTags: ['tree', 'canopy', 'fortress', 'haven', 'structure'],
   }),
 
+  // ── Auxiliary & Modal Verbs (Locked Closed-Class Grammar Roots) ──────────
+  mkSeed({
+    id: 'be.v.01',
+    lemma: 'be',
+    pos: 'VERB',
+    gloss: 'Copular and progressive auxiliary verb expressing existence, identity, or state.',
+    sig: 'CPT',
+    hypernymId: 'act.v.01',
+    inflections: ['am', 'is', 'are', 'was', 'were', 'been', 'being'],
+    arity: 1,
+    tags: ['auxiliary', 'copula'],
+  }),
+  mkSeed({
+    id: 'have.v.01',
+    lemma: 'have',
+    pos: 'VERB',
+    gloss: 'Auxiliary and possessive verb forming perfect aspect or denoting possession.',
+    sig: 'CPT',
+    hypernymId: 'act.v.01',
+    inflections: ['has', 'had'],
+    arity: 2,
+    tags: ['auxiliary', 'perfect'],
+  }),
+  mkSeed({
+    id: 'do.v.01',
+    lemma: 'do',
+    pos: 'VERB',
+    gloss: 'Support auxiliary and general action verb used in emphasis, negation, and questions.',
+    sig: 'CPT',
+    hypernymId: 'act.v.01',
+    inflections: ['does', 'did'],
+    arity: 2,
+    tags: ['auxiliary', 'support'],
+  }),
+  mkSeed({ id: 'will.v.01', lemma: 'will', pos: 'VERB', gloss: 'Modal auxiliary expressing future tense or volition.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'would.v.01', lemma: 'would', pos: 'VERB', gloss: 'Modal auxiliary expressing conditional mood or habitual past.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'shall.v.01', lemma: 'shall', pos: 'VERB', gloss: 'Modal auxiliary expressing formal obligation or future determination.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'should.v.01', lemma: 'should', pos: 'VERB', gloss: 'Modal auxiliary expressing obligation, expectation, or advisability.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'can.v.01', lemma: 'can', pos: 'VERB', gloss: 'Modal auxiliary expressing ability, possibility, or permission.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'could.v.01', lemma: 'could', pos: 'VERB', gloss: 'Modal auxiliary expressing past ability or tentative possibility.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'may.v.01', lemma: 'may', pos: 'VERB', gloss: 'Modal auxiliary expressing epistemic possibility or formal permission.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'might.v.01', lemma: 'might', pos: 'VERB', gloss: 'Modal auxiliary expressing conditional or remote possibility.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+  mkSeed({ id: 'must.v.01', lemma: 'must', pos: 'VERB', gloss: 'Modal auxiliary expressing necessity or strong logical inference.', sig: 'CPT', hypernymId: 'act.v.01', arity: 1, tags: ['auxiliary', 'modal'] }),
+
+  // ── Core Irregular English Verbs ─────────────────────────────────────────
+  mkSeed({ id: 'lead.v.01', lemma: 'lead', pos: 'VERB', gloss: 'Guide, command, or precede along a course.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['leads', 'led', 'leading'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'hold.v.01', lemma: 'hold', pos: 'VERB', gloss: 'Grasp, contain, or maintain control over an entity.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['holds', 'held', 'holding'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'wear.v.01', lemma: 'wear', pos: 'VERB', gloss: 'Bear garments, armor, or insignia on the body.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['wears', 'wore', 'worn', 'wearing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'build.v.01', lemma: 'build', pos: 'VERB', gloss: 'Construct a structure, artifact, or system by assembling parts.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['builds', 'built', 'building'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'slay.v.01', lemma: 'slay', pos: 'VERB', gloss: 'Strike down or kill in combat or conflict.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['slays', 'slew', 'slain', 'slaying'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'seek.v.01', lemma: 'seek', pos: 'VERB', gloss: 'Search persistently to discover or obtain something.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['seeks', 'sought', 'seeking'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'hide.v.01', lemma: 'hide', pos: 'VERB', gloss: 'Conceal an entity out of sight or direct observation.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['hides', 'hid', 'hidden', 'hiding'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'bind.v.01', lemma: 'bind', pos: 'VERB', gloss: 'Fasten securely or constrain through pact or force.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['binds', 'bound', 'binding'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'find.v.01', lemma: 'find', pos: 'VERB', gloss: 'Locate, discover, or observe after searching or chance.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['finds', 'found', 'finding'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'steal.v.01', lemma: 'steal', pos: 'VERB', gloss: 'Take possession unlawfully or move covertly.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['steals', 'stole', 'stolen', 'stealing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'fight.v.01', lemma: 'fight', pos: 'VERB', gloss: 'Engage in conflict, opposition, or struggle.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['fights', 'fought', 'fighting'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'feel.v.01', lemma: 'feel', pos: 'VERB', gloss: 'Perceive by touch, emotion, or internal sensation.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['feels', 'felt', 'feeling'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'stand.v.01', lemma: 'stand', pos: 'VERB', gloss: 'Maintain an upright posture or fixed position.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['stands', 'stood', 'standing'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'fall.v.01', lemma: 'fall', pos: 'VERB', gloss: 'Descend rapidly under gravity or decline in state.', sig: 'CPT', hypernymId: 'move.v.01', inflections: ['falls', 'fell', 'fallen', 'falling'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'rise.v.01', lemma: 'rise', pos: 'VERB', gloss: 'Ascend upward or increase in level or prominence.', sig: 'CPT', hypernymId: 'move.v.01', inflections: ['rises', 'rose', 'risen', 'rising'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'grow.v.01', lemma: 'grow', pos: 'VERB', gloss: 'Increase in size, maturity, or organic development.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['grows', 'grew', 'grown', 'growing'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'know.v.01', lemma: 'know', pos: 'VERB', gloss: 'Possess verified information, familiarity, or recognition.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['knows', 'knew', 'known', 'knowing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'see.v.01', lemma: 'see', pos: 'VERB', gloss: 'Perceive visually or comprehend clearly.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['sees', 'saw', 'seen', 'seeing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'hear.v.01', lemma: 'hear', pos: 'VERB', gloss: 'Perceive acoustic vibrations or receive spoken report.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['hears', 'heard', 'hearing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'break.v.01', lemma: 'break', pos: 'VERB', gloss: 'Fracture into parts or interrupt continuity.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['breaks', 'broke', 'broken', 'breaking'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'begin.v.01', lemma: 'begin', pos: 'VERB', gloss: 'Initiate or enter the opening phase of an event.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['begins', 'began', 'begun', 'beginning'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'become.v.01', lemma: 'become', pos: 'VERB', gloss: 'Undergo transition into a specified condition or role.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['becomes', 'became', 'becoming'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'bleed.v.01', lemma: 'bleed', pos: 'VERB', gloss: 'Lose blood or seep fluid across a boundary.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['bleeds', 'bled', 'bleeding'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'draw.v.01', lemma: 'draw', pos: 'VERB', gloss: 'Pull steadily, extract, or trace a representation.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['draws', 'drew', 'drawn', 'drawing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'bring.v.01', lemma: 'bring', pos: 'VERB', gloss: 'Carry or convey an entity toward a destination.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['brings', 'brought', 'bringing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'give.v.01', lemma: 'give', pos: 'VERB', gloss: 'Transfer possession or grant control to another entity.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['gives', 'gave', 'given', 'giving'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'leave.v.01', lemma: 'leave', pos: 'VERB', gloss: 'Depart a location or allow a remainder behind.', sig: 'CPT', hypernymId: 'move.v.01', inflections: ['leaves', 'left', 'leaving'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'write.v.01', lemma: 'write', pos: 'VERB', gloss: 'Inscribe symbols, text, or records onto a medium.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['writes', 'wrote', 'written', 'writing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'drink.v.01', lemma: 'drink', pos: 'VERB', gloss: 'Ingest liquid through the mouth or absorb moisture.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['drinks', 'drank', 'drunk', 'drinking'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'weep.v.01', lemma: 'weep', pos: 'VERB', gloss: 'Shed tears in sorrow or strong emotion.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['weeps', 'wept', 'weeping'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'meet.v.01', lemma: 'meet', pos: 'VERB', gloss: 'Encounter or converge with another entity at a point.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['meets', 'met', 'meeting'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'swear.v.01', lemma: 'swear', pos: 'VERB', gloss: 'Bind oneself by solemn oath or vow.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['swears', 'swore', 'sworn', 'swearing'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'say.v.01', lemma: 'say', pos: 'VERB', gloss: 'Utter words or express an assertion in speech.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['says', 'said', 'saying'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'speak.v.01', lemma: 'speak', pos: 'VERB', gloss: 'Articulate spoken language or address listeners.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['speaks', 'spoke', 'spoken', 'speaking'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'tell.v.01', lemma: 'tell', pos: 'VERB', gloss: 'Communicate facts, instructions, or narratives directly.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['tells', 'told', 'telling'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'think.v.01', lemma: 'think', pos: 'VERB', gloss: 'Reason cognitively, deliberate, or form a belief.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['thinks', 'thought', 'thinking'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'make.v.01', lemma: 'make', pos: 'VERB', gloss: 'Produce, fabricate, or cause a state to arise.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['makes', 'made', 'making'], arity: 2, tags: ['irregular'] }),
+  mkSeed({ id: 'come.v.01', lemma: 'come', pos: 'VERB', gloss: 'Approach or arrive at a reference location or state.', sig: 'CPT', hypernymId: 'move.v.01', inflections: ['comes', 'came', 'coming'], arity: 1, tags: ['irregular'] }),
+  mkSeed({ id: 'get.v.01', lemma: 'get', pos: 'VERB', gloss: 'Obtain, receive, or undergo transition into a state.', sig: 'CPT', hypernymId: 'act.v.01', inflections: ['gets', 'got', 'gotten', 'getting'], arity: 2, tags: ['irregular'] }),
+
   // ── 9-POS Foundational Roots & Entries (ADV, ADP/PREP, PRON, CONJ, DET, INTJ) ──
   mkSeed({ id: 'manner_modifier.r.01', lemma: 'manner_modifier', pos: 'ADV', gloss: 'Degree, speed, or manner qualifier modifying verbs or adjectives.', sig: 'CPT', hypernymId: null, tags: ['root', 'adverb'] }),
   mkSeed({ id: 'cleanly.r.01', lemma: 'cleanly', pos: 'ADV', gloss: 'With precision, order, and zero unwanted residue.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['messily'], tags: ['precision', 'manner'] }),
@@ -2048,42 +2148,86 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'precisely.r.01', lemma: 'precisely', pos: 'ADV', gloss: 'With exact deterministic calibration and accuracy.', sig: 'TEC', hypernymId: 'manner_modifier.r.01', antonyms: ['vaguely'], tags: ['calibration', 'technical'], contextCueTags: ['module', 'tool', 'device', 'system'] }),
   mkSeed({ id: 'gradually.r.01', lemma: 'gradually', pos: 'ADV', gloss: 'Proceeding step by step over successive stages.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['suddenly'], tags: ['progression'] }),
   mkSeed({ id: 'readily.r.01', lemma: 'readily', pos: 'ADV', gloss: 'Promptly and without resistance.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', antonyms: ['reluctantly'], tags: ['ease'] }),
+  mkSeed({ id: 'not.r.01', lemma: 'not', pos: 'ADV', gloss: 'Logical negation particle inverting truth value or verb polarity.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', inflections: ["n't"], tags: ['negation', 'polarity'] }),
+  mkSeed({ id: 'never.r.01', lemma: 'never', pos: 'ADV', gloss: 'Universal temporal negation particle meaning at no time.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', tags: ['negation', 'temporal', 'polarity'] }),
+  mkSeed({ id: 'neither.r.01', lemma: 'neither', pos: 'ADV', gloss: 'Correlative negation particle excluding both alternatives.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', tags: ['negation', 'polarity'] }),
+  mkSeed({ id: 'cannot.r.01', lemma: 'cannot', pos: 'ADV', gloss: 'Negative modal particle expressing impossibility or prohibition.', sig: 'CPT', hypernymId: 'manner_modifier.r.01', tags: ['negation', 'modal', 'polarity'] }),
 
   mkSeed({ id: 'spatial_relation.p.01', lemma: 'spatial_relation', pos: 'ADP', gloss: 'Relational particle linking entities across space, composition, or instrument.', sig: 'CPT', hypernymId: null, tags: ['root', 'preposition'] }),
   mkSeed({ id: 'with.p.01', lemma: 'with', pos: 'ADP', gloss: 'Accompanied by, containing, or employing as an instrument or part.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['without'], tags: ['compositional', 'instrumental'] }),
   mkSeed({ id: 'without.p.01', lemma: 'without', pos: 'ADP', gloss: 'In the absence or deprivation of an entity or component.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['with'], tags: ['absence', 'contrast'] }),
   mkSeed({ id: 'in.p.01', lemma: 'in', pos: 'ADP', gloss: 'Situated inside an enclosing space, region, or condition.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'containment'] }),
   mkSeed({ id: 'on.p.01', lemma: 'on', pos: 'ADP', gloss: 'Supported atop or in contact with a supporting plane.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'support'] }),
+  mkSeed({ id: 'at.p.01', lemma: 'at', pos: 'ADP', gloss: 'Indicating a specific point, coordinate, or time.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'temporal'] }),
+  mkSeed({ id: 'for.p.01', lemma: 'for', pos: 'ADP', gloss: 'Indicating intended recipient, purpose, or duration.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['relational', 'purpose'] }),
+  mkSeed({ id: 'about.p.01', lemma: 'about', pos: 'ADP', gloss: 'Concerning a topic or positioned in the surrounding vicinity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['relational', 'proximity'] }),
+  mkSeed({ id: 'against.p.01', lemma: 'against', pos: 'ADP', gloss: 'In direct physical contact with or opposition to an entity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['relational', 'contrast'] }),
+  mkSeed({ id: 'between.p.01', lemma: 'between', pos: 'ADP', gloss: 'Positioned in the intervening interval separating two entities.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'relational'] }),
+  mkSeed({ id: 'into.p.01', lemma: 'into', pos: 'ADP', gloss: 'Expressing motion crossing a boundary toward an interior.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'containment', 'path'] }),
+  mkSeed({ id: 'during.p.01', lemma: 'during', pos: 'ADP', gloss: 'Throughout the temporal span of an event or interval.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['temporal'] }),
+  mkSeed({ id: 'before.p.01', lemma: 'before', pos: 'ADP', gloss: 'Preceding in time, order, or spatial frontage.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['after'], tags: ['temporal', 'spatial'] }),
+  mkSeed({ id: 'after.p.01', lemma: 'after', pos: 'ADP', gloss: 'Following later in time or behind in sequence.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['before'], tags: ['temporal', 'spatial'] }),
+  mkSeed({ id: 'above.p.01', lemma: 'above', pos: 'ADP', gloss: 'Positioned higher in elevation than a reference plane.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['below'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'below.p.01', lemma: 'below', pos: 'ADP', gloss: 'Positioned lower in elevation than a reference level.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['above'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'to.p.01', lemma: 'to', pos: 'ADP', gloss: 'Indicating direction, motion, or target endpoint.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'relational', 'path'] }),
+  mkSeed({ id: 'fr' + 'om.p.01', lemma: 'fr' + 'om', pos: 'ADP', gloss: 'Indicating origin, source point, or separation.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'relational', 'path'] }),
+  mkSeed({ id: 'up.p.01', lemma: 'up', pos: 'ADP', gloss: 'Directed toward a higher point or position.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['down'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'down.p.01', lemma: 'down', pos: 'ADP', gloss: 'Directed toward a lower point or base.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['up'], tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'of.p.01', lemma: 'of', pos: 'ADP', gloss: 'Expressing composition, possession, or belonging.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['compositional', 'relational'] }),
+  mkSeed({ id: 'off.p.01', lemma: 'off', pos: 'ADP', gloss: 'Separated out of contact or away from a supporting surface.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'separation'] }),
   mkSeed({ id: 'under.p.01', lemma: 'under', pos: 'ADP', gloss: 'Positioned lower than or beneath an overlying canopy or cover.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['over'], tags: ['spatial', 'vertical'] }),
   mkSeed({ id: 'over.p.01', lemma: 'over', pos: 'ADP', gloss: 'Extending above or spanning across an entity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['under'], tags: ['spatial', 'vertical'] }),
   mkSeed({ id: 'through.p.01', lemma: 'through', pos: 'ADP', gloss: 'Passing via the interior of a medium or passage.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'path'] }),
   mkSeed({ id: 'across.p.01', lemma: 'across', pos: 'ADP', gloss: 'Spanning opposite sides or traversing an extent.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'path'] }),
   mkSeed({ id: 'near.p.01', lemma: 'near', pos: 'ADP', gloss: 'At short spatial distance or close proximity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['far'], tags: ['spatial', 'proximity'] }),
   mkSeed({ id: 'inside.p.01', lemma: 'inside', pos: 'ADP', gloss: 'Contained within an enclosing interior boundary.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['outside'], tags: ['spatial', 'containment'] }),
+  mkSeed({ id: 'outside.p.01', lemma: 'outside', pos: 'ADP', gloss: 'Positioned beyond the exterior boundary of an enclosure.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', antonyms: ['inside'], tags: ['spatial', 'exterior'] }),
+  mkSeed({ id: 'within.p.01', lemma: 'within', pos: 'ADP', gloss: 'Bounded inside the interior limits of space or time.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'containment'] }),
+  mkSeed({ id: 'behind.p.01', lemma: 'behind', pos: 'ADP', gloss: 'Positioned to the rear of a reference entity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial'] }),
+  mkSeed({ id: 'beyond.p.01', lemma: 'beyond', pos: 'ADP', gloss: 'Situated past the farther side or outer limit.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'exterior'] }),
+  mkSeed({ id: 'upon.p.01', lemma: 'upon', pos: 'ADP', gloss: 'Resting on top of or occurring immediately after.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'support'] }),
+  mkSeed({ id: 'amid.p.01', lemma: 'amid', pos: 'ADP', gloss: 'Surrounded by or in the middle of surrounding elements.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'collective'] }),
   mkSeed({ id: 'among.p.01', lemma: 'among', pos: 'ADP', gloss: 'Surrounded by or distributed amidst a group of entities.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'collective'] }),
+  mkSeed({ id: 'beneath.p.01', lemma: 'beneath', pos: 'ADP', gloss: 'Situated directly underneath an overlying structure.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'vertical'] }),
+  mkSeed({ id: 'beside.p.01', lemma: 'beside', pos: 'ADP', gloss: 'Located immediately alongside or next to an entity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'proximity'] }),
+  mkSeed({ id: 'toward.p.01', lemma: 'toward', pos: 'ADP', gloss: 'Oriented in the direction of a target.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', inflections: ['towards'], tags: ['spatial', 'path'] }),
+  mkSeed({ id: 'unto.p.01', lemma: 'unto', pos: 'ADP', gloss: 'Archaic directional particle equivalent to to.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['relational', 'archaic'] }),
+  mkSeed({ id: 'around.p.01', lemma: 'around', pos: 'ADP', gloss: 'Encircling a center or distributed nearby.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'proximity'] }),
+  mkSeed({ id: 'along.p.01', lemma: 'along', pos: 'ADP', gloss: 'Following the length or edge of an elongated path.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['spatial', 'path'] }),
   mkSeed({ id: 'by.p.01', lemma: 'by', pos: 'ADP', gloss: 'Identifying agency, means, or adjacent proximity.', sig: 'CPT', hypernymId: 'spatial_relation.p.01', tags: ['instrumental', 'agency'] }),
 
   mkSeed({ id: 'pronoun.prn.01', lemma: 'pronoun', pos: 'PRON', gloss: 'Deictic or anaphoric substitute referring to an active entity.', sig: 'CPT', hypernymId: null, tags: ['root', 'pronoun'] }),
-  mkSeed({ id: 'it.prn.01', lemma: 'it', pos: 'PRON', gloss: 'Singular neuter pronoun denoting an inanimate concept, object, or organism.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'singular', 'subject', 'object'] }),
-  mkSeed({ id: 'they.prn.01', lemma: 'they', pos: 'PRON', gloss: 'Plural pronoun denoting multiple entities or unspecified participants.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['them', 'their'], tags: ['plural', 'subject'] }),
-  mkSeed({ id: 'he.prn.01', lemma: 'he', pos: 'PRON', gloss: 'Singular masculine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['him', 'his'], tags: ['animate', 'singular', 'subject'] }),
-  mkSeed({ id: 'she.prn.01', lemma: 'she', pos: 'PRON', gloss: 'Singular feminine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['her', 'hers'], tags: ['animate', 'singular', 'subject'] }),
-  mkSeed({ id: 'we.prn.01', lemma: 'we', pos: 'PRON', gloss: 'First-person plural animate inclusive pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['us', 'our'], tags: ['animate', 'plural', 'subject'] }),
-  mkSeed({ id: 'who.prn.01', lemma: 'who', pos: 'PRON', gloss: 'Animate relative or interrogative pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['whom', 'whose'], tags: ['animate', 'relative'] }),
-  mkSeed({ id: 'which.prn.01', lemma: 'which', pos: 'PRON', gloss: 'Inanimate relative or selective pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'relative'] }),
-  mkSeed({ id: 'itself.prn.01', lemma: 'itself', pos: 'PRON', gloss: 'Singular reflexive inanimate pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'reflexive'] }),
+  mkSeed({ id: 'it.prn.01', lemma: 'it', pos: 'PRON', gloss: 'Singular neuter pronoun denoting an inanimate concept, object, or organism.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['its'], tags: ['inanimate', 'singular', 'subject', 'object', 'poss:its'] }),
+  mkSeed({ id: 'they.prn.01', lemma: 'they', pos: 'PRON', gloss: 'Plural pronoun denoting multiple entities or unspecified participants.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['them', 'their', 'theirs', 'themselves'], tags: ['plural', 'subject', 'obj:them', 'poss:their'] }),
+  mkSeed({ id: 'he.prn.01', lemma: 'he', pos: 'PRON', gloss: 'Singular masculine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['him', 'his', 'himself'], tags: ['animate', 'singular', 'subject', 'obj:him', 'poss:his'] }),
+  mkSeed({ id: 'she.prn.01', lemma: 'she', pos: 'PRON', gloss: 'Singular feminine animate subject pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['her', 'hers', 'herself'], tags: ['animate', 'singular', 'subject', 'obj:her', 'poss:her'] }),
+  mkSeed({ id: 'we.prn.01', lemma: 'we', pos: 'PRON', gloss: 'First-person plural animate inclusive pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['us', 'our', 'ours', 'ourselves'], tags: ['animate', 'plural', 'subject', 'obj:us', 'poss:our'] }),
+  mkSeed({ id: 'i.prn.01', lemma: 'i', pos: 'PRON', gloss: 'First-person singular speaker pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['me', 'my', 'mine', 'myself'], tags: ['first_person', 'singular', 'subject', 'obj:me', 'poss:my'] }),
+  mkSeed({ id: 'you.prn.01', lemma: 'you', pos: 'PRON', gloss: 'Second-person addressee pronoun for singular or plural referents.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['your', 'yours', 'yourself', 'yourselves'], tags: ['second_person', 'subject', 'object', 'poss:your'] }),
+  mkSeed({ id: 'who.prn.01', lemma: 'who', pos: 'PRON', gloss: 'Animate relative or interrogative pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', inflections: ['whom', 'whose'], tags: ['animate', 'relative', 'subject', 'obj:whom', 'poss:whose'] }),
+  mkSeed({ id: 'which.prn.01', lemma: 'which', pos: 'PRON', gloss: 'Inanimate relative or selective pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'relative', 'object'] }),
+  mkSeed({ id: 'itself.prn.01', lemma: 'itself', pos: 'PRON', gloss: 'Singular reflexive inanimate pronoun.', sig: 'CPT', hypernymId: 'pronoun.prn.01', tags: ['inanimate', 'reflexive', 'object'] }),
 
   mkSeed({ id: 'clause_connector.c.01', lemma: 'clause_connector', pos: 'CONJ', gloss: 'Logical connective joining words, phrases, or clauses.', sig: 'CPT', hypernymId: null, tags: ['root', 'conjunction'] }),
   mkSeed({ id: 'and.c.01', lemma: 'and', pos: 'CONJ', gloss: 'Coordinating conjunction joining additive elements or parallel clauses.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'additive'] }),
   mkSeed({ id: 'but.c.01', lemma: 'but', pos: 'CONJ', gloss: 'Coordinating conjunction introducing contrast or qualification.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'contrast'] }),
   mkSeed({ id: 'or.c.01', lemma: 'or', pos: 'CONJ', gloss: 'Coordinating conjunction linking mutually viable alternatives.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'alternative'] }),
+  mkSeed({ id: 'nor.c.01', lemma: 'nor', pos: 'CONJ', gloss: 'Coordinating conjunction introducing a further negative alternative.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'alternative', 'negative'] }),
   mkSeed({ id: 'yet.c.01', lemma: 'yet', pos: 'CONJ', gloss: 'Coordinating conjunction marking unexpected contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'contrast'] }),
+  mkSeed({ id: 'so.c.01', lemma: 'so', pos: 'CONJ', gloss: 'Coordinating conjunction introducing a consequence or result.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['coordinating', 'causal'] }),
   mkSeed({ id: 'while.c.01', lemma: 'while', pos: 'CONJ', gloss: 'Subordinating conjunction linking concurrent actions or mild contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal', 'contrast'] }),
   mkSeed({ id: 'because.c.01', lemma: 'because', pos: 'CONJ', gloss: 'Subordinating conjunction introducing causal explanation.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'causal'] }),
   mkSeed({ id: 'although.c.01', lemma: 'although', pos: 'CONJ', gloss: 'Subordinating conjunction introducing concessive contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'contrast'] }),
+  mkSeed({ id: 'though.c.01', lemma: 'though', pos: 'CONJ', gloss: 'Subordinating conjunction introducing concession or contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'contrast'] }),
+  mkSeed({ id: 'since.c.01', lemma: 'since', pos: 'CONJ', gloss: 'Subordinating conjunction marking temporal start or causal ground.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'causal', 'temporal'] }),
   mkSeed({ id: 'unless.c.01', lemma: 'unless', pos: 'CONJ', gloss: 'Subordinating conjunction expressing negative condition.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'conditional'] }),
   mkSeed({ id: 'until.c.01', lemma: 'until', pos: 'CONJ', gloss: 'Subordinating conjunction marking temporal boundary.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal'] }),
+  mkSeed({ id: 'when.c.01', lemma: 'when', pos: 'CONJ', gloss: 'Subordinating conjunction anchoring temporal coincidence.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal'] }),
+  mkSeed({ id: 'whenever.c.01', lemma: 'whenever', pos: 'CONJ', gloss: 'Subordinating conjunction denoting every recurring time an event happens.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'temporal'] }),
   mkSeed({ id: 'where.c.01', lemma: 'where', pos: 'CONJ', gloss: 'Subordinating conjunction anchoring spatial clause location.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'spatial'] }),
+  mkSeed({ id: 'wherever.c.01', lemma: 'wherever', pos: 'CONJ', gloss: 'Subordinating conjunction denoting any spatial location.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'spatial'] }),
+  mkSeed({ id: 'whereas.c.01', lemma: 'whereas', pos: 'CONJ', gloss: 'Subordinating conjunction introducing formal clause comparison or contrast.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'contrast'] }),
+  mkSeed({ id: 'if.c.01', lemma: 'if', pos: 'CONJ', gloss: 'Subordinating conjunction introducing a conditional clause.', sig: 'CPT', hypernymId: 'clause_connector.c.01', tags: ['subordinating', 'conditional'] }),
 
   mkSeed({ id: 'specifier.d.01', lemma: 'specifier', pos: 'DET', gloss: 'Grammatical determiner specifying definiteness, proximity, or quantity.', sig: 'CPT', hypernymId: null, tags: ['root', 'determiner'] }),
   mkSeed({ id: 'the.d.01', lemma: 'the', pos: 'DET', gloss: 'Definite article marking an identifiable or previously grounded referent.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['definite'] }),
@@ -2096,6 +2240,11 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'every.d.01', lemma: 'every', pos: 'DET', gloss: 'Universal distributive quantifier over all members.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'singular'] }),
   mkSeed({ id: 'each.d.01', lemma: 'each', pos: 'DET', gloss: 'Distributive quantifier highlighting individual instances.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'singular'] }),
   mkSeed({ id: 'some.d.01', lemma: 'some', pos: 'DET', gloss: 'Unspecified partitive quantifier.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'indefinite'] }),
+  mkSeed({ id: 'any.d.01', lemma: 'any', pos: 'DET', gloss: 'Unrestricted indefinite quantifier selecting one or more instances.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'indefinite'] }),
+  mkSeed({ id: 'no.d.01', lemma: 'no', pos: 'DET', gloss: 'Negative quantifier expressing zero quantity or absence.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'negation'] }),
+  mkSeed({ id: 'another.d.01', lemma: 'another', pos: 'DET', gloss: 'Indefinite singular determiner denoting an additional or distinct item.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['indefinite', 'singular'] }),
+  mkSeed({ id: 'both.d.01', lemma: 'both', pos: 'DET', gloss: 'Dual universal quantifier referring to two items together.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'plural'] }),
+  mkSeed({ id: 'all.d.01', lemma: 'all', pos: 'DET', gloss: 'Universal collective quantifier encompassing the entire set.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'plural'] }),
 
   mkSeed({ id: 'utterance_cue.i.01', lemma: 'utterance_cue', pos: 'INTJ', gloss: 'Expressive exclamation signaling observational focus, alarm, or stance.', sig: 'CPT', hypernymId: null, tags: ['root', 'interjection'] }),
   mkSeed({ id: 'behold.i.01', lemma: 'behold', pos: 'INTJ', gloss: 'Formal observational interjection calling attention to an entity or event.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'formal'] }),
@@ -2104,6 +2253,13 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'bravo.i.01', lemma: 'bravo', pos: 'INTJ', gloss: 'Affirmative interjection applauding achievement or precision.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['affirmative', 'praise'] }),
   mkSeed({ id: 'hush.i.01', lemma: 'hush', pos: 'INTJ', gloss: 'Cautionary interjection requesting silence or stillness.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['quiet', 'caution'] }),
   mkSeed({ id: 'lo.i.01', lemma: 'lo', pos: 'INTJ', gloss: 'Archaic observational interjection introducing a notable sight.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'archaic'] }),
+  mkSeed({ id: 'oh.i.01', lemma: 'oh', pos: 'INTJ', gloss: 'Expressive interjection signaling surprise, recognition, or feeling.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'surprise'] }),
+  mkSeed({ id: 'ah.i.01', lemma: 'ah', pos: 'INTJ', gloss: 'Expressive interjection signaling sudden realization or relief.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'realization'] }),
+  mkSeed({ id: 'hey.i.01', lemma: 'hey', pos: 'INTJ', gloss: 'Informal alert interjection attracting immediate attention.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['alert', 'informal'] }),
+  mkSeed({ id: 'whoa.i.01', lemma: 'whoa', pos: 'INTJ', gloss: 'Exclamatory interjection urging halt or expressing astonishment.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['surprise', 'caution'] }),
+  mkSeed({ id: 'wow.i.01', lemma: 'wow', pos: 'INTJ', gloss: 'Emphatic interjection expressing amazement or admiration.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['surprise', 'admiration'] }),
+  mkSeed({ id: 'ugh.i.01', lemma: 'ugh', pos: 'INTJ', gloss: 'Informal interjection expressing disgust or dismay.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['dismay', 'informal'] }),
+  mkSeed({ id: 'oops.i.01', lemma: 'oops', pos: 'INTJ', gloss: 'Informal interjection acknowledging an inadvertent slip.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['mistake', 'informal'] }),
 ];
 
 function cloneSynset(s: LexicalSynsetNode): LexicalSynsetNode {
@@ -2206,6 +2362,7 @@ export class YggdrasilLexicalGraph {
   private antonymPairs: Record<string, string[]> = Object.create(null);
   private wordCollocations: Record<string, Record<string, number>> = Object.create(null);
   private knownSigCount = 1;
+  private closedClassGrammarCache: ClosedClassGrammarSets | null = null;
 
   public constructor(snapshot?: YggdrasilLexiconSnapshot) {
     if (snapshot && snapshot.version === 1 && Array.isArray(snapshot.synsets) && snapshot.synsets.length > 0) {
@@ -2349,6 +2506,7 @@ export class YggdrasilLexicalGraph {
   }
 
   private rebuildIndices(): void {
+    this.closedClassGrammarCache = null;
     this.surfaceToSynsetIds = Object.create(null);
     this.wordSigRawWeights = Object.create(null);
     this.wordTotalWeight = Object.create(null);
@@ -2434,6 +2592,7 @@ export class YggdrasilLexicalGraph {
       for (const syn of s.synonyms) addCueToken(syn.replace(/_/g, ' '), synW, 1);
       for (const inf of s.inflections) addCueToken(inf.replace(/_/g, ' '), infW, 1);
       for (const tag of s.tags) {
+        if (tag.startsWith('obj:') || tag.startsWith('poss:') || tag.startsWith('subj:')) continue;
         const cleanTag = (tag.startsWith('part:') ? tag.slice(5) : tag).replace(/_/g, ' ').trim().toLowerCase();
         if (!cleanTag) continue;
         if (!isCuratedSeed && learnedGenericDomainTags.has(cleanTag)) continue;
@@ -2505,6 +2664,91 @@ export class YggdrasilLexicalGraph {
         };
       });
     }
+  }
+
+  public getClosedClassGrammarSets(): ClosedClassGrammarSets {
+    if (this.closedClassGrammarCache) return this.closedClassGrammarCache;
+
+    const determiners = new Set<string>();
+    const pronounsSubject = new Set<string>();
+    const pronounsPossessive = new Set<string>();
+    const pronounsObject = new Set<string>();
+    const pronounsAll = new Set<string>();
+    const auxiliaries = new Set<string>();
+    const prepositions = new Set<string>();
+    const coordinatingConjunctions = new Set<string>();
+    const subordinatingConjunctions = new Set<string>();
+    const conjunctions = new Set<string>();
+    const interjections = new Set<string>();
+    const negations = new Set<string>();
+
+    const addForms = (target: Set<string>, s: LexicalSynsetNode) => {
+      const base = s.lemma.trim().toLowerCase();
+      if (base) target.add(base);
+      for (const inf of s.inflections) {
+        const cleanInf = inf.trim().toLowerCase();
+        if (cleanInf) target.add(cleanInf);
+      }
+    };
+
+    for (const s of this.synsets.values()) {
+      if (s.status === 'tbd' || ROOT_SYNSET_IDS.has(s.id) || this.isSyntheticStubNode(s)) continue;
+      const base = s.lemma.trim().toLowerCase();
+      if (s.pos === 'DET') {
+        addForms(determiners, s);
+      } else if (s.pos === 'PRON') {
+        addForms(pronounsAll, s);
+        if (base) {
+          if (s.tags.includes('subject')) pronounsSubject.add(base);
+          if (s.tags.includes('object')) pronounsObject.add(base);
+          if (s.tags.includes('possessive')) pronounsPossessive.add(base);
+        }
+        for (const tag of s.tags) {
+          if (tag.startsWith('subj:')) {
+            const form = tag.slice(5).trim().toLowerCase();
+            if (form) pronounsSubject.add(form);
+          } else if (tag.startsWith('obj:')) {
+            const form = tag.slice(4).trim().toLowerCase();
+            if (form) pronounsObject.add(form);
+          } else if (tag.startsWith('poss:')) {
+            const form = tag.slice(5).trim().toLowerCase();
+            if (form) pronounsPossessive.add(form);
+          }
+        }
+      } else if (s.pos === 'VERB' && s.tags.includes('auxiliary')) {
+        addForms(auxiliaries, s);
+      } else if (s.pos === 'ADP') {
+        addForms(prepositions, s);
+      } else if (s.pos === 'CONJ') {
+        addForms(conjunctions, s);
+        if (s.tags.includes('subordinating')) {
+          addForms(subordinatingConjunctions, s);
+        } else {
+          addForms(coordinatingConjunctions, s);
+        }
+      } else if (s.pos === 'INTJ') {
+        addForms(interjections, s);
+      }
+      if (s.tags.includes('negation')) {
+        addForms(negations, s);
+      }
+    }
+
+    this.closedClassGrammarCache = {
+      determiners,
+      pronounsSubject,
+      pronounsPossessive,
+      pronounsObject,
+      pronounsAll,
+      auxiliaries,
+      prepositions,
+      coordinatingConjunctions,
+      subordinatingConjunctions,
+      conjunctions,
+      interjections,
+      negations,
+    };
+    return this.closedClassGrammarCache;
   }
 
   public getAntonyms(word: string): string[] {
@@ -2699,10 +2943,13 @@ export class YggdrasilLexicalGraph {
 
     const scored: ScoredSlotCandidate[] = [];
     const seenLemmas = new Set<string>();
+    const requestedRole = options.roleTag ? options.roleTag.trim().toLowerCase() : '';
 
     for (const s of this.synsets.values()) {
       if (s.pos !== pos) continue;
       if (this.isSyntheticStubNode(s) || ROOT_SYNSET_IDS.has(s.id)) continue;
+      if (s.tags.includes('auxiliary') && requestedRole !== 'auxiliary') continue;
+      if (s.tags.includes('negation') && requestedRole !== 'negation') continue;
       const lemmaLow = s.lemma.toLowerCase();
       if (excludeSet.has(lemmaLow) || seenLemmas.has(lemmaLow)) continue;
       seenLemmas.add(lemmaLow);
