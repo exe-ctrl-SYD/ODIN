@@ -10,6 +10,12 @@ import v8 from 'node:v8';
 import readline from 'node:readline';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  JOB_YIELD_MS,
+  JobStoppedError,
+  createJobRunner,
+  yieldEventLoop,
+} from './jobRunner.mjs';
 
 import {
   ALL_NINE_LEXICAL_POS,
@@ -946,6 +952,21 @@ function stopWhisperAutoRunner(reason = '') {
   if (reason) whisperRunner.pauseReason = String(reason);
   stopSleepCycleRunner(reason);
 }
+
+const jobs = createJobRunner({
+  onStopSleep: (reason) => {
+    if (sleepCycleRunner.running) stopSleepCycleRunner(reason);
+  },
+});
+const {
+  getJobSnapshot,
+  startActiveJob,
+  updateActiveJob,
+  finishActiveJob,
+  requestStopActiveJob,
+  analyzeProseOffThread,
+} = jobs;
+const rejectIfJobActive = (res) => jobs.rejectIfJobActive(res, sendJson);
 
 function createCleanVaultSession() {
   stopWhisperAutoRunner();
@@ -2131,7 +2152,12 @@ async function rollbackIngestBatch(actor, batchId, createdNuids) {
   return undone;
 }
 
-async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest' } = {}) {
+async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest', manageJob = true } = {}) {
+  const runningJob = jobs.getActiveJob();
+  const ownsJob = manageJob && !runningJob;
+  const job = ownsJob
+    ? startActiveJob('ingest', 'reading_text', { message: `Ingesting ${String(sourceDoc ?? 'ingest')}` })
+    : runningJob;
   const startEpoch = sessionEpoch;
   const startEngine = state.engine;
   const cleanSourceDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
@@ -2142,10 +2168,39 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
   const updatedNuids = [];
   let arenaMark = null;
   let beliefsWritten = 0;
+  let linkedSvoCount = 0;
+  let lastYieldAt = Date.now();
+  const checkStop = () => {
+    if (job?.stopRequested) throw new JobStoppedError('Ingest stopped by user');
+    if (sessionEpoch !== startEpoch || state.engine !== startEngine) {
+      throw new Error('Ingest aborted because workspace session switched.');
+    }
+  };
+  const maybeYield = async (phase) => {
+    checkStop();
+    if (Date.now() - lastYieldAt < JOB_YIELD_MS) return;
+    updateActiveJob(job, { phase, cardsSoFar: createdNuids.length + updatedNuids.length, linksSoFar: linkedSvoCount });
+    await yieldEventLoop();
+    lastYieldAt = Date.now();
+    checkStop();
+  };
   try {
-    let analyzed = rawText.length > 16000
-      ? analyzeLargeProseInChunks(rawText, { maxChunkChars: 16000, sourceDoc: cleanSourceDoc })
-      : analyzeProseWithTextacy(rawText, { sourceDoc: cleanSourceDoc });
+    let analyzed;
+    if (rawText.length > 4000) {
+      analyzed = await analyzeProseOffThread(rawText, {
+        maxChunkChars: 16000,
+        sourceDoc: cleanSourceDoc,
+        job,
+        onProgress: (info) => {
+          updateActiveJob(job, { phase: 'reading_text', chunksDone: info.chunksDone, totalChunks: info.totalChunks });
+        },
+      });
+    } else {
+      await yieldEventLoop();
+      analyzed = analyzeProseWithTextacy(rawText, { sourceDoc: cleanSourceDoc });
+    }
+    checkStop();
+    lastYieldAt = Date.now();
     const entities = analyzed.entities ?? [];
     const triples = analyzed.svoTriples ?? [];
     const sentenceCount = analyzed.sentenceCount ?? 0;
@@ -2161,10 +2216,11 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
     };
 
     const failAfter = Number(process.env.ODIN_INGEST_FAIL_AFTER ?? '');
-    let createdSinceYield = 0;
     const batchNuids = new Set();
     const aliasIndex = buildMentionAliasIndex(world);
+    updateActiveJob(job, { phase: 'creating_cards' });
     for (const ent of entities) {
+      await maybeYield('creating_cards');
       if (!ent?.name || isJunkEntityName(ent.name)) continue;
       const evidence = ingestEvidenceLine(ent);
       const fields = ingestCardFields(ent, cleanSourceDoc);
@@ -2238,16 +2294,8 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       noteMentionAliases(actor, batchId, nuid, decision.forms, decision.scope, aliasIndex, world);
       batchNuids.add(nuid);
       createdNuids.push(nuid);
-      createdSinceYield += 1;
       if (Number.isFinite(failAfter) && failAfter > 0 && createdNuids.length >= failAfter) {
         throw new Error(`Ingest stopped after ${createdNuids.length} cards`);
-      }
-      if (createdSinceYield >= 200) {
-        createdSinceYield = 0;
-        await new Promise((resolve) => setImmediate(resolve));
-        if (sessionEpoch !== startEpoch || state.engine !== startEngine) {
-          throw new Error('Ingest aborted because workspace session switched.');
-        }
       }
     }
 
@@ -2296,8 +2344,9 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       return nuid;
     };
 
-    let linkedSvoCount = 0;
+    updateActiveJob(job, { phase: 'linking_ideas' });
     for (const svo of triples) {
+      await maybeYield('linking_ideas');
       const srcNuid = ensureEndpoint(svo.subject, svo.object, svo.spanStart, svo.spanEnd, svo.sentence);
       const tgtNuid = ensureEndpoint(svo.object, svo.subject, svo.spanStart, svo.spanEnd, svo.sentence);
       if (!srcNuid || !tgtNuid || srcNuid === tgtNuid) continue;
@@ -2385,6 +2434,13 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       `Ingested ${createdNuids.length} new entities, updated ${updatedNuids.length}, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs (-${state.compression.tokenSavingsPct}% tokens).`,
     );
 
+    if (ownsJob) {
+      finishActiveJob(job, 'completed', {
+        cardsSoFar: createdNuids.length + updatedNuids.length,
+        linksSoFar: linkedSvoCount,
+        message: `Ingest complete: ${createdNuids.length} new cards, ${linkedSvoCount} links.`,
+      });
+    }
     return {
       createdNuids,
       updatedNuids,
@@ -2398,10 +2454,43 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       ingestion,
     };
   } catch (err) {
+    const stopped = Boolean(err?.isJobStopped);
     const stillSameSession = sessionEpoch === startEpoch && state.engine === startEngine;
-    const undone = stillSameSession ? await rollbackIngestBatch(actor, batchId, createdNuids) : false;
+    const nothingWrittenYet = createdNuids.length === 0 && updatedNuids.length === 0 && linkedSvoCount === 0;
+    const undone = !stillSameSession
+      ? false
+      : nothingWrittenYet
+        ? (resetNuidAllocator(), true)
+        : await rollbackIngestBatch(actor, batchId, createdNuids);
     if (stillSameSession && arenaMark && state.factArena?.rollback) {
       try { state.factArena.rollback(arenaMark); } catch { /* the belief table is best-effort */ }
+    }
+    if (ownsJob) {
+      finishActiveJob(job, stopped ? 'stopped' : 'failed', {
+        stopped,
+        message: stopped
+          ? undone
+            ? 'Ingest stopped. The partial batch was rolled back.'
+            : 'Ingest stopped. Partial cards were marked incomplete.'
+          : `Ingest failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    if (stopped) {
+      recordTrace('Textacy + Muninn', 'stopped', `Ingest stopped by user; batch ${batchId} ${undone ? 'rolled back' : 'marked incomplete'}.`);
+      return {
+        stopped: true,
+        rolledBack: undone,
+        createdNuids: [],
+        updatedNuids: [],
+        linkedSvoCount: 0,
+        loreExecInfo: null,
+        beliefsWritten: 0,
+        factsTotal: 0,
+        factsWithSpan: 0,
+        cardsWithSpan: 0,
+        sentenceCount: 0,
+        ingestion: null,
+      };
     }
     if (err && typeof err === 'object') err.ingestRolledBack = undone;
     throw err;
@@ -6170,6 +6259,26 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
   if (sleepCycleRunner.inFlight || whisperRunner.inFlight) {
     return { ok: false, busy: true, status: getSleepCycleStatus(), error: 'A background cycle or LM request is already in flight.' };
   }
+  const currentJob = jobs.getActiveJob();
+  if (currentJob && currentJob.kind !== 'sleep') {
+    return { ok: false, busy: true, status: getSleepCycleStatus(), error: `Waiting: a ${currentJob.kind} job is running.` };
+  }
+  const sleepJob = currentJob ? null : startActiveJob('sleep', 'sleep_hygiene', {
+    message: `Sleep cycle ${sleepCycleRunner.stats.cyclesRun + 1}`,
+  });
+  let sleepStopped = false;
+  const sleepCheckpoint = async (phase) => {
+    updateActiveJob(sleepJob, { phase });
+    await yieldEventLoop();
+    if (sleepJob?.stopRequested) sleepStopped = true;
+    return sleepStopped;
+  };
+  const stoppedStepResult = () => ({
+    ok: false,
+    stopped: true,
+    status: getSleepCycleStatus(),
+    error: 'Sleep step stopped by user between stages.',
+  });
   sleepCycleRunner.inFlight = true;
   const stepStartMs = Date.now();
   sleepCycleRunner.stats.lastCycleAt = new Date().toISOString();
@@ -6285,6 +6394,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       return true;
     };
 
+    if (await sleepCheckpoint('sleep_consolidate')) return stoppedStepResult();
     // Stage A: Core 5-Job Sleep Consolidation & Canon Reconciliation
     const coreSleep = runCoreSleepCycleStep({
       engine: state.engine,
@@ -6333,6 +6443,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       runCanonReconciliationScan(observer, role);
     }
 
+    if (await sleepCheckpoint('sleep_whisper_queue')) return stoppedStepResult();
     // Stage B: Consume #1 from the Main Whisper Linear Queue (respecting enabled groups, group order, pinned #1, and kindFilter)
     const capAfterA = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
     const queueBeforeB = buildGroupedWhisperQueue();
@@ -6479,6 +6590,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       }
     }
 
+    if (await sleepCheckpoint('sleep_discovery')) return stoppedStepResult();
     // Stage C: Bounded closed-loop epistemic discovery & contradiction flagging into the Main Whisper Queue
     const capAfterB = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
     let newlyDiscovered = 0;
@@ -6512,6 +6624,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       }
     }
 
+    if (await sleepCheckpoint('sleep_synthesis')) return stoppedStepResult();
     // Stage D: Optional Passive In-House Idea Synthesis (100% deterministic neuro-symbolic, zero LM collision)
     let passiveSynthesized = 0;
     if (
@@ -6585,6 +6698,12 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     };
   } finally {
     sleepCycleRunner.inFlight = false;
+    if (sleepJob) {
+      finishActiveJob(sleepJob, sleepStopped ? 'stopped' : 'completed', {
+        stopped: sleepStopped,
+        message: sleepStopped ? 'Sleep step stopped between stages.' : 'Sleep step complete.',
+      });
+    }
   }
 }
 
@@ -6836,6 +6955,12 @@ function scheduleNextSleepCycle(delayMs) {
   sleepCycleRunner.timer = setTimeout(async () => {
     sleepCycleRunner.timer = null;
     if (!sleepCycleRunner.running || sleepCycleRunner.stopRequested) return;
+    const runningJob = jobs.getActiveJob();
+    if (runningJob && runningJob.kind !== 'sleep') {
+      // An ingest or import is running; wait for it instead of competing for writes.
+      scheduleNextSleepCycle(1000);
+      return;
+    }
     if (sleepCycleRunner.stats.cyclesRun >= sleepCycleRunner.maxCycles) {
       stopSleepCycleRunner(`Completed max cycle limit (${sleepCycleRunner.stats.cyclesRun}/${sleepCycleRunner.maxCycles})`);
       return;
@@ -7788,6 +7913,34 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (
+      req.method === 'GET' &&
+      (url.pathname === '/api/health' ||
+        url.pathname === '/api/progress/status' ||
+        (url.pathname === '/api/progress' && url.searchParams.get('format') === 'json'))
+    ) {
+      sendJson(res, 200, {
+        ok: true,
+        job: getJobSnapshot(),
+        heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/progress') {
+      jobs.attachProgressSse(req, res);
+      return;
+    }
+
+    if (
+      req.method === 'POST' &&
+      (url.pathname === '/api/jobs/stop' || url.pathname === '/api/ingest/stop' || url.pathname === '/api/progress/stop')
+    ) {
+      const stopRequested = requestStopActiveJob('Stopped by user');
+      sendJson(res, 200, { ok: true, stopRequested, job: getJobSnapshot() });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/reset') {
       const body = await readJsonBody(req);
       const clearErrors = body.clearErrors !== false;
@@ -7831,10 +7984,13 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.focalNuid === 'string' && body.focalNuid.trim()) {
         state.focalNuid = body.focalNuid.trim();
       }
+      if (rejectIfJobActive(res)) return;
       const ingestResult = await runIngestion(rawText, { actor: observer, sourceDoc });
-      harvestWhispersFromText(rawText, { maxNew: 10, observer });
-      harvestTbdFieldWhispers(observer, role, 10);
-      persistPersonalVault();
+      if (!ingestResult.stopped) {
+        harvestWhispersFromText(rawText, { maxNew: 10, observer });
+        harvestTbdFieldWhispers(observer, role, 10);
+        persistPersonalVault();
+      }
       sendJson(res, 200, { ingestResult, ...buildStatePayload(observer, role) });
       return;
     }
@@ -8720,8 +8876,23 @@ const server = http.createServer(async (req, res) => {
       const proseCards = [];
       const seenProseTitles = new Set();
       const rawSvoRelations = [];
+      if (rejectIfJobActive(res)) return;
+      const planJob = startActiveJob('yggdrasil', 'reading_files', {
+        ownerReq: req,
+        totalChunks: files.length,
+        message: `Planning import of ${files.length} file(s)`,
+      });
+      let planStopped = false;
+      let planFilesDone = 0;
 
       for (const file of files) {
+        if (planJob?.stopRequested) {
+          planStopped = true;
+          break;
+        }
+        updateActiveJob(planJob, { phase: 'reading_files', chunksDone: planFilesDone, cardsSoFar: proseCards.length });
+        await yieldEventLoop();
+        planFilesDone += 1;
         const resolved = resolveUploadedFileInput(file);
         if (resolved?.missingUpload) {
           errorStore.record({
@@ -8812,9 +8983,29 @@ const server = http.createServer(async (req, res) => {
         }
 
         const isChunkedBook = text.length > 16000;
-        const analysis = isChunkedBook
-          ? analyzeLargeProseInChunks(text, { maxChunkChars: 16000, sourceDoc: extracted.name })
-          : analyzeProseWithTextacy(text, { sourceDoc: extracted.name });
+        let analysis;
+        try {
+          analysis = text.length > 4000
+            ? await analyzeProseOffThread(text, {
+              maxChunkChars: 16000,
+              sourceDoc: extracted.name,
+              job: planJob,
+              onProgress: (info) => {
+                updateActiveJob(planJob, { phase: 'reading_files', chunksDone: info.chunksDone, totalChunks: info.totalChunks });
+              },
+            })
+            : analyzeProseWithTextacy(text, { sourceDoc: extracted.name });
+        } catch (err) {
+          if (err?.isJobStopped) {
+            planStopped = true;
+            break;
+          }
+          throw err;
+        }
+        if (planJob?.stopRequested) {
+          planStopped = true;
+          break;
+        }
         let entityCountForFile = 0;
         const fileTag = `src:${slugifyToken(extracted.name)}`;
 
@@ -8985,10 +9176,19 @@ const server = http.createServer(async (req, res) => {
         `Planned ${plan.cards.length} cards, ${plan.links.length} links (${plan.collisions.length} collisions, ${plan.tbdGaps.length} TBDs, 0 writes).`,
       );
 
+      finishActiveJob(planJob, planStopped ? 'stopped' : 'completed', {
+        stopped: planStopped,
+        cardsSoFar: plan.cards.length,
+        linksSoFar: plan.links.length,
+        message: planStopped
+          ? `Import plan stopped after ${fileReports.length} file(s); nothing was written.`
+          : `Import plan ready: ${plan.cards.length} cards, ${plan.links.length} links.`,
+      });
       sendJson(res, 200, {
         plan,
         fileReports,
         canonHashUnchanged,
+        stopped: planStopped,
         state: buildStatePayload(observer, role),
       });
       return;
@@ -8996,6 +9196,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/yggdrasil/commit') {
       const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      if (rejectIfJobActive(res)) return;
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const mode = body.mode === 'outline' ? 'outline' : 'discovery';
@@ -10391,12 +10592,25 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      if (rejectIfJobActive(res)) return;
+      const loadJob = startActiveJob('files', 'reading_files', {
+        ownerReq: req,
+        totalChunks: Math.min(files.length, 20),
+        message: `Loading ${Math.min(files.length, 20)} file(s)`,
+      });
+      let loadStopped = false;
       const batchId = `file-load-${Date.now().toString(36)}`;
       const loadedFiles = [];
       const createdNuids = [];
       const world = state.engine.store.getWorld('default');
 
       for (const f of files.slice(0, 20)) {
+        if (loadJob?.stopRequested) {
+          loadStopped = true;
+          break;
+        }
+        updateActiveJob(loadJob, { phase: 'reading_files', chunksDone: loadedFiles.length, cardsSoFar: createdNuids.length });
+        await yieldEventLoop();
         const name = String(f.name ?? 'untitled.txt').trim();
         let text = typeof f.text === 'string' ? f.text : '';
         if (!text && (typeof f.contentBase64 === 'string' || typeof f.uploadId === 'string')) {
@@ -10462,13 +10676,29 @@ const server = http.createServer(async (req, res) => {
             timeoutMs: 120_000,
           });
           if (sessionEpoch !== loadEpoch) {
+            finishActiveJob(loadJob, 'failed', { message: 'Workspace switched while extracting file relations.' });
             sendJson(res, 409, { error: 'Workspace switched while extracting file relations.' });
             return;
           }
           activeEdges = pass2.edges;
           activeTbd = pass2.tbdKeys;
         }
-        const analysis = text.length > 24000 ? analyzeLargeProseInChunks(text) : analyzeProseWithTextacy(text);
+        let analysis;
+        try {
+          analysis = text.length > 4000
+            ? await analyzeProseOffThread(text, { maxChunkChars: 24000, sourceDoc: name, job: loadJob })
+            : analyzeProseWithTextacy(text);
+        } catch (err) {
+          if (err?.isJobStopped) {
+            loadStopped = true;
+            break;
+          }
+          throw err;
+        }
+        if (loadJob?.stopRequested) {
+          loadStopped = true;
+          break;
+        }
         const fileSig = classifyUploadedFileSig(name, text);
         const fileTemplateId = getDefaultTemplateForSig(fileSig)?.id;
         const existingDoc = findCardByRef(world, name);
@@ -10697,11 +10927,19 @@ const server = http.createServer(async (req, res) => {
 
       syncWorldAndPersist({ saveLexicon: loadedFiles.some((lf) => lf.conceptsCommitted > 0) });
       recordTrace('File Loader', 'ingested', `Loaded ${loadedFiles.filter((l) => l.ok).length} file(s), created/updated ${createdNuids.length} node(s) in batch ${batchId}.`);
+      finishActiveJob(loadJob, loadStopped ? 'stopped' : 'completed', {
+        stopped: loadStopped,
+        cardsSoFar: createdNuids.length,
+        message: loadStopped
+          ? `File load stopped after ${loadedFiles.length} file(s). Finished files were kept.`
+          : `Loaded ${loadedFiles.filter((l) => l.ok).length} file(s).`,
+      });
       sendJson(res, 200, {
         ok: true,
         batchId,
         loadedFiles,
         createdNuids,
+        stopped: loadStopped,
         state: buildStatePayload(observer, role),
       });
       return;
@@ -12402,6 +12640,10 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: `Not found: ${req.method} ${url.pathname}` });
   } catch (err) {
     const statusCode = Number(err?.statusCode ?? 500);
+    const failedJob = jobs.getActiveJob();
+    if (failedJob && failedJob.ownerReq === req) {
+      finishActiveJob(failedJob, 'failed', { message: err instanceof Error ? err.message : String(err) });
+    }
     const message = err instanceof Error ? err.message : String(err);
     const entry = errorStore.record({
       severity: 'error',
@@ -12424,6 +12666,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 export function resetIngestSession() {
+  jobs.reset();
   state = createCleanVaultSession();
   semanticIndex.clear();
   lastSemanticIndexFp = '';
@@ -12483,7 +12726,7 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   return { reply, semanticHits, focalNuid };
 }
 
-export { runIngestion, server };
+export { getJobSnapshot, requestStopActiveJob, runIngestion, server };
 
 if (process.env.ODIN_NO_LISTEN !== '1') {
   try {
@@ -12502,4 +12745,4 @@ if (process.env.ODIN_NO_LISTEN !== '1') {
   server.listen(PORT, HOST, () => {
     console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
   });
-}
+}

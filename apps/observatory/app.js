@@ -1398,7 +1398,7 @@ function renderYggQueue() {
       if (idx >= 0) {
         const [removed] = yggQueue.splice(idx, 1);
         if (removed?.uploadId) {
-          fetch(`/api/uploads/binary?id=${encodeURIComponent(removed.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+          fetch(`/api/uploads/binary?id=${encodeURIComponent(removed.uploadId)}`, { method: 'DELETE' }).catch(() => { });
         }
       }
       renderYggQueue();
@@ -3211,6 +3211,14 @@ document.getElementById('btn-ingest').addEventListener('click', (e) =>
     const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
     const res = await api('/api/ingest', 'POST', { rawText, focalNuid });
     applyState(res, true);
+    if (res.ingestResult?.stopped) {
+      showToast(
+        'Ingest Stopped',
+        'warn',
+        res.ingestResult.rolledBack ? 'Stopped early. Partial batch rolled back cleanly.' : 'Stopped early.',
+      );
+      return;
+    }
     showToast('Knowledge Ingested', 'ok', `${res.ingestResult?.createdNuids?.length ?? 0} new cards, ${res.ingestResult?.linkedSvoCount ?? 0} SVO links`);
   }),
 );
@@ -3945,7 +3953,7 @@ function openChatTeachDrawer(term = '', contextGloss = '') {
             .join('');
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }
   const lemEl = document.getElementById('chat-teach-lemma');
   const hypEl = document.getElementById('chat-teach-hypernym');
@@ -5486,32 +5494,30 @@ function renderSleepTelemetryPanel(tel) {
       <div class="field-label">Verifier Rejection &amp; Quarantine Pareto Breakdown</div>
       <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${paretoPills || '<span class="pill safe" style="font-size:10px;">0 active rejections</span>'}</div>
     </div>
-    ${
-      deferredRows.length > 0
-        ? `<details open>
+    ${deferredRows.length > 0
+      ? `<details open>
             <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">Quarantined / Flagged Whispers (${deferredRows.length})</summary>
             <div style="display:flex; flex-direction:column; gap:4px; margin-top:6px;">
               ${deferredRows
-                .map(
-                  (d) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
+        .map(
+          (d) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
                     <strong>${escapeHtml(d.term)}</strong> <span class="pill crimson" style="font-size:9.5px;">${escapeHtml(d.bucket)}</span>
                     <span class="muted">(${escapeHtml(d.whisperId)})</span>
                     <div class="muted" style="margin-top:2px;">${escapeHtml(d.error)}</div>
                   </div>`,
-                )
-                .join('')}
+        )
+        .join('')}
             </div>
           </details>`
-        : ''
+      : ''
     }
-    ${
-      recentCalls.length > 0
-        ? `<details>
+    ${recentCalls.length > 0
+      ? `<details>
             <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">Recent 0.5B Transducer Prompt &amp; Raw Output Traces (${recentCalls.length})</summary>
             <div style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
               ${recentCalls
-                .map(
-                  (ev) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
+        .map(
+          (ev) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
                     <div class="row" style="justify-content:space-between;">
                       <span><strong>${escapeHtml(ev.target)}</strong> <span class="pill ${ev.outcome === 'accepted' || ev.outcome === 'staged' ? 'safe' : 'crimson'}" style="font-size:9.5px;">${escapeHtml(ev.outcome)}${ev.rejectionCategory ? ` · ${escapeHtml(ev.rejectionCategory)}` : ''}</span></span>
                       <span class="muted">${ev.latencyMs ?? 0} ms • ${escapeHtml((ev.timestamp || '').slice(11, 19))}</span>
@@ -5519,11 +5525,11 @@ function renderSleepTelemetryPanel(tel) {
                     ${ev.errorReason ? `<div style="color:#fca5a5; margin-top:2px;">${escapeHtml(ev.errorReason)}</div>` : ''}
                     <div class="muted" style="margin-top:3px; font-family:var(--mono); font-size:10px;">Raw LM: ${escapeHtml(String(ev.rawResponse || '').slice(0, 220))}</div>
                   </div>`,
-                )
-                .join('')}
+        )
+        .join('')}
             </div>
           </details>`
-        : ''
+      : ''
     }
   `;
 }
@@ -5588,3 +5594,122 @@ api('/api/state').then((st) => {
   applyState(st, true);
   refreshPantheonAndHeap();
 });
+
+// ── Live Progress Stream & Cooperative Stop ──────────────────────────────────
+let lastProgressWasActive = false;
+let progressHideTimer = null;
+
+function formatJobPhaseLabel(phase) {
+  const map = {
+    reading_text: 'Reading Text',
+    reading_files: 'Reading Files',
+    creating_cards: 'Creating Cards',
+    linking_ideas: 'Linking Ideas',
+    sleep_hygiene: 'Sleep Hygiene',
+    sleep_consolidate: 'Consolidating',
+    sleep_whisper_queue: 'Checking Whispers',
+    sleep_discovery: 'Discovering Links',
+    sleep_synthesis: 'Synthesizing',
+    completed: 'Complete',
+    stopped: 'Stopped',
+    failed: 'Failed',
+    idle: 'Idle',
+  };
+  return map[phase] || String(phase || 'Working');
+}
+
+function renderJobProgress(job) {
+  const bar = document.getElementById('global-job-progress-bar');
+  if (!bar || !job) return;
+  const phaseEl = document.getElementById('job-progress-phase');
+  const countsEl = document.getElementById('job-progress-counts');
+  const msgEl = document.getElementById('job-progress-message');
+  const fillEl = document.getElementById('job-progress-fill');
+  const stopBtn = document.getElementById('btn-stop-active-job');
+
+  if (job.active) {
+    if (progressHideTimer) {
+      clearTimeout(progressHideTimer);
+      progressHideTimer = null;
+    }
+    lastProgressWasActive = true;
+    bar.style.display = 'flex';
+    if (phaseEl) {
+      phaseEl.textContent = job.stopRequested ? 'Stopping...' : formatJobPhaseLabel(job.phase);
+      phaseEl.className = `pill ${job.stopRequested ? 'warn' : 'cyan'}`;
+    }
+    const elapsedSec = ((Number(job.elapsedMs) || 0) / 1000).toFixed(1);
+    const chunkPart = job.totalChunks > 0 ? ` • Chunks: ${job.chunksDone}/${job.totalChunks}` : '';
+    if (countsEl) {
+      countsEl.textContent = `Cards: ${job.cardsSoFar ?? 0} • Links: ${job.linksSoFar ?? 0}${chunkPart} • Elapsed: ${elapsedSec}s`;
+    }
+    if (msgEl) msgEl.textContent = job.message || '';
+    if (fillEl) {
+      if (job.totalChunks > 0) {
+        const pct = Math.max(5, Math.min(100, Math.round((job.chunksDone / job.totalChunks) * 100)));
+        fillEl.classList.remove('indeterminate');
+        fillEl.style.width = `${pct}%`;
+      } else {
+        fillEl.classList.add('indeterminate');
+      }
+    }
+    if (stopBtn) {
+      stopBtn.disabled = Boolean(job.stopRequested);
+      stopBtn.textContent = job.stopRequested ? 'Stopping...' : 'Stop';
+    }
+    return;
+  }
+
+  if (lastProgressWasActive) {
+    lastProgressWasActive = false;
+    if (phaseEl) {
+      phaseEl.textContent = formatJobPhaseLabel(job.phase);
+      phaseEl.className = `pill ${job.phase === 'stopped' ? 'warn' : job.phase === 'failed' ? 'crimson' : 'safe'}`;
+    }
+    if (msgEl) msgEl.textContent = job.message || '';
+    if (fillEl) {
+      fillEl.classList.remove('indeterminate');
+      fillEl.style.width = '100%';
+    }
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'Stop';
+    }
+    progressHideTimer = setTimeout(() => {
+      bar.style.display = 'none';
+      progressHideTimer = null;
+    }, 2200);
+    if (job.phase === 'stopped') {
+      api('/api/state').then((st) => applyState(st, false)).catch(() => { });
+    }
+  } else {
+    bar.style.display = 'none';
+  }
+}
+
+document.getElementById('btn-stop-active-job')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-stop-active-job');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Stopping...';
+  }
+  try {
+    const res = await api('/api/jobs/stop', 'POST', {});
+    if (res.job) renderJobProgress(res.job);
+    showToast('Stopping Active Job', 'warn', 'Waiting for current chunk to finish and roll back cleanly...');
+  } catch {
+    // Error toast is handled by api()
+  }
+});
+
+if (typeof EventSource !== 'undefined') {
+  const progressSource = new EventSource('/api/progress');
+  progressSource.onmessage = (event) => {
+    try {
+      const snapshot = JSON.parse(event.data);
+      renderJobProgress(snapshot);
+    } catch {
+      // ignore malformed keep-alive/frame
+    }
+  };
+}

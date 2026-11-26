@@ -50,6 +50,21 @@
       </div>
     </header>
 
+    <!-- Live Long-Job Progress Strip -->
+    <div id="global-job-progress-bar" class="job-progress-bar" style="display:none;" role="status" aria-live="polite">
+      <div class="job-progress-meta">
+        <span id="job-progress-phase" class="pill cyan">Working</span>
+        <span id="job-progress-counts" class="job-progress-counts">Cards: 0 • Links: 0 • Elapsed: 0.0s</span>
+        <span id="job-progress-message" class="muted" style="font-size:11px;"></span>
+      </div>
+      <div class="job-progress-actions">
+        <div class="job-progress-track" aria-hidden="true">
+          <div id="job-progress-fill" class="job-progress-fill"></div>
+        </div>
+        <button id="btn-stop-active-job" class="sm crimson">Stop</button>
+      </div>
+    </div>
+
     <!-- Shared Loopback LM Connector Drawer -->
     <section id="lm-connector-drawer" class="lm-drawer" style="display:none;">
       <div class="row" style="flex-wrap:wrap; width:100%; justify-content:space-between;">

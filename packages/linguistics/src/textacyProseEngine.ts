@@ -2696,6 +2696,8 @@ export interface IngestionCoverage {
   };
   entitiesBeforeCap: number;
   entitiesKept: number;
+  /** True when a caller asked the read to stop before every chunk was read. */
+  stopped?: boolean;
 }
 
 export interface ChunkedTextacyProseAnalysis extends TextacyProseAnalysis {
@@ -2821,6 +2823,50 @@ export function analyzeLargeProseInChunks(
   text: string,
   options: ChunkedProseOptions = {},
 ): ChunkedTextacyProseAnalysis {
+  const out: { result?: ChunkedTextacyProseAnalysis } = {};
+  for (const _info of runChunkedProseAnalysis(text, options, {}, out)) {
+    // synchronous execution consumes every chunk step
+  }
+  return out.result!;
+}
+
+export interface ChunkProgressInfo {
+  chunksDone: number;
+  totalChunks: number;
+  entitiesSoFar: number;
+  triplesSoFar: number;
+  sampledChars: number;
+}
+
+export interface AsyncChunkedProseOptions extends ChunkedProseOptions {
+  /** Checked before each chunk. Returning true stops reading; the result is marked `ingestion.stopped`. */
+  shouldStop?: () => boolean;
+  /** Called after each chunk is read. */
+  onChunkProgress?: (info: ChunkProgressInfo) => void | Promise<void>;
+}
+
+/**
+ * Same result as `analyzeLargeProseInChunks`, but hands control back to the event loop
+ * after every chunk so a server stays responsive and can stop a long read part way.
+ */
+export async function analyzeLargeProseInChunksAsync(
+  text: string,
+  options: AsyncChunkedProseOptions = {},
+): Promise<ChunkedTextacyProseAnalysis> {
+  const out: { result?: ChunkedTextacyProseAnalysis } = {};
+  for (const info of runChunkedProseAnalysis(text, options, { shouldStop: options.shouldStop }, out)) {
+    if (options.onChunkProgress) await options.onChunkProgress(info);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+  return out.result!;
+}
+
+function* runChunkedProseAnalysis(
+  text: string,
+  options: ChunkedProseOptions,
+  control: { shouldStop?: () => boolean },
+  out: { result?: ChunkedTextacyProseAnalysis },
+): Generator<ChunkProgressInfo, void, void> {
   const cleanedText = cleanAcademicProse(text);
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
   const chunkCap = options.maxChunks !== undefined ? Math.max(1, Math.trunc(options.maxChunks)) : null;
@@ -2832,7 +2878,7 @@ export function analyzeLargeProseInChunks(
     const single = analyzeProseWithTextacy(cleanedText, { sourceDoc });
     const before = single.entities.length;
     const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
-    return {
+    out.result = {
       ...single,
       entities,
       chunkCount: 1,
@@ -2850,6 +2896,7 @@ export function analyzeLargeProseInChunks(
         entitiesKept: entities.length,
       }),
     };
+    return;
   }
 
   const allChunks = splitParagraphChunks(cleanedText, maxChunkChars);
@@ -2889,7 +2936,20 @@ export function analyzeLargeProseInChunks(
   const quotations: TextacyQuotation[] = [];
   const keytermMap = new Map<string, TextacyKeyterm>();
 
+  let chunksDone = 0;
+  let stoppedEarly = false;
+  yield {
+    chunksDone: 0,
+    totalChunks: selectedChunks.length,
+    entitiesSoFar: 0,
+    triplesSoFar: 0,
+    sampledChars: 0,
+  };
   for (const chunk of selectedChunks) {
+    if (control.shouldStop?.()) {
+      stoppedEarly = true;
+      break;
+    }
     sampledChars += chunk.end - chunk.start;
     const rawSlice = cleanedText.slice(chunk.start, chunk.end);
     const chunkText = rawSlice.indexOf('\r') !== -1 ? rawSlice.replace(/\r\n?/g, '\n') : rawSlice;
@@ -3054,6 +3114,14 @@ export function analyzeLargeProseInChunks(
         }
       }
     }
+    chunksDone += 1;
+    yield {
+      chunksDone,
+      totalChunks: selectedChunks.length,
+      entitiesSoFar: entityMap.size,
+      triplesSoFar: svoTriples.length,
+      sampledChars,
+    };
   }
 
   const rankedEntities = Array.from(entityMap.values())
@@ -3075,9 +3143,9 @@ export function analyzeLargeProseInChunks(
     .slice(0, 24);
   const nounChunks = Array.from(chunkMap.values()).slice(0, 120);
   const ingestion = coverageReport({
-    fullyRead,
+    fullyRead: fullyRead && !stoppedEarly,
     chunksTotal: allChunks.length,
-    chunksRead: selectedChunks.length,
+    chunksRead: chunksDone,
     charsAnalyzed: sampledChars,
     totalChars,
     maxChunks: chunkCap,
@@ -3085,6 +3153,7 @@ export function analyzeLargeProseInChunks(
     entitiesBeforeCap,
     entitiesKept: entities.length,
   });
+  if (stoppedEarly) ingestion.stopped = true;
   const capNote = fullyRead
     ? 'full document'
     : `CAPPED chunks ${selectedChunks.length}/${allChunks.length}`;
@@ -3100,7 +3169,7 @@ export function analyzeLargeProseInChunks(
   ].filter(Boolean);
 
   const loreScriptContext = contextLines.join('\n');
-  return {
+  out.result = {
     engine: 'textacy-linguistic-v1',
     sentenceCount,
     tokenCount,

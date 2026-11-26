@@ -1003,6 +1003,64 @@ button.is-loading {
   padding: 8px 16px;
 }
 
+.job-progress-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  background: rgba(11, 18, 32, 0.96);
+  border-bottom: 1px solid rgba(34, 211, 238, 0.35);
+}
+
+.job-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.job-progress-counts {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.job-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.job-progress-track {
+  width: 160px;
+  height: 7px;
+  border-radius: 999px;
+  background: #0f172a;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.job-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--teal), var(--cyan));
+  transition: width 0.15s ease;
+}
+
+.job-progress-fill.indeterminate {
+  width: 45%;
+  animation: jobProgressSlide 1.1s ease-in-out infinite alternate;
+}
+
+@keyframes jobProgressSlide {
+  from { margin-left: 0%; }
+  to { margin-left: 55%; }
+}
+
 .subtabs {
   display: flex;
   align-items: center;
