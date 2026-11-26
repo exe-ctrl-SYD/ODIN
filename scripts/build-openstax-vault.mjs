@@ -1,4 +1,4 @@
-// Rebuild the OpenStax Psychology 2e vault through the real Observatory ingest route.
+// Rebuild a local OpenStax Psychology 2e vault through the real Observatory ingest route.
 // Uses the same node flags as `npm run dev`. Set ODIN_HEAP only when you mean to.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,8 +7,24 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const fixtureDir = path.join(root, 'fixtures', 'openstax-psychology-2e');
+const fixtureDir = process.env.ODIN_OPENSTAX_DIR
+  ? path.resolve(process.env.ODIN_OPENSTAX_DIR)
+  : path.join(root, 'fixtures', 'openstax-psychology-2e');
 const textPath = path.join(fixtureDir, 'psychology-2e.txt');
+if (!fs.existsSync(textPath)) {
+  console.error([
+    'Missing local OpenStax Psychology 2e fixture (not distributed in git under CC BY-NC-SA 4.0).',
+    `Expected file: ${textPath}`,
+    'To fetch locally for offline quality checks:',
+    '  1. Download Psychology 2e from https://openstax.org/details/books/psychology-2e',
+    '     ("Access for free at openstax.org." — CC BY-NC-SA 4.0).',
+    '  2. Save plain text to fixtures/openstax-psychology-2e/psychology-2e.txt (gitignored),',
+    '     or set ODIN_OPENSTAX_DIR to your local fixture folder.',
+    'Baseline metrics are recorded in scripts/openstax-baseline-metrics.json.',
+  ].join('\n'));
+  process.exit(1);
+}
+
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const devScript = String(pkg.scripts?.dev ?? '');
 const heapMatch = devScript.match(/--max-old-space-size=(\d+)/);

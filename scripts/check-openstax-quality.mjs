@@ -1,26 +1,16 @@
-// Quality numbers for an OpenStax Psychology 2e vault, beside the 24 Nov 2026 baseline.
+// Quality numbers for a local OpenStax Psychology 2e vault beside the 24 Nov 2026 baseline.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const fixtureDir = path.join(root, 'fixtures', 'openstax-psychology-2e');
-
-const BASELINE = {
-  label: 'main cd35b19 (24 Nov 2026)',
-  cards: 11465,
-  junkRatio: 0.25,
-  links: 738,
-  sentences: 23240,
-  linksPer100: 3.18,
-  learnObjectivesLinks: 65,
-  factsWithSpanPct: 0.07,
-  cardsWithSpanPct: 0.048,
-  duplicatePeople: 4,
-  spotSensibleCategory: 0,
-  spotCorrectSpan: 1,
-};
+const fixtureDir = process.env.ODIN_OPENSTAX_DIR
+  ? path.resolve(process.env.ODIN_OPENSTAX_DIR)
+  : path.join(root, 'fixtures', 'openstax-psychology-2e');
+const metricsPath = path.join(root, 'scripts', 'openstax-baseline-metrics.json');
+const baselineMetrics = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
+const BASELINE = baselineMetrics.baseline_2026_11_24;
 
 const SPOT = [
   { id: 'Freud', full: 'Sigmund Freud', pattern: /^(?:sigmund\s+)?freud$/i, want: 'PER', avoid: ['CAL', 'ITM', 'CUI'] },
@@ -48,13 +38,24 @@ function loadReport() {
 }
 
 const arg = process.argv[2];
+const textPath = path.join(fixtureDir, 'psychology-2e.txt');
 const vaultFile = arg
   ? path.resolve(arg)
   : fs.existsSync(path.join(fixtureDir, 'vault.json.gz'))
     ? path.join(fixtureDir, 'vault.json.gz')
     : null;
-if (!vaultFile || !fs.existsSync(vaultFile)) {
-  console.error('No vault yet. Run node scripts/build-openstax-vault.mjs first, or pass a vault.json path.');
+if (!vaultFile || !fs.existsSync(vaultFile) || !fs.existsSync(textPath)) {
+  console.error([
+    'Missing local OpenStax Psychology 2e fixture or built vault (not bundled in git under CC BY-NC-SA 4.0).',
+    `Expected text:  ${textPath}`,
+    `Expected vault: ${vaultFile ?? path.join(fixtureDir, 'vault.json.gz')}`,
+    'To fetch & run locally:',
+    '  1. Download Psychology 2e from https://openstax.org/details/books/psychology-2e',
+    '     ("Access for free at openstax.org." — CC BY-NC-SA 4.0).',
+    '  2. Place plain text at fixtures/openstax-psychology-2e/psychology-2e.txt (gitignored,',
+    '     or set ODIN_OPENSTAX_DIR), then run: node scripts/build-openstax-vault.mjs',
+    'Checked-in baseline numbers remain available at scripts/openstax-baseline-metrics.json.',
+  ].join('\n'));
   process.exit(1);
 }
 
@@ -62,7 +63,7 @@ const vault = loadVault(vaultFile);
 const report = loadReport();
 const cards = (vault.cards ?? []).filter((card) => !card.deleted && card.sig !== 'RUNE' && card.nuid !== 'ODIN-RUNE-ROOT-FE-SYD');
 const links = vault.links ?? [];
-const text = fs.readFileSync(path.join(fixtureDir, 'psychology-2e.txt'), 'utf8');
+const text = fs.readFileSync(textPath, 'utf8');
 
 function fold(name) {
   return String(name ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’]s$/i, '').toLowerCase().replace(/\s+/g, ' ').trim();

@@ -1,0 +1,42 @@
+{
+  "fixture": "OpenStax Psychology 2e (optional local fixture, not bundled in repository)",
+  "source": "https://openstax.org/details/books/psychology-2e",
+  "license": "CC BY-NC-SA 4.0",
+  "attribution": "Access for free at openstax.org.",
+  "baseline_2026_11_24": {
+    "label": "main cd35b19 (24 Nov 2026)",
+    "cards": 11465,
+    "junkRatio": 0.25,
+    "links": 738,
+    "sentences": 23240,
+    "linksPer100": 3.18,
+    "learnObjectivesLinks": 65,
+    "factsWithSpanPct": 0.07,
+    "cardsWithSpanPct": 0.048,
+    "duplicatePeople": 4,
+    "spotSensibleCategory": 0,
+    "spotCorrectSpan": 1
+  },
+  "recorded_ingest_2026_11_24": {
+    "builtAt": "2026-11-24T16:42:39.420Z",
+    "heapMB": 768,
+    "elapsedMs": 223758,
+    "httpStatus": 200,
+    "linkedSvoCount": 420,
+    "beliefsWritten": 9966,
+    "factsTotal": 9966,
+    "factsWithSpan": 9562,
+    "cardsWithSpan": 9352,
+    "sentenceCount": 23472,
+    "chunksTotal": 152,
+    "chunksRead": 152,
+    "charsAnalyzed": 2264952,
+    "totalChars": 2265254,
+    "coverage": 1,
+    "entitiesBeforeCap": 9853,
+    "entitiesKept": 9545,
+    "vaultCards": 9685,
+    "vaultBytes": 8950556,
+    "gzipBytes": 1010868
+  }
+}

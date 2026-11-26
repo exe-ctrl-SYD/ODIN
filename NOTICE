@@ -8,10 +8,14 @@ You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2
 Third-Party & Fixture Attributions
 ----------------------------------
 
-1. OpenStax Psychology 2e Fixture (`fixtures/openstax-psychology-2e/`)
+1. OpenStax Psychology 2e (Optional Local Test Fixture — Not Distributed in Repository)
    Source: https://openstax.org/details/books/psychology-2e
    Access for free at openstax.org.
-   See `fixtures/openstax-psychology-2e/ATTRIBUTION.md` for upstream textbook licensing terms.
+   License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
+   This repository does not redistribute OpenStax Psychology 2e text or derived vaults;
+   local evaluation scripts (`scripts/build-openstax-vault.mjs`, `scripts/check-openstax-quality.mjs`)
+   read a user-fetched local copy from the gitignored `fixtures/openstax-psychology-2e/` directory.
+   Keep the CC BY-NC-SA 4.0 attribution ("Access for free at openstax.org.") with any local copy.
 
 2. The Count of Monte Cristo Excerpt (`packages/linguistics/fixtures/monte-cristo-opening.txt`)
    Excerpt from *The Count of Monte Cristo* (Alexandre Dumas, 1844) — Public Domain.
