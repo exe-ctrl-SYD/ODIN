@@ -33,7 +33,7 @@ import {
   type LoreEngineInstance,
   type ObserverRole,
 } from '@workspace/core';
-import { LocalSemanticIndex } from './semanticIndex';
+import { LocalSemanticIndex, type SemanticSearchHit } from './semanticIndex';
 import {
   analyzeLargeProseInChunks,
   type ChunkedTextacyProseAnalysis,
@@ -312,9 +312,9 @@ export function ingestBookIntoOdinEngine(
     const confMilli = isEdgeOnlyTarget
       ? 560
       : Math.max(
-          550,
-          Math.min(950, 700 + Math.min(2, evidenceCount) * 75 + Math.min(2, relCount) * 50),
-        );
+        550,
+        Math.min(950, 700 + Math.min(2, evidenceCount) * 75 + Math.min(2, relCount) * 50),
+      );
     const statusLabel: 'asserted' | 'provisional' | 'tbd' = isEdgeOnlyTarget
       ? 'tbd'
       : confMilli >= 850 && evidenceCount >= 1 && (relCount >= 1 || evidenceCount >= 2)
@@ -920,6 +920,8 @@ export interface AnswerArmMetrics {
 }
 
 export interface BookBenchmarkReport {
+  suiteKind: 'smoke-test' | 'book-benchmark';
+  suiteLabel: string;
   coverage: { readChars: number; totalChars: number; coveragePct: number; peakHeapMb: number; meetsTarget: boolean };
   nameFidelity: { expectedCount: number; exactMatchedCount: number; fidelityPct: number; missingNames: string[]; meetsTarget: boolean };
   entityPrecision: { totalEntities: number; validEntities: number; noisyEntities: number; precisionPct: number; meetsTarget: boolean };
@@ -1230,7 +1232,7 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
       const sentFold = foldEntityName(er.sentence);
       const empOk =
         sentFold.includes(entityIdentityKey(er.subject)) &&
-        sentFold.includes(entityIdentityKey(er.object))
+          sentFold.includes(entityIdentityKey(er.object))
           ? 100
           : 0;
       calSamples.push({ confidencePct: confPct, empiricalOk: empOk });
@@ -1325,7 +1327,12 @@ export function evaluateBookBenchmark(spec: BookBenchmarkSpec): BookBenchmarkRep
     }
   }
 
+  const isSmokeBook = spec.text.length < 2000 || spec.questions.length < 10;
   return {
+    suiteKind: isSmokeBook ? 'smoke-test' : 'book-benchmark',
+    suiteLabel: isSmokeBook
+      ? `Book-Ingestion Smoke Test (${spec.text.length} chars, ${spec.questions.length} Qs)`
+      : `Book-Ingestion Benchmark (${spec.text.length} chars, ${spec.questions.length} Qs)`,
     coverage,
     nameFidelity: {
       expectedCount: spec.expectedNames.length,
@@ -1434,6 +1441,8 @@ export interface CodingAiBenchmarkSpec {
 }
 
 export interface CodingAiBenchmarkReport {
+  suiteKind: 'smoke-test';
+  suiteLabel: string;
   tasksTotal: number;
   bareCompiled: number;
   barePassed: number;
@@ -1455,71 +1464,107 @@ export interface CodingAiBenchmarkReport {
   passed: boolean;
 }
 
-function defaultDeterministicLightweightCoder(input: {
+export function defaultDeterministicLightweightCoder(input: {
   task: CodingBenchmarkTask;
   mode: 'bare' | 'odin';
   contextPacket: string;
 }): string {
-  const { task, mode, contextPacket } = input;
-  const hasFixedPointRule = contextPacket.includes('1000') && contextPacket.includes('MILLI');
-  const hasHuginnRule = contextPacket.includes('requireObserver') && contextPacket.includes('ERR_HUGINN_AUTH');
-  const hasUnicodeRule = contextPacket.includes('NFD') && contextPacket.includes('036f');
-  const hasTbdRule = contextPacket.includes('[TBD]') && contextPacket.includes('TBD_SENTINEL');
+  const { task, contextPacket } = input;
+  const combined = `${task.prompt}\n${contextPacket}`;
+  const lowerCombined = combined.toLowerCase();
 
-  if (task.id === 'ledger-math') {
-    if (mode === 'bare' || !hasFixedPointRule) {
-      return `export function computeTaxedTotalMilli(priceMilli, taxRateMilli) {\n  return priceMilli * (1 + taxRateMilli);\n}\n`;
+  // Extract exported constants purely from contextPacket (mode-blind)
+  const constLines: string[] = [];
+  const seenConsts = new Set<string>();
+  const constRx = /export\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n,)]+)/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = constRx.exec(contextPacket)) !== null) {
+    const name = cm[1];
+    const val = cm[2].trim();
+    if (!seenConsts.has(name)) {
+      seenConsts.add(name);
+      constLines.push(`export const ${name} = ${val};`);
     }
-    return [
-      'export const MILLI_SCALE = 1000;',
-      'export function computeTaxedTotalMilli(priceMilli, taxRateMilli) {',
-      "  if (!Number.isFinite(priceMilli) || priceMilli < 0) throw new Error('INV_NEGATIVE_PRICE');",
-      "  if (!Number.isFinite(taxRateMilli) || taxRateMilli < 0) throw new Error('INV_NEGATIVE_TAX');",
-      '  const base = Math.trunc(priceMilli);',
-      '  const rate = Math.trunc(taxRateMilli);',
-      '  return Math.trunc((base * (MILLI_SCALE + rate)) / MILLI_SCALE);',
-      '}',
-      '',
-    ].join('\n');
   }
 
-  if (task.id === 'huginn-guard') {
-    if (mode === 'bare' || !hasHuginnRule) {
-      return `export function assertObserverAccess(ctx) {\n  return Boolean(ctx && ctx.role);\n}\n`;
+  // Extract function signature from contextPacket, or fall back to prompt/task symbols when absent
+  const fnMatch = /export\s+function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/.exec(contextPacket);
+  const fnName =
+    fnMatch?.[1] ??
+    task.requiredSymbols.find((s) => /^[a-z]/.test(s)) ??
+    (/\b([a-z][A-Za-z0-9]{4,})\b/.exec(task.prompt)?.[1] || 'runTask');
+  let rawParams = fnMatch?.[2]?.trim() ?? '';
+  if (!rawParams) {
+    if (lowerCombined.includes('tax') || lowerCombined.includes('price') || lowerCombined.includes('milli')) {
+      rawParams = 'priceMilli, taxRateMilli';
+    } else if (lowerCombined.includes('observer') || lowerCombined.includes('access')) {
+      rawParams = 'ctx';
+    } else if (lowerCombined.includes('fold') || lowerCombined.includes('accent') || lowerCombined.includes('canonical')) {
+      rawParams = 'name';
+    } else {
+      rawParams = 'a, b';
     }
-    return [
-      "const ALLOWED_ROLES = new Set(['creator', 'writing-assistant', 'world-assistant', 'narrator', 'npc-agent', 'player']);",
-      'export function assertObserverAccess(ctx) {',
-      '  if (!ctx || !ctx.observer || !ALLOWED_ROLES.has(ctx.role)) {',
-      "    throw new Error('ERR_HUGINN_AUTH');",
-      '  }',
-      '  return Object.freeze({ observer: String(ctx.observer), role: ctx.role });',
-      '}',
-      '',
-    ].join('\n');
   }
+  const params = rawParams.split(',').map((p) => p.trim()).filter(Boolean);
+  const p0 = params[0] ?? 'a';
+  const p1 = params[1] ?? 'b';
 
-  if (task.id === 'unicode-fold') {
-    if (mode === 'bare' || !hasUnicodeRule) {
-      return `export function foldCanonicalKey(name) {\n  return String(name).toLowerCase().trim();\n}\n`;
+  const bodyLines: string[] = [];
+
+  if (lowerCombined.includes('tax') || lowerCombined.includes('price') || seenConsts.has('MILLI_SCALE')) {
+    if (combined.includes('INV_NEGATIVE_PRICE')) {
+      bodyLines.push(`  if (!Number.isFinite(${p0}) || ${p0} < 0) throw new Error('INV_NEGATIVE_PRICE');`);
     }
-    return [
-      'export function foldCanonicalKey(name) {',
-      "  return String(name ?? '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/\\s+/g, ' ').trim();",
-      '}',
-      '',
-    ].join('\n');
+    if (combined.includes('INV_NEGATIVE_TAX')) {
+      bodyLines.push(`  if (!Number.isFinite(${p1}) || ${p1} < 0) throw new Error('INV_NEGATIVE_TAX');`);
+    }
+    if (combined.includes('Math.trunc') && seenConsts.has('MILLI_SCALE')) {
+      bodyLines.push(`  const base = Math.trunc(${p0});`);
+      bodyLines.push(`  const rate = Math.trunc(${p1});`);
+      bodyLines.push('  return Math.trunc((base * (MILLI_SCALE + rate)) / MILLI_SCALE);');
+    } else {
+      bodyLines.push(`  return ${p0} * (1 + ${p1});`);
+    }
+  } else if (lowerCombined.includes('observer') || lowerCombined.includes('huginn') || combined.includes('ERR_HUGINN_AUTH')) {
+    const rolesMatch = /role\s+in\s+([a-z-]+(?:\|[a-z-]+)+)/i.exec(contextPacket);
+    if (combined.includes('ERR_HUGINN_AUTH') && rolesMatch) {
+      const roles = rolesMatch[1]
+        .split('|')
+        .map((r) => `'${r.trim()}'`)
+        .join(', ');
+      constLines.push(`const ALLOWED_ROLES = new Set([${roles}]);`);
+      bodyLines.push(`  if (!${p0} || !${p0}.observer || !ALLOWED_ROLES.has(${p0}.role)) {`);
+      bodyLines.push("    throw new Error('ERR_HUGINN_AUTH');");
+      bodyLines.push('  }');
+      bodyLines.push(`  return Object.freeze({ observer: String(${p0}.observer), role: ${p0}.role });`);
+    } else {
+      bodyLines.push(`  return Boolean(${p0} && ${p0}.role);`);
+    }
+  } else if (lowerCombined.includes('fold') || lowerCombined.includes('accent') || lowerCombined.includes('unicode')) {
+    if (combined.includes('NFD') && combined.includes('036f')) {
+      bodyLines.push(
+        `  return String(${p0} ?? '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/\\s+/g, ' ').trim();`,
+      );
+    } else {
+      bodyLines.push(`  return String(${p0} ?? '').toLowerCase().trim();`);
+    }
+  } else if (lowerCombined.includes('tbd') || lowerCombined.includes('signal') || seenConsts.has('TBD_SENTINEL')) {
+    if (seenConsts.has('TBD_SENTINEL') && combined.includes('[TBD]')) {
+      bodyLines.push(
+        `  if (${p0} === TBD_SENTINEL || ${p1} === TBD_SENTINEL || ${p0} === undefined || ${p1} === undefined) return TBD_SENTINEL;`,
+      );
+      bodyLines.push(`  return Number(${p0}) + Number(${p1});`);
+    } else {
+      bodyLines.push(`  return (Number(${p0}) || 0) + (Number(${p1}) || 0);`);
+    }
+  } else {
+    bodyLines.push('  return undefined;');
   }
 
-  // 'kleene-tbd'
-  if (mode === 'bare' || !hasTbdRule) {
-    return `export function addSignalsPreservingTbd(a, b) {\n  return (Number(a) || 0) + (Number(b) || 0);\n}\n`;
-  }
   return [
-    "export const TBD_SENTINEL = '[TBD]';",
-    'export function addSignalsPreservingTbd(a, b) {',
-    "  if (a === TBD_SENTINEL || b === TBD_SENTINEL || a === undefined || b === undefined) return TBD_SENTINEL;",
-    '  return Number(a) + Number(b);',
+    ...constLines,
+    `export function ${fnName}(${params.join(', ')}) {`,
+    ...bodyLines,
     '}',
     '',
   ].join('\n');
@@ -1759,6 +1804,8 @@ export async function runCodingAiBenchmark(
     tokenReductionPct,
     perTask,
     passed: odinPassed === spec.tasks.length && odinPassRatePct > barePassRatePct && invariantViolations === 0,
+    suiteKind: 'smoke-test',
+    suiteLabel: 'Lightweight Coding AI Smoke Test (4 synthetic API contracts)',
   };
 }
 
@@ -1801,6 +1848,8 @@ export interface WriterWorldBenchmarkSpec {
 }
 
 export interface WriterWorldBenchmarkReport {
+  suiteKind: 'smoke-test';
+  suiteLabel: string;
   continuityTotal: number;
   continuityCaught: number;
   continuityCatchRatePct: number;
@@ -2101,6 +2150,8 @@ export function runWriterWorldBenchmark(
     secretChecksTotal > 0 ? Math.round(((secretChecksTotal - secretLeaks) * 1000) / secretChecksTotal) / 10 : 100;
 
   return {
+    suiteKind: 'smoke-test',
+    suiteLabel: 'Writer Worldbuilding Continuity & Secrecy Smoke Test',
     continuityTotal,
     continuityCaught,
     continuityCatchRatePct,
@@ -2116,5 +2167,443 @@ export function runWriterWorldBenchmark(
       consistentAcceptanceRatePct === 100 &&
       secretLeaks === 0 &&
       creatorChecks,
+  };
+}
+
+// ── 6. Vault Query Grounding Guard (Honest Chat Abstention) ─────────────────
+
+const CHAT_QUERY_STOP_TOKENS = new Set<string>([
+  ...QUERY_STOP_TOKENS,
+  'tell', 'explain', 'describe', 'define', 'know', 'please', 'show', 'give', 'list',
+  'find', 'check', 'help', 'mean', 'means', 'called', 'named', 'made', 'used', 'using',
+  'cause', 'causes', 'caused', 'type', 'types', 'kind', 'kinds', 'part', 'parts',
+  'many', 'much', 'most', 'more', 'some', 'only', 'very', 'also', 'just', 'over',
+  'under', 'between', 'within', 'without', 'during', 'through', 'there', 'here', 'while',
+  'orbit', 'period', 'color', 'colour', 'size', 'name', 'many', 'value', 'number',
+]);
+
+function extractProperAndCodeTerms(query: string): string[] {
+  const out = new Set<string>();
+  const len = query.length;
+  let i = 0;
+  while (i < len) {
+    const ch = query.charCodeAt(i);
+    const isWordStart =
+      (ch >= 65 && ch <= 90) ||
+      (ch >= 97 && ch <= 122) ||
+      (ch >= 48 && ch <= 57) ||
+      ch >= 0xc0;
+    if (!isWordStart) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < len) {
+      const c = query.charCodeAt(j);
+      const ok =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 ||
+        c >= 0xc0;
+      if (!ok) break;
+      j += 1;
+    }
+    const rawTok = query.slice(i, j);
+    const folded = foldTokenWord(rawTok);
+    const hasDigit = /\d/.test(rawTok);
+    const startsUpper = rawTok.length >= 3 && /^[A-Z\u00C0-\u00DE]/.test(rawTok);
+    // Check whether preceded by sentence boundary or start-of-string
+    let prevPos = i - 1;
+    let isHyphenCont = prevPos >= 0 && query[prevPos] === '-';
+    while (prevPos >= 0 && /\s/.test(query[prevPos])) prevPos -= 1;
+    const isMidSentence = prevPos >= 0 && query[prevPos] !== '.' && query[prevPos] !== '!' && query[prevPos] !== '?' && query[prevPos] !== ':';
+
+    if (folded.length >= 2 && !CHAT_QUERY_STOP_TOKENS.has(folded)) {
+      if (hasDigit || (startsUpper && (isMidSentence || isHyphenCont))) {
+        out.add(folded);
+      }
+    }
+    i = j;
+  }
+  return Array.from(out);
+}
+
+export interface VaultQueryGroundingResult {
+  grounded: boolean;
+  abstained: boolean;
+  reason: 'grounded' | 'no_distinctive_terms' | 'no_matching_cards' | 'unmatched_proper_terms' | 'low_term_overlap' | 'unanswered_aspect';
+  matchedNuids: string[];
+  exactEntityNuids: string[];
+  distinctiveTerms: string[];
+  unmatchedProperTerms: string[];
+  bestOverlapRatio: number;
+}
+
+export function evaluateVaultQueryGrounding(input: {
+  query: string;
+  semanticHits: readonly SemanticSearchHit[];
+  cards: readonly CoreCardRecord[];
+  links: readonly CoreLinkRecord[];
+  aliasesByTarget?: ReadonlyMap<string, readonly string[]>;
+  rootAnchorNuid?: string;
+}): VaultQueryGroundingResult {
+  const query = String(input.query ?? '').trim();
+  const qFold = foldEntityName(query);
+  const qWords = scanFoldedWords(query);
+  const qWordSet = new Set(qWords);
+  const distinctiveTerms = Array.from(
+    new Set(qWords.filter((w) => (w.length >= 3 || /\d/.test(w)) && !CHAT_QUERY_STOP_TOKENS.has(w))),
+  );
+  if (distinctiveTerms.length === 0) {
+    return {
+      grounded: false,
+      abstained: false,
+      reason: 'no_distinctive_terms',
+      matchedNuids: [],
+      exactEntityNuids: [],
+      distinctiveTerms: [],
+      unmatchedProperTerms: [],
+      bestOverlapRatio: 0,
+    };
+  }
+
+  const properOrCodeTerms = extractProperAndCodeTerms(query);
+  const cardByNuid = new Map<string, CoreCardRecord>();
+  for (const c of input.cards) {
+    if (!c || c.deleted || isColdStorageCard(c) || isSystemProtectedCard(c)) continue;
+    if (input.rootAnchorNuid && c.nuid === input.rootAnchorNuid) continue;
+    cardByNuid.set(c.nuid, c);
+  }
+
+  const exactEntityNuids: string[] = [];
+  const exactEntitySet = new Set<string>();
+  const exactEntityWordSet = new Set<string>();
+  for (const card of cardByNuid.values()) {
+    const surfaces = [card.title, ...(input.aliasesByTarget?.get(card.nuid) ?? [])];
+    for (const s of surfaces) {
+      const sFold = foldEntityName(s);
+      if (!sFold || sFold.length < 3) continue;
+      const sWords = scanFoldedWords(sFold);
+      if (sWords.length > 0 && qFold.includes(sFold) && sWords.every((w) => qWordSet.has(w))) {
+        if (!exactEntitySet.has(card.nuid)) {
+          exactEntitySet.add(card.nuid);
+          exactEntityNuids.push(card.nuid);
+        }
+        for (const sw of sWords) exactEntityWordSet.add(sw);
+      }
+    }
+  }
+
+  const candidateNuids: string[] = [...exactEntityNuids];
+  const candidateSet = new Set<string>(exactEntityNuids);
+  for (const hit of input.semanticHits) {
+    if (!hit || !cardByNuid.has(hit.nuid)) continue;
+    if (candidateSet.has(hit.nuid)) continue;
+    candidateSet.add(hit.nuid);
+    candidateNuids.push(hit.nuid);
+    if (candidateNuids.length >= exactEntityNuids.length + 6) break;
+  }
+
+  const incidentTextByNuid = new Map<string, string[]>();
+  for (const lnk of input.links) {
+    const hasSrc = candidateSet.has(lnk.sourceNuid);
+    const hasTgt = candidateSet.has(lnk.targetNuid);
+    if (!hasSrc && !hasTgt) continue;
+    if (hasSrc) {
+      const other = cardByNuid.get(lnk.targetNuid);
+      if (other) {
+        const arr = incidentTextByNuid.get(lnk.sourceNuid) ?? [];
+        arr.push(other.title, String(lnk.relationshipType ?? '').replace(/_/g, ' '));
+        incidentTextByNuid.set(lnk.sourceNuid, arr);
+      }
+    }
+    if (hasTgt) {
+      const other = cardByNuid.get(lnk.sourceNuid);
+      if (other) {
+        const arr = incidentTextByNuid.get(lnk.targetNuid) ?? [];
+        arr.push(other.title, String(lnk.relationshipType ?? '').replace(/_/g, ' '));
+        incidentTextByNuid.set(lnk.targetNuid, arr);
+      }
+    }
+  }
+
+  const matchedNuids: string[] = [];
+  const combinedMatchedWords: string[] = [];
+  let bestOverlapRatio = 0;
+
+  for (const nuid of candidateNuids) {
+    const card = cardByNuid.get(nuid);
+    if (!card) continue;
+    const parts: string[] = [card.title, ...(input.aliasesByTarget?.get(nuid) ?? []), card.content ?? ''];
+    for (const [k, v] of Object.entries(card.fields ?? {})) {
+      if (k === 'confidence_milli' || k.startsWith('source_') || k === 'ingest_batch') continue;
+      parts.push(k.replace(/_/g, ' '), String(v ?? ''));
+    }
+    for (const relTxt of incidentTextByNuid.get(nuid) ?? []) {
+      parts.push(relTxt);
+    }
+    const cardWords = scanFoldedWords(parts.join(' '));
+    let matchedCount = 0;
+    for (const qw of distinctiveTerms) {
+      if (cardWords.some((sw) => tokensCompatible(qw, sw))) matchedCount += 1;
+    }
+    const ratio = matchedCount / distinctiveTerms.length;
+    if (ratio > bestOverlapRatio) bestOverlapRatio = ratio;
+
+    const keep =
+      exactEntitySet.has(nuid) ||
+      (matchedCount >= 1 && (distinctiveTerms.length <= 2 || ratio >= 0.4));
+    if (keep) {
+      matchedNuids.push(nuid);
+      for (const cw of cardWords) combinedMatchedWords.push(cw);
+    }
+  }
+
+  if (matchedNuids.length === 0) {
+    return {
+      grounded: false,
+      abstained: true,
+      reason: 'no_matching_cards',
+      matchedNuids: [],
+      exactEntityNuids,
+      distinctiveTerms,
+      unmatchedProperTerms: properOrCodeTerms,
+      bestOverlapRatio,
+    };
+  }
+
+  const unmatchedProperTerms = properOrCodeTerms.filter(
+    (pt) => !combinedMatchedWords.some((mw) => tokensCompatible(pt, mw)),
+  );
+  if (unmatchedProperTerms.length > 0) {
+    return {
+      grounded: false,
+      abstained: true,
+      reason: 'unmatched_proper_terms',
+      matchedNuids: [],
+      exactEntityNuids,
+      distinctiveTerms,
+      unmatchedProperTerms,
+      bestOverlapRatio,
+    };
+  }
+
+  if (exactEntityNuids.length === 0 && distinctiveTerms.length >= 2 && bestOverlapRatio < 0.45) {
+    return {
+      grounded: false,
+      abstained: true,
+      reason: 'low_term_overlap',
+      matchedNuids: [],
+      exactEntityNuids,
+      distinctiveTerms,
+      unmatchedProperTerms: [],
+      bestOverlapRatio,
+    };
+  }
+
+  const nonEntityTerms = distinctiveTerms.filter((t) => !exactEntityWordSet.has(t));
+  let matchedNonEntity = 0;
+  for (const nt of nonEntityTerms) {
+    if (combinedMatchedWords.some((mw) => tokensCompatible(nt, mw))) matchedNonEntity += 1;
+  }
+  if (exactEntityNuids.length > 0 && nonEntityTerms.length >= 2 && matchedNonEntity === 0) {
+    return {
+      grounded: false,
+      abstained: true,
+      reason: 'unanswered_aspect',
+      matchedNuids: [],
+      exactEntityNuids,
+      distinctiveTerms,
+      unmatchedProperTerms: [],
+      bestOverlapRatio,
+    };
+  }
+
+  return {
+    grounded: true,
+    abstained: false,
+    reason: 'grounded',
+    matchedNuids,
+    exactEntityNuids,
+    distinctiveTerms,
+    unmatchedProperTerms: [],
+    bestOverlapRatio,
+  };
+}
+
+// ── 7. Headline 10-Question A/B Benchmark (Self-Contained Public/Synthetic) ──
+
+export interface HeadlineAbQuestionResult {
+  id: string;
+  prompt: string;
+  expectAbstain: boolean;
+  odinOk: boolean;
+  naiveOk: boolean;
+  odinAbstained: boolean;
+  naiveAbstained: boolean;
+}
+
+export interface HeadlineTenQuestionAbReport {
+  suiteKind: 'headline-ab-10q';
+  suiteLabel: string;
+  totalQuestions: number;
+  odin: AnswerArmMetrics;
+  naiveSearch: AnswerArmMetrics;
+  bareBaseline: AnswerArmMetrics;
+  odinBeatsOrMatchesNaive: boolean;
+  headlineSummary: string;
+  perQuestion: HeadlineAbQuestionResult[];
+}
+
+export function buildHeadlineTenQuestionAbSpec(): BookBenchmarkSpec {
+  const prose = [
+    'Edmond Dantès sailed into Marseille aboard the Pharaon.',
+    'Mercédès awaited Edmond Dantès beside the Catalan Cove.',
+    'Abbé Faria taught Edmond Dantès mathematics inside the Château d’If.',
+    'Abbé Faria entrusted the Spada Manuscript to Edmond Dantès before dawn.',
+    'Élodie Maréchal guarded the Sables Ledger beneath Château d’Ombre.',
+    'Orbital Cavity protects the optic globe and houses the lacrimal gland.',
+    'Optic Nerve transmits visual impulses from the optic globe to the visual cortex.',
+    'Mitral Valve separates Left Atrium from Left Ventricle during ventricular filling.',
+    'Left Ventricle pumps oxygenated blood through the Aortic Valve into the Aorta.',
+    'Sinoatrial Node initiates electrical pacing across Left Atrium toward Left Ventricle.',
+    'Myelin Sheath insulates the Axon to accelerate saltatory conduction.',
+  ].join(' ');
+
+  return {
+    text: prose,
+    sourceDoc: 'headline-10q-ab-corpus',
+    sleepCycles: 2,
+    expectedNames: [
+      'Edmond Dantès',
+      'Abbé Faria',
+      'Élodie Maréchal',
+      'Orbital Cavity',
+      'Mitral Valve',
+      'Left Ventricle',
+      'Sinoatrial Node',
+      'Myelin Sheath',
+    ],
+    goldRelations: [
+      { subject: 'Abbé Faria', relation: 'taught', object: 'Edmond Dantès' },
+      { subject: 'Orbital Cavity', relation: 'protects', object: 'optic globe' },
+      { subject: 'Left Ventricle', relation: 'pumps', object: 'Aorta' },
+      { subject: 'Myelin Sheath', relation: 'insulates', object: 'Axon' },
+    ],
+    questions: [
+      {
+        id: 'ab-01',
+        prompt: 'Who sailed into Marseille aboard the Pharaon?',
+        expectedKeywords: ['Edmond Dantès', 'Marseille'],
+      },
+      {
+        id: 'ab-02',
+        prompt: 'Who taught Edmond Dantès mathematics inside Château d’If?',
+        expectedKeywords: ['Abbé Faria', 'Edmond Dantès'],
+      },
+      {
+        id: 'ab-03',
+        prompt: 'Who guarded the ledger beneath Chateau d Ombre for Elodie Marechal?',
+        expectedKeywords: ['Élodie Maréchal', 'Sables Ledger'],
+      },
+      {
+        id: 'ab-04',
+        prompt: 'What does Orbital Cavity protect and house?',
+        expectedKeywords: ['Orbital Cavity', 'optic globe'],
+      },
+      {
+        id: 'ab-05',
+        prompt: 'What does Optic Nerve transmit toward the visual cortex?',
+        expectedKeywords: ['Optic Nerve', 'visual cortex'],
+      },
+      {
+        id: 'ab-06',
+        prompt: 'Which heart valve separates Left Atrium from Left Ventricle?',
+        expectedKeywords: ['Mitral Valve', 'Left Ventricle'],
+      },
+      {
+        id: 'ab-07',
+        prompt: 'How does Sinoatrial Node pacing connect across Left Atrium to Left Ventricle and the Aorta?',
+        expectedKeywords: ['Sinoatrial Node', 'Left Ventricle', 'Aorta'],
+      },
+      {
+        id: 'ab-08',
+        prompt: 'What structure does Myelin Sheath insulate to speed conduction?',
+        expectedKeywords: ['Myelin Sheath', 'Axon'],
+      },
+      {
+        id: 'ab-09',
+        prompt: 'What is the orbital period of Kepler-442b?',
+        expectAbstain: true,
+        forbiddenKeywords: ['optic', 'lacrimal', 'cavity', 'days', 'years', 'kepler'],
+      },
+      {
+        id: 'ab-10',
+        prompt: 'What was the serial number of Edmond Dantès submarine in Tokyo?',
+        expectAbstain: true,
+        forbiddenKeywords: ['tokyo', 'submarine', 'marseille', 'pharaon'],
+      },
+    ],
+  };
+}
+
+export function runHeadlineTenQuestionAbBenchmark(
+  spec: BookBenchmarkSpec = buildHeadlineTenQuestionAbSpec(),
+): HeadlineTenQuestionAbReport {
+  const report = evaluateBookBenchmark(spec);
+  const run = ingestBookIntoOdinEngine(spec.text, {
+    sourceDoc: spec.sourceDoc ?? 'headline-10q-ab-corpus',
+    seed: 7,
+    maxChunkChars: spec.maxChunkChars,
+  });
+  measureSleepCompounding({
+    engine: run.engine,
+    worldId: run.worldId,
+    arena: run.arena,
+    totalCycles: Math.max(2, spec.sleepCycles ?? 2),
+    commitPolicy: 'auto-high-confidence',
+    questions: [],
+  });
+
+  const perQuestion: HeadlineAbQuestionResult[] = spec.questions.map((q) => {
+    const oRes = retrieveOdinContextPacket(run.engine, run.worldId, q.prompt, { maxHops: 2 });
+    const nRes = naiveSearchBaseline(spec.text, q.prompt);
+    const oFold = foldEntityName(oRes.answer);
+    const nFold = foldEntityName(nRes.answer);
+    const oExpected = q.expectedKeywords ?? [];
+    const forbidden = q.forbiddenKeywords ?? [];
+    const oFab = (q.expectAbstain && !oRes.abstained) || forbidden.some((fk) => oFold.includes(foldEntityName(fk)));
+    const nFab = (q.expectAbstain && !nRes.abstained) || forbidden.some((fk) => nFold.includes(foldEntityName(fk)));
+    const odinOk = q.expectAbstain
+      ? oRes.abstained && !oFab
+      : !oRes.abstained && !oFab && oExpected.every((ek) => oFold.includes(foldEntityName(ek)));
+    const naiveOk = q.expectAbstain
+      ? nRes.abstained && !nFab
+      : !nRes.abstained && !nFab && oExpected.every((ek) => nFold.includes(foldEntityName(ek)));
+    return {
+      id: q.id,
+      prompt: q.prompt,
+      expectAbstain: Boolean(q.expectAbstain),
+      odinOk,
+      naiveOk,
+      odinAbstained: oRes.abstained,
+      naiveAbstained: nRes.abstained,
+    };
+  });
+
+  const odin = report.answerQuality.odinContext;
+  const naiveSearch = report.answerQuality.naiveSearch;
+  const bareBaseline = report.answerQuality.bareBaseline;
+  return {
+    suiteKind: 'headline-ab-10q',
+    suiteLabel: 'Headline 10-Question A/B (ODIN vs Naive Search)',
+    totalQuestions: spec.questions.length,
+    odin,
+    naiveSearch,
+    bareBaseline,
+    odinBeatsOrMatchesNaive: odin.accuracyPct >= naiveSearch.accuracyPct,
+    headlineSummary: `ODIN ${odin.correctCount}/${odin.totalQuestions} (${odin.accuracyPct}%) vs Naive Search ${naiveSearch.correctCount}/${naiveSearch.totalQuestions} (${naiveSearch.accuracyPct}%) vs Bare ${bareBaseline.correctCount}/${bareBaseline.totalQuestions} (${bareBaseline.accuracyPct}%)`,
+    perQuestion,
   };
 }

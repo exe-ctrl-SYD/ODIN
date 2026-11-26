@@ -595,6 +595,17 @@ function populateFocalCardSelect(selectEl, cards, preferredNuid) {
   selectEl.value = targetVal;
 }
 
+function computeHeapDisplay(heapUsedMB, heapCapMB) {
+  const used = Number.isFinite(Number(heapUsedMB)) ? Number(heapUsedMB) : 0;
+  const cap = Number.isFinite(Number(heapCapMB)) && Number(heapCapMB) > 0 ? Math.round(Number(heapCapMB)) : null;
+  const pct = cap ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+  const pillClass = !cap ? 'safe' : pct >= 90 ? 'crimson' : pct >= 80 ? 'gold' : 'safe';
+  const barColor = !cap ? 'var(--cyan)' : pct >= 90 ? 'var(--crimson)' : pct >= 80 ? 'var(--gold)' : 'var(--cyan)';
+  const badgeText = cap ? `Heap: ${used} / ${cap} MB` : `Heap: ${used} MB`;
+  const valueText = cap ? `${used} / ${cap} MB` : `${used} MB`;
+  return { used, cap, pct, pillClass, barColor, badgeText, valueText };
+}
+
 function renderTopMetrics(st) {
   document.getElementById('metric-cards').textContent = `Cards: ${st.systemHealth?.totalCards ?? st.cards?.length ?? 0}`;
   document.getElementById('metric-links').textContent = `Links: ${st.systemHealth?.totalLinks ?? st.links?.length ?? 0}`;
@@ -604,8 +615,9 @@ function renderTopMetrics(st) {
   if (st.systemHealth?.heapUsedMB !== undefined) {
     const heapEl = document.getElementById('metric-heap');
     if (heapEl) {
-      heapEl.textContent = `Heap: ${st.systemHealth.heapUsedMB} / ${st.systemHealth.heapCapMB ?? 96} MB`;
-      heapEl.className = `pill ${st.systemHealth.heapUsedMB > 80 ? 'crimson' : st.systemHealth.heapUsedMB > 60 ? 'gold' : 'safe'}`;
+      const hd = computeHeapDisplay(st.systemHealth.heapUsedMB, st.systemHealth.heapCapMB);
+      heapEl.textContent = hd.badgeText;
+      heapEl.className = `pill ${hd.pillClass}`;
     }
   }
 
@@ -2574,7 +2586,8 @@ function renderGraphWalksWorkspace(st) {
     savedSub = bm.rawLmBaseline ? '0% offloaded (LLM ran alone)' : `Mean across ${bm.tasks} tasks`;
     graphScale = maxRow ? `${maxRow.nodeCount}V / ${maxRow.edgeCount}E` : '--';
     graphSub = `Max scale (${maxRow?.scale ?? 'max'}) Huginn index`;
-    timeHeapLabel = 'Peak V8 Heap (96 MB cap)';
+    const liveCap = st.systemHealth?.heapCapMB;
+    timeHeapLabel = liveCap ? `Peak V8 Heap (${liveCap} MB cap)` : 'Peak V8 Heap';
     timeHeap = `${bm.peakHeapMB} MB peak`;
     timeHeapSub = `Heap now: ${st.systemHealth?.heapUsedMB ?? '--'} MB`;
   }
@@ -2704,15 +2717,16 @@ async function refreshRefineryPreview() {
 
 function renderMonitorWorkspace(st) {
   const h = st.systemHealth ?? {};
-  const memPct = Math.min(100, Math.round(((h.heapUsedMB ?? 0) / (h.heapCapMB ?? 96)) * 100));
+  const hd = computeHeapDisplay(h.heapUsedMB ?? 0, h.heapCapMB);
+  const memPct = hd.pct;
   const errCounts = st.errorCounts ?? { error: 0, warn: 0 };
 
   document.getElementById('mon-health-grid').innerHTML = `
     <div class="health-card">
-      <div class="telemetry-title"><span>Node Heap Memory</span><span>${memPct}%</span></div>
-      <div class="health-value">${h.heapUsedMB ?? 0} / ${h.heapCapMB ?? 96} MB</div>
+      <div class="telemetry-title"><span>Node Heap Memory</span><span>${hd.cap ? `${memPct}%` : '--'}</span></div>
+      <div class="health-value">${hd.valueText}</div>
       <div class="muted">RSS: ${h.rssMB ?? 0} MB • Uptime: ${h.uptimeSec ?? 0}s</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${memPct}%; background:${memPct > 80 ? 'var(--crimson)' : 'var(--cyan)'};"></div></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${memPct}%; background:${hd.barColor};"></div></div>
     </div>
     <div class="health-card">
       <div class="telemetry-title"><span>Journal Hash Chain</span><span class="${h.journalValid ? 'badge-ok' : 'badge-fail'}">${h.journalValid ? 'VALID' : 'BROKEN'}</span></div>

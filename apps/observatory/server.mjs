@@ -93,6 +93,7 @@ import {
   isJunkEntityName,
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
+  evaluateVaultQueryGrounding,
   expandTraceryGrammar,
   extractImplicitRelationsWithLoopback,
   generateGroundedOrLoopback,
@@ -2661,6 +2662,9 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     refineryCount: countRefineryRecords(),
     semanticIndexedCards: semanticIndex.size,
   };
+  const heapCapMB = Math.round(v8.getHeapStatistics().heap_size_limit / (1024 * 1024));
+  const heapPct = heapCapMB > 0 ? Math.min(100, Math.round((heapUsedMB / heapCapMB) * 100)) : 0;
+  const heapTier = heapPct >= 90 ? 'critical' : heapPct >= 80 ? 'warn' : 'safe';
 
   return {
     activeWorkspace: {
@@ -2755,7 +2759,9 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       heapUsedMB,
       heapTotalMB,
       rssMB,
-      heapCapMB: Math.round(v8.getHeapStatistics().heap_size_limit / (1024 * 1024)),
+      heapCapMB,
+      heapPct,
+      heapTier,
       uptimeSec: Math.round(process.uptime()),
       totalCards: cards.length,
       totalLinks: links.length,
@@ -7615,7 +7621,12 @@ function buildOfflineGroundedReply({
   manualTeachPrompt,
   loreContext,
   odinTelemetry,
+  abstained = false,
 }) {
+  if (abstained) {
+    const cleanPrompt = String(message ?? '').trim().slice(0, 120);
+    return `I don't have grounded evidence in this vault to answer "${cleanPrompt}". [TBD] Insufficient grounded evidence in canon; abstaining rather than guessing from unrelated cards.`;
+  }
   const sections = [];
   const lexicon = getDefaultYggdrasilLexicon();
   const telemetry =
@@ -11253,18 +11264,63 @@ const server = http.createServer(async (req, res) => {
 
       reindexWorldSemantics();
       const semanticHits = semanticIndex.search(message, 6);
+      const isGapQuery = /\b(?:tbd|unresolved|epistemic\s+gap|gaps?|merge[\s_-]?candidates?)\b/i.test(message);
+      const isCommandOrMetaTurn = Boolean(
+        directTaught ||
+        manualTeachPrompt ||
+        learnedConcept ||
+        loreScriptResult ||
+        interceptedQueries.length > 0 ||
+        (body.focalNuid && world.cards.has(body.focalNuid)) ||
+        isGapQuery,
+      );
+      const visibleCardsForChat = state.engine.queries.card.list({ worldId: 'default', observer, role });
+      const chatAliasesByTarget = new Map();
+      for (const al of world.nuidAliases.values()) {
+        if (!al?.surface || !al?.targetNuid) continue;
+        const arr = chatAliasesByTarget.get(al.targetNuid) ?? [];
+        if (!arr.includes(al.surface)) arr.push(al.surface);
+        chatAliasesByTarget.set(al.targetNuid, arr);
+      }
+      const grounding = evaluateVaultQueryGrounding({
+        query: message,
+        semanticHits,
+        cards: visibleCardsForChat,
+        links: world.links,
+        aliasesByTarget: chatAliasesByTarget,
+        rootAnchorNuid: ROOT_ANCHOR_NUID,
+      });
+      const chatAbstained = !isCommandOrMetaTurn && grounding.abstained;
+      let effectiveSemanticHits = chatAbstained ? [] : semanticHits;
+      if (!chatAbstained && !isCommandOrMetaTurn && grounding.matchedNuids.length > 0) {
+        const matchedSet = new Set(grounding.matchedNuids);
+        effectiveSemanticHits = semanticHits.filter((h) => matchedSet.has(h.nuid));
+        for (const exactId of grounding.exactEntityNuids) {
+          if (!effectiveSemanticHits.some((h) => h.nuid === exactId)) {
+            const c = world.cards.get(exactId);
+            if (c) {
+              effectiveSemanticHits.unshift({ nuid: c.nuid, title: c.title, scoreMilli: 1000, matchedTerms: grounding.distinctiveTerms });
+            }
+          }
+        }
+      }
+
       const msgLower = message.toLowerCase();
-      let focalNuid =
-        body.focalNuid && world.cards.has(body.focalNuid)
-          ? body.focalNuid
-          : semanticHits[0]?.nuid ??
-          Array.from(world.cards.values()).find(
-            (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
-          )?.nuid ??
-          getFocalNuid(world);
+      let focalNuid = null;
+      if (!chatAbstained) {
+        focalNuid =
+          body.focalNuid && world.cards.has(body.focalNuid)
+            ? body.focalNuid
+            : grounding.exactEntityNuids[0] ??
+            effectiveSemanticHits[0]?.nuid ??
+            Array.from(world.cards.values()).find(
+              (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
+            )?.nuid ??
+            getFocalNuid(world);
+      }
 
       let loreContext = '';
-      if (focalNuid && world.cards.has(focalNuid)) {
+      if (!chatAbstained && focalNuid && world.cards.has(focalNuid)) {
         const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
         loreContext = horizon.text;
       }
@@ -11283,7 +11339,7 @@ const server = http.createServer(async (req, res) => {
         observer,
         role,
         focalNuid,
-        semanticHits,
+        semanticHits: effectiveSemanticHits,
         interceptedQueries,
         loreScriptResult,
         learnedConcept,
@@ -11291,6 +11347,7 @@ const server = http.createServer(async (req, res) => {
         manualTeachPrompt,
         loreContext,
         odinTelemetry,
+        abstained: chatAbstained,
       });
 
       const useLoopback = Boolean(loopbackUrl && isLoopbackEndpoint(loopbackUrl));
@@ -11334,6 +11391,9 @@ const server = http.createServer(async (req, res) => {
             groundedTermsInLmReply: [],
           };
         }
+      } else if (chatAbstained) {
+        reply = odinDirectReply;
+        replyMode = 'odin-direct';
       } else if (requestedMode === 'odin-plus-ai') {
         if (useLoopback) {
           const lexGrounding = odinTelemetry.yggdrasilHits.slice(0, 5).map(
@@ -11398,9 +11458,12 @@ const server = http.createServer(async (req, res) => {
         reply,
         mode: replyMode,
         backendMode: requestedMode,
+        abstained: chatAbstained,
+        grounded: Boolean(isCommandOrMetaTurn || grounding.grounded),
+        ...(chatAbstained ? { abstainReason: grounding.reason } : {}),
         ...(fallbackReason ? { fallbackReason } : {}),
         focalNuid: focalNuid ?? null,
-        semanticHits,
+        semanticHits: effectiveSemanticHits,
         learnedConcept,
         directTaught,
         manualTeachPrompt,

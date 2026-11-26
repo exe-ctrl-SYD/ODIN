@@ -21,6 +21,7 @@ export interface TraceryExpansionResult {
   usedSymbols: string[];
   drawCount: number;
   bindings: Record<string, string>;
+  abstained?: boolean;
 }
 
 const VOWELS = new Set(['a', 'e', 'i', 'o', 'u']);
@@ -325,6 +326,7 @@ export interface GroundedSynthesisInput {
   branchId?: string;
   branchScore?: number;
   grammar?: TraceryGrammar;
+  requireGrounding?: boolean;
 }
 
 /**
@@ -333,6 +335,15 @@ export interface GroundedSynthesisInput {
  */
 export function synthesizeGroundedResponse(input: GroundedSynthesisInput): TraceryExpansionResult {
   const parsed = parseLoreContext(input.loreContextText);
+  if (parsed.document.nodes.length === 0 && (input.requireGrounding || !(input.planSteps && input.planSteps.length > 0))) {
+    return {
+      text: 'I do not have grounded evidence in canon to answer this request. [TBD]',
+      usedSymbols: ['abstain'],
+      drawCount: 0,
+      bindings: {},
+      abstained: true,
+    };
+  }
   const focal = parsed.document.nodes[0];
   const nodeLabels = parsed.document.nodes.map((n) => n.label);
   const firstEdge = parsed.document.edges[0];

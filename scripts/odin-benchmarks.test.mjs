@@ -11,8 +11,10 @@ import {
   LocalSemanticIndex,
   buildDefaultCodingBenchmarkSpec,
   buildDefaultWriterBenchmarkSpec,
+  defaultDeterministicLightweightCoder,
   evaluateBookBenchmark,
   runCodingAiBenchmark,
+  runHeadlineTenQuestionAbBenchmark,
   runWriterWorldBenchmark,
 } from '../packages/linguistics/dist/index.js';
 
@@ -101,7 +103,9 @@ test('Book-Ingestion Benchmark evaluates all 11 ALIGNMENT.md metrics and +ODIN b
     ],
   });
 
-  // Assert all 11 ALIGNMENT.md metrics
+  // Assert all 11 ALIGNMENT.md metrics + honest smoke label
+  assert.equal(report.suiteKind, 'smoke-test');
+  assert.match(report.suiteLabel, /Smoke Test/i);
   assert.equal(report.coverage.coveragePct, 100);
   assert.ok(report.coverage.peakHeapMb < 128);
   assert.ok(report.nameFidelity.fidelityPct >= 98, `Missing names: ${report.nameFidelity.missingNames.join(', ')}`);
@@ -169,6 +173,8 @@ test('Lightweight Coding AI Benchmark compiles whole generated files and passes 
       },
     });
 
+    assert.equal(report.suiteKind, 'smoke-test');
+    assert.match(report.suiteLabel, /Smoke Test/i);
     assert.equal(report.tasksTotal, 4);
     assert.equal(report.odinCompiled, 4);
     assert.equal(report.odinPassed, 4);
@@ -184,6 +190,8 @@ test('Lightweight Coding AI Benchmark compiles whole generated files and passes 
 test('Writer Worldbuilding Benchmark catches continuity errors, accepts consistent ideas, and leaks zero Huginn secrets', () => {
   const report = runWriterWorldBenchmark(buildDefaultWriterBenchmarkSpec());
 
+  assert.equal(report.suiteKind, 'smoke-test');
+  assert.match(report.suiteLabel, /Smoke Test/i);
   assert.equal(report.continuityTotal, 2);
   assert.equal(report.continuityCatchRatePct, 100);
   assert.equal(report.consistentTotal, 2);
@@ -210,4 +218,66 @@ test('LocalSemanticIndex Unicode accent folding matches accented and ASCII queri
 
   const hitAsciiElodie = index.search('Elodie Marechal harbor');
   assert.equal(hitAsciiElodie[0]?.nuid, 'C-ELODIE');
+});
+
+test('Coding AI coder is mode-blind and fails cleanly when API contracts are missing', async () => {
+  const baseSpec = buildDefaultCodingBenchmarkSpec();
+  const samplePacket = `${baseSpec.apis[0].apiSignature}. ${baseSpec.apis[0].invariantRule}`;
+  const outBare = defaultDeterministicLightweightCoder({
+    task: baseSpec.tasks[0],
+    mode: 'bare',
+    contextPacket: samplePacket,
+  });
+  const outOdin = defaultDeterministicLightweightCoder({
+    task: baseSpec.tasks[0],
+    mode: 'odin',
+    contextPacket: samplePacket,
+  });
+  assert.equal(outBare, outOdin, 'Coder output must depend strictly on contextPacket, never on mode');
+
+  const brokenSpec = {
+    ...baseSpec,
+    apis: baseSpec.apis.map((api) => ({
+      ...api,
+      apiSignature: `function stub_${api.id}()`,
+      invariantRule: 'Incomplete documentation with no error code or fixed-point contract.',
+    })),
+  };
+  const brokenReport = await runCodingAiBenchmark(brokenSpec);
+  assert.equal(brokenReport.passed, false);
+  assert.ok(brokenReport.odinPassed < brokenReport.tasksTotal);
+});
+
+test('Headline 10-question A/B benchmark evaluates ODIN vs naive search honestly without fabrication', () => {
+  const headline = runHeadlineTenQuestionAbBenchmark();
+  assert.equal(headline.suiteKind, 'headline-ab-10q');
+  assert.equal(headline.totalQuestions, 10);
+  assert.equal(headline.perQuestion.length, 10);
+  assert.equal(headline.odin.abstentionOnUnanswerablePct, 100);
+  assert.equal(headline.odin.fabricationPct, 0);
+  assert.ok(
+    headline.odin.accuracyPct > headline.naiveSearch.accuracyPct,
+    `Expected ODIN (${headline.odin.accuracyPct}%) > Naive Search (${headline.naiveSearch.accuracyPct}%)`,
+  );
+
+  const keplerQ = headline.perQuestion.find((q) => q.id === 'ab-09');
+  assert.equal(keplerQ?.expectAbstain, true);
+  assert.equal(keplerQ?.odinAbstained, true);
+  assert.equal(keplerQ?.odinOk, true);
+  assert.equal(keplerQ?.naiveAbstained, false);
+  assert.equal(keplerQ?.naiveOk, false);
+});
+
+test('CLI scripts/odin-benchmarks.mjs outputs headline 10Q A/B and smoke-test notices', () => {
+  const stdout = execFileSync(process.execPath, ['scripts/odin-benchmarks.mjs', '--suite', 'all'], {
+    encoding: 'utf8',
+  });
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.headline?.suiteKind, 'headline-ab-10q');
+  assert.equal(parsed.headline?.totalQuestions, 10);
+  assert.equal(parsed.smokeTests?.suiteKind, 'smoke-test');
+  assert.match(parsed.smokeTests?.notice ?? '', /smoke tests/i);
+  assert.equal(parsed.smokeTests?.book?.suiteKind, 'smoke-test');
+  assert.equal(parsed.smokeTests?.coding?.suiteKind, 'smoke-test');
+  assert.equal(parsed.smokeTests?.writer?.suiteKind, 'smoke-test');
 });

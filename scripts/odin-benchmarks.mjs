@@ -1,4 +1,4 @@
-// Manual CLI runner for Odin's 3-pillar benchmarks (Book 11-metric suite, Coding AI suite, Writer worldbuilding suite).
+// Manual CLI runner for Odin's headline 10-question A/B benchmark and smoke tests (Book 11-metric, Coding AI, Writer worldbuilding).
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -6,6 +6,7 @@ import {
   buildDefaultWriterBenchmarkSpec,
   evaluateBookBenchmark,
   runCodingAiBenchmark,
+  runHeadlineTenQuestionAbBenchmark,
   runWriterWorldBenchmark,
 } from '../packages/linguistics/dist/index.js';
 
@@ -20,7 +21,19 @@ const bookPath = getArg('--book');
 async function main() {
   const results = {};
 
+  if (suite === 'headline' || suite === 'all') {
+    results.headline = runHeadlineTenQuestionAbBenchmark();
+  }
+
+  const smokeTests = {
+    suiteKind: 'smoke-test',
+    notice:
+      'Smoke tests on tiny synthetic/public-domain fixtures (not full-book benchmarks). Headline score is the 10-question A/B in "headline".',
+  };
+  let hasSmoke = false;
+
   if (suite === 'book' || suite === 'all') {
+    hasSmoke = true;
     const sampleProse =
       bookPath && fs.existsSync(path.resolve(bookPath))
         ? fs.readFileSync(path.resolve(bookPath), 'utf8')
@@ -29,7 +42,7 @@ async function main() {
             'Mercédès awaited Edmond Dantès beside the Catalan cove.',
             'Abbé Faria taught Edmond Dantès mathematics inside the Château d\u2019If.',
           ].join(' ');
-    results.book = evaluateBookBenchmark({
+    smokeTests.book = evaluateBookBenchmark({
       text: sampleProse,
       sourceDoc: bookPath ? path.basename(bookPath) : 'sample-book',
       expectedNames: bookPath ? [] : ['Edmond Dantès', 'Mercédès', 'Abbé Faria'],
@@ -52,11 +65,17 @@ async function main() {
   }
 
   if (suite === 'coding' || suite === 'all') {
-    results.coding = await runCodingAiBenchmark(buildDefaultCodingBenchmarkSpec());
+    hasSmoke = true;
+    smokeTests.coding = await runCodingAiBenchmark(buildDefaultCodingBenchmarkSpec());
   }
 
   if (suite === 'writer' || suite === 'all') {
-    results.writer = runWriterWorldBenchmark(buildDefaultWriterBenchmarkSpec());
+    hasSmoke = true;
+    smokeTests.writer = runWriterWorldBenchmark(buildDefaultWriterBenchmarkSpec());
+  }
+
+  if (hasSmoke) {
+    results.smokeTests = smokeTests;
   }
 
   console.log(JSON.stringify(results, null, 2));
