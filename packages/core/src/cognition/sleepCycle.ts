@@ -124,10 +124,10 @@ export const DEFAULT_SLEEP_CYCLE_CONFIG: SleepCycleConfig = {
   convergeAfterIdleCycles: 3,
   maxConsecutiveErrors: 3,
   caps: {
-    maxTotalCards: 500,
-    maxTotalSynsets: 800,
-    maxTotalLinks: 2500,
-    maxActiveWhispers: 80,
+    maxTotalCards: 50_000,
+    maxTotalSynsets: 50_000,
+    maxTotalLinks: 200_000,
+    maxActiveWhispers: 250,
     heapGuardMb: 78,
   },
 };
@@ -215,6 +215,8 @@ export interface SleepCycleStepResult {
   schedule: AdaptiveSleepSchedule;
   reconciliation: ReconciliationReport;
   pausedReason?: string;
+  capped?: boolean;
+  cappedReason?: string;
 }
 
 export interface SleepCycleRunInput extends Omit<SleepCycleStepInput, 'cycleNumber'> {
@@ -1628,6 +1630,52 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const batchId = canApply ? (input.batchId ?? `sleep-${world.tick}-${cycleNumber}`) : null;
   let remainingBudget = actionBudget;
   let appliedCount = 0;
+  let hitGrowthCap = false;
+  let hitCapReason = '';
+  const maxStagedPerStage = Math.max(actionBudget * 3, 60);
+
+  // Per-step inverted link index built once and kept in sync across merges and new links.
+  const incidentLinks = new Map<string, CoreLinkRecord[]>();
+  const linkPairSet = new Set<string>();
+  const linkIdSet = new Set<string>();
+  let nextLinkSeq = world.links.length + 1;
+  const canonicalPairKey = (a: string, b: string): string => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+  const addLinkToIndex = (link: CoreLinkRecord): void => {
+    linkIdSet.add(link.id);
+    linkPairSet.add(canonicalPairKey(link.sourceNuid, link.targetNuid));
+    let srcList = incidentLinks.get(link.sourceNuid);
+    if (!srcList) {
+      srcList = [];
+      incidentLinks.set(link.sourceNuid, srcList);
+    }
+    srcList.push(link);
+    if (link.targetNuid !== link.sourceNuid) {
+      let tgtList = incidentLinks.get(link.targetNuid);
+      if (!tgtList) {
+        tgtList = [];
+        incidentLinks.set(link.targetNuid, tgtList);
+      }
+      tgtList.push(link);
+    }
+  };
+  const rebuildStepLinkIndex = (): void => {
+    incidentLinks.clear();
+    linkPairSet.clear();
+    linkIdSet.clear();
+    for (const link of world.links) {
+      addLinkToIndex(link);
+    }
+  };
+  const allocStepLinkId = (prefix: string): string => {
+    const base = `${prefix}-c${cycleNumber}`;
+    while (linkIdSet.has(`${base}-${nextLinkSeq}`)) {
+      nextLinkSeq += 1;
+    }
+    const id = `${base}-${nextLinkSeq}`;
+    nextLinkSeq += 1;
+    return id;
+  };
+  rebuildStepLinkIndex();
 
   const findPropCheck = (proposalId: string) => {
     const match = (input.proprioceptionChecks ?? []).find(
@@ -1695,10 +1743,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   // ── Job 1: Build Context ───────────────────────────────────────────────────
   // Reserve at most ~1/3 of the cycle budget for metadata indexing so discovery, merging, linking, and revision always make progress in Cycle 1.
   let contextBudget = Math.max(2, Math.ceil(actionBudget / 3));
+  let job1Staged = 0;
   for (const card of listActiveWorkingCards()) {
     if (canApply && contextBudget <= 0) break;
+    if (!canApply && job1Staged >= maxStagedPerStage) break;
     const neighborLabels: string[] = [];
-    for (const link of world.links) {
+    for (const link of incidentLinks.get(card.nuid) ?? []) {
       if (link.sourceNuid === card.nuid) {
         const tgt = world.cards.get(link.targetNuid);
         if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
@@ -1748,6 +1798,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           return true;
         },
       );
+      if (!canApply) job1Staged += 1;
       if (canApply && !ok && remainingBudget <= 0) break;
     }
   }
@@ -1755,19 +1806,34 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   // ── Job 2: Discover Cards & Settle [TBD] Placeholders ─────────────────────
   const activeBeforeDiscover = listActiveWorkingCards();
   const confirmedNonTbd = activeBeforeDiscover.filter((c) => !isTbdCardRecord(c));
+  const tbdTargetsByLen = new Map<number, Array<{ card: CoreCardRecord; key: string }>>();
+  for (const target of confirmedNonTbd) {
+    const targetKey = entityIdentityKey(target.title);
+    if (!targetKey || targetKey.includes(' ')) continue;
+    let bucket = tbdTargetsByLen.get(targetKey.length);
+    if (!bucket) {
+      bucket = [];
+      tbdTargetsByLen.set(targetKey.length, bucket);
+    }
+    bucket.push({ card: target, key: targetKey });
+  }
+  const mergesBeforeJob2 = summary.duplicatesMerged;
+  let job2Staged = 0;
 
   // 2A. Typo TBD folding (e.g., "Pharoan" -> "Pharaon")
   for (const tbdCard of activeBeforeDiscover) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job2Staged >= maxStagedPerStage) break;
     if (!isTbdCardRecord(tbdCard)) continue;
     const tbdKey = entityIdentityKey(tbdCard.title);
     if (tbdKey && !tbdKey.includes(' ')) {
       const typoMatches: CoreCardRecord[] = [];
-      for (const target of confirmedNonTbd) {
-        if (target.nuid === tbdCard.nuid) continue;
-        const targetKey = entityIdentityKey(target.title);
-        if (!targetKey || targetKey.includes(' ')) continue;
-        if (boundedEditDistanceOne(tbdKey, targetKey)) {
-          typoMatches.push(target);
+      for (const lenCandidate of [tbdKey.length - 1, tbdKey.length, tbdKey.length + 1]) {
+        for (const entry of tbdTargetsByLen.get(lenCandidate) ?? []) {
+          if (entry.card.nuid === tbdCard.nuid || entry.card.deleted || isColdStorageCard(entry.card)) continue;
+          if (boundedEditDistanceOne(tbdKey, entry.key)) {
+            typoMatches.push(entry.card);
+          }
         }
       }
       if (typoMatches.length === 1) {
@@ -1805,16 +1871,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             return ok;
           },
         );
+        if (!canApply) job2Staged += 1;
         if (applied) continue;
       }
     }
 
     // 2B. Evidence-backed TBD settlement -> provisional
     const prose = cardReadableProse(tbdCard);
-    const incidentLinks = world.links.filter(
-      (l) => l.sourceNuid === tbdCard.nuid || l.targetNuid === tbdCard.nuid,
-    ).length;
-    if (prose.length >= 25 || incidentLinks >= 2) {
+    const incidentLinkCount = (incidentLinks.get(tbdCard.nuid) ?? []).length;
+    if (prose.length >= 25 || incidentLinkCount >= 2) {
       const cls = classifyEntitySig({
         title: tbdCard.title,
         body: prose,
@@ -1861,13 +1926,26 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           return true;
         },
       );
+      if (!canApply) job2Staged += 1;
     }
+  }
+  if (summary.duplicatesMerged > mergesBeforeJob2) {
+    rebuildStepLinkIndex();
   }
 
   // 2C. Multi-word concept discovery (e.g., "Classical Conditioning")
-  const compoundCandidates = findMultiWordConceptCandidates(listActiveWorkingCards());
+  const compoundCandidates =
+    (!canApply && job2Staged >= maxStagedPerStage) || (canApply && remainingBudget <= 0)
+      ? []
+      : findMultiWordConceptCandidates(listActiveWorkingCards());
   for (const cand of compoundCandidates) {
-    if (world.cards.size >= caps.maxTotalCards) break;
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job2Staged >= maxStagedPerStage) break;
+    if (world.cards.size >= caps.maxTotalCards) {
+      hitGrowthCap = true;
+      hitCapReason = `Cards ${world.cards.size} >= ${caps.maxTotalCards} cap`;
+      break;
+    }
     const cls = classifyEntitySig({ title: cand.title, body: cand.evidence });
     const sig = cls.confidence >= 0.8 && cls.sig !== 'LOR' ? cls.sig : 'CPT';
     tryApply(
@@ -1922,6 +2000,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // ── Job 3: Merge Duplicates & Non-Destructive Cold Storage ────────────────
+  const mergesBeforeJob3 = summary.duplicatesMerged;
+  let job3Staged = 0;
   const buildCardByKeyIndex = (cards: readonly CoreCardRecord[]): Record<string, CoreCardRecord[]> => {
     const idx = Object.create(null) as Record<string, CoreCardRecord[]>;
     for (const c of cards) {
@@ -1932,14 +2012,16 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   };
 
   // 3A. Explicit merge_candidates resolution (enforce identity by context; separate conflicting ones)
-  for (const card of listActiveWorkingCards()) {
+  const activeBeforeMergeCand = listActiveWorkingCards();
+  const byKey3A = buildCardByKeyIndex(activeBeforeMergeCand);
+  for (const card of activeBeforeMergeCand) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
     const rawCands = splitPipeField(freshCard.fields?.merge_candidates);
     if (rawCands.length === 0) continue;
 
-    const currentActive = listActiveWorkingCards();
-    const byKey = buildCardByKeyIndex(currentActive);
     const keepCands: string[] = [];
     const rejectedCands = splitPipeField(freshCard.fields?.rejected_merge_candidates);
     let mergedThisCard = false;
@@ -1949,7 +2031,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       const candTitle = (paren >= 0 ? rawCand.slice(0, paren) : rawCand).trim();
       const candKey = entityIdentityKey(candTitle);
       const targets = candKey
-        ? getNullBucket(byKey, candKey).filter((t) => t.nuid !== freshCard.nuid && !isColdStorageCard(t))
+        ? getNullBucket(byKey3A, candKey).filter((t) => t.nuid !== freshCard.nuid && !t.deleted && !isColdStorageCard(t))
         : [];
       if (targets.length !== 1) {
         keepCands.push(rawCand);
@@ -2000,6 +2082,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           return merged;
         },
       );
+      if (!canApply) job3Staged += 1;
       if (ok) {
         mergedThisCard = true;
         break;
@@ -2031,67 +2114,98 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // 3B. Phrase cards naming an existing person (wrapper phrases -> merge; concept phrases -> stay separate)
-  const personCards = listActiveWorkingCards().filter((c) => PERSON_SIG_SET.has(c.sig.toUpperCase()));
-  for (const card of listActiveWorkingCards()) {
+  const activeForPhrase = listActiveWorkingCards();
+  const personByWord = Object.create(null) as Record<string, CoreCardRecord[]>;
+  for (const c of activeForPhrase) {
+    if (!PERSON_SIG_SET.has(c.sig.toUpperCase())) continue;
+    for (const tok of entityIdentityKey(c.title).split(' ')) {
+      if (tok.length >= 3) addToNullBucket(personByWord, tok, c);
+    }
+  }
+  for (const card of activeForPhrase) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
     if (PERSON_SIG_SET.has(freshCard.sig.toUpperCase())) continue;
+    const cardWords = tokenizeSurfaceWords(freshCard.title).map(stripPossessiveWord).filter(Boolean);
+    if (cardWords.length < 2) continue;
 
-    for (const person of personCards) {
-      if (person.deleted || isColdStorageCard(person) || person.nuid === freshCard.nuid) continue;
-      if (classifyPhraseCardRelationToPerson(freshCard.title, person) !== 'wrapper_duplicate') continue;
-      tryApply(
-        {
-          id: `merge-phrase:${freshCard.nuid}->${person.nuid}`,
-          job: 'merge_duplicates',
-          confidenceMilli: 880,
-          summary: `Merge attribution phrase card "${freshCard.title}" -> person "${person.title}"`,
-          targetNuid: person.nuid,
-          secondaryNuid: freshCard.nuid,
-          safeToAutoApply: true,
-        },
-        {
-          action: 'merge_duplicate',
-          sourceNuid: freshCard.nuid,
-          targetNuid: person.nuid,
-          sourceOrigin: 'rule',
-        },
-        () => {
-          const ok = mergeCardIntoSurvivor(engine, {
-            worldId,
-            actor: observer,
-            batchId: batchId!,
-            duplicate: freshCard,
-            survivor: person,
-            reason: `Attribution phrase naming "${person.title}"`,
-          });
-          if (ok) {
-            summary.duplicatesMerged += 1;
-            summary.coldStored += 1;
-          }
-          return ok;
-        },
-      );
-      break;
+    const checkedPersons = new Set<string>();
+    let matchedPerson = false;
+    for (const cw of cardWords) {
+      const derivedStem = extractDerivedStem(cw);
+      const candPersons = [
+        ...(cw.length >= 3 ? getNullBucket(personByWord, cw) : []),
+        ...(derivedStem && derivedStem.length >= 3 ? getNullBucket(personByWord, derivedStem) : []),
+      ];
+      for (const person of candPersons) {
+        if (checkedPersons.has(person.nuid)) continue;
+        checkedPersons.add(person.nuid);
+        if (person.deleted || isColdStorageCard(person) || person.nuid === freshCard.nuid) continue;
+        if (classifyPhraseCardRelationToPerson(freshCard.title, person) !== 'wrapper_duplicate') continue;
+        tryApply(
+          {
+            id: `merge-phrase:${freshCard.nuid}->${person.nuid}`,
+            job: 'merge_duplicates',
+            confidenceMilli: 880,
+            summary: `Merge attribution phrase card "${freshCard.title}" -> person "${person.title}"`,
+            targetNuid: person.nuid,
+            secondaryNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'merge_duplicate',
+            sourceNuid: freshCard.nuid,
+            targetNuid: person.nuid,
+            sourceOrigin: 'rule',
+          },
+          () => {
+            const ok = mergeCardIntoSurvivor(engine, {
+              worldId,
+              actor: observer,
+              batchId: batchId!,
+              duplicate: freshCard,
+              survivor: person,
+              reason: `Attribution phrase naming "${person.title}"`,
+            });
+            if (ok) {
+              summary.duplicatesMerged += 1;
+              summary.coldStored += 1;
+            }
+            return ok;
+          },
+        );
+        if (!canApply) job3Staged += 1;
+        matchedPerson = true;
+        break;
+      }
+      if (matchedPerson) break;
     }
   }
 
   // 3C. Split single-word fragments of an existing active multi-word concept card
   const activeAfterPhrase = listActiveWorkingCards();
-  const multiWordConcepts = activeAfterPhrase.filter(
-    (c) => tokenizeSurfaceWords(c.title).length >= 2 && !PERSON_SIG_SET.has(c.sig.toUpperCase()),
-  );
+  const multiByWord = Object.create(null) as Record<string, CoreCardRecord[]>;
+  for (const c of activeAfterPhrase) {
+    if (tokenizeSurfaceWords(c.title).length < 2 || PERSON_SIG_SET.has(c.sig.toUpperCase())) continue;
+    for (const w of new Set(entityIdentityKey(c.title).split(' '))) {
+      if (w) addToNullBucket(multiByWord, w, c);
+    }
+  }
   for (const frag of activeAfterPhrase) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshFrag = world.cards.get(frag.nuid);
     if (!freshFrag || freshFrag.deleted || isColdStorageCard(freshFrag)) continue;
     const fragKey = entityIdentityKey(freshFrag.title);
     if (!fragKey || fragKey.includes(' ') || PERSON_SIG_SET.has(freshFrag.sig.toUpperCase())) continue;
+    const candMultis = getNullBucket(multiByWord, fragKey);
+    if (candMultis.length === 0) continue;
 
-    const matchingMulti = multiWordConcepts.filter((mc) => {
+    const fragProse = foldEntityName(`${freshFrag.title} ${cardReadableProse(freshFrag)}`);
+    const matchingMulti = candMultis.filter((mc) => {
       if (mc.nuid === freshFrag.nuid || mc.deleted || isColdStorageCard(mc)) return false;
-      const mcWords = entityIdentityKey(mc.title).split(' ');
-      if (!mcWords.includes(fragKey)) return false;
-      const fragProse = foldEntityName(`${freshFrag.title} ${cardReadableProse(freshFrag)}`);
       return fragProse.includes(entityIdentityKey(mc.title));
     });
 
@@ -2129,15 +2243,21 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           return ok;
         },
       );
+      if (!canApply) job3Staged += 1;
     }
   }
 
   // 3D. Plurals & derived forms (plus explicit synonymous concepts like "Pavlovian conditioning" <-> "Classical Conditioning")
-  const activeForPlural = listActiveWorkingCards();
+  const activeForPlural =
+    (canApply && remainingBudget <= 0) || (!canApply && job3Staged >= maxStagedPerStage)
+      ? []
+      : listActiveWorkingCards();
   const activeKeyMap = buildCardByKeyIndex(activeForPlural);
   const uncertainPairs = uncertainSurfacePairs(activeForPlural.map((c) => c.title));
 
   for (const pair of uncertainPairs) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job3Staged >= maxStagedPerStage) break;
     const leftCands = getNullBucket(activeKeyMap, entityIdentityKey(pair.name)).filter(
       (c) => !c.deleted && !isColdStorageCard(c),
     );
@@ -2200,6 +2320,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   for (const card of activePostUncertain) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
 
@@ -2289,8 +2411,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       }
     }
   }
+  if (summary.duplicatesMerged > mergesBeforeJob3) {
+    rebuildStepLinkIndex();
+  }
 
   // ── Job 4: Link Ideas & Canon Reconciliation ──────────────────────────────
+  let job4Staged = 0;
   const activeForLinking = listActiveWorkingCards();
   const visibleCardsForReconcile = engine.queries.card
     .list({ worldId, observer, role })
@@ -2329,21 +2455,28 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           sourceOrigin: 'rule',
         },
         () => {
+          if (world.links.length >= caps.maxTotalLinks) {
+            hitGrowthCap = true;
+            hitCapReason = `Links ${world.links.length} >= ${caps.maxTotalLinks} cap`;
+            return false;
+          }
+          const createdLink: CoreLinkRecord = {
+            id: allocStepLinkId('lnk-slp'),
+            sourceNuid: lnk.sourceNuid,
+            targetNuid: lnk.targetNuid,
+            relationshipType: lnk.relationshipType,
+            direction: lnk.direction,
+            axis: lnk.axis,
+            isBidirectional: lnk.direction === 'bidirectional',
+          };
           engine.commands.link.create({
             worldId,
             actor: observer,
             batchId: batchId!,
             mode: 'discovery',
-            link: {
-              id: makeUniqueLinkId(world, 'lnk-slp', cycleNumber),
-              sourceNuid: lnk.sourceNuid,
-              targetNuid: lnk.targetNuid,
-              relationshipType: lnk.relationshipType,
-              direction: lnk.direction,
-              axis: lnk.axis,
-              isBidirectional: lnk.direction === 'bidirectional',
-            },
+            link: createdLink,
           });
+          addLinkToIndex(createdLink);
           summary.linksAdded += 1;
           summary.reconcilerApplied += 1;
           return true;
@@ -2392,9 +2525,14 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   // Richer deterministic links across surviving active cards
   const personLinkCards: CoreCardRecord[] = [];
   const personSurnameIndex = Object.create(null) as Record<string, CoreCardRecord[]>;
+  const cardsByFirstWord = Object.create(null) as Record<string, Array<{ card: CoreCardRecord; key: string }>>;
 
   for (const c of activeForLinking) {
     const k = entityIdentityKey(c.title);
+    if (k && k.length >= 4) {
+      const firstWord = k.split(' ')[0];
+      if (firstWord) addToNullBucket(cardsByFirstWord, firstWord, { card: c, key: k });
+    }
     if (PERSON_SIG_SET.has(c.sig.toUpperCase())) {
       personLinkCards.push(c);
       const pWords = k.split(' ').filter(Boolean);
@@ -2403,12 +2541,22 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
   }
 
+  const aliasesByFirstWord = Object.create(null) as Record<
+    string,
+    Array<{ target: CoreCardRecord; surface: string; aliasKey: string }>
+  >;
+  for (const alias of world.nuidAliases.values()) {
+    if (!alias.surface) continue;
+    const target = world.cards.get(alias.targetNuid);
+    if (!target || target.deleted || isColdStorageCard(target)) continue;
+    const aliasKey = entityIdentityKey(alias.surface);
+    if (aliasKey.length < 4 || SLEEP_STOPWORDS.has(aliasKey)) continue;
+    const firstWord = aliasKey.split(' ')[0];
+    if (firstWord) addToNullBucket(aliasesByFirstWord, firstWord, { target, surface: alias.surface, aliasKey });
+  }
+
   const linkExistsBetween = (aNuid: string, bNuid: string): boolean =>
-    world.links.some(
-      (l) =>
-        (l.sourceNuid === aNuid && l.targetNuid === bNuid) ||
-        (l.sourceNuid === bNuid && l.targetNuid === aNuid),
-    );
+    linkPairSet.has(canonicalPairKey(aNuid, bNuid));
 
   const proposeLink = (
     id: string,
@@ -2421,6 +2569,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   ): void => {
     if (src.nuid === tgt.nuid) return;
     if (linkExistsBetween(src.nuid, tgt.nuid)) return;
+    if (!canApply && job4Staged >= maxStagedPerStage) return;
+    if (world.links.length >= caps.maxTotalLinks) {
+      hitGrowthCap = true;
+      hitCapReason = `Links ${world.links.length} >= ${caps.maxTotalLinks} cap`;
+      return;
+    }
     tryApply(
       {
         id,
@@ -2440,83 +2594,114 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       },
       () => {
         if (linkExistsBetween(src.nuid, tgt.nuid)) return false;
+        if (world.links.length >= caps.maxTotalLinks) {
+          hitGrowthCap = true;
+          hitCapReason = `Links ${world.links.length} >= ${caps.maxTotalLinks} cap`;
+          return false;
+        }
+        const createdLink: CoreLinkRecord = {
+          id: allocStepLinkId('lnk-slp'),
+          sourceNuid: src.nuid,
+          targetNuid: tgt.nuid,
+          relationshipType: rel,
+          direction: 'forward',
+          axis,
+          isBidirectional: false,
+        };
         engine.commands.link.create({
           worldId,
           actor: observer,
           batchId: batchId!,
           mode: 'discovery',
-          link: {
-            id: makeUniqueLinkId(world, 'lnk-slp', cycleNumber),
-            sourceNuid: src.nuid,
-            targetNuid: tgt.nuid,
-            relationshipType: rel,
-            direction: 'forward',
-            axis,
-            isBidirectional: false,
-          },
+          link: createdLink,
         });
+        addLinkToIndex(createdLink);
         summary.linksAdded += 1;
         return true;
       },
     );
+    if (!canApply) job4Staged += 1;
   };
 
   for (const srcCard of activeForLinking) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job4Staged >= maxStagedPerStage) break;
     const prose = cardReadableProse(srcCard);
+    if (!prose) continue;
     const foldedProse = foldEntityName(prose);
     const paddedProse = ` ${foldedProse} `;
+    const proseWords = scanLowerWords(prose);
+    const uniqueProseWords = Array.from(new Set(proseWords));
 
     // 4A. Distinct person-anchored concept phrases ("Freud's psychoanalysis", "Pavlovian conditioning")
     if (!PERSON_SIG_SET.has(srcCard.sig.toUpperCase())) {
-      for (const pCard of personLinkCards) {
-        if (classifyPhraseCardRelationToPerson(srcCard.title, pCard) === 'derived_concept') {
-          const isAdj = tokenizeSurfaceWords(srcCard.title).some((w) => extractDerivedStem(w) !== null);
-          proposeLink(
-            `link-person-concept:${srcCard.nuid}->${pCard.nuid}`,
-            srcCard,
-            pCard,
-            isAdj ? 'derived_from' : 'developed_by',
-            'associative',
-            900,
-            `Link concept "${srcCard.title}" >>${isAdj ? 'derived_from' : 'developed_by'}>> [[${pCard.title}]]`,
-          );
+      const checkedPersonNuids = new Set<string>();
+      for (const cw of tokenizeSurfaceWords(srcCard.title)) {
+        const cleanWord = entityIdentityKey(cw);
+        const derivedStem = extractDerivedStem(cleanWord);
+        const candidates = [
+          ...getNullBucket(personSurnameIndex, cleanWord),
+          ...(derivedStem ? getNullBucket(personSurnameIndex, derivedStem) : []),
+        ];
+        for (const pCard of candidates) {
+          if (checkedPersonNuids.has(pCard.nuid)) continue;
+          checkedPersonNuids.add(pCard.nuid);
+          if (classifyPhraseCardRelationToPerson(srcCard.title, pCard) === 'derived_concept') {
+            const isAdj = derivedStem !== null;
+            proposeLink(
+              `link-person-concept:${srcCard.nuid}->${pCard.nuid}`,
+              srcCard,
+              pCard,
+              isAdj ? 'derived_from' : 'developed_by',
+              'associative',
+              900,
+              `Link concept "${srcCard.title}" >>${isAdj ? 'derived_from' : 'developed_by'}>> [[${pCard.title}]]`,
+            );
+          }
         }
       }
     }
 
-    // 4B. Multi-word active card titles & directional relational verbs inside prose
-    for (const other of activeForLinking) {
-      if (other.nuid === srcCard.nuid || linkExistsBetween(srcCard.nuid, other.nuid)) continue;
-      const otherKey = entityIdentityKey(other.title);
-      if (!otherKey || otherKey.length < 4) continue;
-      const hitIdx = paddedProse.indexOf(` ${otherKey} `);
-      if (hitIdx === -1) continue;
+    // 4B. Multi-word active card titles & directional relational verbs inside prose (first-word indexed)
+    const testedOtherNuids = new Set<string>();
+    for (const pw of uniqueProseWords) {
+      if (canApply && remainingBudget <= 0) break;
+      if (!canApply && job4Staged >= maxStagedPerStage) break;
+      for (const entry of getNullBucket(cardsByFirstWord, pw)) {
+        const other = entry.card;
+        if (other.nuid === srcCard.nuid || testedOtherNuids.has(other.nuid)) continue;
+        testedOtherNuids.add(other.nuid);
+        if (linkExistsBetween(srcCard.nuid, other.nuid)) continue;
+        const otherKey = entry.key;
+        const hitIdx = paddedProse.indexOf(` ${otherKey} `);
+        if (hitIdx === -1) continue;
 
-      let chosenRel = inferSemanticRelationVerb(srcCard.sig, other.sig, prose);
-      let chosenAxis: ContainmentAxis = 'associative';
-      const winStart = Math.max(0, hitIdx - 48);
-      const preWindow = paddedProse.slice(winStart, hitIdx);
-      for (const spec of RELATION_VERBS) {
-        if (preWindow.includes(` ${spec.phrase} `) || paddedProse.includes(` ${entityIdentityKey(srcCard.title)} ${spec.phrase} `)) {
-          chosenRel = spec.rel;
-          chosenAxis = spec.axis;
-          break;
+        let chosenRel = inferSemanticRelationVerb(srcCard.sig, other.sig, prose);
+        let chosenAxis: ContainmentAxis = 'associative';
+        const winStart = Math.max(0, hitIdx - 48);
+        const preWindow = paddedProse.slice(winStart, hitIdx);
+        for (const spec of RELATION_VERBS) {
+          if (preWindow.includes(` ${spec.phrase} `) || paddedProse.includes(` ${entityIdentityKey(srcCard.title)} ${spec.phrase} `)) {
+            chosenRel = spec.rel;
+            chosenAxis = spec.axis;
+            break;
+          }
         }
+        proposeLink(
+          `link-prose:${srcCard.nuid}->${other.nuid}:${chosenRel}`,
+          srcCard,
+          other,
+          chosenRel,
+          chosenAxis,
+          otherKey.includes(' ') ? 910 : 880,
+          `Link [[${srcCard.title}]] >>${chosenRel}>> [[${other.title}]] (grounded prose match)`,
+        );
       }
-      proposeLink(
-        `link-prose:${srcCard.nuid}->${other.nuid}:${chosenRel}`,
-        srcCard,
-        other,
-        chosenRel,
-        chosenAxis,
-        otherKey.includes(' ') ? 910 : 880,
-        `Link [[${srcCard.title}]] >>${chosenRel}>> [[${other.title}]] (grounded prose match)`,
-      );
     }
 
     // 4C. Derived adjectival tokens in prose referencing PERSON surnames ("Pavlovian" -> "Ivan Pavlov")
-    const proseWords = scanLowerWords(prose);
     for (const pw of proseWords) {
+      if (canApply && remainingBudget <= 0) break;
       const stem = extractDerivedStem(pw);
       if (!stem) continue;
       const persons = getNullBucket(personSurnameIndex, stem);
@@ -2534,77 +2719,87 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       );
     }
 
-    // 4D. Alias mentions from world.nuidAliases appearing in prose
-    for (const alias of world.nuidAliases.values()) {
-      if (!alias.surface || alias.targetNuid === srcCard.nuid) continue;
-      const target = world.cards.get(alias.targetNuid);
-      if (!target || target.deleted || isColdStorageCard(target)) continue;
-      const aliasKey = entityIdentityKey(alias.surface);
-      if (aliasKey.length < 4 || SLEEP_STOPWORDS.has(aliasKey)) continue;
-      if (!paddedProse.includes(` ${aliasKey} `)) continue;
-      if (linkExistsBetween(srcCard.nuid, target.nuid)) continue;
-      const rel = inferSemanticRelationVerb(srcCard.sig, target.sig, prose);
-      proposeLink(
-        `link-alias:${srcCard.nuid}->${target.nuid}`,
-        srcCard,
-        target,
-        rel,
-        'associative',
-        870,
-        `Link [[${srcCard.title}]] >>${rel}>> [[${target.title}]] via alias "${alias.surface}"`,
-      );
+    // 4D. Alias mentions from world.nuidAliases appearing in prose (first-word indexed)
+    const testedAliasTargets = new Set<string>();
+    for (const pw of uniqueProseWords) {
+      if (canApply && remainingBudget <= 0) break;
+      for (const aEntry of getNullBucket(aliasesByFirstWord, pw)) {
+        const target = aEntry.target;
+        if (target.nuid === srcCard.nuid || testedAliasTargets.has(target.nuid)) continue;
+        testedAliasTargets.add(target.nuid);
+        if (!paddedProse.includes(` ${aEntry.aliasKey} `)) continue;
+        if (linkExistsBetween(srcCard.nuid, target.nuid)) continue;
+        const rel = inferSemanticRelationVerb(srcCard.sig, target.sig, prose);
+        proposeLink(
+          `link-alias:${srcCard.nuid}->${target.nuid}`,
+          srcCard,
+          target,
+          rel,
+          'associative',
+          870,
+          `Link [[${srcCard.title}]] >>${rel}>> [[${target.title}]] via alias "${aEntry.surface}"`,
+        );
+      }
     }
   }
 
-  // 4E. Conservative shared-context cue linking (capped <= 2 per card, requires >= 2 distinct cues + shared doc or neighbor)
-  const cuesByNuid = new Map<string, Set<string>>();
-  const docsByNuid = new Map<string, Set<string>>();
-  for (const c of activeForLinking) {
-    cuesByNuid.set(c.nuid, new Set(extractContextCues(cardReadableProse(c), c.title, 8)));
-    docsByNuid.set(c.nuid, new Set(listCardSourceDocs(c)));
+  // 4E. Conservative shared-context cue linking via (doc, cue) inverted index (capped <= 2 per card)
+  const docCuesByCard: string[][] = [];
+  const cardsByDocCue = Object.create(null) as Record<string, number[]>;
+  for (let i = 0; i < activeForLinking.length; i += 1) {
+    const c = activeForLinking[i];
+    const cues = extractContextCues(cardReadableProse(c), c.title, 8);
+    const docs = listCardSourceDocs(c);
+    const keys: string[] = [];
+    if (cues.length >= 2 && docs.length > 0) {
+      for (const doc of docs) {
+        for (const cue of cues) {
+          const dk = `${doc}\u0000${cue}`;
+          keys.push(dk);
+          addToNullBucket(cardsByDocCue, dk, i);
+        }
+      }
+    }
+    docCuesByCard.push(keys);
   }
   const sharedLinkAdds = new Map<string, number>();
   for (let i = 0; i < activeForLinking.length; i += 1) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job4Staged >= maxStagedPerStage) break;
     const a = activeForLinking[i];
     if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) continue;
-    const cuesA = cuesByNuid.get(a.nuid)!;
-    const docsA = docsByNuid.get(a.nuid)!;
-    if (cuesA.size < 2 || docsA.size === 0) continue;
+    const keys = docCuesByCard[i];
+    if (keys.length < 2) continue;
 
-    for (let j = i + 1; j < activeForLinking.length; j += 1) {
+    const partnerCounts = new Map<number, number>();
+    for (const dk of keys) {
+      const bucket = getNullBucket(cardsByDocCue, dk);
+      if (bucket.length < 2 || bucket.length > 64) continue;
+      for (const j of bucket) {
+        if (j <= i) continue;
+        partnerCounts.set(j, (partnerCounts.get(j) ?? 0) + 1);
+      }
+    }
+
+    for (const [j, sharedCues] of partnerCounts.entries()) {
+      if (sharedCues < 2) continue;
       const b = activeForLinking[j];
       if ((sharedLinkAdds.get(b.nuid) ?? 0) >= 2) continue;
       if (linkExistsBetween(a.nuid, b.nuid)) continue;
-      const docsB = docsByNuid.get(b.nuid)!;
-      let sharedDoc = false;
-      for (const d of docsA) {
-        if (docsB.has(d)) {
-          sharedDoc = true;
-          break;
-        }
-      }
-      if (!sharedDoc) continue;
-      const cuesB = cuesByNuid.get(b.nuid)!;
-      let sharedCues = 0;
-      for (const cue of cuesA) {
-        if (cuesB.has(cue)) sharedCues += 1;
-      }
-      if (sharedCues >= 2) {
-        const prevLinks = world.links.length;
-        proposeLink(
-          `link-shared-ctx:${a.nuid}<->${b.nuid}`,
-          a,
-          b,
-          'associated_with',
-          'associative',
-          860,
-          `Link [[${a.title}]] >>associated_with>> [[${b.title}]] (${sharedCues} shared domain cues)`,
-        );
-        if (world.links.length > prevLinks) {
-          sharedLinkAdds.set(a.nuid, (sharedLinkAdds.get(a.nuid) ?? 0) + 1);
-          sharedLinkAdds.set(b.nuid, (sharedLinkAdds.get(b.nuid) ?? 0) + 1);
-          if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) break;
-        }
+      const prevLinks = world.links.length;
+      proposeLink(
+        `link-shared-ctx:${a.nuid}<->${b.nuid}`,
+        a,
+        b,
+        'associated_with',
+        'associative',
+        860,
+        `Link [[${a.title}]] >>associated_with>> [[${b.title}]] (${sharedCues} shared domain cues)`,
+      );
+      if (world.links.length > prevLinks) {
+        sharedLinkAdds.set(a.nuid, (sharedLinkAdds.get(a.nuid) ?? 0) + 1);
+        sharedLinkAdds.set(b.nuid, (sharedLinkAdds.get(b.nuid) ?? 0) + 1);
+        if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) break;
       }
     }
   }
@@ -2618,7 +2813,10 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   );
   const contradictionsByNuid = detectCardContradictions(world, activeFinal, reconcileContraNuids);
 
+  let job5Staged = 0;
   for (const card of activeFinal) {
+    if (canApply && remainingBudget <= 0) break;
+    if (!canApply && job5Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
     const currentConf = parseConfidenceMilli(freshCard);
@@ -2627,9 +2825,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     const hasSpan =
       Number(freshCard.fields?.source_start ?? -1) >= 0 && Number(freshCard.fields?.source_end ?? -1) >= 0;
     const prose = cardReadableProse(freshCard);
-    const activeLinks = world.links.filter(
-      (l) => l.sourceNuid === freshCard.nuid || l.targetNuid === freshCard.nuid,
-    ).length;
+    const activeLinks = (incidentLinks.get(freshCard.nuid) ?? []).length;
     const mentionCount = Math.max(1, Number(freshCard.fields?.mention_count ?? 1));
     const contraReasons = contradictionsByNuid.get(freshCard.nuid) ?? [];
 
@@ -2770,6 +2966,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         return true;
       },
     );
+    if (!canApply) job5Staged += 1;
   }
 
   const postSchedule = computeAdaptiveSleepSchedule({
@@ -2798,6 +2995,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     summary,
     schedule: postSchedule,
     reconciliation: recon,
+    ...(hitGrowthCap ? { capped: true, cappedReason: hitCapReason } : {}),
   };
 }
 

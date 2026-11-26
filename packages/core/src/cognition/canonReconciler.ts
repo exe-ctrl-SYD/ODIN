@@ -468,15 +468,35 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
   }
 
   const existingEdges = new Set<string>();
+  const linkedCardsByNuid = new Map<string, CoreCardRecord[]>();
   for (const lnk of input.links) {
     if (!lnk) continue;
     existingEdges.add(`${lnk.sourceNuid}::${lnk.targetNuid}`);
     existingEdges.add(`${lnk.targetNuid}::${lnk.sourceNuid}`);
+    const srcCard = cardByNuid.get(lnk.sourceNuid);
+    const tgtCard = cardByNuid.get(lnk.targetNuid);
+    if (tgtCard) {
+      let arr = linkedCardsByNuid.get(lnk.sourceNuid);
+      if (!arr) {
+        arr = [];
+        linkedCardsByNuid.set(lnk.sourceNuid, arr);
+      }
+      arr.push(tgtCard);
+    }
+    if (srcCard) {
+      let arr = linkedCardsByNuid.get(lnk.targetNuid);
+      if (!arr) {
+        arr = [];
+        linkedCardsByNuid.set(lnk.targetNuid, arr);
+      }
+      arr.push(srcCard);
+    }
   }
 
   const proposals: ReconciliationProposal[] = [];
   const seenProposalIds = new Set<string>();
   const proposedLinkPairs = new Set<string>();
+  const proposedAutoLinkTargetsBySource = new Map<string, CoreCardRecord[]>();
 
   const pushProposal = (p: ReconciliationProposal): void => {
     if (dismissedIds.has(p.id) || seenProposalIds.has(p.id)) return;
@@ -484,6 +504,17 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
     if (p.confidence < minConfidence) return;
     seenProposalIds.add(p.id);
     proposals.push(p);
+    if (p.kind === 'auto_link' && p.payload.link) {
+      const cand = cardByNuid.get(p.payload.link.targetNuid);
+      if (cand) {
+        let arr = proposedAutoLinkTargetsBySource.get(p.payload.link.sourceNuid);
+        if (!arr) {
+          arr = [];
+          proposedAutoLinkTargetsBySource.set(p.payload.link.sourceNuid, arr);
+        }
+        arr.push(cand);
+      }
+    }
   };
 
   // ── Pass 1: Stub & Function-Word Hypernym Hygiene ───────────────────────────
@@ -961,20 +992,20 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
         if (!isTbdOrBlankValue(curVal)) continue;
 
         let matchedTarget: CoreCardRecord | null = null;
-        for (const lnk of input.links) {
-          const otherId = lnk.sourceNuid === card.nuid ? lnk.targetNuid : lnk.targetNuid === card.nuid ? lnk.sourceNuid : '';
-          if (!otherId) continue;
-          const other = cardByNuid.get(otherId);
-          if (other && linksTo.includes(other.sig)) {
-            matchedTarget = other;
-            break;
+        const linkedCandidates = linkedCardsByNuid.get(card.nuid);
+        if (linkedCandidates) {
+          for (const other of linkedCandidates) {
+            if (linksTo.includes(other.sig)) {
+              matchedTarget = other;
+              break;
+            }
           }
         }
         if (!matchedTarget) {
-          for (const p of proposals) {
-            if (p.kind === 'auto_link' && p.payload.link?.sourceNuid === card.nuid) {
-              const cand = cardByNuid.get(p.payload.link.targetNuid);
-              if (cand && linksTo.includes(cand.sig)) {
+          const proposedCandidates = proposedAutoLinkTargetsBySource.get(card.nuid);
+          if (proposedCandidates) {
+            for (const cand of proposedCandidates) {
+              if (linksTo.includes(cand.sig)) {
                 matchedTarget = cand;
                 break;
               }

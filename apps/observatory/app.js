@@ -5235,9 +5235,9 @@ function readSleepConfigFromDom() {
     cooldownMs: Number(document.getElementById('sleep-cooldown')?.value || 6000),
     maxCycles: Number(document.getElementById('sleep-max-cycles')?.value || 40),
     caps: {
-      maxTotalCards: Number(document.getElementById('sleep-cap-cards')?.value || 500),
-      maxTotalSynsets: Number(document.getElementById('sleep-cap-synsets')?.value || 800),
-      maxTotalLinks: Number(document.getElementById('sleep-cap-links')?.value || 2500),
+      maxTotalCards: Number(document.getElementById('sleep-cap-cards')?.value || 50000),
+      maxTotalSynsets: Number(document.getElementById('sleep-cap-synsets')?.value || 50000),
+      maxTotalLinks: Number(document.getElementById('sleep-cap-links')?.value || 200000),
       heapGuardMb: Number(document.getElementById('sleep-cap-heap')?.value || 512),
     },
     useLoopbackLm: Boolean(document.getElementById('sleep-use-lm')?.checked),
@@ -5318,12 +5318,17 @@ function renderSleepCyclePane(status) {
   ensureSleepPollingIfRunning(status);
   const stPill = document.getElementById('sleep-runner-status');
   if (stPill) {
+    const ds = String(status.displayState || 'idle');
     stPill.textContent = status.running
       ? `Sleeping ${status.stats?.cyclesRun ?? 0}/${status.maxCycles}`
       : status.inFlight
         ? 'Running Step...'
-        : 'Idle';
-    stPill.className = `pill ${status.running ? 'whisper-active' : status.capStatus?.anyGrowthCapHit ? 'warn' : 'safe'}`;
+        : ds === 'waiting_on_model'
+          ? 'Waiting on model'
+          : ds === 'capped'
+            ? 'Capped'
+            : ds.charAt(0).toUpperCase() + ds.slice(1);
+    stPill.className = `pill ${status.running ? 'whisper-active' : ds === 'capped' || ds === 'waiting_on_model' || status.capStatus?.anyGrowthCapHit ? 'warn' : 'safe'}`;
   }
 
   const startBtn = document.getElementById('sleep-btn-start');
@@ -5341,7 +5346,8 @@ function renderSleepCyclePane(status) {
       ? ` • #1 NEXT: <strong>${escapeHtml(String(wq.nextWhisper.label).slice(0, 26))}</strong> [${escapeHtml(wq.nextWhisper.groupLabel || wq.nextWhisper.kind)}]`
       : '';
     usageEl.innerHTML = [
-      `DB: ${db.cards ?? 0}/${caps.maxTotalCards ?? 500}c · ${db.synsets ?? 0}/${caps.maxTotalSynsets ?? 800}s · ${db.links ?? 0}/${caps.maxTotalLinks ?? 2500}l · ${db.heapUsedMb ?? '--'}/${caps.heapGuardMb ?? 72}MB`,
+      `DB: ${db.cards ?? 0}/${caps.maxTotalCards ?? 50000}c · ${db.synsets ?? 0}/${caps.maxTotalSynsets ?? 50000}s · ${db.links ?? 0}/${caps.maxTotalLinks ?? 200000}l · ${db.heapUsedMb ?? '--'}/${caps.heapGuardMb ?? 72}MB`,
+      status.displayReason ? `<br>State: <strong>${escapeHtml(status.displayState || 'idle')}</strong> — ${escapeHtml(status.displayReason)}` : '',
       `<br>Main Queue: <strong>${wq.queuedCount ?? 0}</strong> queued${nextStr} · ${wq.stagedCount ?? 0} staged · ${wq.deferredCount ?? 0} deferred`,
       st.cyclesRun > 0
         ? `<br>Cycles=${st.cyclesRun}, QueueLM=${st.whispersResolved ?? 0}${st.whispersPromoted ? ` (promoted=${st.whispersPromoted})` : ''}${st.whispersDeferred ? `, Deferred=${st.whispersDeferred}` : ''}, Applied=${st.reconciliationsApplied} (links=${st.linksAdded}, reparent=${st.reparentsApplied}, reSIG=${st.sigsUpdated}), StaleDismissed=${st.whispersDismissedStale}, New=${st.newWhispersDiscovered}, Conflicts=${st.contradictionsFlagged}`
@@ -5420,10 +5426,12 @@ document.getElementById('sleep-btn-step')?.addEventListener('click', (e) =>
     if (res.status) renderSleepCyclePane(res.status);
     if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });
     const qNote = res.dequeuedWhisper ? `, queue#1=${res.dequeuedWhisper.label} (${res.dequeuedWhisper.status})` : '';
+    const ds = res.displayState || (res.progressed ? 'progressed' : 'idle');
+    const toastKind = ds === 'capped' || ds === 'waiting_on_model' ? 'warn' : ds === 'idle' ? 'info' : 'ok';
     showToast(
-      `Sleep Cycle #${res.cycle ?? 1} Complete`,
-      'ok',
-      `actions=${res.cycleActions ?? 0}${qNote}, new=${res.newlyDiscovered ?? 0}, conflicts=${res.newlyContradicted ?? 0}`,
+      `Sleep Cycle #${res.cycle ?? 1}: ${ds}`,
+      toastKind,
+      `${res.displayReason || ''}${qNote}`,
     );
   }),
 );

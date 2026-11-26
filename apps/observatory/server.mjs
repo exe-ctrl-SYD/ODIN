@@ -874,10 +874,10 @@ const SLEEP_CYCLE_DEFAULTS = {
   defaultMaxActionsPerCycle: 3,
   defaultHighConfidence: 0.85,
   defaultCaps: {
-    maxTotalCards: 500,
-    maxTotalSynsets: 800,
-    maxTotalLinks: 2500,
-    maxActiveWhispers: 80,
+    maxTotalCards: 50_000,
+    maxTotalSynsets: 50_000,
+    maxTotalLinks: 200_000,
+    maxActiveWhispers: 250,
     heapGuardMb: DEFAULT_SLEEP_HEAP_GUARD_MB,
   },
 };
@@ -897,6 +897,8 @@ const sleepCycleRunner = {
   endpointUrl: 'http://127.0.0.1:11434/api/generate',
   apiFormat: 'ollama',
   modelName: 'qwen2.5:0.5b',
+  lmStatus: 'idle',
+  lastStepSummary: { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 },
   runAttemptsByWhisperId: new Map(),
   stats: {
     cyclesRun: 0,
@@ -6193,6 +6195,22 @@ function undoLastReconciliationBatch({ batchId = null, observer = 'creator:odin'
   return { ok: true, undoneBatchId: entry.batchId, ...freshScan };
 }
 
+function computeSleepDisplayState({ capStatus, appliedCount = 0, stagedCount = 0, lmStatus = 'idle', queuedWhispers = 0, deferredWhispers = 0 }) {
+  if (capStatus?.heapExceeded || (capStatus?.anyGrowthCapHit && appliedCount === 0 && stagedCount === 0)) {
+    return { displayState: 'capped', displayReason: capStatus.reasons?.[0] || 'Database cap reached' };
+  }
+  if (appliedCount > 0) {
+    return { displayState: `applied ${appliedCount}`, displayReason: `Applied ${appliedCount} update(s)` };
+  }
+  if (stagedCount > 0) {
+    return { displayState: `staged ${stagedCount}`, displayReason: `Staged ${stagedCount} proposal(s) for review` };
+  }
+  if (lmStatus === 'waiting_on_model' && (queuedWhispers > 0 || deferredWhispers > 0)) {
+    return { displayState: 'waiting_on_model', displayReason: 'Core jobs finished; waiting on local model for whisper queue' };
+  }
+  return { displayState: 'idle', displayReason: 'Idle — no new consolidation work' };
+}
+
 function getSleepCycleStatus(rawWhispers = null) {
   const world = state.engine.store.getWorld('default');
   const dbUsage = currentDbUsage(world);
@@ -6240,6 +6258,10 @@ function getSleepCycleStatus(rawWhispers = null) {
     caps: { ...sleepCycleRunner.caps },
     dbUsage,
     capStatus,
+    lmStatus: sleepCycleRunner.lmStatus,
+    stepAction: sleepCycleRunner.lastStepSummary.stepAction,
+    displayState: capStatus.heapExceeded ? 'capped' : sleepCycleRunner.lastStepSummary.displayState,
+    displayReason: capStatus.heapExceeded ? (capStatus.reasons?.[0] || 'Heap guard reached') : sleepCycleRunner.lastStepSummary.displayReason,
     stats: {
       ...sleepCycleRunner.stats,
       recentLog: sleepCycleRunner.stats.recentLog.slice(0, 15),
@@ -6288,15 +6310,30 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     if (preCap.heapExceeded) {
       const msg = preCap.reasons[0] || 'Heap guard reached.';
       stopSleepCycleRunner(msg);
+      sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'capped', displayReason: msg, appliedCount: 0, stagedCount: 0 };
       pushSleepLog({ cycle: sleepCycleRunner.stats.cyclesRun + 1, action: 'paused_heap', detail: msg });
-      return { ok: false, heapGuard: true, status: getSleepCycleStatus(), error: msg };
+      return {
+        ok: false,
+        heapGuard: true,
+        stepAction: 'idle',
+        progressed: false,
+        appliedCount: 0,
+        stagedCount: 0,
+        lmStatus: sleepCycleRunner.lmStatus,
+        displayState: 'capped',
+        displayReason: msg,
+        status: getSleepCycleStatus(),
+        error: msg,
+      };
     }
 
     const cycleNum = sleepCycleRunner.stats.cyclesRun + 1;
     let cycleActions = 0;
+    let stagedThisStep = 0;
+    let lmTransportFailed = false;
+    let lmOnlineSeen = false;
     let promotedWhisper = null;
     let dequeuedWhisper = null;
-    let whisperQueueAdvanced = false;
 
     // Stage A0: Epistemic System Boundary Hygiene Sweep (auto-dismiss obsolete/protected/reserved whispers & repair CONCEPT:* template/BPE glitches)
     const lexicon = getDefaultYggdrasilLexicon();
@@ -6421,6 +6458,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     sleepCycleRunner.stats.reconciliationsApplied += coreSleep.summary.reconcilerApplied;
     sleepCycleRunner.stats.sigsUpdated += coreSleep.summary.reconcilerApplied;
     sleepCycleRunner.stats.adaptiveDelayMs = coreSleep.schedule.nextCooldownMs;
+    stagedThisStep += coreSleep.stagedCount ?? 0;
     if (coreSleep.appliedCount > 0) {
       cycleActions += coreSleep.appliedCount;
       if (coreSleep.batchId) sleepCycleRunner.stats.lastBatchId = coreSleep.batchId;
@@ -6465,7 +6503,6 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         const runAtt = (sleepCycleRunner.runAttemptsByWhisperId?.get(nextW.id) ?? 0) + 1;
         sleepCycleRunner.runAttemptsByWhisperId?.set(nextW.id, runAtt);
         if (runAtt > 2) {
-          whisperQueueAdvanced = true;
           sleepCycleRunner.stats.whispersDeferred = (sleepCycleRunner.stats.whispersDeferred ?? 0) + 1;
           state.whisperQueueAttempted.set(nextW.id, {
             status: 'spin_guard_deferred',
@@ -6508,13 +6545,11 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
 
           if (lmRes.busy) {
             // Single-flight LM mutex is currently held; yield without counting as idle or error
-            whisperQueueAdvanced = true;
           } else if (lmRes.ok) {
-            whisperQueueAdvanced = true;
+            lmOnlineSeen = true;
             state.whisperQueueAttempted.delete(nextW.id);
             sleepCycleRunner.stats.whispersResolved += 1;
             sleepCycleRunner.stats.consecutiveErrors = 0;
-            cycleActions += 1;
             if (lmRes.status === 'staged_for_review' && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
               const postStageScan = runCanonReconciliationScan(observer, role);
               const hasConflict = postStageScan.proposals.some(
@@ -6528,18 +6563,24 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
                 if (appRes.ok) {
                   syncWorldAndPersist({ saveVault: appRes.mutatedVault, saveLexicon: appRes.mutatedLexicon });
                   promotedWhisper = nextW.id;
+                  cycleActions += 1;
                   sleepCycleRunner.stats.whispersPromoted = (sleepCycleRunner.stats.whispersPromoted ?? 0) + 1;
                   dequeuedWhisper.status = 'promoted_to_canon';
                 } else {
                   dequeuedWhisper.status = 'staged_needs_review';
+                  stagedThisStep += 1;
                 }
               } else {
                 dequeuedWhisper.status = 'staged_needs_review';
+                stagedThisStep += 1;
               }
+            } else if (lmRes.status === 'staged_for_review') {
+              stagedThisStep += 1;
+            } else {
+              cycleActions += 1;
             }
           } else {
-            // Item #1 was attempted and moved to deferredQueue, advancing #2 -> #1 in the Main Linear Queue
-            whisperQueueAdvanced = true;
+            // Failed or unreachable model: defer whisper without claiming progress
             sleepCycleRunner.stats.whispersDeferred = (sleepCycleRunner.stats.whispersDeferred ?? 0) + 1;
             const prevAtt = state.whisperQueueAttempted.get(nextW.id);
             const isTransportErr =
@@ -6555,7 +6596,12 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
               transportError: isTransportErr,
             });
             if (isTransportErr) {
-              sleepCycleRunner.stats.consecutiveErrors += 1;
+              lmTransportFailed = true;
+              if (cycleActions === 0 && stagedThisStep === 0) {
+                sleepCycleRunner.stats.consecutiveErrors += 1;
+              } else {
+                sleepCycleRunner.stats.consecutiveErrors = 0;
+              }
             } else {
               sleepCycleRunner.stats.consecutiveErrors = 0;
             }
@@ -6640,14 +6686,28 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         useLoopbackLm: false,
         maxNew: 1,
       });
-      passiveSynthesized = (synthRes.staged?.length ?? 0) + (synthRes.committed?.length ?? 0);
-      if (passiveSynthesized > 0) cycleActions += passiveSynthesized;
+      const synthStaged = synthRes.staged?.length ?? 0;
+      const synthCommitted = synthRes.committed?.length ?? 0;
+      passiveSynthesized = synthStaged + synthCommitted;
+      if (synthCommitted > 0) cycleActions += synthCommitted;
+      if (synthStaged > 0) stagedThisStep += synthStaged;
     }
+
+    sleepCycleRunner.lmStatus = !sleepCycleRunner.useLoopbackLm
+      ? 'offline'
+      : lmTransportFailed
+        ? 'waiting_on_model'
+        : lmOnlineSeen
+          ? 'online'
+          : sleepCycleRunner.lmStatus;
+    const appliedThisStep = cycleActions;
+    const progressed = appliedThisStep > 0 || stagedThisStep > 0;
+    const stepAction = progressed ? 'progressed' : 'idle';
 
     sleepCycleRunner.stats.cyclesRun += 1;
     sleepCycleRunner.stats.newWhispersDiscovered += newlyDiscovered;
     sleepCycleRunner.stats.contradictionsFlagged += newlyContradicted;
-    if (cycleActions === 0 && newlyDiscovered === 0 && newlyContradicted === 0 && !whisperQueueAdvanced) {
+    if (!progressed) {
       sleepCycleRunner.stats.idleCycles += 1;
     } else {
       sleepCycleRunner.stats.idleCycles = 0;
@@ -6655,21 +6715,40 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
 
     const finalScanOut = runCanonReconciliationScan(observer, role);
     const postWhispers = getActiveParsedWhispers();
-    const postStatus = getSleepCycleStatus(postWhispers);
+    const postDbUsage = currentDbUsage(world);
+    const postCapStatus = evaluateDatabaseCapStatus(postDbUsage, sleepCycleRunner.caps);
+    const postQueue = buildGroupedWhisperQueue(postWhispers);
+    const { displayState, displayReason } = computeSleepDisplayState({
+      capStatus: postCapStatus,
+      appliedCount: appliedThisStep,
+      stagedCount: stagedThisStep,
+      lmStatus: sleepCycleRunner.lmStatus,
+      queuedWhispers: postQueue.queuedCount,
+      deferredWhispers: postQueue.deferredCount,
+    });
+    sleepCycleRunner.lastStepSummary = {
+      stepAction,
+      displayState,
+      displayReason,
+      appliedCount: appliedThisStep,
+      stagedCount: stagedThisStep,
+    };
     const stepDurationMs = Date.now() - stepStartMs;
-    const stepAction = cycleActions > 0 || newlyDiscovered > 0 || whisperQueueAdvanced ? 'progressed' : 'idle';
     pushSleepLog({
       cycle: cycleNum,
       action: stepAction,
-      detail: `actions=${cycleActions}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postStatus.whisperQueue.queuedCount}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''} (${stepDurationMs}ms)`,
+      detail: `${displayState} · applied=${appliedThisStep}, staged=${stagedThisStep}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postQueue.queuedCount}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''} (${stepDurationMs}ms)`,
     });
+    const postStatus = getSleepCycleStatus(postWhispers);
     appendSleepTelemetryEvent({
       eventType: 'sleep_cycle_step',
       cycle: cycleNum,
       action: stepAction,
+      displayState,
       durationMs: stepDurationMs,
       heapUsedMb: postStatus.dbUsage.heapUsedMb,
       cycleActions,
+      stagedThisStep,
       hygieneDismissed,
       hygieneCardsRepaired,
       dequeuedWhisper,
@@ -6687,6 +6766,13 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       ok: true,
       cycle: cycleNum,
       durationMs: stepDurationMs,
+      stepAction,
+      progressed,
+      appliedCount: appliedThisStep,
+      stagedCount: stagedThisStep,
+      lmStatus: sleepCycleRunner.lmStatus,
+      displayState,
+      displayReason,
       cycleActions,
       newlyDiscovered,
       newlyContradicted,
@@ -12071,10 +12157,10 @@ const server = http.createServer(async (req, res) => {
       }
       if (body.caps && typeof body.caps === 'object') {
         sleepCycleRunner.caps = {
-          maxTotalCards: clampInt(body.caps.maxTotalCards, 10, 10_000, sleepCycleRunner.caps.maxTotalCards),
-          maxTotalSynsets: clampInt(body.caps.maxTotalSynsets, 20, 15_000, sleepCycleRunner.caps.maxTotalSynsets),
-          maxTotalLinks: clampInt(body.caps.maxTotalLinks, 20, 50_000, sleepCycleRunner.caps.maxTotalLinks),
-          maxActiveWhispers: clampInt(body.caps.maxActiveWhispers, 5, 150, sleepCycleRunner.caps.maxActiveWhispers),
+          maxTotalCards: clampInt(body.caps.maxTotalCards, 10, 250_000, sleepCycleRunner.caps.maxTotalCards),
+          maxTotalSynsets: clampInt(body.caps.maxTotalSynsets, 20, 250_000, sleepCycleRunner.caps.maxTotalSynsets),
+          maxTotalLinks: clampInt(body.caps.maxTotalLinks, 20, 500_000, sleepCycleRunner.caps.maxTotalLinks),
+          maxActiveWhispers: clampInt(body.caps.maxActiveWhispers, 5, 500, sleepCycleRunner.caps.maxActiveWhispers),
           heapGuardMb: clampInt(body.caps.heapGuardMb, 40, MAX_SLEEP_HEAP_GUARD_MB, sleepCycleRunner.caps.heapGuardMb),
         };
       }
@@ -12667,6 +12753,9 @@ const server = http.createServer(async (req, res) => {
 
 export function resetIngestSession() {
   jobs.reset();
+  sleepCycleRunner.lmStatus = 'idle';
+  sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 };
+  sleepCycleRunner.caps = { ...SLEEP_CYCLE_DEFAULTS.defaultCaps };
   state = createCleanVaultSession();
   semanticIndex.clear();
   lastSemanticIndexFp = '';
@@ -12745,4 +12834,4 @@ if (process.env.ODIN_NO_LISTEN !== '1') {
   server.listen(PORT, HOST, () => {
     console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
   });
-}
+}

@@ -372,6 +372,78 @@ for (const meta of ALL_SIGS) {
   SIG_BY_CATEGORY.set(meta.category, list);
 }
 
+// Precomputed O(1) keyword & prefix indices so classifyEntitySig avoids scanning 101xN regexes per call
+interface IndexedSigEntry {
+  sig: string;
+  isMetaGuide: boolean;
+}
+const SIG_INDEXED: IndexedSigEntry[] = [];
+const SIG_BY_LOWER_PREFIX = new Map<string, string>();
+const UNIGRAM_KW_BUCKETS = new Map<string, Array<{ sigIdx: number; pts: number }>>();
+const PHRASE_KW_BUCKETS = new Map<string, Array<{ sigIdx: number; phrasePadded: string; pts: number }>>();
+const TITLE_EXACT_MATCH_SIGS = new Map<string, number[]>();
+
+for (let sigIdx = 0; sigIdx < ALL_SIGS.length; sigIdx += 1) {
+  const sigMeta = ALL_SIGS[sigIdx];
+  SIG_INDEXED.push({
+    sig: sigMeta.sig,
+    isMetaGuide: META_GUIDE_SIGS.has(sigMeta.sig),
+  });
+  SIG_BY_LOWER_PREFIX.set(sigMeta.sig.toLowerCase(), sigMeta.sig);
+
+  const kwPtsByNorm = new Map<string, number>();
+  for (const kw of sigMeta.keywords) {
+    const kwNorm = kw.replace(/[^a-z0-9]+/g, ' ').trim();
+    if (kwNorm.length < 3) continue;
+    const pts = kwNorm.length > 5 ? 2.5 : 1.2;
+    kwPtsByNorm.set(kwNorm, (kwPtsByNorm.get(kwNorm) ?? 0) + pts);
+  }
+  for (const [kwNorm, pts] of kwPtsByNorm.entries()) {
+    if (!kwNorm.includes(' ')) {
+      let bucket = UNIGRAM_KW_BUCKETS.get(kwNorm);
+      if (!bucket) {
+        bucket = [];
+        UNIGRAM_KW_BUCKETS.set(kwNorm, bucket);
+      }
+      bucket.push({ sigIdx, pts });
+    } else {
+      const words = kwNorm.split(' ');
+      let anchor = words[0];
+      for (let w = 1; w < words.length; w += 1) {
+        if (words[w].length > anchor.length) anchor = words[w];
+      }
+      let bucket = PHRASE_KW_BUCKETS.get(anchor);
+      if (!bucket) {
+        bucket = [];
+        PHRASE_KW_BUCKETS.set(anchor, bucket);
+      }
+      bucket.push({ sigIdx, phrasePadded: ` ${kwNorm} `, pts });
+    }
+  }
+
+  if (
+    !META_GUIDE_SIGS.has(sigMeta.sig) &&
+    sigMeta.sig !== 'LOR' &&
+    sigMeta.sig !== 'CPT' &&
+    sigMeta.category !== 'TTRPG Homebrew' &&
+    sigMeta.category !== 'Game Design (TTRPG)' &&
+    Object.prototype.hasOwnProperty.call(SIG_CUSTOM_KEYWORDS, sigMeta.sig)
+  ) {
+    const seenTitleKw = new Set<string>();
+    for (const kw of SIG_CUSTOM_KEYWORDS[sigMeta.sig]) {
+      const low = kw.toLowerCase();
+      if (seenTitleKw.has(low)) continue;
+      seenTitleKw.add(low);
+      let list = TITLE_EXACT_MATCH_SIGS.get(low);
+      if (!list) {
+        list = [];
+        TITLE_EXACT_MATCH_SIGS.set(low, list);
+      }
+      list.push(sigIdx);
+    }
+  }
+}
+
 // ── Common Alias Mappings ───────────────────────────────────────────────────
 const ALIAS_TO_SIG: Record<string, string> = {
   character: 'CHA',
@@ -699,12 +771,20 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   }
 
   // 4. Catalog Field Key Prefixes in Frontmatter or Body (Weight: 40.0 per key, capped at 3)
-  const fmKeys = Object.keys(frontmatter).map((k) => k.toLowerCase());
-  for (const sigMeta of ALL_80_SIGS) {
-    const prefix = `${sigMeta.sig.toLowerCase()}_`;
-    const matchedFmKeys = fmKeys.filter((k) => k.startsWith(prefix));
-    if (matchedFmKeys.length > 0) {
-      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + 40.0 * Math.min(matchedFmKeys.length, 3));
+  const fmKeyNames = Object.keys(frontmatter);
+  if (fmKeyNames.length > 0) {
+    const prefixCounts = new Map<string, number>();
+    for (const rawKey of fmKeyNames) {
+      const lowKey = rawKey.toLowerCase();
+      const usIdx = lowKey.indexOf('_');
+      if (usIdx <= 0) continue;
+      const matchedSig = SIG_BY_LOWER_PREFIX.get(lowKey.slice(0, usIdx));
+      if (matchedSig) {
+        prefixCounts.set(matchedSig, (prefixCounts.get(matchedSig) || 0) + 1);
+      }
+    }
+    for (const [matchedSig, count] of prefixCounts.entries()) {
+      scores.set(matchedSig, (scores.get(matchedSig) || 0) + 40.0 * Math.min(count, 3));
     }
   }
 
@@ -940,35 +1020,56 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     'force', 'theme', 'scene',
   ]);
   const explicitMetaIntent = /\b(overview|guide|checklist)\b/.test(`${lowerTitle} ${lowerType} ${lowerTags.join(' ')}`);
-  const paddedText = ` ${combinedText.replace(/[^a-z0-9]+/g, ' ').trim()} `;
-  for (const sigMeta of ALL_SIGS) {
-    let kwScore = 0;
-    for (const kw of sigMeta.keywords) {
-      const kwNorm = kw.replace(/[^a-z0-9]+/g, ' ').trim();
-      if (kwNorm.length < 3) continue;
-      if (paddedText.includes(` ${kwNorm} `)) {
-        kwScore += kwNorm.length > 5 ? 2.5 : 1.2;
+  const normText = combinedText.replace(/[^a-z0-9]+/g, ' ').trim();
+  const paddedText = ` ${normText} `;
+  const uniqueTokens = new Set<string>();
+  if (normText.length > 0) {
+    let pos = 0;
+    while (pos < normText.length) {
+      const sp = normText.indexOf(' ', pos);
+      const end = sp === -1 ? normText.length : sp;
+      if (end > pos) {
+        uniqueTokens.add(normText.slice(pos, end));
+      }
+      if (sp === -1) break;
+      pos = sp + 1;
+    }
+  }
+  const kwScores = new Float64Array(SIG_INDEXED.length);
+  for (const tok of uniqueTokens) {
+    if (tok.length >= 3) {
+      const unigramHits = UNIGRAM_KW_BUCKETS.get(tok);
+      if (unigramHits) {
+        for (let i = 0; i < unigramHits.length; i += 1) {
+          const hit = unigramHits[i];
+          kwScores[hit.sigIdx] += hit.pts;
+        }
       }
     }
-    if (
-      lowerTitle.length >= 4 &&
-      !AMBIGUOUS_TITLE_KW_EXCLUSIONS.has(lowerTitle) &&
-      !META_GUIDE_SIGS.has(sigMeta.sig) &&
-      sigMeta.sig !== 'LOR' &&
-      sigMeta.sig !== 'CPT' &&
-      sigMeta.category !== 'TTRPG Homebrew' &&
-      sigMeta.category !== 'Game Design (TTRPG)' &&
-      Object.prototype.hasOwnProperty.call(SIG_CUSTOM_KEYWORDS, sigMeta.sig)
-    ) {
-      const customList = SIG_CUSTOM_KEYWORDS[sigMeta.sig];
-      if (customList.some((kw) => kw.toLowerCase() === lowerTitle)) {
-        kwScore += 14.0;
+    const phraseHits = PHRASE_KW_BUCKETS.get(tok);
+    if (phraseHits) {
+      for (let i = 0; i < phraseHits.length; i += 1) {
+        const hit = phraseHits[i];
+        if (paddedText.includes(hit.phrasePadded)) {
+          kwScores[hit.sigIdx] += hit.pts;
+        }
       }
     }
-    if (kwScore > 0) {
-      const cap = META_GUIDE_SIGS.has(sigMeta.sig) && !explicitMetaIntent ? 6.0 : 30.0;
-      scores.set(sigMeta.sig, (scores.get(sigMeta.sig) || 0) + Math.min(kwScore, cap));
+  }
+  if (lowerTitle.length >= 4 && !AMBIGUOUS_TITLE_KW_EXCLUSIONS.has(lowerTitle)) {
+    const exactTitleSigs = TITLE_EXACT_MATCH_SIGS.get(lowerTitle);
+    if (exactTitleSigs) {
+      for (let i = 0; i < exactTitleSigs.length; i += 1) {
+        kwScores[exactTitleSigs[i]] += 14.0;
+      }
     }
+  }
+  for (let i = 0; i < SIG_INDEXED.length; i += 1) {
+    const rawKw = kwScores[i];
+    if (rawKw <= 0) continue;
+    const entry = SIG_INDEXED[i];
+    const cap = entry.isMetaGuide && !explicitMetaIntent ? 6.0 : 30.0;
+    scores.set(entry.sig, (scores.get(entry.sig) || 0) + Math.min(rawKw, cap));
   }
 
   // 7. POS Safety Guard: non-noun lexical entries (verbs, adverbs, function words) cannot snap to narrative doc SIGs
