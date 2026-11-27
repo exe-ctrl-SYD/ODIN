@@ -33,8 +33,14 @@ import {
   FactArena,
   FactStatus,
   InMemoryJournalStore,
+  SOURCE_TRUST_TIER_META,
   attachFactRevisionJournal,
+  canonicalIndependentSourceId,
   commitIngestedFacts,
+  commitWeightedBeliefs,
+  createBeliefLedger,
+  inferSourceTrustTier,
+  normalizeSourceTrustTier,
   commonNounIdentityKey,
   edgeIntroducedCardFields,
   entityIdentityKey,
@@ -1066,6 +1072,7 @@ function createCleanVaultSession() {
     traceSeq: 0,
     factArena: null,
     factJournal: null,
+    beliefLedger: null,
     unifiedCore: null,
     coreSyncedEpoch: -1,
     coreChangeCursor: 0,
@@ -1094,17 +1101,73 @@ function createCleanVaultSession() {
 }
 
 function ensureFactBeliefStore() {
-  if (state.factArena && state.factJournal) return state.factArena;
-  const factArena = new FactArena({ initialCapacity: 4096 });
-  const factJournal = new InMemoryJournalStore();
-  attachFactRevisionJournal(factArena, factJournal, 'ingest');
+  if (state.factArena && state.factJournal && state.beliefLedger) return state.factArena;
+  const factArena = state.factArena ?? new FactArena({ initialCapacity: 4096 });
+  const factJournal = state.factJournal ?? new InMemoryJournalStore();
+  if (!state.factArena || !state.factJournal) {
+    attachFactRevisionJournal(factArena, factJournal, 'ingest');
+  }
   state.factArena = factArena;
   state.factJournal = factJournal;
+  if (!state.beliefLedger) {
+    state.beliefLedger = createBeliefLedger({
+      arena: factArena,
+      journal: factJournal,
+      worldId: 'ingest',
+    });
+  }
   return factArena;
 }
 
-function commitTextacyBeliefs(textacy, sourceDoc) {
-  const arena = ensureFactBeliefStore();
+function ensureBeliefLedger() {
+  ensureFactBeliefStore();
+  return state.beliefLedger;
+}
+
+function collectCardBeliefSummary(card) {
+  if (!card) return null;
+  const ledger = ensureBeliefLedger();
+  const rec = ledger.getBelief(card.title, 'identity') ?? ledger.getBelief(card.nuid, 'status');
+  const fallbackTier =
+    normalizeSourceTrustTier(card.fields?.source_tier) ??
+    inferSourceTrustTier(String(card.fields?.source_doc ?? ''), {
+      domainPack: card.fields?.domain_pack,
+      sourceOrigin: card.fields?.source,
+    });
+  const confidenceMilli = rec ? rec.confidenceMilli : Number(card.fields?.confidence_milli ?? 500);
+  const dominantTier = rec ? rec.dominantTier : fallbackTier;
+  const independentSourceCount = rec
+    ? rec.independentSourceCount
+    : Math.max(1, cardSourceDocsList(card).length);
+  const disputed = rec ? rec.disputed : String(card.fields?.status ?? '').toLowerCase() === 'disputed';
+  const tierLabel = SOURCE_TRUST_TIER_META[dominantTier]?.label ?? dominantTier;
+  const trustTag =
+    rec?.disputed && rec.contradictingCount > 0
+      ? `${tierLabel} ${confidenceMilli}/1000 (${rec.contradictingCount} disagree)`
+      : `${tierLabel} ${confidenceMilli}/1000 (${independentSourceCount} ${independentSourceCount === 1 ? 'source' : 'sources'})`;
+  return {
+    nuid: card.nuid,
+    title: card.title,
+    confidenceMilli,
+    status: rec ? rec.statusName : String(card.fields?.status ?? 'provisional'),
+    dominantTier,
+    independentSourceCount,
+    disputed,
+    trustTag,
+  };
+}
+
+function commitTextacyBeliefs(
+  textacy,
+  sourceDoc,
+  { sourceTier = undefined, independentSourceId = undefined, domainPack = undefined, stance = undefined } = {},
+) {
+  const ledger = ensureBeliefLedger();
+  const cleanDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
+  const effectiveTier =
+    normalizeSourceTrustTier(sourceTier) ?? inferSourceTrustTier(cleanDoc, { domainPack });
+  const effectiveSourceId = canonicalIndependentSourceId(cleanDoc, independentSourceId);
+  const tierConf = SOURCE_TRUST_TIER_META[effectiveTier].baseConfidenceMilli;
   const facts = [];
   for (const ent of textacy?.entities ?? []) {
     if (!ent?.name) continue;
@@ -1112,9 +1175,12 @@ function commitTextacyBeliefs(textacy, sourceDoc) {
       entity: ent.name,
       key: 'identity',
       value: ent.name,
-      confidenceMilli: Math.round((ent.confidence ?? 0.5) * 1000),
+      confidenceMilli: tierConf,
       status: FactStatus.PROVISIONAL,
-      sourceDoc,
+      sourceDoc: cleanDoc,
+      sourceTier: effectiveTier,
+      independentSourceId: effectiveSourceId,
+      ...(stance ? { stance } : {}),
       spanStart: ent.spanStart ?? -1,
       spanEnd: ent.spanEnd ?? -1,
     });
@@ -1128,14 +1194,17 @@ function commitTextacyBeliefs(textacy, sourceDoc) {
       entity: subject,
       key: `rel:${predicate}:${foldEntityName(object)}`,
       value: object,
-      confidenceMilli: Math.round((svo.confidence ?? 0.5) * 1000),
+      confidenceMilli: tierConf,
       status: FactStatus.PROVISIONAL,
-      sourceDoc,
+      sourceDoc: cleanDoc,
+      sourceTier: effectiveTier,
+      independentSourceId: effectiveSourceId,
+      ...(stance ? { stance } : {}),
       spanStart: svo.spanStart ?? -1,
       spanEnd: svo.spanEnd ?? -1,
     });
   }
-  return commitIngestedFacts(arena, facts);
+  return commitWeightedBeliefs(ledger, facts);
 }
 
 const HEARTBEAT_IDLE_INTERVAL_MS = 15_000;
@@ -2413,13 +2482,23 @@ function ingestEvidenceLine(ent) {
   return String(useful ?? list[0] ?? '').slice(0, 400);
 }
 
-function ingestCardFields(ent, sourceDoc = 'ingest', domainPack = 'world') {
+function ingestCardFields(
+  ent,
+  sourceDoc = 'ingest',
+  domainPack = 'world',
+  { sourceTier = undefined, independentSourceId = undefined } = {},
+) {
   const cleanDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
+  const effectiveTier =
+    normalizeSourceTrustTier(sourceTier) ?? inferSourceTrustTier(cleanDoc, { domainPack });
+  const effectiveSourceId = canonicalIndependentSourceId(cleanDoc, independentSourceId);
   const fields = {
     status: 'provisional',
-    confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
+    confidence_milli: String(SOURCE_TRUST_TIER_META[effectiveTier].baseConfidenceMilli),
     source_doc: cleanDoc,
     source_docs: cleanDoc,
+    source_tier: effectiveTier,
+    independent_sources: effectiveSourceId,
     ...(domainPack === 'science'
       ? {
           domain_pack: 'science',
@@ -2481,7 +2560,17 @@ async function rollbackIngestBatch(actor, batchId, createdNuids) {
   return undone;
 }
 
-async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest', domainPack = undefined, manageJob = true } = {}) {
+async function runIngestion(
+  rawText,
+  {
+    actor = 'creator:odin',
+    sourceDoc = 'ingest',
+    domainPack = undefined,
+    sourceTier = undefined,
+    independentSourceId = undefined,
+    manageJob = true,
+  } = {},
+) {
   const runningJob = jobs.getActiveJob();
   const ownsJob = manageJob && !runningJob;
   const job = ownsJob
@@ -2491,6 +2580,10 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
   const startEngine = state.engine;
   const cleanSourceDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
   const effectiveDomainPack = resolveActiveDomainPack(domainPack, cleanSourceDoc);
+  const effectiveSourceTier =
+    normalizeSourceTrustTier(sourceTier) ??
+    inferSourceTrustTier(cleanSourceDoc, { domainPack: effectiveDomainPack });
+  const effectiveSourceId = canonicalIndependentSourceId(cleanSourceDoc, independentSourceId);
   state.rawText = rawText.length > 250000 ? rawText.slice(0, 4000) : rawText;
   const world = startEngine.store.getWorld('default');
   const batchId = `ingest-${Date.now().toString(36)}`;
@@ -2554,7 +2647,10 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       await maybeYield('creating_cards');
       if (!ent?.name || isJunkEntityName(ent.name)) continue;
       const evidence = ingestEvidenceLine(ent);
-      const fields = ingestCardFields(ent, cleanSourceDoc, effectiveDomainPack);
+      const fields = ingestCardFields(ent, cleanSourceDoc, effectiveDomainPack, {
+        sourceTier: effectiveSourceTier,
+        independentSourceId: effectiveSourceId,
+      });
       const decision = chooseAliasTarget(world, ent, triples, batchNuids, cleanSourceDoc, aliasIndex);
       if (decision.action === 'candidate') {
         const names = decision.nuids.map((nuid) => world.cards.get(nuid)?.title).filter(Boolean);
@@ -2580,10 +2676,22 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
           const hasSpan = Number(existing.fields?.source_start ?? -1) >= 0;
           const existingDocs = cardSourceDocsList(existing);
           const isNewDoc = !existingDocs.includes(cleanSourceDoc);
+          const prevSources = String(existing.fields?.independent_sources ?? '')
+            .split('|')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (!prevSources.includes(effectiveSourceId)) prevSources.push(effectiveSourceId);
+          const prevTier = normalizeSourceTrustTier(existing.fields?.source_tier);
+          const bestTier =
+            prevTier && SOURCE_TRUST_TIER_META[prevTier].rank > SOURCE_TRUST_TIER_META[effectiveSourceTier].rank
+              ? prevTier
+              : effectiveSourceTier;
           const nextFields = {
             ...fields,
             source_doc: existing.fields?.source_doc ? String(existing.fields.source_doc) : cleanSourceDoc,
             source_docs: mergeSourceDocsField(existing, cleanSourceDoc),
+            source_tier: bestTier,
+            independent_sources: prevSources.join(' | '),
             mention_count: String(Number(existing.fields?.mention_count ?? 1) + 1),
           };
           if (existing.fields?.domain_pack && !nextFields.domain_pack) {
@@ -2783,8 +2891,33 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
     for (const row of [...beliefSource.entities, ...beliefSource.svoTriples]) {
       if (row.spanStart >= 0 && row.spanEnd > row.spanStart) factsWithSpan += 1;
     }
-    arenaMark = ensureFactBeliefStore().checkpoint();
-    beliefsWritten = commitTextacyBeliefs(beliefSource, cleanSourceDoc);
+    arenaMark = ensureBeliefLedger().checkpoint();
+    beliefsWritten = commitTextacyBeliefs(beliefSource, cleanSourceDoc, {
+      sourceTier: effectiveSourceTier,
+      independentSourceId: effectiveSourceId,
+      domainPack: effectiveDomainPack,
+    });
+    const activeLedger = ensureBeliefLedger();
+    for (const touchedNuid of [...createdNuids, ...updatedNuids]) {
+      const card = world.cards.get(touchedNuid);
+      if (!card || card.deleted) continue;
+      const rec = activeLedger.getBelief(card.title, 'identity');
+      if (rec) {
+        state.engine.commands.card.update({
+          actor,
+          nuid: touchedNuid,
+          batchId,
+          mode: 'discovery',
+          patch: {
+            fields: {
+              confidence_milli: String(rec.confidenceMilli),
+              source_tier: rec.dominantTier,
+              independent_sources: String(rec.independentSourceCount),
+            },
+          },
+        });
+      }
+    }
 
     const focalNuid = getFocalNuid(world);
     const focalCard = world.cards.get(focalNuid);
@@ -2805,7 +2938,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
     recordTrace(
       'Textacy + Muninn',
       'ingested',
-      `Ingested ${createdNuids.length} new entities, updated ${updatedNuids.length}, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs (-${state.compression.tokenSavingsPct}% tokens).`,
+      `Ingested ${createdNuids.length} new entities, updated ${updatedNuids.length}, ${linkedSvoCount} SVO links, ${beliefsWritten} beliefs [tier=${effectiveSourceTier}] (-${state.compression.tokenSavingsPct}% tokens).`,
     );
 
     if (ownsJob) {
@@ -2817,6 +2950,8 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
     }
     return {
       domainPack: effectiveDomainPack,
+      sourceTier: effectiveSourceTier,
+      independentSourceId: effectiveSourceId,
       createdNuids,
       updatedNuids,
       linkedSvoCount,
@@ -2837,8 +2972,10 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       : nothingWrittenYet
         ? (resetNuidAllocator(), true)
         : await rollbackIngestBatch(actor, batchId, createdNuids);
-    if (stillSameSession && arenaMark && state.factArena?.rollback) {
-      try { state.factArena.rollback(arenaMark); } catch { /* the belief table is best-effort */ }
+    if (stillSameSession && arenaMark && state.beliefLedger?.rollback) {
+      try { state.beliefLedger.rollback(arenaMark); } catch { /* the belief ledger rollback is best-effort */ }
+    } else if (stillSameSession && arenaMark?.arenaMark && state.factArena?.rollback) {
+      try { state.factArena.rollback(arenaMark.arenaMark); } catch { /* the belief table is best-effort */ }
     }
     if (ownsJob) {
       finishActiveJob(job, stopped ? 'stopped' : 'failed', {
@@ -6914,6 +7051,8 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       engine: state.engine,
       worldId: 'default',
       lexicon,
+      arena: ensureFactBeliefStore(),
+      beliefLedger: ensureBeliefLedger(),
       commitPolicy: sleepCycleRunner.commitPolicy,
       maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
       highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
@@ -8255,8 +8394,9 @@ function buildOfflineGroundedReply({
       .slice(0, 6)
       .map(([k, v]) => `${k}=${String(v)}`);
     const hitScore = semanticHits?.find((h) => h.nuid === visible.nuid)?.scoreMilli;
+    const trustInfo = collectCardBeliefSummary(visible);
     cardSummaries.push(
-      `- ${visible.title} (${visible.nuid} • ${visible.sig}${hitScore !== undefined ? ` • recall=${hitScore}/1000` : ''}${sourcesRaw ? ` • sources=${sourcesRaw}` : ''}, ${totalLinkCount} links)` +
+      `- ${visible.title} (${visible.nuid} • ${visible.sig}${hitScore !== undefined ? ` • recall=${hitScore}/1000` : ''}${trustInfo?.trustTag ? ` • trust=${trustInfo.trustTag}` : ''}${sourcesRaw ? ` • sources=${sourcesRaw}` : ''}, ${totalLinkCount} links)` +
       (visible.content ? `\n  ${String(visible.content).slice(0, 360)}` : '') +
       (visibleLinks.length > 0 ? `\n  Links: ${visibleLinks.join('; ')}` : '') +
       (mergeCands ? `\n  Merge candidates: ${mergeCands}` : '') +
@@ -8507,6 +8647,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/core/beliefs') {
+      const entity = String(url.searchParams.get('entity') ?? '').trim();
+      const ledger = ensureBeliefLedger();
+      sendJson(res, 200, {
+        ok: true,
+        entity: entity || null,
+        beliefs: entity ? ledger.getEntityBeliefs(entity) : [],
+      });
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/progress') {
       jobs.attachProgressSse(req, res);
       return;
@@ -8558,6 +8709,11 @@ const server = http.createServer(async (req, res) => {
       const role = body.role ?? 'creator';
       const sourceDoc = typeof body.sourceDoc === 'string' && body.sourceDoc.trim() ? body.sourceDoc.trim() : 'ingest';
       const domainPack = typeof body.domainPack === 'string' && body.domainPack.trim() ? body.domainPack.trim() : undefined;
+      const sourceTier = normalizeSourceTrustTier(body.sourceTier) ?? undefined;
+      const independentSourceId =
+        typeof body.independentSourceId === 'string' && body.independentSourceId.trim()
+          ? body.independentSourceId.trim()
+          : undefined;
       const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
       if (!rawText) {
         sendJson(res, 400, { error: 'Provide prose or LoreScript text to ingest into the vault.' });
@@ -8567,7 +8723,13 @@ const server = http.createServer(async (req, res) => {
         state.focalNuid = body.focalNuid.trim();
       }
       if (rejectIfJobActive(res)) return;
-      const ingestResult = await runIngestion(rawText, { actor: observer, sourceDoc, domainPack });
+      const ingestResult = await runIngestion(rawText, {
+        actor: observer,
+        sourceDoc,
+        domainPack,
+        sourceTier,
+        independentSourceId,
+      });
       if (!ingestResult.stopped) {
         harvestWhispersFromText(rawText, { maxNew: 10, observer });
         harvestTbdFieldWhispers(observer, role, 10);
@@ -11948,6 +12110,10 @@ const server = http.createServer(async (req, res) => {
         ...(fallbackReason ? { fallbackReason } : {}),
         focalNuid: focalNuid ?? null,
         semanticHits: effectiveSemanticHits,
+        beliefContext: effectiveSemanticHits
+          .slice(0, 6)
+          .map((h) => collectCardBeliefSummary(world.cards.get(h.nuid)))
+          .filter(Boolean),
         learnedConcept,
         directTaught,
         manualTeachPrompt,
@@ -13361,11 +13527,17 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
     manualTeachPrompt: null,
     loreContext,
   });
-  return { reply, semanticHits, focalNuid };
+  const beliefContext = semanticHits
+    .slice(0, 6)
+    .map((h) => collectCardBeliefSummary(world.cards.get(h.nuid)))
+    .filter(Boolean);
+  return { reply, semanticHits, focalNuid, beliefContext };
 }
 
 export {
   approveStagedWhisperById,
+  ensureBeliefLedger,
+  ensureFactBeliefStore,
   getHeartbeatSnapshot,
   getJobSnapshot,
   getSessionCore,

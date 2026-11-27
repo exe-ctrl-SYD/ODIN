@@ -2,6 +2,16 @@
 // @intent: Pure CPU-first adaptive Sleep Cycle in @workspace/core implementing 5 consolidation jobs, immune gating, non-destructive cold storage, and compounding learning measurement under the 96 MB heap budget.
 
 import type { LoreEngineInstance } from '../api/createEngine';
+import {
+  SOURCE_TRUST_TIER_META,
+  canonicalIndependentSourceId,
+  combineSourceEvidence,
+  inferSourceTrustTier,
+  normalizeSourceTrustTier,
+  type BeliefEvidenceObservation,
+  type BeliefLedger,
+  type SourceTrustTier,
+} from './factHistory';
 import { ALCHEMICAL_MARKS, NexusRegistry, resolveSigil } from '../cards/nuid';
 import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
 import { getDefaultTemplateForSig } from '../cards/templateRegistry';
@@ -13,7 +23,7 @@ import {
 } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ObserverRole } from '../knowledge/huginn/chokePoint';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
-import { FactArena, FactStatus } from './arena';
+import { FactArena, FactKind, FactStatus } from './arena';
 import { reconcileCanon, type ReconciliationReport } from './canonReconciler';
 import {
   clusterPersonalNames,
@@ -169,6 +179,7 @@ export interface SleepCycleStepInput {
   worldId?: string;
   lexicon?: YggdrasilLexicalGraph;
   arena?: FactArena;
+  beliefLedger?: BeliefLedger;
   commitPolicy?: SleepCycleCommitPolicy;
   maxActionsPerCycle?: number;
   highConfidenceThreshold?: number;
@@ -2800,6 +2811,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // ── Job 5: Revise Confidence Up and Down & Promote/Dispute Status ─────────
+  const targetArena = input.arena ?? input.beliefLedger?.arena;
   const activeFinal = listActiveWorkingCards();
   const reconcileContraNuids = new Set(
     recon.proposals
@@ -2817,6 +2829,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     const currentConf = parseConfidenceMilli(freshCard);
     const currentStatus = String(freshCard.fields?.status ?? 'provisional').trim().toLowerCase();
     const docs = listCardSourceDocs(freshCard);
+    const uniqueDocMap = new Map<string, string>();
+    for (const d of docs) {
+      const cid = canonicalIndependentSourceId(d);
+      if (!uniqueDocMap.has(cid)) uniqueDocMap.set(cid, d);
+    }
+    const uniqueDocs = [...uniqueDocMap.values()];
+    const ledgerBelief =
+      input.beliefLedger?.getBelief(freshCard.title, 'identity') ??
+      input.beliefLedger?.getBelief(freshCard.nuid, 'status') ??
+      null;
+    const explicitTier = normalizeSourceTrustTier(freshCard.fields?.source_tier);
+    const isModelOrigin =
+      String(freshCard.fields?.source ?? '').toLowerCase() === 'model' || explicitTier === 'model';
     const hasSpan =
       Number(freshCard.fields?.source_start ?? -1) >= 0 && Number(freshCard.fields?.source_end ?? -1) >= 0;
     const prose = cardReadableProse(freshCard);
@@ -2826,22 +2851,40 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
     let nextConf = currentConf;
     let nextStatus = currentStatus;
+    let nextTier: SourceTrustTier =
+      ledgerBelief?.dominantTier ??
+      explicitTier ??
+      (isModelOrigin
+        ? 'model'
+        : inferSourceTrustTier(uniqueDocs[0] ?? '', {
+            domainPack: String(freshCard.fields?.domain_pack ?? ''),
+          }));
+    let independentCount = Math.max(
+      uniqueDocs.length,
+      ledgerBelief?.independentSourceCount ?? 0,
+    );
     let direction: 'up' | 'down' | 'none' = 'none';
     let rationale = '';
 
-    if (contraReasons.length > 0) {
-      nextConf = Math.max(100, Math.min(currentConf - 250, 420));
+    if (contraReasons.length > 0 || ledgerBelief?.disputed) {
+      const targetConf = ledgerBelief?.disputed
+        ? Math.min(Math.max(100, Math.min(currentConf - 250, 420)), ledgerBelief.confidenceMilli)
+        : Math.max(100, Math.min(currentConf - 250, 420));
+      nextConf = targetConf;
       nextStatus = 'disputed';
       if (nextConf < currentConf || currentStatus !== 'disputed') {
         direction = 'down';
-        rationale = `contradiction(${contraReasons[0]})`;
+        rationale = contraReasons[0] ? `contradiction(${contraReasons[0]})` : 'ledger_disputed';
       }
     } else if (
-      (docs.length === 0 && !hasSpan) ||
-      String(freshCard.fields?.source ?? '').toLowerCase() === 'model'
+      (uniqueDocs.length === 0 && !hasSpan && !ledgerBelief?.hasNonModelSupport) ||
+      (isModelOrigin && !ledgerBelief?.hasNonModelSupport)
     ) {
-      // Ungrounded or raw model-asserted card loses confidence unless corroborated
-      const penaltyFloor = docs.length === 0 && !hasSpan ? 320 : 420;
+      // Ungrounded or raw model-only card never outranks rumor and loses inflated confidence
+      const penaltyFloor =
+        uniqueDocs.length === 0 && !hasSpan
+          ? 320
+          : SOURCE_TRUST_TIER_META.rumor.baseConfidenceMilli;
       const decreased = Math.max(150, Math.min(currentConf - 120, penaltyFloor));
       if (decreased < currentConf) {
         nextConf = decreased;
@@ -2868,25 +2911,55 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         );
       }
     } else {
-      const evidenceScore = Math.min(
-        960,
-        520 +
-          (docs.length >= 2 ? 220 : docs.length === 1 ? 80 : 0) +
-          (hasSpan ? 80 : 0) +
-          Math.min(120, activeLinks * 45) +
-          (prose.length >= 25 ? 60 : 0) +
-          (mentionCount >= 2 ? 60 : 0),
-      );
+      const observations: BeliefEvidenceObservation[] =
+        ledgerBelief && ledgerBelief.observations.length > 0
+          ? [...ledgerBelief.observations]
+          : uniqueDocs.map((doc) => ({
+              sourceDoc: doc,
+              independentSourceId: canonicalIndependentSourceId(doc),
+              tier:
+                uniqueDocs.length === 1 && explicitTier
+                  ? explicitTier
+                  : inferSourceTrustTier(doc, {
+                      domainPack: String(freshCard.fields?.domain_pack ?? ''),
+                    }),
+              value: freshCard.title,
+              stance: 'support' as const,
+            }));
+      const combined = combineSourceEvidence(observations);
+      nextTier = combined.dominantTier;
+      independentCount = Math.max(uniqueDocs.length, combined.independentSourceCount);
+      const tierCeiling = !combined.hasNonModelSupport
+        ? SOURCE_TRUST_TIER_META.rumor.baseConfidenceMilli
+        : SOURCE_TRUST_TIER_META[combined.dominantTier].maxConfidenceMilli;
+      const structuralBonus =
+        combined.hasNonModelSupport && combined.dominantTier !== 'rumor'
+          ? Math.min(40, (hasSpan ? 20 : 0) + Math.min(20, activeLinks * 10))
+          : 0;
+      const evidenceScore = Math.min(tierCeiling, combined.confidenceMilli + structuralBonus);
+
       if (evidenceScore > currentConf + 20) {
         nextConf = evidenceScore;
         direction = 'up';
-        rationale = `corroborated(docs=${docs.length},links=${activeLinks},mentions=${mentionCount})`;
+        rationale = `corroborated(sources=${independentCount},tier=${nextTier},links=${activeLinks})`;
+      } else if (
+        (explicitTier === 'rumor' || explicitTier === 'model' || ledgerBelief !== null) &&
+        currentConf > evidenceScore + 20
+      ) {
+        nextConf = evidenceScore;
+        direction = 'down';
+        rationale = `source_weight(sources=${independentCount},tier=${nextTier})`;
       }
-      if (nextConf >= 850 && currentStatus === 'provisional') {
+      if (
+        nextConf >= 850 &&
+        currentStatus === 'provisional' &&
+        combined.hasNonModelSupport &&
+        !combined.disputed
+      ) {
         nextStatus = 'asserted';
         if (direction === 'none') {
           direction = 'up';
-          rationale = `threshold_asserted(docs=${docs.length},links=${activeLinks})`;
+          rationale = `threshold_asserted(sources=${independentCount},tier=${nextTier})`;
         }
       }
     }
@@ -2908,7 +2981,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         summary: `Revise confidence for "${freshCard.title}": ${currentConf} -> ${nextConf} (${currentStatus} -> ${nextStatus}; ${rationale})`,
         targetNuid: freshCard.nuid,
         safeToAutoApply: true,
-        detail: { prevConf: currentConf, nextConf, prevStatus: currentStatus, nextStatus, rationale },
+        detail: {
+          prevConf: currentConf,
+          nextConf,
+          prevStatus: currentStatus,
+          nextStatus,
+          sourceTier: nextTier,
+          independentSources: independentCount,
+          rationale,
+        },
       },
       {
         action: actionType,
@@ -2930,28 +3011,56 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             fields: {
               confidence_milli: String(nextConf),
               status: nextStatus,
+              source_tier: nextTier,
+              independent_sources: String(independentCount),
               sleep_confidence_log: nextLog,
               ...(nextStatus === 'disputed' ? { contradiction_flag: 'true' } : {}),
             },
           },
         });
-        if (input.arena) {
-          const eid = input.arena.symbols.internEntity(freshCard.nuid);
-          const kid = input.arena.symbols.internKey('status');
-          const stVal =
-            nextStatus === 'disputed'
-              ? FactStatus.DISPUTED
-              : nextStatus === 'asserted'
-                ? FactStatus.ASSERTED
-                : isTbdCardRecord(freshCard)
-                  ? FactStatus.TBD
-                  : FactStatus.PROVISIONAL;
-          input.arena.setSymbol(eid, kid, nextStatus, {
+        const stVal =
+          nextStatus === 'disputed'
+            ? FactStatus.DISPUTED
+            : nextStatus === 'asserted'
+              ? FactStatus.ASSERTED
+              : isTbdCardRecord(freshCard)
+                ? FactStatus.TBD
+                : FactStatus.PROVISIONAL;
+        const primarySpanStart = Number(freshCard.fields?.source_start ?? -1);
+        const primarySpanEnd = Number(freshCard.fields?.source_end ?? -1);
+        if (targetArena) {
+          const eid = targetArena.symbols.internEntity(freshCard.nuid);
+          const kid = targetArena.symbols.internKey('status');
+          targetArena.setSymbol(eid, kid, nextStatus, {
             confidenceMilli: nextConf,
             status: stVal,
-            sourceDoc: docs[0] ?? '',
-            spanStart: Number(freshCard.fields?.source_start ?? -1),
-            spanEnd: Number(freshCard.fields?.source_end ?? -1),
+            sourceDoc: uniqueDocs[0] ?? '',
+            spanStart: primarySpanStart,
+            spanEnd: primarySpanEnd,
+          });
+          const entId = targetArena.symbols.getEntityId(freshCard.title);
+          const identKeyId = targetArena.symbols.getKeyId('identity');
+          if (entId >= 0 && identKeyId >= 0 && targetArena.getFact(entId, identKeyId).kind !== FactKind.UNSET) {
+            targetArena.setSymbol(entId, identKeyId, freshCard.title, {
+              confidenceMilli: nextConf,
+              status: stVal,
+              sourceDoc: uniqueDocs[0] ?? '',
+              spanStart: primarySpanStart,
+              spanEnd: primarySpanEnd,
+            });
+          }
+        }
+        if (input.beliefLedger) {
+          input.beliefLedger.syncRevisionFromSleep({
+            entity: freshCard.nuid,
+            key: 'status',
+            value: nextStatus,
+            confidenceMilli: nextConf,
+            status: stVal,
+            sourceDoc: uniqueDocs[0] ?? '',
+            sourceTier: nextTier,
+            spanStart: primarySpanStart,
+            spanEnd: primarySpanEnd,
           });
         }
         if (direction === 'up') summary.confidenceRevisedUp += 1;
