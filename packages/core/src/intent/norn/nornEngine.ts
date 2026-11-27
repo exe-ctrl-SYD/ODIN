@@ -14,7 +14,17 @@ import {
   type DriveSelection,
 } from '../../sim/decisionPipeline';
 import type { CompiledLoreGoapAction } from '../../sim/abilityCompiler';
-import type { ActionRegistry } from '../../sim/actionRegistry';
+import type { ActionRegistry, RegisterActionInput, RegisteredActionRecord } from '../../sim/actionRegistry';
+import type { CoreCardRecord, CoreWorldState } from '../../persistence/store';
+import type { BeliefLedger, BeliefRecord } from '../../cognition/factHistory';
+import {
+  scanCardMissingTemplateFields,
+  scanUnlinkedCardMentions,
+  type GlossClosureGap,
+  type MissingTemplateFieldGap,
+  type SynsetEnrichmentGap,
+  type UnlinkedMentionGap,
+} from '../../knowledge/huginn/epistemicGapScanner';
 import type {
   ActionDefinition,
   FactState,
@@ -25,6 +35,454 @@ import type {
   UtilityDrive,
 } from '../../sim/contracts';
 import type { CognitiveNodeView } from '../../ucs/cognitiveNodeSchema';
+
+export const LEARNING_ACTION_IDS = [
+  'learn_ask_whisper',
+  'learn_propose_link',
+  'learn_request_source',
+  'learn_verify_staged',
+] as const;
+
+export type LearningActionId = (typeof LEARNING_ACTION_IDS)[number];
+
+export const LEARNING_GOAL_CLOSE_GAP: NornGoapGoal = {
+  id: 'goal_close_learning_gap',
+  label: 'Close Top Epistemic Learning Gap',
+  sourceTag: '#learn',
+  domain: 'cognitive',
+  description:
+    'Select and stage one grounded learning step (ask a whisper question, propose an unlinked connection, request a source read, or verify a staged proposal).',
+  desiredFacts: [{ fact: 'learning_step_staged', operator: 'truthy' }],
+};
+
+export const DEFAULT_LEARNING_ACTIONS: readonly RegisterActionInput[] = [
+  {
+    id: 'learn_ask_whisper',
+    name: 'Ask Epistemic Whisper Question',
+    domain: 'cognitive',
+    cost: 1,
+    pre: ['missing_fields_present == true'],
+    eff: ['set learning_step_staged = true', 'set whisper_question_raised = true'],
+    tags: ['learn', 'whisper', 'tbd'],
+    parents: ['epistemic_learning'],
+    author: 'system',
+    status: 'approved',
+    verb: 'asks_whisper_for',
+    primitive: 'SynthesizeKnowledge',
+    bark: 'Staging a targeted whisper question for a missing template or [TBD] field.',
+    beat: 'stages an epistemic whisper question for an unresolved field',
+  },
+  {
+    id: 'learn_propose_link',
+    name: 'Propose Unlinked Concept Connection',
+    domain: 'cognitive',
+    cost: 1,
+    pre: ['unlinked_mentions_present == true'],
+    eff: ['set learning_step_staged = true', 'set link_proposal_staged = true'],
+    tags: ['learn', 'link', 'frontier'],
+    parents: ['epistemic_learning'],
+    author: 'system',
+    status: 'approved',
+    verb: 'proposes_link_for',
+    primitive: 'WeaveLoreRelation',
+    bark: 'Staging a reviewable link proposal for an unlinked concept mention.',
+    beat: 'stages a candidate graph connection for an unlinked mention',
+  },
+  {
+    id: 'learn_request_source',
+    name: 'Request Source Read for Low-Confidence Belief',
+    domain: 'cognitive',
+    cost: 2,
+    pre: ['low_confidence_beliefs_present == true'],
+    eff: ['set learning_step_staged = true', 'set source_read_requested = true'],
+    tags: ['learn', 'source', 'belief'],
+    parents: ['epistemic_learning'],
+    author: 'system',
+    status: 'approved',
+    verb: 'requests_source_for',
+    primitive: 'GraphWalk',
+    bark: 'Requesting an independent source read to corroborate a low-confidence or disputed belief.',
+    beat: 'requests an independent source read for an uncertain belief',
+  },
+  {
+    id: 'learn_verify_staged',
+    name: 'Verify Staged Proposal via Canon Fact-Check',
+    domain: 'cognitive',
+    cost: 1,
+    pre: ['staged_facts_present == true'],
+    eff: ['set learning_step_staged = true', 'set staged_fact_verified = true'],
+    tags: ['learn', 'verify', 'staged'],
+    parents: ['epistemic_learning'],
+    author: 'system',
+    status: 'approved',
+    verb: 'verifies_staged_fact_for',
+    primitive: 'SynthesizeKnowledge',
+    bark: 'Checking a staged learning proposal against existing canon before human approval.',
+    beat: 'verifies a staged proposal against existing canon constraints',
+  },
+];
+
+/** Registers the default epistemic learning @ACT skills on an ActionRegistry without erasing existing outcome history. */
+export function registerLearningActions(
+  registry: ActionRegistry,
+  options: { tick?: number } = {},
+): RegisteredActionRecord[] {
+  const out: RegisteredActionRecord[] = [];
+  const tick = options.tick ?? 0;
+  for (const act of DEFAULT_LEARNING_ACTIONS) {
+    const existing = registry.getAction(act.id);
+    if (existing) {
+      out.push(existing);
+      continue;
+    }
+    const res = registry.registerAction(act, { allowOverwrite: false, tick });
+    if (res.ok && res.record) {
+      out.push(res.record);
+    }
+  }
+  return out;
+}
+
+function toLearningCartridgeActions(): NornGoapAction[] {
+  return [
+    {
+      id: 'learn_ask_whisper',
+      label: 'Ask Epistemic Whisper Question',
+      sourceTag: '#learn',
+      domain: 'cognitive',
+      primitive: 'SynthesizeKnowledge',
+      cost: 1,
+      preconditions: [{ fact: 'missing_fields_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+        { fact: 'whisper_question_raised', operation: 'set', value: true },
+      ],
+      vttBark: 'Staging a targeted whisper question for a missing template or [TBD] field.',
+      loreScriptVerb: 'asks_whisper_for',
+      narrativeBeat: 'stages an epistemic whisper question for an unresolved field',
+    },
+    {
+      id: 'learn_propose_link',
+      label: 'Propose Unlinked Concept Connection',
+      sourceTag: '#learn',
+      domain: 'cognitive',
+      primitive: 'WeaveLoreRelation',
+      cost: 1,
+      preconditions: [{ fact: 'unlinked_mentions_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+        { fact: 'link_proposal_staged', operation: 'set', value: true },
+      ],
+      vttBark: 'Staging a reviewable link proposal for an unlinked concept mention.',
+      loreScriptVerb: 'proposes_link_for',
+      narrativeBeat: 'stages a candidate graph connection for an unlinked mention',
+    },
+    {
+      id: 'learn_request_source',
+      label: 'Request Source Read for Low-Confidence Belief',
+      sourceTag: '#learn',
+      domain: 'cognitive',
+      primitive: 'GraphWalk',
+      cost: 2,
+      preconditions: [{ fact: 'low_confidence_beliefs_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+        { fact: 'source_read_requested', operation: 'set', value: true },
+      ],
+      vttBark: 'Requesting an independent source read to corroborate a low-confidence or disputed belief.',
+      loreScriptVerb: 'requests_source_for',
+      narrativeBeat: 'requests an independent source read for an uncertain belief',
+    },
+    {
+      id: 'learn_verify_staged',
+      label: 'Verify Staged Proposal via Canon Fact-Check',
+      sourceTag: '#learn',
+      domain: 'cognitive',
+      primitive: 'SynthesizeKnowledge',
+      cost: 1,
+      preconditions: [{ fact: 'staged_facts_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+        { fact: 'staged_fact_verified', operation: 'set', value: true },
+      ],
+      vttBark: 'Checking a staged learning proposal against existing canon before human approval.',
+      loreScriptVerb: 'verifies_staged_fact_for',
+      narrativeBeat: 'verifies a staged proposal against existing canon constraints',
+    },
+  ];
+}
+
+export interface LearningWorkingMemoryGapsInput {
+  missingTemplateFields?: readonly MissingTemplateFieldGap[];
+  unlinkedMentions?: readonly UnlinkedMentionGap[];
+  synsetGaps?: readonly SynsetEnrichmentGap[];
+  glossClosureGaps?: readonly GlossClosureGap[];
+  activeWhispersCount?: number;
+  stagedProposalsCount?: number;
+  lowConfidenceFactCount?: number;
+  contradictionCount?: number;
+}
+
+export interface LearningWorkingMemorySummary {
+  cardCount: number;
+  linkCount: number;
+  missingFieldCount: number;
+  explicitTbdCount: number;
+  unlinkedMentionCount: number;
+  synsetGapCount: number;
+  glossGapCount: number;
+  lowConfidenceFactCount: number;
+  contradictionCount: number;
+  activeWhispersCount: number;
+  stagedProposalsCount: number;
+  totalLearningGaps: number;
+  topGapKind: 'staged_proposal' | 'unlinked_mention' | 'missing_template_field' | 'low_confidence_belief' | 'none';
+  topTargetNuid: string | null;
+  topTargetTitle: string | null;
+  topGapSummary: string;
+}
+
+export interface LearningWorkingMemoryResult {
+  facts: Record<string, FactValue>;
+  workingMemory: NornWorkingMemoryFact[];
+  recommendedTags: string[];
+  recommendedGoalId: string | null;
+  summary: LearningWorkingMemorySummary;
+}
+
+function countExplicitCardTbdFields(
+  cards: readonly CoreCardRecord[],
+  existingWhispers?: ReadonlyMap<string, { dismissed?: boolean }>,
+): {
+  count: number;
+  firstCard: CoreCardRecord | null;
+  firstFieldKey: string | null;
+} {
+  let count = 0;
+  let firstCard: CoreCardRecord | null = null;
+  let firstFieldKey: string | null = null;
+  for (const card of cards) {
+    if (!card || card.deleted) continue;
+    const fields = card.fields ?? {};
+    for (const key of Object.keys(fields)) {
+      if (!Object.prototype.hasOwnProperty.call(fields, key)) continue;
+      if (existingWhispers) {
+        const sigWid = `whisper:sig:${card.nuid}:${key}`;
+        const tbdWid = `whisper:tbd:${card.nuid}:${key}`;
+        if (existingWhispers.has(sigWid) || existingWhispers.has(tbdWid)) continue;
+      }
+      const val = fields[key];
+      let isTbd = false;
+      if (val && typeof val === 'object' && !Array.isArray(val) && (val as { kind?: unknown }).kind === 'tbd') {
+        isTbd = true;
+      } else if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (/^\[(?:TBD|To Be Determined)(?::[^\]]*)?\]\.?$/i.test(trimmed) || /^TBD$/i.test(trimmed)) {
+          isTbd = true;
+        }
+      }
+      if (isTbd) {
+        count += 1;
+        if (!firstCard) {
+          firstCard = card;
+          firstFieldKey = key;
+        }
+      }
+    }
+  }
+  return { count, firstCard, firstFieldKey };
+}
+
+function collectLedgerBeliefRecords(ledger?: BeliefLedger | null): BeliefRecord[] {
+  if (!ledger) return [];
+  const out: BeliefRecord[] = [];
+  const entityTotal = ledger.arena.symbols.entityCount;
+  for (let eid = 0; eid < entityTotal; eid += 1) {
+    const name = ledger.arena.symbols.getEntityName(eid);
+    if (!name) continue;
+    for (const rec of ledger.getEntityBeliefs(name)) {
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+/** Builds grounded Norn working memory from the current world, epistemic gap scanner, and optional BeliefLedger. */
+export function buildLearningWorkingMemory(
+  world: CoreWorldState,
+  gaps?: LearningWorkingMemoryGapsInput,
+  ledger?: BeliefLedger | null,
+): LearningWorkingMemoryResult {
+  const activeCards: CoreCardRecord[] = [];
+  for (const card of world.cards.values()) {
+    if (card && !card.deleted) activeCards.push(card);
+  }
+
+  const missingTemplateFields =
+    gaps?.missingTemplateFields ??
+    scanCardMissingTemplateFields(activeCards, {
+      shadowEnabled: Boolean(world.settings?.shadowEnabled),
+      maxPerCard: 3,
+      maxTotal: 25,
+    });
+  const unlinkedMentions =
+    gaps?.unlinkedMentions ??
+    scanUnlinkedCardMentions(activeCards, {
+      shadowEnabled: Boolean(world.settings?.shadowEnabled),
+      maxTotal: 25,
+    });
+  const explicitTbd = countExplicitCardTbdFields(activeCards, world.whispers);
+  const synsetGaps = gaps?.synsetGaps ?? [];
+  const glossGaps = gaps?.glossClosureGaps ?? [];
+
+  const beliefRecords = collectLedgerBeliefRecords(ledger);
+  let lowConfidenceFactCount = gaps?.lowConfidenceFactCount ?? 0;
+  let contradictionCount = gaps?.contradictionCount ?? 0;
+  let lowestBelief: BeliefRecord | null = null;
+  for (const rec of beliefRecords) {
+    const isContradicted = rec.disputed || rec.contradictingCount > 0;
+    if (isContradicted) contradictionCount += 1;
+    const isLow =
+      rec.confidenceMilli < 600 ||
+      rec.statusName === 'tbd' ||
+      rec.statusName === 'disputed' ||
+      rec.dominantTier === 'rumor' ||
+      rec.dominantTier === 'model';
+    if (isLow) {
+      lowConfidenceFactCount += 1;
+      if (!lowestBelief || rec.confidenceMilli < lowestBelief.confidenceMilli) {
+        lowestBelief = rec;
+      }
+    }
+  }
+
+  let worldWhisperCount = 0;
+  for (const w of world.whispers.values()) {
+    if (w && !w.dismissed) worldWhisperCount += 1;
+  }
+  const activeWhispersCount = gaps?.activeWhispersCount ?? worldWhisperCount;
+
+  let pendingWorldProposals = 0;
+  for (const p of world.proposals.values()) {
+    if (p && p.status === 'pending') pendingWorldProposals += 1;
+  }
+  const stagedProposalsCount = (gaps?.stagedProposalsCount ?? 0) + pendingWorldProposals;
+
+  const missingFieldCount = missingTemplateFields.length;
+  const unlinkedMentionCount = unlinkedMentions.length;
+  const synsetGapCount = synsetGaps.length;
+  const glossGapCount = glossGaps.length;
+
+  const missingFieldsPresent = missingFieldCount > 0 || explicitTbd.count > 0;
+  const unlinkedMentionsPresent = unlinkedMentionCount > 0;
+  const lowConfidencePresent = lowConfidenceFactCount > 0 || contradictionCount > 0;
+  const stagedFactsPresent = stagedProposalsCount > 0;
+  const tbdGapsPresent =
+    missingFieldsPresent || unlinkedMentionsPresent || synsetGapCount > 0 || glossGapCount > 0;
+
+  const totalLearningGaps =
+    missingFieldCount +
+    (missingFieldCount === 0 ? explicitTbd.count : 0) +
+    unlinkedMentionCount +
+    lowConfidenceFactCount +
+    contradictionCount +
+    stagedProposalsCount;
+
+  let topGapKind: LearningWorkingMemorySummary['topGapKind'] = 'none';
+  let topTargetNuid: string | null = null;
+  let topTargetTitle: string | null = null;
+  let topGapSummary = 'Vault has no open epistemic learning gaps.';
+
+  if (stagedProposalsCount > 0) {
+    topGapKind = 'staged_proposal';
+    topTargetTitle = 'Staged Proposal Queue';
+    topGapSummary = `${stagedProposalsCount} staged proposal(s) awaiting fact-check/review.`;
+  } else if (unlinkedMentions.length > 0) {
+    const first = unlinkedMentions[0];
+    topGapKind = 'unlinked_mention';
+    topTargetNuid = first.sourceNuid;
+    topTargetTitle = first.targetRef;
+    topGapSummary = `Unlinked mention [[${first.targetRef}]] referenced by "${first.sourceTitle}".`;
+  } else if (missingTemplateFields.length > 0) {
+    const first = missingTemplateFields[0];
+    topGapKind = 'missing_template_field';
+    topTargetNuid = first.cardNuid;
+    topTargetTitle = first.cardTitle;
+    topGapSummary = `Card "${first.cardTitle}" is missing field "${first.fieldLabel}" (${first.reason}).`;
+  } else if (explicitTbd.firstCard) {
+    topGapKind = 'missing_template_field';
+    topTargetNuid = explicitTbd.firstCard.nuid;
+    topTargetTitle = explicitTbd.firstCard.title;
+    topGapSummary = `Card "${explicitTbd.firstCard.title}" has unresolved [TBD] on field "${explicitTbd.firstFieldKey}".`;
+  } else if (lowestBelief) {
+    topGapKind = 'low_confidence_belief';
+    topTargetTitle = lowestBelief.entity;
+    topGapSummary = `Belief "${lowestBelief.entity}.${lowestBelief.key}" has low confidence (${lowestBelief.confidenceMilli}/1000, tier=${lowestBelief.dominantTier}).`;
+  } else if (lowConfidencePresent) {
+    topGapKind = 'low_confidence_belief';
+    topTargetTitle = 'Low-Confidence Beliefs';
+    topGapSummary = `${lowConfidenceFactCount} low-confidence or ${contradictionCount} disputed belief(s) need independent corroboration.`;
+  }
+
+  const targetEntity = topTargetTitle ?? 'Vault';
+  const facts: Record<string, FactValue> = {
+    threat_detected: false,
+    parley_possible: false,
+    power_vacuum_present: false,
+    graph_loaded: activeCards.length > 0,
+    query_parsed: true,
+    vault_has_cards: activeCards.length > 0,
+    tbd_gaps_present: tbdGapsPresent,
+    missing_fields_present: missingFieldsPresent,
+    unlinked_mentions_present: unlinkedMentionsPresent,
+    low_confidence_beliefs_present: lowConfidencePresent,
+    staged_facts_present: stagedFactsPresent,
+    active_whispers_present: activeWhispersCount > 0,
+    learning_gaps_present: totalLearningGaps > 0,
+    missing_field_count: missingFieldCount + (missingFieldCount === 0 ? explicitTbd.count : 0),
+    unlinked_mention_count: unlinkedMentionCount,
+    low_confidence_count: lowConfidenceFactCount + contradictionCount,
+    staged_proposal_count: stagedProposalsCount,
+    learning_gap_count: totalLearningGaps,
+  };
+
+  const workingMemory: NornWorkingMemoryFact[] = [
+    { key: 'threat_detected', value: false, category: 'sensor', confidence: 1.0 },
+    { key: 'graph_loaded', value: activeCards.length > 0, category: 'sensor', confidence: 1.0 },
+    { key: 'query_parsed', value: true, category: 'sensor', confidence: 1.0 },
+    { key: 'tbd_gaps_present', value: tbdGapsPresent, category: 'lore_relation', confidence: 1.0, targetEntity },
+    { key: 'missing_fields_present', value: missingFieldsPresent, category: 'lore_relation', confidence: 1.0, targetEntity },
+    { key: 'unlinked_mentions_present', value: unlinkedMentionsPresent, category: 'lore_relation', confidence: 1.0, targetEntity },
+    { key: 'low_confidence_beliefs_present', value: lowConfidencePresent, category: 'lore_relation', confidence: 0.95, targetEntity },
+    { key: 'staged_facts_present', value: stagedFactsPresent, category: 'lore_relation', confidence: 1.0, targetEntity },
+    { key: 'learning_gaps_present', value: totalLearningGaps > 0, category: 'lore_relation', confidence: 1.0, targetEntity },
+  ];
+
+  return {
+    facts,
+    workingMemory,
+    recommendedTags: totalLearningGaps > 0 ? ['#learn'] : [],
+    recommendedGoalId: totalLearningGaps > 0 ? LEARNING_GOAL_CLOSE_GAP.id : null,
+    summary: {
+      cardCount: activeCards.length,
+      linkCount: world.links.length,
+      missingFieldCount,
+      explicitTbdCount: explicitTbd.count,
+      unlinkedMentionCount,
+      synsetGapCount,
+      glossGapCount,
+      lowConfidenceFactCount,
+      contradictionCount,
+      activeWhispersCount,
+      stagedProposalsCount,
+      totalLearningGaps,
+      topGapKind,
+      topTargetNuid,
+      topTargetTitle,
+      topGapSummary,
+    },
+  };
+}
 
 export type NornDomain = 'vtt_tactical' | 'emergent_lore' | 'cognitive' | 'hybrid';
 
@@ -866,6 +1324,33 @@ function getCognitiveTagCartridge(rawTag: string): NornCartridge | null {
     };
   }
 
+  if (clean === 'learn' || clean === 'curiosity' || clean === 'epistemic') {
+    const tag = `#${clean}`;
+    return {
+      tag,
+      category: 'cognitive',
+      domain: 'cognitive',
+      drives: [
+        {
+          id: 'drive_cognitive_learn',
+          goalId: LEARNING_GOAL_CLOSE_GAP.id,
+          baseScore: 0.9,
+          considerations: [
+            {
+              id: 'c_learning_gaps',
+              predicate: { fact: 'learning_gaps_present', operator: 'truthy' },
+              weight: 2.0,
+              scoreWhenTrue: 0.98,
+              scoreWhenFalse: 0.08,
+            },
+          ],
+        },
+      ],
+      goals: [LEARNING_GOAL_CLOSE_GAP],
+      actions: toLearningCartridgeActions(),
+    };
+  }
+
   return null;
 }
 
@@ -1228,12 +1713,13 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
 
   const activeCartridges = filteredCartridges.length > 0 ? filteredCartridges : allCartridges;
 
+  const isLegacyDramaticDomain = domain !== 'cognitive';
   const workingMemory: NornWorkingMemoryFact[] = [
     {
       key: 'threat_detected',
-      value: true,
+      value: isLegacyDramaticDomain,
       category: 'sensor',
-      confidence: 0.94,
+      confidence: isLegacyDramaticDomain ? 0.94 : 1.0,
       targetEntity: targetName,
     },
     {
@@ -1250,16 +1736,16 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
     },
     {
       key: 'parley_possible',
-      value: true,
+      value: isLegacyDramaticDomain,
       category: 'lore_relation',
-      confidence: 0.85,
+      confidence: isLegacyDramaticDomain ? 0.85 : 1.0,
       targetEntity: targetName,
     },
     {
       key: 'power_vacuum_present',
-      value: true,
+      value: isLegacyDramaticDomain,
       category: 'lore_relation',
-      confidence: 0.88,
+      confidence: isLegacyDramaticDomain ? 0.88 : 1.0,
       targetEntity: locationName,
     },
     {
@@ -1282,9 +1768,9 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
     },
     {
       key: 'tbd_gaps_present',
-      value: true,
+      value: false,
       category: 'lore_relation',
-      confidence: 0.9,
+      confidence: 1.0,
     },
   ];
 
@@ -1491,7 +1977,7 @@ export function listEstablishedNornTags(): {
     behavioral: DEFAULT_BEHAVIORAL_TAGS.map(t => `#${t.name}`),
     rspStory: RSP_ELEMENTS.map(e => e.tag),
     encyclopedia: TAG_ENCYCLOPEDIA.map(t => `#${t.name}`),
-    cognitive: ['#graphwalk', '#research', '#verify', '#quarantine', '#decompose'],
+    cognitive: ['#graphwalk', '#research', '#verify', '#quarantine', '#decompose', '#learn'],
   };
 }
 
@@ -1545,6 +2031,14 @@ export function weaveCognitiveNodeFate(
     node.topology.lateralEdges[0]?.targetNuid ??
     node.identity.title;
 
+  const hasNodeTbd = node.state.unresolvedTbd.length > 0 || node.boundary.rolledUpTbdCount > 0;
+  const derivedFacts: FactState = {
+    tbd_gaps_present: hasNodeTbd,
+    missing_fields_present: node.state.unresolvedTbd.length > 0,
+    learning_gaps_present: hasNodeTbd || node.state.openTasks.length > 0,
+    ...(options.facts ?? {}),
+  };
+
   return weaveNornFate({
     actorName: node.identity.title,
     targetName,
@@ -1554,13 +2048,13 @@ export function weaveCognitiveNodeFate(
     domain: options.domain ?? 'cognitive',
     preferredGoalId: options.preferredGoalId,
     seed: options.seed,
+    facts: derivedFacts,
     ...(options.actions !== undefined ? { actions: options.actions } : {}),
     ...(options.actionRegistry !== undefined ? { actionRegistry: options.actionRegistry } : {}),
     ...(options.affordanceRegistry !== undefined ? { affordanceRegistry: options.affordanceRegistry } : {}),
     ...(options.squadBoard !== undefined ? { squadBoard: options.squadBoard } : {}),
     ...(options.squadId !== undefined ? { squadId: options.squadId } : {}),
     ...(options.currentTick !== undefined ? { currentTick: options.currentTick } : {}),
-    ...(options.facts !== undefined ? { facts: options.facts } : {}),
     ...(options.goal !== undefined ? { goal: options.goal } : {}),
     ...(options.goals !== undefined ? { goals: options.goals } : {}),
     ...(options.useActionHistoryCosts !== undefined ? { useActionHistoryCosts: options.useActionHistoryCosts } : {}),

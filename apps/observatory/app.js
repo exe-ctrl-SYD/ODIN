@@ -1078,6 +1078,120 @@ function renderInspector(st) {
     }
   }
 
+let lastNornPlanView = null;
+let lastNornActionsView = null;
+
+function renderNornLearningInspectorBlock() {
+  const plan = lastNornPlanView;
+  const summary = plan?.workingMemorySummary ?? null;
+  const steps = plan?.result?.plannedSteps ?? [];
+  const gaps = plan?.gaps ?? null;
+  const missingList = gaps?.missingTemplateFields ?? [];
+  const unlinkedList = gaps?.unlinkedMentions ?? [];
+  const learnActions = Array.isArray(lastNornActionsView)
+    ? lastNornActionsView.filter((a) => Array.isArray(a.tags) && a.tags.includes('learn'))
+    : [];
+  const exec = plan?.execution ?? (plan?.executed !== undefined ? plan : null);
+
+  return `
+    <div class="telemetry-block" id="norn-learning-panel">
+      <div class="telemetry-title">
+        <span>Norn Learning Planner (Loop F)</span>
+        <span class="${plan?.learningNeeded ? 'pill gold' : 'pill safe'}" style="font-size:10px;">
+          ${plan ? (plan.learningNeeded ? `${summary?.totalLearningGaps ?? 0} Gap(s)` : 'Clean Vault') : 'Idle'}
+        </span>
+      </div>
+      <div class="row" style="gap:6px; flex-wrap:wrap; margin:6px 0;">
+        <button id="btn-norn-ask-learn" class="sm gold" type="button">Ask Norn: What Should We Learn?</button>
+        <button id="btn-norn-run-step" class="sm cyan" type="button">Run 1 Staged Learning Step</button>
+      </div>
+      ${summary ? `
+        <div class="kv-row"><span>Working Memory</span><span>${escapeHtml(summary.topGapSummary)}</span></div>
+        <div class="kv-row"><span>Missing Fields / Unlinked / Low Conf / Staged</span><span>${summary.missingFieldCount + summary.explicitTbdCount} / ${summary.unlinkedMentionCount} / ${summary.lowConfidenceFactCount} / ${summary.stagedProposalsCount}</span></div>
+      ` : '<div class="muted" style="font-size:11px;">Click "Ask Norn" to scan real vault gaps &amp; plan the next staged learning step.</div>'}
+      ${steps.length > 0 ? `
+        <div style="margin-top:6px;">
+          <div class="muted" style="font-size:10.5px; margin-bottom:2px;">Planned Goal: ${escapeHtml(plan?.result?.selectedGoal?.label || 'Norn Learning')}</div>
+          ${steps.map((s, idx) => `<div style="font-size:11px;">${idx + 1}. <strong>${escapeHtml(s.label)}</strong> <code>(${escapeHtml(s.id)})</code></div>`).join('')}
+        </div>
+      ` : ''}
+      ${unlinkedList.length > 0 || missingList.length > 0 ? `
+        <div style="margin-top:6px; font-size:11px;">
+          ${unlinkedList.slice(0, 3).map((u) => `<div>• Unlinked: <code>[[${escapeHtml(u.targetRef)}]]</code> on ${escapeHtml(u.sourceTitle)}</div>`).join('')}
+          ${missingList.slice(0, 3).map((m) => `<div>• Missing: <strong>${escapeHtml(m.fieldLabel)}</strong> on ${escapeHtml(m.cardTitle)}</div>`).join('')}
+        </div>
+      ` : ''}
+      ${exec && exec.executed ? `
+        <div style="margin-top:6px; padding:5px 7px; border-radius:6px; background:rgba(34,211,238,0.08); border:1px solid rgba(34,211,238,0.28); font-size:11px;">
+          <strong>Staged (${escapeHtml(exec.actionId)})</strong>: ${escapeHtml(exec.reason || '')} <span class="muted">(stage-for-review • canon unchanged)</span>
+        </div>
+      ` : ''}
+      ${learnActions.length > 0 ? `
+        <div style="margin-top:6px;">
+          <div class="muted" style="font-size:10.5px; margin-bottom:2px;">Action Registry Track Record (Auto-Recorded):</div>
+          ${learnActions.map((a) => `
+            <div class="kv-row" style="font-size:10.5px;">
+              <span><code>${escapeHtml(a.id)}</code></span>
+              <span>ok=${a.successCount} fail=${a.failureCount} cost=${a.reliability?.effectiveCost ?? a.cost}</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function bindNornLearningButtons(st) {
+  document.getElementById('btn-norn-ask-learn')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const { observer, role } = getObserverParams();
+      const [planRes, actRes] = await Promise.all([
+        api('/api/norn/plan', 'POST', { observer, role }),
+        api('/api/actions', 'GET'),
+      ]);
+      lastNornPlanView = planRes;
+      lastNornActionsView = actRes.actions ?? [];
+      renderInspector(appState ?? st);
+      showToast(
+        'Norn Learning Plan Ready',
+        planRes.learningNeeded ? 'ok' : 'info',
+        planRes.workingMemorySummary?.topGapSummary || 'Evaluated vault working memory.',
+      );
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('btn-norn-run-step')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const { observer, role } = getObserverParams();
+      const res = await api('/api/norn/learn', 'POST', { observer, role });
+      lastNornPlanView = {
+        ...res,
+        result: res.plan,
+        learningNeeded: Boolean(res.executed),
+        execution: res,
+      };
+      lastNornActionsView = res.actions ?? lastNornActionsView;
+      if (Array.isArray(res.whispers) && appState) {
+        appState.whispers = res.whispers;
+        renderTopMetrics(appState);
+      }
+      renderInspector(appState ?? st);
+      showToast(
+        res.executed ? `Norn Staged: ${res.actionId}` : 'Nothing Staged',
+        res.executed ? 'ok' : 'info',
+        res.reason || 'Vault has no open learning gaps.',
+      );
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
   // Default: Norn / Core Drives / Focal Overview
   const skillCards = (st.cards ?? []).filter((c) => c.sig === 'SKL');
   const winner = st.swarm?.branches?.find((b) => b.branchId === st.swarm?.winnerBranchId);
@@ -1089,6 +1203,7 @@ function renderInspector(st) {
       <div class="kv-row"><span>Open [TBD] Items</span><span>${st.tbdFrontier?.length ?? 0}</span></div>
       <div class="kv-row"><span>Last Swarm Winner</span><span>${winner ? `${escapeHtml(winner.branchId)} (${winner.score.totalScore}/100)` : 'Idle'}</span></div>
     </div>
+    ${renderNornLearningInspectorBlock()}
     <div class="telemetry-block">
       <div class="telemetry-title"><span>Skill Cards &amp; Thinking Trees (SKL)</span><span></span></div>
       <pre class="code">${escapeHtml(skillCards.map((s) => `${s.title} (${s.nuid})`).join('\n') || 'No SKL cards saved yet. Build one in Chat & Files -> LoreScript v5.0 Lab.')}</pre>
@@ -1098,6 +1213,7 @@ function renderInspector(st) {
       <pre class="code">${escapeHtml(JSON.stringify(st.observerView.focalFields, null, 2))}</pre>
     </div>
   `;
+  bindNornLearningButtons(st);
 }
 
 // ── Workspace 2: Chat, Files & LoreScript v5.0 ───────────────────────────────

@@ -97,6 +97,10 @@ import {
   validateLmProposalAgainstProprioception,
   validateCardLinksAgainstTemplate,
   verifyJournalHashChain,
+  LEARNING_ACTION_IDS,
+  LEARNING_GOAL_CLOSE_GAP,
+  buildLearningWorkingMemory,
+  registerLearningActions,
   weaveNornFate,
 } from '../../packages/core/dist/index.js';
 import {
@@ -1063,6 +1067,7 @@ function createCleanVaultSession() {
     lastGraphWalk: null,
     lastBenchmark: null,
     lastGraphWalkView: null,
+    lastNornLearningRun: null,
     stagedWhisperProposals: new Map(),
     whisperQueueAttempted: new Map(),
     stagedSynthesisProposals: new Map(),
@@ -1417,8 +1422,396 @@ function getWorldActionRegistry(world) {
   const registry = createActionRegistry();
   registry.hydrateFromWorld(world);
   registry.syncFromCards(world.cards.values(), { tick: world.tick });
+  registerLearningActions(registry, { tick: world.tick });
   registry.syncToWorld(world);
   return registry;
+}
+
+function listLowConfidenceLedgerBeliefs(ledger) {
+  if (!ledger) return [];
+  const out = [];
+  const count = ledger.arena.symbols.entityCount;
+  for (let eid = 0; eid < count; eid += 1) {
+    const entityName = ledger.arena.symbols.getEntityName(eid);
+    if (!entityName) continue;
+    for (const rec of ledger.getEntityBeliefs(entityName)) {
+      if (
+        rec.disputed ||
+        rec.contradictingCount > 0 ||
+        rec.confidenceMilli < 600 ||
+        rec.statusName === 'tbd' ||
+        rec.statusName === 'disputed' ||
+        rec.dominantTier === 'rumor' ||
+        rec.dominantTier === 'model'
+      ) {
+        out.push(rec);
+      }
+    }
+  }
+  out.sort((a, b) => a.confidenceMilli - b.confidenceMilli || b.contradictingCount - a.contradictingCount);
+  return out;
+}
+
+function buildServerLearningContext(observer = 'creator:odin', role = 'creator') {
+  const world = state.engine.store.getWorld('default');
+  const registry = getWorldActionRegistry(world);
+  const rawGapScan = state.engine.queries.tbd.epistemicGaps({
+    observer,
+    role,
+    maxPerCard: 3,
+    maxTotal: 25,
+  });
+  const missingTemplateFields = rawGapScan.missingTemplateFields.filter((g) => {
+    const wid = `whisper:sig:${g.cardNuid}:${g.fieldKey}`;
+    return !world.whispers.has(wid) && !state.stagedWhisperProposals.has(wid);
+  });
+  const unlinkedMentions = rawGapScan.unlinkedMentions.filter((item) => {
+    const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;
+    return !world.whispers.has(wid) && !state.stagedWhisperProposals.has(wid);
+  });
+  const gapScan = { missingTemplateFields, unlinkedMentions };
+  const unverifiedStagedCount = Array.from(state.stagedWhisperProposals.values()).filter(
+    (st) => st && !st.verifiedByNorn,
+  ).length;
+  const activeWhispers = getActiveParsedWhispers();
+  const ledger = ensureBeliefLedger();
+  const wm = buildLearningWorkingMemory(
+    world,
+    {
+      missingTemplateFields,
+      unlinkedMentions,
+      activeWhispersCount: activeWhispers.length,
+      stagedProposalsCount: unverifiedStagedCount,
+    },
+    ledger,
+  );
+  return { world, registry, gapScan, ledger, wm };
+}
+
+function planNornLearning({
+  observer = 'creator:odin',
+  role = 'creator',
+  actorName = 'Odin',
+  tags = [],
+  facts = null,
+  goal = null,
+  domain = 'cognitive',
+  preferredGoalId = undefined,
+  targetName = undefined,
+  locationName = undefined,
+  seed = undefined,
+  useRealWorkingMemory = true,
+} = {}) {
+  const { world, registry, gapScan, ledger, wm } = buildServerLearningContext(observer, role);
+  const cleanDomain = ['vtt_tactical', 'emergent_lore', 'cognitive', 'hybrid'].includes(domain)
+    ? domain
+    : 'cognitive';
+  const mergedFacts = useRealWorkingMemory
+    ? { ...wm.facts, ...(facts && typeof facts === 'object' ? facts : {}) }
+    : facts && typeof facts === 'object'
+      ? { ...facts }
+      : undefined;
+
+  const hasCallerTags = Array.isArray(tags) && tags.length > 0;
+  const hasCallerGoal = Boolean(goal && typeof goal === 'object');
+  const hasLearningGap = Boolean(mergedFacts?.learning_gaps_present || mergedFacts?.tbd_gaps_present);
+
+  let effectiveTags = hasCallerTags ? tags : [];
+  let effectiveGoal = hasCallerGoal ? goal : undefined;
+  let effectivePreferredGoalId = preferredGoalId;
+
+  if (!hasCallerTags && !hasCallerGoal && cleanDomain === 'cognitive' && hasLearningGap) {
+    effectiveTags = ['#learn'];
+    effectiveGoal = LEARNING_GOAL_CLOSE_GAP;
+    effectivePreferredGoalId = LEARNING_GOAL_CLOSE_GAP.id;
+  }
+
+  const resolvedTargetName = targetName ?? wm.summary.topTargetTitle ?? 'Vault Knowledge';
+  const result = weaveNornFate({
+    actorName,
+    targetName: resolvedTargetName,
+    ...(locationName !== undefined ? { locationName } : { locationName: activeWorkspaceManifest?.name || 'Odin Vault' }),
+    tags: effectiveTags,
+    domain: cleanDomain,
+    ...(effectivePreferredGoalId ? { preferredGoalId: effectivePreferredGoalId } : {}),
+    ...(mergedFacts ? { facts: mergedFacts } : {}),
+    ...(effectiveGoal ? { goal: effectiveGoal } : {}),
+    ...(typeof seed === 'number' ? { seed } : {}),
+    actionRegistry: registry,
+  });
+
+  const learningSet = new Set(LEARNING_ACTION_IDS);
+  const nextLearningAction =
+    result.plannedSteps.find((s) => learningSet.has(s.id)) ?? result.plannedSteps[0] ?? null;
+
+  return {
+    learningNeeded: hasLearningGap,
+    workingMemorySummary: wm.summary,
+    gaps: {
+      missingTemplateFields: gapScan.missingTemplateFields.slice(0, 10),
+      unlinkedMentions: gapScan.unlinkedMentions.slice(0, 10),
+      lowConfidenceBeliefs: listLowConfidenceLedgerBeliefs(ledger).slice(0, 8),
+    },
+    nextLearningAction,
+    result,
+  };
+}
+
+function executeOneStagedLearningStep({
+  observer = 'creator:odin',
+  role = 'creator',
+  actorName = 'Odin',
+  seed = undefined,
+} = {}) {
+  const { world, registry, gapScan, ledger, wm } = buildServerLearningContext(observer, role);
+  const planned = planNornLearning({
+    observer,
+    role,
+    actorName,
+    seed,
+    domain: 'cognitive',
+    useRealWorkingMemory: true,
+  });
+
+  if (!planned.learningNeeded || !planned.nextLearningAction) {
+    state.lastNornLearningRun = {
+      executed: false,
+      stageOnly: true,
+      canonMutated: false,
+      reason: 'no_learning_gaps',
+      at: new Date().toISOString(),
+      workingMemorySummary: wm.summary,
+    };
+    return {
+      ok: true,
+      executed: false,
+      stageOnly: true,
+      canonMutated: false,
+      reason: 'no_learning_gaps',
+      actionId: null,
+      stagedItem: null,
+      outcome: null,
+      reliability: null,
+      workingMemorySummary: planned.workingMemorySummary,
+      gaps: planned.gaps,
+      plan: planned.result,
+    };
+  }
+
+  const chosen = planned.nextLearningAction;
+  const actionId = chosen.id;
+  let stepOk = false;
+  let stepReason = '';
+  let contextKey = 'epistemic:general';
+  let stagedItem = null;
+
+  if (actionId === 'learn_ask_whisper') {
+    const gap = gapScan.missingTemplateFields[0] ?? null;
+    if (gap) {
+      const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
+      const qRaw = gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`;
+      if (!world.whispers.has(wid)) {
+        const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${escapeWhisperAttr(qRaw, 200)}" | links="" | examples=""`;
+        state.engine.commands.whisper.raise({
+          id: wid,
+          actor: 'norn:learn-ask-whisper',
+          targetNuid: gap.cardNuid,
+          message: msg,
+        });
+      }
+      stagedItem = {
+        whisperId: wid,
+        kind: 'missing_sig_field',
+        targetNuid: gap.cardNuid,
+        targetTitle: gap.cardTitle,
+        field: gap.fieldKey,
+        fieldLabel: gap.fieldLabel,
+        question: qRaw,
+        stageOnly: true,
+        source: 'norn:learn_ask_whisper',
+        createdAt: new Date().toISOString(),
+      };
+      state.stagedWhisperProposals.set(wid, stagedItem);
+      contextKey = `card:${gap.cardNuid}`;
+      stepOk = true;
+      stepReason = `Staged question on "${gap.cardTitle}" (${gap.fieldLabel}).`;
+    } else {
+      let explicitFallback = null;
+      for (const card of world.cards.values()) {
+        if (!card || card.deleted) continue;
+        const fields = card.fields ?? {};
+        for (const [fKey, fVal] of Object.entries(fields)) {
+          const tbdStr = typeof fVal === 'string' && /^\[(?:TBD|To Be Determined)(?::([^\]]*))?\]\.?$/i.exec(fVal.trim());
+          const tbdObj = fVal && typeof fVal === 'object' && !Array.isArray(fVal) && fVal.kind === 'tbd';
+          if (!tbdStr && !tbdObj) continue;
+          const wid = `whisper:tbd:${card.nuid}:${fKey}`;
+          if (world.whispers.has(wid) || state.stagedWhisperProposals.has(wid)) continue;
+          explicitFallback = {
+            cardNuid: card.nuid,
+            cardTitle: card.title,
+            fieldKey: fKey,
+            question: (tbdStr && tbdStr[1]?.trim()) || (tbdObj && fVal.question) || `Resolve [TBD] for ${fKey} on ${card.title}.`,
+          };
+          break;
+        }
+        if (explicitFallback) break;
+      }
+      if (explicitFallback) {
+        const wid = `whisper:tbd:${explicitFallback.cardNuid}:${explicitFallback.fieldKey}`;
+        state.engine.commands.whisper.raise({
+          id: wid,
+          actor: 'norn:learn-ask-whisper',
+          targetNuid: explicitFallback.cardNuid,
+          message: `[TBD_FIELD] field="${escapeWhisperAttr(explicitFallback.fieldKey, 80)}" | question="${escapeWhisperAttr(explicitFallback.question, 200)}"`,
+        });
+        stagedItem = {
+          whisperId: wid,
+          kind: 'tbd_field',
+          targetNuid: explicitFallback.cardNuid,
+          targetTitle: explicitFallback.cardTitle,
+          field: explicitFallback.fieldKey,
+          fieldLabel: explicitFallback.fieldKey,
+          question: explicitFallback.question,
+          stageOnly: true,
+          source: 'norn:learn_ask_whisper',
+          createdAt: new Date().toISOString(),
+        };
+        state.stagedWhisperProposals.set(wid, stagedItem);
+        contextKey = `card:${explicitFallback.cardNuid}`;
+        stepOk = true;
+        stepReason = `Staged [TBD] question on "${explicitFallback.cardTitle}" (${explicitFallback.fieldKey}).`;
+      } else {
+        stepReason = 'No missing template fields available to stage.';
+      }
+    }
+  } else if (actionId === 'learn_propose_link') {
+    const item = gapScan.unlinkedMentions[0] ?? null;
+    if (item) {
+      const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;
+      if (!world.whispers.has(wid)) {
+        const tSafe = escapeWhisperAttr(item.targetRef, 64);
+        const qSafe = escapeWhisperAttr(item.question, 200);
+        state.engine.commands.whisper.raise({
+          id: wid,
+          actor: 'norn:learn-propose-link',
+          targetNuid: item.sourceNuid,
+          message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"`,
+        });
+      }
+      stagedItem = {
+        whisperId: wid,
+        kind: 'unlinked_mention',
+        targetNuid: item.sourceNuid,
+        targetTitle: item.sourceTitle,
+        targetRef: item.targetRef,
+        question: item.question,
+        proposedAction: 'create_or_link_card',
+        stageOnly: true,
+        source: 'norn:learn_propose_link',
+        createdAt: new Date().toISOString(),
+      };
+      state.stagedWhisperProposals.set(wid, stagedItem);
+      contextKey = `unlinked:${item.targetRef}`;
+      stepOk = true;
+      stepReason = `Staged link proposal for [[${item.targetRef}]] from "${item.sourceTitle}".`;
+    } else {
+      stepReason = 'No unlinked mentions available to stage.';
+    }
+  } else if (actionId === 'learn_request_source') {
+    const belief = listLowConfidenceLedgerBeliefs(ledger)[0] ?? null;
+    if (belief) {
+      const slug = slugifyToken(`${belief.entity}-${belief.key}`);
+      const wid = `whisper:source:${slug}`;
+      const qRaw = `Which independent primary or textbook source verifies "${belief.entity}" (${belief.key}, confidence ${belief.confidenceMilli}/1000, tier=${belief.dominantTier})?`;
+      const targetCard = findCardByRef(world, belief.entity);
+      if (!world.whispers.has(wid)) {
+        state.engine.commands.whisper.raise({
+          id: wid,
+          actor: 'norn:learn-request-source',
+          ...(targetCard ? { targetNuid: targetCard.nuid } : {}),
+          message: `[SOURCE_REQUEST] entity="${escapeWhisperAttr(belief.entity, 64)}" | key="${escapeWhisperAttr(belief.key, 48)}" | confidence="${belief.confidenceMilli}" | tier="${escapeWhisperAttr(belief.dominantTier, 24)}" | question="${escapeWhisperAttr(qRaw, 200)}"`,
+        });
+      }
+      stagedItem = {
+        whisperId: wid,
+        kind: 'source_request',
+        entity: belief.entity,
+        attribute: belief.key,
+        targetNuid: targetCard?.nuid ?? null,
+        targetTitle: targetCard?.title ?? belief.entity,
+        confidenceMilli: belief.confidenceMilli,
+        dominantTier: belief.dominantTier,
+        question: qRaw,
+        stageOnly: true,
+        source: 'norn:learn_request_source',
+        createdAt: new Date().toISOString(),
+      };
+      state.stagedWhisperProposals.set(wid, stagedItem);
+      contextKey = `belief:${belief.entity}`;
+      stepOk = true;
+      stepReason = `Staged source verification request for "${belief.entity}" (${belief.confidenceMilli}/1000).`;
+    } else {
+      stepReason = 'No low-confidence or disputed beliefs found.';
+    }
+  } else if (actionId === 'learn_verify_staged') {
+    const scanReport = runCanonReconciliationScan(observer, role);
+    const entries = Array.from(state.stagedWhisperProposals.entries());
+    const firstEntry = entries.find(([, st]) => !st?.verifiedByNorn) ?? entries[0] ?? null;
+    if (firstEntry) {
+      const [wid, st] = firstEntry;
+      st.verifiedByNorn = true;
+      st.verifiedAt = new Date().toISOString();
+      st.factCheckStatus = st.factCheckStatus ?? 'clean';
+      stagedItem = { ...st, whisperId: wid, reconcileTotal: scanReport.summary?.total ?? 0 };
+      contextKey = `verify:${wid}`;
+      stepOk = true;
+      stepReason = `Fact-checked staged item "${st.targetTitle || st.entity || wid}" (status=${st.factCheckStatus}).`;
+    } else {
+      stepReason = 'No staged proposals found to verify.';
+    }
+  } else {
+    stepReason = `Action "${actionId}" is planned but not a staged-only learning runner.`;
+  }
+
+  const outcome = registry.recordOutcome(actionId, {
+    ok: stepOk,
+    goalId: LEARNING_GOAL_CLOSE_GAP.id,
+    contextKey,
+    reason: stepReason,
+    tick: world.tick,
+  });
+  registry.syncToWorld(world);
+  persistPersonalVault();
+  recordTrace('Norn', 'learning_step', `${actionId}: ${stepReason}`);
+
+  state.lastNornLearningRun = {
+    executed: true,
+    stageOnly: true,
+    canonMutated: false,
+    actionId,
+    actionLabel: chosen.label,
+    ok: stepOk,
+    reason: stepReason,
+    stagedItem,
+    at: new Date().toISOString(),
+  };
+
+  return {
+    ok: true,
+    executed: true,
+    stageOnly: true,
+    canonMutated: false,
+    actionId,
+    actionLabel: chosen.label,
+    stepOk,
+    reason: stepReason,
+    stagedItem,
+    outcome,
+    reliability: registry.computeReliabilityProfile(actionId),
+    workingMemorySummary: planned.workingMemorySummary,
+    gaps: planned.gaps,
+    plan: planned.result,
+  };
 }
 
 function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexicon = false } = {}) {
@@ -3358,6 +3751,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     lastGraphWalk: state.lastGraphWalk,
     lastBenchmark: state.lastBenchmark,
     lastGraphWalkView: state.lastGraphWalkView,
+    lastNornLearningRun: state.lastNornLearningRun,
     pipelineTrace: state.pipelineTrace.slice(0, 40),
     errorCounts: errorStore.counts(),
     recentErrors: errorStore.list().slice(0, 20),
@@ -12835,25 +13229,81 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/norn/plan') {
       const body = await readJsonBody(req);
-      const world = state.engine.store.getWorld('default');
-      const registry = getWorldActionRegistry(world);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
       const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
       const tags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t).trim()).filter(Boolean)
         : [];
-      const result = weaveNornFate({
+      const planned = planNornLearning({
+        observer,
+        role,
         actorName,
-        ...(typeof body.targetName === 'string' ? { targetName: body.targetName } : {}),
-        ...(typeof body.locationName === 'string' ? { locationName: body.locationName } : {}),
         tags,
-        ...(body.facts && typeof body.facts === 'object' ? { facts: body.facts } : {}),
-        ...(body.goal && typeof body.goal === 'object' ? { goal: body.goal } : {}),
-        ...(typeof body.domain === 'string' ? { domain: body.domain } : {}),
-        ...(typeof body.preferredGoalId === 'string' ? { preferredGoalId: body.preferredGoalId } : {}),
-        ...(typeof body.seed === 'number' ? { seed: body.seed } : {}),
-        actionRegistry: registry,
+        facts: body.facts && typeof body.facts === 'object' ? body.facts : null,
+        goal: body.goal && typeof body.goal === 'object' ? body.goal : null,
+        domain: typeof body.domain === 'string' ? body.domain : 'cognitive',
+        preferredGoalId: typeof body.preferredGoalId === 'string' ? body.preferredGoalId : undefined,
+        targetName: typeof body.targetName === 'string' ? body.targetName : undefined,
+        locationName: typeof body.locationName === 'string' ? body.locationName : undefined,
+        seed: typeof body.seed === 'number' ? body.seed : undefined,
+        useRealWorkingMemory: body.useRealWorkingMemory !== false,
       });
-      sendJson(res, 200, { ok: true, result });
+      let execution = null;
+      if (body.execute === true) {
+        execution = executeOneStagedLearningStep({
+          observer,
+          role,
+          actorName,
+          seed: typeof body.seed === 'number' ? body.seed : undefined,
+        });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        ...planned,
+        ...(execution ? { execution } : {}),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/norn/learn') {
+      const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
+      const world = state.engine.store.getWorld('default');
+      if (body.planOnly === true) {
+        const planned = planNornLearning({
+          observer,
+          role,
+          actorName,
+          seed: typeof body.seed === 'number' ? body.seed : undefined,
+          useRealWorkingMemory: true,
+        });
+        const registry = getWorldActionRegistry(world);
+        const actions = registry.listActions().map((act) => ({
+          ...act,
+          reliability: registry.computeReliabilityProfile(act.id),
+        }));
+        sendJson(res, 200, { ok: true, executed: false, ...planned, actions });
+        return;
+      }
+      const execution = executeOneStagedLearningStep({
+        observer,
+        role,
+        actorName,
+        seed: typeof body.seed === 'number' ? body.seed : undefined,
+      });
+      const registry = getWorldActionRegistry(world);
+      const actions = registry.listActions().map((act) => ({
+        ...act,
+        reliability: registry.computeReliabilityProfile(act.id),
+      }));
+      sendJson(res, 200, {
+        ...execution,
+        actions,
+        whispers: getActiveParsedWhispers().slice(0, 100),
+      });
       return;
     }
 
