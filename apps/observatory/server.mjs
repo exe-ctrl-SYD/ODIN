@@ -128,6 +128,7 @@ import {
   setLoopbackTransducerTelemetryListener,
   stripBpeGlitchPrefixes,
   synthesizeCognitiveThesisFromCluster,
+  synthesizeCuriosityQuestion,
   synthesizeGroundedResponse,
   synthesizeMultiSentenceResponse,
   synthesizeScoredSentence,
@@ -1606,12 +1607,27 @@ function executeOneStagedLearningStep({
   let stagedItem = null;
 
   if (actionId === 'learn_ask_whisper') {
+    const visibleCards = state.engine.queries.card.list({ observer, role });
     const gap = gapScan.missingTemplateFields[0] ?? null;
     if (gap) {
       const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
-      const qRaw = gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`;
+      const fallbackQ = gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`;
+      const qInfo = synthesizeVaultCuriosityQuestionForCard(
+        world,
+        visibleCards,
+        world.cards.get(gap.cardNuid),
+        {
+          kind: 'missing_sig_field',
+          fieldKey: gap.fieldKey,
+          fieldLabel: gap.fieldLabel,
+          fallbackQuestion: fallbackQ,
+        },
+        { observer, role, seed: wid },
+      );
+      const qRaw = qInfo.question || fallbackQ;
+      const qsrcTag = qInfo.grounded ? ` | qsrc="tracery"` : '';
       if (!world.whispers.has(wid)) {
-        const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${escapeWhisperAttr(qRaw, 200)}" | links="" | examples=""`;
+        const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${escapeWhisperAttr(qRaw, 200)}" | links="" | examples=""${qsrcTag}`;
         state.engine.commands.whisper.raise({
           id: wid,
           actor: 'norn:learn-ask-whisper',
@@ -1627,6 +1643,7 @@ function executeOneStagedLearningStep({
         field: gap.fieldKey,
         fieldLabel: gap.fieldLabel,
         question: qRaw,
+        questionSource: qInfo.questionSource,
         stageOnly: true,
         source: 'norn:learn_ask_whisper',
         createdAt: new Date().toISOString(),
@@ -1685,17 +1702,31 @@ function executeOneStagedLearningStep({
       }
     }
   } else if (actionId === 'learn_propose_link') {
+    const visibleCards = state.engine.queries.card.list({ observer, role });
     const item = gapScan.unlinkedMentions[0] ?? null;
     if (item) {
       const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;
+      const qInfo = synthesizeVaultCuriosityQuestionForCard(
+        world,
+        visibleCards,
+        world.cards.get(item.sourceNuid),
+        {
+          kind: 'unlinked_mention',
+          targetRef: item.targetRef,
+          fallbackQuestion: item.question,
+        },
+        { observer, role, seed: wid },
+      );
+      const qResolved = qInfo.question || item.question;
+      const qsrcTag = qInfo.grounded ? ` | qsrc="tracery"` : '';
       if (!world.whispers.has(wid)) {
         const tSafe = escapeWhisperAttr(item.targetRef, 64);
-        const qSafe = escapeWhisperAttr(item.question, 200);
+        const qSafe = escapeWhisperAttr(qResolved, 200);
         state.engine.commands.whisper.raise({
           id: wid,
           actor: 'norn:learn-propose-link',
           targetNuid: item.sourceNuid,
-          message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"`,
+          message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"${qsrcTag}`,
         });
       }
       stagedItem = {
@@ -1704,7 +1735,8 @@ function executeOneStagedLearningStep({
         targetNuid: item.sourceNuid,
         targetTitle: item.sourceTitle,
         targetRef: item.targetRef,
-        question: item.question,
+        question: qResolved,
+        questionSource: qInfo.questionSource,
         proposedAction: 'create_or_link_card',
         stageOnly: true,
         source: 'norn:learn_propose_link',
@@ -5684,6 +5716,7 @@ function parseWhisperRecord(w) {
   const tbdMatch = /^\[TBD_FIELD\]\s*field="([^"]*)"(?:\s*\|\s*question="([^"]*)")?/i.exec(msg);
   const contraMatch =
     /^\[CONTRADICTION\]\s*target="([^"]*)"(?:\s*\|\s*conflict="([^"]*)")?(?:\s*\|\s*question="([^"]*)")?/i.exec(msg);
+  const qsrcMatch = /\|\s*qsrc="([^"]*)"/i.exec(msg);
 
   if (lexMatch) {
     kind = 'lexical_gap';
@@ -5799,6 +5832,7 @@ function parseWhisperRecord(w) {
     actor: w.actor,
     tick: w.tick,
     dismissed: Boolean(w.dismissed),
+    questionSource: qsrcMatch?.[1] || 'catalog',
     message: msg,
     stagedProposal: state.stagedWhisperProposals.get(w.id) ?? null,
   };
@@ -5868,12 +5902,72 @@ function harvestWhispersFromText(
   return created;
 }
 
+function synthesizeVaultCuriosityQuestionForCard(
+  world,
+  visibleCards,
+  card,
+  gap,
+  { observer = 'creator:odin', role = 'creator', seed = undefined } = {},
+) {
+  const fallback = String(gap?.fallbackQuestion ?? '').trim();
+  if (!card || card.deleted || !Array.isArray(visibleCards) || visibleCards.length === 0) {
+    return { question: fallback, questionSource: 'catalog', grounded: false, patternId: null, referencedTitles: [] };
+  }
+  const visibleNuidSet = new Set(visibleCards.map((c) => c.nuid));
+  if (!visibleNuidSet.has(card.nuid)) {
+    return { question: fallback, questionSource: 'catalog', grounded: false, patternId: null, referencedTitles: [] };
+  }
+  const authorClearance = isAuthorObserver(observer, role);
+  const toRef = (c) => ({
+    nuid: c.nuid,
+    title: c.title,
+    sig: c.sig,
+    tags: c.tags,
+    sourceDoc: typeof c.fields?.source_doc === 'string' ? c.fields.source_doc : undefined,
+    sourceDocs: typeof c.fields?.source_docs === 'string' ? c.fields.source_docs.split('|') : undefined,
+    fields: c.fields,
+    content: c.content,
+  });
+  const candidateRefs = [];
+  for (const vc of visibleCards) {
+    if (!vc || vc.deleted || vc.nuid === card.nuid) continue;
+    if (String(vc.sig || '').toUpperCase() === 'RUNE') continue;
+    candidateRefs.push(toRef(vc));
+  }
+  const visibleLinks = [];
+  for (const l of world.links ?? []) {
+    if (l.isSecret && !authorClearance) continue;
+    if (!visibleNuidSet.has(l.sourceNuid) || !visibleNuidSet.has(l.targetNuid)) continue;
+    visibleLinks.push({
+      sourceNuid: l.sourceNuid,
+      targetNuid: l.targetNuid,
+      relationshipType: l.relationshipType,
+      axis: l.axis,
+    });
+  }
+  const res = synthesizeCuriosityQuestion({
+    card: toRef(card),
+    candidateCards: candidateRefs,
+    links: visibleLinks,
+    gap,
+    seed: seed ?? `${card.nuid}:${gap?.fieldKey ?? gap?.targetRef ?? gap?.kind ?? 'gap'}`,
+  });
+  return {
+    question: res.question || fallback,
+    questionSource: res.grounded ? 'tracery' : 'catalog',
+    grounded: res.grounded,
+    patternId: res.patternId,
+    referencedTitles: res.referencedTitles,
+  };
+}
+
 function harvestTbdFieldWhispers(observer = 'creator:odin', role = 'creator', maxNew = 12, targetNuid = undefined) {
   if (!state?.engine) return [];
   const world = state.engine.store.getWorld('default');
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
+  const visibleCards = state.engine.queries.card.list({ observer, role });
   const frontier = state.engine.queries.tbd.frontier({ observer, role });
   const created = [];
   for (const item of frontier) {
@@ -5882,12 +5976,26 @@ function harvestTbdFieldWhispers(observer = 'creator:odin', role = 'creator', ma
     const wid = `whisper:tbd:${item.nuid}:${item.field}`;
     const sigWid = `whisper:sig:${item.nuid}:${item.field}`;
     if (world.whispers.has(wid) || world.whispers.has(sigWid)) continue;
-    const q = escapeWhisperAttr(item.question ?? `Resolve [TBD] field "${item.field}"`, 180);
+    const targetCard = world.cards.get(item.nuid);
+    const qInfo = synthesizeVaultCuriosityQuestionForCard(
+      world,
+      visibleCards,
+      targetCard,
+      {
+        kind: 'tbd_field',
+        fieldKey: item.field,
+        fieldLabel: item.field,
+        fallbackQuestion: item.question ?? `Resolve [TBD] field "${item.field}"`,
+      },
+      { observer, role, seed: wid },
+    );
+    const q = escapeWhisperAttr(qInfo.question || item.question || `Resolve [TBD] field "${item.field}"`, 180);
+    const qsrcTag = qInfo.grounded ? ` | qsrc="tracery"` : '';
     const raised = state.engine.commands.whisper.raise({
       id: wid,
       actor: 'odin:tbd-frontier',
       targetNuid: item.nuid,
-      message: `[TBD_FIELD] field="${escapeWhisperAttr(item.field, 80)}" | question="${q}"`,
+      message: `[TBD_FIELD] field="${escapeWhisperAttr(item.field, 80)}" | question="${q}"${qsrcTag}`,
     });
     activeCount += 1;
     created.push(parseWhisperRecord(raised));
@@ -5905,6 +6013,7 @@ function harvestMissingSigFieldWhispers(
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
+  const visibleCards = state.engine.queries.card.list({ observer, role });
   const scan = state.engine.queries.tbd.epistemicGaps({
     observer,
     role,
@@ -5918,10 +6027,25 @@ function harvestMissingSigFieldWhispers(
     const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
     const legacyWid = `whisper:tbd:${gap.cardNuid}:${gap.fieldKey}`;
     if (world.whispers.has(wid) || world.whispers.has(legacyWid)) continue;
-    const q = escapeWhisperAttr(gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`, 200);
+    const targetCard = world.cards.get(gap.cardNuid);
+    const fallbackQ = gap.questions?.[0] ?? `Provide ${gap.fieldLabel} for ${gap.cardTitle}.`;
+    const qInfo = synthesizeVaultCuriosityQuestionForCard(
+      world,
+      visibleCards,
+      targetCard,
+      {
+        kind: 'missing_sig_field',
+        fieldKey: gap.fieldKey,
+        fieldLabel: gap.fieldLabel,
+        fallbackQuestion: fallbackQ,
+      },
+      { observer, role, seed: wid },
+    );
+    const q = escapeWhisperAttr(qInfo.question || fallbackQ, 200);
     const linksStr = escapeWhisperAttr((gap.linksTo ?? []).join(','), 80);
     const exStr = escapeWhisperAttr((gap.examples ?? []).slice(0, 2).join('; '), 120);
-    const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${q}" | links="${linksStr}" | examples="${exStr}"`;
+    const qsrcTag = qInfo.grounded ? ` | qsrc="tracery"` : '';
+    const msg = `[SIG_FIELD] template="${escapeWhisperAttr(gap.templateId, 60)}" | field="${escapeWhisperAttr(gap.fieldKey, 80)}" | label="${escapeWhisperAttr(gap.fieldLabel, 80)}" | type="${gap.fieldType}" | question="${q}" | links="${linksStr}" | examples="${exStr}"${qsrcTag}`;
     const raised = state.engine.commands.whisper.raise({
       id: wid,
       actor: 'odin:sig-scanner',
@@ -5944,6 +6068,7 @@ function harvestUnlinkedMentionWhispers(
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
+  const visibleCards = state.engine.queries.card.list({ observer, role });
   const scan = state.engine.queries.tbd.epistemicGaps({
     observer,
     role,
@@ -5955,13 +6080,26 @@ function harvestUnlinkedMentionWhispers(
     if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
     const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;
     if (world.whispers.has(wid)) continue;
+    const sourceCard = world.cards.get(item.sourceNuid);
+    const qInfo = synthesizeVaultCuriosityQuestionForCard(
+      world,
+      visibleCards,
+      sourceCard,
+      {
+        kind: 'unlinked_mention',
+        targetRef: item.targetRef,
+        fallbackQuestion: item.question,
+      },
+      { observer, role, seed: wid },
+    );
     const tSafe = escapeWhisperAttr(item.targetRef, 64);
-    const qSafe = escapeWhisperAttr(item.question, 200);
+    const qSafe = escapeWhisperAttr(qInfo.question || item.question, 200);
+    const qsrcTag = qInfo.grounded ? ` | qsrc="tracery"` : '';
     const raised = state.engine.commands.whisper.raise({
       id: wid,
       actor: 'odin:frontier-mapper',
       targetNuid: item.sourceNuid,
-      message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"`,
+      message: `[UNLINKED] target="${tSafe}" | depth="0" | links="" | question="${qSafe}"${qsrcTag}`,
     });
     activeCount += 1;
     created.push(parseWhisperRecord(raised));

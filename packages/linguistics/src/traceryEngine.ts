@@ -1036,3 +1036,339 @@ export function synthesizeCognitiveThesisFromCluster(
     confidence: cluster.confidence,
   };
 }
+
+// ── Grounded Epistemic Curiosity Question Grammar (Task 3.5) ───────────────────
+
+export interface CuriosityCardRef {
+  nuid: string;
+  title: string;
+  sig?: string;
+  tags?: readonly string[];
+  sourceDoc?: string;
+  sourceDocs?: readonly string[];
+  fields?: Readonly<Record<string, unknown>>;
+  content?: string;
+}
+
+export interface CuriosityLinkRef {
+  sourceNuid: string;
+  targetNuid: string;
+  relationshipType?: string;
+  relation?: string;
+  axis?: string;
+}
+
+export interface CuriosityGapSpec {
+  kind: 'missing_sig_field' | 'tbd_field' | 'unlinked_mention' | 'low_confidence' | 'relation_gap';
+  fieldKey?: string;
+  fieldLabel?: string;
+  targetRef?: string;
+  fallbackQuestion?: string;
+  reason?: string;
+}
+
+export type CuriosityConnectionReason = 'direct_link' | 'shared_mention' | 'shared_source_doc' | 'unconnected';
+
+export interface CuriosityConnectivityCheck {
+  connected: boolean;
+  reason: CuriosityConnectionReason;
+  relationVerb: string | null;
+  sharedSourceDoc: string | null;
+}
+
+export interface SynthesizeCuriosityQuestionInput {
+  card: CuriosityCardRef;
+  relatedCard?: CuriosityCardRef | null;
+  candidateCards?: readonly CuriosityCardRef[];
+  links?: readonly CuriosityLinkRef[];
+  gap: CuriosityGapSpec;
+  condition?: string;
+  seed?: string | number;
+}
+
+export interface SynthesizeCuriosityQuestionResult {
+  grounded: boolean;
+  source: 'tracery' | 'catalog_fallback' | 'abstained';
+  question: string | null;
+  patternId: string | null;
+  connectionReason: CuriosityConnectionReason;
+  relationVerb: string | null;
+  referencedTitles: string[];
+  usedSymbols: string[];
+}
+
+export const CURIOSITY_QUESTION_GRAMMAR: TraceryGrammar = {
+  missing_field_linked: [
+    'Regarding #field_label#, how does #card_title# relate to #related_title# (#relation_phrase#)#condition_clause#?',
+    'What #field_label# explains how #card_title# interacts with #related_title# (#relation_phrase#)#condition_clause#?',
+    'Given that #card_title# #relation_phrase# #related_title#, what is the #field_label# of #card_title##condition_clause#?',
+  ],
+  unlinked_mention_linked: [
+    'How does #target_ref# fit between #card_title# and #related_title# (#relation_phrase#)#condition_clause#?',
+    'Where #card_title# mentions #target_ref#, how does #target_ref# affect #related_title##condition_clause#?',
+  ],
+  unlinked_mention_direct: [
+    'How does #target_ref# connect to #card_title# and what role does it play#condition_clause#?',
+    'In what way does #card_title# depend on #target_ref##condition_clause#?',
+  ],
+  low_confidence_linked: [
+    'Which independent source verifies how #card_title# #relation_phrase# #related_title##condition_clause#?',
+    'What corroborating evidence confirms the link between #card_title# and #related_title# (#relation_phrase#)#condition_clause#?',
+  ],
+  relation_gap_linked: [
+    'How does #card_title# affect #related_title# (#relation_phrase#)#condition_clause#?',
+    'What mechanism connects #card_title# to #related_title# (#relation_phrase#)#condition_clause#?',
+  ],
+};
+
+function sanitizeTracerySlot(raw: string, maxLen = 80): string {
+  return String(raw ?? '')
+    .replace(/[#\[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function normalizeRelationPhrase(raw?: string): string {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_ ]+/g, ' ')
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean || 'connects to';
+}
+
+function extractCardSourceDocs(card: CuriosityCardRef): string[] {
+  const docs = new Set<string>();
+  const addDoc = (raw: unknown): void => {
+    if (typeof raw !== 'string') return;
+    for (const part of raw.split('|')) {
+      const clean = part.trim().toLowerCase();
+      if (!clean || clean === 'ingest' || clean === 'manual' || clean === 'default') continue;
+      docs.add(clean);
+    }
+  };
+  addDoc(card.sourceDoc);
+  for (const d of card.sourceDocs ?? []) addDoc(d);
+  addDoc(card.fields?.source_doc);
+  addDoc(card.fields?.source_docs);
+  addDoc(card.fields?.source_file);
+  return Array.from(docs);
+}
+
+function escapeRegExpChars(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function cardMentionsTitle(card: CuriosityCardRef, targetTitle: string): boolean {
+  const cleanTitle = String(targetTitle ?? '').trim().toLowerCase();
+  if (!cleanTitle) return false;
+  const wikiTarget = `[[${cleanTitle}]]`;
+  const texts: string[] = [];
+  if (typeof card.content === 'string' && card.content.trim()) {
+    texts.push(card.content.toLowerCase());
+  }
+  if (card.fields) {
+    for (const key of Object.keys(card.fields)) {
+      if (!Object.prototype.hasOwnProperty.call(card.fields, key)) continue;
+      const v = card.fields[key];
+      if (typeof v === 'string' && v.trim()) {
+        texts.push(v.toLowerCase());
+      }
+    }
+  }
+  if (texts.length === 0) return false;
+  const wordRe = cleanTitle.length >= 4 ? new RegExp(`\\b${escapeRegExpChars(cleanTitle)}\\b`, 'i') : null;
+  for (const hay of texts) {
+    if (hay.includes(wikiTarget)) return true;
+    if (wordRe && wordRe.test(hay)) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether two cards share an explicit vault connection (direct link, mention-scope reference,
+ * or non-generic shared source document) before filling curiosity question slots.
+ */
+export function checkCuriosityCardConnectivity(
+  card: CuriosityCardRef,
+  other: CuriosityCardRef,
+  links: readonly CuriosityLinkRef[] = [],
+): CuriosityConnectivityCheck {
+  if (!card || !other || !card.nuid || !other.nuid || card.nuid === other.nuid) {
+    return { connected: false, reason: 'unconnected', relationVerb: null, sharedSourceDoc: null };
+  }
+
+  for (const link of links) {
+    if (!link) continue;
+    const isForward = link.sourceNuid === card.nuid && link.targetNuid === other.nuid;
+    const isReverse = link.sourceNuid === other.nuid && link.targetNuid === card.nuid;
+    if (isForward || isReverse) {
+      return {
+        connected: true,
+        reason: 'direct_link',
+        relationVerb: normalizeRelationPhrase(link.relationshipType ?? link.relation),
+        sharedSourceDoc: null,
+      };
+    }
+  }
+
+  if (cardMentionsTitle(card, other.title) || cardMentionsTitle(other, card.title)) {
+    return {
+      connected: true,
+      reason: 'shared_mention',
+      relationVerb: 'references',
+      sharedSourceDoc: null,
+    };
+  }
+
+  const cardDocs = extractCardSourceDocs(card);
+  if (cardDocs.length > 0) {
+    const otherDocSet = new Set(extractCardSourceDocs(other));
+    for (const doc of cardDocs) {
+      if (otherDocSet.has(doc)) {
+        return {
+          connected: true,
+          reason: 'shared_source_doc',
+          relationVerb: 'co-occurs with',
+          sharedSourceDoc: doc,
+        };
+      }
+    }
+  }
+
+  return { connected: false, reason: 'unconnected', relationVerb: null, sharedSourceDoc: null };
+}
+
+/**
+ * Synthesizes a deterministic Tracery curiosity question filled ONLY with connected or mention-scope
+ * cards/targets. Unconnected pairs abstain or return the caller's template catalog fallback question.
+ */
+export function synthesizeCuriosityQuestion(
+  input: SynthesizeCuriosityQuestionInput,
+): SynthesizeCuriosityQuestionResult {
+  const fallback =
+    typeof input.gap?.fallbackQuestion === 'string' && input.gap.fallbackQuestion.trim()
+      ? input.gap.fallbackQuestion.trim()
+      : null;
+
+  const fallbackResult = (reason: CuriosityConnectionReason = 'unconnected'): SynthesizeCuriosityQuestionResult => ({
+    grounded: false,
+    source: fallback ? 'catalog_fallback' : 'abstained',
+    question: fallback,
+    patternId: null,
+    connectionReason: reason,
+    relationVerb: null,
+    referencedTitles: [],
+    usedSymbols: [],
+  });
+
+  const card = input.card;
+  const cardTitle = sanitizeTracerySlot(card?.title ?? '', 72);
+  if (!card || !card.nuid || !cardTitle) {
+    return fallbackResult('unconnected');
+  }
+
+  const links = input.links ?? [];
+  const seed = input.seed ?? `${card.nuid}:${input.gap?.fieldKey ?? input.gap?.targetRef ?? input.gap?.kind ?? 'gap'}`;
+
+  let chosenNeighbor: CuriosityCardRef | null = null;
+  let chosenCheck: CuriosityConnectivityCheck | null = null;
+
+  if (input.relatedCard) {
+    const check = checkCuriosityCardConnectivity(card, input.relatedCard, links);
+    if (!check.connected || !sanitizeTracerySlot(input.relatedCard.title ?? '', 72)) {
+      return fallbackResult('unconnected');
+    }
+    chosenNeighbor = input.relatedCard;
+    chosenCheck = check;
+  } else if (Array.isArray(input.candidateCards) && input.candidateCards.length > 0) {
+    const matches: Array<{ cand: CuriosityCardRef; check: CuriosityConnectivityCheck; priority: number }> = [];
+    for (const cand of input.candidateCards) {
+      if (!cand || cand.nuid === card.nuid) continue;
+      if (!sanitizeTracerySlot(cand.title ?? '', 72)) continue;
+      const check = checkCuriosityCardConnectivity(card, cand, links);
+      if (!check.connected) continue;
+      const priority =
+        check.reason === 'direct_link' ? 3 : check.reason === 'shared_mention' ? 2 : 1;
+      matches.push({ cand, check, priority });
+    }
+    if (matches.length > 0) {
+      matches.sort((a, b) => b.priority - a.priority || a.cand.nuid.localeCompare(b.cand.nuid));
+      const topPriority = matches[0].priority;
+      const topMatches = matches.filter((m) => m.priority === topPriority);
+      const stream = openStream(String(seed), 'curiosity-neighbor', card.nuid);
+      const picked = topMatches[stream.int(topMatches.length)] ?? topMatches[0];
+      chosenNeighbor = picked.cand;
+      chosenCheck = picked.check;
+    }
+  }
+
+  const rawCond = sanitizeTracerySlot(input.condition ?? '', 72);
+  const conditionClause = rawCond
+    ? ` when ${rawCond.replace(/^(?:when|under|during|given)\s+/i, '').trim()}`
+    : '';
+  const fieldLabel = sanitizeTracerySlot(input.gap?.fieldLabel || input.gap?.fieldKey || 'mechanism', 48) || 'mechanism';
+  const targetRef = sanitizeTracerySlot(input.gap?.targetRef || '', 72);
+
+  if (chosenNeighbor && chosenCheck) {
+    const relatedTitle = sanitizeTracerySlot(chosenNeighbor.title, 72);
+    const relationPhrase = sanitizeTracerySlot(chosenCheck.relationVerb || 'connects to', 40) || 'connects to';
+    const gapKind = input.gap?.kind ?? 'missing_sig_field';
+    const ruleKey =
+      gapKind === 'unlinked_mention' && targetRef
+        ? 'unlinked_mention_linked'
+        : gapKind === 'low_confidence'
+          ? 'low_confidence_linked'
+          : gapKind === 'relation_gap'
+            ? 'relation_gap_linked'
+            : 'missing_field_linked';
+
+    const expanded = expandTraceryGrammar(CURIOSITY_QUESTION_GRAMMAR, ruleKey, seed, {
+      card_title: cardTitle,
+      related_title: relatedTitle,
+      target_ref: targetRef || relatedTitle,
+      field_label: fieldLabel,
+      relation_phrase: relationPhrase,
+      condition_clause: conditionClause,
+    });
+
+    const refs = [cardTitle, relatedTitle];
+    if (gapKind === 'unlinked_mention' && targetRef && !refs.includes(targetRef)) {
+      refs.push(targetRef);
+    }
+
+    return {
+      grounded: true,
+      source: 'tracery',
+      question: expanded.text,
+      patternId: ruleKey,
+      connectionReason: chosenCheck.reason,
+      relationVerb: chosenCheck.relationVerb,
+      referencedTitles: refs,
+      usedSymbols: expanded.usedSymbols,
+    };
+  }
+
+  if (input.gap?.kind === 'unlinked_mention' && targetRef && cardMentionsTitle(card, targetRef)) {
+    const expanded = expandTraceryGrammar(CURIOSITY_QUESTION_GRAMMAR, 'unlinked_mention_direct', seed, {
+      card_title: cardTitle,
+      target_ref: targetRef,
+      condition_clause: conditionClause,
+    });
+    return {
+      grounded: true,
+      source: 'tracery',
+      question: expanded.text,
+      patternId: 'unlinked_mention_direct',
+      connectionReason: 'shared_mention',
+      relationVerb: 'mentions',
+      referencedTitles: [cardTitle, targetRef],
+      usedSymbols: expanded.usedSymbols,
+    };
+  }
+
+  return fallbackResult('unconnected');
+}
