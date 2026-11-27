@@ -118,6 +118,96 @@ export function entityIdentityKey(name: string): string {
   return foldEntityName(stripTrailingPossessive(name));
 }
 
+export const SINGULAR_S_EXCEPTIONS: ReadonlySet<string> = new Set([
+  'gas', 'lens', 'iris', 'axis', 'basis', 'crisis', 'thesis', 'pelvis', 'dermis',
+  'epidermis', 'species', 'series', 'feces', 'pancreas', 'atlas', 'canvas', 'chaos',
+  'cosmos', 'ethos', 'pathos', 'news', 'means', 'physics', 'genetics', 'optics',
+  'ethics', 'acoustics', 'kinetics', 'dynamics', 'mechanics', 'statistics', 'economics',
+  'linguistics', 'mathematics', 'electronics', 'thermodynamics', 'biomechanics',
+  'diabetes', 'rabies', 'herpes', 'measles', 'mumps', 'rickets', 'shingles', 'caries',
+  'biceps', 'triceps', 'quadriceps', 'forceps', 'corps', 'chassis', 'debris',
+  'status', 'focus', 'radius', 'nucleus', 'hippocampus', 'thalamus', 'hypothalamus',
+  'bronchus', 'esophagus', 'uterus', 'fetus', 'virus', 'mucus', 'sinus', 'plexus',
+  'sulcus', 'gyrus', 'bolus', 'corpus', 'stimulus', 'apparatus', 'homeostasis',
+  'osmosis', 'mitosis', 'meiosis', 'necrosis', 'fibrosis', 'stenosis', 'thrombosis',
+  'acidosis', 'alkalosis', 'cyanosis', 'analysis', 'synthesis', 'hydrolysis',
+  'glycolysis', 'paralysis', 'dialysis', 'hypothesis', 'metamorphosis',
+  'photosynthesis', 'prognosis', 'diagnosis', 'neurosis', 'psychosis', 'cirrhosis',
+  'arthritis', 'gastritis', 'meningitis', 'dermatitis', 'hepatitis', 'bronchitis',
+  'nephritis', 'otitis', 'sinusitis', 'tendinitis', 'pericarditis', 'endocarditis',
+  'myocarditis', 'myositis', 'osteoporosis', 'process', 'stress', 'mass', 'class',
+  'glass', 'access', 'excess',
+]);
+
+const IE_STEM_PLURALS = new Set([
+  'calories', 'movies', 'cookies', 'zombies', 'genies', 'prairies', 'reveries',
+  'valkyries', 'aeries',
+]);
+
+const SPECIAL_COMMON_PLURALS: Record<string, string> = Object.assign(Object.create(null), {
+  lenses: 'lens',
+  gases: 'gas',
+  viruses: 'virus',
+  sinuses: 'sinus',
+});
+
+/** Conservative common-noun singularization for single tokens; preserves singular -s/-us/-is/-ss/-ics words. */
+export function singularizeCommonNounWord(rawWord: string): string {
+  const folded = foldEntityName(stripTrailingPossessive(rawWord));
+  if (!folded || folded.includes(' ') || folded.length < 4) return folded;
+  if (Object.prototype.hasOwnProperty.call(SPECIAL_COMMON_PLURALS, folded)) {
+    return SPECIAL_COMMON_PLURALS[folded];
+  }
+  if (SINGULAR_S_EXCEPTIONS.has(folded)) return folded;
+  if (/(?:ss|us|is|os|as|ics|sis|ness|less|ous|itis|osis)$/.test(folded)) return folded;
+  if (IE_STEM_PLURALS.has(folded)) return folded.slice(0, -1);
+  if (folded.endsWith('ies') && folded.length > 4) {
+    const pre = folded.charAt(folded.length - 4);
+    if (pre && !'aeiou'.includes(pre)) return `${folded.slice(0, -3)}y`;
+  }
+  if (/(?:sses|ches|shes|xes|zes)$/.test(folded) && folded.length > 4) return folded.slice(0, -2);
+  if (folded.endsWith('s')) return folded.slice(0, -1);
+  return folded;
+}
+
+/** Singular/plural identity key for common nouns; personal names and acronyms stay exact. */
+export function commonNounIdentityKey(
+  name: string,
+  options: { personal?: boolean; sig?: string } = {},
+): string {
+  const exact = entityIdentityKey(name);
+  if (!exact) return '';
+  const sigUpper = String(options.sig ?? '').trim().toUpperCase();
+  if (options.personal === true || PERSON_SIGS.has(sigUpper) || isFullPersonalName(name)) return exact;
+  const trimmed = stripTrailingPossessive(name).trim();
+  const rawLast = trimmed.split(/\s+/).pop() ?? '';
+  if (rawLast.length >= 2 && rawLast === rawLast.toUpperCase() && /[A-Z]/.test(rawLast)) return exact;
+  const parts = exact.split(' ');
+  const tail = singularizeCommonNounWord(parts[parts.length - 1]);
+  parts[parts.length - 1] = tail || parts[parts.length - 1];
+  return parts.join(' ');
+}
+
+/** Prefer the singular common-noun surface when current and incoming share a lemma. */
+export function preferSingularCommonTitle(
+  current: string,
+  incoming: string,
+  options: { personal?: boolean; sig?: string } = {},
+): string {
+  if (!current) return incoming;
+  if (!incoming) return current;
+  const currExact = entityIdentityKey(current);
+  const incExact = entityIdentityKey(incoming);
+  const currLemma = commonNounIdentityKey(current, options);
+  const incLemma = commonNounIdentityKey(incoming, options);
+  if (currLemma && currLemma === incLemma && currExact !== incExact) {
+    const currIsSingular = currExact === currLemma;
+    const incIsSingular = incExact === incLemma;
+    if (currIsSingular !== incIsSingular) return incIsSingular ? incoming : current;
+  }
+  return preferEntitySurface(current, incoming);
+}
+
 function nameTokens(name: string): string[] {
   const cleaned = stripTrailingPossessive(name).replace(/[.]/g, ' ');
   const parts: string[] = [];
@@ -217,6 +307,17 @@ function neighbourKeys(list: readonly string[] | undefined): string[] {
   return out;
 }
 
+function expandCueKeysWithLemma(keys: readonly string[]): Set<string> {
+  const expanded = new Set<string>();
+  for (const key of keys) {
+    if (!key) continue;
+    expanded.add(key);
+    const lemma = commonNounIdentityKey(key);
+    if (lemma) expanded.add(lemma);
+  }
+  return expanded;
+}
+
 /** support: context agrees. conflict: context disagrees. ambiguous: not enough to choose. */
 export function relateMentionContext(
   left: { sig?: string; neighbours?: readonly string[] },
@@ -226,8 +327,11 @@ export function relateMentionContext(
   const a = neighbourKeys(left.neighbours);
   const b = neighbourKeys(right.neighbours);
   if (a.length > 0 && b.length > 0) {
-    const rightSet = new Set(b);
-    return a.some((key) => rightSet.has(key)) ? 'support' : 'conflict';
+    const rightSet = expandCueKeysWithLemma(b);
+    for (const key of expandCueKeysWithLemma(a)) {
+      if (rightSet.has(key)) return 'support';
+    }
+    return 'conflict';
   }
   return 'ambiguous';
 }
@@ -336,7 +440,11 @@ export function evaluateMentionAgainstCardScopes(
     candidateCues.add(cue);
   }
   if (incomingKeys.length === 0 || candidateCues.size === 0) return 'ambiguous';
-  return incomingKeys.some((key) => candidateCues.has(key)) ? 'support' : 'conflict';
+  const candidateExpanded = expandCueKeysWithLemma([...candidateCues]);
+  for (const key of expandCueKeysWithLemma(incomingKeys)) {
+    if (candidateExpanded.has(key)) return 'support';
+  }
+  return 'conflict';
 }
 
 /** Scope key so the same surface can name different cards in different contexts. */
@@ -381,6 +489,7 @@ interface IdentityNode {
   index: number;
   id: string;
   name: string;
+  originalName: string;
   sig?: string;
   neighbours: string[];
   personal: boolean;
@@ -395,7 +504,10 @@ interface IdentityNode {
  * and an unclear surname match is only a candidate.
  * Possessives and case fold to one surface, then still take this check.
  */
-export function clusterPersonalNames(entries: readonly SurfaceName[], options?: { surname?: boolean }): {
+export function clusterPersonalNames(
+  entries: readonly SurfaceName[],
+  options?: { surname?: boolean; plural?: boolean },
+): {
   clusters: PersonalNameCluster[];
   candidates: UncertainNamePair[];
 } {
@@ -408,6 +520,7 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
       index,
       id: entry.id || String(index),
       name,
+      originalName: name,
       sig: entry.sig,
       neighbours: neighbourKeys(entry.neighbours),
       personal: Boolean(entry.personal),
@@ -448,7 +561,13 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
       if (!nodes[keep].reasons.includes(reasonItem)) nodes[keep].reasons.push(reasonItem);
     }
     if (!nodes[keep].reasons.includes(reason)) nodes[keep].reasons.push(reason);
-    nodes[keep].name = preferClusterSurface(nodes[keep].name, nodes[drop].name);
+    nodes[keep].name =
+      reason === 'plural'
+        ? preferSingularCommonTitle(nodes[keep].name, nodes[drop].name, {
+            personal: nodes[keep].personal,
+            sig: nodes[keep].sig,
+          })
+        : preferClusterSurface(nodes[keep].name, nodes[drop].name);
   };
 
   const bySurface = new Map<string, number[]>();
@@ -492,6 +611,48 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
   }
 
   const candidates: UncertainNamePair[] = [];
+  if (options?.plural !== false) {
+    const byCommonLemma = new Map<string, number[]>();
+    for (const node of nodes) {
+      if (find(node.index) !== node.index) continue;
+      const sigUpper = String(node.sig ?? '').trim().toUpperCase();
+      if (node.personal || PERSON_SIGS.has(sigUpper) || isFullPersonalName(node.name)) continue;
+      const lemmaKey = commonNounIdentityKey(node.name, { personal: false, sig: node.sig });
+      if (!lemmaKey) continue;
+      const list = byCommonLemma.get(lemmaKey) ?? [];
+      list.push(node.index);
+      byCommonLemma.set(lemmaKey, list);
+    }
+    for (const group of byCommonLemma.values()) {
+      if (group.length < 2) continue;
+      const distinctExact = new Set(group.map((idx) => entityIdentityKey(nodes[find(idx)].name)));
+      if (distinctExact.size < 2) continue;
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < group.length; j += 1) {
+          const a = find(group[i]);
+          const b = find(group[j]);
+          if (a === b) continue;
+          if (entityIdentityKey(nodes[a].name) === entityIdentityKey(nodes[b].name)) continue;
+          const sigRel = sigCompatibility(nodes[a].sig, nodes[b].sig);
+          if (sigRel === 'conflict') continue;
+          const ctxRel = relateMentionContext(nodes[a], nodes[b]);
+          if (ctxRel === 'support' || ctxRel === 'ambiguous' || sigRel === 'compatible') {
+            union(a, b, 'plural');
+          } else {
+            const singular = preferSingularCommonTitle(nodes[a].name, nodes[b].name, {
+              personal: false,
+              sig: nodes[a].sig ?? nodes[b].sig,
+            });
+            const plural = singular === nodes[a].name ? nodes[b].name : nodes[a].name;
+            if (!candidates.some((c) => c.reason === 'plural' && c.name === singular && c.other === plural)) {
+              candidates.push({ name: singular, other: plural, reason: 'plural' });
+            }
+          }
+        }
+      }
+    }
+  }
+
   const allowSurname = options?.surname !== false;
   const fullBySurname = new Map<string, number[]>();
   if (!allowSurname) {
@@ -508,7 +669,7 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
       const members: string[] = [];
       const memberIds: string[] = [];
       for (const node of group) {
-        if (!members.includes(node.name)) members.push(node.name);
+        if (!members.includes(node.originalName)) members.push(node.originalName);
         memberIds.push(node.id);
       }
       const aliases: string[] = [];
@@ -577,7 +738,7 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
     const members: string[] = [];
     const memberIds: string[] = [];
     for (const node of group) {
-      if (!members.includes(node.name)) members.push(node.name);
+      if (!members.includes(node.originalName)) members.push(node.originalName);
       memberIds.push(node.id);
     }
     const aliases: string[] = [];
@@ -599,13 +760,6 @@ export function clusterPersonalNames(entries: readonly SurfaceName[], options?: 
   return { clusters, candidates };
 }
 
-function isRegularPlural(longer: string, shorter: string): boolean {
-  if (longer === `${shorter}s` && !shorter.endsWith('s')) return true;
-  if (longer === `${shorter}es`) return true;
-  if (shorter.endsWith('y') && longer === `${shorter.slice(0, -1)}ies`) return true;
-  return false;
-}
-
 const DERIVED_SUFFIXES = ['ian', 'ean', 'esque', 'ist'];
 
 /**
@@ -622,11 +776,8 @@ export function uncertainSurfacePairs(names: readonly string[]): UncertainNamePa
   }
   const pairs: UncertainNamePair[] = [];
   for (const [key, name] of byKey) {
-    let stem = '';
-    if (key.endsWith('ies') && key.length > 4) stem = `${key.slice(0, -3)}y`;
-    else if (key.endsWith('es') && key.length > 4) stem = key.slice(0, -2);
-    else if (key.endsWith('s') && !key.endsWith('ss') && key.length > 3) stem = key.slice(0, -1);
-    if (stem && byKey.has(stem) && isRegularPlural(key, stem)) {
+    const stem = singularizeCommonNounWord(key);
+    if (stem && stem !== key && byKey.has(stem)) {
       pairs.push({ name: byKey.get(stem)!, other: name, reason: 'plural' });
     }
     for (const suffix of DERIVED_SUFFIXES) {

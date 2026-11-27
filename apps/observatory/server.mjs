@@ -35,9 +35,11 @@ import {
   InMemoryJournalStore,
   attachFactRevisionJournal,
   commitIngestedFacts,
+  commonNounIdentityKey,
   edgeIntroducedCardFields,
   entityIdentityKey,
   evaluateMentionAgainstCardScopes,
+  preferSingularCommonTitle,
   extractContextCues,
   foldEntityName,
   mentionScope,
@@ -1867,6 +1869,11 @@ function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId,
   };
 }
 
+const PERSON_SIG_SET = new Set(['PER', 'CHA', 'NPC']);
+function isPersonalCardOrEnt(sig) {
+  return PERSON_SIG_SET.has(String(sig ?? '').trim().toUpperCase());
+}
+
 function surfaceFormsOf(ent) {
   const forms = [];
   for (const raw of [ent?.name, ...(ent?.aliases ?? [])]) {
@@ -1936,6 +1943,7 @@ function appendAttributedEvidence(existingContent, evidence, sourceDoc, isNewDoc
 function buildMentionAliasIndex(world) {
   const bySurface = new Map();
   const byLastToken = new Map();
+  const byInflection = new Map();
   const addAliasRecord = (record) => {
     if (!record || record.componentId !== 'mention' || !record.surface) return;
     const key = entityIdentityKey(record.surface);
@@ -1946,15 +1954,27 @@ function buildMentionAliasIndex(world) {
       bySurface.set(key, sList);
     }
     sList.push(record);
+    const targetCard = world.cards.get(record.targetNuid);
     const parts = String(record.surface).trim().split(/\s+/);
     const last = parts.length >= 2 ? entityIdentityKey(parts[parts.length - 1]) : '';
-    if (last && last !== key) {
+    if (last && last !== key && isPersonalCardOrEnt(targetCard?.sig)) {
       let lList = byLastToken.get(last);
       if (!lList) {
         lList = [];
         byLastToken.set(last, lList);
       }
       lList.push(record);
+    }
+    if (!isPersonalCardOrEnt(targetCard?.sig)) {
+      const lemmaKey = commonNounIdentityKey(record.surface, { sig: targetCard?.sig });
+      if (lemmaKey) {
+        let iList = byInflection.get(lemmaKey);
+        if (!iList) {
+          iList = [];
+          byInflection.set(lemmaKey, iList);
+        }
+        iList.push(record);
+      }
     }
   };
   for (const record of world.nuidAliases.values()) {
@@ -1978,15 +1998,31 @@ function buildMentionAliasIndex(world) {
     }
     if (tN.length < 8 && !tN.includes(src.title)) tN.push(src.title);
   }
-  return { bySurface, byLastToken, addAliasRecord, linkNeighborsByNuid };
+  return { bySurface, byLastToken, byInflection, addAliasRecord, linkNeighborsByNuid };
 }
 
-function collectCandidateMentionRecords(world, forms, aliasIndex) {
+function collectCandidateMentionRecords(world, forms, aliasIndex, ent = null) {
+  const isPersonEnt = isPersonalCardOrEnt(ent?.sig);
   if (!aliasIndex) {
     const matched = [];
     for (const record of world.nuidAliases.values()) {
       if (record.componentId !== 'mention' || !record.surface) continue;
-      if (forms.some((form) => formsRelate(form, record.surface))) matched.push(record);
+      if (forms.some((form) => formsRelate(form, record.surface))) {
+        matched.push(record);
+        continue;
+      }
+      if (!isPersonEnt) {
+        const targetCard = world.cards.get(record.targetNuid);
+        if (!isPersonalCardOrEnt(targetCard?.sig)) {
+          const recLemma = commonNounIdentityKey(record.surface, { sig: targetCard?.sig });
+          if (
+            recLemma &&
+            forms.some((form) => commonNounIdentityKey(form, { sig: ent?.sig }) === recLemma)
+          ) {
+            matched.push(record);
+          }
+        }
+      }
     }
     return matched;
   }
@@ -2004,10 +2040,16 @@ function collectCandidateMentionRecords(world, forms, aliasIndex) {
     if (!key) continue;
     pushUnique(aliasIndex.bySurface.get(key));
     pushUnique(aliasIndex.byLastToken.get(key));
-    const parts = String(form).trim().split(/\s+/);
-    if (parts.length >= 2) {
-      const last = entityIdentityKey(parts[parts.length - 1]);
-      if (last) pushUnique(aliasIndex.bySurface.get(last));
+    if (isPersonEnt) {
+      const parts = String(form).trim().split(/\s+/);
+      if (parts.length >= 2) {
+        const last = entityIdentityKey(parts[parts.length - 1]);
+        if (last) pushUnique(aliasIndex.bySurface.get(last));
+      }
+    }
+    if (!isPersonEnt && aliasIndex.byInflection) {
+      const lemmaKey = commonNounIdentityKey(form, { sig: ent?.sig });
+      if (lemmaKey) pushUnique(aliasIndex.byInflection.get(lemmaKey));
     }
   }
   return matched;
@@ -2021,14 +2063,15 @@ function chooseAliasTarget(world, ent, triples, batchNuids = new Set(), sourceDo
     ? ent.contextCues
     : extractContextCues(evidenceLine, ent?.name ?? '', 10);
   const scope = mentionScope(ent.sig, neighbours, cues);
-  const records = collectCandidateMentionRecords(world, forms, aliasIndex);
+  const isPersonEnt = isPersonalCardOrEnt(ent?.sig);
+  const records = collectCandidateMentionRecords(world, forms, aliasIndex, ent);
   const byNuid = new Map();
   for (const record of records) {
     const card = world.cards.get(record.targetNuid);
     if (!card || card.deleted) continue;
     let bucket = byNuid.get(card.nuid);
     if (!bucket) {
-      bucket = { card, scopes: [], exactSurface: false };
+      bucket = { card, scopes: [], exactSurface: false, sameLemma: false };
       byNuid.set(card.nuid, bucket);
     }
     if (record.scope && !bucket.scopes.includes(record.scope)) {
@@ -2037,12 +2080,19 @@ function chooseAliasTarget(world, ent, triples, batchNuids = new Set(), sourceDo
     if (forms.some((form) => entityIdentityKey(form) === entityIdentityKey(record.surface))) {
       bucket.exactSurface = true;
     }
+    if (!isPersonEnt && !isPersonalCardOrEnt(card.sig)) {
+      const recLemma = commonNounIdentityKey(record.surface, { sig: card.sig });
+      if (recLemma && forms.some((form) => commonNounIdentityKey(form, { sig: ent?.sig }) === recLemma)) {
+        bucket.sameLemma = true;
+      }
+    }
   }
 
   const evaluations = [];
   for (const bucket of byNuid.values()) {
-    const { card, scopes, exactSurface } = bucket;
-    if (sigCompatibility(ent.sig, card.sig) === 'conflict') continue;
+    const { card, scopes, exactSurface, sameLemma } = bucket;
+    const sigRel = sigCompatibility(ent.sig, card.sig);
+    if (sigRel === 'conflict') continue;
     const neighborTitles = aliasIndex?.linkNeighborsByNuid?.get(card.nuid) ?? [];
     const fallbackCues = extractContextCues(
       `${card.content ?? ''} ${neighborTitles.join(' ')}`,
@@ -2053,7 +2103,15 @@ function chooseAliasTarget(world, ent, triples, batchNuids = new Set(), sourceDo
       { sig: ent.sig, neighbours, contextCues: cues },
       { sig: card.sig, scopes, fallbackCues },
     );
-    evaluations.push({ nuid: card.nuid, card, relation, exactSurface });
+    evaluations.push({
+      nuid: card.nuid,
+      card,
+      relation,
+      exactSurface,
+      sameLemma,
+      sameSourceDoc: cardSourceDocsList(card).includes(sourceDoc),
+      sigRel,
+    });
   }
 
   const supported = evaluations.filter((item) => item.relation === 'support');
@@ -2061,13 +2119,28 @@ function chooseAliasTarget(world, ent, triples, batchNuids = new Set(), sourceDo
     return { action: 'attach', nuid: supported[0].nuid, scope, forms };
   }
   if (supported.length > 1) {
+    const sameDocSupported = supported.filter(
+      (item) => item.sameSourceDoc && (item.exactSurface || item.sameLemma),
+    );
+    if (sameDocSupported.length === 1) {
+      return { action: 'attach', nuid: sameDocSupported[0].nuid, scope, forms };
+    }
     return { action: 'candidate', nuids: supported.map((item) => item.nuid), scope, forms };
   }
 
-  const exactCandidates = evaluations.filter((item) => item.exactSurface);
-  if (exactCandidates.length === 1) {
-    const only = exactCandidates[0];
+  const identityCandidates = evaluations.filter((item) => item.exactSurface || item.sameLemma);
+  if (identityCandidates.length === 1) {
+    const only = identityCandidates[0];
     if (only.relation === 'conflict') {
+      if (
+        !only.exactSurface &&
+        only.sameLemma &&
+        !isPersonEnt &&
+        only.sigRel === 'compatible' &&
+        (batchNuids.has(only.nuid) || only.sameSourceDoc)
+      ) {
+        return { action: 'attach', nuid: only.nuid, scope, forms };
+      }
       return { action: 'create', scope, forms };
     }
     const existingDocs = cardSourceDocsList(only.card);
@@ -2077,8 +2150,14 @@ function chooseAliasTarget(world, ent, triples, batchNuids = new Set(), sourceDo
     }
     return { action: 'attach', nuid: only.nuid, scope, forms };
   }
-  if (exactCandidates.length > 1) {
-    return { action: 'candidate', nuids: exactCandidates.map((item) => item.nuid), scope, forms };
+  if (identityCandidates.length > 1) {
+    const sameDocNonConflict = identityCandidates.filter(
+      (item) => item.sameSourceDoc && item.relation !== 'conflict',
+    );
+    if (sameDocNonConflict.length === 1) {
+      return { action: 'attach', nuid: sameDocNonConflict[0].nuid, scope, forms };
+    }
+    return { action: 'candidate', nuids: identityCandidates.map((item) => item.nuid), scope, forms };
   }
 
   const nonConflictingPartial = evaluations.filter((item) => item.relation !== 'conflict');
@@ -2133,6 +2212,14 @@ function ingestCardFields(ent, sourceDoc = 'ingest', domainPack = 'world') {
   if (ent.spanStart >= 0 && ent.spanEnd > ent.spanStart) {
     fields.source_start = String(ent.spanStart);
     fields.source_end = String(ent.spanEnd);
+  }
+  if ((ent.aliases ?? []).length > 0) {
+    const cleanAliases = [...new Set(
+      (ent.aliases ?? [])
+        .map((a) => String(a ?? '').trim())
+        .filter((a) => a && a !== ent.name),
+    )];
+    if (cleanAliases.length > 0) fields.aliases = cleanAliases.join(' | ');
   }
   const unsure = (ent.mergeCandidates ?? []).filter(
     (candidate) => candidate.reason !== 'accent-or-case' && candidate.reason !== 'possessive',
@@ -2260,7 +2347,18 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
         if (existing && !existing.deleted) {
           const existingTokens = String(existing.title ?? '').split(/\s+/).filter(Boolean).length;
           const nextTokens = String(ent.name).split(/\s+/).filter(Boolean).length;
-          const nextTitle = nextTokens > existingTokens ? ent.name : existing.title;
+          let nextTitle = nextTokens > existingTokens ? ent.name : existing.title;
+          if (
+            nextTokens === existingTokens &&
+            !isPersonalCardOrEnt(existing.sig) &&
+            !isPersonalCardOrEnt(ent.sig)
+          ) {
+            const existingLemma = commonNounIdentityKey(existing.title, { sig: existing.sig });
+            const nextLemma = commonNounIdentityKey(ent.name, { sig: ent.sig });
+            if (existingLemma && existingLemma === nextLemma) {
+              nextTitle = preferSingularCommonTitle(existing.title, ent.name, { sig: existing.sig });
+            }
+          }
           const hasSpan = Number(existing.fields?.source_start ?? -1) >= 0;
           const existingDocs = cardSourceDocsList(existing);
           const isNewDoc = !existingDocs.includes(cleanSourceDoc);
@@ -2270,6 +2368,24 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
             source_docs: mergeSourceDocsField(existing, cleanSourceDoc),
             mention_count: String(Number(existing.fields?.mention_count ?? 1) + 1),
           };
+          if (existing.fields?.domain_pack && !nextFields.domain_pack) {
+            nextFields.domain_pack = String(existing.fields.domain_pack);
+          }
+          if (existing.fields?.domain_category && !nextFields.domain_category) {
+            nextFields.domain_category = String(existing.fields.domain_category);
+          }
+          const mergedAliases = [
+            ...String(existing.fields?.aliases ?? '').split(' | '),
+            ...String(fields.aliases ?? '').split(' | '),
+            existing.title,
+            ent.name,
+            ...(ent.aliases ?? []),
+          ]
+            .map((s) => String(s ?? '').trim())
+            .filter((s) => s && s !== nextTitle);
+          if (mergedAliases.length > 0) {
+            nextFields.aliases = [...new Set(mergedAliases)].join(' | ');
+          }
           if (hasSpan) {
             nextFields.source_start = String(existing.fields.source_start);
             nextFields.source_end = String(existing.fields.source_end);
@@ -2295,7 +2411,15 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
               fields: nextFields,
             },
           });
-          noteMentionAliases(actor, batchId, existing.nuid, [nextTitle, ...decision.forms], decision.scope, aliasIndex, world);
+          noteMentionAliases(
+            actor,
+            batchId,
+            existing.nuid,
+            [existing.title, nextTitle, ...decision.forms],
+            decision.scope,
+            aliasIndex,
+            world,
+          );
           batchNuids.add(existing.nuid);
           if (!updatedNuids.includes(existing.nuid)) updatedNuids.push(existing.nuid);
           continue;
@@ -2337,7 +2461,13 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
         actionsPerformed: otherName ? [{ target: otherName }] : [],
       };
       const decision = chooseAliasTarget(world, stub, [], batchNuids, cleanSourceDoc, aliasIndex);
-      if (decision.action === 'attach') return decision.nuid;
+      if (decision.action === 'attach') {
+        const existingCard = world.cards.get(decision.nuid);
+        if (existingCard && !existingCard.deleted && entityIdentityKey(existingCard.title) !== entityIdentityKey(clean)) {
+          noteMentionAliases(actor, batchId, decision.nuid, [clean], decision.scope, aliasIndex, world);
+        }
+        return decision.nuid;
+      }
       const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT', effectiveDomainPack);
       const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
       const edgeFields = edgeIntroducedCardFields(rawText, clean, {

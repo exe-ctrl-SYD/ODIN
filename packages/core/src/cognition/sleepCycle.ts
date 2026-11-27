@@ -16,6 +16,7 @@ import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } 
 import { FactArena, FactStatus } from './arena';
 import { reconcileCanon, type ReconciliationReport } from './canonReconciler';
 import {
+  clusterPersonalNames,
   entityIdentityKey,
   evaluateMentionAgainstCardScopes,
   extractContextCues,
@@ -24,6 +25,8 @@ import {
   mentionScope,
   preferEntitySurface,
   sigCompatibility,
+  singularizeCommonNounWord,
+  stripTrailingPossessive,
   uncertainSurfacePairs,
 } from './nameFold';
 import {
@@ -445,15 +448,7 @@ function stripPossessiveWord(word: string): string {
 }
 
 function singularizeSimple(folded: string): string {
-  if (!folded || folded.includes(' ')) return folded;
-  if (folded.endsWith('ies') && folded.length > 4) return `${folded.slice(0, -3)}y`;
-  if (folded.endsWith('es') && folded.length > 4 && !folded.endsWith('ses') && !folded.endsWith('tes')) {
-    return folded.slice(0, -2);
-  }
-  if (folded.endsWith('s') && !folded.endsWith('ss') && !folded.endsWith('us') && !folded.endsWith('is') && folded.length > 3) {
-    return folded.slice(0, -1);
-  }
-  return folded;
+  return singularizeCommonNounWord(folded);
 }
 
 function pluralTailToSingular(title: string): string | null {
