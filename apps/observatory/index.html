@@ -61,6 +61,7 @@
         <div class="job-progress-track" aria-hidden="true">
           <div id="job-progress-fill" class="job-progress-fill"></div>
         </div>
+        <button id="btn-watch-live-map" class="sm cyan" type="button" title="Watch the knowledge graph grow live">Watch Live Map</button>
         <button id="btn-stop-active-job" class="sm crimson">Stop</button>
       </div>
     </div>
@@ -947,6 +948,19 @@
             </div>
 
             <div id="kmap-viewport" class="kmap-viewport">
+              <div id="kmap-live-ingest-banner" class="kmap-live-banner" style="display:none;" role="status" aria-live="polite">
+                <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
+                  <span id="kmap-live-phase" class="pill cyan">Live Growth</span>
+                  <span id="kmap-live-counts" class="job-progress-counts">Cards: 0 • Links: 0 • 0 batches</span>
+                  <span id="kmap-live-cap-note" class="muted" style="font-size:10.5px;"></span>
+                </div>
+                <div class="row" style="gap:8px; align-items:center;">
+                  <div class="job-progress-track" style="width:110px;" aria-hidden="true">
+                    <div id="kmap-live-fill" class="job-progress-fill indeterminate"></div>
+                  </div>
+                  <button id="kmap-live-stop-btn" class="sm crimson" type="button">Stop</button>
+                </div>
+              </div>
               <canvas id="kmap-canvas"></canvas>
               <div id="kmap-svg-host" class="kmap-svg-host" style="display:none;"></div>
               <div id="kmap-tooltip" class="kmap-tooltip" style="display:none;"></div>
@@ -1280,6 +1294,7 @@
 
   <div id="toast-stack" class="toast-stack"></div>
 
+  <script src="/liveGraphModel.js"></script>
   <script src="/knowledgeMap.js"></script>
   <script src="/app.js"></script>
 </body>

@@ -1,7 +1,10 @@
 import { Worker } from 'node:worker_threads';
 
 export const JOB_YIELD_MS = 45;
+export const GRAPH_BATCH_MAX_CARDS = 24;
+export const GRAPH_BATCH_MAX_LINKS = 48;
 const JOB_BROADCAST_MIN_MS = 100;
+const GRAPH_BATCH_MIN_MS = 60;
 
 export class JobStoppedError extends Error {
   constructor(message = 'Stopped by user') {
@@ -28,6 +31,7 @@ function makeIdleJobStatus() {
     elapsedMs: 0,
     stopRequested: false,
     stopped: false,
+    rolledBack: false,
     startedAtMs: 0,
     message: 'Idle',
   };
@@ -38,6 +42,17 @@ export function createJobRunner({ onStopSleep } = {}) {
   let activeJob = null;
   let lastProgressBroadcastMs = 0;
   let lastJobStatus = makeIdleJobStatus();
+  let pendingGraphCards = [];
+  let pendingGraphLinks = [];
+  let graphBatchSeq = 0;
+  let lastGraphBroadcastMs = 0;
+
+  const clearPendingGraphBatches = () => {
+    pendingGraphCards.length = 0;
+    pendingGraphLinks.length = 0;
+    graphBatchSeq = 0;
+    lastGraphBroadcastMs = 0;
+  };
 
   const getActiveJob = () => activeJob;
 
@@ -55,16 +70,14 @@ export function createJobRunner({ onStopSleep } = {}) {
       elapsedMs: activeJob ? Date.now() - activeJob.startedAtMs : src.elapsedMs,
       stopRequested: src.stopRequested,
       stopped: src.stopped,
+      rolledBack: Boolean(src.rolledBack),
       message: src.message,
     };
   };
 
-  const broadcastJobProgress = (force = false) => {
-    const now = Date.now();
-    if (!force && now - lastProgressBroadcastMs < JOB_BROADCAST_MIN_MS) return;
-    lastProgressBroadcastMs = now;
+  const writeSseFrame = (payloadObj) => {
     if (progressSseClients.size === 0) return;
-    const payload = `data: ${JSON.stringify(getJobSnapshot())}\n\n`;
+    const payload = `data: ${JSON.stringify(payloadObj)}\n\n`;
     for (const client of progressSseClients) {
       try {
         client.write(payload);
@@ -74,8 +87,67 @@ export function createJobRunner({ onStopSleep } = {}) {
     }
   };
 
+  const broadcastJobProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastProgressBroadcastMs < JOB_BROADCAST_MIN_MS) return;
+    lastProgressBroadcastMs = now;
+    writeSseFrame(getJobSnapshot());
+  };
+
+  const flushGraphBatch = (job, force = false) => {
+    if (!job || activeJob !== job) return false;
+    if (pendingGraphCards.length === 0 && pendingGraphLinks.length === 0) return false;
+    const now = Date.now();
+    if (!force && now - lastGraphBroadcastMs < GRAPH_BATCH_MIN_MS) return false;
+    let emitted = false;
+    while (pendingGraphCards.length > 0 || pendingGraphLinks.length > 0) {
+      const batchCards = pendingGraphCards.splice(0, GRAPH_BATCH_MAX_CARDS);
+      const batchLinks = pendingGraphLinks.splice(0, GRAPH_BATCH_MAX_LINKS);
+      graphBatchSeq += 1;
+      lastGraphBroadcastMs = Date.now();
+      emitted = true;
+      writeSseFrame({
+        ...getJobSnapshot(),
+        type: 'graph_batch',
+        batchSeq: graphBatchSeq,
+        cards: batchCards,
+        links: batchLinks,
+      });
+      if (!force) break;
+    }
+    return emitted;
+  };
+
+  const queueGraphItems = (job, { cards = [], links = [] } = {}) => {
+    if (!job || activeJob !== job) return false;
+    if (Array.isArray(cards)) {
+      for (const c of cards) {
+        if (c && c.id) pendingGraphCards.push(c);
+      }
+    }
+    if (Array.isArray(links)) {
+      for (const l of links) {
+        if (l && l.source && l.target && l.source !== l.target) pendingGraphLinks.push(l);
+      }
+    }
+    if (
+      pendingGraphCards.length >= GRAPH_BATCH_MAX_CARDS ||
+      pendingGraphLinks.length >= GRAPH_BATCH_MAX_LINKS
+    ) {
+      return flushGraphBatch(job, true);
+    }
+    if (
+      (pendingGraphCards.length > 0 || pendingGraphLinks.length > 0) &&
+      Date.now() - lastGraphBroadcastMs >= GRAPH_BATCH_MIN_MS
+    ) {
+      return flushGraphBatch(job, false);
+    }
+    return false;
+  };
+
   const startActiveJob = (kind, phase, extra = {}) => {
     if (activeJob) return null;
+    clearPendingGraphBatches();
     activeJob = {
       ...makeIdleJobStatus(),
       jobId: `${kind}-${Date.now().toString(36)}`,
@@ -101,6 +173,11 @@ export function createJobRunner({ onStopSleep } = {}) {
 
   const finishActiveJob = (job, finalPhase, extra = {}) => {
     if (!job || activeJob !== job) return;
+    if (finalPhase === 'completed') {
+      flushGraphBatch(job, true);
+    } else {
+      clearPendingGraphBatches();
+    }
     const { ownerReq: _ownerReq, activeWorker: _activeWorker, ...rest } = job;
     lastJobStatus = {
       ...rest,
@@ -156,6 +233,7 @@ export function createJobRunner({ onStopSleep } = {}) {
       activeJob.activeWorker.terminate().catch(() => { });
       activeJob.activeWorker = null;
     }
+    clearPendingGraphBatches();
     activeJob = null;
     lastJobStatus = makeIdleJobStatus();
   };
@@ -228,6 +306,8 @@ export function createJobRunner({ onStopSleep } = {}) {
     requestStopActiveJob,
     rejectIfJobActive,
     attachProgressSse,
+    queueGraphItems,
+    flushGraphBatch,
     reset,
     analyzeProseOffThread,
   };

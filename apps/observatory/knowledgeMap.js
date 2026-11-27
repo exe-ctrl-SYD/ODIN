@@ -100,13 +100,30 @@
     swarmClusterById: new Map(),
     swarmBridges: [],
     expandedSwarmIds: new Set(),
+    expandingSwarmIds: new Set(),
     hoveredSwarmId: null,
     adjMap: new Map(),
+    edgeKeys: new Set(),
     simNodes: [],
     simNodeById: new Map(),
     filteredNodes: [],
     filteredNodeSet: new Set(),
     filteredEdges: [],
+    maxVisibleNodes: 320,
+    collapseThreshold: 120,
+    recencySeq: 0,
+    liveIngest: {
+      active: false,
+      jobId: null,
+      label: '',
+      batchesReceived: 0,
+      cardsAdded: 0,
+      linksAdded: 0,
+      liveNodeIds: new Set(),
+      liveEdgeKeys: new Set(),
+      hideTimer: null,
+      lastHudSyncMs: 0,
+    },
     selectedNodeId: null,
     hoveredNodeId: null,
     selectedSig: null,
@@ -172,7 +189,10 @@
     return '#fb7185';
   }
 
-  async function fetchKnowledgeMap({ preservePositions = true } = {}) {
+  async function fetchKnowledgeMap({ preservePositions = true, force = false } = {}) {
+    if (!force && km.liveIngest.active && km.data && (km.data.nodes?.length ?? 0) > 0) {
+      return;
+    }
     const seq = ++km.fetchSeq;
     const { observer, role } = getObs();
     const qs = new URLSearchParams({
@@ -182,6 +202,7 @@
       includeWhispers: String(km.includeWhispers),
       includeMeronyms: String(km.includeMeronyms),
       includeSynonyms: String(km.includeSynonyms),
+      maxNodes: String(km.maxVisibleNodes),
     });
     const res = await fetch(`/api/knowledge-map?${qs.toString()}`);
     if (!res.ok) return;
@@ -197,9 +218,13 @@
 
     km.data = payload;
     km.nodesById = new Map((payload.nodes ?? []).map((n) => [n.id, n]));
+    km.edgeKeys = new Set(
+      (payload.edges ?? []).map((e) => `${e.source}::${e.target}::${e.relation || 'relates_to'}::${e.kind || 'vault_link'}`),
+    );
     km.swarmClusters = payload.swarmClusters ?? [];
     km.swarmClusterById = new Map(km.swarmClusters.map((c) => [c.id, c]));
     km.swarmBridges = payload.swarmBridges ?? [];
+    km.expandingSwarmIds.clear();
     populateSigFilterOptions(payload.sigAtlas ?? []);
     rebuildSimulationNodes(prevPos);
     applyFiltersAndPaths();
@@ -298,6 +323,7 @@
           y,
           vx: old?.vx ?? 0,
           vy: old?.vy ?? 0,
+          _recencySeq: n._recencySeq || n.createdOrder || (nextSimNodes.length + 1),
           radius:
             n.id === 'ODIN-RUNE-ROOT-FE-SYD'
               ? 17
@@ -307,6 +333,7 @@
                   ? 8.5
                   : Math.max(6, Math.min(15.5, 6 + Math.sqrt(n.degree || 0) * 1.6)),
         };
+        if (simNode._recencySeq > km.recencySeq) km.recencySeq = simNode._recencySeq;
         nextSimNodes.push(simNode);
         nextMap.set(n.id, simNode);
       });
@@ -471,11 +498,26 @@
     const sEl = document.getElementById('kmap-kpi-sigs');
     const fEl = document.getElementById('kmap-kpi-frontier');
     const scEl = document.getElementById('kmap-kpi-sealed');
-    if (nEl) nEl.textContent = `Nodes: ${km.filteredNodes.length} (C:${sum.cardCount ?? 0} H:${sum.hybridCount ?? 0} S:${sum.synsetCount ?? 0})`;
+    const totalVault = sum.totalVaultNodes ?? km.filteredNodes.length;
+    const nodeCountLabel = sum.capped && totalVault > km.filteredNodes.length
+      ? `${km.filteredNodes.length}/${totalVault}`
+      : `${km.filteredNodes.length}`;
+    if (nEl) nEl.textContent = `Nodes: ${nodeCountLabel} (C:${sum.cardCount ?? 0} H:${sum.hybridCount ?? 0} S:${sum.synsetCount ?? 0})`;
     if (eEl) eEl.textContent = `Edges: ${km.filteredEdges.length}`;
     if (sEl) sEl.textContent = `SIGs: ${sum.activeSigCount ?? 0}`;
     if (fEl) fEl.textContent = `Frontier: ${(sum.frontierCount ?? 0) + (sum.whisperNodesCount ?? 0)}`;
     if (scEl) scEl.textContent = `Sealed: ${sum.sealedCount ?? 0}`;
+
+    const capEl = document.getElementById('kmap-live-cap-note');
+    if (capEl) {
+      if (isMacroHullMode()) {
+        capEl.textContent = `Clustered (${km.swarmClusters.length} groups, cap ${km.maxVisibleNodes}) • click hull to expand`;
+      } else if (sum.capped && totalVault > km.filteredNodes.length) {
+        capEl.textContent = `Showing top ${km.filteredNodes.length} of ${totalVault} newest/most-connected`;
+      } else {
+        capEl.textContent = '';
+      }
+    }
 
     renderLegend();
     renderBreadcrumbs();
@@ -538,6 +580,9 @@
     if (isNarrowed) {
       parts.push(`<button type="button" class="sm gold" data-km-nav="reset">Reset Filters (Full Map)</button>`);
     }
+    if (km.expandedSwarmIds.size > 0) {
+      parts.push(`<button type="button" class="sm cyan" data-km-nav="collapse-hulls">Collapse Hulls (${km.expandedSwarmIds.size})</button>`);
+    }
     if (km.lens === 'sunburst' && km.data?.taxonomyTree) {
       const items =
         findSubtreePath(
@@ -559,6 +604,11 @@
     });
     bcEl.querySelector('[data-km-nav="reset"]')?.addEventListener('click', () => {
       resetToOverview({ clearFilters: true, switchToConstellation: false, refit: true });
+    });
+    bcEl.querySelector('[data-km-nav="collapse-hulls"]')?.addEventListener('click', () => {
+      km.expandedSwarmIds.clear();
+      renderBreadcrumbs();
+      renderConstellationNow();
     });
     bcEl.querySelectorAll('[data-km-crumb]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -902,14 +952,13 @@
   }
 
   function isMacroHullMode() {
-    return Boolean(
-      km.swarmMode &&
-      km.swarmClusters.length > 0 &&
-      km.filteredNodes.length > 180 &&
-      km.camera.zoom < 0.58 &&
-      !km.search.trim() &&
-      !km.egoOnly,
-    );
+    if (!km.swarmMode || km.swarmClusters.length === 0 || km.search.trim() || km.egoOnly) {
+      return false;
+    }
+    if (km.data?.summary?.capped) return true;
+    const totalCount = km.data?.summary?.totalVaultNodes ?? km.filteredNodes.length;
+    if (totalCount > km.collapseThreshold) return true;
+    return km.filteredNodes.length > 180 && km.camera.zoom < 0.58;
   }
 
   function findSwarmAtWorldPos(wx, wy) {
@@ -1105,7 +1154,10 @@
         ctx.fillText(cl.label, cx, cy - 3);
 
         ctx.font = `600 ${subFontPx}px ui-monospace, monospace`;
-        const subText = `${grp.count} • ${grp.connected} linked`;
+        const clusterTotal = Math.max(grp.count, cl.memberCount || 0);
+        const subText = km.expandingSwarmIds.has(swId)
+          ? 'Expanding cluster…'
+          : `${clusterTotal} • ${grp.connected} linked`;
         ctx.fillStyle = 'rgba(6, 9, 15, 0.9)';
         ctx.fillText(subText, cx + 1, cy + subFontPx + 3);
         ctx.fillStyle = '#94a3b8';
@@ -1203,9 +1255,9 @@
       ctx.restore();
     }
 
-    // Collect viewport nodes & compute bounded top-degree label budget
+    // Collect viewport nodes & compute bounded newest/most-connected detail budget
     const pulseAmt = (Math.sin(nowMs * 0.005) + 1) * 0.5;
-    const detailNodes = [];
+    const rawDetailNodes = [];
     for (let i = 0; i < km.filteredNodes.length; i += 1) {
       const node = km.filteredNodes[i];
       if (!inViewport(node.x, node.y, node.radius + 16)) continue;
@@ -1220,8 +1272,18 @@
       ) {
         continue;
       }
-      detailNodes.push(node);
+      rawDetailNodes.push(node);
     }
+    const modelApi = window.OdinLiveGraphModel;
+    const detailNodes =
+      rawDetailNodes.length > km.maxVisibleNodes && modelApi?.selectCappedVisibleNodes
+        ? modelApi.selectCappedVisibleNodes(rawDetailNodes, {
+          maxVisibleNodes: km.maxVisibleNodes,
+          collapseThreshold: km.collapseThreshold,
+          expandedClusterIds: km.expandedSwarmIds,
+          focusNodeIds: neighborSet,
+        }).visibleNodes
+        : rawDetailNodes;
 
     const labelBudgetIds = new Set();
     if (km.showLabels) {
@@ -1273,6 +1335,19 @@
         ctx.setLineDash([3, 2.5]);
         ctx.beginPath();
         ctx.arc(node.x, node.y, node.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Live-streamed node arrival glow
+      if (node._bornAtMs && nowMs - node._bornAtMs < 1800) {
+        const life = 1 - (nowMs - node._bornAtMs) / 1800;
+        ctx.save();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.globalAlpha = Math.max(0.08, life * 0.8);
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 4 + (1 - life) * 7, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
@@ -1334,6 +1409,7 @@
       if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
       drawConstellationFrame(now);
       const shouldKeepTicking =
+        km.liveIngest.active ||
         (km.physicsRunning && km.alpha >= 0.008) ||
         km.draggingNode !== null ||
         (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0 || isMacroHullMode())) ||
@@ -2724,7 +2800,11 @@
           km.camera.zoom = Math.max(km.camera.zoom, 0.92);
           km.hoveredSwarmId = null;
           hideTooltip();
+          renderBreadcrumbs();
           renderConstellationNow();
+          if (hitSwarm.visibleCount < (hitSwarm.memberCount || 0) || km.data?.summary?.capped) {
+            expandClusterRemote(hitSwarm.id);
+          }
           return;
         }
         km.selectedNodeId = null;
@@ -3111,12 +3191,311 @@
     }
   }
 
+  function ensureEmptyGraphShell() {
+    if (km.data) return;
+    km.data = {
+      summary: {
+        totalNodes: 0,
+        totalEdges: 0,
+        totalVaultNodes: 0,
+        totalVaultEdges: 0,
+        capped: false,
+        visibleNodes: 0,
+        cardCount: 0,
+        synsetCount: 0,
+        hybridCount: 0,
+        frontierCount: 0,
+        activeSigCount: 0,
+        swarmCount: 0,
+        sealedCount: 0,
+        whisperNodesCount: 0,
+      },
+      nodes: [],
+      edges: [],
+      swarmClusters: [],
+      swarmBridges: [],
+      sigAtlas: [],
+      chordMatrix: { domains: [], ribbons: [] },
+      bspTiling: [],
+      epistemicKanban: [],
+      synthesisClusters: [],
+      stagedTheses: [],
+    };
+    km.nodesById = new Map();
+    km.edgeKeys = new Set();
+    km.swarmClusters = [];
+    km.swarmClusterById = new Map();
+    km.swarmBridges = [];
+    km.simNodes = [];
+    km.simNodeById = new Map();
+    km.filteredNodes = [];
+    km.filteredNodeSet = new Set();
+    km.filteredEdges = [];
+    km.adjMap = new Map();
+  }
+
+  function renderLiveBanner(snapshot = null) {
+    const banner = document.getElementById('kmap-live-ingest-banner');
+    if (!banner) return;
+    const phaseEl = document.getElementById('kmap-live-phase');
+    const countsEl = document.getElementById('kmap-live-counts');
+    const fillEl = document.getElementById('kmap-live-fill');
+    const stopBtn = document.getElementById('kmap-live-stop-btn');
+
+    if (!km.liveIngest.active && !snapshot) {
+      banner.style.display = 'none';
+      return;
+    }
+    banner.style.display = 'flex';
+    const live = km.liveIngest;
+    const totalCards = snapshot?.cardsSoFar ?? Math.max(live.cardsAdded, km.simNodes.length);
+    const totalLinks = snapshot?.linksSoFar ?? Math.max(live.linksAdded, km.data?.edges?.length ?? 0);
+    if (phaseEl) {
+      if (snapshot?.stopRequested) {
+        phaseEl.textContent = 'Stopping...';
+        phaseEl.className = 'pill warn';
+      } else if (snapshot?.phase === 'stopped') {
+        phaseEl.textContent = snapshot?.rolledBack ? 'Stopped & Rolled Back' : 'Stopped';
+        phaseEl.className = 'pill warn';
+      } else if (snapshot?.phase === 'failed') {
+        phaseEl.textContent = 'Failed';
+        phaseEl.className = 'pill crimson';
+      } else if (snapshot?.phase === 'completed' || snapshot?.completed) {
+        phaseEl.textContent = 'Live Growth Complete';
+        phaseEl.className = 'pill safe';
+      } else {
+        phaseEl.textContent = snapshot?.phase ? `Live • ${String(snapshot.phase).replace(/_/g, ' ')}` : (live.label || 'Live Growth');
+        phaseEl.className = 'pill cyan';
+      }
+    }
+    if (countsEl) {
+      countsEl.textContent = `Cards: ${totalCards} • Links: ${totalLinks} • ${live.batchesReceived} batches (${km.simNodes.length} nodes on map)`;
+    }
+    if (fillEl) {
+      if (snapshot && snapshot.totalChunks > 0) {
+        const pct = Math.max(5, Math.min(100, Math.round((snapshot.chunksDone / snapshot.totalChunks) * 100)));
+        fillEl.classList.remove('indeterminate');
+        fillEl.style.width = `${pct}%`;
+      } else if (snapshot?.completed || snapshot?.phase === 'completed') {
+        fillEl.classList.remove('indeterminate');
+        fillEl.style.width = '100%';
+      } else {
+        fillEl.classList.add('indeterminate');
+      }
+    }
+    if (stopBtn) {
+      stopBtn.style.display = km.liveIngest.active ? '' : 'none';
+      stopBtn.disabled = Boolean(snapshot?.stopRequested);
+      stopBtn.textContent = snapshot?.stopRequested ? 'Stopping...' : 'Stop';
+    }
+  }
+
+  function appendIncrementalNodesAndEdges(cards = [], links = [], { trackAsLive = false } = {}) {
+    initOnce();
+    ensureEmptyGraphShell();
+    const model = window.OdinLiveGraphModel;
+    const prevCount = km.simNodes.length;
+    const nowMs = performance.now();
+    let addedNodes = 0;
+    let addedEdges = 0;
+
+    let nonCoreCount = 0;
+    for (const cl of km.swarmClusters) {
+      if (cl.id !== 'swarm:core') nonCoreCount += 1;
+    }
+
+    const ensureClusterForNode = (rawNode) => {
+      const meta = model?.clusterKeyForNode
+        ? model.clusterKeyForNode(rawNode)
+        : {
+          id: rawNode.swarmId || `swarm:cat:${String(rawNode.category || rawNode.sig || 'general').toLowerCase()}`,
+          label: rawNode.swarmLabel || rawNode.category || rawNode.sig || 'General',
+          kind: 'category',
+          dominantCategory: rawNode.category || 'General Purpose',
+          dominantSig: rawNode.sig || 'CPT',
+        };
+      let cl = km.swarmClusterById.get(meta.id);
+      if (!cl) {
+        const anchor = Number.isFinite(rawNode.anchorX) && Number.isFinite(rawNode.anchorY)
+          ? { anchorX: rawNode.anchorX, anchorY: rawNode.anchorY }
+          : model?.computeClusterAnchor
+            ? model.computeClusterAnchor(nonCoreCount++, meta.id)
+            : { anchorX: 0, anchorY: 0 };
+        cl = {
+          id: meta.id,
+          label: meta.label,
+          kind: meta.kind,
+          dominantSig: meta.dominantSig,
+          dominantCategory: meta.dominantCategory,
+          anchorX: anchor.anchorX,
+          anchorY: anchor.anchorY,
+          wellRadius: 85,
+          memberCount: 0,
+          connectedCount: 0,
+          orphanCount: 0,
+          whisperCount: 0,
+          hubNodeId: rawNode.id,
+          hubLabel: rawNode.label,
+        };
+        km.swarmClusters.push(cl);
+        km.swarmClusterById.set(cl.id, cl);
+      }
+      return cl;
+    };
+
+    for (const rawNode of cards) {
+      if (!rawNode || !rawNode.id) continue;
+      const existingSim = km.simNodeById.get(rawNode.id);
+      if (existingSim) {
+        if (rawNode.label) existingSim.label = rawNode.label;
+        if (rawNode.summary) existingSim.summary = rawNode.summary;
+        if (rawNode.sig) existingSim.sig = rawNode.sig;
+        if (rawNode.category) existingSim.category = rawNode.category;
+        if (Array.isArray(rawNode.tags) && rawNode.tags.length > 0) existingSim.tags = rawNode.tags;
+        existingSim._bornAtMs = nowMs;
+        km.recencySeq += 1;
+        existingSim._recencySeq = km.recencySeq;
+        const dataNode = km.nodesById.get(rawNode.id);
+        if (dataNode) Object.assign(dataNode, rawNode, { x: existingSim.x, y: existingSim.y });
+        continue;
+      }
+
+      const cl = ensureClusterForNode(rawNode);
+      cl.memberCount = (cl.memberCount || 0) + 1;
+      cl.wellRadius = Math.max(70, Math.min(265, 42 + Math.sqrt(cl.memberCount) * 13));
+      const role = rawNode.id === 'ODIN-RUNE-ROOT-FE-SYD'
+        ? 'anchor'
+        : cl.memberCount === 1
+          ? 'hub'
+          : (rawNode.swarmRole || 'member');
+      const pos = model?.placeNodeInCluster
+        ? model.placeNodeInCluster(cl, cl.memberCount - 1, rawNode.id, role)
+        : { x: cl.anchorX, y: cl.anchorY };
+
+      km.recencySeq += 1;
+      const nodeRecord = {
+        ...rawNode,
+        swarmId: cl.id,
+        swarmLabel: cl.label,
+        anchorX: cl.anchorX,
+        anchorY: cl.anchorY,
+        wellRadius: cl.wellRadius,
+        swarmRole: role,
+        degree: Number(rawNode.degree || 0),
+        _recencySeq: km.recencySeq,
+      };
+      const simNode = {
+        ...nodeRecord,
+        x: pos.x,
+        y: pos.y,
+        vx: 0,
+        vy: 0,
+        _bornAtMs: nowMs,
+        radius:
+          nodeRecord.id === 'ODIN-RUNE-ROOT-FE-SYD'
+            ? 17
+            : role === 'hub'
+              ? 10.5
+              : Math.max(6, Math.min(15.5, 6 + Math.sqrt(nodeRecord.degree || 0) * 1.6)),
+      };
+      km.data.nodes.push(nodeRecord);
+      km.nodesById.set(nodeRecord.id, nodeRecord);
+      km.simNodes.push(simNode);
+      km.simNodeById.set(simNode.id, simNode);
+      addedNodes += 1;
+      if (trackAsLive) km.liveIngest.liveNodeIds.add(simNode.id);
+    }
+
+    for (const rawEdge of links) {
+      if (!rawEdge || !rawEdge.source || !rawEdge.target || rawEdge.source === rawEdge.target) continue;
+      if (!km.simNodeById.has(rawEdge.source) || !km.simNodeById.has(rawEdge.target)) continue;
+      const rel = rawEdge.relation || 'related_to';
+      const kind = rawEdge.kind || 'vault_link';
+      const eKey = `${rawEdge.source}::${rawEdge.target}::${rel}::${kind}`;
+      if (km.edgeKeys.has(eKey)) continue;
+      km.edgeKeys.add(eKey);
+      const edgeObj = {
+        id: rawEdge.id || `live-km-${km.data.edges.length + 1}`,
+        source: rawEdge.source,
+        target: rawEdge.target,
+        kind,
+        axis: rawEdge.axis || 'associative',
+        direction: rawEdge.direction || 'forward',
+        relation: rel,
+        isSecret: Boolean(rawEdge.isSecret),
+      };
+      km.data.edges.push(edgeObj);
+      addedEdges += 1;
+      if (trackAsLive) km.liveIngest.liveEdgeKeys.add(eKey);
+      const sSim = km.simNodeById.get(edgeObj.source);
+      const tSim = km.simNodeById.get(edgeObj.target);
+      if (sSim) {
+        sSim.degree = (sSim.degree || 0) + 1;
+        sSim.radius = Math.max(6, Math.min(15.5, 6 + Math.sqrt(sSim.degree) * 1.6));
+      }
+      if (tSim) {
+        tSim.degree = (tSim.degree || 0) + 1;
+        tSim.radius = Math.max(6, Math.min(15.5, 6 + Math.sqrt(tSim.degree) * 1.6));
+      }
+    }
+
+    if (addedNodes > 0 || addedEdges > 0) {
+      km.data.summary.totalNodes = km.simNodes.length;
+      km.data.summary.totalEdges = km.data.edges.length;
+      km.data.summary.cardCount = km.simNodes.filter((n) => n.kind === 'card').length;
+      km.data.summary.swarmCount = km.swarmClusters.length;
+      applyFiltersAndPaths();
+      if (prevCount <= 2 && km.filteredNodes.length > 0) {
+        km.needsFit = true;
+      }
+      km.alpha = Math.max(km.alpha, 0.24);
+    }
+
+    return { addedNodes, addedEdges };
+  }
+
+  async function expandClusterRemote(clusterId) {
+    if (!clusterId || km.expandingSwarmIds.has(clusterId)) return;
+    km.expandingSwarmIds.add(clusterId);
+    renderConstellationNow();
+    try {
+      const { observer, role } = getObs();
+      const qs = new URLSearchParams({
+        observer,
+        role,
+        scope: km.scope,
+        includeWhispers: String(km.includeWhispers),
+        includeMeronyms: String(km.includeMeronyms),
+        includeSynonyms: String(km.includeSynonyms),
+        expandCluster: clusterId,
+        clusterLimit: '250',
+      });
+      const res = await fetch(`/api/knowledge-map?${qs.toString()}`);
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (Array.isArray(payload.nodes) || Array.isArray(payload.edges)) {
+        appendIncrementalNodesAndEdges(payload.nodes ?? [], payload.edges ?? [], { trackAsLive: false });
+        updateHudKpis();
+        renderInspector();
+      }
+    } catch {
+      // ignore network error; partial local members stay expanded
+    } finally {
+      km.expandingSwarmIds.delete(clusterId);
+      renderConstellationNow();
+    }
+  }
+
   window.OdinKnowledgeMap = {
     async onActivate() {
       initOnce();
-      await fetchKnowledgeMap({ preservePositions: Boolean(km.data) });
+      if (!km.liveIngest.active) {
+        await fetchKnowledgeMap({ preservePositions: Boolean(km.data) });
+      } else {
+        ensureEmptyGraphShell();
+      }
       requestAnimationFrame(() => {
-        if (km.needsFit) fitToScreen();
+        if (km.needsFit && km.filteredNodes.length > 0) fitToScreen();
         renderActiveLens();
       });
     },
@@ -3124,9 +3503,116 @@
       if (!km.initialized) return;
       await fetchKnowledgeMap({ preservePositions: true });
     },
+    beginLiveIngest({ label = 'Ingesting...', jobId = null } = {}) {
+      initOnce();
+      ensureEmptyGraphShell();
+      if (km.liveIngest.hideTimer) {
+        clearTimeout(km.liveIngest.hideTimer);
+        km.liveIngest.hideTimer = null;
+      }
+      km.liveIngest.active = true;
+      km.liveIngest.jobId = jobId;
+      km.liveIngest.label = label;
+      km.liveIngest.batchesReceived = 0;
+      km.liveIngest.cardsAdded = 0;
+      km.liveIngest.linksAdded = 0;
+      km.liveIngest.liveNodeIds.clear();
+      km.liveIngest.liveEdgeKeys.clear();
+      if (km.lens !== 'constellation') {
+        setLens('constellation');
+      }
+      renderLiveBanner({ phase: 'reading_text', cardsSoFar: 0, linksSoFar: 0 });
+      startAnimationLoop();
+    },
+    updateLiveIngestStatus(snapshot) {
+      if (!snapshot) return;
+      initOnce();
+      ensureEmptyGraphShell();
+      if (!km.liveIngest.active) {
+        km.liveIngest.active = true;
+        km.liveIngest.batchesReceived = 0;
+        km.liveIngest.cardsAdded = 0;
+        km.liveIngest.linksAdded = 0;
+      }
+      km.liveIngest.jobId = snapshot.jobId || km.liveIngest.jobId;
+      renderLiveBanner(snapshot);
+      startAnimationLoop();
+    },
+    appendLiveGraphBatch(batch) {
+      if (!batch) return;
+      initOnce();
+      ensureEmptyGraphShell();
+      if (km.liveIngest.hideTimer) {
+        clearTimeout(km.liveIngest.hideTimer);
+        km.liveIngest.hideTimer = null;
+      }
+      km.liveIngest.active = true;
+      km.liveIngest.jobId = batch.jobId || km.liveIngest.jobId;
+      km.liveIngest.batchesReceived += 1;
+      const cards = Array.isArray(batch.cards) ? batch.cards : [];
+      const links = Array.isArray(batch.links) ? batch.links : [];
+      const { addedNodes, addedEdges } = appendIncrementalNodesAndEdges(cards, links, { trackAsLive: true });
+      km.liveIngest.cardsAdded += addedNodes;
+      km.liveIngest.linksAdded += addedEdges;
+      const now = Date.now();
+      if (now - km.liveIngest.lastHudSyncMs >= 100 || km.liveIngest.batchesReceived === 1) {
+        km.liveIngest.lastHudSyncMs = now;
+        updateHudKpis();
+        renderLiveBanner(batch);
+      }
+      if (km.lens === 'constellation') {
+        renderConstellationNow();
+      }
+    },
+    endLiveIngest(info = {}) {
+      if (!km.liveIngest.active && km.liveIngest.batchesReceived === 0) return;
+      km.liveIngest.active = false;
+      if (info?.stopped && info?.rolledBack && (km.liveIngest.liveNodeIds.size > 0 || km.liveIngest.liveEdgeKeys.size > 0) && km.data) {
+        const dropNodes = km.liveIngest.liveNodeIds;
+        const dropEdges = km.liveIngest.liveEdgeKeys;
+        km.data.edges = km.data.edges.filter((e) => {
+          const k = `${e.source}::${e.target}::${e.relation || 'related_to'}::${e.kind || 'vault_link'}`;
+          if (dropEdges.has(k) || dropNodes.has(e.source) || dropNodes.has(e.target)) {
+            km.edgeKeys.delete(k);
+            return false;
+          }
+          return true;
+        });
+        km.data.nodes = km.data.nodes.filter((n) => !dropNodes.has(n.id));
+        km.simNodes = km.simNodes.filter((n) => !dropNodes.has(n.id));
+        for (const id of dropNodes) {
+          km.nodesById.delete(id);
+          km.simNodeById.delete(id);
+        }
+        applyFiltersAndPaths();
+      }
+      km.liveIngest.liveNodeIds.clear();
+      km.liveIngest.liveEdgeKeys.clear();
+      updateHudKpis();
+      renderLiveBanner({
+        ...info,
+        completed: !info?.stopped && info?.phase !== 'failed',
+      });
+      if (km.liveIngest.hideTimer) clearTimeout(km.liveIngest.hideTimer);
+      km.liveIngest.hideTimer = setTimeout(() => {
+        km.liveIngest.hideTimer = null;
+        renderLiveBanner(null);
+      }, 2200);
+    },
     async resetForWorkspaceChange() {
       stopAnimationLoop();
+      if (km.liveIngest.hideTimer) {
+        clearTimeout(km.liveIngest.hideTimer);
+        km.liveIngest.hideTimer = null;
+      }
+      km.liveIngest.active = false;
+      km.liveIngest.batchesReceived = 0;
+      km.liveIngest.liveNodeIds.clear();
+      km.liveIngest.liveEdgeKeys.clear();
+      renderLiveBanner(null);
       km.data = null;
+      km.edgeKeys.clear();
+      km.expandingSwarmIds.clear();
       km.selectedNodeId = null;
       km.selectedSig = null;
       km.selectedRibbon = null;

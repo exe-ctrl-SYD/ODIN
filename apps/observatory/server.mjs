@@ -846,6 +846,7 @@ const STATIC_ASSETS = new Map([
   ['/', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
   ['/styles.css', { file: 'styles.css', contentType: 'text/css; charset=utf-8' }],
+  ['/liveGraphModel.js', { file: 'liveGraphModel.js', contentType: 'application/javascript; charset=utf-8' }],
   ['/knowledgeMap.js', { file: 'knowledgeMap.js', contentType: 'application/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', contentType: 'application/javascript; charset=utf-8' }],
 ]);
@@ -989,6 +990,8 @@ const {
   updateActiveJob,
   finishActiveJob,
   requestStopActiveJob,
+  queueGraphItems,
+  flushGraphBatch,
   analyzeProseOffThread,
 } = jobs;
 const rejectIfJobActive = (res) => jobs.rejectIfJobActive(res, sendJson);
@@ -2560,6 +2563,56 @@ async function rollbackIngestBatch(actor, batchId, createdNuids) {
   return undone;
 }
 
+function toLiveGraphCardNode(card, domainPack = resolveActiveDomainPack()) {
+  if (!card || card.deleted) return null;
+  const sig = String(card.sig || 'CPT').trim().toUpperCase();
+  const info = ALL_RECOGNIZED_SIGILS[sig];
+  const resolvedPack =
+    card.fields?.domain_pack === 'science' || card.fields?.domain_pack === 'world'
+      ? card.fields.domain_pack
+      : domainPack;
+  const category =
+    card.fields?.domain_category ||
+    (resolvedPack === 'science'
+      ? getCategoryForSig(sig, { domainPack: 'science' })
+      : info?.category ?? 'General Purpose');
+  return {
+    id: card.nuid,
+    nuid: card.nuid,
+    synsetId: card.fields?.cpt_synset_id ?? null,
+    label: card.title,
+    kind: 'card',
+    sig,
+    sigLabel: info?.label ?? sig,
+    category,
+    boundaryState: card.boundary?.state ?? 'open',
+    clearance: card.boundary?.clearance ?? 'public',
+    summary: String(card.content || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+    tags: Array.isArray(card.tags) ? card.tags.slice(0, 8) : [],
+    completenessPct: 50,
+    isStub: false,
+    hasTbd: cardHasTbd(card),
+    whisperCount: 0,
+    whisperSummaries: [],
+    degree: 0,
+    liveBatch: true,
+  };
+}
+
+function toLiveGraphEdge(link) {
+  if (!link || !link.sourceNuid || !link.targetNuid || link.sourceNuid === link.targetNuid) return null;
+  return {
+    id: link.id,
+    source: link.sourceNuid,
+    target: link.targetNuid,
+    kind: 'vault_link',
+    axis: link.axis ?? 'associative',
+    direction: link.direction ?? (link.isBidirectional ? 'bidirectional' : 'forward'),
+    relation: link.relationshipType || 'relates_to',
+    isSecret: Boolean(link.isSecret),
+  };
+}
+
 async function runIngestion(
   rawText,
   {
@@ -2603,6 +2656,7 @@ async function runIngestion(
     checkStop();
     if (Date.now() - lastYieldAt < JOB_YIELD_MS) return;
     updateActiveJob(job, { phase, cardsSoFar: createdNuids.length + updatedNuids.length, linksSoFar: linkedSvoCount });
+    flushGraphBatch(job, false);
     await yieldEventLoop();
     lastYieldAt = Date.now();
     checkStop();
@@ -2748,6 +2802,15 @@ async function runIngestion(
           );
           batchNuids.add(existing.nuid);
           if (!updatedNuids.includes(existing.nuid)) updatedNuids.push(existing.nuid);
+          if (job) {
+            job.cardsSoFar = createdNuids.length + updatedNuids.length;
+            const liveUpdated = toLiveGraphCardNode(world.cards.get(existing.nuid), effectiveDomainPack);
+            if (liveUpdated && queueGraphItems(job, { cards: [liveUpdated] })) {
+              await yieldEventLoop();
+              lastYieldAt = Date.now();
+              checkStop();
+            }
+          }
           continue;
         }
       }
@@ -2770,6 +2833,15 @@ async function runIngestion(
       noteMentionAliases(actor, batchId, nuid, decision.forms, decision.scope, aliasIndex, world);
       batchNuids.add(nuid);
       createdNuids.push(nuid);
+      if (job) {
+        job.cardsSoFar = createdNuids.length + updatedNuids.length;
+        const liveCreated = toLiveGraphCardNode(world.cards.get(nuid), effectiveDomainPack);
+        if (liveCreated && queueGraphItems(job, { cards: [liveCreated] })) {
+          await yieldEventLoop();
+          lastYieldAt = Date.now();
+          checkStop();
+        }
+      }
       if (Number.isFinite(failAfter) && failAfter > 0 && createdNuids.length >= failAfter) {
         throw new Error(`Ingest stopped after ${createdNuids.length} cards`);
       }
@@ -2823,9 +2895,19 @@ async function runIngestion(
       noteMentionAliases(actor, batchId, nuid, [clean], decision.scope, aliasIndex, world);
       batchNuids.add(nuid);
       createdNuids.push(nuid);
+      if (job) {
+        job.cardsSoFar = createdNuids.length + updatedNuids.length;
+        const liveEndpoint = toLiveGraphCardNode(world.cards.get(nuid), effectiveDomainPack);
+        if (liveEndpoint) queueGraphItems(job, { cards: [liveEndpoint] });
+      }
       return nuid;
     };
 
+    if (flushGraphBatch(job, true)) {
+      await yieldEventLoop();
+      lastYieldAt = Date.now();
+      checkStop();
+    }
     updateActiveJob(job, { phase: 'linking_ideas' });
     for (const svo of triples) {
       await maybeYield('linking_ideas');
@@ -2835,22 +2917,33 @@ async function runIngestion(
       const rel = String(svo.predicate || 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
       const axis = normalizeContainmentAxis(rel);
       if (hasDuplicateLink(world, srcNuid, tgtNuid, rel, 'forward', axis)) continue;
+      const linkObj = {
+        id: makeUniqueLinkId('lnk-svo'),
+        sourceNuid: srcNuid,
+        targetNuid: tgtNuid,
+        relationshipType: rel,
+        direction: 'forward',
+        axis,
+        isBidirectional: false,
+      };
       state.engine.commands.link.create({
         actor,
         batchId,
         mode: 'discovery',
-        link: {
-          id: makeUniqueLinkId('lnk-svo'),
-          sourceNuid: srcNuid,
-          targetNuid: tgtNuid,
-          relationshipType: rel,
-          direction: 'forward',
-          axis,
-          isBidirectional: false,
-        },
+        link: linkObj,
       });
       linkedSvoCount += 1;
+      if (job) {
+        job.linksSoFar = linkedSvoCount;
+        const liveEdge = toLiveGraphEdge(linkObj);
+        if (liveEdge && queueGraphItems(job, { links: [liveEdge] })) {
+          await yieldEventLoop();
+          lastYieldAt = Date.now();
+          checkStop();
+        }
+      }
     }
+    flushGraphBatch(job, true);
 
     let loreExecInfo = null;
     if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
@@ -2980,6 +3073,7 @@ async function runIngestion(
     if (ownsJob) {
       finishActiveJob(job, stopped ? 'stopped' : 'failed', {
         stopped,
+        rolledBack: undone,
         message: stopped
           ? undone
             ? 'Ingest stopped. The partial batch was rolled back.'
@@ -3292,6 +3386,57 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
   };
 }
 
+function buildCompactIngestState(observer = 'creator:odin', role = 'creator') {
+  const world = state.engine.store.getWorld('default');
+  const activeDomainPack = resolveActiveDomainPack();
+  const journalVerification = getJournalVerificationCached();
+  let visibleCardCount = 0;
+  for (const card of world.cards.values()) {
+    if (!card.deleted) visibleCardCount += 1;
+  }
+  const activePaths = getActiveWorkspacePaths();
+  return {
+    lightweight: true,
+    activeWorkspace: {
+      id: activeWorkspaceId,
+      name: activeWorkspaceManifest.name,
+      subject: activeWorkspaceManifest.subject,
+      templateId: activeWorkspaceManifest.templateId,
+      lexiconMode: activeWorkspaceManifest.lexiconMode,
+      domainPack: activeDomainPack,
+    },
+    vaultStatus: {
+      exists: fs.existsSync(activePaths.vaultPath),
+      hydratedFromVault: personalVaultLoaded,
+      path: path.relative(path.resolve(__dirname, '../..'), activePaths.vaultPath).replace(/\\/g, '/'),
+      cards: visibleCardCount,
+      links: world.links.length,
+      yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+      refineryCount: countRefineryRecords(),
+      semanticIndexedCards: semanticIndex.size,
+    },
+    stage: state.stage,
+    observer,
+    role,
+    tick: world.tick,
+    canonicalHash: state.engine.queries.canonicalHash(),
+    journalValid: journalVerification.valid,
+    journalCount: journalVerification.count,
+    compression: state.compression,
+    textacy: state.textacy,
+    systemHealth: {
+      totalCards: visibleCardCount,
+      totalLinks: world.links.length,
+      journalValid: journalVerification.valid,
+      journalCount: journalVerification.count,
+      yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
+      refineryCount: countRefineryRecords(),
+      activeWhispers: getActiveParsedWhispers().length,
+      heartbeat: getHeartbeatSnapshot(),
+    },
+  };
+}
+
 function buildKnowledgeMapPayload({
   observer = 'creator:odin',
   role = 'creator',
@@ -3299,10 +3444,16 @@ function buildKnowledgeMapPayload({
   includeWhispers = true,
   includeMeronyms = true,
   includeSynonyms = false,
+  maxNodes = 0,
+  expandCluster = '',
+  clusterLimit = 250,
 } = {}) {
   const world = state.engine.store.getWorld('default');
   const lexicon = getDefaultYggdrasilLexicon();
   const cleanScope = ['unified', 'vault', 'lexicon'].includes(scope) ? scope : 'unified';
+  const cleanMaxNodes = Math.max(0, Math.min(20000, Math.floor(Number(maxNodes) || 0)));
+  const cleanExpandCluster = String(expandCluster || '').trim();
+  const cleanClusterLimit = Math.max(20, Math.min(600, Math.floor(Number(clusterLimit) || 250)));
   const kmCacheKey = [
     activeWorkspaceId,
     sessionEpoch,
@@ -3312,6 +3463,9 @@ function buildKnowledgeMapPayload({
     includeWhispers ? 1 : 0,
     includeMeronyms ? 1 : 0,
     includeSynonyms ? 1 : 0,
+    cleanMaxNodes,
+    cleanExpandCluster,
+    cleanClusterLimit,
     world.tick,
     state.engine.queries.canonicalHash(),
     lexicon.size,
@@ -3399,7 +3553,9 @@ function buildKnowledgeMapPayload({
   };
 
   if (cleanScope === 'unified' || cleanScope === 'vault') {
+    let cardOrder = 0;
     for (const card of visibleCards) {
+      cardOrder += 1;
       const linkedSynId =
         typeof card.fields?.cpt_synset_id === 'string' && card.fields.cpt_synset_id.trim()
           ? card.fields.cpt_synset_id.trim().toLowerCase()
@@ -3439,6 +3595,7 @@ function buildKnowledgeMapPayload({
         whisperCount: 0,
         whisperSummaries: [],
         degree: 0,
+        createdOrder: cardOrder,
       });
     }
   }
@@ -3693,7 +3850,8 @@ function buildKnowledgeMapPayload({
     if (t) t.degree += 1;
   }
 
-  const nodes = Array.from(nodeMap.values());
+  let workingNodes = Array.from(nodeMap.values());
+  let workingEdges = edges;
 
   // 1. Precompute cycle-safe, hierarchical, leaf-paginated Taxonomy Tree for Yggdrasil Sunburst lens
   const paginateTreeChildren = (rawChildren, groupPrefix, maxDirect = 20, maxPerBucket = 16) => {
@@ -3745,6 +3903,570 @@ function buildKnowledgeMapPayload({
     }
     return [...direct, ...buckets];
   };
+
+  const SWARM_STOPWORDS = new Set([
+    'with', 'that', 'this', 'from', 'into', 'each', 'have', 'also', 'they', 'their', 'them',
+    'which', 'when', 'where', 'what', 'your', 'more', 'than', 'some', 'such', 'only', 'very',
+    'most', 'between', 'during', 'through', 'about', 'after', 'before', 'under', 'over',
+    'other', 'these', 'those', 'there', 'here', 'many', 'much', 'used', 'using', 'uses',
+    'form', 'forms', 'part', 'parts', 'type', 'types', 'describe', 'identify', 'explain',
+    'structure', 'structures', 'system', 'systems', 'process', 'processes', 'function',
+    'functions', 'include', 'includes', 'including', 'involve', 'involves', 'component',
+    'components', 'element', 'elements', 'factor', 'factors', 'level', 'levels', 'rate',
+    'rates', 'body', 'bodies', 'area', 'areas', 'region', 'regions', 'surface', 'present',
+    'presence', 'common', 'normal', 'general', 'specific', 'primary', 'major', 'small',
+    'large', 'high', 'low', 'long', 'short', 'different', 'similar', 'several', 'various',
+    'following', 'another', 'single', 'multiple', 'double', 'main', 'basic', 'key', 'well',
+    'first', 'second', 'third', 'four', 'five', 'within', 'without', 'both', 'because',
+    'however', 'while', 'usually', 'called', 'known', 'associated', 'related', 'general_purpose',
+  ]);
+
+  const assignClustersFastByCategory = (allNodes, allEdges) => {
+    const groups = new Map();
+    for (const n of allNodes) {
+      let swId = 'swarm:cat:general';
+      let label = n.category || 'General Purpose';
+      let kind = 'category';
+      if (n.id === ROOT_ANCHOR_NUID || (n.kind === 'synset' && !n.hypernymId)) {
+        swId = 'swarm:core';
+        label = 'Core Anchors';
+        kind = 'core';
+      } else {
+        const slug = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'general';
+        swId = `swarm:cat:${slug}`;
+      }
+      let grp = groups.get(swId);
+      if (!grp) {
+        grp = { id: swId, label, kind, members: [] };
+        groups.set(swId, grp);
+      }
+      grp.members.push(n);
+    }
+    const list = Array.from(groups.values()).sort((a, b) => {
+      if (a.id === 'swarm:core') return -1;
+      if (b.id === 'swarm:core') return 1;
+      return b.members.length - a.members.length || a.label.localeCompare(b.label);
+    });
+    const goldenAngle = 2.399963229728653;
+    const layoutClusters = [];
+    let nonCoreIdx = 0;
+    for (const grp of list) {
+      const isCore = grp.id === 'swarm:core';
+      const anchorX = isCore ? 0 : Math.cos(nonCoreIdx * goldenAngle) * (320 + Math.sqrt(nonCoreIdx + 1) * 260);
+      const anchorY = isCore ? 0 : Math.sin(nonCoreIdx * goldenAngle) * (320 + Math.sqrt(nonCoreIdx + 1) * 260);
+      if (!isCore) nonCoreIdx += 1;
+      const wellRadius = isCore
+        ? Math.max(96, Math.min(220, 60 + Math.sqrt(grp.members.length) * 14))
+        : Math.max(70, Math.min(265, 42 + Math.sqrt(grp.members.length) * 13));
+      let hubNode = grp.members[0];
+      let connectedCount = 0;
+      let orphanCountForCluster = 0;
+      let whisperCount = 0;
+      const sigCounts = new Map();
+      const catCounts = new Map();
+      for (const m of grp.members) {
+        sigCounts.set(m.sig, (sigCounts.get(m.sig) ?? 0) + 1);
+        catCounts.set(m.category, (catCounts.get(m.category) ?? 0) + 1);
+        if ((m.degree || 0) > 0) connectedCount += 1;
+        else orphanCountForCluster += 1;
+        whisperCount += m.whisperCount || 0;
+        if ((m.degree || 0) > (hubNode.degree || 0)) hubNode = m;
+      }
+      let dominantCategory = 'General Purpose';
+      let bestCat = -1;
+      for (const [cat, cnt] of catCounts.entries()) {
+        if (cnt > bestCat) { bestCat = cnt; dominantCategory = cat; }
+      }
+      let dominantSig = 'CPT';
+      let bestSig = -1;
+      for (const [sig, cnt] of sigCounts.entries()) {
+        if (cnt > bestSig) { bestSig = cnt; dominantSig = sig; }
+      }
+      for (const m of grp.members) {
+        m.swarmId = grp.id;
+        m.swarmLabel = grp.label;
+        m.anchorX = Math.round(anchorX * 10) / 10;
+        m.anchorY = Math.round(anchorY * 10) / 10;
+        m.wellRadius = Math.round(wellRadius);
+        m.swarmRole = isCore ? 'anchor' : m.id === hubNode.id ? 'hub' : (m.degree || 0) === 0 && (m.hasTbd || m.isStub) ? 'fringe' : 'member';
+      }
+      layoutClusters.push({
+        id: grp.id,
+        label: grp.label,
+        kind: grp.kind,
+        dominantSig,
+        dominantCategory,
+        anchorX: Math.round(anchorX * 10) / 10,
+        anchorY: Math.round(anchorY * 10) / 10,
+        wellRadius: Math.round(wellRadius),
+        memberCount: grp.members.length,
+        connectedCount,
+        orphanCount: orphanCountForCluster,
+        whisperCount,
+        hubNodeId: hubNode?.id ?? null,
+        hubLabel: hubNode?.label ?? grp.label,
+      });
+    }
+    const bridgeMap = new Map();
+    for (const e of allEdges) {
+      const sSw = nodeMap.get(e.source)?.swarmId;
+      const tSw = nodeMap.get(e.target)?.swarmId;
+      if (!sSw || !tSw || sSw === tSw) continue;
+      const [a, b] = sSw <= tSw ? [sSw, tSw] : [tSw, sSw];
+      const key = `${a}::${b}`;
+      let rec = bridgeMap.get(key);
+      if (!rec) {
+        rec = { sourceSwarmId: a, targetSwarmId: b, weight: 0, axisCounts: {}, sampleRelations: [] };
+        bridgeMap.set(key, rec);
+      }
+      rec.weight += 1;
+      rec.axisCounts[e.axis] = (rec.axisCounts[e.axis] ?? 0) + 1;
+      if (rec.sampleRelations.length < 3 && !rec.sampleRelations.includes(e.relation)) rec.sampleRelations.push(e.relation);
+    }
+    const swarmBridges = Array.from(bridgeMap.values()).map((b) => {
+      let dominantAxis = 'associative';
+      let best = -1;
+      for (const [ax, cnt] of Object.entries(b.axisCounts)) {
+        if (cnt > best) { best = cnt; dominantAxis = ax; }
+      }
+      return { sourceSwarmId: b.sourceSwarmId, targetSwarmId: b.targetSwarmId, weight: b.weight, axis: dominantAxis, sampleRelations: b.sampleRelations };
+    }).sort((a, b) => b.weight - a.weight).slice(0, 80);
+    let orphanCount = 0;
+    for (const n of allNodes) {
+      if ((n.degree || 0) === 0) orphanCount += 1;
+    }
+    return { swarmClusters: layoutClusters, swarmBridges, orphanCount };
+  };
+
+  const computeSwarmClusters = (allNodes, allEdges) => {
+    if (allNodes.length > 1500) {
+      return assignClustersFastByCategory(allNodes, allEdges);
+    }
+    const extractTokens = (rawText, limit) => {
+      const out = [];
+      const matches = String(rawText || '').toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g);
+      if (!matches) return out;
+      for (const tok of matches) {
+        if (SWARM_STOPWORDS.has(tok) || /^\d+$/.test(tok)) continue;
+        if (!out.includes(tok)) {
+          out.push(tok);
+          if (out.length >= limit) break;
+        }
+      }
+      return out;
+    };
+
+    const nodeTokens = new Map();
+    const df = new Map();
+    for (const n of allNodes) {
+      const titleToks = extractTokens(n.label, 4);
+      const sumToks = extractTokens(n.summary, 6);
+      nodeTokens.set(n.id, { titleToks, sumToks });
+      const seen = new Set([...titleToks, ...sumToks]);
+      for (const tok of seen) {
+        df.set(tok, (df.get(tok) ?? 0) + 1);
+      }
+    }
+
+    const normalizeTopicToken = (tok) => {
+      if (
+        tok.length >= 5 &&
+        tok.endsWith('s') &&
+        !tok.endsWith('ss') &&
+        !tok.endsWith('us') &&
+        !tok.endsWith('is')
+      ) {
+        const sing = tok.slice(0, -1);
+        if (df.has(sing)) return sing;
+      }
+      return tok;
+    };
+
+    const foldedDf = new Map();
+    for (const [tok, count] of df.entries()) {
+      const norm = normalizeTopicToken(tok);
+      foldedDf.set(norm, (foldedDf.get(norm) ?? 0) + count);
+    }
+
+    const minDf = Math.min(4, Math.max(2, Math.floor(allNodes.length / 25)));
+    const maxDf = Math.max(40, Math.floor(allNodes.length * 0.22));
+    const candidateTopics = Array.from(foldedDf.entries())
+      .filter(([, cnt]) => cnt >= minDf && cnt <= maxDf)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 32)
+      .map(([tok]) => tok);
+    const topicSet = new Set(candidateTopics);
+
+    const assignedSwarm = new Map();
+    const assignedRole = new Map();
+    const unassigned = [];
+
+    for (const n of allNodes) {
+      if (n.id === ROOT_ANCHOR_NUID || (n.kind === 'synset' && !n.hypernymId)) {
+        assignedSwarm.set(n.id, 'swarm:core');
+        assignedRole.set(n.id, 'anchor');
+        continue;
+      }
+      const { titleToks, sumToks } = nodeTokens.get(n.id) ?? { titleToks: [], sumToks: [] };
+      const scoreByTopic = new Map();
+      for (const t of titleToks) {
+        const norm = normalizeTopicToken(t);
+        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 3);
+      }
+      for (const t of sumToks) {
+        const norm = normalizeTopicToken(t);
+        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 1);
+      }
+
+      let bestTopic = null;
+      let bestScore = -1;
+      let bestDf = Infinity;
+      for (const [topic, sc] of scoreByTopic.entries()) {
+        const tDf = foldedDf.get(topic) ?? Infinity;
+        if (
+          sc > bestScore ||
+          (sc === bestScore && tDf < bestDf) ||
+          (sc === bestScore && tDf === bestDf && bestTopic !== null && topic.localeCompare(bestTopic) < 0)
+        ) {
+          bestTopic = topic;
+          bestScore = sc;
+          bestDf = tDf;
+        }
+      }
+
+      if (bestTopic) {
+        assignedSwarm.set(n.id, `swarm:topic:${bestTopic}`);
+      } else {
+        unassigned.push(n);
+      }
+    }
+
+    if (unassigned.length > 0 && allEdges.length > 0) {
+      const adjSwarms = new Map();
+      for (const e of allEdges) {
+        const sSwarm = assignedSwarm.get(e.source);
+        const tSwarm = assignedSwarm.get(e.target);
+        if (sSwarm && sSwarm.startsWith('swarm:topic:')) {
+          let list = adjSwarms.get(e.target);
+          if (!list) { list = []; adjSwarms.set(e.target, list); }
+          list.push(sSwarm);
+        }
+        if (tSwarm && tSwarm.startsWith('swarm:topic:')) {
+          let list = adjSwarms.get(e.source);
+          if (!list) { list = []; adjSwarms.set(e.source, list); }
+          list.push(tSwarm);
+        }
+      }
+      for (const n of unassigned) {
+        const votes = adjSwarms.get(n.id);
+        if (votes && votes.length > 0) {
+          const counts = new Map();
+          for (const sw of votes) counts.set(sw, (counts.get(sw) ?? 0) + 1);
+          let win = votes[0];
+          let winCount = 0;
+          for (const [sw, cnt] of counts.entries()) {
+            if (cnt > winCount || (cnt === winCount && sw.localeCompare(win) < 0)) {
+              win = sw;
+              winCount = cnt;
+            }
+          }
+          assignedSwarm.set(n.id, win);
+        } else {
+          assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
+        }
+      }
+    } else {
+      for (const n of unassigned) {
+        assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
+      }
+    }
+
+    const groups = new Map();
+    for (const n of allNodes) {
+      const swId = assignedSwarm.get(n.id) || `swarm:sig:${n.sig || 'CPT'}`;
+      let members = groups.get(swId);
+      if (!members) { members = []; groups.set(swId, members); }
+      members.push(n);
+    }
+
+    const topicGroups = [];
+    const fallbackGroups = [];
+    let coreGroup = null;
+    for (const [swId, members] of groups.entries()) {
+      if (swId === 'swarm:core') coreGroup = { id: swId, members };
+      else if (swId.startsWith('swarm:topic:')) topicGroups.push({ id: swId, members });
+      else fallbackGroups.push({ id: swId, members });
+    }
+    topicGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
+    fallbackGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
+
+    const layoutClusters = [];
+    const pushCluster = (swId, members, anchorX, anchorY) => {
+      const wellRadius =
+        swId === 'swarm:core'
+          ? Math.max(96, Math.min(220, 60 + Math.sqrt(members.length) * 14))
+          : Math.max(70, Math.min(265, 42 + Math.sqrt(members.length) * 13));
+
+      let label = 'Core Anchors';
+      if (swId.startsWith('swarm:topic:')) {
+        const rawTopic = swId.slice('swarm:topic:'.length);
+        label = rawTopic.charAt(0).toUpperCase() + rawTopic.slice(1);
+      } else if (swId.startsWith('swarm:sig:')) {
+        const rawSig = swId.slice('swarm:sig:'.length);
+        label = `${rawSig} • ${sigMetaFor(rawSig).sigLabel}`;
+      }
+
+      let hubNode = members[0];
+      const catCounts = new Map();
+      const sigCounts = new Map();
+      let connectedCount = 0;
+      let orphanCountForCluster = 0;
+      let whisperCount = 0;
+
+      for (const m of members) {
+        catCounts.set(m.category, (catCounts.get(m.category) ?? 0) + 1);
+        sigCounts.set(m.sig, (sigCounts.get(m.sig) ?? 0) + 1);
+        if ((m.degree || 0) > 0) connectedCount += 1;
+        else orphanCountForCluster += 1;
+        whisperCount += m.whisperCount || 0;
+        if (
+          (m.degree || 0) > (hubNode.degree || 0) ||
+          ((m.degree || 0) === (hubNode.degree || 0) &&
+            (m.label.length < hubNode.label.length ||
+              (m.label.length === hubNode.label.length && m.id.localeCompare(hubNode.id) < 0)))
+        ) {
+          hubNode = m;
+        }
+      }
+
+      let dominantCategory = 'General Purpose';
+      let bestCat = -1;
+      for (const [cat, cnt] of catCounts.entries()) {
+        if (cnt > bestCat) { bestCat = cnt; dominantCategory = cat; }
+      }
+      let dominantSig = 'CPT';
+      let bestSig = -1;
+      for (const [sig, cnt] of sigCounts.entries()) {
+        if (cnt > bestSig) { bestSig = cnt; dominantSig = sig; }
+      }
+
+      for (const m of members) {
+        m.swarmId = swId;
+        m.swarmLabel = label;
+        m.anchorX = anchorX;
+        m.anchorY = anchorY;
+        m.wellRadius = wellRadius;
+        if (assignedRole.get(m.id) === 'anchor') {
+          m.swarmRole = 'anchor';
+        } else if (m.id === hubNode.id) {
+          m.swarmRole = 'hub';
+        } else if ((m.degree || 0) === 0 && (m.hasTbd || m.isStub)) {
+          m.swarmRole = 'fringe';
+        } else {
+          m.swarmRole = 'member';
+        }
+      }
+
+      layoutClusters.push({
+        id: swId,
+        label,
+        kind: swId === 'swarm:core' ? 'core' : swId.startsWith('swarm:topic:') ? 'topic' : 'sig',
+        dominantSig,
+        dominantCategory,
+        anchorX: Math.round(anchorX * 10) / 10,
+        anchorY: Math.round(anchorY * 10) / 10,
+        wellRadius: Math.round(wellRadius),
+        memberCount: members.length,
+        connectedCount,
+        orphanCount: orphanCountForCluster,
+        whisperCount,
+        hubNodeId: hubNode?.id ?? null,
+        hubLabel: hubNode?.label ?? label,
+      });
+    };
+
+    if (coreGroup) {
+      pushCluster(coreGroup.id, coreGroup.members, 0, 0);
+    }
+    let maxTopicRadius = 380;
+    const goldenAngle = 2.399963229728653;
+    topicGroups.forEach((grp, idx) => {
+      const ang = idx * goldenAngle;
+      const r = 420 + Math.sqrt(idx + 1) * 300;
+      if (r > maxTopicRadius) maxTopicRadius = r;
+      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
+    });
+    fallbackGroups.forEach((grp, idx) => {
+      const ang = (idx + 0.5) * goldenAngle;
+      const r = maxTopicRadius + 340 + Math.sqrt(idx + 1) * 210;
+      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
+    });
+
+    layoutClusters.sort((a, b) => b.memberCount - a.memberCount || a.label.localeCompare(b.label));
+
+    const bridgeMap = new Map();
+    for (const e of allEdges) {
+      const sNode = nodeMap.get(e.source);
+      const tNode = nodeMap.get(e.target);
+      const sSw = sNode?.swarmId;
+      const tSw = tNode?.swarmId;
+      if (!sSw || !tSw || sSw === tSw) continue;
+      const [a, b] = sSw <= tSw ? [sSw, tSw] : [tSw, sSw];
+      const key = `${a}::${b}`;
+      let rec = bridgeMap.get(key);
+      if (!rec) {
+        rec = { sourceSwarmId: a, targetSwarmId: b, weight: 0, axisCounts: {}, sampleRelations: [] };
+        bridgeMap.set(key, rec);
+      }
+      rec.weight += 1;
+      rec.axisCounts[e.axis] = (rec.axisCounts[e.axis] ?? 0) + 1;
+      if (rec.sampleRelations.length < 3 && !rec.sampleRelations.includes(e.relation)) {
+        rec.sampleRelations.push(e.relation);
+      }
+    }
+    const swarmBridges = Array.from(bridgeMap.values())
+      .map((b) => {
+        let dominantAxis = 'associative';
+        let best = -1;
+        for (const [ax, cnt] of Object.entries(b.axisCounts)) {
+          if (cnt > best) { best = cnt; dominantAxis = ax; }
+        }
+        return {
+          sourceSwarmId: b.sourceSwarmId,
+          targetSwarmId: b.targetSwarmId,
+          weight: b.weight,
+          axis: dominantAxis,
+          sampleRelations: b.sampleRelations,
+        };
+      })
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 80);
+
+    let orphanCount = 0;
+    for (const n of allNodes) {
+      if ((n.degree || 0) === 0) orphanCount += 1;
+    }
+
+    return { swarmClusters: layoutClusters, swarmBridges, orphanCount };
+  };
+
+  const enrichRolesForSlice = (targetNodes) => {
+    if (nodeRoleCache.size > 25_000) nodeRoleCache.clear();
+    for (const n of targetNodes) {
+      if (n.epistemicRole) continue;
+      if (n.kind === 'frontier') {
+        const eRole = n.whisperKind === 'contradiction' ? 'dialectical_tension' : 'epistemic_question';
+        const rMeta = ODIN_EPISTEMIC_ROLE_META[eRole] ?? ODIN_EPISTEMIC_ROLE_META.epistemic_question;
+        n.epistemicRole = eRole;
+        n.roleLabel = rMeta.label;
+        n.roleShortLabel = rMeta.shortLabel;
+        n.salienceScore = Math.max(1.5, 2.2 + Math.min(4, (n.frequency || 1) * 0.35) + (n.degree || 0) * 0.5);
+        n.antonymTensionScore = eRole === 'dialectical_tension' ? 2.0 : 0;
+        n.opposingTokens = [];
+        n.muninnAnnotation = `${n.sig} ${rMeta.shortLabel} • ${n.summary.slice(0, 72)}`;
+        continue;
+      }
+      const cardObj = n.nuid ? world.cards.get(n.nuid) : undefined;
+      const synObj = n.synsetId ? synsetById.get(n.synsetId) : undefined;
+      const roleCacheKey = `${n.id}::${cardObj?.version ?? 0}::${cardObj?.sig ?? ''}::${n.degree ?? 0}::${n.whisperCount ?? 0}::${synObj?.id ?? ''}::${synObj?.gloss?.length ?? 0}`;
+      let roleProf = nodeRoleCache.get(roleCacheKey);
+      if (!roleProf) {
+        roleProf = analyzeCognitiveNodeRole({
+          card: cardObj,
+          synset: synObj,
+          lexicon,
+          precomputedDegree: n.degree ?? 0,
+          precomputedWhisperCount: n.whisperCount ?? 0,
+        });
+        nodeRoleCache.set(roleCacheKey, roleProf);
+      }
+      const rMeta = ODIN_EPISTEMIC_ROLE_META[roleProf.epistemicRole] ?? ODIN_EPISTEMIC_ROLE_META.empirical_claim;
+      n.epistemicRole = roleProf.epistemicRole;
+      n.roleLabel = roleProf.roleLabel;
+      n.roleShortLabel = rMeta.shortLabel;
+      n.salienceScore = roleProf.salienceScore;
+      n.antonymTensionScore = roleProf.antonymTensionScore;
+      n.opposingTokens = roleProf.opposingTokens;
+      n.muninnAnnotation = roleProf.muninnAnnotation;
+      if (roleProf.tags.length > (n.tags?.length ?? 0)) {
+        n.tags = Array.from(new Set([...(n.tags ?? []), ...roleProf.tags])).slice(0, 12);
+      }
+    }
+  };
+
+  const { swarmClusters, swarmBridges, orphanCount } = computeSwarmClusters(workingNodes, workingEdges);
+
+  if (cleanExpandCluster) {
+    const clusterMeta = swarmClusters.find((c) => c.id === cleanExpandCluster) ?? null;
+    const totalCount = Math.max(1, workingNodes.length);
+    const clusterMembers = workingNodes
+      .filter((n) => n.swarmId === cleanExpandCluster)
+      .sort((a, b) => {
+        const scoreB = (b.degree || 0) * 6 + (b.swarmRole === 'hub' ? 18 : 0) + ((b.createdOrder || 0) / totalCount) * 8;
+        const scoreA = (a.degree || 0) * 6 + (a.swarmRole === 'hub' ? 18 : 0) + ((a.createdOrder || 0) / totalCount) * 8;
+        return scoreB - scoreA;
+      });
+    const sliceNodes = clusterMembers.slice(0, cleanClusterLimit);
+    enrichRolesForSlice(sliceNodes);
+    const sliceSet = new Set(sliceNodes.map((n) => n.id));
+    const sliceEdges = [];
+    for (const e of workingEdges) {
+      if (sliceSet.has(e.source) && sliceSet.has(e.target)) {
+        sliceEdges.push(e);
+      } else if ((sliceSet.has(e.source) || sliceSet.has(e.target)) && sliceEdges.length < 800) {
+        sliceEdges.push(e);
+      }
+    }
+    const expandPayload = {
+      ok: true,
+      clusterId: cleanExpandCluster,
+      cluster: clusterMeta,
+      nodes: sliceNodes,
+      edges: sliceEdges,
+      totalClusterMembers: clusterMembers.length,
+      hasMore: clusterMembers.length > sliceNodes.length,
+    };
+    cachedKnowledgeMap = { key: kmCacheKey, payload: expandPayload };
+    return expandPayload;
+  }
+
+  const totalVaultNodes = workingNodes.length;
+  const totalVaultEdges = workingEdges.length;
+  let capped = false;
+  if (cleanMaxNodes > 0 && workingNodes.length > cleanMaxNodes) {
+    capped = true;
+    const kept = [];
+    const keptIds = new Set();
+    const tryKeep = (n) => {
+      if (!n || keptIds.has(n.id)) return;
+      keptIds.add(n.id);
+      kept.push(n);
+    };
+    const rootNode = nodeMap.get(ROOT_ANCHOR_NUID);
+    if (rootNode) tryKeep(rootNode);
+    for (const cl of swarmClusters) {
+      if (kept.length >= cleanMaxNodes) break;
+      if (cl.hubNodeId) tryKeep(nodeMap.get(cl.hubNodeId));
+    }
+    if (kept.length < cleanMaxNodes) {
+      const denom = Math.max(1, workingNodes.length);
+      const ranked = workingNodes.slice().sort((a, b) => {
+        const sB = (b.degree || 0) * 6 + (b.swarmRole === 'hub' ? 18 : 0) + ((b.createdOrder || 0) / denom) * 8;
+        const sA = (a.degree || 0) * 6 + (a.swarmRole === 'hub' ? 18 : 0) + ((a.createdOrder || 0) / denom) * 8;
+        return sB - sA;
+      });
+      for (let i = 0; i < ranked.length && kept.length < cleanMaxNodes; i += 1) {
+        tryKeep(ranked[i]);
+      }
+    }
+    workingNodes = kept;
+    workingEdges = workingEdges.filter((e) => keptIds.has(e.source) && keptIds.has(e.target));
+  }
+
+  const nodes = workingNodes;
+  const cappedEdgeList = workingEdges;
+  const edgesForView = cappedEdgeList;
+  const visibleNodeMapForView = new Map(nodes.map((n) => [n.id, n]));
 
   const buildTaxonomyTree = () => {
     const childrenByParent = new Map();
@@ -3806,7 +4528,7 @@ function buildKnowledgeMapPayload({
       const vaultChildrenByParent = new Map();
       const hasVaultParent = new Set();
 
-      for (const e of edges) {
+      for (const e of edgesForView) {
         if (!vaultCardById.has(e.source) || !vaultCardById.has(e.target)) continue;
         const relLower = String(e.relation || '').toLowerCase();
         const isTaxoRel =
@@ -4054,9 +4776,9 @@ function buildKnowledgeMapPayload({
 
   // 3. Precompute Cross-SIG Chord Matrix
   const sigVolume = new Map();
-  for (const e of edges) {
-    const sSig = nodeMap.get(e.source)?.sig;
-    const tSig = nodeMap.get(e.target)?.sig;
+  for (const e of edgesForView) {
+    const sSig = visibleNodeMapForView.get(e.source)?.sig;
+    const tSig = visibleNodeMapForView.get(e.target)?.sig;
     if (!sSig || !tSig) continue;
     sigVolume.set(sSig, (sigVolume.get(sSig) ?? 0) + 1);
     sigVolume.set(tSig, (sigVolume.get(tSig) ?? 0) + 1);
@@ -4074,9 +4796,9 @@ function buildKnowledgeMapPayload({
     }));
   const domainSigSet = new Set(domains.map((d) => d.sig));
   const ribbonMap = new Map();
-  for (const e of edges) {
-    const sSig = nodeMap.get(e.source)?.sig;
-    const tSig = nodeMap.get(e.target)?.sig;
+  for (const e of edgesForView) {
+    const sSig = visibleNodeMapForView.get(e.source)?.sig;
+    const tSig = visibleNodeMapForView.get(e.target)?.sig;
     if (!sSig || !tSig || !domainSigSet.has(sSig) || !domainSigSet.has(tSig)) continue;
     const [a, b] = sSig <= tSig ? [sSig, tSig] : [tSig, sSig];
     const rKey = `${a}::${b}`;
@@ -4112,70 +4834,25 @@ function buildKnowledgeMapPayload({
     })
     .sort((a, b) => b.count - a.count);
 
-  // Enrich every Knowledge Map node with Odin's 7 native Epistemic Roles, Muninn Lid Annotation, and salience weight
-  if (nodeRoleCache.size > 25_000) {
-    nodeRoleCache.clear();
-  }
-  for (const n of nodes) {
-    if (n.kind === 'frontier') {
-      const eRole = n.whisperKind === 'contradiction' ? 'dialectical_tension' : 'epistemic_question';
-      const rMeta = ODIN_EPISTEMIC_ROLE_META[eRole] ?? ODIN_EPISTEMIC_ROLE_META.epistemic_question;
-      n.epistemicRole = eRole;
-      n.roleLabel = rMeta.label;
-      n.roleShortLabel = rMeta.shortLabel;
-      n.salienceScore = Math.max(1.5, 2.2 + Math.min(4, (n.frequency || 1) * 0.35) + (n.degree || 0) * 0.5);
-      n.antonymTensionScore = eRole === 'dialectical_tension' ? 2.0 : 0;
-      n.opposingTokens = [];
-      n.muninnAnnotation = `${n.sig} ${rMeta.shortLabel} • ${n.summary.slice(0, 72)}`;
-      continue;
-    }
-    const cardObj = n.nuid ? world.cards.get(n.nuid) : undefined;
-    const synObj = n.synsetId ? synsetById.get(n.synsetId) : undefined;
-    const roleCacheKey = `${n.id}::${cardObj?.version ?? 0}::${cardObj?.sig ?? ''}::${n.degree ?? 0}::${n.whisperCount ?? 0}::${synObj?.id ?? ''}::${synObj?.gloss?.length ?? 0}`;
-    let roleProf = nodeRoleCache.get(roleCacheKey);
-    if (!roleProf) {
-      roleProf = analyzeCognitiveNodeRole({
-        card: cardObj,
-        synset: synObj,
-        lexicon,
-        precomputedDegree: n.degree ?? 0,
-        precomputedWhisperCount: n.whisperCount ?? 0,
-      });
-      nodeRoleCache.set(roleCacheKey, roleProf);
-    }
-    const rMeta = ODIN_EPISTEMIC_ROLE_META[roleProf.epistemicRole] ?? ODIN_EPISTEMIC_ROLE_META.empirical_claim;
-    n.epistemicRole = roleProf.epistemicRole;
-    n.roleLabel = roleProf.roleLabel;
-    n.roleShortLabel = rMeta.shortLabel;
-    n.salienceScore = roleProf.salienceScore;
-    n.antonymTensionScore = roleProf.antonymTensionScore;
-    n.opposingTokens = roleProf.opposingTokens;
-    n.muninnAnnotation = roleProf.muninnAnnotation;
-    if (roleProf.tags.length > (n.tags?.length ?? 0)) {
-      n.tags = Array.from(new Set([...(n.tags ?? []), ...roleProf.tags])).slice(0, 12);
-    }
-  }
+  enrichRolesForSlice(nodes);
 
   // Discover in-house synthesizable clusters & dialectical tensions
   const rawWhispersForSynth = Array.from(world.whispers.values()).filter((w) => !w.dismissed);
+  const synthCardsSlice = capped ? visibleCards.filter((c) => visibleNodeMapForView.has(c.nuid)) : visibleCards;
   const synthesisClusters = discoverSynthesizableClusters({
-    cards: visibleCards,
+    cards: synthCardsSlice,
     links: world.links,
     whispers: rawWhispersForSynth,
     lexicon,
     maxClusters: 10,
-  }).map((cl) => {
-    const woven = synthesizeCognitiveThesisFromCluster(cl);
-    return {
-      ...cl,
-      wovenThesis: woven,
-    };
-  });
+  }).map((cl) => ({
+    ...cl,
+    wovenThesis: synthesizeCognitiveThesisFromCluster(cl),
+  }));
 
-  // Add staged synthesis proposals as emergent_thesis preview nodes & virtual bridge/tension edges
   const stagedTheses = Array.from(state.stagedSynthesisProposals.values());
   for (const st of stagedTheses) {
-    if (!nodeMap.has(st.id)) {
+    if (!visibleNodeMapForView.has(st.id)) {
       const sMeta = sigMetaFor(st.sig || 'CPT');
       const previewNode = {
         id: st.id,
@@ -4211,35 +4888,39 @@ function buildKnowledgeMapPayload({
         opposingTokens: st.tensionTokens ?? [],
         muninnAnnotation: `${sMeta.sig} Staged Thesis (${Math.round((st.confidence || 0.88) * 100)}%) • bridges ${(st.focalNodes ?? []).map((f) => f.title).join(' & ')}`,
       };
-      nodeMap.set(st.id, previewNode);
+      visibleNodeMapForView.set(st.id, previewNode);
       nodes.push(previewNode);
       for (const fn of st.focalNodes ?? []) {
-        if (nodeMap.has(fn.id)) {
-          pushEdge({
+        if (visibleNodeMapForView.has(fn.id)) {
+          const eObj = {
+            id: `km-${edgesForView.length + 1}`,
             source: st.id,
             target: fn.id,
             kind: st.kind === 'dialectical_tension' ? 'dialectical_tension' : 'synthesis_bridge',
             axis: st.kind === 'dialectical_tension' ? 'epistemic' : 'semantic',
             direction: 'forward',
             relation: 'synthesizes',
-          });
+            isSecret: false,
+          };
+          edgesForView.push(eObj);
         }
       }
     }
   }
 
-  // Also add virtual tension/bridge preview beams between top discovered cluster pairs
   for (const cl of synthesisClusters.slice(0, 6)) {
     const aId = cl.focalNodes[0]?.id;
     const bId = cl.focalNodes[1]?.id;
-    if (aId && bId && nodeMap.has(aId) && nodeMap.has(bId)) {
-      pushEdge({
+    if (aId && bId && visibleNodeMapForView.has(aId) && visibleNodeMapForView.has(bId)) {
+      edgesForView.push({
+        id: `km-${edgesForView.length + 1}`,
         source: aId,
         target: bId,
         kind: cl.kind === 'dialectical_tension' ? 'dialectical_tension' : 'synthesis_bridge',
         axis: cl.kind === 'dialectical_tension' ? 'epistemic' : 'semantic',
         direction: cl.kind === 'dialectical_tension' ? 'bidirectional' : 'forward',
         relation: cl.kind === 'dialectical_tension' ? 'dialectical_contrast' : 'resonant_bridge',
+        isSecret: false,
       });
     }
   }
@@ -4269,359 +4950,14 @@ function buildKnowledgeMapPayload({
     };
   });
 
-  const SWARM_STOPWORDS = new Set([
-    'with', 'that', 'this', 'from', 'into', 'each', 'have', 'also', 'they', 'their', 'them',
-    'which', 'when', 'where', 'what', 'your', 'more', 'than', 'some', 'such', 'only', 'very',
-    'most', 'between', 'during', 'through', 'about', 'after', 'before', 'under', 'over',
-    'other', 'these', 'those', 'there', 'here', 'many', 'much', 'used', 'using', 'uses',
-    'form', 'forms', 'part', 'parts', 'type', 'types', 'describe', 'identify', 'explain',
-    'structure', 'structures', 'system', 'systems', 'process', 'processes', 'function',
-    'functions', 'include', 'includes', 'including', 'involve', 'involves', 'component',
-    'components', 'element', 'elements', 'factor', 'factors', 'level', 'levels', 'rate',
-    'rates', 'body', 'bodies', 'area', 'areas', 'region', 'regions', 'surface', 'present',
-    'presence', 'common', 'normal', 'general', 'specific', 'primary', 'major', 'small',
-    'large', 'high', 'low', 'long', 'short', 'different', 'similar', 'several', 'various',
-    'following', 'another', 'single', 'multiple', 'double', 'main', 'basic', 'key', 'well',
-    'first', 'second', 'third', 'four', 'five', 'within', 'without', 'both', 'because',
-    'however', 'while', 'usually', 'called', 'known', 'associated', 'related', 'general_purpose',
-  ]);
-
-  const computeSwarmClusters = (allNodes, allEdges) => {
-    const extractTokens = (rawText, limit) => {
-      const out = [];
-      const matches = String(rawText || '').toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g);
-      if (!matches) return out;
-      for (const tok of matches) {
-        if (SWARM_STOPWORDS.has(tok) || /^\d+$/.test(tok)) continue;
-        if (!out.includes(tok)) {
-          out.push(tok);
-          if (out.length >= limit) break;
-        }
-      }
-      return out;
-    };
-
-    const nodeTokens = new Map();
-    const df = new Map();
-    for (const n of allNodes) {
-      const titleToks = extractTokens(n.label, 4);
-      const sumToks = extractTokens(n.summary, 6);
-      nodeTokens.set(n.id, { titleToks, sumToks });
-      const seen = new Set([...titleToks, ...sumToks]);
-      for (const tok of seen) {
-        df.set(tok, (df.get(tok) ?? 0) + 1);
-      }
-    }
-
-    // Fold regular plural tokens into singular if singular also exists in corpus
-    const normalizeTopicToken = (tok) => {
-      if (
-        tok.length >= 5 &&
-        tok.endsWith('s') &&
-        !tok.endsWith('ss') &&
-        !tok.endsWith('us') &&
-        !tok.endsWith('is')
-      ) {
-        const sing = tok.slice(0, -1);
-        if (df.has(sing)) return sing;
-      }
-      return tok;
-    };
-
-    const foldedDf = new Map();
-    for (const [tok, count] of df.entries()) {
-      const norm = normalizeTopicToken(tok);
-      foldedDf.set(norm, (foldedDf.get(norm) ?? 0) + count);
-    }
-
-    const minDf = Math.min(4, Math.max(2, Math.floor(allNodes.length / 25)));
-    const maxDf = Math.max(40, Math.floor(allNodes.length * 0.22));
-    const candidateTopics = Array.from(foldedDf.entries())
-      .filter(([, cnt]) => cnt >= minDf && cnt <= maxDf)
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 32)
-      .map(([tok]) => tok);
-    const topicSet = new Set(candidateTopics);
-
-    const assignedSwarm = new Map();
-    const assignedRole = new Map();
-    const unassigned = [];
-
-    for (const n of allNodes) {
-      if (n.id === ROOT_ANCHOR_NUID || (n.kind === 'synset' && !n.hypernymId)) {
-        assignedSwarm.set(n.id, 'swarm:core');
-        assignedRole.set(n.id, 'anchor');
-        continue;
-      }
-      const { titleToks, sumToks } = nodeTokens.get(n.id) ?? { titleToks: [], sumToks: [] };
-      const scoreByTopic = new Map();
-      for (const t of titleToks) {
-        const norm = normalizeTopicToken(t);
-        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 3);
-      }
-      for (const t of sumToks) {
-        const norm = normalizeTopicToken(t);
-        if (topicSet.has(norm)) scoreByTopic.set(norm, (scoreByTopic.get(norm) ?? 0) + 1);
-      }
-
-      let bestTopic = null;
-      let bestScore = -1;
-      let bestDf = Infinity;
-      for (const [topic, sc] of scoreByTopic.entries()) {
-        const tDf = foldedDf.get(topic) ?? Infinity;
-        if (
-          sc > bestScore ||
-          (sc === bestScore && tDf < bestDf) ||
-          (sc === bestScore && tDf === bestDf && bestTopic !== null && topic.localeCompare(bestTopic) < 0)
-        ) {
-          bestTopic = topic;
-          bestScore = sc;
-          bestDf = tDf;
-        }
-      }
-
-      if (bestTopic) {
-        assignedSwarm.set(n.id, `swarm:topic:${bestTopic}`);
-      } else {
-        unassigned.push(n);
-      }
-    }
-
-    // Propagate topic swarms 1 hop along graph edges before SIG fallback
-    if (unassigned.length > 0 && allEdges.length > 0) {
-      const adjSwarms = new Map();
-      for (const e of allEdges) {
-        const sSwarm = assignedSwarm.get(e.source);
-        const tSwarm = assignedSwarm.get(e.target);
-        if (sSwarm && sSwarm.startsWith('swarm:topic:')) {
-          let list = adjSwarms.get(e.target);
-          if (!list) {
-            list = [];
-            adjSwarms.set(e.target, list);
-          }
-          list.push(sSwarm);
-        }
-        if (tSwarm && tSwarm.startsWith('swarm:topic:')) {
-          let list = adjSwarms.get(e.source);
-          if (!list) {
-            list = [];
-            adjSwarms.set(e.source, list);
-          }
-          list.push(tSwarm);
-        }
-      }
-      for (const n of unassigned) {
-        const votes = adjSwarms.get(n.id);
-        if (votes && votes.length > 0) {
-          const counts = new Map();
-          for (const sw of votes) counts.set(sw, (counts.get(sw) ?? 0) + 1);
-          let win = votes[0];
-          let winCount = 0;
-          for (const [sw, cnt] of counts.entries()) {
-            if (cnt > winCount || (cnt === winCount && sw.localeCompare(win) < 0)) {
-              win = sw;
-              winCount = cnt;
-            }
-          }
-          assignedSwarm.set(n.id, win);
-        } else {
-          assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
-        }
-      }
-    } else {
-      for (const n of unassigned) {
-        assignedSwarm.set(n.id, `swarm:sig:${n.sig || 'CPT'}`);
-      }
-    }
-
-    const groups = new Map();
-    for (const n of allNodes) {
-      const swId = assignedSwarm.get(n.id) || `swarm:sig:${n.sig || 'CPT'}`;
-      let members = groups.get(swId);
-      if (!members) {
-        members = [];
-        groups.set(swId, members);
-      }
-      members.push(n);
-    }
-
-    const topicGroups = [];
-    const fallbackGroups = [];
-    let coreGroup = null;
-    for (const [swId, members] of groups.entries()) {
-      if (swId === 'swarm:core') coreGroup = { id: swId, members };
-      else if (swId.startsWith('swarm:topic:')) topicGroups.push({ id: swId, members });
-      else fallbackGroups.push({ id: swId, members });
-    }
-    topicGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
-    fallbackGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
-
-    const layoutClusters = [];
-    const pushCluster = (swId, members, anchorX, anchorY) => {
-      const wellRadius =
-        swId === 'swarm:core'
-          ? Math.max(96, Math.min(220, 60 + Math.sqrt(members.length) * 14))
-          : Math.max(70, Math.min(265, 42 + Math.sqrt(members.length) * 13));
-
-      let label = 'Core Anchors';
-      if (swId.startsWith('swarm:topic:')) {
-        const rawTopic = swId.slice('swarm:topic:'.length);
-        label = rawTopic.charAt(0).toUpperCase() + rawTopic.slice(1);
-      } else if (swId.startsWith('swarm:sig:')) {
-        const rawSig = swId.slice('swarm:sig:'.length);
-        label = `${rawSig} • ${sigMetaFor(rawSig).sigLabel}`;
-      }
-
-      // Deterministic hub selection: highest degree, then shortest clean label, then id
-      let hubNode = members[0];
-      const catCounts = new Map();
-      const sigCounts = new Map();
-      let connectedCount = 0;
-      let orphanCountForCluster = 0;
-      let whisperCount = 0;
-
-      for (const m of members) {
-        catCounts.set(m.category, (catCounts.get(m.category) ?? 0) + 1);
-        sigCounts.set(m.sig, (sigCounts.get(m.sig) ?? 0) + 1);
-        if ((m.degree || 0) > 0) connectedCount += 1;
-        else orphanCountForCluster += 1;
-        whisperCount += m.whisperCount || 0;
-        if (
-          (m.degree || 0) > (hubNode.degree || 0) ||
-          ((m.degree || 0) === (hubNode.degree || 0) &&
-            (m.label.length < hubNode.label.length ||
-              (m.label.length === hubNode.label.length && m.id.localeCompare(hubNode.id) < 0)))
-        ) {
-          hubNode = m;
-        }
-      }
-
-      let dominantCategory = 'General Purpose';
-      let bestCat = -1;
-      for (const [cat, cnt] of catCounts.entries()) {
-        if (cnt > bestCat) {
-          bestCat = cnt;
-          dominantCategory = cat;
-        }
-      }
-      let dominantSig = 'CPT';
-      let bestSig = -1;
-      for (const [sig, cnt] of sigCounts.entries()) {
-        if (cnt > bestSig) {
-          bestSig = cnt;
-          dominantSig = sig;
-        }
-      }
-
-      for (const m of members) {
-        m.swarmId = swId;
-        m.swarmLabel = label;
-        m.anchorX = anchorX;
-        m.anchorY = anchorY;
-        m.wellRadius = wellRadius;
-        if (assignedRole.get(m.id) === 'anchor') {
-          m.swarmRole = 'anchor';
-        } else if (m.id === hubNode.id) {
-          m.swarmRole = 'hub';
-        } else if ((m.degree || 0) === 0 && (m.hasTbd || m.isStub)) {
-          m.swarmRole = 'fringe';
-        } else {
-          m.swarmRole = 'member';
-        }
-      }
-
-      layoutClusters.push({
-        id: swId,
-        label,
-        kind: swId === 'swarm:core' ? 'core' : swId.startsWith('swarm:topic:') ? 'topic' : 'sig',
-        dominantSig,
-        dominantCategory,
-        anchorX: Math.round(anchorX * 10) / 10,
-        anchorY: Math.round(anchorY * 10) / 10,
-        wellRadius: Math.round(wellRadius),
-        memberCount: members.length,
-        connectedCount,
-        orphanCount: orphanCountForCluster,
-        whisperCount,
-        hubNodeId: hubNode?.id ?? null,
-        hubLabel: hubNode?.label ?? label,
-      });
-    };
-
-    if (coreGroup) {
-      pushCluster(coreGroup.id, coreGroup.members, 0, 0);
-    }
-    let maxTopicRadius = 380;
-    const goldenAngle = 2.399963229728653;
-    topicGroups.forEach((grp, idx) => {
-      const ang = idx * goldenAngle;
-      const r = 420 + Math.sqrt(idx + 1) * 300;
-      if (r > maxTopicRadius) maxTopicRadius = r;
-      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
-    });
-    fallbackGroups.forEach((grp, idx) => {
-      const ang = (idx + 0.5) * goldenAngle;
-      const r = maxTopicRadius + 340 + Math.sqrt(idx + 1) * 210;
-      pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
-    });
-
-    layoutClusters.sort((a, b) => b.memberCount - a.memberCount || a.label.localeCompare(b.label));
-
-    // Aggregate Physarum-like inter-swarm bridge arteries
-    const bridgeMap = new Map();
-    for (const e of allEdges) {
-      const sNode = nodeMap.get(e.source);
-      const tNode = nodeMap.get(e.target);
-      const sSw = sNode?.swarmId;
-      const tSw = tNode?.swarmId;
-      if (!sSw || !tSw || sSw === tSw) continue;
-      const [a, b] = sSw <= tSw ? [sSw, tSw] : [tSw, sSw];
-      const key = `${a}::${b}`;
-      let rec = bridgeMap.get(key);
-      if (!rec) {
-        rec = { sourceSwarmId: a, targetSwarmId: b, weight: 0, axisCounts: {}, sampleRelations: [] };
-        bridgeMap.set(key, rec);
-      }
-      rec.weight += 1;
-      rec.axisCounts[e.axis] = (rec.axisCounts[e.axis] ?? 0) + 1;
-      if (rec.sampleRelations.length < 3 && !rec.sampleRelations.includes(e.relation)) {
-        rec.sampleRelations.push(e.relation);
-      }
-    }
-    const swarmBridges = Array.from(bridgeMap.values())
-      .map((b) => {
-        let dominantAxis = 'associative';
-        let best = -1;
-        for (const [ax, cnt] of Object.entries(b.axisCounts)) {
-          if (cnt > best) {
-            best = cnt;
-            dominantAxis = ax;
-          }
-        }
-        return {
-          sourceSwarmId: b.sourceSwarmId,
-          targetSwarmId: b.targetSwarmId,
-          weight: b.weight,
-          axis: dominantAxis,
-          sampleRelations: b.sampleRelations,
-        };
-      })
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 80);
-
-    let orphanCount = 0;
-    for (const n of allNodes) {
-      if ((n.degree || 0) === 0) orphanCount += 1;
-    }
-
-    return { swarmClusters: layoutClusters, swarmBridges, orphanCount };
-  };
-
-  const { swarmClusters, swarmBridges, orphanCount } = computeSwarmClusters(nodes, edges);
-
   const summary = {
     totalNodes: nodes.length,
-    totalEdges: edges.length,
+    totalEdges: edgesForView.length,
+    totalVaultNodes,
+    totalVaultEdges,
+    capped,
+    visibleNodes: nodes.length,
+    maxNodes: cleanMaxNodes,
     cardCount: nodes.filter((n) => n.kind === 'card').length,
     synsetCount: nodes.filter((n) => n.kind === 'synset').length,
     hybridCount: nodes.filter((n) => n.kind === 'hybrid').length,
@@ -4633,7 +4969,7 @@ function buildKnowledgeMapPayload({
     orphanCount,
     sealedCount: nodes.filter((n) => n.boundaryState === 'sealed' || n.boundaryState === 'isolated').length,
     whisperNodesCount: nodes.filter((n) => n.whisperCount > 0).length,
-    avgDegree: nodes.length > 0 ? Math.round((edges.length * 20) / nodes.length) / 10 : 0,
+    avgDegree: nodes.length > 0 ? Math.round((edgesForView.length * 20) / nodes.length) / 10 : 0,
     observer,
     role,
     scope: cleanScope,
@@ -4642,7 +4978,7 @@ function buildKnowledgeMapPayload({
   const resultPayload = {
     summary,
     nodes,
-    edges,
+    edges: edgesForView,
     swarmClusters,
     swarmBridges,
     taxonomyTree: buildTaxonomyTree(),
@@ -8723,6 +9059,7 @@ const server = http.createServer(async (req, res) => {
         state.focalNuid = body.focalNuid.trim();
       }
       if (rejectIfJobActive(res)) return;
+      const wantLightweight = body.lightweight === true || body.includeState === false;
       const ingestResult = await runIngestion(rawText, {
         actor: observer,
         sourceDoc,
@@ -8735,7 +9072,11 @@ const server = http.createServer(async (req, res) => {
         harvestTbdFieldWhispers(observer, role, 10);
         persistPersonalVault();
       }
-      sendJson(res, 200, { ingestResult, ...buildStatePayload(observer, role) });
+      if (wantLightweight) {
+        sendJson(res, 200, { ok: true, ingestResult, ...buildCompactIngestState(observer, role) });
+      } else {
+        sendJson(res, 200, { ingestResult, ...buildStatePayload(observer, role) });
+      }
       return;
     }
 
@@ -9047,6 +9388,9 @@ const server = http.createServer(async (req, res) => {
       const includeWhispers = url.searchParams.get('includeWhispers') !== 'false';
       const includeMeronyms = url.searchParams.get('includeMeronyms') !== 'false';
       const includeSynonyms = url.searchParams.get('includeSynonyms') === 'true';
+      const maxNodes = Number(url.searchParams.get('maxNodes') ?? '0') || 0;
+      const expandCluster = url.searchParams.get('expandCluster') ?? '';
+      const clusterLimit = Number(url.searchParams.get('clusterLimit') ?? '250') || 250;
       sendJson(
         res,
         200,
@@ -9057,6 +9401,9 @@ const server = http.createServer(async (req, res) => {
           includeWhispers,
           includeMeronyms,
           includeSynonyms,
+          maxNodes,
+          expandCluster,
+          clusterLimit,
         }),
       );
       return;
@@ -11343,9 +11690,38 @@ const server = http.createServer(async (req, res) => {
         message: `Loading ${Math.min(files.length, 20)} file(s)`,
       });
       let loadStopped = false;
+      const wantLightweightFiles = body.lightweight === true || body.includeState === false;
       const batchId = `file-load-${Date.now().toString(36)}`;
       const loadedFiles = [];
       const createdNuids = [];
+      const queuedFileCards = new Set();
+      const queuedFileLinks = new Set();
+      const emitLoadedGraphDelta = () => {
+        const cards = [];
+        for (const cn of createdNuids) {
+          if (queuedFileCards.has(cn)) continue;
+          const cardObj = world.cards.get(cn);
+          const liveNode = toLiveGraphCardNode(cardObj);
+          if (liveNode) {
+            queuedFileCards.add(cn);
+            cards.push(liveNode);
+          }
+        }
+        const links = [];
+        for (const l of world.links) {
+          if (!queuedFileLinks.has(l.id) && (queuedFileCards.has(l.sourceNuid) || queuedFileCards.has(l.targetNuid))) {
+            const liveEdge = toLiveGraphEdge(l);
+            if (liveEdge) {
+              queuedFileLinks.add(l.id);
+              links.push(liveEdge);
+            }
+          }
+        }
+        if (cards.length > 0 || links.length > 0) {
+          queueGraphItems(loadJob, { cards, links });
+          flushGraphBatch(loadJob, true);
+        }
+      };
       const world = state.engine.store.getWorld('default');
 
       for (const f of files.slice(0, 20)) {
@@ -11666,6 +12042,7 @@ const server = http.createServer(async (req, res) => {
           conceptsCommitted: loreConceptsCount,
         });
         harvestWhispersFromText(text, { targetNuid: nuid, maxNew: 12, observer });
+        emitLoadedGraphDelta();
       }
       harvestTbdFieldWhispers(observer, role, 10);
 
@@ -11678,14 +12055,26 @@ const server = http.createServer(async (req, res) => {
           ? `File load stopped after ${loadedFiles.length} file(s). Finished files were kept.`
           : `Loaded ${loadedFiles.filter((l) => l.ok).length} file(s).`,
       });
-      sendJson(res, 200, {
-        ok: true,
-        batchId,
-        loadedFiles,
-        createdNuids,
-        stopped: loadStopped,
-        state: buildStatePayload(observer, role),
-      });
+      if (wantLightweightFiles) {
+        sendJson(res, 200, {
+          ok: true,
+          batchId,
+          loadedFiles,
+          createdNuids,
+          stopped: loadStopped,
+          lightweight: true,
+          compactState: buildCompactIngestState(observer, role),
+        });
+      } else {
+        sendJson(res, 200, {
+          ok: true,
+          batchId,
+          loadedFiles,
+          createdNuids,
+          stopped: loadStopped,
+          state: buildStatePayload(observer, role),
+        });
+      }
       return;
     }
 

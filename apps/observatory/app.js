@@ -469,6 +469,51 @@ async function api(path, method = 'GET', body = null) {
   return data;
 }
 
+// State Hydration Helpers (Light + Full)
+let appStateNeedsRefresh = false;
+
+function applyLightweightIngestSummary(compact) {
+  if (!compact || typeof compact !== 'object') return;
+  appStateNeedsRefresh = true;
+  const totalCards = compact.systemHealth?.totalCards ?? compact.vaultStatus?.cards;
+  const totalLinks = compact.systemHealth?.totalLinks ?? compact.vaultStatus?.links;
+  if (totalCards !== undefined) {
+    const cEl = document.getElementById('metric-cards');
+    if (cEl) cEl.textContent = `Cards: ${totalCards}`;
+  }
+  if (totalLinks !== undefined) {
+    const lEl = document.getElementById('metric-links');
+    if (lEl) lEl.textContent = `Links: ${totalLinks}`;
+  }
+  if (compact.tick !== undefined) {
+    const tEl = document.getElementById('metric-tick');
+    if (tEl) tEl.textContent = `Tick: ${compact.tick}`;
+  }
+  if (compact.canonicalHash) {
+    const hEl = document.getElementById('metric-hash');
+    if (hEl) hEl.textContent = `Canon: ${String(compact.canonicalHash).slice(0, 8)}`;
+  }
+  const vEl = document.getElementById('metric-vault');
+  if (vEl && compact.vaultStatus) {
+    const wsName = compact.activeWorkspace?.name || 'Default Canon Vault';
+    vEl.textContent = `Vault: ${wsName} (${compact.vaultStatus.cards})`;
+    vEl.className = `pill ${compact.vaultStatus.exists ? 'safe' : 'cyan'} clickable`;
+  }
+  if (compact.compression) {
+    const mcEl = document.getElementById('metric-compression');
+    if (mcEl) {
+      mcEl.textContent = `Tokens: ${compact.compression.loreScriptTokens} vs ${compact.compression.rawTokens} (-${compact.compression.tokenSavingsPct}%)`;
+    }
+  }
+  if (appState) {
+    if (compact.canonicalHash) appState.canonicalHash = compact.canonicalHash;
+    if (compact.tick !== undefined) appState.tick = compact.tick;
+    if (compact.stage) appState.stage = compact.stage;
+    if (compact.compression) appState.compression = compact.compression;
+    if (compact.vaultStatus) appState.vaultStatus = compact.vaultStatus;
+  }
+}
+
 // ── Navigation & Workspace Switching ─────────────────────────────────────────
 
 function switchWorkspace(name) {
@@ -479,6 +524,13 @@ function switchWorkspace(name) {
   document.querySelectorAll('.workspace').forEach((sec) => {
     sec.classList.toggle('active', sec.id === `ws-${name}`);
   });
+  if (appStateNeedsRefresh && name !== 'kmap') {
+    appStateNeedsRefresh = false;
+    api('/api/state')
+      .then((st) => applyState(st, false))
+      .catch(() => { });
+    return;
+  }
   if (appState) {
     renderActiveWorkspace();
   }
@@ -3223,17 +3275,34 @@ document.getElementById('btn-ingest').addEventListener('click', (e) =>
       return;
     }
     const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
-    const res = await api('/api/ingest', 'POST', { rawText, focalNuid });
-    applyState(res, true);
-    if (res.ingestResult?.stopped) {
-      showToast(
-        'Ingest Stopped',
-        'warn',
-        res.ingestResult.rolledBack ? 'Stopped early. Partial batch rolled back cleanly.' : 'Stopped early.',
-      );
-      return;
+    switchWorkspace('kmap');
+    window.OdinKnowledgeMap?.beginLiveIngest?.({ label: 'Ingesting text...' });
+    try {
+      const res = await api('/api/ingest', 'POST', { rawText, focalNuid, lightweight: true });
+      if (res.lightweight) {
+        applyLightweightIngestSummary(res);
+      } else {
+        applyState(res, true);
+      }
+      window.OdinKnowledgeMap?.endLiveIngest?.({
+        completed: !res.ingestResult?.stopped,
+        stopped: Boolean(res.ingestResult?.stopped),
+        rolledBack: Boolean(res.ingestResult?.rolledBack),
+        ingestResult: res.ingestResult,
+      });
+      if (res.ingestResult?.stopped) {
+        showToast(
+          'Ingest Stopped',
+          'warn',
+          res.ingestResult.rolledBack ? 'Stopped early. Partial batch rolled back cleanly.' : 'Stopped early.',
+        );
+        return;
+      }
+      showToast('Knowledge Ingested', 'ok', `${res.ingestResult?.createdNuids?.length ?? 0} new cards, ${res.ingestResult?.linkedSvoCount ?? 0} SVO links`);
+    } catch (err) {
+      window.OdinKnowledgeMap?.endLiveIngest?.({ stopped: true, rolledBack: false });
+      throw err;
     }
-    showToast('Knowledge Ingested', 'ok', `${res.ingestResult?.createdNuids?.length ?? 0} new cards, ${res.ingestResult?.linkedSvoCount ?? 0} SVO links`);
   }),
 );
 
@@ -3925,16 +3994,31 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
     }
     const { observer, role } = getObserverParams();
     const deepLmExtract = Boolean(document.getElementById('chat-deep-lm-extract')?.checked);
-    const res = await api('/api/files/load', 'POST', {
-      files: payloadFiles,
-      observer,
-      role,
-      deepLmExtract,
-      loopbackUrl: loopbackConfig.useLoopback ? loopbackConfig.endpointUrl : '',
-      apiFormat: loopbackConfig.apiFormat,
-      model: loopbackConfig.modelName,
-    });
+    switchWorkspace('kmap');
+    window.OdinKnowledgeMap?.beginLiveIngest?.({ label: `Loading ${payloadFiles.length} file(s)...` });
+    let res;
+    try {
+      res = await api('/api/files/load', 'POST', {
+        files: payloadFiles,
+        observer,
+        role,
+        deepLmExtract,
+        lightweight: true,
+        loopbackUrl: loopbackConfig.useLoopback ? loopbackConfig.endpointUrl : '',
+        apiFormat: loopbackConfig.apiFormat,
+        model: loopbackConfig.modelName,
+      });
+    } catch (err) {
+      window.OdinKnowledgeMap?.endLiveIngest?.({ stopped: true, rolledBack: false });
+      throw err;
+    }
     if (res.state) applyState(res.state);
+    else if (res.compactState) applyLightweightIngestSummary(res.compactState);
+    window.OdinKnowledgeMap?.endLiveIngest?.({
+      completed: !res.stopped,
+      stopped: Boolean(res.stopped),
+      rolledBack: false,
+    });
     refreshPantheonAndHeap();
     const summaryEl = document.getElementById('chat-loaded-files-summary');
     if (summaryEl) {
@@ -5709,11 +5793,10 @@ function renderJobProgress(job) {
   }
 }
 
-document.getElementById('btn-stop-active-job')?.addEventListener('click', async () => {
-  const btn = document.getElementById('btn-stop-active-job');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Stopping...';
+async function requestStopRunningJobFromUi(triggerBtn = null) {
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Stopping...';
   }
   try {
     const res = await api('/api/jobs/stop', 'POST', {});
@@ -5722,6 +5805,19 @@ document.getElementById('btn-stop-active-job')?.addEventListener('click', async 
   } catch {
     // Error toast is handled by api()
   }
+}
+
+document.getElementById('btn-watch-live-map')?.addEventListener('click', () => {
+  switchWorkspace('kmap');
+  window.OdinKnowledgeMap?.beginLiveIngest?.({ label: 'Live Knowledge Map' });
+});
+
+document.getElementById('btn-stop-active-job')?.addEventListener('click', () => {
+  requestStopRunningJobFromUi(document.getElementById('btn-stop-active-job'));
+});
+
+document.getElementById('kmap-live-stop-btn')?.addEventListener('click', () => {
+  requestStopRunningJobFromUi(document.getElementById('kmap-live-stop-btn'));
 });
 
 if (typeof EventSource !== 'undefined') {
@@ -5730,6 +5826,13 @@ if (typeof EventSource !== 'undefined') {
     try {
       const snapshot = JSON.parse(event.data);
       renderJobProgress(snapshot);
+      if (snapshot.type === 'graph_batch') {
+        window.OdinKnowledgeMap?.appendLiveGraphBatch?.(snapshot);
+      } else if (snapshot.active && (snapshot.kind === 'ingest' || snapshot.kind === 'files')) {
+        window.OdinKnowledgeMap?.updateLiveIngestStatus?.(snapshot);
+      } else if (!snapshot.active && (snapshot.phase === 'completed' || snapshot.phase === 'stopped' || snapshot.phase === 'failed')) {
+        window.OdinKnowledgeMap?.endLiveIngest?.(snapshot);
+      }
     } catch {
       // ignore malformed keep-alive/frame
     }

@@ -1369,6 +1369,26 @@ button.is-loading {
   overflow: hidden;
 }
 
+.kmap-live-banner {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 11px;
+  background: rgba(11, 18, 32, 0.88);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+  pointer-events: auto;
+}
+
 #kmap-canvas {
   position: absolute;
   inset: 0;
