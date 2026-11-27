@@ -18,13 +18,18 @@
       </div>
 
       <nav class="nav-tabs" aria-label="Observatory Workspaces">
-        <button class="nav-tab active" data-workspace="brain">Brain &amp; Organs</button>
+        <button class="nav-tab kmap-tab active" data-workspace="kmap">Knowledge Map</button>
         <button class="nav-tab" data-workspace="chat">Chat &amp; Files</button>
-        <button class="nav-tab ygg-tab" data-workspace="yggdrasil">Yggdrasil Lexicon &amp; Import</button>
-        <button class="nav-tab kmap-tab" data-workspace="kmap">Knowledge Map</button>
-        <button class="nav-tab" data-workspace="workbench">Box &amp; Lid Core</button>
-        <button class="nav-tab" data-workspace="graphwalks">Benchmarks &amp; GraphWalks</button>
-        <button class="nav-tab" data-workspace="monitor">Vault, Refinery &amp; Tests</button>
+        <button class="nav-tab" data-workspace="workbench">Cards (Box &amp; Lid)</button>
+        <button class="nav-tab ygg-tab" data-workspace="yggdrasil">Lexicon &amp; Import</button>
+        <div class="nav-advanced-group">
+          <button id="btn-nav-advanced" type="button" class="nav-tab nav-advanced-btn" aria-expanded="false" aria-controls="nav-advanced-menu">Advanced ▾</button>
+          <div id="nav-advanced-menu" class="nav-advanced-menu" style="display:none;" role="menu">
+            <button type="button" class="nav-tab nav-dropdown-item" data-workspace="brain" role="menuitem">Brain &amp; Organs</button>
+            <button type="button" class="nav-tab nav-dropdown-item" data-workspace="graphwalks" role="menuitem">Benchmarks &amp; GraphWalks</button>
+            <button type="button" class="nav-tab nav-dropdown-item" data-workspace="monitor" role="menuitem">Vault, Refinery &amp; Tests</button>
+          </div>
+        </div>
       </nav>
 
       <div class="topbar-metrics">
@@ -126,8 +131,8 @@
     </section>
 
     <main class="workspace-container">
-      <!-- ── WORKSPACE 1: BRAIN & ORGANS ── -->
-      <section id="ws-brain" class="workspace active">
+      <!-- ── WORKSPACE: BRAIN & ORGANS (ADVANCED) ── -->
+      <section id="ws-brain" class="workspace">
         <div class="main-grid">
           <div class="brain-stage">
             <div class="stage-hud">
@@ -314,32 +319,36 @@
               <a href="/api/refinery/download" class="pill gold" style="font-size:10px; text-decoration:none; align-self:flex-start;">Download Refinery JSONL</a>
             </div>
 
-            <div class="panel-card">
-              <span class="panel-title">Valkyrie Goal-Bound Fork</span>
-              <div class="muted" style="font-size:11px;">Speculatively test candidate field writes against Huginn/Heimdall boundaries before merging into canon.</div>
-              <select id="fork-focal-select" style="width:100%;" title="Target Card for Valkyrie Fork"></select>
-              <input id="fork-goal-input" type="text" placeholder="Fork goal (e.g. Stabilize node parameters)" style="width:100%;" />
-              <input id="fork-forbidden-input" type="text" placeholder="Forbidden fields (comma-separated, auto-detected from hidden meta)" style="width:100%;" />
-              <textarea id="fork-writes-input" rows="2" placeholder="Optional proposed writes (key=value per line)"></textarea>
-              <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
-              <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
-            </div>
-
-            <div class="panel-card">
-              <span class="panel-title">LoreScript v5.0 Thinking Tree &amp; Skill Lab</span>
-              <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, typed edges, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
-              <div class="row" style="flex-wrap:wrap; gap:4px;">
-                <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
-                <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
-                <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
+            <details class="panel-card advanced-details">
+              <summary class="panel-title" style="cursor:pointer;">Valkyrie Goal-Bound Fork</summary>
+              <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+                <div class="muted" style="font-size:11px;">Speculatively test candidate field writes against Huginn/Heimdall boundaries before merging into canon.</div>
+                <select id="fork-focal-select" style="width:100%;" title="Target Card for Valkyrie Fork"></select>
+                <input id="fork-goal-input" type="text" placeholder="Fork goal (e.g. Stabilize node parameters)" style="width:100%;" />
+                <input id="fork-forbidden-input" type="text" placeholder="Forbidden fields (comma-separated, auto-detected from hidden meta)" style="width:100%;" />
+                <textarea id="fork-writes-input" rows="2" placeholder="Optional proposed writes (key=value per line)"></textarea>
+                <button id="chat-btn-valkyrie-fork" class="gold">Run Valkyrie Fork</button>
+                <pre id="chat-fork-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
               </div>
-              <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
-              <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
-              <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
-              <button id="ls-lab-run" class="emerald">Compile &amp; Execute LoreScript</button>
-              <div id="ls-lab-links" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
-              <pre id="ls-lab-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
-            </div>
+            </details>
+
+            <details class="panel-card advanced-details">
+              <summary class="panel-title" style="cursor:pointer;">LoreScript v5.0 Thinking Tree &amp; Skill Lab</summary>
+              <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+                <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, typed edges, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
+                <div class="row" style="flex-wrap:wrap; gap:4px;">
+                  <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
+                  <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
+                  <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
+                </div>
+                <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
+                <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
+                <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
+                <button id="ls-lab-run" class="emerald">Compile &amp; Execute LoreScript</button>
+                <div id="ls-lab-links" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+                <pre id="ls-lab-output" class="code telemetry-block" style="display:none; max-height:220px; overflow:auto; font-size:11px;"></pre>
+              </div>
+            </details>
           </aside>
 
           <div class="panel-card" style="display:flex; flex-direction:column; height:100%; min-height:520px; gap:10px;">
@@ -819,10 +828,23 @@
         </div>
       </section>
 
-      <!-- ── WORKSPACE 3K: INTERACTIVE KNOWLEDGE MAP & MULTI-LENS GRAPH VISUALIZER ── -->
-      <section id="ws-kmap" class="workspace">
+      <!-- ── WORKSPACE 1: KNOWLEDGE MAP, CARDS & SEARCH (KNOWLEDGE-FIRST) ── -->
+      <section id="ws-kmap" class="workspace active">
         <div class="kmap-layout">
           <aside class="pane-scroll kmap-sidebar">
+            <div class="panel-card" id="kmap-cards-browser">
+              <div class="panel-header">
+                <span class="panel-title">Vault Cards &amp; Quick Search</span>
+                <span id="kmap-cards-count" class="pill cyan" style="font-size:10px;">0</span>
+              </div>
+              <input id="kmap-cards-search" type="search" placeholder="Search cards by title, NUID, or tag..." style="width:100%;" />
+              <div id="kmap-cards-list" class="kmap-quick-card-list"></div>
+              <div class="row" style="gap:6px; justify-content:space-between;">
+                <button id="kmap-cards-more" class="sm" type="button" style="display:none;">Load more cards</button>
+                <button id="kmap-btn-goto-chat" class="sm gold" type="button">Ask / Chat &rarr;</button>
+              </div>
+            </div>
+
             <div class="panel-card">
               <div class="panel-header">
                 <span class="panel-title">Visualization Lens</span>

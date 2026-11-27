@@ -2,9 +2,9 @@
 // @intent: Client controller for Odin Hlidskjalf Knowledge Studio, Yggdrasil Lexicon & Import Studio, Box & Lid Workbench, Training Refinery, and AI Diagnostics.
 
 let appState = null;
-let activeWorkspace = 'brain';
+let activeWorkspace = 'kmap';
 let activeYggSub = 'lexicon';
-let activeTab = 'brain';
+let activeTab = 'kmap';
 let selectedNode = 'norn';
 
 const yggQueue = [];
@@ -518,9 +518,17 @@ function applyLightweightIngestSummary(compact) {
 
 function switchWorkspace(name) {
   activeWorkspace = name;
-  document.querySelectorAll('.nav-tab').forEach((btn) => {
+  const advWorkspaces = ['brain', 'graphwalks', 'monitor'];
+  document.querySelectorAll('.nav-tab[data-workspace]').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-workspace') === name);
   });
+  const advBtn = document.getElementById('btn-nav-advanced');
+  if (advBtn) {
+    advBtn.classList.toggle('active', advWorkspaces.includes(name));
+    advBtn.setAttribute('aria-expanded', 'false');
+  }
+  const advMenu = document.getElementById('nav-advanced-menu');
+  if (advMenu) advMenu.style.display = 'none';
   document.querySelectorAll('.workspace').forEach((sec) => {
     sec.classList.toggle('active', sec.id === `ws-${name}`);
   });
@@ -536,10 +544,33 @@ function switchWorkspace(name) {
   }
 }
 
-document.querySelectorAll('.nav-tab').forEach((btn) => {
+document.querySelectorAll('.nav-tab[data-workspace]').forEach((btn) => {
   btn.addEventListener('click', () => {
     switchWorkspace(btn.getAttribute('data-workspace'));
   });
+});
+
+document.getElementById('btn-nav-advanced')?.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  const menu = document.getElementById('nav-advanced-menu');
+  const btn = ev.currentTarget;
+  if (!menu) return;
+  const opening = menu.style.display === 'none' || menu.style.display === '';
+  menu.style.display = opening ? 'flex' : 'none';
+  btn?.setAttribute('aria-expanded', opening ? 'true' : 'false');
+});
+
+document.addEventListener('click', (ev) => {
+  const menu = document.getElementById('nav-advanced-menu');
+  const group = ev.target?.closest?.('.nav-advanced-group');
+  if (menu && !group && menu.style.display !== 'none') {
+    menu.style.display = 'none';
+    document.getElementById('btn-nav-advanced')?.setAttribute('aria-expanded', 'false');
+  }
+});
+
+document.getElementById('kmap-btn-goto-chat')?.addEventListener('click', () => {
+  switchWorkspace('chat');
 });
 
 document.getElementById('metric-errors').addEventListener('click', () => {
@@ -659,8 +690,10 @@ function computeHeapDisplay(heapUsedMB, heapCapMB) {
 }
 
 function renderTopMetrics(st) {
-  document.getElementById('metric-cards').textContent = `Cards: ${st.systemHealth?.totalCards ?? st.cards?.length ?? 0}`;
-  document.getElementById('metric-links').textContent = `Links: ${st.systemHealth?.totalLinks ?? st.links?.length ?? 0}`;
+  const totalCardNum = st.totalVisibleCards ?? st.systemHealth?.totalCards ?? st.vaultStatus?.cards ?? st.cards?.length ?? 0;
+  const totalLinkNum = st.totalVisibleLinks ?? st.systemHealth?.totalLinks ?? st.vaultStatus?.links ?? st.links?.length ?? 0;
+  document.getElementById('metric-cards').textContent = `Cards: ${totalCardNum}`;
+  document.getElementById('metric-links').textContent = `Links: ${totalLinkNum}`;
   document.getElementById('metric-tick').textContent = `Tick: ${st.tick}`;
   document.getElementById('metric-hash').textContent = `Canon: ${st.canonicalHash.slice(0, 8)}`;
 
@@ -731,7 +764,7 @@ function renderGraph(st) {
   populateFocalCardSelect(document.getElementById('brain-focal-select'), st.cards, st.scenario?.focalNuid);
 
   const synCount = st.vaultStatus?.yggdrasilSynsets ?? 0;
-  const totalCards = st.cards?.length ?? 0;
+  const totalCards = st.totalVisibleCards ?? st.vaultStatus?.cards ?? st.cards?.length ?? 0;
   document.getElementById('sub-yggdrasil').textContent = `${synCount} syn • ${totalCards} cards`;
 
   const sigTypes = Object.keys(st.sigDistribution ?? {}).length;
@@ -1944,8 +1977,11 @@ function renderWorkbenchWorkspace(st) {
     });
   });
 
+  const totalCardCount = st.totalVisibleCards ?? st.vaultStatus?.cards ?? st.cards?.length ?? 0;
   const q = wbState.search.trim().toLowerCase();
-  const filteredCards = (st.cards ?? []).filter((c) => {
+  const useRemotePaged = Boolean(st.cardsTruncated) && Array.isArray(wbState.pagedCards);
+  const sourceCards = useRemotePaged ? wbState.pagedCards : (st.cards ?? []);
+  const filteredCards = sourceCards.filter((c) => {
     if (wbState.sigFilter !== 'ALL' && c.sig !== wbState.sigFilter) return false;
     if (!q) return true;
     return (
@@ -1956,7 +1992,12 @@ function renderWorkbenchWorkspace(st) {
     );
   });
 
-  document.getElementById('wb-card-count').textContent = `${filteredCards.length}/${(st.cards ?? []).length}`;
+  if (st.cardsTruncated && wbState.lastRemoteKey !== `${wbState.sigFilter}::${q}::${st.canonicalHash}`) {
+    loadWorkbenchPagedCards(st);
+  }
+
+  const matchedDisplay = useRemotePaged ? (wbState.remoteMatched ?? filteredCards.length) : filteredCards.length;
+  document.getElementById('wb-card-count').textContent = `${matchedDisplay}/${totalCardCount}`;
   const listEl = document.getElementById('wb-card-list');
   const WB_LIST_CAP = 200;
   let visibleWbCards = filteredCards.slice(0, WB_LIST_CAP);
@@ -3010,6 +3051,7 @@ function renderActiveWorkspace() {
   } else if (activeWorkspace === 'yggdrasil') {
     switchYggSubtab(activeYggSub);
   } else if (activeWorkspace === 'kmap') {
+    renderKmapCardsBrowser(appState);
     window.OdinKnowledgeMap?.onActivate?.(appState);
   } else if (activeWorkspace === 'workbench') {
     renderWorkbenchWorkspace(appState);
@@ -3026,12 +3068,146 @@ function applyState(st, animate = false) {
   if (document.activeElement !== document.getElementById('raw-input') && st.rawText) {
     document.getElementById('raw-input').value = st.rawText;
   }
-  renderGraph(st);
-  renderInspector(st);
-  if (activeWorkspace !== 'brain') {
-    renderActiveWorkspace();
-  }
+  renderActiveWorkspace();
   if (animate) animateStagePulses(st.stage);
+}
+
+const kmapCardsBrowserState = {
+  search: '',
+  offset: 0,
+  limit: 30,
+  cards: [],
+  matched: 0,
+  total: 0,
+  hasMore: false,
+  reqSeq: 0,
+  lastKey: '',
+};
+let kmapSearchTimer = null;
+
+async function fetchPagedVaultCards({ q = '', sig = 'ALL', offset = 0, limit = 30 } = {}) {
+  const { observer, role } = getObserverParams();
+  const params = new URLSearchParams({
+    observer,
+    role,
+    offset: String(offset),
+    limit: String(limit),
+  });
+  if (q) params.set('q', q);
+  if (sig && sig !== 'ALL') params.set('sig', sig);
+  return api(`/api/cards?${params.toString()}`, 'GET');
+}
+
+function drawKmapQuickCardsList() {
+  const listEl = document.getElementById('kmap-cards-list');
+  const countEl = document.getElementById('kmap-cards-count');
+  const moreBtn = document.getElementById('kmap-cards-more');
+  if (!listEl) return;
+  if (countEl) {
+    countEl.textContent = kmapCardsBrowserState.search
+      ? `${kmapCardsBrowserState.matched}/${kmapCardsBrowserState.total}`
+      : String(kmapCardsBrowserState.total);
+  }
+  if (moreBtn) {
+    moreBtn.style.display = kmapCardsBrowserState.hasMore ? 'inline-block' : 'none';
+  }
+  if (kmapCardsBrowserState.cards.length === 0) {
+    listEl.innerHTML = '<div class="muted" style="font-size:11px;">No cards match search.</div>';
+    return;
+  }
+  listEl.innerHTML = kmapCardsBrowserState.cards
+    .map(
+      (c) => `
+      <div class="kmap-quick-card-row" data-kmap-card-nuid="${escapeHtml(c.nuid)}" title="${escapeHtml(c.contentPreview || c.title)}">
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><strong>${escapeHtml(c.title)}</strong></span>
+        <span class="pill" style="padding:1px 6px; font-size:9.5px;">${escapeHtml(c.sig)}</span>
+      </div>`,
+    )
+    .join('');
+}
+
+async function renderKmapCardsBrowser(st, { append = false } = {}) {
+  const listEl = document.getElementById('kmap-cards-list');
+  if (!listEl || !st) return;
+  const q = kmapCardsBrowserState.search.trim();
+  const stateKey = `${st.canonicalHash}::${q}::${append ? kmapCardsBrowserState.offset : 0}`;
+  if (!append && kmapCardsBrowserState.lastKey === stateKey && kmapCardsBrowserState.cards.length > 0) {
+    drawKmapQuickCardsList();
+    return;
+  }
+  if (!st.cardsTruncated && !append) {
+    const qLow = q.toLowerCase();
+    const all = st.cards ?? [];
+    const filtered = qLow
+      ? all.filter((c) => c.title.toLowerCase().includes(qLow) || c.nuid.toLowerCase().includes(qLow) || c.sig.toLowerCase().includes(qLow))
+      : all;
+    kmapCardsBrowserState.total = all.length;
+    kmapCardsBrowserState.matched = filtered.length;
+    kmapCardsBrowserState.cards = filtered.slice(0, kmapCardsBrowserState.limit);
+    kmapCardsBrowserState.hasMore = filtered.length > kmapCardsBrowserState.limit;
+    kmapCardsBrowserState.lastKey = stateKey;
+    drawKmapQuickCardsList();
+    return;
+  }
+  const reqId = ++kmapCardsBrowserState.reqSeq;
+  try {
+    const res = await fetchPagedVaultCards({
+      q,
+      offset: append ? kmapCardsBrowserState.offset : 0,
+      limit: kmapCardsBrowserState.limit,
+    });
+    if (reqId !== kmapCardsBrowserState.reqSeq) return;
+    kmapCardsBrowserState.total = res.total ?? (st.totalVisibleCards ?? 0);
+    kmapCardsBrowserState.matched = res.matched ?? 0;
+    kmapCardsBrowserState.hasMore = Boolean(res.hasMore);
+    kmapCardsBrowserState.cards = append
+      ? [...kmapCardsBrowserState.cards, ...(res.cards ?? [])]
+      : (res.cards ?? []);
+    kmapCardsBrowserState.lastKey = stateKey;
+    drawKmapQuickCardsList();
+  } catch {
+    // non-fatal quick card list fallback
+  }
+}
+
+document.getElementById('kmap-cards-list')?.addEventListener('click', (ev) => {
+  const row = ev.target?.closest?.('[data-kmap-card-nuid]');
+  if (!row) return;
+  const nuid = row.getAttribute('data-kmap-card-nuid');
+  if (nuid) openCardInWorkbench(nuid);
+});
+
+document.getElementById('kmap-cards-search')?.addEventListener('input', (ev) => {
+  kmapCardsBrowserState.search = ev.target.value;
+  kmapCardsBrowserState.offset = 0;
+  kmapCardsBrowserState.lastKey = '';
+  clearTimeout(kmapSearchTimer);
+  kmapSearchTimer = setTimeout(() => {
+    if (appState) renderKmapCardsBrowser(appState, { append: false });
+  }, 150);
+});
+
+document.getElementById('kmap-cards-more')?.addEventListener('click', () => {
+  kmapCardsBrowserState.offset = kmapCardsBrowserState.cards.length;
+  if (appState) renderKmapCardsBrowser(appState, { append: true });
+});
+
+let wbRemoteSeq = 0;
+async function loadWorkbenchPagedCards(st) {
+  if (!st) return;
+  const q = wbState.search.trim();
+  const key = `${wbState.sigFilter}::${q}::${st.canonicalHash}`;
+  wbState.lastRemoteKey = key;
+  const seq = ++wbRemoteSeq;
+  try {
+    const res = await fetchPagedVaultCards({ q, sig: wbState.sigFilter, offset: 0, limit: 150 });
+    if (seq !== wbRemoteSeq) return;
+    wbState.pagedCards = res.cards ?? [];
+    wbState.remoteMatched = res.matched ?? wbState.pagedCards.length;
+    if (activeWorkspace === 'workbench') renderWorkbenchWorkspace(appState);
+  } catch {
+    // ignore transient errors
+  }
 }
 
 // Shared Topbar, Workspace Manager & Loopback LM Connector Listeners

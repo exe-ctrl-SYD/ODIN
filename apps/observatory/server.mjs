@@ -3705,7 +3705,33 @@ function buildWorldTelemetry() {
   };
 }
 
-function buildStatePayload(observer = 'creator:odin', role = 'creator') {
+const STATE_SUMMARY_CARD_CAP = 60;
+const STATE_SUMMARY_LINK_CAP = 80;
+const STATE_SUMMARY_TBD_CAP = 60;
+const STATE_SUMMARY_PROPOSAL_CAP = 60;
+const STATE_SUMMARY_RAW_TEXT_CAP = 8192;
+
+function formatStateCardSummary(c, activeDomainPack, previewMax = 240) {
+  const resolvedPack = c.fields?.domain_pack === 'science' || c.fields?.domain_pack === 'world'
+    ? c.fields.domain_pack
+    : activeDomainPack;
+  return {
+    nuid: c.nuid,
+    title: c.title,
+    sig: c.sig,
+    category: c.fields?.domain_category || getCategoryForSig(c.sig, { domainPack: resolvedPack }),
+    type: c.type,
+    tags: [...c.tags],
+    fieldCount: Object.keys(c.fields ?? {}).length,
+    hasTbd: cardHasTbd(c),
+    boundaryState: c.boundary?.state ?? 'open',
+    contentPreview: String(c.content ?? '').slice(0, previewMax),
+    version: c.version,
+  };
+}
+
+function buildStatePayload(observer = 'creator:odin', role = 'creator', options = {}) {
+  const fullDump = options?.full === true;
   const world = state.engine.store.getWorld('default');
   const focalNuid = getFocalNuid(world);
   state.focalNuid = focalNuid;
@@ -3731,44 +3757,93 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
   const sigDistribution = {};
   let sealedNodeCount = 0;
 
-  const cards = visibleCardsRaw.map((c) => {
+  for (const c of visibleCardsRaw) {
     sigDistribution[c.sig] = (sigDistribution[c.sig] ?? 0) + 1;
     if (c.boundary?.state === 'sealed' || c.boundary?.state === 'isolated') {
       sealedNodeCount += 1;
     }
-    const resolvedPack = c.fields?.domain_pack === 'science' || c.fields?.domain_pack === 'world'
-      ? c.fields.domain_pack
-      : activeDomainPack;
-    return {
-      nuid: c.nuid,
-      title: c.title,
-      sig: c.sig,
-      category: c.fields?.domain_category || getCategoryForSig(c.sig, { domainPack: resolvedPack }),
-      type: c.type,
-      tags: [...c.tags],
-      fieldCount: Object.keys(c.fields ?? {}).length,
-      hasTbd: cardHasTbd(c),
-      boundaryState: c.boundary?.state ?? 'open',
-      contentPreview: String(c.content ?? '').slice(0, 240),
-      version: c.version,
-    };
-  });
+  }
+
+  const cardLimit = fullDump
+    ? visibleCardsRaw.length
+    : clampInt(options?.cardLimit, 1, 500, STATE_SUMMARY_CARD_CAP);
+  const cardsTruncated = !fullDump && visibleCardsRaw.length > cardLimit;
+  const previewMax = fullDump || !cardsTruncated ? 240 : 120;
+
+  let selectedRawCards = visibleCardsRaw;
+  if (cardsTruncated) {
+    const picked = [];
+    const pickedSet = new Set();
+    if (focalVisible && visibleNuidSet.has(focalVisible.nuid)) {
+      picked.push(focalVisible);
+      pickedSet.add(focalVisible.nuid);
+    }
+    for (const c of visibleCardsRaw) {
+      if (picked.length >= cardLimit) break;
+      if (pickedSet.has(c.nuid)) continue;
+      picked.push(c);
+      pickedSet.add(c.nuid);
+    }
+    selectedRawCards = picked;
+  }
+
+  const cards = selectedRawCards.map((c) => formatStateCardSummary(c, activeDomainPack, previewMax));
+  const returnedCardSet = new Set(cards.map((c) => c.nuid));
+  const focalCard = focalVisible ? formatStateCardSummary(focalVisible, activeDomainPack, 240) : null;
 
   const authorClearance = isAuthorObserver(observer, role);
-  const links = world.links
-    .filter((l) => {
-      if (l.isSecret && !authorClearance) return false;
-      const srcCard = world.cards.get(l.sourceNuid);
-      const tgtCard = world.cards.get(l.targetNuid);
-      if (srcCard?.deleted || tgtCard?.deleted) return false;
-      if (authorClearance) return true;
-      return visibleNuidSet.has(l.sourceNuid) && visibleNuidSet.has(l.targetNuid);
-    })
-    .map((l) => ({ ...l }));
+  const visibleLinksAll = world.links.filter((l) => {
+    if (l.isSecret && !authorClearance) return false;
+    const srcCard = world.cards.get(l.sourceNuid);
+    const tgtCard = world.cards.get(l.targetNuid);
+    if (srcCard?.deleted || tgtCard?.deleted) return false;
+    if (authorClearance) return true;
+    return visibleNuidSet.has(l.sourceNuid) && visibleNuidSet.has(l.targetNuid);
+  });
 
-  const proposals = state.engine.queries.proposals.list();
-  const pendingProposals = proposals.filter((p) => p.status === 'pending').length;
-  const tbdFrontier = state.engine.queries.tbd.frontier({ observer, role });
+  const linkLimit = fullDump
+    ? visibleLinksAll.length
+    : clampInt(options?.linkLimit, 0, 1000, STATE_SUMMARY_LINK_CAP);
+  const linksTruncated = !fullDump && visibleLinksAll.length > linkLimit;
+  let selectedLinks = visibleLinksAll;
+  if (linksTruncated) {
+    const prioritized = [];
+    const usedIds = new Set();
+    for (const l of visibleLinksAll) {
+      if (prioritized.length >= linkLimit) break;
+      if (l.sourceNuid === focalNuid || l.targetNuid === focalNuid) {
+        prioritized.push(l);
+        usedIds.add(l.id);
+      }
+    }
+    for (const l of visibleLinksAll) {
+      if (prioritized.length >= linkLimit) break;
+      if (usedIds.has(l.id)) continue;
+      if (returnedCardSet.has(l.sourceNuid) && returnedCardSet.has(l.targetNuid)) {
+        prioritized.push(l);
+        usedIds.add(l.id);
+      }
+    }
+    for (const l of visibleLinksAll) {
+      if (prioritized.length >= linkLimit) break;
+      if (usedIds.has(l.id)) continue;
+      prioritized.push(l);
+      usedIds.add(l.id);
+    }
+    selectedLinks = prioritized;
+  }
+  const links = selectedLinks.map((l) => ({ ...l }));
+
+  const allProposals = state.engine.queries.proposals.list();
+  const pendingProposals = allProposals.filter((p) => p.status === 'pending').length;
+  const proposals =
+    fullDump || allProposals.length <= STATE_SUMMARY_PROPOSAL_CAP
+      ? allProposals
+      : allProposals.slice(-STATE_SUMMARY_PROPOSAL_CAP);
+
+  const tbdFrontierAll = state.engine.queries.tbd.frontier({ observer, role });
+  const tbdFrontierTruncated = !fullDump && tbdFrontierAll.length > STATE_SUMMARY_TBD_CAP;
+  const tbdFrontier = tbdFrontierTruncated ? tbdFrontierAll.slice(0, STATE_SUMMARY_TBD_CAP) : tbdFrontierAll;
   const changes = state.engine.queries.changes
     .list({ includeUndone: true })
     .slice(-25)
@@ -3783,7 +3858,10 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       command: c.command,
       status: c.status,
       touchedKeys: c.touchedKeys.slice(0, 12),
-      allocatedNuids: c.allocatedNuids,
+      allocatedNuids:
+        !fullDump && Array.isArray(c.allocatedNuids) && c.allocatedNuids.length > 25
+          ? c.allocatedNuids.slice(0, 25)
+          : c.allocatedNuids,
     }));
 
   const mem = process.memoryUsage();
@@ -3881,9 +3959,22 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       hiddenFieldKeysCount,
       sealedNodeCount,
       focalFields: focalVisible?.fields ?? {},
-      loreContextText: ctx.text,
+      loreContextText:
+        !fullDump && ctx.text.length > STATE_SUMMARY_RAW_TEXT_CAP
+          ? ctx.text.slice(0, STATE_SUMMARY_RAW_TEXT_CAP)
+          : ctx.text,
+      loreContextTruncated: !fullDump && ctx.text.length > STATE_SUMMARY_RAW_TEXT_CAP,
     },
-    rawText: state.rawText,
+    stateMode: fullDump ? 'full' : 'summary',
+    totalVisibleCards: visibleCardsRaw.length,
+    cardsTruncated,
+    totalVisibleLinks: visibleLinksAll.length,
+    linksTruncated,
+    totalTbdFrontier: tbdFrontierAll.length,
+    tbdFrontierTruncated,
+    rawTextTruncated: !fullDump && state.rawText.length > STATE_SUMMARY_RAW_TEXT_CAP,
+    focalCard,
+    rawText: fullDump ? state.rawText : state.rawText.slice(0, STATE_SUMMARY_RAW_TEXT_CAP),
     textacy: state.textacy
       ? {
         sentenceCount: state.textacy.sentenceCount,
@@ -3915,7 +4006,15 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     proposals,
     tbdFrontier,
     changes,
-    yggdrasilHistory: state.yggdrasilHistory.slice(0, 20),
+    yggdrasilHistory: state.yggdrasilHistory.slice(0, 20).map((h) =>
+      fullDump
+        ? h
+        : {
+          ...h,
+          importedCount: Array.isArray(h?.importedNuids) ? h.importedNuids.length : (h?.importedCount ?? 0),
+          importedNuids: Array.isArray(h?.importedNuids) ? h.importedNuids.slice(0, 25) : [],
+        },
+    ),
     lastYggdrasilPlan: state.lastYggdrasilPlan,
     lastSelfTest: state.lastSelfTest,
     trainingTrajectoryCount: state.trainingTrajectories.length,
@@ -3937,10 +4036,10 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       heapPct,
       heapTier,
       uptimeSec: Math.round(process.uptime()),
-      totalCards: cards.length,
-      totalLinks: links.length,
+      totalCards: visibleCardsRaw.length,
+      totalLinks: visibleLinksAll.length,
       pendingProposals,
-      tbdCount: tbdFrontier.length,
+      tbdCount: tbdFrontierAll.length,
       activeWhispers: getActiveParsedWhispers().length,
       journalValid: journalVerification.valid,
       journalCount: journalVerification.count,
@@ -9655,10 +9754,87 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/state') {
+    if (req.method === 'GET' && (url.pathname === '/api/state' || url.pathname === '/api/state/summary')) {
       const observer = url.searchParams.get('observer') ?? 'creator:odin';
       const role = url.searchParams.get('role') ?? 'creator';
-      sendJson(res, 200, buildStatePayload(observer, role));
+      const isSummaryAlias = url.pathname === '/api/state/summary';
+      const fullParam = String(url.searchParams.get('full') ?? '').trim().toLowerCase();
+      const modeParam = String(url.searchParams.get('mode') ?? '').trim().toLowerCase();
+      const full = !isSummaryAlias && (fullParam === '1' || fullParam === 'true' || modeParam === 'full');
+      const cardLimit = url.searchParams.has('cardLimit') ? Number(url.searchParams.get('cardLimit')) : undefined;
+      const linkLimit = url.searchParams.has('linkLimit') ? Number(url.searchParams.get('linkLimit')) : undefined;
+      sendJson(res, 200, buildStatePayload(observer, role, { full, cardLimit, linkLimit }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/cards') {
+      const observer = url.searchParams.get('observer') ?? 'creator:odin';
+      const role = url.searchParams.get('role') ?? 'creator';
+      const q = String(url.searchParams.get('q') ?? '').trim().toLowerCase();
+      const sigFilter = String(url.searchParams.get('sig') ?? 'ALL').trim().toUpperCase();
+      const offset = clampInt(url.searchParams.get('offset'), 0, 1_000_000, 0);
+      const limit = clampInt(url.searchParams.get('limit'), 1, 200, 50);
+      const activeDomainPack = resolveActiveDomainPack();
+      const visibleCardsRaw = state.engine.queries.card.list({ observer, role });
+
+      let matchedCards = visibleCardsRaw;
+      if (sigFilter && sigFilter !== 'ALL') {
+        matchedCards = matchedCards.filter((c) => String(c.sig ?? '').toUpperCase() === sigFilter);
+      }
+      if (q) {
+        matchedCards = matchedCards.filter((c) => {
+          if (c.title.toLowerCase().includes(q) || c.nuid.toLowerCase().includes(q)) return true;
+          if (String(c.sig ?? '').toLowerCase().includes(q)) return true;
+          if ((c.tags ?? []).some((t) => String(t).toLowerCase().includes(q))) return true;
+          return String(c.content ?? '').slice(0, 400).toLowerCase().includes(q);
+        });
+      }
+
+      const slice = matchedCards
+        .slice(offset, offset + limit)
+        .map((c) => formatStateCardSummary(c, activeDomainPack, 240));
+      sendJson(res, 200, {
+        ok: true,
+        total: visibleCardsRaw.length,
+        matched: matchedCards.length,
+        offset,
+        limit,
+        hasMore: offset + slice.length < matchedCards.length,
+        cards: slice,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/links') {
+      const observer = url.searchParams.get('observer') ?? 'creator:odin';
+      const role = url.searchParams.get('role') ?? 'creator';
+      const nuidFilter = String(url.searchParams.get('nuid') ?? '').trim();
+      const offset = clampInt(url.searchParams.get('offset'), 0, 1_000_000, 0);
+      const limit = clampInt(url.searchParams.get('limit'), 1, 500, 100);
+      const world = state.engine.store.getWorld('default');
+      const visibleNuidSet = new Set(state.engine.queries.card.list({ observer, role }).map((c) => c.nuid));
+      const authorClearance = isAuthorObserver(observer, role);
+      const visibleLinksAll = world.links.filter((l) => {
+        if (l.isSecret && !authorClearance) return false;
+        const srcCard = world.cards.get(l.sourceNuid);
+        const tgtCard = world.cards.get(l.targetNuid);
+        if (srcCard?.deleted || tgtCard?.deleted) return false;
+        if (authorClearance) return true;
+        return visibleNuidSet.has(l.sourceNuid) && visibleNuidSet.has(l.targetNuid);
+      });
+      const filteredLinks = nuidFilter
+        ? visibleLinksAll.filter((l) => l.sourceNuid === nuidFilter || l.targetNuid === nuidFilter)
+        : visibleLinksAll;
+      const slice = filteredLinks.slice(offset, offset + limit).map((l) => ({ ...l }));
+      sendJson(res, 200, {
+        ok: true,
+        total: visibleLinksAll.length,
+        matched: filteredLinks.length,
+        offset,
+        limit,
+        hasMore: offset + slice.length < filteredLinks.length,
+        links: slice,
+      });
       return;
     }
 
