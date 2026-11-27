@@ -26,11 +26,168 @@ export interface CognitivePrimitiveDef {
   readonly description: string;
 }
 
+export type DomainPackId = 'science' | 'world';
+
+export const SCIENCE_CATEGORIES = [
+  'Concept',
+  'Structure',
+  'Process',
+  'Substance',
+  'Condition',
+  'Person',
+  'Place',
+  'Organization',
+] as const;
+
+export type ScienceCategory = (typeof SCIENCE_CATEGORIES)[number];
+
+export const SCIENCE_CATEGORY_COLORS: Readonly<Record<string, string>> = {
+  Concept: '#60a5fa',
+  Structure: '#10b981',
+  Process: '#06b6d4',
+  Substance: '#eab308',
+  Condition: '#f97316',
+  Person: '#f43f5e',
+  Place: '#0ea5e9',
+  Organization: '#a855f7',
+};
+
+export interface DomainCategorySchema {
+  readonly domainPack: DomainPackId;
+  readonly categories: readonly string[];
+  readonly defaultCategory: string;
+  readonly defaultSig: string;
+  readonly categoryColors: Readonly<Record<string, string>>;
+  readonly sigToCategory: Readonly<Record<string, string>>;
+  readonly suppressedAutoSigs: readonly string[];
+}
+
+export const SCIENCE_CATEGORY_SCHEMA: DomainCategorySchema = {
+  domainPack: 'science',
+  categories: SCIENCE_CATEGORIES,
+  defaultCategory: 'Concept',
+  defaultSig: 'CPT',
+  categoryColors: SCIENCE_CATEGORY_COLORS,
+  sigToCategory: {
+    CPT: 'Concept',
+    LOR: 'Concept',
+    REF: 'Concept',
+    LAN: 'Concept',
+    MOD: 'Concept',
+    PRJ: 'Concept',
+    SKL: 'Concept',
+    LIX: 'Concept',
+    RUNE: 'Concept',
+    PHY: 'Structure',
+    FLO: 'Structure',
+    FAU: 'Structure',
+    RAC: 'Structure',
+    BIO: 'Process',
+    EVN: 'Process',
+    TEC: 'Process',
+    MEC: 'Process',
+    BIA: 'Process',
+    ITM: 'Substance',
+    CUI: 'Substance',
+    CND: 'Condition',
+    AFL: 'Condition',
+    PSY: 'Condition',
+    PER: 'Person',
+    CHA: 'Person',
+    NPC: 'Person',
+    LNK: 'Person',
+    LOC: 'Place',
+    REG: 'Place',
+    ECO: 'Place',
+    WLD: 'Place',
+    DST: 'Place',
+    LMK: 'Place',
+    INT: 'Place',
+    HEX: 'Place',
+    ADS: 'Place',
+    PLN: 'Place',
+    SAT: 'Place',
+    SYS: 'Place',
+    SEC: 'Place',
+    POI: 'Place',
+    ORG: 'Organization',
+    FAC: 'Organization',
+    GLD: 'Organization',
+    GOV: 'Organization',
+    SOC: 'Organization',
+    REL: 'Organization',
+    CRM: 'Organization',
+  },
+  suppressedAutoSigs: [
+    'CHA', 'NPC', 'FOE', 'BEI', 'DEI', 'FAU', 'FLO', 'RAC',
+    'MGS', 'SRC', 'SPL', 'FMG', 'IMA', 'ARF',
+    'RPG', 'CLS', 'CMB', 'RUL', 'INV', 'SPD', 'QST', 'FET', 'MEC', 'ENC', 'TRP', 'PZL', 'TRS',
+    'VEH', 'LTC', 'DIV', 'MYT', 'PRO', 'CON', 'CPN', 'NAR', 'ARC', 'CHP', 'SCN',
+    'CUI', 'FAS', 'ENT', 'ADS', 'HEX', 'LHG', 'SPO', 'CVO', 'FTO', 'ITO', 'EDC', 'TCO', 'NST', 'CAL',
+    'SEX', 'BEH', 'LOR',
+  ],
+};
+
+export function resolveDomainPack(hint?: {
+  domainPack?: string | null;
+  templateId?: string | null;
+  subject?: string | null;
+  sourceDoc?: string | null;
+}): DomainPackId {
+  const explicit = String(hint?.domainPack ?? '').trim().toLowerCase();
+  if (explicit) {
+    if (
+      explicit === 'science' ||
+      explicit === 'research' ||
+      explicit === 'nonfiction' ||
+      explicit === 'non-fiction' ||
+      explicit === 'academic' ||
+      explicit === 'textbook' ||
+      explicit === 'medical' ||
+      explicit === 'biology' ||
+      explicit === 'pack:research-science'
+    ) {
+      return 'science';
+    }
+    if (
+      explicit === 'world' ||
+      explicit === 'worldbuilding' ||
+      explicit === 'world-building' ||
+      explicit === 'campaign' ||
+      explicit === 'fiction' ||
+      explicit === 'ttrpg' ||
+      explicit === 'fantasy' ||
+      explicit === 'pack:narrative-vtt'
+    ) {
+      return 'world';
+    }
+  }
+
+  const tpl = String(hint?.templateId ?? '').trim().toLowerCase();
+  if (tpl === 'general-research' || tpl === 'natural-sciences' || tpl === 'engineering-systems') {
+    return 'science';
+  }
+  if (tpl === 'worldbuilding-canon' || tpl === 'culinary-craft') {
+    return 'world';
+  }
+
+  const probe = `${hint?.subject ?? ''} ${hint?.sourceDoc ?? ''}`.trim();
+  if (
+    /\b(?:science|anatomy|physiology|biology|psychology|medicine|medical|chemistry|physics|neuroscience|textbook|clinical|journal|openstax|ecology|botany|genetics|biochemistry|pathology|pharmacology)\b/i.test(
+      probe,
+    )
+  ) {
+    return 'science';
+  }
+  return 'world';
+}
+
 export interface CognitiveOntologyPack {
   readonly packId: string;
   readonly name: string;
   readonly domain: string;
   readonly version: string;
+  readonly categorySchema?: DomainCategorySchema;
   readonly primitives: readonly CognitivePrimitiveDef[];
 }
 
@@ -672,6 +829,7 @@ export const RESEARCH_SCIENCE_PACK: CognitiveOntologyPack = {
   name: 'Scientific & Research Synthesis Pack',
   domain: 'research-science',
   version: '1.0.0',
+  categorySchema: SCIENCE_CATEGORY_SCHEMA,
   primitives: [
     p('hypothesis', 'epistemic', {
       vol: 140,
@@ -811,6 +969,7 @@ export class CognitiveOntologyRegistry {
   private readonly idToIdx = new Map<string, number>();
   private readonly defs: CognitivePrimitiveDef[] = [];
   private readonly loadedPacks: string[] = [];
+  private readonly packs: CognitiveOntologyPack[] = [];
 
   public constructor(
     options: {
@@ -853,10 +1012,21 @@ export class CognitiveOntologyRegistry {
   public registerPack(pack: CognitiveOntologyPack): void {
     if (!this.loadedPacks.includes(pack.packId)) {
       this.loadedPacks.push(pack.packId);
+      this.packs.push(pack);
     }
     for (const prim of pack.primitives) {
       this.registerPrimitive(prim);
     }
+  }
+
+  public getCategorySchema(domainPack?: DomainPackId): DomainCategorySchema | undefined {
+    for (const pack of this.packs) {
+      if (!pack.categorySchema) continue;
+      if (!domainPack || pack.categorySchema.domainPack === domainPack) {
+        return pack.categorySchema;
+      }
+    }
+    return undefined;
   }
 
   public getIndex(idOrTag: string): number {

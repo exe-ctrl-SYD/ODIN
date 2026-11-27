@@ -5,11 +5,13 @@ import {
 } from '../../packages/linguistics/dist/index.js';
 
 async function run() {
-  const { rawText = '', sourceDoc = 'ingest', maxChunkChars = 16000 } = workerData ?? {};
+  const { rawText = '', sourceDoc = 'ingest', domainPack = undefined, maxChunkChars = 16000 } = workerData ?? {};
+  const packOpt = domainPack ? { domainPack } : {};
   if (rawText.length > maxChunkChars) {
     const result = await analyzeLargeProseInChunksAsync(rawText, {
       maxChunkChars,
       sourceDoc,
+      ...packOpt,
       onChunkProgress: (info) => {
         parentPort?.postMessage({ type: 'progress', info });
       },
@@ -22,7 +24,7 @@ async function run() {
     type: 'progress',
     info: { chunksDone: 0, totalChunks: 1, entitiesSoFar: 0, triplesSoFar: 0, sampledChars: 0 },
   });
-  const result = analyzeProseWithTextacy(rawText, { sourceDoc });
+  const result = analyzeProseWithTextacy(rawText, { sourceDoc, ...packOpt });
   parentPort?.postMessage({
     type: 'progress',
     info: {

@@ -58,6 +58,7 @@ import {
   extractEntryFlags,
   formatConceptId,
   generateSyntheticGraphWalkTask,
+  getCategoryForSig,
   getComponentTemplatesFor,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
@@ -76,6 +77,7 @@ import {
   parseCognitiveLidQueryDirective,
   reconcileCanon,
   resetDefaultYggdrasilLexicon,
+  resolveDomainPack,
   resolveSigil,
   resolveTemplateField,
   reviveColdStorageCard,
@@ -424,6 +426,15 @@ let activeWorkspaceManifest = {
 
 function getActiveWorkspacePaths() {
   return resolveWorkspacePaths(DATA_ROOT_DIR, activeWorkspaceId);
+}
+
+function resolveActiveDomainPack(explicitDomainPack = undefined, sourceDoc = '') {
+  return resolveDomainPack({
+    domainPack: explicitDomainPack,
+    templateId: activeWorkspaceManifest?.templateId,
+    subject: activeWorkspaceManifest?.subject,
+    sourceDoc,
+  });
 }
 
 const VALID_AXES = new Set(['spatial', 'taxonomic', 'compositional', 'scope', 'causal', 'associative']);
@@ -1466,10 +1477,11 @@ function resolveRecognizedSigil(sig, fallback = 'LOR') {
   return ALL_RECOGNIZED_SIGILS[fallback] ? fallback : 'LOR';
 }
 
-function classifyTextSigOrFallback(title, body = '', fallback = 'CPT') {
+function classifyTextSigOrFallback(title, body = '', fallback = 'CPT', domainPack = undefined) {
   const cls = classifyEntitySig({
     title: String(title ?? ''),
     body: String(body ?? ''),
+    ...(domainPack ? { domainPack } : {}),
   });
   const topScore = cls?.topCandidates?.[0]?.score ?? 0;
   if (cls?.sig && cls.sig !== 'CPT' && (cls.sig !== 'LOR' || topScore > 0)) {
@@ -2104,13 +2116,19 @@ function ingestEvidenceLine(ent) {
   return String(useful ?? list[0] ?? '').slice(0, 400);
 }
 
-function ingestCardFields(ent, sourceDoc = 'ingest') {
+function ingestCardFields(ent, sourceDoc = 'ingest', domainPack = 'world') {
   const cleanDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
   const fields = {
     status: 'provisional',
     confidence_milli: String(Math.round((ent.confidence ?? 0.5) * 1000)),
     source_doc: cleanDoc,
     source_docs: cleanDoc,
+    ...(domainPack === 'science'
+      ? {
+          domain_pack: 'science',
+          domain_category: ent.category || getCategoryForSig(ent.sig, { domainPack: 'science' }),
+        }
+      : {}),
   };
   if (ent.spanStart >= 0 && ent.spanEnd > ent.spanStart) {
     fields.source_start = String(ent.spanStart);
@@ -2158,7 +2176,7 @@ async function rollbackIngestBatch(actor, batchId, createdNuids) {
   return undone;
 }
 
-async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest', manageJob = true } = {}) {
+async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'ingest', domainPack = undefined, manageJob = true } = {}) {
   const runningJob = jobs.getActiveJob();
   const ownsJob = manageJob && !runningJob;
   const job = ownsJob
@@ -2167,6 +2185,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
   const startEpoch = sessionEpoch;
   const startEngine = state.engine;
   const cleanSourceDoc = String(sourceDoc ?? 'ingest').trim() || 'ingest';
+  const effectiveDomainPack = resolveActiveDomainPack(domainPack, cleanSourceDoc);
   state.rawText = rawText.length > 250000 ? rawText.slice(0, 4000) : rawText;
   const world = startEngine.store.getWorld('default');
   const batchId = `ingest-${Date.now().toString(36)}`;
@@ -2196,6 +2215,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       analyzed = await analyzeProseOffThread(rawText, {
         maxChunkChars: 16000,
         sourceDoc: cleanSourceDoc,
+        domainPack: effectiveDomainPack,
         job,
         onProgress: (info) => {
           updateActiveJob(job, { phase: 'reading_text', chunksDone: info.chunksDone, totalChunks: info.totalChunks });
@@ -2203,7 +2223,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       });
     } else {
       await yieldEventLoop();
-      analyzed = analyzeProseWithTextacy(rawText, { sourceDoc: cleanSourceDoc });
+      analyzed = analyzeProseWithTextacy(rawText, { sourceDoc: cleanSourceDoc, domainPack: effectiveDomainPack });
     }
     checkStop();
     lastYieldAt = Date.now();
@@ -2229,7 +2249,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       await maybeYield('creating_cards');
       if (!ent?.name || isJunkEntityName(ent.name)) continue;
       const evidence = ingestEvidenceLine(ent);
-      const fields = ingestCardFields(ent, cleanSourceDoc);
+      const fields = ingestCardFields(ent, cleanSourceDoc, effectiveDomainPack);
       const decision = chooseAliasTarget(world, ent, triples, batchNuids, cleanSourceDoc, aliasIndex);
       if (decision.action === 'candidate') {
         const names = decision.nuids.map((nuid) => world.cards.get(nuid)?.title).filter(Boolean);
@@ -2318,7 +2338,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       };
       const decision = chooseAliasTarget(world, stub, [], batchNuids, cleanSourceDoc, aliasIndex);
       if (decision.action === 'attach') return decision.nuid;
-      const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT');
+      const inferredSig = classifyTextSigOrFallback(clean, '', 'CPT', effectiveDomainPack);
       const nuid = allocateNextNuid(world, 'ODIN', inferredSig, clean, 'SYD');
       const edgeFields = edgeIntroducedCardFields(rawText, clean, {
         sourceDoc: cleanSourceDoc,
@@ -2448,6 +2468,7 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
       });
     }
     return {
+      domainPack: effectiveDomainPack,
       createdNuids,
       updatedNuids,
       linkedSvoCount,
@@ -2561,6 +2582,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     : { allowed: false, text: '' };
   const journalVerification = getJournalVerificationCached();
 
+  const activeDomainPack = resolveActiveDomainPack();
   const visibleCardsRaw = state.engine.queries.card.list({ observer, role });
   const visibleNuidSet = new Set(visibleCardsRaw.map((c) => c.nuid));
   const sigDistribution = {};
@@ -2571,10 +2593,14 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
     if (c.boundary?.state === 'sealed' || c.boundary?.state === 'isolated') {
       sealedNodeCount += 1;
     }
+    const resolvedPack = c.fields?.domain_pack === 'science' || c.fields?.domain_pack === 'world'
+      ? c.fields.domain_pack
+      : activeDomainPack;
     return {
       nuid: c.nuid,
       title: c.title,
       sig: c.sig,
+      category: c.fields?.domain_category || getCategoryForSig(c.sig, { domainPack: resolvedPack }),
       type: c.type,
       tags: [...c.tags],
       fieldCount: Object.keys(c.fields ?? {}).length,
@@ -2676,6 +2702,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       subject: activeWorkspaceManifest.subject,
       templateId: activeWorkspaceManifest.templateId,
       lexiconMode: activeWorkspaceManifest.lexiconMode,
+      domainPack: activeDomainPack,
     },
     scenario: {
       id: 'vault',
@@ -2805,6 +2832,7 @@ function buildKnowledgeMapPayload({
     world.whispers.size,
     state.stagedSynthesisProposals.size,
     state.passiveSynthesisMode ?? 'manual',
+    resolveActiveDomainPack(),
   ].join('|');
   if (cachedKnowledgeMap.key === kmCacheKey && cachedKnowledgeMap.payload) {
     return {
@@ -2812,6 +2840,7 @@ function buildKnowledgeMapPayload({
       lmMutex: getLoopbackLmMutexStatus(),
     };
   }
+  const activeDomainPack = resolveActiveDomainPack();
   const authorClearance = isAuthorObserver(observer, role);
   const shadowEnabled = Boolean(world.settings.shadowEnabled);
 
@@ -2827,13 +2856,20 @@ function buildKnowledgeMapPayload({
   const nodeMap = new Map();
   const synsetIdToNodeId = new Map();
 
-  const sigMetaFor = (rawSig) => {
+  const sigMetaFor = (rawSig, cardFields = null) => {
     const sig = String(rawSig || 'CPT').trim().toUpperCase();
     const info = ALL_RECOGNIZED_SIGILS[sig];
+    const resolvedPack = cardFields?.domain_pack === 'science' || cardFields?.domain_pack === 'world'
+      ? cardFields.domain_pack
+      : activeDomainPack;
+    const category = cardFields?.domain_category
+      || (resolvedPack === 'science'
+        ? getCategoryForSig(sig, { domainPack: 'science' })
+        : (info?.category ?? 'General Purpose'));
     return {
       sig,
       sigLabel: info?.label ?? sig,
-      category: info?.category ?? 'General Purpose',
+      category,
     };
   };
 
@@ -2886,7 +2922,7 @@ function buildKnowledgeMapPayload({
         cleanScope === 'unified'
           ? (linkedSynId ? synsetById.get(linkedSynId) : undefined) ?? synsetByConceptNuid.get(card.nuid.toLowerCase())
           : undefined;
-      const sigInfo = sigMetaFor(card.sig);
+      const sigInfo = sigMetaFor(card.sig, card.fields);
       const comp = computeCardCompleteness(card);
       const kind = linkedSyn ? 'hybrid' : 'card';
       if (linkedSyn) {
@@ -8160,6 +8196,7 @@ const server = http.createServer(async (req, res) => {
       const observer = body.observer ?? 'creator:odin';
       const role = body.role ?? 'creator';
       const sourceDoc = typeof body.sourceDoc === 'string' && body.sourceDoc.trim() ? body.sourceDoc.trim() : 'ingest';
+      const domainPack = typeof body.domainPack === 'string' && body.domainPack.trim() ? body.domainPack.trim() : undefined;
       const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
       if (!rawText) {
         sendJson(res, 400, { error: 'Provide prose or LoreScript text to ingest into the vault.' });
@@ -8169,7 +8206,7 @@ const server = http.createServer(async (req, res) => {
         state.focalNuid = body.focalNuid.trim();
       }
       if (rejectIfJobActive(res)) return;
-      const ingestResult = await runIngestion(rawText, { actor: observer, sourceDoc });
+      const ingestResult = await runIngestion(rawText, { actor: observer, sourceDoc, domainPack });
       if (!ingestResult.stopped) {
         harvestWhispersFromText(rawText, { maxNew: 10, observer });
         harvestTbdFieldWhispers(observer, role, 10);

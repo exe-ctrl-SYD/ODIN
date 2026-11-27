@@ -5,6 +5,13 @@ import { CATALOG_V2 } from './componentRegistry';
 import { getDefaultTemplateForSig } from './templateRegistry';
 import { lookupMasterTag } from '../tags/masterTagLibrary';
 import {
+  SCIENCE_CATEGORIES,
+  SCIENCE_CATEGORY_COLORS,
+  SCIENCE_CATEGORY_SCHEMA,
+  type DomainPackId,
+} from '../cognition/cognitiveOntology';
+import { isFullPersonalName } from '../cognition/nameFold';
+import {
   getDefaultYggdrasilLexicon,
   type LexicalPos,
   type ResolvedLexicalTaxon,
@@ -50,6 +57,7 @@ export interface ClassificationResult {
   category: string;
   categoryIndex: number;
   templateId?: string;
+  domainPack?: DomainPackId;
   confidence: number; // 0.0 to 1.0
   color: string;
   topCandidates: Array<{
@@ -703,9 +711,208 @@ export interface ClassifyInput {
   ignoreSelfLexicalSig?: boolean;
   /** When true (general lexical concepts), require stronger domain evidence (>=12 raw pts & >=0.72 conf) before leaving CPT. */
   lexicalConceptMode?: boolean;
+  domainPack?: DomainPackId;
 }
 
 const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
+const SCIENCE_SUPPRESSED_AUTO_SIGS = new Set<string>(SCIENCE_CATEGORY_SCHEMA.suppressedAutoSigs);
+
+interface ScienceRuleBucket {
+  readonly sig: string;
+  readonly phrases: readonly string[];
+  readonly unigrams: ReadonlySet<string>;
+}
+
+const SCIENCE_RULE_BUCKETS: readonly ScienceRuleBucket[] = [
+  {
+    sig: 'BIO',
+    phrases: [
+      'active transport', 'passive transport', 'facilitated diffusion',
+      'heart sound', 'heart sounds',
+      'cat scan', 'cat scans', 'ct scan', 'ct scans', 'pet scan', 'pet scans', 'mri scan', 'mri scans',
+      'action potential', 'action potentials', 'classical conditioning', 'operant conditioning',
+      'cellular respiration', 'blood flow', 'gas exchange', 'immune response',
+      'signal transduction', 'gene expression', 'protein synthesis', 'memory consolidation',
+    ],
+    unigrams: new Set([
+      'transport', 'diffusion', 'osmosis', 'filtration', 'secretion', 'absorption',
+      'digestion', 'respiration', 'circulation', 'contraction', 'relaxation',
+      'metabolism', 'homeostasis', 'mitosis', 'meiosis', 'transcription', 'translation',
+      'replication', 'phosphorylation', 'oxidation', 'reduction', 'hydrolysis', 'synthesis',
+      'photosynthesis', 'glycolysis', 'fermentation', 'conditioning', 'consolidation',
+      'encoding', 'retrieval', 'signaling', 'transduction', 'depolarization', 'repolarization',
+      'reflex', 'reflexes', 'scan', 'scans', 'imaging', 'tomography', 'radiography',
+      'microscopy', 'spectroscopy', 'chromatography', 'electrophoresis', 'assay', 'titration',
+      'heartbeat', 'pulse', 'clotting', 'coagulation', 'process', 'processes',
+      'mechanism', 'mechanisms', 'reaction', 'reactions', 'pathway', 'pathways', 'cycle', 'cycles',
+    ]),
+  },
+  {
+    sig: 'PHY',
+    phrases: [
+      'cell membrane', 'plasma membrane', 'mitral valve', 'aortic valve',
+      'tricuspid valve', 'pulmonary valve', 'heart valve', 'heart valves',
+      'cerebral cortex', 'spinal cord', 'blood vessel', 'blood vessels',
+      'nervous system', 'skeletal muscle', 'smooth muscle', 'cardiac muscle',
+      'bone marrow', 'lymph node', 'red blood cell', 'white blood cell',
+      'sister chromatid', 'sister chromatids',
+    ],
+    unigrams: new Set([
+      'valve', 'valves', 'heart', 'lung', 'lungs', 'brain', 'hippocampus', 'cortex',
+      'amygdala', 'cerebellum', 'thalamus', 'hypothalamus', 'medulla', 'pons',
+      'neuron', 'neurons', 'axon', 'axons', 'dendrite', 'dendrites', 'synapse', 'synapses',
+      'cell', 'cells', 'membrane', 'membranes', 'tissue', 'tissues', 'organ', 'organs',
+      'organelle', 'organelles', 'nucleus', 'nuclei', 'mitochondria', 'ribosome', 'ribosomes',
+      'lysosome', 'vesicle', 'vesicles', 'muscle', 'muscles', 'bone', 'bones',
+      'joint', 'joints', 'ligament', 'ligaments', 'tendon', 'tendons', 'cartilage',
+      'artery', 'arteries', 'vein', 'veins', 'capillary', 'capillaries', 'vessel', 'vessels',
+      'atrium', 'atria', 'ventricle', 'ventricles', 'aorta', 'septum', 'gland', 'glands',
+      'nerve', 'nerves', 'ganglion', 'plexus', 'tract', 'lobe', 'cavity',
+      'epithelium', 'epidermis', 'dermis', 'kidney', 'kidneys', 'nephron', 'liver',
+      'stomach', 'intestine', 'pancreas', 'spleen', 'bladder', 'trachea', 'bronchi', 'alveoli',
+      'skin', 'skeleton', 'skull', 'spine', 'receptor', 'receptors',
+      'chromosome', 'chromosomes', 'chromatid', 'chromatids',
+      'structure', 'structures', 'duct', 'canal', 'tubule', 'filament',
+    ]),
+  },
+  {
+    sig: 'ITM',
+    phrases: [
+      'carbon dioxide', 'amino acid', 'amino acids', 'fatty acid', 'fatty acids',
+      'nucleic acid', 'sodium ions', 'potassium ions', 'calcium ions', 'chloride ions',
+      'hydrochloric acid', 'blood plasma',
+    ],
+    unigrams: new Set([
+      'ion', 'ions', 'atom', 'atoms', 'molecule', 'molecules', 'compound', 'compounds',
+      'element', 'elements', 'isotope', 'acid', 'acids', 'salt', 'salts', 'water',
+      'oxygen', 'nitrogen', 'hydrogen', 'sodium', 'potassium', 'calcium', 'magnesium',
+      'chloride', 'phosphate', 'glucose', 'glycogen', 'starch', 'sugar', 'sugars',
+      'lipid', 'lipids', 'cholesterol', 'phospholipid', 'protein', 'proteins',
+      'enzyme', 'enzymes', 'peptide', 'dna', 'rna', 'atp', 'adp', 'hormone', 'hormones',
+      'insulin', 'glucagon', 'cortisol', 'dopamine', 'serotonin', 'epinephrine',
+      'norepinephrine', 'acetylcholine', 'histamine', 'melatonin', 'estrogen', 'testosterone',
+      'hemoglobin', 'collagen', 'keratin', 'actin', 'myosin',
+      'antibody', 'antibodies', 'antigen', 'antigens', 'cytokine',
+      'neurotransmitter', 'neurotransmitters', 'blood', 'plasma', 'serum', 'lymph',
+      'bile', 'urine', 'saliva', 'mucus', 'fluid', 'fluids',
+      'electrolyte', 'electrolytes', 'mineral', 'minerals', 'vitamin', 'vitamins',
+      'nutrient', 'nutrients', 'toxin', 'toxins', 'drug', 'drugs',
+      'substance', 'substances', 'chemical', 'chemicals', 'polymer', 'substrate', 'metabolite',
+    ]),
+  },
+  {
+    sig: 'CND',
+    phrases: [],
+    unigrams: new Set([
+      'disease', 'diseases', 'disorder', 'disorders', 'syndrome', 'syndromes',
+      'condition', 'conditions', 'symptom', 'symptoms', 'pathology', 'deficiency', 'deficit',
+      'hypertension', 'hypotension', 'arrhythmia', 'tachycardia', 'bradycardia',
+      'anemia', 'ischemia', 'infarction', 'stroke', 'edema', 'embolism', 'thrombosis',
+      'stenosis', 'regurgitation', 'murmur', 'diabetes', 'asthma', 'cancer', 'tumor',
+      'carcinoma', 'leukemia', 'ulcer', 'fracture', 'lesion', 'infection', 'sepsis',
+      'allergy', 'depression', 'anxiety', 'schizophrenia', 'dementia', 'epilepsy',
+      'migraine', 'amnesia', 'aphasia', 'insomnia', 'phobia', 'hypoxia', 'acidosis',
+      'alkalosis', 'dehydration',
+    ]),
+  },
+  {
+    sig: 'ORG',
+    phrases: [],
+    unigrams: new Set([
+      'university', 'institute', 'institutes', 'college', 'hospital', 'clinic',
+      'academy', 'society', 'association', 'foundation', 'agency', 'department',
+      'ministry', 'council', 'committee', 'consortium', 'organization', 'organisation',
+      'corporation', 'company', 'laboratory',
+    ]),
+  },
+  {
+    sig: 'LOC',
+    phrases: [],
+    unigrams: new Set([
+      'city', 'country', 'state', 'province', 'region', 'continent', 'island',
+      'ocean', 'sea', 'river', 'lake', 'mountain', 'valley', 'desert', 'forest',
+      'biome', 'habitat', 'ecosystem', 'campus', 'bay', 'gulf', 'peninsula',
+    ]),
+  },
+  {
+    sig: 'CPT',
+    phrases: [],
+    unigrams: new Set([
+      'theory', 'law', 'principle', 'hypothesis', 'model', 'concept', 'equation',
+      'formula', 'constant', 'ratio', 'gradient', 'threshold', 'index', 'scale',
+      'effect', 'paradox', 'theorem', 'axiom', 'entropy', 'energy', 'force',
+      'pressure', 'volume', 'mass', 'density', 'velocity', 'temperature',
+      'voltage', 'current', 'resistance', 'frequency', 'wavelength', 'potential',
+    ]),
+  },
+];
+
+const SCIENCE_TITLE_NON_PERSON_TERMS = new Set<string>([
+  'sound', 'sounds', 'scan', 'scans', 'cat', 'mri', 'pet', 'eeg', 'ecg', 'ekg',
+  'active', 'passive', 'high', 'low', 'sister', 'major', 'minor', 'free', 'open', 'closed',
+]);
+for (const bucket of SCIENCE_RULE_BUCKETS) {
+  for (const tok of bucket.unigrams) SCIENCE_TITLE_NON_PERSON_TERMS.add(tok);
+}
+
+function tokenizeAlphaNumLower(raw: string): string[] {
+  const norm = raw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return norm ? norm.split(/\s+/) : [];
+}
+
+function isSpuriousYggdrasilSigForPhrase(
+  rawTitle: string,
+  resolvedSig: string,
+  combinedLower: string,
+  domainPack?: DomainPackId,
+): boolean {
+  if (!resolvedSig) return false;
+  if (domainPack === 'science' && SCIENCE_SUPPRESSED_AUTO_SIGS.has(resolvedSig)) {
+    return true;
+  }
+  if (resolvedSig === 'FAU' || resolvedSig === 'FLO' || resolvedSig === 'RAC') {
+    if (
+      /\b[A-Z]{2,}\b/.test(rawTitle) ||
+      /\b(?:scans?|imaging|tomography|radiography|assay|tissue|tissues|cell|cells|membrane|sounds?|valves?)\b/i.test(
+        rawTitle,
+      )
+    ) {
+      return true;
+    }
+  }
+  if (resolvedSig === 'VEH') {
+    if (
+      /\b(?:active|passive|membrane|cellular|vesicular|axonal|electron|ion|ions|proton|coupled|facilitated|secondary)\b/i.test(
+        rawTitle,
+      ) ||
+      /\b(?:ions?|cells?|membranes?|atp|gradient|diffusion|osmosis|protein|channel|pump)\b/i.test(combinedLower)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function looksLikeSciencePersonalName(rawTitle: string): boolean {
+  const trimmed = rawTitle.trim();
+  if (!trimmed) return false;
+  const words = trimmed.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 5) return false;
+  const hasAcademicHonorific = /^(?:dr|doctor|prof|professor|mr|mrs|ms|miss|sir|dame)$/i.test(words[0])
+    && /^[A-Z]/.test(words[1] ?? '');
+  if (!hasAcademicHonorific && !isFullPersonalName(trimmed)) return false;
+  for (let idx = hasAcademicHonorific ? 1 : 0; idx < words.length; idx += 1) {
+    const w = words[idx];
+    if (w.length >= 2 && w === w.toUpperCase() && /[A-Z]/.test(w)) return false;
+    if (w.length === 1) continue;
+    const low = w.toLowerCase();
+    if (SCIENCE_TITLE_NON_PERSON_TERMS.has(low)) return false;
+    if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|itis|osis|oma|emia|penia|algia|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(low)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Mathematically scores all SIG catalog taxonomies against the input entity data.
@@ -714,6 +921,8 @@ const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
  */
 export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const { title = '', type = '', tags = [], path = '', frontmatter = {}, body = '', pos } = input;
+  const domainPack = input.domainPack;
+  const isSciencePack = domainPack === 'science';
 
   const scores = new Map<string, number>();
   for (const s of ALL_80_SIGS) {
@@ -726,6 +935,14 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const lowerPath = path.trim().toLowerCase();
   const lowerTags = tags.map((t) => t.trim().toLowerCase());
   const lowerBody = body.trim().toLowerCase();
+  const explicitRequestedSigs = new Set<string>();
+  if (SIG_LOOKUP.has(normType)) explicitRequestedSigs.add(normType);
+  if (ALIAS_TO_SIG[lowerType]) explicitRequestedSigs.add(ALIAS_TO_SIG[lowerType]);
+  for (const tag of lowerTags) {
+    const u = tag.toUpperCase();
+    if (SIG_LOOKUP.has(u)) explicitRequestedSigs.add(u);
+    if (ALIAS_TO_SIG[tag]) explicitRequestedSigs.add(ALIAS_TO_SIG[tag]);
+  }
 
   // 1. Direct SIG Code Match (Authoritative Weight: 100.0)
   if (SIG_LOOKUP.has(normType)) {
@@ -879,62 +1096,67 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   }
 
   // 5a. Title & Path Specific Lexical Triggers (Moderated Additive Cues: 18.0 to 60.0)
-  if (/^(chapter|act\s+(?:\d+|[ivx]+)|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
-    scores.set('CHP', (scores.get('CHP') || 0) + 34.0);
-  }
-  if (/species description template|race description template|species template|race template|the loom of life/i.test(lowerTitle) || /species description template|race description template|species template|race template|the loom of life/i.test(lowerBody)) {
-    scores.set('RAC', (scores.get('RAC') || 0) + 60.0);
-  } else if (/^(the loom of life|race codex|species description|species profile|race profile)/i.test(lowerTitle)) {
-    scores.set('RAC', (scores.get('RAC') || 0) + 52.0);
-  }
-  if (/\b(dungeon|crypt|tomb|catacomb|caverns|ruins)\b/i.test(lowerTitle) || lowerPath.includes('dungeon')) {
-    scores.set('ADS', (scores.get('ADS') || 0) + 26.0);
-  }
-  if (/a faction template|faction template|the fabric of power/i.test(lowerTitle) || /a faction template|faction template|faction identification/i.test(lowerBody) || /\b(faction:)\b/i.test(lowerTitle) || /\b(faction:)\b/i.test(lowerBody)) {
-    scores.set('FAC', (scores.get('FAC') || 0) + 60.0);
-  } else if (/\b(syndicate|empire|kingdom|cabal|order of|brotherhood|faction)\b/i.test(lowerTitle)) {
-    scores.set('FAC', (scores.get('FAC') || 0) + 36.0);
-  }
-  if (/character profile:/i.test(lowerTitle) || /character profile:/i.test(lowerBody) || lowerPath.includes('characters/')) {
-    scores.set('CHA', (scores.get('CHA') || 0) + 55.0);
-  } else if (/\b(lord|lady|captain|sir|dame|king|queen|prince|empress|keeper|scholar|master|father|brother|sister|elder|doctor|prof|professor)\b/i.test(lowerTitle)) {
-    scores.set('CHA', (scores.get('CHA') || 0) + 34.0);
-  }
-  if (/\b(sword|blade|staff|bow|dagger|shield|ring of|amulet of|talisman)\b/i.test(lowerTitle)) {
-    scores.set('ARF', (scores.get('ARF') || 0) + 22.0);
-    scores.set('ITM', (scores.get('ITM') || 0) + 18.0);
-  }
-  if (/primal dragons|the living echoes of power/i.test(lowerTitle) || /primal dragons/i.test(lowerBody)) {
-    scores.set('BEI', (scores.get('BEI') || 0) + 36.0);
-  }
-  if (lowerPath.includes('location') || lowerPath.includes('cities/') || lowerPath.includes('settlements/')) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 32.0);
-  }
-  if (/^(city-state|city|town|settlement|port|haven):/i.test(lowerTitle) || /city-state:|port city|shifting port|locations template/i.test(lowerBody) || /\* location name:/i.test(lowerBody)) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 46.0);
-  }
-  if (/^(land|region|continent|caldera|isle):/i.test(lowerTitle) || /large continental landmass|realm dossier/i.test(lowerBody)) {
-    scores.set('REG', (scores.get('REG') || 0) + 36.0);
-    scores.set('WLD', (scores.get('WLD') || 0) + 28.0);
-  }
-  if (/\b(fleet|armada|flotilla|navy|conclave|cabal|syndicate)\b/i.test(lowerTitle)) {
-    scores.set('FAC', (scores.get('FAC') || 0) + 34.0);
-    scores.set('VEH', (scores.get('VEH') || 0) + 28.0);
-  }
-  if (/\b(haven|city|town|port|citadel|fortress|sanctum|isle|valley|oakhaven)\b/i.test(lowerTitle) || lowerTitle.endsWith('haven') || lowerTitle.endsWith('port') || lowerTitle.endsWith('ford') || lowerTitle.endsWith('shire') || lowerTitle.endsWith('burg')) {
-    scores.set('LOC', (scores.get('LOC') || 0) + 36.0);
-  }
-  if (/\b(runes?|ward-runes?|sigils?|glyphs?|wards?)\b/i.test(lowerTitle)) {
-    scores.set('ARF', (scores.get('ARF') || 0) + 34.0);
-    scores.set('SPL', (scores.get('SPL') || 0) + 26.0);
-  }
-  if (/\b(mire|aether-mire|swamp|marsh|tide|abyss|fog|trench)\b/i.test(lowerTitle)) {
-    scores.set('ECO', (scores.get('ECO') || 0) + 34.0);
-    scores.set('MGS', (scores.get('MGS') || 0) + 26.0);
-  }
-  if (/\b(wraith|wraiths|specter|specters|phantom|ghost|monster|leviathan)\b/i.test(lowerTitle)) {
-    scores.set('FOE', (scores.get('FOE') || 0) + 36.0);
-    scores.set('BEI', (scores.get('BEI') || 0) + 26.0);
+  if (!isSciencePack) {
+    if (/^(chapter|act\s+(?:\d+|[ivx]+)|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
+      scores.set('CHP', (scores.get('CHP') || 0) + 34.0);
+    }
+    if (/species description template|race description template|species template|race template|the loom of life/i.test(lowerTitle) || /species description template|race description template|species template|race template|the loom of life/i.test(lowerBody)) {
+      scores.set('RAC', (scores.get('RAC') || 0) + 60.0);
+    } else if (/^(the loom of life|race codex|species description|species profile|race profile)/i.test(lowerTitle)) {
+      scores.set('RAC', (scores.get('RAC') || 0) + 52.0);
+    }
+    if (/\b(dungeon|crypt|tomb|catacomb|caverns|ruins)\b/i.test(lowerTitle) || lowerPath.includes('dungeon')) {
+      scores.set('ADS', (scores.get('ADS') || 0) + 26.0);
+    }
+    if (/a faction template|faction template|the fabric of power/i.test(lowerTitle) || /a faction template|faction template|faction identification/i.test(lowerBody) || /\b(faction:)\b/i.test(lowerTitle) || /\b(faction:)\b/i.test(lowerBody)) {
+      scores.set('FAC', (scores.get('FAC') || 0) + 60.0);
+    } else if (/\b(syndicate|empire|kingdom|cabal|order of|brotherhood|faction)\b/i.test(lowerTitle)) {
+      scores.set('FAC', (scores.get('FAC') || 0) + 36.0);
+    }
+    if (/character profile:/i.test(lowerTitle) || /character profile:/i.test(lowerBody) || lowerPath.includes('characters/')) {
+      scores.set('CHA', (scores.get('CHA') || 0) + 55.0);
+    } else if (/\b(lord|lady|captain|sir|dame|king|queen|prince|empress|keeper|scholar|master|father|brother|sister|elder|doctor|prof|professor)\b/i.test(lowerTitle)) {
+      scores.set('CHA', (scores.get('CHA') || 0) + 34.0);
+    }
+    if (/\b(sword|blade|staff|bow|dagger|shield|ring of|amulet of|talisman)\b/i.test(lowerTitle)) {
+      scores.set('ARF', (scores.get('ARF') || 0) + 22.0);
+      scores.set('ITM', (scores.get('ITM') || 0) + 18.0);
+    }
+    if (/primal dragons|the living echoes of power/i.test(lowerTitle) || /primal dragons/i.test(lowerBody)) {
+      scores.set('BEI', (scores.get('BEI') || 0) + 36.0);
+    }
+    if (lowerPath.includes('location') || lowerPath.includes('cities/') || lowerPath.includes('settlements/')) {
+      scores.set('LOC', (scores.get('LOC') || 0) + 32.0);
+    }
+    if (/^(city-state|city|town|settlement|port|haven):/i.test(lowerTitle) || /city-state:|port city|shifting port|locations template/i.test(lowerBody) || /\* location name:/i.test(lowerBody)) {
+      scores.set('LOC', (scores.get('LOC') || 0) + 46.0);
+    }
+    if (/^(land|region|continent|caldera|isle):/i.test(lowerTitle) || /large continental landmass|realm dossier/i.test(lowerBody)) {
+      scores.set('REG', (scores.get('REG') || 0) + 36.0);
+      scores.set('WLD', (scores.get('WLD') || 0) + 28.0);
+    }
+    if (/\b(fleet|armada|flotilla|navy|conclave|cabal|syndicate)\b/i.test(lowerTitle)) {
+      scores.set('FAC', (scores.get('FAC') || 0) + 34.0);
+      scores.set('VEH', (scores.get('VEH') || 0) + 28.0);
+    }
+    if (/\b(haven|city|town|port|citadel|fortress|sanctum|isle|valley|oakhaven)\b/i.test(lowerTitle) || lowerTitle.endsWith('haven') || lowerTitle.endsWith('port') || lowerTitle.endsWith('ford') || lowerTitle.endsWith('shire') || lowerTitle.endsWith('burg')) {
+      scores.set('LOC', (scores.get('LOC') || 0) + 36.0);
+    }
+    if (/\b(runes?|ward-runes?|sigils?|glyphs?|wards?)\b/i.test(lowerTitle)) {
+      scores.set('ARF', (scores.get('ARF') || 0) + 34.0);
+      scores.set('SPL', (scores.get('SPL') || 0) + 26.0);
+    }
+    if (/\b(mire|aether-mire|swamp|marsh|tide|abyss|fog|trench)\b/i.test(lowerTitle)) {
+      scores.set('ECO', (scores.get('ECO') || 0) + 34.0);
+      scores.set('MGS', (scores.get('MGS') || 0) + 26.0);
+    }
+    if (/\b(wraith|wraiths|specter|specters|phantom|ghost|monster|leviathan)\b/i.test(lowerTitle)) {
+      scores.set('FOE', (scores.get('FOE') || 0) + 36.0);
+      scores.set('BEI', (scores.get('BEI') || 0) + 26.0);
+    }
+    if (/\b(lost\s+tech|ancient\s+tech|precursor\s+tech|relic\s+tech)\b/i.test(lowerTitle)) {
+      scores.set('LTC', (scores.get('LTC') || 0) + 36.0);
+    }
   }
   if (/\b(module|service|package|api|router|compiler|daemon|microservice)\b/i.test(lowerTitle) || /\bpublic\s+api\b|\btech\s+debt\b|\bexports\s+&\s+public\s+contracts\b/i.test(lowerBody)) {
     scores.set('MOD', (scores.get('MOD') || 0) + 36.0);
@@ -948,9 +1170,6 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   if (/\b(biotech|biotechnology|genetic|symbiont|bio-augment|neural\s+implant)\b/i.test(lowerTitle)) {
     scores.set('BIO', (scores.get('BIO') || 0) + 38.0);
   }
-  if (/\b(lost\s+tech|ancient\s+tech|precursor\s+tech|relic\s+tech)\b/i.test(lowerTitle)) {
-    scores.set('LTC', (scores.get('LTC') || 0) + 36.0);
-  }
 
   // 5b. Yggdrasil Fractal Lexical Taxonomic Walk (Direct/Head Inheritance)
   const lexicon = getDefaultYggdrasilLexicon();
@@ -962,11 +1181,22 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       contextTags: lowerTags,
       contextText: combinedText,
     });
-    if (lexicalTaxon && lexicalTaxon.sig && lexicalTaxon.sig !== 'CPT') {
+    if (
+      lexicalTaxon &&
+      lexicalTaxon.sig &&
+      lexicalTaxon.sig !== 'CPT' &&
+      !isSpuriousYggdrasilSigForPhrase(title, lexicalTaxon.sig, combinedText, domainPack)
+    ) {
       const isSelfLemma = lexicalTaxon.synset.lemma === lowerTitle.replace(/\s+/g, '_');
       if (input.ignoreSelfLexicalSig && isSelfLemma) {
         const parentNode = lexicalTaxon.chain[1];
-        if (parentNode && parentNode.sig && parentNode.sig !== 'CPT' && !parentNode.tags.includes('auto-hypernym')) {
+        if (
+          parentNode &&
+          parentNode.sig &&
+          parentNode.sig !== 'CPT' &&
+          !parentNode.tags.includes('auto-hypernym') &&
+          !isSpuriousYggdrasilSigForPhrase(title, parentNode.sig, combinedText, domainPack)
+        ) {
           const currentTopScore = Math.max(...Array.from(scores.values()));
           if (currentTopScore < 75.0) {
             scores.set(parentNode.sig, (scores.get(parentNode.sig) || 0) + 30.0);
@@ -994,6 +1224,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const affinityBreakdown: ClassificationAffinityEntry[] = [];
   for (const aff of affinityScores) {
     if (!SIG_LOOKUP.has(aff.sig)) continue;
+    if (isSciencePack && SCIENCE_SUPPRESSED_AUTO_SIGS.has(aff.sig) && !explicitRequestedSigs.has(aff.sig)) continue;
+    if (isSpuriousYggdrasilSigForPhrase(title, aff.sig, combinedText, domainPack)) continue;
     const directPts = Math.min(44.0, aff.directScore * 8.5);
     const neighborPts = Math.min(16.0, aff.neighborScore * 6.5);
     const penaltyPts = Math.min(24.0, aff.antonymPenalty * 7.0);
@@ -1068,8 +1300,78 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     const rawKw = kwScores[i];
     if (rawKw <= 0) continue;
     const entry = SIG_INDEXED[i];
+    if (isSciencePack && SCIENCE_SUPPRESSED_AUTO_SIGS.has(entry.sig) && !explicitRequestedSigs.has(entry.sig)) {
+      continue;
+    }
+    if (isSpuriousYggdrasilSigForPhrase(title, entry.sig, combinedText, domainPack)) continue;
     const cap = entry.isMetaGuide && !explicitMetaIntent ? 6.0 : 30.0;
     scores.set(entry.sig, (scores.get(entry.sig) || 0) + Math.min(rawKw, cap));
+  }
+
+  // 6b. Science / Non-Fiction Domain Pack Scorer
+  if (isSciencePack && !SIG_LOOKUP.has(normType)) {
+    const titleTokenList = tokenizeAlphaNumLower(lowerTitle);
+    const titleTokenSet = new Set<string>(titleTokenList);
+    const titlePadded = titleTokenList.length > 0 ? ` ${titleTokenList.join(' ')} ` : '';
+    const bodyTokenList = tokenizeAlphaNumLower(lowerBody);
+    const bodyTokenSet = new Set<string>(bodyTokenList);
+    const bodyPadded = bodyTokenList.length > 0 ? ` ${bodyTokenList.join(' ')} ` : '';
+    let titleBucketHits = 0;
+
+    for (const bucket of SCIENCE_RULE_BUCKETS) {
+      let titlePts = 0;
+      let bodyPts = 0;
+      if (titlePadded) {
+        for (const phrase of bucket.phrases) {
+          if (titlePadded.includes(` ${phrase} `)) {
+            titlePts += 120.0;
+            titleBucketHits += 1;
+          }
+        }
+        let titleUniHits = 0;
+        for (const tok of titleTokenSet) {
+          if (bucket.unigrams.has(tok)) {
+            titleUniHits += 1;
+            titleBucketHits += 1;
+          } else if (
+            bucket.sig === 'CND' &&
+            /(?:itis|osis|oma|pathy|emia|penia|algia|phobia|plegia|rrhea|rrhage)$/.test(tok)
+          ) {
+            titlePts += 30.0;
+            titleBucketHits += 1;
+          }
+        }
+        if (titleUniHits > 0) {
+          titlePts += Math.min(56.0, titleUniHits * 28.0);
+        }
+      }
+      if (bodyPadded) {
+        for (const phrase of bucket.phrases) {
+          if (bodyPadded.includes(` ${phrase} `)) {
+            bodyPts += 6.0;
+          }
+        }
+        for (const tok of bodyTokenSet) {
+          if (bucket.unigrams.has(tok)) {
+            bodyPts += 4.0;
+          }
+        }
+      }
+      const addPts = titlePts + Math.min(14.0, bodyPts);
+      if (addPts > 0) {
+        scores.set(bucket.sig, (scores.get(bucket.sig) || 0) + addPts);
+      }
+    }
+
+    if (titleBucketHits === 0 && looksLikeSciencePersonalName(title)) {
+      scores.set('PER', (scores.get('PER') || 0) + 44.0);
+    }
+
+    for (const suppressedSig of SCIENCE_SUPPRESSED_AUTO_SIGS) {
+      if (!explicitRequestedSigs.has(suppressedSig) && scores.has(suppressedSig)) {
+        scores.set(suppressedSig, 0);
+      }
+    }
   }
 
   // 7. POS Safety Guard: non-noun lexical entries (verbs, adverbs, function words) cannot snap to narrative doc SIGs
@@ -1090,7 +1392,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const rawConfidence = bestEntry[1] > 40 ? 0.95 : Math.min(0.95, 0.4 + (bestEntry[1] - secondScore) / 40);
   const confidence = Math.max(0.5, Math.min(0.99, rawConfidence));
 
-  // Pick best or default to 'CPT' (for non-noun lexical POS / weak lexical concepts) or 'LOR' (for general cards)
+  // Pick best or default to 'CPT' (for non-noun lexical POS / weak lexical concepts / science pack) or 'LOR' (for general cards)
   const isWeakLexicalConcept = Boolean(
     input.lexicalConceptMode &&
     !SIG_LOOKUP.has(normType) &&
@@ -1102,21 +1404,25 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       ? 'CPT'
       : bestEntry[1] > (hasNonNounGuard ? 8.0 : 0)
         ? bestEntry[0]
-        : hasNonNounGuard || input.lexicalConceptMode
+        : hasNonNounGuard || input.lexicalConceptMode || isSciencePack
           ? 'CPT'
           : 'LOR'
   ).toUpperCase();
-  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get('LOR')!;
+  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get(isSciencePack ? 'CPT' : 'LOR')!;
+  const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
+  const resolvedColor = getColorForSig(meta.sig, { domainPack });
+  const scienceCatIdx = isSciencePack ? (SCIENCE_CATEGORIES as readonly string[]).indexOf(resolvedCategory) : -1;
+  const resolvedCategoryIndex = isSciencePack ? (scienceCatIdx >= 0 ? scienceCatIdx : 0) : meta.categoryIndex;
 
   const topCandidates = sorted
-    .filter(([sig]) => SIG_LOOKUP.has(sig))
+    .filter(([sig]) => SIG_LOOKUP.has(sig) && (!isSciencePack || !SCIENCE_SUPPRESSED_AUTO_SIGS.has(sig) || explicitRequestedSigs.has(sig)))
     .slice(0, 5)
     .map(([sig, score]) => {
       const m = SIG_LOOKUP.get(sig)!;
       return {
         sig,
         label: m.label,
-        category: m.category,
+        category: getCategoryForSig(m.sig, { domainPack }),
         score: Math.round((score / maxScore) * 100) / 100,
       };
     });
@@ -1143,11 +1449,12 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   return {
     sig: meta.sig,
     label: meta.label,
-    category: meta.category,
-    categoryIndex: meta.categoryIndex,
+    category: resolvedCategory,
+    categoryIndex: resolvedCategoryIndex,
     ...(meta.templateId ? { templateId: meta.templateId } : {}),
+    ...(domainPack ? { domainPack } : {}),
     confidence: Math.round(confidence * 100) / 100,
-    color: meta.color,
+    color: resolvedColor,
     topCandidates,
     suggestedFields,
     ...(affinityBreakdown.length > 0 ? { affinityBreakdown } : {}),
@@ -1254,18 +1561,25 @@ export function inferSemanticRelationVerb(
 }
 
 /**
- * Returns the canonical category for any SIG code.
+ * Returns the canonical category for any SIG code (or the science category when `domainPack === 'science'`).
  */
-export function getCategoryForSig(sig: string): string {
+export function getCategoryForSig(sig: string, options?: { domainPack?: DomainPackId }): string {
   const norm = (sig || '').trim().toUpperCase();
+  if (options?.domainPack === 'science') {
+    return SCIENCE_CATEGORY_SCHEMA.sigToCategory[norm] ?? SCIENCE_CATEGORY_SCHEMA.defaultCategory;
+  }
   return SIG_LOOKUP.get(norm)?.category || 'Lore & History';
 }
 
 /**
- * Returns the display color for any SIG code.
+ * Returns the display color for any SIG code (or the science category color when `domainPack === 'science'`).
  */
-export function getColorForSig(sig: string): string {
+export function getColorForSig(sig: string, options?: { domainPack?: DomainPackId }): string {
   const norm = (sig || '').trim().toUpperCase();
+  if (options?.domainPack === 'science') {
+    const sciCat = SCIENCE_CATEGORY_SCHEMA.sigToCategory[norm] ?? SCIENCE_CATEGORY_SCHEMA.defaultCategory;
+    return SCIENCE_CATEGORY_COLORS[sciCat] ?? '#60a5fa';
+  }
   const meta = SIG_LOOKUP.get(norm);
   if (meta) return meta.color;
   return '#64748b';

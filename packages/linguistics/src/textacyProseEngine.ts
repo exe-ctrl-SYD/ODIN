@@ -3,12 +3,15 @@
 
 import {
   ALL_NINE_LEXICAL_POS,
+  SCIENCE_CATEGORY_SCHEMA,
   classifyEntitySig,
   clusterPersonalNames,
   entityIdentityKey,
   extractContextCues,
   extractEntryFlags,
   foldEntityName,
+  getCategoryForSig,
+  getColorForSig,
   getDefaultYggdrasilLexicon,
   getLatestTemplateForSig,
   isFullPersonalName,
@@ -18,6 +21,7 @@ import {
   stripTrailingPossessive,
   uncertainSurfacePairs,
   type ClosedClassGrammarSets,
+  type DomainPackId,
   type EntityMergeReason,
   type LexicalPos,
   type SigAffinityScore,
@@ -362,6 +366,19 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
 function lookupVerbLemma(word: string): string | undefined {
   return Object.prototype.hasOwnProperty.call(VERB_LEMMA_MAP, word) ? VERB_LEMMA_MAP[word] : undefined;
 }
+
+const ACADEMIC_CIVIL_HONORIFICS = new Set([
+  'dr', 'doctor', 'prof', 'professor', 'mr', 'mrs', 'ms', 'miss',
+  'sir', 'dame', 'monsieur', 'madame', 'mademoiselle',
+]);
+
+const WORLD_PERSON_HONORIFICS = new Set([
+  ...ACADEMIC_CIVIL_HONORIFICS,
+  'captain', 'lord', 'lady', 'king', 'queen', 'prince', 'princess',
+  'duke', 'duchess', 'baron', 'baroness', 'general', 'commander', 'admiral',
+  'marshal', 'warden', 'father', 'mother', 'brother', 'sister',
+  'emperor', 'empress', 'chancellor', 'chief', 'chieftain', 'saint',
+]);
 
 const HONORIFIC_PREFIXES = new Set([
   'captain', 'lord', 'lady', 'king', 'queen', 'prince', 'princess', 'duke', 'duchess',
@@ -1415,14 +1432,76 @@ export function extractSubjectVerbObjectTriples(
 
 // ── 5. Noun Chunk Extraction (textacy.extract.noun_chunks) ───────────────────
 
-export function inferNounChunkSig(chunkText: string, headLower: string, prepBefore?: string): string {
+function isSpuriousYggdrasilMatch(
+  phrase: string,
+  resolvedSig: string,
+  evidence = '',
+  domainPack?: DomainPackId,
+): boolean {
+  if (!resolvedSig) return false;
+  if (domainPack === 'science' && SCIENCE_CATEGORY_SCHEMA.suppressedAutoSigs.includes(resolvedSig)) {
+    return true;
+  }
+  if (resolvedSig === 'FAU' || resolvedSig === 'FLO' || resolvedSig === 'RAC') {
+    if (
+      /\b[A-Z]{2,}\b/.test(phrase) ||
+      /\b(?:scans?|imaging|tomography|radiography|assay|tissue|tissues|cell|cells|membrane|sounds?|valves?)\b/i.test(
+        phrase,
+      )
+    ) {
+      return true;
+    }
+  }
+  if (resolvedSig === 'VEH') {
+    if (
+      /\b(?:active|passive|membrane|cellular|vesicular|axonal|electron|ion|ions|proton|coupled|facilitated|secondary)\b/i.test(
+        phrase,
+      ) ||
+      /\b(?:ions?|cells?|membranes?|atp|gradient|diffusion|osmosis|protein|channel|pump)\b/i.test(evidence)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inferNounChunkSig(
+  chunkText: string,
+  headLower: string,
+  prepBefore?: string,
+  options?: { domainPack?: DomainPackId },
+): string {
   const words = chunkText.split(/\s+/);
   const firstLower = words[0]?.toLowerCase() || '';
+  const domainPack = options?.domainPack;
+
+  if (domainPack === 'science') {
+    if (looksLikeIngestPerson(chunkText, { domainPack })) return 'PER';
+    const classified = classifyEntitySig({
+      title: chunkText,
+      body: chunkText,
+      domainPack: 'science',
+      lexicalConceptMode: true,
+    });
+    return classified.sig || 'CPT';
+  }
 
   const lexTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
-  if (lexTaxon && lexTaxon.sig && lexTaxon.sig !== 'CPT') return lexTaxon.sig;
+  if (
+    lexTaxon &&
+    lexTaxon.sig &&
+    lexTaxon.sig !== 'CPT' &&
+    !isSpuriousYggdrasilMatch(chunkText, lexTaxon.sig, chunkText, domainPack)
+  ) {
+    return lexTaxon.sig;
+  }
 
-  if (HONORIFIC_PREFIXES.has(firstLower) || ROLE_HEAD_NOUNS.has(headLower)) return 'CHA';
+  if (
+    (HONORIFIC_PREFIXES.has(firstLower) && !NON_PERSON_SCIENTIFIC_WORDS.has(headLower) && !CONCEPT_NAME_WORDS.has(headLower)) ||
+    ROLE_HEAD_NOUNS.has(headLower)
+  ) {
+    return 'CHA';
+  }
   if (FACTION_HEAD_NOUNS.has(headLower) || /\b(?:order|clan|synod|guild|council|house|ministry|legion)\b/i.test(chunkText)) return 'FAC';
   if (LOCATION_HEAD_NOUNS.has(headLower)) return 'LOC';
   if (ARTIFACT_HEAD_NOUNS.has(headLower)) return 'ITM';
@@ -1439,7 +1518,7 @@ export function inferNounChunkSig(chunkText: string, headLower: string, prepBefo
   return classified.sig || 'CPT';
 }
 
-export function extractNounChunks(text: string): TextacyNounChunk[] {
+export function extractNounChunks(text: string, options?: { domainPack?: DomainPackId }): TextacyNounChunk[] {
   const sentences = segmentProseSentences(text);
   const chunkMap = new Map<string, TextacyNounChunk>();
 
@@ -1500,7 +1579,7 @@ export function extractNounChunks(text: string): TextacyNounChunk[] {
                 head: headTok.text,
                 determiner,
                 modifiers,
-                inferredSig: inferNounChunkSig(phraseText, headTok.lower, prepBefore),
+                inferredSig: inferNounChunkSig(phraseText, headTok.lower, prepBefore, options),
                 grammaticalRole: role,
                 count: 1,
               });
@@ -1822,6 +1901,38 @@ const NON_PERSON_SCIENTIFIC_WORDS = new Set([
   'dorsal', 'ventral', 'parietal', 'visceral', 'thoracic', 'abdominal', 'pelvic', 'cervical',
   'lumbar', 'sacral', 'acute', 'chronic', 'clinical', 'medical', 'anatomical', 'physiological',
   'biological', 'biochemical', 'organic', 'inorganic', 'ionic', 'covalent', 'aqueous',
+  'heart', 'sound', 'sounds', 'scan', 'scans', 'cat', 'mri', 'pet', 'ct', 'eeg', 'ecg', 'ekg',
+  'dna', 'rna', 'atp', 'adp', 'cns', 'pns', 'transport', 'diffusion', 'osmosis', 'filtration',
+  'secretion', 'absorption', 'digestion', 'respiration', 'circulation', 'contraction',
+  'relaxation', 'excitation', 'inhibition', 'synthesis', 'oxidation', 'reduction', 'hydrolysis',
+  'mitosis', 'meiosis', 'transcription', 'translation', 'replication', 'mutation', 'evolution',
+  'adaptation', 'conditioning', 'perception', 'cognition', 'memory', 'learning', 'emotion',
+  'sensation', 'vision', 'hearing', 'sleep', 'pain', 'stress', 'blood', 'brain', 'lung', 'lungs',
+  'liver', 'kidney', 'kidneys', 'stomach', 'skin', 'eye', 'eyes', 'ear', 'ears', 'spine', 'skull',
+  'rib', 'ribs', 'body', 'chest', 'neck', 'head', 'mouth', 'nose', 'throat', 'trachea', 'bronchi',
+  'alveoli', 'atrium', 'atria', 'ventricle', 'ventricles', 'aorta', 'septum', 'pulse', 'murmur',
+  'murmurs', 'heartbeat', 'rhythm', 'beat', 'beats', 'active', 'passive', 'simple', 'facilitated',
+  'primary', 'secondary', 'central', 'peripheral', 'smooth', 'rough', 'high', 'low', 'fast', 'slow',
+  'short', 'long', 'deep', 'upper', 'lower', 'left', 'right', 'inner', 'outer', 'major', 'minor',
+  'normal', 'abnormal', 'positive', 'negative', 'open', 'closed', 'free', 'total', 'net',
+  'oxygen', 'carbon', 'dioxide', 'nitrogen', 'hydrogen', 'sodium', 'potassium', 'calcium',
+  'magnesium', 'chloride', 'phosphate', 'glucose', 'glycogen', 'starch', 'sugar', 'cholesterol',
+  'hemoglobin', 'insulin', 'glucagon', 'cortisol', 'dopamine', 'serotonin', 'epinephrine',
+  'acetylcholine', 'water', 'bile', 'urine', 'saliva', 'mucus', 'lymph', 'electrolyte',
+  'electrolytes', 'mineral', 'minerals', 'vitamin', 'vitamins', 'nutrient', 'nutrients',
+  'antibody', 'antibodies', 'antigen', 'antigens', 'toxin', 'toxins', 'drug', 'drugs',
+  'substance', 'substances', 'solution', 'solvent', 'solute', 'buffer', 'hypertension',
+  'hypotension', 'arrhythmia', 'anemia', 'ischemia', 'infarction', 'stroke', 'edema',
+  'diabetes', 'asthma', 'cancer', 'tumor', 'ulcer', 'fracture', 'lesion', 'infection',
+  'inflammation', 'immunity', 'allergy', 'disease', 'diseases', 'disorder', 'disorders',
+  'syndrome', 'syndromes', 'condition', 'conditions', 'symptom', 'symptoms', 'imaging',
+  'tomography', 'radiography', 'microscopy', 'spectroscopy', 'ultrasound', 'wave', 'waves',
+  'ray', 'rays', 'field', 'fields', 'force', 'forces', 'energy', 'power', 'heat', 'light',
+  'mass', 'density', 'velocity', 'frequency', 'wavelength', 'voltage', 'current', 'charge',
+  'flow', 'pump', 'pumps', 'channel', 'channels', 'pore', 'pores', 'carrier', 'carriers',
+  'transporter', 'transporters', 'process', 'processes', 'structure', 'structures', 'law', 'laws',
+  'effect', 'effects', 'method', 'methods', 'test', 'tests', 'stage', 'stages', 'state', 'states',
+  'level', 'levels', 'index', 'scale', 'chromatid', 'chromatids', 'sister',
 ]);
 
 export function isJunkEntityName(name: string): boolean {
@@ -1894,18 +2005,45 @@ export function isJunkEntityName(name: string): boolean {
   return false;
 }
 
-function looksLikeIngestPerson(name: string): boolean {
+function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackId } = {}): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(name) || name);
   if (!clean || isJunkEntityName(clean)) return false;
-  if (!isFullPersonalName(clean)) return false;
   const words = clean.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
-  for (const word of words) {
+  if (words.length < 2) return false;
+  const honorificSet = options.domainPack === 'science' ? ACADEMIC_CIVIL_HONORIFICS : WORLD_PERSON_HONORIFICS;
+  const hasHonorificPrefix = honorificSet.has(words[0].toLowerCase()) && startsWithCapital(words[1] ?? '');
+  if (!isFullPersonalName(clean) && !hasHonorificPrefix) return false;
+
+  for (let i = hasHonorificPrefix ? 1 : 0; i < words.length; i += 1) {
+    const word = words[i];
+    if (word.length >= 2 && word === word.toUpperCase() && /[A-Z]/.test(word)) return false;
     if (word.length === 1) continue;
     const low = word.toLowerCase();
-    if (CONCEPT_NAME_WORDS.has(low)) return false;
-    if (NON_PERSON_SCIENTIFIC_WORDS.has(low)) return false;
-    if (LOCATION_HEAD_NOUNS.has(low)) return false;
-    if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(low)) {
+    if (
+      CONCEPT_NAME_WORDS.has(low) ||
+      NON_PERSON_SCIENTIFIC_WORDS.has(low) ||
+      LOCATION_HEAD_NOUNS.has(low) ||
+      FACTION_HEAD_NOUNS.has(low) ||
+      ARTIFACT_HEAD_NOUNS.has(low) ||
+      CREATURE_HEAD_NOUNS.has(low)
+    ) {
+      return false;
+    }
+    if (
+      low.endsWith('s') &&
+      low.length > 3 &&
+      (NON_PERSON_SCIENTIFIC_WORDS.has(low.slice(0, -1)) ||
+        NON_PERSON_SCIENTIFIC_WORDS.has(low.slice(0, -2)) ||
+        CONCEPT_NAME_WORDS.has(low.slice(0, -1)) ||
+        LOCATION_HEAD_NOUNS.has(low.slice(0, -1)))
+    ) {
+      return false;
+    }
+    if (
+      /(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|itis|osis|oma|emia|penia|algia|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(
+        low,
+      )
+    ) {
       return false;
     }
   }
@@ -1938,31 +2076,63 @@ function evidenceMentionsRole(name: string, evidence: string): boolean {
   return pattern.test(evidence);
 }
 
-function sigFromCopula(evidence: string): string | null {
+function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId } = {}): string | null {
   const match = evidence.match(/\b(?:is|are|was|were)\s+(?:an?\s+|the\s+)?([^.]{3,80})/i);
   if (!match) return null;
   const complement = match[1].replace(/\s+(?:of|in|to|for|with|by|from)\s+.+$/i, '').trim();
   if (!complement || complement.length > 48) return null;
-  const cls = classifyEntitySig({ title: complement, lexicalConceptMode: true, body: '' });
+  const cls = classifyEntitySig({
+    title: complement,
+    lexicalConceptMode: true,
+    body: '',
+    ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+  });
   if (cls.sig !== 'CPT' && cls.sig !== 'LOR' && cls.confidence >= 0.8) return cls.sig;
   return null;
 }
 
-export function chooseIngestSig(name: string, evidence = ''): string {
-  if (looksLikeIngestPerson(name) || (looksLikeBareSurname(name) && evidenceMentionsRole(name, evidence))) {
+export function chooseIngestSig(name: string, evidence = '', options: { domainPack?: DomainPackId } = {}): string {
+  const domainPack = options.domainPack;
+  if (looksLikeIngestPerson(name, { domainPack }) || (looksLikeBareSurname(name) && evidenceMentionsRole(name, evidence))) {
     return 'PER';
   }
+  if (domainPack === 'science') {
+    const scienceCls = classifyEntitySig({
+      title: name,
+      body: evidence,
+      domainPack: 'science',
+      lexicalConceptMode: true,
+    });
+    if (scienceCls.sig && scienceCls.sig !== 'CPT' && scienceCls.sig !== 'LOR' && scienceCls.confidence >= 0.72) {
+      return scienceCls.sig;
+    }
+    const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack }) : null;
+    if (fromDefinition) return fromDefinition;
+    const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(name, { contextText: name });
+    if (taxon?.sig && taxon.sig !== 'CPT' && taxon.sig !== 'LOR' && !isSpuriousYggdrasilMatch(name, taxon.sig, evidence, domainPack)) {
+      return taxon.sig;
+    }
+    return 'CPT';
+  }
   const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(name, { contextText: name });
-  if (taxon?.sig && taxon.sig !== 'CPT' && taxon.sig !== 'LOR') return taxon.sig;
+  if (
+    taxon?.sig &&
+    taxon.sig !== 'CPT' &&
+    taxon.sig !== 'LOR' &&
+    !isSpuriousYggdrasilMatch(name, taxon.sig, evidence, domainPack)
+  ) {
+    return taxon.sig;
+  }
   const titleCls = classifyEntitySig({
     title: name,
     lexicalConceptMode: true,
     body: '',
+    ...(domainPack ? { domainPack } : {}),
   });
   if (titleCls.sig !== 'CPT' && titleCls.sig !== 'LOR' && titleCls.confidence >= 0.8) {
     return titleCls.sig;
   }
-  const fromDefinition = evidence ? sigFromCopula(evidence) : null;
+  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack }) : null;
   if (fromDefinition) return fromDefinition;
   return 'CPT';
 }
@@ -2049,25 +2219,32 @@ function mentionsOutsideCitations(
   return hits === 0;
 }
 
-function applyIngestSig(entity: TextacyExtractedEntity): void {
+function applyIngestSig(entity: TextacyExtractedEntity, options: { domainPack?: DomainPackId } = {}): void {
   const evidence = (entity.evidenceSentences ?? []).find((sentence) => evidenceIsUseful(sentence, entity.name))
     ?? entity.evidenceSentences?.[0]
     ?? '';
-  const sig = chooseIngestSig(entity.name, evidence);
+  const domainPack = options.domainPack;
+  const sig = chooseIngestSig(entity.name, evidence, { domainPack });
   const meta = SIG_LOOKUP.get(sig) || SIG_LOOKUP.get('CPT');
   if (!meta) return;
+  const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
+  const resolvedColor = getColorForSig(meta.sig, { domainPack });
   entity.sig = meta.sig;
   entity.sigLabel = meta.label;
-  entity.category = meta.category;
-  entity.color = meta.color;
-  entity.fields = { ...(entity.fields ?? {}), name: entity.name };
+  entity.category = resolvedCategory;
+  entity.color = resolvedColor;
+  entity.fields = {
+    ...(entity.fields ?? {}),
+    name: entity.name,
+    ...(domainPack === 'science' ? { domain_pack: 'science', domain_category: resolvedCategory } : {}),
+  };
 }
 
 function finalizeIngestGraph(
   entities: TextacyExtractedEntity[],
   triples: TextacySVOTriple[],
   proseText = '',
-  options: { surname?: boolean; proseLower?: string } = {},
+  options: { surname?: boolean; proseLower?: string; domainPack?: DomainPackId } = {},
 ): { entities: TextacyExtractedEntity[]; svoTriples: TextacySVOTriple[] } {
   const ranges = proseText ? citationRanges(proseText) : [];
   const proseLower = options.proseLower ?? (ranges.length > 0 ? proseText.toLowerCase() : '');
@@ -2181,7 +2358,7 @@ function finalizeIngestGraph(
     if (useful.length > 0) {
       entity.evidenceSentences = [...useful.slice(0, 3), ...entity.evidenceSentences.filter((sentence) => !useful.includes(sentence))].slice(0, 4);
     }
-    applyIngestSig(entity);
+    applyIngestSig(entity, { domainPack: options.domainPack });
     if (entity.aliases.length > 0) entity.fields.aliases = entity.aliases.join(' | ');
     const unsure = entity.mergeCandidates.filter((candidate) => candidate.reason !== 'accent-or-case' && candidate.reason !== 'possessive' && candidate.reason !== 'surname-full-name');
     if (unsure.length > 0) {
@@ -2219,6 +2396,7 @@ function finalizeIngestGraph(
 export interface TextacyAnalyzeOptions {
   sourceDoc?: string;
   spanOffset?: number;
+  domainPack?: DomainPackId;
 }
 
 /**
@@ -2256,7 +2434,7 @@ export function analyzeProseWithTextacy(
     spanOffset: options.spanOffset,
     observedSpellings: localSpellingObservations,
   });
-  const nounChunks = extractNounChunks(proseText);
+  const nounChunks = extractNounChunks(proseText, { domainPack: options.domainPack });
   const quotations = extractDirectQuotations(proseText);
   const keyterms = extractKeyterms(proseText, 12);
   const prepositionalPhrases = extractPrepositionalPhrases(proseText);
@@ -2323,7 +2501,7 @@ export function analyzeProseWithTextacy(
     let entry = entityCandidates.get(key);
     if (!entry) {
       const headWord = clean.split(/\s+/).pop()?.toLowerCase() || '';
-      const inferredSig = hintSig || inferNounChunkSig(clean, headWord);
+      const inferredSig = hintSig || inferNounChunkSig(clean, headWord, undefined, { domainPack: options.domainPack });
       entry = {
         name: bare,
         sig: inferredSig,
@@ -2393,9 +2571,12 @@ export function analyzeProseWithTextacy(
   }
 
   for (const q of quotations) {
-    const qCand = ensureCandidate(q.speaker, 'CHA');
+    const speakerSig = options.domainPack === 'science'
+      ? (looksLikeIngestPerson(q.speaker, { domainPack: 'science' }) ? 'PER' : undefined)
+      : 'CHA';
+    const qCand = ensureCandidate(q.speaker, speakerSig);
     if (qCand) {
-      qCand.sig = 'CHA';
+      if (speakerSig) qCand.sig = speakerSig;
       qCand.quotes.push(q.quotation);
       qCand.sentences.add(q.sentence);
     }
@@ -2443,23 +2624,27 @@ export function analyzeProseWithTextacy(
     const evidenceSentences = Array.from(cand.sentences);
     const usefulEvidence = evidenceSentences.filter((sentence) => evidenceIsUseful(sentence, cand.name));
     const evidenceText = (usefulEvidence[0] ?? evidenceSentences[0] ?? '');
+    const domainPack = options.domainPack;
     const classification = classifyEntitySig({
       title: cand.name,
-      body: '',
+      body: domainPack === 'science' ? evidenceText : '',
       lexicalConceptMode: true,
+      ...(domainPack ? { domainPack } : {}),
     });
 
     // Title and person-shape decide the category. A noisy evidence sentence must not
     // file a person under Calendar or a concept under Culinary.
     const yggTaxon = yggLexicon.resolveInheritedSigAndTags(cand.name, { contextText: cand.name });
-    const chosen = chooseIngestSig(cand.name, evidenceText);
+    const chosen = chooseIngestSig(cand.name, evidenceText, { domainPack });
     const finalSig = chosen !== 'CPT'
       ? chosen
-      : classification.sig && classification.sig !== 'LOR' && classification.confidence >= 0.8
+      : classification.sig && classification.sig !== 'LOR' && classification.confidence >= (domainPack === 'science' ? 0.72 : 0.8)
         ? classification.sig
         : 'CPT';
 
     const meta = SIG_LOOKUP.get(finalSig) || SIG_LOOKUP.get('CPT')!;
+    const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
+    const resolvedColor = getColorForSig(meta.sig, { domainPack });
     const adjectives = Array.from(cand.adjectives);
     const roles = Array.from(cand.roles);
 
@@ -2474,6 +2659,7 @@ export function analyzeProseWithTextacy(
     const fields: Record<string, string> = {
       name: cand.name,
       description: summaryText,
+      ...(domainPack === 'science' ? { domain_pack: 'science', domain_category: resolvedCategory } : {}),
     };
 
     if (finalSig === 'CHA') {
@@ -2535,7 +2721,7 @@ export function analyzeProseWithTextacy(
 
     const loreScript = [
       `@${containerLabel}:[${cand.name}]`,
-      `(|sig: "${finalSig}", category: "${meta.category}", engine: "textacy"|)`,
+      `(|sig: "${finalSig}", category: "${resolvedCategory}", engine: "textacy"|)`,
       ...relationLines,
       ...quoteLines,
       `* ${evidenceSentences.slice(0, 2).join(' ')}`,
@@ -2568,8 +2754,8 @@ export function analyzeProseWithTextacy(
       name: cand.name,
       sig: finalSig,
       sigLabel: meta.label,
-      category: meta.category,
-      color: meta.color,
+      category: resolvedCategory,
+      color: resolvedColor,
       confidence: Math.max(0.85, classification.confidence),
       rolesAndTitles: roles,
       adjectives,
@@ -2617,6 +2803,7 @@ export function analyzeProseWithTextacy(
   const finalized = finalizeIngestGraph(entities, svoTriples, proseText, {
     surname: options.spanOffset === undefined,
     proseLower,
+    domainPack: options.domainPack,
   });
   const finalContext = [
     `# TEXTACY LINGUISTIC PROSE CONTEXT (Sentences: ${sentences.length} | Triples: ${finalized.svoTriples.length})`,
@@ -2654,6 +2841,7 @@ export interface ChunkedProseOptions {
   /** When set, only this many entities are kept. Omit it to keep every extracted entity. */
   maxEntities?: number;
   sourceDoc?: string;
+  domainPack?: DomainPackId;
 }
 
 export interface IngestionCoverage {
@@ -2848,7 +3036,10 @@ function* runChunkedProseAnalysis(
   const sourceDoc = options.sourceDoc ?? 'document';
 
   if (totalChars <= maxChunkChars) {
-    const single = analyzeProseWithTextacy(cleanedText, { sourceDoc });
+    const single = analyzeProseWithTextacy(cleanedText, {
+      sourceDoc,
+      ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+    });
     const before = single.entities.length;
     const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
     out.result = {
@@ -2926,7 +3117,11 @@ function* runChunkedProseAnalysis(
     sampledChars += chunk.end - chunk.start;
     const rawSlice = cleanedText.slice(chunk.start, chunk.end);
     const chunkText = rawSlice.indexOf('\r') !== -1 ? rawSlice.replace(/\r\n?/g, '\n') : rawSlice;
-    const res = analyzeProseWithTextacy(chunkText, { sourceDoc, spanOffset: chunk.start });
+    const res = analyzeProseWithTextacy(chunkText, {
+      sourceDoc,
+      spanOffset: chunk.start,
+      ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+    });
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
     if (res.posDistribution) {
@@ -3107,7 +3302,10 @@ function* runChunkedProseAnalysis(
   const entitiesBeforeCap = rankedEntities.length;
   const cappedEntities = entityCap ? rankedEntities.slice(0, entityCap) : rankedEntities;
   // Second pass: surnames and full names that landed in different chunks.
-  const bookPass = finalizeIngestGraph(cappedEntities, svoTriples, '', { surname: true });
+  const bookPass = finalizeIngestGraph(cappedEntities, svoTriples, '', {
+    surname: true,
+    ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+  });
   const entities = bookPass.entities;
   const mergedTriples = bookPass.svoTriples;
 

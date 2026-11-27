@@ -160,14 +160,14 @@ export function createJobRunner({ onStopSleep } = {}) {
     lastJobStatus = makeIdleJobStatus();
   };
 
-  const analyzeProseOffThread = (rawText, { sourceDoc = 'ingest', maxChunkChars = 16000, job = null, onProgress = null } = {}) =>
+  const analyzeProseOffThread = (rawText, { sourceDoc = 'ingest', domainPack = undefined, maxChunkChars = 16000, job = null, onProgress = null } = {}) =>
     new Promise((resolve, reject) => {
       if (job?.stopRequested) {
         reject(new JobStoppedError('Ingest stopped by user'));
         return;
       }
       const worker = new Worker(new URL('./ingestWorker.mjs', import.meta.url), {
-        workerData: { rawText, sourceDoc, maxChunkChars },
+        workerData: { rawText, sourceDoc, domainPack, maxChunkChars },
       });
       if (job) job.activeWorker = worker;
       let settled = false;
