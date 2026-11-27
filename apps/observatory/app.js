@@ -1092,6 +1092,8 @@ function renderNornLearningInspectorBlock() {
     ? lastNornActionsView.filter((a) => Array.isArray(a.tags) && a.tags.includes('learn'))
     : [];
   const exec = plan?.execution ?? (plan?.executed !== undefined ? plan : null);
+  const matchedAff = plan?.matchedCardAffordance ?? exec?.matchedCardAffordance ?? null;
+  const cardAffs = Array.isArray(plan?.cardAffordances) ? plan.cardAffordances : [];
 
   return `
     <div class="telemetry-block" id="norn-learning-panel">
@@ -1109,6 +1111,17 @@ function renderNornLearningInspectorBlock() {
         <div class="kv-row"><span>Working Memory</span><span>${escapeHtml(summary.topGapSummary)}</span></div>
         <div class="kv-row"><span>Missing Fields / Unlinked / Low Conf / Staged</span><span>${summary.missingFieldCount + summary.explicitTbdCount} / ${summary.unlinkedMentionCount} / ${summary.lowConfidenceFactCount} / ${summary.stagedProposalsCount}</span></div>
       ` : '<div class="muted" style="font-size:11px;">Click "Ask Norn" to scan real vault gaps &amp; plan the next staged learning step.</div>'}
+      ${matchedAff ? `
+        <div style="margin-top:6px; padding:5px 7px; border-radius:6px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.28); font-size:11px;">
+          <strong>Card Action (${escapeHtml(matchedAff.objectTitle)})</strong>: ${escapeHtml(matchedAff.label)} <code>[${escapeHtml(matchedAff.kind)}]</code>
+        </div>
+      ` : ''}
+      ${cardAffs.length > 0 ? `
+        <div style="margin-top:6px;">
+          <div class="muted" style="font-size:10.5px; margin-bottom:2px;">Card Smart-Object Affordances (${cardAffs.length}):</div>
+          ${cardAffs.slice(0, 4).map((a) => `<div style="font-size:11px;">• <strong>${escapeHtml(a.objectTitle)}</strong>: ${escapeHtml(a.label)} <code>(${escapeHtml(a.kind)})</code></div>`).join('')}
+        </div>
+      ` : ''}
       ${steps.length > 0 ? `
         <div style="margin-top:6px;">
           <div class="muted" style="font-size:10.5px; margin-bottom:2px;">Planned Goal: ${escapeHtml(plan?.result?.selectedGoal?.label || 'Norn Learning')}</div>

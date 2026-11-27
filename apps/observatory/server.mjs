@@ -101,6 +101,7 @@ import {
   LEARNING_ACTION_IDS,
   LEARNING_GOAL_CLOSE_GAP,
   buildLearningWorkingMemory,
+  buildVaultCardAffordanceRegistry,
   registerLearningActions,
   weaveNornFate,
 } from '../../packages/core/dist/index.js';
@@ -1495,7 +1496,36 @@ function buildServerLearningContext(observer = 'creator:odin', role = 'creator')
     },
     ledger,
   );
-  return { world, registry, gapScan, ledger, wm };
+  const stagedWhisperIds = new Set(state.stagedWhisperProposals.keys());
+  const cardAffordances = buildVaultCardAffordanceRegistry(world, {
+    missingTemplateFields,
+    unlinkedMentions,
+    stagedWhisperIds,
+    maxAffordances: 32,
+    maxPerCard: 4,
+  });
+  return { world, registry, gapScan, ledger, wm, cardAffordances };
+}
+
+function serializeCardAffordance(aff) {
+  if (!aff) return null;
+  return {
+    id: aff.id,
+    kind: aff.kind,
+    objectNuid: aff.objectNuid,
+    objectTitle: aff.objectTitle,
+    affordanceTag: aff.affordanceTag,
+    label: aff.label,
+    cost: aff.cost,
+    ...(aff.fieldKey ? { fieldKey: aff.fieldKey } : {}),
+    ...(aff.fieldLabel ? { fieldLabel: aff.fieldLabel } : {}),
+    ...(aff.targetRef ? { targetRef: aff.targetRef } : {}),
+    ...(aff.sourceDoc ? { sourceDoc: aff.sourceDoc } : {}),
+    ...(aff.spanStart !== undefined ? { spanStart: aff.spanStart } : {}),
+    ...(aff.spanEnd !== undefined ? { spanEnd: aff.spanEnd } : {}),
+    ...(aff.mergeCandidate ? { mergeCandidate: aff.mergeCandidate } : {}),
+    ...(aff.aliasSurface ? { aliasSurface: aff.aliasSurface } : {}),
+  };
 }
 
 function planNornLearning({
@@ -1512,7 +1542,7 @@ function planNornLearning({
   seed = undefined,
   useRealWorkingMemory = true,
 } = {}) {
-  const { world, registry, gapScan, ledger, wm } = buildServerLearningContext(observer, role);
+  const { registry, gapScan, ledger, wm, cardAffordances } = buildServerLearningContext(observer, role);
   const cleanDomain = ['vtt_tactical', 'emergent_lore', 'cognitive', 'hybrid'].includes(domain)
     ? domain
     : 'cognitive';
@@ -1524,7 +1554,10 @@ function planNornLearning({
 
   const hasCallerTags = Array.isArray(tags) && tags.length > 0;
   const hasCallerGoal = Boolean(goal && typeof goal === 'object');
-  const hasLearningGap = Boolean(mergedFacts?.learning_gaps_present || mergedFacts?.tbd_gaps_present);
+  const hasMergeAffordance = cardAffordances.affordances.some((a) => a.kind === 'merge_candidate_review');
+  const hasLearningGap = Boolean(
+    mergedFacts?.learning_gaps_present || mergedFacts?.tbd_gaps_present || hasMergeAffordance,
+  );
 
   let effectiveTags = hasCallerTags ? tags : [];
   let effectiveGoal = hasCallerGoal ? goal : undefined;
@@ -1536,7 +1569,8 @@ function planNornLearning({
     effectivePreferredGoalId = LEARNING_GOAL_CLOSE_GAP.id;
   }
 
-  const resolvedTargetName = targetName ?? wm.summary.topTargetTitle ?? 'Vault Knowledge';
+  const firstAff = cardAffordances.affordances[0] ?? null;
+  const resolvedTargetName = targetName ?? wm.summary.topTargetTitle ?? firstAff?.objectTitle ?? 'Vault Knowledge';
   const result = weaveNornFate({
     actorName,
     targetName: resolvedTargetName,
@@ -1548,11 +1582,29 @@ function planNornLearning({
     ...(effectiveGoal ? { goal: effectiveGoal } : {}),
     ...(typeof seed === 'number' ? { seed } : {}),
     actionRegistry: registry,
+    affordanceRegistry: cardAffordances.registry,
   });
 
   const learningSet = new Set(LEARNING_ACTION_IDS);
   const nextLearningAction =
-    result.plannedSteps.find((s) => learningSet.has(s.id)) ?? result.plannedSteps[0] ?? null;
+    result.plannedSteps.find((s) => learningSet.has(s.id) || cardAffordances.byId.has(s.id)) ??
+    result.plannedSteps[0] ??
+    null;
+
+  let matchedCardAffordance = null;
+  if (nextLearningAction) {
+    if (cardAffordances.byId.has(nextLearningAction.id)) {
+      matchedCardAffordance = cardAffordances.byId.get(nextLearningAction.id);
+    } else if (nextLearningAction.id === 'learn_ask_whisper') {
+      matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'ask_missing_field') ?? null;
+    } else if (nextLearningAction.id === 'learn_propose_link') {
+      matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'propose_link') ?? null;
+    } else if (nextLearningAction.id === 'learn_request_source') {
+      matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'open_source_span') ?? null;
+    } else if (nextLearningAction.id === 'learn_verify_staged') {
+      matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'merge_candidate_review') ?? null;
+    }
+  }
 
   return {
     learningNeeded: hasLearningGap,
@@ -1562,6 +1614,8 @@ function planNornLearning({
       unlinkedMentions: gapScan.unlinkedMentions.slice(0, 10),
       lowConfidenceBeliefs: listLowConfidenceLedgerBeliefs(ledger).slice(0, 8),
     },
+    cardAffordances: cardAffordances.affordances.map(serializeCardAffordance),
+    matchedCardAffordance: serializeCardAffordance(matchedCardAffordance),
     nextLearningAction,
     result,
   };
@@ -1573,7 +1627,7 @@ function executeOneStagedLearningStep({
   actorName = 'Odin',
   seed = undefined,
 } = {}) {
-  const { world, registry, gapScan, ledger, wm } = buildServerLearningContext(observer, role);
+  const { world, registry, gapScan, ledger, wm, cardAffordances } = buildServerLearningContext(observer, role);
   const planned = planNornLearning({
     observer,
     role,
@@ -1604,18 +1658,28 @@ function executeOneStagedLearningStep({
       reliability: null,
       workingMemorySummary: planned.workingMemorySummary,
       gaps: planned.gaps,
+      cardAffordances: planned.cardAffordances,
+      matchedCardAffordance: null,
       plan: planned.result,
     };
   }
 
   const chosen = planned.nextLearningAction;
   const actionId = chosen.id;
+  const chosenAffordance = cardAffordances.byId.get(actionId) ?? null;
+  const affTrackMap = {
+    ask_missing_field: 'learn_ask_whisper',
+    propose_link: 'learn_propose_link',
+    open_source_span: 'learn_request_source',
+    merge_candidate_review: 'learn_verify_staged',
+  };
+  const outcomeActionId = chosenAffordance ? (affTrackMap[chosenAffordance.kind] ?? actionId) : actionId;
   let stepOk = false;
   let stepReason = '';
   let contextKey = 'epistemic:general';
   let stagedItem = null;
 
-  if (actionId === 'learn_ask_whisper') {
+  if (actionId === 'learn_ask_whisper' || chosenAffordance?.kind === 'ask_missing_field') {
     const visibleCards = state.engine.queries.card.list({ observer, role });
     const gap = gapScan.missingTemplateFields[0] ?? null;
     if (gap) {
@@ -1710,7 +1774,7 @@ function executeOneStagedLearningStep({
         stepReason = 'No missing template fields available to stage.';
       }
     }
-  } else if (actionId === 'learn_propose_link') {
+  } else if (actionId === 'learn_propose_link' || chosenAffordance?.kind === 'propose_link') {
     const visibleCards = state.engine.queries.card.list({ observer, role });
     const item = gapScan.unlinkedMentions[0] ?? null;
     if (item) {
@@ -1810,11 +1874,64 @@ function executeOneStagedLearningStep({
     } else {
       stepReason = 'No staged proposals found to verify.';
     }
+  } else if (chosenAffordance?.kind === 'merge_candidate_review') {
+    const targetCard = world.cards.get(chosenAffordance.objectNuid);
+    const candidateName = chosenAffordance.mergeCandidate || chosenAffordance.aliasSurface || 'duplicate';
+    const wid = `whisper:merge:${chosenAffordance.objectNuid}:${slugifyToken(candidateName)}`;
+    const qRaw = `Should "${candidateName}" be merged with "${chosenAffordance.objectTitle}" or kept separate?`;
+    if (!world.whispers.has(wid)) {
+      state.engine.commands.whisper.raise({
+        id: wid,
+        actor: 'norn:card-affordance-merge',
+        targetNuid: chosenAffordance.objectNuid,
+        message: `[MERGE_REVIEW] candidate="${escapeWhisperAttr(candidateName, 80)}" | question="${escapeWhisperAttr(qRaw, 200)}"`,
+      });
+    }
+    stagedItem = {
+      whisperId: wid,
+      kind: 'merge_candidate_review',
+      targetNuid: chosenAffordance.objectNuid,
+      targetTitle: targetCard?.title ?? chosenAffordance.objectTitle,
+      mergeCandidate: candidateName,
+      question: qRaw,
+      stageOnly: true,
+      source: 'norn:card_affordance:merge_candidate_review',
+      createdAt: new Date().toISOString(),
+    };
+    state.stagedWhisperProposals.set(wid, stagedItem);
+    contextKey = `merge:${chosenAffordance.objectNuid}`;
+    stepOk = true;
+    stepReason = `Staged merge review for "${candidateName}" on "${chosenAffordance.objectTitle}".`;
+  } else if (chosenAffordance?.kind === 'open_source_span') {
+    const targetCard = world.cards.get(chosenAffordance.objectNuid);
+    const spanStart = Number(chosenAffordance.spanStart ?? 0);
+    const spanEnd = Number(chosenAffordance.spanEnd ?? 0);
+    const sourceDoc = String(chosenAffordance.sourceDoc ?? 'source');
+    const wid = `whisper:span:${chosenAffordance.objectNuid}:${spanStart}_${spanEnd}`;
+    const qRaw = `Inspect source span [${spanStart}..${spanEnd}] in ${sourceDoc} for "${chosenAffordance.objectTitle}".`;
+    stagedItem = {
+      whisperId: wid,
+      kind: 'open_source_span',
+      targetNuid: chosenAffordance.objectNuid,
+      targetTitle: targetCard?.title ?? chosenAffordance.objectTitle,
+      sourceDoc,
+      spanStart,
+      spanEnd,
+      excerpt: String(targetCard?.content ?? '').slice(0, 220),
+      question: qRaw,
+      stageOnly: true,
+      source: 'norn:card_affordance:open_source_span',
+      createdAt: new Date().toISOString(),
+    };
+    state.stagedWhisperProposals.set(wid, stagedItem);
+    contextKey = `span:${chosenAffordance.objectNuid}`;
+    stepOk = true;
+    stepReason = `Staged source span check (${sourceDoc} [${spanStart}..${spanEnd}]) on "${chosenAffordance.objectTitle}".`;
   } else {
     stepReason = `Action "${actionId}" is planned but not a staged-only learning runner.`;
   }
 
-  const outcome = registry.recordOutcome(actionId, {
+  const outcome = registry.recordOutcome(outcomeActionId, {
     ok: stepOk,
     goalId: LEARNING_GOAL_CLOSE_GAP.id,
     contextKey,
@@ -1848,9 +1965,13 @@ function executeOneStagedLearningStep({
     reason: stepReason,
     stagedItem,
     outcome,
-    reliability: registry.computeReliabilityProfile(actionId),
+    reliability: registry.computeReliabilityProfile(outcomeActionId),
     workingMemorySummary: planned.workingMemorySummary,
     gaps: planned.gaps,
+    cardAffordances: planned.cardAffordances,
+    matchedCardAffordance: chosenAffordance
+      ? serializeCardAffordance(chosenAffordance)
+      : planned.matchedCardAffordance,
     plan: planned.result,
   };
 }

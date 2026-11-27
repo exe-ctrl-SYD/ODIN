@@ -1,0 +1,415 @@
+// @target: /packages/core/src/intent/norn/cardAffordances.ts [new file] | @lang: typescript | @theory: Ecological Psychology & GOAP Affordances
+// @intent: Advertise real vault cards as Sims-style SmartObjectAffordances derived from gaps, aliases, source spans, and merge candidates without VTT defaults.
+
+import { entityIdentityKey } from '../../cognition/nameFold';
+import {
+  scanUnlinkedCardMentions,
+  type MissingTemplateFieldGap,
+  type UnlinkedMentionGap,
+} from '../../knowledge/huginn/epistemicGapScanner';
+import { isSystemProtectedCard } from '../../knowledge/huginn/systemBoundaryGuard';
+import type { CoreCardRecord, CoreWorldState } from '../../persistence/store';
+import {
+  SmartObjectAffordanceRegistry,
+  type SmartObjectAffordance,
+} from './nornEngine';
+
+export type CardAffordanceKind =
+  | 'ask_missing_field'
+  | 'propose_link'
+  | 'open_source_span'
+  | 'merge_candidate_review';
+
+export interface CardAffordanceDescriptor extends SmartObjectAffordance {
+  kind: CardAffordanceKind;
+  fieldKey?: string;
+  fieldLabel?: string;
+  targetRef?: string;
+  sourceDoc?: string;
+  spanStart?: number;
+  spanEnd?: number;
+  mergeCandidate?: string;
+  aliasSurface?: string;
+}
+
+export interface VaultCardAffordancesInput {
+  missingTemplateFields?: readonly MissingTemplateFieldGap[];
+  unlinkedMentions?: readonly UnlinkedMentionGap[];
+  stagedWhisperIds?: ReadonlySet<string>;
+  maxAffordances?: number;
+  maxPerCard?: number;
+}
+
+export interface VaultCardAffordanceBundle {
+  registry: SmartObjectAffordanceRegistry;
+  affordances: CardAffordanceDescriptor[];
+  byId: Map<string, CardAffordanceDescriptor>;
+}
+
+function slugifyAffordancePart(raw: string, maxLen = 28): string {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  let out = '';
+  let prevUnderscore = false;
+  for (let i = 0; i < lower.length && out.length < maxLen; i += 1) {
+    const code = lower.charCodeAt(i);
+    const isAlnum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    if (isAlnum) {
+      out += lower[i];
+      prevUnderscore = false;
+    } else if (!prevUnderscore && out.length > 0) {
+      out += '_';
+      prevUnderscore = true;
+    }
+  }
+  while (out.endsWith('_')) out = out.slice(0, -1);
+  return out || 'item';
+}
+
+function slugifyUnlinkedToken(raw: string): string {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  let out = '';
+  let prevDash = false;
+  for (let i = 0; i < lower.length && out.length < 48; i += 1) {
+    const code = lower.charCodeAt(i);
+    const isAlnum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    if (isAlnum) {
+      out += lower[i];
+      prevDash = false;
+    } else if (!prevDash && out.length > 0) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  while (out.endsWith('-')) out = out.slice(0, -1);
+  return out || 'ref';
+}
+
+function isSmartObjectEligibleCard(card: CoreCardRecord | undefined): card is CoreCardRecord {
+  if (!card || card.deleted) return false;
+  if (isSystemProtectedCard(card)) return false;
+  if ((card.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage')) return false;
+  const st = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (st === 'cold' || st === 'cold-storage') return false;
+  if (card.fields?.cold_storage === 'true' || card.fields?.cold_storage === true) return false;
+  return true;
+}
+
+function isExplicitTbdValue(val: unknown): string | null {
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const obj = val as { kind?: unknown; question?: unknown };
+    if (obj.kind === 'tbd') {
+      return typeof obj.question === 'string' && obj.question.trim() ? obj.question.trim() : '';
+    }
+    return null;
+  }
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  const m = /^\[(?:TBD|To Be Determined)(?::([^\]]*))?\]\.?$/i.exec(trimmed);
+  if (m) return (m[1] ?? '').trim();
+  if (/^TBD$/i.test(trimmed)) return '';
+  return null;
+}
+
+function splitPipeTokens(raw: unknown): string[] {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of txt.split('|')) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function cleanMergeCandidateName(raw: string): string {
+  const paren = raw.indexOf('(');
+  return (paren >= 0 ? raw.slice(0, paren) : raw).trim();
+}
+
+function isWhisperBlocked(
+  wid: string,
+  world: CoreWorldState,
+  stagedWhisperIds?: ReadonlySet<string>,
+): boolean {
+  if (world.whispers.has(wid)) return true;
+  if (stagedWhisperIds?.has(wid)) return true;
+  return false;
+}
+
+export function collectCardAffordancesForCard(
+  card: CoreCardRecord,
+  context: {
+    world: CoreWorldState;
+    missingTemplateFields?: readonly MissingTemplateFieldGap[];
+    unlinkedMentions?: readonly UnlinkedMentionGap[];
+    aliasMergeHintsByNuid?: ReadonlyMap<string, readonly string[]>;
+    stagedWhisperIds?: ReadonlySet<string>;
+    maxPerCard?: number;
+  },
+): CardAffordanceDescriptor[] {
+  if (!isSmartObjectEligibleCard(card)) return [];
+  const { world, stagedWhisperIds } = context;
+  const maxPerCard = Math.max(1, Math.min(8, Math.trunc(context.maxPerCard ?? 4)));
+  const cardSlug = slugifyAffordancePart(card.title, 20);
+  const out: CardAffordanceDescriptor[] = [];
+  const seenIds = new Set<string>();
+
+  const pushUnique = (desc: CardAffordanceDescriptor): void => {
+    if (out.length >= maxPerCard || seenIds.has(desc.id)) return;
+    seenIds.add(desc.id);
+    out.push(desc);
+  };
+
+  // 1. ask_missing_field (from scanner gaps OR explicit [TBD] fields)
+  let addedFieldAffordance = false;
+  for (const gap of context.missingTemplateFields ?? []) {
+    if (gap.cardNuid !== card.nuid) continue;
+    const wid = `whisper:sig:${card.nuid}:${gap.fieldKey}`;
+    if (isWhisperBlocked(wid, world, stagedWhisperIds)) continue;
+    const fieldLabel = gap.fieldLabel || gap.fieldKey;
+    pushUnique({
+      id: `ask_missing_field_${cardSlug}_${slugifyAffordancePart(gap.fieldKey, 18)}`,
+      kind: 'ask_missing_field',
+      objectNuid: card.nuid,
+      objectTitle: card.title,
+      affordanceTag: '#learn',
+      label: `Ask Missing Field \x22${fieldLabel}\x22 on ${card.title}`,
+      cost: 1.1,
+      preconditions: [{ fact: 'missing_fields_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'card_field_question_staged', operation: 'set', value: true },
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+      ],
+      loreScriptVerb: 'asks_missing_field_on',
+      fieldKey: gap.fieldKey,
+      fieldLabel,
+    });
+    addedFieldAffordance = true;
+    break;
+  }
+
+  if (!addedFieldAffordance) {
+    const fields = card.fields ?? {};
+    for (const fKey of Object.keys(fields)) {
+      if (!Object.prototype.hasOwnProperty.call(fields, fKey)) continue;
+      if (isExplicitTbdValue(fields[fKey]) === null) continue;
+      const wid = `whisper:tbd:${card.nuid}:${fKey}`;
+      if (isWhisperBlocked(wid, world, stagedWhisperIds)) continue;
+      pushUnique({
+        id: `ask_missing_field_${cardSlug}_${slugifyAffordancePart(fKey, 18)}`,
+        kind: 'ask_missing_field',
+        objectNuid: card.nuid,
+        objectTitle: card.title,
+        affordanceTag: '#learn',
+        label: `Ask Missing Field \x22${fKey}\x22 on ${card.title}`,
+        cost: 1.1,
+        preconditions: [{ fact: 'missing_fields_present', operator: 'truthy' }],
+        effects: [
+          { fact: 'card_field_question_staged', operation: 'set', value: true },
+          { fact: 'learning_step_staged', operation: 'set', value: true },
+        ],
+        loreScriptVerb: 'asks_missing_field_on',
+        fieldKey: fKey,
+        fieldLabel: fKey,
+      });
+      break;
+    }
+  }
+
+  // 2. propose_link (from scanner unlinked mentions on this card)
+  for (const gap of context.unlinkedMentions ?? []) {
+    if (gap.sourceNuid !== card.nuid) continue;
+    const wid = `whisper:unlinked:${slugifyUnlinkedToken(gap.targetRef)}`;
+    if (isWhisperBlocked(wid, world, stagedWhisperIds)) continue;
+    pushUnique({
+      id: `propose_link_${cardSlug}_${slugifyAffordancePart(gap.targetRef, 18)}`,
+      kind: 'propose_link',
+      objectNuid: card.nuid,
+      objectTitle: card.title,
+      affordanceTag: '#learn',
+      label: `Propose Link [[${gap.targetRef}]] on ${card.title}`,
+      cost: 1.1,
+      preconditions: [{ fact: 'unlinked_mentions_present', operator: 'truthy' }],
+      effects: [
+        { fact: 'card_link_proposal_staged', operation: 'set', value: true },
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+      ],
+      loreScriptVerb: 'proposes_link_on',
+      targetRef: gap.targetRef,
+    });
+    break;
+  }
+
+  // 3. merge_candidate_review (from fields.merge_candidates or colliding aliases)
+  const rawMergeCands = splitPipeTokens(card.fields?.merge_candidates);
+  const aliasHints = context.aliasMergeHintsByNuid?.get(card.nuid) ?? [];
+  let addedMerge = false;
+  for (const rawCand of rawMergeCands) {
+    const cleanCand = cleanMergeCandidateName(rawCand);
+    if (!cleanCand) continue;
+    const wid = `whisper:merge:${card.nuid}:${slugifyUnlinkedToken(cleanCand)}`;
+    if (isWhisperBlocked(wid, world, stagedWhisperIds)) continue;
+    pushUnique({
+      id: `merge_candidate_review_${cardSlug}_${slugifyAffordancePart(cleanCand, 18)}`,
+      kind: 'merge_candidate_review',
+      objectNuid: card.nuid,
+      objectTitle: card.title,
+      affordanceTag: '#learn',
+      label: `Review Merge Candidate \x22${cleanCand}\x22 on ${card.title}`,
+      cost: 1.1,
+      preconditions: [],
+      effects: [
+        { fact: 'card_merge_review_staged', operation: 'set', value: true },
+        { fact: 'learning_step_staged', operation: 'set', value: true },
+      ],
+      loreScriptVerb: 'reviews_merge_candidate_on',
+      mergeCandidate: cleanCand,
+    });
+    addedMerge = true;
+    break;
+  }
+  if (!addedMerge && aliasHints.length > 0) {
+    const aliasSurface = aliasHints[0];
+    const wid = `whisper:merge:${card.nuid}:${slugifyUnlinkedToken(aliasSurface)}`;
+    if (!isWhisperBlocked(wid, world, stagedWhisperIds)) {
+      pushUnique({
+        id: `merge_candidate_review_${cardSlug}_${slugifyAffordancePart(aliasSurface, 18)}`,
+        kind: 'merge_candidate_review',
+        objectNuid: card.nuid,
+        objectTitle: card.title,
+        affordanceTag: '#learn',
+        label: `Review Alias Overlap \x22${aliasSurface}\x22 on ${card.title}`,
+        cost: 1.1,
+        preconditions: [],
+        effects: [
+          { fact: 'card_merge_review_staged', operation: 'set', value: true },
+          { fact: 'learning_step_staged', operation: 'set', value: true },
+        ],
+        loreScriptVerb: 'reviews_merge_candidate_on',
+        mergeCandidate: aliasSurface,
+        aliasSurface,
+      });
+    }
+  }
+
+  // 4. open_source_span (when card retains source span provenance)
+  const sourceDoc = String(card.fields?.source_doc ?? '').trim();
+  const spanStart = Number(card.fields?.source_start ?? -1);
+  const spanEnd = Number(card.fields?.source_end ?? -1);
+  if (
+    sourceDoc &&
+    Number.isFinite(spanStart) &&
+    Number.isFinite(spanEnd) &&
+    spanStart >= 0 &&
+    spanEnd > spanStart
+  ) {
+    const startInt = Math.trunc(spanStart);
+    const endInt = Math.trunc(spanEnd);
+    const wid = `whisper:span:${card.nuid}:${startInt}_${endInt}`;
+    if (!isWhisperBlocked(wid, world, stagedWhisperIds)) {
+      pushUnique({
+        id: `open_source_span_${cardSlug}_${startInt}_${endInt}`,
+        kind: 'open_source_span',
+        objectNuid: card.nuid,
+        objectTitle: card.title,
+        affordanceTag: '#learn',
+        label: `Open Source Span (${sourceDoc} [${startInt}..${endInt}]) on ${card.title}`,
+        cost: 1.2,
+        preconditions: [],
+        effects: [
+          { fact: 'card_source_span_opened', operation: 'set', value: true },
+          { fact: 'source_read_requested', operation: 'set', value: true },
+        ],
+        loreScriptVerb: 'opens_source_span_on',
+        sourceDoc,
+        spanStart: startInt,
+        spanEnd: endInt,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Derive domain-general Sims-style SmartObjectAffordances for every active vault card
+ * so Norn planning receives concrete card-level actions instead of empty VTT defaults.
+ */
+export function buildVaultCardAffordanceRegistry(
+  world: CoreWorldState,
+  input: VaultCardAffordancesInput = {},
+): VaultCardAffordanceBundle {
+  const maxAffordances = Math.max(1, Math.min(128, Math.trunc(input.maxAffordances ?? 32)));
+  const maxPerCard = Math.max(1, Math.min(8, Math.trunc(input.maxPerCard ?? 4)));
+  const activeCards: CoreCardRecord[] = [];
+  const activeByKey = new Map<string, CoreCardRecord[]>();
+
+  for (const card of world.cards.values()) {
+    if (!isSmartObjectEligibleCard(card)) continue;
+    activeCards.push(card);
+    const k = entityIdentityKey(card.title);
+    if (k) {
+      let list = activeByKey.get(k);
+      if (!list) {
+        list = [];
+        activeByKey.set(k, list);
+      }
+      list.push(card);
+    }
+  }
+  activeCards.sort((a, b) => (a.nuid < b.nuid ? -1 : a.nuid > b.nuid ? 1 : 0));
+
+  const unlinkedMentions =
+    input.unlinkedMentions ??
+    scanUnlinkedCardMentions(activeCards, {
+      shadowEnabled: Boolean(world.settings?.shadowEnabled),
+      maxTotal: 32,
+    });
+
+  // Detect alias surfaces that match another active card's title for merge_candidate_review
+  const aliasMergeHintsByNuid = new Map<string, string[]>();
+  for (const alias of world.nuidAliases.values()) {
+    if (!alias?.targetNuid || !alias.surface) continue;
+    const aliasKey = entityIdentityKey(alias.surface);
+    if (!aliasKey) continue;
+    const matchingCards = activeByKey.get(aliasKey) ?? [];
+    const collides = matchingCards.some((c) => c.nuid !== alias.targetNuid);
+    if (!collides) continue;
+    let hints = aliasMergeHintsByNuid.get(alias.targetNuid);
+    if (!hints) {
+      hints = [];
+      aliasMergeHintsByNuid.set(alias.targetNuid, hints);
+    }
+    if (!hints.includes(alias.surface)) hints.push(alias.surface);
+  }
+
+  const registry = new SmartObjectAffordanceRegistry();
+  const affordances: CardAffordanceDescriptor[] = [];
+  const byId = new Map<string, CardAffordanceDescriptor>();
+
+  for (const card of activeCards) {
+    if (affordances.length >= maxAffordances) break;
+    const cardAffs = collectCardAffordancesForCard(card, {
+      world,
+      missingTemplateFields: input.missingTemplateFields,
+      unlinkedMentions,
+      aliasMergeHintsByNuid,
+      stagedWhisperIds: input.stagedWhisperIds,
+      maxPerCard,
+    });
+    for (const aff of cardAffs) {
+      if (affordances.length >= maxAffordances) break;
+      if (byId.has(aff.id)) continue;
+      registry.registerAffordance(aff);
+      affordances.push(aff);
+      byId.set(aff.id, aff);
+    }
+  }
+
+  return { registry, affordances, byId };
+}

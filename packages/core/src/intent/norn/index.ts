@@ -2,3 +2,4 @@
 // @intent: Barrel export for the Norn Fate Weaver GOAP engine.
 
 export * from './nornEngine';
+export * from './cardAffordances';
