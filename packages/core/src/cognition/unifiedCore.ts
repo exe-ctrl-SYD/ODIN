@@ -116,12 +116,19 @@ export interface UnifiedCognitiveCycleOptions {
   mctsExplorationMilli?: number;
   bdiCommitment?: IntentionCommitmentMode;
   autoModulateWithRsp?: boolean;
+  /**
+   * When true, runs an idle read-only deliberation slice: evaluates Rete agenda,
+   * Blackboard, BDI canon observation, Fuzzy rules, RSP modulation snapshot, and
+   * AI Director storylets without mutating canon or FactArena and with MCTS disabled.
+   */
+  readOnly?: boolean;
   determinize?: (arena: FactArena, iterSeed: number) => void;
 }
 
 export interface UnifiedCognitiveCycleResult {
   tick: number;
   entityNuid: string;
+  readOnly: boolean;
   reteAgenda: ReteAgendaItem[];
   blackboardCycle: BlackboardCycleResult;
   observerBlackboardView: BlackboardEntry[];
@@ -613,6 +620,7 @@ export function createUnifiedCognitiveCore(
     ingestJournalChanges(changes: readonly ChangeLogEntry[]) {
       const dirty = applyJournalChangesToArena(changes, arena);
       let structuralChange = false;
+      let compiledLoreScript = false;
       for (const entry of changes) {
         if (entry.status !== 'active') {
           for (const cd of entry.cardDiffs ?? []) {
@@ -628,6 +636,26 @@ export function createUnifiedCognitiveCore(
           if (cd.cardAfter?.boundary) {
             const nid = symbols.internEntity(cd.nuid);
             boundaries.setBoundary(nid, cd.cardAfter.boundary);
+            structuralChange = true;
+          }
+          if (
+            cd.existedAfter &&
+            !cd.deletedAfter &&
+            cd.cardAfter &&
+            cd.cardAfter.content &&
+            /(?:>>|<<|@(?:SCOPE|TRAIT|TAGSET|TRACE|FSM|TASK|METHOD|ACT|STORYLET|FUZZY|BAYES|CONSTRAINT|RSP))/.test(
+              cd.cardAfter.content,
+            )
+          ) {
+            compileCardLoreScriptToNode(cd.cardAfter, {
+              arena,
+              topology,
+              boundaries,
+              rete,
+              ontology,
+              rsp,
+            });
+            compiledLoreScript = true;
             structuralChange = true;
           }
         }
@@ -654,8 +682,12 @@ export function createUnifiedCognitiveCore(
         propagateContainerRollups(topology, boundaries, rsp);
       }
       rete.syncFromArenaDeltas(arena, dirty);
+      const extraDirty = compiledLoreScript ? arena.consumeDirtySlots() : new Int32Array(0);
+      if (extraDirty.length > 0) {
+        rete.syncFromArenaDeltas(arena, extraDirty);
+      }
       const agenda = rete.evaluateAgenda(arena);
-      return { dirtySlotCount: dirty.length / 2, agenda };
+      return { dirtySlotCount: (dirty.length + extraDirty.length) / 2, agenda };
     },
 
     computeInfluenceFields(opts = {}) {
@@ -725,9 +757,10 @@ export function createUnifiedCognitiveCore(
     },
 
     stepCognitiveCycle(opts: UnifiedCognitiveCycleOptions): UnifiedCognitiveCycleResult {
+      const isReadOnly = Boolean(opts.readOnly);
       const eid = symbols.internEntity(opts.entityNuid);
       const rspModulation = rsp.computeModulation();
-      const applyRspMod = rspModulation.hasActiveTraces && opts.autoModulateWithRsp !== false;
+      const applyRspMod = !isReadOnly && rspModulation.hasActiveTraces && opts.autoModulateWithRsp !== false;
 
       if (applyRspMod) {
         injectModulationIntoArena(arena, eid, rspModulation);
@@ -840,7 +873,7 @@ export function createUnifiedCognitiveCore(
       }
 
       let mctsResult: MctsSearchResult | null = null;
-      if (opts.enableMcts && opts.goal && availableActions.length > 0) {
+      if (!isReadOnly && opts.enableMcts && opts.goal && availableActions.length > 0) {
         mctsResult = runMctsSearch({
           arena,
           entityId: eid,
@@ -862,6 +895,7 @@ export function createUnifiedCognitiveCore(
       return {
         tick: opts.tick,
         entityNuid: opts.entityNuid,
+        readOnly: isReadOnly,
         reteAgenda,
         blackboardCycle: bbCycle,
         observerBlackboardView,

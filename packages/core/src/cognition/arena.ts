@@ -1404,8 +1404,24 @@ export function loadWorldIntoArena(world: CoreWorldState, arena: FactArena): Int
 export function applyJournalChangesToArena(changes: readonly ChangeLogEntry[], arena: FactArena): Int32Array {
   for (const chg of changes) {
     if (chg.status === 'undone') continue;
+    const cardAfterByNuid = new Map<string, CoreCardRecord>();
     for (const cd of chg.cardDiffs) {
       if (cd.existedAfter && !cd.deletedAfter && cd.cardAfter) {
+        cardAfterByNuid.set(cd.nuid, cd.cardAfter);
+        if (cd.cardBefore?.tags && cd.cardBefore.tags.length > 0) {
+          const afterTags = new Set(
+            (cd.cardAfter.tags ?? [])
+              .map((t) => t.replace(/^#/, '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const eid = arena.symbols.internEntity(cd.nuid);
+          for (const oldTag of cd.cardBefore.tags) {
+            const norm = oldTag.replace(/^#/, '').trim().toLowerCase();
+            if (norm && !afterTags.has(norm)) {
+              arena.setFact(eid, arena.symbols.internKey(`tag:${norm}`), FactKind.UNSET, 0);
+            }
+          }
+        }
         loadCardIntoArena(cd.cardAfter, arena);
       } else if (cd.deletedAfter) {
         const eid = arena.symbols.internEntity(cd.nuid);
@@ -1418,7 +1434,11 @@ export function applyJournalChangesToArena(changes: readonly ChangeLogEntry[], a
       if (fd.op === 'remove') {
         arena.setFact(eid, kid, FactKind.UNSET, 0);
       } else {
-        arena.setScalar(eid, kid, fd.after);
+        const card = cardAfterByNuid.get(fd.nuid);
+        arena.setScalar(eid, kid, fd.after, {
+          authority: isTbdMarker(fd.after) ? FactAuthority.UNRESOLVED : FactAuthority.AUTHORED,
+          ...(card ? { visibility: fieldMetaVisibilityCode(card, fd.field) } : {}),
+        });
       }
     }
   }

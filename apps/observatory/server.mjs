@@ -1066,6 +1066,30 @@ function createCleanVaultSession() {
     traceSeq: 0,
     factArena: null,
     factJournal: null,
+    unifiedCore: null,
+    coreSyncedEpoch: -1,
+    coreChangeCursor: 0,
+    coreUndoneCount: 0,
+    coreNeedsFullSync: true,
+    heartbeat: {
+      tickCount: 0,
+      lastTickAtMs: 0,
+      lastTickDurationMs: 0,
+      lastTrigger: 'none',
+      lastSyncMode: 'none',
+      lastDirtySlotCount: 0,
+      totalDirtySlotsIngested: 0,
+      lastAgendaCount: 0,
+      lastStoryletCount: 0,
+      lastBlackboardEntries: 0,
+      lastRspStressMilli: 0,
+      lastRspDominantTag: 'neutral',
+      lastFocalNuid: ROOT_ANCHOR_NUID,
+      lastError: null,
+      idleSkips: 0,
+      readOnly: true,
+      schedulerActive: false,
+    },
   };
 }
 
@@ -1114,6 +1138,198 @@ function commitTextacyBeliefs(textacy, sourceDoc) {
   return commitIngestedFacts(arena, facts);
 }
 
+const HEARTBEAT_IDLE_INTERVAL_MS = 15_000;
+let idleHeartbeatTimer = null;
+
+function countUndoneChanges(world) {
+  let undone = 0;
+  for (const chg of world.changes ?? []) {
+    if (chg && chg.status === 'undone') undone += 1;
+  }
+  return undone;
+}
+
+function isSessionBusyForHeartbeat() {
+  return Boolean(
+    jobs.getActiveJob() ||
+      sleepCycleRunner.running ||
+      sleepCycleRunner.inFlight ||
+      whisperRunner.running,
+  );
+}
+
+function getHeartbeatSnapshot() {
+  const hb = state?.heartbeat ?? {};
+  return {
+    tickCount: hb.tickCount ?? 0,
+    lastTickAtMs: hb.lastTickAtMs ?? 0,
+    lastTickDurationMs: hb.lastTickDurationMs ?? 0,
+    lastTrigger: hb.lastTrigger ?? 'none',
+    lastSyncMode: hb.lastSyncMode ?? 'none',
+    lastDirtySlotCount: hb.lastDirtySlotCount ?? 0,
+    totalDirtySlotsIngested: hb.totalDirtySlotsIngested ?? 0,
+    lastAgendaCount: hb.lastAgendaCount ?? 0,
+    lastStoryletCount: hb.lastStoryletCount ?? 0,
+    lastBlackboardEntries: hb.lastBlackboardEntries ?? 0,
+    lastRspStressMilli: hb.lastRspStressMilli ?? 0,
+    lastRspDominantTag: hb.lastRspDominantTag ?? 'neutral',
+    lastFocalNuid: hb.lastFocalNuid ?? ROOT_ANCHOR_NUID,
+    lastError: hb.lastError ?? null,
+    idleSkips: hb.idleSkips ?? 0,
+    readOnly: true,
+    coreInitialized: Boolean(state?.unifiedCore),
+    coreSyncedEpoch: state?.coreSyncedEpoch ?? -1,
+    coreChangeCursor: state?.coreChangeCursor ?? 0,
+    schedulerActive: Boolean(idleHeartbeatTimer),
+  };
+}
+
+function syncSessionCoreDeltas({ forceFullSync = false } = {}) {
+  const world = state.engine.store.getWorld('default');
+  const undoneCount = countUndoneChanges(world);
+  if (!state.unifiedCore || state.coreSyncedEpoch !== sessionEpoch) {
+    state.unifiedCore = createUnifiedCognitiveCore();
+    const res = state.unifiedCore.syncFromEngine(state.engine, 'default');
+    state.coreSyncedEpoch = sessionEpoch;
+    state.coreChangeCursor = world.changes.length;
+    state.coreUndoneCount = undoneCount;
+    state.coreNeedsFullSync = false;
+    state.heartbeat.lastSyncMode = 'full';
+    state.heartbeat.lastDirtySlotCount = res.dirtySlotCount;
+    state.heartbeat.totalDirtySlotsIngested += res.dirtySlotCount;
+    state.heartbeat.lastError = null;
+    return {
+      synced: true,
+      mode: 'full',
+      changeCount: world.changes.length,
+      dirtySlotCount: res.dirtySlotCount,
+      agendaCount: state.heartbeat.lastAgendaCount,
+    };
+  }
+
+  const changes = world.changes;
+  if (
+    forceFullSync ||
+    state.coreNeedsFullSync ||
+    changes.length < state.coreChangeCursor ||
+    undoneCount !== state.coreUndoneCount
+  ) {
+    const res = state.unifiedCore.syncFromEngine(state.engine, 'default');
+    state.coreChangeCursor = changes.length;
+    state.coreUndoneCount = undoneCount;
+    state.coreNeedsFullSync = false;
+    state.heartbeat.lastSyncMode = 'full';
+    state.heartbeat.lastDirtySlotCount = res.dirtySlotCount;
+    state.heartbeat.totalDirtySlotsIngested += res.dirtySlotCount;
+    state.heartbeat.lastError = null;
+    return {
+      synced: true,
+      mode: 'full',
+      changeCount: changes.length,
+      dirtySlotCount: res.dirtySlotCount,
+      agendaCount: state.heartbeat.lastAgendaCount,
+    };
+  }
+
+  if (changes.length === state.coreChangeCursor) {
+    return {
+      synced: false,
+      mode: 'noop',
+      changeCount: 0,
+      dirtySlotCount: 0,
+      agendaCount: state.heartbeat.lastAgendaCount,
+    };
+  }
+
+  const delta = changes.slice(state.coreChangeCursor);
+  const res = state.unifiedCore.ingestJournalChanges(delta);
+  state.coreChangeCursor = changes.length;
+  state.coreUndoneCount = undoneCount;
+  state.heartbeat.lastSyncMode = 'delta';
+  state.heartbeat.lastDirtySlotCount = res.dirtySlotCount;
+  state.heartbeat.totalDirtySlotsIngested += res.dirtySlotCount;
+  state.heartbeat.lastAgendaCount = res.agenda.length;
+  state.heartbeat.lastError = null;
+  return {
+    synced: true,
+    mode: 'delta',
+    changeCount: delta.length,
+    dirtySlotCount: res.dirtySlotCount,
+    agendaCount: res.agenda.length,
+  };
+}
+
+function getSessionCore({ forceFullSync = false } = {}) {
+  syncSessionCoreDeltas({ forceFullSync });
+  return state.unifiedCore;
+}
+
+function runIdleHeartbeatTick({ trigger = 'idle', observer = 'creator:odin', role = 'creator' } = {}) {
+  if (isSessionBusyForHeartbeat()) {
+    state.heartbeat.idleSkips += 1;
+    return { ran: false, reason: 'job_active', heartbeat: getHeartbeatSnapshot() };
+  }
+  const startedAt = Date.now();
+  const core = getSessionCore();
+  const world = state.engine.store.getWorld('default');
+  const focalNuid = getFocalNuid(world) || ROOT_ANCHOR_NUID;
+  const nextTick = state.heartbeat.tickCount + 1;
+  const seed = (sessionEpoch * 1009 + nextTick) >>> 0;
+  const cycleResult = core.stepCognitiveCycle({
+    world,
+    observer,
+    role,
+    entityNuid: focalNuid,
+    tick: nextTick,
+    seed,
+    readOnly: true,
+    enableMcts: false,
+    autoModulateWithRsp: false,
+  });
+  state.heartbeat.tickCount = nextTick;
+  state.heartbeat.lastTickAtMs = Date.now();
+  state.heartbeat.lastTickDurationMs = Math.max(0, state.heartbeat.lastTickAtMs - startedAt);
+  state.heartbeat.lastTrigger = String(trigger || 'idle');
+  state.heartbeat.lastAgendaCount = cycleResult.reteAgenda.length;
+  state.heartbeat.lastStoryletCount = cycleResult.selectedStorylets.length;
+  state.heartbeat.lastBlackboardEntries = cycleResult.telemetry.blackboardEntries;
+  state.heartbeat.lastRspStressMilli = cycleResult.rspModulation.equilibriumStressMilli;
+  state.heartbeat.lastRspDominantTag = cycleResult.rspModulation.dominantTag;
+  state.heartbeat.lastFocalNuid = focalNuid;
+  state.heartbeat.lastError = null;
+  state.heartbeat.readOnly = true;
+  state.heartbeat.schedulerActive = Boolean(idleHeartbeatTimer);
+  return { ran: true, reason: 'ok', cycleResult, heartbeat: getHeartbeatSnapshot() };
+}
+
+function stopIdleHeartbeatScheduler() {
+  if (idleHeartbeatTimer) {
+    clearInterval(idleHeartbeatTimer);
+    idleHeartbeatTimer = null;
+  }
+  if (state?.heartbeat) state.heartbeat.schedulerActive = false;
+}
+
+function startIdleHeartbeatScheduler(intervalMs = HEARTBEAT_IDLE_INTERVAL_MS) {
+  stopIdleHeartbeatScheduler();
+  const ms = Math.max(250, Math.trunc(Number(intervalMs) || HEARTBEAT_IDLE_INTERVAL_MS));
+  idleHeartbeatTimer = setInterval(() => {
+    if (isSessionBusyForHeartbeat()) {
+      if (state?.heartbeat) state.heartbeat.idleSkips += 1;
+      return;
+    }
+    try {
+      runIdleHeartbeatTick({ trigger: 'idle-timer' });
+    } catch (err) {
+      if (state?.heartbeat) {
+        state.heartbeat.lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }, ms);
+  idleHeartbeatTimer.unref();
+  if (state?.heartbeat) state.heartbeat.schedulerActive = true;
+}
+
 let state = createCleanVaultSession();
 let personalVaultLoaded = false;
 
@@ -1136,6 +1352,7 @@ function getWorldActionRegistry(world) {
 function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexicon = false } = {}) {
   const world = state.engine.store.getWorld('default');
   state.focalNuid = getFocalNuid(world);
+  syncSessionCoreDeltas();
   if (reindex) reindexWorldSemantics();
   const wsPaths = getActiveWorkspacePaths();
   if (saveVault) {
@@ -1406,6 +1623,7 @@ function loadWorkspaceIntoSession(workspaceId) {
   }
 
   reindexWorldSemantics();
+  getSessionCore({ forceFullSync: true });
   return activeWorkspaceManifest;
 }
 
@@ -2528,10 +2746,10 @@ async function runIngestion(rawText, { actor = 'creator:odin', sourceDoc = 'inge
 
     let loreExecInfo = null;
     if (/(?:>>|<<|@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP))/.test(rawText)) {
-      const core = createUnifiedCognitiveCore();
-      core.syncFromEngine(state.engine, 'default');
+      const core = getSessionCore();
       const exec = core.executeLoreScriptProgram(rawText, { commitConcepts: false });
       const mat = applyLoreScriptFromEntry(core, exec, { actor, batchId, source: rawText, speculative: true });
+      if (mat.skipped) state.coreNeedsFullSync = true;
       if (exec.program.ok && exec.program.bundle.actions.length > 0 && !mat.skipped) {
         core.actionRegistry.syncToWorld(world);
       }
@@ -2932,6 +3150,7 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator') {
       journalCount: journalVerification.count,
       yggdrasilSynsets: vaultStatus.yggdrasilSynsets,
       refineryCount: vaultStatus.refineryCount,
+      heartbeat: getHeartbeatSnapshot(),
     },
   };
 }
@@ -8273,6 +8492,17 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         job: getJobSnapshot(),
         heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+        heartbeat: getHeartbeatSnapshot(),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/core/heartbeat') {
+      const core = getSessionCore();
+      sendJson(res, 200, {
+        ok: true,
+        heartbeat: getHeartbeatSnapshot(),
+        telemetry: core.getTelemetry(),
       });
       return;
     }
@@ -8312,6 +8542,7 @@ const server = http.createServer(async (req, res) => {
         state.focalNuid = body.focalNuid.trim();
       }
       reindexWorldSemantics();
+      getSessionCore({ forceFullSync: true });
       recordTrace(
         'Observatory',
         'reset',
@@ -9799,8 +10030,7 @@ const server = http.createServer(async (req, res) => {
       const zoomRaw = Number(url.searchParams.get('zoom') ?? 1);
       const zoom = zoomRaw === 0 ? 0 : zoomRaw === 2 ? 2 : 1;
       const world = state.engine.store.getWorld('default');
-      const core = createUnifiedCognitiveCore();
-      core.syncFromEngine(state.engine, 'default');
+      const core = getSessionCore();
       const node = core.projectNode(world, nuid, { observer, role }, { zoom });
       if (!node) {
         sendJson(res, 404, {
@@ -10181,6 +10411,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       personalVaultLoaded = true;
+      state.coreNeedsFullSync = true;
       syncWorldAndPersist();
       recordTrace('Vault Import', 'hydrated', `${merge ? 'Merged' : 'Restored'} ${importedCards} card(s) and ${importedLinks} link(s) from snapshot.`);
       sendJson(res, 200, {
@@ -11249,10 +11480,10 @@ const server = http.createServer(async (req, res) => {
         // Materialize any @CONCEPT / @SCOPE / @TASK blocks embedded in the file
         let loreConceptsCount = 0;
         if (/@(?:CONCEPT|TASK|METHOD|ACT|SCOPE|FSM|BAYES|CONSTRAINT|RSP)/i.test(text)) {
-          const core = createUnifiedCognitiveCore();
-          core.syncFromEngine(state.engine, 'default');
+          const core = getSessionCore();
           const exec = core.executeLoreScriptProgram(text, { commitConcepts: false });
           const mat = applyLoreScriptFromEntry(core, exec, { actor: observer, batchId, source: text, speculative: true });
+          if (mat.skipped) state.coreNeedsFullSync = true;
           loreConceptsCount = mat.conceptsCommitted.length;
           materializedEdges += mat.persistedEdges;
           createdNuids.push(...mat.createdCardNuids);
@@ -11321,8 +11552,7 @@ const server = http.createServer(async (req, res) => {
       let mutatedWorld = false;
       let mutatedLexicon = false;
 
-      const core = createUnifiedCognitiveCore();
-      core.syncFromEngine(state.engine, 'default');
+      const core = getSessionCore();
 
       if (requestedMode !== 'lm-first') {
         for (const qLine of scaffold.queryDirectives) {
@@ -11873,8 +12103,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const batchId = `ls-run-${Date.now().toString(36)}`;
-      const core = createUnifiedCognitiveCore();
-      core.syncFromEngine(state.engine, 'default');
+      const core = getSessionCore();
       const applyCanon = body.apply === true;
       const exec = core.executeLoreScriptProgram(source, {
         taskName: typeof body.taskName === 'string' && body.taskName.trim() ? body.taskName.trim() : undefined,
@@ -11887,6 +12116,7 @@ const server = http.createServer(async (req, res) => {
         source,
         speculative: !applyCanon,
       });
+      if (!applyCanon || materialized.skipped) state.coreNeedsFullSync = true;
 
       if (materialized.conceptsCommitted.length > 0) {
         for (const c of materialized.conceptsCommitted) {
@@ -12126,6 +12356,7 @@ const server = http.createServer(async (req, res) => {
       };
       saveWorkspaceManifest(wsPaths.manifestPath, activeWorkspaceManifest);
       personalVaultLoaded = true;
+      state.coreNeedsFullSync = true;
       syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: true });
       const world = state.engine.store.getWorld('default');
       recordTrace(
@@ -13069,6 +13300,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 export function resetIngestSession() {
+  stopIdleHeartbeatScheduler();
   jobs.reset();
   sleepCycleRunner.lmStatus = 'idle';
   sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 };
@@ -13078,6 +13310,7 @@ export function resetIngestSession() {
   lastSemanticIndexFp = '';
   cachedJournalCheck = { count: -1, headHash: '', valid: true };
   resetNuidAllocator();
+  getSessionCore({ forceFullSync: true });
 }
 
 export function mentionAliases() {
@@ -13109,8 +13342,7 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   reindexWorldSemantics();
   const semanticHits = semanticIndex.search(String(message ?? ''), 6);
   const focalNuid = semanticHits[0]?.nuid ?? getFocalNuid(world);
-  const core = createUnifiedCognitiveCore();
-  core.syncFromEngine(state.engine, 'default');
+  const core = getSessionCore();
   let loreContext = '';
   if (focalNuid && world.cards.has(focalNuid)) {
     loreContext = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 }).text;
@@ -13132,7 +13364,20 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   return { reply, semanticHits, focalNuid };
 }
 
-export { approveStagedWhisperById, getJobSnapshot, requestStopActiveJob, runIngestion, server, validateWhisperWithProprioception };
+export {
+  approveStagedWhisperById,
+  getHeartbeatSnapshot,
+  getJobSnapshot,
+  getSessionCore,
+  requestStopActiveJob,
+  runIdleHeartbeatTick,
+  runIngestion,
+  server,
+  startIdleHeartbeatScheduler,
+  stopIdleHeartbeatScheduler,
+  syncSessionCoreDeltas,
+  validateWhisperWithProprioception,
+};
 
 if (process.env.ODIN_NO_LISTEN !== '1') {
   try {
@@ -13149,6 +13394,7 @@ if (process.env.ODIN_NO_LISTEN !== '1') {
     // ignore sweep failure
   }
   server.listen(PORT, HOST, () => {
+    startIdleHeartbeatScheduler();
     console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
   });
 }
