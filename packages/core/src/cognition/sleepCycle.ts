@@ -23,6 +23,11 @@ import {
 } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ObserverRole } from '../knowledge/huginn/chokePoint';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
+import {
+  createSleepDStarRouteCache,
+  repairHubRoutesWithDStarLite,
+  type SleepDStarRouteCache,
+} from '../knowledge/huginn/huginnNavigator';
 import { FactArena, FactKind, FactStatus } from './arena';
 import { reconcileCanon, type ReconciliationReport } from './canonReconciler';
 import {
@@ -56,13 +61,13 @@ export type SleepJobKind =
 
 export interface SleepImmuneCheckInput {
   action:
-    | 'context'
-    | 'link'
-    | 'revise_confidence'
-    | 'promote_asserted'
-    | 'settle_tbd'
-    | 'discover_card'
-    | 'merge_duplicate';
+  | 'context'
+  | 'link'
+  | 'revise_confidence'
+  | 'promote_asserted'
+  | 'settle_tbd'
+  | 'discover_card'
+  | 'merge_duplicate';
   targetNuid?: string;
   targetTitle?: string;
   sourceNuid?: string;
@@ -174,6 +179,37 @@ export interface AdaptiveSleepSchedule {
   };
 }
 
+export interface SleepDirtySet {
+  fullScan: boolean;
+  dirtyNuids: string[];
+  neighborhoodNuids: string[];
+  changedLinkIds: string[];
+  changeCursorBefore: number;
+  changeCursorAfter: number;
+  reteEntityCount: number;
+  hasProseMutation: boolean;
+}
+
+export interface SleepIncrementalTelemetry {
+  incremental: boolean;
+  fullScan: boolean;
+  cardsScanned: number;
+  totalActiveCards: number;
+  dirtyCardCount: number;
+  neighborhoodCardCount: number;
+  changedLinkCount: number;
+  changeCursorBefore: number;
+  changeCursorAfter: number;
+  shortCircuitedIdle: boolean;
+  dstarHubNuid: string | null;
+  dstarRoutesChecked: number;
+  dstarRepairsRun: number;
+  dstarUsedCachedSessions: number;
+  dstarReroutedCount: number;
+  dstarBrokenCount: number;
+  dstarNodesExpanded: number;
+}
+
 export interface SleepCycleStepInput {
   engine: LoreEngineInstance;
   worldId?: string;
@@ -189,6 +225,14 @@ export interface SleepCycleStepInput {
   batchId?: string;
   observer?: string;
   role?: ObserverRole;
+  sinceChangeCursor?: number;
+  dirtyNuids?: readonly string[];
+  changedLinkIds?: readonly string[];
+  reteDirtyEntityNames?: readonly string[];
+  incremental?: boolean;
+  maxHops?: number;
+  maxNeighborhood?: number;
+  dstarCache?: SleepDStarRouteCache;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -228,6 +272,7 @@ export interface SleepCycleStepResult {
   summary: SleepCycleStepSummary;
   schedule: AdaptiveSleepSchedule;
   reconciliation: ReconciliationReport;
+  incremental: SleepIncrementalTelemetry;
   pausedReason?: string;
   capped?: boolean;
   cappedReason?: string;
@@ -363,33 +408,33 @@ const RELATION_VERBS: ReadonlyArray<{
   rel: string;
   axis: ContainmentAxis;
 }> = [
-  { phrase: 'associated with', rel: 'associated_with', axis: 'associative' },
-  { phrase: 'is a part of', rel: 'part_of', axis: 'compositional' },
-  { phrase: 'is part of', rel: 'part_of', axis: 'compositional' },
-  { phrase: 'part of', rel: 'part_of', axis: 'compositional' },
-  { phrase: 'is a kind of', rel: 'is_a', axis: 'taxonomic' },
-  { phrase: 'is a type of', rel: 'is_a', axis: 'taxonomic' },
-  { phrase: 'also known as', rel: 'alias_of', axis: 'associative' },
-  { phrase: 'discovered', rel: 'discovered', axis: 'causal' },
-  { phrase: 'developed', rel: 'developed', axis: 'causal' },
-  { phrase: 'demonstrated', rel: 'demonstrated', axis: 'causal' },
-  { phrase: 'proposed', rel: 'proposed', axis: 'causal' },
-  { phrase: 'coined', rel: 'coined', axis: 'causal' },
-  { phrase: 'founded', rel: 'founded', axis: 'causal' },
-  { phrase: 'invented', rel: 'invented', axis: 'causal' },
-  { phrase: 'created', rel: 'created', axis: 'causal' },
-  { phrase: 'studied', rel: 'studied', axis: 'associative' },
-  { phrase: 'investigated', rel: 'investigates', axis: 'associative' },
-  { phrase: 'causes', rel: 'causes', axis: 'causal' },
-  { phrase: 'triggers', rel: 'triggers', axis: 'causal' },
-  { phrase: 'enables', rel: 'enables', axis: 'causal' },
-  { phrase: 'inhibits', rel: 'inhibits', axis: 'causal' },
-  { phrase: 'opposes', rel: 'opposes', axis: 'causal' },
-  { phrase: 'extends', rel: 'extends', axis: 'taxonomic' },
-  { phrase: 'contains', rel: 'contains', axis: 'compositional' },
-  { phrase: 'uses', rel: 'uses', axis: 'associative' },
-  { phrase: 'relies on', rel: 'relies_on', axis: 'associative' },
-];
+    { phrase: 'associated with', rel: 'associated_with', axis: 'associative' },
+    { phrase: 'is a part of', rel: 'part_of', axis: 'compositional' },
+    { phrase: 'is part of', rel: 'part_of', axis: 'compositional' },
+    { phrase: 'part of', rel: 'part_of', axis: 'compositional' },
+    { phrase: 'is a kind of', rel: 'is_a', axis: 'taxonomic' },
+    { phrase: 'is a type of', rel: 'is_a', axis: 'taxonomic' },
+    { phrase: 'also known as', rel: 'alias_of', axis: 'associative' },
+    { phrase: 'discovered', rel: 'discovered', axis: 'causal' },
+    { phrase: 'developed', rel: 'developed', axis: 'causal' },
+    { phrase: 'demonstrated', rel: 'demonstrated', axis: 'causal' },
+    { phrase: 'proposed', rel: 'proposed', axis: 'causal' },
+    { phrase: 'coined', rel: 'coined', axis: 'causal' },
+    { phrase: 'founded', rel: 'founded', axis: 'causal' },
+    { phrase: 'invented', rel: 'invented', axis: 'causal' },
+    { phrase: 'created', rel: 'created', axis: 'causal' },
+    { phrase: 'studied', rel: 'studied', axis: 'associative' },
+    { phrase: 'investigated', rel: 'investigates', axis: 'associative' },
+    { phrase: 'causes', rel: 'causes', axis: 'causal' },
+    { phrase: 'triggers', rel: 'triggers', axis: 'causal' },
+    { phrase: 'enables', rel: 'enables', axis: 'causal' },
+    { phrase: 'inhibits', rel: 'inhibits', axis: 'causal' },
+    { phrase: 'opposes', rel: 'opposes', axis: 'causal' },
+    { phrase: 'extends', rel: 'extends', axis: 'taxonomic' },
+    { phrase: 'contains', rel: 'contains', axis: 'compositional' },
+    { phrase: 'uses', rel: 'uses', axis: 'associative' },
+    { phrase: 'relies on', rel: 'relies_on', axis: 'associative' },
+  ];
 
 function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -524,6 +569,219 @@ function boundedEditDistanceOne(a: string, b: string): boolean {
     }
   }
   return true;
+}
+
+function isSleepWorkingCard(card: CoreCardRecord | undefined): card is CoreCardRecord {
+  return Boolean(card && !card.deleted && !isColdStorageCard(card) && !isSystemProtectedCard(card));
+}
+
+function buildStepIncidentLinkMap(links: readonly CoreLinkRecord[]): Map<string, CoreLinkRecord[]> {
+  const map = new Map<string, CoreLinkRecord[]>();
+  for (const link of links) {
+    let sList = map.get(link.sourceNuid);
+    if (!sList) {
+      sList = [];
+      map.set(link.sourceNuid, sList);
+    }
+    sList.push(link);
+    if (link.targetNuid !== link.sourceNuid) {
+      let tList = map.get(link.targetNuid);
+      if (!tList) {
+        tList = [];
+        map.set(link.targetNuid, tList);
+      }
+      tList.push(link);
+    }
+  }
+  return map;
+}
+
+/**
+ * Collect the dirty card/link set since `sinceChangeCursor`, combining journal deltas and
+ * Rete/Arena dirty entities, and expand by up to `maxHops` capped at `maxNeighborhood` nodes.
+ */
+export function collectSleepDirtySet(params: {
+  world: CoreWorldState;
+  sinceChangeCursor?: number;
+  dirtyNuids?: readonly string[];
+  changedLinkIds?: readonly string[];
+  reteDirtyEntityNames?: readonly string[];
+  incremental?: boolean;
+  maxHops?: number;
+  maxNeighborhood?: number;
+  incidentLinks?: ReadonlyMap<string, readonly CoreLinkRecord[]>;
+}): SleepDirtySet {
+  const { world } = params;
+  const totalChanges = world.changes.length;
+  const hasExplicitDirty = Boolean(params.dirtyNuids && params.dirtyNuids.length > 0);
+  const hasExplicitLinks = Boolean(params.changedLinkIds && params.changedLinkIds.length > 0);
+  const hasReteDirty = Boolean(params.reteDirtyEntityNames && params.reteDirtyEntityNames.length > 0);
+  const incrementalRequested =
+    Boolean(params.incremental) ||
+    params.sinceChangeCursor !== undefined ||
+    hasExplicitDirty ||
+    hasExplicitLinks ||
+    hasReteDirty;
+
+  if (!incrementalRequested) {
+    return {
+      fullScan: true,
+      dirtyNuids: [],
+      neighborhoodNuids: [],
+      changedLinkIds: [],
+      changeCursorBefore: 0,
+      changeCursorAfter: totalChanges,
+      reteEntityCount: 0,
+      hasProseMutation: true,
+    };
+  }
+
+  const cursorRaw = params.sinceChangeCursor;
+  if (
+    cursorRaw !== undefined &&
+    (!Number.isFinite(cursorRaw) || cursorRaw < 0 || cursorRaw > totalChanges) &&
+    !hasExplicitDirty &&
+    !hasExplicitLinks &&
+    !hasReteDirty
+  ) {
+    return {
+      fullScan: true,
+      dirtyNuids: [],
+      neighborhoodNuids: [],
+      changedLinkIds: [],
+      changeCursorBefore: 0,
+      changeCursorAfter: totalChanges,
+      reteEntityCount: 0,
+      hasProseMutation: true,
+    };
+  }
+
+  const cursorBefore =
+    cursorRaw !== undefined && Number.isFinite(cursorRaw) && cursorRaw >= 0 && cursorRaw <= totalChanges
+      ? Math.trunc(cursorRaw)
+      : totalChanges;
+
+  const dirtySet = new Set<string>();
+  const changedLinkSet = new Set<string>();
+  let hasProseMutation = false;
+
+  for (let i = cursorBefore; i < totalChanges; i += 1) {
+    const ch = world.changes[i];
+    if (!ch) continue;
+    for (const nuid of ch.allocatedNuids ?? []) {
+      if (nuid) dirtySet.add(nuid);
+      hasProseMutation = true;
+    }
+    for (const nuid of ch.retiredNuids ?? []) {
+      if (nuid) dirtySet.add(nuid);
+    }
+    for (const cd of ch.cardDiffs ?? []) {
+      if (!cd?.nuid) continue;
+      dirtySet.add(cd.nuid);
+      const before = cd.cardBefore;
+      const after = cd.cardAfter;
+      if (
+        !before ||
+        (after && (before.content !== after.content || before.title !== after.title))
+      ) {
+        hasProseMutation = true;
+      }
+    }
+    for (const fd of ch.fieldDiffs ?? []) {
+      if (fd?.nuid) dirtySet.add(fd.nuid);
+    }
+    for (const ld of ch.linkDiffs ?? []) {
+      if (ld?.after) {
+        changedLinkSet.add(ld.after.id);
+        dirtySet.add(ld.after.sourceNuid);
+        dirtySet.add(ld.after.targetNuid);
+      }
+      if (ld?.before) {
+        changedLinkSet.add(ld.before.id);
+        dirtySet.add(ld.before.sourceNuid);
+        dirtySet.add(ld.before.targetNuid);
+      }
+    }
+  }
+
+  for (const nuid of params.dirtyNuids ?? []) {
+    if (nuid) dirtySet.add(nuid);
+  }
+  for (const lid of params.changedLinkIds ?? []) {
+    if (lid) changedLinkSet.add(lid);
+  }
+  if (hasExplicitDirty && !params.changedLinkIds?.length && cursorBefore === totalChanges) {
+    hasProseMutation = true;
+  }
+
+  const unresolvedReteNames = new Set<string>();
+  let reteEntityCount = 0;
+  for (const rawName of params.reteDirtyEntityNames ?? []) {
+    const trimmed = String(rawName ?? '').trim();
+    if (!trimmed) continue;
+    reteEntityCount += 1;
+    if (world.cards.has(trimmed)) {
+      dirtySet.add(trimmed);
+    } else {
+      unresolvedReteNames.add(entityIdentityKey(trimmed));
+    }
+  }
+  if (unresolvedReteNames.size > 0) {
+    for (const card of world.cards.values()) {
+      if (!card || card.deleted) continue;
+      const k = entityIdentityKey(card.title);
+      if (k && unresolvedReteNames.has(k)) {
+        dirtySet.add(card.nuid);
+      }
+    }
+  }
+
+  if (changedLinkSet.size > 0 && dirtySet.size === 0) {
+    for (const lnk of world.links) {
+      if (!changedLinkSet.has(lnk.id)) continue;
+      dirtySet.add(lnk.sourceNuid);
+      dirtySet.add(lnk.targetNuid);
+    }
+  }
+
+  const dirtyNuids = Array.from(dirtySet).filter((nuid) => isSleepWorkingCard(world.cards.get(nuid)));
+  const maxHops = Math.max(0, Math.min(4, Math.trunc(params.maxHops ?? 2)));
+  const maxNeighborhood = Math.max(4, Math.min(512, Math.trunc(params.maxNeighborhood ?? 96)));
+  const incident = params.incidentLinks ?? buildStepIncidentLinkMap(world.links);
+
+  const visited = new Set<string>();
+  const queue: Array<{ nuid: string; depth: number }> = [];
+  for (const nuid of dirtyNuids) {
+    if (visited.has(nuid)) continue;
+    visited.add(nuid);
+    queue.push({ nuid, depth: 0 });
+    if (visited.size >= maxNeighborhood) break;
+  }
+
+  let qIdx = 0;
+  while (qIdx < queue.length && visited.size < maxNeighborhood) {
+    const { nuid, depth } = queue[qIdx++];
+    if (depth >= maxHops) continue;
+    for (const lnk of incident.get(nuid) ?? []) {
+      const next = lnk.sourceNuid === nuid ? lnk.targetNuid : lnk.sourceNuid;
+      if (!next || visited.has(next)) continue;
+      if (!isSleepWorkingCard(world.cards.get(next))) continue;
+      visited.add(next);
+      queue.push({ nuid: next, depth: depth + 1 });
+      if (visited.size >= maxNeighborhood) break;
+    }
+  }
+
+  return {
+    fullScan: false,
+    dirtyNuids,
+    neighborhoodNuids: Array.from(visited),
+    changedLinkIds: Array.from(changedLinkSet),
+    changeCursorBefore: cursorBefore,
+    changeCursorAfter: totalChanges,
+    reteEntityCount,
+    hasProseMutation,
+  };
 }
 
 function isBoilerplateContent(content: string): boolean {
@@ -1613,6 +1871,32 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   );
   const summary = createEmptySummary();
   const proposals: SleepProposal[] = [];
+  let totalActiveCards = 0;
+  for (const c of world.cards.values()) {
+    if (isSleepWorkingCard(c)) totalActiveCards += 1;
+  }
+  const createIncrementalTelemetry = (
+    partial: Partial<SleepIncrementalTelemetry>,
+  ): SleepIncrementalTelemetry => ({
+    incremental: false,
+    fullScan: true,
+    cardsScanned: 0,
+    totalActiveCards,
+    dirtyCardCount: 0,
+    neighborhoodCardCount: 0,
+    changedLinkCount: 0,
+    changeCursorBefore: 0,
+    changeCursorAfter: world.changes.length,
+    shortCircuitedIdle: false,
+    dstarHubNuid: input.dstarCache?.hubNuid ?? null,
+    dstarRoutesChecked: 0,
+    dstarRepairsRun: 0,
+    dstarUsedCachedSessions: 0,
+    dstarReroutedCount: 0,
+    dstarBrokenCount: 0,
+    dstarNodesExpanded: 0,
+    ...partial,
+  });
 
   if (!preSchedule.shouldRun && preSchedule.mode === 'paused') {
     return {
@@ -1628,6 +1912,13 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       summary,
       schedule: preSchedule,
       reconciliation: reconcileCanon({ cards: [], links: [], lexicon }),
+      incremental: createIncrementalTelemetry({
+        incremental: Boolean(input.incremental || input.sinceChangeCursor !== undefined),
+        fullScan: !(input.incremental || input.sinceChangeCursor !== undefined),
+        cardsScanned: 0,
+        changeCursorBefore: input.sinceChangeCursor ?? 0,
+        changeCursorAfter: world.changes.length,
+      }),
       pausedReason: preSchedule.stopReason,
     };
   }
@@ -1683,24 +1974,93 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   };
   rebuildStepLinkIndex();
 
+  const dirtyInfo = collectSleepDirtySet({
+    world,
+    sinceChangeCursor: input.sinceChangeCursor,
+    dirtyNuids: input.dirtyNuids,
+    changedLinkIds: input.changedLinkIds,
+    reteDirtyEntityNames: input.reteDirtyEntityNames,
+    incremental: input.incremental,
+    maxHops: input.maxHops,
+    maxNeighborhood: input.maxNeighborhood,
+    incidentLinks,
+  });
+
+  if (
+    !dirtyInfo.fullScan &&
+    dirtyInfo.neighborhoodNuids.length === 0 &&
+    dirtyInfo.changedLinkIds.length === 0
+  ) {
+    const idleSchedule = computeAdaptiveSleepSchedule({
+      world,
+      usage: input.usage,
+      idleCycles: 1,
+      config: {
+        caps,
+        maxActionsPerCycle: actionBudget,
+        highConfidenceThreshold: highThreshold,
+      },
+    });
+    return {
+      ok: true,
+      cycle: cycleNumber,
+      commitPolicy,
+      batchId: null,
+      progressed: false,
+      appliedCount: 0,
+      stagedCount: 0,
+      blockedCount: 0,
+      proposals: [],
+      summary,
+      schedule: idleSchedule,
+      reconciliation: reconcileCanon({ cards: [], links: [], lexicon }),
+      incremental: createIncrementalTelemetry({
+        incremental: true,
+        fullScan: false,
+        cardsScanned: 0,
+        dirtyCardCount: 0,
+        neighborhoodCardCount: 0,
+        changedLinkCount: 0,
+        changeCursorBefore: dirtyInfo.changeCursorBefore,
+        changeCursorAfter: dirtyInfo.changeCursorAfter,
+        shortCircuitedIdle: true,
+      }),
+    };
+  }
+
+  const scopeNuidSet = new Set<string>(dirtyInfo.neighborhoodNuids);
+  const stepDirtyNuids = new Set<string>(dirtyInfo.dirtyNuids);
+  const stepChangedLinkIds = new Set<string>(dirtyInfo.changedLinkIds);
+
   const findPropCheck = (proposalId: string) => {
     const match = (input.proprioceptionChecks ?? []).find(
       (c) => !c.proposalIdPrefix || proposalId.startsWith(c.proposalIdPrefix),
     );
     return match
       ? {
-          frame: match.frame,
-          lmProposal: match.lmProposal,
-          stage: match.stage,
-          declaredNodeIds: match.declaredNodeIds,
-        }
+        frame: match.frame,
+        lmProposal: match.lmProposal,
+        stage: match.stage,
+        declaredNodeIds: match.declaredNodeIds,
+      }
       : undefined;
   };
 
   const listActiveWorkingCards = (): CoreCardRecord[] => {
     const out: CoreCardRecord[] = [];
     for (const c of world.cards.values()) {
-      if (!c || c.deleted || isColdStorageCard(c) || isSystemProtectedCard(c)) continue;
+      if (!isSleepWorkingCard(c)) continue;
+      out.push(c);
+    }
+    return out;
+  };
+
+  const listScopedWorkingCards = (): CoreCardRecord[] => {
+    if (dirtyInfo.fullScan) return listActiveWorkingCards();
+    const out: CoreCardRecord[] = [];
+    for (const nuid of scopeNuidSet) {
+      const c = world.cards.get(nuid);
+      if (!isSleepWorkingCard(c)) continue;
       out.push(c);
     }
     return out;
@@ -1750,7 +2110,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   // Reserve at most ~1/3 of the cycle budget for metadata indexing so discovery, merging, linking, and revision always make progress in Cycle 1.
   let contextBudget = Math.max(2, Math.ceil(actionBudget / 3));
   let job1Staged = 0;
-  for (const card of listActiveWorkingCards()) {
+  for (const card of listScopedWorkingCards()) {
     if (canApply && contextBudget <= 0) break;
     if (!canApply && job1Staged >= maxStagedPerStage) break;
     const neighborLabels: string[] = [];
@@ -1810,18 +2170,22 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // ── Job 2: Discover Cards & Settle [TBD] Placeholders ─────────────────────
-  const activeBeforeDiscover = listActiveWorkingCards();
-  const confirmedNonTbd = activeBeforeDiscover.filter((c) => !isTbdCardRecord(c));
+  const activeBeforeDiscover = listScopedWorkingCards();
+  const hasAnyTbdInScope = activeBeforeDiscover.some((c) => isTbdCardRecord(c));
   const tbdTargetsByLen = new Map<number, Array<{ card: CoreCardRecord; key: string }>>();
-  for (const target of confirmedNonTbd) {
-    const targetKey = entityIdentityKey(target.title);
-    if (!targetKey || targetKey.includes(' ')) continue;
-    let bucket = tbdTargetsByLen.get(targetKey.length);
-    if (!bucket) {
-      bucket = [];
-      tbdTargetsByLen.set(targetKey.length, bucket);
+  if (hasAnyTbdInScope) {
+    const tbdCandidatePool = dirtyInfo.fullScan ? activeBeforeDiscover : listActiveWorkingCards();
+    for (const target of tbdCandidatePool) {
+      if (isTbdCardRecord(target)) continue;
+      const targetKey = entityIdentityKey(target.title);
+      if (!targetKey || targetKey.includes(' ')) continue;
+      let bucket = tbdTargetsByLen.get(targetKey.length);
+      if (!bucket) {
+        bucket = [];
+        tbdTargetsByLen.set(targetKey.length, bucket);
+      }
+      bucket.push({ card: target, key: targetKey });
     }
-    bucket.push({ card: target, key: targetKey });
   }
   const mergesBeforeJob2 = summary.duplicatesMerged;
   let job2Staged = 0;
@@ -1943,7 +2307,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const compoundCandidates =
     (!canApply && job2Staged >= maxStagedPerStage) || (canApply && remainingBudget <= 0)
       ? []
-      : findMultiWordConceptCandidates(listActiveWorkingCards());
+      : findMultiWordConceptCandidates(listScopedWorkingCards());
   for (const cand of compoundCandidates) {
     if (canApply && remainingBudget <= 0) break;
     if (!canApply && job2Staged >= maxStagedPerStage) break;
@@ -1999,6 +2363,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             },
           },
         });
+        scopeNuidSet.add(nuid);
+        stepDirtyNuids.add(nuid);
         summary.cardsDiscovered += 1;
         return true;
       },
@@ -2018,8 +2384,13 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   };
 
   // 3A. Explicit merge_candidates resolution (enforce identity by context; separate conflicting ones)
-  const activeBeforeMergeCand = listActiveWorkingCards();
-  const byKey3A = buildCardByKeyIndex(activeBeforeMergeCand);
+  const activeBeforeMergeCand = listScopedWorkingCards();
+  const hasExplicitMergeCands = activeBeforeMergeCand.some(
+    (c) => splitPipeField(c.fields?.merge_candidates).length > 0,
+  );
+  const byKey3A = hasExplicitMergeCands
+    ? buildCardByKeyIndex(dirtyInfo.fullScan ? activeBeforeMergeCand : listActiveWorkingCards())
+    : (Object.create(null) as Record<string, CoreCardRecord[]>);
   for (const card of activeBeforeMergeCand) {
     if (canApply && remainingBudget <= 0) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
@@ -2120,7 +2491,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // 3B. Phrase cards naming an existing person (wrapper phrases -> merge; concept phrases -> stay separate)
-  const activeForPhrase = listActiveWorkingCards();
+  const activeForPhrase = listScopedWorkingCards();
   const personByWord = Object.create(null) as Record<string, CoreCardRecord[]>;
   for (const c of activeForPhrase) {
     if (!PERSON_SIG_SET.has(c.sig.toUpperCase())) continue;
@@ -2191,7 +2562,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // 3C. Split single-word fragments of an existing active multi-word concept card
-  const activeAfterPhrase = listActiveWorkingCards();
+  const activeAfterPhrase = listScopedWorkingCards();
   const multiByWord = Object.create(null) as Record<string, CoreCardRecord[]>;
   for (const c of activeAfterPhrase) {
     if (tokenizeSurfaceWords(c.title).length < 2 || PERSON_SIG_SET.has(c.sig.toUpperCase())) continue;
@@ -2257,7 +2628,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const activeForPlural =
     (canApply && remainingBudget <= 0) || (!canApply && job3Staged >= maxStagedPerStage)
       ? []
-      : listActiveWorkingCards();
+      : listScopedWorkingCards();
   const activeKeyMap = buildCardByKeyIndex(activeForPlural);
   const uncertainPairs = uncertainSurfacePairs(activeForPlural.map((c) => c.title));
 
@@ -2315,7 +2686,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   // Multi-word plural tail merge (e.g., "Conditioned Responses" -> "Conditioned Response") & derived adjective -> surname
-  const activePostUncertain = listActiveWorkingCards();
+  const activePostUncertain = listScopedWorkingCards();
   const postKeyMap = buildCardByKeyIndex(activePostUncertain);
   const surnameToPersons = Object.create(null) as Record<string, CoreCardRecord[]>;
   for (const c of activePostUncertain) {
@@ -2423,13 +2794,42 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   // ── Job 4: Link Ideas & Canon Reconciliation ──────────────────────────────
   let job4Staged = 0;
-  const activeForLinking = listActiveWorkingCards();
-  const visibleCardsForReconcile = engine.queries.card
-    .list({ worldId, observer, role })
-    .filter((c) => !isColdStorageCard(c) && !isSystemProtectedCard(c));
+  const activeForLinking = listScopedWorkingCards();
+  let visibleCardsForReconcile: CoreCardRecord[];
+  let linksForReconcile: readonly CoreLinkRecord[];
+  if (dirtyInfo.fullScan) {
+    visibleCardsForReconcile = engine.queries.card
+      .list({ worldId, observer, role })
+      .filter((c) => !isColdStorageCard(c) && !isSystemProtectedCard(c));
+    linksForReconcile = world.links;
+  } else {
+    if (role === 'creator') {
+      visibleCardsForReconcile = activeForLinking;
+    } else {
+      visibleCardsForReconcile = [];
+      for (const card of activeForLinking) {
+        const visible = engine.queries.card.get({ worldId, nuid: card.nuid, observer, role });
+        if (visible && !isColdStorageCard(visible) && !isSystemProtectedCard(visible)) {
+          visibleCardsForReconcile.push(visible);
+        }
+      }
+    }
+    const scopedLinksList: CoreLinkRecord[] = [];
+    const seenScopedLinkIds = new Set<string>();
+    for (const nuid of scopeNuidSet) {
+      for (const lnk of incidentLinks.get(nuid) ?? []) {
+        if (seenScopedLinkIds.has(lnk.id)) continue;
+        seenScopedLinkIds.add(lnk.id);
+        if (scopeNuidSet.has(lnk.sourceNuid) && scopeNuidSet.has(lnk.targetNuid)) {
+          scopedLinksList.push(lnk);
+        }
+      }
+    }
+    linksForReconcile = scopedLinksList;
+  }
   const recon = reconcileCanon({
     cards: visibleCardsForReconcile,
-    links: world.links,
+    links: linksForReconcile,
     lexicon,
     options: {
       highConfidenceThreshold: highThreshold,
@@ -2483,6 +2883,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             link: createdLink,
           });
           addLinkToIndex(createdLink);
+          stepChangedLinkIds.add(createdLink.id);
+          stepDirtyNuids.add(createdLink.sourceNuid);
+          stepDirtyNuids.add(createdLink.targetNuid);
           summary.linksAdded += 1;
           summary.reconcilerApplied += 1;
           return true;
@@ -2544,6 +2947,34 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       const pWords = k.split(' ').filter(Boolean);
       const sur = pWords[pWords.length - 1] ?? '';
       if (sur.length >= 3) addToNullBucket(personSurnameIndex, sur, c);
+    }
+  }
+  if (!dirtyInfo.fullScan && dirtyInfo.hasProseMutation) {
+    const dirtyProseWordSet = new Set<string>();
+    for (const nuid of stepDirtyNuids) {
+      const dc = world.cards.get(nuid);
+      if (!isSleepWorkingCard(dc)) continue;
+      for (const w of scanLowerWords(cardReadableProse(dc))) {
+        dirtyProseWordSet.add(w);
+      }
+    }
+    if (dirtyProseWordSet.size > 0) {
+      for (const c of world.cards.values()) {
+        if (scopeNuidSet.has(c.nuid) || !isSleepWorkingCard(c)) continue;
+        const k = entityIdentityKey(c.title);
+        if (!k || k.length < 4) continue;
+        const firstWord = k.split(' ')[0];
+        if (firstWord && dirtyProseWordSet.has(firstWord)) {
+          addToNullBucket(cardsByFirstWord, firstWord, { card: c, key: k });
+        }
+        if (PERSON_SIG_SET.has(c.sig.toUpperCase())) {
+          const pWords = k.split(' ').filter(Boolean);
+          const sur = pWords[pWords.length - 1] ?? '';
+          if (sur.length >= 3 && dirtyProseWordSet.has(sur)) {
+            addToNullBucket(personSurnameIndex, sur, c);
+          }
+        }
+      }
     }
   }
 
@@ -2614,7 +3045,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           axis,
           isBidirectional: false,
         };
-        engine.commands.link.create({
+          engine.commands.link.create({
           worldId,
           actor: observer,
           batchId: batchId!,
@@ -2622,6 +3053,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           link: createdLink,
         });
         addLinkToIndex(createdLink);
+        stepChangedLinkIds.add(createdLink.id);
+        stepDirtyNuids.add(createdLink.sourceNuid);
+        stepDirtyNuids.add(createdLink.targetNuid);
         summary.linksAdded += 1;
         return true;
       },
@@ -2812,7 +3246,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   // ── Job 5: Revise Confidence Up and Down & Promote/Dispute Status ─────────
   const targetArena = input.arena ?? input.beliefLedger?.arena;
-  const activeFinal = listActiveWorkingCards();
+  const activeFinal = listScopedWorkingCards();
   const reconcileContraNuids = new Set(
     recon.proposals
       .filter((p) => p.kind === 'contradiction_flag' && p.targetCardNuid)
@@ -2857,8 +3291,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       (isModelOrigin
         ? 'model'
         : inferSourceTrustTier(uniqueDocs[0] ?? '', {
-            domainPack: String(freshCard.fields?.domain_pack ?? ''),
-          }));
+          domainPack: String(freshCard.fields?.domain_pack ?? ''),
+        }));
     let independentCount = Math.max(
       uniqueDocs.length,
       ledgerBelief?.independentSourceCount ?? 0,
@@ -2915,17 +3349,17 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         ledgerBelief && ledgerBelief.observations.length > 0
           ? [...ledgerBelief.observations]
           : uniqueDocs.map((doc) => ({
-              sourceDoc: doc,
-              independentSourceId: canonicalIndependentSourceId(doc),
-              tier:
-                uniqueDocs.length === 1 && explicitTier
-                  ? explicitTier
-                  : inferSourceTrustTier(doc, {
-                      domainPack: String(freshCard.fields?.domain_pack ?? ''),
-                    }),
-              value: freshCard.title,
-              stance: 'support' as const,
-            }));
+            sourceDoc: doc,
+            independentSourceId: canonicalIndependentSourceId(doc),
+            tier:
+              uniqueDocs.length === 1 && explicitTier
+                ? explicitTier
+                : inferSourceTrustTier(doc, {
+                  domainPack: String(freshCard.fields?.domain_pack ?? ''),
+                }),
+            value: freshCard.title,
+            stance: 'support' as const,
+          }));
       const combined = combineSourceEvidence(observations);
       nextTier = combined.dominantTier;
       independentCount = Math.max(uniqueDocs.length, combined.independentSourceCount);
@@ -3067,11 +3501,34 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         else summary.confidenceRevisedDown += 1;
         if (nextStatus === 'asserted' && currentStatus !== 'asserted') summary.promotedToAsserted += 1;
         if (nextStatus === 'disputed' && currentStatus !== 'disputed') summary.markedDisputed += 1;
+        stepDirtyNuids.add(freshCard.nuid);
         return true;
       },
     );
     if (!canApply) job5Staged += 1;
   }
+
+  let dstarOrigins = Array.from(stepDirtyNuids);
+  if (dstarOrigins.length === 0 && dirtyInfo.fullScan && input.dstarCache && world.links.length > 0) {
+    for (const c of listScopedWorkingCards()) {
+      if ((incidentLinks.get(c.nuid)?.length ?? 0) === 0) continue;
+      dstarOrigins.push(c.nuid);
+      if (dstarOrigins.length >= 4) break;
+    }
+  }
+  const dstarReport =
+    dstarOrigins.length > 0 || stepChangedLinkIds.size > 0
+      ? repairHubRoutesWithDStarLite({
+          cards: world.cards,
+          links: world.links,
+          dirtyNuids: dstarOrigins,
+          changedLinkIds: Array.from(stepChangedLinkIds),
+          incidentLinks,
+          cache: input.dstarCache,
+          maxRoutes: 4,
+          maxSubgraphNodes: 160,
+        })
+      : null;
 
   const postSchedule = computeAdaptiveSleepSchedule({
     world,
@@ -3085,6 +3542,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   });
   const stagedCount = proposals.filter((p) => !p.applied && !p.blockedByImmune).length;
   const blockedCount = proposals.filter((p) => p.blockedByImmune).length;
+  const cardsScanned = dirtyInfo.fullScan
+    ? totalActiveCards
+    : Math.min(totalActiveCards, scopeNuidSet.size);
 
   return {
     ok: true,
@@ -3099,6 +3559,24 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     summary,
     schedule: postSchedule,
     reconciliation: recon,
+    incremental: createIncrementalTelemetry({
+      incremental: !dirtyInfo.fullScan,
+      fullScan: dirtyInfo.fullScan,
+      cardsScanned,
+      dirtyCardCount: stepDirtyNuids.size,
+      neighborhoodCardCount: dirtyInfo.fullScan ? totalActiveCards : scopeNuidSet.size,
+      changedLinkCount: stepChangedLinkIds.size,
+      changeCursorBefore: dirtyInfo.changeCursorBefore,
+      changeCursorAfter: world.changes.length,
+      shortCircuitedIdle: false,
+      dstarHubNuid: dstarReport?.hubNuid ?? input.dstarCache?.hubNuid ?? null,
+      dstarRoutesChecked: dstarReport?.routesChecked ?? 0,
+      dstarRepairsRun: dstarReport?.repairedRoutes ?? 0,
+      dstarUsedCachedSessions: dstarReport?.usedCachedSessions ?? 0,
+      dstarReroutedCount: dstarReport?.reroutedCount ?? 0,
+      dstarBrokenCount: dstarReport?.brokenCount ?? 0,
+      dstarNodesExpanded: dstarReport?.nodesExpandedTotal ?? 0,
+    }),
     ...(hitGrowthCap ? { capped: true, cappedReason: hitCapReason } : {}),
   };
 }
@@ -3111,6 +3589,9 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
   const steps: SleepCycleStepResult[] = [];
   const batchIds: string[] = [];
   const totals = createEmptySummary();
+  const sharedDStarCache = input.dstarCache ?? createSleepDStarRouteCache();
+  const incrementalEnabled = Boolean(input.incremental) || input.sinceChangeCursor !== undefined;
+  let incrementalCursor = input.sinceChangeCursor;
 
   let idleCycles = 0;
   let converged = false;
@@ -3142,7 +3623,18 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
       ...input,
       cycleNumber: cycleNum,
       maxActionsPerCycle: input.maxActionsPerCycle ?? preSched.recommendedMaxActions,
+      dstarCache: sharedDStarCache,
+      ...(incrementalEnabled
+        ? {
+            incremental: true,
+            ...(incrementalCursor !== undefined ? { sinceChangeCursor: incrementalCursor } : {}),
+            ...(i > 0 ? { dirtyNuids: undefined, changedLinkIds: undefined, reteDirtyEntityNames: undefined } : {}),
+          }
+        : {}),
     });
+    if (incrementalEnabled) {
+      incrementalCursor = step.incremental.changeCursorAfter;
+    }
     steps.push(step);
     if (input.onStep) input.onStep(step);
     if (step.batchId) batchIds.push(step.batchId);

@@ -4,6 +4,10 @@
 import type { LoreEngineInstance } from '../api/createEngine';
 import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
 import {
+  createSleepDStarRouteCache,
+  type SleepDStarRouteCache,
+} from '../knowledge/huginn/huginnNavigator';
+import {
   projectCognitiveNodeForObserver,
   type ObserverRole,
   type ProjectCognitiveNodeOptions,
@@ -241,6 +245,8 @@ export interface UnifiedCognitiveCore {
       actionRegistry?: ActionRegistry;
     },
   ): NornWeaveResult;
+  getPendingSleepDirtyEntities(): string[];
+  consumePendingSleepDirtyEntities(): string[];
   runSleepCycle(
     input: Omit<SleepCycleStepInput, 'arena' | 'lexicon'> & {
       lexicon?: YggdrasilLexicalGraph;
@@ -285,8 +291,18 @@ export function createUnifiedCognitiveCore(
   const boundaries = new NodeBoundaryTable();
   const latencyQueue = createLatencyQueue();
   const actionRegistry = createActionRegistry();
+  const sleepDStarCache: SleepDStarRouteCache = createSleepDStarRouteCache();
+  const pendingSleepDirtyEntities = new Set<string>();
   const accumulatedTriples: SpatialRelationshipTriple[] = [];
   const spatialKnownNodes = new Set<string>();
+
+  function recordReteDirtySlots(dirty: Int32Array): void {
+    for (let i = 0; i < dirty.length; i += 2) {
+      if (pendingSleepDirtyEntities.size >= 512) break;
+      const entityName = symbols.getEntityName(dirty[i]);
+      if (entityName) pendingSleepDirtyEntities.add(entityName);
+    }
+  }
 
   function mergePrimitivesById(
     ...lists: ReadonlyArray<readonly ActionDefinition[]>
@@ -391,6 +407,7 @@ export function createUnifiedCognitiveCore(
       const dirty = arena.consumeDirtySlots();
       if (dirty.length > 0) {
         rete.syncFromArenaDeltas(arena, dirty);
+        recordReteDirtySlots(dirty);
       }
       return frame;
     },
@@ -547,6 +564,9 @@ export function createUnifiedCognitiveCore(
       boundaries.clear();
       accumulatedTriples.length = 0;
       spatialKnownNodes.clear();
+      pendingSleepDirtyEntities.clear();
+      sleepDStarCache.sessions.clear();
+      sleepDStarCache.hubNuid = null;
 
       const dirty = loadWorldIntoArena(world, arena);
       rete.syncFromArenaDeltas(arena, dirty);
@@ -682,9 +702,11 @@ export function createUnifiedCognitiveCore(
         propagateContainerRollups(topology, boundaries, rsp);
       }
       rete.syncFromArenaDeltas(arena, dirty);
+      recordReteDirtySlots(dirty);
       const extraDirty = compiledLoreScript ? arena.consumeDirtySlots() : new Int32Array(0);
       if (extraDirty.length > 0) {
         rete.syncFromArenaDeltas(arena, extraDirty);
+        recordReteDirtySlots(extraDirty);
       }
       const agenda = rete.evaluateAgenda(arena);
       return { dirtySlotCount: (dirty.length + extraDirty.length) / 2, agenda };
@@ -974,12 +996,35 @@ export function createUnifiedCognitiveCore(
       });
     },
 
+    getPendingSleepDirtyEntities() {
+      return Array.from(pendingSleepDirtyEntities);
+    },
+
+    consumePendingSleepDirtyEntities() {
+      const out = Array.from(pendingSleepDirtyEntities);
+      pendingSleepDirtyEntities.clear();
+      return out;
+    },
+
     runSleepCycle(input) {
-      return runCoreSleepCycleStep({
+      const incrementalRequested =
+        Boolean(input.incremental) || input.sinceChangeCursor !== undefined;
+      const reteDirty =
+        input.reteDirtyEntityNames ??
+        (incrementalRequested && pendingSleepDirtyEntities.size > 0
+          ? Array.from(pendingSleepDirtyEntities)
+          : undefined);
+      const result = runCoreSleepCycleStep({
         ...input,
         arena,
         lexicon: input.lexicon ?? lexicon,
+        dstarCache: input.dstarCache ?? sleepDStarCache,
+        ...(reteDirty ? { reteDirtyEntityNames: reteDirty } : {}),
       });
+      if (result.ok) {
+        pendingSleepDirtyEntities.clear();
+      }
+      return result;
     },
 
     getTelemetry(): UnifiedCoreTelemetry {

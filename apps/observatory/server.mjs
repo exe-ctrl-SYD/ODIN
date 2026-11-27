@@ -55,6 +55,7 @@ import {
   speculativeForkMayMerge,
   computeCognitiveBspTiling,
   computeAdaptiveSleepSchedule,
+  createSleepDStarRouteCache,
   createActionRegistry,
   createEngine,
   createInMemoryStore,
@@ -952,6 +953,10 @@ const sleepCycleRunner = {
     duplicatesMerged: 0,
     coldStored: 0,
     immuneBlocked: 0,
+    incrementalSteps: 0,
+    dstarRepairsTotal: 0,
+    dstarReroutedTotal: 0,
+    lastIncremental: null,
     adaptiveDelayMs: SLEEP_CYCLE_DEFAULTS.defaultCooldownMs,
     lastWhisperId: null,
     lastWhisperLabel: null,
@@ -1087,6 +1092,10 @@ function createCleanVaultSession() {
     coreChangeCursor: 0,
     coreUndoneCount: 0,
     coreNeedsFullSync: true,
+    sleepSyncedEpoch: sessionEpoch,
+    sleepChangeCursor: -1,
+    sleepUndoneCount: 0,
+    sleepDStarCache: createSleepDStarRouteCache(),
     heartbeat: {
       tickCount: 0,
       lastTickAtMs: 0,
@@ -7915,6 +7924,18 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         sleepProprioceptionChecks.push(stItem.proprioceptionCheck);
       }
     }
+    syncSessionCoreDeltas();
+    const reteDirtyEntityNames = state.unifiedCore?.consumePendingSleepDirtyEntities?.() ?? [];
+    const currentSleepUndone = countUndoneChanges(world);
+    const canRunIncrementalSleep =
+      state.sleepSyncedEpoch === sessionEpoch &&
+      Number.isInteger(state.sleepChangeCursor) &&
+      state.sleepChangeCursor >= 0 &&
+      state.sleepChangeCursor <= world.changes.length &&
+      currentSleepUndone === (state.sleepUndoneCount ?? 0);
+    if (!canRunIncrementalSleep || !state.sleepDStarCache) {
+      state.sleepDStarCache = createSleepDStarRouteCache();
+    }
     const coreSleep = runCoreSleepCycleStep({
       engine: state.engine,
       worldId: 'default',
@@ -7929,8 +7950,29 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       cycleNumber: cycleNum,
       observer,
       role,
+      dstarCache: state.sleepDStarCache,
+      ...(canRunIncrementalSleep
+        ? {
+            incremental: true,
+            sinceChangeCursor: state.sleepChangeCursor,
+            ...(reteDirtyEntityNames.length > 0 ? { reteDirtyEntityNames } : {}),
+          }
+        : {}),
       ...(sleepProprioceptionChecks.length > 0 ? { proprioceptionChecks: sleepProprioceptionChecks } : {}),
     });
+    if (coreSleep.ok && coreSleep.incremental) {
+      state.sleepSyncedEpoch = sessionEpoch;
+      state.sleepChangeCursor = coreSleep.incremental.changeCursorAfter;
+      state.sleepUndoneCount = countUndoneChanges(world);
+      sleepCycleRunner.stats.lastIncremental = coreSleep.incremental;
+      if (coreSleep.incremental.incremental) {
+        sleepCycleRunner.stats.incrementalSteps = (sleepCycleRunner.stats.incrementalSteps ?? 0) + 1;
+      }
+      sleepCycleRunner.stats.dstarRepairsTotal =
+        (sleepCycleRunner.stats.dstarRepairsTotal ?? 0) + (coreSleep.incremental.dstarRepairsRun ?? 0);
+      sleepCycleRunner.stats.dstarReroutedTotal =
+        (sleepCycleRunner.stats.dstarReroutedTotal ?? 0) + (coreSleep.incremental.dstarReroutedCount ?? 0);
+    }
     sleepCycleRunner.stats.contextBuilt += coreSleep.summary.contextBuilt;
     sleepCycleRunner.stats.confidenceRevisedUp += coreSleep.summary.confidenceRevisedUp;
     sleepCycleRunner.stats.confidenceRevisedDown += coreSleep.summary.confidenceRevisedDown;
@@ -13929,6 +13971,10 @@ const server = http.createServer(async (req, res) => {
           duplicatesMerged: 0,
           coldStored: 0,
           immuneBlocked: 0,
+          incrementalSteps: 0,
+          dstarRepairsTotal: 0,
+          dstarReroutedTotal: 0,
+          lastIncremental: null,
           adaptiveDelayMs: sleepCycleRunner.cooldownMs,
           lastWhisperId: null,
           lastWhisperLabel: null,

@@ -11,6 +11,7 @@ import {
 } from './contracts';
 import type { WorldRegistry } from '../../time/worldRegistry';
 import type { EpistemicLens } from '../../time/systems/epistemology';
+import type { CoreCardRecord, CoreLinkRecord } from '../../persistence/store';
 import { getUniversalContainerNuidPort } from '../../ucs/extractUniversalContainer';
 
 export interface PathfindingOptions {
@@ -1217,4 +1218,423 @@ export function convertEntriesToHuginnGraph<TEntry extends Record<string, any> =
   }
 
   return { nodes, edges, idToNuid, nuidToEntry };
+}
+
+export interface SleepDStarCachedSession {
+  routeKey: string;
+  originNuid: string;
+  targetNuid: string;
+  planner: DStarLitePlanner;
+  edgeIds: Set<string>;
+  lastPath: string[];
+  lastCost: number;
+}
+
+export interface SleepDStarRouteCache {
+  hubNuid: string | null;
+  sessions: Map<string, SleepDStarCachedSession>;
+  totalRepairs: number;
+  totalNodesExpanded: number;
+}
+
+export interface SleepHubRouteRepairItem {
+  originNuid: string;
+  targetNuid: string;
+  pathNuids: string[];
+  totalCost: number;
+  rerouted: boolean;
+  broken: boolean;
+  usedCachedSession: boolean;
+  nodesExpanded: number;
+}
+
+export interface SleepHubRouteRepairReport {
+  hubNuid: string | null;
+  routesChecked: number;
+  repairedRoutes: number;
+  reroutedCount: number;
+  brokenCount: number;
+  nodesExpandedTotal: number;
+  usedCachedSessions: number;
+  repairedPaths: SleepHubRouteRepairItem[];
+}
+
+export function createSleepDStarRouteCache(): SleepDStarRouteCache {
+  return {
+    hubNuid: null,
+    sessions: new Map(),
+    totalRepairs: 0,
+    totalNodesExpanded: 0,
+  };
+}
+
+function isSleepActiveHubCandidate(card: CoreCardRecord | undefined): card is CoreCardRecord {
+  if (!card || card.deleted) return false;
+  if ((card.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage')) return false;
+  if (String(card.fields?.status ?? '').toLowerCase() === 'cold-storage') return false;
+  return true;
+}
+
+function toSleepHuginnNode(card: CoreCardRecord): HuginnPathNode {
+  return {
+    id: card.nuid,
+    nuid: card.nuid,
+    title: card.title,
+    sigType: card.sig || 'CPT',
+    tags: card.tags ? [...card.tags] : [],
+    isTbd: String(card.fields?.status ?? '').toLowerCase() === 'tbd',
+    authorityLayer: 'Authored',
+    fields: card.fields ? { ...card.fields } : {},
+    missingFields: [],
+    unlinkedReferences: [],
+  };
+}
+
+function computeSleepEdgeCostAndBlocked(
+  link: CoreLinkRecord,
+  cards: ReadonlyMap<string, CoreCardRecord>,
+): { isBlocked: boolean; baseWeight: number } {
+  const relLow = link.relationshipType.toLowerCase();
+  const isBlocked =
+    Boolean(link.isSecret) ||
+    link.weightMilli === 0 ||
+    relLow === 'contradicts' ||
+    relLow === 'blocked';
+  let baseWeight =
+    typeof link.weightMilli === 'number' && Number.isFinite(link.weightMilli) && link.weightMilli > 0
+      ? Math.max(0.25, 1000 / link.weightMilli)
+      : 1.0;
+  const srcCard = cards.get(link.sourceNuid);
+  const tgtCard = cards.get(link.targetNuid);
+  if (String(srcCard?.fields?.status ?? '').toLowerCase() === 'disputed') {
+    baseWeight *= 3.0;
+  }
+  if (String(tgtCard?.fields?.status ?? '').toLowerCase() === 'disputed') {
+    baseWeight *= 3.0;
+  }
+  return { isBlocked, baseWeight };
+}
+
+function pathsDiffer(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return true;
+  }
+  return false;
+}
+
+/**
+ * Repair knowledge-graph routes between dirty cards and a structural hub using incremental D* Lite.
+ * Reuses cached `DStarLitePlanner` sessions via `updateEdgeCost` whenever known edges change weight or break.
+ */
+export function repairHubRoutesWithDStarLite(params: {
+  cards: ReadonlyMap<string, CoreCardRecord>;
+  links: readonly CoreLinkRecord[];
+  dirtyNuids: readonly string[];
+  changedLinkIds?: readonly string[];
+  incidentLinks?: ReadonlyMap<string, readonly CoreLinkRecord[]>;
+  cache?: SleepDStarRouteCache;
+  maxRoutes?: number;
+  maxSubgraphNodes?: number;
+  maxCachedSessions?: number;
+}): SleepHubRouteRepairReport {
+  const maxRoutes = Math.max(1, Math.min(12, Math.trunc(params.maxRoutes ?? 4)));
+  const maxSubgraphNodes = Math.max(16, Math.min(320, Math.trunc(params.maxSubgraphNodes ?? 160)));
+  const maxCachedSessions = Math.max(8, Math.min(256, Math.trunc(params.maxCachedSessions ?? 64)));
+  const emptyReport = (hubNuid: string | null = null): SleepHubRouteRepairReport => ({
+    hubNuid,
+    routesChecked: 0,
+    repairedRoutes: 0,
+    reroutedCount: 0,
+    brokenCount: 0,
+    nodesExpandedTotal: 0,
+    usedCachedSessions: 0,
+    repairedPaths: [],
+  });
+
+  if (params.links.length === 0) {
+    return emptyReport(params.cache?.hubNuid ?? null);
+  }
+
+  let incidentLinks = params.incidentLinks;
+  if (!incidentLinks) {
+    const built = new Map<string, CoreLinkRecord[]>();
+    for (const link of params.links) {
+      let sList = built.get(link.sourceNuid);
+      if (!sList) {
+        sList = [];
+        built.set(link.sourceNuid, sList);
+      }
+      sList.push(link);
+      if (link.targetNuid !== link.sourceNuid) {
+        let tList = built.get(link.targetNuid);
+        if (!tList) {
+          tList = [];
+          built.set(link.targetNuid, tList);
+        }
+        tList.push(link);
+      }
+    }
+    incidentLinks = built;
+  }
+
+  const changedLinkSet = new Set(params.changedLinkIds ?? []);
+
+  // 1. Choose structural hub: prefer valid cached hub, else local BFS highest-degree active card, else root/global hub.
+  let hubNuid: string | null = null;
+  if (
+    params.cache?.hubNuid &&
+    isSleepActiveHubCandidate(params.cards.get(params.cache.hubNuid)) &&
+    (incidentLinks.get(params.cache.hubNuid)?.length ?? 0) > 0
+  ) {
+    hubNuid = params.cache.hubNuid;
+  } else {
+    const bfsVisited = new Set<string>();
+    const bfsQueue: string[] = [];
+    for (const nuid of params.dirtyNuids) {
+      if (!nuid || bfsVisited.has(nuid)) continue;
+      if (!isSleepActiveHubCandidate(params.cards.get(nuid))) continue;
+      bfsVisited.add(nuid);
+      bfsQueue.push(nuid);
+      if (bfsVisited.size >= maxSubgraphNodes) break;
+    }
+    let bestHub: string | null = null;
+    let bestDegree = -1;
+    let qi = 0;
+    while (qi < bfsQueue.length) {
+      const cur = bfsQueue[qi++];
+      const curLinks = incidentLinks.get(cur) ?? [];
+      if (isSleepActiveHubCandidate(params.cards.get(cur)) && curLinks.length > bestDegree) {
+        bestDegree = curLinks.length;
+        bestHub = cur;
+      }
+      if (bfsVisited.size >= maxSubgraphNodes) continue;
+      for (const lnk of curLinks) {
+        const next = lnk.sourceNuid === cur ? lnk.targetNuid : lnk.sourceNuid;
+        if (!next || bfsVisited.has(next)) continue;
+        if (!isSleepActiveHubCandidate(params.cards.get(next))) continue;
+        bfsVisited.add(next);
+        bfsQueue.push(next);
+        if (bfsVisited.size >= maxSubgraphNodes) break;
+      }
+    }
+    if (!bestHub || bestDegree <= 0) {
+      const rootFallback = 'ODIN-RUNE-ROOT-FE-SYD';
+      if (
+        isSleepActiveHubCandidate(params.cards.get(rootFallback)) &&
+        (incidentLinks.get(rootFallback)?.length ?? 0) > 0
+      ) {
+        bestHub = rootFallback;
+      } else {
+        for (const [nuid, list] of incidentLinks.entries()) {
+          if (list.length > bestDegree && isSleepActiveHubCandidate(params.cards.get(nuid))) {
+            bestDegree = list.length;
+            bestHub = nuid;
+          }
+        }
+      }
+    }
+    hubNuid = bestHub;
+  }
+
+  if (!hubNuid) return emptyReport(null);
+  if (params.cache) params.cache.hubNuid = hubNuid;
+
+  // 2. Pick up to maxRoutes origins from dirtyNuids (or affected cached sessions when a bridge edge was deleted).
+  const origins: string[] = [];
+  const originSet = new Set<string>();
+  for (const nuid of params.dirtyNuids) {
+    if (!nuid || nuid === hubNuid || originSet.has(nuid)) continue;
+    if (!isSleepActiveHubCandidate(params.cards.get(nuid))) continue;
+    const hasIncident = (incidentLinks.get(nuid)?.length ?? 0) > 0;
+    const hasSession = Boolean(params.cache?.sessions.has(`${nuid}=>${hubNuid}`));
+    if (!hasIncident && !hasSession) continue;
+    originSet.add(nuid);
+    origins.push(nuid);
+    if (origins.length >= maxRoutes) break;
+  }
+  if (origins.length < maxRoutes && changedLinkSet.size > 0 && params.cache) {
+    for (const sess of params.cache.sessions.values()) {
+      if (sess.targetNuid !== hubNuid || originSet.has(sess.originNuid)) continue;
+      let touches = false;
+      for (const eid of changedLinkSet) {
+        if (sess.edgeIds.has(eid)) {
+          touches = true;
+          break;
+        }
+      }
+      if (!touches) continue;
+      if (!isSleepActiveHubCandidate(params.cards.get(sess.originNuid))) continue;
+      originSet.add(sess.originNuid);
+      origins.push(sess.originNuid);
+      if (origins.length >= maxRoutes) break;
+    }
+  }
+
+  if (origins.length === 0) return emptyReport(hubNuid);
+
+  // 3. Extract a bounded subgraph around origins and hub.
+  const subNodeSet = new Set<string>();
+  const subQueue: string[] = [];
+  const enqueueSub = (nuid: string): void => {
+    if (!nuid || subNodeSet.has(nuid) || subNodeSet.size >= maxSubgraphNodes) return;
+    if (!isSleepActiveHubCandidate(params.cards.get(nuid))) return;
+    subNodeSet.add(nuid);
+    subQueue.push(nuid);
+  };
+  enqueueSub(hubNuid);
+  for (const o of origins) enqueueSub(o);
+  let sq = 0;
+  while (sq < subQueue.length && subNodeSet.size < maxSubgraphNodes) {
+    const cur = subQueue[sq++];
+    for (const lnk of incidentLinks.get(cur) ?? []) {
+      const next = lnk.sourceNuid === cur ? lnk.targetNuid : lnk.sourceNuid;
+      enqueueSub(next);
+      if (subNodeSet.size >= maxSubgraphNodes) break;
+    }
+  }
+
+  const subNodes = new Map<string, HuginnPathNode>();
+  for (const nuid of subNodeSet) {
+    const card = params.cards.get(nuid);
+    if (card) subNodes.set(nuid, toSleepHuginnNode(card));
+  }
+
+  const subEdges: HuginnPathEdge[] = [];
+  const subEdgeById = new Map<string, HuginnPathEdge>();
+  const seenEdgeIds = new Set<string>();
+  for (const nuid of subNodeSet) {
+    for (const lnk of incidentLinks.get(nuid) ?? []) {
+      if (seenEdgeIds.has(lnk.id)) continue;
+      seenEdgeIds.add(lnk.id);
+      if (!subNodeSet.has(lnk.sourceNuid) || !subNodeSet.has(lnk.targetNuid)) continue;
+      const { isBlocked, baseWeight } = computeSleepEdgeCostAndBlocked(lnk, params.cards);
+      const edge: HuginnPathEdge = {
+        id: lnk.id,
+        source: lnk.sourceNuid,
+        target: lnk.targetNuid,
+        relationshipType: lnk.relationshipType,
+        direction: 'bidirectional',
+        baseWeight,
+        conductivity: 1.0,
+        prerequisites: [],
+        isBlocked,
+      };
+      subEdges.push(edge);
+      subEdgeById.set(edge.id, edge);
+    }
+  }
+
+  const subEdgeIdSet = new Set(subEdgeById.keys());
+  const dirtySet = new Set(params.dirtyNuids);
+  const report = emptyReport(hubNuid);
+  report.routesChecked = origins.length;
+
+  for (const originNuid of origins) {
+    const routeKey = `${originNuid}=>${hubNuid}`;
+    const cached = params.cache?.sessions.get(routeKey);
+    const relevantChangedIds: string[] = [];
+    for (const eid of changedLinkSet) {
+      if (subEdgeById.has(eid) || cached?.edgeIds.has(eid)) {
+        relevantChangedIds.push(eid);
+      }
+    }
+
+    const canReuseCached =
+      cached !== undefined &&
+      relevantChangedIds.every((eid) => !subEdgeById.has(eid) || cached.edgeIds.has(eid));
+
+    if (canReuseCached && cached) {
+      const updates: Array<{ eid: string; blocked: boolean; weight: number }> = [];
+      for (const eid of relevantChangedIds) {
+        const edge = subEdgeById.get(eid);
+        if (edge) {
+          updates.push({ eid, blocked: edge.isBlocked, weight: edge.baseWeight });
+        } else if (cached.edgeIds.has(eid)) {
+          updates.push({ eid, blocked: true, weight: Infinity });
+        }
+      }
+      if (updates.length === 0) {
+        for (const edge of subEdges) {
+          if (!cached.edgeIds.has(edge.id)) continue;
+          if (dirtySet.has(edge.source) || dirtySet.has(edge.target)) {
+            updates.push({ eid: edge.id, blocked: edge.isBlocked, weight: edge.baseWeight });
+          }
+        }
+      }
+
+      let nodesExpanded = 0;
+      let latest = cached.planner.getCurrentPath(0);
+      for (const u of updates) {
+        latest = cached.planner.updateEdgeCost(u.eid, u.blocked, u.weight);
+        nodesExpanded += latest.nodesExpandedThisRepair;
+      }
+
+      const rerouted = pathsDiffer(cached.lastPath, latest.pathNuids);
+      const broken = !latest.found;
+      cached.lastPath = [...latest.pathNuids];
+      cached.lastCost = latest.totalCost;
+
+      report.repairedRoutes += 1;
+      report.usedCachedSessions += 1;
+      report.nodesExpandedTotal += nodesExpanded;
+      if (rerouted) report.reroutedCount += 1;
+      if (broken) report.brokenCount += 1;
+      report.repairedPaths.push({
+        originNuid,
+        targetNuid: hubNuid,
+        pathNuids: [...latest.pathNuids],
+        totalCost: latest.totalCost,
+        rerouted,
+        broken,
+        usedCachedSession: true,
+        nodesExpanded,
+      });
+      continue;
+    }
+
+    const planner = huginnNavigator.createDStarLiteSession(originNuid, hubNuid, subNodes, subEdges);
+    const current = planner.getCurrentPath();
+    const rerouted = cached !== undefined && pathsDiffer(cached.lastPath, current.pathNuids);
+    const broken = !current.found;
+    const nodesExpanded = current.nodesExpandedInitial;
+
+    if (params.cache) {
+      if (!params.cache.sessions.has(routeKey) && params.cache.sessions.size >= maxCachedSessions) {
+        const oldestKey = params.cache.sessions.keys().next().value;
+        if (oldestKey !== undefined) params.cache.sessions.delete(oldestKey);
+      }
+      params.cache.sessions.set(routeKey, {
+        routeKey,
+        originNuid,
+        targetNuid: hubNuid,
+        planner,
+        edgeIds: new Set(subEdgeIdSet),
+        lastPath: [...current.pathNuids],
+        lastCost: current.totalCost,
+      });
+    }
+
+    report.repairedRoutes += 1;
+    report.nodesExpandedTotal += nodesExpanded;
+    if (rerouted) report.reroutedCount += 1;
+    if (broken) report.brokenCount += 1;
+    report.repairedPaths.push({
+      originNuid,
+      targetNuid: hubNuid,
+      pathNuids: [...current.pathNuids],
+      totalCost: current.totalCost,
+      rerouted,
+      broken,
+      usedCachedSession: false,
+      nodesExpanded,
+    });
+  }
+
+  if (params.cache) {
+    params.cache.totalRepairs += report.repairedRoutes;
+    params.cache.totalNodesExpanded += report.nodesExpandedTotal;
+  }
+
+  return report;
 }
