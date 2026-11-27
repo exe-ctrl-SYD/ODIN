@@ -127,6 +127,22 @@
           </select>
           <button id="ws-btn-create" class="teal sm">Create &amp; Open</button>
         </div>
+        <div class="row" style="flex-wrap:wrap; gap:8px; align-items:center; padding-top:6px; border-top:1px solid rgba(148,163,184,0.14); justify-content:space-between;">
+          <div class="row" style="flex-wrap:wrap; gap:6px; align-items:center;">
+            <strong style="font-size:11px; color:var(--gold);">Knowledge Cartridges:</strong>
+            <select id="cart-select-list" style="min-width:210px;"></select>
+            <button id="cart-btn-mount" class="emerald sm">Mount Pack</button>
+            <button id="cart-btn-unmount" class="gold sm">Unmount</button>
+            <button id="cart-btn-delete" class="crimson sm">Delete Pack</button>
+            <span id="cart-mounted-pills" class="row" style="gap:4px; flex-wrap:wrap;"></span>
+          </div>
+          <div class="row" style="flex-wrap:wrap; gap:6px; align-items:center;">
+            <input id="cart-save-name" type="text" placeholder="Save vault as pack..." style="width:155px;" />
+            <input id="cart-save-license" type="text" placeholder="License (req, e.g. CC-BY-4.0)" style="width:170px;" />
+            <input id="cart-save-credits" type="text" placeholder="Credits / attribution" style="width:145px;" />
+            <button id="cart-btn-save" class="cyan sm">Save Cartridge</button>
+          </div>
+        </div>
       </div>
     </section>
 

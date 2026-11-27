@@ -9,6 +9,7 @@ import {
   CATALOG_V2,
   InMemoryJournalStore,
   createEngine,
+  entityIdentityKey,
   evaluateLoreScript,
   nexusUid,
   rebuildWorldProjectionFromJournal,
@@ -3519,4 +3520,743 @@ export function deleteFractalWorkspace(dataRootDir: string, workspaceId: string)
   if (wsPaths.isDefault || !fs.existsSync(wsPaths.dir)) return false;
   fs.rmSync(wsPaths.dir, { recursive: true, force: true });
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge Cartridges (Concept #3): loadable, license-tagged knowledge packs
+// Format: <dataRootDir>/cartridges/<slug>/{cartridge.json, payload.json}
+// ---------------------------------------------------------------------------
+
+export const KNOWLEDGE_CARTRIDGE_FORMAT = 'odin-knowledge-cartridge-v1' as const;
+
+const PROTECTED_ROOT_ANCHOR_NUIDS = new Set<string>([
+  'ODIN-RUNE-ROOT-FE-SYD',
+  'ODIN-SYS-ROOT-FE-SYD',
+]);
+
+export interface KnowledgeCartridgeSourceRecord {
+  id: string;
+  title: string;
+  license?: string;
+  credit?: string;
+  url?: string;
+  cardCount: number;
+}
+
+export interface KnowledgeCartridgeStats {
+  cardCount: number;
+  linkCount: number;
+  aliasCount: number;
+  sourceCount: number;
+  markCount: number;
+}
+
+export interface KnowledgeCartridgeManifest {
+  version: 1;
+  format: typeof KNOWLEDGE_CARTRIDGE_FORMAT;
+  id: string;
+  name: string;
+  subject: string;
+  description?: string;
+  versionTag: string;
+  license: string;
+  credits: string;
+  createdAt: string;
+  updatedAt: string;
+  stats: KnowledgeCartridgeStats;
+}
+
+export interface KnowledgeCartridgePayload {
+  version: 1;
+  format: typeof KNOWLEDGE_CARTRIDGE_FORMAT;
+  cartridgeId: string;
+  cards: CoreCardRecord[];
+  links: CoreLinkRecord[];
+  aliases: CoreNuidAliasRecord[];
+  sources: KnowledgeCartridgeSourceRecord[];
+  marks: string[];
+}
+
+export interface KnowledgeCartridgePaths {
+  id: string;
+  dir: string;
+  manifestPath: string;
+  payloadPath: string;
+}
+
+export interface SaveKnowledgeCartridgeInput {
+  id?: string;
+  name: string;
+  subject?: string;
+  description?: string;
+  versionTag?: string;
+  license: string;
+  credits?: string;
+  world?: CoreWorldState;
+  cardNuids?: readonly string[];
+  cards?: readonly CoreCardRecord[];
+  links?: readonly CoreLinkRecord[];
+  aliases?: readonly CoreNuidAliasRecord[];
+  sources?: readonly KnowledgeCartridgeSourceRecord[];
+  marks?: readonly string[];
+}
+
+export interface CartridgeIdentityOverlap {
+  incomingNuid: string;
+  incomingTitle: string;
+  existingNuid: string;
+  existingTitle: string;
+  identityKey: string;
+  mergeToken: string;
+}
+
+export interface MountedCartridgeRecord {
+  id: string;
+  name: string;
+  license: string;
+  credits: string;
+  versionTag: string;
+  subject: string;
+  mountedAt: string;
+  mountedCardNuids: string[];
+  mountedLinkIds: string[];
+  mountedAliasNuids: string[];
+  addedMergeCandidates: Array<{ targetNuid: string; token: string }>;
+  overlapCount: number;
+  overlaps: CartridgeIdentityOverlap[];
+  stats: KnowledgeCartridgeStats;
+}
+
+export interface MountedCartridgeIndex {
+  readonly size: number;
+  has(id: string): boolean;
+  get(id: string): MountedCartridgeRecord | undefined;
+  set(record: MountedCartridgeRecord): void;
+  delete(id: string): boolean;
+  list(): MountedCartridgeRecord[];
+  clear(): void;
+  findOwnerCartridgeForNuid(nuid: string): string | null;
+}
+
+export interface CartridgeMountResult {
+  cartridgeId: string;
+  manifest: KnowledgeCartridgeManifest;
+  mountedCards: number;
+  mountedLinks: number;
+  mountedAliases: number;
+  skippedNuidCollisions: string[];
+  overlapCount: number;
+  overlaps: CartridgeIdentityOverlap[];
+  mountedAt: string;
+}
+
+export interface CartridgeUnmountResult {
+  cartridgeId: string;
+  unmounted: boolean;
+  removedCards: number;
+  removedLinks: number;
+  removedAliases: number;
+  removedWhispers: number;
+}
+
+export function sanitizeCartridgeSlug(raw: string): string {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  if (!clean || clean === '.' || clean === '..') {
+    return 'cartridge';
+  }
+  return clean;
+}
+
+export function resolveCartridgePaths(dataRootDir: string, cartridgeId: string): KnowledgeCartridgePaths {
+  const resolvedRoot = path.resolve(dataRootDir);
+  const safeId = sanitizeCartridgeSlug(cartridgeId);
+  const baseDir = path.join(resolvedRoot, 'cartridges');
+  const cartDir = path.resolve(baseDir, safeId);
+  const rel = path.relative(baseDir, cartDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Invalid cartridge id "${cartridgeId}"`);
+  }
+  return {
+    id: safeId,
+    dir: cartDir,
+    manifestPath: path.join(cartDir, 'cartridge.json'),
+    payloadPath: path.join(cartDir, 'payload.json'),
+  };
+}
+
+export function createMountedCartridgeIndex(): MountedCartridgeIndex {
+  const entries = new Map<string, MountedCartridgeRecord>();
+  return {
+    get size(): number {
+      return entries.size;
+    },
+    has(id: string): boolean {
+      return entries.has(sanitizeCartridgeSlug(id));
+    },
+    get(id: string): MountedCartridgeRecord | undefined {
+      return entries.get(sanitizeCartridgeSlug(id));
+    },
+    set(record: MountedCartridgeRecord): void {
+      entries.set(sanitizeCartridgeSlug(record.id), record);
+    },
+    delete(id: string): boolean {
+      return entries.delete(sanitizeCartridgeSlug(id));
+    },
+    list(): MountedCartridgeRecord[] {
+      return Array.from(entries.values());
+    },
+    clear(): void {
+      entries.clear();
+    },
+    findOwnerCartridgeForNuid(nuid: string): string | null {
+      for (const rec of entries.values()) {
+        if (rec.mountedCardNuids.includes(nuid)) return rec.id;
+      }
+      return null;
+    },
+  };
+}
+
+function splitPipeFieldTokens(raw: unknown): string[] {
+  const str = String(raw ?? '').trim();
+  if (!str) return [];
+  return str
+    .split('|')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function appendPipeFieldToken(existingRaw: unknown, token: string): { next: string; added: boolean } {
+  const tokens = splitPipeFieldTokens(existingRaw);
+  const lowerToken = token.toLowerCase();
+  if (tokens.some((t) => t.toLowerCase() === lowerToken)) {
+    return { next: tokens.join(' | '), added: false };
+  }
+  tokens.push(token);
+  return { next: tokens.join(' | '), added: true };
+}
+
+function removePipeFieldToken(existingRaw: unknown, token: string): string | undefined {
+  const lowerToken = token.toLowerCase();
+  const remaining = splitPipeFieldTokens(existingRaw).filter((t) => t.toLowerCase() !== lowerToken);
+  return remaining.length > 0 ? remaining.join(' | ') : undefined;
+}
+
+function deriveCartridgeSources(
+  cards: readonly CoreCardRecord[],
+  explicitSources: readonly KnowledgeCartridgeSourceRecord[] | undefined,
+  defaultLicense: string,
+  defaultCredit: string,
+): KnowledgeCartridgeSourceRecord[] {
+  const byId = new Map<string, KnowledgeCartridgeSourceRecord>();
+  for (const src of explicitSources ?? []) {
+    if (!src || !String(src.title ?? src.id ?? '').trim()) continue;
+    const key = String(src.id || src.title).trim();
+    byId.set(key, {
+      id: key,
+      title: String(src.title || src.id).trim(),
+      ...(src.license ? { license: String(src.license).trim() } : { license: defaultLicense }),
+      ...(src.credit ? { credit: String(src.credit).trim() } : defaultCredit ? { credit: defaultCredit } : {}),
+      ...(src.url ? { url: String(src.url).trim() } : {}),
+      cardCount: Number.isFinite(src.cardCount) ? Number(src.cardCount) : 0,
+    });
+  }
+  for (const card of cards) {
+    const doc = String(card.fields?.source_doc ?? '').trim();
+    if (!doc) continue;
+    const url = String(card.fields?.source_url ?? '').trim();
+    const license = String(card.fields?.source_license ?? '').trim() || defaultLicense;
+    const credit = String(card.fields?.source_credit ?? '').trim() || defaultCredit;
+    const existing = byId.get(doc);
+    if (existing) {
+      existing.cardCount += 1;
+      if (!existing.url && url) existing.url = url;
+    } else {
+      byId.set(doc, {
+        id: doc,
+        title: doc,
+        license,
+        ...(credit ? { credit } : {}),
+        ...(url ? { url } : {}),
+        cardCount: 1,
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function deriveCartridgeMarks(
+  cards: readonly CoreCardRecord[],
+  explicitMarks: readonly string[] | undefined,
+): string[] {
+  const marks = new Set<string>();
+  for (const m of explicitMarks ?? []) {
+    const clean = String(m ?? '').trim();
+    if (clean) marks.add(clean);
+  }
+  for (const card of cards) {
+    for (const tag of card.tags ?? []) {
+      const t = String(tag ?? '').trim();
+      if (t.toLowerCase().startsWith('mark:') && t.length > 5) {
+        marks.add(t);
+      }
+    }
+    const rawMarkField = String(card.fields?.marks ?? card.fields?.mark_set ?? '').trim();
+    if (rawMarkField) {
+      for (const part of rawMarkField.split(/[|,]/)) {
+        const clean = part.trim();
+        if (clean) marks.add(clean);
+      }
+    }
+  }
+  return Array.from(marks).sort();
+}
+
+export function saveKnowledgeCartridge(
+  dataRootDir: string,
+  input: SaveKnowledgeCartridgeInput,
+): { manifest: KnowledgeCartridgeManifest; paths: KnowledgeCartridgePaths } {
+  const name = String(input?.name ?? '').trim();
+  if (!name) {
+    throw new Error('Knowledge cartridge requires a non-empty name.');
+  }
+  const license = String(input?.license ?? '').trim();
+  if (!license) {
+    throw new Error('Knowledge cartridge requires a non-empty license (e.g. "CC-BY-4.0", "Apache-2.0", "MIT").');
+  }
+  const slug = sanitizeCartridgeSlug(input.id?.trim() || name);
+  const paths = resolveCartridgePaths(dataRootDir, slug);
+  const existingManifest = loadKnowledgeCartridgeManifest(dataRootDir, slug);
+  const nowIso = new Date().toISOString();
+
+  let rawCards: CoreCardRecord[] = [];
+  let rawLinks: CoreLinkRecord[] = [];
+  let rawAliases: CoreNuidAliasRecord[] = [];
+
+  if (Array.isArray(input.cards)) {
+    const filterSet = Array.isArray(input.cardNuids) && input.cardNuids.length > 0
+      ? new Set(input.cardNuids.map((n) => String(n).trim()))
+      : null;
+    rawCards = input.cards.filter(
+      (c) =>
+        Boolean(c && c.nuid && !c.deleted) &&
+        !PROTECTED_ROOT_ANCHOR_NUIDS.has(c.nuid) &&
+        (!filterSet || filterSet.has(c.nuid)),
+    );
+    rawLinks = Array.isArray(input.links) ? [...input.links] : [];
+    rawAliases = Array.isArray(input.aliases) ? [...input.aliases] : [];
+  } else if (input.world) {
+    const filterSet = Array.isArray(input.cardNuids) && input.cardNuids.length > 0
+      ? new Set(input.cardNuids.map((n) => String(n).trim()))
+      : null;
+    for (const c of input.world.cards.values()) {
+      if (!c || c.deleted || PROTECTED_ROOT_ANCHOR_NUIDS.has(c.nuid)) continue;
+      if (filterSet && !filterSet.has(c.nuid)) continue;
+      rawCards.push(c);
+    }
+    rawLinks = Array.isArray(input.links) ? [...input.links] : [...input.world.links];
+    rawAliases = Array.isArray(input.aliases)
+      ? [...input.aliases]
+      : Array.from(input.world.nuidAliases.values());
+  }
+
+  const cardNuidSet = new Set<string>(rawCards.map((c) => c.nuid));
+  const filteredLinks = rawLinks.filter(
+    (l) => Boolean(l && l.id && cardNuidSet.has(l.sourceNuid) && cardNuidSet.has(l.targetNuid)),
+  );
+  const filteredAliases = rawAliases.filter(
+    (a) => Boolean(a && a.aliasNuid && cardNuidSet.has(a.targetNuid)),
+  );
+
+  const clonedCards = JSON.parse(JSON.stringify(rawCards)) as CoreCardRecord[];
+  const clonedLinks = JSON.parse(JSON.stringify(filteredLinks)) as CoreLinkRecord[];
+  const clonedAliases = JSON.parse(JSON.stringify(filteredAliases)) as CoreNuidAliasRecord[];
+
+  const credits = String(input.credits ?? '').trim();
+  const sources = deriveCartridgeSources(clonedCards, input.sources, license, credits);
+  const marks = deriveCartridgeMarks(clonedCards, input.marks);
+
+  const stats: KnowledgeCartridgeStats = {
+    cardCount: clonedCards.length,
+    linkCount: clonedLinks.length,
+    aliasCount: clonedAliases.length,
+    sourceCount: sources.length,
+    markCount: marks.length,
+  };
+
+  const manifest: KnowledgeCartridgeManifest = {
+    version: 1,
+    format: KNOWLEDGE_CARTRIDGE_FORMAT,
+    id: paths.id,
+    name,
+    subject: String(input.subject ?? '').trim() || name,
+    ...(typeof input.description === 'string' && input.description.trim()
+      ? { description: input.description.trim() }
+      : {}),
+    versionTag: String(input.versionTag ?? '').trim() || '1.0.0',
+    license,
+    credits,
+    createdAt: existingManifest?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+    stats,
+  };
+
+  const payload: KnowledgeCartridgePayload = {
+    version: 1,
+    format: KNOWLEDGE_CARTRIDGE_FORMAT,
+    cartridgeId: paths.id,
+    cards: clonedCards,
+    links: clonedLinks,
+    aliases: clonedAliases,
+    sources,
+    marks,
+  };
+
+  const useCompact = clonedCards.length > 500 || clonedLinks.length > 1000;
+  writeFileAtomicSync(paths.manifestPath, JSON.stringify(manifest, null, 2));
+  writeFileAtomicSync(
+    paths.payloadPath,
+    useCompact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2),
+  );
+
+  return { manifest, paths };
+}
+
+export function loadKnowledgeCartridgeManifest(
+  dataRootDir: string,
+  cartridgeId: string,
+): KnowledgeCartridgeManifest | null {
+  const paths = resolveCartridgePaths(dataRootDir, cartridgeId);
+  if (!fs.existsSync(paths.manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.version === 1 &&
+      parsed.format === KNOWLEDGE_CARTRIDGE_FORMAT &&
+      typeof parsed.id === 'string' &&
+      typeof parsed.name === 'string' &&
+      typeof parsed.license === 'string' &&
+      parsed.license.trim().length > 0
+    ) {
+      return parsed as KnowledgeCartridgeManifest;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadKnowledgeCartridge(
+  dataRootDir: string,
+  cartridgeId: string,
+): { manifest: KnowledgeCartridgeManifest; payload: KnowledgeCartridgePayload } | null {
+  const paths = resolveCartridgePaths(dataRootDir, cartridgeId);
+  if (!fs.existsSync(paths.manifestPath) || !fs.existsSync(paths.payloadPath)) {
+    return null;
+  }
+  const rawManifest = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8')) as Partial<KnowledgeCartridgeManifest>;
+  if (!rawManifest || rawManifest.version !== 1 || rawManifest.format !== KNOWLEDGE_CARTRIDGE_FORMAT) {
+    return null;
+  }
+  if (typeof rawManifest.license !== 'string' || !rawManifest.license.trim()) {
+    throw new Error(`Knowledge cartridge "${paths.id}" is missing required license metadata.`);
+  }
+  const parsedPayload = JSON.parse(fs.readFileSync(paths.payloadPath, 'utf8')) as Partial<KnowledgeCartridgePayload>;
+  if (
+    !parsedPayload ||
+    parsedPayload.version !== 1 ||
+    parsedPayload.format !== KNOWLEDGE_CARTRIDGE_FORMAT ||
+    !Array.isArray(parsedPayload.cards) ||
+    !Array.isArray(parsedPayload.links)
+  ) {
+    return null;
+  }
+  const manifest = rawManifest as KnowledgeCartridgeManifest;
+  const payload: KnowledgeCartridgePayload = {
+    version: 1,
+    format: KNOWLEDGE_CARTRIDGE_FORMAT,
+    cartridgeId: String(parsedPayload.cartridgeId ?? manifest.id),
+    cards: parsedPayload.cards,
+    links: parsedPayload.links,
+    aliases: Array.isArray(parsedPayload.aliases) ? parsedPayload.aliases : [],
+    sources: Array.isArray(parsedPayload.sources) ? parsedPayload.sources : [],
+    marks: Array.isArray(parsedPayload.marks) ? parsedPayload.marks : [],
+  };
+  return { manifest, payload };
+}
+
+export function listKnowledgeCartridges(dataRootDir: string): KnowledgeCartridgeManifest[] {
+  const resolvedRoot = path.resolve(dataRootDir);
+  const baseDir = path.join(resolvedRoot, 'cartridges');
+  if (!fs.existsSync(baseDir)) return [];
+  const out: KnowledgeCartridgeManifest[] = [];
+  for (const ent of fs.readdirSync(baseDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    try {
+      const manifest = loadKnowledgeCartridgeManifest(resolvedRoot, ent.name);
+      if (manifest) out.push(manifest);
+    } catch {
+      // Skip invalid cartridge manifests
+    }
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
+}
+
+export function deleteKnowledgeCartridge(dataRootDir: string, cartridgeId: string): boolean {
+  const paths = resolveCartridgePaths(dataRootDir, cartridgeId);
+  if (!fs.existsSync(paths.dir)) return false;
+  fs.rmSync(paths.dir, { recursive: true, force: true });
+  return true;
+}
+
+export function mountKnowledgeCartridgeIntoWorld(params: {
+  world: CoreWorldState;
+  dataRootDir: string;
+  cartridgeId: string;
+  mountIndex: MountedCartridgeIndex;
+  actor?: string;
+}): CartridgeMountResult {
+  const { world, dataRootDir, cartridgeId, mountIndex } = params;
+  const slug = sanitizeCartridgeSlug(cartridgeId);
+  if (mountIndex.has(slug)) {
+    throw new Error(`Knowledge cartridge "${slug}" is already mounted.`);
+  }
+  const loaded = loadKnowledgeCartridge(dataRootDir, slug);
+  if (!loaded) {
+    throw new Error(`Knowledge cartridge "${slug}" not found.`);
+  }
+  const { manifest, payload } = loaded;
+  if (!manifest.license || !manifest.license.trim()) {
+    throw new Error(`Knowledge cartridge "${slug}" cannot mount without a valid license.`);
+  }
+
+  // Index existing non-deleted, non-root cards by normalized identity key BEFORE mounting
+  // so cross-set overlaps go to merge_candidates rather than silently merging or overwriting.
+  const existingByIdentity = new Map<string, CoreCardRecord>();
+  for (const existingCard of world.cards.values()) {
+    if (!existingCard || existingCard.deleted || PROTECTED_ROOT_ANCHOR_NUIDS.has(existingCard.nuid)) continue;
+    const key = entityIdentityKey(existingCard.title);
+    if (key && !existingByIdentity.has(key)) {
+      existingByIdentity.set(key, existingCard);
+    }
+  }
+
+  const mountedCardNuids: string[] = [];
+  const mountedLinkIds: string[] = [];
+  const mountedAliasNuids: string[] = [];
+  const skippedNuidCollisions: string[] = [];
+  const addedMergeCandidates: Array<{ targetNuid: string; token: string }> = [];
+  const overlaps: CartridgeIdentityOverlap[] = [];
+  const cartridgeTag = `cartridge:${manifest.id}`;
+
+  for (const rawCard of payload.cards) {
+    if (!rawCard || !rawCard.nuid || rawCard.deleted || PROTECTED_ROOT_ANCHOR_NUIDS.has(rawCard.nuid)) continue;
+    const existingSameNuid = world.cards.get(rawCard.nuid);
+    if (existingSameNuid && !existingSameNuid.deleted) {
+      skippedNuidCollisions.push(rawCard.nuid);
+      continue;
+    }
+
+    const cloned = JSON.parse(JSON.stringify(rawCard)) as CoreCardRecord;
+    cloned.fields = { ...(cloned.fields ?? {}) };
+    cloned.fields.cartridge_id = manifest.id;
+    cloned.fields.cartridge_license = manifest.license;
+    if (manifest.credits) cloned.fields.cartridge_credits = manifest.credits;
+    const nextTags = Array.isArray(cloned.tags) ? [...cloned.tags] : [];
+    if (!nextTags.some((t) => String(t).toLowerCase() === cartridgeTag.toLowerCase())) {
+      nextTags.push(cartridgeTag);
+    }
+    cloned.tags = nextTags;
+
+    const idKey = entityIdentityKey(cloned.title);
+    const existingMatch = idKey ? existingByIdentity.get(idKey) : undefined;
+    if (existingMatch && existingMatch.nuid !== cloned.nuid) {
+      const existingToken = `${existingMatch.title} (${existingMatch.nuid})`;
+      const incomingToken = `${cloned.title} (${cloned.nuid})`;
+      cloned.fields.merge_candidates = appendPipeFieldToken(
+        cloned.fields.merge_candidates,
+        existingToken,
+      ).next;
+      existingMatch.fields = { ...(existingMatch.fields ?? {}) };
+      const appendedExisting = appendPipeFieldToken(
+        existingMatch.fields.merge_candidates,
+        incomingToken,
+      );
+      existingMatch.fields.merge_candidates = appendedExisting.next;
+      if (appendedExisting.added) {
+        addedMergeCandidates.push({ targetNuid: existingMatch.nuid, token: incomingToken });
+      }
+      overlaps.push({
+        incomingNuid: cloned.nuid,
+        incomingTitle: cloned.title,
+        existingNuid: existingMatch.nuid,
+        existingTitle: existingMatch.title,
+        identityKey: idKey,
+        mergeToken: incomingToken,
+      });
+    }
+
+    world.cards.set(cloned.nuid, cloned);
+    mountedCardNuids.push(cloned.nuid);
+  }
+
+  const existingLinkIds = new Set<string>(world.links.map((l) => l.id));
+  for (const rawLink of payload.links) {
+    if (!rawLink || !rawLink.id || existingLinkIds.has(rawLink.id)) continue;
+    const src = world.cards.get(rawLink.sourceNuid);
+    const tgt = world.cards.get(rawLink.targetNuid);
+    if (!src || src.deleted || !tgt || tgt.deleted) continue;
+    const clonedLink = JSON.parse(JSON.stringify(rawLink)) as CoreLinkRecord;
+    world.links.push(clonedLink);
+    existingLinkIds.add(clonedLink.id);
+    mountedLinkIds.push(clonedLink.id);
+  }
+
+  for (const rawAlias of payload.aliases) {
+    if (!rawAlias || !rawAlias.aliasNuid || world.nuidAliases.has(rawAlias.aliasNuid)) continue;
+    const targetCard = world.cards.get(rawAlias.targetNuid);
+    if (!targetCard || targetCard.deleted) continue;
+    const clonedAlias = JSON.parse(JSON.stringify(rawAlias)) as CoreNuidAliasRecord;
+    world.nuidAliases.set(clonedAlias.aliasNuid, clonedAlias);
+    mountedAliasNuids.push(clonedAlias.aliasNuid);
+  }
+
+  const mountedAt = new Date().toISOString();
+  mountIndex.set({
+    id: manifest.id,
+    name: manifest.name,
+    license: manifest.license,
+    credits: manifest.credits,
+    versionTag: manifest.versionTag,
+    subject: manifest.subject,
+    mountedAt,
+    mountedCardNuids,
+    mountedLinkIds,
+    mountedAliasNuids,
+    addedMergeCandidates,
+    overlapCount: overlaps.length,
+    overlaps,
+    stats: manifest.stats,
+  });
+
+  return {
+    cartridgeId: manifest.id,
+    manifest,
+    mountedCards: mountedCardNuids.length,
+    mountedLinks: mountedLinkIds.length,
+    mountedAliases: mountedAliasNuids.length,
+    skippedNuidCollisions,
+    overlapCount: overlaps.length,
+    overlaps,
+    mountedAt,
+  };
+}
+
+export function unmountKnowledgeCartridgeFromWorld(params: {
+  world: CoreWorldState;
+  cartridgeId: string;
+  mountIndex: MountedCartridgeIndex;
+  onCleanup?: (info: {
+    cartridgeId: string;
+    removedCardNuids: string[];
+    removedLinkIds: string[];
+    removedAliasNuids: string[];
+  }) => void;
+}): CartridgeUnmountResult {
+  const { world, cartridgeId, mountIndex, onCleanup } = params;
+  const slug = sanitizeCartridgeSlug(cartridgeId);
+  const rec = mountIndex.get(slug);
+  if (!rec) {
+    return {
+      cartridgeId: slug,
+      unmounted: false,
+      removedCards: 0,
+      removedLinks: 0,
+      removedAliases: 0,
+      removedWhispers: 0,
+    };
+  }
+
+  const removedCardSet = new Set<string>();
+  const removedCardNuids: string[] = [];
+  for (const nuid of rec.mountedCardNuids) {
+    if (PROTECTED_ROOT_ANCHOR_NUIDS.has(nuid)) continue;
+    if (world.cards.delete(nuid)) {
+      removedCardSet.add(nuid);
+      removedCardNuids.push(nuid);
+    }
+  }
+
+  const mountedLinkSet = new Set<string>(rec.mountedLinkIds);
+  const removedLinkIds: string[] = [];
+  const retainedLinks: CoreLinkRecord[] = [];
+  for (const link of world.links) {
+    if (
+      mountedLinkSet.has(link.id) ||
+      removedCardSet.has(link.sourceNuid) ||
+      removedCardSet.has(link.targetNuid)
+    ) {
+      removedLinkIds.push(link.id);
+    } else {
+      retainedLinks.push(link);
+    }
+  }
+  if (removedLinkIds.length > 0) {
+    world.links.length = 0;
+    for (const l of retainedLinks) world.links.push(l);
+  }
+
+  const mountedAliasSet = new Set<string>(rec.mountedAliasNuids);
+  const removedAliasNuids: string[] = [];
+  for (const [aliasNuid, aliasRec] of world.nuidAliases.entries()) {
+    if (mountedAliasSet.has(aliasNuid) || removedCardSet.has(aliasRec.targetNuid)) {
+      world.nuidAliases.delete(aliasNuid);
+      removedAliasNuids.push(aliasNuid);
+    }
+  }
+
+  let removedWhispers = 0;
+  for (const [wid, whisper] of world.whispers.entries()) {
+    if (whisper?.targetNuid && removedCardSet.has(whisper.targetNuid)) {
+      world.whispers.delete(wid);
+      removedWhispers += 1;
+    }
+  }
+
+  for (const entry of rec.addedMergeCandidates) {
+    const existing = world.cards.get(entry.targetNuid);
+    if (!existing || !existing.fields) continue;
+    const nextVal = removePipeFieldToken(existing.fields.merge_candidates, entry.token);
+    if (nextVal) {
+      existing.fields.merge_candidates = nextVal;
+    } else {
+      delete existing.fields.merge_candidates;
+    }
+  }
+
+  mountIndex.delete(rec.id);
+
+  onCleanup?.({
+    cartridgeId: rec.id,
+    removedCardNuids,
+    removedLinkIds,
+    removedAliasNuids,
+  });
+
+  return {
+    cartridgeId: rec.id,
+    unmounted: true,
+    removedCards: removedCardNuids.length,
+    removedLinks: removedLinkIds.length,
+    removedAliases: removedAliasNuids.length,
+    removedWhispers,
+  };
 }

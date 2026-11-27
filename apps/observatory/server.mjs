@@ -146,16 +146,23 @@ import {
 import {
   FRACTAL_WORKSPACE_TEMPLATES,
   countNonEmptyLinesFast,
+  createMountedCartridgeIndex,
   deleteFractalWorkspace,
+  deleteKnowledgeCartridge,
   listFractalWorkspaces,
+  listKnowledgeCartridges,
   loadWorldVaultFromDisk,
   loadWorkspaceManifest,
   loadYggdrasilLexiconFromDisk,
+  mountKnowledgeCartridgeIntoWorld,
   resolveWorkspacePaths,
+  sanitizeCartridgeSlug,
   sanitizeWorkspaceSlug,
+  saveKnowledgeCartridge,
   saveWorldVaultToDisk,
   saveWorkspaceManifest,
   saveYggdrasilLexiconToDisk,
+  unmountKnowledgeCartridgeFromWorld,
 } from '../../packages/core-store-json/dist/index.js';
 import {
   VALKYRIE_ROSTER,
@@ -1017,6 +1024,8 @@ function createCleanVaultSession() {
   stopWhisperAutoRunner();
   bumpSessionEpoch();
   nodeRoleCache.clear();
+  semanticIndex.clear();
+  lastSemanticIndexFp = '';
   const store = createInMemoryStore({
     default: {
       settings: { authoringMode: 'discovery', timeMode: 'step' },
@@ -1071,6 +1080,7 @@ function createCleanVaultSession() {
     lastFork: null,
     squadBoard: new SquadTacticsBoard(),
     lastSquadCoordination: null,
+    mountedCartridges: createMountedCartridgeIndex(),
     mergedBatches: [],
     lastSynthesis: null,
     stage: 'idle',
@@ -4027,6 +4037,21 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator', options 
     recentErrors: errorStore.list().slice(0, 20),
     whispers: getActiveParsedWhispers().slice(0, 100),
     whisperRunner: getWhisperRunnerStatus(),
+    mountedCartridges: state.mountedCartridges
+      ? state.mountedCartridges.list().map((m) => ({
+          id: m.id,
+          name: m.name,
+          license: m.license,
+          credits: m.credits,
+          versionTag: m.versionTag,
+          subject: m.subject,
+          mountedAt: m.mountedAt,
+          cardCount: m.mountedCardNuids.length,
+          linkCount: m.mountedLinkIds.length,
+          aliasCount: m.mountedAliasNuids.length,
+          overlapCount: m.overlapCount,
+        }))
+      : [],
     availableSigs: AVAILABLE_SIGS,
     systemHealth: {
       heapUsedMB,
@@ -14172,6 +14197,227 @@ const server = http.createServer(async (req, res) => {
         workspace: activeWorkspaceManifest,
         workspaces: listFractalWorkspaces(DATA_ROOT_DIR),
         templates: FRACTAL_WORKSPACE_TEMPLATES,
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/cartridges') {
+      const mountIndex = state.mountedCartridges ?? createMountedCartridgeIndex();
+      state.mountedCartridges = mountIndex;
+      sendJson(res, 200, {
+        ok: true,
+        cartridges: listKnowledgeCartridges(DATA_ROOT_DIR),
+        mounted: mountIndex.list(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cartridges/save') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const name = String(body.name ?? '').trim();
+      const license = String(body.license ?? '').trim();
+      if (!name) {
+        sendJson(res, 400, { error: 'Knowledge cartridge name is required.' });
+        return;
+      }
+      if (!license) {
+        sendJson(res, 400, {
+          error: 'Knowledge cartridge requires a non-empty license (e.g. "CC-BY-4.0", "Apache-2.0", "MIT").',
+        });
+        return;
+      }
+      const world = state.engine.store.getWorld('default');
+      const mountIndex = state.mountedCartridges ?? createMountedCartridgeIndex();
+      state.mountedCartridges = mountIndex;
+      const saved = saveKnowledgeCartridge(DATA_ROOT_DIR, {
+        id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined,
+        name,
+        subject: typeof body.subject === 'string' ? body.subject : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        versionTag: typeof body.versionTag === 'string' ? body.versionTag : undefined,
+        license,
+        credits: typeof body.credits === 'string' ? body.credits : undefined,
+        ...(Array.isArray(body.cards)
+          ? {
+              cards: body.cards,
+              links: Array.isArray(body.links) ? body.links : [],
+              aliases: Array.isArray(body.aliases) ? body.aliases : [],
+            }
+          : { world }),
+        ...(Array.isArray(body.cardNuids) ? { cardNuids: body.cardNuids } : {}),
+        ...(Array.isArray(body.sources) ? { sources: body.sources } : {}),
+        ...(Array.isArray(body.marks) ? { marks: body.marks } : {}),
+      });
+      recordTrace(
+        'Cartridge',
+        'saved',
+        `Saved knowledge cartridge "${saved.manifest.name}" (${saved.manifest.id}, license=${saved.manifest.license}, cards=${saved.manifest.stats.cardCount}).`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        manifest: saved.manifest,
+        cartridges: listKnowledgeCartridges(DATA_ROOT_DIR),
+        mounted: mountIndex.list(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cartridges/mount') {
+      const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
+      if (!cartridgeId) {
+        sendJson(res, 400, { error: 'cartridgeId is required.' });
+        return;
+      }
+      const world = state.engine.store.getWorld('default');
+      const mountIndex = state.mountedCartridges ?? createMountedCartridgeIndex();
+      state.mountedCartridges = mountIndex;
+      const slug = sanitizeCartridgeSlug(cartridgeId);
+      if (mountIndex.has(slug)) {
+        sendJson(res, 409, { error: `Knowledge cartridge "${slug}" is already mounted.` });
+        return;
+      }
+      let mountResult;
+      try {
+        mountResult = mountKnowledgeCartridgeIntoWorld({
+          world,
+          dataRootDir: DATA_ROOT_DIR,
+          cartridgeId: slug,
+          mountIndex,
+          actor: observer,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.includes('not found') ? 404 : 400;
+        sendJson(res, status, { error: msg });
+        return;
+      }
+      bumpSessionEpoch();
+      nodeRoleCache.clear();
+      state.unifiedCore = null;
+      state.coreNeedsFullSync = true;
+      state.sleepChangeCursor = -1;
+      state.sleepDStarCache = createSleepDStarRouteCache();
+      state.focalNuid = getFocalNuid(world);
+      const semanticIndexedCards = reindexWorldSemantics(true);
+      recordTrace(
+        'Cartridge',
+        'mounted',
+        `Mounted "${mountResult.manifest.name}" (${mountResult.cartridgeId}, +${mountResult.mountedCards} cards, overlaps=${mountResult.overlapCount}, license=${mountResult.manifest.license}).`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        mount: mountResult,
+        mounted: mountIndex.list(),
+        cartridges: listKnowledgeCartridges(DATA_ROOT_DIR),
+        semanticIndexedCards,
+        worldCardCount: world.cards.size,
+        heapUsedMB: Number((process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(2)),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cartridges/unmount') {
+      const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
+      if (!cartridgeId) {
+        sendJson(res, 400, { error: 'cartridgeId is required.' });
+        return;
+      }
+      const world = state.engine.store.getWorld('default');
+      const mountIndex = state.mountedCartridges ?? createMountedCartridgeIndex();
+      state.mountedCartridges = mountIndex;
+      let semanticIndexedCards = semanticIndex.size;
+      const unmountResult = unmountKnowledgeCartridgeFromWorld({
+        world,
+        cartridgeId,
+        mountIndex,
+        onCleanup: () => {
+          bumpSessionEpoch();
+          nodeRoleCache.clear();
+          state.unifiedCore = null;
+          state.factArena = null;
+          state.factJournal = null;
+          state.beliefLedger = null;
+          state.coreNeedsFullSync = true;
+          state.sleepChangeCursor = -1;
+          state.sleepDStarCache = createSleepDStarRouteCache();
+          state.focalNuid = getFocalNuid(world);
+          semanticIndexedCards = reindexWorldSemantics(true);
+        },
+      });
+      if (!unmountResult.unmounted) {
+        sendJson(res, 404, { error: `Knowledge cartridge "${unmountResult.cartridgeId}" is not mounted.` });
+        return;
+      }
+      recordTrace(
+        'Cartridge',
+        'unmounted',
+        `Unmounted "${unmountResult.cartridgeId}" (-${unmountResult.removedCards} cards, -${unmountResult.removedLinks} links).`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        unmount: unmountResult,
+        mounted: mountIndex.list(),
+        cartridges: listKnowledgeCartridges(DATA_ROOT_DIR),
+        semanticIndexedCards,
+        worldCardCount: world.cards.size,
+        heapUsedMB: Number((process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(2)),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cartridges/delete') {
+      const body = await readJsonBody(req);
+      const observer = body.observer ?? 'creator:odin';
+      const role = body.role ?? 'creator';
+      const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
+      if (!cartridgeId) {
+        sendJson(res, 400, { error: 'cartridgeId is required.' });
+        return;
+      }
+      const world = state.engine.store.getWorld('default');
+      const mountIndex = state.mountedCartridges ?? createMountedCartridgeIndex();
+      state.mountedCartridges = mountIndex;
+      const slug = sanitizeCartridgeSlug(cartridgeId);
+      if (mountIndex.has(slug)) {
+        unmountKnowledgeCartridgeFromWorld({
+          world,
+          cartridgeId: slug,
+          mountIndex,
+          onCleanup: () => {
+            bumpSessionEpoch();
+            nodeRoleCache.clear();
+            state.unifiedCore = null;
+            state.factArena = null;
+            state.factJournal = null;
+            state.beliefLedger = null;
+            state.coreNeedsFullSync = true;
+            state.sleepChangeCursor = -1;
+            state.sleepDStarCache = createSleepDStarRouteCache();
+            state.focalNuid = getFocalNuid(world);
+            reindexWorldSemantics(true);
+          },
+        });
+      }
+      const deleted = deleteKnowledgeCartridge(DATA_ROOT_DIR, slug);
+      if (!deleted) {
+        sendJson(res, 404, { error: `Knowledge cartridge "${slug}" not found.` });
+        return;
+      }
+      recordTrace('Cartridge', 'deleted', `Deleted knowledge cartridge "${slug}".`);
+      sendJson(res, 200, {
+        ok: true,
+        deleted: slug,
+        cartridges: listKnowledgeCartridges(DATA_ROOT_DIR),
+        mounted: mountIndex.list(),
         state: buildStatePayload(observer, role),
       });
       return;

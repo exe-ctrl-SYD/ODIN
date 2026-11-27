@@ -3243,12 +3243,129 @@ function renderWorkspaceManagerDrawer(data) {
 
 async function refreshWorkspacesDrawer() {
   try {
-    const data = await api('/api/workspaces', 'GET');
-    renderWorkspaceManagerDrawer(data);
+    const [wsData, cartData] = await Promise.all([
+      api('/api/workspaces', 'GET'),
+      api('/api/cartridges', 'GET'),
+    ]);
+    renderWorkspaceManagerDrawer(wsData);
+    renderKnowledgeCartridgesBar(cartData);
   } catch {
     // ignore transient fetch errors
   }
 }
+
+let cartridgeDrawerState = { cartridges: [], mounted: [] };
+
+function renderKnowledgeCartridgesBar(data) {
+  if (data) {
+    cartridgeDrawerState = {
+      cartridges: data.cartridges ?? [],
+      mounted: data.mounted ?? [],
+    };
+  }
+  const selEl = document.getElementById('cart-select-list');
+  const mountedIds = new Set((cartridgeDrawerState.mounted ?? []).map((m) => m.id));
+  if (selEl) {
+    const prev = selEl.value;
+    if (cartridgeDrawerState.cartridges.length === 0) {
+      selEl.innerHTML = '<option value="">No saved cartridges yet</option>';
+    } else {
+      selEl.innerHTML = cartridgeDrawerState.cartridges
+        .map(
+          (c) =>
+            `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} · ${escapeHtml(c.license)} (${c.stats?.cardCount ?? 0} cards)${mountedIds.has(c.id) ? ' [Mounted]' : ''}</option>`,
+        )
+        .join('');
+      if (cartridgeDrawerState.cartridges.some((c) => c.id === prev)) {
+        selEl.value = prev;
+      }
+    }
+  }
+  const pillsEl = document.getElementById('cart-mounted-pills');
+  if (pillsEl) {
+    const mountedList = cartridgeDrawerState.mounted ?? [];
+    pillsEl.innerHTML = mountedList.length === 0
+      ? '<span style="font-size:11px; color:var(--muted);">No packs mounted</span>'
+      : mountedList
+          .map(
+            (m) =>
+              `<span class="pill safe" style="font-size:10px;" title="License: ${escapeHtml(m.license)}${m.credits ? ' | Credits: ' + escapeHtml(m.credits) : ''}">${escapeHtml(m.name)} (${escapeHtml(m.license)})</span>`,
+          )
+          .join('');
+  }
+}
+
+document.getElementById('cart-btn-save')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Saving...', async () => {
+    const name = document.getElementById('cart-save-name')?.value?.trim() || '';
+    const license = document.getElementById('cart-save-license')?.value?.trim() || '';
+    const credits = document.getElementById('cart-save-credits')?.value?.trim() || '';
+    if (!name || !license) {
+      showToast('Name & License Required', 'info', 'Every knowledge cartridge must declare a license (e.g. CC-BY-4.0).');
+      return;
+    }
+    const res = await api('/api/cartridges/save', 'POST', { name, license, credits });
+    renderKnowledgeCartridgesBar(res);
+    document.getElementById('cart-save-name').value = '';
+    showToast('Knowledge Cartridge Saved', 'ok', `${res.manifest?.name} (${res.manifest?.license})`);
+  }),
+);
+
+document.getElementById('cart-btn-mount')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Mounting...', async () => {
+    const cartridgeId = document.getElementById('cart-select-list')?.value || '';
+    if (!cartridgeId) {
+      showToast('Select a Cartridge First', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/cartridges/mount', 'POST', { cartridgeId, observer, role });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderKnowledgeCartridgesBar(res);
+    showToast(
+      'Knowledge Cartridge Mounted',
+      'ok',
+      `+${res.mount?.mountedCards ?? 0} cards · overlaps=${res.mount?.overlapCount ?? 0}`,
+    );
+  }),
+);
+
+document.getElementById('cart-btn-unmount')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Unmounting...', async () => {
+    const cartridgeId =
+      document.getElementById('cart-select-list')?.value ||
+      cartridgeDrawerState.mounted?.[0]?.id ||
+      '';
+    if (!cartridgeId) {
+      showToast('Select a Mounted Cartridge', 'info');
+      return;
+    }
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/cartridges/unmount', 'POST', { cartridgeId, observer, role });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderKnowledgeCartridgesBar(res);
+    showToast('Knowledge Cartridge Unmounted', 'info', `-${res.unmount?.removedCards ?? 0} cards`);
+  }),
+);
+
+document.getElementById('cart-btn-delete')?.addEventListener('click', (e) => {
+  const cartridgeId = document.getElementById('cart-select-list')?.value || '';
+  if (!cartridgeId) {
+    showToast('Select a Cartridge First', 'info');
+    return;
+  }
+  if (!window.confirm(`Delete knowledge cartridge "${cartridgeId}" from disk?`)) return;
+  return withButtonLoading(e.currentTarget, 'Deleting...', async () => {
+    const { observer, role } = getObserverParams();
+    const res = await api('/api/cartridges/delete', 'POST', { cartridgeId, observer, role });
+    await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
+    if (res.state) applyState(res.state, true);
+    renderKnowledgeCartridgesBar(res);
+    showToast('Knowledge Cartridge Deleted', 'info', cartridgeId);
+  });
+});
 
 document.getElementById('metric-vault')?.addEventListener('click', () => {
   const drawer = document.getElementById('workspace-manager-drawer');
