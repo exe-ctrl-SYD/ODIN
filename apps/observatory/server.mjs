@@ -100,9 +100,15 @@ import {
   verifyJournalHashChain,
   LEARNING_ACTION_IDS,
   LEARNING_GOAL_CLOSE_GAP,
+  SquadTacticsBoard,
+  VALKYRIE_FORK_GOAL,
   buildLearningWorkingMemory,
   buildVaultCardAffordanceRegistry,
+  coordinateValkyrieSquadAgent,
+  recordValkyrieForkOutcomes,
   registerLearningActions,
+  registerValkyrieStrategyActions,
+  resolveValkyrieActionIdForBranch,
   weaveNornFate,
 } from '../../packages/core/dist/index.js';
 import {
@@ -1063,6 +1069,8 @@ function createCleanVaultSession() {
     lastSwarm: null,
     lastCherryPick: null,
     lastFork: null,
+    squadBoard: new SquadTacticsBoard(),
+    lastSquadCoordination: null,
     mergedBatches: [],
     lastSynthesis: null,
     stage: 'idle',
@@ -1434,6 +1442,7 @@ function getWorldActionRegistry(world) {
   registry.hydrateFromWorld(world);
   registry.syncFromCards(world.cards.values(), { tick: world.tick });
   registerLearningActions(registry, { tick: world.tick });
+  registerValkyrieStrategyActions(registry, { tick: world.tick });
   registry.syncToWorld(world);
   return registry;
 }
@@ -9845,6 +9854,34 @@ const server = http.createServer(async (req, res) => {
         },
       ];
 
+      const { registry, cardAffordances } = buildServerLearningContext(observer, role);
+      const squadId = String(body.squadId ?? `valkyrie-swarm:${focalNuid}`).trim() || `valkyrie-swarm:${focalNuid}`;
+      const primaryGoalId = String(body.goalId ?? VALKYRIE_FORK_GOAL.id).trim() || VALKYRIE_FORK_GOAL.id;
+      const candidateGoals = [
+        { id: primaryGoalId, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+        { id: `${primaryGoalId}:repair`, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+        { id: `${primaryGoalId}:verify`, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+      ];
+      const squadBoard = state.squadBoard ?? (state.squadBoard = new SquadTacticsBoard());
+      const squadClaims = strategies.map((strat, idx) =>
+        coordinateValkyrieSquadAgent({
+          squadBoard,
+          squadId,
+          agentId: strat.actor,
+          targetName: focalCard.title,
+          candidateGoals,
+          sharedFacts: {
+            fork_exploration_ready: true,
+            forbidden_fields_present: forbiddenFields.length > 0,
+          },
+          actionRegistry: registry,
+          affordanceRegistry: cardAffordances.registry,
+          currentTick: world.tick,
+          claimTtlTicks: Number(body.claimTtlTicks ?? 30),
+          seed: Number(body.seed ?? 42) + idx,
+        }),
+      );
+
       const result = runSpeculativeSwarm(state.engine, {
         focalNuid,
         strategies,
@@ -9853,6 +9890,49 @@ const server = http.createServer(async (req, res) => {
       state.lastSwarm = result;
       state.stage = 'swarmed';
       appendTrainingTrajectories(exportSwarmTrainingTrajectories(result));
+
+      const swarmOutcomes = [];
+      for (let i = 0; i < result.branches.length; i += 1) {
+        const br = result.branches[i];
+        const rejected =
+          br.score.verdict === 'failed' ||
+          !result.winner ||
+          (br.branchId !== result.winner.branchId && br.score.totalScore < 70);
+        if (!rejected) continue;
+        swarmOutcomes.push({
+          branchId: br.branchId,
+          actor: br.actor,
+          goalId: squadClaims[i]?.claimedGoalId ?? primaryGoalId,
+          ok: false,
+          reason: br.score.reasons.join('; ') || `swarm_branch_${br.score.verdict}`,
+          blockedFields: forbiddenFields,
+        });
+      }
+      const outcomeReport = recordValkyrieForkOutcomes({
+        registry,
+        squadBoard,
+        squadId,
+        focalNuid,
+        tick: world.tick,
+        outcomes: swarmOutcomes,
+      });
+      registry.syncToWorld(world);
+      persistPersonalVault();
+
+      const squadCoordination = {
+        squadId,
+        focalNuid,
+        claims: squadClaims.map((c) => ({
+          agentId: c.agentId,
+          claimedGoalId: c.claimedGoalId,
+          claimRejectedGoalIds: c.claimRejectedGoalIds,
+          selectedGoalId: c.selectedGoalId,
+          selectedActionId: c.selectedActionId,
+        })),
+        recordedOutcomes: outcomeReport.recorded,
+      };
+      state.lastSquadCoordination = squadCoordination;
+
       if (result.winner) {
         state.lastSynthesis = {
           mode: 'swarm-grounded',
@@ -9865,7 +9945,10 @@ const server = http.createServer(async (req, res) => {
         'swarmed',
         `Forked ${result.branches.length} branches on ${focalNuid}; winner=${result.winner?.branchId ?? 'none'} (0 canon pollution).`,
       );
-      sendJson(res, 200, buildStatePayload(observer, role));
+      sendJson(res, 200, {
+        ...buildStatePayload(observer, role),
+        squadCoordination,
+      });
       return;
     }
 
@@ -9890,6 +9973,33 @@ const server = http.createServer(async (req, res) => {
       state.lastCherryPick = resPick;
       state.mergedBatches.push(resPick.batchId);
       state.stage = 'merged';
+
+      const worldBeforePickSync = state.engine.store.getWorld('default');
+      const pickFocalNuid = state.lastSwarm.focalNuid || getFocalNuid(worldBeforePickSync);
+      const pickRegistry = getWorldActionRegistry(worldBeforePickSync);
+      const pickSquadId = state.lastSquadCoordination?.squadId ?? `valkyrie-swarm:${pickFocalNuid}`;
+      const pickClaimedGoalId =
+        state.lastSquadCoordination?.claims?.find((c) => c.agentId === targetBranch.actor)?.claimedGoalId ??
+        VALKYRIE_FORK_GOAL.id;
+      const pickOutcomeReport = recordValkyrieForkOutcomes({
+        registry: pickRegistry,
+        squadBoard: state.squadBoard,
+        squadId: pickSquadId,
+        focalNuid: pickFocalNuid,
+        tick: worldBeforePickSync.tick,
+        outcomes: [
+          {
+            branchId: targetBranch.branchId,
+            actor: targetBranch.actor,
+            actionId: resolveValkyrieActionIdForBranch(targetBranch.branchId, targetBranch.actor),
+            goalId: pickClaimedGoalId,
+            ok: true,
+            reason: `cherry_picked:${resPick.batchId}`,
+            releaseClaim: true,
+          },
+        ],
+      });
+      pickRegistry.syncToWorld(worldBeforePickSync);
       syncWorldAndPersist();
 
       const world = state.engine.store.getWorld('default');
@@ -9921,7 +10031,10 @@ const server = http.createServer(async (req, res) => {
         'merged',
         `Cherry-picked "${targetBranch.branchId}" as batch ${resPick.batchId} (${resPick.appliedChangeCount} diffs).`,
       );
-      sendJson(res, 200, buildStatePayload(observer, role));
+      sendJson(res, 200, {
+        ...buildStatePayload(observer, role),
+        recordedOutcomes: pickOutcomeReport.recorded,
+      });
       return;
     }
 
@@ -12209,6 +12322,33 @@ const server = http.createServer(async (req, res) => {
         safeWrites.valkyrie_verified = true;
       }
 
+      const { registry: forkRegistry, cardAffordances: forkCardAffordances } = buildServerLearningContext(observer, role);
+      const squadId = String(body.squadId ?? `valkyrie-fork:${focalNuid}`).trim() || `valkyrie-fork:${focalNuid}`;
+      const primaryGoalId = String(body.goalId ?? VALKYRIE_FORK_GOAL.id).trim() || VALKYRIE_FORK_GOAL.id;
+      const candidateGoals = [
+        { id: primaryGoalId, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+        { id: `${primaryGoalId}:repair`, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+        { id: `${primaryGoalId}:verify`, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
+      ];
+      const leadAgentId = String(body.agentId ?? VALKYRIE_ROSTER.skuld.actorId).trim() || VALKYRIE_ROSTER.skuld.actorId;
+      const squadBoard = state.squadBoard ?? (state.squadBoard = new SquadTacticsBoard());
+      const leadCoordination = coordinateValkyrieSquadAgent({
+        squadBoard,
+        squadId,
+        agentId: leadAgentId,
+        targetName: focalCard.title,
+        candidateGoals,
+        sharedFacts: {
+          fork_exploration_ready: true,
+          forbidden_fields_present: forbiddenFields.length > 0,
+        },
+        actionRegistry: forkRegistry,
+        affordanceRegistry: forkCardAffordances.registry,
+        currentTick: world.tick,
+        claimTtlTicks: Number(body.claimTtlTicks ?? 30),
+        seed: typeof body.seed === 'number' ? body.seed : undefined,
+      });
+
       const forkRes = runValkyrieFork(state.engine, {
         forkId: `hlidskjalf-${Date.now().toString(36)}`,
         focalNuid,
@@ -12322,6 +12462,55 @@ const server = http.createServer(async (req, res) => {
         appendTrainingTrajectories(forkRes.trainingTrajectories);
       }
 
+      const forkOutcomes = [];
+      for (const r of forkRes.rounds) {
+        for (const b of r.swarm.branches) {
+          if (b.score.verdict === 'failed' || (!r.passed && b.score.totalScore < 70)) {
+            forkOutcomes.push({
+              branchId: b.branchId,
+              actor: b.actor,
+              ...(typeof body.actionId === 'string' && body.actionId.trim() ? { actionId: body.actionId.trim() } : {}),
+              goalId: leadCoordination.claimedGoalId ?? primaryGoalId,
+              ok: false,
+              reason: b.score.reasons.join('; ') || `fork_round_${r.round}_rejected`,
+              blockedFields: r.holdoverSnapshot?.blockedFields ?? [],
+            });
+          }
+        }
+      }
+      if (forkRes.verdict !== 'passed' && forkOutcomes.length === 0) {
+        forkOutcomes.push({
+          branchId: leadCoordination.selectedActionId ?? 'valkyrie_skuld_explore',
+          actor: leadAgentId,
+          actionId: leadCoordination.selectedActionId ?? 'valkyrie_skuld_explore',
+          goalId: leadCoordination.claimedGoalId ?? primaryGoalId,
+          ok: false,
+          reason: `valkyrie_fork_${forkRes.verdict}`,
+          blockedFields: forkRes.finalHoldover?.blockedFields ?? [],
+        });
+      }
+      const lastRound = forkRes.rounds[forkRes.rounds.length - 1];
+      if (forkRes.verdict === 'passed' && forkRes.canonicalized && lastRound?.swarm?.winner) {
+        const wBranch = lastRound.swarm.winner;
+        forkOutcomes.push({
+          branchId: wBranch.branchId,
+          actor: wBranch.actor,
+          goalId: leadCoordination.claimedGoalId ?? primaryGoalId,
+          ok: true,
+          reason: `valkyrie_fork_canonicalized_r${lastRound.round}`,
+          releaseClaim: body.keepClaim !== true,
+        });
+      }
+      const forkOutcomeSummary = recordValkyrieForkOutcomes({
+        registry: forkRegistry,
+        squadBoard,
+        squadId,
+        focalNuid,
+        tick: world.tick,
+        outcomes: forkOutcomes,
+      });
+      forkRegistry.syncToWorld(world);
+
       const compactRounds = forkRes.rounds.map((r) => ({
         round: r.round,
         passed: r.passed,
@@ -12352,8 +12541,19 @@ const server = http.createServer(async (req, res) => {
         terminalReinforcement: forkRes.terminalReinforcement,
         mainCanonHashBefore: forkRes.mainCanonHashBefore,
         mainCanonHashAfter: forkRes.mainCanonHashAfter,
+        squadCoordination: {
+          squadId,
+          agentId: leadAgentId,
+          claimedGoalId: leadCoordination.claimedGoalId,
+          claimRejectedGoalIds: leadCoordination.claimRejectedGoalIds,
+          selectedGoalId: leadCoordination.selectedGoalId,
+          selectedActionId: leadCoordination.selectedActionId,
+          selectedActionCost: leadCoordination.selectedActionCost,
+        },
+        recordedOutcomes: forkOutcomeSummary.recorded,
       };
       state.lastFork = forkPayload;
+      state.lastSquadCoordination = forkPayload.squadCoordination;
       syncWorldAndPersist();
       recordTrace(
         'Valkyrie Fork',
