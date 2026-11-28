@@ -6001,6 +6001,12 @@ function renderSleepTelemetryPanel(tel) {
 
   const recentCalls = (tel.recentTransducerEvents ?? []).slice(0, 10);
   const deferredRows = (tel.liveDeferredItems ?? []).slice(0, 10);
+  const sysCountsPills = Object.entries(tel.systemActionCounts ?? {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `<span class="pill cyan" style="font-size:10px;">${escapeHtml(k)}: ${v}</span>`)
+    .join(' ');
+  const goapPlanRows = (tel.recentGoapPlans ?? []).slice(0, 8);
+  const sysEvents = (tel.recentSystemEvents ?? []).slice(0, 20);
 
   body.innerHTML = `
     <div class="row" style="gap:6px; flex-wrap:wrap;">
@@ -6010,6 +6016,46 @@ function renderSleepTelemetryPanel(tel) {
       <span class="pill ${cq.corruptedGlossCards?.length ? 'crimson' : 'safe'}">Corrupted Glosses: ${cq.corruptedGlossCards?.length ?? 0}</span>
       <span class="pill ${cq.templateDriftConceptCards?.length ? 'warn' : 'safe'}">Template Drift: ${cq.templateDriftConceptCards?.length ?? 0}</span>
     </div>
+    <div>
+      <div class="field-label">All-Systems Observed Actions</div>
+      <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${sysCountsPills || '<span class="muted">No system events yet</span>'}</div>
+    </div>
+    ${goapPlanRows.length > 0
+      ? `<details open>
+            <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">STRIPS / GOAP Plans (${goapPlanRows.length})</summary>
+            <div style="display:flex; flex-direction:column; gap:4px; margin-top:6px;">
+              ${goapPlanRows
+        .map(
+          (gp) => `<div class="telemetry-block" style="padding:6px 8px; font-size:11px;">
+                    <strong>${escapeHtml(gp.system)}</strong> <span class="pill gold" style="font-size:9.5px;">${escapeHtml(gp.goalId || 'goal')}</span>
+                    <span class="muted">${escapeHtml((gp.timestamp || '').slice(11, 19))}</span>
+                    <div class="muted" style="margin-top:2px; font-family:var(--mono); font-size:10px;">${escapeHtml((gp.steps ?? []).join(' -> ') || 'idle')}</div>
+                  </div>`,
+        )
+        .join('')}
+            </div>
+          </details>`
+      : ''
+    }
+    ${sysEvents.length > 0
+      ? `<details open>
+            <summary style="font-size:11.5px; font-weight:700; cursor:pointer;">All-Systems Action Feed (${sysEvents.length} recent)</summary>
+            <div style="display:flex; flex-direction:column; gap:4px; margin-top:6px; max-height:220px; overflow-y:auto;">
+              ${sysEvents
+        .map(
+          (ev) => `<div class="telemetry-block" style="padding:5px 8px; font-size:11px;">
+                    <div class="row" style="justify-content:space-between;">
+                      <span><span class="pill teal" style="font-size:9.5px;">${escapeHtml(ev.system)}</span> <strong>${escapeHtml(ev.stage || ev.eventType)}</strong></span>
+                      <span class="muted">${escapeHtml((ev.timestamp || '').slice(11, 19))}${ev.durationMs !== null && ev.durationMs !== undefined ? ` · ${ev.durationMs}ms` : ''}</span>
+                    </div>
+                    <div class="muted" style="margin-top:2px;">${escapeHtml(ev.summary || '')}</div>
+                  </div>`,
+        )
+        .join('')}
+            </div>
+          </details>`
+      : ''
+    }
     <div>
       <div class="field-label">Card SIG Distribution</div>
       <div class="row" style="gap:5px; flex-wrap:wrap; margin-top:3px;">${sigPills || '<span class="muted">None</span>'}</div>

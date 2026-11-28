@@ -377,7 +377,7 @@ const errorStore = createErrorLogStore({
   maxEntries: 150,
 });
 const SLEEP_TELEMETRY_LOG_PATH = path.resolve(DATA_ROOT_DIR, 'odin-sleep-telemetry.jsonl');
-const MAX_SLEEP_TELEMETRY_MEMORY = 250;
+const MAX_SLEEP_TELEMETRY_MEMORY = 400;
 const sleepTelemetryEvents = [];
 
 function loadSleepTelemetryFromDisk() {
@@ -1409,6 +1409,27 @@ function runIdleHeartbeatTick({ trigger = 'idle', observer = 'creator:odin', rol
   state.heartbeat.lastError = null;
   state.heartbeat.readOnly = true;
   state.heartbeat.schedulerActive = Boolean(idleHeartbeatTimer);
+  if (
+    cycleResult.reteAgenda.length > 0 ||
+    cycleResult.selectedStorylets.length > 0 ||
+    state.heartbeat.lastDirtySlotCount > 0 ||
+    trigger !== 'idle-timer'
+  ) {
+    appendSleepTelemetryEvent({
+      eventType: 'heartbeat_tick',
+      system: 'Heartbeat',
+      tick: nextTick,
+      trigger: state.heartbeat.lastTrigger,
+      durationMs: state.heartbeat.lastTickDurationMs,
+      dirtySlots: state.heartbeat.lastDirtySlotCount,
+      agendaCount: cycleResult.reteAgenda.length,
+      storyletCount: cycleResult.selectedStorylets.length,
+      blackboardEntries: cycleResult.telemetry.blackboardEntries,
+      rspStressMilli: cycleResult.rspModulation.equilibriumStressMilli,
+      dominantTag: cycleResult.rspModulation.dominantTag,
+      focalNuid,
+    });
+  }
   return { ran: true, reason: 'ok', cycleResult, heartbeat: getHeartbeatSnapshot() };
 }
 
@@ -1628,6 +1649,17 @@ function planNornLearning({
       matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'merge_candidate_review') ?? null;
     }
   }
+
+  appendSleepTelemetryEvent({
+    eventType: 'norn_plan',
+    system: 'Norn',
+    goalId: result.selectedGoal?.id ?? null,
+    targetName: resolvedTargetName,
+    steps: result.plannedSteps.map((s) => s.id),
+    stepCosts: result.plannedSteps.map((s) => ({ id: s.id, cost: s.cost })),
+    affordanceCount: cardAffordances.affordances.length,
+    gapCount: wm.summary.tbdGaps + wm.summary.unlinkedMentions + wm.summary.lowConfidenceBeliefs,
+  });
 
   return {
     learningNeeded: hasLearningGap,
@@ -2289,9 +2321,10 @@ function appendTrainingTrajectories(records) {
 
 function recordTrace(module, stage, summary, detail = undefined) {
   state.traceSeq += 1;
+  const timestamp = new Date().toISOString();
   state.pipelineTrace.unshift({
     id: `tr-${state.traceSeq}`,
-    timestamp: new Date().toISOString(),
+    timestamp,
     stage,
     module,
     summary,
@@ -2300,6 +2333,14 @@ function recordTrace(module, stage, summary, detail = undefined) {
   if (state.pipelineTrace.length > 100) {
     state.pipelineTrace.length = 100;
   }
+  appendSleepTelemetryEvent({
+    eventType: 'system_action',
+    timestamp,
+    system: String(module || 'Odin'),
+    stage: String(stage || 'event'),
+    summary: String(summary || ''),
+    ...(detail !== undefined ? { detail } : {}),
+  });
 }
 
 loadWorkspaceIntoSession('default');
@@ -8240,6 +8281,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       cycleNumber: cycleNum,
       observer,
       role,
+      actionRegistry: getWorldActionRegistry(world),
       dstarCache: state.sleepDStarCache,
       ...(canRunIncrementalSleep
         ? {
@@ -8595,7 +8637,18 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     const stepDurationMs = Date.now() - stepStartMs;
     const cSum = coreSleep.summary;
     const incInfo = coreSleep.incremental;
-    const workBreakdown = `merges=${cSum.duplicatesMerged}, links=${cSum.linksAdded}, tbds=${cSum.tbdsSettled}, conf=${cSum.confidenceRevisedUp + cSum.confidenceRevisedDown}, ctx=${cSum.contextBuilt}, scan=${incInfo?.cardsScanned ?? 0}/${incInfo?.totalActiveCards ?? 0}`;
+    const goapPlan = coreSleep.goapPlan ?? null;
+    const appliedActions = coreSleep.proposals
+      .filter((p) => p.applied)
+      .slice(0, 30)
+      .map((p) => ({
+        job: p.job,
+        targetNuid: p.targetNuid ?? null,
+        summary: p.summary,
+        confidenceMilli: p.confidenceMilli,
+      }));
+    const goapOrderNote = goapPlan?.jobOrder?.length ? `, goap=[${goapPlan.jobOrder.join('>')}]` : '';
+    const workBreakdown = `merges=${cSum.duplicatesMerged}, links=${cSum.linksAdded}, tbds=${cSum.tbdsSettled}, conf=${cSum.confidenceRevisedUp + cSum.confidenceRevisedDown}, ctx=${cSum.contextBuilt}, scan=${incInfo?.cardsScanned ?? 0}/${incInfo?.totalActiveCards ?? 0}${goapOrderNote}`;
     pushSleepLog({
       cycle: cycleNum,
       action: stepAction,
@@ -8604,6 +8657,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     const postStatus = getSleepCycleStatus(postWhispers);
     appendSleepTelemetryEvent({
       eventType: 'sleep_cycle_step',
+      system: 'Sleep Cycle',
       cycle: cycleNum,
       action: stepAction,
       displayState,
@@ -8614,6 +8668,8 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       hygieneDismissed,
       hygieneCardsRepaired,
       coreSleepSummary: cSum,
+      goapPlan,
+      appliedActions,
       incremental: incInfo ?? null,
       dequeuedWhisper,
       promotedWhisper,
@@ -8685,6 +8741,58 @@ function buildSleepTelemetryAnalysisReport() {
   const scopedEvents = sleepTelemetryEvents.filter((e) => !e.workspaceId || e.workspaceId === wsId);
   const transducerEvents = scopedEvents.filter((e) => e.eventType === 'lm_transducer');
   const cycleEvents = scopedEvents.filter((e) => e.eventType === 'sleep_cycle_step');
+  const systemActionCounts = {};
+  const recentGoapPlans = [];
+  const recentSystemEvents = [];
+  for (const ev of scopedEvents) {
+    const sysName = String(ev.system || ev.source || ev.eventType || 'Odin');
+    systemActionCounts[sysName] = (systemActionCounts[sysName] ?? 0) + 1;
+    if (recentSystemEvents.length < 40) {
+      recentSystemEvents.push({
+        id: ev.id,
+        timestamp: ev.timestamp,
+        eventType: ev.eventType,
+        system: sysName,
+        stage: ev.stage ?? ev.action ?? ev.outcome ?? ev.trigger ?? 'event',
+        summary:
+          ev.summary ??
+          (ev.eventType === 'sleep_cycle_step'
+            ? `Cycle #${ev.cycle ?? '?'}: merges=${ev.coreSleepSummary?.duplicatesMerged ?? 0}, links=${ev.coreSleepSummary?.linksAdded ?? 0}, tbds=${ev.coreSleepSummary?.tbdsSettled ?? 0}, ctx=${ev.coreSleepSummary?.contextBuilt ?? 0}`
+            : ev.eventType === 'norn_plan'
+              ? `Goal ${ev.goalId || 'none'} -> [${(ev.steps ?? []).join(', ')}]`
+              : ev.eventType === 'heartbeat_tick'
+                ? `Tick #${ev.tick}: agenda=${ev.agendaCount ?? 0}, storylets=${ev.storyletCount ?? 0}, dirty=${ev.dirtySlots ?? 0}`
+                : ev.eventType === 'lm_transducer'
+                  ? `${ev.target || 'term'} -> ${ev.outcome || 'staged'} (${ev.latencyMs ?? 0}ms)`
+                  : String(ev.eventType ?? 'event')),
+        durationMs: ev.durationMs ?? ev.latencyMs ?? null,
+        appliedCount: Array.isArray(ev.appliedActions) ? ev.appliedActions.length : undefined,
+      });
+    }
+    if (recentGoapPlans.length < 15) {
+      if (ev.eventType === 'sleep_cycle_step' && ev.goapPlan) {
+        recentGoapPlans.push({
+          timestamp: ev.timestamp,
+          system: 'Sleep STRIPS/GOAP',
+          cycle: ev.cycle ?? null,
+          goalId: ev.goapPlan.goalId,
+          steps: ev.goapPlan.plannedActionIds ?? [],
+          budgetByJob: ev.goapPlan.budgetByJob ?? {},
+          totalPlanCost: ev.goapPlan.totalPlanCost ?? 0,
+        });
+      } else if (ev.eventType === 'norn_plan') {
+        recentGoapPlans.push({
+          timestamp: ev.timestamp,
+          system: 'Norn GOAP',
+          cycle: null,
+          goalId: ev.goalId ?? null,
+          steps: ev.steps ?? [],
+          affordanceCount: ev.affordanceCount ?? 0,
+          gapCount: ev.gapCount ?? 0,
+        });
+      }
+    }
+  }
 
   const latencies = transducerEvents
     .map((e) => Number(e.latencyMs))
@@ -8853,12 +8961,19 @@ function buildSleepTelemetryAnalysisReport() {
     '',
     '## 4. Sample Quarantined / Deferred Whispers',
     ...(liveDeferredItems.slice(0, 12).map((item) => `- \`${item.whisperId}\` (${item.term}) -> [${item.bucket}] ${item.error}`)),
+    '',
+    '## 5. All-Systems Activity & STRIPS/GOAP Plans',
+    `- Activity Counts: ${Object.entries(systemActionCounts).map(([k, v]) => `${k}:${v}`).join(', ') || 'none'}`,
+    ...(recentGoapPlans.slice(0, 6).map((gp) => `- [${gp.system}] goal=${gp.goalId} steps=[${(gp.steps ?? []).join(' -> ')}]`)),
   ];
 
   return {
     generatedAt: new Date().toISOString(),
     logFilePath: 'data/odin-sleep-telemetry.jsonl',
     totalEventsLogged: sleepTelemetryEvents.length,
+    systemActionCounts,
+    recentGoapPlans,
+    recentSystemEvents,
     runnerStats: sleepStatus.stats,
     lmMutex: sleepStatus.lmMutex,
     queueCounts: {
