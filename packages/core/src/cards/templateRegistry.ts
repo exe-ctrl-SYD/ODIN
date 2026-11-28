@@ -375,26 +375,45 @@ function registerTemplateInIndices(tpl: LoreTemplateDef, indexPathsGlobally: boo
 }
 
 for (const tpl of LORE_TEMPLATES) {
-  registerTemplateInIndices(tpl, true);
+  if (!CATEGORY_SEEN.has(tpl.category)) {
+    CATEGORY_SEEN.add(tpl.category);
+    CATEGORY_LIST.push(tpl.category);
+  }
 }
-registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
+if (!CATEGORY_SEEN.has(ODIN_RUNE_TEMPLATE.category)) {
+  CATEGORY_SEEN.add(ODIN_RUNE_TEMPLATE.category);
+  CATEGORY_LIST.push(ODIN_RUNE_TEMPLATE.category);
+}
 
-for (const [legacySig, templateId] of Object.entries(LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID)) {
-  const tpl = TEMPLATE_BY_ID.get(templateId);
-  if (tpl && !TEMPLATES_BY_SIG.has(legacySig)) {
-    TEMPLATES_BY_SIG.set(legacySig, [tpl]);
+let templateIndicesReady = false;
+
+function ensureTemplateIndices(): void {
+  if (templateIndicesReady) return;
+  templateIndicesReady = true;
+  for (const tpl of LORE_TEMPLATES) {
+    registerTemplateInIndices(tpl, true);
+  }
+  registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
+
+  for (const [legacySig, templateId] of Object.entries(LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID)) {
+    const tpl = TEMPLATE_BY_ID.get(templateId);
+    if (tpl && !TEMPLATES_BY_SIG.has(legacySig)) {
+      TEMPLATES_BY_SIG.set(legacySig, [tpl]);
+    }
   }
 }
 
 export const LORE_TEMPLATE_CATEGORIES: readonly string[] = CATEGORY_LIST;
 
 export function getTemplateById(id: string): LoreTemplateDef | undefined {
+  ensureTemplateIndices();
   const norm = String(id ?? '').trim().toLowerCase();
   if (!norm) return undefined;
   return TEMPLATE_BY_ID.get(norm);
 }
 
 export function getTemplatesForSig(sig: string): LoreTemplateDef[] {
+  ensureTemplateIndices();
   const upper = String(sig ?? '').trim().toUpperCase();
   if (!upper) return [];
   return [...(TEMPLATES_BY_SIG.get(upper) ?? [])];
@@ -444,18 +463,21 @@ export function getComponentTemplatesFor(
   parentTemplateId: string,
   options: { includeShadow?: boolean } = {},
 ): LoreTemplateDef[] {
+  ensureTemplateIndices();
   const list = COMPONENT_TEMPLATES_BY_PARENT.get(String(parentTemplateId ?? '').trim().toLowerCase()) ?? [];
   if (options.includeShadow) return [...list];
   return list.filter((t) => t.content_flag !== 'shadow');
 }
 
 export function getTemplateFieldByPath(fieldPath: string): LoreIndexedField | undefined {
+  ensureTemplateIndices();
   const norm = String(fieldPath ?? '').trim().toLowerCase();
   if (!norm) return undefined;
   return FIELD_BY_PATH.get(norm);
 }
 
 export function getTotalTemplateFieldCount(): number {
+  ensureTemplateIndices();
   return FIELD_BY_PATH.size;
 }
 
@@ -463,6 +485,7 @@ export function listTemplateFields(
   templateId: string,
   options: { includeShadow?: boolean } = {},
 ): LoreIndexedField[] {
+  ensureTemplateIndices();
   const all = FIELDS_BY_TEMPLATE.get(String(templateId ?? '').trim().toLowerCase()) ?? [];
   if (options.includeShadow) return [...all];
   return all.filter((f) => !f.shadow);
@@ -472,6 +495,7 @@ export function resolveTemplateField(
   sigOrTemplateId: string,
   fieldKeyOrPath: string,
 ): LoreIndexedField | undefined {
+  ensureTemplateIndices();
   const rawQuery = String(fieldKeyOrPath ?? '').trim().toLowerCase();
   if (!rawQuery) return undefined;
 
@@ -514,6 +538,7 @@ export function resolveTemplateField(
 }
 
 export function isShadowTemplate(templateIdOrSig: string): boolean {
+  ensureTemplateIndices();
   const raw = String(templateIdOrSig ?? '').trim();
   if (!raw) return false;
   if (raw.toUpperCase() === 'SEX') return true;
@@ -521,6 +546,7 @@ export function isShadowTemplate(templateIdOrSig: string): boolean {
 }
 
 export function isShadowTemplateFieldKey(pathOrKey: string): boolean {
+  ensureTemplateIndices();
   const norm = String(pathOrKey ?? '').trim().toLowerCase();
   if (!norm) return false;
   return SHADOW_FIELD_KEYS.has(norm);

@@ -564,9 +564,9 @@ export function clusterPersonalNames(
     nodes[keep].name =
       reason === 'plural'
         ? preferSingularCommonTitle(nodes[keep].name, nodes[drop].name, {
-            personal: nodes[keep].personal,
-            sig: nodes[keep].sig,
-          })
+          personal: nodes[keep].personal,
+          sig: nodes[keep].sig,
+        })
         : preferClusterSurface(nodes[keep].name, nodes[drop].name);
   };
 
@@ -714,7 +714,6 @@ export function clusterPersonalNames(
       // The only full name in this document, and the type does not clash.
       return fulls.length === 1;
     });
-    const conflicted = fulls.filter((index) => sigCompatibility(node.sig, nodes[index].sig) === 'conflict' || relateMentionContext(node, nodes[index]) === 'conflict');
     if (supported.length === 1) {
       union(node.index, supported[0], 'surname-full-name');
       continue;

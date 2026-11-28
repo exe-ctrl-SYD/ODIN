@@ -106,7 +106,7 @@ test('2.4 junk filters reject verb/dangling fragments and front-matter credits w
     'Kidney per',
     'Heart of',
     'Blood and',
-    'Photo credit: OpenStax',
+    'Photo credit: Textbook Publisher',
     'Image credit',
     'Senior Contributing Authors',
     'Creative Commons Attribution 4.0',
@@ -116,7 +116,7 @@ test('2.4 junk filters reject verb/dangling fragments and front-matter credits w
     assert.equal(isJunkEntityName(junk), true, `Expected junk: "${junk}"`);
   }
 
-  assert.equal(isFurnitureLine('Photo credit: OpenStax Biology'), true);
+  assert.equal(isFurnitureLine('Photo credit: Anatomy Atlas'), true);
   assert.equal(isFurnitureLine('Senior Contributing Authors'), true);
 
   for (const valid of [
@@ -137,7 +137,7 @@ test('2.4 junk filters reject verb/dangling fragments and front-matter credits w
 
   const noisyProse = [
     'Senior Contributing Authors',
-    'Photo credit: OpenStax',
+    'Photo credit: Textbook Publisher',
     'Creative Commons Attribution 4.0',
     'Humans chew food before swallowing.',
     'The sentence ends with then chew food and Kidney per in a stray fragment.',
@@ -147,7 +147,7 @@ test('2.4 junk filters reject verb/dangling fragments and front-matter credits w
   const names = analysis.entities.map((e) => entityIdentityKey(e.name));
   assert.equal(names.some((n) => n.includes('chew food')), false, names.join(', '));
   assert.equal(names.some((n) => n.includes('kidney per')), false, names.join(', '));
-  assert.equal(names.some((n) => n.includes('photo credit') || n.includes('openstax') || n.includes('contributing')), false, names.join(', '));
+  assert.equal(names.some((n) => n.includes('photo credit') || n.includes('publisher') || n.includes('contributing')), false, names.join(', '));
   assert.equal(names.includes('hippocampus'), true);
 });
 

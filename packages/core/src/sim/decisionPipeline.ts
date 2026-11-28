@@ -177,7 +177,11 @@ export function selectDrive(
   facts: FactState,
   seed: number,
 ): DriveSelection {
-  const scores = drives.map((drive) => scoreDrive(drive, facts));
+  const scores = drives.map((drive) =>
+    drive.considerations.some((c) => Boolean(c.fuzzyCurve))
+      ? scoreDriveFuzzy(drive, facts)
+      : scoreDrive(drive, facts),
+  );
   const ranked = [...scores].sort((left, right) => {
     const leftMilli = Math.round(left.score * 1000);
     const rightMilli = Math.round(right.score * 1000);
@@ -258,6 +262,23 @@ export function planGoal(options: {
     const current = frontier.shift()!;
     exploredStates += 1;
 
+    if (satisfiesAll(current.facts, goal.desiredFacts)) {
+      const plan: ActionPlan = {
+        contractVersion: SIMULATION_CONTRACT_VERSION,
+        id: makePlanId(entityId, cycle.id, goal.id, current.steps),
+        entityId,
+        cycleId: cycle.id,
+        goalId: goal.id,
+        initialStateFingerprint: fingerprintFacts(facts),
+        steps: current.steps.map((actionId) => ({
+          actionId,
+          cost: actionById.get(actionId)!.cost,
+        })),
+        totalCost: current.cost,
+      };
+      return { ok: true, plan };
+    }
+
     for (const action of orderedActions) {
       if (
         !Number.isFinite(action.cost) ||
@@ -269,22 +290,6 @@ export function planGoal(options: {
       const nextFacts = applyEffects(current.facts, action.effects);
       const nextSteps = [...current.steps, action.id];
       const nextCost = current.cost + action.cost;
-      if (satisfiesAll(nextFacts, goal.desiredFacts)) {
-        const plan: ActionPlan = {
-          contractVersion: SIMULATION_CONTRACT_VERSION,
-          id: makePlanId(entityId, cycle.id, goal.id, nextSteps),
-          entityId,
-          cycleId: cycle.id,
-          goalId: goal.id,
-          initialStateFingerprint: fingerprintFacts(facts),
-          steps: nextSteps.map((actionId) => ({
-            actionId,
-            cost: actionById.get(actionId)!.cost,
-          })),
-          totalCost: nextCost,
-        };
-        return { ok: true, plan };
-      }
       const fingerprint = fingerprintFacts(nextFacts);
       const knownCost = bestCostByState.get(fingerprint);
       if (knownCost !== undefined && knownCost <= nextCost) continue;

@@ -854,6 +854,16 @@ export class ActionRegistry {
       if (!card || card.deleted || typeof card.content !== 'string' || !card.content.trim()) continue;
       const cardActions = compileCardGoapActions([card]);
       const cardCleanTags = uniqueNormalizedList(card.tags ?? []);
+      const cardAuthorHint = String(card.fields?.created_by ?? card.fields?.author ?? '').trim().toLowerCase();
+      const inferredCardAuthor: 'user' | 'model' =
+        cardAuthorHint === 'model' ||
+        cardAuthorHint === 'lm' ||
+        cardAuthorHint === 'ai' ||
+        cardAuthorHint === 'odin' ||
+        cardAuthorHint === 'sleep' ||
+        cardAuthorHint === 'valkyrie'
+          ? 'model'
+          : 'user';
       for (const act of cardActions) {
         const res = this.registerAction(
           {
@@ -867,7 +877,7 @@ export class ActionRegistry {
             parents: act.parents,
             loreScriptSource: act.loreScriptSource,
             sourceCardNuid: card.nuid,
-            author: act.author ?? 'user',
+            author: act.author ?? inferredCardAuthor,
             ...(act.verb !== undefined ? { verb: act.verb } : {}),
             ...(act.bark !== undefined ? { bark: act.bark } : {}),
             ...(act.beat !== undefined ? { beat: act.beat } : {}),

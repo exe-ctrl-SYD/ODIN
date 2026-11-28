@@ -213,7 +213,7 @@ export function inferSourceTrustTier(
   if (/\b(?:arxiv|doi|journal|paper|peer[-_\s]?reviewed|nature|lancet|nejm|pubmed|proceedings|neurips|icml|acl)\b/.test(clean)) {
     return 'peer-reviewed';
   }
-  if (/\b(?:textbook|openstax|anatomy|physiology|psychology|biology|chemistry|physics|handbook|manual|encyclopedia|lecture)\b/.test(clean)) {
+  if (/\b(?:textbook|anatomy|physiology|psychology|biology|chemistry|physics|handbook|manual|encyclopedia|lecture)\b/.test(clean)) {
     return 'textbook';
   }
   if (/\b(?:report|brief|whitepaper|audit|memo|dispatch|bulletin|article|news)\b/.test(clean)) {
@@ -471,6 +471,7 @@ export function createBeliefLedger(options: {
   }
 
   const slotObservations = new Map<string, BeliefEvidenceObservation[]>();
+  const sleepRevisedSlots = new Set<string>();
   const entityKeys = new Map<string, Set<string>>();
 
   const buildRecord = (
@@ -482,6 +483,7 @@ export function createBeliefLedger(options: {
     const cleanEntity = entity.trim();
     const cleanKey = key.trim();
     if (!cleanEntity || !cleanKey) return null;
+    const sk = ledgerSlotKey(cleanEntity, cleanKey);
     const eid = arena.symbols.getEntityId(cleanEntity);
     const kid = arena.symbols.getKeyId(cleanKey);
     const view = eid >= 0 && kid >= 0 ? arena.getFact(eid, kid) : null;
@@ -502,10 +504,11 @@ export function createBeliefLedger(options: {
     const spanEnd = view && view.spanEnd >= 0 ? view.spanEnd : Number(spanObs?.spanEnd ?? -1);
     const sourceDoc = view && view.sourceDoc ? view.sourceDoc : String(spanObs?.sourceDoc ?? '');
 
-    const confidenceMilli =
-      view && view.kind !== FactKind.UNSET && observations.length === 0 ? view.confidenceMilli : combined.confidenceMilli;
-    const status =
-      view && view.kind !== FactKind.UNSET && observations.length === 0 ? view.status : combined.status;
+    const preferArenaRevision = Boolean(
+      view && view.kind !== FactKind.UNSET && (observations.length === 0 || sleepRevisedSlots.has(sk)),
+    );
+    const confidenceMilli = preferArenaRevision && view ? view.confidenceMilli : combined.confidenceMilli;
+    const status = preferArenaRevision && view ? view.status : combined.status;
     const kind: BeliefRecord['kind'] =
       status === FactStatus.TBD || isTbdMarker(resolvedVal)
         ? 'tbd'
@@ -603,12 +606,18 @@ export function createBeliefLedger(options: {
       };
       list.push(obs);
       slotObservations.set(sk, list);
+      sleepRevisedSlots.delete(sk);
+      sleepRevisedSlots.add(sk);
       trackKey(entity, key);
 
       const combined = combineSourceEvidence(list);
-      const primaryValue = !isTbdMarker(obs.value)
-        ? obs.value
-        : list.find((item) => !isTbdMarker(item.value))?.value ?? '[TBD]';
+      const priorSupport = list.find((item) => item.stance !== 'contradict' && !isTbdMarker(item.value));
+      const primaryValue =
+        obs.stance === 'contradict'
+          ? (priorSupport?.value ?? (!isTbdMarker(obs.value) ? obs.value : '[TBD]'))
+          : !isTbdMarker(obs.value)
+            ? obs.value
+            : priorSupport?.value ?? list.find((item) => !isTbdMarker(item.value))?.value ?? '[TBD]';
       const primaryStatus: FactStatusValue =
         input.status === FactStatus.TBD && combined.supportingCount === 0 && combined.contradictingCount === 0
           ? FactStatus.TBD
@@ -661,6 +670,7 @@ export function createBeliefLedger(options: {
         });
         slotObservations.set(sk, list);
       }
+      sleepRevisedSlots.add(sk);
       trackKey(entity, key);
       writeSlotToArena(
         entity,

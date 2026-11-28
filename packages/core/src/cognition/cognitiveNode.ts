@@ -229,7 +229,7 @@ export function compileLoreScriptEdges(
             ? Math.max(0, Math.min(10000, Math.round(rawWeight)))
             : Math.max(0, Math.min(10000, Math.round(rawWeight * FIXED_SCALE)))
           : FIXED_SCALE;
-      const rawAxis = attrs?.axis?.trim().toLowerCase();
+      const rawAxis = (attrs?.axis ?? tok.axis ?? '').trim().toLowerCase();
       const axis: ContainmentAxis =
         rawAxis === 'spatial' ||
         rawAxis === 'taxonomic' ||
@@ -1379,12 +1379,12 @@ export function propagateContainerRollups(
     let riskSum = selfBnd.riskSelfMilli;
 
     const visited = new Set<number>([nodeId]);
-    const queue: Array<{ id: number; underSeal: boolean }> = [];
+    const queue: Array<{ id: number; underSeal: boolean; pathCausalPermMilli: number }> = [];
     for (const childNuid of topology.getChildren(nodeId)) {
       const cid = topology.symbols.getEntityId(childNuid);
       if (cid >= 0 && !visited.has(cid)) {
         visited.add(cid);
-        queue.push({ id: cid, underSeal: selfSealed });
+        queue.push({ id: cid, underSeal: selfSealed, pathCausalPermMilli: selfBnd.causalPermMilli });
       }
     }
 
@@ -1400,7 +1400,7 @@ export function propagateContainerRollups(
         tbdSum += dBnd.tbdSelfCount;
       }
 
-      const attenuatedPerm = Math.min(dBnd.causalPermMilli, selfBnd.causalPermMilli);
+      const attenuatedPerm = Math.min(dBnd.causalPermMilli, cur.pathCausalPermMilli);
       if (attenuatedPerm > 0 && dBnd.riskSelfMilli > 0) {
         riskSum += Math.trunc((dBnd.riskSelfMilli * attenuatedPerm) / FIXED_SCALE);
       }
@@ -1409,7 +1409,7 @@ export function propagateContainerRollups(
         const nextId = topology.symbols.getEntityId(nextNuid);
         if (nextId >= 0 && !visited.has(nextId)) {
           visited.add(nextId);
-          queue.push({ id: nextId, underSeal: isHiddenDesc });
+          queue.push({ id: nextId, underSeal: isHiddenDesc, pathCausalPermMilli: attenuatedPerm });
         }
       }
     }

@@ -1,6 +1,7 @@
 // @target: /packages/core/src/intent/norn/valkyrieSquadBoard.ts [new file] | @lang: typescript | @theory: Multi-Agent Coordination & Utility Track-Record Adaptation
 // @intent: Connect Valkyrie speculative forks to Norn's SquadTacticsBoard (exclusive claims & shared facts) and record rejected/null outcomes in ActionRegistry so subsequent plans avoid failed branches.
 
+import type { CoreCardRecord } from '../../persistence/store';
 import type { ActionRegistry, RegisterActionInput, RegisteredActionRecord } from '../../sim/actionRegistry';
 import type { FactValue, GoalDefinition } from '../../sim/contracts';
 import {
@@ -320,4 +321,95 @@ export function recordValkyrieForkOutcomes(params: {
   }
 
   return { recorded };
+}
+
+export interface ValkyrieScopeLessonRecord {
+  id: string;
+  scopeRootNuid: string;
+  waveIndex: number;
+  branchId: string;
+  actor: string;
+  actionId: string;
+  outcome: 'success' | 'dead_end';
+  reason: string;
+  blockedFields?: string[];
+  structuralTags: string[];
+  tick: number;
+}
+
+export function parseValkyrieScopeLessons(
+  card: CoreCardRecord | undefined,
+): ValkyrieScopeLessonRecord[] {
+  const raw = card?.fields?.odin_scope_lessons_json;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ValkyrieScopeLessonRecord[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<ValkyrieScopeLessonRecord>;
+      if (typeof rec.id !== 'string' || typeof rec.branchId !== 'string') continue;
+      out.push({
+        id: rec.id,
+        scopeRootNuid: String(rec.scopeRootNuid ?? card?.nuid ?? ''),
+        waveIndex: Number.isFinite(Number(rec.waveIndex)) ? Math.max(1, Math.trunc(Number(rec.waveIndex))) : 1,
+        branchId: rec.branchId,
+        actor: String(rec.actor ?? 'valkyrie'),
+        actionId: String(rec.actionId ?? ''),
+        outcome: rec.outcome === 'success' ? 'success' : 'dead_end',
+        reason: String(rec.reason ?? ''),
+        ...(Array.isArray(rec.blockedFields) ? { blockedFields: rec.blockedFields.map(String) } : {}),
+        structuralTags: Array.isArray(rec.structuralTags) ? rec.structuralTags.map(String) : [],
+        tick: Number.isFinite(Number(rec.tick)) ? Math.trunc(Number(rec.tick)) : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function appendValkyrieScopeLessons(
+  existing: readonly ValkyrieScopeLessonRecord[],
+  incoming: readonly ValkyrieScopeLessonRecord[],
+  maxEntries = 50,
+): ValkyrieScopeLessonRecord[] {
+  const cap = Math.max(1, Math.trunc(maxEntries));
+  const byId = new Map<string, ValkyrieScopeLessonRecord>();
+  for (const item of existing) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  const merged = Array.from(byId.values());
+  return merged.length <= cap ? merged : merged.slice(merged.length - cap);
+}
+
+export function buildScopeLessonsPromptContext(
+  lessons: readonly ValkyrieScopeLessonRecord[],
+): Record<string, FactValue> {
+  const facts: Record<string, FactValue> = {};
+  let deadEndCount = 0;
+  let successCount = 0;
+  for (const lesson of lessons) {
+    if (lesson.outcome === 'dead_end') {
+      deadEndCount += 1;
+      if (lesson.actionId) {
+        facts[`avoid_action_${lesson.actionId}`] = true;
+      }
+      if (lesson.blockedFields && lesson.blockedFields.length > 0) {
+        facts.prior_blocked_fields_detected = true;
+      }
+    } else {
+      successCount += 1;
+      if (lesson.actionId) {
+        facts[`proven_action_${lesson.actionId}`] = true;
+      }
+    }
+  }
+  facts.prior_dead_end_count = deadEndCount;
+  facts.prior_success_count = successCount;
+  return facts;
 }

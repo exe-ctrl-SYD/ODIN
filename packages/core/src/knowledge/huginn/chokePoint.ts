@@ -597,11 +597,48 @@ export function filterCardForObserver(
         filteredComponents[cid] = { ...inst, fields: {} };
         continue;
       }
+      if (access.level === 'author') {
+        filteredComponents[cid] = {
+          ...inst,
+          fields: { ...inst.fields },
+        };
+        continue;
+      }
+      const nextCompFields: Record<string, unknown> = {};
+      for (const [fk, fv] of Object.entries(inst.fields)) {
+        if (!shadowAllowed && isShadowField(fk, card)) {
+          continue;
+        }
+        const vis = classifyFieldVisibility(fk, card);
+        if (vis === 'author-only' || cid === 'core.Hooks' || cid === 'core.Themes' || cid === 'core.StoryStructure') {
+          continue;
+        }
+        if (access.level === 'self') {
+          const metaSelf = card.fieldMeta?.[fk]?.self;
+          if (metaSelf === 'unaware' || selfUnaware.has(fk.toLowerCase())) {
+            continue;
+          }
+          nextCompFields[fk] = fv;
+          continue;
+        }
+        const revealedByField = access.revealedFields.has(fk) || access.revealedFields.has('*');
+        if (revealedByField) {
+          nextCompFields[fk] = fv;
+          continue;
+        }
+        if (cid === 'core.Secrets' || cid === 'core.Knowledge' || cid === 'core.Intent' || cid === 'core.Drives') {
+          if (visibilityRank(access.level) >= visibilityRank('hidden')) {
+            nextCompFields[fk] = fv;
+          }
+          continue;
+        }
+        if (visibilityRank(access.level) >= visibilityRank(vis)) {
+          nextCompFields[fk] = fv;
+        }
+      }
       filteredComponents[cid] = {
         ...inst,
-        fields: Object.fromEntries(
-          Object.entries(inst.fields).filter(([fk]) => shadowAllowed || !isShadowField(fk, card)),
-        ),
+        fields: nextCompFields,
       };
     }
   }
@@ -899,16 +936,30 @@ export function projectCognitiveNodeForObserver(
   if (!filteredCard) return null;
 
   const zoom = options.zoom ?? 1;
-  const worldLinks = getCandidateLinksForRefs(world, normId(rawCard.nuid), normId(rawCard.id), index).filter(
-    (l) => normId(l.sourceNuid) === normId(rawCard.nuid) || normId(l.targetNuid) === normId(rawCard.nuid),
-  );
-
   const isPrivileged = access.level === 'author' || access.level === 'self';
+  const worldLinks = getCandidateLinksForRefs(world, normId(rawCard.nuid), normId(rawCard.id), index).filter(
+    (l) =>
+      (normId(l.sourceNuid) === normId(rawCard.nuid) || normId(l.targetNuid) === normId(rawCard.nuid)) &&
+      (isPrivileged || !l.isSecret),
+  );
+  const rawCardNodeId =
+    options.boundaries && options.topology ? options.topology.symbols.getEntityId(rawCard.nuid) : -1;
+  const rtCardBnd = options.boundaries && rawCardNodeId >= 0 ? options.boundaries.getBoundary(rawCardNodeId) : null;
+  const isInitiallySealed =
+    isCardBoundarySealed(rawCard, world.settings.shadowEnabled) ||
+    Boolean(
+      rtCardBnd &&
+        (rtCardBnd.state === 'sealed' ||
+          rtCardBnd.state === 'isolated' ||
+          rtCardBnd.epistemicPermMilli === 0 ||
+          (rtCardBnd.shadowGated && !world.settings.shadowEnabled)),
+    );
+
   const node = extractCognitiveNode(
     {
       ...filteredCard,
       // For outsiders looking at a sealed box lid, avoid leaking raw interior LoreScript lines
-      content: !isPrivileged && isCardBoundarySealed(rawCard, world.settings.shadowEnabled) ? '' : filteredCard.content,
+      content: !isPrivileged && isInitiallySealed ? '' : filteredCard.content,
     },
     {
       entriesMap: world.cards,
@@ -944,7 +995,15 @@ export function projectCognitiveNodeForObserver(
   if (options.topology && nodeId >= 0) {
     const rtEdges = options.topology.getLateralEdges(nodeId, { includeSecret: isPrivileged });
     for (const e of rtEdges) {
-      if (!node.topology.lateralEdges.some((x) => x.targetNuid === e.targetNuid && x.relation === e.relation)) {
+      if (
+        !node.topology.lateralEdges.some(
+          (x) =>
+            x.targetNuid === e.targetNuid &&
+            x.relation === e.relation &&
+            x.direction === e.direction &&
+            x.axis === e.axis,
+        )
+      ) {
         node.topology.lateralEdges.push(e);
       }
     }
@@ -982,7 +1041,20 @@ export function projectCognitiveNodeForObserver(
     node.topology.adjacentNodes = node.topology.adjacentNodes.filter(canSeeRef);
   }
 
-  const isSealedToObserver = !isPrivileged && isCardBoundarySealed(rawCard, world.settings.shadowEnabled);
+  const observerCardForSeal = !isPrivileged ? findCardByObserverRef(world, ctx.observer, index) : null;
+  const isCoLocatedInsideContainer = Boolean(
+    observerCardForSeal?.parentPlaceNuid &&
+      normId(observerCardForSeal.parentPlaceNuid) === normId(rawCard.nuid),
+  );
+  const overlaidSealed =
+    node.boundary.state === 'sealed' ||
+    node.boundary.state === 'isolated' ||
+    node.boundary.epistemicPermMilli === 0 ||
+    (Boolean(node.boundary.shadowGated) && !world.settings.shadowEnabled);
+  const isSealedToObserver =
+    !isPrivileged &&
+    !isCoLocatedInsideContainer &&
+    (overlaidSealed || isCardBoundarySealed(rawCard, world.settings.shadowEnabled));
   if (isSealedToObserver || zoom === 0) {
     // Zoom 0 or sealed exterior Lid: return compact lid summary & rollups without heavy internals
     node.topology.transcludedRefs = [];
@@ -992,6 +1064,10 @@ export function projectCognitiveNodeForObserver(
       node.state.openTasks = [];
       node.state.unresolvedTbd = [];
       node.topology.childrenByAxis = {};
+      if (!options.boundaries) {
+        node.boundary.rolledUpTbdCount = 0;
+        node.kinetics.influence.tbdUncertaintyMilli = 0;
+      }
       if (node.facets) delete node.facets.vttEmbodiment;
     } else if (zoom === 0) {
       node.state.facts = {};

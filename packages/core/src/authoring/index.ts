@@ -22,7 +22,7 @@ import {
   type CoreWorldState,
   type PersonaAuthoringMode,
 } from '../persistence/store';
-import { stableJsonStringify } from '../ucs/extractUniversalContainer';
+import { stableJsonStringify } from '../kernel/canonicalJson';
 
 export interface JournalAppendMinimal {
   seq: number;

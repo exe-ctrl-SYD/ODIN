@@ -49,6 +49,12 @@ import {
   type SensoryProprioceptiveFrame,
 } from './sensoryProprioception';
 import { getDefaultYggdrasilLexicon, type YggdrasilLexicalGraph } from './yggdrasilLexicalGraph';
+import {
+  planSleepConsolidationGoap,
+  recordSleepGoapOutcomes,
+  type SleepGoapPlanReport,
+} from '../intent/norn/sleepGoapPlanner';
+import type { ActionRegistry } from '../sim/actionRegistry';
 
 export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence';
 
@@ -201,6 +207,8 @@ export interface SleepIncrementalTelemetry {
   changeCursorBefore: number;
   changeCursorAfter: number;
   shortCircuitedIdle: boolean;
+  sweepOffsetNext?: number;
+  sweepComplete?: boolean;
   dstarHubNuid: string | null;
   dstarRoutesChecked: number;
   dstarRepairsRun: number;
@@ -232,6 +240,9 @@ export interface SleepCycleStepInput {
   incremental?: boolean;
   maxHops?: number;
   maxNeighborhood?: number;
+  maxFullScanBatch?: number;
+  sweepOffset?: number;
+  actionRegistry?: ActionRegistry;
   dstarCache?: SleepDStarRouteCache;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
@@ -273,6 +284,7 @@ export interface SleepCycleStepResult {
   schedule: AdaptiveSleepSchedule;
   reconciliation: ReconciliationReport;
   incremental: SleepIncrementalTelemetry;
+  goapPlan?: SleepGoapPlanReport;
   pausedReason?: string;
   capped?: boolean;
   cappedReason?: string;
@@ -2055,8 +2067,29 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     return out;
   };
 
+  let fullScanBatchCards: CoreCardRecord[] | null = null;
+  let fullScanBatchNuidSet: Set<string> | null = null;
+  let sweepOffsetNext = 0;
+  let sweepComplete = true;
+  if (dirtyInfo.fullScan && input.maxFullScanBatch && input.maxFullScanBatch > 0 && totalActiveCards > input.maxFullScanBatch) {
+    const allWorking = listActiveWorkingCards();
+    const batchLen = Math.min(allWorking.length, Math.max(25, Math.trunc(input.maxFullScanBatch)));
+    const rawOffset = Math.max(0, Math.trunc(input.sweepOffset ?? 0));
+    const startIdx = allWorking.length > 0 ? rawOffset % allWorking.length : 0;
+    const picked: CoreCardRecord[] = [];
+    for (let k = 0; k < batchLen; k += 1) {
+      picked.push(allWorking[(startIdx + k) % allWorking.length]);
+    }
+    fullScanBatchCards = picked;
+    fullScanBatchNuidSet = new Set(picked.map((c) => c.nuid));
+    sweepOffsetNext = allWorking.length > 0 ? (startIdx + batchLen) % allWorking.length : 0;
+    sweepComplete = startIdx + batchLen >= allWorking.length;
+  }
+
   const listScopedWorkingCards = (): CoreCardRecord[] => {
-    if (dirtyInfo.fullScan) return listActiveWorkingCards();
+    if (dirtyInfo.fullScan) {
+      return fullScanBatchCards ?? listActiveWorkingCards();
+    }
     const out: CoreCardRecord[] = [];
     for (const nuid of scopeNuidSet) {
       const c = world.cards.get(nuid);
@@ -2106,71 +2139,52 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     return executed;
   };
 
-  // ── Job 1: Build Context ───────────────────────────────────────────────────
-  // Reserve at most ~1/3 of the cycle budget for metadata indexing so discovery, merging, linking, and revision always make progress in Cycle 1.
-  let contextBudget = Math.max(2, Math.ceil(actionBudget / 3));
-  let job1Staged = 0;
-  for (const card of listScopedWorkingCards()) {
-    if (canApply && contextBudget <= 0) break;
-    if (!canApply && job1Staged >= maxStagedPerStage) break;
-    const neighborLabels: string[] = [];
-    for (const link of incidentLinks.get(card.nuid) ?? []) {
-      if (link.sourceNuid === card.nuid) {
-        const tgt = world.cards.get(link.targetNuid);
-        if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
-          neighborLabels.push(`${link.relationshipType}:${tgt.title}`);
-        }
-      } else if (link.targetNuid === card.nuid) {
-        const src = world.cards.get(link.sourceNuid);
-        if (src && !src.deleted && !isColdStorageCard(src)) {
-          neighborLabels.push(`${src.title}:${link.relationshipType}`);
-        }
-      }
-      if (neighborLabels.length >= 6) break;
+  // Plan consolidation priorities & per-job budgets using STRIPS GOAP + ActionRegistry costs.
+  const activeBeforeDiscover = listScopedWorkingCards();
+  const seenKeysForPressure = new Set<string>();
+  let duplicatesPressure = false;
+  let underLinkedCount = 0;
+  let tbdOrDiscoveryPressure = false;
+  let contextPressure = false;
+  let confidencePressure = false;
+  for (const sc of activeBeforeDiscover) {
+    const sk = entityIdentityKey(sc.title);
+    if (sk) {
+      if (seenKeysForPressure.has(sk)) duplicatesPressure = true;
+      seenKeysForPressure.add(sk);
     }
-    const cues = extractContextCues(cardReadableProse(card), card.title, 8);
-    const cuesStr = cues.join(', ');
-    const summaryStr = `${card.title} (${card.sig})${cuesStr ? ` | cues: ${cuesStr}` : ''}${neighborLabels.length ? ` | links: ${neighborLabels.join(', ')}` : ''}`;
-    const prevCues = String(card.fields?.sleep_context_cues ?? '');
-    const prevSummary = String(card.fields?.sleep_context_summary ?? '');
-    if ((cuesStr || neighborLabels.length > 0) && (prevCues !== cuesStr || prevSummary !== summaryStr)) {
-      const ok = tryApply(
-        {
-          id: `ctx:${card.nuid}`,
-          job: 'build_context',
-          confidenceMilli: 920,
-          summary: `Build context index for "${card.title}"`,
-          targetNuid: card.nuid,
-          safeToAutoApply: true,
-          detail: { cues: cuesStr, links: neighborLabels.length },
-        },
-        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
-        () => {
-          engine.commands.card.update({
-            worldId,
-            actor: observer,
-            nuid: card.nuid,
-            batchId: batchId!,
-            mode: 'discovery',
-            patch: {
-              fields: {
-                sleep_context_cues: cuesStr,
-                sleep_context_summary: summaryStr,
-              },
-            },
-          });
-          summary.contextBuilt += 1;
-          contextBudget -= 1;
-          return true;
-        },
-      );
-      if (!canApply) job1Staged += 1;
-      if (canApply && !ok && remainingBudget <= 0) break;
-    }
+    if (splitPipeField(sc.fields?.merge_candidates).length > 0) duplicatesPressure = true;
+    if ((incidentLinks.get(sc.nuid)?.length ?? 0) < 2) underLinkedCount += 1;
+    if (isTbdCardRecord(sc) || cardReadableProse(sc).length >= 24) tbdOrDiscoveryPressure = true;
+    if (!String(sc.fields?.sleep_context_cues ?? '').trim()) contextPressure = true;
+    if (String(sc.fields?.status ?? 'provisional').toLowerCase() !== 'asserted') confidencePressure = true;
   }
+  const goapPlan = planSleepConsolidationGoap({
+    actionBudget,
+    pressure: {
+      duplicatesPresent: duplicatesPressure || activeBeforeDiscover.length >= 2,
+      unlinkedPresent: underLinkedCount >= 2,
+      confidenceWorkPresent: confidencePressure,
+      tbdOrDiscoveryPresent: tbdOrDiscoveryPressure,
+      contextWorkPresent: contextPressure,
+    },
+    registry: input.actionRegistry,
+    cycleNumber,
+    tick: world.tick,
+  });
+  const job2AppliedCap =
+    goapPlan.budgetByJob.discover_and_settle_tbd > 0
+      ? goapPlan.budgetByJob.discover_and_settle_tbd
+      : Math.max(1, Math.floor(actionBudget / 3));
+  const minLinkReserve =
+    goapPlan.budgetByJob.link_ideas > 0 && underLinkedCount >= 2
+      ? Math.min(2, goapPlan.budgetByJob.link_ideas)
+      : 0;
+
+  // Real consolidation runs first: Job 2 Discover/TBD, Job 3 Merge/Cold, Job 4 Link, Job 5 Confidence;
+  // Job 1 (build_context metadata indexing) runs afterward on leftover budget so metadata never starves real work.
 
   // ── Job 2: Discover Cards & Settle [TBD] Placeholders ─────────────────────
-  const activeBeforeDiscover = listScopedWorkingCards();
   const hasAnyTbdInScope = activeBeforeDiscover.some((c) => isTbdCardRecord(c));
   const tbdTargetsByLen = new Map<number, Array<{ card: CoreCardRecord; key: string }>>();
   if (hasAnyTbdInScope) {
@@ -2192,7 +2206,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   // 2A. Typo TBD folding (e.g., "Pharoan" -> "Pharaon")
   for (const tbdCard of activeBeforeDiscover) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && (remainingBudget <= 0 || summary.byJob.discover_and_settle_tbd >= job2AppliedCap)) break;
     if (!canApply && job2Staged >= maxStagedPerStage) break;
     if (!isTbdCardRecord(tbdCard)) continue;
     const tbdKey = entityIdentityKey(tbdCard.title);
@@ -2305,11 +2319,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   // 2C. Multi-word concept discovery (e.g., "Classical Conditioning")
   const compoundCandidates =
-    (!canApply && job2Staged >= maxStagedPerStage) || (canApply && remainingBudget <= 0)
+    (!canApply && job2Staged >= maxStagedPerStage) ||
+    (canApply && (remainingBudget <= 0 || summary.byJob.discover_and_settle_tbd >= job2AppliedCap))
       ? []
       : findMultiWordConceptCandidates(listScopedWorkingCards());
   for (const cand of compoundCandidates) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && (remainingBudget <= 0 || summary.byJob.discover_and_settle_tbd >= job2AppliedCap)) break;
     if (!canApply && job2Staged >= maxStagedPerStage) break;
     if (world.cards.size >= caps.maxTotalCards) {
       hitGrowthCap = true;
@@ -2369,10 +2384,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         return true;
       },
     );
+    if (!canApply) job2Staged += 1;
   }
 
   // ── Job 3: Merge Duplicates & Non-Destructive Cold Storage ────────────────
   const mergesBeforeJob3 = summary.duplicatesMerged;
+  const mergeMaxStopRemaining = minLinkReserve;
   let job3Staged = 0;
   const buildCardByKeyIndex = (cards: readonly CoreCardRecord[]): Record<string, CoreCardRecord[]> => {
     const idx = Object.create(null) as Record<string, CoreCardRecord[]>;
@@ -2392,7 +2409,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ? buildCardByKeyIndex(dirtyInfo.fullScan ? activeBeforeMergeCand : listActiveWorkingCards())
     : (Object.create(null) as Record<string, CoreCardRecord[]>);
   for (const card of activeBeforeMergeCand) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && remainingBudget <= mergeMaxStopRemaining) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
@@ -2797,7 +2814,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const activeForLinking = listScopedWorkingCards();
   let visibleCardsForReconcile: CoreCardRecord[];
   let linksForReconcile: readonly CoreLinkRecord[];
-  if (dirtyInfo.fullScan) {
+  if (dirtyInfo.fullScan && fullScanBatchCards && fullScanBatchNuidSet) {
+    visibleCardsForReconcile = activeForLinking;
+    const scopedLinksList: CoreLinkRecord[] = [];
+    const seenScopedLinkIds = new Set<string>();
+    for (const nuid of fullScanBatchNuidSet) {
+      for (const lnk of incidentLinks.get(nuid) ?? []) {
+        if (seenScopedLinkIds.has(lnk.id)) continue;
+        seenScopedLinkIds.add(lnk.id);
+        scopedLinksList.push(lnk);
+      }
+    }
+    linksForReconcile = scopedLinksList;
+  } else if (dirtyInfo.fullScan) {
     visibleCardsForReconcile = engine.queries.card
       .list({ worldId, observer, role })
       .filter((c) => !isColdStorageCard(c) && !isSystemProtectedCard(c));
@@ -2839,6 +2868,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   });
   summary.contradictionsDetected = recon.summary.contradictions;
 
+  const deferredReclassifyProposals: typeof recon.proposals = [];
   for (const rp of recon.proposals) {
     if (rp.kind === 'contradiction_flag') continue;
     if (rp.kind === 'auto_link' && rp.payload.link) {
@@ -2892,42 +2922,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         },
       );
     } else if (rp.kind === 'reclassify_sig' && rp.targetCardNuid && rp.payload.nextSig) {
-      const targetCard = world.cards.get(rp.targetCardNuid);
-      if (targetCard?.fields?.odin_sig_locked === 'true' || targetCard?.fields?.odin_sig_locked === true) {
-        continue;
-      }
-      tryApply(
-        {
-          id: `resig:${rp.id}`,
-          job: 'discover_and_settle_tbd',
-          confidenceMilli: Math.round(rp.confidence * 1000),
-          summary: rp.summary,
-          targetNuid: rp.targetCardNuid,
-          safeToAutoApply: rp.safeToAutoApply,
-        },
-        {
-          action: 'settle_tbd',
-          targetNuid: rp.targetCardNuid,
-          sourceOrigin: 'rule',
-        },
-        () => {
-          const nextSig = resolveSigil(rp.payload.nextSig!);
-          engine.commands.card.update({
-            worldId,
-            actor: observer,
-            nuid: rp.targetCardNuid!,
-            batchId: batchId!,
-            mode: 'discovery',
-            patch: {
-              sig: nextSig,
-              type: nextSig,
-              ...(rp.payload.nextTemplateId ? { templateId: rp.payload.nextTemplateId } : {}),
-            },
-          });
-          summary.reconcilerApplied += 1;
-          return true;
-        },
-      );
+      deferredReclassifyProposals.push(rp);
     }
   }
 
@@ -3045,7 +3040,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           axis,
           isBidirectional: false,
         };
-          engine.commands.link.create({
+        engine.commands.link.create({
           worldId,
           actor: observer,
           batchId: batchId!,
@@ -3242,6 +3237,52 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         if ((sharedLinkAdds.get(a.nuid) ?? 0) >= 2) break;
       }
     }
+  }
+
+  // Apply deferred SIG reclassifications after link discovery, capped so re-SIGs never crowd out links.
+  let reconResigCount = 0;
+  const reconResigCap = Math.max(2, Math.floor(actionBudget / 3));
+  for (const rp of deferredReclassifyProposals) {
+    if (canApply && (remainingBudget <= 0 || reconResigCount >= reconResigCap)) break;
+    if (!canApply && job4Staged >= maxStagedPerStage) break;
+    const targetCard = world.cards.get(rp.targetCardNuid!);
+    if (targetCard?.fields?.odin_sig_locked === 'true' || targetCard?.fields?.odin_sig_locked === true) {
+      continue;
+    }
+    const okResig = tryApply(
+      {
+        id: `resig:${rp.id}`,
+        job: 'discover_and_settle_tbd',
+        confidenceMilli: Math.round(rp.confidence * 1000),
+        summary: rp.summary,
+        targetNuid: rp.targetCardNuid,
+        safeToAutoApply: rp.safeToAutoApply,
+      },
+      {
+        action: 'settle_tbd',
+        targetNuid: rp.targetCardNuid,
+        sourceOrigin: 'rule',
+      },
+      () => {
+        const nextSig = resolveSigil(rp.payload.nextSig!);
+        engine.commands.card.update({
+          worldId,
+          actor: observer,
+          nuid: rp.targetCardNuid!,
+          batchId: batchId!,
+          mode: 'discovery',
+          patch: {
+            sig: nextSig,
+            type: nextSig,
+            ...(rp.payload.nextTemplateId ? { templateId: rp.payload.nextTemplateId } : {}),
+          },
+        });
+        summary.reconcilerApplied += 1;
+        return true;
+      },
+    );
+    if (okResig) reconResigCount += 1;
+    if (!canApply) job4Staged += 1;
   }
 
   // ── Job 5: Revise Confidence Up and Down & Promote/Dispute Status ─────────
@@ -3496,6 +3537,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             spanStart: primarySpanStart,
             spanEnd: primarySpanEnd,
           });
+          if (freshCard.title && input.beliefLedger.getBelief(freshCard.title, 'identity')) {
+            input.beliefLedger.syncRevisionFromSleep({
+              entity: freshCard.title,
+              key: 'identity',
+              value: freshCard.title,
+              confidenceMilli: nextConf,
+              status: stVal,
+              sourceDoc: uniqueDocs[0] ?? '',
+              sourceTier: nextTier,
+              spanStart: primarySpanStart,
+              spanEnd: primarySpanEnd,
+            });
+          }
         }
         if (direction === 'up') summary.confidenceRevisedUp += 1;
         else summary.confidenceRevisedDown += 1;
@@ -3506,6 +3560,70 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       },
     );
     if (!canApply) job5Staged += 1;
+  }
+
+  // ── Job 1 (Deferred): Build Context Metadata Indexing on Remaining Budget ─
+  let contextBudget = canApply
+    ? Math.min(remainingBudget, Math.max(1, Math.ceil(actionBudget / 4)))
+    : maxStagedPerStage;
+  let job1Staged = 0;
+  for (const card of listScopedWorkingCards()) {
+    if (canApply && (remainingBudget <= 0 || contextBudget <= 0)) break;
+    if (!canApply && job1Staged >= maxStagedPerStage) break;
+    const neighborLabels: string[] = [];
+    for (const link of incidentLinks.get(card.nuid) ?? []) {
+      if (link.sourceNuid === card.nuid) {
+        const tgt = world.cards.get(link.targetNuid);
+        if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
+          neighborLabels.push(`${link.relationshipType}:${tgt.title}`);
+        }
+      } else if (link.targetNuid === card.nuid) {
+        const src = world.cards.get(link.sourceNuid);
+        if (src && !src.deleted && !isColdStorageCard(src)) {
+          neighborLabels.push(`${src.title}:${link.relationshipType}`);
+        }
+      }
+      if (neighborLabels.length >= 6) break;
+    }
+    const cues = extractContextCues(cardReadableProse(card), card.title, 8);
+    const cuesStr = cues.join(', ');
+    const summaryStr = `${card.title} (${card.sig})${cuesStr ? ` | cues: ${cuesStr}` : ''}${neighborLabels.length ? ` | links: ${neighborLabels.join(', ')}` : ''}`;
+    const prevCues = String(card.fields?.sleep_context_cues ?? '');
+    const prevSummary = String(card.fields?.sleep_context_summary ?? '');
+    if ((cuesStr || neighborLabels.length > 0) && (prevCues !== cuesStr || prevSummary !== summaryStr)) {
+      const ok = tryApply(
+        {
+          id: `ctx:${card.nuid}`,
+          job: 'build_context',
+          confidenceMilli: 920,
+          summary: `Build context index for "${card.title}"`,
+          targetNuid: card.nuid,
+          safeToAutoApply: true,
+          detail: { cues: cuesStr, links: neighborLabels.length },
+        },
+        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              fields: {
+                sleep_context_cues: cuesStr,
+                sleep_context_summary: summaryStr,
+              },
+            },
+          });
+          summary.contextBuilt += 1;
+          contextBudget -= 1;
+          return true;
+        },
+      );
+      if (!canApply) job1Staged += 1;
+      if (canApply && !ok && remainingBudget <= 0) break;
+    }
   }
 
   let dstarOrigins = Array.from(stepDirtyNuids);
@@ -3519,15 +3637,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const dstarReport =
     dstarOrigins.length > 0 || stepChangedLinkIds.size > 0
       ? repairHubRoutesWithDStarLite({
-          cards: world.cards,
-          links: world.links,
-          dirtyNuids: dstarOrigins,
-          changedLinkIds: Array.from(stepChangedLinkIds),
-          incidentLinks,
-          cache: input.dstarCache,
-          maxRoutes: 4,
-          maxSubgraphNodes: 160,
-        })
+        cards: world.cards,
+        links: world.links,
+        dirtyNuids: dstarOrigins,
+        changedLinkIds: Array.from(stepChangedLinkIds),
+        incidentLinks,
+        cache: input.dstarCache,
+        maxRoutes: 4,
+        maxSubgraphNodes: 160,
+      })
       : null;
 
   const postSchedule = computeAdaptiveSleepSchedule({
@@ -3542,8 +3660,17 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   });
   const stagedCount = proposals.filter((p) => !p.applied && !p.blockedByImmune).length;
   const blockedCount = proposals.filter((p) => p.blockedByImmune).length;
+  if (input.actionRegistry && canApply) {
+    recordSleepGoapOutcomes({
+      registry: input.actionRegistry,
+      plan: goapPlan,
+      byJob: summary.byJob,
+      blockedCount,
+      tick: world.tick,
+    });
+  }
   const cardsScanned = dirtyInfo.fullScan
-    ? totalActiveCards
+    ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
     : Math.min(totalActiveCards, scopeNuidSet.size);
 
   return {
@@ -3559,16 +3686,21 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     summary,
     schedule: postSchedule,
     reconciliation: recon,
+    goapPlan,
     incremental: createIncrementalTelemetry({
       incremental: !dirtyInfo.fullScan,
       fullScan: dirtyInfo.fullScan,
       cardsScanned,
       dirtyCardCount: stepDirtyNuids.size,
-      neighborhoodCardCount: dirtyInfo.fullScan ? totalActiveCards : scopeNuidSet.size,
+      neighborhoodCardCount: dirtyInfo.fullScan
+        ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
+        : scopeNuidSet.size,
       changedLinkCount: stepChangedLinkIds.size,
       changeCursorBefore: dirtyInfo.changeCursorBefore,
       changeCursorAfter: world.changes.length,
       shortCircuitedIdle: false,
+      sweepOffsetNext,
+      sweepComplete,
       dstarHubNuid: dstarReport?.hubNuid ?? input.dstarCache?.hubNuid ?? null,
       dstarRoutesChecked: dstarReport?.routesChecked ?? 0,
       dstarRepairsRun: dstarReport?.repairedRoutes ?? 0,
@@ -3626,10 +3758,10 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
       dstarCache: sharedDStarCache,
       ...(incrementalEnabled
         ? {
-            incremental: true,
-            ...(incrementalCursor !== undefined ? { sinceChangeCursor: incrementalCursor } : {}),
-            ...(i > 0 ? { dirtyNuids: undefined, changedLinkIds: undefined, reteDirtyEntityNames: undefined } : {}),
-          }
+          incremental: true,
+          ...(incrementalCursor !== undefined ? { sinceChangeCursor: incrementalCursor } : {}),
+          ...(i > 0 ? { dirtyNuids: undefined, changedLinkIds: undefined, reteDirtyEntityNames: undefined } : {}),
+        }
         : {}),
     });
     if (incrementalEnabled) {

@@ -128,8 +128,11 @@ import {
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
+  RECOMMENDED_LOCAL_MODELS,
   probeLoopbackEndpoint,
+  proposeAndVerifyWithLoopback,
   resolvePronounCoreferences,
+  verifyLmCognitiveProposal,
   resolveTemplateFieldGapWithLoopback,
   runNeuroCognitiveGraphWalk,
   segmentProseSentences,
@@ -374,7 +377,7 @@ const errorStore = createErrorLogStore({
   maxEntries: 150,
 });
 const SLEEP_TELEMETRY_LOG_PATH = path.resolve(DATA_ROOT_DIR, 'odin-sleep-telemetry.jsonl');
-const MAX_SLEEP_TELEMETRY_MEMORY = 250;
+const MAX_SLEEP_TELEMETRY_MEMORY = 400;
 const sleepTelemetryEvents = [];
 
 function loadSleepTelemetryFromDisk() {
@@ -887,8 +890,8 @@ const whisperRunner = {
   consecutiveErrors: 0,
   approvalMode: 'stage-review',
   kindFilter: 'all',
-  enabledGroups: ['sig_questions', 'synset_enrichment', 'lexical_gap', 'unlinked_mention', 'fact_check'],
-  groupOrder: ['sig_questions', 'synset_enrichment', 'lexical_gap', 'unlinked_mention', 'fact_check'],
+  enabledGroups: ['fact_check', 'unlinked_mention', 'lexical_gap', 'synset_enrichment', 'sig_questions'],
+  groupOrder: ['fact_check', 'unlinked_mention', 'lexical_gap', 'synset_enrichment', 'sig_questions'],
   pinnedWhisperIds: [],
   endpointUrl: '',
   apiFormat: 'ollama',
@@ -915,7 +918,7 @@ const SLEEP_CYCLE_DEFAULTS = {
   defaultCooldownMs: 6000,
   maxCyclesCap: 500,
   defaultMaxCycles: 40,
-  defaultMaxActionsPerCycle: 3,
+  defaultMaxActionsPerCycle: 12,
   defaultHighConfidence: 0.85,
   defaultCaps: {
     maxTotalCards: 50_000,
@@ -1114,6 +1117,7 @@ function createCleanVaultSession() {
     sleepSyncedEpoch: sessionEpoch,
     sleepChangeCursor: -1,
     sleepUndoneCount: 0,
+    sleepSweepOffset: 0,
     sleepDStarCache: createSleepDStarRouteCache(),
     heartbeat: {
       tickCount: 0,
@@ -1294,7 +1298,7 @@ function syncSessionCoreDeltas({ forceFullSync = false } = {}) {
   const world = state.engine.store.getWorld('default');
   const undoneCount = countUndoneChanges(world);
   if (!state.unifiedCore || state.coreSyncedEpoch !== sessionEpoch) {
-    state.unifiedCore = createUnifiedCognitiveCore();
+    state.unifiedCore = createUnifiedCognitiveCore({ arena: ensureFactBeliefStore() });
     const res = state.unifiedCore.syncFromEngine(state.engine, 'default');
     state.coreSyncedEpoch = sessionEpoch;
     state.coreChangeCursor = world.changes.length;
@@ -1405,6 +1409,27 @@ function runIdleHeartbeatTick({ trigger = 'idle', observer = 'creator:odin', rol
   state.heartbeat.lastError = null;
   state.heartbeat.readOnly = true;
   state.heartbeat.schedulerActive = Boolean(idleHeartbeatTimer);
+  if (
+    cycleResult.reteAgenda.length > 0 ||
+    cycleResult.selectedStorylets.length > 0 ||
+    state.heartbeat.lastDirtySlotCount > 0 ||
+    trigger !== 'idle-timer'
+  ) {
+    appendSleepTelemetryEvent({
+      eventType: 'heartbeat_tick',
+      system: 'Heartbeat',
+      tick: nextTick,
+      trigger: state.heartbeat.lastTrigger,
+      durationMs: state.heartbeat.lastTickDurationMs,
+      dirtySlots: state.heartbeat.lastDirtySlotCount,
+      agendaCount: cycleResult.reteAgenda.length,
+      storyletCount: cycleResult.selectedStorylets.length,
+      blackboardEntries: cycleResult.telemetry.blackboardEntries,
+      rspStressMilli: cycleResult.rspModulation.equilibriumStressMilli,
+      dominantTag: cycleResult.rspModulation.dominantTag,
+      focalNuid,
+    });
+  }
   return { ran: true, reason: 'ok', cycleResult, heartbeat: getHeartbeatSnapshot() };
 }
 
@@ -1624,6 +1649,17 @@ function planNornLearning({
       matchedCardAffordance = cardAffordances.affordances.find((a) => a.kind === 'merge_candidate_review') ?? null;
     }
   }
+
+  appendSleepTelemetryEvent({
+    eventType: 'norn_plan',
+    system: 'Norn',
+    goalId: result.selectedGoal?.id ?? null,
+    targetName: resolvedTargetName,
+    steps: result.plannedSteps.map((s) => s.id),
+    stepCosts: result.plannedSteps.map((s) => ({ id: s.id, cost: s.cost })),
+    affordanceCount: cardAffordances.affordances.length,
+    gapCount: wm.summary.tbdGaps + wm.summary.unlinkedMentions + wm.summary.lowConfidenceBeliefs,
+  });
 
   return {
     learningNeeded: hasLearningGap,
@@ -2285,9 +2321,10 @@ function appendTrainingTrajectories(records) {
 
 function recordTrace(module, stage, summary, detail = undefined) {
   state.traceSeq += 1;
+  const timestamp = new Date().toISOString();
   state.pipelineTrace.unshift({
     id: `tr-${state.traceSeq}`,
-    timestamp: new Date().toISOString(),
+    timestamp,
     stage,
     module,
     summary,
@@ -2296,6 +2333,14 @@ function recordTrace(module, stage, summary, detail = undefined) {
   if (state.pipelineTrace.length > 100) {
     state.pipelineTrace.length = 100;
   }
+  appendSleepTelemetryEvent({
+    eventType: 'system_action',
+    timestamp,
+    system: String(module || 'Odin'),
+    stage: String(stage || 'event'),
+    summary: String(summary || ''),
+    ...(detail !== undefined ? { detail } : {}),
+  });
 }
 
 loadWorkspaceIntoSession('default');
@@ -5703,19 +5748,19 @@ function clampInt(val, min, max, fallback) {
 
 const WHISPER_GROUP_DEFINITIONS = [
   {
-    key: 'sig_questions',
-    label: '1. SIG & [TBD] Card Questions',
-    shortLabel: 'SIG & [TBD]',
-    color: 'gold',
-    kinds: ['missing_sig_field', 'tbd_field'],
+    key: 'fact_check',
+    label: '1. Fact-Checks & Contradictions',
+    shortLabel: 'Fact-Checks',
+    color: 'crimson',
+    kinds: ['contradiction'],
     defaultOrder: 1,
   },
   {
-    key: 'synset_enrichment',
-    label: '2. Synset & Seed Enrichments',
-    shortLabel: 'Synsets',
-    color: 'teal',
-    kinds: ['synset_enrichment'],
+    key: 'unlinked_mention',
+    label: '2. Unlinked [[Entity]] Mentions',
+    shortLabel: 'Unlinked',
+    color: 'safe',
+    kinds: ['unlinked_mention'],
     defaultOrder: 2,
   },
   {
@@ -5727,19 +5772,19 @@ const WHISPER_GROUP_DEFINITIONS = [
     defaultOrder: 3,
   },
   {
-    key: 'unlinked_mention',
-    label: '4. Unlinked [[Entity]] Mentions',
-    shortLabel: 'Unlinked',
-    color: 'safe',
-    kinds: ['unlinked_mention'],
+    key: 'synset_enrichment',
+    label: '4. Synset & Seed Enrichments',
+    shortLabel: 'Synsets',
+    color: 'teal',
+    kinds: ['synset_enrichment'],
     defaultOrder: 4,
   },
   {
-    key: 'fact_check',
-    label: '5. Fact-Checks & Contradictions',
-    shortLabel: 'Fact-Checks',
-    color: 'crimson',
-    kinds: ['contradiction'],
+    key: 'sig_questions',
+    label: '5. SIG & [TBD] Card Questions',
+    shortLabel: 'SIG & [TBD]',
+    color: 'gold',
+    kinds: ['missing_sig_field', 'tbd_field'],
     defaultOrder: 5,
   },
 ];
@@ -6266,6 +6311,33 @@ function harvestTbdFieldWhispers(observer = 'creator:odin', role = 'creator', ma
   return created;
 }
 
+const IGNORED_SLEEP_SIG_FIELDS = new Set([
+  'status',
+  'confidence_milli',
+  'source_doc',
+  'source_docs',
+  'source_tier',
+  'source_start',
+  'source_end',
+  'independent_sources',
+  'cpt_counterexamples',
+  'cpt_not_to_be_confused_with',
+  'cpt_open_questions_debates',
+  'cpt_origin',
+  'mention_count',
+  'domain_pack',
+  'domain_category',
+  'merge_candidates',
+  'rejected_merge_candidates',
+  'sleep_context_cues',
+  'sleep_context_summary',
+  'sleep_confidence_log',
+]);
+
+function isIgnoredSleepSigField(fieldKey) {
+  return IGNORED_SLEEP_SIG_FIELDS.has(String(fieldKey ?? '').trim().toLowerCase());
+}
+
 function harvestMissingSigFieldWhispers(
   observer = 'creator:odin',
   role = 'creator',
@@ -6287,6 +6359,7 @@ function harvestMissingSigFieldWhispers(
   const created = [];
   for (const gap of scan.missingTemplateFields) {
     if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
+    if (isIgnoredSleepSigField(gap.fieldKey)) continue;
     const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
     const legacyWid = `whisper:tbd:${gap.cardNuid}:${gap.fieldKey}`;
     if (world.whispers.has(wid) || world.whispers.has(legacyWid)) continue;
@@ -8126,17 +8199,21 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         Boolean(pw.synsetId && ['LAN', 'CPT'].includes(lexicon.getSynset(pw.synsetId)?.sig ?? ''));
       const isReservedUnlinked =
         pw.kind === 'unlinked_mention' && Boolean(pw.targetRef) && isReservedSigOrSystemRef(pw.targetRef, { strictUppercaseSig: true });
-      if (isProtectedTarget || isConceptTemplateLeak || isReservedLex || isAlreadyKnownLex || isAbstractMeronymWhisper || isReservedUnlinked) {
+      const isIgnoredSigFieldWhisper =
+        (pw.kind === 'missing_sig_field' || pw.kind === 'tbd_field') && isIgnoredSleepSigField(pw.field);
+      if (isProtectedTarget || isConceptTemplateLeak || isReservedLex || isAlreadyKnownLex || isAbstractMeronymWhisper || isReservedUnlinked || isIgnoredSigFieldWhisper) {
         state.stagedWhisperProposals.delete(pw.id);
         state.whisperQueueAttempted.delete(pw.id);
         state.engine.commands.whisper.dismiss({ actor: observer, whisperId: pw.id });
         hygieneDismissed += 1;
       }
     }
+    let stepMutatedVault = hygieneDismissed > 0 || hygieneCardsRepaired > 0;
+    let stepMutatedLexicon = hygieneLexiconRepaired;
+    let stepNeedsReindex = hygieneCardsRepaired > 0;
     if (hygieneDismissed > 0 || hygieneCardsRepaired > 0) {
       sleepCycleRunner.stats.whispersDismissedStale += hygieneDismissed;
       cycleActions += hygieneDismissed + hygieneCardsRepaired;
-      syncWorldAndPersist({ reindex: hygieneCardsRepaired > 0, saveVault: true, saveLexicon: hygieneLexiconRepaired });
     }
 
     const isCleanStagedForAutoPromote = (wid) => {
@@ -8204,6 +8281,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       cycleNumber: cycleNum,
       observer,
       role,
+      actionRegistry: getWorldActionRegistry(world),
       dstarCache: state.sleepDStarCache,
       ...(canRunIncrementalSleep
         ? {
@@ -8211,12 +8289,20 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
             sinceChangeCursor: state.sleepChangeCursor,
             ...(reteDirtyEntityNames.length > 0 ? { reteDirtyEntityNames } : {}),
           }
-        : {}),
+        : world.cards.size > 600
+          ? { maxFullScanBatch: 300, sweepOffset: state.sleepSweepOffset ?? 0 }
+          : {}),
       ...(sleepProprioceptionChecks.length > 0 ? { proprioceptionChecks: sleepProprioceptionChecks } : {}),
     });
     if (coreSleep.ok && coreSleep.incremental) {
       state.sleepSyncedEpoch = sessionEpoch;
-      state.sleepChangeCursor = coreSleep.incremental.changeCursorAfter;
+      state.sleepSweepOffset = coreSleep.incremental.sweepOffsetNext ?? 0;
+      const hitAutoApplyBudget =
+        sleepCycleRunner.commitPolicy === 'auto-high-confidence' &&
+        coreSleep.appliedCount >= sleepCycleRunner.maxActionsPerCycle;
+      const sweepStillRunning = coreSleep.incremental.sweepComplete === false;
+      const backlogRemains = hitAutoApplyBudget || sweepStillRunning;
+      state.sleepChangeCursor = backlogRemains ? -1 : coreSleep.incremental.changeCursorAfter;
       state.sleepUndoneCount = countUndoneChanges(world);
       sleepCycleRunner.stats.lastIncremental = coreSleep.incremental;
       if (coreSleep.incremental.incremental) {
@@ -8243,11 +8329,27 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     if (coreSleep.appliedCount > 0) {
       cycleActions += coreSleep.appliedCount;
       if (coreSleep.batchId) sleepCycleRunner.stats.lastBatchId = coreSleep.batchId;
-      syncWorldAndPersist({ reindex: true, saveVault: true, saveLexicon: false });
+      stepMutatedVault = true;
+      stepNeedsReindex = true;
     }
 
-    const scanA = runCanonReconciliationScan(observer, role);
-    const staleIds = scanA.proposals
+    const obtainStepReconcileScan = () => {
+      if (world.cards.size > 600 && coreSleep.reconciliation) {
+        state.reconciliationProposals = coreSleep.reconciliation.proposals;
+        state.reconciliationSummary = coreSleep.reconciliation.summary;
+        state.reconciliationLastScanAt = new Date().toISOString();
+        return {
+          ...coreSleep.reconciliation,
+          lastScanAt: state.reconciliationLastScanAt,
+          canUndo: (state.reconcileUndoStack?.length ?? 0) > 0,
+          lastUndoBatchId: state.reconcileUndoStack?.[0]?.batchId ?? null,
+        };
+      }
+      return runCanonReconciliationScan(observer, role);
+    };
+
+    let cachedReconcileScan = obtainStepReconcileScan();
+    const staleIds = cachedReconcileScan.proposals
       .filter((p) => p.kind === 'whisper_fact_check' && p.payload.whisperAction === 'dismiss_resolved')
       .map((p) => p.id);
     if (staleIds.length > 0) {
@@ -8259,7 +8361,10 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       });
       sleepCycleRunner.stats.whispersDismissedStale += staleRes.applied.length;
       cycleActions += staleRes.applied.length;
-      runCanonReconciliationScan(observer, role);
+      if (staleRes.applied.length > 0) {
+        stepMutatedVault = true;
+        cachedReconcileScan = obtainStepReconcileScan();
+      }
     }
 
     if (await sleepCheckpoint('sleep_whisper_queue')) return stoppedStepResult();
@@ -8332,7 +8437,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
             sleepCycleRunner.stats.whispersResolved += 1;
             sleepCycleRunner.stats.consecutiveErrors = 0;
             if (lmRes.status === 'staged_for_review' && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
-              const postStageScan = runCanonReconciliationScan(observer, role);
+              const postStageScan = world.cards.size <= 600 ? runCanonReconciliationScan(observer, role) : cachedReconcileScan;
               const hasConflict = postStageScan.proposals.some(
                 (p) =>
                   p.sourceWhisperId === nextW.id &&
@@ -8342,7 +8447,9 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
               if (!hasConflict && isCleanStagedForAutoPromote(nextW.id) && (capCheck.canCreateSynset || capCheck.canCreateCard)) {
                 const appRes = approveStagedWhisperById(nextW.id, { observer });
                 if (appRes.ok) {
-                  syncWorldAndPersist({ saveVault: appRes.mutatedVault, saveLexicon: appRes.mutatedLexicon });
+                  if (appRes.mutatedVault) stepMutatedVault = true;
+                  if (appRes.mutatedLexicon) stepMutatedLexicon = true;
+                  stepNeedsReindex = true;
                   promotedWhisper = nextW.id;
                   cycleActions += 1;
                   sleepCycleRunner.stats.whispersPromoted = (sleepCycleRunner.stats.whispersPromoted ?? 0) + 1;
@@ -8395,7 +8502,9 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
     if (!promotedWhisper && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
       const capCheck = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
       if (!capCheck.heapExceeded && (capCheck.canCreateSynset || capCheck.canCreateCard)) {
-        const verifyScan = runCanonReconciliationScan(observer, role);
+        const verifyScan = world.cards.size <= 600 && state.stagedWhisperProposals.size > 0
+          ? runCanonReconciliationScan(observer, role)
+          : cachedReconcileScan;
         const conflictWhisperIds = new Set(
           verifyScan.proposals
             .filter((p) => p.sourceWhisperId && (p.kind === 'contradiction_flag' || p.payload.whisperAction === 'repair_hypernym'))
@@ -8408,7 +8517,9 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         if (readyStaged) {
           const appRes = approveStagedWhisperById(readyStaged.id, { observer });
           if (appRes.ok) {
-            syncWorldAndPersist({ saveVault: appRes.mutatedVault, saveLexicon: appRes.mutatedLexicon });
+            if (appRes.mutatedVault) stepMutatedVault = true;
+            if (appRes.mutatedLexicon) stepMutatedLexicon = true;
+            stepNeedsReindex = true;
             promotedWhisper = readyStaged.id;
             sleepCycleRunner.stats.whispersPromoted = (sleepCycleRunner.stats.whispersPromoted ?? 0) + 1;
             cycleActions += 1;
@@ -8432,7 +8543,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         newlyDiscovered = c1.length + c2.length + c3.length + c4.length;
       }
 
-      const finalScan = runCanonReconciliationScan(observer, role);
+      const finalScan = cachedReconcileScan;
       for (const p of finalScan.proposals) {
         if (p.kind !== 'contradiction_flag') continue;
         const cWid = `whisper:contra:${slugifyToken(p.id).slice(0, 64)}`;
@@ -8447,7 +8558,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         newlyContradicted += 1;
       }
       if (newlyDiscovered > 0 || newlyContradicted > 0) {
-        syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+        stepMutatedVault = true;
       }
     }
 
@@ -8494,7 +8605,16 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       sleepCycleRunner.stats.idleCycles = 0;
     }
 
-    const finalScanOut = runCanonReconciliationScan(observer, role);
+    if (stepMutatedVault || stepMutatedLexicon) {
+      syncWorldAndPersist({
+        reindex: stepNeedsReindex && world.cards.size <= 2000,
+        saveVault: stepMutatedVault,
+        saveLexicon: stepMutatedLexicon,
+      });
+    }
+    const finalScanOut = world.cards.size <= 600 && promotedWhisper
+      ? runCanonReconciliationScan(observer, role)
+      : cachedReconcileScan;
     const postWhispers = getActiveParsedWhispers();
     const postDbUsage = currentDbUsage(world);
     const postCapStatus = evaluateDatabaseCapStatus(postDbUsage, sleepCycleRunner.caps);
@@ -8515,14 +8635,29 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       stagedCount: stagedThisStep,
     };
     const stepDurationMs = Date.now() - stepStartMs;
+    const cSum = coreSleep.summary;
+    const incInfo = coreSleep.incremental;
+    const goapPlan = coreSleep.goapPlan ?? null;
+    const appliedActions = coreSleep.proposals
+      .filter((p) => p.applied)
+      .slice(0, 30)
+      .map((p) => ({
+        job: p.job,
+        targetNuid: p.targetNuid ?? null,
+        summary: p.summary,
+        confidenceMilli: p.confidenceMilli,
+      }));
+    const goapOrderNote = goapPlan?.jobOrder?.length ? `, goap=[${goapPlan.jobOrder.join('>')}]` : '';
+    const workBreakdown = `merges=${cSum.duplicatesMerged}, links=${cSum.linksAdded}, tbds=${cSum.tbdsSettled}, conf=${cSum.confidenceRevisedUp + cSum.confidenceRevisedDown}, ctx=${cSum.contextBuilt}, scan=${incInfo?.cardsScanned ?? 0}/${incInfo?.totalActiveCards ?? 0}${goapOrderNote}`;
     pushSleepLog({
       cycle: cycleNum,
       action: stepAction,
-      detail: `${displayState} · applied=${appliedThisStep}, staged=${stagedThisStep}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postQueue.queuedCount}, newWhispers=${newlyDiscovered}, contradictions=${newlyContradicted}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''} (${stepDurationMs}ms)`,
+      detail: `${displayState} · ${workBreakdown}, staged=${stagedThisStep}${dequeuedWhisper ? `, queue#1=${dequeuedWhisper.label}(${dequeuedWhisper.status})` : ''}, remQueue=${postQueue.queuedCount}${promotedWhisper ? `, promoted=${promotedWhisper}` : ''} (${stepDurationMs}ms)`,
     });
     const postStatus = getSleepCycleStatus(postWhispers);
     appendSleepTelemetryEvent({
       eventType: 'sleep_cycle_step',
+      system: 'Sleep Cycle',
       cycle: cycleNum,
       action: stepAction,
       displayState,
@@ -8532,6 +8667,10 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       stagedThisStep,
       hygieneDismissed,
       hygieneCardsRepaired,
+      coreSleepSummary: cSum,
+      goapPlan,
+      appliedActions,
+      incremental: incInfo ?? null,
       dequeuedWhisper,
       promotedWhisper,
       newlyDiscovered,
@@ -8602,6 +8741,58 @@ function buildSleepTelemetryAnalysisReport() {
   const scopedEvents = sleepTelemetryEvents.filter((e) => !e.workspaceId || e.workspaceId === wsId);
   const transducerEvents = scopedEvents.filter((e) => e.eventType === 'lm_transducer');
   const cycleEvents = scopedEvents.filter((e) => e.eventType === 'sleep_cycle_step');
+  const systemActionCounts = {};
+  const recentGoapPlans = [];
+  const recentSystemEvents = [];
+  for (const ev of scopedEvents) {
+    const sysName = String(ev.system || ev.source || ev.eventType || 'Odin');
+    systemActionCounts[sysName] = (systemActionCounts[sysName] ?? 0) + 1;
+    if (recentSystemEvents.length < 40) {
+      recentSystemEvents.push({
+        id: ev.id,
+        timestamp: ev.timestamp,
+        eventType: ev.eventType,
+        system: sysName,
+        stage: ev.stage ?? ev.action ?? ev.outcome ?? ev.trigger ?? 'event',
+        summary:
+          ev.summary ??
+          (ev.eventType === 'sleep_cycle_step'
+            ? `Cycle #${ev.cycle ?? '?'}: merges=${ev.coreSleepSummary?.duplicatesMerged ?? 0}, links=${ev.coreSleepSummary?.linksAdded ?? 0}, tbds=${ev.coreSleepSummary?.tbdsSettled ?? 0}, ctx=${ev.coreSleepSummary?.contextBuilt ?? 0}`
+            : ev.eventType === 'norn_plan'
+              ? `Goal ${ev.goalId || 'none'} -> [${(ev.steps ?? []).join(', ')}]`
+              : ev.eventType === 'heartbeat_tick'
+                ? `Tick #${ev.tick}: agenda=${ev.agendaCount ?? 0}, storylets=${ev.storyletCount ?? 0}, dirty=${ev.dirtySlots ?? 0}`
+                : ev.eventType === 'lm_transducer'
+                  ? `${ev.target || 'term'} -> ${ev.outcome || 'staged'} (${ev.latencyMs ?? 0}ms)`
+                  : String(ev.eventType ?? 'event')),
+        durationMs: ev.durationMs ?? ev.latencyMs ?? null,
+        appliedCount: Array.isArray(ev.appliedActions) ? ev.appliedActions.length : undefined,
+      });
+    }
+    if (recentGoapPlans.length < 15) {
+      if (ev.eventType === 'sleep_cycle_step' && ev.goapPlan) {
+        recentGoapPlans.push({
+          timestamp: ev.timestamp,
+          system: 'Sleep STRIPS/GOAP',
+          cycle: ev.cycle ?? null,
+          goalId: ev.goapPlan.goalId,
+          steps: ev.goapPlan.plannedActionIds ?? [],
+          budgetByJob: ev.goapPlan.budgetByJob ?? {},
+          totalPlanCost: ev.goapPlan.totalPlanCost ?? 0,
+        });
+      } else if (ev.eventType === 'norn_plan') {
+        recentGoapPlans.push({
+          timestamp: ev.timestamp,
+          system: 'Norn GOAP',
+          cycle: null,
+          goalId: ev.goalId ?? null,
+          steps: ev.steps ?? [],
+          affordanceCount: ev.affordanceCount ?? 0,
+          gapCount: ev.gapCount ?? 0,
+        });
+      }
+    }
+  }
 
   const latencies = transducerEvents
     .map((e) => Number(e.latencyMs))
@@ -8770,12 +8961,19 @@ function buildSleepTelemetryAnalysisReport() {
     '',
     '## 4. Sample Quarantined / Deferred Whispers',
     ...(liveDeferredItems.slice(0, 12).map((item) => `- \`${item.whisperId}\` (${item.term}) -> [${item.bucket}] ${item.error}`)),
+    '',
+    '## 5. All-Systems Activity & STRIPS/GOAP Plans',
+    `- Activity Counts: ${Object.entries(systemActionCounts).map(([k, v]) => `${k}:${v}`).join(', ') || 'none'}`,
+    ...(recentGoapPlans.slice(0, 6).map((gp) => `- [${gp.system}] goal=${gp.goalId} steps=[${(gp.steps ?? []).join(' -> ')}]`)),
   ];
 
   return {
     generatedAt: new Date().toISOString(),
     logFilePath: 'data/odin-sleep-telemetry.jsonl',
     totalEventsLogged: sleepTelemetryEvents.length,
+    systemActionCounts,
+    recentGoapPlans,
+    recentSystemEvents,
     runnerStats: sleepStatus.stats,
     lmMutex: sleepStatus.lmMutex,
     queueCounts: {
@@ -13174,6 +13372,181 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const message = String(body.message ?? body.prompt ?? '').trim();
+      if (!message) {
+        sendJson(res, 400, { error: 'message (or prompt) is required.' });
+        return;
+      }
+      const observer = String(body.observer ?? 'creator:odin');
+      const role = String(body.role ?? 'creator');
+      const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
+      if (loopbackUrl && !isLoopbackEndpoint(loopbackUrl)) {
+        sendJson(res, 403, {
+          error: 'Blocked non-loopback endpoint URL (Odin air-gap policy permits 127.0.0.1/localhost/::1 only).',
+        });
+        return;
+      }
+      const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemma3:4b';
+      const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+      const world = state.engine.store.getWorld('default');
+      const core = getSessionCore();
+      const lexicon = getDefaultYggdrasilLexicon();
+      const ledger = ensureBeliefLedger();
+
+      reindexWorldSemantics();
+      const semanticHits = semanticIndex.search(message, 8);
+      const visibleCards = state.engine.queries.card.list({ worldId: 'default', observer, role });
+      const visibleMap = new Map(visibleCards.map((c) => [c.nuid, c]));
+      const focalNuid =
+        body.focalNuid && visibleMap.has(body.focalNuid)
+          ? body.focalNuid
+          : semanticHits.find((h) => visibleMap.has(h.nuid))?.nuid ??
+            visibleCards.find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid ??
+            getFocalNuid(world);
+
+      const loreContext =
+        focalNuid && visibleMap.has(focalNuid)
+          ? core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 }).text
+          : '';
+
+      const orderedPacketCards = [];
+      const seenPacketNuids = new Set();
+      if (focalNuid && visibleMap.has(focalNuid)) {
+        orderedPacketCards.push(visibleMap.get(focalNuid));
+        seenPacketNuids.add(focalNuid);
+      }
+      for (const hit of semanticHits) {
+        if (!seenPacketNuids.has(hit.nuid) && visibleMap.has(hit.nuid)) {
+          orderedPacketCards.push(visibleMap.get(hit.nuid));
+          seenPacketNuids.add(hit.nuid);
+        }
+      }
+      for (const vc of visibleCards) {
+        if (orderedPacketCards.length >= 12) break;
+        if (!seenPacketNuids.has(vc.nuid)) {
+          orderedPacketCards.push(vc);
+          seenPacketNuids.add(vc.nuid);
+        }
+      }
+
+      const openTbdTargets = [];
+      const visibleCardSummaries = orderedPacketCards.map((c) => {
+        const tbdFields = [];
+        for (const [k, v] of Object.entries(c.fields ?? {})) {
+          const valStr = String(v ?? '').trim();
+          if (valStr === '[TBD]' || valStr.toUpperCase() === 'TBD') {
+            tbdFields.push(k);
+            if (openTbdTargets.length < 16) {
+              openTbdTargets.push({ nuid: c.nuid, title: c.title, fieldKey: k });
+            }
+          }
+        }
+        return {
+          nuid: c.nuid,
+          title: c.title,
+          sig: c.sig ?? 'CPT',
+          tbdFields,
+          sourceDocs: cardSourceDocsList(c),
+        };
+      });
+
+      const sealedNuids = [];
+      for (const c of world.cards.values()) {
+        if (!c.deleted && !visibleMap.has(c.nuid)) sealedNuids.push(c.nuid);
+      }
+
+      const knownBeliefs = [];
+      for (const pc of orderedPacketCards) {
+        for (const b of ledger.getEntityBeliefs(pc.title)) {
+          if (knownBeliefs.length >= 20) break;
+          knownBeliefs.push({
+            entity: b.entity,
+            key: b.key,
+            value: String(b.value ?? ''),
+            dominantTier: b.dominantTier,
+            confidenceMilli: b.confidenceMilli,
+            disputed: b.disputed,
+          });
+        }
+      }
+
+      const odinTelemetry = collectChatOdinTelemetry({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        loreContext,
+      });
+
+      const fallbackGroundedAnswer = buildOfflineGroundedReply({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        semanticHits,
+        interceptedQueries: [],
+        loreScriptResult: null,
+        learnedConcept: null,
+        directTaught: null,
+        manualTeachPrompt: null,
+        loreContext,
+        odinTelemetry,
+        abstained: false,
+      });
+
+      const result = await proposeAndVerifyWithLoopback({
+        packet: {
+          prompt: message,
+          observer,
+          role,
+          loreContextText: loreContext,
+          visibleCards: visibleCardSummaries,
+          sealedNuids,
+          synsetGlossary: odinTelemetry.yggdrasilHits ?? [],
+          knownBeliefs,
+          openTbdTargets,
+        },
+        world,
+        lexicon,
+        beliefLedger: ledger,
+        visibleCards,
+        fallbackGroundedAnswer,
+        endpointUrl: loopbackUrl,
+        modelName,
+        apiFormat,
+        temperature: typeof body.temperature === 'number' ? body.temperature : 0.1,
+        maxTokens: typeof body.maxTokens === 'number' ? body.maxTokens : 700,
+        recordModelBeliefs: body.recordModelBeliefs !== false,
+      });
+
+      if (result.refineryRecords.length > 0) {
+        appendTrainingTrajectories(result.refineryRecords);
+        for (const rec of result.refineryRecords) {
+          appendRefineryRecord(rec);
+        }
+      }
+
+      recordTrace(
+        'Neuro-Cognitive LM',
+        result.mode,
+        `Propose-Verify (${result.modelName}, score=${result.verification.groundingScoreMilli}/1000, accepted=${result.verification.acceptedClaims.length}, rejected=${result.verification.rejectedClaims.length}).`,
+      );
+
+      sendJson(res, 200, {
+        ok: true,
+        ...result,
+        recommendedModels: RECOMMENDED_LOCAL_MODELS,
+        trainingTrajectoryCount: state.trainingTrajectories.length,
+        refineryCount: countRefineryRecords(),
+        state: buildStatePayload(observer, role),
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/chat') {
       const startedAt = Date.now();
       const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
@@ -14621,7 +14994,7 @@ const server = http.createServer(async (req, res) => {
         sleepCycleRunner.maxActionsPerCycle = clampInt(
           body.maxActionsPerCycle,
           1,
-          10,
+          40,
           SLEEP_CYCLE_DEFAULTS.defaultMaxActionsPerCycle,
         );
       }

@@ -50,6 +50,7 @@ export interface WorldSnapshot {
     behaviors: Record<EntityId, BehaviorsComponent>;
     worldCore: Record<EntityId, WorldCoreComponent>;
     tags: Record<EntityId, { tags: string[]; maskLow: number; maskHigh: number }>;
+    knowledge?: Record<EntityId, EpistemicKnowledgeComponent>;
   };
 }
 
@@ -621,6 +622,7 @@ export class WorldRegistry {
         behaviors: toRecord(this.behaviorsStore),
         worldCore: toRecord(this.worldCoreStore),
         tags: tagsObj,
+        knowledge: toRecord(this.knowledgeStore),
       },
     };
   }
@@ -662,6 +664,10 @@ export class WorldRegistry {
         });
         this.entityIds.add(k);
       }
+    }
+
+    if (snapshot.components.knowledge) {
+      fromRecord(snapshot.components.knowledge, this.knowledgeStore);
     }
   }
 

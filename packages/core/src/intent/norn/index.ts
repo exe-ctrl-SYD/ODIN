@@ -4,3 +4,4 @@
 export * from './nornEngine';
 export * from './cardAffordances';
 export * from './valkyrieSquadBoard';
+export * from './sleepGoapPlanner';

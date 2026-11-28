@@ -123,7 +123,7 @@ import {
   type LoreTemplateReference,
   type TemplateFieldValidationReport,
 } from '../cards/templateRegistry';
-import { stableJsonStringify } from '../ucs/extractUniversalContainer';
+import { stableJsonStringify } from '../kernel/canonicalJson';
 import {
   InMemoryJournalStore,
   applyJournalEventToWorldState,

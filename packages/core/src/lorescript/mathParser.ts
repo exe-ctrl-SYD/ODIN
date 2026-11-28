@@ -192,19 +192,28 @@ function parseExpressionInternal(
 
         if (args.some((a) => isTbdSentinel(a.value))) return scaledTbd();
 
-        const nums = args.map((a) => a.value);
         const milli = integerMode && args.some((a) => a.milli);
+        const nums = args.map((a) => (milli && !a.milli ? intMul(a.value, FIXED_SCALE) : a.value));
 
         switch (id) {
           case 'floor':
             requireArgs(1);
-            return { value: Math.floor(nums[0]), milli };
+            return {
+              value: milli ? Math.floor(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.floor(nums[0]),
+              milli,
+            };
           case 'ceil':
             requireArgs(1);
-            return { value: Math.ceil(nums[0]), milli };
+            return {
+              value: milli ? Math.ceil(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.ceil(nums[0]),
+              milli,
+            };
           case 'round':
             requireArgs(1);
-            return { value: Math.round(nums[0]), milli };
+            return {
+              value: milli ? Math.round(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.round(nums[0]),
+              milli,
+            };
           case 'abs':
             requireArgs(1);
             return { value: Math.abs(nums[0]), milli };
@@ -363,7 +372,10 @@ function parseExpressionInternal(
         if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
           left = scaledTbd();
         } else if (integerMode) {
-          left = { value: intAdd(left.value, right.value), milli: left.milli || right.milli };
+          const resultMilli = left.milli || right.milli;
+          const lhsVal = resultMilli && !left.milli ? intMul(left.value, FIXED_SCALE) : left.value;
+          const rhsVal = resultMilli && !right.milli ? intMul(right.value, FIXED_SCALE) : right.value;
+          left = { value: intAdd(lhsVal, rhsVal), milli: resultMilli };
         } else {
           left = { value: cleanFloatDrift(left.value + right.value), milli: false };
         }
@@ -372,7 +384,10 @@ function parseExpressionInternal(
         if (isTbdSentinel(left.value) || isTbdSentinel(right.value)) {
           left = scaledTbd();
         } else if (integerMode) {
-          left = { value: intSub(left.value, right.value), milli: left.milli || right.milli };
+          const resultMilli = left.milli || right.milli;
+          const lhsVal = resultMilli && !left.milli ? intMul(left.value, FIXED_SCALE) : left.value;
+          const rhsVal = resultMilli && !right.milli ? intMul(right.value, FIXED_SCALE) : right.value;
+          left = { value: intSub(lhsVal, rhsVal), milli: resultMilli };
         } else {
           left = { value: cleanFloatDrift(left.value - right.value), milli: false };
         }

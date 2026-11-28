@@ -30,10 +30,10 @@ test('3.2 combineSourceEvidence orders source tiers, deduplicates 10 copies of o
     { sourceDoc: 'tavern-gossip.txt', tier: 'rumor', value: 'Secret door' },
   ]);
   const oneTextbook = combineSourceEvidence([
-    { sourceDoc: 'openstax-anatomy.pdf', tier: 'textbook', value: 'Valve closes' },
+    { sourceDoc: 'anatomy-textbook.pdf', tier: 'textbook', value: 'Valve closes' },
   ]);
   const twoTextbooks = combineSourceEvidence([
-    { sourceDoc: 'openstax-anatomy.pdf', tier: 'textbook', value: 'Valve closes' },
+    { sourceDoc: 'anatomy-textbook.pdf', tier: 'textbook', value: 'Valve closes' },
     { sourceDoc: 'guyton-physiology.pdf', tier: 'textbook', value: 'Valve closes' },
   ]);
   assert.ok(twoTextbooks.confidenceMilli > oneTextbook.confidenceMilli);
@@ -84,7 +84,7 @@ test('3.2 combineSourceEvidence orders source tiers, deduplicates 10 copies of o
 
   // Disagreement marks disputed and lowers net confidence
   const contested = combineSourceEvidence([
-    { sourceDoc: 'openstax-anatomy.pdf', tier: 'textbook', value: 'Chamber pressure' },
+    { sourceDoc: 'anatomy-textbook.pdf', tier: 'textbook', value: 'Chamber pressure' },
     { sourceDoc: 'gossip-log.txt', tier: 'rumor', value: 'Chamber pressure', stance: 'contradict' },
   ]);
   assert.equal(contested.disputed, true);
@@ -93,7 +93,7 @@ test('3.2 combineSourceEvidence orders source tiers, deduplicates 10 copies of o
 
   // Kleene conservatism: [TBD] never coerces to 0 or asserted
   const tbdOnly = combineSourceEvidence([
-    { sourceDoc: 'openstax-anatomy.pdf', tier: 'textbook', value: '[TBD]' },
+    { sourceDoc: 'anatomy-textbook.pdf', tier: 'textbook', value: '[TBD]' },
   ]);
   assert.equal(tbdOnly.isTbd, true);
   assert.equal(tbdOnly.tbdSentinel, TBD_SENTINEL);
@@ -101,7 +101,7 @@ test('3.2 combineSourceEvidence orders source tiers, deduplicates 10 copies of o
   assert.equal(tbdOnly.confidenceMilli, 0);
 
   assert.equal(inferSourceTrustTier('arxiv:2401.00001'), 'peer-reviewed');
-  assert.equal(inferSourceTrustTier('openstax-anatomy.txt'), 'textbook');
+  assert.equal(inferSourceTrustTier('anatomy-textbook.txt'), 'textbook');
   assert.equal(inferSourceTrustTier('dockside-rumor.txt'), 'rumor');
   assert.equal(inferSourceTrustTier('model:qwen'), 'model');
 });
@@ -256,7 +256,7 @@ test('3.2 Observatory ingest writes source-weighted beliefs with spans into ledg
   const rumorText = 'Shadow Keep guards ancient blueprints inside the northern valley.';
 
   await server.runIngestion(textbookText, {
-    sourceDoc: 'openstax-anatomy.txt',
+    sourceDoc: 'anatomy-textbook.txt',
     domainPack: 'science',
     sourceTier: 'textbook',
   });
@@ -282,7 +282,7 @@ test('3.2 Observatory ingest writes source-weighted beliefs with spans into ledg
   const identKid = arena.symbols.getKeyId('identity');
   const mitralArenaFact = arena.getFact(mitralEid, identKid);
   assert.equal(mitralArenaFact.confidenceMilli, mitralBelief.confidenceMilli);
-  assert.equal(mitralArenaFact.sourceDoc, 'openstax-anatomy.txt');
+  assert.equal(mitralArenaFact.sourceDoc, 'anatomy-textbook.txt');
   assert.ok(mitralArenaFact.spanStart >= 0 && mitralArenaFact.spanEnd > mitralArenaFact.spanStart);
 
   // Five duplicate copies of the rumor do not raise confidence or independentSourceCount

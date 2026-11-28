@@ -257,6 +257,7 @@ export interface UnifiedCognitiveCore {
 
 export function createUnifiedCognitiveCore(
   options: {
+    arena?: FactArena;
     targetTensionCurveMilli?: readonly number[];
     initialTensionMilli?: number;
     mctsPoolCapacity?: number;
@@ -265,8 +266,8 @@ export function createUnifiedCognitiveCore(
     enableLegacyVttPack?: boolean;
   } = {},
 ): UnifiedCognitiveCore {
-  const symbols = new CognitiveSymbolTable();
-  const arena = new FactArena({ symbols, initialCapacity: options.arenaInitialCapacity ?? 4096 });
+  const arena = options.arena ?? new FactArena({ initialCapacity: options.arenaInitialCapacity ?? 4096 });
+  const symbols = arena.symbols;
   const rete = new LeanReteEngine(symbols);
   const blackboard = new EpistemicBlackboard();
   const bdi = new BdiAgentRuntime();
@@ -294,6 +295,7 @@ export function createUnifiedCognitiveCore(
   const sleepDStarCache: SleepDStarRouteCache = createSleepDStarRouteCache();
   const pendingSleepDirtyEntities = new Set<string>();
   const accumulatedTriples: SpatialRelationshipTriple[] = [];
+  const loadedRspStimuli: Array<{ id: string; deltaPpm: number }> = [];
   const spatialKnownNodes = new Set<string>();
 
   function recordReteDirtySlots(dirty: Int32Array): void {
@@ -470,6 +472,7 @@ export function createUnifiedCognitiveCore(
         }
       }
       if (bundle.rspInitialStimuli.length > 0) {
+        loadedRspStimuli.push(...bundle.rspInitialStimuli);
         rsp.stimulateBatch(bundle.rspInitialStimuli);
       }
       return bundle;
@@ -562,6 +565,10 @@ export function createUnifiedCognitiveCore(
       const world = engine.store.getWorld(worldId);
       topology.clear();
       boundaries.clear();
+      rsp.clear();
+      if (loadedRspStimuli.length > 0) {
+        rsp.stimulateBatch(loadedRspStimuli);
+      }
       accumulatedTriples.length = 0;
       spatialKnownNodes.clear();
       pendingSleepDirtyEntities.clear();
@@ -639,6 +646,19 @@ export function createUnifiedCognitiveCore(
 
     ingestJournalChanges(changes: readonly ChangeLogEntry[]) {
       const dirty = applyJournalChangesToArena(changes, arena);
+      const refToNuid = new Map<string, string>();
+      for (let i = 0; i < symbols.entityCount; i += 1) {
+        const name = symbols.getEntityName(i);
+        if (name) refToNuid.set(name.toLowerCase(), name);
+      }
+      for (const entry of changes) {
+        for (const cd of entry.cardDiffs ?? []) {
+          if (cd.cardAfter && !cd.deletedAfter) {
+            refToNuid.set(cd.cardAfter.nuid.toLowerCase(), cd.cardAfter.nuid);
+            refToNuid.set(cd.cardAfter.title.trim().toLowerCase(), cd.cardAfter.nuid);
+          }
+        }
+      }
       let structuralChange = false;
       let compiledLoreScript = false;
       for (const entry of changes) {
@@ -674,6 +694,7 @@ export function createUnifiedCognitiveCore(
               rete,
               ontology,
               rsp,
+              refToNuid,
             });
             compiledLoreScript = true;
             structuralChange = true;
@@ -788,7 +809,7 @@ export function createUnifiedCognitiveCore(
         injectModulationIntoArena(arena, eid, rspModulation);
       }
 
-      const dirty = arena.consumeDirtySlots();
+      const dirty = isReadOnly ? new Int32Array(0) : arena.consumeDirtySlots();
       if (dirty.length > 0) {
         rete.syncFromArenaDeltas(arena, dirty);
       }
@@ -805,12 +826,14 @@ export function createUnifiedCognitiveCore(
         role: opts.role,
       });
 
-      bdi.observeFromCanon(
-        opts.observer,
-        opts.world,
-        { observer: opts.observer, role: opts.role },
-        opts.tick,
-      );
+      if (!isReadOnly || (opts.drives && opts.goal)) {
+        bdi.observeFromCanon(
+          opts.observer,
+          opts.world,
+          { observer: opts.observer, role: opts.role },
+          opts.tick,
+        );
+      }
 
       const fuzzyEvaluation =
         fuzzyRules.length > 0 ? evaluateFuzzyRuleSet(fuzzyRules, arena, eid) : null;

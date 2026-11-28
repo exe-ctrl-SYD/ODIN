@@ -1,5 +1,5 @@
 ODIN — Neuro-Cognitive Contextual Language Model Core
-Copyright 2026 Syd / ODIN Contributors
+Copyright 2026 Syd
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -8,14 +8,22 @@ You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2
 Third-Party & Fixture Attributions
 ----------------------------------
 
-1. OpenStax Psychology 2e (Optional Local Test Fixture — Not Distributed in Repository)
-   Source: https://openstax.org/details/books/psychology-2e
-   Access for free at openstax.org.
-   License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
-   This repository does not redistribute OpenStax Psychology 2e text or derived vaults;
-   local evaluation scripts (`scripts/build-openstax-vault.mjs`, `scripts/check-openstax-quality.mjs`)
-   read a user-fetched local copy from the gitignored `fixtures/openstax-psychology-2e/` directory.
-   Keep the CC BY-NC-SA 4.0 attribution ("Access for free at openstax.org.") with any local copy.
+1. Tracery
+   Author: Kate Compton (GalaxyKate)
+   Source: https://github.com/galaxykate/tracery (http://www.tracery.io)
+   License: Apache License, Version 2.0
+   Note: `@workspace/linguistics` (`packages/linguistics/src/traceryEngine.ts`) implements a
+   clean-room, deterministic SplitMix64 TypeScript grammar engine compatible with Tracery's
+   grammar syntax, `#symbol#` expansion, and surface modifiers (`.capitalize`, `.s`, `.a`, `.ed`).
 
-2. The Count of Monte Cristo Excerpt (`packages/linguistics/fixtures/monte-cristo-opening.txt`)
+2. textacy
+   Author: Burton DeWilde
+   Source: https://github.com/bdewilde/textacy
+   License: Apache License, Version 2.0
+   Note: `@workspace/linguistics` (`packages/linguistics/src/textacyProseEngine.ts`) implements a
+   clean-room, zero-dependency TypeScript prose analysis engine inspired by textacy's information
+   extraction patterns (POS tagging, noun chunks, SVO triples, direct quotations, and SGRank-style
+   keyterm extraction).
+
+3. The Count of Monte Cristo Excerpt (`packages/linguistics/fixtures/monte-cristo-opening.txt`)
    Excerpt from *The Count of Monte Cristo* (Alexandre Dumas, 1844) — Public Domain.
