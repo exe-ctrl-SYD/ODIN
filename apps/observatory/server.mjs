@@ -128,8 +128,11 @@ import {
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
+  RECOMMENDED_LOCAL_MODELS,
   probeLoopbackEndpoint,
+  proposeAndVerifyWithLoopback,
   resolvePronounCoreferences,
+  verifyLmCognitiveProposal,
   resolveTemplateFieldGapWithLoopback,
   runNeuroCognitiveGraphWalk,
   segmentProseSentences,
@@ -13171,6 +13174,181 @@ const server = http.createServer(async (req, res) => {
           state: buildStatePayload(observer, role),
         });
       }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
+      const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+      const message = String(body.message ?? body.prompt ?? '').trim();
+      if (!message) {
+        sendJson(res, 400, { error: 'message (or prompt) is required.' });
+        return;
+      }
+      const observer = String(body.observer ?? 'creator:odin');
+      const role = String(body.role ?? 'creator');
+      const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
+      if (loopbackUrl && !isLoopbackEndpoint(loopbackUrl)) {
+        sendJson(res, 403, {
+          error: 'Blocked non-loopback endpoint URL (Odin air-gap policy permits 127.0.0.1/localhost/::1 only).',
+        });
+        return;
+      }
+      const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemma3:4b';
+      const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+      const world = state.engine.store.getWorld('default');
+      const core = getSessionCore();
+      const lexicon = getDefaultYggdrasilLexicon();
+      const ledger = ensureBeliefLedger();
+
+      reindexWorldSemantics();
+      const semanticHits = semanticIndex.search(message, 8);
+      const visibleCards = state.engine.queries.card.list({ worldId: 'default', observer, role });
+      const visibleMap = new Map(visibleCards.map((c) => [c.nuid, c]));
+      const focalNuid =
+        body.focalNuid && visibleMap.has(body.focalNuid)
+          ? body.focalNuid
+          : semanticHits.find((h) => visibleMap.has(h.nuid))?.nuid ??
+            visibleCards.find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid ??
+            getFocalNuid(world);
+
+      const loreContext =
+        focalNuid && visibleMap.has(focalNuid)
+          ? core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 }).text
+          : '';
+
+      const orderedPacketCards = [];
+      const seenPacketNuids = new Set();
+      if (focalNuid && visibleMap.has(focalNuid)) {
+        orderedPacketCards.push(visibleMap.get(focalNuid));
+        seenPacketNuids.add(focalNuid);
+      }
+      for (const hit of semanticHits) {
+        if (!seenPacketNuids.has(hit.nuid) && visibleMap.has(hit.nuid)) {
+          orderedPacketCards.push(visibleMap.get(hit.nuid));
+          seenPacketNuids.add(hit.nuid);
+        }
+      }
+      for (const vc of visibleCards) {
+        if (orderedPacketCards.length >= 12) break;
+        if (!seenPacketNuids.has(vc.nuid)) {
+          orderedPacketCards.push(vc);
+          seenPacketNuids.add(vc.nuid);
+        }
+      }
+
+      const openTbdTargets = [];
+      const visibleCardSummaries = orderedPacketCards.map((c) => {
+        const tbdFields = [];
+        for (const [k, v] of Object.entries(c.fields ?? {})) {
+          const valStr = String(v ?? '').trim();
+          if (valStr === '[TBD]' || valStr.toUpperCase() === 'TBD') {
+            tbdFields.push(k);
+            if (openTbdTargets.length < 16) {
+              openTbdTargets.push({ nuid: c.nuid, title: c.title, fieldKey: k });
+            }
+          }
+        }
+        return {
+          nuid: c.nuid,
+          title: c.title,
+          sig: c.sig ?? 'CPT',
+          tbdFields,
+          sourceDocs: cardSourceDocsList(c),
+        };
+      });
+
+      const sealedNuids = [];
+      for (const c of world.cards.values()) {
+        if (!c.deleted && !visibleMap.has(c.nuid)) sealedNuids.push(c.nuid);
+      }
+
+      const knownBeliefs = [];
+      for (const pc of orderedPacketCards) {
+        for (const b of ledger.getEntityBeliefs(pc.title)) {
+          if (knownBeliefs.length >= 20) break;
+          knownBeliefs.push({
+            entity: b.entity,
+            key: b.key,
+            value: String(b.value ?? ''),
+            dominantTier: b.dominantTier,
+            confidenceMilli: b.confidenceMilli,
+            disputed: b.disputed,
+          });
+        }
+      }
+
+      const odinTelemetry = collectChatOdinTelemetry({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        loreContext,
+      });
+
+      const fallbackGroundedAnswer = buildOfflineGroundedReply({
+        message,
+        world,
+        observer,
+        role,
+        focalNuid,
+        semanticHits,
+        interceptedQueries: [],
+        loreScriptResult: null,
+        learnedConcept: null,
+        directTaught: null,
+        manualTeachPrompt: null,
+        loreContext,
+        odinTelemetry,
+        abstained: false,
+      });
+
+      const result = await proposeAndVerifyWithLoopback({
+        packet: {
+          prompt: message,
+          observer,
+          role,
+          loreContextText: loreContext,
+          visibleCards: visibleCardSummaries,
+          sealedNuids,
+          synsetGlossary: odinTelemetry.yggdrasilHits ?? [],
+          knownBeliefs,
+          openTbdTargets,
+        },
+        world,
+        lexicon,
+        beliefLedger: ledger,
+        visibleCards,
+        fallbackGroundedAnswer,
+        endpointUrl: loopbackUrl,
+        modelName,
+        apiFormat,
+        temperature: typeof body.temperature === 'number' ? body.temperature : 0.1,
+        maxTokens: typeof body.maxTokens === 'number' ? body.maxTokens : 700,
+        recordModelBeliefs: body.recordModelBeliefs !== false,
+      });
+
+      if (result.refineryRecords.length > 0) {
+        appendTrainingTrajectories(result.refineryRecords);
+        for (const rec of result.refineryRecords) {
+          appendRefineryRecord(rec);
+        }
+      }
+
+      recordTrace(
+        'Neuro-Cognitive LM',
+        result.mode,
+        `Propose-Verify (${result.modelName}, score=${result.verification.groundingScoreMilli}/1000, accepted=${result.verification.acceptedClaims.length}, rejected=${result.verification.rejectedClaims.length}).`,
+      );
+
+      sendJson(res, 200, {
+        ok: true,
+        ...result,
+        recommendedModels: RECOMMENDED_LOCAL_MODELS,
+        trainingTrajectoryCount: state.trainingTrajectories.length,
+        refineryCount: countRefineryRecords(),
+        state: buildStatePayload(observer, role),
+      });
       return;
     }
 

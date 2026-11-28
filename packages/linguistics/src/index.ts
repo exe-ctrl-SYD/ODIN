@@ -6,6 +6,7 @@ export * from './languageDiscovery';
 export * from './traceryEngine';
 export * from './tokenMetrics';
 export * from './localModelBridge';
+export * from './neuroCognitiveBridge';
 export * from './semanticIndex';
 export * from './cognitiveBenchmarks';
 export * from './odinBenchmarks';
