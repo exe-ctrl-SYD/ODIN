@@ -201,6 +201,8 @@ export interface SleepIncrementalTelemetry {
   changeCursorBefore: number;
   changeCursorAfter: number;
   shortCircuitedIdle: boolean;
+  sweepOffsetNext?: number;
+  sweepComplete?: boolean;
   dstarHubNuid: string | null;
   dstarRoutesChecked: number;
   dstarRepairsRun: number;
@@ -232,6 +234,8 @@ export interface SleepCycleStepInput {
   incremental?: boolean;
   maxHops?: number;
   maxNeighborhood?: number;
+  maxFullScanBatch?: number;
+  sweepOffset?: number;
   dstarCache?: SleepDStarRouteCache;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
@@ -2055,8 +2059,29 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     return out;
   };
 
+  let fullScanBatchCards: CoreCardRecord[] | null = null;
+  let fullScanBatchNuidSet: Set<string> | null = null;
+  let sweepOffsetNext = 0;
+  let sweepComplete = true;
+  if (dirtyInfo.fullScan && input.maxFullScanBatch && input.maxFullScanBatch > 0 && totalActiveCards > input.maxFullScanBatch) {
+    const allWorking = listActiveWorkingCards();
+    const batchLen = Math.min(allWorking.length, Math.max(25, Math.trunc(input.maxFullScanBatch)));
+    const rawOffset = Math.max(0, Math.trunc(input.sweepOffset ?? 0));
+    const startIdx = allWorking.length > 0 ? rawOffset % allWorking.length : 0;
+    const picked: CoreCardRecord[] = [];
+    for (let k = 0; k < batchLen; k += 1) {
+      picked.push(allWorking[(startIdx + k) % allWorking.length]);
+    }
+    fullScanBatchCards = picked;
+    fullScanBatchNuidSet = new Set(picked.map((c) => c.nuid));
+    sweepOffsetNext = allWorking.length > 0 ? (startIdx + batchLen) % allWorking.length : 0;
+    sweepComplete = startIdx + batchLen >= allWorking.length;
+  }
+
   const listScopedWorkingCards = (): CoreCardRecord[] => {
-    if (dirtyInfo.fullScan) return listActiveWorkingCards();
+    if (dirtyInfo.fullScan) {
+      return fullScanBatchCards ?? listActiveWorkingCards();
+    }
     const out: CoreCardRecord[] = [];
     for (const nuid of scopeNuidSet) {
       const c = world.cards.get(nuid);
@@ -2106,68 +2131,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     return executed;
   };
 
-  // ── Job 1: Build Context ───────────────────────────────────────────────────
-  // Reserve at most ~1/3 of the cycle budget for metadata indexing so discovery, merging, linking, and revision always make progress in Cycle 1.
-  let contextBudget = Math.max(2, Math.ceil(actionBudget / 3));
-  let job1Staged = 0;
-  for (const card of listScopedWorkingCards()) {
-    if (canApply && contextBudget <= 0) break;
-    if (!canApply && job1Staged >= maxStagedPerStage) break;
-    const neighborLabels: string[] = [];
-    for (const link of incidentLinks.get(card.nuid) ?? []) {
-      if (link.sourceNuid === card.nuid) {
-        const tgt = world.cards.get(link.targetNuid);
-        if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
-          neighborLabels.push(`${link.relationshipType}:${tgt.title}`);
-        }
-      } else if (link.targetNuid === card.nuid) {
-        const src = world.cards.get(link.sourceNuid);
-        if (src && !src.deleted && !isColdStorageCard(src)) {
-          neighborLabels.push(`${src.title}:${link.relationshipType}`);
-        }
-      }
-      if (neighborLabels.length >= 6) break;
-    }
-    const cues = extractContextCues(cardReadableProse(card), card.title, 8);
-    const cuesStr = cues.join(', ');
-    const summaryStr = `${card.title} (${card.sig})${cuesStr ? ` | cues: ${cuesStr}` : ''}${neighborLabels.length ? ` | links: ${neighborLabels.join(', ')}` : ''}`;
-    const prevCues = String(card.fields?.sleep_context_cues ?? '');
-    const prevSummary = String(card.fields?.sleep_context_summary ?? '');
-    if ((cuesStr || neighborLabels.length > 0) && (prevCues !== cuesStr || prevSummary !== summaryStr)) {
-      const ok = tryApply(
-        {
-          id: `ctx:${card.nuid}`,
-          job: 'build_context',
-          confidenceMilli: 920,
-          summary: `Build context index for "${card.title}"`,
-          targetNuid: card.nuid,
-          safeToAutoApply: true,
-          detail: { cues: cuesStr, links: neighborLabels.length },
-        },
-        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
-        () => {
-          engine.commands.card.update({
-            worldId,
-            actor: observer,
-            nuid: card.nuid,
-            batchId: batchId!,
-            mode: 'discovery',
-            patch: {
-              fields: {
-                sleep_context_cues: cuesStr,
-                sleep_context_summary: summaryStr,
-              },
-            },
-          });
-          summary.contextBuilt += 1;
-          contextBudget -= 1;
-          return true;
-        },
-      );
-      if (!canApply) job1Staged += 1;
-      if (canApply && !ok && remainingBudget <= 0) break;
-    }
-  }
+  // Real consolidation runs first: Job 2 Discover/TBD, Job 3 Merge/Cold, Job 4 Link, Job 5 Confidence;
+  // Job 1 (build_context metadata indexing) runs afterward on leftover budget so metadata never starves real work.
 
   // ── Job 2: Discover Cards & Settle [TBD] Placeholders ─────────────────────
   const activeBeforeDiscover = listScopedWorkingCards();
@@ -2797,7 +2762,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const activeForLinking = listScopedWorkingCards();
   let visibleCardsForReconcile: CoreCardRecord[];
   let linksForReconcile: readonly CoreLinkRecord[];
-  if (dirtyInfo.fullScan) {
+  if (dirtyInfo.fullScan && fullScanBatchCards && fullScanBatchNuidSet) {
+    visibleCardsForReconcile = activeForLinking;
+    const scopedLinksList: CoreLinkRecord[] = [];
+    const seenScopedLinkIds = new Set<string>();
+    for (const nuid of fullScanBatchNuidSet) {
+      for (const lnk of incidentLinks.get(nuid) ?? []) {
+        if (seenScopedLinkIds.has(lnk.id)) continue;
+        seenScopedLinkIds.add(lnk.id);
+        scopedLinksList.push(lnk);
+      }
+    }
+    linksForReconcile = scopedLinksList;
+  } else if (dirtyInfo.fullScan) {
     visibleCardsForReconcile = engine.queries.card
       .list({ worldId, observer, role })
       .filter((c) => !isColdStorageCard(c) && !isSystemProtectedCard(c));
@@ -3045,7 +3022,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           axis,
           isBidirectional: false,
         };
-          engine.commands.link.create({
+        engine.commands.link.create({
           worldId,
           actor: observer,
           batchId: batchId!,
@@ -3508,6 +3485,70 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     if (!canApply) job5Staged += 1;
   }
 
+  // ── Job 1 (Deferred): Build Context Metadata Indexing on Remaining Budget ─
+  let contextBudget = canApply
+    ? Math.min(remainingBudget, Math.max(1, Math.ceil(actionBudget / 4)))
+    : maxStagedPerStage;
+  let job1Staged = 0;
+  for (const card of listScopedWorkingCards()) {
+    if (canApply && (remainingBudget <= 0 || contextBudget <= 0)) break;
+    if (!canApply && job1Staged >= maxStagedPerStage) break;
+    const neighborLabels: string[] = [];
+    for (const link of incidentLinks.get(card.nuid) ?? []) {
+      if (link.sourceNuid === card.nuid) {
+        const tgt = world.cards.get(link.targetNuid);
+        if (tgt && !tgt.deleted && !isColdStorageCard(tgt)) {
+          neighborLabels.push(`${link.relationshipType}:${tgt.title}`);
+        }
+      } else if (link.targetNuid === card.nuid) {
+        const src = world.cards.get(link.sourceNuid);
+        if (src && !src.deleted && !isColdStorageCard(src)) {
+          neighborLabels.push(`${src.title}:${link.relationshipType}`);
+        }
+      }
+      if (neighborLabels.length >= 6) break;
+    }
+    const cues = extractContextCues(cardReadableProse(card), card.title, 8);
+    const cuesStr = cues.join(', ');
+    const summaryStr = `${card.title} (${card.sig})${cuesStr ? ` | cues: ${cuesStr}` : ''}${neighborLabels.length ? ` | links: ${neighborLabels.join(', ')}` : ''}`;
+    const prevCues = String(card.fields?.sleep_context_cues ?? '');
+    const prevSummary = String(card.fields?.sleep_context_summary ?? '');
+    if ((cuesStr || neighborLabels.length > 0) && (prevCues !== cuesStr || prevSummary !== summaryStr)) {
+      const ok = tryApply(
+        {
+          id: `ctx:${card.nuid}`,
+          job: 'build_context',
+          confidenceMilli: 920,
+          summary: `Build context index for "${card.title}"`,
+          targetNuid: card.nuid,
+          safeToAutoApply: true,
+          detail: { cues: cuesStr, links: neighborLabels.length },
+        },
+        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              fields: {
+                sleep_context_cues: cuesStr,
+                sleep_context_summary: summaryStr,
+              },
+            },
+          });
+          summary.contextBuilt += 1;
+          contextBudget -= 1;
+          return true;
+        },
+      );
+      if (!canApply) job1Staged += 1;
+      if (canApply && !ok && remainingBudget <= 0) break;
+    }
+  }
+
   let dstarOrigins = Array.from(stepDirtyNuids);
   if (dstarOrigins.length === 0 && dirtyInfo.fullScan && input.dstarCache && world.links.length > 0) {
     for (const c of listScopedWorkingCards()) {
@@ -3519,15 +3560,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const dstarReport =
     dstarOrigins.length > 0 || stepChangedLinkIds.size > 0
       ? repairHubRoutesWithDStarLite({
-          cards: world.cards,
-          links: world.links,
-          dirtyNuids: dstarOrigins,
-          changedLinkIds: Array.from(stepChangedLinkIds),
-          incidentLinks,
-          cache: input.dstarCache,
-          maxRoutes: 4,
-          maxSubgraphNodes: 160,
-        })
+        cards: world.cards,
+        links: world.links,
+        dirtyNuids: dstarOrigins,
+        changedLinkIds: Array.from(stepChangedLinkIds),
+        incidentLinks,
+        cache: input.dstarCache,
+        maxRoutes: 4,
+        maxSubgraphNodes: 160,
+      })
       : null;
 
   const postSchedule = computeAdaptiveSleepSchedule({
@@ -3543,7 +3584,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const stagedCount = proposals.filter((p) => !p.applied && !p.blockedByImmune).length;
   const blockedCount = proposals.filter((p) => p.blockedByImmune).length;
   const cardsScanned = dirtyInfo.fullScan
-    ? totalActiveCards
+    ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
     : Math.min(totalActiveCards, scopeNuidSet.size);
 
   return {
@@ -3564,11 +3605,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       fullScan: dirtyInfo.fullScan,
       cardsScanned,
       dirtyCardCount: stepDirtyNuids.size,
-      neighborhoodCardCount: dirtyInfo.fullScan ? totalActiveCards : scopeNuidSet.size,
+      neighborhoodCardCount: dirtyInfo.fullScan
+        ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
+        : scopeNuidSet.size,
       changedLinkCount: stepChangedLinkIds.size,
       changeCursorBefore: dirtyInfo.changeCursorBefore,
       changeCursorAfter: world.changes.length,
       shortCircuitedIdle: false,
+      sweepOffsetNext,
+      sweepComplete,
       dstarHubNuid: dstarReport?.hubNuid ?? input.dstarCache?.hubNuid ?? null,
       dstarRoutesChecked: dstarReport?.routesChecked ?? 0,
       dstarRepairsRun: dstarReport?.repairedRoutes ?? 0,
@@ -3626,10 +3671,10 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
       dstarCache: sharedDStarCache,
       ...(incrementalEnabled
         ? {
-            incremental: true,
-            ...(incrementalCursor !== undefined ? { sinceChangeCursor: incrementalCursor } : {}),
-            ...(i > 0 ? { dirtyNuids: undefined, changedLinkIds: undefined, reteDirtyEntityNames: undefined } : {}),
-          }
+          incremental: true,
+          ...(incrementalCursor !== undefined ? { sinceChangeCursor: incrementalCursor } : {}),
+          ...(i > 0 ? { dirtyNuids: undefined, changedLinkIds: undefined, reteDirtyEntityNames: undefined } : {}),
+        }
         : {}),
     });
     if (incrementalEnabled) {
