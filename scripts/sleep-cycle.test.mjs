@@ -244,8 +244,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '500',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych | neuro-history',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook | neuro-history',
         source_start: '10',
         source_end: '90',
         mention_count: '3',
@@ -262,8 +262,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '520',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook',
       },
     },
     {
@@ -274,7 +274,7 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       type: 'CPT',
       tags: ['ingested'],
       content: 'Derived reference to Pavlov in conditioning studies.',
-      fields: { status: 'provisional', confidence_milli: '450', source_doc: 'openstax-psych' },
+      fields: { status: 'provisional', confidence_milli: '450', source_doc: 'psychology-textbook' },
     },
     {
       id: 13,
@@ -287,8 +287,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '520',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook',
         source_start: '120',
         source_end: '210',
       },
@@ -304,8 +304,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '540',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook',
       },
     },
     {
@@ -316,7 +316,7 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       type: 'CPT',
       tags: ['ingested'],
       content: 'Classical Conditioning pairs a neutral stimulus with an unconditioned stimulus.',
-      fields: { status: 'provisional', confidence_milli: '500', source_doc: 'openstax-psych' },
+      fields: { status: 'provisional', confidence_milli: '500', source_doc: 'psychology-textbook' },
     },
     {
       id: 16,
@@ -326,7 +326,7 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       type: 'CPT',
       tags: ['ingested'],
       content: 'Classical Conditioning creates learned stimulus-response associations.',
-      fields: { status: 'provisional', confidence_milli: '500', source_doc: 'openstax-psych' },
+      fields: { status: 'provisional', confidence_milli: '500', source_doc: 'psychology-textbook' },
     },
     {
       id: 17,
@@ -339,8 +339,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '540',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook',
         source_start: '300',
         source_end: '360',
       },
@@ -356,8 +356,8 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       fields: {
         status: 'provisional',
         confidence_milli: '510',
-        source_doc: 'openstax-psych',
-        source_docs: 'openstax-psych',
+        source_doc: 'psychology-textbook',
+        source_docs: 'psychology-textbook',
       },
     },
     {
@@ -399,7 +399,7 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
       type: 'CPT',
       tags: ['tbd'],
       content: 'Synapse Bridge connects axon terminals to postsynaptic dendrites during signaling.',
-      fields: { status: 'tbd', confidence_milli: '250', source_doc: 'openstax-psych' },
+      fields: { status: 'tbd', confidence_milli: '250', source_doc: 'psychology-textbook' },
     },
     {
       id: 22,
@@ -469,7 +469,7 @@ test('core 5-job sleep cycle handles PR #3 leftovers, confidence up/down with Fa
   arena.setSymbol(pavId, statusKeyId, 'provisional', {
     confidenceMilli: 500,
     status: FactStatus.PROVISIONAL,
-    sourceDoc: 'openstax-psych',
+    sourceDoc: 'psychology-textbook',
   });
 
   // First test stage-review makes zero mutations while flagging candidates

@@ -213,7 +213,7 @@ export function inferSourceTrustTier(
   if (/\b(?:arxiv|doi|journal|paper|peer[-_\s]?reviewed|nature|lancet|nejm|pubmed|proceedings|neurips|icml|acl)\b/.test(clean)) {
     return 'peer-reviewed';
   }
-  if (/\b(?:textbook|openstax|anatomy|physiology|psychology|biology|chemistry|physics|handbook|manual|encyclopedia|lecture)\b/.test(clean)) {
+  if (/\b(?:textbook|anatomy|physiology|psychology|biology|chemistry|physics|handbook|manual|encyclopedia|lecture)\b/.test(clean)) {
     return 'textbook';
   }
   if (/\b(?:report|brief|whitepaper|audit|memo|dispatch|bulletin|article|news)\b/.test(clean)) {

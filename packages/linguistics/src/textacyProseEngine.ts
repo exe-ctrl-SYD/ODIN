@@ -539,7 +539,7 @@ const TRAILING_DANGLING_CONNECTORS = new Set([
 ]);
 
 const CREDIT_BOILERPLATE_RE =
-  /\b(?:photo\s+credits?|image\s+credits?|illustration\s+credits?|credits?\s*:|creative\s+commons|cc\s+by(?:-nc|-sa|-nd)*|all\s+rights\s+reserved|licensed\s+under|modification\s+of\s+work|contributing\s+authors?|openstax|isbn|issn|copyright)\b/i;
+  /\b(?:photo\s+credits?|image\s+credits?|illustration\s+credits?|credits?\s*:|creative\s+commons|cc\s+by(?:-nc|-sa|-nd)*|all\s+rights\s+reserved|licensed\s+under|modification\s+of\s+work|contributing\s+authors?|isbn|issn|copyright)\b/i;
 
 function isDanglingOrVerbFragment(words: string[], closedGrammar: ClosedClassGrammarSets): boolean {
   if (words.length < 2) return false;
@@ -607,10 +607,8 @@ function paragraphLines(para: string): string[] {
 export function isFurnitureLine(line: string): boolean {
   const t = line.replace(/^\u000c+/, '').trim();
   if (!t) return true;
-  if (/^access for free at openstax\.org\b/i.test(t)) return true;
   if (/^psychology\s*2e$/i.test(t)) return true;
   if (/^anatomy\s+(?:and|&)\s+physiology(?:\s+\d+e)?$/i.test(t)) return true;
-  if (/^openstax$/i.test(t)) return true;
   if (/^arXiv:\s*\d{4}\.\d{4,5}/i.test(t)) return true;
   if (/^(?:preprint|under review|published as a conference paper|proceedings of|permission to make digital|copyright\b)/i.test(t)) return true;
   if (/^(?:photo|image|figure|illustration|cover|art)\s+credits?\b/i.test(t)) return true;
@@ -2009,7 +2007,7 @@ const CONCEPT_NAME_WORDS = new Set([
 
 const TEXTBOOK_FURNITURE_TITLES = new Set([
   'figure', 'table', 'key terms', 'review questions', 'psychology 2e', 'chapter outline',
-  'index', 'openstax', 'learning objectives', 'summary', 'critical thinking', 'glossary',
+  'index', 'learning objectives', 'summary', 'critical thinking', 'glossary',
   'references', 'introduction', 'preface', 'everyday connection', 'what do you think',
   'link to learning', 'dig deeper', 'personal application questions',
   'arxiv', 'preprint', 'proceedings', 'appendix', 'acknowledgments', 'acknowledgements',

@@ -173,7 +173,7 @@ export function resolveDomainPack(hint?: {
 
   const probe = `${hint?.subject ?? ''} ${hint?.sourceDoc ?? ''}`.trim();
   if (
-    /\b(?:science|anatomy|physiology|biology|psychology|medicine|medical|chemistry|physics|neuroscience|textbook|clinical|journal|openstax|ecology|botany|genetics|biochemistry|pathology|pharmacology)\b/i.test(
+    /\b(?:science|anatomy|physiology|biology|psychology|medicine|medical|chemistry|physics|neuroscience|textbook|clinical|journal|ecology|botany|genetics|biochemistry|pathology|pharmacology)\b/i.test(
       probe,
     )
   ) {
