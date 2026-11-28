@@ -3537,6 +3537,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             spanStart: primarySpanStart,
             spanEnd: primarySpanEnd,
           });
+          if (freshCard.title && input.beliefLedger.getBelief(freshCard.title, 'identity')) {
+            input.beliefLedger.syncRevisionFromSleep({
+              entity: freshCard.title,
+              key: 'identity',
+              value: freshCard.title,
+              confidenceMilli: nextConf,
+              status: stVal,
+              sourceDoc: uniqueDocs[0] ?? '',
+              sourceTier: nextTier,
+              spanStart: primarySpanStart,
+              spanEnd: primarySpanEnd,
+            });
+          }
         }
         if (direction === 'up') summary.confidenceRevisedUp += 1;
         else summary.confidenceRevisedDown += 1;

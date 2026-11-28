@@ -10,6 +10,7 @@ import {
   validateCardFieldsAgainstTemplate,
 } from '../cards/templateRegistry';
 import { FIXED_SCALE } from '../kernel/fixedMath';
+import { canonicalizeJson, stableJsonStringify } from '../kernel/canonicalJson';
 import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
 import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
 import type {
@@ -578,10 +579,14 @@ export function extractCognitiveNode(
   const rawId = card.id ?? card.nuid ?? fields.nexus_uid ?? fields.nuid ?? card.title ?? 'UNKN';
   const safeId: string | number =
     typeof rawId === 'string' || typeof rawId === 'number' ? rawId : String(rawId);
+  const title = String(card.title || fields.name || safeId || 'Untitled');
   const nuidCandidate = String(
-    card.nuid || fields.nexus_uid || fields.nuid || (tryParseUID(String(rawId)) ? rawId : '') || getNexusUID(String(rawId)),
+    card.nuid ||
+      fields.nexus_uid ||
+      fields.nuid ||
+      (tryParseUID(String(rawId)) ? rawId : '') ||
+      getNexusUID({ id: safeId, type: sig, title, fields }),
   );
-  const title = String(card.title || fields.name || nuidCandidate);
   const loreText = typeof card.content === 'string' ? card.content : '';
 
   const evalRes = loreText ? evaluateLoreScript(loreText) : null;
@@ -1117,21 +1122,7 @@ export function extractCognitiveNode(
 /**
  * Computes a fast deterministic 32-bit hash checksum for container state integrity.
  */
-function canonicalizeJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeJson);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, nested]) => [key, canonicalizeJson(nested)]),
-    );
-  }
-  return value;
-}
-
-export function stableJsonStringify(value: unknown, space?: number): string {
-  return JSON.stringify(canonicalizeJson(value), null, space);
-}
+export { canonicalizeJson, stableJsonStringify };
 
 export function computeContainerChecksum(container: UniversalContainer): string {
   const json = stableJsonStringify(container);

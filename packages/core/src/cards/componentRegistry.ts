@@ -98,24 +98,30 @@ const componentsById = new Map<string, CatalogV2ComponentDef>();
 const componentsByLowerRef = new Map<string, CatalogV2ComponentDef>();
 const fieldOwnerByKey = new Map<string, { componentId: string; field: CatalogV2FieldDef }>();
 const fieldByPathLower = new Map<string, { componentId: string; field: CatalogV2FieldDef }>();
+let componentIndicesReady = false;
 
-for (const comp of CATALOG_V2.components) {
-  componentsById.set(comp.id, comp);
-  componentsByLowerRef.set(comp.id.toLowerCase(), comp);
-  componentsByLowerRef.set(comp.shortName.toLowerCase(), comp);
-  componentsByLowerRef.set(comp.name.toLowerCase(), comp);
-  for (const field of comp.fields) {
-    fieldOwnerByKey.set(field.key.toLowerCase(), { componentId: comp.id, field });
-    if (field.path) {
-      fieldByPathLower.set(field.path.toLowerCase(), { componentId: comp.id, field });
-      if (!fieldOwnerByKey.has(field.path.toLowerCase())) {
-        fieldOwnerByKey.set(field.path.toLowerCase(), { componentId: comp.id, field });
+function ensureComponentIndices(): void {
+  if (componentIndicesReady) return;
+  componentIndicesReady = true;
+  for (const comp of CATALOG_V2.components) {
+    componentsById.set(comp.id, comp);
+    componentsByLowerRef.set(comp.id.toLowerCase(), comp);
+    componentsByLowerRef.set(comp.shortName.toLowerCase(), comp);
+    componentsByLowerRef.set(comp.name.toLowerCase(), comp);
+    for (const field of comp.fields) {
+      fieldOwnerByKey.set(field.key.toLowerCase(), { componentId: comp.id, field });
+      if (field.path) {
+        fieldByPathLower.set(field.path.toLowerCase(), { componentId: comp.id, field });
+        if (!fieldOwnerByKey.has(field.path.toLowerCase())) {
+          fieldOwnerByKey.set(field.path.toLowerCase(), { componentId: comp.id, field });
+        }
       }
     }
   }
 }
 
 export function getComponentDefinition(idOrName: string): CatalogV2ComponentDef | undefined {
+  ensureComponentIndices();
   return componentsByLowerRef.get(String(idOrName ?? '').trim().toLowerCase());
 }
 
@@ -244,6 +250,7 @@ export function deriveEntityComponentsOnRead(
   },
   options: DeriveComponentsOptions = {},
 ): DerivedEntityComponents {
+  ensureComponentIndices();
   const playEnabled = Boolean(options.playEnabled ?? false);
   const shadowEnabled = options.shadowEnabled ?? true;
   const excludeShadow = Boolean(options.excludeShadow ?? !shadowEnabled);
@@ -668,6 +675,7 @@ export function resolveEntityField(
   reference: string,
   options: ResolveFieldOptions = {},
 ): FieldResolutionResult {
+  ensureComponentIndices();
   const derived = deriveEntityComponentsOnRead(card, options);
   const excludeShadow = !derived.shadowEnabled || Boolean(options.excludeShadow);
   const diagnostics: FieldResolutionDiagnostic[] = [];

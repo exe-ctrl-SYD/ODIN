@@ -2,3 +2,4 @@
 // @intent: Export kernel fixed-point and integer math primitives and the TBD superposition sentinel.
 
 export * from './fixedMath';
+export * from './canonicalJson';

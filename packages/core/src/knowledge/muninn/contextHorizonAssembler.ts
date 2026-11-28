@@ -346,6 +346,7 @@ export function assembleFractalHorizon(
 
   const edges: LoreContextEdge[] = [];
   const edgeDedup = new Set<string>();
+  const emittedEdgeIds = new Set<string>();
   for (const view of visibleViews.values()) {
     const srcNuid = view.identity.nuid;
     for (const e of view.topology.lateralEdges) {
@@ -354,8 +355,11 @@ export function assembleFractalHorizon(
       const key = `${srcNuid}::${e.relation}::${tgtNuid}::${e.direction}::${e.axis}`;
       if (edgeDedup.has(key)) continue;
       edgeDedup.add(key);
+      const baseId = `${srcNuid}:${e.relation}:${tgtNuid}`;
+      const uniqueId = emittedEdgeIds.has(baseId) ? `${baseId}:${e.direction}:${e.axis}` : baseId;
+      emittedEdgeIds.add(uniqueId);
       edges.push({
-        id: `${srcNuid}:${e.relation}:${tgtNuid}`,
+        id: uniqueId,
         source: srcNuid,
         relation: e.relation,
         target: tgtNuid,

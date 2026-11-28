@@ -2,6 +2,7 @@
 // @intent: Evaluate LoreScript ruleset variables and formula dependency graphs across v3 compatibility mode and v4.1 integer/fixed-point mode.
 
 import {
+  FIXED_SCALE,
   TBD_SENTINEL,
   fxDiv,
   fxMul,
@@ -241,11 +242,28 @@ function evaluateExpressionStrict(
           throw new FormulaEvalError(`${helper}() expects at least 1 argument`, 'unsafe_expression');
         }
         if (args.some((arg) => isTbdSentinel(arg.value))) return scaledTbd();
-        const nums = args.map((arg) => arg.value);
         const milli = integerMode && args.some((arg) => arg.milli);
-        if (helper === 'floor') return { value: Math.floor(nums[0]), milli };
-        if (helper === 'ceil') return { value: Math.ceil(nums[0]), milli };
-        if (helper === 'round') return { value: Math.round(nums[0]), milli };
+        const nums = args.map((arg) =>
+          milli && !arg.milli ? intMul(arg.value, FIXED_SCALE) : arg.value,
+        );
+        if (helper === 'floor') {
+          return {
+            value: milli ? Math.floor(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.floor(nums[0]),
+            milli,
+          };
+        }
+        if (helper === 'ceil') {
+          return {
+            value: milli ? Math.ceil(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.ceil(nums[0]),
+            milli,
+          };
+        }
+        if (helper === 'round') {
+          return {
+            value: milli ? Math.round(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.round(nums[0]),
+            milli,
+          };
+        }
         if (helper === 'abs') return { value: Math.abs(nums[0]), milli };
         if (helper === 'clamp') return { value: Math.max(nums[1], Math.min(nums[2], nums[0])), milli };
         return { value: helper === 'min' ? Math.min(...nums) : Math.max(...nums), milli };
@@ -307,6 +325,14 @@ function evaluateExpressionStrict(
       if (Math.abs(exp.value) > MAX_POW_EXPONENT) {
         throw new FormulaEvalError('exponent too large', 'unsafe_expression');
       }
+      if (integerMode && base.milli && !exp.milli && exp.value >= 0) {
+        const count = Math.trunc(exp.value);
+        let acc: number = FIXED_SCALE;
+        for (let k = 0; k < count; k += 1) {
+          acc = fxMul(acc, base.value);
+        }
+        return { value: acc, milli: true };
+      }
       const powered = base.value ** exp.value;
       return { value: integerMode ? Math.floor(powered) : powered, milli: base.milli };
     }
@@ -365,9 +391,12 @@ function evaluateExpressionStrict(
         } else if (!integerMode) {
           v = { value: ch === '+' ? v.value + rhs.value : v.value - rhs.value, milli: false };
         } else {
+          const resultMilli = v.milli || rhs.milli;
+          const lhsVal = resultMilli && !v.milli ? intMul(v.value, FIXED_SCALE) : v.value;
+          const rhsVal = resultMilli && !rhs.milli ? intMul(rhs.value, FIXED_SCALE) : rhs.value;
           v = {
-            value: ch === '+' ? intAdd(v.value, rhs.value) : intSub(v.value, rhs.value),
-            milli: v.milli || rhs.milli,
+            value: ch === '+' ? intAdd(lhsVal, rhsVal) : intSub(lhsVal, rhsVal),
+            milli: resultMilli,
           };
         }
       } else break;

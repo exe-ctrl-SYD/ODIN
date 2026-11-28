@@ -7,6 +7,7 @@ import {
   FactArena,
   FractalTopologyIndex,
   NodeBoundaryTable,
+  appendValkyrieScopeLessons,
   compareRank,
   compileCardLoreScriptToNode,
   compileLoreScriptProgram,
@@ -17,8 +18,10 @@ import {
   deriveEntityComponentsOnRead,
   ingestCoreLinksIntoTopology,
   loadWorldIntoArena,
+  parseValkyrieScopeLessons,
   planCoreNarrativeFromDrives,
   planGoal,
+  resolveValkyrieActionIdForBranch,
   runMctsSearch,
   satisfiesPredicatesInArena,
   selectDrive,
@@ -33,6 +36,7 @@ import {
   type LoreEngineInstance,
   type MctsAlternativeBranch,
   type UtilityDrive,
+  type ValkyrieScopeLessonRecord,
 } from '@workspace/core';
 import {
   synthesizeGroundedResponse,
@@ -986,6 +990,98 @@ export function serializeTrainingTrajectoriesJsonl(
 ): string {
   if (!records || records.length === 0) return '';
   return `${records.map((r) => JSON.stringify(r)).join('\n')}\n`;
+}
+
+export interface DistillSwarmWaveLessonsResult {
+  scopeRootNuid: string;
+  waveIndex: number;
+  batchId: string;
+  addedCount: number;
+  totalPersisted: number;
+  lessons: ValkyrieScopeLessonRecord[];
+}
+
+/**
+ * Distills structured success and dead-end lessons from all terminated branches of a swarm wave
+ * onto the `@SCOPE` anchor card in Core (`fields.odin_scope_lessons_json`) without committing failed writes.
+ */
+export function distillSwarmWaveLessonsToCore(
+  mainEngine: LoreEngineInstance,
+  swarmResult: SpeculativeSwarmResult,
+  options: {
+    worldId?: string;
+    scopeRootNuid?: string;
+    waveIndex?: number;
+    actor?: string;
+    batchId?: string;
+    maxEntries?: number;
+  } = {},
+): DistillSwarmWaveLessonsResult {
+  const worldId = options.worldId ?? swarmResult.worldId ?? 'default';
+  const world = mainEngine.store.getWorld(worldId);
+  const scopeRootNuid = options.scopeRootNuid ?? swarmResult.focalNuid;
+  const waveIndex = Math.max(1, Math.trunc(options.waveIndex ?? 1));
+  const actor = options.actor ?? 'creator:odin';
+  const targetCard = world.cards.get(scopeRootNuid);
+  const tick = world.tick;
+
+  const incoming: ValkyrieScopeLessonRecord[] = swarmResult.branches.map((branch) => {
+    const isSuccess = branch.score.verdict !== 'failed';
+    const actionId =
+      branch.planSteps[0] ??
+      resolveValkyrieActionIdForBranch(branch.branchId, branch.actor);
+    const blockedFields = branch.strategy.constraints?.forbiddenFields
+      ? [...branch.strategy.constraints.forbiddenFields]
+      : undefined;
+    const structuralTags = Array.from(
+      new Set([
+        branch.score.verdict,
+        ...(branch.selectedGoalId ? [branch.selectedGoalId] : []),
+        ...(branch.planSteps.length > 0 ? ['planned_steps'] : []),
+      ]),
+    );
+    return {
+      id: `wave-${waveIndex}:${scopeRootNuid}:${branch.branchId}:${tick}`,
+      scopeRootNuid,
+      waveIndex,
+      branchId: branch.branchId,
+      actor: branch.actor,
+      actionId,
+      outcome: isSuccess ? 'success' : 'dead_end',
+      reason: branch.score.reasons.join('; ') || (isSuccess ? 'branch_viable' : 'branch_failed'),
+      ...(blockedFields && blockedFields.length > 0 ? { blockedFields } : {}),
+      structuralTags,
+      tick,
+    };
+  });
+
+  const existing = parseValkyrieScopeLessons(targetCard);
+  const merged = appendValkyrieScopeLessons(existing, incoming, options.maxEntries ?? 50);
+  const batchId =
+    options.batchId ??
+    `valkyrie-lessons-w${waveIndex}-${mainEngine.journal.list(worldId).length + 1}`;
+
+  if (targetCard && !targetCard.deleted && incoming.length > 0) {
+    mainEngine.commands.card.updateFields({
+      worldId,
+      actor,
+      nuid: scopeRootNuid,
+      fields: {
+        odin_scope_lessons_json: JSON.stringify(merged),
+      },
+      batchId,
+      mode: 'discovery',
+    });
+  }
+
+  return {
+    scopeRootNuid,
+    waveIndex,
+    batchId,
+    addedCount: incoming.length,
+    totalPersisted: merged.length,
+    lessons: merged,
+  };
 }
 
 // ── Data-Oriented MCTS / ISMCTS Speculative Swarm (Zero JSON Cloning) ───────

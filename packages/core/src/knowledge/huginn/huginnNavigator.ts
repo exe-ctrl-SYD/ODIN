@@ -873,7 +873,7 @@ export class HuginnNavigator {
       return res.pathNuids.slice(1);
     }
 
-    return [targetCellId];
+    return [];
   }
 
   public computePhysarumConductivities(
@@ -1514,7 +1514,7 @@ export function repairHubRoutesWithDStarLite(params: {
         source: lnk.sourceNuid,
         target: lnk.targetNuid,
         relationshipType: lnk.relationshipType,
-        direction: 'bidirectional',
+        direction: lnk.direction ?? (lnk.isBidirectional ? 'bidirectional' : 'forward'),
         baseWeight,
         conductivity: 1.0,
         prerequisites: [],

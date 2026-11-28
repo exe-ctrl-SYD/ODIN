@@ -44,7 +44,7 @@ import {
   type EpistemicEventRecord,
   type EpisodicMemoryRecord,
 } from '../persistence/store';
-import { stableJsonStringify } from '../ucs/extractUniversalContainer';
+import { stableJsonStringify } from '../kernel/canonicalJson';
 
 export const JOURNAL_SCHEMA_VERSION = 1 as const;
 export const JOURNAL_GENESIS_PREV_HASH = '0000000000000000000000000000000000000000000000000000000000000000' as const;

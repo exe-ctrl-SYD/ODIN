@@ -1298,7 +1298,7 @@ function syncSessionCoreDeltas({ forceFullSync = false } = {}) {
   const world = state.engine.store.getWorld('default');
   const undoneCount = countUndoneChanges(world);
   if (!state.unifiedCore || state.coreSyncedEpoch !== sessionEpoch) {
-    state.unifiedCore = createUnifiedCognitiveCore();
+    state.unifiedCore = createUnifiedCognitiveCore({ arena: ensureFactBeliefStore() });
     const res = state.unifiedCore.syncFromEngine(state.engine, 'default');
     state.coreSyncedEpoch = sessionEpoch;
     state.coreChangeCursor = world.changes.length;

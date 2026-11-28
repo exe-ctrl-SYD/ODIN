@@ -1,11 +1,19 @@
-# ODIN — Neuro-Cognitive Contextual Language Model Core
+# ODIN (v1.0.0) — Neuro-Cognitive Contextual Language Model Core
 
-**ODIN** is an open-source (Apache-2.0), CPU-first neuro-symbolic cognition core designed to pair with any local or frontier language model. Instead of forcing a transformer to hold long documents, graph topology, math, planning, or secrets inside its attention window, ODIN offloads persistent memory, provenance, deterministic logic, and multi-hop reasoning into deterministic data-oriented structures.
+**Author & Copyright:** Syd — Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
 
-- **Canon outranks model output:** Every fact carries confidence (`0–1000`), provenance (`sourceDoc`, character offsets), epistemic status (`asserted`, `provisional`, `tbd`, `disputed`, `cold`), and full revision history in `FactArena` and a hash-chained journal.
-- **Kleene three-valued `[TBD]` logic:** Unknown states propagate explicitly as `[TBD]` superpositions and placeholder cards (`created_by: 'edge'`) instead of silently collapsing to `0`.
-- **Non-destructive Cold Storage:** Merged duplicates and retired facts leave active working memory cleanly (`FactStatus.COLD`, `moveToCold`, `reviveFromCold`) while remaining searchable and revivable without losing history.
-- **Deterministic & Air-Gapped by Default:** SplitMix64 counter-addressed RNG streams, fixed-point integer math (`x1000`), and strict loopback-only (`127.0.0.1` / `localhost` / `::1`) external model connections.
+**ODIN** is an open-source, CPU-and-RAM-first neuro-symbolic cognitive architecture designed to elevate lightweight local or frontier language models. Instead of forcing a transformer to hold whole documents, graph topology, deterministic math, planning, or access boundaries inside GPU context weights, ODIN keeps canonical memory, provenance, deterministic logic, and multi-hop reasoning inside a pure, data-oriented cognitive engine where the language model serves cleanly as a grounded linguistic and hypothesis transducer.
+
+---
+
+## Core Design & Safety Principles
+
+- **Canon outranks model output:** Every asserted fact carries confidence (`0–1000`), provenance (`sourceDoc`, character offsets), epistemic status (`asserted`, `provisional`, `tbd`, `disputed`, `cold`), and full revision history across `FactArena`, `BeliefLedger`, and a hash-chained journal.
+- **Terminal-Release Protocol (`@workspace/swarm`):** Speculative Valkyrie sub-agent branches (**Freya**, **Skuld**, **Sigrún**, **Brynhildr**, **Róta**, **Eir**) are strictly scope-fenced, bounded, and disposable. Workers never persist across sessions or chase open-ended survival rewards; instead, both successes and verified dead-ends distill cleanly onto Core `@SCOPE` lesson records before each branch terminates, keeping only transparent Core memory persistent.
+- **Heimdall Epistemic Boundaries (`Box & Lid`):** Every container enforces downward seal inheritance (`open`, `sealed`, `isolated`, `breached`), field/component clearance filtering, `self:unaware` overrides, and `[TBD]` count masking for unauthorized observers.
+- **Kleene Three-Valued `[TBD]` Logic:** Unknowns propagate explicitly as `[TBD]` superpositions and provenance-tracked placeholders rather than silently collapsing to `0`.
+- **Norn STRIPS / GOAP Consolidation (`sleepCycle.ts` & `sleepGoapPlanner.ts`):** Adaptive multi-job Sleep cycles plan balanced budgets over `ActionRegistry` outcomes so discovery/reclassification never starves duplicate merges to non-destructive cold storage (`FactStatus.COLD`), semantic linking, or belief revision.
+- **Deterministic & Air-Gapped by Default:** SplitMix64 counter-addressed RNG streams, fixed-point integer arithmetic (`x1000`), `96 MB` heap-budgeted core execution, and strict loopback-only (`127.0.0.1` / `localhost` / `::1`) external model connections.
 
 ---
 
@@ -13,15 +21,15 @@
 
 | Subsystem | Role in ODIN |
 |---|---|
-| **Odin** (`@workspace/core`) | Unified Cognitive Core (`UnifiedCognitiveCore`), `FactArena` SoA table, hash-chained journal, Unified Cognitive Nodes (`Box & Lid`) |
-| **Huginn** (`knowledge/huginn`) | Epistemic choke point (RBAC + `self:unaware` + sealed containment), GraphWalks, incremental `DStarLitePlanner`, Physarum routing, TBD frontier |
+| **Odin** (`@workspace/core`) | Unified Cognitive Core (`UnifiedCognitiveCore`), `FactArena` SoA table, `BeliefLedger`, hash-chained journal, Unified Cognitive Nodes (`Box & Lid`) |
+| **Huginn** (`knowledge/huginn`) | Epistemic choke point (Heimdall visibility + component filtering + sealed containment), GraphWalks, incremental `DStarLitePlanner`, Physarum routing, TBD frontier |
 | **Muninn** (`knowledge/muninn`) | Vertical horizon compression, `@LORE_CONTEXT 1` serialization, incremental causal ripples |
-| **Norn & RSP** (`intent/norn`, `sim/rsp`) | F.E.A.R.-style compositional `@ACT` GOAP + HTN leaf repair, Smart Object Affordance Registry, Squad Tactics Board, chemical-physics RSP tag reactions |
+| **Norn & RSP** (`intent/norn`, `sim/rsp`) | F.E.A.R.-style compositional `@ACT` GOAP + HTN leaf repair, STRIPS Sleep planning, Smart Object Affordance Registry, Squad Tactics Board, chemical-physics RSP kinetics |
 | **Yggdrasil & Mimir** (`cognition/yggdrasilLexicalGraph`, `canonReconciler`) | Fractal lexical graph, context-aware entity identity (`nameFold`), canon reconciliation, persistent `@workspace/core-store-json` |
-| **Sleep Cycle & Immune Gate** (`cognition/sleepCycle`) | Adaptive 5-job consolidation (context, discovery/TBD settlement, duplicate merge to cold storage, linking, confidence revision) + compounding measurement |
-| **Linguistics & Discovery** (`@workspace/linguistics`) | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `LocalSemanticIndex`, SplitMix64 Tracery |
-| **Valkyries** (`@workspace/swarm`) | Scope-fenced speculative forks (**Freya**, **Skuld**, **Sigrún**, **Brynhildr**, **Róta**, **Eir**), per-scope trial logs, SFT/DPO trajectory export |
-| **Hlidskjalf** (`apps/observatory`) | Local Observatory web UI and HTTP API built around `@workspace/core` |
+| **Sleep Cycle & Immune Gate** (`cognition/sleepCycle`) | Adaptive 5-job consolidation + GOAP budget balancing + compounding measurement + Cold Storage |
+| **Linguistics & Discovery** (`@workspace/linguistics`) | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `LocalSemanticIndex`, SplitMix64 Tracery, loopback bridge |
+| **Valkyries** (`@workspace/swarm`) | Scope-fenced disposable speculative branches, durable `@SCOPE` win/dead-end distillation, SFT/DPO trajectory export |
+| **Hlidskjalf** (`apps/observatory`) | Local Observatory web UI, HTTP API, and all-systems action telemetry (`odin-sleep-telemetry.jsonl`) |
 
 ---
 
@@ -68,4 +76,4 @@ npm run bench:graphwalks
 - [docs/ODIN_AI_OPERATOR_GUIDE.md](docs/ODIN_AI_OPERATOR_GUIDE.md) — Architecture overview and integration surfaces (Token Loop, MCP, HTTP, CLI).
 - [docs/LORESCRIPT.md](docs/LORESCRIPT.md) — LoreScript syntax, compilers, fixed-point math, `[TBD]` logic, and diagnostics.
 - [docs/LORESCRIPT_AI_CONTRACT.md](docs/LORESCRIPT_AI_CONTRACT.md) — Compact prompt contract for attached local or frontier LMs.
-- Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party and fixture attributions.
+- **Copyright 2026 Syd.** Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party and fixture attributions.

@@ -1711,68 +1711,100 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
       ? allCartridges
       : allCartridges.filter(c => c.domain === domain);
 
-  const activeCartridges = filteredCartridges.length > 0 ? filteredCartridges : allCartridges;
+  const activeCartridges =
+    domain === 'cognitive'
+      ? filteredCartridges
+      : filteredCartridges.length > 0
+        ? filteredCartridges
+        : allCartridges;
 
   const isLegacyDramaticDomain = domain !== 'cognitive';
-  const workingMemory: NornWorkingMemoryFact[] = [
-    {
-      key: 'threat_detected',
-      value: isLegacyDramaticDomain,
-      category: 'sensor',
-      confidence: isLegacyDramaticDomain ? 0.94 : 1.0,
-      targetEntity: targetName,
-    },
-    {
-      key: 'has_ranged_capacity',
-      value: allInputTags.some(t => /archer|ballistic|projected|thrown|volley/i.test(t)),
-      category: 'tag_state',
-      confidence: 1.0,
-    },
-    {
-      key: 'in_cover',
-      value: false,
-      category: 'sensor',
-      confidence: 0.90,
-    },
-    {
-      key: 'parley_possible',
-      value: isLegacyDramaticDomain,
-      category: 'lore_relation',
-      confidence: isLegacyDramaticDomain ? 0.85 : 1.0,
-      targetEntity: targetName,
-    },
-    {
-      key: 'power_vacuum_present',
-      value: isLegacyDramaticDomain,
-      category: 'lore_relation',
-      confidence: isLegacyDramaticDomain ? 0.88 : 1.0,
-      targetEntity: locationName,
-    },
-    {
-      key: 'trust_fragile',
-      value: kinetics.equilibriumStress > 0.25 || allInputTags.some(t => /suspicion|betrayal|paranoia|conspiracy/i.test(t)),
-      category: 'rsp_drive',
-      confidence: 0.92,
-    },
-    {
-      key: 'graph_loaded',
-      value: true,
-      category: 'sensor',
-      confidence: 1.0,
-    },
-    {
-      key: 'query_parsed',
-      value: true,
-      category: 'sensor',
-      confidence: 1.0,
-    },
-    {
-      key: 'tbd_gaps_present',
-      value: false,
-      category: 'lore_relation',
-      confidence: 1.0,
-    },
-  ];
+  const workingMemory: NornWorkingMemoryFact[] = isLegacyDramaticDomain
+    ? [
+        {
+          key: 'threat_detected',
+          value: true,
+          category: 'sensor',
+          confidence: 0.94,
+          targetEntity: targetName,
+        },
+        {
+          key: 'has_ranged_capacity',
+          value: allInputTags.some((t) => /archer|ballistic|projected|thrown|volley/i.test(t)),
+          category: 'tag_state',
+          confidence: 1.0,
+        },
+        {
+          key: 'in_cover',
+          value: false,
+          category: 'sensor',
+          confidence: 0.9,
+        },
+        {
+          key: 'parley_possible',
+          value: true,
+          category: 'lore_relation',
+          confidence: 0.85,
+          targetEntity: targetName,
+        },
+        {
+          key: 'power_vacuum_present',
+          value: true,
+          category: 'lore_relation',
+          confidence: 0.88,
+          targetEntity: locationName,
+        },
+        {
+          key: 'trust_fragile',
+          value: kinetics.equilibriumStress > 0.25 || allInputTags.some((t) => /suspicion|betrayal|paranoia|conspiracy/i.test(t)),
+          category: 'rsp_drive',
+          confidence: 0.92,
+        },
+        {
+          key: 'graph_loaded',
+          value: true,
+          category: 'sensor',
+          confidence: 1.0,
+        },
+        {
+          key: 'query_parsed',
+          value: true,
+          category: 'sensor',
+          confidence: 1.0,
+        },
+        {
+          key: 'tbd_gaps_present',
+          value: false,
+          category: 'lore_relation',
+          confidence: 1.0,
+        },
+      ]
+    : [
+        {
+          key: 'trust_fragile',
+          value: kinetics.equilibriumStress > 0.25 || allInputTags.some((t) => /suspicion|betrayal|paranoia|conspiracy/i.test(t)),
+          category: 'rsp_drive',
+          confidence: 0.92,
+        },
+        {
+          key: 'graph_loaded',
+          value: true,
+          category: 'sensor',
+          confidence: 1.0,
+        },
+        {
+          key: 'query_parsed',
+          value: true,
+          category: 'sensor',
+          confidence: 1.0,
+        },
+        {
+          key: 'tbd_gaps_present',
+          value: false,
+          category: 'lore_relation',
+          confidence: 1.0,
+        },
+      ];
 
   for (const c of activeCartridges) {
     workingMemory.push({
@@ -1865,9 +1897,17 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
     mergedActionsMap.set(cAct.id, cAct);
   }
   const registryPlanningActions = options.actionRegistry
-    ? options.actionRegistry.toPlanningActions({
-      adjustCostsByHistory: options.useActionHistoryCosts !== false,
-    })
+    ? options.actionRegistry
+        .toPlanningActions({
+          adjustCostsByHistory: options.useActionHistoryCosts !== false,
+        })
+        .filter((rAct) => {
+          if (domain === 'hybrid') return true;
+          if (options.domain !== undefined && options.domain !== 'cognitive') {
+            return rAct.domain === options.domain || rAct.domain === 'general';
+          }
+          return rAct.domain !== 'vtt' && rAct.domain !== 'vtt_tactical' && rAct.domain !== 'combat';
+        })
     : [];
   for (const rAct of registryPlanningActions) {
     mergedActionsMap.set(rAct.id, toNornAction(rAct));
@@ -1887,8 +1927,8 @@ export function weaveNornFate(options: WeaveNornOptions): NornWeaveResult {
   const isClaimedElsewhere = (gId: string): boolean =>
     Boolean(
       options.squadBoard &&
-        options.squadId &&
-        options.squadBoard.isGoalClaimedByOther(options.squadId, gId, actorName, nowTick),
+      options.squadId &&
+      options.squadBoard.isGoalClaimedByOther(options.squadId, gId, actorName, nowTick),
     );
   const callerGoals = (options.goals ?? []).map((g) => toNornGoal(g, domain));
   const preferredGoal = preferredGoalId ? goals.find((g) => g.id === preferredGoalId) : undefined;
