@@ -2089,10 +2089,18 @@ const NON_PERSON_SCIENTIFIC_WORDS = new Set([
   'level', 'levels', 'index', 'scale', 'chromatid', 'chromatids', 'sister',
 ]);
 
+const GENERAL_DISCOURSE_JUNK_WORDS = new Set([
+  'also', 'just', 'perhaps', 'one', 'however', 'anyway', 'maybe', 'indeed',
+  'therefore', 'meanwhile', 'suddenly', 'sometimes', 'almost', 'always', 'never',
+  'already', 'still', 'quite', 'rather', 'simply', 'merely', 'actually', 'really',
+  'surely', 'certainly', 'besides', 'instead', 'otherwise', 'nevertheless', 'furthermore',
+]);
+
 export function isJunkEntityName(name: string): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(cleanEntityPhrase(name)) || name);
   if (!clean || clean.length < 3 || clean.length > 50) return true;
   const lower = clean.toLowerCase();
+  if (!clean.includes(' ') && GENERAL_DISCOURSE_JUNK_WORDS.has(lower)) return true;
   if (TEXTBOOK_FURNITURE_TITLES.has(lower)) return true;
   if (CREDIT_BOILERPLATE_RE.test(clean)) return true;
   if (isFurnitureLine(clean) || (isStandaloneHeading(clean) && /^(?:figure|table|review|key terms|learning|chapter|summary|index)\b/i.test(clean))) return true;
@@ -2258,8 +2266,17 @@ function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId } 
   return null;
 }
 
+const PLACE_LOC_SUFFIX_RE = /\b(?:street|road|lane|avenue|square|yard|bridge|park|garden|gardens|hill|house|cross|borough|county|harbour|harbor)$/i;
+const PLACE_FAC_SUFFIX_RE = /\b(?:hall|hotel|chapel|church|cathedral|university|college|station|empire|cafe|caf\u00e9|club|court|palace|abbey|theatre|theater|inn|tavern|library)$/i;
+
 export function chooseIngestSig(name: string, evidence = '', options: { domainPack?: DomainPackId } = {}): string {
   const domainPack = options.domainPack;
+  const cleanTrim = String(name ?? '').trim();
+  const lastTok = cleanTrim.split(/\s+/).pop()?.replace(/[.,;:!?'"’]+$/g, '') ?? '';
+  if (cleanTrim.includes(' ')) {
+    if (PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
+    if (PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(cleanTrim)) return 'FAC';
+  }
   if (looksLikeIngestPerson(name, { domainPack }) || (looksLikeBareSurname(name) && evidenceMentionsRole(name, evidence))) {
     return 'PER';
   }

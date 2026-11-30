@@ -150,6 +150,50 @@ function isPopulatedFieldValue(value: unknown): boolean {
   return false;
 }
 
+const STRUCTURAL_GAP_SKIP_TAGS = new Set<string>([
+  'source-box',
+  'odin-task',
+  'source-passage',
+  'emergent-thesis',
+  'dialectical-bridge',
+  'domain-bridge',
+  'convergent-bridge',
+]);
+
+const REDUNDANT_IDENTITY_FIELD_SLUGS = new Set<string>([
+  'name',
+  'title',
+  'full_name',
+  'per_full_name',
+  'cha_name',
+  'loc_name',
+  'loc_location_name',
+  'org_name',
+  'itm_item_name_designations',
+  'concept_definition_term',
+]);
+
+function isExcludedContainerOrSynthesisCard(card: CoreCardRecord): boolean {
+  for (const rawTag of card.tags ?? []) {
+    if (STRUCTURAL_GAP_SKIP_TAGS.has(String(rawTag).trim().toLowerCase())) {
+      return true;
+    }
+  }
+  const fields = card.fields ?? {};
+  if (
+    fields.odin_container_kind === 'source_box' ||
+    fields.odin_epistemic_role === 'emergent_thesis' ||
+    Boolean(fields.odin_task_goal)
+  ) {
+    return true;
+  }
+  const title = String(card.title ?? '').trim();
+  if (/^Task:/i.test(title) || /\b(?:Bridge|Synthesis)\b/i.test(title)) {
+    return true;
+  }
+  return false;
+}
+
 export function scanCardMissingTemplateFields(
   cards: readonly CoreCardRecord[],
   options: {
@@ -158,6 +202,9 @@ export function scanCardMissingTemplateFields(
     maxTotal?: number;
     targetNuid?: string;
     includeNonQuestionFields?: boolean;
+    excludeCardFieldKeys?: ReadonlySet<string>;
+    preferNuids?: readonly string[] | ReadonlySet<string>;
+    offset?: number;
   } = {},
 ): MissingTemplateFieldGap[] {
   const shadowEnabled = options.shadowEnabled ?? false;
@@ -165,15 +212,46 @@ export function scanCardMissingTemplateFields(
   const maxTotal = Math.max(1, Math.min(200, Math.round(options.maxTotal ?? 25)));
   const targetNorm = options.targetNuid ? options.targetNuid.trim().toLowerCase() : '';
   const includeNonQuestionFields = options.includeNonQuestionFields ?? true;
+  const excludeCardFieldKeys = options.excludeCardFieldKeys ?? null;
+  const preferSet =
+    options.preferNuids instanceof Set
+      ? options.preferNuids
+      : Array.isArray(options.preferNuids) && options.preferNuids.length > 0
+        ? new Set<string>(options.preferNuids)
+        : null;
+  const offset = Math.max(0, Math.floor(options.offset ?? 0));
+
+  const isFieldExcluded = (cardNuid: string, keyA: string, keyB?: string): boolean => {
+    if (!excludeCardFieldKeys || excludeCardFieldKeys.size === 0) return false;
+    const prefix = `${cardNuid.toLowerCase()}::`;
+    if (excludeCardFieldKeys.has(`${prefix}${keyA.toLowerCase()}`)) return true;
+    if (keyB && excludeCardFieldKeys.has(`${prefix}${keyB.toLowerCase()}`)) return true;
+    return false;
+  };
 
   const allGaps: MissingTemplateFieldGap[] = [];
-
+  const eligibleCards: CoreCardRecord[] = [];
   for (const card of cards) {
     if (!card || card.deleted) continue;
     if (isSystemProtectedCard(card)) continue;
-    if (targetNorm && card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
+    if (targetNorm) {
+      if (card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
+        continue;
+      }
+    } else if (isExcludedContainerOrSynthesisCard(card)) {
       continue;
     }
+    eligibleCards.push(card);
+  }
+
+  const cardCount = eligibleCards.length;
+  const startIdx = !targetNorm && cardCount > 1 ? offset % cardCount : 0;
+
+  for (let i = 0; i < cardCount; i += 1) {
+    const card = eligibleCards[(startIdx + i) % cardCount];
+    if (!targetNorm && allGaps.length >= maxTotal * 4) break;
+    const hasTitle = typeof card.title === 'string' && card.title.trim().length > 0;
+    const preferBonus = preferSet?.has(card.nuid) ? 25 : 0;
 
     const lexicalCard = isLexicalConceptCard(card);
     const sig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
@@ -210,6 +288,7 @@ export function scanCardMissingTemplateFields(
         if (!shadowEnabled && isShadowTemplateFieldKey(key)) continue;
         const customKey = key.trim();
         if (!customKey || coveredCustomKeys.has(customKey.toLowerCase())) continue;
+        if (isFieldExcluded(card.nuid, customKey)) continue;
         coveredCustomKeys.add(customKey.toLowerCase());
         const q = tbd.question ?? `Resolve [TBD] field "${customKey}" for "${card.title}".`;
         cardGaps.push({
@@ -227,7 +306,7 @@ export function scanCardMissingTemplateFields(
           examples: [],
           linksTo: [],
           reason: 'explicit_tbd',
-          priority: 100,
+          priority: 100 + preferBonus,
           ...(tbd.question ? { existingQuestion: tbd.question } : {}),
         });
       }
@@ -242,6 +321,24 @@ export function scanCardMissingTemplateFields(
         }
         const explicit = explicitTbdByPath.get(indexed.path);
         if (lexicalCard && !explicit) {
+          continue;
+        }
+        const slugLow = indexed.slugKey.trim().toLowerCase();
+        const labelLow = indexed.field.label.trim().toLowerCase();
+        if (
+          !explicit &&
+          hasTitle &&
+          (REDUNDANT_IDENTITY_FIELD_SLUGS.has(slugLow) ||
+            labelLow === 'name' ||
+            labelLow === 'full name' ||
+            labelLow === 'title' ||
+            slugLow.endsWith('_name') ||
+            slugLow.endsWith('_title'))
+        ) {
+          continue;
+        }
+        const candidateFieldKey = explicit?.key ?? indexed.slugKey;
+        if (isFieldExcluded(card.nuid, candidateFieldKey, indexed.path)) {
           continue;
         }
         const questions = (indexed.field.questions ?? []).map((q) => String(q).trim()).filter(Boolean);
@@ -264,6 +361,7 @@ export function scanCardMissingTemplateFields(
         } else {
           continue;
         }
+        priority += preferBonus;
 
         const effectiveQuestions =
           explicit?.question && !questions.includes(explicit.question)

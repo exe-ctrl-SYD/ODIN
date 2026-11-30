@@ -2179,7 +2179,12 @@ const CHAT_QUERY_STOP_TOKENS = new Set<string>([
   'cause', 'causes', 'caused', 'type', 'types', 'kind', 'kinds', 'part', 'parts',
   'many', 'much', 'most', 'more', 'some', 'only', 'very', 'also', 'just', 'over',
   'under', 'between', 'within', 'without', 'during', 'through', 'there', 'here', 'while',
-  'orbit', 'period', 'color', 'colour', 'size', 'name', 'many', 'value', 'number',
+  'orbit', 'period', 'color', 'colour', 'size', 'name', 'value', 'number',
+  'you', 'your', 'yours', 'me', 'my', 'mine', 'we', 'our', 'now', 'still', 'yet',
+  'today', 'already', 'going', 'gonna', 'think', 'thought', 'want', 'need', 'able',
+  'ready', 'sure', 'try', 'solve', 'answer', 'ask', 'talk', 'say', 'said', 'really',
+  'actually', 'maybe', 'pretty', 'quite', 'ever', 'never', 'always', 'well', 'right',
+  'again', 'then', 'odin', 'im', 'ive', 'youre', 'dont', 'cant', 'wont', 'whats', 'thats',
 ]);
 
 function extractProperAndCodeTerms(query: string): string[] {

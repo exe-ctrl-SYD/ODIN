@@ -411,6 +411,56 @@ export function analyzeCognitiveNodeRole(input: {
  * buckets to discover Convergent Bridges, Dialectical Tensions, and Epistemic Closures,
  * emitting executable LoreScript v5.0 synthesis scaffolds.
  */
+const SYNTHESIS_EXCLUDED_TAGS = new Set<string>([
+  'emergent-thesis',
+  'dialectical-bridge',
+  'domain-bridge',
+  'convergent-bridge',
+  'dialectical-tension',
+  'epistemic-closure',
+  'source-box',
+  'odin-task',
+  'source-passage',
+  'task-synthesis',
+  'synthesis',
+  'auto-thesis',
+]);
+
+const SYNTHESIS_PROPAGATED_TAG_BLOCKLIST = new Set<string>([
+  'concept',
+  'auto-hypernym',
+  'source-box',
+  'odin-task',
+  'source-passage',
+  'task-synthesis',
+  'auto-ingested',
+  'synthesis',
+]);
+
+function isExcludedFromSynthesis(card: CoreCardRecord): boolean {
+  if (!card || card.deleted) return true;
+  if (card.nuid === 'ODIN-RUNE-ROOT-FE-SYD') return true;
+  if (String(card.sig || card.type).toUpperCase() === 'RUNE') return true;
+  for (const rawTag of card.tags ?? []) {
+    if (SYNTHESIS_EXCLUDED_TAGS.has(String(rawTag).trim().toLowerCase())) {
+      return true;
+    }
+  }
+  const fields = card.fields ?? {};
+  if (
+    fields.odin_epistemic_role === 'emergent_thesis' ||
+    fields.odin_container_kind === 'source_box' ||
+    Boolean(fields.odin_task_goal)
+  ) {
+    return true;
+  }
+  const title = String(card.title ?? '').trim();
+  if (/^Task:/i.test(title) || /\b(?:Bridge|Synthesis|Dialectic)\b/i.test(title)) {
+    return true;
+  }
+  return false;
+}
+
 export function discoverSynthesizableClusters(input: {
   cards: readonly CoreCardRecord[];
   links: readonly CoreLinkRecord[];
@@ -430,7 +480,7 @@ export function discoverSynthesizableClusters(input: {
       !c.deleted &&
       c.nuid !== 'ODIN-RUNE-ROOT-FE-SYD' &&
       String(c.sig || c.type).toUpperCase() !== 'RUNE' &&
-      (!selectedSet || selectedSet.has(c.nuid)),
+      (selectedSet ? selectedSet.has(c.nuid) : !isExcludedFromSynthesis(c)),
   );
 
   // Pre-index degree and active whisper counts in O(E + W) to avoid O(V * E) scans on large vaults
@@ -612,7 +662,7 @@ export function discoverSynthesizableClusters(input: {
         ...b.tags.slice(0, 3),
       ]),
     )
-      .filter((t) => t && t !== 'concept' && t !== 'auto-hypernym')
+      .filter((t) => t && !SYNTHESIS_PROPAGATED_TAG_BLOCKLIST.has(String(t).trim().toLowerCase()))
       .slice(0, 10);
 
     const thesisConceptSlug = `${a.title}_${b.title}`

@@ -847,9 +847,9 @@ export function createUnifiedCognitiveCore(
         tick: opts.tick,
         ...(applyRspMod
           ? {
-              currentTensionMilli: rspModulation.directorTensionMilli,
-              contradictionPressureMilli: Math.max(baseConflict, rspModulation.equilibriumStressMilli),
-            }
+            currentTensionMilli: rspModulation.directorTensionMilli,
+            contradictionPressureMilli: Math.max(baseConflict, rspModulation.equilibriumStressMilli),
+          }
           : baseConflict > 0
             ? { contradictionPressureMilli: baseConflict }
             : {}),
@@ -887,22 +887,22 @@ export function createUnifiedCognitiveCore(
         opts.actions && opts.actions.length > 0
           ? opts.actions
           : mergePrimitivesById(
-              htnDomain.primitives.filter((p) => !actionRegistry.getAction(p.id)),
-              actionRegistry.toPlanningActions(),
-            );
+            htnDomain.primitives.filter((p) => !actionRegistry.getAction(p.id)),
+            actionRegistry.toPlanningActions(),
+          );
 
       const bdiResult =
         opts.drives && opts.goal
           ? bdi.evaluateDesiresAndIntentions(opts.observer, {
-              entityNuid: opts.entityNuid,
-              drives: opts.drives,
-              goals: [opts.goal],
-              actions: availableActions,
-              cycle,
-              commitment:
-                opts.bdiCommitment ??
-                (applyRspMod ? rspModulation.recommendedBdiCommitment : undefined),
-            })
+            entityNuid: opts.entityNuid,
+            drives: opts.drives,
+            goals: [opts.goal],
+            actions: availableActions,
+            cycle,
+            commitment:
+              opts.bdiCommitment ??
+              (applyRspMod ? rspModulation.recommendedBdiCommitment : undefined),
+          })
           : null;
 
       const effectiveTaskId = opts.rootTaskId ?? selectedStorylets[0]?.storylet.taskId;

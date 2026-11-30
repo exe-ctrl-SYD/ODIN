@@ -29,6 +29,12 @@ import {
 } from '@workspace/core';
 import { estimateTokenCount } from './tokenMetrics';
 import { synthesizeGroundedResponse, type GroundedSynthesisInput } from './traceryEngine';
+import {
+  composeDeterministicCompoundGloss,
+  isCircularCompoundGloss,
+  type CompoundConceptCandidate,
+  type CompoundConceptSynthesisResult,
+} from './contextacyCompounds';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -196,6 +202,11 @@ export interface LocalModelSynthesisRequest extends GroundedSynthesisInput {
   apiFormat?: LoopbackApiFormat;
   userPrompt?: string;
   systemContract?: string;
+  conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  conversationalMode?: boolean;
+  toolSummary?: string;
+  userProfileContext?: string;
+  timeoutMs?: number;
 }
 
 export interface LocalModelSynthesisResult {
@@ -229,18 +240,37 @@ export async function generateGroundedOrLoopback(
   }
 
   const systemText = req.systemContract ?? 'Chronicler bound strictly to @LORE_CONTEXT 1 facts and plan outcomes.';
-  const userText = req.userPrompt
-    ? `${req.loreContextText}\n\nUser Question: ${req.userPrompt}\nAnswer concisely using ONLY the grounded facts above:`
-    : `${req.loreContextText}\n\n#VERIFIED_PLAN: ${(req.planSteps ?? []).join(' -> ')}\n#SEEDED_DRAFT: ${traceryResult.text}\nRewrite in one tight sentence preserving exact facts:`;
+  const historyMsgs = Array.isArray(req.conversationHistory)
+    ? req.conversationHistory
+      .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && typeof t.content === 'string' && t.content.trim())
+      .slice(-6)
+      .map((t) => ({ role: t.role, content: t.content.trim().slice(0, 320) }))
+    : [];
+  const profileHeader = req.userProfileContext
+    ? `USER PROFILE (the human speaking to you, NOT your own name):\n${req.userProfileContext}\n\n`
+    : '';
+  const baseUserText = req.toolSummary && req.userPrompt
+    ? `${profileHeader}VERIFIED TOOL OUTPUT:\n${req.toolSummary}\n\nUser: ${req.userPrompt}\nSummarize the verified result concisely in 1-3 plain sentences as Odin without inventing extra facts or raw IDs:`
+    : req.conversationalMode && req.userPrompt
+      ? `${profileHeader}${req.loreContextText ? `${req.loreContextText}\n\n` : ''}User: ${req.userPrompt}\nRespond naturally and concisely as Odin without fabricating vault facts:`
+      : req.userPrompt
+        ? `${profileHeader}${req.loreContextText}\n\nUser Question: ${req.userPrompt}\nAnswer concisely using ONLY the grounded facts above:`
+        : `${req.loreContextText}\n\n#VERIFIED_PLAN: ${(req.planSteps ?? []).join(' -> ')}\n#SEEDED_DRAFT: ${traceryResult.text}\nRewrite in one tight sentence preserving exact facts:`;
+  const ollamaHistoryBlock =
+    historyMsgs.length > 0
+      ? `RECENT CONVERSATION:\n${historyMsgs.map((m) => `${m.role === 'user' ? 'User' : 'Odin'}: ${m.content}`).join('\n')}\n\n`
+      : '';
+  const ollamaPromptText = `${ollamaHistoryBlock}${baseUserText}`;
   const isOpenAi = req.apiFormat === 'openai-compat' || req.endpointUrl.includes('/chat/completions');
   const endpointUrl = req.endpointUrl;
+  const temperature = req.conversationalMode ? 0.45 : 0.2;
 
   try {
     return await withLoopbackLmLock(
       { source: 'tracery-synthesis', label: req.focalTitle || 'synthesis', priority: 'normal' },
       async () => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 120_000);
+        const timer = setTimeout(() => controller.abort(), req.timeoutMs ?? 120_000);
         try {
           const res = await loopbackFetch(endpointUrl, {
             method: 'POST',
@@ -249,16 +279,25 @@ export async function generateGroundedOrLoopback(
               isOpenAi
                 ? {
                   model: req.modelName ?? 'qwen2.5:0.5b',
+                  temperature,
+                  max_tokens: 320,
                   messages: [
                     { role: 'system', content: systemText },
-                    { role: 'user', content: userText },
+                    ...historyMsgs,
+                    { role: 'user', content: baseUserText },
                   ],
                 }
                 : {
                   model: req.modelName ?? 'qwen2.5:0.5b',
                   stream: false,
                   system: systemText,
-                  prompt: userText,
+                  prompt: ollamaPromptText,
+                  options: {
+                    temperature,
+                    repeat_penalty: 1.15,
+                    num_predict: 320,
+                    stop: ['\nUser:', '\nHuman:', '<|im_end|>'],
+                  },
                 },
             ),
             signal: controller.signal,
@@ -1986,6 +2025,9 @@ function resolveCleanHypernym(
 ): string {
   const segments = rawHypernym.split(/[,;/|]+/).map((s) => s.trim()).filter(Boolean);
   for (const seg of segments) {
+    if (/up to \w+ words|same family|single-word|hypernym|category of|word for/i.test(seg)) {
+      continue;
+    }
     const picked = pickHeadNounFromPhrase(seg, term, pos, lexicon);
     if (picked) return picked;
   }
@@ -2059,6 +2101,12 @@ function isCircularOrLowInfoGloss(term: string, gloss: string): boolean {
   return substantive.size < 2;
 }
 
+const CONCEPT_LEARN_SYSTEM_CONTRACT = [
+  'You are a concise English dictionary lexicographer. Return ONLY valid JSON matching the requested schema.',
+  'Example 1 (noun): {"pos":"noun","hypernym":"lamp","definition":"A portable lighting device with a protective glass enclosure around a flame or bulb.","meronyms":["handle","glass","wick"],"synonyms":["light"]}',
+  'Example 2 (interjection): {"pos":"intj","hypernym":"utterance_cue","definition":"An expression of good wishes spoken when someone departs.","meronyms":[],"synonyms":["goodbye"]}',
+].join('\n');
+
 /**
  * Demand-Driven Self-Teaching Loop ("give Odin an unknown word -> ask local LM -> verify -> commit to Yggdrasil -> emit SFT record").
  * Never hallucinates definitions offline: if no loopback LM or manual candidate is provided, returns `queued_tbd_offline`.
@@ -2072,6 +2120,7 @@ export async function learnUnknownConceptLoop(
     apiFormat?: LoopbackApiFormat;
     forceRefresh?: boolean;
     stageOnly?: boolean;
+    maxRetries?: number;
     manualCandidate?: {
       pos?: 'noun' | 'pron' | 'verb' | 'adj' | 'adv' | 'prep' | 'adp' | 'conj' | 'det' | 'intj';
       hypernym: string;
@@ -2113,18 +2162,45 @@ export async function learnUnknownConceptLoop(
   let telemLatencyMs = 0;
   const telemModel = options.modelName || 'qwen2.5:0.5b';
 
-  if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
+  const canUseLoopback = Boolean(!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl));
+  const maxRetries = canUseLoopback ? Math.max(0, Math.min(2, options.maxRetries ?? 1)) : 0;
+
+  const validateCandidateGloss = (
+    cand: NonNullable<NonNullable<Parameters<typeof learnUnknownConceptLoop>[1]>['manualCandidate']>,
+  ): { pos: LexicalPos; violations: string[]; primaryRejectionCat?: LoopbackRejectionCategory } => {
+    const rawParsedPos: LexicalPos = normalizeLexicalPos(cand.pos ?? 'noun') ?? 'NOUN';
+    const inferredPos: LexicalPos = inferPosFromGlossIfClashing(rawParsedPos, cand.definition);
+    const vList: string[] = [];
+    let primCat: LoopbackRejectionCategory | undefined;
+    if (hasCorruptedOrForeignScript(cand.definition)) {
+      vList.push('Gloss contains corrupted leading characters or non-English script');
+      primCat = primCat ?? 'corrupted_script';
+    }
+    if (isCircularOrLowInfoGloss(term, cand.definition)) {
+      vList.push('Gloss is circular or lacks substantive definition beyond repeating the term');
+      primCat = primCat ?? 'circular_or_low_info';
+    }
+    if (isMetaPlaceholderGloss(cand.definition)) {
+      vList.push('Gloss uses a generic meta-placeholder template instead of a concrete definition');
+      primCat = primCat ?? 'meta_placeholder';
+    }
+    if (isContextBleedGloss(term, cand.definition, options.contextProse)) {
+      vList.push('Context bleed detected: candidate copied or echoed the surrounding usage context instead of defining the target word');
+      primCat = primCat ?? 'context_bleed';
+    }
+    return { pos: inferredPos, violations: vList, ...(primCat ? { primaryRejectionCat: primCat } : {}) };
+  };
+
+  if (canUseLoopback && options.endpointUrl) {
     const domainHints = extractContextDomainHints(term, options.contextProse);
-    const prompt = [
-      `TARGET WORD TO DEFINE: "${term}"`,
+    const basePrompt = [
+      `Define the English word "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`,
       domainHints.length > 0
         ? `RELATED DOMAIN TAGS (optional sense disambiguation only — define ONLY "${term}", do NOT define these tags): ${domainHints.join(', ')}`
         : '',
-      `Return accurate English dictionary JSON for ONLY the word "${term}" (pos from noun/pron/verb/adj/adv/prep/conj/det/intj, single-word singular hypernym, factual definition sentence of "${term}", up to 4 real physical/structural meronyms or [], up to 2 synonyms or []).`,
     ]
       .filter(Boolean)
       .join('\n');
-    telemPrompt = prompt;
 
     const conceptSchema = {
       type: 'object',
@@ -2140,81 +2216,126 @@ export async function learnUnknownConceptLoop(
 
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
     const endpointUrl = options.endpointUrl;
-    const t0 = Date.now();
-    try {
-      const respData = await withLoopbackLmLock(
-        { source: 'learn-concept', label: term, priority: 'normal' },
-        async () => {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
-          try {
-            const resp = await loopbackFetch(endpointUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(
-                isOpenAi
-                  ? {
-                    model: telemModel,
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0.1,
-                    max_tokens: 160,
-                  }
-                  : {
-                    model: telemModel,
-                    prompt,
-                    format: conceptSchema,
-                    stream: false,
-                    options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160 },
-                  },
-              ),
-              signal: controller.signal,
-            });
-            if (!resp.ok) {
-              const errBody = await resp.text().catch(() => '');
-              return { ok: false as const, status: resp.status, errBody };
-            }
-            const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
-            return { ok: true as const, data };
-          } finally {
-            clearTimeout(timer);
-          }
-        },
-      );
-      telemLatencyMs = Date.now() - t0;
-      if (!respData.ok) {
-        errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
-      } else {
-        const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
-        telemRawResponse = raw;
-        const parsed = parseConceptJsonOrSalvage(raw);
-        if (!parsed) {
-          errorReason = `LM returned non-JSON text: ${raw.slice(0, 120) || '(empty)'}`;
-        } else {
-          const rawHypernym = String(parsed.hypernym ?? parsed.parent ?? parsed.category ?? parsed.is_a ?? '').trim().toLowerCase();
-          const rawDef = String(parsed.definition ?? parsed.gloss ?? parsed.meaning ?? '').trim();
-          const rawPosStr = String(parsed.pos ?? 'noun').trim().toLowerCase();
-          const normPos = normalizeLexicalPos(rawPosStr) ?? 'NOUN';
-          const posVal = (
-            normPos === 'ADP' ? 'prep' : normPos.toLowerCase()
-          ) as NonNullable<NonNullable<Parameters<typeof learnUnknownConceptLoop>[1]>['manualCandidate']>['pos'];
+    let repairFeedback = '';
 
-          if (!rawDef || isEchoDefinition(rawDef)) {
-            errorReason = `LM returned empty or echoed definition (${rawDef.slice(0, 100) || 'empty'})`;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const prompt = attempt === 0 ? basePrompt : repairFeedback;
+      telemPrompt = prompt;
+      candidate = null;
+      mode = 'offline-tbd';
+      errorReason = undefined;
+      telemRawResponse = '';
+      const t0 = Date.now();
+      let transportFailed = false;
+
+      try {
+        const respData = await withLoopbackLmLock(
+          { source: 'learn-concept', label: term, priority: 'normal' },
+          async () => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+            try {
+              const resp = await loopbackFetch(endpointUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(
+                  isOpenAi
+                    ? {
+                      model: telemModel,
+                      messages: [
+                        { role: 'system', content: CONCEPT_LEARN_SYSTEM_CONTRACT },
+                        { role: 'user', content: prompt },
+                      ],
+                      temperature: 0.1,
+                      max_tokens: 160,
+                    }
+                    : {
+                      model: telemModel,
+                      system: CONCEPT_LEARN_SYSTEM_CONTRACT,
+                      prompt,
+                      format: conceptSchema,
+                      stream: false,
+                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160 },
+                    },
+                ),
+                signal: controller.signal,
+              });
+              if (!resp.ok) {
+                const errBody = await resp.text().catch(() => '');
+                return { ok: false as const, status: resp.status, errBody };
+              }
+              const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+              return { ok: true as const, data };
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+        );
+        telemLatencyMs = Date.now() - t0;
+        if (!respData.ok) {
+          transportFailed = true;
+          errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
+        } else {
+          const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
+          telemRawResponse = raw;
+          const parsed = parseConceptJsonOrSalvage(raw);
+          if (!parsed) {
+            errorReason = `LM returned non-JSON text: ${raw.slice(0, 120) || '(empty)'}`;
           } else {
-            candidate = {
-              pos: posVal,
-              hypernym: rawHypernym,
-              definition: rawDef,
-              meronyms: cleanConceptTermList(parsed.meronyms ?? parsed.parts, 4, term),
-              synonyms: cleanConceptTermList(parsed.synonyms, 2, term),
-            };
-            mode = 'loopback-slm';
+            const rawHypernym = String(parsed.hypernym ?? parsed.parent ?? parsed.category ?? parsed.is_a ?? '').trim().toLowerCase();
+            const rawDef = String(parsed.definition ?? parsed.gloss ?? parsed.meaning ?? '').trim();
+            const rawPosStr = String(parsed.pos ?? 'noun').trim().toLowerCase();
+            const normPos = normalizeLexicalPos(rawPosStr) ?? 'NOUN';
+            const posVal = (
+              normPos === 'ADP' ? 'prep' : normPos.toLowerCase()
+            ) as NonNullable<NonNullable<Parameters<typeof learnUnknownConceptLoop>[1]>['manualCandidate']>['pos'];
+
+            if (!rawDef || isEchoDefinition(rawDef)) {
+              errorReason = `LM returned empty or echoed definition (${rawDef.slice(0, 100) || 'empty'})`;
+            } else {
+              candidate = {
+                pos: posVal,
+                hypernym: rawHypernym,
+                definition: rawDef,
+                meronyms: cleanConceptTermList(parsed.meronyms ?? parsed.parts, 4, term),
+                synonyms: cleanConceptTermList(parsed.synonyms, 2, term),
+              };
+              mode = 'loopback-slm';
+            }
           }
         }
+      } catch (err) {
+        telemLatencyMs = Date.now() - t0;
+        transportFailed = true;
+        errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
       }
-    } catch (err) {
-      telemLatencyMs = Date.now() - t0;
-      errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
+
+      if (transportFailed) break;
+
+      if (!candidate) {
+        const rejCat: LoopbackRejectionCategory =
+          errorReason && /non-JSON/i.test(errorReason)
+            ? 'non_json'
+            : errorReason && /empty or echoed/i.test(errorReason)
+              ? 'echo_definition'
+              : 'transport_error';
+        if (attempt < maxRetries && (rejCat === 'non_json' || rejCat === 'echo_definition')) {
+          repairFeedback = `Your previous output for "${term}" was rejected (${errorReason}). Return ONLY valid JSON with pos, a single-word hypernym, and a concrete English definition of "${term}" that explains its meaning without repeating "${term}".`;
+          continue;
+        }
+        break;
+      }
+
+      const check = validateCandidateGloss(candidate);
+      if (check.violations.length === 0) {
+        break;
+      }
+      if (attempt < maxRetries) {
+        const reason = check.violations.join('; ');
+        repairFeedback = `Your previous definition for "${term}" (${JSON.stringify(candidate.definition)}) was rejected (${reason}). Return valid JSON with a single-word hypernym and a concrete English definition of "${term}" that explains its meaning without repeating "${term}".`;
+        continue;
+      }
+      break;
     }
   } else if (!candidate) {
     errorReason = options.endpointUrl
@@ -2252,26 +2373,7 @@ export async function learnUnknownConceptLoop(
     };
   }
 
-  const rawParsedPos: LexicalPos = normalizeLexicalPos(candidate.pos ?? 'noun') ?? 'NOUN';
-  const pos: LexicalPos = inferPosFromGlossIfClashing(rawParsedPos, candidate.definition);
-  const violations: string[] = [];
-  let primaryRejectionCat: LoopbackRejectionCategory | undefined;
-  if (hasCorruptedOrForeignScript(candidate.definition)) {
-    violations.push('Gloss contains corrupted leading characters or non-English script');
-    primaryRejectionCat = primaryRejectionCat ?? 'corrupted_script';
-  }
-  if (isCircularOrLowInfoGloss(term, candidate.definition)) {
-    violations.push('Gloss is circular or lacks substantive definition beyond repeating the term');
-    primaryRejectionCat = primaryRejectionCat ?? 'circular_or_low_info';
-  }
-  if (isMetaPlaceholderGloss(candidate.definition)) {
-    violations.push('Gloss uses a generic meta-placeholder template instead of a concrete definition');
-    primaryRejectionCat = primaryRejectionCat ?? 'meta_placeholder';
-  }
-  if (isContextBleedGloss(term, candidate.definition, options.contextProse)) {
-    violations.push('Context bleed detected: candidate copied or echoed the surrounding usage context instead of defining the target word');
-    primaryRejectionCat = primaryRejectionCat ?? 'context_bleed';
-  }
+  const { pos, violations, primaryRejectionCat } = validateCandidateGloss(candidate);
   if (violations.length > 0) {
     if (mode === 'loopback-slm' || telemPrompt) {
       emitLoopbackTransducerTelemetry({
@@ -2580,6 +2682,477 @@ export async function learnUnknownConceptLoop(
   };
 }
 
+const COMPOUND_LEARN_SYSTEM_CONTRACT = [
+  'You are a concise English lexicographer defining multi-word compound concepts as JSON.',
+  'Example 1 (endocentric): {"hypernym":"car","definition":"A high-speed motor vehicle built specifically to compete in racing events.","components":["race","car"],"synonyms":["racer"]}',
+  'Example 2 (exocentric/cultural): {"hypernym":"tradition","definition":"A weekly Tuesday custom of eating or offering discounted tacos.","components":["taco","tuesday"],"synonyms":[]}',
+].join('\n');
+
+export async function learnCompoundConceptLoop(
+  candidateOrPhrase: CompoundConceptCandidate | string,
+  options: {
+    contextProse?: string;
+    endpointUrl?: string;
+    modelName?: string;
+    apiFormat?: LoopbackApiFormat;
+    forceRefresh?: boolean;
+    allowOfflineCompose?: boolean;
+    maxRetries?: number;
+    timeoutMs?: number;
+    lexicon?: ReturnType<typeof getDefaultYggdrasilLexicon>;
+    manualCandidate?: {
+      hypernym: string;
+      definition: string;
+      components?: string[];
+      synonyms?: string[];
+    };
+  } = {},
+): Promise<CompoundConceptSynthesisResult> {
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
+  const rawPhrase =
+    typeof candidateOrPhrase === 'string'
+      ? candidateOrPhrase.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ')
+      : candidateOrPhrase.phrase.trim().toLowerCase();
+  const parts =
+    typeof candidateOrPhrase === 'string'
+      ? rawPhrase.split(' ').filter(Boolean)
+      : candidateOrPhrase.components.map((c) => c.trim().toLowerCase()).filter(Boolean);
+  const modifier = parts[0] ?? '';
+  const head = parts[parts.length - 1] ?? modifier;
+  const lemma = parts.join('_');
+  const phrase = parts.join(' ');
+
+  if (!lemma || parts.length < 2 || isReservedSigOrSystemRef(lemma, { strictUppercaseSig: false })) {
+    return {
+      phrase,
+      lemma,
+      components: parts,
+      status: 'rejected_by_verifier',
+      mode: 'yggdrasil-cache',
+      violations: ['Invalid or reserved compound concept lemma.'],
+    };
+  }
+
+  const existing = lexicon
+    .lookupSynsetsForWord(lemma)
+    .find((s) => !s.id.endsWith('.part') && s.status !== 'tbd');
+  if (!options.forceRefresh && existing) {
+    const parent = existing.hypernymId ? lexicon.getSynset(existing.hypernymId) : undefined;
+    return {
+      phrase,
+      lemma,
+      components: parts,
+      status: 'already_known',
+      mode: 'yggdrasil-cache',
+      synsetId: existing.id,
+      sig: existing.sig,
+      hypernym: parent?.lemma ?? 'entity',
+      definition: existing.gloss,
+    };
+  }
+
+  const modProf = modifier ? lexicon.lookupWordProfile(modifier) : null;
+  const headProf = head ? lexicon.lookupWordProfile(head) : null;
+  let candidate = options.manualCandidate ?? null;
+  let mode: CompoundConceptSynthesisResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
+  let errorReason: string | undefined;
+  let telemPrompt = '';
+  let telemRawResponse = '';
+  let telemLatencyMs = 0;
+  const telemModel = options.modelName || 'qwen2.5:0.5b';
+
+  const canUseLoopback = Boolean(!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl));
+  const maxRetries = canUseLoopback ? Math.max(0, Math.min(2, options.maxRetries ?? 1)) : 0;
+
+  const validateCompoundCandidate = (defText: string): { violations: string[]; primaryCat?: LoopbackRejectionCategory } => {
+    const vList: string[] = [];
+    let primaryCat: LoopbackRejectionCategory | undefined;
+    if (hasCorruptedOrForeignScript(defText)) {
+      vList.push('Gloss contains corrupted leading characters or non-English script');
+      primaryCat = primaryCat ?? 'corrupted_script';
+    }
+    if (isCircularCompoundGloss(phrase, parts, defText)) {
+      vList.push(`Gloss is circular or lacks substantive explanation beyond repeating "${phrase}"`);
+      primaryCat = primaryCat ?? 'circular_or_low_info';
+    }
+    if (isMetaPlaceholderGloss(defText)) {
+      vList.push('Gloss uses a generic meta-placeholder template instead of a concrete definition');
+      primaryCat = primaryCat ?? 'meta_placeholder';
+    }
+    if (isContextBleedGloss(phrase, defText, options.contextProse)) {
+      vList.push('Context bleed detected: candidate echoed surrounding usage text');
+      primaryCat = primaryCat ?? 'context_bleed';
+    }
+    return { violations: vList, ...(primaryCat ? { primaryCat } : {}) };
+  };
+
+  if (canUseLoopback && options.endpointUrl) {
+    const constituentLines = [
+      modProf ? `- ${modifier}: ${modProf.gloss}` : '',
+      headProf ? `- ${head}: ${headProf.gloss}` : '',
+    ].filter(Boolean);
+    const basePrompt = [
+      `Define the English compound concept "${phrase}" as a unified whole (NOT word-by-word) in JSON with keys: hypernym (1-word parent category), definition (1 concrete non-circular sentence explaining what a "${phrase}" actually is), components, synonyms.`,
+      constituentLines.length > 0 ? `CONSTITUENT SENSES:\n${constituentLines.join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const compoundSchema = {
+      type: 'object',
+      properties: {
+        hypernym: { type: 'string' },
+        definition: { type: 'string' },
+        components: { type: 'array', items: { type: 'string' }, maxItems: 4 },
+        synonyms: { type: 'array', items: { type: 'string' }, maxItems: 3 },
+      },
+      required: ['hypernym', 'definition', 'components', 'synonyms'],
+    };
+
+    const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
+    const endpointUrl = options.endpointUrl;
+    let repairFeedback = '';
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const prompt = attempt === 0 ? basePrompt : repairFeedback;
+      telemPrompt = prompt;
+      candidate = null;
+      mode = 'offline-tbd';
+      errorReason = undefined;
+      telemRawResponse = '';
+      const t0 = Date.now();
+      let transportFailed = false;
+
+      try {
+        const respData = await withLoopbackLmLock(
+          { source: 'learn-compound', label: phrase, priority: 'normal' },
+          async () => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+            try {
+              const resp = await loopbackFetch(endpointUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(
+                  isOpenAi
+                    ? {
+                      model: telemModel,
+                      messages: [
+                        { role: 'system', content: COMPOUND_LEARN_SYSTEM_CONTRACT },
+                        { role: 'user', content: prompt },
+                      ],
+                      temperature: 0.1,
+                      max_tokens: 180,
+                    }
+                    : {
+                      model: telemModel,
+                      system: COMPOUND_LEARN_SYSTEM_CONTRACT,
+                      prompt,
+                      format: compoundSchema,
+                      stream: false,
+                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180 },
+                    },
+                ),
+                signal: controller.signal,
+              });
+              if (!resp.ok) {
+                const errBody = await resp.text().catch(() => '');
+                return { ok: false as const, status: resp.status, errBody };
+              }
+              const data = (await resp.json()) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+              return { ok: true as const, data };
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+        );
+        telemLatencyMs = Date.now() - t0;
+        if (!respData.ok) {
+          transportFailed = true;
+          errorReason = `Loopback HTTP ${respData.status}${respData.errBody ? `: ${respData.errBody.slice(0, 140)}` : ''}`;
+        } else {
+          const raw = String(respData.data.response ?? respData.data.choices?.[0]?.message?.content ?? '').trim();
+          telemRawResponse = raw;
+          const parsed = parseConceptJsonOrSalvage(raw);
+          if (!parsed) {
+            errorReason = `LM returned non-JSON text: ${raw.slice(0, 120) || '(empty)'}`;
+          } else {
+            const rawHypernym = String(parsed.hypernym ?? parsed.parent ?? parsed.category ?? parsed.is_a ?? '').trim().toLowerCase();
+            const rawDef = String(parsed.definition ?? parsed.gloss ?? parsed.meaning ?? '').trim();
+            if (!rawDef || isEchoDefinition(rawDef)) {
+              errorReason = `LM returned empty or echoed definition (${rawDef.slice(0, 100) || 'empty'})`;
+            } else {
+              candidate = {
+                hypernym: rawHypernym,
+                definition: rawDef,
+                components: parts,
+                synonyms: cleanConceptTermList(parsed.synonyms, 3, lemma),
+              };
+              mode = 'loopback-slm';
+            }
+          }
+        }
+      } catch (err) {
+        telemLatencyMs = Date.now() - t0;
+        transportFailed = true;
+        errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
+      }
+
+      if (transportFailed) break;
+
+      if (!candidate) {
+        const rejCat: LoopbackRejectionCategory =
+          errorReason && /non-JSON/i.test(errorReason)
+            ? 'non_json'
+            : errorReason && /empty or echoed/i.test(errorReason)
+              ? 'echo_definition'
+              : 'transport_error';
+        if (attempt < maxRetries && (rejCat === 'non_json' || rejCat === 'echo_definition')) {
+          repairFeedback = `Your previous output for "${phrase}" was rejected (${errorReason}). Return ONLY valid JSON with a 1-word hypernym and a concrete English sentence explaining what "${phrase}" means without repeating "${phrase}".`;
+          continue;
+        }
+        break;
+      }
+
+      const check = validateCompoundCandidate(candidate.definition);
+      if (check.violations.length === 0) break;
+      if (attempt < maxRetries) {
+        repairFeedback = `Your previous definition for "${phrase}" (${JSON.stringify(candidate.definition)}) was rejected (${check.violations.join('; ')}). Return valid JSON with a 1-word hypernym and a concrete non-circular sentence explaining "${phrase}".`;
+        continue;
+      }
+      break;
+    }
+  } else if (!candidate) {
+    errorReason = options.endpointUrl
+      ? 'Blocked non-loopback endpoint'
+      : 'No local loopback LM URL configured';
+  }
+
+  let composedOffline = false;
+  if (!candidate && options.allowOfflineCompose && modProf && headProf) {
+    const composed = composeDeterministicCompoundGloss({ phrase, modifier, head }, lexicon);
+    candidate = {
+      hypernym: composed.hypernym,
+      definition: composed.definition,
+      components: parts,
+      synonyms: [],
+    };
+    mode = 'offline-compositional';
+    composedOffline = true;
+  }
+
+  if (!candidate) {
+    if (telemPrompt) {
+      emitLoopbackTransducerTelemetry({
+        source: 'learn_compound',
+        target: phrase,
+        model: telemModel,
+        mode: 'offline-tbd',
+        latencyMs: telemLatencyMs,
+        prompt: telemPrompt,
+        rawResponse: telemRawResponse,
+        outcome: /HTTP|failed|abort|ECONNREFUSED/i.test(errorReason ?? '') ? 'transport_error' : 'unresolved',
+        ...(errorReason ? { errorReason } : {}),
+      });
+    }
+    return {
+      phrase,
+      lemma,
+      components: parts,
+      status: 'queued_tbd_offline',
+      mode: 'offline-tbd',
+      ...(errorReason ? { errorReason } : {}),
+    };
+  }
+
+  if (!composedOffline) {
+    const { violations, primaryCat } = validateCompoundCandidate(candidate.definition);
+    if (violations.length > 0) {
+      if (mode === 'loopback-slm' || telemPrompt) {
+        emitLoopbackTransducerTelemetry({
+          source: 'learn_compound',
+          target: phrase,
+          model: telemModel,
+          mode,
+          latencyMs: telemLatencyMs,
+          prompt: telemPrompt,
+          rawResponse: telemRawResponse,
+          parsedCandidate: { ...candidate },
+          outcome: 'rejected_by_verifier',
+          ...(primaryCat ? { rejectionCategory: primaryCat } : {}),
+          violations,
+          errorReason: violations.join('; '),
+        });
+      }
+      return {
+        phrase,
+        lemma,
+        components: parts,
+        status: 'rejected_by_verifier',
+        mode,
+        hypernym: candidate.hypernym,
+        definition: candidate.definition,
+        violations,
+      };
+    }
+  }
+
+  const isStubSynset = (s: LexicalSynsetNode): boolean =>
+    s.id.endsWith('.part') || s.tags.includes('auto-hypernym') || s.status === 'tbd';
+  let cleanHypernym = resolveCleanHypernym(candidate.hypernym ?? '', candidate.definition, lemma, 'NOUN', lexicon);
+  const headSyns = lexicon.lookupSynsetsForWord(head, 'NOUN').filter((s) => !isStubSynset(s));
+  if (cleanHypernym === 'entity' && headSyns[0]) {
+    cleanHypernym = headSyns[0].lemma;
+  }
+
+  const rootFallback = defaultRootSynsetForPos('NOUN');
+  const hypernymLookup = lexicon.lookupSynsetsForWord(cleanHypernym, 'NOUN').filter((s) => !isStubSynset(s));
+  let parentSynsetId = hypernymLookup[0]?.id;
+
+  if (
+    !parentSynsetId &&
+    cleanHypernym &&
+    cleanHypernym !== 'entity' &&
+    cleanHypernym !== lemma &&
+    /^[a-z][a-z_-]{1,22}$/.test(cleanHypernym)
+  ) {
+    const parentCls = classifyEntitySig({
+      title: cleanHypernym,
+      body: candidate.definition,
+      pos: 'NOUN',
+      lexicalConceptMode: true,
+    });
+    const parentSig =
+      parentCls.confidence >= 0.72 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
+        ? parentCls.sig
+        : undefined;
+    const parentCommit = lexicon.commitLexicalProposal({
+      lemma: cleanHypernym,
+      pos: 'NOUN',
+      gloss: `Taxonomic category containing concepts such as ${phrase}.`,
+      ...(parentSig ? { sig: parentSig } : {}),
+      hypernymId: rootFallback,
+      tags: ['auto-hypernym'],
+      materializeMeronymStubs: false,
+      actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
+      rationale: `Auto-bootstrapped parent hypernym for compound "${phrase}"`,
+    });
+    parentSynsetId = parentCommit.committedSynset?.id;
+  }
+  parentSynsetId = parentSynsetId ?? rootFallback;
+
+  const cleanSynonyms = cleanConceptTermList(candidate.synonyms ?? [], 3, lemma, cleanHypernym);
+  const parentNode = parentSynsetId ? lexicon.getSynset(parentSynsetId) : undefined;
+  const parentHasSpecificSig = Boolean(parentNode && !isStubSynset(parentNode) && parentNode.sig && parentNode.sig !== 'CPT');
+  const termSigCls = parentHasSpecificSig
+    ? null
+    : classifyEntitySig({
+      title: phrase,
+      pos: 'NOUN',
+      tags: cleanHypernym ? [cleanHypernym, ...parts] : parts,
+      body: `${cleanHypernym} ${candidate.definition} ${parts.join(' ')} ${cleanSynonyms.join(' ')}`,
+      lexicalConceptMode: true,
+    });
+  const explicitSig =
+    termSigCls && termSigCls.confidence >= 0.72 && termSigCls.sig !== 'LOR' && termSigCls.sig !== 'CPT'
+      ? termSigCls.sig
+      : undefined;
+
+  const hypernymChainLemmas = new Set<string>([cleanHypernym]);
+  let walkNode = parentSynsetId ? lexicon.getSynset(parentSynsetId) : undefined;
+  let walkGuard = 0;
+  while (walkNode && walkGuard < 12) {
+    hypernymChainLemmas.add(walkNode.lemma.toLowerCase());
+    walkNode = walkNode.hypernymId ? lexicon.getSynset(walkNode.hypernymId) : undefined;
+    walkGuard += 1;
+  }
+  const meronymComponents = parts.filter((p) => !hypernymChainLemmas.has(p));
+
+  const commitRes = lexicon.commitLexicalProposal({
+    lemma,
+    pos: 'NOUN',
+    gloss: candidate.definition,
+    ...(explicitSig ? { sig: explicitSig } : {}),
+    hypernymId: parentSynsetId,
+    meronymParts: meronymComponents,
+    synonyms: cleanSynonyms,
+    tags: ['compound-concept', 'contextacy', ...parts],
+    materializeMeronymStubs: false,
+    overwrite: Boolean(options.forceRefresh),
+    actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
+    rationale: `CONtextacy compound synthesis (${mode})`,
+  });
+
+  if (!commitRes.evaluation.ok || !commitRes.committedSynset) {
+    return {
+      phrase,
+      lemma,
+      components: parts,
+      status: 'rejected_by_verifier',
+      mode,
+      hypernym: cleanHypernym,
+      definition: candidate.definition,
+      violations: commitRes.evaluation.reasons,
+    };
+  }
+
+  const synsetId = commitRes.committedSynset.id;
+  const committedSig = commitRes.committedSynset.sig;
+  if (mode === 'loopback-slm' || telemPrompt) {
+    emitLoopbackTransducerTelemetry({
+      source: 'learn_compound',
+      target: phrase,
+      model: telemModel,
+      mode,
+      latencyMs: telemLatencyMs,
+      prompt: telemPrompt,
+      rawResponse: telemRawResponse,
+      parsedCandidate: {
+        synsetId,
+        lemma,
+        sig: committedSig,
+        hypernym: cleanHypernym,
+        parentSynsetId,
+        definition: candidate.definition,
+        components: parts,
+      },
+      outcome: 'accepted',
+    });
+  }
+
+  const sftRecord = {
+    id: `sft-ctx-${lemma}`,
+    format: 'sft' as const,
+    source: 'contextacy_compound',
+    system: 'Odin CONtextacy Compound Synthesizer: emit verified hypernym, definition, and components for multi-word concepts.',
+    prompt: `Define compound concept "${phrase}" for Odin Yggdrasil.`,
+    chosen: JSON.stringify({
+      phrase,
+      lemma,
+      sig: committedSig,
+      hypernym: cleanHypernym,
+      parentSynsetId,
+      definition: candidate.definition,
+      components: parts,
+    }),
+    metadata: { phrase, lemma, synsetId, sig: committedSig, parentSynsetId, mode },
+  };
+
+  return {
+    phrase,
+    lemma,
+    components: parts,
+    status: composedOffline ? 'composed_offline' : 'learned_and_committed',
+    mode,
+    synsetId,
+    sig: committedSig,
+    hypernym: cleanHypernym,
+    definition: candidate.definition,
+    synonyms: cleanSynonyms,
+    sftRecord,
+  };
+}
+
 // ── Question-Driven SIG Template & Synset Enrichment Resolvers ───────────────
 
 export interface TargetedTemplateQuestionPrompt {
@@ -2596,6 +3169,7 @@ export interface TemplateFieldResolutionResult {
   fieldLabel: string;
   fieldType: MissingTemplateFieldGap['fieldType'];
   suggestedValue: string;
+  evidenceQuote?: string;
   listItems: string[];
   linkedTargets: string[];
   confidence: number;
@@ -2626,7 +3200,7 @@ export function buildTargetedTemplateQuestionPrompt(
   gap: MissingTemplateFieldGap,
   loreContextText = '',
 ): TargetedTemplateQuestionPrompt {
-  const ctxClean = String(loreContextText ?? '').trim().slice(0, 1200);
+  const ctxClean = String(loreContextText ?? '').trim().slice(0, 2000);
   const questions = (gap.questions ?? []).map((q) => String(q).trim()).filter(Boolean);
   if (gap.existingQuestion && !questions.includes(gap.existingQuestion)) {
     questions.unshift(gap.existingQuestion);
@@ -2635,15 +3209,17 @@ export function buildTargetedTemplateQuestionPrompt(
   const linksTo = (gap.linksTo ?? []).map((l) => String(l).trim()).filter(Boolean);
 
   const system = [
-    'You are an Odin Cognitive Knowledge Transducer.',
-    'Answer ONLY the targeted schema field question using @LORE_CONTEXT 1 facts (when present) and accurate domain knowledge.',
-    'Respond in strict JSON with keys: value (concise string), listItems (array of short strings), linkedTargets (array of up to 3 entity names if entities are named), confidence (0..1), reasoning (short 1-sentence justification).',
-    'If the answer genuinely cannot be determined, set value to "UNKNOWN" and confidence to 0.',
+    'You are an Odin Extractive Field Reader operating in STRICT EXTRACTIVE-ONLY MODE.',
+    'Extract ONLY answers explicitly stated in the provided Odin Evidence & Context below.',
+    'NEVER guess, invent, speculate, or use outside knowledge if a fact is not directly present in the provided Odin text.',
+    'Copy a short verbatim substring from the provided Odin text into evidenceQuote supporting your value.',
+    'Respond in strict JSON with keys: value (concise string), evidenceQuote (verbatim quote from provided Odin text, or ""), listItems (array of short strings), linkedTargets (array of up to 3 entity names named in the evidence), confidence (0..1), reasoning (short 1-sentence justification).',
+    'If the provided Odin text does not explicitly answer the question, you MUST set value to "UNKNOWN", evidenceQuote to "", and confidence to 0.',
   ].join(' ');
 
   const promptParts: string[] = [];
   if (ctxClean) {
-    promptParts.push(ctxClean);
+    promptParts.push(`=== ODIN EVIDENCE & CONTEXT ===\n${ctxClean}\n=== END ODIN EVIDENCE ===`);
   }
   promptParts.push(`Target Entity: ${gap.cardTitle} (SIG: ${gap.cardSig}, Template: ${gap.templateTitle})`);
   promptParts.push(`Field to Populate: ${gap.fieldLabel} (${gap.fieldKey}, type: ${gap.fieldType})`);
@@ -2658,7 +3234,7 @@ export function buildTargetedTemplateQuestionPrompt(
   }
   if (linksTo.length > 0) {
     promptParts.push(
-      `Expected Linked Target SIGs (links_to): [${linksTo.join(', ')}]. Place any named target entities of those types in linkedTargets (max 3).`,
+      `Expected Linked Target SIGs (links_to): [${linksTo.join(', ')}]. Place only target entities explicitly named in the evidence above in linkedTargets (max 3).`,
     );
   }
 
@@ -2666,12 +3242,13 @@ export function buildTargetedTemplateQuestionPrompt(
     type: 'object',
     properties: {
       value: { type: 'string' },
+      evidenceQuote: { type: 'string' },
       listItems: { type: 'array', items: { type: 'string' }, maxItems: 6 },
       linkedTargets: { type: 'array', items: { type: 'string' }, maxItems: 3 },
       confidence: { type: 'number' },
       reasoning: { type: 'string' },
     },
-    required: ['value', 'listItems', 'linkedTargets', 'confidence', 'reasoning'],
+    required: ['value', 'evidenceQuote', 'listItems', 'linkedTargets', 'confidence', 'reasoning'],
   };
 
   return {
@@ -2697,16 +3274,17 @@ function parseTemplateFieldJsonOrSalvage(raw: string): Record<string, unknown> |
   if (!cleaned.includes('{')) {
     const clean = cleaned.trim();
     if (clean && clean.length <= 280) {
-      return { value: clean, listItems: [], linkedTargets: [], confidence: 0.55, reasoning: 'Plain-text LM answer' };
+      return { value: clean, evidenceQuote: '', listItems: [], linkedTargets: [], confidence: 0.55, reasoning: 'Plain-text LM answer' };
     }
     return null;
   }
   const value = extractJsonStringField(cleaned, ['value', 'answer', 'suggestedValue']);
+  const evidenceQuote = extractJsonStringField(cleaned, ['evidenceQuote', 'quote', 'evidence', 'excerpt']);
   const listItems = extractJsonStringArrayField(cleaned, ['listItems', 'items', 'values']);
   const linkedTargets = extractJsonStringArrayField(cleaned, ['linkedTargets', 'targets', 'links']);
   const reasoning = extractJsonStringField(cleaned, ['reasoning', 'rationale']);
   if (!value && listItems.length === 0) return null;
-  return { value, listItems, linkedTargets, confidence: 0.6, reasoning };
+  return { value, evidenceQuote, listItems, linkedTargets, confidence: 0.6, reasoning };
 }
 
 function cleanShortEntityNameList(
@@ -2737,16 +3315,133 @@ function cleanShortEntityNameList(
   return out;
 }
 
+const EVIDENCE_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'with', 'that', 'this', 'from', 'into',
+  'was', 'were', 'has', 'have', 'had', 'his', 'her', 'its', 'their', 'they', 'she', 'him',
+  'who', 'whom', 'what', 'which', 'where', 'when', 'been', 'being', 'will', 'would', 'could',
+  'should', 'can', 'may', 'might', 'does', 'did', 'done', 'than', 'then', 'about', 'also',
+  'there', 'here', 'some', 'any', 'each', 'very', 'more', 'most', 'only', 'such', 'same',
+]);
+
+const FIELD_HEDGING_OR_REFUSAL_RE =
+  /\b(?:i\s+don'?t\s+know|do\s+not\s+know|not\s+mentioned|no\s+information|cannot\s+determine|can'?t\s+determine|not\s+stated|not\s+specified|no\s+mention|not\s+provided|does\s+not\s+mention|doesn'?t\s+mention|not\s+explicitly\s+stated|no\s+evidence|unsure|unknown\s+from\s+(?:the\s+)?(?:text|context|evidence)|unable\s+to\s+determine)\b/i;
+
+function normalizeEvidenceCompareText(raw: string): string {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[’‘`]/g, "'")
+    .replace(/[^a-z0-9'\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSubstantiveEvidenceTokens(raw: string): string[] {
+  const norm = normalizeEvidenceCompareText(raw);
+  if (!norm) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const w of norm.split(' ')) {
+    if (!w || w.length < 2) continue;
+    if (EVIDENCE_STOPWORDS.has(w)) continue;
+    if (!seen.has(w)) {
+      seen.add(w);
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+function verifyExtractedFieldAgainstEvidence(
+  suggestedValue: string,
+  evidenceQuote: string,
+  evidenceSourceText: string,
+): { ok: boolean; errorReason?: string; sanitizedQuote: string } {
+  const normEv = normalizeEvidenceCompareText(evidenceSourceText);
+  const evTokenSet = new Set(normEv.split(' ').filter(Boolean));
+  const hasToken = (tok: string) => {
+    if (evTokenSet.has(tok)) return true;
+    if (tok.length >= 4) {
+      for (const et of evTokenSet) {
+        if (et.startsWith(tok.slice(0, Math.min(tok.length, 5))) || tok.startsWith(et.slice(0, Math.min(et.length, 5)))) {
+          if (Math.abs(et.length - tok.length) <= 4) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let sanitizedQuote = evidenceQuote.trim().slice(0, 240);
+  if (sanitizedQuote.length >= 6) {
+    const normQuote = normalizeEvidenceCompareText(sanitizedQuote);
+    const quoteTokens = extractSubstantiveEvidenceTokens(sanitizedQuote);
+    const exactSub = normQuote.length >= 10 && normEv.includes(normQuote);
+    const matchedQuoteToks = quoteTokens.filter(hasToken).length;
+    const quoteRatio = quoteTokens.length > 0 ? matchedQuoteToks / quoteTokens.length : 0;
+    if (!exactSub && (quoteTokens.length === 0 || quoteRatio < 0.75)) {
+      return {
+        ok: false,
+        sanitizedQuote: '',
+        errorReason: 'Rejected ungrounded hallucination: evidenceQuote not found in Odin evidence.',
+      };
+    }
+  } else {
+    sanitizedQuote = '';
+  }
+
+  // Every mid-sentence capitalized proper noun in suggestedValue must appear in evidence
+  const capMatches = Array.from(suggestedValue.matchAll(/\b([A-Z][a-z]{2,24})\b/g));
+  for (const m of capMatches) {
+    const idx = m.index ?? 0;
+    const capWord = m[1];
+    const lowCap = capWord.toLowerCase();
+    if (idx === 0 && (hasToken(lowCap) || EVIDENCE_STOPWORDS.has(lowCap))) continue;
+    if (idx > 0 && !EVIDENCE_STOPWORDS.has(lowCap) && !hasToken(lowCap)) {
+      return {
+        ok: false,
+        sanitizedQuote,
+        errorReason: `Rejected ungrounded hallucination: named entity "${capWord}" is not present in Odin evidence.`,
+      };
+    }
+  }
+
+  const valTokens = extractSubstantiveEvidenceTokens(suggestedValue);
+  if (valTokens.length === 0) {
+    const normVal = normalizeEvidenceCompareText(suggestedValue);
+    if (!normVal || !normEv.includes(normVal)) {
+      return {
+        ok: false,
+        sanitizedQuote,
+        errorReason: 'Rejected ungrounded hallucination: suggested value contains no tokens grounded in Odin evidence.',
+      };
+    }
+    return { ok: true, sanitizedQuote };
+  }
+
+  const matchedVal = valTokens.filter(hasToken).length;
+  const minRequiredRatio = valTokens.length <= 2 ? 1.0 : sanitizedQuote ? 0.5 : 0.65;
+  if (matchedVal / valTokens.length < minRequiredRatio) {
+    return {
+      ok: false,
+      sanitizedQuote,
+      errorReason: 'Rejected ungrounded hallucination: suggested value not supported by Odin vault evidence.',
+    };
+  }
+  return { ok: true, sanitizedQuote };
+}
+
 export async function resolveTemplateFieldGapWithLoopback(
   gap: MissingTemplateFieldGap,
   options: {
     loreContextText?: string;
+    groundedEvidenceText?: string;
+    requireGroundedEvidence?: boolean;
     endpointUrl?: string;
     modelName?: string;
     apiFormat?: LoopbackApiFormat;
     timeoutMs?: number;
     manualCandidate?: {
       value: string;
+      evidenceQuote?: string;
       listItems?: string[];
       linkedTargets?: string[];
       confidence?: number;
@@ -2754,11 +3449,33 @@ export async function resolveTemplateFieldGapWithLoopback(
     };
   } = {},
 ): Promise<TemplateFieldResolutionResult> {
-  const promptPkg = buildTargetedTemplateQuestionPrompt(gap, options.loreContextText ?? '');
+  const evidenceSourceText = String(options.groundedEvidenceText ?? options.loreContextText ?? '').trim();
+  const requireGrounded = options.manualCandidate
+    ? options.requireGroundedEvidence === true
+    : (options.requireGroundedEvidence ?? true);
+  const promptPkg = buildTargetedTemplateQuestionPrompt(gap, evidenceSourceText);
   const promptPreview = promptPkg.prompt.slice(0, 600);
   let candidate = options.manualCandidate ?? null;
   let mode: TemplateFieldResolutionResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
   let errorReason: string | undefined;
+
+  if (!candidate && requireGrounded && evidenceSourceText.replace(/\s+/g, '').length < 20) {
+    return {
+      ok: false,
+      status: 'unresolved',
+      mode: 'offline-tbd',
+      fieldKey: gap.fieldKey,
+      fieldLabel: gap.fieldLabel,
+      fieldType: gap.fieldType,
+      suggestedValue: '',
+      listItems: [],
+      linkedTargets: [],
+      confidence: 0,
+      reasoning: '',
+      promptPreview,
+      errorReason: 'Insufficient Odin vault evidence to extract field without guessing.',
+    };
+  }
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
     const isOpenAi = options.apiFormat === 'openai-compat' || options.endpointUrl.includes('/chat/completions');
@@ -2782,7 +3499,7 @@ export async function resolveTemplateFieldGapWithLoopback(
                       { role: 'user', content: promptPkg.prompt },
                     ],
                     temperature: 0.1,
-                    max_tokens: 220,
+                    max_tokens: 240,
                   }
                   : {
                     model: options.modelName || 'qwen2.5:0.5b',
@@ -2790,7 +3507,7 @@ export async function resolveTemplateFieldGapWithLoopback(
                     prompt: promptPkg.prompt,
                     format: promptPkg.jsonSchema,
                     stream: false,
-                    options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 220 },
+                    options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 240 },
                   },
               ),
               signal: controller.signal,
@@ -2819,6 +3536,7 @@ export async function resolveTemplateFieldGapWithLoopback(
         } else {
           candidate = {
             value: String(parsed.value ?? '').trim(),
+            evidenceQuote: String(parsed.evidenceQuote ?? parsed.quote ?? '').trim(),
             listItems: Array.isArray(parsed.listItems) ? parsed.listItems.map((x) => String(x)) : [],
             linkedTargets: Array.isArray(parsed.linkedTargets) ? parsed.linkedTargets.map((x) => String(x)) : [],
             confidence: Number.isFinite(Number(parsed.confidence)) ? Number(parsed.confidence) : 0.65,
@@ -2883,6 +3601,24 @@ export async function resolveTemplateFieldGapWithLoopback(
     };
   }
 
+  if (FIELD_HEDGING_OR_REFUSAL_RE.test(suggestedValue)) {
+    return {
+      ok: false,
+      status: 'unresolved',
+      mode,
+      fieldKey: gap.fieldKey,
+      fieldLabel: gap.fieldLabel,
+      fieldType: gap.fieldType,
+      suggestedValue: '',
+      listItems: [],
+      linkedTargets: [],
+      confidence: 0,
+      reasoning: candidate.reasoning ?? '',
+      promptPreview,
+      errorReason: 'Evidence does not state this field (needs user input or new source).',
+    };
+  }
+
   const lowVal = suggestedValue.toLowerCase();
   const q0 = (gap.questions?.[0] ?? '').trim().toLowerCase();
   if (
@@ -2941,6 +3677,36 @@ export async function resolveTemplateFieldGapWithLoopback(
           .slice(0, 6)
         : [];
 
+  let verifiedEvidenceQuote = '';
+  if (requireGrounded) {
+    const evCheck = verifyExtractedFieldAgainstEvidence(
+      suggestedValue,
+      String(candidate.evidenceQuote ?? ''),
+      evidenceSourceText,
+    );
+    if (!evCheck.ok) {
+      return {
+        ok: false,
+        status: 'rejected',
+        mode,
+        fieldKey: gap.fieldKey,
+        fieldLabel: gap.fieldLabel,
+        fieldType: gap.fieldType,
+        suggestedValue,
+        listItems: rawListItems,
+        linkedTargets: [],
+        confidence: 0,
+        reasoning: candidate.reasoning ?? '',
+        promptPreview,
+        errorReason: evCheck.errorReason || 'Rejected ungrounded hallucination.',
+      };
+    }
+    verifiedEvidenceQuote = evCheck.sanitizedQuote;
+  } else {
+    verifiedEvidenceQuote = String(candidate.evidenceQuote ?? '').trim().slice(0, 240);
+  }
+
+  const normEvForTargets = requireGrounded ? normalizeEvidenceCompareText(evidenceSourceText) : '';
   const linkedTargets =
     gap.linksTo.length > 0
       ? cleanShortEntityNameList(
@@ -2952,7 +3718,7 @@ export async function resolveTemplateFieldGapWithLoopback(
         3,
         gap.cardTitle,
         gap.linksTo,
-      )
+      ).filter((t) => !requireGrounded || normEvForTargets.includes(normalizeEvidenceCompareText(t)))
       : [];
 
   const linkValidationPreview =
@@ -2968,6 +3734,7 @@ export async function resolveTemplateFieldGapWithLoopback(
     fieldLabel: gap.fieldLabel,
     fieldType: gap.fieldType,
     suggestedValue,
+    ...(verifiedEvidenceQuote ? { evidenceQuote: verifiedEvidenceQuote } : {}),
     listItems,
     linkedTargets,
     confidence: Math.max(0, Math.min(1, Number(candidate.confidence ?? 0.7))),

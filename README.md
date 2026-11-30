@@ -1,6 +1,6 @@
 # ODIN (v1.0.0) — Neuro-Cognitive Contextual Language Model Core
 
-**Author & Copyright:** Syd — Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
+**Author & Copyright:** Sydian — Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
 
 **ODIN** is an open-source, CPU-and-RAM-first neuro-symbolic cognitive architecture designed to elevate lightweight local or frontier language models. Instead of forcing a transformer to hold whole documents, graph topology, deterministic math, planning, or access boundaries inside GPU context weights, ODIN keeps canonical memory, provenance, deterministic logic, and multi-hop reasoning inside a pure, data-oriented cognitive engine where the language model serves cleanly as a grounded linguistic and hypothesis transducer.
 

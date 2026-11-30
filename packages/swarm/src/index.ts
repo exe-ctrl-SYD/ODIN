@@ -43,6 +43,10 @@ import {
   type NeuroCognitiveGraphWalkResult,
 } from '@workspace/linguistics';
 
+export * from './valkyrieDuties';
+export * from './graphStructure';
+export * from './hypothesisTournament';
+
 export interface SubAgentCandidateWrite {
   targetNuid: string;
   title?: string;

@@ -40,25 +40,25 @@ const wbState = {
 const LM_STORAGE_KEY = 'odin_loopback_config_v1';
 const CHAT_MODE_STORAGE_KEY = 'odin.observatory.chatBackendMode.v1';
 const CHAT_BACKEND_META = {
-  'odin-direct': {
-    label: 'Odin • Direct Backend',
-    pillText: 'BACKEND: ODIN DIRECT',
-    pillClass: 'pill safe',
-    desc: 'Odin Direct: 100% deterministic Yggdrasil + Textacy + Tracery + Huginn (zero external LM calls).',
-    placeholder: 'Ask Odin directly, type "teach <word> is a <hypernym>: <definition>", @QUERY:lid <title>, or multi-sentence prose...',
-  },
   'odin-plus-ai': {
-    label: 'Odin + AI Backend',
-    pillText: 'BACKEND: ODIN + AI',
+    label: 'Odin (Core + LM)',
+    pillText: 'BACKEND: ODIN (CORE + LM)',
     pillClass: 'pill cyan',
-    desc: 'Odin + AI: Odin extracts entities, Yggdrasil synsets & Tracery scaffold first, then local AI verbalizes strictly from Odin.',
-    placeholder: 'Ask Odin + Local AI (auto-learns unknown words, answers strictly from @LORE_CONTEXT 1 + Yggdrasil)...',
+    desc: 'Odin (Core + LM): Unified Odin Core + Local LM — auto-learns unknown words into Yggdrasil, carries multi-turn context, and grounds answers strictly in canon.',
+    placeholder: 'Talk to Odin naturally — ask about your vault, follow up in context, or use unknown words to auto-learn them...',
+  },
+  'odin-direct': {
+    label: 'Odin • Direct Offline',
+    pillText: 'BACKEND: ODIN DIRECT (OFFLINE)',
+    pillClass: 'pill safe',
+    desc: 'Odin Direct (Offline): 100% deterministic Yggdrasil + Textacy + Tracery + Huginn (zero external LM calls).',
+    placeholder: 'Ask Odin offline, type "teach <word> is a <hypernym>: <definition>", @QUERY:lid <title>, or multi-sentence prose...',
   },
   'lm-first': {
-    label: 'LM-First Backend (Odin Audited)',
-    pillText: 'BACKEND: LM-FIRST',
+    label: 'LM-First (Odin Audit)',
+    pillText: 'BACKEND: LM-FIRST (AUDIT)',
     pillClass: 'pill gold',
-    desc: 'LM-First: Prompts your local LM directly first without Odin grounding, then shows Odin Direct comparison & term audit below.',
+    desc: 'LM-First (Audit): Prompts your local LM directly first without Odin grounding, then shows Odin Direct comparison & term verification below.',
     placeholder: 'Prompt the local LM directly first to compare raw LM output vs Odin side-by-side...',
   },
 };
@@ -69,9 +69,10 @@ let chatBackendMode = (() => {
   } catch {
     // ignore storage access issues
   }
-  return 'odin-direct';
+  return 'odin-plus-ai';
 })();
 let lastChatUserMessage = '';
+let chatSendInFlight = false;
 
 function populateDynamicSigSelects(availableSigs) {
   if (!Array.isArray(availableSigs) || availableSigs.length === 0) return;
@@ -1297,9 +1298,118 @@ function setChatBackendMode(nextMode) {
   syncChatBackendModeUi();
 }
 
+let refreshTaskAutonomyBar = null;
+
+function ensureTaskAutonomyBar() {
+  const host = document.getElementById('chat-whisper-summary')?.parentElement;
+  if (!host) return;
+  let bar = document.getElementById('odin-task-autonomy-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'odin-task-autonomy-bar';
+    bar.style.cssText = 'margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:6px;';
+    bar.innerHTML = `
+      <div id="odin-task-live-summary" class="muted" style="font-size:11px;">Tasks: checking...</div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button id="chat-btn-step-task" type="button" class="sm teal" style="flex:1;">Step Active Task</button>
+        <button id="chat-btn-org-sources" type="button" class="sm gold" style="flex:1;">Organize Sources</button>
+      </div>
+      <details style="font-size:11px;">
+        <summary style="cursor:pointer; color:var(--accent-cyan);">Autonomy & LM Backboard Settings</summary>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-top:6px;">
+          <label>Asserted %<input id="auto-asserted-pct" type="number" min="10" max="100" value="60" style="width:100%;" /></label>
+          <label>Provisional %<input id="auto-provisional-pct" type="number" min="5" max="100" value="35" style="width:100%;" /></label>
+          <label>LM Cap/Task<input id="auto-lm-cap" type="number" min="0" max="200" value="25" style="width:100%;" /></label>
+          <label style="display:flex; align-items:center; gap:4px;"><input id="auto-passive-lm" type="checkbox" checked /> Passive LM</label>
+          <label style="display:flex; align-items:center; gap:4px; grid-column:span 2;"><input id="auto-cross-box" type="checkbox" checked /> Cross-Box Bridges</label>
+        </div>
+        <button id="chat-btn-save-autonomy" type="button" class="sm" style="margin-top:6px; width:100%;">Save Autonomy Settings</button>
+      </details>
+    `;
+    host.appendChild(bar);
+
+    document.getElementById('chat-btn-step-task')?.addEventListener('click', async () => {
+      const btn = document.getElementById('chat-btn-step-task');
+      await withButtonLoading(btn, 'Stepping...', async () => {
+        const list = await api('/api/tasks', 'GET');
+        const active = (list.tasks ?? []).find((t) => ['running', 'planned', 'paused', 'needs_input'].includes(t.status));
+        if (!active) {
+          showToast('Tasks', 'warn', 'No active task card. Assign one in chat first.');
+          return;
+        }
+        const { observer, role } = getObserverParams();
+        const res = await api(`/api/tasks/${encodeURIComponent(active.nuid)}/step`, 'POST', { observer, role });
+        if (res.state) applyState(res.state, true);
+        await refreshTaskAutonomyBar();
+        showToast('Task Step', res.ok ? 'ok' : 'warn', res.task?.findingsSummary || res.executedStep || 'Stepped');
+      });
+    });
+
+    document.getElementById('chat-btn-org-sources')?.addEventListener('click', async () => {
+      const btn = document.getElementById('chat-btn-org-sources');
+      await withButtonLoading(btn, 'Boxing...', async () => {
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/vault/organize-sources', 'POST', { observer, role });
+        if (res.state) applyState(res.state, true);
+        showToast('Source Boxes', 'ok', `Boxed ${res.cardsBoxed ?? 0} card(s) into ${(res.boxes ?? []).length} box(es).`);
+      });
+    });
+
+    document.getElementById('chat-btn-save-autonomy')?.addEventListener('click', async () => {
+      const btn = document.getElementById('chat-btn-save-autonomy');
+      await withButtonLoading(btn, 'Saving...', async () => {
+        const assertedPct = Number(document.getElementById('auto-asserted-pct')?.value ?? 60);
+        const provPct = Number(document.getElementById('auto-provisional-pct')?.value ?? 35);
+        const cap = Number(document.getElementById('auto-lm-cap')?.value ?? 25);
+        const passive = Boolean(document.getElementById('auto-passive-lm')?.checked);
+        const crossBox = Boolean(document.getElementById('auto-cross-box')?.checked);
+        const res = await api('/api/settings/autonomy', 'POST', {
+          autoCommitAssertedMilli: Math.round(assertedPct * 10),
+          autoCommitProvisionalMilli: Math.round(provPct * 10),
+          passiveLmCapPerTask: cap,
+          passiveLmEnabled: passive,
+          crossBoxBridgesEnabled: crossBox,
+        });
+        showToast('Autonomy Settings', 'ok', `Saved (asserted>=${Math.round((res.settings?.autoCommitAssertedMilli ?? 600) / 10)}%)`);
+      });
+    });
+  }
+
+  refreshTaskAutonomyBar = async () => {
+    try {
+      const [tRes, sRes] = await Promise.all([api('/api/tasks', 'GET'), api('/api/settings/autonomy', 'GET')]);
+      const tasks = tRes.tasks ?? [];
+      const sumEl = document.getElementById('odin-task-live-summary');
+      if (sumEl) {
+        if (tasks.length === 0) {
+          sumEl.textContent = 'Tasks: none yet (say "your task is to ..." in chat)';
+        } else {
+          const top = tasks[0];
+          sumEl.textContent = `Task: ${top.status} (${top.stepIndex}/${top.steps.length}) — ${top.goal.slice(0, 42)}`;
+        }
+      }
+      const st = sRes.settings;
+      if (st) {
+        const aEl = document.getElementById('auto-asserted-pct');
+        const pEl = document.getElementById('auto-provisional-pct');
+        const cEl = document.getElementById('auto-lm-cap');
+        const lEl = document.getElementById('auto-passive-lm');
+        const bEl = document.getElementById('auto-cross-box');
+        if (aEl && document.activeElement !== aEl) aEl.value = String(Math.round(st.autoCommitAssertedMilli / 10));
+        if (pEl && document.activeElement !== pEl) pEl.value = String(Math.round(st.autoCommitProvisionalMilli / 10));
+        if (cEl && document.activeElement !== cEl) cEl.value = String(st.passiveLmCapPerTask);
+        if (lEl) lEl.checked = Boolean(st.passiveLmEnabled);
+        if (bEl) bEl.checked = Boolean(st.crossBoxBridgesEnabled);
+      }
+    } catch { /* ignore background panel errors */ }
+  };
+  refreshTaskAutonomyBar();
+}
+
 function renderChatWorkspace(st) {
   syncLoopbackControlsToDom();
   syncChatBackendModeUi();
+  ensureTaskAutonomyBar();
   const forkSel = document.getElementById('fork-focal-select');
   populateFocalCardSelect(forkSel, st.cards, st.scenario?.focalNuid);
   autoPopulateForkForbidden(st);
@@ -3415,6 +3525,7 @@ document.getElementById('ws-btn-load')?.addEventListener('click', (e) =>
     await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
     if (res.state) applyState(res.state, true);
     renderWorkspaceManagerDrawer(res);
+    await loadChatHistory();
     if (activeWorkspace === 'yggdrasil') await loadLexiconList();
     showToast('Workspace Loaded', 'ok', `${res.workspace?.name || workspaceId}`);
   }),
@@ -3433,6 +3544,7 @@ document.getElementById('ws-btn-delete')?.addEventListener('click', (e) => {
     await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
     if (res.state) applyState(res.state, true);
     renderWorkspaceManagerDrawer(res);
+    await loadChatHistory();
     if (activeWorkspace === 'yggdrasil') await loadLexiconList();
     showToast('Workspace Deleted', 'info', workspaceId);
   });
@@ -3460,6 +3572,7 @@ document.getElementById('ws-btn-create')?.addEventListener('click', (e) =>
     await window.OdinKnowledgeMap?.resetForWorkspaceChange?.();
     if (res.state) applyState(res.state, true);
     renderWorkspaceManagerDrawer(res);
+    await loadChatHistory();
     document.getElementById('ws-new-name').value = '';
     document.getElementById('ws-new-subject').value = '';
     if (activeWorkspace === 'yggdrasil') await loadLexiconList();
@@ -4378,7 +4491,7 @@ async function refreshPantheonAndHeap() {
 
 function appendChatBubble(roleLabel, bodyText, metaHtml = '', extraEl = null) {
   const box = document.getElementById('chat-messages');
-  if (!box) return;
+  if (!box) return null;
   const el = document.createElement('div');
   const isUser = roleLabel === 'You';
   el.style.cssText = `padding:10px 12px; border-radius:8px; border:1px solid ${isUser ? 'rgba(34,211,238,0.35)' : 'rgba(245,184,65,0.35)'}; background:${isUser ? 'rgba(14,26,38,0.75)' : 'rgba(20,18,12,0.75)'};`;
@@ -4392,6 +4505,36 @@ function appendChatBubble(roleLabel, bodyText, metaHtml = '', extraEl = null) {
   if (extraEl) el.appendChild(extraEl);
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
+  return el;
+}
+
+async function loadChatHistory() {
+  const box = document.getElementById('chat-messages');
+  if (!box) return;
+  try {
+    const data = await api('/api/chat/history', 'GET');
+    box.innerHTML = '';
+    lastChatUserMessage = '';
+    const turns = Array.isArray(data?.turns) ? data.turns : [];
+    for (const turn of turns) {
+      if (turn.role === 'user') {
+        lastChatUserMessage = turn.text;
+        appendChatBubble('You', turn.text);
+      } else {
+        const meta = CHAT_BACKEND_META[turn.mode] || CHAT_BACKEND_META['odin-plus-ai'] || CHAT_BACKEND_META['odin-direct'];
+        const bits = [];
+        if (turn.mode) bits.push(escapeHtml(turn.mode));
+        if (turn.intent) bits.push(escapeHtml(turn.intent));
+        if (Array.isArray(turn.autoLearned) && turn.autoLearned.length > 0) {
+          bits.push(`learned: ${escapeHtml(turn.autoLearned.join(', '))}`);
+        }
+        const badge = bits.length > 0 ? `<span class="pill" style="font-size:10px;">${bits.join(' • ')}</span>` : '';
+        appendChatBubble(meta.label, turn.text || '', badge);
+      }
+    }
+  } catch {
+    // non-fatal on startup
+  }
 }
 
 document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
@@ -4495,6 +4638,204 @@ function buildChatMessageExtras(res) {
   const chipsRow = document.createElement('div');
   chipsRow.style.cssText = 'display:flex; flex-wrap:wrap; gap:5px; align-items:center;';
 
+  if (res.toolResult) {
+    const toolPill = document.createElement('span');
+    toolPill.className = `pill ${res.toolResult.ok === false ? 'warn' : 'gold'}`;
+    toolPill.style.fontSize = '10px';
+    toolPill.textContent = `Tool: ${res.toolResult.tool}${res.toolResult.mutated ? ' (applied)' : ''}`;
+    if (res.toolResult.summary) toolPill.title = res.toolResult.summary;
+    chipsRow.appendChild(toolPill);
+    if (res.toolResult.cardNuid) {
+      const openToolCard = document.createElement('span');
+      openToolCard.className = 'pill cyan clickable';
+      openToolCard.style.fontSize = '10px';
+      openToolCard.textContent = `Open ${res.toolResult.cardNuid}`;
+      openToolCard.addEventListener('click', () => openCardInWorkbench(res.toolResult.cardNuid));
+      chipsRow.appendChild(openToolCard);
+    }
+    if (res.toolResult.mutated && res.toolResult.batchId) {
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'sm warn';
+      undoBtn.style.fontSize = '10px';
+      undoBtn.textContent = 'Undo Tool Action';
+      undoBtn.addEventListener('click', () =>
+        withButtonLoading(undoBtn, 'Undoing...', async () => {
+          const { observer, role } = getObserverParams();
+          const st = await api('/api/undo', 'POST', { batchId: res.toolResult.batchId, observer, role });
+          applyState(st, true);
+          undoBtn.disabled = true;
+          undoBtn.textContent = 'Undone';
+          showToast('Tool Batch Undone', 'ok', res.toolResult.batchId);
+        }),
+      );
+      chipsRow.appendChild(undoBtn);
+    }
+    if (res.toolResult.tool === 'concept_proposals' && (res.toolResult.data?.staged?.length ?? 0) > 0) {
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.className = 'sm';
+      applyBtn.style.fontSize = '10px';
+      applyBtn.textContent = 'Apply Concepts';
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'sm warn';
+      dismissBtn.style.fontSize = '10px';
+      dismissBtn.textContent = 'Dismiss';
+      applyBtn.addEventListener('click', () =>
+        withButtonLoading(applyBtn, 'Applying...', async () => {
+          const { observer, role } = getObserverParams();
+          const out = await api('/api/concepts/apply', 'POST', { observer, role });
+          applyBtn.disabled = true;
+          dismissBtn.disabled = true;
+          applyBtn.textContent = out.applied?.length ? `Applied ${out.applied.length}` : 'Nothing applied';
+          showToast('Concepts', out.applied?.length ? 'ok' : 'warn', out.applied?.map((a) => a.phrase).join(', ') || 'No proposals could be applied');
+        }),
+      );
+      dismissBtn.addEventListener('click', () =>
+        withButtonLoading(dismissBtn, 'Dismissing...', async () => {
+          await api('/api/concepts/dismiss', 'POST', {});
+          applyBtn.disabled = true;
+          dismissBtn.disabled = true;
+          dismissBtn.textContent = 'Dismissed';
+        }),
+      );
+      chipsRow.appendChild(applyBtn);
+      chipsRow.appendChild(dismissBtn);
+    }
+    if (
+      ['task_create', 'task_status', 'task_step', 'task_control'].includes(res.toolResult.tool) &&
+      res.toolResult.data?.task?.nuid
+    ) {
+      const task = res.toolResult.data.task;
+      const stepBtn = document.createElement('button');
+      stepBtn.type = 'button';
+      stepBtn.className = 'sm teal';
+      stepBtn.style.fontSize = '10px';
+      stepBtn.textContent = 'Step Task';
+      stepBtn.addEventListener('click', () =>
+        withButtonLoading(stepBtn, 'Stepping...', async () => {
+          const { observer, role } = getObserverParams();
+          const out = await api(`/api/tasks/${encodeURIComponent(task.nuid)}/step`, 'POST', {
+            observer,
+            role,
+            loopbackUrl: loopbackConfig.useLoopback ? loopbackConfig.endpointUrl : '',
+            model: loopbackConfig.modelName || 'qwen2.5:0.5b',
+            apiFormat: loopbackConfig.apiFormat || 'ollama',
+          });
+          if (out.state) applyState(out.state, true);
+          refreshTaskAutonomyBar?.();
+          showToast('Task Step', out.ok ? 'ok' : 'warn', out.task?.findingsSummary || out.executedStep || 'Stepped');
+        }),
+      );
+      chipsRow.appendChild(stepBtn);
+
+      if (task.status !== 'completed' && task.status !== 'cancelled') {
+        const ctrlAction = task.status === 'paused' ? 'resume' : 'pause';
+        const ctrlBtn = document.createElement('button');
+        ctrlBtn.type = 'button';
+        ctrlBtn.className = 'sm';
+        ctrlBtn.style.fontSize = '10px';
+        ctrlBtn.textContent = task.status === 'paused' ? 'Resume Task' : 'Pause Task';
+        ctrlBtn.addEventListener('click', () =>
+          withButtonLoading(ctrlBtn, 'Updating...', async () => {
+            const { observer, role } = getObserverParams();
+            const out = await api(`/api/tasks/${encodeURIComponent(task.nuid)}/${ctrlAction}`, 'POST', { observer, role });
+            if (out.state) applyState(out.state, true);
+            refreshTaskAutonomyBar?.();
+            ctrlBtn.textContent = out.task?.status === 'paused' ? 'Resume Task' : 'Pause Task';
+          }),
+        );
+        chipsRow.appendChild(ctrlBtn);
+      }
+
+      if ((task.stagedLowConf?.length ?? 0) > 0) {
+        const apprBtn = document.createElement('button');
+        apprBtn.type = 'button';
+        apprBtn.className = 'sm gold';
+        apprBtn.style.fontSize = '10px';
+        apprBtn.textContent = `Approve Low-Conf (${task.stagedLowConf.length})`;
+        const dismBtn = document.createElement('button');
+        dismBtn.type = 'button';
+        dismBtn.className = 'sm warn';
+        dismBtn.style.fontSize = '10px';
+        dismBtn.textContent = 'Dismiss Staged';
+        apprBtn.addEventListener('click', () =>
+          withButtonLoading(apprBtn, 'Approving...', async () => {
+            const { observer, role } = getObserverParams();
+            const out = await api(`/api/tasks/${encodeURIComponent(task.nuid)}/approve`, 'POST', { observer, role });
+            if (out.state) applyState(out.state, true);
+            apprBtn.disabled = true;
+            dismBtn.disabled = true;
+            apprBtn.textContent = `Approved (${out.applied ?? 0})`;
+            refreshTaskAutonomyBar?.();
+          }),
+        );
+        dismBtn.addEventListener('click', () =>
+          withButtonLoading(dismBtn, 'Dismissing...', async () => {
+            const { observer, role } = getObserverParams();
+            const out = await api(`/api/tasks/${encodeURIComponent(task.nuid)}/dismiss`, 'POST', { observer, role });
+            if (out.state) applyState(out.state, true);
+            apprBtn.disabled = true;
+            dismBtn.disabled = true;
+            dismBtn.textContent = 'Dismissed';
+            refreshTaskAutonomyBar?.();
+          }),
+        );
+        chipsRow.appendChild(apprBtn);
+        chipsRow.appendChild(dismBtn);
+      }
+    }
+  }
+  if (Array.isArray(res.curiosityQuestions) && res.curiosityQuestions.length > 0) {
+    for (const cq of res.curiosityQuestions.slice(0, 2)) {
+      const qBtn = document.createElement('button');
+      qBtn.type = 'button';
+      qBtn.className = 'sm gold';
+      qBtn.style.fontSize = '10px';
+      qBtn.title = `${cq.cardTitle}.${cq.fieldLabel}: ${cq.question}`;
+      qBtn.textContent = `Ask (${cq.cardTitle}.${cq.fieldLabel}): ${String(cq.question || '').slice(0, 44)}`;
+      qBtn.addEventListener('click', () => openCardInWorkbench(cq.cardNuid));
+      chipsRow.appendChild(qBtn);
+    }
+  }
+  for (const learned of (res.autoLearnedConcepts ?? [])) {
+    const sp = document.createElement('span');
+    sp.className = `pill safe${learned.cardNuid ? ' clickable' : ''}`;
+    sp.style.fontSize = '10px';
+    sp.textContent = `Learned "${learned.term}" [${learned.pos} • is_a: ${learned.hypernym}]`;
+    if (learned.definition) sp.title = learned.definition;
+    if (learned.cardNuid) {
+      sp.addEventListener('click', () => openCardInWorkbench(learned.cardNuid));
+    }
+    chipsRow.appendChild(sp);
+  }
+  for (const cc of (res.contextacyCompounds ?? [])) {
+    const sp = document.createElement('span');
+    sp.className = `pill teal${cc.cardNuid ? ' clickable' : ''}`;
+    sp.style.fontSize = '10px';
+    sp.textContent = cc.newlyFormed
+      ? `CONtextacy: "${cc.phrase}" [${cc.components.join(' + ')} → is_a: ${cc.hypernym}]`
+      : `CONtextacy: "${cc.phrase}" [known]`;
+    if (cc.definition) sp.title = cc.definition;
+    if (cc.cardNuid) {
+      sp.addEventListener('click', () => openCardInWorkbench(cc.cardNuid));
+    }
+    chipsRow.appendChild(sp);
+  }
+  const failedAutoLearn = (res.autoLearnAttempts ?? []).filter(
+    (a) => a.status !== 'learned_and_committed' && a.status !== 'already_known',
+  );
+  for (const att of failedAutoLearn.slice(0, 3)) {
+    const note = document.createElement('span');
+    note.className = 'pill warn';
+    note.style.fontSize = '10px';
+    note.textContent = `Auto-learn "${att.term}": ${att.status}`;
+    if (att.errorReason || att.violations?.length) {
+      note.title = att.errorReason || att.violations.join('; ');
+    }
+    chipsRow.appendChild(note);
+  }
   for (const ent of (tel.detectedEntities ?? []).slice(0, 6)) {
     const sp = document.createElement('span');
     sp.className = 'pill teal';
@@ -4599,41 +4940,57 @@ function buildChatMessageExtras(res) {
 }
 
 async function sendOdinChatMessage(explicitMessage) {
+  if (chatSendInFlight) return;
   const input = document.getElementById('chat-input');
   const message = String(explicitMessage ?? input?.value ?? '').trim();
   if (!message) return;
+  chatSendInFlight = true;
   if (!explicitMessage && input) input.value = '';
   lastChatUserMessage = message;
   appendChatBubble('You', message);
-  const { observer, role } = getObserverParams();
-  const autoLearn = Boolean(document.getElementById('chat-auto-learn')?.checked);
-  const effectiveLoopbackUrl =
-    chatBackendMode === 'odin-direct'
-      ? ''
-      : (loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate');
-  const res = await api('/api/chat', 'POST', {
-    message,
-    backendMode: chatBackendMode,
-    useLoopbackModel: chatBackendMode !== 'odin-direct',
-    observer,
-    role,
-    loopbackUrl: effectiveLoopbackUrl,
-    apiFormat: loopbackConfig.apiFormat,
-    model: loopbackConfig.modelName,
-    autoLearn,
-  });
-  if (res.state) applyState(res.state);
-  const meta = CHAT_BACKEND_META[res.backendMode] || CHAT_BACKEND_META[chatBackendMode] || CHAT_BACKEND_META['odin-direct'];
-  const fallbackBadge = res.fallbackReason
-    ? ` <span class="pill warn" style="font-size:10px;" title="${escapeHtml(res.fallbackReason)}">Fallback: ${escapeHtml(res.fallbackReason.slice(0, 40))}</span>`
-    : '';
-  const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>${fallbackBadge}`;
-  const extraEl = buildChatMessageExtras(res);
-  appendChatBubble(meta.label, res.reply || '(empty reply)', badges, extraEl);
-  if (res.manualTeachPrompt?.term) {
-    openChatTeachDrawer(res.manualTeachPrompt.term);
+  const thinkingEl = appendChatBubble('Odin', 'Thinking...', '<span class="pill cyan" style="font-size:10px;">processing</span>');
+  try {
+    const { observer, role } = getObserverParams();
+    const autoLearn = Boolean(document.getElementById('chat-auto-learn')?.checked);
+    const effectiveLoopbackUrl =
+      chatBackendMode === 'odin-direct'
+        ? ''
+        : (loopbackConfig.endpointUrl || 'http://127.0.0.1:11434/api/generate');
+    const res = await api('/api/chat', 'POST', {
+      message,
+      backendMode: chatBackendMode,
+      useLoopbackModel: chatBackendMode !== 'odin-direct',
+      observer,
+      role,
+      loopbackUrl: effectiveLoopbackUrl,
+      apiFormat: loopbackConfig.apiFormat,
+      model: loopbackConfig.modelName,
+      autoLearn,
+    });
+    thinkingEl?.remove();
+    if (res.state) applyState(res.state);
+    const meta = CHAT_BACKEND_META[res.backendMode] || CHAT_BACKEND_META[chatBackendMode] || CHAT_BACKEND_META['odin-plus-ai'];
+    const fallbackBadge = res.fallbackReason
+      ? ` <span class="pill warn" style="font-size:10px;" title="${escapeHtml(res.fallbackReason)}">Fallback: ${escapeHtml(res.fallbackReason.slice(0, 40))}</span>`
+      : '';
+    const intentBadge = res.intent ? ` • ${escapeHtml(res.intent)}` : '';
+    const badges = `<span class="pill" style="font-size:10px;">${escapeHtml(res.mode)}${intentBadge} • ${res.latencyMs} ms • ${res.heapUsedMb} MB</span>${fallbackBadge}`;
+    const extraEl = buildChatMessageExtras(res);
+    appendChatBubble(meta.label, res.reply || '(empty reply)', badges, extraEl);
+    if (res.manualTeachPrompt?.term) {
+      openChatTeachDrawer(res.manualTeachPrompt.term);
+    }
+    refreshPantheonAndHeap();
+  } catch (err) {
+    thinkingEl?.remove();
+    appendChatBubble(
+      'Odin • Error',
+      `Failed to send message: ${err instanceof Error ? err.message : String(err)}`,
+      '<span class="pill crimson" style="font-size:10px;">request failed</span>',
+    );
+  } finally {
+    chatSendInFlight = false;
   }
-  refreshPantheonAndHeap();
 }
 
 document.querySelectorAll('[data-chat-mode]').forEach((btn) => {
@@ -4761,9 +5118,15 @@ document.getElementById('chat-input')?.addEventListener('keydown', (e) => {
     document.getElementById('chat-btn-send')?.click();
   }
 });
-document.getElementById('chat-btn-clear')?.addEventListener('click', () => {
+document.getElementById('chat-btn-clear')?.addEventListener('click', async () => {
   const box = document.getElementById('chat-messages');
   if (box) box.innerHTML = '';
+  lastChatUserMessage = '';
+  try {
+    await api('/api/chat/clear', 'POST', {});
+  } catch {
+    // non-fatal
+  }
 });
 
 document.getElementById('fork-focal-select')?.addEventListener('change', () => {
@@ -5865,14 +6228,20 @@ function renderSleepCyclePane(status) {
     const nextStr = wq.nextWhisper
       ? ` • #1 NEXT: <strong>${escapeHtml(String(wq.nextWhisper.label).slice(0, 26))}</strong> [${escapeHtml(wq.nextWhisper.groupLabel || wq.nextWhisper.kind)}]`
       : '';
+    const taskSum = status.activeTaskSummary;
+    const taskLine = taskSum
+      ? `<br>Active Task: <strong>${escapeHtml(taskSum.title)}</strong> [${escapeHtml(taskSum.status)}] · step ${taskSum.stepIndex}/${taskSum.totalSteps} (${escapeHtml(taskSum.currentStep)}) · slices=${taskSum.slicesRun}${taskSum.topConfidenceMilli > 0 ? ` · topConf=${taskSum.topConfidenceMilli}/1000` : ''}${taskSum.stagedLowConfCount > 0 ? ` · staged=${taskSum.stagedLowConfCount}` : ''}`
+      : '';
     usageEl.innerHTML = [
       `DB: ${db.cards ?? 0}/${caps.maxTotalCards ?? 50000}c · ${db.synsets ?? 0}/${caps.maxTotalSynsets ?? 50000}s · ${db.links ?? 0}/${caps.maxTotalLinks ?? 200000}l · ${db.heapUsedMb ?? '--'}/${caps.heapGuardMb ?? 72}MB`,
       status.displayReason ? `<br>State: <strong>${escapeHtml(status.displayState || 'idle')}</strong> — ${escapeHtml(status.displayReason)}` : '',
       `<br>Main Queue: <strong>${wq.queuedCount ?? 0}</strong> queued${nextStr} · ${wq.stagedCount ?? 0} staged · ${wq.deferredCount ?? 0} deferred`,
+      taskLine,
       st.cyclesRun > 0
         ? `<br>Cycles=${st.cyclesRun}, QueueLM=${st.whispersResolved ?? 0}${st.whispersPromoted ? ` (promoted=${st.whispersPromoted})` : ''}${st.whispersDeferred ? `, Deferred=${st.whispersDeferred}` : ''}, Applied=${st.reconciliationsApplied} (links=${st.linksAdded}, reparent=${st.reparentsApplied}, reSIG=${st.sigsUpdated}), StaleDismissed=${st.whispersDismissedStale}, New=${st.newWhispersDiscovered}, Conflicts=${st.contradictionsFlagged}`
         : '',
       st.lastWhisperLabel ? `<br>Last Queue Item: <code>${escapeHtml(st.lastWhisperLabel)}</code>` : '',
+      st.lastTaskStep ? `<br>Last Task Step: <code>${escapeHtml(st.lastTaskStep.nuid)}</code> (${st.lastTaskStep.stepIndex}/${st.lastTaskStep.totalSteps} ${escapeHtml(st.lastTaskStep.currentStep)})` : '',
       st.stopReason ? `<br><strong>Stop note:</strong> ${escapeHtml(st.stopReason)}` : '',
     ].join('');
   }
@@ -6167,6 +6536,7 @@ autoDetectLoopbackLm();
 api('/api/state').then((st) => {
   applyState(st, true);
   refreshPantheonAndHeap();
+  loadChatHistory();
 });
 
 // ── Live Progress Stream & Cooperative Stop ──────────────────────────────────

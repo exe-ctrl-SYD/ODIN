@@ -326,7 +326,7 @@
                 <button id="chat-btn-open-lm" class="sm cyan">Configure Local LM</button>
                 <span id="metric-refinery" class="pill cyan" style="font-size:10px;">Refinery: 0 SFT</span>
               </div>
-              <label style="font-size:11px;"><input id="chat-auto-learn" type="checkbox" checked /> Auto-Learn Unknown Words (<code>"learn &lt;word&gt;"</code>)</label>
+              <label style="font-size:11px;"><input id="chat-auto-learn" type="checkbox" checked /> Auto-Learn Unknown Words in Chat</label>
               <div id="chat-whisper-summary" class="muted" style="font-size:11px;">Whispers: 0 pending • Auto: Off</div>
               <div class="row" style="gap:6px;">
                 <button id="chat-btn-open-whispers" class="sm gold" style="flex:1;">Open Whispers →</button>
@@ -375,11 +375,11 @@
               </div>
               <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
                 <div id="chat-backend-mode-group" class="mode-seg-group" role="group" aria-label="Chat Backend Interface">
-                  <button type="button" class="mode-seg active" data-chat-mode="odin-direct" title="Talk directly to Odin (Yggdrasil + Textacy + Tracery + Huginn) without any LM">Odin Direct</button>
-                  <button type="button" class="mode-seg" data-chat-mode="odin-plus-ai" title="Odin builds grounded horizon, synsets &amp; Tracery scaffold first, then local AI verbalizes strictly from Odin">Odin + AI</button>
-                  <button type="button" class="mode-seg" data-chat-mode="lm-first" title="Prompt local LM directly first, with side-by-side Odin Direct comparison &amp; term verification">LM-First</button>
+                  <button type="button" class="mode-seg active" data-chat-mode="odin-plus-ai" title="Odin unified Core + Local LM: auto-learns unknown words, resolves multi-turn context, and grounds replies in @LORE_CONTEXT 1 + Yggdrasil">Odin (Core + LM)</button>
+                  <button type="button" class="mode-seg" data-chat-mode="odin-direct" title="Talk directly to Odin (Yggdrasil + Textacy + Tracery + Huginn) without any LM">Odin Direct (Offline)</button>
+                  <button type="button" class="mode-seg" data-chat-mode="lm-first" title="Prompt local LM directly first, with side-by-side Odin Direct comparison &amp; term verification">LM-First (Audit)</button>
                 </div>
-                <span id="chat-backend-pill" class="pill safe" style="font-size:10.5px;">BACKEND: ODIN DIRECT</span>
+                <span id="chat-backend-pill" class="pill cyan" style="font-size:10.5px;">BACKEND: ODIN (CORE + LM)</span>
                 <button id="chat-btn-clear" class="sm">Clear Chat</button>
               </div>
             </div>
@@ -923,6 +923,12 @@
                 <label class="field-label" for="kmap-sig-filter">Filter by SIG</label>
                 <select id="kmap-sig-filter" style="width:100%;">
                   <option value="ALL">All Active SIGs</option>
+                </select>
+              </div>
+              <div id="kmap-source-box-row">
+                <label class="field-label" for="kmap-source-box-jump">Source Boxes</label>
+                <select id="kmap-source-box-jump" style="width:100%;">
+                  <option value="">All Containers (0 boxes)</option>
                 </select>
               </div>
               <div class="scan-check-list">

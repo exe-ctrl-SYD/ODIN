@@ -803,6 +803,9 @@ export function createEngine(options: CreateEngineOptions = {}) {
           maxPerCard?: number;
           maxTotal?: number;
           includeNonQuestionFields?: boolean;
+          excludeCardFieldKeys?: ReadonlySet<string>;
+          preferNuids?: readonly string[] | ReadonlySet<string>;
+          offset?: number;
         } & ReadObserverContext,
       ): EpistemicGapScanResult {
         const ctx = requireObserverContext(params);
@@ -819,6 +822,9 @@ export function createEngine(options: CreateEngineOptions = {}) {
             ...(params.includeNonQuestionFields !== undefined
               ? { includeNonQuestionFields: params.includeNonQuestionFields }
               : {}),
+            ...(params.excludeCardFieldKeys ? { excludeCardFieldKeys: params.excludeCardFieldKeys } : {}),
+            ...(params.preferNuids ? { preferNuids: params.preferNuids } : {}),
+            ...(params.offset !== undefined ? { offset: params.offset } : {}),
           }),
           unlinkedMentions: scanUnlinkedCardMentions(visibleCards, {
             shadowEnabled,
