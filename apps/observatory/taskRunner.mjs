@@ -30,33 +30,81 @@ const HTN_STEPS = [
   'synthesize_findings',
 ];
 
-const INVESTIGATE_HTN_DOMAIN = {
-  tasks: {
-    investigate_cards: {
-      id: 'investigate_cards',
-      label: 'Investigate Scoped Cards',
-      domain: 'general',
-      methods: [
-        {
-          id: 'm_investigate_cards',
-          taskId: 'investigate_cards',
-          priority: 10,
-          preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
-          subtasks: HTN_STEPS,
-        },
-      ],
-    },
-  },
-  primitives: HTN_STEPS.map((id) => ({
-    id,
-    name: id,
-    cost: 1,
-    preconditions: [],
-    effects: [{ fact: `${id}_done`, value: true }],
-  })),
-};
+const LEARN_HTN_STEPS = [
+  'decompose_curriculum',
+  'scout_and_materialize',
+  'queue_curiosity_and_link',
+  'synthesize_findings',
+];
 
-export function buildTaskHtnPlan(goalText, hasScopeCards = true) {
+const CREATE_HTN_STEPS = [
+  'architect_blueprint',
+  'populate_entities_and_lore',
+  'valkyrie_consistency_audit',
+  'synthesize_findings',
+];
+
+function makeHtnDomain(rootTaskId, label, steps) {
+  return {
+    tasks: {
+      [rootTaskId]: {
+        id: rootTaskId,
+        label,
+        domain: 'general',
+        methods: [
+          {
+            id: `m_${rootTaskId}`,
+            taskId: rootTaskId,
+            priority: 10,
+            preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
+            subtasks: steps,
+          },
+        ],
+      },
+    },
+    primitives: steps.map((id) => ({
+      id,
+      name: id,
+      cost: 1,
+      preconditions: [],
+      effects: [{ fact: `${id}_done`, value: true }],
+    })),
+  };
+}
+
+const INVESTIGATE_HTN_DOMAIN = makeHtnDomain('investigate_cards', 'Investigate Scoped Cards', HTN_STEPS);
+const LEARN_HTN_DOMAIN = makeHtnDomain('learn_domain', 'Learn & Materialize Domain Knowledge', LEARN_HTN_STEPS);
+const CREATE_HTN_DOMAIN = makeHtnDomain('create_domain', 'Architect & Populate World or System', CREATE_HTN_STEPS);
+
+export function classifyTaskMode(goalText, explicitMode = null, hasExplicitScope = false) {
+  const normExplicit = String(explicitMode ?? '').trim().toLowerCase();
+  if (normExplicit === 'learn' || normExplicit === 'create' || normExplicit === 'investigate') {
+    return normExplicit;
+  }
+  const clean = String(goalText ?? '').trim();
+  const isStrongLearn = /^(?:learn|study|research|understand|master|teach\s+yourself)\b/i.test(clean);
+  const isStrongCreate = /^(?:make\s+up|invent|worldbuild|build|design|architect|generate)\b/i.test(clean);
+  if (hasExplicitScope && !isStrongLearn && !isStrongCreate) {
+    return 'investigate';
+  }
+  if (/\b(?:learn|study|research|understand|master|curriculum|tutorial)\b/i.test(clean)) {
+    return 'learn';
+  }
+  if (/\b(?:make\s+up|build|create|design|invent|worldbuild|generate|architect)\b/i.test(clean)) {
+    return 'create';
+  }
+  return 'investigate';
+}
+
+export function buildTaskHtnPlan(goalText, hasScopeCards = true, mode = 'investigate') {
+  const normMode = mode === 'learn' || mode === 'create' ? mode : 'investigate';
+  const domain =
+    normMode === 'learn' ? LEARN_HTN_DOMAIN : normMode === 'create' ? CREATE_HTN_DOMAIN : INVESTIGATE_HTN_DOMAIN;
+  const rootTaskId =
+    normMode === 'learn' ? 'learn_domain' : normMode === 'create' ? 'create_domain' : 'investigate_cards';
+  const fallbackSteps =
+    normMode === 'learn' ? LEARN_HTN_STEPS : normMode === 'create' ? CREATE_HTN_STEPS : HTN_STEPS;
+
   const symbols = new CognitiveSymbolTable();
   const arena = new FactArena({ symbols, initialCapacity: 32 });
   const eid = symbols.internEntity('ODIN-TASK-PLAN');
@@ -64,8 +112,8 @@ export function buildTaskHtnPlan(goalText, hasScopeCards = true) {
   arena.setBool(eid, symbols.internKey('has_cards'), Boolean(hasScopeCards));
 
   const res = planHtnTask({
-    domain: INVESTIGATE_HTN_DOMAIN,
-    rootTaskId: 'investigate_cards',
+    domain,
+    rootTaskId,
     arena,
     entityId: eid,
     cycle: {
@@ -79,7 +127,7 @@ export function buildTaskHtnPlan(goalText, hasScopeCards = true) {
   });
   return res.ok && res.plan
     ? res.plan.steps.map((s) => s.actionId)
-    : [...HTN_STEPS];
+    : [...fallbackSteps];
 }
 
 function safeJsonParse(raw, fallback) {
@@ -97,17 +145,24 @@ export function isTaskCard(card) {
 
 export function serializeTaskCardView(card) {
   const f = card.fields ?? {};
-  const steps = safeJsonParse(f.task_steps_json, HTN_STEPS);
+  const mode = f.task_mode === 'learn' || f.task_mode === 'create' ? f.task_mode : 'investigate';
+  const commitPolicy = f.task_commit_policy === 'stage' ? 'stage' : 'commit';
+  const defaultSteps = mode === 'learn' ? LEARN_HTN_STEPS : mode === 'create' ? CREATE_HTN_STEPS : HTN_STEPS;
+  const steps = safeJsonParse(f.task_steps_json, defaultSteps);
   const openGaps = safeJsonParse(f.task_open_gaps_json, []);
   const findings = safeJsonParse(f.task_findings_json, []);
   const stagedLowConf = safeJsonParse(f.task_staged_low_conf_json, []);
   const scopeBoxes = safeJsonParse(f.task_scope_boxes, []);
   const scopeDocs = safeJsonParse(f.task_scope_docs, []);
+  const frontier = safeJsonParse(f.task_frontier_json, []);
+  const artifacts = safeJsonParse(f.task_artifacts_json, []);
   const stepIndex = Math.max(0, Math.min(steps.length, Math.trunc(Number(f.task_step_index ?? 0))));
   return {
     nuid: card.nuid,
     title: card.title,
     goal: String(f.task_goal ?? ''),
+    mode,
+    commitPolicy,
     status: String(f.task_status ?? 'planned'),
     steps,
     stepIndex,
@@ -117,6 +172,9 @@ export function serializeTaskCardView(card) {
     lmCalls: Math.trunc(Number(f.task_lm_calls ?? 0)),
     scopeBoxes,
     scopeDocs,
+    frontier,
+    artifacts,
+    rootArtifactNuid: f.task_root_artifact_nuid ? String(f.task_root_artifact_nuid) : null,
     findings,
     findingsSummary: String(f.task_findings_summary ?? ''),
     openGaps,
@@ -160,12 +218,13 @@ function renderTaskLoreScript(view) {
   const status = view.status;
   const scopeLabel = view.scopeDocs.length > 0 ? view.scopeDocs.join(', ') : 'all visible cards';
   const findingsLines = view.findings.slice(0, 6).map(
-    (f, i) => `  - [${f.confidenceMilli}/1000 ${f.commitTier}] ${f.label} (cards: ${f.sources.join(', ')})`,
+    (f) => `  - [${f.confidenceMilli}/1000 ${f.commitTier}] ${f.label} (cards: ${f.sources.join(', ')})`,
   );
   const gapLines = view.openGaps.slice(0, 6).map((g) => `  - [TBD] ${g}`);
   return [
     `@TASK ${view.nuid}`,
     `goal: "${view.goal.replace(/"/g, "'")}"`,
+    `mode: ${view.mode || 'investigate'} (${view.commitPolicy || 'commit'})`,
     `status: ${status}`,
     `scope: ${scopeLabel}`,
     `steps: [${view.steps.join(' -> ')}] (${view.stepIndex}/${view.steps.length})`,
@@ -178,7 +237,7 @@ function renderTaskLoreScript(view) {
 export function createTaskCard(
   goalText,
   ctx,
-  { scopeBoxes: explicitBoxes = null, scopeDocs: explicitDocs = null } = {},
+  { scopeBoxes: explicitBoxes = null, scopeDocs: explicitDocs = null, mode = null, commitPolicy = null } = {},
 ) {
   const {
     state,
@@ -200,7 +259,16 @@ export function createTaskCard(
   const matched = resolveScopedSourcesFromText(world, cleanGoal);
   const scopeBoxes = Array.isArray(explicitBoxes) ? explicitBoxes.filter((id) => world.cards.has(id)) : matched.boxNuids;
   const scopeDocs = Array.isArray(explicitDocs) ? explicitDocs : matched.sourceDocs;
-  const steps = buildTaskHtnPlan(cleanGoal, true);
+  const taskMode = classifyTaskMode(cleanGoal, mode, scopeBoxes.length > 0 || scopeDocs.length > 0);
+  const resolvedCommitPolicy =
+    commitPolicy === 'stage' || commitPolicy === 'stage-only'
+      ? 'stage'
+      : commitPolicy === 'commit' || commitPolicy === 'auto-high-confidence'
+        ? 'commit'
+        : ctx.defaultCommitPolicy === 'stage-only'
+          ? 'stage'
+          : 'commit';
+  const steps = buildTaskHtnPlan(cleanGoal, true, taskMode);
   const batchId = `task-create-${Date.now().toString(36)}`;
   const nuid = allocateNextNuid(world, 'ODIN', 'PRJ', `task ${cleanGoal.slice(0, 28)}`, 'SYD');
   const title = `Task: ${cleanGoal.slice(0, 44)}${cleanGoal.length > 44 ? '...' : ''}`;
@@ -209,6 +277,8 @@ export function createTaskCard(
   const initialView = {
     nuid,
     goal: cleanGoal,
+    mode: taskMode,
+    commitPolicy: resolvedCommitPolicy,
     status: 'running',
     scopeBoxes,
     scopeDocs,
@@ -229,11 +299,13 @@ export function createTaskCard(
       sig: 'PRJ',
       type: 'PRJ',
       parentPlaceNuid: rootAnchorNuid,
-      tags: ['odin-task', 'htn-planned'],
+      tags: ['odin-task', 'htn-planned', `task-mode-${taskMode}`],
       content: renderTaskLoreScript(initialView),
       fields: {
         task_id: nuid,
         task_goal: cleanGoal,
+        task_mode: taskMode,
+        task_commit_policy: resolvedCommitPolicy,
         task_status: 'running',
         task_scope_boxes: JSON.stringify(scopeBoxes),
         task_scope_docs: JSON.stringify(scopeDocs),
@@ -242,6 +314,8 @@ export function createTaskCard(
         task_slices_run: '0',
         task_quiet_passes: '0',
         task_lm_calls: '0',
+        task_frontier_json: '[]',
+        task_artifacts_json: '[]',
         task_findings_json: '[]',
         task_findings_summary: '',
         task_open_gaps_json: '[]',
@@ -254,7 +328,7 @@ export function createTaskCard(
     },
   });
 
-  if (rootAnchorNuid && world.cards.has(rootAnchorNuid) && !hasDuplicateLink(world, rootAnchorNuid, nuid, 'contains', 'forward', 'composition')) {
+  if (rootAnchorNuid && world.cards.has(rootAnchorNuid) && !hasDuplicateLink(world, rootAnchorNuid, nuid, 'contains', 'forward', 'compositional')) {
     state.engine.commands.link.create({
       actor: observer,
       batchId,
@@ -271,7 +345,7 @@ export function createTaskCard(
     });
   }
   for (const boxNuid of scopeBoxes) {
-    if (!hasDuplicateLink(world, nuid, boxNuid, 'about', 'forward', 'semantic')) {
+    if (!hasDuplicateLink(world, nuid, boxNuid, 'about', 'forward', 'associative')) {
       state.engine.commands.link.create({
         actor: observer,
         batchId,
@@ -375,10 +449,29 @@ function extractJsonArrayFromText(raw) {
   return [];
 }
 
+const TASK_GROUNDING_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'not', 'are', 'was', 'were',
+  'have', 'has', 'had', 'into', 'onto', 'upon', 'its', 'their', 'they', 'been',
+]);
+
+function escapeRegExpTaskToken(text) {
+  return String(text ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function tokenAppearsInText(term, textLower) {
-  const parts = String(term ?? '').toLowerCase().trim().split(/\s+/).filter((p) => p.length >= 3);
+  const parts = String(term ?? '')
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .filter((p) => p.length >= 3 && !TASK_GROUNDING_STOPWORDS.has(p));
   if (parts.length === 0) return false;
-  return parts.some((p) => textLower.includes(p));
+  let hits = 0;
+  for (const p of parts) {
+    const wordRe = new RegExp(`(?<![a-z0-9])${escapeRegExpTaskToken(p)}(?![a-z0-9])`, 'i');
+    if (wordRe.test(textLower)) hits += 1;
+  }
+  if (parts.length === 1) return hits === 1;
+  return hits === parts.length || hits / parts.length >= 0.75;
 }
 
 /**
@@ -408,6 +501,10 @@ async function extractGroundedClaimsWithPassiveLm(card, goalText, ctx, lmUsedSoF
     lockSource: 'task-backboard',
     lockLabel: `extract:${card.title.slice(0, 24)}`,
     lockPriority: 'passive',
+    statelessWipe: true,
+    numCtx: 2048,
+    temperature: 0.15,
+    keepAlive: '2m',
     systemPrompt:
       'You are Odin\'s grounded extraction transducer. Return ONLY a JSON array of {"subject":string,"relation":string,"object":string,"polarity":"positive"|"negative"} directly stated in the passage. Never use outside lore.',
     prompt: `Task goal: ${goalText.slice(0, 140)}\nCard [${card.nuid}]: ${snippet}\nJSON claims:`,
@@ -441,6 +538,74 @@ async function extractGroundedClaimsWithPassiveLm(card, goalText, ctx, lmUsedSoF
   }
 
   return { usedCall: true, accepted, rejectedCount };
+}
+
+function extractJsonArrayOrObjectFromText(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(/```json\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const arrStart = cleaned.indexOf('[');
+  const arrEnd = cleaned.lastIndexOf(']');
+  if (arrStart >= 0 && arrEnd > arrStart) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(arrStart, arrEnd + 1));
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // fall through
+    }
+  }
+  const objStart = cleaned.indexOf('{');
+  const objEnd = cleaned.lastIndexOf('}');
+  if (objStart >= 0 && objEnd > objStart) {
+    try {
+      return JSON.parse(cleaned.slice(objStart, objEnd + 1));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const VALID_TASK_ARTIFACT_SIGS = new Set(['CON', 'CPT', 'LOC', 'PER', 'ORG', 'ITM', 'MOD', 'PRJ', 'EVN', 'LOR']);
+function normalizeTaskArtifactSig(raw, fallback = 'CON') {
+  const clean = String(raw ?? '').trim().toUpperCase();
+  return VALID_TASK_ARTIFACT_SIGS.has(clean) ? clean : fallback;
+}
+
+function findExistingVaultCardByTitle(world, title) {
+  const key = String(title ?? '').trim().toLowerCase();
+  if (!key) return null;
+  for (const c of world.cards.values()) {
+    if (!c.deleted && String(c.title ?? '').trim().toLowerCase() === key) return c;
+  }
+  return null;
+}
+
+function stripGoalPrefixForLabel(goalText) {
+  return String(goalText ?? '')
+    .replace(/^(?:learn(?:\s+about|\s+the)?|study|research|understand|master|make\s+up|build|create|design|invent|worldbuild|generate|architect)\s+(?:a|an|the)?\s*/i, '')
+    .trim() || String(goalText ?? '').trim();
+}
+
+function buildDeterministicFrontier(goalText, mode) {
+  const topic = stripGoalPrefixForLabel(goalText).slice(0, 48);
+  if (mode === 'learn') {
+    return [
+      { id: 'slot-1', title: `${topic}: Core Fundamentals`, sig: 'CON', summary: `Foundational mental model and core purpose of ${topic}.`, relation: 'part_of', done: false },
+      { id: 'slot-2', title: `${topic}: Key Syntax & Primitives`, sig: 'MOD', summary: `Primary building blocks, primitives, and terminology of ${topic}.`, relation: 'part_of', done: false },
+      { id: 'slot-3', title: `${topic}: Core Patterns & Workflows`, sig: 'CON', summary: `Common architectural patterns and idioms used in ${topic}.`, relation: 'uses', done: false },
+      { id: 'slot-4', title: `${topic}: Practical Examples`, sig: 'EVN', summary: `Concrete applied examples showing ${topic} in action.`, relation: 'demonstrates', done: false },
+      { id: 'slot-5', title: `${topic}: Pitfalls & Verification`, sig: 'CON', summary: `Common failure modes, debugging checks, and mastery criteria for ${topic}.`, relation: 'verifies', done: false },
+    ];
+  }
+  return [
+    { id: 'slot-1', title: `${topic}: Central Setting & Core`, sig: 'LOC', summary: `Primary setting, layout, and atmosphere of ${topic}.`, relation: 'located_in', done: false },
+    { id: 'slot-2', title: `${topic}: Key Figures & Residents`, sig: 'PER', summary: `Primary inhabitants, roles, and motivations within ${topic}.`, relation: 'inhabits', done: false },
+    { id: 'slot-3', title: `${topic}: Key Institutions & Landmarks`, sig: 'ORG', summary: `Major factions, workshops, or landmarks inside ${topic}.`, relation: 'located_in', done: false },
+    { id: 'slot-4', title: `${topic}: Active Tensions & Dynamics`, sig: 'EVN', summary: `Ongoing conflicts, economies, or mysteries driving ${topic}.`, relation: 'influences', done: false },
+    { id: 'slot-5', title: `${topic}: Connections & Frontier Hooks`, sig: 'CON', summary: `Open hooks linking ${topic} to surrounding threads.`, relation: 'related_to', done: false },
+  ];
 }
 
 function updateTaskCardFields(state, world, taskNuid, actor, batchId, patchFields, updatedView) {
@@ -514,8 +679,292 @@ export async function stepTask(taskNuidOrRef, ctx) {
   const stagedLowConf = [...view.stagedLowConf];
   const extraCandidates = safeJsonParse(taskCard.fields?.task_extra_claims_json, []);
   const orderingChains = safeJsonParse(taskCard.fields?.task_chains_json, []);
+  let frontier = Array.isArray(view.frontier) ? view.frontier.map((x) => ({ ...x })) : [];
+  const artifacts = Array.isArray(view.artifacts) ? [...view.artifacts] : [];
+  let rootArtifactNuid = view.rootArtifactNuid;
 
-  if (stepName === 'scope_and_audit_cards') {
+  const canUseBackgroundLm = () =>
+    Boolean(
+      autonomy.passiveLmEnabled &&
+      nextLmCalls < autonomy.passiveLmCapPerTask &&
+      ctx.callRawLoopbackLm &&
+      ctx.loopback?.endpointUrl &&
+      ctx.isLoopbackEndpoint?.(ctx.loopback.endpointUrl) &&
+      !ctx.isChatInFlight?.(),
+    );
+
+  if (stepName === 'decompose_curriculum' || stepName === 'architect_blueprint') {
+    const topicLabel = stripGoalPrefixForLabel(view.goal).slice(0, 48);
+    if (!rootArtifactNuid || !world.cards.has(rootArtifactNuid)) {
+      const existingRoot = findExistingVaultCardByTitle(world, topicLabel);
+      if (existingRoot) {
+        rootArtifactNuid = existingRoot.nuid;
+      } else {
+        const rootSig = view.mode === 'create' ? 'LOC' : 'CON';
+        rootArtifactNuid = allocateNextNuid(world, 'ODIN', rootSig, topicLabel, 'SYD');
+        state.engine.commands.card.create({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          card: {
+            nuid: rootArtifactNuid,
+            title: topicLabel,
+            sig: rootSig,
+            type: rootSig,
+            parentPlaceNuid: view.scopeBoxes[0] ?? rootAnchorNuid,
+            tags: ['task-root', view.mode, 'provisional'],
+            content: `${view.mode === 'learn' ? 'Domain Root' : 'Blueprint Root'} for task "${view.goal}".`,
+            fields: {
+              task_nuid: taskCard.nuid,
+              status: 'provisional',
+              source: 'task-root',
+              confidence_milli: '750',
+            },
+          },
+        });
+        commitOpsCount += 1;
+      }
+      if (!hasDuplicateLink(world, taskCard.nuid, rootArtifactNuid, 'contains', 'forward', 'compositional')) {
+        state.engine.commands.link.create({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          link: {
+            id: makeUniqueLinkId('lnk-troot'),
+            sourceNuid: taskCard.nuid,
+            targetNuid: rootArtifactNuid,
+            relationshipType: 'contains',
+            direction: 'forward',
+            axis: 'compositional',
+            isBidirectional: false,
+          },
+        });
+        commitOpsCount += 1;
+      }
+      if (!artifacts.includes(rootArtifactNuid)) artifacts.push(rootArtifactNuid);
+    }
+
+    if (frontier.length === 0) {
+      let lmItems = null;
+      if (canUseBackgroundLm()) {
+        nextLmCalls += 1;
+        const prompt =
+          view.mode === 'learn'
+            ? `Break the learning goal "${view.goal}" into 5-6 concise sub-topics/concepts to study in order.\nReply ONLY with a JSON array: [{"title":"...","sig":"CON|MOD|CPT|EVN","summary":"1 sentence description","relation":"part_of|uses|demonstrates"}]`
+            : `Design a 5-6 part creative blueprint for "${view.goal}". Include locations, named residents/roles, factions, or modules as distinct cards.\nReply ONLY with a JSON array: [{"title":"...","sig":"LOC|PER|ORG|EVN|CON","summary":"1 sentence description","relation":"located_in|inhabits|influences|part_of"}]`;
+        const lmRes = await ctx.callRawLoopbackLm({
+          endpointUrl: ctx.loopback.endpointUrl,
+          apiFormat: ctx.loopback.apiFormat || 'ollama',
+          modelName: ctx.loopback.modelName || 'qwen3:1.7b',
+          lockPriority: 'passive',
+          statelessWipe: true,
+          numCtx: 2048,
+          temperature: 0.15,
+          keepAlive: '2m',
+          lockSource: 'norn-task-plan',
+          lockLabel: `${view.mode}:${topicLabel}`,
+          systemPrompt: 'You are Norn + Skuld planning structured Odin knowledge cards. Return strictly valid JSON array only.',
+          prompt,
+          timeoutMs: 30_000,
+        });
+        if (lmRes?.ok) {
+          const parsed = extractJsonArrayOrObjectFromText(lmRes.text);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            lmItems = parsed
+              .slice(0, 6)
+              .map((it, idx) => ({
+                id: `slot-${idx + 1}`,
+                title: String(it?.title ?? '').trim().slice(0, 72),
+                sig: normalizeTaskArtifactSig(it?.sig, view.mode === 'learn' ? 'CON' : 'LOC'),
+                summary: String(it?.summary ?? '').trim().slice(0, 260),
+                relation: String(it?.relation ?? 'part_of').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'part_of',
+                done: false,
+              }))
+              .filter((it) => it.title.length >= 2);
+          }
+        }
+      }
+      frontier = lmItems && lmItems.length > 0 ? lmItems : buildDeterministicFrontier(view.goal, view.mode);
+    }
+
+    findingsSummary = `Planned ${frontier.length} sub-topic/entity slot(s) under "${topicLabel}" (policy=${view.commitPolicy}).`;
+    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+    recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
+  } else if (stepName === 'scout_and_materialize' || stepName === 'populate_entities_and_lore') {
+    const pendingItems = frontier.filter((x) => !x.done).slice(0, 2);
+    let builtThisSlice = 0;
+    let stagedThisSlice = 0;
+
+    for (const item of pendingItems) {
+      let cardContent = item.summary || `Structured ${view.mode} note for ${item.title}.`;
+      let cardSig = normalizeTaskArtifactSig(item.sig, view.mode === 'learn' ? 'CON' : 'LOC');
+      let relVerb = String(item.relation ?? 'part_of').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'part_of';
+
+      if (canUseBackgroundLm()) {
+        nextLmCalls += 1;
+        const lmRes = await ctx.callRawLoopbackLm({
+          endpointUrl: ctx.loopback.endpointUrl,
+          apiFormat: ctx.loopback.apiFormat || 'ollama',
+          modelName: ctx.loopback.modelName || 'qwen3:1.7b',
+          lockPriority: 'passive',
+          statelessWipe: true,
+          numCtx: 2048,
+          temperature: 0.15,
+          keepAlive: '2m',
+          lockSource: 'valkyrie-skuld-scout',
+          lockLabel: item.title,
+          systemPrompt: 'You are Skuld (Explorer) drafting one concise, high-signal Odin knowledge card. Reply ONLY with JSON {"sig":"CON|CPT|LOC|PER|ORG|MOD|EVN","content":"2-4 crisp informative sentences","relation":"part_of|located_in|inhabits|uses|related_to"}',
+          prompt: `Overall Goal: ${view.goal}\nCard Title: ${item.title}\nSeed Hint: ${item.summary || 'Explain clearly and concretely.'}`,
+          timeoutMs: 35_000,
+        });
+        if (lmRes?.ok) {
+          const obj = extractJsonArrayOrObjectFromText(lmRes.text);
+          if (obj && !Array.isArray(obj) && typeof obj.content === 'string' && obj.content.trim().length >= 16) {
+            cardContent = obj.content.trim().slice(0, 1200);
+            if (obj.sig) cardSig = normalizeTaskArtifactSig(obj.sig, cardSig);
+            if (obj.relation) relVerb = String(obj.relation).trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || relVerb;
+          } else if (lmRes.text && lmRes.text.trim().length >= 24 && !lmRes.text.trim().startsWith('{')) {
+            cardContent = lmRes.text.trim().slice(0, 1200);
+          }
+        }
+      }
+
+      // Sigrún verification: skip empty or duplicate card titles
+      const existingDup = findExistingVaultCardByTitle(world, item.title);
+      if (existingDup) {
+        if (!artifacts.includes(existingDup.nuid)) artifacts.push(existingDup.nuid);
+        item.done = true;
+        continue;
+      }
+
+      if (view.commitPolicy === 'stage') {
+        stagedLowConf.push({
+          kind: 'card',
+          title: item.title,
+          sig: cardSig,
+          content: cardContent,
+          parentPlaceNuid: rootArtifactNuid ?? view.scopeBoxes[0] ?? rootAnchorNuid,
+          targetNuid: rootArtifactNuid ?? taskCard.nuid,
+          rel: relVerb,
+          confidenceMilli: 560,
+          reason: `Task "${view.goal.slice(0, 32)}" staged "${item.title}" (${cardSig})`,
+        });
+        stagedThisSlice += 1;
+      } else {
+        const artNuid = allocateNextNuid(world, 'ODIN', cardSig, item.title, 'SYD');
+        state.engine.commands.card.create({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          card: {
+            nuid: artNuid,
+            title: item.title,
+            sig: cardSig,
+            type: cardSig,
+            parentPlaceNuid: rootArtifactNuid ?? view.scopeBoxes[0] ?? rootAnchorNuid,
+            tags: ['task-artifact', `task-mode-${view.mode}`, 'provisional'],
+            content: cardContent,
+            fields: {
+              task_nuid: taskCard.nuid,
+              status: 'provisional',
+              source: 'model',
+              source_tier: 'model',
+              confidence_milli: '560',
+            },
+          },
+        });
+        const anchorTarget = rootArtifactNuid && world.cards.has(rootArtifactNuid) ? rootArtifactNuid : taskCard.nuid;
+        if (!hasDuplicateLink(world, artNuid, anchorTarget, relVerb, 'forward', 'associative')) {
+          state.engine.commands.link.create({
+            actor: observer,
+            batchId,
+            mode: 'discovery',
+            link: {
+              id: makeUniqueLinkId('lnk-tart'),
+              sourceNuid: artNuid,
+              targetNuid: anchorTarget,
+              relationshipType: relVerb,
+              direction: 'forward',
+              axis: 'associative',
+              isBidirectional: false,
+              weightMilli: 560,
+            },
+          });
+        }
+        artifacts.push(artNuid);
+        commitOpsCount += 1;
+        builtThisSlice += 1;
+      }
+      item.done = true;
+    }
+
+    const remainingCount = frontier.filter((x) => !x.done).length;
+    if (builtThisSlice === 0 && stagedThisSlice === 0 && pendingItems.length > 0) nextQuiet += 1;
+    else nextQuiet = 0;
+
+    findingsSummary =
+      view.commitPolicy === 'stage'
+        ? `Staged ${stagedThisSlice} card(s) for review (${remainingCount} frontier slot(s) remaining).`
+        : `Materialized ${builtThisSlice} provisional card(s) (${artifacts.length} total, ${remainingCount} remaining).`;
+    if (remainingCount === 0) {
+      nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+    }
+    recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
+  } else if (stepName === 'queue_curiosity_and_link' || stepName === 'valkyrie_consistency_audit') {
+    let repairedLinks = 0;
+    let harvestedWhispers = 0;
+    const artifactCards = artifacts.map((id) => world.cards.get(id)).filter((c) => c && !c.deleted);
+    const anchorTarget = rootArtifactNuid && world.cards.has(rootArtifactNuid) ? rootArtifactNuid : taskCard.nuid;
+
+    for (const c of artifactCards) {
+      if (c.nuid !== anchorTarget && !hasDuplicateLink(world, c.nuid, anchorTarget, 'part_of', 'forward', 'compositional')) {
+        const hasAnyAnchor = world.links.some(
+          (l) => (l.sourceNuid === c.nuid && l.targetNuid === anchorTarget) || (l.targetNuid === c.nuid && l.sourceNuid === anchorTarget),
+        );
+        if (!hasAnyAnchor) {
+          state.engine.commands.link.create({
+            actor: observer,
+            batchId,
+            mode: 'discovery',
+            link: {
+              id: makeUniqueLinkId('lnk-repaired'),
+              sourceNuid: c.nuid,
+              targetNuid: anchorTarget,
+              relationshipType: 'part_of',
+              direction: 'forward',
+              axis: 'compositional',
+              isBidirectional: false,
+              weightMilli: 500,
+            },
+          });
+          repairedLinks += 1;
+          commitOpsCount += 1;
+        }
+      }
+      if (harvestedWhispers < 3 && ctx.harvestWhispersFromText && c.content) {
+        const res = ctx.harvestWhispersFromText(c.content, { targetNuid: c.nuid, maxNew: 1, observer });
+        if (Array.isArray(res)) harvestedWhispers += res.length;
+      }
+    }
+
+    if (findings.length === 0 && artifactCards.length > 0) {
+      findings = artifactCards
+        .filter((c) => c.nuid !== rootArtifactNuid)
+        .slice(0, 6)
+        .map((c) => ({
+          label: `${c.title}: ${String(c.content ?? '').slice(0, 96)}`,
+          confidenceMilli: 560,
+          commitTier: 'provisional',
+          sources: [c.nuid],
+          contradictions: [],
+          claimText: String(c.content ?? '').slice(0, 240),
+        }));
+    }
+
+    findingsSummary = `Organ audit complete: ${artifactCards.length} artifact(s), +${repairedLinks} repaired link(s), +${harvestedWhispers} curiosity whisper(s).`;
+    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+    recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
+  } else if (stepName === 'scope_and_audit_cards') {
     const audit = auditCardSubgraph(scopedCards, scopedLinks);
     for (const g of audit.gaps) openGaps.add(g);
     findingsSummary = `Audited ${audit.cardCount} scoped card(s), ${audit.linkCount} link(s), ${audit.passageCardCount} passage(s).`;
@@ -547,7 +996,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
         const o = entityByTitle.get(String(svo.object ?? '').trim().toLowerCase());
         if (!s || !o || s.nuid === o.nuid) continue;
         const rel = String(svo.predicate ?? 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'related_to';
-        if (hasDuplicateLink(world, s.nuid, o.nuid, rel, 'forward', 'semantic')) continue;
+        if (hasDuplicateLink(world, s.nuid, o.nuid, rel, 'forward', 'associative')) continue;
 
         const conf = 520; // deterministic Textacy SVO -> provisional tier by default so it refines safely
         if (conf >= autonomy.autoCommitProvisionalMilli) {
@@ -606,7 +1055,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
 
     for (const ch of ordering.chains) {
       for (const edge of ch.edges) {
-        if (hasDuplicateLink(world, edge.fromNuid, edge.toNuid, 'precedes', 'forward', 'temporal')) continue;
+        if (hasDuplicateLink(world, edge.fromNuid, edge.toNuid, 'precedes', 'forward', 'causal')) continue;
         if (edge.confidenceMilli >= autonomy.autoCommitProvisionalMilli) {
           state.engine.commands.link.create({
             actor: observer,
@@ -692,7 +1141,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
       } else {
         newFindings.push(entry);
         for (const s of sc.supports.slice(0, 3)) {
-          if (world.cards.has(s.cardNuid) && !hasDuplicateLink(world, s.cardNuid, taskCard.nuid, 'evidence_of', 'forward', 'epistemic')) {
+          if (world.cards.has(s.cardNuid) && !hasDuplicateLink(world, s.cardNuid, taskCard.nuid, 'evidence_of', 'forward', 'associative')) {
             state.engine.commands.link.create({
               actor: observer,
               batchId,
@@ -756,16 +1205,18 @@ export async function stepTask(taskNuidOrRef, ctx) {
             sig: 'CON',
             type: 'CON',
             parentPlaceNuid: view.scopeBoxes[0] ?? rootAnchorNuid,
-            tags: ['task-synthesis', top.commitTier === 'asserted' ? 'asserted' : 'provisional'],
+            tags: ['task-synthesis', 'provisional'],
             content: synthContent,
             fields: {
               task_nuid: taskCard.nuid,
-              status: top.commitTier === 'asserted' ? 'asserted' : 'provisional',
-              confidence_milli: String(top.confidenceMilli),
+              status: 'provisional',
+              source: 'model',
+              source_tier: 'model',
+              confidence_milli: String(Math.min(top.confidenceMilli, 450)),
             },
           },
         });
-        if (!hasDuplicateLink(world, synthNuid, taskCard.nuid, 'synthesizes', 'forward', 'epistemic')) {
+        if (!hasDuplicateLink(world, synthNuid, taskCard.nuid, 'synthesizes', 'forward', 'associative')) {
           state.engine.commands.link.create({
             actor: observer,
             batchId,
@@ -794,13 +1245,19 @@ export async function stepTask(taskNuidOrRef, ctx) {
   }
 
   const nextSlicesRun = view.slicesRun + 1;
-  if (nextStatus === 'running' && nextSlicesRun >= autonomy.maxIdleSlicesPerTask) {
+  const sliceCap =
+    ctx.queueManaged && view.mode !== 'investigate'
+      ? Math.max(autonomy.maxIdleSlicesPerTask, 24)
+      : autonomy.maxIdleSlicesPerTask;
+  if (nextStatus === 'running' && nextSlicesRun >= sliceCap) {
     nextStatus = 'paused';
   }
 
   const updatedView = {
     nuid: taskCard.nuid,
     goal: view.goal,
+    mode: view.mode,
+    commitPolicy: view.commitPolicy,
     status: nextStatus,
     scopeBoxes: view.scopeBoxes,
     scopeDocs: view.scopeDocs,
@@ -823,6 +1280,9 @@ export async function stepTask(taskNuidOrRef, ctx) {
       task_slices_run: String(nextSlicesRun),
       task_quiet_passes: String(nextQuiet),
       task_lm_calls: String(nextLmCalls),
+      task_frontier_json: JSON.stringify(frontier),
+      task_artifacts_json: JSON.stringify(artifacts),
+      ...(rootArtifactNuid ? { task_root_artifact_nuid: rootArtifactNuid } : {}),
       task_findings_json: JSON.stringify(findings),
       task_findings_summary: findingsSummary,
       task_open_gaps_json: JSON.stringify(updatedView.openGaps),
@@ -868,7 +1328,16 @@ export function controlTaskStatus(taskNuidOrRef, action, ctx) {
 }
 
 export function approveStagedTaskChanges(taskNuidOrRef, ctx) {
-  const { state, world, observer = 'creator:odin', makeUniqueLinkId, hasDuplicateLink, syncWorldAndPersist, recordTrace } = ctx;
+  const {
+    state,
+    world,
+    observer = 'creator:odin',
+    allocateNextNuid,
+    makeUniqueLinkId,
+    hasDuplicateLink,
+    syncWorldAndPersist,
+    recordTrace,
+  } = ctx;
   const taskCard = findTaskCard(world, taskNuidOrRef);
   if (!taskCard) return { ok: false, error: 'No matching task card exists in Mimir.' };
   const view = serializeTaskCardView(taskCard);
@@ -879,10 +1348,66 @@ export function approveStagedTaskChanges(taskNuidOrRef, ctx) {
   const batchId = `task-approve-${Date.now().toString(36)}`;
   let applied = 0;
   const nextFindings = [...view.findings];
+  const nextArtifacts = Array.isArray(view.artifacts) ? [...view.artifacts] : [];
 
   for (const item of view.stagedLowConf) {
-    if (item.kind === 'link' && world.cards.has(item.sourceNuid) && world.cards.has(item.targetNuid)) {
-      if (!hasDuplicateLink(world, item.sourceNuid, item.targetNuid, item.rel || 'related_to', 'forward', 'semantic')) {
+    if (item.kind === 'card' && item.title && allocateNextNuid) {
+      const existing = findExistingVaultCardByTitle(world, item.title);
+      let artNuid = existing?.nuid;
+      if (!artNuid) {
+        const sig = normalizeTaskArtifactSig(item.sig, view.mode === 'learn' ? 'CON' : 'LOC');
+        artNuid = allocateNextNuid(world, 'ODIN', sig, item.title, 'SYD');
+        state.engine.commands.card.create({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          card: {
+            nuid: artNuid,
+            title: item.title,
+            sig,
+            type: sig,
+            parentPlaceNuid: item.parentPlaceNuid ?? view.rootArtifactNuid ?? view.scopeBoxes[0],
+            tags: ['task-artifact', `task-mode-${view.mode}`, 'provisional'],
+            content: item.content || item.reason || item.title,
+            fields: {
+              task_nuid: taskCard.nuid,
+              status: 'provisional',
+              source: 'model',
+              confidence_milli: String(item.confidenceMilli ?? 560),
+            },
+          },
+        });
+      }
+      const anchor = item.targetNuid && world.cards.has(item.targetNuid) ? item.targetNuid : taskCard.nuid;
+      if (!hasDuplicateLink(world, artNuid, anchor, item.rel || 'part_of', 'forward', 'associative')) {
+        state.engine.commands.link.create({
+          actor: observer,
+          batchId,
+          mode: 'discovery',
+          link: {
+            id: makeUniqueLinkId('lnk-appr-card'),
+            sourceNuid: artNuid,
+            targetNuid: anchor,
+            relationshipType: item.rel || 'part_of',
+            direction: 'forward',
+            axis: 'associative',
+            isBidirectional: false,
+            weightMilli: item.confidenceMilli ?? 560,
+          },
+        });
+      }
+      if (!nextArtifacts.includes(artNuid)) nextArtifacts.push(artNuid);
+      nextFindings.push({
+        label: `${item.title}: ${String(item.content || item.reason || '').slice(0, 88)}`,
+        confidenceMilli: item.confidenceMilli ?? 560,
+        commitTier: 'user_approved',
+        sources: [artNuid],
+        contradictions: [],
+        claimText: String(item.content || item.reason || '').slice(0, 200),
+      });
+      applied += 1;
+    } else if (item.kind === 'link' && world.cards.has(item.sourceNuid) && world.cards.has(item.targetNuid)) {
+      if (!hasDuplicateLink(world, item.sourceNuid, item.targetNuid, item.rel || 'related_to', 'forward', 'associative')) {
         state.engine.commands.link.create({
           actor: observer,
           batchId,
@@ -926,6 +1451,7 @@ export function approveStagedTaskChanges(taskNuidOrRef, ctx) {
     batchId,
     {
       task_status: nextStatus,
+      task_artifacts_json: JSON.stringify(nextArtifacts),
       task_findings_json: JSON.stringify(nextFindings),
       task_findings_summary: nextSummary,
       task_staged_low_conf_json: '[]',
@@ -987,7 +1513,7 @@ export function runPassiveCrossBoxBridgePass(ctx) {
   const batchId = `cross-box-${Date.now().toString(36)}`;
 
   for (const p of proposals) {
-    if (hasDuplicateLink(world, p.sourceNuid, p.targetNuid, p.relation, 'forward', 'semantic')) continue;
+    if (hasDuplicateLink(world, p.sourceNuid, p.targetNuid, p.relation, 'forward', 'associative')) continue;
     if (p.confidenceMilli >= autonomy.autoCommitProvisionalMilli) {
       state.engine.commands.link.create({
         actor: observer,

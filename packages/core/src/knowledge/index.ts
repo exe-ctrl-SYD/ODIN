@@ -4,3 +4,4 @@
 export * from './context';
 export * from './huginn';
 export * from './muninn';
+export * from './opCatalogue';

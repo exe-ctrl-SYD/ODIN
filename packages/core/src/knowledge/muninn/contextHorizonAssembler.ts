@@ -2,6 +2,8 @@
 // @intent: Compress ECS state relative to a focal entity within a hop horizon while preserving vertical containment, RSP kinetics, and epistemic boundaries.
 
 import type { FractalTopologyIndex, NodeBoundaryTable } from '../../cognition/cognitiveNode';
+import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
+import { selectTopKDeskNodes } from '../../cognition/workingDesk';
 import type { CoreWorldState } from '../../persistence/store';
 import { WorldRegistry } from '../../time/worldRegistry';
 import { evaluateMediumKinetics } from '../../sim/rsp/rspKineticsEngine';
@@ -164,6 +166,9 @@ export interface FractalHorizonOptions {
   seed?: number;
   topology?: FractalTopologyIndex;
   boundaries?: NodeBoundaryTable;
+  rsp?: MetacognitiveRspEngine;
+  queryText?: string;
+  overlay?: Readonly<Record<string, number>>;
 }
 
 export interface FractalHorizonResult {
@@ -271,6 +276,7 @@ export function assembleFractalHorizon(
     zoom: maxZoom,
     topology: options.topology,
     boundaries: options.boundaries,
+    rsp: options.rsp,
     includeVttEmbodiment: options.includeVttEmbodiment,
   });
 
@@ -328,13 +334,36 @@ export function assembleFractalHorizon(
   const visibleViews = new Map<string, CognitiveNodeView>([[focalNode.identity.nuid, focalNode]]);
   const contextNodes: LoreContextNode[] = [cognitiveNodeToLoreContextNode(focalNode, maxZoom)];
 
+  let orderedNeighbors = Array.from(neighborZoom.entries());
+  if (orderedNeighbors.length > maxNeighbors) {
+    const candCards = orderedNeighbors
+      .map(([nuid]) => world.cards.get(nuid))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && !c.deleted));
+    const ranked = selectTopKDeskNodes(candCards, world.links, {
+      topK: maxNeighbors,
+      queryText: options.queryText,
+      seedNuids: [focalNode.identity.nuid],
+      observer: observerCtx.observer,
+      role: observerCtx.role,
+      rspProfile: options.rsp?.computeModulation(),
+      overlay: options.overlay,
+    });
+    const prioritized: Array<[string, 0 | 1]> = [];
+    for (const r of ranked) {
+      const z = neighborZoom.get(r.card.nuid);
+      if (z !== undefined) prioritized.push([r.card.nuid, z]);
+    }
+    orderedNeighbors = prioritized;
+  }
+
   let addedNeighbors = 0;
-  for (const [nNuid, z] of neighborZoom.entries()) {
+  for (const [nNuid, z] of orderedNeighbors) {
     if (addedNeighbors >= maxNeighbors) break;
     const projected = projectCognitiveNodeForObserver(world, nNuid, observerCtx, {
       zoom: z,
       topology: options.topology,
       boundaries: options.boundaries,
+      rsp: options.rsp,
       includeVttEmbodiment: options.includeVttEmbodiment,
     });
     if (!projected) continue;

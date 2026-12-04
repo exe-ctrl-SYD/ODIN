@@ -149,6 +149,36 @@ const SPECIAL_COMMON_PLURALS: Record<string, string> = Object.assign(Object.crea
   gases: 'gas',
   viruses: 'virus',
   sinuses: 'sinus',
+  alveoli: 'alveolus',
+  bronchi: 'bronchus',
+  ganglia: 'ganglion',
+  nuclei: 'nucleus',
+  atria: 'atrium',
+  villi: 'villus',
+  stimuli: 'stimulus',
+  vertebrae: 'vertebra',
+  fasciae: 'fascia',
+  laminae: 'lamina',
+  meninges: 'meninx',
+  foci: 'focus',
+  radii: 'radius',
+  cilia: 'cilium',
+  flagella: 'flagellum',
+  mitochondria: 'mitochondrion',
+  bacteria: 'bacterium',
+  criteria: 'criterion',
+  phenomena: 'phenomenon',
+  teeth: 'tooth',
+  feet: 'foot',
+  children: 'child',
+  men: 'man',
+  women: 'woman',
+  knives: 'knife',
+  leaves: 'leaf',
+  wolves: 'wolf',
+  lives: 'life',
+  halves: 'half',
+  selves: 'self',
 });
 
 /** Conservative common-noun singularization for single tokens; preserves singular -s/-us/-is/-ss/-ics words. */
@@ -553,7 +583,11 @@ export function clusterPersonalNames(
     nodes[drop].parent = keep;
     nodes[keep].count += nodes[drop].count;
     nodes[keep].personal = nodes[keep].personal || nodes[drop].personal;
-    if (!nodes[keep].sig && nodes[drop].sig) nodes[keep].sig = nodes[drop].sig;
+    const keepSig = String(nodes[keep].sig ?? '').trim().toUpperCase();
+    const dropSig = String(nodes[drop].sig ?? '').trim().toUpperCase();
+    if ((!keepSig || keepSig === 'CPT' || keepSig === 'LOR') && dropSig && dropSig !== 'CPT' && dropSig !== 'LOR') {
+      nodes[keep].sig = nodes[drop].sig;
+    }
     for (const key of nodes[drop].neighbours) {
       if (!nodes[keep].neighbours.includes(key)) nodes[keep].neighbours.push(key);
     }
@@ -690,37 +724,74 @@ export function clusterPersonalNames(
     }
     return { clusters: clustersEarly, candidates };
   }
+  const HONORIFIC_TITLE_TOKENS = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'sir', 'dame', 'lord', 'lady', 'captain', 'colonel', 'inspector']);
   for (const node of nodes) {
     if (find(node.index) !== node.index) continue;
-    if (!node.personal || !isFullPersonalName(node.name)) continue;
+    const rawParts = nameTokens(node.name);
+    const isHonorificSurname =
+      rawParts.length === 2 &&
+      HONORIFIC_TITLE_TOKENS.has(rawParts[0].toLowerCase()) &&
+      startsWithCapitalLetter(rawParts[1]);
+    if (!node.personal || !isFullPersonalName(node.name) || isHonorificSurname) continue;
     const surname = entityIdentityKey(lastSurname(node.name));
     if (!surname) continue;
     const list = fullBySurname.get(surname) ?? [];
     list.push(node.index);
     fullBySurname.set(surname, list);
   }
+  const fullByGivenName = new Map<string, number[]>();
   for (const node of nodes) {
     if (find(node.index) !== node.index) continue;
-    if (!node.personal || isFullPersonalName(node.name)) continue;
-    const tokens = contentTokens(node.name);
+    if (!node.personal || !isFullPersonalName(node.name)) continue;
+    const parts = contentTokens(node.name).filter((p) => p.length > 1);
+    if (parts.length < 2) continue;
+    if (HONORIFIC_TITLE_TOKENS.has(parts[0].toLowerCase())) continue;
+    const given = entityIdentityKey(parts[0]);
+    if (!given) continue;
+    const list = fullByGivenName.get(given) ?? [];
+    list.push(node.index);
+    fullByGivenName.set(given, list);
+  }
+  for (const node of nodes) {
+    if (find(node.index) !== node.index) continue;
+    const rawParts = nameTokens(node.name);
+    const isHonorificSurname =
+      rawParts.length === 2 &&
+      HONORIFIC_TITLE_TOKENS.has(rawParts[0].toLowerCase()) &&
+      startsWithCapitalLetter(rawParts[1]);
+    if (!node.personal || (isFullPersonalName(node.name) && !isHonorificSurname)) continue;
+    const tokens = isHonorificSurname ? [rawParts[1]] : contentTokens(node.name);
     if (tokens.length !== 1 || tokens[0].length < 3) continue;
     if (!startsWithCapitalLetter(tokens[0]) && !startsWithCapitalLetter(node.name)) continue;
-    const fulls = (fullBySurname.get(entityIdentityKey(node.name)) ?? []).filter((index) => find(index) === index);
-    if (fulls.length === 0) continue;
-    const supported = fulls.filter((index) => {
-      if (sigCompatibility(node.sig, nodes[index].sig) === 'conflict') return false;
-      const relation = relateMentionContext(node, nodes[index]);
-      if (relation === 'support') return true;
-      // The only full name in this document, and the type does not clash.
-      return fulls.length === 1;
-    });
-    if (supported.length === 1) {
-      union(node.index, supported[0], 'surname-full-name');
+    const keyTok = entityIdentityKey(tokens[0]);
+    const fulls = (fullBySurname.get(keyTok) ?? []).filter((index) => find(index) === index && index !== node.index);
+    if (fulls.length > 0) {
+      const supported = fulls.filter((index) => {
+        if (sigCompatibility(node.sig, nodes[index].sig) === 'conflict') return false;
+        if (fulls.length === 1) return true;
+        return relateMentionContext(node, nodes[index]) === 'support';
+      });
+      if (supported.length === 1) {
+        union(node.index, supported[0], 'surname-full-name');
+        continue;
+      }
+      for (const index of fulls) {
+        if (relateMentionContext(node, nodes[index]) === 'conflict') continue;
+        candidates.push({ name: node.name, other: nodes[index].name, reason: 'surname-full-name' });
+      }
       continue;
     }
-    for (const index of fulls) {
-      if (relateMentionContext(node, nodes[index]) === 'conflict') continue;
-      candidates.push({ name: node.name, other: nodes[index].name, reason: 'surname-full-name' });
+    if (!isHonorificSurname) {
+      const givenMatches = (fullByGivenName.get(keyTok) ?? []).filter((index) => find(index) === index && index !== node.index);
+      if (givenMatches.length === 1) {
+        const target = givenMatches[0];
+        if (
+          sigCompatibility(node.sig, nodes[target].sig) !== 'conflict' &&
+          relateMentionContext(node, nodes[target]) !== 'conflict'
+        ) {
+          union(node.index, target, 'surname-full-name');
+        }
+      }
     }
   }
 

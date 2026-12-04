@@ -630,12 +630,21 @@ export function verifyLmCognitiveProposal(params: {
       rejectedClaims.push({
         claim,
         reason: 'belief_contradiction',
-        detail: `Contradicts higher-trust ${existing.dominantTier} belief (${existing.entity}.${existing.key}=${JSON.stringify(existing.value)} vs model=${JSON.stringify(claim.value)}).`,
+        detail: `Contradicts higher-trust ${existing.dominantTier} belief (${existing.entity}.${claim.key}=${JSON.stringify(existing.value)} vs model=${JSON.stringify(claim.value)}).`,
         existingBelief: {
           value: existing.value,
           dominantTier: existing.dominantTier,
           confidenceMilli: existing.confidenceMilli,
         },
+      });
+      continue;
+    }
+
+    if (!hasValidGroundedCitation(claim.citations)) {
+      rejectedClaims.push({
+        claim,
+        reason: 'tbd_fabrication',
+        detail: `Claim "${claim.subject}.${claim.key}" lacks a grounded vault or source citation.`,
       });
       continue;
     }
@@ -757,6 +766,19 @@ export function verifyLmCognitiveProposal(params: {
     }
   }
 
+  const safeFollowUpQuestions: string[] = [];
+  for (const rawQ of proposal.followUpQuestions ?? []) {
+    let q = String(rawQ ?? '').trim();
+    if (!q) continue;
+    for (const lit of sealedLiterals) {
+      if (!lit) continue;
+      const escaped = lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      q = q.replace(new RegExp(escaped, 'gi'), '[REDACTED]');
+    }
+    if (q.includes('[REDACTED]')) continue;
+    safeFollowUpQuestions.push(q);
+  }
+
   for (const rc of rejectedClaims) diagnostics.push(`${rc.reason}: ${rc.detail}`);
   for (const rr of rejectedRelations) diagnostics.push(`${rr.reason}: ${rr.detail}`);
 
@@ -769,7 +791,7 @@ export function verifyLmCognitiveProposal(params: {
     acceptedRelations,
     rejectedRelations,
     tbdHonored: proposal.tbdHonored,
-    followUpQuestions: proposal.followUpQuestions,
+    followUpQuestions: safeFollowUpQuestions,
     diagnostics,
   };
 }

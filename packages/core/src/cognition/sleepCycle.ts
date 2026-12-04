@@ -29,7 +29,7 @@ import {
   type SleepDStarRouteCache,
 } from '../knowledge/huginn/huginnNavigator';
 import { FactArena, FactKind, FactStatus } from './arena';
-import { reconcileCanon, type ReconciliationReport } from './canonReconciler';
+import { reconcileCanon, type ReconciliationReport, type StagedWhisperFactCheckInput } from './canonReconciler';
 import {
   clusterPersonalNames,
   entityIdentityKey,
@@ -54,6 +54,13 @@ import {
   recordSleepGoapOutcomes,
   type SleepGoapPlanReport,
 } from '../intent/norn/sleepGoapPlanner';
+import type { ConceptHabitOverlay } from './conceptHabitOverlay';
+import type { CalibrationTally } from './runeDescent';
+import type {
+  CortexVerifierReveal,
+  SituationalCortex,
+  SituationalSleepSummary,
+} from './situationalCortex';
 import type { ActionRegistry } from '../sim/actionRegistry';
 
 export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence';
@@ -244,6 +251,12 @@ export interface SleepCycleStepInput {
   sweepOffset?: number;
   actionRegistry?: ActionRegistry;
   dstarCache?: SleepDStarRouteCache;
+  stagedWhispers?: readonly StagedWhisperFactCheckInput[];
+  habitOverlay?: ConceptHabitOverlay;
+  calibrationTally?: CalibrationTally;
+  situationalCortex?: SituationalCortex;
+  cortexVerifierReveals?: readonly CortexVerifierReveal[];
+  cortexDryRun?: boolean;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -285,6 +298,8 @@ export interface SleepCycleStepResult {
   reconciliation: ReconciliationReport;
   incremental: SleepIncrementalTelemetry;
   goapPlan?: SleepGoapPlanReport;
+  calibrationGapDrive?: ReturnType<CalibrationTally['computeCalibrationGapDrive']>;
+  cortexSummary?: SituationalSleepSummary;
   pausedReason?: string;
   capped?: boolean;
   cappedReason?: string;
@@ -1105,6 +1120,15 @@ export function evaluateSleepImmuneGate(
     if (isSystemProtectedCard(targetCard)) {
       reasons.push(`System-protected card "${input.targetNuid}" cannot be modified by Sleep Cycle.`);
     }
+    if (
+      targetCard &&
+      (input.action === 'discover_card' || input.action === 'settle_tbd') &&
+      (targetCard.tags ?? []).some((t) =>
+        ['emergent-thesis', 'source-box', 'source-passage', 'source-section'].includes(String(t).trim().toLowerCase()),
+      )
+    ) {
+      reasons.push(`Container or synthesis card "${targetCard.title}" cannot be targeted by ${input.action}.`);
+    }
   }
 
   if (input.targetTitle && (input.action === 'discover_card' || input.action === 'settle_tbd')) {
@@ -1144,6 +1168,11 @@ export function evaluateSleepImmuneGate(
         reasons.push(`Card "${card.title}" carries unresolved contradictions.`);
       }
       const docs = listCardSourceDocs(card);
+      const srcOrig = String(card.fields?.source ?? '').trim().toLowerCase();
+      const srcTier = String(card.fields?.source_tier ?? '').trim().toLowerCase();
+      if (srcOrig === 'model' || srcTier === 'model' || srcTier === 'rumor' || input.sourceOrigin === 'model') {
+        reasons.push(`Card "${card.title}" originates from model/rumor tier and cannot auto-promote to asserted without non-model corroboration.`);
+      }
       const hasSpan = Number(card.fields?.source_start ?? -1) >= 0 && Number(card.fields?.source_end ?? -1) >= 0;
       const prose = cardReadableProse(card);
       const activeLinks = world.links.filter(
@@ -1535,6 +1564,18 @@ function findMultiWordConceptCandidates(
   };
 
   for (const card of activeCards) {
+    const srcOrig = String(card.fields?.source ?? '').trim().toLowerCase();
+    const srcTier = String(card.fields?.source_tier ?? '').trim().toLowerCase();
+    if (srcOrig === 'model' || srcTier === 'model') continue;
+    if (
+      (card.tags ?? []).some((t) =>
+        ['whisper', 'emergent-thesis', 'source-box', 'source-passage', 'source-section'].includes(
+          String(t).trim().toLowerCase(),
+        ),
+      )
+    ) {
+      continue;
+    }
     const prose = cardReadableProse(card);
     if (!prose) continue;
     let pos = 0;
@@ -2099,6 +2140,13 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     return out;
   };
 
+  const blockedByJob: Record<SleepJobKind, number> = {
+    build_context: 0,
+    link_ideas: 0,
+    revise_confidence: 0,
+    discover_and_settle_tbd: 0,
+    merge_duplicates: 0,
+  };
   const tryApply = (
     p: Omit<SleepProposal, 'applied' | 'blockedByImmune' | 'immuneVerdict'>,
     immuneCheck: SleepImmuneCheckInput,
@@ -2113,6 +2161,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     );
     if (!verdict.allowed) {
       summary.immuneBlocked += 1;
+      blockedByJob[p.job] = (blockedByJob[p.job] ?? 0) + 1;
       proposals.push({
         ...p,
         applied: false,
@@ -2517,7 +2566,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
   }
   for (const card of activeForPhrase) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && remainingBudget <= mergeMaxStopRemaining) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
@@ -2588,7 +2637,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
   }
   for (const frag of activeAfterPhrase) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && remainingBudget <= mergeMaxStopRemaining) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshFrag = world.cards.get(frag.nuid);
     if (!freshFrag || freshFrag.deleted || isColdStorageCard(freshFrag)) continue;
@@ -2643,14 +2692,14 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   // 3D. Plurals & derived forms (plus explicit synonymous concepts like "Pavlovian conditioning" <-> "Classical Conditioning")
   const activeForPlural =
-    (canApply && remainingBudget <= 0) || (!canApply && job3Staged >= maxStagedPerStage)
+    (canApply && remainingBudget <= mergeMaxStopRemaining) || (!canApply && job3Staged >= maxStagedPerStage)
       ? []
       : listScopedWorkingCards();
   const activeKeyMap = buildCardByKeyIndex(activeForPlural);
   const uncertainPairs = uncertainSurfacePairs(activeForPlural.map((c) => c.title));
 
   for (const pair of uncertainPairs) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && remainingBudget <= mergeMaxStopRemaining) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
     const leftCands = getNullBucket(activeKeyMap, entityIdentityKey(pair.name)).filter(
       (c) => !c.deleted && !isColdStorageCard(c),
@@ -2714,7 +2763,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   for (const card of activePostUncertain) {
-    if (canApply && remainingBudget <= 0) break;
+    if (canApply && remainingBudget <= mergeMaxStopRemaining) break;
     if (!canApply && job3Staged >= maxStagedPerStage) break;
     const freshCard = world.cards.get(card.nuid);
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
@@ -2860,6 +2909,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     cards: visibleCardsForReconcile,
     links: linksForReconcile,
     lexicon,
+    ...(input.stagedWhispers && input.stagedWhispers.length > 0 ? { stagedWhispers: input.stagedWhispers } : {}),
     options: {
       highConfidenceThreshold: highThreshold,
       maxProposals: 80,
@@ -3418,7 +3468,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         direction = 'up';
         rationale = `corroborated(sources=${independentCount},tier=${nextTier},links=${activeLinks})`;
       } else if (
-        (explicitTier === 'rumor' || explicitTier === 'model' || ledgerBelief !== null) &&
+        (explicitTier === 'rumor' || explicitTier === 'model' || (ledgerBelief !== null && ledgerBelief.observations.length > 0)) &&
         currentConf > evidenceScore + 20
       ) {
         nextConf = evidenceScore;
@@ -3666,6 +3716,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       plan: goapPlan,
       byJob: summary.byJob,
       blockedCount,
+      blockedByJob,
       tick: world.tick,
     });
   }
@@ -3673,12 +3724,22 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
     : Math.min(totalActiveCards, scopeNuidSet.size);
 
+  const cortexSummary = input.situationalCortex
+    ? input.situationalCortex.consolidateSleep(input.cortexVerifierReveals ?? [], {
+        dryRun: Boolean(input.cortexDryRun),
+        day: world.tick,
+        lexicon,
+      })
+    : undefined;
+
   return {
     ok: true,
     cycle: cycleNumber,
     commitPolicy,
     batchId: appliedCount > 0 ? batchId : null,
-    progressed: appliedCount > 0,
+    progressed:
+      appliedCount > 0 ||
+      (cortexSummary !== undefined && (cortexSummary.fitNotesCount > 0 || cortexSummary.hebbUpdatedCount > 0)),
     appliedCount,
     stagedCount,
     blockedCount,
@@ -3687,6 +3748,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     schedule: postSchedule,
     reconciliation: recon,
     goapPlan,
+    ...(input.calibrationTally ? { calibrationGapDrive: input.calibrationTally.computeCalibrationGapDrive() } : {}),
+    ...(cortexSummary ? { cortexSummary } : {}),
     incremental: createIncrementalTelemetry({
       incremental: !dirtyInfo.fullScan,
       fullScan: dirtyInfo.fullScan,

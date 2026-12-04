@@ -373,9 +373,10 @@ export function recordSleepGoapOutcomes(params: {
   plan: SleepGoapPlanReport;
   byJob: Record<SleepGoapJobKind, number>;
   blockedCount: number;
+  blockedByJob?: Partial<Record<SleepGoapJobKind, number>>;
   tick: number;
 }): Array<{ actionId: string; job: SleepGoapJobKind; outcome: 'succeeded' | 'failed'; count: number }> {
-  const { registry, plan, byJob, blockedCount, tick } = params;
+  const { registry, plan, byJob, blockedCount, blockedByJob, tick } = params;
   registerSleepGoapActions(registry, { tick });
   const recorded: Array<{
     actionId: string;
@@ -384,9 +385,21 @@ export function recordSleepGoapOutcomes(params: {
     count: number;
   }> = [];
 
+  let anyJobHadBlocks = false;
+  if (blockedByJob) {
+    for (const v of Object.values(blockedByJob)) {
+      if ((v ?? 0) > 0) {
+        anyJobHadBlocks = true;
+        break;
+      }
+    }
+  }
+
   for (const job of plan.jobOrder) {
     const actionId = JOB_TO_ACTION[job];
     const count = Math.max(0, Math.trunc(byJob[job] ?? 0));
+    const allocated = Math.max(0, Math.trunc(plan.budgetByJob[job] ?? 0));
+    const jobBlocked = blockedByJob ? Math.max(0, Math.trunc(blockedByJob[job] ?? 0)) : blockedCount;
     if (count > 0) {
       registry.recordOutcome(actionId, {
         ok: true,
@@ -395,12 +408,12 @@ export function recordSleepGoapOutcomes(params: {
         reason: `applied=${count}`,
       });
       recorded.push({ actionId, job, outcome: 'succeeded', count });
-    } else if (blockedCount > 0) {
+    } else if (jobBlocked > 0 && allocated > 0 && (!anyJobHadBlocks || (blockedByJob?.[job] ?? 0) > 0)) {
       registry.recordOutcome(actionId, {
         ok: false,
         tick,
         goalId: plan.goalId,
-        reason: `no_progress_blocked=${blockedCount}`,
+        reason: `no_progress_blocked=${jobBlocked}`,
       });
       recorded.push({ actionId, job, outcome: 'failed', count: 0 });
     }

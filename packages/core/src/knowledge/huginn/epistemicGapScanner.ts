@@ -152,8 +152,11 @@ function isPopulatedFieldValue(value: unknown): boolean {
 
 const STRUCTURAL_GAP_SKIP_TAGS = new Set<string>([
   'source-box',
+  'source-section',
   'odin-task',
   'source-passage',
+  'passage',
+  'model-hypothesis',
   'emergent-thesis',
   'dialectical-bridge',
   'domain-bridge',
@@ -182,13 +185,21 @@ function isExcludedContainerOrSynthesisCard(card: CoreCardRecord): boolean {
   const fields = card.fields ?? {};
   if (
     fields.odin_container_kind === 'source_box' ||
+    fields.odin_container_kind === 'source_passage' ||
     fields.odin_epistemic_role === 'emergent_thesis' ||
+    String(fields.source ?? '').trim().toLowerCase() === 'model' ||
+    String(fields.source_tier ?? '').trim().toLowerCase() === 'model' ||
     Boolean(fields.odin_task_goal)
   ) {
     return true;
   }
   const title = String(card.title ?? '').trim();
-  if (/^Task:/i.test(title) || /\b(?:Bridge|Synthesis)\b/i.test(title)) {
+  if (
+    /^Task:/i.test(title) ||
+    /^(?:Dialectical|Domain|Convergent)\s+Bridge\b/i.test(title) ||
+    /^(?:Bridge|Synthesis)\s*:/i.test(title) ||
+    /\bCross-Box\s+Bridge\b/i.test(title)
+  ) {
     return true;
   }
   return false;
@@ -719,6 +730,7 @@ export function scanLexicalSeedAndGlossGaps(
   };
 
   if (includeSeedGlosses) {
+    let scannedSeedGlosses = 0;
     for (const syn of synsets) {
       if (!syn.gloss) continue;
       if (
@@ -730,6 +742,8 @@ export function scanLexicalSeedAndGlossGaps(
       ) {
         continue;
       }
+      scannedSeedGlosses += 1;
+      if (scannedSeedGlosses > 250) break;
       const snippet = `${syn.gloss.slice(0, 160)} (usage: ${syn.lemma})`;
       scanAlphaWords(syn.gloss, (w) => recordWord(w, 'seed-gloss', syn.id, snippet));
     }
@@ -738,11 +752,14 @@ export function scanLexicalSeedAndGlossGaps(
   if (includeVaultProse && cards.length > 0) {
     for (const card of cards) {
       if (!card || card.deleted) continue;
-      if (isSystemProtectedCard(card)) continue;
+      if (isSystemProtectedCard(card) || isExcludedContainerOrSynthesisCard(card)) continue;
       const titleSlice = String(card.title ?? '').slice(0, 160).replace(/@[a-z0-9_:-]+/gi, ' ');
-      const bodySlice = String(card.content ?? '').slice(0, 4000).replace(/@[a-z0-9_:-]+/gi, ' ');
-      const snippet = `Card "${card.title}" (${card.sig}): ${(bodySlice || titleSlice).replace(/\s+/g, ' ').slice(0, 160)}`;
-      if (titleSlice) scanAlphaWords(titleSlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
+      const bodyRaw = String(card.content ?? '').slice(0, 4000).replace(/@[a-z0-9_:-]+/gi, ' ');
+      const bodySlice = bodyRaw.replace(/(?<=[a-z0-9,;:]\s+)[A-Z][a-z]{2,}\b/g, ' ');
+      const snippet = `Card "${card.title}" (${card.sig}): ${(bodyRaw || titleSlice).replace(/\s+/g, ' ').slice(0, 160)}`;
+      if (titleSlice && !/^[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3}$/.test(titleSlice.trim())) {
+        scanAlphaWords(titleSlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
+      }
       if (bodySlice) scanAlphaWords(bodySlice, (w) => recordWord(w, 'vault-prose', card.nuid, snippet));
     }
   }

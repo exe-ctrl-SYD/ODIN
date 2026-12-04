@@ -1075,6 +1075,13 @@ export function projectCognitiveNodeForObserver(
     }
   }
 
+  if (options.rsp && !isSealedToObserver) {
+    const mod = options.rsp.computeModulation();
+    const baseSalience = node.kinetics.influence.salienceMilli;
+    const rspDelta = Math.trunc((mod.equilibriumStressMilli - 400) / 8) + (mod.hasActiveTraces ? 25 : 0);
+    node.kinetics.influence.salienceMilli = Math.max(0, Math.min(1000, baseSalience + rspDelta));
+  }
+
   const { checksum: _old, ...identityRest } = node.identity;
   const recomputed = computeCognitiveNodeChecksum({
     ...node,

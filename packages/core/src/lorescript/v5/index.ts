@@ -3,3 +3,5 @@
 
 export * from './compiler';
 export * from './commitPolicy';
+export * from './promises';
+export * from './gbnfGrammar';

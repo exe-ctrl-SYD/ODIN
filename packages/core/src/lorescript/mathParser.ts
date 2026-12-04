@@ -6,12 +6,14 @@ import {
   TBD_SENTINEL,
   fxDiv,
   fxMul,
+  fxSqrt,
   intAdd,
   intDivFloor,
   intModFloor,
   intMul,
   intSub,
   isTbdSentinel,
+  isqrt,
   parseFixedLiteral,
 } from '../kernel/fixedMath';
 
@@ -226,6 +228,10 @@ function parseExpressionInternal(
           case 'min':
             requireArgs(1, Number.MAX_SAFE_INTEGER);
             return { value: Math.min(...nums), milli };
+          case 'isqrt':
+            requireArgs(1);
+            if (nums[0] < 0) throw new Error('isqrt() expects non-negative input');
+            return { value: milli ? fxSqrt(nums[0]) : isqrt(nums[0]), milli };
           default:
             throw new Error(`Unknown function: ${id}`);
         }

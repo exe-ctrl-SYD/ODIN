@@ -1,7 +1,7 @@
 // @target: /packages/swarm/src/graphStructure.ts [new file] | @lang: typescript | @theory: Graph Theory & Community Structure
 // @intent: Domain-general structural audit, entity/link thread clustering, partial continuity ordering with Sigrun acyclicity + Eir swap repair, and cross-box bridge discovery over Mimir Cards.
 
-import type { CoreCardRecord, CoreLinkRecord, YggdrasilLexicalGraph } from '@workspace/core';
+import { selectTopKDeskNodes, type CoreCardRecord, type CoreLinkRecord, type YggdrasilLexicalGraph } from '@workspace/core';
 import type { ConceptDutyValkyrie, ValkyrieDutyVerdict } from './valkyrieDuties';
 
 export interface SubgraphAuditSummary {
@@ -557,8 +557,16 @@ export function discoverCrossBoxBridges(
     for (let j = i + 1; j < boxIds.length; j += 1) {
       const boxA = boxIds[i];
       const boxB = boxIds[j];
-      const cardsA = (boxCardsByRoot.get(boxA) ?? []).filter((c) => c && !c.deleted && !skipSig(c)).slice(0, 60);
-      const cardsB = (boxCardsByRoot.get(boxB) ?? []).filter((c) => c && !c.deleted && !skipSig(c)).slice(0, 60);
+      const eligibleA = (boxCardsByRoot.get(boxA) ?? []).filter((c) => c && !c.deleted && !skipSig(c));
+      const eligibleB = (boxCardsByRoot.get(boxB) ?? []).filter((c) => c && !c.deleted && !skipSig(c));
+      const cardsA =
+        eligibleA.length > 60
+          ? selectTopKDeskNodes(eligibleA, existingLinks, { topK: 60 }).map((s) => s.card)
+          : eligibleA;
+      const cardsB =
+        eligibleB.length > 60
+          ? selectTopKDeskNodes(eligibleB, existingLinks, { topK: 60 }).map((s) => s.card)
+          : eligibleB;
 
       for (const a of cardsA) {
         const titleA = a.title.trim().toLowerCase();

@@ -218,6 +218,7 @@ export function planGoal(options: {
   goal: GoalDefinition | undefined;
   actions: readonly ActionDefinition[];
   maxExploredStates?: number;
+  maxDepth?: number;
 }): PlanResult {
   const { entityId, cycle, facts, goal } = options;
   if (!goal) {
@@ -277,6 +278,10 @@ export function planGoal(options: {
         totalCost: current.cost,
       };
       return { ok: true, plan };
+    }
+
+    if (options.maxDepth !== undefined && current.steps.length >= Math.max(0, Math.trunc(options.maxDepth))) {
+      continue;
     }
 
     for (const action of orderedActions) {

@@ -411,3 +411,107 @@ export function topKInfluencedNodes(
     scoreMilli: item.scoreMilli,
   }));
 }
+
+export interface SalienceAttentionOptions {
+  readonly seedNodeIds: readonly string[];
+  readonly hops?: number;
+  readonly retentionMilli?: number;
+  readonly spreadMilli?: number;
+  readonly topK?: number;
+  readonly tbdSinkFloorMilli?: number;
+  readonly temperatureMilli?: number;
+  readonly boundaryPermMilli?: Int32Array;
+}
+
+export interface SalienceAttentionResult {
+  readonly topNodes: ReadonlyArray<{ nodeIdx: number; nodeId: string; scoreMilli: number }>;
+  readonly tbdSinkMilli: number;
+  readonly totalSignalMilli: number;
+  readonly shouldAbstain: boolean;
+  readonly attentionHash: string;
+}
+
+/**
+ * Runs goal-seeded fixed-point spreading activation on the `salience_attention` CSR channel
+ * with per-node outgoing mass conservation (cannot amplify signal) and a reserved `[TBD]` sink
+ * slot so low-signal or disconnected queries abstain cleanly.
+ */
+export function computeSalienceAttention(
+  graph: CsrGraph,
+  fieldSet: GraphInfluenceFieldSet,
+  options: SalienceAttentionOptions,
+): SalienceAttentionResult {
+  const hops = Math.max(1, Math.min(6, Math.trunc(options.hops ?? 3)));
+  const tempMilli = Math.max(100, Math.min(2000, Math.trunc(options.temperatureMilli ?? FIXED_SCALE)));
+  const retentionMilli = Math.max(
+    100,
+    Math.min(900, Math.trunc(options.retentionMilli ?? Math.max(200, 750 - Math.trunc((tempMilli - FIXED_SCALE) / 4)))),
+  );
+  // Conservation: retention + spread <= FIXED_SCALE so outgoing mass never amplifies
+  const spreadMilli = Math.max(
+    50,
+    Math.min(FIXED_SCALE - retentionMilli, Math.trunc(options.spreadMilli ?? FIXED_SCALE - retentionMilli)),
+  );
+  const topK = Math.max(1, Math.min(100, Math.trunc(options.topK ?? 10)));
+  const tbdSinkFloorMilli = Math.max(0, Math.min(950, Math.trunc(options.tbdSinkFloorMilli ?? 100)));
+
+  const seeds: Array<{ nodeIdx: number; valueMilli: number }> = [];
+  for (const rawId of options.seedNodeIds) {
+    const idx = graph.nodeToId.get(rawId);
+    if (idx !== undefined) {
+      seeds.push({ nodeIdx: idx, valueMilli: FIXED_SCALE });
+    }
+  }
+
+  const ch = ensureInfluenceChannel(fieldSet, 'salience_attention');
+  ch.fill(0);
+  if (seeds.length === 0) {
+    return {
+      topNodes: [],
+      tbdSinkMilli: FIXED_SCALE,
+      totalSignalMilli: 0,
+      shouldAbstain: true,
+      attentionHash: '00000000',
+    };
+  }
+
+  const perSeedMilli = Math.max(1, Math.trunc(FIXED_SCALE / seeds.length));
+  for (const s of seeds) {
+    ch[s.nodeIdx] = Math.min(FIXED_SCALE, ch[s.nodeIdx] + perSeedMilli);
+  }
+
+  diffuseChannel(graph, fieldSet, 'salience_attention', {
+    retentionMilli,
+    spreadMilli,
+    iterations: hops,
+    ...(options.boundaryPermMilli ? { boundaryPermMilli: options.boundaryPermMilli } : {}),
+  });
+
+  const topNodes = topKInfluencedNodes(graph, fieldSet, 'salience_attention', topK).filter(
+    (n) => n.scoreMilli > 0,
+  );
+
+  let topSignal = 0;
+  for (const n of topNodes) topSignal += n.scoreMilli;
+  const clampedSignal = Math.max(0, Math.min(FIXED_SCALE, topSignal));
+  const tbdSinkMilli = Math.max(tbdSinkFloorMilli, FIXED_SCALE - clampedSignal);
+  const shouldAbstain = topNodes.length === 0 || tbdSinkMilli >= 750;
+
+  let h = 2166136261;
+  const sig = `${hops}|${retentionMilli}|${spreadMilli}|${tbdSinkMilli}|${topNodes
+    .map((n) => `${n.nodeId}:${n.scoreMilli}`)
+    .join(',')}`;
+  for (let i = 0; i < sig.length; i += 1) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const attentionHash = (h >>> 0).toString(16).padStart(8, '0');
+
+  return {
+    topNodes,
+    tbdSinkMilli,
+    totalSignalMilli: clampedSignal,
+    shouldAbstain,
+    attentionHash,
+  };
+}

@@ -120,9 +120,10 @@
           <select id="ws-new-template" style="width:220px;">
             <option value="blank">Blank Slate (Root Only)</option>
           </select>
-          <select id="ws-new-lexicon-mode" style="width:195px;">
+          <select id="ws-new-lexicon-mode" style="width:215px;">
             <option value="seeded-9pos">Full 9-POS Seed Lexicon</option>
             <option value="minimal-glue">Minimal 9-POS Glue Only (Clean)</option>
+            <option value="blank">Zero-Seed Blank Lexicon (Grow From 1 Word)</option>
             <option value="clone-current">Clone Active Vocabulary</option>
           </select>
           <button id="ws-btn-create" class="teal sm">Create &amp; Open</button>
@@ -151,19 +152,23 @@
       <section id="ws-brain" class="workspace">
         <div class="main-grid">
           <div class="brain-stage">
-            <div class="stage-hud">
+            <div class="stage-hud" style="flex-wrap:wrap;">
               <div class="legend">
                 <span><span class="dot" style="background:var(--teal)"></span>Yggdrasil Lexicon</span>
-                <span><span class="dot" style="background:var(--cyan)"></span>Textacy / Muninn</span>
+                <span><span class="dot" style="background:var(--cyan)"></span>Textacy / Muninn / Cortex</span>
                 <span><span class="dot" style="background:var(--emerald)"></span>Huginn / Heimdall</span>
-                <span><span class="dot" style="background:var(--gold)"></span>Norn / Valkyries</span>
-                <span><span class="dot" style="background:var(--crimson)"></span>Blocked / Pruned</span>
+                <span><span class="dot" style="background:var(--violet)"></span>Ymir / Desk v5 &amp; RSP</span>
+                <span><span class="dot" style="background:var(--gold)"></span>Norn / Promise Book</span>
               </div>
-              <span id="huginn-status" class="pill safe">Huginn Secrets: Author Clearance</span>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button id="ymir-hud-pill" type="button" class="pill violet clickable" title="Inspect Ymir mood FSM, dual queue &amp; thought log">Ymir: Idle • propose_only</button>
+                <button id="cortex-hud-pill" type="button" class="pill cyan clickable" title="Inspect Situational Cortex &amp; Real-Graph GAR Engine">Cortex: 0 fit • 0 sprouts</button>
+                <span id="huginn-status" class="pill safe">Huginn Secrets: Author Clearance</span>
+              </div>
             </div>
 
             <div class="svg-wrap">
-              <svg id="brain-svg" class="brain-svg" viewBox="0 0 980 620" preserveAspectRatio="xMidYMid meet">
+              <svg id="brain-svg" class="brain-svg" viewBox="0 0 1080 650" preserveAspectRatio="xMidYMid meet">
                 <defs>
                   <radialGradient id="coreHalo" cx="50%" cy="50%" r="50%">
                     <stop offset="0%" stop-color="#f5b841" stop-opacity="0.22" />
@@ -178,90 +183,115 @@
                   </filter>
                 </defs>
 
-                <ellipse cx="490" cy="295" rx="430" ry="235" fill="none" stroke="#121a29" stroke-width="1.5" stroke-dasharray="4 6" />
-                <circle cx="485" cy="295" r="145" fill="url(#coreHalo)" />
+                <ellipse cx="540" cy="325" rx="480" ry="265" fill="none" stroke="#121a29" stroke-width="1.5" stroke-dasharray="4 6" />
+                <circle cx="520" cy="320" r="165" fill="url(#coreHalo)" />
 
                 <g id="axons-layer">
-                  <path id="axon-yggdrasil-textacy" class="axon" d="M 85 295 C 125 295, 130 185, 185 185" />
-                  <path id="axon-textacy-muninn" class="axon" d="M 185 185 C 245 185, 250 255, 305 255" />
-                  <path id="axon-muninn-huginn" class="axon" d="M 305 255 C 360 255, 365 295, 425 295" />
-                  <path id="axon-huginn-drives" class="axon" d="M 425 295 C 460 220, 505 185, 550 185" />
-                  <path id="axon-huginn-norn" class="axon" d="M 425 295 L 585 295" />
-                  <path id="axon-drives-norn" class="axon" d="M 550 185 C 575 220, 580 250, 585 295" />
+                  <path id="axon-yggdrasil-textacy" class="axon" d="M 85 320 C 125 320, 140 205, 195 205" />
+                  <path id="axon-textacy-muninn" class="axon" d="M 195 205 C 245 205, 255 260, 305 260" />
+                  <path id="axon-muninn-huginn" class="axon" d="M 305 260 C 360 260, 375 305, 430 305" />
+                  <path id="axon-muninn-cortex" class="axon" d="M 305 260 C 300 315, 295 340, 295 400" />
+                  <path id="axon-huginn-cortex" class="axon" d="M 430 305 C 375 335, 345 365, 295 400" />
+                  <path id="axon-huginn-ymir" class="axon" d="M 430 305 C 430 225, 435 170, 440 115" />
+                  <path id="axon-ymir-promises" class="axon" d="M 440 115 L 615 115" />
+                  <path id="axon-promises-norn" class="axon" d="M 615 115 C 625 190, 625 250, 625 320" />
+                  <path id="axon-huginn-drives" class="axon" d="M 430 305 C 470 250, 505 225, 540 220" />
+                  <path id="axon-huginn-norn" class="axon" d="M 430 305 C 495 315, 560 320, 625 320" />
+                  <path id="axon-drives-norn" class="axon" d="M 540 220 C 580 245, 600 280, 625 320" />
+                  <path id="axon-cortex-norn" class="axon" d="M 295 400 C 415 410, 520 385, 625 320" />
 
-                  <path id="axon-norn-alpha" class="axon" d="M 585 295 C 665 265, 690 155, 790 155" />
-                  <path id="axon-norn-beta" class="axon" d="M 585 295 C 675 295, 690 295, 790 295" />
-                  <path id="axon-norn-gamma" class="axon" d="M 585 295 C 665 325, 690 435, 790 435" />
+                  <path id="axon-norn-alpha" class="axon" d="M 625 320 C 715 280, 745 175, 855 175" />
+                  <path id="axon-norn-beta" class="axon" d="M 625 320 C 725 320, 750 325, 855 325" />
+                  <path id="axon-norn-gamma" class="axon" d="M 625 320 C 715 365, 745 475, 855 475" />
 
-                  <path id="axon-winner-core" class="axon" d="M 790 435 C 680 505, 535 450, 485 385" />
-                  <path id="axon-norn-tracery" class="axon" d="M 585 295 C 575 375, 525 435, 485 435" />
-                  <path id="axon-core-journal" class="axon" d="M 425 295 C 390 385, 335 455, 275 455" />
+                  <path id="axon-winner-core" class="axon" d="M 855 475 C 725 565, 565 545, 505 510" />
+                  <path id="axon-norn-tracery" class="axon" d="M 625 320 C 600 415, 555 475, 505 510" />
+                  <path id="axon-cortex-journal" class="axon" d="M 295 400 C 285 455, 280 485, 275 525" />
+                  <path id="axon-core-journal" class="axon" d="M 430 305 C 395 410, 345 495, 275 525" />
                 </g>
 
                 <g id="pulses-layer"></g>
 
                 <g id="nodes-layer">
-                  <g class="cortex-node" data-node="yggdrasil" transform="translate(85,295)">
+                  <g class="cortex-node" data-node="yggdrasil" transform="translate(85,320)">
                     <circle class="node-ring" r="40" fill="#09161a" stroke="#14b8a6" stroke-width="2.2" />
                     <text class="node-label" y="-4">YGGDRASIL</text>
                     <text id="sub-yggdrasil" class="node-sub" y="12">Lexicon</text>
                   </g>
 
-                  <g class="cortex-node" data-node="textacy" transform="translate(185,185)">
+                  <g class="cortex-node" data-node="textacy" transform="translate(195,205)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
                     <text class="node-label" y="-4">TEXTACY</text>
-                    <text id="sub-textacy" class="node-sub" y="12">102 SIG + POS/SVO</text>
+                    <text id="sub-textacy" class="node-sub" y="12">102 SIG + SVO</text>
                   </g>
 
-                  <g class="cortex-node" data-node="muninn" transform="translate(305,255)">
+                  <g class="cortex-node" data-node="muninn" transform="translate(305,260)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#22d3ee" stroke-width="2" />
                     <text class="node-label" y="-4">MUNINN</text>
                     <text id="sub-muninn" class="node-sub" y="12">Memory + Index</text>
                   </g>
 
-                  <g class="cortex-node" data-node="huginn" transform="translate(425,295)">
+                  <g class="cortex-node" data-node="huginn" transform="translate(430,305)">
                     <circle class="node-ring" r="42" fill="#0b111d" stroke="#10b981" stroke-width="2.2" />
                     <text class="node-label" y="-4">HUGINN</text>
                     <text id="sub-huginn" class="node-sub" y="12">Heimdall Gate</text>
                   </g>
 
-                  <g class="cortex-node" data-node="drives" transform="translate(550,185)">
-                    <circle class="node-ring" r="38" fill="#0b111d" stroke="#a78bfa" stroke-width="2" />
-                    <text class="node-label" y="-4">CORE DRIVES</text>
-                    <text id="sub-drives" class="node-sub" y="12">Weights</text>
+                  <g class="cortex-node" data-node="ymir" transform="translate(440,115)">
+                    <circle class="node-ring" r="40" fill="#130f24" stroke="#a78bfa" stroke-width="2.2" />
+                    <text class="node-label" y="-4">YMIR ORGAN</text>
+                    <text id="sub-ymir" class="node-sub" y="12">Idle • 0/3</text>
                   </g>
 
-                  <g class="cortex-node" data-node="norn" transform="translate(585,295)">
+                  <g class="cortex-node" data-node="promises" transform="translate(615,115)">
+                    <rect class="node-ring" x="-64" y="-28" width="128" height="56" rx="12" fill="#121420" stroke="#f5b841" stroke-width="2" />
+                    <text class="node-label" y="-4">PROMISE BOOK</text>
+                    <text id="sub-promises" class="node-sub" y="12">Kleene v5.1 Lock</text>
+                  </g>
+
+                  <g class="cortex-node" data-node="drives" transform="translate(540,220)">
+                    <circle class="node-ring" r="38" fill="#0b111d" stroke="#a78bfa" stroke-width="2" />
+                    <text class="node-label" y="-4">DESK v5 • RSP</text>
+                    <text id="sub-drives" class="node-sub" y="12">Attn • ECE</text>
+                  </g>
+
+                  <g class="cortex-node" data-node="norn" transform="translate(625,320)">
                     <circle class="node-ring" r="42" fill="#0d1322" stroke="#f5b841" stroke-width="2.2" />
                     <text class="node-label" y="-4">NORN</text>
-                    <text id="sub-norn" class="node-sub" y="12">HTN / GOAP</text>
+                    <text id="sub-norn" class="node-sub" y="12">12 @ACT • GOAP</text>
                   </g>
 
-                  <g class="cortex-node" data-node="refinery" transform="translate(485,435)">
+                  <g class="cortex-node" data-node="cortex" transform="translate(295,400)">
+                    <circle class="node-ring" r="40" fill="#0e1424" stroke="#22d3ee" stroke-width="2.2" />
+                    <text class="node-label" y="-4">CORTEX • GAR</text>
+                    <text id="sub-cortex" class="node-sub" y="12">0 fit • 0 cases</text>
+                  </g>
+
+                  <g class="cortex-node" data-node="refinery" transform="translate(505,510)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#f5b841" stroke-width="2" />
                     <text class="node-label" y="-4">REFINERY</text>
                     <text id="sub-refinery" class="node-sub" y="12">0 SFT/DPO</text>
                   </g>
 
-                  <g class="cortex-node" data-node="journal" transform="translate(275,455)">
+                  <g class="cortex-node" data-node="journal" transform="translate(275,525)">
                     <circle class="node-ring" r="38" fill="#0b111d" stroke="#10b981" stroke-width="2" />
-                    <text class="node-label" y="-4">JOURNAL</text>
+                    <text class="node-label" y="-4">MIMIR • SLEEP</text>
                     <text id="sub-journal" class="node-sub" y="12">Hash Chain</text>
                   </g>
 
-                  <g id="node-branch-0" class="cortex-node" data-node="branch-0" transform="translate(790,155)">
+                  <g id="node-branch-0" class="cortex-node" data-node="branch-0" transform="translate(855,175)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
                     <text id="b0-title" class="node-label" y="-6">SKULD • EXPLORE</text>
                     <text id="b0-sub" class="node-sub" y="12">Ready</text>
                   </g>
 
-                  <g id="node-branch-1" class="cortex-node" data-node="branch-1" transform="translate(790,295)">
+                  <g id="node-branch-1" class="cortex-node" data-node="branch-1" transform="translate(855,325)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
                     <text id="b1-title" class="node-label" y="-6">EIR • REPAIR</text>
                     <text id="b1-sub" class="node-sub" y="12">Ready</text>
                   </g>
 
-                  <g id="node-branch-2" class="cortex-node" data-node="branch-2" transform="translate(790,435)">
+                  <g id="node-branch-2" class="cortex-node" data-node="branch-2" transform="translate(855,475)">
                     <rect class="node-ring" x="-85" y="-32" width="170" height="64" rx="12" fill="#0b111d" stroke="#334155" stroke-width="2" />
                     <text id="b2-title" class="node-label" y="-6">SIGRÚN • VERIFY</text>
                     <text id="b2-sub" class="node-sub" y="12">Ready</text>
@@ -272,7 +302,7 @@
 
             <div class="stage-footer-bar">
               <span class="pill gold">VAULT STATUS</span>
-              <div id="voice-output" class="voice-output">Vault ready. Paste knowledge or LoreScript on the right, use Chat &amp; Files, or teach concepts in Yggdrasil.</div>
+              <div id="voice-output" class="voice-output">Vault ready. Paste knowledge or LoreScript v5.1 on the right, inspect Ymir or Cortex/GAR tabs, or teach concepts in Yggdrasil.</div>
               <button id="btn-resynth" class="sm">Synthesize Context</button>
             </div>
           </div>
@@ -284,7 +314,7 @@
                 <button id="btn-save-vault" class="teal sm">Save Vault</button>
               </div>
 
-              <textarea id="raw-input" placeholder="Paste knowledge prose, entity notes, or LoreScript v5.0 ([[A]] >>causal:triggers>> [[B]], @CONCEPT, @TASK) to ingest directly into Odin..."></textarea>
+              <textarea id="raw-input" placeholder="Paste knowledge prose, entity notes, or LoreScript v5.1 ([[A]] >>causal:triggers>> [[B]], isqrt(), @ACT, @CONCEPT, @TASK) to ingest directly into Odin..."></textarea>
 
               <div class="btn-grid">
                 <button id="btn-ingest" class="primary">1. Ingest Knowledge</button>
@@ -295,10 +325,12 @@
             </div>
 
             <div class="tabs">
-              <button class="tab-btn active" data-tab="brain">Organ Inspector</button>
-              <button class="tab-btn" data-tab="trace">Thought Stream</button>
-              <button class="tab-btn" data-tab="context">Tokens &amp; Lens</button>
-              <button class="tab-btn" data-tab="journal">Hash Chain</button>
+              <button class="tab-btn active" data-tab="brain">Organ</button>
+              <button class="tab-btn" data-tab="ymir">Ymir</button>
+              <button class="tab-btn" data-tab="cortex">Cortex/GAR</button>
+              <button class="tab-btn" data-tab="trace">Stream</button>
+              <button class="tab-btn" data-tab="context">Tokens</button>
+              <button class="tab-btn" data-tab="journal">Chain</button>
             </div>
 
             <div id="inspector-scroll" class="inspector-scroll"></div>
@@ -349,13 +381,14 @@
             </details>
 
             <details class="panel-card advanced-details">
-              <summary class="panel-title" style="cursor:pointer;">LoreScript v5.0 Thinking Tree &amp; Skill Lab</summary>
+              <summary class="panel-title" style="cursor:pointer;">LoreScript v5.1 Thinking Tree &amp; Skill Lab</summary>
               <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
-                <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, custom <code>@ACT</code>, <code>@CONCEPT</code>, <code>@FORK</code>, typed edges, and <code>@QUERY:recall</code> into Odin &amp; your persistent vault.</div>
+                <div class="muted" style="font-size:11px;">Compile &amp; execute live <code>@TASK</code>/<code>@METHOD</code> Thinking Trees, <code>isqrt()</code> + Kleene Promise Book brakes, 12 Norn <code>@ACT</code> Smart Actions, <code>@CONCEPT</code>, <code>@FORK</code>, and <code>@QUERY:recall</code> into Odin.</div>
                 <div class="row" style="flex-wrap:wrap; gap:4px;">
                   <button id="ls-preset-tree" class="sm teal" style="flex:1;">Thinking Tree</button>
                   <button id="ls-preset-concept" class="sm primary" style="flex:1;">@CONCEPT</button>
                   <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
+                  <button id="ls-preset-v51" class="sm cyan" style="flex:1;">v5.1 Promise</button>
                 </div>
                 <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
                 <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
@@ -641,7 +674,7 @@
                   <span class="panel-title">Closed-Loop Overnight Sleep Cycle</span>
                   <span id="sleep-runner-status" class="pill safe">Idle</span>
                 </div>
-                <div class="muted" style="font-size:10.5px;">Fact-checks whispers, reparents stubs, links related cards, and harvests new gaps under strict cycle &amp; DB caps.</div>
+                <div class="muted" style="font-size:10.5px;">Anti-Spiral Sleep Immune Gate: fact-checks whispers, quarantines model/rumor artifacts from BeliefLedger ingest slots, consolidates Situational Cortex overlays, and harvests verified gaps under strict DB caps.</div>
                 <div>
                   <label class="field-label" for="sleep-commit-policy">Safety &amp; Auto-Commit Policy</label>
                   <select id="sleep-commit-policy" style="width:100%;">
@@ -738,6 +771,8 @@
                 </div>
               </div>
 
+              <div id="wh-ymir-strip" class="panel-card" style="margin-bottom:10px;"></div>
+
               <div class="panel-card">
                 <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
                   <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
@@ -753,6 +788,8 @@
                       <option value="lexical_gap">3. Lexical Gaps (Words)</option>
                       <option value="unlinked_mention">4. Unlinked [[Mentions]]</option>
                       <option value="fact_check">5. Fact-Checks &amp; Conflicts</option>
+                      <option value="ymir_proposal">6. Ymir Proposals ([YMIR])</option>
+                      <option value="gar_ask">7. GAR Clue Asks ([GAR_ASK])</option>
                       <option value="staged">Staged Proposals</option>
                       <option value="deferred">Deferred / Quarantined</option>
                     </select>
@@ -939,6 +976,7 @@
                 <label><input id="kmap-opt-synonyms" type="checkbox" /> Synonym Links (<code>synonym_of</code>)</label>
                 <label><input id="kmap-opt-labels" type="checkbox" checked /> Node Labels</label>
                 <label><input id="kmap-opt-flow" type="checkbox" checked /> Animate Relation Packets</label>
+                <label><input id="kmap-opt-grid" type="checkbox" /> Astrolabe Z-Grid &amp; Limb Guides</label>
               </div>
               <div>
                 <div class="field-label">Relation Axes</div>
@@ -986,6 +1024,7 @@
                 <span id="kmap-kpi-sigs" class="pill gold">SIGs: --</span>
                 <span id="kmap-kpi-frontier" class="pill whisper-active">Frontier: --</span>
                 <span id="kmap-kpi-sealed" class="pill safe">Sealed: --</span>
+                <span id="kmap-kpi-zdepth" class="pill cyan" title="Current Constellation Zoom">Zoom: 1.00x</span>
               </div>
               <div id="kmap-breadcrumbs" class="kmap-breadcrumbs"></div>
               <div id="kmap-legend" class="legend"></div>
@@ -1252,8 +1291,8 @@
           <div class="panel-card">
             <div class="panel-header">
               <div>
-                <div class="panel-title">Persistent Personal Vault &amp; SFT/DPO Training Refinery</div>
-                <div class="muted">Inspect saved disk vault (<code>odin-personal-vault.json</code>), Yggdrasil lexicon (<code>odin-yggdrasil-lexicon.json</code>), and training data accumulated in <code>odin-training-refinery.jsonl</code>.</div>
+                <div class="panel-title">Persistent Personal Vault, Cortex &amp; SFT/DPO Training Refinery</div>
+                <div class="muted">Inspect saved disk vault (<code>odin-personal-vault.json</code>), Yggdrasil lexicon (<code>odin-yggdrasil-lexicon.json</code>), Situational Cortex (<code>odin-situational-cortex.json</code> + <code>odin-cortex-audit.jsonl</code>), and training data accumulated in <code>odin-training-refinery.jsonl</code>.</div>
               </div>
               <div class="row">
                 <button id="mon-vault-save" class="teal sm">Save Vault Now</button>
@@ -1269,7 +1308,7 @@
             <div class="panel-header">
               <div>
                 <div class="panel-title">One-Click Verification Gate (No Benchmarks)</div>
-                <div class="muted">Run Odin's Purity Guard and full Odin integration test suite under the 96 MB test heap flag directly from Hlidskjalf.</div>
+                <div class="muted">Run Odin's Purity Guard (148 files) and all 20 Odin test suites (Phases 1–8) under the 96 MB test heap flag directly from Hlidskjalf.</div>
               </div>
               <div class="row">
                 <button id="mon-run-purity" class="teal">Run Purity Guard</button>

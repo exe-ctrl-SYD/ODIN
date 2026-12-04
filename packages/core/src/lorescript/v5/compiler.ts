@@ -31,6 +31,7 @@ import {
   type AnalyzeLoreScriptOptions,
   type LoreScriptAnalysisResult,
 } from '../v4/conformance';
+import { detectPromiseBookTampering } from './promises';
 
 export interface CompiledConceptBlock {
   readonly id: string;
@@ -81,6 +82,7 @@ export interface LoreScriptProgram {
   readonly queries: UnifiedLoreQueryDirective[];
   readonly actionDiagnostics: ActionValidationDiagnostic[];
   readonly legacyVttTokensDetected: number;
+  readonly promiseTamperReasons: readonly string[];
   readonly ok: boolean;
 }
 
@@ -391,12 +393,14 @@ export function compileLoreScriptProgram(
     }
   }
 
+  const tamper = detectPromiseBookTampering(source);
   const hasActionErrors = actionDiagnostics.some((d) => d.severity === 'error');
   const ok =
     !conformance.failedInStrict &&
     ruleset.errors.length === 0 &&
     conformance.quarantinedBlocks.length === 0 &&
-    !hasActionErrors;
+    !hasActionErrors &&
+    !tamper.tampered;
 
   return {
     version,
@@ -410,6 +414,7 @@ export function compileLoreScriptProgram(
     queries,
     actionDiagnostics,
     legacyVttTokensDetected,
+    promiseTamperReasons: tamper.reasons,
     ok,
   };
 }

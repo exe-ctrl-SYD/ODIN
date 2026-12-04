@@ -5,6 +5,8 @@ import { CATALOG_V2 } from './componentRegistry';
 import { getDefaultTemplateForSig } from './templateRegistry';
 import { lookupMasterTag } from '../tags/masterTagLibrary';
 import {
+  BLANK_CATEGORY_SCHEMA,
+  GENERAL_CATEGORY_SCHEMA,
   SCIENCE_CATEGORIES,
   SCIENCE_CATEGORY_COLORS,
   SCIENCE_CATEGORY_SCHEMA,
@@ -716,6 +718,7 @@ export interface ClassifyInput {
 
 const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
 const SCIENCE_SUPPRESSED_AUTO_SIGS = new Set<string>(SCIENCE_CATEGORY_SCHEMA.suppressedAutoSigs);
+const GENERAL_SUPPRESSED_AUTO_SIGS = new Set<string>(GENERAL_CATEGORY_SCHEMA.suppressedAutoSigs);
 
 interface ScienceRuleBucket {
   readonly sig: string;
@@ -870,6 +873,9 @@ function isSpuriousYggdrasilSigForPhrase(
   if (domainPack === 'science' && SCIENCE_SUPPRESSED_AUTO_SIGS.has(resolvedSig)) {
     return true;
   }
+  if (domainPack === 'general' && GENERAL_SUPPRESSED_AUTO_SIGS.has(resolvedSig)) {
+    return true;
+  }
   if (resolvedSig === 'FAU' || resolvedSig === 'FLO' || resolvedSig === 'RAC') {
     if (
       /\b[A-Z]{2,}\b/.test(rawTitle) ||
@@ -893,9 +899,46 @@ function isSpuriousYggdrasilSigForPhrase(
   return false;
 }
 
+const LATIN_ANATOMY_ROOTS = new Set<string>([
+  'corpus', 'callosum', 'vena', 'cava', 'medulla', 'oblongata', 'cauda', 'equina',
+  'foramen', 'magnum', 'rectus', 'abdominis', 'vastus', 'lateralis', 'medialis', 'intermedius',
+  'gluteus', 'maximus', 'minimus', 'medius', 'biceps', 'triceps', 'quadriceps', 'brachii', 'femoris',
+  'pia', 'dura', 'arachnoid', 'mater', 'dorsalis', 'pedis', 'sinus', 'plexus', 'ganglion',
+  'tractus', 'sulcus', 'gyrus', 'nervus', 'arteria', 'musculus', 'fascia', 'lamina', 'tunica',
+  'stratum', 'zona', 'pars', 'pons', 'fossa', 'fissura', 'plica', 'crista', 'tuberculum',
+  'condylus', 'processus', 'canalis', 'ductus', 'meatus', 'ostium', 'valva', 'septum',
+  'ventriculus', 'atrium', 'pulmo', 'hepar', 'cerebrum', 'cerebellum', 'thalamus',
+  'hypothalamus', 'amygdala', 'hippocampus', 'cochlea', 'retina', 'cornea', 'aorta',
+  'clavicula', 'scapula', 'humerus', 'radius', 'ulna', 'femur', 'tibia', 'fibula', 'patella',
+  'sternum', 'maxilla', 'mandibula', 'cranium', 'vertebra', 'sacrum', 'coccyx', 'pelvis',
+  'ilium', 'ischium', 'pubis', 'carpus', 'tarsus', 'phalanx', 'trapezius', 'deltoideus',
+  'latissimus', 'dorsi', 'pectoralis', 'sartorius', 'gastrocnemius', 'soleus', 'sternocleidomastoid',
+  'orbicularis', 'oculi', 'oris', 'buccinator', 'masseter', 'temporalis', 'diaphragma',
+  'peritoneum', 'pleura', 'pericardium', 'meninges', 'nephron', 'glomerulus', 'alveolus',
+  'bronchus', 'trachea', 'larynx', 'pharynx', 'esophagus', 'duodenum', 'jejunum', 'ileum',
+  'cecum', 'colon', 'pancreas', 'spleen', 'epiglottis', 'thyroid', 'parathyroid', 'adrenal',
+  'pituitary', 'pineal', 'superior', 'inferior', 'anterior', 'posterior', 'profundus',
+  'superficialis', 'internus', 'externus', 'major', 'minor', 'longus', 'brevis', 'magnus',
+]);
+
+export function isLatinAnatomicalBinomial(rawTitle: string): boolean {
+  const words = rawTitle.trim().toLowerCase().replace(/[^a-z\s-]/g, ' ').split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 4) return false;
+  let rootHits = 0;
+  let latinMorphHits = 0;
+  for (const w of words) {
+    if (LATIN_ANATOMY_ROOTS.has(w)) rootHits += 1;
+    if (/(?:us|um|is|ae|ii|ata|alis|aris|oris|ium|ula|ulum)$/.test(w) && w.length >= 4) {
+      latinMorphHits += 1;
+    }
+  }
+  return rootHits >= 2 || (rootHits >= 1 && latinMorphHits >= 2);
+}
+
 function looksLikeSciencePersonalName(rawTitle: string): boolean {
   const trimmed = rawTitle.trim();
   if (!trimmed) return false;
+  if (isLatinAnatomicalBinomial(trimmed)) return false;
   const words = trimmed.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
   if (words.length < 2 || words.length > 5) return false;
   const hasAcademicHonorific = /^(?:dr|doctor|prof|professor|mr|mrs|ms|miss|sir|dame)$/i.test(words[0])
@@ -923,6 +966,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const { title = '', type = '', tags = [], path = '', frontmatter = {}, body = '', pos } = input;
   const domainPack = input.domainPack;
   const isSciencePack = domainPack === 'science';
+  const isWorldOrLegacy = domainPack === undefined || domainPack === 'world';
+  const isBlankPack = domainPack === 'blank';
 
   const scores = new Map<string, number>();
   for (const s of ALL_80_SIGS) {
@@ -1095,8 +1140,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     scores.set('RAC', (scores.get('RAC') || 0) + Math.min(racHitCount * 18.0, 60.0));
   }
 
-  // 5a. Title & Path Specific Lexical Triggers (Moderated Additive Cues: 18.0 to 60.0)
-  if (!isSciencePack) {
+  // 5a. Title & Path Specific Lexical Triggers (Fantasy/TTRPG triggers gated strictly to world/legacy)
+  if (isWorldOrLegacy) {
     if (/^(chapter|act\s+(?:\d+|[ivx]+)|part\s+\d+|prologue|interlude|epilogue)\b/i.test(lowerTitle)) {
       scores.set('CHP', (scores.get('CHP') || 0) + 34.0);
     }
@@ -1175,7 +1220,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const lexicon = getDefaultYggdrasilLexicon();
   const combinedText = `${lowerTitle} ${lowerPath} ${lowerTags.join(' ')} ${lowerBody.slice(0, 10000)}`;
   let lexicalTaxon: ResolvedLexicalTaxon | null = null;
-  if (lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
+  if (!isBlankPack && lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
     lexicalTaxon = lexicon.resolveInheritedSigAndTags(lowerTitle, {
       ...(pos ? { pos } : {}),
       contextTags: lowerTags,
@@ -1216,15 +1261,18 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const titleTokens = `${lowerTitle} ${lowerTags.join(' ')}`
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 2);
-  const affinityScores = lexicon.scoreTextSigAffinities(combinedText, {
-    ...(pos ? { posHint: pos } : {}),
-    includeNeighbors: true,
-    titleTokens,
-  });
+  const affinityScores = isBlankPack
+    ? []
+    : lexicon.scoreTextSigAffinities(combinedText, {
+        ...(pos ? { posHint: pos } : {}),
+        includeNeighbors: true,
+        titleTokens,
+      });
   const affinityBreakdown: ClassificationAffinityEntry[] = [];
   for (const aff of affinityScores) {
     if (!SIG_LOOKUP.has(aff.sig)) continue;
     if (isSciencePack && SCIENCE_SUPPRESSED_AUTO_SIGS.has(aff.sig) && !explicitRequestedSigs.has(aff.sig)) continue;
+    if (domainPack === 'general' && GENERAL_SUPPRESSED_AUTO_SIGS.has(aff.sig) && !explicitRequestedSigs.has(aff.sig)) continue;
     if (isSpuriousYggdrasilSigForPhrase(title, aff.sig, combinedText, domainPack)) continue;
     const directPts = Math.min(44.0, aff.directScore * 8.5);
     const neighborPts = Math.min(16.0, aff.neighborScore * 6.5);
@@ -1268,44 +1316,56 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
     }
   }
   const kwScores = new Float64Array(SIG_INDEXED.length);
-  for (const tok of uniqueTokens) {
-    if (tok.length >= 3) {
-      const unigramHits = UNIGRAM_KW_BUCKETS.get(tok);
-      if (unigramHits) {
-        for (let i = 0; i < unigramHits.length; i += 1) {
-          const hit = unigramHits[i];
-          kwScores[hit.sigIdx] += hit.pts;
+  if (!isBlankPack) {
+    for (const tok of uniqueTokens) {
+      if (tok.length >= 3) {
+        const unigramHits = UNIGRAM_KW_BUCKETS.get(tok);
+        if (unigramHits) {
+          for (let i = 0; i < unigramHits.length; i += 1) {
+            const hit = unigramHits[i];
+            kwScores[hit.sigIdx] += hit.pts;
+          }
+        }
+      }
+      const phraseHits = PHRASE_KW_BUCKETS.get(tok);
+      if (phraseHits) {
+        for (let i = 0; i < phraseHits.length; i += 1) {
+          const hit = phraseHits[i];
+          if (paddedText.includes(hit.phrasePadded)) {
+            kwScores[hit.sigIdx] += hit.pts;
+          }
         }
       }
     }
-    const phraseHits = PHRASE_KW_BUCKETS.get(tok);
-    if (phraseHits) {
-      for (let i = 0; i < phraseHits.length; i += 1) {
-        const hit = phraseHits[i];
-        if (paddedText.includes(hit.phrasePadded)) {
-          kwScores[hit.sigIdx] += hit.pts;
+    if (lowerTitle.length >= 4 && !AMBIGUOUS_TITLE_KW_EXCLUSIONS.has(lowerTitle)) {
+      const exactTitleSigs = TITLE_EXACT_MATCH_SIGS.get(lowerTitle);
+      if (exactTitleSigs) {
+        for (let i = 0; i < exactTitleSigs.length; i += 1) {
+          kwScores[exactTitleSigs[i]] += 14.0;
         }
       }
     }
+    for (let i = 0; i < SIG_INDEXED.length; i += 1) {
+      const rawKw = kwScores[i];
+      if (rawKw <= 0) continue;
+      const entry = SIG_INDEXED[i];
+      if (isSciencePack && SCIENCE_SUPPRESSED_AUTO_SIGS.has(entry.sig) && !explicitRequestedSigs.has(entry.sig)) {
+        continue;
+      }
+      if (domainPack === 'general' && GENERAL_SUPPRESSED_AUTO_SIGS.has(entry.sig) && !explicitRequestedSigs.has(entry.sig)) {
+        continue;
+      }
+      if (isSpuriousYggdrasilSigForPhrase(title, entry.sig, combinedText, domainPack)) continue;
+      const cap = entry.isMetaGuide && !explicitMetaIntent ? 6.0 : 30.0;
+      scores.set(entry.sig, (scores.get(entry.sig) || 0) + Math.min(rawKw, cap));
+    }
   }
-  if (lowerTitle.length >= 4 && !AMBIGUOUS_TITLE_KW_EXCLUSIONS.has(lowerTitle)) {
-    const exactTitleSigs = TITLE_EXACT_MATCH_SIGS.get(lowerTitle);
-    if (exactTitleSigs) {
-      for (let i = 0; i < exactTitleSigs.length; i += 1) {
-        kwScores[exactTitleSigs[i]] += 14.0;
+  if (domainPack === 'general') {
+    for (const suppressedSig of GENERAL_SUPPRESSED_AUTO_SIGS) {
+      if (!explicitRequestedSigs.has(suppressedSig) && scores.has(suppressedSig)) {
+        scores.set(suppressedSig, 0);
       }
     }
-  }
-  for (let i = 0; i < SIG_INDEXED.length; i += 1) {
-    const rawKw = kwScores[i];
-    if (rawKw <= 0) continue;
-    const entry = SIG_INDEXED[i];
-    if (isSciencePack && SCIENCE_SUPPRESSED_AUTO_SIGS.has(entry.sig) && !explicitRequestedSigs.has(entry.sig)) {
-      continue;
-    }
-    if (isSpuriousYggdrasilSigForPhrase(title, entry.sig, combinedText, domainPack)) continue;
-    const cap = entry.isMetaGuide && !explicitMetaIntent ? 6.0 : 30.0;
-    scores.set(entry.sig, (scores.get(entry.sig) || 0) + Math.min(rawKw, cap));
   }
 
   // 6b. Science / Non-Fiction Domain Pack Scorer
@@ -1365,6 +1425,8 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
 
     if (titleBucketHits === 0 && looksLikeSciencePersonalName(title)) {
       scores.set('PER', (scores.get('PER') || 0) + 44.0);
+    } else if (isLatinAnatomicalBinomial(title)) {
+      scores.set('PHY', (scores.get('PHY') || 0) + 46.0);
     }
 
     for (const suppressedSig of SCIENCE_SUPPRESSED_AUTO_SIGS) {
@@ -1387,12 +1449,16 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const bestEntry = sorted[0];
   const maxScore = Math.max(bestEntry[1], 1.0);
 
-  // Confidence calculation using softmax-like separation between 1st and 2nd
+  // Confidence calculation using margin between 1st and 2nd candidate scores
   const secondScore = sorted[1] ? sorted[1][1] : 0;
-  const rawConfidence = bestEntry[1] > 40 ? 0.95 : Math.min(0.95, 0.4 + (bestEntry[1] - secondScore) / 40);
+  const margin = Math.max(0, bestEntry[1] - secondScore);
+  const rawConfidence =
+    bestEntry[1] > 40 && margin >= 18
+      ? 0.95
+      : Math.min(0.95, 0.4 + margin / 40 + (bestEntry[1] > 40 ? 0.12 : 0));
   const confidence = Math.max(0.5, Math.min(0.99, rawConfidence));
 
-  // Pick best or default to 'CPT' (for non-noun lexical POS / weak lexical concepts / science pack) or 'LOR' (for general cards)
+  // Pick best or default to 'CPT' (for non-noun lexical POS / weak lexical concepts / science / general / blank) or 'LOR' (world/legacy)
   const isWeakLexicalConcept = Boolean(
     input.lexicalConceptMode &&
     !SIG_LOOKUP.has(normType) &&
@@ -1404,11 +1470,11 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
       ? 'CPT'
       : bestEntry[1] > (hasNonNounGuard ? 8.0 : 0)
         ? bestEntry[0]
-        : hasNonNounGuard || input.lexicalConceptMode || isSciencePack
+        : hasNonNounGuard || input.lexicalConceptMode || isSciencePack || domainPack === 'general' || isBlankPack
           ? 'CPT'
           : 'LOR'
   ).toUpperCase();
-  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get(isSciencePack ? 'CPT' : 'LOR')!;
+  const meta = SIG_LOOKUP.get(chosenSig) || SIG_LOOKUP.get(isSciencePack || domainPack === 'general' || isBlankPack ? 'CPT' : 'LOR')!;
   const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
   const resolvedColor = getColorForSig(meta.sig, { domainPack });
   const scienceCatIdx = isSciencePack ? (SCIENCE_CATEGORIES as readonly string[]).indexOf(resolvedCategory) : -1;
@@ -1568,17 +1634,31 @@ export function getCategoryForSig(sig: string, options?: { domainPack?: DomainPa
   if (options?.domainPack === 'science') {
     return SCIENCE_CATEGORY_SCHEMA.sigToCategory[norm] ?? SCIENCE_CATEGORY_SCHEMA.defaultCategory;
   }
+  if (options?.domainPack === 'general') {
+    return GENERAL_CATEGORY_SCHEMA.sigToCategory[norm] ?? GENERAL_CATEGORY_SCHEMA.defaultCategory;
+  }
+  if (options?.domainPack === 'blank') {
+    return BLANK_CATEGORY_SCHEMA.sigToCategory[norm] ?? BLANK_CATEGORY_SCHEMA.defaultCategory;
+  }
   return SIG_LOOKUP.get(norm)?.category || 'Lore & History';
 }
 
 /**
- * Returns the display color for any SIG code (or the science category color when `domainPack === 'science'`).
+ * Returns the display color for any SIG code (or the domain pack category color).
  */
 export function getColorForSig(sig: string, options?: { domainPack?: DomainPackId }): string {
   const norm = (sig || '').trim().toUpperCase();
   if (options?.domainPack === 'science') {
     const sciCat = SCIENCE_CATEGORY_SCHEMA.sigToCategory[norm] ?? SCIENCE_CATEGORY_SCHEMA.defaultCategory;
     return SCIENCE_CATEGORY_COLORS[sciCat] ?? '#60a5fa';
+  }
+  if (options?.domainPack === 'general') {
+    const genCat = GENERAL_CATEGORY_SCHEMA.sigToCategory[norm] ?? GENERAL_CATEGORY_SCHEMA.defaultCategory;
+    return GENERAL_CATEGORY_SCHEMA.categoryColors[genCat] ?? '#60a5fa';
+  }
+  if (options?.domainPack === 'blank') {
+    const blkCat = BLANK_CATEGORY_SCHEMA.sigToCategory[norm] ?? BLANK_CATEGORY_SCHEMA.defaultCategory;
+    return BLANK_CATEGORY_SCHEMA.categoryColors[blkCat] ?? '#60a5fa';
   }
   const meta = SIG_LOOKUP.get(norm);
   if (meta) return meta.color;

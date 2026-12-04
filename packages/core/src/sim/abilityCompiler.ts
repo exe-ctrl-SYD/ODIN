@@ -144,7 +144,8 @@ export interface ActionValidationDiagnostic {
     | 'ACT_SYNTAX_ERROR'
     | 'ACT_UNCLOSED_BLOCK'
     | 'ACT_NO_EFFECTS'
-    | 'ACT_INVALID_ID';
+    | 'ACT_INVALID_ID'
+    | 'ACT_TBD_INPUT';
   severity: 'error' | 'warning';
   actionId: string;
   message: string;

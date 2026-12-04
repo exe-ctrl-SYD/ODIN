@@ -608,21 +608,107 @@ function spawnPulse(axonId, color) {
   requestAnimationFrame(frame);
 }
 
+const ymirPanelCache = {
+  loading: false,
+  fetchedAt: 0,
+  state: null,
+  queue: null,
+  thoughts: null,
+  lastFeedback: null,
+};
+
+const cortexPanelCache = {
+  loading: false,
+  fetchedAt: 0,
+  state: null,
+  audit: null,
+  lastDecision: null,
+  lastVerify: null,
+};
+
+function focusBrainOrganTab(tabName, nodeName = null) {
+  if (nodeName) {
+    selectedNode = nodeName;
+    document.querySelectorAll('.cortex-node').forEach((n) => {
+      n.classList.toggle('selected', n.getAttribute('data-node') === nodeName);
+    });
+  }
+  activeTab = tabName;
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-tab') === tabName);
+  });
+  if (appState) renderInspector(appState);
+}
+
+async function refreshYmirInspectorData(force = false) {
+  if (ymirPanelCache.loading) return;
+  if (!force && Date.now() - ymirPanelCache.fetchedAt < 2000 && ymirPanelCache.state) return;
+  ymirPanelCache.loading = true;
+  try {
+    const [sRes, qRes, tRes] = await Promise.all([
+      api('/api/ymir/state', 'GET'),
+      api('/api/ymir/queue', 'GET'),
+      api('/api/ymir/thoughts?limit=40', 'GET'),
+    ]);
+    ymirPanelCache.state = sRes;
+    ymirPanelCache.queue = qRes;
+    ymirPanelCache.thoughts = tRes;
+    ymirPanelCache.fetchedAt = Date.now();
+  } catch {
+    // non-fatal
+  } finally {
+    ymirPanelCache.loading = false;
+  }
+  if (appState && (activeTab === 'ymir' || selectedNode === 'ymir' || activeWorkspace === 'yggdrasil')) {
+    renderInspector(appState);
+    if (activeWorkspace === 'yggdrasil' && appState.whispers) {
+      renderYmirWhisperStrip(appState);
+    }
+  }
+}
+
+async function refreshCortexInspectorData(force = false) {
+  if (cortexPanelCache.loading) return;
+  if (!force && Date.now() - cortexPanelCache.fetchedAt < 2000 && cortexPanelCache.state) return;
+  cortexPanelCache.loading = true;
+  try {
+    const [sRes, aRes] = await Promise.all([
+      api('/api/cortex/state', 'GET'),
+      api('/api/cortex/audit', 'GET'),
+    ]);
+    cortexPanelCache.state = sRes;
+    cortexPanelCache.audit = aRes;
+    cortexPanelCache.fetchedAt = Date.now();
+  } catch {
+    // non-fatal
+  } finally {
+    cortexPanelCache.loading = false;
+  }
+  if (appState && (activeTab === 'cortex' || selectedNode === 'cortex')) {
+    renderInspector(appState);
+  }
+}
+
 function animateStagePulses(stage) {
   if (stage === 'yggdrasil-planned' || stage === 'yggdrasil-committed') {
     spawnPulse('axon-yggdrasil-textacy', '#14b8a6');
     setTimeout(() => spawnPulse('axon-textacy-muninn', '#22d3ee'), 180);
     setTimeout(() => spawnPulse('axon-muninn-huginn', '#10b981'), 340);
+    setTimeout(() => spawnPulse('axon-muninn-cortex', '#22d3ee'), 380);
     if (stage === 'yggdrasil-committed') {
       setTimeout(() => spawnPulse('axon-core-journal', '#10b981'), 500);
+      setTimeout(() => spawnPulse('axon-cortex-journal', '#10b981'), 540);
     }
   } else if (stage === 'ingested') {
     spawnPulse('axon-textacy-muninn', '#22d3ee');
     setTimeout(() => spawnPulse('axon-muninn-huginn', '#10b981'), 220);
+    setTimeout(() => spawnPulse('axon-muninn-cortex', '#22d3ee'), 260);
   } else if (stage === 'swarmed' || stage === 'valkyrie_fork') {
     spawnPulse('axon-huginn-drives', '#a78bfa');
+    spawnPulse('axon-huginn-ymir', '#a78bfa');
     spawnPulse('axon-huginn-norn', '#f5b841');
     setTimeout(() => {
+      spawnPulse('axon-ymir-promises', '#f5b841');
       spawnPulse('axon-norn-alpha', '#ef4444');
       spawnPulse('axon-norn-beta', '#22d3ee');
       spawnPulse('axon-norn-gamma', '#f5b841');
@@ -631,6 +717,7 @@ function animateStagePulses(stage) {
   } else if (stage === 'merged' || stage === 'undone' || stage === 'executed') {
     spawnPulse('axon-winner-core', '#f5b841');
     setTimeout(() => spawnPulse('axon-core-journal', '#10b981'), 240);
+    setTimeout(() => spawnPulse('axon-cortex-journal', '#10b981'), 280);
   }
 }
 
@@ -796,18 +883,47 @@ function renderGraph(st) {
     document.querySelector('[data-node="huginn"] .node-ring')?.setAttribute('stroke', '#22d3ee');
   }
 
-  const weightsJson = st.observerView.focalFields?.odin_drive_weights_json;
-  if (weightsJson) {
-    try {
-      const w = JSON.parse(weightsJson);
-      document.getElementById('sub-drives').textContent = `S:${w.safety ?? '-'} C:${w.curiosity ?? '-'}`;
-    } catch { }
-  } else {
-    document.getElementById('sub-drives').textContent = `${(st.cards ?? []).filter((c) => c.hasTbd).length} TBD cards`;
+  const organs = st.cognitiveOrgans ?? {};
+  const ymir = organs.ymir ?? {};
+  const cortex = organs.cortex ?? {};
+  const rsp = organs.rsp ?? {};
+  const promiseBook = organs.promiseBook ?? {};
+
+  const subDrivesEl = document.getElementById('sub-drives');
+  if (subDrivesEl) {
+    const tbdCnt = (st.cards ?? []).filter((c) => c.hasTbd).length;
+    subDrivesEl.textContent = `RSP:${rsp.stressMilli ?? 0} • ${tbdCnt} TBD`;
+  }
+
+  const subYmirEl = document.getElementById('sub-ymir');
+  if (subYmirEl) {
+    const used = ymir.proposalsUsed ?? 0;
+    const budget = ymir.proposalBudget ?? 3;
+    subYmirEl.textContent = `${ymir.mood ?? 'Idle'} • ${used}/${budget} • ${ymir.mode ?? 'propose_only'}`;
+  }
+  const ymirHudPill = document.getElementById('ymir-hud-pill');
+  if (ymirHudPill) {
+    const pend = ymir.overlayCounts?.pending ?? 0;
+    ymirHudPill.textContent = `Ymir: ${ymir.mood ?? 'Idle'} • ${ymir.mode ?? 'propose_only'}${pend ? ` (${pend} staged)` : ''}`;
+  }
+
+  const subCortexEl = document.getElementById('sub-cortex');
+  if (subCortexEl) {
+    subCortexEl.textContent = `${cortex.fitCount ?? 0} fit • ${cortex.caseCount ?? 0} cases • ${cortex.sproutCount ?? 0}/6 spr`;
+  }
+  const cortexHudPill = document.getElementById('cortex-hud-pill');
+  if (cortexHudPill) {
+    cortexHudPill.textContent = `Cortex: ${cortex.fitCount ?? 0} fit • ${cortex.sproutCount ?? 0}/${promiseBook.maxSprouts ?? 6} sprouts${cortex.frozen ? ' (FROZEN)' : ''}`;
+    cortexHudPill.className = `pill ${cortex.frozen ? 'warn' : 'cyan'} clickable`;
+  }
+
+  const subPromisesEl = document.getElementById('sub-promises');
+  if (subPromisesEl) {
+    subPromisesEl.textContent = `Share≤${promiseBook.maxWantShareMilli ?? 300} • Spr≤${promiseBook.maxSprouts ?? 6}`;
   }
 
   const skillCount = (st.cards ?? []).filter((c) => c.sig === 'SKL').length;
-  document.getElementById('sub-norn').textContent = `${skillCount} SKL • HTN/GOAP`;
+  document.getElementById('sub-norn').textContent = `12 @ACT • ${skillCount} SKL`;
   document.getElementById('sub-refinery').textContent = `${st.vaultStatus?.refineryCount ?? 0} SFT/DPO`;
   document.getElementById('sub-journal').textContent = `seq:${st.journalCount} (${st.journalValid ? 'VALID' : 'ERR'})`;
 
@@ -815,14 +931,21 @@ function renderGraph(st) {
     'axon-yggdrasil-textacy',
     'axon-textacy-muninn',
     'axon-muninn-huginn',
+    'axon-muninn-cortex',
+    'axon-huginn-cortex',
+    'axon-huginn-ymir',
+    'axon-ymir-promises',
+    'axon-promises-norn',
     'axon-huginn-drives',
     'axon-huginn-norn',
     'axon-drives-norn',
+    'axon-cortex-norn',
     'axon-norn-alpha',
     'axon-norn-beta',
     'axon-norn-gamma',
     'axon-winner-core',
     'axon-norn-tracery',
+    'axon-cortex-journal',
     'axon-core-journal',
   ];
   axonIds.forEach((id) => {
@@ -834,7 +957,18 @@ function renderGraph(st) {
     document.getElementById('axon-yggdrasil-textacy')?.classList.add('active-teal');
     document.getElementById('axon-textacy-muninn')?.classList.add('active-cyan');
     document.getElementById('axon-muninn-huginn')?.classList.add(st.observerView.allowed ? 'active-emerald' : 'failed');
+    document.getElementById('axon-muninn-cortex')?.classList.add('active-cyan');
+    document.getElementById('axon-huginn-cortex')?.classList.add(st.observerView.allowed ? 'active-emerald' : 'failed');
     document.getElementById('axon-core-journal')?.classList.add('active-emerald');
+  }
+  if ((ymir.mood && ymir.mood !== 'Idle') || (ymir.thoughtCount ?? 0) > 0) {
+    document.getElementById('axon-huginn-ymir')?.classList.add('active-violet');
+    document.getElementById('axon-ymir-promises')?.classList.add('active-gold');
+    document.getElementById('axon-promises-norn')?.classList.add('active-gold');
+  }
+  if ((cortex.fitCount ?? 0) > 0 || (cortex.caseCount ?? 0) > 0 || (cortex.ramRingCount ?? 0) > 0) {
+    document.getElementById('axon-cortex-norn')?.classList.add('active-cyan');
+    document.getElementById('axon-cortex-journal')?.classList.add('active-emerald');
   }
 
   const forkLastRound = st.lastFork?.rounds?.[st.lastFork.rounds.length - 1];
@@ -843,9 +977,9 @@ function renderGraph(st) {
   const winnerAxonEl = document.getElementById('axon-winner-core');
   if (winnerAxonEl) {
     const winnerPaths = [
-      'M 790 155 C 690 220, 560 280, 485 385',
-      'M 790 295 C 680 340, 550 355, 485 385',
-      'M 790 435 C 680 505, 535 450, 485 385',
+      'M 855 175 C 745 255, 595 365, 505 510',
+      'M 855 325 C 745 385, 600 445, 505 510',
+      'M 855 475 C 725 565, 565 545, 505 510',
     ];
     winnerAxonEl.setAttribute('d', winnerPaths[winIdx >= 0 ? winIdx : 1]);
   }
@@ -900,8 +1034,332 @@ function renderGraph(st) {
   }
 }
 
+function renderYmirOrganPanel(container, st) {
+  if (!ymirPanelCache.state && !ymirPanelCache.loading) {
+    refreshYmirInspectorData(true);
+  }
+  const snap = ymirPanelCache.state?.snapshot ?? st.cognitiveOrgans?.ymir ?? {};
+  const cal = ymirPanelCache.state?.calibration ?? st.cognitiveOrgans?.ymir?.calibration ?? {};
+  const overlay = ymirPanelCache.state?.overlay ?? [];
+  const appliedDirs = ymirPanelCache.state?.appliedDirectives ?? st.cognitiveOrgans?.appliedDirectives ?? [];
+  const effDirs = ymirPanelCache.state?.effectiveDirectives ?? st.cognitiveOrgans?.effectiveDirectives ?? null;
+  const yQueue = ymirPanelCache.queue?.ymirQueue ?? [];
+  const mainYmirCount = ymirPanelCache.queue?.mainWhisperYmirItems?.length ?? 0;
+  const thoughts = (ymirPanelCache.thoughts?.thoughtLog ?? []).slice(-10).reverse();
+  const diary = (ymirPanelCache.thoughts?.lessonDiary ?? []).slice(-6).reverse();
+  const fb = ymirPanelCache.lastFeedback;
+
+  container.innerHTML = `
+    <div class="telemetry-block">
+      <div class="telemetry-title">
+        <span>YMIR ORGAN • DUAL-QUEUE ARCHITECT</span>
+        <span class="pill violet">${escapeHtml(snap.mood ?? 'Idle')}</span>
+      </div>
+      <div class="organ-kpi-grid">
+        <div class="organ-kpi"><div class="organ-kpi-label">Mode</div><div class="organ-kpi-val">${escapeHtml(snap.mode ?? 'propose_only')}</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">Proposals Used</div><div class="organ-kpi-val">${snap.proposalsUsed ?? 0} / ${snap.proposalBudget ?? 3}</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">ECE / Gap Drive</div><div class="organ-kpi-val">${cal.eceMilli ?? 0}m / ${cal.gapDriveMilli ?? 0}m</div></div>
+      </div>
+      ${effDirs ? `
+      <div class="row" style="gap:4px; flex-wrap:wrap; margin-top:6px;">
+        <span class="pill cyan" style="font-size:9.5px;">TBD Sink=${effDirs.rumorTbdSinkMilli}m</span>
+        <span class="pill gold" style="font-size:9.5px;">ConfCap=${effDirs.confidenceCapMilli}m</span>
+        <span class="pill teal" style="font-size:9.5px;">MaxShare=${effDirs.maxFocusShareMilli}m</span>
+        <span class="pill" style="font-size:9.5px;">Applied=${appliedDirs.length}</span>
+      </div>` : ''}
+      <div class="organ-mini-btn-row" style="margin-top:8px;">
+        <button id="ymir-btn-mode-propose" class="sm ${snap.mode === 'propose_only' ? 'cyan' : ''}" type="button">Propose Only</button>
+        <button id="ymir-btn-mode-auto" class="sm ${snap.mode === 'auto' ? 'emerald' : ''}" type="button">Auto Mode</button>
+        <button id="ymir-btn-tick" class="sm violet" type="button">Step Mood FSM</button>
+        <button id="ymir-btn-refresh" class="sm" type="button">Refresh</button>
+      </div>
+      <div class="muted" style="font-size:10.5px; margin-top:6px;">
+        Dual Queue: <strong>${yQueue.length}</strong> in Ymir Queue • <strong>${mainYmirCount}</strong> in Main [YMIR] Whisper Feed
+      </div>
+      ${fb ? `<div style="margin-top:6px; padding:6px 8px; border-radius:6px; font-size:11px; border:1px solid ${fb.ok ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.5)'}; background:${fb.ok ? 'rgba(16,185,129,0.1)' : 'rgba(127,29,29,0.22)'};">${escapeHtml(fb.message)}</div>` : ''}
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>SANDBOX LORESCRIPT v5.0 PROPOSAL</span><span>Promise Book Verified</span></div>
+      <textarea id="ymir-draft-input" rows="3" placeholder="---\nlorescript: &quot;5.0&quot;\n---\n$RumorTbdSink = [200]"></textarea>
+      <div class="organ-mini-btn-row" style="margin-top:6px;">
+        <button id="ymir-btn-propose" class="sm gold" type="button">Test in Sandbox &amp; Queue</button>
+        <button id="ymir-btn-fill-illegal" class="sm crimson" type="button" title="Test Promise Book brake against illegal $MaxWantShare=[900]">Test Promise Brake (422)</button>
+      </div>
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>VERSIONED OVERLAY CANDIDATES</span><span>${overlay.length} total</span></div>
+      ${overlay.length === 0 ? '<div class="muted" style="font-size:11px;">No Ymir overlay drafts evaluated yet. Click Step Mood FSM or Test in Sandbox.</div>' : overlay.slice(-5).reverse().map((ov) => `
+        <div class="kv-row" style="flex-direction:column; align-items:stretch; gap:4px; padding:6px 0;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong>v${ov.version} • ${escapeHtml(ov.proposalId)}</strong>
+            <span class="pill ${ov.approvalState === 'approved' ? 'safe' : ov.approvalState === 'dismissed' ? 'crimson' : 'gold'}" style="font-size:9.5px;">${escapeHtml(ov.approvalState)}</span>
+          </div>
+          <div class="muted" style="font-size:10.5px;">want=${escapeHtml(ov.wantId)} • share=${ov.attentionShareMilli}m • trace=${escapeHtml(ov.traceRef)}</div>
+          ${ov.draftLoreScript ? `<details style="margin-top:2px;"><summary class="muted" style="font-size:10px; cursor:pointer;">LoreScript Draft</summary><pre class="code" style="font-size:10px; max-height:90px; overflow:auto; margin-top:4px;">${escapeHtml(ov.draftLoreScript)}</pre></details>` : ''}
+          ${ov.approvalState === 'pending' ? `
+            <div class="row" style="gap:6px;">
+              <button type="button" class="sm emerald" data-ymir-approve="${ov.version}">Approve</button>
+              <button type="button" class="sm crimson" data-ymir-dismiss="${ov.version}">Dismiss</button>
+            </div>
+          ` : ''}
+        </div>
+      `).join('')}
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>OBSERVABLE THOUGHT STREAM &amp; DIARY</span><span>${thoughts.length} thoughts • ${diary.length} lessons</span></div>
+      <pre class="code" style="max-height:140px; overflow:auto;">${escapeHtml(thoughts.map((t) => `#${t.seq} [t${t.tick} ${t.moodBefore ?? 'Idle'}->${t.moodAfter ?? 'Idle'}] (${t.phase ?? 'step'}/${t.guard ?? 'ok'}): ${t.summary ?? ''}`).join('\n') || 'No thoughts logged yet.')}</pre>
+      ${diary.length > 0 ? `<pre class="code" style="margin-top:6px; color:#fca5a5; max-height:95px; overflow:auto;">${escapeHtml(diary.map((l) => `[${l.category}] (${l.wantId ?? 'want'}): ${l.reason ?? ''}`).join('\n'))}</pre>` : ''}
+    </div>
+  `;
+
+  document.getElementById('ymir-btn-refresh')?.addEventListener('click', () => refreshYmirInspectorData(true));
+  document.getElementById('ymir-btn-mode-propose')?.addEventListener('click', async () => {
+    await api('/api/ymir/mode', 'POST', { mode: 'propose_only' });
+    ymirPanelCache.lastFeedback = { ok: true, message: 'Switched Ymir mode to propose_only (dual-queue staging).' };
+    applyState(await api('/api/state'));
+    refreshYmirInspectorData(true);
+  });
+  document.getElementById('ymir-btn-mode-auto')?.addEventListener('click', async () => {
+    await api('/api/ymir/mode', 'POST', { mode: 'auto' });
+    ymirPanelCache.lastFeedback = { ok: true, message: 'Switched Ymir mode to auto (auto_active + mirrored Whisper).' };
+    applyState(await api('/api/state'));
+    refreshYmirInspectorData(true);
+  });
+  document.getElementById('ymir-btn-tick')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api('/api/ymir/tick', 'POST', { resetBudget: true });
+      ymirPanelCache.lastFeedback = {
+        ok: true,
+        message: `Mood: ${res.step?.moodBefore} -> ${res.step?.moodAfter} (drive=${res.step?.selection?.selectedDrive ?? 'none'}).`,
+      };
+      applyState(await api('/api/state'), true);
+      window.OdinKnowledgeMap?.emitThinkingPulse?.('ymir');
+      await refreshYmirInspectorData(true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('ymir-btn-fill-illegal')?.addEventListener('click', () => {
+    const el = document.getElementById('ymir-draft-input');
+    if (el) el.value = '---\nlorescript: "5.0"\n---\n$MaxWantShare = [900]\n';
+  });
+  document.getElementById('ymir-btn-propose')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const draftLoreScript =
+      document.getElementById('ymir-draft-input')?.value?.trim() ||
+      '---\nlorescript: "5.0"\n---\n$RumorTbdSink = [200]\n';
+    btn.disabled = true;
+    try {
+      const resp = await fetch('/api/ymir/propose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          draftLoreScript,
+          wantId: 'calibration_gap',
+          traceRef: 'ui:inspector',
+          resetBudget: true,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        ymirPanelCache.lastFeedback = {
+          ok: false,
+          message: `Blocked (${resp.status}): ${json.reason || json.blocker || 'Rejected by Promise Book / Ymir Sandbox'}`,
+        };
+      } else {
+        ymirPanelCache.lastFeedback = {
+          ok: true,
+          message: `Staged v${json.overlayEntry?.version ?? '?'} in both Ymir & Main Whisper queues.`,
+        };
+      }
+      applyState(await api('/api/state'));
+      window.OdinKnowledgeMap?.emitThinkingPulse?.('ymir');
+      await refreshYmirInspectorData(true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  container.querySelectorAll('[data-ymir-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const version = Number(btn.getAttribute('data-ymir-approve'));
+      await api('/api/ymir/approve', 'POST', { version });
+      ymirPanelCache.lastFeedback = { ok: true, message: `Approved Ymir overlay v${version}.` };
+      applyState(await api('/api/state'));
+      refreshYmirInspectorData(true);
+    });
+  });
+  container.querySelectorAll('[data-ymir-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const version = Number(btn.getAttribute('data-ymir-dismiss'));
+      await api('/api/ymir/dismiss', 'POST', { version, reason: 'Dismissed in Brain Inspector' });
+      ymirPanelCache.lastFeedback = { ok: true, message: `Dismissed Ymir overlay v${version}.` };
+      applyState(await api('/api/state'));
+      refreshYmirInspectorData(true);
+    });
+  });
+}
+
+function renderCortexGarPanel(container, st) {
+  if (!cortexPanelCache.state && !cortexPanelCache.loading) {
+    refreshCortexInspectorData(true);
+  }
+  const tel = cortexPanelCache.state?.telemetry ?? st.cognitiveOrgans?.cortex ?? {};
+  const auditDiskLines = cortexPanelCache.state?.auditDiskLines ?? st.cognitiveOrgans?.cortex?.auditDiskLines ?? 0;
+  const ring = (cortexPanelCache.audit?.ringEvents ?? []).slice(-10).reverse();
+  const lastDec = cortexPanelCache.lastDecision;
+  const lastVer = cortexPanelCache.lastVerify;
+  const defaultSeed = st.scenario?.focalTitle || 'Odin Core';
+
+  container.innerHTML = `
+    <div class="telemetry-block">
+      <div class="telemetry-title">
+        <span>SITUATIONAL CORTEX • GAR ENGINE</span>
+        <span class="pill ${tel.frozen ? 'warn' : 'cyan'}">${tel.frozen ? 'FROZEN' : `Day ${tel.day ?? 0}`}</span>
+      </div>
+      <div class="organ-kpi-grid">
+        <div class="organ-kpi"><div class="organ-kpi-label">Fit Notes</div><div class="organ-kpi-val">${tel.fitCount ?? 0} / 2000</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">Cases / Contexts</div><div class="organ-kpi-val">${tel.caseCount ?? 0} / ${tel.contextCount ?? 0}</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">Overlay Sprouts</div><div class="organ-kpi-val">${tel.sproutCount ?? 0} / 6</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">Heb Overlay</div><div class="organ-kpi-val">${tel.overlayCount ?? 0} (Dorm:${tel.dormantCount ?? 0})</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">RAM Ring / 256</div><div class="organ-kpi-val">${tel.ramRingCount ?? 0}</div></div>
+        <div class="organ-kpi"><div class="organ-kpi-label">Disk JSONL</div><div class="organ-kpi-val">${auditDiskLines} lines</div></div>
+      </div>
+      <div class="organ-mini-btn-row" style="margin-top:8px;">
+        <button id="cortex-btn-toggle-freeze" class="sm ${tel.frozen ? 'emerald' : 'warn'}" type="button">${tel.frozen ? 'Unfreeze Learning' : 'Freeze Learning'}</button>
+        <button id="cortex-btn-refresh" class="sm" type="button">Refresh Audit</button>
+        <span class="muted" style="font-size:10px;">Hash: <code>${escapeHtml(tel.stateHash ?? '--------')}</code></span>
+      </div>
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>REAL-GRAPH GAR DECISION (5-STAGE LOOP)</span><span>OOD + Secrecy Gated</span></div>
+      <div class="muted" style="font-size:10.5px; margin-bottom:6px;">Runs Guess → Huginn Crawl → Tier 1/3 Ask Ladder → Muninn Prune → Judge without touching canon <code>weightMilli</code>.</div>
+      <label class="field-label" for="cortex-seeds-input">Seeds (comma-separated card titles)</label>
+      <input id="cortex-seeds-input" type="text" value="${escapeHtml(defaultSeed)}" style="width:100%; margin-bottom:5px;" />
+      <label class="field-label" for="cortex-clues-input">Visible Clues (tag=weight, optional)</label>
+      <input id="cortex-clues-input" type="text" placeholder="e.g. smells_foul=900, iron_grate=800" style="width:100%; margin-bottom:5px;" />
+      <label class="field-label" for="cortex-outcomes-input">Optional Outcome Keys (comma-separated)</label>
+      <input id="cortex-outcomes-input" type="text" placeholder="Leave blank for @ACT / outcome tags" style="width:100%; margin-bottom:6px;" />
+      <button id="cortex-btn-decide" class="sm cyan" type="button" style="width:100%;">Run Real-Graph GAR Decision</button>
+      ${lastDec ? `
+        <div style="margin-top:8px; font-size:11px; border-top:1px solid rgba(148,163,184,0.16); padding-top:6px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <strong>Pick: <code>${escapeHtml(lastDec.pick ?? 'none')}</code></strong>
+            <span class="pill ${lastDec.isNovelOod ? 'gold' : 'safe'}" style="font-size:9.5px;">${lastDec.isNovelOod ? 'OOD NOVEL' : 'IN-DIST'}</span>
+          </div>
+          <div class="muted" style="font-size:10.5px; margin-top:2px;">Visited: ${lastDec.stats?.visitedNodes ?? 0} • Desk: ${lastDec.stats?.deskSize ?? 0} • Blocked by Secrecy: ${lastDec.stats?.blockedBySecrecy ?? 0}</div>
+          ${lastDec.receipt ? `<div style="margin-top:4px;"><strong>Cycle-Free Receipt:</strong> <code>${escapeHtml(lastDec.receipt)}</code></div>` : ''}
+          ${lastDec.pendingWhisperAsk ? `<div style="margin-top:4px; color:#67e8f9;"><strong>[GAR_ASK] Staged Whisper:</strong> ${escapeHtml(lastDec.pendingWhisperAsk.question)}</div>` : ''}
+          ${(lastDec.ranked ?? []).length > 0 ? `<pre class="code" style="margin-top:5px; max-height:95px; overflow:auto;">${escapeHtml(lastDec.ranked.slice(0, 4).map((r) => `${r.outcomeKey}: total=${r.totalScoreMilli} (act=${r.actMilli}, clue=${r.clueSupMilli}, case=${r.caseSupMilli}, unified=${r.unifiedClueEvMilli})${r.ruledOut ? ' [NOT HERE]' : ''}`).join('\n'))}</pre>` : ''}
+        </div>
+      ` : ''}
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>HARD-VERIFIER SLEEP CONSOLIDATION</span><span>dryRun / Live Overlay</span></div>
+      <div class="form-grid-2" style="gap:6px;">
+        <input id="cortex-ver-pred" type="text" value="${escapeHtml(lastDec?.pick ? 'ui-gar-last' : '')}" placeholder="Prediction ID" />
+        <input id="cortex-ver-truth" type="text" value="${escapeHtml(lastDec?.pick ?? '')}" placeholder="Truth Outcome" />
+      </div>
+      <div class="organ-mini-btn-row" style="margin-top:6px;">
+        <button id="cortex-btn-verify-dry" class="sm gold" type="button">Dry-Run Verify</button>
+        <button id="cortex-btn-verify-live" class="sm emerald" type="button">Consolidate Live Overlay</button>
+      </div>
+      ${lastVer ? `<div class="muted" style="font-size:10.5px; margin-top:5px;">Last Verify (${lastVer.dryRun ? 'dryRun' : 'live'}): fitNotes=${lastVer.fitNotesCount}, sprouts=${lastVer.sproutsCreatedCount}, hash=${escapeHtml(lastVer.stateHash)}</div>` : ''}
+    </div>
+
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>BOUNDED AUDIT RING LOG</span><span>${ring.length} shown • ${auditDiskLines} on disk</span></div>
+      <pre class="code" style="max-height:130px; overflow:auto;">${escapeHtml(ring.map((e) => `#${e.seq} [d${e.day}] ${e.type} ${JSON.stringify(e.payload)}`).join('\n') || 'No Cortex events yet.')}</pre>
+    </div>
+  `;
+
+  document.getElementById('cortex-btn-refresh')?.addEventListener('click', () => refreshCortexInspectorData(true));
+  document.getElementById('cortex-btn-toggle-freeze')?.addEventListener('click', async () => {
+    await api('/api/cortex/verify', 'POST', { freeze: !tel.frozen, reveals: [] });
+    applyState(await api('/api/state'));
+    refreshCortexInspectorData(true);
+  });
+  document.getElementById('cortex-btn-decide')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const { observer, role } = getObserverParams();
+      const seeds = (document.getElementById('cortex-seeds-input')?.value || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const cluesRaw = document.getElementById('cortex-clues-input')?.value || '';
+      const clues = {};
+      for (const pair of cluesRaw.split(',')) {
+        const clean = pair.trim();
+        if (!clean) continue;
+        const eq = clean.indexOf('=');
+        if (eq > 0) {
+          clues[clean.slice(0, eq).trim()] = Number(clean.slice(eq + 1).trim()) || 900;
+        } else {
+          clues[clean] = 900;
+        }
+      }
+      const outcomeKeys = (document.getElementById('cortex-outcomes-input')?.value || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api('/api/cortex/decide', 'POST', {
+        predictionId: 'ui-gar-last',
+        seeds,
+        clues,
+        observer,
+        role,
+        ...(outcomeKeys.length > 0 ? { outcomeKeys } : {}),
+      });
+      cortexPanelCache.lastDecision = res.decision;
+      applyState(await api('/api/state'), true);
+      window.OdinKnowledgeMap?.emitThinkingPulse?.('gar', {
+        nodeId: res.decision?.pickNuid || undefined,
+        title: res.decision?.pickTitle || res.decision?.pick || undefined,
+      });
+      await refreshCortexInspectorData(true);
+      showToast('GAR Decision Complete', 'ok', `Pick: ${res.decision?.pick ?? 'none'}${res.decision?.pendingWhisperAsk ? ' (+ [GAR_ASK] whisper staged)' : ''}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  const runVerify = async (dryRun) => {
+    const predictionId = document.getElementById('cortex-ver-pred')?.value?.trim() || 'ui-gar-last';
+    const truthOutcome = document.getElementById('cortex-ver-truth')?.value?.trim() || '';
+    const res = await api('/api/cortex/verify', 'POST', {
+      dryRun,
+      reveals: truthOutcome
+        ? [{ predictionId, truthOutcome, hardVerifier: 'sealed_key', verifierRef: 'ui:verify' }]
+        : [],
+    });
+    cortexPanelCache.lastVerify = res.summary;
+    applyState(await api('/api/state'));
+    window.OdinKnowledgeMap?.emitThinkingPulse?.('cortex', { title: truthOutcome || undefined });
+    await refreshCortexInspectorData(true);
+  };
+  document.getElementById('cortex-btn-verify-dry')?.addEventListener('click', () => runVerify(true));
+  document.getElementById('cortex-btn-verify-live')?.addEventListener('click', () => runVerify(false));
+}
+
 function renderInspector(st) {
   const container = document.getElementById('inspector-scroll');
+
+  if (activeTab === 'ymir' || (activeTab === 'brain' && selectedNode === 'ymir')) {
+    renderYmirOrganPanel(container, st);
+    return;
+  }
+
+  if (activeTab === 'cortex' || (activeTab === 'brain' && selectedNode === 'cortex')) {
+    renderCortexGarPanel(container, st);
+    return;
+  }
 
   if (activeTab === 'trace') {
     const items = st.pipelineTrace ?? [];
@@ -982,11 +1440,53 @@ function renderInspector(st) {
   }
 
   // Brain Organ Inspector
+  if (selectedNode === 'promises') {
+    const pb = st.cognitiveOrgans?.promiseBook ?? {};
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>IMMUTABLE PROMISE BOOK v5.1</span><span class="pill gold">FROZEN BRAKES</span></div>
+        <div class="kv-row"><span>$MaxWantShare (Ymir Share Cap)</span><span>${pb.maxWantShareMilli ?? 300} milli (30%)</span></div>
+        <div class="kv-row"><span>$ProposalBudget / Sleep Cycle</span><span>${pb.proposalBudget ?? 3}</span></div>
+        <div class="kv-row"><span>$MaxHabitStep (Concept Overlay)</span><span>&plusmn;${pb.maxHabitStepMilli ?? 10} milli</span></div>
+        <div class="kv-row"><span>$FitCap / $FitStep (Situational)</span><span>&plusmn;${pb.fitCapMilli ?? 200} / &plusmn;${pb.fitStepMilli ?? 20} milli</span></div>
+        <div class="kv-row"><span>$HebbCeiling (Homeostatic Co-fire)</span><span>${pb.hebbCeilingMilli ?? 100} milli</span></div>
+        <div class="kv-row"><span>$MaxSprouts / $MaxCtx / $MaxFit</span><span>${pb.maxSprouts ?? 6} / ${pb.maxContexts ?? 64} / ${pb.maxFitEntries ?? 2000}</span></div>
+        <div class="kv-row"><span>Canon &amp; link weightMilli Guard</span><span class="badge-ok">FORBIDDEN (${pb.forbidCanonDirectWrite !== false ? 'LOCKED' : 'OPEN'})</span></div>
+        <div class="muted" style="font-size:11px; margin-top:6px;">Uses Kleene 3-valued logic so <code>[TBD]</code> propagates as UNKNOWN and tampered drafts fail closed with HTTP 422.</div>
+      </div>
+    `;
+    return;
+  }
+
+  if (selectedNode === 'drives') {
+    const rsp = st.cognitiveOrgans?.rsp ?? {};
+    const cal = st.cognitiveOrgans?.ymir?.calibration ?? {};
+    const tbdCount = (st.cards ?? []).filter((c) => c.hasTbd).length;
+    container.innerHTML = `
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>WORKING DESK v5 &amp; RSP MEDIUM</span><span class="pill violet">INTEGER ATTN</span></div>
+        <div class="kv-row"><span>RSP Equilibrium Stress</span><span>${rsp.stressMilli ?? 0} milli (${escapeHtml(rsp.dominantTag ?? 'neutral')})</span></div>
+        <div class="kv-row"><span>Attention Math</span><span>isqrt / intCosineMilli / fxSoftmaxMilli</span></div>
+        <div class="kv-row"><span>[TBD] Frontier Cards</span><span>${tbdCount} (${st.tbdFrontier?.length ?? 0} slots)</span></div>
+      </div>
+      <div class="telemetry-block">
+        <div class="telemetry-title"><span>RUNE DESCENT CALIBRATION TALLY</span><span class="pill cyan">ECE + BRIER</span></div>
+        <div class="kv-row"><span>Verified Samples</span><span>${cal.totalSamples ?? 0}</span></div>
+        <div class="kv-row"><span>Brier / ECE Score</span><span>${cal.brierMilli ?? 0}m / ${cal.eceMilli ?? 0}m</span></div>
+        <div class="kv-row"><span>Ymir calibration_gap Drive</span><span>${cal.gapDriveMilli ?? 0} milli</span></div>
+        <div class="kv-row"><span>Trace Reason</span><span><code>${escapeHtml(cal.traceReason || 'none')}</code></span></div>
+      </div>
+    `;
+    return;
+  }
+
   if (selectedNode === 'yggdrasil') {
     const lp = st.lastYggdrasilPlan;
+    const gate = st.cognitiveOrgans?.sleepImmuneGate ?? {};
     container.innerHTML = `
       <div class="telemetry-block">
         <div class="telemetry-title"><span>YGGDRASIL LEXICON &amp; IMPORT</span><span class="badge-ok">${st.vaultStatus?.yggdrasilSynsets ?? 0} synsets</span></div>
+        <div class="kv-row"><span>Domain Pack / Lexicon Mode</span><span>${escapeHtml(gate.domainPack ?? 'general')} / ${escapeHtml(gate.lexiconMode ?? 'seeded-9pos')}</span></div>
         <div class="kv-row"><span>Vault Cards</span><span>${st.cards?.length ?? 0}</span></div>
         <div class="kv-row"><span>Concept Cards (CONCEPT:*)</span><span>${(st.cards ?? []).filter((c) => c.nuid.startsWith('CONCEPT:')).length}</span></div>
         <div class="kv-row"><span>Last Document Import Plan</span><span>${lp ? `${lp.cardCount} cards, ${lp.linkCount} links` : 'None yet'}</span></div>
@@ -1077,11 +1577,14 @@ function renderInspector(st) {
   }
 
   if (selectedNode === 'journal') {
+    const gate = st.cognitiveOrgans?.sleepImmuneGate ?? {};
     container.innerHTML = `
       <div class="telemetry-block">
-        <div class="telemetry-title"><span>MIMIR &amp; JOURNAL</span><span class="${st.journalValid ? 'badge-ok' : 'badge-fail'}">${st.journalValid ? 'VALID' : 'ERR'}</span></div>
+        <div class="telemetry-title"><span>MIMIR &amp; ANTI-SPIRAL SLEEP GATE</span><span class="${st.journalValid ? 'badge-ok' : 'badge-fail'}">${st.journalValid ? 'VALID' : 'ERR'}</span></div>
         <div class="kv-row"><span>Canonical Hash</span><span>${escapeHtml(st.canonicalHash.slice(0, 18))}...</span></div>
         <div class="kv-row"><span>Journal Envelopes</span><span>${st.journalCount}</span></div>
+        <div class="kv-row"><span>Model / Whisper Quarantine</span><span class="badge-ok">${gate.quarantineModelArtifacts !== false ? 'ACTIVE' : 'OFF'}</span></div>
+        <div class="kv-row"><span>Separate Ingest vs Sleep Slots</span><span class="badge-ok">${gate.separateSleepRevisions !== false ? 'ENFORCED' : 'OFF'}</span></div>
         <div class="kv-row"><span>Vault Saved on Disk</span><span>${st.vaultStatus?.exists ? 'Yes' : 'Session Only'}</span></div>
       </div>
     `;
@@ -1250,16 +1753,26 @@ function bindNornLearningButtons(st) {
       <div class="kv-row"><span>Open [TBD] Items</span><span>${st.tbdFrontier?.length ?? 0}</span></div>
       <div class="kv-row"><span>Last Swarm Winner</span><span>${winner ? `${escapeHtml(winner.branchId)} (${winner.score.totalScore}/100)` : 'Idle'}</span></div>
     </div>
+    <div class="telemetry-block">
+      <div class="telemetry-title"><span>NORN 12 OFFICIAL SMART ACTIONS (@ACT)</span><span class="pill gold">$MaxDepth=4</span></div>
+      <div class="muted" style="font-size:11px;">Gather-time Huginn secrecy, fail-closed <code>[TBD]</code> / low RSP energy checks, and Situational Fit + non-destructive <code>&quot;not here&quot;</code> tiering.</div>
+      <div class="organ-mini-btn-row" style="margin-top:6px;">
+        <button id="insp-open-ymir-tab" type="button" class="sm violet">Open Ymir</button>
+        <button id="insp-open-cortex-tab" type="button" class="sm cyan">Open Cortex/GAR</button>
+      </div>
+    </div>
     ${renderNornLearningInspectorBlock()}
     <div class="telemetry-block">
       <div class="telemetry-title"><span>Skill Cards &amp; Thinking Trees (SKL)</span><span></span></div>
-      <pre class="code">${escapeHtml(skillCards.map((s) => `${s.title} (${s.nuid})`).join('\n') || 'No SKL cards saved yet. Build one in Chat & Files -> LoreScript v5.0 Lab.')}</pre>
+      <pre class="code">${escapeHtml(skillCards.map((s) => `${s.title} (${s.nuid})`).join('\n') || 'No SKL cards saved yet. Build one in Chat & Files -> LoreScript v5.1 Lab.')}</pre>
     </div>
     <div class="telemetry-block">
       <div class="telemetry-title"><span>Focal Card Visible Fields (${escapeHtml(st.observerView.observer)})</span><span></span></div>
       <pre class="code">${escapeHtml(JSON.stringify(st.observerView.focalFields, null, 2))}</pre>
     </div>
   `;
+  document.getElementById('insp-open-ymir-tab')?.addEventListener('click', () => focusBrainOrganTab('ymir', 'ymir'));
+  document.getElementById('insp-open-cortex-tab')?.addEventListener('click', () => focusBrainOrganTab('cortex', 'cortex'));
   bindNornLearningButtons(st);
 }
 
@@ -2486,8 +2999,61 @@ function renderWorkbenchEditor(st) {
           <button id="wb-add-link" class="primary sm" ${linkTargets ? '' : 'disabled'}>+ Add Link</button>
         </div>
       </div>
+      <div id="wb-extra-intel" class="wb-section" style="margin-top:8px;">
+        <div class="wb-section-title"><span>BeliefLedger Provenance &amp; Tag-Attached Smart Actions</span></div>
+        <div id="wb-beliefs-box" class="muted" style="font-size:11px;">Loading beliefs...</div>
+        <div id="wb-tag-actions-box" class="muted" style="font-size:11px; margin-top:6px;">Loading tag behaviors...</div>
+      </div>
     `}
   `;
+
+  if (!wbState.isNewCard && card?.title) {
+    (async () => {
+      try {
+        const bRes = await api(`/api/core/beliefs?entity=${encodeURIComponent(card.title)}`, 'GET');
+        const bBox = document.getElementById('wb-beliefs-box');
+        if (bBox) {
+          const beliefs = bRes.beliefs ?? [];
+          bBox.innerHTML = beliefs.length === 0
+            ? '<span class="muted">No BeliefLedger provenance entries recorded for this entity yet.</span>'
+            : beliefs.slice(0, 6).map((b) => `<div class="kv-row"><span><strong>${escapeHtml(b.key)}</strong> = ${escapeHtml(String(b.value ?? '[TBD]'))}</span><span class="pill" style="font-size:9.5px;">${escapeHtml(b.bestTier || b.sourceTier || 'report')} · ${b.confidenceMilli ?? 0}m · ${b.independentSourceCount ?? 1} src</span></div>`).join('');
+        }
+      } catch {}
+      try {
+        const cardTags = Array.isArray(card.tags) ? card.tags : [];
+        const tRes = await api(`/api/tags/behaviors?tags=${encodeURIComponent(cardTags.join(','))}`, 'GET');
+        const tBox = document.getElementById('wb-tag-actions-box');
+        if (tBox) {
+          const acts = tRes.actions ?? [];
+          if (acts.length === 0) {
+            tBox.innerHTML = '<span class="muted">No dynamic tag behaviors attached (try tags like #archer, #researcher, #engineer, #guard, #medic, #powered).</span>';
+          } else {
+            tBox.innerHTML = `
+              <div class="row" style="gap:4px; flex-wrap:wrap; margin-bottom:6px;">
+                ${acts.map((a) => `<span class="pill teal" style="font-size:10px;" title="${escapeHtml(a.description)}">${escapeHtml(a.actionId)} (${escapeHtml(a.label)})</span>`).join('')}
+              </div>
+              <div class="row" style="gap:6px; align-items:center;">
+                <button id="wb-btn-test-bt" type="button" class="sm violet">Evaluate Behavior Tree</button>
+                <span id="wb-bt-result" class="muted" style="font-size:10.5px;"></span>
+              </div>
+            `;
+            document.getElementById('wb-btn-test-bt')?.addEventListener('click', async () => {
+              const tickRes = await api('/api/tags/behaviors/tick', 'POST', {
+                tags: cardTags,
+                context: { ammo: 5, distance: 15, has_los: true, source_count: 2 },
+              });
+              const outEl = document.getElementById('wb-bt-result');
+              if (outEl && tickRes.result) {
+                outEl.textContent = tickRes.result.selectedActionId
+                  ? `Selected: ${tickRes.result.selectedActionId} (${tickRes.result.selectedLabel}) via ${tickRes.result.selectedTag}`
+                  : 'No BT branch matched';
+              }
+            });
+          }
+        }
+      } catch {}
+    })();
+  }
 
   editor.querySelectorAll('[data-fld-key]').forEach((inp) => {
     inp.addEventListener('input', () => {
@@ -3053,6 +3619,13 @@ function renderMonitorWorkspace(st) {
   const memPct = hd.pct;
   const errCounts = st.errorCounts ?? { error: 0, warn: 0 };
 
+  const organs = st.cognitiveOrgans ?? {};
+  const ymir = organs.ymir ?? {};
+  const cortex = organs.cortex ?? {};
+  const rsp = organs.rsp ?? {};
+  const promiseBook = organs.promiseBook ?? {};
+  const cal = ymir.calibration ?? {};
+
   document.getElementById('mon-health-grid').innerHTML = `
     <div class="health-card">
       <div class="telemetry-title"><span>Node Heap Memory</span><span>${hd.cap ? `${memPct}%` : '--'}</span></div>
@@ -3074,6 +3647,21 @@ function renderMonitorWorkspace(st) {
       <div class="telemetry-title"><span>Captured Diagnostics</span><span>JSONL Logged</span></div>
       <div class="health-value" style="color:${errCounts.error > 0 ? '#fca5a5' : '#6ee7b7'};">${errCounts.error} Errors</div>
       <div class="muted">${errCounts.warn} Warnings • Saved to data/odin-error-log.jsonl</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Ymir Organ &amp; Calibration</span><span class="pill violet" style="font-size:9.5px;">${escapeHtml(ymir.mode ?? 'propose_only')}</span></div>
+      <div class="health-value">${escapeHtml(ymir.mood ?? 'Idle')} (${ymir.proposalsUsed ?? 0}/${ymir.proposalBudget ?? 3})</div>
+      <div class="muted">Pending: ${ymir.overlayCounts?.pending ?? 0} • ECE: ${cal.eceMilli ?? 0}m • Gap: ${cal.gapDriveMilli ?? 0}m</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Situational Cortex &amp; GAR</span><span class="pill ${cortex.frozen ? 'warn' : 'cyan'}" style="font-size:9.5px;">${cortex.frozen ? 'FROZEN' : `Day ${cortex.day ?? 0}`}</span></div>
+      <div class="health-value">${cortex.fitCount ?? 0} Fit • ${cortex.caseCount ?? 0} Cases</div>
+      <div class="muted">Sprouts: ${cortex.sproutCount ?? 0}/${promiseBook.maxSprouts ?? 6} • Ring: ${cortex.ramRingCount ?? 0}/256 • Disk: ${cortex.auditDiskLines ?? 0} lines</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Desk v5 / RSP &amp; Promise Book</span><span class="pill gold" style="font-size:9.5px;">v5.1 Lock</span></div>
+      <div class="health-value">RSP ${rsp.stressMilli ?? 0} (${escapeHtml(rsp.dominantTag ?? 'neutral')})</div>
+      <div class="muted">Heb≤${promiseBook.hebbCeilingMilli ?? 100} • Fit≤${promiseBook.fitCapMilli ?? 200} • Pack: ${escapeHtml(organs.sleepImmuneGate?.domainPack ?? 'general')}</div>
     </div>
   `;
 
@@ -3728,12 +4316,21 @@ document.getElementById('gw-btn-probe')?.addEventListener('click', (e) => probeS
 // Brain Visualizer Listeners
 document.querySelectorAll('.cortex-node').forEach((node) => {
   node.addEventListener('click', () => {
-    document.querySelectorAll('.cortex-node').forEach((n) => n.classList.remove('selected'));
-    node.classList.add('selected');
-    selectedNode = node.getAttribute('data-node');
-    if (appState) renderInspector(appState);
+    const nodeName = node.getAttribute('data-node');
+    if (nodeName === 'ymir') {
+      focusBrainOrganTab('ymir', 'ymir');
+      return;
+    }
+    if (nodeName === 'cortex') {
+      focusBrainOrganTab('cortex', 'cortex');
+      return;
+    }
+    focusBrainOrganTab('brain', nodeName);
   });
 });
+
+document.getElementById('ymir-hud-pill')?.addEventListener('click', () => focusBrainOrganTab('ymir', 'ymir'));
+document.getElementById('cortex-hud-pill')?.addEventListener('click', () => focusBrainOrganTab('cortex', 'cortex'));
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -3812,6 +4409,16 @@ document.getElementById('btn-ingest').addEventListener('click', (e) =>
     const focalNuid = document.getElementById('brain-focal-select')?.value || undefined;
     switchWorkspace('kmap');
     window.OdinKnowledgeMap?.beginLiveIngest?.({ label: 'Ingesting text...' });
+    let progressTimer = setInterval(async () => {
+      try {
+        const pRes = await api('/api/ingest/progress', 'GET');
+        if (pRes?.progress?.active) {
+          window.OdinKnowledgeMap?.beginLiveIngest?.({
+            label: `Ingesting ${pRes.progress.sourceDoc || 'text'}: ${pRes.progress.cardsAdded}c / ${pRes.progress.linksAdded}l...`,
+          });
+        }
+      } catch {}
+    }, 500);
     try {
       const res = await api('/api/ingest', 'POST', { rawText, focalNuid, lightweight: true });
       if (res.lightweight) {
@@ -3837,6 +4444,8 @@ document.getElementById('btn-ingest').addEventListener('click', (e) =>
     } catch (err) {
       window.OdinKnowledgeMap?.endLiveIngest?.({ stopped: true, rolledBack: false });
       throw err;
+    } finally {
+      clearInterval(progressTimer);
     }
   }),
 );
@@ -3851,6 +4460,7 @@ document.getElementById('btn-swarm').addEventListener('click', (e) =>
       n.classList.toggle('selected', n.getAttribute('data-node') === selectedNode);
     });
     applyState(st, true);
+    window.OdinKnowledgeMap?.emitThinkingPulse?.('valkyrie', { nodeId: focalNuid });
   }),
 );
 
@@ -3861,6 +4471,7 @@ document.getElementById('voice-output')?.addEventListener('click', (e) => {
 document.getElementById('btn-cherry').addEventListener('click', async () => {
   const st = await api('/api/cherry-pick', 'POST', { adaptParameters: true });
   applyState(st, true);
+  window.OdinKnowledgeMap?.emitThinkingPulse?.('valkyrie');
 });
 
 document.getElementById('btn-undo').addEventListener('click', async () => {
@@ -4561,6 +5172,14 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
     const deepLmExtract = Boolean(document.getElementById('chat-deep-lm-extract')?.checked);
     switchWorkspace('kmap');
     window.OdinKnowledgeMap?.beginLiveIngest?.({ label: `Loading ${payloadFiles.length} file(s)...` });
+    let progressTimer = setInterval(async () => {
+      try {
+        const pRes = await api('/api/ingest/progress', 'GET');
+        if (pRes?.progress?.active) {
+          window.OdinKnowledgeMap?.beginLiveIngest?.({ label: `Loading files: ${pRes.progress.cardsAdded}c / ${pRes.progress.linksAdded}l...` });
+        }
+      } catch {}
+    }, 500);
     let res;
     try {
       res = await api('/api/files/load', 'POST', {
@@ -4576,6 +5195,8 @@ document.getElementById('chat-btn-load-files')?.addEventListener('click', (e) =>
     } catch (err) {
       window.OdinKnowledgeMap?.endLiveIngest?.({ stopped: true, rolledBack: false });
       throw err;
+    } finally {
+      clearInterval(progressTimer);
     }
     if (res.state) applyState(res.state);
     else if (res.compactState) applyLightweightIngestSummary(res.compactState);
@@ -4896,6 +5517,26 @@ function buildChatMessageExtras(res) {
       cmp.appendChild(gapBar);
     }
     wrap.appendChild(cmp);
+  }
+
+  if (res.evidencePacket) {
+    const pkt = res.evidencePacket;
+    const ver = res.answerVerification;
+    const pktDet = document.createElement('details');
+    pktDet.className = 'chat-telemetry-details evidence-packet-drawer';
+    const verLabel = ver?.abstainRecommended
+      ? 'Abstained / Grounded Fallback'
+      : ver?.ok
+        ? 'Citations Verified'
+        : 'Grounded Packet';
+    pktDet.innerHTML = `
+      <summary style="cursor:pointer;">Evidence Packet (${pkt.estimatedTokens ?? 0}/${pkt.tokenBudget ?? 600} tok • ${pkt.facts?.length ?? 0} facts · ${pkt.spans?.length ?? 0} spans · ${escapeHtml(verLabel)})</summary>
+      <div style="margin-top:6px; display:flex; flex-direction:column; gap:4px; font-size:11px;">
+        ${(pkt.facts ?? []).slice(0, 8).map((f) => `<div><code>${escapeHtml(f.line)}</code></div>`).join('') || '<div class="muted">No graph facts in packet.</div>'}
+        ${(pkt.gaps ?? []).length > 0 ? `<div class="muted"><strong>Gaps:</strong> ${escapeHtml(pkt.gaps.join(' | '))}</div>` : ''}
+      </div>
+    `;
+    wrap.appendChild(pktDet);
   }
 
   const posTags = tel.posTags ?? [];
@@ -5315,6 +5956,27 @@ document.getElementById('ls-preset-fork')?.addEventListener('click', () => {
   ].join('\n');
 });
 
+document.getElementById('ls-preset-v51')?.addEventListener('click', () => {
+  const el = document.getElementById('ls-lab-input');
+  if (!el) return;
+  el.value = [
+    '---',
+    'lorescript: "5.1"',
+    '---',
+    '$MaxWantShare = [300]',
+    '$FitCap = [200]',
+    '$Confidence = [900]',
+    '$ConfidenceRoot = {isqrt($Confidence * 1000)}',
+    '[[Odin Core]] >>epistemic:verifies>> [[Promise Book Guard]]',
+    '@ACT:inspect_gap "Inspect Gap Safely" {',
+    '  cost: 1',
+    '  ease: curiosity 250',
+    '  preconditions: [vault_ready]',
+    '  effects: [gap_reviewed]',
+    '}',
+  ].join('\n');
+});
+
 document.getElementById('ls-lab-run')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Compiling...', async () => {
     const source = document.getElementById('ls-lab-input')?.value?.trim() || '';
@@ -5419,7 +6081,50 @@ async function loadWhispersPane() {
   }
 }
 
+function renderYmirWhisperStrip(st) {
+  const stripEl = document.getElementById('wh-ymir-strip');
+  if (!stripEl) return;
+  const ymir = st?.cognitiveOrgans?.ymir ?? ymirPanelCache.state?.snapshot ?? null;
+  if (!ymir) {
+    stripEl.innerHTML = '<div class="muted" style="font-size:11px;">Ymir Organ dual-queue ready.</div>';
+    return;
+  }
+  const cal = ymir.calibration ?? {};
+  const pend = ymir.overlayCounts?.pending ?? 0;
+  stripEl.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+      <div class="row" style="gap:6px; align-items:center; flex-wrap:wrap;">
+        <span class="panel-title">Ymir Dual-Queue &amp; Autonomy</span>
+        <span class="pill violet" style="font-size:10px;">Mood: ${escapeHtml(ymir.mood ?? 'Idle')}</span>
+        <span class="pill cyan" style="font-size:10px;">Mode: ${escapeHtml(ymir.mode ?? 'propose_only')}</span>
+        <span class="pill gold" style="font-size:10px;">Overlay Pending: ${pend} • Budget: ${ymir.proposalsUsed ?? 0}/${ymir.proposalBudget ?? 3}</span>
+        <span class="pill" style="font-size:10px;">ECE Gap Drive: ${cal.gapDriveMilli ?? 0}m</span>
+      </div>
+      <div class="row" style="gap:6px; flex-wrap:wrap;">
+        <button type="button" class="sm ${ymir.mode === 'propose_only' ? 'cyan' : ''}" id="wh-ymir-propose-btn">Propose Only</button>
+        <button type="button" class="sm ${ymir.mode === 'auto' ? 'emerald' : ''}" id="wh-ymir-auto-btn">Auto</button>
+        <button type="button" class="sm violet" id="wh-ymir-open-btn">Open Ymir Inspector →</button>
+      </div>
+    </div>
+  `;
+  document.getElementById('wh-ymir-propose-btn')?.addEventListener('click', async () => {
+    await api('/api/ymir/mode', 'POST', { mode: 'propose_only' });
+    applyState(await api('/api/state'));
+    loadWhispersPane();
+  });
+  document.getElementById('wh-ymir-auto-btn')?.addEventListener('click', async () => {
+    await api('/api/ymir/mode', 'POST', { mode: 'auto' });
+    applyState(await api('/api/state'));
+    loadWhispersPane();
+  });
+  document.getElementById('wh-ymir-open-btn')?.addEventListener('click', () => {
+    switchWorkspace('brain');
+    focusBrainOrganTab('ymir', 'ymir');
+  });
+}
+
 function renderWhispersPane(data) {
+  if (appState) renderYmirWhisperStrip(appState);
   const whispers = data?.whispers ?? [];
   const runner = data?.runner ?? {};
   const gq = runner.groupedQueue ?? null;
@@ -5594,6 +6299,8 @@ function renderWhispersPane(data) {
     if (filterVal === 'deferred') return !w.stagedProposal && Boolean(w.attemptInfo);
     if (filterVal === 'sig_questions') return w.kind === 'missing_sig_field' || w.kind === 'tbd_field';
     if (filterVal === 'fact_check') return w.kind === 'contradiction' || Boolean(w.stagedProposal?.factCheckStatus);
+    if (filterVal === 'ymir_proposal') return w.kind === 'ymir_proposal' || w.source === 'ymir';
+    if (filterVal === 'gar_ask') return w.kind === 'gar_ask' || w.source === 'gar';
     if (filterVal !== 'all') return w.kind === filterVal || w.groupKey === filterVal;
     return true;
   });
@@ -5618,8 +6325,12 @@ function renderWhispersPane(data) {
       const staged = w.stagedProposal;
       const p = staged?.proposal;
       const kindBadge =
-        w.kind === 'missing_sig_field'
-          ? '<span class="pill gold" style="font-size:10px;">SIG Q</span>'
+        w.kind === 'ymir_proposal'
+          ? '<span class="pill violet" style="font-size:10px;">YMIR</span>'
+          : w.kind === 'gar_ask'
+            ? '<span class="pill cyan" style="font-size:10px;">GAR ASK</span>'
+            : w.kind === 'missing_sig_field'
+              ? '<span class="pill gold" style="font-size:10px;">SIG Q</span>'
           : w.kind === 'lexical_gap'
             ? '<span class="pill cyan" style="font-size:10px;">LEX GAP</span>'
             : w.kind === 'synset_enrichment'
@@ -6064,6 +6775,7 @@ function renderReconciliationPane(data) {
             <div class="row" style="gap:5px; flex-wrap:wrap;">
               <span class="pill ${p.tier === 'high' ? 'safe' : 'gold'}" style="font-size:9.5px;">${pct}% (${escapeHtml(p.tier)})</span>
               ${!isContra ? `<button type="button" class="sm emerald" data-rec-apply="${escapeHtml(p.id)}">Apply</button>` : ''}
+              ${p.kind === 'reparent_synset' ? `<button type="button" class="sm cyan" data-rec-verify-reparent="${escapeHtml(p.id)}">Verify w/ LM</button>` : ''}
               ${p.kind === 'reclassify_sig' && p.targetCardNuid ? `<button type="button" class="sm" data-rec-lock-sig="${escapeHtml(p.targetCardNuid)}" data-rec-id="${escapeHtml(p.id)}" title="Keep current SIG and ignore future re-SIG proposals">Pin SIG</button>` : ''}
               <button type="button" class="sm crimson" data-rec-dismiss="${escapeHtml(p.id)}">Dismiss</button>
             </div>
@@ -6110,6 +6822,19 @@ function renderReconciliationPane(data) {
       renderReconciliationPane(res);
     });
   });
+
+  listEl.querySelectorAll('[data-rec-verify-reparent]').forEach((btn) => {
+    btn.addEventListener('click', (e) =>
+      withButtonLoading(e.currentTarget, 'Verifying...', async () => {
+        const proposalId = btn.getAttribute('data-rec-verify-reparent');
+        const { observer, role } = getObserverParams();
+        const res = await api('/api/reconcile/verify-reparent', 'POST', { proposalId, observer, role });
+        if (res.state) applyState(res.state, true);
+        renderReconciliationPane(res);
+        showToast('Reparent Verification', res.decision === 'APPROVE' ? 'ok' : 'info', res.reason || res.decision || 'Done');
+      }),
+    );
+  });
 }
 
 function readSleepConfigFromDom() {
@@ -6133,6 +6858,8 @@ function readSleepConfigFromDom() {
 let sleepHeapInputSynced = false;
 let lastPolledSleepCycles = -1;
 let lastPolledSleepMutations = -1;
+let lastSleepKmapRefreshMs = 0;
+let lastSleepStateRefreshMs = 0;
 
 function ensureSleepPollingIfRunning(status) {
   if (status?.running) {
@@ -6152,6 +6879,7 @@ function ensureSleepPollingIfRunning(status) {
           if (data.whispers && activeWorkspace === 'yggdrasil' && activeYggSub === 'whispers') {
             renderWhispersPane({ whispers: data.whispers, runner: data.runner });
           }
+          const nowMs = Date.now();
           const curCycles = Number(data.status?.stats?.cyclesRun ?? 0);
           const curMut =
             Number(data.status?.stats?.whispersPromoted ?? 0) +
@@ -6161,12 +6889,14 @@ function ensureSleepPollingIfRunning(status) {
             Number(data.status?.stats?.tbdsSettled ?? 0);
           if (curCycles !== lastPolledSleepCycles) {
             lastPolledSleepCycles = curCycles;
-            if (activeWorkspace === 'kmap') {
+            if (activeWorkspace === 'kmap' && nowMs - lastSleepKmapRefreshMs >= 15_000) {
+              lastSleepKmapRefreshMs = nowMs;
               window.OdinKnowledgeMap?.refresh?.();
             }
           }
-          if (curMut !== lastPolledSleepMutations && data.status?.running) {
+          if (curMut !== lastPolledSleepMutations && data.status?.running && nowMs - lastSleepStateRefreshMs >= 15_000) {
             lastPolledSleepMutations = curMut;
+            lastSleepStateRefreshMs = nowMs;
             const st = await api('/api/state', 'GET');
             applyState(st, false);
           }
@@ -6181,7 +6911,7 @@ function ensureSleepPollingIfRunning(status) {
         } catch {
           stopSleepPolling();
         }
-      }, 3000);
+      }, 6000);
     }
   } else {
     stopSleepPolling();
@@ -6243,7 +6973,55 @@ function renderSleepCyclePane(status) {
       st.lastWhisperLabel ? `<br>Last Queue Item: <code>${escapeHtml(st.lastWhisperLabel)}</code>` : '',
       st.lastTaskStep ? `<br>Last Task Step: <code>${escapeHtml(st.lastTaskStep.nuid)}</code> (${st.lastTaskStep.stepIndex}/${st.lastTaskStep.totalSteps} ${escapeHtml(st.lastTaskStep.currentStep)})` : '',
       st.stopReason ? `<br><strong>Stop note:</strong> ${escapeHtml(st.stopReason)}` : '',
+      (() => {
+        const org = appState?.cognitiveOrgans;
+        if (!org) return '';
+        const hCount = org.habitOverlay?.conceptCount ?? 0;
+        const ex = org.extrapolation ?? {};
+        const dec = org.episodicDecay;
+        const rsp = org.salienceAttention;
+        return `<br><span class="muted">Learning Loop: Habits=${hCount} · Extrapolation=${ex.open ?? 0} open/${ex.confirmed ?? 0} ok/${ex.refuted ?? 0} refuted${dec ? ` · Decay=${dec.archivedIds?.length ?? 0} archived` : ''}${rsp ? ` · AttnTemp=${rsp.ambientEnergyMilli}m/Ea=${rsp.activationEnergyMilli}m` : ''}</span>` +
+          `<div class="row" style="gap:6px; margin-top:6px; flex-wrap:wrap;">` +
+          `<button id="sleep-btn-compounding" type="button" class="sm teal">Measure Compounding</button>` +
+          `<button id="sleep-btn-scan-concepts" type="button" class="sm gold">Scan Concepts &amp; Source Boxes</button>` +
+          `</div>`;
+      })(),
     ].join('');
+    document.getElementById('sleep-btn-compounding')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const focal = appState?.cards?.[0]?.title || 'Odin';
+        const cRes = await api('/api/sleep-cycle/compounding', 'POST', {
+          questions: [{ query: focal, expected: focal }],
+        });
+        showToast('Sleep Compounding', 'ok', `Accuracy=${Math.round((cRes.accuracy ?? 0) * 100)}% · TBDs=${cRes.tbdCount ?? 0}`);
+      } catch (err) {
+        showToast('Compounding Check', 'warn', err instanceof Error ? err.message : String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    document.getElementById('sleep-btn-scan-concepts')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const [sbRes, stgRes, scanRes] = await Promise.all([
+          api('/api/vault/source-boxes', 'GET'),
+          api('/api/concepts/staged', 'GET'),
+          api('/api/concepts/scan', 'POST', {}),
+        ]);
+        showToast(
+          'Source Boxes & Concepts',
+          'ok',
+          `SourceBoxes=${sbRes.sourceBoxes?.length ?? 0} · Staged=${stgRes.staged?.length ?? 0} · Scanned=${scanRes.staged?.length ?? 0}`,
+        );
+      } catch (err) {
+        showToast('Concept Scan', 'warn', err instanceof Error ? err.message : String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 }
 
@@ -6311,6 +7089,7 @@ document.getElementById('sleep-btn-step')?.addEventListener('click', (e) =>
     const cfg = readSleepConfigFromDom();
     const res = await api('/api/sleep-cycle', 'POST', { action: 'step', ...cfg, observer, role });
     if (res.state) applyState(res.state, true);
+    window.OdinKnowledgeMap?.emitThinkingPulse?.('sleep');
     if (res.reconcile) renderReconciliationPane(res.reconcile);
     if (res.status) renderSleepCyclePane(res.status);
     if (res.whispers) renderWhispersPane({ whispers: res.whispers, runner: res.runner });

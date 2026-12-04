@@ -78,6 +78,15 @@ export const BEHAVIORAL_ACTIONS = [
   { id: '@ACT:seek_healing', name: 'Seek Healing / First Aid', category: 'survival', defaultBase: 25 },
   { id: '@ACT:sleep', name: 'Rest / Sleep', category: 'utility', defaultBase: 10 },
   { id: '@ACT:barter', name: 'Negotiate / Barter', category: 'social', defaultBase: 15 },
+  { id: '@ACT:gather_sources', name: 'Gather Sources', category: 'knowledge', defaultBase: 30 },
+  { id: '@ACT:verify_citation', name: 'Verify Citation', category: 'knowledge', defaultBase: 32 },
+  { id: '@ACT:diagnose_fault', name: 'Diagnose Fault', category: 'engineering', defaultBase: 30 },
+  { id: '@ACT:patch_component', name: 'Patch Component', category: 'engineering', defaultBase: 25 },
+  { id: '@ACT:inspect_material', name: 'Inspect Material', category: 'crafting', defaultBase: 20 },
+  { id: '@ACT:repair_equipment', name: 'Repair Equipment', category: 'crafting', defaultBase: 22 },
+  { id: '@ACT:patrol_perimeter', name: 'Patrol Perimeter', category: 'tactical', defaultBase: 25 },
+  { id: '@ACT:kite_and_reposition', name: 'Kite & Reposition', category: 'tactical', defaultBase: 28 },
+  { id: '@ACT:audit_boundaries', name: 'Audit Boundaries', category: 'security', defaultBase: 24 },
 ] as const;
 
 function parseEffectsString(rawEffects: string): Record<string, number> {

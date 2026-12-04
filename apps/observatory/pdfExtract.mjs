@@ -740,11 +740,13 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
       continue;
     }
 
-    totalDecodedChars += decodedText.length;
-    decodedStreams.push(decodedText);
+    if (decodedText.includes('BT') || decodedText.includes('TJ') || decodedText.includes('Tj')) {
+      totalDecodedChars += decodedText.length;
+      decodedStreams.push(decodedText);
+    }
     prevGapEnd = endIdx + 9;
     cursor = endIdx + 9;
-    if (totalDecodedChars > maxChars * 8) {
+    if (totalDecodedChars > Math.min(maxChars * 4, 24 * 1024 * 1024)) {
       warnings.push('Truncated PDF stream scan after reaching memory safety cap.');
       streamScanTruncated = true;
     }
@@ -815,7 +817,9 @@ export function extractTextFromPdfBuffer(buffer, options = {}) {
   const textChunks = [];
   let charCount = 0;
 
-  for (const st of decodedStreams) {
+  for (let si = 0; si < decodedStreams.length; si += 1) {
+    const st = decodedStreams[si];
+    decodedStreams[si] = '';
     const extracted = extractTextFromContentStream(st, cmap, fontCmaps);
     if (extracted) {
       textChunks.push(extracted);

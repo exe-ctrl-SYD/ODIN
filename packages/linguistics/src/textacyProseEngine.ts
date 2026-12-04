@@ -6,6 +6,7 @@ import {
   SCIENCE_CATEGORY_SCHEMA,
   classifyEntitySig,
   clusterPersonalNames,
+  createBlankYggdrasilLexicon,
   entityIdentityKey,
   extractContextCues,
   extractEntryFlags,
@@ -15,6 +16,7 @@ import {
   getDefaultYggdrasilLexicon,
   getLatestTemplateForSig,
   isFullPersonalName,
+  isLatinAnatomicalBinomial,
   listTemplateFields,
   preferEntitySurface,
   SIG_LOOKUP,
@@ -102,6 +104,8 @@ export interface TextacySVOTriple {
   spanEnd: number;
   status: 'provisional' | 'asserted' | 'tbd';
   sourceDoc?: string;
+  inQuote?: boolean;
+  speaker?: string;
 }
 
 export interface TextacyNounChunk {
@@ -362,6 +366,28 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
   consolidates: 'consolidates', consolidated: 'consolidates', consolidating: 'consolidates', consolidate: 'consolidates',
   transfers: 'transfers', transferred: 'transfers', transferring: 'transfers', transfer: 'transfers',
   synthesizes: 'synthesizes', synthesized: 'synthesizes', synthesizing: 'synthesizes', synthesize: 'synthesizes',
+  secretes: 'secretes', secreted: 'secretes', secreting: 'secretes', secrete: 'secretes',
+  innervates: 'innervates', innervated: 'innervates', innervating: 'innervates', innervate: 'innervates',
+  catalyzes: 'catalyzes', catalyzed: 'catalyzes', catalyzing: 'catalyzes', catalyze: 'catalyzes',
+  inhibits: 'inhibits', inhibited: 'inhibits', inhibiting: 'inhibits', inhibit: 'inhibits',
+  activates: 'activates', activated: 'activates', activating: 'activates', activate: 'activates',
+  filters: 'filters', filtered: 'filters', filtering: 'filters', filter: 'filters',
+  drains: 'drains', drained: 'drains', draining: 'drains', drain: 'drains',
+  transports: 'transports', transported: 'transports', transporting: 'transports', transport: 'transports',
+  stimulates: 'stimulates', stimulated: 'stimulates', stimulating: 'stimulates', stimulate: 'stimulates',
+  regulates: 'regulates', regulated: 'regulates', regulating: 'regulates', regulate: 'regulates',
+  contracts: 'contracts', contracted: 'contracts', contracting: 'contracts', contract: 'contracts',
+  pumps: 'pumps', pumped: 'pumps', pumping: 'pumps', pump: 'pumps',
+  absorbs: 'absorbs', absorbed: 'absorbs', absorbing: 'absorbs', absorb: 'absorbs',
+  metabolizes: 'metabolizes', metabolized: 'metabolizes', metabolizing: 'metabolizes', metabolize: 'metabolizes',
+  transmits: 'transmits', transmitted: 'transmits', transmitting: 'transmits', transmit: 'transmits',
+  surrounds: 'surrounds', surrounded: 'surrounds', surrounding: 'surrounds', surround: 'surrounds',
+  lines: 'lines', lined: 'lines', lining: 'lines',
+  divides: 'divides', divided: 'divides', dividing: 'divides', divide: 'divides',
+  poisoned: 'poisons', poisons: 'poisons', poison: 'poisons', poisoning: 'poisons',
+  murdered: 'murders', murders: 'murders', murder: 'murders', murdering: 'murders',
+  questioned: 'questions', questions: 'questions', question: 'questions',
+  followed: 'follows', follows: 'follows', follow: 'follows', following: 'follows',
 });
 
 function lookupVerbLemma(word: string): string | undefined {
@@ -428,6 +454,11 @@ const ARTIFACT_HEAD_NOUNS = new Set([
   'key', 'lockbox', 'chest', 'casket', 'reliquary', 'stone', 'sunstone', 'gem',
   'crystal', 'shard', 'vial', 'elixir', 'potion', 'engine', 'reactor', 'core',
   'sonar', 'transponder', 'submersible', 'drone', 'apparatus', 'relic', 'artifact',
+  'decanter', 'brandy', 'envelope', 'bottle', 'glass', 'letter', 'knife', 'pistol',
+  'poison', 'cup', 'tea', 'wine', 'whisky', 'whiskey', 'cigar', 'cigarette', 'pipe',
+  'watch', 'clock', 'book', 'diary', 'telegram', 'ticket', 'glove', 'coat', 'cane',
+  'mirror', 'photograph', 'lamp', 'candle', 'trunk', 'suitcase', 'drawer', 'desk',
+  'hearth', 'carriage', 'train', 'note', 'document', 'manuscript', 'journal', 'report', 'record',
 ]);
 
 const CREATURE_HEAD_NOUNS = new Set([
@@ -450,6 +481,9 @@ const COMMON_ADJECTIVES = new Set([
   'heavy', 'massive', 'towering', 'prismatic', 'pneumatic', 'acoustic', 'thermal',
   'abyssal', 'hadal', 'volcanic', 'coastal', 'marine', 'northern', 'southern',
   'eastern', 'western', 'inner', 'outer', 'upper', 'lower',
+  'difficult', 'different', 'important', 'possible', 'simple', 'complex', 'special',
+  'specific', 'general', 'common', 'recent', 'current', 'single', 'double',
+  'real', 'true', 'false', 'wrong', 'right', 'hard', 'easy', 'large', 'small',
 ]);
 
 const STOP_SENTENCE_STARTERS = new Set([
@@ -617,7 +651,7 @@ export function isFurnitureLine(line: string): boolean {
   if (/\b(?:creative commons|cc\s+by(?:-nc|-sa|-nd)*|licensed under|all rights reserved|isbn[\s:-]*[\d-x]+|issn[\s:-]*[\d-x]+)\b/i.test(t)) return true;
   if (/^(?:senior\s+)?contributing\s+authors?\b/i.test(t)) return true;
   if (/^(?:editorial\s+(?:board|reviewers?)|reviewers?|acknowledgments?|acknowledgements?|rice university)\b/i.test(t) && t.length < 90) return true;
-  if (/^(?:page\s*)?\d{1,3}$/i.test(t)) return true;
+  if (/^(?:page\s*)?\d{1,5}$/i.test(t)) return true;
   if (/^https?:\/\/\S+$/i.test(t)) return true;
   if (/\bdoi:\s*10\.\d{4,9}\/\S+/i.test(t) && t.length < 120) return true;
   if (/^(?:figure|fig\.|table|box)\s+\d/i.test(t)) return true;
@@ -632,7 +666,7 @@ export function isStandaloneHeading(sentence: string): boolean {
   const t = sentence.replace(/\s+/g, ' ').trim();
   if (!t || t.length > 90) return false;
   if (isFurnitureLine(t)) return true;
-  if (/[.!?]["”']$/.test(t)) return false;
+  if (/[.!?]["”']?$/.test(t)) return false;
   if (/[,:;–—-]$/.test(t)) return false;
   const words = t.split(' ');
   if (words.length > 12) return false;
@@ -831,9 +865,16 @@ function looksLikeVerb(
   return false;
 }
 
+const NOMINAL_AL_EXCEPTIONS = new Set([
+  'retrieval', 'survival', 'arrival', 'approval', 'proposal', 'removal', 'renewal',
+  'withdrawal', 'signal', 'interval', 'material', 'chemical', 'mineral', 'crystal',
+  'metal', 'animal', 'mammal', 'hospital', 'capital', 'journal', 'manual', 'trial', 'portal',
+]);
+
 function looksLikeAdjective(lower: string, lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon()): boolean {
   if (COMMON_ADJECTIVES.has(lower)) return true;
   if (lexicon.lookupLemmaAndPos(lower)?.pos === 'ADJ') return true;
+  if (NOMINAL_AL_EXCEPTIONS.has(lower)) return false;
   if (
     lower.endsWith('ous') ||
     lower.endsWith('ful') ||
@@ -865,7 +906,25 @@ function uPhrase(maxExtraWords: number): string {
   return `${UWORD}(?:\\s+${UWORD}){0,${maxExtraWords}}`;
 }
 
-export function tagSentencePOS(sentence: string, options?: { lexicon?: YggdrasilLexicalGraph }): LinguisticToken[] {
+function collectMidSentenceCapitalizedWords(sentences: readonly string[]): Set<string> {
+  const midCaps = new Set<string>();
+  for (const sent of sentences) {
+    const rawMatches = sent.match(/[\p{L}\p{M}0-9_'’-]+/gu);
+    if (!rawMatches || rawMatches.length < 2) continue;
+    for (let i = 1; i < rawMatches.length; i += 1) {
+      const clean = rawMatches[i].replace(/^['"“”]+|['"“”]+$/g, '');
+      if (clean && startsWithCapital(clean)) {
+        midCaps.add(clean.toLowerCase());
+      }
+    }
+  }
+  return midCaps;
+}
+
+export function tagSentencePOS(
+  sentence: string,
+  options?: { lexicon?: YggdrasilLexicalGraph; midSentenceCaps?: ReadonlySet<string> },
+): LinguisticToken[] {
   const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[\p{L}\p{M}0-9_'’-]+|[.,!?;:"“”()]/gu) || [];
   const tokens: LinguisticToken[] = [];
   const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
@@ -886,10 +945,26 @@ export function tagSentencePOS(sentence: string, options?: { lexicon?: Yggdrasil
     const lexProfile = !isPunct && !/^\d/.test(clean) ? lexicon.lookupWordProfile(lower, { contextText: sentence }) : null;
     const lexHit = !isPunct && !/^\d/.test(clean) ? lexicon.lookupLemmaAndPos(lower) : null;
     const allSenses = !isPunct && !/^\d/.test(clean) ? lexicon.lookupSynsetsForWord(lower) : [];
-    const lexSyn = lexProfile ? lexicon.getSynset(lexProfile.synsetId) : null;
+    const lexSyn = lexProfile ? lexicon.peekSynset(lexProfile.synsetId) : null;
     const detOrAdjBefore = Boolean(prev && (prev.pos === 'DET' || prev.pos === 'ADJ'));
     const hasNounSense = allSenses.some((s) => s.pos === 'NOUN');
     const hasAdjSense = allSenses.some((s) => s.pos === 'ADJ');
+    const nextTokenLooksProper =
+      i === 0 &&
+      i + 1 < rawMatches.length &&
+      startsWithCapital(rawMatches[i + 1].replace(/^['"“”]+|['"“”]+$/g, ''));
+    const isSentenceInitialCommonWord =
+      i === 0 &&
+      isCap &&
+      !nextTokenLooksProper &&
+      (STOP_SENTENCE_STARTERS.has(clean) ||
+        GENERAL_DISCOURSE_JUNK_WORDS.has(lower) ||
+        lexProfile?.pos === 'ADV' ||
+        lexHit?.pos === 'ADV' ||
+        (lower.endsWith('ly') && lower.length > 4) ||
+        (Boolean(options?.midSentenceCaps) &&
+          !options!.midSentenceCaps!.has(lower) &&
+          /^(?:explain|describe|identify|compare|contrast|summarize|discuss|define|recall|remember)$/.test(lower)));
 
     let pos: POSCategory = 'NOUN';
 
@@ -921,26 +996,46 @@ export function tagSentencePOS(sentence: string, options?: { lexicon?: Yggdrasil
       pos = 'CCONJ';
     } else if (grammar.negations.has(lower)) {
       pos = 'PART';
-    } else if (lexProfile?.pos === 'ADV' && !detOrAdjBefore && !(isCap && !prevWasBoundary)) {
+    } else if ((lexProfile?.pos === 'ADV' || /^(?:very|really|quite|rather|extremely|somewhat|nearly|almost|always|never|often|sometimes|usually)$/.test(lower)) && !detOrAdjBefore && !(isCap && !prevWasBoundary)) {
       pos = 'ADV';
     } else if (lower.endsWith('ly') && lower.length > 4 && lexProfile?.pos !== 'NOUN' && !detOrAdjBefore) {
       pos = 'ADV';
     } else if (detOrAdjBefore && lexProfile?.pos === 'VERB' && (hasNounSense || hasAdjSense)) {
       pos = hasAdjSense && !isCap ? 'ADJ' : 'NOUN';
-    } else if (lexProfile?.pos === 'VERB' && !(isCap && i > 0 && prev?.pos === 'DET')) {
+    } else if (
+      lexProfile?.pos === 'VERB' &&
+      !(isCap && i > 0 && prev && (prev.pos === 'PROPN' || prev.pos === 'DET' || prev.pos === 'ADJ' || prev.pos === 'ADP'))
+    ) {
       pos = 'VERB';
     } else if (lexProfile?.pos === 'ADJ' && !isCap) {
       pos = 'ADJ';
-    } else if (looksLikeVerb(lower, prev, lexicon) && !(isCap && i > 0 && prev?.pos === 'DET') && !detOrAdjBefore) {
+    } else if (
+      looksLikeVerb(lower, prev, lexicon) &&
+      !(isCap && i > 0 && prev && (prev.pos === 'PROPN' || prev.pos === 'DET' || prev.pos === 'ADJ' || prev.pos === 'ADP')) &&
+      !detOrAdjBefore &&
+      !(
+        lexProfile?.pos === 'NOUN' &&
+        !lower.endsWith('s') &&
+        !lower.endsWith('ed') &&
+        !lower.endsWith('ing') &&
+        !(
+          prev &&
+          (prev.pos === 'AUX' ||
+            prev.lower === 'to' ||
+            prev.pos === 'PRON' ||
+            ((prev.pos === 'NOUN' || prev.pos === 'PROPN') && prev.lower.endsWith('s')))
+        )
+      )
+    ) {
       pos = 'VERB';
     } else if (grammar.interjections.has(lower) && (nextRaw === '!' || prevWasBoundary)) {
       pos = 'INTJ';
-    } else if (isCap && (i > 0 || !STOP_SENTENCE_STARTERS.has(clean))) {
+    } else if (isCap && !isSentenceInitialCommonWord && (i > 0 || !STOP_SENTENCE_STARTERS.has(clean))) {
       pos = 'PROPN';
+    } else if (lexProfile?.pos === 'NOUN' || lexHit?.pos === 'NOUN') {
+      pos = 'NOUN';
     } else if (looksLikeAdjective(lower, lexicon)) {
       pos = 'ADJ';
-    } else if (lexProfile?.pos === 'NOUN') {
-      pos = 'NOUN';
     } else if (lexHit) {
       if (lexHit.pos === 'CONJ') {
         pos = grammar.subordinatingConjunctions.has(lower) ? 'SCONJ' : 'CCONJ';
@@ -985,14 +1080,55 @@ export function tagSentencePOS(sentence: string, options?: { lexicon?: Yggdrasil
 
 // ── 2. Pronoun / Anaphora Coreference Resolution ─────────────────────────────
 
-export function resolvePronounCoreferences(sentences: string[]): Map<number, string> {
-  // Maps sentence index -> active antecedent resolved across animate (He/She), inanimate (It/This/That), and plural (They/These/Those) channels
+export interface CorefCarryState {
+  lastMalePerson: string | null;
+  lastFemalePerson: string | null;
+  lastAnyPerson: string | null;
+  lastInanimateEntity: string | null;
+  lastPluralEntity: string | null;
+}
+
+const FEMALE_GIVEN_HINTS = new Set([
+  'mary', 'anne', 'anna', 'jane', 'elizabeth', 'margaret', 'alice', 'clara', 'emma', 'emily',
+  'charlotte', 'sarah', 'helen', 'kate', 'catherine', 'eleanor', 'edith', 'grace', 'rose',
+  'flora', 'beatrice', 'harriet', 'martha', 'susan', 'lucy', 'sophia', 'victoria', 'ada', 'bea',
+  'mercédès', 'mercedes', 'mira', 'freya', 'skuld', 'brynhildr', 'sigrun', 'sigrún', 'rota', 'róta', 'eir',
+  'lady', 'queen', 'princess', 'duchess', 'baroness', 'madame', 'mademoiselle', 'mrs', 'ms', 'miss', 'dame', 'sister', 'mother', 'aunt',
+]);
+
+const MALE_GIVEN_HINTS = new Set([
+  'john', 'henry', 'william', 'george', 'thomas', 'charles', 'edward', 'arthur', 'james', 'robert',
+  'richard', 'david', 'peter', 'paul', 'mark', 'luke', 'matthew', 'clement', 'edmond', 'ivan', 'sigmund',
+  'lord', 'king', 'prince', 'duke', 'baron', 'sir', 'mr', 'monsieur', 'father', 'brother', 'uncle', 'colonel', 'bren',
+]);
+
+function inferPersonGenderHint(candidate: string): 'male' | 'female' | 'unknown' {
+  const parts = candidate.toLowerCase().replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
+  for (const part of parts) {
+    if (FEMALE_GIVEN_HINTS.has(part)) return 'female';
+    if (MALE_GIVEN_HINTS.has(part)) return 'male';
+  }
+  return 'unknown';
+}
+
+export function resolvePronounCoreferences(
+  sentences: string[],
+  options?: {
+    lexicon?: YggdrasilLexicalGraph;
+    carryState?: CorefCarryState;
+    taggedSentences?: readonly (readonly LinguisticToken[])[];
+  },
+): Map<number, string> {
+  // Maps sentence index -> third-person antecedent only. First/second-person pronouns (I/We/You) NEVER bind to third-person antecedents.
   const resolvedSubjectBySentence = new Map<number, string>();
-  const lexicon = getDefaultYggdrasilLexicon();
-  let lastAnimateSubject: string | null = null;
-  let lastInanimateSubject: string | null = null;
-  let lastPluralSubject: string | null = null;
-  let lastAnySubject: string | null = null;
+  const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
+  const state: CorefCarryState = options?.carryState ?? {
+    lastMalePerson: null,
+    lastFemalePerson: null,
+    lastAnyPerson: null,
+    lastInanimateEntity: null,
+    lastPluralEntity: null,
+  };
 
   for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
     const sent = sentences[sIdx];
@@ -1004,19 +1140,22 @@ export function resolvePronounCoreferences(sentences: string[]): Map<number, str
 
     if (leadPronMatch) {
       const pLow = leadPronMatch[1].toLowerCase();
-      if ((pLow === 'he' || pLow === 'she') && (lastAnimateSubject || lastAnySubject)) {
-        resolvedSubjectBySentence.set(sIdx, (lastAnimateSubject ?? lastAnySubject)!);
-      } else if ((pLow === 'it' || pLow === 'its' || pLow === 'this' || pLow === 'that') && (lastInanimateSubject || lastAnySubject)) {
-        resolvedSubjectBySentence.set(sIdx, (lastInanimateSubject ?? lastAnySubject)!);
-      } else if ((pLow === 'they' || pLow === 'these' || pLow === 'those') && lastPluralSubject) {
-        // "They" must not inherit a heading or a singular concept such as Classical Conditioning.
-        resolvedSubjectBySentence.set(sIdx, lastPluralSubject);
+      if (pLow === 'he') {
+        const ant = state.lastMalePerson ?? state.lastAnyPerson;
+        if (ant) resolvedSubjectBySentence.set(sIdx, ant);
+      } else if (pLow === 'she') {
+        const ant = state.lastFemalePerson ?? state.lastAnyPerson;
+        if (ant) resolvedSubjectBySentence.set(sIdx, ant);
+      } else if (pLow === 'it' || pLow === 'its' || pLow === 'this' || pLow === 'that') {
+        if (state.lastInanimateEntity) resolvedSubjectBySentence.set(sIdx, state.lastInanimateEntity);
+      } else if (pLow === 'they' || pLow === 'these' || pLow === 'those') {
+        if (state.lastPluralEntity) resolvedSubjectBySentence.set(sIdx, state.lastPluralEntity);
       }
     }
 
     // Track explicit Proper Noun / Character / Entity candidates in this sentence
     const explicitMatch = sent.match(
-      /(?<![\p{L}\p{M}])((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Monsieur|M)\s+)?[\p{Lu}][\p{Ll}\p{M}]{1,}(?:\s+[\p{Lu}][\p{Ll}\p{M}'’]+)*)/u,
+      /(?<![\p{L}\p{M}])((?:(?:Captain|Lord|Lady|King|Queen|Prince|Princess|Sir|Doctor|Dr|Mr|Mrs|Ms|Miss|Colonel|Inspector|Monsieur|M\.?)\s+)?[\p{Lu}][\p{Ll}\p{M}]{1,}(?:\s+[\p{Lu}][\p{Ll}\p{M}'’]+)*)/u,
     );
     if (explicitMatch) {
       const candidate = explicitMatch[1].trim();
@@ -1027,49 +1166,50 @@ export function resolvePronounCoreferences(sentences: string[]): Map<number, str
         const clsSig = classifyEntitySig({ title: candidate, body: sent }).sig;
         const isAnim =
           HONORIFIC_PREFIXES.has(firstWord) ||
+          ACADEMIC_CIVIL_HONORIFICS.has(firstWord.replace(/\.$/, '')) ||
           ROLE_HEAD_NOUNS.has(lastWord) ||
           lexProf?.isAnimate ||
           ['CHA', 'PER', 'FAU', 'NPC', 'FOE', 'DEI', 'RAC'].includes(clsSig);
-        if (isAnim) {
-          lastAnimateSubject = candidate;
+        if (isAnim && !isLatinAnatomicalBinomial(candidate)) {
+          state.lastAnyPerson = candidate;
+          const g = inferPersonGenderHint(candidate);
+          if (g === 'male') state.lastMalePerson = candidate;
+          else if (g === 'female') state.lastFemalePerson = candidate;
           animateSetInSentence = true;
         } else {
-          lastInanimateSubject = candidate;
+          state.lastInanimateEntity = candidate;
           inanimateSetInSentence = true;
           if (lastWord.endsWith('s') && !lastWord.endsWith('ss')) {
-            lastPluralSubject = candidate;
+            state.lastPluralEntity = candidate;
             pluralSetInSentence = true;
           }
         }
-        lastAnySubject = candidate;
       }
     }
 
-    // Track salient Yggdrasil-recognized concept nouns (including plurals like "tacos", "bicycles")
-    const toks = tagSentencePOS(sent);
+    // Track salient Yggdrasil-recognized concept nouns (including plurals)
+    const toks = options?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent, { lexicon });
     for (let t = 0; t < toks.length; t++) {
       if (toks[t].pos !== 'NOUN' && toks[t].pos !== 'PROPN') continue;
       const prof = lexicon.lookupWordProfile(toks[t].lower, { contextText: sent });
       if (!prof || GENERIC_NON_ENTITY_SINGLE_WORDS.has(prof.lemma)) continue;
       const phrase = toks[t].text;
       if (toks[t].lower.endsWith('s') && !toks[t].lower.endsWith('ss') && !pluralSetInSentence) {
-        lastPluralSubject = phrase;
+        state.lastPluralEntity = phrase;
         pluralSetInSentence = true;
       }
       if (prof.isAnimate) {
         if (!animateSetInSentence) {
-          lastAnimateSubject = phrase;
+          state.lastAnyPerson = phrase;
+          const g = inferPersonGenderHint(phrase);
+          if (g === 'male') state.lastMalePerson = phrase;
+          else if (g === 'female') state.lastFemalePerson = phrase;
           animateSetInSentence = true;
         }
       } else if (!inanimateSetInSentence) {
-        lastInanimateSubject = phrase;
+        state.lastInanimateEntity = phrase;
         inanimateSetInSentence = true;
       }
-      lastAnySubject = lastAnySubject ?? phrase;
-    }
-
-    if (!resolvedSubjectBySentence.has(sIdx) && lastAnySubject) {
-      resolvedSubjectBySentence.set(sIdx, lastAnySubject);
     }
   }
 
@@ -1078,18 +1218,26 @@ export function resolvePronounCoreferences(sentences: string[]): Map<number, str
 
 // ── 3. Direct Quotation Extraction (textacy.extract.direct_quotations) ───────
 
-export function extractDirectQuotations(text: string): TextacyQuotation[] {
-  const sentences = segmentProseSentences(text);
-  const corefMap = resolvePronounCoreferences(sentences);
+const QUOTE_SEGMENT_RE = /[“"]([^"”\n]{4,240})[”"]|(?:^|(?<=[\s([—–-]))[‘']([^'\n]{4,240})[’'](?=$|[\s.,;:!?)\]—–-])/u;
+
+export function extractDirectQuotations(
+  text: string,
+  options?: { sentences?: string[]; lexicon?: YggdrasilLexicalGraph; taggedSentences?: readonly (readonly LinguisticToken[])[] },
+): TextacyQuotation[] {
+  const sentences = options?.sentences ?? segmentProseSentences(text);
+  const corefMap = resolvePronounCoreferences(sentences, {
+    lexicon: options?.lexicon,
+    taggedSentences: options?.taggedSentences,
+  });
   const quotations: TextacyQuotation[] = [];
 
   for (let i = 0; i < sentences.length; i++) {
     const sent = sentences[i];
-    // Match "..." followed or preceded by a speech cue verb and speaker
-    const quoteMatch = sent.match(/[“"]([^"”]{4,240})[”"]/);
+    const quoteMatch = QUOTE_SEGMENT_RE.exec(sent);
     if (!quoteMatch) continue;
 
-    const quotation = quoteMatch[1].trim();
+    const quotation = (quoteMatch[1] ?? quoteMatch[2] ?? '').trim();
+    if (!quotation) continue;
     const remainder = sent.replace(quoteMatch[0], ' ').trim();
 
     let speaker = '';
@@ -1185,7 +1333,22 @@ function isSalientEntityPhrase(phrase: string): boolean {
   ]);
   if (INVALID_TRAILING_WORDS.has(lastLower)) return false;
 
-  if (lookupVerbLemma(lastLower) || SPEECH_CUE_VERBS.has(lastLower) || (lastLower.endsWith('ly') && lastLower.length > 4)) {
+  const NOMINAL_BASE_FORM_VERBS = /^(?:transport|exchange|transfer|flow|control|support|process|pump|signal|response|state|action|effect|study|work|charge|wave|force|sound|light|heat|drain|guard|watch|keep|bridge|cross|hall|lock|ring|cast|mark|seal|link|key|pass|turn|move|rise|fall|drop|flow|beat|rest|sleep|sense|feel|smell|taste|touch)$/;
+  const isNominalCompoundTail =
+    words.length >= 2 &&
+    !words[0].endsWith("'s") &&
+    !words[0].endsWith('’s') &&
+    (startsWithCapital(lastWord) ||
+      NOMINAL_BASE_FORM_VERBS.test(lastLower) ||
+      CONCRETE_SCIENCE_HEAD_NOUNS.has(lastLower) ||
+      LOCATION_HEAD_NOUNS.has(lastLower) ||
+      ARTIFACT_HEAD_NOUNS.has(lastLower) ||
+      ROLE_HEAD_NOUNS.has(lastLower) ||
+      FACTION_HEAD_NOUNS.has(lastLower));
+  if (
+    !isNominalCompoundTail &&
+    (lookupVerbLemma(lastLower) || SPEECH_CUE_VERBS.has(lastLower) || (lastLower.endsWith('ly') && lastLower.length > 4))
+  ) {
     return false;
   }
   // Reject [plural noun] + [bare lowercase verb] clause fragments (e.g. "ducts aid", "muscles produce", "fibers slow")
@@ -1235,8 +1398,11 @@ function isCopulaComplement(phrase: string): boolean {
   return true;
 }
 
-export function segmentProseSentencesWithSpans(text: string): Array<{ text: string; start: number; end: number }> {
-  const sentences = segmentProseSentences(text);
+export function segmentProseSentencesWithSpans(
+  text: string,
+  preSegmented?: readonly string[],
+): Array<{ text: string; start: number; end: number }> {
+  const sentences = preSegmented ? [...preSegmented] : segmentProseSentences(text);
   const located: Array<{ text: string; start: number; end: number }> = [];
   let cursor = 0;
   for (const sentence of sentences) {
@@ -1246,10 +1412,32 @@ export function segmentProseSentencesWithSpans(text: string): Array<{ text: stri
       cursor = idx + sentence.length;
       continue;
     }
-    const probe = sentence.slice(0, 40);
-    const idx2 = probe.length >= 12 ? text.indexOf(probe, cursor) : -1;
+    // Line-wrapped PDF / markdown sentences: match with flexible whitespace between first & last tokens
+    const words = sentence.trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) {
+      const esc = (w: string) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const head = words.slice(0, Math.min(4, words.length)).map(esc).join('\\s+');
+      const tail = words.length > 4 ? esc(words[words.length - 1]) : '';
+      const pat = tail ? `${head}[\\s\\S]{0,650}?${tail}` : head;
+      try {
+        const re = new RegExp(pat, 'u');
+        const sub = text.slice(cursor);
+        const m = re.exec(sub);
+        if (m) {
+          const start = cursor + m.index;
+          const end = start + m[0].length;
+          located.push({ text: sentence, start, end });
+          cursor = end;
+          continue;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    const probe = sentence.slice(0, 28);
+    const idx2 = probe.length >= 8 ? text.indexOf(probe, cursor) : -1;
     if (idx2 >= 0) {
-      located.push({ text: sentence, start: idx2, end: idx2 + probe.length });
+      located.push({ text: sentence, start: idx2, end: Math.min(text.length, idx2 + sentence.length) });
       cursor = idx2 + probe.length;
     } else {
       located.push({ text: sentence, start: -1, end: -1 });
@@ -1258,45 +1446,189 @@ export function segmentProseSentencesWithSpans(text: string): Array<{ text: stri
   return located;
 }
 
+const NON_POSSESSIVE_CONTRACTION_HEADS = new Set([
+  'going', 'coming', 'been', 'being', 'having', 'doing', 'saying', 'trying', 'getting',
+  'running', 'walking', 'working', 'making', 'taking', 'looking', 'leaving', 'staying',
+  'dead', 'alive', 'ready', 'here', 'there', 'gone', 'done', 'not', 'never',
+]);
+
+const TRANSPARENT_PARTITIVE_HEADS = new Set([
+  'piece', 'part', 'type', 'kind', 'form', 'sort', 'article', 'item', 'suit',
+  'set', 'pair', 'member', 'branch', 'class', 'layer', 'strip', 'sheet',
+  'plate', 'unit', 'element', 'component', 'section', 'group', 'category',
+  'example', 'instance', 'variant', 'species', 'subset', 'collection',
+]);
+
+const PASSIVE_PREP_RELATION_MAP: ReadonlyArray<{
+  readonly verbs: string;
+  readonly preps: string;
+  readonly predicate: string;
+}> = [
+  // Material & Composition
+  { verbs: 'made|crafted|forged|built|composed|constructed|formed|carved|woven|cast|molded', preps: 'of|from|out of', predicate: 'made_of' },
+  { verbs: 'derived|extracted|synthesized|refined|distilled', preps: 'from', predicate: 'derived_from' },
+  { verbs: 'composed|comprised', preps: 'of', predicate: 'composed_of' },
+  { verbs: 'equipped|armed|fitted|furnished|loaded', preps: 'with', predicate: 'equipped_with' },
+  // Wear, Attachment, Placement, Spatial
+  { verbs: 'worn|draped|clasped', preps: 'on|over|upon|around', predicate: 'worn_on' },
+  { verbs: 'mounted|strapped|fastened|attached|anchored|bolted|riveted|hinged|connected', preps: 'to|on|onto|upon', predicate: 'attached_to' },
+  { verbs: 'located|situated|placed|positioned|stationed|housed|stored|implanted|embedded|found|born|buried', preps: 'in|inside|within|at|on|near|under|beneath', predicate: 'located_in' },
+  { verbs: 'adjacent|next', preps: 'to', predicate: 'adjacent_to' },
+  // Function, Purpose, Dependency
+  { verbs: 'used|designed|intended|built|employed|meant|crafted', preps: 'for', predicate: 'used_for' },
+  { verbs: 'used|wielded|operated|worn|carried|employed', preps: 'by', predicate: 'used_by' },
+  { verbs: 'needed|required', preps: 'for|by', predicate: 'requires' },
+  // Agency, Authorship, Ownership, Causation
+  { verbs: 'powered|fueled|driven', preps: 'by', predicate: 'powered_by' },
+  { verbs: 'owned|possessed|held', preps: 'by', predicate: 'owned_by' },
+  { verbs: 'authored|written|composed', preps: 'by', predicate: 'authored_by' },
+  { verbs: 'created|invented|founded|established|built|forged|crafted', preps: 'by', predicate: 'created_by' },
+  { verbs: 'commanded|led|governed|ruled|controlled|managed|directed', preps: 'by', predicate: 'controlled_by' },
+  { verbs: 'caused|triggered|induced|sparked', preps: 'by', predicate: 'caused_by' },
+  { verbs: 'protected|shielded|guarded|defended', preps: 'by', predicate: 'protected_by' },
+  { verbs: 'supported|backed|verified|confirmed|cited', preps: 'by', predicate: 'supported_by' },
+  { verbs: 'affiliated|allied|associated', preps: 'with', predicate: 'affiliated_with' },
+];
+
 function harvestClosedRelationPatterns(
-  unquoted: string,
+  maskedText: string,
   sentence: string,
   sentenceStart: number,
   addTriple: (t: TextacySVOTriple) => void,
+  extraMeta: { inQuote?: boolean; speaker?: string } = {},
 ): void {
   const loc = (match: RegExpExecArray): { spanStart: number; spanEnd: number } => {
     if (sentenceStart < 0) return { spanStart: -1, spanEnd: -1 };
     return { spanStart: sentenceStart + match.index, spanEnd: sentenceStart + match.index + match[0].length };
   };
 
+  let primarySubject = '';
   const copula = new RegExp(
     `(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(?:is|are|was|were)\\s+(?:not\\s+|never\\s+)?(?:an?|the)\\s+(${uPhrase(3)})`,
     'giu',
   );
   let m: RegExpExecArray | null;
-  while ((m = copula.exec(unquoted)) !== null) {
-    const complement = m[2].replace(/\s+(?:of|in|to|for|with|by|from|on|at)\s+.+$/i, '').trim();
-    addTriple({
-      subject: m[1],
-      verb: m[0].includes(' not ') || m[0].includes(' never ') ? 'is_not' : 'is',
-      verbLemma: 'is',
-      predicate: 'is_a',
-      object: complement,
-      negated: /\b(?:not|never)\b/i.test(m[0]),
-      passive: false,
-      sentence,
-      confidence: 0.9,
-      status: 'provisional',
-      ...loc(m),
-    });
+  while ((m = copula.exec(maskedText)) !== null) {
+    if (!primarySubject) primarySubject = cleanEntityPhrase(m[1]);
+    const trimmedRaw = m[2]
+      .replace(/\s+(?:worn|made|crafted|forged|built|composed|constructed|located|situated|implanted|placed|used|designed|intended|powered|fueled|owned|authored|created|founded|commanded|that|which|who|where|when)\b.*$/i, '')
+      .trim();
+    const ofMatch = /^([a-zA-Z]+)\s+of\s+(?:(?:an?|the)\s+)?(.+)$/i.exec(trimmedRaw);
+    const negated = /\b(?:not|never)\b/i.test(m[0]);
+    if (ofMatch && TRANSPARENT_PARTITIVE_HEADS.has(ofMatch[1].toLowerCase())) {
+      const partHead = ofMatch[1].toLowerCase();
+      const tail = ofMatch[2].replace(/\s+(?:in|to|for|with|by|from|on|at)\s+.+$/i, '').trim();
+      const relPred = partHead === 'part' || partHead === 'component' || partHead === 'element'
+        ? 'part_of'
+        : partHead === 'member' || partHead === 'branch'
+          ? 'member_of'
+          : 'is_a';
+      if (tail) {
+        addTriple({
+          subject: m[1],
+          verb: relPred,
+          verbLemma: relPred,
+          predicate: relPred,
+          object: tail,
+          negated,
+          passive: false,
+          sentence,
+          confidence: 0.9,
+          status: 'provisional',
+          ...extraMeta,
+          ...loc(m),
+        });
+      }
+    } else {
+      const rawHead = trimmedRaw.replace(/\s+(?:of|in|to|for|with|by|from|on|at)\s+.+$/i, '').trim();
+      if (rawHead && !TRANSPARENT_PARTITIVE_HEADS.has(rawHead.toLowerCase())) {
+        addTriple({
+          subject: m[1],
+          verb: negated ? 'is_not' : 'is',
+          verbLemma: 'is',
+          predicate: 'is_a',
+          object: rawHead,
+          negated,
+          passive: false,
+          sentence,
+          confidence: 0.9,
+          status: 'provisional',
+          ...extraMeta,
+          ...loc(m),
+        });
+      }
+    }
+  }
+
+  // Fallback primary subject from leading clause if copula didn't match (e.g. "A breastplate worn on the chest...")
+  if (!primarySubject) {
+    const leadMatch = new RegExp(`^\\s*(?:(?:the|an?|this|that|each|every)\\s+)?(${uPhrase(2)})\\b`, 'iu').exec(maskedText);
+    if (leadMatch) primarySubject = cleanEntityPhrase(leadMatch[1]);
+  }
+
+  // Passive & participial prepositional relation patterns (supports both explicit subject and primarySubject inheritance)
+  for (const spec of PASSIVE_PREP_RELATION_MAP) {
+    const relRe = new RegExp(
+      `(?:(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(?:is|are|was|were)\\s+|,\\s*|\\b(?:that|which)\\s+(?:is|are|was|were)\\s+|\\s+)(?:${spec.verbs})\\s+(?:${spec.preps})\\s+(?:the\\s+|a\\s+|an\\s+|its\\s+|their\\s+)?(${uPhrase(2)})`,
+      'giu',
+    );
+    while ((m = relRe.exec(maskedText)) !== null) {
+      const subj = (m[1] && cleanEntityPhrase(m[1])) || primarySubject;
+      const obj = cleanEntityPhrase(m[2] ?? '').replace(/\s+(?:that|which|who|where|when|and|or)\b.*$/i, '').trim();
+      if (!subj || !obj || subj.toLowerCase() === obj.toLowerCase()) continue;
+      addTriple({
+        subject: subj,
+        verb: spec.predicate,
+        verbLemma: spec.predicate,
+        predicate: spec.predicate,
+        object: obj,
+        negated: false,
+        passive: true,
+        sentence,
+        confidence: 0.87,
+        status: 'provisional',
+        ...extraMeta,
+        ...loc(m),
+      });
+    }
+  }
+
+  // Relative clause active verbs attached to primarySubject: "... that protects the wearer" / ", which powers the engine"
+  if (primarySubject) {
+    const relClauseRe = new RegExp(
+      `(?:,\\s*|\\s+)(?:that|which)\\s+(protects|shields|guards|defends|covers|contains|includes|requires|needs|powers|fuels|causes|prevents|enables|triggers|blocks|repairs|heals|damages|attacks|produces|consumes|transforms|converts|stores|supports|contradicts|refutes|cites|defines|represents|symbolizes|measures|predicts|precedes|follows|inhabits|borders|spans|leads|rules|governs|serves|employs|secretes|innervates|catalyzes|inhibits|activates|synthesizes|filters|drains|binds|transports|stimulates|regulates|contracts|pumps|absorbs|metabolizes|transmits|connects|surrounds|lines|divides)\\s+(?:the\\s+|a\\s+|an\\s+|its\\s+|their\\s+)?(${uPhrase(2)})`,
+      'giu',
+    );
+    while ((m = relClauseRe.exec(maskedText)) !== null) {
+      const verb = m[1].toLowerCase();
+      const lemma = lookupVerbLemma(verb) || lemmatizeVerb(verb);
+      const obj = cleanEntityPhrase(m[2] ?? '').replace(/\s+(?:that|which|who|where|when|and|or)\b.*$/i, '').trim();
+      if (!obj || primarySubject.toLowerCase() === obj.toLowerCase()) continue;
+      addTriple({
+        subject: primarySubject,
+        verb,
+        verbLemma: lemma,
+        predicate: lemma,
+        object: obj,
+        negated: false,
+        passive: false,
+        sentence,
+        confidence: 0.85,
+        status: 'provisional',
+        ...extraMeta,
+        ...loc(m),
+      });
+    }
   }
 
   const possessive = new RegExp(
     `(?<![\\p{L}\\p{M}])(${uPhrase(2)})['’]s\\s+(${uPhrase(2)})`,
     'gu',
   );
-  while ((m = possessive.exec(unquoted)) !== null) {
+  while ((m = possessive.exec(maskedText)) !== null) {
     const owned = cleanEntityPhrase(m[2]);
+    const firstOwned = owned.split(/\s+/)[0]?.toLowerCase() ?? '';
+    if (NON_POSSESSIVE_CONTRACTION_HEADS.has(firstOwned) || lookupVerbLemma(firstOwned)) continue;
     const head = owned.split(/\s+/).pop()?.toLowerCase() ?? '';
     const predicate = KINSHIP_HEADS.has(head) ? `${head}_of` : 'has';
     const subject = KINSHIP_HEADS.has(head) ? owned : m[1];
@@ -1312,15 +1644,16 @@ function harvestClosedRelationPatterns(
       sentence,
       confidence: 0.86,
       status: 'provisional',
+      ...extraMeta,
       ...loc(m),
     });
   }
 
   const narrative = new RegExp(
-    `(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(owned|owns|loved|loves|married|betrayed|commanded|sailed|arrested|hired|met|embraced|gave|left|reached|brought|wrote|told)\\s+(?:to\\s+|from\\s+|in\\s+|into\\s+|on\\s+|at\\s+|with\\s+|for\\s+)?(?:the\\s+|a\\s+|an\\s+)?(${uPhrase(3)})`,
+    `(?<![\\p{L}\\p{M}])(${uPhrase(2)})\\s+(owned|owns|loved|loves|married|betrayed|commanded|commands|sailed|arrested|hired|met|embraced|gave|left|reached|brought|wrote|told|poisoned|murdered|killed|visited|watched|followed|follows|questioned|suspected|suspects|shields|guards|defends|covers|wears|wore|equips|carries|holds|contains|includes|requires|needs|powers|fuels|causes|prevents|enables|triggers|blocks|repairs|heals|damages|attacks|produces|consumes|transforms|converts|stores|supports|contradicts|refutes|cites|defines|represents|symbolizes|measures|predicts|precedes|inhabits|borders|spans|leads|rules|governs|serves|employs|mentors|opposes|allies|secretes|innervates|catalyzes|inhibits|activates|synthesizes|filters|drains|binds|transports|stimulates|regulates|contracts|pumps|absorbs|metabolizes|transmits|connects|surrounds|protects|lines|divides)\\s+(?:to\\s+|from\\s+|in\\s+|into\\s+|on\\s+|at\\s+|with\\s+|for\\s+)?(?:the\\s+|a\\s+|an\\s+)?(${uPhrase(3)})`,
     'giu',
   );
-  while ((m = narrative.exec(unquoted)) !== null) {
+  while ((m = narrative.exec(maskedText)) !== null) {
     const verb = m[2].toLowerCase();
     const lemma = lookupVerbLemma(verb) || lemmatizeVerb(verb);
     addTriple({
@@ -1334,18 +1667,64 @@ function harvestClosedRelationPatterns(
       sentence,
       confidence: 0.86,
       status: 'provisional',
+      ...extraMeta,
       ...loc(m),
     });
   }
 }
 
+const TEMPORAL_ADVERB_TAIL_WORDS = new Set(['yesterday', 'today', 'tonight', 'tomorrow', 'later', 'soon', 'now', 'always', 'never', 'here', 'there']);
+const MULTI_WORD_PREPS = new Set(['out of', 'next to', 'according to', 'because of', 'instead of', 'inside of', 'outside of']);
+
+function maskQuotesPreservingOffsets(sentence: string): {
+  masked: string;
+  quotes: Array<{ inner: string; innerStart: number }>;
+} {
+  const quotes: Array<{ inner: string; innerStart: number }> = [];
+  const chars = sentence.split('');
+  const globalQuoteRe = /[“"]([^"”\n]{4,240})[”"]|(?:^|(?<=[\s([—–-]))[‘']([^'\n]{4,240})[’'](?=$|[\s.,;:!?)\]—–-])/gu;
+  let m: RegExpExecArray | null;
+  while ((m = globalQuoteRe.exec(sentence)) !== null) {
+    const inner = m[1] ?? m[2] ?? '';
+    const quoteIdx = m.index + m[0].indexOf(inner);
+    if (inner.trim()) {
+      quotes.push({ inner, innerStart: quoteIdx });
+    }
+    for (let k = m.index; k < m.index + m[0].length; k += 1) {
+      chars[k] = ' ';
+    }
+  }
+  return { masked: chars.join(''), quotes };
+}
+
 export function extractSubjectVerbObjectTriples(
   text: string,
-  options: { spanOffset?: number; sourceDoc?: string; observedSpellings?: string[] } = {},
+  options: {
+    spanOffset?: number;
+    sourceDoc?: string;
+    observedSpellings?: string[];
+    lexicon?: YggdrasilLexicalGraph;
+    spannedSentences?: Array<{ text: string; start: number; end: number }>;
+    taggedSentences?: readonly (readonly LinguisticToken[])[];
+    midSentenceCaps?: ReadonlySet<string>;
+    carryState?: CorefCarryState;
+    narratorLabel?: string;
+    quotations?: readonly TextacyQuotation[];
+  } = {},
 ): TextacySVOTriple[] {
-  const spanned = segmentProseSentencesWithSpans(text);
+  const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
+  const grammar = getClosedClassGrammar(lexicon);
+  const spanned = options.spannedSentences ?? segmentProseSentencesWithSpans(text);
   const sentences = spanned.map((s) => s.text);
-  const corefMap = resolvePronounCoreferences(sentences);
+  const corefMap = resolvePronounCoreferences(sentences, {
+    lexicon,
+    carryState: options.carryState,
+    taggedSentences: options.taggedSentences,
+  });
+  const quoteSpeakerBySentence = new Map<string, string>();
+  for (const q of options.quotations ?? []) {
+    if (q.sentence && q.speaker) quoteSpeakerBySentence.set(q.sentence, q.speaker);
+  }
   const triples: TextacySVOTriple[] = [];
   const seenKeys = new Set<string>();
   const offset = options.spanOffset ?? 0;
@@ -1360,8 +1739,15 @@ export function extractSubjectVerbObjectTriples(
       }
       return;
     }
-    const objectOk = isSalientEntityPhrase(obj) || KINSHIP_HEADS.has(obj.toLowerCase()) || (t.predicate === 'is_a' && isCopulaComplement(obj));
-    if (!isSalientEntityPhrase(subj) || !objectOk) return;
+    const isClosedRelation =
+      t.confidence >= 0.85 &&
+      (t.passive || t.predicate === 'is_a' || t.predicate.includes('_') || t.confidence === 0.85);
+    const subjectOk = isSalientEntityPhrase(subj) || (isClosedRelation && isCopulaComplement(subj));
+    const objectOk =
+      isSalientEntityPhrase(obj) ||
+      KINSHIP_HEADS.has(obj.toLowerCase()) ||
+      ((t.predicate === 'is_a' || isClosedRelation) && isCopulaComplement(obj));
+    if (!subjectOk || !objectOk) return;
 
     const key = `${foldEntityName(subj)}>>${t.predicate}>>${foldEntityName(obj)}`;
     if (seenKeys.has(key)) return;
@@ -1380,28 +1766,28 @@ export function extractSubjectVerbObjectTriples(
     });
   };
 
-  for (let sIdx = 0; sIdx < spanned.length; sIdx++) {
-    const sentence = spanned[sIdx].text;
-    const sentenceStart = spanned[sIdx].start;
-    const sentenceEnd = spanned[sIdx].end;
-    if (isStandaloneHeading(sentence) || isFurnitureLine(sentence)) continue;
-    // Strip direct quotes so internal dialogue doesn't confuse structural SVO
-    const unquoted = sentence.replace(/[“"][^"”]+[”"]/g, '').trim();
-    if (!unquoted) continue;
-
-    // 1. Passive Voice Rule: "[Object] was/is [Verb-ed] by [Subject]"
+  const extractFromClause = (
+    clauseText: string,
+    fullSentence: string,
+    clauseBaseStart: number,
+    clauseSpanEnd: number,
+    sIdx: number,
+    inQuote: boolean,
+    speaker: string | undefined,
+    preTagged?: readonly LinguisticToken[],
+  ) => {
     const namePhrase = uPhrase(3);
     const passiveRegex = new RegExp(
       `(?<![\\p{L}\\p{M}])((?:(?:The|the)\\s+)?(?:\\[\\[[^\\]]+\\]\\]|${namePhrase}))\\s+(?:is|are|was|were|been)\\s+(not\\s+|never\\s+)?([a-z]{4,18}ed|guarded|held|led|built|forged|slain|bound|hidden|stolen)\\s+by\\s+((?:(?:the|The)\\s+)?(?:\\[\\[[^\\]]+\\]\\]|${namePhrase}))`,
       'gu',
     );
     let pMatch: RegExpExecArray | null;
-    while ((pMatch = passiveRegex.exec(unquoted)) !== null) {
+    while ((pMatch = passiveRegex.exec(clauseText)) !== null) {
       const rawObj = pMatch[1];
       const negated = Boolean(pMatch[2]);
       const rawVerb = pMatch[3].toLowerCase();
       const rawSubj = pMatch[4];
-      const lemma = lemmatizeVerb(rawVerb);
+      const lemma = lemmatizeVerb(rawVerb, { lexicon });
 
       addTriple({
         subject: rawSubj,
@@ -1411,21 +1797,21 @@ export function extractSubjectVerbObjectTriples(
         object: rawObj,
         negated,
         passive: true,
-        sentence,
+        sentence: fullSentence,
         confidence: 0.92,
-        spanStart: sentenceStart,
-        spanEnd: sentenceEnd,
+        spanStart: clauseBaseStart,
+        spanEnd: clauseSpanEnd,
         status: 'provisional',
+        ...(inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {}),
       });
     }
 
-    // 2. Appositive / Role Copula Rule: "[Subject], (the|a) [Role] of [Target]," or "[Subject] is the [Role] of [Target]"
     const roleOfRegex = new RegExp(
       `(?<![\\p{L}\\p{M}])(\\[\\[[^\\]]+\\]\\]|${uPhrase(2)})(?:,\\s+|\\s+(?:is|was)\\s+)(?:the|a|an)\\s+([\\p{L}\\p{M} ]{3,32}?)\\s+of\\s+(?:the\\s+)?(\\[\\[[^\\]]+\\]\\]|${uPhrase(3)})`,
       'gu',
     );
     let rMatch: RegExpExecArray | null;
-    while ((rMatch = roleOfRegex.exec(unquoted)) !== null) {
+    while ((rMatch = roleOfRegex.exec(clauseText)) !== null) {
       const subj = rMatch[1];
       const rolePhrase = rMatch[2].trim().toLowerCase().replace(/\s+/g, '_');
       const target = rMatch[3];
@@ -1437,21 +1823,20 @@ export function extractSubjectVerbObjectTriples(
         object: target,
         negated: false,
         passive: false,
-        sentence,
+        sentence: fullSentence,
         confidence: 0.94,
-        spanStart: sentenceStart >= 0 ? sentenceStart + rMatch.index : -1,
-        spanEnd: sentenceStart >= 0 ? sentenceStart + rMatch.index + rMatch[0].length : -1,
+        spanStart: clauseBaseStart >= 0 ? clauseBaseStart + rMatch.index : -1,
+        spanEnd: clauseBaseStart >= 0 ? clauseBaseStart + rMatch.index + rMatch[0].length : -1,
         status: 'provisional',
+        ...(inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {}),
       });
     }
 
-    // 3. Active Transitive Clause Rule: "[Subject] [Verb] (+Prep) [Object]"
-    const tokens = tagSentencePOS(unquoted);
+    const tokens = preTagged ?? tagSentencePOS(clauseText, { lexicon, midSentenceCaps: options.midSentenceCaps });
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (tok.pos !== 'VERB' || SPEECH_CUE_VERBS.has(tok.lower)) continue;
 
-      // Find Subject to the left (skipping relative clauses like "who", adverbs, or auxiliaries)
       let subjEnd = i - 1;
       let negated = false;
       while (
@@ -1467,12 +1852,30 @@ export function extractSubjectVerbObjectTriples(
         subjEnd--;
       }
 
+      // Skip parenthetical / appositive comma-wrapped relative clause ("Henry, who owned the pistol, shot Clement")
+      if (subjEnd >= 2 && tokens[subjEnd].text === ',') {
+        let scanLeft = subjEnd - 1;
+        while (scanLeft > 0 && tokens[scanLeft].text !== ',') scanLeft -= 1;
+        if (tokens[scanLeft]?.text === ',' && scanLeft > 0) {
+          const innerSlice = tokens.slice(scanLeft + 1, subjEnd);
+          if (innerSlice.some((t) => t.lower === 'who' || t.lower === 'which' || t.pos === 'VERB' || t.pos === 'DET')) {
+            subjEnd = scanLeft - 1;
+          }
+        }
+      }
+
       if (subjEnd < 0) continue;
 
       let subjectText = '';
       const subjLower = tokens[subjEnd].lower;
-      if (
-        (tokens[subjEnd].pos === 'PRON' && getClosedClassGrammar().pronounsSubject.has(subjLower)) ||
+      if (subjLower === 'i' || subjLower === 'we' || subjLower === 'you') {
+        if (subjLower === 'i') {
+          subjectText = inQuote && speaker ? speaker : (options.narratorLabel ?? 'Narrator');
+        } else {
+          subjectText = '';
+        }
+      } else if (
+        (tokens[subjEnd].pos === 'PRON' && grammar.pronounsSubject.has(subjLower)) ||
         ['it', 'this', 'that', 'these', 'those'].includes(subjLower)
       ) {
         subjectText = corefMap.get(sIdx) || '';
@@ -1483,22 +1886,41 @@ export function extractSubjectVerbObjectTriples(
           (tokens[subjStart - 1].pos === 'PROPN' ||
             tokens[subjStart - 1].pos === 'NOUN' ||
             tokens[subjStart - 1].pos === 'ADJ' ||
-            tokens[subjStart - 1].pos === 'DET')
+            tokens[subjStart - 1].pos === 'DET' ||
+            ((tokens[subjStart - 1].lower === 'of' || tokens[subjStart - 1].lower === 'in') &&
+              subjStart >= 2 &&
+              (tokens[subjStart - 2].pos === 'PROPN' || tokens[subjStart - 2].pos === 'NOUN')))
         ) {
           subjStart--;
         }
-        subjectText = tokens
-          .slice(subjStart, subjEnd + 1)
-          .map(t => t.text)
-          .join(' ');
+        // If subject contains an interior PP modifier like "The valve in the vein", prefer the full phrase if salient, else head noun
+        const fullSubj = tokens.slice(subjStart, subjEnd + 1).map((t) => t.text).join(' ');
+        if (isSalientEntityPhrase(fullSubj)) {
+          subjectText = fullSubj;
+        } else {
+          let headStart = subjEnd;
+          while (
+            headStart > subjStart &&
+            (tokens[headStart - 1].pos === 'PROPN' || tokens[headStart - 1].pos === 'NOUN' || tokens[headStart - 1].pos === 'ADJ' || tokens[headStart - 1].pos === 'DET')
+          ) {
+            headStart--;
+          }
+          subjectText = tokens.slice(headStart, subjEnd + 1).map((t) => t.text).join(' ');
+        }
       }
 
       if (!subjectText) continue;
 
-      // Find Object to the right (optionally through a preposition like "into", "over", "at", "with", "from")
       let objStart = i + 1;
       let prep = '';
-      if (objStart < tokens.length && tokens[objStart].pos === 'ADP') {
+      if (objStart + 1 < tokens.length && tokens[objStart].pos === 'ADP' && tokens[objStart + 1].pos === 'ADP') {
+        const twoPrep = `${tokens[objStart].lower} ${tokens[objStart + 1].lower}`;
+        if (MULTI_WORD_PREPS.has(twoPrep)) {
+          prep = twoPrep.replace(' ', '_');
+          objStart += 2;
+        }
+      }
+      if (!prep && objStart < tokens.length && tokens[objStart].pos === 'ADP') {
         prep = tokens[objStart].lower;
         objStart++;
       }
@@ -1513,9 +1935,13 @@ export function extractSubjectVerbObjectTriples(
         (tokens[objEnd].pos === 'PROPN' ||
           tokens[objEnd].pos === 'NOUN' ||
           tokens[objEnd].pos === 'ADJ' ||
-          (tokens[objEnd].lower === 'of' && objEnd + 1 < tokens.length && tokens[objEnd + 1].isCapitalized))
+          (tokens[objEnd].lower === 'of' && objEnd + 1 < tokens.length && (tokens[objEnd + 1].isCapitalized || tokens[objEnd + 1].pos === 'DET')))
       ) {
+        if (TEMPORAL_ADVERB_TAIL_WORDS.has(tokens[objEnd].lower) && !tokens[objEnd].isCapitalized) break;
         objEnd++;
+      }
+      while (objEnd > objStart && TEMPORAL_ADVERB_TAIL_WORDS.has(tokens[objEnd - 1].lower) && !tokens[objEnd - 1].isCapitalized) {
+        objEnd--;
       }
 
       if (objEnd > objStart) {
@@ -1537,11 +1963,12 @@ export function extractSubjectVerbObjectTriples(
           object: objectText,
           negated,
           passive: false,
-          sentence,
+          sentence: fullSentence,
           confidence: 0.88,
-          spanStart: sentenceStart,
-          spanEnd: sentenceEnd,
+          spanStart: clauseBaseStart,
+          spanEnd: clauseSpanEnd,
           status: 'provisional',
+          ...(inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {}),
         });
         if (objEnd < tokens.length && tokens[objEnd].lower === 'and') {
           let scan = objEnd + 1;
@@ -1551,6 +1978,7 @@ export function extractSubjectVerbObjectTriples(
             scan < tokens.length &&
             (tokens[scan].pos === 'PROPN' || tokens[scan].pos === 'NOUN' || tokens[scan].pos === 'ADJ')
           ) {
+            if (TEMPORAL_ADVERB_TAIL_WORDS.has(tokens[scan].lower) && !tokens[scan].isCapitalized) break;
             scan += 1;
           }
           if (scan > start2) {
@@ -1562,18 +1990,44 @@ export function extractSubjectVerbObjectTriples(
               object: tokens.slice(start2, scan).map((t) => t.text).join(' '),
               negated,
               passive: false,
-              sentence,
+              sentence: fullSentence,
               confidence: 0.84,
-              spanStart: sentenceStart,
-              spanEnd: sentenceEnd,
+              spanStart: clauseBaseStart,
+              spanEnd: clauseSpanEnd,
               status: 'provisional',
+              ...(inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {}),
             });
           }
         }
       }
     }
 
-    harvestClosedRelationPatterns(unquoted, sentence, sentenceStart, addTriple);
+    harvestClosedRelationPatterns(
+      clauseText,
+      fullSentence,
+      clauseBaseStart,
+      addTriple,
+      inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {},
+    );
+  };
+
+  for (let sIdx = 0; sIdx < spanned.length; sIdx++) {
+    const sentence = spanned[sIdx].text;
+    const sentenceStart = spanned[sIdx].start;
+    const sentenceEnd = spanned[sIdx].end;
+    if (isStandaloneHeading(sentence) || isFurnitureLine(sentence)) continue;
+
+    const { masked, quotes } = maskQuotesPreservingOffsets(sentence);
+    if (masked.trim()) {
+      const outerTokens = quotes.length === 0 ? options.taggedSentences?.[sIdx] : undefined;
+      extractFromClause(masked, sentence, sentenceStart, sentenceEnd, sIdx, false, undefined, outerTokens);
+    }
+    const speaker = quoteSpeakerBySentence.get(sentence);
+    for (const q of quotes) {
+      const qStart = sentenceStart >= 0 ? sentenceStart + q.innerStart : -1;
+      const qEnd = qStart >= 0 ? qStart + q.inner.length : -1;
+      extractFromClause(q.inner, sentence, qStart, qEnd, sIdx, true, speaker);
+    }
   }
 
   return triples;
@@ -1614,15 +2068,29 @@ function isSpuriousYggdrasilMatch(
   return false;
 }
 
+const TEMPORAL_NOUN_SKIP = new Set([
+  'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+  'september', 'october', 'november', 'december', 'monday', 'tuesday', 'wednesday',
+  'thursday', 'friday', 'saturday', 'sunday', 'morning', 'afternoon', 'evening',
+  'night', 'midnight', 'noon', 'dawn', 'dusk', 'spring', 'summer', 'autumn', 'fall', 'winter',
+  'today', 'yesterday', 'tomorrow', 'century', 'decade', 'year', 'month', 'week', 'day', 'hour',
+]);
+
 export function inferNounChunkSig(
   chunkText: string,
   headLower: string,
   prepBefore?: string,
-  options?: { domainPack?: DomainPackId },
+  options?: { domainPack?: DomainPackId; lexicon?: YggdrasilLexicalGraph },
 ): string {
   const words = chunkText.split(/\s+/);
   const firstLower = words[0]?.toLowerCase() || '';
   const domainPack = options?.domainPack;
+  const lexicon = options?.lexicon ?? (domainPack === 'blank' ? undefined : getDefaultYggdrasilLexicon());
+
+  if (domainPack === 'blank') {
+    if (looksLikeIngestPerson(chunkText, { domainPack })) return 'PER';
+    return 'CPT';
+  }
 
   if (domainPack === 'science') {
     if (looksLikeIngestPerson(chunkText, { domainPack })) return 'PER';
@@ -1635,7 +2103,7 @@ export function inferNounChunkSig(
     return classified.sig || 'CPT';
   }
 
-  const lexTaxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
+  const lexTaxon = lexicon?.resolveInheritedSigAndTags(chunkText, { contextText: chunkText });
   if (
     lexTaxon &&
     lexTaxon.sig &&
@@ -1652,27 +2120,43 @@ export function inferNounChunkSig(
     return 'CHA';
   }
   if (FACTION_HEAD_NOUNS.has(headLower) || /\b(?:order|clan|synod|guild|council|house|ministry|legion)\b/i.test(chunkText)) return 'FAC';
-  if (LOCATION_HEAD_NOUNS.has(headLower)) return 'LOC';
+  if (LOCATION_HEAD_NOUNS.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack })) return 'LOC';
   if (ARTIFACT_HEAD_NOUNS.has(headLower)) return 'ITM';
   if (CREATURE_HEAD_NOUNS.has(headLower)) return 'BEI';
 
   if (prepBefore && ['in', 'at', 'inside', 'into', 'across', 'through', 'towards', 'near', 'beneath'].includes(prepBefore)) {
-    if (/^[A-Z]/.test(words[0])) return 'LOC';
+    if (/^[A-Z]/.test(words[0]) && !TEMPORAL_NOUN_SKIP.has(headLower) && !looksLikeIngestPerson(chunkText, { domainPack })) {
+      return 'LOC';
+    }
   }
   if (prepBefore && ['with', 'using', 'wielding'].includes(prepBefore)) {
-    return 'ITM';
+    if (!looksLikeIngestPerson(chunkText, { domainPack })) return 'ITM';
   }
 
-  const classified = classifyEntitySig({ title: chunkText, body: chunkText });
+  const classified = classifyEntitySig({
+    title: chunkText,
+    body: chunkText,
+    ...(domainPack ? { domainPack } : {}),
+  });
   return classified.sig || 'CPT';
 }
 
-export function extractNounChunks(text: string, options?: { domainPack?: DomainPackId }): TextacyNounChunk[] {
-  const sentences = segmentProseSentences(text);
+export function extractNounChunks(
+  text: string,
+  options?: {
+    domainPack?: DomainPackId;
+    lexicon?: YggdrasilLexicalGraph;
+    sentences?: readonly string[];
+    taggedSentences?: readonly (readonly LinguisticToken[])[];
+  },
+): TextacyNounChunk[] {
+  const sentences = options?.sentences ?? segmentProseSentences(text);
   const chunkMap = new Map<string, TextacyNounChunk>();
 
-  for (const sent of sentences) {
-    const tokens = tagSentencePOS(sent);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sent = sentences[sIdx];
+    if (isFurnitureLine(sent) || isStandaloneHeading(sent)) continue;
+    const tokens = options?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent, { lexicon: options?.lexicon });
     let i = 0;
     while (i < tokens.length) {
       const tok = tokens[i];
@@ -1746,9 +2230,13 @@ export function extractNounChunks(text: string, options?: { domainPack?: DomainP
 
 // ── 6. SGRank / TextRank Keyterm Extraction (textacy.extract.keyterms) ───────
 
-export function extractKeyterms(text: string, topN = 12): TextacyKeyterm[] {
-  const chunks = extractNounChunks(text);
-  const totalWords = Math.max(1, text.split(/\s+/).length);
+export function extractKeyterms(
+  text: string,
+  topN = 12,
+  precomputed?: { chunks?: TextacyNounChunk[]; totalWords?: number },
+): TextacyKeyterm[] {
+  const chunks = precomputed?.chunks ?? extractNounChunks(text);
+  const totalWords = Math.max(1, precomputed?.totalWords ?? text.split(/\s+/).length);
 
   const scored: TextacyKeyterm[] = chunks.map((chunk, idx) => {
     const wordCount = chunk.text.split(/\s+/).length;
@@ -1769,11 +2257,15 @@ export function extractKeyterms(text: string, topN = 12): TextacyKeyterm[] {
 
 // ── 6b. 9-POS Structural Extractors (ADP, CONJ, ADV, INTJ & Taxonomic Cues) ─
 
-export function extractPrepositionalPhrases(text: string): TextacyPrepositionalPhrase[] {
-  const sentences = segmentProseSentences(text);
+export function extractPrepositionalPhrases(
+  text: string,
+  precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
+): TextacyPrepositionalPhrase[] {
+  const sentences = precomputed?.sentences ?? segmentProseSentences(text);
   const out: TextacyPrepositionalPhrase[] = [];
-  for (const sent of sentences) {
-    const tokens = tagSentencePOS(sent);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sent = sentences[sIdx];
+    const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (tok.pos !== 'ADP') continue;
@@ -1816,11 +2308,15 @@ export function extractPrepositionalPhrases(text: string): TextacyPrepositionalP
   return out;
 }
 
-export function extractClauseRelations(text: string): TextacyClauseRelation[] {
-  const sentences = segmentProseSentences(text);
+export function extractClauseRelations(
+  text: string,
+  precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
+): TextacyClauseRelation[] {
+  const sentences = precomputed?.sentences ?? segmentProseSentences(text);
   const out: TextacyClauseRelation[] = [];
-  for (const sent of sentences) {
-    const tokens = tagSentencePOS(sent);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sent = sentences[sIdx];
+    const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
     for (let i = 1; i < tokens.length - 1; i += 1) {
       const tok = tokens[i];
       if (tok.pos !== 'CCONJ' && tok.pos !== 'SCONJ') continue;
@@ -1866,11 +2362,15 @@ export function extractClauseRelations(text: string): TextacyClauseRelation[] {
   return out;
 }
 
-export function extractAdverbialModifiers(text: string): TextacyAdverbialModifier[] {
-  const sentences = segmentProseSentences(text);
+export function extractAdverbialModifiers(
+  text: string,
+  precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
+): TextacyAdverbialModifier[] {
+  const sentences = precomputed?.sentences ?? segmentProseSentences(text);
   const out: TextacyAdverbialModifier[] = [];
-  for (const sent of sentences) {
-    const tokens = tagSentencePOS(sent);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sent = sentences[sIdx];
+    const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (tok.pos !== 'ADV') continue;
@@ -1896,15 +2396,19 @@ export function extractAdverbialModifiers(text: string): TextacyAdverbialModifie
   return out;
 }
 
-export function extractInterjections(text: string): TextacyInterjection[] {
-  const sentences = segmentProseSentences(text);
-  const lexicon = getDefaultYggdrasilLexicon();
+export function extractInterjections(
+  text: string,
+  precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[]; lexicon?: YggdrasilLexicalGraph },
+): TextacyInterjection[] {
+  const sentences = precomputed?.sentences ?? segmentProseSentences(text);
+  const lexicon = precomputed?.lexicon ?? getDefaultYggdrasilLexicon();
   const out: TextacyInterjection[] = [];
-  for (const sent of sentences) {
-    const tokens = tagSentencePOS(sent);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sent = sentences[sIdx];
+    const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent, { lexicon });
     for (const tok of tokens) {
       if (tok.pos !== 'INTJ') continue;
-      const syn = tok.synsetId ? lexicon.getSynset(tok.synsetId) : lexicon.disambiguateWordSense(tok.lower, { pos: 'INTJ' });
+      const syn = tok.synsetId ? lexicon.peekSynset(tok.synsetId) : lexicon.disambiguateWordSense(tok.lower, { pos: 'INTJ' });
       const tone = syn?.tags.find((t) => t !== 'interjection' && t !== 'root') ?? 'observational';
       out.push({
         word: tok.lower,
@@ -1916,9 +2420,12 @@ export function extractInterjections(text: string): TextacyInterjection[] {
   return out;
 }
 
-export function extractTaxonomicAssertions(text: string): TextacyTaxonomicAssertion[] {
-  const sentences = segmentProseSentences(text);
-  const lexicon = getDefaultYggdrasilLexicon();
+export function extractTaxonomicAssertions(
+  text: string,
+  precomputed?: { sentences?: readonly string[]; lexicon?: YggdrasilLexicalGraph; domainPack?: DomainPackId },
+): TextacyTaxonomicAssertion[] {
+  const sentences = precomputed?.sentences ?? segmentProseSentences(text);
+  const lexicon = precomputed?.lexicon ?? getDefaultYggdrasilLexicon();
   const assertions: TextacyTaxonomicAssertion[] = [];
   const pattern =
     /^(?:(?:The|An?|This|That)\s+)?([\p{L}][\p{L}\p{M}0-9_-]{1,40})\s+(?:is|are)\s+(?:a|an|the)\s+(?:(?:type|kind|form|sort)\s+of\s+)?([\p{L}][\p{L}\p{M}\s-]{1,48}?)(?:\s+(?:with|having|comprising|containing)\s+(.+?))?(?:(?:,\s*(?:and|but|while|yet)\s+(?:it|they|he|she|we|this|that|which)\b)|[.;]|$)/iu;
@@ -2096,10 +2603,18 @@ const GENERAL_DISCOURSE_JUNK_WORDS = new Set([
   'surely', 'certainly', 'besides', 'instead', 'otherwise', 'nevertheless', 'furthermore',
 ]);
 
+const SHORT_INTERIOR_CONNECTORS = new Set(['of', 'in', 'de', 'la', 'le', 'du', 'da', 'di', 'el', 'al', 'von', 'van']);
+const SHORT_LEADING_HONORIFICS = new Set(['mr', 'mrs', 'ms', 'dr', 'st', 'fr', 'sr']);
+const SHORT_TRAILING_ROMAN_NUMERALS = new Set(['ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix', 'xi', 'xii']);
+const SHORT_SCIENCE_ALLOWLIST = new Set([
+  'sa', 'av', 'ph', 'o2', 'co2', 'h2o', 'b1', 'b2', 'b6', 'b12', 'ig', 'atp', 'adp', 'dna', 'rna', 'cns', 'pns',
+]);
+
 export function isJunkEntityName(name: string): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(cleanEntityPhrase(name)) || name);
-  if (!clean || clean.length < 3 || clean.length > 50) return true;
+  if (!clean || clean.length > 50) return true;
   const lower = clean.toLowerCase();
+  if (clean.length < 3 && !SHORT_SCIENCE_ALLOWLIST.has(lower)) return true;
   if (!clean.includes(' ') && GENERAL_DISCOURSE_JUNK_WORDS.has(lower)) return true;
   if (TEXTBOOK_FURNITURE_TITLES.has(lower)) return true;
   if (CREDIT_BOILERPLATE_RE.test(clean)) return true;
@@ -2130,21 +2645,54 @@ export function isJunkEntityName(name: string): boolean {
     }
   }
   let longTokens = 0;
-  for (const word of words) {
+  for (let wIdx = 0; wIdx < words.length; wIdx += 1) {
+    const word = words[wIdx];
     const bare = word.replace(/^[."“”]+|[."“”]+$/g, '');
     if (!bare) continue;
+    const bareLow = bare.toLowerCase();
     if (bare.length === 1 && /[\p{L}]/u.test(bare)) continue;
-    if (bare.length <= 2) return true;
+    if (bare.length <= 2) {
+      const isInteriorConnector = wIdx > 0 && wIdx < words.length - 1 && SHORT_INTERIOR_CONNECTORS.has(bareLow);
+      const isLeadingHonorific = wIdx === 0 && words.length >= 2 && SHORT_LEADING_HONORIFICS.has(bareLow) && startsWithCapital(words[wIdx + 1] ?? '');
+      const isTrailingRoman = wIdx > 0 && SHORT_TRAILING_ROMAN_NUMERALS.has(bareLow) && startsWithCapital(words[0] ?? '');
+      const isScienceShort = SHORT_SCIENCE_ALLOWLIST.has(bareLow) && (/[A-Z0-9]/.test(bare) || words.length >= 2);
+      if (isInteriorConnector || isLeadingHonorific || isTrailingRoman || isScienceShort) {
+        if (isScienceShort) longTokens += 1;
+        continue;
+      }
+      return true;
+    }
     longTokens += 1;
   }
   if (longTokens === 0) return true;
   const closedGrammar = getClosedClassGrammar();
   if (isDanglingOrVerbFragment(words, closedGrammar)) return true;
+  const lexicon = getDefaultYggdrasilLexicon();
   const finite = words.some((word, idx) => {
     const token = word.toLowerCase().replace(/[^a-z]/g, '');
     if (!token || token.length < 3) return false;
     if (CONCEPT_NAME_WORDS.has(token)) return false;
-    const lexEntry = getDefaultYggdrasilLexicon().lookupLemmaAndPos(token);
+    if (SHORT_LEADING_HONORIFICS.has(token) || SHORT_INTERIOR_CONNECTORS.has(token) || SHORT_TRAILING_ROMAN_NUMERALS.has(token)) return false;
+    // Do not drop capitalized proper names or established noun/anatomy head words merely because they share a verb lemma
+    if (
+      startsWithCapital(word) &&
+      !/^(?:used|use|refers|refer|thought|think|says|said|learn|learned|reached|reach|rang|rings)$/.test(token)
+    ) {
+      return false;
+    }
+    if (
+      CONCRETE_SCIENCE_HEAD_NOUNS.has(token) ||
+      LOCATION_HEAD_NOUNS.has(token) ||
+      ROLE_HEAD_NOUNS.has(token) ||
+      ARTIFACT_HEAD_NOUNS.has(token)
+    ) {
+      return false;
+    }
+    const allSenses = lexicon.lookupSynsetsForWord(token);
+    if (allSenses.some((s) => s.pos === 'NOUN') && idx === words.length - 1 && !/^(?:used|use|aid|help|include|includes|involve|involves)$/.test(token)) {
+      return false;
+    }
+    const lexEntry = lexicon.lookupLemmaAndPos(token);
     const verbish = Boolean(lookupVerbLemma(token))
       || SCIENCE_PROSE_VERBS.has(token)
       || (lexEntry?.pos === 'VERB' && !closedGrammar.auxiliaries.has(token))
@@ -2165,7 +2713,7 @@ export function isJunkEntityName(name: string): boolean {
     if (words.length === 1 && (generic || words[0].length < 4)) return true;
     if (words.length > 1 && generic) return true;
   }
-  if (words.length === 1 && words[0].length <= 2) return true;
+  if (words.length === 1 && words[0].length <= 2 && !SHORT_SCIENCE_ALLOWLIST.has(lower)) return true;
   if (words.length === 1 && CONCEPT_NAME_WORDS.has(lower) && !hasCapital) return true;
   return false;
 }
@@ -2173,6 +2721,7 @@ export function isJunkEntityName(name: string): boolean {
 function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackId } = {}): boolean {
   const clean = normalizedTitle(stripTrailingPossessive(name) || name);
   if (!clean || isJunkEntityName(clean)) return false;
+  if (isLatinAnatomicalBinomial(clean)) return false;
   const words = clean.replace(/[.]/g, ' ').split(/\s+/).filter(Boolean);
   if (words.length < 2) return false;
   const honorificSet = options.domainPack === 'science' ? ACADEMIC_CIVIL_HONORIFICS : WORLD_PERSON_HONORIFICS;
@@ -2181,13 +2730,17 @@ function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackI
 
   for (let i = hasHonorificPrefix ? 1 : 0; i < words.length; i += 1) {
     const word = words[i];
-    if (word.length >= 2 && word === word.toUpperCase() && /[A-Z]/.test(word)) return false;
+    if (word.length >= 2 && word === word.toUpperCase() && /[A-Z]/.test(word)) {
+      if (SHORT_TRAILING_ROMAN_NUMERALS.has(word.toLowerCase()) && i === words.length - 1) continue;
+      return false;
+    }
     if (word.length === 1) continue;
     const low = word.toLowerCase();
+    const allowAsPersonSurname = i === words.length - 1 && (MALE_GIVEN_HINTS.has(words[0].toLowerCase()) || FEMALE_GIVEN_HINTS.has(words[0].toLowerCase()) || hasHonorificPrefix);
     if (
       CONCEPT_NAME_WORDS.has(low) ||
       NON_PERSON_SCIENTIFIC_WORDS.has(low) ||
-      LOCATION_HEAD_NOUNS.has(low) ||
+      (!allowAsPersonSurname && LOCATION_HEAD_NOUNS.has(low)) ||
       FACTION_HEAD_NOUNS.has(low) ||
       ARTIFACT_HEAD_NOUNS.has(low) ||
       CREATURE_HEAD_NOUNS.has(low)
@@ -2200,7 +2753,7 @@ function looksLikeIngestPerson(name: string, options: { domainPack?: DomainPackI
       (NON_PERSON_SCIENTIFIC_WORDS.has(low.slice(0, -1)) ||
         NON_PERSON_SCIENTIFIC_WORDS.has(low.slice(0, -2)) ||
         CONCEPT_NAME_WORDS.has(low.slice(0, -1)) ||
-        LOCATION_HEAD_NOUNS.has(low.slice(0, -1)))
+        (!allowAsPersonSurname && LOCATION_HEAD_NOUNS.has(low.slice(0, -1))))
     ) {
       return false;
     }
@@ -2245,14 +2798,24 @@ function evidenceMentionsRole(name: string, evidence: string): boolean {
   if (!evidence || !name) return false;
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(
-    `(?:^|[^\\p{L}\\p{M}])${escaped}\\s+(?:is|are|was|were)\\s+(?:an?\\s+|the\\s+)?(?:[\\p{L}\\p{M}]+\\s+){0,4}(?:psychologist|physiologist|physician|philosopher|scientist|researcher|neurologist|behaviorist|behaviourist|psychiatrist|biologist|professor|theorist)\\b`,
+    `(?:^|[^\\p{L}\\p{M}])${escaped}\\s+(?:is|are|was|were)\\s+(?:an?\\s+|the\\s+)?(?:[\\p{L}\\p{M}]+\\s+){0,4}(?:psychologist|physiologist|physician|philosopher|scientist|researcher|neurologist|behaviorist|behaviourist|psychiatrist|biologist|professor|theorist|detective|murderer|solicitor|vicar|doctor|surgeon|waiter|butler|poet|uncle|aunt|colonel|inspector|clerk|narrator|captain|lawyer|widow|cousin|valet|maid|rector|chemist|barrister|coroner)\\b`,
     'iu',
   );
   return pattern.test(evidence);
 }
 
-function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId } = {}): string | null {
-  const match = evidence.match(/\b(?:is|are|was|were)\s+(?:an?\s+|the\s+)?([^.]{3,80})/i);
+function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId; name?: string } = {}): string | null {
+  let match: RegExpMatchArray | null = null;
+  if (options.name) {
+    const escaped = options.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const anchoredRe = new RegExp(
+      `(?:^|[^\\p{L}\\p{M}])${escaped}(?:['’]s)?\\s+(?:is|are|was|were)\\s+(?:an?\\s+|the\\s+)?([^.,;:]{3,60})`,
+      'iu',
+    );
+    match = evidence.match(anchoredRe);
+  } else {
+    match = evidence.match(/\b(?:is|are|was|were)\s+(?:an?\s+|the\s+)?([^.]{3,80})/i);
+  }
   if (!match) return null;
   const complement = match[1].replace(/\s+(?:of|in|to|for|with|by|from)\s+.+$/i, '').trim();
   if (!complement || complement.length > 48) return null;
@@ -2266,19 +2829,28 @@ function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId } 
   return null;
 }
 
+const STRICT_PLACE_LOC_SUFFIX_RE = /\b(?:street|road|avenue|square|borough|county|harbour|harbor|city|town|village|isle|valley)$/i;
+const STRICT_PLACE_FAC_SUFFIX_RE = /\b(?:hotel|cathedral|university|college|station|empire|cafe|caf\u00e9|palace|abbey|theatre|theater|inn|tavern|library)$/i;
 const PLACE_LOC_SUFFIX_RE = /\b(?:street|road|lane|avenue|square|yard|bridge|park|garden|gardens|hill|house|cross|borough|county|harbour|harbor)$/i;
 const PLACE_FAC_SUFFIX_RE = /\b(?:hall|hotel|chapel|church|cathedral|university|college|station|empire|cafe|caf\u00e9|club|court|palace|abbey|theatre|theater|inn|tavern|library)$/i;
 
 export function chooseIngestSig(name: string, evidence = '', options: { domainPack?: DomainPackId } = {}): string {
   const domainPack = options.domainPack;
+  if (domainPack === 'blank') {
+    return looksLikeIngestPerson(name, { domainPack }) ? 'PER' : 'CPT';
+  }
   const cleanTrim = String(name ?? '').trim();
   const lastTok = cleanTrim.split(/\s+/).pop()?.replace(/[.,;:!?'"’]+$/g, '') ?? '';
   if (cleanTrim.includes(' ')) {
-    if (PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
-    if (PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(cleanTrim)) return 'FAC';
+    if (STRICT_PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
+    if (STRICT_PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(cleanTrim)) return 'FAC';
   }
   if (looksLikeIngestPerson(name, { domainPack }) || (looksLikeBareSurname(name) && evidenceMentionsRole(name, evidence))) {
     return 'PER';
+  }
+  if (cleanTrim.includes(' ')) {
+    if (PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
+    if (PLACE_FAC_SUFFIX_RE.test(lastTok)) return 'FAC';
   }
   if (domainPack === 'science') {
     const scienceCls = classifyEntitySig({
@@ -2290,7 +2862,7 @@ export function chooseIngestSig(name: string, evidence = '', options: { domainPa
     if (scienceCls.sig && scienceCls.sig !== 'CPT' && scienceCls.sig !== 'LOR' && scienceCls.confidence >= 0.72) {
       return scienceCls.sig;
     }
-    const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack }) : null;
+    const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name }) : null;
     if (fromDefinition) return fromDefinition;
     const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(name, { contextText: name });
     if (taxon?.sig && taxon.sig !== 'CPT' && taxon.sig !== 'LOR' && !isSpuriousYggdrasilMatch(name, taxon.sig, evidence, domainPack)) {
@@ -2316,7 +2888,7 @@ export function chooseIngestSig(name: string, evidence = '', options: { domainPa
   if (titleCls.sig !== 'CPT' && titleCls.sig !== 'LOR' && titleCls.confidence >= 0.8) {
     return titleCls.sig;
   }
-  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack }) : null;
+  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name }) : null;
   if (fromDefinition) return fromDefinition;
   return 'CPT';
 }
@@ -2496,6 +3068,15 @@ function finalizeIngestGraph(
       merged.set(key, next);
       return;
     }
+    if (entity.sig === 'PER' && existing.sig === 'CPT') {
+      const perMeta = SIG_LOOKUP.get('PER');
+      if (perMeta) {
+        existing.sig = 'PER';
+        existing.sigLabel = perMeta.label;
+        existing.category = getCategoryForSig('PER', { domainPack: options.domainPack });
+        existing.color = getColorForSig('PER', { domainPack: options.domainPack });
+      }
+    }
     for (const alias of entity.aliases ?? []) {
       if (alias !== existing.name && !existing.aliases.includes(alias)) existing.aliases.push(alias);
     }
@@ -2507,6 +3088,36 @@ function finalizeIngestGraph(
     for (const sentence of entity.evidenceSentences ?? []) {
       if (existing.evidenceSentences.length >= 4) break;
       if (!existing.evidenceSentences.includes(sentence)) existing.evidenceSentences.push(sentence);
+    }
+    for (const ap of entity.actionsPerformed ?? []) {
+      if (existing.actionsPerformed.length >= 24) break;
+      if (!existing.actionsPerformed.some((x) => x.verb === ap.verb && x.target === ap.target)) {
+        existing.actionsPerformed.push(ap);
+      }
+    }
+    for (const ar of entity.actionsReceived ?? []) {
+      if (existing.actionsReceived.length >= 24) break;
+      if (!existing.actionsReceived.some((x) => x.source === ar.source && x.verb === ar.verb)) {
+        existing.actionsReceived.push(ar);
+      }
+    }
+    for (const q of entity.quotations ?? []) {
+      if (existing.quotations.length >= 10) break;
+      if (!existing.quotations.includes(q)) existing.quotations.push(q);
+    }
+    for (const adj of entity.adjectives ?? []) {
+      if (existing.adjectives.length >= 12) break;
+      if (!existing.adjectives.includes(adj)) existing.adjectives.push(adj);
+    }
+    for (const r of entity.rolesAndTitles ?? []) {
+      if (existing.rolesAndTitles.length >= 10) break;
+      if (!existing.rolesAndTitles.includes(r)) existing.rolesAndTitles.push(r);
+    }
+    for (const it of entity.associatedItems ?? []) {
+      if (!existing.associatedItems.includes(it)) existing.associatedItems.push(it);
+    }
+    for (const loc of entity.associatedLocations ?? []) {
+      if (!existing.associatedLocations.includes(loc)) existing.associatedLocations.push(loc);
     }
     if ((existing.spanStart < 0 || !evidenceIsUseful(existing.evidenceSentences[0] ?? '', existing.name)) && entity.spanStart >= 0) {
       existing.spanStart = entity.spanStart;
@@ -2573,7 +3184,17 @@ function finalizeIngestGraph(
     // still reads as Morrel even when the card title is Monsieur Morrel.
     triple.subject = subject;
     triple.object = object;
-    return names.has(entityIdentityKey(subject)) || names.has(entityIdentityKey(triple.subject));
+    const isClosedDefOrRel =
+      triple.confidence >= 0.85 &&
+      (triple.predicate === 'is_a' ||
+        triple.passive ||
+        triple.confidence === 0.85 ||
+        triple.predicate.includes('_'));
+    return (
+      isClosedDefOrRel ||
+      names.has(entityIdentityKey(subject)) ||
+      names.has(entityIdentityKey(triple.subject))
+    );
   });
   return { entities: [...merged.values()], svoTriples };
 }
@@ -2584,6 +3205,9 @@ export interface TextacyAnalyzeOptions {
   sourceDoc?: string;
   spanOffset?: number;
   domainPack?: DomainPackId;
+  lexicon?: YggdrasilLexicalGraph;
+  carryState?: CorefCarryState;
+  narratorLabel?: string;
 }
 
 /**
@@ -2597,8 +3221,9 @@ export function cleanAcademicProse(rawText: string): string {
   const headingMatch = /(?:^|\n)\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|works\s+cited)\s*(?:\n|$)/im.exec(tail);
   if (!headingMatch) return rawText;
   const cutIdx = searchFrom + headingMatch.index;
-  const afterHeading = rawText.slice(cutIdx + headingMatch[0].length, cutIdx + headingMatch[0].length + 4000);
-  if (/(?:^|\n)\s*(?:chapter|part)\s+\d+\b/im.test(afterHeading)) return rawText;
+  const fullRemainder = rawText.slice(cutIdx + headingMatch[0].length);
+  if (/(?:^|\n)\s*(?:chapter|part|unit|section)\s+\d+\b/im.test(fullRemainder)) return rawText;
+  const afterHeading = fullRemainder.slice(0, 4000);
   const yearHits = afterHeading.match(/\b(?:19|20)\d{2}\b/g)?.length ?? 0;
   const citeSignals = (afterHeading.match(/(?:et\s+al|pp\.|vol\.|proceedings|journal|arxiv|\[\d+\])/gi) ?? []).length;
   if (yearHits >= 2 || citeSignals >= 2) {
@@ -2719,21 +3344,51 @@ export function analyzeProseWithTextacy(
   if (options.spanOffset === undefined) {
     proseText = cleanAcademicProse(proseText);
   }
+  const effectiveLexicon =
+    options.lexicon ??
+    (options.domainPack === 'blank' ? createBlankYggdrasilLexicon() : getDefaultYggdrasilLexicon());
   const sentences = segmentProseSentences(proseText);
+  const spannedSentences = segmentProseSentencesWithSpans(proseText, sentences);
+  const midSentenceCaps = collectMidSentenceCapitalizedWords(sentences);
+  const taggedSentences = sentences.map((sent) =>
+    tagSentencePOS(sent, { lexicon: effectiveLexicon, midSentenceCaps }),
+  );
+  let tokenTotal = 0;
+  for (const toks of taggedSentences) tokenTotal += toks.length;
   const localSpellingObservations: string[] = [];
+  const quotations = extractDirectQuotations(proseText, {
+    sentences,
+    lexicon: effectiveLexicon,
+    taggedSentences,
+  });
   const svoTriples = extractSubjectVerbObjectTriples(proseText, {
     sourceDoc: options.sourceDoc,
     spanOffset: options.spanOffset,
     observedSpellings: localSpellingObservations,
+    lexicon: effectiveLexicon,
+    spannedSentences,
+    taggedSentences,
+    midSentenceCaps,
+    carryState: options.carryState,
+    narratorLabel: options.narratorLabel,
+    quotations,
   });
-  const nounChunks = extractNounChunks(proseText, { domainPack: options.domainPack });
-  const quotations = extractDirectQuotations(proseText);
-  const keyterms = extractKeyterms(proseText, 12);
-  const prepositionalPhrases = extractPrepositionalPhrases(proseText);
-  const clauseRelations = extractClauseRelations(proseText);
-  const adverbialModifiers = extractAdverbialModifiers(proseText);
-  const interjections = extractInterjections(proseText);
-  const taxonomicAssertions = extractTaxonomicAssertions(proseText);
+  const nounChunks = extractNounChunks(proseText, {
+    domainPack: options.domainPack,
+    lexicon: effectiveLexicon,
+    sentences,
+    taggedSentences,
+  });
+  const keyterms = extractKeyterms(proseText, 12, { chunks: nounChunks, totalWords: Math.max(1, tokenTotal) });
+  const prepositionalPhrases = extractPrepositionalPhrases(proseText, { sentences, taggedSentences });
+  const clauseRelations = extractClauseRelations(proseText, { sentences, taggedSentences });
+  const adverbialModifiers = extractAdverbialModifiers(proseText, { sentences, taggedSentences });
+  const interjections = extractInterjections(proseText, { sentences, taggedSentences, lexicon: effectiveLexicon });
+  const taxonomicAssertions = extractTaxonomicAssertions(proseText, {
+    sentences,
+    lexicon: effectiveLexicon,
+    domainPack: options.domainPack,
+  });
 
   const posDistribution: Record<LexicalPos, number> = {
     NOUN: 0,
@@ -2748,8 +3403,8 @@ export function analyzeProseWithTextacy(
   };
   let groundedTokens = 0;
   let contentTokens = 0;
-  for (const sent of sentences) {
-    for (const tok of tagSentencePOS(sent)) {
+  for (const toks of taggedSentences) {
+    for (const tok of toks) {
       if (tok.ninePos && tok.ninePos in posDistribution) {
         posDistribution[tok.ninePos] += 1;
         contentTokens += 1;
@@ -2787,13 +3442,19 @@ export function analyzeProseWithTextacy(
     const clean = cleanEntityPhrase(rawName);
     if (!clean || !isSalientEntityPhrase(clean)) return null;
     const bare = clean;
-    const hintKey = contextHint ? foldEntityName(cleanEntityPhrase(contextHint)) : '';
-    const key = hintKey ? `${foldEntityName(bare)}\u0000${hintKey}` : foldEntityName(bare);
-    if (!key) return null;
+    const bareKey = foldEntityName(bare);
+    if (!bareKey) return null;
+    const lowBare = bare.toLowerCase();
+    const partnerKey = contextHint ? foldEntityName(contextHint) : '';
+    const isSingleGiven =
+      !bare.includes(' ') &&
+      startsWithCapital(bare) &&
+      (MALE_GIVEN_HINTS.has(lowBare) || FEMALE_GIVEN_HINTS.has(lowBare));
+    const key = isSingleGiven && partnerKey ? `${bareKey}::${partnerKey}` : bareKey;
     let entry = entityCandidates.get(key);
     if (!entry) {
       const headWord = clean.split(/\s+/).pop()?.toLowerCase() || '';
-      const inferredSig = hintSig || inferNounChunkSig(clean, headWord, undefined, { domainPack: options.domainPack });
+      const inferredSig = hintSig || inferNounChunkSig(clean, headWord, undefined, { domainPack: options.domainPack, lexicon: effectiveLexicon });
       entry = {
         name: bare,
         sig: inferredSig,
@@ -2827,14 +3488,19 @@ export function analyzeProseWithTextacy(
     return entry;
   };
 
-  const yggLexicon = getDefaultYggdrasilLexicon();
+  const yggLexicon = effectiveLexicon;
   for (const chunk of nounChunks) {
-    // Promote multi-word proper chunks, Yggdrasil-recognized concept nouns, or repeated chunks
+    // Promote proper capitalized chunks, concrete domain nouns, or repeated chunks (skip single-mention generic lowercase nouns)
     const isProper = startsWithCapital(chunk.text);
-    const isKnownLexNoun =
-      Boolean(yggLexicon.lookupWordProfile(chunk.head.toLowerCase(), { pos: 'NOUN' })) ||
-      CONCRETE_SCIENCE_HEAD_NOUNS.has(chunk.head.toLowerCase());
-    if (!isProper && !isKnownLexNoun && chunk.count < 2) continue;
+    const headLow = chunk.head.toLowerCase();
+    const isConcreteDomainNoun =
+      CONCRETE_SCIENCE_HEAD_NOUNS.has(headLow) ||
+      ROLE_HEAD_NOUNS.has(headLow) ||
+      LOCATION_HEAD_NOUNS.has(headLow) ||
+      FACTION_HEAD_NOUNS.has(headLow) ||
+      ARTIFACT_HEAD_NOUNS.has(headLow);
+    const isBlankExplicit = options.domainPack === 'blank' && Boolean(yggLexicon.lookupWordProfile(headLow, { pos: 'NOUN' }));
+    if (!isProper && !isConcreteDomainNoun && !isBlankExplicit && chunk.count < 2) continue;
     const cand = ensureCandidate(chunk.text, chunk.inferredSig);
     if (cand) {
       chunk.modifiers.forEach(m => cand.adjectives.add(m));
@@ -3135,8 +3801,11 @@ export interface ChunkedProseOptions {
   maxChunks?: number;
   /** When set, only this many entities are kept. Omit it to keep every extracted entity. */
   maxEntities?: number;
+  /** Maximum SVO triples kept across the full document (default 12000). */
+  maxSvoTriples?: number;
   sourceDoc?: string;
   domainPack?: DomainPackId;
+  lexicon?: YggdrasilLexicalGraph;
 }
 
 export interface IngestionCoverage {
@@ -3323,17 +3992,31 @@ function* runChunkedProseAnalysis(
   control: { shouldStop?: () => boolean },
   out: { result?: ChunkedTextacyProseAnalysis },
 ): Generator<ChunkProgressInfo, void, void> {
-  const cleanedText = cleanAcademicProse(text);
+  const normalizedInput = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
+  const cleanedText = cleanAcademicProse(normalizedInput);
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
   const chunkCap = options.maxChunks !== undefined ? Math.max(1, Math.trunc(options.maxChunks)) : null;
   const entityCap = options.maxEntities !== undefined ? Math.max(1, Math.trunc(options.maxEntities)) : null;
+  const maxSvoTriples = Math.max(500, Math.trunc(options.maxSvoTriples ?? 12000));
   const totalChars = cleanedText.length;
   const sourceDoc = options.sourceDoc ?? 'document';
+  const effectiveLexicon =
+    options.lexicon ??
+    (options.domainPack === 'blank' ? createBlankYggdrasilLexicon() : getDefaultYggdrasilLexicon());
+  const carryState: CorefCarryState = {
+    lastMalePerson: null,
+    lastFemalePerson: null,
+    lastAnyPerson: null,
+    lastInanimateEntity: null,
+    lastPluralEntity: null,
+  };
 
   if (totalChars <= maxChunkChars) {
     const single = analyzeProseWithTextacy(cleanedText, {
       sourceDoc,
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+      lexicon: effectiveLexicon,
+      carryState,
     });
     const before = single.entities.length;
     const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
@@ -3410,12 +4093,13 @@ function* runChunkedProseAnalysis(
       break;
     }
     sampledChars += chunk.end - chunk.start;
-    const rawSlice = cleanedText.slice(chunk.start, chunk.end);
-    const chunkText = rawSlice.indexOf('\r') !== -1 ? rawSlice.replace(/\r\n?/g, '\n') : rawSlice;
+    const chunkText = cleanedText.slice(chunk.start, chunk.end);
     const res = analyzeProseWithTextacy(chunkText, {
       sourceDoc,
       spanOffset: chunk.start,
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+      lexicon: effectiveLexicon,
+      carryState,
     });
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
@@ -3457,12 +4141,16 @@ function* runChunkedProseAnalysis(
       }
     }
 
+    const perChunkQuota = Math.max(40, Math.ceil(maxSvoTriples / Math.max(1, selectedChunks.length)));
+    let chunkTriplesAdded = 0;
     for (const triple of res.svoTriples) {
-      if (svoTriples.length >= 2500) break;
+      if (svoTriples.length >= maxSvoTriples) break;
+      if (chunkTriplesAdded >= perChunkQuota && selectedChunks.length > 4) break;
       const k = `${foldEntityName(triple.subject)}|${triple.predicate}|${foldEntityName(triple.object)}`;
       if (!svoSeen.has(k)) {
         svoSeen.add(k);
         svoTriples.push(triple);
+        chunkTriplesAdded += 1;
       }
     }
 
@@ -3587,7 +4275,12 @@ function* runChunkedProseAnalysis(
     };
   }
 
-  const rankedEntities = Array.from(entityMap.values())
+  // Second pass: merge surnames and full names across chunks BEFORE applying entityCap.
+  const bookPass = finalizeIngestGraph(Array.from(entityMap.values()), svoTriples, '', {
+    surname: true,
+    ...(options.domainPack ? { domainPack: options.domainPack } : {}),
+  });
+  const rankedEntities = bookPass.entities
     .sort((a, b) => {
       const evDiff = b.evidenceSentences.length - a.evidenceSentences.length;
       if (evDiff !== 0) return evDiff;
@@ -3595,13 +4288,7 @@ function* runChunkedProseAnalysis(
       return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
     });
   const entitiesBeforeCap = rankedEntities.length;
-  const cappedEntities = entityCap ? rankedEntities.slice(0, entityCap) : rankedEntities;
-  // Second pass: surnames and full names that landed in different chunks.
-  const bookPass = finalizeIngestGraph(cappedEntities, svoTriples, '', {
-    surname: true,
-    ...(options.domainPack ? { domainPack: options.domainPack } : {}),
-  });
-  const entities = bookPass.entities;
+  const entities = entityCap ? rankedEntities.slice(0, entityCap) : rankedEntities;
   const mergedTriples = bookPass.svoTriples;
 
   const keyterms = Array.from(keytermMap.values())

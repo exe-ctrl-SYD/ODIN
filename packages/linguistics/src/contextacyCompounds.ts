@@ -210,24 +210,30 @@ export function extractCompoundConceptCandidates(
   };
 
   const cardTitleSet = new Set<string>();
-  const blankExcludedMultiWordPhrases = (src: Iterable<string>) => {
+  const excludedWordSeqsByFirst = new Map<string, string[][]>();
+  const collectExcludedPhrases = (src: Iterable<string>) => {
     for (const raw of src) {
       addNormalizedPhraseVariants(cardTitleSet, raw);
-      const base = String(raw ?? '').trim();
-      if (base.includes(' ') && base.length >= 4) {
-        const esc = base
-          .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-          .replace(/[’']s\b/gi, "(?:['’]?s)?")
-          .replace(/['’]/g, "['’]?");
-        cleaned = cleaned.replace(new RegExp(`\\b${esc}\\b`, 'gi'), ' ');
+      const base = String(raw ?? '').trim().toLowerCase();
+      if (!base.includes(' ') || base.length < 4) continue;
+      const parts = base
+        .replace(/[’']s\b/g, '')
+        .replace(/[^a-z0-9\s]+/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        const list = excludedWordSeqsByFirst.get(parts[0]) ?? [];
+        list.push(parts);
+        excludedWordSeqsByFirst.set(parts[0], list);
       }
     }
   };
   if (options.existingCardTitles) {
-    blankExcludedMultiWordPhrases(options.existingCardTitles);
+    collectExcludedPhrases(options.existingCardTitles);
   }
   if (options.excludedPhrases) {
-    blankExcludedMultiWordPhrases(options.excludedPhrases);
+    collectExcludedPhrases(options.excludedPhrases);
   }
   const sentences = segmentProseSentences(cleaned).slice(0, 16);
 
@@ -238,9 +244,32 @@ export function extractCompoundConceptCandidates(
     if (out.length >= maxCompounds) break;
     const tokens = tagSentencePOS(sentence, { lexicon });
     const sentLow = sentence.toLowerCase();
+    const maskedTokenIndexes = new Set<number>();
+    if (excludedWordSeqsByFirst.size > 0 && tokens.length >= 2) {
+      for (let ti = 0; ti < tokens.length; ti += 1) {
+        const firstLow = tokens[ti].lower.replace(/[’']s$/g, '');
+        const seqs = excludedWordSeqsByFirst.get(firstLow);
+        if (!seqs) continue;
+        for (const seq of seqs) {
+          if (ti + seq.length > tokens.length) continue;
+          let matched = true;
+          for (let k = 0; k < seq.length; k += 1) {
+            const tokNorm = tokens[ti + k].lower.replace(/[’']s$/g, '');
+            if (tokNorm !== seq[k]) {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) {
+            for (let k = 0; k < seq.length; k += 1) maskedTokenIndexes.add(ti + k);
+          }
+        }
+      }
+    }
 
     for (let i = 0; i < tokens.length - 1; i += 1) {
       if (out.length >= maxCompounds) break;
+      if (maskedTokenIndexes.has(i) && maskedTokenIndexes.has(i + 1)) continue;
       const t1 = tokens[i];
       const t2 = tokens[i + 1];
       if (!t1 || !t2) continue;
@@ -338,28 +367,60 @@ export function matchKnownCompoundConcepts(
   const low = cleanCompoundInput(text).toLowerCase();
   if (!low.trim()) return [];
 
+  // Single-pass extraction of 2- and 3-word n-grams (plus singularized head forms) from input text: O(tokens)
+  const rawTokens: string[] = [];
+  let tokStart = -1;
+  for (let i = 0; i <= low.length; i += 1) {
+    const c = i < low.length ? low.charCodeAt(i) : 32;
+    const isAlnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+    if (isAlnum) {
+      if (tokStart < 0) tokStart = i;
+    } else if (tokStart >= 0) {
+      rawTokens.push(low.slice(tokStart, i));
+      tokStart = -1;
+    }
+  }
+  if (rawTokens.length < 2) return [];
+
+  const textBigrams = new Set<string>();
+  const textTrigrams = new Set<string>();
+  const stripPluralTail = (w: string): string[] => {
+    const outForms = [w];
+    if (w.endsWith('es') && w.length > 4) outForms.push(w.slice(0, -2));
+    if (w.endsWith('s') && !w.endsWith('ss') && w.length > 3) outForms.push(w.slice(0, -1));
+    return outForms;
+  };
+  for (let i = 0; i + 1 < rawTokens.length; i += 1) {
+    const w0 = rawTokens[i];
+    for (const w1 of stripPluralTail(rawTokens[i + 1])) {
+      textBigrams.add(`${w0}_${w1}`);
+    }
+    if (i + 2 < rawTokens.length) {
+      const w1 = rawTokens[i + 1];
+      for (const w2 of stripPluralTail(rawTokens[i + 2])) {
+        textTrigrams.add(`${w0}_${w1}_${w2}`);
+      }
+    }
+  }
+
   const out: MatchedCompoundConcept[] = [];
   const seen = new Set<string>();
 
-  for (const syn of lexicon.listSynsets()) {
-    if (!syn || syn.id.endsWith('.part') || syn.status === 'tbd') continue;
-    if (!syn.lemma.includes('_')) continue;
-    if (syn.tags.includes('root') || syn.hypernymId === null) continue;
+  lexicon.forEachSynset((syn) => {
+    if (!syn || syn.id.endsWith('.part') || syn.status === 'tbd') return;
+    if (!syn.lemma.includes('_')) return;
+    if (syn.tags.includes('root') || syn.hypernymId === null) return;
 
-    const phrase = syn.lemma.replace(/_/g, ' ').toLowerCase();
-    const parts = syn.lemma.split('_').filter(Boolean);
-    if (parts.length < 2 || parts.length > 3) continue;
-
-    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    const re = new RegExp(`\\b${escaped}(?:s|es)?\\b`, 'i');
-    if (!re.test(low)) continue;
-
-    if (seen.has(syn.id)) continue;
+    const lemmaLow = syn.lemma.toLowerCase();
+    const parts = lemmaLow.split('_').filter(Boolean);
+    if (parts.length < 2 || parts.length > 3) return;
+    const hit = parts.length === 2 ? textBigrams.has(lemmaLow) : textTrigrams.has(lemmaLow);
+    if (!hit || seen.has(syn.id)) return;
     seen.add(syn.id);
 
-    const parent = syn.hypernymId ? lexicon.getSynset(syn.hypernymId) : undefined;
+    const parent = syn.hypernymId ? lexicon.peekSynset(syn.hypernymId) : undefined;
     out.push({
-      phrase,
+      phrase: lemmaLow.replace(/_/g, ' '),
       lemma: syn.lemma,
       synsetId: syn.id,
       pos: syn.pos,
@@ -368,7 +429,7 @@ export function matchKnownCompoundConcepts(
       gloss: syn.gloss,
       components: parts,
     });
-  }
+  });
 
   return out;
 }

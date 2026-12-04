@@ -91,6 +91,7 @@
     includeSynonyms: false,
     showLabels: true,
     animateFlow: true,
+    showAstrolabeGrid: false,
     enabledAxes: new Set(['taxonomic', 'compositional', 'causal', 'spatial', 'scope', 'associative']),
     physicsRunning: true,
     egoOnly: false,
@@ -99,6 +100,8 @@
     swarmClusters: [],
     swarmClusterById: new Map(),
     swarmBridges: [],
+    sectors: [],
+    sectorById: new Map(),
     expandedSwarmIds: new Set(),
     expandingSwarmIds: new Set(),
     hoveredSwarmId: null,
@@ -109,7 +112,7 @@
     filteredNodes: [],
     filteredNodeSet: new Set(),
     filteredEdges: [],
-    maxVisibleNodes: 320,
+    maxVisibleNodes: 3000,
     collapseThreshold: 120,
     recencySeq: 0,
     liveIngest: {
@@ -135,6 +138,10 @@
     pathOrdered: [],
     sunburstTrail: [],
     camera: { x: 0, y: 0, zoom: 1 },
+    cameraTarget: null,
+    thinkingFx: [],
+    autoExpandCooldownMs: 0,
+    minimapRect: null,
     alpha: 1,
     draggingNode: null,
     panning: false,
@@ -272,96 +279,187 @@
     }
   }
 
-  function rebuildSimulationNodes(prevPos = new Map()) {
-    const rawNodes = km.data?.nodes ?? [];
-    const sigOrder = new Map();
-    const sigBuckets = new Map();
-    const swarmIndexMap = new Map();
-    for (const n of rawNodes) {
-      if (!sigOrder.has(n.sig)) sigOrder.set(n.sig, sigOrder.size);
-      const list = sigBuckets.get(n.sig) ?? [];
-      list.push(n);
-      sigBuckets.set(n.sig, list);
+  function normalizeAngle(rad) {
+    let a = rad;
+    while (a <= -Math.PI) a += Math.PI * 2;
+    while (a > Math.PI) a -= Math.PI * 2;
+    return a;
+  }
+
+  function pushThinkingFx(kind, opts = {}) {
+    const now = performance.now();
+    km.thinkingFx.push({
+      kind: String(kind || 'ingest'),
+      createdMs: now,
+      durationMs: Number(opts.durationMs) || 1050,
+      targetX: Number.isFinite(opts.targetX) ? opts.targetX : 0,
+      targetY: Number.isFinite(opts.targetY) ? opts.targetY : 0,
+      ctrlX: Number.isFinite(opts.ctrlX) ? opts.ctrlX : 0,
+      ctrlY: Number.isFinite(opts.ctrlY) ? opts.ctrlY : 0,
+      fromX: Number.isFinite(opts.fromX) ? opts.fromX : 0,
+      fromY: Number.isFinite(opts.fromY) ? opts.fromY : 0,
+      maxRadius: Number.isFinite(opts.maxRadius) ? opts.maxRadius : 950,
+      color: opts.color || '#22d3ee',
+      label: opts.label || '',
+    });
+    if (km.thinkingFx.length > 24) {
+      km.thinkingFx.splice(0, km.thinkingFx.length - 24);
+    }
+    startAnimationLoop();
+  }
+
+  function assignYggdrasilSectors(nodesList, { snapUnplaced = false } = {}) {
+    const list = Array.isArray(nodesList) ? nodesList : [];
+    const groups = new Map();
+    let rootNode = null;
+
+    for (const n of list) {
+      if (n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+        rootNode = n;
+        continue;
+      }
+      const swId = n.swarmId || `swarm:cat:${n.category || n.sig || 'General'}`;
+      let g = groups.get(swId);
+      if (!g) {
+        const cl = km.swarmClusterById.get(swId);
+        g = {
+          id: swId,
+          label: cl?.label || n.swarmLabel || n.category || n.sig || 'General',
+          kind: cl?.kind || (swId.startsWith('swarm:box:') ? 'source_box' : 'domain'),
+          dominantSig: cl?.dominantSig || n.sig,
+          dominantCategory: cl?.dominantCategory || n.category || n.sig,
+          memberCount: cl?.memberCount || 0,
+          nodes: [],
+        };
+        groups.set(swId, g);
+      }
+      g.nodes.push(n);
     }
 
-    const totalSigs = Math.max(1, sigOrder.size);
+    const orderedGroups = Array.from(groups.values()).sort((a, b) => {
+      const aBox = a.kind === 'source_box' ? 0 : 1;
+      const bBox = b.kind === 'source_box' ? 0 : 1;
+      if (aBox !== bBox) return aBox - bBox;
+      return b.nodes.length - a.nodes.length || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+    });
+
+    const totalWeight = orderedGroups.reduce((acc, g) => acc + Math.max(4, Math.sqrt(Math.max(1, g.memberCount || g.nodes.length)) * 3), 0);
+    const totalPad = orderedGroups.length > 1 ? Math.min(Math.PI * 0.34, orderedGroups.length * 0.085) : 0;
+    const availAngle = Math.max(0.5, Math.PI * 2 - totalPad);
+    const perGap = orderedGroups.length > 1 ? totalPad / orderedGroups.length : 0;
+
+    km.sectors = [];
+    km.sectorById.clear();
+
+    if (rootNode) {
+      rootNode.zDepth = 0;
+      rootNode.sectorId = 'core';
+      rootNode.targetX = 0;
+      rootNode.targetY = 0;
+      rootNode.rMin = 0;
+      rootNode.rMax = 40;
+      if (snapUnplaced || !Number.isFinite(rootNode.x)) {
+        rootNode.x = 0;
+        rootNode.y = 0;
+      }
+    }
+
+    const goldenAngle = 2.399963229728653;
+    for (let gIdx = 0; gIdx < orderedGroups.length; gIdx += 1) {
+      const g = orderedGroups[gIdx];
+      const limbSize = Math.max(g.memberCount || 0, g.nodes.length);
+      const thetaMid = -Math.PI + gIdx * goldenAngle;
+      const hubR = orderedGroups.length === 1 ? 0 : 340 + Math.sqrt(gIdx + 1) * 260 + Math.sqrt(limbSize) * 18;
+      const outerR = Math.max(580, hubR + 220 + Math.sqrt(limbSize) * 48);
+      const span = orderedGroups.length === 1 ? Math.PI * 2 : (Math.PI * 2) / Math.max(3, orderedGroups.length);
+      const hubX = Math.cos(thetaMid) * hubR;
+      const hubY = Math.sin(thetaMid) * hubR;
+      const ctrlX = hubX * 0.52;
+      const ctrlY = hubY * 0.52;
+      const color = g.kind === 'source_box' ? '#f59e0b' : categoryColor(g.dominantCategory || g.dominantSig);
+
+      const sector = {
+        id: g.id,
+        label: g.label,
+        kind: g.kind,
+        color,
+        thetaMin: thetaMid - span * 0.5,
+        thetaMax: thetaMid + span * 0.5,
+        thetaMid,
+        span,
+        hubR,
+        outerR,
+        hubX,
+        hubY,
+        ctrlX,
+        ctrlY,
+        memberCount: limbSize,
+      };
+      km.sectors.push(sector);
+      km.sectorById.set(g.id, sector);
+
+      const sortedMembers = g.nodes.slice().sort(
+        (a, b) =>
+          (b.swarmRole === 'hub' ? 1000 : b.swarmRole === 'anchor' ? 600 : 0) -
+            (a.swarmRole === 'hub' ? 1000 : a.swarmRole === 'anchor' ? 600 : 0) ||
+          (b.degree || 0) - (a.degree || 0) ||
+          (a.id < b.id ? -1 : 1),
+      );
+
+      for (let mIdx = 0; mIdx < sortedMembers.length; mIdx += 1) {
+        const n = sortedMembers[mIdx];
+        const localR = mIdx === 0 && n.swarmRole === 'hub' ? 0 : 48 + Math.sqrt(mIdx + 1) * 46;
+        const localTheta = mIdx * goldenAngle + (hashString(n.id) % 31) * 0.02;
+        const tx = hubX + Math.cos(localTheta) * localR;
+        const ty = hubY + Math.sin(localTheta) * localR;
+
+        n.sectorId = g.id;
+        n.thetaMin = null;
+        n.thetaMax = null;
+        n.rMin = 110;
+        n.rMax = null;
+        n.targetX = tx;
+        n.targetY = ty;
+        if (snapUnplaced || !Number.isFinite(n.x) || !Number.isFinite(n.y)) {
+          n.x = tx;
+          n.y = ty;
+        }
+      }
+    }
+  }
+
+  function rebuildSimulationNodes(prevPos = new Map()) {
+    const rawNodes = km.data?.nodes ?? [];
     const nextSimNodes = [];
     const nextMap = new Map();
 
-    for (const [sig, list] of sigBuckets.entries()) {
-      const sigIdx = sigOrder.get(sig) ?? 0;
-      const baseAngle = (sigIdx / totalSigs) * Math.PI * 2;
-      const baseRadius = totalSigs === 1 ? 0 : 190;
-      const cx = Math.cos(baseAngle) * baseRadius;
-      const cy = Math.sin(baseAngle) * baseRadius;
-
-      list.forEach((n, idx) => {
-        const old = prevPos.get(n.id);
-        let x = old?.x;
-        let y = old?.y;
-        if (x === undefined || y === undefined) {
-          if (km.swarmMode && Number.isFinite(n.anchorX) && Number.isFinite(n.anchorY)) {
-            const swId = n.swarmId || `swarm:sig:${n.sig}`;
-            const localIdx = swarmIndexMap.get(swId) ?? 0;
-            swarmIndexMap.set(swId, localIdx + 1);
-            const swCluster = km.swarmClusterById.get(swId);
-            const swSize = Math.max(12, swCluster?.memberCount ?? list.length);
-            const wellR = Math.max(60, n.wellRadius || 120);
-            if (n.swarmRole === 'hub') {
-              x = n.anchorX;
-              y = n.anchorY;
-            } else if (n.swarmRole === 'anchor' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
-              const rA = n.nuid === 'ODIN-RUNE-ROOT-FE-SYD' ? 0 : 20 + Math.sqrt(localIdx + 1) * 14;
-              const thA = localIdx * 2.39996323;
-              x = n.anchorX + Math.cos(thA) * rA;
-              y = n.anchorY + Math.sin(thA) * rA;
-            } else if (n.swarmRole === 'fringe') {
-              const rF = wellR * (0.64 + 0.34 * ((hashString(n.id) % 100) / 100));
-              const thF = localIdx * 2.39996323;
-              x = n.anchorX + Math.cos(thF) * rF;
-              y = n.anchorY + Math.sin(thF) * rF;
-            } else {
-              const frac = Math.min(0.84, Math.sqrt(localIdx + 1) / Math.max(3, Math.sqrt(swSize)));
-              const rM = 18 + wellR * 0.72 * frac;
-              const thM = localIdx * 2.39996323;
-              x = n.anchorX + Math.cos(thM) * rM;
-              y = n.anchorY + Math.sin(thM) * rM;
-            }
-          } else if (n.kind === 'hybrid' || n.nuid === 'ODIN-RUNE-ROOT-FE-SYD') {
-            x = (cx * 0.35) + Math.cos(idx * 2.39996) * 28;
-            y = (cy * 0.35) + Math.sin(idx * 2.39996) * 28;
-          } else {
-            const localR = 24 + Math.sqrt(idx + 1) * 22;
-            const localTheta = idx * 2.39996323;
-            x = cx + Math.cos(localTheta) * localR;
-            y = cy + Math.sin(localTheta) * localR;
-          }
-        }
-        const simNode = {
-          ...n,
-          x,
-          y,
-          vx: old?.vx ?? 0,
-          vy: old?.vy ?? 0,
-          _recencySeq: n._recencySeq || n.createdOrder || (nextSimNodes.length + 1),
-          radius:
-            n.id === 'ODIN-RUNE-ROOT-FE-SYD'
-              ? 17
-              : n.swarmRole === 'hub'
-                ? Math.max(9.5, Math.min(17, 9 + Math.sqrt(n.degree || 0) * 1.4))
-                : n.kind === 'frontier'
-                  ? 8.5
-                  : Math.max(6, Math.min(15.5, 6 + Math.sqrt(n.degree || 0) * 1.6)),
-        };
-        if (simNode._recencySeq > km.recencySeq) km.recencySeq = simNode._recencySeq;
-        nextSimNodes.push(simNode);
-        nextMap.set(n.id, simNode);
-      });
+    for (const n of rawNodes) {
+      const old = prevPos.get(n.id);
+      const simNode = {
+        ...n,
+        x: old?.x,
+        y: old?.y,
+        vx: old?.vx ?? 0,
+        vy: old?.vy ?? 0,
+        _recencySeq: n._recencySeq || n.createdOrder || nextSimNodes.length + 1,
+        radius:
+          n.id === 'ODIN-RUNE-ROOT-FE-SYD'
+            ? 19
+            : n.swarmRole === 'hub'
+              ? Math.max(9.5, Math.min(16, 9 + Math.sqrt(n.degree || 0) * 1.25))
+              : n.kind === 'frontier'
+                ? 7.5
+                : Math.max(5.5, Math.min(14.5, 5.5 + Math.sqrt(n.degree || 0) * 1.4)),
+      };
+      if (simNode._recencySeq > km.recencySeq) km.recencySeq = simNode._recencySeq;
+      nextSimNodes.push(simNode);
+      nextMap.set(n.id, simNode);
     }
 
+    assignYggdrasilSectors(nextSimNodes, { snapUnplaced: false });
     km.simNodes = nextSimNodes;
     km.simNodeById = nextMap;
-    km.alpha = prevPos.size > 0 ? 0.35 : 0.95;
+    km.alpha = prevPos.size > 0 ? 0.28 : 0.72;
     if (prevPos.size === 0) km.needsFit = true;
   }
 
@@ -685,6 +783,21 @@
     if (!Number.isFinite(km.camera.zoom) || km.camera.zoom < 1.05) km.camera.zoom = 1.25;
   }
 
+  function clampNodeToSectorForce(n, alpha) {
+    if (!Number.isFinite(n.targetX) || !Number.isFinite(n.targetY)) return;
+    // Gentle cluster neighborhood tether without trapping nodes in narrow wedges
+    n.vx += (n.targetX - n.x) * 0.008 * alpha;
+    n.vy += (n.targetY - n.y) * 0.008 * alpha;
+
+    // Keep Odin Core (0, 0) clear
+    const r = Math.hypot(n.x, n.y) || 1;
+    if (r < 110) {
+      const push = (110 - r) * 0.16 * alpha;
+      n.vx += (n.x / r) * push;
+      n.vy += (n.y / r) * push;
+    }
+  }
+
   function stepPhysics() {
     const nodes = km.filteredNodes;
     const count = nodes.length;
@@ -692,11 +805,10 @@
 
     const alpha = km.alpha;
 
-    if (km.swarmMode && count > 800) {
-      // O(N) Grid-Centroid Separation + Predetermined Gravity Wells + Boids Swarm Flocking
-      const cellSize = 85;
+    if (count > 250) {
+      // O(N) Spatial-Grid Separation + Local Pairwise De-Stacking + Sector-Bounded Springs
+      const cellSize = 56;
       const grid = new Map();
-      const swarmStats = new Map();
 
       for (let i = 0; i < count; i += 1) {
         const n = nodes[i];
@@ -705,7 +817,7 @@
         const key = `${gx},${gy}`;
         let cell = grid.get(key);
         if (!cell) {
-          cell = { count: 0, sumX: 0, sumY: 0, sumVx: 0, sumVy: 0 };
+          cell = { count: 0, sumX: 0, sumY: 0, sumVx: 0, sumVy: 0, sample: [] };
           grid.set(key, cell);
         }
         cell.count += 1;
@@ -713,62 +825,24 @@
         cell.sumY += n.y;
         cell.sumVx += n.vx;
         cell.sumVy += n.vy;
-
-        const swId = n.swarmId || 'swarm:core';
-        let sw = swarmStats.get(swId);
-        if (!sw) {
-          sw = { count: 0, sumX: 0, sumY: 0 };
-          swarmStats.set(swId, sw);
-        }
-        sw.count += 1;
-        sw.sumX += n.x;
-        sw.sumY += n.y;
+        if (cell.sample.length < 8) cell.sample.push(n);
       }
 
       for (let i = 0; i < count; i += 1) {
         const n = nodes[i];
         if (n === km.draggingNode || n.id === 'ODIN-RUNE-ROOT-FE-SYD') continue;
 
-        const ax = Number.isFinite(n.anchorX) ? n.anchorX : 0;
-        const ay = Number.isFinite(n.anchorY) ? n.anchorY : 0;
-        const wellR = Math.max(60, n.wellRadius || 120);
-        const adx = ax - n.x;
-        const ady = ay - n.y;
-        const aDist = Math.sqrt(adx * adx + ady * ady) || 1;
+        clampNodeToSectorForce(n, alpha);
 
-        // 1. Predetermined Gravity Well force (hub center, members mid, fringe outer rim)
-        if (n.swarmRole === 'hub') {
-          n.vx += adx * 0.08 * alpha;
-          n.vy += ady * 0.08 * alpha;
-        } else if (n.swarmRole === 'fringe') {
-          const targetR = wellR * 0.84;
-          const radialErr = aDist - targetR;
-          n.vx += (adx / aDist) * radialErr * 0.025 * alpha;
-          n.vy += (ady / aDist) * radialErr * 0.025 * alpha;
-        } else {
-          const wellPull = aDist > wellR * 0.72 ? 0.036 : 0.016;
-          n.vx += adx * wellPull * alpha;
-          n.vy += ady * wellPull * alpha;
-        }
-
-        // 2. Boids Swarm Cohesion toward live flock centroid
-        const sw = swarmStats.get(n.swarmId || 'swarm:core');
-        if (sw && sw.count > 1) {
-          const cx = sw.sumX / sw.count;
-          const cy = sw.sumY / sw.count;
-          n.vx += (cx - n.x) * 0.01 * alpha;
-          n.vy += (cy - n.y) * 0.01 * alpha;
-        }
-
-        // 3. Boids Local Cell Alignment & O(1) Separation from dense cell center
+        // Local cell separation + bounded pairwise de-stacking so nodes never pile up
         const gx = Math.floor(n.x / cellSize);
         const gy = Math.floor(n.y / cellSize);
         const cell = grid.get(`${gx},${gy}`);
         if (cell && cell.count > 1) {
           const avgVx = cell.sumVx / cell.count;
           const avgVy = cell.sumVy / cell.count;
-          n.vx += (avgVx - n.vx) * 0.05;
-          n.vy += (avgVy - n.vy) * 0.05;
+          n.vx += (avgVx - n.vx) * 0.03;
+          n.vy += (avgVy - n.vy) * 0.03;
 
           const meanX = cell.sumX / cell.count;
           const meanY = cell.sumY / cell.count;
@@ -781,9 +855,29 @@
             d2 = sx * sx + sy * sy;
           }
           const sDist = Math.sqrt(d2) || 1;
-          const press = Math.min(3.8, cell.count * 0.28) * alpha * 6.5;
+          const press = Math.min(4.8, cell.count * 0.42) * alpha * 6.5;
           n.vx += (sx / sDist) * press;
           n.vy += (sy / sDist) * press;
+
+          for (let j = 0; j < cell.sample.length; j += 1) {
+            const b = cell.sample[j];
+            if (b === n) continue;
+            let pdx = n.x - b.x;
+            let pdy = n.y - b.y;
+            let pd2 = pdx * pdx + pdy * pdy;
+            const minSep = (n.radius || 7) + (b.radius || 7) + 14;
+            if (pd2 < minSep * minSep) {
+              if (pd2 < 1) {
+                pdx = ((hashString(n.id) % 9) - 4) || 1.3;
+                pdy = ((hashString(b.id) % 9) - 4) || -1.3;
+                pd2 = pdx * pdx + pdy * pdy;
+              }
+              const pd = Math.sqrt(pd2) || 1;
+              const push = ((minSep - pd) / minSep) * 3.8 * alpha;
+              n.vx += (pdx / pd) * push;
+              n.vy += (pdy / pd) * push;
+            }
+          }
         }
       }
 
@@ -792,11 +886,15 @@
         const s = km.simNodeById.get(e.source);
         const t = km.simNodeById.get(e.target);
         if (!s || !t) continue;
+        // Skip cross-sector spring pulls at macro scale so sectors never drag into a central blob
+        if (s.sectorId && t.sectorId && s.sectorId !== t.sectorId && s.id !== 'ODIN-RUNE-ROOT-FE-SYD' && t.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
+          continue;
+        }
         const dx = t.x - s.x;
         const dy = t.y - s.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const restLen = e.kind === 'vault_link' ? 95 : 80;
-        const stretch = (dist - restLen) * 0.045 * alpha;
+        const restLen = e.kind === 'vault_link' ? 88 : 74;
+        const stretch = (dist - restLen) * 0.035 * alpha;
         const fx = (dx / dist) * stretch;
         const fy = (dy / dist) * stretch;
         if (s !== km.draggingNode && s.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
@@ -812,6 +910,10 @@
       for (let i = 0; i < count; i += 1) {
         const n = nodes[i];
         if (n === km.draggingNode || n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+          if (n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+            n.x = 0;
+            n.y = 0;
+          }
           n.vx = 0;
           n.vy = 0;
           continue;
@@ -827,7 +929,7 @@
         n.y += n.vy;
       }
 
-      km.alpha *= 0.962;
+      km.alpha *= 0.958;
       return;
     }
 
@@ -850,6 +952,7 @@
 
     for (let i = 0; i < count; i += 1) {
       const a = nodes[i];
+      if (a === km.draggingNode || a.id === 'ODIN-RUNE-ROOT-FE-SYD') continue;
       const gx = Math.floor(a.x / cellSize);
       const gy = Math.floor(a.y / cellSize);
       for (let dxCell = -2; dxCell <= 2; dxCell += 1) {
@@ -869,41 +972,43 @@
             }
             if (d2 > 48000) continue;
             const dist = Math.sqrt(d2);
-            const minSep = a.radius + b.radius + 16;
-            const f = (repulsion / Math.max(d2, minSep * minSep)) * alpha * 0.45;
+            const minSep = a.radius + b.radius + 28;
+            const f = (repulsion / Math.max(d2, minSep * minSep)) * alpha * 0.65;
             a.vx += (dx / dist) * f;
             a.vy += (dy / dist) * f;
+            if (dist < minSep) {
+              const overlap = ((minSep - dist) / minSep) * 0.28;
+              a.x += (dx / dist) * overlap * 6;
+              a.y += (dy / dist) * overlap * 6;
+            }
           }
         }
       }
-      if (km.swarmMode && Number.isFinite(a.anchorX) && Number.isFinite(a.anchorY)) {
-        a.vx += (a.anchorX - a.x) * 0.028 * alpha;
-        a.vy += (a.anchorY - a.y) * 0.028 * alpha;
-      } else {
-        a.vx += -a.x * 0.018 * alpha;
-        a.vy += -a.y * 0.018 * alpha;
-      }
+      clampNodeToSectorForce(a, alpha);
     }
 
-    // Spring forces along active edges
+    // Spring forces along intra-limb edges
     for (let i = 0; i < km.filteredEdges.length; i += 1) {
       const e = km.filteredEdges[i];
       const s = km.simNodeById.get(e.source);
       const t = km.simNodeById.get(e.target);
       if (!s || !t) continue;
+      if (s.sectorId && t.sectorId && s.sectorId !== t.sectorId && s.id !== 'ODIN-RUNE-ROOT-FE-SYD' && t.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
+        continue;
+      }
       const dx = t.x - s.x;
       const dy = t.y - s.y;
       const dist = Math.sqrt(dx * dx + dy * dy) || 1;
       const restLen = e.kind === 'meronym' ? 68 : e.kind === 'whisper_link' ? 92 : e.kind === 'vault_link' ? 110 : 84;
-      const k = e.kind === 'vault_link' ? 0.055 : 0.042;
+      const k = e.kind === 'vault_link' ? 0.045 : 0.036;
       const stretch = (dist - restLen) * k * alpha;
       const fx = (dx / dist) * stretch;
       const fy = (dy / dist) * stretch;
-      if (s !== km.draggingNode) {
+      if (s !== km.draggingNode && s.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
         s.vx += fx;
         s.vy += fy;
       }
-      if (t !== km.draggingNode) {
+      if (t !== km.draggingNode && t.id !== 'ODIN-RUNE-ROOT-FE-SYD') {
         t.vx -= fx;
         t.vy -= fy;
       }
@@ -911,13 +1016,17 @@
 
     for (let i = 0; i < count; i += 1) {
       const n = nodes[i];
-      if (n === km.draggingNode) {
+      if (n === km.draggingNode || n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+        if (n.id === 'ODIN-RUNE-ROOT-FE-SYD') {
+          n.x = 0;
+          n.y = 0;
+        }
         n.vx = 0;
         n.vy = 0;
         continue;
       }
-      n.vx *= 0.82;
-      n.vy *= 0.82;
+      n.vx *= 0.8;
+      n.vy *= 0.8;
       const maxSpeed = 16;
       const sp = Math.sqrt(n.vx * n.vx + n.vy * n.vy);
       if (sp > maxSpeed) {
@@ -928,7 +1037,7 @@
       n.y += n.vy;
     }
 
-    km.alpha *= 0.985;
+    km.alpha *= 0.968;
   }
 
   function screenToWorld(clientX, clientY, canvas) {
@@ -997,6 +1106,21 @@
     return best;
   }
 
+  let lastZBadgeKey = '';
+  function computeZDepthPlane(zoom) {
+    return { level: 3, text: `Zoom: ${zoom.toFixed(2)}x`, cls: 'pill cyan' };
+  }
+
+  function updateZDepthHud(zInfo) {
+    if (zInfo.text === lastZBadgeKey) return;
+    lastZBadgeKey = zInfo.text;
+    const el = document.getElementById('kmap-kpi-zdepth');
+    if (el) {
+      el.textContent = zInfo.text;
+      el.className = zInfo.cls;
+    }
+  }
+
   function drawConstellationFrame(nowMs) {
     const canvas = document.getElementById('kmap-canvas');
     if (!canvas || km.lens !== 'constellation') return;
@@ -1014,6 +1138,24 @@
       fitToScreen();
     }
 
+    // Smooth camera fly-to easing
+    if (km.cameraTarget) {
+      const lerp = 0.16;
+      km.camera.x += (km.cameraTarget.x - km.camera.x) * lerp;
+      km.camera.y += (km.cameraTarget.y - km.camera.y) * lerp;
+      km.camera.zoom += (km.cameraTarget.zoom - km.camera.zoom) * lerp;
+      if (
+        Math.abs(km.cameraTarget.x - km.camera.x) < 1.2 &&
+        Math.abs(km.cameraTarget.y - km.camera.y) < 1.2 &&
+        Math.abs(km.cameraTarget.zoom - km.camera.zoom) < 0.015
+      ) {
+        km.camera.x = km.cameraTarget.x;
+        km.camera.y = km.cameraTarget.y;
+        km.camera.zoom = km.cameraTarget.zoom;
+        km.cameraTarget = null;
+      }
+    }
+
     stepPhysics();
     const dt = km.lastFrameMs ? Math.min(50, nowMs - km.lastFrameMs) : 16;
     km.lastFrameMs = nowMs;
@@ -1024,12 +1166,14 @@
       if (km.filteredNodes.length > 0) fitToScreen();
     }
 
+    const zInfo = computeZDepthPlane(km.camera.zoom);
+    updateZDepthHud(zInfo);
+
     const ctx = canvas.getContext('2d');
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle coordinate grid in world space
     ctx.translate(w / 2, h / 2);
     ctx.scale(km.camera.zoom, km.camera.zoom);
     ctx.translate(-km.camera.x, -km.camera.y);
@@ -1051,15 +1195,80 @@
       }
     }
 
+    // 1. Optional Fractal Z-Axis Astrolabe Rings & Yggdrasil Limb Guides
+    if (km.showAstrolabeGrid) {
+      const zRings = [
+        { r: 230, tag: 'Z1' },
+        { r: 480, tag: 'Z2' },
+        { r: 780, tag: 'Z3' },
+      ];
+      const invSqrtZoom = 1 / Math.sqrt(Math.max(0.08, km.camera.zoom));
+      ctx.save();
+      for (const zr of zRings) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+        ctx.lineWidth = 1 * invSqrtZoom;
+        ctx.setLineDash([6 * invSqrtZoom, 10 * invSqrtZoom]);
+        ctx.beginPath();
+        ctx.arc(0, 0, zr.r, 0, Math.PI * 2);
+        ctx.stroke();
+        if (km.camera.zoom >= 0.2) {
+          ctx.setLineDash([]);
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+          ctx.font = `600 ${Math.max(9, 10 * invSqrtZoom)}px ui-monospace, monospace`;
+          ctx.textAlign = 'center';
+          ctx.fillText(zr.tag, 0, -zr.r - 4);
+        }
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // 2. Organic Yggdrasil Dendritic Limbs radiating from Odin Core (0, 0) to every Sector
+      if (km.sectors.length > 0) {
+        ctx.save();
+        for (const sec of km.sectors) {
+          ctx.strokeStyle = sec.color;
+          ctx.globalAlpha = km.hoveredSwarmId === sec.id ? 0.56 : 0.2;
+          ctx.lineWidth = (km.hoveredSwarmId === sec.id ? 3.8 : 2.2) * invSqrtZoom;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.quadraticCurveTo(sec.ctrlX, sec.ctrlY, sec.hubX, sec.hubY);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     const macroMode = isMacroHullMode();
     km.renderedHulls = [];
     const hullCentersBySwarm = new Map();
+
+    // Auto-stream or reveal macro clusters progressively when user zooms down into Z2/Z3
+    if (macroMode && km.camera.zoom >= 0.68 && nowMs > km.autoExpandCooldownMs) {
+      const innerMinX = km.camera.x - (w * 0.42) / km.camera.zoom;
+      const innerMaxX = km.camera.x + (w * 0.42) / km.camera.zoom;
+      const innerMinY = km.camera.y - (h * 0.42) / km.camera.zoom;
+      const innerMaxY = km.camera.y + (h * 0.42) / km.camera.zoom;
+      for (const sec of km.sectors) {
+        if (!km.expandedSwarmIds.has(sec.id) && !km.expandingSwarmIds.has(sec.id)) {
+          if (sec.hubX >= innerMinX && sec.hubX <= innerMaxX && sec.hubY >= innerMinY && sec.hubY <= innerMaxY) {
+            km.expandedSwarmIds.add(sec.id);
+            if (km.data?.summary?.capped) {
+              km.autoExpandCooldownMs = nowMs + 1200;
+              expandClusterRemote(sec.id);
+              break;
+            } else {
+              km.autoExpandCooldownMs = nowMs + 120;
+            }
+          }
+        }
+      }
+    }
 
     if (macroMode) {
       const liveGroups = new Map();
       for (let i = 0; i < km.filteredNodes.length; i += 1) {
         const n = km.filteredNodes[i];
-        const swId = n.swarmId || `swarm:sig:${n.sig}`;
+        const swId = n.swarmId || n.sectorId || `swarm:sig:${n.sig}`;
         let grp = liveGroups.get(swId);
         if (!grp) {
           grp = { count: 0, connected: 0, sumX: 0, sumY: 0 };
@@ -1074,9 +1283,10 @@
       for (const cl of km.swarmClusters) {
         const grp = liveGroups.get(cl.id);
         if (!grp || grp.count === 0) continue;
-        const cx = (cl.anchorX * 0.45) + (grp.sumX / grp.count) * 0.55;
-        const cy = (cl.anchorY * 0.45) + (grp.sumY / grp.count) * 0.55;
-        const hullR = Math.max(54, Math.min(250, (cl.wellRadius || 100) * 0.92));
+        const sec = km.sectorById.get(cl.id);
+        const cx = sec ? sec.hubX : (cl.anchorX * 0.45) + (grp.sumX / grp.count) * 0.55;
+        const cy = sec ? sec.hubY : (cl.anchorY * 0.45) + (grp.sumY / grp.count) * 0.55;
+        const hullR = Math.max(48, Math.min(185, (sec ? sec.outerR * 0.22 : (cl.wellRadius || 100) * 0.85)));
         hullCentersBySwarm.set(cl.id, { cl, grp, cx, cy, hullR });
       }
 
@@ -1095,41 +1305,46 @@
 
         ctx.save();
         ctx.strokeStyle = col;
-        ctx.globalAlpha = 0.28 + Math.min(0.45, Math.log2(b.weight + 1) * 0.1);
-        ctx.lineWidth = (1.3 + Math.min(5, Math.log2(b.weight + 1) * 1.15)) / Math.sqrt(km.camera.zoom);
+        ctx.globalAlpha = 0.24 + Math.min(0.4, Math.log2(b.weight + 1) * 0.09);
+        ctx.lineWidth = (1.2 + Math.min(4.2, Math.log2(b.weight + 1) * 1.05)) / Math.sqrt(km.camera.zoom);
         ctx.beginPath();
         ctx.moveTo(sH.cx, sH.cy);
         ctx.quadraticCurveTo(cx, cy, tH.cx, tH.cy);
         ctx.stroke();
 
-        if (km.animateFlow && i < 24) {
+        if (km.animateFlow && i < 20) {
           const ptT = (km.packetPhase + (i % 7) * 0.13) % 1;
           const inv = 1 - ptT;
           const dotX = inv * inv * sH.cx + 2 * inv * ptT * cx + ptT * ptT * tH.cx;
           const dotY = inv * inv * sH.cy + 2 * inv * ptT * cy + ptT * ptT * tH.cy;
-          ctx.globalAlpha = 0.85;
+          ctx.globalAlpha = 0.8;
           ctx.fillStyle = '#fde68a';
           ctx.beginPath();
-          ctx.arc(dotX, dotY, 2.8 / Math.sqrt(km.camera.zoom), 0, Math.PI * 2);
+          ctx.arc(dotX, dotY, 2.5 / Math.sqrt(km.camera.zoom), 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.restore();
       }
+    }
 
-      // Draw live swarm member star-points inside collapsed clusters (60 FPS batch fillRect)
-      const invZoomDot = Math.max(2.2, 2.6 / Math.sqrt(km.camera.zoom));
+    // 3. Batch Star-Field Points (60 FPS fast pass for collapsed macro clusters)
+    if (macroMode) {
+      const invZoomDot = Math.max(2.0, 2.5 / Math.sqrt(km.camera.zoom));
       for (let i = 0; i < km.filteredNodes.length; i += 1) {
         const n = km.filteredNodes[i];
-        const swId = n.swarmId || `swarm:sig:${n.sig}`;
+        const swId = n.swarmId || n.sectorId || `swarm:sig:${n.sig}`;
         if (km.expandedSwarmIds.has(swId)) continue;
         if (!inViewport(n.x, n.y, 20)) continue;
         ctx.fillStyle = colorForNode(n);
-        ctx.globalAlpha = n.swarmRole === 'fringe' ? 0.42 : 0.72;
+        ctx.globalAlpha = n.swarmRole === 'fringe' ? 0.44 : 0.72;
         ctx.fillRect(n.x - invZoomDot * 0.5, n.y - invZoomDot * 0.5, invZoomDot, invZoomDot);
       }
       ctx.globalAlpha = 1;
+    }
 
-      // Draw Swarm Hull rings & labels for collapsed clusters
+    // 4. Macro Canopy Badges (fade smoothly as Z zooms below 0.65)
+    if (macroMode && km.camera.zoom < 0.72) {
+      const canopyFade = km.camera.zoom < 0.5 ? 1 : Math.max(0.12, (0.72 - km.camera.zoom) / 0.22);
       for (const [swId, hInfo] of hullCentersBySwarm.entries()) {
         if (km.expandedSwarmIds.has(swId)) continue;
         const { cl, grp, cx, cy, hullR } = hInfo;
@@ -1138,366 +1353,526 @@
 
         const isSourceBox = cl.kind === 'source_box';
         const isHovered = km.hoveredSwarmId === swId;
-        const col = categoryColor(cl.dominantCategory || cl.dominantSig);
         const col = isSourceBox ? '#f59e0b' : categoryColor(cl.dominantCategory || cl.dominantSig);
         const connRatio = grp.count > 0 ? grp.connected / grp.count : 0;
 
         ctx.save();
-        ctx.fillStyle = col;
-        ctx.globalAlpha = isHovered ? 0.19 : 0.09;
-        ctx.beginPath();
-        ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
-        ctx.fill();
         if (isSourceBox) {
-          const boxW = hullR * 2.05;
-          const boxH = hullR * 1.55;
+          const boxW = hullR * 1.95;
+          const boxH = hullR * 1.45;
           const bx = cx - boxW / 2;
           const by = cy - boxH / 2;
-          const rad = Math.min(24, hullR * 0.22);
+          const rad = Math.min(22, hullR * 0.22);
           ctx.fillStyle = col;
-          ctx.globalAlpha = isHovered ? 0.2 : 0.11;
+          ctx.globalAlpha = (isHovered ? 0.2 : 0.1) * canopyFade;
           ctx.beginPath();
-          if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(bx, by, boxW, boxH, rad);
-          } else {
-            ctx.rect(bx, by, boxW, boxH);
-          }
+          if (typeof ctx.roundRect === 'function') ctx.roundRect(bx, by, boxW, boxH, rad);
+          else ctx.rect(bx, by, boxW, boxH);
+          ctx.fill();
+
+          ctx.strokeStyle = isHovered ? '#fde68a' : '#f59e0b';
+          ctx.globalAlpha = (isHovered ? 0.96 : 0.76) * canopyFade;
+          ctx.lineWidth = (isHovered ? 3.0 : 2.0) / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          if (typeof ctx.roundRect === 'function') ctx.roundRect(bx, by, boxW, boxH, rad);
+          else ctx.rect(bx, by, boxW, boxH);
+          ctx.stroke();
+
+          const badgeFontPx = Math.min(hullR * 0.2, Math.max(8, 9 / Math.sqrt(Math.max(0.2, km.camera.zoom))));
+          ctx.font = `700 ${badgeFontPx}px ui-monospace, monospace`;
+          const badgeW = ctx.measureText('SOURCE BOX').width + 14;
+          const badgeH = badgeFontPx + 6;
+          ctx.fillStyle = '#d97706';
+          ctx.globalAlpha = 0.94 * canopyFade;
+          ctx.fillRect(cx - badgeW / 2, by - badgeH / 2, badgeW, badgeH);
+          ctx.fillStyle = '#090d16';
+          ctx.textAlign = 'center';
+          ctx.fillText('SOURCE BOX', cx, by + badgeFontPx * 0.35);
+        } else {
+          ctx.fillStyle = col;
+          ctx.globalAlpha = (isHovered ? 0.18 : 0.08) * canopyFade;
+          ctx.beginPath();
+          ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
           ctx.fill();
 
           ctx.strokeStyle = isHovered ? '#ffffff' : col;
-          ctx.globalAlpha = isHovered ? 0.92 : 0.56;
+          ctx.globalAlpha = (isHovered ? 0.9 : 0.52) * canopyFade;
           ctx.lineWidth = (isHovered ? 2.6 : 1.4) / Math.sqrt(km.camera.zoom);
           ctx.beginPath();
           ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.strokeStyle = isHovered ? '#fde68a' : '#f59e0b';
-          ctx.globalAlpha = isHovered ? 0.96 : 0.78;
-          ctx.lineWidth = (isHovered ? 3.2 : 2.1) / Math.sqrt(km.camera.zoom);
-          ctx.beginPath();
-          if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(bx, by, boxW, boxH, rad);
-          } else {
-            ctx.rect(bx, by, boxW, boxH);
-          }
-          ctx.stroke();
 
           if (connRatio > 0) {
             ctx.strokeStyle = '#10b981';
-            ctx.globalAlpha = 0.88;
-            ctx.lineWidth = 2.6 / Math.sqrt(km.camera.zoom);
-            // Top SOURCE BOX header pill badge
-            const badgeFontPx = Math.max(8, 9 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
-            ctx.font = `700 ${badgeFontPx}px ui-monospace, monospace`;
-            const badgeW = ctx.measureText('SOURCE BOX').width + 14;
-            const badgeH = badgeFontPx + 6;
-            ctx.fillStyle = '#d97706';
-            ctx.globalAlpha = 0.95;
-            ctx.fillRect(cx - badgeW / 2, by - badgeH / 2, badgeW, badgeH);
-            ctx.fillStyle = '#090d16';
-            ctx.textAlign = 'center';
-            ctx.fillText('SOURCE BOX', cx, by + badgeFontPx * 0.35);
-          } else {
-            ctx.fillStyle = col;
-            ctx.globalAlpha = isHovered ? 0.19 : 0.09;
+            ctx.globalAlpha = 0.82 * canopyFade;
+            ctx.lineWidth = 2.4 / Math.sqrt(km.camera.zoom);
             ctx.beginPath();
             ctx.arc(cx, cy, hullR + 4 / km.camera.zoom, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * connRatio);
-            ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.strokeStyle = isHovered ? '#ffffff' : col;
-            ctx.globalAlpha = isHovered ? 0.92 : 0.56;
-            ctx.lineWidth = (isHovered ? 2.6 : 1.4) / Math.sqrt(km.camera.zoom);
-            ctx.beginPath();
-            ctx.arc(cx, cy, hullR, 0, Math.PI * 2);
             ctx.stroke();
+          }
+        }
 
-            if (connRatio > 0) {
-              ctx.strokeStyle = '#10b981';
-              ctx.globalAlpha = 0.88;
-              ctx.lineWidth = 2.6 / Math.sqrt(km.camera.zoom);
-              ctx.beginPath();
-              ctx.arc(cx, cy, hullR + 4 / km.camera.zoom, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * connRatio);
-              ctx.stroke();
+        const fontPx = Math.max(10.5, 12.2 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
+        const subFontPx = Math.max(8.5, 9.5 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
+        ctx.globalAlpha = 0.95 * canopyFade;
+        ctx.font = `700 ${fontPx}px Inter, system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(6, 9, 15, 0.92)';
+        ctx.fillText(cl.label, cx + 1, cy - 2);
+        ctx.fillStyle = isHovered ? '#fde68a' : '#f8fafc';
+        ctx.fillText(cl.label, cx, cy - 3);
+
+        ctx.font = `600 ${subFontPx}px ui-monospace, monospace`;
+        const clusterTotal = Math.max(grp.count, cl.memberCount || 0);
+        const subText = km.expandingSwarmIds.has(swId)
+          ? 'Expanding limb…'
+          : `${clusterTotal} • ${grp.connected} linked`;
+        ctx.fillStyle = 'rgba(6, 9, 15, 0.9)';
+        ctx.fillText(subText, cx + 1, cy + subFontPx + 3);
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(subText, cx, cy + subFontPx + 2);
+        ctx.restore();
+      }
+    }
+
+    const shouldRenderFullEdge = (e) => {
+      const sNode = km.simNodeById.get(e.source);
+      const tNode = km.simNodeById.get(e.target);
+      if (!sNode || !tNode) return false;
+      if (km.pathEdgeKeys.has(`${e.source}::${e.target}`) || (activeFocusId && (e.source === activeFocusId || e.target === activeFocusId))) {
+        return true;
+      }
+      if (!macroMode) {
+        if ((sNode.zDepth || 2) > zInfo.level + 1 && (tNode.zDepth || 2) > zInfo.level + 1) return false;
+        return true;
+      }
+      return km.expandedSwarmIds.has(sNode.swarmId) || km.expandedSwarmIds.has(tNode.swarmId);
+    };
+
+    // 5. Draw Active Viewport Edges (culled to viewport & Z-plane)
+    for (let i = 0; i < km.filteredEdges.length; i += 1) {
+      const e = km.filteredEdges[i];
+      if (!shouldRenderFullEdge(e)) continue;
+      const s = km.simNodeById.get(e.source);
+      const t = km.simNodeById.get(e.target);
+      if (!s || !t) continue;
+      if (!inViewport(s.x, s.y, 40) && !inViewport(t.x, t.y, 40)) continue;
+      const onPath = km.pathEdgeKeys.has(`${e.source}::${e.target}`);
+      const isFocused = activeFocusId && (e.source === activeFocusId || e.target === activeFocusId);
+      const baseColor = AXIS_COLORS[e.axis] || '#64748b';
+
+      let alpha = activeFocusId ? (isFocused ? 0.92 : 0.1) : 0.38;
+      if (onPath) alpha = 0.98;
+
+      const dx = t.x - s.x;
+      const dy = t.y - s.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const curveOffset = Math.min(20, dist * 0.08);
+      const cx = (s.x + t.x) / 2 + nx * curveOffset;
+      const cy = (s.y + t.y) / 2 + ny * curveOffset;
+
+      ctx.save();
+      ctx.strokeStyle = onPath ? '#fde047' : baseColor;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = onPath ? 2.8 / Math.sqrt(km.camera.zoom) : isFocused ? 1.9 : 1.05;
+      if (e.kind === 'whisper_link' || e.isSecret) {
+        ctx.setLineDash([4, 4]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.quadraticCurveTo(cx, cy, t.x, t.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const arrowT = 0.84;
+      const px = (1 - arrowT) * (1 - arrowT) * s.x + 2 * (1 - arrowT) * arrowT * cx + arrowT * arrowT * t.x;
+      const py = (1 - arrowT) * (1 - arrowT) * s.y + 2 * (1 - arrowT) * arrowT * cy + arrowT * arrowT * t.y;
+      const tx = 2 * (1 - arrowT) * (cx - s.x) + 2 * arrowT * (t.x - cx);
+      const ty = 2 * (1 - arrowT) * (cy - s.y) + 2 * arrowT * (t.y - cy);
+      const ang = Math.atan2(ty, tx);
+      const arrowLen = onPath ? 7 : 5;
+      ctx.fillStyle = onPath ? '#fde047' : baseColor;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px - arrowLen * Math.cos(ang - 0.45), py - arrowLen * Math.sin(ang - 0.45));
+      ctx.lineTo(px - arrowLen * Math.cos(ang + 0.45), py - arrowLen * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fill();
+
+      if ((isFocused || onPath) && km.camera.zoom > 0.48) {
+        ctx.globalAlpha = 0.9;
+        ctx.font = `600 ${Math.max(8, 9.5 / Math.sqrt(km.camera.zoom))}px ui-monospace, monospace`;
+        ctx.fillStyle = onPath ? '#fef08a' : '#cbd5e1';
+        ctx.textAlign = 'center';
+        ctx.fillText(e.relation, cx, cy - 3);
+      }
+
+      if (km.animateFlow && (isFocused || onPath)) {
+        const ptT = (km.packetPhase + (i % 5) * 0.17) % 1;
+        const inv = 1 - ptT;
+        const dotX = inv * inv * s.x + 2 * inv * ptT * cx + ptT * ptT * t.x;
+        const dotY = inv * inv * s.y + 2 * inv * ptT * cy + ptT * ptT * t.y;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = onPath ? '#fef08a' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, onPath ? 3.2 : 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 6. Odin Core Center Emblem at (0, 0)
+    const coreBreath = (Math.sin(nowMs * 0.0022) + 1) * 0.5;
+    if (inViewport(0, 0, 55)) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(245, 184, 65, 0.35)';
+      ctx.lineWidth = 1.6 / Math.sqrt(km.camera.zoom);
+      ctx.beginPath();
+      ctx.arc(0, 0, 28 + coreBreath * 5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.3)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 38, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7. Collect Viewport Detail Nodes + Progressive Non-Overlapping Labels
+    const pulseAmt = (Math.sin(nowMs * 0.005) + 1) * 0.5;
+    const rawDetailNodes = [];
+    for (let i = 0; i < km.filteredNodes.length; i += 1) {
+      const node = km.filteredNodes[i];
+      if (!inViewport(node.x, node.y, node.radius + 16)) continue;
+      const swId = node.swarmId || node.sectorId || `swarm:sig:${node.sig}`;
+      const isForcePinned =
+        node.id === km.selectedNodeId ||
+        node.id === km.hoveredNodeId ||
+        km.pathNodeIds.has(node.id) ||
+        neighborSet.has(node.id) ||
+        node.id === 'ODIN-RUNE-ROOT-FE-SYD';
+      if (macroMode && !km.expandedSwarmIds.has(swId) && !isForcePinned) continue;
+      rawDetailNodes.push(node);
+    }
+
+    const modelApi = window.OdinLiveGraphModel;
+    const detailNodes =
+      rawDetailNodes.length > km.maxVisibleNodes && modelApi?.selectCappedVisibleNodes
+        ? modelApi.selectCappedVisibleNodes(rawDetailNodes, {
+          maxVisibleNodes: km.maxVisibleNodes,
+          collapseThreshold: km.collapseThreshold,
+          expandedClusterIds: km.expandedSwarmIds,
+          focusNodeIds: neighborSet,
+        }).visibleNodes
+        : rawDetailNodes;
+
+    const labelBudgetIds = new Set();
+    if (km.showLabels) {
+      const maxAutoLabels = km.camera.zoom >= 1.25 ? 95 : km.camera.zoom >= 0.7 ? 52 : 24;
+      const ranked = detailNodes
+        .slice()
+        .sort(
+          (a, b) =>
+            ((b.id === 'ODIN-RUNE-ROOT-FE-SYD' ? 500 : b.swarmRole === 'hub' ? 80 : 0) + (b.degree || 0) * 3 + (b.kind === 'hybrid' ? 12 : 0)) -
+            ((a.id === 'ODIN-RUNE-ROOT-FE-SYD' ? 500 : a.swarmRole === 'hub' ? 80 : 0) + (a.degree || 0) * 3 + (a.kind === 'hybrid' ? 12 : 0)),
+        );
+      for (let i = 0; i < ranked.length && i < maxAutoLabels; i += 1) {
+        labelBudgetIds.add(ranked[i].id);
+      }
+    }
+    const placedLabelBoxes = [];
+
+    for (let i = 0; i < detailNodes.length; i += 1) {
+      const node = detailNodes[i];
+      const isSelected = node.id === km.selectedNodeId;
+      const isHovered = node.id === km.hoveredNodeId;
+      const onPath = km.pathNodeIds.has(node.id);
+      const isDimmed = activeFocusId && !neighborSet.has(node.id) && !onPath;
+      const col = colorForNode(node);
+
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.18 : 1;
+
+      if (detailNodes.length <= 450 && (node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
+        ctx.save();
+        ctx.strokeStyle = '#fb923c';
+        ctx.globalAlpha = isDimmed ? 0.12 : 0.35 + pulseAmt * 0.45;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 3.5 + pulseAmt * 2.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (node.boundaryState === 'sealed' || node.boundaryState === 'isolated') {
+        ctx.save();
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([3, 2.5]);
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (node._bornAtMs && nowMs - node._bornAtMs < 1800) {
+        const life = 1 - (nowMs - node._bornAtMs) / 1800;
+        ctx.save();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.globalAlpha = Math.max(0.08, life * 0.8);
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, node.radius + 4 + (1 - life) * 7, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawNodeShape(ctx, node, node.radius);
+      ctx.fillStyle = '#0b1220';
+      ctx.fill();
+      ctx.fillStyle = col;
+      ctx.globalAlpha = isDimmed ? 0.15 : node.kind === 'synset' ? 0.82 : 0.94;
+      ctx.fill();
+
+      ctx.globalAlpha = isDimmed ? 0.2 : 1;
+      ctx.lineWidth = isSelected || isHovered || onPath ? 2.6 : node.kind === 'hybrid' ? 2.2 : 1.3;
+      ctx.strokeStyle = onPath
+        ? '#fde047'
+        : isSelected || isHovered
+          ? '#ffffff'
+          : node.kind === 'hybrid'
+            ? '#f5b841'
+            : '#0f172a';
+      ctx.stroke();
+
+      const shouldLabel =
+        isSelected ||
+        isHovered ||
+        onPath ||
+        neighborSet.has(node.id) ||
+        labelBudgetIds.has(node.id);
+      if (shouldLabel && km.showLabels) {
+        const label = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
+        const fontPx = Math.max(9, 10.5 / Math.sqrt(Math.max(0.55, km.camera.zoom)));
+        ctx.font = `${isSelected || node.kind !== 'synset' ? '700' : '500'} ${fontPx}px Inter, system-ui, sans-serif`;
+        const textW = ctx.measureText(label).width + 8;
+        const lx = node.x;
+        const ly = node.y + node.radius + 11;
+        const lBox = { x1: lx - textW * 0.5, y1: ly - fontPx, x2: lx + textW * 0.5, y2: ly + 3 };
+        const alwaysShow = isSelected || isHovered || onPath || node.id === 'ODIN-RUNE-ROOT-FE-SYD';
+        let overlaps = false;
+        if (!alwaysShow) {
+          for (let b = 0; b < placedLabelBoxes.length; b += 1) {
+            const p = placedLabelBoxes[b];
+            if (lBox.x1 < p.x2 && lBox.x2 > p.x1 && lBox.y1 < p.y2 && lBox.y2 > p.y1) {
+              overlaps = true;
+              break;
             }
           }
-
-          const fontPx = Math.max(10.5, 12.5 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
-          const subFontPx = Math.max(8.5, 9.5 / Math.sqrt(Math.max(0.2, km.camera.zoom)));
-          ctx.globalAlpha = 0.96;
-          ctx.font = `700 ${fontPx}px Inter, system-ui, sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.fillStyle = 'rgba(6, 9, 15, 0.92)';
-          ctx.fillText(cl.label, cx + 1, cy - 2);
-          ctx.fillStyle = isHovered ? '#fde68a' : '#f8fafc';
-          ctx.fillText(cl.label, cx, cy - 3);
-
-          ctx.font = `600 ${subFontPx}px ui-monospace, monospace`;
-          const clusterTotal = Math.max(grp.count, cl.memberCount || 0);
-          const subText = km.expandingSwarmIds.has(swId)
-            ? 'Expanding cluster…'
-            : `${clusterTotal} • ${grp.connected} linked`;
-          ctx.fillStyle = 'rgba(6, 9, 15, 0.9)';
-          ctx.fillText(subText, cx + 1, cy + subFontPx + 3);
-          ctx.fillStyle = '#94a3b8';
-          ctx.fillText(subText, cx, cy + subFontPx + 2);
-          ctx.restore();
         }
-      }
-
-      const shouldRenderFullEdge = (e) => {
-        if (!macroMode) return true;
-        const sNode = km.simNodeById.get(e.source);
-        const tNode = km.simNodeById.get(e.target);
-        if (!sNode || !tNode) return false;
-        if (km.expandedSwarmIds.has(sNode.swarmId) || km.expandedSwarmIds.has(tNode.swarmId)) return true;
-        return (
-          km.pathEdgeKeys.has(`${e.source}::${e.target}`) ||
-          (activeFocusId && (e.source === activeFocusId || e.target === activeFocusId))
-        );
-      };
-
-      // Draw Edges (culled to viewport)
-      for (let i = 0; i < km.filteredEdges.length; i += 1) {
-        const e = km.filteredEdges[i];
-        if (!shouldRenderFullEdge(e)) continue;
-        const s = km.simNodeById.get(e.source);
-        const t = km.simNodeById.get(e.target);
-        if (!s || !t) continue;
-        if (!inViewport(s.x, s.y, 40) && !inViewport(t.x, t.y, 40)) continue;
-        const onPath = km.pathEdgeKeys.has(`${e.source}::${e.target}`);
-        const isFocused = activeFocusId && (e.source === activeFocusId || e.target === activeFocusId);
-        const baseColor = AXIS_COLORS[e.axis] || '#64748b';
-
-        let alpha = activeFocusId ? (isFocused ? 0.92 : 0.1) : 0.42;
-        if (onPath) alpha = 0.98;
-
-        const dx = t.x - s.x;
-        const dy = t.y - s.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const nx = -dy / dist;
-        const ny = dx / dist;
-        const curveOffset = Math.min(20, dist * 0.08);
-        const cx = (s.x + t.x) / 2 + nx * curveOffset;
-        const cy = (s.y + t.y) / 2 + ny * curveOffset;
-
-        ctx.save();
-        ctx.strokeStyle = onPath ? '#fde047' : baseColor;
-        ctx.globalAlpha = alpha;
-        ctx.lineWidth = onPath ? 2.8 / Math.sqrt(km.camera.zoom) : isFocused ? 1.9 : 1.1;
-        if (e.kind === 'whisper_link' || e.isSecret) {
-          ctx.setLineDash([4, 4]);
-        }
-        ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.quadraticCurveTo(cx, cy, t.x, t.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Directional arrowhead near target node
-        const arrowT = 0.84;
-        const px = (1 - arrowT) * (1 - arrowT) * s.x + 2 * (1 - arrowT) * arrowT * cx + arrowT * arrowT * t.x;
-        const py = (1 - arrowT) * (1 - arrowT) * s.y + 2 * (1 - arrowT) * arrowT * cy + arrowT * arrowT * t.y;
-        const tx = 2 * (1 - arrowT) * (cx - s.x) + 2 * arrowT * (t.x - cx);
-        const ty = 2 * (1 - arrowT) * (cy - s.y) + 2 * arrowT * (t.y - cy);
-        const ang = Math.atan2(ty, tx);
-        const arrowLen = onPath ? 7 : 5;
-        ctx.fillStyle = onPath ? '#fde047' : baseColor;
-        ctx.beginPath();
-        ctx.moveTo(px, py);
-        ctx.lineTo(px - arrowLen * Math.cos(ang - 0.45), py - arrowLen * Math.sin(ang - 0.45));
-        ctx.lineTo(px - arrowLen * Math.cos(ang + 0.45), py - arrowLen * Math.sin(ang + 0.45));
-        ctx.closePath();
-        ctx.fill();
-
-        // Edge label for selected focus or shortest path
-        if ((isFocused || onPath) && km.camera.zoom > 0.48) {
-          ctx.globalAlpha = 0.9;
-          ctx.font = `600 ${Math.max(8, 9.5 / Math.sqrt(km.camera.zoom))}px ui-monospace, monospace`;
-          ctx.fillStyle = onPath ? '#fef08a' : '#cbd5e1';
-          ctx.textAlign = 'center';
-          ctx.fillText(e.relation, cx, cy - 3);
-        }
-
-        // Animated light packet along active or shortest-path edges
-        if (km.animateFlow && (isFocused || onPath)) {
-          const ptT = (km.packetPhase + (i % 5) * 0.17) % 1;
-          const inv = 1 - ptT;
-          const dotX = inv * inv * s.x + 2 * inv * ptT * cx + ptT * ptT * t.x;
-          const dotY = inv * inv * s.y + 2 * inv * ptT * cy + ptT * ptT * t.y;
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = onPath ? '#fef08a' : '#ffffff';
-          ctx.beginPath();
-          ctx.arc(dotX, dotY, onPath ? 3.2 : 2.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-
-      // Collect viewport nodes & compute bounded newest/most-connected detail budget
-      const pulseAmt = (Math.sin(nowMs * 0.005) + 1) * 0.5;
-      const rawDetailNodes = [];
-      for (let i = 0; i < km.filteredNodes.length; i += 1) {
-        const node = km.filteredNodes[i];
-        if (!inViewport(node.x, node.y, node.radius + 16)) continue;
-        if (
-          macroMode &&
-          !km.expandedSwarmIds.has(node.swarmId) &&
-          node.id !== km.selectedNodeId &&
-          node.id !== km.hoveredNodeId &&
-          !km.pathNodeIds.has(node.id) &&
-          !neighborSet.has(node.id) &&
-          node.id !== 'ODIN-RUNE-ROOT-FE-SYD'
-        ) {
-          continue;
-        }
-        rawDetailNodes.push(node);
-      }
-      const modelApi = window.OdinLiveGraphModel;
-      const detailNodes =
-        rawDetailNodes.length > km.maxVisibleNodes && modelApi?.selectCappedVisibleNodes
-          ? modelApi.selectCappedVisibleNodes(rawDetailNodes, {
-            maxVisibleNodes: km.maxVisibleNodes,
-            collapseThreshold: km.collapseThreshold,
-            expandedClusterIds: km.expandedSwarmIds,
-            focusNodeIds: neighborSet,
-          }).visibleNodes
-          : rawDetailNodes;
-
-      const labelBudgetIds = new Set();
-      if (km.showLabels) {
-        if (detailNodes.length <= 45) {
-          for (const n of detailNodes) labelBudgetIds.add(n.id);
-        } else {
-          const maxAutoLabels = km.camera.zoom >= 1.1 ? 85 : 42;
-          const ranked = detailNodes
-            .slice()
-            .sort(
-              (a, b) =>
-                ((b.degree || 0) * 3 + (b.swarmRole === 'hub' ? 10 : 0) + (b.kind === 'hybrid' ? 4 : 0)) -
-                ((a.degree || 0) * 3 + (a.swarmRole === 'hub' ? 10 : 0) + (a.kind === 'hybrid' ? 4 : 0)),
-            );
-          for (let i = 0; i < ranked.length && i < maxAutoLabels; i += 1) {
-            labelBudgetIds.add(ranked[i].id);
-          }
-        }
-      }
-
-      for (let i = 0; i < detailNodes.length; i += 1) {
-        const node = detailNodes[i];
-        const isSelected = node.id === km.selectedNodeId;
-        const isHovered = node.id === km.hoveredNodeId;
-        const onPath = km.pathNodeIds.has(node.id);
-        const isDimmed = activeFocusId && !neighborSet.has(node.id) && !onPath;
-        const col = colorForNode(node);
-
-        ctx.save();
-        ctx.globalAlpha = isDimmed ? 0.18 : 1;
-
-        // Epistemic whisper curiosity pulse ring (skip rings when >450 detail nodes visible)
-        if (detailNodes.length <= 450 && (node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
-          ctx.save();
-          ctx.strokeStyle = '#fb923c';
-          ctx.globalAlpha = isDimmed ? 0.12 : 0.35 + pulseAmt * 0.45;
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.arc(node.x, node.y, node.radius + 3.5 + pulseAmt * 2.5, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Heimdall sealed/isolated dashed shield ring
-        if (node.boundaryState === 'sealed' || node.boundaryState === 'isolated') {
-          ctx.save();
-          ctx.strokeStyle = '#ef4444';
-          ctx.lineWidth = 1.6;
-          ctx.setLineDash([3, 2.5]);
-          ctx.beginPath();
-          ctx.arc(node.x, node.y, node.radius + 5, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Live-streamed node arrival glow
-        if (node._bornAtMs && nowMs - node._bornAtMs < 1800) {
-          const life = 1 - (nowMs - node._bornAtMs) / 1800;
-          ctx.save();
-          ctx.strokeStyle = '#22d3ee';
-          ctx.globalAlpha = Math.max(0.08, life * 0.8);
-          ctx.lineWidth = 2.2;
-          ctx.beginPath();
-          ctx.arc(node.x, node.y, node.radius + 4 + (1 - life) * 7, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Main fill
-        drawNodeShape(ctx, node, node.radius);
-        ctx.fillStyle = '#0b1220';
-        ctx.fill();
-        ctx.fillStyle = col;
-        ctx.globalAlpha = isDimmed ? 0.15 : node.kind === 'synset' ? 0.82 : 0.94;
-        ctx.fill();
-
-        ctx.globalAlpha = isDimmed ? 0.2 : 1;
-        ctx.lineWidth = isSelected || isHovered || onPath ? 2.6 : node.kind === 'hybrid' ? 2.2 : 1.3;
-        ctx.strokeStyle = onPath
-          ? '#fde047'
-          : isSelected || isHovered
-            ? '#ffffff'
-            : node.kind === 'hybrid'
-              ? '#f5b841'
-              : '#0f172a';
-        ctx.stroke();
-
-        // Label (focused/selected/path/neighbors or bounded top-degree budget)
-        const shouldLabel =
-          isSelected ||
-          isHovered ||
-          onPath ||
-          neighborSet.has(node.id) ||
-          labelBudgetIds.has(node.id);
-        if (shouldLabel && km.showLabels) {
-          const label = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
-          ctx.font = `${isSelected || node.kind !== 'synset' ? '700' : '500'} ${Math.max(9, 10.5 / Math.sqrt(Math.max(0.55, km.camera.zoom)))}px Inter, system-ui, sans-serif`;
+        if (!overlaps) {
+          placedLabelBoxes.push(lBox);
           ctx.textAlign = 'center';
           ctx.fillStyle = 'rgba(6, 9, 15, 0.85)';
-          ctx.fillText(label, node.x + 0.8, node.y + node.radius + 11.8);
+          ctx.fillText(label, lx + 0.8, ly + 0.8);
           ctx.fillStyle = isSelected || onPath ? '#fde68a' : node.kind === 'frontier' ? '#fed7aa' : '#e2e8f0';
-          ctx.fillText(label, node.x, node.y + node.radius + 11);
+          ctx.fillText(label, lx, ly);
         }
-
-        ctx.restore();
       }
 
       ctx.restore();
     }
 
-    function stopAnimationLoop() {
-      if (km.rafId) {
-        cancelAnimationFrame(km.rafId);
-        km.rafId = 0;
+    // 8. Minimalist Pooled Multi-Organ Thinking FX (<= 24 active)
+    if (km.thinkingFx.length > 0) {
+      const survivors = [];
+      for (const fx of km.thinkingFx) {
+        const elapsed = nowMs - fx.createdMs;
+        if (elapsed >= fx.durationMs) continue;
+        survivors.push(fx);
+        const t = Math.max(0, Math.min(1, elapsed / fx.durationMs));
+        const fade = 1 - t;
+
+        ctx.save();
+        if (fx.kind === 'sleep') {
+          ctx.strokeStyle = '#10b981';
+          ctx.globalAlpha = fade * 0.55;
+          ctx.lineWidth = 3 / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          ctx.arc(0, 0, Math.max(40, t * fx.maxRadius), 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (fx.kind === 'valkyrie') {
+          const cols = ['#f5b841', '#22d3ee', '#ef4444'];
+          for (let b = 0; b < 3; b += 1) {
+            const angOff = (b - 1) * 0.28;
+            const d = Math.hypot(fx.targetX - fx.fromX, fx.targetY - fx.fromY) || 180;
+            const baseA = Math.atan2(fx.targetY - fx.fromY, fx.targetX - fx.fromX);
+            const mx = (fx.fromX + fx.targetX) * 0.5 + Math.cos(baseA + Math.PI / 2) * Math.sin(angOff) * d * 0.45;
+            const my = (fx.fromY + fx.targetY) * 0.5 + Math.sin(baseA + Math.PI / 2) * Math.sin(angOff) * d * 0.45;
+            const inv = 1 - t;
+            const px = inv * inv * fx.fromX + 2 * inv * t * mx + t * t * fx.targetX;
+            const py = inv * inv * fx.fromY + 2 * inv * t * my + t * t * fx.targetY;
+            ctx.strokeStyle = cols[b];
+            ctx.globalAlpha = fade * 0.65;
+            ctx.lineWidth = 1.6 / Math.sqrt(km.camera.zoom);
+            ctx.beginPath();
+            ctx.moveTo(fx.fromX, fx.fromY);
+            ctx.quadraticCurveTo(mx, my, fx.targetX, fx.targetY);
+            ctx.stroke();
+            ctx.fillStyle = cols[b];
+            ctx.globalAlpha = fade;
+            ctx.beginPath();
+            ctx.arc(px, py, 3.6 / Math.sqrt(km.camera.zoom), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (fx.kind === 'ymir' || fx.kind === 'cortex') {
+          ctx.strokeStyle = '#a78bfa';
+          ctx.globalAlpha = fade * 0.78;
+          ctx.setLineDash([6, 4]);
+          ctx.lineWidth = 2.2 / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          ctx.moveTo(fx.fromX, fx.fromY);
+          ctx.quadraticCurveTo(fx.ctrlX, fx.ctrlY, fx.targetX, fx.targetY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (fx.kind === 'huginn' || fx.kind === 'gar') {
+          const inv = 1 - t;
+          const bx = inv * inv * fx.fromX + 2 * inv * t * fx.ctrlX + t * t * fx.targetX;
+          const by = inv * inv * fx.fromY + 2 * inv * t * fx.ctrlY + t * t * fx.targetY;
+          ctx.strokeStyle = '#67e8f9';
+          ctx.globalAlpha = fade * 0.72;
+          ctx.lineWidth = 2.4 / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          ctx.moveTo(fx.fromX, fx.fromY);
+          ctx.quadraticCurveTo(fx.ctrlX, fx.ctrlY, fx.targetX, fx.targetY);
+          ctx.stroke();
+          ctx.fillStyle = '#fde047';
+          ctx.globalAlpha = fade;
+          ctx.beginPath();
+          ctx.arc(bx, by, 4.2 / Math.sqrt(km.camera.zoom), 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          // ingest bloom
+          ctx.strokeStyle = fx.color || '#14b8a6';
+          ctx.globalAlpha = fade * 0.85;
+          ctx.lineWidth = 2.0 / Math.sqrt(km.camera.zoom);
+          ctx.beginPath();
+          ctx.arc(fx.targetX, fx.targetY, 10 + t * 28, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
+      km.thinkingFx = survivors;
     }
 
-    function startAnimationLoop() {
-      if (km.rafId) return;
-      const tick = (now) => {
-        km.rafId = 0;
-        const ws = document.getElementById('ws-kmap');
-        if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
-        drawConstellationFrame(now);
-        const shouldKeepTicking =
-          km.liveIngest.active ||
-          (km.physicsRunning && km.alpha >= 0.008) ||
-          km.draggingNode !== null ||
-          (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0 || isMacroHullMode())) ||
-          (km.includeWhispers && km.filteredNodes.length <= 450);
-        if (shouldKeepTicking) {
-          km.rafId = requestAnimationFrame(tick);
-        }
-      };
-      km.rafId = requestAnimationFrame(tick);
+    ctx.restore();
+
+    // 9. Screen-Space Corner Radar Minimap (Bottom-Right 124x124)
+    if (w >= 420 && h >= 320 && km.filteredNodes.length > 0) {
+      const mSize = 124;
+      const mx = w - mSize - 14;
+      const my = h - mSize - 14;
+      let maxWorldR = 620;
+      for (const sec of km.sectors) {
+        if (sec.outerR > maxWorldR) maxWorldR = sec.outerR;
+      }
+      const scaleR = (mSize * 0.43) / maxWorldR;
+      const mcx = mx + mSize * 0.5;
+      const mcy = my + mSize * 0.5;
+      km.minimapRect = { x: mx, y: my, size: mSize, cx: mcx, cy: mcy, scaleR };
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = 'rgba(7, 10, 17, 0.84)';
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(mx, my, mSize, mSize, 10);
+      else ctx.rect(mx, my, mSize, mSize);
+      ctx.fill();
+      ctx.stroke();
+      ctx.clip();
+
+      // Sector rays inside radar
+      for (const sec of km.sectors) {
+        const rayR = Math.min(maxWorldR * 0.94, sec.outerR * 0.85) * scaleR;
+        ctx.strokeStyle = sec.color;
+        ctx.globalAlpha = 0.42;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(mcx, mcy);
+        ctx.lineTo(mcx + Math.cos(sec.thetaMid) * rayR, mcy + Math.sin(sec.thetaMid) * rayR);
+        ctx.stroke();
+      }
+
+      // Sampled node dots inside radar
+      const dotStep = Math.max(1, Math.floor(km.filteredNodes.length / 180));
+      for (let i = 0; i < km.filteredNodes.length; i += dotStep) {
+        const n = km.filteredNodes[i];
+        ctx.fillStyle = colorForNode(n);
+        ctx.globalAlpha = 0.55;
+        ctx.fillRect(mcx + n.x * scaleR - 0.75, mcy + n.y * scaleR - 0.75, 1.5, 1.5);
+      }
+
+      // Odin Core dot
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#f5b841';
+      ctx.beginPath();
+      ctx.arc(mcx, mcy, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Current camera viewport indicator box (strictly clamped within radar bounds)
+      const rawVx = mcx + (km.camera.x - (w * 0.5) / km.camera.zoom) * scaleR;
+      const rawVy = mcy + (km.camera.y - (h * 0.5) / km.camera.zoom) * scaleR;
+      const rawVw = Math.max(8, (w / km.camera.zoom) * scaleR);
+      const rawVh = Math.max(8, (h / km.camera.zoom) * scaleR);
+      const clampedX1 = Math.max(mx + 2, Math.min(mx + mSize - 10, rawVx));
+      const clampedY1 = Math.max(my + 2, Math.min(my + mSize - 10, rawVy));
+      const clampedX2 = Math.max(clampedX1 + 8, Math.min(mx + mSize - 2, rawVx + rawVw));
+      const clampedY2 = Math.max(clampedY1 + 8, Math.min(my + mSize - 2, rawVy + rawVh));
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.1;
+      ctx.strokeRect(clampedX1, clampedY1, clampedX2 - clampedX1, clampedY2 - clampedY1);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 8.5px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('RADAR', mx + 7, my + 12);
+      ctx.restore();
+    } else {
+      km.minimapRect = null;
     }
+  }
+
+  function stopAnimationLoop() {
+    if (km.rafId) {
+      cancelAnimationFrame(km.rafId);
+      km.rafId = 0;
+    }
+  }
+
+  function startAnimationLoop() {
+    if (km.rafId) return;
+    const tick = (now) => {
+      km.rafId = 0;
+      const ws = document.getElementById('ws-kmap');
+      if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
+      drawConstellationFrame(now);
+      const shouldKeepTicking =
+        km.liveIngest.active ||
+        km.cameraTarget !== null ||
+        km.thinkingFx.length > 0 ||
+        (km.physicsRunning && km.alpha >= 0.008) ||
+        km.draggingNode !== null ||
+        (km.animateFlow && (km.selectedNodeId !== null || km.hoveredNodeId !== null || km.pathNodeIds.size > 0 || isMacroHullMode())) ||
+        (km.includeWhispers && km.filteredNodes.length <= 450);
+      if (shouldKeepTicking) {
+        km.rafId = requestAnimationFrame(tick);
+      }
+    };
+    km.rafId = requestAnimationFrame(tick);
+  }
 
     function renderConstellationNow() {
       const ws = document.getElementById('ws-kmap');
@@ -2765,7 +3140,21 @@
       if (!canvas) return;
 
       canvas.addEventListener('mousedown', (ev) => {
+        km.cameraTarget = null;
         const pt = screenToWorld(ev.clientX, ev.clientY, canvas);
+        if (
+          km.minimapRect &&
+          pt.sx >= km.minimapRect.x &&
+          pt.sx <= km.minimapRect.x + km.minimapRect.size &&
+          pt.sy >= km.minimapRect.y &&
+          pt.sy <= km.minimapRect.y + km.minimapRect.size
+        ) {
+          const wx = (pt.sx - km.minimapRect.cx) / km.minimapRect.scaleR;
+          const wy = (pt.sy - km.minimapRect.cy) / km.minimapRect.scaleR;
+          km.cameraTarget = { x: wx, y: wy, zoom: Math.max(km.camera.zoom, 0.72) };
+          startAnimationLoop();
+          return;
+        }
         km.pointerDownPos = { x: ev.clientX, y: ev.clientY };
         km.lastPointerPos = { x: ev.clientX, y: ev.clientY };
         km.pointerMoved = false;
@@ -2905,6 +3294,7 @@
         'wheel',
         (ev) => {
           ev.preventDefault();
+          km.cameraTarget = null;
           const factor = ev.deltaY < 0 ? 1.12 : 0.89;
           const rect = canvas.getBoundingClientRect();
           const sx = ev.clientX - rect.left;
@@ -3013,6 +3403,11 @@
 
       document.getElementById('kmap-opt-flow')?.addEventListener('change', (e) => {
         km.animateFlow = Boolean(e.target.checked);
+        renderActiveLens();
+      });
+
+      document.getElementById('kmap-opt-grid')?.addEventListener('change', (e) => {
+        km.showAstrolabeGrid = Boolean(e.target.checked);
         renderActiveLens();
       });
 
@@ -3528,6 +3923,7 @@
       }
 
       if (addedNodes > 0 || addedEdges > 0) {
+        assignYggdrasilSectors(km.simNodes, { snapUnplaced: false });
         km.data.summary.totalNodes = km.simNodes.length;
         km.data.summary.totalEdges = km.data.edges.length;
         km.data.summary.cardCount = km.simNodes.filter((n) => n.kind === 'card').length;
@@ -3535,6 +3931,17 @@
         applyFiltersAndPaths();
         if (prevCount <= 2 && km.filteredNodes.length > 0) {
           km.needsFit = true;
+        }
+        if (addedNodes > 0) {
+          const newest = km.simNodes[km.simNodes.length - 1];
+          if (newest) {
+            pushThinkingFx('ingest', {
+              targetX: newest.x,
+              targetY: newest.y,
+              color: '#14b8a6',
+              durationMs: 850,
+            });
+          }
         }
         km.alpha = Math.max(km.alpha, 0.24);
       }
@@ -3590,6 +3997,48 @@
       async refresh() {
         if (!km.initialized) return;
         await fetchKnowledgeMap({ preservePositions: true });
+      },
+      emitThinkingPulse(kind = 'ingest', opts = {}) {
+        const ws = document.getElementById('ws-kmap');
+        if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
+        let targetNode = null;
+        if (opts.nodeId) targetNode = km.simNodeById.get(opts.nodeId) ?? null;
+        if (!targetNode && opts.title) {
+          const low = String(opts.title).trim().toLowerCase();
+          targetNode = km.simNodes.find((n) => String(n.label || '').toLowerCase() === low) ?? null;
+        }
+        if (!targetNode && km.selectedNodeId) targetNode = km.simNodeById.get(km.selectedNodeId) ?? null;
+        if (!targetNode && km.sectors.length > 0) {
+          const sec = km.sectors[0];
+          pushThinkingFx(kind, {
+            fromX: 0,
+            fromY: 0,
+            ctrlX: sec.ctrlX,
+            ctrlY: sec.ctrlY,
+            targetX: sec.hubX,
+            targetY: sec.hubY,
+            durationMs: opts.durationMs,
+            color: opts.color,
+          });
+          return;
+        }
+        const tx = targetNode?.x ?? 180;
+        const ty = targetNode?.y ?? 0;
+        const sec = targetNode?.sectorId ? km.sectorById.get(targetNode.sectorId) : null;
+        pushThinkingFx(kind, {
+          fromX: 0,
+          fromY: 0,
+          ctrlX: sec?.ctrlX ?? tx * 0.45,
+          ctrlY: sec?.ctrlY ?? ty * 0.45,
+          targetX: tx,
+          targetY: ty,
+          durationMs: opts.durationMs,
+          color: opts.color,
+        });
+      },
+      flyToWorld(x = 0, y = 0, zoom = 0.85) {
+        km.cameraTarget = { x: Number(x) || 0, y: Number(y) || 0, zoom: Math.max(0.1, Math.min(3.5, Number(zoom) || 0.85)) };
+        startAnimationLoop();
       },
       beginLiveIngest({ label = 'Ingesting...', jobId = null } = {}) {
         initOnce();

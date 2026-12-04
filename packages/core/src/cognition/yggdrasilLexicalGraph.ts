@@ -89,6 +89,7 @@ export interface SlotScoringOptions {
   polarity?: 'affirmative' | 'contrast';
   exclude?: readonly string[];
   limit?: number;
+  habitBonusFn?: (conceptKey: string) => number;
 }
 
 export interface ScoredSlotCandidate {
@@ -2364,14 +2365,27 @@ export class YggdrasilLexicalGraph {
   private knownSigCount = 1;
   private closedClassGrammarCache: ClosedClassGrammarSets | null = null;
 
-  public constructor(snapshot?: YggdrasilLexiconSnapshot) {
+  public constructor(snapshot?: YggdrasilLexiconSnapshot, options?: { seedless?: boolean }) {
     if (snapshot && snapshot.version === 1 && Array.isArray(snapshot.synsets) && snapshot.synsets.length > 0) {
       this.importSnapshot(snapshot);
+    } else if (options?.seedless) {
+      this.rebuildIndices();
     } else {
       for (const s of SEED_SYNSETS) {
         this.synsets.set(s.id, cloneSynset(s));
       }
       this.rebuildIndices();
+    }
+  }
+
+  public peekSynset(id: string): Readonly<LexicalSynsetNode> | undefined {
+    const clean = String(id ?? '').trim().toLowerCase();
+    return this.synsets.get(clean);
+  }
+
+  public forEachSynset(visitor: (node: Readonly<LexicalSynsetNode>) => void): void {
+    for (const node of this.synsets.values()) {
+      visitor(node);
     }
   }
 
@@ -3028,6 +3042,15 @@ export class YggdrasilLexicalGraph {
         }
       }
 
+      if (typeof options.habitBonusFn === 'function') {
+        const rawHabit = Math.trunc(options.habitBonusFn(lemmaLow) || 0);
+        const boundedHabit = Math.max(-200, Math.min(200, rawHabit));
+        if (boundedHabit !== 0) {
+          positiveScore += boundedHabit / 100;
+          reasons.push(`habit=${boundedHabit}`);
+        }
+      }
+
       const netScore = Math.round((positiveScore - negativePenalty) * 1000) / 1000;
       scored.push({
         lemma: s.lemma.replace(/_/g, ' '),
@@ -3151,7 +3174,12 @@ export class YggdrasilLexicalGraph {
    */
   public disambiguateWordSense(
     word: string,
-    options: { pos?: LexicalPos; contextTags?: readonly string[]; contextText?: string } = {},
+    options: {
+      pos?: LexicalPos;
+      contextTags?: readonly string[];
+      contextText?: string;
+      habitBonusFn?: (conceptKey: string) => number;
+    } = {},
   ): LexicalSynsetNode | null {
     const clean = normalizeToken(word);
     if (!clean) return null;
@@ -3219,6 +3247,11 @@ export class YggdrasilLexicalGraph {
             }
           }
         }
+      }
+
+      if (typeof options.habitBonusFn === 'function') {
+        const rawHabit = Math.trunc(options.habitBonusFn(cand.lemma.toLowerCase()) || 0);
+        score += Math.max(-200, Math.min(200, rawHabit)) / 100;
       }
 
       if (score > bestScore) {
@@ -4808,4 +4841,9 @@ export function getDefaultYggdrasilLexicon(): YggdrasilLexicalGraph {
 export function resetDefaultYggdrasilLexicon(snapshot?: YggdrasilLexiconSnapshot): YggdrasilLexicalGraph {
   DEFAULT_YGGDRASIL_LEXICON = new YggdrasilLexicalGraph(snapshot);
   return DEFAULT_YGGDRASIL_LEXICON;
+}
+
+/** Creates an isolated, seedless Yggdrasil lexicon for testing emergent word-by-word growth. */
+export function createBlankYggdrasilLexicon(): YggdrasilLexicalGraph {
+  return new YggdrasilLexicalGraph(undefined, { seedless: true });
 }

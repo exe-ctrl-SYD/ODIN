@@ -549,7 +549,23 @@ export class ActionRegistry {
       };
     }
 
-    const diagnostics = this.validateAction(rec);
+    const diagnostics = [...this.validateAction(rec)];
+    for (const pre of rec.preconditions) {
+      if (!Object.prototype.hasOwnProperty.call(sampleFacts, pre.fact)) continue;
+      const val = sampleFacts[pre.fact];
+      const isTbdVal =
+        (typeof val === 'number' && !Number.isFinite(val)) ||
+        val === -2147483648 ||
+        (typeof val === 'string' && /^\[?TBD/i.test(val.trim()));
+      if (isTbdVal) {
+        diagnostics.push({
+          code: 'ACT_TBD_INPUT',
+          severity: 'error',
+          actionId,
+          message: `Action "${actionId}" blocked: precondition fact "${pre.fact}" is [TBD].`,
+        });
+      }
+    }
     const valid = !diagnostics.some((d) => d.severity === 'error');
     const preconditionsMet = satisfiesAll(sampleFacts, rec.preconditions);
     const after = preconditionsMet ? applyEffects(sampleFacts, rec.effects) : { ...sampleFacts };

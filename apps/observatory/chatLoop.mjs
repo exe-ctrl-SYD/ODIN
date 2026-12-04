@@ -493,7 +493,7 @@ export function classifyChatTurnIntent(
     return { intent: 'tool_request', subIntent: 'task_control', action: 'dismiss', target: null, strippedQuery, carryFocalNuid: null };
   }
   const taskCreateMatch =
-    /^(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:i(?:'d|\s+would)\s+like\s+you\s+to\s+)|(?:please\s+)|(?:help\s+me\s+))?(?:your\s+task\s+is(?:\s+to)?|i\s+have\s+a\s+task\s+for\s+you\s*[:,-]\s*(?:to\s+)?|new\s+task\s*[:,-]\s*|task\s*:\s*|work\s+on\s+solving\s+|investigate\s+)(.+)$/i.exec(strippedQuery);
+    /^(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:i(?:'d|\s+would)\s+like\s+(?:you\s+)?to\s+)|(?:please\s+)|(?:help\s+me\s+))?(?:your\s+task\s+is(?:\s+to)?|i\s+have\s+a\s+task\s+for\s+you\s*[:,-]\s*(?:to\s+)?|new\s+task\s*[:,-]\s*|task\s*:\s*|work\s+on\s+solving\s+|investigate\s+)(.+)$/i.exec(strippedQuery);
   if (taskCreateMatch && taskCreateMatch[1]) {
     const cleanGoal = taskCreateMatch[1].trim().replace(/[?.!\s]+$/, '');
     if (cleanGoal.length >= 4) {
@@ -501,6 +501,30 @@ export function classifyChatTurnIntent(
         intent: 'tool_request',
         subIntent: 'task_create',
         goal: cleanGoal,
+        mode: null,
+        strippedQuery,
+        carryFocalNuid: null,
+      };
+    }
+  }
+  const naturalTaskMatch =
+    !/^(?:create|add|make)\s+(?:a\s+)?(?:new\s+)?card\b/i.test(strippedQuery) &&
+    /^(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:i(?:'d|\s+would)\s+like\s+(?:you\s+)?to\s+)|(?:please\s+)|(?:help\s+me\s+))?(learn(?:\s+about|\s+the)?|study|research|make\s+up|invent|worldbuild|build|design|create|solve)\s+(.+)$/i.exec(strippedQuery);
+  if (naturalTaskMatch && naturalTaskMatch[1] && naturalTaskMatch[2]) {
+    const verb = naturalTaskMatch[1].trim().toLowerCase();
+    const cleanRest = naturalTaskMatch[2].trim().replace(/[?.!\s]+$/, '');
+    const fullGoal = `${verb} ${cleanRest}`.trim();
+    if (cleanRest.length >= 3 && !/^(?:a|the)\s+card\b/i.test(cleanRest)) {
+      const mode = /^(?:learn|study|research)/i.test(verb)
+        ? 'learn'
+        : /^(?:make\s+up|invent|worldbuild|build|design|create)/i.test(verb)
+          ? 'create'
+          : 'investigate';
+      return {
+        intent: 'tool_request',
+        subIntent: 'task_create',
+        goal: fullGoal,
+        mode,
         strippedQuery,
         carryFocalNuid: null,
       };

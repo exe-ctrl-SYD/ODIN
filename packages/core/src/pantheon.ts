@@ -112,4 +112,7 @@ export const PANTHEON_MANIFEST: readonly PantheonEntry[] = [
   { norseName: 'Heimdall', meaning: 'Gate Watchman', technicalName: 'NodeBoundaryTable / ChokePoint', role: 'Sealed/isolated boundary enforcement, clearance, and secrecy rollups' },
   { norseName: 'Hlidskjalf', meaning: 'Odin\'s High Seat', technicalName: 'apps/observatory', role: 'Local Observatory UI overlooking all nodes, graphs, and diagnostics' },
   { norseName: 'Valkyries', meaning: 'Choosers of the Worthy', technicalName: '@workspace/swarm', role: 'Scoped speculative branch & goal-bound fork workers (Freya, Skuld, Sigrun, Brynhildr, Rota, Eir)' },
+  { norseName: 'Ymir', meaning: 'The Primal Architect', technicalName: 'YmirOrgan / CalibrationTally', role: 'Awakened inner drive & mood FSM proposing sandboxed LoreScript v5.1 overlays under ImmutablePromiseBook brakes' },
+  { norseName: 'Situational Cortex', meaning: 'Associative Memory & GAR', technicalName: 'SituationalCortex / Huginn GarEngine', role: 'Situation-indexed associative overlay, non-destructive narrowing, OOD novelty damping, unified clue evidence, and 5-stage GAR loop' },
+  { norseName: 'Working Desk & RSP', meaning: 'Attention & Chemistry', technicalName: 'WorkingDesk v5 / MetacognitiveRspEngine', role: 'Fixed-point integer attention, RSP equilibrium stress modulation, and Rune Descent habit calibration' },
 ];

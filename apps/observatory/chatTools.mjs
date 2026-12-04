@@ -1,5 +1,7 @@
 // @target: /apps/observatory/chatTools.mjs | @lang: javascript | @theory: Cognitive Architecture & Agent Tool Dispatch
-// @intent: Expose Odin's Huginn, Mimir, Whispers, Norn, Valkyrie, and Sleep Cycle tools to /api/chat under Heimdall visibility and undoable batchId invariants.
+// @intent: Expose Odin's Huginn, Mimir, Whispers, Norn, Valkyrie, Op Catalogue, and Sleep Cycle tools to /api/chat under Heimdall visibility and undoable batchId invariants.
+
+import { executeCatalogueOp } from '../../packages/core/dist/index.js';
 
 export async function executeChatTool(toolIntent, ctx) {
   const {
@@ -617,7 +619,9 @@ export async function executeChatTool(toolIntent, ctx) {
     if (!taskOps) {
       return { ok: false, tool: 'task_create', mutated: false, summary: 'Task runner is not available.' };
     }
-    const res = taskOps.create(toolIntent.goal);
+    const res = taskOps.create(toolIntent.goal, {
+      ...(toolIntent.mode ? { mode: toolIntent.mode } : {}),
+    });
     if (!res.ok) {
       return { ok: false, tool: 'task_create', mutated: false, summary: res.error || 'Could not create task card.' };
     }
@@ -629,7 +633,7 @@ export async function executeChatTool(toolIntent, ctx) {
       mutated: true,
       batchId: res.batchId,
       cardNuid: t.nuid,
-      summary: `Planned Task Card ${t.nuid} for "${t.goal}" (scope: ${scopeLabel}). Norn HTN steps: ${t.steps.join(' -> ')}. Status: ${t.status}. Say "step task" or let Odin run idle slices.`,
+      summary: `Planned Task Card ${t.nuid} for "${t.goal}" (mode=${t.mode}, policy=${t.commitPolicy}, scope: ${scopeLabel}). Norn HTN steps: ${t.steps.join(' -> ')}. Status: ${t.status}. Queued for Sleep/Work loop or say "step task".`,
       data: { task: t },
     };
   }
@@ -730,6 +734,22 @@ export async function executeChatTool(toolIntent, ctx) {
       cardNuid: res.task.nuid,
       summary: `Task ${res.task.nuid} is now ${res.task.status}.`,
       data: { task: res.task, action },
+    };
+  }
+
+  if (sub === 'catalogue_op' && toolIntent?.op) {
+    const opRes = executeCatalogueOp(state.engine, 'default', toolIntent, {
+      observer,
+      role,
+      ...(toolIntent.candidateIds ? { candidateIds: new Set(toolIntent.candidateIds) } : {}),
+    });
+    return {
+      ok: opRes.ok,
+      tool: `catalogue_op:${opRes.op}`,
+      mutated: false,
+      ...(opRes.citedNuids?.[0] ? { cardNuid: opRes.citedNuids[0] } : {}),
+      summary: opRes.summary,
+      data: opRes,
     };
   }
 

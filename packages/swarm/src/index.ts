@@ -8,14 +8,18 @@ import {
   FractalTopologyIndex,
   NodeBoundaryTable,
   appendValkyrieScopeLessons,
+  buildCsrFromWorld,
   compareRank,
   compileCardLoreScriptToNode,
   compileLoreScriptProgram,
+  computeSalienceAttention,
   createCoreDrives,
   createEngine,
+  createInfluenceFieldSet,
   createInMemoryStore,
   createMctsTreePool,
   deriveEntityComponentsOnRead,
+  detectPromiseBookTampering,
   ingestCoreLinksIntoTopology,
   loadWorldIntoArena,
   parseValkyrieScopeLessons,
@@ -25,6 +29,9 @@ import {
   runMctsSearch,
   satisfiesPredicatesInArena,
   selectDrive,
+  selectTopKDeskNodes,
+  validateProposalEvent,
+  validateWeightChangeEvent,
   type ActionDefinition,
   type ChangeLogEntry,
   type CompiledValkyrieForkSpec,
@@ -35,8 +42,12 @@ import {
   type GoalDefinition,
   type LoreEngineInstance,
   type MctsAlternativeBranch,
+  type MetacognitiveModulationProfile,
+  type ObserverRole,
+  type ProposalEvent,
   type UtilityDrive,
   type ValkyrieScopeLessonRecord,
+  type WeightChangeEvent,
 } from '@workspace/core';
 import {
   synthesizeGroundedResponse,
@@ -46,6 +57,7 @@ import {
 export * from './valkyrieDuties';
 export * from './graphStructure';
 export * from './hypothesisTournament';
+export * from './ymirSandbox';
 
 export interface SubAgentCandidateWrite {
   targetNuid: string;
@@ -56,6 +68,13 @@ export interface SubAgentCandidateWrite {
   boundary?: CoreNodeBoundary;
   fields?: Record<string, unknown>;
   trackerUpdates?: ReadonlyArray<{ label: string; value: number; min?: number; max?: number }>;
+  candidateLinks?: ReadonlyArray<{
+    sourceNuid: string;
+    targetNuid: string;
+    relation: string;
+    axis?: string;
+    direction?: 'forward' | 'reverse' | 'bidirectional';
+  }>;
 }
 
 export interface SubAgentStrategy {
@@ -69,6 +88,9 @@ export interface SubAgentStrategy {
   customDrives?: readonly UtilityDrive[];
   customActions?: readonly ActionDefinition[];
   candidateWrites: readonly SubAgentCandidateWrite[];
+  loreScriptDraft?: string;
+  weightChangeEvents?: readonly WeightChangeEvent[];
+  proposalEvents?: readonly ProposalEvent[];
   constraints?: {
     forbiddenFields?: readonly string[];
     requirePlanSuccess?: boolean;
@@ -163,12 +185,27 @@ function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
  * Uses shallow copy-on-write card overlays to stay strictly under the 96 MB heap cap.
  * When `scopeRootNuid` is provided, clones only the container root and its descendants + internal edges/events/memories.
  */
+export interface ForkSpeculativeBranchOptions {
+  worldId?: string;
+  scopeRootNuid?: string;
+  maxForkCards?: number;
+  queryText?: string;
+  seedNuids?: readonly string[];
+  observer?: string;
+  role?: ObserverRole;
+  rspProfile?: Pick<
+    MetacognitiveModulationProfile,
+    'equilibriumStressMilli' | 'mctsExplorationMilli' | 'shouldSuppressLowPriorityTbd'
+  >;
+  overlay?: Readonly<Record<string, number>>;
+}
+
 export function forkSpeculativeBranch(
   mainEngine: LoreEngineInstance,
-  options: { worldId?: string; scopeRootNuid?: string; maxForkCards?: number } = {},
+  options: ForkSpeculativeBranchOptions = {},
 ): LoreEngineInstance {
   const worldId = options.worldId ?? 'default';
-  const maxForkCards = options.maxForkCards ?? 500;
+  const maxForkCards = Math.max(1, options.maxForkCards ?? 500);
   const sourceWorld = mainEngine.store.getWorld(worldId);
 
   let cards: CoreCardRecord[];
@@ -177,27 +214,57 @@ export function forkSpeculativeBranch(
   let memories: CoreWorldState['memories'];
 
   if (options.scopeRootNuid && sourceWorld.cards.has(options.scopeRootNuid)) {
+    const childrenByParent = new Map<string, string[]>();
+    for (const card of sourceWorld.cards.values()) {
+      if (!card.parentPlaceNuid) continue;
+      let list = childrenByParent.get(card.parentPlaceNuid);
+      if (!list) {
+        list = [];
+        childrenByParent.set(card.parentPlaceNuid, list);
+      }
+      list.push(card.nuid);
+    }
+    const outLinks = new Map<string, CoreWorldState['links']>();
+    const inLinks = new Map<string, CoreWorldState['links']>();
+    for (const link of sourceWorld.links) {
+      let ol = outLinks.get(link.sourceNuid);
+      if (!ol) {
+        ol = [];
+        outLinks.set(link.sourceNuid, ol);
+      }
+      ol.push(link);
+      let il = inLinks.get(link.targetNuid);
+      if (!il) {
+        il = [];
+        inLinks.set(link.targetNuid, il);
+      }
+      il.push(link);
+    }
+
     const subtree = new Set<string>([options.scopeRootNuid]);
     const queue: string[] = [options.scopeRootNuid];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      for (const card of sourceWorld.cards.values()) {
-        if (!subtree.has(card.nuid) && card.parentPlaceNuid === cur) {
-          subtree.add(card.nuid);
-          queue.push(card.nuid);
+    let qHead = 0;
+    while (qHead < queue.length) {
+      const cur = queue[qHead];
+      qHead += 1;
+      for (const childId of childrenByParent.get(cur) ?? []) {
+        if (!subtree.has(childId)) {
+          subtree.add(childId);
+          queue.push(childId);
         }
       }
-      for (const link of sourceWorld.links) {
+      for (const link of outLinks.get(cur) ?? []) {
         const relLow = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
-        if (link.sourceNuid === cur && ['contains', 'has_part', 'contains_subtype'].includes(relLow)) {
+        if (['contains', 'has_part', 'contains_subtype'].includes(relLow)) {
           if (!subtree.has(link.targetNuid)) {
             subtree.add(link.targetNuid);
             queue.push(link.targetNuid);
           }
-        } else if (
-          link.targetNuid === cur &&
-          ['located_in', 'inside', 'within', 'in_scope', 'part_of'].includes(relLow)
-        ) {
+        }
+      }
+      for (const link of inLinks.get(cur) ?? []) {
+        const relLow = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+        if (['located_in', 'inside', 'within', 'in_scope', 'part_of'].includes(relLow)) {
           if (!subtree.has(link.sourceNuid)) {
             subtree.add(link.sourceNuid);
             queue.push(link.sourceNuid);
@@ -205,23 +272,67 @@ export function forkSpeculativeBranch(
         }
       }
     }
-    cards = Array.from(sourceWorld.cards.values())
-      .filter((c) => subtree.has(c.nuid))
-      .slice(0, maxForkCards)
-      .map(cloneCardCopyOnWrite);
+    const subtreeCards: CoreCardRecord[] = [];
+    for (const card of sourceWorld.cards.values()) {
+      if (subtree.has(card.nuid)) subtreeCards.push(card);
+    }
+    const selectedSubtree =
+      subtreeCards.length > maxForkCards
+        ? selectTopKDeskNodes(subtreeCards, sourceWorld.links, {
+            topK: maxForkCards,
+            queryText: options.queryText,
+            seedNuids: options.seedNuids ? [options.scopeRootNuid, ...options.seedNuids] : [options.scopeRootNuid],
+            observer: options.observer,
+            role: options.role,
+            rspProfile: options.rspProfile,
+            overlay: options.overlay,
+          }).map((s) => s.card)
+        : subtreeCards;
+    const includedSubtree = new Set(selectedSubtree.map((c) => c.nuid));
+    cards = selectedSubtree.map(cloneCardCopyOnWrite);
     links = sourceWorld.links
-      .filter((l) => subtree.has(l.sourceNuid) && subtree.has(l.targetNuid))
+      .filter((l) => includedSubtree.has(l.sourceNuid) && includedSubtree.has(l.targetNuid))
       .map((l) => ({ ...l }));
     epistemicEvents = sourceWorld.epistemicEvents
-      .filter((e) => subtree.has(e.subjectNuid))
+      .filter((e) => includedSubtree.has(e.subjectNuid))
       .map((e) => clonePlainValue(e));
     memories = sourceWorld.memories
-      .filter((m) => subtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && subtree.has(m.subjectNuid)))
+      .filter((m) => includedSubtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && includedSubtree.has(m.subjectNuid)))
       .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
   } else {
-    const allCards = Array.from(sourceWorld.cards.values()).slice(0, maxForkCards);
-    const includedNuids = new Set(allCards.map((c) => c.nuid));
-    cards = allCards.map(cloneCardCopyOnWrite);
+    const deskScored = selectTopKDeskNodes(Array.from(sourceWorld.cards.values()), sourceWorld.links, {
+      topK: maxForkCards,
+      queryText: options.queryText,
+      seedNuids: options.seedNuids,
+      observer: options.observer,
+      role: options.role,
+      rspProfile: options.rspProfile,
+      overlay: options.overlay,
+    });
+    let pickedCards = deskScored.map((s) => s.card);
+    if (options.seedNuids && options.seedNuids.length > 0 && sourceWorld.cards.size > maxForkCards) {
+      const csr = buildCsrFromWorld(sourceWorld);
+      const fieldSet = createInfluenceFieldSet(csr.nodeCount);
+      const sal = computeSalienceAttention(csr, fieldSet, {
+        seedNodeIds: options.seedNuids,
+        topK: maxForkCards,
+      });
+      if (sal.topNodes.length > 0) {
+        const pickedSet = new Set(pickedCards.map((c) => c.nuid));
+        const salCards: CoreCardRecord[] = [];
+        for (const tn of sal.topNodes) {
+          const c = sourceWorld.cards.get(tn.nodeId);
+          if (c && !c.deleted) salCards.push(c);
+        }
+        for (const c of pickedCards) {
+          if (salCards.length >= maxForkCards) break;
+          if (!salCards.some((s) => s.nuid === c.nuid) && pickedSet.has(c.nuid)) salCards.push(c);
+        }
+        if (salCards.length > 0) pickedCards = salCards.slice(0, maxForkCards);
+      }
+    }
+    const includedNuids = new Set(pickedCards.map((c) => c.nuid));
+    cards = pickedCards.map(cloneCardCopyOnWrite);
     links = sourceWorld.links
       .filter((l) => includedNuids.has(l.sourceNuid) && includedNuids.has(l.targetNuid))
       .map((l) => ({ ...l }));
@@ -276,7 +387,14 @@ export function forkSpeculativeBranch(
 
 export function validateSwarmBoundaryInvariants(
   world: CoreWorldState,
-  options?: { actor?: string; changedNuids?: readonly string[]; mainWorld?: CoreWorldState },
+  options?: {
+    actor?: string;
+    changedNuids?: readonly string[];
+    mainWorld?: CoreWorldState;
+    loreScriptDraft?: string;
+    weightChangeEvents?: readonly WeightChangeEvent[];
+    proposalEvents?: readonly ProposalEvent[];
+  },
 ): { ok: boolean; violations: string[] } {
   const symbols = new CognitiveSymbolTable();
   const arena = new FactArena({ symbols, initialCapacity: Math.max(128, world.cards.size * 2) });
@@ -316,6 +434,21 @@ export function validateSwarmBoundaryInvariants(
         violations.push(`Boundary breach: attempted mutation of isolated node "${nuid}"`);
       }
     }
+  }
+
+  if (options?.loreScriptDraft) {
+    const tamper = detectPromiseBookTampering(options.loreScriptDraft);
+    if (tamper.tampered) {
+      violations.push(...tamper.reasons);
+    }
+  }
+  for (const evt of options?.weightChangeEvents ?? []) {
+    const check = validateWeightChangeEvent(evt);
+    if (!check.ok) violations.push(...check.reasons);
+  }
+  for (const prop of options?.proposalEvents ?? []) {
+    const check = validateProposalEvent(prop);
+    if (!check.ok) violations.push(...check.reasons);
   }
 
   return { ok: violations.length === 0, violations };
@@ -520,6 +653,23 @@ export function deploySubAgent(
         reasons.push(`Tracker "${tr.label}" hit ${res.bound} clamp (${res.stored})`);
       }
     }
+    for (const cl of write.candidateLinks ?? []) {
+      if (branchWorld.cards.has(cl.sourceNuid) && branchWorld.cards.has(cl.targetNuid)) {
+        branchEngine.commands.link.create({
+          worldId,
+          actor: strategy.actor,
+          link: {
+            id: `lnk:${cl.sourceNuid}:${cl.relation}:${cl.targetNuid}`,
+            sourceNuid: cl.sourceNuid,
+            targetNuid: cl.targetNuid,
+            relationshipType: cl.relation,
+            direction: cl.direction ?? 'forward',
+          },
+          batchId,
+          mode: 'discovery',
+        });
+      }
+    }
   }
 
   const changedNuids = Array.from(new Set(strategy.candidateWrites.map((w) => w.targetNuid)));
@@ -527,6 +677,9 @@ export function deploySubAgent(
     actor: strategy.actor,
     changedNuids,
     mainWorld,
+    loreScriptDraft: strategy.loreScriptDraft,
+    weightChangeEvents: strategy.weightChangeEvents,
+    proposalEvents: strategy.proposalEvents,
   });
   if (!boundaryCheck.ok) {
     constraintFailed = true;

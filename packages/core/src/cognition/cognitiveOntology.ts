@@ -26,7 +26,105 @@ export interface CognitivePrimitiveDef {
   readonly description: string;
 }
 
-export type DomainPackId = 'science' | 'world';
+export type DomainPackId = 'general' | 'science' | 'world' | 'blank';
+
+export const GENERAL_CATEGORIES = [
+  'Concept',
+  'Person',
+  'Place',
+  'Organization',
+  'Object',
+  'Event',
+  'Structure',
+  'Process',
+] as const;
+
+export const GENERAL_CATEGORY_SCHEMA: DomainCategorySchema = {
+  domainPack: 'general',
+  categories: GENERAL_CATEGORIES,
+  defaultCategory: 'Concept',
+  defaultSig: 'CPT',
+  categoryColors: {
+    Concept: '#60a5fa',
+    Person: '#f43f5e',
+    Place: '#0ea5e9',
+    Organization: '#a855f7',
+    Object: '#eab308',
+    Event: '#8b5cf6',
+    Structure: '#10b981',
+    Process: '#06b6d4',
+  },
+  sigToCategory: {
+    CPT: 'Concept',
+    LOR: 'Concept',
+    REF: 'Concept',
+    LAN: 'Concept',
+    MOD: 'Concept',
+    PRJ: 'Concept',
+    SKL: 'Concept',
+    LIX: 'Concept',
+    RUNE: 'Concept',
+    PER: 'Person',
+    CHA: 'Person',
+    NPC: 'Person',
+    LNK: 'Person',
+    LOC: 'Place',
+    REG: 'Place',
+    ECO: 'Place',
+    WLD: 'Place',
+    DST: 'Place',
+    LMK: 'Place',
+    INT: 'Place',
+    SEC: 'Place',
+    POI: 'Place',
+    ORG: 'Organization',
+    FAC: 'Organization',
+    GLD: 'Organization',
+    GOV: 'Organization',
+    SOC: 'Organization',
+    REL: 'Organization',
+    CRM: 'Organization',
+    ITM: 'Object',
+    ARF: 'Object',
+    VEH: 'Object',
+    CUI: 'Object',
+    EVN: 'Event',
+    CHP: 'Event',
+    SCN: 'Event',
+    PHY: 'Structure',
+    FLO: 'Structure',
+    FAU: 'Structure',
+    BIO: 'Process',
+    TEC: 'Process',
+    CND: 'Concept',
+  },
+  suppressedAutoSigs: [
+    'FOE', 'BEI', 'DEI', 'MGS', 'SRC', 'SPL', 'FMG', 'IMA',
+    'RPG', 'CLS', 'CMB', 'RUL', 'INV', 'SPD', 'QST', 'FET', 'MEC', 'ENC', 'TRP', 'PZL', 'TRS',
+    'LTC', 'DIV', 'MYT', 'PRO', 'CPN', 'ADS', 'HEX', 'LHG', 'SPO', 'CVO', 'FTO', 'ITO', 'EDC', 'TCO', 'NST',
+  ],
+};
+
+export const BLANK_CATEGORY_SCHEMA: DomainCategorySchema = {
+  domainPack: 'blank',
+  categories: ['Concept', 'Entity'] as const,
+  defaultCategory: 'Concept',
+  defaultSig: 'CPT',
+  categoryColors: {
+    Concept: '#60a5fa',
+    Entity: '#94a3b8',
+  },
+  sigToCategory: {
+    CPT: 'Concept',
+    PER: 'Entity',
+    CHA: 'Entity',
+    LOC: 'Entity',
+    ORG: 'Entity',
+    ITM: 'Entity',
+    EVN: 'Entity',
+  },
+  suppressedAutoSigs: [],
+};
 
 export const SCIENCE_CATEGORIES = [
   'Concept',
@@ -133,9 +231,24 @@ export function resolveDomainPack(hint?: {
   templateId?: string | null;
   subject?: string | null;
   sourceDoc?: string | null;
+  sampleText?: string | null;
 }): DomainPackId {
   const explicit = String(hint?.domainPack ?? '').trim().toLowerCase();
   if (explicit) {
+    if (explicit === 'blank' || explicit === 'empty' || explicit === 'seedless' || explicit === 'pack:blank') {
+      return 'blank';
+    }
+    if (
+      explicit === 'general' ||
+      explicit === 'literary' ||
+      explicit === 'default' ||
+      explicit === 'basic' ||
+      explicit === 'minimal' ||
+      explicit === 'prose' ||
+      explicit === 'pack:general'
+    ) {
+      return 'general';
+    }
     if (
       explicit === 'science' ||
       explicit === 'research' ||
@@ -173,13 +286,20 @@ export function resolveDomainPack(hint?: {
 
   const probe = `${hint?.subject ?? ''} ${hint?.sourceDoc ?? ''}`.trim();
   if (
-    /\b(?:science|anatomy|physiology|biology|psychology|medicine|medical|chemistry|physics|neuroscience|textbook|clinical|journal|ecology|botany|genetics|biochemistry|pathology|pharmacology)\b/i.test(
+    /\b(?:science|anatomy|physiology|biology|psychology|medicine|medical|chemistry|physics|neuroscience|textbook|clinical|journal|ecology|botany|genetics|biochemistry|pathology|pharmacology|openstax)\b/i.test(
       probe,
     )
   ) {
     return 'science';
   }
-  return 'world';
+  const sample = String(hint?.sampleText ?? '').slice(0, 6000);
+  if (sample) {
+    const sciHits = sample.match(/\b(?:anatomy|physiology|homeostasis|membrane|cellular|enzyme|neuron|artery|vein|ventricle|molecule|protein|experiment|hypothesis|myocardium|systole|diastole|mitral|pulmonary|aorta|atrium|tissue|organ|cortex|synapse|hormone|mitochondria|chromosome|figure\s+\d)\b/gi);
+    if (sciHits && sciHits.length >= 3) {
+      return 'science';
+    }
+  }
+  return 'general';
 }
 
 export interface CognitiveOntologyPack {
@@ -1020,6 +1140,8 @@ export class CognitiveOntologyRegistry {
   }
 
   public getCategorySchema(domainPack?: DomainPackId): DomainCategorySchema | undefined {
+    if (domainPack === 'general') return GENERAL_CATEGORY_SCHEMA;
+    if (domainPack === 'blank') return BLANK_CATEGORY_SCHEMA;
     for (const pack of this.packs) {
       if (!pack.categorySchema) continue;
       if (!domainPack || pack.categorySchema.domainPack === domainPack) {

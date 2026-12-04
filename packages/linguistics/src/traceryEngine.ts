@@ -1224,21 +1224,6 @@ export function checkCuriosityCardConnectivity(
     };
   }
 
-  const cardDocs = extractCardSourceDocs(card);
-  if (cardDocs.length > 0) {
-    const otherDocSet = new Set(extractCardSourceDocs(other));
-    for (const doc of cardDocs) {
-      if (otherDocSet.has(doc)) {
-        return {
-          connected: true,
-          reason: 'shared_source_doc',
-          relationVerb: 'co-occurs with',
-          sharedSourceDoc: doc,
-        };
-      }
-    }
-  }
-
   return { connected: false, reason: 'unconnected', relationVerb: null, sharedSourceDoc: null };
 }
 
@@ -1286,14 +1271,49 @@ export function synthesizeCuriosityQuestion(
     chosenCheck = check;
   } else if (Array.isArray(input.candidateCards) && input.candidateCards.length > 0) {
     const matches: Array<{ cand: CuriosityCardRef; check: CuriosityConnectivityCheck; priority: number }> = [];
+    const directNeighbors = new Map<string, CuriosityLinkRef>();
+    for (const l of links) {
+      if (l.sourceNuid === card.nuid && !directNeighbors.has(l.targetNuid)) {
+        directNeighbors.set(l.targetNuid, l);
+      } else if (l.targetNuid === card.nuid && !directNeighbors.has(l.sourceNuid)) {
+        directNeighbors.set(l.sourceNuid, l);
+      }
+    }
+    const candByNuid = new Map<string, CuriosityCardRef>();
     for (const cand of input.candidateCards) {
-      if (!cand || cand.nuid === card.nuid) continue;
-      if (!sanitizeTracerySlot(cand.title ?? '', 72)) continue;
-      const check = checkCuriosityCardConnectivity(card, cand, links);
-      if (!check.connected) continue;
-      const priority =
-        check.reason === 'direct_link' ? 3 : check.reason === 'shared_mention' ? 2 : 1;
-      matches.push({ cand, check, priority });
+      if (cand && cand.nuid && cand.nuid !== card.nuid) candByNuid.set(cand.nuid, cand);
+    }
+    for (const [nuid, link] of directNeighbors.entries()) {
+      const cand = candByNuid.get(nuid);
+      if (!cand || !sanitizeTracerySlot(cand.title ?? '', 72)) continue;
+      matches.push({
+        cand,
+        check: {
+          connected: true,
+          reason: 'direct_link',
+          relationVerb: normalizeRelationPhrase(link.relationshipType),
+          sharedSourceDoc: null,
+        },
+        priority: 3,
+      });
+    }
+    if (matches.length === 0) {
+      for (const cand of input.candidateCards) {
+        if (!cand || cand.nuid === card.nuid) continue;
+        if (!sanitizeTracerySlot(cand.title ?? '', 72)) continue;
+        if (cardMentionsTitle(card, cand.title) || cardMentionsTitle(cand, card.title)) {
+          matches.push({
+            cand,
+            check: {
+              connected: true,
+              reason: 'shared_mention',
+              relationVerb: 'references',
+              sharedSourceDoc: null,
+            },
+            priority: 2,
+          });
+        }
+      }
     }
     if (matches.length > 0) {
       matches.sort((a, b) => b.priority - a.priority || a.cand.nuid.localeCompare(b.cand.nuid));

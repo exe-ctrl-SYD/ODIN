@@ -121,6 +121,7 @@ export interface CognitiveSynthesisCluster {
   }>;
   confidence: number;
   rationale: string;
+  wantTraceRef?: string;
 }
 
 export interface CognitiveBspTile {
@@ -740,6 +741,7 @@ export function discoverSynthesizableClusters(input: {
         kind === 'dialectical_tension'
           ? `Detected antonym/polarity tension (${tensionTokens.slice(0, 2).join(', ')}) between ${a.title} and ${b.title}.`
           : `Detected ${sharedAnchors.length} shared semantic anchor(s) (${anchorStr}) across ${a.title} and ${b.title}.`,
+      wantTraceRef: `synth:${kind}:${a.id}:${b.id}`,
     };
   };
 

@@ -6,6 +6,10 @@ import { getDefaultTemplateForSig, listTemplateFields } from '../cards/templateR
 import { isLexicalConceptCard, isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord } from '../persistence/store';
 import {
+  classifyEdgeVerbToAxis,
+  extractNonTaxonomicRelationMentions,
+} from './cognitiveNode';
+import {
   defaultRootSynsetForPos,
   normalizeLexicalPos,
   type LexicalPos,
@@ -56,6 +60,7 @@ export interface ReconciliationProposal {
     prevHypernymId?: string | null;
     nextHypernymId?: string;
     nextHypernymLemma?: string;
+    matchedCues?: Array<'genusPhrase' | 'glossMatch' | 'exactLemmaBonus' | 'sigMatchBonus'>;
     prevSig?: string;
     nextSig?: string;
     nextTemplateId?: string;
@@ -99,6 +104,12 @@ export interface ReconciliationInput {
     highConfidenceThreshold?: number;
     maxLinksPerCard?: number;
     includeKinds?: readonly ReconciliationKind[];
+    reparentWeights?: {
+      genusPhrase?: number;
+      glossMatch?: number;
+      exactLemmaBonus?: number;
+      sigMatchBonus?: number;
+    };
   };
 }
 
@@ -317,18 +328,44 @@ function collectAncestorIds(
   return visited;
 }
 
+const TRANSPARENT_TAXONOMIC_HEADS = new Set([
+  'piece',
+  'part',
+  'item',
+  'article',
+  'type',
+  'kind',
+  'form',
+  'sort',
+  'unit',
+  'thing',
+  'object',
+  'entity',
+  'stuff',
+  'material',
+  'element',
+  'component',
+]);
+
 function extractTaxonomicGenusPhrases(gloss: string): string[] {
   const out: string[] = [];
   if (!gloss) return out;
   const firstClauseEnd = (() => {
     const dot = gloss.indexOf('.');
     const semi = gloss.indexOf(';');
-    if (dot !== -1 && semi !== -1) return Math.min(dot, semi);
-    if (dot !== -1) return dot;
-    if (semi !== -1) return semi;
-    return Math.min(gloss.length, 220);
+    const comma = gloss.indexOf(',');
+    let end = Math.min(gloss.length, 220);
+    if (dot !== -1) end = Math.min(end, dot);
+    if (semi !== -1) end = Math.min(end, semi);
+    if (comma !== -1) end = Math.min(end, comma);
+    return end;
   })();
   const head = gloss.slice(0, firstClauseEnd);
+
+  const trimAtRelationalClause = (raw: string): string => {
+    const stopMatch = /\s+(?:worn|made|crafted|forged|built|composed|constructed|located|situated|placed|used|designed|intended|powered|fueled|owned|authored|created|founded|that|which|who|where|when)\b/i.exec(raw);
+    return (stopMatch ? raw.slice(0, stopMatch.index) : raw).trim();
+  };
 
   const markers = [
     'is a branch of ',
@@ -337,6 +374,7 @@ function extractTaxonomicGenusPhrases(gloss: string): string[] {
     'is a type of ',
     'is a kind of ',
     'is a form of ',
+    'is a piece of ',
     'is an ',
     'is a ',
     'are ',
@@ -353,7 +391,7 @@ function extractTaxonomicGenusPhrases(gloss: string): string[] {
     if (idx === -1) continue;
     const after = head.slice(idx + mk.length).trim();
     const stopIdx = after.search(/[,.;:()]/);
-    const phrase = (stopIdx === -1 ? after : after.slice(0, stopIdx)).trim();
+    const phrase = trimAtRelationalClause((stopIdx === -1 ? after : after.slice(0, stopIdx)).trim());
     if (phrase) out.push(phrase);
   }
 
@@ -362,7 +400,7 @@ function extractTaxonomicGenusPhrases(gloss: string): string[] {
   const lowTrimmed = trimmed.toLowerCase();
   for (const lead of ['the ', 'an ', 'a ']) {
     if (lowTrimmed.startsWith(lead)) {
-      const rest = trimmed.slice(lead.length).trim();
+      const rest = trimAtRelationalClause(trimmed.slice(lead.length).trim());
       if (rest) out.push(rest);
       break;
     }
@@ -416,6 +454,12 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
   const maxLinksPerCard = Math.max(1, Math.min(12, Math.round(input.options?.maxLinksPerCard ?? 4)));
   const includeKinds = input.options?.includeKinds ? new Set<ReconciliationKind>(input.options.includeKinds) : null;
   const dismissedIds = input.dismissedIds ?? new Set<string>();
+  const repWeights = {
+    genusPhrase: input.options?.reparentWeights?.genusPhrase ?? 0.76,
+    glossMatch: input.options?.reparentWeights?.glossMatch ?? 0.66,
+    exactLemmaBonus: input.options?.reparentWeights?.exactLemmaBonus ?? 0.08,
+    sigMatchBonus: input.options?.reparentWeights?.sigMatchBonus ?? 0.10,
+  };
 
   const activeCards = input.cards.filter((c) => c && !c.deleted);
   const allSynsets = input.lexicon.listSynsets();
@@ -554,7 +598,15 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       RECONCILE_ROOT_IDS.has(s.id) ||
       isSyntheticStub(s) ||
       s.status === 'seed' ||
-      s.provenance === 'yggdrasil-seed'
+      s.provenance === 'yggdrasil-seed' ||
+      s.tags.includes('reparent-locked')
+    ) {
+      continue;
+    }
+    const pairedCard = cardBySynsetId.get(s.id);
+    if (
+      pairedCard?.fields?.odin_reparent_locked === 'true' ||
+      pairedCard?.fields?.odin_reparent_locked === true
     ) {
       continue;
     }
@@ -565,7 +617,6 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       Boolean(curParent && isSyntheticStub(curParent));
     if (!parkedOnGenericOrStub) continue;
 
-    const pairedCard = cardBySynsetId.get(s.id);
     const contextText = `${s.gloss} ${pairedCard ? extractCardBodyText(pairedCard) : ''}`.trim();
     const genusPhrases = extractTaxonomicGenusPhrases(contextText);
     const cardCls = classifyEntitySig({
@@ -574,9 +625,22 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       pos: s.pos,
     });
 
-    const candidateMap = new Map<string, { target: LexicalSynsetNode; score: number; cues: string[] }>();
+    const candidateMap = new Map<
+      string,
+      {
+        target: LexicalSynsetNode;
+        score: number;
+        cues: string[];
+        cueKeys: Array<'genusPhrase' | 'glossMatch' | 'exactLemmaBonus' | 'sigMatchBonus'>;
+      }
+    >();
 
-    const scoreCandidate = (tok: string, basePts: number, cueLabel: string): void => {
+    const scoreCandidate = (
+      tok: string,
+      basePts: number,
+      baseKey: 'genusPhrase' | 'glossMatch',
+      cueLabel: string,
+    ): void => {
       if (tok.length < 3 || RECONCILE_STOPWORDS.has(tok) || tok === s.lemma.toLowerCase()) return;
       const key = `${s.pos}:${tok}`;
       if (!hasOwn(verifiedSynsetsByLemmaPos, key)) return;
@@ -590,28 +654,94 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
 
         let pts = basePts;
         const cues = [cueLabel];
+        const cueKeys: Array<'genusPhrase' | 'glossMatch' | 'exactLemmaBonus' | 'sigMatchBonus'> = [baseKey];
         if (cand.lemma.toLowerCase() === tok) {
-          pts += 0.08;
+          pts += repWeights.exactLemmaBonus;
+          cueKeys.push('exactLemmaBonus');
         }
         if (cand.sig !== 'CPT' && cand.sig === cardCls.sig && cardCls.confidence >= 0.72) {
-          pts += 0.10;
+          pts += repWeights.sigMatchBonus;
           cues.push(`SIG match (${cand.sig})`);
+          cueKeys.push('sigMatchBonus');
         }
         const prev = candidateMap.get(cand.id);
         if (!prev || pts > prev.score) {
-          candidateMap.set(cand.id, { target: cand, score: pts, cues });
+          candidateMap.set(cand.id, { target: cand, score: pts, cues, cueKeys });
         }
       }
     };
 
-    for (const phrase of genusPhrases) {
-      scanLowerTokensFast(phrase, (tok) => {
-        scoreCandidate(tok, 0.76, `genus phrase "${tok}"`);
+    const nonTaxonomicMentions = extractNonTaxonomicRelationMentions(contextText);
+    const nonTaxonomicTargetTokens = new Set<string>();
+    for (const relM of nonTaxonomicMentions) {
+      scanLowerTokensFast(relM.targetPhrase, (tok) => {
+        if (tok.length >= 3) nonTaxonomicTargetTokens.add(tok);
       });
     }
-    scanLowerTokensFast(s.gloss, (tok) => {
-      scoreCandidate(tok, 0.66, `gloss match "${tok}"`);
-    });
+
+    for (const phrase of genusPhrases) {
+      scanLowerTokensFast(phrase, (tok) => {
+        if (TRANSPARENT_TAXONOMIC_HEADS.has(tok) || nonTaxonomicTargetTokens.has(tok)) return;
+        scoreCandidate(tok, repWeights.genusPhrase, 'genusPhrase', `genus phrase "${tok}"`);
+      });
+    }
+
+    // Pass 2b: Emit non-taxonomic relationship link proposals (e.g., worn_on, made_of, protects,
+    // powered_by, located_in, owned_by, part_of) from gloss cues instead of false reparenting.
+    if (pairedCard && nonTaxonomicMentions.length > 0) {
+      const cardMatchesLabel = (c: CoreCardRecord, lowTarget: string): boolean => {
+        if (c.title.trim().toLowerCase() === lowTarget) return true;
+        const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
+        if (Array.isArray(rawAliases)) {
+          return rawAliases.some((a) => String(a).trim().toLowerCase() === lowTarget);
+        }
+        if (typeof rawAliases === 'string' && rawAliases.trim()) {
+          return rawAliases
+            .split(',')
+            .some((a) => a.trim().toLowerCase() === lowTarget);
+        }
+        return false;
+      };
+      for (const relM of nonTaxonomicMentions) {
+        const tgtLow = relM.targetPhrase.toLowerCase();
+        const tgtCard = activeCards.find(
+          (c) =>
+            c.nuid !== pairedCard.nuid &&
+            !isSystemProtectedCard(c) &&
+            cardMatchesLabel(c, tgtLow),
+        );
+        if (!tgtCard) continue;
+        const alreadyLinked = input.links.some(
+          (l) =>
+            l.sourceNuid === pairedCard.nuid &&
+            l.targetNuid === tgtCard.nuid &&
+            String(l.relationshipType ?? '').toLowerCase() === relM.relationshipType,
+        );
+        if (alreadyLinked) continue;
+        pushProposal({
+          id: `autolink:rel:${pairedCard.nuid}:${relM.relationshipType}:${tgtCard.nuid}`,
+          kind: 'auto_link',
+          confidence: 0.84,
+          tier: assignConfidenceTier(0.84, highThreshold),
+          safeToAutoApply: true,
+          targetCardNuid: pairedCard.nuid,
+          targetSynsetId: s.id,
+          targetTitle: pairedCard.title,
+          summary: `Link "${pairedCard.title}" >>${relM.relationshipType}>> "${tgtCard.title}" (via "${relM.cuePhrase}")`,
+          evidence: [`Non-taxonomic gloss cue "${relM.cuePhrase} ${relM.targetPhrase}"`],
+          payload: {
+            link: {
+              sourceNuid: pairedCard.nuid,
+              targetNuid: tgtCard.nuid,
+              targetTitle: tgtCard.title,
+              relationshipType: relM.relationshipType,
+              direction: 'forward',
+              axis: classifyEdgeVerbToAxis(relM.relationshipType),
+            },
+          },
+        });
+      }
+    }
 
     if (candidateMap.size === 0) continue;
     const bestEntry = Array.from(candidateMap.values()).sort(
@@ -625,7 +755,8 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       kind: 'reparent_synset',
       confidence: round3(conf),
       tier: assignConfidenceTier(conf, highThreshold),
-      safeToAutoApply: conf >= highThreshold,
+      // Never blindly auto-reparent without LLM verification or explicit user confirmation
+      safeToAutoApply: false,
       ...(pairedCard ? { targetCardNuid: pairedCard.nuid } : {}),
       targetSynsetId: s.id,
       targetTitle: pairedCard ? pairedCard.title : s.lemma,
@@ -635,6 +766,7 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
         prevHypernymId: s.hypernymId,
         nextHypernymId: bestEntry.target.id,
         nextHypernymLemma: bestEntry.target.lemma,
+        matchedCues: bestEntry.cueKeys,
       },
     });
   }

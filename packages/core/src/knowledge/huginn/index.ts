@@ -9,3 +9,4 @@ export * from './chokePoint';
 export * from './graphWalkEngine';
 export * from './epistemicGapScanner';
 export * from './systemBoundaryGuard';
+export * from './garEngine';

@@ -119,6 +119,7 @@ export interface CombinedSourceEvidence {
   contradictingSources: string[];
   tbdObservationCount: number;
   hasNonModelSupport: boolean;
+  competingValues: readonly string[];
 }
 
 export interface BeliefRecord {
@@ -142,12 +143,33 @@ export interface BeliefRecord {
   contradictingTiers: Record<SourceTrustTier, number>;
   disputed: boolean;
   hasNonModelSupport: boolean;
+  competingValues: readonly string[];
   observations: readonly BeliefEvidenceObservation[];
 }
 
 export interface BeliefLedgerCheckpoint {
   readonly arenaMark: ArenaCheckpoint;
   readonly snapshot: ReadonlyArray<readonly [string, BeliefEvidenceObservation[]]>;
+  readonly sleepRevisedSlots: readonly string[];
+}
+
+export interface BeliefLedgerSnapshot {
+  readonly version: 1;
+  readonly entries: ReadonlyArray<readonly [string, BeliefEvidenceObservation[]]>;
+  readonly sleepRevisedSlots: readonly string[];
+  readonly revisedValues?: ReadonlyArray<
+    readonly [
+      string,
+      {
+        readonly value: string | number | boolean;
+        readonly confidenceMilli: number;
+        readonly status: FactStatusValue;
+        readonly sourceDoc: string;
+        readonly spanStart: number;
+        readonly spanEnd: number;
+      },
+    ]
+  >;
 }
 
 export interface BeliefLedger {
@@ -172,6 +194,8 @@ export interface BeliefLedger {
   formatEntityTrustTag(entity: string): string | null;
   checkpoint(): BeliefLedgerCheckpoint;
   rollback(mark: BeliefLedgerCheckpoint): void;
+  exportSnapshot(): BeliefLedgerSnapshot;
+  importSnapshot(snapshot: BeliefLedgerSnapshot): void;
 }
 
 function emptyTierCounts(): Record<SourceTrustTier, number> {
@@ -290,6 +314,7 @@ export function combineSourceEvidence(
       contradictingSources: [],
       tbdObservationCount,
       hasNonModelSupport: false,
+      competingValues: [],
     };
   }
 
@@ -349,6 +374,16 @@ export function combineSourceEvidence(
       : FactStatus.PROVISIONAL;
 
   const uniqueSources = new Set([...supportingSources, ...contradictingSources]);
+  const competingValues: string[] = [];
+  const seenCompValues = new Set<string>();
+  for (const obs of observations) {
+    if (isTbdMarker(obs.value)) continue;
+    const raw = String(obs.value ?? '').trim();
+    const key = raw.toLowerCase();
+    if (!key || seenCompValues.has(key)) continue;
+    seenCompValues.add(key);
+    competingValues.push(raw);
+  }
 
   return {
     confidenceMilli,
@@ -366,6 +401,7 @@ export function combineSourceEvidence(
     contradictingSources,
     tbdObservationCount,
     hasNonModelSupport,
+    competingValues,
   };
 }
 
@@ -470,6 +506,7 @@ export function createBeliefLedger(options: {
     journal = attached.journal;
   }
 
+  const initialArenaMark = arena.checkpoint();
   const slotObservations = new Map<string, BeliefEvidenceObservation[]>();
   const sleepRevisedSlots = new Set<string>();
   const entityKeys = new Map<string, Set<string>>();
@@ -539,6 +576,7 @@ export function createBeliefLedger(options: {
       contradictingTiers: combined.contradictingTiers,
       disputed: combined.disputed,
       hasNonModelSupport: combined.hasNonModelSupport,
+      competingValues: combined.competingValues,
       observations: observations.map((o) => ({ ...o })),
     };
   };
@@ -607,7 +645,6 @@ export function createBeliefLedger(options: {
       list.push(obs);
       slotObservations.set(sk, list);
       sleepRevisedSlots.delete(sk);
-      sleepRevisedSlots.add(sk);
       trackKey(entity, key);
 
       const combined = combineSourceEvidence(list);
@@ -738,13 +775,18 @@ export function createBeliefLedger(options: {
       return {
         arenaMark: arena.checkpoint(),
         snapshot,
+        sleepRevisedSlots: Array.from(sleepRevisedSlots),
       };
     },
 
     rollback(mark: BeliefLedgerCheckpoint): void {
       arena.rollback(mark.arenaMark);
       slotObservations.clear();
+      sleepRevisedSlots.clear();
       entityKeys.clear();
+      for (const sk of mark.sleepRevisedSlots ?? []) {
+        sleepRevisedSlots.add(sk);
+      }
       for (const [k, list] of mark.snapshot) {
         slotObservations.set(k, list.map((o) => ({ ...o })));
         const sep = k.indexOf('\u0000');
@@ -753,12 +795,122 @@ export function createBeliefLedger(options: {
         }
       }
     },
+
+    exportSnapshot(): BeliefLedgerSnapshot {
+      const entries: Array<readonly [string, BeliefEvidenceObservation[]]> = [];
+      const revisedValues: NonNullable<BeliefLedgerSnapshot['revisedValues']>[number][] = [];
+      for (const [k, list] of slotObservations.entries()) {
+        entries.push([k, list.map((o) => ({ ...o }))]);
+        if (sleepRevisedSlots.has(k)) {
+          const sep = k.indexOf('\u0000');
+          if (sep > 0) {
+            const eid = arena.symbols.getEntityId(k.slice(0, sep));
+            const kid = arena.symbols.getKeyId(k.slice(sep + 1));
+            const view = eid >= 0 && kid >= 0 ? arena.getFact(eid, kid) : null;
+            const val = eid >= 0 && kid >= 0 ? arena.getFactValue(eid, kid) : undefined;
+            if (view && view.kind !== FactKind.UNSET && val !== undefined) {
+              revisedValues.push([
+                k,
+                {
+                  value: val,
+                  confidenceMilli: view.confidenceMilli,
+                  status: view.status,
+                  sourceDoc: view.sourceDoc,
+                  spanStart: view.spanStart,
+                  spanEnd: view.spanEnd,
+                },
+              ]);
+            }
+          }
+        }
+      }
+      return {
+        version: 1,
+        entries,
+        sleepRevisedSlots: Array.from(sleepRevisedSlots),
+        revisedValues,
+      };
+    },
+
+    importSnapshot(snapshot: BeliefLedgerSnapshot): void {
+      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return;
+      arena.rollback(initialArenaMark);
+      slotObservations.clear();
+      sleepRevisedSlots.clear();
+      entityKeys.clear();
+      for (const sk of snapshot.sleepRevisedSlots ?? []) {
+        sleepRevisedSlots.add(sk);
+      }
+      const revisedBySlot = new Map(snapshot.revisedValues ?? []);
+      for (const [sk, list] of snapshot.entries) {
+        const sep = sk.indexOf('\u0000');
+        if (sep <= 0) continue;
+        const entity = sk.slice(0, sep);
+        const key = sk.slice(sep + 1);
+        const copied = list.map((o) => ({ ...o }));
+        slotObservations.set(sk, copied);
+        trackKey(entity, key);
+        const rev = revisedBySlot.get(sk);
+        if (rev) {
+          writeSlotToArena(
+            entity,
+            key,
+            rev.value,
+            rev.confidenceMilli,
+            rev.status,
+            rev.sourceDoc,
+            rev.spanStart,
+            rev.spanEnd,
+          );
+          continue;
+        }
+        const combined = combineSourceEvidence(copied);
+        const priorSupport = copied.find((item) => item.stance !== 'contradict' && !isTbdMarker(item.value));
+        const val = priorSupport?.value ?? copied.find((item) => !isTbdMarker(item.value))?.value ?? '[TBD]';
+        const spanObs = copied.find((item) => Number(item.spanStart ?? -1) >= 0) ?? copied[0];
+        writeSlotToArena(
+          entity,
+          key,
+          val,
+          combined.confidenceMilli,
+          combined.status,
+          spanObs?.sourceDoc ?? 'snapshot',
+          Number(spanObs?.spanStart ?? -1),
+          Number(spanObs?.spanEnd ?? -1),
+        );
+      }
+    },
   };
 
   return ledger;
 }
 
+import type { CalibrationTallySnapshot } from './runeDescent';
+
 /** Write weighted observations through a BeliefLedger so sources combine without double-counting copies. */
 export function commitWeightedBeliefs(ledger: BeliefLedger, facts: readonly IngestedFactInput[]): number {
   return ledger.recordBatch(facts);
+}
+
+/** Projects a CalibrationTally snapshot into an integer Ymir calibration_gap drive summary. */
+export function summarizeCalibrationGapSignal(snapshot?: CalibrationTallySnapshot): {
+  readonly calibrationGapMilli: number;
+  readonly overconfidentTier: string | null;
+} {
+  if (!snapshot || snapshot.totalSamples === 0) {
+    return { calibrationGapMilli: 0, overconfidentTier: null };
+  }
+  let worstTier: string | null = null;
+  let worstGap = 0;
+  for (const k of Object.keys(snapshot.tiers)) {
+    const t = snapshot.tiers[k];
+    if (t && t.gapMilli > worstGap) {
+      worstGap = t.gapMilli;
+      worstTier = k;
+    }
+  }
+  return {
+    calibrationGapMilli: Math.max(0, Math.min(1000, Math.max(snapshot.eceMilli, worstGap))),
+    overconfidentTier: worstTier,
+  };
 }

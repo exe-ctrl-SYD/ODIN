@@ -8,7 +8,9 @@ import {
   type UnlinkedMentionGap,
 } from '../../knowledge/huginn/epistemicGapScanner';
 import { isSystemProtectedCard } from '../../knowledge/huginn/systemBoundaryGuard';
+import type { ObserverRole } from '../../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreWorldState } from '../../persistence/store';
+import { DEFAULT_TAG_BEHAVIOR_REGISTRY } from '../../tags/tagActionBehaviors';
 import {
   SmartObjectAffordanceRegistry,
   type SmartObjectAffordance,
@@ -18,7 +20,9 @@ export type CardAffordanceKind =
   | 'ask_missing_field'
   | 'propose_link'
   | 'open_source_span'
-  | 'merge_candidate_review';
+  | 'merge_candidate_review'
+  | 'tag_dynamic_action'
+  | 'link_relation_affordance';
 
 export interface CardAffordanceDescriptor extends SmartObjectAffordance {
   kind: CardAffordanceKind;
@@ -30,12 +34,17 @@ export interface CardAffordanceDescriptor extends SmartObjectAffordance {
   spanEnd?: number;
   mergeCandidate?: string;
   aliasSurface?: string;
+  actionId?: string;
+  relationshipType?: string;
+  linkedNuid?: string;
 }
 
 export interface VaultCardAffordancesInput {
   missingTemplateFields?: readonly MissingTemplateFieldGap[];
   unlinkedMentions?: readonly UnlinkedMentionGap[];
   stagedWhisperIds?: ReadonlySet<string>;
+  observer?: string;
+  role?: ObserverRole;
   maxAffordances?: number;
   maxPerCard?: number;
 }
@@ -149,12 +158,18 @@ export function collectCardAffordancesForCard(
     unlinkedMentions?: readonly UnlinkedMentionGap[];
     aliasMergeHintsByNuid?: ReadonlyMap<string, readonly string[]>;
     stagedWhisperIds?: ReadonlySet<string>;
+    observer?: string;
+    role?: ObserverRole;
     maxPerCard?: number;
   },
 ): CardAffordanceDescriptor[] {
   if (!isSmartObjectEligibleCard(card)) return [];
   const { world, stagedWhisperIds } = context;
-  const maxPerCard = Math.max(1, Math.min(8, Math.trunc(context.maxPerCard ?? 4)));
+  const maxPerCard = Math.max(1, Math.min(12, Math.trunc(context.maxPerCard ?? 6)));
+  const isCreator =
+    context.role === undefined ||
+    context.role === 'creator' ||
+    String(context.observer ?? '').startsWith('creator:');
   const cardSlug = slugifyAffordancePart(card.title, 20);
   const out: CardAffordanceDescriptor[] = [];
   const seenIds = new Set<string>();
@@ -333,6 +348,78 @@ export function collectCardAffordancesForCard(
     }
   }
 
+  // 5. tag_dynamic_action (dynamic actions & behavior trees attached to the card's tags)
+  const tagActions = DEFAULT_TAG_BEHAVIOR_REGISTRY.collectActionsForTags(card.tags ?? []);
+  for (const spec of tagActions) {
+    if (out.length >= maxPerCard) break;
+    const actSlug = slugifyAffordancePart(spec.actionId.replace(/^@ACT:/i, ''), 24);
+    pushUnique({
+      id: `tag_act_${cardSlug}_${actSlug}`,
+      kind: 'tag_dynamic_action',
+      objectNuid: card.nuid,
+      objectTitle: card.title,
+      affordanceTag: '#tag_action',
+      label: `${spec.label} on ${card.title}`,
+      cost: Math.max(1, spec.cost),
+      preconditions: Object.keys(spec.preconditions).map((k) => ({ fact: k, operator: 'truthy' as const })),
+      effects: Object.entries(spec.effects).map(([k, v]) => ({ fact: k, operation: 'set' as const, value: v })),
+      loreScriptVerb: spec.actionId.replace(/^@ACT:/i, ''),
+      actionId: spec.actionId,
+    });
+  }
+
+  // 6. link_relation_affordance (smart-object actions derived from world.links, Huginn-filtered)
+  const classifyRelAffordance = (relLow: string): { tag: string; verb: string; prefix: string } | null => {
+    if (['made_of', 'crafted_from', 'forged_from', 'built_from', 'composed_of', 'consists_of', 'part_of'].includes(relLow)) {
+      return { tag: '#composition', verb: 'inspect_material_composition', prefix: 'Inspect Composition' };
+    }
+    if (['worn_on', 'worn_over', 'equipped_on', 'protects', 'shields', 'guards', 'defends'].includes(relLow)) {
+      return { tag: '#protection', verb: 'equip_or_protect', prefix: 'Equip / Protect' };
+    }
+    if (['powered_by', 'fueled_by', 'requires', 'depends_on'].includes(relLow)) {
+      return { tag: '#dependency', verb: 'verify_power_dependency', prefix: 'Verify Dependency' };
+    }
+    if (['located_in', 'stored_in', 'housed_in', 'contains'].includes(relLow)) {
+      return { tag: '#spatial', verb: 'locate_or_retrieve', prefix: 'Locate / Retrieve' };
+    }
+    if (['causes', 'triggers', 'prevents', 'inhibits', 'activates', 'enables', 'regulates'].includes(relLow)) {
+      return { tag: '#causal', verb: 'trace_causal_effect', prefix: 'Trace Causal Link' };
+    }
+    return null;
+  };
+
+  for (const link of world.links) {
+    if (out.length >= maxPerCard) break;
+    if (link.sourceNuid !== card.nuid && link.targetNuid !== card.nuid) continue;
+    const otherNuid = link.sourceNuid === card.nuid ? link.targetNuid : link.sourceNuid;
+    const otherCard = world.cards.get(otherNuid);
+    if (!otherCard || otherCard.deleted) continue;
+    if (!isCreator) {
+      if (link.isSecret) continue;
+      const bState = otherCard.boundary?.state ?? 'open';
+      const clearance = otherCard.boundary?.clearance ?? 'public';
+      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') continue;
+    }
+    const relLow = String(link.relationshipType ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const mapped = classifyRelAffordance(relLow);
+    if (!mapped) continue;
+    const targetSlug = slugifyAffordancePart(otherCard.title || otherCard.nuid, 16);
+    pushUnique({
+      id: `link_aff_${cardSlug}_${slugifyAffordancePart(relLow, 14)}_${targetSlug}`,
+      kind: 'link_relation_affordance',
+      objectNuid: card.nuid,
+      objectTitle: card.title,
+      affordanceTag: mapped.tag,
+      label: `${mapped.prefix} (${relLow} -> ${otherCard.title})`,
+      cost: 1.3,
+      preconditions: [],
+      effects: [{ fact: `${mapped.verb}_checked`, operation: 'set', value: true }],
+      loreScriptVerb: mapped.verb,
+      relationshipType: relLow,
+      linkedNuid: otherCard.nuid,
+    });
+  }
+
   return out;
 }
 
@@ -344,13 +431,19 @@ export function buildVaultCardAffordanceRegistry(
   world: CoreWorldState,
   input: VaultCardAffordancesInput = {},
 ): VaultCardAffordanceBundle {
-  const maxAffordances = Math.max(1, Math.min(128, Math.trunc(input.maxAffordances ?? 32)));
-  const maxPerCard = Math.max(1, Math.min(8, Math.trunc(input.maxPerCard ?? 4)));
+  const maxAffordances = Math.max(1, Math.min(256, Math.trunc(input.maxAffordances ?? 64)));
+  const maxPerCard = Math.max(1, Math.min(12, Math.trunc(input.maxPerCard ?? 6)));
   const activeCards: CoreCardRecord[] = [];
   const activeByKey = new Map<string, CoreCardRecord[]>();
 
   for (const card of world.cards.values()) {
     if (!isSmartObjectEligibleCard(card)) continue;
+    const isCreator = input.role === undefined || input.role === 'creator' || String(input.observer ?? '').startsWith('creator:');
+    if (!isCreator) {
+      const bState = card.boundary?.state ?? 'open';
+      const clearance = card.boundary?.clearance ?? 'public';
+      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') continue;
+    }
     activeCards.push(card);
     const k = entityIdentityKey(card.title);
     if (k) {
@@ -400,6 +493,8 @@ export function buildVaultCardAffordanceRegistry(
       unlinkedMentions,
       aliasMergeHintsByNuid,
       stagedWhisperIds: input.stagedWhisperIds,
+      observer: input.observer,
+      role: input.role,
       maxPerCard,
     });
     for (const aff of cardAffs) {

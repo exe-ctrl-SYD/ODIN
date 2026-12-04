@@ -207,6 +207,7 @@ export interface LocalModelSynthesisRequest extends GroundedSynthesisInput {
   toolSummary?: string;
   userProfileContext?: string;
   timeoutMs?: number;
+  lockPriority?: LoopbackLmPriority;
 }
 
 export interface LocalModelSynthesisResult {
@@ -267,7 +268,7 @@ export async function generateGroundedOrLoopback(
 
   try {
     return await withLoopbackLmLock(
-      { source: 'tracery-synthesis', label: req.focalTitle || 'synthesis', priority: 'normal' },
+      { source: 'tracery-synthesis', label: req.focalTitle || 'synthesis', priority: req.lockPriority ?? 'high' },
       async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), req.timeoutMs ?? 120_000);
@@ -1597,7 +1598,7 @@ export async function extractImplicitRelationsWithLoopback(
 export interface LearnedConceptResult {
   term: string;
   status: 'already_known' | 'learned_and_committed' | 'staged_for_review' | 'rejected_by_verifier' | 'queued_tbd_offline';
-  mode: 'yggdrasil-cache' | 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
+  mode: 'yggdrasil-cache' | 'inward-memory' | 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
   pos?: LexicalPos;
   synsetId?: string;
   sig?: string;
@@ -1642,7 +1643,7 @@ export type LoopbackRejectionCategory =
 export interface LoopbackTransducerTelemetryEvent {
   id: string;
   timestamp: string;
-  source: 'learn_concept' | 'synset_enrichment' | 'sig_template_field' | 'tracery_synthesis';
+  source: 'learn_concept' | 'learn_compound' | 'synset_enrichment' | 'sig_template_field' | 'tracery_synthesis';
   target: string;
   model: string;
   mode: string;
@@ -2107,14 +2108,121 @@ const CONCEPT_LEARN_SYSTEM_CONTRACT = [
   'Example 2 (interjection): {"pos":"intj","hypernym":"utterance_cue","definition":"An expression of good wishes spoken when someone departs.","meronyms":[],"synonyms":["goodbye"]}',
 ].join('\n');
 
+export interface InwardMentionRecord {
+  readonly sourceId: string;
+  readonly title?: string;
+  readonly snippet: string;
+  readonly relations?: readonly string[];
+  readonly aliases?: readonly string[];
+}
+
+export interface InwardLookupResult {
+  readonly resolved: boolean;
+  readonly term: string;
+  readonly pos: 'noun' | 'verb' | 'adj';
+  readonly hypernym: string;
+  readonly definition: string;
+  readonly interpolatedRelations: readonly string[];
+  readonly mentionIds: readonly string[];
+}
+
 /**
- * Demand-Driven Self-Teaching Loop ("give Odin an unknown word -> ask local LM -> verify -> commit to Yggdrasil -> emit SFT record").
+ * Deterministic interpolation between two own-memory mentions sharing an anchor or role
+ * without calling an external LM.
+ */
+export function interpolateConstrainedGap(
+  term: string,
+  mentions: readonly InwardMentionRecord[],
+): { readonly interpolatedRelations: string[]; readonly inferredHypernym: string | null } {
+  const cleanTerm = term.trim().toLowerCase();
+  const relSet = new Set<string>();
+  let inferredHypernym: string | null = null;
+  const escaped = cleanTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const isARe = new RegExp(`\\b${escaped}\\b\\s+(?:is|was|are|were)\\s+(?:an?|the)\\s+([a-z][a-z0-9_-]{2,28})`, 'i');
+  const partHeadSkip = new Set(['piece', 'part', 'type', 'kind', 'form', 'item']);
+
+  for (const m of mentions) {
+    if (Array.isArray(m.relations)) {
+      for (const r of m.relations) {
+        if (r && r.trim()) relSet.add(r.trim());
+      }
+    }
+    const text = `${m.title ?? ''} ${m.snippet ?? ''}`;
+    const match = isARe.exec(text);
+    if (match && match[1]) {
+      const cand = match[1].toLowerCase();
+      if (!partHeadSkip.has(cand) && cand !== cleanTerm && !inferredHypernym) {
+        inferredHypernym = cand;
+      }
+    }
+  }
+  return { interpolatedRelations: Array.from(relSet), inferredHypernym };
+}
+
+/**
+ * Inward-lookup-first resolver: checks own-memory mentions and constrained interpolation
+ * before ever issuing a bare dictionary LM call.
+ */
+export function resolveConceptInwardFirst(
+  term: string,
+  mentions: readonly InwardMentionRecord[],
+): InwardLookupResult {
+  const clean = term.trim().toLowerCase();
+  const relevant = mentions.filter((m) => {
+    const hay = `${m.title ?? ''} ${m.snippet} ${(m.aliases ?? []).join(' ')} ${(m.relations ?? []).join(' ')}`.toLowerCase();
+    return hay.includes(clean);
+  });
+  if (relevant.length === 0) {
+    return {
+      resolved: false,
+      term: clean,
+      pos: 'noun',
+      hypernym: 'entity',
+      definition: '',
+      interpolatedRelations: [],
+      mentionIds: [],
+    };
+  }
+
+  const { interpolatedRelations, inferredHypernym } = interpolateConstrainedGap(clean, relevant);
+  const mentionIds = relevant.map((m) => m.sourceId).filter(Boolean).slice(0, 6);
+  const bestSnippet = relevant[0]?.snippet?.trim() ?? '';
+  if (inferredHypernym || interpolatedRelations.length >= 2 || (relevant.length >= 2 && bestSnippet.length >= 24)) {
+    const hypernym = inferredHypernym || 'entity';
+    const relSummary = interpolatedRelations.slice(0, 3).join('; ');
+    const definition = relSummary
+      ? `Observed in own memory (${mentionIds.length} source${mentionIds.length === 1 ? '' : 's'}): ${relSummary}.`
+      : bestSnippet.slice(0, 180);
+    return {
+      resolved: Boolean(inferredHypernym || interpolatedRelations.length >= 2),
+      term: clean,
+      pos: 'noun',
+      hypernym,
+      definition,
+      interpolatedRelations,
+      mentionIds,
+    };
+  }
+  return {
+    resolved: false,
+    term: clean,
+    pos: 'noun',
+    hypernym: inferredHypernym || 'entity',
+    definition: bestSnippet.slice(0, 180),
+    interpolatedRelations,
+    mentionIds,
+  };
+}
+
+/**
+ * Demand-Driven Self-Teaching Loop ("give Odin an unknown word -> check inward memory -> ask local LM -> verify -> commit to Yggdrasil -> emit SFT record").
  * Never hallucinates definitions offline: if no loopback LM or manual candidate is provided, returns `queued_tbd_offline`.
  */
 export async function learnUnknownConceptLoop(
   rawTerm: string,
   options: {
     contextProse?: string;
+    inwardMentions?: readonly InwardMentionRecord[];
     endpointUrl?: string;
     modelName?: string;
     apiFormat?: LoopbackApiFormat;
@@ -2154,8 +2262,22 @@ export async function learnUnknownConceptLoop(
     };
   }
 
+  const inwardCheck = options.inwardMentions?.length
+    ? resolveConceptInwardFirst(term, options.inwardMentions)
+    : null;
+
   let candidate = options.manualCandidate ?? null;
   let mode: LearnedConceptResult['mode'] = candidate ? 'offline-manual-candidate' : 'offline-tbd';
+  if (!candidate && inwardCheck?.resolved && inwardCheck.definition) {
+    candidate = {
+      pos: inwardCheck.pos,
+      hypernym: inwardCheck.hypernym,
+      definition: inwardCheck.definition,
+      meronyms: [],
+      synonyms: [],
+    };
+    mode = 'inward-memory';
+  }
   let errorReason: string | undefined;
   let telemPrompt = '';
   let telemRawResponse = '';
@@ -2193,8 +2315,15 @@ export async function learnUnknownConceptLoop(
 
   if (canUseLoopback && options.endpointUrl) {
     const domainHints = extractContextDomainHints(term, options.contextProse);
+    const mentionPassages = (options.inwardMentions ?? [])
+      .slice(0, 4)
+      .map((m) => `- [${m.sourceId}] ${m.snippet.slice(0, 140)}`)
+      .join('\n');
     const basePrompt = [
-      `Define the English word "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`,
+      mentionPassages
+        ? `Given these passages from memory, define "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`
+        : `Define the English word "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`,
+      mentionPassages ? `MEMORY PASSAGES:\n${mentionPassages}` : '',
       domainHints.length > 0
         ? `RELATED DOMAIN TAGS (optional sense disambiguation only — define ONLY "${term}", do NOT define these tags): ${domainHints.join(', ')}`
         : '',
@@ -2230,7 +2359,7 @@ export async function learnUnknownConceptLoop(
 
       try {
         const respData = await withLoopbackLmLock(
-          { source: 'learn-concept', label: term, priority: 'normal' },
+          { source: 'learn-concept', label: term, priority: 'passive' },
           async () => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
@@ -2255,7 +2384,9 @@ export async function learnUnknownConceptLoop(
                       prompt,
                       format: conceptSchema,
                       stream: false,
-                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160 },
+                      context: [],
+                      keep_alive: '2m',
+                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 160, num_ctx: 2048 },
                     },
                 ),
                 signal: controller.signal,
@@ -2530,38 +2661,6 @@ export async function learnUnknownConceptLoop(
     };
   }
 
-  if (
-    !parentSynsetId &&
-    cleanHypernym &&
-    cleanHypernym !== defaultHypLemma &&
-    cleanHypernym !== 'entity' &&
-    cleanHypernym !== 'act' &&
-    cleanHypernym !== term &&
-    /^[a-z][a-z_-]{1,22}$/.test(cleanHypernym)
-  ) {
-    const parentCls = classifyEntitySig({
-      title: cleanHypernym,
-      body: candidate.definition,
-      pos,
-      lexicalConceptMode: true,
-    });
-    const parentSig =
-      parentCls.confidence >= 0.72 && parentCls.sig !== 'LOR' && parentCls.sig !== 'CPT'
-        ? parentCls.sig
-        : undefined;
-    const parentCommit = lexicon.commitLexicalProposal({
-      lemma: cleanHypernym,
-      pos,
-      gloss: `Taxonomic category containing concepts such as ${term}.`,
-      ...(parentSig ? { sig: parentSig } : {}),
-      hypernymId: rootFallback,
-      tags: ['auto-hypernym'],
-      materializeMeronymStubs: false,
-      actor: mode === 'loopback-slm' ? 'loopback:slm' : 'user:manual',
-      rationale: `Auto-bootstrapped parent hypernym for "${term}"`,
-    });
-    parentSynsetId = parentCommit.committedSynset?.id;
-  }
   parentSynsetId = parentSynsetId ?? rootFallback;
 
   const parentNode = parentSynsetId ? lexicon.getSynset(parentSynsetId) : undefined;
@@ -2825,7 +2924,7 @@ export async function learnCompoundConceptLoop(
 
       try {
         const respData = await withLoopbackLmLock(
-          { source: 'learn-compound', label: phrase, priority: 'normal' },
+          { source: 'learn-compound', label: phrase, priority: 'passive' },
           async () => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
@@ -2850,7 +2949,9 @@ export async function learnCompoundConceptLoop(
                       prompt,
                       format: compoundSchema,
                       stream: false,
-                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180 },
+                      context: [],
+                      keep_alive: '2m',
+                      options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180, num_ctx: 2048 },
                     },
                 ),
                 signal: controller.signal,
@@ -3316,7 +3417,7 @@ function cleanShortEntityNameList(
 }
 
 const EVIDENCE_STOPWORDS = new Set([
-  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'with', 'that', 'this', 'from', 'into',
+  'the', 'and', 'for', 'are', 'but', 'you', 'with', 'that', 'this', 'from', 'into',
   'was', 'were', 'has', 'have', 'had', 'his', 'her', 'its', 'their', 'they', 'she', 'him',
   'who', 'whom', 'what', 'which', 'where', 'when', 'been', 'being', 'will', 'would', 'could',
   'should', 'can', 'may', 'might', 'does', 'did', 'done', 'than', 'then', 'about', 'also',
@@ -3360,10 +3461,10 @@ function verifyExtractedFieldAgainstEvidence(
   const evTokenSet = new Set(normEv.split(' ').filter(Boolean));
   const hasToken = (tok: string) => {
     if (evTokenSet.has(tok)) return true;
-    if (tok.length >= 4) {
+    if (tok.length >= 5) {
       for (const et of evTokenSet) {
-        if (et.startsWith(tok.slice(0, Math.min(tok.length, 5))) || tok.startsWith(et.slice(0, Math.min(et.length, 5)))) {
-          if (Math.abs(et.length - tok.length) <= 4) return true;
+        if (et.length >= 5 && (et.startsWith(tok.slice(0, 5)) || tok.startsWith(et.slice(0, 5)))) {
+          if (Math.abs(et.length - tok.length) <= 3) return true;
         }
       }
     }
@@ -3388,6 +3489,38 @@ function verifyExtractedFieldAgainstEvidence(
     sanitizedQuote = '';
   }
 
+  // Reject negation flips between suggestedValue and matched evidence/quote
+  const negationRe = /\b(?:not|never|cannot|can't|doesn't|didn't|won't|neither|nor|none)\b/i;
+  const valHasNeg = negationRe.test(suggestedValue);
+  const compareSlice = sanitizedQuote ? `${sanitizedQuote} ${evidenceSourceText}` : evidenceSourceText;
+  const evSentences = compareSlice
+    .split(/[.!?\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valTokens = extractSubstantiveEvidenceTokens(suggestedValue);
+  if (valTokens.length > 0) {
+    let bestSent = '';
+    let bestOverlap = 0;
+    for (const s of evSentences) {
+      const sToks = new Set(extractSubstantiveEvidenceTokens(s));
+      let overlap = 0;
+      for (const vt of valTokens) {
+        if (sToks.has(vt)) overlap += 1;
+      }
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        bestSent = s;
+      }
+    }
+    if (bestSent && bestOverlap >= 1 && valHasNeg !== negationRe.test(bestSent)) {
+      return {
+        ok: false,
+        sanitizedQuote,
+        errorReason: 'Rejected ungrounded hallucination: negation polarity conflicts with Odin evidence.',
+      };
+    }
+  }
+
   // Every mid-sentence capitalized proper noun in suggestedValue must appear in evidence
   const capMatches = Array.from(suggestedValue.matchAll(/\b([A-Z][a-z]{2,24})\b/g));
   for (const m of capMatches) {
@@ -3404,7 +3537,6 @@ function verifyExtractedFieldAgainstEvidence(
     }
   }
 
-  const valTokens = extractSubstantiveEvidenceTokens(suggestedValue);
   if (valTokens.length === 0) {
     const normVal = normalizeEvidenceCompareText(suggestedValue);
     if (!normVal || !normEv.includes(normVal)) {
@@ -3482,7 +3614,7 @@ export async function resolveTemplateFieldGapWithLoopback(
     const endpointUrl = options.endpointUrl;
     try {
       const respData = await withLoopbackLmLock(
-        { source: 'sig-template-field', label: `${gap.cardTitle}.${gap.fieldKey}`, priority: 'normal' },
+        { source: 'sig-template-field', label: `${gap.cardTitle}.${gap.fieldKey}`, priority: 'passive' },
         async () => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
@@ -3507,7 +3639,9 @@ export async function resolveTemplateFieldGapWithLoopback(
                     prompt: promptPkg.prompt,
                     format: promptPkg.jsonSchema,
                     stream: false,
-                    options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 240 },
+                    context: [],
+                    keep_alive: '2m',
+                    options: { temperature: 0.1, repeat_penalty: 1.15, num_predict: 240, num_ctx: 2048 },
                   },
               ),
               signal: controller.signal,
@@ -3849,7 +3983,7 @@ export async function enrichSynsetGapWithLoopback(
     const t0 = Date.now();
     try {
       const respData = await withLoopbackLmLock(
-        { source: 'synset-enrichment', label: `${synset.id}:${gap.field}`, priority: 'normal' },
+        { source: 'synset-enrichment', label: `${synset.id}:${gap.field}`, priority: 'passive' },
         async () => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
@@ -3870,7 +4004,9 @@ export async function enrichSynsetGapWithLoopback(
                     prompt,
                     format: schema,
                     stream: false,
-                    options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180 },
+                    context: [],
+                    keep_alive: '2m',
+                    options: { temperature: 0.1, repeat_penalty: 1.2, num_predict: 180, num_ctx: 2048 },
                   },
               ),
               signal: controller.signal,

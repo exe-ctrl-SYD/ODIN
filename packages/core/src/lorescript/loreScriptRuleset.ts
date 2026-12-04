@@ -6,12 +6,14 @@ import {
   TBD_SENTINEL,
   fxDiv,
   fxMul,
+  fxSqrt,
   intAdd,
   intDivFloor,
   intModFloor,
   intMul,
   intSub,
   isTbdSentinel,
+  isqrt,
   parseFixedLiteral,
   saturateInt32,
 } from '../kernel/fixedMath';
@@ -212,8 +214,8 @@ function evaluateExpressionStrict(
       if (input[pos] === '(') {
         const helper = nameMatch[0].toLowerCase();
         const allowed = integerMode
-          ? ['floor', 'ceil', 'round', 'abs', 'min', 'max', 'clamp']
-          : ['floor', 'ceil', 'round', 'abs', 'min', 'max'];
+          ? ['floor', 'ceil', 'round', 'abs', 'min', 'max', 'clamp', 'isqrt']
+          : ['floor', 'ceil', 'round', 'abs', 'min', 'max', 'isqrt'];
         if (!allowed.includes(helper)) {
           throw new FormulaEvalError(`function not allowed: ${nameMatch[0]}`, 'unsafe_expression');
         }
@@ -232,7 +234,7 @@ function evaluateExpressionStrict(
           throw new FormulaEvalError('unclosed helper call', 'unsafe_expression');
         }
         pos++;
-        if (['floor', 'ceil', 'round', 'abs'].includes(helper) && args.length !== 1) {
+        if (['floor', 'ceil', 'round', 'abs', 'isqrt'].includes(helper) && args.length !== 1) {
           throw new FormulaEvalError(`${helper}() expects 1 argument`, 'unsafe_expression');
         }
         if (helper === 'clamp' && args.length !== 3) {
@@ -246,6 +248,15 @@ function evaluateExpressionStrict(
         const nums = args.map((arg) =>
           milli && !arg.milli ? intMul(arg.value, FIXED_SCALE) : arg.value,
         );
+        if (helper === 'isqrt') {
+          if (nums[0] < 0) {
+            throw new FormulaEvalError('isqrt() negative input not allowed', 'unsafe_expression');
+          }
+          return {
+            value: milli ? fxSqrt(nums[0]) : isqrt(nums[0]),
+            milli,
+          };
+        }
         if (helper === 'floor') {
           return {
             value: milli ? Math.floor(nums[0] / FIXED_SCALE) * FIXED_SCALE : Math.floor(nums[0]),

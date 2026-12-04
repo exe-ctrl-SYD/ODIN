@@ -10,7 +10,7 @@ import {
 
 type ConceptLexicon = ReturnType<typeof getDefaultYggdrasilLexicon>;
 
-export type ConceptDutyValkyrie = 'rota' | 'sigrun' | 'brynhildr' | 'eir' | 'freya';
+export type ConceptDutyValkyrie = 'rota' | 'sigrun' | 'brynhildr' | 'eir' | 'freya' | 'skuld';
 
 export interface ValkyrieDutyVerdict {
   valkyrie: ConceptDutyValkyrie;

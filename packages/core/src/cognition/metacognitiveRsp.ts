@@ -483,3 +483,45 @@ export function diffuseActiveRspOverGraph(
 
   return report;
 }
+
+export interface UnifiedAttentionRspParams {
+  readonly ambientEnergyMilli: number;
+  readonly activationEnergyMilli: number;
+  readonly temperatureMilli: number;
+  readonly dropThresholdMilli: number;
+  readonly spreadMilli: number;
+  readonly retentionMilli: number;
+}
+
+/**
+ * Unifies Attention Engine Temperature & drop thresholds with RSP ambient & activation
+ * energy in pure fixed-point milli math so attention and cognitive chemistry share one mechanism.
+ */
+export function unifyAttentionAndRspParameters(input: {
+  readonly temperatureMilli?: number;
+  readonly dropThresholdMilli?: number;
+  readonly ambientEnergyMilli?: number;
+  readonly activationEnergyMilli?: number;
+  readonly overlayDeltaMilli?: number;
+}): UnifiedAttentionRspParams {
+  const baseTemp = input.temperatureMilli ?? input.ambientEnergyMilli ?? 650;
+  const temperatureMilli = Math.max(100, Math.min(1500, Math.trunc(baseTemp)));
+  const ambientEnergyMilli = Math.max(100, Math.min(1000, temperatureMilli));
+
+  const baseActivation = input.activationEnergyMilli ?? input.dropThresholdMilli ?? 350;
+  const delta = Math.max(-100, Math.min(100, Math.trunc(input.overlayDeltaMilli ?? 0)));
+  const activationEnergyMilli = Math.max(50, Math.min(950, Math.trunc(baseActivation) + delta));
+  const dropThresholdMilli = activationEnergyMilli;
+
+  const spreadMilli = Math.max(100, Math.min(700, Math.trunc((ambientEnergyMilli * 600) / FIXED_SCALE)));
+  const retentionMilli = Math.max(200, FIXED_SCALE - spreadMilli);
+
+  return {
+    ambientEnergyMilli,
+    activationEnergyMilli,
+    temperatureMilli,
+    dropThresholdMilli,
+    spreadMilli,
+    retentionMilli,
+  };
+}

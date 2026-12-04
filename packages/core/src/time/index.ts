@@ -21,3 +21,4 @@ export * from './systems/influenceMapSystem';
 export * from './systems/sensorySystem';
 export * from './systems/epistemology';
 export * from './systems/utilityAI';
+export * from './systems/episodicDecay';

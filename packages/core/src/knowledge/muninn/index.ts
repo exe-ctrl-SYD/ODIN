@@ -3,3 +3,4 @@
 
 export * from './contextHorizonAssembler';
 export * from './muninnMemoryCompiler';
+export * from './evidencePacket';

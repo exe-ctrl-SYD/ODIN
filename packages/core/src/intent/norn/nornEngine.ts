@@ -2100,3 +2100,25 @@ export function weaveCognitiveNodeFate(
     ...(options.useActionHistoryCosts !== undefined ? { useActionHistoryCosts: options.useActionHistoryCosts } : {}),
   });
 }
+
+import {
+  gatherSmartActions,
+  pickSmartAction,
+  type GatherSmartActionsOptions,
+  type SmartActionActorState,
+  type SmartActionReceipt,
+} from './smartActions';
+
+/** Runs Norn's gather + secrecy-gate + integer utility pick over card-carried `@ACT` smart actions. */
+export function runNornSmartActionSelection(
+  world: CoreWorldState,
+  actor: SmartActionActorState,
+  seed: number,
+  options: GatherSmartActionsOptions = {},
+): { gatheredCount: number; receipt: SmartActionReceipt } {
+  const gathered = gatherSmartActions(world, actor, options);
+  return {
+    gatheredCount: gathered.length,
+    receipt: pickSmartAction(gathered, actor, seed),
+  };
+}

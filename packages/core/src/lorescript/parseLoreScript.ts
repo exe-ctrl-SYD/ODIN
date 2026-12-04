@@ -123,7 +123,7 @@ const REL_DETAIL_RE = /^\[\[([^\]\[\n]+)\]\]\s*(<<|>>)\s*(?:([A-Za-z]+):)?([\w][
 
 // Formula: $Name = { expr }
 const FORMULA_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{([^{}\n]+)\}$/;
-const FORMULA_HELPERS = new Set(['floor', 'ceil', 'round', 'abs', 'min', 'max', 'clamp', 'mod', 'tbd']);
+const FORMULA_HELPERS = new Set(['floor', 'ceil', 'round', 'abs', 'min', 'max', 'clamp', 'mod', 'tbd', 'isqrt']);
 
 function formulaDependencies(expr: string): string[] {
   const withoutTbd = expr.replace(/\[TBD(?:\s*:\s*[^\]\n]+)?\]/gi, '');

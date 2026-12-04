@@ -14,6 +14,12 @@ import {
   type ReadObserverContext,
 } from '../knowledge/huginn/chokePoint';
 import {
+  runRealGraphGarDecision,
+  type GarDecisionOptions,
+  type GarDecisionResult,
+} from '../knowledge/huginn/garEngine';
+import { SituationalCortex } from './situationalCortex';
+import {
   assembleFractalHorizon as assembleFractalHorizonDoc,
   type FractalHorizonOptions,
   type FractalHorizonResult,
@@ -161,6 +167,7 @@ export interface UnifiedCognitiveCore {
   readonly lexicon: YggdrasilLexicalGraph;
   readonly topology: FractalTopologyIndex;
   readonly boundaries: NodeBoundaryTable;
+  readonly situationalCortex: SituationalCortex;
   readonly latencyQueue: ReturnType<typeof createLatencyQueue>;
   registerOntologyPack(pack: CognitiveOntologyPack): void;
   stimulateRsp(stimuli: ReadonlyArray<{ id: string; deltaPpm: number }>): MetacognitiveModulationProfile;
@@ -252,6 +259,7 @@ export interface UnifiedCognitiveCore {
       lexicon?: YggdrasilLexicalGraph;
     },
   ): SleepCycleStepResult;
+  runGarDecision(world: CoreWorldState, options: GarDecisionOptions): GarDecisionResult;
   getTelemetry(): UnifiedCoreTelemetry;
 }
 
@@ -293,6 +301,7 @@ export function createUnifiedCognitiveCore(
   const latencyQueue = createLatencyQueue();
   const actionRegistry = createActionRegistry();
   const sleepDStarCache: SleepDStarRouteCache = createSleepDStarRouteCache();
+  const situationalCortex = new SituationalCortex({ seed: 1 });
   const pendingSleepDirtyEntities = new Set<string>();
   const accumulatedTriples: SpatialRelationshipTriple[] = [];
   const loadedRspStimuli: Array<{ id: string; deltaPpm: number }> = [];
@@ -371,6 +380,7 @@ export function createUnifiedCognitiveCore(
     lexicon,
     topology,
     boundaries,
+    situationalCortex,
     latencyQueue,
     actionRegistry,
 
@@ -968,6 +978,7 @@ export function createUnifiedCognitiveCore(
         ...horizonOpts,
         boundaries: horizonOpts.boundaries ?? boundaries,
         topology: horizonOpts.topology ?? topology,
+        rsp: horizonOpts.rsp ?? rsp,
       });
     },
 
@@ -1042,12 +1053,21 @@ export function createUnifiedCognitiveCore(
         arena,
         lexicon: input.lexicon ?? lexicon,
         dstarCache: input.dstarCache ?? sleepDStarCache,
+        situationalCortex: input.situationalCortex ?? situationalCortex,
         ...(reteDirty ? { reteDirtyEntityNames: reteDirty } : {}),
       });
       if (result.ok) {
         pendingSleepDirtyEntities.clear();
       }
       return result;
+    },
+
+    runGarDecision(world, garOpts) {
+      return runRealGraphGarDecision(world, situationalCortex, {
+        ...garOpts,
+        rsp: garOpts.rsp ?? rsp,
+        lexicon: garOpts.lexicon ?? lexicon,
+      });
     },
 
     getTelemetry(): UnifiedCoreTelemetry {

@@ -76,11 +76,15 @@ export function formatSourceDisplayTitle(sourceDoc) {
  */
 export function splitDocumentIntoPassages(
   rawText,
-  { maxPassageChars = 2200, minPassageChars = 180, maxPassages = 160 } = {},
+  { maxPassageChars = 2200, minPassageChars = 180, maxPassages = 1200 } = {},
 ) {
   const text = String(rawText ?? '');
   const len = text.length;
   if (!len) return [];
+  const effectiveMaxPassageChars =
+    len > maxPassageChars * maxPassages
+      ? Math.max(maxPassageChars, Math.ceil(len / Math.max(1, maxPassages - 4)))
+      : maxPassageChars;
 
   const passages = [];
   let buf = '';
@@ -131,13 +135,13 @@ export function splitDocumentIntoPassages(
     if (cleanLine.trim()) {
       if (chunkStart < 0) chunkStart = pos;
       buf = buf ? `${buf}\n${cleanLine}` : cleanLine;
-    } else if (buf.length >= maxPassageChars * 0.72) {
+    } else if (buf.length >= effectiveMaxPassageChars * 0.72) {
       flush(nl);
     } else if (buf) {
       buf += '\n';
     }
 
-    if (buf.length >= maxPassageChars) {
+    if (buf.length >= effectiveMaxPassageChars) {
       flush(nl);
     }
     pos = nl + 1;
@@ -195,7 +199,7 @@ export function ensureSourceBoxCard(
       },
     },
   });
-  if (rootAnchorNuid && world.cards.has(rootAnchorNuid) && !hasDuplicateLink(world, rootAnchorNuid, nuid, 'contains', 'forward', 'composition')) {
+  if (rootAnchorNuid && world.cards.has(rootAnchorNuid) && !hasDuplicateLink(world, rootAnchorNuid, nuid, 'contains', 'forward', 'compositional')) {
     engine.commands.link.create({
       actor,
       batchId,
@@ -252,7 +256,7 @@ export function materializePassageCardsForSource(
         },
       },
     });
-    if (!hasDuplicateLink(world, nuid, sourceBoxNuid, 'part_of', 'forward', 'composition')) {
+    if (!hasDuplicateLink(world, nuid, sourceBoxNuid, 'part_of', 'forward', 'compositional')) {
       engine.commands.link.create({
         actor,
         batchId,
@@ -268,7 +272,7 @@ export function materializePassageCardsForSource(
         },
       });
     }
-    if (prevNuid && !hasDuplicateLink(world, prevNuid, nuid, 'next_section', 'forward', 'temporal')) {
+    if (prevNuid && !hasDuplicateLink(world, prevNuid, nuid, 'next_section', 'forward', 'causal')) {
       engine.commands.link.create({
         actor,
         batchId,
@@ -302,21 +306,41 @@ export function linkPassagesToMentionedEntities(
   for (const id of entityNuids) {
     const c = world.cards.get(id);
     if (!c || c.deleted) continue;
+    const surfaces = [];
     const titleLow = String(c.title ?? '').trim().toLowerCase();
-    if (titleLow.length >= 3) entities.push({ nuid: c.nuid, titleLow });
+    if (titleLow.length >= 3) surfaces.push(titleLow);
+    const rawAliases = String(c.fields?.aliases ?? '');
+    if (rawAliases) {
+      for (const a of rawAliases.split('|')) {
+        const al = a.trim().toLowerCase();
+        if (al.length >= 3 && !surfaces.includes(al)) surfaces.push(al);
+      }
+    }
+    if (surfaces.length > 0) {
+      const salience = Number(c.fields?.confidence_milli ?? 500) + (c.sig === 'PER' || c.sig === 'CHA' ? 150 : 0);
+      entities.push({ nuid: c.nuid, surfaces, salience });
+    }
   }
+  entities.sort((a, b) => b.salience - a.salience);
 
   let linked = 0;
   for (const p of passageRecords) {
     let perPassage = 0;
     for (const ent of entities) {
       if (perPassage >= 24) break;
-      const idx = p.contentLower.indexOf(ent.titleLow);
-      if (idx < 0) continue;
-      const before = idx > 0 ? p.contentLower[idx - 1] : ' ';
-      const after = idx + ent.titleLow.length < p.contentLower.length ? p.contentLower[idx + ent.titleLow.length] : ' ';
-      if (/[a-z0-9]/.test(before) || /[a-z0-9]/.test(after)) continue;
-      if (!hasDuplicateLink(world, p.nuid, ent.nuid, 'mentions', 'forward', 'semantic')) {
+      let matched = false;
+      for (const surface of ent.surfaces) {
+        const idx = p.contentLower.indexOf(surface);
+        if (idx < 0) continue;
+        const before = idx > 0 ? p.contentLower[idx - 1] : ' ';
+        const after = idx + surface.length < p.contentLower.length ? p.contentLower[idx + surface.length] : ' ';
+        if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) continue;
+      if (!hasDuplicateLink(world, p.nuid, ent.nuid, 'mentions', 'forward', 'associative')) {
         engine.commands.link.create({
           actor,
           batchId,
@@ -402,7 +426,7 @@ export function organizeVaultBySource(
         patch: { parentPlaceNuid: box.nuid },
         replaceFields: false,
       });
-      if (!hasDuplicateLink(world, c.nuid, box.nuid, 'part_of', 'forward', 'composition')) {
+      if (!hasDuplicateLink(world, c.nuid, box.nuid, 'part_of', 'forward', 'compositional')) {
         engine.commands.link.create({
           actor,
           batchId,

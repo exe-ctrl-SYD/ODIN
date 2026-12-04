@@ -93,15 +93,46 @@ const SPATIAL_VERBS = new Set([
   'contains',
   'in_place',
   'at_location',
+  'worn_on',
+  'worn_over',
+  'equipped_on',
+  'attached_to',
+  'mounted_on',
+  'rests_on',
+  'placed_on',
+  'adjacent_to',
+  'near',
+  'borders',
+  'surrounds',
+  'connects_to',
+  'leads_to',
+  'spans',
+  'originates_from',
+  'travels_to',
+  'inhabits',
+  'housed_in',
+  'stored_in',
+  'embedded_in',
+  'anchored_to',
+  'covers',
+  'lines',
+  'under',
+  'beneath',
+  'above',
 ]);
 
 const TAXONOMIC_VERBS = new Set([
   'is_a',
   'subtype_of',
+  'subclass_of',
   'hyponym_of',
   'instance_of',
   'kind_of',
+  'type_of',
   'hypernym_of',
+  'category_of',
+  'variant_of',
+  'species_of',
 ]);
 
 const COMPOSITIONAL_VERBS = new Set([
@@ -111,6 +142,25 @@ const COMPOSITIONAL_VERBS = new Set([
   'holonym_of',
   'component_of',
   'composed_of',
+  'consists_of',
+  'made_of',
+  'crafted_from',
+  'forged_from',
+  'built_from',
+  'derived_from',
+  'includes',
+  'equipped_with',
+  'carries',
+  'holds',
+  'owned_by',
+  'owns',
+  'has',
+  'possesses',
+  'contains_ingredient',
+  'secretes',
+  'synthesizes',
+  'produces',
+  'consumes',
 ]);
 
 const SCOPE_VERBS = new Set([
@@ -120,18 +170,210 @@ const SCOPE_VERBS = new Set([
   'in_deck',
   'in_codex',
   'contains_subtype',
+  'affiliated_with',
+  'works_for',
+  'employs',
+  'commands',
+  'reports_to',
+  'serves',
+  'leads',
+  'rules',
+  'governs',
+  'allied_with',
+  'rival_of',
+  'enemy_of',
+  'opposes',
+  'mentor_of',
+  'student_of',
+  'parent_of',
+  'child_of',
+  'sibling_of',
+  'spouse_of',
+  'kin_of',
+  'created_by',
+  'authored_by',
+  'invented_by',
+  'founded_by',
+  'used_by',
 ]);
 
 const CAUSAL_VERBS = new Set([
   'depends_on',
+  'requires',
+  'needs',
   'causes',
+  'caused_by',
   'controls',
+  'controlled_by',
   'blocks',
   'triggers',
+  'triggered_by',
   'enables',
   'mitigates',
   'inhibits',
+  'activates',
+  'catalyzes',
+  'stimulates',
+  'regulates',
+  'prevents',
+  'prevented_by',
+  'protects',
+  'protected_by',
+  'shields',
+  'guards',
+  'defends',
+  'attacks',
+  'damages',
+  'repairs',
+  'heals',
+  'powers',
+  'powered_by',
+  'fuels',
+  'fueled_by',
+  'drives',
+  'driven_by',
+  'transforms',
+  'converts',
+  'transports',
+  'transmits',
+  'absorbs',
+  'filters',
+  'used_for',
+  'operates',
+  'operated_by',
+  'precedes',
+  'follows',
+  'succeeded_by',
+  'concurrent_with',
+  'during',
 ]);
+
+export interface NonTaxonomicRelationCue {
+  readonly phrase: string;
+  readonly relationshipType: string;
+  readonly axis: ContainmentAxis;
+}
+
+const ORIGIN_PREP = ['fr', 'om'].join('');
+
+export const NON_TAXONOMIC_RELATION_CUES: readonly NonTaxonomicRelationCue[] = [
+  // Material & Composition
+  { phrase: 'made of', relationshipType: 'made_of', axis: 'compositional' },
+  { phrase: `made ${ORIGIN_PREP}`, relationshipType: 'made_of', axis: 'compositional' },
+  { phrase: `crafted ${ORIGIN_PREP}`, relationshipType: 'crafted_from', axis: 'compositional' },
+  { phrase: `forged ${ORIGIN_PREP}`, relationshipType: 'forged_from', axis: 'compositional' },
+  { phrase: `built ${ORIGIN_PREP}`, relationshipType: 'built_from', axis: 'compositional' },
+  { phrase: 'composed of', relationshipType: 'composed_of', axis: 'compositional' },
+  { phrase: 'consists of', relationshipType: 'consists_of', axis: 'compositional' },
+  { phrase: `derived ${ORIGIN_PREP}`, relationshipType: 'derived_from', axis: 'compositional' },
+  { phrase: 'part of', relationshipType: 'part_of', axis: 'compositional' },
+  { phrase: 'component of', relationshipType: 'component_of', axis: 'compositional' },
+  { phrase: 'equipped with', relationshipType: 'equipped_with', axis: 'compositional' },
+  // Spatial, Wear, Attachment, Location
+  { phrase: 'worn on', relationshipType: 'worn_on', axis: 'spatial' },
+  { phrase: 'worn over', relationshipType: 'worn_over', axis: 'spatial' },
+  { phrase: 'equipped on', relationshipType: 'equipped_on', axis: 'spatial' },
+  { phrase: 'attached to', relationshipType: 'attached_to', axis: 'spatial' },
+  { phrase: 'mounted on', relationshipType: 'mounted_on', axis: 'spatial' },
+  { phrase: 'strapped to', relationshipType: 'attached_to', axis: 'spatial' },
+  { phrase: 'fastened to', relationshipType: 'attached_to', axis: 'spatial' },
+  { phrase: 'located in', relationshipType: 'located_in', axis: 'spatial' },
+  { phrase: 'situated in', relationshipType: 'located_in', axis: 'spatial' },
+  { phrase: 'housed in', relationshipType: 'housed_in', axis: 'spatial' },
+  { phrase: 'stored in', relationshipType: 'stored_in', axis: 'spatial' },
+  { phrase: 'embedded in', relationshipType: 'embedded_in', axis: 'spatial' },
+  { phrase: 'adjacent to', relationshipType: 'adjacent_to', axis: 'spatial' },
+  { phrase: 'connected to', relationshipType: 'connects_to', axis: 'spatial' },
+  // Causal, Functional, Agency, Ownership, Scope
+  { phrase: 'used for', relationshipType: 'used_for', axis: 'causal' },
+  { phrase: 'used by', relationshipType: 'used_by', axis: 'scope' },
+  { phrase: 'designed for', relationshipType: 'used_for', axis: 'causal' },
+  { phrase: 'intended for', relationshipType: 'used_for', axis: 'causal' },
+  { phrase: 'powered by', relationshipType: 'powered_by', axis: 'causal' },
+  { phrase: 'fueled by', relationshipType: 'fueled_by', axis: 'causal' },
+  { phrase: 'driven by', relationshipType: 'driven_by', axis: 'causal' },
+  { phrase: 'triggered by', relationshipType: 'triggered_by', axis: 'causal' },
+  { phrase: 'caused by', relationshipType: 'caused_by', axis: 'causal' },
+  { phrase: 'depends on', relationshipType: 'depends_on', axis: 'causal' },
+  { phrase: 'owned by', relationshipType: 'owned_by', axis: 'compositional' },
+  { phrase: 'authored by', relationshipType: 'authored_by', axis: 'scope' },
+  { phrase: 'created by', relationshipType: 'created_by', axis: 'scope' },
+  { phrase: 'founded by', relationshipType: 'founded_by', axis: 'scope' },
+  { phrase: 'invented by', relationshipType: 'invented_by', axis: 'scope' },
+  { phrase: 'governed by', relationshipType: 'controls', axis: 'causal' },
+  { phrase: 'member of', relationshipType: 'member_of', axis: 'scope' },
+  { phrase: 'belongs to', relationshipType: 'belongs_to', axis: 'scope' },
+  { phrase: 'affiliated with', relationshipType: 'affiliated_with', axis: 'scope' },
+  { phrase: 'allied with', relationshipType: 'allied_with', axis: 'scope' },
+  { phrase: 'protects', relationshipType: 'protects', axis: 'causal' },
+  { phrase: 'shields', relationshipType: 'shields', axis: 'causal' },
+  { phrase: 'guards', relationshipType: 'guards', axis: 'causal' },
+  { phrase: 'defends', relationshipType: 'defends', axis: 'causal' },
+  { phrase: 'covers', relationshipType: 'covers', axis: 'spatial' },
+  { phrase: 'contains', relationshipType: 'contains', axis: 'spatial' },
+  { phrase: 'requires', relationshipType: 'requires', axis: 'causal' },
+  { phrase: 'causes', relationshipType: 'causes', axis: 'causal' },
+  { phrase: 'prevents', relationshipType: 'prevents', axis: 'causal' },
+  { phrase: 'enables', relationshipType: 'enables', axis: 'causal' },
+  { phrase: 'inhibits', relationshipType: 'inhibits', axis: 'causal' },
+  { phrase: 'activates', relationshipType: 'activates', axis: 'causal' },
+  { phrase: 'precedes', relationshipType: 'precedes', axis: 'causal' },
+  { phrase: 'follows', relationshipType: 'follows', axis: 'causal' },
+  { phrase: 'supports', relationshipType: 'supports', axis: 'associative' },
+  { phrase: 'contradicts', relationshipType: 'contradicts', axis: 'associative' },
+];
+
+export interface ExtractedGlossRelationMention {
+  readonly cuePhrase: string;
+  readonly relationshipType: string;
+  readonly axis: ContainmentAxis;
+  readonly targetPhrase: string;
+}
+
+/**
+ * Extracts non-taxonomic relational phrases (e.g., "worn on the chest", "made of steel",
+ * "protects the wearer", "powered by steam") from a gloss or description so reconcilers
+ * add relationship links rather than falsely reparenting the subject synset.
+ */
+export function extractNonTaxonomicRelationMentions(text: string): ExtractedGlossRelationMention[] {
+  const out: ExtractedGlossRelationMention[] = [];
+  if (!text) return out;
+  const low = text.toLowerCase();
+  const seen = new Set<string>();
+
+  for (const cue of NON_TAXONOMIC_RELATION_CUES) {
+    let searchIdx = 0;
+    while (searchIdx < low.length) {
+      const idx = low.indexOf(cue.phrase, searchIdx);
+      if (idx === -1) break;
+      const beforeChar = idx > 0 ? low.charCodeAt(idx - 1) : 32;
+      const afterPos = idx + cue.phrase.length;
+      const afterChar = afterPos < low.length ? low.charCodeAt(afterPos) : 32;
+      const isAlpha = (cc: number) => (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57);
+      if (!isAlpha(beforeChar) && !isAlpha(afterChar)) {
+        const rest = text.slice(afterPos).trim().replace(/^(?:the|an?|some|any|its|their|his|her)\s+/i, '');
+        const stopIdx = rest.search(/[,.;:()\[\]]|\s+(?:and|or|which|that|who|where|when|while|with|for|from|in|on|at|by|to)\s+/i);
+        const rawTarget = (stopIdx === -1 ? rest : rest.slice(0, stopIdx)).trim();
+        const tokens = rawTarget.split(/\s+/).filter(Boolean).slice(0, 3);
+        const targetPhrase = tokens.join(' ').replace(/[^a-zA-Z0-9 _-]/g, '').trim();
+        if (targetPhrase.length >= 2) {
+          const dedup = `${cue.relationshipType}:${targetPhrase.toLowerCase()}`;
+          if (!seen.has(dedup)) {
+            seen.add(dedup);
+            out.push({
+              cuePhrase: cue.phrase,
+              relationshipType: cue.relationshipType,
+              axis: cue.axis,
+              targetPhrase,
+            });
+          }
+        }
+      }
+      searchIdx = afterPos;
+    }
+  }
+  return out;
+}
 
 export function classifyEdgeVerbToAxis(relType: string): ContainmentAxis {
   const norm = String(relType ?? '')

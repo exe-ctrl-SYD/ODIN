@@ -244,6 +244,7 @@ details.advanced-details[open] > summary::after {
 .pill.teal { border-color: rgba(20, 184, 166, 0.42); color: #5eead4; }
 .pill.crimson { border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; background: rgba(127, 29, 29, 0.35); }
 .pill.warn { border-color: rgba(245, 184, 65, 0.48); color: #fde68a; background: rgba(120, 53, 15, 0.3); }
+.pill.violet { border-color: rgba(167, 139, 250, 0.48); color: #ddd6fe; background: rgba(76, 29, 149, 0.28); }
 
 .pill.clickable { cursor: pointer; }
 .pill.pulse { animation: pulseError 1.8s infinite; }
@@ -370,6 +371,12 @@ svg.brain-svg {
   stroke: var(--emerald);
   stroke-width: 2.6;
   filter: drop-shadow(0 0 7px rgba(16, 185, 129, 0.45));
+}
+
+.axon.active-violet {
+  stroke: var(--violet);
+  stroke-width: 2.6;
+  filter: drop-shadow(0 0 7px rgba(167, 139, 250, 0.5));
 }
 
 .axon.failed {
@@ -538,6 +545,11 @@ button.crimson {
   background: rgba(239, 68, 68, 0.1);
   color: #fca5a5;
 }
+button.violet {
+  border-color: rgba(167, 139, 250, 0.48);
+  background: rgba(139, 92, 246, 0.16);
+  color: #ddd6fe;
+}
 button.sm {
   padding: 4px 8px;
   font-size: 11px;
@@ -545,21 +557,59 @@ button.sm {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--border);
   background: var(--panel-soft);
 }
 
 .tab-btn {
   flex: 1;
+  min-width: 66px;
   border: none;
   border-bottom: 2px solid transparent;
   border-radius: 0;
   background: transparent;
   color: var(--muted);
-  padding: 9px 4px;
+  padding: 8px 4px;
   font-size: 10.5px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
+}
+
+.organ-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.organ-kpi {
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.65);
+  padding: 6px 8px;
+}
+
+.organ-kpi-label {
+  font-size: 9.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.organ-kpi-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 2px;
+}
+
+.organ-mini-btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
 }
 
 .tab-btn.active {

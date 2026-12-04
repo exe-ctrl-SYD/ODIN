@@ -33,6 +33,8 @@ import {
   type LoreEngineInstance,
   type MimirMemorySnapshot,
   type RegisteredActionRecord,
+  type SituationalCortexSnapshot,
+  type CortexAuditEvent,
   type YggdrasilLexiconSnapshot,
 } from '@workspace/core';
 
@@ -2929,6 +2931,40 @@ export function loadMimirMemoryFromDisk(filePath: string): MimirMemorySnapshot |
   }
 }
 
+export function saveSituationalCortexSnapshot(filePath: string, snapshot: SituationalCortexSnapshot): void {
+  writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
+}
+
+export function loadSituationalCortexSnapshot(filePath: string): SituationalCortexSnapshot | null {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.day === 'number' &&
+      parsed.generalOverlay &&
+      parsed.fitTable
+    ) {
+      return parsed as SituationalCortexSnapshot;
+    }
+    return null;
+  } catch {
+    quarantineCorruptJsonSync(resolved);
+    return null;
+  }
+}
+
+export function appendCortexAuditEventsJsonl(filePath: string, events: readonly CortexAuditEvent[]): number {
+  if (!Array.isArray(events) || events.length === 0) return 0;
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const lines = `${events.map((e) => JSON.stringify(e)).join('\n')}\n`;
+  fs.appendFileSync(resolved, lines, 'utf8');
+  return events.length;
+}
+
 export function saveYggdrasilLexiconToDisk(filePath: string, snapshot: YggdrasilLexiconSnapshot): void {
   const payload =
     snapshot.synsets.length > 1000
@@ -3300,6 +3336,8 @@ export interface FractalWorkspacePaths {
   vaultPath: string;
   lexiconPath: string;
   refineryPath: string;
+  cortexPath?: string;
+  cortexAuditPath?: string;
   isDefault: boolean;
 }
 
@@ -3336,6 +3374,8 @@ export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string):
       vaultPath: path.join(resolvedRoot, 'odin-personal-vault.json'),
       lexiconPath: path.join(resolvedRoot, 'odin-yggdrasil-lexicon.json'),
       refineryPath: path.join(resolvedRoot, 'odin-training-refinery.jsonl'),
+      cortexPath: path.join(resolvedRoot, 'odin-situational-cortex.json'),
+      cortexAuditPath: path.join(resolvedRoot, 'odin-cortex-audit.jsonl'),
       isDefault: true,
     };
   }
@@ -3353,6 +3393,8 @@ export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string):
     vaultPath: path.join(wsDir, 'vault.json'),
     lexiconPath: path.join(wsDir, 'lexicon.json'),
     refineryPath: path.join(wsDir, 'refinery.jsonl'),
+    cortexPath: path.join(wsDir, 'cortex.json'),
+    cortexAuditPath: path.join(wsDir, 'cortex-audit.jsonl'),
     isDefault: false,
   };
 }
@@ -4260,3 +4302,11 @@ export function unmountKnowledgeCartridgeFromWorld(params: {
     removedWhispers,
   };
 }
+
+export {
+  CardBodyBlobStore,
+  readTailLinesSync,
+  rotateLogIfLarge,
+  appendVaultWalDelta,
+} from './bodyBlobStore.js';
+export type { BlobBodyMeta, CardBodyBlobStoreOptions } from './bodyBlobStore.js';

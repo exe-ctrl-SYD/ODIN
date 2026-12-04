@@ -6,6 +6,7 @@ import {
   type CoreCardRecord,
   type CoreLinkRecord,
   type LoreEngineInstance,
+  type ObserverRole,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { lemmatizeVerb, segmentProseSentences } from '@workspace/linguistics';
@@ -71,7 +72,7 @@ export interface HypothesisTournamentOptions {
   scopeSourceTitles?: readonly string[];
   goalText: string;
   observer?: string;
-  role?: string;
+  role?: ObserverRole;
   lexicon?: YggdrasilLexicalGraph;
   extraCandidates?: readonly TournamentExtraCandidate[];
   orderingChains?: readonly PartialOrderChain[];
@@ -194,15 +195,18 @@ export function expandGoalQueryFrame(
         // Reverse check: learned Yggdrasil synsets whose gloss or synonyms reference this goal term.
         const stemTok = stemWord(tok);
         if (stemTok.length >= 3) {
-          for (const syn of lexicon.listSynsets()) {
-            if (syn.id.endsWith('.part') || syn.status === 'tbd' || syn.tags.includes('root')) continue;
+          let matchesFound = 0;
+          lexicon.forEachSynset((syn) => {
+            if (matchesFound >= 40) return;
+            if (syn.id.endsWith('.part') || syn.status === 'tbd' || syn.tags.includes('root')) return;
             const glossLow = syn.gloss.toLowerCase();
             if (glossLow.includes(tok) || (stemTok.length >= 4 && glossLow.includes(stemTok))) {
               if (syn.pos === 'VERB' || syn.pos === 'NOUN') {
                 addPredicateVariant(predicates, stems, syn.lemma);
+                matchesFound += 1;
               }
             }
-          }
+          });
         }
       }
       tok = '';
@@ -327,9 +331,13 @@ export function runHypothesisTournament(
     worldId,
     ...(options.scopeRootNuids && options.scopeRootNuids.length === 1 ? { scopeRootNuid: options.scopeRootNuids[0] } : {}),
     maxForkCards: 500,
+    queryText: options.goalText,
+    observer,
+    role,
   });
   const forkWorld = forkEngine.store.getWorld(worldId);
 
+  try {
   const scopedCards: CoreCardRecord[] = [];
   for (const nuid of scopedSet) {
     const c = visibleMap.get(nuid);
@@ -756,4 +764,8 @@ export function runHypothesisTournament(
     mainCanonHashBefore,
     mainCanonHashAfter,
   };
+  } finally {
+    forkWorld.cards.clear();
+    forkWorld.links.length = 0;
+  }
 }
