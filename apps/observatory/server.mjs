@@ -3767,6 +3767,8 @@ function toLiveGraphCardNode(card, domainPack = resolveActiveDomainPack()) {
     tags: Array.isArray(card.tags) ? card.tags.slice(0, 8) : [],
     completenessPct: 50,
     isStub: false,
+    isProvisional: isProvisionalCoinedCard(card),
+    provisionalScore: isProvisionalCoinedCard(card) ? Math.max(1, Math.trunc(Number(card.fields?.provisional_score ?? 1))) : 0,
     hasTbd: cardHasTbd(card),
     whisperCount: 0,
     whisperSummaries: [],
@@ -5284,6 +5286,8 @@ function buildKnowledgeMapPayload({
         totalTemplateFields: comp.totalTemplateFields,
         completenessPct: comp.completenessPct,
         isStub: linkedSyn ? isStubSynset(linkedSyn) : false,
+        isProvisional: isProvisionalCoinedCard(card),
+        provisionalScore: isProvisionalCoinedCard(card) ? Math.max(1, Math.trunc(Number(card.fields?.provisional_score ?? 1))) : 0,
         hasTbd: cardHasTbd(card),
         hypernymId: linkedSyn?.hypernymId ?? null,
         meronymCount: linkedSyn?.meronymPartIds?.length ?? 0,
@@ -7510,6 +7514,7 @@ function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
 }
 
 function extractWhatIsOrLearnPhrase(rawMsg, turnIntent) {
+  if (turnIntent?.intent === 'tool_request') return null;
   if (turnIntent?.intent === 'concept_query' && turnIntent.targetPhrase) {
     return { kind: 'what_is', phrase: String(turnIntent.targetPhrase).trim() };
   }
@@ -10195,6 +10200,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       role,
       actionRegistry: getWorldActionRegistry(world),
       dstarCache: state.sleepDStarCache,
+      situationalCortex: state.situationalCortex,
       learningFrozen: Boolean(state.situationalCortex?.isFrozen?.()),
       ...(canRunIncrementalSleep
         ? {

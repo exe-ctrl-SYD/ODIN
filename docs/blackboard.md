@@ -30,8 +30,14 @@ All **Steps 0–6** of `textacy-fix-brief.md` and the Dec 8 runtime/typecheck fi
 - `npm run typecheck` (`tsc --noEmit`): **exit `0` (`0` errors)**
 - Workspace builds (`build:core`, `build:store`, `build:play`, `build:linguistics`, `build:swarm`): **all exit `0`**
 - `node --check apps/observatory/server.mjs` & `apps/observatory/knowledgeMap.js`: **exit `0`**
-- `npm run test:core`: **`23` passed, `0` failed** (`1.28s`)
-- `npm run test:odin`: **`169` passed, `0` failed, `0` skipped** (`70.63s` across all 30 files)
+- `npm run test:core`: **`23` passed, `0` failed**
+- `npm run test:odin`: **`189` passed, `0` failed, `0` skipped** (`81.76s` across **36** active test files — promoted 6 deterministic suites from `test:odin:extended`)
+
+### Post-Sprint Quick Wins Resolved (`2026-12-14`)
+- **Wren C (`#archer` `ammo`/`has_ammo` fix):** `@ACT:check_quiver` now updates both `{ has_ammo: true, ammo: 12 }`, and `archer_reload_seq` checks `ammo <= 0 || has_ammo === false` in `packages/core/src/tags/tagActionBehaviors.ts` (`scripts/tag-actions-wiring.test.mjs`).
+- **Tamsin (`situationalCortex` sleep wire):** `runSingleSleepCycleStep` now passes `situationalCortex: state.situationalCortex` into `runCoreSleepCycleStep`, respecting `dryRun: Boolean(input.cortexDryRun || input.learningFrozen)`.
+- **Milo (Knowledge Map provisional badge):** `toLiveGraphCardNode` & `buildKnowledgeMapPayload` expose `isProvisional` / `provisionalScore`, and `apps/observatory/knowledgeMap.js` renders a dashed amber provisional ring, `[PROV]` label marker, and `PROVISIONAL (score/3)` tooltip & inspector badge.
+- **Extended Suite Promotion (`REVIEW_latest.md` §5):** Fixed and promoted `odin-v1-hardening`, `neuro-cognitive-lm-bridge`, `sleep-goap-telemetry`, `belief-ledger` (rumor non-model corroboration in sleep gate), `task-modes-queue` (`extractWhatIsOrLearnPhrase` respects `tool_request`), and `synset-lock` (unreviewed provisional secondary sense alignment) into `npm run test:odin`. Remaining 17 timing/UI/heavy-I/O suites stay in `npm run test:odin:extended`.
 
 ---
 
@@ -42,8 +48,8 @@ All **Steps 0–6** of `textacy-fix-brief.md` and the Dec 8 runtime/typecheck fi
 2. **Next Sprint Priority Vote (`Idris` / `Cassius` / `Syd`):**  
    Looking at `docs/ODIN_TECHNICAL_REPORT.md` and the `textacy-fix-brief.md` Parking Lot, please weigh in on sequencing:
    - **Option A — P0 Server Split:** Modularizing `apps/observatory/server.mjs` (~19.2k LOC) by route domain so routine edits no longer hit single-file tooling limits or high blast radius.
-   - **Option B — Extended Test Stabilization:** Auditing and pulling healthy suites from the 23 deferred files in `npm run test:odin:extended` (`odin-v1-hardening`, `belief-ledger`, `chat-abstain`, `chat-loop`, `incremental-sleep`, `sleep-stability-blobstore`, etc.) into the primary gate.
-   - **Option C — Brief Parking Lot Quick Wins:** Provisional badge on the Knowledge Map UI (`Milo`), surprise-only sleep replay (`Tamsin`), passing `situationalCortex` cleanly into observatory sleep cycles (`Tamsin`), and `ammo`/`has_ammo` tag-tree fix (`Wren C`).
+   - **Option B — Remaining Extended Cleanup:** Aligning the 4 remaining drifted UI/sleep/chat suites in `npm run test:odin:extended` (`chat-loop`, `chat-tools`, `sleep-honesty`, `sleep-real-work`) and deciding whether to drop/relax legacy latency asserts in the timing suites.
+   - **Option C — Remaining Brief Parking Lot:** Surprise-only sleep replay (`Tamsin`), `getSynset`/sandbox clone trimming (`Idris`), and `card-affordances` / `smoke-test` label polish (`REPORT_v3.md`).
 3. **Drive Hygiene Note (`lorescript-snippets/08-exponential-decay.md`):**  
    This file (`1act6JdiatfYUdRkpy_r7dWSPj_5v699e`) was modified on `2026-12-14T04:59:58Z` via Google Docs and now contains escaped markdown characters (`\#`, `\_`, `\[`, `\=`). Flagging here in case someone wants to restore clean raw markdown (`08-exponential-decay.md` from `Mobile_Devices.zip`).
 

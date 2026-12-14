@@ -88,6 +88,7 @@ export interface SleepImmuneCheckInput {
   relationshipType?: string;
   sourceOrigin?: 'rule' | 'canon' | 'model' | 'user';
   nextStatus?: string;
+  corroboratedNonModel?: boolean;
   proprioceptionCheck?: {
     frame: SensoryProprioceptiveFrame;
     lmProposal: Record<string, unknown>;
@@ -1301,7 +1302,12 @@ export function evaluateSleepImmuneGate(
       const docs = listCardSourceDocs(card);
       const srcOrig = String(card.fields?.source ?? '').trim().toLowerCase();
       const srcTier = String(card.fields?.source_tier ?? '').trim().toLowerCase();
-      if (srcOrig === 'model' || srcTier === 'model' || srcTier === 'rumor' || input.sourceOrigin === 'model') {
+      if (
+        srcOrig === 'model' ||
+        srcTier === 'model' ||
+        input.sourceOrigin === 'model' ||
+        (srcTier === 'rumor' && !input.corroboratedNonModel)
+      ) {
         reasons.push(`Card "${card.title}" originates from model/rumor tier and cannot auto-promote to asserted without non-model corroboration.`);
       }
       const hasSpan = Number(card.fields?.source_start ?? -1) >= 0 && Number(card.fields?.source_end ?? -1) >= 0;
@@ -3663,6 +3669,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     );
     let direction: 'up' | 'down' | 'none' = 'none';
     let rationale = '';
+    let corroboratedNonModel = false;
 
     if (contraReasons.length > 0 || ledgerBelief?.disputed) {
       const targetConf = ledgerBelief?.disputed
@@ -3727,6 +3734,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       const combined = combineSourceEvidence(observations);
       nextTier = combined.dominantTier;
       independentCount = Math.max(uniqueDocs.length, combined.independentSourceCount);
+      corroboratedNonModel = Boolean(
+        combined.hasNonModelSupport &&
+        nextTier !== 'rumor' &&
+        nextTier !== 'model' &&
+        independentCount >= 2,
+      );
       const tierCeiling = !combined.hasNonModelSupport
         ? SOURCE_TRUST_TIER_META.rumor.baseConfidenceMilli
         : SOURCE_TRUST_TIER_META[combined.dominantTier].maxConfidenceMilli;
@@ -3795,6 +3808,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         targetNuid: freshCard.nuid,
         sourceOrigin: immuneOrigin,
         nextStatus,
+        ...(corroboratedNonModel ? { corroboratedNonModel: true } : {}),
       },
       () => {
         const prevLog = String(freshCard.fields?.sleep_confidence_log ?? '').trim();
@@ -4000,7 +4014,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
   const cortexSummary = input.situationalCortex
     ? input.situationalCortex.consolidateSleep(input.cortexVerifierReveals ?? [], {
-        dryRun: Boolean(input.cortexDryRun),
+        dryRun: Boolean(input.cortexDryRun || input.learningFrozen),
         day: world.tick,
         lexicon,
       })

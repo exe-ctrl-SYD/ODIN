@@ -1618,6 +1618,18 @@
         ctx.restore();
       }
 
+      if (node.isProvisional) {
+        const baseR = Math.max(1, Number(node.radius) || 6);
+        ctx.save();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, Math.max(1, baseR + 4), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (node._bornAtMs) {
         const bornElapsed = Math.max(0, nowMs - node._bornAtMs);
         if (bornElapsed < 1800) {
@@ -1659,7 +1671,8 @@
         neighborSet.has(node.id) ||
         labelBudgetIds.has(node.id);
       if (shouldLabel && km.showLabels) {
-        const label = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
+        const baseLabel = node.isProvisional ? `${node.label} [PROV]` : node.label;
+        const label = baseLabel.length > 26 ? `${baseLabel.slice(0, 24)}…` : baseLabel;
         const fontPx = Math.max(9, 10.5 / Math.sqrt(Math.max(0.55, km.camera.zoom)));
         ctx.font = `${isSelected || node.kind !== 'synset' ? '700' : '500'} ${fontPx}px Inter, system-ui, sans-serif`;
         const textW = ctx.measureText(label).width + 8;
@@ -1935,6 +1948,7 @@
         <strong style="color:#fde68a;">${escapeHtml(n.label)}</strong>
         <span class="pill gold" style="padding:0 5px; font-size:9.5px;">${escapeHtml(n.sig)} • ${escapeHtml(n.kind)}</span>
       </div>
+      ${n.isProvisional ? `<div style="margin-bottom:4px;"><span class="pill gold" style="padding:0 6px; font-size:9.5px; border-color:#f59e0b; color:#fbbf24;">PROVISIONAL (${Number(n.provisionalScore ?? 1)}/3)</span></div>` : ''}
       <div class="muted" style="font-size:10.5px;">${escapeHtml(n.category)} • deg ${n.degree} • cov ${n.completenessPct}%</div>
       ${n.whisperCount ? `<div style="color:#fdba74; font-size:10.5px; margin-top:2px;">⚠ ${n.whisperCount} active epistemic whisper(s)</div>` : ''}
       ${n.summary ? `<div style="margin-top:4px; color:#e2e8f0;">${escapeHtml(n.summary.slice(0, 140))}</div>` : ''}
@@ -2633,6 +2647,7 @@
           <div class="whisper-meta-chips">
             <span class="pill gold">${escapeHtml(n.sig)} • ${escapeHtml(n.sigLabel)}</span>
             <span class="pill cyan">${escapeHtml(n.kind)}</span>
+            ${n.isProvisional ? `<span class="pill gold" style="border-color:#f59e0b; color:#fbbf24;">provisional (${Number(n.provisionalScore ?? 1)}/3)</span>` : ''}
             ${n.roleLabel ? `<span class="pill emerald">${escapeHtml(n.roleLabel)}</span>` : ''}
             ${n.pos ? `<span class="pill">${escapeHtml(n.pos)}</span>` : ''}
             <span class="pill ${n.boundaryState === 'sealed' ? 'crimson' : 'safe'}">${escapeHtml(n.boundaryState)}</span>

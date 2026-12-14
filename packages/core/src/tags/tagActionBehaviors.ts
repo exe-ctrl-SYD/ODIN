@@ -191,7 +191,7 @@ export const DEFAULT_TAG_BEHAVIOR_BUNDLES: readonly TagBehaviorBundle[] = [
     domain: 'tactical',
     summary: 'Ranged skirmisher: manages quiver ammo, kites melee threats, claims high ground, and looses volleys.',
     actions: [
-      act('@ACT:check_quiver', 'Check Quiver / Restock Arrows', 'logistics', 1, 'Verify or replenish arrow supply before engaging.', {}, { has_ammo: true }, ['compositional']),
+      act('@ACT:check_quiver', 'Check Quiver / Restock Arrows', 'logistics', 1, 'Verify or replenish arrow supply before engaging.', {}, { has_ammo: true, ammo: 12 }, ['compositional']),
       act('@ACT:kite_and_reposition', 'Kite & Reposition', 'mobility', 1, 'Break melee engagement and restore optimal bow range.', { has_threat_close: true }, { distance_safe: true }, ['spatial']),
       act('@ACT:take_high_ground', 'Claim High Ground', 'positioning', 2, 'Move to elevated vantage for unobstructed line of sight.', { high_ground_available: true }, { has_high_ground: true, has_los: true }, ['spatial']),
       act('@ACT:nock_arrow', 'Nock & Sight Arrow', 'preparation', 1, 'Prepare arrow and acquire target telemetry.', { has_ammo: true }, { arrow_nocked: true }),
@@ -206,7 +206,14 @@ export const DEFAULT_TAG_BEHAVIOR_BUNDLES: readonly TagBehaviorBundle[] = [
           kind: 'sequence',
           id: 'archer_reload_seq',
           children: [
-            { kind: 'condition', id: 'no_ammo', key: 'ammo', op: '<=', value: 0 },
+            {
+              kind: 'selector',
+              id: 'no_ammo_or_empty',
+              children: [
+                { kind: 'condition', id: 'no_ammo', key: 'ammo', op: '<=', value: 0 },
+                { kind: 'condition', id: 'has_ammo_false', key: 'has_ammo', op: '==', value: false },
+              ],
+            },
             { kind: 'action', id: 'act_quiver', actionId: '@ACT:check_quiver', label: 'Check Quiver / Restock Arrows' },
           ],
         },

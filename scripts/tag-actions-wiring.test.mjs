@@ -73,6 +73,12 @@ test('Tag Behavior Registry covers 18+ domain-general & tactical tags and evalua
   assert.equal(reloadTick.selectedActionId, '@ACT:check_quiver');
   assert.ok(reloadTick.unlockedActions.length >= 6);
 
+  const boolReloadTick = DEFAULT_TAG_BEHAVIOR_REGISTRY.evaluateTagsBehavior(['#archer'], { has_ammo: false, distance: 30 });
+  assert.equal(boolReloadTick.selectedActionId, '@ACT:check_quiver');
+  const quiverSpec = DEFAULT_TAG_BEHAVIOR_REGISTRY.get('#archer')?.actions.find((a) => a.actionId === '@ACT:check_quiver');
+  assert.equal(quiverSpec?.effects?.has_ammo, true);
+  assert.ok(Number(quiverSpec?.effects?.ammo ?? 0) > 0);
+
   const kiteTick = DEFAULT_TAG_BEHAVIOR_REGISTRY.evaluateTagsBehavior(['archer'], { ammo: 5, distance: 5 });
   assert.equal(kiteTick.selectedActionId, '@ACT:kite_and_reposition');
 

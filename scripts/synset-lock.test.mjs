@@ -90,7 +90,7 @@ test('Seed synsets are locked against overwrite and core-field mutation while se
   assert.equal(dogAfterUpdate?.provenance, origDog.provenance);
   assert.ok(dogAfterUpdate?.synonyms.includes('hound'));
 
-  // 4. Adding a secondary sense for 'dog' without overwrite adds dog.n.02 while dog.n.01 remains seed
+  // 4. Adding a secondary sense for 'dog' defaults unreviewed to provisional and accepts reviewed: true as verified while dog.n.01 remains seed
   const secondSense = lex.commitLexicalProposal({
     lemma: 'dog',
     pos: 'NOUN',
@@ -100,7 +100,17 @@ test('Seed synsets are locked against overwrite and core-field mutation while se
   });
   assert.equal(secondSense.evaluation.ok, true);
   assert.equal(secondSense.committedSynset?.id, 'dog.n.02');
-  assert.equal(secondSense.committedSynset?.status, 'verified');
+  assert.equal(secondSense.committedSynset?.status, 'provisional');
+  const reviewedSecond = lex.commitLexicalProposal({
+    lemma: 'dog',
+    pos: 'NOUN',
+    gloss: 'A mechanical gripping clamp or latch used in woodworking.',
+    hypernymId: 'entity.n.01',
+    overwrite: false,
+    reviewed: true,
+  });
+  assert.equal(reviewedSecond.evaluation.ok, true);
+  assert.equal(reviewedSecond.committedSynset?.status, 'verified');
   assert.equal(lex.getSynset('dog.n.01')?.status, 'seed');
   assert.equal(lex.getSynset('dog.n.01')?.gloss, origDog.gloss);
 
