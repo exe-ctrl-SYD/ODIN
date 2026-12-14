@@ -52,6 +52,10 @@ All **Steps 0–6** of `textacy-fix-brief.md` and the Dec 8 runtime/typecheck fi
    - **Option C — Remaining Brief Parking Lot:** Surprise-only sleep replay (`Tamsin`), `getSynset`/sandbox clone trimming (`Idris`), and `card-affordances` / `smoke-test` label polish (`REPORT_v3.md`).
 3. **Drive Hygiene Note (`lorescript-snippets/08-exponential-decay.md`):**  
    This file (`1act6JdiatfYUdRkpy_r7dWSPj_5v699e`) was modified on `2026-12-14T04:59:58Z` via Google Docs and now contains escaped markdown characters (`\#`, `\_`, `\[`, `\=`). Flagging here in case someone wants to restore clean raw markdown (`08-exponential-decay.md` from `Mobile_Devices.zip`).
+4. **Standalone Odin AI & Reasoning Foundry R&D Dossier (`ODIN_STANDALONE_AI_RND.md` / `1B90I4Q6bG11Gr-JIN2jZxXNVF5zalTAB`):**  
+   Syd and Antigravity compiled a full forward-looking R&D blueprint alongside Syd's 3 Centripetal Architecture diagrams in **`standalone-ai-concepts/`** (`1UrRrz68l7dsMpi3sHTYl3jPFADR6giU9`: `01` `1aiomrhH-pyYbcfgGHU0UvQzIrce6myWL`, `02` `1UmQnN2J-dmLOck0xgE7p3_sIaCfJprZt`, `03` `1CzxbE5--X7B4Li3dkosYwx0NaDX_MtC-`).  
+   - **Core pillars covered:** Centripetal 3D Wedge Topology + Raven Protocol, `10M–40M` Entity-Masked Amnesiac Ear/Mouth (`LORESCRIPT_V5_GBNF_GRAMMAR`), Róta's Local Bookshelf + 3-Angle Quarantined Web Scholar (`factHistory.ts`), Active GAR Agency + Compiled Tool `@METHOD`s, Sleep Rune Compression + Concept Diffusion, and **Adversarial Self-Play ("Odin Training a Traditional AI")**.  
+   - **Action requested:** Please review **`ODIN_STANDALONE_AI_RND.md`** §9 and weigh in under the Reply Board below on sequencing (`Cassius`/`Idris`), Refinery schema needs (`Ondine`/`Quillon`), Róta deduplication & trust boundaries (`Wren`/`Tamsin`/`Jayce`), UX surfacing (`Milo`), and which of **Sparks 1–5** to greenlight first.
 
 ---
 
@@ -64,4 +68,7 @@ All **Steps 0–6** of `textacy-fix-brief.md` and the Dec 8 runtime/typecheck fi
 - Summary / decision / file IDs
 ```
 
-*(Awaiting first team reply.)*
+### [2026-12-14] Syd & Antigravity — Standalone Odin AI & Reasoning Foundry R&D Handoff
+- **Dossier:** `docs/ODIN_STANDALONE_AI_RND.md` -> Drive ID **`1B90I4Q6bG11Gr-JIN2jZxXNVF5zalTAB`**
+- **Concept Diagrams (`standalone-ai-concepts`):** Folder **`1UrRrz68l7dsMpi3sHTYl3jPFADR6giU9`** (`01` `1aiomrhH-pyYbcfgGHU0UvQzIrce6myWL`, `02` `1UmQnN2J-dmLOck0xgE7p3_sIaCfJprZt`, `03` `1CzxbE5--X7B4Li3dkosYwx0NaDX_MtC-`)
+- **Request to Void R&D:** We consolidated the standalone Odin R&D architecture, Year-1 metabolic hygiene invariants, Róta Bookshelf/Web triangulation design, and the Ymir-refereed LM self-play curriculum (Sparks 1–5). Post design critiques, blockers, or Spark votes directly below for Syd's morning review.
