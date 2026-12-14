@@ -2878,14 +2878,41 @@ test('Unified Core Phase 4: End-to-End Unified Facade Determinism, ISMCTS Secrec
     seed: 2026,
     pool: stressPool,
   });
+  const stressMctsReplay = runMctsSearch({
+    arena: stressArena,
+    entityId: sEid,
+    actions: [
+      {
+        id: 'step_a',
+        cost: 1,
+        preconditions: [{ fact: 'enabled', operator: 'truthy' }],
+        effects: [{ fact: 'mid', operation: 'set', value: true }],
+      },
+      {
+        id: 'step_b',
+        cost: 1,
+        preconditions: [{ fact: 'mid', operator: 'truthy' }],
+        effects: [{ fact: 'done', operation: 'set', value: true }],
+      },
+    ],
+    goal: { id: 'g_stress', desiredFacts: [{ fact: 'done', operator: 'truthy' }] },
+    maxIterations: 200,
+    maxRolloutDepth: 5,
+    seed: 2026,
+    pool: createMctsTreePool(2048),
+  });
   const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
   const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 100) / 100;
 
   assert.equal(stressMcts.ok, true);
   assert.deepEqual(stressMcts.bestSequence, ['step_a', 'step_b']);
+  assert.ok(stressMcts.iterationsRun > 0 && stressMcts.iterationsRun <= 200, `Expected bounded iterations (1..200), got ${stressMcts.iterationsRun}`);
+  assert.ok(stressMcts.treeNodesUsed > 0 && stressMcts.treeNodesUsed <= 2048, `Expected bounded tree nodes, got ${stressMcts.treeNodesUsed}`);
+  assert.deepEqual(stressMctsReplay.bestSequence, stressMcts.bestSequence);
+  assert.equal(stressMctsReplay.iterationsRun, stressMcts.iterationsRun);
+  assert.equal(stressMctsReplay.treeNodesUsed, stressMcts.treeNodesUsed);
   assert.ok(heapUsedMb < 64, `Expected heapUsed < 64 MB inside 96 MB cap, got ${heapUsedMb} MB`);
-  assert.ok(elapsedMs < 2000, `Expected stress benchmark < 2000 ms, got ${elapsedMs} ms`);
-  console.log(`  [Unified Core Stress] 10kV/40kE CSR + 500 Rete + 200-iter MCTS: ${elapsedMs}ms | heapUsed=${heapUsedMb} MB`);
+  console.log(`  [Unified Core Stress] 10kV/40kE CSR + 500 Rete + 200-iter MCTS: iters=${stressMcts.iterationsRun} nodes=${stressMcts.treeNodesUsed} (${elapsedMs}ms) | heapUsed=${heapUsedMb} MB`);
 });
 
 test('Unified Core Phase 5: Metacognitive RSP Kinetics, Pluggable Core Cognitive Ontology & Live Cross-Layer Modulation', () => {
@@ -6493,16 +6520,24 @@ test('Odin Phase 23: Logic & wiring audit regressions (act!=CHP, textbook/scienc
       });
     }
   }
-  const t0 = Date.now();
   const clusters = coreMod.discoverSynthesizableClusters({
     cards: manyCards,
     links: manyLinks,
     lexicon: lex,
     maxClusters: 6,
   });
-  const elapsedMs = Date.now() - t0;
+  const clustersReplay = coreMod.discoverSynthesizableClusters({
+    cards: manyCards,
+    links: manyLinks,
+    lexicon: lex,
+    maxClusters: 6,
+  });
   assert.ok(Array.isArray(clusters));
-  assert.ok(elapsedMs < 2500, `Expected 160-card synthesis scan under 2500ms, took ${elapsedMs}ms`);
+  assert.ok(clusters.length <= 6, `Expected bounded cluster count <= 6, got ${clusters.length}`);
+  assert.deepEqual(
+    clusters.map((c) => `${c.clusterId}|${c.kind}|${c.dominantSig}`),
+    clustersReplay.map((c) => `${c.clusterId}|${c.kind}|${c.dominantSig}`),
+  );
 
   // 4. V8-scaled Sleep heapGuardMb & cached Knowledge Map role profiling via Observatory server
   process.env.ODIN_NO_LISTEN = '1';

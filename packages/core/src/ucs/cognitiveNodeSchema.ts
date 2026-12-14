@@ -107,7 +107,7 @@ export interface CognitiveNodeKinetics {
     causalRiskMilli: number;
     salienceMilli: number;
   };
-  epistemicStatus: 'observed' | 'inferred' | 'assumed' | 'tbd' | 'verified' | 'authored';
+  epistemicStatus: 'observed' | 'inferred' | 'assumed' | 'tbd' | 'provisional' | 'verified' | 'authored';
 }
 
 export interface CognitiveNodeFacets {
@@ -122,7 +122,7 @@ export interface CognitiveNodeFacets {
     preconditions?: string[];
     effects?: string[];
     contextCueTags: string[];
-    status: 'seed' | 'tbd' | 'verified';
+    status: 'seed' | 'tbd' | 'authored' | 'provisional' | 'verified';
   };
   engineering?: {
     publicApi?: unknown;
@@ -297,7 +297,7 @@ export const CognitiveNodeKineticsSchema: CognitiveSchema<CognitiveNodeKinetics>
     causalRiskMilli: z.number(),
     salienceMilli: z.number(),
   }),
-  epistemicStatus: z.enum(['observed', 'inferred', 'assumed', 'tbd', 'verified', 'authored']),
+  epistemicStatus: z.enum(['observed', 'inferred', 'assumed', 'tbd', 'provisional', 'verified', 'authored']),
 });
 
 export const CognitiveNodeFacetsSchema: CognitiveSchema<CognitiveNodeFacets> = z.record(

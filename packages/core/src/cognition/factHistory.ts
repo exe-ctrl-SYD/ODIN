@@ -91,6 +91,7 @@ export interface IngestedFactInput {
   sourceTier?: SourceTrustTier;
   independentSourceId?: string;
   stance?: 'support' | 'contradict';
+  provisional?: boolean;
 }
 
 export interface BeliefEvidenceObservation {
@@ -101,6 +102,7 @@ export interface BeliefEvidenceObservation {
   stance?: 'support' | 'contradict';
   spanStart?: number;
   spanEnd?: number;
+  provisional?: boolean;
 }
 
 export interface CombinedSourceEvidence {
@@ -323,10 +325,12 @@ export function combineSourceEvidence(
   let hasNonModelSupport = false;
   const supportingSources: string[] = [];
 
+  let allSupportProvisional = dedupedSupport.size > 0;
   for (const item of dedupedSupport.values()) {
     supportingTiers[item.tier] += 1;
     supportingSources.push(item.canonicalId);
     if (item.tier !== 'model') hasNonModelSupport = true;
+    if (!item.provisional) allSupportProvisional = false;
     if (!highestSupportTier || SOURCE_TRUST_TIER_META[item.tier].rank > SOURCE_TRUST_TIER_META[highestSupportTier].rank) {
       highestSupportTier = item.tier;
     }
@@ -364,12 +368,14 @@ export function combineSourceEvidence(
   const maxAllowed = !hasNonModelSupport
     ? SOURCE_TRUST_TIER_META.rumor.baseConfidenceMilli
     : SOURCE_TRUST_TIER_META[dominantTier].maxConfidenceMilli;
-  const confidenceMilli = Math.max(100, Math.min(rawMilli, maxAllowed));
+  const rawConfidenceMilli = Math.max(100, Math.min(rawMilli, maxAllowed));
+  const loneProvisionalSupport = dedupedSupport.size < 2 && allSupportProvisional;
+  const confidenceMilli = loneProvisionalSupport ? Math.min(rawConfidenceMilli, 740) : rawConfidenceMilli;
 
   const disputed = dedupedContra.size > 0 && contraProb >= 0.25;
   const status: FactStatusValue = disputed
     ? FactStatus.DISPUTED
-    : hasNonModelSupport && confidenceMilli >= 850
+    : !loneProvisionalSupport && hasNonModelSupport && confidenceMilli >= 850
       ? FactStatus.ASSERTED
       : FactStatus.PROVISIONAL;
 
@@ -641,6 +647,7 @@ export function createBeliefLedger(options: {
         stance: input.stance ?? 'support',
         spanStart: input.spanStart,
         spanEnd: input.spanEnd,
+        ...(input.provisional ? { provisional: true } : {}),
       };
       list.push(obs);
       slotObservations.set(sk, list);

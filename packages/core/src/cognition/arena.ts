@@ -3,6 +3,7 @@
 
 import { FIXED_SCALE, INT32_MAX, INT32_MIN, TBD_SENTINEL, isTbdSentinel, saturateInt32 } from '../kernel/fixedMath';
 import type { ChangeLogEntry, CoreCardRecord, CoreWorldState } from '../persistence/store';
+import { reconstructCardAfterFromDiff } from '../persistence/store';
 import type { FactEffect, FactValue } from '../sim/contracts';
 
 export const FactKind = {
@@ -1406,11 +1407,12 @@ export function applyJournalChangesToArena(changes: readonly ChangeLogEntry[], a
     if (chg.status === 'undone') continue;
     const cardAfterByNuid = new Map<string, CoreCardRecord>();
     for (const cd of chg.cardDiffs) {
-      if (cd.existedAfter && !cd.deletedAfter && cd.cardAfter) {
-        cardAfterByNuid.set(cd.nuid, cd.cardAfter);
+      const resolvedAfter = reconstructCardAfterFromDiff(cd, chg.fieldDiffs);
+      if (cd.existedAfter && !cd.deletedAfter && resolvedAfter) {
+        cardAfterByNuid.set(cd.nuid, resolvedAfter);
         if (cd.cardBefore?.tags && cd.cardBefore.tags.length > 0) {
           const afterTags = new Set(
-            (cd.cardAfter.tags ?? [])
+            (resolvedAfter.tags ?? [])
               .map((t) => t.replace(/^#/, '').trim().toLowerCase())
               .filter(Boolean),
           );
@@ -1422,7 +1424,7 @@ export function applyJournalChangesToArena(changes: readonly ChangeLogEntry[], a
             }
           }
         }
-        loadCardIntoArena(cd.cardAfter, arena);
+        loadCardIntoArena(resolvedAfter, arena);
       } else if (cd.deletedAfter) {
         const eid = arena.symbols.internEntity(cd.nuid);
         arena.setBool(eid, arena.symbols.internKey('__deleted'), true);

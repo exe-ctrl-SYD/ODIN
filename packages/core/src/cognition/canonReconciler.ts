@@ -1,7 +1,13 @@
 // @target: /packages/core/src/cognition/canonReconciler.ts [new file] | @lang: typescript | @theory: Inverted-Index Canon Reconciliation & Epistemic Hygiene
 // @intent: Pure, O(N) inverted-index Mimir canon fact-checker that retroactively reparents generic/stub synsets, re-scores drifted SIGs, discovers missing cross-links, appends incomplete card fields safely, fact-checks staged whispers, and evaluates hard database caps under the 96 MB heap budget.
 
-import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
+import {
+  ANIMATE_AGENT_VERBS,
+  STRONG_VISCERAL_ANIMATE_VERBS,
+  classifyEntitySig,
+  inferSemanticRelationVerb,
+  type EntityVerbRole,
+} from '../cards/sigClassifier';
 import { getDefaultTemplateForSig, listTemplateFields } from '../cards/templateRegistry';
 import { isLexicalConceptCard, isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord } from '../persistence/store';
@@ -16,6 +22,10 @@ import {
   type LexicalSynsetNode,
   type YggdrasilLexicalGraph,
 } from './yggdrasilLexicalGraph';
+
+export const RESIG_CONCEPT_UPGRADE_MARGIN = 0.14;
+export const RESIG_STRONG_FLIP_MARGIN = 0.24;
+export const RESIG_MAX_FLIPS_PER_CARD = 2;
 
 export type ReconciliationKind =
   | 'prune_stub'
@@ -771,7 +781,81 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
     });
   }
 
+const RELATION_VERB_IRREGULAR: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  ate: 'eat',
+  spoke: 'speak',
+  fled: 'flee',
+  bought: 'buy',
+  left: 'leave',
+  found: 'find',
+  sent: 'send',
+  said: 'say',
+  rang: 'ring',
+  held: 'hold',
+  slept: 'sleep',
+  wrote: 'write',
+  sold: 'sell',
+});
+
+function normalizeRelationVerbForSig(rawRel: string): string {
+  const clean = String(rawRel ?? '').trim().toLowerCase().replace(/[^a-z_]+/g, '_');
+  const head = clean.split('_')[0] ?? '';
+  if (!head || head.length < 2) return '';
+  if (Object.prototype.hasOwnProperty.call(RELATION_VERB_IRREGULAR, head)) {
+    return RELATION_VERB_IRREGULAR[head];
+  }
+  if (ANIMATE_AGENT_VERBS.has(head)) return head;
+  if (head.endsWith('ed') && head.length > 4) {
+    const stem = head.slice(0, -2);
+    if (ANIMATE_AGENT_VERBS.has(stem)) return stem;
+    if (stem.length >= 2 && stem[stem.length - 1] === stem[stem.length - 2] && ANIMATE_AGENT_VERBS.has(stem.slice(0, -1))) {
+      return stem.slice(0, -1);
+    }
+    if (ANIMATE_AGENT_VERBS.has(`${stem}e`)) return `${stem}e`;
+    const eStem = head.slice(0, -1);
+    if (ANIMATE_AGENT_VERBS.has(eStem)) return eStem;
+  }
+  if (head.endsWith('es') && head.length > 4) {
+    if (ANIMATE_AGENT_VERBS.has(head.slice(0, -2))) return head.slice(0, -2);
+    if (ANIMATE_AGENT_VERBS.has(head.slice(0, -1))) return head.slice(0, -1);
+  }
+  if (head.endsWith('s') && head.length > 3 && ANIMATE_AGENT_VERBS.has(head.slice(0, -1))) {
+    return head.slice(0, -1);
+  }
+  return head;
+}
+
+function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSigs: Set<string> } {
+  const rawHist = String(card.fields?.sig_flip_history ?? '').trim();
+  const prevSigs = new Set<string>();
+  let entries = 0;
+  if (rawHist) {
+    for (const seg of rawHist.split('|')) {
+      const clean = seg.trim();
+      if (!clean) continue;
+      entries += 1;
+      const arrow = clean.indexOf('->');
+      if (arrow > 0) {
+        prevSigs.add(clean.slice(0, arrow).trim().toUpperCase());
+      }
+    }
+  }
+  const explicitCount = Math.max(0, Math.trunc(Number(card.fields?.sig_flip_count ?? 0) || 0));
+  return { flipCount: Math.max(entries, explicitCount), prevSigs };
+}
+
   // ── Pass 3 & Pass 4: Card Re-SIG, Contradictions, Auto-Links & Appends ──────
+  const outgoingVerbsByNuid = new Map<string, EntityVerbRole[]>();
+  for (const link of input.links) {
+    const src = String(link?.sourceNuid ?? '').trim();
+    if (!src) continue;
+    const v = normalizeRelationVerbForSig(String(link.relationshipType ?? ''));
+    if (!v || !ANIMATE_AGENT_VERBS.has(v)) continue;
+    const arr = outgoingVerbsByNuid.get(src) ?? [];
+    arr.push({ verb: v, role: 'subject' });
+    outgoingVerbsByNuid.set(src, arr);
+  }
+
   for (const card of activeCards) {
     if (isSystemProtectedCard(card)) continue;
     const curSig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
@@ -786,12 +870,14 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       card.fields?.odin_sig_locked === true ||
       card.fields?.odin_reconcile_locked === 'true' ||
       card.fields?.odin_reconcile_locked === true;
+    const cardVerbRoles = outgoingVerbsByNuid.get(card.nuid) ?? [];
 
     const cls = classifyEntitySig({
       title: card.title,
       body: bodyText,
       tags: card.tags,
       ...(rawPos ? { pos: rawPos } : {}),
+      ...(cardVerbRoles.length > 0 ? { verbRoles: cardVerbRoles } : {}),
       ignoreSelfLexicalSig: true,
     });
     const affs = input.lexicon.scoreTextSigAffinities(`${card.title} ${bodyText}`, {
@@ -829,18 +915,30 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
       });
     }
 
-    // 3B. Retroactive SIG Upgrade (respects user lock)
+    // 3B. Retroactive SIG Upgrade (respects user lock, flip-flop hysteresis & margins)
     if (!sigLocked && cls.sig !== curSig && cls.sig !== 'CPT' && cls.confidence >= 0.72) {
+      const { flipCount, prevSigs } = parseSigFlipHistory(card);
+      const flipBlockedByHistory = flipCount >= RESIG_MAX_FLIPS_PER_CARD || prevSigs.has(cls.sig);
       const curScore = curAff?.score ?? 0;
       const bestDirect = bestAff?.directScore ?? 0;
       const curDirect = curAff?.directScore ?? 0;
       const curCand = cls.topCandidates.find((c) => c.sig === curSig);
       const topScoreGap = 1 - (curCand?.score ?? 0);
+      const hasStrongVerbVote = cardVerbRoles.some((vr) => STRONG_VISCERAL_ANIMATE_VERBS.has(vr.verb));
+      const isWeakConcept = curSig === 'CPT' || curSig === 'LOR';
+      const isProtectedSpecificSig = curSig === 'LOC' || curSig === 'ITM';
       const clearlyStronger =
-        curSig === 'CPT' ||
-        curSig === 'LOR' ||
-        (cls.confidence >= 0.88 && topScoreGap >= 0.15) ||
-        (cls.confidence >= 0.80 && (bestDirect > curDirect || (bestAff?.score ?? 0) > curScore + 1.5 || (curAff?.antonymPenalty ?? 0) >= 1.0));
+        !flipBlockedByHistory &&
+        (isWeakConcept
+          ? topScoreGap >= RESIG_CONCEPT_UPGRADE_MARGIN && cls.confidence >= 0.72
+          : isProtectedSpecificSig
+            ? cls.confidence >= 0.88 &&
+              topScoreGap >= RESIG_STRONG_FLIP_MARGIN &&
+              (hasStrongVerbVote || cardVerbRoles.length >= 2 || (bestDirect > curDirect && cls.confidence >= 0.90))
+            : (cls.confidence >= 0.88 && topScoreGap >= RESIG_STRONG_FLIP_MARGIN) ||
+              (cls.confidence >= 0.82 &&
+                topScoreGap >= RESIG_CONCEPT_UPGRADE_MARGIN &&
+                (bestDirect > curDirect || (bestAff?.score ?? 0) > curScore + 1.5 || (curAff?.antonymPenalty ?? 0) >= 1.0)));
       if (clearlyStronger) {
         const nextTplId = isLexicalConceptCard(card)
           ? 'yggdrasil-lexical-node'

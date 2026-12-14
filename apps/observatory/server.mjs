@@ -157,8 +157,16 @@ import {
   ConceptHabitOverlay,
   DEFAULT_IMMUTABLE_PROMISE_BOOK,
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
+  EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT,
   ExtrapolationPredictionLedger,
   LORESCRIPT_V5_GBNF_GRAMMAR,
+  PROVISIONAL_CARD_CAP,
+  PROVISIONAL_MIN_SUPPORT_SOURCES,
+  PROVISIONAL_PROMOTION_THRESHOLD,
+  buildRuneDescentBatchFromLedger,
+  countsAsCanonSupport,
+  isProvisionalCoinedCard,
+  scanRawUnknownProseWords,
   SituationalCortex,
   YmirOrgan,
   buildCsrFromWorld,
@@ -182,7 +190,10 @@ import {
   analyzeLargeProseInChunks,
   analyzeProseWithTextacy,
   chooseIngestSig,
+  discoverVocabularyFromProse,
+  isCoinedLowercaseUnknownNoun,
   isJunkEntityName,
+  lemmatizeVerb,
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
   evaluateVaultQueryGrounding,
@@ -448,9 +459,22 @@ function resolveUploadedFileInput(file) {
   return file;
 }
 
+const _autoTestDataDir =
+  !process.env.ODIN_DATA_DIR && process.env.NODE_TEST_CONTEXT
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'odin-test-data-'))
+    : null;
+if (_autoTestDataDir) {
+  process.on('exit', () => {
+    try {
+      fs.rmSync(_autoTestDataDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  });
+}
 const DATA_ROOT_DIR = process.env.ODIN_DATA_DIR
   ? path.resolve(process.env.ODIN_DATA_DIR)
-  : path.resolve(__dirname, '../../data');
+  : (_autoTestDataDir ?? path.resolve(__dirname, '../../data'));
 
 const errorStore = createErrorLogStore({
   logFilePath: path.resolve(DATA_ROOT_DIR, 'odin-error-log.jsonl'),
@@ -1144,8 +1168,8 @@ const V8_HEAP_LIMIT_MB = Math.max(
   96,
   Math.round((v8.getHeapStatistics().heap_size_limit || 96 * 1024 * 1024) / (1024 * 1024)),
 );
-const DEFAULT_SLEEP_HEAP_GUARD_MB = Math.min(240, Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.75)));
-const DEFAULT_WHISPER_HEAP_GUARD_MB = Math.min(250, Math.max(76, Math.round(V8_HEAP_LIMIT_MB * 0.78)));
+const DEFAULT_SLEEP_HEAP_GUARD_MB = Math.min(78, Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.75)));
+const DEFAULT_WHISPER_HEAP_GUARD_MB = Math.min(82, Math.max(76, Math.round(V8_HEAP_LIMIT_MB * 0.78)));
 const MAX_SLEEP_HEAP_GUARD_MB = Math.max(86, Math.round(V8_HEAP_LIMIT_MB * 0.88));
 const nodeRoleCache = new Map();
 
@@ -1283,6 +1307,32 @@ const {
   analyzeProseOffThread,
 } = jobs;
 const rejectIfJobActive = (res) => jobs.rejectIfJobActive(res, sendJson);
+
+function setLearningFrozen(frozen) {
+  const next = Boolean(frozen);
+  if (state?.situationalCortex?.freezeLearning) {
+    state.situationalCortex.freezeLearning(next);
+  }
+  const lex = getDefaultYggdrasilLexicon();
+  if (lex?.setLearningFrozen) {
+    lex.setLearningFrozen(next);
+  }
+  return next;
+}
+
+function getExtrapolationLedgerSnapshot() {
+  const ledger = state?.extrapolationLedger;
+  if (!ledger) {
+    return {
+      stats: { open: 0, confirmed: 0, refuted: 0, total: 0, pendingSleepOutcomes: 0, maxEntries: 256 },
+      entries: [],
+    };
+  }
+  return {
+    stats: ledger.getStats(),
+    entries: ledger.listAll().map((p) => ({ ...p })),
+  };
+}
 
 function createCleanVaultSession() {
   stopWhisperAutoRunner();
@@ -1503,6 +1553,7 @@ function commitTextacyBeliefs(
       value: ent.name,
       confidenceMilli: tierConf,
       status: FactStatus.PROVISIONAL,
+      ...(ent.provisional ? { provisional: true } : {}),
       sourceDoc: cleanDoc,
       sourceTier: effectiveTier,
       independentSourceId: effectiveSourceId,
@@ -1657,6 +1708,10 @@ function syncSessionCoreDeltas({ forceFullSync = false } = {}) {
 function getSessionCore({ forceFullSync = false } = {}) {
   syncSessionCoreDeltas({ forceFullSync });
   return state.unifiedCore;
+}
+
+function getSessionEngine() {
+  return state.engine;
 }
 
 function runIdleHeartbeatTick({ trigger = 'idle', observer = 'creator:odin', role = 'creator' } = {}) {
@@ -3163,12 +3218,21 @@ function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId,
     reason: plan.reason,
     forkResults: [],
   };
-  if (!plan.writeEdges && !plan.writeScopes && !plan.writeConcepts && !plan.stageScopesOnFork && !plan.stageConceptsOnFork && !plan.runDeclaredForks) {
+  if (
+    !plan.writeEdges &&
+    !plan.writeScopes &&
+    !plan.writeConcepts &&
+    !plan.stageEdgesOnFork &&
+    !plan.stageScopesOnFork &&
+    !plan.stageConceptsOnFork &&
+    !plan.runDeclaredForks
+  ) {
     return empty;
   }
 
+  const frozenLearning = Boolean(state?.situationalCortex?.isFrozen?.());
   let conceptsCommitted = exec.conceptsCommitted ?? [];
-  if (plan.writeConcepts && conceptsCommitted.length === 0) {
+  if (plan.writeConcepts && !frozenLearning && conceptsCommitted.length === 0) {
     conceptsCommitted = core.commitCompiledConcepts(exec.program.concepts);
   }
   const matExec = { ...exec, conceptsCommitted: plan.writeConcepts || plan.stageConceptsOnFork ? conceptsCommitted : [] };
@@ -3206,21 +3270,33 @@ function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId,
     }
   }
 
-  if (plan.stageScopesOnFork || plan.stageConceptsOnFork) {
+  if (plan.stageEdgesOnFork || plan.stageScopesOnFork || plan.stageConceptsOnFork) {
     const branch = forkSpeculativeBranch(state.engine, { worldId: 'default' });
-    if (plan.stageScopesOnFork) {
+    if (plan.stageEdgesOnFork || plan.stageScopesOnFork) {
       materializeLoreScriptIntoWorld(exec, {
         actor,
         batchId: `${batchId}-fork`,
         source,
         engine: branch,
-        includeEdges: false,
-        includeScopes: true,
+        includeEdges: Boolean(plan.stageEdgesOnFork),
+        includeScopes: Boolean(plan.stageScopesOnFork),
         includeConcepts: false,
       });
     }
     const verdicts = forkResults.map((row) => row.verdict);
     if (speculativeForkMayMerge(exec.program, verdicts)) {
+      if (plan.stageEdgesOnFork) {
+        const mergedEdges = materializeLoreScriptIntoWorld(exec, {
+          actor,
+          batchId,
+          source,
+          includeEdges: true,
+          includeScopes: false,
+          includeConcepts: false,
+        });
+        mat.persistedEdges += mergedEdges.persistedEdges;
+        mat.createdCardNuids.push(...mergedEdges.createdCardNuids);
+      }
       if (plan.stageScopesOnFork) {
         const mergedScopes = materializeLoreScriptIntoWorld(exec, {
           actor,
@@ -3232,7 +3308,7 @@ function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', batchId,
         });
         mat.updatedBoundaryNuids.push(...mergedScopes.updatedBoundaryNuids);
       }
-      if (plan.stageConceptsOnFork && conceptsCommitted.length === 0) {
+      if (plan.stageConceptsOnFork && !frozenLearning && conceptsCommitted.length === 0) {
         conceptsCommitted = core.commitCompiledConcepts(exec.program.concepts);
         const mergedConcepts = materializeLoreScriptIntoWorld(
           { ...exec, conceptsCommitted },
@@ -3782,10 +3858,17 @@ async function runIngestion(
     lastYieldAt = Date.now();
     const entities = analyzed.entities ?? [];
     const triples = analyzed.svoTriples ?? [];
+    const taxonomicAssertions = analyzed.taxonomicAssertions ?? [];
+    const coinedUnknownNouns = analyzed.coinedUnknownNouns ?? [];
     const sentenceCount = analyzed.sentenceCount ?? 0;
     const ingestion = analyzed.ingestion ?? null;
     const loreHint = String(analyzed.loreScriptContext ?? '').slice(0, 4000);
     analyzed = null;
+    const discoveryHints = discoverVocabularyFromProse(rawText.slice(0, 32000), {
+      sourceDoc: cleanSourceDoc,
+      lexicon: getDefaultYggdrasilLexicon(),
+      maxWords: 30,
+    });
 
     state.textacy = {
       sentenceCount,
@@ -4023,7 +4106,7 @@ async function runIngestion(
     for (const tid of createdNuids) {
       if (ingestSigSeeded >= 6) break;
       const tc = world.cards.get(tid);
-      if (!tc || tc.deleted || isSystemProtectedCard(tc) || isLexicalConceptCard(tc)) continue;
+      if (!tc || tc.deleted || isSystemProtectedCard(tc) || isLexicalConceptCard(tc) || isProvisionalCoinedCard(tc)) continue;
       if (tc.tags?.includes('source-box') || tc.tags?.includes('source-passage') || tc.tags?.includes('odin-task')) continue;
       const harvestedSig = harvestMissingSigFieldWhispers(actor || 'creator:odin', 'creator', {
         targetNuid: tid,
@@ -4033,9 +4116,150 @@ async function runIngestion(
       if (harvestedSig.length > 0) ingestSigSeeded += 1;
     }
 
+    {
+      const lex = getDefaultYggdrasilLexicon();
+      const learningFrozen = Boolean(state.situationalCortex?.isFrozen?.());
+      const coinedCandidates = new Map();
+      const lowerWindow = rawText.slice(0, 64000);
+      const registerCoinedCandidate = (rawWord, count, sampleSentence) => {
+        const word = String(rawWord ?? '').trim().toLowerCase();
+        if (!/^[a-z]{3,24}$/.test(word)) return;
+        if (CHAT_STOPWORDS.has(word) || isReservedSigOrSystemRef(word, { strictUppercaseSig: false })) return;
+        if (isJunkEntityName(word)) return;
+        if (!isCoinedLowercaseUnknownNoun(word, lex)) return;
+        if (aliasIndex.byKey?.has(entityIdentityKey(word))) return;
+        const verbLemma = lemmatizeVerb(word, { lexicon: lex });
+        if (verbLemma !== word && (lex.lookupWordProfile(verbLemma) || lex.lookupSynsetsForWord(verbLemma).some((s) => s.status !== 'tbd'))) return;
+        // Require at least one lowercase occurrence in prose so Capitalized proper names (e.g. Freud) never coin
+        const hasLowerOccurrence = new RegExp(`(?:^|[^A-Za-z])${word}(?:[^A-Za-z]|$)`).test(lowerWindow);
+        if (!hasLowerOccurrence) return;
+        const prev = coinedCandidates.get(word);
+        const safeCount = Math.max(1, Math.trunc(Number(count ?? 1)));
+        const cleanSample = String(sampleSentence ?? '').trim();
+        if (prev) {
+          prev.count = Math.max(prev.count, safeCount);
+          if (!prev.sampleSentence && cleanSample) prev.sampleSentence = cleanSample;
+        } else {
+          coinedCandidates.set(word, { word, count: safeCount, sampleSentence: cleanSample });
+        }
+      };
+      for (const c of coinedUnknownNouns) {
+        registerCoinedCandidate(c?.word, c?.count, c?.sampleSentence);
+      }
+      for (const dw of discoveryHints?.words ?? []) {
+        registerCoinedCandidate(dw?.word, dw?.frequency ?? dw?.count, dw?.contexts?.[0]);
+      }
+
+      if (coinedCandidates.size > 0) {
+        const existingByLowerTitle = new Map();
+        let activeProvisionalCount = 0;
+        for (const card of world.cards.values()) {
+          if (!card || card.deleted) continue;
+          if (isProvisionalCoinedCard(card)) activeProvisionalCount += 1;
+          const titleLow = String(card.title ?? '').trim().toLowerCase();
+          if (titleLow && !existingByLowerTitle.has(titleLow)) {
+            existingByLowerTitle.set(titleLow, card);
+          }
+        }
+
+        for (const cand of coinedCandidates.values()) {
+          const existing = existingByLowerTitle.get(cand.word);
+          if (existing) {
+            const isCold =
+              String(existing.fields?.cold_storage ?? '').trim().toLowerCase() === 'true' ||
+              (existing.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage');
+            if (isProvisionalCoinedCard(existing)) {
+              const prevSources = String(existing.fields?.independent_sources ?? '')
+                .split('|')
+                .map((s) => s.trim())
+                .filter((s) => s && !/^\d+$/.test(s));
+              const isNewIndSource = !prevSources.includes(effectiveSourceId);
+              if (isNewIndSource) prevSources.push(effectiveSourceId);
+              const prevScore = Math.max(1, Math.trunc(Number(existing.fields?.provisional_score ?? 1)));
+              const nextScore = isNewIndSource ? prevScore + 1 : prevScore;
+              const prevMentions = Math.max(1, Math.trunc(Number(existing.fields?.mention_count ?? 1)));
+              const nextMentions = prevMentions + cand.count;
+              const mergedSourceDocs = mergeSourceDocsField(existing, cleanSourceDoc);
+              const shouldPromote =
+                !learningFrozen &&
+                nextScore >= PROVISIONAL_PROMOTION_THRESHOLD &&
+                prevSources.length >= PROVISIONAL_MIN_SUPPORT_SOURCES;
+              const nextTags = shouldPromote
+                ? [...new Set([...(existing.tags ?? []).filter((t) => t !== 'provisional-coined'), 'ingested', 'provisional-promoted'])]
+                : [...new Set([...(existing.tags ?? []), 'provisional-coined'])];
+              const nextFields = {
+                ...(existing.fields ?? {}),
+                status: shouldPromote ? 'asserted' : 'provisional',
+                provisional_coined: shouldPromote ? 'false' : 'true',
+                ...(shouldPromote ? { provisional_promoted: 'true' } : {}),
+                provisional_score: String(nextScore),
+                mention_count: String(nextMentions),
+                source_doc: existing.fields?.source_doc ? String(existing.fields.source_doc) : cleanSourceDoc,
+                source_docs: mergedSourceDocs,
+                independent_sources: prevSources.join(' | '),
+                confidence_milli: shouldPromote ? '850' : String(existing.fields?.confidence_milli ?? '350'),
+              };
+              state.engine.commands.card.update({
+                actor,
+                batchId,
+                mode: 'discovery',
+                nuid: existing.nuid,
+                replaceFields: false,
+                patch: {
+                  tags: nextTags,
+                  fields: nextFields,
+                },
+              });
+              updatedNuids.push(existing.nuid);
+              if (shouldPromote) activeProvisionalCount = Math.max(0, activeProvisionalCount - 1);
+            } else if (!isCold) {
+              continue;
+            }
+          } else if (activeProvisionalCount < PROVISIONAL_CARD_CAP) {
+            const nuid = allocateNextNuid(world, 'ODIN', 'CPT', cand.word, 'SYD');
+            const initialBody = cand.sampleSentence
+              ? (cleanSourceDoc !== 'ingest' ? `[${cleanSourceDoc}] ${cand.sampleSentence}` : cand.sampleSentence)
+              : (cleanSourceDoc !== 'ingest' ? `[${cleanSourceDoc}] Provisional coined term "${cand.word}".` : `Provisional coined term "${cand.word}".`);
+            state.engine.commands.card.create({
+              actor,
+              batchId,
+              mode: 'discovery',
+              card: {
+                nuid,
+                title: cand.word,
+                sig: 'CPT',
+                type: 'CPT',
+                ...(sourceBoxNuid ? { parentPlaceNuid: sourceBoxNuid } : {}),
+                tags: ['provisional-coined', 'cpt'],
+                content: initialBody,
+                fields: {
+                  status: 'provisional',
+                  provisional_coined: 'true',
+                  provisional_score: '1',
+                  mention_count: String(cand.count),
+                  source_doc: cleanSourceDoc,
+                  source_docs: cleanSourceDoc,
+                  independent_sources: effectiveSourceId,
+                  confidence_milli: '350',
+                },
+              },
+            });
+            const createdCard = world.cards.get(nuid);
+            if (createdCard) existingByLowerTitle.set(cand.word, createdCard);
+            activeProvisionalCount += 1;
+            createdNuids.push(nuid);
+          }
+        }
+      }
+    }
+
     const ensureEndpoint = (rawName, otherName, spanStart, spanEnd, sentenceText = '') => {
       const clean = String(rawName ?? '').trim();
       if (!clean || isJunkEntityName(clean)) return null;
+      const existingDirect = findCardByRef(world, clean);
+      if (existingDirect && !existingDirect.deleted && isProvisionalCoinedCard(existingDirect)) {
+        return existingDirect.nuid;
+      }
       const inferredSig = chooseIngestSig(clean, sentenceText, { domainPack: effectiveDomainPack });
       const stubCues = extractContextCues(`${otherName ?? ''} ${sentenceText ?? ''}`, clean, 8);
       const stub = {
@@ -4166,22 +4390,118 @@ async function runIngestion(
       : { text: '' };
 
     state.compression = computeCompressionMetrics(rawText.length > 80000 ? rawText.slice(0, 8000) : rawText, ctx.text, loreHint);
-    if (state.extrapolationLedger && triples.length > 0) {
-      const extrapRes = state.extrapolationLedger.recheckPredictionsAgainstTriples(
-        triples.map((t) => ({
+    if (state.extrapolationLedger) {
+      const learningFrozen = Boolean(state.situationalCortex?.isFrozen?.());
+      const recheckTriples = [];
+      for (const t of triples) {
+        if (!t?.subject || !t?.predicate || !t?.object) continue;
+        const predName = String(t.predicate).trim().toLowerCase().replace(/\s+/g, '_');
+        recheckTriples.push({
           subject: t.subject,
-          predicate: t.predicate,
+          predicate: predName,
           object: t.object,
           negated: Boolean(t.negated),
-        })),
-        world.tick,
-      );
-      for (const cPred of extrapRes.confirmed) {
-        state.ymirCalibrationTally.record(cPred.confidenceMilli, true, 'extrapolation');
+          kind: 'fact_triple',
+        });
       }
-      for (const rPred of extrapRes.refuted) {
-        state.ymirCalibrationTally.record(rPred.confidenceMilli, false, 'extrapolation');
+      for (const ta of taxonomicAssertions) {
+        if (!ta?.subject || !ta?.parent) continue;
+        recheckTriples.push({
+          subject: ta.subject,
+          predicate: 'is_a',
+          object: ta.parent,
+          negated: Boolean(ta.negated),
+          kind: 'fact_triple',
+        });
       }
+      for (const ent of entities) {
+        if (!ent?.name || !ent?.sig) continue;
+        recheckTriples.push({
+          subject: ent.name,
+          predicate: 'predicted_sig',
+          object: String(ent.sig).trim().toLowerCase(),
+          kind: 'category_guess',
+        });
+      }
+      if (recheckTriples.length > 0) {
+        const extrapRes = state.extrapolationLedger.recheckPredictionsAgainstTriples(recheckTriples, world.tick);
+        if (!learningFrozen) {
+          for (const cPred of extrapRes.confirmed) {
+            state.ymirCalibrationTally.record(cPred.confidenceMilli, true, 'extrapolation');
+          }
+          for (const rPred of extrapRes.refuted) {
+            state.ymirCalibrationTally.record(rPred.confidenceMilli, false, 'extrapolation');
+          }
+        }
+      }
+
+      // Record new checkable open predictions from this ingest AFTER rechecking prior predictions.
+      let recordedThisIngest = 0;
+      const maxPerIngest = 24;
+      for (const nid of createdNuids) {
+        if (recordedThisIngest >= maxPerIngest) break;
+        const card = world.cards.get(nid);
+        if (!card || card.deleted || card.nuid === ROOT_ANCHOR_NUID) continue;
+        if (card.tags?.includes('source-box') || card.tags?.includes('source-passage') || isProvisionalCoinedCard(card)) continue;
+        const subj = String(card.title ?? '').trim().toLowerCase();
+        const sigLow = String(card.sig ?? 'cpt').trim().toLowerCase();
+        if (!subj || subj.length < 2) continue;
+        const pid = `pred:ingest:sig:${subj.replace(/[^a-z0-9_]+/g, '_')}:${sigLow}`;
+        state.extrapolationLedger.recordPrediction({
+          id: pid,
+          kind: 'category_guess',
+          source: 'ingest',
+          subject: subj,
+          expectedPredicate: 'predicted_sig',
+          expectedObject: sigLow,
+          justifyingMentionIds: [card.nuid],
+          confidenceMilli: Number(card.fields?.confidence_milli ?? 580) || 580,
+          createdTick: world.tick,
+        });
+        recordedThisIngest += 1;
+      }
+      for (const ta of taxonomicAssertions) {
+        if (recordedThisIngest >= maxPerIngest) break;
+        if (!ta?.subject || !ta?.parent || ta.negated) continue;
+        const subj = String(ta.subject).trim().toLowerCase();
+        const obj = String(ta.parent).trim().toLowerCase();
+        if (!subj || !obj || subj === obj) continue;
+        const pid = `pred:ingest:isa:${subj.replace(/[^a-z0-9_]+/g, '_')}:${obj.replace(/[^a-z0-9_]+/g, '_')}`;
+        state.extrapolationLedger.recordPrediction({
+          id: pid,
+          kind: 'fact_triple',
+          source: 'ingest',
+          subject: subj,
+          expectedPredicate: 'is_a',
+          expectedObject: obj,
+          justifyingMentionIds: [sourceBoxNuid || batchId],
+          confidenceMilli: 640,
+          createdTick: world.tick,
+        });
+        recordedThisIngest += 1;
+      }
+      for (const t of triples) {
+        if (recordedThisIngest >= maxPerIngest) break;
+        if (!t?.subject || !t?.predicate || !t?.object || t.negated) continue;
+        const subj = String(t.subject).trim().toLowerCase();
+        const predName = String(t.predicate).trim().toLowerCase().replace(/\s+/g, '_');
+        const obj = String(t.object).trim().toLowerCase();
+        if (!subj || !predName || !obj || subj === obj) continue;
+        const pid = `pred:ingest:rel:${subj.replace(/[^a-z0-9_]+/g, '_')}:${predName.replace(/[^a-z0-9_]+/g, '_')}:${obj.replace(/[^a-z0-9_]+/g, '_')}`;
+        state.extrapolationLedger.recordPrediction({
+          id: pid,
+          kind: 'fact_triple',
+          source: 'ingest',
+          subject: subj,
+          expectedPredicate: predName,
+          expectedObject: obj,
+          justifyingMentionIds: [sourceBoxNuid || batchId],
+          confidenceMilli: 610,
+          createdTick: world.tick,
+        });
+        recordedThisIngest += 1;
+      }
+      state.extrapolationLedger.prune(world.tick);
     }
     state.stage = 'ingested';
     syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
@@ -4268,12 +4588,15 @@ async function runIngestion(
 let cachedJournalCheck = { count: -1, headHash: '', valid: true };
 
 function getJournalVerificationCached() {
-  const events = state.engine.journal.list('default');
-  const count = events.length;
-  const headHash = count > 0 ? events[count - 1].hash : '';
+  const count = state.engine.journal.count
+    ? state.engine.journal.count('default')
+    : state.engine.journal.list('default').length;
+  const tailSlice = count > 0 ? state.engine.journal.list('default', Math.max(0, count - 1)) : [];
+  const headHash = tailSlice.length > 0 ? tailSlice[tailSlice.length - 1].hash : '';
   if (count === cachedJournalCheck.count && headHash === cachedJournalCheck.headHash) {
     return cachedJournalCheck;
   }
+  const events = state.engine.journal.list('default');
   const res = verifyJournalHashChain(events);
   cachedJournalCheck = { count: res.count, headHash, valid: res.valid };
   return cachedJournalCheck;
@@ -4543,13 +4866,16 @@ function buildStatePayload(observer = 'creator:odin', role = 'creator', options 
     runtimeHash: state.engine.queries.time.runtimeHash(),
     journalValid: journalVerification.valid,
     journalCount: journalVerification.count,
-    journalTail: state.engine.journal.list('default').slice(-12).map((ev) => ({
-      seq: ev.seq,
-      type: ev.type,
-      actor: ev.actor,
-      tick: ev.tick,
-      hash: ev.hash.slice(0, 12),
-    })),
+    journalTail: state.engine.journal
+      .list('default', Math.max(0, journalVerification.count - 12))
+      .slice(-12)
+      .map((ev) => ({
+        seq: ev.seq,
+        type: ev.type,
+        actor: ev.actor,
+        tick: ev.tick,
+        hash: ev.hash.slice(0, 12),
+      })),
     observerView: {
       observer,
       role,
@@ -7031,63 +7357,231 @@ function runYmirOrganCycleStep(options = {}) {
   return { step: stepRes, proposalOutcome };
 }
 
+let inwardLinkAdjCache = null;
+
+function getLinksByCardNuid(world) {
+  if (!world || !Array.isArray(world.links)) return new Map();
+  const links = world.links;
+  const linksLen = links.length;
+  const lastLinkId = linksLen > 0 ? String(links[linksLen - 1]?.id ?? '') : '';
+  const tick = Number(world.tick ?? 0);
+  if (
+    inwardLinkAdjCache &&
+    inwardLinkAdjCache.world === world &&
+    inwardLinkAdjCache.linksRef === links &&
+    inwardLinkAdjCache.linksLen === linksLen &&
+    inwardLinkAdjCache.lastLinkId === lastLinkId &&
+    inwardLinkAdjCache.tick === tick
+  ) {
+    return inwardLinkAdjCache.byNuid;
+  }
+  const byNuid = new Map();
+  for (let i = 0; i < linksLen; i += 1) {
+    const l = links[i];
+    if (!l) continue;
+    if (l.sourceNuid) {
+      let arr = byNuid.get(l.sourceNuid);
+      if (!arr) {
+        arr = [];
+        byNuid.set(l.sourceNuid, arr);
+      }
+      arr.push(l);
+    }
+    if (l.targetNuid && l.targetNuid !== l.sourceNuid) {
+      let arr = byNuid.get(l.targetNuid);
+      if (!arr) {
+        arr = [];
+        byNuid.set(l.targetNuid, arr);
+      }
+      arr.push(l);
+    }
+  }
+  inwardLinkAdjCache = { world, linksRef: links, linksLen, lastLinkId, tick, byNuid };
+  return byNuid;
+}
+
+function normalizeLookupPhrase(raw) {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collectIncidentRelationStrings(world, adjMap, card, maxRels = 6) {
+  const rels = [];
+  const incident = adjMap.get(card.nuid) ?? [];
+  for (let i = 0; i < incident.length; i += 1) {
+    const l = incident[i];
+    if (l.sourceNuid === card.nuid) {
+      const tgt = world.cards.get(l.targetNuid);
+      if (tgt && !tgt.deleted) rels.push(`${l.relationshipType} ${tgt.title}`);
+    } else if (l.targetNuid === card.nuid) {
+      const src = world.cards.get(l.sourceNuid);
+      if (src && !src.deleted) rels.push(`${src.title} ${l.relationshipType}`);
+    }
+    if (rels.length >= maxRels) break;
+  }
+  return rels;
+}
+
 function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
   const termLow = String(rawTerm ?? '').trim().toLowerCase();
-  if (!termLow) return [];
-  const mentions = [];
+  const termNorm = normalizeLookupPhrase(rawTerm);
+  if (!termLow && !termNorm) return [];
+  const termUnder = termNorm.replace(/\s+/g, '_');
+  const termMatches = (textLow) =>
+    Boolean(textLow) &&
+    (textLow.includes(termLow) ||
+      (termNorm !== termLow && textLow.includes(termNorm)) ||
+      (termUnder !== termLow && textLow.includes(termUnder)));
+
+  const adjMap = getLinksByCardNuid(world);
+  const exactCardHits = [];
+  const proseCardHits = [];
   const seen = new Set();
 
   for (const card of world.cards.values()) {
-    if (!card || card.deleted) continue;
-    const titleLow = card.title.toLowerCase();
+    if (!card || card.deleted || card.nuid === ROOT_ANCHOR_NUID) continue;
+    const titleLow = String(card.title ?? '').toLowerCase();
+    const titleNorm = normalizeLookupPhrase(card.title);
     const contentStr = String(card.content ?? '');
-    const aliasHit = Array.isArray(card.aliases) && card.aliases.some((a) => String(a).toLowerCase().includes(termLow));
-    if (!titleLow.includes(termLow) && !contentStr.toLowerCase().includes(termLow) && !aliasHit) continue;
-    const rels = [];
-    for (const l of world.links) {
-      if (l.sourceNuid === card.nuid) {
-        const tgt = world.cards.get(l.targetNuid);
-        if (tgt && !tgt.deleted) rels.push(`${l.relationshipType} ${tgt.title}`);
-      } else if (l.targetNuid === card.nuid) {
-        const src = world.cards.get(l.sourceNuid);
-        if (src && !src.deleted) rels.push(`${src.title} ${l.relationshipType}`);
-      }
-      if (rels.length >= 6) break;
-    }
-    const key = `card:${card.nuid}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      mentions.push({
-        sourceId: card.nuid,
-        title: card.title,
-        snippet: contentStr.slice(0, 220),
-        relations: rels,
-        aliases: card.aliases ?? [],
-      });
-    }
+    const contentLow = contentStr.toLowerCase();
+    const fieldAliases = typeof card.fields?.aliases === 'string'
+      ? card.fields.aliases.split('|').map((a) => a.trim()).filter(Boolean)
+      : [];
+    const cardAliases = Array.isArray(card.aliases) ? [...card.aliases, ...fieldAliases] : fieldAliases;
+    const exactAliasHit = cardAliases.some((a) => {
+      const aNorm = normalizeLookupPhrase(a);
+      return aNorm === termNorm || String(a).trim().toLowerCase() === termLow;
+    });
+    const exactTitleHit = titleLow === termLow || titleNorm === termNorm || titleLow === termUnder;
+    const partialHit =
+      termMatches(titleLow) ||
+      termMatches(contentLow) ||
+      cardAliases.some((a) => termMatches(String(a).toLowerCase()));
+    if (!exactTitleHit && !exactAliasHit && !partialHit) continue;
+    if (exactTitleHit || exactAliasHit) exactCardHits.push({ card, contentStr, cardAliases });
+    else proseCardHits.push({ card, contentStr, cardAliases });
+  }
+
+  const mentions = [];
+  for (const hit of [...exactCardHits, ...proseCardHits]) {
     if (mentions.length >= 6) break;
+    const key = `card:${hit.card.nuid}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    mentions.push({
+      sourceId: hit.card.nuid,
+      title: hit.card.title,
+      snippet: hit.contentStr.replace(/\s+/g, ' ').trim().slice(0, 220),
+      relations: collectIncidentRelationStrings(world, adjMap, hit.card, 6),
+      aliases: hit.cardAliases,
+    });
   }
 
   for (const mem of world.memories ?? []) {
     if (mentions.length >= 8) break;
     const text = String(mem.summary ?? mem.content ?? '');
-    if (!text.toLowerCase().includes(termLow)) continue;
+    if (!termMatches(text.toLowerCase())) continue;
     const key = `mem:${mem.id ?? mentions.length}`;
     if (seen.has(key)) continue;
     seen.add(key);
     mentions.push({
       sourceId: key,
-      snippet: text.slice(0, 220),
+      snippet: text.replace(/\s+/g, ' ').trim().slice(0, 220),
     });
   }
 
-  if (extraContext && String(extraContext).trim()) {
-    mentions.push({
-      sourceId: 'whisper:context',
-      snippet: String(extraContext).trim().slice(0, 220),
-    });
+  const trimmedExtra = String(extraContext ?? '').trim();
+  if (trimmedExtra && mentions.length < 8) {
+    const isBareQueryEcho =
+      /^(?:do\s+you\s+(?:know|understand)\s+)?(?:what\s+(?:is|are|does)|learn|define|teach\s+yourself)\b/i.test(trimmedExtra) &&
+      trimmedExtra.length <= termLow.length + 36;
+    if (!isBareQueryEcho) {
+      mentions.push({
+        sourceId: 'whisper:context',
+        snippet: trimmedExtra.replace(/\s+/g, ' ').trim().slice(0, 220),
+      });
+    }
   }
   return mentions;
+}
+
+function extractWhatIsOrLearnPhrase(rawMsg, turnIntent) {
+  if (turnIntent?.intent === 'concept_query' && turnIntent.targetPhrase) {
+    return { kind: 'what_is', phrase: String(turnIntent.targetPhrase).trim() };
+  }
+  const candidates = Array.from(
+    new Set([String(turnIntent?.strippedQuery ?? '').trim(), String(rawMsg ?? '').trim()].filter(Boolean)),
+  );
+  for (const candidate of candidates) {
+    const learnMatch =
+      /^(?:learn|define|teach\s+yourself)\s+(?:(?:a|an|the)\s+)?([^?!.\n]{2,64}?)[?!.\s]*$/i.exec(candidate);
+    if (learnMatch && learnMatch[1]) {
+      const phrase = learnMatch[1].trim().replace(/\s+/g, ' ');
+      const words = phrase.split(' ').filter(Boolean);
+      if (words.length >= 1 && words.length <= 4 && !/\b[a-zA-Z]+-\d+[a-zA-Z0-9]*\b/.test(phrase)) {
+        return { kind: 'explicit_learn', phrase };
+      }
+    }
+    const whatMatch =
+      /^(?:do\s+you\s+(?:know|understand)\s+)?what\s+(?:is|are)\s+(?:(?:a|an|the)\s+)?([^?!.\n]{2,64}?)(?:\s+(?:is|are))?(?:\s+now)?[?!.\s]*$/i.exec(candidate) ??
+      /^what\s+does\s+(?:(?:a|an|the)\s+)?([^?!.\n]{2,64}?)\s+mean[?!.\s]*$/i.exec(candidate);
+    if (whatMatch && whatMatch[1]) {
+      const phrase = whatMatch[1].trim().replace(/\s+/g, ' ');
+      const words = phrase.split(' ').filter(Boolean);
+      if (
+        words.length >= 1 &&
+        words.length <= 4 &&
+        !/\bof\b/i.test(phrase) &&
+        !/\b[a-zA-Z]+-\d+[a-zA-Z0-9]*\b/.test(phrase)
+      ) {
+        return { kind: 'what_is', phrase };
+      }
+    }
+  }
+  return null;
+}
+
+function lookupVaultAndConceptInward(world, phrase, { message = '', observer = 'creator:odin', role = 'creator' } = {}) {
+  const cleanPhrase = String(phrase ?? '').trim();
+  const normPhrase = normalizeLookupPhrase(cleanPhrase);
+  const tLemma = normPhrase.replace(/\s+/g, '_');
+  const cards = [];
+  const pushVisibleCard = (c) => {
+    if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) return;
+    if (cards.some((existing) => existing.nuid === c.nuid)) return;
+    const vis = state.engine.queries.card.get({ nuid: c.nuid, observer, role });
+    if (vis && !vis.deleted) cards.push(vis);
+  };
+
+  if (cleanPhrase) {
+    pushVisibleCard(findCardByRef(world, formatConceptId(tLemma, 1)));
+    pushVisibleCard(findCardByRef(world, cleanPhrase));
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) continue;
+      const titleNorm = normalizeLookupPhrase(c.title);
+      const aliasList = [
+        ...(Array.isArray(c.aliases) ? c.aliases : []),
+        ...(typeof c.fields?.aliases === 'string' ? c.fields.aliases.split('|') : []),
+      ];
+      const aliasExact = aliasList.some((a) => normalizeLookupPhrase(a) === normPhrase);
+      if (titleNorm === normPhrase || aliasExact) {
+        pushVisibleCard(c);
+      }
+    }
+  }
+
+  const lex = getDefaultYggdrasilLexicon();
+  const synsets = [];
+  if (tLemma) {
+    const prof = lex.lookupWordProfile(tLemma, { contextText: message || cleanPhrase });
+    if (prof) synsets.push(prof);
+  }
+  const inwardMentions = gatherInwardMentionsForTerm(world, cleanPhrase, '');
+  return { cards, synsets, inwardMentions };
 }
 
 function dismissLexicalWhisperForTerm(rawTerm, actor = 'creator:odin') {
@@ -7583,7 +8077,8 @@ function buildGroundedEvidencePackForCard(
 
   // Linked neighbor cards (excluding Bridge / emergent-thesis / task / model meta cards)
   const neighborCards = [];
-  for (const l of world.links) {
+  const cardAdj = getLinksByCardNuid(world).get(card.nuid) ?? [];
+  for (const l of cardAdj) {
     if (l.isSecret && !isAuthor) continue;
     if (!visibleSet.has(l.sourceNuid) || !visibleSet.has(l.targetNuid)) continue;
     const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.targetNuid === card.nuid ? l.sourceNuid : null;
@@ -7816,7 +8311,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         observer: 'creator:odin',
         role: 'creator',
       });
-      if (!evidencePack.hasSubstantiveEvidence) {
+      const preInwardMentions = gatherInwardMentionsForTerm(world, card.title, '');
+      const hasInwardMentionText = preInwardMentions.some((m) => String(m.snippet ?? '').trim().length >= 20);
+      if (!evidencePack.hasSubstantiveEvidence && !hasInwardMentionText) {
         const cardRev = `${card.updatedAt ?? ''}:${card.version ?? 0}:${(card.content ?? '').length}`;
         const errMsg = 'Insufficient Odin vault evidence for this field (awaiting user input or new source).';
         const prev = state.whisperQueueAttempted.get(whisperId);
@@ -7834,6 +8331,22 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         return { ok: false, transportError: false, whisperId, status: 'needs_evidence', error: errMsg };
       }
 
+      const inwardFieldMentions = gatherInwardMentionsForTerm(world, card.title, '');
+      const seenPackNuids = new Set(evidencePack.sourceNuids ?? []);
+      const extraMentionLines = [];
+      for (const m of inwardFieldMentions) {
+        if (seenPackNuids.has(m.sourceId)) continue;
+        const relSuffix = Array.isArray(m.relations) && m.relations.length > 0
+          ? ` (${m.relations.slice(0, 3).join('; ')})`
+          : '';
+        extraMentionLines.push(`[MENTION "${m.title || m.sourceId}"]: ${String(m.snippet ?? '').slice(0, 200)}${relSuffix}`);
+        if (extraMentionLines.length >= 3) break;
+      }
+      const combinedFieldEvidence = [evidencePack.text, ...extraMentionLines]
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 2400)
+        .trim();
       const ctx = state.engine.queries.context.loreContext({
         focalNuid: card.nuid,
         observer: 'creator:odin',
@@ -7841,8 +8354,9 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         purpose: 'writing',
       });
       const resolved = await resolveTemplateFieldGapWithLoopback(gapObj, {
-        loreContextText: `${evidencePack.text}\n\n${ctx.text}`.slice(0, 2200),
-        groundedEvidenceText: evidencePack.text,
+        loreContextText: `${combinedFieldEvidence}\n\n${ctx.text}`.slice(0, 2200),
+        groundedEvidenceText: combinedFieldEvidence,
+        inwardMentions: inwardFieldMentions,
         requireGroundedEvidence: true,
         endpointUrl,
         modelName,
@@ -7889,6 +8403,19 @@ async function resolveSingleWhisperWithLm(whisperId, config) {
         },
       });
       state.whisperQueueAttempted.delete(whisperId);
+      if (state.extrapolationLedger && card.title && gapObj.fieldKey && resolved.suggestedValue) {
+        state.extrapolationLedger.recordPrediction({
+          id: `pred:field:${card.nuid}:${gapObj.fieldKey}`,
+          kind: 'field_fill',
+          source: 'field_fill',
+          subject: card.title,
+          expectedPredicate: `field_${String(gapObj.fieldKey).toLowerCase()}`,
+          expectedObject: String(resolved.suggestedValue).slice(0, 120),
+          justifyingMentionIds: [card.nuid],
+          confidenceMilli: Math.round((resolved.confidence ?? 0.65) * 1000),
+          createdTick: world.tick,
+        });
+      }
       pushWhisperLog({ whisperId, term: `${card.title}.${gapObj.fieldLabel}`, status: 'staged_for_review', sig: card.sig });
       return {
         ok: true,
@@ -8441,6 +8968,20 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
       replaceFields: false,
       mode: 'discovery',
     });
+    if (state.extrapolationLedger && (targetOwnerCard?.title ?? p.targetTitle)) {
+      state.extrapolationLedger.recheckPredictionsAgainstTriples(
+        [
+          {
+            subject: targetOwnerCard?.title ?? p.targetTitle,
+            predicate: `field_${String(p.field).toLowerCase()}`,
+            object: val.slice(0, 120),
+            negated: false,
+            kind: 'field_fill',
+          },
+        ],
+        world.tick,
+      );
+    }
     if (fromLmModel) {
       ensureBeliefLedger().recordObservation({
         entity: targetOwnerCard?.title ?? p.targetTitle ?? p.targetNuid,
@@ -8778,8 +9319,18 @@ function approveStagedWhisperById(wid, { override = null, observer = 'creator:od
 
 function currentDbUsage(world = state.engine.store.getWorld('default')) {
   let cards = 0;
+  let provisionalCards = 0;
   for (const c of world.cards.values()) {
-    if (c && !c.deleted) cards += 1;
+    if (!c || c.deleted) continue;
+    const isCold =
+      String(c.fields?.cold_storage ?? '').trim().toLowerCase() === 'true' ||
+      (c.tags ?? []).some((t) => String(t).toLowerCase() === 'cold-storage');
+    if (isCold) continue;
+    if (isProvisionalCoinedCard(c)) {
+      provisionalCards += 1;
+      continue;
+    }
+    cards += 1;
   }
   let whispers = 0;
   for (const w of world.whispers.values()) {
@@ -8788,7 +9339,7 @@ function currentDbUsage(world = state.engine.store.getWorld('default')) {
   const links = world.links.length;
   const synsets = getDefaultYggdrasilLexicon().size;
   const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
-  return { cards, synsets, links, whispers, heapUsedMb };
+  return { cards, provisionalCards, synsets, links, whispers, heapUsedMb };
 }
 
 function buildStagedWhisperFactCheckInputs() {
@@ -9511,7 +10062,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
           replaceFields: false,
         });
         hygieneCardsRepaired += 1;
-        if (needsBpeFix && card.fields?.cpt_synset_id) {
+        if (needsBpeFix && card.fields?.cpt_synset_id && !state.situationalCortex?.isFrozen?.()) {
           const syn = lexicon.getSynset(String(card.fields.cpt_synset_id));
           if (syn && !isSeedSynset(syn)) {
             lexicon.commitLexicalProposal({
@@ -9644,6 +10195,7 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
       role,
       actionRegistry: getWorldActionRegistry(world),
       dstarCache: state.sleepDStarCache,
+      learningFrozen: Boolean(state.situationalCortex?.isFrozen?.()),
       ...(canRunIncrementalSleep
         ? {
           incremental: true,
@@ -10017,27 +10569,23 @@ async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'cr
         archiveThresholdMilli: 150,
       });
     }
-    if (state.conceptHabitOverlay && world.cards.size > 0) {
-      const openPreds = (state.extrapolationLedger?.listOpen?.() ?? []).slice(0, 6);
-      const conceptPreds = openPreds
-        .map((p) => ({
-          id: p.id,
-          conceptKeys: [p.expectedPredicate.replace(/[^a-z0-9_]/g, '_')],
-          statedConfidenceMilli: p.confidenceMilli,
-          sourceTier: 'report',
-          skuldExploreShareMilli: 150,
-          attentionHash: 'sleep',
-        }))
-        .filter((p) => p.conceptKeys[0]);
-      if (conceptPreds.length > 0) {
+    if (state.conceptHabitOverlay && state.extrapolationLedger && world.cards.size > 0) {
+      const learningFrozen = Boolean(state.situationalCortex?.isFrozen?.());
+      const batch = buildRuneDescentBatchFromLedger(state.extrapolationLedger, {
+        limit: EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT,
+        step: sleepCycleRunner.stats.cyclesRun + 1,
+      });
+      if (!learningFrozen && batch.predictions.length > 0) {
         state.lastRuneDescentReport = runRuneDescentSleepStep(
           state.conceptHabitOverlay,
           state.ymirCalibrationTally,
-          conceptPreds,
-          [],
+          batch.predictions,
+          batch.outcomes,
           { sleepStep: sleepCycleRunner.stats.cyclesRun + 1 },
         );
+        state.extrapolationLedger.markConsumedBySleep(batch.consumedIds);
       }
+      state.extrapolationLedger.prune(world.tick);
     }
 
     if (await sleepCheckpoint('sleep_tasks')) return stoppedStepResult();
@@ -12466,12 +13014,17 @@ const server = http.createServer(async (req, res) => {
         `Added ${added.length} whisper(s) (SIG=${breakdown.missingSigFields}, Lex=${breakdown.lexicalGaps}, Syn=${breakdown.synsetGaps}, Unlinked=${breakdown.unlinkedMentions}).`,
       );
       const scannedWhispers = getActiveParsedWhispers();
+      const rawUnknownWords = getRawUnknownGapScan({
+        maxUnknowns: Number(body.maxUnknowns ?? 50),
+        includePromoted: Boolean(body.includePromoted),
+      });
       sendJson(res, 200, {
         ok: true,
         addedCount: added.length,
         breakdown,
         added,
         whispers: scannedWhispers,
+        rawUnknownWords,
         runner: getWhisperRunnerStatus(scannedWhispers),
         state: buildStatePayload(observer, role),
       });
@@ -12499,8 +13052,33 @@ const server = http.createServer(async (req, res) => {
             ? [String(body.whisperId)]
             : [];
         for (const wid of ids) {
-          state.stagedWhisperProposals.delete(String(wid));
-          if (state.engine.commands.whisper.dismiss({ actor: observer, whisperId: String(wid) })) {
+          const cleanWid = String(wid);
+          const staged = state.stagedWhisperProposals.get(cleanWid);
+          if (
+            staged &&
+            (staged.kind === 'missing_sig_field' || staged.kind === 'tbd_field') &&
+            staged.proposal &&
+            state.extrapolationLedger
+          ) {
+            const p = staged.proposal;
+            const subj = p.targetTitle || world.cards.get(p.targetNuid)?.title || '';
+            if (subj && p.field && p.suggestedValue) {
+              state.extrapolationLedger.recheckPredictionsAgainstTriples(
+                [
+                  {
+                    subject: subj,
+                    predicate: `field_${String(p.field).toLowerCase()}`,
+                    object: String(p.suggestedValue).slice(0, 120),
+                    negated: true,
+                    kind: 'field_fill',
+                  },
+                ],
+                world.tick,
+              );
+            }
+          }
+          state.stagedWhisperProposals.delete(cleanWid);
+          if (state.engine.commands.whisper.dismiss({ actor: observer, whisperId: cleanWid })) {
             dismissedCount += 1;
           }
         }
@@ -12525,7 +13103,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const endpointUrl = String(body.loopbackUrl ?? '').trim();
-      if (!endpointUrl || !isLoopbackEndpoint(endpointUrl)) {
+      if (endpointUrl && !isLoopbackEndpoint(endpointUrl)) {
         sendJson(res, 400, { error: 'Valid 127.0.0.1 loopback endpoint URL is required to ask the local LM.' });
         return;
       }
@@ -14390,12 +14968,18 @@ const server = http.createServer(async (req, res) => {
       }
       const startEpoch = sessionEpoch;
       const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+      const worldForLearn = state.engine.store.getWorld('default');
+      const contextProse = typeof body.contextProse === 'string' ? body.contextProse : '';
+      const inwardMentions = gatherInwardMentionsForTerm(worldForLearn, term, contextProse);
+      const learningFrozen = Boolean(state.situationalCortex?.isFrozen?.());
       const learned = await learnUnknownConceptLoop(term, {
-        contextProse: typeof body.contextProse === 'string' ? body.contextProse : undefined,
+        contextProse: contextProse || undefined,
+        inwardMentions,
         endpointUrl: typeof body.loopbackUrl === 'string' && body.loopbackUrl.trim() ? body.loopbackUrl.trim() : undefined,
         modelName: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen2.5:0.5b',
         apiFormat,
         forceRefresh: Boolean(body.forceRefresh),
+        stageOnly: learningFrozen ? true : undefined,
         manualCandidate: body.manualCandidate,
         timeoutMs: 120_000,
       });
@@ -14430,6 +15014,8 @@ const server = http.createServer(async (req, res) => {
         conceptId: committedSynset ? formatConceptId(committedSynset.lemma, 1) : null,
         loreScript: committedSynset ? renderSynsetLoreScript(lexicon, committedSynset) : null,
         cardNuid,
+        inwardMentionsCount: inwardMentions.length,
+        inwardMentionIds: inwardMentions.map((m) => m.sourceId),
         yggdrasilSynsets: lexicon.size,
         refineryCount: countRefineryRecords(),
         state: buildStatePayload(observer, role),
@@ -15388,10 +15974,11 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
-        // Direct inline teaching ("teach <lemma> is a <hypernym>: <definition>") OR demand-driven self-teaching ("learn <word>")
+        // Direct inline teaching ("teach <lemma> is a <hypernym>: <definition>") OR memory-first lookup / self-teaching
         let directTaught = null;
         let manualTeachPrompt = null;
         let learnedConcept = null;
+        let inwardVaultQueryMatch = null;
         const autoLearnedConcepts = [];
         const autoLearnAttempts = [];
         const directCmd = requestedMode !== 'lm-first' ? parseDirectTeachCommand(message) : null;
@@ -15479,39 +16066,59 @@ const server = http.createServer(async (req, res) => {
               cardNuid,
             };
           }
-        } else {
-          const learnMatch = /^(?:learn|define|what is an?|teach yourself)\s+([A-Za-z][A-Za-z0-9_-]{2,32})/i.exec(message);
-          if (learnMatch && body.autoLearn !== false && requestedMode !== 'lm-first') {
-            if (requestedMode === 'odin-direct') {
-              const lex = getDefaultYggdrasilLexicon();
-              const existingProf = lex.lookupWordProfile(learnMatch[1], { contextText: message });
-              if (!existingProf) {
-                manualTeachPrompt = {
-                  term: learnMatch[1].toLowerCase(),
+        } else if (requestedMode !== 'lm-first') {
+          const parsedQuery = extractWhatIsOrLearnPhrase(message, turnIntent);
+          if (parsedQuery) {
+            const vaultHit = lookupVaultAndConceptInward(world, parsedQuery.phrase, { message, observer, role });
+            const hasVaultOrConceptMatch = vaultHit.cards.length > 0 || vaultHit.synsets.length > 0;
+            if (parsedQuery.kind === 'what_is' && hasVaultOrConceptMatch) {
+              inwardVaultQueryMatch = {
+                phrase: parsedQuery.phrase,
+                cards: vaultHit.cards,
+                synsets: vaultHit.synsets,
+                inwardMentions: vaultHit.inwardMentions,
+              };
+            } else if (body.autoLearn !== false && !state.situationalCortex?.isFrozen?.()) {
+              if (requestedMode === 'odin-direct') {
+                if (vaultHit.inwardMentions.length > 0) {
+                  const inwardOnly = await learnUnknownConceptLoop(parsedQuery.phrase, {
+                    contextProse: message,
+                    inwardMentions: vaultHit.inwardMentions,
+                    stageOnly: true,
+                  });
+                  if (inwardOnly.mode === 'inward-memory' && inwardOnly.definition) {
+                    learnedConcept = inwardOnly;
+                  }
+                }
+                if (!learnedConcept && !hasVaultOrConceptMatch) {
+                  manualTeachPrompt = {
+                    term: parsedQuery.phrase.toLowerCase(),
+                    contextProse: message,
+                  };
+                }
+              } else {
+                learnedConcept = await learnUnknownConceptLoop(parsedQuery.phrase, {
                   contextProse: message,
-                };
-              }
-            } else {
-              learnedConcept = await learnUnknownConceptLoop(learnMatch[1], {
-                contextProse: message,
-                endpointUrl: loopbackUrl || undefined,
-                modelName,
-                apiFormat,
-                timeoutMs: 120_000,
-                maxRetries: 1,
-              });
-              if (learnedConcept.status === 'learned_and_committed') {
-                if (learnedConcept.sftRecord) {
-                  appendRefineryRecord(learnedConcept.sftRecord);
+                  inwardMentions: vaultHit.inwardMentions,
+                  endpointUrl: loopbackUrl || undefined,
+                  modelName,
+                  apiFormat,
+                  timeoutMs: 120_000,
+                  maxRetries: 1,
+                });
+                if (learnedConcept.status === 'learned_and_committed') {
+                  if (learnedConcept.sftRecord) {
+                    appendRefineryRecord(learnedConcept.sftRecord);
+                  }
+                  const lex = getDefaultYggdrasilLexicon();
+                  const committedSyn = learnedConcept.synsetId ? lex.getSynset(learnedConcept.synsetId) : undefined;
+                  if (committedSyn) {
+                    materializeConceptCardIntoVault(committedSyn, { actor: observer, lexicon: lex });
+                    mutatedWorld = true;
+                  }
+                  dismissLexicalWhisperForTerm(committedSyn?.lemma ?? parsedQuery.phrase, observer);
+                  mutatedLexicon = true;
                 }
-                const lex = getDefaultYggdrasilLexicon();
-                const committedSyn = learnedConcept.synsetId ? lex.getSynset(learnedConcept.synsetId) : undefined;
-                if (committedSyn) {
-                  materializeConceptCardIntoVault(committedSyn, { actor: observer, lexicon: lex });
-                  mutatedWorld = true;
-                }
-                dismissLexicalWhisperForTerm(committedSyn?.lemma ?? learnMatch[1], observer);
-                mutatedLexicon = true;
               }
             }
           }
@@ -15577,8 +16184,10 @@ const server = http.createServer(async (req, res) => {
         if (
           requestedMode === 'odin-plus-ai' &&
           body.autoLearn !== false &&
+          !state.situationalCortex?.isFrozen?.() &&
           useLoopback &&
           !directCmd &&
+          !inwardVaultQueryMatch &&
           !learnedConcept &&
           !loreScriptResult &&
           !isCommandSyntax &&
@@ -15669,6 +16278,7 @@ const server = http.createServer(async (req, res) => {
           if (
             requestedMode === 'odin-plus-ai' &&
             body.autoLearn !== false &&
+            !state.situationalCortex?.isFrozen?.() &&
             useLoopback &&
             !loopbackTransportBroken &&
             Date.now() <= inlineLearnDeadline
@@ -15794,15 +16404,32 @@ const server = http.createServer(async (req, res) => {
         let isConceptQueryMatched = false;
         const conceptQueryCards = [];
         const conceptQuerySynsets = [];
+        if (inwardVaultQueryMatch && !isCommandOrMetaTurn && !isToolTurn) {
+          for (const c of inwardVaultQueryMatch.cards) {
+            if (c && !c.deleted && !conceptQueryCards.some((x) => x.nuid === c.nuid)) {
+              conceptQueryCards.push(c);
+            }
+          }
+          for (const s of inwardVaultQueryMatch.synsets) {
+            if (s && !conceptQuerySynsets.some((x) => x.synsetId === s.synsetId)) {
+              conceptQuerySynsets.push(s);
+            }
+          }
+          isConceptQueryMatched = conceptQuerySynsets.length > 0 || conceptQueryCards.length > 0;
+        }
         if (turnIntent.intent === 'concept_query' && !isCommandOrMetaTurn && !isToolTurn && turnIntent.targetPhrase) {
           const lex = getDefaultYggdrasilLexicon();
           const tPhrase = turnIntent.targetPhrase;
           const tLemma = tPhrase.replace(/\s+/g, '_');
           const tWords = tPhrase.split(/\s+/).filter(Boolean);
           const compProf = lex.lookupWordProfile(tLemma, { contextText: message });
-          if (compProf) conceptQuerySynsets.push(compProf);
+          if (compProf && !conceptQuerySynsets.some((p) => p.synsetId === compProf.synsetId)) {
+            conceptQuerySynsets.push(compProf);
+          }
           const compCard = findCardByRef(world, formatConceptId(tLemma, 1)) ?? findCardByRef(world, tPhrase);
-          if (compCard && !compCard.deleted) conceptQueryCards.push(compCard);
+          if (compCard && !compCard.deleted && !conceptQueryCards.some((c) => c.nuid === compCard.nuid)) {
+            conceptQueryCards.push(compCard);
+          }
           for (const w of tWords) {
             const wProf = lex.lookupWordProfile(w, { contextText: message });
             if (wProf && !conceptQuerySynsets.some((p) => p.synsetId === wProf.synsetId)) {
@@ -15867,6 +16494,9 @@ const server = http.createServer(async (req, res) => {
             });
           }
         } else if (isConceptQueryMatched) {
+          const matchedPhraseTerms = (inwardVaultQueryMatch?.phrase || turnIntent.targetPhrase || '')
+            .split(/\s+/)
+            .filter(Boolean);
           chatAbstained = false;
           grounding = {
             grounded: true,
@@ -15874,7 +16504,7 @@ const server = http.createServer(async (req, res) => {
             reason: 'concept_query',
             matchedNuids: conceptQueryCards.map((c) => c.nuid),
             exactEntityNuids: conceptQueryCards.map((c) => c.nuid),
-            distinctiveTerms: turnIntent.targetPhrase.split(/\s+/).filter(Boolean),
+            distinctiveTerms: matchedPhraseTerms,
             unmatchedProperTerms: [],
             bestOverlapRatio: 1,
           };
@@ -15882,7 +16512,7 @@ const server = http.createServer(async (req, res) => {
             nuid: c.nuid,
             title: c.title,
             scoreMilli: idx === 0 ? 1000 : 880,
-            matchedTerms: turnIntent.targetPhrase.split(/\s+/).filter(Boolean),
+            matchedTerms: matchedPhraseTerms,
           }));
         } else {
           grounding = evaluateVaultQueryGrounding({
@@ -15934,6 +16564,54 @@ const server = http.createServer(async (req, res) => {
           const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
           loreContext = horizon.text;
         }
+
+        const chatCardEvidence = [];
+        if (!chatAbstained && !isPureConversational && !isToolTurn) {
+          const adjForChat = getLinksByCardNuid(world);
+          const seenEvIds = new Set();
+          const pushCardEv = (c) => {
+            if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || seenEvIds.has(c.nuid)) return;
+            const vis = state.engine.queries.card.get({ nuid: c.nuid, observer, role });
+            if (!vis || vis.deleted) return;
+            seenEvIds.add(c.nuid);
+            chatCardEvidence.push({
+              sourceId: vis.nuid,
+              title: vis.title,
+              sig: vis.sig,
+              snippet: String(vis.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 220),
+              relations: collectIncidentRelationStrings(world, adjForChat, vis, 4),
+            });
+          };
+          for (const c of conceptQueryCards) {
+            if (chatCardEvidence.length >= 4) break;
+            pushCardEv(c);
+          }
+          if (focalNuid && world.cards.has(focalNuid) && chatCardEvidence.length < 4) {
+            pushCardEv(world.cards.get(focalNuid));
+          }
+          for (const hit of effectiveSemanticHits) {
+            if (chatCardEvidence.length >= 4) break;
+            if (hit?.nuid && world.cards.has(hit.nuid)) pushCardEv(world.cards.get(hit.nuid));
+          }
+          for (const m of inwardVaultQueryMatch?.inwardMentions ?? []) {
+            if (chatCardEvidence.length >= 4) break;
+            if (!m?.sourceId || seenEvIds.has(m.sourceId)) continue;
+            seenEvIds.add(m.sourceId);
+            chatCardEvidence.push({
+              sourceId: m.sourceId,
+              title: m.title ?? m.sourceId,
+              sig: 'MEM',
+              snippet: String(m.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 220),
+              relations: Array.isArray(m.relations) ? m.relations.slice(0, 4) : [],
+            });
+          }
+        }
+        const chatCardEvidenceText = chatCardEvidence.length > 0
+          ? chatCardEvidence
+            .map((e) => `- [${e.sourceId}] ${e.title} (${e.sig}): ${e.snippet}${e.relations.length ? ` | links: ${e.relations.join('; ')}` : ''}`)
+            .join('\n')
+            .slice(0, 900)
+          : '';
 
         const odinTelemetry = collectChatOdinTelemetry({
           message,
@@ -16186,6 +16864,7 @@ const server = http.createServer(async (req, res) => {
                 seed: 1337,
                 loreContextText: [
                   loreContext,
+                  chatCardEvidenceText ? `CARD EVIDENCE:\n${chatCardEvidenceText}` : '',
                   lexGrounding.length > 0 ? `YGGDRASIL SYNSETS:\n${lexGrounding.join('\n')}` : '',
                   scaffold.compactPrompt,
                   evidencePacketText,
@@ -16362,6 +17041,7 @@ const server = http.createServer(async (req, res) => {
           ...(fallbackReason ? { fallbackReason } : {}),
           focalNuid: focalNuid ?? null,
           semanticHits: effectiveSemanticHits,
+          cardEvidence: chatCardEvidence,
           beliefContext: effectiveSemanticHits
             .slice(0, 6)
             .map((h) => collectCardBeliefSummary(world.cards.get(h.nuid)))
@@ -18281,6 +18961,7 @@ const server = http.createServer(async (req, res) => {
         outcomeKeys: Array.isArray(body.outcomeKeys) ? body.outcomeKeys.map(String) : undefined,
         lexicon: getDefaultYggdrasilLexicon(),
         beliefLedger: state.beliefLedger ?? undefined,
+        predictionLedger: state.extrapolationLedger ?? undefined,
         temperature: Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : undefined,
       });
       if (decision.pendingWhisperAsk && body.stageWhisper !== false) {
@@ -18314,7 +18995,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const world = state.engine.store.getWorld('default');
       if (typeof body.freeze === 'boolean') {
-        state.situationalCortex.freezeLearning(body.freeze);
+        setLearningFrozen(body.freeze);
       }
       if (Array.isArray(body.cofirings)) {
         for (const cf of body.cofirings) {
@@ -18329,6 +19010,27 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const reveals = Array.isArray(body.reveals) ? body.reveals : [];
+      if (state.extrapolationLedger && reveals.length > 0) {
+        const garRecheck = [];
+        const openGar = state.extrapolationLedger.listOpen().filter((p) => p.kind === 'gar_choice');
+        for (const rev of reveals) {
+          if (!rev || typeof rev.actualOutcomeKey !== 'string') continue;
+          const targetId = rev.predictionId ? `pred:gar:${String(rev.predictionId).trim()}` : '';
+          const matched = openGar.find((p) => (targetId && p.id === targetId) || (rev.seed && p.subject === String(rev.seed).trim().toLowerCase()));
+          if (matched) {
+            garRecheck.push({
+              subject: matched.subject,
+              predicate: matched.expectedPredicate,
+              object: rev.actualOutcomeKey,
+              negated: false,
+              kind: 'gar_choice',
+            });
+          }
+        }
+        if (garRecheck.length > 0) {
+          state.extrapolationLedger.recheckPredictionsAgainstTriples(garRecheck, world.tick);
+        }
+      }
       const summary = state.situationalCortex.consolidateSleep(reveals, {
         dryRun: Boolean(body.dryRun),
         day: Number.isFinite(Number(body.day)) ? Number(body.day) : world.tick,
@@ -18397,6 +19099,7 @@ export function resetIngestSession() {
   sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 };
   sleepCycleRunner.caps = { ...SLEEP_CYCLE_DEFAULTS.defaultCaps };
   state = createCleanVaultSession();
+  setLearningFrozen(false);
   semanticIndex.clear();
   lastSemanticIndexFp = '';
   cachedJournalCheck = { count: -1, headHash: '', valid: true };
@@ -18460,17 +19163,34 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   return { reply, semanticHits, focalNuid, beliefContext };
 }
 
+function getRawUnknownGapScan({ maxUnknowns = 50, includePromoted = false } = {}) {
+  const world = state.engine.store.getWorld('default');
+  return scanRawUnknownProseWords(
+    getDefaultYggdrasilLexicon(),
+    Array.from(world.cards.values()),
+    { maxUnknowns, includePromoted },
+  );
+}
+
 export {
   approveStagedWhisperById,
+  currentDbUsage,
   ensureBeliefLedger,
   ensureFactBeliefStore,
+  gatherInwardMentionsForTerm,
+  getExtrapolationLedgerSnapshot,
   getHeartbeatSnapshot,
   getJobSnapshot,
+  getRawUnknownGapScan,
   getSessionCore,
+  getSessionEngine,
   requestStopActiveJob,
+  resolveSingleWhisperWithLm,
   runIdleHeartbeatTick,
   runIngestion,
+  runSingleSleepCycleStep,
   server,
+  setLearningFrozen,
   startIdleHeartbeatScheduler,
   stopIdleHeartbeatScheduler,
   syncSessionCoreDeltas,

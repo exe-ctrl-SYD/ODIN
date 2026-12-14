@@ -1599,6 +1599,10 @@ export interface LearnedConceptResult {
   term: string;
   status: 'already_known' | 'learned_and_committed' | 'staged_for_review' | 'rejected_by_verifier' | 'queued_tbd_offline';
   mode: 'yggdrasil-cache' | 'inward-memory' | 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
+  groundedInVault?: boolean;
+  knowledgeSource?: 'yggdrasil' | 'vault_memory' | 'vault_passages_lm' | 'outside_knowledge' | 'manual' | 'none';
+  inwardMentionCount?: number;
+  inwardMentionIds?: string[];
   pos?: LexicalPos;
   synsetId?: string;
   sig?: string;
@@ -2103,7 +2107,7 @@ function isCircularOrLowInfoGloss(term: string, gloss: string): boolean {
 }
 
 const CONCEPT_LEARN_SYSTEM_CONTRACT = [
-  'You are a concise English dictionary lexicographer. Return ONLY valid JSON matching the requested schema.',
+  'You are Odin\'s grounded concept summarizer. When memory passages are provided, base your answer strictly on those passages; if no passages exist, answer concisely as outside knowledge. Return ONLY valid JSON matching the requested schema.',
   'Example 1 (noun): {"pos":"noun","hypernym":"lamp","definition":"A portable lighting device with a protective glass enclosure around a flame or bulb.","meronyms":["handle","glass","wick"],"synonyms":["light"]}',
   'Example 2 (interjection): {"pos":"intj","hypernym":"utterance_cue","definition":"An expression of good wishes spoken when someone departs.","meronyms":[],"synonyms":["goodbye"]}',
 ].join('\n');
@@ -2168,9 +2172,11 @@ export function resolveConceptInwardFirst(
   mentions: readonly InwardMentionRecord[],
 ): InwardLookupResult {
   const clean = term.trim().toLowerCase();
+  const cleanSpace = clean.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanUnder = cleanSpace.replace(/\s+/g, '_');
   const relevant = mentions.filter((m) => {
     const hay = `${m.title ?? ''} ${m.snippet} ${(m.aliases ?? []).join(' ')} ${(m.relations ?? []).join(' ')}`.toLowerCase();
-    return hay.includes(clean);
+    return hay.includes(clean) || (cleanSpace !== clean && hay.includes(cleanSpace)) || (cleanUnder !== clean && hay.includes(cleanUnder));
   });
   if (relevant.length === 0) {
     return {
@@ -2184,17 +2190,31 @@ export function resolveConceptInwardFirst(
     };
   }
 
-  const { interpolatedRelations, inferredHypernym } = interpolateConstrainedGap(clean, relevant);
+  const exactCardMatch = relevant.find((m) => {
+    const titleLow = String(m.title ?? '').trim().toLowerCase();
+    const titleNorm = titleLow.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const aliasHit = (m.aliases ?? []).some((a) => {
+      const aLow = String(a).trim().toLowerCase();
+      const aNorm = aLow.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return aLow === clean || aNorm === cleanSpace || aLow === cleanUnder;
+    });
+    const isExact = titleLow === clean || titleNorm === cleanSpace || titleLow === cleanUnder || aliasHit;
+    return isExact && String(m.snippet ?? '').trim().length >= 20;
+  });
+
+  const { interpolatedRelations, inferredHypernym } = interpolateConstrainedGap(cleanSpace || clean, relevant);
   const mentionIds = relevant.map((m) => m.sourceId).filter(Boolean).slice(0, 6);
-  const bestSnippet = relevant[0]?.snippet?.trim() ?? '';
-  if (inferredHypernym || interpolatedRelations.length >= 2 || (relevant.length >= 2 && bestSnippet.length >= 24)) {
+  const bestSnippet = (exactCardMatch?.snippet ?? relevant[0]?.snippet ?? '').trim();
+  if (exactCardMatch || inferredHypernym || interpolatedRelations.length >= 2 || (relevant.length >= 2 && bestSnippet.length >= 24)) {
     const hypernym = inferredHypernym || 'entity';
     const relSummary = interpolatedRelations.slice(0, 3).join('; ');
-    const definition = relSummary
-      ? `Observed in own memory (${mentionIds.length} source${mentionIds.length === 1 ? '' : 's'}): ${relSummary}.`
-      : bestSnippet.slice(0, 180);
+    const definition = bestSnippet.length >= 20
+      ? bestSnippet.slice(0, 180)
+      : relSummary
+        ? `Observed in own memory (${mentionIds.length} source${mentionIds.length === 1 ? '' : 's'}): ${relSummary}.`
+        : bestSnippet.slice(0, 180);
     return {
-      resolved: Boolean(inferredHypernym || interpolatedRelations.length >= 2),
+      resolved: Boolean(exactCardMatch || inferredHypernym || interpolatedRelations.length >= 2),
       term: clean,
       pos: 'noun',
       hypernym,
@@ -2257,11 +2277,20 @@ export async function learnUnknownConceptLoop(
       term,
       status: 'already_known',
       mode: 'yggdrasil-cache',
+      groundedInVault: true,
+      knowledgeSource: 'yggdrasil',
+      inwardMentionCount: 0,
+      inwardMentionIds: [],
       synsetId: existing[0]?.id,
       ...(existing[0]?.sig ? { sig: existing[0].sig } : {}),
     };
   }
 
+  const boundedMentions = (options.inwardMentions ?? [])
+    .filter((m) => String(m?.snippet ?? '').trim().length > 0)
+    .slice(0, 4);
+  const inwardMentionCount = boundedMentions.length;
+  const inwardMentionIds = boundedMentions.map((m) => m.sourceId).filter(Boolean).slice(0, 6);
   const inwardCheck = options.inwardMentions?.length
     ? resolveConceptInwardFirst(term, options.inwardMentions)
     : null;
@@ -2278,6 +2307,18 @@ export async function learnUnknownConceptLoop(
     };
     mode = 'inward-memory';
   }
+  const hasPassages = boundedMentions.length > 0;
+  const resolveKnowledgeSource = (
+    m: LearnedConceptResult['mode'],
+  ): NonNullable<LearnedConceptResult['knowledgeSource']> => {
+    if (m === 'yggdrasil-cache') return 'yggdrasil';
+    if (m === 'inward-memory') return 'vault_memory';
+    if (m === 'loopback-slm') return hasPassages ? 'vault_passages_lm' : 'outside_knowledge';
+    if (m === 'offline-manual-candidate') return 'manual';
+    return 'none';
+  };
+  const resolveGroundedInVault = (m: LearnedConceptResult['mode']): boolean =>
+    m === 'yggdrasil-cache' || m === 'inward-memory' || (m === 'loopback-slm' && hasPassages);
   let errorReason: string | undefined;
   let telemPrompt = '';
   let telemRawResponse = '';
@@ -2314,22 +2355,32 @@ export async function learnUnknownConceptLoop(
   };
 
   if (canUseLoopback && options.endpointUrl) {
-    const domainHints = extractContextDomainHints(term, options.contextProse);
-    const mentionPassages = (options.inwardMentions ?? [])
-      .slice(0, 4)
-      .map((m) => `- [${m.sourceId}] ${m.snippet.slice(0, 140)}`)
-      .join('\n');
+    const domainHints = extractContextDomainHints(term, options.contextProse).slice(0, 6);
+    const mentionLines: string[] = [];
+    let passageChars = 0;
+    for (const m of boundedMentions) {
+      const titlePart = m.title ? ` "${String(m.title).slice(0, 48)}"` : '';
+      const relPart = Array.isArray(m.relations) && m.relations.length > 0
+        ? ` (links: ${m.relations.slice(0, 3).map((r) => String(r).slice(0, 48)).join('; ')})`
+        : '';
+      const line = `- [${m.sourceId}${titlePart}] ${String(m.snippet ?? '').trim().slice(0, 160)}${relPart}`;
+      if (passageChars > 0 && passageChars + line.length + 1 > 900) break;
+      mentionLines.push(line.slice(0, 900));
+      passageChars += line.length + 1;
+    }
+    const mentionPassages = mentionLines.join('\n').slice(0, 900);
     const basePrompt = [
       mentionPassages
-        ? `Given these passages from memory, define "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`
-        : `Define the English word "${term}" as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`,
+        ? `Given these passages from Odin's memory, what is "${term}"? Summarize what the passages establish as JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence grounded in the passages that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`
+        : `No vault memory passages mention "${term}". As a last-resort outside-knowledge fallback (not vault evidence), what is "${term}"? Return JSON with keys pos, hypernym (1 word), definition (1 concrete non-circular sentence that does not repeat "${term}"), meronyms (physical parts or []), synonyms (up to 2 or []).`,
       mentionPassages ? `MEMORY PASSAGES:\n${mentionPassages}` : '',
       domainHints.length > 0
         ? `RELATED DOMAIN TAGS (optional sense disambiguation only — define ONLY "${term}", do NOT define these tags): ${domainHints.join(', ')}`
         : '',
     ]
       .filter(Boolean)
-      .join('\n');
+      .join('\n')
+      .slice(0, 1800);
 
     const conceptSchema = {
       type: 'object',
@@ -2499,6 +2550,10 @@ export async function learnUnknownConceptLoop(
       term,
       status: 'queued_tbd_offline',
       mode: 'offline-tbd',
+      groundedInVault: false,
+      knowledgeSource: 'none',
+      inwardMentionCount,
+      inwardMentionIds,
       ...(errorReason ? { errorReason } : {}),
       ...(telemPrompt ? { telemetry: { latencyMs: telemLatencyMs, prompt: telemPrompt, rawResponse: telemRawResponse } } : {}),
     };
@@ -2526,6 +2581,10 @@ export async function learnUnknownConceptLoop(
       term,
       status: 'rejected_by_verifier',
       mode,
+      groundedInVault: resolveGroundedInVault(mode),
+      knowledgeSource: resolveKnowledgeSource(mode),
+      inwardMentionCount,
+      inwardMentionIds,
       pos,
       hypernym: candidate.hypernym,
       definition: candidate.definition,
@@ -2618,6 +2677,10 @@ export async function learnUnknownConceptLoop(
         term,
         status: 'rejected_by_verifier',
         mode,
+        groundedInVault: resolveGroundedInVault(mode),
+        knowledgeSource: resolveKnowledgeSource(mode),
+        inwardMentionCount,
+        inwardMentionIds,
         pos,
         hypernym: cleanHypernym,
         definition: candidate.definition,
@@ -2648,6 +2711,10 @@ export async function learnUnknownConceptLoop(
       term,
       status: 'staged_for_review',
       mode,
+      groundedInVault: resolveGroundedInVault(mode),
+      knowledgeSource: resolveKnowledgeSource(mode),
+      inwardMentionCount,
+      inwardMentionIds,
       pos,
       synsetId: evaluation.normalizedSynset.id,
       sig: evaluation.normalizedSynset.sig,
@@ -2715,6 +2782,10 @@ export async function learnUnknownConceptLoop(
       term,
       status: 'rejected_by_verifier',
       mode,
+      groundedInVault: resolveGroundedInVault(mode),
+      knowledgeSource: resolveKnowledgeSource(mode),
+      inwardMentionCount,
+      inwardMentionIds,
       pos,
       hypernym: cleanHypernym,
       definition: candidate.definition,
@@ -2761,13 +2832,25 @@ export async function learnUnknownConceptLoop(
       definition: candidate.definition,
       meronyms: cleanMeronyms,
     }),
-    metadata: { term, synsetId, sig: committedSig, parentSynsetId, mode },
+    metadata: {
+      term,
+      synsetId,
+      sig: committedSig,
+      parentSynsetId,
+      mode,
+      groundedInVault: resolveGroundedInVault(mode),
+      knowledgeSource: resolveKnowledgeSource(mode),
+    },
   };
 
   return {
     term,
     status: 'learned_and_committed',
     mode,
+    groundedInVault: resolveGroundedInVault(mode),
+    knowledgeSource: resolveKnowledgeSource(mode),
+    inwardMentionCount,
+    inwardMentionIds,
     pos,
     synsetId,
     sig: committedSig,
@@ -3265,7 +3348,7 @@ export interface TargetedTemplateQuestionPrompt {
 export interface TemplateFieldResolutionResult {
   ok: boolean;
   status: 'staged_for_review' | 'unresolved' | 'rejected';
-  mode: 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
+  mode: 'inward-memory' | 'loopback-slm' | 'offline-manual-candidate' | 'offline-tbd';
   fieldKey: string;
   fieldLabel: string;
   fieldType: MissingTemplateFieldGap['fieldType'];
@@ -3561,11 +3644,207 @@ function verifyExtractedFieldAgainstEvidence(
   return { ok: true, sanitizedQuote };
 }
 
+/**
+ * Deterministic inward-first field extractor over Odin's own card evidence and mentions.
+ * High-precision pass runs unconditionally when inward mentions are supplied;
+ * sentence fallback runs only when no loopback LM is available (`allowSentenceFallback: true`).
+ */
+export function extractTemplateFieldFromInwardEvidence(
+  gap: MissingTemplateFieldGap,
+  evidenceSourceText: string,
+  inwardMentions: readonly InwardMentionRecord[] = [],
+  opts: { allowSentenceFallback?: boolean } = {},
+): {
+  value: string;
+  evidenceQuote: string;
+  listItems: string[];
+  linkedTargets: string[];
+  confidence: number;
+  reasoning: string;
+} | null {
+  const evText = String(evidenceSourceText ?? '').trim();
+  if (!evText && inwardMentions.length === 0) return null;
+
+  const keyNorm = String(gap.fieldKey ?? '').trim().toLowerCase();
+  const labelNorm = String(gap.fieldLabel ?? '').trim().toLowerCase();
+  const keyBase = keyNorm.replace(/^(?:per|loc|org|itm|evt|fac|cpt|spc|lor)_/, '');
+  const fieldWords = Array.from(
+    new Set(
+      `${keyBase} ${labelNorm}`
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !EVIDENCE_STOPWORDS.has(w)),
+    ),
+  );
+  const titleEsc = String(gap.cardTitle ?? '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const isTbdVal = (v: string) => !v || /^\[?(?:tbd|to be determined|unknown|n\/a|none)\]?$/i.test(v.trim());
+
+  // 1. Exact [FIELDS "..."] or key: value match inside evidence text
+  for (const candKey of Array.from(new Set([keyNorm, keyBase, labelNorm].filter(Boolean)))) {
+    const kEsc = candKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const kvRe = new RegExp(`(?:^|[;\\n])\\s*${kEsc}\\s*[:=]\\s*([^;\\n]{2,180})`, 'i');
+    const m = kvRe.exec(evText);
+    if (m && m[1] && !isTbdVal(m[1])) {
+      const val = m[1].trim().slice(0, 180);
+      if (val && !FIELD_HEDGING_OR_REFUSAL_RE.test(val)) {
+        return {
+          value: val,
+          evidenceQuote: m[0].replace(/^[;\s]+/, '').trim().slice(0, 220),
+          listItems: [],
+          linkedTargets: [],
+          confidence: 0.9,
+          reasoning: `Matched existing structured field "${candKey}" from Odin vault evidence.`,
+        };
+      }
+    }
+  }
+
+  // 2. Explicit LINK / relation match from evidence lines & inwardMentions
+  const wantsLocation = /\b(?:loc|location|place|places|home|origin|base|region|residence|setting|where)\b/i.test(`${keyNorm} ${labelNorm}`);
+  const wantsAffil = /\b(?:affil|faction|guild|org|organization|group|allegiance|order|membership|team)\b/i.test(`${keyNorm} ${labelNorm}`);
+  const wantsRelationLink = gap.fieldType === 'link' || gap.linksTo.length > 0 || /\b(?:rel|relation|ally|allies|contact|member|link|linked|parent|owner|holder|role)\b/i.test(`${keyNorm} ${labelNorm}`);
+
+  const linkLineRe = /\[LINK\s+"[^"]+"\s+>>([a-z0-9_ -]+)>>\s+"([^"]+)"\](?::\s*([^\n]{0,200}))?/gi;
+  const matchedLinks: Array<{ rel: string; target: string; line: string }> = [];
+  let lm: RegExpExecArray | null;
+  while ((lm = linkLineRe.exec(evText)) !== null) {
+    matchedLinks.push({ rel: lm[1].trim().toLowerCase(), target: lm[2].trim(), line: lm[0].slice(0, 220) });
+  }
+  const relMatchesWanted = (rel: string): boolean => {
+    if (wantsLocation) return /\b(?:loc|located_in|lives_in|based_in|from|near|in|resides_in|hails_from)\b/.test(rel);
+    if (wantsAffil) return /\b(?:member_of|belongs_to|allied_with|serves|leads|affiliated_with|part_of|founded)\b/.test(rel);
+    return wantsRelationLink;
+  };
+  const prioritizedLink = matchedLinks.find((l) => relMatchesWanted(l.rel));
+  if (prioritizedLink) {
+    const val = prioritizedLink.target.slice(0, 180);
+    return {
+      value: val,
+      evidenceQuote: prioritizedLink.line,
+      listItems: gap.fieldType === 'list' || gap.fieldType === 'link' ? [val] : [],
+      linkedTargets: gap.linksTo.length > 0 ? [val] : [],
+      confidence: 0.86,
+      reasoning: `Derived directly from Odin graph link (${prioritizedLink.rel} -> ${val}).`,
+    };
+  }
+  for (const m of inwardMentions) {
+    for (const relStr of m.relations ?? []) {
+      const parts = String(relStr).trim().split(/\s+/);
+      if (parts.length < 2) continue;
+      const rel = parts[0].toLowerCase();
+      const target = parts.slice(1).join(' ').trim();
+      if (!target || !relMatchesWanted(rel)) continue;
+      const evLow = normalizeEvidenceCompareText(evText);
+      const tgtNorm = normalizeEvidenceCompareText(target);
+      if (!evText || !tgtNorm || !evLow.includes(tgtNorm)) continue;
+      return {
+        value: target.slice(0, 180),
+        evidenceQuote: target.slice(0, 220),
+        listItems: gap.fieldType === 'list' || gap.fieldType === 'link' ? [target] : [],
+        linkedTargets: gap.linksTo.length > 0 ? [target] : [],
+        confidence: 0.84,
+        reasoning: `Derived from inward mention relation (${rel} ${target}).`,
+      };
+    }
+  }
+
+  // 3. Copula match for role / occupation / title / identity / type / description
+  const wantsRoleOrDef = /\b(?:role|occupation|title|summary|desc|description|type|species|category|identity|nature|purpose|function)\b/i.test(`${keyNorm} ${labelNorm}`);
+  if (wantsRoleOrDef && titleEsc) {
+    const copulaRe = new RegExp(`\\b${titleEsc}\\b\\s+(?:is|was|are|were)\\s+(?:an?|the)\\s+([^.;,\\n]{3,110})`, 'i');
+    const cm = copulaRe.exec(evText);
+    if (cm && cm[1] && !isTbdVal(cm[1])) {
+      const val = cm[1].trim().slice(0, 160);
+      return {
+        value: val,
+        evidenceQuote: cm[0].trim().slice(0, 220),
+        listItems: [],
+        linkedTargets: [],
+        confidence: 0.82,
+        reasoning: `Extracted verbatim defining clause for "${gap.cardTitle}" from Odin prose.`,
+      };
+    }
+  }
+
+  // 4. Number field match
+  if (gap.fieldType === 'number') {
+    const sents = evText.split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
+    for (const s of sents) {
+      const sLow = s.toLowerCase();
+      if (fieldWords.some((w) => sLow.includes(w))) {
+        const nm = /\b(-?\d+(?:\.\d+)?)\b/.exec(s);
+        if (nm && nm[1]) {
+          return {
+            value: nm[1],
+            evidenceQuote: s.slice(0, 220),
+            listItems: [],
+            linkedTargets: [],
+            confidence: 0.8,
+            reasoning: `Extracted numeric value from sentence matching "${gap.fieldLabel}".`,
+          };
+        }
+      }
+    }
+  }
+
+  if (!opts.allowSentenceFallback) return null;
+
+  // 5. Offline-only fallback: pick highest-scoring substantive sentence from Odin evidence
+  const rawLines = evText.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  const candidateSents: string[] = [];
+  for (const line of rawLines) {
+    const stripped = line
+      .replace(/^\[(?:SELF|FIELDS|LINK|PASSAGE|MENTION)[^\]]*\]:\s*/i, '')
+      .trim();
+    if (!stripped) continue;
+    for (const s of stripped.split(/(?<=[.!?])\s+/)) {
+      const clean = s.trim();
+      if (clean.length < 16 || /^\[?(?:tbd|extracted from|mentioned in|ingested)/i.test(clean)) continue;
+      if (FIELD_HEDGING_OR_REFUSAL_RE.test(clean)) continue;
+      candidateSents.push(clean);
+    }
+  }
+  if (candidateSents.length === 0) return null;
+
+  const qWords = (gap.questions ?? [])
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !EVIDENCE_STOPWORDS.has(w));
+  const targetTokens = Array.from(new Set([...fieldWords, ...qWords]));
+  const titleLow = String(gap.cardTitle ?? '').trim().toLowerCase();
+
+  let bestSent = candidateSents[0];
+  let bestScore = -1;
+  for (const s of candidateSents) {
+    const sLow = s.toLowerCase();
+    let score = 0;
+    for (const t of targetTokens) {
+      if (sLow.includes(t)) score += 3;
+    }
+    if (titleLow && sLow.includes(titleLow)) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      bestSent = s;
+    }
+  }
+  const val = bestSent.slice(0, 180).trim();
+  const quote = bestSent.slice(0, 220).trim();
+  return {
+    value: val,
+    evidenceQuote: quote,
+    listItems: gap.fieldType === 'list' ? [val] : [],
+    linkedTargets: [],
+    confidence: bestScore > 0 ? 0.72 : 0.6,
+    reasoning: `Extracted grounded evidence offline for "${gap.fieldLabel}" without an external LM.`,
+  };
+}
+
 export async function resolveTemplateFieldGapWithLoopback(
   gap: MissingTemplateFieldGap,
   options: {
     loreContextText?: string;
     groundedEvidenceText?: string;
+    inwardMentions?: readonly InwardMentionRecord[];
     requireGroundedEvidence?: boolean;
     endpointUrl?: string;
     modelName?: string;
@@ -3607,6 +3886,16 @@ export async function resolveTemplateFieldGapWithLoopback(
       promptPreview,
       errorReason: 'Insufficient Odin vault evidence to extract field without guessing.',
     };
+  }
+
+  if (!candidate && options.inwardMentions?.length) {
+    const highPrec = extractTemplateFieldFromInwardEvidence(gap, evidenceSourceText, options.inwardMentions, {
+      allowSentenceFallback: false,
+    });
+    if (highPrec) {
+      candidate = highPrec;
+      mode = 'inward-memory';
+    }
   }
 
   if (!candidate && options.endpointUrl && isLoopbackEndpoint(options.endpointUrl)) {
@@ -3683,9 +3972,21 @@ export async function resolveTemplateFieldGapWithLoopback(
       errorReason = `Loopback request failed (${err instanceof Error ? err.message : String(err)})`;
     }
   } else if (!candidate) {
-    errorReason = options.endpointUrl
-      ? 'Blocked non-loopback endpoint'
-      : 'No local loopback LM URL configured';
+    const offlineFallback = extractTemplateFieldFromInwardEvidence(
+      gap,
+      evidenceSourceText,
+      options.inwardMentions,
+      { allowSentenceFallback: true },
+    );
+    if (offlineFallback) {
+      candidate = offlineFallback;
+      mode = 'inward-memory';
+      errorReason = undefined;
+    } else {
+      errorReason = options.endpointUrl
+        ? 'Blocked non-loopback endpoint'
+        : 'No local loopback LM URL configured';
+    }
   }
 
   if (!candidate) {

@@ -702,6 +702,126 @@ const ALIAS_TO_SIG: Record<string, string> = {
 
 // ── Non-Generative AI Utility Scoring Classifier ────────────────────────────
 
+export interface EntityVerbRole {
+  verb: string;
+  role: 'subject' | 'object';
+  pluralOrCollective?: boolean;
+  definiteArticle?: boolean;
+}
+
+export const ANIMATE_AGENT_VERBS: ReadonlySet<string> = new Set([
+  'swallow', 'eat', 'devour', 'bite', 'hunt', 'stalk', 'flee', 'run', 'walk', 'march',
+  'crawl', 'creep', 'whisper', 'speak', 'say', 'tell', 'shout', 'scream', 'sing',
+  'refuse', 'forbid', 'demand', 'command', 'curse', 'attack', 'strike', 'kill', 'slay',
+  'murder', 'betray', 'steal', 'wait', 'watch', 'follow', 'pursue', 'step', 'sit',
+  'pole', 'row', 'sail', 'trust', 'distrust', 'trade', 'buy', 'sell', 'barter', 'pay',
+  'bar', 'write', 'read', 'send', 'find', 'leave', 'guard', 'protect', 'defend',
+  'search', 'seek', 'choose', 'decide', 'know', 'think', 'remember', 'fear', 'hate',
+  'love', 'laugh', 'weep', 'smile', 'nod', 'wield', 'carry', 'wear', 'forge', 'build',
+  'create', 'destroy', 'lead', 'govern', 'rule', 'serve', 'pray', 'heal', 'teach',
+  'study', 'open', 'answer', 'sleep', 'wake', 'arrive', 'depart', 'enter', 'return',
+]);
+
+export const STRONG_VISCERAL_ANIMATE_VERBS: ReadonlySet<string> = new Set([
+  'swallow', 'eat', 'devour', 'bite', 'hunt', 'stalk', 'flee', 'run', 'walk', 'march',
+  'crawl', 'creep', 'whisper', 'speak', 'say', 'tell', 'shout', 'scream', 'sing',
+  'refuse', 'forbid', 'demand', 'command', 'curse', 'attack', 'strike', 'kill', 'slay',
+  'murder', 'betray', 'steal', 'wait', 'follow', 'step', 'sit', 'pole', 'trust',
+  'distrust', 'trade', 'buy', 'sell', 'bar', 'write', 'find', 'leave',
+]);
+
+export const SETTLEMENT_METONYMIC_VERBS: ReadonlySet<string> = new Set([
+  'send', 'sleep', 'pay', 'ban', 'levy', 'tax', 'export', 'import', 'celebrate', 'mourn',
+]);
+
+export const INANIMATE_PHYSICAL_VERBS: ReadonlySet<string> = new Set([
+  'rust', 'ring', 'chime', 'toll', 'hold', 'break', 'snap', 'bend', 'burn', 'melt',
+  'freeze', 'glow', 'shine', 'flicker', 'creak', 'rattle', 'leak', 'sink', 'float',
+  'hang', 'fall', 'collapse', 'rot', 'decay', 'be', 'name', 'remain', 'exist',
+]);
+
+const DEFAULT_SETTLEMENT_PREFIX_RE = /^(?:port|fort|mount|mt|lake|river|bay|cape|isle|saint|st)\s+[a-z]/i;
+const DEFAULT_SETTLEMENT_MULTIWORD_SUFFIX_RE = /\s+(?:port|harbor|harbour|city|town|village|isle|valley|county|borough|street|road|avenue|square)$/i;
+
+export function evaluateVerbRolesForSig(
+  title: string,
+  verbRoles: readonly EntityVerbRole[],
+  options: {
+    domainPack?: DomainPackId;
+    currentSig?: string;
+    hasStrongSettlementTitle?: boolean;
+    isPersonShaped?: boolean;
+    isRoleNoun?: boolean;
+    isFactionNoun?: boolean;
+    isCollectiveNoun?: boolean;
+  } = {},
+): { voteSig: string | null; weight: number; strongOverride: boolean; reason: string } {
+  if (options.domainPack === 'science' || options.domainPack === 'blank') {
+    return { voteSig: null, weight: 0, strongOverride: false, reason: 'pack_disabled' };
+  }
+  if (!verbRoles || verbRoles.length === 0) {
+    return { voteSig: null, weight: 0, strongOverride: false, reason: 'no_verb_roles' };
+  }
+
+  const subjectAnimateVerbs: string[] = [];
+  let hasPluralOrCollective = false;
+  let hasDefiniteArticle = false;
+  let strongHits = 0;
+
+  for (const vr of verbRoles) {
+    if (!vr || vr.role !== 'subject') continue;
+    const v = String(vr.verb ?? '').trim().toLowerCase();
+    if (!v || INANIMATE_PHYSICAL_VERBS.has(v)) continue;
+    if (!ANIMATE_AGENT_VERBS.has(v)) continue;
+    subjectAnimateVerbs.push(v);
+    if (vr.pluralOrCollective) hasPluralOrCollective = true;
+    if (vr.definiteArticle) hasDefiniteArticle = true;
+    if (STRONG_VISCERAL_ANIMATE_VERBS.has(v)) strongHits += 1;
+  }
+
+  if (subjectAnimateVerbs.length === 0) {
+    return { voteSig: null, weight: 0, strongOverride: false, reason: 'no_animate_subject_verb' };
+  }
+
+  const cleanTitle = String(title ?? '').trim();
+  const hasSettlementTitle = Boolean(
+    options.hasStrongSettlementTitle ||
+    DEFAULT_SETTLEMENT_PREFIX_RE.test(cleanTitle) ||
+    DEFAULT_SETTLEMENT_MULTIWORD_SUFFIX_RE.test(cleanTitle),
+  );
+  const allMetonymic = subjectAnimateVerbs.every((v) => SETTLEMENT_METONYMIC_VERBS.has(v));
+  if (hasSettlementTitle && allMetonymic) {
+    return {
+      voteSig: 'LOC',
+      weight: 18.0,
+      strongOverride: false,
+      reason: 'settlement_title_retains_loc',
+    };
+  }
+
+  let targetSig = 'BEI';
+  if (options.isFactionNoun || options.isCollectiveNoun) {
+    targetSig = 'FAC';
+  } else if (options.isRoleNoun) {
+    targetSig = 'CHA';
+  } else if (options.isPersonShaped && !hasDefiniteArticle && !hasPluralOrCollective) {
+    targetSig = 'CHA';
+  } else if (hasPluralOrCollective) {
+    targetSig = 'BEI';
+  } else {
+    targetSig = 'BEI';
+  }
+
+  const strongOverride = strongHits > 0 && !hasSettlementTitle;
+  const weight = strongOverride ? Math.min(44.0, 34.0 + (strongHits - 1) * 4.0) : 18.0;
+  return {
+    voteSig: targetSig,
+    weight,
+    strongOverride,
+    reason: `subject_animate_verbs:${subjectAnimateVerbs.slice(0, 3).join(',')}`,
+  };
+}
+
 export interface ClassifyInput {
   title?: string;
   type?: string;
@@ -714,6 +834,7 @@ export interface ClassifyInput {
   /** When true (general lexical concepts), require stronger domain evidence (>=12 raw pts & >=0.72 conf) before leaving CPT. */
   lexicalConceptMode?: boolean;
   domainPack?: DomainPackId;
+  verbRoles?: readonly EntityVerbRole[];
 }
 
 const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
@@ -1441,6 +1562,17 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   if (hasNonNounGuard) {
     for (const docSig of NARRATIVE_DOC_SIGS) {
       if (scores.has(docSig)) scores.set(docSig, 0);
+    }
+  }
+
+  // 7b. Structured Verb-Role Vote (predicate + grammatical role only, never raw sentence dumping)
+  if (!isSciencePack && !isBlankPack && input.verbRoles && input.verbRoles.length > 0 && !SIG_LOOKUP.has(normType)) {
+    const verbVote = evaluateVerbRolesForSig(title, input.verbRoles, {
+      domainPack,
+      currentSig: normType || undefined,
+    });
+    if (verbVote.voteSig && verbVote.weight > 0) {
+      scores.set(verbVote.voteSig, (scores.get(verbVote.voteSig) || 0) + verbVote.weight);
     }
   }
 

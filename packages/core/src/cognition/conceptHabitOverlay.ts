@@ -232,7 +232,7 @@ export class ConceptHabitOverlay {
         if (isCardNuidKey(k)) continue;
         const val = Number(snapshot.offsets[k]);
         if (!Number.isFinite(val) || val === 0) continue;
-        this.offsets[k] = clampInt(val, -this.promiseBook.maxHabitOffsetMilli, this.promiseBook.maxHabitOffsetMilli);
+        this.offsets[k] = clampInt(val, -this.promiseBook.maxHabitMagnitudeMilli, this.promiseBook.maxHabitMagnitudeMilli);
       }
     }
     this.weightChangeLog.length = 0;

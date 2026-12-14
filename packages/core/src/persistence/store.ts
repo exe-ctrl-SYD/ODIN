@@ -75,6 +75,23 @@ export interface ChangeFieldDiff {
   after?: unknown;
 }
 
+export type ChangeCardAfterPatch = Partial<
+  Pick<
+    CoreCardRecord,
+    | 'title'
+    | 'content'
+    | 'tags'
+    | 'type'
+    | 'sig'
+    | 'parentPlaceNuid'
+    | 'factionId'
+    | 'components'
+    | 'templateId'
+    | 'boundary'
+    | 'fieldMeta'
+  >
+>;
+
 export interface ChangeCardDiff {
   nuid: string;
   existedBefore: boolean;
@@ -85,6 +102,7 @@ export interface ChangeCardDiff {
   versionAfter: number;
   cardBefore?: CoreCardRecord | null;
   cardAfter?: CoreCardRecord | null;
+  afterPatch?: ChangeCardAfterPatch | null;
 }
 
 export interface ChangeLinkDiff {
@@ -477,7 +495,7 @@ export function createInMemoryStore(
         fields: c.fields ? { ...c.fields } : {},
         fieldMeta: cloneFieldMetaMap(c.fieldMeta),
         ...(c.components !== undefined
-          ? { components: JSON.parse(JSON.stringify(c.components)) as Record<string, CoreStoredComponentRecord> }
+          ? { components: clonePlainValue(c.components) as Record<string, CoreStoredComponentRecord> }
           : {}),
         selfUnawareFields: c.selfUnawareFields ? [...c.selfUnawareFields] : undefined,
         parentPlaceNuid: c.parentPlaceNuid ?? (c.fields?.parent_container_id as string | undefined) ?? null,
@@ -529,10 +547,10 @@ export function createInMemoryStore(
         fields: nextFields,
         fieldMeta: mergedFieldMeta,
         ...(card.components !== undefined
-          ? { components: JSON.parse(JSON.stringify(card.components)) as Record<string, CoreStoredComponentRecord> }
+          ? { components: clonePlainValue(card.components) as Record<string, CoreStoredComponentRecord> }
           : existing?.components !== undefined
             ? {
-                components: JSON.parse(JSON.stringify(existing.components)) as Record<
+                components: clonePlainValue(existing.components) as Record<
                   string,
                   CoreStoredComponentRecord
                 >,
@@ -599,5 +617,49 @@ export function createInMemoryStore(
       if (goalId === null) w.intents.delete(entityNuid);
       else w.intents.set(entityNuid, goalId);
     },
+  };
+}
+
+/**
+ * Pure structural clone for plain JSON-compatible records without JSON stringify/parse round-trips.
+ */
+export function clonePlainValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => clonePlainValue(item)) as unknown as T;
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(src)) {
+    if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+    out[key] = clonePlainValue(src[key]);
+  }
+  return out as T;
+}
+
+/**
+ * Reconstructs a post-mutation card view from a single `cardBefore` snapshot + sparse `afterPatch` + `fieldDiffs`,
+ * avoiding a duplicate full `cardAfter` card snapshot on updates.
+ */
+export function reconstructCardAfterFromDiff(
+  cd: ChangeCardDiff,
+  fieldDiffs: readonly ChangeFieldDiff[],
+  fallbackWorldCard?: CoreCardRecord | null,
+): CoreCardRecord | null {
+  if (cd.cardAfter) return cd.cardAfter;
+  if (!cd.existedAfter) return null;
+  if (!cd.cardBefore) return fallbackWorldCard ?? null;
+  const nextFields: Record<string, unknown> = { ...(cd.cardBefore.fields ?? {}) };
+  for (const fd of fieldDiffs) {
+    if (fd.nuid !== cd.nuid) continue;
+    if (fd.op === 'remove') delete nextFields[fd.field];
+    else nextFields[fd.field] = fd.after;
+  }
+  return {
+    ...cd.cardBefore,
+    ...(cd.afterPatch ?? {}),
+    fields: nextFields,
+    version: cd.versionAfter,
+    deleted: cd.deletedAfter,
   };
 }

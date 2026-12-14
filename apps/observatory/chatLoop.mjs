@@ -703,7 +703,7 @@ export function classifyChatTurnIntent(
   // Conceptual / lexical understanding question: "do you know what a murder mystery is now?", "what does taco tuesday mean?"
   const conceptMatch =
     /^(?:do\s+you\s+(?:know|understand)\s+)?what\s+(?:a|an|the)?\s*([a-zA-Z][a-zA-Z\s_-]{1,48}?)\s+(?:is|are)(?:\s+now)?[?!.\s]*$/i.exec(strippedQuery) ??
-    /^(?:what\s+(?:is|are)\s+(?:a|an|the)\s+|what\s+does\s+(?:a|an|the)?\s*)([a-zA-Z][a-zA-Z\s_-]{1,48}?)(?:\s+mean)?[?!.\s]*$/i.exec(strippedQuery) ??
+    /^(?:what\s+(?:is|are)\s+(?:(?:a|an|the)\s+)?|what\s+does\s+(?:(?:a|an|the)\s+)?)([a-zA-Z][a-zA-Z\s_-]{1,48}?)(?:\s+mean)?[?!.\s]*$/i.exec(strippedQuery) ??
     /^do\s+you\s+(?:know|understand)\s+(?:what\s+)?(?:a|an|the)?\s*([a-zA-Z][a-zA-Z\s_-]{1,48}?)(?:\s+is|\s+means)?(?:\s+now)?[?!.\s]*$/i.exec(strippedQuery);
   if (conceptMatch && conceptMatch[1]) {
     const targetPhrase = conceptMatch[1].trim().replace(/\s+/g, ' ');

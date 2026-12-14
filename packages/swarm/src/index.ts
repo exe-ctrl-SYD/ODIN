@@ -375,12 +375,12 @@ export function forkSpeculativeBranch(
     }
   }
   for (const [k, v] of sourceWorld.runtimeTrackers.entries()) {
-    branchWorld.runtimeTrackers.set(k, JSON.parse(JSON.stringify(v)));
+    branchWorld.runtimeTrackers.set(k, structuredClone(v));
   }
   for (const [k, v] of sourceWorld.scheduledEvents.entries()) {
     branchWorld.scheduledEvents.set(k, { ...v });
   }
-  branchWorld.runtimeState = JSON.parse(JSON.stringify(sourceWorld.runtimeState));
+  branchWorld.runtimeState = structuredClone(sourceWorld.runtimeState);
 
   return createEngine({ store: branchStore });
 }

@@ -24,9 +24,11 @@ import {
 } from '../knowledge/huginn/chokePoint';
 import {
   scanCardMissingTemplateFields,
+  scanRawUnknownProseWords,
   scanUnlinkedCardMentions,
   type EpistemicGapScanResult,
 } from '../knowledge/huginn/epistemicGapScanner';
+import type { YggdrasilLexicalGraph } from '../cognition/yggdrasilLexicalGraph';
 import {
   assertNuidNotRetired,
   captureRuntimeSnapshotFromWorld,
@@ -153,6 +155,7 @@ export interface CoreJournalEntry {
 export interface CoreJournalPort {
   append(entry: Omit<CoreJournalEntry, 'seq'>): CoreJournalEntry;
   list(worldId: string, sinceSeq?: number): CoreJournalEntry[];
+  count?(worldId?: string): number;
 }
 
 export function createInMemoryJournal(): JournalStorePort {
@@ -806,6 +809,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           excludeCardFieldKeys?: ReadonlySet<string>;
           preferNuids?: readonly string[] | ReadonlySet<string>;
           offset?: number;
+          lexicon?: YggdrasilLexicalGraph;
         } & ReadObserverContext,
       ): EpistemicGapScanResult {
         const ctx = requireObserverContext(params);
@@ -831,6 +835,9 @@ export function createEngine(options: CreateEngineOptions = {}) {
             ...(params.targetNuid ? { targetNuid: params.targetNuid } : {}),
             ...(params.maxTotal !== undefined ? { maxTotal: params.maxTotal } : {}),
           }),
+          ...(params.lexicon
+            ? { rawUnknownWords: scanRawUnknownProseWords(params.lexicon, visibleCards) }
+            : {}),
         };
       },
     },
@@ -1764,7 +1771,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
 
         if (eff.mode === 'outline') {
           const tick = advanceWorldTick(worldId);
-          const nextSeq = journal.list(worldId).length + 1;
+          const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
           const resolvedSig = resolveSigil(params.sig ?? existing?.sig ?? 'CPT');
           const resolvedTplId = params.templateId ?? existing?.templateId ?? getDefaultTemplateForSig(resolvedSig)?.id;
           const proposal: CoreProposalRecord = {
@@ -1857,7 +1864,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           throw new Error(`Atomic import rejected: ${atomicCheck.errors.join('; ')}`);
         }
         const eff = resolveEffectiveAuthoringMode(world, params.actor, params.mode);
-        const batchId = params.batchId ?? `import-${journal.list(worldId).length + 1}`;
+        const batchId = params.batchId ?? `import-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`;
         const proposals: CoreProposalRecord[] = [];
         const importedNuids: string[] = [];
 
@@ -1952,7 +1959,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
         const tick = advanceWorldTick(worldId);
-        const nextSeq = journal.list(worldId).length + 1;
+        const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
         const record: CoreProposalRecord = {
           ...params.proposal,
           id: params.proposal.id ?? `prop-${nextSeq}`,
@@ -2148,7 +2155,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         existingProp.status = 'archived';
         const tick = advanceWorldTick(worldId);
         const backlogItem: CoreBacklogRecord = {
-          id: `backlog-${journal.list(worldId).length + 1}`,
+          id: `backlog-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`,
           title: existingProp.title,
           rawText: existingProp.rawInput ?? existingProp.content,
           targetSig: existingProp.sig,
@@ -2181,7 +2188,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const world = store.getWorld(worldId);
         const tick = advanceWorldTick(worldId);
         const whisper: CoreWhisperRecord = {
-          id: params.id ?? `whisper-${journal.list(worldId).length + 1}`,
+          id: params.id ?? `whisper-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`,
           targetNuid: params.targetNuid,
           message: params.message,
           actor: params.actor,
@@ -2241,7 +2248,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           };
         }
 
-        const nextSeq = journal.list(worldId).length + 1;
+        const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
         const undoChangeId = `undo-${nextSeq}`;
         const undoneIds = plan.targetsNewestFirst.map((c) => c.changeId);
         const tick = advanceWorldTick(worldId);
@@ -2291,7 +2298,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           };
         }
 
-        const nextSeq = journal.list(worldId).length + 1;
+        const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
         const redoChangeId = `redo-${nextSeq}`;
         const redoneIds = plan.targetsOldestFirst.map((c) => c.changeId);
         const tick = advanceWorldTick(worldId);
@@ -2486,7 +2493,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         if (params.reason === 'narrative') {
           const eff = resolveEffectiveAuthoringMode(world, params.actor, params.mode);
           if (eff.mode === 'outline') {
-            const nextSeq = journal.list(worldId).length + 1;
+            const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
             const proposal: CoreProposalRecord = {
               id: `prop-time-${nextSeq}`,
               kind: 'time.advance',
@@ -2521,7 +2528,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           const toTick = fromTick + delta;
           let truncated = requestedDelta > delta;
 
-          const batchId = params.batchId ?? `catchup-${journal.list(worldId).length + 1}`;
+          const batchId = params.batchId ?? `catchup-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`;
           const runtimeBefore = captureRuntimeSnapshotFromWorld(world);
 
           // 1. Fire scheduled events due in [fromTick, toTick] up to catchupMaxEvents
@@ -2741,7 +2748,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
       }): JournalEventEnvelope {
         const worldId = params.worldId ?? 'default';
         const tick = advanceWorldTick(worldId);
-        const forkedFromSeq = params.forkedFromSeq ?? journal.list(worldId).length;
+        const forkedFromSeq = params.forkedFromSeq ?? (journal.count ? journal.count(worldId) : journal.list(worldId).length);
         return journal.append({
           worldId,
           branch: params.branchId,
@@ -2952,7 +2959,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           const eff = resolveEffectiveAuthoringMode(world, params.actor, params.mode);
           if (eff.mode === 'outline') {
             const tick = advanceWorldTick(worldId);
-            const nextSeq = journal.list(worldId).length + 1;
+            const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
             const proposal: CoreProposalRecord = {
               id: `prop-${nextSeq}`,
               kind: 'component.add',
@@ -3038,7 +3045,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           const eff = resolveEffectiveAuthoringMode(world, params.actor, params.mode);
           if (eff.mode === 'outline') {
             const tick = advanceWorldTick(worldId);
-            const nextSeq = journal.list(worldId).length + 1;
+            const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
             const proposal: CoreProposalRecord = {
               id: `prop-${nextSeq}`,
               kind: 'component.remove',
@@ -3123,7 +3130,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           const eff = resolveEffectiveAuthoringMode(world, params.actor, params.mode);
           if (eff.mode === 'outline') {
             const tick = advanceWorldTick(worldId);
-            const nextSeq = journal.list(worldId).length + 1;
+            const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
             const proposal: CoreProposalRecord = {
               id: `prop-${nextSeq}`,
               kind: 'component.upgrade',
@@ -3360,7 +3367,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         } {
           const worldId = params.worldId ?? 'default';
           const world = store.getWorld(worldId);
-          const batchId = params.batchId ?? `mig-components-${journal.list(worldId).length + 1}`;
+          const batchId = params.batchId ?? `mig-components-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`;
           const requestedMergeMode: AuthoringMode =
             params.mode === 'outline' || params.mode === 'discovery'
               ? params.mode
@@ -3504,7 +3511,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           let mergeProposal: CoreProposalRecord | undefined;
           if (requestedMergeMode === 'outline' && candidatePairs.length > 0) {
             const pTick = advanceWorldTick(worldId);
-            const nextSeq = journal.list(worldId).length + 1;
+            const nextSeq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
             mergeProposal = {
               id: `prop-${nextSeq}`,
               kind: 'entity.merge',
@@ -3602,7 +3609,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
       }): CoreScheduledEventRecord {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
-        const id = params.id ?? `evt-${journal.list(worldId).length + 1}`;
+        const id = params.id ?? `evt-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`;
         const scheduled: CoreScheduledEventRecord = {
           id,
           dueTick: Math.max(0, Math.trunc(params.dueTick)),
@@ -3652,7 +3659,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
         const rec: CoreNarrationRecord = {
-          id: `nar-${journal.list(worldId).length + 1}`,
+          id: `nar-${(journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1}`,
           tick: world.tick,
           actor: params.actor,
           ...(params.modelId ? { modelId: params.modelId } : {}),
@@ -3682,7 +3689,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
       }): CoreMcpToolAuditRecord {
         const worldId = params.worldId ?? 'default';
         const world = store.getWorld(worldId);
-        const seq = journal.list(worldId).length + 1;
+        const seq = (journal.count ? journal.count(worldId) : journal.list(worldId).length) + 1;
         const audit: CoreMcpToolAuditRecord = {
           seq,
           tick: world.tick,

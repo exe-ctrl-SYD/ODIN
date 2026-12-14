@@ -407,6 +407,10 @@ export class SituationalCortex {
     this.emitAudit('learning_freeze', { frozen: freeze });
   }
 
+  public isFrozen(): boolean {
+    return this.frozen;
+  }
+
   public getClueRelevanceMilli(clueTag: string): number {
     const key = String(clueTag ?? '').trim().toLowerCase();
     if (!key || !hasOwn(this.clueRelevance, key)) return CORTEX_REL_DEFAULT;

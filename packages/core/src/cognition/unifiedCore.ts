@@ -25,7 +25,7 @@ import {
   type FractalHorizonResult,
 } from '../knowledge/muninn/contextHorizonAssembler';
 import { createLatencyQueue } from '../lorescript/v4/conformance';
-import type { ChangeLogEntry, CoreWorldState } from '../persistence/store';
+import { reconstructCardAfterFromDiff, type ChangeLogEntry, type CoreWorldState } from '../persistence/store';
 import type { ActionDefinition, FactValue, GoalDefinition, SimulationCycle, UtilityDrive } from '../sim/contracts';
 import { ActionRegistry, createActionRegistry } from '../sim/actionRegistry';
 import {
@@ -663,9 +663,10 @@ export function createUnifiedCognitiveCore(
       }
       for (const entry of changes) {
         for (const cd of entry.cardDiffs ?? []) {
-          if (cd.cardAfter && !cd.deletedAfter) {
-            refToNuid.set(cd.cardAfter.nuid.toLowerCase(), cd.cardAfter.nuid);
-            refToNuid.set(cd.cardAfter.title.trim().toLowerCase(), cd.cardAfter.nuid);
+          const resolvedAfter = reconstructCardAfterFromDiff(cd, entry.fieldDiffs);
+          if (resolvedAfter && !cd.deletedAfter) {
+            refToNuid.set(resolvedAfter.nuid.toLowerCase(), resolvedAfter.nuid);
+            refToNuid.set(resolvedAfter.title.trim().toLowerCase(), resolvedAfter.nuid);
           }
         }
       }
@@ -683,21 +684,22 @@ export function createUnifiedCognitiveCore(
           continue;
         }
         for (const cd of entry.cardDiffs ?? []) {
-          if (cd.cardAfter?.boundary) {
+          const resolvedAfter = reconstructCardAfterFromDiff(cd, entry.fieldDiffs);
+          if (resolvedAfter?.boundary) {
             const nid = symbols.internEntity(cd.nuid);
-            boundaries.setBoundary(nid, cd.cardAfter.boundary);
+            boundaries.setBoundary(nid, resolvedAfter.boundary);
             structuralChange = true;
           }
           if (
             cd.existedAfter &&
             !cd.deletedAfter &&
-            cd.cardAfter &&
-            cd.cardAfter.content &&
+            resolvedAfter &&
+            resolvedAfter.content &&
             /(?:>>|<<|@(?:SCOPE|TRAIT|TAGSET|TRACE|FSM|TASK|METHOD|ACT|STORYLET|FUZZY|BAYES|CONSTRAINT|RSP))/.test(
-              cd.cardAfter.content,
+              resolvedAfter.content,
             )
           ) {
-            compileCardLoreScriptToNode(cd.cardAfter, {
+            compileCardLoreScriptToNode(resolvedAfter, {
               arena,
               topology,
               boundaries,

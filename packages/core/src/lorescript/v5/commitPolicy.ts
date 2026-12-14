@@ -3,6 +3,7 @@
 
 export interface LoreScriptCanonProgram {
   readonly ok: boolean;
+  readonly edges?: readonly unknown[];
   readonly forks?: readonly { readonly autoMerge?: boolean }[];
   readonly concepts?: readonly unknown[];
   readonly bundle?: { readonly scopes?: readonly unknown[] };
@@ -12,6 +13,7 @@ export interface LoreScriptCanonPlan {
   readonly writeEdges: boolean;
   readonly writeScopes: boolean;
   readonly writeConcepts: boolean;
+  readonly stageEdgesOnFork?: boolean;
   readonly stageScopesOnFork: boolean;
   readonly stageConceptsOnFork: boolean;
   readonly runDeclaredForks: boolean;
@@ -21,8 +23,8 @@ export interface LoreScriptCanonPlan {
 /**
  * Failed programs write nothing.
  * Speculative entry points (chat, ingest, `/api/lorescript/run` without an explicit apply)
- * keep intentional edges, including TBD cards for unknown names, and stage @SCOPE / @CONCEPT
- * on a fork. Those staged writes reach canon only when an @FORK sets auto_merge and passes.
+ * must NOT write canon links directly: edges, @SCOPE, and @CONCEPT stage on a fork and
+ * reach canon only when an @FORK sets auto_merge and passes.
  */
 export function planLoreScriptCanonCommit(
   program: LoreScriptCanonProgram,
@@ -33,6 +35,7 @@ export function planLoreScriptCanonCommit(
       writeEdges: false,
       writeScopes: false,
       writeConcepts: false,
+      stageEdgesOnFork: false,
       stageScopesOnFork: false,
       stageConceptsOnFork: false,
       runDeclaredForks: false,
@@ -40,6 +43,7 @@ export function planLoreScriptCanonCommit(
     };
   }
   const speculative = options.speculative !== false;
+  const hasEdges = (program.edges?.length ?? 0) > 0;
   const hasScopes = (program.bundle?.scopes?.length ?? 0) > 0;
   const hasConcepts = (program.concepts?.length ?? 0) > 0;
   const hasForks = (program.forks?.length ?? 0) > 0;
@@ -48,6 +52,7 @@ export function planLoreScriptCanonCommit(
       writeEdges: true,
       writeScopes: true,
       writeConcepts: true,
+      stageEdgesOnFork: false,
       stageScopesOnFork: false,
       stageConceptsOnFork: false,
       runDeclaredForks: hasForks,
@@ -55,9 +60,10 @@ export function planLoreScriptCanonCommit(
     };
   }
   return {
-    writeEdges: true,
+    writeEdges: false,
     writeScopes: false,
     writeConcepts: false,
+    stageEdgesOnFork: hasEdges,
     stageScopesOnFork: hasScopes,
     stageConceptsOnFork: hasConcepts,
     runDeclaredForks: hasForks,

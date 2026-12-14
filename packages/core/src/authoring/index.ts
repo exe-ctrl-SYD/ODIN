@@ -2,7 +2,9 @@
 // @intent: Implement headless core change log, undo/redo with conflict refusal and NUID retirement, Outline/Discovery authoring modes, proposals, whispers, idempotent storage migration, and interim ecs_state cache rebuild.
 
 import {
+  clonePlainValue,
   type AuthoringMode,
+  type ChangeCardAfterPatch,
   type ChangeCardDiff,
   type ChangeFieldDiff,
   type ChangeLinkDiff,
@@ -46,6 +48,7 @@ export interface JournalPortMinimal {
     schemaVersion?: number;
   }): JournalAppendMinimal;
   list(worldId: string, sinceSeq?: number): JournalAppendMinimal[];
+  count?(worldId: string): number;
 }
 
 export function cloneCoreCard(card: CoreCardRecord): CoreCardRecord {
@@ -157,17 +160,8 @@ export function computeCardTransitionDiffs(
   const deletedBefore = Boolean(before?.deleted);
   const deletedAfter = Boolean(after?.deleted);
 
-  const cardDiff: ChangeCardDiff = {
-    nuid,
-    existedBefore,
-    existedAfter,
-    deletedBefore,
-    deletedAfter,
-    versionBefore: before?.version ?? 0,
-    versionAfter: after?.version ?? 0,
-    cardBefore: before ? cloneCoreCard(before) : null,
-    cardAfter: after ? cloneCoreCard(after) : null,
-  };
+  const afterPatch: ChangeCardAfterPatch = {};
+  let hasAfterPatch = false;
 
   const touchedKeys: string[] = [];
   const fieldDiffs: ChangeFieldDiff[] = [];
@@ -207,33 +201,74 @@ export function computeCardTransitionDiffs(
   }
 
   if (before && after) {
-    if (before.title !== after.title) touchedKeys.push(`card:title:${nuid}`);
-    if (before.content !== after.content) touchedKeys.push(`card:content:${nuid}`);
+    if (before.title !== after.title) {
+      touchedKeys.push(`card:title:${nuid}`);
+      afterPatch.title = after.title;
+      hasAfterPatch = true;
+    }
+    if (before.content !== after.content) {
+      touchedKeys.push(`card:content:${nuid}`);
+      afterPatch.content = after.content;
+      hasAfterPatch = true;
+    }
     if (stableJsonStringify(before.tags) !== stableJsonStringify(after.tags)) {
       touchedKeys.push(`card:tags:${nuid}`);
+      afterPatch.tags = [...after.tags];
+      hasAfterPatch = true;
     }
     if (before.type !== after.type || before.sig !== after.sig) {
       touchedKeys.push(`card:type:${nuid}`);
+      afterPatch.type = after.type;
+      afterPatch.sig = after.sig;
+      hasAfterPatch = true;
     }
     if ((before.templateId ?? null) !== (after.templateId ?? null)) {
       touchedKeys.push(`card:template:${nuid}`);
+      afterPatch.templateId = after.templateId;
+      hasAfterPatch = true;
     }
     if ((before.parentPlaceNuid ?? null) !== (after.parentPlaceNuid ?? null)) {
       touchedKeys.push(`card:parentPlace:${nuid}`);
+      afterPatch.parentPlaceNuid = after.parentPlaceNuid ?? null;
+      hasAfterPatch = true;
     }
     if ((before.factionId ?? null) !== (after.factionId ?? null)) {
       touchedKeys.push(`card:faction:${nuid}`);
+      afterPatch.factionId = after.factionId ?? null;
+      hasAfterPatch = true;
     }
     if (stableJsonStringify(before.components ?? null) !== stableJsonStringify(after.components ?? null)) {
       touchedKeys.push(`card:components:${nuid}`);
+      afterPatch.components =
+        after.components === undefined ? undefined : clonePlainValue(after.components);
+      hasAfterPatch = true;
     }
     if (stableJsonStringify(before.boundary ?? null) !== stableJsonStringify(after.boundary ?? null)) {
       touchedKeys.push(`card:boundary:${nuid}`);
+      afterPatch.boundary = after.boundary === undefined ? undefined : { ...after.boundary };
+      hasAfterPatch = true;
     }
     if (stableJsonStringify(before.fieldMeta ?? null) !== stableJsonStringify(after.fieldMeta ?? null)) {
       touchedKeys.push(`card:fieldMeta:${nuid}`);
+      afterPatch.fieldMeta =
+        after.fieldMeta === undefined ? undefined : clonePlainValue(after.fieldMeta);
+      hasAfterPatch = true;
     }
   }
+
+  // Keep only cardBefore on updates/deletes; keep single cardAfter snapshot only on creates (where cardBefore is null).
+  const cardDiff: ChangeCardDiff = {
+    nuid,
+    existedBefore,
+    existedAfter,
+    deletedBefore,
+    deletedAfter,
+    versionBefore: before?.version ?? 0,
+    versionAfter: after?.version ?? 0,
+    cardBefore: before ? cloneCoreCard(before) : null,
+    cardAfter: !before && after ? cloneCoreCard(after) : null,
+    ...(before && after && hasAfterPatch ? { afterPatch } : {}),
+  };
 
   return { cardDiff, fieldDiffs, touchedKeys, allocatedNuids };
 }
@@ -454,66 +489,67 @@ export function reapplyChangeInWorld(
       continue;
     }
 
-    if (cd.existedAfter && cd.cardAfter) {
+    if (cd.existedAfter && (cd.cardAfter || cd.afterPatch || change.fieldDiffs.some((fd) => fd.nuid === cd.nuid) || cd.deletedBefore !== cd.deletedAfter)) {
       const existing = world.cards.get(cd.nuid);
       if (!existing) {
-        world.cards.set(cd.nuid, cloneCoreCard(cd.cardAfter));
+        if (cd.cardAfter) {
+          world.cards.set(cd.nuid, cloneCoreCard(cd.cardAfter));
+        }
         continue;
       }
 
+      const afterSrc = cd.afterPatch ?? cd.cardAfter ?? existing;
       const nextCard = cloneCoreCard(existing);
       const changedKeys = new Set(change.touchedKeys);
 
       if (cd.deletedBefore !== cd.deletedAfter) {
         nextCard.deleted = cd.deletedAfter;
       }
-      if (changedKeys.has(`card:title:${cd.nuid}`)) {
-        nextCard.title = cd.cardAfter.title;
+      if (changedKeys.has(`card:title:${cd.nuid}`) && afterSrc.title !== undefined) {
+        nextCard.title = afterSrc.title;
       }
-      if (changedKeys.has(`card:content:${cd.nuid}`)) {
-        nextCard.content = cd.cardAfter.content;
+      if (changedKeys.has(`card:content:${cd.nuid}`) && afterSrc.content !== undefined) {
+        nextCard.content = afterSrc.content;
       }
-      if (changedKeys.has(`card:tags:${cd.nuid}`)) {
-        nextCard.tags = [...cd.cardAfter.tags];
+      if (changedKeys.has(`card:tags:${cd.nuid}`) && afterSrc.tags !== undefined) {
+        nextCard.tags = [...afterSrc.tags];
       }
       if (changedKeys.has(`card:type:${cd.nuid}`)) {
-        nextCard.type = cd.cardAfter.type;
-        nextCard.sig = cd.cardAfter.sig;
+        if (afterSrc.type !== undefined) nextCard.type = afterSrc.type;
+        if (afterSrc.sig !== undefined) nextCard.sig = afterSrc.sig;
       }
       if (changedKeys.has(`card:parentPlace:${cd.nuid}`)) {
-        nextCard.parentPlaceNuid = cd.cardAfter.parentPlaceNuid ?? null;
+        nextCard.parentPlaceNuid = afterSrc.parentPlaceNuid ?? null;
       }
       if (changedKeys.has(`card:faction:${cd.nuid}`)) {
-        nextCard.factionId = cd.cardAfter.factionId ?? null;
+        nextCard.factionId = afterSrc.factionId ?? null;
       }
       if (changedKeys.has(`card:components:${cd.nuid}`)) {
-        if (cd.cardAfter.components === undefined) {
+        if (afterSrc.components === undefined) {
           delete nextCard.components;
         } else {
-          nextCard.components = JSON.parse(
-            stableJsonStringify(cd.cardAfter.components),
-          ) as Record<string, CoreStoredComponentRecord>;
+          nextCard.components = clonePlainValue(afterSrc.components) as Record<string, CoreStoredComponentRecord>;
         }
       }
       if (changedKeys.has(`card:template:${cd.nuid}`)) {
-        if (cd.cardAfter.templateId === undefined) {
+        if (afterSrc.templateId === undefined) {
           delete nextCard.templateId;
         } else {
-          nextCard.templateId = cd.cardAfter.templateId;
+          nextCard.templateId = afterSrc.templateId;
         }
       }
       if (changedKeys.has(`card:boundary:${cd.nuid}`)) {
-        if (cd.cardAfter.boundary === undefined) {
+        if (afterSrc.boundary === undefined) {
           delete nextCard.boundary;
         } else {
-          nextCard.boundary = { ...cd.cardAfter.boundary };
+          nextCard.boundary = { ...afterSrc.boundary };
         }
       }
       if (changedKeys.has(`card:fieldMeta:${cd.nuid}`)) {
-        if (cd.cardAfter.fieldMeta === undefined) {
+        if (afterSrc.fieldMeta === undefined) {
           delete nextCard.fieldMeta;
         } else {
-          nextCard.fieldMeta = cloneCoreCard(cd.cardAfter).fieldMeta;
+          nextCard.fieldMeta = clonePlainValue(afterSrc.fieldMeta);
         }
       }
 

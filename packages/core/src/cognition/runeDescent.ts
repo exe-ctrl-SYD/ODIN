@@ -9,6 +9,14 @@ import {
 import type { ObserverRole } from '../knowledge/huginn/chokePoint';
 import type { ConceptHabitOverlay } from './conceptHabitOverlay';
 
+export const EXTRAPOLATION_LEDGER_MAX_ENTRIES = 256;
+export const EXTRAPOLATION_LEDGER_MAX_OPEN = 192;
+export const EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT = 64;
+export const EXTRAPOLATION_LEDGER_PRUNE_AGE_TICKS = 50;
+
+export type ExtrapolationPredictionKind = 'fact_triple' | 'category_guess' | 'gar_choice' | 'field_fill';
+export type ExtrapolationPredictionSource = 'ingest' | 'gar' | 'field_fill' | 'manual';
+
 export interface ConceptPredictionRecord {
   readonly id: string;
   readonly step: number;
@@ -18,6 +26,10 @@ export interface ConceptPredictionRecord {
   readonly sourceTier: string;
   readonly skuldExploreShareMilli: number;
   readonly attentionHash: string;
+  readonly subject?: string;
+  readonly predicate?: string;
+  readonly object?: string;
+  readonly predictionKind?: ExtrapolationPredictionKind;
 }
 
 export interface VerifiedConceptOutcome {
@@ -26,6 +38,10 @@ export interface VerifiedConceptOutcome {
   readonly hit: boolean;
   readonly hardVerifier: HardVerifierKind;
   readonly citationId: string;
+  readonly subject?: string;
+  readonly predicate?: string;
+  readonly object?: string;
+  readonly predictionKind?: ExtrapolationPredictionKind;
 }
 
 export interface CalibrationBucketStat {
@@ -347,14 +363,19 @@ export function runRuneDescentSleepStep(
 
 export interface ExtrapolationPrediction {
   readonly id: string;
+  readonly kind: ExtrapolationPredictionKind;
+  readonly source: ExtrapolationPredictionSource;
   readonly subject: string;
   readonly expectedPredicate: string;
   readonly expectedObject: string;
   readonly justifyingMentionIds: readonly string[];
   readonly confidenceMilli: number;
+  readonly createdTick: number;
   status: 'open' | 'confirmed' | 'refuted';
   resolvedTick?: number;
+  observedObject?: string;
   evidenceNote?: string;
+  consumedBySleep?: boolean;
 }
 
 export interface ExtrapolationRecheckTriple {
@@ -362,34 +383,84 @@ export interface ExtrapolationRecheckTriple {
   readonly predicate: string;
   readonly object: string;
   readonly negated?: boolean;
+  readonly kind?: ExtrapolationPredictionKind;
+}
+
+function toSafeRuneConceptKey(raw: string): string {
+  const s = String(raw ?? '').trim();
+  if (!s || isCardNuidKey(s)) return '';
+  const cleaned = s
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  if (!cleaned || isCardNuidKey(cleaned) || /^odin_/i.test(cleaned)) return '';
+  return cleaned;
 }
 
 /**
- * Pure ledger for checkable extrapolation predictions logged from own-memory patterns
- * and re-evaluated on subsequent ingest/sleep without crashing on failed predictions.
+ * Pure ledger for checkable extrapolation predictions logged across ingest, GAR, and field fill
+ * and re-evaluated on subsequent ingest/sleep with bounded capacity and deterministic pruning.
  */
 export class ExtrapolationPredictionLedger {
   private readonly entries = new Map<string, ExtrapolationPrediction>();
+  private readonly maxEntries: number;
+  private readonly maxOpen: number;
+  private readonly maxResolvedRetentionTicks: number;
+
+  constructor(
+    options: {
+      readonly maxEntries?: number;
+      readonly maxOpen?: number;
+      readonly maxResolvedRetentionTicks?: number;
+    } = {},
+  ) {
+    this.maxEntries = clampInt(options.maxEntries ?? EXTRAPOLATION_LEDGER_MAX_ENTRIES, 8, 4096);
+    this.maxOpen = clampInt(options.maxOpen ?? EXTRAPOLATION_LEDGER_MAX_OPEN, 4, this.maxEntries);
+    this.maxResolvedRetentionTicks = clampInt(
+      options.maxResolvedRetentionTicks ?? EXTRAPOLATION_LEDGER_PRUNE_AGE_TICKS,
+      1,
+      10000,
+    );
+  }
 
   public recordPrediction(input: {
     id: string;
+    kind?: ExtrapolationPredictionKind;
+    source?: ExtrapolationPredictionSource;
     subject: string;
     expectedPredicate: string;
     expectedObject: string;
     justifyingMentionIds: readonly string[];
     confidenceMilli?: number;
+    createdTick?: number;
   }): ExtrapolationPrediction {
     const clean: ExtrapolationPrediction = {
       id: String(input.id).trim(),
+      kind: input.kind ?? 'fact_triple',
+      source: input.source ?? 'manual',
       subject: String(input.subject).trim().toLowerCase(),
       expectedPredicate: String(input.expectedPredicate).trim().toLowerCase(),
       expectedObject: String(input.expectedObject).trim().toLowerCase(),
       justifyingMentionIds: [...input.justifyingMentionIds],
       confidenceMilli: clampInt(input.confidenceMilli ?? 600, 50, 950),
+      createdTick: Math.trunc(input.createdTick ?? 0),
       status: 'open',
+      consumedBySleep: false,
     };
     this.entries.set(clean.id, clean);
+    if (this.entries.size > this.maxEntries || this.countByStatus('open') > this.maxOpen) {
+      this.prune(clean.createdTick);
+    }
     return clean;
+  }
+
+  private countByStatus(status: ExtrapolationPrediction['status']): number {
+    let n = 0;
+    for (const p of this.entries.values()) {
+      if (p.status === status) n += 1;
+    }
+    return n;
   }
 
   public recheckPredictionsAgainstTriples(
@@ -409,10 +480,55 @@ export class ExtrapolationPredictionLedger {
         const subj = t.subject.trim().toLowerCase();
         const predName = t.predicate.trim().toLowerCase();
         const obj = t.object.trim().toLowerCase();
-        if (subj !== pred.subject || predName !== pred.expectedPredicate) continue;
+        if (subj !== pred.subject) continue;
+
+        // Keep category guesses strictly separate and independent of is_a fact triples.
+        if (pred.kind === 'category_guess') {
+          if (t.kind !== 'category_guess' && predName !== pred.expectedPredicate) continue;
+          if (predName !== pred.expectedPredicate) continue;
+          if (obj === pred.expectedObject && !t.negated) {
+            pred.status = 'confirmed';
+            pred.resolvedTick = tick;
+            pred.observedObject = obj;
+            pred.evidenceNote = `Confirmed category ${subj}>>${predName}>>${obj}`;
+            confirmed.push(pred);
+            break;
+          }
+          pred.status = 'refuted';
+          pred.resolvedTick = tick;
+          pred.observedObject = obj;
+          pred.evidenceNote = `Refuted category ${subj}>>${t.negated ? 'not_' : ''}${predName}>>${obj}`;
+          refuted.push(pred);
+          break;
+        }
+
+        if (t.kind === 'category_guess') continue;
+        if (pred.kind === 'gar_choice' || pred.kind === 'field_fill') {
+          if (t.kind && t.kind !== pred.kind) continue;
+          if (predName !== pred.expectedPredicate) continue;
+          if (obj === pred.expectedObject && !t.negated) {
+            pred.status = 'confirmed';
+            pred.resolvedTick = tick;
+            pred.observedObject = obj;
+            pred.evidenceNote = `Confirmed ${pred.kind} ${subj}>>${predName}>>${obj}`;
+            confirmed.push(pred);
+            break;
+          }
+          pred.status = 'refuted';
+          pred.resolvedTick = tick;
+          pred.observedObject = obj;
+          pred.evidenceNote = `Refuted ${pred.kind} ${subj}>>${t.negated ? 'not_' : ''}${predName}>>${obj}`;
+          refuted.push(pred);
+          break;
+        }
+
+        // Standard fact_triple evaluation
+        if (t.kind && t.kind !== 'fact_triple') continue;
+        if (predName !== pred.expectedPredicate) continue;
         if (obj === pred.expectedObject && !t.negated) {
           pred.status = 'confirmed';
           pred.resolvedTick = tick;
+          pred.observedObject = obj;
           pred.evidenceNote = `Confirmed by triple ${subj}>>${predName}>>${obj}`;
           confirmed.push(pred);
           break;
@@ -420,6 +536,7 @@ export class ExtrapolationPredictionLedger {
         if ((obj === pred.expectedObject && t.negated) || (obj !== pred.expectedObject && predName === 'is_a')) {
           pred.status = 'refuted';
           pred.resolvedTick = tick;
+          pred.observedObject = obj;
           pred.evidenceNote = `Refuted by triple ${subj}>>${t.negated ? 'not_' : ''}${predName}>>${obj}`;
           refuted.push(pred);
           break;
@@ -434,6 +551,10 @@ export class ExtrapolationPredictionLedger {
     return { confirmed, refuted, pendingCount };
   }
 
+  public listAll(): readonly ExtrapolationPrediction[] {
+    return Array.from(this.entries.values());
+  }
+
   public listOpen(): readonly ExtrapolationPrediction[] {
     const out: ExtrapolationPrediction[] = [];
     for (const pred of this.entries.values()) {
@@ -442,15 +563,182 @@ export class ExtrapolationPredictionLedger {
     return out;
   }
 
-  public getStats(): { open: number; confirmed: number; refuted: number; total: number } {
+  public listPendingSleepOutcomes(limit = EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT): readonly ExtrapolationPrediction[] {
+    const cap = clampInt(limit, 1, this.maxEntries);
+    const out: ExtrapolationPrediction[] = [];
+    for (const pred of this.entries.values()) {
+      if (pred.status !== 'open' && !pred.consumedBySleep) {
+        out.push(pred);
+        if (out.length >= cap) break;
+      }
+    }
+    return out;
+  }
+
+  public markConsumedBySleep(ids: readonly string[]): number {
+    let marked = 0;
+    for (const rawId of ids) {
+      const p = this.entries.get(String(rawId));
+      if (p && !p.consumedBySleep) {
+        p.consumedBySleep = true;
+        marked += 1;
+      }
+    }
+    return marked;
+  }
+
+  public prune(currentTick?: number): { readonly prunedCount: number; readonly remaining: number } {
+    let prunedCount = 0;
+    if (currentTick !== undefined && Number.isFinite(currentTick)) {
+      for (const [id, pred] of this.entries) {
+        if (pred.status !== 'open' && pred.consumedBySleep) {
+          const refTick = pred.resolvedTick ?? pred.createdTick;
+          if (currentTick - refTick > this.maxResolvedRetentionTicks) {
+            this.entries.delete(id);
+            prunedCount += 1;
+          }
+        }
+      }
+    }
+
+    if (this.entries.size > this.maxEntries) {
+      for (const [id, pred] of this.entries) {
+        if (this.entries.size <= this.maxEntries) break;
+        if (pred.status !== 'open' && pred.consumedBySleep) {
+          this.entries.delete(id);
+          prunedCount += 1;
+        }
+      }
+    }
+    if (this.entries.size > this.maxEntries) {
+      for (const [id, pred] of this.entries) {
+        if (this.entries.size <= this.maxEntries) break;
+        if (pred.status !== 'open') {
+          this.entries.delete(id);
+          prunedCount += 1;
+        }
+      }
+    }
+    if (this.entries.size > this.maxEntries) {
+      for (const [id] of this.entries) {
+        if (this.entries.size <= this.maxEntries) break;
+        this.entries.delete(id);
+        prunedCount += 1;
+      }
+    }
+
+    let openCount = this.countByStatus('open');
+    if (openCount > this.maxOpen) {
+      for (const [id, pred] of this.entries) {
+        if (openCount <= this.maxOpen) break;
+        if (pred.status === 'open') {
+          this.entries.delete(id);
+          openCount -= 1;
+          prunedCount += 1;
+        }
+      }
+    }
+    return { prunedCount, remaining: this.entries.size };
+  }
+
+  public getStats(): {
+    open: number;
+    confirmed: number;
+    refuted: number;
+    total: number;
+    pendingSleepOutcomes: number;
+    maxEntries: number;
+  } {
     let open = 0;
     let confirmed = 0;
     let refuted = 0;
+    let pendingSleepOutcomes = 0;
     for (const p of this.entries.values()) {
       if (p.status === 'open') open += 1;
-      else if (p.status === 'confirmed') confirmed += 1;
-      else if (p.status === 'refuted') refuted += 1;
+      else {
+        if (p.status === 'confirmed') confirmed += 1;
+        else if (p.status === 'refuted') refuted += 1;
+        if (!p.consumedBySleep) pendingSleepOutcomes += 1;
+      }
     }
-    return { open, confirmed, refuted, total: this.entries.size };
+    return {
+      open,
+      confirmed,
+      refuted,
+      total: this.entries.size,
+      pendingSleepOutcomes,
+      maxEntries: this.maxEntries,
+    };
   }
+}
+
+export interface LedgerRuneDescentBatch {
+  readonly predictions: readonly ConceptPredictionRecord[];
+  readonly outcomes: readonly VerifiedConceptOutcome[];
+  readonly consumedIds: readonly string[];
+}
+
+/**
+ * Translates resolved (confirmed/refuted) ExtrapolationPredictionLedger entries into real
+ * ConceptPredictionRecord + VerifiedConceptOutcome pairs preserving subject, predicate, object,
+ * and predictionKind for runRuneDescentSleepStep.
+ */
+export function buildRuneDescentBatchFromLedger(
+  ledger: ExtrapolationPredictionLedger,
+  options: { readonly limit?: number; readonly step?: number } = {},
+): LedgerRuneDescentBatch {
+  const step = Math.trunc(options.step ?? 1);
+  const resolved = ledger.listPendingSleepOutcomes(options.limit ?? EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT);
+  const predictions: ConceptPredictionRecord[] = [];
+  const outcomes: VerifiedConceptOutcome[] = [];
+  const consumedIds: string[] = [];
+
+  for (const pred of resolved) {
+    const subjKey = toSafeRuneConceptKey(pred.subject);
+    const predKey = toSafeRuneConceptKey(pred.expectedPredicate);
+    const objKey = toSafeRuneConceptKey(pred.expectedObject);
+    const conceptKeys = Array.from(new Set([subjKey, predKey, objKey].filter(Boolean)));
+    if (conceptKeys.length === 0) continue;
+
+    const obsObjKey = toSafeRuneConceptKey(pred.observedObject ?? '');
+    const observedConcepts =
+      pred.status === 'confirmed'
+        ? conceptKeys
+        : Array.from(
+            new Set(
+              (obsObjKey && obsObjKey !== objKey ? [obsObjKey] : [predKey].filter(Boolean)),
+            ),
+          );
+
+    predictions.push({
+      id: pred.id,
+      step,
+      conceptKeys,
+      statedConfidenceMilli: pred.confidenceMilli,
+      tbdSinkMilli: Math.max(50, 1000 - pred.confidenceMilli),
+      sourceTier: pred.source === 'gar' ? 'gar' : pred.source === 'field_fill' ? 'field_fill' : 'report',
+      skuldExploreShareMilli: 150,
+      attentionHash: `sleep:${pred.kind}:${pred.source}`,
+      subject: pred.subject,
+      predicate: pred.expectedPredicate,
+      object: pred.expectedObject,
+      predictionKind: pred.kind,
+    });
+
+    outcomes.push({
+      predictionId: pred.id,
+      observedConcepts,
+      hit: pred.status === 'confirmed',
+      hardVerifier: 'citation_check',
+      citationId: pred.evidenceNote || pred.id,
+      subject: pred.subject,
+      predicate: pred.expectedPredicate,
+      object: pred.observedObject ?? pred.expectedObject,
+      predictionKind: pred.kind,
+    });
+
+    consumedIds.push(pred.id);
+  }
+
+  return { predictions, outcomes, consumedIds };
 }

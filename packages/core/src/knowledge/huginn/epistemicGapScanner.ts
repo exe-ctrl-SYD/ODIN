@@ -50,9 +50,18 @@ export interface UnlinkedMentionGap {
   question: string;
 }
 
+export interface RawUnknownWordGap {
+  word: string;
+  spans: Array<{ cardNuid: string; start: number; end: number }>;
+  mentionCount: number;
+  status: 'provisional' | 'promoted' | 'untracked';
+  cardNuid?: string;
+}
+
 export interface EpistemicGapScanResult {
   missingTemplateFields: MissingTemplateFieldGap[];
   unlinkedMentions: UnlinkedMentionGap[];
+  rawUnknownWords?: RawUnknownWordGap[];
 }
 
 export interface SynsetEnrichmentGap {
@@ -81,6 +90,7 @@ export interface LexicalSeedGapScanResult {
   synsetGaps: SynsetEnrichmentGap[];
   glossClosureGaps: GlossClosureGap[];
   totalUndefinedSeedTokens: number;
+  rawUnknownWords?: RawUnknownWordGap[];
 }
 
 const GAP_SCANNER_STOPWORDS = new Set<string>([
@@ -189,6 +199,8 @@ function isExcludedContainerOrSynthesisCard(card: CoreCardRecord): boolean {
     fields.odin_epistemic_role === 'emergent_thesis' ||
     String(fields.source ?? '').trim().toLowerCase() === 'model' ||
     String(fields.source_tier ?? '').trim().toLowerCase() === 'model' ||
+    (String(fields.provisional_coined ?? '').trim().toLowerCase() === 'true' &&
+      String(fields.status ?? '').trim().toLowerCase() === 'provisional') ||
     Boolean(fields.odin_task_goal)
   ) {
     return true;
@@ -249,6 +261,7 @@ export function scanCardMissingTemplateFields(
       if (card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
         continue;
       }
+      if (isExcludedContainerOrSynthesisCard(card)) continue;
     } else if (isExcludedContainerOrSynthesisCard(card)) {
       continue;
     }
@@ -474,7 +487,7 @@ export function scanUnlinkedCardMentions(
   for (const card of cards) {
     if (out.length >= maxTotal) break;
     if (!card || card.deleted) continue;
-    if (isSystemProtectedCard(card)) continue;
+    if (isSystemProtectedCard(card) || isExcludedContainerOrSynthesisCard(card)) continue;
     if (targetNorm && card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
       continue;
     }
@@ -818,5 +831,170 @@ export function scanLexicalSeedAndGlossGaps(
     synsetGaps: maxSynsetGaps > 0 ? synsetGaps.slice(0, maxSynsetGaps) : [],
     glossClosureGaps,
     totalUndefinedSeedTokens: allTerms.length,
+    rawUnknownWords: scanRawUnknownProseWords(lexicon, cards),
   };
+}
+
+export function scanRawUnknownProseWords(
+  lexicon: YggdrasilLexicalGraph,
+  cards: readonly CoreCardRecord[],
+  options: {
+    maxUnknowns?: number;
+    maxSpansPerWord?: number;
+    includePromoted?: boolean;
+  } = {},
+): RawUnknownWordGap[] {
+  const maxUnknowns = Math.max(1, Math.min(200, Math.round(options.maxUnknowns ?? 50)));
+  const maxSpansPerWord = Math.max(1, Math.min(10, Math.round(options.maxSpansPerWord ?? 5)));
+  const includePromoted = Boolean(options.includePromoted);
+
+  const cardByLowerTitle = new Map<string, { status: 'provisional' | 'promoted'; nuid: string; mentions: number }>();
+  for (const card of cards) {
+    if (!card || card.deleted) continue;
+    if (String(card.fields?.cold_storage ?? '').trim().toLowerCase() === 'true') continue;
+    const titleLow = String(card.title ?? '').trim().toLowerCase();
+    if (!titleLow) continue;
+    const stLow = String(card.fields?.status ?? '').trim().toLowerCase();
+    const isPromoted =
+      stLow === 'asserted' ||
+      String(card.fields?.provisional_promoted ?? '').trim().toLowerCase() === 'true';
+    const isProv =
+      String(card.fields?.provisional_coined ?? '').trim().toLowerCase() === 'true' ||
+      stLow === 'provisional';
+    if (!isPromoted && !isProv) continue;
+    cardByLowerTitle.set(titleLow, {
+      status: isPromoted ? 'promoted' : 'provisional',
+      nuid: card.nuid,
+      mentions: Math.max(1, Math.trunc(Number(card.fields?.mention_count ?? 1))),
+    });
+  }
+
+  const hitsLexicon = (candidate: string): boolean => {
+    if (lexicon.lookupWordProfile(candidate)) return true;
+    const syns = lexicon.lookupSynsetsForWord(candidate);
+    return syns.some((s) => s.status !== 'tbd' && !s.id.endsWith('.part'));
+  };
+
+  const knownCache = Object.create(null) as Record<string, boolean>;
+  const isKnownWord = (word: string): boolean => {
+    if (
+      GAP_SCANNER_STOPWORDS.has(word) ||
+      isReservedSigOrSystemRef(word, { strictUppercaseSig: false })
+    ) {
+      return true;
+    }
+    if (Object.prototype.hasOwnProperty.call(knownCache, word)) {
+      return knownCache[word];
+    }
+    let known = hitsLexicon(word);
+    if (!known && word.length >= 4) {
+      if (word.endsWith('s') && !word.endsWith('ss') && hitsLexicon(word.slice(0, -1))) known = true;
+      else if (word.endsWith('es') && word.length > 4 && (hitsLexicon(word.slice(0, -2)) || hitsLexicon(word.slice(0, -1)))) known = true;
+      else if (word.endsWith('ed') && word.length > 4 && (hitsLexicon(word.slice(0, -2)) || hitsLexicon(word.slice(0, -1)))) known = true;
+      else if (word.endsWith('ing') && word.length > 5 && (hitsLexicon(word.slice(0, -3)) || hitsLexicon(`${word.slice(0, -3)}e`))) known = true;
+    }
+    knownCache[word] = known;
+    return known;
+  };
+
+  const acc = Object.create(null) as Record<string, RawUnknownWordGap>;
+  const order: string[] = [];
+
+  const scanTextWithSpans = (cardNuid: string, text: string, onlyTitleMatch: boolean): void => {
+    const len = Math.min(text.length, 4000);
+    let start = -1;
+    for (let i = 0; i <= len; i += 1) {
+      const code = i < len ? text.charCodeAt(i) : 0;
+      if (isAsciiLetter(code)) {
+        if (start === -1) start = i;
+      } else if (start !== -1) {
+        const wLen = i - start;
+        if (wLen >= 3 && wLen <= 24) {
+          const rawSlice = text.slice(start, i);
+          const isAllLower = rawSlice.charCodeAt(0) >= 97 && rawSlice.charCodeAt(0) <= 122;
+          const low = rawSlice.toLowerCase();
+          const tracked = cardByLowerTitle.get(low);
+          if (tracked) {
+            if (!(tracked.status === 'promoted' && !includePromoted)) {
+              if (!Object.prototype.hasOwnProperty.call(acc, low)) {
+                acc[low] = {
+                  word: low,
+                  spans: [],
+                  mentionCount: 0,
+                  status: tracked.status,
+                  cardNuid: tracked.nuid,
+                };
+                order.push(low);
+              }
+              const entry = acc[low];
+              entry.mentionCount += 1;
+              if (entry.spans.length < maxSpansPerWord) {
+                entry.spans.push({ cardNuid, start, end: i });
+              }
+            }
+          } else if (!onlyTitleMatch && isAllLower && !isKnownWord(low)) {
+            if (!Object.prototype.hasOwnProperty.call(acc, low)) {
+              acc[low] = {
+                word: low,
+                spans: [],
+                mentionCount: 0,
+                status: 'untracked',
+              };
+              order.push(low);
+            }
+            const entry = acc[low];
+            entry.mentionCount += 1;
+            if (entry.spans.length < maxSpansPerWord) {
+              entry.spans.push({ cardNuid, start, end: i });
+            }
+          }
+        }
+        start = -1;
+      }
+    }
+  };
+
+  for (const card of cards) {
+    if (!card || card.deleted) continue;
+    if (String(card.fields?.cold_storage ?? '').trim().toLowerCase() === 'true') continue;
+    if (isSystemProtectedCard(card)) continue;
+    const isProvCard =
+      String(card.fields?.provisional_coined ?? '').trim().toLowerCase() === 'true' &&
+      String(card.fields?.status ?? '').trim().toLowerCase() === 'provisional';
+    if (!isProvCard && isExcludedContainerOrSynthesisCard(card)) continue;
+
+    const title = String(card.title ?? '').trim();
+    if (title && (isProvCard || !/^[A-Z]/.test(title))) {
+      scanTextWithSpans(card.nuid, title, isProvCard);
+    }
+    const content = String(card.content ?? '');
+    if (content) {
+      scanTextWithSpans(card.nuid, content, false);
+    }
+  }
+
+  for (const [titleLow, info] of cardByLowerTitle) {
+    if (info.status === 'promoted' && !includePromoted) continue;
+    if (!Object.prototype.hasOwnProperty.call(acc, titleLow)) {
+      acc[titleLow] = {
+        word: titleLow,
+        spans: [],
+        mentionCount: info.mentions,
+        status: info.status,
+        cardNuid: info.nuid,
+      };
+      order.push(titleLow);
+    } else if (info.mentions > acc[titleLow].mentionCount) {
+      acc[titleLow].mentionCount = info.mentions;
+    }
+  }
+
+  order.sort((a, b) => {
+    const ca = acc[a].mentionCount;
+    const cb = acc[b].mentionCount;
+    if (cb !== ca) return cb - ca;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+
+  return order.slice(0, maxUnknowns).map((w) => acc[w]);
 }

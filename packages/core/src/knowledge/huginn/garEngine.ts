@@ -5,6 +5,7 @@ import { fxSoftmaxMilli, softmaxBin } from '../../kernel/fixedMath';
 import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../../persistence/store';
 import type { BeliefLedger } from '../../cognition/factHistory';
 import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
+import type { ExtrapolationPredictionLedger } from '../../cognition/runeDescent';
 import {
   CORTEX_BASE_EDGE_WEIGHT,
   CORTEX_DORM_SIM,
@@ -140,6 +141,7 @@ export interface GarDecisionOptions {
   readonly rsp?: MetacognitiveRspEngine;
   readonly lexicon?: YggdrasilLexicalGraph;
   readonly beliefLedger?: BeliefLedger;
+  readonly predictionLedger?: ExtrapolationPredictionLedger;
   readonly temperature?: number;
   readonly resolveExternalClue?: (
     tag: string,
@@ -398,6 +400,52 @@ export function runCortexForwardPass(
     if (hit !== undefined && visible[hit]) {
       act[hit] = 1000;
       pinnedSet.add(hit);
+    }
+  }
+
+  // When no seed matched (or seeds is empty), activate visible non-provisional cards so GAR can still pick.
+  if (pinnedSet.size === 0) {
+    const degCount = new Int32Array(allCards.length);
+    for (let i = 0; i < allCards.length; i += 1) {
+      degCount[i] = adjIn[i].length;
+    }
+    const candidates: Array<{ idx: number; clueHits: number; deg: number; assertedBonus: number }> = [];
+    for (let i = 0; i < allCards.length; i += 1) {
+      if (!visible[i]) continue;
+      const c = allCards[i];
+      if (!c || c.nuid === 'ODIN-RUNE-ROOT-FE-SYD') continue;
+      const st = String(c.fields?.status ?? '').trim().toLowerCase();
+      if (st === 'faded') continue;
+      if (String(c.fields?.provisional_coined ?? '').trim().toLowerCase() === 'true' && st === 'provisional') {
+        continue;
+      }
+      if (
+        c.fields?.odin_container_kind === 'source_box' ||
+        c.fields?.odin_container_kind === 'source_passage' ||
+        Boolean(c.fields?.odin_task_goal)
+      ) {
+        continue;
+      }
+      let clueHits = 0;
+      for (const ct of clueSet) {
+        if (cardTags[i].has(ct)) clueHits += 1;
+      }
+      candidates.push({
+        idx: i,
+        clueHits,
+        deg: degCount[i],
+        assertedBonus: st === 'asserted' ? 3 : 0,
+      });
+    }
+    candidates.sort(
+      (a, b) =>
+        b.clueHits - a.clueHits ||
+        b.assertedBonus - a.assertedBonus ||
+        b.deg - a.deg ||
+        deterministicRank(cortex.seed, 0, a.idx) - deterministicRank(cortex.seed, 0, b.idx),
+    );
+    for (const cand of candidates.slice(0, 3)) {
+      act[cand.idx] = cand.clueHits > 0 ? Math.min(950, 600 + cand.clueHits * 150) : 500;
     }
   }
 
@@ -1038,6 +1086,23 @@ export function runRealGraphGarDecision(
   }
 
   const winner = judged[0] ?? null;
+  if (winner && options.predictionLedger) {
+    const seedLabel = String(options.seeds[0] ?? forward.ctx.sig ?? 'gar').trim() || 'gar';
+    const garPredId = options.predictionId
+      ? `pred:gar:${String(options.predictionId).trim()}`
+      : `pred:gar:${forward.ctx.sig}:${winner.outcomeKey}`;
+    options.predictionLedger.recordPrediction({
+      id: garPredId,
+      kind: 'gar_choice',
+      source: 'gar',
+      subject: seedLabel,
+      expectedPredicate: 'gar_pick',
+      expectedObject: winner.outcomeKey,
+      justifyingMentionIds: [winner.outcomeNuid ?? winner.outcomeKey].filter(Boolean),
+      confidenceMilli: clampInt(winner.totalScoreMilli || winner.actMilli || 600, 50, 950),
+      createdTick: world.tick,
+    });
+  }
   if (options.predictionId) {
     cortex.recordPrediction({
       id: options.predictionId,

@@ -591,7 +591,7 @@ export class LoreDatabase {
       const card = world.cards.get(nuid);
       if (card && !card.deleted) {
         if (card.components !== undefined) {
-          entry.components = JSON.parse(JSON.stringify(card.components));
+          entry.components = structuredClone(card.components);
         }
         entry.fields = { ...card.fields };
         entry.version = card.version;
@@ -638,7 +638,7 @@ export class LoreDatabase {
       content: entry.content ?? '',
       fields: { ...(entry.fields ?? {}) },
       ...(entry.fieldMeta ? { fieldMeta: { ...entry.fieldMeta } } : {}),
-      ...(entry.components !== undefined ? { components: JSON.parse(JSON.stringify(entry.components)) } : {}),
+      ...(entry.components !== undefined ? { components: structuredClone(entry.components) } : {}),
       ...(entry.selfUnawareFields ? { selfUnawareFields: [...entry.selfUnawareFields] } : {}),
       ...(entry.boundary ? { boundary: { ...entry.boundary } } : {}),
       parentPlaceNuid: typeof parentRaw === 'string' && parentRaw.trim() ? parentRaw : null,
@@ -714,13 +714,13 @@ export class LoreDatabase {
           world.runtimeTrackers = new Map(
             Array.from(replayed.runtimeTrackers.entries()).map(([k, v]) => [
               k,
-              JSON.parse(JSON.stringify(v)),
+              structuredClone(v),
             ]),
           );
           world.scheduledEvents = new Map(
             Array.from(replayed.scheduledEvents.entries()).map(([k, v]) => [k, { ...v }]),
           );
-          world.runtimeState = JSON.parse(JSON.stringify(replayed.runtimeState));
+          world.runtimeState = structuredClone(replayed.runtimeState);
           world.narrations = replayed.narrations.map((n) => ({
             ...n,
             sourceEventIds: [...n.sourceEventIds],
@@ -730,13 +730,13 @@ export class LoreDatabase {
             const cur = world.cards.get(nuid);
             if (!cur) continue;
             if (rCard.components !== undefined) {
-              cur.components = JSON.parse(JSON.stringify(rCard.components));
+              cur.components = structuredClone(rCard.components);
             }
             if (rCard.templateId !== undefined) {
               cur.templateId = rCard.templateId;
             }
             if (rCard.fieldMeta !== undefined) {
-              cur.fieldMeta = JSON.parse(JSON.stringify(rCard.fieldMeta));
+              cur.fieldMeta = structuredClone(rCard.fieldMeta);
             }
             if (rCard.boundary !== undefined) {
               cur.boundary = { ...rCard.boundary };
@@ -1672,8 +1672,8 @@ export class LoreDatabase {
       deckSlotIndex: data.deckSlotIndex ?? null,
       sourceEntryId: data.sourceEntryId ?? null,
       fields,
-      ...(data.components !== undefined ? { components: JSON.parse(JSON.stringify(data.components)) } : {}),
-      ...(data.fieldMeta !== undefined ? { fieldMeta: JSON.parse(JSON.stringify(data.fieldMeta)) } : {}),
+      ...(data.components !== undefined ? { components: structuredClone(data.components) } : {}),
+      ...(data.fieldMeta !== undefined ? { fieldMeta: structuredClone(data.fieldMeta) } : {}),
       ...(data.selfUnawareFields !== undefined ? { selfUnawareFields: [...data.selfUnawareFields] } : {}),
       ...(data.boundary !== undefined ? { boundary: { ...data.boundary } } : {}),
       version: 1,
@@ -2555,8 +2555,8 @@ export class LoreDatabase {
       ...orig,
       id: undefined,
       title: `${orig.title} (Copy)`,
-      nodes: JSON.parse(JSON.stringify(orig.nodes || [])),
-      edges: JSON.parse(JSON.stringify(orig.edges || [])),
+      nodes: structuredClone(orig.nodes || []),
+      edges: structuredClone(orig.edges || []),
     });
   }
 
@@ -3915,9 +3915,9 @@ export function saveKnowledgeCartridge(
     (a) => Boolean(a && a.aliasNuid && cardNuidSet.has(a.targetNuid)),
   );
 
-  const clonedCards = JSON.parse(JSON.stringify(rawCards)) as CoreCardRecord[];
-  const clonedLinks = JSON.parse(JSON.stringify(filteredLinks)) as CoreLinkRecord[];
-  const clonedAliases = JSON.parse(JSON.stringify(filteredAliases)) as CoreNuidAliasRecord[];
+  const clonedCards = structuredClone(rawCards) as CoreCardRecord[];
+  const clonedLinks = structuredClone(filteredLinks) as CoreLinkRecord[];
+  const clonedAliases = structuredClone(filteredAliases) as CoreNuidAliasRecord[];
 
   const credits = String(input.credits ?? '').trim();
   const sources = deriveCartridgeSources(clonedCards, input.sources, license, credits);
@@ -4107,7 +4107,7 @@ export function mountKnowledgeCartridgeIntoWorld(params: {
       continue;
     }
 
-    const cloned = JSON.parse(JSON.stringify(rawCard)) as CoreCardRecord;
+    const cloned = structuredClone(rawCard) as CoreCardRecord;
     cloned.fields = { ...(cloned.fields ?? {}) };
     cloned.fields.cartridge_id = manifest.id;
     cloned.fields.cartridge_license = manifest.license;
@@ -4156,7 +4156,7 @@ export function mountKnowledgeCartridgeIntoWorld(params: {
     const src = world.cards.get(rawLink.sourceNuid);
     const tgt = world.cards.get(rawLink.targetNuid);
     if (!src || src.deleted || !tgt || tgt.deleted) continue;
-    const clonedLink = JSON.parse(JSON.stringify(rawLink)) as CoreLinkRecord;
+    const clonedLink = structuredClone(rawLink) as CoreLinkRecord;
     world.links.push(clonedLink);
     existingLinkIds.add(clonedLink.id);
     mountedLinkIds.push(clonedLink.id);
@@ -4166,7 +4166,7 @@ export function mountKnowledgeCartridgeIntoWorld(params: {
     if (!rawAlias || !rawAlias.aliasNuid || world.nuidAliases.has(rawAlias.aliasNuid)) continue;
     const targetCard = world.cards.get(rawAlias.targetNuid);
     if (!targetCard || targetCard.deleted) continue;
-    const clonedAlias = JSON.parse(JSON.stringify(rawAlias)) as CoreNuidAliasRecord;
+    const clonedAlias = structuredClone(rawAlias) as CoreNuidAliasRecord;
     world.nuidAliases.set(clonedAlias.aliasNuid, clonedAlias);
     mountedAliasNuids.push(clonedAlias.aliasNuid);
   }

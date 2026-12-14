@@ -38,7 +38,7 @@ export const ALL_NINE_LEXICAL_POS: readonly LexicalPos[] = [
   'DET',
   'INTJ',
 ] as const;
-export type LexicalStatus = 'seed' | 'tbd' | 'verified';
+export type LexicalStatus = 'seed' | 'tbd' | 'provisional' | 'verified';
 
 export function isSeedSynset(node: LexicalSynsetNode | undefined | null): boolean {
   return Boolean(node && (node.status === 'seed' || node.provenance === 'yggdrasil-seed'));
@@ -147,6 +147,7 @@ export interface LexicalAssimilationProposal {
   effects?: string[];
   targetSynsetId?: string;
   mergeIntoSynsetId?: string;
+  reviewed?: boolean;
   overwrite?: boolean;
   materializeMeronymStubs?: boolean;
   actor?: string;
@@ -1511,6 +1512,7 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'roof.n.01', lemma: 'roof', pos: 'NOUN', gloss: 'Upper weatherproofing span crowning a structure.', sig: 'LOC', hypernymId: 'object.n.01', holonymIds: ['structure.n.01'], inflections: ['roofs'] }),
   mkSeed({ id: 'door.n.01', lemma: 'door', pos: 'NOUN', gloss: 'Hinged barrier controlling entry into an interior container.', sig: 'LOC', hypernymId: 'object.n.01', holonymIds: ['structure.n.01'], inflections: ['doors'] }),
   mkSeed({ id: 'foundation.n.01', lemma: 'foundation', pos: 'NOUN', gloss: 'Substructure anchoring a building to bedrock.', sig: 'LOC', hypernymId: 'object.n.01', holonymIds: ['structure.n.01'] }),
+  mkSeed({ id: 'building.n.01', lemma: 'building', pos: 'NOUN', gloss: 'A constructed edifice with walls and a roof enclosing interior space.', sig: 'LOC', hypernymId: 'structure.n.01', inflections: ['buildings'], tags: ['structure', 'edifice'] }),
   mkSeed({
     id: 'settlement.n.01',
     lemma: 'settlement',
@@ -2364,6 +2366,7 @@ export class YggdrasilLexicalGraph {
   private wordCollocations: Record<string, Record<string, number>> = Object.create(null);
   private knownSigCount = 1;
   private closedClassGrammarCache: ClosedClassGrammarSets | null = null;
+  private learningFrozen = false;
 
   public constructor(snapshot?: YggdrasilLexiconSnapshot, options?: { seedless?: boolean }) {
     if (snapshot && snapshot.version === 1 && Array.isArray(snapshot.synsets) && snapshot.synsets.length > 0) {
@@ -3689,7 +3692,14 @@ export class YggdrasilLexicalGraph {
           causalRiskMilli: 0,
           salienceMilli: Math.min(1000, (node.hyponymIds.length + meronyms.length) * 100),
         },
-        epistemicStatus: node.status === 'verified' ? 'verified' : node.status === 'tbd' ? 'tbd' : 'authored',
+        epistemicStatus:
+          node.status === 'verified'
+            ? 'verified'
+            : node.status === 'provisional'
+              ? 'provisional'
+              : node.status === 'tbd'
+                ? 'tbd'
+                : 'authored',
       },
       facets: {
         lexical: {
@@ -4392,7 +4402,10 @@ export class YggdrasilLexicalGraph {
         ...(proposal.hasSurfaceAnchor !== undefined ? { hasSurfaceAnchor: proposal.hasSurfaceAnchor } : {}),
         ...(proposal.preconditions ? { preconditions: dedupeStrings(proposal.preconditions) } : {}),
         ...(proposal.effects ? { effects: dedupeStrings(proposal.effects) } : {}),
-        status: 'verified',
+        status:
+          proposal.reviewed === true || /^creator:/i.test(String(proposal.actor ?? ''))
+            ? 'verified'
+            : 'provisional',
         provenance: proposal.actor ?? 'self-trained-swarm',
       }
       : undefined;
@@ -4437,9 +4450,17 @@ export class YggdrasilLexicalGraph {
     };
   }
 
+  public setLearningFrozen(frozen: boolean): void {
+    this.learningFrozen = Boolean(frozen);
+  }
+
+  public isLearningFrozen(): boolean {
+    return this.learningFrozen;
+  }
+
   /**
    * Commits an approved lexical proposal into the live Yggdrasil Lexical Graph.
-   * Rejects invalid/hallucinated proposals without mutating graph state.
+   * Rejects invalid/hallucinated proposals or frozen-learning writes without mutating graph state.
    */
   public commitLexicalProposal(proposal: LexicalAssimilationProposal): {
     evaluation: LexicalProposalEvaluation;
@@ -4447,6 +4468,41 @@ export class YggdrasilLexicalGraph {
     committedCard?: CoreCardRecord;
     committedLinks?: CoreLinkRecord[];
   } {
+    if (this.learningFrozen) {
+      const reason = 'Learning is frozen (freezeLearning=true); lexicon commits are blocked.';
+      return {
+        evaluation: {
+          ok: false,
+          proposalKind: 'card.create',
+          decision: 'rejected',
+          reasons: [reason],
+          score: {
+            goalScore: 0,
+            safetyScore: 1000,
+            efficiencyScore: 1000,
+            totalScore: 0,
+            verdict: 'failed',
+            reasons: [reason],
+          },
+          proposalRecord: {
+            id: `prop-frozen-${normalizeToken(proposal.lemma) || 'term'}`,
+            kind: 'card.create',
+            status: 'rejected',
+            targetNuid: 'YGG-CPT-FROZEN-FE-REJ',
+            templateId: YGGDRASIL_LEXICAL_TEMPLATE.id,
+            title: proposal.lemma,
+            sig: 'CPT',
+            content: proposal.gloss,
+            tags: [],
+            fields: {},
+            actor: proposal.actor ?? 'agent:yggdrasil-learner',
+            rationale: reason,
+            source: 'yggdrasil-lexical-swarm',
+            tick: 0,
+          },
+        },
+      };
+    }
     const evaluation = this.evaluateLexicalProposal(proposal);
     if (!evaluation.ok || !evaluation.normalizedSynset) {
       return { evaluation };

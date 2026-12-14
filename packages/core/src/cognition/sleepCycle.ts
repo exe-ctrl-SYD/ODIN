@@ -163,6 +163,52 @@ export const DEFAULT_SLEEP_CYCLE_CONFIG: SleepCycleConfig = {
   },
 };
 
+export const PROVISIONAL_PROMOTION_THRESHOLD = 3;
+export const PROVISIONAL_MIN_SUPPORT_SOURCES = 2;
+export const PROVISIONAL_CARD_CAP = 64;
+export const PROVISIONAL_EMPTY_SLEEP_DECAY = 1;
+
+export function isProvisionalCoinedCard(card: CoreCardRecord | null | undefined): boolean {
+  if (!card || card.deleted || isColdStorageCard(card)) return false;
+  return (
+    String(card.fields?.provisional_coined ?? '').trim().toLowerCase() === 'true' &&
+    String(card.fields?.status ?? '').trim().toLowerCase() === 'provisional'
+  );
+}
+
+function listIndependentSourcesForCard(card: CoreCardRecord): string[] {
+  const unique = new Set<string>();
+  const rawInd = String(card.fields?.independent_sources ?? '').trim();
+  if (rawInd && !/^\d+$/.test(rawInd)) {
+    for (const part of rawInd.split('|')) {
+      const clean = part.trim();
+      if (clean && !/^\d+$/.test(clean)) {
+        unique.add(canonicalIndependentSourceId(clean, clean));
+      }
+    }
+  }
+  if (unique.size === 0) {
+    for (const d of listCardSourceDocs(card)) {
+      const cid = canonicalIndependentSourceId(d);
+      if (cid) unique.add(cid);
+    }
+  }
+  return Array.from(unique);
+}
+
+export function countsAsCanonSupport(card: CoreCardRecord | null | undefined): boolean {
+  if (!card || card.deleted || isColdStorageCard(card)) return false;
+  const st = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (st === 'faded' || st === 'disputed') return false;
+  if (isProvisionalCoinedCard(card)) {
+    return false;
+  }
+  if (st === 'provisional' && String(card.fields?.source ?? '').trim().toLowerCase() === 'model') {
+    return listIndependentSourcesForCard(card).length >= PROVISIONAL_MIN_SUPPORT_SOURCES;
+  }
+  return true;
+}
+
 export interface AdaptiveScheduleInput {
   world: CoreWorldState;
   activeWhispersCount?: number;
@@ -257,6 +303,7 @@ export interface SleepCycleStepInput {
   situationalCortex?: SituationalCortex;
   cortexVerifierReveals?: readonly CortexVerifierReveal[];
   cortexDryRun?: boolean;
+  learningFrozen?: boolean;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -264,6 +311,86 @@ export interface SleepCycleStepInput {
     stage?: 'bayes' | 'query';
     declaredNodeIds?: readonly string[];
   }>;
+}
+
+export interface SigFlipRecord {
+  nuid: string;
+  title: string;
+  prevSig: string;
+  nextSig: string;
+  reason: string;
+  tick: number;
+  migratedFieldsCount: number;
+}
+
+export function migrateCardFieldsForSig(
+  prevFields: Readonly<Record<string, unknown>> | undefined,
+  prevSig: string,
+  nextSig: string,
+  title: string,
+  content: string,
+  tick = 0,
+): { fields: Record<string, string | number | boolean | string[]>; migratedCount: number } {
+  const out: Record<string, string | number | boolean | string[]> = {};
+  let migratedCount = 0;
+  if (prevFields) {
+    for (const [k, v] of Object.entries(prevFields)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || Array.isArray(v)) {
+        out[k] = v;
+      }
+    }
+  }
+  const cleanTitle = String(title ?? out.name ?? '').trim();
+  const cleanContent = String(content ?? out.description ?? '').trim();
+  if (!out.name && cleanTitle) out.name = cleanTitle;
+  const prevPrefix = `${String(prevSig || 'CPT').trim().toLowerCase()}_`;
+  const nextUpper = String(nextSig || 'CPT').trim().toUpperCase();
+  const nextPrefix = `${nextUpper.toLowerCase()}_`;
+
+  if (nextUpper === 'CHA') {
+    if (!out.cha_character_s_full_name && cleanTitle) {
+      out.cha_character_s_full_name = String(out.loc_location_name ?? out.fac_faction_name ?? cleanTitle);
+      migratedCount += 1;
+    }
+    if (!out.cha_background_history && cleanContent) {
+      out.cha_background_history = String(out.loc_terrain_geography ?? cleanContent);
+      migratedCount += 1;
+    }
+  } else if (nextUpper === 'LOC' || nextUpper === 'REG') {
+    if (!out.loc_location_name && cleanTitle) {
+      out.loc_location_name = String(out.cha_character_s_full_name ?? cleanTitle);
+      migratedCount += 1;
+    }
+    if (!out.loc_terrain_geography && cleanContent) {
+      out.loc_terrain_geography = String(out.cha_background_history ?? cleanContent);
+      migratedCount += 1;
+    }
+  } else if (nextUpper === 'FAC') {
+    if (!out.fac_faction_name && cleanTitle) {
+      out.fac_faction_name = String(out.loc_location_name ?? cleanTitle);
+      migratedCount += 1;
+    }
+  }
+
+  for (const [k, v] of Object.entries(out)) {
+    if (!k.startsWith(prevPrefix)) continue;
+    const suffix = k.slice(prevPrefix.length);
+    if (suffix === 'name' || suffix === 'location_name' || suffix === 'description') {
+      const targetKey = `${nextPrefix}${suffix}`;
+      if (!Object.prototype.hasOwnProperty.call(out, targetKey)) {
+        out[targetKey] = v;
+        migratedCount += 1;
+      }
+    }
+  }
+
+  const prevHist = String(out.sig_flip_history ?? '').trim();
+  const entry = `${String(prevSig).toUpperCase()}->${nextUpper}@t${Math.trunc(tick)}`;
+  out.sig_flip_history = prevHist ? `${prevHist} | ${entry}` : entry;
+  const prevCount = Math.max(0, Math.trunc(Number(out.sig_flip_count ?? 0) || 0));
+  out.sig_flip_count = String(prevCount + 1);
+  return { fields: out, migratedCount };
 }
 
 export interface SleepCycleStepSummary {
@@ -280,6 +407,7 @@ export interface SleepCycleStepSummary {
   immuneBlocked: number;
   reconcilerApplied: number;
   contradictionsDetected: number;
+  sigFlipLog: SigFlipRecord[];
   byJob: Record<SleepJobKind, number>;
 }
 
@@ -702,6 +830,7 @@ export function collectSleepDirtySet(params: {
     for (const nuid of ch.retiredNuids ?? []) {
       if (nuid) dirtySet.add(nuid);
     }
+    const touched = new Set(ch.touchedKeys ?? []);
     for (const cd of ch.cardDiffs ?? []) {
       if (!cd?.nuid) continue;
       dirtySet.add(cd.nuid);
@@ -709,6 +838,8 @@ export function collectSleepDirtySet(params: {
       const after = cd.cardAfter;
       if (
         !before ||
+        touched.has(`card:content:${cd.nuid}`) ||
+        touched.has(`card:title:${cd.nuid}`) ||
         (after && (before.content !== after.content || before.title !== after.title))
       ) {
         hasProseMutation = true;
@@ -1178,6 +1309,19 @@ export function evaluateSleepImmuneGate(
       const activeLinks = world.links.filter(
         (l) => l.sourceNuid === card.nuid || l.targetNuid === card.nuid,
       ).length;
+      if (isProvisionalCoinedCard(card)) {
+        const indSources = listIndependentSourcesForCard(card);
+        const provScore = Math.max(0, Math.trunc(Number(card.fields?.provisional_score ?? 1)));
+        if (indSources.length < PROVISIONAL_MIN_SUPPORT_SOURCES) {
+          reasons.push(
+            `Provisional card "${card.title}" requires at least ${PROVISIONAL_MIN_SUPPORT_SOURCES} independent sources before promotion (has ${indSources.length}).`,
+          );
+        } else if (card.fields?.provisional_score !== undefined && provScore < PROVISIONAL_PROMOTION_THRESHOLD) {
+          reasons.push(
+            `Provisional card "${card.title}" score ${provScore} is below promotion threshold ${PROVISIONAL_PROMOTION_THRESHOLD}.`,
+          );
+        }
+      }
       const grounded =
         docs.length >= 2 ||
         (docs.length >= 1 && (hasSpan || prose.length >= 25 || activeLinks >= 1));
@@ -1487,6 +1631,7 @@ function createEmptySummary(): SleepCycleStepSummary {
     immuneBlocked: 0,
     reconcilerApplied: 0,
     contradictionsDetected: 0,
+    sigFlipLog: [],
     byJob: {
       build_context: 0,
       link_ideas: 0,
@@ -3292,7 +3437,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   // Apply deferred SIG reclassifications after link discovery, capped so re-SIGs never crowd out links.
   let reconResigCount = 0;
   const reconResigCap = Math.max(2, Math.floor(actionBudget / 3));
-  for (const rp of deferredReclassifyProposals) {
+  for (const rp of input.learningFrozen ? [] : deferredReclassifyProposals) {
     if (canApply && (remainingBudget <= 0 || reconResigCount >= reconResigCap)) break;
     if (!canApply && job4Staged >= maxStagedPerStage) break;
     const targetCard = world.cards.get(rp.targetCardNuid!);
@@ -3315,17 +3460,37 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       },
       () => {
         const nextSig = resolveSigil(rp.payload.nextSig!);
+        const prevSig = String(targetCard?.sig || targetCard?.type || 'CPT').trim().toUpperCase();
+        const migrated = migrateCardFieldsForSig(
+          targetCard?.fields,
+          prevSig,
+          nextSig,
+          targetCard?.title ?? rp.targetTitle,
+          targetCard?.content ?? '',
+          world.tick,
+        );
         engine.commands.card.update({
           worldId,
           actor: observer,
           nuid: rp.targetCardNuid!,
           batchId: batchId!,
           mode: 'discovery',
+          replaceFields: true,
           patch: {
             sig: nextSig,
             type: nextSig,
+            fields: migrated.fields,
             ...(rp.payload.nextTemplateId ? { templateId: rp.payload.nextTemplateId } : {}),
           },
+        });
+        summary.sigFlipLog.push({
+          nuid: rp.targetCardNuid!,
+          title: targetCard?.title ?? rp.targetTitle,
+          prevSig,
+          nextSig,
+          reason: rp.summary,
+          tick: world.tick,
+          migratedFieldsCount: migrated.migratedCount,
         });
         summary.reconcilerApplied += 1;
         return true;
@@ -3353,6 +3518,114 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     if (!freshCard || freshCard.deleted || isColdStorageCard(freshCard)) continue;
     const currentConf = parseConfidenceMilli(freshCard);
     const currentStatus = String(freshCard.fields?.status ?? 'provisional').trim().toLowerCase();
+
+    if (isProvisionalCoinedCard(freshCard)) {
+      const provScore = Math.max(0, Math.trunc(Number(freshCard.fields?.provisional_score ?? 1)));
+      const indSources = listIndependentSourcesForCard(freshCard);
+      const isModelOrig =
+        String(freshCard.fields?.source ?? '').trim().toLowerCase() === 'model' ||
+        String(freshCard.fields?.source_tier ?? '').trim().toLowerCase() === 'model';
+      if (
+        !input.learningFrozen &&
+        !isModelOrig &&
+        provScore >= PROVISIONAL_PROMOTION_THRESHOLD &&
+        indSources.length >= PROVISIONAL_MIN_SUPPORT_SOURCES
+      ) {
+        const promotedConf = Math.max(850, currentConf);
+        tryApply(
+          {
+            id: `prov-promote:${freshCard.nuid}:c${cycleNumber}`,
+            job: 'revise_confidence',
+            confidenceMilli: promotedConf,
+            summary: `Promote provisional coined word "${freshCard.title}" (${indSources.length} independent sources, score=${provScore})`,
+            targetNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'promote_asserted',
+            targetNuid: freshCard.nuid,
+            sourceOrigin: 'rule',
+            nextStatus: 'asserted',
+          },
+          () => {
+            engine.commands.card.update({
+              worldId,
+              actor: observer,
+              nuid: freshCard.nuid,
+              batchId: batchId!,
+              mode: 'discovery',
+              patch: {
+                fields: {
+                  status: 'asserted',
+                  provisional_coined: 'false',
+                  provisional_promoted: 'true',
+                  confidence_milli: String(promotedConf),
+                  independent_sources: String(indSources.length),
+                },
+              },
+            });
+            summary.confidenceRevisedUp += 1;
+            summary.promotedToAsserted += 1;
+            stepDirtyNuids.add(freshCard.nuid);
+            return true;
+          },
+        );
+      } else if (!input.learningFrozen) {
+        const nextScore = Math.max(0, provScore - PROVISIONAL_EMPTY_SLEEP_DECAY);
+        const faded = nextScore <= 0;
+        tryApply(
+          {
+            id: `prov-decay:${freshCard.nuid}:c${cycleNumber}`,
+            job: 'revise_confidence',
+            confidenceMilli: faded ? 120 : Math.max(150, currentConf - 100),
+            summary: faded
+              ? `Fade uncorroborated provisional card "${freshCard.title}" (empty sleep decay)`
+              : `Decay provisional card "${freshCard.title}" score ${provScore} -> ${nextScore}`,
+            targetNuid: freshCard.nuid,
+            safeToAutoApply: true,
+          },
+          {
+            action: 'revise_confidence',
+            targetNuid: freshCard.nuid,
+            sourceOrigin: 'rule',
+            nextStatus: faded ? 'faded' : 'provisional',
+          },
+          () => {
+            engine.commands.card.update({
+              worldId,
+              actor: observer,
+              nuid: freshCard.nuid,
+              batchId: batchId!,
+              mode: 'discovery',
+              patch: {
+                fields: {
+                  provisional_score: String(nextScore),
+                  ...(faded
+                    ? {
+                        status: 'faded',
+                        provisional_coined: 'false',
+                        cold_storage: 'true',
+                        cold_reason: 'provisional_faded_empty_sleep',
+                        cold_retired_at_tick: String(world.tick),
+                        confidence_milli: '120',
+                      }
+                    : {
+                        confidence_milli: String(Math.max(150, currentConf - 100)),
+                      }),
+                },
+              },
+            });
+            summary.confidenceRevisedDown += 1;
+            if (faded) summary.coldStored += 1;
+            stepDirtyNuids.add(freshCard.nuid);
+            return true;
+          },
+        );
+      }
+      if (!canApply) job5Staged += 1;
+      continue;
+    }
+
     const docs = listCardSourceDocs(freshCard);
     const uniqueDocMap = new Map<string, string>();
     for (const d of docs) {
@@ -3476,6 +3749,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         rationale = `source_weight(sources=${independentCount},tier=${nextTier})`;
       }
       if (
+        !input.learningFrozen &&
         nextConf >= 850 &&
         currentStatus === 'provisional' &&
         combined.hasNonModelSupport &&

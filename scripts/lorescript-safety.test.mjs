@@ -98,7 +98,9 @@ test('failed LoreScript writes nothing, and speculative scopes stay off canon un
   const okEdges = compileLoreScriptProgram(`---\nlorescript: "5.0"\n---\n${edgeSource}`);
   assert.equal(okEdges.ok, true);
   const speculative = planLoreScriptCanonCommit(okEdges, { speculative: true });
-  assert.equal(speculative.writeEdges, true);
+  // Step 4 cross-cutting guard (commitPolicy.ts:57): speculative LoreScript must not write canon edges directly
+  assert.equal(speculative.writeEdges, false);
+  assert.equal(speculative.stageEdgesOnFork, true);
   assert.equal(speculative.writeScopes, false);
   assert.equal(speculative.writeConcepts, false);
   const direct = planLoreScriptCanonCommit(okEdges, { speculative: false });

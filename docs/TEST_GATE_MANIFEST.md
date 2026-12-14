@@ -1,0 +1,130 @@
+# Odin Test Gate Manifest (`scripts/*.test.mjs`)
+
+**Created:** Step 0 (`fix/textacy-brief`, base commit `93f3837`)  
+**Policy:** Every test file in `scripts/` must be explicitly accounted for with an inclusion/exclusion reason.  
+*(Note: `test:core` separately runs `packages/core/scripts/purity-guard.test.mjs` and `packages/core/scripts/core-engine.test.mjs`.)*
+
+---
+
+## 1. Frozen Gate (`npm run test:odin` — 30 Files: 30 Active, 0 Skipped)
+
+| # | File | Tests | Loopback HTTP | Status | Reason |
+|---|---|---:|:---:|---|---|
+| 1 | `odin.test.mjs` | 39 | Yes | Active | Core kernel, FactArena, Huginn/Muninn, Knowledge Map & baseline integration tests (timing asserts replaced with replay bounds) |
+| 2 | `lorescript-safety.test.mjs` | 9 | No | Active | LoreScript v5 parser, fixed-point math & `[TBD]` coercion safety |
+| 3 | `ingestion-provenance.test.mjs` | 6 | No | Active | Chunked prose coverage, Unicode name folding, Monte Cristo baseline & provenance |
+| 4 | `ingest-tightening.test.mjs` | 5 | Yes | Active | Sentence boundary tightening & narrator `I` separation |
+| 5 | `research-papers-identity.test.mjs` | 4 | Yes | Active | Academic PDF hygiene & cross-document entity identity |
+| 6 | `act-norn-registry.test.mjs` | 6 | No | Active | `@ACT` compilation, validation & Norn registration |
+| 7 | `sleep-cycle.test.mjs` | 5 | Yes | Active | Adaptive 5-job sleep cycle, compounding & cold-storage roundtrip |
+| 8 | `language-discovery-cold-storage.test.mjs` | 3 | No | Active | 9-POS taxonomy discovery & formal cold storage |
+| 9 | `odin-benchmarks.test.mjs` | 7 | No | Active | Deterministic benchmark API contract verification |
+| 10 | `dstar-rsp-gameai.test.mjs` | 4 | No | Active | Incremental D* Lite, RSP chemistry, smart objects & SO-ISMCTS |
+| 11 | `valkyrie-duties.test.mjs` | 2 | Yes | Active | Valkyrie squad duties & Observatory concept staging |
+| 12 | `task-tournament.test.mjs` | 3 | Yes | Active | Generality proof, source box hygiene & task lifecycle |
+| 13 | `ingest-legitimacy.test.mjs` | 5 | Yes | Active | Domain pack defaults & axis preservation without duplicates |
+| 14 | `sleep-anti-spiral.test.mjs` | 5 | Yes | Active | Sleep immune gate & hallucination rejection |
+| 15 | `working-desk-attention.test.mjs` | 4 | No | Active | Working Desk fixed-point softmax, RSP coupling & Top-K slicing |
+| 16 | `norn-smart-actions.test.mjs` | 5 | No | Active | Norn GOAP action chaining & smart-object selection |
+| 17 | `provable-lorescript.test.mjs` | 4 | No | Active | LoreScript Promise Book, commit policy & verification |
+| 18 | `rune-descent-calibration.test.mjs` | 2 | No | Active | ConceptHabitOverlay & calibration score convergence |
+| 19 | `ymir-organ.test.mjs` | 3 | Yes | Active | Ymir FSM hand trace, dual queue secrecy & HTTP endpoints |
+| 20 | `situational-cortex-gar.test.mjs` | 4 | Yes | Active | Situational Cortex learning, OOD damping, GAR 5-stage loop & Promise checks |
+| 21 | `relationship-extraction.test.mjs` | 3 | No | Active | Equipment/architecture/biology triples, axis classification & non-reparenting |
+| 22 | `cognitive-concepts.test.mjs` | 4 | No | Active | Inward-lookup-first, ExtrapolationLedger, `salience_attention`, OpCatalogue, EvidencePacket |
+| 23 | `tag-actions-wiring.test.mjs` | 3 | Yes | Active | 18+ Tag Behavior Trees, link affordances, Ymir persistence & Observatory parity |
+| 24 | `grammar-synset.test.mjs` | 5 | No | **Added in Step 0** | Core closed-class grammar synset completeness & Textacy POS precedence |
+| 25 | `domain-pack.test.mjs` | 4 | Yes | **Added in Step 0** | Science vs. world-building domain-pack routing & Observatory ingest |
+| 26 | `textacy-regression.test.mjs` | 6 | No | **Active (Step 1 Green)** | Step 1 acceptance: 20 plain English contraction/possessive/`building`/causal/*trading* sentences |
+| 27 | `sleep-memory-step2.test.mjs` | 4 | Yes | **Active (Step 2 Green)** | Step 2 memory-crash gate: non-cloning `journal.count()`, frozen payloads, `cardAfter=null` updates, 350-card sleep RAM/hash, `78 MB` guard |
+| 28 | `inward-lookup-step3.test.mjs` | 3 | Yes | **Added in Step 3** | Step 3 memory-first gate: coined card lookup with 0 LM calls, multi-word learn, passage-grounded LM prompts, empty-body `/api/learn-concept`, offline field fill |
+| 29 | `textacy-unknowns-ledger.test.mjs` | 8 | Yes | **Active (Step 4 & Step 5 Green)** | Step 4 live extrapolation ledger + Step 5 provisional coined cards, neighbor-slot POS tagging, raw unknown gap scanner & `freezeLearning(true)` sleep/ingest guards |
+| 30 | `textacy-verb-sig.test.mjs` | 4 | No | **Active (Step 6 Green)** | Step 6 acceptance: 30 misleading names verb-vote SIG (`30/30`) vs name-only (`16/30`) & most-common (`15/30`) baselines, world-pack body guard, re-SIG hysteresis/migration/`sigFlipLog`/`odin_sig_locked`, `category_guess` vs `is_a` separation |
+
+---
+
+## 2. Extended Suite (`npm run test:odin:extended` — 23 Deferred Test Files)
+
+These 23 existing files are registered in `test:odin:extended` (never orphaned) and deferred from the per-step `test:odin` Frozen Gate in Step 0 for the stated reasons below (several also contain timing assertions flagged for follow-up cleanup):
+
+| # | File | Tests | Loopback HTTP | Reason for Deferral from Core Step Gate |
+|---|---|---:|:---:|---|
+| 1 | `belief-ledger.test.mjs` | 3 | Yes | Independent-source weighting regression; absorb after Step 2 RAM/sleep stabilization |
+| 2 | `card-affordances.test.mjs` | 2 | Yes | Superseded in part by `tag-actions-wiring.test.mjs` & `norn-smart-actions.test.mjs`; absorb in P0 consolidation |
+| 3 | `cartridge-mount.test.mjs` | 2 | Yes | Disk cartridge mount/unmount E2E; heavy I/O best run in extended Observatory gate |
+| 4 | `chat-abstain.test.mjs` | 3 | Yes | Chat abstention guard; target for Step 3 convergence |
+| 5 | `chat-loop.test.mjs` | 5 | Yes | Full multi-turn chat loop; target for Step 3 convergence |
+| 6 | `chat-tools.test.mjs` | 1 | Yes | Observatory chat tool dispatching; covered partially by `tag-actions-wiring.test.mjs` (`catalogue_op`) |
+| 7 | `heartbeat-core.test.mjs` | 2 | Yes | Contains 3 timing assertions (`elapsedMs < 1000`); scheduler latency test separated from deterministic gate |
+| 8 | `incremental-sleep.test.mjs` | 4 | Yes | Contains relative timing assertion (`incMs < fullMs`); verify deterministically alongside Step 2 |
+| 9 | `ingest-cleanup.test.mjs` | 3 | Yes | Ingest rollback & plural cleanup; candidate to merge into core gate post-Step 1 |
+| 10 | `knowledge-first-ui.test.mjs` | 1 | Yes | UI landing-route & lean `/api/state` check; belongs in Observatory UI suite |
+| 11 | `live-graph.test.mjs` | 2 | Yes | Contains timing assertion (`elapsedMs < 2000`); SSE graph streaming test |
+| 12 | `neuro-cognitive-lm-bridge.test.mjs` | 2 | Yes | Propose-Verify-Refine mock LM flow; candidate to merge with Step 3 tests |
+| 13 | `norn-learning.test.mjs` | 4 | Yes | Gap working-memory & learning stages; complements `norn-smart-actions.test.mjs` |
+| 14 | `odin-v1-hardening.test.mjs` | 8 | No | Atomic write, security & O(V+E) hardening checks; pure Node checks candidate for core gate |
+| 15 | `responsiveness.test.mjs` | 1 | Yes | Contains 3 latency assertions (`elapsedMs < 1000`, `stopSettleMs < 2000`); non-deterministic under CPU load |
+| 16 | `sleep-goap-telemetry.test.mjs` | 3 | Yes | Sleep GOAP telemetry log assertions; target for Step 2 verification |
+| 17 | `sleep-honesty.test.mjs` | 2 | Yes | Contains timing assertion (`elapsedMs < 2000`); progress counter honesty check |
+| 18 | `sleep-real-work.test.mjs` | 3 | Yes | Contains timing assertion (`ms < 2500`); 10k-card sweep perf check |
+| 19 | `sleep-stability-blobstore.test.mjs` | 1 | Yes | Cold blobstore offload regression; target for Step 2 RAM gate |
+| 20 | `synset-lock.test.mjs` | 3 | Yes | Proprioception seed-lock validation; overlaps `grammar-synset.test.mjs` checks |
+| 21 | `task-modes-queue.test.mjs` | 1 | Yes | Task queue concurrency; belongs in Observatory UI/worker extended suite |
+| 22 | `tracery-questions.test.mjs` | 3 | Yes | Connected-only Tracery curiosity question grammar |
+| 23 | `valkyrie-squad-board.test.mjs` | 3 | Yes | Squad board claim integration; overlaps `dstar-rsp-gameai.test.mjs` |
+
+---
+
+## 3. Practice-World Seal & Dump Verification
+
+- **Dump CLI Harness:** `scripts/practice-world-dump.mjs` (`--prose <path> [--seal <SEAL.md>] [--out <dump.json>]`). Refuses to open any file named `key.md`.
+- **Expected `prose.md` SHA-256 (per `textacy-fix-brief.md`):** `88634049688dd8dde0dfa980c11894a3e2ac172a3a75535522ea402268b042cc` *(not yet present locally; awaiting sealed drop from Void R&D in Drive)*.
+
+---
+
+## 4. Step 0 Baseline Replay Hashes & Counts
+
+*Captured after Step 0 edits on branch `fix/textacy-brief`:*
+- **Core Purity Guard (`node packages/core/scripts/purity-guard.mjs`):** `core purity guard: 153 files ok` (`purity-guard.test.mjs`: `3/3` passed)
+- **Frozen Gate (`npm run test:odin`):** `144` passed, `0` failed, `3` explicitly step-gated scaffolds (`147` total tests across `28` test files)
+- **Unified Core Stress Deterministic Bounds (`odin.test.mjs`):** `iterationsRun=200`, `treeNodesUsed=10`, `heapUsed=48.98 MB` (under 64 MB threshold inside 96 MB V8 heap)
+- **Seeded Baseline Replay Hashes:** `canonHash=7824d718f617750b9cb947b22e1604a05aefdfd564732d8fa83f0a098e4611c9`, `ymirReplayHash=d0e79267`
+
+## 5. Step 2 Memory Measurement & Frozen Gate Results
+
+*350-card + 70-whisper + 1 sleep cycle seeded benchmark under `--max-old-space-size=96 --max-semi-space-size=2`:*
+- **Pre-Step-2 Baseline:** `heapBeforeSleepMB = 32.83 MB`, `sleepElapsedMs = 314.4 ms`, `canonicalHash = 05e6cdd87ddbbe3dae3258c6b19efd11c6501aa4e68d13c44bc9a734f6188ffa`
+- **Post-Step-2 Measurement (`node -e` parity run):** `heapBeforeSleepMB = 30.77 MB` (`-2.06 MB`), `sleepElapsedMs = 318.5 ms`, `canonicalHash = 05e6cdd87ddbbe3dae3258c6b19efd11c6501aa4e68d13c44bc9a734f6188ffa`
+- **Post-Step-2 `sleep-memory-step2.test.mjs` (full 2-replay deterministic sleep test):** `heapUsed=40.16 MB`, `rss=100.06 MB`, `sleep=321.65 ms`, `canonicalHash = 64f89b24787817c44bb6644f3999adaebcc62c7c118de3a6ee8ef744dadee87e` (deterministic across replay & matches pre-sleep)
+- **Step 2 Frozen Gate (`npm run test:odin`):** `154` passed, `0` failed, `2` future scaffolds skipped (`156` tests across `29` test files, `65.16s`)
+- **Deep Clones Eliminated:** `0` `JSON.parse(JSON.stringify(...))` calls remain in `packages/core/src`, `packages/core-store-json/src`, or `packages/swarm/src`
+
+## 6. Step 3 Memory-First Lookup & Frozen Gate Results
+
+- **Core Purity Guard (`node packages/core/scripts/purity-guard.mjs`):** `core purity guard: 153 files ok` (`purity-guard.test.mjs`: `3/3` passed)
+- **Step 3 Targeted Tests (`inward-lookup-step3.test.mjs`, `chat-abstain.test.mjs`, `cognitive-concepts.test.mjs`, `task-tournament.test.mjs`, `sleep-anti-spiral.test.mjs`):** `18` passed, `0` failed (`6.06s`)
+- **Step 3 Frozen Gate (`npm run test:odin`):** `157` passed, `0` failed, `2` future scaffolds skipped (`159` tests across `30` test files, `72.55s`)
+- **Observatory Integrity (`node --check apps/observatory/server.mjs` & `git diff --stat`):** exit code `0`, `472 insertions/deletions` (`+383/-89`), zero IDE truncation
+
+## 7. Step 4 Live Prediction Loop & Frozen Gate Results
+
+- **Core Purity Guard (`node packages/core/scripts/purity-guard.mjs`):** `core purity guard: 153 files ok` (`purity-guard.test.mjs`: `3/3` passed)
+- **Step 4 Targeted Tests (`textacy-unknowns-ledger.test.mjs`, `lorescript-safety.test.mjs`, `cognitive-concepts.test.mjs`, `rune-descent-calibration.test.mjs`, `situational-cortex-gar.test.mjs`):** `23` passed, `0` failed, `1` Step 5 placeholder skipped (`2.77s`)
+- **Step 4 Frozen Gate (`npm run test:odin`):** `161` passed, `0` failed, `2` future scaffolds skipped (`163` tests across `30` test files, `70.05s`)
+- **Practice-World Dump CLI (`scripts/practice-world-dump.mjs --split-half`):** verified split-half dump generation (`sha256=f6423c0f...`, `sentences=4`) and clean refusal on `--prose .../key.md`
+- **Observatory Integrity (`node --check apps/observatory/server.mjs` & `git diff --stat`):** exit code `0`, `765` insertions/deletions (`+640/-125`)
+
+## 8. Step 5 Provisional Cards, Coined Nouns & Frozen Gate Results
+
+- **Core Purity Guard (`node packages/core/scripts/purity-guard.mjs`):** `core purity guard: 153 files ok` (`purity-guard.test.mjs`: `3/3` passed)
+- **Step 5 Targeted 96 MB Heap Suite (`textacy-unknowns-ledger.test.mjs`, `language-discovery-cold-storage.test.mjs`, `sleep-memory-step2.test.mjs`, `sleep-cycle.test.mjs`, `situational-cortex-gar.test.mjs`, `ymir-organ.test.mjs`, `textacy-regression.test.mjs`):** `33` passed, `0` failed (`4.43s`)
+- **Step 5 Frozen Gate (`npm run test:odin`):** `165` passed, `0` failed, `1` future scaffold skipped (`textacy-verb-sig.test.mjs`; `166` total tests across `30` files, `70.40s`)
+- **Observatory Integrity (`node --check apps/observatory/server.mjs` & `git diff --stat`):** exit code `0`, `+836/-129` (`apps/observatory/server.mjs`), `0` `JSON.parse(JSON.stringify(` deep clones in `core`/`core-store-json`/`swarm`
+
+## 9. Step 6 Verb Votes on SIG & Final Frozen Gate Results
+
+- **Core Purity Guard (`node packages/core/scripts/purity-guard.mjs`):** `core purity guard: 153 files ok` (`purity-guard.test.mjs`: `3/3` passed)
+- **Step 6 30 Misleading Names Benchmark (`textacy-verb-sig.test.mjs`):** `verbVote = 30/30` vs `nameOnly = 16/30` and `mostCommon = 15/30`
+- **Step 6 Targeted 96 MB Heap Suite (`textacy-verb-sig.test.mjs`, `textacy-regression.test.mjs`, `textacy-unknowns-ledger.test.mjs`, `sleep-cycle.test.mjs`, `ingest-tightening.test.mjs`, `domain-pack.test.mjs`):** `32` passed, `0` failed (`4.40s`)
+- **Step 6 Final Frozen Gate (`npm run test:odin`):** `169` passed, `0` failed, `0` skipped (`169` total tests across all `30` active files, `72.71s`)
+- **Package Builds & Observatory Check:** `build:core`, `build:store`, `build:play`, `build:linguistics`, `build:swarm`, and `node --check apps/observatory/server.mjs` all exit `0`

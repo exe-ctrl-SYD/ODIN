@@ -3,11 +3,15 @@
 
 import {
   ALL_NINE_LEXICAL_POS,
+  ANIMATE_AGENT_VERBS,
+  INANIMATE_PHYSICAL_VERBS,
   SCIENCE_CATEGORY_SCHEMA,
+  STRONG_VISCERAL_ANIMATE_VERBS,
   classifyEntitySig,
   clusterPersonalNames,
   createBlankYggdrasilLexicon,
   entityIdentityKey,
+  evaluateVerbRolesForSig,
   extractContextCues,
   extractEntryFlags,
   foldEntityName,
@@ -26,6 +30,7 @@ import {
   type ClosedClassGrammarSets,
   type DomainPackId,
   type EntityMergeReason,
+  type EntityVerbRole,
   type LexicalPos,
   type SigAffinityScore,
   type YggdrasilLexicalGraph,
@@ -199,6 +204,15 @@ export interface TextacyTaxonomicAssertion {
   sentence: string;
 }
 
+export interface TextacyCoinedUnknownNoun {
+  word: string;
+  count: number;
+  inferredSlot: 'det_noun' | 'verb_noun_det' | 'svo_role';
+  sampleSentence: string;
+  spanStart: number;
+  spanEnd: number;
+}
+
 export interface TextacyProseAnalysis {
   engine: 'textacy-linguistic-v1';
   sentenceCount: number;
@@ -221,6 +235,7 @@ export interface TextacyProseAnalysis {
   adverbialModifiers?: TextacyAdverbialModifier[];
   interjections?: TextacyInterjection[];
   taxonomicAssertions?: TextacyTaxonomicAssertion[];
+  coinedUnknownNouns?: TextacyCoinedUnknownNoun[];
   discoveredWordCount?: number;
 }
 
@@ -255,7 +270,7 @@ const VERB_LEMMA_MAP: Record<string, string> = Object.assign(Object.create(null)
   carries: 'carries', carried: 'carries', carrying: 'carries', carry: 'carries',
   wears: 'wears', wore: 'wears', wearing: 'wears', wear: 'wears',
   forged: 'forged', forges: 'forged', forging: 'forged', forge: 'forged',
-  built: 'built', builds: 'built', building: 'built', build: 'built',
+  built: 'built', builds: 'built', build: 'built',
   constructed: 'constructed', constructs: 'constructed',
   created: 'created', creates: 'created',
   destroyed: 'destroyed', destroys: 'destroyed', destroying: 'destroyed',
@@ -421,6 +436,12 @@ const ROLE_HEAD_NOUNS = new Set([
   'scientist', 'engineer', 'captain', 'commander', 'king', 'queen', 'prince', 'lord',
   'lady', 'broker', 'merchant', 'blacksmith', 'alchemist', 'sentinel', 'guardian',
   'monarch', 'sovereign', 'heir', 'survivor', 'conduit', 'pilgrim', 'herald', 'chronicler',
+  'ferryman', 'sister', 'brother', 'mother', 'father', 'cousin', 'boy', 'girl',
+  'man', 'woman', 'child', 'sailor', 'watchman', 'pilot',
+]);
+
+const COLLECTIVE_HEAD_NOUNS = new Set([
+  'market', 'bazaar', 'crowd', 'mob', 'crew', 'townsfolk', 'folk',
 ]);
 
 const LOCATION_HEAD_NOUNS = new Set([
@@ -428,13 +449,14 @@ const LOCATION_HEAD_NOUNS = new Set([
   'sanctum', 'temple', 'shrine', 'cathedral', 'monastery', 'abbey', 'crypt', 'tomb',
   'catacombs', 'dungeon', 'vault', 'archive', 'archives', 'library', 'observatory',
   'laboratory', 'station', 'outpost', 'camp', 'village', 'town', 'city', 'metropolis',
-  'port', 'harbor', 'haven', 'forest', 'woods', 'grove', 'jungle', 'swamp', 'marsh',
+  'port', 'harbor', 'harbour', 'haven', 'forest', 'woods', 'grove', 'jungle', 'swamp', 'marsh',
   'mire', 'bog', 'desert', 'wastes', 'tundra', 'steppe', 'plains', 'valley', 'vale',
   'gorge', 'canyon', 'ravine', 'chasm', 'rift', 'trench', 'abyss', 'mountain', 'mountains',
   'peak', 'peaks', 'ridge', 'crag', 'shoals', 'reef', 'island', 'isle', 'peninsula',
-  'coast', 'bay', 'gulf', 'sea', 'ocean', 'river', 'lake', 'falls', 'gate', 'bridge',
-  'hall', 'chamber', 'room', 'tavern', 'inn', 'forge', 'mine', 'quarry', 'ruins', 'kingdom',
-  'empire', 'realm', 'province', 'domain', 'territory',
+  'coast', 'bay', 'gulf', 'sea', 'ocean', 'river', 'lake', 'falls', 'gate', 'tide-gate',
+  'bridge', 'quay', 'dock', 'wharf', 'pier', 'building', 'market', 'hall', 'chamber',
+  'room', 'tavern', 'inn', 'forge', 'mine', 'quarry', 'ruins', 'kingdom', 'empire',
+  'realm', 'province', 'domain', 'territory',
 ]);
 
 const FACTION_HEAD_NOUNS = new Set([
@@ -450,10 +472,10 @@ const ARTIFACT_HEAD_NOUNS = new Set([
   'shield', 'armor', 'plate', 'helm', 'crown', 'diadem', 'ring', 'amulet', 'talisman',
   'brooch', 'pendant', 'medallion', 'chalice', 'grail', 'orb', 'scepter', 'staff',
   'wand', 'rod', 'tome', 'grimoire', 'codex', 'scroll', 'chronicle', 'logbook', 'map',
-  'compass', 'astrolabe', 'lens', 'lantern', 'beacon', 'horn', 'foghorn', 'bell',
-  'key', 'lockbox', 'chest', 'casket', 'reliquary', 'stone', 'sunstone', 'gem',
-  'crystal', 'shard', 'vial', 'elixir', 'potion', 'engine', 'reactor', 'core',
-  'sonar', 'transponder', 'submersible', 'drone', 'apparatus', 'relic', 'artifact',
+  'compass', 'astrolabe', 'lens', 'lantern', 'beacon', 'horn', 'foghorn', 'bell', 'bells',
+  'chain', 'cage', 'oil', 'key', 'lockbox', 'chest', 'casket', 'reliquary', 'stone',
+  'sunstone', 'gem', 'crystal', 'shard', 'vial', 'elixir', 'potion', 'engine', 'reactor',
+  'core', 'sonar', 'transponder', 'submersible', 'drone', 'apparatus', 'relic', 'artifact',
   'decanter', 'brandy', 'envelope', 'bottle', 'glass', 'letter', 'knife', 'pistol',
   'poison', 'cup', 'tea', 'wine', 'whisky', 'whiskey', 'cigar', 'cigarette', 'pipe',
   'watch', 'clock', 'book', 'diary', 'telegram', 'ticket', 'glove', 'coat', 'cane',
@@ -465,8 +487,8 @@ const CREATURE_HEAD_NOUNS = new Set([
   'dragon', 'wyrm', 'drake', 'leviathan', 'kraken', 'behemoth', 'golem', 'construct',
   'demon', 'fiend', 'devil', 'angel', 'seraph', 'spirit', 'wraith', 'specter', 'ghost',
   'lich', 'vampire', 'ghoul', 'skeleton', 'zombie', 'beast', 'monster', 'predator',
-  'hound', 'wolf', 'serpent', 'spider', 'mantis', 'specimen', 'organism', 'anomaly',
-  'presence', 'entity', 'deity', 'god', 'goddess', 'titan', 'primordial',
+  'hound', 'wolf', 'serpent', 'spider', 'mantis', 'beetle', 'specimen', 'organism',
+  'anomaly', 'presence', 'entity', 'deity', 'god', 'goddess', 'titan', 'primordial',
 ]);
 
 const COMMON_ADJECTIVES = new Set([
@@ -774,6 +796,19 @@ export function segmentProseSentences(text: string): string[] {
   return sentences;
 }
 
+const NON_SILENT_E_SHORT_STEMS = new Set([
+  'got', 'did', 'had', 'was', 'sat', 'ran', 'won', 'put', 'cut', 'hit', 'let', 'set', 'met',
+  'bet', 'bit', 'fit', 'lit', 'rid', 'fed', 'led', 'wed', 'dug', 'beg', 'jog', 'log', 'nod',
+  'rob', 'sob', 'stop', 'plan', 'chat', 'drag', 'drop', 'grab', 'grin', 'grip', 'slip', 'snap',
+  'spin', 'spot', 'star', 'step', 'stir', 'swap', 'swim', 'trap', 'trim', 'trip', 'wrap', 'fix',
+  'mix', 'box', 'tax', 'wax', 'bar', 'mar', 'tar', 'jar', 'ban', 'fan', 'man', 'pan', 'tan',
+  'van', 'dam', 'jam', 'ram', 'bat', 'cat', 'hat', 'mat', 'pat', 'rat', 'vat', 'cap', 'gap',
+  'lap', 'map', 'nap', 'rap', 'sap', 'tap', 'zap', 'dip', 'hip', 'lip', 'nip', 'rip', 'sip',
+  'tip', 'zip', 'dot', 'jot', 'lot', 'not', 'pot', 'rot', 'tot', 'cop', 'hop', 'shop', 'ship',
+  'skip', 'whip', 'clap', 'slap', 'flap', 'clip', 'flip', 'drip', 'knit', 'spit', 'quit',
+  'chop', 'crop', 'prop', 'pop', 'mop', 'top', 'shut', 'chat', 'slam', 'cram', 'scan', 'span',
+]);
+
 function restoreSilentE(stem: string, lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon()): string | null {
   if (!stem) return null;
   const withE = `${stem}e`;
@@ -782,6 +817,12 @@ function restoreSilentE(stem: string, lexicon: YggdrasilLexicalGraph = getDefaul
   const lex = lexicon.lookupLemmaAndPos(withE);
   if (lex && lex.pos === 'VERB') return lex.lemma;
   if (/(?:iz|as|os|iv|at|us|par|volv|cis|vis|pos|quir)$/.test(stem)) return withE;
+  if (
+    !NON_SILENT_E_SHORT_STEMS.has(stem) &&
+    /^[bcdfghjklmnpqrstvwxz]{1,3}[aiou][bcdfgklmnprstvz]$/.test(stem)
+  ) {
+    return withE;
+  }
   return null;
 }
 
@@ -796,16 +837,22 @@ export function lemmatizeVerb(word: string, options?: { lexicon?: YggdrasilLexic
   if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`;
   if (lower.endsWith('ed') && lower.length > 3) {
     let stem = lower.slice(0, -2);
+    let hadDoubled = false;
     if (stem.length >= 2 && stem[stem.length - 1] === stem[stem.length - 2] && !/[aeiou]/.test(stem[stem.length - 1])) {
       stem = stem.slice(0, -1);
+      hadDoubled = true;
     }
+    if (hadDoubled) return stem;
     return restoreSilentE(stem, lexicon) ?? stem;
   }
   if (lower.endsWith('ing') && lower.length > 5) {
-    const stem = lower.slice(0, -3);
+    let stem = lower.slice(0, -3);
+    if (stem.length >= 2 && stem[stem.length - 1] === stem[stem.length - 2] && !/[aeiou]/.test(stem[stem.length - 1])) {
+      return stem.slice(0, -1);
+    }
     return restoreSilentE(stem, lexicon) ?? stem;
   }
-  // theorizes/realizes/compares keep the e. buzzes/passes/goes drop es.
+  // theorizes/realizes/compares keep the e. buzzes/passes/goes drop es. trades -> trade.
   if (lower.endsWith('es') && lower.length > 4) {
     if (/(?:zzes|sses|xes|ches|shes|oes)$/.test(lower)) return lower.slice(0, -2);
     return lower.slice(0, -1);
@@ -846,6 +893,16 @@ function looksLikeVerb(
   if (lookupVerbLemma(lower) || SPEECH_CUE_VERBS.has(lower) || SCIENCE_PROSE_VERBS.has(lower)) return true;
   if (lexicon.lookupLemmaAndPos(lower)?.pos === 'VERB') return true;
   if (prevToken && (prevToken.pos === 'AUX' || prevToken.lower === 'to')) return true;
+  if (
+    prevToken &&
+    prevToken.pos === 'PRON' &&
+    /^(?:he|she|it)$/.test(prevToken.lower) &&
+    /^[a-z]{3,}s$/.test(lower) &&
+    !/(?:ss|us|is|ous)$/.test(lower) &&
+    !COMMON_ADJECTIVES.has(lower)
+  ) {
+    return true;
+  }
   if (
     prevToken &&
     (prevToken.pos === 'PROPN' || prevToken.pos === 'NOUN') &&
@@ -921,24 +978,140 @@ function collectMidSentenceCapitalizedWords(sentences: readonly string[]): Set<s
   return midCaps;
 }
 
+function matchTitleCaseLike(source: string, lowerTarget: string): string {
+  if (!source) return lowerTarget;
+  if (source === source.toUpperCase() && source !== source.toLowerCase()) {
+    return lowerTarget.toUpperCase();
+  }
+  if (startsWithCapital(source)) {
+    return lowerTarget.charAt(0).toUpperCase() + lowerTarget.slice(1);
+  }
+  return lowerTarget;
+}
+
+const PRONOUN_OR_COPULA_CONTRACTIONS = new Map<string, [string, string]>([
+  ["it's", ['it', "'s"]],
+  ["that's", ['that', "'s"]],
+  ["he's", ['he', "'s"]],
+  ["she's", ['she', "'s"]],
+  ["there's", ['there', "'s"]],
+  ["what's", ['what', "'s"]],
+  ["who's", ['who', "'s"]],
+  ["where's", ['where', "'s"]],
+  ["let's", ['let', "'s"]],
+  ["i'm", ['i', "'m"]],
+  ["you're", ['you', "'re"]],
+  ["we're", ['we', "'re"]],
+  ["they're", ['they', "'re"]],
+  ["i've", ['i', "'ve"]],
+  ["you've", ['you', "'ve"]],
+  ["we've", ['we', "'ve"]],
+  ["they've", ['they', "'ve"]],
+  ["i'll", ['i', "'ll"]],
+  ["you'll", ['you', "'ll"]],
+  ["he'll", ['he', "'ll"]],
+  ["she'll", ['she', "'ll"]],
+  ["it'll", ['it', "'ll"]],
+  ["we'll", ['we', "'ll"]],
+  ["they'll", ['they', "'ll"]],
+  ["i'd", ['i', "'d"]],
+  ["you'd", ['you', "'d"]],
+  ["he'd", ['he', "'d"]],
+  ["she'd", ['she', "'d"]],
+  ["it'd", ['it', "'d"]],
+  ["we'd", ['we', "'d"]],
+  ["they'd", ['they', "'d"]],
+]);
+
+const NEGATIVE_CONTRACTION_BASES = new Map<string, string>([
+  ["won't", 'will'],
+  ["can't", 'can'],
+  ["shan't", 'shall'],
+  ["don't", 'do'],
+  ["doesn't", 'does'],
+  ["didn't", 'did'],
+  ["isn't", 'is'],
+  ["aren't", 'are'],
+  ["wasn't", 'was'],
+  ["weren't", 'were'],
+  ["haven't", 'have'],
+  ["hasn't", 'has'],
+  ["hadn't", 'had'],
+  ["wouldn't", 'would'],
+  ["couldn't", 'could'],
+  ["shouldn't", 'should'],
+  ["mustn't", 'must'],
+  ["mightn't", 'might'],
+  ["needn't", 'need'],
+  ["ain't", 'be'],
+]);
+
+function splitContractionsAndPossessives(rawTokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of rawTokens) {
+    if ((raw.startsWith('[[') && raw.endsWith(']]')) || raw.length < 3 || (!raw.includes("'") && !raw.includes('’'))) {
+      out.push(raw);
+      continue;
+    }
+    const leadQuoteMatch = raw.match(/^(['"“”]+)/);
+    const trailQuoteMatch = raw.match(/(['"“”]+)$/);
+    const leadQ = leadQuoteMatch ? leadQuoteMatch[1] : '';
+    const trailQ = trailQuoteMatch ? trailQuoteMatch[1] : '';
+    const core = raw.slice(leadQ.length, raw.length - trailQ.length);
+    if (!core) {
+      out.push(raw);
+      continue;
+    }
+    const norm = core.replace(/’/g, "'").toLowerCase();
+    const negBase = NEGATIVE_CONTRACTION_BASES.get(norm);
+    if (negBase) {
+      if (leadQ) out.push(leadQ);
+      out.push(matchTitleCaseLike(core, negBase), "n't");
+      if (trailQ) out.push(trailQ);
+      continue;
+    }
+    const pronSplit = PRONOUN_OR_COPULA_CONTRACTIONS.get(norm);
+    if (pronSplit) {
+      if (leadQ) out.push(leadQ);
+      out.push(matchTitleCaseLike(core, pronSplit[0]), pronSplit[1]);
+      if (trailQ) out.push(trailQ);
+      continue;
+    }
+    const possMatch = core.match(/^([\p{L}\p{M}0-9_-]{2,})['’]s$/u);
+    if (possMatch) {
+      if (leadQ) out.push(leadQ);
+      out.push(possMatch[1], "'s");
+      if (trailQ) out.push(trailQ);
+      continue;
+    }
+    out.push(raw);
+  }
+  return out;
+}
+
 export function tagSentencePOS(
   sentence: string,
   options?: { lexicon?: YggdrasilLexicalGraph; midSentenceCaps?: ReadonlySet<string> },
 ): LinguisticToken[] {
-  const rawMatches = sentence.match(/\[\[[^\]]+\]\]|[\p{L}\p{M}0-9_'’-]+|[.,!?;:"“”()]/gu) || [];
+  const matchedRaw = sentence.match(/\[\[[^\]]+\]\]|[\p{L}\p{M}0-9_'’-]+|[.,!?;:"“”()]/gu) || [];
+  const rawMatches = splitContractionsAndPossessives(matchedRaw);
   const tokens: LinguisticToken[] = [];
   const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
   const grammar = getClosedClassGrammar(lexicon);
 
   for (let i = 0; i < rawMatches.length; i++) {
     const raw = rawMatches[i];
-    const clean = raw.replace(/^\[\[|\]\]$/g, '').replace(/^['"“”]+|['"“”]+$/g, '');
+    const clean =
+      raw === "'s" || raw === "n't" || /^'(?:m|re|ve|ll|d)$/i.test(raw)
+        ? raw
+        : raw.replace(/^\[\[|\]\]$/g, '').replace(/^['"“”]+|['"“”]+$/g, '');
     if (!clean) continue;
 
     const lower = clean.toLowerCase();
     const isPunct = /^[.,!?;:"“”()]$/.test(raw);
     const isCap = startsWithCapital(clean);
     const prev = tokens[tokens.length - 1];
+    const prevPrev = tokens.length >= 2 ? tokens[tokens.length - 2] : undefined;
     const nextRaw = rawMatches[i + 1] ?? '';
     const prevWasBoundary = !prev || prev.pos === 'PUNCT';
 
@@ -947,8 +1120,16 @@ export function tagSentencePOS(
     const allSenses = !isPunct && !/^\d/.test(clean) ? lexicon.lookupSynsetsForWord(lower) : [];
     const lexSyn = lexProfile ? lexicon.peekSynset(lexProfile.synsetId) : null;
     const detOrAdjBefore = Boolean(prev && (prev.pos === 'DET' || prev.pos === 'ADJ'));
+    const auxBefore = Boolean(
+      prev &&
+        (prev.pos === 'AUX' ||
+          prev.lower === 'to' ||
+          ((prev.pos === 'PART' || prev.lower === "n't" || prev.lower === 'not') && prevPrev?.pos === 'AUX') ||
+          (prev.pos === 'ADV' && prevPrev?.pos === 'AUX')),
+    );
     const hasNounSense = allSenses.some((s) => s.pos === 'NOUN');
     const hasAdjSense = allSenses.some((s) => s.pos === 'ADJ');
+    const hasVerbSense = allSenses.some((s) => s.pos === 'VERB');
     const nextTokenLooksProper =
       i === 0 &&
       i + 1 < rawMatches.length &&
@@ -966,14 +1147,65 @@ export function tagSentencePOS(
           !options!.midSentenceCaps!.has(lower) &&
           /^(?:explain|describe|identify|compare|contrast|summarize|discuss|define|recall|remember)$/.test(lower)));
 
+    const nextClean = nextRaw.replace(/^\[\[|\]\]$/g, '').replace(/^['"“”.,!?;:()]+|['"“”.,!?;:()]+$/g, '').toLowerCase();
+    const nextIsDet = Boolean(nextClean && grammar.determiners.has(nextClean));
+    const nextIsVerbOrAux = Boolean(
+      nextClean &&
+      (grammar.auxiliaries.has(nextClean) ||
+        lookupVerbLemma(nextClean) ||
+        lexicon.lookupSynsetsForWord(nextClean).some((s) => s.pos === 'VERB') ||
+        (/(?:ed|ing)$/.test(nextClean) && nextClean.length >= 4 && !lexicon.lookupSynsetsForWord(nextClean).some((s) => s.pos === 'NOUN'))),
+    );
+    const isUnknownLowerToken =
+      !isPunct &&
+      !isCap &&
+      !/^\d/.test(clean) &&
+      !lexProfile &&
+      !lexHit &&
+      !looksLikeAdjective(lower, lexicon) &&
+      !lookupVerbLemma(lower) &&
+      !SPEECH_CUE_VERBS.has(lower) &&
+      !SCIENCE_PROSE_VERBS.has(lower) &&
+      !grammar.determiners.has(lower) &&
+      !grammar.pronounsAll.has(lower) &&
+      !grammar.auxiliaries.has(lower) &&
+      !grammar.prepositions.has(lower) &&
+      !grammar.subordinatingConjunctions.has(lower) &&
+      !grammar.coordinatingConjunctions.has(lower) &&
+      !grammar.negations.has(lower);
+
     let pos: POSCategory = 'NOUN';
 
     if (isPunct) {
       pos = 'PUNCT';
+    } else if (lower === "n't") {
+      pos = 'PART';
+    } else if (lower === "'s") {
+      pos =
+        prev && (prev.pos === 'PRON' || /^(?:it|that|he|she|there|what|who|where|let)$/.test(prev.lower))
+          ? 'AUX'
+          : 'PART';
+    } else if (/^'(?:m|re|ve|ll|d)$/.test(lower)) {
+      pos = 'AUX';
     } else if (/^\d+(\.\d+)?$/.test(clean)) {
       pos = 'NUM';
     } else if (raw.startsWith('[[') && raw.endsWith(']]')) {
       pos = 'PROPN';
+    } else if (
+      isUnknownLowerToken &&
+      prev?.pos === 'DET' &&
+      (nextIsVerbOrAux ||
+        grammar.prepositions.has(nextClean) ||
+        grammar.subordinatingConjunctions.has(nextClean) ||
+        grammar.coordinatingConjunctions.has(nextClean) ||
+        /^[.,!?;:]$/.test(nextRaw) ||
+        !nextRaw ||
+        prevPrev?.pos === 'VERB' ||
+        prevPrev?.pos === 'ADP')
+    ) {
+      pos = 'NOUN';
+    } else if (isUnknownLowerToken && (prev?.pos === 'VERB' || prev?.pos === 'AUX') && nextIsDet) {
+      pos = lower.endsWith('ly') && lower.length > 4 ? 'ADV' : 'NOUN';
     } else if (
       (prevWasBoundary && (nextRaw === '!' || nextRaw === ',') && (grammar.interjections.has(lower) || lexProfile?.pos === 'INTJ')) ||
       (lexProfile?.pos === 'INTJ' && !detOrAdjBefore)
@@ -1000,6 +1232,10 @@ export function tagSentencePOS(
       pos = 'ADV';
     } else if (lower.endsWith('ly') && lower.length > 4 && lexProfile?.pos !== 'NOUN' && !detOrAdjBefore) {
       pos = 'ADV';
+    } else if (auxBefore && (hasVerbSense || looksLikeVerb(lower, prev, lexicon) || !detOrAdjBefore)) {
+      pos = 'VERB';
+    } else if (detOrAdjBefore && hasNounSense && (lexProfile?.pos === 'VERB' || lower === 'building')) {
+      pos = hasAdjSense && !isCap && !lower.endsWith('ing') ? 'ADJ' : 'NOUN';
     } else if (detOrAdjBefore && lexProfile?.pos === 'VERB' && (hasNounSense || hasAdjSense)) {
       pos = hasAdjSense && !isCap ? 'ADJ' : 'NOUN';
     } else if (
@@ -1046,14 +1282,41 @@ export function tagSentencePOS(
       pos = 'NOUN';
     }
 
+    const posSynMatch =
+      pos === 'NOUN'
+        ? allSenses.find((s) => s.pos === 'NOUN')
+        : pos === 'VERB'
+          ? allSenses.find((s) => s.pos === 'VERB')
+          : pos === 'ADJ'
+            ? allSenses.find((s) => s.pos === 'ADJ')
+            : undefined;
+    const matchedSynset =
+      lower === "n't"
+        ? lexicon.peekSynset('not.r.01') ?? undefined
+        : posSynMatch ?? (lexProfile ? lexicon.peekSynset(lexProfile.synsetId) ?? undefined : undefined);
+
     const resolvedLemma =
-      pos === 'VERB'
-        ? lexProfile?.pos === 'VERB'
-          ? lexProfile.lemma
-          : lemmatizeVerb(lower, { lexicon })
-        : lexProfile
-          ? lexProfile.lemma
-          : lower;
+      lower === "n't"
+        ? 'not'
+        : lower === "'s"
+          ? pos === 'AUX'
+            ? 'be'
+            : "'s"
+          : /^'(?:m|re)$/.test(lower)
+            ? 'be'
+            : lower === "'ve"
+              ? 'have'
+              : lower === "'ll"
+                ? 'will'
+                : lower === "'d"
+                  ? 'would'
+                  : pos === 'VERB'
+                    ? matchedSynset?.pos === 'VERB'
+                      ? matchedSynset.lemma
+                      : lemmatizeVerb(lower, { lexicon })
+                    : matchedSynset
+                      ? matchedSynset.lemma
+                      : lower;
 
     tokens.push({
       text: clean,
@@ -1063,10 +1326,10 @@ export function tagSentencePOS(
       index: tokens.length,
       isCapitalized: isCap,
       ninePos: toNineWordType(pos),
-      ...(lexProfile
+      ...(matchedSynset
         ? {
-          synsetId: lexProfile.synsetId,
-          inferredSig: lexProfile.sig,
+          synsetId: matchedSynset.id,
+          inferredSig: matchedSynset.sig,
           fromYggdrasil: true,
         }
         : lexHit
@@ -1287,7 +1550,49 @@ function cleanEntityPhrase(phrase: string): string {
     .trim();
 }
 
-function isSalientEntityPhrase(phrase: string): boolean {
+export function isCoinedLowercaseUnknownNoun(
+  word: string,
+  lexicon: YggdrasilLexicalGraph = getDefaultYggdrasilLexicon(),
+): boolean {
+  const rawTrimmed = String(word ?? '').trim();
+  if (!rawTrimmed || !/^[a-z]/.test(rawTrimmed)) return false;
+  const clean = rawTrimmed.toLowerCase();
+  if (clean.length < 3 || clean.length > 24) return false;
+  if (!/^[a-z][a-z-]*[a-z]$/.test(clean)) return false;
+  const closed = getClosedClassGrammar(lexicon);
+  if (
+    closed.determiners.has(clean) ||
+    closed.pronounsAll.has(clean) ||
+    closed.auxiliaries.has(clean) ||
+    closed.prepositions.has(clean) ||
+    closed.subordinatingConjunctions.has(clean) ||
+    closed.coordinatingConjunctions.has(clean) ||
+    closed.negations.has(clean) ||
+    closed.interjections.has(clean)
+  ) {
+    return false;
+  }
+  if (GENERIC_NON_ENTITY_SINGLE_WORDS.has(clean) || GENERAL_DISCOURSE_JUNK_WORDS.has(clean)) return false;
+  if (clean.endsWith('ly') && clean.length > 4) return false;
+  if (lookupVerbLemma(clean) || SPEECH_CUE_VERBS.has(clean)) return false;
+  if (lexicon.lookupWordProfile(clean) || lexicon.lookupLemmaAndPos(clean)) return false;
+  const baseSyn = lexicon.lookupSynsetsForWord(clean);
+  if (baseSyn.some((s) => s.status !== 'tbd' && !s.id.endsWith('.part'))) return false;
+  if (clean.length >= 4 && clean.endsWith('s') && !clean.endsWith('ss')) {
+    const sing = clean.slice(0, -1);
+    if (lexicon.lookupWordProfile(sing) || lexicon.lookupLemmaAndPos(sing)) return false;
+  }
+  if (clean.length >= 5 && (clean.endsWith('ed') || clean.endsWith('ing'))) {
+    const base = lemmatizeVerb(clean, { lexicon });
+    if (base !== clean && (lexicon.lookupWordProfile(base) || lexicon.lookupLemmaAndPos(base))) return false;
+  }
+  return true;
+}
+
+function isSalientEntityPhrase(
+  phrase: string,
+  options?: { allowCoinedUnknownNoun?: boolean; lexicon?: YggdrasilLexicalGraph },
+): boolean {
   const clean = cleanEntityPhrase(phrase);
   if (!clean || clean.length < 3 || clean.length > 50) return false;
   if (STOP_SENTENCE_STARTERS.has(clean)) return false;
@@ -1375,9 +1680,13 @@ function isSalientEntityPhrase(phrase: string): boolean {
     ARTIFACT_HEAD_NOUNS.has(lastLower) ||
     CREATURE_HEAD_NOUNS.has(lastLower) ||
     CONCRETE_SCIENCE_HEAD_NOUNS.has(lastLower);
-  const lexHead = getDefaultYggdrasilLexicon().lookupWordProfile(lastLower);
+  const lexHead = (options?.lexicon ?? getDefaultYggdrasilLexicon()).lookupWordProfile(lastLower);
   const hasKnownLexHead = Boolean(lexHead && lexHead.pos === 'NOUN' && !GENERIC_NON_ENTITY_SINGLE_WORDS.has(lastLower));
-  return hasCap || hasDomainHead || hasKnownLexHead;
+  const isCoinedUnknown =
+    Boolean(options?.allowCoinedUnknownNoun) &&
+    words.length === 1 &&
+    isCoinedLowercaseUnknownNoun(lastLower, options?.lexicon);
+  return hasCap || hasDomainHead || hasKnownLexHead || isCoinedUnknown;
 }
 
 const KINSHIP_HEADS = new Set([
@@ -1729,7 +2038,7 @@ export function extractSubjectVerbObjectTriples(
   const seenKeys = new Set<string>();
   const offset = options.spanOffset ?? 0;
 
-  const addTriple = (t: TextacySVOTriple) => {
+  const addTriple = (t: TextacySVOTriple, allowConcreteNouns = false) => {
     const subj = cleanEntityPhrase(t.subject);
     const obj = cleanEntityPhrase(t.object);
     if (!subj || !obj) return;
@@ -1742,9 +2051,22 @@ export function extractSubjectVerbObjectTriples(
     const isClosedRelation =
       t.confidence >= 0.85 &&
       (t.passive || t.predicate === 'is_a' || t.predicate.includes('_') || t.confidence === 0.85);
-    const subjectOk = isSalientEntityPhrase(subj) || (isClosedRelation && isCopulaComplement(subj));
+    const concreteOk = (phrase: string): boolean => {
+      if (!allowConcreteNouns) return false;
+      const low = phrase.toLowerCase();
+      return (
+        phrase.length >= 3 &&
+        phrase.length <= 50 &&
+        !STOP_SENTENCE_STARTERS.has(phrase) &&
+        !GENERAL_DISCOURSE_JUNK_WORDS.has(low) &&
+        !isFurnitureLine(phrase) &&
+        !CREDIT_BOILERPLATE_RE.test(phrase)
+      );
+    };
+    const subjectOk = isSalientEntityPhrase(subj) || concreteOk(subj) || (isClosedRelation && isCopulaComplement(subj));
     const objectOk =
       isSalientEntityPhrase(obj) ||
+      concreteOk(obj) ||
       KINSHIP_HEADS.has(obj.toLowerCase()) ||
       ((t.predicate === 'is_a' || isClosedRelation) && isCopulaComplement(obj));
     if (!subjectOk || !objectOk) return;
@@ -1843,7 +2165,7 @@ export function extractSubjectVerbObjectTriples(
         subjEnd >= 0 &&
         (tokens[subjEnd].pos === 'AUX' ||
           tokens[subjEnd].pos === 'ADV' ||
-          tokens[subjEnd].pos === 'PART' ||
+          (tokens[subjEnd].pos === 'PART' && (tokens[subjEnd].lower === 'not' || tokens[subjEnd].lower === "n't" || tokens[subjEnd].lower === 'never')) ||
           tokens[subjEnd].lower === 'who' ||
           tokens[subjEnd].lower === 'which' ||
           tokens[subjEnd].lower === 'that')
@@ -1935,6 +2257,10 @@ export function extractSubjectVerbObjectTriples(
         (tokens[objEnd].pos === 'PROPN' ||
           tokens[objEnd].pos === 'NOUN' ||
           tokens[objEnd].pos === 'ADJ' ||
+          (tokens[objEnd].lower === "'s" &&
+            tokens[objEnd].pos === 'PART' &&
+            objEnd + 1 < tokens.length &&
+            (tokens[objEnd + 1].pos === 'NOUN' || tokens[objEnd + 1].pos === 'ADJ' || tokens[objEnd + 1].pos === 'PROPN')) ||
           (tokens[objEnd].lower === 'of' && objEnd + 1 < tokens.length && (tokens[objEnd + 1].isCapitalized || tokens[objEnd + 1].pos === 'DET')))
       ) {
         if (TEMPORAL_ADVERB_TAIL_WORDS.has(tokens[objEnd].lower) && !tokens[objEnd].isCapitalized) break;
@@ -1947,14 +2273,21 @@ export function extractSubjectVerbObjectTriples(
       if (objEnd > objStart) {
         const objectText = tokens
           .slice(objStart, objEnd)
-          .map(t => t.text)
-          .join(' ');
+          .map((t, idx) => (t.text === "'s" && idx > 0 ? t.text : idx === 0 ? t.text : ` ${t.text}`))
+          .join('')
+          .trim();
 
         const baseLemma = lookupVerbLemma(tok.lower) || tok.lemma;
         const predicate = prep && !['the', 'a'].includes(prep) && !baseLemma.includes('_')
           ? `${baseLemma}_${prep}`
           : baseLemma;
 
+        const subjDetHeaded =
+          tokens[subjEnd]?.pos === 'PROPN' ||
+          (subjEnd >= 1 && tokens[subjEnd - 1]?.pos === 'DET' && tokens[subjEnd]?.pos === 'NOUN');
+        const objDetHeaded =
+          tokens[objStart]?.pos === 'PROPN' ||
+          (objStart > 0 && tokens[objStart - 1]?.pos === 'DET');
         addTriple({
           subject: subjectText,
           verb: tok.text,
@@ -1969,7 +2302,7 @@ export function extractSubjectVerbObjectTriples(
           spanEnd: clauseSpanEnd,
           status: 'provisional',
           ...(inQuote ? { inQuote: true, ...(speaker ? { speaker } : {}) } : {}),
-        });
+        }, subjDetHeaded && objDetHeaded);
         if (objEnd < tokens.length && tokens[objEnd].lower === 'and') {
           let scan = objEnd + 1;
           while (scan < tokens.length && tokens[scan].pos === 'DET') scan += 1;
@@ -2317,6 +2650,44 @@ export function extractClauseRelations(
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
     const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
+    if (tokens.length >= 4 && tokens[0].pos === 'SCONJ') {
+      const commaIdx = tokens.findIndex((t, idx) => idx >= 2 && idx < tokens.length - 1 && t.text === ',');
+      if (commaIdx >= 2) {
+        const leftText = tokens
+          .slice(1, commaIdx)
+          .filter((t) => t.pos !== 'PUNCT')
+          .map((t) => t.text)
+          .join(' ')
+          .trim();
+        const rightText = tokens
+          .slice(commaIdx + 1)
+          .filter((t) => t.pos !== 'PUNCT')
+          .map((t) => t.text)
+          .join(' ')
+          .trim();
+        if (leftText.length >= 4 && rightText.length >= 4) {
+          const c = tokens[0].lower;
+          const relationType: TextacyClauseRelation['relationType'] =
+            c === 'but' || c === 'yet' || c === 'although' || c === 'though' || c === 'whereas'
+              ? 'contrast'
+              : c === 'because' || c === 'since'
+                ? 'causal'
+                : c === 'while' || c === 'when' || c === 'whenever' || c === 'until'
+                  ? 'temporal'
+                  : c === 'unless' || c === 'if'
+                    ? 'conditional'
+                    : c === 'or' || c === 'nor'
+                      ? 'alternative'
+                      : 'additive';
+          out.push({
+            conjunction: c,
+            relationType,
+            leftClause: leftText,
+            rightClause: rightText,
+          });
+        }
+      }
+    }
     for (let i = 1; i < tokens.length - 1; i += 1) {
       const tok = tokens[i];
       if (tok.pos !== 'CCONJ' && tok.pos !== 'SCONJ') continue;
@@ -2829,29 +3200,209 @@ function sigFromCopula(evidence: string, options: { domainPack?: DomainPackId; n
   return null;
 }
 
+const VERB_SIG_IRREGULAR_BASE: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  ate: 'eat', eaten: 'eat',
+  spoke: 'speak', spoken: 'speak',
+  fled: 'flee',
+  bought: 'buy',
+  left: 'leave',
+  found: 'find',
+  sent: 'send',
+  said: 'say',
+  rang: 'ring', rung: 'ring',
+  held: 'hold',
+  slept: 'sleep',
+  wrote: 'write', written: 'write',
+  sold: 'sell',
+  stood: 'stand',
+  went: 'go', gone: 'go',
+  ran: 'run',
+  broke: 'break', broken: 'break',
+  took: 'take', taken: 'take',
+  saw: 'see', seen: 'see',
+  knew: 'know', known: 'know',
+  built: 'build',
+  made: 'make',
+  came: 'come',
+  gave: 'give', given: 'give',
+  told: 'tell',
+  poled: 'pole',
+});
+
+function normalizePredicateBaseForSig(tok: LinguisticToken, lexicon: YggdrasilLexicalGraph): string {
+  const resolveKnownVerb = (candidate: string): string | null => {
+    if (!candidate) return null;
+    if (ANIMATE_AGENT_VERBS.has(candidate) || INANIMATE_PHYSICAL_VERBS.has(candidate)) return candidate;
+    if (candidate.endsWith('es') && candidate.length > 4) {
+      const noEs = candidate.slice(0, -2);
+      if (ANIMATE_AGENT_VERBS.has(noEs) || INANIMATE_PHYSICAL_VERBS.has(noEs)) return noEs;
+    }
+    if (candidate.endsWith('s') && candidate.length > 3) {
+      const noS = candidate.slice(0, -1);
+      if (ANIMATE_AGENT_VERBS.has(noS) || INANIMATE_PHYSICAL_VERBS.has(noS)) return noS;
+    }
+    return null;
+  };
+  const low = tok.lower;
+  if (Object.prototype.hasOwnProperty.call(VERB_SIG_IRREGULAR_BASE, low)) {
+    return VERB_SIG_IRREGULAR_BASE[low];
+  }
+  const cand1 = tok.lemma && tok.pos === 'VERB' ? resolveKnownVerb(tok.lemma.toLowerCase()) : null;
+  if (cand1) return cand1;
+  const lemma = lemmatizeVerb(low, { lexicon });
+  const cand2 = resolveKnownVerb(lemma);
+  if (cand2) return cand2;
+  if (low.endsWith('ed') && low.length > 4) {
+    const candEd = resolveKnownVerb(low.slice(0, -2)) ?? resolveKnownVerb(low.slice(0, -1));
+    if (candEd) return candEd;
+  }
+  return resolveKnownVerb(low) ?? (lemma || low);
+}
+
+export function extractEntityVerbRoles(
+  sentence: string,
+  entityName: string,
+  options?: { lexicon?: YggdrasilLexicalGraph; taggedTokens?: readonly LinguisticToken[] },
+): EntityVerbRole[] {
+  const lexicon = options?.lexicon ?? getDefaultYggdrasilLexicon();
+  const toks = options?.taggedTokens ?? tagSentencePOS(sentence, { lexicon });
+  const rawName = String(entityName ?? '').trim();
+  if (!rawName || toks.length === 0) return [];
+
+  const possIdx = rawName.search(/['’]s\s+/i);
+  const effectivePhrase = possIdx >= 0 ? rawName.slice(possIdx).replace(/^['’]s\s+/i, '') : rawName;
+  const targetTokens = effectivePhrase
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^a-z0-9-]+|[^a-z0-9-]+$/g, ''))
+    .filter((w) => w && !/^(?:the|a|an)$/.test(w));
+  if (targetTokens.length === 0) return [];
+
+  const roles: EntityVerbRole[] = [];
+  const headLow = targetTokens[targetTokens.length - 1];
+
+  const isPredicateCandidate = (tok: LinguisticToken | undefined): boolean => {
+    if (!tok || tok.pos === 'PUNCT' || tok.pos === 'DET' || tok.pos === 'ADP' || tok.pos === 'PRON') return false;
+    if (tok.pos === 'VERB') return true;
+    const base = normalizePredicateBaseForSig(tok, lexicon);
+    return ANIMATE_AGENT_VERBS.has(base) || INANIMATE_PHYSICAL_VERBS.has(base);
+  };
+
+  for (let i = 0; i < toks.length; i += 1) {
+    let matchedEnd = -1;
+    if (i + targetTokens.length <= toks.length) {
+      let ok = true;
+      for (let j = 0; j < targetTokens.length; j += 1) {
+        if (toks[i + j].lower !== targetTokens[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) matchedEnd = i + targetTokens.length - 1;
+    }
+    if (matchedEnd === -1 && targetTokens.length === 1 && toks[i].lower === headLow) {
+      matchedEnd = i;
+    }
+    if (matchedEnd === -1) continue;
+
+    let scanLeft = i - 1;
+    while (scanLeft >= 0 && toks[scanLeft].pos === 'ADJ') {
+      scanLeft -= 1;
+    }
+    const definiteArticle = scanLeft >= 0 && toks[scanLeft].lower === 'the';
+
+    let governedAsObject = false;
+    for (let b = i - 1; b >= Math.max(0, i - 4); b -= 1) {
+      const bt = toks[b];
+      if (bt.pos === 'PUNCT' || bt.pos === 'SCONJ' || bt.pos === 'CCONJ') break;
+      if (bt.pos === 'ADP') {
+        governedAsObject = true;
+        break;
+      }
+      if (bt.pos === 'VERB' && bt.lower !== 'said') {
+        const bBase = normalizePredicateBaseForSig(bt, lexicon);
+        if (bBase !== 'be' && ANIMATE_AGENT_VERBS.has(bBase)) {
+          roles.push({ verb: bBase, role: 'object', definiteArticle });
+          governedAsObject = true;
+          break;
+        }
+      }
+    }
+    if (governedAsObject) continue;
+
+    let cursor = matchedEnd + 1;
+    let pluralOrCollective = false;
+    let sawBeAux = false;
+
+    while (cursor < toks.length && cursor <= matchedEnd + 5) {
+      const nt = toks[cursor];
+      if (!nt || nt.pos === 'PUNCT' || nt.pos === 'SCONJ') break;
+      if (nt.pos === 'AUX') {
+        if (/^(?:do|did|are|were|have)$/.test(nt.lower)) pluralOrCollective = true;
+        if (/^(?:is|are|was|were|be|been|being)$/.test(nt.lower)) sawBeAux = true;
+        cursor += 1;
+        continue;
+      }
+      if (nt.pos === 'PART' || nt.lower === "n't" || nt.lower === 'not' || nt.pos === 'ADV') {
+        cursor += 1;
+        continue;
+      }
+      if (sawBeAux && !isPredicateCandidate(nt)) {
+        break;
+      }
+      if (isPredicateCandidate(nt)) {
+        let base = normalizePredicateBaseForSig(nt, lexicon);
+        if (sawBeAux && (nt.lower.endsWith('ed') || nt.lower.endsWith('en') || base === 'answer')) {
+          roles.push({ verb: base, role: 'object', definiteArticle });
+          break;
+        }
+        if (/^(?:stop|start|begin|continue|keep|cease)$/.test(base) && cursor + 1 < toks.length && toks[cursor + 1].lower.endsWith('ing')) {
+          base = normalizePredicateBaseForSig(toks[cursor + 1], lexicon);
+        }
+        if (base !== 'be' && base !== 'name') {
+          roles.push({ verb: base, role: 'subject', pluralOrCollective, definiteArticle });
+        }
+
+        for (let c = cursor + 1; c < Math.min(toks.length - 1, cursor + 6); c += 1) {
+          if (toks[c].pos === 'PUNCT') break;
+          if (toks[c].pos === 'CCONJ' && toks[c].lower === 'and' && isPredicateCandidate(toks[c + 1])) {
+            const coordBase = normalizePredicateBaseForSig(toks[c + 1], lexicon);
+            if (coordBase !== 'be' && coordBase !== 'name') {
+              roles.push({ verb: coordBase, role: 'subject', pluralOrCollective, definiteArticle });
+            }
+          }
+        }
+        break;
+      }
+      break;
+    }
+  }
+  return roles;
+}
+
+const STRONG_SETTLEMENT_PREFIX_RE = /^(?:port|fort|mount|mt|lake|river|bay|cape|isle|saint|st)\s+[a-z]/i;
+const SINGLE_WORD_PLACE_SHAPE_RE = /(?:port|wick|haven|stead|ford|burg|borough|grad|ville|ton|holm|dale|moor|wood|mire|fen|marsh|brook|vale|mere|harbor|harbour)$/i;
 const STRICT_PLACE_LOC_SUFFIX_RE = /\b(?:street|road|avenue|square|borough|county|harbour|harbor|city|town|village|isle|valley)$/i;
 const STRICT_PLACE_FAC_SUFFIX_RE = /\b(?:hotel|cathedral|university|college|station|empire|cafe|caf\u00e9|palace|abbey|theatre|theater|inn|tavern|library)$/i;
 const PLACE_LOC_SUFFIX_RE = /\b(?:street|road|lane|avenue|square|yard|bridge|park|garden|gardens|hill|house|cross|borough|county|harbour|harbor)$/i;
 const PLACE_FAC_SUFFIX_RE = /\b(?:hall|hotel|chapel|church|cathedral|university|college|station|empire|cafe|caf\u00e9|club|court|palace|abbey|theatre|theater|inn|tavern|library)$/i;
 
-export function chooseIngestSig(name: string, evidence = '', options: { domainPack?: DomainPackId } = {}): string {
+export function chooseIngestSig(
+  name: string,
+  evidence = '',
+  options: { domainPack?: DomainPackId; verbRoles?: readonly EntityVerbRole[]; priorSig?: string } = {},
+): string {
   const domainPack = options.domainPack;
   if (domainPack === 'blank') {
     return looksLikeIngestPerson(name, { domainPack }) ? 'PER' : 'CPT';
   }
   const cleanTrim = String(name ?? '').trim();
-  const lastTok = cleanTrim.split(/\s+/).pop()?.replace(/[.,;:!?'"’]+$/g, '') ?? '';
-  if (cleanTrim.includes(' ')) {
-    if (STRICT_PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
-    if (STRICT_PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(cleanTrim)) return 'FAC';
-  }
-  if (looksLikeIngestPerson(name, { domainPack }) || (looksLikeBareSurname(name) && evidenceMentionsRole(name, evidence))) {
-    return 'PER';
-  }
-  if (cleanTrim.includes(' ')) {
-    if (PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
-    if (PLACE_FAC_SUFFIX_RE.test(lastTok)) return 'FAC';
-  }
+  const possMatch = cleanTrim.match(/^.+?['’]s\s+(.+)$/i);
+  const effectiveTitle = possMatch ? possMatch[1].trim() : cleanTrim;
+  const effectiveTokens = effectiveTitle.split(/\s+/).filter(Boolean);
+  const lastTok = (effectiveTokens[effectiveTokens.length - 1] ?? '').replace(/[.,;:!?'"’]+$/g, '');
+  const headLow = lastTok.toLowerCase();
+
   if (domainPack === 'science') {
     const scienceCls = classifyEntitySig({
       title: name,
@@ -2870,17 +3421,80 @@ export function chooseIngestSig(name: string, evidence = '', options: { domainPa
     }
     return 'CPT';
   }
-  const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(name, { contextText: name });
+
+  if (!possMatch && effectiveTitle.includes(' ')) {
+    if (STRICT_PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
+    if (STRICT_PLACE_FAC_SUFFIX_RE.test(lastTok) || /^(?:cafe|caf\u00e9)\b/i.test(effectiveTitle)) return 'FAC';
+  }
+  if (!possMatch && (looksLikeIngestPerson(effectiveTitle, { domainPack }) || (looksLikeBareSurname(effectiveTitle) && evidenceMentionsRole(effectiveTitle, evidence)))) {
+    return 'PER';
+  }
+
+  const verbRoles = options.verbRoles ?? (evidence ? extractEntityVerbRoles(evidence, cleanTrim) : []);
+  const hasStrongSettlementTitle =
+    !possMatch &&
+    (STRONG_SETTLEMENT_PREFIX_RE.test(effectiveTitle) ||
+      (effectiveTitle.includes(' ') && STRICT_PLACE_LOC_SUFFIX_RE.test(lastTok)));
+
+  const isRoleNoun = ROLE_HEAD_NOUNS.has(headLow);
+  const isFactionNoun =
+    FACTION_HEAD_NOUNS.has(headLow) || (effectiveTitle.includes(' ') && STRICT_PLACE_FAC_SUFFIX_RE.test(lastTok));
+  const isCollectiveNoun = COLLECTIVE_HEAD_NOUNS.has(headLow);
+  const isLocationHead = LOCATION_HEAD_NOUNS.has(headLow) || (effectiveTitle.includes(' ') && PLACE_LOC_SUFFIX_RE.test(lastTok));
+  const isArtifactHead = ARTIFACT_HEAD_NOUNS.has(headLow);
+  const isCreatureHead = CREATURE_HEAD_NOUNS.has(headLow);
+  const looksPersonShaped =
+    !possMatch &&
+    !hasStrongSettlementTitle &&
+    !isLocationHead &&
+    !isArtifactHead &&
+    !isFactionNoun &&
+    !isCollectiveNoun &&
+    !isCreatureHead &&
+    (effectiveTokens.length === 1 &&
+      startsWithCapital(effectiveTitle) &&
+      !SINGLE_WORD_PLACE_SHAPE_RE.test(headLow) &&
+      !getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle })?.sig);
+
+  const verbVote = evaluateVerbRolesForSig(effectiveTitle, verbRoles, {
+    domainPack,
+    hasStrongSettlementTitle,
+    isPersonShaped: looksPersonShaped || isRoleNoun,
+    isRoleNoun,
+    isFactionNoun,
+    isCollectiveNoun,
+  });
+
+  if (hasStrongSettlementTitle && verbVote.reason === 'settlement_title_retains_loc') {
+    return 'LOC';
+  }
+  if (verbVote.voteSig && verbVote.strongOverride) {
+    return verbVote.voteSig;
+  }
+
+  if (isRoleNoun) return 'CHA';
+  if (isFactionNoun) return 'FAC';
+  if (isCreatureHead) return 'BEI';
+  if (isArtifactHead) return 'ITM';
+  if (!possMatch && isLocationHead) return 'LOC';
+  if (possMatch && LOCATION_HEAD_NOUNS.has(headLow)) return 'LOC';
+
+  if (effectiveTitle.includes(' ')) {
+    if (PLACE_LOC_SUFFIX_RE.test(lastTok)) return 'LOC';
+    if (PLACE_FAC_SUFFIX_RE.test(lastTok)) return 'FAC';
+  }
+
+  const taxon = getDefaultYggdrasilLexicon().resolveInheritedSigAndTags(effectiveTitle, { contextText: effectiveTitle });
   if (
     taxon?.sig &&
     taxon.sig !== 'CPT' &&
     taxon.sig !== 'LOR' &&
-    !isSpuriousYggdrasilMatch(name, taxon.sig, evidence, domainPack)
+    !isSpuriousYggdrasilMatch(effectiveTitle, taxon.sig, evidence, domainPack)
   ) {
     return taxon.sig;
   }
   const titleCls = classifyEntitySig({
-    title: name,
+    title: effectiveTitle,
     lexicalConceptMode: true,
     body: '',
     ...(domainPack ? { domainPack } : {}),
@@ -2888,8 +3502,14 @@ export function chooseIngestSig(name: string, evidence = '', options: { domainPa
   if (titleCls.sig !== 'CPT' && titleCls.sig !== 'LOR' && titleCls.confidence >= 0.8) {
     return titleCls.sig;
   }
-  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name }) : null;
+  if (verbVote.voteSig) {
+    return verbVote.voteSig;
+  }
+  const fromDefinition = evidence ? sigFromCopula(evidence, { domainPack, name: effectiveTitle }) : null;
   if (fromDefinition) return fromDefinition;
+  if (options.priorSig && options.priorSig !== 'CPT') {
+    return options.priorSig;
+  }
   return 'CPT';
 }
 
@@ -2980,7 +3600,13 @@ function applyIngestSig(entity: TextacyExtractedEntity, options: { domainPack?: 
     ?? entity.evidenceSentences?.[0]
     ?? '';
   const domainPack = options.domainPack;
-  const sig = chooseIngestSig(entity.name, evidence, { domainPack });
+  const verbRoles: EntityVerbRole[] = [];
+  if (domainPack !== 'science' && domainPack !== 'blank') {
+    for (const s of entity.evidenceSentences ?? []) {
+      verbRoles.push(...extractEntityVerbRoles(s, entity.name));
+    }
+  }
+  const sig = chooseIngestSig(entity.name, evidence, { domainPack, verbRoles });
   const meta = SIG_LOOKUP.get(sig) || SIG_LOOKUP.get('CPT');
   if (!meta) return;
   const resolvedCategory = getCategoryForSig(meta.sig, { domainPack });
@@ -3585,17 +4211,24 @@ export function analyzeProseWithTextacy(
     const usefulEvidence = evidenceSentences.filter((sentence) => evidenceIsUseful(sentence, cand.name));
     const evidenceText = (usefulEvidence[0] ?? evidenceSentences[0] ?? '');
     const domainPack = options.domainPack;
+    const candVerbRoles: EntityVerbRole[] = [];
+    if (domainPack !== 'science' && domainPack !== 'blank') {
+      for (const s of evidenceSentences.slice(0, 4)) {
+        candVerbRoles.push(...extractEntityVerbRoles(s, cand.name, { lexicon: effectiveLexicon }));
+      }
+    }
     const classification = classifyEntitySig({
       title: cand.name,
       body: domainPack === 'science' ? evidenceText : '',
       lexicalConceptMode: true,
+      ...(candVerbRoles.length > 0 ? { verbRoles: candVerbRoles } : {}),
       ...(domainPack ? { domainPack } : {}),
     });
 
     // Title and person-shape decide the category. A noisy evidence sentence must not
     // file a person under Calendar or a concept under Culinary.
     const yggTaxon = yggLexicon.resolveInheritedSigAndTags(cand.name, { contextText: cand.name });
-    const chosen = chooseIngestSig(cand.name, evidenceText, { domainPack });
+    const chosen = chooseIngestSig(cand.name, evidenceText, { domainPack, verbRoles: candVerbRoles });
     const finalSig = chosen !== 'CPT'
       ? chosen
       : classification.sig && classification.sig !== 'LOR' && classification.confidence >= (domainPack === 'science' ? 0.72 : 0.8)
@@ -3774,6 +4407,60 @@ export function analyzeProseWithTextacy(
     '',
     ...finalized.svoTriples.map(t => `[[${t.subject}]] >>${t.predicate}>> [[${t.object}]]`),
   ].filter(Boolean).join('\n');
+  const coinedMap = new Map<string, TextacyCoinedUnknownNoun>();
+  const seenCoinedSentence = new Set<string>();
+  const recordCoined = (
+    word: string,
+    inferredSlot: TextacyCoinedUnknownNoun['inferredSlot'],
+    sentIdx: number,
+  ): void => {
+    const clean = word.trim().toLowerCase();
+    if (!isCoinedLowercaseUnknownNoun(clean, effectiveLexicon)) return;
+    const dedupeKey = `${clean}@${sentIdx}`;
+    if (seenCoinedSentence.has(dedupeKey)) return;
+    seenCoinedSentence.add(dedupeKey);
+    const sp = spannedSentences[sentIdx];
+    const sentText = sp?.text ?? sentences[sentIdx] ?? '';
+    const existing = coinedMap.get(clean);
+    if (existing) {
+      existing.count += 1;
+    } else if (coinedMap.size < 40) {
+      coinedMap.set(clean, {
+        word: clean,
+        count: 1,
+        inferredSlot,
+        sampleSentence: sentText.slice(0, 200),
+        spanStart: sp?.start ?? -1,
+        spanEnd: sp?.end ?? -1,
+      });
+    }
+  };
+  for (let sIdx = 0; sIdx < taggedSentences.length; sIdx += 1) {
+    const toks = taggedSentences[sIdx];
+    for (let tIdx = 0; tIdx < toks.length; tIdx += 1) {
+      const tok = toks[tIdx];
+      if (!tok || tok.isCapitalized || tok.fromYggdrasil || tok.pos !== 'NOUN') continue;
+      const prev = toks[tIdx - 1];
+      const next = toks[tIdx + 1];
+      if (prev?.pos === 'DET' || prev?.pos === 'ADJ') {
+        recordCoined(tok.lower, 'det_noun', sIdx);
+      } else if ((prev?.pos === 'VERB' || prev?.pos === 'AUX') && next?.pos === 'DET') {
+        recordCoined(tok.lower, 'verb_noun_det', sIdx);
+      }
+    }
+  }
+  for (const t of finalized.svoTriples) {
+    for (const side of [t.subject, t.object]) {
+      const cleanSide = String(side ?? '').trim();
+      if (!cleanSide || cleanSide.includes(' ') || startsWithCapital(cleanSide)) continue;
+      if (isCoinedLowercaseUnknownNoun(cleanSide, effectiveLexicon)) {
+        const idx = sentences.indexOf(t.sentence);
+        recordCoined(cleanSide, 'svo_role', idx >= 0 ? idx : 0);
+      }
+    }
+  }
+  const coinedUnknownNouns = Array.from(coinedMap.values());
+
   return {
     engine: 'textacy-linguistic-v1',
     sentenceCount: sentences.length,
@@ -3792,6 +4479,7 @@ export function analyzeProseWithTextacy(
     adverbialModifiers,
     interjections,
     taxonomicAssertions,
+    coinedUnknownNouns,
   };
 }
 

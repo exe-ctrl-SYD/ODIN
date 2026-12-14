@@ -311,10 +311,30 @@ export interface AppendJournalInput {
 
 export interface JournalStorePort {
   append(input: AppendJournalInput): JournalEventEnvelope;
+  count?(worldId: string): number;
   list(worldId: string, sinceSeq?: number): JournalEventEnvelope[];
   verify(worldId: string): JournalVerificationResult;
   exportJson(worldId: string): string;
   importJson(worldId: string, jsonText: string): JournalVerificationResult;
+}
+
+function deepFreezeValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      deepFreezeValue(value[i]);
+    }
+  } else {
+    const rec = value as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (Object.prototype.hasOwnProperty.call(rec, key)) {
+        deepFreezeValue(rec[key]);
+      }
+    }
+  }
+  return Object.freeze(value);
 }
 
 export class InMemoryJournalStore implements JournalStorePort {
@@ -349,14 +369,14 @@ export class InMemoryJournalStore implements JournalStorePort {
       schemaVersion: input.schemaVersion ?? JOURNAL_SCHEMA_VERSION,
       actor: input.actor,
       type: input.type,
-      payload: JSON.parse(stableJsonStringify(input.payload)),
+      payload: deepFreezeValue(JSON.parse(stableJsonStringify(input.payload)) as Record<string, unknown>),
       prevHash,
     };
 
-    const envelope: JournalEventEnvelope = {
+    const envelope: JournalEventEnvelope = Object.freeze({
       ...unsigned,
       hash: computeJournalEnvelopeHash(unsigned),
-    };
+    });
 
     worldEvents.push(envelope);
     if (input.idempotencyKey) {
@@ -365,11 +385,14 @@ export class InMemoryJournalStore implements JournalStorePort {
     return envelope;
   }
 
+  public count(worldId: string): number {
+    return (this.eventsByWorld.get(worldId) ?? []).length;
+  }
+
   public list(worldId: string, sinceSeq = 0): JournalEventEnvelope[] {
     const worldEvents = this.eventsByWorld.get(worldId) ?? [];
-    return worldEvents
-      .filter((e) => e.seq > sinceSeq)
-      .map((e) => ({ ...e, payload: JSON.parse(stableJsonStringify(e.payload)) }));
+    if (sinceSeq <= 0) return worldEvents.slice();
+    return worldEvents.filter((e) => e.seq > sinceSeq);
   }
 
   public verify(worldId: string): JournalVerificationResult {
@@ -389,7 +412,13 @@ export class InMemoryJournalStore implements JournalStorePort {
     if (!check.valid) {
       return check;
     }
-    const normalized = parsed.map((e) => ({ ...e, worldId }));
+    const normalized = parsed.map((e) =>
+      Object.freeze({
+        ...e,
+        worldId,
+        payload: deepFreezeValue(e.payload),
+      }),
+    );
     const recheck = verifyJournalHashChain(normalized);
     if (!recheck.valid) {
       return recheck;

@@ -1157,7 +1157,7 @@
     }
 
     stepPhysics();
-    const dt = km.lastFrameMs ? Math.min(50, nowMs - km.lastFrameMs) : 16;
+    const dt = km.lastFrameMs ? Math.max(0, Math.min(50, nowMs - km.lastFrameMs)) : 16;
     km.lastFrameMs = nowMs;
     km.packetPhase = (km.packetPhase + dt * 0.00055) % 1;
 
@@ -1595,37 +1595,43 @@
       ctx.globalAlpha = isDimmed ? 0.18 : 1;
 
       if (detailNodes.length <= 450 && (node.whisperCount > 0 || node.isStub) && km.includeWhispers) {
+        const baseR = Math.max(1, Number(node.radius) || 6);
         ctx.save();
         ctx.strokeStyle = '#fb923c';
         ctx.globalAlpha = isDimmed ? 0.12 : 0.35 + pulseAmt * 0.45;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(node.x, node.y, node.radius + 3.5 + pulseAmt * 2.5, 0, Math.PI * 2);
+        ctx.arc(node.x, node.y, Math.max(1, baseR + 3.5 + pulseAmt * 2.5), 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
 
       if (node.boundaryState === 'sealed' || node.boundaryState === 'isolated') {
+        const baseR = Math.max(1, Number(node.radius) || 6);
         ctx.save();
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 1.6;
         ctx.setLineDash([3, 2.5]);
         ctx.beginPath();
-        ctx.arc(node.x, node.y, node.radius + 5, 0, Math.PI * 2);
+        ctx.arc(node.x, node.y, Math.max(1, baseR + 5), 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
 
-      if (node._bornAtMs && nowMs - node._bornAtMs < 1800) {
-        const life = 1 - (nowMs - node._bornAtMs) / 1800;
-        ctx.save();
-        ctx.strokeStyle = '#22d3ee';
-        ctx.globalAlpha = Math.max(0.08, life * 0.8);
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, node.radius + 4 + (1 - life) * 7, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
+      if (node._bornAtMs) {
+        const bornElapsed = Math.max(0, nowMs - node._bornAtMs);
+        if (bornElapsed < 1800) {
+          const life = Math.max(0, Math.min(1, 1 - bornElapsed / 1800));
+          const bornRadius = Math.max(1, (Number(node.radius) || 6) + 4 + (1 - life) * 7);
+          ctx.save();
+          ctx.strokeStyle = '#22d3ee';
+          ctx.globalAlpha = Math.max(0.08, life * 0.8);
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, bornRadius, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       drawNodeShape(ctx, node, node.radius);
@@ -1858,7 +1864,7 @@
       km.rafId = 0;
       const ws = document.getElementById('ws-kmap');
       if (!ws || !ws.classList.contains('active') || km.lens !== 'constellation') return;
-      drawConstellationFrame(now);
+      drawConstellationFrame(Math.max(Number(now) || 0, performance.now()));
       const shouldKeepTicking =
         km.liveIngest.active ||
         km.cameraTarget !== null ||
