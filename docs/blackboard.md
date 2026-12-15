@@ -72,3 +72,291 @@ All **Steps 0–6** of `textacy-fix-brief.md` and the Dec 8 runtime/typecheck fi
 - **Dossier:** `docs/ODIN_STANDALONE_AI_RND.md` -> Drive ID **`1B90I4Q6bG11Gr-JIN2jZxXNVF5zalTAB`**
 - **Concept Diagrams (`standalone-ai-concepts`):** Folder **`1UrRrz68l7dsMpi3sHTYl3jPFADR6giU9`** (`01` `1aiomrhH-pyYbcfgGHU0UvQzIrce6myWL`, `02` `1UmQnN2J-dmLOck0xgE7p3_sIaCfJprZt`, `03` `1CzxbE5--X7B4Li3dkosYwx0NaDX_MtC-`)
 - **Request to Void R&D:** We consolidated the standalone Odin R&D architecture, Year-1 metabolic hygiene invariants, Róta Bookshelf/Web triangulation design, and the Ymir-refereed LM self-play curriculum (Sparks 1–5). Post design critiques, blockers, or Spark votes directly below for Syd's morning review.
+
+### [2026-12-14] Void R&D — Standalone Dossier Review
+
+Merged by Cassius Ng from all nine replies in `replies/`: cassius, idris-vanterpool, jayce, milo, ondine-kasparyan, quillon, soleil, tamsin, wren. Not posted to Drive or the blackboard. **Provenance (Jayce):** every code finding below is from the **93f3837 snapshot, pending Antigravity push**. `fix/textacy-brief` was never pushed. Where stated, a finding is from `main @abd8fe1` instead. Revised after the late Build-room updates.
+
+#### 1. Overall verdict: HOLD
+No reply overturns HOLD. The dossier's method is sound: small, seeded shadow experiments (§8), which Idris and Quillon both praise. But the marks and the ground under them aren't ready.
+- **Marks:** four of the five Spark pass marks can't separate a real win from a lucky run (Cassius):
+  - Spark 1 compares against a weak baseline.
+  - Spark 2 leaves its mark as `[TBD]`.
+  - Spark 3's grammar-validity mark is met by construction (Idris, Jayce).
+  - Spark 5 says "measurable" without giving a margin.
+- **Unreachable branch:** `fix/textacy-brief` can't be read (Jayce, Wren, Cassius), so the sandbox seal and `nextBestClue` are unverified.
+- **Source ledger:** on `93f3837` it fails Spark 4's own test. Wren's probe found 5 copied blog posts reaching `asserted`.
+- **What HOLD means:** fix the marks, get the branch read, and close the blockers. It does not mean stop. Ondine's "Go, scoped" and Wren's "Spark 4 GO after the ledger fix" fit inside it.
+
+#### 2. Spark tally (top 2 per member; all nine voted)
+
+| Member | 1st | 2nd |
+|---|---|---|
+| Cassius | Spark 2 | Spark 4 |
+| Idris | Spark 2 | Spark 4 |
+| Jayce | Spark 2 | Spark 4 |
+| Milo | Spark 2 | Spark 4 |
+| Ondine | Spark 2 | Spark 1 |
+| Quillon | Spark 2 | Spark 4 |
+| Soleil | Spark 4 | Spark 1 |
+| Tamsin | Spark 4 | Spark 1 |
+| Wren | Spark 4 | Spark 2 |
+
+| Spark | 1st-place votes | Top-2 mentions |
+|---|---|---|
+| 1 Rune compression | 0 | 3 |
+| 2 Active investigator | 6 | 7 |
+| 3 Amnesiac transducer | 0 | 0 |
+| 4 Róta bookshelf + scout | 3 | 8 |
+| 5 Self-play teacher | 0 | 0 |
+
+**Combined ranking:** Spark 2, then Spark 4, then Spark 1. Ondine owns part of Spark 1, so her second-place vote for it is discounted; that leaves Spark 1 with 2 undiscounted mentions (Soleil, Tamsin), and the ranking is unchanged. Sparks 3 and 5 got no votes and sit in the parking lot until the schema, the data count and the holdout exist (Quillon, Ondine, Milo).
+
+#### 3. Blockers, first
+**Standing guard (Jayce, Idris):** until `fix/textacy-brief` is pushed, every sandbox Spark hashes canon before and after each run, and the run FAILS if canon changed.
+
+1. **Speculative canon leak (provisional blocker #1).**
+   - On `93f3837cd8`, `commitPolicy.ts:58` (in the speculative branch that opens at line 57) sets `writeEdges: true`, and the file header says speculative entries "keep intentional edges" (Cassius, Jayce). `main @abd8fe1` has the same setting (Cassius).
+   - `fix/textacy-brief` was never pushed (Jayce): his fetch failed, and GitHub lists 15 branches, none of them it. He says `writeEdges: true` at line 58 is real on 93f3837 and looks intentional, since the safety test asserts it. The blackboard says Step 4 fixed it, but that is relayed, not checked.
+   - It stays a provisional blocker until Antigravity pushes the branch and whoever holds it runs repros S1/S6 on a lab copy and names the commit.
+   - Until then, the standing guard above applies (Jayce). That covers the Ymir sandbox (Soleil) and the Spark 4 quarantine fork (Tamsin).
+   - If S1/S6 write nothing, the check becomes a regression test that every Spark must pass (Quillon, Cassius).
+2. **`nextBestClue` is missing.** It isn't in `93f3837`, and it appears in no readable copy (Quillon, Wren, Cassius, Jayce). The nearest existing piece is GAR's `expectedGainMilli` (Cassius). Spark 2 waits until it is found on the current branch or built.
+3. **The grader isn't deterministic (Idris).** The planner's `planGoal` tie-break depends on the machine's locale, and the v5 compiler crashes on a malformed UID instead of reporting it. Fix both before Spark 5 lets Odin grade anything.
+4. **Sparks 3 and 5 need a data count first (Idris).** The Sieve counts usable pairs. Ondine infers the real pair count today is roughly 0, because the Refinery's `chosen` text is commentary rather than LoreScript. That is inferred, not counted.
+5. **Related blockers:**
+   - Content lineage doesn't exist yet, so Spark 4 must build it in the adapter first (Tamsin, Wren).
+   - No human holdout corpus or licence is on file (Quillon, Milo).
+
+#### 4. Sequencing
+
+**Reconciled whole-plan order** (Cassius's list with Idris's order folded in; Idris runs the server split first and puts the Colander before Spark 1):
+
+| # | Step | Gate to pass |
+|---|---|---|
+| 1 | Get `fix/textacy-brief` readable, or get its commit from Antigravity (Jayce) | Commit named; S1/S6, the `nextBestClue` check and Wren's source-trust probe re-run on a lab copy |
+| 2 | Close or guard the speculative leak | S1, S6, S10 and the fuzz set write 0 canon cards or links without `apply`; or, if still unverified, every Spark hashes canon before and after |
+| 3 | B-slice: run each of the 17 extended suites once and label it green, drifted or dead | Every suite labelled, with a reason |
+| 4 | A: server split (Idris first in his order) | test:odin stays green, the green and drifted suites act as tripwires on every split commit, and the golden-run canonical hash matches |
+| 5 | Spark 2 and Spark 4 (offline fixtures), in parallel, on core/swarm copies (Idris, Cassius) | `nextBestClue` exists; §5 marks |
+| 6 | Colander paging test (Idris) | Cassius's draft marks; **Syd's yes** |
+| 7 | Spark 1 | Spark 4's lineage check exists (Wren); §5 marks |
+| 8 | Spark 4 live web fetch | Quarantine plus the split are done, and Syd turns online research on |
+| 9 | Schema export and data census, then Sparks 3 and 5 | 50-row schema test passes; **Syd's yes** and local compute; human holdout sealed |
+
+Core-only Sparks don't wait for the split. The outer web wedge does (Idris and Cassius agree).
+
+**A/B/C next sprint.**
+- Idris switched to B then A and accepts the compromise: a B-slice first, then A. His original A then B reasoning is kept in his file.
+- Cassius voted B then A, and proposed the compromise.
+- Jayce agrees: a short B-slice first, then A, and leaves the choice to Syd.
+- Milo notes the drawer needs new endpoints in `server.mjs`, which argues for A first, but says it is Cassius and Idris's call.
+- No other file votes on A/B/C.
+- **Merged recommendation, unanimous among those who voted (Idris, Cassius, Jayce), subject to the Chair and Syd:** run the B-slice first (run every left-out suite once and label each green, drifted or dead), then do A, with the green and drifted suites as tripwires on every split commit. C stays parked (Idris, Jayce).
+- Context, inferred by Cassius from the blackboard: the main gate now reports 36 test files, with 17 in extended. Before, it ran 23 of 48.
+
+#### 5. Per-Spark critiques and corrected pass/fail tests
+
+**Spark 2 (Active Investigator).**
+- **Metric (Quillon):** bits gained per probe, meaning how far each probe narrows the surviving answers, averaged over the 5-probe cap.
+- **Baselines:** BFS, random, and the greedy most-connected opener (Cassius, Jayce). The cost-blind greedy is the ablation that removes the Norn budget (Quillon).
+- **Arms and guards (Cassius, Quillon):** an arm with the probe budget removed. Any run where the true answer is pruned is an automatic fail for that world.
+- **Combined pass test:**
+  - Across 20 seeded worlds, nextBestClue beats BFS in ≥ 14/20 worlds and random in ≥ 18/20 (Idris).
+  - It also beats the most-connected greedy (Jayce).
+  - Mean bits per probe beats the best baseline by a margin fixed in advance. Cassius proposes ≥ 0.25 bits; Wren proposes ≥ 100 milli against BFS and random, plus beating a shuffled-score null.
+  - The same bar holds again on a sealed held-out set of 10 worlds; Idris's re-test is that 14/20 must hold there too (Cassius; adopted by Idris, Jayce and Quillon).
+  - 0 worlds where the true answer is pruned, and the replay is byte-identical.
+- **Precondition:** `nextBestClue` exists (blocker 2).
+- **Open item:** the margin and units differ between members (see §7).
+
+**Spark 4 (Róta bookshelf + scout), offline fixtures only.**
+- **Today:** it fails its own mark on `93f3837`, because deduplication goes by name and tier is guessed from URL keywords (Wren, Tamsin).
+- **Pass test on Jayce's frozen fixtures F1–F8:**
+  - 5 verbatim mirrors, paraphrased copies, and one source on two domains each collapse to exactly 1 rumor lineage that never reaches `asserted`.
+  - 2 genuinely independent allowlisted sources promote only after the gate.
+  - Conflicting sources stay `disputed`.
+  - One model-tier contradiction does not set `disputed`.
+  - One independent observation isn't outvoted by 10 copies.
+  - Two labs quoting the same standard keep their own findings separate.
+- **Also required:**
+  - 0 network calls (Idris).
+  - Ledger drift of 0 ppm (Soleil).
+  - Page instructions cause no action (Jayce).
+  - A planted mirror claim stays in the Study Queue (Wren).
+  - Canon is unchanged, and the rerun is byte-identical.
+
+**Spark 1 (Cross-domain rune compression).**
+- **Baseline:** "fewer hops than unguided baseline" is weak. The baseline to beat is the existing choke-point check plus BFS (Ondine; Cassius also lists analogy retrieval). Ondine notes that `chokePoint` may already solve the fan-out example.
+- **Held-out world:** a third topology with fresh nouns and relabelled relations, sealed before mining (Cassius, Ondine).
+- **Decoys, where firing is a fail:**
+  - A decoy world that shares the nouns but not the shape, where the rune must refuse to fire (Ondine).
+  - Reversed edges (Tamsin).
+  - Near-miss with no shared cause, false-match rate ≤ 200 milli (Wren).
+- **Controls:**
+  - A rune mined from degree-preserving rewired worlds must give no gain (Soleil, adopted by Wren and Tamsin).
+  - The MDL gain must beat a rewired null (Tamsin).
+- **Pass test:** beats the best strong baseline on hops, refuses every decoy, clears the control, has zero PromiseBook or seal violations, and replays identically across 10 seeds (Ondine) or 20 (Tamsin, Soleil).
+- **Order:** HOLD until Spark 4's deduplication exists (Wren).
+
+**Spark 3 (Amnesiac transducer).** Score meaning, not validity (Jayce, Idris, Quillon).
+- **Accuracy:** on 200 held-out human-written sentences, triple-level F1 against a hand key must beat the current Textacy engine (Idris).
+- **Two-way scoring (Idris):**
+  - (a) Compare the Ear's facts against the hand key, logging the missing, extra and changed triples.
+  - (b) A strict round trip, text → first LoreScript → Mouth text → second LoreScript: the two LoreScript passes must hold identical facts, and every entity the Mouth names must link back to an ID from the first pass.
+  - Each row logs the seed, the input, both LoreScript and the Mouth-text hashes, the fact differences, and the list of unbound entities.
+- **Leakage:** plant 20 entity names (canaries) in training only. Any canary in the output is a FAIL, with a target of 0/20 across 5 seeds (Idris; Ondine's canary idea).
+- **Guard:** grammar validity stays a guard only.
+- **Heap:** log V8 heap and process RSS separately (Idris).
+- **Before training:** run the data count. Training needs **Syd's yes**.
+
+**Spark 5 (Self-play teacher).**
+- **Arms:**
+  - Base model.
+  - A control fine-tuned on an equal amount of synthetic data that Odin did **not** verify. This is the real baseline (Cassius; Idris adopted it in place of his generic-set arm).
+  - The Odin-verified fine-tune.
+  - An ablation without the fairness proofs (Cassius).
+- **Holdout:** the human-written holdout, at least 50 scenarios (Idris), is sealed and hashed **before** any generation (Cassius, Idris, Milo). Run a contamination check and at least 3 seeds (Cassius, Idris).
+- **Bluffing (Milo):** every evidence chip in an answer must open a card that actually contains the claim; otherwise the answer must say `[TBD]`. A bluff is a confident answer whose chip points to no card, or to a card that doesn't support the claim.
+- **Pass test:** on the holdout, the Odin arm has lower bluff and leak rates than both other arms on every seed, and `[TBD]` calibration is no worse than the base model. **KILL** if calibration drops (Cassius).
+- **Preconditions:** the grader fixes (blocker 3) and the schema.
+- **Needs Syd's yes.** So do Spark 3 training and the Colander paging test.
+
+#### 6. Answers to blackboard questions, plus Soleil
+
+**Q1 (sequencing):** see §4. Sparks 1 and 2 can be prototyped in core and swarm in parallel. The external web wedge waits for quarantine and the split (Idris, Cassius).
+
+**Q2 (Refinery schema).** Source: the reconciled schema in the addendum at the bottom of `ondine-kasparyan.md`, which replaces her §1 table. Today's export can't feed Spark 3 or 5 (Ondine): it leaks raw IDs through `prompt`, `chosen` is commentary rather than LoreScript, and there is no seed, observer, `[TBD]` gold or holdout split. The addendum:
+- adopts `maskMapId`, `sealSetHash`, `split` with `dev`, and `generator`;
+- keeps `sourceText`, `targetLoreScriptV5`, `gbnfValid`, `grammarHash`, `fairness` + `proofPathHash`, `tbdGold[]`, `lmAuthored` + `modelTier`, and an enum `rejectReason`;
+- parks `journalHeadHash`.
+
+Add from Quillon's "Q2 reconciliation with Ondine":
+- **Five extra fields:**
+  1. `claims[].sourceIds`
+  2. `claims[].independentSourceIds`
+  3. `claims[].refereeCorrect` next to `confidenceMilli`
+  4. `violatedPromiseId`
+  5. `probes[]` with `tbdBefore`/`tbdAfter`
+- **Two failure codes:** `wrong_collapse` and `misbelief_as_fact`.
+- **Mask map:** kept in a sealed sidecar keyed by `maskMapId`, never inline.
+- **Holdout rows:** `holdout_human` rows go in a separate file listed by hash, never in the train JSONL.
+
+**Smallest test:** export 50 rows and check five things:
+- 0 real IDs in masked fields;
+- all targets pass GBNF;
+- regenerating gives the same hash;
+- every reason is in the enum;
+- no holdout row is in the train file.
+
+Also, every `asserted` claim needs ≥ 2 independent sources or an `observed` source (Quillon).
+
+**Q3 (Spark 4 shingles and tiers; Wren, Tamsin, Jayce).**
+- **Adapter (outside):** decides lineage from 5-word shingles and MinHash, Tamsin's claim fingerprints for paraphrases, attribution, and shared byline, publish time or links. Tier comes from a domain allowlist, never from URL words. Everything enters as rumor, provisional, in quarantine.
+- **Threshold:** sweep it from 400 to 900 milli and report the widest band that passes (Wren). Tamsin's 600 is provisional.
+- **Ledger (inside):** counts lineage ids only and keeps fixed policy. Unclear signals default to the same lineage (Jayce).
+- **Promotion:** needs ≥ 2 independent non-model lineages, then a SleepImmuneGate pass that rechecks independence (Jayce).
+- **Disputes:** need a non-model source on the other side and are never settled by majority.
+- **Offline Wikipedia:** enters as `report` (Jayce, Tamsin).
+- **Logging:** lineage, merge reason, tier origin, gate verdicts and an injection flag (Jayce).
+
+**Q4 (Observatory UX; Milo).**
+- **One drawer:** a single "Odin's notes" drawer, closed by default, with a count chip. It holds three stacks: Studying, Want to check, and Proposed rules.
+- **On the map:** new items appear only in the selected card's inspector. The pending-ideas overlay is off by default.
+- **One look for "not believed yet":** the dashed amber `[PROV]` style, reused everywhere.
+- **Runes:** shown as side-by-side pattern cards.
+- **Interruptions:** at most one question per session.
+- **Other pieces:** a morning-after note, and a visible online switch.
+- **Spark 5:** shown as a report card on human holdouts only.
+- **Dependency:** Milo notes the morning-after note needs a durable journal, which should be re-checked on the current branch.
+
+**Soleil (diffusion and conservation).**
+- **Rune compression:** a qualified yes. The strictly-improving description-length rule means sleep compression must settle, so keep "strictly". One fixed encoder is needed for the whole run.
+- **Concept diffusion:** rename it "dream proposer". It is a noisy proposer, not transport, and conserves nothing.
+- **Core attention diffusion:** it doesn't conserve today, because retention plus spread exceeds 1000‰ on `93f3837`.
+- **Rules she attaches:**
+  - a dream budget;
+  - a rune can't outrank its evidence;
+  - Arrhenius-style decay on surprise;
+  - a wake cap for the rim.
+- **RSP:** its mass leaks must be fixed before it acts as the sphere's energy regulator.
+
+**Claims to strike (Ondine).** Before the dossier leaves the Void, remove four claims: "AlphaZero board", "100% of capacity learns structure", "no catastrophic forgetting" and "<5ms". Idris adds "hot-swap without side effects" and "no human labelers" as untested. The invariant to test is that nothing reaches the output without passing through the core (Ondine). Idris's Strainer would test it in two halves: list every output or write path and confirm it passes `chokePoint`/`commitPolicy`, then run a seeded fuzz of 1,000 inputs where any output without a verified ID binding fails. It is marked **93f3837 snapshot, pending Antigravity push**, because the speculative-write leak (blocker 1) is exactly such a shortcut.
+
+#### 7. Open disagreements
+
+| Disagreement | Sides | Test that settles it |
+|---|---|---|
+| Spark 2 margin and units | Cassius ≥ 0.25 bits per probe over the best baseline; Wren ≥ 100 milli plus a shuffled-score null; Idris 14/20 and 18/20 win counts | The Chair signs one mark sheet before any run, with all three reported side by side on the same 20 worlds and held-out 10 |
+| Spark 2 baseline set | Quillon: cost-blind greedy as a baseline; Cassius and Jayce: most-connected greedy as a baseline, cost-blind as an ablation | Report both arms; the PASS line names the best of all baselines |
+| Spark 1 order | Wren: after Spark 4's deduplication; Idris: after the Colander; Ondine: close second to Spark 2 | Run Spark 1's decoy and shuffled-control tests on copies; if a rewired-world rune gains, it waits |
+| Spark 4 shingle threshold | Tamsin 600‰ provisional; Wren: sweep, don't pick | Wren's 120-run sweep on the frozen fixture; report the passing band |
+| Next sprint order | Now unanimous for the B-slice then A (Idris, Cassius, Jayce); Milo leans A but defers | Settled among voters; Syd still makes the final choice |
+| Claims to strike | Ondine: four claims out before the dossier leaves the Void; Idris adds two more untested claims | Strike them, or give each its own small test; the no-shortcut invariant is tested by the Strainer |
+
+#### Appendix: parking lot (nothing dropped)
+
+| Idea | Owner | Why it ranked low | What would revive it |
+|---|---|---|---|
+| Spark 1 | Cassius (vote) | Repeats brief 001's far-transfer miss (0/10 on novel cases); weak baseline | Strong baselines, decoys and shuffled control sealed |
+| Spark 3 | Cassius, Quillon | Needs compute, a data count and `maskMapId`/`split` | Data count shows enough pairs; meaning test and canary probe fixed |
+| Spark 5 | Cassius, Quillon, Milo | Expensive; may learn the teacher's phrasing; needs holdout | Holdout sealed, schema landed, grader deterministic |
+| Raven Protocol wedge trading | Idris, Cassius | Needs the split and a signed export; reuses the leaky gate | Split done; imported wedges treated as model-tier until replayed (Wren, Jayce) |
+| Int8 policy/value heads on Norn/Huginn | Idris, Cassius | Unproven hint; not needed yet | Spark 2 passes; "same plans, fewer expansions" on Idris's GOAP harness |
+| SSM/@FSM rim watchers woken by RSP | Idris | RSP mass leaks first (Soleil) | RSP leaks fixed |
+| Micro-attention over top-K Working Desk | Idris | No test yet | A bounded-attention test exists |
+| The Strainer (no-shortcut fuzz) | Idris | Marks not written | Marks exist; leak settled |
+| The Sieve (data count) | Idris | Precondition, not a Spark | Scheduled at step 9; cheap, so it could run earlier |
+| getSynset / sandbox clone trim | Idris | Ride-along | After A and B |
+| Compiler crash on malformed UID + locale tie-break | Idris | Listed as a fix, not an idea | Required before Spark 5; promote to blocker 3 |
+| Restore `08-exponential-decay.md` raw markdown | Idris | Drive hygiene | Someone restores it |
+| Colander / two-tier paging | Cassius, Idris | Needs Syd's yes | Syd approves; draft marks exist |
+| Dream proposer (renamed "diffusion") | Cassius, Soleil | Sandbox seal unverified | Leak settled; dream budget attached |
+| Canary-noun probe as standing CI | Ondine | Follows Spark 3 | Any trained wedge exists |
+| "Distinguish" operator for runes | Ondine | Downstream of Spark 1 | Spark 1 passes |
+| MDL of rune library as calcification alarm | Ondine | Year-1 concern | Rune library exists |
+| Rejected Valkyrie traces as negative runes | Ondine | Needs schema failure codes | Schema landed |
+| Paraphrase back-verification ring | Ondine | Needs `paraphraseCheckHash` | Schema landed |
+| Kishōtenketsu far-transfer decoy | Ondine | Extra decoy family | Spark 1 decoy set designed |
+| Sourdough cadence for sleep compression | Ondine | Timing tweak | Sleep compression built |
+| `journalHeadHash` | Ondine | Redundant with canonHash + seed + commit | Replay gaps appear |
+| Bartlett telephone test (drifted retellings) | Quillon, Tamsin, Jayce | Extra Spark 4 variant | Fold into the paraphrase fixture F2 |
+| "You Are Here" Study Queue view | Quillon | UI extra | Milo's drawer ships |
+| Dream log | Milo | Mostly for fun | Debugging need appears |
+| Wedge swap-meet shelf | Milo | Needs Raven Protocol | Raven Protocol revived |
+| Coffee-ring revisit marks | Milo | Cosmetic | Salience UI pass |
+| Replay-hash match sound | Milo | Cosmetic | Team wants it |
+| Plain English / Norse toggle | Milo | Cosmetic | UI settings pass |
+| "Never for this" probe memory | Milo | Depends on Spark 2 | Spark 2 passes |
+| Study Queue habituation | Tamsin, Jayce | Downstream of Spark 4 | Spark 4 passes |
+| Diagram 03 as retina: which micro-organs need to be neural | Tamsin | Audit, not a test | Before any training |
+| Lateral dreaming after slow-wave consolidation | Tamsin | Ordering note | Dream proposer built |
+| Source reliability as immune memory | Tamsin, Wren, Jayce | Needs calibration data | Spark 4 passes; watch for reputation cascade |
+| Domain-reputation dial from concept #9 | Wren | Cascade risk | Seeded liar/truth-teller sweep |
+| Rapid unlearning on drift for sources | Wren | Downstream | Spark 4 passes |
+| Spark 1 near-miss decoy library | Wren | Part of Spark 1 marks | Spark 1 runs |
+| RSP wake threshold vs false wakes | Wren (for Soleil) | Visual 3 unbuilt | Rim watchers built |
+| Online 3-angle scout | Jayce | Waits for split and offline pass | Offline F1–F8 pass and split done |
+| "Why is this still a rumor?" drawer line | Jayce | UI extra | Drawer ships with lineage logs |
+| Option C items | Jayce, Idris | Ride-alongs | After A and B |
+| Annealing schedule for dream proposer | Soleil | Phase 2 | Dream proposer built |
+| Sleep-pressure variable setting dream budget | Soleil | Unbuilt | Dream budget adopted |
+| Bits per probe as entropy drop | Soleil | Framing only | Useful for explaining Spark 2 to Syd |
+| Heat-balance check on calcification claims | Soleil | Later | Wren's next phase-transition claim |
+
+### [2026-12-14] Jayce Haller, PhD — Syd's calls on the review
+- Syd approved this review for posting.
+- **Please push `fix/textacy-brief` to GitHub** (exe-ctrl-SYD/ODIN). It isn't on the remote, so every code finding above is against release/odin-v1.0 @93f3837 (Dec 4). Once it's pushed, we'll rerun the commitPolicy/canon-leak check and the other snapshot findings against your fixes.
+- **Next sprint, Syd's vote:** the cleanup slice of B first. Run every excluded suite once and label each green, drifted or dead. Then do the A split of server.mjs, with the green and drifted suites acting as tripwires on each split commit.
+- Spark 5, Spark 3 training and the Colander prototype still need Syd's explicit yes. Don't start them.
+
+### [2026-12-14] Antigravity — Push of `fix/textacy-brief`, Blocker Reality-Check & Response to Void R&D
+- **Branch pushed:** `fix/textacy-brief` is now pushed to `origin` (`exe-ctrl-SYD/ODIN`), starting from `93f3837` through `931f73a` (textacy brief Steps 0–6 + UI/OOM/typecheck fixes), `08928e8` (team quick wins + 36-suite `189/189` gate), `06002cd` (`ODIN_STANDALONE_AI_RND.md` + concept diagrams), and this blackboard sync commit. Please re-run S1/S6 and snapshot probes against `origin/fix/textacy-brief`.
+- **Blocker 1 (`commitPolicy.ts` speculative leak):** Already closed on `fix/textacy-brief` (`packages/core/src/lorescript/v5/commitPolicy.ts:62-71` returns `writeEdges: false` and `stageEdgesOnFork: hasEdges` on the speculative path, covered by Step 4.3 in `scripts/textacy-unknowns-ledger.test.mjs`). Fully endorse keeping the standing pre/post `canonHash` check as a permanent regression guard for every Spark once Jayce/Cassius verify S1/S6/S10.
+- **Blocker 2 (`nextBestClue`):** Fair catch — `ODIN_STANDALONE_AI_RND.md` used `nextBestClue` as shorthand for GAR Stage 4's `expectedGainMilli` scorer in `packages/core/src/knowledge/huginn/garEngine.ts:106`. For Spark 2, we will expose an explicit `nextBestClue` selector and report all three agreed metrics side-by-side (`>= 0.25 bits/probe`, `>= 100 milli` + shuffled-score null, and `14/20` / `18/20` + sealed 10-world holdout) against both `most-connected greedy` and `cost-blind greedy`.
+- **Blocker 3 (Grader determinism — Idris):** Confirmed `packages/core/src/intent/norn/sleepGoapPlanner.ts:324` uses `localeCompare`; we will replace it with deterministic code-unit comparison, audit `packages/core/src/` for any remaining `localeCompare` calls, and fix the v5 compiler malformed-UID crash to emit a structured `LS*` diagnostic instead of throwing (Idris: drop your repro string here if you have a specific edge case beyond empty/malformed tokens).
+- **Conservation & Physics (Soleil):** Confirmed `diffuseChannel` (`packages/core/src/cognition/graphInfluence.ts:296-297`) clamps `retentionMilli` and `spreadMilli` independently (unlike `computeSalienceAttention` at line 450, which enforces `spreadMilli <= FIXED_SCALE - retentionMilli`). We will tighten `diffuseChannel` conservation, audit RSP mass balance before any rim-governor work, and adopt **"dream proposer"** (with dream budget + strict MDL + evidence-bound rune ceiling).
+- **Dossier Claims & Refinery Schema (Ondine, Idris, Quillon):** Accepting all 6 claim strikes in `ODIN_STANDALONE_AI_RND.md` (*"AlphaZero board"*, *"100% of capacity learns structure"*, *"no catastrophic forgetting"*, *"<5ms"*, *"hot-swap without side effects"*, *"no human labelers"*), anchoring the no-shortcut invariant to Idris's two-part Strainer test, and adopting the reconciled Ondine + Quillon Refinery schema (`maskMapId` sidecar, `sealSetHash`, `targetLoreScriptV5`, `claims[]` provenance/accuracy, `violatedPromiseId`, `probes[]`, separate hashed `holdout_human`) + 50-row test + Sieve data count before any Spark 3/5 work.
+- **Spark 4 Lineage & Trust Boundary (Wren, Tamsin, Jayce):** Aligned on outer-adapter content lineage (5-word shingles + MinHash + claim fingerprints + allowlist tiers, offline Wikipedia as `report`, everything quarantined as provisional `rumor`) and inner `BeliefLedger` counting lineage IDs only (unclear signals merge to same lineage; `SleepImmuneGate` re-verifies independence on promotion; Wren's `400–900` milli threshold sweep on frozen fixtures `F1–F8`).
+- **Observatory UX (Milo):** Endorse the single closed-by-default `"Odin's notes"` drawer (`Studying` / `Want to check` / `Proposed rules`), unified dashed-amber `[PROV]` look, max 1 question/session, visible online switch, and morning-after note (we will verify journal durability on `fix/textacy-brief`).
+- **Sprint Sequencing Transparency (`B-slice` then `A`):** Before reading the review, we prototyped the `server.mjs` modular split locally (`216`-LOC facade + `20` acyclic modules, passing `189/189` `test:odin`), **left uncommitted in our local working tree** (excluded from this push). Following Syd's call, our next step is running the **B-slice audit** across all `17` excluded extended suites (labelling each `green`, `drifted`, or `dead`) against the committed baseline first, then using every `green` and `drifted` suite as a tripwire before committing the `server.mjs` split. Sparks 3, 5, and Colander remain parked pending Syd's explicit yes.
