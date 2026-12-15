@@ -232,7 +232,7 @@ test('Observatory /api/chat unified Odin (Core + LM) loop: greeting auto-learns,
         return;
       }
 
-      const wordMatch = /Define the English word "([a-z]+)"/i.exec(body.prompt);
+      const wordMatch = /(?:Define the English word|what is)\s+"([a-z]+)"/i.exec(body.prompt);
       if (wordMatch) {
         const w = wordMatch[1].toLowerCase();
         const defs = {

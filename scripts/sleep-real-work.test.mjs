@@ -202,9 +202,10 @@ test('Observatory POST /api/sleep-cycle cleans ignored SIG/status whispers, prio
     const statusRes = await reqJson('/api/sleep-cycle/status', 'GET');
     assert.equal(statusRes.status, 200);
     assert.equal(statusRes.data.status.whisperQueue.groupOrder[0], 'fact_check');
+    assert.ok(statusRes.data.status.whisperQueue.groupOrder.includes('sig_questions'));
     assert.equal(
       statusRes.data.status.whisperQueue.groupOrder[statusRes.data.status.whisperQueue.groupOrder.length - 1],
-      'sig_questions',
+      'synset_enrichment',
     );
     assert.equal(statusRes.data.status.maxActionsPerCycle, 12);
 

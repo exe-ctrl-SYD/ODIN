@@ -1,0 +1,591 @@
+// @target: /apps/observatory/server/routes/diagnosticsAndEvalRoutes.mjs | @lang: javascript
+// @intent: HTTP routes for GraphWalks, Training Refinery, error reporting, self-test diagnostics, and evaluation harnesses.
+
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { generateSyntheticGraphWalkTask } from '../../../../packages/core/dist/index.js';
+import {
+  isLoopbackEndpoint,
+  probeLoopbackEndpoint,
+  runNeuroCognitiveGraphWalk,
+} from '../../../../packages/linguistics/dist/index.js';
+import {
+  exportGraphWalkTrainingTrajectory,
+  serializeTrainingTrajectoriesJsonl,
+} from '../../../../packages/swarm/dist/index.js';
+import {
+  formatAiDiagnosticReport,
+  runCoreSelfTests,
+} from '../../diagnostics.mjs';
+import {
+  OBSERVATORY_DIR,
+  YGGDRASIL_MAX_BODY_BYTES,
+  clipText,
+  formatNodePreview,
+  readJsonBody,
+  sendJson,
+} from '../httpUtils.mjs';
+import {
+  appendTrainingTrajectories,
+  countRefineryRecords,
+  errorStore,
+  getActiveWorkspacePaths,
+  readRefineryRecords,
+  recordTrace,
+  rt,
+} from '../runtimeState.mjs';
+import {
+  buildStatePayload,
+  buildWorldTelemetry,
+} from '../statePayloads.mjs';
+
+export async function handleDiagnosticsAndEvalRoutes(req, res, url) {
+if (req.method === 'POST' && url.pathname === '/api/graphwalks/probe') {
+    const body = await readJsonBody(req);
+    const endpointUrl = String(body.endpointUrl ?? 'http://127.0.0.1:11434/api/generate').trim();
+    const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
+    const probe = await probeLoopbackEndpoint({ endpointUrl, apiFormat });
+    sendJson(res, 200, { probe });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/graphwalks/run') {
+    const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+    const observer = body.observer ?? 'creator:odin';
+    const role = body.role ?? 'creator';
+    let rawPrompt = typeof body.rawPrompt === 'string' ? body.rawPrompt : '';
+    let groundTruthNodes = Array.isArray(body.groundTruthNodes)
+      ? body.groundTruthNodes.map(String)
+      : undefined;
+    let taskId = String(body.taskId ?? 'custom-graphwalk');
+    const paraphraseQuery = Boolean(body.paraphraseQuery) || body.samplePreset === 'paraphrase-16k';
+
+    if (!rawPrompt.trim()) {
+      let operation = 'bfs';
+      if (body.samplePreset === 'parents-16k') operation = 'parents';
+      else if (body.samplePreset === 'common-parents-16k') operation = 'common_parents';
+      else if (body.samplePreset === 'grandparents-16k') operation = 'grandparents';
+      const sample = generateSyntheticGraphWalkTask({
+        seed: Number(body.seed ?? 4242),
+        nodeCount: 700,
+        edgeCount: 2700,
+        operation,
+        depth: operation === 'bfs' ? 2 : undefined,
+        includeFewShot: true,
+        paraphraseQuery,
+      });
+      rawPrompt = sample.rawPrompt;
+      groundTruthNodes = sample.answerNodes;
+      taskId = body.samplePreset || sample.id;
+    }
+
+    const result = await runNeuroCognitiveGraphWalk({
+      taskId,
+      rawPrompt,
+      groundTruthNodes,
+      useLoopbackModel: Boolean(body.useLoopbackModel),
+      strictLmOnly: Boolean(body.strictLmOnly),
+      rawLmBaseline: Boolean(body.rawLmBaseline),
+      cognitiveLoop: Boolean(body.cognitiveLoop),
+      ...(body.maxCognitiveTurns ? { maxCognitiveTurns: Number(body.maxCognitiveTurns) } : {}),
+      endpointUrl: body.endpointUrl,
+      modelName: body.modelName,
+      apiFormat: body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama',
+    });
+    const enrichedResult = {
+      ...result,
+      truthCount: Array.isArray(groundTruthNodes) ? groundTruthNodes.length : null,
+      groundTruthLine: Array.isArray(groundTruthNodes)
+        ? formatNodePreview(groundTruthNodes, 30)
+        : null,
+    };
+    rt.state.lastGraphWalk = enrichedResult;
+    rt.state.lastGraphWalkView = 'single';
+    const canExportSingle =
+      result.mode !== 'strict-lm-failed' &&
+      result.mode !== 'cognitive-loop-failed' &&
+      result.mode !== 'raw-lm-baseline' &&
+      result.query !== null &&
+      (result.mode !== 'cognitive-loop' ||
+        ((!result.evaluation || result.evaluation.f1 >= 0.999) &&
+          (result.hallucinatedNodes?.length ?? 0) === 0));
+    if (canExportSingle) {
+      appendTrainingTrajectories([exportGraphWalkTrainingTrajectory(result)]);
+    }
+    recordTrace(
+      'Huginn GraphWalk',
+      rt.state.stage,
+      `Executed ${result.loreScriptQuery || 'uncompiled query'} [${result.mode}] over ${result.nodeCount}V/${result.edgeCount}E (${result.lmInputTokens} vs ${result.rawPromptTokens} tokens, -${result.contextReductionPct}%).`,
+    );
+    sendJson(res, 200, { result: enrichedResult, state: buildStatePayload(observer, role) });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/graphwalks/benchmark') {
+    const body = await readJsonBody(req);
+    const observer = body.observer ?? 'creator:odin';
+    const role = body.role ?? 'creator';
+    const usedLoopbackRequest = Boolean(body.useLoopbackModel);
+    const strictLmOnly = Boolean(body.strictLmOnly);
+    const rawLmBaseline = Boolean(body.rawLmBaseline);
+    const cognitiveLoop = Boolean(body.cognitiveLoop);
+    const maxCognitiveTurns = body.maxCognitiveTurns ? Number(body.maxCognitiveTurns) : undefined;
+    const paraphraseQuery = Boolean(body.paraphraseQuery);
+    const rows = [];
+    let peakHeapMB = 0;
+
+    const pushBenchmarkRow = (scaleLabel, resWalk, truthNodes, taskOpLabel) => {
+      const mb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+      if (mb > peakHeapMB) peakHeapMB = mb;
+
+      const clippedTurns = Array.isArray(resWalk.cognitiveTurns)
+        ? resWalk.cognitiveTurns.map((t) => ({
+          turn: t.turn,
+          lmInputTokens: t.lmInputTokens,
+          lmOutputTokens: t.lmOutputTokens,
+          lmThoughtAndReply: clipText(t.lmThoughtAndReply, 900),
+          recalls: Array.isArray(t.recalls)
+            ? t.recalls.map((rc) => ({
+              loreScriptQuery: rc.loreScriptQuery,
+              op: rc.op,
+              totalNodeCount: rc.totalNodeCount,
+              truncated: rc.truncated,
+              exploredNodes: rc.exploredNodes,
+            }))
+            : [],
+          ...(t.huginnInjectionText ? { huginnInjectionText: clipText(t.huginnInjectionText, 700) } : {}),
+          emittedFinalAnswer: t.emittedFinalAnswer,
+        }))
+        : undefined;
+
+      rows.push({
+        taskId: resWalk.taskId,
+        scale: scaleLabel,
+        op: taskOpLabel ?? resWalk.query?.op ?? 'unknown',
+        mode: resWalk.mode,
+        nodeCount: resWalk.nodeCount,
+        edgeCount: resWalk.edgeCount,
+        fewShotSkippedChars: resWalk.fewShotSkippedChars,
+        rawPromptTokens: resWalk.rawPromptTokens,
+        lmInputTokens: resWalk.lmInputTokens,
+        lmOutputTokens: resWalk.lmOutputTokens,
+        exploredNodes: resWalk.exploredNodes,
+        contextReductionPct: resWalk.contextReductionPct,
+        answerCount: resWalk.answerNodes.length,
+        truthCount: Array.isArray(truthNodes) ? truthNodes.length : resWalk.answerNodes.length,
+        precision: resWalk.evaluation?.precision ?? 1,
+        recall: resWalk.evaluation?.recall ?? 1,
+        f1: resWalk.evaluation?.f1 ?? 1,
+        timingMs: resWalk.timingMs,
+        queryText: clipText(resWalk.queryText, 600),
+        loreScriptQuery: resWalk.loreScriptQuery,
+        finalAnswerLine: formatNodePreview(resWalk.answerNodes, 30),
+        groundTruthLine: Array.isArray(truthNodes) ? formatNodePreview(truthNodes, 30) : null,
+        loreScriptProof: clipText(resWalk.loreScriptProof, 2400),
+        ...(resWalk.rawModelReply ? { rawModelReply: clipText(resWalk.rawModelReply, 1200) } : {}),
+        ...(resWalk.fallbackReason ? { fallbackReason: resWalk.fallbackReason } : {}),
+        ...(clippedTurns ? { cognitiveTurns: clippedTurns } : {}),
+        ...(resWalk.totalHuginnRecalls !== undefined ? { totalHuginnRecalls: resWalk.totalHuginnRecalls } : {}),
+        ...(resWalk.groundedPct !== undefined ? { groundedPct: resWalk.groundedPct } : {}),
+        ...(resWalk.hallucinatedNodes ? { hallucinatedNodes: resWalk.hallucinatedNodes } : {}),
+      });
+      const canExportRow =
+        resWalk.mode !== 'strict-lm-failed' &&
+        resWalk.mode !== 'cognitive-loop-failed' &&
+        resWalk.mode !== 'raw-lm-baseline' &&
+        resWalk.query !== null &&
+        (resWalk.mode !== 'cognitive-loop' ||
+          ((!resWalk.evaluation || resWalk.evaluation.f1 >= 0.999) &&
+            (resWalk.hallucinatedNodes?.length ?? 0) === 0));
+      if (canExportRow) {
+        appendTrainingTrajectories([exportGraphWalkTrainingTrajectory(resWalk)]);
+      }
+    };
+
+    if (body.maxScale === 'hf-real') {
+      const datasetPath = path.resolve(OBSERVATORY_DIR, '../../data/graphwalks-real.jsonl');
+      if (!fs.existsSync(datasetPath)) {
+        sendJson(res, 400, {
+          error: 'Dataset data/graphwalks-real.jsonl not found. Run: npm run fetch:graphwalks -- --stratified',
+        });
+        return true;
+      }
+      const stream = fs.createReadStream(datasetPath, { encoding: 'utf8' });
+      const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      let idx = 0;
+      for await (const line of rl) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        idx += 1;
+        let row = JSON.parse(trimmed);
+        const problemType = String(row.problem_type ?? 'unknown');
+        const rawPrompt = String(row.prompt ?? row.input ?? '');
+        const truthRaw = row.answer_nodes ?? row.answerNodes ?? row.answers ?? [];
+        const groundTruthNodes = Array.isArray(truthRaw) ? truthRaw.map(String) : [];
+        const resWalk = await runNeuroCognitiveGraphWalk({
+          taskId: String(row.id ?? `hf-gw-${idx}`),
+          rawPrompt,
+          groundTruthNodes,
+          useLoopbackModel: usedLoopbackRequest,
+          strictLmOnly,
+          rawLmBaseline,
+          cognitiveLoop,
+          ...(maxCognitiveTurns ? { maxCognitiveTurns } : {}),
+          endpointUrl: body.endpointUrl,
+          modelName: body.modelName,
+          apiFormat: body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama',
+        });
+        row = null;
+        pushBenchmarkRow(`hf-${problemType}`, resWalk, groundTruthNodes, problemType);
+      }
+    } else {
+      const isCompound = body.maxScale === 'compound-128k';
+      const scaleSpecs = [
+        { label: '4k', nodeCount: 180, edgeCount: 650 },
+        { label: '16k', nodeCount: 700, edgeCount: 2700 },
+        { label: '64k', nodeCount: 2500, edgeCount: 10800 },
+        { label: '128k', nodeCount: 4500, edgeCount: 21500 },
+      ];
+      if (body.maxScale === '256k') {
+        scaleSpecs.push({ label: '256k', nodeCount: 8500, edgeCount: 43000 });
+      }
+
+      let step = 0;
+      for (const spec of scaleSpecs) {
+        const opSpecs = isCompound
+          ? [{ operation: 'common_parents' }, { operation: 'grandparents' }]
+          : [
+            { operation: 'parents' },
+            { operation: 'bfs', depth: step % 2 === 0 ? 2 : 3 },
+          ];
+        for (const opSpec of opSpecs) {
+          step += 1;
+          let task = generateSyntheticGraphWalkTask({
+            seed: Number(body.seed ?? 1337) + step * 97,
+            nodeCount: spec.nodeCount,
+            edgeCount: spec.edgeCount,
+            operation: opSpec.operation,
+            depth: opSpec.depth,
+            includeFewShot: true,
+            paraphraseQuery,
+          });
+          const truthNodes = task.answerNodes;
+          const resWalk = await runNeuroCognitiveGraphWalk({
+            taskId: `${spec.label}-${opSpec.operation}`,
+            rawPrompt: task.rawPrompt,
+            groundTruthNodes: truthNodes,
+            useLoopbackModel: usedLoopbackRequest,
+            strictLmOnly,
+            rawLmBaseline,
+            cognitiveLoop,
+            ...(maxCognitiveTurns ? { maxCognitiveTurns } : {}),
+            endpointUrl: body.endpointUrl,
+            modelName: body.modelName,
+            apiFormat: body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama',
+          });
+          task = null;
+          pushBenchmarkRow(spec.label, resWalk, truthNodes, opSpec.operation);
+        }
+      }
+    }
+
+    const postHeapMB = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+    peakHeapMB = Math.max(peakHeapMB, postHeapMB);
+
+    const macroF1 =
+      rows.length > 0
+        ? Math.round((rows.reduce((sum, r) => sum + r.f1, 0) / rows.length) * 10000) / 10000
+        : 0;
+    const meanContextReductionPct =
+      rows.length > 0
+        ? Math.round((rows.reduce((sum, r) => sum + r.contextReductionPct, 0) / rows.length) * 100) / 100
+        : 0;
+    const loopbackCount = rows.filter((r) => r.mode === 'loopback-slm').length;
+    const fallbackCount = rows.filter((r) => r.mode === 'deterministic-parser').length;
+    const strictFailedCount = rows.filter((r) => r.mode === 'strict-lm-failed').length;
+    const rawBaselineCount = rows.filter((r) => r.mode === 'raw-lm-baseline').length;
+    const cognitiveLoopCount = rows.filter((r) => r.mode === 'cognitive-loop').length;
+    const cognitiveFailedCount = rows.filter((r) => r.mode === 'cognitive-loop-failed').length;
+    const firstFallbackReason = rows.find((r) => r.fallbackReason)?.fallbackReason ?? null;
+
+    const benchmark = {
+      ranAt: new Date().toISOString(),
+      tasks: rows.length,
+      macroF1,
+      meanContextReductionPct,
+      peakHeapMB,
+      usedLoopbackRequest,
+      strictLmOnly,
+      rawLmBaseline,
+      cognitiveLoop,
+      paraphraseQuery,
+      loopbackCount,
+      fallbackCount,
+      strictFailedCount,
+      rawBaselineCount,
+      cognitiveLoopCount,
+      cognitiveFailedCount,
+      ...(firstFallbackReason ? { firstFallbackReason } : {}),
+      rows,
+    };
+    rt.state.lastBenchmark = benchmark;
+    rt.state.lastGraphWalkView = 'benchmark';
+    recordTrace(
+      'GraphWalks Benchmark',
+      rt.state.stage,
+      `Ran ${rows.length} GraphWalks tasks (cognitive=${cognitiveLoopCount}, loopback=${loopbackCount}/${rows.length}): Macro F1=${macroF1.toFixed(4)}, Mean Context Reduction=${meanContextReductionPct.toFixed(2)}%, Peak Heap=${peakHeapMB} MB.`,
+    );
+    sendJson(res, 200, { benchmark, state: buildStatePayload(observer, role) });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/training/export') {
+    if (url.searchParams.get('preview') === '1') {
+      sendJson(res, 200, {
+        count: rt.state.trainingTrajectories.length,
+        previewLines: rt.state.trainingTrajectories.slice(-5),
+      });
+      return true;
+    }
+    const jsonl = serializeTrainingTrajectoriesJsonl(rt.state.trainingTrajectories);
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="odin-training-trajectories.jsonl"',
+      'Cache-Control': 'no-store',
+    });
+    res.end(jsonl);
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/errors') {
+    sendJson(res, 200, { counts: errorStore.counts(), entries: errorStore.list() });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/errors/report') {
+    const body = await readJsonBody(req);
+    const entry = errorStore.record({
+      severity: body.severity ?? 'error',
+      source: body.source ?? 'ui',
+      route: body.route,
+      statusCode: body.statusCode,
+      code: body.code,
+      message: body.message ?? 'Client error reported',
+      stack: body.stack,
+      context: body.context,
+      worldSnapshot: buildWorldTelemetry(),
+    });
+    sendJson(res, 200, { entry, counts: errorStore.counts(), entries: errorStore.list().slice(0, 20) });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/errors/clear') {
+    const body = await readJsonBody(req);
+    errorStore.clear();
+    recordTrace('Error Reporter', rt.state.stage, 'Cleared recorded diagnostic errors.');
+    sendJson(res, 200, {
+      ok: true,
+      counts: errorStore.counts(),
+      state: buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'),
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/diagnostics/selftest') {
+    const body = await readJsonBody(req);
+    const result = runCoreSelfTests();
+    rt.state.lastSelfTest = result;
+    for (const chk of result.checks) {
+      if (!chk.ok) {
+        errorStore.record({
+          severity: 'error',
+          source: 'selftest',
+          route: '/api/diagnostics/selftest',
+          message: `Self-test "${chk.name}" failed: ${chk.error ?? chk.detail}`,
+          stack: chk.stack,
+          context: { checkId: chk.id },
+          worldSnapshot: buildWorldTelemetry(),
+        });
+      }
+    }
+    recordTrace('Self-Test Suite', rt.state.stage, `Core Self-Tests: ${result.passed}/${result.total} passed (${result.durationMs} ms).`);
+    sendJson(res, 200, {
+      result,
+      state: buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'),
+    });
+    return true;
+  }
+
+if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/diagnostics/ai-report') {
+    let userNote = url.searchParams.get('note') ?? '';
+    if (req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (typeof body.userNote === 'string') userNote = body.userNote;
+    }
+    const markdown = formatAiDiagnosticReport({
+      entries: errorStore.list(),
+      pipelineTrace: rt.state.pipelineTrace,
+      worldTelemetry: buildWorldTelemetry(),
+      userNote,
+      selftestResult: rt.state.lastSelfTest,
+    });
+    if (url.searchParams.get('download') === '1') {
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="odin-ai-diagnostic-report.md"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(markdown);
+      return true;
+    }
+    sendJson(res, 200, { markdown, generatedAt: new Date().toISOString() });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/refinery/download') {
+    const refPath = getActiveWorkspacePaths().refineryPath;
+    const content = fs.existsSync(refPath) ? fs.readFileSync(refPath, 'utf8') : '';
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="odin-training-refinery.jsonl"',
+      'Cache-Control': 'no-store',
+    });
+    res.end(content);
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/refinery/preview') {
+    const diskRecords = readRefineryRecords();
+    const bySource = {};
+    for (const r of diskRecords) {
+      const src = String(r.source ?? 'unknown');
+      bySource[src] = (bySource[src] ?? 0) + 1;
+    }
+    for (const r of rt.state.trainingTrajectories) {
+      const src = String(r.source ?? 'swarm_or_graphwalk');
+      bySource[src] = (bySource[src] ?? 0) + 1;
+    }
+    const recentRecords = diskRecords.slice(-12).reverse();
+    sendJson(res, 200, {
+      diskCount: diskRecords.length,
+      sessionCount: rt.state.trainingTrajectories.length,
+      totalCount: diskRecords.length + rt.state.trainingTrajectories.length,
+      bySource,
+      recentRecords,
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
+    const body = await readJsonBody(req);
+    rt.state.trainingTrajectories = [];
+    if (body.clearDisk === true) {
+      try {
+        const refPath = getActiveWorkspacePaths().refineryPath;
+        if (fs.existsSync(refPath)) fs.unlinkSync(refPath);
+      } catch {
+        // ignore
+      }
+    }
+    recordTrace('Refinery', 'cleared', `Cleared session trajectories${body.clearDisk === true ? ' and disk JSONL' : ''}.`);
+    sendJson(res, 200, {
+      ok: true,
+      diskCount: countRefineryRecords(),
+      sessionCount: 0,
+      state: buildStatePayload(body.observer ?? 'creator:odin', body.role ?? 'creator'),
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
+    const body = await readJsonBody(req);
+    const target = body.target === 'purity' ? 'purity' : 'odin';
+    const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
+    const args =
+      target === 'purity'
+        ? ['packages/core/scripts/purity-guard.mjs']
+        : ['--max-old-space-size=96', '--max-semi-space-size=2', '--test', '--test-concurrency=1', 'scripts/odin.test.mjs'];
+
+    const startedAt = Date.now();
+    const execResult = await new Promise((resolve) => {
+      execFile(process.execPath, args, { cwd: repoRoot, timeout: 120000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err?.code ?? 0,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+        });
+      });
+    });
+
+    const lines = execResult.stdout.split(/\r?\n/);
+    const tests = [];
+    for (const l of lines) {
+      const trimmed = l.trim();
+      if (trimmed.startsWith('✔ ') || trimmed.startsWith('✖ ')) {
+        tests.push({ ok: trimmed.startsWith('✔ '), label: trimmed.slice(2) });
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: execResult.ok,
+      target,
+      durationMs: Date.now() - startedAt,
+      passed: tests.filter((t) => t.ok).length,
+      failed: tests.filter((t) => !t.ok).length,
+      tests,
+      rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-12000),
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/gauntlet/run') {
+    const body = await readJsonBody(req);
+    const allowedSuites = new Set(['all', 'zebralogic', 'babilong', 'tom', 'planbench', 'cladder']);
+    const suite = allowedSuites.has(body.suite) ? body.suite : 'zebralogic';
+    const limit = Math.max(1, Math.min(20, Number(body.limit ?? 2)));
+    const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
+    const args = [
+      '--max-old-space-size=96',
+      '--max-semi-space-size=2',
+      'scripts/odin-gauntlet.mjs',
+      '--suite',
+      suite,
+      '--limit',
+      String(limit),
+    ];
+    if (body.loopbackUrl && isLoopbackEndpoint(String(body.loopbackUrl))) {
+      args.push('--loopback', String(body.loopbackUrl));
+      if (body.model) args.push('--model', String(body.model));
+      if (body.atomic) args.push('--atomic');
+      if (body.compareBaseline) args.push('--compare-baseline');
+      if (body.cognitiveLoop) args.push('--cognitive-loop');
+    }
+    if (body.showWork) args.push('--show-work');
+
+    const startedAt = Date.now();
+    const execResult = await new Promise((resolve) => {
+      execFile(process.execPath, args, { cwd: repoRoot, timeout: 180000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err?.code ?? 0,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? ''),
+        });
+      });
+    });
+
+    sendJson(res, 200, {
+      ok: execResult.ok,
+      suite,
+      limit,
+      durationMs: Date.now() - startedAt,
+      rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-16000),
+    });
+    return true;
+  }
+
+  return false;
+}

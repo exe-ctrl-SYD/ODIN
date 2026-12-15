@@ -49,29 +49,29 @@
 
 ---
 
-## 2. Extended Suite (`npm run test:odin:extended` — 17 Deferred Test Files)
+## 2. Extended Suite (`npm run test:odin:extended` — 17 Deferred Test Files: 17 `green`, 0 `drifted`, 0 `dead`)
 
-These 17 remaining files stay in `test:odin:extended` (several contain explicit timing assertions flagged for follow-up cleanup):
+Audited and resolved under `--max-old-space-size=96 --max-semi-space-size=2` (`2026-12-14`, `42` passed, `0` failed):
 
-| # | File | Tests | Loopback HTTP | Reason for Deferral from Core Step Gate |
-|---|---|---:|:---:|---|
-| 1 | `card-affordances.test.mjs` | 2 | Yes | Superseded in part by `tag-actions-wiring.test.mjs` & `norn-smart-actions.test.mjs`; absorb in P0 consolidation |
-| 2 | `cartridge-mount.test.mjs` | 2 | Yes | Disk cartridge mount/unmount E2E; heavy I/O best run in extended Observatory gate |
-| 3 | `chat-abstain.test.mjs` | 3 | Yes | Chat abstention guard; target for follow-up chat cleanup |
-| 4 | `chat-loop.test.mjs` | 5 | Yes | Full multi-turn chat loop (`CONCEPT:cavity.01` vs `ODIN-CPT-ORBIT-FE-SYD` focus expectation to refresh) |
-| 5 | `chat-tools.test.mjs` | 1 | Yes | Observatory chat tool dispatching (`concept_gloss_drift` fallback expectation to refresh) |
-| 6 | `heartbeat-core.test.mjs` | 2 | Yes | Contains 3 timing assertions (`elapsedMs < 1000`); scheduler latency test separated from deterministic gate |
-| 7 | `incremental-sleep.test.mjs` | 4 | Yes | Contains relative timing assertion (`incMs < fullMs`) |
-| 8 | `ingest-cleanup.test.mjs` | 3 | Yes | Ingest rollback & plural cleanup |
-| 9 | `knowledge-first-ui.test.mjs` | 1 | Yes | UI landing-route & lean `/api/state` check; belongs in Observatory UI suite |
-| 10 | `live-graph.test.mjs` | 2 | Yes | Contains timing assertion (`elapsedMs < 2000`); SSE graph streaming test |
-| 11 | `norn-learning.test.mjs` | 4 | Yes | Gap working-memory & learning stages; complements `norn-smart-actions.test.mjs` |
-| 12 | `responsiveness.test.mjs` | 1 | Yes | Contains 3 latency assertions (`elapsedMs < 1000`, `stopSettleMs < 2000`); non-deterministic under CPU load |
-| 13 | `sleep-honesty.test.mjs` | 2 | Yes | Contains timing assertion (`elapsedMs < 2000`); `staged 1` vs `capped` state check to align |
-| 14 | `sleep-real-work.test.mjs` | 3 | Yes | Contains timing assertion (`ms < 2500`); `synset_enrichment` vs `sig_questions` tail order to align |
-| 15 | `sleep-stability-blobstore.test.mjs` | 1 | Yes | Cold blobstore offload regression |
-| 16 | `tracery-questions.test.mjs` | 3 | Yes | Connected-only Tracery curiosity question grammar |
-| 17 | `valkyrie-squad-board.test.mjs` | 3 | Yes | Squad board claim integration; overlaps `dstar-rsp-gameai.test.mjs` |
+| # | File | Result | B-Slice Label | Loopback HTTP | Reason / Audit Finding |
+|---|---|---:|:---:|:---:|---|
+| 1 | `card-affordances.test.mjs` | 2p/0f | **`green`** | Yes | Superseded in part by `tag-actions-wiring.test.mjs` & `norn-smart-actions.test.mjs` |
+| 2 | `cartridge-mount.test.mjs` | 2p/0f | **`green`** | Yes | Disk cartridge mount/unmount E2E; heavy I/O best kept in extended gate |
+| 3 | `chat-abstain.test.mjs` | 3p/0f | **`green`** | Yes | Chat abstention guard & live V8 `heapCapMB` check |
+| 4 | `chat-loop.test.mjs` | 5p/0f | **`green`** | Yes | Resolved: `chatRoutes` prefers non-`CONCEPT:*` world cards for `focalNuid`, and `chat-loop.test.mjs` mock LM matches Step 3 `what is "<word>"` prompts |
+| 5 | `chat-tools.test.mjs` | 1p/0f | **`green`** | Yes | Resolved: `chatRoutes` populates `primaryExpectedConcept` for freshly learned `concept_query` turns so `concept_gloss_drift` fallback returns verified gloss |
+| 6 | `heartbeat-core.test.mjs` | 2p/0f | **`green`** | Yes | Contains 3 timing assertions (`elapsedMs < 1000`); scheduler latency test separated from deterministic gate |
+| 7 | `incremental-sleep.test.mjs` | 4p/0f | **`green`** | Yes | Contains relative timing assertion (`incMs < fullMs`) |
+| 8 | `ingest-cleanup.test.mjs` | 3p/0f | **`green`** | Yes | Ingest rollback & plural cleanup |
+| 9 | `knowledge-first-ui.test.mjs` | 1p/0f | **`green`** | Yes | UI landing-route & lean `/api/state` check; belongs in Observatory UI suite |
+| 10 | `live-graph.test.mjs` | 2p/0f | **`green`** | Yes | Contains timing assertion (`elapsedMs < 2000`); SSE graph streaming test |
+| 11 | `norn-learning.test.mjs` | 4p/0f | **`green`** | Yes | Gap working-memory & learning stages; complements `norn-smart-actions.test.mjs` |
+| 12 | `responsiveness.test.mjs` | 1p/0f | **`green`** | Yes | Contains 3 latency assertions (`elapsedMs < 1000`, `stopSettleMs < 2000`); non-deterministic under CPU load |
+| 13 | `sleep-honesty.test.mjs` | 2p/0f | **`green`** | Yes | Resolved: Stage D2 Ymir step in `sleepAndSynthesis.mjs` respects `!capAfterB.anyGrowthCapHit` alongside D1 `canCreateCard` |
+| 14 | `sleep-real-work.test.mjs` | 3p/0f | **`green`** | Yes | Resolved: aligned `whisperQueue.groupOrder` assertion with `synset_enrichment` tail position |
+| 15 | `sleep-stability-blobstore.test.mjs` | 1p/0f | **`green`** | Yes | Cold blobstore offload regression |
+| 16 | `tracery-questions.test.mjs` | 3p/0f | **`green`** | Yes | Connected-only Tracery curiosity question grammar |
+| 17 | `valkyrie-squad-board.test.mjs` | 3p/0f | **`green`** | Yes | Squad board claim integration; overlaps `dstar-rsp-gameai.test.mjs` |
 
 ---
 
@@ -134,3 +134,15 @@ These 17 remaining files stay in `test:odin:extended` (several contain explicit 
 - **Team Quick Wins Applied:** `#archer` `ammo`/`has_ammo` alignment (`tagActionBehaviors.ts`), `situationalCortex` wired into `runSingleSleepCycleStep` + `dryRun` freeze guard (`server.mjs`, `sleepCycle.ts`), Knowledge Map provisional dashed amber halo + `[PROV]` label/badge (`knowledgeMap.js`, `server.mjs`), rumor non-model corroboration promotion (`sleepCycle.ts`), and `tool_request` routing guard in `extractWhatIsOrLearnPhrase` (`server.mjs`).
 - **Promoted 6 Deterministic Suites (`test:odin:extended` -> `test:odin`):** `odin-v1-hardening.test.mjs`, `neuro-cognitive-lm-bridge.test.mjs`, `sleep-goap-telemetry.test.mjs`, `belief-ledger.test.mjs`, `task-modes-queue.test.mjs`, `synset-lock.test.mjs`.
 - **Full Gate (`npm run test:odin` — 36 files):** **`189` passed, `0` failed, `0` skipped** (`81.76s`); `test:core`: `23/23`; `tsc --noEmit`: `0` errors; `purity-guard`: `153 files ok`.
+
+## 11. B-Slice Extended Suite Audit & Cleanup (`17 green / 0 drifted / 0 dead`)
+
+- **Initial Audit (`13 green / 4 drifted / 0 dead`):** Identified 4 pre-existing drifted suites (`chat-loop`, `chat-tools`, `sleep-honesty`, `sleep-real-work`), all unrelated to the `server.mjs` modular split.
+- **Resolved All 4 Drifted Suites (`2026-12-14`):**
+  - `apps/observatory/server/routes/chatRoutes.mjs`: Prefer non-`CONCEPT:*` world cards over Yggdrasil dictionary stubs when choosing `focalNuid`, and populate `primaryExpectedConcept` on freshly learned `concept_query` turns so `concept_gloss_drift` returns the verified Yggdrasil gloss.
+  - `apps/observatory/server/sleepAndSynthesis.mjs`: Gate Stage D2 (Ymir Organ step) on `!capAfterB.anyGrowthCapHit` alongside Stage D1 so capped vaults report `displayState: 'capped'`.
+  - `scripts/chat-loop.test.mjs` & `scripts/sleep-real-work.test.mjs`: Updated mock-LM concept prompt regex (`what is "<word>"`) and `WHISPER_GROUP_DEFINITIONS` tail check (`synset_enrichment`).
+- **Full Extended + Core Tripwire Gate (post-edit, `--max-old-space-size=96 --max-semi-space-size=2`):**
+  - `npm run test:odin:extended` (17 files): **`42` passed, `0` failed, `0` skipped** (`38.44s` — **`17 green / 0 drifted / 0 dead`**).
+  - `npm run test:odin` (36 files): **`189` passed, `0` failed, `0` skipped** (`78.31s`).
+  - `npm run test:core`: **`23` passed, `0` failed** (`1.23s`); `npm run typecheck`: `0` errors; `purity-guard`: `153 files ok`.
