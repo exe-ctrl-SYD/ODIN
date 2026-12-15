@@ -47,6 +47,7 @@ import {
   executeOneStagedLearningStep,
   planNornLearning,
 } from '../nornAndHeartbeat.mjs';
+import { getRawUnknownGapScan } from '../ingestionEngine.mjs';
 import {
   MAX_SLEEP_HEAP_GUARD_MB,
   SLEEP_CYCLE_DEFAULTS,
@@ -1256,6 +1257,63 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
       ringEvents: rt.state.situationalCortex.getRecentAuditEvents(),
       auditDiskLines,
       stateHash: rt.state.situationalCortex.stateHash(),
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/notes-drawer') {
+    const gapScan = getRawUnknownGapScan({ maxUnknowns: 24, includePromoted: false });
+    const rawWhispers = getActiveParsedWhispers();
+    const studying = (gapScan.unknowns ?? []).slice(0, 12).map((u) => ({
+      nuid: u.nuid ?? '',
+      label: u.label ?? u.nuid ?? 'unknown',
+      reason: u.reason ?? 'open gap',
+      provisional: true,
+    }));
+    const wantToCheck = rawWhispers
+      .filter((w) => w.status === 'pending' || w.status === 'staged')
+      .slice(0, 12)
+      .map((w) => ({
+        id: w.id,
+        title: w.title ?? w.targetTitle ?? w.id,
+        kind: w.kind ?? 'whisper',
+        provisional: true,
+      }));
+    const proposedRules = [...rt.state.stagedSynthesisProposals.values()]
+      .slice(0, 12)
+      .map((p) => ({
+        proposalId: p.proposalId ?? p.clusterId ?? '',
+        title: p.title ?? p.proposalId ?? 'Staged synthesis',
+        status: p.status ?? 'staged',
+        provisional: true,
+      }));
+    sendJson(res, 200, {
+      ok: true,
+      totalCount: studying.length + wantToCheck.length + proposedRules.length,
+      onlineResearchEnabled: Boolean(rt.onlineResearchEnabled),
+      studying,
+      wantToCheck,
+      proposedRules,
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/research/online-switch') {
+    const body = await readJsonBody(req);
+    rt.onlineResearchEnabled = Boolean(body?.enabled);
+    sendJson(res, 200, {
+      ok: true,
+      onlineResearchEnabled: rt.onlineResearchEnabled,
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/colander/status') {
+    const stats = rt.colanderStats ?? { hotCards: 0, coldCards: 0, coldBytes: 0 };
+    sendJson(res, 200, {
+      ok: true,
+      ...stats,
+      hotCards: rt.state.world?.cards?.size ?? stats.hotCards ?? 0,
     });
     return true;
   }

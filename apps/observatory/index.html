@@ -39,6 +39,8 @@
         <span id="metric-heap" class="pill safe">Heap: -- / -- MB</span>
         <button id="metric-vault" class="pill cyan clickable" title="Click to persist current Vault &amp; Yggdrasil Lexicon to disk">Vault: Session</button>
         <button id="metric-whispers" class="pill clickable" title="Open Odin Whispers &amp; Paced Auto-Learner">Whispers: 0</button>
+        <button id="metric-odins-notes" class="pill clickable" title="Open Odin's notes drawer (Studying, Want to check, Proposed rules)">Odin's notes: 0</button>
+        <button id="metric-online-switch" class="pill clickable" title="Toggle Spark 4 online web research access (OFF by default)">Online: OFF</button>
         <button id="metric-lm" class="pill clickable" title="Configure shared local loopback LM endpoint (127.0.0.1 only)">LM: Offline</button>
         <span id="metric-hash" class="pill gold">Canon: --------</span>
         <span id="metric-compression" class="pill cyan">Tokens: --</span>
@@ -72,6 +74,18 @@
     </div>
 
     <!-- Shared Loopback LM Connector Drawer -->
+    <section id="odins-notes-drawer" class="lm-drawer" style="display:none;" aria-label="Odin's notes">
+      <div class="row" style="justify-content:space-between; width:100%; margin-bottom:6px;">
+        <strong style="font-size:12px; color:var(--gold);">Odin's notes <span class="prov-badge">[PROV]</span></strong>
+        <button id="odins-notes-close" class="sm" type="button">Close</button>
+      </div>
+      <div class="notes-stacks-grid">
+        <div class="notes-stack"><h4>Studying</h4><div id="notes-stack-studying" class="muted">None</div></div>
+        <div class="notes-stack"><h4>Want to check</h4><div id="notes-stack-want" class="muted">None</div></div>
+        <div class="notes-stack"><h4>Proposed rules</h4><div id="notes-stack-rules" class="muted">None</div></div>
+      </div>
+    </section>
+
     <section id="lm-connector-drawer" class="lm-drawer" style="display:none;">
       <div class="row" style="flex-wrap:wrap; width:100%; justify-content:space-between;">
         <div class="row" style="flex-wrap:wrap;">

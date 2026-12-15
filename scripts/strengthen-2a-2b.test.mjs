@@ -465,14 +465,14 @@ test('Build 2a: Source families 400..900 milli threshold sweep (120+ runs) freez
   assert.equal(echoCombined.independentSourceCount, 1);
   assert.notEqual(echoCombined.status, FactStatus.ASSERTED);
 
-  // Untouched factHistory.ts currently flags >=250‰ contraProb (including single model contra at 300‰) as disputed
+  // Lone model contradiction never disputes a non-model fact (Wren / Quillon Spark 4 guard)
   const modelNoise = combineSourceEvidence([
     { sourceDoc: 'https://openstax.org/ch2', tier: 'textbook', value: '2-to-8C', stance: 'support', independentSourceId: 'fam-tb-1' },
     { sourceDoc: 'https://mitpress.mit.edu/biochem', tier: 'textbook', value: '2-to-8C', stance: 'support', independentSourceId: 'fam-tb-2' },
     { sourceDoc: 'model:tiny-lm', tier: 'model', value: '99C', stance: 'contradict', independentSourceId: 'fam-lm' },
   ]);
-  assert.equal(modelNoise.status, FactStatus.DISPUTED);
-  assert.equal(modelNoise.disputed, true);
+  assert.equal(modelNoise.status, FactStatus.ASSERTED);
+  assert.equal(modelNoise.disputed, false);
 
   console.log(
     `[Build 2a Sweep] runs=${devSweep.runsExecuted} band=[${devSweep.bandMinMilli}, ${devSweep.bandMaxMilli}] width=${devSweep.bandWidthMilli} frozen=${devSweep.frozenThresholdMilli} sealed=PASS`,

@@ -339,26 +339,34 @@ export function combineSourceEvidence(
   }
 
   let failContraProb = 1;
+  let failNonModelContraProb = 1;
+  let hasNonModelContra = false;
   let highestContraTier: SourceTrustTier | null = null;
   const contradictingSources: string[] = [];
 
   for (const item of dedupedContra.values()) {
     contradictingTiers[item.tier] += 1;
     contradictingSources.push(item.canonicalId);
+    if (item.tier !== 'model') hasNonModelContra = true;
     if (!highestContraTier || SOURCE_TRUST_TIER_META[item.tier].rank > SOURCE_TRUST_TIER_META[highestContraTier].rank) {
       highestContraTier = item.tier;
     }
     const q = SOURCE_TRUST_TIER_META[item.tier].baseConfidenceMilli / 1000;
     failContraProb *= 1 - q;
+    if (item.tier !== 'model') {
+      failNonModelContraProb *= 1 - q;
+    }
   }
 
   const supportProb = dedupedSupport.size > 0 ? 1 - failSupportProb : 0;
-  const contraProb = dedupedContra.size > 0 ? 1 - failContraProb : 0;
+  const effectiveFailContraProb =
+    hasNonModelSupport && !hasNonModelContra ? 1 : hasNonModelSupport ? failNonModelContraProb : failContraProb;
+  const contraProb = dedupedContra.size > 0 ? 1 - effectiveFailContraProb : 0;
 
   let rawMilli: number;
   if (dedupedSupport.size === 0 && dedupedContra.size > 0) {
     rawMilli = 100;
-  } else if (dedupedContra.size > 0) {
+  } else if (dedupedContra.size > 0 && (!hasNonModelSupport || hasNonModelContra)) {
     rawMilli = Math.round(supportProb * (1 - 0.65 * contraProb) * 1000);
   } else {
     rawMilli = Math.round(supportProb * 1000);
@@ -372,7 +380,10 @@ export function combineSourceEvidence(
   const loneProvisionalSupport = dedupedSupport.size < 2 && allSupportProvisional;
   const confidenceMilli = loneProvisionalSupport ? Math.min(rawConfidenceMilli, 740) : rawConfidenceMilli;
 
-  const disputed = dedupedContra.size > 0 && contraProb >= 0.25;
+  const disputed =
+    dedupedContra.size > 0 &&
+    (!hasNonModelSupport || hasNonModelContra) &&
+    contraProb >= 0.25;
   const status: FactStatusValue = disputed
     ? FactStatus.DISPUTED
     : !loneProvisionalSupport && hasNonModelSupport && confidenceMilli >= 850

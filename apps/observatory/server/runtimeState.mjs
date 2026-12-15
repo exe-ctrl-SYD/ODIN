@@ -68,6 +68,8 @@ export const rt = {
   linkUidCounter: 0,
   cachedJournalCheck: { count: -1, headHash: '', valid: true },
   inwardLinkAdjCache: null,
+  onlineResearchEnabled: false,
+  colanderStats: { hotCards: 0, coldCards: 0, coldBytes: 0 },
 };
 export function bumpSessionEpoch() {
   rt.sessionEpoch += 1;

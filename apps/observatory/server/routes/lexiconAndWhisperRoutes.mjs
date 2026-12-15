@@ -14,6 +14,7 @@ import {
 } from '../../../../packages/core/dist/index.js';
 import {
   analyzeProseWithTextacy,
+  evaluateSourceFamilyCorpus,
   expandTraceryGrammar,
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
@@ -52,6 +53,7 @@ import {
 import {
   CHAT_STOPWORDS,
   commitTextacyBeliefs,
+  ensureBeliefLedger,
   escapeWhisperAttr,
   getActiveParsedWhispers,
   isStructuredMarkdown,
@@ -1293,6 +1295,50 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/queue') {
       whispers: rawWhispers,
       runner: getWhisperRunnerStatus(rawWhispers),
       state: buildStatePayload(observer, role),
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/research/quarantine-ingest') {
+    const body = await readJsonBody(req);
+    const docs = Array.isArray(body?.documents) ? body.documents : [];
+    const onlineEnabled = Boolean(rt.onlineResearchEnabled);
+    const blockedDocs = docs.filter((d) => Boolean(d?.requiresNetworkFetch) && !onlineEnabled);
+    if (blockedDocs.length > 0) {
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Online research switch is OFF; network-fetch documents refused',
+        blockedCount: blockedDocs.length,
+        onlineResearchEnabled: onlineEnabled,
+      });
+      return true;
+    }
+
+    const corpusInput = docs.map((d, idx) => ({
+      id: String(d?.sourceId ?? d?.id ?? `doc_${idx + 1}`),
+      title: String(d?.title ?? `Document ${idx + 1}`),
+      text: String(d?.text ?? ''),
+      urlOrSource: String(d?.provenanceUri ?? d?.urlOrSource ?? `quarantine://doc_${idx + 1}`),
+    }));
+    const corpusResult = evaluateSourceFamilyCorpus(corpusInput, {
+      sameFamilyThresholdMilli: 600,
+    });
+    const ledger = ensureBeliefLedger();
+    const observations = corpusInput.map((doc) => ({
+      sourceId: doc.id,
+      title: doc.title,
+      provisional: true,
+      quarantined: true,
+      canonPromoted: false,
+      wordCount: doc.text.trim() ? doc.text.trim().split(/\s+/).length : 0,
+      ledgerCount: ledger?.facts?.length ?? 0,
+    }));
+    sendJson(res, 200, {
+      ok: true,
+      onlineResearchEnabled: onlineEnabled,
+      families: corpusResult.families,
+      combined: corpusResult.combined,
+      observations,
     });
     return true;
   }

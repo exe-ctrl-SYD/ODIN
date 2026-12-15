@@ -151,6 +151,8 @@ export function resetIngestSession() {
   rt.lastSemanticIndexFp = '';
   rt.cachedJournalCheck = { count: -1, headHash: '', valid: true };
   rt.linkUidCounter = 0;
+  rt.onlineResearchEnabled = false;
+  rt.colanderStats = { hotCards: 0, coldCards: 0, coldBytes: 0 };
   resetNuidAllocator();
   getSessionCore({ forceFullSync: true });
   chatSession.clearMemoryOnly();
