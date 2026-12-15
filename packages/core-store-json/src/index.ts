@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CATALOG_V2,
   InMemoryJournalStore,
+  compareCodeUnit,
   createEngine,
   entityIdentityKey,
   evaluateLoreScript,
@@ -4048,7 +4049,7 @@ export function listKnowledgeCartridges(dataRootDir: string): KnowledgeCartridge
       // Skip invalid cartridge manifests
     }
   }
-  out.sort((a, b) => a.name.localeCompare(b.name));
+  out.sort((a, b) => compareCodeUnit(a.name, b.name));
   return out;
 }
 

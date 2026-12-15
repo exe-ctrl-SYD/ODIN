@@ -4,6 +4,7 @@ import {
   ALL_RECOGNIZED_SIGILS,
   ODIN_EPISTEMIC_ROLE_META,
   analyzeCognitiveNodeRole,
+  compareCodeUnit,
   computeCognitiveBspTiling,
   discoverSynthesizableClusters,
   formatConceptId,
@@ -480,11 +481,11 @@ export function buildKnowledgeMapPayload({
         (a, b) =>
           (b.leafWeight - a.leafWeight) ||
           ((b.whisperCount || 0) - (a.whisperCount || 0)) ||
-          a.label.localeCompare(b.label),
+          compareCodeUnit(a.label, b.label),
       );
     const keepDirect = Math.min(14, maxDirect);
     const direct = ranked.slice(0, keepDirect);
-    const rest = ranked.slice(keepDirect).sort((a, b) => a.label.localeCompare(b.label));
+    const rest = ranked.slice(keepDirect).sort((a, b) => compareCodeUnit(a.label, b.label));
 
     const bucketCount = Math.min(6, Math.max(2, Math.ceil(rest.length / maxPerBucket)));
     const chunkSize = Math.ceil(rest.length / bucketCount);
@@ -569,7 +570,7 @@ export function buildKnowledgeMapPayload({
       if (b.id === 'swarm:core') return 1;
       if (a.kind === 'source_box' && b.kind !== 'source_box') return -1;
       if (b.kind === 'source_box' && a.kind !== 'source_box') return 1;
-      return b.members.length - a.members.length || a.label.localeCompare(b.label);
+      return b.members.length - a.members.length || compareCodeUnit(a.label, b.label);
     });
     const goldenAngle = 2.399963229728653;
     const layoutClusters = [];
@@ -721,7 +722,7 @@ export function buildKnowledgeMapPayload({
     const maxDf = Math.max(40, Math.floor(allNodes.length * 0.22));
     const candidateTopics = Array.from(foldedDf.entries())
       .filter(([, cnt]) => cnt >= minDf && cnt <= maxDf)
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .sort((a, b) => b[1] - a[1] || compareCodeUnit(a[0], b[0]))
       .slice(0, 32)
       .map(([tok]) => tok);
     const topicSet = new Set(candidateTopics);
@@ -760,7 +761,7 @@ export function buildKnowledgeMapPayload({
         if (
           sc > bestScore ||
           (sc === bestScore && tDf < bestDf) ||
-          (sc === bestScore && tDf === bestDf && bestTopic !== null && topic.localeCompare(bestTopic) < 0)
+          (sc === bestScore && tDf === bestDf && bestTopic !== null && compareCodeUnit(topic, bestTopic) < 0)
         ) {
           bestTopic = topic;
           bestScore = sc;
@@ -799,7 +800,7 @@ export function buildKnowledgeMapPayload({
           let win = votes[0];
           let winCount = 0;
           for (const [sw, cnt] of counts.entries()) {
-            if (cnt > winCount || (cnt === winCount && sw.localeCompare(win) < 0)) {
+            if (cnt > winCount || (cnt === winCount && compareCodeUnit(sw, win) < 0)) {
               win = sw;
               winCount = cnt;
             }
@@ -833,9 +834,9 @@ export function buildKnowledgeMapPayload({
       else if (swId.startsWith('swarm:topic:')) topicGroups.push({ id: swId, members });
       else fallbackGroups.push({ id: swId, members });
     }
-    boxGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
-    topicGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
-    fallbackGroups.sort((a, b) => b.members.length - a.members.length || a.id.localeCompare(b.id));
+    boxGroups.sort((a, b) => b.members.length - a.members.length || compareCodeUnit(a.id, b.id));
+    topicGroups.sort((a, b) => b.members.length - a.members.length || compareCodeUnit(a.id, b.id));
+    fallbackGroups.sort((a, b) => b.members.length - a.members.length || compareCodeUnit(a.id, b.id));
 
     const layoutClusters = [];
     const pushCluster = (swId, members, anchorX, anchorY) => {
@@ -881,7 +882,7 @@ export function buildKnowledgeMapPayload({
           ((m.degree || 0) > (hubNode.degree || 0) ||
             ((m.degree || 0) === (hubNode.degree || 0) &&
               (m.label.length < hubNode.label.length ||
-                (m.label.length === hubNode.label.length && m.id.localeCompare(hubNode.id) < 0))))
+                (m.label.length === hubNode.label.length && compareCodeUnit(m.id, hubNode.id) < 0))))
         ) {
           hubNode = m;
         }
@@ -958,7 +959,7 @@ export function buildKnowledgeMapPayload({
       pushCluster(grp.id, grp.members, Math.cos(ang) * r, Math.sin(ang) * r);
     });
 
-    layoutClusters.sort((a, b) => b.memberCount - a.memberCount || a.label.localeCompare(b.label));
+    layoutClusters.sort((a, b) => b.memberCount - a.memberCount || compareCodeUnit(a.label, b.label));
 
     const bridgeMap = new Map();
     for (const e of allEdges) {
@@ -1146,7 +1147,7 @@ export function buildKnowledgeMapPayload({
       nextVisited.add(syn.id);
       const nodeId = synsetIdToNodeId.get(syn.id) ?? syn.id;
       const kmNode = nodeMap.get(nodeId);
-      const rawChildren = (childrenByParent.get(syn.id) ?? []).slice().sort((a, b) => a.lemma.localeCompare(b.lemma));
+      const rawChildren = (childrenByParent.get(syn.id) ?? []).slice().sort((a, b) => compareCodeUnit(a.lemma, b.lemma));
       const children = [];
       for (const childSyn of rawChildren) {
         const sub = buildSynBranch(childSyn, nextVisited);
@@ -1173,7 +1174,7 @@ export function buildKnowledgeMapPayload({
     };
 
     const topChildren = [];
-    for (const rSyn of roots.sort((a, b) => a.lemma.localeCompare(b.lemma))) {
+    for (const rSyn of roots.sort((a, b) => compareCodeUnit(a.lemma, b.lemma))) {
       const br = buildSynBranch(rSyn, new Set());
       if (br) topChildren.push(br);
     }
@@ -1321,7 +1322,7 @@ export function buildKnowledgeMapPayload({
           children: bounded,
         });
       }
-      vaultBranches.sort((a, b) => b.leafWeight - a.leafWeight || a.label.localeCompare(b.label));
+      vaultBranches.sort((a, b) => b.leafWeight - a.leafWeight || compareCodeUnit(a.label, b.label));
       const boundedVaultBranches = paginateTreeChildren(vaultBranches, 'root:vault-branches', 24, 16);
 
       if (cleanScope === 'vault') {

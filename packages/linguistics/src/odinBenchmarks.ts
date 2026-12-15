@@ -8,6 +8,7 @@ import {
   FactStatus,
   attachFactRevisionJournal,
   commitIngestedFacts,
+  compareCodeUnit,
   createEngine,
   createInMemoryStore,
   createUnifiedCognitiveCore,
@@ -292,7 +293,7 @@ export function ingestBookIntoOdinEngine(
   const orderedEntities = analysis.entities
     .filter((ent) => !isNoiseEntityName(ent.name))
     .slice()
-    .sort((a, b) => a.spanStart - b.spanStart || entityIdentityKey(a.name).localeCompare(entityIdentityKey(b.name)));
+    .sort((a, b) => a.spanStart - b.spanStart || compareCodeUnit(entityIdentityKey(a.name), entityIdentityKey(b.name)));
 
   for (const ent of orderedEntities) {
     const idKey = entityIdentityKey(ent.name);

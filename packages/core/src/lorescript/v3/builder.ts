@@ -126,7 +126,7 @@ export function buildSemanticGraph(input: BuildInput, options: BuildOptions = {}
       subjectCards.set(subject.nuid, [...subjectCards.get(subject.nuid) ?? [], id]);
     }
     if (acceptedNode) {
-      const titleKey = titleOf(entry, id).trim().toLocaleLowerCase();
+      const titleKey = titleOf(entry, id).trim().toLowerCase();
       cardTitles.set(titleKey, [...cardTitles.get(titleKey) ?? [], id]);
     }
   });
@@ -190,7 +190,7 @@ export function buildSemanticGraph(input: BuildInput, options: BuildOptions = {}
     const exact = ref.kind === 'nuid' ? subjects.filter((s) => s.nuid === spelling) : [];
     const matches = exact.length ? exact : subjects.filter((s) => s.name === spelling || (s.aliases ?? []).includes(spelling));
     const candidateIds = [...new Set(matches.flatMap((s) => subjectCards.get(s.nuid) ?? []))];
-    const titleCandidates = ref.kind === 'human' ? [...new Set(cardTitles.get(spelling.toLocaleLowerCase()) ?? [])] : [];
+    const titleCandidates = ref.kind === 'human' ? [...new Set(cardTitles.get(spelling.toLowerCase()) ?? [])] : [];
     const resolved = candidateIds.length === 1
       ? { targetId: matches[0].nuid, resolvedNuid: matches[0].nuid, state: 'resolved' as const, candidates: candidateIds }
       : candidateIds.length > 1

@@ -3,6 +3,7 @@
 
 import {
   ALL_NINE_LEXICAL_POS,
+  compareCodeUnit,
   getCategoryForSig,
   getDefaultYggdrasilLexicon,
   normalizeLexicalPos,
@@ -1316,7 +1317,7 @@ export function synthesizeCuriosityQuestion(
       }
     }
     if (matches.length > 0) {
-      matches.sort((a, b) => b.priority - a.priority || a.cand.nuid.localeCompare(b.cand.nuid));
+      matches.sort((a, b) => b.priority - a.priority || compareCodeUnit(a.cand.nuid, b.cand.nuid));
       const topPriority = matches[0].priority;
       const topMatches = matches.filter((m) => m.priority === topPriority);
       const stream = openStream(String(seed), 'curiosity-neighbor', card.nuid);

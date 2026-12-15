@@ -5,6 +5,7 @@ import {
   ALL_NINE_LEXICAL_POS,
   FactStatus,
   classifyEntitySig,
+  compareCodeUnit,
   entityIdentityKey,
   extractContextCues,
   foldEntityName,
@@ -942,7 +943,7 @@ export function discoverVocabularyFromProse(
     });
   }
 
-  words.sort((a, b) => b.confidenceMilli - a.confidenceMilli || a.word.localeCompare(b.word));
+  words.sort((a, b) => b.confidenceMilli - a.confidenceMilli || compareCodeUnit(a.word, b.word));
   const cappedWords = words.slice(0, maxWords);
 
   const provisionalFacts: IngestedFactInput[] = cappedWords.map((w) => {

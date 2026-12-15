@@ -12,6 +12,7 @@ import {
 } from '../../../packages/core-store-json/dist/index.js';
 import {
   ALL_RECOGNIZED_SIGILS,
+  compareCodeUnit,
   resolveDomainPack,
 } from '../../../packages/core/dist/index.js';
 import {
@@ -230,7 +231,7 @@ export function countRefineryRecords() {
 
 export const AVAILABLE_SIGS = Object.values(ALL_RECOGNIZED_SIGILS)
   .map((s) => ({ sig: s.sigil, label: s.label, category: s.category }))
-  .sort((a, b) => a.sig.localeCompare(b.sig));
+  .sort((a, b) => compareCodeUnit(a.sig, b.sig));
 
 export const whisperRunner = {
   running: false,

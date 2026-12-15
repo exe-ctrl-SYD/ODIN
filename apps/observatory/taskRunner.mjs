@@ -5,6 +5,7 @@ import {
   CognitiveSymbolTable,
   FactArena,
   SIMULATION_CONTRACT_VERSION,
+  compareCodeUnit,
   planHtnTask,
 } from '../../packages/core/dist/index.js';
 import { analyzeProseWithTextacy } from '../../packages/linguistics/dist/index.js';
@@ -189,7 +190,7 @@ export function listTaskCards(world) {
   for (const c of world.cards.values()) {
     if (isTaskCard(c)) out.push(serializeTaskCardView(c));
   }
-  return out.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return out.sort((a, b) => compareCodeUnit(b.updatedAt || '', a.updatedAt || ''));
 }
 
 export function findTaskCard(world, ref = null) {
@@ -204,7 +205,7 @@ export function findTaskCard(world, ref = null) {
       return st === 'running' || st === 'needs_input' || st === 'planned';
     });
     if (active) return active;
-    return tasks.sort((a, b) => String(b.fields?.task_updated_at ?? '').localeCompare(String(a.fields?.task_updated_at ?? '')))[0];
+    return tasks.sort((a, b) => compareCodeUnit(String(b.fields?.task_updated_at ?? ''), String(a.fields?.task_updated_at ?? '')))[0];
   }
   const clean = String(ref).trim().toLowerCase();
   return (

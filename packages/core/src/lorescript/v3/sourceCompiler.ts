@@ -40,7 +40,7 @@ function fieldsForCard(card: SourceCardNode): Record<string, unknown> {
 }
 
 function findField(card: SourceCardNode, key: string): SourceFieldNode | undefined {
-  return card.fields.find((field) => field.key.toLocaleLowerCase() === key.toLocaleLowerCase());
+  return card.fields.find((field) => field.key.toLowerCase() === key.toLowerCase());
 }
 
 function cardEntry(card: SourceCardNode): SimpleEntry {
@@ -115,7 +115,7 @@ function collectReferences(document: SourceDocument): SourceReference[] {
 }
 
 function normalizedName(name: string): string {
-  return name.trim().toLocaleLowerCase();
+  return name.trim().toLowerCase();
 }
 
 function referenceEntry(reference: SourceReference, document: SourceDocument): SimpleEntry {

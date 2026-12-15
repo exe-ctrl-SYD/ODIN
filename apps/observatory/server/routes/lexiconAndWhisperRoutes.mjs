@@ -3,6 +3,7 @@
 
 import {
   classifyEntitySig,
+  compareCodeUnit,
   defaultRootSynsetForPos,
   edgeIntroducedCardFields,
   foldEntityName,
@@ -112,7 +113,7 @@ if (req.method === 'GET' && url.pathname === '/api/lexicon') {
 
     filtered.sort((a, b) => {
       if (a.status !== b.status) return a.status === 'verified' ? -1 : b.status === 'verified' ? 1 : 0;
-      return a.lemma.localeCompare(b.lemma);
+      return compareCodeUnit(a.lemma, b.lemma);
     });
 
     sendJson(res, 200, {

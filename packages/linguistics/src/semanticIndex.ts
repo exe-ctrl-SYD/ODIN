@@ -1,7 +1,7 @@
 // @target: /packages/linguistics/src/semanticIndex.ts [new file] | @lang: typescript | @theory: Information Retrieval & Quantized Vector Spaces
 // @intent: Lightweight local semantic vector index using quantized Int8Array projections (offline char-3gram + Yggdrasil hypernym expansion) with optional loopback Ollama /api/embeddings upgrade.
 
-import { getDefaultYggdrasilLexicon } from '@workspace/core';
+import { compareCodeUnit, getDefaultYggdrasilLexicon } from '@workspace/core';
 import { isLoopbackEndpoint } from './localModelBridge';
 
 export const SEMANTIC_VECTOR_DIM = 256 as const;
@@ -333,7 +333,7 @@ export class LocalSemanticIndex {
         });
       }
     }
-    blended.sort((x, y) => y.scoreMilli - x.scoreMilli || x.nuid.localeCompare(y.nuid));
+    blended.sort((x, y) => y.scoreMilli - x.scoreMilli || compareCodeUnit(x.nuid, y.nuid));
     return blended.slice(0, topK);
   }
 
@@ -388,7 +388,7 @@ export class LocalSemanticIndex {
       }
     }
 
-    hits.sort((x, y) => y.scoreMilli - x.scoreMilli || x.nuid.localeCompare(y.nuid));
+    hits.sort((x, y) => y.scoreMilli - x.scoreMilli || compareCodeUnit(x.nuid, y.nuid));
     return hits.slice(0, topK);
   }
 }

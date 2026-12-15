@@ -150,6 +150,7 @@ export function resetIngestSession() {
   semanticIndex.clear();
   rt.lastSemanticIndexFp = '';
   rt.cachedJournalCheck = { count: -1, headHash: '', valid: true };
+  rt.linkUidCounter = 0;
   resetNuidAllocator();
   getSessionCore({ forceFullSync: true });
   chatSession.clearMemoryOnly();

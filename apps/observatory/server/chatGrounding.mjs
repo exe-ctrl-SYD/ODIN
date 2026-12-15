@@ -1,6 +1,7 @@
 // @target: /apps/observatory/server/chatGrounding.mjs | @lang: javascript
 // @intent: Offline deterministic chat grounding, direct teach parsing, telemetry summary, and askOfflineGrounded.
 import {
+  compareCodeUnit,
   defaultRootSynsetForPos,
   formatConceptId,
   getDefaultYggdrasilLexicon,
@@ -343,7 +344,7 @@ export function buildOfflineGroundedReply({
       const aMulti = String(a.fields?.source_docs ?? '').includes('|') ? 1 : 0;
       const bMulti = String(b.fields?.source_docs ?? '').includes('|') ? 1 : 0;
       if (aMulti !== bMulti) return bMulti - aMulti;
-      return String(a.title ?? '').localeCompare(String(b.title ?? ''));
+      return compareCodeUnit(String(a.title ?? ''), String(b.title ?? ''));
     });
     const prioritizedGapNuids = Array.from(new Set([
       ...gapTbdCards.map((c) => c.nuid),

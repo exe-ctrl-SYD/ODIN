@@ -26,7 +26,7 @@ function flattenScalars(
 
 function tagsFor(card: CardNode): string[] {
   const raw = Object.entries(flattenScalars(card.fields))
-    .find(([key]) => key.toLocaleLowerCase().endsWith('tags'))?.[1];
+    .find(([key]) => key.toLowerCase().endsWith('tags'))?.[1];
   if (Array.isArray(raw)) return raw.map(String);
   return typeof raw === 'string'
     ? raw.split(',').map((tag) => tag.trim()).filter(Boolean)
@@ -38,7 +38,7 @@ function utilitiesFor(facts: LoreCanonicalFacts): Record<string, number> {
   for (const [key, value] of Object.entries(facts)) {
     const name = key.split('.').at(-1) ?? key;
     const numeric = typeof value === 'number' ? value : Number(value);
-    if (!name.toLocaleLowerCase().startsWith('util_') || !Number.isFinite(numeric)) continue;
+    if (!name.toLowerCase().startsWith('util_') || !Number.isFinite(numeric)) continue;
     utilities[name] = Math.max(0, Math.min(1, numeric > 1 ? numeric / 100 : numeric));
   }
   return utilities;

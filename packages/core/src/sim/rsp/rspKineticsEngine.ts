@@ -339,7 +339,7 @@ export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluation
   const dominant = ranked[0];
   const equilibriumStress = calculateEquilibriumStress(allTraces, RSP_ELEMENT_MAP);
 
-  let explanation = `Dominates with kinetic score of ${dominant.kineticScore.toFixed(3)} at ${dominant.tier} tier (${dominant.ppm.toLocaleString()} PPM).`;
+  let explanation = `Dominates with kinetic score of ${dominant.kineticScore.toFixed(3)} at ${dominant.tier} tier (${dominant.ppm} PPM).`;
   if (dominant.isCatalyzed) {
     explanation += ` Catalyzed by ambient triggers, drastically lowering activation barrier.`;
   }

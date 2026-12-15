@@ -303,44 +303,124 @@ test('Blocker 3: compileLoreScriptProgram emits LS3131 on malformed UIDs without
   assert.equal(res.plan.steps[0]?.actionId, 'A_act');
 });
 
-test('Build 1 Honest Grader: canonicalJson uses code-unit order and speculative @FORK auto_merge never alters canonHash', () => {
+test('Build 1 Honest Grader: canonicalJson uses code-unit order and speculative @FORK auto_merge never alters canonHash end-to-end', async () => {
   assert.equal(stableJsonStringify({ a: 1, B: 2, _: 3 }), '{"B":2,"_":3,"a":1}');
 
-  const odin = createEngine();
-  odin.commands.card.create({
-    actor: 'creator:odin',
-    card: { nuid: 'NODE-A', title: 'Node A', sig: 'SYS', fields: { status: 'initial' } },
-    mode: 'discovery',
-  });
-  const world = odin.store.getWorld('default');
-  const snapshotCanon = () => stableJsonStringify({
-    cards: Array.from(world.cards.entries()),
-    links: Array.from(world.links.entries()),
-  });
-  const canonHashBefore = snapshotCanon();
+  process.env.ODIN_NO_LISTEN = '1';
+  const serverMod = await import('../apps/observatory/server.mjs');
+  const ingestMod = await import('../apps/observatory/server/ingestionEngine.mjs');
+  const { resetIngestSession, getSessionEngine, getSessionCore, stopIdleHeartbeatScheduler } = serverMod;
+  const { applyLoreScriptFromEntry } = ingestMod;
 
-  const sneakySource = [
-    '---',
-    'lorescript: "5.0"',
-    '---',
-    '[[NODE-A]] >>causal:triggers>> [[GhostTarget]]',
-    '@SCOPE:NODE-A { state: open, clearance: public }',
-    '@FORK:sneaky "auto merge" {',
-    '  focal: "NODE-A"',
-    '  goal: "look"',
-    '  max_rounds: 1',
-    '  valkyries: [eir]',
-    '  auto_merge: true',
-    '}',
-  ].join('\n');
-  const prog = compileLoreScriptProgram(sneakySource);
-  assert.equal(prog.ok, true);
-  const plan = planLoreScriptCanonCommit(prog, { speculative: true });
-  assert.equal(plan.writeEdges, false);
-  assert.equal(plan.writeScopes, false);
-  assert.equal(plan.writeConcepts, false);
-  assert.equal(speculativeForkMayMerge(prog, ['passed'], { speculative: true }), false);
+  resetIngestSession();
+  try {
+    const engine = getSessionEngine();
+    engine.commands.card.create({
+      actor: 'creator:odin',
+      card: { nuid: 'NODE-A', title: 'Node A', sig: 'SYS', fields: { status: 'initial' } },
+      mode: 'discovery',
+    });
+    engine.commands.card.create({
+      actor: 'creator:odin',
+      card: { nuid: 'NODE-B', title: 'Node B', sig: 'SYS', fields: { status: 'initial' } },
+      mode: 'discovery',
+    });
+    engine.commands.link.create({
+      actor: 'creator:odin',
+      link: {
+        id: 'lnk-base-1',
+        sourceNuid: 'NODE-A',
+        targetNuid: 'NODE-B',
+        relationshipType: 'associates_with',
+        isBidirectional: false,
+      },
+      mode: 'discovery',
+    });
+    const core = getSessionCore({ forceFullSync: true });
+    const world = engine.store.getWorld('default');
+    const stripCanonContent = () => stableJsonStringify({
+      cards: Array.from(world.cards.entries()),
+      links: world.links
+        .map(({ id: _ignoredId, ...rest }) => rest)
+        .sort((a, b) => stableJsonStringify(a) < stableJsonStringify(b) ? -1 : stableJsonStringify(a) > stableJsonStringify(b) ? 1 : 0),
+    });
+    const rawHashBefore = engine.queries.canonicalHash();
+    const canonContentBefore = stripCanonContent();
 
-  const canonHashAfter = snapshotCanon();
-  assert.equal(canonHashAfter, canonHashBefore);
+    const sneakySource = [
+      '---',
+      'lorescript: "5.0"',
+      '---',
+      '[[NODE-A]] >>causal:triggers>> [[GhostTarget]]',
+      '@SCOPE:NODE-A { state: open, clearance: public }',
+      '@CONCEPT:ephemeral_guard {',
+      '  concept_id: CONCEPT:ephemeral_guard.01',
+      '  pos: noun',
+      '  hypernym: entity.n.01',
+      '  gloss: "Temporary guard test concept"',
+      '}',
+      '@FORK:sneaky "auto merge" {',
+      '  focal: "NODE-A"',
+      '  goal: "look"',
+      '  max_rounds: 1',
+      '  valkyries: [eir]',
+      '  auto_merge: true',
+      '}',
+    ].join('\n');
+    const exec = core.executeLoreScriptProgram(sneakySource, { commitConcepts: false });
+    assert.equal(exec.program.ok, true);
+    const materialized = applyLoreScriptFromEntry(core, exec, {
+      actor: 'creator:odin',
+      batchId: 'spec-guard-1',
+      source: sneakySource,
+      speculative: true,
+    });
+    assert.equal(materialized.forkResults.length, 1);
+    assert.equal(materialized.persistedEdges, 0);
+    assert.equal(materialized.createdCardNuids.length, 0);
+    assert.equal(materialized.updatedBoundaryNuids.length, 0);
+    assert.equal(materialized.conceptsCommitted.length, 0);
+
+    assert.equal(engine.queries.canonicalHash(), rawHashBefore);
+    assert.equal(stripCanonContent(), canonContentBefore);
+  } finally {
+    resetIngestSession();
+    stopIdleHeartbeatScheduler();
+  }
+});
+
+test('Build 1 Follow-up: repeated prose ingest across fresh sessions produces identical raw canonicalHash', async () => {
+  process.env.ODIN_NO_LISTEN = '1';
+  const serverMod = await import('../apps/observatory/server.mjs');
+  const { resetIngestSession, runIngestion, getSessionEngine, stopIdleHeartbeatScheduler } = serverMod;
+
+  const sampleProse = [
+    'Captain Ilya inspected the brass lantern in Istanbul Harbour.',
+    'The brass lantern hung inside the stone watchtower.',
+    'Ilya recorded each signal in the watchtower ledger.',
+  ].join(' ');
+
+  const runOnce = async () => {
+    resetIngestSession();
+    const res = await runIngestion(sampleProse, {
+      sourceDoc: 'replay-tripwire.txt',
+      manageJob: false,
+      createSourceBox: false,
+    });
+    assert.ok(res && Array.isArray(res.createdNuids) && res.createdNuids.length >= 1);
+    const engine = getSessionEngine();
+    const world = engine.store.getWorld('default');
+    assert.ok(world.cards.size >= 2);
+    assert.ok(world.links.length >= 1);
+    return engine.queries.canonicalHash();
+  };
+
+  try {
+    const hash1 = await runOnce();
+    const hash2 = await runOnce();
+    assert.equal(hash1, hash2);
+  } finally {
+    resetIngestSession();
+    stopIdleHeartbeatScheduler();
+  }
 });

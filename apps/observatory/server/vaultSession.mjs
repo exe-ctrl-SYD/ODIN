@@ -525,6 +525,7 @@ export function createCleanVaultSession() {
   nodeRoleCache.clear();
   semanticIndex.clear();
   rt.lastSemanticIndexFp = '';
+  rt.linkUidCounter = 0;
   const store = createInMemoryStore({
     default: {
       settings: { authoringMode: 'discovery', timeMode: 'step' },
@@ -1598,8 +1599,13 @@ export function findCardByRef(world, ref) {
 }
 
 export function makeUniqueLinkId(prefix = 'lnk') {
-  rt.linkUidCounter += 1;
-  return `${prefix}-${Date.now().toString(36)}-${rt.linkUidCounter.toString(36)}`;
+  const existing = rt.state?.engine?.store?.getWorld?.('default')?.links;
+  let candidate;
+  do {
+    rt.linkUidCounter += 1;
+    candidate = `${prefix}-${rt.linkUidCounter.toString(36)}`;
+  } while (existing && existing.some((l) => l.id === candidate));
+  return candidate;
 }
 
 export function hasDuplicateLink(world, srcNuid, tgtNuid, relType, direction, axis) {
