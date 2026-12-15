@@ -12,3 +12,5 @@ export * from './semanticIndex';
 export * from './cognitiveBenchmarks';
 export * from './odinBenchmarks';
 export * from './sourceFamilies';
+export * from './trivetEngine';
+export * from './strainerFuzz';

@@ -4311,3 +4311,5 @@ export {
   appendVaultWalDelta,
 } from './bodyBlobStore.js';
 export type { BlobBodyMeta, CardBodyBlobStoreOptions } from './bodyBlobStore.js';
+export { ColanderPager } from './colanderPager.js';
+export type { ColanderColdStub, ColanderColdRow, ColanderStatus } from './colanderPager.js';

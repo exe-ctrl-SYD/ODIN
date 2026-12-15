@@ -13,6 +13,7 @@ import {
 export interface ConceptHabitOverlaySnapshot {
   readonly snapshotId: string;
   readonly offsets: Readonly<Record<string, number>>;
+  readonly contextBlocks?: Readonly<Record<string, readonly string[]>>;
   readonly logLength: number;
   readonly hash: string;
 }
@@ -49,11 +50,54 @@ function fnv1aHex(text: string): string {
 export class ConceptHabitOverlay {
   private readonly promiseBook: ImmutablePromiseBook;
   private offsets: Record<string, number> = Object.create(null) as Record<string, number>;
+  private contextBlocks: Record<string, Record<string, true>> = Object.create(null) as Record<
+    string,
+    Record<string, true>
+  >;
   private readonly weightChangeLog: WeightChangeEvent[] = [];
   private snapshotCounter = 0;
 
   constructor(promiseBook: ImmutablePromiseBook = DEFAULT_IMMUTABLE_PROMISE_BOOK) {
     this.promiseBook = promiseBook;
+  }
+
+  public blockInContext(conceptKey: string, contextTag: string): boolean {
+    if (isCardNuidKey(conceptKey)) return false;
+    const key = normalizeConceptKey(conceptKey);
+    const ctx = normalizeConceptKey(contextTag);
+    if (!key || !ctx) return false;
+    if (!Object.prototype.hasOwnProperty.call(this.contextBlocks, key)) {
+      this.contextBlocks[key] = Object.create(null) as Record<string, true>;
+    }
+    this.contextBlocks[key][ctx] = true;
+    return true;
+  }
+
+  public unblockInContext(conceptKey: string, contextTag: string): boolean {
+    const key = normalizeConceptKey(conceptKey);
+    const ctx = normalizeConceptKey(contextTag);
+    if (!key || !ctx || !Object.prototype.hasOwnProperty.call(this.contextBlocks, key)) return false;
+    if (Object.prototype.hasOwnProperty.call(this.contextBlocks[key], ctx)) {
+      delete this.contextBlocks[key][ctx];
+      if (Object.keys(this.contextBlocks[key]).length === 0) {
+        delete this.contextBlocks[key];
+      }
+      return true;
+    }
+    return false;
+  }
+
+  public isBlockedInContext(conceptKey: string, contextTag?: string): boolean {
+    if (!contextTag) return false;
+    const key = normalizeConceptKey(conceptKey);
+    const ctx = normalizeConceptKey(contextTag);
+    if (!key || !ctx || !Object.prototype.hasOwnProperty.call(this.contextBlocks, key)) return false;
+    return Object.prototype.hasOwnProperty.call(this.contextBlocks[key], ctx);
+  }
+
+  public getEffectiveOffset(conceptKey: string, contextTag?: string): number {
+    if (this.isBlockedInContext(conceptKey, contextTag)) return 0;
+    return this.getOffset(conceptKey);
   }
 
   public getOffset(conceptKey: string): number {
@@ -85,6 +129,10 @@ export class ConceptHabitOverlay {
     for (const k of keys) {
       parts.push(`${k}=${this.offsets[k]}`);
     }
+    for (const k of Object.keys(this.contextBlocks).sort()) {
+      const ctxs = Object.keys(this.contextBlocks[k]).sort();
+      if (ctxs.length > 0) parts.push(`blk:${k}=${ctxs.join(',')}`);
+    }
     return fnv1aHex(parts.join('|'));
   }
 
@@ -95,9 +143,14 @@ export class ConceptHabitOverlay {
     for (const k of this.getKeys()) {
       copy[k] = this.offsets[k];
     }
+    const blockCopy: Record<string, readonly string[]> = {};
+    for (const k of Object.keys(this.contextBlocks).sort()) {
+      blockCopy[k] = Object.keys(this.contextBlocks[k]).sort();
+    }
     return {
       snapshotId,
       offsets: copy,
+      contextBlocks: blockCopy,
       logLength: this.weightChangeLog.length,
       hash: this.snapshotHash(),
     };
@@ -116,6 +169,19 @@ export class ConceptHabitOverlay {
       if (val !== 0) next[k] = val;
     }
     this.offsets = next;
+    const nextBlocks: Record<string, Record<string, true>> = Object.create(null) as Record<
+      string,
+      Record<string, true>
+    >;
+    if (snapshot.contextBlocks) {
+      for (const k of Object.keys(snapshot.contextBlocks)) {
+        const list = snapshot.contextBlocks[k];
+        if (!Array.isArray(list) || list.length === 0) continue;
+        nextBlocks[k] = Object.create(null) as Record<string, true>;
+        for (const ctx of list) nextBlocks[k][ctx] = true;
+      }
+    }
+    this.contextBlocks = nextBlocks;
     if (snapshot.logLength >= 0 && snapshot.logLength < this.weightChangeLog.length) {
       this.weightChangeLog.length = snapshot.logLength;
     }

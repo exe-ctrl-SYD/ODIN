@@ -57,6 +57,7 @@ import {
 export * from './valkyrieDuties';
 export * from './graphStructure';
 export * from './hypothesisTournament';
+export * from './refineryV2';
 export * from './ymirSandbox';
 
 export interface SubAgentCandidateWrite {

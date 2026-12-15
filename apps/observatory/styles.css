@@ -1660,3 +1660,29 @@ button.is-loading {
     overflow: visible;
   }
 }
+
+.prov-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px dashed #f59e0b;
+  color: #fbbf24;
+  border-radius: 999px;
+  font-size: 10px;
+  font-family: var(--mono);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.notes-stacks-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(180px, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.notes-stack {
+  background: rgba(15, 23, 42, 0.6);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 11px;
+}

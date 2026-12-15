@@ -4181,6 +4181,52 @@ document.getElementById('lm-btn-close')?.addEventListener('click', () => {
   if (drawer) drawer.style.display = 'none';
 });
 
+async function refreshOdinsNotesDrawer() {
+  try {
+    const res = await api('/api/notes-drawer', 'GET');
+    const pill = document.getElementById('metric-odins-notes');
+    if (pill) pill.textContent = `Odin's notes: ${res.totalCount ?? 0}`;
+    const onlinePill = document.getElementById('metric-online-switch');
+    if (onlinePill) onlinePill.textContent = res.onlineResearchEnabled ? 'Online: ON' : 'Online: OFF';
+    const renderList = (id, items) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (!Array.isArray(items) || items.length === 0) {
+        el.innerHTML = '<span class="muted">None</span>';
+        return;
+      }
+      el.innerHTML = items
+        .map((it) => `<div><span class="prov-badge">[PROV]</span> ${escapeHtml(String(it.label ?? it.title ?? it.id ?? ''))}</div>`)
+        .join('');
+    };
+    renderList('notes-stack-studying', res.studying);
+    renderList('notes-stack-want', res.wantToCheck);
+    renderList('notes-stack-rules', res.proposedRules);
+  } catch {
+    // ignore transient drawer refresh errors
+  }
+}
+
+document.getElementById('metric-odins-notes')?.addEventListener('click', async () => {
+  const drawer = document.getElementById('odins-notes-drawer');
+  if (!drawer) return;
+  const open = drawer.style.display === 'none';
+  drawer.style.display = open ? 'block' : 'none';
+  if (open) await refreshOdinsNotesDrawer();
+});
+
+document.getElementById('odins-notes-close')?.addEventListener('click', () => {
+  const drawer = document.getElementById('odins-notes-drawer');
+  if (drawer) drawer.style.display = 'none';
+});
+
+document.getElementById('metric-online-switch')?.addEventListener('click', async () => {
+  const btn = document.getElementById('metric-online-switch');
+  const currentlyOn = btn && btn.textContent.includes('ON');
+  const res = await api('/api/research/online-switch', 'POST', { enabled: !currentlyOn });
+  if (btn) btn.textContent = res.onlineResearchEnabled ? 'Online: ON' : 'Online: OFF';
+});
+
 document.getElementById('chat-btn-open-lm')?.addEventListener('click', () => {
   const drawer = document.getElementById('lm-connector-drawer');
   if (drawer) {

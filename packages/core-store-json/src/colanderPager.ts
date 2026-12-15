@@ -1,0 +1,272 @@
+// @target: /packages/core-store-json/src/colanderPager.ts [new file] | @lang: typescript | @theory: Two-Tier External-Memory Paging
+// @intent: Build 7 ("The Colander"): pages low-salience cards and incident links out of hot 96 MB V8 CoreWorldState onto disk JSONL with byte-offset stubs, paging requested neighborhoods back into hot RAM on demand.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  compareCodeUnit,
+  foldEntityName,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type LoreEngineInstance,
+} from '@workspace/core';
+
+const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
+const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
+
+export interface ColanderColdStub {
+  readonly nuid: string;
+  readonly title: string;
+  readonly titleFold: string;
+  readonly sig: string;
+  readonly tags: readonly string[];
+  readonly neighborNuids: readonly string[];
+  readonly byteOffset: number;
+  readonly byteLength: number;
+}
+
+export interface ColanderColdRow {
+  readonly card: CoreCardRecord;
+  readonly links: readonly CoreLinkRecord[];
+}
+
+export interface ColanderStatus {
+  readonly hotCardCount: number;
+  readonly hotLinkCount: number;
+  readonly coldCardCount: number;
+  readonly coldBytesOnDisk: number;
+  readonly pageFilePath: string;
+}
+
+/**
+ * Two-tier hot/cold vault pager keeping low-salience neighborhoods on disk and loading
+ * exact byte-offset JSONL records back into CoreWorldState only on demand.
+ */
+export class ColanderPager {
+  public readonly pageFilePath: string;
+  private readonly stubs = new Map<string, ColanderColdStub>();
+  private writeByteCursor = 0;
+
+  public constructor(pageFilePath: string) {
+    this.pageFilePath = path.resolve(pageFilePath);
+    fs.mkdirSync(path.dirname(this.pageFilePath), { recursive: true });
+    if (fs.existsSync(this.pageFilePath)) {
+      this.writeByteCursor = fs.statSync(this.pageFilePath).size;
+    }
+  }
+
+  public evictToColander(
+    engine: LoreEngineInstance,
+    options: {
+      readonly worldId?: string;
+      readonly maxHotCards: number;
+      readonly protectedNuids?: ReadonlySet<string>;
+      readonly salienceByNuid?: Readonly<Record<string, number>>;
+    },
+  ): { readonly evictedCount: number; readonly hotCardCount: number; readonly coldCardCount: number } {
+    const world = engine.store.getWorld(options.worldId ?? 'default');
+    const maxHot = Math.max(1, Math.trunc(options.maxHotCards));
+    const activeCards: CoreCardRecord[] = [];
+    for (const c of world.cards.values()) {
+      if (!c.deleted) activeCards.push(c);
+    }
+    if (activeCards.length <= maxHot) {
+      return {
+        evictedCount: 0,
+        hotCardCount: activeCards.length,
+        coldCardCount: this.stubs.size,
+      };
+    }
+
+    const degree = new Map<string, number>();
+    const linksByNuid = new Map<string, CoreLinkRecord[]>();
+    for (const l of world.links) {
+      degree.set(l.sourceNuid, (degree.get(l.sourceNuid) ?? 0) + 1);
+      degree.set(l.targetNuid, (degree.get(l.targetNuid) ?? 0) + 1);
+      const sList = linksByNuid.get(l.sourceNuid) ?? [];
+      sList.push(l);
+      linksByNuid.set(l.sourceNuid, sList);
+      const tList = linksByNuid.get(l.targetNuid) ?? [];
+      tList.push(l);
+      linksByNuid.set(l.targetNuid, tList);
+    }
+
+    const protectedSet = options.protectedNuids;
+    const sal = options.salienceByNuid;
+    const candidates = activeCards.filter((c) => {
+      if (c.nuid === ROOT_ANCHOR_NUID || c.nuid === LEGACY_ROOT_ANCHOR_NUID) return false;
+      if (protectedSet && protectedSet.has(c.nuid)) return false;
+      return true;
+    });
+
+    // Evict lowest-salience / lowest-degree cards first
+    candidates.sort((a, b) => {
+      const sa = (sal && Object.prototype.hasOwnProperty.call(sal, a.nuid) ? sal[a.nuid] : 0) + (degree.get(a.nuid) ?? 0) * 10;
+      const sb = (sal && Object.prototype.hasOwnProperty.call(sal, b.nuid) ? sal[b.nuid] : 0) + (degree.get(b.nuid) ?? 0) * 10;
+      if (sa !== sb) return sa - sb;
+      return compareCodeUnit(a.nuid, b.nuid);
+    });
+
+    const needEvict = activeCards.length - maxHot;
+    const evictSet = new Set<string>();
+    const toWrite: ColanderColdRow[] = [];
+
+    for (let i = 0; i < candidates.length && evictSet.size < needEvict; i += 1) {
+      const c = candidates[i];
+      evictSet.add(c.nuid);
+      const inc = linksByNuid.get(c.nuid) ?? [];
+      toWrite.push({ card: c, links: inc });
+    }
+
+    if (toWrite.length === 0) {
+      return {
+        evictedCount: 0,
+        hotCardCount: activeCards.length,
+        coldCardCount: this.stubs.size,
+      };
+    }
+
+    const chunks: Buffer[] = [];
+    for (const row of toWrite) {
+      const lineBuf = Buffer.from(`${JSON.stringify(row)}\n`, 'utf8');
+      const offset = this.writeByteCursor;
+      this.writeByteCursor += lineBuf.byteLength;
+      chunks.push(lineBuf);
+
+      const neighbors = new Set<string>();
+      for (const l of row.links) {
+        if (l.sourceNuid !== row.card.nuid) neighbors.add(l.sourceNuid);
+        if (l.targetNuid !== row.card.nuid) neighbors.add(l.targetNuid);
+      }
+      this.stubs.set(row.card.nuid, {
+        nuid: row.card.nuid,
+        title: row.card.title,
+        titleFold: foldEntityName(row.card.title),
+        sig: row.card.sig,
+        tags: [...(row.card.tags ?? [])],
+        neighborNuids: Array.from(neighbors).sort(compareCodeUnit),
+        byteOffset: offset,
+        byteLength: lineBuf.byteLength,
+      });
+    }
+
+    fs.appendFileSync(this.pageFilePath, Buffer.concat(chunks));
+
+    // Drop evicted cards & dangling incident links from hot RAM (losslessly archived above)
+    for (const nuid of evictSet) {
+      world.cards.delete(nuid);
+    }
+    world.links = world.links.filter(
+      (l) => !evictSet.has(l.sourceNuid) && !evictSet.has(l.targetNuid),
+    );
+
+    return {
+      evictedCount: evictSet.size,
+      hotCardCount: world.cards.size,
+      coldCardCount: this.stubs.size,
+    };
+  }
+
+  public pageInFromColander(
+    engine: LoreEngineInstance,
+    queryOrNuids: string | readonly string[],
+    options: { readonly worldId?: string; readonly maxRestore?: number; readonly includeOneHopNeighbors?: boolean } = {},
+  ): { readonly restoredNuids: readonly string[]; readonly restoredLinkCount: number } {
+    if (this.stubs.size === 0 || !fs.existsSync(this.pageFilePath)) {
+      return { restoredNuids: [], restoredLinkCount: 0 };
+    }
+    const world = engine.store.getWorld(options.worldId ?? 'default');
+    const maxRestore = Math.max(1, Math.min(128, Math.trunc(options.maxRestore ?? 16)));
+    const targets = new Set<string>();
+
+    if (Array.isArray(queryOrNuids)) {
+      for (const id of queryOrNuids) {
+        if (this.stubs.has(id)) targets.add(id);
+      }
+    } else {
+      const qRaw = String(queryOrNuids ?? '').trim();
+      if (this.stubs.has(qRaw)) {
+        targets.add(qRaw);
+      } else {
+        const qFold = foldEntityName(qRaw);
+        const qLow = qRaw.toLowerCase();
+        const matches: ColanderColdStub[] = [];
+        for (const stub of this.stubs.values()) {
+          if (
+            stub.nuid.toLowerCase() === qLow ||
+            (qFold && (stub.titleFold === qFold || stub.titleFold.includes(qFold))) ||
+            stub.title.toLowerCase().includes(qLow)
+          ) {
+            matches.push(stub);
+          }
+        }
+        matches.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+        for (const m of matches.slice(0, maxRestore)) {
+          targets.add(m.nuid);
+        }
+      }
+    }
+
+    if (options.includeOneHopNeighbors) {
+      const base = Array.from(targets);
+      for (const nuid of base) {
+        const st = this.stubs.get(nuid);
+        if (!st) continue;
+        for (const nb of st.neighborNuids) {
+          if (targets.size >= maxRestore) break;
+          if (this.stubs.has(nb)) targets.add(nb);
+        }
+      }
+    }
+
+    if (targets.size === 0) {
+      return { restoredNuids: [], restoredLinkCount: 0 };
+    }
+
+    const orderedNuids = Array.from(targets).sort(compareCodeUnit).slice(0, maxRestore);
+    const fd = fs.openSync(this.pageFilePath, 'r');
+    const existingLinkIds = new Set(world.links.map((l) => l.id));
+    const restoredNuids: string[] = [];
+    let restoredLinkCount = 0;
+
+    try {
+      for (const nuid of orderedNuids) {
+        const stub = this.stubs.get(nuid);
+        if (!stub) continue;
+        const buf = Buffer.allocUnsafe(stub.byteLength);
+        fs.readSync(fd, buf, 0, stub.byteLength, stub.byteOffset);
+        const parsed = JSON.parse(buf.toString('utf8').trim()) as ColanderColdRow;
+        if (parsed.card && !world.cards.has(parsed.card.nuid)) {
+          world.cards.set(parsed.card.nuid, parsed.card);
+          restoredNuids.push(parsed.card.nuid);
+        }
+        for (const lnk of parsed.links ?? []) {
+          if (existingLinkIds.has(lnk.id)) continue;
+          // Restore link when both endpoints are now present in hot world
+          if (world.cards.has(lnk.sourceNuid) && world.cards.has(lnk.targetNuid)) {
+            world.links.push(lnk);
+            existingLinkIds.add(lnk.id);
+            restoredLinkCount += 1;
+          }
+        }
+        this.stubs.delete(nuid);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return { restoredNuids, restoredLinkCount };
+  }
+
+  public getStatus(engine: LoreEngineInstance, worldId = 'default'): ColanderStatus {
+    const world = engine.store.getWorld(worldId);
+    const coldBytesOnDisk = fs.existsSync(this.pageFilePath) ? fs.statSync(this.pageFilePath).size : 0;
+    return {
+      hotCardCount: world.cards.size,
+      hotLinkCount: world.links.length,
+      coldCardCount: this.stubs.size,
+      coldBytesOnDisk,
+      pageFilePath: this.pageFilePath,
+    };
+  }
+}

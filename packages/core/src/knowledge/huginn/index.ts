@@ -10,3 +10,4 @@ export * from './graphWalkEngine';
 export * from './epistemicGapScanner';
 export * from './systemBoundaryGuard';
 export * from './garEngine';
+export * from './cluePicker';
