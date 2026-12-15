@@ -29,6 +29,7 @@ export interface RspCheckpoint {
   readonly reservoirPpm: Int32Array;
   readonly equilibriumStressMilli: number;
   readonly dominantIdx: number;
+  readonly heatSinkPpm?: number;
 }
 
 export interface RspActiveTraceSummary {
@@ -72,6 +73,7 @@ export class MetacognitiveRspEngine {
   public tick = 0;
   public equilibriumStressMilli = 0;
   public dominantIdx = -1;
+  private heatSinkPpm = 0;
 
   public constructor(registry?: CognitiveOntologyRegistry) {
     this.registry = registry ?? new CognitiveOntologyRegistry();
@@ -111,6 +113,7 @@ export class MetacognitiveRspEngine {
       reservoirPpm: new Int32Array(this.reservoirPpm),
       equilibriumStressMilli: this.equilibriumStressMilli,
       dominantIdx: this.dominantIdx,
+      heatSinkPpm: this.heatSinkPpm,
     };
   }
 
@@ -123,6 +126,7 @@ export class MetacognitiveRspEngine {
     this.reservoirPpm.set(mark.reservoirPpm.subarray(0, this.reservoirPpm.length));
     this.equilibriumStressMilli = mark.equilibriumStressMilli;
     this.dominantIdx = mark.dominantIdx;
+    this.heatSinkPpm = mark.heatSinkPpm ?? 0;
     this.evaluateKinetics();
   }
 
@@ -135,6 +139,7 @@ export class MetacognitiveRspEngine {
     this.equilibriumStressMilli = 0;
     this.dominantIdx = -1;
     this.tick = 0;
+    this.heatSinkPpm = 0;
   }
 
   public stimulate(idOrTag: string, deltaPpm: number): boolean {
@@ -190,10 +195,34 @@ export class MetacognitiveRspEngine {
     return this.effectiveKineticMilli[idx];
   }
 
+  public getHeatSinkPpm(): number {
+    return this.heatSinkPpm;
+  }
+
+  public getSystemMassPpm(): {
+    readonly activePpm: number;
+    readonly reservoirPpm: number;
+    readonly heatSinkPpm: number;
+    readonly totalPpm: number;
+  } {
+    let activePpm = 0;
+    let reservoirPpm = 0;
+    for (let i = 0; i < this.registry.count; i += 1) {
+      activePpm += this.activePpm[i] ?? 0;
+      reservoirPpm += this.reservoirPpm[i] ?? 0;
+    }
+    return {
+      activePpm,
+      reservoirPpm,
+      heatSinkPpm: this.heatSinkPpm,
+      totalPpm: activePpm + reservoirPpm + this.heatSinkPpm,
+    };
+  }
+
   /**
-   * Advances non-equilibrium RSP kinetics purely in integer arithmetic:
-   * - High-binding traces (>= 750 milli) above 100k PPM leach into long-term coreReservoir.
-   * - Active traces decay according to volatilityMilli; traces below 1,000 PPM disperse.
+   * Advances non-equilibrium RSP kinetics purely in integer arithmetic with exact conservation:
+   * - High-binding traces (>= 750 milli) above 100k PPM transfer mass from activePpm into coreReservoir.
+   * - Active traces decay according to volatilityMilli; dissipated + <1,000 dispersion mass moves into heatSinkPpm.
    */
   public step(ticks = 1): void {
     this.ensureCapacity();
@@ -208,13 +237,19 @@ export class MetacognitiveRspEngine {
         const def = this.registry.getByIndex(i);
         if (!def) continue;
 
+        let afterLeach = act;
         if (def.bindingMilli >= 750 && act >= 100_000) {
-          const absorbed = Math.floor((act * 80 * def.bindingMilli) / PPM_SCALE);
-          this.reservoirPpm[i] = Math.min(PPM_SCALE, this.reservoirPpm[i] + absorbed);
+          const rawAbsorbed = Math.floor((act * 80 * def.bindingMilli) / PPM_SCALE);
+          const room = Math.max(0, PPM_SCALE - this.reservoirPpm[i]);
+          const actualAbsorbed = Math.min(act, Math.min(rawAbsorbed, room));
+          this.reservoirPpm[i] += actualAbsorbed;
+          afterLeach = act - actualAbsorbed;
         }
 
-        const retained = Math.floor((act * Math.max(0, FIXED_SCALE - def.volatilityMilli)) / FIXED_SCALE);
-        this.activePpm[i] = retained >= 1000 ? retained : 0;
+        const retained = Math.floor((afterLeach * Math.max(0, FIXED_SCALE - def.volatilityMilli)) / FIXED_SCALE);
+        const nextAct = retained >= 1000 ? retained : 0;
+        this.activePpm[i] = nextAct;
+        this.heatSinkPpm += afterLeach - nextAct;
       }
     }
 
@@ -462,23 +497,35 @@ export function diffuseActiveRspOverGraph(
   nodeSeedsByTag: Record<string, ReadonlyArray<{ nodeIdx: number; valueMilli: number }>>,
   registry: CognitiveOntologyRegistry,
   iterations = 6,
-): Record<string, { iterationsRun: number; maxDeltaMilli: number }> {
-  const report: Record<string, { iterationsRun: number; maxDeltaMilli: number }> = Object.create(null);
+): Record<
+  string,
+  { iterationsRun: number; maxDeltaMilli: number; sinkMilli: number; retentionMilli: number; spreadMilli: number }
+> {
+  const report: Record<
+    string,
+    { iterationsRun: number; maxDeltaMilli: number; sinkMilli: number; retentionMilli: number; spreadMilli: number }
+  > = Object.create(null);
 
   for (const rawTag of Object.keys(nodeSeedsByTag)) {
     const seeds = nodeSeedsByTag[rawTag];
     if (!seeds || seeds.length === 0) continue;
     const def = registry.getById(rawTag);
-    const volatility = def ? def.volatilityMilli : 150;
-    const retentionMilli = Math.max(150, FIXED_SCALE - volatility);
-    const spreadMilli = Math.min(450, Math.floor((volatility * 800) / FIXED_SCALE) + 120);
+    const rawVol = def ? def.volatilityMilli : 150;
+    const clampedVol = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(rawVol)));
+    const retentionMilli = Math.max(50, Math.min(950, FIXED_SCALE - clampedVol));
+    const spreadMilli = FIXED_SCALE - retentionMilli; // keep + send === 1000‰
     const channelName = `rsp:${def ? def.id : rawTag.replace(/^[#@]/, '').toLowerCase()}`;
     seedChannel(fieldSet, channelName, seeds, { clearFirst: true });
-    report[channelName] = diffuseChannel(graph, fieldSet, channelName, {
+    const diffRes = diffuseChannel(graph, fieldSet, channelName, {
       retentionMilli,
       spreadMilli,
       iterations,
     });
+    report[channelName] = {
+      ...diffRes,
+      retentionMilli,
+      spreadMilli,
+    };
   }
 
   return report;

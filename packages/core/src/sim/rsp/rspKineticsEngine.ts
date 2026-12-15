@@ -37,12 +37,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Clue', minPpm: 120000, consumedPpm: 80000 },
     ],
     products: [
-      { tag: '#Insight', producedPpm: 220000, elementId: 'insight', volatility: 0.04, binding: 0.85 },
+      { tag: '#Insight', producedPpm: 140000, elementId: 'insight', volatility: 0.04, binding: 0.85 },
     ],
     catalysts: ['#Focus', '#Observation', '#Wonder'],
     inhibitors: ['#Fatigue', '#Panic', '#Confusion'],
     activationEnergyMilli: 450,
     enthalpyDeltaMilli: -40,
+    heatPpm: 10000,
     description: 'Combines inquiry with evidence into durable #Insight.',
   },
   {
@@ -53,12 +54,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Disgrace', minPpm: 120000, consumedPpm: 90000 },
     ],
     products: [
-      { tag: '#Wrath', producedPpm: 250000, elementId: 'wrath', volatility: 0.14, binding: 0.65 },
+      { tag: '#Wrath', producedPpm: 150000, elementId: 'wrath', volatility: 0.14, binding: 0.65 },
     ],
     catalysts: ['#Mockery', '#Betrayal'],
     inhibitors: ['#Humility', '#Restraint', '#Absolution'],
     activationEnergyMilli: 420,
     enthalpyDeltaMilli: 180,
+    heatPpm: 30000,
     description: 'Wounded status precipitates exothermic #Wrath.',
   },
   {
@@ -69,12 +71,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Isolation', minPpm: 120000, consumedPpm: 70000 },
     ],
     products: [
-      { tag: '#Paranoia', producedPpm: 240000, elementId: 'paranoia', volatility: 0.09, binding: 0.78 },
+      { tag: '#Paranoia', producedPpm: 130000, elementId: 'paranoia', volatility: 0.09, binding: 0.78 },
     ],
     catalysts: ['#Whisper', '#Secret'],
     inhibitors: ['#Trust', '#Safety', '#Fellowship'],
     activationEnergyMilli: 430,
     enthalpyDeltaMilli: 140,
+    heatPpm: 20000,
     description: 'Sustained threat without allies crystallizes into #Paranoia.',
   },
   {
@@ -85,12 +88,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Evidence', minPpm: 120000, consumedPpm: 70000 },
     ],
     products: [
-      { tag: '#Confession', producedPpm: 230000, elementId: 'confession', volatility: 0.12, binding: 0.6 },
+      { tag: '#Confession', producedPpm: 145000, elementId: 'confession', volatility: 0.12, binding: 0.6 },
     ],
     catalysts: ['#Witness', '#Empathy'],
     inhibitors: ['#Denial', '#Deception', '#Arrogance'],
     activationEnergyMilli: 480,
     enthalpyDeltaMilli: -90,
+    heatPpm: 25000,
     description: 'Confronting internal #Guilt with #Evidence vents stress as #Confession.',
   },
   {
@@ -101,12 +105,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Betrayal', minPpm: 150000, consumedPpm: 90000 },
     ],
     products: [
-      { tag: '#Vengeance', producedPpm: 260000, elementId: 'vengeance', volatility: 0.05, binding: 0.9 },
+      { tag: '#Vengeance', producedPpm: 175000, elementId: 'vengeance', volatility: 0.05, binding: 0.9 },
     ],
     catalysts: ['#Obsession', '#Grief'],
     inhibitors: ['#Forgiveness', '#Prudence'],
     activationEnergyMilli: 440,
     enthalpyDeltaMilli: 210,
+    heatPpm: 25000,
     description: 'Shattered bond converts #Trust into bound #Vengeance.',
   },
   {
@@ -117,12 +122,13 @@ export const DEFAULT_RSP_CHEMICAL_REACTIONS: readonly RspChemicalReactionRule[] 
       { tag: '#Structure', minPpm: 150000, consumedPpm: 80000 },
     ],
     products: [
-      { tag: '#Synthesis', producedPpm: 230000, elementId: 'synthesis', volatility: 0.05, binding: 0.85 },
+      { tag: '#Synthesis', producedPpm: 150000, elementId: 'synthesis', volatility: 0.05, binding: 0.85 },
     ],
     catalysts: ['#Curiosity', '#Insight'],
     inhibitors: ['#Dogma', '#Panic'],
     activationEnergyMilli: 470,
     enthalpyDeltaMilli: -60,
+    heatPpm: 20000,
     description: 'Balances entropy against constraint into #Synthesis.',
   },
 ];
@@ -132,6 +138,7 @@ export interface ChemicalReactionEvalResult {
   coreReservoir: RSPTrace[];
   firedReactions: RspReactionEvent[];
   enthalpyStressDelta: number;
+  heatSinkPpm: number;
   logs: string[];
 }
 
@@ -140,6 +147,7 @@ export function evaluateChemicalReactions(
   options: {
     reactions?: readonly RspChemicalReactionRule[];
     ambientEnergyMilli?: number;
+    allowUnbalanced?: boolean;
   } = {},
 ): ChemicalReactionEvalResult {
   const rules = options.reactions ?? DEFAULT_RSP_CHEMICAL_REACTIONS;
@@ -162,13 +170,22 @@ export function evaluateChemicalReactions(
     const c = hasOwnRsp(coreByTag, lowKey) ? coreByTag[lowKey].ppm : 0;
     return Math.max(b, c);
   };
+  const getCombinedPpm = (lowKey: string): number => {
+    const b = hasOwnRsp(byTag, lowKey) ? byTag[lowKey].ppm : 0;
+    const c = hasOwnRsp(coreByTag, lowKey) ? coreByTag[lowKey].ppm : 0;
+    return b + c;
+  };
 
   const firedReactions: RspReactionEvent[] = [];
   const logs: string[] = [];
   let enthalpyStressDelta = 0;
+  let heatSinkPpm = Math.max(0, Math.trunc(state.heatSinkPpm ?? 0));
 
   for (const rule of rules) {
-    const reactantsMet = rule.reactants.every((r) => getPpm(normRspTagKey(r.tag)) >= r.minPpm);
+    const reactantsMet = rule.reactants.every((r) => {
+      const k = normRspTagKey(r.tag);
+      return getPpm(k) >= r.minPpm && getCombinedPpm(k) >= Math.max(0, Math.trunc(r.consumedPpm));
+    });
     if (!reactantsMet) continue;
 
     const catalyzedBy: string[] = [];
@@ -200,6 +217,7 @@ export function evaluateChemicalReactions(
     }
 
     const consumed: Record<string, number> = Object.create(null);
+    let consumedSum = 0;
     for (const r of rule.reactants) {
       const k = normRspTagKey(r.tag);
       const disp = displayRspTag(r.tag);
@@ -217,21 +235,32 @@ export function evaluateChemicalReactions(
         takenTotal += take;
       }
       consumed[disp] = takenTotal;
+      consumedSum += takenTotal;
     }
 
+    const declaredHeat = Math.max(0, Math.trunc(rule.heatPpm ?? 0));
+    let productBudget = options.allowUnbalanced
+      ? Number.MAX_SAFE_INTEGER
+      : Math.max(0, consumedSum - declaredHeat);
+    let producedAddedSum = 0;
     const produced: Record<string, number> = Object.create(null);
     for (const p of rule.products) {
       const k = normRspTagKey(p.tag);
       const disp = displayRspTag(p.tag);
-      const addPpm = Math.max(0, Math.trunc(p.producedPpm));
+      const reqPpm = Math.max(0, Math.trunc(p.producedPpm));
+      const allowedPpm = Math.min(reqPpm, productBudget);
+      let addedPpm = 0;
       if (hasOwnRsp(byTag, k)) {
-        byTag[k].ppm = Math.min(1000000, byTag[k].ppm + addPpm);
+        const room = Math.max(0, 1000000 - byTag[k].ppm);
+        addedPpm = Math.min(room, allowedPpm);
+        byTag[k].ppm += addedPpm;
       } else {
+        addedPpm = Math.min(1000000, allowedPpm);
         const catalogDef = getRSPElement(disp) || (p.elementId ? getRSPElement(p.elementId) : undefined);
         const createdTrace: RSPTrace = {
           elementId: catalogDef?.id ?? p.elementId ?? k.slice(1),
           tag: catalogDef?.tag ?? disp,
-          ppm: Math.min(1000000, addPpm),
+          ppm: addedPpm,
           volatility: p.volatility ?? catalogDef?.defaultVolatility ?? 0.06,
           binding: p.binding ?? catalogDef?.defaultBinding ?? 0.72,
           valence: catalogDef?.valence ?? 3,
@@ -241,9 +270,15 @@ export function evaluateChemicalReactions(
         updatedBuffer.push(createdTrace);
         byTag[k] = createdTrace;
       }
-      produced[disp] = addPpm;
+      produced[disp] = addedPpm;
+      producedAddedSum += addedPpm;
+      if (!options.allowUnbalanced) {
+        productBudget = Math.max(0, productBudget - addedPpm);
+      }
     }
 
+    const eventHeatPpm = consumedSum - producedAddedSum;
+    heatSinkPpm += eventHeatPpm;
     const delta = Math.trunc(rule.enthalpyDeltaMilli ?? 0);
     enthalpyStressDelta += delta;
     firedReactions.push({
@@ -254,9 +289,10 @@ export function evaluateChemicalReactions(
       effectiveActivationMilli,
       consumed,
       produced,
+      heatPpm: eventHeatPpm,
       enthalpyDeltaMilli: delta,
     });
-    logs.push(`RSP reaction ${rule.name} fired (Ea=${effectiveActivationMilli}, dH=${delta}).`);
+    logs.push(`RSP reaction ${rule.name} fired (Ea=${effectiveActivationMilli}, dH=${delta}, heat=${eventHeatPpm}).`);
   }
 
   return {
@@ -264,6 +300,7 @@ export function evaluateChemicalReactions(
     coreReservoir: coreReservoir.filter((t) => t.ppm > 0),
     firedReactions,
     enthalpyStressDelta,
+    heatSinkPpm,
     logs,
   };
 }
@@ -426,6 +463,7 @@ export interface RspStepResult {
   ticksElapsed: number;
   updatedBuffer: RSPTrace[];
   coreReservoir: RSPTrace[];
+  heatSinkPpm: number;
   kinetics: KineticEvaluationResult;
   firedReactions?: RspReactionEvent[];
   enthalpyStressDelta?: number;
@@ -437,11 +475,13 @@ export interface RspStepOptions {
   enableChemistry?: boolean;
   reactions?: readonly RspChemicalReactionRule[];
   ambientEnergyMilli?: number;
+  allowUnbalanced?: boolean;
 }
 
 /**
  * Deterministically advances an RSPMediumState by `ticks` cycles, decaying volatile
- * traces, optionally evaluating chemical reactions, and leaching tenacious traces into the core reservoir.
+ * traces, optionally evaluating chemical reactions, and leaching tenacious traces into the core reservoir
+ * with zero-drift integer mass conservation across buffer + reservoir + heatSinkPpm.
  */
 export function stepRspMedium(
   state: RSPMediumState,
@@ -451,6 +491,7 @@ export function stepRspMedium(
   const clampedTicks = Math.max(1, Math.min(100, Math.floor(ticks || 1)));
   let workingBuffer = state.activeBuffer.map((t) => ({ ...t }));
   let updatedCore: RSPTrace[] = state.coreReservoir.map((c) => ({ ...c }));
+  let heatSinkPpm = Math.max(0, Math.trunc(state.heatSinkPpm ?? 0));
   const logs: string[] = [];
   const firedReactions: RspReactionEvent[] = [];
   let enthalpyStressDelta = 0;
@@ -461,52 +502,72 @@ export function stepRspMedium(
         activeBuffer: workingBuffer,
         coreReservoir: updatedCore,
         equilibriumStress: state.equilibriumStress,
+        heatSinkPpm,
       },
       {
         ...(options.reactions ? { reactions: options.reactions } : {}),
         ...(options.ambientEnergyMilli !== undefined
           ? { ambientEnergyMilli: options.ambientEnergyMilli }
           : {}),
+        ...(options.allowUnbalanced ? { allowUnbalanced: options.allowUnbalanced } : {}),
       },
     );
     workingBuffer = rxRes.updatedBuffer;
     updatedCore = rxRes.coreReservoir;
+    heatSinkPpm = rxRes.heatSinkPpm;
     firedReactions.push(...rxRes.firedReactions);
     enthalpyStressDelta += rxRes.enthalpyStressDelta;
     logs.push(...rxRes.logs);
   }
 
-  const updatedBuffer: RSPTrace[] = [];
+  for (let tickIdx = 0; tickIdx < clampedTicks; tickIdx += 1) {
+    const nextBuffer: RSPTrace[] = [];
+    for (const trace of workingBuffer) {
+      const act = Math.max(0, Math.trunc(trace.ppm));
+      if (act <= 0) continue;
+      const bindingMilli = Math.max(0, Math.min(1000, Math.round(trace.binding * 1000)));
+      const volMilli = Math.max(0, Math.min(1000, Math.round(trace.volatility * 1000)));
+      let afterLeach = act;
 
-  for (const trace of workingBuffer) {
-    const decayFactor = Math.pow(Math.max(0, 1 - trace.volatility), clampedTicks);
-    const decayedPPM = Math.round(trace.ppm * decayFactor);
-
-    if (trace.binding >= 0.75 && trace.ppm >= 100000) {
-      const absorbedPPM = Math.round(trace.ppm * 0.08 * trace.binding * clampedTicks);
-      const existingCore = updatedCore.find(
-        (c) => c.tag.toLowerCase() === trace.tag.toLowerCase(),
-      );
-      if (existingCore) {
-        existingCore.ppm = Math.min(1000000, existingCore.ppm + absorbedPPM);
-      } else {
-        updatedCore.push({
-          ...trace,
-          ppm: absorbedPPM,
-          volatility: Math.max(0.01, trace.volatility * 0.2),
-        });
+      if (bindingMilli >= 750 && act >= 100000) {
+        const rawAbsorbed = Math.floor((act * 80 * bindingMilli) / 1000000);
+        const existingCore = updatedCore.find(
+          (c) => c.tag.toLowerCase() === trace.tag.toLowerCase(),
+        );
+        const room = existingCore ? Math.max(0, 1000000 - existingCore.ppm) : 1000000;
+        const absorbedPPM = Math.min(act, Math.min(rawAbsorbed, room));
+        if (absorbedPPM > 0) {
+          afterLeach = act - absorbedPPM;
+          if (existingCore) {
+            existingCore.ppm += absorbedPPM;
+          } else {
+            updatedCore.push({
+              ...trace,
+              ppm: absorbedPPM,
+              volatility: Math.max(0.01, trace.volatility * 0.2),
+            });
+          }
+          if (tickIdx === 0) {
+            logs.push(
+              `Persistent trace ${trace.tag} bound ${absorbedPPM} PPM into long-term core reservoir.`,
+            );
+          }
+        }
       }
-      logs.push(
-        `Persistent trace ${trace.tag} bound ${absorbedPPM} PPM into long-term core reservoir.`,
-      );
-    }
 
-    if (decayedPPM >= 1000) {
-      updatedBuffer.push({ ...trace, ppm: decayedPPM });
-    } else {
-      logs.push(`Trace ${trace.tag} completely dispersed below threshold (<1k PPM).`);
+      const retainedPPM = Math.floor((afterLeach * (1000 - volMilli)) / 1000);
+      const nextActivePPM = retainedPPM >= 1000 ? retainedPPM : 0;
+      heatSinkPpm += afterLeach - nextActivePPM;
+
+      if (nextActivePPM >= 1000) {
+        nextBuffer.push({ ...trace, ppm: nextActivePPM });
+      } else {
+        logs.push(`Trace ${trace.tag} completely dispersed below threshold (<1k PPM).`);
+      }
     }
+    workingBuffer = nextBuffer;
   }
+  const updatedBuffer = workingBuffer;
 
   const baseKinetics = evaluateMediumKinetics({
     activeBuffer: updatedBuffer,
@@ -528,6 +589,7 @@ export function stepRspMedium(
     ticksElapsed: clampedTicks,
     updatedBuffer,
     coreReservoir: updatedCore,
+    heatSinkPpm,
     kinetics,
     ...(options?.enableChemistry || options?.reactions
       ? { firedReactions, enthalpyStressDelta }

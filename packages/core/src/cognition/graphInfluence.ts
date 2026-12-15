@@ -18,6 +18,7 @@ export interface CsrGraph {
 export interface GraphInfluenceFieldSet {
   readonly nodeCount: number;
   readonly channels: Map<string, Int32Array>;
+  readonly channelSinks: Map<string, number>;
   scratch: Int32Array;
 }
 
@@ -248,8 +249,13 @@ export function createInfluenceFieldSet(
   return {
     nodeCount: n,
     channels,
+    channelSinks: new Map<string, number>(),
     scratch: new Int32Array(n),
   };
+}
+
+export function getChannelSinkMilli(fieldSet: GraphInfluenceFieldSet, channel: string): number {
+  return fieldSet.channelSinks.get(channel) ?? 0;
 }
 
 export function ensureInfluenceChannel(fieldSet: GraphInfluenceFieldSet, channel: string): Int32Array {
@@ -268,7 +274,10 @@ export function seedChannel(
   options: { clearFirst?: boolean } = {},
 ): Int32Array {
   const buf = ensureInfluenceChannel(fieldSet, channel);
-  if (options.clearFirst) buf.fill(0);
+  if (options.clearFirst) {
+    buf.fill(0);
+    fieldSet.channelSinks.set(channel, 0);
+  }
   for (const s of seeds) {
     if (s.nodeIdx >= 0 && s.nodeIdx < fieldSet.nodeCount) {
       buf[s.nodeIdx] = saturateInt32(s.valueMilli).value;
@@ -291,7 +300,7 @@ export function diffuseChannel(
     iterations?: number;
     boundaryPermMilli?: Int32Array;
   } = {},
-): { iterationsRun: number; maxDeltaMilli: number } {
+): { iterationsRun: number; maxDeltaMilli: number; sinkMilli: number } {
   const iterations = Math.min(64, Math.max(1, Math.trunc(options.iterations ?? 8)));
   const retentionMilli = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(options.retentionMilli ?? 550)));
   const maxSpreadMilli = FIXED_SCALE - retentionMilli;
@@ -302,6 +311,7 @@ export function diffuseChannel(
   let current = ensureInfluenceChannel(fieldSet, channel);
   let next = fieldSet.scratch;
   let maxDeltaMilli = 0;
+  let sinkMilli = fieldSet.channelSinks.get(channel) ?? 0;
 
   for (let it = 0; it < iterations; it += 1) {
     for (let i = 0; i < n; i += 1) {
@@ -311,18 +321,26 @@ export function diffuseChannel(
     for (let u = 0; u < n; u += 1) {
       const val = current[u];
       if (val === 0) continue;
+      const kept = Math.trunc((val * retentionMilli) / FIXED_SCALE);
       const start = graph.rowOffsets[u];
       const end = graph.rowOffsets[u + 1];
-      if (end <= start) continue;
+      if (end <= start) {
+        sinkMilli += val - kept;
+        continue;
+      }
 
       let totalWeight = 0;
       for (let e = start; e < end; e += 1) {
         const w = graph.edgeWeightsMilli[e];
         if (w > 0) totalWeight += w;
       }
-      if (totalWeight <= 0) continue;
+      if (totalWeight <= 0) {
+        sinkMilli += val - kept;
+        continue;
+      }
 
       const budget = Math.trunc((val * spreadMilli) / FIXED_SCALE);
+      let accountedOut = 0;
       for (let e = start; e < end; e += 1) {
         const v = graph.colIndices[e];
         const w = graph.edgeWeightsMilli[e];
@@ -338,12 +356,16 @@ export function diffuseChannel(
         } else {
           next[v] += share;
         }
+        accountedOut += share;
       }
+      sinkMilli += val - kept - accountedOut;
     }
 
     maxDeltaMilli = 0;
     for (let i = 0; i < n; i += 1) {
-      const clamped = saturateInt32(next[i]).value;
+      const unclamped = next[i];
+      const clamped = saturateInt32(unclamped).value;
+      sinkMilli += unclamped - clamped;
       next[i] = clamped;
       const diff = Math.abs(clamped - current[i]);
       if (diff > maxDeltaMilli) maxDeltaMilli = diff;
@@ -355,8 +377,9 @@ export function diffuseChannel(
   }
 
   fieldSet.channels.set(channel, current);
+  fieldSet.channelSinks.set(channel, sinkMilli);
   fieldSet.scratch = next;
-  return { iterationsRun: iterations, maxDeltaMilli };
+  return { iterationsRun: iterations, maxDeltaMilli, sinkMilli };
 }
 
 export function combineChannels(

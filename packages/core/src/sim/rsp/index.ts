@@ -4,3 +4,4 @@
 export * from './types';
 export * from './elementCatalog';
 export * from './rspKineticsEngine';
+export * from './massAudit';

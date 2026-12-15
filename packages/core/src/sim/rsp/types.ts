@@ -56,6 +56,7 @@ export interface RSPMediumState {
   activeBuffer: RSPTrace[];
   coreReservoir: RSPTrace[];
   equilibriumStress: number;
+  heatSinkPpm?: number;
   effectiveKineticLead?: {
     tag: string;
     kineticScore: number;
@@ -131,6 +132,7 @@ export interface RspChemicalReactionRule {
   inhibitors?: readonly string[];
   activationEnergyMilli?: number;
   enthalpyDeltaMilli?: number;
+  heatPpm?: number;
   description?: string;
 }
 
@@ -142,6 +144,7 @@ export interface RspReactionEvent {
   effectiveActivationMilli: number;
   consumed: Record<string, number>;
   produced: Record<string, number>;
+  heatPpm: number;
   enthalpyDeltaMilli: number;
 }
 

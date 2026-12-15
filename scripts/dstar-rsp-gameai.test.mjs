@@ -201,7 +201,8 @@ test('RSP chemical-physics reactions consume reactants, synthesize products, obe
   assert.equal(catalyzed.enthalpyStressDelta, -40);
   const insight = catalyzed.updatedBuffer.find((t) => t.tag === '#Insight');
   const remCuriosity = catalyzed.updatedBuffer.find((t) => t.tag === '#Curiosity');
-  assert.equal(insight?.ppm, 220000);
+  assert.equal(insight?.ppm, 140000);
+  assert.equal(catalyzed.heatSinkPpm, 10000);
   assert.equal(remCuriosity?.ppm, 230000);
 
   // Case B: #Fatigue inhibitor raises Ea above default ambient energy, suppressing reaction
