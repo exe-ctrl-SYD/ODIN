@@ -2,6 +2,7 @@
 // @intent: Model deterministic timeline branching, parallel divergence ripples, and continuous year normalization behind an injectable persistence port.
 
 import { deriveSeed } from '../rng/seedDerivation';
+import { compareCodeUnit } from '../kernel/fixedMath';
 
 export interface TimelineBranch {
   id: string;
@@ -464,7 +465,7 @@ export function loadTimelineEvents(): TimelineEvent[] {
  */
 export function saveTimelineEvents(events: TimelineEvent[]): void {
   try {
-    const sorted = [...events].sort((a, b) => a.dateStr.localeCompare(b.dateStr));
+    const sorted = [...events].sort((a, b) => compareCodeUnit(a.dateStr, b.dateStr));
     activeTimelinePort.setItem(TIMELINE_EVENTS_STORAGE_KEY, JSON.stringify(sorted));
   } catch {
     // ignore storage errors

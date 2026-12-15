@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   FIXED_SCALE,
   TBD_SENTINEL,
+  analyzeLoreScriptDocument,
   compileLoreScriptForks,
   compileLoreScriptProgram,
   compileLoreScriptScopeBoundaries,
@@ -22,6 +23,7 @@ import {
   planGoal,
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
+  stableJsonStringify,
   validateMathExpression,
 } from '../packages/core/dist/index.js';
 import { runValkyrieForkFromLoreScript } from '../packages/swarm/dist/index.js';
@@ -130,8 +132,10 @@ test('failed LoreScript writes nothing, and speculative scopes stay off canon un
   assert.equal(held.stageScopesOnFork, true);
   assert.equal(held.writeScopes, false);
   assert.equal(speculativeForkMayMerge(scoped, ['passed']), false);
-  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['passed']), true);
-  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['failed']), false);
+  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['passed']), false);
+  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['passed'], { speculative: true }), false);
+  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['passed'], { allowAutoMerge: true }), true);
+  assert.equal(speculativeForkMayMerge({ ...scoped, forks: [{ autoMerge: true }] }, ['failed'], { allowAutoMerge: true }), false);
 });
 
 test('@SCOPE unknown values fail closed', () => {
@@ -258,9 +262,21 @@ test('mathParser throws explicitly on undeclared variables while syntax-only val
 
 test('Blocker 3: compileLoreScriptProgram emits LS3131 on malformed UIDs without throwing and planGoal breaks ties by code-unit', () => {
   const badUidDraft = compileLoreScriptProgram('@CHA:[Alice] (|uid: "BAD-UID"|)');
+  assert.equal(badUidDraft.ok, false, 'Malformed UID must fail closed (ok: false) even in default mode');
   assert.ok(
     badUidDraft.conformance.diagnostics.some((d) => d.code === 'LS3131' && d.severity === 'error'),
     'Expected LS3131 error diagnostic for malformed explicit uid facet',
+  );
+  const badV4 = analyzeLoreScriptDocument('---\nlorescript: "4.0"\n---\n@CHA:[Alice] (|uid: "BAD-UID"|)');
+  assert.ok(
+    badV4.diagnostics.some((d) => d.code === 'LS3131' && d.severity === 'error'),
+    'Expected v4 LS3131 error diagnostic for malformed explicit uid facet',
+  );
+  const badV5Reg = compileLoreScriptProgram('---\nlorescript: "5.0"\nworld: "!"\n---\n@ZZZZ:[Alice]');
+  assert.equal(badV5Reg.ok, false, 'v5 malformed registration must fail closed in default mode');
+  assert.ok(
+    badV5Reg.conformance.diagnostics.some((d) => d.code === 'LS3131' && d.severity === 'error'),
+    'Expected v5 LS3131 error diagnostic in default mode',
   );
   const badUidProg = compileLoreScriptProgram('@CHA:[Alice] (|uid: "BAD-UID"|)', { compileMode: 'strict' });
   assert.equal(badUidProg.ok, false);
@@ -285,4 +301,46 @@ test('Blocker 3: compileLoreScriptProgram emits LS3131 on malformed UIDs without
   });
   assert.equal(res.ok, true);
   assert.equal(res.plan.steps[0]?.actionId, 'A_act');
+});
+
+test('Build 1 Honest Grader: canonicalJson uses code-unit order and speculative @FORK auto_merge never alters canonHash', () => {
+  assert.equal(stableJsonStringify({ a: 1, B: 2, _: 3 }), '{"B":2,"_":3,"a":1}');
+
+  const odin = createEngine();
+  odin.commands.card.create({
+    actor: 'creator:odin',
+    card: { nuid: 'NODE-A', title: 'Node A', sig: 'SYS', fields: { status: 'initial' } },
+    mode: 'discovery',
+  });
+  const world = odin.store.getWorld('default');
+  const snapshotCanon = () => stableJsonStringify({
+    cards: Array.from(world.cards.entries()),
+    links: Array.from(world.links.entries()),
+  });
+  const canonHashBefore = snapshotCanon();
+
+  const sneakySource = [
+    '---',
+    'lorescript: "5.0"',
+    '---',
+    '[[NODE-A]] >>causal:triggers>> [[GhostTarget]]',
+    '@SCOPE:NODE-A { state: open, clearance: public }',
+    '@FORK:sneaky "auto merge" {',
+    '  focal: "NODE-A"',
+    '  goal: "look"',
+    '  max_rounds: 1',
+    '  valkyries: [eir]',
+    '  auto_merge: true',
+    '}',
+  ].join('\n');
+  const prog = compileLoreScriptProgram(sneakySource);
+  assert.equal(prog.ok, true);
+  const plan = planLoreScriptCanonCommit(prog, { speculative: true });
+  assert.equal(plan.writeEdges, false);
+  assert.equal(plan.writeScopes, false);
+  assert.equal(plan.writeConcepts, false);
+  assert.equal(speculativeForkMayMerge(prog, ['passed'], { speculative: true }), false);
+
+  const canonHashAfter = snapshotCanon();
+  assert.equal(canonHashAfter, canonHashBefore);
 });

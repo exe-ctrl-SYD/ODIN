@@ -126,6 +126,7 @@ import {
   type TemplateFieldValidationReport,
 } from '../cards/templateRegistry';
 import { stableJsonStringify } from '../kernel/canonicalJson';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import {
   InMemoryJournalStore,
   applyJournalEventToWorldState,
@@ -1004,7 +1005,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           if (params.status && p.status !== params.status) continue;
           list.push(cloneProposalRecord(p));
         }
-        return list.sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : a.id.localeCompare(b.id)));
+        return list.sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : compareCodeUnit(a.id, b.id)));
       },
     },
 
@@ -1013,7 +1014,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const world = store.getWorld(params.worldId ?? 'default');
         return Array.from(world.backlog.values())
           .map(cloneBacklogRecord)
-          .sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : a.id.localeCompare(b.id)));
+          .sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : compareCodeUnit(a.id, b.id)));
       },
     },
 
@@ -1023,7 +1024,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
         return Array.from(world.whispers.values())
           .filter((w) => params.includeDismissed || !w.dismissed)
           .map(cloneWhisperRecord)
-          .sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : a.id.localeCompare(b.id)));
+          .sort((a, b) => (a.tick !== b.tick ? a.tick - b.tick : compareCodeUnit(a.id, b.id)));
       },
     },
 
@@ -2534,7 +2535,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           // 1. Fire scheduled events due in [fromTick, toTick] up to catchupMaxEvents
           const dueEvents = Array.from(world.scheduledEvents.values())
             .filter((ev) => ev.dueTick <= toTick)
-            .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : a.id.localeCompare(b.id)));
+            .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : compareCodeUnit(a.id, b.id)));
           if (dueEvents.length > maxEvents) truncated = true;
           const fired = dueEvents.slice(0, maxEvents);
           for (const ev of fired) {
@@ -3381,7 +3382,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           const extraComponentReport: Array<{ nuid: string; extras: string[] }> = [];
 
           // Step 1: Materialize `components` across all active cards (system change batch, zero field rewrites)
-          for (const card of Array.from(world.cards.values()).sort((a, b) => a.nuid.localeCompare(b.nuid))) {
+          for (const card of Array.from(world.cards.values()).sort((a, b) => compareCodeUnit(a.nuid, b.nuid))) {
             if (card.deleted) continue;
             beforeCards.set(card.nuid, cloneCoreCard(card));
             const materialized = materializeComponentsMap(card);
@@ -3400,7 +3401,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
 
           const activeProfiles = Array.from(world.cards.values())
             .filter((c) => !c.deleted && Boolean(PROFILE_SIG_TO_COMPONENT[c.sig.toUpperCase()]))
-            .sort((a, b) => a.nuid.localeCompare(b.nuid));
+            .sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
 
           const matchedCandidates = activeProfiles.map((prof) => ({
             prof,
@@ -3420,7 +3421,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
             if (kd !== 0) return kd;
             const mr = markRank(a.prof.nuid) - markRank(b.prof.nuid);
             if (mr !== 0) return mr;
-            return a.prof.nuid.localeCompare(b.prof.nuid);
+            return compareCodeUnit(a.prof.nuid, b.prof.nuid);
           });
 
           for (const { prof, compId, match } of matchedCandidates) {

@@ -12,6 +12,7 @@ import {
   type LoreShadowBlock,
   type LoreSimulationState,
 } from './types';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 
 const CONTEXT_DIRECTIVE = /^@(LORE_CONTEXT|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
 const KNOWN_DIRECTIVE = /^@([A-Z_]+)\b/;
@@ -64,7 +65,7 @@ function parseNode(value: unknown): LoreContextNode | null {
     label: label.trim(),
     canonicalFacts: facts,
     tags: [...new Set(tags.map(tag => tag.trim()))].sort(),
-    utilities: Object.fromEntries(Object.entries(utilities).sort(([a], [b]) => a.localeCompare(b))) as Record<string, number>,
+    utilities: Object.fromEntries(Object.entries(utilities).sort(([a], [b]) => compareCodeUnit(a, b))) as Record<string, number>,
   };
 
   if (value.zoom !== undefined) {
@@ -336,7 +337,7 @@ export function parseLoreContext(text: string): LoreContextParseResult {
             systemNote: value.systemNote,
             fields: Object.fromEntries(
               Object.entries(value.fields)
-                .sort(([a], [b]) => a.localeCompare(b))
+                .sort(([a], [b]) => compareCodeUnit(a, b))
                 .map(([k, v]) => [k, String(v ?? '')]),
             ),
           };

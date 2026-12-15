@@ -11,6 +11,7 @@ import {
   TEMPLATE_ID_TO_COMPONENT_ID,
 } from './templateRegistry';
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import type { CoreFieldMeta, FieldVisibility } from '../persistence/store';
 
 export interface CatalogV2FieldDef {
@@ -384,7 +385,7 @@ export function deriveEntityComponentsOnRead(
   const orderedIds = Array.from(activeSet).sort((a, b) => {
     if (a === 'core.Identity') return -1;
     if (b === 'core.Identity') return 1;
-    return a.localeCompare(b);
+    return compareCodeUnit(a, b);
   });
 
   for (const cid of orderedIds) {

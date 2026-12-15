@@ -2,6 +2,7 @@
 // @intent: Unifies legacy catalog tags, supplemental bridge tags, RSP story elements, behavioral tags, and custom user overrides into a single deterministic Tag Vocabulary resolver behind a persistence port.
 
 import { CORE_TAG_CATALOG, registerCustomTags, type TagDefinition } from './tagRegistry';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import { FANTASY_TAG_LIBRARY } from './fantasyTagLibrary';
 import { RSP_ELEMENTS, registerRSPElements } from '../sim/rsp/elementCatalog';
 import { type RSPElementDef } from '../sim/rsp/types';
@@ -305,7 +306,7 @@ export function getTagSpec(nameOrAlias: string): TagSpec | undefined {
 
 export function getAllTagSpecs(): TagSpec[] {
   initializeTagVocabulary();
-  return Array.from(VOCABULARY_MAP.values()).sort((a, b) => a.key.localeCompare(b.key));
+  return Array.from(VOCABULARY_MAP.values()).sort((a, b) => compareCodeUnit(a.key, b.key));
 }
 
 export function getTagTier(nameOrAlias: string): TagCompletenessTier {

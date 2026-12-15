@@ -348,7 +348,7 @@ export function applyLoreScriptFromEntry(core, exec, { actor = 'creator:odin', b
       });
     }
     const verdicts = forkResults.map((row) => row.verdict);
-    if (speculativeForkMayMerge(exec.program, verdicts)) {
+    if (speculativeForkMayMerge(exec.program, verdicts, { speculative })) {
       if (plan.stageEdgesOnFork) {
         const mergedEdges = materializeLoreScriptIntoWorld(exec, {
           actor,

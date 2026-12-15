@@ -25,6 +25,7 @@ import {
   type PersonaAuthoringMode,
 } from '../persistence/store';
 import { stableJsonStringify } from '../kernel/canonicalJson';
+import { compareCodeUnit } from '../kernel/fixedMath';
 
 export interface JournalAppendMinimal {
   seq: number;
@@ -796,7 +797,7 @@ export function captureRuntimeSnapshotFromWorld(world: CoreWorldState): CoreRunt
   }
   const scheduled = Array.from(world.scheduledEvents.values())
     .map((ev) => ({ ...ev }))
-    .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : a.id.localeCompare(b.id)));
+    .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : compareCodeUnit(a.id, b.id)));
   const drives = JSON.parse(stableJsonStringify(world.runtimeState.drives)) as Record<string, Record<string, number>>;
   const catchupSummaries = JSON.parse(
     stableJsonStringify(world.runtimeState.catchupSummaries),

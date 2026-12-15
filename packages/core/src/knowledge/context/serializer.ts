@@ -1,12 +1,13 @@
 import type { LoreContextDocument } from './types';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 
 function sortRecord(record: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(record).sort(([left], [right]) => left.localeCompare(right)));
+  return Object.fromEntries(Object.entries(record).sort(([left], [right]) => compareCodeUnit(left, right)));
 }
 
 export function serializeLoreContext(document: LoreContextDocument): string {
   const lines = [`@LORE_CONTEXT ${document.version}`];
-  for (const node of [...document.nodes].sort((a, b) => a.id.localeCompare(b.id))) {
+  for (const node of [...document.nodes].sort((a, b) => compareCodeUnit(a.id, b.id))) {
     lines.push(`@NODE ${JSON.stringify({
       id: node.id,
       type: node.type,
@@ -26,7 +27,7 @@ export function serializeLoreContext(document: LoreContextDocument): string {
   if (document.edges.length > 0) {
     lines.push(`@EDGES ${JSON.stringify(
       [...document.edges]
-        .sort((a, b) => a.id.localeCompare(b.id))
+        .sort((a, b) => compareCodeUnit(a.id, b.id))
         .map((e) => (e.axis !== undefined
           ? { id: e.id, source: e.source, relation: e.relation, target: e.target, direction: e.direction, axis: e.axis }
           : { id: e.id, source: e.source, relation: e.relation, target: e.target, direction: e.direction })),
@@ -45,7 +46,7 @@ export function serializeLoreContext(document: LoreContextDocument): string {
   if (document.memoryReferences.length > 0) {
     lines.push(`@MEMORY_REFERENCES ${JSON.stringify(
       [...document.memoryReferences]
-        .sort((a, b) => a.id.localeCompare(b.id))
+        .sort((a, b) => compareCodeUnit(a.id, b.id))
         .map(reference => ({
           id: reference.id,
           summary: reference.summary,

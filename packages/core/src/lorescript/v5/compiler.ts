@@ -395,8 +395,12 @@ export function compileLoreScriptProgram(
 
   const tamper = detectPromiseBookTampering(source);
   const hasActionErrors = actionDiagnostics.some((d) => d.severity === 'error');
+  const hasConformanceErrors =
+    conformance.diagnostics.some((d) => d.severity === 'error') ||
+    conformance.integrityErrors.length > 0;
   const ok =
     !conformance.failedInStrict &&
+    !hasConformanceErrors &&
     ruleset.errors.length === 0 &&
     conformance.quarantinedBlocks.length === 0 &&
     !hasActionErrors &&

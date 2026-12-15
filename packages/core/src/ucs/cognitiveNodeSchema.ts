@@ -2,6 +2,7 @@
 // @intent: Define Odin's domain-general 5-pillar Cognitive Node ("UCS Lid") Zod schemas, lazy domain facets, fixed-point permeability normalization, and bidirectional lazy VTT adapter.
 
 import { z } from 'zod';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import type {
   ContainmentAxis,
   EdgeDirection,
@@ -333,7 +334,7 @@ function stableSortValue(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => compareCodeUnit(a, b))
         .map(([k, v]) => [k, stableSortValue(v)]),
     );
   }

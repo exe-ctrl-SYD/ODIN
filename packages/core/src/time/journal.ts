@@ -2,6 +2,7 @@
 // @intent: Provide Zod-validated hash-chained journal envelopes, in-memory and JSON-serializable journal stores, field-level canon.push diffs, and deterministic world projection replay.
 
 import { z } from 'zod';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import {
   applyRuntimeSnapshotToWorld,
   cloneAliasRecord,
@@ -1566,7 +1567,7 @@ export function serializeWorldProjection(state: CoreWorldState): string {
   }
   const scheduledArr = Array.from(state.scheduledEvents.values())
     .map((ev) => ({ ...ev }))
-    .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : a.id.localeCompare(b.id)));
+    .sort((a, b) => (a.dueTick !== b.dueTick ? a.dueTick - b.dueTick : compareCodeUnit(a.id, b.id)));
   const hasRuntimeState =
     state.runtimeState.catchupSummaries.length > 0 || Object.keys(state.runtimeState.drives).length > 0;
 

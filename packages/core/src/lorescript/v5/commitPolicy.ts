@@ -74,7 +74,11 @@ export function planLoreScriptCanonCommit(
 export function speculativeForkMayMerge(
   program: LoreScriptCanonProgram,
   verdicts: readonly string[],
+  options: { speculative?: boolean; allowAutoMerge?: boolean } = {},
 ): boolean {
+  if (options.speculative !== false && options.allowAutoMerge !== true) {
+    return false;
+  }
   const wantsMerge = (program.forks ?? []).some((fork) => fork.autoMerge === true);
   return wantsMerge && verdicts.some((verdict) => verdict === 'passed');
 }

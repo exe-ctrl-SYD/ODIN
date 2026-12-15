@@ -2,6 +2,7 @@
 // @intent: Implement Odin's Yggdrasil Fractal Lexical Graph where words/synsets live inside the same container, LoreCard, Link, and DirectedGraphIndex network as world entities, with native [TBD] frontier detection and 3-agent proposal/swarm self-training verification.
 
 import { ALL_RECOGNIZED_SIGILS } from '../cards/nuid';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import { isReservedSigOrSystemRef } from '../knowledge/huginn/systemBoundaryGuard';
 import type {
   LoreTemplateDef,
@@ -2815,7 +2816,7 @@ export class YggdrasilLexicalGraph {
           ...(negList.length > 0 ? { negativeWeights: negList } : {}),
         });
       }
-      out.sort((a, b) => b.weight - a.weight || a.sig.localeCompare(b.sig));
+      out.sort((a, b) => b.weight - a.weight || compareCodeUnit(a.sig, b.sig));
     }
     return out;
   }
@@ -2908,10 +2909,10 @@ export class YggdrasilLexicalGraph {
       const p = hasOwn(antonymPenaltiesMap, sig) ? antonymPenaltiesMap[sig] : 0;
       if (d <= 0 && n <= 0 && p <= 0) continue;
       const contribs = (hasOwn(contributorsMap, sig) ? contributorsMap[sig] : [])
-        .sort((a, b) => b.weight - a.weight || a.token.localeCompare(b.token))
+        .sort((a, b) => b.weight - a.weight || compareCodeUnit(a.token, b.token))
         .slice(0, 6);
       const pens = (hasOwn(penaltiesDetailMap, sig) ? penaltiesDetailMap[sig] : [])
-        .sort((a, b) => b.weight - a.weight || a.token.localeCompare(b.token))
+        .sort((a, b) => b.weight - a.weight || compareCodeUnit(a.token, b.token))
         .slice(0, 4);
       results.push({
         sig,
@@ -2924,7 +2925,7 @@ export class YggdrasilLexicalGraph {
       });
     }
 
-    results.sort((a, b) => b.score - a.score || b.directScore - a.directScore || a.sig.localeCompare(b.sig));
+    results.sort((a, b) => b.score - a.score || b.directScore - a.directScore || compareCodeUnit(a.sig, b.sig));
     return results;
   }
 
@@ -3067,7 +3068,7 @@ export class YggdrasilLexicalGraph {
       });
     }
 
-    scored.sort((a, b) => b.score - a.score || b.positiveScore - a.positiveScore || a.lemma.localeCompare(b.lemma));
+    scored.sort((a, b) => b.score - a.score || b.positiveScore - a.positiveScore || compareCodeUnit(a.lemma, b.lemma));
     return scored.slice(0, limit);
   }
 
@@ -4663,7 +4664,7 @@ export class YggdrasilLexicalGraph {
       if (b.evaluation.score.totalScore !== a.evaluation.score.totalScore) {
         return b.evaluation.score.totalScore - a.evaluation.score.totalScore;
       }
-      return a.branchId.localeCompare(b.branchId);
+      return compareCodeUnit(a.branchId, b.branchId);
     });
 
     const winningBranch = sorted.find((b) => b.evaluation.ok && b.evaluation.score.verdict !== 'failed') ?? null;
@@ -4854,7 +4855,7 @@ export class YggdrasilLexicalGraph {
 
   public exportSnapshot(): YggdrasilLexiconSnapshot {
     const synsets = Array.from(this.synsets.values())
-      .sort((a, b) => a.id.localeCompare(b.id))
+      .sort((a, b) => compareCodeUnit(a.id, b.id))
       .map(cloneSynset);
     return {
       version: 1,
