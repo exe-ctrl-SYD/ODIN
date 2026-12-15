@@ -13,4 +13,5 @@ export * from './cognitiveBenchmarks';
 export * from './odinBenchmarks';
 export * from './sourceFamilies';
 export * from './trivetEngine';
+export * from './zebraCluePicker';
 export * from './strainerFuzz';

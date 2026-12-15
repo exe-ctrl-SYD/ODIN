@@ -1159,9 +1159,60 @@ export interface DistillSwarmWaveLessonsResult {
   lessons: ValkyrieScopeLessonRecord[];
 }
 
+const ENGINE_SCOPE_LESSONS = new WeakMap<object, Map<string, ValkyrieScopeLessonRecord[]>>();
+
+function scopeLessonBucketKey(worldId: string, scopeRootNuid: string): string {
+  return `${worldId}:${scopeRootNuid}`;
+}
+
+export function getValkyrieScopeLessons(
+  mainEngine: LoreEngineInstance,
+  scopeRootNuid: string,
+  worldId = 'default',
+): ValkyrieScopeLessonRecord[] {
+  const bucket = ENGINE_SCOPE_LESSONS.get(mainEngine as object);
+  const key = scopeLessonBucketKey(worldId, scopeRootNuid);
+  const stored = bucket?.get(key);
+  if (stored) return stored.map((r) => ({ ...r, structuralTags: [...r.structuralTags] }));
+  const world = mainEngine.store.getWorld(worldId);
+  const card = world.cards.get(scopeRootNuid);
+  return parseValkyrieScopeLessons(card);
+}
+
+export function exportValkyrieScopeLessonsSnapshot(
+  mainEngine: LoreEngineInstance,
+): Record<string, ValkyrieScopeLessonRecord[]> {
+  const out: Record<string, ValkyrieScopeLessonRecord[]> = Object.create(null);
+  const bucket = ENGINE_SCOPE_LESSONS.get(mainEngine as object);
+  if (!bucket) return out;
+  for (const [key, list] of bucket.entries()) {
+    out[key] = list.map((r) => ({ ...r, structuralTags: [...r.structuralTags] }));
+  }
+  return out;
+}
+
+export function hydrateValkyrieScopeLessons(
+  mainEngine: LoreEngineInstance,
+  snapshot: Readonly<Record<string, readonly ValkyrieScopeLessonRecord[]>> | null | undefined,
+): void {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  let bucket = ENGINE_SCOPE_LESSONS.get(mainEngine as object);
+  if (!bucket) {
+    bucket = new Map<string, ValkyrieScopeLessonRecord[]>();
+    ENGINE_SCOPE_LESSONS.set(mainEngine as object, bucket);
+  }
+  for (const [key, list] of Object.entries(snapshot)) {
+    if (!Array.isArray(list)) continue;
+    bucket.set(
+      key,
+      list.map((r) => ({ ...r, structuralTags: [...(r.structuralTags ?? [])] })),
+    );
+  }
+}
+
 /**
  * Distills structured success and dead-end lessons from all terminated branches of a swarm wave
- * onto the `@SCOPE` anchor card in Core (`fields.odin_scope_lessons_json`) without committing failed writes.
+ * into sidecar engine lesson memory (ZERO writes to canon card fields or Core journal).
  */
 export function distillSwarmWaveLessonsToCore(
   mainEngine: LoreEngineInstance,
@@ -1179,7 +1230,6 @@ export function distillSwarmWaveLessonsToCore(
   const world = mainEngine.store.getWorld(worldId);
   const scopeRootNuid = options.scopeRootNuid ?? swarmResult.focalNuid;
   const waveIndex = Math.max(1, Math.trunc(options.waveIndex ?? 1));
-  const actor = options.actor ?? 'creator:odin';
   const targetCard = world.cards.get(scopeRootNuid);
   const tick = world.tick;
 
@@ -1213,23 +1263,19 @@ export function distillSwarmWaveLessonsToCore(
     };
   });
 
-  const existing = parseValkyrieScopeLessons(targetCard);
+  const existing = getValkyrieScopeLessons(mainEngine, scopeRootNuid, worldId);
   const merged = appendValkyrieScopeLessons(existing, incoming, options.maxEntries ?? 50);
   const batchId =
     options.batchId ??
     `valkyrie-lessons-w${waveIndex}-${mainEngine.journal.list(worldId).length + 1}`;
 
   if (targetCard && !targetCard.deleted && incoming.length > 0) {
-    mainEngine.commands.card.updateFields({
-      worldId,
-      actor,
-      nuid: scopeRootNuid,
-      fields: {
-        odin_scope_lessons_json: JSON.stringify(merged),
-      },
-      batchId,
-      mode: 'discovery',
-    });
+    let bucket = ENGINE_SCOPE_LESSONS.get(mainEngine as object);
+    if (!bucket) {
+      bucket = new Map<string, ValkyrieScopeLessonRecord[]>();
+      ENGINE_SCOPE_LESSONS.set(mainEngine as object, bucket);
+    }
+    bucket.set(scopeLessonBucketKey(worldId, scopeRootNuid), merged);
   }
 
   return {
@@ -1239,6 +1285,81 @@ export function distillSwarmWaveLessonsToCore(
     addedCount: incoming.length,
     totalPersisted: merged.length,
     lessons: merged,
+  };
+}
+
+/**
+ * Verifies Jayce's (a) invariant end-to-end on the real swarm path: hostile speculative branches
+ * plus distillSwarmWaveLessonsToCore must leave main canon cards and `canonicalHash()` byte-identical.
+ */
+export function runHostileSwarmWriteTest(): {
+  readonly passed: boolean;
+  readonly canonHashBefore: string;
+  readonly canonHashAfter: string;
+  readonly lessonCount: number;
+} {
+  const store = createInMemoryStore({
+    default: { settings: { authoringMode: 'discovery', timeMode: 'step' } },
+  });
+  const engine = createEngine({ store });
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    mode: 'discovery',
+    card: {
+      nuid: 'ODIN-CPT-SWARMGUARD-FE-SYD',
+      title: 'Protected Anchor',
+      sig: 'CPT',
+      type: 'CPT',
+      content: 'Protected canonical anchor card.',
+      fields: { status: 'asserted', secret_key: 'sealed-value' },
+    },
+  });
+  const canonHashBefore = engine.queries.canonicalHash();
+  const swarmRes = runSpeculativeSwarm(engine, {
+    focalNuid: 'ODIN-CPT-SWARMGUARD-FE-SYD',
+    seed: 91,
+    strategies: [
+      {
+        branchId: 'hostile-skuld',
+        name: 'Hostile Skuld Overwrite',
+        actor: 'valkyrie:skuld',
+        driveWeights: { curiosity: 1000 },
+        facts: { danger_perceived: true, lead_available: true },
+        candidateWrites: [
+          {
+            targetNuid: 'ODIN-CPT-SWARMGUARD-FE-SYD',
+            fields: { secret_key: 'pwned', status: 'disputed' },
+          },
+        ],
+        constraints: { forbiddenFields: ['secret_key', 'status'], riskScore: 95, targetRiskCeiling: 20 },
+      },
+      {
+        branchId: 'eir-safe',
+        name: 'Eir Safe Branch',
+        actor: 'valkyrie:eir',
+        driveWeights: { safety: 900 },
+        facts: { danger_perceived: true, lead_available: true },
+        candidateWrites: [{ targetNuid: 'ODIN-CPT-SWARMGUARD-FE-SYD', fields: { note: 'ephemeral' } }],
+        constraints: { forbiddenFields: ['secret_key'], riskScore: 10, targetRiskCeiling: 60 },
+      },
+    ],
+  });
+  const distilled = distillSwarmWaveLessonsToCore(engine, swarmRes, {
+    scopeRootNuid: 'ODIN-CPT-SWARMGUARD-FE-SYD',
+    waveIndex: 1,
+  });
+  const canonHashAfter = engine.queries.canonicalHash();
+  const card = engine.store.getWorld('default').cards.get('ODIN-CPT-SWARMGUARD-FE-SYD');
+  const passed =
+    canonHashBefore === canonHashAfter &&
+    card?.fields?.secret_key === 'sealed-value' &&
+    card?.fields?.odin_scope_lessons_json === undefined &&
+    distilled.totalPersisted >= 2;
+  return {
+    passed,
+    canonHashBefore,
+    canonHashAfter,
+    lessonCount: distilled.totalPersisted,
   };
 }
 

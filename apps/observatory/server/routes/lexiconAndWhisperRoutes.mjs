@@ -1157,7 +1157,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/commit') {
           confidence: 0.85,
         })),
       },
-      fileNames[0] || 'yggdrasil-commit',
+      fileNames[0] || body.source || cards[0]?.fields?.source_doc || 'yggdrasil-commit',
     );
     syncWorldAndPersist();
 
@@ -1319,25 +1319,61 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/queue') {
       title: String(d?.title ?? `Document ${idx + 1}`),
       text: String(d?.text ?? ''),
       urlOrSource: String(d?.provenanceUri ?? d?.urlOrSource ?? `quarantine://doc_${idx + 1}`),
+      ...(d?.stance ? { stance: d.stance } : {}),
     }));
     const corpusResult = evaluateSourceFamilyCorpus(corpusInput, {
       sameFamilyThresholdMilli: 600,
     });
     const ledger = ensureBeliefLedger();
-    const observations = corpusInput.map((doc) => ({
-      sourceId: doc.id,
-      title: doc.title,
-      provisional: true,
-      quarantined: true,
-      canonPromoted: false,
-      wordCount: doc.text.trim() ? doc.text.trim().split(/\s+/).length : 0,
-      ledgerCount: ledger?.facts?.length ?? 0,
-    }));
+    const targetEntity = String(body?.targetEntity ?? docs[0]?.targetEntity ?? docs[0]?.title ?? corpusInput[0]?.id ?? '').trim();
+    const targetKey = String(body?.targetKey ?? 'identity').trim() || 'identity';
+    const targetValue = String(body?.targetValue ?? targetEntity).trim();
+
+    if (targetEntity && ledger) {
+      for (const famObs of corpusResult.observations) {
+        ledger.recordObservation({
+          entity: targetEntity,
+          key: targetKey,
+          value: targetValue || famObs.value,
+          confidenceMilli: 500,
+          status: 1, // FactStatus.PROVISIONAL
+          provisional: true,
+          sourceDoc: famObs.sourceDoc,
+          sourceTier: famObs.tier,
+          independentSourceId: famObs.independentSourceId,
+          stance: famObs.stance ?? 'support',
+          spanStart: 0,
+          spanEnd: 40,
+        });
+      }
+    }
+
+    const qList = (rt.state.quarantinedResearch ??= []);
+    const observations = corpusInput.map((doc, idx) => {
+      const famObs = corpusResult.observations[idx];
+      const entry = {
+        sourceId: doc.id,
+        title: doc.title,
+        targetEntity: targetEntity || doc.title,
+        independentFamilyId: famObs?.independentSourceId ?? doc.id,
+        tier: famObs?.tier ?? 'rumor',
+        provisional: true,
+        quarantined: true,
+        canonPromoted: false,
+        wordCount: doc.text.trim() ? doc.text.trim().split(/\s+/).length : 0,
+      };
+      qList.push(entry);
+      return entry;
+    });
+    if (qList.length > 48) qList.splice(0, qList.length - 48);
+
     sendJson(res, 200, {
       ok: true,
       onlineResearchEnabled: onlineEnabled,
+      targetEntity: targetEntity || null,
       families: corpusResult.families,
       combined: corpusResult.combined,
+      ledgerBelief: targetEntity ? ledger?.getBelief(targetEntity, targetKey) ?? null : null,
       observations,
     });
     return true;

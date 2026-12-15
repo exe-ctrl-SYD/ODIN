@@ -29,6 +29,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   distillSwarmWaveLessonsToCore,
+  getValkyrieScopeLessons,
   runSpeculativeSwarm,
 } from '../packages/swarm/dist/index.js';
 
@@ -430,6 +431,7 @@ test('Terminal-Release Valkyrie Wave 1 distills wins and dead-ends to Core @SCOP
     mode: 'discovery',
   });
 
+  const hashBeforeSwarm = engine.queries.canonicalHash();
   const wave1 = runSpeculativeSwarm(engine, {
     focalNuid: 'SCOPE-ROOT',
     strategies: [
@@ -494,13 +496,16 @@ test('Terminal-Release Valkyrie Wave 1 distills wins and dead-ends to Core @SCOP
     waveIndex: 1,
   });
   assert.equal(distilled.addedCount, 2);
+  // (a) Distilling lessons must NOT mutate canon card fields or canonicalHash()
+  assert.equal(engine.queries.canonicalHash(), hashBeforeSwarm);
 
   const rootCard = engine.store.getWorld('default').cards.get('SCOPE-ROOT');
   // Failed branch mutation must NEVER touch main canon!
   assert.equal(rootCard.fields.locked_secret, 'keep-me');
+  assert.equal(rootCard.fields.odin_scope_lessons_json, undefined);
 
-  // Wave 2 reads Core's @SCOPE lesson record and immediately sees dead-ends & proven actions
-  const persistedLessons = parseValkyrieScopeLessons(rootCard);
+  // Wave 2 reads sidecar lesson record and immediately sees dead-ends & proven actions
+  const persistedLessons = getValkyrieScopeLessons(engine, 'SCOPE-ROOT');
   assert.equal(persistedLessons.length, 2);
   assert.ok(persistedLessons.some((l) => l.outcome === 'dead_end' && l.actionId === 'valkyrie_skuld_explore'));
   assert.ok(persistedLessons.some((l) => l.outcome === 'success' && l.actionId === 'valkyrie_eir_repair'));

@@ -7,7 +7,6 @@ import { createInMemoryStore } from '../persistence/store';
 import { ConceptHabitOverlay } from './conceptHabitOverlay';
 import {
   attachFactRevisionJournal,
-  combineSourceEvidence,
   createBeliefLedger,
   type SourceTrustTier,
 } from './factHistory';
@@ -155,47 +154,43 @@ function runSingleForgettingPass(): Omit<ForgettingCheckReport, 'replayIdentical
       habitBlockedInDriftedContext = overlay.getEffectiveOffset(habitKey, 'ctx:harbor_v2');
     }
 
-    // Genuine higher-tier (>= 2 independent peer-reviewed) correction on facts 29 and 30 during sleeps 5 & 6
+    // Genuine higher-tier (>= 2 independent peer-reviewed) observations on Sleep 5 & Sleep 6; Sleep itself performs the revision!
     if (cycle === 5 || cycle === 6) {
       const targetNum = cycle === 5 ? 29 : 30;
       const targetStr = String(targetNum).padStart(2, '0');
-      const targetNuid = `ODIN-CPT-FGT${targetStr}-FE-SYD`;
+      const targetTitle = `Baseline_Fact_${targetStr}`;
       const revisedVal = `verified-peer-revision-${targetStr}`;
-      const comb = combineSourceEvidence([
-        {
-          sourceDoc: `https://nature.com/errata-${targetStr}-a`,
-          tier: 'peer-reviewed',
-          value: revisedVal,
-          stance: 'support',
-          independentSourceId: `fam-peer-${targetStr}-1`,
-        },
-        {
-          sourceDoc: `https://science.org/errata-${targetStr}-b`,
-          tier: 'peer-reviewed',
-          value: revisedVal,
-          stance: 'support',
-          independentSourceId: `fam-peer-${targetStr}-2`,
-        },
-      ]);
-      if (comb.status === 0) {
-        engine.commands.card.update({
-          actor: 'creator:odin',
-          nuid: targetNuid,
-          mode: 'discovery',
-          patch: {
-            fields: {
-              answer_value: revisedVal,
-              source_tier: 'peer-reviewed',
-            },
-          },
-        });
-      }
+      ledger.recordObservation({
+        entity: targetTitle,
+        key: 'answer',
+        value: revisedVal,
+        confidenceMilli: 960,
+        status: 0,
+        sourceDoc: `https://nature.com/errata-${targetStr}-a`,
+        sourceTier: 'peer-reviewed',
+        independentSourceId: `fam-peer-${targetStr}-1`,
+        spanStart: 0,
+        spanEnd: 24,
+      });
+      ledger.recordObservation({
+        entity: targetTitle,
+        key: 'answer',
+        value: revisedVal,
+        confidenceMilli: 960,
+        status: 0,
+        sourceDoc: `https://science.org/errata-${targetStr}-b`,
+        sourceTier: 'peer-reviewed',
+        independentSourceId: `fam-peer-${targetStr}-2`,
+        spanStart: 0,
+        spanEnd: 24,
+      });
     }
 
     runCoreSleepCycleStep({
       engine,
+      beliefLedger: ledger,
       cycleNumber: cycle,
-      commitPolicy: 'stage-review',
+      commitPolicy: 'auto-high-confidence',
     });
   }
 

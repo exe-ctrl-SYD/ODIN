@@ -118,7 +118,7 @@ function executeCspSearch(
   const seed = Math.trunc(options.seed ?? 1337);
   const maxBacktracks = Math.min(4096, Math.max(1, Math.trunc(options.maxBacktracks ?? 1024)));
   const maxArcChecks = Math.min(131072, Math.max(64, Math.trunc(options.maxArcChecks ?? 32768)));
-  const collectLimit = Math.max(1, Math.min(8, Math.trunc(options.collectLimit ?? 1)));
+  const collectLimit = Math.max(1, Math.min(512, Math.trunc(options.collectLimit ?? 1)));
 
   const vars = problem.variables;
   const numVars = vars.length;
@@ -699,4 +699,24 @@ export function countCspSolutionsUpTo(
     backtracks: res.backtracks,
     arcChecks: res.arcChecks,
   };
+}
+
+/**
+ * Enumerates up to `limit` satisfying assignments for a CSP problem using AC-3 + MRV backtracking.
+ * Used by Build 4's blind Clue Picker to score entity-link partitions over currently surviving solutions.
+ */
+export function enumerateCspSolutionsUpTo(
+  problem: CspProblem,
+  limit = 128,
+  options: CspSolveOptions = {},
+): ReadonlyArray<Record<string, string>> {
+  const effectiveLimit = Math.min(512, Math.max(1, Math.trunc(limit)));
+  const res = executeCspSearch(problem, {
+    ...options,
+    mode: 'solve_one',
+    collectLimit: effectiveLimit,
+    maxBacktracks: options.maxBacktracks ?? 4096,
+    maxArcChecks: options.maxArcChecks ?? 131072,
+  });
+  return res.solutions;
 }

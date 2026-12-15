@@ -12,24 +12,35 @@ import {
   buildYmirDualQueueRecords,
   classifyEntitySig,
   defaultRootSynsetForPos,
+  enumerateCspSolutionsUpTo,
   extractYmirOverlayDirectives,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   isSeedSynset,
   measureSleepCompounding,
+  nextBestClue,
   reconcileCanon,
   reviveColdStorageCard,
+  runEightSleepForgettingCheck,
   runRealGraphGarDecision,
   searchColdStorageCards,
 } from '../../../../packages/core/dist/index.js';
 import {
   analyzeProseWithTextacy,
+  buildSeededTrivetMysteryWorld,
   generateGroundedOrLoopback,
   getLoopbackLmMutexStatus,
   isLoopbackEndpoint,
   preExtractDeterministicScaffold,
+  runHostileWedgeCanonTest,
+  runStrainerFuzzAudit,
+  runTrivetInvestigation,
 } from '../../../../packages/linguistics/dist/index.js';
-import { runYmirDraftInSandbox } from '../../../../packages/swarm/dist/index.js';
+import {
+  exportRefineryV2Dataset,
+  runRefinerySieveCensus,
+  runYmirDraftInSandbox,
+} from '../../../../packages/swarm/dist/index.js';
 import {
   applyReconciliationBatch,
   calibrateReparentWeights,
@@ -71,13 +82,16 @@ import { buildStatePayload } from '../statePayloads.mjs';
 import {
   allocateNextNuid,
   ensureFactBeliefStore,
+  evictVaultToColander,
   findCardByRef,
   getActiveParsedWhispers,
   getFocalNuid,
+  getOrCreateColanderPager,
   getWorldActionRegistry,
   hasDuplicateLink,
   makeUniqueLinkId,
   materializeConceptCardIntoVault,
+  pageInVaultFromColander,
   persistPersonalVault,
   resolveRecognizedSigil,
   setLearningFrozen,
@@ -1270,15 +1284,23 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
       reason: u.reason ?? 'open gap',
       provisional: true,
     }));
-    const wantToCheck = rawWhispers
-      .filter((w) => w.status === 'pending' || w.status === 'staged')
-      .slice(0, 12)
-      .map((w) => ({
-        id: w.id,
-        title: w.title ?? w.targetTitle ?? w.id,
-        kind: w.kind ?? 'whisper',
+    const wantToCheck = [
+      ...rawWhispers
+        .filter((w) => w.status === 'pending' || w.status === 'staged')
+        .slice(0, 8)
+        .map((w) => ({
+          id: w.id,
+          title: w.title ?? w.targetTitle ?? w.id,
+          kind: w.kind ?? 'whisper',
+          provisional: true,
+        })),
+      ...(rt.state.quarantinedResearch ?? []).slice(-8).map((q) => ({
+        id: q.sourceId,
+        title: `${q.title} [${q.independentFamilyId}]`,
+        kind: 'quarantine',
         provisional: true,
-      }));
+      })),
+    ];
     const proposedRules = [...rt.state.stagedSynthesisProposals.values()]
       .slice(0, 12)
       .map((p) => ({
@@ -1300,7 +1322,17 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
 
   if (req.method === 'POST' && url.pathname === '/api/research/online-switch') {
     const body = await readJsonBody(req);
-    rt.onlineResearchEnabled = Boolean(body?.enabled);
+    const wantEnabled = Boolean(body?.enabled);
+    if (wantEnabled && body?.confirmed !== true) {
+      sendJson(res, 400, {
+        ok: false,
+        requiresConfirmation: true,
+        onlineResearchEnabled: Boolean(rt.onlineResearchEnabled),
+        error: 'Explicit confirmation (confirmed: true) required to enable Online research access.',
+      });
+      return true;
+    }
+    rt.onlineResearchEnabled = wantEnabled;
     sendJson(res, 200, {
       ok: true,
       onlineResearchEnabled: rt.onlineResearchEnabled,
@@ -1309,11 +1341,94 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/colander/status') {
-    const stats = rt.colanderStats ?? { hotCards: 0, coldCards: 0, coldBytes: 0 };
+    const pager = getOrCreateColanderPager();
+    const liveStatus = pager.getStatus(rt.state.engine);
+    rt.colanderStats = liveStatus;
     sendJson(res, 200, {
       ok: true,
-      ...stats,
-      hotCards: rt.state.world?.cards?.size ?? stats.hotCards ?? 0,
+      ...liveStatus,
+      maxHotCardsCap: rt.colanderMaxHotCards ?? 0,
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/colander/evict') {
+    const body = await readJsonBody(req);
+    const maxHot = Math.max(1, Math.trunc(Number(body?.maxHotCards ?? 128)));
+    if (body?.autoCap === true) rt.colanderMaxHotCards = maxHot;
+    const ev = evictVaultToColander(maxHot);
+    sendJson(res, 200, { ok: true, ...ev, status: rt.colanderStats });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/colander/page-in') {
+    const body = await readJsonBody(req);
+    const paged = pageInVaultFromColander(body?.query ?? body?.nuids ?? '', {
+      includeOneHopNeighbors: body?.includeOneHopNeighbors !== false,
+      maxRestore: Number(body?.maxRestore ?? 16),
+    });
+    sendJson(res, 200, { ok: true, ...paged, status: rt.colanderStats });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/trivet/investigate') {
+    const body = await readJsonBody(req);
+    const worldId = String(body?.worldId ?? 'api-trivet');
+    const seed = String(body?.seed ?? 'trivet-api-1');
+    const question = String(body?.question ?? 'Who caused Substation Relay Tampering?');
+    const opener = body?.opener ?? 'nextBestClue';
+    const fixture = buildSeededTrivetMysteryWorld(worldId, seed, { rewireEdges: Boolean(body?.rewireEdges) });
+    const result = runTrivetInvestigation(fixture, question, {
+      opener,
+      maxLooks: Number(body?.maxLooks ?? 5),
+      observer: String(body?.observer ?? 'agent:ops-gamma'),
+      role: body?.role ?? 'npc-agent',
+    });
+    sendJson(res, 200, { ok: true, result });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/huginn/next-best-clue') {
+    const body = await readJsonBody(req);
+    const pickRes = nextBestClue({
+      ...(Array.isArray(body?.candidates) ? { candidates: body.candidates } : {}),
+      ...(Array.isArray(body?.survivingSolutions) ? { survivingSolutions: body.survivingSolutions } : {}),
+      probes: Array.isArray(body?.probes) ? body.probes : [],
+    });
+    sendJson(res, 200, { ok: true, result: pickRes });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/cognition/forgetting-audit') {
+    const report = runEightSleepForgettingCheck();
+    sendJson(res, 200, { ok: true, report });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/strainer/audit') {
+    const body = await readJsonBody(req);
+    const iterations = Math.max(1, Math.min(200, Math.trunc(Number(body?.iterations ?? 25))));
+    const fuzz = runStrainerFuzzAudit({ iterations });
+    const wedge = runHostileWedgeCanonTest();
+    sendJson(res, 200, { ok: true, fuzz, wedge });
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/refinery/export-v2') {
+    const body = await readJsonBody(req);
+    const episodes = Array.isArray(body?.episodes) ? body.episodes : [];
+    const exported = exportRefineryV2Dataset(episodes);
+    const allRows = [...exported.trainRows, ...exported.devRows];
+    const census = runRefinerySieveCensus(allRows, Number(body?.holdoutCount ?? 50));
+    sendJson(res, 200, {
+      ok: true,
+      datasetHash: exported.datasetHash,
+      holdoutManifestHash: exported.holdoutManifestHash,
+      skippedHoldoutCount: exported.skippedHoldoutCount,
+      leakedRealIdCount: exported.leakedRealIdCount,
+      census,
+      trainCount: exported.trainRows.length,
+      devCount: exported.devRows.length,
     });
     return true;
   }

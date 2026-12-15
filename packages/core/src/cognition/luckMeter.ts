@@ -1,5 +1,5 @@
-// @target: /packages/core/src/cognition/luckMeter.ts [new file] | @lang: typescript | @theory: Paired Experimental Statistics & Non-Parametric Sign Tests
-// @intent: Cassius Ng's shared Luck Meter scorer: scores candidate vs best baseline win/loss/tie per seeded world (never averaged), enforces two fixed gates + rewired-world control + instant KILL hard fails.
+// @target: /packages/core/src/cognition/luckMeter.ts | @lang: typescript | @theory: Paired Experimental Statistics & Non-Parametric Sign Tests
+// @intent: Cassius Ng's Shared Luck Meter Scorer: scores candidate vs best baseline win/loss/tie per seeded world (never averaged), enforces two fixed gates + rewired-world control + instant KILL hard fails.
 
 import { compareCodeUnit } from '../kernel/fixedMath';
 

@@ -1330,6 +1330,7 @@ export function evaluateSleepImmuneGate(
         }
       }
       const grounded =
+        Boolean(input.corroboratedNonModel && prose.length >= 25) ||
         docs.length >= 2 ||
         (docs.length >= 1 && (hasSpan || prose.length >= 25 || activeLinks >= 1));
       if (!grounded) {
@@ -3664,10 +3665,11 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         : inferSourceTrustTier(uniqueDocs[0] ?? '', {
           domainPack: String(freshCard.fields?.domain_pack ?? ''),
         }));
-    let independentCount = Math.max(
-      uniqueDocs.length,
-      ledgerBelief?.independentSourceCount ?? 0,
-    );
+    // (f) Never let raw document/URL counts outvote deduplicated source families when ledger observations exist
+    let independentCount =
+      ledgerBelief && ledgerBelief.observations.length > 0
+        ? ledgerBelief.independentSourceCount
+        : uniqueDocs.length;
     let direction: 'up' | 'down' | 'none' = 'none';
     let rationale = '';
     let corroboratedNonModel = false;
@@ -3734,7 +3736,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           }));
       const combined = combineSourceEvidence(observations);
       nextTier = combined.dominantTier;
-      independentCount = Math.max(uniqueDocs.length, combined.independentSourceCount);
+      independentCount = combined.independentSourceCount;
       corroboratedNonModel = Boolean(
         combined.hasNonModelSupport &&
         nextTier !== 'rumor' &&
@@ -3774,6 +3776,60 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           direction = 'up';
           rationale = `threshold_asserted(sources=${independentCount},tier=${nextTier})`;
         }
+      }
+    }
+
+    // Build 5 (#7): Sleep evaluates corroborated higher-tier answer observations to supersede baseline answers
+    let answerRevision: {
+      value: string;
+      tier: SourceTrustTier;
+      confidenceMilli: number;
+      independentSourceCount: number;
+    } | null = null;
+    const answerBelief =
+      input.beliefLedger?.getBelief(freshCard.title, 'answer') ??
+      input.beliefLedger?.getBelief(freshCard.nuid, 'answer') ??
+      null;
+    if (answerBelief && answerBelief.observations.length > 0 && freshCard.fields?.answer_value !== undefined) {
+      const groupedByVal = new Map<string, BeliefEvidenceObservation[]>();
+      for (const obs of answerBelief.observations) {
+        if (!obs || obs.stance === 'contradict') continue;
+        const valStr = String(obs.value ?? '').trim();
+        if (!valStr || valStr === '[TBD]') continue;
+        const arr = groupedByVal.get(valStr) ?? [];
+        arr.push(obs);
+        groupedByVal.set(valStr, arr);
+      }
+      const currentAnswer = String(freshCard.fields.answer_value ?? '').trim();
+      const cardRank = SOURCE_TRUST_TIER_META[explicitTier ?? 'user-note'].rank;
+      let bestRank = cardRank;
+      let bestConf = -1;
+      for (const [valStr, obsGroup] of groupedByVal.entries()) {
+        if (valStr === currentAnswer) continue;
+        const c = combineSourceEvidence(obsGroup);
+        if (!c.hasNonModelSupport || c.disputed || c.independentSourceCount < 2 || c.confidenceMilli < 850) {
+          continue;
+        }
+        const candRank = SOURCE_TRUST_TIER_META[c.dominantTier].rank;
+        if (candRank > bestRank || (candRank === bestRank && candRank > cardRank && c.confidenceMilli > bestConf)) {
+          bestRank = candRank;
+          bestConf = c.confidenceMilli;
+          answerRevision = {
+            value: valStr,
+            tier: c.dominantTier,
+            confidenceMilli: c.confidenceMilli,
+            independentSourceCount: c.independentSourceCount,
+          };
+        }
+      }
+      if (answerRevision) {
+        nextConf = answerRevision.confidenceMilli;
+        nextTier = answerRevision.tier;
+        nextStatus = 'asserted';
+        independentCount = answerRevision.independentSourceCount;
+        corroboratedNonModel = true;
+        direction = 'up';
+        rationale = `sleep_higher_tier_revision(tier=${answerRevision.tier},sources=${answerRevision.independentSourceCount})`;
       }
     }
 
@@ -3828,6 +3884,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
               source_tier: nextTier,
               independent_sources: String(independentCount),
               sleep_confidence_log: nextLog,
+              ...(answerRevision ? { answer_value: answerRevision.value } : {}),
               ...(nextStatus === 'disputed' ? { contradiction_flag: 'true' } : {}),
             },
           },

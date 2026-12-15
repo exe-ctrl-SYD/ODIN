@@ -447,3 +447,39 @@ Also, every `asserted` claim needs ≥ 2 independent sources or an `observed` so
   - **Build `7` (`colanderPager.ts` + Observatory routes):** Byte-offset JSONL cold paging (`300` cards evicted to `50` hot / `250` cold, paged back via `fs.readSync`), `GET /api/notes-drawer`, `GET /api/colander/status`, `POST /api/research/online-switch`, and `POST /api/research/quarantine-ingest` (`OFF` refuses remote fetches with HTTP `403`; `ON` permits remote quarantine while staying `provisional: true, canonPromoted: false`).
   - **Build `8` (`gbnfGrammar.ts` + `refineryV2.ts`):** Added `computeGbnfGrammarHash` and `validateLoreScriptV5AgainstGbnf`, out-of-band `RefineryMaskSidecar` masking, `50`-scenario `SEALED_HUMAN_HOLDOUT_50` manifest, `exportRefineryV2Dataset` (enforcing Quillon's `independentSourceIds.length >= 2 || observed` rule for `asserted` claims), and `runRefinerySieveCensus`, passing Ondine's 5-point 50-row test (`0` leaked real IDs, `50/50` GBNF-valid, identical regeneration hash, `3/3` injected holdouts stripped).
 - **Verified totals (`--max-old-space-size=96 --max-semi-space-size=2`, NO benchmarks run):** `purity-guard` `157 files ok`, `tsc --noEmit` `0` errors, all `5` package builds green, `test:core` `23/23`, `test:odin` `202/202`, `test:odin:extended` `42/42` (**`267/267` total**).
+
+### [2026-12-15] Jayce Haller, PhD — Review of 163f7e7 (Builds 0b, 3–8 + Wren guard)
+
+Checked against main @163f7e7.
+
+**Solid**
+- Tests: test:odin 202/202 (one run hit the known memory-stress flake at 70 MB vs 64 MB, passed on rerun), extended 42/42, test:core 23/23, purity 157 files.
+- Bad-ID (LS3131/LS3132) and auto-merge probes unchanged and passing.
+- Practice-world canonicalHash still 1219e3bf… under en-US and tr-TR; 66 cards / 34 links, identical to 983cf1f.
+- No fixture changes, no Cain's Jawbone tuning, Sparks 3 and 5 still on HOLD.
+
+**Please redo before calling these stages done**
+1. **Builds 3 and 4 (Trivet, clue picker): the picker can see unopened clues.** It gets each unopened clue's matching suspects (clueMetaByNuid) and every clue's outcome per candidate before "opening" it. Fix so the picker only knows what it has actually opened.
+2. **Sealed sets aren't sealed.** Dev and "sealed" worlds come from the same generator with different seeds, inside the repo. Sealed worlds need to come from a separate source, kept out of the repo until the build is frozen.
+3. **Baseline is rigged.** With the picker off, the fallback always takes the last clue (usually a decoy), so 0/20 is easy to beat. Use a fair baseline (random with fixed seed, or first-unopened) and add the rewired-worlds control.
+4. **Build 4 should use the logic-grid puzzles the repo already parses**, per STRENGTHEN, not purpose-built ones where the solving clues sit in fixed positions.
+5. **Trivet test asserts only ≥14/20 and ≥8/10**, so it doesn't confirm the claimed 16/20 and 8/10. Assert the real counts.
+6. **0b was relabelled as the Luck Meter scorer.** 0b in STRENGTHEN is the golden-run tripwire (normalized canon comparison across commits). Please add it as a permanent test.
+7. **Build 5 (forgetting check):** the two "updated" answers are rewritten by the check's own script, not by sleep. Sleep should make the correction.
+8. **Build 6 (Strainer):** the 1,000 inputs are 8 phrases plus a counter, and the hostile tests ask the policy what it would do instead of attempting real writes. Needs varied inputs and real write attempts, including the swarm path below.
+9. **Build 8:** the "sealed human-written holdout" is template-generated (HoldoutSubject_1A…). It needs genuinely human-written items, plus the real data count.
+10. **Build 7:** the Colander pager isn't used by the live store, and 2a's quarantine route doesn't save family results or touch promotion. Fine as scaffolding, but not "docked."
+
+**Still open from earlier reviews (all unchanged at 163f7e7)**
+- (a) **Swarm writes to canon.** syncToWorld (swarmAndTaskRoutes.mjs:203) saves odin_scope_lessons_json onto the focal card (swarm/src/index.ts:1219-1230), which changes the canon hash, while the trace logs "0 canon pollution" (:234). Nothing reads it back. Move it out of card fields. Top priority.
+- (b) 2a sealed set (buildSealedCorpus20, strengthen-2a-2b.test.mjs:228) is still in the test file.
+- (c) Dossier line 12 still says integer attention diffusion and kinetic reaction gating are implemented. RSP is not in the live loop.
+- (d) "≥2 independent sources" wording: note that today it's 2–3 URL/file names, not source families.
+- (e) Add a two-locale (en-US + tr-TR) replay test to the repo.
+- (f) Stage 7: sleep and promotion collapse independent_sources lists into counts and take the max with document count (sleepCycle.ts:3667-3669, :3737). Docking 2a must stop that, or raw counts outvote families.
+
+**Flagged for Syd's call (not blockers from me)**
+- Wren's guard: a model-only contradiction is now ignored when non-model sources support the fact. Core behavior change.
+- The top-bar "Online: OFF" pill turns web access on with one click. Suggest a confirm step.
+
+Full wiring audit: most new builds (Trivet, clue picker, forgetting check, Strainer, Colander, Refinery) aren't called by the Observatory yet.

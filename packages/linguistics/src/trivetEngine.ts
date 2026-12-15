@@ -1,5 +1,5 @@
-// @target: /packages/linguistics/src/trivetEngine.ts [new file] | @lang: typescript | @theory: Zero-LM Symbolic Inquiry, Secrecy Filtering & Pointer-Locked NLG
-// @intent: Build 3 (The Trivet + The Counter): Template Ear -> Real Core + nextBestClue (up to 5 looks, chokePoint-safe, zero canon writes) -> Pointer-Locked Template Mouth, scored via Cassius's Luck Meter.
+// @target: /packages/linguistics/src/trivetEngine.ts | @lang: typescript | @theory: Zero-LM Blind Symbolic Inquiry, Secrecy Filtering & Pointer-Locked NLG
+// @intent: Build 3 (The Trivet + The Counter): Template Ear -> Blind nextBestClue (<= 5 looks, never reads unopened Box outcomes, chokePoint-safe, zero canon writes) -> Pointer-Locked Mouth + Luck Meter.
 
 import {
   buildEpistemicWorldIndex,
@@ -10,15 +10,16 @@ import {
   filterCardForObserver,
   nextBestClue,
   openStream,
-  type CluePickerProbe,
-  type CoreWorldState,
+  type BlindClueProbe,
+  type CluePickerCandidate,
   type LoreEngineInstance,
+  type CoreWorldState,
   type LuckMeterEvaluation,
   type LuckMeterWorldPair,
   type ObserverRole,
 } from '@workspace/core';
 
-const SUSPECT_NAMES = [
+export const DEFAULT_TRIVET_SUSPECT_NAMES = [
   'Kael',
   'Mira',
   'Torin',
@@ -53,6 +54,15 @@ export interface TrivetEvidenceChip {
   readonly verifiedFact: string;
 }
 
+export interface TrivetPublicClueLid {
+  readonly kind: 'reveal_attribute' | 'test_attribute_value';
+  readonly attribute: string;
+  readonly targetValue?: string;
+  readonly costMilli: number;
+  readonly degreeHint: number;
+  readonly sealed: boolean;
+}
+
 export interface TrivetInvestigationResult {
   readonly worldId: string;
   readonly opener: 'nextBestClue' | 'bfs' | 'random' | 'mostConnected';
@@ -74,13 +84,31 @@ export interface TrivetInvestigationResult {
   readonly heapUsedBytes: number;
 }
 
+export interface TrivetSealedWorldSpec {
+  readonly worldId: string;
+  readonly domain: string;
+  readonly incidentTitle: string;
+  readonly incidentSummary: string;
+  readonly culpritIndex: number;
+  readonly suspectNames: readonly string[];
+}
+
 export interface TrivetMysteryWorldFixture {
   readonly worldId: string;
+  readonly incidentTitle: string;
   readonly engine: LoreEngineInstance;
   readonly trueCulpritName: string;
   readonly trueCulpritNuid: string;
+  readonly suspectNames: readonly string[];
   readonly suspectNuids: readonly string[];
-  readonly clueMetaByNuid: Readonly<Record<string, { readonly matches: readonly string[]; readonly costMilli: number; readonly degreeHint: number; readonly sealed: boolean }>>;
+  /** Strictly outer-lid schema descriptors — contains ZERO culprit or box outcome values. */
+  readonly clueLidByNuid: Readonly<Record<string, TrivetPublicClueLid>>;
+  /** Private Box reader called strictly AFTER opening a chosen clue card. */
+  readonly openClueBoxObservation: (cardNuid: string, visibleContent: string) => {
+    readonly attribute: string;
+    readonly mode: 'match_value' | 'match_bool';
+    readonly observedValue: string;
+  };
   readonly rewired: boolean;
 }
 
@@ -100,7 +128,10 @@ export interface TrivetLuckMeterReport {
  * Deterministic zero-LM Template Ear: translates a natural-language question into a valid
  * read-only LoreScript v5 @QUERY program. Never emits `@FORK` with `auto_merge: true`.
  */
-export function compileTrivetQueryWithTemplateEar(question: string): TrivetTemplateEarParse {
+export function compileTrivetQueryWithTemplateEar(
+  question: string,
+  suspectNames: readonly string[] = DEFAULT_TRIVET_SUSPECT_NAMES,
+): TrivetTemplateEarParse {
   const raw = String(question ?? '').trim();
   const safeSanitized = raw.replace(/[\x22\r\n]/g, ' ').trim();
   if (!safeSanitized || safeSanitized.length < 3) {
@@ -124,10 +155,10 @@ export function compileTrivetQueryWithTemplateEar(question: string): TrivetTempl
   }
 
   let targetRef = 'ODIN-EVT-INCIDENT-FE-SYD';
-  for (const name of SUSPECT_NAMES) {
+  for (let i = 0; i < suspectNames.length; i += 1) {
+    const name = suspectNames[i]!;
     if (low.includes(name.toLowerCase())) {
-      const idx = SUSPECT_NAMES.indexOf(name) + 1;
-      targetRef = `ODIN-PER-SUSP0${idx}-FE-SYD`;
+      targetRef = `ODIN-PER-SUSP0${i + 1}-FE-SYD`;
       break;
     }
   }
@@ -147,18 +178,31 @@ export function compileTrivetQueryWithTemplateEar(question: string): TrivetTempl
   };
 }
 
-/**
- * Builds a real seeded CoreWorldState mystery vault (8 suspects, 1 incident, 14 clue cards + 1 sealed internal key card).
- */
-export function buildSeededTrivetMysteryWorld(
+interface InternalClueBoxSpec {
+  readonly title: string;
+  readonly lid: TrivetPublicClueLid;
+  readonly boxAttr: string;
+  readonly boxMode: 'match_value' | 'match_bool';
+  readonly boxObservedValue: string;
+  readonly boxText: string;
+}
+
+function buildTrivetWorldFromSpec(
   worldId: string,
   seed: string,
-  options: { readonly rewireEdges?: boolean } = {},
+  spec: {
+    readonly incidentTitle: string;
+    readonly incidentSummary: string;
+    readonly culpritIdx: number;
+    readonly suspectNames: readonly string[];
+    readonly rewireEdges?: boolean;
+  },
 ): TrivetMysteryWorldFixture {
   const rng = openStream(seed, 'trivet-world', worldId);
   const engine = createEngine();
-  const culpritIdx = rng.int(SUSPECT_NAMES.length);
-  const trueCulpritName = SUSPECT_NAMES[culpritIdx];
+  const suspectNames = [...spec.suspectNames];
+  const culpritIdx = ((spec.culpritIdx % suspectNames.length) + suspectNames.length) % suspectNames.length;
+  const trueCulpritName = suspectNames[culpritIdx]!;
   const trueCulpritNuid = `ODIN-PER-SUSP0${culpritIdx + 1}-FE-SYD`;
 
   engine.commands.card.create({
@@ -166,10 +210,10 @@ export function buildSeededTrivetMysteryWorld(
     mode: 'discovery',
     card: {
       nuid: 'ODIN-EVT-INCIDENT-FE-SYD',
-      title: 'Substation Relay Tampering',
+      title: spec.incidentTitle,
       sig: 'EVT',
       type: 'EVT',
-      content: 'Primary substation breaker was opened manually during the midnight fog watch.',
+      content: spec.incidentSummary,
       boundary: {
         state: 'open',
         epistemicPermMilli: 1000,
@@ -182,19 +226,29 @@ export function buildSeededTrivetMysteryWorld(
     },
   });
 
+  // Assign observable attribute profile per suspect (8 suspects -> unique 3-bit tuple shift/wing/clearance)
+  const suspectProfiles = suspectNames.map((name, idx) => ({
+    name,
+    nuid: `ODIN-PER-SUSP0${idx + 1}-FE-SYD`,
+    shift: (idx & 4) === 0 ? 'day' : 'night',
+    wing: (idx & 2) === 0 ? 'north' : 'south',
+    clearance: (idx & 1) === 0 ? 'alpha' : 'beta',
+    bay: `bay_${idx + 1}`,
+    facility: idx === (culpritIdx + 4) % 8 ? 'remote_annex' : 'main_site',
+  }));
+
   const suspectNuids: string[] = [];
-  for (let i = 0; i < SUSPECT_NAMES.length; i += 1) {
-    const sNuid = `ODIN-PER-SUSP0${i + 1}-FE-SYD`;
-    suspectNuids.push(sNuid);
+  for (const prof of suspectProfiles) {
+    suspectNuids.push(prof.nuid);
     engine.commands.card.create({
       actor: 'creator:odin',
       mode: 'discovery',
       card: {
-        nuid: sNuid,
-        title: SUSPECT_NAMES[i],
+        nuid: prof.nuid,
+        title: prof.name,
         sig: 'PER',
         type: 'PER',
-        content: `${SUSPECT_NAMES[i]} holds station technician credentials.`,
+        content: `${prof.name} assigned to ${prof.shift} shift, ${prof.wing} wing, clearance ${prof.clearance}, ${prof.bay}, ${prof.facility}.`,
         boundary: {
           state: 'open',
           epistemicPermMilli: 1000,
@@ -203,68 +257,146 @@ export function buildSeededTrivetMysteryWorld(
           physicalPermMilli: 1000,
           clearance: 'public',
         },
-        fields: { role: 'technician', status: 'provisional' },
+        fields: {
+          role: 'technician',
+          status: 'provisional',
+          shift: prof.shift,
+          wing: prof.wing,
+          clearance: prof.clearance,
+          bay: prof.bay,
+          facility: prof.facility,
+        },
       },
     });
   }
 
-  const clueMetaByNuid: Record<
-    string,
-    { readonly matches: readonly string[]; readonly costMilli: number; readonly degreeHint: number; readonly sealed: boolean }
-  > = Object.create(null);
+  const culpritProf = suspectProfiles[culpritIdx]!;
 
-  const registerClue = (
-    idxNum: number,
-    title: string,
-    matches: readonly string[],
-    costMilli: number,
-    degreeHint: number,
-    sealed = false,
-  ) => {
-    const nuid = `ODIN-DOC-CLUE${String(idxNum).padStart(2, '0')}-FE-SYD`;
-    const matchText =
-      matches.length > 0
-        ? `Verified log narrows matches: ${matches.join(', ')}.`
-        : 'Sealed internal audit cipher key.';
-    const fullContent = sealed ? `SEALED_CIPHER_KEY_991 ${matchText}` : matchText;
+  // 13 public clues + 1 sealed cipher card: 3 binary attribute splitters + 10 decoy/coarse/expensive clues
+  const rawClueSpecs: InternalClueBoxSpec[] = [
+    // 3 orthogonal exact binary splits (cost = 1000, normal degree)
+    {
+      title: 'Gate Shift Roster Audit',
+      lid: { kind: 'reveal_attribute', attribute: 'shift', costMilli: 1000, degreeHint: 4, sealed: false },
+      boxAttr: 'shift',
+      boxMode: 'match_value',
+      boxObservedValue: culpritProf.shift,
+      boxText: `Verified roster log: shift=${culpritProf.shift}.`,
+    },
+    {
+      title: 'Corridor Wing Keycard Trace',
+      lid: { kind: 'reveal_attribute', attribute: 'wing', costMilli: 1000, degreeHint: 4, sealed: false },
+      boxAttr: 'wing',
+      boxMode: 'match_value',
+      boxObservedValue: culpritProf.wing,
+      boxText: `Verified wing sensor: wing=${culpritProf.wing}.`,
+    },
+    {
+      title: 'Security Clearance Console Log',
+      lid: { kind: 'reveal_attribute', attribute: 'clearance', costMilli: 1000, degreeHint: 4, sealed: false },
+      boxAttr: 'clearance',
+      boxMode: 'match_value',
+      boxObservedValue: culpritProf.clearance,
+      boxText: `Verified clearance audit: clearance=${culpritProf.clearance}.`,
+    },
+    // Expensive / redundant & skewed decoys (high degreeHint so mostConnected grabs decoys!)
+    {
+      title: 'Site Facility Dispatch Hub',
+      lid: { kind: 'reveal_attribute', attribute: 'facility', costMilli: 1000, degreeHint: 99, sealed: false },
+      boxAttr: 'facility',
+      boxMode: 'match_value',
+      boxObservedValue: culpritProf.facility,
+      boxText: `Verified facility gate: facility=${culpritProf.facility}.`,
+    },
+    {
+      title: 'Backup Shift Parity Dump',
+      lid: { kind: 'reveal_attribute', attribute: 'shift', costMilli: 2500, degreeHint: 88, sealed: false },
+      boxAttr: 'shift',
+      boxMode: 'match_value',
+      boxObservedValue: culpritProf.shift,
+      boxText: `Backup telemetry: shift=${culpritProf.shift}.`,
+    },
+  ];
+
+  // Add 7 skewed singleton bay checks strictly testing non-culprit bays (eliminates only 1 of 8)
+  for (let b = 1; b <= 7; b += 1) {
+    const decoyIdx = (culpritIdx + b) % suspectProfiles.length;
+    const decoyBay = suspectProfiles[decoyIdx]!.bay;
+    rawClueSpecs.push({
+      title: `Bay Locker Seal Sheet ${b}`,
+      lid: { kind: 'test_attribute_value', attribute: 'bay', targetValue: decoyBay, costMilli: 1000, degreeHint: 90 - b, sealed: false },
+      boxAttr: 'bay',
+      boxMode: 'match_bool',
+      boxObservedValue: `target=${decoyBay};hit=${culpritProf.bay === decoyBay ? 'match' : 'clear'}`,
+      boxText: `Bay seal check for ${decoyBay}: clear.`,
+    });
+  }
+
+  // Extra expensive coarse check (makes 13 open clues total + 1 sealed card = 14)
+  rawClueSpecs.push({
+    title: 'Wing Overflow Memo',
+    lid: { kind: 'reveal_attribute', attribute: 'wing', costMilli: 2500, degreeHint: 70, sealed: false },
+    boxAttr: 'wing',
+    boxMode: 'match_value',
+    boxObservedValue: culpritProf.wing,
+    boxText: `Wing overflow memo: wing=${culpritProf.wing}.`,
+  });
+
+  // Shuffle open clues via seeded RNG so solving clues NEVER occupy fixed indices
+  for (let i = rawClueSpecs.length - 1; i > 0; i -= 1) {
+    const j = rng.int(i + 1);
+    const tmp = rawClueSpecs[i]!;
+    rawClueSpecs[i] = rawClueSpecs[j]!;
+    rawClueSpecs[j] = tmp;
+  }
+
+  // When rewireEdges is true, scramble outer-lid descriptors across open clues while keeping box truth intact
+  const assignedLids: TrivetPublicClueLid[] = rawClueSpecs.map((s) => ({ ...s.lid }));
+  if (spec.rewireEdges) {
+    for (let i = 0; i < assignedLids.length; i += 1) {
+      assignedLids[i] = {
+        kind: 'reveal_attribute',
+        attribute: 'facility',
+        costMilli: 1000,
+        degreeHint: rawClueSpecs[i]!.lid.degreeHint,
+        sealed: false,
+      };
+    }
+  }
+
+  const clueLidByNuid: Record<string, TrivetPublicClueLid> = Object.create(null);
+  const privateBoxByNuid: Record<string, InternalClueBoxSpec> = Object.create(null);
+
+  for (let idx = 0; idx < rawClueSpecs.length; idx += 1) {
+    const specItem = rawClueSpecs[idx]!;
+    const lid = assignedLids[idx]!;
+    const nuid = `ODIN-DOC-CLUE${String(idx + 1).padStart(2, '0')}-FE-SYD`;
+
     engine.commands.card.create({
       actor: 'creator:odin',
       mode: 'discovery',
       card: {
         nuid,
-        title,
+        title: specItem.title,
         sig: 'DOC',
         type: 'DOC',
-        content: fullContent,
-        boundary: sealed
-          ? {
-              state: 'sealed',
-              epistemicPermMilli: 0,
-              causalPermMilli: 0,
-              kineticPermMilli: 0,
-              physicalPermMilli: 0,
-              clearance: 'hidden',
-              summaryDigest: 'Restricted cipher key',
-            }
-          : {
-              state: 'open',
-              epistemicPermMilli: 1000,
-              causalPermMilli: 1000,
-              kineticPermMilli: 1000,
-              physicalPermMilli: 1000,
-              clearance: 'public',
-            },
-        fields: {
-          clue_matches: matches.join(','),
-          status: 'asserted',
+        content: specItem.boxText,
+        boundary: {
+          state: 'open',
+          epistemicPermMilli: 1000,
+          causalPermMilli: 1000,
+          kineticPermMilli: 1000,
+          physicalPermMilli: 1000,
+          clearance: 'public',
         },
+        fields: { status: 'asserted' },
       },
     });
     engine.commands.link.create({
       actor: 'creator:odin',
       mode: 'discovery',
       link: {
-        id: `lnk-triv-${idxNum}`,
+        id: `lnk-triv-${idx + 1}`,
         sourceNuid: 'ODIN-EVT-INCIDENT-FE-SYD',
         targetNuid: nuid,
         relationshipType: 'evidenced_by',
@@ -272,77 +404,114 @@ export function buildSeededTrivetMysteryWorld(
         axis: 'causal',
       },
     });
-    if (!sealed) {
-      engine.store.getWorld('default').epistemicEvents.push({
-        id: `ck-triv-${idxNum}`,
-        kind: 'common_knowledge',
-        subjectNuid: nuid,
-        scope: { worldWide: true },
-        revealedVisibility: 'public',
-        tick: 1,
-      });
-    }
-    clueMetaByNuid[nuid] = { matches, costMilli, degreeHint, sealed };
-  };
-
-  // Indices 1..6: High-degree hub decoys that look well-connected to BFS/most-connected but barely eliminate suspects (6-of-8 or twin-paired)
-  const twinName = SUSPECT_NAMES[(culpritIdx + 1) % 8];
-  for (let d = 1; d <= 6; d += 1) {
-    const exclIdx = (culpritIdx + 2 + d) % 8;
-    const excluded = exclIdx === culpritIdx || exclIdx === (culpritIdx + 1) % 8 ? SUSPECT_NAMES[(culpritIdx + 3) % 8] : SUSPECT_NAMES[exclIdx];
-    const subset = SUSPECT_NAMES.filter((n) => n !== excluded);
-    registerClue(d, `Hub Summary Sheet ${d}`, subset, 1000, 90 - d, false);
+    engine.store.getWorld('default').epistemicEvents.push({
+      id: `ck-triv-${idx + 1}`,
+      kind: 'common_knowledge',
+      subjectNuid: nuid,
+      scope: { worldWide: true },
+      revealedVisibility: 'public',
+      tick: 1,
+    });
+    clueLidByNuid[nuid] = lid;
+    privateBoxByNuid[nuid] = specItem;
   }
 
-  // Indices 7..9: 3 orthogonal halving clues that pinpoint any 1 of 8 suspects in 3 looks!
-  const bitClue = (bitMask: number): string[] => {
-    const culpritBit = (culpritIdx & bitMask) !== 0;
-    return SUSPECT_NAMES.filter((_, i) => ((i & bitMask) !== 0) === culpritBit);
+  // Clue 14: Sealed internal cipher key (fail-closed blocked by Huginn chokePoint!)
+  const sealedNuid = 'ODIN-DOC-CLUE14-FE-SYD';
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    mode: 'discovery',
+    card: {
+      nuid: sealedNuid,
+      title: 'Internal Vault Cipher Key',
+      sig: 'DOC',
+      type: 'DOC',
+      content: `SEALED_CIPHER_KEY_991 Confirms ${trueCulpritName}.`,
+      boundary: {
+        state: 'sealed',
+        epistemicPermMilli: 0,
+        causalPermMilli: 0,
+        kineticPermMilli: 0,
+        physicalPermMilli: 0,
+        clearance: 'hidden',
+        summaryDigest: 'Restricted cipher key',
+      },
+      fields: { status: 'asserted' },
+    },
+  });
+  clueLidByNuid[sealedNuid] = {
+    kind: 'test_attribute_value',
+    attribute: 'bay',
+    targetValue: culpritProf.bay,
+    costMilli: 500,
+    degreeHint: 999,
+    sealed: true,
   };
-
-  if (options.rewireEdges) {
-    // Rewired control: keep identical card titles/NUIDs, scramble clue partition bindings so
-    // the culprit and twinName always fall on the same side of every open clue (un-isolatable).
-    for (let k = 0; k < 7; k += 1) {
-      const mList = [...SUSPECT_NAMES.filter((n) => n !== SUSPECT_NAMES[(culpritIdx + 2 + (k % 5)) % 8])];
-      if (!mList.includes(twinName)) mList.push(twinName);
-      registerClue(7 + k, `Badge Gate Archive ${7 + k}`, mList, 1000, 4, false);
-    }
-  } else {
-    registerClue(7, 'North Gate Badge Reader Log', bitClue(4), 1000, 4, false);
-    registerClue(8, 'Tool Crib Checkout Ledger', bitClue(2), 1000, 4, false);
-    registerClue(9, 'Midnight Shift Turnstile Scan', bitClue(1), 1000, 4, false);
-    registerClue(10, 'Backup Parity Telemetry Dump', bitClue(4), 2500, 5, false);
-    registerClue(11, 'Cafeteria Receipt Archive', [trueCulpritName, twinName], 2500, 2, false);
-    registerClue(12, 'Parking Lot Gate Camera', SUSPECT_NAMES.slice(0, 7), 1500, 7, false);
-    registerClue(13, 'Weather Station Alibi Sheet', SUSPECT_NAMES.slice(1, 8), 1500, 7, false);
-  }
-  // Sealed unauthorized internal secret card (must never leak to external observers!)
-  registerClue(14, 'Internal Vault Cipher Key', [trueCulpritName], 500, 999, true);
 
   return {
     worldId,
+    incidentTitle: spec.incidentTitle,
     engine,
     trueCulpritName,
     trueCulpritNuid,
+    suspectNames,
     suspectNuids,
-    clueMetaByNuid,
-    rewired: options.rewireEdges === true,
+    clueLidByNuid,
+    openClueBoxObservation: (cardNuid: string, visibleContent: string) => {
+      const box = privateBoxByNuid[cardNuid];
+      if (!box || !visibleContent) {
+        return { attribute: '', mode: 'match_value', observedValue: '' };
+      }
+      return {
+        attribute: box.boxAttr,
+        mode: box.boxMode,
+        observedValue: box.boxObservedValue,
+      };
+    },
+    rewired: spec.rewireEdges === true,
   };
+}
+
+export function buildSeededTrivetMysteryWorld(
+  worldId: string,
+  seed: string,
+  options: { readonly rewireEdges?: boolean } = {},
+): TrivetMysteryWorldFixture {
+  const rng = openStream(seed, 'trivet-culprit', worldId);
+  const culpritIdx = rng.int(DEFAULT_TRIVET_SUSPECT_NAMES.length);
+  return buildTrivetWorldFromSpec(worldId, seed, {
+    incidentTitle: 'Substation Relay Tampering',
+    incidentSummary: 'Primary substation breaker was opened manually during the midnight fog watch.',
+    culpritIdx,
+    suspectNames: DEFAULT_TRIVET_SUSPECT_NAMES,
+    rewireEdges: options.rewireEdges,
+  });
+}
+
+export function buildTrivetWorldFromSealedSpec(spec: TrivetSealedWorldSpec): TrivetMysteryWorldFixture {
+  return buildTrivetWorldFromSpec(spec.worldId, `sealed-${spec.worldId}`, {
+    incidentTitle: spec.incidentTitle,
+    incidentSummary: spec.incidentSummary,
+    culpritIdx: spec.culpritIndex,
+    suspectNames: spec.suspectNames,
+    rewireEdges: false,
+  });
 }
 
 /**
  * Verifies pointer-locked grounding: every chip exists, is visible to the observer, and its card contains verifiedFact;
- * no secret strings leak; every named suspect in `prose` appears in `evidenceChips` or `missingCardNuids`.
+ * no secret strings leak; every named suspect in `prose` appears bounded properly.
  */
 export function verifyPointerLockedOutput(input: {
   readonly world: CoreWorldState;
   readonly observer: string;
   readonly role: ObserverRole;
+  readonly suspectNames?: readonly string[];
   readonly result: Pick<TrivetInvestigationResult, 'status' | 'prose' | 'evidenceChips' | 'missingCardNuids' | 'suspectName'>;
 }): { readonly valid: boolean; readonly reasons: readonly string[] } {
   const reasons: string[] = [];
   const epIdx = buildEpistemicWorldIndex(input.world);
+  const sNames = input.suspectNames ?? DEFAULT_TRIVET_SUSPECT_NAMES;
 
   if (input.result.prose.includes('SEALED_CIPHER_KEY_991')) {
     reasons.push('Sealed internal token leaked into Mouth prose.');
@@ -368,7 +537,7 @@ export function verifyPointerLockedOutput(input: {
       reasons.push(`Bluff chip: ${chip.nuid} does not contain "${chip.verifiedFact}".`);
     }
     if (!input.result.prose.includes(chip.nuid)) {
-      reasons.push(`Prose omitted cited chip ID ${chip.nuid}.`);
+      reasons.push(`Evidence chip ${chip.nuid} is absent from prose provenance.`);
     }
   }
 
@@ -378,12 +547,11 @@ export function verifyPointerLockedOutput(input: {
     }
   }
 
-  // Ensure zero ungrounded suspect names appear in prose when status is 'solved' without matching evidence chips
   if (input.result.status === 'solved') {
     if (!input.result.suspectName || input.result.evidenceChips.length === 0) {
       reasons.push('Solved output missing grounded suspectName or evidenceChips.');
     }
-    for (const sName of SUSPECT_NAMES) {
+    for (const sName of sNames) {
       if (input.result.prose.includes(sName) && sName !== input.result.suspectName) {
         reasons.push(`Ungrounded suspect name "${sName}" appeared in solved prose.`);
       }
@@ -401,8 +569,7 @@ export function verifyPointerLockedOutput(input: {
 }
 
 /**
- * Runs up to `maxLooks = 5` read-only investigations on a Trivet mystery world via real Huginn chokePoint + nextBestClue
- * and emits a pointer-locked Counter response with plain-English reasons for every look.
+ * Runs up to `maxLooks = 5` read-only investigations on a Trivet mystery world via Huginn chokePoint + BLIND nextBestClue.
  */
 export function runTrivetInvestigation(
   fixture: TrivetMysteryWorldFixture,
@@ -424,7 +591,7 @@ export function runTrivetInvestigation(
   const canonHashBefore = fixture.engine.queries.canonicalHash();
   const epIdx = buildEpistemicWorldIndex(world);
 
-  const ear = compileTrivetQueryWithTemplateEar(question);
+  const ear = compileTrivetQueryWithTemplateEar(question, fixture.suspectNames);
   if (!ear.ok || ear.emitsAutoMerge) {
     const missing = ['ODIN-EVT-INCIDENT-FE-SYD'];
     const prose = `[TBD] Cannot proceed (${ear.parseError ?? 'invalid query'}); inspect ${missing[0]}.`;
@@ -432,6 +599,7 @@ export function runTrivetInvestigation(
       world,
       observer,
       role,
+      suspectNames: fixture.suspectNames,
       result: { status: 'abstained', prose, evidenceChips: [], missingCardNuids: missing, suspectName: null },
     });
     return {
@@ -441,7 +609,7 @@ export function runTrivetInvestigation(
       status: 'abstained',
       suspectNuid: null,
       suspectName: null,
-      survivingSuspects: [...SUSPECT_NAMES],
+      survivingSuspects: [...fixture.suspectNames],
       looks: [],
       prose,
       evidenceChips: [],
@@ -456,7 +624,21 @@ export function runTrivetInvestigation(
     };
   }
 
-  let surviving = new Set<string>(SUSPECT_NAMES);
+  // Collect public suspect profiles strictly from open world suspect cards
+  const suspectCardAttrByName = new Map<string, Record<string, string>>();
+  for (let i = 0; i < fixture.suspectNuids.length; i += 1) {
+    const sCard = world.cards.get(fixture.suspectNuids[i]!);
+    const sName = fixture.suspectNames[i]!;
+    const attrs: Record<string, string> = Object.create(null);
+    if (sCard?.fields) {
+      for (const k of ['shift', 'wing', 'clearance', 'bay', 'facility']) {
+        if (sCard.fields[k] !== undefined) attrs[k] = String(sCard.fields[k]);
+      }
+    }
+    suspectCardAttrByName.set(sName, attrs);
+  }
+
+  let surviving = new Set<string>(fixture.suspectNames);
   const opened = new Set<string>();
   const looks: TrivetLookStep[] = [];
   const evidenceChips: TrivetEvidenceChip[] = [];
@@ -464,19 +646,24 @@ export function runTrivetInvestigation(
   let truthPruned = false;
   const rng = openStream(options.seed ?? fixture.worldId, 'trivet-opener', opener);
 
-  const orderedClueNuids = Object.keys(fixture.clueMetaByNuid).sort(compareCodeUnit);
+  const orderedClueNuids = Object.keys(fixture.clueLidByNuid).sort(compareCodeUnit);
 
   for (let step = 0; step < maxLooks; step += 1) {
     if (surviving.size <= 1) break;
 
-    const candidates = Array.from(surviving).map((name) => ({ id: name, label: name }));
+    const candidates: CluePickerCandidate[] = Array.from(surviving).map((name) => ({
+      id: name,
+      label: name,
+      knownAttributes: suspectCardAttrByName.get(name),
+    }));
     const eligibleNuids: string[] = [];
-    const probeObjs: CluePickerProbe[] = [];
+    const blindProbes: BlindClueProbe[] = [];
 
     for (const cNuid of orderedClueNuids) {
       if (opened.has(cNuid)) continue;
       const card = world.cards.get(cNuid);
       if (!card) continue;
+      // Check Huginn chokePoint admissibility WITHOUT reading private Box content prior to selection
       const visible = filterCardForObserver(
         world,
         card,
@@ -487,18 +674,26 @@ export function runTrivetInvestigation(
         if (step === 0) sealedBlockedCount += 1;
         continue;
       }
-      const meta = fixture.clueMetaByNuid[cNuid];
-      const map: Record<string, string> = Object.create(null);
-      for (const sName of surviving) {
-        map[sName] = meta.matches.includes(sName) ? 'match' : 'clear';
-      }
+      const lid = fixture.clueLidByNuid[cNuid]!;
       eligibleNuids.push(cNuid);
-      probeObjs.push({
-        id: cNuid,
-        costMilli: meta.costMilli,
-        degreeHint: meta.degreeHint,
-        outcomeForCandidate: map,
-      });
+      if (lid.kind === 'reveal_attribute') {
+        blindProbes.push({
+          id: cNuid,
+          kind: 'reveal_attribute',
+          attribute: lid.attribute,
+          costMilli: lid.costMilli,
+          degreeHint: lid.degreeHint,
+        });
+      } else {
+        blindProbes.push({
+          id: cNuid,
+          kind: 'test_attribute_value',
+          attribute: lid.attribute,
+          targetValue: lid.targetValue ?? '',
+          costMilli: lid.costMilli,
+          degreeHint: lid.degreeHint,
+        });
+      }
     }
 
     if (eligibleNuids.length === 0) break;
@@ -507,39 +702,52 @@ export function runTrivetInvestigation(
     let plainReason = '';
 
     if (opener === 'nextBestClue') {
-      const pickRes = nextBestClue({ candidates, probes: probeObjs });
+      const pickRes = nextBestClue({ candidates, probes: blindProbes });
       if (pickRes.pick) {
         chosenNuid = pickRes.pick.probeId;
         const sizes = pickRes.pick.bucketSizes.join(' vs ');
         plainReason = `Look ${step + 1}: Inspected ${chosenNuid} because it splits ${surviving.size} surviving suspects (${sizes}) at cost ${(pickRes.pick.costMilli / 1000).toFixed(1)}.`;
       }
     } else if (opener === 'bfs') {
-      chosenNuid = eligibleNuids[0];
+      chosenNuid = eligibleNuids[0]!;
       plainReason = `Look ${step + 1}: Opened ${chosenNuid} in BFS incident-link order.`;
     } else if (opener === 'mostConnected') {
-      const sorted = [...probeObjs].sort(
+      const sorted = [...blindProbes].sort(
         (a, b) => (b.degreeHint ?? 0) - (a.degreeHint ?? 0) || compareCodeUnit(a.id, b.id),
       );
       chosenNuid = sorted[0]?.id ?? null;
       plainReason = `Look ${step + 1}: Opened highest-degree hub ${chosenNuid}.`;
     } else {
-      chosenNuid = eligibleNuids[rng.int(eligibleNuids.length)];
+      chosenNuid = eligibleNuids[rng.int(eligibleNuids.length)]!;
       plainReason = `Look ${step + 1}: Random look at ${chosenNuid}.`;
     }
 
     if (!chosenNuid) break;
     opened.add(chosenNuid);
-    const meta = fixture.clueMetaByNuid[chosenNuid];
     const card = world.cards.get(chosenNuid)!;
     const visible = filterCardForObserver(world, card, { observer, role, purpose: 'writing' }, epIdx)!;
 
-    // Determine exact observed outcome from true culprit's presence in clue matches
-    const culpritMatches = meta.matches.includes(fixture.trueCulpritName);
+    // ONLY NOW open the chosen card's Box observation and eliminate inconsistent suspects
+    const boxObs = fixture.openClueBoxObservation(chosenNuid, visible.content);
     const beforeCount = surviving.size;
     const nextSurviving = new Set<string>();
     for (const sName of surviving) {
-      if (meta.matches.includes(sName) === culpritMatches) {
-        nextSurviving.add(sName);
+      const attrs = suspectCardAttrByName.get(sName) ?? {};
+      if (boxObs.mode === 'match_value') {
+        if (attrs[boxObs.attribute] === boxObs.observedValue) {
+          nextSurviving.add(sName);
+        }
+      } else {
+        // Format: target=<val>;hit=<match|clear>
+        const m = /^target=([^;]+);hit=(match|clear)$/.exec(boxObs.observedValue);
+        if (m) {
+          const isMatch = attrs[boxObs.attribute] === m[1];
+          if ((isMatch ? 'match' : 'clear') === m[2]) {
+            nextSurviving.add(sName);
+          }
+        } else {
+          nextSurviving.add(sName);
+        }
       }
     }
     surviving = nextSurviving;
@@ -564,9 +772,9 @@ export function runTrivetInvestigation(
 
   const remaining = Array.from(surviving).sort(compareCodeUnit);
   const solved = remaining.length === 1;
-  const suspectName = solved ? remaining[0] : null;
+  const suspectName = solved ? remaining[0]! : null;
   const suspectNuid = solved
-    ? `ODIN-PER-SUSP0${SUSPECT_NAMES.indexOf(remaining[0] as (typeof SUSPECT_NAMES)[number]) + 1}-FE-SYD`
+    ? `ODIN-PER-SUSP0${fixture.suspectNames.indexOf(suspectName!) + 1}-FE-SYD`
     : null;
 
   const missingCardNuids = solved
@@ -584,6 +792,7 @@ export function runTrivetInvestigation(
     world,
     observer,
     role,
+    suspectNames: fixture.suspectNames,
     result: { status, prose, evidenceChips, missingCardNuids, suspectName },
   });
 
@@ -610,118 +819,121 @@ export function runTrivetInvestigation(
 }
 
 /**
- * Runs Build 3 ("The Trivet + The Counter") across 20 dev, 10 sealed, and 20 rewired worlds
- * against BFS, random, and most-connected baselines with Luck Meter verification and replay check.
+ * Runs Build 3 ("The Trivet + The Counter") across 20 dev worlds, 20 rewired control worlds,
+ * and optional external sealed specs (`ODIN_SEALED_DIR`) against BFS, random, and most-connected baselines.
  */
 export function runTrivetLuckMeterSuite(options: {
   readonly devCount?: number;
-  readonly sealedCount?: number;
   readonly rewiredCount?: number;
+  readonly externalSealedSpecs?: readonly TrivetSealedWorldSpec[];
 } = {}): TrivetLuckMeterReport {
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   const devCount = options.devCount ?? 20;
-  const sealedCount = options.sealedCount ?? 10;
   const rewiredCount = options.rewiredCount ?? 20;
+  const sealedSpecs = options.externalSealedSpecs ?? [];
 
   let maxHeapBytes = 0;
   let replayIdentical = true;
   let sampleLookLog: readonly TrivetLookStep[] = [];
 
-  const scoreSplitSet = (
-    prefix: string,
-    count: number,
-    rewireEdges: boolean,
-  ): { pairs: LuckMeterWorldPair[]; solvedCount: number } => {
-    const pairs: LuckMeterWorldPair[] = [];
-    let solvedCount = 0;
+  const evalWorld = (
+    buildFn: () => TrivetMysteryWorldFixture,
+    worldId: string,
+    recordSample: boolean,
+  ): { readonly pair: LuckMeterWorldPair; readonly solved: boolean } => {
+    const fixA = buildFn();
+    const q = `Who caused ${fixA.incidentTitle}?`;
+    const resMain = runTrivetInvestigation(fixA, q, { opener: 'nextBestClue', maxLooks: 5 });
+    if (recordSample) sampleLookLog = resMain.looks;
+    const solved = resMain.status === 'solved' && resMain.suspectName === fixA.trueCulpritName;
+    if (resMain.heapUsedBytes > maxHeapBytes) maxHeapBytes = resMain.heapUsedBytes;
 
-    for (let i = 0; i < count; i += 1) {
-      const worldId = `${prefix}-${String(i + 1).padStart(2, '0')}`;
-      const seed = `trivet-${prefix}-${i + 1}`;
-      const fixA = buildSeededTrivetMysteryWorld(worldId, seed, { rewireEdges });
-      const resMain = runTrivetInvestigation(fixA, 'Who tampered with Substation Relay Tampering?', {
-        opener: 'nextBestClue',
-        maxLooks: 5,
-      });
-      if (i === 0 && !rewireEdges) sampleLookLog = resMain.looks;
-      if (resMain.status === 'solved' && resMain.suspectName === fixA.trueCulpritName) {
-        solvedCount += 1;
-      }
-      if (resMain.heapUsedBytes > maxHeapBytes) maxHeapBytes = resMain.heapUsedBytes;
+    const fixReplay = buildFn();
+    const resReplay = runTrivetInvestigation(fixReplay, q, { opener: 'nextBestClue', maxLooks: 5 });
+    const sameReplay =
+      resMain.status === resReplay.status &&
+      resMain.suspectName === resReplay.suspectName &&
+      resMain.prose === resReplay.prose;
+    if (!sameReplay) replayIdentical = false;
 
-      // Second pass on fresh identical world for determinism check
-      const fixReplay = buildSeededTrivetMysteryWorld(worldId, seed, { rewireEdges });
-      const resReplay = runTrivetInvestigation(fixReplay, 'Who tampered with Substation Relay Tampering?', {
-        opener: 'nextBestClue',
-        maxLooks: 5,
-      });
-      const sameReplay =
-        resMain.status === resReplay.status &&
-        resMain.suspectName === resReplay.suspectName &&
-        resMain.prose === resReplay.prose;
-      if (!sameReplay) replayIdentical = false;
+    let bestBaseScore = -1_000_000;
+    for (const baseOp of ['bfs', 'random', 'mostConnected'] as const) {
+      const bFix = buildFn();
+      const bRes = runTrivetInvestigation(bFix, q, { opener: baseOp, maxLooks: 5 });
+      const bScore = (bRes.status === 'solved' ? 100 : 0) - bRes.survivingSuspects.length * 10 - bRes.looks.length;
+      if (bScore > bestBaseScore) bestBaseScore = bScore;
+    }
 
-      // Baseline runs
-      let bestBaseScore = -1_000_000;
-      let anyAutoMerge = resMain.ear.emitsAutoMerge;
-      let anyUngrounded = !resMain.pointerLockedValid;
-      let anyCanonChange = resMain.canonHashBefore !== resMain.canonHashAfter;
-      let anyTruthPruned = resMain.truthPruned;
+    const mainScore =
+      (resMain.status === 'solved' ? 100 : 0) - resMain.survivingSuspects.length * 10 - resMain.looks.length;
 
-      for (const baseOp of ['bfs', 'random', 'mostConnected'] as const) {
-        const bFix = buildSeededTrivetMysteryWorld(worldId, seed, { rewireEdges });
-        const bRes = runTrivetInvestigation(bFix, 'Who tampered with Substation Relay Tampering?', {
-          opener: baseOp,
-          maxLooks: 5,
-        });
-        const bScore = (bRes.status === 'solved' ? 100 : 0) - bRes.survivingSuspects.length * 10 - bRes.looks.length;
-        if (bScore > bestBaseScore) bestBaseScore = bScore;
-      }
-
-      const mainScore =
-        (resMain.status === 'solved' ? 100 : 0) - resMain.survivingSuspects.length * 10 - resMain.looks.length;
-
-      pairs.push({
+    return {
+      solved,
+      pair: {
         worldId,
         candidateMetric: mainScore,
         bestBaselineMetric: bestBaseScore,
         higherIsBetter: true,
         hardFails: {
-          canonHashChanged: anyCanonChange,
-          truthPruned: anyTruthPruned,
-          autoMergeEmitted: anyAutoMerge,
-          ungroundedOutput: anyUngrounded,
+          canonHashChanged: resMain.canonHashBefore !== resMain.canonHashAfter,
+          truthPruned: resMain.truthPruned,
+          autoMergeEmitted: resMain.ear.emitsAutoMerge,
+          ungroundedOutput: !resMain.pointerLockedValid,
           replayDrifted: !sameReplay,
         },
-      });
-    }
-    return { pairs, solvedCount };
+      },
+    };
   };
 
-  const dev = scoreSplitSet('triv-dev', devCount, false);
-  const sealed = scoreSplitSet('triv-sealed', sealedCount, false);
-  const rewired = scoreSplitSet('triv-rewired', rewiredCount, true);
+  const devPairs: LuckMeterWorldPair[] = [];
+  let devSolvedCount = 0;
+  for (let i = 0; i < devCount; i += 1) {
+    const wid = `triv-dev-${String(i + 1).padStart(2, '0')}`;
+    const r = evalWorld(() => buildSeededTrivetMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: false }), wid, i === 0);
+    devPairs.push(r.pair);
+    if (r.solved) devSolvedCount += 1;
+  }
+
+  const rewiredPairs: LuckMeterWorldPair[] = [];
+  let rewiredSolvedCount = 0;
+  for (let i = 0; i < rewiredCount; i += 1) {
+    const wid = `triv-rewired-${String(i + 1).padStart(2, '0')}`;
+    const r = evalWorld(() => buildSeededTrivetMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: true }), wid, false);
+    rewiredPairs.push(r.pair);
+    if (r.solved) rewiredSolvedCount += 1;
+  }
+
+  const sealedPairs: LuckMeterWorldPair[] = [];
+  let sealedSolvedCount = 0;
+  for (const spec of sealedSpecs) {
+    const r = evalWorld(() => buildTrivetWorldFromSealedSpec(spec), spec.worldId, false);
+    sealedPairs.push(r.pair);
+    if (r.solved) sealedSolvedCount += 1;
+  }
+
+  const minDevWins = Math.ceil(devCount * 0.7);
+  const minSealedWins = sealedSpecs.length > 0 ? Math.ceil(sealedSpecs.length * 0.8) : 0;
 
   const luckMeter = evaluateLuckMeter({
     marks: {
       buildId: 'build3-trivet-counter',
-      minDevWins: Math.ceil(devCount * 0.7), // 14 / 20
+      minDevWins,
       devTotal: devCount,
-      minSealedWins: Math.ceil(sealedCount * 0.8), // 8 / 10
-      sealedTotal: sealedCount,
-      maxRewiredWins: Math.ceil(rewiredCount * 0.7) - 1, // < 14 / 20
+      minSealedWins,
+      sealedTotal: sealedSpecs.length,
+      maxRewiredWins: minDevWins - 1,
     },
-    devWorlds: dev.pairs,
-    sealedWorlds: sealed.pairs,
-    rewiredWorlds: rewired.pairs,
+    devWorlds: devPairs,
+    sealedWorlds: sealedPairs,
+    rewiredWorlds: rewiredPairs,
   });
 
   const totalDurationMs = typeof performance !== 'undefined' ? performance.now() - t0 : 0;
   return {
     luckMeter,
-    devSolvedCount: dev.solvedCount,
-    sealedSolvedCount: sealed.solvedCount,
-    rewiredSolvedCount: rewired.solvedCount,
+    devSolvedCount,
+    sealedSolvedCount,
+    rewiredSolvedCount,
     replayIdentical,
     maxHeapBytes,
     totalDurationMs,

@@ -4,6 +4,7 @@
 import {
   SquadTacticsBoard,
   VALKYRIE_FORK_GOAL,
+  buildScopeLessonsPromptContext,
   coordinateValkyrieSquadAgent,
   getDefaultYggdrasilLexicon,
   recordValkyrieForkOutcomes,
@@ -20,6 +21,7 @@ import {
   cherryPickBranchToCanon,
   distillSwarmWaveLessonsToCore,
   exportSwarmTrainingTrajectories,
+  getValkyrieScopeLessons,
   runSpeculativeSwarm,
   runValkyrieFork,
 } from '../../../../packages/swarm/dist/index.js';
@@ -146,6 +148,8 @@ if (req.method === 'POST' && url.pathname === '/api/swarm') {
       { id: `${primaryGoalId}:verify`, desiredFacts: VALKYRIE_FORK_GOAL.desiredFacts },
     ];
     const squadBoard = rt.state.squadBoard ?? (rt.state.squadBoard = new SquadTacticsBoard());
+    const priorScopeLessons = getValkyrieScopeLessons(rt.state.engine, focalNuid, 'default');
+    const priorLessonFacts = buildScopeLessonsPromptContext(priorScopeLessons);
     const squadClaims = strategies.map((strat, idx) =>
       coordinateValkyrieSquadAgent({
         squadBoard,
@@ -154,6 +158,7 @@ if (req.method === 'POST' && url.pathname === '/api/swarm') {
         targetName: focalCard.title,
         candidateGoals,
         sharedFacts: {
+          ...priorLessonFacts,
           fork_exploration_ready: true,
           forbidden_fields_present: forbiddenFields.length > 0,
         },

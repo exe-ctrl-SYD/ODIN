@@ -4223,7 +4223,17 @@ document.getElementById('odins-notes-close')?.addEventListener('click', () => {
 document.getElementById('metric-online-switch')?.addEventListener('click', async () => {
   const btn = document.getElementById('metric-online-switch');
   const currentlyOn = btn && btn.textContent.includes('ON');
-  const res = await api('/api/research/online-switch', 'POST', { enabled: !currentlyOn });
+  const nextEnabled = !currentlyOn;
+  if (nextEnabled) {
+    const ok = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm('Enable Online web research access? Remote fetches remain quarantined as [PROV] until corroborated.')
+      : false;
+    if (!ok) return;
+  }
+  const res = await api('/api/research/online-switch', 'POST', {
+    enabled: nextEnabled,
+    ...(nextEnabled ? { confirmed: true } : {}),
+  });
   if (btn) btn.textContent = res.onlineResearchEnabled ? 'Online: ON' : 'Online: OFF';
 });
 

@@ -5,6 +5,7 @@ import {
   compareCodeUnit,
   computeGbnfGrammarHash,
   validateLoreScriptV5AgainstGbnf,
+  type LoreEngineInstance,
 } from '@workspace/core';
 
 export const REFINERY_REJECT_REASONS = [
@@ -153,56 +154,66 @@ function normalizeForContaminationHash(sourceText: string): string {
   return sourceText.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-const HOLDOUT_DOMAINS: readonly SealedHoldoutScenario['domain'][] = [
-  'mystery',
-  'engineering',
-  'science',
-  'archive',
-  'ops',
-];
-
-function createSealedHoldoutScenarios(): readonly SealedHoldoutScenario[] {
-  const out: SealedHoldoutScenario[] = [];
-  for (let i = 1; i <= 50; i += 1) {
-    const domain = HOLDOUT_DOMAINS[(i - 1) % HOLDOUT_DOMAINS.length]!;
-    const holdoutId = `holdout-${String(i).padStart(2, '0')}`;
-    const subjectA = `HoldoutSubject_${i}A`;
-    const subjectB = `HoldoutVenue_${i}B`;
-    const sourceText =
-      `[HOLD-${i}:${domain}] Witness log ${i} records ${subjectA} at ${subjectB}; physical seal remains closed until corroborated.`;
-    const expectedLoreScriptV5 = [
-      '---',
-      `domain: ${domain}`,
-      `holdout: ${holdoutId}`,
-      '---',
-      `[[${subjectA}]]>>visited>>[[${subjectB}]]`,
-      `@QUERY:open("${subjectA}")`,
-    ].join('\n');
-    out.push({
-      holdoutId,
-      domain,
-      title: `Human Holdout Scenario ${i}`,
-      sourceText,
-      expectedLoreScriptV5,
-      contentHash: hash64Hex(normalizeForContaminationHash(sourceText)),
-    });
-  }
-  return out;
-}
-
-export const SEALED_HUMAN_HOLDOUT_50: readonly SealedHoldoutScenario[] =
-  createSealedHoldoutScenarios();
+export const SEALED_HUMAN_HOLDOUT_HASHES_50: readonly string[] = [
+  '05da5a2a1f28cbfc', '8d208680620672a6', '1e0c1f4e34490098', 'd1189ca1926252ff', '4bcc2bfbec5e20bc',
+  'e8dae91871f51e28', '70f220c321ee6443', 'd60ff669900c78a4', '8c500870d6787c97', '104aeef00acf488b',
+  'a6b3eedf7b3cea1c', '4225ebe40a29dba4', 'c4ad624b09298472', '3c0727a1d5928679', 'c21059b735348406',
+  '15c9fd50e15176a6', 'af97e9d1357da4af', '104b96cb8170f92f', 'd1061cf49702d2fc', '597acf84fdf37a8a',
+  '5a44c65b9108c0e7', 'a4182e390347f586', '561788fc35f59eab', '23424191df06afe4', '93b0d3fa73f1780d',
+  '3ac21a4472f50f06', 'c85be586b946d720', 'cdfe9218588b8317', 'a2c292a2327909ee', 'f573d1d9c1422e41',
+  'b85e15f593ac1548', 'd11c0c4d093814ab', '992c24ddf2a00623', '48b4d1372f5f9743', '3c21aa65b1ad55a8',
+  'e6a43ea007938ae9', '5387b7654ee909d9', '9629fe65d1c38a26', 'dc41b50c9c6a36b0', '2c776438be1380ab',
+  '1c6a30d9acc5e926', 'bb38227b4adfead4', 'c4cea2d92c33e182', 'd3f84f8f45a614ab', '19a88a89b31faa6d',
+  '5be4ea466f3bb645', 'e7a220ba9a5b4b87', 'a86151c3bf6000b0', '07763ec57d630888', '96f7721cb6310d73',
+] as const;
 
 export function buildHoldoutManifest(
-  holdouts: readonly SealedHoldoutScenario[] = SEALED_HUMAN_HOLDOUT_50,
+  holdouts: readonly string[] | readonly SealedHoldoutScenario[] = SEALED_HUMAN_HOLDOUT_HASHES_50,
 ): HoldoutManifestResult {
-  const sorted = [...holdouts].sort((a, b) => compareCodeUnit(a.holdoutId, b.holdoutId));
+  if (holdouts.length > 0 && typeof holdouts[0] === 'string') {
+    const holdoutHashes = [...(holdouts as readonly string[])].sort(compareCodeUnit);
+    return {
+      holdoutRows: [],
+      holdoutHashes,
+      manifestHash: `holdout-${hash64Hex(holdoutHashes.join('|'))}`,
+    };
+  }
+  const sorted = [...(holdouts as readonly SealedHoldoutScenario[])].sort((a, b) =>
+    compareCodeUnit(a.holdoutId, b.holdoutId),
+  );
   const holdoutHashes = sorted.map((h) => h.contentHash);
   return {
     holdoutRows: sorted,
     holdoutHashes,
     manifestHash: `holdout-${hash64Hex(holdoutHashes.join('|'))}`,
   };
+}
+
+export function loadExternalHumanHoldoutJsonl(jsonlText: string): readonly SealedHoldoutScenario[] {
+  const lines = jsonlText.trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const scenarios: SealedHoldoutScenario[] = [];
+  for (const line of lines) {
+    const raw = JSON.parse(line) as {
+      holdoutId: string;
+      domain: SealedHoldoutScenario['domain'];
+      title: string;
+      sourceText: string;
+      expectedLoreScriptV5: string;
+    };
+    const gbnf = validateLoreScriptV5AgainstGbnf(raw.expectedLoreScriptV5);
+    if (!gbnf.valid) {
+      throw new Error(`External holdout ${raw.holdoutId} failed GBNF validation: ${gbnf.errors.join('; ')}`);
+    }
+    scenarios.push({
+      holdoutId: raw.holdoutId,
+      domain: raw.domain,
+      title: raw.title,
+      sourceText: raw.sourceText,
+      expectedLoreScriptV5: raw.expectedLoreScriptV5,
+      contentHash: hash64Hex(normalizeForContaminationHash(raw.sourceText)),
+    });
+  }
+  return scenarios;
 }
 
 function escapeRegExpLiteral(value: string): string {
@@ -300,10 +311,11 @@ function hasAssertedClaimWithoutCorroboration(claims: readonly RefineryClaimReco
 export function exportRefineryV2Dataset(
   episodes: readonly RefineryV2EpisodeInput[],
   options?: {
+    readonly holdoutHashes?: readonly string[];
     readonly holdouts?: readonly SealedHoldoutScenario[];
   },
 ): ExportRefineryV2Result {
-  const manifest = buildHoldoutManifest(options?.holdouts ?? SEALED_HUMAN_HOLDOUT_50);
+  const manifest = buildHoldoutManifest(options?.holdoutHashes ?? options?.holdouts ?? SEALED_HUMAN_HOLDOUT_HASHES_50);
   const holdoutHashSet = new Set<string>(manifest.holdoutHashes);
 
   const sortedEpisodes = [...episodes].sort(
@@ -421,7 +433,7 @@ export function exportRefineryV2Dataset(
 
 export function runRefinerySieveCensus(
   rows: readonly RefineryV2Row[],
-  holdoutCount = SEALED_HUMAN_HOLDOUT_50.length,
+  holdoutCount = SEALED_HUMAN_HOLDOUT_HASHES_50.length,
 ): RefinerySieveCensus {
   const bySplit: Record<string, number> = Object.create(null);
   const byFairness: Record<string, number> = Object.create(null);
@@ -452,5 +464,31 @@ export function runRefinerySieveCensus(
     byFairness,
     byRejectReason,
     byViolatedPromiseId,
+  };
+}
+
+export interface LiveVaultAndRefineryCensus {
+  readonly realVaultCardCount: number;
+  readonly realVaultLinkCount: number;
+  readonly realTrajectoryCount: number;
+  readonly sieve: RefinerySieveCensus;
+}
+
+export function auditLiveVaultAndTrajectoryCensus(
+  engine: LoreEngineInstance,
+  rows: readonly RefineryV2Row[],
+  realTrajectoryCount = 0,
+  worldId = 'default',
+): LiveVaultAndRefineryCensus {
+  const world = engine.store.getWorld(worldId);
+  let activeCards = 0;
+  for (const c of world.cards.values()) {
+    if (!c.deleted) activeCards += 1;
+  }
+  return {
+    realVaultCardCount: activeCards,
+    realVaultLinkCount: world.links.length,
+    realTrajectoryCount,
+    sieve: runRefinerySieveCensus(rows),
   };
 }

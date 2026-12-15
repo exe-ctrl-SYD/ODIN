@@ -64,6 +64,7 @@ import {
   normalizeBoundaryInput,
   normalizeContainmentAxis,
   normalizeEdgeDirection,
+  pageInVaultFromColander,
   reindexWorldSemantics,
   removeSingleCardSemantics,
   sanitizeFieldMetaMap,
@@ -369,7 +370,11 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
     const nuid = url.searchParams.get('nuid') ?? '';
     const observer = url.searchParams.get('observer') ?? 'creator:odin';
     const role = url.searchParams.get('role') ?? 'creator';
-    const card = rt.state.engine.queries.card.get({ nuid, observer, role });
+    let card = rt.state.engine.queries.card.get({ nuid, observer, role });
+    if (!card && nuid) {
+      pageInVaultFromColander(nuid, { includeOneHopNeighbors: true });
+      card = rt.state.engine.queries.card.get({ nuid, observer, role });
+    }
     if (!card) {
       sendJson(res, 404, { error: `Card "${nuid}" not found or blocked by Huginn for observer "${observer}".` });
       return true;

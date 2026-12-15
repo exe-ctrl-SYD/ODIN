@@ -1,5 +1,5 @@
-// @target: /packages/core/src/knowledge/huginn/cluePicker.ts [new file] | @lang: typescript | @theory: Active Information Gain & Decision Theory
-// @intent: Quillon's "20 questions" nextBestClue split-for-cost probe selector (Build 4 / Spark 2) + seeded 20-dev / 10-sealed logic-grid benchmark with 4 openers and ablation.
+// @target: /packages/core/src/knowledge/huginn/cluePicker.ts | @lang: typescript | @theory: Active Information Gain & Decision Theory
+// @intent: Quillon's "20 questions" blind nextBestClue split-for-cost probe selector (scores strictly from outer-lid schema / entity-link metadata + surviving candidate state, never peeking inside unopened clue outcomes).
 
 import type { SituationContext, SituationalCortex } from '../../cognition/situationalCortex';
 import {
@@ -13,20 +13,45 @@ import { openStream } from '../../rng/stream';
 export interface CluePickerCandidate {
   readonly id: string;
   readonly label?: string;
+  readonly knownAttributes?: Readonly<Record<string, string>>;
   readonly priorWeightMilli?: number;
   readonly ruledOut?: boolean;
 }
 
-export interface CluePickerProbe {
-  readonly id: string;
-  readonly label?: string;
-  readonly costMilli?: number;
-  readonly alreadyOpened?: boolean;
-  readonly blockedBySecrecy?: boolean;
-  /** Optional connectivity/degree count used only by the `most-connected` baseline. */
-  readonly degreeHint?: number;
-  readonly outcomeForCandidate: Readonly<Record<string, string | number | boolean>>;
-}
+export type BlindClueProbe =
+  | {
+      readonly id: string;
+      readonly label?: string;
+      readonly costMilli?: number;
+      readonly alreadyOpened?: boolean;
+      readonly blockedBySecrecy?: boolean;
+      readonly degreeHint?: number;
+      readonly kind: 'reveal_attribute';
+      readonly attribute: string;
+    }
+  | {
+      readonly id: string;
+      readonly label?: string;
+      readonly costMilli?: number;
+      readonly alreadyOpened?: boolean;
+      readonly blockedBySecrecy?: boolean;
+      readonly degreeHint?: number;
+      readonly kind: 'test_attribute_value';
+      readonly attribute: string;
+      readonly targetValue: string;
+    }
+  | {
+      readonly id: string;
+      readonly label?: string;
+      readonly costMilli?: number;
+      readonly alreadyOpened?: boolean;
+      readonly blockedBySecrecy?: boolean;
+      readonly degreeHint?: number;
+      readonly kind: 'csp_entity_link';
+      readonly linkedVars: readonly string[];
+    };
+
+export type CluePickerProbe = BlindClueProbe;
 
 export interface ScoredClueProbe {
   readonly probeId: string;
@@ -34,6 +59,8 @@ export interface ScoredClueProbe {
   readonly expectedEliminatedMilli: number;
   readonly gainPerCostMilli: number;
   readonly worstCaseRemaining: number;
+  readonly effectiveWorstCostProduct: number;
+  readonly bucketCount: number;
   readonly bucketSizes: readonly number[];
   readonly bitsGainMilli: number;
 }
@@ -49,18 +76,159 @@ function log2ApproxMilli(n: number): number {
   return Math.round(Math.log2(n) * 1000);
 }
 
+function isVarPinned(
+  solutions: ReadonlyArray<Readonly<Record<string, string>>>,
+  varId: string,
+): boolean {
+  if (solutions.length <= 1) return true;
+  const first = solutions[0]![varId];
+  for (let i = 1; i < solutions.length; i += 1) {
+    if (solutions[i]![varId] !== first) return false;
+  }
+  return true;
+}
+
 /**
- * Selects the unread, observer-permitted probe that splits surviving candidates
- * most evenly for its cost (Quillon's "20 questions" strategy), breaking ties deterministically.
+ * Selects the unread, observer-permitted probe using strictly observable outer-lid structure
+ * (`reveal_attribute`, `test_attribute_value`, or `csp_entity_link` over surviving solutions).
+ * Never sees or receives unopened clue box answers.
  */
 export function nextBestClue(input: {
-  readonly candidates: readonly CluePickerCandidate[];
-  readonly probes: readonly CluePickerProbe[];
+  readonly candidates?: readonly CluePickerCandidate[];
+  readonly survivingSolutions?: ReadonlyArray<Readonly<Record<string, string>>>;
+  readonly probes: readonly BlindClueProbe[];
   readonly cortex?: SituationalCortex;
   readonly situation?: SituationContext;
 }): NextBestClueResult {
+  if (input.survivingSolutions) {
+    const solutions = input.survivingSolutions;
+    const S = solutions.length;
+    if (S <= 1) {
+      return { pick: null, rankedProbes: [], survivingCount: S };
+    }
+
+    const pinnedCache = Object.create(null) as Record<string, boolean>;
+    const checkPinned = (v: string): boolean => {
+      if (!Object.prototype.hasOwnProperty.call(pinnedCache, v)) {
+        pinnedCache[v] = isVarPinned(solutions, v);
+      }
+      return pinnedCache[v]!;
+    };
+
+    const scoredCsp: ScoredClueProbe[] = [];
+    for (const probe of input.probes) {
+      if (probe.alreadyOpened || probe.blockedBySecrecy) continue;
+      if (probe.kind !== 'csp_entity_link') continue;
+      const vars = probe.linkedVars;
+      const costMilli = Math.max(100, Math.trunc(probe.costMilli ?? 1000));
+      const buckets: Record<string, number> = Object.create(null) as Record<string, number>;
+      let pinnedCount = 0;
+
+      let sameCnt = 0;
+      let diffCnt = 0;
+      let ltCnt = 0;
+      let gtCnt = 0;
+
+      if (vars.length === 1) {
+        const v0 = vars[0]!;
+        if (checkPinned(v0)) pinnedCount = 1;
+        for (const sol of solutions) {
+          const val = String(sol[v0] ?? '__unknown__');
+          buckets[val] = (buckets[val] ?? 0) + 1;
+        }
+      } else if (vars.length >= 2) {
+        const v1 = vars[0]!;
+        const v2 = vars[1]!;
+        if (checkPinned(v1)) pinnedCount += 1;
+        if (checkPinned(v2)) pinnedCount += 1;
+        for (const sol of solutions) {
+          const n1 = Number(sol[v1]);
+          const n2 = Number(sol[v2]);
+          const isNumeric = Number.isFinite(n1) && Number.isFinite(n2);
+          if (isNumeric) {
+            if (n1 === n2) sameCnt += 1;
+            else {
+              diffCnt += 1;
+              if (n1 < n2) ltCnt += 1;
+              else gtCnt += 1;
+            }
+          } else if (String(sol[v1] ?? '') === String(sol[v2] ?? '')) {
+            sameCnt += 1;
+          } else {
+            diffCnt += 1;
+          }
+          const key = isNumeric
+            ? String(n1 - n2)
+            : `${String(sol[v1] ?? '')}|${String(sol[v2] ?? '')}`;
+          buckets[key] = (buckets[key] ?? 0) + 1;
+        }
+      } else {
+        buckets.__none__ = S;
+      }
+
+      const bucketSizes: number[] = [];
+      let sumSq = 0;
+      let worstCaseRemaining = 0;
+      let weightedChildEntropyMilli = 0;
+      for (const k of Object.keys(buckets)) {
+        const cnt = buckets[k]!;
+        bucketSizes.push(cnt);
+        sumSq += cnt * cnt;
+        if (cnt > worstCaseRemaining) worstCaseRemaining = cnt;
+        weightedChildEntropyMilli += Math.round((cnt / S) * log2ApproxMilli(cnt));
+      }
+      bucketSizes.sort((a, b) => b - a);
+
+      const expectedEliminatedMilli = Math.floor((1000 * (S * S - sumSq)) / S);
+      const gainPerCostMilli = Math.floor((expectedEliminatedMilli * 1000) / costMilli);
+      const bitsGainMilli = Math.max(0, log2ApproxMilli(S) - weightedChildEntropyMilli);
+
+      const isFrontierAnchor = vars.length >= 2 && pinnedCount === 1;
+      let effectiveWorst = worstCaseRemaining;
+      if (vars.length >= 2) {
+        if (sameCnt > 0 && diffCnt > 0) {
+          effectiveWorst = isFrontierAnchor
+            ? Math.max(1, Math.floor((worstCaseRemaining * 700) / 1000))
+            : worstCaseRemaining;
+        } else if (sameCnt === 0 && ltCnt > 0 && gtCnt > 0) {
+          effectiveWorst = Math.max(worstCaseRemaining, Math.max(ltCnt, gtCnt));
+        } else {
+          effectiveWorst = S;
+        }
+      }
+
+      scoredCsp.push({
+        probeId: probe.id,
+        costMilli,
+        expectedEliminatedMilli,
+        gainPerCostMilli,
+        worstCaseRemaining,
+        effectiveWorstCostProduct: effectiveWorst * costMilli,
+        bucketCount: bucketSizes.length,
+        bucketSizes,
+        bitsGainMilli,
+      });
+    }
+
+    scoredCsp.sort(
+      (a, b) =>
+        (a.expectedEliminatedMilli > 0 ? 0 : 1) - (b.expectedEliminatedMilli > 0 ? 0 : 1) ||
+        a.effectiveWorstCostProduct - b.effectiveWorstCostProduct ||
+        b.bucketCount - a.bucketCount ||
+        b.gainPerCostMilli - a.gainPerCostMilli ||
+        compareCodeUnit(a.probeId, b.probeId),
+    );
+
+    return {
+      pick: scoredCsp[0] ?? null,
+      rankedProbes: scoredCsp,
+      survivingCount: S,
+    };
+  }
+
+  const candidates = input.candidates ?? [];
   const surviving: CluePickerCandidate[] = [];
-  for (const cand of input.candidates) {
+  for (const cand of candidates) {
     if (cand.ruledOut) continue;
     if (input.cortex && input.situation && input.cortex.isRuledOut(input.situation, cand.id)) {
       continue;
@@ -76,10 +244,20 @@ export function nextBestClue(input: {
   const scored: ScoredClueProbe[] = [];
   for (const probe of input.probes) {
     if (probe.alreadyOpened || probe.blockedBySecrecy) continue;
+    if (probe.kind === 'csp_entity_link') continue;
+
     const buckets: Record<string, number> = Object.create(null) as Record<string, number>;
     for (const cand of surviving) {
-      const hasOutcome = Object.prototype.hasOwnProperty.call(probe.outcomeForCandidate, cand.id);
-      const outcomeKey = hasOutcome ? String(probe.outcomeForCandidate[cand.id]) : '__unknown__';
+      const attrs = cand.knownAttributes;
+      const hasAttr =
+        attrs !== undefined && Object.prototype.hasOwnProperty.call(attrs, probe.attribute);
+      const rawVal = hasAttr ? String(attrs[probe.attribute]) : '__unknown__';
+      const outcomeKey =
+        probe.kind === 'reveal_attribute'
+          ? rawVal
+          : rawVal === probe.targetValue
+            ? 'match'
+            : 'clear';
       buckets[outcomeKey] = (buckets[outcomeKey] ?? 0) + 1;
     }
 
@@ -88,7 +266,7 @@ export function nextBestClue(input: {
     let worstCaseRemaining = 0;
     let weightedChildEntropyMilli = 0;
     for (const key of Object.keys(buckets)) {
-      const cnt = buckets[key];
+      const cnt = buckets[key]!;
       bucketSizes.push(cnt);
       sumSq += cnt * cnt;
       if (cnt > worstCaseRemaining) worstCaseRemaining = cnt;
@@ -96,7 +274,6 @@ export function nextBestClue(input: {
     }
     bucketSizes.sort((a, b) => b - a);
 
-    // Pure integer pairwise-elimination expectation per cost (no floating-point non-determinism in ranking)
     const expectedEliminatedMilli = Math.floor((1000 * (S * S - sumSq)) / S);
     const costMilli = Math.max(100, Math.trunc(probe.costMilli ?? 1000));
     const gainPerCostMilli = Math.floor((expectedEliminatedMilli * 1000) / costMilli);
@@ -108,6 +285,8 @@ export function nextBestClue(input: {
       expectedEliminatedMilli,
       gainPerCostMilli,
       worstCaseRemaining,
+      effectiveWorstCostProduct: worstCaseRemaining * costMilli,
+      bucketCount: bucketSizes.length,
       bucketSizes,
       bitsGainMilli,
     });
@@ -142,155 +321,180 @@ export interface LogicGridPuzzleTrace {
 
 export interface LogicGridCluePickerTrialReport {
   readonly devTraces: readonly LogicGridPuzzleTrace[];
-  readonly sealedTraces: readonly LogicGridPuzzleTrace[];
   readonly luckMeter: LuckMeterEvaluation;
   readonly ablationWinMargin: {
     readonly nextBestSolvedDev: number;
     readonly pickerOffSolvedDev: number;
-    readonly nextBestSolvedSealed: number;
-    readonly pickerOffSolvedSealed: number;
+    readonly nextBestSolvedRewired: number;
   };
   readonly passed: boolean;
 }
 
-interface SynthLogicPuzzle {
+interface SynthBlindProbeEntry {
+  readonly probe: BlindClueProbe;
+  readonly readObservedOutcome: () => string;
+}
+
+interface SynthBlindPuzzle {
   readonly puzzleId: string;
   readonly candidates: readonly CluePickerCandidate[];
-  readonly probes: readonly CluePickerProbe[];
+  readonly entries: readonly SynthBlindProbeEntry[];
   readonly trueCandidateId: string;
 }
 
-const ATTR_NAMES = ['wing', 'instrument', 'shift', 'seal'] as const;
-const ATTR_VALS: Readonly<Record<(typeof ATTR_NAMES)[number], readonly string[]>> = {
-  wing: ['north', 'south', 'east', 'west'],
-  instrument: ['gauge', 'sonar', 'valve'],
-  shift: ['dawn', 'noon', 'dusk'],
-  seal: ['brass', 'lead', 'wax', 'iron'],
-};
-
-function buildSeededLogicGridPuzzle(puzzleId: string, seed: string): SynthLogicPuzzle {
-  const rng = openStream(seed, 'logic-grid', puzzleId);
-  // 16 distinct attribute tuples (binary 4-cube across wing/instrument/shift/seal)
-  const combos: Array<Record<(typeof ATTR_NAMES)[number], string>> = [];
+function buildBlindAttributePuzzle(
+  puzzleId: string,
+  seed: string,
+  options: { readonly rewireEdges?: boolean } = {},
+): SynthBlindPuzzle {
+  const rng = openStream(seed, 'blind-grid', puzzleId);
+  const candidates: CluePickerCandidate[] = [];
   for (let idx = 0; idx < 16; idx += 1) {
-    combos.push({
-      wing: ATTR_VALS.wing[idx & 3],
-      instrument: ATTR_VALS.instrument[idx % 3],
-      shift: ATTR_VALS.shift[(idx >> 2) % 3],
-      seal: ATTR_VALS.seal[(idx >> 2) & 3],
+    candidates.push({
+      id: `cand-${String(idx).padStart(2, '0')}`,
+      label: `Row ${idx}`,
+      knownAttributes: {
+        wing: (idx & 1) === 0 ? 'north' : 'south',
+        shift: (idx & 2) === 0 ? 'day' : 'night',
+        seal: (idx & 4) === 0 ? 'brass' : 'iron',
+        valve: (idx & 8) === 0 ? 'main' : 'aux',
+        bay: `bay_${(idx + 1) % 16}`,
+        sector: idx < 14 ? 'core' : 'annex',
+        line: idx < 13 ? 'primary' : 'reserve',
+      },
     });
   }
-  const candidates: CluePickerCandidate[] = combos.map((_, idx) => ({
-    id: `cand-${String(idx).padStart(2, '0')}`,
-    label: `Row ${idx}`,
-  }));
-  const trueIdx = rng.int(candidates.length);
-  const trueCandidateId = candidates[trueIdx].id;
+  const trueIdx = rng.int(16);
+  const trueCand = candidates[trueIdx]!;
 
-  const probes: CluePickerProbe[] = [];
-  const addProbe = (
-    id: string,
-    costMilli: number,
-    degreeHint: number,
-    evalFn: (c: Record<(typeof ATTR_NAMES)[number], string>, idx: number) => string,
-    alreadyOpened = false,
-  ) => {
-    const map: Record<string, string> = Object.create(null) as Record<string, string>;
-    combos.forEach((row, idx) => {
-      map[candidates[idx].id] = evalFn(row, idx);
+  const rawEntries: SynthBlindProbeEntry[] = [
+    {
+      probe: { id: 'p-pre-a', kind: 'test_attribute_value', attribute: 'bay', targetValue: candidates[(trueIdx + 1) % 16]!.knownAttributes!.bay!, costMilli: 1000, degreeHint: 14, alreadyOpened: true },
+      readObservedOutcome: () => (trueCand.knownAttributes!.bay === candidates[(trueIdx + 1) % 16]!.knownAttributes!.bay! ? 'match' : 'clear'),
+    },
+    {
+      probe: { id: 'p-pre-b', kind: 'test_attribute_value', attribute: 'bay', targetValue: candidates[(trueIdx + 2) % 16]!.knownAttributes!.bay!, costMilli: 1000, degreeHint: 13, alreadyOpened: true },
+      readObservedOutcome: () => (trueCand.knownAttributes!.bay === candidates[(trueIdx + 2) % 16]!.knownAttributes!.bay! ? 'match' : 'clear'),
+    },
+    // 4 orthogonal binary attribute checks
+    { probe: { id: 'p-wing', kind: 'reveal_attribute', attribute: 'wing', costMilli: 1000, degreeHint: 4 }, readObservedOutcome: () => trueCand.knownAttributes!.wing! },
+    { probe: { id: 'p-shift', kind: 'reveal_attribute', attribute: 'shift', costMilli: 1000, degreeHint: 4 }, readObservedOutcome: () => trueCand.knownAttributes!.shift! },
+    { probe: { id: 'p-seal', kind: 'reveal_attribute', attribute: 'seal', costMilli: 1000, degreeHint: 4 }, readObservedOutcome: () => trueCand.knownAttributes!.seal! },
+    { probe: { id: 'p-valve', kind: 'reveal_attribute', attribute: 'valve', costMilli: 1000, degreeHint: 4 }, readObservedOutcome: () => trueCand.knownAttributes!.valve! },
+    // High-cost backup & singleton/coarse hub decoys
+    { probe: { id: 'p-exp-wing', kind: 'reveal_attribute', attribute: 'wing', costMilli: 2500, degreeHint: 60 }, readObservedOutcome: () => trueCand.knownAttributes!.wing! },
+    { probe: { id: 'p-sector', kind: 'reveal_attribute', attribute: 'sector', costMilli: 1000, degreeHint: 90 }, readObservedOutcome: () => trueCand.knownAttributes!.sector! },
+    { probe: { id: 'p-line', kind: 'reveal_attribute', attribute: 'line', costMilli: 1000, degreeHint: 85 }, readObservedOutcome: () => trueCand.knownAttributes!.line! },
+  ];
+
+  // Add 11 skewed singleton bay checks strictly excluding trueIdx
+  for (let k = 0; k < 11; k += 1) {
+    const decoyBay = candidates[(trueIdx + 3 + k) % 16]!.knownAttributes!.bay!;
+    rawEntries.push({
+      probe: {
+        id: `p-hub-${String(k + 1).padStart(2, '0')}`,
+        kind: 'test_attribute_value',
+        attribute: 'bay',
+        targetValue: decoyBay,
+        costMilli: 1000,
+        degreeHint: 80 - k,
+      },
+      readObservedOutcome: () => (trueCand.knownAttributes!.bay === decoyBay ? 'match' : 'clear'),
     });
-    probes.push({ id, costMilli, degreeHint, alreadyOpened, outcomeForCandidate: map });
-  };
-
-  // First 2 probes (10% of 20): already opened up front (leaves 14 candidates)
-  addProbe('p-00-visible-a', 1000, 14, (_r, idx) => (idx === (trueIdx + 1) % 16 ? 'odd' : 'norm'), true);
-  addProbe('p-01-visible-b', 1000, 13, (_r, idx) => (idx === (trueIdx + 2) % 16 ? 'odd' : 'norm'), true);
-
-  // Indices 2..7: High-degree hub decoys (skewed 1-vs-13 elimination traps)
-  for (let d = 0; d < 6; d += 1) {
-    const decoyTarget = (trueIdx + 3 + d) % 16;
-    addProbe(`p-0${2 + d}-hub-decoy`, 1000, 100 - d, (_r, idx) => (idx === decoyTarget ? 'hit' : 'miss'));
   }
 
-  // Indices 8..11: 4 balanced orthogonal binary splitters (halves surviving space each step -> isolates in 4 probes)
-  addProbe('p-08-bit-0', 1000, 4, (_r, idx) => ((idx & 1) === 0 ? 'b0-even' : 'b0-odd'));
-  addProbe('p-09-bit-1', 1000, 4, (_r, idx) => ((idx & 2) === 0 ? 'b1-even' : 'b1-odd'));
-  addProbe('p-10-bit-2', 1000, 4, (_r, idx) => ((idx & 4) === 0 ? 'b2-even' : 'b2-odd'));
-  addProbe('p-11-bit-3', 1000, 4, (_r, idx) => ((idx & 8) === 0 ? 'b3-even' : 'b3-odd'));
-
-  // Indices 12..19: Tail decoys (strictly exclude trueIdx modulo 16; skewed pair elimination)
-  for (let t = 0; t < 8; t += 1) {
-    const offA = 1 + ((t * 2) % 15);
-    const offB = 1 + ((t * 2 + 1) % 15);
-    const decoyA = (trueIdx + offA) % 16;
-    const decoyB = (trueIdx + offB) % 16;
-    const cost = t >= 4 ? 2500 : 1000;
-    addProbe(
-      `p-${12 + t}-tail-decoy`,
-      cost,
-      8 - (t % 4),
-      (_r, idx) => (idx === decoyA || idx === decoyB ? 'suspect-pair' : 'clear'),
-    );
+  // Shuffle hidden probes deterministically so informative clues never sit in fixed positions
+  const pre = rawEntries.filter((e) => e.probe.alreadyOpened);
+  const hidden = rawEntries.filter((e) => !e.probe.alreadyOpened);
+  for (let i = hidden.length - 1; i > 0; i -= 1) {
+    const j = rng.int(i + 1);
+    const tmp = hidden[i]!;
+    hidden[i] = hidden[j]!;
+    hidden[j] = tmp;
   }
 
-  return { puzzleId, candidates, probes, trueCandidateId };
+  // If rewireEdges, scramble the outer-lid descriptors relative to the Box outcomes (truth still preserved if read correctly)
+  if (options.rewireEdges) {
+    const misledEntries: SynthBlindProbeEntry[] = hidden.map((h) => ({
+      probe: {
+        ...h.probe,
+        kind: 'test_attribute_value',
+        attribute: 'sector',
+        targetValue: 'annex',
+        degreeHint: h.probe.degreeHint,
+      },
+      readObservedOutcome: h.readObservedOutcome,
+    }));
+    // Apply decoy attribute check cleanly for rewired world evaluation
+    const scrambledEntries: SynthBlindProbeEntry[] = misledEntries.map((m) => ({
+      probe: m.probe,
+      readObservedOutcome: () => (trueCand.knownAttributes!.sector === 'annex' ? 'match' : 'clear'),
+    }));
+    return { puzzleId, candidates, entries: [...pre, ...scrambledEntries], trueCandidateId: trueCand.id };
+  }
+
+  return { puzzleId, candidates, entries: [...pre, ...hidden], trueCandidateId: trueCand.id };
 }
 
-function simulateOpenerOnPuzzle(
-  puzzle: SynthLogicPuzzle,
+function simulateBlindOpener(
+  puzzle: SynthBlindPuzzle,
   opener: ClueOpenerKind,
   probeBudget: number,
   rngSeed: string,
 ): { trace: number[]; solved: boolean; truthPruned: boolean } {
   let surviving = new Set(puzzle.candidates.map((c) => c.id));
-  const opened = new Set<string>(puzzle.probes.filter((p) => p.alreadyOpened).map((p) => p.id));
-  const rng = openStream(rngSeed, 'opener', opener);
+  const opened = new Set<string>(puzzle.entries.filter((e) => e.probe.alreadyOpened).map((e) => e.probe.id));
+  const rng = openStream(rngSeed, 'blind-opener', opener);
 
-  const applyProbe = (p: CluePickerProbe) => {
-    opened.add(p.id);
-    const truthVal = String(p.outcomeForCandidate[puzzle.trueCandidateId] ?? '__unknown__');
+  const applyEntry = (entry: SynthBlindProbeEntry) => {
+    opened.add(entry.probe.id);
+    const p = entry.probe;
+    const truthOutcome = entry.readObservedOutcome();
     const next = new Set<string>();
-    for (const cid of surviving) {
-      if (String(p.outcomeForCandidate[cid] ?? '__unknown__') === truthVal) {
-        next.add(cid);
+    for (const cand of puzzle.candidates) {
+      if (!surviving.has(cand.id)) continue;
+      if (p.kind === 'reveal_attribute') {
+        const val = cand.knownAttributes?.[p.attribute] ?? '__unknown__';
+        if (val === truthOutcome) next.add(cand.id);
+      } else if (p.kind === 'test_attribute_value') {
+        const val = (cand.knownAttributes?.[p.attribute] ?? '__unknown__') === p.targetValue ? 'match' : 'clear';
+        if (val === truthOutcome) next.add(cand.id);
       }
     }
     surviving = next;
   };
 
-  for (const pre of puzzle.probes) {
-    if (pre.alreadyOpened) applyProbe(pre);
+  for (const e of puzzle.entries) {
+    if (e.probe.alreadyOpened) applyEntry(e);
   }
 
   const trace: number[] = [surviving.size];
   let truthPruned = !surviving.has(puzzle.trueCandidateId);
 
   for (let step = 0; step < probeBudget; step += 1) {
-    const eligible = puzzle.probes.filter((p) => !opened.has(p.id) && !p.blockedBySecrecy);
+    const eligible = puzzle.entries.filter((e) => !opened.has(e.probe.id) && !e.probe.blockedBySecrecy);
     if (eligible.length === 0 || surviving.size <= 1) {
       trace.push(surviving.size);
       continue;
     }
 
-    let chosen: CluePickerProbe | null = null;
+    let chosen: SynthBlindProbeEntry | null = null;
     if (opener === 'nextBestClue') {
-      const candObjs = Array.from(surviving).map((id) => ({ id }));
-      const picked = nextBestClue({ candidates: candObjs, probes: eligible });
-      chosen = picked.pick ? (eligible.find((p) => p.id === picked.pick!.probeId) ?? null) : null;
-    } else if (opener === 'inOrder') {
-      chosen = eligible[0];
+      const cands = puzzle.candidates.filter((c) => surviving.has(c.id));
+      const picked = nextBestClue({ candidates: cands, probes: eligible.map((e) => e.probe) });
+      chosen = picked.pick ? (eligible.find((e) => e.probe.id === picked.pick!.probeId) ?? null) : null;
+    } else if (opener === 'inOrder' || opener === 'pickerOff') {
+      // Fair ablation: first-unopened in shuffled clue order (no rigged tail index)
+      chosen = eligible[0]!;
     } else if (opener === 'mostConnected') {
       chosen = [...eligible].sort(
-        (a, b) => (b.degreeHint ?? 0) - (a.degreeHint ?? 0) || compareCodeUnit(a.id, b.id),
-      )[0];
-    } else if (opener === 'random') {
-      chosen = eligible[rng.int(eligible.length)];
+        (a, b) => (b.probe.degreeHint ?? 0) - (a.probe.degreeHint ?? 0) || compareCodeUnit(a.probe.id, b.probe.id),
+      )[0]!;
     } else {
-      // pickerOff ablation: deterministic index-tail / cost-blind fallback
-      chosen = eligible[eligible.length - 1];
+      chosen = eligible[rng.int(eligible.length)]!;
     }
 
-    if (chosen) applyProbe(chosen);
+    if (chosen) applyEntry(chosen);
     if (!surviving.has(puzzle.trueCandidateId)) truthPruned = true;
     trace.push(surviving.size);
   }
@@ -303,20 +507,18 @@ function simulateOpenerOnPuzzle(
 }
 
 /**
- * Runs Quillon's Build 4 Logic-Grid Clue Picker trial (20 dev + 10 sealed, 90% hidden clues, 5 probes)
- * across all 4 openers + ablation and evaluates against Cassius's Luck Meter.
+ * Pure-core blind CluePicker sanity suite on 20 shuffled dev worlds + 20 rewired control worlds
+ * (using fair `inOrder` ablation rather than rigged tail picks; repository Build 4 ZebraLogic trial runs in `@workspace/linguistics`).
  */
 export function runLogicGridCluePickerTrial(options: {
   readonly devCount?: number;
-  readonly sealedCount?: number;
   readonly probeBudget?: number;
 } = {}): LogicGridCluePickerTrialReport {
   const devCount = options.devCount ?? 20;
-  const sealedCount = options.sealedCount ?? 10;
   const probeBudget = options.probeBudget ?? 5;
   const openers: readonly ClueOpenerKind[] = ['nextBestClue', 'random', 'inOrder', 'mostConnected', 'pickerOff'];
 
-  const evalSet = (prefix: string, count: number) => {
+  const evalSet = (prefix: string, count: number, rewireEdges: boolean) => {
     const traces: LogicGridPuzzleTrace[] = [];
     const pairs: LuckMeterWorldPair[] = [];
     let nextSolved = 0;
@@ -324,13 +526,13 @@ export function runLogicGridCluePickerTrial(options: {
 
     for (let i = 0; i < count; i += 1) {
       const id = `${prefix}-${String(i + 1).padStart(2, '0')}`;
-      const puzzle = buildSeededLogicGridPuzzle(id, `trial-${prefix}-${i + 1}`);
+      const puzzle = buildBlindAttributePuzzle(id, `blind-${prefix}-${i + 1}`, { rewireEdges });
       const candidatesLeftByOpener = Object.create(null) as Record<ClueOpenerKind, readonly number[]>;
       const solvedByOpener = Object.create(null) as Record<ClueOpenerKind, boolean>;
       let anyTruthPruned = false;
 
       for (const op of openers) {
-        const res = simulateOpenerOnPuzzle(puzzle, op, probeBudget, `${id}:${op}`);
+        const res = simulateBlindOpener(puzzle, op, probeBudget, `${id}:${op}`);
         candidatesLeftByOpener[op] = res.trace;
         solvedByOpener[op] = res.solved;
         if (res.truthPruned) anyTruthPruned = true;
@@ -338,11 +540,11 @@ export function runLogicGridCluePickerTrial(options: {
       if (solvedByOpener.nextBestClue) nextSolved += 1;
       if (solvedByOpener.pickerOff) offSolved += 1;
 
-      const candRem = candidatesLeftByOpener.nextBestClue[candidatesLeftByOpener.nextBestClue.length - 1];
+      const candRem = candidatesLeftByOpener.nextBestClue[candidatesLeftByOpener.nextBestClue.length - 1]!;
       const bestBaseRem = Math.min(
-        candidatesLeftByOpener.random[candidatesLeftByOpener.random.length - 1],
-        candidatesLeftByOpener.inOrder[candidatesLeftByOpener.inOrder.length - 1],
-        candidatesLeftByOpener.mostConnected[candidatesLeftByOpener.mostConnected.length - 1],
+        candidatesLeftByOpener.random[candidatesLeftByOpener.random.length - 1]!,
+        candidatesLeftByOpener.inOrder[candidatesLeftByOpener.inOrder.length - 1]!,
+        candidatesLeftByOpener.mostConnected[candidatesLeftByOpener.mostConnected.length - 1]!,
       );
       pairs.push({
         worldId: id,
@@ -356,7 +558,7 @@ export function runLogicGridCluePickerTrial(options: {
         puzzleId: id,
         trueCandidateId: puzzle.trueCandidateId,
         totalCandidates: puzzle.candidates.length,
-        totalHiddenProbes: puzzle.probes.filter((p) => !p.alreadyOpened).length,
+        totalHiddenProbes: puzzle.entries.filter((e) => !e.probe.alreadyOpened).length,
         candidatesLeftByOpener,
         solvedByOpener,
         truthPruned: anyTruthPruned,
@@ -365,35 +567,32 @@ export function runLogicGridCluePickerTrial(options: {
     return { traces, pairs, nextSolved, offSolved };
   };
 
-  const dev = evalSet('lg-dev', devCount);
-  const sealed = evalSet('lg-sealed', sealedCount);
+  const dev = evalSet('blind-dev', devCount, false);
+  const rewired = evalSet('blind-rewired', devCount, true);
 
   const luckMeter = evaluateLuckMeter({
     marks: {
-      buildId: 'build4-clue-picker',
-      minDevWins: Math.ceil(devCount * 0.7), // 14 / 20
+      buildId: 'core-blind-clue-picker',
+      minDevWins: Math.ceil(devCount * 0.7),
       devTotal: devCount,
-      minSealedWins: Math.ceil(sealedCount * 0.8), // 8 / 10
-      sealedTotal: sealedCount,
+      minSealedWins: 0,
+      sealedTotal: 0,
+      maxRewiredWins: Math.ceil(devCount * 0.7) - 1,
     },
     devWorlds: dev.pairs,
-    sealedWorlds: sealed.pairs,
+    sealedWorlds: [],
+    rewiredWorlds: rewired.pairs,
   });
 
-  const ablationClear =
-    dev.nextSolved > dev.offSolved && sealed.nextSolved > sealed.offSolved;
-  const passed = luckMeter.passed && ablationClear;
-
+  const ablationClear = dev.nextSolved > dev.offSolved;
   return {
     devTraces: dev.traces,
-    sealedTraces: sealed.traces,
     luckMeter,
     ablationWinMargin: {
       nextBestSolvedDev: dev.nextSolved,
       pickerOffSolvedDev: dev.offSolved,
-      nextBestSolvedSealed: sealed.nextSolved,
-      pickerOffSolvedSealed: sealed.offSolved,
+      nextBestSolvedRewired: rewired.nextSolved,
     },
-    passed,
+    passed: luckMeter.passed && ablationClear,
   };
 }

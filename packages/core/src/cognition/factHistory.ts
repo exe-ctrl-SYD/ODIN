@@ -121,6 +121,8 @@ export interface CombinedSourceEvidence {
   contradictingSources: string[];
   tbdObservationCount: number;
   hasNonModelSupport: boolean;
+  modelDisagreementCount: number;
+  modelContradictingSources: string[];
   competingValues: readonly string[];
 }
 
@@ -316,6 +318,8 @@ export function combineSourceEvidence(
       contradictingSources: [],
       tbdObservationCount,
       hasNonModelSupport: false,
+      modelDisagreementCount: 0,
+      modelContradictingSources: [],
       competingValues: [],
     };
   }
@@ -343,11 +347,16 @@ export function combineSourceEvidence(
   let hasNonModelContra = false;
   let highestContraTier: SourceTrustTier | null = null;
   const contradictingSources: string[] = [];
+  const modelContradictingSources: string[] = [];
 
   for (const item of dedupedContra.values()) {
     contradictingTiers[item.tier] += 1;
     contradictingSources.push(item.canonicalId);
-    if (item.tier !== 'model') hasNonModelContra = true;
+    if (item.tier === 'model') {
+      modelContradictingSources.push(item.canonicalId);
+    } else {
+      hasNonModelContra = true;
+    }
     if (!highestContraTier || SOURCE_TRUST_TIER_META[item.tier].rank > SOURCE_TRUST_TIER_META[highestContraTier].rank) {
       highestContraTier = item.tier;
     }
@@ -418,6 +427,8 @@ export function combineSourceEvidence(
     contradictingSources,
     tbdObservationCount,
     hasNonModelSupport,
+    modelDisagreementCount: modelContradictingSources.length,
+    modelContradictingSources,
     competingValues,
   };
 }

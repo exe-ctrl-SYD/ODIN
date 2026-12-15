@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CardBodyBlobStore,
+  ColanderPager,
   FRACTAL_WORKSPACE_TEMPLATES,
   appendCortexAuditEventsJsonl,
   appendVaultWalDelta,
@@ -62,6 +63,10 @@ import {
   resolveTemplateField,
 } from '../../../packages/core/dist/index.js';
 import { learnCompoundConceptLoop } from '../../../packages/linguistics/dist/index.js';
+import {
+  exportValkyrieScopeLessonsSnapshot,
+  hydrateValkyrieScopeLessons,
+} from '../../../packages/swarm/dist/index.js';
 import { listTaskCards } from '../taskRunner.mjs';
 import { runValkyrieConceptPass } from '../valkyrieConcepts.mjs';
 import {
@@ -700,7 +705,7 @@ export function collectCardBeliefSummary(card) {
   const dominantTier = rec ? rec.dominantTier : fallbackTier;
   const independentSourceCount = rec
     ? rec.independentSourceCount
-    : Math.max(1, cardSourceDocsList(card).length);
+    : (Number(card.fields?.independent_sources) || Math.max(1, cardSourceDocsList(card).length));
   const disputed = rec ? rec.disputed : String(card.fields?.status ?? '').toLowerCase() === 'disputed';
   const tierLabel = SOURCE_TRUST_TIER_META[dominantTier]?.label ?? dominantTier;
   const trustTag =
@@ -999,6 +1004,7 @@ export function persistPersonalVault() {
             version: 1,
             ymirAppliedDirectives: rt.state.ymirAppliedDirectives ?? [],
             conceptHabitOverlay: rt.state.conceptHabitOverlay?.exportSnapshot?.() ?? { offsets: {}, weightChangeLog: [] },
+            valkyrieScopeLessons: exportValkyrieScopeLessonsSnapshot(rt.state.engine),
           },
           null,
           2,
@@ -1162,6 +1168,9 @@ export function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexi
     });
   }
   rt.state.focalNuid = getFocalNuid(world);
+  if (rt.colanderMaxHotCards > 0 && world.cards.size > rt.colanderMaxHotCards) {
+    evictVaultToColander(rt.colanderMaxHotCards);
+  }
   syncSessionCoreDeltas();
   if (reindex) reindexWorldSemantics();
   if (saveVault) {
@@ -1393,6 +1402,9 @@ export function hydrateVaultFileIntoSession(vaultPath) {
       if (parsedLearn?.conceptHabitOverlay && rt.state.conceptHabitOverlay?.importSnapshot) {
         rt.state.conceptHabitOverlay.importSnapshot(parsedLearn.conceptHabitOverlay);
       }
+      if (parsedLearn?.valkyrieScopeLessons) {
+        hydrateValkyrieScopeLessons(rt.state.engine, parsedLearn.valkyrieScopeLessons);
+      }
     }
   } catch {
     // non-fatal learning state sidecar read
@@ -1578,6 +1590,38 @@ export function allocateNextNuid(world, worldCode, sig, title, creatorCode = 'SY
   return nuid;
 }
 
+export function getOrCreateColanderPager() {
+  const wsPaths = getActiveWorkspacePaths();
+  const coldPath = path.join(path.dirname(wsPaths.vaultPath), 'colander.cold.jsonl');
+  if (!rt.colanderPager || rt.colanderPager.pageFilePath !== path.resolve(coldPath)) {
+    rt.colanderPager = new ColanderPager(coldPath);
+  }
+  return rt.colanderPager;
+}
+
+export function evictVaultToColander(maxHotCards = 128) {
+  if (!rt.state?.engine) return { evictedCount: 0, hotCardCount: 0, coldCardCount: 0 };
+  const pager = getOrCreateColanderPager();
+  const focal = rt.state.focalNuid ? new Set([rt.state.focalNuid]) : undefined;
+  const res = pager.evictToColander(rt.state.engine, {
+    maxHotCards,
+    protectedNuids: focal,
+  });
+  rt.colanderStats = pager.getStatus(rt.state.engine);
+  return res;
+}
+
+export function pageInVaultFromColander(queryOrNuids, { includeOneHopNeighbors = true, maxRestore = 16 } = {}) {
+  if (!rt.state?.engine) return { restoredNuids: [], restoredLinkCount: 0 };
+  const pager = getOrCreateColanderPager();
+  const res = pager.pageInFromColander(rt.state.engine, queryOrNuids, {
+    includeOneHopNeighbors,
+    maxRestore,
+  });
+  rt.colanderStats = pager.getStatus(rt.state.engine);
+  return res;
+}
+
 export function findCardByRef(world, ref) {
   const clean = String(ref ?? '').trim();
   if (!clean) return null;
@@ -1593,6 +1637,24 @@ export function findCardByRef(world, ref) {
       (folded && foldEntityName(card.title) === folded)
     ) {
       return card;
+    }
+  }
+  const activeWorld = rt.state?.engine?.store?.getWorld?.('default');
+  if (world === activeWorld && rt.colanderPager && rt.colanderPager.getStatus(rt.state.engine).coldCards > 0) {
+    const paged = pageInVaultFromColander(clean, { includeOneHopNeighbors: true, maxRestore: 8 });
+    if (paged.restoredNuids.length > 0) {
+      for (const nuid of paged.restoredNuids) {
+        const restored = world.cards.get(nuid);
+        if (restored && !restored.deleted) {
+          if (
+            restored.nuid.toLowerCase() === low ||
+            restored.title.trim().toLowerCase() === low ||
+            (folded && foldEntityName(restored.title) === folded)
+          ) {
+            return restored;
+          }
+        }
+      }
     }
   }
   return null;
