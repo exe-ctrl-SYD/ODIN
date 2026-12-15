@@ -254,3 +254,8 @@ export function fxSoftmaxMilli(inputs: readonly number[]): {
   milli[inputs.length - 1] = 1000 - running;
   return { exps, sum, milli };
 }
+
+/** Locale-independent UTF-16 code-unit string comparator for deterministic tie-breaking across OS locales. */
+export function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}

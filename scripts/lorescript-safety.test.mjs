@@ -19,6 +19,7 @@ import {
   parseAndEvaluate,
   parseAndEvaluateInteger,
   parseMathExpression,
+  planGoal,
   planLoreScriptCanonCommit,
   speculativeForkMayMerge,
   validateMathExpression,
@@ -253,4 +254,35 @@ test('mathParser throws explicitly on undeclared variables while syntax-only val
   assert.equal(res.value, null);
   assert.match(String(res.error ?? ''), /Undeclared variable/i);
   assert.doesNotThrow(() => validateMathExpression('Missing + 1'));
+});
+
+test('Blocker 3: compileLoreScriptProgram emits LS3131 on malformed UIDs without throwing and planGoal breaks ties by code-unit', () => {
+  const badUidDraft = compileLoreScriptProgram('@CHA:[Alice] (|uid: "BAD-UID"|)');
+  assert.ok(
+    badUidDraft.conformance.diagnostics.some((d) => d.code === 'LS3131' && d.severity === 'error'),
+    'Expected LS3131 error diagnostic for malformed explicit uid facet',
+  );
+  const badUidProg = compileLoreScriptProgram('@CHA:[Alice] (|uid: "BAD-UID"|)', { compileMode: 'strict' });
+  assert.equal(badUidProg.ok, false);
+
+  const badRegProg = compileLoreScriptProgram('---\nworld: "!"\n---\n@ZZZZ:[Alice]', { compileMode: 'strict' });
+  assert.equal(badRegProg.ok, false);
+  assert.ok(
+    badRegProg.conformance.diagnostics.some((d) => d.code === 'LS3131' && d.severity === 'error'),
+    'Expected LS3131 error diagnostic when provisional NUID derivation fails',
+  );
+
+  const res = planGoal({
+    entityId: 'agent',
+    cycle: { contractVersion: 1, id: 'c1', index: 1, seed: 1, elapsedMs: 0 },
+    facts: { done: false },
+    goal: { id: 'finish', desiredFacts: [{ fact: 'done', operator: 'equals', value: true }] },
+    actions: [
+      { id: 'a_act', cost: 1, preconditions: [], effects: [{ fact: 'done', operation: 'set', value: true }] },
+      { id: 'B_act', cost: 1, preconditions: [], effects: [{ fact: 'done', operation: 'set', value: true }] },
+      { id: 'A_act', cost: 1, preconditions: [], effects: [{ fact: 'done', operation: 'set', value: true }] },
+    ],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.plan.steps[0]?.actionId, 'A_act');
 });

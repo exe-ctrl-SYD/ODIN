@@ -8,6 +8,7 @@ import {
   inferSemanticRelationVerb,
   type EntityVerbRole,
 } from '../cards/sigClassifier';
+import { compareCodeUnit } from '../kernel/fixedMath';
 import { getDefaultTemplateForSig, listTemplateFields } from '../cards/templateRegistry';
 import { isLexicalConceptCard, isReservedSigOrSystemRef, isSystemProtectedCard } from '../knowledge/huginn/systemBoundaryGuard';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord } from '../persistence/store';
@@ -755,7 +756,7 @@ export function reconcileCanon(input: ReconciliationInput): ReconciliationReport
 
     if (candidateMap.size === 0) continue;
     const bestEntry = Array.from(candidateMap.values()).sort(
-      (a, b) => b.score - a.score || a.target.id.localeCompare(b.target.id),
+      (a, b) => b.score - a.score || compareCodeUnit(a.target.id, b.target.id),
     )[0];
     const conf = Math.min(0.95, bestEntry.score);
     const parentLabel = s.hypernymId || defaultRootSynsetForPos(s.pos);
@@ -1432,7 +1433,7 @@ function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSig
     const bContra = b.kind === 'contradiction_flag' ? 1 : 0;
     if (bContra !== aContra) return bContra - aContra;
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-    return a.id.localeCompare(b.id);
+    return compareCodeUnit(a.id, b.id);
   });
 
   const sliced = proposals.slice(0, maxProposals);

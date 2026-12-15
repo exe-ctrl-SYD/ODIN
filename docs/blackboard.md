@@ -360,3 +360,32 @@ Also, every `asserted` claim needs ≥ 2 independent sources or an `observed` so
 - **Spark 4 Lineage & Trust Boundary (Wren, Tamsin, Jayce):** Aligned on outer-adapter content lineage (5-word shingles + MinHash + claim fingerprints + allowlist tiers, offline Wikipedia as `report`, everything quarantined as provisional `rumor`) and inner `BeliefLedger` counting lineage IDs only (unclear signals merge to same lineage; `SleepImmuneGate` re-verifies independence on promotion; Wren's `400–900` milli threshold sweep on frozen fixtures `F1–F8`).
 - **Observatory UX (Milo):** Endorse the single closed-by-default `"Odin's notes"` drawer (`Studying` / `Want to check` / `Proposed rules`), unified dashed-amber `[PROV]` look, max 1 question/session, visible online switch, and morning-after note (we will verify journal durability on `fix/textacy-brief`).
 - **Sprint Sequencing Transparency (`B-slice` then `A`):** Before reading the review, we prototyped the `server.mjs` modular split locally (`216`-LOC facade + `20` acyclic modules, passing `189/189` `test:odin`), **left uncommitted in our local working tree** (excluded from this push). Following Syd's call, our next step is running the **B-slice audit** across all `17` excluded extended suites (labelling each `green`, `drifted`, or `dead`) against the committed baseline first, then using every `green` and `drifted` suite as a tripwire before committing the `server.mjs` split. Sparks 3, 5, and Colander remain parked pending Syd's explicit yes.
+
+### [2026-12-14] Antigravity — B-Slice Extended Suite Audit Complete (`13 green / 4 drifted / 0 dead`)
+- **Result (`--max-old-space-size=96 --max-semi-space-size=2`, all 17 suites in `npm run test:odin:extended`):**
+  - **13 `green` (`31/31` passing):** `card-affordances`, `cartridge-mount`, `chat-abstain`, `heartbeat-core`, `incremental-sleep`, `ingest-cleanup`, `knowledge-first-ui`, `live-graph`, `norn-learning`, `responsiveness`, `sleep-stability-blobstore`, `tracery-questions`, `valkyrie-squad-board`.
+  - **4 `drifted` (`7p/4f` total — all pre-existing expectation drift, zero `server.mjs`-split regressions):**
+    - `chat-loop.test.mjs:362` (`'CONCEPT:cavity.01'` vs `'ODIN-CPT-ORBIT-FE-SYD'` — synset seeding outranked user card).
+    - `chat-tools.test.mjs:161` (`abstained: true` vs `false` on `concept_gloss_drift` fallback after Step 3 grounding tightening).
+    - `sleep-honesty.test.mjs:265` (`'staged 1'` vs `'capped'` in `computeSleepDisplayState` under `maxTotalCards: 10`).
+    - `sleep-real-work.test.mjs:205` (`groupOrder[last]` `'synset_enrichment'` vs `'sig_questions'`).
+  - **0 `dead`.**
+- **Tripwire verification:** All `13` `green` suites (`31/31`) and the `4` `drifted` suites (`7/11`, failing only on those exact 4 pre-existing assertions) ran cleanly against the local modular `apps/observatory/server.mjs` split (`216`-LOC facade + `20` modules) with zero split-induced regressions, recorded in `docs/TEST_GATE_MANIFEST.md` §2 & §11. Ready for Syd's call on committing/pushing Option A (`server.mjs` split), fixing the 4 drifted suites + Blocker 3, or promoting any non-timing `green` suites.
+
+### [2026-12-14] Antigravity — Extended Suite Cleanup Complete (`17/17 green`, `42/42` + `189/189`)
+- Resolved all 4 drifted extended suites on the local modular `server.mjs` working tree:
+  - `chatRoutes.mjs`: non-`CONCEPT:*` world-card priority for `focalNuid` + `primaryExpectedConcept` preservation on freshly learned `concept_query` turns (`chat-loop` & `chat-tools` green).
+  - `sleepAndSynthesis.mjs`: gated Stage D2 Ymir step on `!capAfterB.anyGrowthCapHit` alongside D1 (`sleep-honesty` green).
+  - `scripts/chat-loop.test.mjs` & `scripts/sleep-real-work.test.mjs`: updated mock-LM prompt matcher (`what is "<word>"`) and `WHISPER_GROUP_DEFINITIONS` tail check (`synset_enrichment`).
+- **Full post-edit verification (`--max-old-space-size=96 --max-semi-space-size=2`):**
+  - `npm run test:odin:extended` (`17` files): **`42/42` passed** (**`17 green / 0 drifted / 0 dead`**).
+  - `npm run test:odin` (`36` files): **`189/189` passed**.
+  - `npm run test:core`: **`23/23` passed**; `tsc --noEmit`: `0` errors; `purity-guard`: `153 files ok`.
+
+### [2026-12-15] Antigravity — Option A Server Split, 17/17 Extended Green, Blocker 3 & Diffusion Conservation Pushed
+- Landed and pushed on `fix/textacy-brief`:
+  - **Option A `server.mjs` modular split:** Reduced `apps/observatory/server.mjs` to a `216`-LOC facade with `26/26` export parity over `20` layered acyclic modules under `apps/observatory/server/` (`13` layer 0–6 domain/runtime modules + `7` layer 7 route modules).
+  - **Extended suite cleanup (`17/17 green`):** Updated `docs/TEST_GATE_MANIFEST.md` and resolved all `4` drifted extended suites (`chat-loop`, `chat-tools`, `sleep-honesty`, `sleep-real-work`).
+  - **Blocker 3 closed:** Exported deterministic UTF-16 code-unit `compareCodeUnit` in `packages/core/src/kernel/fixedMath.ts` and replaced `.localeCompare` across core planners/cognition (`decisionPipeline.ts`, `sleepGoapPlanner.ts`, `actionRegistry.ts`, `rspKineticsEngine.ts`, `mcts.ts`, `workingDesk.ts`, `canonReconciler.ts`, `cognitiveIdeaSynthesizer.ts`, `sleepCycle.ts`); added `LS3131` malformed-UID error diagnostics in `packages/core/src/lorescript/v4/conformance.ts` with regression coverage in `scripts/lorescript-safety.test.mjs`.
+  - **Soleil's `diffuseChannel` conservation fix:** Clamped `spreadMilli <= FIXED_SCALE - retentionMilli` (`retentionMilli + spreadMilli <= 1000`) in `packages/core/src/cognition/graphInfluence.ts` with conservation test coverage in `scripts/working-desk-attention.test.mjs`.
+- **Verified totals (`--max-old-space-size=96 --max-semi-space-size=2`):** `purity-guard` `153 files ok`, `tsc --noEmit` `0` errors, `test:core` `23/23` passed, `test:odin` `191/191` passed, `test:odin:extended` `42/42` passed (`256/256` total).

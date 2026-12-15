@@ -8,12 +8,16 @@ import {
   MetacognitiveRspEngine,
   TBD_SENTINEL,
   attendWorkingDesk,
+  buildCsrFromWorld,
   createEngine,
+  createInfluenceFieldSet,
   defaultPermsForBoundaryState,
+  diffuseChannel,
   fxSoftmaxMilli,
   intCosineMilli,
   isqrt,
   projectCognitiveNodeForObserver,
+  seedChannel,
   softmaxBin,
 } from '../packages/core/dist/index.js';
 import { forkSpeculativeBranch } from '../packages/swarm/dist/index.js';
@@ -214,4 +218,28 @@ test('3.4 Top-K Valkyrie fork slicing selects relevant target nodes on a 650-car
   assert.equal(forkWorld.cards.size, 50);
   assert.equal(forkWorld.cards.has('ODIN-PER-TARGET1-FE-SYD'), true);
   assert.equal(forkWorld.cards.has('ODIN-LOC-TARGET2-FE-SYD'), true);
+});
+
+test('3.5 diffuseChannel enforces mass conservation (retentionMilli + spreadMilli <= 1000)', () => {
+  const engine = createEngine();
+  engine.commands.yggdrasil.commit({
+    actor: 'creator:odin',
+    batchId: 'b-diffuse-conserve',
+    cards: [
+      { nuid: 'ODIN-LOC-A1-FE-SYD', title: 'Alpha', sig: 'LOC', type: 'LOC', content: 'node a' },
+      { nuid: 'ODIN-LOC-B1-FE-SYD', title: 'Beta', sig: 'LOC', type: 'LOC', content: 'node b' },
+    ],
+    links: [
+      { id: 'lnk-dc-1', sourceNuid: 'ODIN-LOC-A1-FE-SYD', targetNuid: 'ODIN-LOC-B1-FE-SYD', relationshipType: 'leads_to', direction: 'forward', axis: 'spatial' },
+    ],
+  });
+  const world = engine.store.getWorld('default');
+  const csr = buildCsrFromWorld(world);
+  const fields = createInfluenceFieldSet(csr.nodeCount);
+  const idxA = csr.nodeToId.get('ODIN-LOC-A1-FE-SYD') ?? 0;
+  seedChannel(fields, 'salience_attention', [{ nodeIdx: idxA, valueMilli: 1000 }]);
+  const before = Array.from(fields.channels.get('salience_attention')).reduce((s, v) => s + v, 0);
+  diffuseChannel(csr, fields, 'salience_attention', { retentionMilli: 750, spreadMilli: 500, iterations: 6 });
+  const after = Array.from(fields.channels.get('salience_attention')).reduce((s, v) => s + v, 0);
+  assert.ok(after <= before, `Expected conserved mass after=${after} <= before=${before}`);
 });

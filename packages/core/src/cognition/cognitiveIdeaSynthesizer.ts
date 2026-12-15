@@ -1,6 +1,7 @@
 // @target: /packages/core/src/cognition/cognitiveIdeaSynthesizer.ts [new file] | @lang: typescript | @theory: Neuro-Symbolic Dialectical & Associative Idea Synthesis
 // @intent: Pure in-house Odin cognitive synthesis engine that projects Box & Lid Cards, Yggdrasil Synsets, and Whispers into 7 native Epistemic Roles, discovers Convergent Bridges, Dialectical Tensions (antonym clashes), and Epistemic Closures in O(N), computes Binary Space Partitioning (BSP) cognitive tiling layouts, and emits LoreScript v5.0 synthesis scaffolds.
 
+import { compareCodeUnit } from '../kernel/fixedMath';
 import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWhisperRecord } from '../persistence/store';
 import {
@@ -509,7 +510,7 @@ export function discoverSynthesizableClusters(input: {
         priority: deg * 3 + hasTbd * 2 + wCnt * 2,
       };
     });
-    scored.sort((a, b) => b.priority - a.priority || a.card.nuid.localeCompare(b.card.nuid));
+    scored.sort((a, b) => b.priority - a.priority || compareCodeUnit(a.card.nuid, b.card.nuid));
     candidateCards = scored.slice(0, 120).map((s) => s.card);
   }
 
@@ -818,7 +819,7 @@ export function computeCognitiveBspTiling(
     id: it.id,
     weight: Math.max(0.5, Number.isFinite(it.weight) ? it.weight : 1),
   }));
-  clean.sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
+  clean.sort((a, b) => b.weight - a.weight || compareCodeUnit(a.id, b.id));
 
   const out: CognitiveBspTile[] = [];
 

@@ -1,7 +1,7 @@
 // @target: /packages/core/src/cognition/mcts.ts [new file] | @lang: typescript | @theory: Monte Carlo Tree Search (PUCT & SO-ISMCTS)
 // @intent: Provide deterministic flat-typed-array MCTS and Huginn-aware ISMCTS lookahead over FactArena checkpoints with zero JSON cloning.
 
-import { FIXED_SCALE } from '../kernel/fixedMath';
+import { FIXED_SCALE, compareCodeUnit } from '../kernel/fixedMath';
 import { splitMix64Draw } from '../rng/splitmix64';
 import {
   SIMULATION_CONTRACT_VERSION,
@@ -470,7 +470,7 @@ export function runMctsSearch(options: {
       (a, b) =>
         b.meanValueMilli - a.meanValueMilli ||
         b.visits - a.visits ||
-        a.actionSequence.join('>').localeCompare(b.actionSequence.join('>')),
+        compareCodeUnit(a.actionSequence.join('>'), b.actionSequence.join('>')),
     );
 
     const nuid = arena.symbols.getEntityName(entityId) ?? String(entityId);

@@ -1,6 +1,7 @@
 // @target: /packages/core/src/cognition/sleepCycle.ts [new file] | @lang: typescript | @theory: Sleep Consolidation, Complementary Learning Systems & Epistemic Hygiene
 // @intent: Pure CPU-first adaptive Sleep Cycle in @workspace/core implementing 5 consolidation jobs, immune gating, non-destructive cold storage, and compounding learning measurement under the 96 MB heap budget.
 
+import { compareCodeUnit } from '../kernel/fixedMath';
 import type { LoreEngineInstance } from '../api/createEngine';
 import {
   SOURCE_TRUST_TIER_META,
@@ -1189,7 +1190,7 @@ export function searchColdStorageCards(
     });
   }
 
-  hits.sort((a, b) => b.scoreMilli - a.scoreMilli || a.title.localeCompare(b.title));
+  hits.sort((a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.title, b.title));
   return hits.slice(0, maxHits);
 }
 
@@ -1782,7 +1783,7 @@ function findMultiWordConceptCandidates(
       });
     }
   }
-  out.sort((a, b) => b.occurrences - a.occurrences || a.title.localeCompare(b.title));
+  out.sort((a, b) => b.occurrences - a.occurrences || compareCodeUnit(a.title, b.title));
   return out;
 }
 
@@ -4224,7 +4225,7 @@ function defaultDeterministicGroundedAnswer(params: {
     (a, b) =>
       b.score - a.score ||
       parseConfidenceMilli(b.card) - parseConfidenceMilli(a.card) ||
-      a.card.title.localeCompare(b.card.title),
+      compareCodeUnit(a.card.title, b.card.title),
   );
 
   if (scored.length === 0) {

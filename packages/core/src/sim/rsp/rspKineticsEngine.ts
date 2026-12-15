@@ -11,6 +11,7 @@ import {
   type RspChemicalReactionRule,
   type RspReactionEvent,
 } from './types';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 import { RSP_ELEMENT_MAP, getRSPElement } from './elementCatalog';
 
 function hasOwnRsp(obj: object, key: string): boolean {
@@ -333,7 +334,7 @@ export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluation
     };
   });
 
-  ranked.sort((a, b) => b.kineticScore - a.kineticScore || a.tag.localeCompare(b.tag));
+  ranked.sort((a, b) => b.kineticScore - a.kineticScore || compareCodeUnit(a.tag, b.tag));
 
   const dominant = ranked[0];
   const equilibriumStress = calculateEquilibriumStress(allTraces, RSP_ELEMENT_MAP);

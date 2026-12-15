@@ -1,6 +1,7 @@
 // @target: /packages/core/src/sim/actionRegistry.ts [new file] | @lang: typescript | @theory: Automated Planning & Transfer Learning
 // @intent: Persistent, validated, permission-gated @ACT registry with dry-run approval, TypeScript extension hooks, outcome track records, and cross-skill failure/success transfer.
 
+import { compareCodeUnit } from '../kernel/fixedMath';
 import type { CoreCardRecord, CoreWorldState } from '../persistence/store';
 import {
   compileCardGoapActions,
@@ -929,7 +930,7 @@ export class ActionRegistry {
   public exportSnapshot(): ActionRegistrySnapshot {
     const actions = Array.from(this.records.values())
       .map(cloneRegisteredActionRecord)
-      .sort((a, b) => a.id.localeCompare(b.id));
+      .sort((a, b) => compareCodeUnit(a.id, b.id));
     return { version: 1, actions };
   }
 

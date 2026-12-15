@@ -294,7 +294,8 @@ export function diffuseChannel(
 ): { iterationsRun: number; maxDeltaMilli: number } {
   const iterations = Math.min(64, Math.max(1, Math.trunc(options.iterations ?? 8)));
   const retentionMilli = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(options.retentionMilli ?? 550)));
-  const spreadMilli = Math.max(0, Math.min(FIXED_SCALE, Math.trunc(options.spreadMilli ?? 420)));
+  const maxSpreadMilli = FIXED_SCALE - retentionMilli;
+  const spreadMilli = Math.max(0, Math.min(maxSpreadMilli, Math.trunc(options.spreadMilli ?? Math.min(420, maxSpreadMilli))));
   const n = Math.min(graph.nodeCount, fieldSet.nodeCount);
   const boundaryPermMilli = options.boundaryPermMilli;
 

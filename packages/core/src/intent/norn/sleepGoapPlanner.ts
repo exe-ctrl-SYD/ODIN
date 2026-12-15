@@ -13,6 +13,7 @@ import {
   type GoalDefinition,
   type SimulationCycle,
 } from '../../sim/contracts';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 import { planGoal } from '../../sim/decisionPipeline';
 
 export type SleepGoapJobKind =
@@ -321,7 +322,7 @@ export function planSleepConsolidationGoap(params: {
   if (planRes.ok) {
     exploredStates = planRes.plan.steps.length;
     const sortedSteps = [...planRes.plan.steps].sort(
-      (a, b) => a.cost - b.cost || a.actionId.localeCompare(b.actionId),
+      (a, b) => a.cost - b.cost || compareCodeUnit(a.actionId, b.actionId),
     );
     for (const step of sortedSteps) {
       plannedActionIds.push(step.actionId);

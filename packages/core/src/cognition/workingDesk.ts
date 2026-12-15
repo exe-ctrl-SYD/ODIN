@@ -3,6 +3,7 @@
 
 import {
   TBD_SENTINEL,
+  compareCodeUnit,
   fxSoftmaxMilli,
   intCosineMilli,
   isTbdSentinel,
@@ -292,6 +293,6 @@ export function selectTopKDeskNodes(
     scored.push({ card, scoreMilli, conceptKey });
   }
 
-  scored.sort((a, b) => b.scoreMilli - a.scoreMilli || a.card.nuid.localeCompare(b.card.nuid));
+  scored.sort((a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.card.nuid, b.card.nuid));
   return scored.slice(0, topK);
 }

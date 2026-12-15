@@ -3,7 +3,7 @@
 
 import { CATALOG_V2, getPresetBundle, resolveEntityField } from '../../cards/componentRegistry';
 import { getDefaultTemplateForSig, listTemplateFields } from '../../cards/templateRegistry';
-import { NexusRegistry, parseUID } from '../../cards/nuid';
+import { NexusRegistry, tryParseUID, validateUID } from '../../cards/nuid';
 import { evaluateRuleset, inspectLoreScriptVersion, unknownLoreScriptVersionError, type LoreScriptVersionMode } from '../loreScriptRuleset';
 import { parseLoreScript } from '../parseLoreScript';
 
@@ -708,8 +708,17 @@ export function analyzeLoreScriptDocument(
 
       if (uidFacetMatch) {
         assignedUid = uidFacetMatch[1].trim().toUpperCase();
-        const parsed = parseUID(assignedUid);
-        if (parsed && parsed.sigil !== sig) {
+        const validation = validateUID(assignedUid);
+        const parsed = validation.isValid ? tryParseUID(assignedUid) : null;
+        if (!validation.isValid || !parsed) {
+          diagnostics.push({
+            code: 'LS3131',
+            severity: 'error',
+            line: lineNum,
+            column: [...rawLine.slice(0, Math.max(0, rawLine.indexOf(assignedUid)))].length + 1,
+            message: `LS3131: Malformed UID "${assignedUid}": ${validation.errors.join('; ') || 'invalid NUID format'}.`,
+          });
+        } else if (parsed.sigil !== sig) {
           diagnostics.push({
             code: 'LS3130',
             severity: 'error',
@@ -720,21 +729,32 @@ export function analyzeLoreScriptDocument(
         }
       } else {
         provisional = true;
-        assignedUid = nuidRegistry.register(worldCode, sig, name, creatorCode);
-        diagnostics.push({
-          code: 'LS3132',
-          severity: 'warning',
-          line: lineNum,
-          column: 1,
-          message: `LS3132: Derived provisional UID "${assignedUid}" for @${sig}:[${name}].`,
-        });
-        if (compileMode === 'strict') {
+        try {
+          assignedUid = nuidRegistry.register(worldCode, sig, name, creatorCode);
           diagnostics.push({
-            code: 'LS3133',
+            code: 'LS3132',
+            severity: 'warning',
+            line: lineNum,
+            column: 1,
+            message: `LS3132: Derived provisional UID "${assignedUid}" for @${sig}:[${name}].`,
+          });
+          if (compileMode === 'strict') {
+            diagnostics.push({
+              code: 'LS3133',
+              severity: 'error',
+              line: lineNum,
+              column: 1,
+              message: `LS3133: Missing explicit UID in strict mode for @${sig}:[${name}].`,
+            });
+          }
+        } catch (err) {
+          assignedUid = `INVALID-${sig}-L${lineNum}`;
+          diagnostics.push({
+            code: 'LS3131',
             severity: 'error',
             line: lineNum,
             column: 1,
-            message: `LS3133: Missing explicit UID in strict mode for @${sig}:[${name}].`,
+            message: `LS3131: Could not derive NUID for @${sig}:[${name}]: ${err instanceof Error ? err.message : String(err)}.`,
           });
         }
       }

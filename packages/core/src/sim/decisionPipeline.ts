@@ -1,7 +1,7 @@
 // @target: /packages/core/src/sim/decisionPipeline.ts [new file] | @lang: typescript | @theory: Deterministic Agent Simulation & Fixed-Point Utility AI
 // @intent: Score drives in fixed-point milli-units, select drives with deterministic tie-breaking, and plan GOAP goals.
 
-import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
+import { FIXED_SCALE, compareCodeUnit, isTbdSentinel } from '../kernel/fixedMath';
 import type { EventBus } from '../time/eventBus';
 import {
   SIMULATION_CONTRACT_VERSION,
@@ -188,7 +188,7 @@ export function selectDrive(
     if (rightMilli !== leftMilli) return rightMilli - leftMilli;
     const rankDifference =
       deterministicRank(seed, left.driveId) - deterministicRank(seed, right.driveId);
-    return rankDifference || left.driveId.localeCompare(right.driveId);
+    return rankDifference || compareCodeUnit(left.driveId, right.driveId);
   });
   return {
     selected: ranked[0] && Math.round(ranked[0].score * 1000) > 0 ? ranked[0] : null,
@@ -248,7 +248,7 @@ export function planGoal(options: {
 
   const actionById = new Map(options.actions.map((action) => [action.id, action]));
   const orderedActions = [...options.actions].sort(
-    (left, right) => left.cost - right.cost || left.id.localeCompare(right.id),
+    (left, right) => left.cost - right.cost || compareCodeUnit(left.id, right.id),
   );
   const searchLimit = Math.max(1, options.maxExploredStates ?? 1_000);
   const frontier: SearchNode[] = [{ facts, steps: [], cost: 0 }];
@@ -258,7 +258,7 @@ export function planGoal(options: {
   while (frontier.length > 0 && exploredStates < searchLimit) {
     frontier.sort(
       (left, right) =>
-        left.cost - right.cost || left.steps.join('>').localeCompare(right.steps.join('>')),
+        left.cost - right.cost || compareCodeUnit(left.steps.join('>'), right.steps.join('>')),
     );
     const current = frontier.shift()!;
     exploredStates += 1;
