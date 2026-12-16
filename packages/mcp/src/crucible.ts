@@ -81,12 +81,15 @@ export type CruciblePurgeScope = 'staging' | 'sidecars' | 'all';
 export interface OdinCrucibleOptions {
   workspaceDir: string;
   initialOptOut?: boolean;
+  /** When set, this process's on/off choice wins over a saved preference. */
+  explicitCaptureChoice?: boolean;
   maxMemoryStaging?: number;
 }
 
 export class OdinInwardCrucible {
   private workspaceDir: string;
   private optOut: boolean;
+  private readonly explicitCaptureChoice: boolean;
   private readonly processEnvForcedOptOut: boolean;
   private readonly maxMemoryStaging: number;
   private stagedSteps: CrucibleStepEvent[] = [];
@@ -113,6 +116,7 @@ export class OdinInwardCrucible {
 
   constructor(options: OdinCrucibleOptions) {
     this.workspaceDir = path.resolve(options.workspaceDir);
+    this.explicitCaptureChoice = Boolean(options.explicitCaptureChoice);
     this.processEnvForcedOptOut =
       process.env.ODIN_CRUCIBLE_OPT_OUT === '1' || process.env.ODIN_CRUCIBLE_OPT_OUT === 'true';
     this.maxMemoryStaging = Math.max(16, Math.min(512, options.maxMemoryStaging ?? 128));
@@ -155,13 +159,18 @@ export class OdinInwardCrucible {
       if (!fs.existsSync(this.configPath)) return;
       const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as {
         optOut?: boolean;
+        captureOptIn?: boolean;
         metrics?: Partial<SovereigntyWeaningMetrics>;
         calibrationSamples?: Array<{ statedMilli: number; hit: boolean }>;
       };
-      if (this.processEnvForcedOptOut) {
+      if (this.processEnvForcedOptOut || (this.explicitCaptureChoice && this.optOut)) {
         this.optOut = true;
-      } else if (typeof raw.optOut === 'boolean') {
-        this.optOut = raw.optOut;
+      } else if (this.explicitCaptureChoice && !this.optOut) {
+        this.optOut = false;
+      } else if (raw.captureOptIn === true) {
+        this.optOut = false;
+      } else if (raw.optOut === true) {
+        this.optOut = true;
       }
       if (raw.metrics && typeof raw.metrics === 'object') {
         this.metrics = {
@@ -197,6 +206,7 @@ export class OdinInwardCrucible {
             license: 'Apache-2.0',
             localOnlyAirGapped: true,
             optOut: this.isOptedOut(),
+            captureOptIn: !this.isOptedOut(),
             updatedAt: new Date().toISOString(),
             metrics: this.metrics,
             calibration: this.calibrationTally.getSnapshot(),

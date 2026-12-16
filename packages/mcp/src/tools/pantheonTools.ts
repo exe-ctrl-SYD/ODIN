@@ -1324,21 +1324,87 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!targetId) {
           return makeToolResult('Pass "batchId" (changeId or batchId) to undo.', { ok: false, error: 'missing_target_id' }, true);
         }
-        const matching = engine.queries.changes
-          .list({ worldId })
-          .filter((c) => c.changeId === targetId || c.batchId === targetId);
-        const idsToUndo = matching.length > 0 ? matching.map((c) => c.changeId).reverse() : [targetId];
-        const undone: string[] = [];
-        for (const cid of idsToUndo) {
-          const u = engine.commands.change.undo({ worldId, actor, targetId: cid, cascade: true });
-          if (u.ok) undone.push(...u.undoneChangeIds);
+        const byBatch = world.changes.filter((c) => c.batchId === targetId);
+        const byChange = world.changes.filter((c) => c.changeId === targetId);
+        if (byBatch.length === 0 && byChange.length > 1) {
+          const batchIds = Array.from(new Set(byChange.map((c) => c.batchId)));
+          return makeToolResult(
+            `Change number "${targetId}" is shared by ${byChange.length} canon changes (${batchIds.join(', ')}). Undo the batchId of the change you mean. Nothing was undone.`,
+            { ok: false, action: 'undo', targetId, error: 'ambiguous_change_id', batchIds },
+            true,
+          );
         }
+        const requested = byBatch.length > 0 ? byBatch : byChange;
+        if (requested.length === 0) {
+          return makeToolResult(
+            `No canon change is recorded for "${targetId}". Nothing was undone.`,
+            { ok: false, action: 'undo', targetId, error: 'not_found' },
+            true,
+          );
+        }
+        const activeRequested = requested.filter((c) => c.status === 'active');
+        if (activeRequested.length === 0) {
+          return makeToolResult(
+            `Change "${targetId}" is already undone.`,
+            { ok: false, action: 'undo', targetId, error: 'already_undone' },
+            true,
+          );
+        }
+        const liveBefore = new Set<string>();
+        for (const card of world.cards.values()) {
+          if (card && !card.deleted) liveBefore.add(card.nuid);
+        }
+        const mayRemove = new Set<string>();
+        for (const change of activeRequested) {
+          for (const cd of change.cardDiffs ?? []) {
+            if (!cd.existedBefore && cd.existedAfter) mayRemove.add(cd.nuid);
+          }
+        }
+        const u = engine.commands.change.undo({ worldId, actor, targetId, cascade: true });
+        const problems: string[] = [];
+        for (const change of activeRequested) {
+          if (change.status !== 'undone') {
+            problems.push(`still_active:${change.batchId}`);
+            continue;
+          }
+          for (const ld of change.linkDiffs ?? []) {
+            if (!ld.before && ld.linkId && world.links.some((l) => l.id === ld.linkId)) {
+              problems.push(`link_remains:${ld.linkId}`);
+            }
+          }
+          for (const cd of change.cardDiffs ?? []) {
+            if (!cd.existedBefore && cd.existedAfter) {
+              const card = world.cards.get(cd.nuid);
+              if (card && !card.deleted) problems.push(`card_remains:${cd.nuid}`);
+            }
+          }
+        }
+        for (const nuid of liveBefore) {
+          if (mayRemove.has(nuid)) continue;
+          const card = world.cards.get(nuid);
+          if (!card || card.deleted) problems.push(`unrelated_card_removed:${nuid}`);
+        }
+        const verified = u.ok && problems.length === 0;
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        if (!verified) {
+          return makeToolResult(
+            `Undo of "${targetId}" did not remove that batch. ${problems[0] ?? u.reason ?? 'the canon change is still active'}.`,
+            {
+              ok: false,
+              action: 'undo',
+              targetId,
+              error: 'undo_not_applied',
+              reason: u.reason,
+              problems,
+            },
+            true,
+          );
+        }
+        const undoneChangeIds = activeRequested.map((c) => c.changeId);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Undid ${undone.length} change(s) for "${targetId}"`,
-          { ok: undone.length > 0, action: 'undo', targetId, undoneChangeIds: undone },
-          undone.length === 0,
+          `@LORE_CONTEXT 1\n// Undid ${undoneChangeIds.length} change(s) for "${targetId}"`,
+          { ok: true, action: 'undo', targetId, undoneChangeIds },
         );
       }
 

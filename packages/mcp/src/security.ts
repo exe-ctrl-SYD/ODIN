@@ -15,6 +15,8 @@ export interface McpSecurityConfig {
   pinnedWorkspaceId?: string;
   profile: McpToolProfile;
   crucibleOptOut: boolean;
+  /** True when this process explicitly chose capture on or off (flag or override). */
+  crucibleCaptureExplicit: boolean;
 }
 
 const ROLE_CLEARANCE_RANK: Readonly<Record<ObserverRole, number>> = {
@@ -45,7 +47,7 @@ export function createSecurityConfigFromEnv(overrides: Partial<McpSecurityConfig
   const defaultObserverRaw =
     overrides.defaultObserver ??
     process.env.ODIN_MCP_OBSERVER ??
-    (maxRole === 'creator' ? 'creator:odin' : `${maxRole}:mcp`);
+    (maxRole === 'creator' ? 'caller' : `${maxRole}:mcp`);
   const defaultObserver = sanitizeObserverForCeiling(defaultObserverRaw, maxRole);
   const readOnly =
     overrides.readOnly ??
@@ -65,9 +67,22 @@ export function createSecurityConfigFromEnv(overrides: Partial<McpSecurityConfig
     .trim()
     .toLowerCase();
   const profile: McpToolProfile = rawProfile === 'lite' ? 'lite' : 'full';
-  const crucibleOptOut =
-    overrides.crucibleOptOut ??
-    (process.env.ODIN_CRUCIBLE_OPT_OUT === '1' || process.env.ODIN_CRUCIBLE_OPT_OUT === 'true');
+  const envOptOut =
+    process.env.ODIN_CRUCIBLE_OPT_OUT === '1' || process.env.ODIN_CRUCIBLE_OPT_OUT === 'true';
+  const envOptIn =
+    process.env.ODIN_CRUCIBLE_OPT_IN === '1' || process.env.ODIN_CRUCIBLE_OPT_IN === 'true';
+  let crucibleOptOut = true;
+  let crucibleCaptureExplicit = false;
+  if (envOptOut) {
+    crucibleOptOut = true;
+    crucibleCaptureExplicit = true;
+  } else if (overrides.crucibleOptOut !== undefined) {
+    crucibleOptOut = Boolean(overrides.crucibleOptOut);
+    crucibleCaptureExplicit = true;
+  } else if (envOptIn) {
+    crucibleOptOut = false;
+    crucibleCaptureExplicit = true;
+  }
 
   return {
     defaultObserver,
@@ -77,6 +92,7 @@ export function createSecurityConfigFromEnv(overrides: Partial<McpSecurityConfig
     ...(pinnedWorkspaceId ? { pinnedWorkspaceId } : {}),
     profile,
     crucibleOptOut,
+    crucibleCaptureExplicit,
   };
 }
 
@@ -88,7 +104,7 @@ function isPrivilegedObserverString(observer: string): boolean {
 export function sanitizeObserverForCeiling(observer: string, effectiveRole: ObserverRole): string {
   const trimmed = String(observer ?? '').trim();
   if (!trimmed) {
-    return effectiveRole === 'creator' ? 'creator:odin' : `${effectiveRole}:mcp`;
+    return effectiveRole === 'creator' ? 'caller' : `${effectiveRole}:mcp`;
   }
   if (effectiveRole !== 'creator' && isPrivilegedObserverString(trimmed)) {
     const suffix = trimmed.includes(':') ? trimmed.split(':').slice(1).join(':') || 'mcp' : 'mcp';
@@ -154,6 +170,19 @@ export function resolveEffectiveObserver(
     actingForCreator: role === 'creator',
     clampedFromEscalation: clamped,
   };
+}
+
+/** Stdio may attach to a live Observatory whether or not training capture is on. */
+export function canAttachObservatoryMcpBridge(
+  security: McpSecurityConfig,
+  headlessOnly: boolean,
+): boolean {
+  return (
+    !headlessOnly &&
+    security.maxRole === 'creator' &&
+    !security.readOnly &&
+    security.profile === 'full'
+  );
 }
 
 export function canDirectlyCommitCanon(role: ObserverRole, readOnly: boolean): boolean {

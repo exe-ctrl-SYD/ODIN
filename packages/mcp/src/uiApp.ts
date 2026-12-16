@@ -164,12 +164,12 @@ export function renderHlidskjalfMcpAppHtml(): string {
       <div id="crucibleStats" class="muted" style="margin-top:8px"></div>
     </div>
     <div class="card">
-      <h4>Apache-2.0 Data Sovereignty &amp; Training Opt-Out</h4>
+      <h4>Apache-2.0 Data Sovereignty &amp; Training Capture</h4>
       <p class="muted" style="margin:4px 0 8px 0">
         100% air-gapped local disk only. Exported Refinery v2 trajectories mask real names into git-ignored local sidecars and quarantine shadow/sealed facts.
       </p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <span id="optOutStatus" class="pill ok">Crucible: Active</span>
+        <span id="optOutStatus" class="pill warn">Crucible: Off (capture is opt-in)</span>
         <button id="toggleOptOutBtn">Toggle Opt-Out</button>
         <button id="flushBtn">Flush Verified Episodes</button>
         <button id="purgeSidecarsBtn" class="danger-btn">Purge Local Sidecars</button>
@@ -298,7 +298,7 @@ export function renderHlidskjalfMcpAppHtml(): string {
         ' · DPO Pairs: ' + c.metrics.flushedDpoPairs +
         ' · Brier(milli): ' + c.brierScoreMilli;
       const badge = document.getElementById('optOutStatus');
-      badge.textContent = c.optOut ? 'Crucible: OPTED OUT (Zero Capture)' : 'Crucible: Active (Local Masked)';
+      badge.textContent = c.optOut ? 'Crucible: Off (capture is opt-in)' : 'Crucible: On (local capture)';
       badge.className = 'pill ' + (c.optOut ? 'warn' : 'ok');
     }
     reportHeight();

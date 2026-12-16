@@ -183,6 +183,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const crucible = new OdinInwardCrucible({
     workspaceDir: wsPaths.dir,
     initialOptOut: security.crucibleOptOut,
+    explicitCaptureChoice: security.crucibleCaptureExplicit,
   });
   const jobs = new OdinMcpJobManager();
   const mountedSpecialistOrgans = new Set<string>(
