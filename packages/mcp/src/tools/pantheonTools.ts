@@ -1,0 +1,2851 @@
+// @target: /packages/mcp/src/tools/pantheonTools.ts | @lang: typescript | @theory: Neuro-Cognitive Exocortex & Symbolic Tooling
+// @intent: Implement Odin MCP Pantheon tools #1-#7 (odin_huginn, odin_muninn, odin_mimir, odin_yggdrasil, odin_lorescript, odin_norn, odin_valkyrie) under Strict Box-and-Lid, Heimdall ceiling clamping, and Two-Stage Crucible flight recording.
+
+import fs from 'node:fs';
+import { z } from 'zod';
+import {
+  CognitiveSymbolTable,
+  FactArena,
+  LORESCRIPT_V5_GBNF_GRAMMAR,
+  buildDirectedGraphIndexFromCoreWorld,
+  buildOpCallGbnfGrammar,
+  compileAfferentSensoryFrame,
+  compileLoreScriptHtnTasks,
+  compileLoreScriptProgram,
+  compileUnifiedLoreScriptBundle,
+  createCoreDrives,
+  createMcpToolDispatcher,
+  evaluateLoreScript,
+  executeCatalogueOp,
+  executeLoreGraphQuery,
+  filterCardForObserver,
+  getDomainGeneralGapQuestion,
+  isLegacyTabletopQuestionText,
+  loadWorldIntoArena,
+  normalizeLexicalPos,
+  parseCognitiveLidQueryDirective,
+  parseLoreScriptQueryDirective,
+  planCoreNarrativeFromDrives,
+  planHtnTask,
+  validateLmProposalAgainstProprioception,
+  validateLoreScriptV5AgainstGbnf,
+  type ContextPurpose,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type CoreNodeBoundary,
+  type CoreWorldState,
+  type ObserverRole,
+  type OdinCatalogueOpName,
+} from '@workspace/core';
+import type { MountedCartridgeRecord } from '@workspace/core-store-json';
+import {
+  analyzeLargeProseInChunks,
+  computeCompressionMetrics,
+  estimateTokenCount,
+  extractCompoundConceptCandidates,
+} from '@workspace/linguistics';
+import {
+  brynhildrAuditConcept,
+  cherryPickBranchToCanon,
+  runHypothesisTournament,
+  runSpeculativeSwarm,
+  runValkyrieFork,
+  sigrunVerifyConcept,
+  type ConceptProposal,
+  type SubAgentStrategy,
+} from '@workspace/swarm';
+import {
+  ROOT_ANCHOR_NUID,
+  formatDirectionalLinkArrow,
+  getCardCategoryLabel,
+  getCardSummary,
+  getDefaultTemplateIdSafe,
+  inferCardSigSafe,
+  normalizeMcpAxis,
+  normalizeMcpDirection,
+  type OdinMcpSession,
+} from '../headlessSession';
+import type { McpToolDefinition, McpToolResult } from '../protocol';
+import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
+import { HLIDSKJALF_UI_URI } from '../uiApp';
+
+const SPECIALIST_TOOL_NAMES = [
+  'odin_yggdrasil',
+  'odin_lorescript',
+  'odin_norn',
+  'odin_valkyrie',
+  'odin_synthesis',
+  'odin_cortex',
+  'odin_crucible',
+] as const;
+
+function makeToolResult(
+  text: string,
+  structured: Record<string, unknown>,
+  isError = false,
+): McpToolResult {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: structured,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+const adjacencyCache = new WeakMap<
+  CoreWorldState,
+  {
+    linkCount: number;
+    cardCount: number;
+    out: Map<string, CoreLinkRecord[]>;
+    inc: Map<string, CoreLinkRecord[]>;
+    childrenByParent: Map<string, string[]>;
+  }
+>();
+
+export function getWorldAdjacencyIndex(world: CoreWorldState) {
+  const cached = adjacencyCache.get(world);
+  if (cached && cached.linkCount === world.links.length && cached.cardCount === world.cards.size) {
+    return cached;
+  }
+  const out = new Map<string, CoreLinkRecord[]>();
+  const inc = new Map<string, CoreLinkRecord[]>();
+  const childrenByParent = new Map<string, string[]>();
+
+  for (const l of world.links) {
+    let oList = out.get(l.sourceNuid);
+    if (!oList) {
+      oList = [];
+      out.set(l.sourceNuid, oList);
+    }
+    oList.push(l);
+
+    let iList = inc.get(l.targetNuid);
+    if (!iList) {
+      iList = [];
+      inc.set(l.targetNuid, iList);
+    }
+    iList.push(l);
+  }
+
+  for (const c of world.cards.values()) {
+    if (!c || c.deleted || !c.parentPlaceNuid) continue;
+    let pList = childrenByParent.get(c.parentPlaceNuid);
+    if (!pList) {
+      pList = [];
+      childrenByParent.set(c.parentPlaceNuid, pList);
+    }
+    pList.push(c.nuid);
+  }
+
+  const built = {
+    linkCount: world.links.length,
+    cardCount: world.cards.size,
+    out,
+    inc,
+    childrenByParent,
+  };
+  adjacencyCache.set(world, built);
+  return built;
+}
+
+function getVisibleCardCached(
+  world: CoreWorldState,
+  nuid: string,
+  observer: string,
+  role: ObserverRole,
+  cache: Map<string, CoreCardRecord | null>,
+): CoreCardRecord | null {
+  if (cache.has(nuid)) return cache.get(nuid) ?? null;
+  const raw = world.cards.get(nuid);
+  if (!raw || raw.deleted) {
+    cache.set(nuid, null);
+    return null;
+  }
+  const vis = filterCardForObserver(world, raw, { observer, role });
+  cache.set(nuid, vis);
+  return vis;
+}
+
+function formatLidSummaryLine(
+  session: OdinMcpSession,
+  card: CoreCardRecord,
+  observer: string,
+  role: ObserverRole,
+): {
+  line: string;
+  lid: Record<string, unknown>;
+} {
+  const world = session.getWorld();
+  const adj = getWorldAdjacencyIndex(world);
+  const visCache = new Map<string, CoreCardRecord | null>();
+  const lidView = session.extractCardLid(card, observer, role);
+  const edges: string[] = [];
+
+  for (const l of adj.out.get(card.nuid) ?? []) {
+    if (l.isSecret && role !== 'creator') continue;
+    const tgt = getVisibleCardCached(world, l.targetNuid, observer, role, visCache);
+    if (tgt) {
+      edges.push(formatDirectionalLinkArrow(card.title, l.relationshipType, tgt.title, l.direction));
+    }
+    if (edges.length >= 8) break;
+  }
+  if (edges.length < 8) {
+    for (const l of adj.inc.get(card.nuid) ?? []) {
+      if (l.isSecret && role !== 'creator') continue;
+      const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache);
+      if (src) {
+        edges.push(formatDirectionalLinkArrow(src.title, l.relationshipType, card.title, l.direction));
+      }
+      if (edges.length >= 8) break;
+    }
+  }
+
+  const boundaryState = card.boundary?.state ?? lidView.boundary?.state ?? 'open';
+  const tbdCount = Object.values(card.fields ?? {}).filter(
+    (v) => (typeof v === 'string' && v.includes('[TBD')) || (v && typeof v === 'object' && (v as { kind?: string }).kind === 'tbd'),
+  ).length;
+
+  const catLabel = getCardCategoryLabel(card);
+  const summary = getCardSummary(card);
+  const line = [
+    `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}`,
+    ...(summary ? [`  summary: ${summary.slice(0, 180)}`] : []),
+    ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}`] : []),
+  ].join('\n');
+
+  return {
+    line,
+    lid: {
+      nuid: card.nuid,
+      title: card.title,
+      sig: card.sig || card.type,
+      category: catLabel,
+      boundaryState,
+      tbdCount,
+      summary: summary.slice(0, 240),
+      pillars: {
+        identity: lidView.identity,
+        state: lidView.state,
+        boundary: lidView.boundary,
+        topology: lidView.topology,
+        kinetics: lidView.kinetics,
+      },
+      directionalEdges: edges,
+    },
+  };
+}
+
+export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinition[] {
+  // 1. ODIN_HUGINN — Strict Box & Lid + GraphWalks + Side-Pane UI Entrypoint
+  const huginnSchema = z.object({
+    action: z
+      .enum([
+        'lid',
+        'open',
+        'lookup',
+        'search',
+        'parents',
+        'children',
+        'bfs',
+        'path',
+        'relations',
+        'who_knows',
+        'compare',
+        'count',
+        'timeline',
+        'mount_organ',
+      ])
+      .optional()
+      .describe('Graph/Lid operation (defaults to "lid" vault overview when omitted). Use "open" to read paged Box prose/LoreScript.'),
+    entity: z.string().optional().describe('Target card title, alias, or NUID.'),
+    targetEntity: z.string().optional().describe('Destination card title/NUID for path or compare.'),
+    query: z.string().optional().describe('Search keyword, tag, or organ name for mount_organ.'),
+    axis: z
+      .string()
+      .optional()
+      .describe('Edge axis filter (spatial, causal, composition, taxonomic, epistemic, temporal, semantic; also accepts compositional, scope, associative).'),
+    directionMode: z
+      .enum(['both', 'outgoing', 'incoming'])
+      .optional()
+      .describe('Traversal direction filter (default "both" for bfs/path, "outgoing" for children, "incoming" for parents).'),
+    depth: z.number().int().min(1).max(8).optional().describe('Max hop depth for bfs/path (1-8).'),
+    limit: z.number().int().min(1).max(100).optional().describe('Max edges/nodes to include in text replies (default 25).'),
+    maxChars: z.number().int().min(128).max(32768).optional().describe('Max characters when opening a Box via action="open".'),
+    offsetChars: z.number().int().min(0).optional().describe('Character offset for paging large Box prose.'),
+    asObserver: z.string().optional().describe('Optional voluntary step-down observer ID (cannot escalate above server ceiling).'),
+    asRole: z.string().optional().describe('Optional voluntary step-down role (player, npc-agent, narrator, world-assistant, writing-assistant, creator).'),
+  });
+
+  const odinHuginn: McpToolDefinition<typeof huginnSchema> = {
+    name: 'odin_huginn',
+    title: 'Odin Huginn — GraphWalks & Box/Lid Inspector',
+    description:
+      'Navigate Odin graph topology and 5-pillar CognitiveNodeView Lids under Heimdall boundaries. Returns compact Lid summaries + directional >>rel>> edges by default; pass action="open" to read raw Box prose/LoreScript.',
+    schema: huginnSchema,
+    readOnlyHint: true,
+    organGroup: 'core',
+    _meta: {
+      ui: { resourceUri: HLIDSKJALF_UI_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Hlidskjalf Studio' },
+          { type: 'global', title: 'Odin Hlidskjalf' },
+        ],
+      },
+    },
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const action = args.action ?? 'lid';
+      const engine = session.getEngine();
+      const worldId = session.getWorldId();
+      const tbdCount = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (action === 'mount_organ') {
+        const requested = String(args.query ?? args.entity ?? 'all').trim().toLowerCase();
+        const mounted: string[] = [];
+        for (const name of SPECIALIST_TOOL_NAMES) {
+          if (requested === 'all' || name.includes(requested)) {
+            if (session.security.readOnly && name === 'odin_valkyrie') continue;
+            session.mountedSpecialistOrgans.add(name);
+            mounted.push(name);
+          }
+        }
+        rpcCtx.notifyToolsListChanged();
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}`,
+          { ok: true, action: 'mount_organ', mounted, activeOrgans: [...session.mountedSpecialistOrgans] },
+        );
+      }
+
+      if (action === 'lid') {
+        if (!args.entity) {
+          const visible = engine.queries.card
+            .list({ worldId, observer: eff.observer, role: eff.role })
+            .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+          const lids = visible.slice(0, 16).map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
+          const header = `@LORE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${tbdCount}`;
+          const text = [header, ...lids.map((x) => x.line)].join('\n');
+          return makeToolResult(text, {
+            ok: true,
+            action: 'lid',
+            workspaceId: session.getActiveWorkspaceId(),
+            effectiveRole: eff.role,
+            clampedFromEscalation: eff.clampedFromEscalation,
+            totalVisible: visible.length,
+            lids: lids.map((x) => x.lid),
+          });
+        }
+        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
+        if (!card) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action: 'lid', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
+        const formatted = formatLidSummaryLine(session, card, eff.observer, eff.role);
+        session.crucible.recordStep({
+          tool: 'odin_huginn',
+          action: 'lid',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `lid:${card.title}`,
+          targetLoreScriptV5: `@QUERY:lid("${card.title}")`,
+          citedNuids: [card.nuid],
+          tbdBefore: tbdCount,
+          tbdAfter: tbdCount,
+          rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+        });
+        return makeToolResult(`@LORE_CONTEXT 1\n${formatted.line}`, {
+          ok: true,
+          action: 'lid',
+          clampedFromEscalation: eff.clampedFromEscalation,
+          lid: formatted.lid,
+        });
+      }
+
+      if (action === 'open') {
+        if (!args.entity) {
+          return makeToolResult('Missing "entity" to open.', { ok: false, error: 'missing_entity' }, true);
+        }
+        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
+        if (!card) {
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'open',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `open:${args.entity}`,
+            targetLoreScriptV5: `@QUERY:open("${args.entity.replace(/"/g, '')}")`,
+            citedNuids: [],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: 'seal_leak',
+          });
+          return makeToolResult(
+            `[Heimdall Seal Gate] Cannot open Box "${args.entity}" — unknown or sealed for observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action: 'open', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
+        if (card.boundary?.state === 'sealed' && eff.role !== 'creator') {
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'open',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `open:${card.title}`,
+            targetLoreScriptV5: `@QUERY:open("${card.title.replace(/"/g, '')}")`,
+            citedNuids: [card.nuid],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: 'seal_leak',
+          });
+          return makeToolResult(
+            `[Heimdall Seal Gate] Container "${card.title}" (${card.nuid}) is SEALED to role "${eff.role}". Inspect its @LID instead.`,
+            { ok: false, action: 'open', error: 'sealed_boundary', nuid: card.nuid },
+            true,
+          );
+        }
+        const fullBody = session.readCardBoxContent(card);
+        const offset = Math.max(0, args.offsetChars ?? 0);
+        const maxChars = Math.max(128, Math.min(32768, args.maxChars ?? 4000));
+        const slice = fullBody.slice(offset, offset + maxChars);
+        const hasMore = offset + maxChars < fullBody.length;
+        const formattedLid = formatLidSummaryLine(session, card, eff.observer, eff.role);
+        const text = [
+          '@LORE_CONTEXT 1',
+          formattedLid.line,
+          `--- BOX [${offset}..${offset + slice.length} of ${fullBody.length} chars] ---`,
+          slice,
+          ...(hasMore ? [`// [Paged: pass offsetChars=${offset + slice.length} for next chunk]`] : []),
+        ].join('\n');
+        return makeToolResult(text, {
+          ok: true,
+          action: 'open',
+          nuid: card.nuid,
+          title: card.title,
+          fields: card.fields ?? {},
+          content: slice,
+          totalChars: fullBody.length,
+          offsetChars: offset,
+          hasMore,
+          lid: formattedLid.lid,
+        });
+      }
+
+      if (action === 'search') {
+        const q = String(args.query ?? args.entity ?? '').trim();
+        const hits = engine.queries.card
+          .search({
+            worldId,
+            query: q || undefined,
+            observer: eff.observer,
+            role: eff.role,
+          })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+          .slice(0, 12);
+        const lids = hits.map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
+        const text = [
+          `@LORE_CONTEXT 1\n// Search "${q}" -> ${hits.length} Lid(s) (pass action="open" for Box prose)`,
+          ...lids.map((l) => l.line),
+        ].join('\n');
+        return makeToolResult(text, {
+          ok: true,
+          action: 'search',
+          query: q,
+          count: hits.length,
+          lids: lids.map((l) => l.lid),
+        });
+      }
+
+      if (
+        action === 'relations' ||
+        action === 'parents' ||
+        action === 'children' ||
+        action === 'bfs' ||
+        action === 'path' ||
+        action === 'compare'
+      ) {
+        if (!args.entity) {
+          return makeToolResult(`Missing "entity" for ${action}.`, { ok: false, error: 'missing_entity' }, true);
+        }
+        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
+        if (!card) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action, error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
+
+        const world = session.getWorld();
+        const adj = getWorldAdjacencyIndex(world);
+        const visCache = new Map<string, CoreCardRecord | null>();
+        visCache.set(card.nuid, card);
+        const limit = args.limit ?? 25;
+        const axisFilter = args.axis?.trim() ? normalizeMcpAxis(args.axis) : null;
+        const matchesAxis = (l: CoreLinkRecord): boolean =>
+          !axisFilter || (l.axis ?? 'associative') === axisFilter;
+        const linkAllowed = (l: CoreLinkRecord): boolean =>
+          (!l.isSecret || eff.role === 'creator') && matchesAxis(l);
+
+        if (action === 'relations') {
+          const seenIds = new Set<string>();
+          const relEntries: Array<{
+            id: string;
+            sourceNuid: string;
+            targetNuid: string;
+            relationshipType: string;
+            axis: string;
+            direction: string;
+            arrow: string;
+          }> = [];
+
+          for (const l of [...(adj.out.get(card.nuid) ?? []), ...(adj.inc.get(card.nuid) ?? [])]) {
+            if (seenIds.has(l.id) || !linkAllowed(l)) continue;
+            seenIds.add(l.id);
+            const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+            const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+            if (!src || !tgt) continue;
+            relEntries.push({
+              id: l.id,
+              sourceNuid: src.nuid,
+              targetNuid: tgt.nuid,
+              relationshipType: l.relationshipType,
+              axis: l.axis ?? 'associative',
+              direction: l.direction ?? 'forward',
+              arrow: formatDirectionalLinkArrow(src.title, l.relationshipType, tgt.title, l.direction),
+            });
+          }
+
+          const shown = relEntries.slice(0, limit);
+          const more = relEntries.length > shown.length ? `\n// (+${relEntries.length - shown.length} more relations; pass limit= up to 100)` : '';
+          const text = [
+            `@LORE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}`,
+            ...shown.map((r) => `${r.arrow} [axis=${r.axis}]`),
+            ...(shown.length === 0 ? ['// (none)'] : []),
+          ].join('\n') + more;
+
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'relations',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `relations:${card.title}`,
+            targetLoreScriptV5: shown.slice(0, 6).map((r) => r.arrow).join('\n') || `// relations:${card.title}`,
+            citedNuids: [card.nuid],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+          });
+
+          return makeToolResult(text, {
+            ok: true,
+            action: 'relations',
+            totalRelations: relEntries.length,
+            relations: shown,
+            citedNuids: [card.nuid],
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
+        }
+
+        if (action === 'children') {
+          const childNodes: Array<{ nuid: string; title: string; sig: string; rel: string; axis: string; arrow: string }> = [];
+          const seenChild = new Set<string>();
+
+          for (const cNuid of adj.childrenByParent.get(card.nuid) ?? []) {
+            if (seenChild.has(cNuid)) continue;
+            const child = getVisibleCardCached(world, cNuid, eff.observer, eff.role, visCache);
+            if (!child) continue;
+            seenChild.add(child.nuid);
+            childNodes.push({
+              nuid: child.nuid,
+              title: child.title,
+              sig: child.sig || child.type,
+              rel: 'contains_place',
+              axis: 'spatial',
+              arrow: formatDirectionalLinkArrow(card.title, 'contains_place', child.title, 'forward'),
+            });
+          }
+
+          const outLinks = (adj.out.get(card.nuid) ?? []).filter(linkAllowed);
+          for (const l of outLinks) {
+            if (l.targetNuid === card.nuid || seenChild.has(l.targetNuid)) continue;
+            const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+            if (!tgt) continue;
+            seenChild.add(tgt.nuid);
+            childNodes.push({
+              nuid: tgt.nuid,
+              title: tgt.title,
+              sig: tgt.sig || tgt.type,
+              rel: l.relationshipType,
+              axis: l.axis ?? 'associative',
+              arrow: formatDirectionalLinkArrow(card.title, l.relationshipType, tgt.title, l.direction),
+            });
+          }
+
+          const shown = childNodes.slice(0, limit);
+          const more = childNodes.length > shown.length ? `\n// (+${childNodes.length - shown.length} more children)` : '';
+          const text = [
+            `@LORE_CONTEXT 1\n// children(${card.title}): ${childNodes.length} visible node(s)`,
+            ...shown.map((c) => `${c.arrow} (${c.nuid}) [${c.sig}] [axis=${c.axis}]`),
+            ...(shown.length === 0 ? ['// (no outgoing children or containment links)'] : []),
+          ].join('\n') + more;
+
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'children',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `children:${card.title}`,
+            targetLoreScriptV5: `@QUERY:children("${card.title.replace(/"/g, '')}")`,
+            citedNuids: [card.nuid, ...shown.map((c) => c.nuid)],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+          });
+
+          return makeToolResult(text, {
+            ok: true,
+            action: 'children',
+            totalChildren: childNodes.length,
+            children: shown,
+            citedNuids: [card.nuid, ...shown.map((c) => c.nuid)],
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
+        }
+
+        if (action === 'parents') {
+          const parentNodes: Array<{ nuid: string; title: string; sig: string; rel: string; axis: string; arrow: string }> = [];
+          const seenParent = new Set<string>();
+
+          if (card.parentPlaceNuid) {
+            const pCard = getVisibleCardCached(world, card.parentPlaceNuid, eff.observer, eff.role, visCache);
+            if (pCard) {
+              seenParent.add(pCard.nuid);
+              parentNodes.push({
+                nuid: pCard.nuid,
+                title: pCard.title,
+                sig: pCard.sig || pCard.type,
+                rel: 'contains_place',
+                axis: 'spatial',
+                arrow: formatDirectionalLinkArrow(pCard.title, 'contains_place', card.title, 'forward'),
+              });
+            }
+          }
+
+          for (const l of (adj.inc.get(card.nuid) ?? []).filter(linkAllowed)) {
+            if (l.sourceNuid === card.nuid || seenParent.has(l.sourceNuid)) continue;
+            const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+            if (!src) continue;
+            seenParent.add(src.nuid);
+            parentNodes.push({
+              nuid: src.nuid,
+              title: src.title,
+              sig: src.sig || src.type,
+              rel: l.relationshipType,
+              axis: l.axis ?? 'associative',
+              arrow: formatDirectionalLinkArrow(src.title, l.relationshipType, card.title, l.direction),
+            });
+          }
+
+          const shown = parentNodes.slice(0, limit);
+          const more = parentNodes.length > shown.length ? `\n// (+${parentNodes.length - shown.length} more parents)` : '';
+          const text = [
+            `@LORE_CONTEXT 1\n// parents(${card.title}): ${parentNodes.length} visible node(s)`,
+            ...shown.map((p) => `${p.arrow} (${p.nuid}) [${p.sig}] [axis=${p.axis}]`),
+            ...(shown.length === 0 ? ['// (no visible parent nodes)'] : []),
+          ].join('\n') + more;
+
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'parents',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `parents:${card.title}`,
+            targetLoreScriptV5: `@QUERY:parents("${card.title.replace(/"/g, '')}")`,
+            citedNuids: [card.nuid, ...shown.map((p) => p.nuid)],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+          });
+
+          return makeToolResult(text, {
+            ok: true,
+            action: 'parents',
+            totalParents: parentNodes.length,
+            parents: shown,
+            citedNuids: [card.nuid, ...shown.map((p) => p.nuid)],
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
+        }
+
+        if (action === 'bfs') {
+          const maxDepth = Math.max(1, Math.min(8, args.depth ?? 2));
+          const dirMode = args.directionMode ?? 'both';
+          const visited = new Set<string>([card.nuid]);
+          const queue: Array<{ nuid: string; depth: number }> = [{ nuid: card.nuid, depth: 0 }];
+          const discovered: Array<{ nuid: string; title: string; sig: string; depth: number; edgeArrow: string }> = [];
+
+          while (queue.length > 0 && discovered.length < limit * 2) {
+            const cur = queue.shift()!;
+            if (cur.depth >= maxDepth) continue;
+            const curCard = getVisibleCardCached(world, cur.nuid, eff.observer, eff.role, visCache);
+            if (!curCard) continue;
+
+            const allowRootHub = card.nuid === ROOT_ANCHOR_NUID;
+            const neighbors: Array<{ nextNuid: string; arrow: string }> = [];
+            if (dirMode === 'both' || dirMode === 'outgoing') {
+              for (const l of (adj.out.get(cur.nuid) ?? []).filter(linkAllowed)) {
+                if (!allowRootHub && l.targetNuid === ROOT_ANCHOR_NUID) continue;
+                const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+                if (tgt) {
+                  neighbors.push({
+                    nextNuid: tgt.nuid,
+                    arrow: formatDirectionalLinkArrow(curCard.title, l.relationshipType, tgt.title, l.direction),
+                  });
+                }
+              }
+            }
+            if (dirMode === 'both' || dirMode === 'incoming') {
+              for (const l of (adj.inc.get(cur.nuid) ?? []).filter(linkAllowed)) {
+                if (!allowRootHub && l.sourceNuid === ROOT_ANCHOR_NUID) continue;
+                const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+                if (src) {
+                  neighbors.push({
+                    nextNuid: src.nuid,
+                    arrow: formatDirectionalLinkArrow(src.title, l.relationshipType, curCard.title, l.direction),
+                  });
+                }
+              }
+            }
+
+            for (const nb of neighbors) {
+              if (visited.has(nb.nextNuid)) continue;
+              visited.add(nb.nextNuid);
+              const nextCard = getVisibleCardCached(world, nb.nextNuid, eff.observer, eff.role, visCache);
+              if (!nextCard) continue;
+              discovered.push({
+                nuid: nextCard.nuid,
+                title: nextCard.title,
+                sig: nextCard.sig || nextCard.type,
+                depth: cur.depth + 1,
+                edgeArrow: nb.arrow,
+              });
+              queue.push({ nuid: nextCard.nuid, depth: cur.depth + 1 });
+              if (discovered.length >= limit * 2) break;
+            }
+          }
+
+          const shown = discovered.slice(0, limit);
+          const more = discovered.length > shown.length ? `\n// (+${discovered.length - shown.length} more nodes reached)` : '';
+          const text = [
+            `@LORE_CONTEXT 1\n// bfs(${card.title}, depth=${maxDepth}, direction=${dirMode}): ${discovered.length} node(s)`,
+            ...shown.map((d) => `[hop=${d.depth}] ${d.edgeArrow} (${d.nuid}) [${d.sig}]`),
+            ...(shown.length === 0 ? ['// (isolated node — 0 visible neighbors)'] : []),
+          ].join('\n') + more;
+
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'bfs',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `bfs:${card.title}`,
+            targetLoreScriptV5: `@QUERY:bfs("${card.title.replace(/"/g, '')}", ${maxDepth})`,
+            citedNuids: [card.nuid, ...shown.map((d) => d.nuid)],
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+          });
+
+          return makeToolResult(text, {
+            ok: true,
+            action: 'bfs',
+            startNuid: card.nuid,
+            depth: maxDepth,
+            directionMode: dirMode,
+            totalNodes: discovered.length,
+            nodes: shown,
+            citedNuids: [card.nuid, ...shown.map((d) => d.nuid)],
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
+        }
+
+        if (action === 'path') {
+          const targetCard = args.targetEntity
+            ? session.findVisibleCardByRef(args.targetEntity, eff.observer, eff.role)
+            : null;
+          if (!targetCard) {
+            return makeToolResult(
+              `[Heimdall / Huginn] Path target "${args.targetEntity ?? ''}" not found or sealed to observer "${eff.observer}".`,
+              { ok: false, action: 'path', error: 'target_not_visible' },
+              true,
+            );
+          }
+          visCache.set(targetCard.nuid, targetCard);
+          const maxDepth = Math.max(2, Math.min(8, args.depth ?? 6));
+          const dirMode = args.directionMode ?? 'both';
+
+          const runShortestPath = (allowReverse: boolean): Array<{ fromNuid: string; toNuid: string; arrow: string }> | null => {
+            if (card.nuid === targetCard.nuid) return [];
+            const visited = new Set<string>([card.nuid]);
+            const parent = new Map<string, { prev: string; arrow: string }>();
+            const queue: Array<{ nuid: string; depth: number }> = [{ nuid: card.nuid, depth: 0 }];
+
+            while (queue.length > 0) {
+              const cur = queue.shift()!;
+              if (cur.depth >= maxDepth) continue;
+              const curCard = getVisibleCardCached(world, cur.nuid, eff.observer, eff.role, visCache);
+              if (!curCard) continue;
+
+              const allowRootHub = card.nuid === ROOT_ANCHOR_NUID || targetCard.nuid === ROOT_ANCHOR_NUID;
+              const steps: Array<{ nextNuid: string; arrow: string }> = [];
+              if (dirMode === 'both' || dirMode === 'outgoing') {
+                for (const l of (adj.out.get(cur.nuid) ?? []).filter(linkAllowed)) {
+                  if (!allowRootHub && l.targetNuid === ROOT_ANCHOR_NUID) continue;
+                  const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+                  if (tgt) {
+                    steps.push({
+                      nextNuid: tgt.nuid,
+                      arrow: formatDirectionalLinkArrow(curCard.title, l.relationshipType, tgt.title, l.direction),
+                    });
+                  }
+                }
+              }
+              if (allowReverse && (dirMode === 'both' || dirMode === 'incoming')) {
+                for (const l of (adj.inc.get(cur.nuid) ?? []).filter(linkAllowed)) {
+                  if (!allowRootHub && l.sourceNuid === ROOT_ANCHOR_NUID) continue;
+                  const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+                  if (src) {
+                    steps.push({
+                      nextNuid: src.nuid,
+                      arrow: formatDirectionalLinkArrow(src.title, l.relationshipType, curCard.title, l.direction),
+                    });
+                  }
+                }
+              }
+
+              for (const st of steps) {
+                if (visited.has(st.nextNuid)) continue;
+                visited.add(st.nextNuid);
+                parent.set(st.nextNuid, { prev: cur.nuid, arrow: st.arrow });
+                if (st.nextNuid === targetCard.nuid) {
+                  const chain: Array<{ fromNuid: string; toNuid: string; arrow: string }> = [];
+                  let cursor: string | undefined = targetCard.nuid;
+                  while (cursor && cursor !== card.nuid) {
+                    const p = parent.get(cursor);
+                    if (!p) break;
+                    chain.unshift({ fromNuid: p.prev, toNuid: cursor, arrow: p.arrow });
+                    cursor = p.prev;
+                  }
+                  return chain;
+                }
+                queue.push({ nuid: st.nextNuid, depth: cur.depth + 1 });
+              }
+            }
+            return null;
+          };
+
+          let chain = runShortestPath(dirMode === 'incoming');
+          let usedUndirectedBridge = false;
+          if (!chain && dirMode === 'both') {
+            chain = runShortestPath(true);
+            usedUndirectedBridge = Boolean(chain);
+          }
+
+          const citedNuids = [card.nuid, ...(chain ?? []).map((h) => h.toNuid)];
+          const text = chain
+            ? [
+                `@LORE_CONTEXT 1\n// path("${card.title}" -> "${targetCard.title}"): ${chain.length} hop(s)${usedUndirectedBridge ? ' (bidirectional traversal)' : ''}`,
+                ...chain.map((h, i) => `  ${i + 1}. ${h.arrow}`),
+              ].join('\n')
+            : `@LORE_CONTEXT 1\n// No visible path within ${maxDepth} hops between "${card.title}" and "${targetCard.title}".`;
+
+          session.crucible.recordStep({
+            tool: 'odin_huginn',
+            action: 'path',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `path:${card.title}->${targetCard.title}`,
+            targetLoreScriptV5: `@QUERY:path("${card.title.replace(/"/g, '')}", "${targetCard.title.replace(/"/g, '')}")`,
+            citedNuids,
+            tbdBefore: tbdCount,
+            tbdAfter: tbdCount,
+            rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+          });
+
+          return makeToolResult(text, {
+            ok: Boolean(chain),
+            action: 'path',
+            found: Boolean(chain),
+            hops: chain?.length ?? 0,
+            path: chain ?? [],
+            citedNuids,
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
+        }
+
+        // compare
+        const other = args.targetEntity
+          ? session.findVisibleCardByRef(args.targetEntity, eff.observer, eff.role)
+          : null;
+        if (!other) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Comparison target "${args.targetEntity ?? ''}" not found or sealed.`,
+            { ok: false, action: 'compare', error: 'target_not_visible' },
+            true,
+          );
+        }
+        const lidA = formatLidSummaryLine(session, card, eff.observer, eff.role);
+        const lidB = formatLidSummaryLine(session, other, eff.observer, eff.role);
+
+        const neighborsOf = (nuid: string): Set<string> => {
+          const s = new Set<string>();
+          for (const l of adj.out.get(nuid) ?? []) if (linkAllowed(l) && l.targetNuid !== ROOT_ANCHOR_NUID) s.add(l.targetNuid);
+          for (const l of adj.inc.get(nuid) ?? []) if (linkAllowed(l) && l.sourceNuid !== ROOT_ANCHOR_NUID) s.add(l.sourceNuid);
+          return s;
+        };
+        const nA = neighborsOf(card.nuid);
+        const nB = neighborsOf(other.nuid);
+        const sharedNeighborTitles: string[] = [];
+        for (const nid of nA) {
+          if (!nB.has(nid)) continue;
+          const nc = getVisibleCardCached(world, nid, eff.observer, eff.role, visCache);
+          if (nc) sharedNeighborTitles.push(nc.title);
+          if (sharedNeighborTitles.length >= 10) break;
+        }
+
+        const allKeys = Array.from(
+          new Set([...Object.keys(card.fields ?? {}), ...Object.keys(other.fields ?? {})]),
+        ).filter((k) => k !== 'mcp_provenance_actor');
+        const fieldLines = allKeys.slice(0, 12).map((k) => {
+          const va = card.fields?.[k] ?? '[TBD]';
+          const vb = other.fields?.[k] ?? '[TBD]';
+          return `  - ${k}: "${String(va).slice(0, 80)}"  vs  "${String(vb).slice(0, 80)}"`;
+        });
+
+        const text = [
+          `@LORE_CONTEXT 1\n// Compare [[${card.title}]] vs [[${other.title}]]`,
+          lidA.line,
+          lidB.line,
+          `// Shared Neighbors (${sharedNeighborTitles.length}): ${sharedNeighborTitles.join(', ') || 'none'}`,
+          ...(fieldLines.length > 0 ? ['// Field Comparison:', ...fieldLines] : []),
+        ].join('\n');
+
+        return makeToolResult(text, {
+          ok: true,
+          action: 'compare',
+          a: lidA.lid,
+          b: lidB.lid,
+          sharedNeighbors: sharedNeighborTitles,
+          citedNuids: [card.nuid, other.nuid],
+        });
+      }
+
+      const opRes = executeCatalogueOp(
+        engine,
+        worldId,
+        {
+          op: action as OdinCatalogueOpName,
+          entity: args.entity,
+          targetEntity: args.targetEntity,
+          axis: args.axis,
+          text: args.query,
+          depth: args.depth,
+        },
+        { observer: eff.observer, role: eff.role },
+      );
+
+      let textOut = `@LORE_CONTEXT 1\n${opRes.summary}`;
+      let lidAttachment: Record<string, unknown> | undefined;
+      if (action === 'lookup' && args.entity) {
+        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
+        if (card) {
+          const fl = formatLidSummaryLine(session, card, eff.observer, eff.role);
+          textOut = `@LORE_CONTEXT 1\n${fl.line}`;
+          lidAttachment = fl.lid;
+        }
+      }
+
+      const lsQuery = `// huginn:${action}`;
+
+      session.crucible.recordStep({
+        tool: 'odin_huginn',
+        action,
+        observer: eff.observer,
+        role: eff.role,
+        deterministicOrganSolved: true,
+        sourceText: `${action}:${args.entity ?? args.query ?? ''}`,
+        targetLoreScriptV5: lsQuery,
+        citedNuids: opRes.citedNuids,
+        tbdBefore: tbdCount,
+        tbdAfter: tbdCount,
+        rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
+      });
+
+      return makeToolResult(
+        textOut,
+        {
+          ok: opRes.ok,
+          action,
+          summary: opRes.summary,
+          citedNuids: opRes.citedNuids,
+          ...(lidAttachment ? { lid: lidAttachment } : { data: opRes.data }),
+          clampedFromEscalation: eff.clampedFromEscalation,
+        },
+        !opRes.ok,
+      );
+    },
+  };
+
+  // 2. ODIN_MUNINN — Token-Budgeted @LORE_CONTEXT 1 Horizon & Episodic Memory
+  const muninnSchema = z.object({
+    action: z
+      .enum(['context', 'recall', 'note', 'token_metrics'])
+      .default('context')
+      .describe('Compile @LORE_CONTEXT 1 horizon, recall episodic memories, record an episodic note, or measure token compression.'),
+    focalEntity: z.string().optional().describe('Focal card title or NUID for @LORE_CONTEXT 1 assembly or focal token_metrics.'),
+    prose: z.string().optional().describe('Raw prose text to measure directly in token_metrics.'),
+    query: z.string().optional().describe('Recall query or raw prose text for token_metrics comparison.'),
+    summary: z.string().optional().describe('Episodic memory summary when action="note".'),
+    purpose: z
+      .enum(['research', 'engineering', 'synthesis', 'analysis', 'writing', 'general', 'dialogue', 'combat', 'travel'])
+      .optional()
+      .describe('Domain-general context assembly purpose.'),
+    maxTokens: z.number().int().min(64).max(16384).optional().describe('Soft token budget cap for compiled @LORE_CONTEXT 1.'),
+    salience: z.number().int().min(0).max(1000).optional().describe('Memory salience (0-1000) for action="note".'),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinMuninn: McpToolDefinition<typeof muninnSchema> = {
+    name: 'odin_muninn',
+    title: 'Odin Muninn — Fractal @LORE_CONTEXT 1 Compiler',
+    description:
+      'Compile token-budgeted @LORE_CONTEXT 1 working horizons, recall or store observer-scoped episodic memories, and measure symbolic token compression vs raw prose.',
+    schema: muninnSchema,
+    readOnlyHint: false,
+    organGroup: 'core',
+    handler: (args) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const dispatcher = createMcpToolDispatcher(engine);
+      const worldId = session.getWorldId();
+
+      if (args.action === 'recall') {
+        const memories = dispatcher.memory_recall(
+          { worldId, observer: eff.observer, role: eff.role },
+          { query: args.query },
+        );
+        const list = Array.isArray(memories) ? memories.slice(0, 15) : [];
+        const lines = list.map((m) => `- [tick=${m.tick} sal=${m.salience}] ${m.summary}`);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Muninn episodic recall (${list.length})\n${lines.join('\n') || '// none'}`,
+          { ok: true, action: 'recall', count: list.length, memories: list },
+        );
+      }
+
+      if (args.action === 'note') {
+        if (session.security.readOnly) {
+          return makeToolResult('[Heimdall] Session is read-only; episodic memory writes are disabled.', { ok: false, error: 'read_only' }, true);
+        }
+        const summary = String(args.summary ?? args.query ?? '').trim();
+        if (!summary) {
+          return makeToolResult('Missing "summary" for episodic note.', { ok: false, error: 'missing_summary' }, true);
+        }
+        const subj = args.focalEntity
+          ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)?.nuid
+          : undefined;
+        const recorded = dispatcher.memory_note(
+          { worldId, observer: eff.observer, role: eff.role, actor: `mcp:${eff.observer}` },
+          { summary, subjectNuid: subj, salience: args.salience ?? 700 },
+        );
+        session.persistVault();
+        return makeToolResult(`@LORE_CONTEXT 1\n// Recorded episodic memory note for ${eff.observer}`, {
+          ok: true,
+          action: 'note',
+          recorded,
+        });
+      }
+
+      if (args.action === 'token_metrics' && (args.prose || args.query) && !args.focalEntity) {
+        const rawProse = String(args.prose ?? args.query ?? '').trim();
+        const analysis = analyzeLargeProseInChunks(rawProse, {
+          maxChunkChars: 12000,
+          lexicon: session.getLexicon(),
+        });
+        const compactLines: string[] = ['@LORE_CONTEXT 1'];
+        for (const chunk of analysis.nounChunks.slice(0, 16)) {
+          const title = String(chunk.head || chunk.text || '').trim();
+          if (title) compactLines.push(`@NODE [[${title}]] [${chunk.inferredSig || 'CPT'}]`);
+        }
+        for (const triple of analysis.svoTriples.slice(0, 24)) {
+          const rel = String(triple.verbLemma || triple.verb || 'relates_to')
+            .toLowerCase()
+            .replace(/[^a-z0-9_]+/g, '_');
+          compactLines.push(`[[${triple.subject}]]>>${rel}>>[[${triple.object}]]`);
+        }
+        if (compactLines.length === 1) {
+          compactLines.push(`// keyterms: ${analysis.keyterms.slice(0, 8).map((k) => k.term).join(', ') || 'none'}`);
+        }
+        const compiledLore = compactLines.join('\n');
+        const metrics = computeCompressionMetrics(rawProse, compiledLore, compiledLore);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Token Compression Metrics (measured supplied text: ${rawProse.length} chars)\n` +
+            `rawTokens=${metrics.rawTokens} compiledLoreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}% ratio=${metrics.compressionRatio.toFixed(2)}x\n` +
+            `--- COMPILED SAMPLE ---\n${compiledLore}`,
+          { ok: true, action: 'token_metrics', measuredInputText: true, metrics, compiledLore },
+        );
+      }
+
+      const focalCard = args.focalEntity
+        ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)
+        : engine.queries.card
+            .list({ worldId, observer: eff.observer, role: eff.role })
+            .find((c) => c.nuid !== ROOT_ANCHOR_NUID) ?? null;
+
+      if (!focalCard) {
+        return makeToolResult(
+          '@LORE_CONTEXT 1\n// Vault has no visible focal cards yet.',
+          { ok: true, action: args.action, loreContext: '@LORE_CONTEXT 1', estimatedTokens: 4 },
+        );
+      }
+
+      const mappedPurpose: ContextPurpose | undefined = args.purpose
+        ? ((['dialogue', 'combat', 'travel', 'writing'].includes(args.purpose)
+            ? args.purpose
+            : 'writing') as ContextPurpose)
+        : undefined;
+
+      const ctxRes = dispatcher.lore_context(
+        { worldId, observer: eff.observer, role: eff.role },
+        { nuid: focalCard.nuid, purpose: mappedPurpose },
+      );
+      const ctxUnknown = ctxRes as unknown as { text?: string };
+      let rawBlock =
+        typeof ctxRes === 'string'
+          ? ctxRes
+          : typeof ctxUnknown?.text === 'string'
+            ? ctxUnknown.text
+            : JSON.stringify(ctxRes, null, 2);
+
+      // Enrich @LORE_CONTEXT 1 with incoming & outgoing directional neighborhood edges + neighbor Lids
+      const world = session.getWorld();
+      const adj = getWorldAdjacencyIndex(world);
+      const visCache = new Map<string, CoreCardRecord | null>();
+      const incidentArrows: string[] = [];
+      const neighborCards: CoreCardRecord[] = [];
+      const seenEdge = new Set<string>();
+      const seenNb = new Set<string>([focalCard.nuid]);
+
+      for (const l of [...(adj.out.get(focalCard.nuid) ?? []), ...(adj.inc.get(focalCard.nuid) ?? [])]) {
+        if (seenEdge.has(l.id) || (l.isSecret && eff.role !== 'creator')) continue;
+        if (focalCard.nuid !== ROOT_ANCHOR_NUID && (l.sourceNuid === ROOT_ANCHOR_NUID || l.targetNuid === ROOT_ANCHOR_NUID)) continue;
+        seenEdge.add(l.id);
+        const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+        const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+        if (!src || !tgt) continue;
+        incidentArrows.push(`${formatDirectionalLinkArrow(src.title, l.relationshipType, tgt.title, l.direction)} [${l.axis ?? 'associative'}]`);
+        const other = src.nuid === focalCard.nuid ? tgt : src;
+        if (!seenNb.has(other.nuid)) {
+          seenNb.add(other.nuid);
+          neighborCards.push(other);
+        }
+        if (incidentArrows.length >= 24) break;
+      }
+
+      if (incidentArrows.length > 0) {
+        const nbLidLines = neighborCards
+          .slice(0, 12)
+          .map((nc) => `  @LID [[${nc.title}]] (${nc.nuid}) [${getCardCategoryLabel(nc)}]`);
+        rawBlock = [
+          rawBlock,
+          `--- DIRECTIONAL NEIGHBORHOOD (${incidentArrows.length} edge(s)) ---`,
+          ...incidentArrows,
+          ...(nbLidLines.length > 0 ? ['--- NEIGHBOR LIDS ---', ...nbLidLines] : []),
+        ].join('\n');
+      }
+
+      const maxTokens = args.maxTokens ?? 1200;
+      const charBudget = maxTokens * 4;
+      const clipped = rawBlock.length > charBudget ? `${rawBlock.slice(0, charBudget)}\n// [Muninn horizon clipped to ${maxTokens} token budget]` : rawBlock;
+      const estTokens = estimateTokenCount(clipped);
+
+      if (args.action === 'token_metrics') {
+        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard) ?? clipped;
+        const metrics = computeCompressionMetrics(rawProse, clipped, clipped);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
+          { ok: true, action: 'token_metrics', focalNuid: focalCard.nuid, metrics },
+        );
+      }
+
+      return makeToolResult(clipped, {
+        ok: true,
+        action: 'context',
+        focalNuid: focalCard.nuid,
+        focalTitle: focalCard.title,
+        edgeCountIncluded: incidentArrows.length,
+        estimatedTokens: estTokens,
+        maxTokens,
+      });
+    },
+  };
+
+  // 3. ODIN_MIMIR — Verified Undoable Canon Writes & Workspace Management
+  const mimirSchema = z.object({
+    action: z
+      .enum([
+        'upsert_card',
+        'link',
+        'set_boundary',
+        'undo',
+        'changes',
+        'workspaces',
+        'switch_workspace',
+        'mount_cartridge',
+      ])
+      .describe('Canon persistence, directional linking, boundary sealing, undo batchId, or workspace operation.'),
+    title: z.string().optional().describe('Card title for upsert_card or source card ref for link.'),
+    nuid: z.string().optional().describe('Existing card NUID (optional for upsert_card; resolves by title if omitted).'),
+    sig: z.string().optional().describe('Semantic SIG code (e.g. CPT, ENT, LOC, ORG, SYS, TSK).'),
+    summary: z.string().optional().describe('Concise Lid summary (<= 240 chars).'),
+    content: z.string().optional().describe('Box prose and/or LoreScript blocks. Validated for LS* diagnostics before commit.'),
+    fields: z.record(z.unknown()).optional().describe('Structured card fields (never coerce [TBD] to 0).'),
+    tags: z.array(z.string()).optional().describe('Card tags.'),
+    targetEntity: z.string().optional().describe('Target card title or NUID for link.'),
+    relation: z.string().optional().describe('Edge verb (e.g. causes, contains, depends_on, leads_to).'),
+    direction: z.enum(['forward', 'reverse', 'bidirectional']).optional().describe('>> (forward), << (reverse), or <<>> (bidirectional).'),
+    axis: z
+      .string()
+      .optional()
+      .describe('Edge axis (spatial, causal, composition, taxonomic, epistemic, temporal, semantic).'),
+    weightMilli: z.number().int().min(0).max(2000).optional().describe('Fixed-point edge weight in milli-units (default 1000).'),
+    boundaryState: z.enum(['open', 'sealed', 'isolated', 'breached', 'abstract']).optional(),
+    clearance: z.enum(['public', 'known-to-related', 'hidden', 'author-only']).optional(),
+    batchId: z.string().optional().describe('Undoable batchId (or changeId for action="undo").'),
+    workspaceId: z.string().optional().describe('Target workspace slug for switch_workspace.'),
+    cartridgePath: z.string().optional().describe('Path to read-only .cartridge.json file for mount_cartridge.'),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinMimir: McpToolDefinition<typeof mimirSchema> = {
+    name: 'odin_mimir',
+    title: 'Odin Mimir — Verified Canon Persistence & Undo',
+    description:
+      'Create/update Box & Lid cards (pre-validated by LoreScript compiler), wire directional >>rel>> / <<rel<< / <<rel>> links with axis & weightMilli, seal containers, undo by batchId, or inspect/switch workspaces.',
+    schema: mimirSchema,
+    readOnlyHint: false,
+    organGroup: 'core',
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+      const tbdBefore = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'workspaces') {
+        const list = session.listWorkspaces();
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Workspaces (${list.length}): ${list.map((w) => `${w.id}${w.active ? '*' : ''}`).join(', ')}`,
+          { ok: true, action: 'workspaces', activeWorkspaceId: session.getActiveWorkspaceId(), workspaces: list },
+        );
+      }
+
+      if (args.action === 'changes') {
+        const changes = engine.queries.changes.list({ worldId }).slice(-20);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Recent journal changes (${changes.length})\n` +
+            changes.map((c) => `- ${c.changeId} [${c.command}] batch=${c.batchId} status=${c.status}`).join('\n'),
+          { ok: true, action: 'changes', changes },
+        );
+      }
+
+      if (session.security.readOnly) {
+        return makeToolResult(
+          '[Heimdall Gate] MCP session is locked READ-ONLY; Mimir canon mutations are blocked.',
+          { ok: false, error: 'read_only_session' },
+          true,
+        );
+      }
+
+      if (args.action === 'switch_workspace') {
+        if (eff.role !== 'creator' || session.security.workspaceLocked) {
+          return makeToolResult(
+            '[Heimdall Gate] Workspace switching requires unlocked creator clearance.',
+            { ok: false, error: 'workspace_locked' },
+            true,
+          );
+        }
+        const wsManifest = session.switchWorkspace(String(args.workspaceId ?? 'default'));
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Switched active vault workspace to "${wsManifest.id}" (${wsManifest.name})`,
+          { ok: true, action: 'switch_workspace', manifest: wsManifest },
+        );
+      }
+
+      if (args.action === 'mount_cartridge') {
+        if (eff.role !== 'creator' || !args.cartridgePath) {
+          return makeToolResult('Mounting a cartridge requires creator role and "cartridgePath".', { ok: false, error: 'invalid_mount' }, true);
+        }
+        const parsed = JSON.parse(fs.readFileSync(args.cartridgePath, 'utf8')) as MountedCartridgeRecord;
+        session.getMountedCartridges().set(parsed);
+        return makeToolResult(`@LORE_CONTEXT 1\n// Mounted read-only cartridge "${parsed.id}"`, {
+          ok: true,
+          action: 'mount_cartridge',
+          cartridge: parsed,
+        });
+      }
+
+      if (!canDirectlyCommitCanon(eff.role, session.security.readOnly)) {
+        return makeToolResult(
+          `[Heimdall Gate] Role "${eff.role}" cannot directly mutate Mimir canon; run a speculative branch via odin_valkyrie instead.`,
+          { ok: false, error: 'insufficient_role_for_direct_write', role: eff.role },
+          true,
+        );
+      }
+
+      const batchId = args.batchId?.trim() || `mcp-batch-${world.tick + 1}-${world.changes.length + 1}`;
+      const actor = `mcp:${eff.observer}`;
+
+      if (args.action === 'undo') {
+        const targetId = String(args.batchId ?? args.nuid ?? '').trim();
+        if (!targetId) {
+          return makeToolResult('Pass "batchId" (changeId or batchId) to undo.', { ok: false, error: 'missing_target_id' }, true);
+        }
+        const matching = engine.queries.changes
+          .list({ worldId })
+          .filter((c) => c.changeId === targetId || c.batchId === targetId);
+        const idsToUndo = matching.length > 0 ? matching.map((c) => c.changeId).reverse() : [targetId];
+        const undone: string[] = [];
+        for (const cid of idsToUndo) {
+          const u = engine.commands.change.undo({ worldId, actor, targetId: cid, cascade: true });
+          if (u.ok) undone.push(...u.undoneChangeIds);
+        }
+        session.persistVault();
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Undid ${undone.length} change(s) for "${targetId}"`,
+          { ok: undone.length > 0, action: 'undo', targetId, undoneChangeIds: undone },
+          undone.length === 0,
+        );
+      }
+
+      if (args.action === 'upsert_card') {
+        const existing =
+          (args.nuid ? world.cards.get(args.nuid) : null) ??
+          (args.title ? session.findVisibleCardByRef(args.title, eff.observer, eff.role) : null);
+        const title = String(args.title ?? existing?.title ?? '').trim();
+        if (!title) {
+          return makeToolResult('Missing "title" for upsert_card.', { ok: false, error: 'missing_title' }, true);
+        }
+
+        if (typeof args.content === 'string' && args.content.trim()) {
+          const rulesetEval = evaluateLoreScript(args.content);
+          const hardErrors = rulesetEval.errors ?? [];
+          if (hardErrors.length > 0) {
+            const diagText = hardErrors.map((e) => `${e.type}: ${e.message}`).join('; ');
+            session.crucible.recordStep({
+              tool: 'odin_mimir',
+              action: 'upsert_card',
+              observer: eff.observer,
+              role: eff.role,
+              deterministicOrganSolved: false,
+              sourceText: `upsert:${title}`,
+              targetLoreScriptV5: args.content,
+              citedNuids: existing ? [existing.nuid] : [],
+              tbdBefore,
+              tbdAfter: tbdBefore,
+              rejectReason: 'gbnf_invalid',
+            });
+            return makeToolResult(
+              `[Mimir LoreScript Gate Rejected] ${diagText}`,
+              { ok: false, action: 'upsert_card', error: 'lorescript_diagnostics', diagnostics: hardErrors },
+              true,
+            );
+          }
+        }
+
+        if (existing && args.fields) {
+          for (const [fk, prevVal] of Object.entries(existing.fields ?? {})) {
+            const wasTbd = typeof prevVal === 'string' && prevVal.includes('[TBD');
+            if (wasTbd && args.fields[fk] === 0) {
+              session.crucible.recordStep({
+                tool: 'odin_mimir',
+                action: 'upsert_card',
+                observer: eff.observer,
+                role: eff.role,
+                deterministicOrganSolved: false,
+                sourceText: `upsert:${title}.${fk}`,
+                targetLoreScriptV5: `$${fk} = [0]`,
+                citedNuids: [existing.nuid],
+                tbdBefore,
+                tbdAfter: Math.max(0, tbdBefore - 1),
+                rejectReason: 'tbd_dropped',
+              });
+              return makeToolResult(
+                `[Mimir TBD Invariant Rejected] Field "${fk}" was [TBD] and cannot be silently coerced to 0.`,
+                { ok: false, action: 'upsert_card', error: 'tbd_coerced_to_zero', field: fk },
+                true,
+              );
+            }
+          }
+        }
+
+        const sig = inferCardSigSafe(title, args.sig ?? existing?.sig);
+        const nuid = existing?.nuid ?? args.nuid?.trim() ?? session.allocateNextNuid(title, sig);
+        const resolvedSummary =
+          args.summary ??
+          (existing ? getCardSummary(existing) : '') ??
+          (args.content ? args.content.slice(0, 180) : title);
+        const mergedFields: Record<string, unknown> = {
+          ...(existing?.fields ?? {}),
+          ...(args.fields ?? {}),
+          ...(resolvedSummary ? { summary: resolvedSummary } : {}),
+          mcp_provenance_actor: actor,
+        };
+
+        let changeId: string | undefined;
+        if (!existing) {
+          const nextCard: CoreCardRecord = {
+            id: nuid,
+            nuid,
+            version: 1,
+            title,
+            sig,
+            type: sig,
+            templateId: getDefaultTemplateIdSafe(sig),
+            content: args.content ?? '',
+            tags: args.tags ?? ['mcp-authored'],
+            fields: mergedFields,
+            ...(args.boundaryState
+              ? {
+                  boundary: {
+                    state: args.boundaryState,
+                    clearance: args.clearance ?? (args.boundaryState === 'sealed' ? 'hidden' : 'public'),
+                    summaryDigest: resolvedSummary || title,
+                  } as CoreNodeBoundary,
+                }
+              : {}),
+          };
+          engine.commands.card.create({ worldId, actor, batchId, card: nextCard });
+          if (!world.links.some((l) => l.sourceNuid === ROOT_ANCHOR_NUID && l.targetNuid === nuid)) {
+            world.links.push({
+              id: `lnk-root-${nuid}`,
+              sourceNuid: ROOT_ANCHOR_NUID,
+              targetNuid: nuid,
+              relationshipType: 'anchors',
+              direction: 'forward',
+              axis: 'scope',
+              weightMilli: 1000,
+              isBidirectional: false,
+            });
+          }
+          changeId = engine.queries.changes.list({ worldId }).at(-1)?.changeId;
+        } else {
+          engine.commands.authoring.write({
+            worldId,
+            actor,
+            batchId,
+            kind: 'field.update',
+            targetNuid: nuid,
+            fields: mergedFields,
+            ...(args.content !== undefined ? { content: args.content } : {}),
+            rationale: `MCP upsert_card (${batchId})`,
+            source: 'bridge',
+          });
+          const cur = world.cards.get(nuid);
+          if (cur) {
+            if (args.tags) cur.tags = [...args.tags];
+            if (args.boundaryState) {
+              cur.boundary = {
+                ...(cur.boundary ?? {}),
+                state: args.boundaryState,
+                clearance: args.clearance ?? cur.boundary?.clearance ?? 'public',
+                summaryDigest: resolvedSummary || cur.title,
+              } as CoreNodeBoundary;
+            }
+          }
+          changeId = engine.queries.changes.list({ worldId }).at(-1)?.changeId;
+        }
+
+        session.reindexSemantics();
+        session.persistVault();
+        const saved = world.cards.get(nuid)!;
+        const tbdAfter = session.countVisibleTbds(eff.observer, eff.role);
+        session.crucible.recordStep({
+          tool: 'odin_mimir',
+          action: 'upsert_card',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: false,
+          sourceText: `${title}: ${getCardSummary(saved)}`,
+          targetLoreScriptV5: `// card ${nuid}\n[[Yggdrasil Root Anchor]]>>anchors>>[[${title}]]`,
+          citedNuids: [nuid],
+          tbdBefore,
+          tbdAfter,
+          rejectReason: 'none',
+        });
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        rpcCtx.notifyResourceUpdated(`odin://card/${nuid}/lid`);
+
+        const fl = formatLidSummaryLine(session, saved, eff.observer, eff.role);
+        return makeToolResult(`@LORE_CONTEXT 1\n// Committed batchId="${batchId}"\n${fl.line}`, {
+          ok: true,
+          action: 'upsert_card',
+          created: !existing,
+          nuid,
+          batchId,
+          changeId,
+          lid: fl.lid,
+        });
+      }
+
+      if (args.action === 'link') {
+        const srcRef = String(args.title ?? args.nuid ?? '').trim();
+        const tgtRef = String(args.targetEntity ?? '').trim();
+        const src = session.findVisibleCardByRef(srcRef, eff.observer, eff.role);
+        const tgt = session.findVisibleCardByRef(tgtRef, eff.observer, eff.role);
+        if (!src || !tgt) {
+          return makeToolResult(
+            `Cannot link "${srcRef}" -> "${tgtRef}": both cards must exist and be visible.`,
+            { ok: false, error: 'endpoint_not_found' },
+            true,
+          );
+        }
+        const rel = String(args.relation ?? 'related_to')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '_') || 'related_to';
+        const direction = normalizeMcpDirection(args.direction);
+        const axis = normalizeMcpAxis(args.axis, rel);
+        const weightMilli = args.weightMilli ?? 1000;
+        const linkId = `lnk-mcp-${world.links.length + 1}-${src.nuid.slice(-4)}`;
+
+        engine.commands.link.create({
+          worldId,
+          actor,
+          batchId,
+          link: {
+            id: linkId,
+            sourceNuid: src.nuid,
+            targetNuid: tgt.nuid,
+            relationshipType: rel,
+            direction,
+            axis,
+            weightMilli,
+            isBidirectional: direction === 'bidirectional',
+          },
+        });
+        session.persistVault();
+        const arrow = formatDirectionalLinkArrow(src.title, rel, tgt.title, direction);
+        session.crucible.recordStep({
+          tool: 'odin_mimir',
+          action: 'link',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: false,
+          sourceText: `${src.title} ${rel} ${tgt.title}`,
+          targetLoreScriptV5: arrow,
+          citedNuids: [src.nuid, tgt.nuid],
+          tbdBefore,
+          tbdAfter: tbdBefore,
+          rejectReason: 'none',
+        });
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n${arrow} // axis=${axis} weightMilli=${weightMilli} batchId="${batchId}"`,
+          {
+            ok: true,
+            action: 'link',
+            linkId,
+            arrow,
+            axis,
+            direction,
+            weightMilli,
+            batchId,
+          },
+        );
+      }
+
+      if (args.action === 'set_boundary') {
+        const ref = String(args.nuid ?? args.title ?? '').trim();
+        const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
+        if (!card || !args.boundaryState) {
+          return makeToolResult('Provide visible card ("nuid" or "title") and "boundaryState".', { ok: false, error: 'invalid_boundary_target' }, true);
+        }
+        const raw = world.cards.get(card.nuid)!;
+        raw.boundary = {
+          ...(raw.boundary ?? {}),
+          state: args.boundaryState,
+          clearance: args.clearance ?? (args.boundaryState === 'sealed' ? 'hidden' : 'public'),
+        } as CoreNodeBoundary;
+        session.persistVault();
+        rpcCtx.notifyResourceUpdated(`odin://card/${card.nuid}/lid`);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Boundary on "${raw.title}" (${raw.nuid}) -> state=${raw.boundary.state} clearance=${raw.boundary.clearance}`,
+          { ok: true, action: 'set_boundary', nuid: raw.nuid, boundary: raw.boundary },
+        );
+      }
+
+      return makeToolResult('Unsupported odin_mimir action.', { ok: false }, true);
+    },
+  };
+
+  // 4. ODIN_YGGDRASIL — Chunked Prose Ingestion, Int8 Semantic Search & Caller-as-Transducer Whispers
+  const yggdrasilSchema = z.object({
+    action: z
+      .enum(['ingest', 'semantic_search', 'agenda', 'inspect_gap', 'resolve_whisper', 'scan_gaps'])
+      .describe('Chunk-ingest prose, search quantized Int8 semantic index, or inspect/resolve [TBD] whispers via Caller-as-Transducer + Proprioception Gate.'),
+    prose: z.string().optional().describe('Document or prose text to ingest via analyzeLargeProseInChunks.'),
+    sourceTitle: z.string().optional().describe('Optional title/source label for ingested prose.'),
+    query: z.string().optional().describe('Search query for semantic_search or target whisper ID/term for inspect_gap / resolve_whisper.'),
+    whisperId: z.string().optional().describe('Whisper ID to inspect or resolve.'),
+    proposedGloss: z.string().optional().describe('Caller LLM proposed definition/value for resolve_whisper.'),
+    proposedHypernym: z.string().optional().describe('Caller LLM proposed hypernym parent noun/verb (e.g. "story", "device", "protocol").'),
+    proposedPos: z.enum(['noun', 'verb', 'adjective', 'adverb']).optional(),
+    topK: z.number().int().min(1).max(25).optional(),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinYggdrasil: McpToolDefinition<typeof yggdrasilSchema> = {
+    name: 'odin_yggdrasil',
+    title: 'Odin Yggdrasil — Ingestion, Taxonomy & Transducer Whispers',
+    description:
+      'Ingest large prose in 96 MB-safe chunks (9-POS Textacy + CONtextacy compounds), query the quantized Int8 semantic index, and resolve [TBD] whispers using Caller-as-Transducer validated by Odin proprioception.',
+    schema: yggdrasilSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+      const lexicon = session.getLexicon();
+      const tbdBefore = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'semantic_search') {
+        const q = String(args.query ?? '').trim();
+        const topK = args.topK ?? 8;
+        const qLow = q.toLowerCase();
+        const qTokens = qLow.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+        const byNuid = new Map<string, { scoreMilli: number; card: CoreCardRecord }>();
+
+        // 1. Direct visible card title/alias boost so exact & substring title matches always rank accurately
+        if (qLow) {
+          const allCards = world.cards;
+          for (const raw of allCards.values()) {
+            if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID) continue;
+            const titleLow = raw.title.trim().toLowerCase();
+            let titleScore = 0;
+            if (titleLow === qLow) {
+              titleScore = 1000;
+            } else if (titleLow.startsWith(qLow) || titleLow.includes(qLow)) {
+              titleScore = 880;
+            } else if (qTokens.length > 0 && qTokens.every((t) => titleLow.includes(t))) {
+              titleScore = 790;
+            } else if (qTokens.length > 1) {
+              const matchedCount = qTokens.filter((t) => titleLow.includes(t)).length;
+              if (matchedCount >= Math.ceil(qTokens.length * 0.6)) {
+                titleScore = 650 + Math.round((matchedCount / qTokens.length) * 100);
+              }
+            }
+            if (titleScore > 0) {
+              const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role });
+              if (vis) byNuid.set(vis.nuid, { scoreMilli: titleScore, card: vis });
+            }
+          }
+        }
+
+        // 2. Quantized Int8 semantic index hits
+        const rawHits = session.getSemanticIndex().search(q, topK * 2);
+        for (const h of rawHits) {
+          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
+          if (!c) continue;
+          const prev = byNuid.get(c.nuid);
+          if (!prev || h.scoreMilli > prev.scoreMilli) {
+            byNuid.set(c.nuid, { scoreMilli: Math.max(h.scoreMilli, prev?.scoreMilli ?? 0), card: c });
+          }
+        }
+
+        const merged = Array.from(byNuid.values())
+          .sort((a, b) => b.scoreMilli - a.scoreMilli || a.card.title.localeCompare(b.card.title))
+          .slice(0, topK);
+
+        const visibleHits = merged.map((m) => ({
+          scoreMilli: m.scoreMilli,
+          ...formatLidSummaryLine(session, m.card, eff.observer, eff.role),
+        }));
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Quantized Int8 Semantic Search "${q}" (${visibleHits.length})\n` +
+            (visibleHits.length > 0
+              ? visibleHits.map((h) => `[scoreMilli=${h.scoreMilli}] ${h.line}`).join('\n')
+              : '// (no matching cards found)'),
+          {
+            ok: true,
+            action: 'semantic_search',
+            hits: visibleHits.map((h) => ({ scoreMilli: h.scoreMilli, lid: h.lid })),
+          },
+        );
+      }
+
+      const formatWhisperQuestion = (w: { id: string; targetNuid?: string; message: string }) => {
+        const targetCard = w.targetNuid
+          ? session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role)
+          : null;
+        const term = w.id.replace(/^whisper:lex:/, '').replace(/_/g, ' ').trim();
+        const displayTitle = targetCard?.title ?? (term || w.id);
+        const cat = targetCard ? getCardCategoryLabel(targetCard) : 'CPT / Concept';
+        const question = isLegacyTabletopQuestionText(w.message)
+          ? getDomainGeneralGapQuestion(targetCard?.sig ?? 'CPT', displayTitle)
+          : w.message;
+        return {
+          id: w.id,
+          targetNuid: targetCard?.nuid ?? w.targetNuid ?? null,
+          targetTitle: displayTitle,
+          category: cat,
+          question,
+          reframedFromLegacy: isLegacyTabletopQuestionText(w.message),
+        };
+      };
+
+      if (args.action === 'agenda' || args.action === 'scan_gaps') {
+        if (args.action === 'scan_gaps' && !session.security.readOnly && canDirectlyCommitCanon(eff.role, false)) {
+          const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role });
+          for (const c of cards.slice(0, 30)) {
+            const body = session.readCardBoxContent(c);
+            const compounds = extractCompoundConceptCandidates(body, { lexicon, maxCompounds: 3 });
+            for (const cand of compounds) {
+              const term = cand.phrase.toLowerCase();
+              const wid = `whisper:lex:${term.replace(/\s+/g, '_')}`;
+              if (!world.whispers.has(wid)) {
+                world.whispers.set(wid, {
+                  id: wid,
+                  targetNuid: c.nuid,
+                  message: getDomainGeneralGapQuestion('CPT', term),
+                  actor: 'yggdrasil:mcp-scanner',
+                  tick: world.tick,
+                  dismissed: false,
+                });
+              }
+            }
+          }
+          session.persistVault();
+        }
+        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+        const formattedWhispers = activeWhispers.slice(0, 20).map(formatWhisperQuestion);
+        const rawFrontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role });
+        const reframedFrontier = rawFrontier.slice(0, 20).map((f) => {
+          const c = session.findVisibleCardByRef(f.nuid, eff.observer, eff.role);
+          const q =
+            f.question && !isLegacyTabletopQuestionText(f.question)
+              ? f.question
+              : getDomainGeneralGapQuestion(c?.sig ?? 'CPT', c?.title ?? f.nuid, f.field);
+          return { ...f, title: c?.title ?? f.nuid, question: q };
+        });
+
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${activeWhispers.length} whisper(s), ${rawFrontier.length} [TBD] frontier gap(s)\n` +
+            formattedWhispers
+              .slice(0, 12)
+              .map((w) => `- [${w.id}] ${w.targetTitle} [${w.category}]: ${w.question}`)
+              .join('\n'),
+          {
+            ok: true,
+            action: args.action,
+            totalWhispers: activeWhispers.length,
+            whispers: formattedWhispers,
+            tbdFrontier: reframedFrontier,
+          },
+        );
+      }
+
+      if (args.action === 'inspect_gap') {
+        const key = String(args.whisperId ?? args.query ?? '').trim();
+        const whisper =
+          world.whispers.get(key) ??
+          [...world.whispers.values()].find(
+            (w) => !w.dismissed && (w.id.includes(key) || w.message.toLowerCase().includes(key.toLowerCase())),
+          );
+        if (!whisper) {
+          return makeToolResult(`No active whisper matching "${key}".`, { ok: false, error: 'whisper_not_found' }, true);
+        }
+        const formatted = formatWhisperQuestion(whisper);
+        const targetCard = whisper.targetNuid
+          ? session.findVisibleCardByRef(whisper.targetNuid, eff.observer, eff.role)
+          : null;
+        const snippet = targetCard ? session.readCardBoxContent(targetCard).slice(0, 600) : '';
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Surgical Evidence Packet for [${whisper.id}] (${formatted.targetTitle} [${formatted.category}])\nquestion: ${formatted.question}\ncontext: ${snippet}\n// Submit resolution via odin_yggdrasil({ action: "resolve_whisper", whisperId: "${whisper.id}", proposedHypernym, proposedGloss })`,
+          {
+            ok: true,
+            action: 'inspect_gap',
+            whisper: { ...whisper, message: formatted.question },
+            category: formatted.category,
+            targetNuid: targetCard?.nuid ?? null,
+            targetTitle: targetCard?.title ?? null,
+            evidenceSnippet: snippet,
+            requiredTransducerFields: ['proposedHypernym', 'proposedGloss', 'proposedPos'],
+          },
+        );
+      }
+
+      if (session.security.readOnly || !canDirectlyCommitCanon(eff.role, session.security.readOnly)) {
+        return makeToolResult('[Heimdall Gate] Ingestion and whisper commits require writable canon clearance.', { ok: false, error: 'read_only' }, true);
+      }
+
+      if (args.action === 'resolve_whisper') {
+        const wid = String(args.whisperId ?? args.query ?? '').trim();
+        const whisper = world.whispers.get(wid);
+        const gloss = String(args.proposedGloss ?? '').trim();
+        const hypernym = String(args.proposedHypernym ?? 'entity').trim().toLowerCase();
+        const pos = normalizeLexicalPos(args.proposedPos ?? 'noun') ?? 'NOUN';
+        if (!whisper || !gloss) {
+          return makeToolResult('Provide valid "whisperId" and "proposedGloss".', { ok: false, error: 'missing_fields' }, true);
+        }
+
+        const term = wid.replace(/^whisper:lex:/, '').replace(/_/g, ' ').trim() || 'concept';
+        const parts = term.split(/\s+/);
+        const frame = compileAfferentSensoryFrame(gloss, { domain: 'general', lexicon });
+        const propCheck = validateLmProposalAgainstProprioception(
+          frame,
+          { lemma: term, pos, hypernym, definition: gloss, gloss },
+          { lexicon },
+        );
+        const proposalObj: ConceptProposal = {
+          phrase: term,
+          lemma: term.toLowerCase(),
+          modifier: parts[0] ?? term,
+          head: parts[parts.length - 1] ?? term,
+          components: parts,
+          pattern: 'NOUN+NOUN',
+          recurrence: 1,
+          sourceNuids: whisper.targetNuid ? [whisper.targetNuid] : [],
+          sentence: whisper.message,
+          gloss,
+          hypernym,
+          glossSource: 'needs-lm',
+          verdicts: [],
+          status: 'candidate',
+        };
+        const sigrun = sigrunVerifyConcept(proposalObj);
+        const brynhildr = brynhildrAuditConcept(proposalObj, {});
+
+        if (!propCheck.ok || !sigrun.ok || !brynhildr.ok) {
+          const reason = !brynhildr.ok ? 'seal_leak' : 'wrong_collapse';
+          const detail =
+            propCheck.diagnostic ||
+            sigrun.reasons.join('; ') ||
+            brynhildr.reasons.join('; ') ||
+            'failed_verification';
+          session.crucible.recordStep({
+            tool: 'odin_yggdrasil',
+            action: 'resolve_whisper',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: false,
+            sourceText: whisper.message,
+            targetLoreScriptV5: `// rejected gloss for ${term}: ${gloss}`,
+            citedNuids: whisper.targetNuid ? [whisper.targetNuid] : [],
+            tbdBefore,
+            tbdAfter: tbdBefore,
+            rejectReason: reason,
+          });
+          return makeToolResult(
+            `[Proprioception / Valkyrie Gate Rejected] "${term}": ${detail}`,
+            {
+              ok: false,
+              action: 'resolve_whisper',
+              rejectedByGate: true,
+              proprioceptionOk: propCheck.ok,
+              sigrunOk: sigrun.ok,
+              brynhildrOk: brynhildr.ok,
+              detail,
+            },
+            true,
+          );
+        }
+
+        const commitLex = lexicon.commitLexicalProposal({
+          lemma: term,
+          pos,
+          gloss,
+          hypernymId: lexicon.lookupSynsetsForWord(hypernym)[0]?.id ?? null,
+        });
+        const synsetId =
+          commitLex.committedSynset?.id ?? `CONCEPT:${term.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.01`;
+        whisper.dismissed = true;
+        const nuid = session.allocateNextNuid(term, 'CPT');
+        const batchId = `mcp-whisper-${world.tick + 1}`;
+        engine.commands.card.create({
+          worldId,
+          actor: `mcp:${eff.observer}`,
+          batchId,
+          card: {
+            id: nuid,
+            nuid,
+            title: term,
+            sig: 'CPT',
+            type: 'CPT',
+            templateId: getDefaultTemplateIdSafe('CPT'),
+            content: `// Yggdrasil Concept (${synsetId})\n[[${term}]]>>is_a>>[[${hypernym}]]\n${gloss}`,
+            tags: ['yggdrasil-concept', 'mcp-transduced'],
+            fields: { summary: gloss, cpt_hypernym: hypernym, cpt_gloss: gloss, synset_id: synsetId },
+          },
+        });
+        session.reindexSemantics();
+        session.persistVault();
+        const tbdAfter = session.countVisibleTbds(eff.observer, eff.role);
+        session.crucible.recordStep({
+          tool: 'odin_yggdrasil',
+          action: 'resolve_whisper',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: false,
+          sourceText: whisper.message,
+          targetLoreScriptV5: `[[${term}]]>>is_a>>[[${hypernym}]]`,
+          citedNuids: [nuid],
+          tbdBefore,
+          tbdAfter,
+          rejectReason: 'none',
+        });
+        rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n[[${term}]]>>is_a>>[[${hypernym}]] // verified & committed (${nuid}, batchId="${batchId}")`,
+          { ok: true, action: 'resolve_whisper', whisperId: wid, synsetId, nuid, batchId },
+        );
+      }
+
+      if (args.action === 'ingest') {
+        const prose = String(args.prose ?? '').trim();
+        if (!prose) {
+          return makeToolResult('Provide "prose" to ingest.', { ok: false, error: 'missing_prose' }, true);
+        }
+        const analysis = analyzeLargeProseInChunks(prose, { maxChunkChars: 12000, lexicon });
+        const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
+        const actor = `mcp:${eff.observer}`;
+        const createdNuids: string[] = [];
+        const entityMap = new Map<string, CoreCardRecord>();
+
+        for (const chunk of analysis.nounChunks.slice(0, 24)) {
+          const cleanTitle = String(chunk.head || chunk.text || '').trim();
+          if (cleanTitle.length < 2) continue;
+          const existing = session.findVisibleCardByRef(cleanTitle, eff.observer, eff.role);
+          if (existing) {
+            entityMap.set(cleanTitle.toLowerCase(), existing);
+            continue;
+          }
+          const sig = inferCardSigSafe(cleanTitle, chunk.inferredSig);
+          const nuid = session.allocateNextNuid(cleanTitle, sig);
+          const card: CoreCardRecord = {
+            id: nuid,
+            nuid,
+            version: 1,
+            title: cleanTitle,
+            sig,
+            type: sig,
+            templateId: getDefaultTemplateIdSafe(sig),
+            content: '',
+            tags: ['yggdrasil-ingested'],
+            fields: {
+              summary: `Ingested from ${args.sourceTitle ?? 'MCP prose'}`,
+              source_title: args.sourceTitle ?? 'mcp-ingest',
+            },
+          };
+          engine.commands.card.create({ worldId, actor, batchId, card });
+          entityMap.set(cleanTitle.toLowerCase(), card);
+          createdNuids.push(nuid);
+        }
+
+        let createdLinks = 0;
+        const emittedArrows: string[] = [];
+        for (const triple of analysis.svoTriples.slice(0, 32)) {
+          const sCard =
+            entityMap.get(triple.subject.toLowerCase()) ??
+            session.findVisibleCardByRef(triple.subject, eff.observer, eff.role);
+          const oCard =
+            entityMap.get(triple.object.toLowerCase()) ??
+            session.findVisibleCardByRef(triple.object, eff.observer, eff.role);
+          if (!sCard || !oCard || sCard.nuid === oCard.nuid) continue;
+          const rel = String(triple.verbLemma || triple.verb || 'relates_to')
+            .toLowerCase()
+            .replace(/[^a-z0-9_]+/g, '_') || 'relates_to';
+          engine.commands.link.create({
+            worldId,
+            actor,
+            batchId,
+            link: {
+              id: `lnk-ing-${world.links.length + 1}-${createdLinks}`,
+              sourceNuid: sCard.nuid,
+              targetNuid: oCard.nuid,
+              relationshipType: rel,
+              direction: 'forward',
+              axis: normalizeMcpAxis(undefined, rel),
+              weightMilli: 1000,
+              isBidirectional: false,
+            },
+          });
+          createdLinks += 1;
+          emittedArrows.push(formatDirectionalLinkArrow(sCard.title, rel, oCard.title, 'forward'));
+        }
+
+        const compounds = extractCompoundConceptCandidates(prose, { lexicon, maxCompounds: 6 });
+        for (const c of compounds) {
+          const wid = `whisper:lex:${c.phrase.toLowerCase().replace(/\s+/g, '_')}`;
+          if (!world.whispers.has(wid)) {
+            world.whispers.set(wid, {
+              id: wid,
+              message: `Compound concept "${c.phrase}" discovered in "${args.sourceTitle ?? 'ingest'}" — define hypernym & gloss.`,
+              actor: 'yggdrasil:ingest',
+              tick: world.tick,
+              dismissed: false,
+            });
+          }
+        }
+
+        session.reindexSemantics();
+        session.persistVault();
+        session.crucible.recordStep({
+          tool: 'odin_yggdrasil',
+          action: 'ingest',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: prose.slice(0, 500),
+          targetLoreScriptV5: emittedArrows.slice(0, 8).join('\n') || '// yggdrasil ingest',
+          citedNuids: createdNuids,
+          tbdBefore,
+          tbdAfter: session.countVisibleTbds(eff.observer, eff.role),
+          rejectReason: 'none',
+        });
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
+
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Ingested batchId="${batchId}": +${createdNuids.length} card(s), +${createdLinks} link(s), +${compounds.length} compound whisper(s)\n` +
+            emittedArrows.slice(0, 10).join('\n'),
+          {
+            ok: true,
+            action: 'ingest',
+            batchId,
+            createdCardCount: createdNuids.length,
+            createdNuids,
+            createdLinks,
+            discoveredWhispers: compounds.map((c) => c.phrase),
+          },
+        );
+      }
+
+      return makeToolResult('Unsupported odin_yggdrasil action.', { ok: false }, true);
+    },
+  };
+
+  // 5. ODIN_LORESCRIPT — Symbolic Compiler, Reactive DAGs, @QUERY & GBNF Grammars
+  const lorescriptSchema = z.object({
+    action: z
+      .enum(['compile', 'eval', 'query', 'lint', 'gbnf_grammar'])
+      .default('compile')
+      .describe('Compile cognitive LoreScript blocks, evaluate reactive math DAGs preserving [TBD], execute @QUERY:*, lint against GBNF, or emit live entity-constrained GBNF grammars.'),
+    source: z.string().optional().describe('LoreScript v4/v5 source block or @QUERY directive.'),
+    grammarKind: z.enum(['lorescript_v5', 'opcall']).optional().describe('Grammar flavor when action="gbnf_grammar".'),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinLorescript: McpToolDefinition<typeof lorescriptSchema> = {
+    name: 'odin_lorescript',
+    title: 'Odin LoreScript — Executable Symbolic Compiler & GBNF',
+    description:
+      'Compile and evaluate LoreScript (@SCOPE, @TRAIT, @FSM, @TASK, @METHOD, @FUZZY, @BAYES, @CONSTRAINT, @RSP, @QUERY, reactive math DAGs preserving [TBD]) and generate live entity-grounded GBNF grammars for local SLMs.',
+    schema: lorescriptSchema,
+    readOnlyHint: true,
+    organGroup: 'specialist',
+    handler: (args) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+
+      if (args.action === 'gbnf_grammar') {
+        const kind = args.grammarKind ?? 'lorescript_v5';
+        const visibleTitles = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+          .map((c) => c.title);
+        const grammar =
+          kind === 'opcall' ? buildOpCallGbnfGrammar(visibleTitles) : LORESCRIPT_V5_GBNF_GRAMMAR;
+        return makeToolResult(grammar, {
+          ok: true,
+          action: 'gbnf_grammar',
+          grammarKind: kind,
+          candidateCount: visibleTitles.length,
+          grammar,
+        });
+      }
+
+      const src = String(args.source ?? '').trim();
+      if (!src) {
+        return makeToolResult('Provide LoreScript "source".', { ok: false, error: 'missing_source' }, true);
+      }
+
+      const LORESCRIPT_SYNTAX_GUIDE = [
+        'Expected LoreScript syntax examples:',
+        '  Link: [[Source]]>>rel>>[[Target]]',
+        '  Var:  $threshold = [500]',
+        '  Query: @QUERY:parents("Title") | @QUERY:bfs("Title", 2)',
+        '  Block: @BAYES:rain { states: yes, no; parents: none; cpt: 300, 700 }',
+        '  HTN:   @TASK:root { label: "Goal" } @METHOD:m1 { task: root; subtasks: [step1] }',
+      ].join('\n');
+
+      const KNOWN_DIRECTIVES = new Set([
+        'TASK', 'METHOD', 'STORYLET', 'FUZZY', 'BAYES', 'CONSTRAINT', 'RSP',
+        'SCOPE', 'TRAIT', 'TAGSET', 'TRACE', 'FSM', 'QUERY', 'ACT', 'CONCEPT', 'FORK', 'LORE_CONTEXT',
+      ]);
+
+      const checkBraceAndDirectiveErrors = (text: string): string[] => {
+        const errs: string[] = [];
+        let depth = 0;
+        let inQuotes: string | null = null;
+        for (let i = 0; i < text.length; i += 1) {
+          const ch = text[i];
+          if ((ch === '"' || ch === "'") && text[i - 1] !== '\\') {
+            inQuotes = inQuotes === ch ? null : !inQuotes ? ch : inQuotes;
+            continue;
+          }
+          if (inQuotes) continue;
+          if (ch === '{') depth += 1;
+          else if (ch === '}') {
+            depth -= 1;
+            if (depth < 0) {
+              errs.push('Unexpected closing brace "}".');
+              break;
+            }
+          }
+        }
+        if (depth > 0) errs.push(`Unclosed brace "{" (${depth} missing "}").`);
+        const dirRe = /@([A-Za-z_][A-Za-z0-9_]*)/g;
+        let dm: RegExpExecArray | null;
+        while ((dm = dirRe.exec(text)) !== null) {
+          const name = dm[1].toUpperCase();
+          if (!KNOWN_DIRECTIVES.has(name)) {
+            errs.push(`Unknown LoreScript directive "@${dm[1]}".`);
+          }
+        }
+        return errs;
+      };
+
+      const nonCommentText = src
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('//'))
+        .join('\n');
+
+      if (args.action === 'lint') {
+        const gbnf = validateLoreScriptV5AgainstGbnf(src);
+        const ruleset = evaluateLoreScript(src);
+        const bundle = compileUnifiedLoreScriptBundle(src);
+        const v5 = compileLoreScriptProgram(src);
+        const syntaxErrors = checkBraceAndDirectiveErrors(nonCommentText);
+        const blockCount =
+          Object.keys(bundle.htnDomain.tasks).length +
+          bundle.constraintProblems.length +
+          bundle.bayesNodes.length +
+          bundle.fuzzyRules.length +
+          bundle.storylets.length +
+          bundle.scopes.length +
+          bundle.traits.length +
+          bundle.actions.length +
+          v5.concepts.length +
+          v5.forks.length;
+
+        const parseFailed =
+          syntaxErrors.length > 0 ||
+          ruleset.errors.length > 0 ||
+          (nonCommentText.length > 0 && blockCount === 0 && (!gbnf.valid || gbnf.statementCount === 0));
+
+        if (parseFailed) {
+          const reasons = [
+            ...syntaxErrors,
+            ...ruleset.errors.map((e) => e.message),
+            ...(!gbnf.valid ? gbnf.errors : []),
+            ...(blockCount === 0 && gbnf.statementCount === 0 ? ['No valid LoreScript statements or @DIRECTIVE blocks recognized.'] : []),
+          ];
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// LoreScript Lint FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
+            {
+              ok: false,
+              action: 'lint',
+              gbnf,
+              diagnostics: [...ruleset.errors, ...reasons.map((m) => ({ type: 'syntax', message: m }))],
+              syntaxGuide: LORESCRIPT_SYNTAX_GUIDE,
+            },
+            true,
+          );
+        }
+
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// LoreScript Lint PASSED: statements=${gbnf.statementCount} cognitiveBlocks=${blockCount} errors=0`,
+          {
+            ok: true,
+            action: 'lint',
+            gbnf,
+            blockCount,
+            diagnostics: [],
+          },
+        );
+      }
+
+      if (args.action === 'query') {
+        const graphQuery = parseLoreScriptQueryDirective(src);
+        if (graphQuery) {
+          const visibleCards = engine.queries.card.list({
+            worldId,
+            observer: eff.observer,
+            role: eff.role,
+          });
+          const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, world.links);
+          const res = executeLoreGraphQuery(dgi, graphQuery);
+          const resolveTitle = (nuid: string): string => {
+            const c = world.cards.get(nuid);
+            return c ? `${c.title} (${nuid})` : nuid;
+          };
+          const edgeLines = res.proofEdges
+            .slice(0, 40)
+            .map((e) => `  [[${world.cards.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${world.cards.get(e.target)?.title ?? e.target}]]`);
+          const answerLines = res.answerNodes.slice(0, 40).map((id) => `- ${resolveTitle(id)}`);
+          const overflow =
+            res.answerNodes.length > 40 ? `\n// (+${res.answerNodes.length - 40} more nodes)` : '';
+
+          return makeToolResult(
+            [
+              `@LORE_CONTEXT 1\n// @QUERY(${graphQuery.op}) -> ${res.answerNodes.length} node(s), ${res.proofEdges.length} proof edge(s)`,
+              ...answerLines,
+              ...(edgeLines.length > 0 ? ['// Proof Edges:', ...edgeLines] : []),
+            ].join('\n') + overflow,
+            {
+              ok: true,
+              action: 'query',
+              directive: graphQuery,
+              resolvedAnswers: res.answerNodes.slice(0, 100).map((id) => ({
+                nuid: id,
+                title: world.cards.get(id)?.title ?? id,
+              })),
+              result: res,
+            },
+          );
+        }
+        const lidDir = parseCognitiveLidQueryDirective(src);
+        const prog = compileLoreScriptProgram(src);
+        if (!lidDir && (!prog.queries || prog.queries.length === 0)) {
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// Invalid @QUERY syntax: "${src}"\n// Expected: @QUERY:parents("Card Title") | @QUERY:bfs("Card Title", 2) | @QUERY:path("From", "To") | @QUERY:lid("Card Title")`,
+            { ok: false, action: 'query', error: 'invalid_query_syntax' },
+            true,
+          );
+        }
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Compiled ${prog.queries?.length ?? 0} query directive(s)`,
+          { ok: true, action: 'query', ...(lidDir ? { lidDirective: lidDir } : {}), program: prog },
+        );
+      }
+
+      if (args.action === 'eval') {
+        const evaluated = evaluateLoreScript(src);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Reactive Math & Token DAG (${evaluated.tokens.length} tokens, ${evaluated.errors.length} diagnostics)`,
+          {
+            ok: evaluated.errors.length === 0,
+            action: 'eval',
+            tokens: evaluated.tokens,
+            diagnostics: evaluated.errors,
+          },
+          evaluated.errors.length > 0,
+        );
+      }
+
+      const bundle = compileUnifiedLoreScriptBundle(src);
+      const v5 = compileLoreScriptProgram(src);
+      const ruleset = evaluateLoreScript(src);
+      const gbnf = validateLoreScriptV5AgainstGbnf(src);
+      const syntaxErrors = checkBraceAndDirectiveErrors(nonCommentText);
+      const totalCompiled =
+        Object.keys(bundle.htnDomain.tasks).length +
+        bundle.constraintProblems.length +
+        bundle.bayesNodes.length +
+        bundle.fuzzyRules.length +
+        bundle.storylets.length +
+        bundle.scopes.length +
+        bundle.traits.length +
+        bundle.actions.length +
+        v5.concepts.length +
+        v5.forks.length +
+        (gbnf.valid ? gbnf.statementCount : 0);
+
+      if (syntaxErrors.length > 0 || ruleset.errors.length > 0 || (nonCommentText.length > 0 && totalCompiled === 0)) {
+        const reasons = [
+          ...syntaxErrors,
+          ...ruleset.errors.map((e) => e.message),
+          ...(totalCompiled === 0 ? ['Zero valid LoreScript blocks or v5 statements were compiled from input.'] : []),
+        ];
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// LoreScript Compile FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
+          {
+            ok: false,
+            action: 'compile',
+            error: 'compile_failed',
+            diagnostics: [...ruleset.errors, ...reasons.map((m) => ({ type: 'syntax', message: m }))],
+            syntaxGuide: LORESCRIPT_SYNTAX_GUIDE,
+          },
+          true,
+        );
+      }
+
+      return makeToolResult(
+        `@LORE_CONTEXT 1\n// Compiled LoreScript bundle: tasks=${Object.keys(bundle.htnDomain.tasks).length} constraints=${bundle.constraintProblems.length} bayes=${bundle.bayesNodes.length} fuzzy=${bundle.fuzzyRules.length} scopes=${bundle.scopes.length} v5Statements=${gbnf.valid ? gbnf.statementCount : 0} errors=0`,
+        {
+          ok: true,
+          action: 'compile',
+          counts: {
+            htnTasks: Object.keys(bundle.htnDomain.tasks).length,
+            constraintProblems: bundle.constraintProblems.length,
+            bayesNodes: bundle.bayesNodes.length,
+            fuzzyRules: bundle.fuzzyRules.length,
+            storylets: bundle.storylets.length,
+            scopes: bundle.scopes.length,
+            traits: bundle.traits.length,
+            actions: bundle.actions.length,
+            concepts: v5.concepts.length,
+            forks: v5.forks.length,
+            v5Statements: gbnf.valid ? gbnf.statementCount : 0,
+          },
+          diagnostics: [],
+        },
+      );
+    },
+  };
+
+  // 6. ODIN_NORN — STRIPS/GOAP, HTN Decomposition & Task Queue
+  const nornSchema = z.object({
+    action: z
+      .enum(['plan', 'htn_decompose', 'task_create', 'task_step', 'task_status'])
+      .default('plan')
+      .describe('Weave STRIPS/GOAP plans, decompose @TASK/@METHOD HTN domains, or manage persistent Norn task cards.'),
+    focalEntity: z.string().optional().describe('Entity title or NUID for drive/GOAP planning.'),
+    goal: z.string().optional().describe('Goal description or root HTN task ID.'),
+    loreScriptHtn: z.string().optional().describe('Optional @TASK / @METHOD LoreScript source for htn_decompose.'),
+    drives: z.record(z.number()).optional().describe('Utility drive weights in milli-units (0-1000), e.g. { curiosity: 800, safety: 500 }.'),
+    taskNuid: z.string().optional().describe('Task card NUID for task_step or task_status.'),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinNorn: McpToolDefinition<typeof nornSchema> = {
+    name: 'odin_norn',
+    title: 'Odin Norn — GOAP / HTN Fate Weaver & Task Planner',
+    description:
+      'Execute deterministic STRIPS/GOAP action planning, checkpointed HTN (@TASK / @METHOD) task decomposition, and persistent Norn task queue tracking.',
+    schema: nornSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+
+      if (args.action === 'htn_decompose') {
+        const HTN_SYNTAX_GUIDE = [
+          'Expected HTN LoreScript syntax:',
+          '  @TASK:diagnose { label: "Diagnose System" }',
+          '  @METHOD:m_diag { task: diagnose; priority: 10; pre: ready; subtasks: [inspect, verify] }',
+          '  @ACT:inspect { cost: 1; effects: inspected }',
+          '  @ACT:verify { cost: 1; pre: inspected; effects: verified }',
+        ].join('\n');
+
+        const src = String(args.loreScriptHtn ?? '').trim();
+        if (!src) {
+          return makeToolResult(
+            `Provide "loreScriptHtn" containing @TASK / @METHOD / @ACT blocks.\n${HTN_SYNTAX_GUIDE}`,
+            { ok: false, error: 'missing_htn_source', syntaxGuide: HTN_SYNTAX_GUIDE },
+            true,
+          );
+        }
+        const domain = compileLoreScriptHtnTasks(src);
+        const taskKeys = Object.keys(domain.tasks);
+        if (taskKeys.length === 0) {
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// Norn HTN Parse Error: No @TASK or @METHOD blocks found in "loreScriptHtn".\n${HTN_SYNTAX_GUIDE}`,
+            { ok: false, action: 'htn_decompose', error: 'no_htn_tasks_parsed', syntaxGuide: HTN_SYNTAX_GUIDE },
+            true,
+          );
+        }
+        const symbols = new CognitiveSymbolTable();
+        const arena = new FactArena({ symbols });
+        loadWorldIntoArena(world, arena);
+        const rootTaskId = args.goal?.trim() || taskKeys[0] || 'root';
+        const plan = planHtnTask({
+          domain,
+          rootTaskId,
+          arena,
+          entityId: 1,
+          cycle: {
+            contractVersion: 1,
+            id: 'mcp-htn',
+            index: Math.max(1, world.tick),
+            seed: 42,
+            elapsedMs: 0,
+          },
+        });
+        const steps = plan.plan?.steps.map((s) => s.actionId) ?? [];
+        if (!plan.ok) {
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// Norn HTN "${rootTaskId}" FAILED: ${plan.reason ?? 'No valid decomposition found (ensure @METHOD defines subtasks and primitive @ACTs or subtasks exist)'}\n${HTN_SYNTAX_GUIDE}`,
+            { ok: false, action: 'htn_decompose', rootTaskId, reason: plan.reason, plan, syntaxGuide: HTN_SYNTAX_GUIDE },
+            true,
+          );
+        }
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Norn HTN "${rootTaskId}" decomposed (${steps.length} step(s)): [${steps.join(' -> ')}]`,
+          { ok: true, action: 'htn_decompose', rootTaskId, steps, plan },
+        );
+      }
+
+      if (args.action === 'task_status') {
+        const tasks = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.tags?.includes('odin-task') || Boolean(c.fields?.odin_task_goal));
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Active Norn Tasks (${tasks.length})\n` +
+            tasks
+              .map((t) => `- ${t.nuid} "${t.title}" status=${String(t.fields?.odin_task_status ?? 'active')}`)
+              .join('\n'),
+          {
+            ok: true,
+            action: 'task_status',
+            tasks: tasks.map((t) => ({
+              nuid: t.nuid,
+              title: t.title,
+              goal: t.fields?.odin_task_goal,
+              status: t.fields?.odin_task_status ?? 'active',
+              steps: t.fields?.odin_task_steps ?? 0,
+            })),
+          },
+        );
+      }
+
+      if (args.action === 'task_create' || args.action === 'task_step') {
+        if (session.security.readOnly || !canDirectlyCommitCanon(eff.role, session.security.readOnly)) {
+          return makeToolResult('[Heimdall Gate] Task mutations require writable clearance.', { ok: false, error: 'read_only' }, true);
+        }
+        if (args.action === 'task_create') {
+          const goal = String(args.goal ?? 'Synthesize vault frontier').trim();
+          const nuid = session.allocateNextNuid(`Task ${goal.slice(0, 24)}`, 'TSK');
+          const batchId = `mcp-task-${world.tick + 1}`;
+          engine.commands.card.create({
+            worldId,
+            actor: `mcp:${eff.observer}`,
+            batchId,
+            card: {
+              id: nuid,
+              nuid,
+              title: `Task: ${goal}`,
+              sig: 'TSK',
+              type: 'TSK',
+              templateId: getDefaultTemplateIdSafe('TSK'),
+              content: `@TASK:[resolve_goal]\n// Goal: ${goal}`,
+              tags: ['odin-task'],
+              fields: { summary: goal, odin_task_goal: goal, odin_task_status: 'in_progress', odin_task_steps: 0 },
+            },
+          });
+          session.persistVault();
+          rpcCtx.notifyResourceUpdated('odin://tasks/active');
+          return makeToolResult(`@LORE_CONTEXT 1\n// Created Norn Task ${nuid}: "${goal}"`, {
+            ok: true,
+            action: 'task_create',
+            taskNuid: nuid,
+            goal,
+            batchId,
+          });
+        }
+
+        const taskCard = args.taskNuid ? world.cards.get(args.taskNuid) : [...world.cards.values()].find((c) => c.tags?.includes('odin-task'));
+        if (!taskCard) {
+          return makeToolResult('No active Norn task card found to step.', { ok: false, error: 'task_not_found' }, true);
+        }
+        const nextSteps = Number(taskCard.fields?.odin_task_steps ?? 0) + 1;
+        taskCard.fields = {
+          ...(taskCard.fields ?? {}),
+          odin_task_steps: nextSteps,
+          odin_task_status: nextSteps >= 3 ? 'completed' : 'in_progress',
+        };
+        session.persistVault();
+        rpcCtx.notifyResourceUpdated('odin://tasks/active');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Stepped Norn Task ${taskCard.nuid} -> step=${nextSteps} status=${taskCard.fields.odin_task_status}`,
+          { ok: true, action: 'task_step', taskNuid: taskCard.nuid, steps: nextSteps, status: taskCard.fields.odin_task_status },
+        );
+      }
+
+      const focal =
+        (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
+        engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
+
+      const drives = createCoreDrives(args.drives ?? { curiosity: 750, safety: 500 });
+      const facts: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(focal?.fields ?? {})) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') facts[k] = v;
+      }
+      const plan = planCoreNarrativeFromDrives({
+        entityId: focal?.nuid ?? ROOT_ANCHOR_NUID,
+        drives,
+        componentsPresent: new Set<string>(),
+        facts,
+        cycle: {
+          contractVersion: 1,
+          id: 'mcp-norn-plan',
+          index: Math.max(1, world.tick),
+          seed: 42,
+          elapsedMs: 0,
+        },
+      });
+      session.crucible.recordStep({
+        tool: 'odin_norn',
+        action: 'plan',
+        observer: eff.observer,
+        role: eff.role,
+        deterministicOrganSolved: true,
+        sourceText: `plan:${focal?.title ?? 'vault'}:${args.goal ?? 'curiosity'}`,
+        targetLoreScriptV5: `// norn plan for ${focal?.title ?? 'root'}`,
+        citedNuids: focal ? [focal.nuid] : [],
+        tbdBefore: session.countVisibleTbds(eff.observer, eff.role),
+        tbdAfter: session.countVisibleTbds(eff.observer, eff.role),
+        rejectReason: 'none',
+      });
+      const pr = plan.planResult;
+      const stepIds = pr && 'plan' in pr ? pr.plan.steps.map((s) => s.actionId) : [];
+      const selectedDrive = plan.driveSelection?.selected?.driveId ?? 'curiosity';
+      const selectedGoal = plan.selectedGoal?.id ?? (args.goal || 'explore_frontier');
+      const noStepsNote = pr && 'failure' in pr
+        ? `none (${pr.failure.reason}; add @ACT / goal predicates)`
+        : 'none (add @ACT / goal predicates)';
+      return makeToolResult(
+        `@LORE_CONTEXT 1\n// Norn GOAP Plan for "${focal?.title ?? 'Vault'}" (${focal?.nuid ?? ROOT_ANCHOR_NUID})\n` +
+          `selectedDrive=${selectedDrive} goal=${selectedGoal}\n` +
+          `steps (${stepIds.length}): ${stepIds.join(' -> ') || noStepsNote}`,
+        { ok: true, action: 'plan', focalNuid: focal?.nuid ?? ROOT_ANCHOR_NUID, plan },
+      );
+    },
+  };
+
+  // 7. ODIN_VALKYRIE — Speculative @workspace/swarm Forks, 6-Valkyrie Hypothesis Tournament & Freya Promotion
+  const valkyrieSchema = z.object({
+    action: z
+      .enum(['branch', 'tournament', 'promote', 'job_status', 'job_list', 'job_cancel'])
+      .default('tournament')
+      .describe('Run a scoped speculative Valkyrie fork (zero canon mutation), pit competing hypotheses in a 6-Valkyrie Tournament (auto-runs in background on large vaults), promote a verified winner, or poll/cancel a background job.'),
+    focalEntity: z.string().optional().describe('Focal card title or NUID.'),
+    goal: z.string().optional().describe('Investigation question or goal for the 6-Valkyrie Hypothesis Tournament.'),
+    background: z.boolean().optional().describe('Run tournament asynchronously and return jobId immediately (default true when vault > 1500 cards).'),
+    jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),
+    maxScopeCards: z.number().int().min(10).max(500).optional().describe('Max pre-scoped cards on large vaults (default 120).'),
+    candidateWrites: z
+      .array(
+        z.object({
+          branchName: z.string(),
+          targetNuid: z.string().optional(),
+          title: z.string().optional(),
+          summary: z.string().optional(),
+          fields: z.record(z.unknown()).optional(),
+        }),
+      )
+      .optional()
+      .describe('Competing candidate branch edits to score in isolated copy-on-write forks before touching canon.'),
+    batchId: z.string().optional(),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinValkyrie: McpToolDefinition<typeof valkyrieSchema> = {
+    name: 'odin_valkyrie',
+    title: 'Odin Valkyries — Speculative Branches & Hypothesis Tournament',
+    description:
+      'Spawn disposable copy-on-write Valkyrie branches (Freya, Skuld, Sigrún, Brynhildr, Róta, Eir) and 6-Valkyrie Hypothesis Tournaments without mutating main canon; supports non-blocking background jobs on large vaults and Freya single-batchId promotion.',
+    schema: valkyrieSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    _meta: { ui: { resourceUri: HLIDSKJALF_UI_URI } },
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+      const tbdBefore = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'job_list') {
+        const list = session.jobs.listJobs().filter((j) => j.kind === 'valkyrie_tournament');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Valkyrie Background Jobs (${list.length})\n` +
+            (list.map((j) => `- ${j.id} [${j.status}] ${j.progress}`).join('\n') || '// none'),
+          { ok: true, action: 'job_list', jobs: list },
+        );
+      }
+
+      if (args.action === 'job_cancel') {
+        const rec = args.jobId ? session.jobs.cancelJob(args.jobId) : null;
+        if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
+        return makeToolResult(`@LORE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
+      }
+
+      if (args.action === 'job_status') {
+        const rec = args.jobId ? session.jobs.getStatus(args.jobId) : null;
+        if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
+        if (rec.status === 'completed' && rec.resultText) {
+          return makeToolResult(rec.resultText, { ok: true, action: 'job_status', job: rec, ...(rec.resultData ?? {}) });
+        }
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
+          { ok: rec.status !== 'failed', action: 'job_status', job: rec },
+          rec.status === 'failed',
+        );
+      }
+
+      if (args.action === 'tournament') {
+        const goalText = String(args.goal ?? args.focalEntity ?? 'Evaluate leading hypotheses across visible vault').trim();
+        const maxScope = args.maxScopeCards ?? 120;
+
+        const runTournamentTask = () => {
+          let scopedCardNuids: string[] | undefined;
+          if (world.cards.size > 200) {
+            const scoped = new Set<string>();
+            const adj = getWorldAdjacencyIndex(world);
+            const qLow = goalText.toLowerCase();
+            for (const c of world.cards.values()) {
+              if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) continue;
+              if (c.title.toLowerCase().includes(qLow) || qLow.includes(c.title.toLowerCase())) {
+                scoped.add(c.nuid);
+                if (scoped.size >= Math.floor(maxScope / 2)) break;
+              }
+            }
+            for (const hit of session.getSemanticIndex().search(goalText, Math.min(60, maxScope))) {
+              scoped.add(hit.nuid);
+              for (const l of [...(adj.out.get(hit.nuid) ?? []), ...(adj.inc.get(hit.nuid) ?? [])].slice(0, 4)) {
+                scoped.add(l.sourceNuid);
+                scoped.add(l.targetNuid);
+                if (scoped.size >= maxScope) break;
+              }
+              if (scoped.size >= maxScope) break;
+            }
+            if (scoped.size > 0) scopedCardNuids = Array.from(scoped).slice(0, maxScope);
+          }
+
+          const tourney = runHypothesisTournament(engine, {
+            worldId,
+            goalText,
+            observer: eff.observer,
+            role: eff.role,
+            lexicon: session.getLexicon(),
+            ...(scopedCardNuids ? { scopedCardNuids } : {}),
+          });
+          const topHypothesis = tourney.ranked[0] ?? null;
+          session.crucible.recordStep({
+            tool: 'odin_valkyrie',
+            action: 'tournament',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: goalText,
+            targetLoreScriptV5: `// 6-Valkyrie Tournament: ${goalText.slice(0, 80)}`,
+            citedNuids: [],
+            tbdBefore,
+            tbdAfter: tbdBefore,
+            rejectReason: 'none',
+          });
+          const rankedLines = tourney.ranked.slice(0, 6).map(
+            (r, i) =>
+              `  #${i + 1} [${r.commitTier}, conf=${r.confidenceMilli}m, score=${r.score}] ${r.hypothesis.claimText} (supports=${r.supports.length}, contra=${r.contradictions.length})`,
+          );
+          const text = [
+            `@LORE_CONTEXT 1\n// 6-Valkyrie Hypothesis Tournament (canonUnmutated=${tourney.mainCanonHashBefore === tourney.mainCanonHashAfter}, scoped=${scopedCardNuids?.length ?? world.cards.size} cards)`,
+            `goal: "${goalText}"`,
+            ...(rankedLines.length > 0 ? ['// Ranked Hypotheses:', ...rankedLines] : ['// Ranked Hypotheses: none found in scope']),
+            ...(tourney.openGaps.length > 0 ? [`// Open Gaps (${tourney.openGaps.length}): ${tourney.openGaps.slice(0, 5).join(' ; ')}`] : []),
+          ].join('\n');
+          return {
+            text,
+            data: {
+              ok: true,
+              action: 'tournament',
+              canonUnmutated: tourney.mainCanonHashBefore === tourney.mainCanonHashAfter,
+              topHypothesis,
+              rankedCount: tourney.ranked.length,
+              tournament: tourney,
+            },
+          };
+        };
+
+        const runAsync = args.background ?? world.cards.size > 1500;
+        if (runAsync) {
+          const job = session.jobs.enqueue('valkyrie_tournament', () => runTournamentTask());
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// Started background 6-Valkyrie Hypothesis Tournament jobId="${job.id}" (status=${job.status}). Poll via odin_valkyrie({ action: "job_status", jobId: "${job.id}" }).`,
+            { ok: true, action: 'tournament', status: job.status, jobId: job.id, background: true },
+          );
+        }
+
+        const syncRes = runTournamentTask();
+        return makeToolResult(syncRes.text, syncRes.data);
+      }
+
+      const focal =
+        (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
+        engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
+
+      if (!focal) {
+        return makeToolResult('Create or specify at least one visible focal card before branching.', { ok: false, error: 'no_focal_card' }, true);
+      }
+
+      if (!args.candidateWrites || args.candidateWrites.length === 0) {
+        const dryFork = runValkyrieFork(engine, {
+          forkId: `mcp-fork-${session.getWorld().tick + 1}`,
+          worldId,
+          focalNuid: focal.nuid,
+          goalSummary: args.goal ?? `Audit ${focal.title}`,
+          autoCanonicalizeOnPass: false,
+          persistLessonsToMimir: false,
+          planRound: () => ({
+            strategies: [
+              {
+                branchId: 'skuld-audit-1',
+                name: 'Skuld Read-Only Audit',
+                actor: 'valkyrie:skuld',
+                driveWeights: { curiosity: 750, safety: 800 },
+                facts: {},
+                candidateWrites: [],
+              },
+            ],
+          }),
+        });
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Valkyrie dry-run fork on "${focal.title}" (${focal.nuid}) — main canon untouched`,
+          { ok: true, action: 'branch', dryRun: true, fork: dryFork },
+        );
+      }
+
+      const strategies: SubAgentStrategy[] = args.candidateWrites.map((cw, idx) => ({
+        branchId: `valk-br-${idx + 1}`,
+        name: cw.branchName,
+        actor: `valkyrie:skuld-${idx + 1}`,
+        driveWeights: { curiosity: 800, safety: 700 },
+        facts: {},
+        candidateWrites: [
+          {
+            targetNuid: cw.targetNuid ?? focal.nuid,
+            ...(cw.title ? { title: cw.title } : {}),
+            ...(cw.fields ? { fields: cw.fields } : {}),
+          },
+        ],
+      }));
+
+      const swarmRes = runSpeculativeSwarm(engine, {
+        worldId,
+        focalNuid: focal.nuid,
+        strategies,
+      });
+
+      let promotedBatchId: string | null = null;
+      if (args.action === 'promote' && swarmRes.winner) {
+        if (session.security.readOnly || !canDirectlyCommitCanon(eff.role, session.security.readOnly)) {
+          return makeToolResult('[Heimdall Gate] Freya promotion requires writable clearance.', { ok: false, error: 'read_only' }, true);
+        }
+        if (swarmRes.winner.score.verdict === 'failed') {
+          session.crucible.recordStep({
+            tool: 'odin_valkyrie',
+            action: 'promote',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: `promote:${swarmRes.winner.name}`,
+            targetLoreScriptV5: `// rejected failed branch ${swarmRes.winner.branchId}`,
+            citedNuids: [focal.nuid],
+            tbdBefore,
+            tbdAfter: tbdBefore,
+            rejectReason: 'promise_violation',
+          });
+          return makeToolResult(
+            `[Freya Arbiter Rejected] Winning branch "${swarmRes.winner.name}" had verdict="failed" and cannot touch canon.`,
+            { ok: false, action: 'promote', verdict: 'failed' },
+            true,
+          );
+        }
+        promotedBatchId = args.batchId?.trim() || `freya-promote-${session.getWorld().tick + 1}`;
+        cherryPickBranchToCanon(engine, swarmRes.winner, {
+          worldId,
+          actor: `freya:mcp:${eff.observer}`,
+          batchId: promotedBatchId,
+        });
+        session.persistVault();
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+      }
+
+      session.crucible.recordStep({
+        tool: 'odin_valkyrie',
+        action: args.action,
+        observer: eff.observer,
+        role: eff.role,
+        deterministicOrganSolved: true,
+        sourceText: `valkyrie:${args.action}:${focal.title}`,
+        targetLoreScriptV5: `// Freya winner=${swarmRes.winner?.name ?? 'none'}`,
+        citedNuids: [focal.nuid],
+        tbdBefore,
+        tbdAfter: session.countVisibleTbds(eff.observer, eff.role),
+        rejectReason: 'none',
+      });
+
+      return makeToolResult(
+        `@LORE_CONTEXT 1\n// Valkyrie Swarm (${swarmRes.branches.length} branches) -> Freya winner="${swarmRes.winner?.name ?? 'none'}" score=${swarmRes.winner?.score.totalScore ?? 0}${promotedBatchId ? ` PROMOTED batchId="${promotedBatchId}"` : ' (speculative only)'}`,
+        {
+          ok: true,
+          action: args.action,
+          focalNuid: focal.nuid,
+          promotedBatchId,
+          winnerBranchId: swarmRes.winner?.branchId ?? null,
+          winnerName: swarmRes.winner?.name ?? null,
+          winnerScore: swarmRes.winner?.score ?? null,
+          marginOverRunnerUp: swarmRes.marginOverRunnerUp,
+          branches: swarmRes.branches.map((b) => ({
+            branchId: b.branchId,
+            name: b.name,
+            score: b.score,
+            planSteps: b.planSteps,
+          })),
+        },
+      );
+    },
+  };
+
+  return [
+    odinHuginn,
+    odinMuninn,
+    odinMimir,
+    odinYggdrasil,
+    odinLorescript,
+    odinNorn,
+    odinValkyrie,
+  ];
+}

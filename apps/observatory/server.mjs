@@ -71,6 +71,7 @@ import { handleSleepAndCognitionRoutes } from './server/routes/sleepAndCognition
 import { handleSwarmAndTaskRoutes } from './server/routes/swarmAndTaskRoutes.mjs';
 import { handleChatRoutes } from './server/routes/chatRoutes.mjs';
 import { handleDiagnosticsAndEvalRoutes } from './server/routes/diagnosticsAndEvalRoutes.mjs';
+import { handleMcpRoutes } from './server/routes/mcpRoutes.mjs';
 
 function initObservatoryRuntime() {
   registerUploadExitHandlers();
@@ -84,6 +85,7 @@ function initObservatoryRuntime() {
 initObservatoryRuntime();
 
 const ROUTE_HANDLERS = [
+  handleMcpRoutes,
   handleStateAndCoreRoutes,
   handleIngestAndVaultRoutes,
   handleLexiconAndWhisperRoutes,

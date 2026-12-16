@@ -18,7 +18,8 @@
       "@workspace/core-store-json": ["./packages/core-store-json/src/index.ts"],
       "@workspace/play": ["./packages/play/src/index.ts"],
       "@workspace/linguistics": ["./packages/linguistics/src/index.ts"],
-      "@workspace/swarm": ["./packages/swarm/src/index.ts"]
+      "@workspace/swarm": ["./packages/swarm/src/index.ts"],
+      "@workspace/mcp": ["./packages/mcp/src/index.ts"]
     }
   },
   "include": ["packages/**/*", "apps/**/*", "scripts/**/*"]

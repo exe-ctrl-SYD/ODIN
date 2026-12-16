@@ -1,0 +1,218 @@
+// @target: /packages/mcp/src/cli.ts | @lang: typescript | @theory: Operating Systems & Dual-Mode IPC
+// @intent: Odin MCP stdio CLI entrypoint that bridges to Observatory loopback 127.0.0.1:3100/mcp when live on a matching workspace, falling back seamlessly to an isolated 96 MB headless Mimir session.
+
+import http from 'node:http';
+import readline from 'node:readline';
+import { createHeadlessOdinSession } from './headlessSession';
+import {
+  createSecurityConfigFromEnv,
+  parseObserverRole,
+  type McpSecurityConfig,
+  type McpToolProfile,
+} from './security';
+import { createOdinMcpServer } from './server';
+
+interface ParsedCliArgs {
+  dataRootDir?: string;
+  workspaceId?: string;
+  port: number;
+  headlessOnly: boolean;
+  securityOverrides: Partial<McpSecurityConfig>;
+}
+
+function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
+  const securityOverrides: Partial<McpSecurityConfig> = {};
+  let dataRootDir: string | undefined;
+  let workspaceId: string | undefined;
+  let port = Number(process.env.ODIN_OBSERVATORY_PORT ?? process.env.PORT ?? 3100);
+  let headlessOnly = process.env.ODIN_MCP_HEADLESS_ONLY === '1';
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const next = argv[i + 1];
+    if (arg === '--data-dir' && next) {
+      dataRootDir = next;
+      i += 1;
+    } else if (arg.startsWith('--data-dir=')) {
+      dataRootDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--workspace' && next) {
+      workspaceId = next;
+      securityOverrides.pinnedWorkspaceId = next;
+      securityOverrides.workspaceLocked = true;
+      i += 1;
+    } else if (arg.startsWith('--workspace=')) {
+      workspaceId = arg.slice('--workspace='.length);
+      securityOverrides.pinnedWorkspaceId = workspaceId;
+      securityOverrides.workspaceLocked = true;
+    } else if (arg === '--max-role' && next) {
+      securityOverrides.maxRole = parseObserverRole(next, 'player');
+      i += 1;
+    } else if (arg.startsWith('--max-role=')) {
+      securityOverrides.maxRole = parseObserverRole(arg.slice('--max-role='.length), 'player');
+    } else if (arg === '--observer' && next) {
+      securityOverrides.defaultObserver = next;
+      i += 1;
+    } else if (arg.startsWith('--observer=')) {
+      securityOverrides.defaultObserver = arg.slice('--observer='.length);
+    } else if (arg === '--read-only') {
+      securityOverrides.readOnly = true;
+    } else if (arg === '--no-crucible') {
+      securityOverrides.crucibleOptOut = true;
+    } else if (arg === '--profile' && next) {
+      securityOverrides.profile = (next === 'lite' ? 'lite' : 'full') as McpToolProfile;
+      i += 1;
+    } else if (arg.startsWith('--profile=')) {
+      const p = arg.slice('--profile='.length);
+      securityOverrides.profile = (p === 'lite' ? 'lite' : 'full') as McpToolProfile;
+    } else if (arg === '--port' && next) {
+      port = Number(next) || 3100;
+      i += 1;
+    } else if (arg.startsWith('--port=')) {
+      port = Number(arg.slice('--port='.length)) || 3100;
+    } else if (arg === '--headless-only') {
+      headlessOnly = true;
+    }
+  }
+
+  return {
+    ...(dataRootDir ? { dataRootDir } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    port,
+    headlessOnly,
+    securityOverrides,
+  };
+}
+
+function postLoopbackMcpJson(
+  port: number,
+  bodyStr: string,
+  sessionId?: string,
+  timeoutMs = 8000,
+): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/mcp',
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(bodyStr, 'utf8'),
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 500,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'));
+    });
+    req.on('error', reject);
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function probeLiveObservatoryMcp(port: number): Promise<{ online: boolean; workspaceId?: string }> {
+  try {
+    const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 'probe-1', method: 'ping' });
+    const res = await postLoopbackMcpJson(port, pingBody, 'stdio-probe', 350);
+    if (res.statusCode === 200) {
+      const wsHeader = res.headers['x-odin-workspace-id'];
+      const workspaceId = typeof wsHeader === 'string' ? wsHeader.trim() : undefined;
+      return { online: true, workspaceId };
+    }
+    return { online: false };
+  } catch {
+    return { online: false };
+  }
+}
+
+async function main(): Promise<void> {
+  // Keep stdout strictly pure JSON-RPC 2.0 lines
+  console.log = (...args: unknown[]) => {
+    process.stderr.write(`${args.map((a) => String(a)).join(' ')}\n`);
+  };
+
+  const parsed = parseCliArgs(process.argv.slice(2));
+  const effectiveSec = createSecurityConfigFromEnv(parsed.securityOverrides);
+
+  const canBridgeToObservatory =
+    !parsed.headlessOnly &&
+    effectiveSec.maxRole === 'creator' &&
+    !effectiveSec.readOnly &&
+    effectiveSec.profile === 'full' &&
+    !effectiveSec.crucibleOptOut;
+
+  if (canBridgeToObservatory) {
+    const probe = await probeLiveObservatoryMcp(parsed.port);
+    const workspaceMatches =
+      !effectiveSec.pinnedWorkspaceId ||
+      !probe.workspaceId ||
+      probe.workspaceId.toLowerCase() === effectiveSec.pinnedWorkspaceId.toLowerCase();
+
+    if (probe.online && workspaceMatches) {
+      let bridgeSessionId = `stdio-bridge-${process.pid}`;
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('Content-Length:')) return;
+        void postLoopbackMcpJson(parsed.port, trimmed, bridgeSessionId, 30000)
+          .then((res) => {
+            const hdrSid = res.headers['mcp-session-id'];
+            if (typeof hdrSid === 'string' && hdrSid.trim()) bridgeSessionId = hdrSid.trim();
+            if (res.statusCode === 200 && res.body.trim()) {
+              process.stdout.write(`${res.body.trim()}\n`);
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            process.stdout.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32603, message: `Observatory bridge error: ${msg}` },
+              })}\n`,
+            );
+          });
+      });
+      return;
+    }
+  }
+
+  // Boot isolated single-writer 96 MB headless session
+  const session = createHeadlessOdinSession({
+    ...(parsed.dataRootDir ? { dataRootDir: parsed.dataRootDir } : {}),
+    ...(parsed.workspaceId ? { workspaceId: parsed.workspaceId } : {}),
+    security: parsed.securityOverrides,
+  });
+  const mcpServer = createOdinMcpServer(session);
+
+  const shutdown = (): void => {
+    mcpServer.close();
+  };
+  process.on('SIGINT', () => {
+    shutdown();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    shutdown();
+    process.exit(0);
+  });
+  process.on('exit', shutdown);
+
+  mcpServer.attachStdio({ onClose: shutdown });
+}
+
+void main();

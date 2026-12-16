@@ -1,0 +1,13 @@
+// @target: /packages/mcp/src/index.ts | @lang: typescript | @theory: Module Packaging
+// @intent: Public barrel export for @workspace/mcp (Odin Dual-Intent MCP Server).
+
+export * from './security';
+export * from './protocol';
+export * from './crucible';
+export * from './jobManager';
+export * from './headlessSession';
+export * from './uiApp';
+export * from './resources';
+export * from './prompts';
+export * from './server';
+export { buildHlidskjalfUiSnapshot } from './tools/cognitiveTools';

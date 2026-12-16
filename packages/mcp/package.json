@@ -1,0 +1,29 @@
+{
+  "name": "@workspace/mcp",
+  "version": "1.0.0",
+  "author": "Syd",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Odin Dual-Intent MCP Server: Outward 11-Pantheon Cognitive Exocortex + Hlidskjalf MCP App UI, and Inward Two-Stage Refinery v2 Crucible with Apache-2.0 Data Sovereignty.",
+  "bin": {
+    "odin-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./cli": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "node --max-old-space-size=96 --max-semi-space-size=2 scripts/build-dist.mjs"
+  },
+  "dependencies": {
+    "@workspace/core": "*",
+    "@workspace/core-store-json": "*",
+    "@workspace/linguistics": "*",
+    "@workspace/swarm": "*",
+    "zod": "^3.25.76"
+  }
+}

@@ -323,9 +323,6 @@ export function runHypothesisTournament(
 
   const visibleList = mainEngine.queries.card.list({ worldId, observer, role });
   const visibleMap = new Map(visibleList.map((c) => [c.nuid, c]));
-  const scopedSet = options.scopedCardNuids && options.scopedCardNuids.length > 0
-    ? new Set(options.scopedCardNuids.filter((id) => visibleMap.has(id)))
-    : new Set(visibleList.map((c) => c.nuid));
 
   const forkEngine = forkSpeculativeBranch(mainEngine, {
     worldId,
@@ -336,6 +333,22 @@ export function runHypothesisTournament(
     role,
   });
   const forkWorld = forkEngine.store.getWorld(worldId);
+
+  let scopedSet: Set<string>;
+  if (options.scopedCardNuids && options.scopedCardNuids.length > 0) {
+    scopedSet = new Set(options.scopedCardNuids.filter((id) => visibleMap.has(id)));
+  } else if (visibleList.length > 500) {
+    const forkScoped: string[] = [];
+    for (const nuid of forkWorld.cards.keys()) {
+      if (visibleMap.has(nuid)) {
+        forkScoped.push(nuid);
+        if (forkScoped.length >= 500) break;
+      }
+    }
+    scopedSet = new Set(forkScoped);
+  } else {
+    scopedSet = new Set(visibleList.map((c) => c.nuid));
+  }
 
   try {
   const scopedCards: CoreCardRecord[] = [];

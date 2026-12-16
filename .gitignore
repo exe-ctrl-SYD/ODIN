@@ -6,3 +6,7 @@ data/
 fixtures/third-party/
 
 .sealed-eval/
+*.sidecar.local.json
+crucible-staging*.jsonl
+*.refinery-private.jsonl
+*.mcp-vault.lock

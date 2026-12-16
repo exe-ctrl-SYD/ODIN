@@ -1,0 +1,221 @@
+// @target: /packages/mcp/src/resources.ts | @lang: typescript | @theory: Virtual URI Addressing & Heimdall Access Control
+// @intent: Expose Heimdall-gated odin:// resources (vault summary, card lids/boxes, learning agenda, active tasks, journal changes, live GBNF grammars, Crucible sovereignty) and ui://odin/hlidskjalf.html.
+
+import {
+  LORESCRIPT_V5_GBNF_GRAMMAR,
+  buildOpCallGbnfGrammar,
+} from '@workspace/core';
+import { ROOT_ANCHOR_NUID, type OdinMcpSession } from './headlessSession';
+import type {
+  McpResourceDefinition,
+  McpResourceReadResult,
+  McpResourceTemplateDefinition,
+} from './protocol';
+import { resolveEffectiveObserver } from './security';
+import { HLIDSKJALF_UI_URI, renderHlidskjalfMcpAppHtml } from './uiApp';
+
+export function listOdinMcpResources(): readonly McpResourceDefinition[] {
+  return [
+    {
+      uri: HLIDSKJALF_UI_URI,
+      name: 'Odin Hlidskjalf Studio UI',
+      description: 'Interactive 4-tab Hlidskjalf Constellation, Solver Arena, Whisper Desk, and Crucible Sovereignty HUD.',
+      mimeType: 'text/html;profile=mcp-app',
+      _meta: {
+        ui: { prefersBorder: true },
+      },
+    },
+    {
+      uri: 'odin://vault/summary',
+      name: 'Odin Vault Summary',
+      description: 'Active workspace manifest, visible node/edge counts, Heimdall clearance ceiling, and mounted cartridges.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'odin://agenda/unknowns',
+      name: 'Yggdrasil Learning Agenda & [TBD] Frontier',
+      description: 'Pending [TBD] unknowns and Yggdrasil lexical/concept whispers.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'odin://tasks/active',
+      name: 'Active Norn Tasks',
+      description: 'Active Norn GOAP / HTN task cards and step progress.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'odin://jobs/active',
+      name: 'Active Background MCP Jobs',
+      description: 'Queued, running, and recently completed background Valkyrie Tournament & Crucible Sleep jobs.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'odin://changes/recent',
+      name: 'Recent Mimir Canon Changes',
+      description: 'Recent undoable batchId / changeId journal entries.',
+      mimeType: 'application/json',
+    },
+    {
+      uri: 'odin://grammar/lorescript.gbnf',
+      name: 'LoreScript v5 GBNF Grammar',
+      description: 'llama.cpp-compatible GBNF grammar constraining local SLM generation to valid LoreScript v5.',
+      mimeType: 'text/plain',
+    },
+    {
+      uri: 'odin://grammar/opcall.gbnf',
+      name: 'Entity-Grounded OpCall GBNF Grammar',
+      description: 'Dynamic GBNF grammar populated with the active vault’s visible entity titles/NUIDs for hallucination-free SLM tool calls.',
+      mimeType: 'text/plain',
+    },
+    {
+      uri: 'odin://crucible/sovereignty',
+      name: 'Crucible Sovereignty & Calibration HUD',
+      description: 'Transducer Weaning Gauge, Rune Descent Brier/ECE calibration, and Apache-2.0 opt-out status.',
+      mimeType: 'application/json',
+    },
+  ];
+}
+
+export function listOdinMcpResourceTemplates(): readonly McpResourceTemplateDefinition[] {
+  return [
+    {
+      uriTemplate: 'odin://card/{nuid}/lid',
+      name: 'Card Lid (5-Pillar CognitiveNodeView)',
+      description: 'Compact 5-pillar Lid summary and directional links for a card without opening raw Box prose.',
+      mimeType: 'application/json',
+    },
+    {
+      uriTemplate: 'odin://card/{nuid}/box',
+      name: 'Card Box (Prose & LoreScript)',
+      description: 'Full Box prose and executable LoreScript source (enforces Heimdall downward seal inheritance).',
+      mimeType: 'text/plain',
+    },
+  ];
+}
+
+export function readOdinMcpResource(
+  session: OdinMcpSession,
+  uri: string,
+): McpResourceReadResult | null {
+  if (uri === HLIDSKJALF_UI_URI) {
+    return {
+      uri: HLIDSKJALF_UI_URI,
+      mimeType: 'text/html;profile=mcp-app',
+      text: renderHlidskjalfMcpAppHtml(),
+      _meta: {
+        ui: { prefersBorder: true },
+      },
+    };
+  }
+
+  const eff = resolveEffectiveObserver(session.security);
+  const engine = session.getEngine();
+  const world = session.getWorld();
+  const worldId = session.getWorldId();
+
+  if (uri === 'odin://vault/summary') {
+    const visibleCards = engine.queries.card
+      .list({ worldId, observer: eff.observer, role: eff.role })
+      .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+    const payload = {
+      workspaceId: session.getActiveWorkspaceId(),
+      manifest: session.getWorkspaceManifest(),
+      mode: session.mode,
+      observer: eff.observer,
+      role: eff.role,
+      readOnly: session.security.readOnly,
+      profile: session.security.profile,
+      visibleCardCount: visibleCards.length,
+      totalLinkCount: world.links.length,
+      visibleTbdCount: session.countVisibleTbds(eff.observer, eff.role),
+      tick: world.tick,
+      mountedCartridges: session.getMountedCartridges().list(),
+    };
+    return { uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) };
+  }
+
+  if (uri === 'odin://agenda/unknowns') {
+    const whispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+    const frontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role });
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ whispers, tbdFrontier: frontier }, null, 2),
+    };
+  }
+
+  if (uri === 'odin://tasks/active') {
+    const tasks = engine.queries.card
+      .list({ worldId, observer: eff.observer, role: eff.role })
+      .filter((c) => c.tags?.includes('odin-task') || Boolean(c.fields?.odin_task_goal))
+      .map((t) => ({
+        nuid: t.nuid,
+        title: t.title,
+        goal: t.fields?.odin_task_goal,
+        status: t.fields?.odin_task_status ?? 'active',
+        steps: t.fields?.odin_task_steps ?? 0,
+      }));
+    return { uri, mimeType: 'application/json', text: JSON.stringify({ tasks }, null, 2) };
+  }
+
+  if (uri === 'odin://jobs/active') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ jobs: session.jobs.listJobs() }, null, 2),
+    };
+  }
+
+  if (uri === 'odin://changes/recent') {
+    const changes = engine.queries.changes.list({ worldId }).slice(-25);
+    return { uri, mimeType: 'application/json', text: JSON.stringify({ changes }, null, 2) };
+  }
+
+  if (uri === 'odin://grammar/lorescript.gbnf') {
+    return { uri, mimeType: 'text/plain', text: LORESCRIPT_V5_GBNF_GRAMMAR };
+  }
+
+  if (uri === 'odin://grammar/opcall.gbnf') {
+    const candidates = engine.queries.card
+      .list({ worldId, observer: eff.observer, role: eff.role })
+      .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+      .map((c) => c.title);
+    return { uri, mimeType: 'text/plain', text: buildOpCallGbnfGrammar(candidates) };
+  }
+
+  if (uri === 'odin://crucible/sovereignty') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(session.crucible.getSovereigntySnapshot(), null, 2),
+    };
+  }
+
+  const lidMatch = /^odin:\/\/card\/([^/]+)\/lid$/.exec(uri);
+  if (lidMatch) {
+    const ref = decodeURIComponent(lidMatch[1]);
+    const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
+    if (!card) return null;
+    const lid = session.extractCardLid(card, eff.observer, eff.role);
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({ nuid: card.nuid, title: card.title, sig: card.sig, lid }, null, 2),
+    };
+  }
+
+  const boxMatch = /^odin:\/\/card\/([^/]+)\/box$/.exec(uri);
+  if (boxMatch) {
+    const ref = decodeURIComponent(boxMatch[1]);
+    const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
+    if (!card) return null;
+    if (card.boundary?.state === 'sealed' && eff.role !== 'creator') return null;
+    return {
+      uri,
+      mimeType: 'text/plain',
+      text: session.readCardBoxContent(card),
+    };
+  }
+
+  return null;
+}

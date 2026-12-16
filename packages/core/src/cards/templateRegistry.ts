@@ -814,3 +814,44 @@ export function validateCardLinksAgainstTemplate(
   }
   return results;
 }
+
+const LEGACY_TABLETOP_QUESTION_RE =
+  /(?:originating culture|place of manufacture|overall physique|slender;\s*robust|emigrated after a factory closure|magic system|armor class|hit points|loot|quest)/i;
+
+/**
+ * Detects legacy TTRPG-specific template prompts so domain-general knowledge workflows can replace them.
+ */
+export function isLegacyTabletopQuestionText(text: string): boolean {
+  return LEGACY_TABLETOP_QUESTION_RE.test(String(text ?? ''));
+}
+
+/**
+ * Emits a clean domain-general knowledge gap question tailored to the entity SIG and title.
+ */
+export function getDomainGeneralGapQuestion(
+  sig: string,
+  cardTitle: string,
+  fieldKey?: string,
+): string {
+  const cleanSig = String(sig ?? 'CPT').trim().toUpperCase();
+  const title = String(cardTitle ?? 'this entity').trim() || 'this entity';
+  if (cleanSig === 'ITM' || cleanSig === 'SUB') {
+    return `What is the composition, primary function, and mechanism of "${title}"?`;
+  }
+  if (cleanSig === 'PHY' || cleanSig === 'STR') {
+    return `What is the structural organization, location, and primary role of "${title}"?`;
+  }
+  if (cleanSig === 'BIO' || cleanSig === 'PRC') {
+    return `What triggers "${title}", what are its key stages, and what are its outcomes?`;
+  }
+  if (cleanSig === 'CND') {
+    return `What are the causes, observable indicators, and effects of "${title}"?`;
+  }
+  if (cleanSig === 'TEC' || cleanSig === 'MOD' || cleanSig === 'SYS') {
+    return `What are the core components, interfaces, and operating constraints of "${title}"?`;
+  }
+  if (cleanSig === 'PER' || cleanSig === 'ORG') {
+    return `What is "${title}"'s primary role, domain contribution, and key relationships?`;
+  }
+  return `What is the definition, scope, and key relationships of "${title}"${fieldKey ? ` (field: ${fieldKey})` : ''}?`;
+}

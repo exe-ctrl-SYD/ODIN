@@ -1,0 +1,553 @@
+// @target: /packages/mcp/src/headlessSession.ts | @lang: typescript | @theory: Cognitive Architecture & Persistence
+// @intent: Provide a unified OdinMcpSession interface backed either by an isolated 96 MB headless Mimir vault session or Observatory's live Hlidskjalf runtime.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  CardBodyBlobStore,
+  createMountedCartridgeIndex,
+  loadSituationalCortexSnapshot,
+  loadWorkspaceManifest,
+  loadWorldVaultFromDisk,
+  loadYggdrasilLexiconFromDisk,
+  resolveWorkspacePaths,
+  saveSituationalCortexSnapshot,
+  saveWorkspaceManifest,
+  saveWorldVaultToDisk,
+  saveYggdrasilLexiconToDisk,
+  type FractalWorkspaceManifest,
+  type FractalWorkspacePaths,
+  type MountedCartridgeIndex,
+} from '@workspace/core-store-json';
+import {
+  ALCHEMICAL_MARKS,
+  InMemoryJournalStore,
+  MetacognitiveRspEngine,
+  SituationalCortex,
+  YmirOrgan,
+  classifyEdgeVerbToAxis,
+  classifyEntitySig,
+  createBeliefLedger,
+  createEngine,
+  createInMemoryStore,
+  extractCognitiveNode,
+  filterCardForObserver,
+  generateUID,
+  getCategoryForSig,
+  getDefaultTemplateForSig,
+  getDefaultYggdrasilLexicon,
+  resetDefaultYggdrasilLexicon,
+  type BeliefLedger,
+  type CognitiveNodeView,
+  type ContainmentAxis,
+  type CoreCardRecord,
+  type CoreWorldState,
+  type EdgeDirection,
+  type LoreEngineInstance,
+  type ObserverRole,
+  type YggdrasilLexicalGraph,
+} from '@workspace/core';
+import { LocalSemanticIndex } from '@workspace/linguistics';
+import { OdinInwardCrucible } from './crucible';
+import { OdinMcpJobManager } from './jobManager';
+import {
+  acquireWorkspaceLockfile,
+  createSecurityConfigFromEnv,
+  type McpSecurityConfig,
+  type WorkspaceLockHandle,
+} from './security';
+
+export const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
+export const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
+
+export function getCardSummary(card: CoreCardRecord): string {
+  const fieldSum = card.fields?.summary;
+  if (typeof fieldSum === 'string' && fieldSum.trim()) return fieldSum.trim();
+  if (card.boundary?.summaryDigest) return String(card.boundary.summaryDigest).trim();
+  return '';
+}
+
+export function getCardCategoryLabel(card: CoreCardRecord): string {
+  const sig = String(card.sig || card.type || 'CPT').trim().toUpperCase();
+  const packCat = getCategoryForSig(sig, { domainPack: 'science' });
+  if (packCat && packCat !== sig) return `${sig} / ${packCat}`;
+  return sig;
+}
+
+export interface OdinMcpSession {
+  readonly mode: 'headless' | 'observatory';
+  readonly dataRootDir: string;
+  readonly security: McpSecurityConfig;
+  readonly crucible: OdinInwardCrucible;
+  readonly jobs: OdinMcpJobManager;
+  readonly mountedSpecialistOrgans: Set<string>;
+  getEngine(): LoreEngineInstance;
+  getWorld(): CoreWorldState;
+  getWorldId(): string;
+  getLexicon(): YggdrasilLexicalGraph;
+  getSemanticIndex(): LocalSemanticIndex;
+  getSituationalCortex(): SituationalCortex;
+  getYmirOrgan(): YmirOrgan;
+  getRspEngine(): MetacognitiveRspEngine;
+  getBeliefLedger(): BeliefLedger;
+  getMountedCartridges(): MountedCartridgeIndex;
+  getActiveWorkspaceId(): string;
+  getWorkspacePaths(): FractalWorkspacePaths;
+  getWorkspaceManifest(): FractalWorkspaceManifest;
+  listWorkspaces(): Array<{ id: string; name: string; active: boolean; dir: string }>;
+  switchWorkspace(workspaceId: string): FractalWorkspaceManifest;
+  allocateNextNuid(title: string, sig?: string): string;
+  findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null;
+  readCardBoxContent(card: CoreCardRecord): string;
+  extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView;
+  countVisibleTbds(observer: string, role: ObserverRole): number;
+  persistVault(): void;
+  reindexSemantics(): void;
+  close(): void;
+}
+
+export interface CreateHeadlessOdinSessionOptions {
+  dataRootDir?: string;
+  workspaceId?: string;
+  security?: Partial<McpSecurityConfig>;
+  skipLockfile?: boolean;
+}
+
+const VALID_AXES = new Set<ContainmentAxis>([
+  'spatial',
+  'taxonomic',
+  'compositional',
+  'scope',
+  'causal',
+  'associative',
+]);
+
+export function normalizeMcpAxis(raw: string | undefined, relation = 'related_to'): ContainmentAxis {
+  const low = String(raw ?? '').trim().toLowerCase();
+  if (VALID_AXES.has(low as ContainmentAxis)) return low as ContainmentAxis;
+  if (low === 'composition') return 'compositional';
+  if (low === 'temporal') return 'causal';
+  if (low === 'epistemic' || low === 'semantic') return 'associative';
+  return classifyEdgeVerbToAxis(relation);
+}
+
+export function normalizeMcpDirection(raw: string | undefined): EdgeDirection {
+  const low = String(raw ?? 'forward').trim().toLowerCase();
+  if (low === 'reverse' || low === '<<' || low === 'backward') return 'reverse';
+  if (low === 'bidirectional' || low === '<>' || low === '<<>>' || low === 'both') return 'bidirectional';
+  return 'forward';
+}
+
+export function formatDirectionalLinkArrow(
+  sourceTitle: string,
+  rel: string,
+  targetTitle: string,
+  direction: EdgeDirection = 'forward',
+): string {
+  const cleanRel = String(rel || 'related_to').trim().replace(/\s+/g, '_');
+  if (direction === 'reverse') return `[[${sourceTitle}]]<<${cleanRel}<<[[${targetTitle}]]`;
+  if (direction === 'bidirectional') return `[[${sourceTitle}]]<<${cleanRel}>>[[${targetTitle}]]`;
+  return `[[${sourceTitle}]]>>${cleanRel}>>[[${targetTitle}]]`;
+}
+
+export function inferCardSigSafe(title: string, explicitSig?: string): string {
+  if (explicitSig && explicitSig.trim()) return explicitSig.trim().toUpperCase();
+  const classified = classifyEntitySig({ title });
+  return (classified?.sig || 'CPT').toUpperCase();
+}
+
+export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOptions = {}): OdinMcpSession {
+  const dataRootDir = path.resolve(
+    options.dataRootDir ?? process.env.ODIN_DATA_DIR ?? path.resolve(process.cwd(), 'data'),
+  );
+  const security = createSecurityConfigFromEnv(options.security);
+  let activeWorkspaceId = options.workspaceId ?? security.pinnedWorkspaceId ?? 'default';
+
+  let wsPaths = resolveWorkspacePaths(dataRootDir, activeWorkspaceId);
+  activeWorkspaceId = wsPaths.id;
+
+  let lockHandle: WorkspaceLockHandle | null = options.skipLockfile
+    ? null
+    : acquireWorkspaceLockfile(wsPaths.dir);
+
+  let store = createInMemoryStore();
+  let journal = new InMemoryJournalStore();
+  let engine = createEngine({ store, journal });
+  let blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+  const semanticIndex = new LocalSemanticIndex();
+  const situationalCortex = new SituationalCortex({ seed: 42 });
+  const ymirOrgan = new YmirOrgan({ mode: 'propose_only', seed: 42 });
+  const rspEngine = new MetacognitiveRspEngine();
+  const mountedCartridges = createMountedCartridgeIndex();
+  let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
+  const crucible = new OdinInwardCrucible({
+    workspaceDir: wsPaths.dir,
+    initialOptOut: security.crucibleOptOut,
+  });
+  const jobs = new OdinMcpJobManager();
+  const mountedSpecialistOrgans = new Set<string>(
+    security.profile === 'full'
+      ? [
+          'odin_yggdrasil',
+          'odin_lorescript',
+          'odin_norn',
+          'odin_valkyrie',
+          'odin_synthesis',
+          'odin_cortex',
+          'odin_crucible',
+        ]
+      : [],
+  );
+
+  let nuidSeq = 1;
+  let manifest: FractalWorkspaceManifest = {
+    version: 1,
+    id: wsPaths.id,
+    name: wsPaths.isDefault ? 'Default Canon Vault' : wsPaths.id,
+    subject: wsPaths.isDefault ? 'Primary Odin Knowledge Canon' : wsPaths.id,
+    templateId: 'blank',
+    lexiconMode: 'seeded-9pos',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  function ensureRootAnchor(world: CoreWorldState): void {
+    if (!world.cards.has(ROOT_ANCHOR_NUID)) {
+      world.cards.set(ROOT_ANCHOR_NUID, {
+        id: ROOT_ANCHOR_NUID,
+        nuid: ROOT_ANCHOR_NUID,
+        version: 1,
+        title: 'Yggdrasil Root Anchor',
+        sig: 'RUNE',
+        type: 'RUNE',
+        templateId: 'odin-rune',
+        content: '// Odin Canonical Root',
+        tags: ['system-root'],
+        fields: { summary: 'Canonical root anchor of the Odin knowledge vault.' },
+      });
+    }
+  }
+
+  function reindexSemantics(): void {
+    semanticIndex.clear();
+    const world = engine.store.getWorld('default');
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) continue;
+      const body = `${getCardSummary(c)} ${String(c.content ?? '').slice(0, 1200)}`.trim();
+      const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
+      const aliases = Array.isArray(rawAliases)
+        ? rawAliases.map((a) => String(a).trim()).filter(Boolean)
+        : typeof rawAliases === 'string'
+          ? rawAliases.split(/[|,]/).map((a) => a.trim()).filter(Boolean)
+          : [];
+      semanticIndex.upsert(c.nuid, c.title, body, c.tags ?? [], { aliases });
+    }
+  }
+
+  function loadWorkspaceDiskState(targetWorkspaceId: string): FractalWorkspaceManifest {
+    const nextPaths = resolveWorkspacePaths(dataRootDir, targetWorkspaceId);
+    if (!options.skipLockfile && nextPaths.dir !== wsPaths.dir) {
+      const nextLock = acquireWorkspaceLockfile(nextPaths.dir);
+      lockHandle?.release();
+      lockHandle = nextLock;
+    }
+    wsPaths = nextPaths;
+    activeWorkspaceId = wsPaths.id;
+    crucible.rebindWorkspaceDir(wsPaths.dir);
+
+    const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
+    const nowIso = new Date().toISOString();
+    manifest = loadedManifest ?? {
+      version: 1,
+      id: wsPaths.id,
+      name: wsPaths.isDefault ? 'Default Canon Vault' : wsPaths.id,
+      subject: wsPaths.isDefault ? 'Primary Odin Knowledge Canon' : wsPaths.id,
+      templateId: 'blank',
+      lexiconMode: 'seeded-9pos',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    store = createInMemoryStore();
+    journal = new InMemoryJournalStore();
+    engine = createEngine({ store, journal });
+    blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+    beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
+
+    try {
+      if (fs.existsSync(wsPaths.cortexPath)) {
+        const snap = loadSituationalCortexSnapshot(wsPaths.cortexPath);
+        if (snap) situationalCortex.importSnapshot(snap);
+      }
+    } catch {
+      // non-fatal
+    }
+
+    try {
+      const savedLex = fs.existsSync(wsPaths.lexiconPath)
+        ? loadYggdrasilLexiconFromDisk(wsPaths.lexiconPath)
+        : null;
+      if (savedLex && Array.isArray(savedLex.synsets) && savedLex.synsets.length > 0) {
+        resetDefaultYggdrasilLexicon(savedLex);
+      } else {
+        resetDefaultYggdrasilLexicon();
+      }
+    } catch {
+      resetDefaultYggdrasilLexicon();
+    }
+
+    const world = engine.store.getWorld('default');
+    const vault = fs.existsSync(wsPaths.vaultPath) ? loadWorldVaultFromDisk(wsPaths.vaultPath) : null;
+    if (vault && Array.isArray(vault.cards) && vault.cards.length > 0) {
+      const remap = (id: string): string => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
+      world.cards.clear();
+      world.nuidAliases.clear();
+      for (const alias of vault.nuidAliases ?? []) {
+        if (!alias?.aliasNuid || !alias?.targetNuid) continue;
+        world.nuidAliases.set(alias.aliasNuid, { ...alias, targetNuid: remap(alias.targetNuid) });
+      }
+      for (const c of vault.cards) {
+        if (!c || !c.nuid) continue;
+        const nuid = remap(c.nuid);
+        world.cards.set(nuid, { ...c, id: nuid, nuid });
+      }
+      world.links.length = 0;
+      for (const l of vault.links ?? []) {
+        if (!l) continue;
+        world.links.push({
+          ...l,
+          sourceNuid: remap(l.sourceNuid),
+          targetNuid: remap(l.targetNuid),
+        });
+      }
+      world.epistemicEvents.length = 0;
+      for (const ev of vault.epistemicEvents ?? []) {
+        if (!ev) continue;
+        world.epistemicEvents.push({
+          ...ev,
+          subjectNuid: remap(ev.subjectNuid),
+          observerNuid: remap(ev.observerNuid),
+        });
+      }
+      world.memories.length = 0;
+      for (const mem of vault.memories ?? []) world.memories.push(mem);
+      world.whispers.clear();
+      for (const dId of vault.dismissedWhisperIds ?? []) {
+        if (dId) {
+          world.whispers.set(dId, {
+            id: dId,
+            message: '[DISMISSED]',
+            actor: 'yggdrasil:dismissed-tombstone',
+            tick: vault.tick ?? world.tick,
+            dismissed: true,
+          });
+        }
+      }
+      for (const w of vault.whispers ?? []) {
+        if (!w?.id || typeof w.message !== 'string') continue;
+        world.whispers.set(w.id, {
+          ...w,
+          ...(w.targetNuid ? { targetNuid: remap(w.targetNuid) } : {}),
+        });
+      }
+      if (Array.isArray(vault.recentChanges)) {
+        world.changes.length = 0;
+        for (const chg of vault.recentChanges) {
+          if (chg?.changeId) world.changes.push(chg);
+        }
+      }
+      if (typeof vault.tick === 'number') world.tick = vault.tick;
+      if (vault.settings) world.settings = vault.settings;
+    }
+
+    ensureRootAnchor(world);
+    nuidSeq = world.cards.size + 1;
+    reindexSemantics();
+    return manifest;
+  }
+
+  loadWorkspaceDiskState(activeWorkspaceId);
+
+  function persistVault(): void {
+    if (security.readOnly) return;
+    fs.mkdirSync(wsPaths.dir, { recursive: true });
+    const world = engine.store.getWorld('default');
+    for (const card of world.cards.values()) {
+      if (!card || card.deleted) continue;
+      if (typeof card.content === 'string' && card.content.length >= blobStore.thresholdChars) {
+        blobStore.spill(card.nuid, card.content);
+      }
+    }
+    saveWorldVaultToDisk(wsPaths.vaultPath, world);
+    saveSituationalCortexSnapshot(wsPaths.cortexPath, situationalCortex.exportSnapshot());
+    saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, getDefaultYggdrasilLexicon().exportSnapshot());
+    manifest = { ...manifest, updatedAt: new Date().toISOString() };
+    saveWorkspaceManifest(wsPaths.manifestPath, manifest);
+  }
+
+  function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
+    const trimmed = String(ref ?? '').trim();
+    if (!trimmed) return null;
+    const world = engine.store.getWorld('default');
+    const direct = world.cards.get(trimmed);
+    if (direct && !direct.deleted) {
+      return filterCardForObserver(world, direct, { observer, role });
+    }
+    const aliasRec = world.nuidAliases.get(trimmed);
+    if (aliasRec) {
+      const target = world.cards.get(aliasRec.targetNuid);
+      if (target && !target.deleted) {
+        return filterCardForObserver(world, target, { observer, role });
+      }
+    }
+    const low = trimmed.toLowerCase();
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted) continue;
+      if (c.title.trim().toLowerCase() === low) {
+        return filterCardForObserver(world, c, { observer, role });
+      }
+      const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
+      if (Array.isArray(rawAliases) && rawAliases.some((a) => String(a).trim().toLowerCase() === low)) {
+        return filterCardForObserver(world, c, { observer, role });
+      }
+      if (
+        typeof rawAliases === 'string' &&
+        rawAliases.split(',').some((a) => a.trim().toLowerCase() === low)
+      ) {
+        return filterCardForObserver(world, c, { observer, role });
+      }
+    }
+    return null;
+  }
+
+  function readCardBoxContent(card: CoreCardRecord): string {
+    if (typeof card.content === 'string' && card.content.trim().length > 0) {
+      return card.content;
+    }
+    const paged = blobStore.read(card.nuid);
+    return paged ?? card.content ?? '';
+  }
+
+  function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView {
+    const world = engine.store.getWorld('default');
+    const filtered = filterCardForObserver(world, card, { observer, role }) ?? card;
+    return extractCognitiveNode(filtered, {
+      links: world.links,
+    });
+  }
+
+  function countVisibleTbds(observer: string, role: ObserverRole): number {
+    const frontier = engine.queries.tbd.frontier({
+      worldId: 'default',
+      observer,
+      role,
+    });
+    if (Array.isArray(frontier)) return frontier.length;
+    if (frontier && typeof frontier === 'object' && Array.isArray((frontier as { items?: unknown[] }).items)) {
+      return (frontier as { items: unknown[] }).items.length;
+    }
+    const visible = engine.queries.card.list({ worldId: 'default', observer, role });
+    let count = 0;
+    for (const c of visible) {
+      for (const val of Object.values(c.fields ?? {})) {
+        if (typeof val === 'string' && val.includes('[TBD')) count += 1;
+      }
+    }
+    return count;
+  }
+
+  function allocateNextNuid(title: string, explicitSig?: string): string {
+    const world = engine.store.getWorld('default');
+    const sig = inferCardSigSafe(title, explicitSig);
+    for (let i = 0; i < ALCHEMICAL_MARKS.length; i += 1) {
+      try {
+        const candidate = generateUID({
+          world: 'ODIN',
+          sigil: sig,
+          name: title,
+          mark: ALCHEMICAL_MARKS[i],
+          creator: 'MCP',
+          allowCustomSigils: true,
+        });
+        if (!world.cards.has(candidate)) return candidate;
+      } catch {
+        break;
+      }
+    }
+    return `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
+  }
+
+  function listWorkspaces(): Array<{ id: string; name: string; active: boolean; dir: string }> {
+    const out: Array<{ id: string; name: string; active: boolean; dir: string }> = [
+      {
+        id: 'default',
+        name:
+          loadWorkspaceManifest(path.join(dataRootDir, 'odin-default-workspace.json'))?.name ??
+          'Default Canon Vault',
+        active: activeWorkspaceId === 'default',
+        dir: dataRootDir,
+      },
+    ];
+    const wsBase = path.join(dataRootDir, 'workspaces');
+    if (fs.existsSync(wsBase)) {
+      for (const entry of fs.readdirSync(wsBase, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const p = resolveWorkspacePaths(dataRootDir, entry.name);
+        const m = loadWorkspaceManifest(p.manifestPath);
+        out.push({
+          id: p.id,
+          name: m?.name ?? p.id,
+          active: activeWorkspaceId === p.id,
+          dir: p.dir,
+        });
+      }
+    }
+    return out;
+  }
+
+  return {
+    mode: 'headless',
+    dataRootDir,
+    security,
+    crucible,
+    jobs,
+    mountedSpecialistOrgans,
+    getEngine: () => engine,
+    getWorld: () => engine.store.getWorld('default'),
+    getWorldId: () => 'default',
+    getLexicon: () => getDefaultYggdrasilLexicon(),
+    getSemanticIndex: () => semanticIndex,
+    getSituationalCortex: () => situationalCortex,
+    getYmirOrgan: () => ymirOrgan,
+    getRspEngine: () => rspEngine,
+    getBeliefLedger: () => beliefLedger,
+    getMountedCartridges: () => mountedCartridges,
+    getActiveWorkspaceId: () => activeWorkspaceId,
+    getWorkspacePaths: () => wsPaths,
+    getWorkspaceManifest: () => manifest,
+    listWorkspaces,
+    switchWorkspace(workspaceId: string) {
+      if (security.workspaceLocked) {
+        throw new Error('Workspace switching is locked by Heimdall security configuration.');
+      }
+      return loadWorkspaceDiskState(workspaceId);
+    },
+    allocateNextNuid,
+    findVisibleCardByRef,
+    readCardBoxContent,
+    extractCardLid,
+    countVisibleTbds,
+    persistVault,
+    reindexSemantics,
+    close() {
+      jobs.cancelAll();
+      lockHandle?.release();
+      lockHandle = null;
+    },
+  };
+}
+
+export function getDefaultTemplateIdSafe(sig: string): string {
+  const tpl = getDefaultTemplateForSig(sig);
+  return typeof tpl === 'string' ? tpl : (tpl?.id ?? 'odin-concept');
+}

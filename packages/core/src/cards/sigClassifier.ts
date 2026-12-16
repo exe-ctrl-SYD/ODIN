@@ -974,6 +974,18 @@ const SCIENCE_RULE_BUCKETS: readonly ScienceRuleBucket[] = [
 const SCIENCE_TITLE_NON_PERSON_TERMS = new Set<string>([
   'sound', 'sounds', 'scan', 'scans', 'cat', 'mri', 'pet', 'eeg', 'ecg', 'ekg',
   'active', 'passive', 'high', 'low', 'sister', 'major', 'minor', 'free', 'open', 'closed',
+  'only', 'influence', 'influences', 'affect', 'affects', 'cause', 'causes', 'form', 'forms',
+  'involve', 'involves', 'produce', 'produces', 'regulate', 'regulates', 'release', 'releases',
+  'secrete', 'secretes', 'bind', 'binds', 'trigger', 'triggers', 'activate', 'activates',
+  'inhibit', 'inhibits', 'stimulate', 'stimulates', 'prevent', 'prevents', 'promote', 'promotes',
+  'increase', 'increases', 'decrease', 'decreases', 'primary', 'secondary', 'tertiary',
+  'direct', 'indirect', 'normal', 'abnormal', 'upper', 'lower', 'total', 'local', 'general',
+  'central', 'peripheral', 'other', 'most', 'some', 'both', 'each', 'every', 'many', 'several',
+  'various', 'certain', 'all', 'osteoblast', 'osteoblasts', 'osteoclast', 'osteoclasts',
+  'osteocyte', 'osteocytes', 'lymphocyte', 'lymphocytes', 'leukocyte', 'leukocytes',
+  'erythrocyte', 'erythrocytes', 'macrophage', 'macrophages', 'neutrophil', 'neutrophils',
+  'basophil', 'basophils', 'eosinophil', 'eosinophils', 'antibody', 'antibodies',
+  'immunoglobulin', 'immunoglobulins',
 ]);
 for (const bucket of SCIENCE_RULE_BUCKETS) {
   for (const tok of bucket.unigrams) SCIENCE_TITLE_NON_PERSON_TERMS.add(tok);
@@ -1068,10 +1080,13 @@ function looksLikeSciencePersonalName(rawTitle: string): boolean {
   for (let idx = hasAcademicHonorific ? 1 : 0; idx < words.length; idx += 1) {
     const w = words[idx];
     if (w.length >= 2 && w === w.toUpperCase() && /[A-Z]/.test(w)) return false;
+    if (/^(?:Ig[A-Z]|(?:m|t|r|si|mi)RNA|cAMP|pH|[A-Z][a-z]+[A-Z][A-Za-z0-9]*)$/.test(w)) {
+      return false;
+    }
     if (w.length === 1) continue;
     const low = w.toLowerCase();
     if (SCIENCE_TITLE_NON_PERSON_TERMS.has(low)) return false;
-    if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|itis|osis|oma|emia|penia|algia|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric)$/.test(low)) {
+    if (/(?:tion|sion|ology|ometry|oscopy|pathy|trophy|plasia|poiesis|stasis|lysis|genesis|itis|osis|oma|emia|penia|algia|phobia|philic|phobic|ular|atory|itory|logical|tomical|metric|blasts?|clasts?|cytes?|phils?|phages?|kines?|globulins?|somes?|meres?|tins?|ases?)$/.test(low)) {
       return false;
     }
   }

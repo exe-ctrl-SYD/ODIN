@@ -241,16 +241,35 @@ export function executeCatalogueOp(
 
   if (call.op === 'children') {
     const children: string[] = [];
+    const seenChildren = new Set<string>();
+    const addChild = (nuid: string): void => {
+      if (!seenChildren.has(nuid)) {
+        seenChildren.add(nuid);
+        children.push(nuid);
+      }
+    };
     for (const c of world.cards.values()) {
       if (c.deleted) continue;
       const vis = filterCardForObserver(world, c, { observer, role });
-      if (vis && vis.parentPlaceNuid === card.nuid) children.push(vis.nuid);
+      if (vis && vis.parentPlaceNuid === card.nuid) addChild(vis.nuid);
     }
+    const containmentRels = new Set(['contains', 'has_part', 'contains_subtype', 'includes', 'comprises', 'anchors', 'mentions']);
     for (const l of world.links) {
-      if (l.sourceNuid === card.nuid && ['contains', 'has_part', 'contains_subtype'].includes(l.relationshipType)) {
+      if (l.sourceNuid === card.nuid && containmentRels.has(l.relationshipType)) {
         const tgt = world.cards.get(l.targetNuid);
-        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, { observer, role }) && !children.includes(tgt.nuid)) {
-          children.push(tgt.nuid);
+        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, { observer, role })) {
+          addChild(tgt.nuid);
+        }
+      }
+    }
+    if (children.length === 0) {
+      for (const l of world.links) {
+        if (l.sourceNuid !== card.nuid) continue;
+        if (l.isSecret && role !== 'creator' && !String(observer).startsWith('creator:')) continue;
+        const tgt = world.cards.get(l.targetNuid);
+        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, { observer, role })) {
+          addChild(tgt.nuid);
+          if (children.length >= 64) break;
         }
       }
     }

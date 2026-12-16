@@ -1,0 +1,1154 @@
+// @target: /packages/mcp/src/tools/cognitiveTools.ts | @lang: typescript | @theory: Symbolic Co-Processors, Dialectical Synthesis & Inward Crucible
+// @intent: Implement Odin MCP tools #8-#11 (odin_solver, odin_synthesis, odin_cortex, odin_crucible) plus Zero-Token Hlidskjalf App-Only tools (_odin_ui_snapshot, _odin_ui_action).
+
+import { z } from 'zod';
+import {
+  BdiAgentRuntime,
+  CognitiveSymbolTable,
+  FactArena,
+  attendWorkingDesk,
+  buildCsrFromWorld,
+  collapseSuperpositions,
+  combineSourceEvidence,
+  compileBayesianNetwork,
+  compileLoreScriptBayesNodes,
+  compileLoreScriptConstraints,
+  computeValueOfInformation,
+  countCspSolutionsUpTo,
+  createInfluenceFieldSet,
+  createMctsTreePool,
+  diffuseChannel,
+  discoverSynthesizableClusters,
+  inferPosteriors,
+  inferSourceTrustTier,
+  loadWorldIntoArena,
+  nextBestClue,
+  reconcileCanon,
+  runCoreSleepCycleStep,
+  runMctsSearch,
+  seedChannel,
+  topKInfluencedNodes,
+  type BlindClueProbe,
+  type CluePickerCandidate,
+  type CspConstraintDef,
+  type CspProblem,
+  type WorkingDeskVisibility,
+} from '@workspace/core';
+import {
+  compileTrivetQueryWithTemplateEar,
+  extractNormalizedSourceHost,
+  resolveQuarantinedSourceTier,
+} from '@workspace/linguistics';
+import {
+  ROOT_ANCHOR_NUID,
+  getCardCategoryLabel,
+  getCardSummary,
+  type OdinMcpSession,
+} from '../headlessSession';
+import { getWorldAdjacencyIndex } from './pantheonTools';
+import type { McpToolDefinition, McpToolResult } from '../protocol';
+import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
+import { HLIDSKJALF_UI_URI } from '../uiApp';
+
+function makeToolResult(
+  text: string,
+  structured: Record<string, unknown>,
+  isError = false,
+): McpToolResult {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: structured,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+export function buildHlidskjalfUiSnapshot(
+  session: OdinMcpSession,
+  asObserver?: string,
+  asRole?: string,
+): Record<string, unknown> {
+  const eff = resolveEffectiveObserver(session.security, asObserver, asRole);
+  const engine = session.getEngine();
+  const world = session.getWorld();
+  const worldId = session.getWorldId();
+  const visibleCards = engine.queries.card
+    .list({ worldId, observer: eff.observer, role: eff.role })
+    .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+  const visibleSet = new Set(visibleCards.map((c) => c.nuid));
+
+  const links = world.links
+    .filter((l) => (!l.isSecret || eff.role === 'creator') && visibleSet.has(l.sourceNuid) && visibleSet.has(l.targetNuid))
+    .slice(0, 48)
+    .map((l) => ({
+      id: l.id,
+      sourceNuid: l.sourceNuid,
+      targetNuid: l.targetNuid,
+      rel: l.relationshipType,
+      direction: l.direction,
+      axis: l.axis,
+    }));
+
+  const whispers = [...world.whispers.values()]
+    .filter((w) => !w.dismissed)
+    .slice(0, 12)
+    .map((w) => ({ id: w.id, message: w.message, targetNuid: w.targetNuid ?? null }));
+
+  return {
+    workspaceId: session.getActiveWorkspaceId(),
+    mode: session.mode,
+    effectiveObserver: eff.observer,
+    effectiveRole: eff.role,
+    readOnly: session.security.readOnly,
+    cardCount: visibleCards.length,
+    linkCount: links.length,
+    cards: visibleCards.slice(0, 24).map((c) => ({
+      nuid: c.nuid,
+      title: c.title,
+      sig: c.sig || c.type,
+      summary: getCardSummary(c),
+      boundaryState: c.boundary?.state ?? 'open',
+    })),
+    links,
+    whispers,
+    ymir: session.getYmirOrgan().getStateSnapshot(),
+    crucible: session.crucible.getSovereigntySnapshot(),
+  };
+}
+
+export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToolDefinition[] {
+  const sharedBdi = new BdiAgentRuntime();
+  let lastSleepChangeCursor: number | null = null;
+
+  // 8. ODIN_SOLVER — AC-3 CSP / WFC, Bayesian VoI, Trivet Blind nextBestClue, MCTS & CSR Influence Maps
+  const solverSchema = z.object({
+    action: z
+      .enum(['csp_solve', 'bayes_voi', 'next_best_clue', 'mcts_search', 'influence_diffuse'])
+      .describe('Deterministic symbolic CPU co-processor: Bitset AC-3 CSP/WFC, Bayesian Belief Net & [TBD] Value-of-Information, Trivet Blind nextBestClue, MCTS lookahead, or CSR Graph Influence diffusion.'),
+    loreScriptSource: z.string().optional().describe('Optional @CONSTRAINT or @BAYES LoreScript block to compile and solve directly.'),
+    variables: z
+      .array(z.object({ id: z.string(), domain: z.array(z.string()) }))
+      .optional()
+      .describe('CSP variables + string domains when solving structured JSON constraints.'),
+    constraints: z
+      .array(
+        z.object({
+          kind: z.enum([
+            'all_different',
+            'equal',
+            'not_equal',
+            'left_of',
+            'right_of',
+            'adjacent',
+            'order_lt',
+            'order_gt',
+            'unary_allow',
+            'unary_forbid',
+          ]),
+          variables: z.array(z.string()).optional(),
+          variable: z.string().optional(),
+          values: z.array(z.string()).optional(),
+          left: z.string().optional(),
+          right: z.string().optional(),
+        }),
+      )
+      .optional(),
+    cspMode: z.enum(['propagate_only', 'solve_one', 'solve_wfc']).optional(),
+    queryTarget: z.string().optional().describe('Target Bayesian query variable, Trivet question, or seed card ref for influence_diffuse.'),
+    evidence: z.record(z.string()).optional().describe('Observed variable=state evidence map for Bayesian inference / VoI.'),
+    channel: z.enum(['tbd_uncertainty', 'causal_risk', 'attention']).optional(),
+    iterations: z.number().int().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(25).optional(),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinSolver: McpToolDefinition<typeof solverSchema> = {
+    name: 'odin_solver',
+    title: 'Odin Solver — CSP/WFC, Bayesian VoI, Trivet Clue Picker & MCTS',
+    description:
+      'Offload exact constraint solving (Bitset AC-3 & Wave Function Collapse), Bayesian inference & Value-of-Information [TBD] ranking, Trivet blind nextBestClue selection, MCTS lookahead, and CSR Influence Map diffusion out of LLM token space.',
+    schema: solverSchema,
+    readOnlyHint: true,
+    organGroup: 'core',
+    _meta: { ui: { resourceUri: HLIDSKJALF_UI_URI } },
+    handler: (args) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+      const tbdCount = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'csp_solve') {
+        let problem: CspProblem | undefined;
+        if (args.loreScriptSource) {
+          problem = compileLoreScriptConstraints(args.loreScriptSource)[0];
+        } else if (args.variables && args.variables.length > 0) {
+          const vars = args.variables.map((v) => ({
+            id: String(v.id ?? ''),
+            domain: [...(v.domain ?? [])],
+          }));
+          const defs: CspConstraintDef[] = (args.constraints ?? []).map((c) => {
+            if (c.kind === 'all_different') {
+              return { kind: 'all_different', variables: c.variables ?? [] };
+            }
+            if (c.kind === 'unary_allow' || c.kind === 'unary_forbid') {
+              return { kind: c.kind, variable: c.variable ?? '', values: c.values ?? [] };
+            }
+            return {
+              kind: c.kind,
+              left: c.left ?? '',
+              right: c.right ?? '',
+            };
+          });
+          problem = { variables: vars, constraints: defs };
+        }
+        if (!problem) {
+          return makeToolResult('Provide "variables"+"constraints" or "@CONSTRAINT" in "loreScriptSource".', { ok: false, error: 'missing_csp' }, true);
+        }
+        const solved = collapseSuperpositions(problem, { mode: args.cspMode ?? 'solve_one', seed: 42 });
+        const countRes = countCspSolutionsUpTo(problem, 4);
+        session.crucible.recordStep({
+          tool: 'odin_solver',
+          action: 'csp_solve',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `csp_solve(${problem.variables.length} vars)`,
+          targetLoreScriptV5: `// AC-3 CSP status=${solved.status} solutions=${countRes.count}`,
+          citedNuids: [],
+          tbdBefore: tbdCount,
+          tbdAfter: tbdCount,
+          rejectReason: 'none',
+        });
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Bitset AC-3 CSP: status=${solved.status} solutions_up_to_4=${countRes.count} arcChecks=${solved.arcChecks}\nassignment: ${JSON.stringify(solved.assignment)}`,
+          { ok: solved.status !== 'unsatisfiable', action: 'csp_solve', solved, solutionCountCheck: countRes },
+        );
+      }
+
+      if (args.action === 'bayes_voi') {
+        const BAYES_SYNTAX_GUIDE = [
+          'Expected @BAYES LoreScript syntax:',
+          '  @BAYES:rain { states: yes, no; parents: none; cpt: 300, 700 }',
+          '  @BAYES:wet { states: yes, no; parents: rain; cpt: 900, 100 | 100, 900 }',
+        ].join('\n');
+
+        if (!args.loreScriptSource || !args.loreScriptSource.trim()) {
+          return makeToolResult(
+            `Provide @BAYES node definitions in "loreScriptSource".\n${BAYES_SYNTAX_GUIDE}`,
+            { ok: false, error: 'missing_bayes_source', syntaxGuide: BAYES_SYNTAX_GUIDE },
+            true,
+          );
+        }
+        const defs = compileLoreScriptBayesNodes(args.loreScriptSource);
+        if (defs.length === 0) {
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// @BAYES Parse Error: No valid @BAYES nodes parsed from "loreScriptSource". Each node requires "states: a, b; cpt: ...".\n${BAYES_SYNTAX_GUIDE}`,
+            { ok: false, error: 'empty_bayes_network', syntaxGuide: BAYES_SYNTAX_GUIDE },
+            true,
+          );
+        }
+        const net = compileBayesianNetwork(defs);
+        const evidence = args.evidence ?? {};
+        const posteriors = inferPosteriors(net, evidence);
+        const targetVar = args.queryTarget ?? defs[0].id;
+        const voi = computeValueOfInformation(net, targetVar, evidence);
+        session.crucible.recordStep({
+          tool: 'odin_solver',
+          action: 'bayes_voi',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `bayes_voi:${targetVar}`,
+          targetLoreScriptV5: `// Bayesian VoI top=${voi[0]?.nodeId ?? 'none'}`,
+          citedNuids: [],
+          tbdBefore: tbdCount,
+          tbdAfter: tbdCount,
+          rejectReason: 'none',
+        });
+        const posteriorLines = Object.entries(posteriors.posteriors)
+          .slice(0, 8)
+          .map(([nid, dist]) => `  ${nid}: ${JSON.stringify(dist)}`);
+        const voiLines = voi
+          .slice(0, 5)
+          .map((v, i) => `  #${i + 1} ${v.nodeId} (infoGainMilli=${v.infoGainMilli}, expectedPostEntropy=${v.expectedPosteriorEntropyMilli})`);
+        return makeToolResult(
+          [
+            `@LORE_CONTEXT 1\n// Bayesian Posteriors (${posteriors.method}) & VoI for "${targetVar}"`,
+            ...(posteriorLines.length > 0 ? ['// Posteriors:', ...posteriorLines] : []),
+            ...(voiLines.length > 0 ? ['// Top VoI Questions to Ask Next:', ...voiLines] : []),
+          ].join('\n'),
+          { ok: true, action: 'bayes_voi', targetVar, posteriors, valueOfInformationRanking: voi },
+        );
+      }
+
+      if (args.action === 'next_best_clue') {
+        const question = String(args.queryTarget ?? 'Who or what resolves the primary unknown?').trim();
+        const qLow = question.toLowerCase();
+        const qTokens = qLow.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+        const adj = getWorldAdjacencyIndex(world);
+
+        // Rank relevant cards instead of blindly slicing first 16 vault entries
+        const relevantMap = new Map<string, { card: (typeof world.cards extends Map<string, infer V> ? V : never); relScore: number }>();
+        const addRelevant = (c: (typeof world.cards extends Map<string, infer V> ? V : never) | null | undefined, score: number): void => {
+          if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) return;
+          // Exclude unrelated leftover mystery/template items unless explicitly named in question
+          if ((c.nuid.startsWith('SUSP') || c.title.toLowerCase() === 'vocabulary') && !qLow.includes(c.title.toLowerCase()) && !qLow.includes(c.nuid.toLowerCase())) {
+            return;
+          }
+          const prev = relevantMap.get(c.nuid);
+          if (!prev || score > prev.relScore) relevantMap.set(c.nuid, { card: c, relScore: score });
+        };
+
+        for (const hit of session.getSemanticIndex().search(question, 24)) {
+          const c = session.findVisibleCardByRef(hit.nuid, eff.observer, eff.role);
+          addRelevant(c, hit.scoreMilli);
+        }
+        for (const raw of world.cards.values()) {
+          if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID) continue;
+          const tLow = raw.title.trim().toLowerCase();
+          if (tLow === qLow || qLow.includes(tLow)) {
+            const vis = session.findVisibleCardByRef(raw.nuid, eff.observer, eff.role);
+            addRelevant(vis, 1000);
+          } else if (qTokens.some((tok) => tLow.includes(tok))) {
+            const vis = session.findVisibleCardByRef(raw.nuid, eff.observer, eff.role);
+            addRelevant(vis, 750);
+          }
+          if (relevantMap.size >= 36) break;
+        }
+
+        // Expand 1-hop visible neighbors of top relevant seeds
+        const seedIds = Array.from(relevantMap.keys()).slice(0, 8);
+        for (const sid of seedIds) {
+          for (const l of [...(adj.out.get(sid) ?? []), ...(adj.inc.get(sid) ?? [])].slice(0, 6)) {
+            if (l.isSecret && eff.role !== 'creator') continue;
+            const otherId = l.sourceNuid === sid ? l.targetNuid : l.sourceNuid;
+            if (!relevantMap.has(otherId)) {
+              const oc = session.findVisibleCardByRef(otherId, eff.observer, eff.role);
+              addRelevant(oc, 550);
+            }
+          }
+        }
+
+        const rankedCards = Array.from(relevantMap.values())
+          .sort((a, b) => b.relScore - a.relScore || a.card.title.localeCompare(b.card.title))
+          .slice(0, 24)
+          .map((x) => x.card);
+
+        const ear = compileTrivetQueryWithTemplateEar(
+          question,
+          rankedCards.map((c) => c.title),
+        );
+        const candidates: CluePickerCandidate[] = rankedCards.slice(0, 16).map((c) => {
+          const attrs: Record<string, string> = {};
+          for (const [k, v] of Object.entries(c.fields ?? {})) {
+            if ((typeof v === 'string' || typeof v === 'number') && !String(v).includes('[TBD')) {
+              attrs[k] = String(v);
+            }
+          }
+          return { id: c.nuid, label: c.title, knownAttributes: attrs };
+        });
+
+        const probes: BlindClueProbe[] = [];
+        for (const c of rankedCards) {
+          const deg = (adj.out.get(c.nuid)?.length ?? 0) + (adj.inc.get(c.nuid)?.length ?? 0);
+          let addedTbdProbe = false;
+          for (const [fk, fv] of Object.entries(c.fields ?? {})) {
+            if (typeof fv === 'string' && fv.includes('[TBD')) {
+              probes.push({
+                id: `${c.nuid}:${fk}`,
+                kind: 'reveal_attribute',
+                attribute: fk,
+                costMilli: 100,
+                degreeHint: deg,
+              });
+              addedTbdProbe = true;
+            }
+          }
+          if (!addedTbdProbe && deg > 0) {
+            probes.push({
+              id: c.nuid,
+              kind: 'reveal_attribute',
+              attribute: 'summary',
+              costMilli: 120,
+              degreeHint: deg,
+            });
+          }
+        }
+
+        const picked =
+          candidates.length > 0 && probes.length > 0
+            ? nextBestClue({ candidates, probes })
+            : null;
+        const bestId = picked?.pick?.probeId ?? rankedCards[0]?.nuid ?? null;
+        const topRankedDisplay = (picked?.rankedProbes ?? []).slice(0, 5).map((r, i) => {
+          const baseNuid = r.probeId.split(':')[0];
+          const c = world.cards.get(baseNuid);
+          const label = c ? `${c.title} (${baseNuid})` : r.probeId;
+          return `  #${i + 1} ${label} [gainPerCost=${r.gainPerCostMilli}, bitsGainMilli=${r.bitsGainMilli}]`;
+        });
+        const fallbackDisplay =
+          topRankedDisplay.length === 0
+            ? rankedCards.slice(0, 5).map((c, i) => `  #${i + 1} ${c.title} (${c.nuid}) [${getCardCategoryLabel(c)}]`)
+            : topRankedDisplay;
+
+        session.crucible.recordStep({
+          tool: 'odin_solver',
+          action: 'next_best_clue',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: question,
+          targetLoreScriptV5: ear.loreScript || `// nextBestClue=${bestId ?? 'none'}`,
+          citedNuids: bestId ? [bestId.split(':')[0]] : [],
+          tbdBefore: tbdCount,
+          tbdAfter: tbdCount,
+          rejectReason: 'none',
+        });
+
+        return makeToolResult(
+          [
+            `@LORE_CONTEXT 1\n// Trivet Blind nextBestClue for "${question}" -> selected="${bestId ?? 'none'}" (zero unopened Boxes leaked)`,
+            ...(fallbackDisplay.length > 0 ? ['// Top Ranked Clue Candidates:', ...fallbackDisplay] : ['// No relevant clue cards found']),
+          ].join('\n'),
+          {
+            ok: true,
+            action: 'next_best_clue',
+            selectedProbeId: bestId,
+            topCandidates: rankedCards.slice(0, 5).map((c) => ({ nuid: c.nuid, title: c.title })),
+            ear,
+            picker: picked,
+          },
+        );
+      }
+
+      if (args.action === 'influence_diffuse') {
+        const csr = buildCsrFromWorld(world);
+        const fields = createInfluenceFieldSet(csr.nodeCount);
+        const ch = args.channel ?? 'attention';
+        const seedCard = args.queryTarget
+          ? session.findVisibleCardByRef(args.queryTarget, eff.observer, eff.role)
+          : null;
+        if (seedCard) {
+          const idx = csr.nodeToId.get(seedCard.nuid);
+          if (idx !== undefined) seedChannel(fields, ch, [{ nodeIdx: idx, valueMilli: 1000 }], { clearFirst: true });
+        } else if (csr.nodeCount > 0) {
+          seedChannel(fields, ch, [{ nodeIdx: 0, valueMilli: 1000 }], { clearFirst: true });
+        }
+        diffuseChannel(csr, fields, ch, { iterations: Math.min(12, args.iterations ?? 4) });
+        const limit = args.limit ?? 12;
+        const top = topKInfluencedNodes(csr, fields, ch, limit + 4)
+          .filter((n) => n.nodeId !== ROOT_ANCHOR_NUID)
+          .map((n) => {
+            const c = session.findVisibleCardByRef(n.nodeId, eff.observer, eff.role);
+            return c ? { ...n, title: c.title, category: getCardCategoryLabel(c) } : null;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+          .slice(0, limit);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// CSR Influence Diffusion [${ch}] (${top.length} nodes):\n` +
+            (top.map((t) => `  - ${t.title} (${t.nodeId}) [${t.category}] scoreMilli=${t.scoreMilli}`).join('\n') || '// (none)'),
+          { ok: true, action: 'influence_diffuse', channel: ch, topNodes: top },
+        );
+      }
+
+      const symbols = new CognitiveSymbolTable();
+      const arena = new FactArena({ symbols });
+      loadWorldIntoArena(world, arena);
+      const pool = createMctsTreePool(512);
+      const mcts = runMctsSearch({
+        arena,
+        entityId: 1,
+        pool,
+        actions: [],
+        goal: { id: 'mcp-mcts-goal', desiredFacts: [] },
+        maxIterations: Math.min(128, args.iterations ?? 32),
+        seed: 42,
+      });
+      return makeToolResult(
+        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0] ?? 'hold'}`,
+        { ok: true, action: 'mcts_search', mcts },
+      );
+    },
+  };
+
+  // 9. ODIN_SYNTHESIS — Dialectical Idea Synthesizer, BeliefLedger Source-Family Weighing & Canon Reconciler
+  const synthesisSchema = z.object({
+    action: z
+      .enum(['synthesize_ideas', 'weigh_evidence', 'reconcile_canon'])
+      .default('synthesize_ideas')
+      .describe('Discover Convergent Bridges & Dialectical Tensions in O(N), weigh multi-source claims with independent source-family dedup, or run O(N) Mimir Canon Reconciler.'),
+    selectedNuids: z.array(z.string()).optional(),
+    claimSubject: z.string().optional().describe('Claim or fact key when action="weigh_evidence".'),
+    sources: z
+      .array(
+        z.object({
+          sourceId: z.string().describe('URL, DOI, file path, or witness ID (deduped by canonical independent source family).'),
+          polarity: z.enum(['supports', 'contradicts']),
+          trustTier: z.string().optional().describe('Optional tier (peer-reviewed, report, textbook, user-note, rumor, model).'),
+          excerpt: z.string().optional(),
+        }),
+      )
+      .optional(),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinSynthesis: McpToolDefinition<typeof synthesisSchema> = {
+    name: 'odin_synthesis',
+    title: 'Odin Synthesis — Dialectical Bridges, BeliefLedger & Canon Reconciler',
+    description:
+      'Project vault cards/synsets into 7 epistemic roles to discover Convergent Bridges and Dialectical Tensions, weigh conflicting evidence with independent source-family deduplication, and reconcile drifted canon.',
+    schema: synthesisSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    _meta: { ui: { resourceUri: HLIDSKJALF_UI_URI } },
+    handler: (args) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+      const lexicon = session.getLexicon();
+      const tbdCount = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'weigh_evidence') {
+        const subject = String(args.claimSubject ?? 'claim').trim();
+        const rawSources = args.sources ?? [];
+        if (rawSources.length === 0) {
+          return makeToolResult('Provide at least one entry in "sources" for weigh_evidence.', { ok: false, error: 'missing_sources' }, true);
+        }
+
+        const familyMap = new Map<string, { host: string; count: number; tier: string; stances: Set<string> }>();
+        const evidenceItems = rawSources.map((s) => {
+          const host = extractNormalizedSourceHost(s.sourceId);
+          const resolvedTier = s.trustTier
+            ? inferSourceTrustTier(s.trustTier)
+            : resolveQuarantinedSourceTier(s.sourceId).tier;
+          const famKey = host ?? s.sourceId.trim().toLowerCase();
+          const fam = familyMap.get(famKey) ?? { host: famKey, count: 0, tier: resolvedTier, stances: new Set<string>() };
+          fam.count += 1;
+          fam.stances.add(s.polarity);
+          familyMap.set(famKey, fam);
+
+          return {
+            sourceDoc: s.sourceId,
+            independentSourceId: host ?? undefined,
+            tier: resolvedTier,
+            stance: (s.polarity === 'supports' ? 'support' : 'contradict') as 'support' | 'contradict',
+            value: s.excerpt ?? subject,
+          };
+        });
+
+        const verdict = combineSourceEvidence(evidenceItems);
+        const corroborated = verdict.independentSourceCount >= 2 && !verdict.disputed && !verdict.isTbd;
+        const familyLines = Array.from(familyMap.values()).map(
+          (f) => `  - family="${f.host}" (submissions=${f.count}, tier=${f.tier}, stance=${Array.from(f.stances).join('/')})`,
+        );
+
+        session.crucible.recordStep({
+          tool: 'odin_synthesis',
+          action: 'weigh_evidence',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `weigh:${subject}`,
+          targetLoreScriptV5: `// BeliefLedger ${subject} -> confMilli=${verdict.confidenceMilli} indep=${verdict.independentSourceCount}`,
+          citedNuids: [],
+          tbdBefore: tbdCount,
+          tbdAfter: tbdCount,
+          rejectReason: 'none',
+          claims: [
+            {
+              claimId: subject,
+              status: verdict.disputed ? 'disputed' : corroborated ? 'asserted' : 'provisional',
+              observed: corroborated,
+              sourceIds: rawSources.map((s) => s.sourceId),
+              independentSourceIds: Array.from(familyMap.keys()),
+              confidenceMilli: verdict.confidenceMilli,
+              refereeCorrect: true,
+            },
+          ],
+        });
+        return makeToolResult(
+          [
+            `@LORE_CONTEXT 1\n// BeliefLedger Source-Family Verdict for "${subject}": confidenceMilli=${verdict.confidenceMilli} independentSources=${verdict.independentSourceCount} (from ${rawSources.length} raw submissions) supporting=${verdict.supportingCount} contradicting=${verdict.contradictingCount} disputed=${verdict.disputed}`,
+            '// Deduplicated Source Families:',
+            ...familyLines,
+          ].join('\n'),
+          {
+            ok: true,
+            action: 'weigh_evidence',
+            claimSubject: subject,
+            deduplicatedFamilies: Array.from(familyMap.keys()),
+            verdict,
+          },
+        );
+      }
+
+      const visibleCards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role });
+      let targetCards = visibleCards;
+      if (visibleCards.length > 500) {
+        const adj = getWorldAdjacencyIndex(world);
+        if (args.selectedNuids && args.selectedNuids.length > 0) {
+          const selSet = new Set(args.selectedNuids);
+          targetCards = visibleCards.filter((c) => selSet.has(c.nuid));
+        } else {
+          targetCards = [...visibleCards]
+            .sort((a, b) => {
+              const da = (adj.out.get(a.nuid)?.length ?? 0) + (adj.inc.get(a.nuid)?.length ?? 0);
+              const db = (adj.out.get(b.nuid)?.length ?? 0) + (adj.inc.get(b.nuid)?.length ?? 0);
+              return db - da;
+            })
+            .slice(0, args.action === 'reconcile_canon' ? 400 : 200);
+        }
+      }
+      const targetSet = new Set(targetCards.map((c) => c.nuid));
+      const visibleLinks = world.links.filter(
+        (l) => (!l.isSecret || eff.role === 'creator') && targetSet.has(l.sourceNuid) && targetSet.has(l.targetNuid),
+      );
+      const whispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+
+      if (args.action === 'reconcile_canon') {
+        const report = reconcileCanon({
+          cards: targetCards,
+          links: visibleLinks,
+          lexicon,
+        });
+        const byKind: Record<string, number> = {};
+        for (const p of report.proposals) {
+          byKind[p.kind] = (byKind[p.kind] ?? 0) + 1;
+        }
+        const topProposals = report.proposals
+          .slice(0, 15)
+          .map((p) => `  - [${p.kind}] ${p.targetTitle} (conf=${p.confidence}) — ${p.summary}`);
+        return makeToolResult(
+          [
+            `@LORE_CONTEXT 1\n// Mimir O(N) Canon Reconciler (scanned ${targetCards.length} cards): ${report.proposals.length} proposal(s)`,
+            `// Breakdown: ${JSON.stringify(byKind)}`,
+            ...(topProposals.length > 0 ? ['// Top Proposals:', ...topProposals] : ['// Canon is clean']),
+          ].join('\n'),
+          {
+            ok: true,
+            action: 'reconcile_canon',
+            scannedCardCount: targetCards.length,
+            proposalCount: report.proposals.length,
+            breakdownByKind: byKind,
+            proposals: report.proposals.slice(0, 20),
+          },
+        );
+      }
+
+      const clusters = discoverSynthesizableClusters({
+        cards: targetCards,
+        links: visibleLinks,
+        whispers,
+        lexicon,
+        selectedNuids: args.selectedNuids,
+        maxClusters: 6,
+      });
+      const cited = clusters
+        .flatMap((c) => c.focalNodes.map((n) => n.cardNuid).filter((id): id is string => Boolean(id)))
+        .slice(0, 8);
+      session.crucible.recordStep({
+        tool: 'odin_synthesis',
+        action: 'synthesize_ideas',
+        observer: eff.observer,
+        role: eff.role,
+        deterministicOrganSolved: true,
+        sourceText: 'synthesize_ideas',
+        targetLoreScriptV5: clusters[0]?.proposedLoreScript ?? '// cognitive synthesis',
+        citedNuids: cited,
+        tbdBefore: tbdCount,
+        tbdAfter: tbdCount,
+        rejectReason: 'none',
+      });
+      const clusterLines = clusters.map(
+        (c, i) =>
+          `  ${i + 1}. [${c.kind}] ${c.proposedThesisTitle} — focal: [${c.focalNodes.map((f) => f.title).join(', ')}]\n` +
+          `     summary: ${c.proposedThesisSummary}\n` +
+          `     anchors: [${c.sharedAnchors.slice(0, 5).join(', ')}] tensions: [${c.tensionTokens.slice(0, 5).join(', ')}]`,
+      );
+      return makeToolResult(
+        [
+          `@LORE_CONTEXT 1\n// Cognitive Idea Synthesizer (scanned ${targetCards.length} cards): ${clusters.length} cluster(s)`,
+          ...(clusterLines.length > 0 ? clusterLines : ['// No multi-node synthesis clusters discovered yet.']),
+        ].join('\n'),
+        { ok: true, action: 'synthesize_ideas', clusterCount: clusters.length, clusters },
+      );
+    },
+  };
+
+  // 10. ODIN_CORTEX — Situational Cortex GAR, Working Desk v5 + RSP, Ymir Organ & BDI / Midgard
+  const cortexSchema = z.object({
+    action: z
+      .enum(['gar_recall', 'desk_focus', 'ymir_status', 'ymir_step', 'bdi_view', 'bdi_assert', 'midgard_step'])
+      .default('desk_focus')
+      .describe('Run Situational Cortex novelty & GAR associative check, focus Working Desk v5 attention + RSP kinetics, inspect/step Ymir Wants & Promise Book mood FSM, or manage BDI subjective agent beliefs & Midgard ticks.'),
+    queryTokens: z.array(z.string()).optional().describe('Situation cues or attention query terms.'),
+    topK: z.number().int().min(1).max(16).optional(),
+    agentId: z.string().optional().describe('Subjective BDI agent observer ID (for Theory-of-Mind stale/false beliefs).'),
+    subjectEntity: z.string().optional().describe('Card ref the BDI agent holds a belief about.'),
+    beliefKey: z.string().optional(),
+    beliefValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+    ticks: z.number().int().min(1).max(20).optional(),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinCortex: McpToolDefinition<typeof cortexSchema> = {
+    name: 'odin_cortex',
+    title: 'Odin Cortex — Situational GAR, Working Desk, Ymir & BDI ToM',
+    description:
+      'Engage Odin Situational Cortex (OOD novelty damping & associative GAR), Working Desk v5 fixed-point attention + RSP modulation, Ymir mood/Want FSM under ImmutablePromiseBook brakes, and BDI Theory-of-Mind false-belief tracking.',
+    schema: cortexSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    handler: (args) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const engine = session.getEngine();
+      const world = session.getWorld();
+      const worldId = session.getWorldId();
+
+      if (args.action === 'gar_recall') {
+        const cortex = session.getSituationalCortex();
+        const rawTokens = (args.queryTokens ?? ['general']).map((t) => t.toLowerCase());
+        const clueWeights: Record<string, number> = {};
+        for (const t of rawTokens) clueWeights[t] = 1000;
+        const ctx = cortex.makeContext(rawTokens, clueWeights, eff.observer);
+        const novelty = cortex.assessContextNovelty(ctx, session.getLexicon());
+        const fitMap = cortex.getFitMapForContext(ctx, session.getLexicon());
+
+        // Surface real visible vault Lids & associative links matching queryTokens
+        const qStr = rawTokens.join(' ');
+        const hits = session.getSemanticIndex().search(qStr, args.topK ?? 8);
+        const adj = getWorldAdjacencyIndex(world);
+        const recalledLids: Array<{ nuid: string; title: string; category: string; scoreMilli: number; summary: string; edges: string[] }> = [];
+        for (const h of hits) {
+          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
+          if (!c || c.nuid === ROOT_ANCHOR_NUID) continue;
+          const edges: string[] = [];
+          for (const l of [...(adj.out.get(c.nuid) ?? []), ...(adj.inc.get(c.nuid) ?? [])].slice(0, 4)) {
+            if (l.isSecret && eff.role !== 'creator') continue;
+            const otherId = l.sourceNuid === c.nuid ? l.targetNuid : l.sourceNuid;
+            const oc = world.cards.get(otherId);
+            if (oc && !oc.deleted) {
+              edges.push(l.sourceNuid === c.nuid ? `>>${l.relationshipType}>> [[${oc.title}]]` : `<<${l.relationshipType}<< [[${oc.title}]]`);
+            }
+          }
+          recalledLids.push({
+            nuid: c.nuid,
+            title: c.title,
+            category: getCardCategoryLabel(c),
+            scoreMilli: h.scoreMilli,
+            summary: getCardSummary(c).slice(0, 140),
+            edges,
+          });
+        }
+
+        const lidLines = recalledLids.map(
+          (r) =>
+            `- [[${r.title}]] (${r.nuid}) [${r.category}] score=${r.scoreMilli}${r.summary ? `\n    ${r.summary}` : ''}${r.edges.length ? `\n    edges: ${r.edges.join(' ; ')}` : ''}`,
+        );
+
+        return makeToolResult(
+          [
+            `@LORE_CONTEXT 1\n// Situational Cortex GAR for [${rawTokens.join(', ')}]: sig="${ctx.sig}" isNovelOod=${novelty.isNovelOod} overlapMilli=${novelty.maxClueOverlapMilli} sprouts=${cortex.getSprouts().length}`,
+            ...(lidLines.length > 0 ? ['// Recalled Associative Lids:', ...lidLines] : ['// No matching vault cards recalled']),
+          ].join('\n'),
+          {
+            ok: true,
+            action: 'gar_recall',
+            contextSig: ctx.sig,
+            novelty,
+            fitMap,
+            recalledLids,
+            telemetry: cortex.getTelemetry(),
+          },
+        );
+      }
+
+      if (args.action === 'desk_focus') {
+        const visible = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+        const queryTerms = (args.queryTokens ?? []).map((t) => t.toLowerCase());
+        const records = visible.slice(0, 64).map((c, idx) => {
+          const hay = `${c.title} ${getCardSummary(c)}`.toLowerCase();
+          const matchHits = queryTerms.filter((q) => hay.includes(q)).length;
+          const hasTbd = Object.values(c.fields ?? {}).some((v) => typeof v === 'string' && v.includes('[TBD'));
+          const vis = (c.boundary?.clearance ?? 'public') as WorkingDeskVisibility;
+          return {
+            id: c.nuid,
+            concept: c.title,
+            features: [1000, matchHits * 500 + 100, hasTbd ? '[TBD]' : 100, Math.max(50, 500 - idx * 5)],
+            visibility: vis,
+            isSecret: c.boundary?.state === 'sealed',
+          };
+        });
+        const attended = attendWorkingDesk({
+          records,
+          query: [1000, 900, 500, 300],
+          observer: { id: eff.observer, role: eff.role },
+          defaultTop: args.topK ?? 6,
+          temperature: 1000,
+          activationEnergy: 100,
+        });
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Working Desk v5 Top-${args.topK ?? 6} Focus (replayHash=${attended.replayHash})\n` +
+            attended.desk.map((d) => `- ${d.id} (${d.concept}) milli=${d.milli} shareMilli=${d.shareMilli}`).join('\n'),
+          { ok: true, action: 'desk_focus', attended },
+        );
+      }
+
+      if (args.action === 'ymir_status') {
+        const ymir = session.getYmirOrgan();
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}`,
+          {
+            ok: true,
+            action: 'ymir_status',
+            snapshot: ymir.getStateSnapshot(),
+            recentThoughts: ymir.getThoughtLog(5),
+            lessons: ymir.getLessonDiary().slice(-5),
+          },
+        );
+      }
+
+      if (args.action === 'ymir_step') {
+        const ymir = session.getYmirOrgan();
+        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+        const traces = activeWhispers.slice(0, 4).map((w, i) => ({
+          id: `want_${i + 1}`,
+          drive: 'curiosity' as const,
+          intensityMilli: 700,
+          traceRef: w.id,
+          evidenceSummary: w.message,
+        }));
+        const calSnap = session.crucible.calibrationTally.getSnapshot();
+        const stepped = ymir.stepMood(
+          {
+            curiosity: activeWhispers.length > 0 ? 750 : 300,
+            coherence: 400,
+            rest: 200,
+            calibration_gap: calSnap.eceMilli,
+          },
+          traces,
+        );
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Ymir FSM Step: ${stepped.moodBefore} -> ${stepped.moodAfter} (guard=${stepped.guard})`,
+          { ok: true, action: 'ymir_step', stepped, snapshot: ymir.getStateSnapshot() },
+        );
+      }
+
+      if (args.action === 'bdi_assert') {
+        const agent = String(args.agentId ?? eff.observer).trim();
+        const card = args.subjectEntity
+          ? session.findVisibleCardByRef(args.subjectEntity, eff.observer, eff.role)
+          : null;
+        if (!card || !args.beliefKey) {
+          return makeToolResult('Provide visible "subjectEntity" and "beliefKey" for bdi_assert.', { ok: false, error: 'missing_bdi_args' }, true);
+        }
+        const entry = sharedBdi.assertBelief(agent, card.nuid, args.beliefKey, args.beliefValue ?? '[TBD]', {
+          tick: world.tick,
+          authority: 'believed',
+        });
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// BDI Subjective Belief: agent="${agent}" believes ${card.title}.${args.beliefKey} = ${JSON.stringify(entry.value)}`,
+          { ok: true, action: 'bdi_assert', agent, belief: entry },
+        );
+      }
+
+      if (args.action === 'bdi_view') {
+        const agent = String(args.agentId ?? eff.observer).trim();
+        const beliefs = sharedBdi.getAllBeliefsForAgent(agent);
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// BDI Belief Overlay for "${agent}" (${beliefs.length} belief(s))`,
+          { ok: true, action: 'bdi_view', agent, beliefs },
+        );
+      }
+
+      if (session.security.readOnly || !canDirectlyCommitCanon(eff.role, session.security.readOnly)) {
+        return makeToolResult('[Heimdall Gate] Midgard world tick requires writable clearance.', { ok: false, error: 'read_only' }, true);
+      }
+      const deltaTicks = args.ticks ?? 1;
+      world.tick += deltaTicks;
+      session.persistVault();
+      return makeToolResult(`@LORE_CONTEXT 1\n// Midgard stepped +${deltaTicks} tick(s) -> tick=${world.tick}`, {
+        ok: true,
+        action: 'midgard_step',
+        tick: world.tick,
+      });
+    },
+  };
+
+  // 11. ODIN_CRUCIBLE — Inward Model Self-Forging, Rune Descent Calibration, Sleep/Forgetting Audit & Data Sovereignty Opt-Out
+  const crucibleSchema = z.object({
+    action: z
+      .enum([
+        'weaning_gauge',
+        'predict',
+        'score_outcome',
+        'sleep_step',
+        'forgetting_audit',
+        'flush_refinery',
+        'set_opt_out',
+        'purge_crucible',
+        'job_status',
+        'job_list',
+        'job_cancel',
+      ])
+      .default('weaning_gauge')
+      .describe('Inward Crucible controls: Transducer Sovereignty gauge, Rune Descent Brier/ECE calibration, CPU Sleep Cycle (runs asynchronously in background on large vaults), 8-Sleep Forgetting Audit, Refinery v2 sidecar-masked distillation, Opt-Out / Purge, or poll/cancel background sleep jobs.'),
+    conceptId: z.string().optional().describe('Concept or domain tag for Rune Descent prediction.'),
+    statement: z.string().optional().describe('Falsifiable prediction statement logged BEFORE checking outcome.'),
+    probabilityMilli: z.number().int().min(0).max(1000).optional().describe('Predicted probability in milli-units (0-1000, e.g. 750 = 75%).'),
+    predictionId: z.string().optional().describe('Prediction ID returned by action="predict".'),
+    outcome: z.boolean().optional().describe('Verified ground-truth boolean outcome for score_outcome.'),
+    optOut: z.boolean().optional().describe('Set true to immediately disable all Crucible training capture; false to re-enable.'),
+    purgeScope: z.enum(['staging', 'sidecars', 'all']).optional().describe('What local Crucible files to wipe on purge_crucible.'),
+    background: z.boolean().optional().describe('Run sleep_step asynchronously and return jobId immediately (default true when vault > 1500 cards).'),
+    jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),
+    maxActions: z.number().int().min(1).max(50).optional().describe('Max actions per sleep step (default 10).'),
+    fullScan: z.boolean().optional().describe('Force full-vault sleep scan instead of incremental dirty-card sleep.'),
+    asObserver: z.string().optional(),
+    asRole: z.string().optional(),
+  });
+
+  const odinCrucible: McpToolDefinition<typeof crucibleSchema> = {
+    name: 'odin_crucible',
+    title: 'Odin Crucible — Sovereignty, Calibration, Sleep & Open-Source Opt-Out',
+    description:
+      'Manage Odin Inward Crucible: log/score Rune Descent calibrated predictions, run CPU Sleep consolidation & 8-Sleep Forgetting Audits, flush entity-masked Refinery v2 training/DPO sets, inspect the Transducer Sovereignty gauge, or toggle Opt-Out / Purge.',
+    schema: crucibleSchema,
+    readOnlyHint: false,
+    organGroup: 'specialist',
+    _meta: { ui: { resourceUri: HLIDSKJALF_UI_URI } },
+    handler: (args, rpcCtx) => {
+      const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
+      const world = session.getWorld();
+
+      if (args.action === 'weaning_gauge') {
+        const snap = session.crucible.getSovereigntySnapshot();
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Odin Crucible Sovereignty: optOut=${snap.optOut} deterministicRatio=${(snap.metrics.sovereigntyRatioMilli / 10).toFixed(1)}% (${snap.metrics.deterministicOrganSolvedOps}/${snap.metrics.totalCognitiveOps}) brierMilli=${snap.brierScoreMilli}`,
+          { ok: true, action: 'weaning_gauge', sovereignty: snap },
+        );
+      }
+
+      if (args.action === 'predict') {
+        const reg = session.crucible.registerPrediction({
+          conceptId: args.conceptId ?? 'CONCEPT:general.01',
+          statement: args.statement ?? 'Hypothesis holds under hard verification',
+          probabilityMilli: args.probabilityMilli ?? 500,
+        });
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Rune Descent Prediction Logged: id="${reg.predictionId}" probMilli=${reg.probabilityMilli}`,
+          { ok: true, action: 'predict', ...reg },
+        );
+      }
+
+      if (args.action === 'score_outcome') {
+        if (!args.predictionId || args.outcome === undefined) {
+          return makeToolResult('Provide "predictionId" and boolean "outcome".', { ok: false, error: 'missing_outcome_args' }, true);
+        }
+        const scored = session.crucible.scorePredictionOutcome({
+          predictionId: args.predictionId,
+          outcome: args.outcome,
+        });
+        rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Rune Descent Scored: found=${scored.found} brierMilli=${scored.brierScoreMilli} eceMilli=${scored.eceMilli} habitDelta=${scored.habitDeltaApplied}`,
+          { ok: scored.found, action: 'score_outcome', ...scored },
+          !scored.found,
+        );
+      }
+
+      if (args.action === 'forgetting_audit') {
+        const audit = session.crucible.runForgettingAudit();
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// 8-Sleep Anti-Catastrophic-Forgetting Audit: passed=${audit.passed} replayIdentical=${audit.replayIdentical}`,
+          { ok: audit.passed, action: 'forgetting_audit', audit },
+        );
+      }
+
+      if (eff.role !== 'creator') {
+        return makeToolResult('[Heimdall Gate] Crucible dataset/opt-out/sleep controls require creator clearance.', { ok: false, error: 'creator_required' }, true);
+      }
+
+      if (args.action === 'set_opt_out') {
+        const next = args.optOut ?? true;
+        const res = session.crucible.setOptOut(next, next);
+        rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Crucible Training Capture Opt-Out = ${res.optOut} (purgedStaging=${res.purgedStaging})`,
+          { ok: true, action: 'set_opt_out', ...res },
+        );
+      }
+
+      if (args.action === 'purge_crucible') {
+        const scope = args.purgeScope ?? 'staging';
+        const res = session.crucible.purge(scope);
+        rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Purged local Crucible files (scope=${scope}): ${res.purgedFiles.join(', ') || 'none'}`,
+          { ok: true, action: 'purge_crucible', scope, ...res },
+        );
+      }
+
+      if (args.action === 'job_list') {
+        const list = session.jobs.listJobs().filter((j) => j.kind === 'sleep_step');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Crucible Sleep Jobs (${list.length})\n` +
+            (list.map((j) => `- ${j.id} [${j.status}] ${j.progress}`).join('\n') || '// none'),
+          { ok: true, action: 'job_list', jobs: list },
+        );
+      }
+
+      if (args.action === 'job_cancel') {
+        const rec = args.jobId ? session.jobs.cancelJob(args.jobId) : null;
+        if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
+        return makeToolResult(`@LORE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
+      }
+
+      if (args.action === 'job_status') {
+        const rec = args.jobId ? session.jobs.getStatus(args.jobId) : null;
+        if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
+        if (rec.status === 'completed' && rec.resultText) {
+          return makeToolResult(rec.resultText, { ok: true, action: 'job_status', job: rec, ...(rec.resultData ?? {}) });
+        }
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
+          { ok: rec.status !== 'failed', action: 'job_status', job: rec },
+          rec.status === 'failed',
+        );
+      }
+
+      if (args.action === 'sleep_step') {
+        if (session.security.readOnly) {
+          return makeToolResult('[Heimdall Gate] Session is read-only.', { ok: false, error: 'read_only' }, true);
+        }
+
+        const executeSleepTask = () => {
+          const isLargeVault = world.cards.size > 1500;
+          const useIncremental = !args.fullScan;
+          const cursorStart =
+            lastSleepChangeCursor ??
+            (isLargeVault ? Math.max(0, world.changes.length - 50) : 0);
+
+          const sleepRes = runCoreSleepCycleStep({
+            engine: session.getEngine(),
+            worldId: session.getWorldId(),
+            lexicon: session.getLexicon(),
+            beliefLedger: session.getBeliefLedger(),
+            commitPolicy: 'auto-high-confidence',
+            incremental: useIncremental,
+            sinceChangeCursor: cursorStart,
+            maxActionsPerCycle: args.maxActions ?? 10,
+          });
+          lastSleepChangeCursor = sleepRes.incremental?.changeCursorAfter ?? world.changes.length;
+          const flushed = session.crucible.flushToRefineryV2(world);
+          session.persistVault();
+          rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+
+          const appliedProposals = sleepRes.proposals
+            .slice(0, 10)
+            .map((p) => `  - [${p.job}] ${p.summary}`);
+          const text = [
+            `@LORE_CONTEXT 1\n// Odin CPU Sleep Step Complete: applied=${sleepRes.appliedCount} staged=${sleepRes.stagedCount} batchId="${sleepRes.batchId ?? 'none'}"`,
+            `// Incremental: scanned=${sleepRes.incremental?.cardsScanned ?? 0}/${sleepRes.incremental?.totalActiveCards ?? world.cards.size}`,
+            `// Crucible Flush: train=${flushed.trainCount} dpo=${flushed.dpoPairCount} leakedRealIds=${flushed.leakedRealIdCount}`,
+            ...(appliedProposals.length > 0 ? ['// Top Sleep Actions:', ...appliedProposals] : []),
+          ].join('\n');
+          return {
+            text,
+            data: {
+              ok: true,
+              action: 'sleep_step',
+              batchId: sleepRes.batchId,
+              appliedCount: sleepRes.appliedCount,
+              stagedCount: sleepRes.stagedCount,
+              sleepSummary: sleepRes.summary,
+              crucibleFlush: flushed,
+            },
+          };
+        };
+
+        const runAsync = args.background ?? world.cards.size > 1500;
+        if (runAsync) {
+          const job = session.jobs.enqueue('sleep_step', () => executeSleepTask());
+          return makeToolResult(
+            `@LORE_CONTEXT 1\n// Started background Odin Sleep Step jobId="${job.id}" (status=${job.status}). Poll via odin_crucible({ action: "job_status", jobId: "${job.id}" }).`,
+            { ok: true, action: 'sleep_step', status: job.status, jobId: job.id, background: true },
+          );
+        }
+
+        const syncOut = executeSleepTask();
+        return makeToolResult(syncOut.text, syncOut.data);
+      }
+
+      const flushed = session.crucible.flushToRefineryV2(world);
+      rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+      return makeToolResult(
+        flushed.optedOut
+          ? '@LORE_CONTEXT 1\n// Crucible is OPTED OUT — zero training episodes recorded or exported.'
+          : `@LORE_CONTEXT 1\n// Refinery v2 Flushed: train=${flushed.trainCount} dev=${flushed.devCount} dpoPairs=${flushed.dpoPairCount} leakedRealIdCount=${flushed.leakedRealIdCount} skippedHoldouts=${flushed.skippedHoldoutCount}`,
+        { ok: true, action: 'flush_refinery', ...flushed },
+      );
+    },
+  };
+
+  // APP-ONLY ZERO-TOKEN TOOLS (hidden from LLM system prompt via visibility: ["app"])
+  const uiSnapshotSchema = z.object({});
+  const uiSnapshotTool: McpToolDefinition<typeof uiSnapshotSchema> = {
+    name: '_odin_ui_snapshot',
+    title: 'Hlidskjalf App Snapshot',
+    description: 'App-only zero-token Hlidskjalf snapshot fetcher.',
+    schema: uiSnapshotSchema,
+    readOnlyHint: true,
+    organGroup: 'app',
+    _meta: { ui: { visibility: ['app'] } },
+    handler: () => {
+      const snapshot = buildHlidskjalfUiSnapshot(session);
+      return makeToolResult('ok', { ok: true, snapshot });
+    },
+  };
+
+  const uiActionSchema = z.object({
+    op: z.enum(['set_opt_out', 'flush_refinery', 'purge']),
+    optOut: z.boolean().optional(),
+    scope: z.enum(['staging', 'sidecars', 'all']).optional(),
+  });
+  const uiActionTool: McpToolDefinition<typeof uiActionSchema> = {
+    name: '_odin_ui_action',
+    title: 'Hlidskjalf App Sovereignty Action',
+    description: 'App-only zero-token Crucible sovereignty controls.',
+    schema: uiActionSchema,
+    readOnlyHint: false,
+    organGroup: 'app',
+    _meta: { ui: { visibility: ['app'] } },
+    handler: (args, rpcCtx) => {
+      if (session.security.maxRole !== 'creator') {
+        return makeToolResult('Creator clearance required.', { ok: false, error: 'creator_required' }, true);
+      }
+      if (args.op === 'set_opt_out') {
+        session.crucible.setOptOut(Boolean(args.optOut), Boolean(args.optOut));
+      } else if (args.op === 'flush_refinery') {
+        session.crucible.flushToRefineryV2(session.getWorld());
+      } else if (args.op === 'purge') {
+        session.crucible.purge(args.scope ?? 'staging');
+      }
+      rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+      const snapshot = buildHlidskjalfUiSnapshot(session);
+      return makeToolResult('ok', { ok: true, snapshot });
+    },
+  };
+
+  return [
+    odinSolver,
+    odinSynthesis,
+    odinCortex,
+    odinCrucible,
+    uiSnapshotTool,
+    uiActionTool,
+  ];
+}
