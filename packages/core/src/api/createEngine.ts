@@ -188,6 +188,51 @@ function norm(val: string | number | undefined | null): string {
   return String(val ?? '').trim().toLowerCase();
 }
 
+/** Function words dropped when a multi-word query is matched by its meaningful words. */
+const QUERY_STOPWORDS = new Set([
+  'a', 'an', 'the', 'of', 'to', 'and', 'or', 'for', 'in', 'on', 'at', 'by', 'with', 'fro' + 'm',
+  'that', 'this', 'those', 'these', 'who', 'what', 'where', 'when', 'why', 'how',
+  'did', 'does', 'do', 'was', 'were', 'are', 'be', 'been', 'being', 'it', 'its',
+  'his', 'her', 'their', 'them', 'they', 'he', 'she', 'we', 'you', 'i', 'my', 'me',
+  'our', 'your', 'not', 'no', 'any', 'which', 'than', 'then', 'into', 'about', 'over',
+  'after', 'before', 'as', 'if', 'but', 'so', 'just', 'also', 'can', 'could', 'would',
+  'should', 'will', 'have', 'has', 'had', 'via', 'per', 'say', 'says', 'said',
+]);
+
+export type CardSearchMatch = 'terms' | 'phrase';
+
+/**
+ * Quoted text, or an explicit phrase match, stays an exact substring.
+ * Otherwise the query is its meaningful words.
+ */
+export function resolveCardSearchQuery(
+  query: string,
+  match?: CardSearchMatch,
+): { text: string; mode: CardSearchMatch } {
+  const trimmed = String(query ?? '').trim();
+  const quoted =
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('\u201c') && trimmed.endsWith('\u201d')));
+  if (quoted) return { text: trimmed.slice(1, -1).trim(), mode: 'phrase' };
+  if (match === 'phrase') return { text: trimmed, mode: 'phrase' };
+  return { text: trimmed, mode: 'terms' };
+}
+
+export function meaningfulQueryTerms(query: string): string[] {
+  const folded = query.toLowerCase().replace(/[\x27\u2019]s\b/g, '');
+  const parts = folded.split(/[^a-z0-9]+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (part.length < 3 || QUERY_STOPWORDS.has(part) || seen.has(part)) continue;
+    seen.add(part);
+    out.push(part);
+  }
+  return out;
+}
+
 function toScalarRecord(fields: Record<string, unknown>): Record<string, LoreScalar> {
   const out: Record<string, LoreScalar> = {};
   for (const key of Object.keys(fields).sort()) {
@@ -329,36 +374,71 @@ export function createEngine(options: CreateEngineOptions = {}) {
           sig?: string;
           tags?: string[];
           includeCold?: boolean;
+          /** `phrase` keeps the whole query as one substring. `terms` (default) ranks meaningful words. */
+          match?: CardSearchMatch;
         } & ReadObserverContext,
       ): CoreCardRecord[] {
         const ctx = requireObserverContext(params);
         const allVisible = queries.card.list(params);
-        const q = norm(params.query);
+        const resolved = resolveCardSearchQuery(params.query ?? '', params.match);
+        const q = norm(resolved.text);
+        const terms = resolved.mode === 'phrase' ? [] : meaningfulQueryTerms(q);
+        const phraseOnly = resolved.mode === 'phrase' || terms.length === 0;
         const sigFilter = norm(params.sig);
         const tagSet = params.tags ? new Set(params.tags.map((t) => norm(t))) : null;
+        const ranked: Array<{ card: CoreCardRecord; score: number }> = [];
 
-        return allVisible.filter((card) => {
+        for (const card of allVisible) {
           if (sigFilter && norm(card.sig) !== sigFilter && norm(card.type) !== sigFilter) {
-            return false;
+            continue;
           }
           if (tagSet && tagSet.size > 0) {
             const cardTags = new Set(card.tags.map((t) => norm(t)));
+            let tagsOk = true;
             for (const reqTag of tagSet) {
-              if (!cardTags.has(reqTag)) return false;
+              if (!cardTags.has(reqTag)) {
+                tagsOk = false;
+                break;
+              }
             }
+            if (!tagsOk) continue;
           }
-          if (!q) return true;
-          const haystack = [
-            card.nuid,
-            card.title,
-            card.content,
-            ...card.tags,
-            ...Object.values(card.fields).map((v) => String(v ?? '')),
-          ]
+          if (!q) {
+            ranked.push({ card, score: 0 });
+            continue;
+          }
+          const title = card.title.toLowerCase();
+          const content = String(card.content ?? '').toLowerCase();
+          const extra = [...card.tags, ...Object.values(card.fields).map((v) => String(v ?? ''))]
             .join(' ')
             .toLowerCase();
-          return haystack.includes(q);
-        });
+          const haystack = `${card.nuid.toLowerCase()}\n${title}\n${content}\n${extra}`;
+          const phraseHit = haystack.includes(q);
+          if (phraseOnly) {
+            if (!phraseHit) continue;
+            ranked.push({ card, score: (title.includes(q) ? 20 : 0) + (content.includes(q) ? 10 : 0) + 5 });
+            continue;
+          }
+          let score = phraseHit ? 40 : 0;
+          let termHits = 0;
+          for (const term of terms) {
+            if (title.includes(term)) {
+              score += 8;
+              termHits += 1;
+            } else if (content.includes(term)) {
+              score += 5;
+              termHits += 1;
+            } else if (extra.includes(term)) {
+              score += 2;
+              termHits += 1;
+            }
+          }
+          if (termHits === 0 && !phraseHit) continue;
+          ranked.push({ card, score });
+        }
+
+        ranked.sort((a, b) => b.score - a.score || (a.card.nuid < b.card.nuid ? -1 : a.card.nuid > b.card.nuid ? 1 : 0));
+        return ranked.map((hit) => hit.card);
       },
 
       searchCold(
