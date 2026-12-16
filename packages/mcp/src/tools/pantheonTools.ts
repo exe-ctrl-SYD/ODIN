@@ -37,6 +37,8 @@ import {
   type ObserverRole,
   type OdinCatalogueOpName,
 } from '@workspace/core';
+import { restoreCanon, snapshotCanon } from '../canonSnapshot';
+import { ingestStoredPassage } from '../passageIngest';
 import type { MountedCartridgeRecord } from '@workspace/core-store-json';
 import {
   analyzeLargeProseInChunks,
@@ -259,7 +261,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .describe('Graph/Lid operation (defaults to "lid" vault overview when omitted). Use "open" to read paged Box prose/LoreScript.'),
     entity: z.string().optional().describe('Target card title, alias, or NUID.'),
     targetEntity: z.string().optional().describe('Destination card title/NUID for path or compare.'),
-    query: z.string().optional().describe('Search keyword, tag, or organ name for mount_organ.'),
+    query: z.string().optional().describe('Search keyword, tag, or organ name for mount_organ. A multi-word query matches its meaningful words and is ranked. Wrap the query in quotes, or pass exact=true, for one exact phrase.'),
+    exact: z.boolean().optional().describe('When true, search requires the whole query as one exact phrase. Otherwise multi-word queries match their meaningful words.'),
     axis: z
       .string()
       .optional()
@@ -439,24 +442,29 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (action === 'search') {
         const q = String(args.query ?? args.entity ?? '').trim();
+        const match = args.exact ? 'phrase' : 'terms';
         const hits = engine.queries.card
           .search({
             worldId,
             query: q || undefined,
+            match,
             observer: eff.observer,
             role: eff.role,
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
           .slice(0, 12);
         const lids = hits.map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
+        const quoted = q.length >= 2 && q.startsWith('"') && q.endsWith('"');
+        const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
         const text = [
-          `@LORE_CONTEXT 1\n// Search "${q}" -> ${hits.length} Lid(s) (pass action="open" for Box prose)`,
+          `@LORE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s) (pass action="open" for Box prose)`,
           ...lids.map((l) => l.line),
         ].join('\n');
         return makeToolResult(text, {
           ok: true,
           action: 'search',
           query: q,
+          match,
           count: hits.length,
           lids: lids.map((l) => l.lid),
         });
@@ -1107,16 +1115,49 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         );
       }
 
-      const focalCard = args.focalEntity
-        ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)
-        : engine.queries.card
-            .list({ worldId, observer: eff.observer, role: eff.role })
-            .find((c) => c.nuid !== ROOT_ANCHOR_NUID) ?? null;
+      const askedFocal = String(args.focalEntity ?? '').trim();
+      const askedQuery = String(args.query ?? '').trim();
+      const focalByName = askedFocal
+        ? session.findVisibleCardByRef(askedFocal, eff.observer, eff.role)
+        : null;
+      const question = askedQuery || (!focalByName && askedFocal.includes(' ') ? askedFocal : '');
+      const ranked = question
+        ? engine.queries.card
+            .search({
+              worldId,
+              query: question,
+              match: 'terms',
+              observer: eff.observer,
+              role: eff.role,
+            })
+            .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+        : [];
+      const passageHits = ranked.filter(
+        (c) => (c.tags ?? []).includes('yggdrasil-passage') || String(c.content ?? '').trim().length > 40,
+      );
+      const focalCard =
+        focalByName ??
+        passageHits[0] ??
+        ranked[0] ??
+        (question
+          ? null
+          : engine.queries.card
+              .list({ worldId, observer: eff.observer, role: eff.role })
+              .find((c) => c.nuid !== ROOT_ANCHOR_NUID) ?? null);
 
       if (!focalCard) {
         return makeToolResult(
-          '@LORE_CONTEXT 1\n// Vault has no visible focal cards yet.',
-          { ok: true, action: args.action, loreContext: '@LORE_CONTEXT 1', estimatedTokens: 4 },
+          question
+            ? `@LORE_CONTEXT 1\n// No stored passage matched "${question}".`
+            : '@LORE_CONTEXT 1\n// Vault has no visible focal cards yet.',
+          {
+            ok: true,
+            action: args.action,
+            loreContext: '@LORE_CONTEXT 1',
+            estimatedTokens: 4,
+            query: question || undefined,
+            matchCount: 0,
+          },
         );
       }
 
@@ -1175,6 +1216,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         ].join('\n');
       }
 
+      const passageBlocks = (question ? passageHits : [focalCard])
+        .filter((card, index, list) => list.findIndex((other) => other.nuid === card.nuid) === index)
+        .slice(0, 3)
+        .map((card) => {
+          const body = session.readCardBoxContent(card).trim();
+          if (!body) return '';
+          return `--- STORED PASSAGE "${card.title}" (${String(card.fields?.source_title ?? card.nuid)}) ---\n${body.slice(0, 1600)}`;
+        })
+        .filter(Boolean);
+      if (passageBlocks.length > 0) {
+        rawBlock = [rawBlock, ...passageBlocks].join('\n');
+      }
+
       const maxTokens = args.maxTokens ?? 1200;
       const charBudget = maxTokens * 4;
       const clipped = rawBlock.length > charBudget ? `${rawBlock.slice(0, charBudget)}\n// [Muninn horizon clipped to ${maxTokens} token budget]` : rawBlock;
@@ -1194,6 +1248,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         action: 'context',
         focalNuid: focalCard.nuid,
         focalTitle: focalCard.title,
+        query: question || undefined,
+        passageNuids: passageHits.slice(0, 3).map((c) => c.nuid),
         edgeCountIncluded: incidentArrows.length,
         estimatedTokens: estTokens,
         maxTokens,
@@ -1360,6 +1416,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             if (!cd.existedBefore && cd.existedAfter) mayRemove.add(cd.nuid);
           }
         }
+        const preUndo = snapshotCanon(engine, worldId);
         const u = engine.commands.change.undo({ worldId, actor, targetId, cascade: true });
         const problems: string[] = [];
         for (const change of activeRequested) {
@@ -1385,6 +1442,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (!card || card.deleted) problems.push(`unrelated_card_removed:${nuid}`);
         }
         const verified = u.ok && problems.length === 0;
+        if (!verified) {
+          restoreCanon(engine, worldId, preUndo);
+        }
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
         if (!verified) {
@@ -2002,70 +2062,45 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const analysis = analyzeLargeProseInChunks(prose, { maxChunkChars: 12000, lexicon });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
-        const createdNuids: string[] = [];
-        const entityMap = new Map<string, CoreCardRecord>();
-
-        for (const chunk of analysis.nounChunks.slice(0, 24)) {
-          const cleanTitle = String(chunk.head || chunk.text || '').trim();
-          if (cleanTitle.length < 2) continue;
-          const existing = session.findVisibleCardByRef(cleanTitle, eff.observer, eff.role);
-          if (existing) {
-            entityMap.set(cleanTitle.toLowerCase(), existing);
-            continue;
-          }
-          const sig = inferCardSigSafe(cleanTitle, chunk.inferredSig);
-          const nuid = session.allocateNextNuid(cleanTitle, sig);
-          const card: CoreCardRecord = {
-            id: nuid,
-            nuid,
-            version: 1,
-            title: cleanTitle,
-            sig,
-            type: sig,
-            templateId: getDefaultTemplateIdSafe(sig),
-            content: '',
-            tags: ['yggdrasil-ingested'],
-            fields: {
-              summary: `Ingested from ${args.sourceTitle ?? 'MCP prose'}`,
-              source_title: args.sourceTitle ?? 'mcp-ingest',
-            },
-          };
-          engine.commands.card.create({ worldId, actor, batchId, card });
-          entityMap.set(cleanTitle.toLowerCase(), card);
-          createdNuids.push(nuid);
-        }
-
-        let createdLinks = 0;
-        const emittedArrows: string[] = [];
-        for (const triple of analysis.svoTriples.slice(0, 32)) {
-          const sCard =
-            entityMap.get(triple.subject.toLowerCase()) ??
-            session.findVisibleCardByRef(triple.subject, eff.observer, eff.role);
-          const oCard =
-            entityMap.get(triple.object.toLowerCase()) ??
-            session.findVisibleCardByRef(triple.object, eff.observer, eff.role);
-          if (!sCard || !oCard || sCard.nuid === oCard.nuid) continue;
-          const rel = String(triple.verbLemma || triple.verb || 'relates_to')
-            .toLowerCase()
-            .replace(/[^a-z0-9_]+/g, '_') || 'relates_to';
-          engine.commands.link.create({
-            worldId,
-            actor,
-            batchId,
-            link: {
-              id: `lnk-ing-${world.links.length + 1}-${createdLinks}`,
-              sourceNuid: sCard.nuid,
-              targetNuid: oCard.nuid,
-              relationshipType: rel,
-              direction: 'forward',
-              axis: normalizeMcpAxis(undefined, rel),
-              weightMilli: 1000,
-              isBidirectional: false,
-            },
-          });
-          createdLinks += 1;
-          emittedArrows.push(formatDirectionalLinkArrow(sCard.title, rel, oCard.title, 'forward'));
-        }
+        const ingested = ingestStoredPassage({
+          world,
+          worldId,
+          lexicon,
+          actor,
+          batchId,
+          sourceTitle: String(args.sourceTitle ?? 'mcp-ingest'),
+          prose,
+          analysis,
+          rootNuid: ROOT_ANCHOR_NUID,
+          findCard: (title) => session.findVisibleCardByRef(title, eff.observer, eff.role),
+          allocateNuid: (title, sig) => session.allocateNextNuid(title, sig),
+          inferSig: (title, sig) => inferCardSigSafe(title, sig),
+          templateId: (sig) => getDefaultTemplateIdSafe(sig),
+          createCard: (card) => {
+            engine.commands.card.create({ worldId, actor, batchId, card });
+          },
+          updateCard: (nuid, patch) => {
+            engine.commands.card.update({
+              worldId,
+              actor,
+              nuid,
+              batchId,
+              patch: {
+                ...(patch.content !== undefined ? { content: patch.content } : {}),
+                ...(patch.fields ? { fields: patch.fields } : {}),
+              },
+            });
+          },
+          createLink: (link) => {
+            engine.commands.link.create({ worldId, actor, batchId, link });
+          },
+          formatArrow: (sourceTitle, rel, targetTitle) =>
+            formatDirectionalLinkArrow(sourceTitle, rel, targetTitle, 'forward'),
+          axisFor: (rel) => normalizeMcpAxis(undefined, rel),
+        });
+        const createdNuids = ingested.createdNuids;
+        const createdLinks = ingested.createdLinks;
+        const emittedArrows = ingested.arrows;
 
         const compounds = extractCompoundConceptCandidates(prose, { lexicon, maxCompounds: 6 });
         for (const c of compounds) {
@@ -2099,16 +2134,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
         rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
 
+        const narratorLine = ingested.narrator.name
+          ? `// Narrator of "${ingested.narrator.basis}" source: ${ingested.narrator.name}`
+          : '// No narrator binding (see narrator.limits)';
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Ingested batchId="${batchId}": +${createdNuids.length} card(s), +${createdLinks} link(s), +${compounds.length} compound whisper(s)\n` +
+          `@LORE_CONTEXT 1\n// Ingested batchId="${batchId}": passage="${ingested.passageTitle}" +${createdNuids.length} card(s), +${createdLinks} link(s), +${compounds.length} compound whisper(s)\n` +
+            `${narratorLine}\n` +
             emittedArrows.slice(0, 10).join('\n'),
           {
             ok: true,
             action: 'ingest',
             batchId,
+            passageNuid: ingested.passageNuid,
+            passageTitle: ingested.passageTitle,
             createdCardCount: createdNuids.length,
             createdNuids,
+            mentionedNuids: ingested.mentionedNuids,
             createdLinks,
+            stubNuids: ingested.stubNuids,
+            narrator: ingested.narrator,
             discoveredWhispers: compounds.map((c) => c.phrase),
           },
         );

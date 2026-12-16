@@ -50,6 +50,27 @@ import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
 
+interface StagedSleepReview {
+  changeCount: number;
+  linkCount: number;
+  liveCardCount: number;
+  proposalCount: number;
+  summaries: string[];
+  sinceChangeCursor: number;
+  incremental: boolean;
+  maxActions: number;
+}
+
+const stagedSleepBySession = new WeakMap<OdinMcpSession, StagedSleepReview>();
+
+function liveCardCount(session: OdinMcpSession): number {
+  let count = 0;
+  for (const card of session.getWorld().cards.values()) {
+    if (card && !card.deleted) count += 1;
+  }
+  return count;
+}
+
 function makeToolResult(
   text: string,
   structured: Record<string, unknown>,
@@ -912,6 +933,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         'predict',
         'score_outcome',
         'sleep_step',
+        'sleep_accept',
         'forgetting_audit',
         'flush_refinery',
         'set_opt_out',
@@ -921,7 +943,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         'job_cancel',
       ])
       .default('weaning_gauge')
-      .describe('Inward Crucible controls: Transducer Sovereignty gauge, Rune Descent Brier/ECE calibration, CPU Sleep Cycle (runs asynchronously in background on large vaults), 8-Sleep Forgetting Audit, Refinery v2 sidecar-masked distillation, Opt-Out / Purge, or poll/cancel background sleep jobs.'),
+      .describe('Inward Crucible controls: Transducer Sovereignty gauge, Rune Descent Brier/ECE calibration, CPU Sleep Cycle staged for review (sleep_accept writes it), 8-Sleep Forgetting Audit, Refinery v2 sidecar-masked distillation, Opt-Out / Purge, or poll/cancel background sleep jobs.'),
     conceptId: z.string().optional().describe('Concept or domain tag for Rune Descent prediction.'),
     statement: z.string().optional().describe('Falsifiable prediction statement logged BEFORE checking outcome.'),
     probabilityMilli: z.number().int().min(0).max(1000).optional().describe('Predicted probability in milli-units (0-1000, e.g. 750 = 75%).'),
@@ -1046,6 +1068,56 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
 
+      if (args.action === 'sleep_accept') {
+        if (session.security.readOnly) {
+          return makeToolResult('[Heimdall Gate] Session is read-only.', { ok: false, error: 'read_only' }, true);
+        }
+        const staged = stagedSleepBySession.get(session);
+        if (!staged) {
+          return makeToolResult(
+            'Nothing is staged. Run sleep_step, review the proposals, then accept.',
+            { ok: false, action: 'sleep_accept', error: 'nothing_staged' },
+            true,
+          );
+        }
+        if (
+          world.changes.length !== staged.changeCount ||
+          world.links.length !== staged.linkCount ||
+          liveCardCount(session) !== staged.liveCardCount
+        ) {
+          stagedSleepBySession.delete(session);
+          return makeToolResult(
+            'The vault changed after this Sleep was staged. Nothing was written. Run sleep_step again.',
+            { ok: false, action: 'sleep_accept', error: 'stale_staging' },
+            true,
+          );
+        }
+        const sleepRes = runCoreSleepCycleStep({
+          engine: session.getEngine(),
+          worldId: session.getWorldId(),
+          lexicon: session.getLexicon(),
+          beliefLedger: session.getBeliefLedger(),
+          commitPolicy: 'auto-high-confidence',
+          incremental: staged.incremental,
+          sinceChangeCursor: staged.sinceChangeCursor,
+          maxActionsPerCycle: staged.maxActions,
+        });
+        stagedSleepBySession.delete(session);
+        session.persistVault();
+        rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Sleep accepted into canon: applied=${sleepRes.appliedCount} batchId="${sleepRes.batchId ?? 'none'}"`,
+          {
+            ok: true,
+            action: 'sleep_accept',
+            appliedCount: sleepRes.appliedCount,
+            stagedCount: sleepRes.stagedCount,
+            batchId: sleepRes.batchId,
+            acceptedSummaries: staged.summaries,
+          },
+        );
+      }
+
       if (args.action === 'sleep_step') {
         if (session.security.readOnly) {
           return makeToolResult('[Heimdall Gate] Session is read-only.', { ok: false, error: 'read_only' }, true);
@@ -1063,33 +1135,51 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             worldId: session.getWorldId(),
             lexicon: session.getLexicon(),
             beliefLedger: session.getBeliefLedger(),
-            commitPolicy: 'auto-high-confidence',
+            commitPolicy: 'stage-review',
             incremental: useIncremental,
             sinceChangeCursor: cursorStart,
             maxActionsPerCycle: args.maxActions ?? 10,
           });
           lastSleepChangeCursor = sleepRes.incremental?.changeCursorAfter ?? world.changes.length;
+          const summaries = sleepRes.proposals
+            .filter((p) => !p.applied && !p.blockedByImmune)
+            .slice(0, 12)
+            .map((p) => `[${p.job}] ${p.summary}`);
+          if (sleepRes.stagedCount > 0) {
+            stagedSleepBySession.set(session, {
+              changeCount: world.changes.length,
+              linkCount: world.links.length,
+              liveCardCount: liveCardCount(session),
+              proposalCount: sleepRes.stagedCount,
+              summaries,
+              sinceChangeCursor: cursorStart,
+              incremental: useIncremental,
+              maxActions: args.maxActions ?? 10,
+            });
+          } else {
+            stagedSleepBySession.delete(session);
+          }
           const flushed = session.crucible.flushToRefineryV2(world);
           session.persistVault();
           rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
 
-          const appliedProposals = sleepRes.proposals
-            .slice(0, 10)
-            .map((p) => `  - [${p.job}] ${p.summary}`);
           const text = [
-            `@LORE_CONTEXT 1\n// Odin CPU Sleep Step Complete: applied=${sleepRes.appliedCount} staged=${sleepRes.stagedCount} batchId="${sleepRes.batchId ?? 'none'}"`,
+            `@LORE_CONTEXT 1\n// Odin CPU Sleep staged for review (not written to canon): staged=${sleepRes.stagedCount} applied=${sleepRes.appliedCount}`,
+            `// Accept with odin_crucible({ action: "sleep_accept" }) after review.`,
             `// Incremental: scanned=${sleepRes.incremental?.cardsScanned ?? 0}/${sleepRes.incremental?.totalActiveCards ?? world.cards.size}`,
             `// Crucible Flush: train=${flushed.trainCount} dpo=${flushed.dpoPairCount} leakedRealIds=${flushed.leakedRealIdCount}`,
-            ...(appliedProposals.length > 0 ? ['// Top Sleep Actions:', ...appliedProposals] : []),
+            ...(summaries.length > 0 ? ['// Staged proposals:', ...summaries.map((line) => `  - ${line}`)] : []),
           ].join('\n');
           return {
             text,
             data: {
               ok: true,
               action: 'sleep_step',
+              committed: false,
               batchId: sleepRes.batchId,
               appliedCount: sleepRes.appliedCount,
               stagedCount: sleepRes.stagedCount,
+              proposals: summaries,
               sleepSummary: sleepRes.summary,
               crucibleFlush: flushed,
             },
