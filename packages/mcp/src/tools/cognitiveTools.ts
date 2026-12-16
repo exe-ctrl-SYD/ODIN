@@ -423,18 +423,33 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
 
       if (args.action === 'influence_diffuse') {
-        const csr = buildCsrFromWorld(world);
-        const fields = createInfluenceFieldSet(csr.nodeCount);
         const ch = args.channel ?? 'attention';
-        const seedCard = args.queryTarget
-          ? session.findVisibleCardByRef(args.queryTarget, eff.observer, eff.role)
-          : null;
-        if (seedCard) {
-          const idx = csr.nodeToId.get(seedCard.nuid);
-          if (idx !== undefined) seedChannel(fields, ch, [{ nodeIdx: idx, valueMilli: 1000 }], { clearFirst: true });
-        } else if (csr.nodeCount > 0) {
-          seedChannel(fields, ch, [{ nodeIdx: 0, valueMilli: 1000 }], { clearFirst: true });
+        const requestedSeed = String(args.queryTarget ?? '').trim();
+        if (!requestedSeed) {
+          return makeToolResult(
+            'influence_diffuse needs a seed card in "queryTarget". No diffusion was run, and the vault root was not used as a stand-in.',
+            { ok: false, action: 'influence_diffuse', error: 'missing_seed', warning: 'missing_seed' },
+            true,
+          );
         }
+        const seedCard = session.findVisibleCardByRef(requestedSeed, eff.observer, eff.role);
+        const csr = buildCsrFromWorld(world);
+        const seedIdx = seedCard ? csr.nodeToId.get(seedCard.nuid) : undefined;
+        if (!seedCard || seedIdx === undefined) {
+          return makeToolResult(
+            `influence_diffuse seed "${requestedSeed}" was not found in the visible vault. Diffusion was not started from the root.`,
+            {
+              ok: false,
+              action: 'influence_diffuse',
+              error: 'seed_not_found',
+              warning: 'seed_not_found',
+              queryTarget: requestedSeed,
+            },
+            true,
+          );
+        }
+        const fields = createInfluenceFieldSet(csr.nodeCount);
+        seedChannel(fields, ch, [{ nodeIdx: seedIdx, valueMilli: 1000 }], { clearFirst: true });
         diffuseChannel(csr, fields, ch, { iterations: Math.min(12, args.iterations ?? 4) });
         const limit = args.limit ?? 12;
         const top = topKInfluencedNodes(csr, fields, ch, limit + 4)
@@ -465,8 +480,16 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         maxIterations: Math.min(128, args.iterations ?? 32),
         seed: 42,
       });
+      if (!mcts.ok || mcts.iterationsRun === 0 || mcts.bestSequence.length === 0) {
+        const reason = mcts.reason ?? 'mcts_did_not_run';
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// MCTS did not run (${reason}). iterations=${mcts.iterationsRun}. No action was chosen.`,
+          { ok: false, action: 'mcts_search', error: reason, mcts },
+          true,
+        );
+      }
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0] ?? 'hold'}`,
+        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]}`,
         { ok: true, action: 'mcts_search', mcts },
       );
     },
@@ -904,7 +927,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     probabilityMilli: z.number().int().min(0).max(1000).optional().describe('Predicted probability in milli-units (0-1000, e.g. 750 = 75%).'),
     predictionId: z.string().optional().describe('Prediction ID returned by action="predict".'),
     outcome: z.boolean().optional().describe('Verified ground-truth boolean outcome for score_outcome.'),
-    optOut: z.boolean().optional().describe('Set true to immediately disable all Crucible training capture; false to re-enable.'),
+    optOut: z.boolean().optional().describe('Training capture is off until turned on. Pass false to enable capture; true to turn it off.'),
     purgeScope: z.enum(['staging', 'sidecars', 'all']).optional().describe('What local Crucible files to wipe on purge_crucible.'),
     background: z.boolean().optional().describe('Run sleep_step asynchronously and return jobId immediately (default true when vault > 1500 cards).'),
     jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),

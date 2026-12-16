@@ -597,6 +597,34 @@ export function computeCanonPushDiff(
   return { addedCards, updatedCards, removedCardNuids, unchangedCount };
 }
 
+/**
+ * Change numbers are `chg-<seq>`. After a vault reload the journal is empty, so a
+ * fresh event seq of 1 would reuse `chg-1` already stored in `recentChanges`.
+ * Continue past the highest saved seq, and skip any id that is already taken.
+ */
+export function allocateUniqueChangeIdentity(
+  state: CoreWorldState,
+  eventSeq: number,
+): { changeId: string; seq: number } {
+  let maxSeq = 0;
+  const usedIds = new Set<string>();
+  for (let i = 0; i < state.changes.length; i += 1) {
+    const change = state.changes[i];
+    if (!change) continue;
+    if (typeof change.seq === 'number' && change.seq > maxSeq) maxSeq = change.seq;
+    if (typeof change.changeId === 'string' && change.changeId) usedIds.add(change.changeId);
+  }
+  let seq = Math.trunc(eventSeq);
+  if (!Number.isFinite(seq) || seq < 1) seq = 1;
+  if (seq <= maxSeq) seq = maxSeq + 1;
+  let changeId = `chg-${seq}`;
+  while (usedIds.has(changeId)) {
+    seq += 1;
+    changeId = `chg-${seq}`;
+  }
+  return { changeId, seq };
+}
+
 export function recordChangeFromEventSnapshots(
   state: CoreWorldState,
   event: Pick<JournalEventEnvelope, 'seq' | 'tick' | 'actor' | 'type' | 'payload'>,
@@ -650,13 +678,14 @@ export function recordChangeFromEventSnapshots(
     touchedKeys.push(`alias:${aliasNuid}`);
   }
 
+  const ident = allocateUniqueChangeIdentity(state, event.seq);
   const entry: ChangeLogEntry = {
-    changeId: `chg-${event.seq}`,
+    changeId: ident.changeId,
     batchId:
       typeof event.payload.batchId === 'string' && event.payload.batchId
         ? event.payload.batchId
-        : `chg-${event.seq}`,
-    seq: event.seq,
+        : ident.changeId,
+    seq: ident.seq,
     actor: event.actor,
     mode: (event.payload.mode as AuthoringMode | 'creator' | undefined) ?? 'creator',
     tick: event.tick,
@@ -1139,11 +1168,12 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
       }
       if (payload.runtimeAfter && typeof payload.runtimeAfter === 'object') {
         applyRuntimeSnapshotToWorld(state, payload.runtimeAfter as CoreRuntimeSnapshot);
+        const ident = allocateUniqueChangeIdentity(state, event.seq);
         state.changes.push({
-          changeId: `chg-${event.seq}`,
+          changeId: ident.changeId,
           batchId:
-            typeof payload.batchId === 'string' && payload.batchId ? payload.batchId : `chg-${event.seq}`,
-          seq: event.seq,
+            typeof payload.batchId === 'string' && payload.batchId ? payload.batchId : ident.changeId,
+          seq: ident.seq,
           actor: event.actor,
           mode: 'creator',
           tick: event.tick,

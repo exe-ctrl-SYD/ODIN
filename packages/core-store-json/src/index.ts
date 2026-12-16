@@ -3,7 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   CATALOG_V2,
@@ -15,6 +15,7 @@ import {
   nexusUid,
   rebuildWorldProjectionFromJournal,
   resolveSigil,
+  stableJsonStringify,
   verifyJournalHashChain,
   type ChangeLogEntry,
   type CoreCardRecord,
@@ -3016,6 +3017,12 @@ export function filterColdCards(cards: readonly CoreCardRecord[]): CoreCardRecor
   );
 }
 
+export function hashWorldVaultContent(snapshot: WorldVaultSnapshot): string {
+  const rest: Record<string, unknown> = { ...snapshot };
+  delete rest.savedAt;
+  return createHash('sha256').update(stableJsonStringify(rest)).digest('hex');
+}
+
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
   const activeWhispers: CoreWhisperRecord[] = [];
   const dismissedWhisperIds: string[] = [];
@@ -3043,6 +3050,18 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     ...(world.nuidAliases.size > 0 ? { nuidAliases: Array.from(world.nuidAliases.values()) } : {}),
     ...(world.actions && world.actions.size > 0 ? { actions: Array.from(world.actions.values()) } : {}),
   };
+  const nextHash = hashWorldVaultContent(snapshot);
+  const resolved = path.resolve(filePath);
+  if (fs.existsSync(resolved)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
+      if (prev && typeof prev === 'object' && prev.version === 1 && hashWorldVaultContent(prev) === nextHash) {
+        return;
+      }
+    } catch {
+      // Rewrite when the previous canon file cannot be compared.
+    }
+  }
   const useCompact = snapshot.cards.length > 500 || snapshot.links.length > 1000;
   writeFileAtomicSync(filePath, useCompact ? JSON.stringify(snapshot) : JSON.stringify(snapshot, null, 2));
 }

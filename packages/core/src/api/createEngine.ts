@@ -135,6 +135,7 @@ import {
   computeRuntimeWorldHash,
   computeWorldProjectionHash,
   rebuildWorldProjectionFromJournal,
+  allocateUniqueChangeIdentity,
   recordChangeFromEventSnapshots,
   serializeWorldProjection,
   verifyJournalHashChain,
@@ -2611,10 +2612,11 @@ export function createEngine(options: CreateEngineOptions = {}) {
               runtimeAfter,
             },
           });
+          const ident = allocateUniqueChangeIdentity(world, envelope.seq);
           world.changes.push({
-            changeId: `chg-${envelope.seq}`,
+            changeId: ident.changeId,
             batchId,
-            seq: envelope.seq,
+            seq: ident.seq,
             actor: params.actor,
             mode: 'creator',
             tick: toTick,

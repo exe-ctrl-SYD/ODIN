@@ -5,6 +5,7 @@ import http from 'node:http';
 import readline from 'node:readline';
 import { createHeadlessOdinSession } from './headlessSession';
 import {
+  canAttachObservatoryMcpBridge,
   createSecurityConfigFromEnv,
   parseObserverRole,
   type McpSecurityConfig,
@@ -58,6 +59,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       securityOverrides.readOnly = true;
     } else if (arg === '--no-crucible') {
       securityOverrides.crucibleOptOut = true;
+    } else if (arg === '--crucible') {
+      securityOverrides.crucibleOptOut = false;
     } else if (arg === '--profile' && next) {
       securityOverrides.profile = (next === 'lite' ? 'lite' : 'full') as McpToolProfile;
       i += 1;
@@ -148,12 +151,7 @@ async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const effectiveSec = createSecurityConfigFromEnv(parsed.securityOverrides);
 
-  const canBridgeToObservatory =
-    !parsed.headlessOnly &&
-    effectiveSec.maxRole === 'creator' &&
-    !effectiveSec.readOnly &&
-    effectiveSec.profile === 'full' &&
-    !effectiveSec.crucibleOptOut;
+  const canBridgeToObservatory = canAttachObservatoryMcpBridge(effectiveSec, parsed.headlessOnly);
 
   if (canBridgeToObservatory) {
     const probe = await probeLiveObservatoryMcp(parsed.port);
