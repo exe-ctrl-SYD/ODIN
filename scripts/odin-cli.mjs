@@ -9,15 +9,21 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  buildDefaultLuckMeterDevControlFixture,
   createVaultSnapshot,
   diffVaultSnapshots,
+  formatLuckMeterHookReport,
   formatOdinDoctorReport,
+  formatProofDemoSummary,
   generateRepoStatusMarkdown,
   indexRepositoryWithAstEar,
   loadVaultSnapshot,
   loadWorldVaultFromDisk,
   resolveWorkspacePaths,
+  runLuckMeterFromJsonFile,
+  runLuckMeterRegressionHook,
   runOdinDoctor,
+  runSideBySideProofDemo,
   saveVaultSnapshot,
 } from '../packages/core-store-json/dist/index.js';
 
@@ -155,7 +161,47 @@ function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear`);
+  if (cmd === 'demo') {
+    const scorecard = runSideBySideProofDemo({
+      dryRun: true,
+      ...(flags['foundry-log'] ? { foundryLogPath: path.resolve(flags['foundry-log']) } : {}),
+    });
+    if (flags.out) {
+      const outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(scorecard, null, 2)}\n`, 'utf8');
+    }
+    if (flags.json === '1') {
+      console.log(JSON.stringify(scorecard, null, 2));
+    } else {
+      console.log(formatProofDemoSummary(scorecard));
+    }
+    process.exitCode = scorecard.odinPassed === scorecard.totalCapabilities ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'luck-meter') {
+    const report = flags.input
+      ? runLuckMeterFromJsonFile(flags.input)
+      : runLuckMeterRegressionHook(
+          buildDefaultLuckMeterDevControlFixture({
+            ...(flags['dev-wins'] !== undefined ? { devWins: Number(flags['dev-wins']) } : {}),
+            ...(flags['dev-total'] !== undefined ? { devTotal: Number(flags['dev-total']) } : {}),
+            ...(flags['rewired-wins'] !== undefined ? { rewiredWins: Number(flags['rewired-wins']) } : {}),
+            ...(flags['min-dev-wins'] !== undefined ? { minDevWins: Number(flags['min-dev-wins']) } : {}),
+            ...(flags['max-rewired-wins'] !== undefined ? { maxRewiredWins: Number(flags['max-rewired-wins']) } : {}),
+          }),
+        );
+    if (flags.json === '1') {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatLuckMeterHookReport(report));
+    }
+    process.exitCode = report.exitCode;
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, demo, luck-meter`);
   process.exitCode = 1;
 }
 

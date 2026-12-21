@@ -4405,3 +4405,40 @@ export type {
   RepoStatusMetadata,
   RepoStatusOptions,
 } from './repoStatusGenerator.js';
+export {
+  FoundryTraceKindSchema,
+  FoundrySealScopeSchema,
+  FoundryLogRecordSchema,
+  FoundryJsonlLogger,
+  readAndValidateFoundryJsonl,
+} from './foundryLogger.js';
+export type {
+  FoundryTraceKind,
+  FoundrySealScope,
+  FoundryLogRecord,
+  FoundryRejectReason,
+  FoundryLogInput,
+  FoundryLogAttemptResult,
+  FoundryLoggerOptions,
+  FoundryLoggerStats,
+} from './foundryLogger.js';
+export {
+  buildDefaultLuckMeterDevControlFixture,
+  runLuckMeterRegressionHook,
+  runLuckMeterFromJsonFile,
+  formatLuckMeterHookReport,
+} from './luckMeterHook.js';
+export type {
+  LuckMeterHookInput,
+  LuckMeterHookReport,
+} from './luckMeterHook.js';
+export {
+  runSideBySideProofDemo,
+  formatProofDemoSummary,
+} from './proofDemo.js';
+export type {
+  ProofDemoCapabilityId,
+  ProofDemoCapabilityResult,
+  ProofDemoOptions,
+  ProofDemoScorecard,
+} from './proofDemo.js';
