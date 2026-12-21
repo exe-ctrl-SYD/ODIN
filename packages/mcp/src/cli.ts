@@ -2,7 +2,9 @@
 // @intent: Odin MCP stdio CLI entrypoint that bridges to Observatory loopback 127.0.0.1:3100/mcp when live on a matching workspace, falling back seamlessly to an isolated 96 MB headless Mimir session.
 
 import http from 'node:http';
+import path from 'node:path';
 import readline from 'node:readline';
+import { formatOdinDoctorReport, runOdinDoctor } from '@workspace/core-store-json';
 import { createHeadlessOdinSession } from './headlessSession';
 import {
   canAttachObservatoryMcpBridge,
@@ -165,7 +167,17 @@ async function main(): Promise<void> {
     process.stderr.write(`${args.map((a) => String(a)).join(' ')}\n`);
   };
 
-  const parsed = parseCliArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'doctor') {
+    const parsed = parseCliArgs(argv.slice(1));
+    const report = runOdinDoctor({
+      ...(parsed.dataRootDir ? { dataDir: parsed.dataRootDir, romDir: path.join(parsed.dataRootDir, 'rom') } : {}),
+    });
+    console.log(formatOdinDoctorReport(report));
+    process.exit(report.exitCode);
+  }
+
+  const parsed = parseCliArgs(argv);
   const effectiveSec = createSecurityConfigFromEnv(parsed.securityOverrides);
 
   const canBridgeToObservatory = canAttachObservatoryMcpBridge(effectiveSec, parsed.headlessOnly);

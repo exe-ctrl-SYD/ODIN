@@ -10,6 +10,7 @@ import {
   buildDirectedGraphIndexFromCoreWorld,
   buildEvidencePacket,
   buildOpCallGbnfGrammar,
+  captureDeterministicTurnTrace,
   compileAfferentSensoryFrame,
   compileLoreScriptHtnTasks,
   compileLoreScriptProgram,
@@ -40,7 +41,10 @@ import {
 } from '@workspace/core';
 import { restoreCanon, snapshotCanon } from '../canonSnapshot';
 import { ingestStoredPassage } from '../passageIngest';
-import type { MountedCartridgeRecord } from '@workspace/core-store-json';
+import {
+  runOdinDoctor,
+  type MountedCartridgeRecord,
+} from '@workspace/core-store-json';
 import {
   analyzeLargeProseInChunks,
   computeCompressionMetrics,
@@ -291,6 +295,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'count',
         'timeline',
         'mount_organ',
+        'doctor',
+        'trace',
       ])
       .optional()
       .describe('Graph/Lid op (default "lid"). Use "open" for Box prose/Rune.'),
@@ -352,6 +358,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}`,
           { ok: true, action: 'mount_organ', mounted, activeOrgans: [...session.mountedSpecialistOrgans] },
+        );
+      }
+
+      if (action === 'doctor') {
+        const wsPaths = session.getWorkspacePaths();
+        const report = runOdinDoctor({
+          dataDir: wsPaths.dir,
+          ...(wsPaths.romDir ? { romDir: wsPaths.romDir } : {}),
+        });
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// odin doctor: ${report.ok ? 'HEALTHY' : 'UNHEALTHY'} (heap=${report.heapUsedMb}/${report.heapLimitMb}MB, node=${report.nodeVersion})\n` +
+            report.checks.map((c) => `- [${c.ok ? 'PASS' : 'FAIL'}] ${c.id}: ${c.detail}`).join('\n'),
+          { ok: report.ok, action: 'doctor', report },
+        );
+      }
+
+      if (action === 'trace') {
+        const focalCard = args.entity
+          ? session.findVisibleCardByRef(args.entity, eff.observer, eff.role)
+          : null;
+        const trace = captureDeterministicTurnTrace(session.getWorld(), {
+          observer: eff.observer,
+          role: eff.role,
+          ...(focalCard ? { focalNuid: focalCard.nuid } : {}),
+          ...(args.maxChars ? { maxBytes: args.maxChars } : {}),
+          ...(args.depth ? { maxDepth: args.depth } : {}),
+        });
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Deterministic turn trace (bytes=${trace.byteLength}/${trace.maxBytes}, truncated=${trace.truncated}, hash=${trace.traceHash})\n${JSON.stringify(trace)}`,
+          { ok: true, action: 'trace', trace },
         );
       }
 

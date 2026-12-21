@@ -4359,3 +4359,49 @@ export type {
   CausalChunkBuildResult,
   RomCompileReport,
 } from './cartridgeRomVault.js';
+export {
+  createVaultSnapshot,
+  diffVaultSnapshots,
+  saveVaultSnapshot,
+  loadVaultSnapshot,
+} from './vaultSnapshotDiff.js';
+export type {
+  VaultShardHashEntry,
+  VaultDeltaHashEntry,
+  VaultSnapshotRecord,
+  VaultDiffSection,
+  VaultSnapshotDiff,
+  CreateVaultSnapshotOptions,
+} from './vaultSnapshotDiff.js';
+export {
+  extractSourceFileAst,
+  indexRepositoryWithAstEar,
+} from './astEarIndexer.js';
+export type {
+  AstSymbolKind,
+  AstSymbolRecord,
+  AstImportRecord,
+  SourceFileAstSummary,
+  AstCallEdge,
+  AstEarIndexOptions,
+  AstEarIndexResult,
+} from './astEarIndexer.js';
+export {
+  runOdinDoctor,
+  formatOdinDoctorReport,
+} from './odinDoctor.js';
+export type {
+  DoctorCheckItem,
+  OdinDoctorOptions,
+  OdinDoctorReport,
+} from './odinDoctor.js';
+export {
+  collectRepoStatusMetadata,
+  generateRepoStatusMarkdown,
+} from './repoStatusGenerator.js';
+export type {
+  OrganMaturityRow,
+  SuiteTestCount,
+  RepoStatusMetadata,
+  RepoStatusOptions,
+} from './repoStatusGenerator.js';
