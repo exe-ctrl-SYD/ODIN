@@ -4435,12 +4435,14 @@ export type {
 export {
   runSideBySideProofDemo,
   formatProofDemoSummary,
+  runPhase7OrgansSmokeProbe,
 } from './proofDemo.js';
 export type {
   ProofDemoCapabilityId,
   ProofDemoCapabilityResult,
   ProofDemoOptions,
   ProofDemoScorecard,
+  Phase7OrgansSmokeReport,
 } from './proofDemo.js';
 export { MyceliumNetwork } from './myceliumNetwork.js';
 export type {

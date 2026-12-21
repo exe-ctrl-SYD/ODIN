@@ -7,8 +7,13 @@ import v8 from 'node:v8';
 import {
   CognitiveOntologyRegistry,
   DEFAULT_RSP_CHEMICAL_REACTIONS,
+  EchoStateReservoir,
   RSP_ELEMENTS,
   compareCodeUnit,
+  computeNcdMilli,
+  createDualControlState,
+  evaluateBehavioralControlStep,
+  evaluateOpticalRefraction,
   getTemplateCatalogTelemetry,
 } from '@workspace/core';
 import {
@@ -26,7 +31,8 @@ export interface DoctorCheckItem {
     | 'shard_manifest_integrity'
     | 'template_registry_lazy_load'
     | 'rsp_dangling_refs'
-    | 'symlinks_and_stale_locks';
+    | 'symlinks_and_stale_locks'
+    | 'phase7_organs_readiness';
   readonly ok: boolean;
   readonly severity: 'ok' | 'error';
   readonly detail: string;
@@ -314,6 +320,29 @@ export function runOdinDoctor(options: OdinDoctorOptions = {}): OdinDoctorReport
     ? [...options.scanDirs]
     : [options.dataDir, options.romDir].filter((d): d is string => Boolean(d));
 
+  const tirProbe = evaluateOpticalRefraction({
+    observerIndexMilli: 1600,
+    sourceIndexMilli: 1000,
+    incidenceDeg: 60,
+    isClosedLoop: true,
+  });
+  const brakeProbe = evaluateBehavioralControlStep(
+    createDualControlState({ sesMilli: 1000, sisMilli: 800 }),
+    { cueMilli: 1000, contextFitMilli: 1000 },
+  );
+  const coolA = new EchoStateReservoir({ capacity: 8, baselineHeatMilli: 100, initialHeatMilli: 700 });
+  const coolB = new EchoStateReservoir({ capacity: 8, baselineHeatMilli: 100, initialHeatMilli: 700 });
+  const heatAfterA = coolA.coolSteps(3);
+  const heatAfterB = coolB.coolSteps(3);
+  const ncdProbe = computeNcdMilli('odin-readiness-probe', 'odin-readiness-probe');
+  const phase7Ok =
+    tirProbe.biasFlag === '[BIAS/TIR]' &&
+    brakeProbe.decision === 'halt_brake' &&
+    !brakeProbe.allowed &&
+    heatAfterA < 700 &&
+    heatAfterA === heatAfterB &&
+    ncdProbe.distanceMilli === 0;
+
   const checks: DoctorCheckItem[] = [
     {
       id: 'heap_headroom',
@@ -343,6 +372,14 @@ export function runOdinDoctor(options: OdinDoctorOptions = {}): OdinDoctorReport
         : `missingTags=[${Array.from(missingRspTags).sort(compareCodeUnit).join(', ')}], ontologyBroken=${ontologyAudit.brokenReferenceCount}`,
     },
     checkSymlinksAndLocks(scanDirs),
+    {
+      id: 'phase7_organs_readiness',
+      ok: phase7Ok,
+      severity: phase7Ok ? 'ok' : 'error',
+      detail: phase7Ok
+        ? `Optics TIR=${tirProbe.biasFlag}, Behavioral brake=${brakeProbe.decision}, EchoState heat=${heatAfterA}, NCD id=${ncdProbe.distanceMilli}`
+        : `Phase 7 probe failed (tir=${tirProbe.biasFlag}, brake=${brakeProbe.decision}, coolA=${heatAfterA}, coolB=${heatAfterB}, ncd=${ncdProbe.distanceMilli})`,
+    },
   ];
 
   const ok = checks.every((c) => c.ok);

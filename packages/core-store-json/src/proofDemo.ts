@@ -4,9 +4,14 @@
 import crypto from 'node:crypto';
 import v8 from 'node:v8';
 import {
+  EchoStateReservoir,
   buildDirectedGraphIndexFromCoreWorld,
+  createDualControlState,
   createEngine,
+  deduplicateHorizonByCmi,
   defaultPermsForBoundaryState,
+  detectEchoChamberTir,
+  evaluateBehavioralControlStep,
   executeLoreGraphQuery,
   filterCardForObserver,
   type CoreCardRecord,
@@ -400,4 +405,52 @@ export function formatProofDemoSummary(scorecard: ProofDemoScorecard): string {
     ),
   ];
   return lines.join('\n');
+}
+
+export interface Phase7OrgansSmokeReport {
+  readonly ok: boolean;
+  readonly cmiSuppressedDuplicate: boolean;
+  readonly tirDetected: boolean;
+  readonly sisBrakeHalted: boolean;
+  readonly coolingReducedHeat: boolean;
+}
+
+/**
+ * Lightweight end-to-end smoke probe exercising Phase 7C/7D opt-in organs
+ * (CMI dedup, Optics TIR, Behavioral Control SIS brake, Echo State cooling).
+ */
+export function runPhase7OrgansSmokeProbe(): Phase7OrgansSmokeReport {
+  const dedup = deduplicateHorizonByCmi(
+    [
+      { id: 'dup', text: 'thermal coolant loop', baseScoreMilli: 900 },
+      { id: 'novel', text: 'bypass manifold valve surge', baseScoreMilli: 700 },
+    ],
+    { goalText: 'thermal coolant loop bypass manifold valve', parentLidText: 'thermal coolant loop' },
+  );
+  const cmiSuppressedDuplicate =
+    dedup.selected.some((s) => s.candidate.id === 'novel') &&
+    dedup.suppressed.some((s) => s.candidate.id === 'dup');
+
+  const tir = detectEchoChamberTir([
+    { id: 'a', indexMilli: 1650, incidenceDeg: 60 },
+    { id: 'b', indexMilli: 1000, incidenceDeg: 30 },
+  ]);
+
+  const brake = evaluateBehavioralControlStep(
+    createDualControlState({ sesMilli: 1000, sisMilli: 800 }),
+    { cueMilli: 1000, contextFitMilli: 1000 },
+  );
+
+  const reservoir = new EchoStateReservoir({ capacity: 8, baselineHeatMilli: 100, initialHeatMilli: 800 });
+  const beacons = [{ chunkId: 'c1', heatMilli: 900 }];
+  const cool = reservoir.coolBeaconList(beacons, 4);
+
+  const coolingReducedHeat = cool.meanHeatAfterMilli < cool.meanHeatBeforeMilli;
+  return {
+    ok: cmiSuppressedDuplicate && tir.tirDetected && brake.decision === 'halt_brake' && coolingReducedHeat,
+    cmiSuppressedDuplicate,
+    tirDetected: tir.tirDetected,
+    sisBrakeHalted: brake.decision === 'halt_brake' && !brake.allowed,
+    coolingReducedHeat,
+  };
 }

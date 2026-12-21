@@ -456,6 +456,7 @@ export function evaluateMediumKinetics(
       isCatalyzed: r.isCatalyzed,
       isInhibited: r.isInhibited,
     })),
+    ...(behavioralDecision ? { behavioralDecision } : {}),
   };
 }
 
