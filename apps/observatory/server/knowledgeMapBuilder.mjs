@@ -1017,7 +1017,10 @@ export function buildKnowledgeMapPayload({
         n.epistemicRole = eRole;
         n.roleLabel = rMeta.label;
         n.roleShortLabel = rMeta.shortLabel;
-        n.salienceScore = Math.max(1.5, 2.2 + Math.min(4, (n.frequency || 1) * 0.35) + (n.degree || 0) * 0.5);
+        n.salienceScore = Math.max(
+          100,
+          Math.min(1000, Math.round(220 + Math.min(400, (n.frequency || 1) * 35) + (n.degree || 0) * 50)),
+        );
         n.antonymTensionScore = eRole === 'dialectical_tension' ? 2.0 : 0;
         n.opposingTokens = [];
         n.muninnAnnotation = `${n.sig} ${rMeta.shortLabel} • ${n.summary.slice(0, 72)}`;
@@ -1540,7 +1543,7 @@ export function buildKnowledgeMapPayload({
         whisperCount: 0,
         whisperSummaries: [],
         degree: (st.focalNodes?.length ?? 0),
-        salienceScore: 6.5,
+        salienceScore: 650,
         antonymTensionScore: st.kind === 'dialectical_tension' ? 2.2 : 0,
         opposingTokens: st.tensionTokens ?? [],
         muninnAnnotation: `${sMeta.sig} Staged Thesis (${Math.round((st.confidence || 0.88) * 100)}%) • bridges ${(st.focalNodes ?? []).map((f) => f.title).join(' & ')}`,
@@ -1586,7 +1589,7 @@ export function buildKnowledgeMapPayload({
     nodes
       .filter((n) => n.id !== ROOT_ANCHOR_NUID && (!n.isStub || n.kind === 'frontier' || n.kind === 'thesis_preview'))
       .slice(0, 48)
-      .map((n) => ({ id: n.id, weight: n.salienceScore || 1.5 })),
+      .map((n) => ({ id: n.id, weight: n.salienceScore || 150 })),
     1000,
     640,
   );

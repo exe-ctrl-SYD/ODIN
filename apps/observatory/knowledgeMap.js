@@ -2348,7 +2348,7 @@
 
     function computeLocalBspRects(items, width, height) {
       if (!items || items.length === 0) return [];
-      const sorted = [...items].sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1));
+      const sorted = [...items].sort((a, b) => (b.salienceScore || 100) - (a.salienceScore || 100));
       const rects = [];
       const split = (slice, x, y, w, h, depth) => {
         if (slice.length === 0) return;
@@ -2357,19 +2357,19 @@
           return;
         }
         let total = 0;
-        for (const s of slice) total += Math.max(0.5, s.salienceScore || 1);
+        for (const s of slice) total += Math.max(50, s.salienceScore || 100);
         const half = total / 2;
         let acc = 0;
         let idx = 1;
         for (let i = 0; i < slice.length - 1; i += 1) {
-          acc += Math.max(0.5, slice[i].salienceScore || 1);
+          acc += Math.max(50, slice[i].salienceScore || 100);
           idx = i + 1;
           if (acc >= half) break;
         }
         const left = slice.slice(0, idx);
         const right = slice.slice(idx);
         let leftSum = 0;
-        for (const s of left) leftSum += Math.max(0.5, s.salienceScore || 1);
+        for (const s of left) leftSum += Math.max(50, s.salienceScore || 100);
         const ratio = total > 0 ? Math.max(0.24, Math.min(0.76, leftSum / total)) : 0.5;
         if (w >= h) {
           const wL = w * ratio;
@@ -2410,7 +2410,7 @@
 
       const candidateNodes = km.filteredNodes
         .filter((n) => n.id !== 'ODIN-RUNE-ROOT-FE-SYD' && (!n.isStub || n.kind === 'frontier' || n.kind === 'thesis_preview'))
-        .sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1))
+        .sort((a, b) => (b.salienceScore || 100) - (a.salienceScore || 100))
         .slice(0, 36);
 
       if (candidateNodes.length === 0) {
@@ -2549,7 +2549,7 @@
           .map((col) => {
             const colItems = activeNodes
               .filter((n) => (n.epistemicRole || 'empirical_claim') === col.role)
-              .sort((a, b) => (b.salienceScore || 1) - (a.salienceScore || 1))
+              .sort((a, b) => (b.salienceScore || 100) - (a.salienceScore || 100))
               .slice(0, 24);
             return `
               <div class="panel-card" style="border-top:3px solid ${col.color}; padding:9px; display:flex; flex-direction:column; gap:7px; min-height:180px;">

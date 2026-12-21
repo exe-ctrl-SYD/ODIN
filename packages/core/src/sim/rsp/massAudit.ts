@@ -13,7 +13,7 @@ import {
   diffuseActiveRspOverGraph,
 } from '../../cognition/metacognitiveRsp';
 import { openStream } from '../../rng/stream';
-import { DEFAULT_RSP_CHEMICAL_REACTIONS, stepRspMedium } from './rspKineticsEngine';
+import { DEFAULT_RSP_CHEMICAL_REACTIONS, diffuseTraces, stepRspMedium } from './rspKineticsEngine';
 import type { RSPMediumState, RSPTrace, RspChemicalReactionRule } from './types';
 
 export interface RspReactionAuditLine {
@@ -156,7 +156,16 @@ function runSingleMassAuditSeed(
   });
   const mediumFinalPpm =
     sumTraces(medRes.updatedBuffer) + sumTraces(medRes.coreReservoir) + medRes.heatSinkPpm;
-  const mediumDriftPpm = mediumFinalPpm - mediumInitialPpm;
+  const diffSrc: RSPTrace[] = [
+    { elementId: 'curiosity', tag: '#Curiosity', ppm: 300_000 + stream.int(500_000), volatility: 0.08, binding: 0.85, valence: 2, polarity: '+', activationEnergy: 0.35 },
+  ];
+  const diffDst: RSPTrace[] = [
+    { elementId: 'curiosity', tag: '#Curiosity', ppm: 900_000 + stream.int(100_000), volatility: 0.08, binding: 0.85, valence: 2, polarity: '+', activationEnergy: 0.35 },
+  ];
+  const diffInit = sumTraces(diffSrc) + sumTraces(diffDst);
+  const diffOut = diffuseTraces(diffSrc, diffDst, 0.5, 1.0);
+  const diffFinal = sumTraces(diffOut.updatedSource) + sumTraces(diffOut.updatedTarget) + diffOut.overflowSinkPpm;
+  const mediumDriftPpm = (mediumFinalPpm - mediumInitialPpm) + (diffFinal - diffInit);
 
   // 3. diffuseActiveRspOverGraph across a CSR graph (with cycles + dead-end sink + volatility=900)
   const nodeCount = 6;

@@ -5,6 +5,8 @@ import {
   RSPMediumState,
   RSPTrace,
   RSPSaturationTier,
+  RSP_CATALYST_EA_MULTIPLIER_MILLI,
+  RSP_INHIBITOR_EA_MULTIPLIER_MILLI,
   calculateEffectiveKineticEnergy,
   calculateEquilibriumStress,
   getSaturationTier,
@@ -203,10 +205,15 @@ export function evaluateChemicalReactions(
     const baseActivation = Math.max(0, Math.min(1000, Math.trunc(rule.activationEnergyMilli ?? 500)));
     let effectiveActivationMilli = baseActivation;
     if (catalyzedBy.length > 0) {
-      effectiveActivationMilli = Math.round(effectiveActivationMilli * 0.25);
+      effectiveActivationMilli = Math.floor(
+        (effectiveActivationMilli * RSP_CATALYST_EA_MULTIPLIER_MILLI) / 1000,
+      );
     }
     if (inhibitedBy.length > 0) {
-      effectiveActivationMilli = Math.min(1000, Math.round(effectiveActivationMilli * 2.0));
+      effectiveActivationMilli = Math.min(
+        1000,
+        Math.floor((effectiveActivationMilli * RSP_INHIBITOR_EA_MULTIPLIER_MILLI) / 1000),
+      );
     }
 
     if (effectiveActivationMilli > ambientEnergyMilli) {
@@ -326,7 +333,22 @@ export interface KineticEvaluationResult {
 }
 
 export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluationResult {
-  const allTraces = [...state.activeBuffer, ...state.coreReservoir];
+  // Merge activeBuffer + coreReservoir by normalized tag so leached tags are never double-counted.
+  const mergedByKey: Record<string, RSPTrace> = Object.create(null);
+  const mergeList = (list: readonly RSPTrace[]): void => {
+    for (const trace of list) {
+      const key = normRspTagKey(trace.tag);
+      if (hasOwnRsp(mergedByKey, key)) {
+        const existing = mergedByKey[key];
+        existing.ppm = Math.min(1_000_000, existing.ppm + Math.max(0, Math.trunc(trace.ppm)));
+      } else {
+        mergedByKey[key] = { ...trace, ppm: Math.min(1_000_000, Math.max(0, Math.trunc(trace.ppm))) };
+      }
+    }
+  };
+  mergeList(state.activeBuffer);
+  mergeList(state.coreReservoir);
+  const allTraces: RSPTrace[] = Object.values(mergedByKey);
 
   if (allTraces.length === 0) {
     return {
@@ -419,26 +441,37 @@ export function diffuseTraces(
   target: RSPTrace[],
   diffusionCoefficient: number = 0.05,
   permeability: number = 0.5,
-): { updatedSource: RSPTrace[]; updatedTarget: RSPTrace[] } {
+): { updatedSource: RSPTrace[]; updatedTarget: RSPTrace[]; overflowSinkPpm: number } {
   const targetMap = new Map<string, RSPTrace>();
   for (const t of target) {
-    targetMap.set(t.tag, { ...t });
+    targetMap.set(normRspTagKey(t.tag), { ...t });
   }
+
+  let overflowSinkPpm = 0;
 
   const updatedSource = source.map((srcTrace) => {
     if (srcTrace.ppm <= 1000) return { ...srcTrace };
 
-    const transferPPM = Math.round(srcTrace.ppm * diffusionCoefficient * permeability);
+    const transferPPM = Math.min(
+      srcTrace.ppm,
+      Math.max(0, Math.round(srcTrace.ppm * diffusionCoefficient * permeability)),
+    );
     if (transferPPM <= 0) return { ...srcTrace };
 
-    const existing = targetMap.get(srcTrace.tag);
+    const normKey = normRspTagKey(srcTrace.tag);
+    const existing = targetMap.get(normKey);
     if (existing) {
-      existing.ppm = Math.min(1000000, existing.ppm + transferPPM);
+      const room = Math.max(0, 1_000_000 - existing.ppm);
+      const accepted = Math.min(room, transferPPM);
+      existing.ppm += accepted;
+      overflowSinkPpm += transferPPM - accepted;
     } else {
-      targetMap.set(srcTrace.tag, {
+      const accepted = Math.min(1_000_000, transferPPM);
+      overflowSinkPpm += transferPPM - accepted;
+      targetMap.set(normKey, {
         elementId: srcTrace.elementId,
         tag: srcTrace.tag,
-        ppm: transferPPM,
+        ppm: accepted,
         volatility: srcTrace.volatility,
         binding: srcTrace.binding,
         valence: srcTrace.valence,
@@ -456,6 +489,7 @@ export function diffuseTraces(
   return {
     updatedSource,
     updatedTarget: Array.from(targetMap.values()),
+    overflowSinkPpm,
   };
 }
 
@@ -482,6 +516,8 @@ export interface RspStepOptions {
  * Deterministically advances an RSPMediumState by `ticks` cycles, decaying volatile
  * traces, optionally evaluating chemical reactions, and leaching tenacious traces into the core reservoir
  * with zero-drift integer mass conservation across buffer + reservoir + heatSinkPpm.
+ *
+ * @wiring Wired live into Observatory `POST /api/huginn/infuse` (Phase 2 Task 2.5).
  */
 export function stepRspMedium(
   state: RSPMediumState,

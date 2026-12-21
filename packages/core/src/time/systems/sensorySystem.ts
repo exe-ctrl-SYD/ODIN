@@ -10,9 +10,7 @@ export interface SensoryLevelInfo {
   name: string;
   shortLabel: string;
   description: string;
-  multiplier: number;
-  colorClass: string;
-  badgeClass: string;
+  multiplierMilli: number;
 }
 
 export const SENSORY_SCALE: Record<SensoryLevel, SensoryLevelInfo> = {
@@ -21,54 +19,42 @@ export const SENSORY_SCALE: Record<SensoryLevel, SensoryLevelInfo> = {
     name: 'None',
     shortLabel: '0 - None',
     description: 'Complete absence or non-functioning organ. Zero signal received through this medium.',
-    multiplier: 0.0,
-    colorClass: 'text-slate-500',
-    badgeClass: 'bg-slate-900/80 text-slate-400 border-slate-700/60',
+    multiplierMilli: 0,
   },
   1: {
     level: 1,
     name: 'Bad',
     shortLabel: '1 - Bad',
     description: 'Severely degraded. Fails on standard stimuli; requires overwhelming or adjacent sources.',
-    multiplier: 0.35,
-    colorClass: 'text-rose-400',
-    badgeClass: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
+    multiplierMilli: 350,
   },
   2: {
     level: 2,
     name: 'Poor',
     shortLabel: '2 - Poor',
     description: 'Impaired. Fine details missing; easily deceived by ambient noise, shadows, or light cover.',
-    multiplier: 0.7,
-    colorClass: 'text-amber-400',
-    badgeClass: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
+    multiplierMilli: 700,
   },
   3: {
     level: 3,
     name: 'Normal',
     shortLabel: '3 - Normal',
     description: 'Standard baseline mortal perception under ambient environmental conditions.',
-    multiplier: 1.0,
-    colorClass: 'text-sky-400',
-    badgeClass: 'bg-sky-500/10 text-sky-300 border-sky-500/30',
+    multiplierMilli: 1000,
   },
   4: {
     level: 4,
     name: 'Good',
     shortLabel: '4 - Good',
     description: 'Keen and honed acuity. Senses faint emissions, distant murmurs, and concealed traces.',
-    multiplier: 1.3,
-    colorClass: 'text-emerald-400',
-    badgeClass: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30',
+    multiplierMilli: 1300,
   },
   5: {
     level: 5,
     name: 'Excellent',
     shortLabel: '5 - Excellent',
     description: 'Apex / hyper-attuned acuity. Pinpoint fidelity; penetrates cloaks and subterfuge.',
-    multiplier: 1.6,
-    colorClass: 'text-purple-400',
-    badgeClass: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+    multiplierMilli: 1600,
   },
 };
 
@@ -92,11 +78,13 @@ export interface EnvironmentalSensoryConditions {
 
 export interface SensoryStimulus {
   type?: 'visual' | 'auditory' | 'olfactory' | 'gustatory' | 'tactile' | 'multimodal';
-  visualIntensity?: number;
-  auditoryIntensity?: number;
-  olfactoryIntensity?: number;
-  gustatoryIntensity?: number;
-  tactileIntensity?: number;
+  visualIntensityMilli?: number;
+  auditoryIntensityMilli?: number;
+  olfactoryIntensityMilli?: number;
+  gustatoryIntensityMilli?: number;
+  tactileIntensityMilli?: number;
+  pendingTbdCount?: number;
+  epistemicClarityMilli?: number;
   isHostileSign?: boolean;
   isNoxiousOrToxic?: boolean;
   isAmbushAttempt?: boolean;
@@ -106,19 +94,23 @@ export interface SensoryStimulus {
 export interface SenseModalityReadout {
   sense: PhysicalSense;
   rawLevel: SensoryLevel;
-  effectiveLevel: number;
+  effectiveAcuityMilli: number;
   detected: boolean;
-  clarity: number;
+  clarityMilli: number;
   description: string;
 }
 
 export interface BehaviorPrediction {
-  sensoryCertainty: number;
+  sensoryCertaintyMilli: number;
   reactionLatencyMs: number;
-  ambushVulnerability: number;
+  ambushVulnerabilityMilli: number;
   perceivedThreatScore: number;
-  paranoiaBias: number;
+  paranoiaBiasMilli: number;
+  shouldTriggerTbdVerification: boolean;
+  tbdVerificationPriorityMilli: number;
   predictedAction:
+    | '@ACT:verify_tbd'
+    | '@ACT:audit_sources'
     | '@ACT:attack_ranged'
     | '@ACT:attack_melee'
     | '@ACT:defend_brace'
@@ -132,6 +124,12 @@ export interface BehaviorPrediction {
   actionUtilityModifiers: Record<string, number>;
   readouts: Record<PhysicalSense, SenseModalityReadout>;
   rationale: string;
+}
+
+const MILLI_MAX = 1000;
+function clampMilli(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(MILLI_MAX, Math.round(val)));
 }
 
 export class SensorySystem {
@@ -251,38 +249,37 @@ export class SensorySystem {
     const hasEcholocation = profile.specialTraits?.includes('echolocation');
     const hasTremorsense = profile.specialTraits?.includes('tremorsense');
 
-    let sightMod = 0;
-    if (conditions.lighting === 'pitch_black') sightMod -= hasDarkvision ? 0.5 : 3.0;
-    else if (conditions.lighting === 'dim') sightMod -= hasDarkvision ? 0 : 1.0;
-    else if (conditions.lighting === 'blinding') sightMod -= 2.0;
+    // Integer 0..1000 milli scale (level 0..5 -> 0, 200, 400, 600, 800, 1000).
+    let sightModMilli = 0;
+    if (conditions.lighting === 'pitch_black') sightModMilli -= hasDarkvision ? 100 : 600;
+    else if (conditions.lighting === 'dim') sightModMilli -= hasDarkvision ? 0 : 200;
+    else if (conditions.lighting === 'blinding') sightModMilli -= 400;
 
-    if (conditions.atmosphere === 'fog') sightMod -= 1.5;
-    else if (conditions.atmosphere === 'heavy_smoke') sightMod -= 2.5;
+    if (conditions.atmosphere === 'fog') sightModMilli -= 300;
+    else if (conditions.atmosphere === 'heavy_smoke') sightModMilli -= 500;
 
-    let soundMod = 0;
-    if (conditions.ambientNoise === 'cacophony') soundMod -= 2.5;
-    else if (conditions.ambientNoise === 'loud') soundMod -= 1.2;
-    else if (conditions.ambientNoise === 'silent') soundMod += 0.5;
+    let soundModMilli = 0;
+    if (conditions.ambientNoise === 'cacophony') soundModMilli -= 500;
+    else if (conditions.ambientNoise === 'loud') soundModMilli -= 240;
+    else if (conditions.ambientNoise === 'silent') soundModMilli += 100;
 
-    let smellMod = 0;
-    if (conditions.atmosphere === 'noxious_fumes') smellMod -= 2.5;
-    else if (conditions.atmosphere === 'heavy_smoke') smellMod -= 1.5;
+    let smellModMilli = 0;
+    if (conditions.atmosphere === 'noxious_fumes') smellModMilli -= 500;
+    else if (conditions.atmosphere === 'heavy_smoke') smellModMilli -= 300;
 
-    let touchMod = 0;
-    if (conditions.temperature === 'extreme_cold') touchMod -= 1.5;
-    else if (conditions.temperature === 'scorching') touchMod -= 0.8;
+    let touchModMilli = 0;
+    if (conditions.temperature === 'extreme_cold') touchModMilli -= 300;
+    else if (conditions.temperature === 'scorching') touchModMilli -= 160;
 
-    if (hasTremorsense) touchMod += 1.0;
-    if (hasEcholocation && soundMod < 0) soundMod *= 0.5;
-
-    const clamp = (val: number) => Math.max(0, Math.min(5, Math.round(val * 10) / 10));
+    if (hasTremorsense) touchModMilli += 200;
+    if (hasEcholocation && soundModMilli < 0) soundModMilli = Math.trunc(soundModMilli / 2);
 
     return {
-      sight: profile.sight === 0 ? 0 : clamp(profile.sight + sightMod),
-      sound: profile.sound === 0 ? 0 : clamp(profile.sound + soundMod),
-      smell: profile.smell === 0 ? 0 : clamp(profile.smell + smellMod),
-      taste: profile.taste,
-      touch: profile.touch === 0 ? 0 : clamp(profile.touch + touchMod),
+      sight: profile.sight === 0 ? 0 : clampMilli(profile.sight * 200 + sightModMilli),
+      sound: profile.sound === 0 ? 0 : clampMilli(profile.sound * 200 + soundModMilli),
+      smell: profile.smell === 0 ? 0 : clampMilli(profile.smell * 200 + smellModMilli),
+      taste: profile.taste * 200,
+      touch: profile.touch === 0 ? 0 : clampMilli(profile.touch * 200 + touchModMilli),
     };
   }
 
@@ -294,88 +291,110 @@ export class SensorySystem {
   ): BehaviorPrediction {
     const effective = this.calculateEffectiveAcuity(profile, conditions);
 
-    const visInt = stimulus.visualIntensity ?? 0.7;
-    const audInt = stimulus.auditoryIntensity ?? 0.7;
-    const olfInt = stimulus.olfactoryIntensity ?? 0.3;
-    const gusInt = stimulus.gustatoryIntensity ?? 0.1;
-    const tacInt = stimulus.tactileIntensity ?? 0.3;
+    const visIntMilli = clampMilli(stimulus.visualIntensityMilli ?? 700);
+    const audIntMilli = clampMilli(stimulus.auditoryIntensityMilli ?? 700);
+    const olfIntMilli = clampMilli(stimulus.olfactoryIntensityMilli ?? 300);
+    const gusIntMilli = clampMilli(stimulus.gustatoryIntensityMilli ?? 100);
+    const tacIntMilli = clampMilli(stimulus.tactileIntensityMilli ?? 300);
 
-    const sightClarity = Math.min(1.0, (effective.sight / 5) * visInt * 1.3);
-    const soundClarity = Math.min(1.0, (effective.sound / 5) * audInt * 1.3);
-    const smellClarity = Math.min(1.0, (effective.smell / 5) * olfInt * 1.4);
-    const tasteClarity = Math.min(1.0, (effective.taste / 5) * gusInt * 1.5);
-    const touchClarity = Math.min(1.0, (effective.touch / 5) * tacInt * 1.4);
+    const sightClarityMilli = clampMilli(Math.floor((effective.sight * visIntMilli * 1300) / (MILLI_MAX * MILLI_MAX)));
+    const soundClarityMilli = clampMilli(Math.floor((effective.sound * audIntMilli * 1300) / (MILLI_MAX * MILLI_MAX)));
+    const smellClarityMilli = clampMilli(Math.floor((effective.smell * olfIntMilli * 1400) / (MILLI_MAX * MILLI_MAX)));
+    const tasteClarityMilli = clampMilli(Math.floor((effective.taste * gusIntMilli * 1500) / (MILLI_MAX * MILLI_MAX)));
+    const touchClarityMilli = clampMilli(Math.floor((effective.touch * tacIntMilli * 1400) / (MILLI_MAX * MILLI_MAX)));
 
     const readouts: Record<PhysicalSense, SenseModalityReadout> = {
       sight: {
         sense: 'sight',
         rawLevel: profile.sight,
-        effectiveLevel: effective.sight,
-        detected: sightClarity >= 0.2,
-        clarity: Math.round(sightClarity * 100) / 100,
-        description: `Visual acuity Level ${profile.sight} (effective: ${effective.sight}). Clarity: ${Math.round(sightClarity * 100)}%`,
+        effectiveAcuityMilli: effective.sight,
+        detected: sightClarityMilli >= 200,
+        clarityMilli: sightClarityMilli,
+        description: `Visual acuity Level ${profile.sight} (effectiveMilli: ${effective.sight}). Clarity: ${Math.round(sightClarityMilli / 10)}%`,
       },
       sound: {
         sense: 'sound',
         rawLevel: profile.sound,
-        effectiveLevel: effective.sound,
-        detected: soundClarity >= 0.2,
-        clarity: Math.round(soundClarity * 100) / 100,
-        description: `Auditory acuity Level ${profile.sound} (effective: ${effective.sound}). Clarity: ${Math.round(soundClarity * 100)}%`,
+        effectiveAcuityMilli: effective.sound,
+        detected: soundClarityMilli >= 200,
+        clarityMilli: soundClarityMilli,
+        description: `Auditory acuity Level ${profile.sound} (effectiveMilli: ${effective.sound}). Clarity: ${Math.round(soundClarityMilli / 10)}%`,
       },
       smell: {
         sense: 'smell',
         rawLevel: profile.smell,
-        effectiveLevel: effective.smell,
-        detected: smellClarity >= 0.2,
-        clarity: Math.round(smellClarity * 100) / 100,
-        description: `Olfactory acuity Level ${profile.smell} (effective: ${effective.smell}). Clarity: ${Math.round(smellClarity * 100)}%`,
+        effectiveAcuityMilli: effective.smell,
+        detected: smellClarityMilli >= 200,
+        clarityMilli: smellClarityMilli,
+        description: `Olfactory acuity Level ${profile.smell} (effectiveMilli: ${effective.smell}). Clarity: ${Math.round(smellClarityMilli / 10)}%`,
       },
       taste: {
         sense: 'taste',
         rawLevel: profile.taste,
-        effectiveLevel: effective.taste,
-        detected: tasteClarity >= 0.2,
-        clarity: Math.round(tasteClarity * 100) / 100,
-        description: `Gustatory acuity Level ${profile.taste} (effective: ${effective.taste}). Clarity: ${Math.round(tasteClarity * 100)}%`,
+        effectiveAcuityMilli: effective.taste,
+        detected: tasteClarityMilli >= 200,
+        clarityMilli: tasteClarityMilli,
+        description: `Gustatory acuity Level ${profile.taste} (effectiveMilli: ${effective.taste}). Clarity: ${Math.round(tasteClarityMilli / 10)}%`,
       },
       touch: {
         sense: 'touch',
         rawLevel: profile.touch,
-        effectiveLevel: effective.touch,
-        detected: touchClarity >= 0.2,
-        clarity: Math.round(touchClarity * 100) / 100,
-        description: `Somatosensory acuity Level ${profile.touch} (effective: ${effective.touch}). Clarity: ${Math.round(touchClarity * 100)}%`,
+        effectiveAcuityMilli: effective.touch,
+        detected: touchClarityMilli >= 200,
+        clarityMilli: touchClarityMilli,
+        description: `Somatosensory acuity Level ${profile.touch} (effectiveMilli: ${effective.touch}). Clarity: ${Math.round(touchClarityMilli / 10)}%`,
       },
     };
 
-    const dominantClarity = Math.max(sightClarity, soundClarity, smellClarity, touchClarity);
-    const multimodalSupport =
-      sightClarity * 0.35 + soundClarity * 0.35 + smellClarity * 0.15 + touchClarity * 0.15;
-    const certainty = Math.min(1.0, dominantClarity * 0.65 + multimodalSupport * 0.35);
+    const dominantClarityMilli = Math.max(sightClarityMilli, soundClarityMilli, smellClarityMilli, touchClarityMilli);
+    const multimodalSupportMilli = Math.floor(
+      (sightClarityMilli * 350 + soundClarityMilli * 350 + smellClarityMilli * 150 + touchClarityMilli * 150) / MILLI_MAX,
+    );
+    const rawCertaintyMilli = Math.floor((dominantClarityMilli * 650 + multimodalSupportMilli * 350) / MILLI_MAX);
+    const sensoryCertaintyMilli =
+      stimulus.epistemicClarityMilli !== undefined
+        ? clampMilli(Math.floor((rawCertaintyMilli + clampMilli(stimulus.epistemicClarityMilli)) / 2))
+        : clampMilli(rawCertaintyMilli);
 
-    const meanAcuity = (effective.sight + effective.sound + effective.touch) / 3;
+    const meanAcuityMilli = Math.floor((effective.sight + effective.sound + effective.touch) / 3);
     const latencyBase = 120;
-    const latencyLag = Math.max(0, (5 - meanAcuity) * 220);
+    const latencyLag = Math.max(0, Math.floor(((MILLI_MAX - meanAcuityMilli) * 1100) / MILLI_MAX));
     const reactionLatencyMs = Math.round(latencyBase + latencyLag);
 
-    const vigilanceRating =
-      (effective.sound * 0.45 + effective.sight * 0.35 + effective.touch * 0.15 + effective.smell * 0.05) / 5;
-    const ambushVulnerability = Math.round(Math.max(0.05, Math.min(1.0, 1.0 - vigilanceRating * 0.85)) * 100) / 100;
+    const vigilanceMilli = Math.floor(
+      (effective.sound * 450 + effective.sight * 350 + effective.touch * 150 + effective.smell * 50) / MILLI_MAX,
+    );
+    const ambushVulnerabilityMilli = Math.max(
+      50,
+      Math.min(MILLI_MAX, MILLI_MAX - Math.floor((vigilanceMilli * 850) / MILLI_MAX)),
+    );
 
-    const unverifiedNoise = soundClarity > 0.25 && sightClarity < 0.25;
-    const unverifiedScent = smellClarity > 0.3 && sightClarity < 0.2;
-    let paranoiaBias = 0;
-    if (unverifiedNoise) paranoiaBias += 0.4;
-    if (unverifiedScent) paranoiaBias += 0.3;
-    if (effective.sight <= 1 && baseThreatLevel > 2) paranoiaBias += 0.3;
-    paranoiaBias = Math.min(1.0, paranoiaBias);
+    const pendingTbdCount = Math.max(0, Math.trunc(stimulus.pendingTbdCount ?? 0));
+    const unverifiedNoise = soundClarityMilli > 250 && sightClarityMilli < 250;
+    const unverifiedScent = smellClarityMilli > 300 && sightClarityMilli < 200;
+    let paranoiaBiasMilli = 0;
+    if (unverifiedNoise) paranoiaBiasMilli += 400;
+    if (unverifiedScent) paranoiaBiasMilli += 300;
+    if (effective.sight <= 200 && baseThreatLevel > 2) paranoiaBiasMilli += 300;
+    if (pendingTbdCount > 0 && sensoryCertaintyMilli < 700) {
+      paranoiaBiasMilli += Math.min(400, pendingTbdCount * 150);
+    }
+    paranoiaBiasMilli = clampMilli(paranoiaBiasMilli);
+
+    // Repurpose paranoiaBiasMilli into an active [TBD] verification trigger.
+    const shouldTriggerTbdVerification =
+      paranoiaBiasMilli >= 300 || (pendingTbdCount > 0 && sensoryCertaintyMilli < 650);
+    const tbdVerificationPriorityMilli = shouldTriggerTbdVerification
+      ? clampMilli(Math.max(paranoiaBiasMilli, Math.min(MILLI_MAX, 350 + pendingTbdCount * 150)))
+      : 0;
 
     const perceivedThreatScore = Math.round(
-      Math.min(10, Math.max(1, baseThreatLevel + paranoiaBias * 3.5)),
+      Math.min(10, Math.max(1, baseThreatLevel + Math.floor((paranoiaBiasMilli * 35) / 10000))),
     );
 
     const actionMods: Record<string, number> = {
+      '@ACT:verify_tbd': 0,
+      '@ACT:audit_sources': 0,
       '@ACT:attack_ranged': 0,
       '@ACT:attack_melee': 0,
       '@ACT:defend_brace': 0,
@@ -387,32 +406,34 @@ export class SensorySystem {
       '@ACT:track_scent': 0,
     };
 
-    if (effective.sight >= 4) actionMods['@ACT:attack_ranged'] += (effective.sight - 3) * 15;
-    else if (effective.sight <= 2) actionMods['@ACT:attack_ranged'] -= (3 - effective.sight) * 25;
+    if (effective.sight >= 800) actionMods['@ACT:attack_ranged'] += Math.floor(((effective.sight - 600) * 15) / 200);
+    else if (effective.sight <= 400) actionMods['@ACT:attack_ranged'] -= Math.floor(((600 - effective.sight) * 25) / 200);
 
-    if (effective.touch >= 4) actionMods['@ACT:attack_melee'] += 12;
-    if (effective.touch <= 1) actionMods['@ACT:attack_melee'] -= 15;
+    if (effective.touch >= 800) actionMods['@ACT:attack_melee'] += 12;
+    if (effective.touch <= 200) actionMods['@ACT:attack_melee'] -= 15;
 
-    if (paranoiaBias > 0.3) {
-      actionMods['@ACT:defend_brace'] += Math.round(paranoiaBias * 35);
-      actionMods['@ACT:scan_perimeter'] += Math.round(paranoiaBias * 25);
+    if (shouldTriggerTbdVerification) {
+      actionMods['@ACT:verify_tbd'] += Math.round((tbdVerificationPriorityMilli * 60) / MILLI_MAX);
+      actionMods['@ACT:audit_sources'] += Math.round((tbdVerificationPriorityMilli * 45) / MILLI_MAX);
+      actionMods['@ACT:defend_brace'] += Math.round((paranoiaBiasMilli * 35) / MILLI_MAX);
+      actionMods['@ACT:scan_perimeter'] += Math.round((paranoiaBiasMilli * 25) / MILLI_MAX);
       if (baseThreatLevel >= 4) {
-        actionMods['@ACT:flee'] += Math.round(paranoiaBias * 40);
+        actionMods['@ACT:flee'] += Math.round((paranoiaBiasMilli * 40) / MILLI_MAX);
       }
     }
 
-    if (effective.sight >= 4 || effective.sound >= 4) {
+    if (effective.sight >= 800 || effective.sound >= 800) {
       actionMods['@ACT:scan_perimeter'] += 15;
       actionMods['@ACT:ambush'] += 20;
     }
 
-    if (effective.smell >= 4) {
-      actionMods['@ACT:track_scent'] += (effective.smell - 3) * 25;
+    if (effective.smell >= 800) {
+      actionMods['@ACT:track_scent'] += Math.floor(((effective.smell - 600) * 25) / 200);
     }
 
     if (stimulus.isFoodOrPotion) {
       if (stimulus.isNoxiousOrToxic) {
-        if (effective.smell >= 4 || effective.taste >= 3) {
+        if (effective.smell >= 800 || effective.taste >= 600) {
           actionMods['@ACT:discard_toxin'] += 50;
           actionMods['@ACT:consume_safe'] -= 60;
         } else {
@@ -434,22 +455,25 @@ export class SensorySystem {
         predictedAction = '@ACT:consume_safe';
         rationale = 'Substance appears palatable; sensory inspection confirms safe consumption profile.';
       }
-    } else if (paranoiaBias >= 0.5 && baseThreatLevel >= 3) {
+    } else if (shouldTriggerTbdVerification && pendingTbdCount > 0) {
+      predictedAction = '@ACT:verify_tbd';
+      rationale = `Active [TBD] verification triggered (paranoiaBiasMilli=${paranoiaBiasMilli}, pendingTbdCount=${pendingTbdCount}, certaintyMilli=${sensoryCertaintyMilli}); entity prioritizes evidence verification before committing.`;
+    } else if (paranoiaBiasMilli >= 500 && baseThreatLevel >= 3) {
       predictedAction = '@ACT:flee';
-      rationale = `Impaired vision (Sight Level ${profile.sight}) in adverse conditions combined with ambient acoustic signals induced severe paranoia (Bias: ${Math.round(paranoiaBias * 100)}%); entity predicts hostile ambush and initiates tactical retreat.`;
-    } else if (unverifiedNoise || paranoiaBias > 0.25) {
-      predictedAction = '@ACT:defend_brace';
-      rationale = `Auditory contact established (Sound Level ${profile.sound}), but lack of clear line of sight prevents target identification. Entity assumes defensive stance and braces.`;
-    } else if (effective.sight >= 4 && stimulus.isHostileSign) {
+      rationale = `Impaired vision (Sight Level ${profile.sight}) in adverse conditions combined with unverified signals raised paranoiaBiasMilli=${paranoiaBiasMilli}; entity retreats and flags verification.`;
+    } else if (unverifiedNoise || paranoiaBiasMilli > 250) {
+      predictedAction = '@ACT:audit_sources';
+      rationale = `Unverified signals detected (Sound Level ${profile.sound}, paranoiaBiasMilli=${paranoiaBiasMilli}); entity audits sources before escalating.`;
+    } else if (effective.sight >= 800 && stimulus.isHostileSign) {
       predictedAction = '@ACT:attack_ranged';
-      rationale = `Keen optical acuity (Sight Level ${profile.sight}) confirmed target coordinates with ${Math.round(sightClarity * 100)}% certainty; entity engages with precision ranged attack.`;
-    } else if (effective.touch >= 4 && stimulus.isHostileSign) {
+      rationale = `Keen optical acuity (Sight Level ${profile.sight}) confirmed target coordinates with ${Math.round(sightClarityMilli / 10)}% certainty; entity engages with precision ranged attack.`;
+    } else if (effective.touch >= 800 && stimulus.isHostileSign) {
       predictedAction = '@ACT:attack_melee';
       rationale = `Superior somatosensory reflexes (Touch Level ${profile.touch}) grant close-quarters spatial dominance; entity engages in direct melee.`;
-    } else if (effective.smell >= 4 && !readouts.sight.detected) {
+    } else if (effective.smell >= 800 && !readouts.sight.detected) {
       predictedAction = '@ACT:track_scent';
       rationale = `Target is visually concealed, but sharp olfaction (Smell Level ${profile.smell}) picked up scent trail; entity initiates tracking routine.`;
-    } else if (effective.sound >= 4 || effective.sight >= 4) {
+    } else if (effective.sound >= 800 || effective.sight >= 800) {
       predictedAction = '@ACT:scan_perimeter';
       rationale = 'Heightened senses maintain wide-spectrum situational vigilance; entity conducts active perimeter scan.';
     } else {
@@ -458,11 +482,13 @@ export class SensorySystem {
     }
 
     return {
-      sensoryCertainty: Math.round(certainty * 100) / 100,
+      sensoryCertaintyMilli,
       reactionLatencyMs,
-      ambushVulnerability,
+      ambushVulnerabilityMilli,
       perceivedThreatScore,
-      paranoiaBias: Math.round(paranoiaBias * 100) / 100,
+      paranoiaBiasMilli,
+      shouldTriggerTbdVerification,
+      tbdVerificationPriorityMilli,
       predictedAction,
       actionUtilityModifiers: actionMods,
       readouts,

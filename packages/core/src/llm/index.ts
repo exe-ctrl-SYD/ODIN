@@ -493,16 +493,47 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
       audit(ctx, 'memory_note');
       const worldId = ctx.worldId ?? 'default';
       const world = engine.store.getWorld(worldId);
+      const sourceFacts = [...(params.sourceFacts ?? [])];
+      const summary = params.summary.trim();
+      const hasSubject = Boolean(params.subjectNuid && world.cards.has(params.subjectNuid));
+      const subjectDegree = hasSubject
+        ? world.links.reduce(
+          (acc, l) =>
+            l.sourceNuid === params.subjectNuid || l.targetNuid === params.subjectNuid ? acc + 1 : acc,
+          0,
+        )
+        : 0;
+      const computedSalience = scoreMemorySalience({
+        sourceEventId: `note-${engine.journal.list(worldId).length + 1}`,
+        tick: world.tick,
+        ownerNuid: ctx.observer,
+        subjectNuid: params.subjectNuid,
+        actorId: ctx.actor ?? ctx.observer,
+        summary,
+        structuralChange: Math.min(1, sourceFacts.length * 0.25 + (summary.includes('[TBD]') ? 0.2 : 0.1)),
+        permanence: hasSubject ? 0.75 : 0.45,
+        agency: ctx.role === 'creator' ? 0.8 : 0.55,
+        novelty: Math.min(1, 0.3 + summary.length / 240),
+        relationshipImpact: Math.min(1, subjectDegree / 6),
+        sourceFacts,
+      });
+      const resolvedSalience =
+        typeof params.salience === 'number' && Number.isFinite(params.salience)
+          ? Math.max(
+            0,
+            Math.min(1000, Math.round(params.salience <= 1 && params.salience > 0 ? params.salience * 1000 : params.salience)),
+          )
+          : computedSalience.total;
       const mem: EpisodicMemoryRecord = {
         id: `note-${engine.journal.list(worldId).length + 1}`,
         ownerNuid: ctx.observer,
         subjectNuid: params.subjectNuid,
         summary: params.summary,
-        salience: params.salience ?? 700,
+        salience: resolvedSalience,
         tick: world.tick,
         actorId: ctx.actor ?? ctx.observer,
         ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
-        sourceFacts: [...(params.sourceFacts ?? [])],
+        sourceFacts,
       };
       return engine.commands.memory.record({ worldId, actor: ctx.actor ?? ctx.observer, memory: mem });
     },

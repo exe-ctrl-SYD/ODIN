@@ -24,6 +24,54 @@ const NOT_ENTITIES = new Set([
   'someone', 'something', 'anyone', 'anything', 'everyone', 'everything', 'nobody', 'nothing',
   'narrator', 'whatever', 'whoever', 'whichever', 'whomever',
   'a', 'an', 'the', 'and', 'or', 'but', 'if', 'of', 'to', 'in', 'on', 'at', 'by', 'for', 'from', 'with', 'as',
+  'into', 'onto', 'through', 'between', 'before', 'after', 'during', 'while', 'when', 'where', 'both', 'each', 'all', 'other',
+]);
+
+const JUNK_LEADING_VERBS = new Set([
+  'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'has', 'have', 'had', 'do', 'does', 'did',
+  'pump', 'pumps', 'pumped', 'pumping',
+  'carry', 'carries', 'carried', 'carrying',
+  'flow', 'flows', 'flowed', 'flowing',
+  'enter', 'enters', 'entered', 'entering',
+  'return', 'returns', 'returned', 'returning',
+  'separate', 'separates', 'separated', 'separating',
+  'prevent', 'prevents', 'prevented', 'preventing',
+  'nourish', 'nourishes', 'nourished', 'nourishing',
+  'deliver', 'delivers', 'delivered', 'delivering',
+  'supply', 'supplies', 'supplied', 'supplying',
+  'drive', 'drives', 'drove', 'driving',
+  'contain', 'contains', 'contained', 'containing',
+  'consist', 'consists', 'consisted', 'consisting',
+  'regulate', 'regulates', 'regulated', 'regulating',
+  'pass', 'passes', 'passed', 'passing',
+  'leave', 'leaves', 'leaving',
+  'move', 'moves', 'moved', 'moving',
+  'receive', 'receives', 'received', 'receiving',
+  'send', 'sends', 'sent', 'sending',
+  'lead', 'leads', 'led', 'leading',
+  'form', 'forms', 'formed', 'forming',
+  'cause', 'causes', 'caused', 'causing',
+  'block', 'blocks', 'blocked', 'blocking',
+  'keep', 'keeps', 'kept', 'keeping',
+  'allow', 'allows', 'allowed', 'allowing',
+  'push', 'pushes', 'pushed', 'pushing',
+  'pull', 'pulls', 'pulled', 'pulling',
+  'reach', 'reaches', 'reached', 'reaching',
+  'travel', 'travels', 'traveled', 'traveling',
+  'transport', 'transports', 'transported', 'transporting',
+]);
+
+const CLAUSE_PREPOSITIONS = new Set([
+  'through', 'into', 'onto', 'to', 'from', 'toward', 'towards', 'across', 'between',
+  'with', 'without', 'during', 'before', 'after', 'for', 'via', 'against', 'around',
+  'over', 'under', 'while', 'because', 'when', 'where', 'which', 'that', 'who',
+]);
+
+const DANGLING_MODIFIERS = new Set([
+  'left', 'right', 'upper', 'lower', 'inner', 'outer', 'first', 'second', 'third',
+  'main', 'major', 'minor', 'new', 'old', 'large', 'small', 'tiny', 'great', 'high', 'low',
+  'each', 'both', 'all', 'some', 'many', 'most', 'several', 'other', 'another', 'such',
 ]);
 
 const NUMBER_WORDS = new Set([
@@ -32,6 +80,28 @@ const NUMBER_WORDS = new Set([
 ]);
 
 const NAME_LEAD = new Set(['the', 'a', 'an']);
+
+const TAXONOMIC_RELS = new Set(['is_a', 'kind_of', 'type_of', 'instance_of', 'subclass_of', 'a_kind_of']);
+const COMPOSITIONAL_RELS = new Set(['has_part', 'part_of', 'consists_of', 'contains', 'includes', 'composed_of', 'divided_into']);
+const SPATIAL_RELS = new Set([
+  'located_in', 'in_region', 'separates', 'adjacent_to', 'flows_to', 'flows_through',
+  'enters', 'exits', 'returns_to', 'connects_to', 'leads_to',
+]);
+const CAUSAL_RELS = new Set([
+  'pumps', 'pump', 'prevents', 'prevent', 'causes', 'cause', 'enables', 'enable',
+  'nourishes', 'nourish', 'oxygenates', 'oxygenate', 'supplies', 'supply',
+  'delivers', 'deliver', 'carries', 'carry', 'drives', 'drive', 'regulates', 'regulate',
+  'transports', 'transport', 'blocks', 'block', 'supports', 'support', 'produces', 'produce',
+]);
+
+function inferSemanticAxis(rel: string, fallback: (r: string) => CoreLinkRecord['axis']): CoreLinkRecord['axis'] {
+  const low = rel.toLowerCase();
+  if (TAXONOMIC_RELS.has(low)) return 'taxonomic';
+  if (COMPOSITIONAL_RELS.has(low)) return 'compositional';
+  if (SPATIAL_RELS.has(low)) return 'spatial';
+  if (CAUSAL_RELS.has(low)) return 'causal';
+  return fallback(rel);
+}
 
 export interface LemmaLexicon {
   lookupLemmaAndPos(word: string): { pos: string } | null;
@@ -53,6 +123,9 @@ export interface IngestPassageResult {
   arrows: string[];
   narrator: NarratorBinding;
   stubNuids: string[];
+  mergedStubs: Record<string, string>;
+  sourceSpans: Record<string, [number, number]>;
+  semanticLinks: number;
 }
 
 export interface IngestPassageDeps {
@@ -225,7 +298,52 @@ function usedOnlyAsVerb(word: string, prose: string): boolean {
   return verbal > 0 && nominal === 0;
 }
 
-/** A single word used as a verb, a pronoun, or a function word is not an entity card. */
+/** Single-pass whole-word `indexOf` span lookup returning exact `[start, end]` character offsets. */
+export function findSourceSpan(prose: string, term: string): [number, number] | null {
+  const hay = prose.toLowerCase();
+  const needle = term.trim().toLowerCase();
+  if (!hay || !needle) return null;
+  let from = 0;
+  while (from <= hay.length) {
+    const at = hay.indexOf(needle, from);
+    if (at < 0) return null;
+    const before = at === 0 ? 0 : hay.charCodeAt(at - 1);
+    const afterAt = at + needle.length;
+    const after = afterAt >= hay.length ? 0 : hay.charCodeAt(afterAt);
+    const isBoundary = (code: number): boolean =>
+      code === 0 || !((code >= 48 && code <= 57) || (code >= 97 && code <= 122));
+    if (isBoundary(before) && isBoundary(after)) {
+      return [at, afterAt];
+    }
+    from = at + 1;
+  }
+  return null;
+}
+
+function stripLeadingDeterminers(raw: string): string {
+  let text = cleanName(raw);
+  let changed = true;
+  while (changed && text) {
+    changed = false;
+    const match = /^(?:the|a|an|its|their|this|that|these|those|each|both|all|some)\s+(.+)$/i.exec(text);
+    if (match?.[1]) {
+      text = cleanName(match[1]);
+      changed = true;
+    }
+  }
+  return text;
+}
+
+function stripTrailingClause(raw: string): string {
+  let text = cleanName(raw);
+  const clauseIdx = text.search(/\s+(?:that|which|who|where|while|because)\s+/i);
+  if (clauseIdx > 0) text = text.slice(0, clauseIdx);
+  return cleanName(text);
+}
+
+const SPATIAL_MODIFIERS = new Set(['left', 'right', 'upper', 'lower', 'inner', 'outer', 'anterior', 'posterior']);
+
+/** A single word used as a verb, a pronoun, or a verb-headed / prepositional fragment is not an entity card. */
 export function isRejectedEntityName(
   name: string,
   lexicon: LemmaLexicon,
@@ -239,14 +357,21 @@ export function isRejectedEntityName(
   const tokens = lower.split(/\s+/);
   if (tokens.length === 1) {
     const token = tokens[0] ?? '';
-    if (NOT_ENTITIES.has(token) || NUMBER_WORDS.has(token)) return true;
+    if (NOT_ENTITIES.has(token) || NUMBER_WORDS.has(token) || DANGLING_MODIFIERS.has(token)) return true;
     if (verbSurfaces.has(token)) return true;
     if (lookupPos(lexicon, token) === 'VERB') return true;
     if (usedOnlyAsVerb(token, prose)) return true;
     return false;
   }
+  const first = tokens[0] ?? '';
   const head = headWord(cleaned).toLowerCase();
   if (!head || NOT_ENTITIES.has(head) || NUMBER_WORDS.has(head)) return true;
+  if (JUNK_LEADING_VERBS.has(first) || (verbSurfaces.has(first) && !SPATIAL_MODIFIERS.has(first))) return true;
+  if (NOT_ENTITIES.has(first) && tokens.length >= 2) return true;
+  for (let i = 1; i < tokens.length - 1; i += 1) {
+    if (CLAUSE_PREPOSITIONS.has(tokens[i] ?? '')) return true;
+  }
+  if (NOT_ENTITIES.has(tokens[tokens.length - 1] ?? '')) return true;
   if (verbSurfaces.has(head) && tokens.every((token) => verbSurfaces.has(token) || lookupPos(lexicon, token) === 'VERB')) {
     return true;
   }
@@ -290,6 +415,155 @@ interface MentionBucket {
   fresh: boolean;
 }
 
+function extractSentenceOneDefinition(sentence: string): { subject: string; definition: string; headTerm: string } | null {
+  const text = String(sentence ?? '').trim().replace(/\.$/, '');
+  const m = /^(?:The\s+|A\s+|An\s+)?([A-Za-z][A-Za-z0-9\s'-]{1,48}?)\s+(?:is|are)\s+((?:a|an|the)\s+[^;]{4,220})$/i.exec(text);
+  if (!m?.[1] || !m?.[2]) return null;
+  const subject = stripLeadingDeterminers(m[1]);
+  const definition = cleanName(m[2]);
+  const headClause = stripTrailingClause(definition);
+  const headTerm = stripLeadingDeterminers(headClause.split(/\s+(?:in|of|with|for|from|on|at|by|through|into|that|which)\s+/i)[0] ?? '');
+  if (!subject || !definition) return null;
+  return { subject, definition, headTerm };
+}
+
+interface LiftedSemanticTriple {
+  subject: string;
+  rel: string;
+  object: string;
+  sentence: string;
+}
+
+/** Deterministically lift taxonomic, compositional, spatial, and causal triples from passage prose. */
+function liftWikiSemanticTriples(sentences: readonly string[]): LiftedSemanticTriple[] {
+  const out: LiftedSemanticTriple[] = [];
+  const pushTriple = (rawS: string, rel: string, rawO: string, sentence: string): void => {
+    const s = stripLeadingDeterminers(stripTrailingClause(rawS));
+    const o = stripLeadingDeterminers(stripTrailingClause(rawO));
+    if (!s || !o || s.toLowerCase() === o.toLowerCase()) return;
+    if (s.split(/\s+/).length > 5 || o.split(/\s+/).length > 5) return;
+    out.push({ subject: s, rel, object: o, sentence });
+  };
+
+  for (const sentence of sentences) {
+    const trimmed = sentence.trim().replace(/\.$/, '');
+    if (!trimmed) continue;
+
+    // 1. Taxonomic definition: "<S> is a/an <O> [in the <Loc>] [that <verb> <Obj> ...]"
+    const def = extractSentenceOneDefinition(trimmed);
+    if (def) {
+      if (def.headTerm) pushTriple(def.subject, 'is_a', def.headTerm, sentence);
+      const locMatch = /\bin\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{2,40}?)(?:\s+(?:that|which|and|of|,)|$)/i.exec(def.definition);
+      if (locMatch?.[1]) pushTriple(def.subject, 'located_in', locMatch[1], sentence);
+      const relClause = /\b(?:that|which)\s+(pumps?|carries|supplies|delivers|prevents?|regulates?|drives?|nourishes?|oxygenates?|transports?)\s+([A-Za-z][A-Za-z\s-]{2,40}?)(?:\s+(through|into|to|from)\s+(.+)|$)/i.exec(def.definition);
+      if (relClause) {
+        const verb = relClause[1].toLowerCase();
+        const obj = relClause[2];
+        pushTriple(def.subject, verb, obj, sentence);
+        if (relClause[3] && relClause[4]) {
+          const prep = relClause[3].toLowerCase();
+          const targets = relClause[4]
+            .split(/\s+and\s+|\s*,\s*/i)
+            .map((t) => stripLeadingDeterminers(t.replace(/\s+of\s+.+$/i, '')))
+            .filter(Boolean);
+          const spRel = prep === 'through' ? 'flows_through' : 'flows_to';
+          for (const tgt of targets) {
+            pushTriple(obj, spRel, tgt, sentence);
+            pushTriple(def.subject, spRel, tgt, sentence);
+          }
+        }
+      }
+    }
+
+    // 2. Compositional colon list: "<S> has/contains/consists of ...: <A>, <B>, <C>, and <D>"
+    const listMatch = /^(?:The\s+|A\s+|An\s+|It\s+)?([A-Za-z][A-Za-z\s-]{1,40}?)\s+(?:has|have|contains?|consists?\s+of|comprises?|is\s+divided\s+into)\s+[^:]{1,40}:\s*(.+)$/i.exec(trimmed);
+    if (listMatch?.[1] && listMatch?.[2]) {
+      const whole = listMatch[1];
+      const parts = listMatch[2]
+        .split(/\s*,\s*(?:and\s+)?|\s+and\s+/i)
+        .map((p) => stripLeadingDeterminers(p))
+        .filter((p) => p.length >= 2);
+      for (const part of parts) {
+        pushTriple(whole, 'has_part', part, sentence);
+        pushTriple(part, 'part_of', whole, sentence);
+      }
+    }
+
+    // 3. Spatial "separates A and B"
+    const sepMatch = /\b([A-Za-z][A-Za-z\s-]{1,36}?)\s+separates\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,36}?)\s+(?:and|from)\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,36}?)(?:\s+(?:and|to|which|that)|,|$)/i.exec(trimmed);
+    if (sepMatch) {
+      pushTriple(sepMatch[1], 'separates', sepMatch[2], sentence);
+      pushTriple(sepMatch[1], 'separates', sepMatch[3], sentence);
+      pushTriple(sepMatch[2], 'adjacent_to', sepMatch[3], sentence);
+    }
+
+    // 4. Causal "prevents <X> (into/from <Y>)"
+    const prevMatch = /\b([A-Za-z][A-Za-z\s-]{1,36}?)\s+and\s+prevents\s+([A-Za-z][A-Za-z\s-]{1,36}?)(?:\s+of\s+([A-Za-z][A-Za-z\s-]{1,28}?))?(?:\s+into\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?))?(?:,|$)/i.exec(trimmed)
+      ?? /\b([A-Za-z][A-Za-z\s-]{1,36}?)\s+prevents\s+([A-Za-z][A-Za-z\s-]{1,36}?)(?:\s+of\s+([A-Za-z][A-Za-z\s-]{1,28}?))?(?:\s+into\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?))?(?:,|$)/i.exec(trimmed);
+    if (prevMatch) {
+      const actor = sepMatch ? sepMatch[1] : prevMatch[1];
+      const preventedObj = prevMatch[3] ? prevMatch[3] : prevMatch[2];
+      pushTriple(actor, 'prevents', preventedObj, sentence);
+      if (prevMatch[4]) pushTriple(actor, 'protects', prevMatch[4], sentence);
+    }
+
+    // 5. Flow patterns: "<X> enters <Y>", "<X> returns to <Y>", "<X> pumps <Y> (to|into) <Z>"
+    const enterMatch = /\b([A-Za-z][A-Za-z\s-]{1,32}?)\s+enters\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)(?:\s*(?:,|;|and\s+is|\.)|$)/i.exec(trimmed);
+    if (enterMatch) {
+      pushTriple(enterMatch[1], 'flows_to', enterMatch[2], sentence);
+    }
+    const returnMatch = /\b([A-Za-z][A-Za-z\s-]{1,32}?)\s+returns\s+to\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)(?:\s*(?:,|;|and\s+|\.)|$)/i.exec(trimmed);
+    if (returnMatch) {
+      pushTriple(returnMatch[1], 'returns_to', returnMatch[2], sentence);
+    }
+    const pumpToMatch = /\b(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)\s+pumps\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)\s+(?:to|into)\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)(?:\s+(?:for|to|through|which|that)|,|$)/i.exec(trimmed);
+    if (pumpToMatch) {
+      pushTriple(pumpToMatch[1], 'pumps', pumpToMatch[2], sentence);
+      pushTriple(pumpToMatch[1], 'flows_to', pumpToMatch[3], sentence);
+      pushTriple(pumpToMatch[2], 'flows_to', pumpToMatch[3], sentence);
+    }
+    const forPurpMatch = /\bfor\s+([A-Za-z][A-Za-z-]{3,28})\b/i.exec(trimmed);
+    if (forPurpMatch && pumpToMatch) {
+      pushTriple(pumpToMatch[3], 'enables', forPurpMatch[1], sentence);
+    }
+    const isPumpedMatch = /\b(?:is|are)\s+pumped\s+(?:by\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,30}?)\s+)?(?:to|into)\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,30}?)(?:\s+(?:for|to|through)|,|$)/i.exec(trimmed);
+    if (isPumpedMatch) {
+      if (isPumpedMatch[1] && enterMatch) {
+        pushTriple(isPumpedMatch[1], 'pumps', enterMatch[1], sentence);
+        pushTriple(isPumpedMatch[1], 'flows_to', isPumpedMatch[2], sentence);
+      }
+      if (enterMatch) pushTriple(enterMatch[1], 'flows_to', isPumpedMatch[2], sentence);
+    }
+
+    // 6. Compositional "is part of the <System>"
+    const partOfMatch = /^(?:The\s+|A\s+|An\s+)?([A-Za-z][A-Za-z\s-]{1,36}?)\s+is\s+(?:part|a\s+part)\s+of\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,36}?)$/i.exec(trimmed);
+    if (partOfMatch) {
+      pushTriple(partOfMatch[1], 'part_of', partOfMatch[2], sentence);
+      pushTriple(partOfMatch[2], 'has_part', partOfMatch[1], sentence);
+    }
+
+    // 7. Generic causal verbs
+    const genCausal = /\b(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)\s+(nourishes?|supplies?|delivers?|carries|drives?|regulates?|transports?)\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,36}?)(?:\s+(?:via|through|into|to|across)|,|$)/i.exec(trimmed);
+    if (genCausal) {
+      pushTriple(genCausal[1], genCausal[2].toLowerCase(), genCausal[3], sentence);
+    }
+    const toVerbMatch = /\b(?:to\s+)(nourish|supply|deliver|oxygenate|regulate|support)\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{1,32}?)(?:,|\.|;|$)/i.exec(trimmed);
+    if (toVerbMatch) {
+      const anchor = def?.subject || pumpToMatch?.[1] || returnMatch?.[2] || '';
+      if (anchor) pushTriple(anchor, toVerbMatch[1].toLowerCase(), toVerbMatch[2], sentence);
+      if (pumpToMatch?.[3]) pushTriple(pumpToMatch[3], toVerbMatch[1].toLowerCase(), toVerbMatch[2], sentence);
+    }
+
+    // 8. Generic "<A> of the <B>" compositional link
+    const ofMatch = /\b([A-Za-z][A-Za-z-]{2,24})\s+of\s+(?:the\s+)?([A-Za-z][A-Za-z\s-]{2,28}?)(?=[,.;:]|\s+(?:is|are|has|have|and|or|to|in|that|which)|$)/i.exec(trimmed);
+    if (ofMatch && !/^(?:backflow|flow|type|kind|part|rest|end|amount|level|rate|form)$/i.test(ofMatch[1])) {
+      pushTriple(ofMatch[1], 'part_of', ofMatch[2], sentence);
+    }
+  }
+
+  return out;
+}
+
 export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResult {
   const sourceTitle = cleanName(deps.sourceTitle) || 'Ingested passage';
   const sentences = splitProseSentences(deps.prose);
@@ -301,6 +575,9 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       if (token) verbSurfaces.add(token);
     }
   }
+
+  const liftedTriples = liftWikiSemanticTriples(sentences);
+  const sentenceOneDef = sentences[0] ? extractSentenceOneDefinition(sentences[0]) : null;
 
   let introduced: string | null = null;
   for (const sentence of sentences) {
@@ -343,6 +620,9 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       summary: sentences[0]?.slice(0, 180) || `Passage from ${sourceTitle}`,
       source_title: sourceTitle,
       passage_id: sourceTitle,
+      source_span: [0, deps.prose.length],
+      source_start: 0,
+      source_end: deps.prose.length,
       ...(narratorName ? { narrator_name: narratorName, narrator_basis: basis ?? '' } : {}),
     },
   };
@@ -351,6 +631,9 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   const byKey = new Map<string, MentionBucket>();
   const createdNuids: string[] = [passageNuid];
   const stubNuids: string[] = [];
+  const mergedStubs: Record<string, string> = {};
+  const sourceSpans: Record<string, [number, number]> = {};
+  const aliasesByKey = new Map<string, Set<string>>();
 
   const remember = (card: CoreCardRecord, fresh: boolean): MentionBucket => {
     const key = card.title.toLowerCase();
@@ -361,56 +644,16 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     return bucket;
   };
 
-  const ensureCard = (
-    rawName: string,
-    sigHint: string | undefined,
-    provenance: string,
-    sentence: string,
-  ): CoreCardRecord | null => {
-    const name = cleanName(rawName);
-    if (!name || isRejectedEntityName(name, deps.lexicon, verbSurfaces, deps.prose)) return null;
-    const key = name.toLowerCase();
-    const known = byKey.get(key);
-    if (known) return known.card;
-    const existing = deps.findCard(name);
-    if (existing && existing.nuid !== deps.rootNuid && !(existing.tags ?? []).includes(PASSAGE_TAG)) {
-      return remember(existing, false).card;
-    }
-    const sig = deps.inferSig(name, sigHint);
-    const nuid = deps.allocateNuid(name, sig);
-    const card: CoreCardRecord = {
-      id: nuid,
-      nuid,
-      version: 1,
-      title: name,
-      sig,
-      type: sig,
-      templateId: deps.templateId(sig),
-      content: sentence.slice(0, 2000),
-      tags: provenance === 'ingest-stub' ? [INGEST_TAG, STUB_TAG] : [INGEST_TAG],
-      fields: {
-        summary: `Mentioned in ${sourceTitle}`,
-        source_title: sourceTitle,
-        provenance,
-        provenance_sentence: sentence.slice(0, 500),
-      },
-    };
-    deps.createCard(card);
-    createdNuids.push(nuid);
-    if (provenance === 'ingest-stub') stubNuids.push(nuid);
-    return remember(card, true).card;
-  };
-
   const names: Array<{ name: string; sig?: string; sentence: string }> = [];
   const pushName = (raw: string, sig: string | undefined, sentence: string): void => {
-    const name = cleanName(raw);
-    if (!name) return;
-    names.push({ name, sig, sentence });
+    const cleaned = stripLeadingDeterminers(stripTrailingClause(raw));
+    if (!cleaned || isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, deps.prose)) return;
+    names.push({ name: cleaned, sig, sentence });
   };
 
   if (narratorName) pushName(narratorName, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? deps.prose);
   if (conflict && introduced) {
-    pushName(introduced, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? deps.prose);
+    pushName(introduced, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? deps.prose);
   }
 
   for (const entity of deps.analysis.entities as TextacyExtractedEntity[]) {
@@ -423,12 +666,97 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     const chosen = phrase.includes(' ') ? phrase : head || phrase;
     pushName(chosen, chunk.inferredSig, sentences[0] || deps.prose);
   }
+  for (const lt of liftedTriples) {
+    pushName(lt.subject, undefined, lt.sentence);
+    pushName(lt.object, undefined, lt.sentence);
+  }
 
-  const longer = names
-    .map((entry) => entry.name.toLowerCase())
-    .filter((name) => name.includes(' '))
-    .sort((a, b) => b.length - a.length);
+  const multiWordUnique = Array.from(
+    new Set(names.map((e) => e.name).filter((n) => n.includes(' '))),
+  ).sort((a, b) => b.length - a.length);
+  const stubAliasMap = new Map<string, string>();
+  const singleWordCandidates = Array.from(
+    new Set(names.map((e) => e.name.toLowerCase()).filter((n) => !n.includes(' '))),
+  );
+  for (const shortName of singleWordCandidates) {
+    const tailMatches = multiWordUnique.filter((full) => full.toLowerCase().endsWith(` ${shortName}`));
+    if (tailMatches.length === 1) {
+      const target = tailMatches[0];
+      stubAliasMap.set(shortName, target);
+      mergedStubs[shortName] = target;
+      const tKey = target.toLowerCase();
+      if (!aliasesByKey.has(tKey)) aliasesByKey.set(tKey, new Set());
+      aliasesByKey.get(tKey)!.add(shortName);
+    }
+  }
+  const canonicalEntityName = (raw: string): string => {
+    const cleaned = stripLeadingDeterminers(stripTrailingClause(raw));
+    return stubAliasMap.get(cleaned.toLowerCase()) ?? cleaned;
+  };
+
+  const longer = multiWordUnique.map((n) => n.toLowerCase());
   const suppressed = new Set<string>();
+  for (const entry of names) {
+    const lower = entry.name.toLowerCase();
+    if (lower.includes(' ')) continue;
+    if (stubAliasMap.has(lower) || longer.some((full) => full.endsWith(` ${lower}`) || full.startsWith(`${lower} `))) {
+      suppressed.add(lower);
+    }
+  }
+
+  const ensureCard = (
+    rawName: string,
+    sigHint: string | undefined,
+    provenance: string,
+    sentence: string,
+  ): CoreCardRecord | null => {
+    const name = canonicalEntityName(rawName);
+    if (!name || isRejectedEntityName(name, deps.lexicon, verbSurfaces, deps.prose)) return null;
+    const key = name.toLowerCase();
+    const known = byKey.get(key);
+    if (known) return known.card;
+    const existing = deps.findCard(name);
+    if (existing && existing.nuid !== deps.rootNuid && !(existing.tags ?? []).includes(PASSAGE_TAG)) {
+      return remember(existing, false).card;
+    }
+    const sig = deps.inferSig(name, sigHint);
+    const nuid = deps.allocateNuid(name, sig);
+    const span = findSourceSpan(deps.prose, name);
+    if (span) sourceSpans[nuid] = span;
+
+    const isDefSubject =
+      Boolean(sentenceOneDef) &&
+      (canonicalEntityName(sentenceOneDef!.subject).toLowerCase() === key ||
+        sentenceOneDef!.subject.toLowerCase() === key);
+    const summaryText = isDefSubject ? sentenceOneDef!.definition : `Mentioned in ${sourceTitle}`;
+    const aliasSet = aliasesByKey.get(key);
+
+    const card: CoreCardRecord = {
+      id: nuid,
+      nuid,
+      version: 1,
+      title: name,
+      sig,
+      type: sig,
+      templateId: deps.templateId(sig),
+      content: sentence.slice(0, 2000),
+      tags: provenance === 'ingest-stub' ? [INGEST_TAG, STUB_TAG] : [INGEST_TAG],
+      fields: {
+        summary: summaryText,
+        ...(isDefSubject ? { definition: sentenceOneDef!.definition } : {}),
+        ...(aliasSet && aliasSet.size > 0 ? { aliases: Array.from(aliasSet) } : {}),
+        ...(span ? { source_span: span, source_start: span[0], source_end: span[1] } : {}),
+        source_title: sourceTitle,
+        provenance,
+        provenance_sentence: sentence.slice(0, 500),
+      },
+    };
+    deps.createCard(card);
+    createdNuids.push(nuid);
+    if (provenance === 'ingest-stub') stubNuids.push(nuid);
+    return remember(card, true).card;
+  };
+
   for (const entry of names) {
     const lower = entry.name.toLowerCase();
     if (lower.includes(' ')) continue;
@@ -455,7 +783,19 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     }
     const titled = Array.from(byKey.values()).sort((a, b) => b.card.title.length - a.card.title.length);
     for (const bucket of titled) {
-      if (containsWholeTerm(sentence, bucket.card.title)) addSentence(bucket.card, sentence);
+      if (containsWholeTerm(sentence, bucket.card.title)) {
+        addSentence(bucket.card, sentence);
+      } else {
+        const aliasSet = aliasesByKey.get(bucket.card.title.toLowerCase());
+        if (aliasSet) {
+          for (const alias of aliasSet) {
+            if (containsWholeTerm(sentence, alias)) {
+              addSentence(bucket.card, sentence);
+              break;
+            }
+          }
+        }
+      }
     }
     const seenTitles = new Set(titled.map((bucket) => bucket.card.title.toLowerCase()));
     for (const card of deps.world.cards.values()) {
@@ -471,6 +811,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
 
   let linkSeq = deps.world.links.length + 1;
   let createdLinks = 0;
+  let semanticLinks = 0;
   const arrows: string[] = [];
   const linked = new Set<string>();
 
@@ -494,37 +835,48 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       targetNuid: target.nuid,
       relationshipType: rel,
       direction: 'forward',
-      axis: deps.axisFor(rel),
+      axis: inferSemanticAxis(rel, deps.axisFor),
       weightMilli: rel === 'mentioned_in' ? 700 : 1000,
       isBidirectional: false,
     });
     linked.add(key);
     createdLinks += 1;
+    if (rel !== 'mentioned_in') semanticLinks += 1;
     arrows.push(deps.formatArrow(source.title, rel, target.title));
   };
 
-  const resolveEnd = (raw: string, triple: TextacySVOTriple): CoreCardRecord | null => {
-    const name = cleanName(raw);
-    if (!name) return null;
-    const lower = name.toLowerCase();
+  const resolveEnd = (raw: string, sentence: string): CoreCardRecord | null => {
+    const cleaned = canonicalEntityName(raw);
+    if (!cleaned) return null;
+    const lower = cleaned.toLowerCase();
     if (narratorName && (lower === 'i' || lower === 'me' || lower === 'narrator' || lower === narratorName.toLowerCase())) {
       return byKey.get(narratorName.toLowerCase())?.card ?? deps.findCard(narratorName);
     }
-    if (isRejectedEntityName(name, deps.lexicon, verbSurfaces, deps.prose)) return null;
+    if (isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, deps.prose)) return null;
     return (
       byKey.get(lower)?.card ??
-      deps.findCard(name) ??
-      ensureCard(name, undefined, 'ingest-stub', triple.sentence || deps.prose)
+      deps.findCard(cleaned) ??
+      ensureCard(cleaned, undefined, 'ingest-stub', sentence || deps.prose)
     );
   };
 
   for (const triple of deps.analysis.svoTriples.slice(0, 48)) {
-    const subject = resolveEnd(triple.subject, triple);
-    const object = resolveEnd(triple.object, triple);
+    const subject = resolveEnd(triple.subject, triple.sentence);
+    const object = resolveEnd(triple.object, triple.sentence);
     if (!subject || !object) continue;
     const rel = relSlug(triple.verbLemma || triple.verb || triple.predicate || 'relates_to');
     addSentence(subject, triple.sentence);
     addSentence(object, triple.sentence);
+    addLink(subject, object, rel);
+  }
+
+  for (const lt of liftedTriples) {
+    const subject = resolveEnd(lt.subject, lt.sentence);
+    const object = resolveEnd(lt.object, lt.sentence);
+    if (!subject || !object) continue;
+    const rel = relSlug(lt.rel);
+    addSentence(subject, lt.sentence);
+    addSentence(object, lt.sentence);
     addLink(subject, object, rel);
   }
 
@@ -568,5 +920,8 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       limits: conflict ? [...NARRATOR_BINDING_LIMITS, conflict] : [...NARRATOR_BINDING_LIMITS],
     },
     stubNuids,
+    mergedStubs,
+    sourceSpans,
+    semanticLinks,
   };
 }

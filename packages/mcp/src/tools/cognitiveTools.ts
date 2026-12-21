@@ -9,6 +9,7 @@ import {
   BdiAgentRuntime,
   CognitiveSymbolTable,
   FactArena,
+  MetacognitiveRspEngine,
   attendWorkingDesk,
   buildCsrFromWorld,
   collapseSuperpositions,
@@ -24,17 +25,20 @@ import {
   discoverSynthesizableClusters,
   inferPosteriors,
   inferSourceTrustTier,
+  injectModulationIntoArena,
   loadWorldIntoArena,
   nextBestClue,
   reconcileCanon,
   runCoreSleepCycleStep,
   runMctsSearch,
+  runSoIsmctsSearch,
   seedChannel,
   topKInfluencedNodes,
   type BlindClueProbe,
   type CluePickerCandidate,
   type CspConstraintDef,
   type CspProblem,
+  type HiddenFactCandidate,
   type WorkingDeskVisibility,
 } from '@workspace/core';
 import {
@@ -565,15 +569,59 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
       const pool = createMctsTreePool(512);
-      const mcts = runMctsSearch({
-        arena,
-        entityId: 1,
-        pool,
-        actions: suppliedActions,
-        goal: { id: suppliedGoal.id, desiredFacts: suppliedGoal.desiredFacts as never },
-        maxIterations: Math.min(128, args.iterations ?? 32),
-        seed: 42,
-      });
+      // Wire MetacognitiveRspEngine modulation into MCTS exploration/depth (Phase 2 Task 2.3).
+      const rspEngine = new MetacognitiveRspEngine();
+      if (tbdCount > 0) {
+        rspEngine.stimulate('#Skepticism', Math.min(700_000, tbdCount * 120_000));
+        rspEngine.stimulate('#Curiosity', Math.min(500_000, tbdCount * 90_000));
+      }
+      rspEngine.evaluateKinetics();
+      const rspModulation = rspEngine.computeModulation();
+      if (rspModulation.hasActiveTraces) {
+        injectModulationIntoArena(arena, 1, rspModulation);
+      }
+
+      // Wire runSoIsmctsSearch for non-creator observers when hidden/[TBD] facts exist (Phase 2 Task 2.5).
+      const hiddenCandidates: HiddenFactCandidate[] = [];
+      if (eff.role !== 'creator') {
+        for (const df of suppliedGoal.desiredFacts) {
+          const fk = typeof (df as { fact?: string }).fact === 'string' ? (df as { fact: string }).fact : '';
+          if (fk && hiddenCandidates.length < 4) {
+            hiddenCandidates.push({
+              entityId: 1,
+              factKey: fk,
+              values: [
+                { value: true, weightMilli: 500 },
+                { value: false, weightMilli: 500 },
+              ],
+            });
+          }
+        }
+      }
+
+      const mcts =
+        eff.role !== 'creator' && hiddenCandidates.length > 0
+          ? runSoIsmctsSearch({
+            arena,
+            entityId: 1,
+            pool,
+            actions: suppliedActions,
+            goal: { id: suppliedGoal.id, desiredFacts: suppliedGoal.desiredFacts as never },
+            hiddenCandidates,
+            maxIterations: Math.min(128, args.iterations ?? 32),
+            rspModulation,
+            seed: 42,
+          })
+          : runMctsSearch({
+            arena,
+            entityId: 1,
+            pool,
+            actions: suppliedActions,
+            goal: { id: suppliedGoal.id, desiredFacts: suppliedGoal.desiredFacts as never },
+            maxIterations: Math.min(128, args.iterations ?? 32),
+            rspModulation,
+            seed: 42,
+          });
       if (!mcts.ok || mcts.iterationsRun === 0 || mcts.bestSequence.length === 0) {
         const reason = mcts.reason ?? 'mcts_did_not_run';
         return makeToolResult(
@@ -584,7 +632,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
       return makeToolResult(
         `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]} sequence=${mcts.bestSequence.join(' -> ')}`,
-        { ok: true, action: 'mcts_search', mcts },
+        { ok: true, action: 'mcts_search', mcts, rspModulation },
       );
     },
   };

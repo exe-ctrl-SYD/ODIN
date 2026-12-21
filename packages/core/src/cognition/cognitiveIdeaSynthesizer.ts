@@ -345,17 +345,14 @@ export function analyzeCognitiveNodeRole(input: {
   }
 
   const topAffScore = affs[0]?.score ?? 0;
-  const salienceScore = round3(
-    Math.max(
-      1,
-      1.5 +
-        Math.min(8, degreeCentrality * 0.9) +
-        Math.min(6, Math.max(0, topAffScore) * 0.35) +
-        Math.min(4, maxAntonymPenalty * 1.1) +
-        Math.min(4, tbdCount * 0.85) +
-        (epistemicRole === 'emergent_thesis' ? 2.5 : 0),
-    ),
-  );
+  const rawSalience =
+    1.5 +
+    Math.min(8, degreeCentrality * 0.9) +
+    Math.min(6, Math.max(0, topAffScore) * 0.35) +
+    Math.min(4, maxAntonymPenalty * 1.1) +
+    Math.min(4, tbdCount * 0.85) +
+    (epistemicRole === 'emergent_thesis' ? 2.5 : 0);
+  const salienceScore = Math.max(100, Math.min(1000, Math.round(rawSalience * 40)));
 
   const roleMeta = ODIN_EPISTEMIC_ROLE_META[epistemicRole];
   const parentLemma = hypernymId ? lexicon.getSynset(hypernymId)?.lemma ?? hypernymId.replace(/\..*$/, '') : '';

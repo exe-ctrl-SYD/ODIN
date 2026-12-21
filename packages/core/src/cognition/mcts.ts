@@ -15,6 +15,7 @@ import {
 import { FactArena, applyFactEffectsToArena } from './arena';
 import { intSqrt } from './fuzzy';
 import { satisfiesPredicatesInArena } from './htn';
+import type { MetacognitiveModulationProfile } from './metacognitiveRsp';
 
 export interface MctsTreePool {
   readonly capacity: number;
@@ -51,6 +52,8 @@ export interface MctsSearchResult {
   alternatives: MctsAlternativeBranch[];
   iterationsRun: number;
   treeNodesUsed: number;
+  appliedExplorationMilli?: number;
+  appliedMaxRolloutDepth?: number;
   plan?: ActionPlan;
   reason?: string;
 }
@@ -137,15 +140,23 @@ export function runMctsSearch(options: {
   maxIterations?: number;
   maxRolloutDepth?: number;
   explorationMilli?: number;
+  rspModulation?: MetacognitiveModulationProfile;
   seed?: number;
   pool?: MctsTreePool;
   determinize?: (arena: FactArena, iterSeed: number) => void;
   cycleId?: string;
 }): MctsSearchResult {
   const { arena, entityId, actions, goal } = options;
+  const rspMod = options.rspModulation?.hasActiveTraces ? options.rspModulation : undefined;
   const maxIterations = Math.max(1, Math.min(1024, Math.trunc(options.maxIterations ?? 128)));
-  const maxRolloutDepth = Math.max(1, Math.min(24, Math.trunc(options.maxRolloutDepth ?? 8)));
-  const explorationMilli = Math.max(100, Math.trunc(options.explorationMilli ?? 1414));
+  const maxRolloutDepth = Math.max(
+    1,
+    Math.min(24, Math.trunc(options.maxRolloutDepth ?? (rspMod ? rspMod.mctsRecommendedDepth : 8))),
+  );
+  const explorationMilli = Math.max(
+    100,
+    Math.trunc(options.explorationMilli ?? (rspMod ? rspMod.mctsExplorationMilli : 1414)),
+  );
   const seed = Math.trunc(options.seed ?? 1337);
   const pool = options.pool ?? createMctsTreePool(2048);
   resetMctsTreePool(pool);
@@ -498,6 +509,8 @@ export function runMctsSearch(options: {
       alternatives,
       iterationsRun: maxIterations,
       treeNodesUsed: pool.count,
+      appliedExplorationMilli: explorationMilli,
+      appliedMaxRolloutDepth: maxRolloutDepth,
       ...(plan ? { plan } : {}),
       ...(finalPvEval.violation ? { reason: finalPvEval.violation } : {}),
     };
@@ -522,6 +535,8 @@ export interface SoIsmctsResult extends MctsSearchResult {
  * Single-Observer Information-Set MCTS: samples determinized belief worlds across
  * unknown/[TBD] hidden candidates strictly consistent with what the observer knows,
  * leaving the caller's FactArena byte-identical on return.
+ *
+ * @wiring Wired live into MCP `odin_solver` `mcts_search` for non-creator observers with hidden/[TBD] facts (Phase 2 Task 2.5).
  */
 export function runSoIsmctsSearch(options: {
   arena: FactArena;
@@ -539,6 +554,7 @@ export function runSoIsmctsSearch(options: {
   maxIterations?: number;
   maxRolloutDepth?: number;
   explorationMilli?: number;
+  rspModulation?: MetacognitiveModulationProfile;
   seed?: number;
   pool?: MctsTreePool;
   cycleId?: string;
@@ -557,6 +573,7 @@ export function runSoIsmctsSearch(options: {
     maxIterations,
     maxRolloutDepth: options.maxRolloutDepth,
     explorationMilli: options.explorationMilli,
+    rspModulation: options.rspModulation,
     seed: options.seed,
     pool: options.pool,
     cycleId: options.cycleId,

@@ -61,7 +61,7 @@ export interface RayHit {
   point: Point2D;
   distance: number;
   normal: Vector2D;
-  fraction: number;
+  fractionMilli: number;
   obstacle: EnvironmentalObstacle;
   segmentIndex?: number;
 }
@@ -284,7 +284,7 @@ export function castRay(
             point: hit.point,
             distance: hit.distance,
             normal: hit.normal,
-            fraction: hit.distance / ray.maxDistance,
+            fractionMilli: Math.max(0, Math.min(1000, Math.round((hit.distance / Math.max(1e-9, ray.maxDistance)) * 1000))),
             obstacle: obs,
             segmentIndex: sIdx,
           };
@@ -300,7 +300,7 @@ export function castRay(
           point: hit.point,
           distance: hit.distance,
           normal: hit.normal,
-          fraction: hit.distance / ray.maxDistance,
+          fractionMilli: Math.max(0, Math.min(1000, Math.round((hit.distance / Math.max(1e-9, ray.maxDistance)) * 1000))),
           obstacle: obs,
         };
       }
@@ -314,7 +314,7 @@ export function castRay(
           point: hit.point,
           distance: hit.distance,
           normal: hit.normal,
-          fraction: hit.distance / ray.maxDistance,
+          fractionMilli: Math.max(0, Math.min(1000, Math.round((hit.distance / Math.max(1e-9, ray.maxDistance)) * 1000))),
           obstacle: obs,
         };
       }
@@ -376,7 +376,7 @@ export function checkLineOfSight(
               point: h.point,
               distance: h.distance,
               normal: h.normal,
-              fraction: h.distance / dist,
+              fractionMilli: Math.max(0, Math.min(1000, Math.round((h.distance / Math.max(1e-9, dist)) * 1000))),
               obstacle: obs,
             };
           }
@@ -393,7 +393,7 @@ export function checkLineOfSight(
             point: h.point,
             distance: h.distance,
             normal: h.normal,
-            fraction: h.distance / dist,
+            fractionMilli: Math.max(0, Math.min(1000, Math.round((h.distance / Math.max(1e-9, dist)) * 1000))),
             obstacle: obs,
           };
         }
@@ -409,7 +409,7 @@ export function checkLineOfSight(
             point: h.point,
             distance: h.distance,
             normal: h.normal,
-            fraction: h.distance / dist,
+            fractionMilli: Math.max(0, Math.min(1000, Math.round((h.distance / Math.max(1e-9, dist)) * 1000))),
             obstacle: obs,
           };
         }

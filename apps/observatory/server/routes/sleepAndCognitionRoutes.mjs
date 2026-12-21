@@ -7,6 +7,9 @@ import {
   saveSituationalCortexSnapshot,
 } from '../../../../packages/core-store-json/dist/index.js';
 import {
+  CognitiveSymbolTable,
+  FactArena,
+  MetacognitiveRspEngine,
   ODIN_EPISTEMIC_ROLE_META,
   analyzeCognitiveNodeRole,
   buildYmirDualQueueRecords,
@@ -16,6 +19,7 @@ import {
   extractYmirOverlayDirectives,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
+  injectModulationIntoArena,
   isSeedSynset,
   measureSleepCompounding,
   nextBestClue,
@@ -24,6 +28,7 @@ import {
   runEightSleepForgettingCheck,
   runRealGraphGarDecision,
   searchColdStorageCards,
+  stepRspMedium,
 } from '../../../../packages/core/dist/index.js';
 import {
   analyzeProseWithTextacy,
@@ -1429,6 +1434,115 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
       census,
       trainCount: exported.trainRows.length,
       devCount: exported.devRows.length,
+    });
+    return true;
+  }
+
+  // LoreEngine-ported flashpoint trigger: infuse RSP trace(s), step kinetic medium, inject modulation, and flag audit/tension flashpoints.
+  if (req.method === 'POST' && url.pathname === '/api/huginn/infuse') {
+    const body = await readJsonBody(req);
+    if (!rt.state.rspEngine) {
+      rt.state.rspEngine = new MetacognitiveRspEngine();
+    }
+    if (!rt.state.rspMediumState) {
+      rt.state.rspMediumState = {
+        activeBuffer: [],
+        coreReservoir: [],
+        equilibriumStress: 0,
+        heatSinkPpm: 0,
+      };
+    }
+
+    const incomingTraces = Array.isArray(body?.traces) && body.traces.length > 0
+      ? body.traces
+      : (typeof body?.tag === 'string' && body.tag.trim()
+        ? [{ tag: body.tag.trim(), ppm: Number(body?.ppm ?? 250_000) }]
+        : []);
+
+    if (incomingTraces.length === 0) {
+      sendJson(res, 400, { ok: false, error: 'Provide either { tag, ppm } or non-empty { traces: [...] }.' });
+      return true;
+    }
+
+    const infused = [];
+    for (const tr of incomingTraces) {
+      const rawTag = String(tr?.tag ?? '').trim();
+      const rawPpm = Math.max(0, Math.min(1_000_000, Math.trunc(Number(tr?.ppm ?? 0))));
+      if (!rawTag || rawPpm <= 0) continue;
+      const normTag = rawTag.startsWith('#') ? rawTag : `#${rawTag}`;
+      rt.state.rspEngine.stimulate(normTag, rawPpm);
+
+      const existing = rt.state.rspMediumState.activeBuffer.find(
+        (t) => t.tag.toLowerCase() === normTag.toLowerCase(),
+      );
+      if (existing) {
+        existing.ppm = Math.min(1_000_000, existing.ppm + rawPpm);
+      } else {
+        rt.state.rspMediumState.activeBuffer.push({
+          elementId: normTag.slice(1).toLowerCase(),
+          tag: normTag,
+          ppm: rawPpm,
+          volatility: Math.max(0, Math.min(1, Number(tr?.volatility ?? 0.08))),
+          binding: Math.max(0, Math.min(1, Number(tr?.binding ?? 0.78))),
+          valence: Math.trunc(Number(tr?.valence ?? 2)),
+          polarity: tr?.polarity === '-' || tr?.polarity === '0' || tr?.polarity === '+/-' ? tr.polarity : '+',
+          activationEnergy: Math.max(0, Math.min(1, Number(tr?.activationEnergy ?? 0.4))),
+        });
+      }
+      infused.push({ tag: normTag, ppm: rawPpm });
+    }
+
+    const ticks = Math.max(1, Math.min(20, Math.trunc(Number(body?.ticks ?? 1))));
+    const enableChemistry = body?.enableChemistry !== false;
+    rt.state.rspEngine.step(ticks);
+    const modulation = rt.state.rspEngine.computeModulation();
+    const mediumStep = stepRspMedium(rt.state.rspMediumState, ticks, { enableChemistry });
+    rt.state.rspMediumState = {
+      activeBuffer: mediumStep.updatedBuffer,
+      coreReservoir: mediumStep.coreReservoir,
+      equilibriumStress: mediumStep.kinetics.equilibriumStress,
+      heatSinkPpm: mediumStep.heatSinkPpm,
+    };
+
+    const arena = new FactArena({ symbols: new CognitiveSymbolTable() });
+    const entityNuid = typeof body?.entityNuid === 'string' && body.entityNuid.trim()
+      ? body.entityNuid.trim()
+      : ROOT_ANCHOR_NUID;
+    const eid = arena.symbols.internEntity(entityNuid);
+    injectModulationIntoArena(arena, eid, modulation);
+
+    if (rt.state.heartbeat) {
+      rt.state.heartbeat.lastRspStressMilli = modulation.equilibriumStressMilli;
+    }
+
+    const flashpointTriggered = Boolean(
+      modulation.shouldTriggerVerificationAudit || modulation.directorTensionMilli >= 700,
+    );
+    if (flashpointTriggered) {
+      recordTrace(
+        'Huginn',
+        rt.state.stage,
+        `RSP flashpoint triggered on ${entityNuid}: dominant=${modulation.dominantTag}, tensionMilli=${modulation.directorTensionMilli}, audit=${modulation.shouldTriggerVerificationAudit}.`,
+      );
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      entityNuid,
+      infused,
+      ticks,
+      flashpointTriggered,
+      shouldTriggerVerificationAudit: modulation.shouldTriggerVerificationAudit,
+      directorTensionMilli: modulation.directorTensionMilli,
+      modulation,
+      mediumStep: {
+        ticksElapsed: mediumStep.ticksElapsed,
+        heatSinkPpm: mediumStep.heatSinkPpm,
+        equilibriumStress: mediumStep.kinetics.equilibriumStress,
+        dominantTag: mediumStep.kinetics.activeDominantDrive.tag,
+        firedReactions: mediumStep.firedReactions ?? [],
+      },
+      activeTraces: modulation.activeTraces,
     });
     return true;
   }

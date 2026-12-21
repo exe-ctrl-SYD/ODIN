@@ -1,11 +1,31 @@
 // @target: /packages/core/src/time/systems/epistemology.ts [new file] | @lang: typescript | @theory: Information Theory
 // @intent: Decouple objective reality from subjective rendering via mathematical sensory lenses across all physical and metaphysical sensory modalities using a 0-5 acuity scale.
 
+import type { ObserverRole } from '../../knowledge/huginn/chokePoint';
 import { TAG_CATALOG_MAP } from '../../tags/tagRegistry';
 import type { SensoryChannel } from '../../tags/tagSpec';
 import { getTagSpec } from '../../tags/vocabulary';
 
 export type { SensoryChannel };
+
+export const EPISTEMIC_CHANNELS = [
+  'direct-evidence',
+  'hearsay',
+  'inferred',
+  'sealed',
+  'tool-verified',
+] as const;
+export type EpistemicChannel = (typeof EPISTEMIC_CHANNELS)[number];
+export type EpistemicChannelAcuityMap = Record<EpistemicChannel, number>;
+
+export interface EpistemicChannelVisibilityResult {
+  readonly channel: EpistemicChannel;
+  readonly visible: boolean;
+  readonly acuityMilli: number;
+  readonly clarityMilli: number;
+  readonly degraded: boolean;
+  readonly requiresVerification: boolean;
+}
 
 export type LensType =
   | 'omniscient'
@@ -40,15 +60,6 @@ export const SENSE_ACUITY_DESCRIPTIONS: Record<SenseAcuity, string> = {
   5: 'Excellent: Apex/hyper-attuned acuity. Penetrates standard cloaking with pinpoint fidelity.',
 };
 
-export const SENSE_ACUITY_BADGE_STYLES: Record<SenseAcuity, string> = {
-  0: 'text-slate-500 bg-slate-800/60 border-slate-700/60',
-  1: 'text-rose-400 bg-rose-500/10 border-rose-500/30',
-  2: 'text-amber-400 bg-amber-500/10 border-amber-500/30',
-  3: 'text-sky-400 bg-sky-500/10 border-sky-500/30',
-  4: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30',
-  5: 'text-purple-400 bg-purple-500/15 border-purple-500/30',
-};
-
 export type SensoryAcuityMap = Record<SensoryChannel, SenseAcuity>;
 
 export const DEFAULT_ACUITY_MAP: SensoryAcuityMap = {
@@ -70,8 +81,122 @@ export interface EpistemicLens {
   description: string;
   requiredSensors: string[];
   channelAcuity: SensoryAcuityMap;
+  epistemicChannelAcuityMilli?: EpistemicChannelAcuityMap;
+  observerRole?: ObserverRole;
+  clearanceLevel?: string;
   canSeeNormalVision: boolean;
   blinded?: boolean;
+}
+
+function clampEpistemicMilli(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(1000, Math.round(val)));
+}
+
+/**
+ * Maps Heimdall observer role/clearance into an EpistemicLens over the 5 abstract
+ * epistemic channels (`direct-evidence`, `hearsay`, `inferred`, `sealed`, `tool-verified`)
+ * using integer 0..1000 milli acuity.
+ */
+export function deriveHeimdallEpistemicLens(
+  observer: string,
+  role: ObserverRole,
+  options: { clearance?: string; tags?: readonly string[] } = {},
+): EpistemicLens {
+  const clearance = (options.clearance ?? '').trim().toLowerCase();
+  const isElevatedRole =
+    role === 'writing-assistant' ||
+    role === 'world-assistant' ||
+    role === 'narrator' ||
+    clearance === 'faction' ||
+    clearance === 'elevated';
+  const baseAcuity: EpistemicChannelAcuityMap =
+    role === 'creator'
+      ? {
+        'direct-evidence': 1000,
+        'tool-verified': 1000,
+        inferred: 1000,
+        hearsay: 1000,
+        sealed: 1000,
+      }
+      : isElevatedRole
+        ? {
+          'direct-evidence': 850,
+          'tool-verified': 900,
+          inferred: 700,
+          hearsay: 600,
+          sealed: 250,
+        }
+        : {
+          'direct-evidence': 700,
+          'tool-verified': 800,
+          inferred: 450,
+          hearsay: 350,
+          sealed: 0,
+        };
+
+  if (options.tags && options.tags.length > 0) {
+    const tagSet = new Set(options.tags.map((t) => t.toLowerCase()));
+    if (tagSet.has('verified-observer') || tagSet.has('tool-access')) {
+      baseAcuity['tool-verified'] = clampEpistemicMilli(baseAcuity['tool-verified'] + 150);
+    }
+    if (tagSet.has('high-skepticism')) {
+      baseAcuity.hearsay = clampEpistemicMilli(baseAcuity.hearsay - 150);
+    }
+  }
+
+  const sensoryLevel: SenseAcuity =
+    role === 'creator' ? 5 : isElevatedRole ? 4 : 3;
+
+  return {
+    id: `lens-heimdall-${role}-${observer.toLowerCase().replace(/[^a-z0-9:_-]+/g, '-')}`,
+    name: `Heimdall (${role})`,
+    type: role === 'creator' ? 'omniscient' : isElevatedRole ? 'faction-loyalist' : 'custom',
+    description: `Heimdall observer lens for role="${role}" over abstract epistemic channels (0..1000 milli).`,
+    requiredSensors: role === 'creator' ? ['sns-sense-true'] : [],
+    channelAcuity: {
+      'true-sight': role === 'creator' ? 5 : 0,
+      optical: sensoryLevel,
+      acoustic: sensoryLevel,
+      thermal: 0,
+      seismic: 0,
+      chemosensory: 0,
+      arcane: role === 'creator' ? 5 : 0,
+      electromagnetic: role === 'creator' ? 5 : 0,
+      psionic: role === 'creator' ? 5 : 0,
+    },
+    epistemicChannelAcuityMilli: baseAcuity,
+    observerRole: role,
+    ...(clearance ? { clearanceLevel: clearance } : {}),
+    canSeeNormalVision: true,
+  };
+}
+
+/**
+ * Evaluates partial visibility over an abstract epistemic channel using integer 0..1000 milli math.
+ */
+export function evaluateEpistemicChannelVisibility(
+  lens: EpistemicLens,
+  channel: EpistemicChannel,
+  requiredAcuityMilli = 500,
+): EpistemicChannelVisibilityResult {
+  const req = Math.max(1, clampEpistemicMilli(requiredAcuityMilli));
+  const acuityMilli = clampEpistemicMilli(
+    lens.epistemicChannelAcuityMilli?.[channel] ??
+      (lens.type === 'omniscient' ? 1000 : channel === 'sealed' ? 0 : 500),
+  );
+  const visible = channel === 'sealed' ? acuityMilli >= Math.max(500, req) : acuityMilli >= 200;
+  const clarityMilli = visible ? clampEpistemicMilli(Math.floor((acuityMilli * 1000) / Math.max(req, 1000))) : 0;
+  const degraded = visible && acuityMilli < req;
+  const requiresVerification = !visible || degraded || channel === 'hearsay' || channel === 'inferred';
+  return {
+    channel,
+    visible,
+    acuityMilli,
+    clarityMilli,
+    degraded,
+    requiresVerification,
+  };
 }
 
 export const LENS_CATALOG: EpistemicLens[] = [
@@ -286,6 +411,13 @@ export function deriveEntityLens(entityTags: string[], entityName: string = 'Ent
         electromagnetic: 5,
         psionic: 5,
       },
+      epistemicChannelAcuityMilli: {
+        'direct-evidence': 1000,
+        'tool-verified': 1000,
+        inferred: 1000,
+        hearsay: 1000,
+        sealed: 1000,
+      },
       canSeeNormalVision: true,
     };
   }
@@ -447,6 +579,13 @@ export function deriveEntityLens(entityTags: string[], entityName: string = 'Ent
     description: `Dynamic sensory lens for ${entityName} with calibrated 0-5 acuity levels.`,
     requiredSensors,
     channelAcuity: acuity,
+    epistemicChannelAcuityMilli: {
+      'direct-evidence': 700,
+      'tool-verified': 750,
+      inferred: 500,
+      hearsay: 400,
+      sealed: 0,
+    },
     canSeeNormalVision: acuity.optical >= 2,
     blinded: isBlinded || acuity.optical === 0,
   };

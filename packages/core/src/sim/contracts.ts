@@ -176,6 +176,13 @@ export interface PlannerExtensionResult {
   reason?: string;
 }
 
+/**
+ * Extension contract for optional or specialized planners.
+ *
+ * `@deferred` **`navmesh`** (Post-Phase 5 — Optional Spatial Locomotion Pack):
+ * Core NCCLM prioritizes graph/epistemic/symbolic reasoning; 2D/3D mesh pathfinding
+ * stays explicitly deferred to an optional spatial domain pack via `DeferredPlannerExtension`.
+ */
 export interface PlannerExtension {
   readonly id: string;
   readonly kind: 'mcts' | 'htn' | 'navmesh';

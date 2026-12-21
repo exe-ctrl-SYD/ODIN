@@ -78,6 +78,9 @@ export function getSaturationTier(ppm: number): RSPSaturationTier {
   return RSPSaturationTier.TRACE;
 }
 
+export const RSP_CATALYST_EA_MULTIPLIER_MILLI = 200 as const;
+export const RSP_INHIBITOR_EA_MULTIPLIER_MILLI = 2200 as const;
+
 export function calculateEffectiveKineticEnergy(
   trace: RSPTrace,
   allActiveTraces: RSPTrace[],
@@ -85,13 +88,15 @@ export function calculateEffectiveKineticEnergy(
 ): number {
   const normPPM = Math.min(1.0, Math.max(0, trace.ppm / 1000000));
 
-  let currentActivationEnergy = trace.activationEnergy;
+  let currentActivationEnergyMilli = Math.max(0, Math.min(1000, Math.round(trace.activationEnergy * 1000)));
   const activeTags = new Set(allActiveTraces.map((t) => t.tag));
 
   if (elementDef?.catalysts) {
     for (const cat of elementDef.catalysts) {
       if (activeTags.has(cat)) {
-        currentActivationEnergy *= 0.2;
+        currentActivationEnergyMilli = Math.floor(
+          (currentActivationEnergyMilli * RSP_CATALYST_EA_MULTIPLIER_MILLI) / 1000,
+        );
       }
     }
   }
@@ -99,11 +104,15 @@ export function calculateEffectiveKineticEnergy(
   if (elementDef?.inhibitors) {
     for (const inh of elementDef.inhibitors) {
       if (activeTags.has(inh)) {
-        currentActivationEnergy = Math.min(1.0, currentActivationEnergy * 2.2);
+        currentActivationEnergyMilli = Math.min(
+          1000,
+          Math.floor((currentActivationEnergyMilli * RSP_INHIBITOR_EA_MULTIPLIER_MILLI) / 1000),
+        );
       }
     }
   }
 
+  const currentActivationEnergy = currentActivationEnergyMilli / 1000;
   const tenacityWeight = 0.5 + trace.binding * 0.5;
   const kineticScore = normPPM * tenacityWeight * Math.max(0.05, 1.0 - currentActivationEnergy);
   return Number(kineticScore.toFixed(4));

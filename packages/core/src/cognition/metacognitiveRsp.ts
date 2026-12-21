@@ -2,6 +2,10 @@
 // @intent: Implement Odin's pure fixed-point SoA Metacognitive RSP Kinetics engine modulating Fuzzy, BDI, AI Director, MCTS, and sparse CSR Graph Influence fields.
 
 import { FIXED_SCALE, fxMul } from '../kernel/fixedMath';
+import {
+  RSP_CATALYST_EA_MULTIPLIER_MILLI,
+  RSP_INHIBITOR_EA_MULTIPLIER_MILLI,
+} from '../sim/rsp/types';
 import { FactArena } from './arena';
 import type { BdiIntention } from './bdi';
 import { CognitiveOntologyRegistry } from './cognitiveOntology';
@@ -281,14 +285,14 @@ export class MetacognitiveRspEngine {
       for (const catId of def.catalysts) {
         const ci = this.registry.getIndex(catId);
         if (ci >= 0 && this.activePpm[ci] + this.reservoirPpm[ci] >= 10_000) {
-          ea = Math.floor((ea * 200) / FIXED_SCALE);
+          ea = Math.floor((ea * RSP_CATALYST_EA_MULTIPLIER_MILLI) / FIXED_SCALE);
           this.catalyzedFlags[i] = 1;
         }
       }
       for (const inhId of def.inhibitors) {
         const ii = this.registry.getIndex(inhId);
         if (ii >= 0 && this.activePpm[ii] + this.reservoirPpm[ii] >= 10_000) {
-          ea = Math.min(FIXED_SCALE, Math.floor((ea * 2200) / FIXED_SCALE));
+          ea = Math.min(FIXED_SCALE, Math.floor((ea * RSP_INHIBITOR_EA_MULTIPLIER_MILLI) / FIXED_SCALE));
           this.inhibitedFlags[i] = 1;
         }
       }

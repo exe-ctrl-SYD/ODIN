@@ -17,6 +17,7 @@ import {
 } from '../sim/contracts';
 import { planGoal, scoreDrive, scoreDriveFuzzy, type DriveSelection } from '../sim/decisionPipeline';
 import { FactKind, isTbdMarker, type FactKindValue } from './arena';
+import type { MetacognitiveModulationProfile } from './metacognitiveRsp';
 
 export interface BeliefEntry {
   readonly entityNuid: string;
@@ -254,9 +255,12 @@ export class BdiAgentRuntime {
       reconsiderConditions?: readonly FactPredicate[];
       useFuzzyScoring?: boolean;
       maxExploredStates?: number;
+      rspModulation?: MetacognitiveModulationProfile;
+      allowRspReconsider?: boolean;
     },
   ): BdiEvaluationResult {
     const facts = this.getSubjectiveFacts(agentNuid, options.entityNuid);
+    const rspMod = options.rspModulation?.hasActiveTraces ? options.rspModulation : undefined;
     let stack = this.intentions.get(agentNuid);
     if (!stack) {
       stack = [];
@@ -296,10 +300,18 @@ export class BdiAgentRuntime {
         };
       }
 
+      const rspForcesAuditReconsider =
+        Boolean(
+          rspMod &&
+          options.allowRspReconsider !== false &&
+          top.commitment !== 'blind' &&
+          (rspMod.shouldTriggerVerificationAudit || rspMod.recommendedBdiCommitment === 'open_minded'),
+        );
       const shouldReconsider =
-        top.commitment === 'open_minded' &&
-        top.reconsiderConditions.length > 0 &&
-        satisfiesAll(facts, top.reconsiderConditions);
+        (top.commitment === 'open_minded' &&
+          top.reconsiderConditions.length > 0 &&
+          satisfiesAll(facts, top.reconsiderConditions)) ||
+        rspForcesAuditReconsider;
 
       if (!shouldReconsider) {
         return {
@@ -367,7 +379,7 @@ export class BdiAgentRuntime {
       goalId: selected.goalId,
       steps: planResult.plan.steps.map((s) => s.actionId),
       currentStepIndex: 0,
-      commitment: options.commitment ?? 'single_minded',
+      commitment: options.commitment ?? (rspMod ? rspMod.recommendedBdiCommitment : 'single_minded'),
       dropConditions: options.dropConditions ?? [],
       reconsiderConditions: options.reconsiderConditions ?? [],
       createdTick: options.cycle.index,

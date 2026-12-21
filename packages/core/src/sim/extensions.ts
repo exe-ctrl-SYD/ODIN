@@ -11,6 +11,10 @@ import {
 /**
  * Explicit non-authoritative adapter for deferred planner families. It cannot
  * return a plan, which prevents a placeholder from masquerading as simulation.
+ *
+ * `@deferred` **`navmesh`** (Post-Phase 5 — Optional Spatial Locomotion Pack):
+ * Kept as a guarded non-authoritative extension kind until a dedicated spatial
+ * navigation pack is opted in. See `docs/PHASE2_MODULE_DISPOSITION.md`.
  */
 export class DeferredPlannerExtension implements PlannerExtension {
   public readonly contractVersion = SIMULATION_CONTRACT_VERSION;
