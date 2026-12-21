@@ -120,7 +120,17 @@ export interface McpRequestContext {
  * Lightweight Zod -> JSON Schema Draft-07 compiler covering objects, enums, arrays,
  * unions, literals, primitives, defaults, optionals, and descriptions without extra npm deps.
  */
+const zodJsonSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+
 export function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+  const cached = zodJsonSchemaCache.get(schema);
+  if (cached) return cached;
+  const computed = computeZodToJsonSchema(schema);
+  zodJsonSchemaCache.set(schema, computed);
+  return computed;
+}
+
+function computeZodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   const def = (schema as unknown as { _def?: Record<string, unknown> })?._def ?? {};
   const typeName = String(def.typeName ?? '');
   const description = typeof schema.description === 'string' ? schema.description : undefined;
@@ -227,7 +237,10 @@ export interface OdinMcpProtocolRouter {
   broadcastNotification(notification: JsonRpcNotification): void;
   notifyToolsListChanged(): void;
   notifyResourceUpdated(uri: string): void;
-  addNotificationSink(sink: (notification: JsonRpcNotification) => void): () => void;
+  addNotificationSink(sink: (notification: JsonRpcNotification) => void, sessionId?: string): () => void;
+  registerSessionCleanup(sessionId: string, cleanup: () => void): () => void;
+  deleteSession(sessionId: string): boolean;
+  getSessionCount(): number;
   setSessionRoots(sessionId: string, roots: ReadonlyArray<{ uri: string; name?: string }>): void;
 }
 
@@ -236,6 +249,7 @@ interface SessionState {
   clientInfo?: { name?: string; version?: string };
   roots: ReadonlyArray<{ uri: string; name?: string }>;
   subscribedUris: Set<string>;
+  cleanups: Set<() => void>;
 }
 
 export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): OdinMcpProtocolRouter {
@@ -247,7 +261,7 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
   const getOrCreateSession = (sessionId = 'default'): SessionState => {
     let s = sessions.get(sessionId);
     if (!s) {
-      s = { id: sessionId, roots: [], subscribedUris: new Set<string>() };
+      s = { id: sessionId, roots: [], subscribedUris: new Set<string>(), cleanups: new Set<() => void>() };
       sessions.set(sessionId, s);
     }
     return s;
@@ -508,11 +522,45 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
     broadcastNotification,
     notifyToolsListChanged,
     notifyResourceUpdated,
-    addNotificationSink(sink) {
+    addNotificationSink(sink, sessionId) {
       sinks.add(sink);
-      return () => {
+      const unsub = () => {
         sinks.delete(sink);
       };
+      if (sessionId) {
+        const s = getOrCreateSession(sessionId);
+        s.cleanups.add(unsub);
+        return () => {
+          s.cleanups.delete(unsub);
+          unsub();
+        };
+      }
+      return unsub;
+    },
+    registerSessionCleanup(sessionId, cleanup) {
+      const s = getOrCreateSession(sessionId);
+      s.cleanups.add(cleanup);
+      return () => {
+        s.cleanups.delete(cleanup);
+      };
+    },
+    deleteSession(sessionId) {
+      const s = sessions.get(sessionId);
+      if (!s) return false;
+      for (const fn of Array.from(s.cleanups)) {
+        try {
+          fn();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      s.cleanups.clear();
+      s.subscribedUris.clear();
+      sessions.delete(sessionId);
+      return true;
+    },
+    getSessionCount() {
+      return sessions.size;
     },
     setSessionRoots(sessionId, roots) {
       const s = getOrCreateSession(sessionId);
@@ -612,12 +660,13 @@ export async function handleStreamableHttpMcp(
   const extraHeaders = options.getExtraHeaders ? options.getExtraHeaders() : {};
 
   if (req.method === 'DELETE') {
+    const deleted = router.deleteSession(sessionId);
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Mcp-Session-Id': sessionId,
       ...extraHeaders,
     });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, deleted }));
     return;
   }
 
@@ -641,9 +690,21 @@ export async function handleStreamableHttpMcp(
     });
     res.write(': odin-mcp-stream-ready\n\n');
     const unsubscribe = router.addNotificationSink((notification) => {
-      res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
+      if (!res.writableEnded) {
+        res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
+      }
+    }, sessionId);
+    const unregClose = router.registerSessionCleanup(sessionId, () => {
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
     });
     req.on('close', () => {
+      unregClose();
       unsubscribe();
     });
     return;

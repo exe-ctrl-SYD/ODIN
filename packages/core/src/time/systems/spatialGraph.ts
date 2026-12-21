@@ -18,7 +18,7 @@ export interface SpatialRelationshipTriple {
   relType: string;
   target: string;
   vector?: { x: number; y: number; z?: number };
-  axis?: 'spatial' | 'taxonomic' | 'compositional' | 'scope' | 'causal' | 'associative';
+  axis?: 'spatial' | 'taxonomic' | 'compositional' | 'scope' | 'causal' | 'temporal' | 'epistemic' | 'semantic' | 'associative';
   direction?: 'forward' | 'reverse' | 'bidirectional';
 }
 

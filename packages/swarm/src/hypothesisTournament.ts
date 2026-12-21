@@ -445,8 +445,12 @@ export function runHypothesisTournament(
       continue;
     }
     if (relLow === 'part_of' || relLow === 'contains' || relLow === 'mentions' || relLow === 'about') continue;
-    if (predicateMatchesQuery(relLow, queryFrame)) {
-      const b = ensureBucket(src, relLow, tgt, `${src.title} ${relLow.replace(/_/g, ' ')} ${tgt.title}`);
+    const isClaimSupportRel = /^(?:supports|corroborates|claims|alleges|proposes|hypothesizes|evidence_for)$/.test(relLow);
+    const srcMatches = sentenceMatchesQuery(src.title.toLowerCase(), queryFrame) || sentenceMatchesQuery(String(src.content ?? '').slice(0, 240).toLowerCase(), queryFrame);
+    const tgtMatches = sentenceMatchesQuery(tgt.title.toLowerCase(), queryFrame) || sentenceMatchesQuery(String(tgt.content ?? '').slice(0, 240).toLowerCase(), queryFrame);
+    if (predicateMatchesQuery(relLow, queryFrame) || (isClaimSupportRel && (srcMatches || tgtMatches))) {
+      const claimTarget = isClaimSupportRel && tgtMatches ? tgt : src;
+      const b = ensureBucket(src, relLow, tgt, `${src.title} ${relLow.replace(/_/g, ' ')} ${tgt.title} (${claimTarget.title})`);
       const w = Math.max(200, Math.min(520, Math.round((l.weightMilli ?? 800) * 0.55)));
       b.supports.push({ cardNuid: src.nuid, reason: `direct graph link "${src.title}" >>${relLow}>> "${tgt.title}"`, weightMilli: w });
       b.sources.add(src.nuid);
@@ -500,6 +504,32 @@ export function runHypothesisTournament(
           cardNuid: card.nuid,
           reason: `evidence in "${card.title}": "${sent.slice(0, 140)}"`,
           weightMilli: subj && obj ? 420 : 280,
+        });
+      }
+    }
+  }
+
+  // Fallback: if strict verb-stem matching yielded zero buckets, match explicit claim/evidence cards by query stem overlap
+  if (buckets.size === 0 && queryFrame.predicateStems.length > 0) {
+    for (const card of scopedCards) {
+      if (isHubCard(card) || card.deleted || card.boundary?.state === 'sealed' || card.boundary?.state === 'isolated') continue;
+      const hay = `${card.title} ${String(card.fields?.summary ?? '')} ${String(card.content ?? '').slice(0, 600)}`.toLowerCase();
+      const matchedStem = sentenceMatchesQuery(hay, queryFrame);
+      if (!matchedStem) continue;
+      const isNegated = NEGATION_MODALITY_RE.test(hay);
+      const b = ensureBucket(card, matchedStem, undefined, `${card.title}: ${String(card.fields?.summary ?? card.content ?? '').slice(0, 180)}`);
+      b.sources.add(card.nuid);
+      if (isNegated) {
+        b.contradictions.push({
+          cardNuid: card.nuid,
+          reason: `negated claim card "${card.title}"`,
+          weightMilli: 320,
+        });
+      } else {
+        b.supports.push({
+          cardNuid: card.nuid,
+          reason: `query-term match "${matchedStem}" in "${card.title}"`,
+          weightMilli: 300,
         });
       }
     }

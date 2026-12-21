@@ -37,15 +37,10 @@ import {
   syncWorldAndPersist,
 } from '../vaultSession.mjs';
 
-let cachedMcpInstance = null;
-let cachedWorkspaceDir = '';
+const MAX_HTTP_MCP_SESSIONS = 32;
+const httpMcpSessions = new Map();
 
-function getOrCreateObservatoryMcpServer() {
-  const wsPaths = getActiveWorkspacePaths();
-  if (cachedMcpInstance && cachedWorkspaceDir === wsPaths.dir) {
-    return cachedMcpInstance;
-  }
-
+function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
   const security = createSecurityConfigFromEnv();
   const crucible = new OdinInwardCrucible({
     workspaceDir: wsPaths.dir,
@@ -122,7 +117,8 @@ function getOrCreateObservatoryMcpServer() {
       const nextManifest = loadWorkspaceIntoSession(workspaceId);
       const nextPaths = getActiveWorkspacePaths();
       crucible.rebindWorkspaceDir(nextPaths.dir);
-      cachedWorkspaceDir = nextPaths.dir;
+      const entry = httpMcpSessions.get(sessionKey);
+      if (entry) entry.workspaceDir = nextPaths.dir;
       return nextManifest;
     },
     allocateNextNuid(title, sig) {
@@ -145,7 +141,15 @@ function getOrCreateObservatoryMcpServer() {
     extractCardLid(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
       const filtered = filterCardForObserver(world, card, { observer, role }) ?? card;
-      return extractCognitiveNode(filtered, { links: world.links });
+      const visibleLinks = world.links.filter((l) => {
+        if (l.sourceNuid !== card.nuid && l.targetNuid !== card.nuid) return false;
+        if (role === 'creator') return true;
+        if (l.isSecret) return false;
+        const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
+        const otherRaw = world.cards.get(otherNuid);
+        return Boolean(otherRaw && !otherRaw.deleted && filterCardForObserver(world, otherRaw, { observer, role }));
+      });
+      return extractCognitiveNode(filtered, { links: visibleLinks });
     },
     countVisibleTbds(observer, role) {
       const frontier = rt.state.engine.queries.tbd.frontier({
@@ -168,14 +172,64 @@ function getOrCreateObservatoryMcpServer() {
     },
   };
 
-  cachedWorkspaceDir = wsPaths.dir;
-  cachedMcpInstance = createOdinMcpServer(sessionAdapter);
-  return cachedMcpInstance;
+  return createOdinMcpServer(sessionAdapter);
+}
+
+function getOrCreateObservatoryMcpServer(sessionKey) {
+  const wsPaths = getActiveWorkspacePaths();
+  const existing = httpMcpSessions.get(sessionKey);
+  if (existing && existing.workspaceDir === wsPaths.dir) {
+    existing.lastUsedAt = Date.now();
+    return existing.server;
+  }
+  if (existing) {
+    try {
+      existing.server.close();
+    } catch {
+      // ignore
+    }
+    httpMcpSessions.delete(sessionKey);
+  }
+  if (httpMcpSessions.size >= MAX_HTTP_MCP_SESSIONS) {
+    let oldestKey = null;
+    let oldestTs = Infinity;
+    for (const [k, v] of httpMcpSessions.entries()) {
+      if (v.lastUsedAt < oldestTs) {
+        oldestTs = v.lastUsedAt;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== null) {
+      try {
+        httpMcpSessions.get(oldestKey)?.server.close();
+      } catch {
+        // ignore
+      }
+      httpMcpSessions.delete(oldestKey);
+    }
+  }
+  const server = createObservatoryMcpServerForSession(sessionKey, wsPaths);
+  httpMcpSessions.set(sessionKey, { server, workspaceDir: wsPaths.dir, lastUsedAt: Date.now() });
+  return server;
 }
 
 export async function handleMcpRoutes(req, res, url) {
   if (url.pathname !== '/mcp') return false;
-  const mcpServer = getOrCreateObservatoryMcpServer();
+  const rawSid = req.headers['mcp-session-id'];
+  const sessionKey =
+    typeof rawSid === 'string' && rawSid.trim() ? rawSid.trim() : 'default-http';
+  const mcpServer = getOrCreateObservatoryMcpServer(sessionKey);
   await mcpServer.handleHttp(req, res);
+  if (req.method === 'DELETE') {
+    const entry = httpMcpSessions.get(sessionKey);
+    if (entry) {
+      try {
+        entry.server.close();
+      } catch {
+        // ignore
+      }
+      httpMcpSessions.delete(sessionKey);
+    }
+  }
   return true;
 }

@@ -480,7 +480,7 @@ const SEED_ELEMENTS: RawElementSeed[] = [
     valence: 8,
     polarity: '+',
     activationEnergy: 0.85,
-    catalysts: ['#Regicide', '#Abdicaton', '#Coronation'],
+    catalysts: ['#Regicide', '#Abdication', '#Coronation'],
     inhibitors: ['#CivilWar', '#Anarchy'],
     sensory: ['gold heavy with ancestral blood', 'echoing throne halls', 'carpet worn by kneeling suppliants'],
   },

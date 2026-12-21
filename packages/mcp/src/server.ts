@@ -29,12 +29,8 @@ export const ODIN_MCP_INSTRUCTIONS = [
 
 const READ_ONLY_SAFE_TOOLS = new Set<string>([
   'odin_huginn',
-  'odin_muninn',
   'odin_lorescript',
   'odin_solver',
-  'odin_synthesis',
-  'odin_cortex',
-  'odin_crucible',
   '_odin_ui_snapshot',
 ]);
 
@@ -60,7 +56,7 @@ export function createOdinMcpServer(session: OdinMcpSession): OdinMcpServerInsta
   const toolByName = new Map<string, McpToolDefinition>(allTools.map((t) => [t.name, t]));
 
   const isToolEnabled = (t: McpToolDefinition): boolean => {
-    if (session.security.readOnly && !READ_ONLY_SAFE_TOOLS.has(t.name)) {
+    if (session.security.readOnly && (!READ_ONLY_SAFE_TOOLS.has(t.name) || t.readOnlyHint !== true)) {
       return false;
     }
     if (t.organGroup === 'app') return true;
@@ -78,7 +74,9 @@ export function createOdinMcpServer(session: OdinMcpSession): OdinMcpServerInsta
     findToolForExecution: (name) => {
       const tool = toolByName.get(name);
       if (!tool) return undefined;
-      if (session.security.readOnly && !READ_ONLY_SAFE_TOOLS.has(tool.name)) return undefined;
+      if (session.security.readOnly && (!READ_ONLY_SAFE_TOOLS.has(tool.name) || tool.readOnlyHint !== true)) {
+        return undefined;
+      }
       // Allow direct execution of specialist tools even before mount_organ if client knows the tool name,
       // while keeping tools/list compact in lite mode!
       return tool;

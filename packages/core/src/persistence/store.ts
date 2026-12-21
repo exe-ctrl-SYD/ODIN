@@ -202,6 +202,9 @@ export type ContainmentAxis =
   | 'compositional'
   | 'scope'
   | 'causal'
+  | 'temporal'
+  | 'epistemic'
+  | 'semantic'
   | 'associative';
 
 export type EdgeDirection = 'forward' | 'reverse' | 'bidirectional';

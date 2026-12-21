@@ -64,7 +64,7 @@ import type {
 } from './situationalCortex';
 import type { ActionRegistry } from '../sim/actionRegistry';
 
-export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence';
+export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence' | 'apply-approved';
 
 export type SleepJobKind =
   | 'build_context'
@@ -180,6 +180,15 @@ export function isProvisionalCoinedCard(card: CoreCardRecord | null | undefined)
 
 function listIndependentSourcesForCard(card: CoreCardRecord): string[] {
   const unique = new Set<string>();
+  const rawIds = String(card.fields?.independent_source_ids ?? '').trim();
+  if (rawIds && !/^\d+$/.test(rawIds)) {
+    for (const part of rawIds.split('|')) {
+      const clean = part.trim();
+      if (clean && !/^\d+$/.test(clean)) {
+        unique.add(canonicalIndependentSourceId(clean, clean));
+      }
+    }
+  }
   const rawInd = String(card.fields?.independent_sources ?? '').trim();
   if (rawInd && !/^\d+$/.test(rawInd)) {
     for (const part of rawInd.split('|')) {
@@ -196,6 +205,44 @@ function listIndependentSourcesForCard(card: CoreCardRecord): string[] {
     }
   }
   return Array.from(unique);
+}
+
+function buildIndependentSourceFields(
+  card: CoreCardRecord,
+  count: number,
+  sourceIds: readonly string[],
+): Record<string, string> {
+  const rawInd = String(card.fields?.independent_sources ?? '').trim();
+  const rawIds = String(card.fields?.independent_source_ids ?? '').trim();
+  const preserveIdentityList = Boolean(
+    (rawInd && !/^\d+$/.test(rawInd)) || (rawIds && !/^\d+$/.test(rawIds)),
+  );
+  if (!preserveIdentityList) {
+    return { independent_sources: String(count) };
+  }
+  const uniqueIds = new Set<string>();
+  for (const rawField of [rawIds, rawInd]) {
+    if (rawField && !/^\d+$/.test(rawField)) {
+      for (const part of rawField.split('|')) {
+        const clean = part.trim();
+        if (clean && !/^\d+$/.test(clean)) {
+          uniqueIds.add(canonicalIndependentSourceId(clean, clean));
+        }
+      }
+    }
+  }
+  for (const s of sourceIds) {
+    const clean = String(s ?? '').trim();
+    if (clean && !/^\d+$/.test(clean)) {
+      uniqueIds.add(canonicalIndependentSourceId(clean, clean));
+    }
+  }
+  const idList = Array.from(uniqueIds).join('|');
+  return {
+    independent_sources: idList || rawInd,
+    independent_source_count: String(count),
+    ...(idList ? { independent_source_ids: idList } : {}),
+  };
 }
 
 export function countsAsCanonSupport(card: CoreCardRecord | null | undefined): boolean {
@@ -280,6 +327,7 @@ export interface SleepCycleStepInput {
   arena?: FactArena;
   beliefLedger?: BeliefLedger;
   commitPolicy?: SleepCycleCommitPolicy;
+  approvedProposalIds?: readonly string[];
   maxActionsPerCycle?: number;
   highConfidenceThreshold?: number;
   caps?: Partial<SleepCycleCapConfig>;
@@ -2129,7 +2177,13 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     };
   }
 
-  const canApply = commitPolicy === 'auto-high-confidence';
+  const approvedProposalSet =
+    input.approvedProposalIds && input.approvedProposalIds.length > 0
+      ? new Set(input.approvedProposalIds)
+      : null;
+  const canApply =
+    commitPolicy === 'auto-high-confidence' ||
+    (commitPolicy === 'apply-approved' && approvedProposalSet !== null);
   const batchId = canApply ? (input.batchId ?? `sleep-${world.tick}-${cycleNumber}`) : null;
   let remainingBudget = actionBudget;
   let appliedCount = 0;
@@ -2324,7 +2378,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       return false;
     }
     let executed = false;
-    if (canApply && p.safeToAutoApply && remainingBudget > 0) {
+    const isExplicitlyApproved = Boolean(approvedProposalSet && approvedProposalSet.has(p.id));
+    const allowedByPolicy =
+      commitPolicy === 'apply-approved'
+        ? isExplicitlyApproved
+        : canApply && p.safeToAutoApply;
+    if (allowedByPolicy && remainingBudget > 0) {
       executed = executor();
       if (executed) {
         remainingBudget -= 1;
@@ -3568,7 +3627,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
                   provisional_coined: 'false',
                   provisional_promoted: 'true',
                   confidence_milli: String(promotedConf),
-                  independent_sources: String(indSources.length),
+                  ...buildIndependentSourceFields(freshCard, indSources.length, indSources),
                 },
               },
             });
@@ -3670,6 +3729,10 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       ledgerBelief && ledgerBelief.observations.length > 0
         ? ledgerBelief.independentSourceCount
         : uniqueDocs.length;
+    let resolvedSourceIds: string[] =
+      ledgerBelief && ledgerBelief.observations.length > 0
+        ? [...ledgerBelief.supportingSources]
+        : listIndependentSourcesForCard(freshCard);
     let direction: 'up' | 'down' | 'none' = 'none';
     let rationale = '';
     let corroboratedNonModel = false;
@@ -3737,6 +3800,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       const combined = combineSourceEvidence(observations);
       nextTier = combined.dominantTier;
       independentCount = combined.independentSourceCount;
+      resolvedSourceIds = [...combined.supportingSources];
       corroboratedNonModel = Boolean(
         combined.hasNonModelSupport &&
         nextTier !== 'rumor' &&
@@ -3882,7 +3946,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
               confidence_milli: String(nextConf),
               status: nextStatus,
               source_tier: nextTier,
-              independent_sources: String(independentCount),
+              ...buildIndependentSourceFields(freshCard, independentCount, resolvedSourceIds),
               sleep_confidence_log: nextLog,
               ...(answerRevision ? { answer_value: answerRevision.value } : {}),
               ...(nextStatus === 'disputed' ? { contradiction_flag: 'true' } : {}),

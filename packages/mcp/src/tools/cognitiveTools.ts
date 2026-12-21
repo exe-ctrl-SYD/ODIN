@@ -1,6 +1,9 @@
 // @target: /packages/mcp/src/tools/cognitiveTools.ts | @lang: typescript | @theory: Symbolic Co-Processors, Dialectical Synthesis & Inward Crucible
 // @intent: Implement Odin MCP tools #8-#11 (odin_solver, odin_synthesis, odin_cortex, odin_crucible) plus Zero-Token Hlidskjalf App-Only tools (_odin_ui_snapshot, _odin_ui_action).
 
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   BdiAgentRuntime,
@@ -55,6 +58,7 @@ interface StagedSleepReview {
   linkCount: number;
   liveCardCount: number;
   proposalCount: number;
+  approvedProposalIds: string[];
   summaries: string[];
   sinceChangeCursor: number;
   incremental: boolean;
@@ -62,6 +66,54 @@ interface StagedSleepReview {
 }
 
 const stagedSleepBySession = new WeakMap<OdinMcpSession, StagedSleepReview>();
+
+function getStagedSleepPath(session: OdinMcpSession): string {
+  return path.join(session.getWorkspacePaths().dir, 'odin-staged-sleep.json');
+}
+
+function saveStagedSleep(session: OdinMcpSession, review: StagedSleepReview): void {
+  stagedSleepBySession.set(session, review);
+  const p = getStagedSleepPath(session);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(review, null, 2), 'utf8');
+}
+
+function loadStagedSleep(session: OdinMcpSession): StagedSleepReview | null {
+  const mem = stagedSleepBySession.get(session);
+  if (mem) return mem;
+  const p = getStagedSleepPath(session);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as StagedSleepReview;
+    if (raw && Array.isArray(raw.approvedProposalIds) && Array.isArray(raw.summaries)) {
+      stagedSleepBySession.set(session, raw);
+      return raw;
+    }
+  } catch {
+    // ignore corrupt staging file
+  }
+  return null;
+}
+
+function clearStagedSleep(session: OdinMcpSession): void {
+  stagedSleepBySession.delete(session);
+  const p = getStagedSleepPath(session);
+  try {
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeExcerptForDedup(excerpt: string | undefined): string {
+  return String(excerpt ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const KNOWN_TRUST_TIERS = new Set(['peer-reviewed', 'textbook', 'report', 'user-note', 'rumor', 'model']);
 
 function liveCardCount(session: OdinMcpSession): number {
   let count = 0;
@@ -179,6 +231,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     channel: z.enum(['tbd_uncertainty', 'causal_risk', 'attention']).optional(),
     iterations: z.number().int().min(1).max(256).optional(),
     limit: z.number().int().min(1).max(25).optional(),
+    mctsActions: z.array(z.record(z.unknown())).optional(),
+    mctsGoal: z.record(z.unknown()).optional(),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
   });
@@ -491,13 +545,32 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       const symbols = new CognitiveSymbolTable();
       const arena = new FactArena({ symbols });
       loadWorldIntoArena(world, arena);
+      const suppliedActions = (args.mctsActions ?? []).map((a) => ({
+        id: String(a.id ?? ''),
+        cost: Number(a.cost ?? 1),
+        preconditions: (Array.isArray(a.preconditions) ? a.preconditions : []) as never,
+        effects: (Array.isArray(a.effects) ? a.effects : []) as never,
+      }));
+      const rawGoalFacts = args.mctsGoal && Array.isArray(args.mctsGoal.desiredFacts) ? args.mctsGoal.desiredFacts : [];
+      const suppliedGoal = {
+        id: typeof args.mctsGoal?.id === 'string' && args.mctsGoal.id.trim() ? args.mctsGoal.id : 'mcp-mcts-goal',
+        desiredFacts: rawGoalFacts,
+      };
+      if (suppliedActions.length === 0 || suppliedGoal.desiredFacts.length === 0) {
+        const emptyMcts = { ok: false, iterationsRun: 0, bestSequence: [], reason: 'missing_mcts_spec' };
+        return makeToolResult(
+          '@LORE_CONTEXT 1\n// MCTS did not run (missing_mcts_spec). iterations=0. Provide non-empty mctsActions and mctsGoal.desiredFacts.',
+          { ok: false, action: 'mcts_search', error: 'missing_mcts_spec', mcts: emptyMcts },
+          true,
+        );
+      }
       const pool = createMctsTreePool(512);
       const mcts = runMctsSearch({
         arena,
         entityId: 1,
         pool,
-        actions: [],
-        goal: { id: 'mcp-mcts-goal', desiredFacts: [] },
+        actions: suppliedActions,
+        goal: { id: suppliedGoal.id, desiredFacts: suppliedGoal.desiredFacts as never },
         maxIterations: Math.min(128, args.iterations ?? 32),
         seed: 42,
       });
@@ -510,7 +583,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]}`,
+        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]} sequence=${mcts.bestSequence.join(' -> ')}`,
         { ok: true, action: 'mcts_search', mcts },
       );
     },
@@ -562,22 +635,77 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           return makeToolResult('Provide at least one entry in "sources" for weigh_evidence.', { ok: false, error: 'missing_sources' }, true);
         }
 
-        const familyMap = new Map<string, { host: string; count: number; tier: string; stances: Set<string> }>();
-        const evidenceItems = rawSources.map((s) => {
+        // Deduplicate by both canonical host/base ID (stripping #fragment) AND normalized content hash (cross-host mirrors)
+        const parent = rawSources.map((_, i) => i);
+        const findRoot = (i: number): number => {
+          while (parent[i] !== i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+          }
+          return i;
+        };
+        const union = (a: number, b: number): void => {
+          const ra = findRoot(a);
+          const rb = findRoot(b);
+          if (ra !== rb) parent[rb] = ra;
+        };
+
+        const firstByBaseKey = new Map<string, number>();
+        const firstByContentHash = new Map<string, number>();
+        const itemMeta = rawSources.map((s, idx) => {
           const host = extractNormalizedSourceHost(s.sourceId);
-          const resolvedTier = s.trustTier
-            ? inferSourceTrustTier(s.trustTier)
+          const baseKey = host ?? s.sourceId.split('#')[0].trim().toLowerCase();
+          if (baseKey) {
+            const prev = firstByBaseKey.get(baseKey);
+            if (prev !== undefined) union(prev, idx);
+            else firstByBaseKey.set(baseKey, idx);
+          }
+          const normExcerpt = normalizeExcerptForDedup(s.excerpt);
+          const contentHash =
+            normExcerpt.length > 0
+              ? createHash('sha256').update(normExcerpt).digest('hex').slice(0, 16)
+              : null;
+          if (contentHash) {
+            const prev = firstByContentHash.get(contentHash);
+            if (prev !== undefined) union(prev, idx);
+            else firstByContentHash.set(contentHash, idx);
+          }
+
+          const rawTierLow = s.trustTier?.trim().toLowerCase();
+          const resolvedTier = rawTierLow
+            ? KNOWN_TRUST_TIERS.has(rawTierLow)
+              ? (rawTierLow as ReturnType<typeof inferSourceTrustTier>)
+              : inferSourceTrustTier(rawTierLow)
             : resolveQuarantinedSourceTier(s.sourceId).tier;
-          const famKey = host ?? s.sourceId.trim().toLowerCase();
-          const fam = familyMap.get(famKey) ?? { host: famKey, count: 0, tier: resolvedTier, stances: new Set<string>() };
+          return { baseKey, contentHash, resolvedTier };
+        });
+
+        const familyKeyByRoot = new Map<number, string>();
+        const familyMap = new Map<string, { host: string; count: number; tier: string; stances: Set<string>; contentMatched: boolean }>();
+        const evidenceItems = rawSources.map((s, idx) => {
+          const root = findRoot(idx);
+          const meta = itemMeta[idx];
+          let famKey = familyKeyByRoot.get(root);
+          if (!famKey) {
+            famKey = itemMeta[root].baseKey || meta.baseKey || `src-${root}`;
+            familyKeyByRoot.set(root, famKey);
+          }
+          const fam = familyMap.get(famKey) ?? {
+            host: famKey,
+            count: 0,
+            tier: meta.resolvedTier,
+            stances: new Set<string>(),
+            contentMatched: false,
+          };
           fam.count += 1;
+          if (meta.baseKey !== famKey && meta.contentHash) fam.contentMatched = true;
           fam.stances.add(s.polarity);
           familyMap.set(famKey, fam);
 
           return {
             sourceDoc: s.sourceId,
-            independentSourceId: host ?? undefined,
-            tier: resolvedTier,
+            independentSourceId: famKey,
+            tier: meta.resolvedTier,
             stance: (s.polarity === 'supports' ? 'support' : 'contradict') as 'support' | 'contradict',
             value: s.excerpt ?? subject,
           };
@@ -586,7 +714,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const verdict = combineSourceEvidence(evidenceItems);
         const corroborated = verdict.independentSourceCount >= 2 && !verdict.disputed && !verdict.isTbd;
         const familyLines = Array.from(familyMap.values()).map(
-          (f) => `  - family="${f.host}" (submissions=${f.count}, tier=${f.tier}, stance=${Array.from(f.stances).join('/')})`,
+          (f) => `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, tier=${f.tier}, stance=${Array.from(f.stances).join('/')})`,
         );
 
         session.crucible.recordStep({
@@ -1072,7 +1200,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         if (session.security.readOnly) {
           return makeToolResult('[Heimdall Gate] Session is read-only.', { ok: false, error: 'read_only' }, true);
         }
-        const staged = stagedSleepBySession.get(session);
+        const staged = loadStagedSleep(session);
         if (!staged) {
           return makeToolResult(
             'Nothing is staged. Run sleep_step, review the proposals, then accept.',
@@ -1085,7 +1213,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           world.links.length !== staged.linkCount ||
           liveCardCount(session) !== staged.liveCardCount
         ) {
-          stagedSleepBySession.delete(session);
+          clearStagedSleep(session);
           return makeToolResult(
             'The vault changed after this Sleep was staged. Nothing was written. Run sleep_step again.',
             { ok: false, action: 'sleep_accept', error: 'stale_staging' },
@@ -1097,12 +1225,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           worldId: session.getWorldId(),
           lexicon: session.getLexicon(),
           beliefLedger: session.getBeliefLedger(),
-          commitPolicy: 'auto-high-confidence',
+          commitPolicy: 'apply-approved',
+          approvedProposalIds: staged.approvedProposalIds,
           incremental: staged.incremental,
           sinceChangeCursor: staged.sinceChangeCursor,
           maxActionsPerCycle: staged.maxActions,
         });
-        stagedSleepBySession.delete(session);
+        const appliedProposalIds = sleepRes.proposals.filter((p) => p.applied).map((p) => p.id);
+        clearStagedSleep(session);
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
         return makeToolResult(
@@ -1113,6 +1243,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             appliedCount: sleepRes.appliedCount,
             stagedCount: sleepRes.stagedCount,
             batchId: sleepRes.batchId,
+            approvedProposalIds: staged.approvedProposalIds,
+            appliedProposalIds,
             acceptedSummaries: staged.summaries,
           },
         );
@@ -1141,23 +1273,25 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             maxActionsPerCycle: args.maxActions ?? 10,
           });
           lastSleepChangeCursor = sleepRes.incremental?.changeCursorAfter ?? world.changes.length;
-          const summaries = sleepRes.proposals
-            .filter((p) => !p.applied && !p.blockedByImmune)
+          const unappliedProposals = sleepRes.proposals.filter((p) => !p.applied && !p.blockedByImmune);
+          const approvedProposalIds = unappliedProposals.slice(0, args.maxActions ?? 10).map((p) => p.id);
+          const summaries = unappliedProposals
             .slice(0, 12)
             .map((p) => `[${p.job}] ${p.summary}`);
-          if (sleepRes.stagedCount > 0) {
-            stagedSleepBySession.set(session, {
+          if (sleepRes.stagedCount > 0 && approvedProposalIds.length > 0) {
+            saveStagedSleep(session, {
               changeCount: world.changes.length,
               linkCount: world.links.length,
               liveCardCount: liveCardCount(session),
               proposalCount: sleepRes.stagedCount,
+              approvedProposalIds,
               summaries,
               sinceChangeCursor: cursorStart,
               incremental: useIncremental,
               maxActions: args.maxActions ?? 10,
             });
           } else {
-            stagedSleepBySession.delete(session);
+            clearStagedSleep(session);
           }
           const flushed = session.crucible.flushToRefineryV2(world);
           session.persistVault();

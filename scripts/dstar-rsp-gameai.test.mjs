@@ -4,10 +4,13 @@ import test from 'node:test';
 
 import {
   CognitiveSymbolTable,
+  DEFAULT_RSP_CHEMICAL_REACTIONS,
   DStarLitePlanner,
   FactArena,
   HuginnNavigator,
   MuninnMemoryCompiler,
+  RSP_ELEMENTS,
+  RSP_ELEMENT_MAP,
   SmartObjectAffordanceRegistry,
   SquadTacticsBoard,
   evaluateChemicalReactions,
@@ -419,4 +422,74 @@ test('SO-ISMCTS determinization samples consistent observer belief worlds withou
   assert.deepEqual(run1.bestSequence, ['secret_tunnel']);
   assert.deepEqual(run1.bestSequence, run2.bestSequence);
   assert.ok(run1.worldsAgreementMilli > 500);
+});
+
+test('Phase 0.3: RSP elementCatalog typo fix and dangling reference baseline integrity', () => {
+  // 1. Typo '#Abdicaton' must not appear anywhere; '#Abdication' must be present on #Crown
+  for (const el of RSP_ELEMENTS) {
+    const refs = [el.tag, ...(el.catalysts ?? []), ...(el.inhibitors ?? []), ...(el.counterparts ?? [])];
+    for (const ref of refs) {
+      assert.equal(ref.toLowerCase().includes('abdicaton'), false, `Found typo '#Abdicaton' on ${el.tag}`);
+    }
+  }
+  const crown = RSP_ELEMENTS.find((e) => e.tag.toLowerCase() === '#crown');
+  assert.ok(
+    crown?.catalysts?.some((c) => c.toLowerCase() === '#abdication'),
+    '#Crown.catalysts must include #Abdication (case-insensitive)',
+  );
+
+  // 2. Enumerate unique and total dangling references without mutating existing catalog debt
+  const scanElementField = (field) => {
+    const missingUnique = new Set();
+    let missingOccurrences = 0;
+    let totalOccurrences = 0;
+    for (const el of RSP_ELEMENTS) {
+      for (const tag of el[field] ?? []) {
+        totalOccurrences += 1;
+        const key = tag.toLowerCase();
+        if (!RSP_ELEMENT_MAP.has(key)) {
+          missingOccurrences += 1;
+          missingUnique.add(key);
+        }
+      }
+    }
+    return { missingUnique: missingUnique.size, missingOccurrences, totalOccurrences };
+  };
+
+  const rxRpMissing = new Set();
+  let rxRpOccurrences = 0;
+  const rxCiMissing = new Set();
+  let rxCiOccurrences = 0;
+  for (const rule of DEFAULT_RSP_CHEMICAL_REACTIONS) {
+    for (const spec of [...rule.reactants, ...rule.products]) {
+      const key = spec.tag.toLowerCase();
+      if (!RSP_ELEMENT_MAP.has(key)) {
+        rxRpOccurrences += 1;
+        rxRpMissing.add(key);
+      }
+    }
+    for (const tag of [...(rule.catalysts ?? []), ...(rule.inhibitors ?? [])]) {
+      const key = tag.toLowerCase();
+      if (!RSP_ELEMENT_MAP.has(key)) {
+        rxCiOccurrences += 1;
+        rxCiMissing.add(key);
+      }
+    }
+  }
+
+  const report = {
+    catalysts: scanElementField('catalysts'),
+    inhibitors: scanElementField('inhibitors'),
+    counterparts: scanElementField('counterparts'),
+    rxReactantProduct: { missingUnique: rxRpMissing.size, missingOccurrences: rxRpOccurrences },
+    rxCatalystInhibitor: { missingUnique: rxCiMissing.size, missingOccurrences: rxCiOccurrences },
+  };
+  console.log('[Phase 0.3 RSP catalog baseline]', JSON.stringify(report));
+
+  // Baseline ceiling assertions: fail immediately if any new dangling ref/typo is introduced
+  assert.ok(report.catalysts.missingUnique <= 107, `New dangling catalyst tag detected: ${report.catalysts.missingUnique} > 107`);
+  assert.ok(report.inhibitors.missingUnique <= 71, `New dangling inhibitor tag detected: ${report.inhibitors.missingUnique} > 71`);
+  assert.ok(report.counterparts.missingUnique <= 43, `New dangling counterpart tag detected: ${report.counterparts.missingUnique} > 43`);
+  assert.ok(report.rxReactantProduct.missingUnique <= 7, `New dangling reaction reactant/product tag: ${report.rxReactantProduct.missingUnique} > 7`);
+  assert.ok(report.rxCatalystInhibitor.missingUnique <= 24, `New dangling reaction catalyst/inhibitor tag: ${report.rxCatalystInhibitor.missingUnique} > 24`);
 });

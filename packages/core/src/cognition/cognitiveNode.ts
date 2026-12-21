@@ -45,6 +45,9 @@ const AXIS_TO_CODE: Record<ContainmentAxis, number> = {
   scope: 3,
   causal: 4,
   associative: 5,
+  temporal: 6,
+  epistemic: 7,
+  semantic: 8,
 };
 
 const CODE_TO_AXIS: readonly ContainmentAxis[] = [
@@ -54,6 +57,9 @@ const CODE_TO_AXIS: readonly ContainmentAxis[] = [
   'scope',
   'causal',
   'associative',
+  'temporal',
+  'epistemic',
+  'semantic',
 ];
 
 const STATE_TO_CODE: Record<NodeContainmentState, number> = {

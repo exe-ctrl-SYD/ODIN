@@ -86,6 +86,30 @@ export interface OdinCrucibleOptions {
   maxMemoryStaging?: number;
 }
 
+export function maskEntityTextBoundaryAware(
+  text: string,
+  forwardMap: Readonly<Record<string, string>>,
+): string {
+  if (!text) return text;
+  const entries = Object.entries(forwardMap)
+    .filter(([realText, token]) => Boolean(realText) && Boolean(token))
+    .sort((a, b) => b[0].length - a[0].length);
+  if (entries.length === 0) return text;
+
+  const replacementByExact = new Map<string, string>();
+  const patterns: string[] = [];
+  for (const [realText, token] of entries) {
+    if (replacementByExact.has(realText)) continue;
+    replacementByExact.set(realText, token);
+    const escaped = realText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const leadWord = /^[A-Za-z0-9_]/.test(realText);
+    const trailWord = /[A-Za-z0-9_]$/.test(realText);
+    patterns.push(`${leadWord ? '(?<![A-Za-z0-9_])' : ''}${escaped}${trailWord ? '(?![A-Za-z0-9_])' : ''}`);
+  }
+  const combinedRegex = new RegExp(patterns.join('|'), 'g');
+  return text.replace(combinedRegex, (match) => replacementByExact.get(match) ?? match);
+}
+
 export class OdinInwardCrucible {
   private workspaceDir: string;
   private optOut: boolean;
@@ -113,6 +137,33 @@ export class OdinInwardCrucible {
     string,
     { id: string; conceptId: string; statement: string; probabilityMilli: number; createdAt: string }
   >();
+  private nextPredictionSeq = 1;
+
+  private static parsePredictionSeq(predictionId: string): number {
+    const match = /^pred-(\d+)-/.exec(predictionId);
+    return match ? Math.max(0, Number.parseInt(match[1], 10)) : 0;
+  }
+
+  private static extractFlatSidecars(parsed: unknown): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    const stack: unknown[] = [parsed];
+    const seen = new Set<object>();
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (!current || typeof current !== 'object' || Array.isArray(current)) continue;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const record = current as Record<string, unknown>;
+      if (record.sidecars && typeof record.sidecars === 'object' && !Array.isArray(record.sidecars)) {
+        stack.push(record.sidecars);
+      }
+      for (const [key, value] of Object.entries(record)) {
+        if (key === 'warning' || key === 'updatedAt' || key === 'sidecars') continue;
+        out[key] = value;
+      }
+    }
+    return out;
+  }
 
   constructor(options: OdinCrucibleOptions) {
     this.workspaceDir = path.resolve(options.workspaceDir);
@@ -127,6 +178,8 @@ export class OdinInwardCrucible {
   public rebindWorkspaceDir(nextWorkspaceDir: string): void {
     this.workspaceDir = path.resolve(nextWorkspaceDir);
     this.stagedSteps = [];
+    this.pendingPredictions.clear();
+    this.nextPredictionSeq = 1;
     this.loadPersistedConfig();
   }
 
@@ -162,6 +215,14 @@ export class OdinInwardCrucible {
         captureOptIn?: boolean;
         metrics?: Partial<SovereigntyWeaningMetrics>;
         calibrationSamples?: Array<{ statedMilli: number; hit: boolean }>;
+        nextPredictionSeq?: number;
+        pendingPredictions?: Array<{
+          id: string;
+          conceptId: string;
+          statement: string;
+          probabilityMilli: number;
+          createdAt: string;
+        }>;
       };
       if (this.processEnvForcedOptOut || (this.explicitCaptureChoice && this.optOut)) {
         this.optOut = true;
@@ -189,6 +250,35 @@ export class OdinInwardCrucible {
           }
         }
       }
+      let maxSeenSeq = 0;
+      if (Array.isArray(raw.pendingPredictions)) {
+        this.pendingPredictions.clear();
+        for (const p of raw.pendingPredictions) {
+          if (
+            p &&
+            typeof p.id === 'string' &&
+            typeof p.conceptId === 'string' &&
+            typeof p.statement === 'string' &&
+            typeof p.probabilityMilli === 'number' &&
+            typeof p.createdAt === 'string'
+          ) {
+            this.pendingPredictions.set(p.id, {
+              id: p.id,
+              conceptId: p.conceptId,
+              statement: p.statement,
+              probabilityMilli: p.probabilityMilli,
+              createdAt: p.createdAt,
+            });
+            const parsedSeq = OdinInwardCrucible.parsePredictionSeq(p.id);
+            if (parsedSeq > maxSeenSeq) maxSeenSeq = parsedSeq;
+          }
+        }
+      }
+      const loadedSeq =
+        typeof raw.nextPredictionSeq === 'number' && Number.isFinite(raw.nextPredictionSeq)
+          ? Math.floor(raw.nextPredictionSeq)
+          : 1;
+      this.nextPredictionSeq = Math.max(1, loadedSeq, maxSeenSeq + 1);
     } catch {
       // keep safe defaults
     }
@@ -211,6 +301,8 @@ export class OdinInwardCrucible {
             metrics: this.metrics,
             calibration: this.calibrationTally.getSnapshot(),
             calibrationSamples: this.persistedCalibrationSamples.slice(-250),
+            nextPredictionSeq: this.nextPredictionSeq,
+            pendingPredictions: Array.from(this.pendingPredictions.values()),
           },
           null,
           2,
@@ -309,7 +401,9 @@ export class OdinInwardCrucible {
     probabilityMilli: number;
   }): { predictionId: string; probabilityMilli: number } {
     const cleanProb = Math.max(0, Math.min(1000, Math.round(input.probabilityMilli)));
-    const predictionId = `pred-${this.pendingPredictions.size + 1}-${cleanProb}`;
+    const seq = this.nextPredictionSeq;
+    this.nextPredictionSeq += 1;
+    const predictionId = `pred-${seq}-${cleanProb}`;
     this.pendingPredictions.set(predictionId, {
       id: predictionId,
       conceptId: input.conceptId.trim() || 'CONCEPT:general.01',
@@ -317,6 +411,7 @@ export class OdinInwardCrucible {
       probabilityMilli: cleanProb,
       createdAt: new Date().toISOString(),
     });
+    this.savePersistedConfig();
     return { predictionId, probabilityMilli: cleanProb };
   }
 
@@ -527,18 +622,15 @@ export class OdinInwardCrucible {
       fs.appendFileSync(this.maskedTrainPath, lines, 'utf8');
     }
 
-    const allForwardMaps = Object.values(exported.sidecarByMaskMapId).map((s) => s.forwardMap);
-    const maskFreeText = (txt: string): string => {
-      let out = txt;
-      for (const fmap of allForwardMaps) {
-        for (const [realText, token] of Object.entries(fmap)) {
-          if (realText && out.includes(realText)) {
-            out = out.split(realText).join(token);
-          }
+    const mergedForwardMap: Record<string, string> = {};
+    for (const sidecar of Object.values(exported.sidecarByMaskMapId)) {
+      for (const [realText, token] of Object.entries(sidecar.forwardMap)) {
+        if (realText && !Object.prototype.hasOwnProperty.call(mergedForwardMap, realText)) {
+          mergedForwardMap[realText] = token;
         }
       }
-      return out;
-    };
+    }
+    const maskFreeText = (txt: string): string => maskEntityTextBoundaryAware(txt, mergedForwardMap);
 
     if (dpoPairs.length > 0) {
       const maskedPairs = dpoPairs.map((p) => ({
@@ -554,7 +646,9 @@ export class OdinInwardCrucible {
       let existingSidecars: Record<string, unknown> = {};
       if (fs.existsSync(this.sidecarPath)) {
         try {
-          existingSidecars = JSON.parse(fs.readFileSync(this.sidecarPath, 'utf8')) as Record<string, unknown>;
+          existingSidecars = OdinInwardCrucible.extractFlatSidecars(
+            JSON.parse(fs.readFileSync(this.sidecarPath, 'utf8')),
+          );
         } catch {
           existingSidecars = {};
         }

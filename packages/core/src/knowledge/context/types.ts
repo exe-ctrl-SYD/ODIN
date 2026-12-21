@@ -34,7 +34,7 @@ export interface LoreContextEdge {
   relation: string;
   target: string;
   direction: 'forward' | 'reverse' | 'bidirectional';
-  axis?: 'spatial' | 'taxonomic' | 'compositional' | 'scope' | 'causal' | 'associative';
+  axis?: 'spatial' | 'taxonomic' | 'compositional' | 'scope' | 'causal' | 'temporal' | 'epistemic' | 'semantic' | 'associative';
 }
 
 export interface LoreSimulationState {

@@ -11,6 +11,7 @@ import test from 'node:test';
 
 import {
   HLIDSKJALF_UI_URI,
+  OdinInwardCrucible,
   createHeadlessOdinSession,
   createOdinMcpServer,
 } from '../packages/mcp/dist/index.js';
@@ -838,5 +839,187 @@ test('First Test-Drive Report Regressions: traversal, text replies, source-famil
   } finally {
     mcp.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 0.1: Crucible prediction IDs remain monotonic across scoring and restart', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-p01-pred-'));
+  try {
+    const crucible1 = new OdinInwardCrucible({
+      workspaceDir: tmpDir,
+      initialOptOut: true,
+      explicitCaptureChoice: true,
+    });
+    const p1 = crucible1.registerPrediction({ conceptId: 'CONCEPT:a', statement: 'First claim', probabilityMilli: 700 });
+    const p2 = crucible1.registerPrediction({ conceptId: 'CONCEPT:b', statement: 'Second claim', probabilityMilli: 700 });
+    assert.notEqual(p1.predictionId, p2.predictionId);
+
+    const scored1 = crucible1.scorePredictionOutcome({ predictionId: p1.predictionId, outcome: true });
+    assert.equal(scored1.found, true);
+
+    const p3 = crucible1.registerPrediction({ conceptId: 'CONCEPT:c', statement: 'Third claim', probabilityMilli: 700 });
+    assert.equal(new Set([p1.predictionId, p2.predictionId, p3.predictionId]).size, 3);
+
+    // Simulate process restart / reload from persisted config
+    const crucible2 = new OdinInwardCrucible({
+      workspaceDir: tmpDir,
+      initialOptOut: true,
+      explicitCaptureChoice: true,
+    });
+    const p4 = crucible2.registerPrediction({ conceptId: 'CONCEPT:d', statement: 'Fourth claim', probabilityMilli: 700 });
+    assert.equal(new Set([p1.predictionId, p2.predictionId, p3.predictionId, p4.predictionId]).size, 4);
+
+    // Ensure pred-2 remained intact and scorable after scoring pred-1, creating pred-3, and restarting
+    const scored2 = crucible2.scorePredictionOutcome({ predictionId: p2.predictionId, outcome: false });
+    assert.equal(scored2.found, true);
+    assert.equal(scored2.totalScored, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 0.2: Crucible repeat flushes keep sidecars flat without sidecars.sidecars nesting', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-p02-sidecar-'));
+  const session = createHeadlessOdinSession({
+    dataRootDir: tmpDir,
+    security: {
+      maxRole: 'creator',
+      defaultObserver: 'creator:syd',
+      readOnly: false,
+      profile: 'full',
+      crucibleOptOut: false,
+    },
+  });
+  try {
+    const world = session.getWorld();
+    const nuid = 'ODIN-PER-P02-TEST';
+    world.cards.set(nuid, {
+      nuid,
+      title: 'Elena Vance',
+      type: 'character',
+      sig: 'PER',
+      content: 'Public dossier for Elena Vance.',
+      fields: {},
+      tags: ['public'],
+    });
+    for (let i = 1; i <= 3; i += 1) {
+      session.crucible.recordStep({
+        tool: 'odin_huginn',
+        action: 'lid',
+        observer: 'creator:syd',
+        role: 'creator',
+        deterministicOrganSolved: true,
+        sourceText: `Inspect Elena Vance pass ${i}`,
+        targetLoreScriptV5: `@QUERY:lid("Elena Vance")`,
+        citedNuids: [nuid],
+        tbdBefore: 0,
+        tbdAfter: 0,
+        rejectReason: 'none',
+      });
+      const res = session.crucible.flushToRefineryV2(world);
+      assert.equal(res.ok, true);
+      assert.ok(res.localSidecarPath);
+      assert.equal(fs.existsSync(res.localSidecarPath), true);
+      const parsed = JSON.parse(fs.readFileSync(res.localSidecarPath, 'utf8'));
+      assert.equal(typeof parsed.sidecars, 'object');
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed.sidecars, 'sidecars'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed.sidecars, 'warning'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed.sidecars, 'updatedAt'), false);
+      assert.ok(Object.keys(parsed.sidecars).length >= 1);
+    }
+  } finally {
+    session.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 0.4: --read-only mode exposes and allows only readOnlyHint===true tools', async () => {
+  for (const profile of ['lite', 'full']) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `odin-p04-ro-${profile}-`));
+    const session = createHeadlessOdinSession({
+      dataRootDir: tmpDir,
+      security: {
+        maxRole: 'player',
+        defaultObserver: 'player:ro-test',
+        readOnly: true,
+        profile,
+        crucibleOptOut: true,
+      },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const listRes = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const tools = listRes.result.tools;
+      assert.ok(tools.length >= 1);
+      for (const tool of tools) {
+        assert.equal(
+          tool.annotations?.readOnlyHint,
+          true,
+          `Tool ${tool.name} in ${profile} --read-only must have annotations.readOnlyHint === true`,
+        );
+      }
+      const names = tools.map((t) => t.name);
+      for (const banned of ['odin_muninn', 'odin_synthesis', 'odin_cortex', 'odin_crucible', 'odin_mimir', 'odin_valkyrie', '_odin_ui_action']) {
+        assert.equal(names.includes(banned), false, `${banned} must not be exposed in ${profile} --read-only mode`);
+      }
+
+      const callMuninn = await mcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'odin_muninn', arguments: { action: 'recall', query: 'anything' } },
+      });
+      assert.ok(callMuninn.error || callMuninn.result?.isError, 'odin_muninn must be blocked in read-only mode');
+
+      const callCrucible = await mcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'odin_crucible', arguments: { action: 'weaning_gauge' } },
+      });
+      assert.ok(callCrucible.error || callCrucible.result?.isError, 'odin_crucible must be blocked in read-only mode');
+    } finally {
+      mcp.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Phase 0.5: MCP tools/list schema token-budget checks for full, lite, and lite --read-only', async () => {
+  const cases = [
+    { label: 'full', profile: 'full', readOnly: false, expectedCount: 13, maxChars: 22500, maxTokens: 5625 },
+    { label: 'lite', profile: 'lite', readOnly: false, expectedCount: 6, maxChars: 10800, maxTokens: 2700 },
+    { label: 'lite --read-only', profile: 'lite', readOnly: true, expectedCount: 3, maxChars: 5800, maxTokens: 1450 },
+  ];
+
+  for (const c of cases) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-p05-budget-'));
+    const session = createHeadlessOdinSession({
+      dataRootDir: tmpDir,
+      security: {
+        maxRole: c.readOnly ? 'player' : 'creator',
+        defaultObserver: c.readOnly ? 'player:eval' : 'creator:syd',
+        readOnly: c.readOnly,
+        profile: c.profile,
+        crucibleOptOut: true,
+      },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const listRes = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const tools = listRes.result.tools;
+      const json = JSON.stringify(tools);
+      const chars = json.length;
+      const estTokens = Math.ceil(chars / 4);
+      console.log(
+        `[Phase 0.5 budget] ${c.label}: tools=${tools.length} chars=${chars} estTokens=${estTokens} (ceiling ${c.maxChars} chars / ${c.maxTokens} tok)`,
+      );
+      assert.equal(tools.length, c.expectedCount, `${c.label} tool count drifted`);
+      assert.ok(chars <= c.maxChars, `${c.label} tools/list chars ${chars} exceeded ceiling ${c.maxChars}`);
+      assert.ok(estTokens <= c.maxTokens, `${c.label} tools/list estTokens ${estTokens} exceeded ceiling ${c.maxTokens}`);
+    } finally {
+      mcp.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 });

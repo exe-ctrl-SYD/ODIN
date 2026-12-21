@@ -172,7 +172,7 @@ export function resolveEffectiveObserver(
   };
 }
 
-/** Stdio may attach to a live Observatory whether or not training capture is on. */
+/** Stdio may attach to a live Observatory whether or not training capture is on (including lite creator clients). */
 export function canAttachObservatoryMcpBridge(
   security: McpSecurityConfig,
   headlessOnly: boolean,
@@ -181,7 +181,7 @@ export function canAttachObservatoryMcpBridge(
     !headlessOnly &&
     security.maxRole === 'creator' &&
     !security.readOnly &&
-    security.profile === 'full'
+    (security.profile === 'full' || security.profile === 'lite')
   );
 }
 

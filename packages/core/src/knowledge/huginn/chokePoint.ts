@@ -420,7 +420,24 @@ export function evaluateEpistemicAccess(
     sources.push(source);
   };
 
-  // 1. Shared place (co-location)
+  // 1. Public open-card baseline for external player observers (non-restricted cards stay readable with field-level masking)
+  if (ctx.role === 'player' && !observerCard && sealedAncestors.length === 0) {
+    const selfClearance = subjectCard.boundary?.clearance ?? 'public';
+    const hasRestrictedTag =
+      Array.isArray(subjectCard.tags) &&
+      subjectCard.tags.some((t) => /^(?:secret|private|sealed|author-only)$/i.test(String(t).trim()));
+    const isSelfRestricted =
+      isCardBoundarySealed(subjectCard, world.settings.shadowEnabled) ||
+      selfClearance === 'author-only' ||
+      selfClearance === 'hidden' ||
+      selfClearance === 'known-to-related' ||
+      hasRestrictedTag;
+    if (!isSelfRestricted) {
+      promote('public', 'public_open_card');
+    }
+  }
+
+  // 2. Shared place (co-location)
   if (observerCard) {
     const obsPlace = normId(observerCard.parentPlaceNuid);
     const subjPlace = normId(subjectCard.parentPlaceNuid);

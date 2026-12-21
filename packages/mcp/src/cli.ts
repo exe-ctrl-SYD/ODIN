@@ -127,10 +127,27 @@ function postLoopbackMcpJson(
   });
 }
 
+function extractJsonRpcRequestId(rawLine: string): { hasId: boolean; id: string | number | null } {
+  try {
+    const parsed = JSON.parse(rawLine) as { id?: unknown };
+    if (parsed && typeof parsed === 'object' && Object.prototype.hasOwnProperty.call(parsed, 'id') && parsed.id !== undefined) {
+      const id = parsed.id;
+      if (id === null || typeof id === 'string' || typeof id === 'number') {
+        return { hasId: true, id: id as string | number | null };
+      }
+    }
+    return { hasId: false, id: null };
+  } catch {
+    return { hasId: true, id: null };
+  }
+}
+
 async function probeLiveObservatoryMcp(port: number): Promise<{ online: boolean; workspaceId?: string }> {
   try {
+    const envMs = Number(process.env.ODIN_MCP_PROBE_TIMEOUT_MS);
+    const timeoutMs = Number.isFinite(envMs) && envMs > 0 ? Math.max(350, Math.min(10000, envMs)) : 1500;
     const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 'probe-1', method: 'ping' });
-    const res = await postLoopbackMcpJson(port, pingBody, 'stdio-probe', 350);
+    const res = await postLoopbackMcpJson(port, pingBody, 'stdio-probe', timeoutMs);
     if (res.statusCode === 200) {
       const wsHeader = res.headers['x-odin-workspace-id'];
       const workspaceId = typeof wsHeader === 'string' ? wsHeader.trim() : undefined;
@@ -166,6 +183,7 @@ async function main(): Promise<void> {
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('Content-Length:')) return;
+        const reqMeta = extractJsonRpcRequestId(trimmed);
         void postLoopbackMcpJson(parsed.port, trimmed, bridgeSessionId, 30000)
           .then((res) => {
             const hdrSid = res.headers['mcp-session-id'];
@@ -175,11 +193,12 @@ async function main(): Promise<void> {
             }
           })
           .catch((err: unknown) => {
+            if (!reqMeta.hasId) return;
             const msg = err instanceof Error ? err.message : String(err);
             process.stdout.write(
               `${JSON.stringify({
                 jsonrpc: '2.0',
-                id: null,
+                id: reqMeta.id,
                 error: { code: -32603, message: `Observatory bridge error: ${msg}` },
               })}\n`,
             );

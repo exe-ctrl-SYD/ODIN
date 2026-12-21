@@ -119,15 +119,16 @@ const VALID_AXES = new Set<ContainmentAxis>([
   'compositional',
   'scope',
   'causal',
+  'temporal',
+  'epistemic',
+  'semantic',
   'associative',
 ]);
 
 export function normalizeMcpAxis(raw: string | undefined, relation = 'related_to'): ContainmentAxis {
   const low = String(raw ?? '').trim().toLowerCase();
-  if (VALID_AXES.has(low as ContainmentAxis)) return low as ContainmentAxis;
   if (low === 'composition') return 'compositional';
-  if (low === 'temporal') return 'causal';
-  if (low === 'epistemic' || low === 'semantic') return 'associative';
+  if (VALID_AXES.has(low as ContainmentAxis)) return low as ContainmentAxis;
   return classifyEdgeVerbToAxis(relation);
 }
 
@@ -166,9 +167,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let wsPaths = resolveWorkspacePaths(dataRootDir, activeWorkspaceId);
   activeWorkspaceId = wsPaths.id;
 
-  let lockHandle: WorkspaceLockHandle | null = options.skipLockfile
-    ? null
-    : acquireWorkspaceLockfile(wsPaths.dir);
+  let lockHandle: WorkspaceLockHandle | null =
+    options.skipLockfile || security.readOnly
+      ? null
+      : acquireWorkspaceLockfile(wsPaths.dir);
 
   let store = createInMemoryStore();
   let journal = new InMemoryJournalStore();
@@ -432,8 +434,16 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView {
     const world = engine.store.getWorld('default');
     const filtered = filterCardForObserver(world, card, { observer, role }) ?? card;
+    const visibleLinks = world.links.filter((l) => {
+      if (l.sourceNuid !== card.nuid && l.targetNuid !== card.nuid) return false;
+      if (role === 'creator') return true;
+      if (l.isSecret) return false;
+      const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
+      const otherRaw = world.cards.get(otherNuid);
+      return Boolean(otherRaw && !otherRaw.deleted && filterCardForObserver(world, otherRaw, { observer, role }));
+    });
     return extractCognitiveNode(filtered, {
-      links: world.links,
+      links: visibleLinks,
     });
   }
 
@@ -475,7 +485,20 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         break;
       }
     }
-    return `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
+    let maxExistingSeq = 0;
+    for (const existingNuid of world.cards.keys()) {
+      const m = /-N(\d+)-/.exec(existingNuid);
+      if (m) {
+        const parsed = Number.parseInt(m[1], 10);
+        if (parsed > maxExistingSeq) maxExistingSeq = parsed;
+      }
+    }
+    if (nuidSeq <= maxExistingSeq) nuidSeq = maxExistingSeq + 1;
+    let fallback = `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
+    while (world.cards.has(fallback)) {
+      fallback = `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
+    }
+    return fallback;
   }
 
   function listWorkspaces(): Array<{ id: string; name: string; active: boolean; dir: string }> {

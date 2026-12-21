@@ -98,6 +98,7 @@ const adjacencyCache = new WeakMap<
   {
     linkCount: number;
     cardCount: number;
+    changeCount: number;
     out: Map<string, CoreLinkRecord[]>;
     inc: Map<string, CoreLinkRecord[]>;
     childrenByParent: Map<string, string[]>;
@@ -106,7 +107,12 @@ const adjacencyCache = new WeakMap<
 
 export function getWorldAdjacencyIndex(world: CoreWorldState) {
   const cached = adjacencyCache.get(world);
-  if (cached && cached.linkCount === world.links.length && cached.cardCount === world.cards.size) {
+  if (
+    cached &&
+    cached.linkCount === world.links.length &&
+    cached.cardCount === world.cards.size &&
+    cached.changeCount === world.changes.length
+  ) {
     return cached;
   }
   const out = new Map<string, CoreLinkRecord[]>();
@@ -142,6 +148,7 @@ export function getWorldAdjacencyIndex(world: CoreWorldState) {
   const built = {
     linkCount: world.links.length,
     cardCount: world.cards.size,
+    changeCount: world.changes.length,
     out,
     inc,
     childrenByParent,
@@ -183,22 +190,28 @@ function formatLidSummaryLine(
   const lidView = session.extractCardLid(card, observer, role);
   const edges: string[] = [];
 
-  for (const l of adj.out.get(card.nuid) ?? []) {
+  const outLinks = adj.out.get(card.nuid) ?? [];
+  const incLinks = adj.inc.get(card.nuid) ?? [];
+  let totalVisibleEdges = 0;
+
+  for (const l of outLinks) {
     if (l.isSecret && role !== 'creator') continue;
     const tgt = getVisibleCardCached(world, l.targetNuid, observer, role, visCache);
     if (tgt) {
-      edges.push(formatDirectionalLinkArrow(card.title, l.relationshipType, tgt.title, l.direction));
+      totalVisibleEdges += 1;
+      if (edges.length < 8) {
+        edges.push(formatDirectionalLinkArrow(card.title, l.relationshipType, tgt.title, l.direction));
+      }
     }
-    if (edges.length >= 8) break;
   }
-  if (edges.length < 8) {
-    for (const l of adj.inc.get(card.nuid) ?? []) {
-      if (l.isSecret && role !== 'creator') continue;
-      const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache);
-      if (src) {
+  for (const l of incLinks) {
+    if (l.isSecret && role !== 'creator') continue;
+    const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache);
+    if (src) {
+      totalVisibleEdges += 1;
+      if (edges.length < 8) {
         edges.push(formatDirectionalLinkArrow(src.title, l.relationshipType, card.title, l.direction));
       }
-      if (edges.length >= 8) break;
     }
   }
 
@@ -209,10 +222,12 @@ function formatLidSummaryLine(
 
   const catLabel = getCardCategoryLabel(card);
   const summary = getCardSummary(card);
+  const summaryDisplay = summary.length > 240 ? `${summary.slice(0, 239)}…` : summary;
+  const overflowSuffix = totalVisibleEdges > edges.length ? ` (+${totalVisibleEdges - edges.length} more)` : '';
   const line = [
     `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}`,
-    ...(summary ? [`  summary: ${summary.slice(0, 180)}`] : []),
-    ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}`] : []),
+    ...(summaryDisplay ? [`  summary: ${summaryDisplay}`] : []),
+    ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}${overflowSuffix}`] : []),
   ].join('\n');
 
   return {
@@ -224,7 +239,8 @@ function formatLidSummaryLine(
       category: catLabel,
       boundaryState,
       tbdCount,
-      summary: summary.slice(0, 240),
+      totalEdges: totalVisibleEdges,
+      summary: summaryDisplay,
       pillars: {
         identity: lidView.identity,
         state: lidView.state,
@@ -272,7 +288,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .optional()
       .describe('Traversal direction filter (default "both" for bfs/path, "outgoing" for children, "incoming" for parents).'),
     depth: z.number().int().min(1).max(8).optional().describe('Max hop depth for bfs/path (1-8).'),
-    limit: z.number().int().min(1).max(100).optional().describe('Max edges/nodes to include in text replies (default 25).'),
+    limit: z.number().int().min(1).max(200).optional().describe('Max edges/nodes to include in text replies (default 25, up to 200).'),
     maxChars: z.number().int().min(128).max(32768).optional().describe('Max characters when opening a Box via action="open".'),
     offsetChars: z.number().int().min(0).optional().describe('Character offset for paging large Box prose.'),
     asObserver: z.string().optional().describe('Optional voluntary step-down observer ID (cannot escalate above server ceiling).'),
@@ -443,7 +459,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (action === 'search') {
         const q = String(args.query ?? args.entity ?? '').trim();
         const match = args.exact ? 'phrase' : 'terms';
-        const hits = engine.queries.card
+        const limit = Math.max(1, Math.min(200, args.limit ?? 25));
+        const allHits = engine.queries.card
           .search({
             worldId,
             query: q || undefined,
@@ -451,13 +468,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             observer: eff.observer,
             role: eff.role,
           })
-          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
-          .slice(0, 12);
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+        const hits = allHits.slice(0, limit);
         const lids = hits.map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
         const quoted = q.length >= 2 && q.startsWith('"') && q.endsWith('"');
         const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
+        const moreNote = allHits.length > hits.length ? ` (showing ${hits.length} of ${allHits.length}; pass limit= up to 200)` : '';
         const text = [
-          `@LORE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s) (pass action="open" for Box prose)`,
+          `@LORE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s)${moreNote} (pass action="open" for Box prose)`,
           ...lids.map((l) => l.line),
         ].join('\n');
         return makeToolResult(text, {
@@ -466,6 +484,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           query: q,
           match,
           count: hits.length,
+          totalMatches: allHits.length,
+          truncated: allHits.length > hits.length,
           lids: lids.map((l) => l.lid),
         });
       }
@@ -1263,6 +1283,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .enum([
         'upsert_card',
         'link',
+        'unlink',
         'set_boundary',
         'undo',
         'changes',
@@ -1270,7 +1291,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'switch_workspace',
         'mount_cartridge',
       ])
-      .describe('Canon persistence, directional linking, boundary sealing, undo batchId, or workspace operation.'),
+      .describe('Canon persistence, directional linking, link retraction/deletion (unlink), boundary sealing, undo batchId, or workspace operation.'),
+    linkId: z.string().optional().describe('Exact link ID to retract/delete when action="unlink".'),
     title: z.string().optional().describe('Card title for upsert_card or source card ref for link.'),
     nuid: z.string().optional().describe('Existing card NUID (optional for upsert_card; resolves by title if omitted).'),
     sig: z.string().optional().describe('Semantic SIG code (e.g. CPT, ENT, LOC, ORG, SYS, TSK).'),
@@ -1657,7 +1679,22 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const direction = normalizeMcpDirection(args.direction);
         const axis = normalizeMcpAxis(args.axis, rel);
         const weightMilli = args.weightMilli ?? 1000;
-        const linkId = `lnk-mcp-${world.links.length + 1}-${src.nuid.slice(-4)}`;
+        let maxLinkSeq = 0;
+        const existingLinkIds = new Set<string>();
+        for (const existing of world.links) {
+          existingLinkIds.add(existing.id);
+          const m = /^lnk-mcp-(\d+)-/.exec(existing.id);
+          if (m) {
+            const n = Number.parseInt(m[1], 10);
+            if (n > maxLinkSeq) maxLinkSeq = n;
+          }
+        }
+        let nextSeq = maxLinkSeq + 1;
+        let linkId = `lnk-mcp-${nextSeq}-${src.nuid.slice(-4)}`;
+        while (existingLinkIds.has(linkId)) {
+          nextSeq += 1;
+          linkId = `lnk-mcp-${nextSeq}-${src.nuid.slice(-4)}`;
+        }
 
         engine.commands.link.create({
           worldId,
@@ -1700,6 +1737,81 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             axis,
             direction,
             weightMilli,
+            batchId,
+          },
+        );
+      }
+
+      if (args.action === 'unlink') {
+        const wantedLinkId = args.linkId?.trim();
+        let matched: CoreLinkRecord[] = [];
+        if (wantedLinkId) {
+          matched = world.links.filter((l) => l.id === wantedLinkId);
+        } else {
+          const srcRef = String(args.title ?? args.nuid ?? '').trim();
+          const tgtRef = String(args.targetEntity ?? '').trim();
+          if (!srcRef || !tgtRef) {
+            return makeToolResult(
+              'Provide either "linkId" or both source ("title"/"nuid") and "targetEntity" for action="unlink".',
+              { ok: false, action: 'unlink', error: 'missing_unlink_selector' },
+              true,
+            );
+          }
+          const src = session.findVisibleCardByRef(srcRef, eff.observer, eff.role);
+          const tgt = session.findVisibleCardByRef(tgtRef, eff.observer, eff.role);
+          if (!src || !tgt) {
+            return makeToolResult(
+              `Cannot unlink "${srcRef}" -> "${tgtRef}": both cards must exist and be visible.`,
+              { ok: false, action: 'unlink', error: 'endpoint_not_found' },
+              true,
+            );
+          }
+          const relFilter = args.relation
+            ? String(args.relation).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_')
+            : null;
+          matched = world.links.filter(
+            (l) =>
+              l.sourceNuid === src.nuid &&
+              l.targetNuid === tgt.nuid &&
+              (!relFilter || l.relationshipType.toLowerCase() === relFilter),
+          );
+        }
+
+        if (matched.length === 0) {
+          return makeToolResult(
+            `No matching link found to retract/delete${wantedLinkId ? ` (linkId="${wantedLinkId}")` : ''}.`,
+            { ok: false, action: 'unlink', error: 'link_not_found' },
+            true,
+          );
+        }
+
+        const removedLinkIds: string[] = [];
+        for (const l of matched) {
+          const ok = engine.commands.link.delete({ worldId, actor, id: l.id, batchId });
+          if (ok) removedLinkIds.push(l.id);
+        }
+        session.persistVault();
+        session.crucible.recordStep({
+          tool: 'odin_mimir',
+          action: 'unlink',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: false,
+          sourceText: `unlink:${removedLinkIds.join(',')}`,
+          targetLoreScriptV5: `// retracted ${removedLinkIds.length} link(s)`,
+          citedNuids: matched.flatMap((l) => [l.sourceNuid, l.targetNuid]),
+          tbdBefore,
+          tbdAfter: tbdBefore,
+          rejectReason: 'none',
+        });
+        rpcCtx.notifyResourceUpdated('odin://vault/summary');
+        return makeToolResult(
+          `@LORE_CONTEXT 1\n// Retracted ${removedLinkIds.length} link(s): ${removedLinkIds.join(', ')} (undoable batchId="${batchId}")`,
+          {
+            ok: true,
+            action: 'unlink',
+            removedCount: removedLinkIds.length,
+            removedLinkIds,
             batchId,
           },
         );
@@ -2739,7 +2851,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
         const runTournamentTask = () => {
           let scopedCardNuids: string[] | undefined;
-          if (world.cards.size > 200) {
+          if (world.cards.size > 200 || args.maxScopeCards !== undefined) {
             const scoped = new Set<string>();
             const adj = getWorldAdjacencyIndex(world);
             const qLow = goalText.toLowerCase();
@@ -2762,6 +2874,29 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             if (scoped.size > 0) scopedCardNuids = Array.from(scoped).slice(0, maxScope);
           }
 
+          const fallbackSourceNuid =
+            (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)?.nuid : undefined) ??
+            scopedCardNuids?.[0] ??
+            engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role }).find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid;
+          const extraCandidates = (args.candidateWrites ?? []).flatMap((cw) => {
+            const targetCard = cw.targetNuid
+              ? session.findVisibleCardByRef(cw.targetNuid, eff.observer, eff.role)
+              : fallbackSourceNuid
+                ? session.findVisibleCardByRef(fallbackSourceNuid, eff.observer, eff.role)
+                : null;
+            const sourceNuid = targetCard?.nuid ?? fallbackSourceNuid;
+            if (!sourceNuid) return [];
+            const subjectTitle = cw.title ?? targetCard?.title ?? cw.branchName;
+            return [{
+              sourceCardNuid: sourceNuid,
+              subjectTitle,
+              objectTitle: targetCard?.title ?? subjectTitle,
+              predicate: cw.branchName.replace(/[^a-zA-Z0-9_]+/g, '_').toLowerCase() || 'supports',
+              reason: cw.summary ?? `Candidate hypothesis: ${cw.branchName}`,
+              polarity: 'positive' as const,
+            }];
+          });
+
           const tourney = runHypothesisTournament(engine, {
             worldId,
             goalText,
@@ -2769,6 +2904,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             role: eff.role,
             lexicon: session.getLexicon(),
             ...(scopedCardNuids ? { scopedCardNuids } : {}),
+            ...(extraCandidates.length > 0 ? { extraCandidates } : {}),
           });
           const topHypothesis = tourney.ranked[0] ?? null;
           session.crucible.recordStep({
