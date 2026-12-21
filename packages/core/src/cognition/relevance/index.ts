@@ -6,3 +6,4 @@ export * from './cmi';
 export * from './informationBottleneck';
 export * from './pearlAce';
 export * from './hybridScorer';
+export * from './echoStateCooling';

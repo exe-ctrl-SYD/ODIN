@@ -10,6 +10,8 @@ import {
   type ImmutablePromiseBook,
 } from '../lorescript/v5/promises';
 import { lookupTag } from '../tags/tagEncyclopedia';
+import type { ConceptHabitOverlay } from './conceptHabitOverlay';
+import type { EchoStateReservoir } from './relevance/echoStateCooling';
 import type { YggdrasilLexicalGraph } from './yggdrasilLexicalGraph';
 
 export const CORTEX_CLUE_TOP = 3 as const;
@@ -119,6 +121,8 @@ export interface SituationalSleepSummary {
   readonly wouldHaveChangedCount: number;
   readonly oodSurpriseCount: number;
   readonly stateHash: string;
+  readonly echoCoolingHeatMilli?: number;
+  readonly echoDecayedHabitsCount?: number;
 }
 
 export interface SituationalCortexSnapshot {
@@ -673,7 +677,13 @@ export class SituationalCortex {
    */
   public consolidateSleep(
     reveals: readonly CortexVerifierReveal[],
-    options: { readonly dryRun?: boolean; readonly day?: number; readonly lexicon?: YggdrasilLexicalGraph } = {},
+    options: {
+      readonly dryRun?: boolean;
+      readonly day?: number;
+      readonly lexicon?: YggdrasilLexicalGraph;
+      readonly echoCooling?: EchoStateReservoir;
+      readonly habitOverlay?: ConceptHabitOverlay;
+    } = {},
   ): SituationalSleepSummary {
     const dryRun = Boolean(options.dryRun) || this.frozen;
     if (options.day !== undefined) this.day = Math.trunc(options.day);
@@ -1014,6 +1024,18 @@ export class SituationalCortex {
     this.dayCofire = Object.create(null);
     this.dayUsed.clear();
 
+    let echoCoolingHeatMilli: number | undefined;
+    let echoDecayedHabitsCount: number | undefined;
+    if (options.echoCooling) {
+      if (options.habitOverlay) {
+        const cooled = options.echoCooling.coolHabitOverlay(options.habitOverlay);
+        echoCoolingHeatMilli = cooled.readoutHeatMilli;
+        echoDecayedHabitsCount = cooled.decayedKeys;
+      } else {
+        echoCoolingHeatMilli = options.echoCooling.coolSteps(1);
+      }
+    }
+
     return {
       day: this.day,
       dryRun: false,
@@ -1028,6 +1050,8 @@ export class SituationalCortex {
       wouldHaveChangedCount,
       oodSurpriseCount,
       stateHash: this.stateHash(),
+      ...(echoCoolingHeatMilli !== undefined ? { echoCoolingHeatMilli } : {}),
+      ...(echoDecayedHabitsCount !== undefined ? { echoDecayedHabitsCount } : {}),
     };
   }
 

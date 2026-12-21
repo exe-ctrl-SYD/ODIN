@@ -718,6 +718,35 @@ export class SlimeMoldChunkPager {
     }
   }
 
+  /**
+   * Opt-in Phase 7C Echo State relevance cooling over pinned `Lod2Beacon.heatMilli` entries.
+   * Synchronizes `heatByChunk` without mutating any ROM shards or canon facts.
+   */
+  public coolWithEchoState(
+    reservoir: {
+      coolBeaconList<T extends { readonly chunkId: string; heatMilli: number }>(
+        beacons: readonly T[],
+        turns?: number,
+      ): {
+        readonly cooledCount: number;
+        readonly meanHeatBeforeMilli: number;
+        readonly meanHeatAfterMilli: number;
+      };
+    },
+    turns = 1,
+  ): {
+    readonly cooledCount: number;
+    readonly meanHeatBeforeMilli: number;
+    readonly meanHeatAfterMilli: number;
+  } {
+    const list = Array.from(this.pinnedBeacons.values());
+    const report = reservoir.coolBeaconList(list, turns);
+    for (const b of list) {
+      this.heatByChunk.set(b.chunkId, b.heatMilli);
+    }
+    return report;
+  }
+
   private evictColdestIfNeeded(excludeChunkId: string): void {
     while (this.hotChunks.size >= this.maxHotChunks) {
       let coldestId: string | null = null;

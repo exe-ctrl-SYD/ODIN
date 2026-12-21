@@ -119,6 +119,7 @@
     "./cognition/behavioralControl": "./src/cognition/behavioralControl.ts",
     "./cognition/optics": "./src/cognition/optics.ts",
     "./cognition/relevance": "./src/cognition/relevance/index.ts",
+    "./cognition/relevance/echoStateCooling": "./src/cognition/relevance/echoStateCooling.ts",
     "./knowledge/huginn/chokePoint": "./src/knowledge/huginn/chokePoint.ts"
   },
   "scripts": {
