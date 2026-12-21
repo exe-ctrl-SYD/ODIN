@@ -9,6 +9,7 @@ import {
   normalizeLexicalPos,
   openStream,
   parseLoreContext,
+  type EvidencePacket,
   type LexicalPos,
   type ScoredSlotCandidate,
   type YggdrasilWordProfile,
@@ -78,6 +79,35 @@ function lookupYggdrasilInflection(word: string, kind: 's' | 'ed' | 'ing'): stri
   return null;
 }
 
+const SILENT_H_RE = /^(?:hour(?:ly|s)?|honest(?:ly|y)?|honou?r(?:abl[ey]|ed|s)?|heir(?:ess|loom|s)?)\b/i;
+const CONSONANT_SOUND_VOWEL_RE =
+  /^(?:uni(?:vers|t|on|que|form|corn|lateral|sex|son)|us(?:e[dr]?|eful|age|ual(?:ly)?|er)|utilit|eu(?:ro|log|phem|phor)|one(?:[- ]|$)|once\b)/i;
+
+function indefiniteArticleFor(phrase: string): 'a' | 'an' {
+  const trimmed = phrase.trim();
+  if (!trimmed) return 'a';
+  const firstWord = trimmed.split(/\s+/)[0] ?? '';
+  if (!firstWord) return 'a';
+  if (/^U(?:RL|RI|ID|TF|SB|IX)\b/.test(firstWord)) return 'a';
+  if (/^[AEFHILMNORSX][A-Z0-9-]*$/.test(firstWord) && firstWord.length >= 2) return 'an';
+  if (SILENT_H_RE.test(firstWord)) return 'an';
+  if (CONSONANT_SOUND_VOWEL_RE.test(firstWord)) return 'a';
+  return VOWELS.has(firstWord[0].toLowerCase()) ? 'an' : 'a';
+}
+
+function findMatchingCloseBracket(template: string, openIdx: number): number {
+  let depth = 0;
+  for (let j = openIdx; j < template.length; j += 1) {
+    const c = template[j];
+    if (c === '[') depth += 1;
+    else if (c === ']') {
+      depth -= 1;
+      if (depth === 0) return j;
+    }
+  }
+  return -1;
+}
+
 const MODIFIERS: Record<string, (input: string) => string> = Object.assign(Object.create(null), {
   capitalize(s: string): string {
     return s.length === 0 ? s : s[0].toUpperCase() + s.slice(1);
@@ -94,8 +124,7 @@ const MODIFIERS: Record<string, (input: string) => string> = Object.assign(Objec
   a(s: string): string {
     const trimmed = s.trim();
     if (!trimmed) return trimmed;
-    const first = trimmed[0].toLowerCase();
-    return `${VOWELS.has(first) ? 'an' : 'a'} ${trimmed}`;
+    return `${indefiniteArticleFor(trimmed)} ${trimmed}`;
   },
   s(s: string): string {
     const t = s.trim();
@@ -211,9 +240,9 @@ export function expandTraceryGrammar(
     while (i < template.length) {
       const ch = template[i];
 
-      // Variable action: [key:value] or [key:POP]
+      // Variable action: [key:value] or [key:POP] with balanced nested bracket scanning
       if (ch === '[') {
-        const closeIdx = template.indexOf(']', i + 1);
+        const closeIdx = findMatchingCloseBracket(template, i);
         if (closeIdx > i + 1) {
           const inner = template.slice(i + 1, closeIdx);
           const colonIdx = inner.indexOf(':');
@@ -300,21 +329,35 @@ export function expandTraceryGrammar(
 }
 
 export const DEFAULT_ODIN_TRACERY_GRAMMAR: TraceryGrammar = {
-  cadence_verb: ['locked onto', 'converged on', 'verified', 'synchronized around', 'resolved'],
+  cadence_verb: ['recorded', 'verified', 'evaluated', 'confirmed', 'grounded'],
   assurance: [
-    'with zero hallucinated side effects',
-    'under fail-closed Huginn epistemic scope',
+    'with zero ungrounded side effects',
+    'under Heimdall observer scope',
     'against deterministic integer invariants',
-    'preserving an unbroken cryptographic hash chain',
+    'preserving an unbroken provenance chain',
   ],
   branch_phrase: [
-    'after pruning competing speculative futures down to #branch_id#',
-    'selecting optimal branch #branch_id# (score #branch_score#)',
-    'elevating speculative trajectory #branch_id# into active canon',
+    'on branch #branch_id# (score #branch_score#)',
+    'after selecting branch #branch_id# (score #branch_score#)',
+    'promoting branch #branch_id# into canon',
+  ],
+  register_analytical: [
+    '#actor.capitalize# #cadence_verb# #goal_summary# #branch_phrase#; executed [#plan_chain#] across #node_count# grounded node(s) (#relation_note#) #assurance#.',
+  ],
+  register_concise: [
+    '#focal_label# (#focal_type#): [#plan_chain#] #branch_phrase# across #node_count# node(s).',
+  ],
+  register_audit: [
+    'Audit for #focal_label# (#focal_type#): #cadence_verb# [#plan_chain#] over #relation_note# #branch_phrase# #assurance#.',
+  ],
+  register_exploratory: [
+    'Considering #goal_summary# around #focal_label# (#focal_type#): candidate steps [#plan_chain#] #branch_phrase# cover #relation_note#.',
   ],
   origin: [
-    '#actor.capitalize# #cadence_verb# #goal_summary# #branch_phrase#; executed [#plan_chain#] across #node_count# verified context nodes #assurance#.',
-    'Odin verified #focal_label# (#focal_type#) #branch_phrase#: executed [#plan_chain#] on #relation_note# #assurance#.',
+    '#register_analytical#',
+    '#register_concise#',
+    '#register_audit#',
+    '#register_exploratory#',
   ],
 };
 
@@ -400,7 +443,10 @@ export function buildYggdrasilTraceryGrammar(options: {
 
   for (const s of allSynsets) {
     const clean = s.lemma.replace(/_/g, ' ');
-    if (s.pos in posBuckets && !posBuckets[s.pos].includes(clean)) {
+    const isArchaicIntj =
+      s.pos === 'INTJ' &&
+      (clean.toLowerCase() === 'behold' || s.tags.includes('archaic') || s.tags.includes('legacy'));
+    if (!isArchaicIntj && s.pos in posBuckets && !posBuckets[s.pos].includes(clean)) {
       posBuckets[s.pos].push(clean);
     }
 
@@ -426,11 +472,17 @@ export function buildYggdrasilTraceryGrammar(options: {
     ygg_adp: posBuckets.ADP.length > 0 ? posBuckets.ADP : ['with'],
     ygg_conj: posBuckets.CONJ.length > 0 ? posBuckets.CONJ : ['and'],
     ygg_det: posBuckets.DET.length > 0 ? posBuckets.DET : ['the'],
-    ygg_intj: posBuckets.INTJ.length > 0 ? posBuckets.INTJ : ['behold'],
+    ygg_intj: posBuckets.INTJ.length > 0 ? posBuckets.INTJ : ['note'],
     idea_identity: ['#focus_term.a.capitalize# is a #focus_sig# (#focus_category#) concept under #focus_hypernym#: #focus_gloss#'],
     idea_parts: ['Structurally, #focus_term# comprises #focus_meronyms#.'],
     idea_relation: ['In context, #relation_chain#.'],
-    origin: ['#idea_identity#', '#idea_identity# #idea_parts#'],
+    idea_summary: ['Summary for #focus_term# (#focus_sig#): #focus_gloss#'],
+    origin: [
+      '#idea_identity#',
+      '#idea_identity# #idea_parts#',
+      '#idea_identity# #idea_relation#',
+      '#idea_summary#',
+    ],
   };
 
   for (const [k, pool] of bySig.entries()) {
@@ -487,6 +539,18 @@ export interface ScoredSentenceResult {
   affinityEvidence: Array<{ token: string; sig: string; weight: number }>;
 }
 
+export const SCORED_SENTENCE_THRESHOLDS_MILLI = {
+  nearTopWindowMilli: 125,
+  minSigAffinityMilli: 30,
+  minLeadAdjMilli: 120,
+  minContrastAdjMilli: 300,
+} as const;
+
+function toUnitScoreMilli(score: number): number {
+  if (typeof score !== 'number' || !Number.isFinite(score)) return 0;
+  return Math.max(0, Math.min(1000, Math.round(score * 100)));
+}
+
 function chooseDeterministicallyFromScored(
   candidates: readonly ScoredSlotCandidate[],
   seed: string | number,
@@ -497,8 +561,10 @@ function chooseDeterministicallyFromScored(
   if (viable.length === 0) {
     return { chosen: fallback, score: 0, topAlternatives: [], usedFallback: true };
   }
-  const topScore = viable[0].score;
-  const nearTop = viable.filter((c) => c.score >= topScore - 1.25).slice(0, 3);
+  const topScoreMilli = toUnitScoreMilli(viable[0].score);
+  const nearTop = viable
+    .filter((c) => toUnitScoreMilli(c.score) >= topScoreMilli - SCORED_SENTENCE_THRESHOLDS_MILLI.nearTopWindowMilli)
+    .slice(0, 3);
   const idx =
     nearTop.length === 1
       ? 0
@@ -560,7 +626,9 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
   const targetSig = (
     input.targetSig ||
     (focusProfile?.sig && focusProfile.sig !== 'CPT' ? focusProfile.sig : '') ||
-    (affinities[0]?.score > 0.3 ? affinities[0].sig : '') ||
+    (affinities[0] && toUnitScoreMilli(affinities[0].score) > SCORED_SENTENCE_THRESHOLDS_MILLI.minSigAffinityMilli
+      ? affinities[0].sig
+      : '') ||
     primaryEnt?.sig ||
     'CPT'
   ).toUpperCase();
@@ -612,19 +680,21 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
     limit: 6,
   });
   const pickedAdj = chooseDeterministicallyFromScored(adjCands, seed, 'lead_adj', '');
-  const adjWord = pickedAdj.score > 1.2 ? pickedAdj.chosen : '';
+  const adjWord =
+    toUnitScoreMilli(pickedAdj.score) > SCORED_SENTENCE_THRESHOLDS_MILLI.minLeadAdjMilli
+      ? pickedAdj.chosen
+      : '';
   if (adjWord) {
     recordDecision('lead_adj', 'ADJ', adjWord, pickedAdj.score, 'yggdrasil-scored', pickedAdj.topAlternatives);
   }
 
-  // 2. Grammatical DET agreement ("an" before vowel sound, "a" before consonant sound)
-  const startsVowel = /^[aeiou]/i.test(focusDisplay);
-  const subjectDet = startsVowel ? 'an' : 'a';
+  // 2. Grammatical DET agreement (phonetic "a"/"an" selection)
+  const subjectDet = indefiniteArticleFor(focusDisplay);
   recordDecision('subject_det', 'DET', subjectDet, 1.0, 'grammar-agreement');
   recordDecision('subject_noun', 'NOUN', focusDisplay, 10.0, 'canon-fact');
 
   const secondDeterminantTarget = adjWord || hypernymDisplay;
-  const predDet = /^[aeiou]/i.test(secondDeterminantTarget) ? 'an' : 'a';
+  const predDet = indefiniteArticleFor(secondDeterminantTarget);
   recordDecision('predicate_det', 'DET', predDet, 1.0, 'grammar-agreement');
   recordDecision('hypernym_noun', 'NOUN', hypernymDisplay, 10.0, 'canon-fact');
 
@@ -636,9 +706,10 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       focusTerm: focusLemma,
       contextTokens,
       roleTag: targetSig === 'LOR' ? 'solemn' : 'observational',
+      exclude: ['behold', 'lo', 'hark'],
       limit: 5,
     });
-    const pickedIntj = chooseDeterministicallyFromScored(intjCands, seed, 'interjection', 'behold');
+    const pickedIntj = chooseDeterministicallyFromScored(intjCands, seed, 'interjection', 'note');
     const intjWord = MODIFIERS.capitalize(pickedIntj.chosen);
     recordDecision('interjection', 'INTJ', pickedIntj.chosen, pickedIntj.score, 'yggdrasil-scored', pickedIntj.topAlternatives);
     clauses.push(`${intjWord}!`);
@@ -768,7 +839,10 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
       limit: 5,
     });
     const contrastPick = chooseDeterministicallyFromScored(contrastAdjCands, seed, 'contrast_adj', '');
-    if (contrastPick.chosen && contrastPick.score >= 3.0) {
+    if (
+      contrastPick.chosen &&
+      toUnitScoreMilli(contrastPick.score) >= SCORED_SENTENCE_THRESHOLDS_MILLI.minContrastAdjMilli
+    ) {
       const contrastConjCands = lexicon.scoreCandidateWordsForSlot({
         pos: 'CONJ',
         roleTag: 'contrast',
@@ -1141,24 +1215,6 @@ function normalizeRelationPhrase(raw?: string): string {
   return clean || 'connects to';
 }
 
-function extractCardSourceDocs(card: CuriosityCardRef): string[] {
-  const docs = new Set<string>();
-  const addDoc = (raw: unknown): void => {
-    if (typeof raw !== 'string') return;
-    for (const part of raw.split('|')) {
-      const clean = part.trim().toLowerCase();
-      if (!clean || clean === 'ingest' || clean === 'manual' || clean === 'default') continue;
-      docs.add(clean);
-    }
-  };
-  addDoc(card.sourceDoc);
-  for (const d of card.sourceDocs ?? []) addDoc(d);
-  addDoc(card.fields?.source_doc);
-  addDoc(card.fields?.source_docs);
-  addDoc(card.fields?.source_file);
-  return Array.from(docs);
-}
-
 function escapeRegExpChars(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -1392,4 +1448,178 @@ export function synthesizeCuriosityQuestion(
   }
 
   return fallbackResult('unconnected');
+}
+
+// ── EvidencePacket Realization (Voice / Mouth) ──────────────────────────────
+
+export type RealizeEvidenceRegister = 'analytical' | 'concise' | 'audit' | 'exploratory';
+
+export interface RealizeEvidencePacketOptions {
+  register?: RealizeEvidenceRegister;
+  seed?: string | number;
+  maxFacts?: number;
+  maxSpans?: number;
+  maxHypotheses?: number;
+}
+
+export interface RealizedEvidenceResult {
+  text: string;
+  register: RealizeEvidenceRegister;
+  abstained: boolean;
+  citedFactIds: string[];
+  citedSpanIds: string[];
+  tbdGaps: string[];
+  packetHash: string;
+  usedSymbols: string[];
+}
+
+export const EVIDENCE_REALIZATION_GRAMMAR: TraceryGrammar = {
+  analytical: [
+    'Grounded evidence (#packet_hash#): #facts_clause##spans_clause##hypotheses_clause##gaps_clause#',
+  ],
+  concise: [
+    '#facts_clause##spans_clause##gaps_clause#',
+  ],
+  audit: [
+    'Verification audit (#packet_hash#): #facts_clause##spans_clause##gaps_clause# [stress=#stress_milli#m]',
+  ],
+  exploratory: [
+    'Working synthesis (#packet_hash#): #facts_clause##spans_clause##hypotheses_clause##gaps_clause#',
+  ],
+};
+
+/** Deterministically selects a domain-neutral realization register from RSP modulation telemetry. */
+export function selectRegisterFromRspModulation(packet: EvidencePacket): RealizeEvidenceRegister {
+  const rsp = packet.rspModulation;
+  const sensory = packet.sensoryTelemetry;
+  if (
+    rsp?.shouldTriggerVerificationAudit ||
+    sensory?.shouldTriggerTbdVerification ||
+    (rsp?.equilibriumStressMilli ?? 0) >= 650
+  ) {
+    return 'audit';
+  }
+  if (rsp?.shouldSuppressLowPriorityTbd || (rsp?.directorTensionMilli ?? 0) >= 600) {
+    return 'concise';
+  }
+  if ((rsp?.mctsExplorationMilli ?? 0) >= 600 || packet.hypotheses.length > 0) {
+    return 'exploratory';
+  }
+  return 'analytical';
+}
+
+/**
+ * Realizes a Heimdall-filtered `EvidencePacket` into grounded domain-neutral prose citing exact
+ * `[F1]` facts and `[S:...]` spans while preserving explicit `[TBD]` gaps verbatim.
+ */
+export function realizeEvidencePacket(
+  packet: EvidencePacket,
+  options: RealizeEvidencePacketOptions = {},
+): RealizedEvidenceResult {
+  const register = options.register ?? selectRegisterFromRspModulation(packet);
+  const maxFacts = Math.max(1, Math.min(20, Math.trunc(options.maxFacts ?? 6)));
+  const maxSpans = Math.max(1, Math.min(20, Math.trunc(options.maxSpans ?? 6)));
+  const maxHypotheses = Math.max(0, Math.min(10, Math.trunc(options.maxHypotheses ?? 3)));
+
+  const tbdGapSet = new Set<string>();
+  for (const g of packet.gaps) {
+    const clean = String(g ?? '').trim();
+    if (clean) tbdGapSet.add(clean.includes('[TBD]') ? clean : `[TBD] ${clean}`);
+  }
+  for (const f of packet.facts) {
+    if (f.line.includes('[TBD')) {
+      tbdGapSet.add(`[TBD] unresolved fact in [${f.id}]`);
+    }
+  }
+  for (const s of packet.spans) {
+    if (s.text.includes('[TBD')) {
+      tbdGapSet.add(`[TBD] unresolved marker in [S:${s.id}]`);
+    }
+  }
+  const tbdGaps = Array.from(tbdGapSet);
+
+  if (packet.facts.length === 0 && packet.spans.length === 0) {
+    const gapText = tbdGaps.length > 0 ? ` Gaps: ${tbdGaps.join('; ')}.` : '';
+    return {
+      text: `Insufficient grounded evidence in canon. [TBD]${gapText}`,
+      register,
+      abstained: true,
+      citedFactIds: [],
+      citedSpanIds: [],
+      tbdGaps: tbdGaps.length > 0 ? tbdGaps : ['[TBD] No grounded facts or spans available'],
+      packetHash: packet.packetHash,
+      usedSymbols: ['abstain'],
+    };
+  }
+
+  const cleanLiteralText = (raw: string, maxLen: number): string =>
+    String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+
+  const chosenFacts = packet.facts.slice(0, maxFacts);
+  const chosenSpans = packet.spans.slice(0, maxSpans);
+  const chosenHyps = maxHypotheses > 0 ? packet.hypotheses.slice(0, maxHypotheses) : [];
+
+  const citedFactIds: string[] = [];
+  const citedSpanIdSet = new Set<string>();
+  const factParts: string[] = [];
+  for (const f of chosenFacts) {
+    const factRef = f.id.startsWith('F') ? `[${f.id}]` : `[F:${f.id}]`;
+    citedFactIds.push(f.id);
+    let spanRef = '';
+    if (f.sourceSpanId) {
+      const normalizedSpanId = f.sourceSpanId.startsWith('S:') ? f.sourceSpanId : `S:${f.sourceSpanId}`;
+      spanRef = ` [${normalizedSpanId}]`;
+      citedSpanIdSet.add(f.sourceSpanId);
+    }
+    factParts.push(`${factRef}${spanRef} ${cleanLiteralText(f.line, 180)}`);
+  }
+
+  const spanParts: string[] = [];
+  for (const s of chosenSpans) {
+    const spanTag = s.id.startsWith('S:') ? `[${s.id}]` : `[S:${s.id}]`;
+    citedSpanIdSet.add(s.id);
+    const snippet = cleanLiteralText(s.text, 160);
+    spanParts.push(`${spanTag} "${snippet}"`);
+  }
+
+  const hypParts = chosenHyps.map((h) => `[${h.id}] ${cleanLiteralText(h.line, 140)}`);
+
+  const factsClause = factParts.length > 0 ? `${factParts.join('; ')}. ` : '';
+  const spansClause = spanParts.length > 0 ? `Sources: ${spanParts.join('; ')}. ` : '';
+  const hypothesesClause = hypParts.length > 0 ? `Hypotheses: ${hypParts.join('; ')}. ` : '';
+  const gapsClause = tbdGaps.length > 0 ? `Open gaps: ${tbdGaps.join('; ')}.` : '';
+
+  // Substitute grounded literal clauses AFTER Tracery expansion so [S:...], [F1], [TBD],
+  // and untrusted prose never get interpreted as Tracery [var:val] actions or #rule# calls.
+  const expanded = expandTraceryGrammar(
+    EVIDENCE_REALIZATION_GRAMMAR,
+    register,
+    options.seed ?? packet.packetHash,
+    {
+      packet_hash: packet.packetHash,
+      facts_clause: '__ODIN_FACTS_SLOT__',
+      spans_clause: '__ODIN_SPANS_SLOT__',
+      hypotheses_clause: '__ODIN_HYPS_SLOT__',
+      gaps_clause: '__ODIN_GAPS_SLOT__',
+      stress_milli: String(packet.rspModulation?.equilibriumStressMilli ?? 0),
+    },
+  );
+  const text = expanded.text
+    .replace('__ODIN_FACTS_SLOT__', factsClause)
+    .replace('__ODIN_SPANS_SLOT__', spansClause)
+    .replace('__ODIN_HYPS_SLOT__', hypothesesClause)
+    .replace('__ODIN_GAPS_SLOT__', gapsClause)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return {
+    text,
+    register,
+    abstained: false,
+    citedFactIds,
+    citedSpanIds: Array.from(citedSpanIdSet),
+    tbdGaps,
+    packetHash: packet.packetHash,
+    usedSymbols: expanded.usedSymbols,
+  };
 }

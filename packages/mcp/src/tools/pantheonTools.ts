@@ -8,6 +8,7 @@ import {
   FactArena,
   LORESCRIPT_V5_GBNF_GRAMMAR,
   buildDirectedGraphIndexFromCoreWorld,
+  buildEvidencePacket,
   buildOpCallGbnfGrammar,
   compileAfferentSensoryFrame,
   compileLoreScriptHtnTasks,
@@ -45,6 +46,7 @@ import {
   computeCompressionMetrics,
   estimateTokenCount,
   extractCompoundConceptCandidates,
+  realizeEvidencePacket,
 } from '@workspace/linguistics';
 import {
   brynhildrAuditConcept,
@@ -1083,9 +1085,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 2. ODIN_MUNINN — Token-Budgeted @RUNE_CONTEXT 1 Horizon & Episodic Memory
   const muninnSchema = z.object({
     action: z
-      .enum(['context', 'recall', 'note', 'token_metrics'])
+      .enum(['context', 'recall', 'note', 'token_metrics', 'realize'])
       .default('context')
-      .describe('Compile @RUNE_CONTEXT 1 horizon, recall episodic memories, record an episodic note, or measure token compression.'),
+      .describe('Compile @RUNE_CONTEXT 1, recall/note memory, measure compression, or realize grounded EvidencePacket.'),
     focalEntity: z.string().optional().describe('Focal card title or NUID for @RUNE_CONTEXT 1 assembly or focal token_metrics.'),
     prose: z.string().optional().describe('Raw prose text to measure directly in token_metrics.'),
     query: z.string().optional().describe('Recall query or raw prose text for token_metrics comparison.'),
@@ -1148,6 +1150,30 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           action: 'note',
           recorded,
         });
+      }
+
+      if (args.action === 'realize') {
+        const queryEntities = [args.focalEntity, args.query]
+          .map((s) => String(s ?? '').trim())
+          .filter(Boolean);
+        const packet = buildEvidencePacket(engine, worldId, queryEntities, {
+          observer: eff.observer,
+          role: eff.role,
+          ...(args.maxTokens !== undefined ? { tokenBudget: args.maxTokens } : {}),
+          rspEngine: session.getRspEngine(),
+        });
+        const realized = realizeEvidencePacket(packet, {
+          seed: session.getWorld().tick,
+        });
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Realized EvidencePacket (register=${realized.register}, facts=${realized.citedFactIds.length}, spans=${realized.citedSpanIds.length}, gaps=${realized.tbdGaps.length})\n${realized.text}`,
+          {
+            ok: true,
+            action: 'realize',
+            realized,
+            packet,
+          },
+        );
       }
 
       if (args.action === 'token_metrics' && (args.prose || args.query) && !args.focalEntity) {

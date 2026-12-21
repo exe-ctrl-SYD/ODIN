@@ -2251,7 +2251,9 @@ const SEED_SYNSETS: readonly LexicalSynsetNode[] = [
   mkSeed({ id: 'all.d.01', lemma: 'all', pos: 'DET', gloss: 'Universal collective quantifier encompassing the entire set.', sig: 'CPT', hypernymId: 'specifier.d.01', tags: ['quantifier', 'plural'] }),
 
   mkSeed({ id: 'utterance_cue.i.01', lemma: 'utterance_cue', pos: 'INTJ', gloss: 'Expressive exclamation signaling observational focus, alarm, or stance.', sig: 'CPT', hypernymId: null, tags: ['root', 'interjection'] }),
-  mkSeed({ id: 'behold.i.01', lemma: 'behold', pos: 'INTJ', gloss: 'Formal observational interjection calling attention to an entity or event.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'formal'] }),
+  mkSeed({ id: 'note.i.01', lemma: 'note', pos: 'INTJ', gloss: 'Neutral observational marker calling attention to an evidence-backed point.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'formal', 'neutral'] }),
+  mkSeed({ id: 'notice.i.01', lemma: 'notice', pos: 'INTJ', gloss: 'Domain-neutral alert cue highlighting a notable state or change.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['observational', 'alert', 'neutral'] }),
+  mkSeed({ id: 'behold.i.01', lemma: 'behold', pos: 'INTJ', gloss: 'Archaic observational interjection calling attention to an entity or event.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['archaic', 'legacy'] }),
   mkSeed({ id: 'hark.i.01', lemma: 'hark', pos: 'INTJ', gloss: 'Formal alert interjection directing immediate sensory attention.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['alert', 'formal'] }),
   mkSeed({ id: 'alas.i.01', lemma: 'alas', pos: 'INTJ', gloss: 'Solemn interjection expressing regret, hazard, or loss.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['solemn', 'lament'] }),
   mkSeed({ id: 'bravo.i.01', lemma: 'bravo', pos: 'INTJ', gloss: 'Affirmative interjection applauding achievement or precision.', sig: 'CPT', hypernymId: 'utterance_cue.i.01', tags: ['affirmative', 'praise'] }),
