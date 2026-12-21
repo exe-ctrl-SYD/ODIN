@@ -333,16 +333,21 @@ export interface KineticEvaluationResult {
 }
 
 export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluationResult {
+  const clampEvalPpm = (raw: number): number => {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+    return Math.max(0, Math.min(1_000_000, Math.trunc(raw)));
+  };
   // Merge activeBuffer + coreReservoir by normalized tag so leached tags are never double-counted.
   const mergedByKey: Record<string, RSPTrace> = Object.create(null);
   const mergeList = (list: readonly RSPTrace[]): void => {
     for (const trace of list) {
       const key = normRspTagKey(trace.tag);
+      const safePpm = clampEvalPpm(trace.ppm);
       if (hasOwnRsp(mergedByKey, key)) {
         const existing = mergedByKey[key];
-        existing.ppm = Math.min(1_000_000, existing.ppm + Math.max(0, Math.trunc(trace.ppm)));
+        existing.ppm = Math.min(1_000_000, existing.ppm + safePpm);
       } else {
-        mergedByKey[key] = { ...trace, ppm: Math.min(1_000_000, Math.max(0, Math.trunc(trace.ppm))) };
+        mergedByKey[key] = { ...trace, ppm: safePpm };
       }
     }
   };

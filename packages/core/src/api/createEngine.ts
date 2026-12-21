@@ -269,31 +269,72 @@ export interface ImportCommitResult {
   importedNuids: string[];
 }
 
+const VALID_BOUNDARY_STATES = new Set<NodeContainmentState>([
+  'open',
+  'sealed',
+  'isolated',
+  'breached',
+  'abstract',
+]);
+
+const VALID_CLEARANCE_LEVELS = new Set<FieldVisibility>([
+  'public',
+  'known-to-related',
+  'hidden',
+  'author-only',
+]);
+
 const normalizeFlatBoundaryInput = (
   rawCard: Record<string, unknown>,
   existingBoundary?: CoreNodeBoundary,
 ): { boundary?: CoreNodeBoundary; hadFlat: boolean } => {
-  const hasFlatState =
+  const rawFlatStateExists =
     Object.prototype.hasOwnProperty.call(rawCard, 'boundaryState') &&
-    typeof rawCard.boundaryState === 'string' &&
-    rawCard.boundaryState.trim().length > 0;
-  const hasFlatClearance =
+    rawCard.boundaryState !== undefined;
+  const rawFlatClearanceExists =
     Object.prototype.hasOwnProperty.call(rawCard, 'clearance') &&
-    typeof rawCard.clearance === 'string' &&
-    rawCard.clearance.trim().length > 0;
-  const hadFlat =
-    Object.prototype.hasOwnProperty.call(rawCard, 'boundaryState') ||
-    Object.prototype.hasOwnProperty.call(rawCard, 'clearance');
-  if (!hasFlatState && !hasFlatClearance) {
-    return { hadFlat };
+    rawCard.clearance !== undefined;
+  let validatedFlatState: NodeContainmentState | undefined;
+  if (rawFlatStateExists) {
+    if (typeof rawCard.boundaryState !== 'string') {
+      throw new Error(`Invalid boundaryState "${String(rawCard.boundaryState)}": expected one of ${Array.from(VALID_BOUNDARY_STATES).join(', ')}`);
+    }
+    const trimmedState = rawCard.boundaryState.trim();
+    if (!VALID_BOUNDARY_STATES.has(trimmedState as NodeContainmentState)) {
+      throw new Error(`Invalid boundaryState "${trimmedState}": expected one of ${Array.from(VALID_BOUNDARY_STATES).join(', ')}`);
+    }
+    validatedFlatState = trimmedState as NodeContainmentState;
   }
+  let validatedFlatClearance: FieldVisibility | undefined;
+  if (rawFlatClearanceExists) {
+    if (typeof rawCard.clearance !== 'string') {
+      throw new Error(`Invalid clearance "${String(rawCard.clearance)}": expected one of ${Array.from(VALID_CLEARANCE_LEVELS).join(', ')}`);
+    }
+    const trimmedClearance = rawCard.clearance.trim();
+    if (!VALID_CLEARANCE_LEVELS.has(trimmedClearance as FieldVisibility)) {
+      throw new Error(`Invalid clearance "${trimmedClearance}": expected one of ${Array.from(VALID_CLEARANCE_LEVELS).join(', ')}`);
+    }
+    validatedFlatClearance = trimmedClearance as FieldVisibility;
+  }
+
   const nested =
     rawCard.boundary && typeof rawCard.boundary === 'object'
       ? (rawCard.boundary as CoreNodeBoundary)
       : undefined;
-  const resolvedState = hasFlatState
-    ? (String(rawCard.boundaryState).trim() as NodeContainmentState)
-    : (nested?.state ?? existingBoundary?.state ?? 'open');
+  if (nested?.state !== undefined && !VALID_BOUNDARY_STATES.has(nested.state)) {
+    throw new Error(`Invalid boundary.state "${String(nested.state)}": expected one of ${Array.from(VALID_BOUNDARY_STATES).join(', ')}`);
+  }
+  if (nested?.clearance !== undefined && !VALID_CLEARANCE_LEVELS.has(nested.clearance)) {
+    throw new Error(`Invalid boundary.clearance "${String(nested.clearance)}": expected one of ${Array.from(VALID_CLEARANCE_LEVELS).join(', ')}`);
+  }
+
+  const hadFlat =
+    Object.prototype.hasOwnProperty.call(rawCard, 'boundaryState') ||
+    Object.prototype.hasOwnProperty.call(rawCard, 'clearance');
+  if (!validatedFlatState && !validatedFlatClearance) {
+    return { hadFlat };
+  }
+  const resolvedState = validatedFlatState ?? nested?.state ?? existingBoundary?.state ?? 'open';
   const defaultPerm = resolvedState === 'sealed' || resolvedState === 'isolated' ? 0 : 1000;
   const merged: CoreNodeBoundary = {
     ...(existingBoundary ?? {}),
@@ -303,7 +344,7 @@ const normalizeFlatBoundaryInput = (
     causalPermMilli: nested?.causalPermMilli ?? existingBoundary?.causalPermMilli ?? defaultPerm,
     kineticPermMilli: nested?.kineticPermMilli ?? existingBoundary?.kineticPermMilli ?? defaultPerm,
     physicalPermMilli: nested?.physicalPermMilli ?? existingBoundary?.physicalPermMilli ?? defaultPerm,
-    ...(hasFlatClearance ? { clearance: String(rawCard.clearance).trim() as FieldVisibility } : {}),
+    ...(validatedFlatClearance ? { clearance: validatedFlatClearance } : {}),
   };
   return { boundary: merged, hadFlat: true };
 };

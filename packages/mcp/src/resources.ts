@@ -197,6 +197,7 @@ export function readOdinMcpResource(
     const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
     if (!card) return null;
     const lid = session.extractCardLid(card, eff.observer, eff.role);
+    if (!lid) return null;
     return {
       uri,
       mimeType: 'application/json',

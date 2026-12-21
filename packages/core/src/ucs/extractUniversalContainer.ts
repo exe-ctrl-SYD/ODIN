@@ -28,6 +28,7 @@ import {
   defaultPermsForBoundaryState,
   fromLegacyUniversalContainer,
   normalizePermeabilityToMilli,
+  parseLegacyPermeabilityToMilli,
   type CognitiveNodeEdge,
   type CognitiveNodeFacets,
   type CognitiveNodeGauge,
@@ -798,7 +799,7 @@ export function extractCognitiveNode(
               : 'open';
     boundaryPerms = defaultPermsForBoundaryState(boundaryState);
     if (typeof fields.permeability_rating === 'number') {
-      const m = normalizePermeabilityToMilli(fields.permeability_rating, boundaryPerms.physicalPermMilli);
+      const m = parseLegacyPermeabilityToMilli(fields.permeability_rating, 'percent', boundaryPerms.physicalPermMilli);
       boundaryPerms.physicalPermMilli = m;
       boundaryPerms.kineticPermMilli = m;
     }

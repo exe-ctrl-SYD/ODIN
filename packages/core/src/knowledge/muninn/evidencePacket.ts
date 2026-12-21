@@ -109,7 +109,11 @@ function clampSalienceMilli(val: number): number {
 }
 
 function extractExplicitSalienceMilli(card: CoreCardRecord): number | null {
-  const raw = card.fields?.salienceMilli ?? card.fields?.salience ?? card.fields?.salienceScore;
+  const explicitMilli = card.fields?.salienceMilli;
+  if (typeof explicitMilli === 'number' && Number.isFinite(explicitMilli)) {
+    return clampSalienceMilli(explicitMilli);
+  }
+  const raw = card.fields?.salience ?? card.fields?.salienceScore;
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
   if (raw > 0 && raw <= 1) return clampSalienceMilli(raw * 1000);
   if (raw > 1 && raw <= 10) return clampSalienceMilli(raw * 100);

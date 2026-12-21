@@ -196,16 +196,19 @@ export interface CoreFieldMeta {
   linksTo?: string[];
 }
 
-export type ContainmentAxis =
-  | 'spatial'
-  | 'taxonomic'
-  | 'compositional'
-  | 'scope'
-  | 'causal'
-  | 'temporal'
-  | 'epistemic'
-  | 'semantic'
-  | 'associative';
+export const CONTAINMENT_AXES = [
+  'spatial',
+  'taxonomic',
+  'compositional',
+  'scope',
+  'causal',
+  'temporal',
+  'epistemic',
+  'semantic',
+  'associative',
+] as const;
+
+export type ContainmentAxis = (typeof CONTAINMENT_AXES)[number];
 
 export type EdgeDirection = 'forward' | 'reverse' | 'bidirectional';
 

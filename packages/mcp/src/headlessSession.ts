@@ -30,8 +30,8 @@ import {
   createBeliefLedger,
   createEngine,
   createInMemoryStore,
-  extractCognitiveNode,
   filterCardForObserver,
+  projectCognitiveNodeForObserver,
   generateUID,
   getCategoryForSig,
   getDefaultTemplateForSig,
@@ -99,7 +99,7 @@ export interface OdinMcpSession {
   allocateNextNuid(title: string, sig?: string): string;
   findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null;
   readCardBoxContent(card: CoreCardRecord): string;
-  extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView;
+  extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
@@ -431,20 +431,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return paged ?? card.content ?? '';
   }
 
-  function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView {
+  function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null {
     const world = engine.store.getWorld('default');
-    const filtered = filterCardForObserver(world, card, { observer, role }) ?? card;
-    const visibleLinks = world.links.filter((l) => {
-      if (l.sourceNuid !== card.nuid && l.targetNuid !== card.nuid) return false;
-      if (role === 'creator') return true;
-      if (l.isSecret) return false;
-      const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
-      const otherRaw = world.cards.get(otherNuid);
-      return Boolean(otherRaw && !otherRaw.deleted && filterCardForObserver(world, otherRaw, { observer, role }));
-    });
-    return extractCognitiveNode(filtered, {
-      links: visibleLinks,
-    });
+    return projectCognitiveNodeForObserver(world, card.nuid, { observer, role });
   }
 
   function countVisibleTbds(observer: string, role: ObserverRole): number {

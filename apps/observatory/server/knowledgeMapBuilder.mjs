@@ -1021,7 +1021,7 @@ export function buildKnowledgeMapPayload({
           100,
           Math.min(1000, Math.round(220 + Math.min(400, (n.frequency || 1) * 35) + (n.degree || 0) * 50)),
         );
-        n.antonymTensionScore = eRole === 'dialectical_tension' ? 2.0 : 0;
+        n.antonymTensionScore = eRole === 'dialectical_tension' ? 2000 : 0;
         n.opposingTokens = [];
         n.muninnAnnotation = `${n.sig} ${rMeta.shortLabel} • ${n.summary.slice(0, 72)}`;
         continue;
@@ -1045,7 +1045,7 @@ export function buildKnowledgeMapPayload({
       n.roleLabel = roleProf.roleLabel;
       n.roleShortLabel = rMeta.shortLabel;
       n.salienceScore = roleProf.salienceScore;
-      n.antonymTensionScore = roleProf.antonymTensionScore;
+      n.antonymTensionScore = Math.round((roleProf.antonymTensionScore || 0) * 1000);
       n.opposingTokens = roleProf.opposingTokens;
       n.muninnAnnotation = roleProf.muninnAnnotation;
       if (roleProf.tags.length > (n.tags?.length ?? 0)) {
@@ -1544,7 +1544,7 @@ export function buildKnowledgeMapPayload({
         whisperSummaries: [],
         degree: (st.focalNodes?.length ?? 0),
         salienceScore: 650,
-        antonymTensionScore: st.kind === 'dialectical_tension' ? 2.2 : 0,
+        antonymTensionScore: st.kind === 'dialectical_tension' ? 2200 : 0,
         opposingTokens: st.tensionTokens ?? [],
         muninnAnnotation: `${sMeta.sig} Staged Thesis (${Math.round((st.confidence || 0.88) * 100)}%) • bridges ${(st.focalNodes ?? []).map((f) => f.title).join(' & ')}`,
       };

@@ -42,8 +42,6 @@ export interface LoreDomainConfig {
   name: string;
   shortLabel: string;
   color: string;
-  accentClass: string;
-  bgClass: string;
   description: string;
 }
 
@@ -90,8 +88,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'All Domains',
     shortLabel: 'All',
     color: '#818cf8',
-    accentClass: 'text-indigo-400 border-indigo-500/40 bg-indigo-500/10',
-    bgClass: 'bg-indigo-500',
     description: 'Unfiltered pan-domain chronicle across all civilizational vectors.',
   },
   {
@@ -99,8 +95,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Factions & Geopolitics',
     shortLabel: 'Factions',
     color: '#f59e0b',
-    accentClass: 'text-amber-400 border-amber-500/40 bg-amber-500/10',
-    bgClass: 'bg-amber-500',
     description: 'Kingdoms, pacts, border wars, councils, and imperial treaties.',
   },
   {
@@ -108,8 +102,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Arcana & Anomalies',
     shortLabel: 'Arcana',
     color: '#06b6d4',
-    accentClass: 'text-cyan-400 border-cyan-500/40 bg-cyan-500/10',
-    bgClass: 'bg-cyan-500',
     description: 'Planar rifts, primordial spells, aetherial surges, and eldritch awakenings.',
   },
   {
@@ -117,8 +109,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Dynasties & Characters',
     shortLabel: 'Dynasties',
     color: '#10b981',
-    accentClass: 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10',
-    bgClass: 'bg-emerald-500',
     description: 'Bloodlines, monarch coronations, heroic deeds, and tragic demises.',
   },
   {
@@ -126,8 +116,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Geography & Cataclysms',
     shortLabel: 'Geography',
     color: '#3b82f6',
-    accentClass: 'text-blue-400 border-blue-500/40 bg-blue-500/10',
-    bgClass: 'bg-blue-500',
     description: 'Foundings of citadels, tectonic fractures, floods, and geographic shifts.',
   },
   {
@@ -135,8 +123,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Relics & Wonders',
     shortLabel: 'Relics',
     color: '#a855f7',
-    accentClass: 'text-purple-400 border-purple-500/40 bg-purple-500/10',
-    bgClass: 'bg-purple-500',
     description: 'Forging of sacred regalia, lost primordial artifacts, and superstructures.',
   },
   {
@@ -144,8 +130,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'General Lore',
     shortLabel: 'Lore',
     color: '#94a3b8',
-    accentClass: 'text-slate-300 border-slate-600/40 bg-slate-800/40',
-    bgClass: 'bg-slate-400',
     description: 'Worldbuilding milestones, customs, folklore, and general historical entries.',
   },
   {
@@ -153,8 +137,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'System & Mechanics',
     shortLabel: 'Rules',
     color: '#ec4899',
-    accentClass: 'text-pink-400 border-pink-500/40 bg-pink-500/10',
-    bgClass: 'bg-pink-500',
     description: 'Campaign rule shifts, mechanical homebrew, and ruleset evolutions.',
   },
   {
@@ -162,8 +144,6 @@ export const LORE_DOMAINS: LoreDomainConfig[] = [
     name: 'Chronicle Meta',
     shortLabel: 'Meta',
     color: '#64748b',
-    accentClass: 'text-slate-400 border-slate-700 bg-slate-900',
-    bgClass: 'bg-slate-500',
     description: 'Narrative chapters, session journals, and campaign director notes.',
   },
 ];

@@ -6,9 +6,9 @@ import path from 'node:path';
 import {
   MetacognitiveRspEngine,
   classifyEntitySig,
-  extractCognitiveNode,
   filterCardForObserver,
   getDefaultYggdrasilLexicon,
+  projectCognitiveNodeForObserver,
 } from '../../../../packages/core/dist/index.js';
 import {
   loadWorkspaceManifest,
@@ -40,7 +40,7 @@ import {
 const MAX_HTTP_MCP_SESSIONS = 32;
 const httpMcpSessions = new Map();
 
-function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
+export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
   const security = createSecurityConfigFromEnv();
   const crucible = new OdinInwardCrucible({
     workspaceDir: wsPaths.dir,
@@ -63,7 +63,7 @@ function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
       : [],
   );
 
-  const sessionAdapter = {
+  return {
     mode: 'observatory',
     dataRootDir: DATA_ROOT_DIR,
     security,
@@ -140,16 +140,7 @@ function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
     },
     extractCardLid(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
-      const filtered = filterCardForObserver(world, card, { observer, role }) ?? card;
-      const visibleLinks = world.links.filter((l) => {
-        if (l.sourceNuid !== card.nuid && l.targetNuid !== card.nuid) return false;
-        if (role === 'creator') return true;
-        if (l.isSecret) return false;
-        const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
-        const otherRaw = world.cards.get(otherNuid);
-        return Boolean(otherRaw && !otherRaw.deleted && filterCardForObserver(world, otherRaw, { observer, role }));
-      });
-      return extractCognitiveNode(filtered, { links: visibleLinks });
+      return projectCognitiveNodeForObserver(world, card.nuid, { observer, role });
     },
     countVisibleTbds(observer, role) {
       const frontier = rt.state.engine.queries.tbd.frontier({
@@ -171,7 +162,10 @@ function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
       jobs.cancelAll();
     },
   };
+}
 
+function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
+  const sessionAdapter = createObservatoryMcpSessionAdapter(sessionKey, wsPaths);
   return createOdinMcpServer(sessionAdapter);
 }
 

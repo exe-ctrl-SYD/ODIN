@@ -10,6 +10,7 @@ import {
   CognitiveSymbolTable,
   FactArena,
   MetacognitiveRspEngine,
+  SOURCE_TRUST_TIER_META,
   attendWorkingDesk,
   buildCsrFromWorld,
   collapseSuperpositions,
@@ -39,6 +40,7 @@ import {
   type CspConstraintDef,
   type CspProblem,
   type HiddenFactCandidate,
+  type SourceTrustTier,
   type WorkingDeskVisibility,
 } from '@workspace/core';
 import {
@@ -729,7 +731,10 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         });
 
         const familyKeyByRoot = new Map<number, string>();
-        const familyMap = new Map<string, { host: string; count: number; tier: string; stances: Set<string>; contentMatched: boolean }>();
+        const familyMap = new Map<
+          string,
+          { host: string; count: number; tier: SourceTrustTier; tiers: Set<SourceTrustTier>; stances: Set<string>; contentMatched: boolean }
+        >();
         const evidenceItems = rawSources.map((s, idx) => {
           const root = findRoot(idx);
           const meta = itemMeta[idx];
@@ -742,10 +747,15 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             host: famKey,
             count: 0,
             tier: meta.resolvedTier,
+            tiers: new Set<SourceTrustTier>(),
             stances: new Set<string>(),
             contentMatched: false,
           };
           fam.count += 1;
+          fam.tiers.add(meta.resolvedTier);
+          if (SOURCE_TRUST_TIER_META[meta.resolvedTier].rank > SOURCE_TRUST_TIER_META[fam.tier].rank) {
+            fam.tier = meta.resolvedTier;
+          }
           if (meta.baseKey !== famKey && meta.contentHash) fam.contentMatched = true;
           fam.stances.add(s.polarity);
           familyMap.set(famKey, fam);
@@ -761,9 +771,15 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
         const verdict = combineSourceEvidence(evidenceItems);
         const corroborated = verdict.independentSourceCount >= 2 && !verdict.disputed && !verdict.isTbd;
-        const familyLines = Array.from(familyMap.values()).map(
-          (f) => `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, tier=${f.tier}, stance=${Array.from(f.stances).join('/')})`,
-        );
+        const familyLines = Array.from(familyMap.values()).map((f) => {
+          const tierDisplay =
+            f.tiers.size > 1
+              ? `tier=${f.tier} (mixed: ${Array.from(f.tiers)
+                  .sort((a, b) => SOURCE_TRUST_TIER_META[b].rank - SOURCE_TRUST_TIER_META[a].rank)
+                  .join('/')})`
+              : `tier=${f.tier}`;
+          return `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, ${tierDisplay}, stance=${Array.from(f.stances).join('/')})`;
+        });
 
         session.crucible.recordStep({
           tool: 'odin_synthesis',

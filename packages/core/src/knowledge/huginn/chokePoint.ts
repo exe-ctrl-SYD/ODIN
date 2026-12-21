@@ -1029,7 +1029,7 @@ export function projectCognitiveNodeForObserver(
   if (!isPrivileged) {
     const canSeeRef = (ref: string): boolean => {
       const target = resolveCardByRef(world, ref, index);
-      if (!target) return true;
+      if (!target) return false;
       return evaluateEpistemicAccess(world, target, ctx, index).allowed;
     };
 

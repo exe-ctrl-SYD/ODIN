@@ -183,11 +183,12 @@ function formatLidSummaryLine(
 ): {
   line: string;
   lid: Record<string, unknown>;
-} {
+} | null {
   const world = session.getWorld();
   const adj = getWorldAdjacencyIndex(world);
   const visCache = new Map<string, CoreCardRecord | null>();
   const lidView = session.extractCardLid(card, observer, role);
+  if (!lidView) return null;
   const edges: string[] = [];
 
   const outLinks = adj.out.get(card.nuid) ?? [];
@@ -341,7 +342,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const visible = engine.queries.card
             .list({ worldId, observer: eff.observer, role: eff.role })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
-          const lids = visible.slice(0, 16).map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
+          const lids = visible
+            .slice(0, 16)
+            .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
+            .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
           const header = `@LORE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${tbdCount}`;
           const text = [header, ...lids.map((x) => x.line)].join('\n');
           return makeToolResult(text, {
@@ -363,6 +367,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           );
         }
         const formatted = formatLidSummaryLine(session, card, eff.observer, eff.role);
+        if (!formatted) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action: 'lid', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
         session.crucible.recordStep({
           tool: 'odin_huginn',
           action: 'lid',
@@ -435,6 +446,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const slice = fullBody.slice(offset, offset + maxChars);
         const hasMore = offset + maxChars < fullBody.length;
         const formattedLid = formatLidSummaryLine(session, card, eff.observer, eff.role);
+        if (!formattedLid) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action: 'open', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
         const text = [
           '@LORE_CONTEXT 1',
           formattedLid.line,
@@ -470,7 +488,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
         const hits = allHits.slice(0, limit);
-        const lids = hits.map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role));
+        const lids = hits
+          .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
+          .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
         const quoted = q.length >= 2 && q.startsWith('"') && q.endsWith('"');
         const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
         const moreNote = allHits.length > hits.length ? ` (showing ${hits.length} of ${allHits.length}; pass limit= up to 200)` : '';
@@ -935,6 +955,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         const lidA = formatLidSummaryLine(session, card, eff.observer, eff.role);
         const lidB = formatLidSummaryLine(session, other, eff.observer, eff.role);
+        if (!lidA || !lidB) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Comparison target "${!lidA ? args.entity ?? '' : args.targetEntity ?? ''}" not found or sealed.`,
+            { ok: false, action: 'compare', error: 'target_not_visible' },
+            true,
+          );
+        }
 
         const neighborsOf = (nuid: string): Set<string> => {
           const s = new Set<string>();
@@ -999,8 +1026,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
         if (card) {
           const fl = formatLidSummaryLine(session, card, eff.observer, eff.role);
-          textOut = `@LORE_CONTEXT 1\n${fl.line}`;
-          lidAttachment = fl.lid;
+          if (fl) {
+            textOut = `@LORE_CONTEXT 1\n${fl.line}`;
+            lidAttachment = fl.lid;
+          }
         }
       }
 
@@ -1649,6 +1678,17 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         rpcCtx.notifyResourceUpdated(`odin://card/${nuid}/lid`);
 
         const fl = formatLidSummaryLine(session, saved, eff.observer, eff.role);
+        if (!fl) {
+          return makeToolResult(`@LORE_CONTEXT 1\n// Committed batchId="${batchId}" (lid sealed to caller)`, {
+            ok: true,
+            action: 'upsert_card',
+            created: !existing,
+            nuid,
+            batchId,
+            changeId,
+            lid: null,
+          });
+        }
         return makeToolResult(`@LORE_CONTEXT 1\n// Committed batchId="${batchId}"\n${fl.line}`, {
           ok: true,
           action: 'upsert_card',
@@ -1922,10 +1962,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           .sort((a, b) => b.scoreMilli - a.scoreMilli || a.card.title.localeCompare(b.card.title))
           .slice(0, topK);
 
-        const visibleHits = merged.map((m) => ({
-          scoreMilli: m.scoreMilli,
-          ...formatLidSummaryLine(session, m.card, eff.observer, eff.role),
-        }));
+        const visibleHits = merged
+          .map((m) => {
+            const fl = formatLidSummaryLine(session, m.card, eff.observer, eff.role);
+            if (!fl) return null;
+            return { scoreMilli: m.scoreMilli, ...fl };
+          })
+          .filter((h): h is { scoreMilli: number; line: string; lid: Record<string, unknown> } => h !== null);
         return makeToolResult(
           `@LORE_CONTEXT 1\n// Quantized Int8 Semantic Search "${q}" (${visibleHits.length})\n` +
             (visibleHits.length > 0

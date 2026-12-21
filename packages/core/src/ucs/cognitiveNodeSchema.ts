@@ -3,11 +3,12 @@
 
 import { z } from 'zod';
 import { compareCodeUnit } from '../kernel/fixedMath';
-import type {
-  ContainmentAxis,
-  EdgeDirection,
-  FieldVisibility,
-  NodeContainmentState,
+import {
+  CONTAINMENT_AXES,
+  type ContainmentAxis,
+  type EdgeDirection,
+  type FieldVisibility,
+  type NodeContainmentState,
 } from '../persistence/store';
 import type { UniversalContainer } from './schemas';
 
@@ -171,14 +172,7 @@ export interface CognitiveNodeView {
   facets?: CognitiveNodeFacets;
 }
 
-export const ContainmentAxisSchema: CognitiveSchema<ContainmentAxis> = z.enum([
-  'spatial',
-  'taxonomic',
-  'compositional',
-  'scope',
-  'causal',
-  'associative',
-]);
+export const ContainmentAxisSchema: CognitiveSchema<ContainmentAxis> = z.enum(CONTAINMENT_AXES);
 
 export const EdgeDirectionSchema: CognitiveSchema<EdgeDirection> = z.enum([
   'forward',
@@ -316,17 +310,48 @@ export const CognitiveNodeViewSchema: CognitiveSchema<CognitiveNodeView> = objSc
 });
 
 /**
- * Normalizes legacy permeability scales (`0..1` fraction, `0..100` percentage, or `0..1000` milli-units)
- * into Odin's fixed-point `0..1000` integer range.
+ * Validates and preserves an explicit integer `0..1000` milli-unit permeability value.
+ * Throws a `RangeError` for non-integer or out-of-range inputs so ambiguous values
+ * (`1`, `5`, `50`, etc.) never silently rescale across implicit units.
+ * Use `parseLegacyPermeabilityToMilli` for legacy `0..1` fraction or `0..100` percent values.
  */
 export function normalizePermeabilityToMilli(raw: number | undefined, fallbackMilli = 500): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+  if (raw === undefined) {
     return Math.max(0, Math.min(1000, Math.trunc(fallbackMilli)));
   }
-  if (raw <= 0) return 0;
-  if (raw <= 1) return Math.round(raw * 1000);
-  if (raw <= 100) return Math.round(raw * 10);
-  return Math.min(1000, Math.round(raw));
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > 1000) {
+    throw new RangeError(
+      `Invalid permeability milli value "${String(raw)}": expected an integer in [0, 1000]. Use parseLegacyPermeabilityToMilli() for legacy fraction/percent scales.`,
+    );
+  }
+  return raw;
+}
+
+/**
+ * Explicit parser for legacy permeability units (`fraction` in `0..1`, `percent` in `0..100`)
+ * converting them into Odin's fixed-point `0..1000` integer milli range.
+ */
+export function parseLegacyPermeabilityToMilli(
+  raw: number | undefined,
+  unit: 'fraction' | 'percent' = 'percent',
+  fallbackMilli = 500,
+): number {
+  if (raw === undefined) {
+    return Math.max(0, Math.min(1000, Math.trunc(fallbackMilli)));
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new RangeError(`Invalid legacy permeability value "${String(raw)}" for unit "${unit}".`);
+  }
+  if (unit === 'fraction') {
+    if (raw < 0 || raw > 1) {
+      throw new RangeError(`Invalid legacy fraction permeability "${raw}": expected finite number in [0, 1].`);
+    }
+    return Math.round(raw * 1000);
+  }
+  if (raw < 0 || raw > 100) {
+    throw new RangeError(`Invalid legacy percent permeability "${raw}": expected finite number in [0, 100].`);
+  }
+  return Math.round(raw * 10);
 }
 
 function stableSortValue(value: unknown): unknown {
@@ -524,7 +549,7 @@ export function toLegacyUniversalContainer(node: CognitiveNodeView): UniversalCo
  */
 export function fromLegacyUniversalContainer(ucs: UniversalContainer): CognitiveNodeView {
   const boundaryState = mapLegacyContainmentToState(ucs.envelope.containmentState);
-  const physicalMilli = normalizePermeabilityToMilli(ucs.envelope.permeabilityRating, 500);
+  const physicalMilli = parseLegacyPermeabilityToMilli(ucs.envelope.permeabilityRating, 'percent', 500);
   const perms = defaultPermsForState(boundaryState);
 
   const facts: Record<string, string | number | boolean | null> = {};
