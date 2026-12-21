@@ -56,6 +56,12 @@ import {
   type SleepGoapPlanReport,
 } from '../intent/norn/sleepGoapPlanner';
 import type { ConceptHabitOverlay } from './conceptHabitOverlay';
+import {
+  evaluateBehavioralControlStep,
+  type BehavioralControlStepInput,
+  type BehavioralControlStepResult,
+  type DualControlState,
+} from './behavioralControl';
 import type { CalibrationTally } from './runeDescent';
 import type {
   CortexVerifierReveal,
@@ -377,6 +383,8 @@ export interface SleepCycleStepInput {
     stage?: 'bayes' | 'query';
     declaredNodeIds?: readonly string[];
   }>;
+  behavioralControl?: DualControlState;
+  behavioralInput?: BehavioralControlStepInput;
 }
 
 export interface SigFlipRecord {
@@ -504,6 +512,7 @@ export interface SleepCycleStepResult {
   pausedReason?: string;
   capped?: boolean;
   cappedReason?: string;
+  behavioralDecision?: BehavioralControlStepResult;
 }
 
 export interface SleepCycleRunInput extends Omit<SleepCycleStepInput, 'cycleNumber'> {
@@ -2201,6 +2210,38 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     dstarNodesExpanded: 0,
     ...partial,
   });
+
+  if (input.behavioralControl) {
+    const behavioralDecision = evaluateBehavioralControlStep(
+      input.behavioralControl,
+      input.behavioralInput,
+    );
+    if (!behavioralDecision.allowed) {
+      return {
+        ok: false,
+        cycle: cycleNumber,
+        commitPolicy,
+        batchId: null,
+        progressed: false,
+        appliedCount: 0,
+        stagedCount: 0,
+        blockedCount: 0,
+        proposals: [],
+        summary,
+        schedule: preSchedule,
+        reconciliation: reconcileCanon({ cards: [], links: [], lexicon }),
+        incremental: createIncrementalTelemetry({
+          incremental: Boolean(input.incremental || input.sinceChangeCursor !== undefined),
+          fullScan: !(input.incremental || input.sinceChangeCursor !== undefined),
+          cardsScanned: 0,
+          changeCursorBefore: input.sinceChangeCursor ?? 0,
+          changeCursorAfter: world.changes.length,
+        }),
+        pausedReason: behavioralDecision.reason,
+        behavioralDecision,
+      };
+    }
+  }
 
   if (!preSchedule.shouldRun && preSchedule.mode === 'paused') {
     return {

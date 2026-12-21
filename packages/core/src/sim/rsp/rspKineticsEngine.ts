@@ -14,6 +14,12 @@ import {
   type RspReactionEvent,
 } from './types';
 import { compareCodeUnit } from '../../kernel/fixedMath';
+import {
+  evaluateBehavioralControlStep,
+  type BehavioralControlStepInput,
+  type BehavioralControlStepResult,
+  type DualControlState,
+} from '../../cognition/behavioralControl';
 import { RSP_ELEMENT_MAP, getRSPElement } from './elementCatalog';
 
 function hasOwnRsp(obj: object, key: string): boolean {
@@ -330,9 +336,16 @@ export interface KineticEvaluationResult {
     isCatalyzed: boolean;
     isInhibited: boolean;
   }>;
+  behavioralDecision?: BehavioralControlStepResult;
 }
 
-export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluationResult {
+export function evaluateMediumKinetics(
+  state: RSPMediumState,
+  options?: {
+    behavioralControl?: DualControlState;
+    behavioralInput?: BehavioralControlStepInput;
+  },
+): KineticEvaluationResult {
   const clampEvalPpm = (raw: number): number => {
     if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
     return Math.max(0, Math.min(1_000_000, Math.trunc(raw)));
@@ -355,6 +368,10 @@ export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluation
   mergeList(state.coreReservoir);
   const allTraces: RSPTrace[] = Object.values(mergedByKey);
 
+  const behavioralDecision = options?.behavioralControl
+    ? evaluateBehavioralControlStep(options.behavioralControl, options.behavioralInput)
+    : undefined;
+
   if (allTraces.length === 0) {
     return {
       activeDominantDrive: {
@@ -367,6 +384,7 @@ export function evaluateMediumKinetics(state: RSPMediumState): KineticEvaluation
       equilibriumStress: 0,
       ambientSensorySubtext: [],
       rankedTraces: [],
+      ...(behavioralDecision ? { behavioralDecision } : {}),
     };
   }
 
@@ -508,6 +526,7 @@ export interface RspStepResult {
   enthalpyStressDelta?: number;
   logs: string[];
   summary: string;
+  behavioralDecision?: BehavioralControlStepResult;
 }
 
 export interface RspStepOptions {
@@ -515,6 +534,8 @@ export interface RspStepOptions {
   reactions?: readonly RspChemicalReactionRule[];
   ambientEnergyMilli?: number;
   allowUnbalanced?: boolean;
+  behavioralControl?: DualControlState;
+  behavioralInput?: BehavioralControlStepInput;
 }
 
 /**
@@ -610,11 +631,19 @@ export function stepRspMedium(
   }
   const updatedBuffer = workingBuffer;
 
-  const baseKinetics = evaluateMediumKinetics({
-    activeBuffer: updatedBuffer,
-    coreReservoir: updatedCore,
-    equilibriumStress: 0,
-  });
+  const baseKinetics = evaluateMediumKinetics(
+    {
+      activeBuffer: updatedBuffer,
+      coreReservoir: updatedCore,
+      equilibriumStress: 0,
+    },
+    options?.behavioralControl
+      ? {
+          behavioralControl: options.behavioralControl,
+          behavioralInput: options.behavioralInput,
+        }
+      : undefined,
+  );
   const adjustedStress = Number(
     Math.max(
       0,
@@ -632,6 +661,7 @@ export function stepRspMedium(
     coreReservoir: updatedCore,
     heatSinkPpm,
     kinetics,
+    ...(baseKinetics.behavioralDecision ? { behavioralDecision: baseKinetics.behavioralDecision } : {}),
     ...(options?.enableChemistry || options?.reactions
       ? { firedReactions, enthalpyStressDelta }
       : {}),

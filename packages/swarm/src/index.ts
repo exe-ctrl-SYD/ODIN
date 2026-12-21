@@ -15,6 +15,7 @@ import {
   compileCardLoreScriptToNode,
   compileLoreScriptProgram,
   computeSalienceAttention,
+  computeSisBrakeFromMimirLessons,
   createCoreDrives,
   createEngine,
   createInfluenceFieldSet,
@@ -22,6 +23,7 @@ import {
   createMctsTreePool,
   deriveEntityComponentsOnRead,
   detectPromiseBookTampering,
+  evaluateBehavioralControlStep,
   filterCardForObserver,
   ingestCoreLinksIntoTopology,
   isAuthorUnfilteredRole,
@@ -44,6 +46,7 @@ import {
   type CoreCardRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
+  type DualControlState,
   type FactValue,
   type GoalDefinition,
   type LoreEngineInstance,
@@ -2250,6 +2253,8 @@ export interface ValkyrieForkOptions {
   autoCanonicalizeOnPass?: boolean;
   /** Persist learned blocked fields & winning policy summary to Mimir/focal card on collapse (default true). */
   persistLessonsToMimir?: boolean;
+  /** Optional Phase 7C Behavioral Control state turning persistent Mimir failure scars into SIS brake input. */
+  behavioralControl?: DualControlState;
   /**
    * Produces the Valkyrie sub-agent strategies for `round` (1-indexed), receiving the
    * fork's ephemeral `holdover` memory so the fork can pivot away from failed approaches
@@ -2351,6 +2356,34 @@ export function runValkyrieFork(
   let winningBranch: SubAgentBranchResult | null = null;
 
   try {
+    if (options.behavioralControl) {
+      const lessonBrake = computeSisBrakeFromMimirLessons(rawPriorLessons);
+      const controlDecision = evaluateBehavioralControlStep(options.behavioralControl, {
+        failureScarsDelta: lessonBrake.scarCount,
+      });
+      if (!controlDecision.allowed) {
+        return {
+          forkId: options.forkId,
+          worldId,
+          focalNuid: options.focalNuid,
+          scopeRootNuid: options.scopeRootNuid,
+          goalSummary: options.goalSummary,
+          verdict: 'deferred_needs_info',
+          deferReason: `Behavioral Control SIS brake halted fork due to persistent Mimir failure scars (${lessonBrake.scarCount}): ${controlDecision.reason}`,
+          roundsExecuted: 0,
+          rounds,
+          finalHoldover: snapshotHoldover(),
+          canonicalized: null,
+          trainingTrajectories,
+          collapsed: true,
+          deleted: true,
+          terminalReinforcement: 'collapsed_and_deleted',
+          mainCanonHashBefore,
+          mainCanonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+        };
+      }
+    }
+
     for (let round = 1; round <= maxRounds; round += 1) {
       const planOut = options.planRound({
         round,

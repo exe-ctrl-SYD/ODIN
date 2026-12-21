@@ -18,6 +18,12 @@ import {
 import { planGoal, scoreDrive, scoreDriveFuzzy, type DriveSelection } from '../sim/decisionPipeline';
 import { FactKind, isTbdMarker, type FactKindValue } from './arena';
 import type { MetacognitiveModulationProfile } from './metacognitiveRsp';
+import {
+  evaluateBehavioralControlStep,
+  type BehavioralControlStepInput,
+  type BehavioralControlStepResult,
+  type DualControlState,
+} from './behavioralControl';
 
 export interface BeliefEntry {
   readonly entityNuid: string;
@@ -122,6 +128,18 @@ export class BdiAgentRuntime {
     };
     map.set(key, entry);
     return entry;
+  }
+
+  /**
+   * Opt-in Phase 7C Behavioral Control gate evaluating Dual Control (SES/SIS), Basson circular
+   * activation, and refractory cooldown before committing or executing an agent intention.
+   */
+  public evaluateIntentionGate(
+    _agentNuid: string,
+    controlState: DualControlState,
+    input?: BehavioralControlStepInput,
+  ): BehavioralControlStepResult {
+    return evaluateBehavioralControlStep(controlState, input);
   }
 
   public getBelief(agentNuid: string, entityNuid: string, key: string): BeliefEntry | undefined {

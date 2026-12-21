@@ -116,6 +116,7 @@
     "./llm": "./src/llm/index.ts",
     "./infra": "./src/infra/index.ts",
     "./cognition/everydayExtensions": "./src/cognition/everydayExtensions.ts",
+    "./cognition/behavioralControl": "./src/cognition/behavioralControl.ts",
     "./cognition/optics": "./src/cognition/optics.ts",
     "./cognition/relevance": "./src/cognition/relevance/index.ts",
     "./knowledge/huginn/chokePoint": "./src/knowledge/huginn/chokePoint.ts"

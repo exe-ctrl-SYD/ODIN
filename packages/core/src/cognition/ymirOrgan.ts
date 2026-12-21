@@ -10,6 +10,12 @@ import {
   type ProposalApprovalState,
   type ProposalEvent,
 } from '../lorescript/v5/promises';
+import {
+  evaluateBehavioralControlStep,
+  type BehavioralControlStepInput,
+  type BehavioralControlStepResult,
+  type DualControlState,
+} from './behavioralControl';
 
 export type YmirMood = 'Idle' | 'Curious' | 'Focused' | 'Resting' | 'Stuck';
 export type YmirApprovalMode = 'propose_only' | 'auto';
@@ -461,13 +467,18 @@ export class YmirOrgan {
   public stepMood(
     drives: YmirDriveInput,
     traces: readonly WantTraceEntry[],
-    options: { proposalResolved?: boolean } = {},
+    options: {
+      proposalResolved?: boolean;
+      behavioralControl?: DualControlState;
+      behavioralInput?: BehavioralControlStepInput;
+    } = {},
   ): {
     readonly moodBefore: YmirMood;
     readonly moodAfter: YmirMood;
     readonly guard: string;
     readonly selection: YmirWantSelectionResult;
     readonly thought: YmirThoughtEntry;
+    readonly behavioralDecision?: BehavioralControlStepResult;
   } {
     this.tick += 1;
     const moodBefore = this.mood;
@@ -512,6 +523,37 @@ export class YmirOrgan {
 
     let moodAfter: YmirMood = moodBefore;
     let guard = 'hold';
+
+    const behavioralDecision = options.behavioralControl
+      ? evaluateBehavioralControlStep(options.behavioralControl, {
+          sesMilli: drives.curiosity,
+          ...options.behavioralInput,
+        })
+      : undefined;
+
+    if (behavioralDecision && !behavioralDecision.allowed) {
+      moodAfter = 'Idle';
+      guard =
+        behavioralDecision.decision === 'refractory_cooldown'
+          ? 'behavioral_refractory'
+          : 'behavioral_sis_brake';
+      this.mood = moodAfter;
+      const thought = this.appendThought({
+        phase: 'mood_step',
+        moodBefore,
+        moodAfter,
+        guard,
+        summary: `FSM ${moodBefore} -> ${moodAfter} [${guard}]: ${behavioralDecision.reason}`,
+        details: {
+          rest,
+          legalWant,
+          budgetLeft,
+          effectiveSesMilli: behavioralDecision.effectiveSesMilli,
+          effectiveSisMilli: behavioralDecision.effectiveSisMilli,
+        },
+      });
+      return { moodBefore, moodAfter, guard, selection, thought, behavioralDecision };
+    }
 
     if (moodBefore === 'Idle') {
       if (rest >= YMIR_REST_AT) {
@@ -605,7 +647,14 @@ export class YmirOrgan {
       details: { rest, legalWant, budgetLeft, stuckStreak: this.stuckStreak },
     });
 
-    return { moodBefore, moodAfter, guard, selection, thought };
+    return {
+      moodBefore,
+      moodAfter,
+      guard,
+      selection,
+      thought,
+      ...(behavioralDecision ? { behavioralDecision } : {}),
+    };
   }
 
   /**
@@ -631,6 +680,7 @@ export class YmirOrgan {
     improvedOverBaseline: boolean;
     failureReason?: string;
     targetNuid?: string;
+    behavioralControl?: DualControlState;
   }): {
     readonly accepted: boolean;
     readonly overlayEntry?: VersionedOverlayEntry;
@@ -638,6 +688,7 @@ export class YmirOrgan {
     readonly dualQueue?: YmirDualQueueRecords;
     readonly thought: YmirThoughtEntry;
     readonly reasons: readonly string[];
+    readonly behavioralDecision?: BehavioralControlStepResult;
   } {
     const moodAtStart = this.mood;
     if (this.proposalsUsed >= this.promiseBook.proposalBudget) {
@@ -735,7 +786,16 @@ export class YmirOrgan {
         summary: `Rejected "${input.proposalId}" (${failCategory}): ${reasonText}`,
         details: { proposalsUsed: this.proposalsUsed, proposalId: input.proposalId },
       });
-      return { accepted: false, lesson, thought, reasons };
+      const behavioralDecision = input.behavioralControl
+        ? evaluateBehavioralControlStep(input.behavioralControl, { failureScarsDelta: 1 })
+        : undefined;
+      return {
+        accepted: false,
+        lesson,
+        thought,
+        reasons,
+        ...(behavioralDecision ? { behavioralDecision } : {}),
+      };
     }
 
     const replayHash = fnv1aHex(
