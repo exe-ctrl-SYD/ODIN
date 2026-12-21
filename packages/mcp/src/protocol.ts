@@ -219,6 +219,18 @@ function computeZodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   return withDesc({});
 }
 
+export interface McpToolCallTelemetryEvent {
+  readonly timestamp: string;
+  readonly sessionId: string;
+  readonly toolName: string;
+  readonly action: string | null;
+  readonly argKeys: readonly string[];
+  readonly durationMs: number;
+  readonly ok: boolean;
+  readonly isError: boolean;
+  readonly errorCode?: string;
+}
+
 export interface OdinMcpProtocolRouterOptions {
   serverName?: string;
   serverVersion?: string;
@@ -230,6 +242,7 @@ export interface OdinMcpProtocolRouterOptions {
   readResource: (uri: string, ctx: McpRequestContext) => Promise<McpResourceReadResult | null> | McpResourceReadResult | null;
   listPrompts: () => readonly McpPromptDefinition[];
   onRootsUpdated?: (roots: ReadonlyArray<{ uri: string; name?: string }>) => void;
+  onToolCall?: (ev: McpToolCallTelemetryEvent) => void;
 }
 
 export interface OdinMcpProtocolRouter {
@@ -391,18 +404,42 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
         }
 
         case 'tools/call': {
+          const startedAt = Date.now();
           const toolName = String(params.name ?? '').trim();
+          const rawArgs =
+            params.arguments && typeof params.arguments === 'object' ? params.arguments as Record<string, unknown> : {};
+          const action = typeof rawArgs.action === 'string' ? rawArgs.action : null;
+          const argKeys = Object.keys(rawArgs).slice(0, 12);
+          const emitTelemetry = (ok: boolean, isError: boolean, errorCode?: string): void => {
+            if (!options.onToolCall) return;
+            try {
+              options.onToolCall({
+                timestamp: new Date().toISOString(),
+                sessionId: session.id,
+                toolName,
+                action,
+                argKeys,
+                durationMs: Math.max(0, Date.now() - startedAt),
+                ok,
+                isError,
+                ...(errorCode ? { errorCode } : {}),
+              });
+            } catch {
+              // never let telemetry callbacks break RPC responses
+            }
+          };
+
           const tool = options.findToolForExecution(toolName);
           if (!tool) {
+            emitTelemetry(false, true, 'unknown_tool');
             return makeError(id, -32602, `Unknown or currently unmounted Odin MCP tool "${toolName}".`);
           }
-          const rawArgs =
-            params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
           const parsed = tool.schema.safeParse(rawArgs);
           if (!parsed.success) {
             const issueText = parsed.error.issues
               .map((iss) => `${iss.path.join('.') || '<root>'}: ${iss.message}`)
               .join('; ');
+            emitTelemetry(false, true, 'invalid_arguments');
             return {
               jsonrpc: '2.0',
               id,
@@ -414,6 +451,7 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
             };
           }
           const out = await tool.handler(parsed.data, makeCtx(session));
+          emitTelemetry(!out.isError, Boolean(out.isError));
           return {
             jsonrpc: '2.0',
             id,

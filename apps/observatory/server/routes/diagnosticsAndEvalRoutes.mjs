@@ -7,6 +7,13 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { generateSyntheticGraphWalkTask } from '../../../../packages/core/dist/index.js';
 import {
+  createVaultSnapshot,
+  diffVaultSnapshots,
+  runOdinDoctor,
+  runPhase7OrgansSmokeProbe,
+  runSideBySideProofDemo,
+} from '../../../../packages/core-store-json/dist/index.js';
+import {
   isLoopbackEndpoint,
   probeLoopbackEndpoint,
   runNeuroCognitiveGraphWalk,
@@ -28,6 +35,7 @@ import {
   sendJson,
 } from '../httpUtils.mjs';
 import {
+  SLEEP_TELEMETRY_LOG_PATH,
   appendTrainingTrajectories,
   countRefineryRecords,
   errorStore,
@@ -35,7 +43,10 @@ import {
   readRefineryRecords,
   recordTrace,
   rt,
+  sleepTelemetryEvents,
 } from '../runtimeState.mjs';
+import { buildSleepTelemetryAnalysisReport } from '../sleepAndSynthesis.mjs';
+import { getMcpStatusSnapshot, runLiveMcpSelfTest } from './mcpRoutes.mjs';
 import {
   buildStatePayload,
   buildWorldTelemetry,
@@ -501,12 +512,41 @@ if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
 
 if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
     const body = await readJsonBody(req);
-    const target = body.target === 'purity' ? 'purity' : 'odin';
+    const allowedTargets = new Set(['purity', 'core', 'phase7', 'odin']);
+    const target = allowedTargets.has(body.target) ? body.target : 'odin';
     const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
-    const args =
-      target === 'purity'
-        ? ['packages/core/scripts/purity-guard.mjs']
-        : ['--max-old-space-size=96', '--max-semi-space-size=2', '--test', '--test-concurrency=1', 'scripts/odin.test.mjs'];
+    let args;
+    if (target === 'purity') {
+      args = ['packages/core/scripts/purity-guard.mjs'];
+    } else if (target === 'core') {
+      args = [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        '--test',
+        '--test-concurrency=1',
+        'packages/core/scripts/purity-guard.test.mjs',
+        'packages/core/scripts/core-engine.test.mjs',
+      ];
+    } else if (target === 'phase7') {
+      args = [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        '--test',
+        '--test-concurrency=1',
+        'scripts/phase7a-planetary.test.mjs',
+        'scripts/phase7b-infra.test.mjs',
+        'scripts/phase7c-organs.test.mjs',
+        'scripts/phase7d-relevance.test.mjs',
+      ];
+    } else {
+      args = [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        '--test',
+        '--test-concurrency=1',
+        'scripts/odin.test.mjs',
+      ];
+    }
 
     const startedAt = Date.now();
     const execResult = await new Promise((resolve) => {
@@ -537,6 +577,224 @@ if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
       failed: tests.filter((t) => !t.ok).length,
       tests,
       rawOutput: (execResult.stdout + (execResult.stderr ? `\n${execResult.stderr}` : '')).slice(-12000),
+    });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/doctor') {
+    const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
+    const report = runOdinDoctor({ repoRoot });
+    sendJson(res, 200, { ok: report.ok, report });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/organs/phase7-probe') {
+    const probe = runPhase7OrgansSmokeProbe();
+    sendJson(res, 200, { ok: probe.ok, probe });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/proof-demo/run') {
+    const raw = runSideBySideProofDemo({ dryRun: true });
+    const scrub = (s) => String(s ?? '').replace(/CANARY_SEALED_KEY_\d+/g, '[REDACTED]');
+    const scorecard = {
+      ...raw,
+      capabilities: (raw.capabilities ?? []).map((cap) => ({
+        ...cap,
+        odinAnswer: scrub(cap.odinAnswer),
+        baselineAnswer: scrub(cap.baselineAnswer),
+        detail: scrub(cap.detail),
+      })),
+    };
+    recordTrace('Proof Demo', rt.state.stage, `4-Capability Proof Demo: ${scorecard.odinPassed}/${scorecard.totalCapabilities} passed (${scorecard.tokenReductionPct}% token reduction).`);
+    sendJson(res, 200, { ok: true, scorecard });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/rom/status') {
+    const status = rt.state?.romVaultStatus ?? {
+      mounted: false,
+      romDir: null,
+      cartridgeId: null,
+      role: null,
+      openedShards: [],
+      indexedCardCount: 0,
+      beaconCount: 0,
+      walPath: null,
+    };
+    let meanHeatMilli = 0;
+    let beaconCount = status.beaconCount ?? 0;
+    let walPendingCount = 0;
+    try {
+      const consoleVault = rt.state?.cartridgeConsole;
+      if (consoleVault && typeof consoleVault.getPinnedLod2Beacons === 'function') {
+        const beacons = consoleVault.getPinnedLod2Beacons();
+        beaconCount = beacons.length;
+        if (beacons.length > 0) {
+          let sum = 0;
+          for (const b of beacons) sum += Math.trunc(b.heatMilli ?? 0);
+          meanHeatMilli = Math.round(sum / beacons.length);
+        }
+      }
+      if (consoleVault?.delta && typeof consoleVault.delta.size === 'number') {
+        walPendingCount = consoleVault.delta.size;
+      }
+    } catch {
+      // metadata-only safe fallback
+    }
+    sendJson(res, 200, {
+      ok: true,
+      mounted: Boolean(status.mounted),
+      romMode: status.mounted ? 'rom+wal' : 'ram',
+      cartridgeId: status.cartridgeId ?? null,
+      role: status.role ?? null,
+      openedShards: Array.isArray(status.openedShards) ? [...status.openedShards] : [],
+      indexedCardCount: status.indexedCardCount ?? 0,
+      beaconCount,
+      meanHeatMilli,
+      walPendingCount,
+      secretPayloadsExposed: false,
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/vault/snapshot-diff') {
+    const body = await readJsonBody(req);
+    const status = rt.state?.romVaultStatus;
+    const current = createVaultSnapshot({
+      romDir: status?.romDir ?? undefined,
+      walPath: status?.walPath ?? undefined,
+    });
+    const before = body?.before && typeof body.before === 'object'
+      ? body.before
+      : (rt.lastVaultSnapshot ?? current);
+    const after = body?.after && typeof body.after === 'object'
+      ? body.after
+      : current;
+    const diff = diffVaultSnapshots(before, after);
+    rt.lastVaultSnapshot = after;
+    sendJson(res, 200, {
+      ok: true,
+      diff,
+      beforeHash: before.snapshotHash ?? null,
+      afterHash: after.snapshotHash ?? null,
+    });
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/mcp/status') {
+    const snap = getMcpStatusSnapshot();
+    const port = req.socket?.localPort ?? 3100;
+    sendJson(res, 200, {
+      ok: true,
+      ...snap,
+      configSnippet: {
+        mcpServers: {
+          odin: {
+            url: `http://127.0.0.1:${port}/mcp`,
+          },
+        },
+      },
+    });
+    return true;
+  }
+
+if (req.method === 'POST' && url.pathname === '/api/mcp/selftest') {
+    const result = await runLiveMcpSelfTest();
+    sendJson(res, 200, result);
+    return true;
+  }
+
+if (req.method === 'GET' && url.pathname === '/api/telemetry/live') {
+    const filter = String(url.searchParams.get('filter') ?? 'all').toLowerCase();
+    const mcp = getMcpStatusSnapshot();
+    const sleepTel = buildSleepTelemetryAnalysisReport();
+    const errCounts = errorStore.counts();
+    const sanitizeStr = (v) => String(v ?? '').replace(/CANARY_SEALED_KEY_\d+/g, '[REDACTED]');
+
+    if (url.searchParams.get('download') === '1') {
+      const content = fs.existsSync(SLEEP_TELEMETRY_LOG_PATH)
+        ? fs.readFileSync(SLEEP_TELEMETRY_LOG_PATH, 'utf8')
+        : '';
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="odin-live-telemetry.jsonl"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(content);
+      return true;
+    }
+
+    const unified = [];
+    for (const c of mcp.recentCalls) {
+      unified.push({
+        source: 'mcp',
+        severity: c.ok ? 'info' : 'error',
+        timestamp: c.timestamp,
+        system: `MCP:${c.toolName}`,
+        stage: c.action || 'call',
+        summary: sanitizeStr(`${c.toolName}${c.action ? `:${c.action}` : ''} (${c.durationMs}ms, keys=[${c.argKeys.join(',')}])`),
+        ok: c.ok,
+      });
+    }
+    for (const ev of sleepTelemetryEvents.slice(0, 60)) {
+      const isLm = ev.eventType === 'lm_transducer';
+      const isMcp = ev.eventType === 'mcp_tool_call';
+      if (isMcp) continue;
+      unified.push({
+        source: isLm ? 'lm' : 'core',
+        severity: ev.ok === false ? 'error' : 'info',
+        timestamp: ev.timestamp,
+        system: sanitizeStr(ev.system || ev.eventType || 'Odin'),
+        stage: sanitizeStr(ev.stage || ev.eventType || 'event'),
+        summary: sanitizeStr(ev.summary || ev.promptSummary || (isLm ? `LM call (${ev.latencyMs ?? 0}ms, valid=${ev.parseOk ?? ev.ok ?? 'n/a'})` : ev.eventType)),
+        ok: ev.ok !== false,
+      });
+    }
+    for (const tr of rt.state.pipelineTrace.slice(0, 40)) {
+      unified.push({
+        source: tr.module === 'MCP Server' ? 'mcp' : 'core',
+        severity: 'info',
+        timestamp: tr.timestamp,
+        system: sanitizeStr(tr.module),
+        stage: sanitizeStr(tr.stage),
+        summary: sanitizeStr(tr.summary),
+        ok: true,
+      });
+    }
+    for (const er of errorStore.list().slice(0, 20)) {
+      unified.push({
+        source: 'errors',
+        severity: er.severity || 'error',
+        timestamp: er.timestamp,
+        system: sanitizeStr(er.source || 'error'),
+        stage: sanitizeStr(er.route || er.code || 'err'),
+        summary: sanitizeStr(er.plainEnglish || er.message),
+        ok: false,
+      });
+    }
+
+    unified.sort((a, b) => String(b.timestamp ?? '').localeCompare(String(a.timestamp ?? '')));
+    const filteredEvents = (filter === 'all' ? unified : unified.filter((e) => e.source === filter)).slice(0, 60);
+
+    sendJson(res, 200, {
+      ok: true,
+      filter,
+      logPath: 'data/odin-sleep-telemetry.jsonl',
+      kpis: {
+        mcpTotalCalls: mcp.stats.totalCalls,
+        mcpErrorCalls: mcp.stats.errorCalls,
+        mcpLidContextCalls: mcp.stats.boxLidDiscipline.lidAndContextCalls,
+        mcpOpenBoxCalls: mcp.stats.boxLidDiscipline.openBoxCalls,
+        lmTotalCalls: sleepTel?.transducer?.totalCalls ?? sleepTel?.totalLmCalls ?? 0,
+        sleepEventsCount: sleepTelemetryEvents.length,
+        pipelineTraceCount: rt.state.pipelineTrace.length,
+        errorCount: errCounts.error ?? 0,
+        warnCount: errCounts.warn ?? 0,
+      },
+      mcp,
+      sleepTelemetry: sleepTel,
+      events: filteredEvents,
     });
     return true;
   }

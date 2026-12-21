@@ -52,6 +52,7 @@
             <option value="external:untrusted|npc-agent">external:untrusted (Fail-Closed)</option>
           </select>
         </label>
+        <button id="metric-telemetry" class="pill cyan clickable" title="Open Live Telemetry &amp; AI/MCP Usage Audit Hub">Telemetry: 0 MCP</button>
         <button id="metric-errors" class="pill safe clickable" title="Open System Monitor &amp; AI Error Reporter">0 Errors</button>
         <button id="btn-global-reset" class="pill crimson clickable" title="Start a clean empty vault with 1 Odin Core root card">New Clean Vault</button>
       </div>
@@ -404,7 +405,7 @@
                   <button id="ls-preset-fork" class="sm gold" style="flex:1;">@FORK</button>
                   <button id="ls-preset-v51" class="sm cyan" style="flex:1;">v5.1 Promise</button>
                 </div>
-                <textarea id="ls-lab-input" rows="5" placeholder="lorescript v5.0 source..."></textarea>
+                <textarea id="ls-lab-input" rows="5" placeholder="Rune (LoreScript v5.0+) source..."></textarea>
                 <input id="ls-skill-title" type="text" placeholder="Optional Skill Title (if saving as SKL card)" style="width:100%;" />
                 <label style="font-size:11px;"><input id="ls-save-skill" type="checkbox" /> Save as Persistent Skill Card (SKL)</label>
                 <button id="ls-lab-run" class="emerald">Compile &amp; Execute Rune</button>
@@ -1318,14 +1319,72 @@
             <div id="mon-refinery-body" style="display:flex; flex-direction:column; gap:8px;"></div>
           </div>
 
+          <div id="mon-telemetry-card" class="panel-card">
+            <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+              <div>
+                <div class="panel-title">Live Telemetry &amp; AI Usage Audit Hub</div>
+                <div class="muted">Real-time view of every MCP tool call (Box vs Lid discipline), LM transducer call, Core/Sleep action, and error recorded in <code>data/odin-sleep-telemetry.jsonl</code>.</div>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button id="mon-tel-refresh" class="cyan sm" type="button">Refresh Telemetry</button>
+                <button id="mon-tel-copy" class="gold sm" type="button">Copy Telemetry Report</button>
+                <a href="/api/telemetry/live?download=1" class="pill gold" style="text-decoration:none;">Download JSONL</a>
+              </div>
+            </div>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:6px;" id="mon-tel-filters">
+              <button type="button" class="sm primary" data-tel-filter="all">All</button>
+              <button type="button" class="sm" data-tel-filter="mcp">MCP Tool Calls</button>
+              <button type="button" class="sm" data-tel-filter="lm">LM / Chat</button>
+              <button type="button" class="sm" data-tel-filter="core">Core / Sleep</button>
+              <button type="button" class="sm" data-tel-filter="errors">Errors</button>
+            </div>
+            <div id="mon-telemetry-body" style="display:flex; flex-direction:column; gap:8px;">
+              <div class="muted" style="font-size:11.5px;">Click <strong>Refresh Telemetry</strong> to inspect live MCP &amp; AI activity.</div>
+            </div>
+          </div>
+
+          <div id="mon-rom-mcp-card" class="panel-card">
+            <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+              <div>
+                <div class="panel-title">Live MCP Server (<code>/mcp</code>) &amp; Urðarbrunnr ROM Vault</div>
+                <div class="muted">Verify real AI connections over Streamable HTTP MCP, audit Box &amp; Lid discipline, copy client config, and inspect seal-sharded ROM metadata (zero <code>secret.bin</code> exposure).</div>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button id="mon-run-mcp-selftest" class="emerald sm" type="button">Test Live MCP (/mcp)</button>
+                <button id="mon-copy-mcp-config" class="teal sm" type="button">Copy MCP Config</button>
+                <button id="mon-run-snapshot-diff" class="primary sm" type="button">Snapshot &amp; Diff</button>
+              </div>
+            </div>
+            <div id="mon-rom-mcp-body" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <div id="mon-doctor-proof-card" class="panel-card">
+            <div class="panel-header" style="flex-wrap:wrap; gap:8px;">
+              <div>
+                <div class="panel-title">Odin Doctor, Phase 7 Organs &amp; 4-Capability Proof Demo</div>
+                <div class="muted">Run the real 7-point <code>odin doctor</code> check, Phase 7 smoke probe (<strong>Forseti</strong>, <strong>Bifröst</strong>, <strong>Sköll &amp; Hati</strong>, <strong>Niflheim</strong>), and dry-run side-by-side Proof Demo.</div>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button id="mon-run-doctor" class="teal sm" type="button">Run Odin Doctor</button>
+                <button id="mon-run-phase7-probe" class="cyan sm" type="button">Run Phase 7 Organ Probe</button>
+                <button id="mon-run-proof-demo" class="gold sm" type="button">Run 4-Capability Proof Demo</button>
+              </div>
+            </div>
+            <div id="mon-doctor-proof-body" style="display:flex; flex-direction:column; gap:8px;">
+              <div class="muted" style="font-size:11.5px;">Click any button above to run real diagnostics against the live build.</div>
+            </div>
+          </div>
+
           <div class="panel-card">
             <div class="panel-header">
               <div>
                 <div class="panel-title">One-Click Verification Gate (No Benchmarks)</div>
-                <div class="muted">Run Odin's Purity Guard (148 files) and all 20 Odin test suites (Phases 1–8) under the 96 MB test heap flag directly from Hlidskjalf.</div>
+                <div class="muted">Run Odin's Purity Guard (186 core files), Core Engine tests (<code>test:core</code>), Phase 7 Organ tests (7A–7D), and Odin Integration tests under the 96 MB heap profile directly from Hlidskjalf.</div>
               </div>
-              <div class="row">
+              <div class="row" style="flex-wrap:wrap; gap:6px;">
                 <button id="mon-run-purity" class="teal">Run Purity Guard</button>
+                <button id="mon-run-core-tests" class="cyan">Run Core Tests</button>
+                <button id="mon-run-phase7-tests" class="gold">Run Phase 7 Tests</button>
                 <button id="mon-run-odin-tests" class="emerald">Run Odin Test Suite</button>
               </div>
             </div>

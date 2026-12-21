@@ -836,7 +836,7 @@ test('Odin 5c: Knowledge Map computes deterministic semantic swarm clusters, bri
   }
 });
 
-test('Odin 6: Diagnostics error store, AI report formatting, and live Core Self-Test suite pass 5/5 checks', () => {
+test('Odin 6: Diagnostics error store, AI report formatting, and live Core Self-Test suite pass 6/6 checks', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-diag-'));
   const logPath = path.join(tmpDir, 'error-log.jsonl');
   const store = createErrorLogStore({ logFilePath: logPath, maxEntries: 10 });
@@ -853,8 +853,8 @@ test('Odin 6: Diagnostics error store, AI report formatting, and live Core Self-
   assert.ok(fs.existsSync(logPath));
 
   const selftest = runCoreSelfTests();
-  assert.equal(selftest.total, 5);
-  assert.equal(selftest.passed, 5, `Self-test failure: ${JSON.stringify(selftest.checks.filter((c) => !c.ok))}`);
+  assert.equal(selftest.total, 6);
+  assert.equal(selftest.passed, 6, `Self-test failure: ${JSON.stringify(selftest.checks.filter((c) => !c.ok))}`);
   assert.equal(selftest.ok, true);
 
   const reportMd = formatAiDiagnosticReport({
@@ -867,7 +867,7 @@ test('Odin 6: Diagnostics error store, AI report formatting, and live Core Self-
   assert.ok(reportMd.includes('# Odin Diagnostic Report (Ready for Coding AI)'));
   assert.ok(reportMd.includes('Shadow card blocked during test'));
   assert.ok(reportMd.includes('LS3136'));
-  assert.ok(reportMd.includes('5/5 passed'));
+  assert.ok(reportMd.includes('6/6 passed'));
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

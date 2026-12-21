@@ -23,8 +23,10 @@ import {
 import { ROOT_ANCHOR_NUID } from '../httpUtils.mjs';
 import {
   DATA_ROOT_DIR,
+  appendSleepTelemetryEvent,
   getActiveWorkspacePaths,
   getDefaultLoopbackConfig,
+  recordTrace,
   rt,
   semanticIndex,
 } from '../runtimeState.mjs';
@@ -42,7 +44,209 @@ import {
 } from '../vaultSession.mjs';
 
 const MAX_HTTP_MCP_SESSIONS = 32;
+const MAX_MCP_CALL_LOG = 50;
 const httpMcpSessions = new Map();
+const mcpCallHistory = [];
+const mcpToolStats = {
+  totalCalls: 0,
+  errorCalls: 0,
+  byTool: Object.create(null),
+  boxLidDiscipline: {
+    lidAndContextCalls: 0,
+    openBoxCalls: 0,
+  },
+};
+
+const LID_CONTEXT_ACTIONS = new Set(['lid', 'search', 'bfs', 'path', 'parents', 'children', 'lookup', 'context', 'recall']);
+
+function recordMcpToolTelemetry(ev) {
+  mcpToolStats.totalCalls += 1;
+  if (!ev.ok || ev.isError) mcpToolStats.errorCalls += 1;
+
+  if (!Object.prototype.hasOwnProperty.call(mcpToolStats.byTool, ev.toolName)) {
+    mcpToolStats.byTool[ev.toolName] = { calls: 0, errors: 0, totalMs: 0 };
+  }
+  const bucket = mcpToolStats.byTool[ev.toolName];
+  bucket.calls += 1;
+  if (!ev.ok || ev.isError) bucket.errors += 1;
+  bucket.totalMs += Math.max(0, Number(ev.durationMs ?? 0));
+
+  if (ev.toolName === 'odin_huginn' && ev.action === 'open') {
+    mcpToolStats.boxLidDiscipline.openBoxCalls += 1;
+  } else if (
+    (ev.toolName === 'odin_huginn' && (!ev.action || LID_CONTEXT_ACTIONS.has(ev.action))) ||
+    (ev.toolName === 'odin_muninn' && (!ev.action || LID_CONTEXT_ACTIONS.has(ev.action)))
+  ) {
+    mcpToolStats.boxLidDiscipline.lidAndContextCalls += 1;
+  }
+
+  const sanitizedEntry = {
+    timestamp: ev.timestamp,
+    sessionId: String(ev.sessionId ?? '').slice(0, 12),
+    toolName: ev.toolName,
+    action: ev.action ?? null,
+    argKeys: Array.isArray(ev.argKeys) ? ev.argKeys.slice(0, 12) : [],
+    durationMs: Math.max(0, Number(ev.durationMs ?? 0)),
+    ok: Boolean(ev.ok),
+    isError: Boolean(ev.isError),
+    ...(ev.errorCode ? { errorCode: String(ev.errorCode) } : {}),
+  };
+  mcpCallHistory.unshift(sanitizedEntry);
+  if (mcpCallHistory.length > MAX_MCP_CALL_LOG) {
+    mcpCallHistory.length = MAX_MCP_CALL_LOG;
+  }
+
+  const label = `${ev.toolName}${ev.action ? `:${ev.action}` : ''}`;
+  recordTrace(
+    'MCP Server',
+    ev.ok ? 'tool_ok' : 'tool_err',
+    `${label} (${sanitizedEntry.durationMs}ms, session=${sanitizedEntry.sessionId || 'local'})`,
+  );
+  appendSleepTelemetryEvent({
+    eventType: 'mcp_tool_call',
+    system: 'MCP',
+    toolName: ev.toolName,
+    action: ev.action ?? null,
+    durationMs: sanitizedEntry.durationMs,
+    ok: sanitizedEntry.ok,
+    isError: sanitizedEntry.isError,
+    argKeys: sanitizedEntry.argKeys,
+    ...(ev.errorCode ? { errorCode: String(ev.errorCode) } : {}),
+  });
+}
+
+export function getMcpStatusSnapshot() {
+  const security = createSecurityConfigFromEnv();
+  const sessions = [];
+  let visibleToolNames = [];
+  let availableToolCount = 0;
+  for (const [k, v] of httpMcpSessions.entries()) {
+    sessions.push({
+      sessionId: k.slice(0, 12),
+      lastUsedAt: v.lastUsedAt,
+    });
+    if (visibleToolNames.length === 0 && v.server) {
+      visibleToolNames = v.server.getVisibleTools().map((t) => t.name);
+      availableToolCount = v.server.allTools.length;
+    }
+  }
+  const byToolCopy = {};
+  for (const [k, v] of Object.entries(mcpToolStats.byTool)) {
+    byToolCopy[k] = {
+      calls: v.calls,
+      errors: v.errors,
+      totalMs: v.totalMs,
+      avgMs: v.calls > 0 ? Math.round((v.totalMs / v.calls) * 10) / 10 : 0,
+    };
+  }
+  return {
+    endpoint: '/mcp',
+    activeSessions: httpMcpSessions.size,
+    maxSessions: MAX_HTTP_MCP_SESSIONS,
+    workspaceId: rt.activeWorkspaceId || 'default',
+    profile: security.profile,
+    readOnly: security.readOnly,
+    availableToolCount: availableToolCount || 11,
+    visibleToolNames,
+    stats: {
+      totalCalls: mcpToolStats.totalCalls,
+      errorCalls: mcpToolStats.errorCalls,
+      byTool: byToolCopy,
+      boxLidDiscipline: { ...mcpToolStats.boxLidDiscipline },
+    },
+    recentCalls: mcpCallHistory.slice(0, 25),
+    sessions,
+  };
+}
+
+export async function runLiveMcpSelfTest() {
+  const startedAt = Date.now();
+  const sessionKey = 'odin-mcp-selftest';
+  const wsPaths = getActiveWorkspacePaths();
+  const testServer = createObservatoryMcpServerForSession(sessionKey, wsPaths);
+  const checks = [];
+
+  const runRpc = async (id, name, method, params) => {
+    const t0 = Date.now();
+    try {
+      const resp = await testServer.router.handleMessage(
+        { jsonrpc: '2.0', id, method, params },
+        sessionKey,
+      );
+      const errObj = resp?.error;
+      const isToolErr = Boolean(resp?.result?.isError);
+      const ok = !errObj && !isToolErr;
+      checks.push({
+        name,
+        ok,
+        durationMs: Math.max(0, Date.now() - t0),
+        detail: errObj
+          ? errObj.message
+          : (isToolErr
+            ? String(resp?.result?.content?.[0]?.text ?? 'Tool error').slice(0, 140)
+            : 'OK'),
+      });
+      return resp;
+    } catch (err) {
+      checks.push({
+        name,
+        ok: false,
+        durationMs: Math.max(0, Date.now() - t0),
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  };
+
+  try {
+    await runRpc(1, 'initialize', 'initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'odin-observatory-selftest', version: '1.0.0' },
+    });
+    const listRes = await runRpc(2, 'tools/list', 'tools/list', {});
+    const visibleTools = Array.isArray(listRes?.result?.tools)
+      ? listRes.result.tools.map((t) => t.name)
+      : [];
+    await runRpc(3, 'odin_huginn:search', 'tools/call', {
+      name: 'odin_huginn',
+      arguments: { action: 'search', query: 'Odin', asObserver: 'external:selftest', asRole: 'npc-agent' },
+    });
+    await runRpc(4, 'odin_muninn:token_metrics', 'tools/call', {
+      name: 'odin_muninn',
+      arguments: {
+        action: 'token_metrics',
+        prose: 'Odin keeps canonical memory and symbolic graphs outside the transformer context window.',
+      },
+    });
+    await runRpc(5, 'odin_solver:csp_solve', 'tools/call', {
+      name: 'odin_solver',
+      arguments: {
+        action: 'csp_solve',
+        variables: [
+          { id: 'slot_a', domain: ['alpha', 'beta'] },
+          { id: 'slot_b', domain: ['alpha', 'beta'] },
+        ],
+        constraints: [{ kind: 'all_different', variables: ['slot_a', 'slot_b'] }],
+        cspMode: 'solve_one',
+      },
+    });
+    const ok = checks.every((c) => c.ok);
+    return {
+      ok,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      visibleTools,
+      checks,
+      stats: getMcpStatusSnapshot().stats,
+    };
+  } finally {
+    try {
+      testServer.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
 
 export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
   const security = createSecurityConfigFromEnv();
@@ -188,7 +392,9 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
 
 function createObservatoryMcpServerForSession(sessionKey, wsPaths) {
   const sessionAdapter = createObservatoryMcpSessionAdapter(sessionKey, wsPaths);
-  return createOdinMcpServer(sessionAdapter);
+  return createOdinMcpServer(sessionAdapter, {
+    onToolCall: recordMcpToolTelemetry,
+  });
 }
 
 function getOrCreateObservatoryMcpServer(sessionKey) {

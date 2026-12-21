@@ -2,6 +2,7 @@
 // @intent: HTTP routes for uploads, state snapshots, cards, links, progress, reset/undo, knowledge map, core CRUD, LoreScript run, ops, and tag behaviors.
 
 import fs from 'node:fs';
+import v8 from 'node:v8';
 import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
   LORE_ENTRY_FLAGS,
@@ -46,6 +47,7 @@ import {
   buildWorldTelemetry,
   formatStateCardSummary,
 } from '../statePayloads.mjs';
+import { getMcpStatusSnapshot } from './mcpRoutes.mjs';
 import {
   cleanupStagedUpload,
   receiveBinaryUpload,
@@ -791,18 +793,28 @@ if (req.method === 'GET' && url.pathname === '/api/core/export') {
 
 if (req.method === 'GET' && url.pathname === '/api/core/pantheon') {
     const mem = process.memoryUsage();
+    const mcpSnap = getMcpStatusSnapshot();
+    const liveOrganCount = PANTHEON_MANIFEST.filter((p) => (p.status ?? 'live') === 'live').length;
+    const optInOrganCount = PANTHEON_MANIFEST.length - liveOrganCount;
+    const heapLimitMb = Math.round(v8.getHeapStatistics().heap_size_limit / (1024 * 1024));
     sendJson(res, 200, {
       pantheon: PANTHEON_MANIFEST,
+      pantheonCount: PANTHEON_MANIFEST.length,
+      liveOrganCount,
+      optInOrganCount,
       valkyries: VALKYRIE_ROSTER,
       refineryCount: countRefineryRecords(),
       semanticIndexedCards: reindexWorldSemantics(),
       yggdrasilSynsets: getDefaultYggdrasilLexicon().size,
       vaultExists: fs.existsSync(getActiveWorkspacePaths().vaultPath),
+      mcpSessions: mcpSnap.activeSessions,
+      mcpTotalCalls: mcpSnap.stats.totalCalls,
+      romMounted: Boolean(rt.state.romVaultStatus?.mounted),
       heap: {
         heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
         heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
         rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
-        capMb: 96,
+        capMb: heapLimitMb,
       },
     });
     return true;

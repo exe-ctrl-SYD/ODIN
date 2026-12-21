@@ -7,6 +7,7 @@ import {
   attachStdioTransport,
   createMcpProtocolRouter,
   handleStreamableHttpMcp,
+  type McpToolCallTelemetryEvent,
   type McpToolDefinition,
   type OdinMcpProtocolRouter,
 } from './protocol';
@@ -48,7 +49,14 @@ export interface OdinMcpServerInstance {
   close(): void;
 }
 
-export function createOdinMcpServer(session: OdinMcpSession): OdinMcpServerInstance {
+export interface CreateOdinMcpServerOptions {
+  readonly onToolCall?: (ev: McpToolCallTelemetryEvent) => void;
+}
+
+export function createOdinMcpServer(
+  session: OdinMcpSession,
+  options: CreateOdinMcpServerOptions = {},
+): OdinMcpServerInstance {
   const allTools: McpToolDefinition[] = [
     ...createCorePantheonTools(session),
     ...createCognitiveAndCrucibleTools(session),
@@ -85,6 +93,7 @@ export function createOdinMcpServer(session: OdinMcpSession): OdinMcpServerInsta
     listResourceTemplates: () => listOdinMcpResourceTemplates(),
     readResource: (uri) => readOdinMcpResource(session, uri),
     listPrompts: () => listOdinMcpPrompts(),
+    onToolCall: options.onToolCall,
   });
 
   return {

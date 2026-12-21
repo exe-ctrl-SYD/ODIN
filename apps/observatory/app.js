@@ -574,6 +574,14 @@ document.getElementById('kmap-btn-goto-chat')?.addEventListener('click', () => {
   switchWorkspace('chat');
 });
 
+document.getElementById('metric-telemetry')?.addEventListener('click', () => {
+  switchWorkspace('monitor');
+  setTimeout(() => {
+    document.getElementById('mon-telemetry-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    refreshLiveTelemetry();
+  }, 40);
+});
+
 document.getElementById('metric-errors').addEventListener('click', () => {
   switchWorkspace('monitor');
 });
@@ -3676,16 +3684,28 @@ function renderMonitorWorkspace(st) {
       <div class="health-value">RSP ${rsp.stressMilli ?? 0} (${escapeHtml(rsp.dominantTag ?? 'neutral')})</div>
       <div class="muted">Heb≤${promiseBook.hebbCeilingMilli ?? 100} • Fit≤${promiseBook.fitCapMilli ?? 200} • Pack: ${escapeHtml(organs.sleepImmuneGate?.domainPack ?? 'general')}</div>
     </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>Urðarbrunnr ROM Vault</span><span class="pill cyan" style="font-size:9.5px;">${st.romVault?.mounted ? 'ROM+WAL' : 'RAM'}</span></div>
+      <div class="health-value">${st.romVault?.mounted ? 'Mounted' : 'Session RAM'}</div>
+      <div class="muted">Shards: ${(st.romVault?.openedShards ?? []).length} • Beacons: ${st.romVault?.beaconCount ?? 0} • Zero secret leak</div>
+    </div>
+    <div class="health-card">
+      <div class="telemetry-title"><span>MCP Server (/mcp)</span><span class="pill safe" style="font-size:9.5px;">LOOPBACK</span></div>
+      <div class="health-value" id="mon-health-mcp-value">Active</div>
+      <div class="muted" id="mon-health-mcp-sub">Click Test Live MCP below to verify</div>
+    </div>
   `;
 
   refreshRefineryPreview();
+  refreshLiveTelemetry();
+  refreshRomAndMcpCard();
 
   const stBody = document.getElementById('mon-selftest-body');
   const failCopyBtn = document.getElementById('mon-copy-fail-ai');
   const stRes = st.lastSelfTest;
   if (!stRes) {
     failCopyBtn.style.display = 'none';
-    stBody.innerHTML = '<div class="muted">Click <strong>Run Core Self-Tests</strong> to verify all 5 Core pillars in ~20ms.</div>';
+    stBody.innerHTML = '<div class="muted">Click <strong>Run Core Self-Tests</strong> to verify all 6 Core pillars (including Phase 7 Organs) in ~20ms.</div>';
   } else {
     failCopyBtn.style.display = stRes.failed > 0 ? 'inline-block' : 'none';
     stBody.innerHTML = `
@@ -5149,18 +5169,30 @@ async function refreshPantheonAndHeap() {
     if (refEl && typeof data.refineryCount === 'number') {
       refEl.textContent = `Refinery: ${data.refineryCount} SFT`;
     }
+    const telEl = document.getElementById('metric-telemetry');
+    if (telEl && typeof data.mcpTotalCalls === 'number') {
+      telEl.textContent = `Telemetry: ${data.mcpTotalCalls} MCP`;
+    }
     const grid = document.getElementById('mon-pantheon-grid');
     if (grid && Array.isArray(data.pantheon)) {
       grid.innerHTML = data.pantheon
         .map(
-          (p) => `
+          (p) => {
+            const status = p.status || (p.norseName === 'Hlidskjalf' ? 'opt-in' : 'live');
+            const statusClass = status === 'opt-in' ? 'cyan' : 'safe';
+            return `
           <div class="health-card">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
               <strong style="color:var(--gold);">${escapeHtml(p.norseName)}</strong>
+              <span class="pill ${statusClass}" style="font-size:9.5px;">${escapeHtml(status)}</span>
+            </div>
+            <div class="row" style="gap:4px; margin-top:4px; flex-wrap:wrap;">
               <span class="pill" style="font-size:10px;">${escapeHtml(p.technicalName)}</span>
+              ${p.asciiAlias ? `<span class="pill gold" style="font-size:9.5px;">alias: ${escapeHtml(p.asciiAlias)}</span>` : ''}
             </div>
             <div class="muted" style="font-size:11px; margin-top:4px;"><em>${escapeHtml(p.meaning)}</em> — ${escapeHtml(p.role)}</div>
-          </div>`,
+          </div>`;
+          },
         )
         .join('');
     }
@@ -5946,8 +5978,180 @@ async function runMonitorVerificationTarget(btn, target, loadingLabel) {
 document.getElementById('mon-run-purity')?.addEventListener('click', (e) =>
   runMonitorVerificationTarget(e.currentTarget, 'purity', 'Checking Purity...'),
 );
+document.getElementById('mon-run-core-tests')?.addEventListener('click', (e) =>
+  runMonitorVerificationTarget(e.currentTarget, 'core', 'Running Core Tests...'),
+);
+document.getElementById('mon-run-phase7-tests')?.addEventListener('click', (e) =>
+  runMonitorVerificationTarget(e.currentTarget, 'phase7', 'Running Phase 7 Tests...'),
+);
 document.getElementById('mon-run-odin-tests')?.addEventListener('click', (e) =>
   runMonitorVerificationTarget(e.currentTarget, 'odin', 'Running Odin Suite...'),
+);
+
+let activeTelemetryFilter = 'all';
+let lastTelemetrySnapshot = null;
+
+async function refreshLiveTelemetry(filterOverride) {
+  if (filterOverride) activeTelemetryFilter = filterOverride;
+  const body = document.getElementById('mon-telemetry-body');
+  if (!body) return;
+  try {
+    const data = await api(`/api/telemetry/live?filter=${encodeURIComponent(activeTelemetryFilter)}`);
+    lastTelemetrySnapshot = data;
+    const k = data.kpis ?? {};
+    const telPill = document.getElementById('metric-telemetry');
+    if (telPill) {
+      telPill.textContent = `Telemetry: ${k.mcpTotalCalls ?? 0} MCP`;
+    }
+    const lidTotal = (k.mcpLidContextCalls ?? 0) + (k.mcpOpenBoxCalls ?? 0);
+    const lidPct = lidTotal > 0 ? Math.round(((k.mcpLidContextCalls ?? 0) / lidTotal) * 100) : 100;
+    const rows = (data.events ?? []).slice(0, 35).map((ev) => {
+      const badgeCls = ev.source === 'mcp' ? 'cyan' : (ev.source === 'lm' ? 'gold' : (ev.source === 'errors' ? 'crimson' : 'safe'));
+      return `
+        <div class="check-row" style="align-items:flex-start;">
+          <div style="min-width:0; flex:1;">
+            <div style="font-size:11.5px; display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span class="pill ${badgeCls}" style="font-size:9.5px;">${escapeHtml(ev.source.toUpperCase())}</span>
+              <strong>${escapeHtml(ev.system)}</strong>
+              <span class="muted">${escapeHtml(ev.stage)}</span>
+            </div>
+            <div class="muted" style="font-size:11px; word-break:break-word; margin-top:2px;">${escapeHtml(ev.summary)}</div>
+          </div>
+          <span class="muted" style="font-family:var(--mono); font-size:10px; white-space:nowrap;">${escapeHtml(String(ev.timestamp ?? '').slice(11, 19))}</span>
+        </div>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="health-grid">
+        <div class="health-card"><div class="telemetry-title"><span>MCP Tool Calls</span><span>${k.mcpErrorCalls ?? 0} err</span></div><div class="health-value">${k.mcpTotalCalls ?? 0}</div><div class="muted">Real @workspace/mcp calls</div></div>
+        <div class="health-card"><div class="telemetry-title"><span>Box &amp; Lid Discipline</span><span>${lidPct}% Lid-first</span></div><div class="health-value">${k.mcpLidContextCalls ?? 0} / ${k.mcpOpenBoxCalls ?? 0}</div><div class="muted">Lid+Context vs raw Box opens</div></div>
+        <div class="health-card"><div class="telemetry-title"><span>LM Transducer Calls</span><span>Logged</span></div><div class="health-value">${k.lmTotalCalls ?? 0}</div><div class="muted">Sleep events: ${k.sleepEventsCount ?? 0}</div></div>
+        <div class="health-card"><div class="telemetry-title"><span>Errors / Warnings</span><span>Live</span></div><div class="health-value" style="color:${(k.errorCount ?? 0) > 0 ? '#fca5a5' : '#6ee7b7'};">${k.errorCount ?? 0} / ${k.warnCount ?? 0}</div><div class="muted">Trace ring: ${k.pipelineTraceCount ?? 0}</div></div>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:5px; max-height:260px; overflow-y:auto;">
+        ${rows || '<div class="muted" style="font-size:11.5px;">No events match this filter yet. Run <strong>Test Live MCP (/mcp)</strong> or interact with Odin to record live telemetry.</div>'}
+      </div>`;
+  } catch (err) {
+    body.innerHTML = `<div class="muted" style="font-size:11.5px;">Failed to load live telemetry: ${escapeHtml(err?.message || err)}</div>`;
+  }
+}
+
+async function refreshRomAndMcpCard(extraHtml = '') {
+  const body = document.getElementById('mon-rom-mcp-body');
+  if (!body) return;
+  try {
+    const [mcp, rom] = await Promise.all([api('/api/mcp/status'), api('/api/rom/status')]);
+    const valEl = document.getElementById('mon-health-mcp-value');
+    const subEl = document.getElementById('mon-health-mcp-sub');
+    if (valEl) valEl.textContent = `${mcp.stats?.totalCalls ?? 0} Calls`;
+    if (subEl) subEl.textContent = `${mcp.activeSessions ?? 0} active session(s) • profile=${mcp.profile}`;
+    const snippet = JSON.stringify(mcp.configSnippet ?? { mcpServers: { odin: { url: 'http://127.0.0.1:3100/mcp' } } }, null, 2);
+    body.dataset.mcpSnippet = snippet;
+    body.innerHTML = `
+      <div class="health-grid">
+        <div class="health-card"><div class="telemetry-title"><span>MCP Endpoint</span><span>${escapeHtml(mcp.profile || 'lite')}</span></div><div class="health-value">${escapeHtml(mcp.endpoint || '/mcp')}</div><div class="muted">Sessions: ${mcp.activeSessions ?? 0}/${mcp.maxSessions ?? 32} • Tools: ${mcp.availableToolCount ?? 11}</div></div>
+        <div class="health-card"><div class="telemetry-title"><span>ROM Mode</span><span>${escapeHtml(rom.romMode || 'ram')}</span></div><div class="health-value">${rom.mounted ? 'ROM+WAL' : 'Session RAM'}</div><div class="muted">Shards: ${(rom.openedShards ?? []).join(', ') || 'none'} • Beacons: ${rom.beaconCount ?? 0} • Heat: ${rom.meanHeatMilli ?? 0}</div></div>
+      </div>
+      <details>
+        <summary style="cursor:pointer; font-size:11.5px;">Client MCP Config (Cursor / Claude / VS Code)</summary>
+        <pre class="code telemetry-block" style="margin-top:6px;">${escapeHtml(snippet)}</pre>
+      </details>
+      ${extraHtml}`;
+  } catch (err) {
+    body.innerHTML = `<div class="muted" style="font-size:11.5px;">Unable to read MCP/ROM status: ${escapeHtml(err?.message || err)}</div>`;
+  }
+}
+
+document.getElementById('mon-tel-refresh')?.addEventListener('click', () => refreshLiveTelemetry());
+document.getElementById('mon-tel-copy')?.addEventListener('click', async () => {
+  const md = [
+    '# Odin Live Telemetry Report',
+    '```json',
+    JSON.stringify(lastTelemetrySnapshot ?? {}, null, 2),
+    '```',
+  ].join('\n');
+  const ok = await copyToClipboard(md);
+  showToast(ok ? 'Copied Telemetry Report' : 'Copy Failed', ok ? 'ok' : 'error');
+});
+document.querySelectorAll('#mon-tel-filters [data-tel-filter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#mon-tel-filters [data-tel-filter]').forEach((b) => b.classList.remove('primary'));
+    btn.classList.add('primary');
+    refreshLiveTelemetry(btn.getAttribute('data-tel-filter') || 'all');
+  });
+});
+
+document.getElementById('mon-copy-mcp-config')?.addEventListener('click', async () => {
+  const body = document.getElementById('mon-rom-mcp-body');
+  const snippet = body?.dataset?.mcpSnippet || JSON.stringify({ mcpServers: { odin: { url: 'http://127.0.0.1:3100/mcp' } } }, null, 2);
+  const ok = await copyToClipboard(snippet);
+  showToast(ok ? 'Copied MCP Config' : 'Copy Failed', ok ? 'ok' : 'error');
+});
+
+document.getElementById('mon-run-mcp-selftest')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Testing /mcp...', async () => {
+    const res = await api('/api/mcp/selftest', 'POST', {});
+    const rows = (res.checks ?? []).map((c) => `
+      <div class="check-row">
+        <div><strong>${c.ok ? '<span class="badge-ok">PASS</span>' : '<span class="badge-fail">FAIL</span>'} ${escapeHtml(c.name)}</strong> <span class="muted">${escapeHtml(c.detail)}</span></div>
+        <span class="pill" style="font-size:10px;">${c.durationMs} ms</span>
+      </div>`).join('');
+    await refreshRomAndMcpCard(`<div class="pill ${res.ok ? 'safe' : 'crimson'}" style="align-self:flex-start;">Live MCP Self-Test: ${res.ok ? 'PASS' : 'FAIL'} (${res.durationMs} ms • ${res.visibleTools?.length ?? 0} visible tools)</div>${rows}`);
+    await refreshLiveTelemetry();
+    showToast(`Live MCP Self-Test ${res.ok ? 'Passed' : 'Failed'}`, res.ok ? 'ok' : 'error', `${res.checks?.length ?? 0} JSON-RPC checks`);
+  }),
+);
+
+document.getElementById('mon-run-snapshot-diff')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Comparing...', async () => {
+    const res = await api('/api/vault/snapshot-diff', 'POST', {});
+    const d = res.diff ?? {};
+    const html = `<div class="check-row"><div><strong>SHA-256 Snapshot Diff:</strong> ${d.equal ? '<span class="badge-ok">IDENTICAL</span>' : '<span class="pill warn">CHANGED</span>'} — shards modified=${d.shards?.modified?.length ?? 0}, deltas modified=${d.deltaEntries?.modified?.length ?? 0}</div><span class="pill" style="font-size:10px;">${escapeHtml(String(res.afterHash ?? '').slice(0, 12))}</span></div>`;
+    await refreshRomAndMcpCard(html);
+  }),
+);
+
+document.getElementById('mon-run-doctor')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Running Doctor...', async () => {
+    const res = await api('/api/doctor');
+    const r = res.report ?? {};
+    const out = document.getElementById('mon-doctor-proof-body');
+    if (out) {
+      out.innerHTML = `
+        <div class="pill ${r.ok ? 'safe' : 'crimson'}" style="align-self:flex-start;">odin doctor: ${r.ok ? 'HEALTHY' : 'ISSUE'} • ${r.heapUsedMb}/${r.heapLimitMb} MB (${r.heapHeadroomMb} MB headroom)</div>
+        ${(r.checks ?? []).map((c) => `<div class="check-row"><div><strong>${c.ok ? '<span class="badge-ok">PASS</span>' : '<span class="badge-fail">FAIL</span>'} ${escapeHtml(c.id)}</strong><div class="muted" style="font-size:11px;">${escapeHtml(c.detail)}</div></div></div>`).join('')}`;
+    }
+    showToast(`odin doctor: ${r.ok ? 'HEALTHY' : 'ISSUE'}`, r.ok ? 'ok' : 'error', `${r.heapHeadroomMb} MB free`);
+  }),
+);
+
+document.getElementById('mon-run-phase7-probe')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Probing Organs...', async () => {
+    const res = await api('/api/organs/phase7-probe');
+    const p = res.probe ?? {};
+    const out = document.getElementById('mon-doctor-proof-body');
+    if (out) {
+      out.innerHTML = `
+        <div class="pill ${p.ok ? 'safe' : 'crimson'}" style="align-self:flex-start;">Phase 7 Organ Probe: ${p.ok ? 'ALL PASS' : 'CHECK'}</div>
+        <div class="check-row"><div><strong>Forseti</strong> CMI Dedup</div><span class="${p.cmiSuppressedDuplicate ? 'badge-ok' : 'badge-fail'}">${p.cmiSuppressedDuplicate ? 'PASS' : 'FAIL'}</span></div>
+        <div class="check-row"><div><strong>Bifröst</strong> Optics TIR Echo Detection</div><span class="${p.tirDetected ? 'badge-ok' : 'badge-fail'}">${p.tirDetected ? 'PASS' : 'FAIL'}</span></div>
+        <div class="check-row"><div><strong>Sköll &amp; Hati</strong> SIS Brake Halt</div><span class="${p.sisBrakeHalted ? 'badge-ok' : 'badge-fail'}">${p.sisBrakeHalted ? 'PASS' : 'FAIL'}</span></div>
+        <div class="check-row"><div><strong>Niflheim</strong> Echo State Relevance Cooling</div><span class="${p.coolingReducedHeat ? 'badge-ok' : 'badge-fail'}">${p.coolingReducedHeat ? 'PASS' : 'FAIL'}</span></div>`;
+    }
+  }),
+);
+
+document.getElementById('mon-run-proof-demo')?.addEventListener('click', (e) =>
+  withButtonLoading(e.currentTarget, 'Running Proof Demo...', async () => {
+    const res = await api('/api/proof-demo/run', 'POST', {});
+    const s = res.scorecard ?? {};
+    const out = document.getElementById('mon-doctor-proof-body');
+    if (out) {
+      out.innerHTML = `
+        <div class="pill ${s.odinPassed === s.totalCapabilities ? 'safe' : 'warn'}" style="align-self:flex-start;">Proof Demo: ${s.odinPassed}/${s.totalCapabilities} Passed • ${s.tokenReductionPct}% token reduction • ${s.heapUsedMb}/${s.heapLimitMb} MB</div>
+        ${(s.capabilities ?? []).map((c) => `<div class="check-row"><div><strong>${c.odinPassed ? '<span class="badge-ok">PASS</span>' : '<span class="badge-fail">FAIL</span>'} ${escapeHtml(c.label)}</strong><div class="muted" style="font-size:11px;">${escapeHtml(c.detail)}</div></div><span class="pill" style="font-size:10px;">-${c.tokenReductionPct}% tok</span></div>`).join('')}`;
+    }
+    refreshLiveTelemetry();
+  }),
 );
 
 // LoreScript v5.0 Thinking Tree & Skill Lab listeners

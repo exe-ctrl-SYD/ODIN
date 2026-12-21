@@ -6,8 +6,13 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
+  EchoStateReservoir,
+  createDualControlState,
   createEngine,
   createInMemoryStore,
+  deduplicateHorizonByCmi,
+  detectEchoChamberTir,
+  evaluateBehavioralControlStep,
 } from '../../packages/core/dist/index.js';
 import {
   analyzeProseWithTextacy,
@@ -500,6 +505,39 @@ export function runCoreSelfTests() {
         throw new Error('Replay projection hash diverged from stored world hash');
       }
       return `${replay.verification.count} journal events verified; projection hash matches stored state`;
+    }),
+  );
+
+  checks.push(
+    runCheck('phase7-organs', 'Phase 7 Organs (Bifröst, Sköll & Hati, Niflheim, Forseti)', () => {
+      const dedup = deduplicateHorizonByCmi(
+        [
+          { id: 'dup', text: 'thermal coolant loop', baseScoreMilli: 900 },
+          { id: 'novel', text: 'bypass manifold valve surge', baseScoreMilli: 700 },
+        ],
+        { goalText: 'thermal coolant loop bypass manifold valve', parentLidText: 'thermal coolant loop' },
+      );
+      if (!dedup.selected.some((s) => s.candidate.id === 'novel')) {
+        throw new Error('Forseti CMI dedup failed to prioritize novel clue');
+      }
+      const tir = detectEchoChamberTir([
+        { id: 'a', indexMilli: 1650, incidenceDeg: 60 },
+        { id: 'b', indexMilli: 1000, incidenceDeg: 30 },
+      ]);
+      if (!tir.tirDetected) throw new Error('Bifröst TIR echo chamber was not detected');
+      const brake = evaluateBehavioralControlStep(
+        createDualControlState({ sesMilli: 1000, sisMilli: 800 }),
+        { cueMilli: 1000, contextFitMilli: 1000 },
+      );
+      if (brake.decision !== 'halt_brake' || brake.allowed) {
+        throw new Error(`Sköll & Hati brake expected halt_brake, got ${brake.decision}`);
+      }
+      const reservoir = new EchoStateReservoir({ capacity: 8, baselineHeatMilli: 100, initialHeatMilli: 800 });
+      const cool = reservoir.coolBeaconList([{ chunkId: 'c1', heatMilli: 900 }], 4);
+      if (!(cool.meanHeatAfterMilli < cool.meanHeatBeforeMilli)) {
+        throw new Error('Niflheim EchoStateReservoir did not reduce beacon heat');
+      }
+      return `CMI dedup OK, TIR=[BIAS/TIR], brake=${brake.decision}, heat ${cool.meanHeatBeforeMilli}->${cool.meanHeatAfterMilli}`;
     }),
   );
 
