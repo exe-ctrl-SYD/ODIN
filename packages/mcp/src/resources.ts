@@ -3,6 +3,7 @@
 
 import {
   LORESCRIPT_V5_GBNF_GRAMMAR,
+  RUNE_V5_GBNF_GRAMMAR,
   buildOpCallGbnfGrammar,
 } from '@workspace/core';
 import { ROOT_ANCHOR_NUID, type OdinMcpSession } from './headlessSession';
@@ -56,9 +57,15 @@ export function listOdinMcpResources(): readonly McpResourceDefinition[] {
       mimeType: 'application/json',
     },
     {
+      uri: 'odin://grammar/rune.gbnf',
+      name: 'Rune v5 GBNF Grammar',
+      description: 'llama.cpp-compatible GBNF grammar constraining local SLM generation to valid Rune v5.',
+      mimeType: 'text/plain',
+    },
+    {
       uri: 'odin://grammar/lorescript.gbnf',
-      name: 'LoreScript v5 GBNF Grammar',
-      description: 'llama.cpp-compatible GBNF grammar constraining local SLM generation to valid LoreScript v5.',
+      name: 'Rune v5 GBNF Grammar (Legacy Alias)',
+      description: 'Compatibility alias for odin://grammar/rune.gbnf.',
       mimeType: 'text/plain',
     },
     {
@@ -86,8 +93,8 @@ export function listOdinMcpResourceTemplates(): readonly McpResourceTemplateDefi
     },
     {
       uriTemplate: 'odin://card/{nuid}/box',
-      name: 'Card Box (Prose & LoreScript)',
-      description: 'Full Box prose and executable LoreScript source (enforces Heimdall downward seal inheritance).',
+      name: 'Card Box (Prose & Rune)',
+      description: 'Full Box prose and executable Rune source (enforces Heimdall downward seal inheritance).',
       mimeType: 'text/plain',
     },
   ];
@@ -169,6 +176,10 @@ export function readOdinMcpResource(
   if (uri === 'odin://changes/recent') {
     const changes = engine.queries.changes.list({ worldId }).slice(-25);
     return { uri, mimeType: 'application/json', text: JSON.stringify({ changes }, null, 2) };
+  }
+
+  if (uri === 'odin://grammar/rune.gbnf') {
+    return { uri, mimeType: 'text/plain', text: RUNE_V5_GBNF_GRAMMAR };
   }
 
   if (uri === 'odin://grammar/lorescript.gbnf') {

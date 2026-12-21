@@ -23,6 +23,7 @@ export interface EpistemicKnowledgeSnapshot {
   knownFacts: Array<{ topic: string; statement: string; confidence: number; source: string; isSecret?: boolean }>;
   witnessedMemories: Array<{ summary: string; emotionalImprint?: string }>;
   rumorsAndBeliefs: Array<{ topic: string; claim: string; believedAccuracy: number }>;
+  unverifiedClaims?: Array<{ topic: string; claim: string; believedAccuracy: number }>;
   forbiddenTopics: string[];
 }
 
@@ -107,6 +108,11 @@ export function assembleContextHorizon(
         emotionalImprint: m.emotionalImprint,
       })),
       rumorsAndBeliefs: knowledge.rumorsAndBeliefs.map((r) => ({
+        topic: r.topic,
+        claim: r.claim,
+        believedAccuracy: r.believedAccuracy,
+      })),
+      unverifiedClaims: knowledge.rumorsAndBeliefs.map((r) => ({
         topic: r.topic,
         claim: r.claim,
         believedAccuracy: r.believedAccuracy,

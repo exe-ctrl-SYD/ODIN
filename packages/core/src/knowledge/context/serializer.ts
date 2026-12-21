@@ -1,12 +1,16 @@
-import type { LoreContextDocument } from './types';
+import type { LoreContextDocument, RuneContextHeader } from './types';
 import { compareCodeUnit } from '../../kernel/fixedMath';
 
 function sortRecord(record: Readonly<Record<string, unknown>>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(record).sort(([left], [right]) => compareCodeUnit(left, right)));
 }
 
-export function serializeLoreContext(document: LoreContextDocument): string {
-  const lines = [`@LORE_CONTEXT ${document.version}`];
+export function serializeLoreContext(
+  document: LoreContextDocument,
+  options?: { header?: RuneContextHeader },
+): string {
+  const header = options?.header ?? '@LORE_CONTEXT';
+  const lines = [`${header} ${document.version}`];
   for (const node of [...document.nodes].sort((a, b) => compareCodeUnit(a.id, b.id))) {
     lines.push(`@NODE ${JSON.stringify({
       id: node.id,
@@ -66,5 +70,12 @@ export function serializeLoreContext(document: LoreContextDocument): string {
     );
   }
   return lines.join('\n');
+}
+
+export function serializeRuneContext(
+  document: LoreContextDocument,
+  options?: { header?: RuneContextHeader },
+): string {
+  return serializeLoreContext(document, { header: options?.header ?? '@RUNE_CONTEXT' });
 }
 

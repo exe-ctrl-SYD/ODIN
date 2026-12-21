@@ -475,7 +475,7 @@ test('3A.5.6: weigh_evidence reports highest-ranked effective tier and discloses
       ],
     });
     assert.equal(res.result.structuredContent.verdict.independentSourceCount, 1);
-    assert.match(res.result.content[0].text, /tier=peer-reviewed \(mixed: peer-reviewed\/rumor\)/);
+    assert.match(res.result.content[0].text, /tier=peer-reviewed \(mixed: peer-reviewed\/unverified_claim\)/);
   } finally {
     mcp.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

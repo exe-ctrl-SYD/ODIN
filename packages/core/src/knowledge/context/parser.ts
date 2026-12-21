@@ -13,8 +13,9 @@ import {
   type LoreSimulationState,
 } from './types';
 import { compareCodeUnit } from '../../kernel/fixedMath';
+import { CONTAINMENT_AXES } from '../../persistence/store';
 
-const CONTEXT_DIRECTIVE = /^@(LORE_CONTEXT|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
+const CONTEXT_DIRECTIVE = /^@(RUNE_CONTEXT|CONTEXT|LORE_CONTEXT|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
 const KNOWN_DIRECTIVE = /^@([A-Z_]+)\b/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,7 +40,7 @@ function parseJson(line: string, directive: string): unknown {
 }
 
 const VALID_BOUNDARY_STATES = new Set(['open', 'sealed', 'isolated', 'breached', 'abstract']);
-const VALID_CONTAINMENT_AXES = new Set(['spatial', 'taxonomic', 'compositional', 'scope', 'causal', 'associative']);
+const VALID_CONTAINMENT_AXES = new Set<string>(CONTAINMENT_AXES);
 
 function parseNode(value: unknown): LoreContextNode | null {
   if (!isRecord(value)) return null;
@@ -237,7 +238,7 @@ export function parseLoreContext(text: string): LoreContextParseResult {
         line: 1,
         severity: 'warning',
         code: 'LEGACY_CONTEXT',
-        message: 'No Lore context directives found; use the existing inline LoreScript parser.',
+        message: 'No Rune context directives found; use the existing inline Rune parser.',
       }],
     };
   }
@@ -265,13 +266,17 @@ export function parseLoreContext(text: string): LoreContextParseResult {
     const lineNumber = index + 1;
     const line = sourceLine.trim();
     if (!line || line.startsWith('//')) return;
-    if (line.startsWith('@LORE_CONTEXT')) {
-      const match = /^@LORE_CONTEXT\s+(\d+)$/.exec(line);
-      if (!match) return error(lineNumber, 'UNSUPPORTED_VERSION', 'Expected @LORE_CONTEXT 1.');
-      if (versionSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Lore context version may appear only once.');
+    if (
+      line.startsWith('@RUNE_CONTEXT') ||
+      line.startsWith('@CONTEXT') ||
+      line.startsWith('@LORE_CONTEXT')
+    ) {
+      const match = /^@(?:RUNE_CONTEXT|CONTEXT|LORE_CONTEXT)\s+(\d+)$/.exec(line);
+      if (!match) return error(lineNumber, 'UNSUPPORTED_VERSION', 'Expected @RUNE_CONTEXT 1.');
+      if (versionSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Rune context version may appear only once.');
       versionSeen = true;
       if (Number(match[1]) !== LORE_CONTEXT_VERSION) {
-        error(lineNumber, 'UNSUPPORTED_VERSION', `Unsupported Lore context version ${match[1]}.`);
+        error(lineNumber, 'UNSUPPORTED_VERSION', `Unsupported Rune context version ${match[1]}.`);
       }
       return;
     }
@@ -348,7 +353,7 @@ export function parseLoreContext(text: string): LoreContextParseResult {
     }
   });
 
-  if (!versionSeen) error(1, 'MISSING_VERSION', 'Context documents must begin with @LORE_CONTEXT 1.');
+  if (!versionSeen) error(1, 'MISSING_VERSION', 'Context documents must begin with @RUNE_CONTEXT 1.');
   for (const edge of edges) {
     if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
       error(1, 'INVALID_EDGE', `Edge ${edge.id} references a missing node.`);
@@ -370,3 +375,6 @@ export function parseLoreContext(text: string): LoreContextParseResult {
     diagnostics,
   };
 }
+
+/** Domain-neutral alias accepting `@RUNE_CONTEXT 1`, `@CONTEXT 1`, and legacy `@LORE_CONTEXT 1`. */
+export const parseRuneContext = parseLoreContext;

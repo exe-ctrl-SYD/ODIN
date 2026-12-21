@@ -1,7 +1,12 @@
 export const LORE_CONTEXT_VERSION = 1 as const;
+export const RUNE_CONTEXT_VERSION = LORE_CONTEXT_VERSION;
+export type RuneContextHeader = '@RUNE_CONTEXT' | '@CONTEXT' | '@LORE_CONTEXT';
 export type LoreContextVersion = typeof LORE_CONTEXT_VERSION;
+export type RuneContextVersion = LoreContextVersion;
 export type LoreScalar = string | number | boolean | null;
+export type RuneScalar = LoreScalar;
 export type LoreCanonicalFacts = Readonly<Record<string, LoreScalar>>;
+export type RuneCanonicalFacts = LoreCanonicalFacts;
 
 export interface LoreContextNode {
   id: string;
@@ -115,3 +120,14 @@ export function emptyLoreContext(): LoreContextDocument {
     memoryReferences: [],
   };
 }
+
+export type RuneContextNode = LoreContextNode;
+export type RuneContextEdge = LoreContextEdge;
+export type RuneSimulationState = LoreSimulationState;
+export type RuneActiveEvent = LoreActiveEvent;
+export type RuneMemoryReference = LoreMemoryReference;
+export type RuneShadowBlock = LoreShadowBlock;
+export type RuneContextDocument = LoreContextDocument;
+export type RuneContextDiagnostic = LoreContextDiagnostic;
+export type RuneContextParseResult = LoreContextParseResult;
+export const emptyRuneContext = emptyLoreContext;

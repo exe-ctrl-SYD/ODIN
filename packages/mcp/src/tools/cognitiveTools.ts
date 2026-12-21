@@ -24,11 +24,13 @@ import {
   createMctsTreePool,
   diffuseChannel,
   discoverSynthesizableClusters,
+  formatSourceTrustTierDisplay,
   inferPosteriors,
   inferSourceTrustTier,
   injectModulationIntoArena,
   loadWorldIntoArena,
   nextBestClue,
+  normalizeSourceTrustTier,
   reconcileCanon,
   runCoreSleepCycleStep,
   runMctsSearch,
@@ -119,7 +121,16 @@ function normalizeExcerptForDedup(excerpt: string | undefined): string {
     .trim();
 }
 
-const KNOWN_TRUST_TIERS = new Set(['peer-reviewed', 'textbook', 'report', 'user-note', 'rumor', 'model']);
+const KNOWN_TRUST_TIERS = new Set([
+  'peer-reviewed',
+  'textbook',
+  'report',
+  'user-note',
+  'unverified_claim',
+  'unverified-claim',
+  'rumor',
+  'model',
+]);
 
 function liveCardCount(session: OdinMcpSession): number {
   let count = 0;
@@ -203,7 +214,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     action: z
       .enum(['csp_solve', 'bayes_voi', 'next_best_clue', 'mcts_search', 'influence_diffuse'])
       .describe('Deterministic symbolic CPU co-processor: Bitset AC-3 CSP/WFC, Bayesian Belief Net & [TBD] Value-of-Information, Trivet Blind nextBestClue, MCTS lookahead, or CSR Graph Influence diffusion.'),
-    loreScriptSource: z.string().optional().describe('Optional @CONSTRAINT or @BAYES LoreScript block to compile and solve directly.'),
+    loreScriptSource: z.string().optional().describe('Optional @CONSTRAINT or @BAYES Rune block to compile and solve.'),
     variables: z
       .array(z.object({ id: z.string(), domain: z.array(z.string()) }))
       .optional()
@@ -302,7 +313,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           rejectReason: 'none',
         });
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Bitset AC-3 CSP: status=${solved.status} solutions_up_to_4=${countRes.count} arcChecks=${solved.arcChecks}\nassignment: ${JSON.stringify(solved.assignment)}`,
+          `@RUNE_CONTEXT 1\n// Bitset AC-3 CSP: status=${solved.status} solutions_up_to_4=${countRes.count} arcChecks=${solved.arcChecks}\nassignment: ${JSON.stringify(solved.assignment)}`,
           { ok: solved.status !== 'unsatisfiable', action: 'csp_solve', solved, solutionCountCheck: countRes },
         );
       }
@@ -324,7 +335,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const defs = compileLoreScriptBayesNodes(args.loreScriptSource);
         if (defs.length === 0) {
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// @BAYES Parse Error: No valid @BAYES nodes parsed from "loreScriptSource". Each node requires "states: a, b; cpt: ...".\n${BAYES_SYNTAX_GUIDE}`,
+            `@RUNE_CONTEXT 1\n// @BAYES Parse Error: No valid @BAYES nodes parsed from "loreScriptSource". Each node requires "states: a, b; cpt: ...".\n${BAYES_SYNTAX_GUIDE}`,
             { ok: false, error: 'empty_bayes_network', syntaxGuide: BAYES_SYNTAX_GUIDE },
             true,
           );
@@ -355,7 +366,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           .map((v, i) => `  #${i + 1} ${v.nodeId} (infoGainMilli=${v.infoGainMilli}, expectedPostEntropy=${v.expectedPosteriorEntropyMilli})`);
         return makeToolResult(
           [
-            `@LORE_CONTEXT 1\n// Bayesian Posteriors (${posteriors.method}) & VoI for "${targetVar}"`,
+            `@RUNE_CONTEXT 1\n// Bayesian Posteriors (${posteriors.method}) & VoI for "${targetVar}"`,
             ...(posteriorLines.length > 0 ? ['// Posteriors:', ...posteriorLines] : []),
             ...(voiLines.length > 0 ? ['// Top VoI Questions to Ask Next:', ...voiLines] : []),
           ].join('\n'),
@@ -489,7 +500,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
         return makeToolResult(
           [
-            `@LORE_CONTEXT 1\n// Trivet Blind nextBestClue for "${question}" -> selected="${bestId ?? 'none'}" (zero unopened Boxes leaked)`,
+            `@RUNE_CONTEXT 1\n// Trivet Blind nextBestClue for "${question}" -> selected="${bestId ?? 'none'}" (zero unopened Boxes leaked)`,
             ...(fallbackDisplay.length > 0 ? ['// Top Ranked Clue Candidates:', ...fallbackDisplay] : ['// No relevant clue cards found']),
           ].join('\n'),
           {
@@ -542,7 +553,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           .filter((x): x is NonNullable<typeof x> => x !== null)
           .slice(0, limit);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// CSR Influence Diffusion [${ch}] (${top.length} nodes):\n` +
+          `@RUNE_CONTEXT 1\n// CSR Influence Diffusion [${ch}] (${top.length} nodes):\n` +
             (top.map((t) => `  - ${t.title} (${t.nodeId}) [${t.category}] scoreMilli=${t.scoreMilli}`).join('\n') || '// (none)'),
           { ok: true, action: 'influence_diffuse', channel: ch, topNodes: top },
         );
@@ -565,7 +576,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (suppliedActions.length === 0 || suppliedGoal.desiredFacts.length === 0) {
         const emptyMcts = { ok: false, iterationsRun: 0, bestSequence: [], reason: 'missing_mcts_spec' };
         return makeToolResult(
-          '@LORE_CONTEXT 1\n// MCTS did not run (missing_mcts_spec). iterations=0. Provide non-empty mctsActions and mctsGoal.desiredFacts.',
+          '@RUNE_CONTEXT 1\n// MCTS did not run (missing_mcts_spec). iterations=0. Provide non-empty mctsActions and mctsGoal.desiredFacts.',
           { ok: false, action: 'mcts_search', error: 'missing_mcts_spec', mcts: emptyMcts },
           true,
         );
@@ -627,13 +638,13 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (!mcts.ok || mcts.iterationsRun === 0 || mcts.bestSequence.length === 0) {
         const reason = mcts.reason ?? 'mcts_did_not_run';
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// MCTS did not run (${reason}). iterations=${mcts.iterationsRun}. No action was chosen.`,
+          `@RUNE_CONTEXT 1\n// MCTS did not run (${reason}). iterations=${mcts.iterationsRun}. No action was chosen.`,
           { ok: false, action: 'mcts_search', error: reason, mcts },
           true,
         );
       }
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]} sequence=${mcts.bestSequence.join(' -> ')}`,
+        `@RUNE_CONTEXT 1\n// Deterministic MCTS Lookahead: iterations=${mcts.iterationsRun} bestAction=${mcts.bestSequence[0]} sequence=${mcts.bestSequence.join(' -> ')}`,
         { ok: true, action: 'mcts_search', mcts, rspModulation },
       );
     },
@@ -652,7 +663,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         z.object({
           sourceId: z.string().describe('URL, DOI, file path, or witness ID (deduped by canonical independent source family).'),
           polarity: z.enum(['supports', 'contradicts']),
-          trustTier: z.string().optional().describe('Optional tier (peer-reviewed, report, textbook, user-note, rumor, model).'),
+          trustTier: z.string().optional().describe('Tier (peer-reviewed, report, textbook, user-note, unverified_claim, model).'),
           excerpt: z.string().optional(),
         }),
       )
@@ -722,11 +733,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           }
 
           const rawTierLow = s.trustTier?.trim().toLowerCase();
-          const resolvedTier = rawTierLow
-            ? KNOWN_TRUST_TIERS.has(rawTierLow)
-              ? (rawTierLow as ReturnType<typeof inferSourceTrustTier>)
-              : inferSourceTrustTier(rawTierLow)
-            : resolveQuarantinedSourceTier(s.sourceId).tier;
+          const normalizedTier = rawTierLow ? normalizeSourceTrustTier(rawTierLow) : null;
+          const resolvedTier = normalizedTier
+            ? normalizedTier
+            : rawTierLow
+              ? KNOWN_TRUST_TIERS.has(rawTierLow)
+                ? (rawTierLow as ReturnType<typeof inferSourceTrustTier>)
+                : inferSourceTrustTier(rawTierLow)
+              : resolveQuarantinedSourceTier(s.sourceId).tier;
           return { baseKey, contentHash, resolvedTier };
         });
 
@@ -772,12 +786,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const verdict = combineSourceEvidence(evidenceItems);
         const corroborated = verdict.independentSourceCount >= 2 && !verdict.disputed && !verdict.isTbd;
         const familyLines = Array.from(familyMap.values()).map((f) => {
+          const tierLabel = formatSourceTrustTierDisplay(f.tier);
           const tierDisplay =
             f.tiers.size > 1
-              ? `tier=${f.tier} (mixed: ${Array.from(f.tiers)
+              ? `tier=${tierLabel} (mixed: ${Array.from(f.tiers)
                   .sort((a, b) => SOURCE_TRUST_TIER_META[b].rank - SOURCE_TRUST_TIER_META[a].rank)
+                  .map(formatSourceTrustTierDisplay)
                   .join('/')})`
-              : `tier=${f.tier}`;
+              : `tier=${tierLabel}`;
           return `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, ${tierDisplay}, stance=${Array.from(f.stances).join('/')})`;
         });
 
@@ -807,7 +823,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         });
         return makeToolResult(
           [
-            `@LORE_CONTEXT 1\n// BeliefLedger Source-Family Verdict for "${subject}": confidenceMilli=${verdict.confidenceMilli} independentSources=${verdict.independentSourceCount} (from ${rawSources.length} raw submissions) supporting=${verdict.supportingCount} contradicting=${verdict.contradictingCount} disputed=${verdict.disputed}`,
+            `@RUNE_CONTEXT 1\n// BeliefLedger Source-Family Verdict for "${subject}": confidenceMilli=${verdict.confidenceMilli} independentSources=${verdict.independentSourceCount} (from ${rawSources.length} raw submissions) supporting=${verdict.supportingCount} contradicting=${verdict.contradictingCount} disputed=${verdict.disputed}`,
             '// Deduplicated Source Families:',
             ...familyLines,
           ].join('\n'),
@@ -859,7 +875,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           .map((p) => `  - [${p.kind}] ${p.targetTitle} (conf=${p.confidence}) — ${p.summary}`);
         return makeToolResult(
           [
-            `@LORE_CONTEXT 1\n// Mimir O(N) Canon Reconciler (scanned ${targetCards.length} cards): ${report.proposals.length} proposal(s)`,
+            `@RUNE_CONTEXT 1\n// Mimir O(N) Canon Reconciler (scanned ${targetCards.length} cards): ${report.proposals.length} proposal(s)`,
             `// Breakdown: ${JSON.stringify(byKind)}`,
             ...(topProposals.length > 0 ? ['// Top Proposals:', ...topProposals] : ['// Canon is clean']),
           ].join('\n'),
@@ -906,7 +922,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       );
       return makeToolResult(
         [
-          `@LORE_CONTEXT 1\n// Cognitive Idea Synthesizer (scanned ${targetCards.length} cards): ${clusters.length} cluster(s)`,
+          `@RUNE_CONTEXT 1\n// Cognitive Idea Synthesizer (scanned ${targetCards.length} cards): ${clusters.length} cluster(s)`,
           ...(clusterLines.length > 0 ? clusterLines : ['// No multi-node synthesis clusters discovered yet.']),
         ].join('\n'),
         { ok: true, action: 'synthesize_ideas', clusterCount: clusters.length, clusters },
@@ -988,7 +1004,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
         return makeToolResult(
           [
-            `@LORE_CONTEXT 1\n// Situational Cortex GAR for [${rawTokens.join(', ')}]: sig="${ctx.sig}" isNovelOod=${novelty.isNovelOod} overlapMilli=${novelty.maxClueOverlapMilli} sprouts=${cortex.getSprouts().length}`,
+            `@RUNE_CONTEXT 1\n// Situational Cortex GAR for [${rawTokens.join(', ')}]: sig="${ctx.sig}" isNovelOod=${novelty.isNovelOod} overlapMilli=${novelty.maxClueOverlapMilli} sprouts=${cortex.getSprouts().length}`,
             ...(lidLines.length > 0 ? ['// Recalled Associative Lids:', ...lidLines] : ['// No matching vault cards recalled']),
           ].join('\n'),
           {
@@ -1030,7 +1046,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           activationEnergy: 100,
         });
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Working Desk v5 Top-${args.topK ?? 6} Focus (replayHash=${attended.replayHash})\n` +
+          `@RUNE_CONTEXT 1\n// Working Desk v5 Top-${args.topK ?? 6} Focus (replayHash=${attended.replayHash})\n` +
             attended.desk.map((d) => `- ${d.id} (${d.concept}) milli=${d.milli} shareMilli=${d.shareMilli}`).join('\n'),
           { ok: true, action: 'desk_focus', attended },
         );
@@ -1039,7 +1055,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'ymir_status') {
         const ymir = session.getYmirOrgan();
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}`,
+          `@RUNE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}`,
           {
             ok: true,
             action: 'ymir_status',
@@ -1071,7 +1087,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           traces,
         );
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Ymir FSM Step: ${stepped.moodBefore} -> ${stepped.moodAfter} (guard=${stepped.guard})`,
+          `@RUNE_CONTEXT 1\n// Ymir FSM Step: ${stepped.moodBefore} -> ${stepped.moodAfter} (guard=${stepped.guard})`,
           { ok: true, action: 'ymir_step', stepped, snapshot: ymir.getStateSnapshot() },
         );
       }
@@ -1089,7 +1105,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           authority: 'believed',
         });
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// BDI Subjective Belief: agent="${agent}" believes ${card.title}.${args.beliefKey} = ${JSON.stringify(entry.value)}`,
+          `@RUNE_CONTEXT 1\n// BDI Subjective Belief: agent="${agent}" believes ${card.title}.${args.beliefKey} = ${JSON.stringify(entry.value)}`,
           { ok: true, action: 'bdi_assert', agent, belief: entry },
         );
       }
@@ -1098,7 +1114,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const agent = String(args.agentId ?? eff.observer).trim();
         const beliefs = sharedBdi.getAllBeliefsForAgent(agent);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// BDI Belief Overlay for "${agent}" (${beliefs.length} belief(s))`,
+          `@RUNE_CONTEXT 1\n// BDI Belief Overlay for "${agent}" (${beliefs.length} belief(s))`,
           { ok: true, action: 'bdi_view', agent, beliefs },
         );
       }
@@ -1109,7 +1125,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       const deltaTicks = args.ticks ?? 1;
       world.tick += deltaTicks;
       session.persistVault();
-      return makeToolResult(`@LORE_CONTEXT 1\n// Midgard stepped +${deltaTicks} tick(s) -> tick=${world.tick}`, {
+      return makeToolResult(`@RUNE_CONTEXT 1\n// Midgard stepped +${deltaTicks} tick(s) -> tick=${world.tick}`, {
         ok: true,
         action: 'midgard_step',
         tick: world.tick,
@@ -1167,7 +1183,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'weaning_gauge') {
         const snap = session.crucible.getSovereigntySnapshot();
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Odin Crucible Sovereignty: optOut=${snap.optOut} deterministicRatio=${(snap.metrics.sovereigntyRatioMilli / 10).toFixed(1)}% (${snap.metrics.deterministicOrganSolvedOps}/${snap.metrics.totalCognitiveOps}) brierMilli=${snap.brierScoreMilli}`,
+          `@RUNE_CONTEXT 1\n// Odin Crucible Sovereignty: optOut=${snap.optOut} deterministicRatio=${(snap.metrics.sovereigntyRatioMilli / 10).toFixed(1)}% (${snap.metrics.deterministicOrganSolvedOps}/${snap.metrics.totalCognitiveOps}) brierMilli=${snap.brierScoreMilli}`,
           { ok: true, action: 'weaning_gauge', sovereignty: snap },
         );
       }
@@ -1179,7 +1195,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           probabilityMilli: args.probabilityMilli ?? 500,
         });
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Rune Descent Prediction Logged: id="${reg.predictionId}" probMilli=${reg.probabilityMilli}`,
+          `@RUNE_CONTEXT 1\n// Rune Descent Prediction Logged: id="${reg.predictionId}" probMilli=${reg.probabilityMilli}`,
           { ok: true, action: 'predict', ...reg },
         );
       }
@@ -1194,7 +1210,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         });
         rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Rune Descent Scored: found=${scored.found} brierMilli=${scored.brierScoreMilli} eceMilli=${scored.eceMilli} habitDelta=${scored.habitDeltaApplied}`,
+          `@RUNE_CONTEXT 1\n// Rune Descent Scored: found=${scored.found} brierMilli=${scored.brierScoreMilli} eceMilli=${scored.eceMilli} habitDelta=${scored.habitDeltaApplied}`,
           { ok: scored.found, action: 'score_outcome', ...scored },
           !scored.found,
         );
@@ -1203,7 +1219,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'forgetting_audit') {
         const audit = session.crucible.runForgettingAudit();
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// 8-Sleep Anti-Catastrophic-Forgetting Audit: passed=${audit.passed} replayIdentical=${audit.replayIdentical}`,
+          `@RUNE_CONTEXT 1\n// 8-Sleep Anti-Catastrophic-Forgetting Audit: passed=${audit.passed} replayIdentical=${audit.replayIdentical}`,
           { ok: audit.passed, action: 'forgetting_audit', audit },
         );
       }
@@ -1217,7 +1233,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const res = session.crucible.setOptOut(next, next);
         rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Crucible Training Capture Opt-Out = ${res.optOut} (purgedStaging=${res.purgedStaging})`,
+          `@RUNE_CONTEXT 1\n// Crucible Training Capture Opt-Out = ${res.optOut} (purgedStaging=${res.purgedStaging})`,
           { ok: true, action: 'set_opt_out', ...res },
         );
       }
@@ -1227,7 +1243,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const res = session.crucible.purge(scope);
         rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Purged local Crucible files (scope=${scope}): ${res.purgedFiles.join(', ') || 'none'}`,
+          `@RUNE_CONTEXT 1\n// Purged local Crucible files (scope=${scope}): ${res.purgedFiles.join(', ') || 'none'}`,
           { ok: true, action: 'purge_crucible', scope, ...res },
         );
       }
@@ -1235,7 +1251,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'job_list') {
         const list = session.jobs.listJobs().filter((j) => j.kind === 'sleep_step');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Crucible Sleep Jobs (${list.length})\n` +
+          `@RUNE_CONTEXT 1\n// Crucible Sleep Jobs (${list.length})\n` +
             (list.map((j) => `- ${j.id} [${j.status}] ${j.progress}`).join('\n') || '// none'),
           { ok: true, action: 'job_list', jobs: list },
         );
@@ -1244,7 +1260,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'job_cancel') {
         const rec = args.jobId ? session.jobs.cancelJob(args.jobId) : null;
         if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
-        return makeToolResult(`@LORE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
+        return makeToolResult(`@RUNE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
       }
 
       if (args.action === 'job_status') {
@@ -1254,7 +1270,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           return makeToolResult(rec.resultText, { ok: true, action: 'job_status', job: rec, ...(rec.resultData ?? {}) });
         }
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
+          `@RUNE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
           { ok: rec.status !== 'failed', action: 'job_status', job: rec },
           rec.status === 'failed',
         );
@@ -1300,7 +1316,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Sleep accepted into canon: applied=${sleepRes.appliedCount} batchId="${sleepRes.batchId ?? 'none'}"`,
+          `@RUNE_CONTEXT 1\n// Sleep accepted into canon: applied=${sleepRes.appliedCount} batchId="${sleepRes.batchId ?? 'none'}"`,
           {
             ok: true,
             action: 'sleep_accept',
@@ -1362,7 +1378,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
 
           const text = [
-            `@LORE_CONTEXT 1\n// Odin CPU Sleep staged for review (not written to canon): staged=${sleepRes.stagedCount} applied=${sleepRes.appliedCount}`,
+            `@RUNE_CONTEXT 1\n// Odin CPU Sleep staged for review (not written to canon): staged=${sleepRes.stagedCount} applied=${sleepRes.appliedCount}`,
             `// Accept with odin_crucible({ action: "sleep_accept" }) after review.`,
             `// Incremental: scanned=${sleepRes.incremental?.cardsScanned ?? 0}/${sleepRes.incremental?.totalActiveCards ?? world.cards.size}`,
             `// Crucible Flush: train=${flushed.trainCount} dpo=${flushed.dpoPairCount} leakedRealIds=${flushed.leakedRealIdCount}`,
@@ -1388,7 +1404,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         if (runAsync) {
           const job = session.jobs.enqueue('sleep_step', () => executeSleepTask());
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// Started background Odin Sleep Step jobId="${job.id}" (status=${job.status}). Poll via odin_crucible({ action: "job_status", jobId: "${job.id}" }).`,
+            `@RUNE_CONTEXT 1\n// Started background Odin Sleep Step jobId="${job.id}" (status=${job.status}). Poll via odin_crucible({ action: "job_status", jobId: "${job.id}" }).`,
             { ok: true, action: 'sleep_step', status: job.status, jobId: job.id, background: true },
           );
         }
@@ -1401,8 +1417,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
       return makeToolResult(
         flushed.optedOut
-          ? '@LORE_CONTEXT 1\n// Crucible is OPTED OUT — zero training episodes recorded or exported.'
-          : `@LORE_CONTEXT 1\n// Refinery v2 Flushed: train=${flushed.trainCount} dev=${flushed.devCount} dpoPairs=${flushed.dpoPairCount} leakedRealIdCount=${flushed.leakedRealIdCount} skippedHoldouts=${flushed.skippedHoldoutCount}`,
+          ? '@RUNE_CONTEXT 1\n// Crucible is OPTED OUT — zero training episodes recorded or exported.'
+          : `@RUNE_CONTEXT 1\n// Refinery v2 Flushed: train=${flushed.trainCount} dev=${flushed.devCount} dpoPairs=${flushed.dpoPairCount} leakedRealIdCount=${flushed.leakedRealIdCount} skippedHoldouts=${flushed.skippedHoldoutCount}`,
         { ok: true, action: 'flush_refinery', ...flushed },
       );
     },

@@ -7,7 +7,7 @@ export function listOdinMcpPrompts(): readonly McpPromptDefinition[] {
   return [
     {
       name: 'ground-with-muninn',
-      description: 'Ground an answer or edit in Odin’s Box-and-Lid graph and a token-budgeted @LORE_CONTEXT 1 horizon.',
+      description: 'Ground an answer or edit in Odin’s Box-and-Lid graph and a token-budgeted @RUNE_CONTEXT 1 horizon.',
       arguments: [
         { name: 'topic', description: 'Focal entity, subsystem, or question to ground.', required: true },
       ],
@@ -21,8 +21,8 @@ export function listOdinMcpPrompts(): readonly McpPromptDefinition[] {
               text: [
                 `Ground your reasoning on "${args.topic ?? 'the current topic'}" using Odin MCP:`,
                 '1. Call `odin_huginn` (`action: "search"` or `"lid"`) to inspect 5-pillar Lids first without dumping raw Box prose.',
-                '2. Call `odin_muninn` (`action: "context"`, `maxTokens: 1200`) on the best focal card to compile a `@LORE_CONTEXT 1` horizon.',
-                '3. Only call `odin_huginn` (`action: "open"`) on specific cards whose full Box prose/LoreScript is strictly required, and preserve every `[TBD]` unknown honestly.',
+                '2. Call `odin_muninn` (`action: "context"`, `maxTokens: 1200`) on the best focal card to compile a `@RUNE_CONTEXT 1` horizon.',
+                '3. Only call `odin_huginn` (`action: "open"`) on specific cards whose full Box prose/Rune is strictly required, and preserve every `[TBD]` unknown honestly.',
               ].join('\n'),
             },
           },

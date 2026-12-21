@@ -400,6 +400,30 @@ export interface CoreStorePort {
   setIntent(worldId: string, entityNuid: string, goalId: string | null): void;
 }
 
+/** Domain-neutral vault/state aliases for core persistence types. */
+export type CoreVaultSettings = CoreWorldSettings;
+export type CoreVaultState = CoreWorldState;
+export type VaultState = CoreWorldState;
+export type VaultStorePort = CoreStorePort;
+
+/**
+ * Domain-neutral record tracking an unresolved constraint violation, contradiction,
+ * or deferred obligation (`ConstraintDebt`).
+ */
+export interface ConstraintDebtRecord {
+  id: string;
+  subjectNuid: string;
+  kind: string;
+  severityMilli: number;
+  summary: string;
+  status: 'open' | 'resolved' | 'waived';
+  provenance?: string;
+  tick: number;
+}
+
+/** Backward-compatibility alias for legacy `LoreDebtRecord`. */
+export type LoreDebtRecord = ConstraintDebtRecord;
+
 export function createDefaultWorldSettings(overrides: Partial<CoreWorldSettings> = {}): CoreWorldSettings {
   return {
     authoringMode: overrides.authoringMode ?? 'outline',

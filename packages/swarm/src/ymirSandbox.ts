@@ -217,8 +217,8 @@ export function runYmirDraftInSandbox(
       const probeVisible = forkEngine.queries.card.get({
         worldId,
         nuid: card.nuid,
-        observer: 'player:ymir_probe',
-        role: 'player',
+        observer: 'external:ymir_probe',
+        role: 'external',
       });
       if (probeVisible !== null) {
         secrecyPassed = false;
@@ -263,8 +263,8 @@ export function runYmirDraftInSandbox(
       const dec = runRealGraphGarDecision(forkWorld, sbCortex, {
         seeds: [firstCard.title],
         clues: { verification: 700 },
-        observer: 'player:ymir_probe',
-        role: 'player',
+        observer: 'external:ymir_probe',
+        role: 'external',
       });
       return `${dec.replayHash}:${sbCortex.stateHash()}`;
     };

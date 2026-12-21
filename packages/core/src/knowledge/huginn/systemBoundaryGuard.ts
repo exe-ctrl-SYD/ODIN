@@ -61,7 +61,8 @@ export const ODIN_PANTHEON_AND_META_TERMS = new Set<string>([
   'brynhildr',
   'rota',
   'eir',
-  // Odin architecture, LoreScript, and training pipeline terms
+  // Odin architecture, Rune, and training pipeline terms
+  'rune_context',
   'lorescript',
   'lore_context',
   'nuid',
@@ -167,9 +168,12 @@ export function isNuidOrLoreDirective(raw: string): boolean {
   if (s.includes('[[') || s.includes(']]')) return true;
   if (/^\[[A-Z]{2,5}\](?:\s|$)/.test(s)) return true;
   if (/^unlinked\s+reference\b/i.test(s)) return true;
-  if (/@(?:lore_context|query|concept|act|task|method)\b|\b(?:odin\s+core|anchored\s+domain\s+nodes)\b/i.test(s)) return true;
+  if (/@(?:rune_context|lore_context|context|query|concept|act|task|method)\b|\b(?:odin\s+core|anchored\s+domain\s+nodes)\b/i.test(s)) return true;
   return false;
 }
+
+/** Domain-neutral alias for `isNuidOrLoreDirective`. */
+export const isNuidOrRuneDirective = isNuidOrLoreDirective;
 
 /**
  * Returns true if the candidate term/reference is a reserved Odin SIG code, Pantheon name,

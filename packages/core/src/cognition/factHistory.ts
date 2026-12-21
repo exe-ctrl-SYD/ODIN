@@ -65,7 +65,7 @@ export const SOURCE_TRUST_TIER_META: Readonly<Record<SourceTrustTier, SourceTrus
   },
   rumor: {
     tier: 'rumor',
-    label: 'rumor',
+    label: 'unverified_claim',
     rank: 2,
     baseConfidenceMilli: 340,
     maxConfidenceMilli: 760,
@@ -223,9 +223,26 @@ export function normalizeSourceTrustTier(raw: unknown): SourceTrustTier | null {
   if (clean === 'textbook' || clean === 'book' || clean === 'manual') return 'textbook';
   if (clean === 'report' || clean === 'brief' || clean === 'article') return 'report';
   if (clean === 'user-note' || clean === 'note' || clean === 'notes' || clean === 'user') return 'user-note';
-  if (clean === 'rumor' || clean === 'rumour' || clean === 'gossip' || clean === 'hearsay') return 'rumor';
+  if (
+    clean === 'rumor' ||
+    clean === 'rumour' ||
+    clean === 'gossip' ||
+    clean === 'hearsay' ||
+    clean === 'unverified-claim' ||
+    clean === 'unverified'
+  ) {
+    return 'rumor';
+  }
   if (clean === 'model' || clean === 'llm' || clean === 'ai') return 'model';
   return null;
+}
+
+/** Domain-neutral constant for the canonical rank-2 unverified claim trust tier. */
+export const UNVERIFIED_CLAIM_TIER: SourceTrustTier = 'rumor';
+
+/** Formats a trust tier key using domain-neutral display wording (`unverified_claim` for rank-2 tier). */
+export function formatSourceTrustTierDisplay(tier: SourceTrustTier): string {
+  return tier === 'rumor' ? 'unverified_claim' : tier;
 }
 
 export function inferSourceTrustTier(

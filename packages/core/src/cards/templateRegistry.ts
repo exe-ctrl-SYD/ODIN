@@ -145,11 +145,18 @@ export interface TemplateFieldValidationReport {
   tbdQuestions: Array<{ field: string; path?: string; question?: string }>;
 }
 
-export const LORE_TEMPLATES: readonly LoreTemplateDef[] = rawTemplates as unknown as LoreTemplateDef[];
-export const LORE_TEMPLATE_REFERENCE: LoreTemplateReference =
-  rawReference as unknown as LoreTemplateReference;
+export type CardTemplateDef = LoreTemplateDef;
+export type CardTemplateReference = LoreTemplateReference;
 
-export const LORE_ENTRY_FLAGS: readonly string[] = LORE_TEMPLATE_REFERENCE.entry_flags ?? [];
+export const CARD_TEMPLATES: readonly CardTemplateDef[] = rawTemplates as unknown as CardTemplateDef[];
+export const CARD_TEMPLATE_REFERENCE: CardTemplateReference =
+  rawReference as unknown as CardTemplateReference;
+export const CARD_ENTRY_FLAGS: readonly string[] = CARD_TEMPLATE_REFERENCE.entry_flags ?? [];
+
+/** Backward-compatibility shims for legacy template exports. */
+export const LORE_TEMPLATES: readonly LoreTemplateDef[] = CARD_TEMPLATES;
+export const LORE_TEMPLATE_REFERENCE: LoreTemplateReference = CARD_TEMPLATE_REFERENCE;
+export const LORE_ENTRY_FLAGS: readonly string[] = CARD_ENTRY_FLAGS;
 
 export const LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID: Readonly<Record<string, string>> = {
   PHY: 'physiological-profile',
@@ -374,7 +381,7 @@ function registerTemplateInIndices(tpl: LoreTemplateDef, indexPathsGlobally: boo
   FIELD_LOOKUP_BY_TEMPLATE.set(tpl.id, tplLookup);
 }
 
-for (const tpl of LORE_TEMPLATES) {
+for (const tpl of CARD_TEMPLATES) {
   if (!CATEGORY_SEEN.has(tpl.category)) {
     CATEGORY_SEEN.add(tpl.category);
     CATEGORY_LIST.push(tpl.category);
@@ -390,7 +397,7 @@ let templateIndicesReady = false;
 function ensureTemplateIndices(): void {
   if (templateIndicesReady) return;
   templateIndicesReady = true;
-  for (const tpl of LORE_TEMPLATES) {
+  for (const tpl of CARD_TEMPLATES) {
     registerTemplateInIndices(tpl, true);
   }
   registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
@@ -440,7 +447,7 @@ export function listTemplates(filter: LoreTemplateListFilter = {}): LoreTemplate
   const domainNorm = filter.domain?.trim().toLowerCase();
   const qNorm = filter.query?.trim().toLowerCase();
 
-  return LORE_TEMPLATES.filter((tpl) => {
+  return CARD_TEMPLATES.filter((tpl) => {
     if (!includeShadow && tpl.content_flag === 'shadow') return false;
     if (!includeComponents && tpl.kind === 'component') return false;
     if (filter.kind && (tpl.kind ?? 'template') !== filter.kind) return false;

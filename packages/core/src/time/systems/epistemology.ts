@@ -106,6 +106,7 @@ export function deriveHeimdallEpistemicLens(
   const clearance = (options.clearance ?? '').trim().toLowerCase();
   const isElevatedRole =
     role === 'writing-assistant' ||
+    role === 'vault-assistant' ||
     role === 'world-assistant' ||
     role === 'narrator' ||
     clearance === 'faction' ||

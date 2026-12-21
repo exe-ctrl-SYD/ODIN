@@ -31,10 +31,29 @@ const CATALOG_SHADOW_FIELD_KEYS = new Set<string>(
 export type ObserverRole =
   | 'creator'
   | 'writing-assistant'
+  | 'vault-assistant'
   | 'world-assistant'
   | 'narrator'
+  | 'agent'
   | 'npc-agent'
+  | 'external'
+  | 'user'
   | 'player';
+
+/** Returns true for rank-0 external observer roles (`external`, `user`, legacy `player`). */
+export function isExternalObserverRole(role: ObserverRole): boolean {
+  return role === 'external' || role === 'user' || role === 'player';
+}
+
+/** Maps legacy TTRPG role names onto their domain-neutral canonical equivalents. */
+export function normalizeObserverRoleCanonical(
+  role: ObserverRole,
+): 'creator' | 'writing-assistant' | 'vault-assistant' | 'narrator' | 'agent' | 'external' | 'user' {
+  if (role === 'player') return 'external';
+  if (role === 'npc-agent') return 'agent';
+  if (role === 'world-assistant') return 'vault-assistant';
+  return role;
+}
 
 export type ContextPurpose = 'dialogue' | 'combat' | 'travel' | 'writing';
 
@@ -420,8 +439,8 @@ export function evaluateEpistemicAccess(
     sources.push(source);
   };
 
-  // 1. Public open-card baseline for external player observers (non-restricted cards stay readable with field-level masking)
-  if (ctx.role === 'player' && !observerCard && sealedAncestors.length === 0) {
+  // 1. Public open-card baseline for external observers (non-restricted cards stay readable with field-level masking)
+  if (isExternalObserverRole(ctx.role) && !observerCard && sealedAncestors.length === 0) {
     const selfClearance = subjectCard.boundary?.clearance ?? 'public';
     const hasRestrictedTag =
       Array.isArray(subjectCard.tags) &&

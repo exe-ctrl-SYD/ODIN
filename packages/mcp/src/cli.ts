@@ -46,10 +46,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       securityOverrides.pinnedWorkspaceId = workspaceId;
       securityOverrides.workspaceLocked = true;
     } else if (arg === '--max-role' && next) {
-      securityOverrides.maxRole = parseObserverRole(next, 'player');
+      securityOverrides.maxRole = parseObserverRole(next, 'external');
       i += 1;
     } else if (arg.startsWith('--max-role=')) {
-      securityOverrides.maxRole = parseObserverRole(arg.slice('--max-role='.length), 'player');
+      securityOverrides.maxRole = parseObserverRole(arg.slice('--max-role='.length), 'external');
     } else if (arg === '--observer' && next) {
       securityOverrides.defaultObserver = next;
       i += 1;

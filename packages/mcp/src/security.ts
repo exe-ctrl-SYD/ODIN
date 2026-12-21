@@ -20,18 +20,26 @@ export interface McpSecurityConfig {
 }
 
 const ROLE_CLEARANCE_RANK: Readonly<Record<ObserverRole, number>> = {
+  external: 0,
+  user: 0,
   player: 0,
+  agent: 1,
   'npc-agent': 1,
   narrator: 2,
+  'vault-assistant': 3,
   'world-assistant': 3,
   'writing-assistant': 4,
   creator: 5,
 };
 
 const VALID_ROLES = new Set<ObserverRole>([
+  'external',
+  'user',
   'player',
+  'agent',
   'npc-agent',
   'narrator',
+  'vault-assistant',
   'world-assistant',
   'writing-assistant',
   'creator',
@@ -53,7 +61,7 @@ export function createSecurityConfigFromEnv(overrides: Partial<McpSecurityConfig
     overrides.readOnly ??
     (process.env.ODIN_MCP_READ_ONLY === '1' ||
       process.env.ODIN_MCP_READ_ONLY === 'true' ||
-      ROLE_CLEARANCE_RANK[maxRole] < ROLE_CLEARANCE_RANK['world-assistant']);
+      ROLE_CLEARANCE_RANK[maxRole] < ROLE_CLEARANCE_RANK['vault-assistant']);
   const pinnedWorkspaceId =
     overrides.pinnedWorkspaceId ??
     (process.env.ODIN_WORKSPACE_ID ? String(process.env.ODIN_WORKSPACE_ID).trim() : undefined);
@@ -136,8 +144,8 @@ export function resolveEffectiveObserver(
   if (requestedRole && String(requestedRole).trim()) {
     const parsed = parseObserverRole(requestedRole, security.maxRole);
     if (!VALID_ROLES.has(String(requestedRole).trim().toLowerCase() as ObserverRole)) {
-      // Unknown role names step down to player fail-closed rather than defaulting up to ceiling
-      role = 'player';
+      // Unknown role names step down to external fail-closed rather than defaulting up to ceiling
+      role = 'external';
       clamped = true;
     } else if (ROLE_CLEARANCE_RANK[parsed] > ceilingRank) {
       role = security.maxRole;

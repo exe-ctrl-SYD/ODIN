@@ -275,7 +275,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'mount_organ',
       ])
       .optional()
-      .describe('Graph/Lid operation (defaults to "lid" vault overview when omitted). Use "open" to read paged Box prose/LoreScript.'),
+      .describe('Graph/Lid op (default "lid"). Use "open" for Box prose/Rune.'),
     entity: z.string().optional().describe('Target card title, alias, or NUID.'),
     targetEntity: z.string().optional().describe('Destination card title/NUID for path or compare.'),
     query: z.string().optional().describe('Search keyword, tag, or organ name for mount_organ. A multi-word query matches its meaningful words and is ranked. Wrap the query in quotes, or pass exact=true, for one exact phrase.'),
@@ -293,14 +293,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     maxChars: z.number().int().min(128).max(32768).optional().describe('Max characters when opening a Box via action="open".'),
     offsetChars: z.number().int().min(0).optional().describe('Character offset for paging large Box prose.'),
     asObserver: z.string().optional().describe('Optional voluntary step-down observer ID (cannot escalate above server ceiling).'),
-    asRole: z.string().optional().describe('Optional voluntary step-down role (player, npc-agent, narrator, world-assistant, writing-assistant, creator).'),
+    asRole: z.string().optional().describe('Step-down role (external, user, agent, vault-assistant, writing-assistant, creator).'),
   });
 
   const odinHuginn: McpToolDefinition<typeof huginnSchema> = {
     name: 'odin_huginn',
     title: 'Odin Huginn — GraphWalks & Box/Lid Inspector',
     description:
-      'Navigate Odin graph topology and 5-pillar CognitiveNodeView Lids under Heimdall boundaries. Returns compact Lid summaries + directional >>rel>> edges by default; pass action="open" to read raw Box prose/LoreScript.',
+      'Navigate Odin graph topology and 5-pillar CognitiveNodeView Lids under Heimdall boundaries. Returns compact Lid summaries + directional >>rel>> edges by default; pass action="open" to read raw Box prose/Rune.',
     schema: huginnSchema,
     readOnlyHint: true,
     organGroup: 'core',
@@ -332,7 +332,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         rpcCtx.notifyToolsListChanged();
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}`,
+          `@RUNE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}`,
           { ok: true, action: 'mount_organ', mounted, activeOrgans: [...session.mountedSpecialistOrgans] },
         );
       }
@@ -346,7 +346,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             .slice(0, 16)
             .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
             .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
-          const header = `@LORE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${tbdCount}`;
+          const header = `@RUNE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${tbdCount}`;
           const text = [header, ...lids.map((x) => x.line)].join('\n');
           return makeToolResult(text, {
             ok: true,
@@ -387,7 +387,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           tbdAfter: tbdCount,
           rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
         });
-        return makeToolResult(`@LORE_CONTEXT 1\n${formatted.line}`, {
+        return makeToolResult(`@RUNE_CONTEXT 1\n${formatted.line}`, {
           ok: true,
           action: 'lid',
           clampedFromEscalation: eff.clampedFromEscalation,
@@ -454,7 +454,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           );
         }
         const text = [
-          '@LORE_CONTEXT 1',
+          '@RUNE_CONTEXT 1',
           formattedLid.line,
           `--- BOX [${offset}..${offset + slice.length} of ${fullBody.length} chars] ---`,
           slice,
@@ -495,7 +495,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
         const moreNote = allHits.length > hits.length ? ` (showing ${hits.length} of ${allHits.length}; pass limit= up to 200)` : '';
         const text = [
-          `@LORE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s)${moreNote} (pass action="open" for Box prose)`,
+          `@RUNE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s)${moreNote} (pass action="open" for Box prose)`,
           ...lids.map((l) => l.line),
         ].join('\n');
         return makeToolResult(text, {
@@ -573,7 +573,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const shown = relEntries.slice(0, limit);
           const more = relEntries.length > shown.length ? `\n// (+${relEntries.length - shown.length} more relations; pass limit= up to 100)` : '';
           const text = [
-            `@LORE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}`,
+            `@RUNE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}`,
             ...shown.map((r) => `${r.arrow} [axis=${r.axis}]`),
             ...(shown.length === 0 ? ['// (none)'] : []),
           ].join('\n') + more;
@@ -640,7 +640,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const shown = childNodes.slice(0, limit);
           const more = childNodes.length > shown.length ? `\n// (+${childNodes.length - shown.length} more children)` : '';
           const text = [
-            `@LORE_CONTEXT 1\n// children(${card.title}): ${childNodes.length} visible node(s)`,
+            `@RUNE_CONTEXT 1\n// children(${card.title}): ${childNodes.length} visible node(s)`,
             ...shown.map((c) => `${c.arrow} (${c.nuid}) [${c.sig}] [axis=${c.axis}]`),
             ...(shown.length === 0 ? ['// (no outgoing children or containment links)'] : []),
           ].join('\n') + more;
@@ -706,7 +706,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const shown = parentNodes.slice(0, limit);
           const more = parentNodes.length > shown.length ? `\n// (+${parentNodes.length - shown.length} more parents)` : '';
           const text = [
-            `@LORE_CONTEXT 1\n// parents(${card.title}): ${parentNodes.length} visible node(s)`,
+            `@RUNE_CONTEXT 1\n// parents(${card.title}): ${parentNodes.length} visible node(s)`,
             ...shown.map((p) => `${p.arrow} (${p.nuid}) [${p.sig}] [axis=${p.axis}]`),
             ...(shown.length === 0 ? ['// (no visible parent nodes)'] : []),
           ].join('\n') + more;
@@ -795,7 +795,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const shown = discovered.slice(0, limit);
           const more = discovered.length > shown.length ? `\n// (+${discovered.length - shown.length} more nodes reached)` : '';
           const text = [
-            `@LORE_CONTEXT 1\n// bfs(${card.title}, depth=${maxDepth}, direction=${dirMode}): ${discovered.length} node(s)`,
+            `@RUNE_CONTEXT 1\n// bfs(${card.title}, depth=${maxDepth}, direction=${dirMode}): ${discovered.length} node(s)`,
             ...shown.map((d) => `[hop=${d.depth}] ${d.edgeArrow} (${d.nuid}) [${d.sig}]`),
             ...(shown.length === 0 ? ['// (isolated node — 0 visible neighbors)'] : []),
           ].join('\n') + more;
@@ -912,10 +912,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const citedNuids = [card.nuid, ...(chain ?? []).map((h) => h.toNuid)];
           const text = chain
             ? [
-                `@LORE_CONTEXT 1\n// path("${card.title}" -> "${targetCard.title}"): ${chain.length} hop(s)${usedUndirectedBridge ? ' (bidirectional traversal)' : ''}`,
+                `@RUNE_CONTEXT 1\n// path("${card.title}" -> "${targetCard.title}"): ${chain.length} hop(s)${usedUndirectedBridge ? ' (bidirectional traversal)' : ''}`,
                 ...chain.map((h, i) => `  ${i + 1}. ${h.arrow}`),
               ].join('\n')
-            : `@LORE_CONTEXT 1\n// No visible path within ${maxDepth} hops between "${card.title}" and "${targetCard.title}".`;
+            : `@RUNE_CONTEXT 1\n// No visible path within ${maxDepth} hops between "${card.title}" and "${targetCard.title}".`;
 
           session.crucible.recordStep({
             tool: 'odin_huginn',
@@ -989,7 +989,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
 
         const text = [
-          `@LORE_CONTEXT 1\n// Compare [[${card.title}]] vs [[${other.title}]]`,
+          `@RUNE_CONTEXT 1\n// Compare [[${card.title}]] vs [[${other.title}]]`,
           lidA.line,
           lidB.line,
           `// Shared Neighbors (${sharedNeighborTitles.length}): ${sharedNeighborTitles.join(', ') || 'none'}`,
@@ -1020,14 +1020,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         { observer: eff.observer, role: eff.role },
       );
 
-      let textOut = `@LORE_CONTEXT 1\n${opRes.summary}`;
+      let textOut = `@RUNE_CONTEXT 1\n${opRes.summary}`;
       let lidAttachment: Record<string, unknown> | undefined;
       if (action === 'lookup' && args.entity) {
         const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
         if (card) {
           const fl = formatLidSummaryLine(session, card, eff.observer, eff.role);
           if (fl) {
-            textOut = `@LORE_CONTEXT 1\n${fl.line}`;
+            textOut = `@RUNE_CONTEXT 1\n${fl.line}`;
             lidAttachment = fl.lid;
           }
         }
@@ -1064,13 +1064,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     },
   };
 
-  // 2. ODIN_MUNINN — Token-Budgeted @LORE_CONTEXT 1 Horizon & Episodic Memory
+  // 2. ODIN_MUNINN — Token-Budgeted @RUNE_CONTEXT 1 Horizon & Episodic Memory
   const muninnSchema = z.object({
     action: z
       .enum(['context', 'recall', 'note', 'token_metrics'])
       .default('context')
-      .describe('Compile @LORE_CONTEXT 1 horizon, recall episodic memories, record an episodic note, or measure token compression.'),
-    focalEntity: z.string().optional().describe('Focal card title or NUID for @LORE_CONTEXT 1 assembly or focal token_metrics.'),
+      .describe('Compile @RUNE_CONTEXT 1 horizon, recall episodic memories, record an episodic note, or measure token compression.'),
+    focalEntity: z.string().optional().describe('Focal card title or NUID for @RUNE_CONTEXT 1 assembly or focal token_metrics.'),
     prose: z.string().optional().describe('Raw prose text to measure directly in token_metrics.'),
     query: z.string().optional().describe('Recall query or raw prose text for token_metrics comparison.'),
     summary: z.string().optional().describe('Episodic memory summary when action="note".'),
@@ -1078,7 +1078,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .enum(['research', 'engineering', 'synthesis', 'analysis', 'writing', 'general', 'dialogue', 'combat', 'travel'])
       .optional()
       .describe('Domain-general context assembly purpose.'),
-    maxTokens: z.number().int().min(64).max(16384).optional().describe('Soft token budget cap for compiled @LORE_CONTEXT 1.'),
+    maxTokens: z.number().int().min(64).max(16384).optional().describe('Soft token budget cap for compiled @RUNE_CONTEXT 1.'),
     salience: z.number().int().min(0).max(1000).optional().describe('Memory salience (0-1000) for action="note".'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -1086,9 +1086,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
   const odinMuninn: McpToolDefinition<typeof muninnSchema> = {
     name: 'odin_muninn',
-    title: 'Odin Muninn — Fractal @LORE_CONTEXT 1 Compiler',
+    title: 'Odin Muninn — Fractal @RUNE_CONTEXT 1 Compiler',
     description:
-      'Compile token-budgeted @LORE_CONTEXT 1 working horizons, recall or store observer-scoped episodic memories, and measure symbolic token compression vs raw prose.',
+      'Compile token-budgeted @RUNE_CONTEXT 1 working horizons, recall or store observer-scoped episodic memories, and measure symbolic token compression vs raw prose.',
     schema: muninnSchema,
     readOnlyHint: false,
     organGroup: 'core',
@@ -1106,7 +1106,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const list = Array.isArray(memories) ? memories.slice(0, 15) : [];
         const lines = list.map((m) => `- [tick=${m.tick} sal=${m.salience}] ${m.summary}`);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Muninn episodic recall (${list.length})\n${lines.join('\n') || '// none'}`,
+          `@RUNE_CONTEXT 1\n// Muninn episodic recall (${list.length})\n${lines.join('\n') || '// none'}`,
           { ok: true, action: 'recall', count: list.length, memories: list },
         );
       }
@@ -1127,7 +1127,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           { summary, subjectNuid: subj, salience: args.salience ?? 700 },
         );
         session.persistVault();
-        return makeToolResult(`@LORE_CONTEXT 1\n// Recorded episodic memory note for ${eff.observer}`, {
+        return makeToolResult(`@RUNE_CONTEXT 1\n// Recorded episodic memory note for ${eff.observer}`, {
           ok: true,
           action: 'note',
           recorded,
@@ -1140,7 +1140,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           maxChunkChars: 12000,
           lexicon: session.getLexicon(),
         });
-        const compactLines: string[] = ['@LORE_CONTEXT 1'];
+        const compactLines: string[] = ['@RUNE_CONTEXT 1'];
         for (const chunk of analysis.nounChunks.slice(0, 16)) {
           const title = String(chunk.head || chunk.text || '').trim();
           if (title) compactLines.push(`@NODE [[${title}]] [${chunk.inferredSig || 'CPT'}]`);
@@ -1157,7 +1157,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const compiledLore = compactLines.join('\n');
         const metrics = computeCompressionMetrics(rawProse, compiledLore, compiledLore);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Token Compression Metrics (measured supplied text: ${rawProse.length} chars)\n` +
+          `@RUNE_CONTEXT 1\n// Token Compression Metrics (measured supplied text: ${rawProse.length} chars)\n` +
             `rawTokens=${metrics.rawTokens} compiledLoreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}% ratio=${metrics.compressionRatio.toFixed(2)}x\n` +
             `--- COMPILED SAMPLE ---\n${compiledLore}`,
           { ok: true, action: 'token_metrics', measuredInputText: true, metrics, compiledLore },
@@ -1197,12 +1197,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (!focalCard) {
         return makeToolResult(
           question
-            ? `@LORE_CONTEXT 1\n// No stored passage matched "${question}".`
-            : '@LORE_CONTEXT 1\n// Vault has no visible focal cards yet.',
+            ? `@RUNE_CONTEXT 1\n// No stored passage matched "${question}".`
+            : '@RUNE_CONTEXT 1\n// Vault has no visible focal cards yet.',
           {
             ok: true,
             action: args.action,
-            loreContext: '@LORE_CONTEXT 1',
+            loreContext: '@RUNE_CONTEXT 1',
             estimatedTokens: 4,
             query: question || undefined,
             matchCount: 0,
@@ -1228,7 +1228,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             ? ctxUnknown.text
             : JSON.stringify(ctxRes, null, 2);
 
-      // Enrich @LORE_CONTEXT 1 with incoming & outgoing directional neighborhood edges + neighbor Lids
+      // Enrich @RUNE_CONTEXT 1 with incoming & outgoing directional neighborhood edges + neighbor Lids
       const world = session.getWorld();
       const adj = getWorldAdjacencyIndex(world);
       const visCache = new Map<string, CoreCardRecord | null>();
@@ -1287,7 +1287,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard) ?? clipped;
         const metrics = computeCompressionMetrics(rawProse, clipped, clipped);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
+          `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
           { ok: true, action: 'token_metrics', focalNuid: focalCard.nuid, metrics },
         );
       }
@@ -1326,7 +1326,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     nuid: z.string().optional().describe('Existing card NUID (optional for upsert_card; resolves by title if omitted).'),
     sig: z.string().optional().describe('Semantic SIG code (e.g. CPT, ENT, LOC, ORG, SYS, TSK).'),
     summary: z.string().optional().describe('Concise Lid summary (<= 240 chars).'),
-    content: z.string().optional().describe('Box prose and/or LoreScript blocks. Validated for LS* diagnostics before commit.'),
+    content: z.string().optional().describe('Box prose and/or Rune blocks. Validated for LS* diagnostics.'),
     fields: z.record(z.unknown()).optional().describe('Structured card fields (never coerce [TBD] to 0).'),
     tags: z.array(z.string()).optional().describe('Card tags.'),
     targetEntity: z.string().optional().describe('Target card title or NUID for link.'),
@@ -1364,7 +1364,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'workspaces') {
         const list = session.listWorkspaces();
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Workspaces (${list.length}): ${list.map((w) => `${w.id}${w.active ? '*' : ''}`).join(', ')}`,
+          `@RUNE_CONTEXT 1\n// Workspaces (${list.length}): ${list.map((w) => `${w.id}${w.active ? '*' : ''}`).join(', ')}`,
           { ok: true, action: 'workspaces', activeWorkspaceId: session.getActiveWorkspaceId(), workspaces: list },
         );
       }
@@ -1372,7 +1372,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'changes') {
         const changes = engine.queries.changes.list({ worldId }).slice(-20);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Recent journal changes (${changes.length})\n` +
+          `@RUNE_CONTEXT 1\n// Recent journal changes (${changes.length})\n` +
             changes.map((c) => `- ${c.changeId} [${c.command}] batch=${c.batchId} status=${c.status}`).join('\n'),
           { ok: true, action: 'changes', changes },
         );
@@ -1397,7 +1397,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const wsManifest = session.switchWorkspace(String(args.workspaceId ?? 'default'));
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Switched active vault workspace to "${wsManifest.id}" (${wsManifest.name})`,
+          `@RUNE_CONTEXT 1\n// Switched active vault workspace to "${wsManifest.id}" (${wsManifest.name})`,
           { ok: true, action: 'switch_workspace', manifest: wsManifest },
         );
       }
@@ -1408,7 +1408,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         const parsed = JSON.parse(fs.readFileSync(args.cartridgePath, 'utf8')) as MountedCartridgeRecord;
         session.getMountedCartridges().set(parsed);
-        return makeToolResult(`@LORE_CONTEXT 1\n// Mounted read-only cartridge "${parsed.id}"`, {
+        return makeToolResult(`@RUNE_CONTEXT 1\n// Mounted read-only cartridge "${parsed.id}"`, {
           ok: true,
           action: 'mount_cartridge',
           cartridge: parsed,
@@ -1514,7 +1514,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         const undoneChangeIds = activeRequested.map((c) => c.changeId);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Undid ${undoneChangeIds.length} change(s) for "${targetId}"`,
+          `@RUNE_CONTEXT 1\n// Undid ${undoneChangeIds.length} change(s) for "${targetId}"`,
           { ok: true, action: 'undo', targetId, undoneChangeIds },
         );
       }
@@ -1679,7 +1679,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
         const fl = formatLidSummaryLine(session, saved, eff.observer, eff.role);
         if (!fl) {
-          return makeToolResult(`@LORE_CONTEXT 1\n// Committed batchId="${batchId}" (lid sealed to caller)`, {
+          return makeToolResult(`@RUNE_CONTEXT 1\n// Committed batchId="${batchId}" (lid sealed to caller)`, {
             ok: true,
             action: 'upsert_card',
             created: !existing,
@@ -1689,7 +1689,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             lid: null,
           });
         }
-        return makeToolResult(`@LORE_CONTEXT 1\n// Committed batchId="${batchId}"\n${fl.line}`, {
+        return makeToolResult(`@RUNE_CONTEXT 1\n// Committed batchId="${batchId}"\n${fl.line}`, {
           ok: true,
           action: 'upsert_card',
           created: !existing,
@@ -1768,7 +1768,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n${arrow} // axis=${axis} weightMilli=${weightMilli} batchId="${batchId}"`,
+          `@RUNE_CONTEXT 1\n${arrow} // axis=${axis} weightMilli=${weightMilli} batchId="${batchId}"`,
           {
             ok: true,
             action: 'link',
@@ -1846,7 +1846,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Retracted ${removedLinkIds.length} link(s): ${removedLinkIds.join(', ')} (undoable batchId="${batchId}")`,
+          `@RUNE_CONTEXT 1\n// Retracted ${removedLinkIds.length} link(s): ${removedLinkIds.join(', ')} (undoable batchId="${batchId}")`,
           {
             ok: true,
             action: 'unlink',
@@ -1872,7 +1872,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         session.persistVault();
         rpcCtx.notifyResourceUpdated(`odin://card/${card.nuid}/lid`);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Boundary on "${raw.title}" (${raw.nuid}) -> state=${raw.boundary.state} clearance=${raw.boundary.clearance}`,
+          `@RUNE_CONTEXT 1\n// Boundary on "${raw.title}" (${raw.nuid}) -> state=${raw.boundary.state} clearance=${raw.boundary.clearance}`,
           { ok: true, action: 'set_boundary', nuid: raw.nuid, boundary: raw.boundary },
         );
       }
@@ -1970,7 +1970,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           })
           .filter((h): h is { scoreMilli: number; line: string; lid: Record<string, unknown> } => h !== null);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Quantized Int8 Semantic Search "${q}" (${visibleHits.length})\n` +
+          `@RUNE_CONTEXT 1\n// Quantized Int8 Semantic Search "${q}" (${visibleHits.length})\n` +
             (visibleHits.length > 0
               ? visibleHits.map((h) => `[scoreMilli=${h.scoreMilli}] ${h.line}`).join('\n')
               : '// (no matching cards found)'),
@@ -2038,7 +2038,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
 
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${activeWhispers.length} whisper(s), ${rawFrontier.length} [TBD] frontier gap(s)\n` +
+          `@RUNE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${activeWhispers.length} whisper(s), ${rawFrontier.length} [TBD] frontier gap(s)\n` +
             formattedWhispers
               .slice(0, 12)
               .map((w) => `- [${w.id}] ${w.targetTitle} [${w.category}]: ${w.question}`)
@@ -2069,7 +2069,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           : null;
         const snippet = targetCard ? session.readCardBoxContent(targetCard).slice(0, 600) : '';
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Surgical Evidence Packet for [${whisper.id}] (${formatted.targetTitle} [${formatted.category}])\nquestion: ${formatted.question}\ncontext: ${snippet}\n// Submit resolution via odin_yggdrasil({ action: "resolve_whisper", whisperId: "${whisper.id}", proposedHypernym, proposedGloss })`,
+          `@RUNE_CONTEXT 1\n// Surgical Evidence Packet for [${whisper.id}] (${formatted.targetTitle} [${formatted.category}])\nquestion: ${formatted.question}\ncontext: ${snippet}\n// Submit resolution via odin_yggdrasil({ action: "resolve_whisper", whisperId: "${whisper.id}", proposedHypernym, proposedGloss })`,
           {
             ok: true,
             action: 'inspect_gap',
@@ -2204,7 +2204,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n[[${term}]]>>is_a>>[[${hypernym}]] // verified & committed (${nuid}, batchId="${batchId}")`,
+          `@RUNE_CONTEXT 1\n[[${term}]]>>is_a>>[[${hypernym}]] // verified & committed (${nuid}, batchId="${batchId}")`,
           { ok: true, action: 'resolve_whisper', whisperId: wid, synsetId, nuid, batchId },
         );
       }
@@ -2293,7 +2293,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ? `// Narrator of "${ingested.narrator.basis}" source: ${ingested.narrator.name}`
           : '// No narrator binding (see narrator.limits)';
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Ingested batchId="${batchId}": passage="${ingested.passageTitle}" +${createdNuids.length} card(s), +${createdLinks} link(s), +${compounds.length} compound whisper(s)\n` +
+          `@RUNE_CONTEXT 1\n// Ingested batchId="${batchId}": passage="${ingested.passageTitle}" +${createdNuids.length} card(s), +${createdLinks} link(s), +${compounds.length} compound whisper(s)\n` +
             `${narratorLine}\n` +
             emittedArrows.slice(0, 10).join('\n'),
           {
@@ -2325,8 +2325,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     action: z
       .enum(['compile', 'eval', 'query', 'lint', 'gbnf_grammar'])
       .default('compile')
-      .describe('Compile cognitive LoreScript blocks, evaluate reactive math DAGs preserving [TBD], execute @QUERY:*, lint against GBNF, or emit live entity-constrained GBNF grammars.'),
-    source: z.string().optional().describe('LoreScript v4/v5 source block or @QUERY directive.'),
+      .describe('Compile cognitive Rune blocks, evaluate math DAGs preserving [TBD], run @QUERY:*, lint/emit GBNF.'),
+    source: z.string().optional().describe('Rune v4/v5 source block or @QUERY directive.'),
     grammarKind: z.enum(['lorescript_v5', 'opcall']).optional().describe('Grammar flavor when action="gbnf_grammar".'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -2334,7 +2334,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
   const odinLorescript: McpToolDefinition<typeof lorescriptSchema> = {
     name: 'odin_lorescript',
-    title: 'Odin LoreScript — Executable Symbolic Compiler & GBNF',
+    title: 'Odin Rune — Executable Symbolic Compiler & GBNF',
     description:
       'Compile and evaluate LoreScript (@SCOPE, @TRAIT, @FSM, @TASK, @METHOD, @FUZZY, @BAYES, @CONSTRAINT, @RSP, @QUERY, reactive math DAGs preserving [TBD]) and generate live entity-grounded GBNF grammars for local SLMs.',
     schema: lorescriptSchema,
@@ -2451,7 +2451,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             ...(blockCount === 0 && gbnf.statementCount === 0 ? ['No valid LoreScript statements or @DIRECTIVE blocks recognized.'] : []),
           ];
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// LoreScript Lint FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
+            `@RUNE_CONTEXT 1\n// LoreScript Lint FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
             {
               ok: false,
               action: 'lint',
@@ -2464,7 +2464,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// LoreScript Lint PASSED: statements=${gbnf.statementCount} cognitiveBlocks=${blockCount} errors=0`,
+          `@RUNE_CONTEXT 1\n// LoreScript Lint PASSED: statements=${gbnf.statementCount} cognitiveBlocks=${blockCount} errors=0`,
           {
             ok: true,
             action: 'lint',
@@ -2498,7 +2498,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           return makeToolResult(
             [
-              `@LORE_CONTEXT 1\n// @QUERY(${graphQuery.op}) -> ${res.answerNodes.length} node(s), ${res.proofEdges.length} proof edge(s)`,
+              `@RUNE_CONTEXT 1\n// @QUERY(${graphQuery.op}) -> ${res.answerNodes.length} node(s), ${res.proofEdges.length} proof edge(s)`,
               ...answerLines,
               ...(edgeLines.length > 0 ? ['// Proof Edges:', ...edgeLines] : []),
             ].join('\n') + overflow,
@@ -2518,13 +2518,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const prog = compileLoreScriptProgram(src);
         if (!lidDir && (!prog.queries || prog.queries.length === 0)) {
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// Invalid @QUERY syntax: "${src}"\n// Expected: @QUERY:parents("Card Title") | @QUERY:bfs("Card Title", 2) | @QUERY:path("From", "To") | @QUERY:lid("Card Title")`,
+            `@RUNE_CONTEXT 1\n// Invalid @QUERY syntax: "${src}"\n// Expected: @QUERY:parents("Card Title") | @QUERY:bfs("Card Title", 2) | @QUERY:path("From", "To") | @QUERY:lid("Card Title")`,
             { ok: false, action: 'query', error: 'invalid_query_syntax' },
             true,
           );
         }
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Compiled ${prog.queries?.length ?? 0} query directive(s)`,
+          `@RUNE_CONTEXT 1\n// Compiled ${prog.queries?.length ?? 0} query directive(s)`,
           { ok: true, action: 'query', ...(lidDir ? { lidDirective: lidDir } : {}), program: prog },
         );
       }
@@ -2532,7 +2532,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'eval') {
         const evaluated = evaluateLoreScript(src);
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Reactive Math & Token DAG (${evaluated.tokens.length} tokens, ${evaluated.errors.length} diagnostics)`,
+          `@RUNE_CONTEXT 1\n// Reactive Math & Token DAG (${evaluated.tokens.length} tokens, ${evaluated.errors.length} diagnostics)`,
           {
             ok: evaluated.errors.length === 0,
             action: 'eval',
@@ -2568,7 +2568,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ...(totalCompiled === 0 ? ['Zero valid LoreScript blocks or v5 statements were compiled from input.'] : []),
         ];
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// LoreScript Compile FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
+          `@RUNE_CONTEXT 1\n// LoreScript Compile FAILED:\n- ${reasons.join('\n- ')}\n${LORESCRIPT_SYNTAX_GUIDE}`,
           {
             ok: false,
             action: 'compile',
@@ -2581,7 +2581,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Compiled LoreScript bundle: tasks=${Object.keys(bundle.htnDomain.tasks).length} constraints=${bundle.constraintProblems.length} bayes=${bundle.bayesNodes.length} fuzzy=${bundle.fuzzyRules.length} scopes=${bundle.scopes.length} v5Statements=${gbnf.valid ? gbnf.statementCount : 0} errors=0`,
+        `@RUNE_CONTEXT 1\n// Compiled LoreScript bundle: tasks=${Object.keys(bundle.htnDomain.tasks).length} constraints=${bundle.constraintProblems.length} bayes=${bundle.bayesNodes.length} fuzzy=${bundle.fuzzyRules.length} scopes=${bundle.scopes.length} v5Statements=${gbnf.valid ? gbnf.statementCount : 0} errors=0`,
         {
           ok: true,
           action: 'compile',
@@ -2612,7 +2612,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .describe('Weave STRIPS/GOAP plans, decompose @TASK/@METHOD HTN domains, or manage persistent Norn task cards.'),
     focalEntity: z.string().optional().describe('Entity title or NUID for drive/GOAP planning.'),
     goal: z.string().optional().describe('Goal description or root HTN task ID.'),
-    loreScriptHtn: z.string().optional().describe('Optional @TASK / @METHOD LoreScript source for htn_decompose.'),
+    loreScriptHtn: z.string().optional().describe('Optional @TASK / @METHOD Rune source for htn_decompose.'),
     drives: z.record(z.number()).optional().describe('Utility drive weights in milli-units (0-1000), e.g. { curiosity: 800, safety: 500 }.'),
     taskNuid: z.string().optional().describe('Task card NUID for task_step or task_status.'),
     asObserver: z.string().optional(),
@@ -2654,7 +2654,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const taskKeys = Object.keys(domain.tasks);
         if (taskKeys.length === 0) {
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// Norn HTN Parse Error: No @TASK or @METHOD blocks found in "loreScriptHtn".\n${HTN_SYNTAX_GUIDE}`,
+            `@RUNE_CONTEXT 1\n// Norn HTN Parse Error: No @TASK or @METHOD blocks found in "loreScriptHtn".\n${HTN_SYNTAX_GUIDE}`,
             { ok: false, action: 'htn_decompose', error: 'no_htn_tasks_parsed', syntaxGuide: HTN_SYNTAX_GUIDE },
             true,
           );
@@ -2679,13 +2679,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const steps = plan.plan?.steps.map((s) => s.actionId) ?? [];
         if (!plan.ok) {
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// Norn HTN "${rootTaskId}" FAILED: ${plan.reason ?? 'No valid decomposition found (ensure @METHOD defines subtasks and primitive @ACTs or subtasks exist)'}\n${HTN_SYNTAX_GUIDE}`,
+            `@RUNE_CONTEXT 1\n// Norn HTN "${rootTaskId}" FAILED: ${plan.reason ?? 'No valid decomposition found (ensure @METHOD defines subtasks and primitive @ACTs or subtasks exist)'}\n${HTN_SYNTAX_GUIDE}`,
             { ok: false, action: 'htn_decompose', rootTaskId, reason: plan.reason, plan, syntaxGuide: HTN_SYNTAX_GUIDE },
             true,
           );
         }
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Norn HTN "${rootTaskId}" decomposed (${steps.length} step(s)): [${steps.join(' -> ')}]`,
+          `@RUNE_CONTEXT 1\n// Norn HTN "${rootTaskId}" decomposed (${steps.length} step(s)): [${steps.join(' -> ')}]`,
           { ok: true, action: 'htn_decompose', rootTaskId, steps, plan },
         );
       }
@@ -2695,7 +2695,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           .list({ worldId, observer: eff.observer, role: eff.role })
           .filter((c) => c.tags?.includes('odin-task') || Boolean(c.fields?.odin_task_goal));
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Active Norn Tasks (${tasks.length})\n` +
+          `@RUNE_CONTEXT 1\n// Active Norn Tasks (${tasks.length})\n` +
             tasks
               .map((t) => `- ${t.nuid} "${t.title}" status=${String(t.fields?.odin_task_status ?? 'active')}`)
               .join('\n'),
@@ -2739,7 +2739,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           });
           session.persistVault();
           rpcCtx.notifyResourceUpdated('odin://tasks/active');
-          return makeToolResult(`@LORE_CONTEXT 1\n// Created Norn Task ${nuid}: "${goal}"`, {
+          return makeToolResult(`@RUNE_CONTEXT 1\n// Created Norn Task ${nuid}: "${goal}"`, {
             ok: true,
             action: 'task_create',
             taskNuid: nuid,
@@ -2761,7 +2761,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://tasks/active');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Stepped Norn Task ${taskCard.nuid} -> step=${nextSteps} status=${taskCard.fields.odin_task_status}`,
+          `@RUNE_CONTEXT 1\n// Stepped Norn Task ${taskCard.nuid} -> step=${nextSteps} status=${taskCard.fields.odin_task_status}`,
           { ok: true, action: 'task_step', taskNuid: taskCard.nuid, steps: nextSteps, status: taskCard.fields.odin_task_status },
         );
       }
@@ -2811,7 +2811,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         ? `none (${pr.failure.reason}; add @ACT / goal predicates)`
         : 'none (add @ACT / goal predicates)';
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Norn GOAP Plan for "${focal?.title ?? 'Vault'}" (${focal?.nuid ?? ROOT_ANCHOR_NUID})\n` +
+        `@RUNE_CONTEXT 1\n// Norn GOAP Plan for "${focal?.title ?? 'Vault'}" (${focal?.nuid ?? ROOT_ANCHOR_NUID})\n` +
           `selectedDrive=${selectedDrive} goal=${selectedGoal}\n` +
           `steps (${stepIds.length}): ${stepIds.join(' -> ') || noStepsNote}`,
         { ok: true, action: 'plan', focalNuid: focal?.nuid ?? ROOT_ANCHOR_NUID, plan },
@@ -2866,7 +2866,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'job_list') {
         const list = session.jobs.listJobs().filter((j) => j.kind === 'valkyrie_tournament');
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Valkyrie Background Jobs (${list.length})\n` +
+          `@RUNE_CONTEXT 1\n// Valkyrie Background Jobs (${list.length})\n` +
             (list.map((j) => `- ${j.id} [${j.status}] ${j.progress}`).join('\n') || '// none'),
           { ok: true, action: 'job_list', jobs: list },
         );
@@ -2875,7 +2875,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'job_cancel') {
         const rec = args.jobId ? session.jobs.cancelJob(args.jobId) : null;
         if (!rec) return makeToolResult(`Job "${args.jobId ?? ''}" not found.`, { ok: false, error: 'job_not_found' }, true);
-        return makeToolResult(`@LORE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
+        return makeToolResult(`@RUNE_CONTEXT 1\n// Cancelled job ${rec.id} (status=${rec.status})`, { ok: true, action: 'job_cancel', job: rec });
       }
 
       if (args.action === 'job_status') {
@@ -2885,7 +2885,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult(rec.resultText, { ok: true, action: 'job_status', job: rec, ...(rec.resultData ?? {}) });
         }
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
+          `@RUNE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
           { ok: rec.status !== 'failed', action: 'job_status', job: rec },
           rec.status === 'failed',
         );
@@ -2971,7 +2971,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               `  #${i + 1} [${r.commitTier}, conf=${r.confidenceMilli}m, score=${r.score}] ${r.hypothesis.claimText} (supports=${r.supports.length}, contra=${r.contradictions.length})`,
           );
           const text = [
-            `@LORE_CONTEXT 1\n// 6-Valkyrie Hypothesis Tournament (canonUnmutated=${tourney.mainCanonHashBefore === tourney.mainCanonHashAfter}, scoped=${scopedCardNuids?.length ?? world.cards.size} cards)`,
+            `@RUNE_CONTEXT 1\n// 6-Valkyrie Hypothesis Tournament (canonUnmutated=${tourney.mainCanonHashBefore === tourney.mainCanonHashAfter}, scoped=${scopedCardNuids?.length ?? world.cards.size} cards)`,
             `goal: "${goalText}"`,
             ...(rankedLines.length > 0 ? ['// Ranked Hypotheses:', ...rankedLines] : ['// Ranked Hypotheses: none found in scope']),
             ...(tourney.openGaps.length > 0 ? [`// Open Gaps (${tourney.openGaps.length}): ${tourney.openGaps.slice(0, 5).join(' ; ')}`] : []),
@@ -2993,7 +2993,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (runAsync) {
           const job = session.jobs.enqueue('valkyrie_tournament', () => runTournamentTask());
           return makeToolResult(
-            `@LORE_CONTEXT 1\n// Started background 6-Valkyrie Hypothesis Tournament jobId="${job.id}" (status=${job.status}). Poll via odin_valkyrie({ action: "job_status", jobId: "${job.id}" }).`,
+            `@RUNE_CONTEXT 1\n// Started background 6-Valkyrie Hypothesis Tournament jobId="${job.id}" (status=${job.status}). Poll via odin_valkyrie({ action: "job_status", jobId: "${job.id}" }).`,
             { ok: true, action: 'tournament', status: job.status, jobId: job.id, background: true },
           );
         }
@@ -3034,7 +3034,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }),
         });
         return makeToolResult(
-          `@LORE_CONTEXT 1\n// Valkyrie dry-run fork on "${focal.title}" (${focal.nuid}) — main canon untouched`,
+          `@RUNE_CONTEXT 1\n// Valkyrie dry-run fork on "${focal.title}" (${focal.nuid}) — main canon untouched`,
           { ok: true, action: 'branch', dryRun: true, fork: dryFork },
         );
       }
@@ -3110,7 +3110,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       });
 
       return makeToolResult(
-        `@LORE_CONTEXT 1\n// Valkyrie Swarm (${swarmRes.branches.length} branches) -> Freya winner="${swarmRes.winner?.name ?? 'none'}" score=${swarmRes.winner?.score.totalScore ?? 0}${promotedBatchId ? ` PROMOTED batchId="${promotedBatchId}"` : ' (speculative only)'}`,
+        `@RUNE_CONTEXT 1\n// Valkyrie Swarm (${swarmRes.branches.length} branches) -> Freya winner="${swarmRes.winner?.name ?? 'none'}" score=${swarmRes.winner?.score.totalScore ?? 0}${promotedBatchId ? ` PROMOTED batchId="${promotedBatchId}"` : ' (speculative only)'}`,
         {
           ok: true,
           action: args.action,
