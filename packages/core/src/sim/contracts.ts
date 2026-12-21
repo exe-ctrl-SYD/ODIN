@@ -95,6 +95,7 @@ export interface ActionDefinition {
   cost: number;
   preconditions: readonly FactPredicate[];
   effects: readonly FactEffect[];
+  blockedBy?: readonly string[];
 }
 
 export interface PlanStep {

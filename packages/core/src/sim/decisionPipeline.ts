@@ -211,12 +211,54 @@ function makePlanId(
   return `plan:${entityId}:${cycleId}:${goalId}:${actionIds.join('>') || 'satisfied'}`;
 }
 
+export function pruneActionsByBlockers(
+  actions: readonly ActionDefinition[],
+  facts: FactState,
+  activeBlockers?: readonly string[],
+): { allowed: ActionDefinition[]; prunedIds: string[] } {
+  const blockerSet = new Set<string>();
+  for (const raw of activeBlockers ?? []) {
+    const clean = String(raw ?? '').trim().toLowerCase().replace(/^#/, '');
+    if (clean) blockerSet.add(clean);
+  }
+  const allowed: ActionDefinition[] = [];
+  const prunedIds: string[] = [];
+  for (const action of actions) {
+    const blockers = action.blockedBy;
+    if (!blockers || blockers.length === 0) {
+      allowed.push(action);
+      continue;
+    }
+    let blocked = false;
+    for (const rawBlocker of blockers) {
+      const norm = String(rawBlocker ?? '').trim().toLowerCase().replace(/^#/, '');
+      if (!norm) continue;
+      const factVal = Object.prototype.hasOwnProperty.call(facts, norm)
+        ? facts[norm]
+        : Object.prototype.hasOwnProperty.call(facts, `#${norm}`)
+          ? facts[`#${norm}`]
+          : undefined;
+      if (blockerSet.has(norm) || factVal === true || factVal === 1) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) {
+      prunedIds.push(action.id);
+    } else {
+      allowed.push(action);
+    }
+  }
+  return { allowed, prunedIds };
+}
+
 export function planGoal(options: {
   entityId: string;
   cycle: SimulationCycle;
   facts: FactState;
   goal: GoalDefinition | undefined;
   actions: readonly ActionDefinition[];
+  activeBlockers?: readonly string[];
   maxExploredStates?: number;
   maxDepth?: number;
 }): PlanResult {
@@ -246,8 +288,13 @@ export function planGoal(options: {
     };
   }
 
-  const actionById = new Map(options.actions.map((action) => [action.id, action]));
-  const orderedActions = [...options.actions].sort(
+  const { allowed: unblockedActions } = pruneActionsByBlockers(
+    options.actions,
+    facts,
+    options.activeBlockers,
+  );
+  const actionById = new Map(unblockedActions.map((action) => [action.id, action]));
+  const orderedActions = [...unblockedActions].sort(
     (left, right) => left.cost - right.cost || compareCodeUnit(left.id, right.id),
   );
   const searchLimit = Math.max(1, options.maxExploredStates ?? 1_000);

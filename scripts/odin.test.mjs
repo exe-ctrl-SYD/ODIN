@@ -1711,7 +1711,7 @@ test('Odin 13: Canonical 105 Lore Templates, 101 SIGs, storage fieldMeta enrichm
   assert.equal(Object.keys(MASTER_SIGILS).length, 80);
   assert.deepEqual(Object.keys(PERSONAL_RESEARCH_SIGILS).sort(), ['MOD', 'PER', 'REF']);
   assert.equal(Object.keys(TEMPLATE_LIBRARY_SIGILS).length, 18);
-  assert.equal(Object.keys(ALL_RECOGNIZED_SIGILS).length, 102);
+  assert.equal(Object.keys(ALL_RECOGNIZED_SIGILS).length, 103); // 101 catalog + RUNE + ACC
   assert.equal(Object.keys(CATALOG_V2.presets).length, 101);
   assert.equal(getTotalTemplateFieldCount(), 2970);
 

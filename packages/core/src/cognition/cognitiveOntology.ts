@@ -2,7 +2,14 @@
 // @intent: Provide Odin's domain-general pack:core-cognitive (48 metacognitive, epistemic, causal, and relational primitives), optional domain packs, lazy legacy VTT pack adapter, and CSP/Rete bridges.
 
 import { getAllTagSpecs, initializeTagVocabulary, type TagSpec } from '../tags/vocabulary';
+import {
+  reconcileElementCatalogReferences,
+  registerRSPElements,
+} from '../sim/rsp/elementCatalog';
+import { DEFAULT_RSP_CHEMICAL_REACTIONS } from '../sim/rsp/rspKineticsEngine';
+import type { RSPDomain, RSPElemenalFamily, RSPElementDef } from '../sim/rsp/types';
 import type { CspConstraintDef } from './cspWfc';
+import { EVERYDAY_CATEGORY_SCHEMA } from './everydayPack';
 import type { LeanReteEngine } from './rete';
 
 export type CognitivePrimitiveFamily = 'metacognitive' | 'epistemic' | 'causal' | 'relational';
@@ -26,7 +33,7 @@ export interface CognitivePrimitiveDef {
   readonly description: string;
 }
 
-export type DomainPackId = 'general' | 'science' | 'world' | 'blank';
+export type DomainPackId = 'general' | 'science' | 'world' | 'everyday' | 'blank';
 
 export const GENERAL_CATEGORIES = [
   'Concept',
@@ -274,6 +281,17 @@ export function resolveDomainPack(hint?: {
     ) {
       return 'world';
     }
+    if (
+      explicit === 'everyday' ||
+      explicit === 'personal' ||
+      explicit === 'life' ||
+      explicit === 'household' ||
+      explicit === 'daily' ||
+      explicit === 'home' ||
+      explicit === 'pack:everyday'
+    ) {
+      return 'everyday';
+    }
   }
 
   const tpl = String(hint?.templateId ?? '').trim().toLowerCase();
@@ -282,6 +300,9 @@ export function resolveDomainPack(hint?: {
   }
   if (tpl === 'worldbuilding-canon' || tpl === 'culinary-craft') {
     return 'world';
+  }
+  if (tpl === 'everyday-life' || tpl === 'personal-assistant') {
+    return 'everyday';
   }
 
   const probe = `${hint?.subject ?? ''} ${hint?.sourceDoc ?? ''}`.trim();
@@ -1141,6 +1162,7 @@ export class CognitiveOntologyRegistry {
 
   public getCategorySchema(domainPack?: DomainPackId): DomainCategorySchema | undefined {
     if (domainPack === 'general') return GENERAL_CATEGORY_SCHEMA;
+    if (domainPack === 'everyday') return EVERYDAY_CATEGORY_SCHEMA;
     if (domainPack === 'blank') return BLANK_CATEGORY_SCHEMA;
     for (const pack of this.packs) {
       if (!pack.categorySchema) continue;
@@ -1317,4 +1339,78 @@ export function compileOntologyReteRules(
   }
 
   return added;
+}
+
+let DEFAULT_ONTOLOGY_REGISTRY: CognitiveOntologyRegistry | null = null;
+
+/**
+ * Returns Odin's singleton runtime CognitiveOntologyRegistry (single source of truth).
+ */
+export function getDefaultCognitiveOntologyRegistry(): CognitiveOntologyRegistry {
+  if (!DEFAULT_ONTOLOGY_REGISTRY) {
+    DEFAULT_ONTOLOGY_REGISTRY = new CognitiveOntologyRegistry({ includeCorePack: true });
+  }
+  return DEFAULT_ONTOLOGY_REGISTRY;
+}
+
+function mapOntologyFamilyToRspDomain(family: CognitivePrimitiveFamily): RSPDomain {
+  switch (family) {
+    case 'metacognitive':
+      return 'CharacterDriver';
+    case 'epistemic':
+      return 'RevelationType';
+    case 'causal':
+      return 'PlotMechanic';
+    case 'relational':
+      return 'RelationalDynamic';
+  }
+}
+
+function mapOntologyFamilyToRspFamily(family: CognitivePrimitiveFamily): RSPElemenalFamily {
+  switch (family) {
+    case 'metacognitive':
+      return 'DenseMineral';
+    case 'epistemic':
+      return 'Solvent';
+    case 'causal':
+      return 'Volatile';
+    case 'relational':
+      return 'Binder';
+  }
+}
+
+/**
+ * Projects primitives from `CognitiveOntologyRegistry` into `RSP_ELEMENT_MAP`
+ * and reconciles all dangling references across element links and default reactions.
+ */
+export function syncOntologyToRspCatalog(
+  registry: CognitiveOntologyRegistry = getDefaultCognitiveOntologyRegistry(),
+): { syncedPrimitives: number; reconciledRefs: number } {
+  const projected: RSPElementDef[] = registry.listPrimitives().map((def) => ({
+    id: `elem-${def.id}`,
+    tag: def.tag,
+    name: def.label,
+    domain: mapOntologyFamilyToRspDomain(def.family),
+    family: mapOntologyFamilyToRspFamily(def.family),
+    defaultVolatility: Math.max(0, Math.min(1, def.volatilityMilli / 1000)),
+    defaultBinding: Math.max(0, Math.min(1, def.bindingMilli / 1000)),
+    valence: def.polarity === '-' ? -1 : 1,
+    polarity: def.polarity,
+    activationEnergy: Math.max(0, Math.min(1, def.activationEnergyMilli / 1000)),
+    catalysts: def.catalysts.map((c) => `#${c}`),
+    inhibitors: def.inhibitors.map((i) => `#${i}`),
+    counterparts: def.counterparts.map((cp) => `#${cp}`),
+    sensoryDescriptors: [],
+  }));
+  registerRSPElements(projected);
+
+  const rxTags: string[] = [];
+  for (const rule of DEFAULT_RSP_CHEMICAL_REACTIONS) {
+    for (const r of rule.reactants) rxTags.push(r.tag);
+    for (const pr of rule.products) rxTags.push(pr.tag);
+    for (const c of rule.catalysts ?? []) rxTags.push(c);
+    for (const i of rule.inhibitors ?? []) rxTags.push(i);
+  }
+  const reconciledRefs = reconcileElementCatalogReferences(rxTags);
+  return { syncedPrimitives: projected.length, reconciledRefs };
 }

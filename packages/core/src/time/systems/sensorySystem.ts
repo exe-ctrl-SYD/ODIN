@@ -3,6 +3,86 @@
 
 export type PhysicalSense = 'sight' | 'sound' | 'smell' | 'taste' | 'touch';
 
+export const SENSORY_SIGNATURE_ALIASES: Record<string, PhysicalSense> = Object.assign(
+  Object.create(null) as Record<string, PhysicalSense>,
+  {
+    sight: 'sight',
+    visual: 'sight',
+    optical: 'sight',
+    vision: 'sight',
+    light: 'sight',
+    chromatic: 'sight',
+    infrared: 'sight',
+    ultraviolet: 'sight',
+    screen: 'sight',
+    glare: 'sight',
+    sound: 'sound',
+    auditory: 'sound',
+    acoustic: 'sound',
+    audio: 'sound',
+    sonic: 'sound',
+    vibration: 'sound',
+    voice: 'sound',
+    alarm: 'sound',
+    ring: 'sound',
+    noise: 'sound',
+    smell: 'smell',
+    olfactory: 'smell',
+    scent: 'smell',
+    odor: 'smell',
+    aroma: 'smell',
+    chemosensory: 'smell',
+    smoke: 'smell',
+    gas: 'smell',
+    fragrance: 'smell',
+    taste: 'taste',
+    gustatory: 'taste',
+    flavor: 'taste',
+    palate: 'taste',
+    bitter: 'taste',
+    sweet: 'taste',
+    sour: 'taste',
+    salty: 'taste',
+    umami: 'taste',
+    touch: 'touch',
+    tactile: 'touch',
+    haptic: 'touch',
+    thermal: 'touch',
+    temperature: 'touch',
+    pressure: 'touch',
+    texture: 'touch',
+    seismic: 'touch',
+    kinetic: 'touch',
+    pain: 'touch',
+  },
+);
+
+export function resolveSensorySignatureAlias(raw: string): PhysicalSense | null {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^#/, '')
+    .replace(/^sns-/, '')
+    .replace(/^sense:/, '');
+  if (!cleaned) return null;
+  return Object.prototype.hasOwnProperty.call(SENSORY_SIGNATURE_ALIASES, cleaned)
+    ? SENSORY_SIGNATURE_ALIASES[cleaned]
+    : null;
+}
+
+export function normalizeSensorySignatures(tags: readonly string[]): PhysicalSense[] {
+  const out: PhysicalSense[] = [];
+  const seen = new Set<PhysicalSense>();
+  for (const tag of tags) {
+    const resolved = resolveSensorySignatureAlias(tag);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
 export type SensoryLevel = 0 | 1 | 2 | 3 | 4 | 5;
 
 export interface SensoryLevelInfo {

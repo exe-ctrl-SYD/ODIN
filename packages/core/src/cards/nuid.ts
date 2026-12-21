@@ -385,11 +385,21 @@ export const ODIN_CORE_SIGILS: Record<string, SigilDefinition> = {
   },
 };
 
+export const EVERYDAY_SIGILS: Record<string, SigilDefinition> = {
+  ACC: {
+    sigil: 'ACC',
+    category: 'Personal & Research',
+    label: 'Account / Service Reference',
+    description: 'Credential-safe account or service reference storing vault pointers (`credential_ref`) only, never raw secrets.',
+  },
+};
+
 export const ALL_RECOGNIZED_SIGILS: Record<string, SigilDefinition> = {
   ...MASTER_SIGILS,
   ...PERSONAL_RESEARCH_SIGILS,
   ...TEMPLATE_LIBRARY_SIGILS,
   ...ODIN_CORE_SIGILS,
+  ...EVERYDAY_SIGILS,
 };
 
 export type SigilCode = keyof typeof MASTER_SIGILS;

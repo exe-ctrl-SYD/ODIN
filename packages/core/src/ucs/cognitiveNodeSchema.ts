@@ -112,7 +112,195 @@ export interface CognitiveNodeKinetics {
   epistemicStatus: 'observed' | 'inferred' | 'assumed' | 'tbd' | 'provisional' | 'verified' | 'authored';
 }
 
+export const ROOT_ENTITY_PRIMITIVES = [
+  'agent',
+  'place',
+  'object',
+  'organization',
+  'event',
+  'concept',
+  'process',
+  'document',
+  'account',
+  'constraint',
+] as const;
+
+export type RootEntityPrimitive = (typeof ROOT_ENTITY_PRIMITIVES)[number];
+
+export interface WeightedFacetLabel {
+  facet: string;
+  rootPrimitive: RootEntityPrimitive;
+  /** Integer confidence score in [0, 1000] milli-units. */
+  confidenceMilli: number;
+  provenance: string;
+  /** Optional composable integer milli-unit priors in [0, 1000]. */
+  priorsMilli?: Record<string, number>;
+}
+
+export interface ComposedFacetPriors {
+  rootWeightsMilli: Partial<Record<RootEntityPrimitive, number>>;
+  priorsMilli: Record<string, number>;
+  dominantPrimitive: RootEntityPrimitive | null;
+}
+
+export function clampFacetMilli(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(1000, Math.trunc(val)));
+}
+
+export function inferRootPrimitiveFromSig(sig: string): RootEntityPrimitive {
+  const s = String(sig ?? '').trim().toUpperCase();
+  switch (s) {
+    case 'CHR':
+    case 'CHA':
+    case 'NPC':
+    case 'PER':
+    case 'USR':
+    case 'AGT':
+    case 'FOE':
+    case 'BEI':
+    case 'DEI':
+      return 'agent';
+    case 'LOC':
+    case 'REG':
+    case 'RGN':
+    case 'BLD':
+    case 'CIT':
+    case 'ROM':
+    case 'DST':
+    case 'LMK':
+    case 'INT':
+    case 'SEC':
+    case 'POI':
+    case 'ECO':
+    case 'WLD':
+      return 'place';
+    case 'ORG':
+    case 'FAC':
+    case 'CMP':
+    case 'TEA':
+    case 'GRP':
+    case 'GLD':
+    case 'GOV':
+    case 'SOC':
+    case 'REL':
+    case 'CRM':
+      return 'organization';
+    case 'EVT':
+    case 'EVN':
+    case 'TIM':
+    case 'MIL':
+    case 'INC':
+    case 'MTG':
+    case 'CHP':
+    case 'SCN':
+    case 'ENC':
+      return 'event';
+    case 'DOC':
+    case 'LOG':
+    case 'REF':
+    case 'NOT':
+    case 'REC':
+    case 'RES':
+    case 'EXP':
+    case 'HYP':
+    case 'DAT':
+    case 'LOR':
+      return 'document';
+    case 'ACC':
+      return 'account';
+    case 'PRC':
+    case 'WRK':
+    case 'TSK':
+    case 'MTH':
+    case 'ACT':
+    case 'SYS':
+    case 'SVC':
+    case 'API':
+    case 'MOD':
+    case 'PRJ':
+    case 'BIO':
+    case 'TEC':
+    case 'MEC':
+    case 'BUG':
+    case 'INF':
+      return 'process';
+    case 'CNS':
+    case 'LAW':
+    case 'RUL':
+    case 'POL':
+    case 'REQ':
+    case 'CND':
+      return 'constraint';
+    case 'OBJ':
+    case 'ITM':
+    case 'ART':
+    case 'ARF':
+    case 'TOL':
+    case 'DEV':
+    case 'EQP':
+    case 'VEH':
+    case 'CUI':
+      return 'object';
+    default:
+      return 'concept';
+  }
+}
+
+export function composeWeightedFacetPriors(
+  facets: readonly WeightedFacetLabel[],
+): ComposedFacetPriors {
+  const rootAcc = Object.create(null) as Record<string, number>;
+  const priorAcc = Object.create(null) as Record<string, number>;
+
+  for (const label of facets) {
+    if (!label || typeof label.facet !== 'string') continue;
+    const conf = clampFacetMilli(label.confidenceMilli);
+    const prim = label.rootPrimitive;
+    const prevRoot = Object.prototype.hasOwnProperty.call(rootAcc, prim) ? rootAcc[prim] : 0;
+    rootAcc[prim] = Math.min(1000, prevRoot + conf);
+
+    if (label.priorsMilli && typeof label.priorsMilli === 'object') {
+      for (const [k, rawVal] of Object.entries(label.priorsMilli)) {
+        if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+        const cleanKey = k.trim().toLowerCase();
+        if (!cleanKey) continue;
+        const val = clampFacetMilli(rawVal);
+        const weighted = Math.floor((val * conf) / 1000);
+        const prevPrior = Object.prototype.hasOwnProperty.call(priorAcc, cleanKey) ? priorAcc[cleanKey] : 0;
+        priorAcc[cleanKey] = Math.min(1000, prevPrior + weighted);
+      }
+    }
+  }
+
+  const rootWeightsMilli: Partial<Record<RootEntityPrimitive, number>> = {};
+  let dominantPrimitive: RootEntityPrimitive | null = null;
+  let bestWeight = -1;
+  const sortedPrimitives = Object.keys(rootAcc).sort(compareCodeUnit) as RootEntityPrimitive[];
+  for (const prim of sortedPrimitives) {
+    const w = clampFacetMilli(rootAcc[prim]);
+    rootWeightsMilli[prim] = w;
+    if (w > bestWeight) {
+      bestWeight = w;
+      dominantPrimitive = prim;
+    }
+  }
+
+  const priorsMilli: Record<string, number> = {};
+  const sortedPriorKeys = Object.keys(priorAcc).sort(compareCodeUnit);
+  for (const k of sortedPriorKeys) {
+    priorsMilli[k] = clampFacetMilli(priorAcc[k]);
+  }
+
+  return {
+    rootWeightsMilli,
+    priorsMilli,
+    dominantPrimitive: bestWeight >= 0 ? dominantPrimitive : null,
+  };
+}
+
 export interface CognitiveNodeFacets {
+  weightedFacets?: WeightedFacetLabel[];
   lexical?: {
     synsetId: string;
     pos: string;
@@ -293,6 +481,16 @@ export const CognitiveNodeKineticsSchema: CognitiveSchema<CognitiveNodeKinetics>
     salienceMilli: z.number(),
   }),
   epistemicStatus: z.enum(['observed', 'inferred', 'assumed', 'tbd', 'provisional', 'verified', 'authored']),
+});
+
+export const RootEntityPrimitiveSchema: CognitiveSchema<RootEntityPrimitive> = z.enum(ROOT_ENTITY_PRIMITIVES);
+
+export const WeightedFacetLabelSchema: CognitiveSchema<WeightedFacetLabel> = objSchema({
+  facet: z.string(),
+  rootPrimitive: RootEntityPrimitiveSchema,
+  confidenceMilli: z.number().int().min(0).max(1000),
+  provenance: z.string(),
+  priorsMilli: z.record(z.string(), z.number().int().min(0).max(1000)).optional(),
 });
 
 export const CognitiveNodeFacetsSchema: CognitiveSchema<CognitiveNodeFacets> = z.record(

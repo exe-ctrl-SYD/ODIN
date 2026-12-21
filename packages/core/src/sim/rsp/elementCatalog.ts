@@ -791,3 +791,87 @@ export function registerRSPElements(defs: readonly RSPElementDef[]): void {
     RSP_ELEMENT_MAP.set(normalized.name.toLowerCase(), normalized);
   }
 }
+
+export const REACTION_SUPPLEMENTAL_TAGS: readonly string[] = [
+  '#Curiosity', '#Clue', '#Insight', '#Focus', '#Observation', '#Wonder',
+  '#Fatigue', '#Panic', '#Confusion', '#Pride', '#Disgrace', '#Wrath',
+  '#Mockery', '#Betrayal', '#Humility', '#Restraint', '#Absolution', '#Fear',
+  '#Isolation', '#Paranoia', '#Whisper', '#Secret', '#Trust', '#Safety',
+  '#Fellowship', '#Guilt', '#Evidence', '#Confession', '#Witness', '#Empathy',
+  '#Denial', '#Deception', '#Arrogance', '#Vengeance', '#Obsession', '#Grief',
+  '#Forgiveness', '#Prudence', '#Chaos', '#Structure', '#Synthesis', '#Dogma',
+];
+
+function slugifyRspTag(tag: string): string {
+  return tag
+    .replace(/^#/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function displayRspName(tag: string): string {
+  const bare = tag.replace(/^#/, '').trim();
+  if (!bare) return 'Unknown';
+  return bare
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+/**
+ * Deterministically registers minimal normalized `RSPElementDef` entries for any
+ * dangling catalyst, inhibitor, counterpart, or reaction tag referenced in the catalog.
+ */
+export function reconcileElementCatalogReferences(extraReferencedTags: readonly string[] = []): number {
+  const needed = new Map<string, string>();
+  const record = (raw: string | undefined) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const cleanTag = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+    const key = cleanTag.toLowerCase();
+    if (!RSP_ELEMENT_MAP.has(key) && !needed.has(key)) {
+      needed.set(key, cleanTag);
+    }
+  };
+
+  for (const elem of RSP_ELEMENTS) {
+    for (const c of elem.catalysts ?? []) record(c);
+    for (const inh of elem.inhibitors ?? []) record(inh);
+    for (const cp of elem.counterparts ?? []) record(cp);
+  }
+  for (const raw of extraReferencedTags) {
+    record(raw);
+  }
+
+  if (needed.size === 0) return 0;
+
+  const sortedKeys = Array.from(needed.keys()).sort();
+  const additions: RSPElementDef[] = sortedKeys.map((key) => {
+    const cleanTag = needed.get(key)!;
+    const slug = slugifyRspTag(cleanTag) || 'reconciled';
+    return {
+      id: `elem-${slug}`,
+      tag: cleanTag,
+      name: displayRspName(cleanTag),
+      domain: 'CharacterDriver',
+      family: 'Solvent',
+      defaultVolatility: 0.12,
+      defaultBinding: 0.7,
+      valence: 1,
+      polarity: '0',
+      activationEnergy: 0.4,
+      catalysts: [],
+      inhibitors: [],
+      counterparts: [],
+      sensoryDescriptors: [],
+    };
+  });
+
+  registerRSPElements(additions);
+  return additions.length;
+}
+
+reconcileElementCatalogReferences(REACTION_SUPPLEMENTAL_TAGS);

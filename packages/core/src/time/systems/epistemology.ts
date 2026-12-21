@@ -356,6 +356,137 @@ export const LENS_CATALOG: EpistemicLens[] = [
   },
 ];
 
+/**
+ * Opt-in everyday EpistemicLens presets.
+ * IMPORTANT: `lens-owner` intentionally strips `type: 'omniscient'` and sets
+ * `true-sight: 0` / `sealed: 0` so ALL everyday presets remain subject to Heimdall checks.
+ */
+export const EVERYDAY_LENS_PRESETS: readonly EpistemicLens[] = [
+  {
+    id: 'lens-owner',
+    name: 'Workspace Owner (Heimdall-Gated)',
+    type: 'custom',
+    description: 'Primary everyday observer with high direct/tool acuity, non-omniscient and subject to Heimdall seal checks.',
+    requiredSensors: [],
+    channelAcuity: {
+      'true-sight': 0,
+      optical: 4,
+      acoustic: 4,
+      thermal: 0,
+      seismic: 1,
+      chemosensory: 2,
+      arcane: 0,
+      electromagnetic: 0,
+      psionic: 0,
+    },
+    epistemicChannelAcuityMilli: {
+      'direct-evidence': 1000,
+      'tool-verified': 1000,
+      inferred: 800,
+      hearsay: 500,
+      sealed: 0,
+    },
+    observerRole: 'vault-assistant',
+    canSeeNormalVision: true,
+  },
+  {
+    id: 'lens-household',
+    name: 'Household Member',
+    type: 'custom',
+    description: 'Shared household observer with full everyday direct access and zero sealed-vault visibility.',
+    requiredSensors: [],
+    channelAcuity: {
+      'true-sight': 0,
+      optical: 3,
+      acoustic: 3,
+      thermal: 0,
+      seismic: 1,
+      chemosensory: 1,
+      arcane: 0,
+      electromagnetic: 0,
+      psionic: 0,
+    },
+    epistemicChannelAcuityMilli: {
+      'direct-evidence': 900,
+      'tool-verified': 750,
+      inferred: 600,
+      hearsay: 500,
+      sealed: 0,
+    },
+    observerRole: 'user',
+    canSeeNormalVision: true,
+  },
+  {
+    id: 'lens-work',
+    name: 'Work / Collaborator',
+    type: 'custom',
+    description: 'Scoped collaborator observer focused on shared work evidence; zero sealed-vault visibility.',
+    requiredSensors: [],
+    channelAcuity: {
+      'true-sight': 0,
+      optical: 3,
+      acoustic: 3,
+      thermal: 0,
+      seismic: 0,
+      chemosensory: 0,
+      arcane: 0,
+      electromagnetic: 0,
+      psionic: 0,
+    },
+    epistemicChannelAcuityMilli: {
+      'direct-evidence': 800,
+      'tool-verified': 900,
+      inferred: 550,
+      hearsay: 350,
+      sealed: 0,
+    },
+    observerRole: 'agent',
+    canSeeNormalVision: true,
+  },
+  {
+    id: 'lens-guest',
+    name: 'Guest / External Observer',
+    type: 'biological',
+    description: 'Minimal external observer seeing only public-facing direct observations; zero sealed-vault visibility.',
+    requiredSensors: [],
+    channelAcuity: {
+      'true-sight': 0,
+      optical: 3,
+      acoustic: 3,
+      thermal: 0,
+      seismic: 0,
+      chemosensory: 1,
+      arcane: 0,
+      electromagnetic: 0,
+      psionic: 0,
+    },
+    epistemicChannelAcuityMilli: {
+      'direct-evidence': 600,
+      'tool-verified': 400,
+      inferred: 250,
+      hearsay: 250,
+      sealed: 0,
+    },
+    observerRole: 'external',
+    canSeeNormalVision: true,
+  },
+];
+
+export function resolveEverydayLens(id: string): EpistemicLens | undefined {
+  const clean = String(id ?? '').trim().toLowerCase();
+  if (!clean) return undefined;
+  const found = EVERYDAY_LENS_PRESETS.find((lens) => lens.id === clean);
+  if (!found) return undefined;
+  return {
+    ...found,
+    requiredSensors: [...found.requiredSensors],
+    channelAcuity: { ...found.channelAcuity },
+    ...(found.epistemicChannelAcuityMilli
+      ? { epistemicChannelAcuityMilli: { ...found.epistemicChannelAcuityMilli } }
+      : {}),
+  };
+}
+
 export type SenseClarity = 'none' | 'faint' | 'clear' | 'pinpoint';
 
 export interface ChannelPerceptionResult {

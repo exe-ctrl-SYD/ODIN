@@ -44,7 +44,44 @@ export interface TagActionSpec {
   readonly preconditions: Readonly<Record<string, boolean | number | string>>;
   readonly effects: Readonly<Record<string, boolean | number | string>>;
   readonly requiredLinkAxes?: readonly string[];
+  readonly blockedBy?: readonly string[];
   readonly description: string;
+}
+
+export interface PrunedTagActionsResult {
+  readonly allowed: TagActionSpec[];
+  readonly pruned: Array<{ action: TagActionSpec; blockedBy: string[] }>;
+}
+
+function normalizeBlockerToken(raw: string): string {
+  return String(raw ?? '').trim().toLowerCase().replace(/^#/, '');
+}
+
+/**
+ * Prunes actions whose `blockedBy` constraints match any active blocker token
+ * (e.g. `one_arm` prunes `operate_two_handed`, `car_in_shop` prunes `drive_errand`).
+ */
+export function pruneBlockedTagActions(
+  actions: readonly TagActionSpec[],
+  activeBlockers: readonly string[],
+): PrunedTagActionsResult {
+  const blockerSet = new Set(activeBlockers.map(normalizeBlockerToken).filter(Boolean));
+  if (blockerSet.size === 0) {
+    return { allowed: [...actions], pruned: [] };
+  }
+  const allowed: TagActionSpec[] = [];
+  const pruned: Array<{ action: TagActionSpec; blockedBy: string[] }> = [];
+  for (const action of actions) {
+    const matched = (action.blockedBy ?? [])
+      .map(normalizeBlockerToken)
+      .filter((b) => b && blockerSet.has(b));
+    if (matched.length > 0) {
+      pruned.push({ action, blockedBy: matched });
+    } else {
+      allowed.push(action);
+    }
+  }
+  return { allowed, pruned };
 }
 
 export interface TagBehaviorBundle {
@@ -172,6 +209,7 @@ function act(
   preconditions: Readonly<Record<string, boolean | number | string>> = {},
   effects: Readonly<Record<string, boolean | number | string>> = {},
   requiredLinkAxes?: readonly string[],
+  blockedBy?: readonly string[],
 ): TagActionSpec {
   return {
     actionId,
@@ -181,6 +219,7 @@ function act(
     preconditions,
     effects,
     ...(requiredLinkAxes ? { requiredLinkAxes } : {}),
+    ...(blockedBy && blockedBy.length > 0 ? { blockedBy } : {}),
     description,
   };
 }
@@ -756,6 +795,102 @@ export const DEFAULT_TAG_BEHAVIOR_BUNDLES: readonly TagBehaviorBundle[] = [
       ],
     },
   },
+  {
+    tag: '#two_handed',
+    domain: 'general',
+    summary: 'Physical affordance requiring two free hands; pruned pre-search by one_arm or hands_full blockers.',
+    actions: [
+      act(
+        '@ACT:operate_two_handed',
+        'Operate Two-Handed Tool',
+        'physical',
+        2,
+        'Operate equipment requiring bimanual dexterity.',
+        {},
+        { tool_operated: true },
+        undefined,
+        ['one_arm', 'hands_full'],
+      ),
+    ],
+    tree: {
+      kind: 'action',
+      id: 'two_handed_act',
+      actionId: '@ACT:operate_two_handed',
+      label: 'Operate Two-Handed Tool',
+    },
+  },
+  {
+    tag: '#driving_errand',
+    domain: 'everyday',
+    summary: 'Vehicle-dependent errand; pruned pre-search when car_in_shop or no_vehicle is active.',
+    actions: [
+      act(
+        '@ACT:drive_errand',
+        'Drive to Complete Errand',
+        'errand',
+        2,
+        'Travel by car to complete an off-site errand.',
+        {},
+        { errand_completed: true },
+        ['spatial'],
+        ['car_in_shop', 'no_vehicle'],
+      ),
+    ],
+    tree: {
+      kind: 'action',
+      id: 'driving_errand_act',
+      actionId: '@ACT:drive_errand',
+      label: 'Drive to Complete Errand',
+    },
+  },
+  {
+    tag: '#online_task',
+    domain: 'everyday',
+    summary: 'Network-dependent task; pruned pre-search when offline or no_network is active.',
+    actions: [
+      act(
+        '@ACT:execute_online_task',
+        'Execute Online Task',
+        'operations',
+        1,
+        'Run a task requiring active network connectivity.',
+        {},
+        { online_task_done: true },
+        undefined,
+        ['offline', 'no_network'],
+      ),
+    ],
+    tree: {
+      kind: 'action',
+      id: 'online_task_act',
+      actionId: '@ACT:execute_online_task',
+      label: 'Execute Online Task',
+    },
+  },
+  {
+    tag: '#deep_work',
+    domain: 'everyday',
+    summary: 'Extended focus block; pruned pre-search when only_30_min or interrupted is active.',
+    actions: [
+      act(
+        '@ACT:run_deep_work_block',
+        'Run Deep Work Block',
+        'focus',
+        3,
+        'Execute an uninterrupted extended focus session.',
+        {},
+        { deep_work_done: true },
+        undefined,
+        ['only_30_min', 'interrupted'],
+      ),
+    ],
+    tree: {
+      kind: 'action',
+      id: 'deep_work_act',
+      actionId: '@ACT:run_deep_work_block',
+      label: 'Run Deep Work Block',
+    },
+  },
 ];
 
 /**
@@ -789,9 +924,13 @@ export class TagActionBehaviorRegistry {
   }
 
   /**
-   * Collects all unique dynamic actions unlocked by an entity's tag list.
+   * Collects all unique dynamic actions unlocked by an entity's tag list,
+   * optionally pruning actions blocked by active constraint tokens.
    */
-  public collectActionsForTags(tags: readonly string[]): TagActionSpec[] {
+  public collectActionsForTags(
+    tags: readonly string[],
+    options?: { blockers?: readonly string[] },
+  ): TagActionSpec[] {
     const out: TagActionSpec[] = [];
     const seen = new Set<string>();
     const normTags = tags.map(normalizeTagKey).filter(Boolean).sort();
@@ -804,6 +943,9 @@ export class TagActionBehaviorRegistry {
         out.push(a);
       }
     }
+    if (options?.blockers && options.blockers.length > 0) {
+      return pruneBlockedTagActions(out, options.blockers).allowed;
+    }
     return out;
   }
 
@@ -814,9 +956,12 @@ export class TagActionBehaviorRegistry {
   public evaluateTagsBehavior(
     tags: readonly string[],
     context: Readonly<Record<string, unknown>> = {},
+    options?: { blockers?: readonly string[] },
   ): TagBehaviorTickResult {
     const normTags = Array.from(new Set(tags.map(normalizeTagKey).filter((t) => t && this.bundles.has(t)))).sort();
-    const unlockedActions = this.collectActionsForTags(normTags);
+    const activeBlockers = options?.blockers ?? [];
+    const unlockedActions = this.collectActionsForTags(normTags, { blockers: activeBlockers });
+    const allowedActionIds = new Set(unlockedActions.map((a) => a.actionId));
     const allTrace: string[] = [];
 
     for (const t of normTags) {
@@ -825,6 +970,10 @@ export class TagActionBehaviorRegistry {
       const evalRes = evaluateBehaviorTree(bundle.tree, context);
       allTrace.push(`${t}:${evalRes.trace.join('>')}`);
       if (evalRes.status === 'success' && evalRes.selectedActionId) {
+        if (activeBlockers.length > 0 && !allowedActionIds.has(evalRes.selectedActionId)) {
+          allTrace.push(`${t}:pruned:${evalRes.selectedActionId}`);
+          continue;
+        }
         return {
           matchedTags: normTags,
           selectedTag: t,

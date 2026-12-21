@@ -24,9 +24,12 @@ import type {
   NodeContainmentState,
 } from '../persistence/store';
 import {
+  ROOT_ENTITY_PRIMITIVES,
+  clampFacetMilli,
   computeCognitiveNodeChecksum,
   defaultPermsForBoundaryState,
   fromLegacyUniversalContainer,
+  inferRootPrimitiveFromSig,
   normalizePermeabilityToMilli,
   parseLegacyPermeabilityToMilli,
   type CognitiveNodeEdge,
@@ -35,6 +38,8 @@ import {
   type CognitiveNodeIdentity,
   type CognitiveNodeTbdItem,
   type CognitiveNodeView,
+  type RootEntityPrimitive,
+  type WeightedFacetLabel,
 } from './cognitiveNodeSchema';
 import { UniversalContainerSchema, type UniversalContainer } from './schemas';
 
@@ -453,6 +458,7 @@ export interface ExtractableCognitiveCardInput {
   tags?: readonly string[];
   content?: string;
   fields?: Record<string, unknown>;
+  facets?: readonly WeightedFacetLabel[];
   fieldMeta?: Record<string, CoreFieldMeta>;
   boundary?: CoreNodeBoundary;
   parentPlaceNuid?: string | null;
@@ -956,6 +962,51 @@ export function extractCognitiveNode(
 
   // Lazy domain facets (zero VTT bloat unless requested or legacy-present)
   const facets: CognitiveNodeFacets = {};
+  const validRootSet = new Set<string>(ROOT_ENTITY_PRIMITIVES);
+  if (Array.isArray(card.facets) && card.facets.length > 0) {
+    const sanitized: WeightedFacetLabel[] = [];
+    for (const raw of card.facets) {
+      if (!raw || typeof raw.facet !== 'string' || !raw.facet.trim()) continue;
+      const rootPrimitive: RootEntityPrimitive = validRootSet.has(raw.rootPrimitive)
+        ? raw.rootPrimitive
+        : inferRootPrimitiveFromSig(sig);
+      const cleanPriors: Record<string, number> = {};
+      if (raw.priorsMilli && typeof raw.priorsMilli === 'object') {
+        for (const [pk, pv] of Object.entries(raw.priorsMilli)) {
+          if (typeof pv === 'number' && Number.isFinite(pv)) {
+            cleanPriors[pk] = clampFacetMilli(pv);
+          }
+        }
+      }
+      sanitized.push({
+        facet: raw.facet.trim(),
+        rootPrimitive,
+        confidenceMilli: clampFacetMilli(raw.confidenceMilli),
+        provenance: typeof raw.provenance === 'string' && raw.provenance.trim() ? raw.provenance.trim() : 'core-card',
+        ...(Object.keys(cleanPriors).length > 0 ? { priorsMilli: cleanPriors } : {}),
+      });
+    }
+    facets.weightedFacets =
+      sanitized.length > 0
+        ? sanitized
+        : [
+            {
+              facet: sig.toLowerCase(),
+              rootPrimitive: inferRootPrimitiveFromSig(sig),
+              confidenceMilli: 1000,
+              provenance: 'sig-derived',
+            },
+          ];
+  } else {
+    facets.weightedFacets = [
+      {
+        facet: sig.toLowerCase(),
+        rootPrimitive: inferRootPrimitiveFromSig(sig),
+        confidenceMilli: 1000,
+        provenance: 'sig-derived',
+      },
+    ];
+  }
   const derivedComps = deriveEntityComponentsOnRead(
     {
       id: safeId,

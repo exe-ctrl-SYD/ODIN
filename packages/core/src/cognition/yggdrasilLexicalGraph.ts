@@ -4855,6 +4855,44 @@ export class YggdrasilLexicalGraph {
     return lines.join('\n');
   }
 
+  public registerSynsetOverlay(
+    nodes: readonly LexicalSynsetNode[],
+    options: { overwriteExisting?: boolean } = {},
+  ): { added: number; skipped: number } {
+    const overwrite = Boolean(options.overwriteExisting);
+    let added = 0;
+    let skipped = 0;
+    for (const raw of nodes) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.lemma !== 'string') {
+        skipped += 1;
+        continue;
+      }
+      const normId = raw.id.trim().toLowerCase();
+      if (!normId) {
+        skipped += 1;
+        continue;
+      }
+      const existing = this.synsets.get(normId);
+      if (existing && (!overwrite || isSeedSynset(existing))) {
+        skipped += 1;
+        continue;
+      }
+      const cloned = cloneSynset({ ...raw, id: normId });
+      this.synsets.set(normId, cloned);
+      if (cloned.hypernymId) {
+        const parent = this.synsets.get(cloned.hypernymId.toLowerCase());
+        if (parent && !parent.hyponymIds.includes(normId)) {
+          parent.hyponymIds.push(normId);
+        }
+      }
+      added += 1;
+    }
+    if (added > 0) {
+      this.rebuildIndices();
+    }
+    return { added, skipped };
+  }
+
   public exportSnapshot(): YggdrasilLexiconSnapshot {
     const synsets = Array.from(this.synsets.values())
       .sort((a, b) => compareCodeUnit(a.id, b.id))

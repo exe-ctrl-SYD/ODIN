@@ -14,6 +14,7 @@ export * from './bdi';
 export * from './htn';
 export * from './storylets';
 export * from './cognitiveOntology';
+export * from './everydayPack';
 export * from './metacognitiveRsp';
 export * from './loreScriptCompiler';
 export * from './mcts';
