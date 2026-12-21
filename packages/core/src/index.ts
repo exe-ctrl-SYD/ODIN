@@ -30,6 +30,7 @@ export * from './persistence/index';
 export * from './api/index';
 export * from './import/index';
 export * from './llm/index';
+export * from './infra/index';
 export * from './cognition/index';
 export * from './pantheon';
 export * as legacy from './legacy/index';
