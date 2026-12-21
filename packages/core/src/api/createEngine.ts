@@ -67,6 +67,7 @@ import {
   type CoreLinkRecord,
   type CoreMcpToolAuditRecord,
   type CoreNarrationRecord,
+  type CoreNodeBoundary,
   type CoreNuidAliasRecord,
   type CorePersonaRecord,
   type CoreProposalRecord,
@@ -79,6 +80,8 @@ import {
   type CoreWorldState,
   type EpistemicEventRecord,
   type EpisodicMemoryRecord,
+  type FieldVisibility,
+  type NodeContainmentState,
   type TimeMode,
 } from '../persistence/store';
 import { openStream, type RngStream } from '../rng/stream';
@@ -265,6 +268,45 @@ export interface ImportCommitResult {
   proposals: CoreProposalRecord[];
   importedNuids: string[];
 }
+
+const normalizeFlatBoundaryInput = (
+  rawCard: Record<string, unknown>,
+  existingBoundary?: CoreNodeBoundary,
+): { boundary?: CoreNodeBoundary; hadFlat: boolean } => {
+  const hasFlatState =
+    Object.prototype.hasOwnProperty.call(rawCard, 'boundaryState') &&
+    typeof rawCard.boundaryState === 'string' &&
+    rawCard.boundaryState.trim().length > 0;
+  const hasFlatClearance =
+    Object.prototype.hasOwnProperty.call(rawCard, 'clearance') &&
+    typeof rawCard.clearance === 'string' &&
+    rawCard.clearance.trim().length > 0;
+  const hadFlat =
+    Object.prototype.hasOwnProperty.call(rawCard, 'boundaryState') ||
+    Object.prototype.hasOwnProperty.call(rawCard, 'clearance');
+  if (!hasFlatState && !hasFlatClearance) {
+    return { hadFlat };
+  }
+  const nested =
+    rawCard.boundary && typeof rawCard.boundary === 'object'
+      ? (rawCard.boundary as CoreNodeBoundary)
+      : undefined;
+  const resolvedState = hasFlatState
+    ? (String(rawCard.boundaryState).trim() as NodeContainmentState)
+    : (nested?.state ?? existingBoundary?.state ?? 'open');
+  const defaultPerm = resolvedState === 'sealed' || resolvedState === 'isolated' ? 0 : 1000;
+  const merged: CoreNodeBoundary = {
+    ...(existingBoundary ?? {}),
+    ...(nested ?? {}),
+    state: resolvedState,
+    epistemicPermMilli: nested?.epistemicPermMilli ?? existingBoundary?.epistemicPermMilli ?? defaultPerm,
+    causalPermMilli: nested?.causalPermMilli ?? existingBoundary?.causalPermMilli ?? defaultPerm,
+    kineticPermMilli: nested?.kineticPermMilli ?? existingBoundary?.kineticPermMilli ?? defaultPerm,
+    physicalPermMilli: nested?.physicalPermMilli ?? existingBoundary?.physicalPermMilli ?? defaultPerm,
+    ...(hasFlatClearance ? { clearance: String(rawCard.clearance).trim() as FieldVisibility } : {}),
+  };
+  return { boundary: merged, hadFlat: true };
+};
 
 export function createEngine(options: CreateEngineOptions = {}) {
   const store = options.store ?? createInMemoryStore();
@@ -1387,11 +1429,18 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [params.card.nuid, existing ? cloneCoreCard(existing) : undefined],
         ]);
+        const rawCardRec = params.card as unknown as Record<string, unknown>;
+        const flatNorm = normalizeFlatBoundaryInput(rawCardRec, existing?.boundary);
         const enriched = enrichCardStorageMetadata(params.card, existing, false);
         const cardToStore: Partial<CoreCardRecord> & { nuid: string; title: string } = {
           ...params.card,
           ...enriched,
+          ...(flatNorm.boundary ? { boundary: flatNorm.boundary } : {}),
         };
+        if (flatNorm.hadFlat) {
+          delete (cardToStore as Record<string, unknown>).boundaryState;
+          delete (cardToStore as Record<string, unknown>).clearance;
+        }
         const created = store.upsertCard(worldId, cardToStore);
         const tick = advanceWorldTick(worldId);
         const envelope = journal.append({
@@ -1432,6 +1481,8 @@ export function createEngine(options: CreateEngineOptions = {}) {
           [existing.nuid, cloneCoreCard(existing)],
         ]);
         const nextVersion = params.patch.version ?? existing.version + 1;
+        const rawPatchRec = params.patch as unknown as Record<string, unknown>;
+        const flatNorm = normalizeFlatBoundaryInput(rawPatchRec, existing.boundary);
         const enriched = enrichCardStorageMetadata(
           params.patch,
           existing,
@@ -1440,7 +1491,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const patchWithMeta: Partial<CoreCardRecord> = {
           ...params.patch,
           ...enriched,
+          ...(flatNorm.boundary ? { boundary: flatNorm.boundary } : {}),
         };
+        if (flatNorm.hadFlat) {
+          delete (patchWithMeta as Record<string, unknown>).boundaryState;
+          delete (patchWithMeta as Record<string, unknown>).clearance;
+        }
         const updated = store.upsertCard(
           worldId,
           {

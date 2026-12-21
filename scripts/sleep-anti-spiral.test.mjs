@@ -132,8 +132,14 @@ test('2.4 Verifier rejects negation flips and uncited claims while redacting sea
       sig: 'PER',
       type: 'PER',
       content: 'Sealed culprit identity.',
-      boundaryState: 'sealed',
-      clearance: 'author-only',
+      boundary: {
+        state: 'sealed',
+        epistemicPermMilli: 0,
+        causalPermMilli: 0,
+        kineticPermMilli: 0,
+        physicalPermMilli: 0,
+        clearance: 'author-only',
+      },
     },
   });
   const world = engine.store.getWorld('default');

@@ -14,6 +14,7 @@ import {
   SmartObjectAffordanceRegistry,
   SquadTacticsBoard,
   evaluateChemicalReactions,
+  initializeTagVocabulary,
   runSoIsmctsSearch,
   stepRspMedium,
   weaveNornFate,
@@ -425,6 +426,9 @@ test('SO-ISMCTS determinization samples consistent observer belief worlds withou
 });
 
 test('Phase 0.3: RSP elementCatalog typo fix and dangling reference baseline integrity', () => {
+  // Hydrate full tag vocabulary so hydrated dangling-ref ceilings are deterministic standalone or in-suite
+  initializeTagVocabulary();
+
   // 1. Typo '#Abdicaton' must not appear anywhere; '#Abdication' must be present on #Crown
   for (const el of RSP_ELEMENTS) {
     const refs = [el.tag, ...(el.catalysts ?? []), ...(el.inhibitors ?? []), ...(el.counterparts ?? [])];
@@ -486,10 +490,10 @@ test('Phase 0.3: RSP elementCatalog typo fix and dangling reference baseline int
   };
   console.log('[Phase 0.3 RSP catalog baseline]', JSON.stringify(report));
 
-  // Baseline ceiling assertions: fail immediately if any new dangling ref/typo is introduced
-  assert.ok(report.catalysts.missingUnique <= 107, `New dangling catalyst tag detected: ${report.catalysts.missingUnique} > 107`);
-  assert.ok(report.inhibitors.missingUnique <= 71, `New dangling inhibitor tag detected: ${report.inhibitors.missingUnique} > 71`);
-  assert.ok(report.counterparts.missingUnique <= 43, `New dangling counterpart tag detected: ${report.counterparts.missingUnique} > 43`);
-  assert.ok(report.rxReactantProduct.missingUnique <= 7, `New dangling reaction reactant/product tag: ${report.rxReactantProduct.missingUnique} > 7`);
-  assert.ok(report.rxCatalystInhibitor.missingUnique <= 24, `New dangling reaction catalyst/inhibitor tag: ${report.rxCatalystInhibitor.missingUnique} > 24`);
+  // Tightened hydrated baseline ceiling assertions: fail immediately if any new dangling ref/typo is introduced
+  assert.ok(report.catalysts.missingUnique <= 18, `New dangling catalyst tag detected: ${report.catalysts.missingUnique} > 18`);
+  assert.ok(report.inhibitors.missingUnique <= 10, `New dangling inhibitor tag detected: ${report.inhibitors.missingUnique} > 10`);
+  assert.ok(report.counterparts.missingUnique <= 1, `New dangling counterpart tag detected: ${report.counterparts.missingUnique} > 1`);
+  assert.ok(report.rxReactantProduct.missingUnique <= 3, `New dangling reaction reactant/product tag: ${report.rxReactantProduct.missingUnique} > 3`);
+  assert.ok(report.rxCatalystInhibitor.missingUnique <= 11, `New dangling reaction catalyst/inhibitor tag: ${report.rxCatalystInhibitor.missingUnique} > 11`);
 });

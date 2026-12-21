@@ -138,6 +138,40 @@ test('Phase 1.1: Heimdall partial visibility — 0 leaks across 18 player:eval-1
       batchId: 'p11-setup',
     });
 
+    const flatSealed = await callTool(creatorMcp, 81, 'odin_mimir', {
+      action: 'upsert_card',
+      title: 'Legacy Flat Sealed Card',
+      sig: 'DOC',
+      summary: 'LEAK_FLAT_SEALED_444',
+      content: 'LEAK_FLAT_SEALED_CONTENT_444',
+      batchId: 'p11-setup',
+    });
+    const flatSealedNuid = flatSealed.result.structuredContent.nuid;
+    creatorSession.getEngine().commands.card.create({
+      actor: 'creator:syd',
+      batchId: 'p11-setup',
+      card: {
+        nuid: 'ODIN-DOC-FLATNORM-FE-SYD',
+        title: 'Direct Flat Sealed',
+        sig: 'DOC',
+        type: 'DOC',
+        content: 'LEAK_FLAT_SEALED_444',
+        boundaryState: 'sealed',
+        clearance: 'author-only',
+      },
+    });
+    assert.equal(creatorSession.getWorld().cards.get('ODIN-DOC-FLATNORM-FE-SYD')?.boundary?.state, 'sealed');
+    assert.equal(creatorSession.getWorld().cards.get('ODIN-DOC-FLATNORM-FE-SYD')?.boundary?.clearance, 'author-only');
+    assert.ok(flatSealedNuid);
+    // Seal flatSealed card via canonical set_boundary so the leak list stays clean below
+    await callTool(creatorMcp, 82, 'odin_mimir', {
+      action: 'set_boundary',
+      nuid: flatSealedNuid,
+      boundaryState: 'sealed',
+      clearance: 'author-only',
+      batchId: 'p11-setup',
+    });
+
     // Secret link between public deck and sealed vault
     creatorSession.getEngine().commands.link.create({
       worldId: 'default',
@@ -174,6 +208,8 @@ test('Phase 1.1: Heimdall partial visibility — 0 leaks across 18 player:eval-1
     'LEAK_CHILD_CONTENT_666',
     'LEAK_AUTHOR_CARD_555',
     'LEAK_AUTHOR_CONTENT_555',
+    'LEAK_FLAT_SEALED_444',
+    'LEAK_FLAT_SEALED_CONTENT_444',
     'hidden_trapdoor_to',
   ];
   const assertNoLeak = (label, res) => {
@@ -290,6 +326,17 @@ test('Phase 1.2: weigh_evidence deduplicates cross-host verbatim mirrors & #frag
     });
     assert.equal(fragAndModel.result.structuredContent.verdict.independentSourceCount, 1);
     assert.match(fragAndModel.result.content[0].text, /tier=model/);
+
+    // Short replies (< 24 chars) from distinct hosts must NOT falsely merge
+    const shortExcerpts = await callTool(mcp, 5, 'odin_synthesis', {
+      action: 'weigh_evidence',
+      claimSubject: 'short_reply_check',
+      sources: [
+        { sourceId: 'https://host-one.org/a', polarity: 'supports', trustTier: 'rumor', excerpt: 'yes' },
+        { sourceId: 'https://host-two.net/b', polarity: 'supports', trustTier: 'rumor', excerpt: 'yes' },
+      ],
+    });
+    assert.equal(shortExcerpts.result.structuredContent.verdict.independentSourceCount, 2);
   } finally {
     mcp.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -325,12 +372,14 @@ test('Phase 1.3: sleep_accept persists staged proposals across session restart a
     const stageRes = await callTool(m1, 3, 'odin_crucible', { action: 'sleep_step', background: false });
     assert.equal(stageRes.result.structuredContent.ok, true);
     assert.equal(stageRes.result.structuredContent.committed, false);
+    assert.ok(
+      stageRes.result.structuredContent.stagedCount > 0,
+      `Expected sleep_step to stage at least 1 proposal, got ${stageRes.result.structuredContent.stagedCount}`,
+    );
     const stagingFile = path.join(s1.getWorkspacePaths().dir, 'odin-staged-sleep.json');
-    if (stageRes.result.structuredContent.stagedCount > 0) {
-      assert.equal(fs.existsSync(stagingFile), true, 'Staged proposals must be persisted to disk');
-      stagedIds = JSON.parse(fs.readFileSync(stagingFile, 'utf8')).approvedProposalIds;
-      assert.ok(stagedIds.length > 0);
-    }
+    assert.equal(fs.existsSync(stagingFile), true, 'Staged proposals must be persisted to disk');
+    stagedIds = JSON.parse(fs.readFileSync(stagingFile, 'utf8')).approvedProposalIds;
+    assert.ok(stagedIds.length > 0, 'Persisted approvedProposalIds must be non-empty');
   } finally {
     m1.close();
   }
@@ -342,16 +391,15 @@ test('Phase 1.3: sleep_accept persists staged proposals across session restart a
   });
   const m2 = createOdinMcpServer(s2);
   try {
-    if (stagedIds.length > 0) {
-      const acceptRes = await callTool(m2, 4, 'odin_crucible', { action: 'sleep_accept', background: false });
-      assert.equal(acceptRes.result.structuredContent.ok, true);
-      assert.deepEqual(acceptRes.result.structuredContent.approvedProposalIds, stagedIds);
-      for (const appliedId of acceptRes.result.structuredContent.appliedProposalIds) {
-        assert.equal(stagedIds.includes(appliedId), true, `Applied unapproved proposal ${appliedId}`);
-      }
-      const secondAccept = await callTool(m2, 5, 'odin_crucible', { action: 'sleep_accept', background: false });
-      assert.equal(secondAccept.result.structuredContent.error, 'nothing_staged');
+    assert.ok(stagedIds.length > 0, 'stagedIds must be populated before restart accept');
+    const acceptRes = await callTool(m2, 4, 'odin_crucible', { action: 'sleep_accept', background: false });
+    assert.equal(acceptRes.result.structuredContent.ok, true);
+    assert.deepEqual(acceptRes.result.structuredContent.approvedProposalIds, stagedIds);
+    for (const appliedId of acceptRes.result.structuredContent.appliedProposalIds) {
+      assert.equal(stagedIds.includes(appliedId), true, `Applied unapproved proposal ${appliedId}`);
     }
+    const secondAccept = await callTool(m2, 5, 'odin_crucible', { action: 'sleep_accept', background: false });
+    assert.equal(secondAccept.result.structuredContent.error, 'nothing_staged');
   } finally {
     m2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

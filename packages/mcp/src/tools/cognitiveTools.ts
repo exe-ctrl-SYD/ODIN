@@ -662,7 +662,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           }
           const normExcerpt = normalizeExcerptForDedup(s.excerpt);
           const contentHash =
-            normExcerpt.length > 0
+            normExcerpt.length >= 24
               ? createHash('sha256').update(normExcerpt).digest('hex').slice(0, 16)
               : null;
           if (contentHash) {
