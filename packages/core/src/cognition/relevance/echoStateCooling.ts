@@ -1,5 +1,5 @@
 // @target: /packages/core/src/cognition/relevance/echoStateCooling.ts [new file] | @lang: typescript | @theory: Echo State Networks & Fixed-Point Relevance Cooling
-// @intent: Opt-in pure integer-milli sparse ring-buffer reservoir cooling foreground activation heat (Lod2Beacon.heatMilli & ConceptHabitOverlay) toward resting baseline during sleep without ever decaying underlying FactArena truth values.
+// @intent: Opt-in pure integer-milli sparse ring-buffer reservoir (Norse codename: **Niflheim**) cooling foreground activation heat (Lod2Beacon.heatMilli & ConceptHabitOverlay) toward resting baseline during sleep without ever decaying underlying FactArena truth values.
 
 import { compareCodeUnit } from '../../kernel/fixedMath';
 import type { FactArena } from '../arena';
@@ -308,3 +308,18 @@ export function verifyFactArenaValuesUnchanged(
   }
   return { unchanged: mismatches === 0, mismatches };
 }
+
+/** Norse organ codename for `cognition/relevance/echoStateCooling.ts` (Echo State foreground relevance cooling). */
+export const NIFLHEIM_CODENAME = 'Niflheim' as const;
+
+/** Niflheim (Realm of Mist & Cooling) — ASCII-safe Norse codename alias for `EchoStateReservoir`. */
+export const Niflheim = EchoStateReservoir;
+export type Niflheim = EchoStateReservoir;
+
+/** Niflheim (`NiflheimCooling`) — ASCII-safe Norse codename namespace for Echo State Relevance Cooling. */
+export const NiflheimCooling = {
+  codename: NIFLHEIM_CODENAME,
+  Reservoir: EchoStateReservoir,
+  captureFactArenaValuesSnapshot,
+  verifyFactArenaValuesUnchanged,
+} as const;

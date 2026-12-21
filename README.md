@@ -19,17 +19,30 @@
 
 ## Architecture (Norse Pantheon & Workspace Packages)
 
-| Subsystem | Role in ODIN |
-|---|---|
-| **Odin** (`@workspace/core`) | Unified Cognitive Core (`UnifiedCognitiveCore`), `FactArena` SoA table, `BeliefLedger`, hash-chained journal, Unified Cognitive Nodes (`Box & Lid`) |
-| **Huginn** (`knowledge/huginn`) | Epistemic choke point (Heimdall visibility + component filtering + sealed containment), GraphWalks, incremental `DStarLitePlanner`, Physarum routing, TBD frontier |
-| **Muninn** (`knowledge/muninn`) | Vertical horizon compression, `@LORE_CONTEXT 1` serialization, incremental causal ripples |
-| **Norn & RSP** (`intent/norn`, `sim/rsp`) | F.E.A.R.-style compositional `@ACT` GOAP + HTN leaf repair, STRIPS Sleep planning, Smart Object Affordance Registry, Squad Tactics Board, chemical-physics RSP kinetics |
-| **Yggdrasil & Mimir** (`cognition/yggdrasilLexicalGraph`, `canonReconciler`) | Fractal lexical graph, context-aware entity identity (`nameFold`), canon reconciliation, persistent `@workspace/core-store-json` |
-| **Sleep Cycle & Immune Gate** (`cognition/sleepCycle`) | Adaptive 5-job consolidation + GOAP budget balancing + compounding measurement + Cold Storage |
-| **Linguistics & Discovery** (`@workspace/linguistics`) | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `LocalSemanticIndex`, SplitMix64 Tracery, loopback bridge |
-| **Valkyries** (`@workspace/swarm`) | Scope-fenced disposable speculative branches, durable `@SCOPE` win/dead-end distillation, SFT/DPO trajectory export |
-| **Hlidskjalf** (`apps/observatory`) | Local Observatory web UI, HTTP API, and all-systems action telemetry (`odin-sleep-telemetry.jsonl`) |
+| Subsystem | Path / Package | Role in ODIN |
+|---|---|---|
+| **Odin** | `@workspace/core` | Unified Cognitive Core (`UnifiedCognitiveCore`), `FactArena` SoA table, `BeliefLedger`, hash-chained journal, Unified Cognitive Nodes (`Box & Lid`) |
+| **Heimdall** | `knowledge/huginn/chokePoint.ts`, `NodeBoundaryTable` | Sealed/isolated boundary enforcement, clearance filtering, downward seal inheritance & `[TBD]` masking |
+| **Huginn** | `knowledge/huginn/` | Graph traversal, GraphWalks, incremental `DStarLitePlanner`, Physarum routing, TBD frontier |
+| **Muninn** | `knowledge/muninn/` | Vertical horizon compression, `@LORE_CONTEXT 1` / `@RUNE_CONTEXT` serialization, incremental causal ripples |
+| **Mimir** | `@workspace/core-store-json` | Persistent disk snapshots, hash-chained journal persistence & verified knowledge assimilation |
+| **Norn & RSP** | `intent/norn/`, `sim/rsp/` | F.E.A.R.-style compositional `@ACT` GOAP + HTN leaf repair, STRIPS Sleep planning, Smart Object Affordance Registry, chemical-physics RSP kinetics |
+| **Yggdrasil** | `cognition/yggdrasilLexicalGraph.ts` | Fractal lexical graph, hypernym/meronym inheritance & context-aware entity identity (`nameFold`) |
+| **Ymir** | `cognition/ymirOrgan.ts` | Awakened inner drive & mood FSM proposing sandboxed Rune v5.1 overlays under `ImmutablePromiseBook` brakes |
+| **Valkyries** | `@workspace/swarm` | Scope-fenced disposable speculative branches (Freya, Skuld, Sigrún, Brynhildr, Róta, Eir), durable `@SCOPE` distillation, SFT/DPO trajectory export |
+| **Rune** | `lorescript/` (`Rune`) | Domain-neutral executable symbolic language compiling math DAGs, semantic graphs, `@ACT`, and `@QUERY` |
+| **Gungnir & Edda** | `time/commandBus.ts`, `time/worldRegistry.ts` | Authoritative `@ACT` command execution bus & flat Data-Oriented entity/component pool registry |
+| **Midgard** | `WorldRuntime` & `sim/planetary/` (`MidgardPlanetary`) | Active simulation loop plus opt-in planetary equilibrium, constraint debt, hydraulic erosion, hillshade & rain shadow physics |
+| **Bifröst** | `EventBus` & `cognition/optics.ts` (`BifrostOptics`) | Deterministic pub/sub event backbone plus opt-in Snell refraction & total internal reflection `[BIAS/TIR]` echo-chamber guard |
+| **Ratatoskr** | `core-store-json/src/myceliumNetwork.ts` | Opt-in mycelium shard trust & verification-bandwidth trading with Heimdall-scoped Foundry logging |
+| **Sköll & Hati** | `cognition/behavioralControl.ts` (`SkollHati`) | Opt-in Dual Control `SES`/`SIS` brake, Basson circular activation & refractory cooldown |
+| **Niflheim** | `cognition/relevance/echoStateCooling.ts` | Opt-in fixed `Int32Array` Echo State reservoir cooling foreground relevance heat (`FactArena` non-decay) |
+| **Syn** | `infra/dataJitsuDefense.ts` | Opt-in deterministic ingress sanitizer & threshold guard |
+| **Nótt** | `cognition/sleepCycle.ts` (`Nott`) | Adaptive Sleep Cycle consolidation, immune gate, template mining & non-destructive cold-storage compaction |
+| **Urðarbrunnr** | `core-store-json/src/cartridgeRomVault.ts` (`Urd`) | Seal-sharded immutable binary ROM vault (`public.bin`/`guild.bin`/`secret.bin`), LOD 2 beacons & delta overlays |
+| **Forseti** | `cognition/relevance/` | Opt-in 4-framework mathematical relevance arbiter (`BM25`, `CMI`, `NCD`, `IB`, Pearl `do`-calculus `ACE`) |
+| **Linguistics & Discovery** | `@workspace/linguistics` | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `LocalSemanticIndex`, SplitMix64 Tracery, loopback bridge |
+| **Hlidskjalf** | `apps/observatory` | Local Observatory web UI, HTTP API, and all-systems action telemetry (`odin-sleep-telemetry.jsonl`) |
 
 ---
 

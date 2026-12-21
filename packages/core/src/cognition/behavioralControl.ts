@@ -1,5 +1,5 @@
 // @target: /packages/core/src/cognition/behavioralControl.ts [new file] | @lang: typescript | @theory: Dual Control (SES/SIS), Circular Responsive Activation & Refractory Dynamics
-// @intent: Opt-in pure integer-milli Behavioral Control organ pairing independent excitation (SES gas) and inhibition (SIS brake) dials, Basson circular activation, and post-completion refractory cooldown with novelty reset.
+// @intent: Opt-in pure integer-milli Behavioral Control organ (Norse codename: **Sköll & Hati** / `SkollHati`) pairing independent excitation (SES gas) and inhibition (SIS brake) dials, Basson circular activation, and post-completion refractory cooldown with novelty reset.
 
 export type BehavioralControlDecisionKind =
   | 'proceed'
@@ -327,3 +327,14 @@ export function evaluateBehavioralControlStep(
     },
   };
 }
+
+/** Norse organ codename for `cognition/behavioralControl.ts` (Dual Control SES/SIS, Basson loop & refractory cooldown). */
+export const SKOLL_HATI_CODENAME = 'Sköll & Hati' as const;
+
+/** Sköll & Hati (`SkollHati`) — ASCII-safe Norse codename namespace for Behavioral Control. */
+export const SkollHati = {
+  codename: SKOLL_HATI_CODENAME,
+  createDualControlState,
+  computeSisBrakeFromMimirLessons,
+  evaluateBehavioralControlStep,
+} as const;

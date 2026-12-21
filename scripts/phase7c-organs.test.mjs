@@ -10,11 +10,22 @@ import { fileURLToPath } from 'node:url';
 
 import {
   BdiAgentRuntime,
+  Bifrost,
+  BifrostOptics,
   CognitiveSymbolTable,
   ConceptHabitOverlay,
   EchoStateReservoir,
+  EventBus,
   FactArena,
+  Forseti,
+  Midgard,
+  MidgardPlanetary,
+  Niflheim,
+  Nott,
   SituationalCortex,
+  SkollHati,
+  Syn,
+  WorldRuntime,
   YmirOrgan,
   captureFactArenaValuesSnapshot,
   computeOrographicRainShadow,
@@ -41,7 +52,9 @@ import {
   CartridgeConsole,
   FoundryJsonlLogger,
   MyceliumNetwork,
+  Ratatoskr,
   SlimeMoldChunkPager,
+  Urd,
   compileSealShardedRom,
   generateRepoStatusMarkdown,
   readAndValidateFoundryJsonl,
@@ -395,11 +408,48 @@ test('7C.4 Echo State Relevance Cooling: cools beacons & habits while FactArena 
 
 test('7C.5 Phase 7 close-out: repoStatusGenerator, odinDoctor readiness probe & end-to-end smoke probe', () => {
   const md = generateRepoStatusMarkdown({ repoRoot: REPO_ROOT, headSha: 'testsha' });
-  assert.equal(md.includes('**Optics**'), true);
-  assert.equal(md.includes('**Mycelium**'), true);
-  assert.equal(md.includes('**BehavioralControl**'), true);
-  assert.equal(md.includes('**EchoStateCooling**'), true);
+  for (const codename of [
+    '**Midgard (Planetary)**',
+    '**Bifröst (Optics)**',
+    '**Ratatoskr**',
+    '**Sköll & Hati**',
+    '**Niflheim**',
+    '**Syn**',
+    '**Nótt**',
+    '**Urðarbrunnr**',
+    '**Forseti**',
+    '**Rune**',
+    '**Heimdall**',
+  ]) {
+    assert.equal(md.includes(codename), true, `Missing codename in status markdown: ${codename}`);
+  }
+  for (const techPath of [
+    'sim/planetary/',
+    'cognition/optics.ts',
+    'myceliumNetwork.ts',
+    'cognition/behavioralControl.ts',
+    'cognition/relevance/echoStateCooling.ts',
+    'infra/dataJitsuDefense.ts',
+    'cognition/sleepCycle.ts',
+    'cartridgeRomVault.ts',
+    'cognition/relevance/',
+  ]) {
+    assert.equal(md.includes(techPath), true, `Missing domain-neutral path in status markdown: ${techPath}`);
+  }
   assert.equal(md.includes('| opt-in |'), true);
+
+  // Verify ASCII-safe Norse codename aliases & non-breaking legacy bindings
+  assert.equal(Midgard, WorldRuntime);
+  assert.equal(Bifrost, EventBus);
+  assert.equal(MidgardPlanetary.codename, 'Midgard');
+  assert.equal(BifrostOptics.codename, 'Bifröst');
+  assert.equal(Ratatoskr, MyceliumNetwork);
+  assert.equal(SkollHati.codename, 'Sköll & Hati');
+  assert.equal(Niflheim, EchoStateReservoir);
+  assert.equal(Syn.codename, 'Syn');
+  assert.equal(Nott.codename, 'Nótt');
+  assert.equal(Urd.codename, 'Urðarbrunnr');
+  assert.equal(Forseti.codename, 'Forseti');
 
   const doc = runOdinDoctor({ repoRoot: REPO_ROOT });
   assert.equal(doc.ok, true, JSON.stringify(doc.checks));

@@ -4350,6 +4350,8 @@ export {
   VaultDeltaOverlay,
   SlimeMoldChunkPager,
   CartridgeConsole,
+  URD_CODENAME,
+  Urd,
 } from './cartridgeRomVault.js';
 export type {
   RomShardName,
@@ -4444,7 +4446,11 @@ export type {
   ProofDemoScorecard,
   Phase7OrgansSmokeReport,
 } from './proofDemo.js';
-export { MyceliumNetwork } from './myceliumNetwork.js';
+export {
+  MyceliumNetwork,
+  RATATOSKR_CODENAME,
+  Ratatoskr,
+} from './myceliumNetwork.js';
 export type {
   MyceliumShardLedgerEntry,
   MyceliumTransferRecord,

@@ -1,5 +1,5 @@
 // @target: /packages/core-store-json/src/cartridgeRomVault.ts [new file] | @lang: typescript | @theory: OS-Level Capability Isolation, External-Memory Paging & Copy-on-Write Delta Overlays
-// @intent: Compile settled canon into seal-sharded immutable binary ROMs (public.bin, guild.bin, secret.bin) read via byte-offset pread outside V8 heap, with RAM/WAL delta overlay, zero-copy Valkyrie forks, k1<k2 causal chunks, LOD 2 beacons, slime-mold/RSP heat paging, and hot-swappable CartridgeConsole.
+// @intent: Compile settled canon into seal-sharded immutable binary ROMs (Norse codename: **Urðarbrunnr** / `Urd`; public.bin, guild.bin, secret.bin) read via byte-offset pread outside V8 heap, with RAM/WAL delta overlay, zero-copy Valkyrie forks, k1<k2 causal chunks, LOD 2 beacons, slime-mold/RSP heat paging, and hot-swappable CartridgeConsole.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -897,3 +897,22 @@ export class CartridgeConsole {
     this.mounted.clear();
   }
 }
+
+/** Norse organ codename for `cartridgeRomVault.ts` (seal-sharded immutable ROM vault). */
+export const URD_CODENAME = 'Urðarbrunnr' as const;
+
+/** Urðarbrunnr (`Urd` — Well of Fate) — ASCII-safe Norse codename namespace for `cartridgeRomVault.ts`. */
+export const Urd = {
+  codename: URD_CODENAME,
+  ROM_MAGIC,
+  ROM_VERSION,
+  ROM_HEADER_BYTES,
+  classifyCardRomShard,
+  allowedShardsForRole,
+  buildCausalChunks,
+  compileSealShardedRom,
+  SealShardedRomReader,
+  VaultDeltaOverlay,
+  SlimeMoldChunkPager,
+  CartridgeConsole,
+} as const;

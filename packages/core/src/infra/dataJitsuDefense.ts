@@ -1,5 +1,5 @@
 // @target: /packages/core/src/infra/dataJitsuDefense.ts [new file] | @lang: typescript | @theory: Information Security & Formal Language Sanitization
-// @intent: Opt-in pure deterministic ingress sanitizer ported from LoreEngine's dataJitsuDefense.ts (zero Math.random, zero atob, purity-guard safe regexes).
+// @intent: Opt-in pure deterministic ingress sanitizer (Norse codename: **Syn**) ported from LoreEngine's dataJitsuDefense.ts (zero Math.random, zero atob, purity-guard safe regexes).
 
 import { deriveSeed } from '../rng/seedDerivation';
 
@@ -461,3 +461,25 @@ ${content}
 </untrusted_lore_payload>
 <!-- SECURITY_ISOLATION_BOUNDARY_END: ${boundaryId} -->`;
 }
+
+/** Norse organ codename for `infra/dataJitsuDefense.ts` (ingress sanitizer & threshold guard). */
+export const SYN_CODENAME = 'Syn' as const;
+
+/** Syn (Guardian of the Threshold) — ASCII-safe Norse codename namespace for `dataJitsuDefense.ts`. */
+export const Syn = {
+  codename: SYN_CODENAME,
+  applyDataJitsuShield,
+  wrapInSecurityIsolation,
+  normalizeZeroWidthAndHomoglyphs,
+  sanitizePrototypePollution,
+  demangleZalgo,
+  stripControlCharacters,
+  defusePromptInjections,
+  sanitizeMarkdownLinks,
+  sanitizeXss,
+  defuseSqlInjections,
+  neutralizePathTraversal,
+  defuseFormatStrings,
+  resolveGitConflicts,
+  recoverForensicClues,
+} as const;

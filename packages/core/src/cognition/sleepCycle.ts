@@ -1,5 +1,5 @@
 // @target: /packages/core/src/cognition/sleepCycle.ts [new file] | @lang: typescript | @theory: Sleep Consolidation, Complementary Learning Systems & Epistemic Hygiene
-// @intent: Pure CPU-first adaptive Sleep Cycle in @workspace/core implementing 5 consolidation jobs, immune gating, non-destructive cold storage, and compounding learning measurement under the 96 MB heap budget.
+// @intent: Pure CPU-first adaptive Sleep Cycle (Norse codename: **Nótt** / `Nott`) in @workspace/core implementing 5 consolidation jobs, immune gating, non-destructive cold storage, and compounding learning measurement under the 96 MB heap budget.
 
 import { compareCodeUnit } from '../kernel/fixedMath';
 import type { LoreEngineInstance } from '../api/createEngine';
@@ -4748,3 +4748,21 @@ export function measureSleepCompounding(input: CompoundingMeasurementInput): Com
     steps,
   };
 }
+
+/** Norse organ codename for `cognition/sleepCycle.ts` (Sleep Cycle consolidation, template mining & compaction). */
+export const NOTT_CODENAME = 'Nótt' as const;
+
+/** Nótt (`Nott`) — ASCII-safe Norse codename namespace for Sleep Cycle consolidation. */
+export const Nott = {
+  codename: NOTT_CODENAME,
+  DEFAULT_SLEEP_CYCLE_CONFIG,
+  collectSleepDirtySet,
+  evaluateSleepImmuneGate,
+  computeAdaptiveSleepSchedule,
+  runCoreSleepCycleStep,
+  runCoreSleepCycles,
+  measureSleepCompounding,
+  isColdStorageCard,
+  searchColdStorageCards,
+  reviveColdStorageCard,
+} as const;

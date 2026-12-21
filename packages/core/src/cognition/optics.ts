@@ -1,5 +1,5 @@
 // @target: /packages/core/src/cognition/optics.ts [new file] | @lang: typescript | @theory: Snell's Law Refraction & Total Internal Reflection
-// @intent: Opt-in pure integer-milli Optics & Refraction organ computing observer/source refractive index deltas and flagging echo chambers ([BIAS/TIR]) without ever loosening Heimdall access checks.
+// @intent: Opt-in pure integer-milli Optics & Refraction organ (Norse codename: **Bifröst** / `BifrostOptics`) computing observer/source refractive index deltas and flagging echo chambers ([BIAS/TIR]) without ever loosening Heimdall access checks.
 
 import { sinDegMilli, cosDegMilli } from '../sim/planetary/hillshade';
 import {
@@ -218,3 +218,18 @@ export function projectOpticsOverRainShadow(
   const optics = evaluateOpticalRefraction(opticsInput);
   return { projection, optics };
 }
+
+/** Norse organ codename for `cognition/optics.ts` (refraction & TIR echo-chamber guard). */
+export const BIFROST_OPTICS_CODENAME = 'Bifröst' as const;
+
+/**
+ * Bifröst (`BifrostOptics`) — Norse codename namespace for integer Snell refraction & TIR echo-chamber detection.
+ * Note: Kept distinct from `Bifrost` (`EventBus`) in `pantheon.ts` to preserve full compatibility.
+ */
+export const BifrostOptics = {
+  codename: BIFROST_OPTICS_CODENAME,
+  asinDegMilli,
+  evaluateOpticalRefraction,
+  detectEchoChamberTir,
+  projectOpticsOverRainShadow,
+} as const;

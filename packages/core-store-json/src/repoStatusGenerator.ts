@@ -86,41 +86,12 @@ export function collectRepoStatusMetadata(options: RepoStatusOptions): RepoStatu
     totalTestDeclarations += decls;
   }
 
-  const baseOrgans: OrganMaturityRow[] = PANTHEON_MANIFEST.map((entry): OrganMaturityRow => ({
+  const organs: OrganMaturityRow[] = PANTHEON_MANIFEST.map((entry): OrganMaturityRow => ({
     norseName: entry.norseName,
     technicalName: entry.technicalName,
     role: entry.role,
-    status: entry.norseName === 'Hlidskjalf' ? 'opt-in' : 'live',
-  }));
-  const phase7OptInOrgans: OrganMaturityRow[] = [
-    {
-      norseName: 'BehavioralControl',
-      technicalName: 'behavioralControl.ts',
-      role: 'Dual Control SES/SIS brake, Basson circular activation & refractory cooldown',
-      status: 'opt-in',
-    },
-    {
-      norseName: 'EchoStateCooling',
-      technicalName: 'echoStateCooling.ts',
-      role: 'Fixed Int32Array sparse reservoir cooling foreground heat (FactArena non-decay)',
-      status: 'opt-in',
-    },
-    {
-      norseName: 'Mycelium',
-      technicalName: 'myceliumNetwork.ts',
-      role: 'Shard trust & verification-bandwidth ledger with Heimdall-scoped Foundry logging',
-      status: 'opt-in',
-    },
-    {
-      norseName: 'Optics',
-      technicalName: 'optics.ts',
-      role: 'Integer Snell refraction & total internal reflection [BIAS/TIR] echo-chamber guard',
-      status: 'opt-in',
-    },
-  ];
-  const organs: OrganMaturityRow[] = [...baseOrgans, ...phase7OptInOrgans].sort((a, b) =>
-    compareCodeUnit(a.norseName, b.norseName),
-  );
+    status: entry.status ?? (entry.norseName === 'Hlidskjalf' ? 'opt-in' : 'live'),
+  })).sort((a, b) => compareCodeUnit(a.norseName, b.norseName));
 
   return {
     headSha,

@@ -1,5 +1,5 @@
 // @target: /packages/core-store-json/src/myceliumNetwork.ts [new file] | @lang: typescript | @theory: Decentralized Resource Allocation & Trust-Weighted Routing
-// @intent: Opt-in Phase 7C Mycelium shard trust and verification-bandwidth ledger keyed by RomShardName alongside beaconsByShard, borrowing SlimeMoldChunkPager heat/eviction signals and CartridgeConsole, logging only Heimdall-cleared transfer summaries through FoundryJsonlLogger.
+// @intent: Opt-in Phase 7C Mycelium shard trust and verification-bandwidth ledger (Norse codename: **Ratatoskr**) keyed by RomShardName alongside beaconsByShard, borrowing SlimeMoldChunkPager heat/eviction signals and CartridgeConsole, logging only Heimdall-cleared transfer summaries through FoundryJsonlLogger.
 
 import { compareCodeUnit } from '@workspace/core';
 import {
@@ -329,3 +329,10 @@ export class MyceliumNetwork {
     };
   }
 }
+
+/** Norse organ codename for `myceliumNetwork.ts` (mycelium cartridge trust & resource trading). */
+export const RATATOSKR_CODENAME = 'Ratatoskr' as const;
+
+/** Ratatoskr (World-Tree Messenger) — ASCII-safe Norse codename alias for `MyceliumNetwork`. */
+export const Ratatoskr = MyceliumNetwork;
+export type Ratatoskr = MyceliumNetwork;
