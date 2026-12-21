@@ -113,6 +113,7 @@
     "./api/createEngine": "./src/api/createEngine.ts",
     "./import": "./src/import/index.ts",
     "./llm": "./src/llm/index.ts",
+    "./cognition/everydayExtensions": "./src/cognition/everydayExtensions.ts",
     "./knowledge/huginn/chokePoint": "./src/knowledge/huginn/chokePoint.ts"
   },
   "scripts": {
