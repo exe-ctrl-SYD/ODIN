@@ -2,7 +2,7 @@
 // @intent: Mathematical Utility AI classifier and semantic relation synthesizer covering all 101 SIG catalog taxonomies across 13 canonical categories.
 
 import { CATALOG_V2 } from './componentRegistry';
-import { getDefaultTemplateForSig } from './templateRegistry';
+import { getDefaultTemplateIdForSig } from './templateRegistry';
 import { lookupMasterTag } from '../tags/masterTagLibrary';
 import {
   BLANK_CATEGORY_SCHEMA,
@@ -283,7 +283,7 @@ for (const t of rawTypes) {
   const catIndex = CATEGORY_INDEX_LOOKUP[t.category] ?? 0;
   const color = CATEGORY_COLORS[t.category] || '#64748b';
   const customKws = SIG_CUSTOM_KEYWORDS[upperSig] || [];
-  const defaultTpl = getDefaultTemplateForSig(upperSig);
+  const defaultTplId = getDefaultTemplateIdForSig(upperSig);
 
   const fieldKws: string[] = [];
   if (t.sections) {
@@ -310,7 +310,7 @@ for (const t of rawTypes) {
     category: t.category,
     categoryIndex: catIndex,
     sourceHeading: t.sourceHeading,
-    ...(defaultTpl ? { templateId: defaultTpl.id } : {}),
+    ...(defaultTplId ? { templateId: defaultTplId } : {}),
     color,
     sections: t.sections || [],
     keywords: allKws,
@@ -320,17 +320,18 @@ for (const t of rawTypes) {
 for (const preset of Object.values(CATALOG_V2.presets)) {
   const upperSig = preset.sig.toUpperCase();
   if (metasBySig.has(upperSig)) continue;
-  const defaultTpl = getDefaultTemplateForSig(upperSig);
+  const defaultTplId = getDefaultTemplateIdForSig(upperSig);
   const catIndex = CATEGORY_INDEX_LOOKUP[preset.category] ?? 12;
   const color = CATEGORY_COLORS[preset.category] || '#60a5fa';
   const customKws = SIG_CUSTOM_KEYWORDS[upperSig] || [];
   const fieldKws: string[] = [];
-  if (defaultTpl) {
-    for (const sec of defaultTpl.sections) {
-      fieldKws.push(sec.title.toLowerCase());
-      for (const f of sec.fields) fieldKws.push(f.label.toLowerCase());
-      for (const sub of sec.subsections ?? []) {
-        for (const f of sub.fields) fieldKws.push(f.label.toLowerCase());
+  const presetLayout = (preset as { section_layout?: Array<{ label?: string; fields?: string[] }> }).section_layout;
+  if (Array.isArray(presetLayout)) {
+    for (const sec of presetLayout) {
+      if (sec.label) fieldKws.push(sec.label.toLowerCase());
+      for (const fPath of sec.fields ?? []) {
+        const tail = String(fPath).split('.').pop() ?? '';
+        if (tail) fieldKws.push(tail.replace(/_/g, ' ').toLowerCase());
       }
     }
   }
@@ -340,7 +341,7 @@ for (const preset of Object.values(CATALOG_V2.presets)) {
     category: preset.category,
     categoryIndex: catIndex,
     sourceHeading: preset.sourceHeading ?? `${preset.label} (${upperSig})`,
-    ...(defaultTpl || preset.templateId ? { templateId: defaultTpl?.id ?? preset.templateId } : {}),
+    ...(defaultTplId || preset.templateId ? { templateId: defaultTplId ?? preset.templateId } : {}),
     color,
     sections: [],
     keywords: Array.from(
@@ -355,14 +356,14 @@ for (const preset of Object.values(CATALOG_V2.presets)) {
 }
 
 if (!metasBySig.has('RUNE')) {
-  const runeTpl = getDefaultTemplateForSig('RUNE');
+  const runeTplId = getDefaultTemplateIdForSig('RUNE');
   metasBySig.set('RUNE', {
     sig: 'RUNE',
     label: 'Odin Core / System Rune',
     category: 'General Purpose',
     categoryIndex: 12,
     sourceHeading: 'Odin Core / System Rune (RUNE)',
-    ...(runeTpl ? { templateId: runeTpl.id } : {}),
+    ...(runeTplId ? { templateId: runeTplId } : {}),
     color: '#f59e0b',
     sections: [],
     keywords: [...(SIG_CUSTOM_KEYWORDS.RUNE ?? []), 'odin core rune', 'general purpose'],

@@ -557,3 +557,5 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
     },
   };
 }
+
+export * from './colibriGuard';

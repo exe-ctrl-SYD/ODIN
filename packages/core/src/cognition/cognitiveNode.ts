@@ -538,9 +538,18 @@ export interface StoredTopologyEdge {
   readonly isSecret: boolean;
 }
 
+export interface PackedTopologyCsr {
+  readonly nodeCount: number;
+  readonly edgeCount: number;
+  readonly outOffsets: Int32Array;
+  readonly outEdges: Int32Array;
+  readonly inOffsets: Int32Array;
+  readonly inEdges: Int32Array;
+}
+
 /**
  * Zero-GC-friendly multi-axis container & graph index backed by `CognitiveSymbolTable`
- * integer entity IDs and typed arrays.
+ * integer entity IDs and flat CSR/linked-list typed arrays (no string dedup Sets or side Maps).
  */
 export class FractalTopologyIndex {
   public readonly symbols: CognitiveSymbolTable;
@@ -554,11 +563,16 @@ export class FractalTopologyIndex {
   private edgeRelSym: Int32Array;
   private edgeWeightMilli: Int32Array;
   private edgeSecret: Uint8Array;
+  private outNext: Int32Array;
+  private inNext: Int32Array;
 
-  private readonly outByNode = new Map<number, number[]>();
-  private readonly inByNode = new Map<number, number[]>();
-  private readonly spatialParentByChild = new Map<number, number>();
-  private readonly edgeDedup = new Set<string>();
+  private nodeCapacity = 256;
+  private maxNodeId = -1;
+  private outHead: Int32Array;
+  private outTail: Int32Array;
+  private inHead: Int32Array;
+  private inTail: Int32Array;
+  private spatialParent: Int32Array;
   private readonly diagnostics: TopologyDiagnostic[] = [];
 
   public constructor(symbols?: CognitiveSymbolTable) {
@@ -570,13 +584,39 @@ export class FractalTopologyIndex {
     this.edgeRelSym = new Int32Array(this.capacity);
     this.edgeWeightMilli = new Int32Array(this.capacity);
     this.edgeSecret = new Uint8Array(this.capacity);
+    this.outNext = new Int32Array(this.capacity).fill(-1);
+    this.inNext = new Int32Array(this.capacity).fill(-1);
+
+    this.outHead = new Int32Array(this.nodeCapacity).fill(-1);
+    this.outTail = new Int32Array(this.nodeCapacity).fill(-1);
+    this.inHead = new Int32Array(this.nodeCapacity).fill(-1);
+    this.inTail = new Int32Array(this.nodeCapacity).fill(-1);
+    this.spatialParent = new Int32Array(this.nodeCapacity).fill(-1);
+  }
+
+  private ensureNodeCapacity(nodeId: number): void {
+    if (nodeId > this.maxNodeId) this.maxNodeId = nodeId;
+    if (nodeId < this.nodeCapacity) return;
+    let nextCap = this.nodeCapacity;
+    while (nextCap <= nodeId) nextCap *= 2;
+    const growI32Neg = (src: Int32Array) => {
+      const dst = new Int32Array(nextCap).fill(-1);
+      dst.set(src);
+      return dst;
+    };
+    this.outHead = growI32Neg(this.outHead);
+    this.outTail = growI32Neg(this.outTail);
+    this.inHead = growI32Neg(this.inHead);
+    this.inTail = growI32Neg(this.inTail);
+    this.spatialParent = growI32Neg(this.spatialParent);
+    this.nodeCapacity = nextCap;
   }
 
   private ensureEdgeCapacity(): void {
     if (this.count < this.capacity) return;
     const nextCap = this.capacity * 2;
-    const growI32 = (src: Int32Array) => {
-      const dst = new Int32Array(nextCap);
+    const growI32 = (src: Int32Array, fill = 0) => {
+      const dst = new Int32Array(nextCap).fill(fill);
       dst.set(src);
       return dst;
     };
@@ -592,15 +632,21 @@ export class FractalTopologyIndex {
     this.edgeRelSym = growI32(this.edgeRelSym);
     this.edgeWeightMilli = growI32(this.edgeWeightMilli);
     this.edgeSecret = growU8(this.edgeSecret);
+    this.outNext = growI32(this.outNext, -1);
+    this.inNext = growI32(this.inNext, -1);
     this.capacity = nextCap;
   }
 
   public clear(): void {
     this.count = 0;
-    this.outByNode.clear();
-    this.inByNode.clear();
-    this.spatialParentByChild.clear();
-    this.edgeDedup.clear();
+    this.maxNodeId = -1;
+    this.outHead.fill(-1);
+    this.outTail.fill(-1);
+    this.inHead.fill(-1);
+    this.inTail.fill(-1);
+    this.spatialParent.fill(-1);
+    this.outNext.fill(-1);
+    this.inNext.fill(-1);
     this.diagnostics.length = 0;
   }
 
@@ -612,20 +658,48 @@ export class FractalTopologyIndex {
     return [...this.diagnostics];
   }
 
+  public exportPackedCsr(): PackedTopologyCsr {
+    const nodeCount = this.maxNodeId + 1;
+    const outOffsets = new Int32Array(nodeCount + 1);
+    const inOffsets = new Int32Array(nodeCount + 1);
+    for (let u = 0; u < nodeCount; u += 1) {
+      let oc = 0;
+      for (let e = this.outHead[u]; e !== -1; e = this.outNext[e]) oc += 1;
+      outOffsets[u + 1] = outOffsets[u] + oc;
+
+      let ic = 0;
+      for (let e = this.inHead[u]; e !== -1; e = this.inNext[e]) ic += 1;
+      inOffsets[u + 1] = inOffsets[u] + ic;
+    }
+    const outEdges = new Int32Array(this.count);
+    const inEdges = new Int32Array(this.count);
+    for (let u = 0; u < nodeCount; u += 1) {
+      let op = outOffsets[u];
+      for (let e = this.outHead[u]; e !== -1; e = this.outNext[e]) {
+        outEdges[op++] = e;
+      }
+      let ip = inOffsets[u];
+      for (let e = this.inHead[u]; e !== -1; e = this.inNext[e]) {
+        inEdges[ip++] = e;
+      }
+    }
+    return { nodeCount, edgeCount: this.count, outOffsets, outEdges, inOffsets, inEdges };
+  }
+
   private createsAxisCycle(childId: number, parentId: number, axisCode: number): boolean {
     if (childId === parentId) return true;
-    const visited = new Set<number>([parentId]);
+    const visited = new Uint8Array(Math.max(this.maxNodeId + 1, parentId + 1));
+    visited[parentId] = 1;
     const stack: number[] = [parentId];
     while (stack.length > 0) {
       const cur = stack.pop()!;
-      const out = this.outByNode.get(cur);
-      if (!out) continue;
-      for (const eIdx of out) {
+      if (cur >= this.nodeCapacity) continue;
+      for (let eIdx = this.outHead[cur]; eIdx !== -1; eIdx = this.outNext[eIdx]) {
         if (this.edgeAxis[eIdx] !== axisCode) continue;
         const nextParent = this.edgeTgt[eIdx];
         if (nextParent === childId) return true;
-        if (!visited.has(nextParent)) {
-          visited.add(nextParent);
+        if (nextParent < visited.length && visited[nextParent] === 0) {
+          visited[nextParent] = 1;
           stack.push(nextParent);
         }
       }
@@ -668,6 +742,8 @@ export class FractalTopologyIndex {
     const tgtId = this.symbols.internEntity(effTgtStr);
     const relSymId = this.symbols.internSymbol(input.relType.trim() || 'related_to');
 
+    this.ensureNodeCapacity(Math.max(srcId, tgtId));
+
     if (axis === 'spatial') {
       if (srcId === tgtId) {
         this.diagnostics.push({
@@ -679,8 +755,8 @@ export class FractalTopologyIndex {
         });
         return false;
       }
-      const existingParent = this.spatialParentByChild.get(srcId);
-      if (existingParent !== undefined && existingParent !== tgtId) {
+      const existingParent = this.spatialParent[srcId];
+      if (existingParent !== -1 && existingParent !== tgtId) {
         this.diagnostics.push({
           code: 'spatial-multiple-parents',
           axis,
@@ -723,9 +799,17 @@ export class FractalTopologyIndex {
       }
     }
 
-    const dedupKey = `${srcId}:${tgtId}:${axisCode}:${relSymId}:${dirCode}`;
-    if (this.edgeDedup.has(dedupKey)) return false;
-    this.edgeDedup.add(dedupKey);
+    // Zero-allocation edge deduplication via outgoing integer chain walk
+    for (let e = this.outHead[srcId]; e !== -1; e = this.outNext[e]) {
+      if (
+        this.edgeTgt[e] === tgtId &&
+        this.edgeAxis[e] === axisCode &&
+        this.edgeRelSym[e] === relSymId &&
+        this.edgeDir[e] === dirCode
+      ) {
+        return false;
+      }
+    }
 
     this.ensureEdgeCapacity();
     const idx = this.count;
@@ -740,22 +824,26 @@ export class FractalTopologyIndex {
     this.edgeSecret[idx] = input.isSecret ? 1 : 0;
 
     if (axis === 'spatial') {
-      this.spatialParentByChild.set(srcId, tgtId);
+      this.spatialParent[srcId] = tgtId;
     }
 
-    let out = this.outByNode.get(srcId);
-    if (!out) {
-      out = [];
-      this.outByNode.set(srcId, out);
+    this.outNext[idx] = -1;
+    if (this.outHead[srcId] === -1) {
+      this.outHead[srcId] = idx;
+      this.outTail[srcId] = idx;
+    } else {
+      this.outNext[this.outTail[srcId]] = idx;
+      this.outTail[srcId] = idx;
     }
-    out.push(idx);
 
-    let inc = this.inByNode.get(tgtId);
-    if (!inc) {
-      inc = [];
-      this.inByNode.set(tgtId, inc);
+    this.inNext[idx] = -1;
+    if (this.inHead[tgtId] === -1) {
+      this.inHead[tgtId] = idx;
+      this.inTail[tgtId] = idx;
+    } else {
+      this.inNext[this.inTail[tgtId]] = idx;
+      this.inTail[tgtId] = idx;
     }
-    inc.push(idx);
 
     return true;
   }
@@ -784,13 +872,11 @@ export class FractalTopologyIndex {
 
   public getParents(nuidOrId: string | number, axis?: ContainmentAxis): string[] {
     const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
-    if (nid < 0) return [];
-    const out = this.outByNode.get(nid);
-    if (!out) return [];
+    if (nid < 0 || nid > this.maxNodeId) return [];
     const axisFilter = axis !== undefined ? AXIS_TO_CODE[axis] : -1;
     const seen = new Set<string>();
     const parents: string[] = [];
-    for (const idx of out) {
+    for (let idx = this.outHead[nid]; idx !== -1; idx = this.outNext[idx]) {
       const ax = this.edgeAxis[idx];
       if (axisFilter >= 0 && ax !== axisFilter) continue;
       if (ax > 3) continue; // Only structural containment/taxonomic/compositional/scope parents
@@ -805,13 +891,11 @@ export class FractalTopologyIndex {
 
   public getChildren(nuidOrId: string | number, axis?: ContainmentAxis): string[] {
     const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
-    if (nid < 0) return [];
-    const inc = this.inByNode.get(nid);
-    if (!inc) return [];
+    if (nid < 0 || nid > this.maxNodeId) return [];
     const axisFilter = axis !== undefined ? AXIS_TO_CODE[axis] : -1;
     const seen = new Set<string>();
     const children: string[] = [];
-    for (const idx of inc) {
+    for (let idx = this.inHead[nid]; idx !== -1; idx = this.inNext[idx]) {
       const ax = this.edgeAxis[idx];
       if (axisFilter >= 0 && ax !== axisFilter) continue;
       if (ax > 3) continue;
@@ -869,12 +953,12 @@ export class FractalTopologyIndex {
     options: { includeSecret?: boolean } = {},
   ): CognitiveNodeEdge[] {
     const nid = typeof nuidOrId === 'number' ? nuidOrId : this.symbols.getEntityId(nuidOrId);
-    if (nid < 0) return [];
+    if (nid < 0 || nid > this.maxNodeId) return [];
     const includeSecret = Boolean(options.includeSecret);
     const out: CognitiveNodeEdge[] = [];
     const seen = new Set<string>();
 
-    for (const idx of this.outByNode.get(nid) ?? []) {
+    for (let idx = this.outHead[nid]; idx !== -1; idx = this.outNext[idx]) {
       const e = this.getEdgeAt(idx);
       if (!e) continue;
       if (e.isSecret && !includeSecret) continue;
@@ -892,7 +976,7 @@ export class FractalTopologyIndex {
       });
     }
 
-    for (const idx of this.inByNode.get(nid) ?? []) {
+    for (let idx = this.inHead[nid]; idx !== -1; idx = this.inNext[idx]) {
       const e = this.getEdgeAt(idx);
       if (!e || e.direction !== 'bidirectional') continue;
       if (e.isSecret && !includeSecret) continue;
@@ -932,12 +1016,12 @@ export class FractalTopologyIndex {
   public isLinkedTo(sourceRef: string, targetRef: string): boolean {
     const srcId = this.symbols.getEntityId(sourceRef);
     const tgtLower = targetRef.trim().toLowerCase();
-    if (srcId < 0) return false;
-    for (const idx of this.outByNode.get(srcId) ?? []) {
+    if (srcId < 0 || srcId > this.maxNodeId) return false;
+    for (let idx = this.outHead[srcId]; idx !== -1; idx = this.outNext[idx]) {
       const tgtName = this.symbols.getEntityName(this.edgeTgt[idx]) ?? '';
       if (tgtName.toLowerCase() === tgtLower) return true;
     }
-    for (const idx of this.inByNode.get(srcId) ?? []) {
+    for (let idx = this.inHead[srcId]; idx !== -1; idx = this.inNext[idx]) {
       if (this.edgeDir[idx] === 2) {
         const srcName = this.symbols.getEntityName(this.edgeSrc[idx]) ?? '';
         if (srcName.toLowerCase() === tgtLower) return true;
@@ -948,17 +1032,19 @@ export class FractalTopologyIndex {
 
   public detectCausalCycles(): string[][] {
     const causalCode = AXIS_TO_CODE.causal;
-    const state = new Map<number, number>(); // 1=visiting, 2=done
+    const nodeCount = this.maxNodeId + 1;
+    if (nodeCount <= 0) return [];
+    const state = new Uint8Array(nodeCount); // 1=visiting, 2=done
     const stack: number[] = [];
     const cycles: string[][] = [];
 
     const dfs = (u: number) => {
-      state.set(u, 1);
+      state[u] = 1;
       stack.push(u);
-      for (const idx of this.outByNode.get(u) ?? []) {
+      for (let idx = this.outHead[u]; idx !== -1; idx = this.outNext[idx]) {
         if (this.edgeAxis[idx] !== causalCode) continue;
         const v = this.edgeTgt[idx];
-        const st = state.get(v) ?? 0;
+        const st = v < nodeCount ? state[v] : 0;
         if (st === 1) {
           const pos = stack.indexOf(v);
           if (pos >= 0) {
@@ -969,11 +1055,11 @@ export class FractalTopologyIndex {
         }
       }
       stack.pop();
-      state.set(u, 2);
+      state[u] = 2;
     };
 
-    for (const nid of this.outByNode.keys()) {
-      if ((state.get(nid) ?? 0) === 0) dfs(nid);
+    for (let nid = 0; nid < nodeCount; nid += 1) {
+      if (this.outHead[nid] !== -1 && state[nid] === 0) dfs(nid);
     }
     return cycles;
   }
@@ -1015,11 +1101,13 @@ export interface NodeBoundaryRecord {
 }
 
 /**
- * Flat typed-array table storing UCS Lid boundary membranes, permeabilities,
+ * Flat typed-array & integer-pool table storing UCS Lid boundary membranes, permeabilities,
  * TBD/risk rollups, facets, and compiled per-node `@FSM`s keyed by integer `nodeId`.
+ * Replaces 8 JS side Maps/Sets with compact typed arrays + one interned string pool.
  */
 export class NodeBoundaryTable {
   private capacity = 256;
+  private maxNodeId = -1;
   private stateCode = new Uint8Array(this.capacity);
   private epistemicPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
   private causalPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
@@ -1027,6 +1115,7 @@ export class NodeBoundaryTable {
   private physicalPermMilli = new Int32Array(this.capacity).fill(FIXED_SCALE);
   private clearanceCode = new Uint8Array(this.capacity);
   private shadowFlag = new Uint8Array(this.capacity);
+  private configuredFlag = new Uint8Array(this.capacity);
   private tbdSelfCount = new Int32Array(this.capacity);
   private tbdRollupCount = new Int32Array(this.capacity);
   private secretTbdRollupCount = new Int32Array(this.capacity);
@@ -1034,16 +1123,77 @@ export class NodeBoundaryTable {
   private riskSelfMilli = new Int32Array(this.capacity);
   private riskRollupMilli = new Int32Array(this.capacity);
 
-  private readonly configuredNodes = new Set<number>();
-  private readonly summaryByNode = new Map<number, string>();
-  private readonly facetsByNode = new Map<number, Set<string>>();
-  private readonly tasksByNode = new Map<number, string[]>();
-  private readonly closedRefsByNode = new Map<number, string[]>();
-  private readonly transcludedRefsByNode = new Map<number, string[]>();
-  private readonly fsmsByNode = new Map<number, NodeFsmRuntime[]>();
-  private readonly reactiveRulesByNode = new Map<number, CompiledReactiveRuleDef[]>();
+  private summarySymId = new Int32Array(this.capacity).fill(-1);
+  private facetHead = new Int32Array(this.capacity).fill(-1);
+  private taskHead = new Int32Array(this.capacity).fill(-1);
+  private closedRefHead = new Int32Array(this.capacity).fill(-1);
+  private transcludedRefHead = new Int32Array(this.capacity).fill(-1);
+  private fsmSlot = new Int32Array(this.capacity).fill(-1);
+  private ruleSlot = new Int32Array(this.capacity).fill(-1);
+
+  private poolCapacity = 256;
+  private poolCount = 0;
+  private poolVal = new Int32Array(this.poolCapacity);
+  private poolNext = new Int32Array(this.poolCapacity).fill(-1);
+
+  private readonly stringPool: string[] = [];
+  private readonly stringToId = new Map<string, number>();
+  private readonly fsmSlots: NodeFsmRuntime[][] = [];
+  private readonly ruleSlots: CompiledReactiveRuleDef[][] = [];
+
+  private internString(s: string): number {
+    const existing = this.stringToId.get(s);
+    if (existing !== undefined) return existing;
+    const id = this.stringPool.length;
+    this.stringPool.push(s);
+    this.stringToId.set(s, id);
+    return id;
+  }
+
+  private ensurePoolCapacity(): void {
+    if (this.poolCount < this.poolCapacity) return;
+    const nextCap = this.poolCapacity * 2;
+    const valDst = new Int32Array(nextCap);
+    valDst.set(this.poolVal);
+    const nextDst = new Int32Array(nextCap).fill(-1);
+    nextDst.set(this.poolNext);
+    this.poolVal = valDst;
+    this.poolNext = nextDst;
+    this.poolCapacity = nextCap;
+  }
+
+  private appendStringList(headArr: Int32Array, nodeId: number, items: readonly string[]): void {
+    let head = -1;
+    let tail = -1;
+    for (const raw of items) {
+      const symId = this.internString(raw);
+      this.ensurePoolCapacity();
+      const idx = this.poolCount;
+      this.poolCount += 1;
+      this.poolVal[idx] = symId;
+      this.poolNext[idx] = -1;
+      if (head === -1) {
+        head = idx;
+        tail = idx;
+      } else {
+        this.poolNext[tail] = idx;
+        tail = idx;
+      }
+    }
+    headArr[nodeId] = head;
+  }
+
+  private readStringList(headArr: Int32Array, nodeId: number): string[] {
+    if (nodeId < 0 || nodeId >= this.capacity) return [];
+    const out: string[] = [];
+    for (let idx = headArr[nodeId]; idx !== -1; idx = this.poolNext[idx]) {
+      out.push(this.stringPool[this.poolVal[idx]]);
+    }
+    return out;
+  }
 
   private ensureCapacity(nodeId: number): void {
+    if (nodeId > this.maxNodeId) this.maxNodeId = nodeId;
     if (nodeId < this.capacity) return;
     let nextCap = this.capacity;
     while (nextCap <= nodeId) nextCap *= 2;
@@ -1064,16 +1214,25 @@ export class NodeBoundaryTable {
     this.physicalPermMilli = growI32(this.physicalPermMilli, FIXED_SCALE);
     this.clearanceCode = growU8(this.clearanceCode);
     this.shadowFlag = growU8(this.shadowFlag);
+    this.configuredFlag = growU8(this.configuredFlag);
     this.tbdSelfCount = growI32(this.tbdSelfCount);
     this.tbdRollupCount = growI32(this.tbdRollupCount);
     this.secretTbdRollupCount = growI32(this.secretTbdRollupCount);
     this.openTaskCount = growI32(this.openTaskCount);
     this.riskSelfMilli = growI32(this.riskSelfMilli);
     this.riskRollupMilli = growI32(this.riskRollupMilli);
+    this.summarySymId = growI32(this.summarySymId, -1);
+    this.facetHead = growI32(this.facetHead, -1);
+    this.taskHead = growI32(this.taskHead, -1);
+    this.closedRefHead = growI32(this.closedRefHead, -1);
+    this.transcludedRefHead = growI32(this.transcludedRefHead, -1);
+    this.fsmSlot = growI32(this.fsmSlot, -1);
+    this.ruleSlot = growI32(this.ruleSlot, -1);
     this.capacity = nextCap;
   }
 
   public clear(): void {
+    this.maxNodeId = -1;
     this.stateCode.fill(0);
     this.epistemicPermMilli.fill(FIXED_SCALE);
     this.causalPermMilli.fill(FIXED_SCALE);
@@ -1081,26 +1240,32 @@ export class NodeBoundaryTable {
     this.physicalPermMilli.fill(FIXED_SCALE);
     this.clearanceCode.fill(0);
     this.shadowFlag.fill(0);
+    this.configuredFlag.fill(0);
     this.tbdSelfCount.fill(0);
     this.tbdRollupCount.fill(0);
     this.secretTbdRollupCount.fill(0);
     this.openTaskCount.fill(0);
     this.riskSelfMilli.fill(0);
     this.riskRollupMilli.fill(0);
-    this.configuredNodes.clear();
-    this.summaryByNode.clear();
-    this.facetsByNode.clear();
-    this.tasksByNode.clear();
-    this.closedRefsByNode.clear();
-    this.transcludedRefsByNode.clear();
-    this.fsmsByNode.clear();
-    this.reactiveRulesByNode.clear();
+    this.summarySymId.fill(-1);
+    this.facetHead.fill(-1);
+    this.taskHead.fill(-1);
+    this.closedRefHead.fill(-1);
+    this.transcludedRefHead.fill(-1);
+    this.fsmSlot.fill(-1);
+    this.ruleSlot.fill(-1);
+    this.poolCount = 0;
+    this.poolNext.fill(-1);
+    this.stringPool.length = 0;
+    this.stringToId.clear();
+    this.fsmSlots.length = 0;
+    this.ruleSlots.length = 0;
   }
 
   public setBoundary(nodeId: number, b: CoreNodeBoundary): void {
     if (nodeId < 0) return;
     this.ensureCapacity(nodeId);
-    this.configuredNodes.add(nodeId);
+    this.configuredFlag[nodeId] = 1;
     this.stateCode[nodeId] = STATE_TO_CODE[b.state] ?? 0;
     this.epistemicPermMilli[nodeId] = normalizePermeabilityToMilli(b.epistemicPermMilli, FIXED_SCALE);
     this.causalPermMilli[nodeId] = normalizePermeabilityToMilli(b.causalPermMilli, FIXED_SCALE);
@@ -1109,7 +1274,7 @@ export class NodeBoundaryTable {
     this.clearanceCode[nodeId] = b.clearance ? (CLEARANCE_TO_CODE[b.clearance] ?? 0) : 0;
     this.shadowFlag[nodeId] = b.shadowGated ? 1 : 0;
     if (b.summaryDigest !== undefined) {
-      this.summaryByNode.set(nodeId, b.summaryDigest);
+      this.summarySymId[nodeId] = this.internString(b.summaryDigest);
     }
   }
 
@@ -1132,6 +1297,7 @@ export class NodeBoundaryTable {
         riskRollupMilli: 0,
       };
     }
+    const symId = this.summarySymId[nodeId];
     return {
       state: CODE_TO_STATE[this.stateCode[nodeId]] ?? 'open',
       epistemicPermMilli: this.epistemicPermMilli[nodeId],
@@ -1140,7 +1306,7 @@ export class NodeBoundaryTable {
       physicalPermMilli: this.physicalPermMilli[nodeId],
       clearance: CODE_TO_CLEARANCE[this.clearanceCode[nodeId]] ?? 'public',
       shadowGated: this.shadowFlag[nodeId] !== 0,
-      summaryDigest: this.summaryByNode.get(nodeId) ?? '',
+      summaryDigest: symId >= 0 ? this.stringPool[symId] : '',
       tbdSelfCount: this.tbdSelfCount[nodeId],
       tbdRollupCount: this.tbdRollupCount[nodeId],
       secretTbdRollupCount: this.secretTbdRollupCount[nodeId],
@@ -1157,7 +1323,7 @@ export class NodeBoundaryTable {
     if (nodeId < 0) return;
     this.ensureCapacity(nodeId);
     if (patch.state !== undefined) {
-      this.configuredNodes.add(nodeId);
+      this.configuredFlag[nodeId] = 1;
       this.stateCode[nodeId] = STATE_TO_CODE[patch.state] ?? 0;
     }
     if (patch.epistemicPermMilli !== undefined) {
@@ -1210,21 +1376,38 @@ export class NodeBoundaryTable {
 
   public addFacet(nodeId: number, facet: string): void {
     const clean = facet.trim();
-    if (!clean) return;
-    let set = this.facetsByNode.get(nodeId);
-    if (!set) {
-      set = new Set();
-      this.facetsByNode.set(nodeId, set);
+    if (!clean || nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    const symId = this.internString(clean);
+    for (let idx = this.facetHead[nodeId]; idx !== -1; idx = this.poolNext[idx]) {
+      if (this.poolVal[idx] === symId) return;
     }
-    set.add(clean);
+    this.ensurePoolCapacity();
+    const idx = this.poolCount;
+    this.poolCount += 1;
+    this.poolVal[idx] = symId;
+    this.poolNext[idx] = this.facetHead[nodeId];
+    this.facetHead[nodeId] = idx;
   }
 
   public removeFacet(nodeId: number, facet: string): void {
-    this.facetsByNode.get(nodeId)?.delete(facet.trim());
+    const clean = facet.trim();
+    if (!clean || nodeId < 0 || nodeId >= this.capacity) return;
+    const symId = this.stringToId.get(clean);
+    if (symId === undefined) return;
+    let prev = -1;
+    for (let idx = this.facetHead[nodeId]; idx !== -1; idx = this.poolNext[idx]) {
+      if (this.poolVal[idx] === symId) {
+        if (prev === -1) this.facetHead[nodeId] = this.poolNext[idx];
+        else this.poolNext[prev] = this.poolNext[idx];
+        return;
+      }
+      prev = idx;
+    }
   }
 
   public getFacets(nodeId: number): string[] {
-    return Array.from(this.facetsByNode.get(nodeId) ?? []).sort();
+    return this.readStringList(this.facetHead, nodeId).sort();
   }
 
   public setNodeTasksAndRefs(
@@ -1233,48 +1416,69 @@ export class NodeBoundaryTable {
     closedRefs: readonly string[],
     transcludedRefs: readonly string[],
   ): void {
-    if (tasks.length > 0) this.tasksByNode.set(nodeId, [...tasks]);
-    else this.tasksByNode.delete(nodeId);
-    if (closedRefs.length > 0) this.closedRefsByNode.set(nodeId, [...closedRefs]);
-    else this.closedRefsByNode.delete(nodeId);
-    if (transcludedRefs.length > 0) this.transcludedRefsByNode.set(nodeId, [...transcludedRefs]);
-    else this.transcludedRefsByNode.delete(nodeId);
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    this.appendStringList(this.taskHead, nodeId, tasks);
+    this.appendStringList(this.closedRefHead, nodeId, closedRefs);
+    this.appendStringList(this.transcludedRefHead, nodeId, transcludedRefs);
   }
 
   public getOpenTasks(nodeId: number): string[] {
-    return [...(this.tasksByNode.get(nodeId) ?? [])];
+    return this.readStringList(this.taskHead, nodeId);
   }
 
   public getClosedRefs(nodeId: number): string[] {
-    return [...(this.closedRefsByNode.get(nodeId) ?? [])];
+    return this.readStringList(this.closedRefHead, nodeId);
   }
 
   public getTranscludedRefs(nodeId: number): string[] {
-    return [...(this.transcludedRefsByNode.get(nodeId) ?? [])];
+    return this.readStringList(this.transcludedRefHead, nodeId);
   }
 
   public setNodeFsms(nodeId: number, defs: readonly CompiledFsmDef[]): void {
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
     if (defs.length === 0) {
-      this.fsmsByNode.delete(nodeId);
+      this.fsmSlot[nodeId] = -1;
       return;
     }
-    this.fsmsByNode.set(
-      nodeId,
-      defs.map((d) => ({ id: d.id, currentState: d.initial, def: d })),
-    );
+    const runtimeList = defs.map((d) => ({ id: d.id, currentState: d.initial, def: d }));
+    const slot = this.fsmSlot[nodeId];
+    if (slot >= 0) {
+      this.fsmSlots[slot] = runtimeList;
+    } else {
+      this.fsmSlot[nodeId] = this.fsmSlots.length;
+      this.fsmSlots.push(runtimeList);
+    }
   }
 
   public getNodeFsms(nodeId: number): NodeFsmRuntime[] {
-    return this.fsmsByNode.get(nodeId) ?? [];
+    if (nodeId < 0 || nodeId >= this.capacity) return [];
+    const slot = this.fsmSlot[nodeId];
+    return slot >= 0 ? this.fsmSlots[slot] : [];
   }
 
   public setNodeReactiveRules(nodeId: number, rules: readonly CompiledReactiveRuleDef[]): void {
-    if (rules.length > 0) this.reactiveRulesByNode.set(nodeId, [...rules]);
-    else this.reactiveRulesByNode.delete(nodeId);
+    if (nodeId < 0) return;
+    this.ensureCapacity(nodeId);
+    if (rules.length === 0) {
+      this.ruleSlot[nodeId] = -1;
+      return;
+    }
+    const copy = [...rules];
+    const slot = this.ruleSlot[nodeId];
+    if (slot >= 0) {
+      this.ruleSlots[slot] = copy;
+    } else {
+      this.ruleSlot[nodeId] = this.ruleSlots.length;
+      this.ruleSlots.push(copy);
+    }
   }
 
   public getNodeReactiveRules(nodeId: number): readonly CompiledReactiveRuleDef[] {
-    return this.reactiveRulesByNode.get(nodeId) ?? [];
+    if (nodeId < 0 || nodeId >= this.capacity) return [];
+    const slot = this.ruleSlot[nodeId];
+    return slot >= 0 ? this.ruleSlots[slot] : [];
   }
 
   public getCausalPermArray(nodeCount: number): Int32Array {
@@ -1289,7 +1493,8 @@ export class NodeBoundaryTable {
 
   public countSealedBoundaries(): number {
     let n = 0;
-    for (const nid of this.configuredNodes) {
+    for (let nid = 0; nid <= this.maxNodeId; nid += 1) {
+      if (this.configuredFlag[nid] === 0) continue;
       const st = this.stateCode[nid];
       if (st === 1 || st === 2 || this.epistemicPermMilli[nid] === 0) n += 1;
     }

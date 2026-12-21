@@ -61,7 +61,9 @@ export class ColanderPager {
       readonly worldId?: string;
       readonly maxHotCards: number;
       readonly protectedNuids?: ReadonlySet<string>;
+      readonly pinnedBeaconNuids?: ReadonlySet<string>;
       readonly salienceByNuid?: Readonly<Record<string, number>>;
+      readonly rspHeatByNuid?: Readonly<Record<string, number>>;
     },
   ): { readonly evictedCount: number; readonly hotCardCount: number; readonly coldCardCount: number } {
     const world = engine.store.getWorld(options.worldId ?? 'default');
@@ -92,17 +94,22 @@ export class ColanderPager {
     }
 
     const protectedSet = options.protectedNuids;
+    const pinnedBeacons = options.pinnedBeaconNuids;
     const sal = options.salienceByNuid;
+    const rspHeat = options.rspHeatByNuid;
     const candidates = activeCards.filter((c) => {
       if (c.nuid === ROOT_ANCHOR_NUID || c.nuid === LEGACY_ROOT_ANCHOR_NUID) return false;
       if (protectedSet && protectedSet.has(c.nuid)) return false;
+      if (pinnedBeacons && pinnedBeacons.has(c.nuid)) return false;
       return true;
     });
 
-    // Evict lowest-salience / lowest-degree cards first
+    // Evict lowest-salience / lowest-RSP-heat / lowest-degree cards first
     candidates.sort((a, b) => {
-      const sa = (sal && Object.prototype.hasOwnProperty.call(sal, a.nuid) ? sal[a.nuid] : 0) + (degree.get(a.nuid) ?? 0) * 10;
-      const sb = (sal && Object.prototype.hasOwnProperty.call(sal, b.nuid) ? sal[b.nuid] : 0) + (degree.get(b.nuid) ?? 0) * 10;
+      const ha = rspHeat && Object.prototype.hasOwnProperty.call(rspHeat, a.nuid) ? rspHeat[a.nuid] : 0;
+      const hb = rspHeat && Object.prototype.hasOwnProperty.call(rspHeat, b.nuid) ? rspHeat[b.nuid] : 0;
+      const sa = (sal && Object.prototype.hasOwnProperty.call(sal, a.nuid) ? sal[a.nuid] : 0) + ha + (degree.get(a.nuid) ?? 0) * 10;
+      const sb = (sal && Object.prototype.hasOwnProperty.call(sal, b.nuid) ? sal[b.nuid] : 0) + hb + (degree.get(b.nuid) ?? 0) * 10;
       if (sa !== sb) return sa - sb;
       return compareCodeUnit(a.nuid, b.nuid);
     });

@@ -1,0 +1,758 @@
+// @target: /packages/core-store-json/src/cartridgeRomVault.ts [new file] | @lang: typescript | @theory: OS-Level Capability Isolation, External-Memory Paging & Copy-on-Write Delta Overlays
+// @intent: Compile settled canon into seal-sharded immutable binary ROMs (public.bin, guild.bin, secret.bin) read via byte-offset pread outside V8 heap, with RAM/WAL delta overlay, zero-copy Valkyrie forks, k1<k2 causal chunks, LOD 2 beacons, slime-mold/RSP heat paging, and hot-swappable CartridgeConsole.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  compareCodeUnit,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type ObserverRole,
+} from '@workspace/core';
+
+export const ROM_MAGIC = 'ODROM001';
+export const ROM_VERSION = 1;
+export const ROM_HEADER_BYTES = 24; // [8B magic][4B version][4B shardCode][4B recordCount][4B indexOffset]
+
+export type RomShardName = 'public' | 'guild' | 'secret';
+
+const SHARD_CODE: Readonly<Record<RomShardName, number>> = {
+  public: 0,
+  guild: 1,
+  secret: 2,
+};
+
+export function classifyCardRomShard(card: CoreCardRecord): RomShardName {
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  if (
+    bState === 'sealed' ||
+    bState === 'isolated' ||
+    clearance === 'hidden' ||
+    clearance === 'author-only'
+  ) {
+    return 'secret';
+  }
+  if (clearance === 'known-to-related') {
+    return 'guild';
+  }
+  return 'public';
+}
+
+export function allowedShardsForRole(role: ObserverRole): readonly RomShardName[] {
+  if (role === 'creator') return ['public', 'guild', 'secret'];
+  if (
+    role === 'writing-assistant' ||
+    role === 'vault-assistant' ||
+    role === 'world-assistant' ||
+    role === 'narrator'
+  ) {
+    return ['public', 'guild'];
+  }
+  return ['public'];
+}
+
+export interface RomRecordIndexEntry {
+  readonly nuid: string;
+  readonly chunkId: string;
+  readonly offset: number;
+  readonly byteLen: number;
+}
+
+export interface CausalChunkCrossing {
+  readonly pairKey: string;
+  readonly k1: string;
+  readonly k2: string;
+  readonly edgeCount: number;
+  readonly sampleRelTypes: readonly string[];
+  readonly crossingHeatMilli: number;
+}
+
+export interface Lod2Beacon {
+  readonly chunkId: string;
+  readonly shard: RomShardName;
+  readonly cardCount: number;
+  readonly beaconNuids: readonly string[];
+  readonly topTags: readonly string[];
+  readonly crossingChunkIds: readonly string[];
+  readonly totalTbdCount: number;
+  heatMilli: number;
+}
+
+export interface CausalChunkBuildResult {
+  readonly chunks: Map<string, CoreCardRecord[]>;
+  readonly chunkIdByNuid: Map<string, string>;
+  readonly shardByChunkId: Map<string, RomShardName>;
+  readonly crossings: CausalChunkCrossing[];
+  readonly beacons: Lod2Beacon[];
+}
+
+export interface RomCompileReport {
+  readonly romDir: string;
+  readonly shardCounts: Record<RomShardName, number>;
+  readonly shardBytes: Record<RomShardName, number>;
+  readonly chunkCount: number;
+  readonly crossingCount: number;
+  readonly beaconCount: number;
+  readonly crossings: CausalChunkCrossing[];
+  readonly beacons: Lod2Beacon[];
+}
+
+function cardHasTbd(card: CoreCardRecord): boolean {
+  if (typeof card.content === 'string' && card.content.includes('[TBD')) return true;
+  for (const val of Object.values(card.fields ?? {})) {
+    if (typeof val === 'string' && val.includes('[TBD')) return true;
+  }
+  return false;
+}
+
+/**
+ * Partitions cards into deterministic shard-pure causal chunks, computes sorted-pair
+ * `k1 < k2` inter-chunk crossings, and emits tiny RAM-pinned LOD 2 beacon summaries.
+ */
+export function buildCausalChunks(
+  cards: readonly CoreCardRecord[],
+  links: readonly CoreLinkRecord[],
+  options: { readonly chunkSize?: number } = {},
+): CausalChunkBuildResult {
+  const chunkSize = Math.max(1, Math.trunc(options.chunkSize ?? 32));
+  const byShard: Record<RomShardName, CoreCardRecord[]> = {
+    public: [],
+    guild: [],
+    secret: [],
+  };
+  for (const c of cards) {
+    if (!c || c.deleted) continue;
+    byShard[classifyCardRomShard(c)].push(c);
+  }
+
+  const chunks = new Map<string, CoreCardRecord[]>();
+  const chunkIdByNuid = new Map<string, string>();
+  const shardByChunkId = new Map<string, RomShardName>();
+
+  for (const shard of ['public', 'guild', 'secret'] as const) {
+    const sorted = byShard[shard].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+    for (let i = 0; i < sorted.length; i += chunkSize) {
+      const idx = Math.floor(i / chunkSize);
+      const chunkId = `${shard}:c${String(idx).padStart(4, '0')}`;
+      const slice = sorted.slice(i, i + chunkSize);
+      chunks.set(chunkId, slice);
+      shardByChunkId.set(chunkId, shard);
+      for (const card of slice) {
+        chunkIdByNuid.set(card.nuid, chunkId);
+      }
+    }
+  }
+
+  // Strictly sorted-pair k1 < k2 crossings
+  const crossingMap = new Map<string, { k1: string; k2: string; count: number; rels: Set<string> }>();
+  const crossingNeighbors = new Map<string, Set<string>>();
+  for (const l of links) {
+    const ca = chunkIdByNuid.get(l.sourceNuid);
+    const cb = chunkIdByNuid.get(l.targetNuid);
+    if (!ca || !cb || ca === cb) continue;
+    const [k1, k2] = compareCodeUnit(ca, cb) < 0 ? [ca, cb] : [cb, ca];
+    const pairKey = `${k1}|${k2}`;
+    let entry = crossingMap.get(pairKey);
+    if (!entry) {
+      entry = { k1, k2, count: 0, rels: new Set() };
+      crossingMap.set(pairKey, entry);
+    }
+    entry.count += 1;
+    if (entry.rels.size < 4 && l.relationshipType) {
+      entry.rels.add(l.relationshipType);
+    }
+    let nb1 = crossingNeighbors.get(k1);
+    if (!nb1) {
+      nb1 = new Set();
+      crossingNeighbors.set(k1, nb1);
+    }
+    nb1.add(k2);
+    let nb2 = crossingNeighbors.get(k2);
+    if (!nb2) {
+      nb2 = new Set();
+      crossingNeighbors.set(k2, nb2);
+    }
+    nb2.add(k1);
+  }
+
+  const crossings: CausalChunkCrossing[] = Array.from(crossingMap.entries())
+    .sort(([a], [b]) => compareCodeUnit(a, b))
+    .map(([pairKey, e]) => ({
+      pairKey,
+      k1: e.k1,
+      k2: e.k2,
+      edgeCount: e.count,
+      sampleRelTypes: Array.from(e.rels).sort(compareCodeUnit),
+      crossingHeatMilli: Math.min(1000, e.count * 200),
+    }));
+
+  const beacons: Lod2Beacon[] = [];
+  for (const chunkId of Array.from(chunks.keys()).sort(compareCodeUnit)) {
+    const slice = chunks.get(chunkId)!;
+    const shard = shardByChunkId.get(chunkId)!;
+    const tagCounts = new Map<string, number>();
+    let totalTbdCount = 0;
+    for (const c of slice) {
+      if (cardHasTbd(c)) totalTbdCount += 1;
+      for (const t of c.tags ?? []) {
+        const clean = String(t).trim().toLowerCase();
+        if (clean) tagCounts.set(clean, (tagCounts.get(clean) ?? 0) + 1);
+      }
+    }
+    const topTags = Array.from(tagCounts.entries())
+      .sort((a, b) => b[1] - a[1] || compareCodeUnit(a[0], b[0]))
+      .slice(0, 5)
+      .map(([tag]) => tag);
+    const nbIds = Array.from(crossingNeighbors.get(chunkId) ?? []).sort(compareCodeUnit);
+    beacons.push({
+      chunkId,
+      shard,
+      cardCount: slice.length,
+      beaconNuids: slice.slice(0, 3).map((c) => c.nuid),
+      topTags,
+      crossingChunkIds: nbIds,
+      totalTbdCount,
+      heatMilli: Math.min(1000, 100 + nbIds.length * 80 + totalTbdCount * 50),
+    });
+  }
+
+  return { chunks, chunkIdByNuid, shardByChunkId, crossings, beacons };
+}
+
+function writeShardBinaryFile(
+  filePath: string,
+  shard: RomShardName,
+  chunkEntries: ReadonlyArray<{ chunkId: string; cards: readonly CoreCardRecord[] }>,
+): { recordCount: number; totalBytes: number } {
+  const indexEntries: RomRecordIndexEntry[] = [];
+  const bodyChunks: Buffer[] = [];
+  let cursor = ROM_HEADER_BYTES;
+
+  for (const { chunkId, cards } of chunkEntries) {
+    for (const card of cards) {
+      const payload = Buffer.from(JSON.stringify(card), 'utf8');
+      const lenPrefix = Buffer.allocUnsafe(4);
+      lenPrefix.writeUInt32LE(payload.byteLength, 0);
+      bodyChunks.push(lenPrefix, payload);
+      indexEntries.push({
+        nuid: card.nuid,
+        chunkId,
+        offset: cursor + 4,
+        byteLen: payload.byteLength,
+      });
+      cursor += 4 + payload.byteLength;
+    }
+  }
+
+  const indexOffset = cursor;
+  const indexBuf = Buffer.from(JSON.stringify(indexEntries), 'utf8');
+  const header = Buffer.alloc(ROM_HEADER_BYTES);
+  header.write(ROM_MAGIC, 0, 8, 'ascii');
+  header.writeUInt32LE(ROM_VERSION, 8);
+  header.writeUInt32LE(SHARD_CODE[shard], 12);
+  header.writeUInt32LE(indexEntries.length, 16);
+  header.writeUInt32LE(indexOffset, 20);
+
+  const combined = Buffer.concat([header, ...bodyChunks, indexBuf]);
+  fs.writeFileSync(filePath, combined);
+  return { recordCount: indexEntries.length, totalBytes: combined.byteLength };
+}
+
+interface ShardManifestFile {
+  readonly version: 1;
+  readonly magic: string;
+  readonly shardCounts: Record<RomShardName, number>;
+  readonly beaconsByShard: Record<RomShardName, Lod2Beacon[]>;
+  readonly crossingsByShard: Record<RomShardName, CausalChunkCrossing[]>;
+}
+
+/**
+ * Compiles settled canon into 3 OS-isolated binary ROM shards (`public.bin`, `guild.bin`, `secret.bin`)
+ * plus a shard-partitioned `manifest.json` so secret beacons/crossings never leak to public readers.
+ */
+export function compileSealShardedRom(
+  romDir: string,
+  cards: readonly CoreCardRecord[],
+  links: readonly CoreLinkRecord[] = [],
+  options: { readonly chunkSize?: number } = {},
+): RomCompileReport {
+  const resolvedDir = path.resolve(romDir);
+  fs.mkdirSync(resolvedDir, { recursive: true });
+  const built = buildCausalChunks(cards, links, options);
+
+  const shardChunkLists: Record<RomShardName, Array<{ chunkId: string; cards: CoreCardRecord[] }>> = {
+    public: [],
+    guild: [],
+    secret: [],
+  };
+  for (const chunkId of Array.from(built.chunks.keys()).sort(compareCodeUnit)) {
+    const shard = built.shardByChunkId.get(chunkId)!;
+    shardChunkLists[shard].push({ chunkId, cards: built.chunks.get(chunkId)! });
+  }
+
+  const shardCounts: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
+  const shardBytes: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
+
+  for (const shard of ['public', 'guild', 'secret'] as const) {
+    const written = writeShardBinaryFile(
+      path.join(resolvedDir, `${shard}.bin`),
+      shard,
+      shardChunkLists[shard],
+    );
+    shardCounts[shard] = written.recordCount;
+    shardBytes[shard] = written.totalBytes;
+  }
+
+  const beaconsByShard: Record<RomShardName, Lod2Beacon[]> = {
+    public: [],
+    guild: [],
+    secret: [],
+  };
+  for (const b of built.beacons) {
+    beaconsByShard[b.shard].push(b);
+  }
+
+  // Only store a crossing inside the highest-sensitivity shard involved so lower roles never see secret chunk IDs
+  const rankShard = (s: RomShardName): number => SHARD_CODE[s];
+  const crossingsByShard: Record<RomShardName, CausalChunkCrossing[]> = {
+    public: [],
+    guild: [],
+    secret: [],
+  };
+  for (const c of built.crossings) {
+    const s1 = built.shardByChunkId.get(c.k1) ?? 'public';
+    const s2 = built.shardByChunkId.get(c.k2) ?? 'public';
+    const targetShard = rankShard(s1) >= rankShard(s2) ? s1 : s2;
+    crossingsByShard[targetShard].push(c);
+  }
+
+  const manifest: ShardManifestFile = {
+    version: 1,
+    magic: ROM_MAGIC,
+    shardCounts,
+    beaconsByShard,
+    crossingsByShard,
+  };
+  fs.writeFileSync(path.join(resolvedDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
+
+  return {
+    romDir: resolvedDir,
+    shardCounts,
+    shardBytes,
+    chunkCount: built.chunks.size,
+    crossingCount: built.crossings.length,
+    beaconCount: built.beacons.length,
+    crossings: built.crossings,
+    beacons: built.beacons,
+  };
+}
+
+/**
+ * OS-level Heimdall-isolated binary ROM reader.
+ * Opens file descriptors (`fs.openSync`) ONLY for shards allowed by `role` and reads
+ * card bodies on demand via exact byte-offset `fs.readSync` (`pread`) outside V8 heap.
+ */
+export class SealShardedRomReader {
+  public readonly romDir: string;
+  public readonly role: ObserverRole;
+  private readonly fds = new Map<RomShardName, number>();
+  private readonly nuidIndex = new Map<string, { shard: RomShardName; entry: RomRecordIndexEntry }>();
+  private readonly chunkIndex = new Map<string, Array<{ shard: RomShardName; entry: RomRecordIndexEntry }>>();
+  private readonly pinnedBeacons: Lod2Beacon[] = [];
+  private readonly visibleCrossings: CausalChunkCrossing[] = [];
+  private closed = false;
+
+  public constructor(romDir: string, role: ObserverRole) {
+    this.romDir = path.resolve(romDir);
+    this.role = role;
+    const allowed = allowedShardsForRole(role);
+
+    for (const shard of allowed) {
+      const shardPath = path.join(this.romDir, `${shard}.bin`);
+      if (!fs.existsSync(shardPath)) continue;
+      const fd = fs.openSync(shardPath, 'r');
+      this.fds.set(shard, fd);
+
+      const stat = fs.fstatSync(fd);
+      if (stat.size < ROM_HEADER_BYTES) continue;
+      const hdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
+      fs.readSync(fd, hdr, 0, ROM_HEADER_BYTES, 0);
+      if (hdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) continue;
+      const indexOffset = hdr.readUInt32LE(20);
+      const indexLen = stat.size - indexOffset;
+      if (indexLen <= 0) continue;
+
+      const idxBuf = Buffer.allocUnsafe(indexLen);
+      fs.readSync(fd, idxBuf, 0, indexLen, indexOffset);
+      const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
+      for (const entry of entries) {
+        this.nuidIndex.set(entry.nuid, { shard, entry });
+        const list = this.chunkIndex.get(entry.chunkId) ?? [];
+        list.push({ shard, entry });
+        this.chunkIndex.set(entry.chunkId, list);
+      }
+    }
+
+    const manifestPath = path.join(this.romDir, 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ShardManifestFile;
+      for (const shard of allowed) {
+        for (const b of manifest.beaconsByShard?.[shard] ?? []) {
+          this.pinnedBeacons.push({ ...b });
+        }
+        for (const c of manifest.crossingsByShard?.[shard] ?? []) {
+          this.visibleCrossings.push({ ...c });
+        }
+      }
+    }
+  }
+
+  public getOpenedShards(): RomShardName[] {
+    return Array.from(this.fds.keys());
+  }
+
+  public getPinnedLod2Beacons(): readonly Lod2Beacon[] {
+    return this.pinnedBeacons;
+  }
+
+  public getVisibleCrossings(): readonly CausalChunkCrossing[] {
+    return this.visibleCrossings;
+  }
+
+  public listIndexedNuids(): string[] {
+    return Array.from(this.nuidIndex.keys()).sort(compareCodeUnit);
+  }
+
+  public listChunkIds(): string[] {
+    return Array.from(this.chunkIndex.keys()).sort(compareCodeUnit);
+  }
+
+  public readCardByNuid(nuid: string): CoreCardRecord | null {
+    if (this.closed) return null;
+    const hit = this.nuidIndex.get(nuid);
+    if (!hit) return null;
+    const fd = this.fds.get(hit.shard);
+    if (fd === undefined) return null;
+    const buf = Buffer.allocUnsafe(hit.entry.byteLen);
+    const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
+    if (read !== hit.entry.byteLen) return null;
+    return JSON.parse(buf.toString('utf8')) as CoreCardRecord;
+  }
+
+  public readChunkCards(chunkId: string): CoreCardRecord[] {
+    if (this.closed) return [];
+    const list = this.chunkIndex.get(chunkId);
+    if (!list) return [];
+    const out: CoreCardRecord[] = [];
+    for (const hit of list) {
+      const fd = this.fds.get(hit.shard);
+      if (fd === undefined) continue;
+      const buf = Buffer.allocUnsafe(hit.entry.byteLen);
+      const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
+      if (read === hit.entry.byteLen) {
+        out.push(JSON.parse(buf.toString('utf8')) as CoreCardRecord);
+      }
+    }
+    return out;
+  }
+
+  public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const fd of this.fds.values()) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    this.fds.clear();
+  }
+}
+
+interface WalDeltaRecord {
+  readonly op: 'put' | 'delete';
+  readonly nuid: string;
+  readonly card?: CoreCardRecord;
+  readonly seq: number;
+}
+
+/**
+ * Tiny RAM/WAL delta overlay for live edits, `[TBD]` nodes, and O(1) zero-copy Valkyrie forks.
+ * Never mutates immutable binary ROM files on disk.
+ */
+export class VaultDeltaOverlay {
+  public readonly id: string;
+  public readonly walPath: string | null;
+  public readonly parent: VaultDeltaOverlay | null;
+  public readonly romReader: SealShardedRomReader | null;
+  private readonly edits = new Map<string, CoreCardRecord>();
+  private readonly deleted = new Set<string>();
+  private seq = 0;
+
+  public constructor(
+    options: {
+      readonly id?: string;
+      readonly walPath?: string;
+      readonly parent?: VaultDeltaOverlay;
+      readonly romReader?: SealShardedRomReader;
+    } = {},
+  ) {
+    this.id = options.id ?? 'main-delta';
+    this.walPath = options.walPath ? path.resolve(options.walPath) : null;
+    this.parent = options.parent ?? null;
+    this.romReader = options.romReader ?? options.parent?.romReader ?? null;
+    if (this.walPath && fs.existsSync(this.walPath)) {
+      this.replayWal();
+    }
+  }
+
+  private appendWal(rec: WalDeltaRecord): void {
+    if (!this.walPath) return;
+    fs.mkdirSync(path.dirname(this.walPath), { recursive: true });
+    fs.appendFileSync(this.walPath, `${JSON.stringify(rec)}\n`, 'utf8');
+  }
+
+  public replayWal(): number {
+    if (!this.walPath || !fs.existsSync(this.walPath)) return 0;
+    const raw = fs.readFileSync(this.walPath, 'utf8');
+    let replayed = 0;
+    let start = 0;
+    while (start < raw.length) {
+      const nl = raw.indexOf('\n', start);
+      const line = (nl === -1 ? raw.slice(start) : raw.slice(start, nl)).trim();
+      start = nl === -1 ? raw.length : nl + 1;
+      if (!line) continue;
+      const rec = JSON.parse(line) as WalDeltaRecord;
+      if (rec.op === 'put' && rec.card) {
+        this.deleted.delete(rec.nuid);
+        this.edits.set(rec.nuid, rec.card);
+        replayed += 1;
+      } else if (rec.op === 'delete') {
+        this.edits.delete(rec.nuid);
+        this.deleted.add(rec.nuid);
+        replayed += 1;
+      }
+      if (rec.seq > this.seq) this.seq = rec.seq;
+    }
+    return replayed;
+  }
+
+  public putCard(card: CoreCardRecord): void {
+    this.seq += 1;
+    this.deleted.delete(card.nuid);
+    this.edits.set(card.nuid, card);
+    this.appendWal({ op: 'put', nuid: card.nuid, card, seq: this.seq });
+  }
+
+  public deleteCard(nuid: string): void {
+    this.seq += 1;
+    this.edits.delete(nuid);
+    this.deleted.add(nuid);
+    this.appendWal({ op: 'delete', nuid, seq: this.seq });
+  }
+
+  public getCard(nuid: string): CoreCardRecord | null {
+    if (this.deleted.has(nuid)) return null;
+    const local = this.edits.get(nuid);
+    if (local) return local;
+    if (this.parent) return this.parent.getCard(nuid);
+    return this.romReader ? this.romReader.readCardByNuid(nuid) : null;
+  }
+
+  public getDeltaCounts(): { edits: number; tombstones: number } {
+    return { edits: this.edits.size, tombstones: this.deleted.size };
+  }
+
+  /** O(1) zero-copy Valkyrie fork sharing the parent overlay and immutable ROM reader. */
+  public fork(forkId: string): VaultDeltaOverlay {
+    return new VaultDeltaOverlay({
+      id: forkId,
+      parent: this,
+      romReader: this.romReader ?? undefined,
+    });
+  }
+
+  /** Promotes accepted edits & tombstones into the parent overlay under a single merge pass. */
+  public mergeIntoParent(): number {
+    if (!this.parent) return 0;
+    let merged = 0;
+    for (const card of this.edits.values()) {
+      this.parent.putCard(card);
+      merged += 1;
+    }
+    for (const nuid of this.deleted) {
+      this.parent.deleteCard(nuid);
+      merged += 1;
+    }
+    this.edits.clear();
+    this.deleted.clear();
+    return merged;
+  }
+}
+
+/**
+ * Slime-mold / RSP heat-driven chunk pager keeping LOD 2 beacons pinned in RAM
+ * and evicting the lowest-`heatMilli` chunk rather than plain LRU.
+ */
+export class SlimeMoldChunkPager {
+  public readonly romReader: SealShardedRomReader;
+  public readonly maxHotChunks: number;
+  private readonly hotChunks = new Map<string, CoreCardRecord[]>();
+  private readonly heatByChunk = new Map<string, number>();
+  private readonly pinnedBeacons: Map<string, Lod2Beacon>;
+
+  public constructor(
+    romReader: SealShardedRomReader,
+    options: { readonly maxHotChunks?: number } = {},
+  ) {
+    this.romReader = romReader;
+    this.maxHotChunks = Math.max(1, Math.trunc(options.maxHotChunks ?? 4));
+    this.pinnedBeacons = new Map();
+    for (const b of romReader.getPinnedLod2Beacons()) {
+      this.pinnedBeacons.set(b.chunkId, { ...b });
+      this.heatByChunk.set(b.chunkId, Math.max(0, Math.min(1000, Math.trunc(b.heatMilli))));
+    }
+  }
+
+  public getPinnedBeacons(): readonly Lod2Beacon[] {
+    return Array.from(this.pinnedBeacons.values());
+  }
+
+  public getChunkHeatMilli(chunkId: string): number {
+    return this.heatByChunk.get(chunkId) ?? 0;
+  }
+
+  public getHotChunkIds(): string[] {
+    return Array.from(this.hotChunks.keys()).sort(compareCodeUnit);
+  }
+
+  public recordRspHeat(chunkId: string, deltaMilli: number): number {
+    const prev = this.heatByChunk.get(chunkId) ?? 0;
+    const next = Math.max(0, Math.min(1000, Math.trunc(prev + deltaMilli)));
+    this.heatByChunk.set(chunkId, next);
+    const beacon = this.pinnedBeacons.get(chunkId);
+    if (beacon) beacon.heatMilli = next;
+    return next;
+  }
+
+  public recordAccessFlux(chunkId: string, boostMilli = 80): number {
+    return this.recordRspHeat(chunkId, Math.max(1, Math.trunc(boostMilli)));
+  }
+
+  public evaporateHeat(decayMilli = 25): void {
+    const d = Math.max(0, Math.trunc(decayMilli));
+    for (const [cid, h] of this.heatByChunk.entries()) {
+      const next = Math.max(0, h - d);
+      this.heatByChunk.set(cid, next);
+      const beacon = this.pinnedBeacons.get(cid);
+      if (beacon) beacon.heatMilli = next;
+    }
+  }
+
+  private evictColdestIfNeeded(excludeChunkId: string): void {
+    while (this.hotChunks.size >= this.maxHotChunks) {
+      let coldestId: string | null = null;
+      let coldestHeat = Number.POSITIVE_INFINITY;
+      for (const cid of this.hotChunks.keys()) {
+        if (cid === excludeChunkId) continue;
+        const h = this.heatByChunk.get(cid) ?? 0;
+        if (h < coldestHeat || (h === coldestHeat && coldestId !== null && compareCodeUnit(cid, coldestId) < 0)) {
+          coldestHeat = h;
+          coldestId = cid;
+        }
+      }
+      if (!coldestId) break;
+      this.hotChunks.delete(coldestId);
+    }
+  }
+
+  public pageInChunk(
+    chunkId: string,
+    options: { readonly prefetchHotCrossings?: boolean; readonly crossingHeatThresholdMilli?: number } = {},
+  ): CoreCardRecord[] {
+    const cached = this.hotChunks.get(chunkId);
+    if (cached) {
+      this.recordAccessFlux(chunkId, 50);
+      return cached;
+    }
+    this.evictColdestIfNeeded(chunkId);
+    const loaded = this.romReader.readChunkCards(chunkId);
+    this.hotChunks.set(chunkId, loaded);
+    this.recordAccessFlux(chunkId, 40);
+
+    if (options.prefetchHotCrossings) {
+      const threshold = Math.max(0, Math.min(1000, Math.trunc(options.crossingHeatThresholdMilli ?? 200)));
+      const beacon = this.pinnedBeacons.get(chunkId);
+      if (beacon) {
+        for (const nbId of beacon.crossingChunkIds) {
+          if (this.hotChunks.size >= this.maxHotChunks) break;
+          if (this.hotChunks.has(nbId)) continue;
+          if (this.getChunkHeatMilli(nbId) >= threshold) {
+            this.hotChunks.set(nbId, this.romReader.readChunkCards(nbId));
+          }
+        }
+      }
+    }
+    return loaded;
+  }
+}
+
+/**
+ * Hot-swappable Cartridge Console managing mounted seal-sharded ROM readers
+ * and zero-copy Valkyrie fork overlays.
+ */
+export class CartridgeConsole {
+  public readonly delta: VaultDeltaOverlay;
+  private readonly mounted = new Map<string, SealShardedRomReader>();
+
+  public constructor(options: { readonly walPath?: string } = {}) {
+    this.delta = new VaultDeltaOverlay({ id: 'console-delta', walPath: options.walPath });
+  }
+
+  public mountCartridge(cartridgeId: string, romDir: string, role: ObserverRole): SealShardedRomReader {
+    this.unmountCartridge(cartridgeId);
+    const reader = new SealShardedRomReader(romDir, role);
+    this.mounted.set(cartridgeId, reader);
+    return reader;
+  }
+
+  public unmountCartridge(cartridgeId: string): boolean {
+    const existing = this.mounted.get(cartridgeId);
+    if (!existing) return false;
+    existing.close();
+    this.mounted.delete(cartridgeId);
+    return true;
+  }
+
+  public listCartridgeIds(): string[] {
+    return Array.from(this.mounted.keys()).sort(compareCodeUnit);
+  }
+
+  public readCard(nuid: string): CoreCardRecord | null {
+    const fromDelta = this.delta.getCard(nuid);
+    if (fromDelta) return fromDelta;
+    for (const reader of this.mounted.values()) {
+      const hit = reader.readCardByNuid(nuid);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  public openZeroCopyValkyrieFork(forkId: string, baseCartridgeId?: string): VaultDeltaOverlay {
+    const romReader = baseCartridgeId ? this.mounted.get(baseCartridgeId) : undefined;
+    return new VaultDeltaOverlay({
+      id: forkId,
+      parent: this.delta,
+      romReader,
+    });
+  }
+
+  public closeAll(): void {
+    for (const reader of this.mounted.values()) {
+      reader.close();
+    }
+    this.mounted.clear();
+  }
+}

@@ -145,10 +145,89 @@ export interface TemplateFieldValidationReport {
   tbdQuestions: Array<{ field: string; path?: string; question?: string }>;
 }
 
+export interface LazyTemplateManifestEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly category: string;
+  readonly sig: string | null;
+  readonly kind?: LoreTemplateKind;
+  readonly component_of?: string | null;
+  readonly supersedes?: string | null;
+  readonly content_flag?: LoreTemplateContentFlag | null;
+  readonly domains: readonly string[];
+  readonly purpose?: string;
+  readonly fieldCount: number;
+}
+
+interface LazyTemplateLoader {
+  readonly __odinLazyTemplates: true;
+  readonly manifest: readonly LazyTemplateManifestEntry[];
+  loadById(id: string): LoreTemplateDef | undefined;
+  loadAll(): LoreTemplateDef[];
+}
+
+export interface TemplateCatalogTelemetry {
+  readonly totalTemplates: number;
+  readonly loadedSliceCount: number;
+  readonly indexedTemplateCount: number;
+  readonly fullCatalogLoaded: boolean;
+  readonly lazyBacked: boolean;
+}
+
 export type CardTemplateDef = LoreTemplateDef;
 export type CardTemplateReference = LoreTemplateReference;
 
-export const CARD_TEMPLATES: readonly CardTemplateDef[] = rawTemplates as unknown as CardTemplateDef[];
+function isLazyTemplateLoader(val: unknown): val is LazyTemplateLoader {
+  return Boolean(val && typeof val === 'object' && (val as { __odinLazyTemplates?: unknown }).__odinLazyTemplates === true);
+}
+
+const RAW_TEMPLATE_SOURCE: unknown = rawTemplates;
+const LAZY_LOADER: LazyTemplateLoader | null = isLazyTemplateLoader(RAW_TEMPLATE_SOURCE)
+  ? RAW_TEMPLATE_SOURCE
+  : null;
+const EAGER_RAW_TEMPLATES: readonly LoreTemplateDef[] | null = LAZY_LOADER
+  ? null
+  : (RAW_TEMPLATE_SOURCE as readonly LoreTemplateDef[]);
+
+let cachedAllTemplates: readonly LoreTemplateDef[] | null = null;
+let fullCatalogLoaded = false;
+let allTemplatesIndexed = false;
+let runeTemplateIndexed = false;
+const LOADED_SLICE_IDS = new Set<string>();
+const INDEXED_TEMPLATE_IDS = new Set<string>();
+
+function loadAllTemplatesCached(): readonly LoreTemplateDef[] {
+  if (cachedAllTemplates) return cachedAllTemplates;
+  if (LAZY_LOADER) {
+    cachedAllTemplates = LAZY_LOADER.loadAll();
+    fullCatalogLoaded = true;
+  } else {
+    cachedAllTemplates = EAGER_RAW_TEMPLATES ?? [];
+    fullCatalogLoaded = true;
+  }
+  return cachedAllTemplates;
+}
+
+export const CARD_TEMPLATES: readonly CardTemplateDef[] = new Proxy([] as CardTemplateDef[], {
+  get(_target, prop, receiver) {
+    const arr = loadAllTemplatesCached();
+    const val = Reflect.get(arr, prop, arr);
+    return typeof val === 'function' ? val.bind(arr) : val ?? (prop === Symbol.toStringTag ? Reflect.get(arr, prop, receiver) : undefined);
+  },
+  has(_target, prop) {
+    return Reflect.has(loadAllTemplatesCached(), prop);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(loadAllTemplatesCached());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(loadAllTemplatesCached(), prop);
+  },
+  getPrototypeOf() {
+    return Reflect.getPrototypeOf(loadAllTemplatesCached());
+  },
+}) as unknown as readonly CardTemplateDef[];
+
 export const CARD_TEMPLATE_REFERENCE: CardTemplateReference =
   rawReference as unknown as CardTemplateReference;
 export const CARD_ENTRY_FLAGS: readonly string[] = CARD_TEMPLATE_REFERENCE.entry_flags ?? [];
@@ -157,6 +236,19 @@ export const CARD_ENTRY_FLAGS: readonly string[] = CARD_TEMPLATE_REFERENCE.entry
 export const LORE_TEMPLATES: readonly LoreTemplateDef[] = CARD_TEMPLATES;
 export const LORE_TEMPLATE_REFERENCE: LoreTemplateReference = CARD_TEMPLATE_REFERENCE;
 export const LORE_ENTRY_FLAGS: readonly string[] = CARD_ENTRY_FLAGS;
+
+export function getTemplateCatalogTelemetry(): TemplateCatalogTelemetry {
+  const totalTemplates = LAZY_LOADER
+    ? LAZY_LOADER.manifest.length
+    : (EAGER_RAW_TEMPLATES?.length ?? 0);
+  return {
+    totalTemplates,
+    loadedSliceCount: LOADED_SLICE_IDS.size,
+    indexedTemplateCount: INDEXED_TEMPLATE_IDS.size,
+    fullCatalogLoaded,
+    lazyBacked: LAZY_LOADER !== null,
+  };
+}
 
 export const LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID: Readonly<Record<string, string>> = {
   PHY: 'physiological-profile',
@@ -381,10 +473,11 @@ function registerTemplateInIndices(tpl: LoreTemplateDef, indexPathsGlobally: boo
   FIELD_LOOKUP_BY_TEMPLATE.set(tpl.id, tplLookup);
 }
 
-for (const tpl of CARD_TEMPLATES) {
-  if (!CATEGORY_SEEN.has(tpl.category)) {
-    CATEGORY_SEEN.add(tpl.category);
-    CATEGORY_LIST.push(tpl.category);
+// Derive categories from tiny reference.json (zero touch of 1.5 MB templates.json at module load!)
+for (const entry of CARD_TEMPLATE_REFERENCE.sig_table ?? []) {
+  if (entry.category && !CATEGORY_SEEN.has(entry.category)) {
+    CATEGORY_SEEN.add(entry.category);
+    CATEGORY_LIST.push(entry.category);
   }
 }
 if (!CATEGORY_SEEN.has(ODIN_RUNE_TEMPLATE.category)) {
@@ -392,15 +485,115 @@ if (!CATEGORY_SEEN.has(ODIN_RUNE_TEMPLATE.category)) {
   CATEGORY_LIST.push(ODIN_RUNE_TEMPLATE.category);
 }
 
-let templateIndicesReady = false;
+const REF_TEMPLATE_IDS_BY_SIG = new Map<string, string[]>();
+for (const entry of CARD_TEMPLATE_REFERENCE.sig_table ?? []) {
+  if (!entry.sig || !entry.template_id) continue;
+  const u = entry.sig.toUpperCase();
+  const list = REF_TEMPLATE_IDS_BY_SIG.get(u) ?? [];
+  if (!list.includes(entry.template_id.toLowerCase())) {
+    list.push(entry.template_id.toLowerCase());
+  }
+  REF_TEMPLATE_IDS_BY_SIG.set(u, list);
+}
+const REF_COMPONENT_IDS_BY_PARENT = new Map<string, string[]>();
+for (const entry of CARD_TEMPLATE_REFERENCE.components ?? []) {
+  if (!entry.component_of || !entry.template_id) continue;
+  const p = entry.component_of.toLowerCase();
+  const list = REF_COMPONENT_IDS_BY_PARENT.get(p) ?? [];
+  if (!list.includes(entry.template_id.toLowerCase())) {
+    list.push(entry.template_id.toLowerCase());
+  }
+  REF_COMPONENT_IDS_BY_PARENT.set(p, list);
+}
+
+function ensureRuneTemplateIndexed(): void {
+  if (runeTemplateIndexed) return;
+  runeTemplateIndexed = true;
+  registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
+}
+
+function loadSliceById(id: string): LoreTemplateDef | undefined {
+  const norm = String(id ?? '').trim().toLowerCase();
+  if (!norm) return undefined;
+  if (cachedAllTemplates) {
+    return cachedAllTemplates.find((t) => t.id.toLowerCase() === norm);
+  }
+  if (LAZY_LOADER) {
+    const loaded = LAZY_LOADER.loadById(norm);
+    if (loaded) LOADED_SLICE_IDS.add(loaded.id.toLowerCase());
+    return loaded;
+  }
+  const found = EAGER_RAW_TEMPLATES?.find((t) => t.id.toLowerCase() === norm);
+  if (found) LOADED_SLICE_IDS.add(found.id.toLowerCase());
+  return found;
+}
+
+function ensureTemplateIndexed(templateId: string): LoreTemplateDef | undefined {
+  const norm = String(templateId ?? '').trim().toLowerCase();
+  if (!norm) return undefined;
+  if (norm === ODIN_RUNE_TEMPLATE.id) {
+    ensureRuneTemplateIndexed();
+    return TEMPLATE_BY_ID.get(norm);
+  }
+  if (INDEXED_TEMPLATE_IDS.has(norm)) {
+    return TEMPLATE_BY_ID.get(norm);
+  }
+  const loaded = loadSliceById(norm);
+  if (!loaded) return undefined;
+  INDEXED_TEMPLATE_IDS.add(loaded.id.toLowerCase());
+  registerTemplateInIndices(loaded, true);
+  return loaded;
+}
+
+function ensureSigIndexed(sig: string): void {
+  const upper = String(sig ?? '').trim().toUpperCase();
+  if (!upper) return;
+  if (upper === 'RUNE') {
+    ensureRuneTemplateIndexed();
+    return;
+  }
+  const refIds = REF_TEMPLATE_IDS_BY_SIG.get(upper);
+  if (refIds && refIds.length > 0) {
+    for (const id of refIds) {
+      ensureTemplateIndexed(id);
+    }
+  }
+  const legacyId = LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID[upper];
+  if (legacyId) {
+    const tpl = ensureTemplateIndexed(legacyId);
+    if (tpl && !TEMPLATES_BY_SIG.has(upper)) {
+      TEMPLATES_BY_SIG.set(upper, [tpl]);
+    }
+  }
+  if (LAZY_LOADER && !refIds && !legacyId) {
+    for (const m of LAZY_LOADER.manifest) {
+      if (m.sig && m.sig.toUpperCase() === upper) {
+        ensureTemplateIndexed(m.id);
+      }
+    }
+  }
+}
+
+function ensureComponentsIndexed(parentTemplateId: string): void {
+  const norm = String(parentTemplateId ?? '').trim().toLowerCase();
+  const compIds = REF_COMPONENT_IDS_BY_PARENT.get(norm) ?? [];
+  for (const cid of compIds) {
+    ensureTemplateIndexed(cid);
+  }
+}
 
 function ensureTemplateIndices(): void {
-  if (templateIndicesReady) return;
-  templateIndicesReady = true;
-  for (const tpl of CARD_TEMPLATES) {
-    registerTemplateInIndices(tpl, true);
+  if (allTemplatesIndexed) return;
+  allTemplatesIndexed = true;
+  const all = loadAllTemplatesCached();
+  for (const tpl of all) {
+    const idLow = tpl.id.toLowerCase();
+    if (!INDEXED_TEMPLATE_IDS.has(idLow)) {
+      INDEXED_TEMPLATE_IDS.add(idLow);
+      registerTemplateInIndices(tpl, true);
+    }
   }
-  registerTemplateInIndices(ODIN_RUNE_TEMPLATE, false);
+  ensureRuneTemplateIndexed();
 
   for (const [legacySig, templateId] of Object.entries(LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID)) {
     const tpl = TEMPLATE_BY_ID.get(templateId);
@@ -413,17 +606,33 @@ function ensureTemplateIndices(): void {
 export const LORE_TEMPLATE_CATEGORIES: readonly string[] = CATEGORY_LIST;
 
 export function getTemplateById(id: string): LoreTemplateDef | undefined {
-  ensureTemplateIndices();
   const norm = String(id ?? '').trim().toLowerCase();
   if (!norm) return undefined;
-  return TEMPLATE_BY_ID.get(norm);
+  return ensureTemplateIndexed(norm);
 }
 
 export function getTemplatesForSig(sig: string): LoreTemplateDef[] {
-  ensureTemplateIndices();
   const upper = String(sig ?? '').trim().toUpperCase();
   if (!upper) return [];
+  ensureSigIndexed(upper);
   return [...(TEMPLATES_BY_SIG.get(upper) ?? [])];
+}
+
+export function getDefaultTemplateIdForSig(sig: string): string | undefined {
+  const upper = String(sig ?? '').trim().toUpperCase();
+  if (!upper) return undefined;
+  if (upper === 'RUNE') return ODIN_RUNE_TEMPLATE.id;
+  if (LAZY_LOADER && !cachedAllTemplates) {
+    const matches = LAZY_LOADER.manifest.filter((m) => m.sig?.toUpperCase() === upper);
+    if (matches.length > 0) {
+      return (matches.find((m) => Boolean(m.supersedes)) ?? matches[0]).id;
+    }
+    const legacyId = LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID[upper];
+    if (legacyId) return legacyId;
+  }
+  const refIds = REF_TEMPLATE_IDS_BY_SIG.get(upper);
+  if (refIds && refIds.length > 0) return refIds[0];
+  return LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID[upper];
 }
 
 export function getDefaultTemplateForSig(sig: string): LoreTemplateDef | undefined {
@@ -447,7 +656,35 @@ export function listTemplates(filter: LoreTemplateListFilter = {}): LoreTemplate
   const domainNorm = filter.domain?.trim().toLowerCase();
   const qNorm = filter.query?.trim().toLowerCase();
 
-  return CARD_TEMPLATES.filter((tpl) => {
+  if (LAZY_LOADER && !cachedAllTemplates) {
+    const matchingIds = LAZY_LOADER.manifest
+      .filter((m) => {
+        if (!includeShadow && m.content_flag === 'shadow') return false;
+        if (!includeComponents && m.kind === 'component') return false;
+        if (filter.kind && (m.kind ?? 'template') !== filter.kind) return false;
+        if (catNorm && m.category.toLowerCase() !== catNorm) return false;
+        if (sigNorm) {
+          const legacyId = LEGACY_COMPONENT_SIG_TO_TEMPLATE_ID[sigNorm];
+          const matchesSig = m.sig?.toUpperCase() === sigNorm || (legacyId !== undefined && m.id === legacyId);
+          if (!matchesSig) return false;
+        }
+        if (domainNorm && !m.domains.some((d) => d.toLowerCase() === domainNorm)) return false;
+        if (qNorm) {
+          const hay = `${m.id} ${m.title} ${m.sig ?? ''} ${m.category} ${m.purpose ?? ''}`.toLowerCase();
+          if (!hay.includes(qNorm)) return false;
+        }
+        return true;
+      })
+      .map((m) => m.id);
+    const results: LoreTemplateDef[] = [];
+    for (const id of matchingIds) {
+      const tpl = ensureTemplateIndexed(id);
+      if (tpl) results.push(tpl);
+    }
+    return results;
+  }
+
+  return loadAllTemplatesCached().filter((tpl) => {
     if (!includeShadow && tpl.content_flag === 'shadow') return false;
     if (!includeComponents && tpl.kind === 'component') return false;
     if (filter.kind && (tpl.kind ?? 'template') !== filter.kind) return false;
@@ -470,16 +707,25 @@ export function getComponentTemplatesFor(
   parentTemplateId: string,
   options: { includeShadow?: boolean } = {},
 ): LoreTemplateDef[] {
-  ensureTemplateIndices();
-  const list = COMPONENT_TEMPLATES_BY_PARENT.get(String(parentTemplateId ?? '').trim().toLowerCase()) ?? [];
+  const norm = String(parentTemplateId ?? '').trim().toLowerCase();
+  ensureComponentsIndexed(norm);
+  const list = COMPONENT_TEMPLATES_BY_PARENT.get(norm) ?? [];
   if (options.includeShadow) return [...list];
   return list.filter((t) => t.content_flag !== 'shadow');
 }
 
 export function getTemplateFieldByPath(fieldPath: string): LoreIndexedField | undefined {
-  ensureTemplateIndices();
   const norm = String(fieldPath ?? '').trim().toLowerCase();
   if (!norm) return undefined;
+  const cached = FIELD_BY_PATH.get(norm);
+  if (cached) return cached;
+  const dotIdx = norm.indexOf('.');
+  if (dotIdx > 0) {
+    ensureTemplateIndexed(norm.slice(0, dotIdx));
+    const afterSlice = FIELD_BY_PATH.get(norm);
+    if (afterSlice) return afterSlice;
+  }
+  ensureTemplateIndices();
   return FIELD_BY_PATH.get(norm);
 }
 
@@ -492,8 +738,9 @@ export function listTemplateFields(
   templateId: string,
   options: { includeShadow?: boolean } = {},
 ): LoreIndexedField[] {
-  ensureTemplateIndices();
-  const all = FIELDS_BY_TEMPLATE.get(String(templateId ?? '').trim().toLowerCase()) ?? [];
+  const norm = String(templateId ?? '').trim().toLowerCase();
+  ensureTemplateIndexed(norm);
+  const all = FIELDS_BY_TEMPLATE.get(norm) ?? [];
   if (options.includeShadow) return [...all];
   return all.filter((f) => !f.shadow);
 }
@@ -502,12 +749,11 @@ export function resolveTemplateField(
   sigOrTemplateId: string,
   fieldKeyOrPath: string,
 ): LoreIndexedField | undefined {
-  ensureTemplateIndices();
   const rawQuery = String(fieldKeyOrPath ?? '').trim().toLowerCase();
   if (!rawQuery) return undefined;
 
-  const byPath = FIELD_BY_PATH.get(rawQuery);
-  if (byPath) return byPath;
+  const byPathCached = FIELD_BY_PATH.get(rawQuery);
+  if (byPathCached) return byPathCached;
 
   const owner = String(sigOrTemplateId ?? '').trim();
   const tpl = getTemplateById(owner) ?? getDefaultTemplateForSig(owner);
@@ -533,6 +779,7 @@ export function resolveTemplateField(
   }
 
   const upperSig = owner.toUpperCase();
+  ensureSigIndexed(upperSig);
   const sigMap = FIELD_LOOKUP_BY_SIG.get(upperSig);
   if (sigMap) {
     for (const cand of candidatesToTry) {
@@ -541,21 +788,35 @@ export function resolveTemplateField(
     }
   }
 
+  if (rawQuery.includes('.')) {
+    const dotIdx = rawQuery.indexOf('.');
+    ensureTemplateIndexed(rawQuery.slice(0, dotIdx));
+    const afterSlice = FIELD_BY_PATH.get(rawQuery);
+    if (afterSlice) return afterSlice;
+  }
+
   return undefined;
 }
 
 export function isShadowTemplate(templateIdOrSig: string): boolean {
-  ensureTemplateIndices();
   const raw = String(templateIdOrSig ?? '').trim();
   if (!raw) return false;
   if (raw.toUpperCase() === 'SEX') return true;
+  ensureTemplateIndexed(raw);
   return SHADOW_TEMPLATE_IDS.has(raw.toLowerCase());
 }
 
 export function isShadowTemplateFieldKey(pathOrKey: string): boolean {
-  ensureTemplateIndices();
   const norm = String(pathOrKey ?? '').trim().toLowerCase();
   if (!norm) return false;
+  if (SHADOW_FIELD_KEYS.has(norm)) return true;
+  ensureTemplateIndexed('sexuality-profile');
+  if (SHADOW_FIELD_KEYS.has(norm)) return true;
+  if (norm.includes('.')) {
+    ensureTemplateIndexed(norm.slice(0, norm.indexOf('.')));
+    if (SHADOW_FIELD_KEYS.has(norm)) return true;
+  }
+  ensureTemplateIndices();
   return SHADOW_FIELD_KEYS.has(norm);
 }
 

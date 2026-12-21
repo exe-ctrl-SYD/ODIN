@@ -4332,3 +4332,24 @@ export {
 export type { BlobBodyMeta, CardBodyBlobStoreOptions } from './bodyBlobStore.js';
 export { ColanderPager } from './colanderPager.js';
 export type { ColanderColdStub, ColanderColdRow, ColanderStatus } from './colanderPager.js';
+export {
+  ROM_MAGIC,
+  ROM_VERSION,
+  ROM_HEADER_BYTES,
+  classifyCardRomShard,
+  allowedShardsForRole,
+  buildCausalChunks,
+  compileSealShardedRom,
+  SealShardedRomReader,
+  VaultDeltaOverlay,
+  SlimeMoldChunkPager,
+  CartridgeConsole,
+} from './cartridgeRomVault.js';
+export type {
+  RomShardName,
+  RomRecordIndexEntry,
+  CausalChunkCrossing,
+  Lod2Beacon,
+  CausalChunkBuildResult,
+  RomCompileReport,
+} from './cartridgeRomVault.js';
