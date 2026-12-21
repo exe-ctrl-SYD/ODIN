@@ -18,9 +18,20 @@ export type FormulaHelperName = 'floor' | 'ceil' | 'round' | 'max' | 'min' | 'ab
 export type FormulaBinaryOp = '+' | '-' | '*' | '/' | '//' | '%' | '**';
 export type FormulaUnaryOp = '+' | '-';
 
+export interface FormulaParseOptions {
+  /** Opt-in play/VTT gate for legacy dice literal syntax (e.g. `2d6`, `d20`). Defaults to `false` (use `stochastic_sample(count, sides)` in domain-neutral mode). */
+  readonly enableDiceLiterals?: boolean;
+}
+
 export type FormulaAstNode =
   | { readonly kind: 'number'; readonly value: number }
-  | { readonly kind: 'dice'; readonly count: number; readonly sides: number; readonly raw: string }
+  | {
+      readonly kind: 'stochastic_sample';
+      readonly count: number;
+      readonly sides: number;
+      readonly raw: string;
+      readonly legacyDiceLiteral?: boolean;
+    }
   | { readonly kind: 'ident'; readonly name: string }
   | { readonly kind: 'unary'; readonly op: FormulaUnaryOp; readonly operand: FormulaAstNode }
   | {
@@ -95,7 +106,7 @@ function astHasIdentifiers(node: FormulaAstNode): boolean {
     case 'ident':
       return true;
     case 'number':
-    case 'dice':
+    case 'stochastic_sample':
       return false;
     case 'unary':
       return astHasIdentifiers(node.operand);
@@ -109,7 +120,8 @@ function astHasIdentifiers(node: FormulaAstNode): boolean {
 /**
  * Pure recursive-descent formula parser (zero `eval`, zero `Function`).
  */
-export function parseFormulaAst(expr: string): FormulaAstNode {
+export function parseFormulaAst(expr: string, options: FormulaParseOptions = {}): FormulaAstNode {
+  const enableDiceLiterals = options.enableDiceLiterals === true;
   const input = expr.trim();
   if (!input) {
     return { kind: 'number', value: 0 };
@@ -138,10 +150,16 @@ export function parseFormulaAst(expr: string): FormulaAstNode {
       return inner;
     }
 
-    // Dice notation: e.g. 2d6, 1d20, d6 (not followed by identifier char)
+    // Legacy dice notation (e.g. 2d6, 1d20, d6) gated behind opt-in play/VTT flag
     const rest = input.slice(pos);
     const diceMatch = /^(\d+)?d(\d+)(?![A-Za-z0-9_])/i.exec(rest);
     if (diceMatch) {
+      if (!enableDiceLiterals) {
+        throw new FormulaEvalError(
+          'Dice literal syntax requires opt-in enableDiceLiterals (play/VTT mode); use stochastic_sample(count, sides) in domain-neutral mode',
+          'dice_disabled',
+        );
+      }
       const raw = diceMatch[0];
       const count = diceMatch[1] ? Number.parseInt(diceMatch[1], 10) : 1;
       const sides = Number.parseInt(diceMatch[2], 10);
@@ -149,7 +167,7 @@ export function parseFormulaAst(expr: string): FormulaAstNode {
         throw new FormulaEvalError(`Invalid dice literal: ${raw}`);
       }
       pos += raw.length;
-      return { kind: 'dice', count, sides, raw };
+      return { kind: 'stochastic_sample', count, sides, raw, legacyDiceLiteral: true };
     }
 
     // Numeric literal
@@ -177,6 +195,48 @@ export function parseFormulaAst(expr: string): FormulaAstNode {
 
       if (pos < input.length && input[pos] === '(') {
         const helper = ident.toLowerCase();
+        if (helper === 'stochastic_sample') {
+          pos += 1;
+          const sampleArgs: FormulaAstNode[] = [];
+          skipWs();
+          if (pos < input.length && input[pos] !== ')') {
+            while (true) {
+              sampleArgs.push(parseExpr());
+              skipWs();
+              if (pos < input.length && input[pos] === ',') {
+                pos += 1;
+                continue;
+              }
+              break;
+            }
+          }
+          skipWs();
+          if (pos >= input.length || input[pos] !== ')') {
+            throw new FormulaEvalError('Unclosed parenthesis in function stochastic_sample');
+          }
+          pos += 1;
+          if (sampleArgs.length !== 2) {
+            throw new FormulaEvalError('stochastic_sample() expects 2 integer arguments (count, sides)');
+          }
+          const cVal = staticNumericValue(sampleArgs[0]);
+          const sVal = staticNumericValue(sampleArgs[1]);
+          if (
+            cVal === null ||
+            sVal === null ||
+            !Number.isSafeInteger(cVal) ||
+            !Number.isSafeInteger(sVal) ||
+            cVal <= 0 ||
+            sVal <= 0
+          ) {
+            throw new FormulaEvalError('stochastic_sample() requires positive integer count and sides');
+          }
+          return {
+            kind: 'stochastic_sample',
+            count: cVal,
+            sides: sVal,
+            raw: `stochastic_sample(${cVal}, ${sVal})`,
+          };
+        }
         if (!SAFE_HELPERS.has(helper)) {
           throw new FormulaEvalError(`Unknown function: ${ident}`);
         }
@@ -285,10 +345,13 @@ export function parseFormulaAst(expr: string): FormulaAstNode {
  * Validates mechanic formula syntax, helper allow-lists, arity, and exponent bounds.
  * Constant-only formulas are also evaluated so fixed domain errors (e.g. `10 / 0`) fail fast.
  */
-export function validateFormulaExpression(expr: string): FormulaAstNode {
-  const ast = parseFormulaAst(expr);
+export function validateFormulaExpression(
+  expr: string,
+  options: FormulaParseOptions = {},
+): FormulaAstNode {
+  const ast = parseFormulaAst(expr, options);
   if (!astHasIdentifiers(ast)) {
-    const check = evaluateExpressionWithSteps(expr, {});
+    const check = evaluateExpressionWithSteps(expr, {}, options);
     if (check.error) {
       throw new FormulaEvalError(check.error);
     }
@@ -298,14 +361,17 @@ export function validateFormulaExpression(expr: string): FormulaAstNode {
 
 /**
  * Extracts unique field identifier references from a formula expression in encounter order,
- * ignoring dice literals (`2d6`) and whitelisted helper names (`floor`, `max`, etc.).
+ * ignoring `stochastic_sample(...)` / dice literals (when enabled) and whitelisted helper names.
  */
-export function extractFieldReferences(expr: string): string[] {
+export function extractFieldReferences(
+  expr: string,
+  options: FormulaParseOptions = {},
+): string[] {
   const seen = new Set<string>();
   const refs: string[] = [];
 
   try {
-    const ast = parseFormulaAst(expr);
+    const ast = parseFormulaAst(expr, options);
     const walk = (node: FormulaAstNode): void => {
       switch (node.kind) {
         case 'ident': {
@@ -333,9 +399,12 @@ export function extractFieldReferences(expr: string): string[] {
     walk(ast);
     return refs;
   } catch {
-    // Fallback lexical extraction matching Python behavior on partially authored formulas
-    const withoutDice = expr.replace(/(?<![A-Za-z0-9_])(?:\d+)?d\d+\b/gi, '');
-    const tokens = withoutDice.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? [];
+    // Fallback lexical extraction on partially authored formulas
+    const baseExpr = options.enableDiceLiterals
+      ? expr.replace(/(?<![A-Za-z0-9_])(?:\d+)?d\d+\b/gi, '')
+      : expr;
+    const withoutSamples = baseExpr.replace(/\bstochastic_sample\s*\([^)]*\)/gi, '');
+    const tokens = withoutSamples.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? [];
     for (let i = 0; i < tokens.length; i += 1) {
       const t = tokens[i];
       if (!IGNORED_REF_KEYWORDS.has(t.toLowerCase()) && !seen.has(t)) {
@@ -388,8 +457,10 @@ export function detectDependencyCycles(
   return cycles;
 }
 
-export interface EvaluateExpressionOptions {
-  /** When true, rolls dice deterministically via `openStream`. When false (default), uses expected value. */
+export interface EvaluateExpressionOptions extends FormulaParseOptions {
+  /** When true, draws stochastic samples deterministically via `openStream`. When false (default), uses expected value. */
+  readonly rollSamples?: boolean;
+  /** Play/VTT alias for `rollSamples`. */
   readonly rollDice?: boolean;
   readonly seed?: string | number;
   readonly streamEntity?: string;
@@ -442,24 +513,25 @@ export function evaluateExpressionWithSteps(
     switch (node.kind) {
       case 'number':
         return node.value;
-      case 'dice': {
-        if (options.rollDice) {
+      case 'stochastic_sample': {
+        const shouldSample = options.rollSamples === true || options.rollDice === true;
+        if (shouldSample) {
           const rng = getRng();
           let total = 0;
-          const rolls: number[] = [];
+          const samples: number[] = [];
           for (let i = 0; i < node.count; i += 1) {
             const d = rng.die(node.sides);
-            rolls.push(d);
+            samples.push(d);
             total += d;
           }
-          steps.push(`Rolled ${node.raw} -> [${rolls.join(', ')}] = ${total}`);
+          steps.push(`Sampled ${node.raw} -> [${samples.join(', ')}] = ${total}`);
           return total;
         }
         const expected = (node.count * (node.sides + 1)) / 2;
         if (!Number.isFinite(expected)) {
-          throw new FormulaEvalError('Non-finite dice result');
+          throw new FormulaEvalError('Non-finite stochastic sample result');
         }
-        steps.push(`Evaluated dice ${node.raw} to expected value ${expected}`);
+        steps.push(`Evaluated ${node.raw} to expected value ${expected}`);
         return expected;
       }
       case 'ident': {
@@ -567,7 +639,7 @@ export function evaluateExpressionWithSteps(
   };
 
   try {
-    const ast = parseFormulaAst(input);
+    const ast = parseFormulaAst(input, options);
     const rawResult = evalNode(ast);
     if (isTbdSentinel(rawResult)) {
       if (options.formulaName) steps.push(`${options.formulaName} = [TBD]`);
@@ -594,7 +666,7 @@ export function evaluateExpressionWithSteps(
 export interface MechanicFieldSpec {
   readonly id: string;
   readonly name: string;
-  readonly type: 'number' | 'boolean' | 'dice' | 'text' | 'derived';
+  readonly type: 'number' | 'boolean' | 'stochastic_sample' | 'dice' | 'text' | 'derived';
   readonly defaultValue: number | boolean | string;
   readonly derived: boolean;
   readonly formula: string | null;
@@ -628,13 +700,17 @@ function titleFromSnake(name: string): string {
 }
 
 /**
- * Parses a LoreScript `@Mechanic(...)` definition with `$Var = [literal]` and `$Derived = { expr }`.
+ * Parses a Rune `@Mechanic(...)` definition with `$Var = [literal]` and `$Derived = { expr }`.
+ * Legacy dice literals (`2d6`) require opt-in `{ enableDiceLiterals: true }`.
  */
-export function parseLoreScriptMechanic(lorescript: string): ParsedMechanicSpec {
+export function parseRuneMechanic(
+  runeSource: string,
+  options: FormulaParseOptions = {},
+): ParsedMechanicSpec {
   let name = 'Custom Mechanic';
   let version = '1.0';
 
-  const headerMatch = /@Mechanic\(\s*(?:name:\s*[\x22\x27]([^\x22\x27]+)[\x22\x27])?(?:\s*,\s*version:\s*[\x22\x27]([^\x22\x27]+)[\x22\x27])?\s*\)/i.exec(lorescript);
+  const headerMatch = /@Mechanic\(\s*(?:name:\s*[\x22\x27]([^\x22\x27]+)[\x22\x27])?(?:\s*,\s*version:\s*[\x22\x27]([^\x22\x27]+)[\x22\x27])?\s*\)/i.exec(runeSource);
   if (headerMatch) {
     if (headerMatch[1]) name = headerMatch[1];
     if (headerMatch[2]) version = headerMatch[2];
@@ -645,7 +721,7 @@ export function parseLoreScriptMechanic(lorescript: string): ParsedMechanicSpec 
 
   const varRegex = /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[([^\]\n]*)\]/gm;
   let varMatch: RegExpExecArray | null;
-  while ((varMatch = varRegex.exec(lorescript)) !== null) {
+  while ((varMatch = varRegex.exec(runeSource)) !== null) {
     const varName = varMatch[1].trim();
     const rawVal = varMatch[2].trim();
     const fieldId = varName.toLowerCase();
@@ -663,7 +739,9 @@ export function parseLoreScriptMechanic(lorescript: string): ParsedMechanicSpec 
     } else if (rawVal.toLowerCase() === 'true' || rawVal.toLowerCase() === 'false') {
       fieldType = 'boolean';
       defaultValue = rawVal.toLowerCase() === 'true';
-    } else if (/^(?:\d+)?d\d+$/i.test(rawVal)) {
+    } else if (/^stochastic_sample\(\s*\d+\s*,\s*\d+\s*\)$/i.test(rawVal)) {
+      fieldType = 'stochastic_sample';
+    } else if (options.enableDiceLiterals && /^(?:\d+)?d\d+$/i.test(rawVal)) {
       fieldType = 'dice';
     }
 
@@ -680,7 +758,7 @@ export function parseLoreScriptMechanic(lorescript: string): ParsedMechanicSpec 
 
   const formulaRegex = /^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{([^{}\n]+)\}/gm;
   let fMatch: RegExpExecArray | null;
-  while ((fMatch = formulaRegex.exec(lorescript)) !== null) {
+  while ((fMatch = formulaRegex.exec(runeSource)) !== null) {
     const varName = fMatch[1].trim();
     const expr = fMatch[2].trim();
     const fieldId = varName.toLowerCase();
@@ -693,12 +771,15 @@ export function parseLoreScriptMechanic(lorescript: string): ParsedMechanicSpec 
       defaultValue: 0,
       derived: true,
       formula: expr,
-      dependencies: extractFieldReferences(expr),
+      dependencies: extractFieldReferences(expr, options),
     });
   }
 
   return { name, version, fields };
 }
+
+/** @deprecated Use `parseRuneMechanic` instead. */
+export const parseLoreScriptMechanic = parseRuneMechanic;
 
 /**
  * Evaluates mechanic fields in deterministic topological order with cycle detection
@@ -713,7 +794,7 @@ export function evaluateMechanicFields(
   for (let i = 0; i < fields.length; i += 1) {
     const f = fields[i];
     const deps = new Set<string>();
-    const formulaDeps = f.formula ? extractFieldReferences(f.formula) : [];
+    const formulaDeps = f.formula ? extractFieldReferences(f.formula, options) : [];
     for (let j = 0; j < formulaDeps.length; j += 1) deps.add(formulaDeps[j].toLowerCase());
     for (let j = 0; j < f.dependencies.length; j += 1) deps.add(f.dependencies[j].toLowerCase());
     graph[f.id.toLowerCase()] = [...deps];

@@ -50,6 +50,8 @@ export interface MetadataReconcilerOptions {
 
 function buildTypeToSigMap(): Record<string, string | null> {
   const map: Record<string, string | null> = Object.create(null);
+  map.Entity = 'CHA';
+  map.Person = 'CHA';
   map.Character = 'CHA';
   map.Location = 'LOC';
   map.Faction = 'FAC';

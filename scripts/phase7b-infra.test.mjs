@@ -8,8 +8,10 @@ import {
   BoundedNarrativeWorker,
   EventBus,
   FormulaEvalError,
+  LORE_CARD_TYPE_TO_SIG,
   NarrativeRateLimitedError,
   TBD_SENTINEL,
+  WORKER_OBSERVER_CONTRACT,
   WorkerCircuitBreaker,
   applyDataJitsuShield,
   buildMetadataDelta,
@@ -24,6 +26,7 @@ import {
   isLoopbackEndpointUrl,
   parseInlineAttributeBlocks,
   parseLoreScriptMechanic,
+  parseRuneMechanic,
   reconcileAllMetadata,
   sanitizePrototypePollution,
   validateFormulaExpression,
@@ -130,6 +133,13 @@ test('7B.2 metadataReconciler: IAB parsing, deferral, structural sharing, edges 
     },
   };
 
+  // Domain-neutral aliases & Rune contract
+  assert.equal(LORE_CARD_TYPE_TO_SIG.Entity, 'CHA');
+  assert.equal(LORE_CARD_TYPE_TO_SIG.Person, 'CHA');
+  assert.equal(LORE_CARD_TYPE_TO_SIG.Character, 'CHA');
+  assert.equal(WORKER_OBSERVER_CONTRACT.includes('Rune context'), true);
+  assert.equal(WORKER_OBSERVER_CONTRACT.includes('LoreScript context'), false);
+
   // Deferred delta leaves cards untouched
   const deferred = buildMetadataDelta(cards, { catalogReady: false });
   assert.equal(deferred.deferred, true);
@@ -180,9 +190,22 @@ test('7B.3 mechanicsEngine: safe AST validation, cycles, deterministic dice & [T
   assert.throws(() => validateFormulaExpression('2 ** 100'), FormulaEvalError);
   assert.throws(() => validateFormulaExpression('10 / 0'), FormulaEvalError);
 
-  // Field references exclude dice literals & whitelisted helpers
+  // Domain-neutral mode rejects legacy dice literals by default and supports stochastic_sample()
+  assert.throws(() => validateFormulaExpression('2d6 + 1'), (err) => err instanceof FormulaEvalError && err.reason === 'dice_disabled');
+  const sampleEv = evaluateExpressionWithSteps('stochastic_sample(2, 6) + floor(Str / 2)', { Str: 14 });
+  assert.equal(sampleEv.value, 14);
+  assert.equal(sampleEv.valueMilli, 14000);
+  const sampleRoll1 = evaluateExpressionWithSteps('stochastic_sample(3, 8) + Bonus', { Bonus: 2 }, { rollSamples: true, seed: 'mech-seed' });
+  const sampleRoll2 = evaluateExpressionWithSteps('stochastic_sample(3, 8) + Bonus', { Bonus: 2 }, { rollSamples: true, seed: 'mech-seed' });
+  assert.deepEqual(sampleRoll1, sampleRoll2);
+
+  // Field references exclude stochastic_sample(), dice literals (opt-in play/VTT) & whitelisted helpers
   assert.deepEqual(
-    extractFieldReferences('floor(($Str + Mod) / 2) + 2d6 + max(Bonus, 1)'),
+    extractFieldReferences('floor(($Str + Mod) / 2) + stochastic_sample(2, 6) + max(Bonus, 1)'),
+    ['Str', 'Mod', 'Bonus'],
+  );
+  assert.deepEqual(
+    extractFieldReferences('floor(($Str + Mod) / 2) + 2d6 + max(Bonus, 1)', { enableDiceLiterals: true }),
     ['Str', 'Mod', 'Bonus'],
   );
 
@@ -196,14 +219,14 @@ test('7B.3 mechanicsEngine: safe AST validation, cycles, deterministic dice & [T
   assert.equal(cycles.length, 1);
   assert.deepEqual(cycles[0], ['a', 'b', 'c', 'a']);
 
-  // Expected-value vs seeded dice roll replay parity
-  const ev = evaluateExpressionWithSteps('2d6 + floor(Str / 2)', { Str: 14 });
+  // Expected-value vs seeded dice roll replay parity (opt-in play/VTT enableDiceLiterals)
+  const ev = evaluateExpressionWithSteps('2d6 + floor(Str / 2)', { Str: 14 }, { enableDiceLiterals: true });
   assert.equal(ev.value, 14);
   assert.equal(ev.valueMilli, 14000);
   assert.equal(ev.error, undefined);
 
-  const roll1 = evaluateExpressionWithSteps('3d8 + Bonus', { Bonus: 2 }, { rollDice: true, seed: 'mech-seed' });
-  const roll2 = evaluateExpressionWithSteps('3d8 + Bonus', { Bonus: 2 }, { rollDice: true, seed: 'mech-seed' });
+  const roll1 = evaluateExpressionWithSteps('3d8 + Bonus', { Bonus: 2 }, { enableDiceLiterals: true, rollDice: true, seed: 'mech-seed' });
+  const roll2 = evaluateExpressionWithSteps('3d8 + Bonus', { Bonus: 2 }, { enableDiceLiterals: true, rollDice: true, seed: 'mech-seed' });
   assert.deepEqual(roll1, roll2);
   assert.ok(roll1.value >= 5 && roll1.value <= 26);
 
@@ -212,8 +235,9 @@ test('7B.3 mechanicsEngine: safe AST validation, cycles, deterministic dice & [T
   assert.equal(tbdRes.value, TBD_SENTINEL);
   assert.equal(tbdRes.valueMilli, TBD_SENTINEL);
 
-  // Parse & topologically evaluate LoreScript mechanic
-  const spec = parseLoreScriptMechanic(`
+  // Parse & topologically evaluate Rune mechanic (+ deprecated parseLoreScriptMechanic alias)
+  assert.equal(parseLoreScriptMechanic, parseRuneMechanic);
+  const spec = parseRuneMechanic(`
     @Mechanic(name: "Resolve Check", version: "2.0")
     $Base = [10]
     $Bonus = [3]
@@ -438,4 +462,20 @@ test('7B.5 daemonSimulationBridge: debounce/throttle, echo prevention, Heimdall 
   assert.equal(r1.stats.reverseCount, 1);
   assert.ok(r1.dispatched.some((e) => e.action === 'NodeUpdated' && e.payload.changes.step === 2));
   assert.equal(r1.dispatched.some((e) => e.nodeUid === 'sealed-vault'), false);
+
+  // combat:attack_resolved is gated behind opt-in enablePlayEventAdapter
+  const defaultBus = new EventBus();
+  const defaultHb = createTypedHeartbeatBus();
+  const defaultBridge = wireDaemonSimulationBridge({ coreBus: defaultBus, heartbeatBus: defaultHb });
+  defaultBus.dispatch('combat:attack_resolved', { attackerId: 'a', defenderId: 'b', roll: 18, hit: true, damage: 7 });
+  assert.equal(defaultHb.getDispatched().length, 0);
+  defaultBridge.dispose();
+
+  const playBus = new EventBus();
+  const playHb = createTypedHeartbeatBus();
+  const playBridge = wireDaemonSimulationBridge({ coreBus: playBus, heartbeatBus: playHb, enablePlayEventAdapter: true });
+  playBus.dispatch('combat:attack_resolved', { attackerId: 'a', defenderId: 'b', roll: 18, hit: true, damage: 7 });
+  assert.equal(playHb.getDispatched().length, 1);
+  assert.equal(playHb.getDispatched()[0].payload.roll, 18);
+  playBridge.dispose();
 });

@@ -93,6 +93,8 @@ export interface DaemonSimulationBridgeOptions {
   readonly isSealedNode?: (nodeUid: string) => boolean;
   /** Reverse subscription channels on `heartbeatBus`. */
   readonly channels?: readonly string[];
+  /** Opt-in play/VTT event adapter enabling `combat:attack_resolved` (and `roll`/`damage`) forwarding. Defaults to `false`. */
+  readonly enablePlayEventAdapter?: boolean;
 }
 
 export interface DaemonSimulationBridgeStats {
@@ -247,23 +249,25 @@ export function wireDaemonSimulationBridge(
     }),
   );
 
-  unsubs.push(
-    coreBus.subscribe('combat:attack_resolved', (payload) => {
-      if (!active) return;
-      const targetId = payload.defenderId ?? payload.targetId ?? 'unknown';
-      emitOrCoalesce('ECSActionCommitted', targetId, {
-        actionName: 'combat_attack',
-        source: payload.attackerId,
-        targetId,
-        roll: payload.roll,
-        hit: payload.hit,
-        critical: payload.critical,
-        damage: payload.damage ?? payload.totalDamage,
-        damageType: payload.damageType,
-        conditions: payload.conditionsApplied,
-      });
-    }),
-  );
+  if (options.enablePlayEventAdapter === true) {
+    unsubs.push(
+      coreBus.subscribe('combat:attack_resolved', (payload) => {
+        if (!active) return;
+        const targetId = payload.defenderId ?? payload.targetId ?? 'unknown';
+        emitOrCoalesce('ECSActionCommitted', targetId, {
+          actionName: 'combat_attack',
+          source: payload.attackerId,
+          targetId,
+          roll: payload.roll,
+          hit: payload.hit,
+          critical: payload.critical,
+          damage: payload.damage ?? payload.totalDamage,
+          damageType: payload.damageType,
+          conditions: payload.conditionsApplied,
+        });
+      }),
+    );
+  }
 
   unsubs.push(
     coreBus.subscribe('spatial:moved', (payload) => {

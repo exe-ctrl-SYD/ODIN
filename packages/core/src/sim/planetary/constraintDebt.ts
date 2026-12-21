@@ -38,6 +38,7 @@ export interface ConstraintDebt {
   readonly stabilityScoreMilli: number;
 }
 
+/** @deprecated Use `ConstraintDebt` instead. */
 export type LoreDebt = ConstraintDebt;
 
 export interface PlanetaryDebtMetrics {

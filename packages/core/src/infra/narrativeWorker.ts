@@ -181,7 +181,7 @@ export function isLoopbackEndpointUrl(endpointUrl: string): boolean {
 
 export const WORKER_OBSERVER_CONTRACT =
   'You are an observer and chronicler of completed simulation outcomes. ' +
-  'Use only the supplied LoreScript context, authoritative event deltas, and cited memories. ' +
+  'Use only the supplied Rune context, authoritative event deltas, and cited memories. ' +
   'Do not propose actions, plans, commands, state changes, or new facts. ' +
   'Return a structured narrative envelope. Your prose is reviewable commentary, never canon.';
 
