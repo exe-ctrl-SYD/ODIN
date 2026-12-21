@@ -2,6 +2,7 @@
 // @intent: Define genre-agnostic Zod-validated contracts for Huginn pathfinding, non-pushy [TBD] frontiers, and Muninn counterfactual causal ripples.
 
 import { z } from 'zod';
+import { CONTAINMENT_AXES, type ContainmentAxis } from '../../persistence/store';
 
 export type HuginnSchema<T> = z.ZodType<T, z.ZodTypeDef, unknown>;
 
@@ -164,6 +165,8 @@ export interface HuginnPathEdge {
   target: string;
   relationshipType: string;
   direction: 'forward' | 'reverse' | 'bidirectional';
+  axis?: ContainmentAxis;
+  isSecret?: boolean;
   baseWeight: number;
   conductivity: number;
   prerequisites: string[];
@@ -176,6 +179,8 @@ export const HuginnPathEdgeSchema: HuginnSchema<HuginnPathEdge> = z.object({
   target: z.string(),
   relationshipType: z.string(),
   direction: z.enum(['forward', 'reverse', 'bidirectional']),
+  axis: z.enum(CONTAINMENT_AXES).optional(),
+  isSecret: z.boolean().optional(),
   baseWeight: z.number().default(1.0),
   conductivity: z.number().default(1.0),
   prerequisites: z.array(z.string()).default([]),

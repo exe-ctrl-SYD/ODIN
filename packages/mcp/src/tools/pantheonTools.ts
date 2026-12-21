@@ -193,10 +193,24 @@ function formatLidSummaryLine(
 
   const outLinks = adj.out.get(card.nuid) ?? [];
   const incLinks = adj.inc.get(card.nuid) ?? [];
+  const allowedNeighborRefs = new Set<string>();
+  for (const e of lidView.topology.lateralEdges) allowedNeighborRefs.add(e.targetNuid);
+  for (const list of Object.values(lidView.topology.childrenByAxis)) {
+    for (const r of list ?? []) allowedNeighborRefs.add(r);
+  }
+  for (const list of Object.values(lidView.topology.parentsByAxis)) {
+    for (const r of list ?? []) allowedNeighborRefs.add(r);
+  }
+  for (const r of lidView.topology.adjacentNodes) allowedNeighborRefs.add(r);
+  const canEmitEdgeTo = (otherNuid: string, isSecret?: boolean): boolean => {
+    if (role === 'creator') return true;
+    if (isSecret) return false;
+    return allowedNeighborRefs.has(otherNuid);
+  };
   let totalVisibleEdges = 0;
 
   for (const l of outLinks) {
-    if (l.isSecret && role !== 'creator') continue;
+    if (!canEmitEdgeTo(l.targetNuid, l.isSecret)) continue;
     const tgt = getVisibleCardCached(world, l.targetNuid, observer, role, visCache);
     if (tgt) {
       totalVisibleEdges += 1;
@@ -206,7 +220,7 @@ function formatLidSummaryLine(
     }
   }
   for (const l of incLinks) {
-    if (l.isSecret && role !== 'creator') continue;
+    if (!canEmitEdgeTo(l.sourceNuid, l.isSecret)) continue;
     const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache);
     if (src) {
       totalVisibleEdges += 1;
@@ -216,13 +230,15 @@ function formatLidSummaryLine(
     }
   }
 
-  const boundaryState = card.boundary?.state ?? lidView.boundary?.state ?? 'open';
-  const tbdCount = Object.values(card.fields ?? {}).filter(
-    (v) => (typeof v === 'string' && v.includes('[TBD')) || (v && typeof v === 'object' && (v as { kind?: string }).kind === 'tbd'),
-  ).length;
+  const boundaryState = lidView.boundary.state;
+  const tbdCount = Math.max(lidView.state.unresolvedTbd.length, lidView.boundary.rolledUpTbdCount);
+  const isSealedToNonCreator =
+    role !== 'creator' && (boundaryState === 'sealed' || boundaryState === 'isolated');
 
   const catLabel = getCardCategoryLabel(card);
-  const summary = getCardSummary(card);
+  const summary = isSealedToNonCreator
+    ? String(lidView.boundary.summaryDigest ?? '').trim()
+    : getCardSummary(card) || String(lidView.boundary.summaryDigest ?? '').trim();
   const summaryDisplay = summary.length > 240 ? `${summary.slice(0, 239)}…` : summary;
   const overflowSuffix = totalVisibleEdges > edges.length ? ` (+${totalVisibleEdges - edges.length} more)` : '';
   const line = [
@@ -3026,6 +3042,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 branchId: 'skuld-audit-1',
                 name: 'Skuld Read-Only Audit',
                 actor: 'valkyrie:skuld',
+                observer: eff.observer,
+                role: eff.role,
                 driveWeights: { curiosity: 750, safety: 800 },
                 facts: {},
                 candidateWrites: [],
@@ -3043,6 +3061,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         branchId: `valk-br-${idx + 1}`,
         name: cw.branchName,
         actor: `valkyrie:skuld-${idx + 1}`,
+        observer: eff.observer,
+        role: eff.role,
         driveWeights: { curiosity: 800, safety: 700 },
         facts: {},
         candidateWrites: [
@@ -3058,6 +3078,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         worldId,
         focalNuid: focal.nuid,
         strategies,
+        observer: eff.observer,
+        role: eff.role,
       });
 
       let promotedBatchId: string | null = null;

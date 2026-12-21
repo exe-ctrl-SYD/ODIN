@@ -9,6 +9,8 @@ import {
   NodeBoundaryTable,
   appendValkyrieScopeLessons,
   buildCsrFromWorld,
+  buildEpistemicWorldIndex,
+  classifyEdgeVerbToAxis,
   compareRank,
   compileCardLoreScriptToNode,
   compileLoreScriptProgram,
@@ -20,11 +22,14 @@ import {
   createMctsTreePool,
   deriveEntityComponentsOnRead,
   detectPromiseBookTampering,
+  filterCardForObserver,
   ingestCoreLinksIntoTopology,
+  isAuthorUnfilteredRole,
   loadWorldIntoArena,
   parseValkyrieScopeLessons,
   planCoreNarrativeFromDrives,
   planGoal,
+  propagateContainerRollups,
   resolveValkyrieActionIdForBranch,
   runMctsSearch,
   satisfiesPredicatesInArena,
@@ -35,6 +40,7 @@ import {
   type ActionDefinition,
   type ChangeLogEntry,
   type CompiledValkyrieForkSpec,
+  type ContainmentAxis,
   type CoreCardRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
@@ -82,6 +88,8 @@ export interface SubAgentStrategy {
   branchId: string;
   name: string;
   actor: string;
+  observer?: string;
+  role?: ObserverRole;
   scopeRootNuid?: string;
   driveWeights: Record<string, number>;
   facts: Record<string, FactValue>;
@@ -189,6 +197,7 @@ function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
 export interface ForkSpeculativeBranchOptions {
   worldId?: string;
   scopeRootNuid?: string;
+  scopeAxes?: readonly ContainmentAxis[];
   maxForkCards?: number;
   queryText?: string;
   seedNuids?: readonly string[];
@@ -201,6 +210,21 @@ export interface ForkSpeculativeBranchOptions {
   overlay?: Readonly<Record<string, number>>;
 }
 
+const STRUCTURAL_SCOPE_AXES = new Set<ContainmentAxis>([
+  'spatial',
+  'compositional',
+  'taxonomic',
+  'scope',
+]);
+
+function inferSwarmObserverRole(observer: string): ObserverRole {
+  const low = String(observer ?? '').trim().toLowerCase();
+  if (low === 'creator' || low.startsWith('creator:')) return 'creator';
+  if (low.startsWith('writing-assistant:')) return 'writing-assistant';
+  if (low.startsWith('vault-assistant:') || low.startsWith('world-assistant:')) return 'vault-assistant';
+  return 'external';
+}
+
 export function forkSpeculativeBranch(
   mainEngine: LoreEngineInstance,
   options: ForkSpeculativeBranchOptions = {},
@@ -209,14 +233,45 @@ export function forkSpeculativeBranch(
   const maxForkCards = Math.max(1, options.maxForkCards ?? 500);
   const sourceWorld = mainEngine.store.getWorld(worldId);
 
+  const hasObserverConstraint = options.observer !== undefined || options.role !== undefined;
+  const obsCtx = hasObserverConstraint
+    ? {
+        observer: options.observer ?? 'external:swarm',
+        role: options.role ?? 'external',
+      }
+    : null;
+  const isPrivileged = !obsCtx || isAuthorUnfilteredRole(obsCtx);
+  const epIdx = !isPrivileged ? buildEpistemicWorldIndex(sourceWorld) : undefined;
+
+  // Enforce Heimdall clearance filtering BEFORE scoping/selection/cloning so sealed Box cards are never copied.
+  const eligibleCards = new Map<string, CoreCardRecord>();
+  for (const card of sourceWorld.cards.values()) {
+    if (!card || card.deleted) continue;
+    if (isPrivileged || !obsCtx) {
+      eligibleCards.set(card.nuid, card);
+    } else {
+      const vis = filterCardForObserver(sourceWorld, card, obsCtx, epIdx);
+      if (vis) eligibleCards.set(vis.nuid, vis);
+    }
+  }
+  const eligibleLinks = isPrivileged
+    ? sourceWorld.links
+    : sourceWorld.links.filter(
+        (l) => !l.isSecret && eligibleCards.has(l.sourceNuid) && eligibleCards.has(l.targetNuid),
+      );
+
   let cards: CoreCardRecord[];
   let links: CoreWorldState['links'];
   let epistemicEvents: CoreWorldState['epistemicEvents'];
   let memories: CoreWorldState['memories'];
 
-  if (options.scopeRootNuid && sourceWorld.cards.has(options.scopeRootNuid)) {
+  if (options.scopeRootNuid && eligibleCards.has(options.scopeRootNuid)) {
+    const scopeAxisSet =
+      options.scopeAxes && options.scopeAxes.length > 0
+        ? new Set<ContainmentAxis>(options.scopeAxes)
+        : STRUCTURAL_SCOPE_AXES;
     const childrenByParent = new Map<string, string[]>();
-    for (const card of sourceWorld.cards.values()) {
+    for (const card of eligibleCards.values()) {
       if (!card.parentPlaceNuid) continue;
       let list = childrenByParent.get(card.parentPlaceNuid);
       if (!list) {
@@ -227,7 +282,7 @@ export function forkSpeculativeBranch(
     }
     const outLinks = new Map<string, CoreWorldState['links']>();
     const inLinks = new Map<string, CoreWorldState['links']>();
-    for (const link of sourceWorld.links) {
+    for (const link of eligibleLinks) {
       let ol = outLinks.get(link.sourceNuid);
       if (!ol) {
         ol = [];
@@ -248,38 +303,45 @@ export function forkSpeculativeBranch(
     while (qHead < queue.length) {
       const cur = queue[qHead];
       qHead += 1;
+      const curCard = eligibleCards.get(cur);
       for (const childId of childrenByParent.get(cur) ?? []) {
-        if (!subtree.has(childId)) {
+        if (!subtree.has(childId) && eligibleCards.has(childId)) {
           subtree.add(childId);
           queue.push(childId);
         }
       }
       for (const link of outLinks.get(cur) ?? []) {
-        const relLow = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
-        if (['contains', 'has_part', 'contains_subtype'].includes(relLow)) {
-          if (!subtree.has(link.targetNuid)) {
-            subtree.add(link.targetNuid);
-            queue.push(link.targetNuid);
-          }
+        const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+        if (!scopeAxisSet.has(axis)) continue;
+        if (link.direction === 'reverse') continue;
+        if (curCard?.parentPlaceNuid === link.targetNuid) continue;
+        if (eligibleCards.has(link.targetNuid) && !subtree.has(link.targetNuid)) {
+          subtree.add(link.targetNuid);
+          queue.push(link.targetNuid);
         }
       }
       for (const link of inLinks.get(cur) ?? []) {
-        const relLow = link.relationshipType.trim().toLowerCase().replace(/[\s-]+/g, '_');
-        if (['located_in', 'inside', 'within', 'in_scope', 'part_of'].includes(relLow)) {
-          if (!subtree.has(link.sourceNuid)) {
-            subtree.add(link.sourceNuid);
-            queue.push(link.sourceNuid);
-          }
+        const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+        if (!scopeAxisSet.has(axis)) continue;
+        if (curCard?.parentPlaceNuid === link.sourceNuid) continue;
+        const allowIncoming =
+          STRUCTURAL_SCOPE_AXES.has(axis) ||
+          link.direction === 'reverse' ||
+          link.direction === 'bidirectional';
+        if (!allowIncoming) continue;
+        if (eligibleCards.has(link.sourceNuid) && !subtree.has(link.sourceNuid)) {
+          subtree.add(link.sourceNuid);
+          queue.push(link.sourceNuid);
         }
       }
     }
     const subtreeCards: CoreCardRecord[] = [];
-    for (const card of sourceWorld.cards.values()) {
+    for (const card of eligibleCards.values()) {
       if (subtree.has(card.nuid)) subtreeCards.push(card);
     }
     const selectedSubtree =
       subtreeCards.length > maxForkCards
-        ? selectTopKDeskNodes(subtreeCards, sourceWorld.links, {
+        ? selectTopKDeskNodes(subtreeCards, eligibleLinks, {
             topK: maxForkCards,
             queryText: options.queryText,
             seedNuids: options.seedNuids ? [options.scopeRootNuid, ...options.seedNuids] : [options.scopeRootNuid],
@@ -291,7 +353,7 @@ export function forkSpeculativeBranch(
         : subtreeCards;
     const includedSubtree = new Set(selectedSubtree.map((c) => c.nuid));
     cards = selectedSubtree.map(cloneCardCopyOnWrite);
-    links = sourceWorld.links
+    links = eligibleLinks
       .filter((l) => includedSubtree.has(l.sourceNuid) && includedSubtree.has(l.targetNuid))
       .map((l) => ({ ...l }));
     epistemicEvents = sourceWorld.epistemicEvents
@@ -301,7 +363,8 @@ export function forkSpeculativeBranch(
       .filter((m) => includedSubtree.has(m.ownerNuid) || (m.subjectNuid !== undefined && includedSubtree.has(m.subjectNuid)))
       .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
   } else {
-    const deskScored = selectTopKDeskNodes(Array.from(sourceWorld.cards.values()), sourceWorld.links, {
+    const eligibleArray = Array.from(eligibleCards.values());
+    const deskScored = selectTopKDeskNodes(eligibleArray, eligibleLinks, {
       topK: maxForkCards,
       queryText: options.queryText,
       seedNuids: options.seedNuids,
@@ -311,7 +374,7 @@ export function forkSpeculativeBranch(
       overlay: options.overlay,
     });
     let pickedCards = deskScored.map((s) => s.card);
-    if (options.seedNuids && options.seedNuids.length > 0 && sourceWorld.cards.size > maxForkCards) {
+    if (options.seedNuids && options.seedNuids.length > 0 && eligibleArray.length > maxForkCards) {
       const csr = buildCsrFromWorld(sourceWorld);
       const fieldSet = createInfluenceFieldSet(csr.nodeCount);
       const sal = computeSalienceAttention(csr, fieldSet, {
@@ -322,7 +385,7 @@ export function forkSpeculativeBranch(
         const pickedSet = new Set(pickedCards.map((c) => c.nuid));
         const salCards: CoreCardRecord[] = [];
         for (const tn of sal.topNodes) {
-          const c = sourceWorld.cards.get(tn.nodeId);
+          const c = eligibleCards.get(tn.nodeId);
           if (c && !c.deleted) salCards.push(c);
         }
         for (const c of pickedCards) {
@@ -334,7 +397,7 @@ export function forkSpeculativeBranch(
     }
     const includedNuids = new Set(pickedCards.map((c) => c.nuid));
     cards = pickedCards.map(cloneCardCopyOnWrite);
-    links = sourceWorld.links
+    links = eligibleLinks
       .filter((l) => includedNuids.has(l.sourceNuid) && includedNuids.has(l.targetNuid))
       .map((l) => ({ ...l }));
     epistemicEvents = sourceWorld.epistemicEvents
@@ -431,8 +494,15 @@ export function validateSwarmBoundaryInvariants(
       const curr = world.cards.get(nuid);
       const prevState = prev?.boundary?.state;
       const currState = curr?.boundary?.state;
-      if (prevState === 'isolated' || currState === 'isolated') {
-        violations.push(`Boundary breach: attempted mutation of isolated node "${nuid}"`);
+      if (
+        prevState === 'isolated' ||
+        currState === 'isolated' ||
+        prevState === 'sealed' ||
+        currState === 'sealed'
+      ) {
+        const breachedState =
+          prevState === 'isolated' || currState === 'isolated' ? 'isolated' : 'sealed';
+        violations.push(`Boundary breach: attempted mutation of ${breachedState} node "${nuid}"`);
       }
     }
   }
@@ -463,14 +533,24 @@ export function deploySubAgent(
     strategy: SubAgentStrategy;
     seed?: number;
     scopeRootNuid?: string;
+    observer?: string;
+    role?: ObserverRole;
   },
 ): SubAgentBranchResult {
   const worldId = options.worldId ?? 'default';
   const seed = options.seed ?? 42;
   const strategy = options.strategy;
   const scopeRootNuid = options.scopeRootNuid ?? strategy.scopeRootNuid;
+  const effectiveObserver = options.observer ?? strategy.observer ?? strategy.actor;
+  const effectiveRole: ObserverRole =
+    options.role ?? strategy.role ?? inferSwarmObserverRole(effectiveObserver);
   const mainWorld = mainEngine.store.getWorld(worldId);
-  const branchEngine = forkSpeculativeBranch(mainEngine, { worldId, scopeRootNuid });
+  const branchEngine = forkSpeculativeBranch(mainEngine, {
+    worldId,
+    scopeRootNuid,
+    observer: effectiveObserver,
+    role: effectiveRole,
+  });
   const branchWorld = branchEngine.store.getWorld(worldId);
 
   // Force Discovery mode inside the isolated sandbox branch so diffs materialize directly on the branch
@@ -483,8 +563,8 @@ export function deploySubAgent(
   const focalCard = branchEngine.queries.card.get({
     worldId,
     nuid: options.focalNuid,
-    observer: strategy.actor,
-    role: 'writing-assistant',
+    observer: effectiveObserver,
+    role: effectiveRole,
   });
   const derived = focalCard
     ? deriveEntityComponentsOnRead(focalCard, {
@@ -773,6 +853,8 @@ export function runSpeculativeSwarm(
     focalNuid: string;
     strategies: readonly SubAgentStrategy[];
     seed?: number;
+    observer?: string;
+    role?: ObserverRole;
   },
 ): SpeculativeSwarmResult {
   const worldId = options.worldId ?? 'default';
@@ -784,6 +866,8 @@ export function runSpeculativeSwarm(
       focalNuid: options.focalNuid,
       strategy,
       seed: options.seed,
+      ...(options.observer ?? strategy.observer ? { observer: options.observer ?? strategy.observer } : {}),
+      ...(options.role ?? strategy.role ? { role: options.role ?? strategy.role } : {}),
     }),
   );
 
@@ -817,6 +901,12 @@ export interface CherryPickResult {
   promotedFields: Record<string, unknown>;
   canonHashBefore: string;
   canonHashAfter: string;
+  rollups?: {
+    nodesProcessed: number;
+    aggregateRiskMilli: number;
+    totalTbdRollup: number;
+    updatedNuids: string[];
+  };
 }
 
 function replayChangesOntoEngine(
@@ -905,6 +995,8 @@ export function cherryPickBranchToCanon(
     adaptCoreParameters?: boolean;
     allowFailedOverride?: boolean;
     batchId?: string;
+    boundaries?: NodeBoundaryTable;
+    topology?: FractalTopologyIndex;
   } = {},
 ): CherryPickResult {
   const worldId = options.worldId ?? 'default';
@@ -950,6 +1042,71 @@ export function cherryPickBranchToCanon(
     appliedChangeCount += 1;
   }
 
+  // Recompute parent Lid rollups (`tbdRollupCount`, `secretTbdRollupCount`, `riskRollupMilli`) after canon promotion.
+  const mainWorld = mainEngine.store.getWorld(worldId);
+  const affectedNuids = new Set<string>([branch.focalNuid]);
+  for (const chg of targetChanges) {
+    for (const cd of chg.cardDiffs) affectedNuids.add(cd.nuid);
+    for (const fd of chg.fieldDiffs) affectedNuids.add(fd.nuid);
+    for (const ld of chg.linkDiffs ?? []) {
+      if (ld.after) {
+        affectedNuids.add(ld.after.sourceNuid);
+        affectedNuids.add(ld.after.targetNuid);
+      }
+      if (ld.before) {
+        affectedNuids.add(ld.before.sourceNuid);
+        affectedNuids.add(ld.before.targetNuid);
+      }
+    }
+  }
+  const queue = Array.from(affectedNuids);
+  let qHead = 0;
+  while (qHead < queue.length && affectedNuids.size < 512) {
+    const cur = queue[qHead];
+    qHead += 1;
+    const curCard = mainWorld.cards.get(cur);
+    if (curCard?.parentPlaceNuid && !affectedNuids.has(curCard.parentPlaceNuid)) {
+      affectedNuids.add(curCard.parentPlaceNuid);
+      queue.push(curCard.parentPlaceNuid);
+    }
+    for (const link of mainWorld.links) {
+      const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+      if (!STRUCTURAL_SCOPE_AXES.has(axis)) continue;
+      if (link.sourceNuid === cur && !affectedNuids.has(link.targetNuid)) {
+        affectedNuids.add(link.targetNuid);
+        queue.push(link.targetNuid);
+      } else if (link.targetNuid === cur && !affectedNuids.has(link.sourceNuid)) {
+        affectedNuids.add(link.sourceNuid);
+        queue.push(link.sourceNuid);
+      }
+    }
+  }
+  const updatedNuids = Array.from(affectedNuids).filter((n) => mainWorld.cards.has(n));
+  const topology = options.topology ?? new FractalTopologyIndex(new CognitiveSymbolTable());
+  const boundaries = options.boundaries ?? new NodeBoundaryTable();
+  const arena = new FactArena({
+    symbols: topology.symbols,
+    initialCapacity: Math.max(64, updatedNuids.length * 2),
+  });
+  const refToNuid = new Map<string, string>();
+  for (const c of mainWorld.cards.values()) {
+    if (!c || c.deleted) continue;
+    refToNuid.set(c.nuid.toLowerCase(), c.nuid);
+    refToNuid.set(String(c.id).toLowerCase(), c.nuid);
+    refToNuid.set(c.title.trim().toLowerCase(), c.nuid);
+  }
+  for (const nuid of updatedNuids) {
+    const c = mainWorld.cards.get(nuid);
+    if (c && !c.deleted) {
+      compileCardLoreScriptToNode(c, { arena, topology, boundaries, refToNuid });
+    }
+  }
+  const affectedLinks = mainWorld.links.filter(
+    (l) => affectedNuids.has(l.sourceNuid) && affectedNuids.has(l.targetNuid),
+  );
+  ingestCoreLinksIntoTopology(affectedLinks, topology);
+  const rollupSummary = propagateContainerRollups(topology, boundaries);
+
   return {
     ok: true,
     batchId,
@@ -958,6 +1115,10 @@ export function cherryPickBranchToCanon(
     promotedFields,
     canonHashBefore,
     canonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+    rollups: {
+      ...rollupSummary,
+      updatedNuids,
+    },
   };
 }
 

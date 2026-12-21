@@ -2,7 +2,14 @@
 // @intent: Assemble salience-ranked, RSP-modulated, sensory-aware, budgeted push-based EvidencePackets (facts, extractive spans, hypotheses, explicit gaps) and verify LM answers against cited packet IDs.
 
 import type { LoreEngineInstance } from '../../api/createEngine';
-import { FactArena } from '../../cognition/arena';
+import { CognitiveSymbolTable, FactArena } from '../../cognition/arena';
+import {
+  FractalTopologyIndex,
+  NodeBoundaryTable,
+  compileCardLoreScriptToNode,
+  ingestCoreLinksIntoTopology,
+  propagateContainerRollups,
+} from '../../cognition/cognitiveNode';
 import {
   buildCsrFromEdgeList,
   computeSalienceAttention,
@@ -27,7 +34,11 @@ import {
   SensorySystem,
   type EntitySensoryProfile,
 } from '../../time/systems/sensorySystem';
-import { filterCardForObserver, type ObserverRole } from '../huginn/chokePoint';
+import {
+  filterCardForObserver,
+  isAuthorUnfilteredRole,
+  type ObserverRole,
+} from '../huginn/chokePoint';
 
 export interface EvidenceFactItem {
   readonly id: string;
@@ -135,20 +146,6 @@ function cardMatchesQuery(card: CoreCardRecord, qLow: string): boolean {
   return false;
 }
 
-function countCardTbd(card: CoreCardRecord): number {
-  let count = 0;
-  const content = card.content ?? '';
-  let idx = content.indexOf('[TBD]');
-  while (idx >= 0) {
-    count += 1;
-    idx = content.indexOf('[TBD]', idx + 5);
-  }
-  for (const val of Object.values(card.fields ?? {})) {
-    if (typeof val === 'string' && val.includes('[TBD')) count += 1;
-  }
-  return count;
-}
-
 /**
  * Builds a compact, salience-ranked, RSP-modulated, sensory-aware EvidencePacket strictly
  * filtered through Heimdall's observer wall within a token budget (default 600 tokens).
@@ -171,6 +168,8 @@ export function buildEvidencePacket(
     readonly entityId?: number;
     readonly epistemicLens?: EpistemicLens;
     readonly sensoryProfile?: EntitySensoryProfile;
+    readonly boundaries?: NodeBoundaryTable;
+    readonly topology?: FractalTopologyIndex;
   } = {},
 ): EvidencePacket {
   const tokenBudget = Math.max(100, Math.min(4000, Math.trunc(options.tokenBudget ?? 600)));
@@ -313,8 +312,45 @@ export function buildEvidencePacket(
     attentionByNuid.set(node.nodeId, node.scoreMilli);
   }
 
-  // 5. Evaluate sensory telemetry & active [TBD] verification trigger.
-  const totalPendingTbd = candidateCards.reduce((acc, c) => acc + countCardTbd(c), 0);
+  // 5. Look up canonical NodeBoundaryTable.tbdRollupCount (masking secret rollups for non-privileged observers).
+  const isPrivileged = isAuthorUnfilteredRole({ observer, role });
+  let boundaryTable = options.boundaries;
+  let topologyIndex = options.topology;
+  if (!boundaryTable || !topologyIndex) {
+    const symbols = new CognitiveSymbolTable();
+    const rollupArena = new FactArena({ symbols, initialCapacity: Math.max(64, world.cards.size * 2) });
+    topologyIndex = new FractalTopologyIndex(symbols);
+    boundaryTable = new NodeBoundaryTable();
+    const refToNuid = new Map<string, string>();
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted) continue;
+      refToNuid.set(c.nuid.toLowerCase(), c.nuid);
+      refToNuid.set(String(c.id).toLowerCase(), c.nuid);
+      refToNuid.set(c.title.trim().toLowerCase(), c.nuid);
+    }
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted) continue;
+      compileCardLoreScriptToNode(c, {
+        arena: rollupArena,
+        topology: topologyIndex,
+        boundaries: boundaryTable,
+        refToNuid,
+      });
+    }
+    ingestCoreLinksIntoTopology(world.links, topologyIndex);
+    propagateContainerRollups(topologyIndex, boundaryTable);
+  }
+  const getVisibleTbdRollup = (nuid: string): number => {
+    const nodeId = topologyIndex!.symbols.getEntityId(nuid);
+    if (nodeId < 0) return 0;
+    const bnd = boundaryTable!.getBoundary(nodeId);
+    return isPrivileged
+      ? bnd.tbdRollupCount
+      : Math.max(0, bnd.tbdRollupCount - bnd.secretTbdRollupCount);
+  };
+
+  // Evaluate sensory telemetry & active [TBD] verification trigger.
+  const totalPendingTbd = candidateCards.reduce((acc, c) => acc + getVisibleTbdRollup(c.nuid), 0);
   const sensoryProfile = options.sensoryProfile ?? SensorySystem.createDefaultProfile(observer);
   const sensoryPrediction = SensorySystem.predictBehavior(
     sensoryProfile,
@@ -329,7 +365,7 @@ export function buildEvidencePacket(
 
   // 6. Score every candidate card in integer [0, 1000] milli and sort deterministically.
   const scoredCandidates = candidateCards.map((card) => {
-    const tbdCount = countCardTbd(card);
+    const tbdCount = getVisibleTbdRollup(card.nuid);
     const degree = degreeByNuid.get(card.nuid) ?? 0;
     const contentLen = (card.content ?? '').trim().length;
     const explicitSalience = extractExplicitSalienceMilli(card);
