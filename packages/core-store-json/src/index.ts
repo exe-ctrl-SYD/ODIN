@@ -4442,3 +4442,10 @@ export type {
   ProofDemoOptions,
   ProofDemoScorecard,
 } from './proofDemo.js';
+export { MyceliumNetwork } from './myceliumNetwork.js';
+export type {
+  MyceliumShardLedgerEntry,
+  MyceliumTransferRecord,
+  MyceliumRebalanceResult,
+  MyceliumNetworkOptions,
+} from './myceliumNetwork.js';
