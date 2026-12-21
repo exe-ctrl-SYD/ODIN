@@ -21,6 +21,11 @@ import {
   unifyAttentionAndRspParameters,
   type MetacognitiveModulationProfile,
 } from '../../cognition/metacognitiveRsp';
+import {
+  evaluateOpticalRefraction,
+  type OpticalRefractionInput,
+  type OpticalRefractionResult,
+} from '../../cognition/optics';
 import { compareCodeUnit } from '../../kernel/fixedMath';
 import { scoreMemorySalience } from '../../llm/index';
 import type { CoreCardRecord } from '../../persistence/store';
@@ -84,6 +89,8 @@ export interface EvidencePacket {
   readonly packetHash: string;
   readonly rspModulation?: MetacognitiveModulationProfile;
   readonly sensoryTelemetry?: EvidenceSensoryTelemetry;
+  readonly optics?: OpticalRefractionResult;
+  readonly opticsFlags?: readonly string[];
 }
 
 export interface StructuredAnswerPayload {
@@ -170,6 +177,7 @@ export function buildEvidencePacket(
     readonly sensoryProfile?: EntitySensoryProfile;
     readonly boundaries?: NodeBoundaryTable;
     readonly topology?: FractalTopologyIndex;
+    readonly opticsInput?: OpticalRefractionInput;
   } = {},
 ): EvidencePacket {
   const tokenBudget = Math.max(100, Math.min(4000, Math.trunc(options.tokenBudget ?? 600)));
@@ -475,6 +483,13 @@ export function buildEvidencePacket(
     actionUtilityModifiers: sensoryPrediction.actionUtilityModifiers,
   };
 
+  const optics = options.opticsInput ? evaluateOpticalRefraction(options.opticsInput) : undefined;
+  const opticsFlags: string[] = [];
+  if (optics && optics.biasFlag !== 'none') {
+    opticsFlags.push(optics.biasFlag);
+    gaps.push(optics.detail);
+  }
+
   const hashInput = `${observer}|${role}|${rspModulation.dominantTag}:${rspModulation.equilibriumStressMilli}|${targetCards
     .map((x) => `${x.card.nuid}:${x.salienceMilli}`)
     .join(',')}|${facts.map((f) => f.line).join(';')}|${spans.map((s) => s.id).join(',')}|${gaps.join(',')}`;
@@ -488,6 +503,7 @@ export function buildEvidencePacket(
     packetHash: fnv1aHex(hashInput),
     rspModulation,
     sensoryTelemetry,
+    ...(optics ? { optics, opticsFlags } : {}),
   };
 }
 

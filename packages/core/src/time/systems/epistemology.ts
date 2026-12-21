@@ -1,6 +1,12 @@
 // @target: /packages/core/src/time/systems/epistemology.ts [new file] | @lang: typescript | @theory: Information Theory
 // @intent: Decouple objective reality from subjective rendering via mathematical sensory lenses across all physical and metaphysical sensory modalities using a 0-5 acuity scale.
 
+import {
+  evaluateOpticalRefraction,
+  type OpticalRefractionInput,
+  type OpticalRefractionResult,
+  type OpticsBiasFlag,
+} from '../../cognition/optics';
 import type { ObserverRole } from '../../knowledge/huginn/chokePoint';
 import { TAG_CATALOG_MAP } from '../../tags/tagRegistry';
 import type { SensoryChannel } from '../../tags/tagSpec';
@@ -25,6 +31,8 @@ export interface EpistemicChannelVisibilityResult {
   readonly clarityMilli: number;
   readonly degraded: boolean;
   readonly requiresVerification: boolean;
+  readonly optics?: OpticalRefractionResult;
+  readonly biasFlag?: OpticsBiasFlag;
 }
 
 export type LensType =
@@ -180,6 +188,7 @@ export function evaluateEpistemicChannelVisibility(
   lens: EpistemicLens,
   channel: EpistemicChannel,
   requiredAcuityMilli = 500,
+  opticsInput?: OpticalRefractionInput,
 ): EpistemicChannelVisibilityResult {
   const req = Math.max(1, clampEpistemicMilli(requiredAcuityMilli));
   const acuityMilli = clampEpistemicMilli(
@@ -189,7 +198,14 @@ export function evaluateEpistemicChannelVisibility(
   const visible = channel === 'sealed' ? acuityMilli >= Math.max(500, req) : acuityMilli >= 200;
   const clarityMilli = visible ? clampEpistemicMilli(Math.floor((acuityMilli * 1000) / Math.max(req, 1000))) : 0;
   const degraded = visible && acuityMilli < req;
-  const requiresVerification = !visible || degraded || channel === 'hearsay' || channel === 'inferred';
+  const optics = opticsInput ? evaluateOpticalRefraction(opticsInput) : undefined;
+  const biasFlag = optics?.biasFlag;
+  const requiresVerification =
+    !visible ||
+    degraded ||
+    channel === 'hearsay' ||
+    channel === 'inferred' ||
+    Boolean(optics && optics.biasFlag !== 'none');
   return {
     channel,
     visible,
@@ -197,6 +213,7 @@ export function evaluateEpistemicChannelVisibility(
     clarityMilli,
     degraded,
     requiresVerification,
+    ...(optics ? { optics, biasFlag } : {}),
   };
 }
 

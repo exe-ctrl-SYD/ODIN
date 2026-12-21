@@ -3,6 +3,12 @@
 
 import { compareCodeUnit, isTbdSentinel } from '../kernel/fixedMath';
 import {
+  evaluateOpticalRefraction,
+  type OpticalRefractionInput,
+  type OpticalRefractionResult,
+  type OpticsBiasFlag,
+} from './optics';
+import {
   buildEpistemicWorldIndex,
   filterCardForObserver,
   type ObserverRole,
@@ -620,14 +626,24 @@ export function evaluateEverydayBoxLidAccess(
   world: CoreWorldState,
   card: CoreCardRecord,
   presetId: EverydayHeimdallPresetId,
+  opticsInput?: OpticalRefractionInput,
 ): {
   readonly allowed: boolean;
   readonly reason: string;
   readonly card: CoreCardRecord | null;
+  readonly optics?: OpticalRefractionResult;
+  readonly opticsFlag?: OpticsBiasFlag;
 } {
+  const optics = opticsInput ? evaluateOpticalRefraction(opticsInput) : undefined;
+  const withOptics = (res: {
+    readonly allowed: boolean;
+    readonly reason: string;
+    readonly card: CoreCardRecord | null;
+  }) => (optics ? { ...res, optics, opticsFlag: optics.biasFlag } : res);
+
   const preset = EVERYDAY_HEIMDALL_PRESETS[presetId];
   if (!preset || card.deleted) {
-    return { allowed: false, reason: 'missing_or_deleted', card: null };
+    return withOptics({ allowed: false, reason: 'missing_or_deleted', card: null });
   }
 
   const bState = card.boundary?.state ?? 'open';
@@ -637,44 +653,44 @@ export function evaluateEverydayBoxLidAccess(
 
   // Hard fail-closed: isolated cards are denied to ALL 4 everyday presets (zero omniscient bypass)
   if (bState === 'isolated') {
-    return { allowed: false, reason: 'isolated_denied_no_omniscient_bypass', card: null };
+    return withOptics({ allowed: false, reason: 'isolated_denied_no_omniscient_bypass', card: null });
   }
 
   // Author-only cards are denied to all everyday presets (including self)
   if (clearance === 'author-only') {
-    return { allowed: false, reason: 'author_only_denied', card: null };
+    return withOptics({ allowed: false, reason: 'author_only_denied', card: null });
   }
 
   if (bState === 'sealed' || clearance === 'hidden') {
     if (!preset.allowSelfPrivate || !isSelfPrivate) {
-      return { allowed: false, reason: 'sealed_or_hidden_denied', card: null };
+      return withOptics({ allowed: false, reason: 'sealed_or_hidden_denied', card: null });
     }
-    return {
+    return withOptics({
       allowed: true,
       reason: 'self_private_allowed_with_redaction',
       card: stripRestrictedFieldsForPreset(card, preset),
-    };
+    });
   }
 
   if (presetId === 'guest') {
     if (clearance !== 'public' || isSelfPrivate || tags.has('household') || tags.has('work')) {
-      return { allowed: false, reason: 'guest_public_only', card: null };
+      return withOptics({ allowed: false, reason: 'guest_public_only', card: null });
     }
   } else if (presetId === 'household') {
     const isWorkOnly = (tags.has('work') || tags.has('project')) && !tags.has('household_shared') && !tags.has('public');
     if (isSelfPrivate || isWorkOnly) {
-      return { allowed: false, reason: 'household_scope_denied', card: null };
+      return withOptics({ allowed: false, reason: 'household_scope_denied', card: null });
     }
     if (clearance === 'known-to-related' && !tags.has('household') && !tags.has('household_shared')) {
-      return { allowed: false, reason: 'household_missing_scope_tag', card: null };
+      return withOptics({ allowed: false, reason: 'household_missing_scope_tag', card: null });
     }
   } else if (presetId === 'work') {
     const isHouseholdOnly = (tags.has('household') || tags.has('household_shared')) && !tags.has('work') && !tags.has('public');
     if (isSelfPrivate || isHouseholdOnly) {
-      return { allowed: false, reason: 'work_scope_denied', card: null };
+      return withOptics({ allowed: false, reason: 'work_scope_denied', card: null });
     }
     if (clearance === 'known-to-related' && !tags.has('work') && !tags.has('project')) {
-      return { allowed: false, reason: 'work_missing_scope_tag', card: null };
+      return withOptics({ allowed: false, reason: 'work_missing_scope_tag', card: null });
     }
   }
 
@@ -685,10 +701,10 @@ export function evaluateEverydayBoxLidAccess(
       role: preset.observerRole,
     });
     if (coreVis) {
-      return { allowed: true, reason: 'allowed_public', card: stripRestrictedFieldsForPreset(coreVis, preset) };
+      return withOptics({ allowed: true, reason: 'allowed_public', card: stripRestrictedFieldsForPreset(coreVis, preset) });
     }
   }
-  return { allowed: true, reason: `allowed_${presetId}`, card: sanitized };
+  return withOptics({ allowed: true, reason: `allowed_${presetId}`, card: sanitized });
 }
 
 export function filterWorldForEverydayPreset(

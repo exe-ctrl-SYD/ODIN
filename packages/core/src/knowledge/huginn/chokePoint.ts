@@ -4,6 +4,12 @@
 import { CATALOG_V2 } from '../../cards/componentRegistry';
 import { isShadowTemplate, isShadowTemplateFieldKey } from '../../cards/templateRegistry';
 import { classifyEdgeVerbToAxis, type FractalTopologyIndex, type NodeBoundaryTable } from '../../cognition/cognitiveNode';
+import {
+  evaluateOpticalRefraction,
+  type OpticalRefractionInput,
+  type OpticalRefractionResult,
+  type OpticsBiasFlag,
+} from '../../cognition/optics';
 import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
 import type {
   ContainmentAxis,
@@ -63,6 +69,8 @@ export interface ReadObserverContext {
   /** True when `writing-assistant` acts directly on behalf of the creator. Defaults to true for `writing-assistant`. */
   actingForCreator?: boolean;
   purpose?: ContextPurpose;
+  /** Optional Phase 7C Optics refraction probe attaching `[BIAS]` / `[BIAS/TIR]` metadata without loosening access. */
+  opticsInput?: OpticalRefractionInput;
 }
 
 export type EpistemicAccessLevel = 'none' | 'public' | 'known-to-related' | 'hidden' | 'self' | 'author';
@@ -72,6 +80,21 @@ export interface EpistemicAccessEvaluation {
   level: EpistemicAccessLevel;
   revealedFields: Set<string>;
   sources: string[];
+  optics?: OpticalRefractionResult;
+  opticsFlag?: OpticsBiasFlag;
+}
+
+function attachOpticsMetadata(
+  evaluation: EpistemicAccessEvaluation,
+  opticsInput?: OpticalRefractionInput,
+): EpistemicAccessEvaluation {
+  if (!opticsInput) return evaluation;
+  const optics = evaluateOpticalRefraction(opticsInput);
+  return {
+    ...evaluation,
+    optics,
+    opticsFlag: optics.biasFlag,
+  };
 }
 
 function normId(id: string | number | null | undefined): string {
@@ -364,7 +387,10 @@ export function evaluateEpistemicAccess(
   }
 
   if (isAuthorUnfilteredRole(ctx)) {
-    return { allowed: true, level: 'author', revealedFields: new Set(['*']), sources: ['author_role'] };
+    return attachOpticsMetadata(
+      { allowed: true, level: 'author', revealedFields: new Set(['*']), sources: ['author_role'] },
+      ctx.opticsInput,
+    );
   }
 
   const observerCard = findCardByObserverRef(world, ctx.observer, index);
@@ -378,7 +404,10 @@ export function evaluateEpistemicAccess(
       observerNuidNorm === subjectIdNorm ||
       normId(ctx.observer) === normId(subjectCard.title))
   ) {
-    return { allowed: true, level: 'self', revealedFields: new Set(['*']), sources: ['self_implicit'] };
+    return attachOpticsMetadata(
+      { allowed: true, level: 'self', revealedFields: new Set(['*']), sources: ['self_implicit'] },
+      ctx.opticsInput,
+    );
   }
 
   const candidateEvents = getCandidateEventsForSubject(world, subjectCard, index);
@@ -416,12 +445,15 @@ export function evaluateEpistemicAccess(
     });
 
     if (!isCoLocatedInsideAllSealed && !hasDirectEpistemicReveal) {
-      return {
-        allowed: false,
-        level: 'none',
-        revealedFields: new Set(),
-        sources: ['blocked_by_sealed_ancestor'],
-      };
+      return attachOpticsMetadata(
+        {
+          allowed: false,
+          level: 'none',
+          revealedFields: new Set(),
+          sources: ['blocked_by_sealed_ancestor'],
+        },
+        ctx.opticsInput,
+      );
     }
   }
 
@@ -560,12 +592,15 @@ export function evaluateEpistemicAccess(
     }
   }
 
-  return {
-    allowed: highestLevel !== 'none' || revealedFields.size > 0,
-    level: highestLevel,
-    revealedFields,
-    sources,
-  };
+  return attachOpticsMetadata(
+    {
+      allowed: highestLevel !== 'none' || revealedFields.size > 0,
+      level: highestLevel,
+      revealedFields,
+      sources,
+    },
+    ctx.opticsInput,
+  );
 }
 
 /**
