@@ -83,6 +83,7 @@
     "./sim/rsp/types": "./src/sim/rsp/types.ts",
     "./sim/rsp/elementCatalog": "./src/sim/rsp/elementCatalog.ts",
     "./sim/rsp/rspKineticsEngine": "./src/sim/rsp/rspKineticsEngine.ts",
+    "./sim/planetary": "./src/sim/planetary/index.ts",
     "./time": "./src/time/index.ts",
     "./time/types": "./src/time/types.ts",
     "./time/eventBus": "./src/time/eventBus.ts",
