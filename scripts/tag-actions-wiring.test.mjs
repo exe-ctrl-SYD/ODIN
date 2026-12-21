@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
   buildVaultCardAffordanceRegistry,
@@ -427,7 +428,7 @@ test('Observatory HTTP endpoints: /api/tags/behaviors, /api/ops/execute, /api/ym
     assert.equal(chatRes.json.answerVerification.ok, true);
 
     // 6. Static Observatory UI parity checks in apps/observatory/app.js
-    const appJsPath = path.resolve(import.meta.dirname, '../apps/observatory/app.js');
+    const appJsPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../apps/observatory/app.js');
     const appJs = fs.readFileSync(appJsPath, 'utf8');
     assert.ok(!/\bt\.mood\b/.test(appJs), 'Stale t.mood reference found in app.js');
     assert.ok(!/\bt\.kind\b/.test(appJs), 'Stale t.kind reference found in app.js');

@@ -56,6 +56,12 @@ import {
   type WeightChangeEvent,
 } from '@workspace/core';
 import {
+  CartridgeConsole,
+  SealShardedRomReader,
+  VaultDeltaOverlay,
+  allowedShardsForRole,
+} from '@workspace/core-store-json';
+import {
   synthesizeGroundedResponse,
   type NeuroCognitiveGraphWalkResult,
 } from '@workspace/linguistics';
@@ -194,6 +200,207 @@ function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
  * Uses shallow copy-on-write card overlays to stay strictly under the 96 MB heap cap.
  * When `scopeRootNuid` is provided, clones only the container root and its descendants + internal edges/events/memories.
  */
+export interface AttachedCartridgeConsoleMeta {
+  readonly console: CartridgeConsole;
+  readonly cartridgeId?: string;
+  readonly romDir?: string;
+}
+
+export interface ForkOverlayHandle {
+  readonly overlay: VaultDeltaOverlay;
+  readonly romReader: SealShardedRomReader | null;
+  readonly mode: 'delta-overlay' | 'in-memory';
+  readonly openedShards: readonly string[];
+  close: () => void;
+}
+
+const ATTACHED_CARTRIDGE_CONSOLES = new WeakMap<LoreEngineInstance, AttachedCartridgeConsoleMeta>();
+const FORK_OVERLAY_HANDLES = new WeakMap<LoreEngineInstance, ForkOverlayHandle>();
+let forkSeqCounter = 0;
+
+export function attachCartridgeConsoleToEngine(
+  engine: LoreEngineInstance,
+  cartridgeConsole: CartridgeConsole,
+  options: { readonly cartridgeId?: string; readonly romDir?: string } = {},
+): void {
+  ATTACHED_CARTRIDGE_CONSOLES.set(engine, {
+    console: cartridgeConsole,
+    cartridgeId: options.cartridgeId,
+    romDir: options.romDir,
+  });
+}
+
+export function detachCartridgeConsoleFromEngine(engine: LoreEngineInstance): boolean {
+  return ATTACHED_CARTRIDGE_CONSOLES.delete(engine);
+}
+
+export function getAttachedCartridgeConsole(
+  engine: LoreEngineInstance,
+): AttachedCartridgeConsoleMeta | null {
+  return ATTACHED_CARTRIDGE_CONSOLES.get(engine) ?? null;
+}
+
+export function getForkOverlayHandle(branchEngine: LoreEngineInstance): ForkOverlayHandle | null {
+  return FORK_OVERLAY_HANDLES.get(branchEngine) ?? null;
+}
+
+export function disposeForkBranch(branchEngine: LoreEngineInstance | null | undefined): void {
+  if (!branchEngine) return;
+  const handle = FORK_OVERLAY_HANDLES.get(branchEngine);
+  if (handle) {
+    FORK_OVERLAY_HANDLES.delete(branchEngine);
+    handle.close();
+  }
+}
+
+class DeltaOverlayCardMap extends Map<string, CoreCardRecord> {
+  private readonly forkOverlay: VaultDeltaOverlay;
+  private readonly baseCards: ReadonlyMap<string, CoreCardRecord> | null;
+  private readonly allowedNuids: ReadonlySet<string> | null;
+  private readonly filterFn: ((card: CoreCardRecord) => CoreCardRecord | null) | null;
+  private readonly localNuids = new Set<string>();
+  private cleared = false;
+
+  public constructor(options: {
+    forkOverlay: VaultDeltaOverlay;
+    baseCards?: ReadonlyMap<string, CoreCardRecord> | null;
+    allowedNuids?: ReadonlySet<string> | null;
+    filterFn?: ((card: CoreCardRecord) => CoreCardRecord | null) | null;
+  }) {
+    super();
+    this.forkOverlay = options.forkOverlay;
+    this.baseCards = options.baseCards ?? null;
+    this.allowedNuids = options.allowedNuids ?? null;
+    this.filterFn = options.filterFn ?? null;
+  }
+
+  private readRaw(nuid: string): CoreCardRecord | undefined {
+    if (this.cleared && !this.localNuids.has(nuid)) return undefined;
+    if (this.forkOverlay.isDeleted(nuid)) return undefined;
+    const localEdit = this.forkOverlay.getLocalEdit(nuid);
+    if (localEdit) return localEdit;
+    if (this.allowedNuids && !this.allowedNuids.has(nuid) && !this.localNuids.has(nuid)) {
+      return undefined;
+    }
+    const fromOverlay = this.forkOverlay.getCard(nuid);
+    if (fromOverlay) return fromOverlay;
+    return this.baseCards?.get(nuid);
+  }
+
+  public override get(nuid: string): CoreCardRecord | undefined {
+    const raw = this.readRaw(nuid);
+    if (!raw) return undefined;
+    if (!this.filterFn) return raw;
+    if (this.forkOverlay.hasLocalEdit(nuid)) return raw;
+    return this.filterFn(raw) ?? undefined;
+  }
+
+  public override has(nuid: string): boolean {
+    if (this.cleared && !this.localNuids.has(nuid)) return false;
+    if (this.forkOverlay.isDeleted(nuid)) return false;
+    if (this.forkOverlay.hasLocalEdit(nuid)) return true;
+    if (this.allowedNuids && !this.allowedNuids.has(nuid) && !this.localNuids.has(nuid)) {
+      return false;
+    }
+    if (this.filterFn) {
+      return this.get(nuid) !== undefined;
+    }
+    return this.forkOverlay.hasCard(nuid) || Boolean(this.baseCards?.has(nuid));
+  }
+
+  public override set(nuid: string, value: CoreCardRecord): this {
+    this.localNuids.add(nuid);
+    this.forkOverlay.putCard(value);
+    return this;
+  }
+
+  public override delete(nuid: string): boolean {
+    const existed = this.has(nuid);
+    this.localNuids.delete(nuid);
+    if (!this.cleared) {
+      this.forkOverlay.deleteCard(nuid);
+    }
+    return existed;
+  }
+
+  public override clear(): void {
+    this.cleared = true;
+    this.localNuids.clear();
+  }
+
+  private collectVisibleEntries(): Array<[string, CoreCardRecord]> {
+    const candidateKeys = new Set<string>();
+    if (!this.cleared) {
+      for (const nuid of this.forkOverlay.listVisibleNuids()) {
+        if (!this.allowedNuids || this.allowedNuids.has(nuid)) {
+          candidateKeys.add(nuid);
+        }
+      }
+      if (this.baseCards) {
+        for (const nuid of this.baseCards.keys()) {
+          if (!this.allowedNuids || this.allowedNuids.has(nuid)) {
+            candidateKeys.add(nuid);
+          }
+        }
+      }
+    }
+    for (const nuid of this.localNuids) candidateKeys.add(nuid);
+
+    const out: Array<[string, CoreCardRecord]> = [];
+    for (const nuid of candidateKeys) {
+      const card = this.get(nuid);
+      if (card) out.push([nuid, card]);
+    }
+    return out;
+  }
+
+  public override get size(): number {
+    if (!this.filterFn) {
+      if (this.cleared) return this.localNuids.size;
+      const keys = new Set<string>();
+      for (const nuid of this.forkOverlay.listVisibleNuids()) {
+        if (!this.allowedNuids || this.allowedNuids.has(nuid)) keys.add(nuid);
+      }
+      if (this.baseCards) {
+        for (const nuid of this.baseCards.keys()) {
+          if (!this.allowedNuids || this.allowedNuids.has(nuid)) keys.add(nuid);
+        }
+      }
+      for (const nuid of this.localNuids) keys.add(nuid);
+      for (const nuid of Array.from(keys)) {
+        if (this.forkOverlay.isDeleted(nuid) && !this.localNuids.has(nuid)) keys.delete(nuid);
+      }
+      return keys.size;
+    }
+    return this.collectVisibleEntries().length;
+  }
+
+  public override *keys(): MapIterator<string> {
+    for (const [k] of this.collectVisibleEntries()) yield k;
+  }
+
+  public override *values(): MapIterator<CoreCardRecord> {
+    for (const [, v] of this.collectVisibleEntries()) yield v;
+  }
+
+  public override *entries(): MapIterator<[string, CoreCardRecord]> {
+    for (const entry of this.collectVisibleEntries()) yield entry;
+  }
+
+  public override [Symbol.iterator](): MapIterator<[string, CoreCardRecord]> {
+    return this.entries();
+  }
+
+  public override forEach(
+    callbackfn: (value: CoreCardRecord, key: string, map: Map<string, CoreCardRecord>) => void,
+    thisArg?: unknown,
+  ): void {
+    for (const [k, v] of this.collectVisibleEntries()) {
+      callbackfn.call(thisArg, v, k, this);
+    }
+  }
+}
+
 export interface ForkSpeculativeBranchOptions {
   worldId?: string;
   scopeRootNuid?: string;
@@ -208,6 +415,12 @@ export interface ForkSpeculativeBranchOptions {
     'equilibriumStressMilli' | 'mctsExplorationMilli' | 'shouldSuppressLowPriorityTbd'
   >;
   overlay?: Readonly<Record<string, number>>;
+  cartridgeConsole?: CartridgeConsole;
+  romReader?: SealShardedRomReader;
+  deltaOverlay?: VaultDeltaOverlay;
+  romDir?: string;
+  cartridgeId?: string;
+  forkId?: string;
 }
 
 const STRUCTURAL_SCOPE_AXES = new Set<ContainmentAxis>([
@@ -241,6 +454,231 @@ export function forkSpeculativeBranch(
       }
     : null;
   const isPrivileged = !obsCtx || isAuthorUnfilteredRole(obsCtx);
+  const effectiveRole: ObserverRole =
+    options.role ?? (options.observer ? inferSwarmObserverRole(options.observer) : 'creator');
+
+  const attached = getAttachedCartridgeConsole(mainEngine);
+  const hasRomBacking = Boolean(
+    options.deltaOverlay ||
+      options.cartridgeConsole ||
+      options.romReader ||
+      options.romDir ||
+      attached,
+  );
+
+  if (hasRomBacking) {
+    forkSeqCounter += 1;
+    const forkId = options.forkId ?? `valk-fork-${forkSeqCounter}`;
+    let ownedReader: SealShardedRomReader | null = null;
+    let romReader: SealShardedRomReader | null = null;
+    let forkOverlay: VaultDeltaOverlay;
+
+    if (options.deltaOverlay) {
+      const parentReader = options.deltaOverlay.romReader;
+      if (parentReader) {
+        const allowedSet = new Set(allowedShardsForRole(effectiveRole));
+        const isSubset = parentReader.getOpenedShards().every((s) => allowedSet.has(s));
+        if (!isSubset) {
+          ownedReader = new SealShardedRomReader(parentReader.romDir, effectiveRole);
+          romReader = ownedReader;
+          forkOverlay = new VaultDeltaOverlay({
+            id: forkId,
+            parent: options.deltaOverlay,
+            romReader: ownedReader,
+          });
+        } else {
+          romReader = parentReader;
+          forkOverlay = options.deltaOverlay.fork(forkId);
+        }
+      } else {
+        forkOverlay = options.deltaOverlay.fork(forkId);
+      }
+    } else if (options.cartridgeConsole || attached) {
+      const targetConsole = options.cartridgeConsole ?? attached!.console;
+      const targetCartridgeId = options.cartridgeId ?? attached?.cartridgeId;
+      const opened = targetConsole.openRoleScopedValkyrieFork(forkId, effectiveRole, targetCartridgeId);
+      forkOverlay = opened.overlay;
+      ownedReader = opened.ownedReader;
+      romReader = forkOverlay.romReader;
+    } else if (options.romReader) {
+      const allowedSet = new Set(allowedShardsForRole(effectiveRole));
+      const isSubset = options.romReader.getOpenedShards().every((s) => allowedSet.has(s));
+      if (!isSubset) {
+        ownedReader = new SealShardedRomReader(options.romReader.romDir, effectiveRole);
+        romReader = ownedReader;
+      } else {
+        romReader = options.romReader;
+      }
+      forkOverlay = new VaultDeltaOverlay({ id: forkId, romReader });
+    } else {
+      ownedReader = new SealShardedRomReader(options.romDir!, effectiveRole);
+      romReader = ownedReader;
+      forkOverlay = new VaultDeltaOverlay({ id: forkId, romReader: ownedReader });
+    }
+
+    const epIdx = !isPrivileged ? buildEpistemicWorldIndex(sourceWorld) : undefined;
+    const filterFn =
+      !isPrivileged && obsCtx
+        ? (card: CoreCardRecord): CoreCardRecord | null =>
+            filterCardForObserver(sourceWorld, card, obsCtx, epIdx)
+        : null;
+
+    // Zero-copy base map: store ONLY non-ROM cards (never deep-copy ROM shards or sealed base cards)
+    const baseCards = new Map<string, CoreCardRecord>();
+    for (const card of sourceWorld.cards.values()) {
+      if (!card || card.deleted) continue;
+      if (romReader && romReader.hasNuid(card.nuid)) continue;
+      if (filterFn) {
+        const vis = filterFn(card);
+        if (vis) baseCards.set(vis.nuid, vis);
+      } else {
+        baseCards.set(card.nuid, card);
+      }
+    }
+
+    let allowedNuids: ReadonlySet<string> | null = null;
+    if (options.scopeRootNuid) {
+      const scopeAxisSet =
+        options.scopeAxes && options.scopeAxes.length > 0
+          ? new Set<ContainmentAxis>(options.scopeAxes)
+          : STRUCTURAL_SCOPE_AXES;
+      const scopeEligible = new Set<string>();
+      for (const nuid of forkOverlay.listVisibleNuids()) scopeEligible.add(nuid);
+      for (const nuid of baseCards.keys()) scopeEligible.add(nuid);
+
+      if (scopeEligible.has(options.scopeRootNuid)) {
+        const subtree = new Set<string>([options.scopeRootNuid]);
+        const queue: string[] = [options.scopeRootNuid];
+        const outLinks = new Map<string, CoreWorldState['links']>();
+        const inLinks = new Map<string, CoreWorldState['links']>();
+        for (const link of sourceWorld.links) {
+          if (!isPrivileged && link.isSecret) continue;
+          let ol = outLinks.get(link.sourceNuid);
+          if (!ol) {
+            ol = [];
+            outLinks.set(link.sourceNuid, ol);
+          }
+          ol.push(link);
+          let il = inLinks.get(link.targetNuid);
+          if (!il) {
+            il = [];
+            inLinks.set(link.targetNuid, il);
+          }
+          il.push(link);
+        }
+        let qHead = 0;
+        while (qHead < queue.length && subtree.size < maxForkCards) {
+          const cur = queue[qHead];
+          qHead += 1;
+          for (const link of outLinks.get(cur) ?? []) {
+            const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+            if (!scopeAxisSet.has(axis) || link.direction === 'reverse') continue;
+            if (scopeEligible.has(link.targetNuid) && !subtree.has(link.targetNuid)) {
+              subtree.add(link.targetNuid);
+              queue.push(link.targetNuid);
+            }
+          }
+          for (const link of inLinks.get(cur) ?? []) {
+            const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+            if (!scopeAxisSet.has(axis)) continue;
+            const allowIncoming =
+              STRUCTURAL_SCOPE_AXES.has(axis) ||
+              link.direction === 'reverse' ||
+              link.direction === 'bidirectional';
+            if (!allowIncoming) continue;
+            if (scopeEligible.has(link.sourceNuid) && !subtree.has(link.sourceNuid)) {
+              subtree.add(link.sourceNuid);
+              queue.push(link.sourceNuid);
+            }
+          }
+        }
+        allowedNuids = subtree;
+      }
+    }
+
+    const overlayCards = new DeltaOverlayCardMap({
+      forkOverlay,
+      baseCards,
+      allowedNuids,
+      filterFn,
+    });
+
+    const visibleForEdges = (nuid: string): boolean => {
+      if (allowedNuids && !allowedNuids.has(nuid)) return false;
+      if (isPrivileged) return overlayCards.has(nuid);
+      return overlayCards.has(nuid);
+    };
+
+    const overlayLinks = (
+      isPrivileged ? sourceWorld.links : sourceWorld.links.filter((l) => !l.isSecret)
+    )
+      .filter((l) => visibleForEdges(l.sourceNuid) && visibleForEdges(l.targetNuid))
+      .map((l) => ({ ...l }));
+    const overlayEvents = sourceWorld.epistemicEvents
+      .filter((e) => visibleForEdges(e.subjectNuid))
+      .map((e) => clonePlainValue(e));
+    const overlayMemories = sourceWorld.memories
+      .filter(
+        (m) =>
+          visibleForEdges(m.ownerNuid) ||
+          (m.subjectNuid !== undefined && visibleForEdges(m.subjectNuid)),
+      )
+      .map((m) => ({ ...m, sourceFacts: [...m.sourceFacts] }));
+
+    const branchStore = createInMemoryStore({
+      [worldId]: {
+        settings: {
+          ...sourceWorld.settings,
+          markSet: [...sourceWorld.settings.markSet],
+          retiredNuids: [...sourceWorld.settings.retiredNuids],
+        },
+        tick: sourceWorld.tick,
+        cards: [],
+        links: overlayLinks,
+        epistemicEvents: overlayEvents,
+        memories: overlayMemories,
+      },
+    });
+    const branchWorld = branchStore.getWorld(worldId);
+    branchWorld.cards = overlayCards;
+    for (const [k, v] of sourceWorld.intents.entries()) {
+      branchWorld.intents.set(k, clonePlainValue(v));
+    }
+    for (const [k, v] of sourceWorld.personas.entries()) {
+      branchWorld.personas.set(k, clonePlainValue(v));
+    }
+    for (const [k, v] of sourceWorld.nuidAliases.entries()) {
+      branchWorld.nuidAliases.set(k, { ...v });
+    }
+    if (sourceWorld.actions && branchWorld.actions) {
+      for (const [k, v] of sourceWorld.actions.entries()) {
+        branchWorld.actions.set(k, clonePlainValue(v));
+      }
+    }
+    for (const [k, v] of sourceWorld.runtimeTrackers.entries()) {
+      branchWorld.runtimeTrackers.set(k, structuredClone(v));
+    }
+    for (const [k, v] of sourceWorld.scheduledEvents.entries()) {
+      branchWorld.scheduledEvents.set(k, { ...v });
+    }
+    branchWorld.runtimeState = structuredClone(sourceWorld.runtimeState);
+
+    const branchEngine = createEngine({ store: branchStore });
+    let closed = false;
+    FORK_OVERLAY_HANDLES.set(branchEngine, {
+      overlay: forkOverlay,
+      romReader,
+      mode: 'delta-overlay',
+      openedShards: romReader ? romReader.getOpenedShards() : [],
+      close: () => {
+        if (closed) return;
+        closed = true;
+        if (ownedReader) ownedReader.close();
+      },
+    });
+    return branchEngine;
+  }
+
   const epIdx = !isPrivileged ? buildEpistemicWorldIndex(sourceWorld) : undefined;
 
   // Enforce Heimdall clearance filtering BEFORE scoping/selection/cloning so sealed Box cards are never copied.
@@ -2118,10 +2556,12 @@ export function runValkyrieFork(
       }
     };
     wipeEngineWorld(forkEngine);
+    disposeForkBranch(forkEngine);
     forkEngine = null;
     for (const r of rounds) {
       for (const b of r.swarm.branches) {
         wipeEngineWorld(b.branchEngine);
+        disposeForkBranch(b.branchEngine);
       }
     }
     worked.length = 0;

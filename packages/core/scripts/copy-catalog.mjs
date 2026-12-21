@@ -60,7 +60,7 @@ const lazyTemplatesPlugin = {
       path: args.path,
       external: true,
     }));
-    build.onResolve({ filter: /lore-templates[/\\]templates\.json$/ }, () => ({
+    build.onResolve({ filter: /lore-templates[/\\]lazyLoader(?:\.ts)?$/ }, () => ({
       path: 'odin:lazy-templates-json',
       namespace: 'odin-lazy-templates',
     }));

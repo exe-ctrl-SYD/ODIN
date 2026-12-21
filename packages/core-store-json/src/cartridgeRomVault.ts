@@ -428,6 +428,10 @@ export class SealShardedRomReader {
     return Array.from(this.chunkIndex.keys()).sort(compareCodeUnit);
   }
 
+  public hasNuid(nuid: string): boolean {
+    return !this.closed && this.nuidIndex.has(nuid);
+  }
+
   public readCardByNuid(nuid: string): CoreCardRecord | null {
     if (this.closed) return null;
     const hit = this.nuidIndex.get(nuid);
@@ -553,12 +557,75 @@ export class VaultDeltaOverlay {
     this.appendWal({ op: 'delete', nuid, seq: this.seq });
   }
 
+  private getDeltaOnlyCard(nuid: string): CoreCardRecord | null {
+    if (this.deleted.has(nuid)) return null;
+    const local = this.edits.get(nuid);
+    if (local) return local;
+    return this.parent ? this.parent.getDeltaOnlyCard(nuid) : null;
+  }
+
+  private hasDeltaOnlyCard(nuid: string): boolean {
+    if (this.deleted.has(nuid)) return false;
+    if (this.edits.has(nuid)) return true;
+    return this.parent ? this.parent.hasDeltaOnlyCard(nuid) : false;
+  }
+
   public getCard(nuid: string): CoreCardRecord | null {
     if (this.deleted.has(nuid)) return null;
     const local = this.edits.get(nuid);
     if (local) return local;
-    if (this.parent) return this.parent.getCard(nuid);
+    if (this.parent) {
+      const parentHasDifferentReader =
+        Boolean(this.romReader && this.parent.romReader && this.parent.romReader !== this.romReader);
+      const fromParent = parentHasDifferentReader
+        ? this.parent.getDeltaOnlyCard(nuid)
+        : this.parent.getCard(nuid);
+      if (fromParent !== null) return fromParent;
+      if (this.parent.isDeleted(nuid)) return null;
+    }
     return this.romReader ? this.romReader.readCardByNuid(nuid) : null;
+  }
+
+  public isDeleted(nuid: string): boolean {
+    if (this.deleted.has(nuid)) return true;
+    if (this.edits.has(nuid)) return false;
+    return this.parent ? this.parent.isDeleted(nuid) : false;
+  }
+
+  public hasLocalEdit(nuid: string): boolean {
+    return this.edits.has(nuid);
+  }
+
+  public getLocalEdit(nuid: string): CoreCardRecord | undefined {
+    return this.edits.get(nuid);
+  }
+
+  public hasCard(nuid: string): boolean {
+    if (this.deleted.has(nuid)) return false;
+    if (this.edits.has(nuid)) return true;
+    if (this.parent) {
+      if (this.parent.isDeleted(nuid)) return false;
+      const parentHasDifferentReader =
+        Boolean(this.romReader && this.parent.romReader && this.parent.romReader !== this.romReader);
+      const inParent = parentHasDifferentReader
+        ? this.parent.hasDeltaOnlyCard(nuid)
+        : this.parent.hasCard(nuid);
+      if (inParent) return true;
+    }
+    return this.romReader ? this.romReader.hasNuid(nuid) : false;
+  }
+
+  public listVisibleNuids(): string[] {
+    const out = new Set<string>();
+    if (this.romReader) {
+      for (const nuid of this.romReader.listIndexedNuids()) out.add(nuid);
+    }
+    if (this.parent) {
+      for (const nuid of this.parent.listVisibleNuids()) out.add(nuid);
+    }
+    for (const nuid of this.edits.keys()) out.add(nuid);
+    for (const nuid of this.deleted) out.delete(nuid);
+    return Array.from(out).sort(compareCodeUnit);
   }
 
   public getDeltaCounts(): { edits: number; tombstones: number } {
@@ -730,6 +797,14 @@ export class CartridgeConsole {
     return Array.from(this.mounted.keys()).sort(compareCodeUnit);
   }
 
+  public getCartridge(cartridgeId: string): SealShardedRomReader | undefined {
+    return this.mounted.get(cartridgeId);
+  }
+
+  public getCartridgeRomDir(cartridgeId: string): string | undefined {
+    return this.mounted.get(cartridgeId)?.romDir;
+  }
+
   public readCard(nuid: string): CoreCardRecord | null {
     const fromDelta = this.delta.getCard(nuid);
     if (fromDelta) return fromDelta;
@@ -747,6 +822,43 @@ export class CartridgeConsole {
       parent: this.delta,
       romReader,
     });
+  }
+
+  public openRoleScopedValkyrieFork(
+    forkId: string,
+    role: ObserverRole,
+    baseCartridgeId?: string,
+  ): { overlay: VaultDeltaOverlay; ownedReader: SealShardedRomReader | null } {
+    const targetId = baseCartridgeId ?? this.listCartridgeIds()[0];
+    const mountedReader = targetId ? this.mounted.get(targetId) : undefined;
+    if (!mountedReader) {
+      return {
+        overlay: new VaultDeltaOverlay({ id: forkId, parent: this.delta }),
+        ownedReader: null,
+      };
+    }
+    const allowedSet = new Set<RomShardName>(allowedShardsForRole(role));
+    const mountedShards = mountedReader.getOpenedShards();
+    const isSubset = mountedShards.every((shard) => allowedSet.has(shard));
+    if (isSubset) {
+      return {
+        overlay: new VaultDeltaOverlay({
+          id: forkId,
+          parent: this.delta,
+          romReader: mountedReader,
+        }),
+        ownedReader: null,
+      };
+    }
+    const ownedReader = new SealShardedRomReader(mountedReader.romDir, role);
+    return {
+      overlay: new VaultDeltaOverlay({
+        id: forkId,
+        parent: this.delta,
+        romReader: ownedReader,
+      }),
+      ownedReader,
+    };
   }
 
   public closeAll(): void {

@@ -7,6 +7,7 @@ import {
   buildDirectedGraphIndex,
   classifyEntitySig,
   defaultRootSynsetForPos,
+  evaluateColibriGuardrails,
   executeLoreGraphQuery,
   extractGraphWalkPromptParts,
   getDefaultYggdrasilLexicon,
@@ -19,6 +20,13 @@ import {
   parseLoreScriptQueryDirective,
   resolveRegisterExpression,
   scoreSetF1,
+  type ColibriGuardrailDecision,
+  type ColibriKvPrecision,
+  type ColibriModelResidency,
+  type ColibriPassKind,
+  type ColibriQueueClass,
+  type ColibriRequestPolicyInput,
+  type ColibriSealBoundary,
   type DirectedGraphIndex,
   type LexicalPos,
   type LexicalSynsetNode,
@@ -66,6 +74,57 @@ export async function loopbackFetch(rawUrl: string, init: RequestInit = {}): Pro
   });
 }
 
+export type {
+  ColibriGuardrailDecision,
+  ColibriKvPrecision,
+  ColibriModelResidency,
+  ColibriPassKind,
+  ColibriQueueClass,
+  ColibriRequestPolicyInput,
+  ColibriSealBoundary,
+};
+
+export class ColibriGuardrailError extends Error {
+  public readonly code = 'COLIBRI_GUARDRAIL_BLOCKED';
+  public readonly decision: ColibriGuardrailDecision;
+
+  public constructor(decision: ColibriGuardrailDecision) {
+    super(`Blocked by Colibri guardrails: ${decision.violations.join(', ') || 'policy_violation'}`);
+    this.name = 'ColibriGuardrailError';
+    this.decision = decision;
+  }
+}
+
+export interface AppliedColibriGuardrails {
+  readonly decision: ColibriGuardrailDecision;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly effectiveLockPriority: LoopbackLmPriority | undefined;
+  readonly queueClass: ColibriQueueClass;
+}
+
+/**
+ * Evaluates Colibri / KV-cache policy guardrails when configured on a loopback request.
+ * Returns `null` when `colibri` is omitted so non-Colibri requests stay completely unchanged.
+ */
+export function applyColibriRequestGuardrails(
+  colibri?: ColibriRequestPolicyInput,
+): AppliedColibriGuardrails | null {
+  if (!colibri) return null;
+  const decision = evaluateColibriGuardrails(colibri);
+  return {
+    decision,
+    headers: {
+      'X-Coli-Kv-Share': decision.envOverrides.COLI_KV_SHARE,
+      'X-Coli-Kv-Precision': decision.envOverrides.COLI_KV_PRECISION,
+      'X-Coli-Kv-Partition': decision.kvPartitionKey,
+      'X-Odin-Colibri-Queue': decision.effectiveQueue,
+    },
+    effectiveLockPriority:
+      decision.effectiveQueue === 'async_batch_cold' ? 'passive' : undefined,
+    queueClass: decision.effectiveQueue,
+  };
+}
+
 // ── Global Loopback LM Single-Flight Mutex & Priority FIFO Queue ──────────────
 
 export type LoopbackLmPriority = 'high' | 'normal' | 'passive';
@@ -74,15 +133,23 @@ export interface LoopbackLmLockMeta {
   source: string;
   label: string;
   priority?: LoopbackLmPriority;
+  queueClass?: ColibriQueueClass;
 }
 
 export interface LoopbackLmMutexStatus {
   inFlight: boolean;
   activeSource: string | null;
   activeLabel: string | null;
+  activeQueueClass: ColibriQueueClass | null;
   startedAt: number | null;
   queueDepth: number;
-  queuedItems: Array<{ id: string; source: string; label: string; priority: LoopbackLmPriority }>;
+  queuedItems: Array<{
+    id: string;
+    source: string;
+    label: string;
+    priority: LoopbackLmPriority;
+    queueClass: ColibriQueueClass;
+  }>;
   totalCompleted: number;
   maxConcurrentObserved: number;
   lastError: string | null;
@@ -93,6 +160,7 @@ interface LoopbackQueueWaiter {
   source: string;
   label: string;
   priority: LoopbackLmPriority;
+  queueClass: ColibriQueueClass;
   priorityRank: number;
   enqueuedSeq: number;
   grant: () => void;
@@ -110,6 +178,7 @@ const loopbackMutexState = {
   maxConcurrentObserved: 0,
   activeSource: null as string | null,
   activeLabel: null as string | null,
+  activeQueueClass: null as ColibriQueueClass | null,
   startedAt: null as number | null,
   seqCounter: 0,
   totalCompleted: 0,
@@ -122,6 +191,7 @@ export function getLoopbackLmMutexStatus(): LoopbackLmMutexStatus {
     inFlight: loopbackMutexState.inFlight,
     activeSource: loopbackMutexState.activeSource,
     activeLabel: loopbackMutexState.activeLabel,
+    activeQueueClass: loopbackMutexState.activeQueueClass,
     startedAt: loopbackMutexState.startedAt,
     queueDepth: loopbackMutexState.waiters.length,
     queuedItems: loopbackMutexState.waiters.slice(0, 12).map((w) => ({
@@ -129,6 +199,7 @@ export function getLoopbackLmMutexStatus(): LoopbackLmMutexStatus {
       source: w.source,
       label: w.label,
       priority: w.priority,
+      queueClass: w.queueClass,
     })),
     totalCompleted: loopbackMutexState.totalCompleted,
     maxConcurrentObserved: loopbackMutexState.maxConcurrentObserved,
@@ -145,6 +216,7 @@ export async function withLoopbackLmLock<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const priority: LoopbackLmPriority = meta.priority ?? 'normal';
+  const queueClass: ColibriQueueClass = meta.queueClass ?? 'interactive_hot';
   const seq = (loopbackMutexState.seqCounter += 1);
   const id = `lm-lock-${seq}`;
 
@@ -155,6 +227,7 @@ export async function withLoopbackLmLock<T>(
         source: meta.source,
         label: meta.label,
         priority,
+        queueClass,
         priorityRank: PRIORITY_RANK[priority] ?? PRIORITY_RANK.normal,
         enqueuedSeq: seq,
         grant: resolve,
@@ -172,6 +245,7 @@ export async function withLoopbackLmLock<T>(
   }
   loopbackMutexState.activeSource = meta.source;
   loopbackMutexState.activeLabel = meta.label;
+  loopbackMutexState.activeQueueClass = queueClass;
   loopbackMutexState.startedAt = Date.now();
 
   try {
@@ -189,6 +263,7 @@ export async function withLoopbackLmLock<T>(
       loopbackMutexState.inFlight = false;
       loopbackMutexState.activeSource = null;
       loopbackMutexState.activeLabel = null;
+      loopbackMutexState.activeQueueClass = null;
       loopbackMutexState.startedAt = null;
     }
   }
@@ -208,6 +283,7 @@ export interface LocalModelSynthesisRequest extends GroundedSynthesisInput {
   userProfileContext?: string;
   timeoutMs?: number;
   lockPriority?: LoopbackLmPriority;
+  colibri?: ColibriRequestPolicyInput;
 }
 
 export interface LocalModelSynthesisResult {
@@ -216,6 +292,7 @@ export interface LocalModelSynthesisResult {
   endpoint?: string;
   fallbackReason?: string;
   usedSymbols: string[];
+  colibriDecision?: ColibriGuardrailDecision;
 }
 
 export async function generateGroundedOrLoopback(
@@ -237,6 +314,17 @@ export async function generateGroundedOrLoopback(
       prose: traceryResult.text,
       usedSymbols: traceryResult.usedSymbols,
       fallbackReason: 'Blocked non-loopback endpoint (Odin air-gap policy permits 127.0.0.1/localhost only).',
+    };
+  }
+
+  const colibriGuard = applyColibriRequestGuardrails(req.colibri);
+  if (colibriGuard && !colibriGuard.decision.allowed) {
+    return {
+      mode: 'offline-tracery',
+      prose: traceryResult.text,
+      usedSymbols: traceryResult.usedSymbols,
+      fallbackReason: `Blocked by Colibri guardrails: ${colibriGuard.decision.violations.join(', ')}`,
+      colibriDecision: colibriGuard.decision,
     };
   }
 
@@ -268,14 +356,22 @@ export async function generateGroundedOrLoopback(
 
   try {
     return await withLoopbackLmLock(
-      { source: 'tracery-synthesis', label: req.focalTitle || 'synthesis', priority: req.lockPriority ?? 'high' },
+      {
+        source: 'tracery-synthesis',
+        label: req.focalTitle || 'synthesis',
+        priority: colibriGuard?.effectiveLockPriority ?? req.lockPriority ?? 'high',
+        ...(colibriGuard ? { queueClass: colibriGuard.queueClass } : {}),
+      },
       async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), req.timeoutMs ?? 120_000);
         try {
           const res = await loopbackFetch(endpointUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(colibriGuard ? colibriGuard.headers : {}),
+            },
             body: JSON.stringify(
               isOpenAi
                 ? {
@@ -320,6 +416,7 @@ export async function generateGroundedOrLoopback(
             prose,
             endpoint: endpointUrl,
             usedSymbols: traceryResult.usedSymbols,
+            ...(colibriGuard ? { colibriDecision: colibriGuard.decision } : {}),
           };
         } finally {
           clearTimeout(timer);
@@ -332,6 +429,7 @@ export async function generateGroundedOrLoopback(
       prose: traceryResult.text,
       usedSymbols: traceryResult.usedSymbols,
       fallbackReason: `Loopback SLM unavailable (${err instanceof Error ? err.message : String(err)}); used deterministic fallback.`,
+      ...(colibriGuard ? { colibriDecision: colibriGuard.decision } : {}),
     };
   }
 }
@@ -350,6 +448,9 @@ export interface CallLoopbackTextModelRequest {
   maxTokens?: number;
   stop?: string[];
   jsonSchema?: Record<string, unknown>;
+  colibri?: ColibriRequestPolicyInput;
+  onColibriDecision?: (decision: ColibriGuardrailDecision) => void;
+  lockPriority?: LoopbackLmPriority;
 }
 
 const LORESCRIPT_QUERY_SYSTEM_CONTRACT =
@@ -493,6 +594,13 @@ export async function callLoopbackTextModel(req: CallLoopbackTextModelRequest): 
   if (!isLoopbackEndpoint(req.endpointUrl)) {
     throw new Error('Blocked non-loopback endpoint (Odin air-gap policy permits 127.0.0.1/localhost only).');
   }
+  const colibriGuard = applyColibriRequestGuardrails(req.colibri);
+  if (colibriGuard) {
+    req.onColibriDecision?.(colibriGuard.decision);
+    if (!colibriGuard.decision.allowed) {
+      throw new ColibriGuardrailError(colibriGuard.decision);
+    }
+  }
   const format: LoopbackApiFormat = req.apiFormat ?? 'ollama';
   const body =
     format === 'openai-compat'
@@ -528,14 +636,22 @@ export async function callLoopbackTextModel(req: CallLoopbackTextModelRequest): 
       };
 
   return withLoopbackLmLock(
-    { source: 'text-model', label: req.modelName ?? 'qwen2.5:0.5b', priority: 'normal' },
+    {
+      source: 'text-model',
+      label: req.modelName ?? 'qwen2.5:0.5b',
+      priority: colibriGuard?.effectiveLockPriority ?? req.lockPriority ?? 'normal',
+      ...(colibriGuard ? { queueClass: colibriGuard.queueClass } : {}),
+    },
     async () => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 60_000);
       try {
         const res = await loopbackFetch(req.endpointUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(colibriGuard ? colibriGuard.headers : {}),
+          },
           body: JSON.stringify(body),
           signal: controller.signal,
         });
@@ -584,6 +700,7 @@ export interface TinyLmQueryTranslationRequest {
   endpointUrl?: string;
   modelName?: string;
   apiFormat?: LoopbackApiFormat;
+  colibri?: ColibriRequestPolicyInput;
 }
 
 export interface TinyLmQueryTranslationResult {
@@ -662,6 +779,7 @@ export async function translateQueryWithTinyLm(
       prompt: promptPayload,
       temperature: 0,
       maxTokens: 96,
+      ...(req.colibri ? { colibri: req.colibri } : {}),
     });
     const lmOutputTokens = estimateTokenCount(rawReply);
     const parsedFromLm = parseLoreScriptQueryDirective(rawReply);
@@ -1505,7 +1623,13 @@ export interface ImplicitExtractionResult {
 export async function extractImplicitRelationsWithLoopback(
   prose: string,
   scaffold: DeterministicScaffoldResult,
-  options: { endpointUrl?: string; modelName?: string; apiFormat?: LoopbackApiFormat; timeoutMs?: number } = {},
+  options: {
+    endpointUrl?: string;
+    modelName?: string;
+    apiFormat?: LoopbackApiFormat;
+    timeoutMs?: number;
+    colibri?: ColibriRequestPolicyInput;
+  } = {},
 ): Promise<ImplicitExtractionResult> {
   const endpointUrl = options.endpointUrl?.trim();
   if (!endpointUrl || !isLoopbackEndpoint(endpointUrl)) {
@@ -1514,6 +1638,16 @@ export async function extractImplicitRelationsWithLoopback(
       edges: [...scaffold.directionalEdges],
       tbdKeys: [...scaffold.tbdKeys],
       fallbackReason: endpointUrl ? 'Blocked non-loopback endpoint' : 'No loopback endpoint configured',
+    };
+  }
+
+  const colibriGuard = applyColibriRequestGuardrails(options.colibri);
+  if (colibriGuard && !colibriGuard.decision.allowed) {
+    return {
+      mode: 'offline-deterministic',
+      edges: [...scaffold.directionalEdges],
+      tbdKeys: [...scaffold.tbdKeys],
+      fallbackReason: `Blocked by Colibri guardrails: ${colibriGuard.decision.violations.join(', ')}`,
     };
   }
 
@@ -1530,14 +1664,22 @@ export async function extractImplicitRelationsWithLoopback(
   const isOpenAi = options.apiFormat === 'openai-compat' || endpointUrl.includes('/chat/completions');
   try {
     const result = await withLoopbackLmLock(
-      { source: 'pass2-extract', label: 'implicit-relations', priority: 'normal' },
+      {
+        source: 'pass2-extract',
+        label: 'implicit-relations',
+        priority: colibriGuard?.effectiveLockPriority ?? 'normal',
+        ...(colibriGuard ? { queueClass: colibriGuard.queueClass } : {}),
+      },
       async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
         try {
           const resp = await loopbackFetch(endpointUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(colibriGuard ? colibriGuard.headers : {}),
+            },
             body: JSON.stringify(
               isOpenAi
                 ? {

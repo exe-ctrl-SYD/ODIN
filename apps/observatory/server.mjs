@@ -27,6 +27,7 @@ import {
   sleepCycleRunner,
 } from './server/runtimeState.mjs';
 import {
+  closeActiveCartridgeConsole,
   createCleanVaultSession,
   currentDbUsage,
   ensureBeliefLedger,
@@ -143,6 +144,7 @@ const server = http.createServer(async (req, res) => {
 
 export function resetIngestSession() {
   stopIdleHeartbeatScheduler();
+  closeActiveCartridgeConsole();
   jobs.reset();
   sleepCycleRunner.lmStatus = 'idle';
   sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 };
@@ -162,9 +164,14 @@ export function resetIngestSession() {
   chatSession.clearMemoryOnly();
 }
 
+server.on('close', () => {
+  closeActiveCartridgeConsole();
+});
+
 export {
   approveStagedWhisperById,
   askOfflineGrounded,
+  closeActiveCartridgeConsole,
   currentDbUsage,
   ensureBeliefLedger,
   ensureFactBeliefStore,
@@ -175,6 +182,7 @@ export {
   getRawUnknownGapScan,
   getSessionCore,
   getSessionEngine,
+  loadWorkspaceIntoSession,
   mentionAliases,
   requestStopActiveJob,
   resolveSingleWhisperWithLm,

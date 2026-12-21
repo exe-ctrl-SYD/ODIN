@@ -70,6 +70,7 @@ export function buildWorldTelemetry() {
     tbdCount,
     journalValid: journalVerification.valid,
     journalCount: journalVerification.count,
+    romVaultMounted: Boolean(rt.state.romVaultStatus?.mounted),
   };
 }
 
@@ -306,6 +307,16 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       secretField: '',
     },
     vaultStatus,
+    romVault: rt.state.romVaultStatus ?? {
+      mounted: false,
+      romDir: null,
+      cartridgeId: null,
+      role: null,
+      openedShards: [],
+      indexedCardCount: 0,
+      beaconCount: 0,
+      walPath: null,
+    },
     worldSettings: {
       authoringMode: world.settings.authoringMode,
       shadowEnabled: world.settings.shadowEnabled,

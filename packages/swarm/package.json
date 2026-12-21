@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@workspace/core": "*",
+    "@workspace/core-store-json": "*",
     "@workspace/linguistics": "*"
   }
 }

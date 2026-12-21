@@ -4,8 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CardBodyBlobStore,
+  CartridgeConsole,
   ColanderPager,
   FRACTAL_WORKSPACE_TEMPLATES,
+  SealShardedRomReader,
+  VaultDeltaOverlay,
   appendCortexAuditEventsJsonl,
   appendVaultWalDelta,
   createMountedCartridgeIndex,
@@ -64,6 +67,8 @@ import {
 } from '../../../packages/core/dist/index.js';
 import { learnCompoundConceptLoop } from '../../../packages/linguistics/dist/index.js';
 import {
+  attachCartridgeConsoleToEngine,
+  detachCartridgeConsoleFromEngine,
   exportValkyrieScopeLessonsSnapshot,
   hydrateValkyrieScopeLessons,
 } from '../../../packages/swarm/dist/index.js';
@@ -586,6 +591,17 @@ export function createCleanVaultSession() {
     squadBoard: new SquadTacticsBoard(),
     lastSquadCoordination: null,
     mountedCartridges: createMountedCartridgeIndex(),
+    cartridgeConsole: null,
+    romVaultStatus: {
+      mounted: false,
+      romDir: null,
+      cartridgeId: null,
+      role: null,
+      openedShards: [],
+      indexedCardCount: 0,
+      beaconCount: 0,
+      walPath: null,
+    },
     mergedBatches: [],
     lastSynthesis: null,
     stage: 'idle',
@@ -1414,8 +1430,93 @@ export function hydrateVaultFileIntoSession(vaultPath) {
   return { hydrated: true, migratedLegacyRoot };
 }
 
+export function hasCompiledRomShards(romDir) {
+  if (!romDir || !fs.existsSync(romDir)) return false;
+  return ['manifest.json', 'public.bin', 'guild.bin', 'secret.bin'].some((name) =>
+    fs.existsSync(path.join(romDir, name)),
+  );
+}
+
+export function closeActiveCartridgeConsole() {
+  if (!rt.state) return;
+  try {
+    if (rt.state.engine) detachCartridgeConsoleFromEngine(rt.state.engine);
+  } catch {
+    // ignore detach error
+  }
+  try {
+    if (rt.state.cartridgeConsole) rt.state.cartridgeConsole.closeAll();
+  } catch {
+    // ignore close error
+  }
+  rt.state.cartridgeConsole = null;
+  rt.state.romVaultStatus = {
+    mounted: false,
+    romDir: null,
+    cartridgeId: null,
+    role: null,
+    openedShards: [],
+    indexedCardCount: 0,
+    beaconCount: 0,
+    walPath: null,
+  };
+}
+
+export function mountWorkspaceRomIntoSession(wsPaths, { role } = {}) {
+  const effectiveRomDir =
+    wsPaths?.isDefault && process.env.ODIN_ROM_DIR
+      ? path.resolve(process.env.ODIN_ROM_DIR)
+      : wsPaths?.romDir;
+  if (!effectiveRomDir || !hasCompiledRomShards(effectiveRomDir)) {
+    closeActiveCartridgeConsole();
+    return rt.state.romVaultStatus;
+  }
+
+  closeActiveCartridgeConsole();
+  const romRole = String(role ?? process.env.ODIN_ROM_ROLE ?? 'creator').trim() || 'creator';
+  const cartridgeId = 'workspace-rom';
+  const walPath = wsPaths?.walPath ?? undefined;
+  const consoleVault = new CartridgeConsole({ walPath });
+  const reader = consoleVault.mountCartridge(cartridgeId, effectiveRomDir, romRole);
+  rt.state.cartridgeConsole = consoleVault;
+  attachCartridgeConsoleToEngine(rt.state.engine, consoleVault, {
+    cartridgeId,
+    romDir: effectiveRomDir,
+  });
+
+  const world = rt.state.engine.store.getWorld('default');
+  const visibleNuids = consoleVault.delta.listVisibleNuids();
+  const romNuids = new Set(reader.listIndexedNuids());
+  const allNuids = Array.from(new Set([...visibleNuids, ...romNuids]));
+  let hydratedCount = 0;
+  for (const nuid of allNuids) {
+    if (world.cards.has(nuid)) continue;
+    const card = consoleVault.readCard(nuid);
+    if (!card || card.deleted) continue;
+    world.cards.set(card.nuid, card);
+    hydratedCount += 1;
+  }
+  if (hydratedCount > 0 || romNuids.size > 0) {
+    rt.personalVaultLoaded = true;
+    rt.state.focalNuid = getFocalNuid(world);
+  }
+
+  rt.state.romVaultStatus = {
+    mounted: true,
+    romDir: effectiveRomDir,
+    cartridgeId,
+    role: romRole,
+    openedShards: reader.getOpenedShards(),
+    indexedCardCount: reader.listIndexedNuids().length,
+    beaconCount: reader.getPinnedLod2Beacons().length,
+    walPath: walPath ?? null,
+  };
+  return rt.state.romVaultStatus;
+}
+
 export function loadWorkspaceIntoSession(workspaceId) {
   stopWhisperAutoRunner('Switched workspace');
+  closeActiveCartridgeConsole();
   const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, workspaceId);
   rt.activeWorkspaceId = wsPaths.id;
   const loadedManifest = !wsPaths.isDefault ? loadWorkspaceManifest(wsPaths.manifestPath) : null;
@@ -1468,6 +1569,15 @@ export function loadWorkspaceIntoSession(workspaceId) {
     }
   } catch {
     // Keep clean baseline vault
+  }
+
+  try {
+    const romStatus = mountWorkspaceRomIntoSession(wsPaths);
+    if (romStatus?.mounted) {
+      recordTrace('ROM Vault', 'mounted', `Mounted seal-sharded ROM (${romStatus.openedShards.join(', ')}) with ${romStatus.indexedCardCount} indexed cards.`);
+    }
+  } catch {
+    // Keep JSON/baseline vault if ROM cannot be mounted
   }
 
   reindexWorldSemantics();

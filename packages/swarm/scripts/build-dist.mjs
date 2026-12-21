@@ -28,6 +28,10 @@ await esbuild.build({
           path: '../../core/dist/index.js',
           external: true,
         }));
+        build.onResolve({ filter: /^@workspace\/core-store-json(\/.*)?$/ }, () => ({
+          path: '../../core-store-json/dist/index.js',
+          external: true,
+        }));
         build.onResolve({ filter: /^@workspace\/linguistics(\/.*)?$/ }, () => ({
           path: '../../linguistics/dist/index.js',
           external: true,

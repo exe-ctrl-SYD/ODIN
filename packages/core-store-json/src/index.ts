@@ -3358,6 +3358,8 @@ export interface FractalWorkspacePaths {
   refineryPath: string;
   cortexPath?: string;
   cortexAuditPath?: string;
+  romDir?: string;
+  walPath?: string;
   isDefault: boolean;
 }
 
@@ -3396,6 +3398,8 @@ export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string):
       refineryPath: path.join(resolvedRoot, 'odin-training-refinery.jsonl'),
       cortexPath: path.join(resolvedRoot, 'odin-situational-cortex.json'),
       cortexAuditPath: path.join(resolvedRoot, 'odin-cortex-audit.jsonl'),
+      romDir: path.join(resolvedRoot, 'rom'),
+      walPath: path.join(resolvedRoot, 'odin-vault-delta.wal.jsonl'),
       isDefault: true,
     };
   }
@@ -3415,6 +3419,8 @@ export function resolveWorkspacePaths(dataRootDir: string, workspaceId: string):
     refineryPath: path.join(wsDir, 'refinery.jsonl'),
     cortexPath: path.join(wsDir, 'cortex.json'),
     cortexAuditPath: path.join(wsDir, 'cortex-audit.jsonl'),
+    romDir: path.join(wsDir, 'rom'),
+    walPath: path.join(wsDir, 'delta.wal.jsonl'),
     isDefault: false,
   };
 }
