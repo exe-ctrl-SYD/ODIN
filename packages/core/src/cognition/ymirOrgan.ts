@@ -516,60 +516,82 @@ export class YmirOrgan {
     if (moodBefore === 'Idle') {
       if (rest >= YMIR_REST_AT) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'rest >= 700 / sleep';
-      } else if (this.stuckStreak >= YMIR_STUCK_AT) {
-        moodAfter = 'Stuck';
-        guard = 'stuck_streak >= 3 / mark_stuck';
       } else if (legalWant >= YMIR_CURIOUS_AT) {
         moodAfter = 'Curious';
+        this.stuckStreak = 0;
         guard = 'legal_want >= 400 / raise_curiosity';
+      } else {
+        this.stuckStreak += 1;
+        if (this.stuckStreak >= YMIR_STUCK_AT) {
+          moodAfter = 'Stuck';
+          guard = 'stuck_streak >= 3 / mark_stuck';
+        }
       }
     } else if (moodBefore === 'Curious') {
       if (rest >= YMIR_REST_AT) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'rest >= 700 / sleep';
       } else if (budgetLeft < 1) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'budget_left < 1 / rest_after_budget';
       } else if (legalWant >= YMIR_CURIOUS_AT && budgetLeft >= 1) {
         moodAfter = 'Focused';
+        this.stuckStreak = 0;
         guard = 'legal_want >= 400 and budget_left >= 1 / select_want, draft';
       } else {
+        this.stuckStreak += 1;
         moodAfter = 'Stuck';
         guard = 'legal_want < 400 / mark_stuck';
       }
     } else if (moodBefore === 'Focused') {
       if (this.proposalsUsed >= this.promiseBook.proposalBudget) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'proposals_used >= 3 / rest_after_budget';
       } else if (rest >= YMIR_REST_AT) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'rest >= 700 / sleep';
-      } else if (this.stuckStreak >= YMIR_STUCK_AT) {
-        moodAfter = 'Stuck';
-        guard = 'stuck_streak >= 3 / mark_stuck';
       } else if (proposalResolved && legalWant >= YMIR_CURIOUS_AT) {
         moodAfter = 'Curious';
+        this.stuckStreak = 0;
         guard = 'proposal_resolved and legal_want >= 400 / next_want';
       } else if (proposalResolved && legalWant < YMIR_CURIOUS_AT) {
         moodAfter = 'Idle';
+        this.stuckStreak = 0;
         guard = 'proposal_resolved and legal_want < 400 / settle';
+      } else {
+        this.stuckStreak += 1;
+        if (this.stuckStreak >= YMIR_STUCK_AT) {
+          moodAfter = 'Stuck';
+          guard = 'stuck_streak >= 3 / mark_stuck';
+        }
       }
     } else if (moodBefore === 'Resting') {
       if (rest <= YMIR_WAKE_AT && legalWant >= YMIR_CURIOUS_AT) {
         moodAfter = 'Curious';
+        this.stuckStreak = 0;
         guard = 'rest <= 200 and legal_want >= 400 / wake';
       } else if (rest <= YMIR_WAKE_AT) {
         moodAfter = 'Idle';
+        this.stuckStreak = 0;
         guard = 'rest <= 200 / wake';
       }
     } else if (moodBefore === 'Stuck') {
       if (rest >= YMIR_REST_AT) {
         moodAfter = 'Resting';
+        this.stuckStreak = 0;
         guard = 'rest >= 700 / sleep';
       } else if (legalWant >= YMIR_CURIOUS_AT) {
         moodAfter = 'Curious';
+        this.stuckStreak = 0;
         guard = 'legal_want >= 400 / unstick';
+      } else {
+        this.stuckStreak += 1;
       }
     }
 
@@ -619,6 +641,7 @@ export class YmirOrgan {
   } {
     const moodAtStart = this.mood;
     if (this.proposalsUsed >= this.promiseBook.proposalBudget) {
+      this.stuckStreak += 1;
       const reason = 'Proposal budget exhausted for this sleep pass ($ProposalBudget = 3).';
       const lesson: YmirLessonEntry = {
         id: `lesson_${this.lessonDiary.length + 1}`,
@@ -693,6 +716,7 @@ export class YmirOrgan {
     }
 
     if (failCategory) {
+      this.stuckStreak += 1;
       const reasonText = reasons.join(' | ');
       const lesson: YmirLessonEntry = {
         id: `lesson_${this.lessonDiary.length + 1}`,
@@ -733,6 +757,7 @@ export class YmirOrgan {
       mainWhisperId: `whisper:ymir:${nextVersion}:${input.proposalId}`,
     };
     this.versionedOverlay.push(entry);
+    this.stuckStreak = 0;
 
     const thought = this.appendThought({
       phase: 'queue',

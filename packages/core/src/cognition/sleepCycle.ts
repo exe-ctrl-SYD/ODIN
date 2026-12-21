@@ -62,6 +62,15 @@ import type {
   SituationalCortex,
   SituationalSleepSummary,
 } from './situationalCortex';
+import {
+  mineCodeTemplates,
+  mineProseTemplates,
+  runSlimeMoldTemplateSelection,
+  type BidirectionalTemplateRule,
+  type CodeTemplateSnippetInput,
+  type SlimeMoldSelectionReport,
+  type SlimeMoldTemplateOutcome,
+} from './templateMining';
 import type { ActionRegistry } from '../sim/actionRegistry';
 
 export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence' | 'apply-approved';
@@ -71,7 +80,8 @@ export type SleepJobKind =
   | 'link_ideas'
   | 'revise_confidence'
   | 'discover_and_settle_tbd'
-  | 'merge_duplicates';
+  | 'merge_duplicates'
+  | 'compact_and_seal';
 
 export interface SleepImmuneCheckInput {
   action:
@@ -81,7 +91,8 @@ export interface SleepImmuneCheckInput {
   | 'promote_asserted'
   | 'settle_tbd'
   | 'discover_card'
-  | 'merge_duplicate';
+  | 'merge_duplicate'
+  | 'compact_and_seal';
   targetNuid?: string;
   targetTitle?: string;
   sourceNuid?: string;
@@ -354,6 +365,11 @@ export interface SleepCycleStepInput {
   cortexVerifierReveals?: readonly CortexVerifierReveal[];
   cortexDryRun?: boolean;
   learningFrozen?: boolean;
+  templateRules?: readonly BidirectionalTemplateRule[];
+  codeSnippets?: readonly CodeTemplateSnippetInput[];
+  templateOutcomes?: readonly SlimeMoldTemplateOutcome[];
+  enableTemplateMining?: boolean;
+  enableCompactAndSeal?: boolean;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -457,6 +473,9 @@ export interface SleepCycleStepSummary {
   immuneBlocked: number;
   reconcilerApplied: number;
   contradictionsDetected: number;
+  compactedAndSealed: number;
+  templatesMined: number;
+  templatesPruned: number;
   sigFlipLog: SigFlipRecord[];
   byJob: Record<SleepJobKind, number>;
 }
@@ -478,6 +497,10 @@ export interface SleepCycleStepResult {
   goapPlan?: SleepGoapPlanReport;
   calibrationGapDrive?: ReturnType<CalibrationTally['computeCalibrationGapDrive']>;
   cortexSummary?: SituationalSleepSummary;
+  templateMining?: {
+    minedRules: BidirectionalTemplateRule[];
+    selectionReport: SlimeMoldSelectionReport;
+  };
   pausedReason?: string;
   capped?: boolean;
   cappedReason?: string;
@@ -1458,6 +1481,29 @@ export function evaluateSleepImmuneGate(
     }
   }
 
+  if (input.action === 'compact_and_seal') {
+    const card = input.targetNuid ? world.cards.get(input.targetNuid) : undefined;
+    if (!card || card.deleted || isColdStorageCard(card)) {
+      reasons.push('Target card is missing or inactive.');
+    } else if (isSystemProtectedCard(card)) {
+      reasons.push(`System-protected card "${card.title}" cannot be compacted or sealed.`);
+    } else {
+      const st = String(card.fields?.status ?? '').trim().toLowerCase();
+      if (st === 'disputed' || st === 'provisional' || st === 'tbd' || st === 'faded') {
+        reasons.push(`Card "${card.title}" with status="${st}" is not settled canon and cannot be sealed.`);
+      }
+      if (typeof card.content === 'string' && card.content.includes('[TBD')) {
+        reasons.push(`Card "${card.title}" contains unresolved [TBD] in content.`);
+      }
+      for (const [k, v] of Object.entries(card.fields ?? {})) {
+        if (typeof v === 'string' && v.includes('[TBD')) {
+          reasons.push(`Card "${card.title}" contains unresolved [TBD] in field "${k}".`);
+          break;
+        }
+      }
+    }
+  }
+
   return {
     allowed: reasons.length === 0,
     severity: reasons.length === 0 ? 'ok' : 'block',
@@ -1687,6 +1733,9 @@ function createEmptySummary(): SleepCycleStepSummary {
     immuneBlocked: 0,
     reconcilerApplied: 0,
     contradictionsDetected: 0,
+    compactedAndSealed: 0,
+    templatesMined: 0,
+    templatesPruned: 0,
     sigFlipLog: [],
     byJob: {
       build_context: 0,
@@ -1694,6 +1743,7 @@ function createEmptySummary(): SleepCycleStepSummary {
       revise_confidence: 0,
       discover_and_settle_tbd: 0,
       merge_duplicates: 0,
+      compact_and_seal: 0,
     },
   };
 }
@@ -2353,6 +2403,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     revise_confidence: 0,
     discover_and_settle_tbd: 0,
     merge_duplicates: 0,
+    compact_and_seal: 0,
   };
   const tryApply = (
     p: Omit<SleepProposal, 'applied' | 'blockedByImmune' | 'immuneVerdict'>,
@@ -4086,6 +4137,107 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
   }
 
+  // ── Post-Job 5: Bidirectional Template Mining + Slime-Mold Selection ──────
+  let templateMiningResult:
+    | { minedRules: BidirectionalTemplateRule[]; selectionReport: SlimeMoldSelectionReport }
+    | undefined;
+  const shouldMineTemplates = Boolean(
+    input.enableTemplateMining ||
+    (input.templateRules && input.templateRules.length > 0) ||
+    (input.codeSnippets && input.codeSnippets.length > 0) ||
+    (input.templateOutcomes && input.templateOutcomes.length > 0),
+  );
+  if (shouldMineTemplates && !input.learningFrozen) {
+    const proseRules = mineProseTemplates(listScopedWorkingCards(), world.links, { minSupport: 1 });
+    const codeRules = input.codeSnippets ? mineCodeTemplates(input.codeSnippets) : [];
+    const mergedById = new Map<string, BidirectionalTemplateRule>();
+    for (const r of [...(input.templateRules ?? []), ...proseRules, ...codeRules]) {
+      mergedById.set(r.id, r);
+    }
+    const minedRules = Array.from(mergedById.values());
+    const selectionReport = runSlimeMoldTemplateSelection(
+      minedRules,
+      input.templateOutcomes ?? [],
+      {
+        situationalCortex: input.situationalCortex,
+        habitOverlay: input.habitOverlay,
+        calibrationTally: input.calibrationTally,
+        sleepStep: cycleNumber,
+      },
+    );
+    summary.templatesMined = minedRules.length;
+    summary.templatesPruned = selectionReport.prunedRuleIds.length;
+    templateMiningResult = { minedRules, selectionReport };
+  }
+
+  // ── Job 6: Compact & Seal Settled Canon ───────────────────────────────────
+  const minSourcesForSeal = input.enableCompactAndSeal === true ? 1 : 2;
+  if (input.enableCompactAndSeal !== false && !input.learningFrozen) {
+    const computeSealDigest = (raw: string): string => {
+      let h = 2166136261;
+      for (let i = 0; i < raw.length; i += 1) {
+        h ^= raw.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    };
+    const job6StagedCap = maxStagedPerStage;
+    let job6Staged = 0;
+    for (const card of listScopedWorkingCards()) {
+      if (canApply && remainingBudget <= 0) break;
+      if (!canApply && job6Staged >= job6StagedCap) break;
+      if (String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true') continue;
+      const st = String(card.fields?.status ?? '').trim().toLowerCase();
+      if (st !== 'asserted') continue;
+      if (parseConfidenceMilli(card) < 850) continue;
+      if (listIndependentSourcesForCard(card).length < minSourcesForSeal) continue;
+      const hasTbd =
+        (typeof card.content === 'string' && card.content.includes('[TBD')) ||
+        Object.values(card.fields ?? {}).some((v) => typeof v === 'string' && v.includes('[TBD'));
+      const compactedTags = Array.from(
+        new Set((card.tags ?? []).map((t) => String(t).trim()).filter(Boolean)),
+      ).sort(compareCodeUnit);
+      const trimmedContent = typeof card.content === 'string' ? card.content.trimEnd() : card.content;
+      const digest = computeSealDigest(`${card.nuid}|${card.title}|${card.sig}|${trimmedContent}|${compactedTags.join(',')}`);
+
+      const ok = tryApply(
+        {
+          id: `seal:${card.nuid}`,
+          job: 'compact_and_seal',
+          confidenceMilli: parseConfidenceMilli(card),
+          summary: `Compact & seal settled canon card "${card.title}" (digest=${digest})`,
+          targetNuid: card.nuid,
+          safeToAutoApply: !hasTbd,
+          detail: { digest, cycle: cycleNumber },
+        },
+        { action: 'compact_and_seal', targetNuid: card.nuid, sourceOrigin: 'canon' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              content: trimmedContent,
+              tags: compactedTags,
+              fields: {
+                canon_sealed: 'true',
+                canon_sealed_cycle: String(cycleNumber),
+                canon_seal_digest: digest,
+              },
+            },
+          });
+          summary.compactedAndSealed += 1;
+          stepDirtyNuids.add(card.nuid);
+          return true;
+        },
+      );
+      if (!canApply) job6Staged += 1;
+      if (canApply && !ok && remainingBudget <= 0) break;
+    }
+  }
+
   let dstarOrigins = Array.from(stepDirtyNuids);
   if (dstarOrigins.length === 0 && dirtyInfo.fullScan && input.dstarCache && world.links.length > 0) {
     for (const c of listScopedWorkingCards()) {
@@ -4160,6 +4312,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     goapPlan,
     ...(input.calibrationTally ? { calibrationGapDrive: input.calibrationTally.computeCalibrationGapDrive() } : {}),
     ...(cortexSummary ? { cortexSummary } : {}),
+    ...(templateMiningResult ? { templateMining: templateMiningResult } : {}),
     incremental: createIncrementalTelemetry({
       incremental: !dirtyInfo.fullScan,
       fullScan: dirtyInfo.fullScan,
@@ -4257,6 +4410,9 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
     totals.immuneBlocked += step.summary.immuneBlocked;
     totals.reconcilerApplied += step.summary.reconcilerApplied;
     totals.contradictionsDetected = step.summary.contradictionsDetected;
+    totals.compactedAndSealed += step.summary.compactedAndSealed;
+    totals.templatesMined += step.summary.templatesMined;
+    totals.templatesPruned += step.summary.templatesPruned;
     for (const k of Object.keys(totals.byJob) as SleepJobKind[]) {
       totals.byJob[k] += step.summary.byJob[k];
     }

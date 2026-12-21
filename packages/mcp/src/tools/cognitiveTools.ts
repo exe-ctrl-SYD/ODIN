@@ -13,6 +13,7 @@ import {
   SOURCE_TRUST_TIER_META,
   attendWorkingDesk,
   buildCsrFromWorld,
+  buildYmirLoreScriptDraft,
   collapseSuperpositions,
   combineSourceEvidence,
   compileBayesianNetwork,
@@ -50,6 +51,7 @@ import {
   extractNormalizedSourceHost,
   resolveQuarantinedSourceTier,
 } from '@workspace/linguistics';
+import { runYmirDraftInSandbox } from '@workspace/swarm';
 import {
   ROOT_ANCHOR_NUID,
   getCardCategoryLabel,
@@ -942,6 +944,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     subjectEntity: z.string().optional().describe('Card ref the BDI agent holds a belief about.'),
     beliefKey: z.string().optional(),
     beliefValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+    draftLoreScript: z.string().optional(),
     ticks: z.number().int().min(1).max(20).optional(),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -1068,27 +1071,134 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (args.action === 'ymir_step') {
         const ymir = session.getYmirOrgan();
+        const visibleCards = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID && !c.deleted);
         const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed);
-        const traces = activeWhispers.slice(0, 4).map((w, i) => ({
-          id: `want_${i + 1}`,
-          drive: 'curiosity' as const,
-          intensityMilli: 700,
-          traceRef: w.id,
-          evidenceSummary: w.message,
-        }));
-        const calSnap = session.crucible.calibrationTally.getSnapshot();
-        const stepped = ymir.stepMood(
-          {
-            curiosity: activeWhispers.length > 0 ? 750 : 300,
-            coherence: 400,
-            rest: 200,
-            calibration_gap: calSnap.eceMilli,
-          },
-          traces,
+        const tbdCards = visibleCards.filter((c) => {
+          const st = String(c.fields?.status ?? '').toLowerCase();
+          if (st === 'tbd') return true;
+          if (typeof c.content === 'string' && c.content.includes('[TBD')) return true;
+          return Object.values(c.fields ?? {}).some((v) => typeof v === 'string' && v.includes('[TBD'));
+        });
+        const disputedCards = visibleCards.filter(
+          (c) => String(c.fields?.status ?? '').toLowerCase() === 'disputed',
         );
+        const calSnap = session.crucible.calibrationTally.getSnapshot();
+
+        const curiosity = Math.min(1000, activeWhispers.length * 140 + tbdCards.length * 120);
+        const hasConflictWhisper = activeWhispers.some((w) => /conflict|contradict|disput/i.test(w.message));
+        const coherence = Math.min(1000, disputedCards.length * 250 + (hasConflictWhisper ? 200 : 0));
+        const noOpenGaps =
+          activeWhispers.length === 0 &&
+          tbdCards.length === 0 &&
+          disputedCards.length === 0 &&
+          calSnap.eceMilli === 0;
+        const rest = Math.min(1000, ymir.proposalsUsed * 250 + (noOpenGaps ? 700 : 50));
+        const calibration_gap = calSnap.eceMilli;
+        const drives = { curiosity, coherence, rest, calibration_gap };
+
+        const traces: Array<{
+          id: string;
+          drive: 'curiosity' | 'coherence' | 'rest' | 'calibration_gap';
+          intensityMilli: number;
+          traceRef: string;
+          evidenceSummary: string;
+        }> = [];
+        for (let i = 0; i < Math.min(4, activeWhispers.length); i += 1) {
+          const w = activeWhispers[i];
+          traces.push({
+            id: `want_whisper_${i + 1}`,
+            drive: /conflict|contradict|disput/i.test(w.message) ? 'coherence' : 'curiosity',
+            intensityMilli: Math.min(950, 420 + (w.message.length % 180)),
+            traceRef: w.id,
+            evidenceSummary: w.message,
+          });
+        }
+        for (let i = 0; i < Math.min(3, tbdCards.length); i += 1) {
+          const card = tbdCards[i];
+          traces.push({
+            id: `want_tbd_${i + 1}`,
+            drive: 'curiosity',
+            intensityMilli: Math.min(900, 450 + i * 50),
+            traceRef: `tbd:${card.nuid}`,
+            evidenceSummary: `Unresolved [TBD] on ${card.title}`,
+          });
+        }
+        for (let i = 0; i < Math.min(2, disputedCards.length); i += 1) {
+          const card = disputedCards[i];
+          traces.push({
+            id: `want_disputed_${i + 1}`,
+            drive: 'coherence',
+            intensityMilli: Math.min(950, 600 + i * 50),
+            traceRef: `disputed:${card.nuid}`,
+            evidenceSummary: `Disputed status on ${card.title}`,
+          });
+        }
+        if (calSnap.eceMilli > 0) {
+          traces.push({
+            id: 'want_calibration_ece',
+            drive: 'calibration_gap',
+            intensityMilli: Math.min(1000, calSnap.eceMilli),
+            traceRef: `ece:${calSnap.eceMilli}`,
+            evidenceSummary: `Crucible ECE calibration gap=${calSnap.eceMilli} milli`,
+          });
+        }
+
+        const stepped = ymir.stepMood(drives, traces);
+        const canRunSandbox =
+          Boolean(stepped.selection.selectedTrace) &&
+          (stepped.selection.shouldDraft || Boolean(args.draftLoreScript)) &&
+          ymir.proposalsUsed < ymir.promiseBook.proposalBudget;
+
+        let draftLoreScript: string | undefined;
+        let sandboxVerdict: ReturnType<typeof runYmirDraftInSandbox> | undefined;
+        let evaluation: ReturnType<typeof ymir.recordDraftEvaluation> | undefined;
+
+        if (canRunSandbox && stepped.selection.selectedTrace) {
+          draftLoreScript =
+            args.draftLoreScript ??
+            buildYmirLoreScriptDraft({
+              drive: stepped.selection.selectedDrive,
+              attentionShareMilli: stepped.selection.attentionShareMilli,
+              traceRef: stepped.selection.selectedTrace.traceRef,
+              gapTerm: tbdCards[0]?.title ?? visibleCards[0]?.title,
+              tensionA: disputedCards[0]?.title,
+              tensionB: disputedCards[1]?.title,
+              calibrationHitMilli: calSnap.eceMilli > 0 ? Math.max(200, 1000 - calSnap.eceMilli) : 500,
+            });
+          sandboxVerdict = runYmirDraftInSandbox(engine, draftLoreScript, {
+            worldId,
+            seed: ymir.seed + ymir.tick,
+          });
+          evaluation = ymir.recordDraftEvaluation({
+            proposalId: `ymir_mcp_${ymir.tick}_${ymir.proposalsUsed + 1}`,
+            wantId: stepped.selection.selectedTrace.id,
+            traceRef: stepped.selection.selectedTrace.traceRef,
+            attentionShareMilli: stepped.selection.attentionShareMilli,
+            draftLoreScript,
+            sandboxId: sandboxVerdict.sandboxId,
+            hardVerifier: 'sealed_key',
+            kitScores: sandboxVerdict.kitScores,
+            promisePassed: sandboxVerdict.promisePassed,
+            secrecyPassed: sandboxVerdict.secrecyPassed,
+            deterministic: sandboxVerdict.deterministic,
+            improvedOverBaseline: sandboxVerdict.improvedOverBaseline,
+            ...(sandboxVerdict.passed ? {} : { failureReason: sandboxVerdict.reason }),
+          });
+        }
+
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Ymir FSM Step: ${stepped.moodBefore} -> ${stepped.moodAfter} (guard=${stepped.guard})`,
-          { ok: true, action: 'ymir_step', stepped, snapshot: ymir.getStateSnapshot() },
+          `@RUNE_CONTEXT 1\n// Ymir FSM Step: ${stepped.moodBefore} -> ${stepped.moodAfter} (guard=${stepped.guard})` +
+            (sandboxVerdict ? ` | sandbox=${sandboxVerdict.passed ? 'pass' : 'reject'}` : ''),
+          {
+            ok: true,
+            action: 'ymir_step',
+            drives,
+            stepped,
+            ...(sandboxVerdict ? { draftLoreScript, sandboxVerdict, evaluation } : {}),
+            snapshot: ymir.getStateSnapshot(),
+          },
         );
       }
 

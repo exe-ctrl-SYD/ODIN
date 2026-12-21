@@ -372,9 +372,9 @@ export function planSleepConsolidationGoap(params: {
 export function recordSleepGoapOutcomes(params: {
   registry: ActionRegistry;
   plan: SleepGoapPlanReport;
-  byJob: Record<SleepGoapJobKind, number>;
+  byJob: Partial<Record<SleepGoapJobKind | string, number>>;
   blockedCount: number;
-  blockedByJob?: Partial<Record<SleepGoapJobKind, number>>;
+  blockedByJob?: Partial<Record<SleepGoapJobKind | string, number>>;
   tick: number;
 }): Array<{ actionId: string; job: SleepGoapJobKind; outcome: 'succeeded' | 'failed'; count: number }> {
   const { registry, plan, byJob, blockedCount, blockedByJob, tick } = params;
