@@ -3,6 +3,7 @@
 
 import type { FractalTopologyIndex, NodeBoundaryTable } from '../../cognition/cognitiveNode';
 import type { MetacognitiveRspEngine } from '../../cognition/metacognitiveRsp';
+import { deduplicateHorizonByCmi } from '../../cognition/relevance/cmi';
 import { selectTopKDeskNodes } from '../../cognition/workingDesk';
 import type { CoreWorldState } from '../../persistence/store';
 import { WorldRegistry } from '../../time/worldRegistry';
@@ -175,6 +176,10 @@ export interface FractalHorizonOptions {
   rsp?: MetacognitiveRspEngine;
   queryText?: string;
   overlay?: Readonly<Record<string, number>>;
+  /** Opt-in Muninn CMI deduplication hook suppressing redundant restatements conditioned on focal Lid. */
+  enableCmiDedup?: boolean;
+  /** Minimum normalized CMI residual (0..1000 milli) required when `enableCmiDedup` is enabled. Default 1. */
+  cmiMinResidualMilli?: number;
 }
 
 export interface FractalHorizonResult {
@@ -362,9 +367,9 @@ export function assembleFractalHorizon(
     orderedNeighbors = prioritized;
   }
 
-  let addedNeighbors = 0;
+  let projectedNeighbors: Array<{ nNuid: string; z: 0 | 1; projected: CognitiveNodeView }> = [];
   for (const [nNuid, z] of orderedNeighbors) {
-    if (addedNeighbors >= maxNeighbors) break;
+    if (projectedNeighbors.length >= maxNeighbors && !options.enableCmiDedup) break;
     const projected = projectCognitiveNodeForObserver(world, nNuid, observerCtx, {
       zoom: z,
       topology: options.topology,
@@ -373,6 +378,46 @@ export function assembleFractalHorizon(
       includeVttEmbodiment: options.includeVttEmbodiment,
     });
     if (!projected) continue;
+    projectedNeighbors.push({ nNuid, z, projected });
+  }
+
+  if (options.enableCmiDedup && options.queryText) {
+    const parentLidText = [
+      focalNode.identity.title,
+      focalNode.boundary.summaryDigest ?? '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const dedup = deduplicateHorizonByCmi(
+      projectedNeighbors.map((entry, idx) => ({
+        id: entry.projected.identity.nuid,
+        text: [
+          entry.projected.identity.title,
+          entry.projected.boundary.summaryDigest ?? '',
+          Object.values(entry.projected.state.facts)
+            .filter((v) => typeof v === 'string')
+            .join(' '),
+        ]
+          .filter(Boolean)
+          .join(' '),
+        baseScoreMilli: 1000 - idx,
+        boundary: { state: entry.projected.boundary.state },
+        entry,
+      })),
+      {
+        goalText: options.queryText,
+        parentLidText,
+        minResidualMilli: options.cmiMinResidualMilli ?? 1,
+        maxSelected: maxNeighbors,
+        observerRole: observerCtx.role,
+      },
+    );
+    projectedNeighbors = dedup.selected.map((s) => s.candidate.entry);
+  }
+
+  let addedNeighbors = 0;
+  for (const { z, projected } of projectedNeighbors) {
+    if (addedNeighbors >= maxNeighbors) break;
     visibleViews.set(projected.identity.nuid, projected);
     zoomMap[projected.identity.nuid] = z;
     contextNodes.push(cognitiveNodeToLoreContextNode(projected, z));

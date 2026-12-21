@@ -36,3 +36,4 @@ export * from './turnLoopContract';
 export * from './templateMining';
 export * from './executionTrace';
 export * from './everydayExtensions';
+export * from './relevance';
