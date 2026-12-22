@@ -14,6 +14,7 @@ import {
   buildTaskHtnPlan,
   captureDeterministicTurnTrace,
   classifyTaskMode,
+  compareCodeUnit,
   compileAfferentSensoryFrame,
   compileLoreScriptHtnTasks,
   compileLoreScriptProgram,
@@ -2046,7 +2047,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         const merged = Array.from(byNuid.values())
-          .sort((a, b) => b.scoreMilli - a.scoreMilli || a.card.title.localeCompare(b.card.title))
+          .sort((a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.card.title, b.card.title) || compareCodeUnit(a.card.nuid, b.card.nuid))
           .slice(0, topK);
 
         const visibleHits = merged
@@ -2867,8 +2868,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             heimdallBlocked: signals.heimdallBlocked,
           });
           const nuid = session.allocateNextNuid(`Task ${goal.slice(0, 24)}`, 'PRJ');
-          const batchId = `mcp-task-${world.tick + 1}-${Date.now().toString(36)}`;
-          const nowIso = new Date().toISOString();
+          const nextTick = Math.max(0, Math.trunc(world.tick ?? 0)) + 1;
+          const batchId = `mcp-task-${nextTick}-${nuid}`;
+          const nowIso = `tick:${String(nextTick).padStart(8, '0')}:step:000000`;
           const canonicalFields = buildCanonicalTaskFields({
             taskId: nuid,
             goal,

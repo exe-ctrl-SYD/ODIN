@@ -68,9 +68,20 @@ export function buildTaskRunnerCtx(
     forceCommitPolicy = null,
     backgroundWorker = false,
     preCheckedBehavioralGate = null,
+    disablePassiveLm = false,
   } = {},
 ) {
   const world = rt.state.engine.store.getWorld('default');
+  const effectiveDisablePassiveLm =
+    Boolean(disablePassiveLm) ||
+    loopback === null ||
+    process.env.ODIN_PURE_MODE === '1' ||
+    process.env.ODIN_DISABLE_LM === '1';
+  const effectiveLoopback = effectiveDisablePassiveLm
+    ? null
+    : loopback === undefined
+      ? getDefaultLoopbackConfig()
+      : loopback;
   return {
     state: rt.state,
     world,
@@ -94,13 +105,14 @@ export function buildTaskRunnerCtx(
     forceCommitPolicy,
     backgroundWorker,
     preCheckedBehavioralGate,
+    disablePassiveLm: effectiveDisablePassiveLm,
     getBehavioralControlState: () => rt.state.behavioralControlState,
     setBehavioralControlState: (next) => {
       rt.state.behavioralControlState = next;
     },
     actionRegistry: getWorldActionRegistry(world),
     isChatInFlight: () => rt.activeChatRequests > (allowDuringCurrentChat ? 1 : 0),
-    loopback: loopback ?? getDefaultLoopbackConfig(),
+    loopback: effectiveLoopback,
   };
 }
 

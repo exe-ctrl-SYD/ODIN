@@ -167,9 +167,15 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       reindexWorldSemantics(true);
     },
     async stepTaskCard(taskNuidOrRef, observer, role) {
+      const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';
       return stepTask(
         taskNuidOrRef,
-        buildTaskRunnerCtx(observer, role, getDefaultLoopbackConfig(), { queueManaged: true }),
+        buildTaskRunnerCtx(
+          observer,
+          role,
+          pureMode ? null : getDefaultLoopbackConfig(),
+          pureMode ? { queueManaged: true, disablePassiveLm: true } : { queueManaged: true },
+        ),
       );
     },
     close() {

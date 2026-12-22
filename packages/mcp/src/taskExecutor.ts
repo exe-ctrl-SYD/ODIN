@@ -197,7 +197,9 @@ export async function executeHeadlessTaskStep(
     noveltyMilli: 750,
   });
   session.setBehavioralControlState?.(gate.nextState);
-  const nowIso = new Date().toISOString();
+  const nextTick = Math.max(0, Math.trunc(world.tick ?? 0)) + 1;
+  const nextSlice = Math.max(0, Math.trunc(view.slicesRun)) + 1;
+  const nowIso = `tick:${String(nextTick).padStart(8, '0')}:step:${String(nextSlice).padStart(6, '0')}`;
 
   if (gate.decision === 'halt_brake') {
     const blockReason = `Paused: SIS brake active (${gate.reason})`;
@@ -249,7 +251,7 @@ export async function executeHeadlessTaskStep(
 
   const scope = gatherHeadlessTaskScope(session, world, view, observer, role);
   const scopeSignals = detectTaskScopeSignals(scope.scopedCards, scope.scopedLinks, scope.heimdallBlockedCount, view.openGaps);
-  const batchId = `mcp-task-slice-${world.tick + 1}-${Date.now().toString(36)}`;
+  const batchId = `mcp-task-slice-${nextTick}-${taskCard.nuid}-s${nextSlice}`;
   const stepName = view.steps[view.stepIndex] ?? 'synthesize_findings';
   let steps = [...view.steps];
   let nextStepIndex = view.stepIndex;
@@ -367,7 +369,7 @@ export async function executeHeadlessTaskStep(
             batchId,
             mode: 'discovery',
             link: {
-              id: `lnk-mcp-tart-${world.links.length + 1}-${Date.now().toString(36)}`,
+              id: `lnk-mcp-tart-${nextTick}-${world.links.length + 1}-s${nextSlice}`,
               sourceNuid: artNuid,
               targetNuid: anchor,
               relationshipType: item.relation || 'part_of',

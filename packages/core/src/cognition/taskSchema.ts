@@ -715,7 +715,7 @@ export function normalizeTaskCardView(card: CoreCardRecord): CanonicalTaskView {
     f.task_mode === 'learn' || f.task_mode === 'create' || f.task_mode === 'investigate'
       ? f.task_mode
       : classifyTaskMode(goal);
-  const commitPolicy: TaskCommitPolicy = f.task_commit_policy === 'stage' ? 'stage' : 'commit';
+  const commitPolicy: TaskCommitPolicy = f.task_commit_policy === 'commit' ? 'commit' : 'stage';
   const defaultSteps =
     mode === 'learn' ? LEARN_HTN_STEPS : mode === 'create' ? CREATE_HTN_STEPS : INVESTIGATE_HTN_STEPS;
   const parsedSteps = safeJsonParse<unknown>(f.task_steps_json, defaultSteps);
@@ -864,7 +864,7 @@ export function renderTaskLoreScriptBlock(view: {
   return [
     `@TASK ${view.nuid}`,
     `goal: "${String(view.goal ?? '').replace(/\x22/g, '\x27')}"`,
-    `mode: ${view.mode || 'investigate'} (${view.commitPolicy || 'commit'})`,
+    `mode: ${view.mode || 'investigate'} (${view.commitPolicy || 'stage'})`,
     `status: ${view.status}`,
     `scope: ${scopeLabel}`,
     `steps: [${view.steps.join(' -> ')}] (${view.stepIndex}/${view.steps.length})`,

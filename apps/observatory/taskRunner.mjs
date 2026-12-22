@@ -46,6 +46,20 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
+function formatDeterministicTaskStamp(world, stepCount = 0) {
+  const nextTick = Math.max(0, Math.trunc(world?.tick ?? 0)) + 1;
+  const step = Math.max(0, Math.trunc(Number(stepCount) || 0));
+  return `tick:${String(nextTick).padStart(8, '0')}:step:${String(step).padStart(6, '0')}`;
+}
+
+export function isPassiveLmDisabled(ctx, autonomy) {
+  if (process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1') return true;
+  if (ctx?.disablePassiveLm === true || ctx?.pureOdin === true || ctx?.useLoopbackLm === false) return true;
+  if (!autonomy?.passiveLmEnabled) return true;
+  if (!ctx?.loopback?.endpointUrl) return true;
+  return false;
+}
+
 export function isTaskCard(card) {
   return isTaskCardRecord(card);
 }
@@ -153,10 +167,10 @@ export function createTaskCard(
     hasConflicts: scopeSignals.hasConflicts,
     heimdallBlocked: scopeSignals.heimdallBlocked,
   });
-  const batchId = `task-create-${Date.now().toString(36)}`;
   const nuid = allocateNextNuid(world, 'ODIN', 'PRJ', `task ${cleanGoal.slice(0, 28)}`, 'SYD');
+  const batchId = `task-create-${Math.max(0, Math.trunc(world.tick ?? 0)) + 1}-${nuid}`;
   const title = `Task: ${cleanGoal.slice(0, 44)}${cleanGoal.length > 44 ? '...' : ''}`;
-  const nowIso = new Date().toISOString();
+  const nowIso = formatDeterministicTaskStamp(world, 0);
 
   const initialView = {
     nuid,
@@ -395,11 +409,12 @@ function tokenAppearsInText(term, textLower) {
  * then strictly audits every triple with Sigrun so hallucinated entities are discarded.
  */
 async function extractGroundedClaimsWithPassiveLm(card, goalText, ctx, lmUsedSoFar, autonomy) {
+  if (isPassiveLmDisabled(ctx, autonomy)) {
+    return { usedCall: false, accepted: [], rejectedCount: 0 };
+  }
   const { loopback, isChatInFlight, callRawLoopbackLm, isLoopbackEndpoint } = ctx;
   if (
-    !autonomy.passiveLmEnabled ||
     lmUsedSoFar >= autonomy.passiveLmCapPerTask ||
-    !loopback?.endpointUrl ||
     !isLoopbackEndpoint(loopback.endpointUrl) ||
     isChatInFlight?.()
   ) {
@@ -525,6 +540,11 @@ function buildDeterministicFrontier(goalText, mode) {
 }
 
 function updateTaskCardFields(state, world, taskNuid, actor, batchId, patchFields, updatedView) {
+  const stepCounter =
+    patchFields?.task_slices_run ??
+    updatedView?.slicesRun ??
+    updatedView?.stepIndex ??
+    0;
   state.engine.commands.card.update({
     actor,
     ...(batchId ? { batchId } : {}),
@@ -535,7 +555,7 @@ function updateTaskCardFields(state, world, taskNuid, actor, batchId, patchField
       content: renderTaskLoreScript(updatedView),
       fields: {
         ...patchFields,
-        task_updated_at: new Date().toISOString(),
+        task_updated_at: formatDeterministicTaskStamp(world, stepCounter),
       },
     },
   });
@@ -673,7 +693,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
     activeIntention.currentStepIndex = view.stepIndex;
   }
 
-  const batchId = `task-slice-${Date.now().toString(36)}`;
+  const batchId = `task-slice-${Math.max(0, Math.trunc(world.tick ?? 0)) + 1}-${taskCard.nuid}-s${view.slicesRun + 1}`;
   let mutatedVault = false;
   let commitOpsCount = 0;
 
@@ -719,10 +739,9 @@ export async function stepTask(taskNuidOrRef, ctx) {
 
   const canUseBackgroundLm = () =>
     Boolean(
-      autonomy.passiveLmEnabled &&
+      !isPassiveLmDisabled(ctx, autonomy) &&
       nextLmCalls < autonomy.passiveLmCapPerTask &&
       ctx.callRawLoopbackLm &&
-      ctx.loopback?.endpointUrl &&
       ctx.isLoopbackEndpoint?.(ctx.loopback.endpointUrl) &&
       !ctx.isChatInFlight?.(),
     );
@@ -1180,7 +1199,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
         }
 
         // Optional 1 passive LM call on a dense passage/entity card per slice
-        if (!lmTriedThisSlice && (card.sig === 'SEC' || card.content.length >= 160)) {
+        if (!isPassiveLmDisabled(ctx, autonomy) && !lmTriedThisSlice && (card.sig === 'SEC' || card.content.length >= 160)) {
           lmTriedThisSlice = true;
           const lmRes = await extractGroundedClaimsWithPassiveLm(card, view.goal, ctx, nextLmCalls, autonomy);
           if (lmRes.usedCall) nextLmCalls += 1;
@@ -1577,7 +1596,7 @@ export function approveStagedTaskChanges(taskNuidOrRef, ctx) {
     return { ok: true, applied: 0, batchId: null, task: view };
   }
 
-  const batchId = `task-approve-${Date.now().toString(36)}`;
+  const batchId = `task-approve-${Math.max(0, Math.trunc(world.tick ?? 0)) + 1}-${taskCard.nuid}-s${view.slicesRun}`;
   let applied = 0;
   const nextFindings = [...view.findings];
   const nextArtifacts = Array.isArray(view.artifacts) ? [...view.artifacts] : [];
@@ -1743,7 +1762,7 @@ export function runPassiveCrossBoxBridgePass(ctx) {
   if (!state.stagedCrossBoxBridges) state.stagedCrossBoxBridges = [];
   let committed = 0;
   let staged = 0;
-  const batchId = `cross-box-${Date.now().toString(36)}`;
+  const batchId = `cross-box-${Math.max(0, Math.trunc(world.tick ?? 0)) + 1}-${world.links.length + 1}`;
 
   for (const p of proposals) {
     if (hasDuplicateLink(world, p.sourceNuid, p.targetNuid, p.relation, 'forward', 'associative')) continue;
