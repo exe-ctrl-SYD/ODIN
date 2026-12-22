@@ -40,3 +40,4 @@ export * from './behavioralControl';
 export * from './optics';
 export * from './relevance';
 export * from './taskSchema';
+export * from './reasoning';
