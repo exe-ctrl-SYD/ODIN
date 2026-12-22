@@ -385,6 +385,16 @@ export function stopSleepCycleRunner(reason = '') {
   }
 }
 
+let taskWorkerStopHook = null;
+
+export function registerTaskWorkerStopHook(fn) {
+  taskWorkerStopHook = typeof fn === 'function' ? fn : null;
+}
+
+export function stopRegisteredTaskWorker(reason = '') {
+  if (taskWorkerStopHook) taskWorkerStopHook(reason);
+}
+
 export function stopWhisperAutoRunner(reason = '') {
   if (whisperRunner.timer) {
     clearTimeout(whisperRunner.timer);

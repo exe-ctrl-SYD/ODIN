@@ -29,6 +29,7 @@ import {
   getHeartbeatSnapshot,
   isAuthorObserver,
 } from './vaultSession.mjs';
+import { getTaskWorkerSnapshot } from './taskWorker.mjs';
 import {
   clampInt,
   getEffectiveYmirDirectives,
@@ -414,6 +415,7 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
     recentErrors: errorStore.list().slice(0, 20),
     whispers: getActiveParsedWhispers().slice(0, 100),
     whisperRunner: getWhisperRunnerStatus(),
+    taskWorker: getTaskWorkerSnapshot(),
     mountedCartridges: rt.state.mountedCartridges
       ? rt.state.mountedCartridges.list().map((m) => ({
         id: m.id,

@@ -25,7 +25,12 @@ import {
   runSpeculativeSwarm,
   runValkyrieFork,
 } from '../../../../packages/swarm/dist/index.js';
+import { getAutonomySettings } from '../../sourceBoxes.mjs';
 import { listTaskCards } from '../../taskRunner.mjs';
+import {
+  getTaskWorkerSnapshot,
+  syncBackgroundTaskWorker,
+} from '../taskWorker.mjs';
 import {
   applyConceptProposals,
   dismissConceptProposals,
@@ -374,6 +379,8 @@ if (req.method === 'GET' && url.pathname === '/api/tasks') {
     const world = rt.state.engine.store.getWorld('default');
     sendJson(res, 200, {
       ok: true,
+      autoRunTasks: getAutonomySettings(world).autoRunTasks,
+      taskWorker: getTaskWorkerSnapshot(),
       tasks: listTaskCards(world),
       stagedCrossBoxBridges: rt.state.stagedCrossBoxBridges ?? [],
     });
@@ -398,8 +405,10 @@ if (req.method === 'POST' && url.pathname === '/api/tasks') {
       mode: body.mode,
       commitPolicy: body.commitPolicy,
     });
+    if (created.ok) syncBackgroundTaskWorker();
     sendJson(res, created.ok ? 200 : 400, {
       ...created,
+      taskWorker: getTaskWorkerSnapshot(),
       tasks: listTaskCards(rt.state.engine.store.getWorld('default')),
       state: buildStatePayload(observer, role),
     });
@@ -427,9 +436,13 @@ if (req.method === 'POST' && taskActionMatch) {
     if (action === 'step') actionRes = await ops.step(taskRef);
     else if (action === 'approve') actionRes = ops.approve(taskRef);
     else if (action === 'dismiss') actionRes = ops.dismiss(taskRef);
-    else actionRes = ops.control(taskRef, action);
+    else {
+      actionRes = ops.control(taskRef, action);
+      if (action === 'resume' && actionRes.ok) syncBackgroundTaskWorker();
+    }
     sendJson(res, actionRes.ok ? 200 : 404, {
       ...actionRes,
+      taskWorker: getTaskWorkerSnapshot(),
       tasks: listTaskCards(rt.state.engine.store.getWorld('default')),
       state: buildStatePayload(observer, role),
     });

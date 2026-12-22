@@ -2858,6 +2858,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const scopedIds = new Set(scopedVisible.map((c) => c.nuid));
           const scopedLinks = world.links.filter((l) => scopedIds.has(l.sourceNuid) && scopedIds.has(l.targetNuid));
           const signals = detectTaskScopeSignals(scopedVisible, scopedLinks, heimdallBlockedCount, []);
+          const safeScopeBoxes = scopeBoxes.filter((id) => !isCardHeimdallBoundaryRestricted(world, world.cards.get(id)));
           const steps = buildTaskHtnPlan(goal, signals.hasScopeCards, taskMode, {
             hasGoal: Boolean(goal),
             hasScopeCards: signals.hasScopeCards,
@@ -2879,7 +2880,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             slicesRun: 0,
             quietPasses: 0,
             lmCalls: 0,
-            scopeBoxes,
+            scopeBoxes: safeScopeBoxes,
             scopeDocs,
             frontier: [],
             artifacts: [],

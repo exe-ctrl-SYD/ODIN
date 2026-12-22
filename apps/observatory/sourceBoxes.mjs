@@ -8,6 +8,9 @@ export const DEFAULT_AUTONOMY_SETTINGS = {
   passiveLmCapPerTask: 25,
   maxIdleSlicesPerTask: 12,
   crossBoxBridgesEnabled: true,
+  autoRunTasks: false,
+  maxQuietPasses: 3,
+  taskWorkerCooldownMs: 5000,
 };
 
 function clampInt(val, min, max, fallback) {
@@ -31,6 +34,9 @@ export function getAutonomySettings(world) {
     passiveLmCapPerTask: clampInt(raw.passiveLmCapPerTask, 0, 200, DEFAULT_AUTONOMY_SETTINGS.passiveLmCapPerTask),
     maxIdleSlicesPerTask: clampInt(raw.maxIdleSlicesPerTask, 1, 100, DEFAULT_AUTONOMY_SETTINGS.maxIdleSlicesPerTask),
     crossBoxBridgesEnabled: raw.crossBoxBridgesEnabled !== false,
+    autoRunTasks: raw.autoRunTasks === true,
+    maxQuietPasses: clampInt(raw.maxQuietPasses, 1, 12, DEFAULT_AUTONOMY_SETTINGS.maxQuietPasses),
+    taskWorkerCooldownMs: clampInt(raw.taskWorkerCooldownMs, 5000, 300_000, DEFAULT_AUTONOMY_SETTINGS.taskWorkerCooldownMs),
   };
 }
 
@@ -44,6 +50,9 @@ export function updateAutonomySettings(world, patch = {}) {
     ...(patch.passiveLmCapPerTask !== undefined ? { passiveLmCapPerTask: patch.passiveLmCapPerTask } : {}),
     ...(patch.maxIdleSlicesPerTask !== undefined ? { maxIdleSlicesPerTask: patch.maxIdleSlicesPerTask } : {}),
     ...(patch.crossBoxBridgesEnabled !== undefined ? { crossBoxBridgesEnabled: Boolean(patch.crossBoxBridgesEnabled) } : {}),
+    ...(patch.autoRunTasks !== undefined ? { autoRunTasks: patch.autoRunTasks === true } : {}),
+    ...(patch.maxQuietPasses !== undefined ? { maxQuietPasses: patch.maxQuietPasses } : {}),
+    ...(patch.taskWorkerCooldownMs !== undefined ? { taskWorkerCooldownMs: patch.taskWorkerCooldownMs } : {}),
   };
   if (world?.settings) {
     world.settings.odinAutonomy = getAutonomySettings({ settings: { odinAutonomy: next } });

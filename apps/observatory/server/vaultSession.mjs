@@ -100,6 +100,7 @@ import {
   rt,
   semanticIndex,
   sleepCycleRunner,
+  stopRegisteredTaskWorker,
   stopWhisperAutoRunner,
   whisperRunner,
 } from './runtimeState.mjs';
@@ -1531,6 +1532,7 @@ export function mountWorkspaceRomIntoSession(wsPaths, { role } = {}) {
 
 export function loadWorkspaceIntoSession(workspaceId) {
   stopWhisperAutoRunner('Switched workspace');
+  stopRegisteredTaskWorker('Switched workspace');
   closeActiveCartridgeConsole();
   const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, workspaceId);
   rt.activeWorkspaceId = wsPaths.id;

@@ -71,6 +71,14 @@ import { handleLexiconAndWhisperRoutes } from './server/routes/lexiconAndWhisper
 import { handleSleepAndCognitionRoutes } from './server/routes/sleepAndCognitionRoutes.mjs';
 import { handleSwarmAndTaskRoutes } from './server/routes/swarmAndTaskRoutes.mjs';
 import { handleChatRoutes } from './server/routes/chatRoutes.mjs';
+import {
+  getTaskWorkerSnapshot,
+  resetTaskWorkerState,
+  runBackgroundTaskWorkerTick,
+  startBackgroundTaskWorker,
+  stopBackgroundTaskWorker,
+  syncBackgroundTaskWorker,
+} from './server/taskWorker.mjs';
 import { handleDiagnosticsAndEvalRoutes } from './server/routes/diagnosticsAndEvalRoutes.mjs';
 import { handleMcpRoutes } from './server/routes/mcpRoutes.mjs';
 
@@ -144,6 +152,7 @@ const server = http.createServer(async (req, res) => {
 
 export function resetIngestSession() {
   stopIdleHeartbeatScheduler();
+  resetTaskWorkerState();
   closeActiveCartridgeConsole();
   jobs.reset();
   sleepCycleRunner.lmStatus = 'idle';
@@ -165,6 +174,7 @@ export function resetIngestSession() {
 }
 
 server.on('close', () => {
+  stopBackgroundTaskWorker('server-close');
   closeActiveCartridgeConsole();
 });
 
@@ -182,16 +192,20 @@ export {
   getRawUnknownGapScan,
   getSessionCore,
   getSessionEngine,
+  getTaskWorkerSnapshot,
   loadWorkspaceIntoSession,
   mentionAliases,
   requestStopActiveJob,
   resolveSingleWhisperWithLm,
+  runBackgroundTaskWorkerTick,
   runIdleHeartbeatTick,
   runIngestion,
   runSingleSleepCycleStep,
   server,
   setLearningFrozen,
+  startBackgroundTaskWorker,
   startIdleHeartbeatScheduler,
+  stopBackgroundTaskWorker,
   stopIdleHeartbeatScheduler,
   syncSessionCoreDeltas,
   validateWhisperWithProprioception,
@@ -226,6 +240,7 @@ if (process.env.ODIN_NO_LISTEN !== '1') {
   }
   server.listen(PORT, HOST, () => {
     startIdleHeartbeatScheduler();
+    syncBackgroundTaskWorker();
     console.log(`Odin Observatory running (100% local) at http://${HOST}:${PORT}/`);
   });
 }

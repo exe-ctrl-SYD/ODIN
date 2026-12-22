@@ -1835,6 +1835,7 @@ function ensureTaskAutonomyBar() {
           <label>LM Cap/Task<input id="auto-lm-cap" type="number" min="0" max="200" value="25" style="width:100%;" /></label>
           <label style="display:flex; align-items:center; gap:4px;"><input id="auto-passive-lm" type="checkbox" checked /> Passive LM</label>
           <label style="display:flex; align-items:center; gap:4px; grid-column:span 2;"><input id="auto-cross-box" type="checkbox" checked /> Cross-Box Bridges</label>
+          <label style="display:flex; align-items:center; gap:4px; grid-column:span 2;"><input id="auto-run-tasks" type="checkbox" /> Auto-run active tasks (stage proposals only)</label>
         </div>
         <button id="chat-btn-save-autonomy" type="button" class="sm" style="margin-top:6px; width:100%;">Save Autonomy Settings</button>
       </details>
@@ -1876,14 +1877,17 @@ function ensureTaskAutonomyBar() {
         const cap = Number(document.getElementById('auto-lm-cap')?.value ?? 25);
         const passive = Boolean(document.getElementById('auto-passive-lm')?.checked);
         const crossBox = Boolean(document.getElementById('auto-cross-box')?.checked);
+        const autoRunTasks = Boolean(document.getElementById('auto-run-tasks')?.checked);
         const res = await api('/api/settings/autonomy', 'POST', {
           autoCommitAssertedMilli: Math.round(assertedPct * 10),
           autoCommitProvisionalMilli: Math.round(provPct * 10),
           passiveLmCapPerTask: cap,
           passiveLmEnabled: passive,
           crossBoxBridgesEnabled: crossBox,
+          autoRunTasks,
         });
-        showToast('Autonomy Settings', 'ok', `Saved (asserted>=${Math.round((res.settings?.autoCommitAssertedMilli ?? 600) / 10)}%)`);
+        await refreshTaskAutonomyBar();
+        showToast('Autonomy Settings', 'ok', `Saved (asserted>=${Math.round((res.settings?.autoCommitAssertedMilli ?? 600) / 10)}%, autoRun=${res.settings?.autoRunTasks ? 'on' : 'off'})`);
       });
     });
   }
@@ -1892,27 +1896,36 @@ function ensureTaskAutonomyBar() {
     try {
       const [tRes, sRes] = await Promise.all([api('/api/tasks', 'GET'), api('/api/settings/autonomy', 'GET')]);
       const tasks = tRes.tasks ?? [];
+      const st = sRes.settings;
+      const autoOn = Boolean(st?.autoRunTasks);
       const sumEl = document.getElementById('odin-task-live-summary');
       if (sumEl) {
         if (tasks.length === 0) {
           sumEl.textContent = 'Tasks: none yet (say "your task is to ..." in chat)';
         } else {
           const top = tasks[0];
-          sumEl.textContent = `Task: ${top.status} (${top.stepIndex}/${top.steps.length}) — ${top.goal.slice(0, 42)}`;
+          const reason = top.blockReason
+            ? top.blockReason
+            : (top.status === 'running' && !autoOn ? 'Waiting for auto-run toggle or manual Step' : '');
+          const updatedTag = top.updatedAt ? ` · ${String(top.updatedAt).slice(11, 19)}` : '';
+          sumEl.textContent =
+            `Task: ${top.status} (${top.stepIndex}/${top.steps.length}: ${top.currentStep}, slices=${top.slicesRun ?? 0}${updatedTag}) — ${top.goal.slice(0, 38)}` +
+            (reason ? ` [${reason}]` : '');
         }
       }
-      const st = sRes.settings;
       if (st) {
         const aEl = document.getElementById('auto-asserted-pct');
         const pEl = document.getElementById('auto-provisional-pct');
         const cEl = document.getElementById('auto-lm-cap');
         const lEl = document.getElementById('auto-passive-lm');
         const bEl = document.getElementById('auto-cross-box');
+        const rEl = document.getElementById('auto-run-tasks');
         if (aEl && document.activeElement !== aEl) aEl.value = String(Math.round(st.autoCommitAssertedMilli / 10));
         if (pEl && document.activeElement !== pEl) pEl.value = String(Math.round(st.autoCommitProvisionalMilli / 10));
         if (cEl && document.activeElement !== cEl) cEl.value = String(st.passiveLmCapPerTask);
         if (lEl) lEl.checked = Boolean(st.passiveLmEnabled);
         if (bEl) bEl.checked = Boolean(st.crossBoxBridgesEnabled);
+        if (rEl) rEl.checked = Boolean(st.autoRunTasks);
       }
     } catch { /* ignore background panel errors */ }
   };

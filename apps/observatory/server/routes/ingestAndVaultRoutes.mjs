@@ -43,6 +43,10 @@ import {
   updateAutonomySettings,
 } from '../../sourceBoxes.mjs';
 import {
+  getTaskWorkerSnapshot,
+  syncBackgroundTaskWorker,
+} from '../taskWorker.mjs';
+import {
   LEGACY_ROOT_ANCHOR_NUID,
   OBSERVATORY_DIR,
   ROOT_ANCHOR_NUID,
@@ -181,7 +185,7 @@ if (req.method === 'POST' && url.pathname === '/api/ingest') {
 
 if (req.method === 'GET' && url.pathname === '/api/settings/autonomy') {
     const world = rt.state.engine.store.getWorld('default');
-    sendJson(res, 200, { ok: true, settings: getAutonomySettings(world) });
+    sendJson(res, 200, { ok: true, settings: getAutonomySettings(world), taskWorker: getTaskWorkerSnapshot() });
     return true;
   }
 
@@ -190,8 +194,9 @@ if (req.method === 'POST' && url.pathname === '/api/settings/autonomy') {
     const world = rt.state.engine.store.getWorld('default');
     const settings = updateAutonomySettings(world, body);
     syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
-    recordTrace('Settings', 'autonomy', `Updated autonomy settings (asserted>=${settings.autoCommitAssertedMilli}, provisional>=${settings.autoCommitProvisionalMilli}, passiveLM=${settings.passiveLmEnabled}).`);
-    sendJson(res, 200, { ok: true, settings });
+    syncBackgroundTaskWorker({ clearCircuitBreaker: body.autoRunTasks === true });
+    recordTrace('Settings', 'autonomy', `Updated autonomy settings (asserted>=${settings.autoCommitAssertedMilli}, provisional>=${settings.autoCommitProvisionalMilli}, passiveLM=${settings.passiveLmEnabled}, autoRunTasks=${settings.autoRunTasks}).`);
+    sendJson(res, 200, { ok: true, settings, taskWorker: getTaskWorkerSnapshot() });
     return true;
   }
 

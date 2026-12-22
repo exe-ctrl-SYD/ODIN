@@ -116,9 +116,9 @@ export function createTaskCard(
   }
 
   const matched = resolveScopedSourcesFromText(world, cleanGoal);
-  const scopeBoxes = Array.isArray(explicitBoxes) ? explicitBoxes.filter((id) => world.cards.has(id)) : matched.boxNuids;
+  const rawScopeBoxes = Array.isArray(explicitBoxes) ? explicitBoxes.filter((id) => world.cards.has(id)) : matched.boxNuids;
   const scopeDocs = Array.isArray(explicitDocs) ? explicitDocs : matched.sourceDocs;
-  const taskMode = classifyTaskMode(cleanGoal, mode, scopeBoxes.length > 0 || scopeDocs.length > 0);
+  const taskMode = classifyTaskMode(cleanGoal, mode, rawScopeBoxes.length > 0 || scopeDocs.length > 0);
   const resolvedCommitPolicy =
     commitPolicy === 'stage' || commitPolicy === 'stage-only'
       ? 'stage'
@@ -130,7 +130,7 @@ export function createTaskCard(
   const preScope = gatherTaskScope(
     state.engine,
     world,
-    { scopeBoxes, scopeDocs },
+    { scopeBoxes: rawScopeBoxes, scopeDocs },
     {
       observer,
       role: ctx.role ?? 'creator',
@@ -138,6 +138,8 @@ export function createTaskCard(
       isLexicalConceptCard: ctx.isLexicalConceptCard ?? (() => false),
     },
   );
+  // Fail-closed: never persist sealed/restricted container NUIDs onto the task card.
+  const scopeBoxes = rawScopeBoxes.filter((id) => !isCardHeimdallBoundaryRestricted(world, world.cards.get(id)));
   const scopeSignals = detectTaskScopeSignals(
     preScope.scopedCards,
     preScope.scopedLinks,
