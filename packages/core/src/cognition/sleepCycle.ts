@@ -62,6 +62,7 @@ import {
   type BehavioralControlStepResult,
   type DualControlState,
 } from './behavioralControl';
+import type { EchoStateReservoir } from './relevance/echoStateCooling';
 import type { CalibrationTally } from './runeDescent';
 import type {
   CortexVerifierReveal,
@@ -385,6 +386,7 @@ export interface SleepCycleStepInput {
   }>;
   behavioralControl?: DualControlState;
   behavioralInput?: BehavioralControlStepInput;
+  echoCooling?: EchoStateReservoir;
 }
 
 export interface SigFlipRecord {
@@ -2211,11 +2213,13 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ...partial,
   });
 
+  let stepBehavioralDecision: BehavioralControlStepResult | undefined;
   if (input.behavioralControl) {
     const behavioralDecision = evaluateBehavioralControlStep(
       input.behavioralControl,
       input.behavioralInput,
     );
+    stepBehavioralDecision = behavioralDecision;
     if (!behavioralDecision.allowed) {
       return {
         ok: false,
@@ -3605,7 +3609,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     }
     const okResig = tryApply(
       {
-        id: `resig:${rp.id}`,
+        id: rp.id.startsWith('resig:') ? rp.id : `resig:${rp.id}`,
         job: 'discover_and_settle_tbd',
         confidenceMilli: Math.round(rp.confidence * 1000),
         summary: rp.summary,
@@ -3840,7 +3844,10 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         rationale = contraReasons[0] ? `contradiction(${contraReasons[0]})` : 'ledger_disputed';
       }
     } else if (
-      (uniqueDocs.length === 0 && !hasSpan && !ledgerBelief?.hasNonModelSupport) ||
+      (uniqueDocs.length === 0 &&
+        listIndependentSourcesForCard(freshCard).length === 0 &&
+        !hasSpan &&
+        !ledgerBelief?.hasNonModelSupport) ||
       (isModelOrigin && !ledgerBelief?.hasNonModelSupport)
     ) {
       // Ungrounded or raw model-only card never outranks rumor and loses inflated confidence
@@ -3877,7 +3884,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       const observations: BeliefEvidenceObservation[] =
         ledgerBelief && ledgerBelief.observations.length > 0
           ? [...ledgerBelief.observations]
-          : uniqueDocs.map((doc) => ({
+          : (uniqueDocs.length > 0 ? uniqueDocs : listIndependentSourcesForCard(freshCard)).map((doc) => ({
             sourceDoc: doc,
             independentSourceId: canonicalIndependentSourceId(doc),
             tier:
@@ -4332,6 +4339,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         dryRun: Boolean(input.cortexDryRun || input.learningFrozen),
         day: world.tick,
         lexicon,
+        ...(input.echoCooling ? { echoCooling: input.echoCooling } : {}),
+        ...(input.habitOverlay ? { habitOverlay: input.habitOverlay } : {}),
       })
     : undefined;
 
@@ -4354,6 +4363,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ...(input.calibrationTally ? { calibrationGapDrive: input.calibrationTally.computeCalibrationGapDrive() } : {}),
     ...(cortexSummary ? { cortexSummary } : {}),
     ...(templateMiningResult ? { templateMining: templateMiningResult } : {}),
+    ...(stepBehavioralDecision ? { behavioralDecision: stepBehavioralDecision } : {}),
     incremental: createIncrementalTelemetry({
       incremental: !dirtyInfo.fullScan,
       fullScan: dirtyInfo.fullScan,

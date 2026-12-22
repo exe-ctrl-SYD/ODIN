@@ -11,6 +11,7 @@ import {
   type ProposalEvent,
 } from '../lorescript/v5/promises';
 import {
+  computeSisBrakeFromMimirLessons,
   evaluateBehavioralControlStep,
   type BehavioralControlStepInput,
   type BehavioralControlStepResult,
@@ -471,6 +472,7 @@ export class YmirOrgan {
       proposalResolved?: boolean;
       behavioralControl?: DualControlState;
       behavioralInput?: BehavioralControlStepInput;
+      mimirLessons?: unknown;
     } = {},
   ): {
     readonly moodBefore: YmirMood;
@@ -524,10 +526,20 @@ export class YmirOrgan {
     let moodAfter: YmirMood = moodBefore;
     let guard = 'hold';
 
+    const mimirBrake =
+      options.mimirLessons !== undefined
+        ? computeSisBrakeFromMimirLessons(options.mimirLessons)
+        : undefined;
     const behavioralDecision = options.behavioralControl
       ? evaluateBehavioralControlStep(options.behavioralControl, {
           sesMilli: drives.curiosity,
           ...options.behavioralInput,
+          ...(mimirBrake
+            ? {
+                failureScarsDelta:
+                  (options.behavioralInput?.failureScarsDelta ?? 0) + mimirBrake.scarCount,
+              }
+            : {}),
         })
       : undefined;
 

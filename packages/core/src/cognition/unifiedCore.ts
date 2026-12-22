@@ -20,6 +20,13 @@ import {
 } from '../knowledge/huginn/garEngine';
 import { SituationalCortex } from './situationalCortex';
 import {
+  createDualControlState,
+  type DualControlState,
+  type BehavioralControlStepResult,
+} from './behavioralControl';
+import { EchoStateReservoir } from './relevance/echoStateCooling';
+import { ConceptHabitOverlay } from './conceptHabitOverlay';
+import {
   assembleFractalHorizon as assembleFractalHorizonDoc,
   type FractalHorizonOptions,
   type FractalHorizonResult,
@@ -106,6 +113,11 @@ export interface UnifiedCoreTelemetry {
   sealedBoundaries: number;
   causalCycles: number;
   pendingLatencyItems: number;
+  echoCoolingHeatMilli?: number;
+  behavioralLastDecision?: BehavioralControlStepResult['decision'];
+  lastCompactedAndSealed?: number;
+  lastTemplatesMined?: number;
+  lastTemplatesPruned?: number;
 }
 
 export interface UnifiedCognitiveCycleOptions {
@@ -302,6 +314,13 @@ export function createUnifiedCognitiveCore(
   const actionRegistry = createActionRegistry();
   const sleepDStarCache: SleepDStarRouteCache = createSleepDStarRouteCache();
   const situationalCortex = new SituationalCortex({ seed: 1 });
+  const echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
+  const habitOverlay = new ConceptHabitOverlay();
+  let behavioralControlState: DualControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
+  let lastBehavioralDecision: BehavioralControlStepResult | undefined;
+  let lastCompactedAndSealed = 0;
+  let lastTemplatesMined = 0;
+  let lastTemplatesPruned = 0;
   const pendingSleepDirtyEntities = new Set<string>();
   const accumulatedTriples: SpatialRelationshipTriple[] = [];
   const loadedRspStimuli: Array<{ id: string; deltaPpm: number }> = [];
@@ -1056,8 +1075,18 @@ export function createUnifiedCognitiveCore(
         lexicon: input.lexicon ?? lexicon,
         dstarCache: input.dstarCache ?? sleepDStarCache,
         situationalCortex: input.situationalCortex ?? situationalCortex,
+        echoCooling: input.echoCooling ?? echoCooling,
+        habitOverlay: input.habitOverlay ?? habitOverlay,
+        behavioralControl: input.behavioralControl ?? behavioralControlState,
         ...(reteDirty ? { reteDirtyEntityNames: reteDirty } : {}),
       });
+      if (result.behavioralDecision) {
+        lastBehavioralDecision = result.behavioralDecision;
+        behavioralControlState = result.behavioralDecision.nextState;
+      }
+      lastCompactedAndSealed = result.summary.compactedAndSealed;
+      lastTemplatesMined = result.summary.templatesMined;
+      lastTemplatesPruned = result.summary.templatesPruned;
       if (result.ok) {
         pendingSleepDirtyEntities.clear();
       }
@@ -1095,6 +1124,11 @@ export function createUnifiedCognitiveCore(
         sealedBoundaries: boundaries.countSealedBoundaries(),
         causalCycles: topology.detectCausalCycles().length,
         pendingLatencyItems: latencyQueue.listPending().length,
+        echoCoolingHeatMilli: echoCooling.getReadoutMilli(),
+        ...(lastBehavioralDecision ? { behavioralLastDecision: lastBehavioralDecision.decision } : {}),
+        lastCompactedAndSealed,
+        lastTemplatesMined,
+        lastTemplatesPruned,
       };
     },
   };

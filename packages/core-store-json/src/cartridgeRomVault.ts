@@ -793,6 +793,27 @@ export class SlimeMoldChunkPager {
     }
     return loaded;
   }
+
+  /**
+   * Opt-in Phase 7C Ratatoskr (`MyceliumNetwork`) hook rebalancing verification bandwidth
+   * from this pager's pinned shard beacons (logs strictly Heimdall-cleared public/guild summaries).
+   */
+  public rebalanceWithMycelium<TResult>(
+    network: {
+      rebalanceVerificationBudgets(options: {
+        readonly pager: SlimeMoldChunkPager;
+        readonly foundryLogger?: unknown;
+        readonly cycleTick?: number;
+      }): TResult;
+    },
+    options: { readonly foundryLogger?: unknown; readonly cycleTick?: number } = {},
+  ): TResult {
+    return network.rebalanceVerificationBudgets({
+      pager: this,
+      ...(options.foundryLogger ? { foundryLogger: options.foundryLogger } : {}),
+      ...(options.cycleTick !== undefined ? { cycleTick: options.cycleTick } : {}),
+    });
+  }
 }
 
 /**

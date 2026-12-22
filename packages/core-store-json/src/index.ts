@@ -4457,3 +4457,9 @@ export type {
   MyceliumRebalanceResult,
   MyceliumNetworkOptions,
 } from './myceliumNetwork.js';
+
+export {
+  loadOrganControlState,
+  saveOrganControlState,
+} from './organStateStore.js';
+export type { PersistedOrganControlState } from './organStateStore.js';

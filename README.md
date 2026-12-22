@@ -84,6 +84,36 @@ npm run bench:graphwalks
 
 ---
 
+## MCP Quickstart
+
+Build `@workspace/mcp` on Node `>=20.19.0`, then point your MCP client (`mcpServers`) at `packages/mcp/dist/cli.js`:
+
+```bash
+npm run build:mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "odin": {
+      "command": "node",
+      "args": [
+        "--max-old-space-size=96",
+        "--max-semi-space-size=2",
+        "/ABSOLUTE/PATH/TO/ODIN/packages/mcp/dist/cli.js"
+      ],
+      "env": {
+        "ODIN_DATA_DIR": "/ABSOLUTE/PATH/TO/ODIN/data",
+        "ODIN_MCP_HEADLESS_ONLY": "1",
+        "ODIN_MCP_PROFILE": "full",
+        "ODIN_MCP_MAX_ROLE": "creator",
+        "ODIN_MCP_READ_ONLY": "0"
+      }
+    }
+  }
+}
+```
+
 ## Documentation & License
 
 - [docs/ODIN_AI_OPERATOR_GUIDE.md](docs/ODIN_AI_OPERATOR_GUIDE.md) — Architecture overview and integration surfaces (Token Loop, MCP, HTTP, CLI).

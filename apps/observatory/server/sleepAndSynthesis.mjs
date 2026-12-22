@@ -16,6 +16,8 @@ import {
   isSeedSynset,
   isSystemProtectedCard,
   normalizeLexicalPos,
+  EchoStateReservoir,
+  createDualControlState,
   runCoreSleepCycleStep,
   runRuneDescentSleepStep,
   tickEpisodicMemoryDecay,
@@ -411,6 +413,10 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       actionRegistry: getWorldActionRegistry(world),
       dstarCache: rt.state.sleepDStarCache,
       situationalCortex: rt.state.situationalCortex,
+      echoCooling: (rt.state.echoCooling ??= new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 })),
+      behavioralControl: (rt.state.behavioralControlState ??= createDualControlState({ sesMilli: 500, sisMilli: 100 })),
+      ...(sleepCycleRunner.enableTemplateMining !== undefined ? { enableTemplateMining: Boolean(sleepCycleRunner.enableTemplateMining) } : {}),
+      ...(sleepCycleRunner.enableCompactAndSeal !== undefined ? { enableCompactAndSeal: Boolean(sleepCycleRunner.enableCompactAndSeal) } : {}),
       learningFrozen: Boolean(rt.state.situationalCortex?.isFrozen?.()),
       ...(canRunIncrementalSleep
         ? {
@@ -450,6 +456,16 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
     sleepCycleRunner.stats.duplicatesMerged += coreSleep.summary.duplicatesMerged;
     sleepCycleRunner.stats.coldStored += coreSleep.summary.coldStored;
     sleepCycleRunner.stats.immuneBlocked += coreSleep.summary.immuneBlocked;
+    sleepCycleRunner.stats.compactedAndSealed = (sleepCycleRunner.stats.compactedAndSealed ?? 0) + (coreSleep.summary.compactedAndSealed ?? 0);
+    sleepCycleRunner.stats.templatesMined = (sleepCycleRunner.stats.templatesMined ?? 0) + (coreSleep.summary.templatesMined ?? 0);
+    sleepCycleRunner.stats.templatesPruned = (sleepCycleRunner.stats.templatesPruned ?? 0) + (coreSleep.summary.templatesPruned ?? 0);
+    if (coreSleep.cortexSummary?.echoCoolingHeatMilli !== undefined) {
+      sleepCycleRunner.stats.echoCoolingHeatMilli = coreSleep.cortexSummary.echoCoolingHeatMilli;
+    }
+    if (coreSleep.behavioralDecision) {
+      rt.state.behavioralControlState = coreSleep.behavioralDecision.nextState;
+      sleepCycleRunner.stats.behavioralDecision = coreSleep.behavioralDecision.decision;
+    }
     sleepCycleRunner.stats.linksAdded += coreSleep.summary.linksAdded;
     sleepCycleRunner.stats.reconciliationsApplied += coreSleep.summary.reconcilerApplied;
     sleepCycleRunner.stats.sigsUpdated += coreSleep.summary.reconcilerApplied;

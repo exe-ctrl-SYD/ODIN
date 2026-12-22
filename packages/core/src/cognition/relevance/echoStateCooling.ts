@@ -179,6 +179,28 @@ export class EchoStateReservoir {
   }
 
   /**
+   * Restores a previously persisted snapshot with strict integer clamping and bounds checking.
+   * Silently ignores missing/malformed entries so corrupt state never crashes startup.
+   */
+  public restoreSnapshot(snapshot: Partial<EchoStateSnapshot> | null | undefined): boolean {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    const rawState = Array.isArray(snapshot.state) ? snapshot.state : null;
+    const rawRing = Array.isArray(snapshot.ring) ? snapshot.ring : null;
+    if (!rawState || !rawRing) return false;
+    for (let i = 0; i < this.capacity; i += 1) {
+      const sv = Number(rawState[i]);
+      const rv = Number(rawRing[i]);
+      this.stateBuf[i] = Number.isFinite(sv) ? clampMilli(sv) : this.baselineHeatMilli;
+      this.ringBuf[i] = Number.isFinite(rv) ? clampMilli(rv) : this.baselineHeatMilli;
+    }
+    const head = Number(snapshot.head);
+    const stepCount = Number(snapshot.stepCount);
+    this.head = Number.isFinite(head) ? ((Math.trunc(head) % this.capacity) + this.capacity) % this.capacity : 0;
+    this.stepCount = Number.isFinite(stepCount) && stepCount >= 0 ? Math.trunc(stepCount) : 0;
+    return true;
+  }
+
+  /**
    * Smoothly cools foreground beacon `heatMilli` values toward `baselineHeatMilli`
    * without touching canon cards or `FactArena`.
    */

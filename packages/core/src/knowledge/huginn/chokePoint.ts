@@ -1029,7 +1029,7 @@ export function projectCognitiveNodeForObserver(
   const node = extractCognitiveNode(
     {
       ...filteredCard,
-      // For outsiders looking at a sealed box lid, avoid leaking raw interior LoreScript lines
+      // For outsiders looking at a sealed box lid, avoid leaking raw interior Rune lines
       content: !isPrivileged && isInitiallySealed ? '' : filteredCard.content,
     },
     {

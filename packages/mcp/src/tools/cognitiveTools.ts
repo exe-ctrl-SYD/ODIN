@@ -1436,6 +1436,11 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             approvedProposalIds: staged.approvedProposalIds,
             appliedProposalIds,
             acceptedSummaries: staged.summaries,
+            compactedAndSealed: sleepRes.summary.compactedAndSealed,
+            templatesMined: sleepRes.summary.templatesMined,
+            templatesPruned: sleepRes.summary.templatesPruned,
+            echoCoolingHeatMilli: sleepRes.cortexSummary?.echoCoolingHeatMilli ?? null,
+            behavioralDecision: sleepRes.behavioralDecision?.decision ?? null,
           },
         );
       }
