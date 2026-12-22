@@ -1601,6 +1601,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           );
         }
         const undoneChangeIds = activeRequested.map((c) => c.changeId);
+        const undoneBatches = new Set(activeRequested.map((c) => c.batchId).filter(Boolean));
+        for (const bid of undoneBatches) {
+          session.getNarratorReadingStore?.().undoByBatchId(bid);
+        }
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Undid ${undoneChangeIds.length} change(s) for "${targetId}"`,
           { ok: true, action: 'undo', targetId, undoneChangeIds },
@@ -2315,6 +2319,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           prose,
           analysis,
           rootNuid: ROOT_ANCHOR_NUID,
+          narratorStore: session.getNarratorReadingStore?.(),
           findCard: (title) => session.findVisibleCardByRef(title, eff.observer, eff.role),
           allocateNuid: (title, sig) => session.allocateNextNuid(title, sig),
           inferSig: (title, sig) => inferCardSigSafe(title, sig),

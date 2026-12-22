@@ -372,3 +372,55 @@ test('R1 claim extraction is byte-identical across C and tr_TR.UTF-8 locales', (
   assert.deepEqual(outTr.claims, outC.claims);
   assert.deepEqual(outTr.idf, outC.idf);
 });
+
+test('R1 audit cleanups: tightened triple extraction, roleWordTable consultation, silent-e/tired stemming, and No. 4 content terms', () => {
+  // 1. "If the lamp is lit..." must NOT get relation 'if'
+  const condClaim = extractClaimsFromPassage({
+    passageId: 'P-COND',
+    text: 'If the lamp is lit, close the intake.',
+  })[0];
+  assert.equal(condClaim.mode, 'hypothetical');
+  assert.equal(condClaim.subject, 'lamp');
+  assert.equal(condClaim.relation, 'is');
+  assert.equal(condClaim.value, 'lit');
+
+  // 2. "Mara opened the door." with zero known entities must NOT get relation 'mara'
+  const maraClaim = extractClaimsFromPassage({
+    passageId: 'P-MARA',
+    text: 'Mara opened the door.',
+  })[0];
+  assert.equal(maraClaim.subject, 'Mara');
+  assert.equal(maraClaim.relation, 'open');
+  assert.equal(maraClaim.value, 'door');
+  assert.equal(maraClaim.holdingPen, true);
+
+  // 3. Stemmer fixes: 'tired' preserved, silent-e restored on 'fired'/'wired'
+  assert.equal(stemClaimWord('tired'), 'tired');
+  assert.equal(stemClaimWord('fired'), 'fire');
+  assert.equal(stemClaimWord('wired'), 'wire');
+  assert.equal(stemClaimWord('hopped'), 'hop');
+  assert.equal(stemClaimWord('stopped'), 'stop');
+
+  // 4. "no" in "No. 4" stays out of content terms and keeps polarity 'yes'
+  const noFourTerms = extractContentTerms('Station No. 4 remained open.');
+  assert.equal(noFourTerms.includes('no'), false);
+  assert.equal(detectWholeWordPolarity('Station No. 4 remained open.').polarity, 'yes');
+
+  // 5. roleWordTable is consulted during claim extraction (roleMentions, subject, speech tag)
+  const roleClaim = extractClaimsFromPassage(
+    { passageId: 'P-ROLE', text: 'The auditor inspected the north valve.' },
+    { wordTables: NEUTRAL_TEST_WORD_TABLES },
+  )[0];
+  assert.deepEqual(roleClaim.roleMentions, ['inspector']);
+  assert.equal(roleClaim.subject, 'inspector');
+  assert.equal(roleClaim.relation, 'inspect');
+  assert.equal(roleClaim.holdingPen, true);
+
+  const roleSpeech = extractClaimsFromPassage(
+    { passageId: 'P-RSPEECH', text: '"All clear," said the auditor.' },
+    { wordTables: NEUTRAL_TEST_WORD_TABLES },
+  )[0];
+  assert.equal(roleSpeech.speaker, 'inspector');
+  assert.deepEqual(roleSpeech.roleMentions, ['inspector']);
+});
+

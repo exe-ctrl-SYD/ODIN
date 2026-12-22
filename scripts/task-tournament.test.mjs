@@ -373,11 +373,21 @@ test('Entity hygiene + Card-native Source Box ingestion + Organize Sources + Tas
     assert.equal(taskCreate.toolResult?.tool, 'task_create');
     const taskNuid = taskCreate.toolResult?.data?.task?.nuid;
     assert.ok(taskNuid);
+    assert.equal(taskCreate.toolResult.data.task.commitPolicy, 'stage');
     assert.equal(taskCreate.toolResult.data.task.scopeDocs.includes('manor_chronicle.md'), true);
 
     for (let s = 0; s < 5; s += 1) {
       await post(`/api/tasks/${encodeURIComponent(taskNuid)}/step`, { loopbackUrl: lmUrl });
     }
+    const stagedRes = await post('/api/chat', { message: 'what have you found?', backendMode: 'lm-first', loopbackUrl: lmUrl });
+    assert.equal(stagedRes.toolResult?.tool, 'task_status');
+    const stagedTask = stagedRes.toolResult?.data?.task;
+    assert.equal(stagedTask.status, 'needs_input');
+    assert.ok(stagedTask.stagedLowConf.some((f) => /Marcus/i.test(f.label) && /Julian/i.test(f.label)), stagedRes.reply);
+    assert.equal(stagedRes.reply.includes('Abel'), false, 'Sigrun must reject ungrounded Cain/Abel LM claim');
+
+    const approved = await post(`/api/tasks/${encodeURIComponent(taskNuid)}/approve`, {});
+    assert.equal(approved.ok, true);
     const statusRes = await post('/api/chat', { message: 'what have you found?', backendMode: 'lm-first', loopbackUrl: lmUrl });
     assert.equal(statusRes.toolResult?.tool, 'task_status');
     const finalTask = statusRes.toolResult?.data?.task;

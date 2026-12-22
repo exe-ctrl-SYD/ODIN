@@ -118,6 +118,27 @@ test('G1: missing task_commit_policy defaults to stage with zero canon writes', 
     session.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  // Observatory createTaskCard with omitted commitPolicy must also default to 'stage'
+  const tmpObs = makeTempDir('odin-g1-obs-');
+  process.env.ODIN_NO_LISTEN = '1';
+  process.env.ODIN_DATA_DIR = tmpObs;
+  try {
+    const { resetIngestSession, getSessionEngine } = await import('../apps/observatory/server.mjs');
+    const { buildTaskRunnerCtx } = await import('../apps/observatory/server/nornAndHeartbeat.mjs');
+    resetIngestSession();
+    const obsWorld = getSessionEngine().store.getWorld('default');
+    const ctx = buildTaskRunnerCtx('creator:tester', 'creator', null);
+    const created = createTaskCard('learn neutral observatory policy', ctx, { mode: 'learn' });
+    assert.equal(created.ok, true);
+    assert.equal(created.task.commitPolicy, 'stage');
+    assert.equal(obsWorld.cards.get(created.task.nuid).fields.task_commit_policy, 'stage');
+    const step1 = await stepTask(created.task.nuid, buildTaskRunnerCtx('creator:tester', 'creator', null));
+    assert.equal(step1.ok, true);
+    assert.equal(step1.committedOps, 0);
+  } finally {
+    fs.rmSync(tmpObs, { recursive: true, force: true });
+  }
 });
 
 test('G2: task batch IDs, link IDs, and task_updated_at are deterministic across repeated runs', async () => {

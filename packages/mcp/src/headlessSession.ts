@@ -26,6 +26,7 @@ import {
   EchoStateReservoir,
   InMemoryJournalStore,
   MetacognitiveRspEngine,
+  NarratorReadingStore,
   SituationalCortex,
   YmirOrgan,
   classifyEdgeVerbToAxis,
@@ -98,6 +99,7 @@ export interface OdinMcpSession {
   getYmirOrgan(): YmirOrgan;
   getRspEngine(): MetacognitiveRspEngine;
   getBeliefLedger(): BeliefLedger;
+  getNarratorReadingStore?(): NarratorReadingStore;
   getMountedCartridges(): MountedCartridgeIndex;
   getActiveWorkspaceId(): string;
   getWorkspacePaths(): FractalWorkspacePaths;
@@ -191,6 +193,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
+  let narratorReadingStore = new NarratorReadingStore();
   const organStatePath = () => path.join(wsPaths.dir, 'odin-organ-state.json');
   let echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
   let behavioralControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
@@ -288,6 +291,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     engine = createEngine({ store, journal });
     blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
     beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
+    narratorReadingStore = new NarratorReadingStore();
 
     try {
       if (fs.existsSync(wsPaths.cortexPath)) {
@@ -569,6 +573,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getYmirOrgan: () => ymirOrgan,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => beliefLedger,
+    getNarratorReadingStore: () => narratorReadingStore,
     getMountedCartridges: () => mountedCartridges,
     getActiveWorkspaceId: () => activeWorkspaceId,
     getWorkspacePaths: () => wsPaths,

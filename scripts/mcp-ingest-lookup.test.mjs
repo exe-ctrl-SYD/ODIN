@@ -57,7 +57,14 @@ test('ingest stores the passage, records mentions, stubs a far end, and skips ve
     assert.match(passage.content, /I am Lina/);
     assert.match(passage.content, /cedar box/);
     assert.equal(passage.fields.source_title, 'harbor-log');
-    assert.equal(passage.fields.narrator_name, 'Lina');
+    assert.equal(passage.fields.narrator_name, undefined);
+    assert.equal(passage.fields.narrator_basis, undefined);
+    assert.equal(body.narrator.name, 'Lina');
+    assert.equal(body.narrator.reading.boundName, 'Lina');
+    assert.equal(body.narrator.reading.status, 'bound');
+    assert.equal(body.narrator.reading.canonWrite, false);
+    assert.equal(body.narrator.reading.undoable, true);
+    assert.equal(session.getNarratorReadingStore().getActive('harbor-log')?.boundName, 'Lina');
 
     const lina = liveCards(session).find((c) => c.title === 'Lina');
     assert.ok(lina, 'a self-introduction creates the narrator card');

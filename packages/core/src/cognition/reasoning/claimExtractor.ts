@@ -21,7 +21,7 @@ import type {
   CorpusTermStats,
   ReasoningPassageInput,
 } from './claimTypes';
-import { EMPTY_WORD_TABLES, lookupSlotFamilyValue } from './wordTables';
+import { EMPTY_WORD_TABLES, lookupRoleWord, lookupSlotFamilyValue } from './wordTables';
 
 const MICRO = 1_000_000n;
 
@@ -454,13 +454,13 @@ export function isPassageHeimdallSealed(
   return false;
 }
 
-export function filterVisiblePassages(
-  passages: readonly ReasoningPassageInput[],
+export function filterVisiblePassages<T extends ReasoningPassageInput = ReasoningPassageInput>(
+  passages: readonly T[],
   options: ClaimExtractionOptions = {},
-): { readonly visible: ReasoningPassageInput[]; readonly sealedSkippedCount: number } {
+): { readonly visible: T[]; readonly sealedSkippedCount: number } {
   const allowCreator =
     options.observerRole === 'creator' && options.includeSealedForCreator !== false;
-  const visible: ReasoningPassageInput[] = [];
+  const visible: T[] = [];
   let sealedSkippedCount = 0;
 
   for (let i = 0; i < passages.length; i += 1) {
@@ -735,7 +735,164 @@ interface QuoteAnalysis {
   readonly speechTagSpeaker: string | null;
 }
 
-function detectSpeechTagAndQuote(sentence: string, entities: readonly string[]): QuoteAnalysis {
+const CLAUSE_LEADERS_AND_NON_PREDICATES: ReadonlySet<string> = new Set([
+  'if',
+  'unless',
+  'whether',
+  'when',
+  'while',
+  'although',
+  'though',
+  'because',
+  'since',
+  'until',
+  'before',
+  'after',
+  'where',
+  'whereas',
+  'whenever',
+  'provided',
+  'supposing',
+  'assuming',
+  'once',
+  'however',
+  'therefore',
+  'moreover',
+  'meanwhile',
+  'perhaps',
+  'maybe',
+  'probably',
+  'possibly',
+  'apparently',
+  'certainly',
+  'clearly',
+  'actually',
+  'really',
+  'usually',
+  'always',
+  'often',
+  'sometimes',
+  'seldom',
+  'rarely',
+  'already',
+  'still',
+  'yet',
+  'soon',
+  'now',
+  'later',
+  'earlier',
+  'first',
+  'second',
+  'finally',
+  'suddenly',
+  'quietly',
+  'slowly',
+  'quickly',
+  'carefully',
+  'he',
+  'she',
+  'they',
+  'them',
+  'him',
+  'her',
+  'his',
+  'their',
+  'you',
+  'your',
+  'who',
+  'whom',
+  'whose',
+  'which',
+  'what',
+  'why',
+  'how',
+]);
+
+const LINKING_VERBS: ReadonlySet<string> = new Set([
+  'is',
+  'are',
+  'was',
+  'were',
+  'be',
+  'been',
+  'being',
+  'am',
+  'became',
+  'become',
+  'remained',
+  'remain',
+  'stayed',
+  'stay',
+  'seemed',
+  'seem',
+  'appeared',
+  'appear',
+  'felt',
+  'feel',
+  'looked',
+  'look',
+]);
+
+const AUX_VERBS: ReadonlySet<string> = new Set([
+  'was',
+  'were',
+  'is',
+  'are',
+  'am',
+  'be',
+  'been',
+  'have',
+  'has',
+  'had',
+  'do',
+  'does',
+  'did',
+  'will',
+  'would',
+  'shall',
+  'should',
+  'can',
+  'could',
+  'may',
+  'might',
+  'must',
+]);
+
+const IRREGULAR_PAST_PARTICIPLES: ReadonlySet<string> = new Set([
+  'broken',
+  'written',
+  'spoken',
+  'taken',
+  'given',
+  'seen',
+  'found',
+  'left',
+  'kept',
+  'held',
+  'gone',
+  'done',
+  'made',
+  'built',
+  'sent',
+  'spent',
+  'told',
+  'known',
+  'meant',
+  'read',
+  'caught',
+  'bought',
+  'brought',
+  'fallen',
+  'eaten',
+  'drunk',
+  'begun',
+]);
+
+function detectSpeechTagAndQuote(
+  sentence: string,
+  entities: readonly string[],
+  tables: ClaimExtractionOptions['wordTables'],
+): QuoteAnalysis {
   let firstQuote = -1;
   let lastQuote = -1;
   for (let i = 0; i < sentence.length; i += 1) {
@@ -756,7 +913,7 @@ function detectSpeechTagAndQuote(sentence: string, entities: readonly string[]):
 
   const outLower = outside.toLowerCase();
   let hasSpeechVerb = false;
-  const outTokens = tokenizeClaimText(outside, { stem: false });
+  const outTokens = tokenizeClaimText(outside, { stem: true });
   for (let i = 0; i < outTokens.length; i += 1) {
     if (SPEECH_VERBS.has(outTokens[i].lower)) {
       hasSpeechVerb = true;
@@ -775,7 +932,8 @@ function detectSpeechTagAndQuote(sentence: string, entities: readonly string[]):
     }
   }
 
-  // Fallback: detect capitalized single-token speaker adjacent to speech verb (e.g. "said Mara")
+  // Fallback: detect capitalized single-token speaker or role-table entry adjacent to speech verb.
+  const roleTables = tables ?? EMPTY_WORD_TABLES;
   for (let i = 0; i < outTokens.length; i += 1) {
     const tok = outTokens[i];
     if (!SPEECH_VERBS.has(tok.lower)) continue;
@@ -786,6 +944,14 @@ function detectSpeechTagAndQuote(sentence: string, entities: readonly string[]):
     }
     if (next && next.surface.length >= 2 && next.surface.charCodeAt(0) >= 65 && next.surface.charCodeAt(0) <= 90) {
       return { isQuotedSpeech: true, speechTagSpeaker: next.surface };
+    }
+    for (let j = i + 1; j < Math.min(outTokens.length, i + 4); j += 1) {
+      const roleHit = lookupRoleWord(roleTables, outTokens[j].lower) ?? lookupRoleWord(roleTables, outTokens[j].stem);
+      if (roleHit) return { isQuotedSpeech: true, speechTagSpeaker: roleHit.canonicalRole };
+    }
+    for (let j = i - 1; j >= Math.max(0, i - 3); j -= 1) {
+      const roleHit = lookupRoleWord(roleTables, outTokens[j].lower) ?? lookupRoleWord(roleTables, outTokens[j].stem);
+      if (roleHit) return { isQuotedSpeech: true, speechTagSpeaker: roleHit.canonicalRole };
     }
   }
 
@@ -828,6 +994,56 @@ function extractTbdMarker(sentence: string): string | null {
   return close !== -1 ? sentence.slice(idx, close + 1) : '[TBD]';
 }
 
+function collectRoleMentions(
+  sentence: string,
+  tables: ClaimExtractionOptions['wordTables'],
+): string[] {
+  const roleTables = tables ?? EMPTY_WORD_TABLES;
+  if (roleTables.roleWordTable.size === 0) return [];
+  const tokens = tokenizeClaimText(sentence, { removeStopWords: true, stem: true, preservePronouns: false });
+  const seen = new Set<string>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const hit = lookupRoleWord(roleTables, tok.lower) ?? lookupRoleWord(roleTables, tok.stem);
+    if (hit) {
+      seen.add(hit.canonicalRole);
+    }
+  }
+  return Array.from(seen).sort(compareCodeUnit);
+}
+
+function findClauseTailSlice(
+  sentence: string,
+  tokens: ReadonlyArray<{ readonly surface: string }>,
+  predicateIndex: number,
+): string {
+  if (predicateIndex < 0 || predicateIndex >= tokens.length) return '';
+  let cursor = 0;
+  const sentLower = sentence.toLowerCase();
+  for (let i = 0; i <= predicateIndex; i += 1) {
+    const surf = tokens[i].surface.toLowerCase();
+    const at = sentLower.indexOf(surf, cursor);
+    if (at !== -1) {
+      cursor = at + surf.length;
+    }
+  }
+  let inQuotes = false;
+  let end = sentence.length;
+  for (let i = cursor; i < sentence.length; i += 1) {
+    const c = sentence.charCodeAt(i);
+    if (isDoubleQuoteCode(c)) {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && (c === 44 || c === 59)) {
+      // Stop value extraction at clause-boundary comma or semicolon.
+      end = i;
+      break;
+    }
+  }
+  return sentence.slice(cursor, end);
+}
+
 function extractTripleFields(
   sentence: string,
   referents: readonly string[],
@@ -837,23 +1053,15 @@ function extractTripleFields(
 ): { subject: string | null; relation: string; value: string; slotFamily: string | null } {
   const tables = options.wordTables ?? EMPTY_WORD_TABLES;
   const allTokens = tokenizeClaimText(sentence, { removeStopWords: false, stem: true, preservePronouns: true });
-  const contentTokens = extractContentTerms(sentence);
 
-  let subject: string | null = null;
-  if (referents.length > 0) {
-    const sentLower = sentence.toLowerCase();
-    let bestPos = sentence.length + 1;
-    for (let i = 0; i < referents.length; i += 1) {
-      const ref = referents[i];
-      const pos = findWholePhrase(sentLower, ref.toLowerCase());
-      if (pos !== -1 && pos < bestPos) {
-        bestPos = pos;
-        subject = ref;
-      }
-    }
-    if (!subject) subject = referents[0];
-  } else if (hasFirstPerson && speaker) {
-    subject = speaker;
+  // Skip leading subordinators, conjuncts, adverbs, and interrogatives (e.g. "If" in "If the lamp is lit...")
+  let clauseStartIdx = 0;
+  while (
+    clauseStartIdx < allTokens.length &&
+    CLAUSE_LEADERS_AND_NON_PREDICATES.has(allTokens[clauseStartIdx].lower) &&
+    !allTokens[clauseStartIdx].isFirstPerson
+  ) {
+    clauseStartIdx += 1;
   }
 
   let slotFamily: string | null = null;
@@ -869,25 +1077,155 @@ function extractTripleFields(
     }
   }
 
+  // Known referent candidate for skipping subject words during predicate search.
+  let referentSubject: string | null = null;
+  if (referents.length > 0) {
+    const sentLower = sentence.toLowerCase();
+    let bestPos = sentence.length + 1;
+    for (let i = 0; i < referents.length; i += 1) {
+      const ref = referents[i];
+      const pos = findWholePhrase(sentLower, ref.toLowerCase());
+      if (pos !== -1 && pos < bestPos) {
+        bestPos = pos;
+        referentSubject = ref;
+      }
+    }
+    if (!referentSubject) referentSubject = referents[0];
+  }
+
+  // Pass 1: find linking/copula verbs (preferring active -ing / non-slot participle main verb) or inflected action verbs.
   let relation = 'stated';
   let predicateIndex = -1;
-  for (let i = 0; i < allTokens.length; i += 1) {
+  let seenSubjectPosToken = false;
+
+  for (let i = clauseStartIdx; i < allTokens.length; i += 1) {
     const tok = allTokens[i];
-    if (tok.isNegation || tok.isFirstPerson) continue;
-    if (COPULA_VERBS.has(tok.lower)) {
-      relation = 'is';
-      predicateIndex = i;
+    if (tok.isNegation) continue;
+    if (tok.isFirstPerson) {
+      seenSubjectPosToken = true;
+      continue;
+    }
+    if (CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) {
+      continue;
+    }
+
+    if (LINKING_VERBS.has(tok.lower)) {
+      // Check ahead (skipping negation/adverbs) for a progressive or auxiliary main verb.
+      let mainVerbIdx = -1;
+      for (let j = i + 1; j < Math.min(allTokens.length, i + 4); j += 1) {
+        const nextTok = allTokens[j];
+        if (nextTok.isNegation || CLAUSE_LEADERS_AND_NON_PREDICATES.has(nextTok.lower)) continue;
+        const isProgressive = nextTok.lower.endsWith('ing') && nextTok.lower.length > 4;
+        const isIrregParticiple = IRREGULAR_PAST_PARTICIPLES.has(nextTok.lower);
+        const isNonSlotEd =
+          nextTok.lower.endsWith('ed') &&
+          nextTok.lower.length > 4 &&
+          !lookupSlotFamilyValue(tables, nextTok.lower) &&
+          !lookupSlotFamilyValue(tables, nextTok.stem);
+        if (COPULA_VERBS.has(tok.lower) && (isProgressive || isIrregParticiple || isNonSlotEd)) {
+          mainVerbIdx = j;
+        }
+        break;
+      }
+      if (mainVerbIdx !== -1) {
+        predicateIndex = mainVerbIdx;
+        relation = allTokens[mainVerbIdx].stem;
+      } else {
+        predicateIndex = i;
+        relation = COPULA_VERBS.has(tok.lower) ? 'is' : tok.stem;
+      }
       break;
     }
-    if (!tok.isStopWord && tok.stem.length >= 2) {
-      // Skip leading subject token when a later verb/content token exists
-      if (i === 0 && subject && tok.lower === subject.toLowerCase().split(' ')[0]) continue;
-      if (subject && findWholePhrase(subject.toLowerCase(), tok.lower) !== -1 && contentTokens.length > 1) {
+
+    if (AUX_VERBS.has(tok.lower)) {
+      for (let j = i + 1; j < Math.min(allTokens.length, i + 4); j += 1) {
+        const nextTok = allTokens[j];
+        if (nextTok.isNegation || CLAUSE_LEADERS_AND_NON_PREDICATES.has(nextTok.lower)) continue;
+        if (!nextTok.isStopWord && nextTok.stem.length >= 2) {
+          predicateIndex = j;
+          relation = nextTok.stem;
+          break;
+        }
+      }
+      if (predicateIndex !== -1) break;
+      continue;
+    }
+
+    if (tok.isStopWord) continue;
+    if (referentSubject && findWholePhrase(referentSubject.toLowerCase(), tok.lower) !== -1) {
+      seenSubjectPosToken = true;
+      continue;
+    }
+
+    const looksLikeVerb =
+      (tok.lower.endsWith('ed') && tok.lower.length > 4) ||
+      (tok.lower.endsWith('ing') && tok.lower.length > 4) ||
+      (tok.stem !== tok.lower && !lookupRoleWord(tables, tok.lower));
+    if (seenSubjectPosToken && looksLikeVerb && tok.stem.length >= 2) {
+      predicateIndex = i;
+      relation = tok.stem;
+      break;
+    }
+
+    seenSubjectPosToken = true;
+  }
+
+  // Pass 2 fallback: skip leading subject noun phrase and take the next non-stop, non-leader content token.
+  if (predicateIndex === -1) {
+    let skippedSubject = false;
+    for (let i = clauseStartIdx; i < allTokens.length; i += 1) {
+      const tok = allTokens[i];
+      if (tok.isNegation || tok.isStopWord || tok.isFirstPerson) continue;
+      if (CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) continue;
+      if (referentSubject && findWholePhrase(referentSubject.toLowerCase(), tok.lower) !== -1) {
+        skippedSubject = true;
         continue;
       }
-      relation = tok.stem;
-      predicateIndex = i;
-      break;
+      if (!skippedSubject) {
+        skippedSubject = true;
+        continue;
+      }
+      if (tok.stem.length >= 2) {
+        predicateIndex = i;
+        relation = tok.stem;
+        break;
+      }
+    }
+  }
+
+  // Resolve subject: prefer matched known referent, else roleWordTable match or pre-predicate span.
+  let subject: string | null = referentSubject;
+  if (!subject) {
+    const preLimit = predicateIndex >= 0 ? predicateIndex : allTokens.length;
+    const preTokens: typeof allTokens = [];
+    for (let i = clauseStartIdx; i < preLimit; i += 1) {
+      const tok = allTokens[i];
+      if (tok.isNegation || tok.isStopWord || CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) continue;
+      if (tok.isFirstPerson) continue;
+      preTokens.push(tok);
+    }
+
+    let roleSubject: string | null = null;
+    for (let i = 0; i < preTokens.length; i += 1) {
+      const roleHit =
+        lookupRoleWord(tables, preTokens[i].lower) ?? lookupRoleWord(tables, preTokens[i].stem);
+      if (roleHit) {
+        roleSubject = roleHit.canonicalRole;
+        break;
+      }
+    }
+
+    if (roleSubject) {
+      subject = roleSubject;
+    } else if (preTokens.length > 0) {
+      const allCapitalized = preTokens.every(
+        (t) => t.surface.length > 0 && t.surface.charCodeAt(0) >= 65 && t.surface.charCodeAt(0) <= 90,
+      );
+      subject = allCapitalized
+        ? preTokens.map((t) => t.surface).join(' ')
+        : preTokens.map((t) => t.lower).join(' ');
+    } else if (hasFirstPerson) {
+      subject = speaker ?? 'I';
     }
   }
 
@@ -898,10 +1236,13 @@ function extractTripleFields(
   } else if (slotValue) {
     value = slotValue;
   } else {
+    const tailSlice = findClauseTailSlice(sentence, allTokens, predicateIndex);
+    const tailTokens = tailSlice
+      ? tokenizeClaimText(tailSlice, { removeStopWords: true, stem: true, preservePronouns: true })
+      : [];
     const tailParts: string[] = [];
-    const startIdx = predicateIndex >= 0 ? predicateIndex + 1 : 0;
-    for (let i = startIdx; i < allTokens.length; i += 1) {
-      const tok = allTokens[i];
+    for (let i = 0; i < tailTokens.length; i += 1) {
+      const tok = tailTokens[i];
       if (tok.isNegation || tok.isStopWord) continue;
       tailParts.push(tok.stem);
       if (tailParts.length >= 6) break;
@@ -953,6 +1294,7 @@ export function extractClaimsFromPassages(
       const timeCues = extractTimeCues(sentence);
       const contentTokens = extractContentTerms(sentence);
       const rawTokens = tokenizeClaimText(sentence, { stem: false });
+      const roleMentions = collectRoleMentions(sentence, options.wordTables);
 
       let hasFirstPerson = false;
       for (let t = 0; t < rawTokens.length; t += 1) {
@@ -962,7 +1304,7 @@ export function extractClaimsFromPassages(
         }
       }
 
-      const quoteInfo = detectSpeechTagAndQuote(sentence, candidateEntities);
+      const quoteInfo = detectSpeechTagAndQuote(sentence, candidateEntities, options.wordTables);
       const effectiveSpeaker = quoteInfo.isQuotedSpeech
         ? (quoteInfo.speechTagSpeaker ?? frameSpeaker)
         : frameSpeaker;
@@ -1007,6 +1349,7 @@ export function extractClaimsFromPassages(
         modeCue,
         contentTokens,
         slotFamily: triple.slotFamily,
+        roleMentions,
       };
 
       claims.push(record);
