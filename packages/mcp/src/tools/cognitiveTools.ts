@@ -16,6 +16,7 @@ import {
   buildYmirLoreScriptDraft,
   collapseSuperpositions,
   combineSourceEvidence,
+  compareCodeUnit,
   compileBayesianNetwork,
   compileLoreScriptBayesNodes,
   compileLoreScriptConstraints,
@@ -425,7 +426,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         }
 
         const rankedCards = Array.from(relevantMap.values())
-          .sort((a, b) => b.relScore - a.relScore || a.card.title.localeCompare(b.card.title))
+          .sort((a, b) => b.relScore - a.relScore || compareCodeUnit(a.card.title, b.card.title) || compareCodeUnit(a.card.nuid, b.card.nuid))
           .slice(0, 24)
           .map((x) => x.card);
 

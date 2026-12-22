@@ -141,7 +141,19 @@ function scheduleNextTaskWorkerTick(delayMs) {
   taskWorkerState.timer.unref();
 }
 
+function isPureOdinHeadlessMode(options = {}) {
+  return Boolean(
+    options?.pureOdin === true ||
+    process.env.ODIN_PURE_MODE === '1' ||
+    process.env.ODIN_DISABLE_LM === '1',
+  );
+}
+
 export function startBackgroundTaskWorker() {
+  if (isPureOdinHeadlessMode()) {
+    stopBackgroundTaskWorker('pure_odin_mode');
+    return false;
+  }
   const world = rt.state?.engine?.store?.getWorld('default');
   const autonomy = getAutonomySettings(world);
   if (!autonomy.autoRunTasks || taskWorkerState.pausedByCircuitBreaker) {
@@ -157,6 +169,10 @@ export function startBackgroundTaskWorker() {
 }
 
 export function syncBackgroundTaskWorker({ clearCircuitBreaker = false } = {}) {
+  if (isPureOdinHeadlessMode()) {
+    stopBackgroundTaskWorker('pure_odin_mode');
+    return false;
+  }
   if (clearCircuitBreaker) {
     taskWorkerState.pausedByCircuitBreaker = false;
     taskWorkerState.consecutiveErrors = 0;
@@ -182,6 +198,11 @@ export function syncBackgroundTaskWorker({ clearCircuitBreaker = false } = {}) {
  * 7. Atomic persistence of vault + odin-organ-state.json
  */
 export async function runBackgroundTaskWorkerTick(options = {}) {
+  if (isPureOdinHeadlessMode(options)) {
+    taskWorkerState.lastDecision = 'skipped';
+    taskWorkerState.lastSkipReason = 'pure_odin_mode';
+    return { ran: false, reason: 'pure_odin_mode' };
+  }
   const world = rt.state?.engine?.store?.getWorld('default');
   if (!world) {
     return { ran: false, reason: 'no_world' };
@@ -256,7 +277,8 @@ export async function runBackgroundTaskWorkerTick(options = {}) {
   });
   rt.state.behavioralControlState = gate.nextState;
   taskWorkerState.ticksRun += 1;
-  taskWorkerState.lastRunAt = new Date().toISOString();
+  const workerStamp = `tick:${String(Math.max(0, Math.trunc(world.tick ?? 0)) + 1).padStart(8, '0')}:worker:${String(taskWorkerState.ticksRun).padStart(6, '0')}`;
+  taskWorkerState.lastRunAt = workerStamp;
 
   if (!gate.allowed) {
     taskWorkerState.lastDecision = gate.decision;
@@ -274,7 +296,7 @@ export async function runBackgroundTaskWorkerTick(options = {}) {
             fields: {
               task_status: 'paused',
               task_block_reason: pauseReason,
-              task_updated_at: new Date().toISOString(),
+              task_updated_at: workerStamp,
             },
           },
         });
@@ -296,12 +318,14 @@ export async function runBackgroundTaskWorkerTick(options = {}) {
   try {
     const observer = options.observer ?? 'creator:odin';
     const role = options.role ?? 'creator';
-    const loopbackCfg = options.useLoopbackLm === false ? null : getDefaultLoopbackConfig();
+    const disablePassiveLm = options.useLoopbackLm === false || options.disablePassiveLm === true;
+    const loopbackCfg = disablePassiveLm ? null : getDefaultLoopbackConfig();
     const runnerCtx = buildTaskRunnerCtx(observer, role, loopbackCfg, {
       queueManaged: true,
       forceCommitPolicy: 'stage',
       backgroundWorker: true,
       preCheckedBehavioralGate: gate,
+      disablePassiveLm,
     });
     const stepFn = options.stepTaskOverride ?? stepTask;
     const stepRes = await stepFn(runningTask.nuid, runnerCtx);
