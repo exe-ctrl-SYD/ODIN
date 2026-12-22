@@ -91,16 +91,25 @@ test('Multi-mode tasks (learn/create/investigate), commit-or-stage policy, and p
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${server.address().port}`;
 
-    // A) Learn task with commit policy -> builds root + provisional artifacts + synthesis
+    // A) Chat task_create now defaults to stage (G1); verify commit lifecycle with explicit commitPolicy: 'commit'
     const learnChat = await post('/api/chat', {
       message: 'learn the python coding language',
       backendMode: 'odin-direct',
     });
     assert.equal(learnChat.toolResult?.tool, 'task_create');
     assert.equal(learnChat.toolResult?.data?.task?.mode, 'learn');
-    const learnNuid = learnChat.toolResult.data.task.nuid;
+    assert.equal(learnChat.toolResult?.data?.task?.commitPolicy, 'stage');
 
-    let learnTask = learnChat.toolResult.data.task;
+    const learnCommitCreate = await post('/api/tasks', {
+      goal: 'learn the python coding language',
+      mode: 'learn',
+      commitPolicy: 'commit',
+    });
+    assert.equal(learnCommitCreate.ok, true);
+    assert.equal(learnCommitCreate.task.commitPolicy, 'commit');
+    const learnNuid = learnCommitCreate.task.nuid;
+
+    let learnTask = learnCommitCreate.task;
     for (let i = 0; i < 8 && learnTask.status !== 'completed'; i += 1) {
       const stepRes = await post(`/api/tasks/${encodeURIComponent(learnNuid)}/step`, {});
       assert.equal(stepRes.ok, true);

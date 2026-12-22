@@ -52,6 +52,7 @@ export interface ClaimRecord {
   readonly modeCue?: string | null;
   readonly contentTokens?: readonly string[];
   readonly slotFamily?: string | null;
+  readonly roleMentions?: readonly string[];
 }
 
 export interface RoleWordEntry {

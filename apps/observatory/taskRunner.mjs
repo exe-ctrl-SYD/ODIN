@@ -134,13 +134,9 @@ export function createTaskCard(
   const scopeDocs = Array.isArray(explicitDocs) ? explicitDocs : matched.sourceDocs;
   const taskMode = classifyTaskMode(cleanGoal, mode, rawScopeBoxes.length > 0 || scopeDocs.length > 0);
   const resolvedCommitPolicy =
-    commitPolicy === 'stage' || commitPolicy === 'stage-only'
-      ? 'stage'
-      : commitPolicy === 'commit' || commitPolicy === 'auto-high-confidence'
-        ? 'commit'
-        : ctx.defaultCommitPolicy === 'stage-only'
-          ? 'stage'
-          : 'commit';
+    commitPolicy === 'commit' || commitPolicy === 'auto-high-confidence'
+      ? 'commit'
+      : 'stage';
   const preScope = gatherTaskScope(
     state.engine,
     world,

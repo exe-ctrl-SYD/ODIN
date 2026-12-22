@@ -6,3 +6,4 @@ export * from './claimTypes';
 export * from './claimTokenizer';
 export * from './wordTables';
 export * from './claimExtractor';
+export * from './narratorBinding';

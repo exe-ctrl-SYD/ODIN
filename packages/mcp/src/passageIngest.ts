@@ -1,8 +1,33 @@
 // @target: /packages/mcp/src/passageIngest.ts | @lang: typescript | @theory: Symbolic Ingestion
 // @intent: Keep an ingested passage as stored text, record every mention against its card and sentence, stub missing triple ends, and bind a conservative first-person self-introduction.
 
-import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '@workspace/core';
+import {
+  NarratorReadingStore,
+  bindNarratorIdentity,
+  detectUnquotedSelfIntroduction,
+  hasUnquotedFirstPerson,
+  type CoreCardRecord,
+  type CoreLinkRecord,
+  type CoreWorldState,
+  type NarratorHypothesisLink,
+  type NarratorReading,
+} from '@workspace/core';
 import type { TextacyExtractedEntity, TextacyProseAnalysis, TextacySVOTriple } from '@workspace/linguistics';
+
+const fallbackNarratorStores = new WeakMap<CoreWorldState, NarratorReadingStore>();
+
+function getWorldNarratorStore(
+  world: CoreWorldState,
+  explicit?: NarratorReadingStore,
+): NarratorReadingStore {
+  if (explicit) return explicit;
+  let store = fallbackNarratorStores.get(world);
+  if (!store) {
+    store = new NarratorReadingStore();
+    fallbackNarratorStores.set(world, store);
+  }
+  return store;
+}
 
 export const PASSAGE_TAG = 'yggdrasil-passage';
 export const INGEST_TAG = 'yggdrasil-ingested';
@@ -112,6 +137,8 @@ export interface NarratorBinding {
   basis: 'self-introduction' | 'same-source' | null;
   conflict: string | null;
   limits: string[];
+  reading: NarratorReading;
+  hypothesisLinks: readonly NarratorHypothesisLink[];
 }
 
 export interface IngestPassageResult {
@@ -138,6 +165,7 @@ export interface IngestPassageDeps {
   prose: string;
   analysis: TextacyProseAnalysis;
   rootNuid: string;
+  narratorStore?: NarratorReadingStore;
   findCard(title: string): CoreCardRecord | null;
   allocateNuid(title: string, sig?: string): string;
   inferSig(title: string, explicitSig?: string): string;
@@ -184,12 +212,6 @@ function headWord(name: string): string {
   return (parts[parts.length - 1] ?? '').replace(/[^A-Za-z'-]/g, '');
 }
 
-function isFirstPersonSentence(sentence: string): boolean {
-  return /(?:^|[^A-Za-z])(I|I\x27m|I\u2019m|I\x27d|I\u2019d|I\x27ll|I\u2019ll|I\x27ve|I\u2019ve|me|my|myself)(?:[^A-Za-z]|$)/.test(
-    sentence,
-  );
-}
-
 function containsWholeTerm(haystack: string, term: string): boolean {
   const hay = haystack.toLowerCase();
   const needle = term.toLowerCase();
@@ -210,26 +232,16 @@ function containsWholeTerm(haystack: string, term: string): boolean {
 }
 
 /**
- * Bind "I am Name", "I'm Name", or "my name is Name" at the start of a sentence.
- * Returns null when the sentence does not make that introduction.
+ * Bind unquoted "I am Name", "I'm Name", or "my name is Name" in the narrative frame.
+ * Quoted dialogue ("I am X") never binds a frame narrator.
  */
 export function detectSelfIntroduction(sentence: string): string | null {
-  const text = sentence.trim();
-  const patterns = [
-    /^I am ([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/,
-    /^I\x27m ([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/,
-    /^I\u2019m ([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/,
-    /^[Mm]y name is ([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b/,
-  ];
-  for (const pattern of patterns) {
-    const match = pattern.exec(text);
-    if (!match?.[1]) continue;
-    const name = cleanName(match[1]);
-    const lead = name.split(/\s+/)[0]?.toLowerCase() ?? '';
-    if (!name || NAME_LEAD.has(lead)) continue;
-    return name;
-  }
-  return null;
+  const name = detectUnquotedSelfIntroduction(sentence);
+  if (!name) return null;
+  const cleaned = cleanName(name);
+  const lead = cleaned.split(/\s+/)[0]?.toLowerCase() ?? '';
+  if (!cleaned || NAME_LEAD.has(lead)) return null;
+  return cleaned;
 }
 
 function lookupPos(lexicon: LemmaLexicon, word: string): string | null {
@@ -376,19 +388,6 @@ export function isRejectedEntityName(
     return true;
   }
   return false;
-}
-
-function findSourceNarrator(world: CoreWorldState, sourceTitle: string): string | null {
-  let found: string | null = null;
-  for (const card of world.cards.values()) {
-    if (!card || card.deleted) continue;
-    if (!(card.tags ?? []).includes(PASSAGE_TAG)) continue;
-    if (String(card.fields?.source_title ?? '') !== sourceTitle) continue;
-    const name = cleanName(String(card.fields?.narrator_name ?? ''));
-    if (!name) continue;
-    if (!found) found = name;
-  }
-  return found;
 }
 
 function relSlug(raw: string): string {
@@ -579,6 +578,27 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   const liftedTriples = liftWikiSemanticTriples(sentences);
   const sentenceOneDef = sentences[0] ? extractSentenceOneDefinition(sentences[0]) : null;
 
+  const narratorStore = getWorldNarratorStore(deps.world, deps.narratorStore);
+  const priorReading = narratorStore.getActive(sourceTitle);
+  const prior = priorReading?.boundName ?? null;
+  const knownEntityNames: string[] = [];
+  for (const existing of deps.world.cards.values()) {
+    if (!existing || existing.deleted || existing.nuid === deps.rootNuid) continue;
+    if ((existing.tags ?? []).includes(PASSAGE_TAG)) continue;
+    if (existing.title.trim()) knownEntityNames.push(existing.title.trim());
+  }
+
+  let reading: NarratorReading = bindNarratorIdentity(
+    [{ passageId: sourceTitle, text: deps.prose }],
+    {
+      sourceSetId: sourceTitle,
+      knownEntities: knownEntityNames,
+      priorReading,
+      sequence: narratorStore.list(sourceTitle).length + 1,
+      batchId: deps.batchId,
+    },
+  );
+
   let introduced: string | null = null;
   for (const sentence of sentences) {
     const name = detectSelfIntroduction(sentence);
@@ -587,7 +607,22 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       break;
     }
   }
-  const prior = findSourceNarrator(deps.world, sourceTitle);
+
+  const boundIsRejected = Boolean(
+    reading.boundName && isRejectedEntityName(reading.boundName, deps.lexicon, verbSurfaces, deps.prose),
+  );
+  if (boundIsRejected) {
+    reading = {
+      ...reading,
+      boundName: null,
+      displayLabel: 'Narrator (unbound)',
+      status: 'unbound',
+      evidenceQuotes: [],
+      unboundReason: 'no_candidate_cleared_threshold',
+      hypothesisLinks: [],
+    };
+  }
+
   let narratorName: string | null = null;
   let basis: NarratorBinding['basis'] = null;
   let conflict: string | null = null;
@@ -595,13 +630,66 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     narratorName = prior;
     basis = 'same-source';
     conflict = `This passage says "I am ${introduced}", but source "${sourceTitle}" is already bound to ${prior}. First-person sentences stay with ${prior}.`;
+    reading = {
+      ...reading,
+      boundName: prior,
+      displayLabel: prior,
+      status: 'bound',
+      evidenceQuotes: priorReading?.evidenceQuotes ?? reading.evidenceQuotes,
+      unboundReason: null,
+      hypothesisLinks: priorReading?.hypothesisLinks ?? [],
+    };
   } else if (introduced) {
     narratorName = introduced;
     basis = 'self-introduction';
-  } else if (prior) {
+    if (reading.boundName?.toLowerCase() !== introduced.toLowerCase() || reading.status !== 'bound') {
+      const evidenceLine = sentences.find((s) => detectSelfIntroduction(s) === introduced) ?? deps.prose;
+      reading = {
+        ...reading,
+        boundName: introduced,
+        displayLabel: introduced,
+        status: 'bound',
+        evidenceQuotes: [evidenceLine],
+        unboundReason: null,
+        hypothesisLinks: [
+          {
+            linkId: `hyp:${reading.readingId}:${introduced.toLowerCase().replace(/\s+/g, '_')}`,
+            readingId: reading.readingId,
+            sourceSetId: sourceTitle,
+            speakerLabel: 'I',
+            entityName: introduced,
+            relation: 'speaker_equals_entity',
+            kind: 'hypothesis_link',
+            confidenceMilli: 700,
+            evidenceQuotes: [evidenceLine],
+            isEntityMerge: false,
+            undoable: true,
+            canonWrite: false,
+          },
+        ],
+      };
+    }
+  } else if (reading.status === 'bound' && reading.boundName) {
+    narratorName = reading.boundName;
+    basis = prior && prior.toLowerCase() === reading.boundName.toLowerCase() ? 'same-source' : 'self-introduction';
+  } else if (prior && priorReading) {
     narratorName = prior;
     basis = 'same-source';
+    reading = {
+      ...reading,
+      boundName: prior,
+      displayLabel: prior,
+      status: 'bound',
+      evidenceQuotes: priorReading.evidenceQuotes,
+      unboundReason: null,
+      hypothesisLinks: priorReading.hypothesisLinks.map((link) => ({
+        ...link,
+        linkId: `hyp:${reading.readingId}:${prior.toLowerCase().replace(/\s+/g, '_')}`,
+        readingId: reading.readingId,
+      })),
+    };
   }
+  narratorStore.record(reading);
 
   const passageTitle = uniqueTitle(deps.findCard, sourceTitle);
   const passageSig = 'DOC';
@@ -623,7 +711,6 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       source_span: [0, deps.prose.length],
       source_start: 0,
       source_end: deps.prose.length,
-      ...(narratorName ? { narrator_name: narratorName, narrator_basis: basis ?? '' } : {}),
     },
   };
   deps.createCard(passageCard);
@@ -778,7 +865,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   };
 
   for (const sentence of sentences) {
-    if (narratorName && isFirstPersonSentence(sentence)) {
+    if (narratorName && hasUnquotedFirstPerson(sentence)) {
       addSentence(byKey.get(narratorName.toLowerCase())?.card ?? deps.findCard(narratorName), sentence);
     }
     const titled = Array.from(byKey.values()).sort((a, b) => b.card.title.length - a.card.title.length);
@@ -849,7 +936,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     const cleaned = canonicalEntityName(raw);
     if (!cleaned) return null;
     const lower = cleaned.toLowerCase();
-    if (narratorName && (lower === 'i' || lower === 'me' || lower === 'narrator' || lower === narratorName.toLowerCase())) {
+    if (
+      narratorName &&
+      (((lower === 'i' || lower === 'me') && hasUnquotedFirstPerson(sentence)) ||
+        lower === 'narrator' ||
+        lower === narratorName.toLowerCase())
+    ) {
       return byKey.get(narratorName.toLowerCase())?.card ?? deps.findCard(narratorName);
     }
     if (isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, deps.prose)) return null;
@@ -918,6 +1010,8 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       basis,
       conflict,
       limits: conflict ? [...NARRATOR_BINDING_LIMITS, conflict] : [...NARRATOR_BINDING_LIMITS],
+      reading,
+      hypothesisLinks: reading.hypothesisLinks,
     },
     stubNuids,
     mergedStubs,
