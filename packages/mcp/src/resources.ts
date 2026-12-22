@@ -5,6 +5,8 @@ import {
   LORESCRIPT_V5_GBNF_GRAMMAR,
   RUNE_V5_GBNF_GRAMMAR,
   buildOpCallGbnfGrammar,
+  isTaskCardRecord,
+  normalizeTaskCardView,
 } from '@workspace/core';
 import { ROOT_ANCHOR_NUID, type OdinMcpSession } from './headlessSession';
 import type {
@@ -154,14 +156,8 @@ export function readOdinMcpResource(
   if (uri === 'odin://tasks/active') {
     const tasks = engine.queries.card
       .list({ worldId, observer: eff.observer, role: eff.role })
-      .filter((c) => c.tags?.includes('odin-task') || Boolean(c.fields?.odin_task_goal))
-      .map((t) => ({
-        nuid: t.nuid,
-        title: t.title,
-        goal: t.fields?.odin_task_goal,
-        status: t.fields?.odin_task_status ?? 'active',
-        steps: t.fields?.odin_task_steps ?? 0,
-      }));
+      .filter((c) => isTaskCardRecord(c))
+      .map((t) => normalizeTaskCardView(t));
     return { uri, mimeType: 'application/json', text: JSON.stringify({ tasks }, null, 2) };
   }
 

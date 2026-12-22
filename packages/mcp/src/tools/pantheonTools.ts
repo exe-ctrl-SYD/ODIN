@@ -7,10 +7,13 @@ import {
   CognitiveSymbolTable,
   FactArena,
   LORESCRIPT_V5_GBNF_GRAMMAR,
+  buildCanonicalTaskFields,
   buildDirectedGraphIndexFromCoreWorld,
   buildEvidencePacket,
   buildOpCallGbnfGrammar,
+  buildTaskHtnPlan,
   captureDeterministicTurnTrace,
+  classifyTaskMode,
   compileAfferentSensoryFrame,
   compileLoreScriptHtnTasks,
   compileLoreScriptProgram,
@@ -23,12 +26,15 @@ import {
   filterCardForObserver,
   getDomainGeneralGapQuestion,
   isLegacyTabletopQuestionText,
+  isTaskCardRecord,
   loadWorldIntoArena,
   normalizeLexicalPos,
+  normalizeTaskCardView,
   parseCognitiveLidQueryDirective,
   parseLoreScriptQueryDirective,
   planCoreNarrativeFromDrives,
   planHtnTask,
+  renderTaskLoreScriptBlock,
   validateLmProposalAgainstProprioception,
   validateLoreScriptV5AgainstGbnf,
   type ContextPurpose,
@@ -39,6 +45,7 @@ import {
   type ObserverRole,
   type OdinCatalogueOpName,
 } from '@workspace/core';
+import { executeHeadlessTaskStep } from '../taskExecutor';
 import { restoreCanon, snapshotCanon } from '../canonSnapshot';
 import { ingestStoredPassage } from '../passageIngest';
 import {
@@ -2693,6 +2700,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     loreScriptHtn: z.string().optional().describe('Optional @TASK / @METHOD Rune source for htn_decompose.'),
     drives: z.record(z.number()).optional().describe('Utility drive weights in milli-units (0-1000), e.g. { curiosity: 800, safety: 500 }.'),
     taskNuid: z.string().optional().describe('Task card NUID for task_step or task_status.'),
+    mode: z.enum(['investigate', 'learn', 'create']).optional().describe('Optional task mode for task_create.'),
+    commitPolicy: z.enum(['stage', 'commit']).optional().describe('Optional commit policy for task_create (defaults to stage).'),
+    scopeBoxes: z.array(z.string()).optional().describe('Optional Source Box NUIDs scoping task_create.'),
+    scopeDocs: z.array(z.string()).optional().describe('Optional source document names scoping task_create.'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
   });
@@ -2705,7 +2716,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     schema: nornSchema,
     readOnlyHint: false,
     organGroup: 'specialist',
-    handler: (args, rpcCtx) => {
+    handler: async (args, rpcCtx) => {
       const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
       const engine = session.getEngine();
       const world = session.getWorld();
@@ -2771,21 +2782,40 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'task_status') {
         const tasks = engine.queries.card
           .list({ worldId, observer: eff.observer, role: eff.role })
-          .filter((c) => c.tags?.includes('odin-task') || Boolean(c.fields?.odin_task_goal));
+          .filter((c) => isTaskCardRecord(c))
+          .map((t) => normalizeTaskCardView(t));
+        const filtered = args.taskNuid
+          ? tasks.filter((t) => t.nuid.toLowerCase() === args.taskNuid!.trim().toLowerCase())
+          : tasks;
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Active Norn Tasks (${tasks.length})\n` +
-            tasks
-              .map((t) => `- ${t.nuid} "${t.title}" status=${String(t.fields?.odin_task_status ?? 'active')}`)
+          `@RUNE_CONTEXT 1\n// Active Norn Tasks (${filtered.length})\n` +
+            filtered
+              .map(
+                (t) =>
+                  `- ${t.nuid} "${t.title}" status=${t.status} step=${t.stepIndex}/${t.steps.length} (${t.currentStep}) slices=${t.slicesRun}` +
+                  (t.blockReason ? ` block="${t.blockReason}"` : ''),
+              )
               .join('\n'),
           {
             ok: true,
             action: 'task_status',
-            tasks: tasks.map((t) => ({
+            tasks: filtered.map((t) => ({
               nuid: t.nuid,
+              taskId: t.taskId,
               title: t.title,
-              goal: t.fields?.odin_task_goal,
-              status: t.fields?.odin_task_status ?? 'active',
-              steps: t.fields?.odin_task_steps ?? 0,
+              goal: t.goal,
+              mode: t.mode,
+              status: t.status,
+              currentStep: t.currentStep,
+              stepIndex: t.stepIndex,
+              steps: t.steps,
+              slicesRun: t.slicesRun,
+              quietPasses: t.quietPasses,
+              commitPolicy: t.commitPolicy,
+              blockReason: t.blockReason,
+              updatedAt: t.updatedAt,
+              lastBatchId: t.lastBatchId,
+              findingsSummary: t.findingsSummary,
             })),
           },
         );
@@ -2797,50 +2827,129 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         if (args.action === 'task_create') {
           const goal = String(args.goal ?? 'Synthesize vault frontier').trim();
-          const nuid = session.allocateNextNuid(`Task ${goal.slice(0, 24)}`, 'TSK');
-          const batchId = `mcp-task-${world.tick + 1}`;
+          const scopeBoxes = Array.isArray(args.scopeBoxes) ? args.scopeBoxes.filter((id) => world.cards.has(id)) : [];
+          const scopeDocs = Array.isArray(args.scopeDocs) ? args.scopeDocs : [];
+          const hasExplicitScope = scopeBoxes.length > 0 || scopeDocs.length > 0;
+          const taskMode = classifyTaskMode(goal, args.mode, hasExplicitScope);
+          const commitPolicy = args.commitPolicy === 'commit' ? 'commit' : 'stage';
+          const visibleScopeCount = engine.queries.card
+            .list({ worldId, observer: eff.observer, role: eff.role })
+            .filter((c) => !isTaskCardRecord(c) && c.nuid !== ROOT_ANCHOR_NUID).length;
+          const steps = buildTaskHtnPlan(goal, visibleScopeCount > 0, taskMode);
+          const nuid = session.allocateNextNuid(`Task ${goal.slice(0, 24)}`, 'PRJ');
+          const batchId = `mcp-task-${world.tick + 1}-${Date.now().toString(36)}`;
+          const nowIso = new Date().toISOString();
+          const canonicalFields = buildCanonicalTaskFields({
+            taskId: nuid,
+            goal,
+            mode: taskMode,
+            status: 'running',
+            commitPolicy,
+            steps,
+            stepIndex: 0,
+            slicesRun: 0,
+            quietPasses: 0,
+            lmCalls: 0,
+            scopeBoxes,
+            scopeDocs,
+            frontier: [],
+            artifacts: [],
+            findings: [],
+            findingsSummary: '',
+            openGaps: [],
+            stagedLowConf: [],
+            blockReason: '',
+            lastBatchId: batchId,
+            updatedAt: nowIso,
+            repairDepth: 0,
+            intentionId: null,
+          });
           engine.commands.card.create({
             worldId,
             actor: `mcp:${eff.observer}`,
             batchId,
+            mode: 'discovery',
             card: {
               id: nuid,
               nuid,
-              title: `Task: ${goal}`,
-              sig: 'TSK',
-              type: 'TSK',
-              templateId: getDefaultTemplateIdSafe('TSK'),
-              content: `@TASK:[resolve_goal]\n// Goal: ${goal}`,
-              tags: ['odin-task'],
-              fields: { summary: goal, odin_task_goal: goal, odin_task_status: 'in_progress', odin_task_steps: 0 },
+              title: `Task: ${goal.slice(0, 44)}${goal.length > 44 ? '...' : ''}`,
+              sig: 'PRJ',
+              type: 'PRJ',
+              parentPlaceNuid: ROOT_ANCHOR_NUID,
+              templateId: getDefaultTemplateIdSafe('PRJ'),
+              content: renderTaskLoreScriptBlock({
+                nuid,
+                goal,
+                mode: taskMode,
+                commitPolicy,
+                status: 'running',
+                scopeDocs,
+                steps,
+                stepIndex: 0,
+              }),
+              tags: ['odin-task', 'htn-planned', `task-mode-${taskMode}`],
+              fields: {
+                summary: goal,
+                ...canonicalFields,
+              },
             },
           });
           session.persistVault();
           rpcCtx.notifyResourceUpdated('odin://tasks/active');
-          return makeToolResult(`@RUNE_CONTEXT 1\n// Created Norn Task ${nuid}: "${goal}"`, {
-            ok: true,
-            action: 'task_create',
-            taskNuid: nuid,
-            goal,
-            batchId,
-          });
+          const createdView = normalizeTaskCardView(world.cards.get(nuid)!);
+          return makeToolResult(
+            `@RUNE_CONTEXT 1\n// Created Norn Task ${nuid} (${taskMode}, policy=${commitPolicy}, ${steps.length} HTN steps): "${goal}"`,
+            {
+              ok: true,
+              action: 'task_create',
+              taskNuid: nuid,
+              goal,
+              batchId,
+              task: createdView,
+            },
+          );
         }
 
-        const taskCard = args.taskNuid ? world.cards.get(args.taskNuid) : [...world.cards.values()].find((c) => c.tags?.includes('odin-task'));
-        if (!taskCard) {
+        const taskCard = args.taskNuid
+          ? world.cards.get(args.taskNuid)
+          : [...world.cards.values()].find((c) => isTaskCardRecord(c));
+        if (!taskCard || !isTaskCardRecord(taskCard)) {
           return makeToolResult('No active Norn task card found to step.', { ok: false, error: 'task_not_found' }, true);
         }
-        const nextSteps = Number(taskCard.fields?.odin_task_steps ?? 0) + 1;
-        taskCard.fields = {
-          ...(taskCard.fields ?? {}),
-          odin_task_steps: nextSteps,
-          odin_task_status: nextSteps >= 3 ? 'completed' : 'in_progress',
-        };
-        session.persistVault();
+
+        const stepRes = session.stepTaskCard
+          ? await session.stepTaskCard(taskCard.nuid, eff.observer, eff.role)
+          : await executeHeadlessTaskStep(session, taskCard.nuid, eff.observer, eff.role);
+
         rpcCtx.notifyResourceUpdated('odin://tasks/active');
+        if (!stepRes.ok) {
+          return makeToolResult(
+            `Task step failed: ${String(stepRes.error ?? 'unknown error')}`,
+            { ok: false, action: 'task_step', taskNuid: taskCard.nuid, error: stepRes.error },
+            true,
+          );
+        }
+        const taskView = (stepRes.task as Record<string, unknown> | undefined) ?? normalizeTaskCardView(world.cards.get(taskCard.nuid)!);
+        const execStep = String(stepRes.executedStep ?? taskView.currentStep ?? 'none');
+        const nextStatus = String(taskView.status ?? stepRes.status ?? 'running');
+        const slices = Number(taskView.slicesRun ?? 0);
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Stepped Norn Task ${taskCard.nuid} -> step=${nextSteps} status=${taskCard.fields.odin_task_status}`,
-          { ok: true, action: 'task_step', taskNuid: taskCard.nuid, steps: nextSteps, status: taskCard.fields.odin_task_status },
+          `@RUNE_CONTEXT 1\n// Stepped Norn Task ${taskCard.nuid} step="${execStep}" status=${nextStatus} slices=${slices}` +
+            (taskView.findingsSummary ? `\n// ${String(taskView.findingsSummary)}` : '') +
+            (taskView.blockReason ? `\n// Block: ${String(taskView.blockReason)}` : ''),
+          {
+            ok: true,
+            action: 'task_step',
+            taskNuid: taskCard.nuid,
+            executedStep: execStep,
+            status: nextStatus,
+            steps: slices,
+            committedOps: stepRes.committedOps ?? 0,
+            batchId: stepRes.batchId ?? null,
+            pausedByBrake: Boolean(stepRes.pausedByBrake),
+            deferredByBrake: Boolean(stepRes.deferredByBrake),
+            task: taskView,
+          },
         );
       }
 

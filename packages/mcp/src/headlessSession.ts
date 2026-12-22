@@ -111,6 +111,7 @@ export interface OdinMcpSession {
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
+  stepTaskCard?(taskNuidOrRef: string | null, observer: string, role: ObserverRole): Promise<Record<string, unknown>>;
   close(): void;
 }
 

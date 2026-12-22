@@ -24,9 +24,12 @@ import { ROOT_ANCHOR_NUID } from '../httpUtils.mjs';
 import {
   DATA_ROOT_DIR,
   getActiveWorkspacePaths,
+  getDefaultLoopbackConfig,
   rt,
   semanticIndex,
 } from '../runtimeState.mjs';
+import { buildTaskRunnerCtx } from '../nornAndHeartbeat.mjs';
+import { stepTask } from '../../taskRunner.mjs';
 import {
   allocateNextNuid,
   ensureBeliefLedger,
@@ -162,6 +165,12 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     reindexSemantics() {
       reindexWorldSemantics(true);
+    },
+    async stepTaskCard(taskNuidOrRef, observer, role) {
+      return stepTask(
+        taskNuidOrRef,
+        buildTaskRunnerCtx(observer, role, getDefaultLoopbackConfig(), { queueManaged: true }),
+      );
     },
     close() {
       jobs.cancelAll();

@@ -422,6 +422,7 @@ export function runCortexForwardPass(
       if (
         c.fields?.odin_container_kind === 'source_box' ||
         c.fields?.odin_container_kind === 'source_passage' ||
+        Boolean(c.fields?.task_goal) ||
         Boolean(c.fields?.odin_task_goal)
       ) {
         continue;

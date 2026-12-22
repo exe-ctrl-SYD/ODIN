@@ -449,6 +449,7 @@ function isExcludedFromSynthesis(card: CoreCardRecord): boolean {
   if (
     fields.odin_epistemic_role === 'emergent_thesis' ||
     fields.odin_container_kind === 'source_box' ||
+    Boolean(fields.task_goal) ||
     Boolean(fields.odin_task_goal)
   ) {
     return true;

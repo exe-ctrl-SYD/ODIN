@@ -201,6 +201,7 @@ function isExcludedContainerOrSynthesisCard(card: CoreCardRecord): boolean {
     String(fields.source_tier ?? '').trim().toLowerCase() === 'model' ||
     (String(fields.provisional_coined ?? '').trim().toLowerCase() === 'true' &&
       String(fields.status ?? '').trim().toLowerCase() === 'provisional') ||
+    Boolean(fields.task_goal) ||
     Boolean(fields.odin_task_goal)
   ) {
     return true;

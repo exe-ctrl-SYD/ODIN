@@ -2,11 +2,15 @@
 // @intent: Persistent Card-Native Task Engine (PRJ Task Cards, Norn HTN planning, bounded background slice execution, scoped passive LM backboard with Sigrun grounding, 3-band confidence gate, and cross-box bridge discovery).
 
 import {
-  CognitiveSymbolTable,
-  FactArena,
-  SIMULATION_CONTRACT_VERSION,
+  buildCanonicalTaskFields,
+  buildTaskHtnPlan,
+  classifyTaskMode,
   compareCodeUnit,
-  planHtnTask,
+  isCanonSealedCard,
+  isCardHeimdallBoundaryRestricted,
+  isTaskCardRecord,
+  normalizeTaskCardView,
+  renderTaskLoreScriptBlock,
 } from '../../packages/core/dist/index.js';
 import { analyzeProseWithTextacy } from '../../packages/linguistics/dist/index.js';
 import {
@@ -23,113 +27,7 @@ import {
   resolveScopedSourcesFromText,
 } from './sourceBoxes.mjs';
 
-const HTN_STEPS = [
-  'scope_and_audit_cards',
-  'enrich_card_graph',
-  'discover_graph_structure',
-  'hypothesis_tournament',
-  'synthesize_findings',
-];
-
-const LEARN_HTN_STEPS = [
-  'decompose_curriculum',
-  'scout_and_materialize',
-  'queue_curiosity_and_link',
-  'synthesize_findings',
-];
-
-const CREATE_HTN_STEPS = [
-  'architect_blueprint',
-  'populate_entities_and_lore',
-  'valkyrie_consistency_audit',
-  'synthesize_findings',
-];
-
-function makeHtnDomain(rootTaskId, label, steps) {
-  return {
-    tasks: {
-      [rootTaskId]: {
-        id: rootTaskId,
-        label,
-        domain: 'general',
-        methods: [
-          {
-            id: `m_${rootTaskId}`,
-            taskId: rootTaskId,
-            priority: 10,
-            preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
-            subtasks: steps,
-          },
-        ],
-      },
-    },
-    primitives: steps.map((id) => ({
-      id,
-      name: id,
-      cost: 1,
-      preconditions: [],
-      effects: [{ fact: `${id}_done`, value: true }],
-    })),
-  };
-}
-
-const INVESTIGATE_HTN_DOMAIN = makeHtnDomain('investigate_cards', 'Investigate Scoped Cards', HTN_STEPS);
-const LEARN_HTN_DOMAIN = makeHtnDomain('learn_domain', 'Learn & Materialize Domain Knowledge', LEARN_HTN_STEPS);
-const CREATE_HTN_DOMAIN = makeHtnDomain('create_domain', 'Architect & Populate World or System', CREATE_HTN_STEPS);
-
-export function classifyTaskMode(goalText, explicitMode = null, hasExplicitScope = false) {
-  const normExplicit = String(explicitMode ?? '').trim().toLowerCase();
-  if (normExplicit === 'learn' || normExplicit === 'create' || normExplicit === 'investigate') {
-    return normExplicit;
-  }
-  const clean = String(goalText ?? '').trim();
-  const isStrongLearn = /^(?:learn|study|research|understand|master|teach\s+yourself)\b/i.test(clean);
-  const isStrongCreate = /^(?:make\s+up|invent|worldbuild|build|design|architect|generate)\b/i.test(clean);
-  if (hasExplicitScope && !isStrongLearn && !isStrongCreate) {
-    return 'investigate';
-  }
-  if (/\b(?:learn|study|research|understand|master|curriculum|tutorial)\b/i.test(clean)) {
-    return 'learn';
-  }
-  if (/\b(?:make\s+up|build|create|design|invent|worldbuild|generate|architect)\b/i.test(clean)) {
-    return 'create';
-  }
-  return 'investigate';
-}
-
-export function buildTaskHtnPlan(goalText, hasScopeCards = true, mode = 'investigate') {
-  const normMode = mode === 'learn' || mode === 'create' ? mode : 'investigate';
-  const domain =
-    normMode === 'learn' ? LEARN_HTN_DOMAIN : normMode === 'create' ? CREATE_HTN_DOMAIN : INVESTIGATE_HTN_DOMAIN;
-  const rootTaskId =
-    normMode === 'learn' ? 'learn_domain' : normMode === 'create' ? 'create_domain' : 'investigate_cards';
-  const fallbackSteps =
-    normMode === 'learn' ? LEARN_HTN_STEPS : normMode === 'create' ? CREATE_HTN_STEPS : HTN_STEPS;
-
-  const symbols = new CognitiveSymbolTable();
-  const arena = new FactArena({ symbols, initialCapacity: 32 });
-  const eid = symbols.internEntity('ODIN-TASK-PLAN');
-  arena.setBool(eid, symbols.internKey('has_goal'), Boolean(String(goalText ?? '').trim()));
-  arena.setBool(eid, symbols.internKey('has_cards'), Boolean(hasScopeCards));
-
-  const res = planHtnTask({
-    domain,
-    rootTaskId,
-    arena,
-    entityId: eid,
-    cycle: {
-      contractVersion: SIMULATION_CONTRACT_VERSION,
-      worldId: 'default',
-      actorNuid: 'ODIN-TASK-PLAN',
-      tick: 1,
-      seed: 1337,
-      mode: 'planning',
-    },
-  });
-  return res.ok && res.plan
-    ? res.plan.steps.map((s) => s.actionId)
-    : [...fallbackSteps];
-}
+export { buildTaskHtnPlan, classifyTaskMode };
 
 function safeJsonParse(raw, fallback) {
   if (!raw || typeof raw !== 'string') return fallback;
@@ -141,48 +39,11 @@ function safeJsonParse(raw, fallback) {
 }
 
 export function isTaskCard(card) {
-  return Boolean(card && !card.deleted && card.sig === 'PRJ' && Array.isArray(card.tags) && card.tags.includes('odin-task'));
+  return isTaskCardRecord(card);
 }
 
 export function serializeTaskCardView(card) {
-  const f = card.fields ?? {};
-  const mode = f.task_mode === 'learn' || f.task_mode === 'create' ? f.task_mode : 'investigate';
-  const commitPolicy = f.task_commit_policy === 'stage' ? 'stage' : 'commit';
-  const defaultSteps = mode === 'learn' ? LEARN_HTN_STEPS : mode === 'create' ? CREATE_HTN_STEPS : HTN_STEPS;
-  const steps = safeJsonParse(f.task_steps_json, defaultSteps);
-  const openGaps = safeJsonParse(f.task_open_gaps_json, []);
-  const findings = safeJsonParse(f.task_findings_json, []);
-  const stagedLowConf = safeJsonParse(f.task_staged_low_conf_json, []);
-  const scopeBoxes = safeJsonParse(f.task_scope_boxes, []);
-  const scopeDocs = safeJsonParse(f.task_scope_docs, []);
-  const frontier = safeJsonParse(f.task_frontier_json, []);
-  const artifacts = safeJsonParse(f.task_artifacts_json, []);
-  const stepIndex = Math.max(0, Math.min(steps.length, Math.trunc(Number(f.task_step_index ?? 0))));
-  return {
-    nuid: card.nuid,
-    title: card.title,
-    goal: String(f.task_goal ?? ''),
-    mode,
-    commitPolicy,
-    status: String(f.task_status ?? 'planned'),
-    steps,
-    stepIndex,
-    currentStep: steps[stepIndex] ?? 'done',
-    slicesRun: Math.trunc(Number(f.task_slices_run ?? 0)),
-    quietPasses: Math.trunc(Number(f.task_quiet_passes ?? 0)),
-    lmCalls: Math.trunc(Number(f.task_lm_calls ?? 0)),
-    scopeBoxes,
-    scopeDocs,
-    frontier,
-    artifacts,
-    rootArtifactNuid: f.task_root_artifact_nuid ? String(f.task_root_artifact_nuid) : null,
-    findings,
-    findingsSummary: String(f.task_findings_summary ?? ''),
-    openGaps,
-    stagedLowConf,
-    lastBatchId: f.task_last_batch_id ? String(f.task_last_batch_id) : null,
-    updatedAt: String(f.task_updated_at ?? ''),
-  };
+  return normalizeTaskCardView(card);
 }
 
 export function listTaskCards(world) {
@@ -201,38 +62,27 @@ export function findTaskCard(world, ref = null) {
   if (tasks.length === 0) return null;
   if (!ref) {
     const active = tasks.find((t) => {
-      const st = String(t.fields?.task_status ?? '');
+      const st = normalizeTaskCardView(t).status;
       return st === 'running' || st === 'needs_input' || st === 'planned';
     });
     if (active) return active;
-    return tasks.sort((a, b) => compareCodeUnit(String(b.fields?.task_updated_at ?? ''), String(a.fields?.task_updated_at ?? '')))[0];
+    return tasks.sort((a, b) =>
+      compareCodeUnit(normalizeTaskCardView(b).updatedAt || '', normalizeTaskCardView(a).updatedAt || ''),
+    )[0];
   }
   const clean = String(ref).trim().toLowerCase();
   return (
     tasks.find((t) => t.nuid.toLowerCase() === clean) ??
-    tasks.find((t) => t.title.toLowerCase().includes(clean) || String(t.fields?.task_goal ?? '').toLowerCase().includes(clean)) ??
+    tasks.find((t) => {
+      const v = normalizeTaskCardView(t);
+      return t.title.toLowerCase().includes(clean) || v.goal.toLowerCase().includes(clean);
+    }) ??
     null
   );
 }
 
 function renderTaskLoreScript(view) {
-  const status = view.status;
-  const scopeLabel = view.scopeDocs.length > 0 ? view.scopeDocs.join(', ') : 'all visible cards';
-  const findingsLines = view.findings.slice(0, 6).map(
-    (f) => `  - [${f.confidenceMilli}/1000 ${f.commitTier}] ${f.label} (cards: ${f.sources.join(', ')})`,
-  );
-  const gapLines = view.openGaps.slice(0, 6).map((g) => `  - [TBD] ${g}`);
-  return [
-    `@TASK ${view.nuid}`,
-    `goal: "${view.goal.replace(/"/g, "'")}"`,
-    `mode: ${view.mode || 'investigate'} (${view.commitPolicy || 'commit'})`,
-    `status: ${status}`,
-    `scope: ${scopeLabel}`,
-    `steps: [${view.steps.join(' -> ')}] (${view.stepIndex}/${view.steps.length})`,
-    ...(view.findingsSummary ? ['', `Summary: ${view.findingsSummary}`] : []),
-    ...(findingsLines.length > 0 ? ['', 'Findings:', ...findingsLines] : []),
-    ...(gapLines.length > 0 ? ['', 'Open Gaps:', ...gapLines] : []),
-  ].join('\n');
+  return renderTaskLoreScriptBlock(view);
 }
 
 export function createTaskCard(
@@ -302,30 +152,31 @@ export function createTaskCard(
       parentPlaceNuid: rootAnchorNuid,
       tags: ['odin-task', 'htn-planned', `task-mode-${taskMode}`],
       content: renderTaskLoreScript(initialView),
-      fields: {
-        task_id: nuid,
-        task_goal: cleanGoal,
-        task_mode: taskMode,
-        task_commit_policy: resolvedCommitPolicy,
-        task_status: 'running',
-        task_scope_boxes: JSON.stringify(scopeBoxes),
-        task_scope_docs: JSON.stringify(scopeDocs),
-        task_steps_json: JSON.stringify(steps),
-        task_step_index: '0',
-        task_slices_run: '0',
-        task_quiet_passes: '0',
-        task_lm_calls: '0',
-        task_frontier_json: '[]',
-        task_artifacts_json: '[]',
-        task_findings_json: '[]',
-        task_findings_summary: '',
-        task_open_gaps_json: '[]',
-        task_staged_low_conf_json: '[]',
-        task_last_batch_id: batchId,
-        task_updated_at: nowIso,
-        status: 'asserted',
-        confidence_milli: '900',
-      },
+      fields: buildCanonicalTaskFields({
+        taskId: nuid,
+        goal: cleanGoal,
+        mode: taskMode,
+        status: 'running',
+        commitPolicy: resolvedCommitPolicy,
+        steps,
+        stepIndex: 0,
+        slicesRun: 0,
+        quietPasses: 0,
+        lmCalls: 0,
+        scopeBoxes,
+        scopeDocs,
+        frontier: [],
+        artifacts: [],
+        findings: [],
+        findingsSummary: '',
+        openGaps: [],
+        stagedLowConf: [],
+        blockReason: '',
+        lastBatchId: batchId,
+        updatedAt: nowIso,
+        repairDepth: 0,
+        intentionId: null,
+      }),
     },
   });
 

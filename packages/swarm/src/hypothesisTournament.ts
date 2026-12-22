@@ -265,7 +265,7 @@ function predicateMatchesQuery(rel: string, frame: TaskQueryFrame): boolean {
 
 function isHubCard(c: CoreCardRecord): boolean {
   const sig = String(c.sig ?? '').toUpperCase();
-  if (sig === 'REF' || sig === 'SEC' || sig === 'CHP' || sig === 'PRJ' || sig === 'RUNE') return true;
+  if (sig === 'REF' || sig === 'SEC' || sig === 'CHP' || sig === 'PRJ' || sig === 'RUNE' || sig === 'TSK') return true;
   const tags = Array.isArray(c.tags) ? c.tags.map((t) => String(t).toLowerCase()) : [];
   if (
     tags.includes('source-box') ||
@@ -279,6 +279,7 @@ function isHubCard(c: CoreCardRecord): boolean {
   if (
     fields.odin_container_kind === 'source_box' ||
     fields.odin_epistemic_role === 'emergent_thesis' ||
+    Boolean(fields.task_goal) ||
     Boolean(fields.odin_task_goal)
   ) {
     return true;
