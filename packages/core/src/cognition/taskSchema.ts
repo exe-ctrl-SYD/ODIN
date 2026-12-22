@@ -3,8 +3,15 @@
 
 import { CognitiveSymbolTable, FactArena } from './arena';
 import { planHtnTask, type HtnDomain } from './htn';
-import type { CoreCardRecord, CoreWorldState } from '../persistence/store';
-import { SIMULATION_CONTRACT_VERSION } from '../sim/contracts';
+import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
+import { createActionRegistry, type ActionRegistry } from '../sim/actionRegistry';
+import {
+  SIMULATION_CONTRACT_VERSION,
+  type ActionDefinition,
+  type FactState,
+  type GoalDefinition,
+} from '../sim/contracts';
+import { planGoal } from '../sim/decisionPipeline';
 
 export type TaskMode = 'investigate' | 'learn' | 'create';
 export type TaskStatus = 'planned' | 'running' | 'paused' | 'needs_input' | 'completed' | 'cancelled';
@@ -118,37 +125,305 @@ const VALID_TASK_STATUSES: Readonly<Record<string, TaskStatus>> = Object.assign(
   done: 'completed',
 });
 
-function makeBasicHtnDomain(rootTaskId: string, label: string, steps: readonly string[]): HtnDomain {
-  return {
-    tasks: {
-      [rootTaskId]: {
-        id: rootTaskId,
-        label,
-        domain: 'general',
-        methods: [
-          {
-            id: `m_${rootTaskId}`,
-            taskId: rootTaskId,
-            priority: 10,
-            preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
-            subtasks: [...steps],
-          },
-        ],
-      },
-    },
-    primitives: steps.map((id) => ({
-      id,
-      name: id,
-      cost: 1,
-      preconditions: [],
-      effects: [{ fact: `${id}_done`, operation: 'set' as const, value: true }],
-    })),
-  };
+const ALL_TASK_PRIMITIVE_IDS: readonly string[] = Object.freeze([
+  'scope_and_audit_cards',
+  'enrich_card_graph',
+  'discover_graph_structure',
+  'hypothesis_tournament',
+  'synthesize_findings',
+  'decompose_curriculum',
+  'scout_and_materialize',
+  'queue_curiosity_and_link',
+  'architect_blueprint',
+  'populate_entities_and_lore',
+  'valkyrie_consistency_audit',
+  'resolve_tbd_gaps',
+  'stage_heimdall_needs_input',
+]);
+
+function makeTaskPrimitives(): readonly ActionDefinition[] {
+  return ALL_TASK_PRIMITIVE_IDS.map((id) => ({
+    id,
+    name: id,
+    cost: 1,
+    preconditions: [],
+    effects: [{ fact: `${id}_done`, operation: 'set' as const, value: true }],
+  }));
 }
 
-const INVESTIGATE_HTN_DOMAIN = makeBasicHtnDomain('investigate_cards', 'Investigate Scoped Cards', INVESTIGATE_HTN_STEPS);
-const LEARN_HTN_DOMAIN = makeBasicHtnDomain('learn_domain', 'Learn & Materialize Domain Knowledge', LEARN_HTN_STEPS);
-const CREATE_HTN_DOMAIN = makeBasicHtnDomain('create_domain', 'Architect & Populate World or System', CREATE_HTN_STEPS);
+const INVESTIGATE_HTN_DOMAIN: HtnDomain = {
+  tasks: {
+    investigate_cards: {
+      id: 'investigate_cards',
+      label: 'Investigate Scoped Cards',
+      domain: 'general',
+      methods: [
+        {
+          id: 'm_investigate_heimdall_blocked',
+          taskId: 'investigate_cards',
+          priority: 100,
+          preconditions: [{ fact: 'heimdall_blocked', operator: 'equals', value: true }],
+          subtasks: ['stage_heimdall_needs_input'],
+        },
+        {
+          id: 'm_investigate_missing_scope',
+          taskId: 'investigate_cards',
+          priority: 80,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'missing_scope_cards', operator: 'equals', value: true },
+          ],
+          subtasks: [
+            'scout_and_materialize',
+            'scope_and_audit_cards',
+            'enrich_card_graph',
+            'hypothesis_tournament',
+            'synthesize_findings',
+          ],
+        },
+        {
+          id: 'm_investigate_conflicts',
+          taskId: 'investigate_cards',
+          priority: 60,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_scope_cards', operator: 'equals', value: true },
+            { fact: 'has_conflicts', operator: 'equals', value: true },
+          ],
+          subtasks: ['hypothesis_tournament', 'synthesize_findings'],
+        },
+        {
+          id: 'm_investigate_tbd_gaps',
+          taskId: 'investigate_cards',
+          priority: 40,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_scope_cards', operator: 'equals', value: true },
+            { fact: 'has_tbd_gaps', operator: 'equals', value: true },
+          ],
+          subtasks: [
+            'scope_and_audit_cards',
+            'resolve_tbd_gaps',
+            'enrich_card_graph',
+            'discover_graph_structure',
+            'hypothesis_tournament',
+            'synthesize_findings',
+          ],
+        },
+        {
+          id: 'm_investigate_standard',
+          taskId: 'investigate_cards',
+          priority: 10,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_scope_cards', operator: 'equals', value: true },
+          ],
+          subtasks: [...INVESTIGATE_HTN_STEPS],
+        },
+      ],
+    },
+  },
+  primitives: makeTaskPrimitives(),
+};
+
+const LEARN_HTN_DOMAIN: HtnDomain = {
+  tasks: {
+    learn_domain: {
+      id: 'learn_domain',
+      label: 'Learn & Materialize Domain Knowledge',
+      domain: 'general',
+      methods: [
+        {
+          id: 'm_learn_heimdall_blocked',
+          taskId: 'learn_domain',
+          priority: 100,
+          preconditions: [{ fact: 'heimdall_blocked', operator: 'equals', value: true }],
+          subtasks: ['stage_heimdall_needs_input'],
+        },
+        {
+          id: 'm_learn_conflicts',
+          taskId: 'learn_domain',
+          priority: 60,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_conflicts', operator: 'equals', value: true },
+          ],
+          subtasks: ['hypothesis_tournament', 'queue_curiosity_and_link', 'synthesize_findings'],
+        },
+        {
+          id: 'm_learn_tbd_gaps',
+          taskId: 'learn_domain',
+          priority: 40,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_tbd_gaps', operator: 'equals', value: true },
+          ],
+          subtasks: [
+            'decompose_curriculum',
+            'resolve_tbd_gaps',
+            'scout_and_materialize',
+            'queue_curiosity_and_link',
+            'synthesize_findings',
+          ],
+        },
+        {
+          id: 'm_learn_standard',
+          taskId: 'learn_domain',
+          priority: 10,
+          preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
+          subtasks: [...LEARN_HTN_STEPS],
+        },
+      ],
+    },
+  },
+  primitives: makeTaskPrimitives(),
+};
+
+const CREATE_HTN_DOMAIN: HtnDomain = {
+  tasks: {
+    create_domain: {
+      id: 'create_domain',
+      label: 'Architect & Populate World or System',
+      domain: 'general',
+      methods: [
+        {
+          id: 'm_create_heimdall_blocked',
+          taskId: 'create_domain',
+          priority: 100,
+          preconditions: [{ fact: 'heimdall_blocked', operator: 'equals', value: true }],
+          subtasks: ['stage_heimdall_needs_input'],
+        },
+        {
+          id: 'm_create_conflicts',
+          taskId: 'create_domain',
+          priority: 60,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_conflicts', operator: 'equals', value: true },
+          ],
+          subtasks: ['hypothesis_tournament', 'valkyrie_consistency_audit', 'synthesize_findings'],
+        },
+        {
+          id: 'm_create_tbd_gaps',
+          taskId: 'create_domain',
+          priority: 40,
+          preconditions: [
+            { fact: 'has_goal', operator: 'equals', value: true },
+            { fact: 'has_tbd_gaps', operator: 'equals', value: true },
+          ],
+          subtasks: [
+            'architect_blueprint',
+            'resolve_tbd_gaps',
+            'populate_entities_and_lore',
+            'valkyrie_consistency_audit',
+            'synthesize_findings',
+          ],
+        },
+        {
+          id: 'm_create_standard',
+          taskId: 'create_domain',
+          priority: 10,
+          preconditions: [{ fact: 'has_goal', operator: 'equals', value: true }],
+          subtasks: [...CREATE_HTN_STEPS],
+        },
+      ],
+    },
+  },
+  primitives: makeTaskPrimitives(),
+};
+
+const CONFLICT_LINK_VERBS: Readonly<Record<string, true>> = Object.assign(Object.create(null), {
+  contradicts: true,
+  refutes: true,
+  disputes: true,
+});
+
+export interface TaskScopeSignals {
+  readonly hasScopeCards: boolean;
+  readonly missingScopeCards: boolean;
+  readonly hasTbdGaps: boolean;
+  readonly hasConflicts: boolean;
+  readonly heimdallBlocked: boolean;
+}
+
+/**
+ * Computes branch-gating HTN signals exclusively from visible, non-sealed cards & links.
+ * Only explicit `[TBD` markers (or explicit task `openGaps`) trigger `hasTbdGaps`.
+ */
+export function detectTaskScopeSignals(
+  scopedCards: readonly CoreCardRecord[],
+  scopedLinks: readonly CoreLinkRecord[],
+  heimdallBlockedCount = 0,
+  openGaps: readonly string[] = [],
+  disputedEntityTitles: readonly string[] = [],
+): TaskScopeSignals {
+  const hasScopeCards = scopedCards.length > 0;
+  let hasTbdGaps = Array.isArray(openGaps) && openGaps.length > 0;
+  const disputedSet = new Set(disputedEntityTitles.map((t) => String(t ?? '').trim().toLowerCase()).filter(Boolean));
+  let hasConflicts = false;
+
+  for (const card of scopedCards) {
+    if (!card || card.deleted || isCanonSealedCard(card)) continue;
+    const bState = card.boundary?.state;
+    const clearance = card.boundary?.clearance;
+    if (bState === 'sealed' || bState === 'isolated' || clearance === 'hidden' || clearance === 'author-only') {
+      continue;
+    }
+
+    if (!hasTbdGaps) {
+      if (typeof card.content === 'string' && card.content.includes('[TBD')) {
+        hasTbdGaps = true;
+      } else if (card.fields) {
+        for (const key of Object.keys(card.fields)) {
+          const metaVis = card.fieldMeta?.[key]?.visibility;
+          if (metaVis === 'hidden' || metaVis === 'author-only') continue;
+          const val = card.fields[key];
+          if (typeof val === 'string' && val.includes('[TBD')) {
+            hasTbdGaps = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!hasConflicts) {
+      const st = String(card.fields?.status ?? '').trim().toLowerCase();
+      if (st === 'disputed') {
+        hasConflicts = true;
+      } else if (Array.isArray(card.tags)) {
+        for (const tag of card.tags) {
+          const tLow = String(tag).trim().toLowerCase();
+          if (tLow === 'contested' || tLow === 'contradiction') {
+            hasConflicts = true;
+            break;
+          }
+        }
+      }
+      if (!hasConflicts && disputedSet.has(String(card.title ?? '').trim().toLowerCase())) {
+        hasConflicts = true;
+      }
+    }
+    if (hasTbdGaps && hasConflicts) break;
+  }
+
+  if (!hasConflicts) {
+    for (const link of scopedLinks) {
+      const rel = String(link?.relationshipType ?? '').trim().toLowerCase();
+      if (rel && Object.prototype.hasOwnProperty.call(CONFLICT_LINK_VERBS, rel)) {
+        hasConflicts = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    hasScopeCards,
+    missingScopeCards: !hasScopeCards,
+    hasTbdGaps,
+    hasConflicts,
+    heimdallBlocked: !hasScopeCards && heimdallBlockedCount > 0,
+  };
+}
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
@@ -236,7 +511,7 @@ export function buildTaskHtnPlan(
   goalText: unknown,
   hasScopeCards = true,
   mode: TaskMode = 'investigate',
-  _context: TaskPlanContext = {},
+  context: TaskPlanContext = {},
 ): string[] {
   const normMode: TaskMode = mode === 'learn' || mode === 'create' ? mode : 'investigate';
   const domain =
@@ -249,14 +524,23 @@ export function buildTaskHtnPlan(
   const symbols = new CognitiveSymbolTable();
   const arena = new FactArena({ symbols, initialCapacity: 32 });
   const eid = symbols.internEntity('ODIN-TASK-PLAN');
-  arena.setBool(eid, symbols.internKey('has_goal'), Boolean(String(goalText ?? '').trim()));
-  arena.setBool(eid, symbols.internKey('has_cards'), Boolean(hasScopeCards));
+  const hasGoal = context.hasGoal !== undefined ? Boolean(context.hasGoal) : Boolean(String(goalText ?? '').trim());
+  const effScopeCards = context.hasScopeCards !== undefined ? Boolean(context.hasScopeCards) : Boolean(hasScopeCards);
+
+  arena.setBool(eid, symbols.internKey('has_goal'), hasGoal);
+  arena.setBool(eid, symbols.internKey('has_cards'), effScopeCards);
+  arena.setBool(eid, symbols.internKey('has_scope_cards'), effScopeCards);
+  arena.setBool(eid, symbols.internKey('missing_scope_cards'), !effScopeCards);
+  arena.setBool(eid, symbols.internKey('has_tbd_gaps'), Boolean(context.hasTbdGaps));
+  arena.setBool(eid, symbols.internKey('has_conflicts'), Boolean(context.hasConflicts));
+  arena.setBool(eid, symbols.internKey('heimdall_blocked'), Boolean(context.heimdallBlocked));
 
   const res = planHtnTask({
     domain,
     rootTaskId,
     arena,
     entityId: eid,
+    maxGoapRepairs: TASK_MAX_REPAIR_DEPTH,
     cycle: {
       contractVersion: SIMULATION_CONTRACT_VERSION,
       id: 'odin-task-plan',
@@ -266,6 +550,162 @@ export function buildTaskHtnPlan(
     },
   });
   return res.ok && res.plan ? res.plan.steps.map((s) => s.actionId) : [...fallbackSteps];
+}
+
+export interface TaskLeafRepairResult {
+  readonly ok: boolean;
+  readonly repairSteps: string[];
+  readonly reason: string;
+}
+
+const DEFAULT_TASK_REPAIR_ACTION_DEFS: readonly {
+  readonly id: string;
+  readonly name: string;
+  readonly cost: number;
+  readonly pre: readonly string[];
+  readonly eff: readonly string[];
+}[] = [
+  {
+    id: 'scout_and_materialize',
+    name: 'Scout and Materialize Scope',
+    cost: 1,
+    pre: [],
+    eff: ['set has_scope_cards = true', 'set missing_scope_cards = false'],
+  },
+  {
+    id: 'resolve_tbd_gaps',
+    name: 'Resolve TBD Gaps',
+    cost: 1,
+    pre: ['has_scope_cards == true'],
+    eff: ['set has_tbd_gaps = false'],
+  },
+  {
+    id: 'enrich_card_graph',
+    name: 'Enrich Card Graph',
+    cost: 1,
+    pre: ['has_scope_cards == true'],
+    eff: ['set graph_enriched = true'],
+  },
+  {
+    id: 'hypothesis_tournament',
+    name: 'Run Hypothesis Tournament',
+    cost: 2,
+    pre: ['has_scope_cards == true'],
+    eff: ['set has_conflicts = false'],
+  },
+];
+
+function buildRepairActionDefinitions(registry: ActionRegistry): ActionDefinition[] {
+  for (const def of DEFAULT_TASK_REPAIR_ACTION_DEFS) {
+    if (!registry.getAction(def.id)) {
+      registry.registerAction({
+        id: def.id,
+        name: def.name,
+        domain: 'general',
+        cost: def.cost,
+        pre: [...def.pre],
+        eff: [...def.eff],
+        tags: ['task-repair'],
+        author: 'system',
+        status: 'approved',
+      });
+    }
+  }
+  const allowedIds = new Set(DEFAULT_TASK_REPAIR_ACTION_DEFS.map((d) => d.id));
+  return registry
+    .listActions({ status: 'approved' })
+    .filter((rec) => allowedIds.has(rec.id))
+    .map((rec) => ({
+      id: rec.id,
+      name: rec.name,
+      cost: rec.cost,
+      preconditions: rec.preconditions,
+      effects: rec.effects,
+    }));
+}
+
+/**
+ * Uses STRIPS/GOAP (`planGoal`) via `ActionRegistry` to synthesize up to
+ * `maxRepairDepth - currentRepairDepth` bounded leaf repair steps when a step stalls or misses preconditions.
+ */
+export function planTaskLeafRepair(options: {
+  taskNuid: string;
+  failedStep: string;
+  facts: FactState;
+  currentRepairDepth: number;
+  maxRepairDepth?: number;
+  world?: CoreWorldState | null;
+  actionRegistry?: ActionRegistry;
+  tick?: number;
+}): TaskLeafRepairResult {
+  const maxDepth = Math.max(0, Math.min(TASK_MAX_REPAIR_DEPTH, Math.trunc(options.maxRepairDepth ?? TASK_MAX_REPAIR_DEPTH)));
+  const currentDepth = Math.max(0, Math.trunc(options.currentRepairDepth ?? 0));
+  const remainingBudget = maxDepth - currentDepth;
+  if (remainingBudget <= 0) {
+    return { ok: false, repairSteps: [], reason: 'repair_depth_exhausted' };
+  }
+
+  const facts: FactState = { ...options.facts };
+  let goal: GoalDefinition | null = null;
+  if (facts.heimdall_blocked === true) {
+    return { ok: false, repairSteps: [], reason: 'heimdall_blocked' };
+  }
+  if (facts.missing_scope_cards === true || facts.has_scope_cards === false) {
+    goal = {
+      id: `repair:${options.failedStep}:scope`,
+      desiredFacts: [{ fact: 'has_scope_cards', operator: 'equals', value: true }],
+    };
+  } else if (facts.has_tbd_gaps === true) {
+    goal = {
+      id: `repair:${options.failedStep}:tbd`,
+      desiredFacts: [{ fact: 'has_tbd_gaps', operator: 'equals', value: false }],
+    };
+  } else if (facts.has_conflicts === true) {
+    goal = {
+      id: `repair:${options.failedStep}:conflicts`,
+      desiredFacts: [{ fact: 'has_conflicts', operator: 'equals', value: false }],
+    };
+  } else if (options.failedStep === 'discover_graph_structure' || options.failedStep === 'hypothesis_tournament') {
+    goal = {
+      id: `repair:${options.failedStep}:enrich`,
+      desiredFacts: [{ fact: 'graph_enriched', operator: 'equals', value: true }],
+    };
+  }
+
+  if (!goal) {
+    return { ok: false, repairSteps: [], reason: 'no_repair_goal' };
+  }
+
+  const registry = options.actionRegistry ?? createActionRegistry();
+  const actions = buildRepairActionDefinitions(registry);
+  const res = planGoal({
+    entityId: options.taskNuid,
+    cycle: {
+      contractVersion: SIMULATION_CONTRACT_VERSION,
+      id: `task-repair:${options.taskNuid}:${options.tick ?? 1}`,
+      index: Math.max(1, Math.trunc(options.tick ?? 1)),
+      seed: 1337,
+      elapsedMs: 0,
+    },
+    facts,
+    goal,
+    actions,
+    maxExploredStates: 64,
+    maxDepth: remainingBudget,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      repairSteps: [],
+      reason: 'failure' in res ? (res.failure?.reason ?? 'goap_repair_failed') : 'goap_repair_failed',
+    };
+  }
+  const repairSteps = res.plan.steps.slice(0, remainingBudget).map((s) => s.actionId);
+  if (repairSteps.length === 0) {
+    return { ok: false, repairSteps: [], reason: 'already_satisfied' };
+  }
+  return { ok: true, repairSteps, reason: `goap_repair:${goal.id}` };
 }
 
 export function normalizeTaskCardView(card: CoreCardRecord): CanonicalTaskView {

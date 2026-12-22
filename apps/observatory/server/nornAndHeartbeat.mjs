@@ -62,11 +62,18 @@ export function buildTaskRunnerCtx(
   observer = 'creator:odin',
   role = 'creator',
   loopback = null,
-  { allowDuringCurrentChat = false, queueManaged = false } = {},
+  {
+    allowDuringCurrentChat = false,
+    queueManaged = false,
+    forceCommitPolicy = null,
+    backgroundWorker = false,
+    preCheckedBehavioralGate = null,
+  } = {},
 ) {
+  const world = rt.state.engine.store.getWorld('default');
   return {
     state: rt.state,
-    world: rt.state.engine.store.getWorld('default'),
+    world,
     observer,
     role,
     lexicon: getDefaultYggdrasilLexicon(),
@@ -84,6 +91,14 @@ export function buildTaskRunnerCtx(
     harvestWhispersFromText,
     defaultCommitPolicy: sleepCycleRunner.commitPolicy,
     queueManaged,
+    forceCommitPolicy,
+    backgroundWorker,
+    preCheckedBehavioralGate,
+    getBehavioralControlState: () => rt.state.behavioralControlState,
+    setBehavioralControlState: (next) => {
+      rt.state.behavioralControlState = next;
+    },
+    actionRegistry: getWorldActionRegistry(world),
     isChatInFlight: () => rt.activeChatRequests > (allowDuringCurrentChat ? 1 : 0),
     loopback: loopback ?? getDefaultLoopbackConfig(),
   };

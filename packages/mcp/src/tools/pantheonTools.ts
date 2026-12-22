@@ -20,11 +20,13 @@ import {
   compileUnifiedLoreScriptBundle,
   createCoreDrives,
   createMcpToolDispatcher,
+  detectTaskScopeSignals,
   evaluateLoreScript,
   executeCatalogueOp,
   executeLoreGraphQuery,
   filterCardForObserver,
   getDomainGeneralGapQuestion,
+  isCardHeimdallBoundaryRestricted,
   isLegacyTabletopQuestionText,
   isTaskCardRecord,
   loadWorldIntoArena,
@@ -2832,10 +2834,37 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const hasExplicitScope = scopeBoxes.length > 0 || scopeDocs.length > 0;
           const taskMode = classifyTaskMode(goal, args.mode, hasExplicitScope);
           const commitPolicy = args.commitPolicy === 'commit' ? 'commit' : 'stage';
-          const visibleScopeCount = engine.queries.card
-            .list({ worldId, observer: eff.observer, role: eff.role })
-            .filter((c) => !isTaskCardRecord(c) && c.nuid !== ROOT_ANCHOR_NUID).length;
-          const steps = buildTaskHtnPlan(goal, visibleScopeCount > 0, taskMode);
+          const scopeBoxSet = new Set(scopeBoxes);
+          const scopeDocNorms = new Set(scopeDocs.map((d) => String(d).toLowerCase().replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[^a-z0-9]+/g, ' ').trim()).filter(Boolean));
+          const hasScopeFilter = scopeBoxSet.size > 0 || scopeDocNorms.size > 0;
+          let heimdallBlockedCount = 0;
+          const scopedVisible: CoreCardRecord[] = [];
+          for (const raw of world.cards.values()) {
+            if (!raw || raw.deleted || isTaskCardRecord(raw) || raw.nuid === ROOT_ANCHOR_NUID) continue;
+            const docNorm = String(raw.fields?.source_doc ?? '').toLowerCase().replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[^a-z0-9]+/g, ' ').trim();
+            const inScope = !hasScopeFilter || scopeBoxSet.has(raw.nuid) || (raw.parentPlaceNuid ? scopeBoxSet.has(raw.parentPlaceNuid) : false) || Boolean(docNorm && scopeDocNorms.has(docNorm));
+            if (!inScope) continue;
+            if (isCardHeimdallBoundaryRestricted(world, raw)) {
+              heimdallBlockedCount += 1;
+              continue;
+            }
+            const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role });
+            if (!vis) {
+              heimdallBlockedCount += 1;
+              continue;
+            }
+            scopedVisible.push(vis);
+          }
+          const scopedIds = new Set(scopedVisible.map((c) => c.nuid));
+          const scopedLinks = world.links.filter((l) => scopedIds.has(l.sourceNuid) && scopedIds.has(l.targetNuid));
+          const signals = detectTaskScopeSignals(scopedVisible, scopedLinks, heimdallBlockedCount, []);
+          const steps = buildTaskHtnPlan(goal, signals.hasScopeCards, taskMode, {
+            hasGoal: Boolean(goal),
+            hasScopeCards: signals.hasScopeCards,
+            hasTbdGaps: signals.hasTbdGaps,
+            hasConflicts: signals.hasConflicts,
+            heimdallBlocked: signals.heimdallBlocked,
+          });
           const nuid = session.allocateNextNuid(`Task ${goal.slice(0, 24)}`, 'PRJ');
           const batchId = `mcp-task-${world.tick + 1}-${Date.now().toString(36)}`;
           const nowIso = new Date().toISOString();

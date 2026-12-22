@@ -2,14 +2,22 @@
 // @intent: Persistent Card-Native Task Engine (PRJ Task Cards, Norn HTN planning, bounded background slice execution, scoped passive LM backboard with Sigrun grounding, 3-band confidence gate, and cross-box bridge discovery).
 
 import {
+  BdiAgentRuntime,
+  TASK_DEFAULT_MAX_QUIET_PASSES,
+  TASK_MAX_REPAIR_DEPTH,
   buildCanonicalTaskFields,
   buildTaskHtnPlan,
   classifyTaskMode,
   compareCodeUnit,
+  createDualControlState,
+  detectTaskScopeSignals,
+  evaluateBehavioralControlStep,
+  filterCardForObserver,
   isCanonSealedCard,
   isCardHeimdallBoundaryRestricted,
   isTaskCardRecord,
   normalizeTaskCardView,
+  planTaskLeafRepair,
   renderTaskLoreScriptBlock,
 } from '../../packages/core/dist/index.js';
 import { analyzeProseWithTextacy } from '../../packages/linguistics/dist/index.js';
@@ -119,7 +127,30 @@ export function createTaskCard(
         : ctx.defaultCommitPolicy === 'stage-only'
           ? 'stage'
           : 'commit';
-  const steps = buildTaskHtnPlan(cleanGoal, true, taskMode);
+  const preScope = gatherTaskScope(
+    state.engine,
+    world,
+    { scopeBoxes, scopeDocs },
+    {
+      observer,
+      role: ctx.role ?? 'creator',
+      isSystemProtectedCard: ctx.isSystemProtectedCard ?? (() => false),
+      isLexicalConceptCard: ctx.isLexicalConceptCard ?? (() => false),
+    },
+  );
+  const scopeSignals = detectTaskScopeSignals(
+    preScope.scopedCards,
+    preScope.scopedLinks,
+    preScope.heimdallBlockedCount,
+    [],
+  );
+  const steps = buildTaskHtnPlan(cleanGoal, scopeSignals.hasScopeCards, taskMode, {
+    hasGoal: Boolean(cleanGoal),
+    hasScopeCards: scopeSignals.hasScopeCards,
+    hasTbdGaps: scopeSignals.hasTbdGaps,
+    hasConflicts: scopeSignals.hasConflicts,
+    heimdallBlocked: scopeSignals.heimdallBlocked,
+  });
   const batchId = `task-create-${Date.now().toString(36)}`;
   const nuid = allocateNextNuid(world, 'ODIN', 'PRJ', `task ${cleanGoal.slice(0, 28)}`, 'SYD');
   const title = `Task: ${cleanGoal.slice(0, 44)}${cleanGoal.length > 44 ? '...' : ''}`;
@@ -138,6 +169,7 @@ export function createTaskCard(
     findingsSummary: '',
     findings: [],
     openGaps: [],
+    blockReason: '',
   };
 
   state.engine.commands.card.create({
@@ -197,6 +229,8 @@ export function createTaskCard(
     });
   }
   for (const boxNuid of scopeBoxes) {
+    const boxCard = world.cards.get(boxNuid);
+    if (isCardHeimdallBoundaryRestricted(world, boxCard)) continue;
     if (!hasDuplicateLink(world, nuid, boxNuid, 'about', 'forward', 'associative')) {
       state.engine.commands.link.create({
         actor: observer,
@@ -226,48 +260,69 @@ export function createTaskCard(
   };
 }
 
-/** Resolves all visible cards & links belonging to a Task Card's Source Box / source_doc scope. */
-export function gatherTaskScope(engine, world, taskView, { observer = 'creator:odin', role = 'creator', isSystemProtectedCard, isLexicalConceptCard }) {
-  const visible = engine.queries.card.list({ worldId: 'default', observer, role });
-  const visibleSet = new Set(visible.map((c) => c.nuid));
+function scrubRestrictedFieldsFromCard(card) {
+  if (!card?.fieldMeta) return card;
+  const rawFields = card.fields ?? {};
+  let stripped = false;
+  const cleanFields = {};
+  for (const key of Object.keys(rawFields)) {
+    const vis = card.fieldMeta[key]?.visibility;
+    if (vis === 'hidden' || vis === 'author-only') {
+      stripped = true;
+      continue;
+    }
+    cleanFields[key] = rawFields[key];
+  }
+  return stripped ? { ...card, fields: cleanFields } : card;
+}
 
-  const scopeBoxes = new Set(taskView.scopeBoxes);
-  const scopeDocNorms = new Set(taskView.scopeDocs.map(normalizeSourceMatchKey).filter(Boolean));
+/** Resolves all visible, non-restricted cards & links belonging to a Task Card's Source Box / source_doc scope. */
+export function gatherTaskScope(engine, world, taskView, { observer = 'creator:odin', role = 'creator', isSystemProtectedCard, isLexicalConceptCard }) {
+  const scopeBoxes = new Set(taskView.scopeBoxes ?? []);
+  const scopeDocNorms = new Set((taskView.scopeDocs ?? []).map(normalizeSourceMatchKey).filter(Boolean));
   const hasExplicitScope = scopeBoxes.size > 0 || scopeDocNorms.size > 0;
 
-  // Expand children of scoped boxes via parentPlaceNuid or part_of/contains
+  // Expand children of scoped boxes via parentPlaceNuid or part_of/contains (excluding restricted nodes).
   const boxMembers = new Set(scopeBoxes);
   if (scopeBoxes.size > 0) {
-    for (const c of visible) {
-      if (c.parentPlaceNuid && scopeBoxes.has(c.parentPlaceNuid)) {
-        boxMembers.add(c.nuid);
+    for (const raw of world.cards.values()) {
+      if (!raw || raw.deleted || isTaskCard(raw)) continue;
+      if (raw.parentPlaceNuid && scopeBoxes.has(raw.parentPlaceNuid)) {
+        boxMembers.add(raw.nuid);
       }
     }
     for (const l of world.links) {
       const rel = l.relationshipType.trim().toLowerCase();
       if ((rel === 'part_of' && boxMembers.has(l.targetNuid)) || (rel === 'contains' && boxMembers.has(l.sourceNuid))) {
         const child = rel === 'part_of' ? l.sourceNuid : l.targetNuid;
-        if (visibleSet.has(child)) boxMembers.add(child);
+        if (world.cards.has(child)) boxMembers.add(child);
       }
     }
   }
 
+  let heimdallBlockedCount = 0;
   const scopedCards = [];
-  for (const c of visible) {
-    if (!c || c.deleted || isTaskCard(c)) continue;
-    if (isSystemProtectedCard(c) || isLexicalConceptCard(c)) continue;
-    if (!hasExplicitScope) {
-      scopedCards.push(c);
+  for (const raw of world.cards.values()) {
+    if (!raw || raw.deleted || isTaskCard(raw)) continue;
+    if (isSystemProtectedCard(raw) || isLexicalConceptCard(raw)) continue;
+
+    const docNorm = normalizeSourceMatchKey(raw.fields?.source_doc ?? '');
+    const inScope =
+      !hasExplicitScope ||
+      boxMembers.has(raw.nuid) ||
+      Boolean(docNorm && scopeDocNorms.has(docNorm));
+    if (!inScope) continue;
+
+    if (isCardHeimdallBoundaryRestricted(world, raw)) {
+      heimdallBlockedCount += 1;
       continue;
     }
-    if (boxMembers.has(c.nuid)) {
-      scopedCards.push(c);
+    const filtered = filterCardForObserver(world, raw, { observer, role });
+    if (!filtered) {
+      heimdallBlockedCount += 1;
       continue;
     }
-    const docNorm = normalizeSourceMatchKey(c.fields?.source_doc ?? '');
-    if (docNorm && scopeDocNorms.has(docNorm)) {
-      scopedCards.push(c);
-    }
+    scopedCards.push(scrubRestrictedFieldsFromCard(filtered));
   }
 
   const scopedIds = new Set(scopedCards.map((c) => c.nuid));
@@ -276,7 +331,14 @@ export function gatherTaskScope(engine, world, taskView, { observer = 'creator:o
     (l) => (!l.isSecret || isAuthor) && scopedIds.has(l.sourceNuid) && scopedIds.has(l.targetNuid),
   );
 
-  return { scopedCards, scopedLinks, scopedIds, hasExplicitScope };
+  return {
+    scopedCards,
+    scopedLinks,
+    scopedIds,
+    hasExplicitScope,
+    heimdallBlockedCount,
+    heimdallBlocked: scopedCards.length === 0 && heimdallBlockedCount > 0,
+  };
 }
 
 function extractJsonArrayFromText(raw) {
@@ -509,22 +571,139 @@ export async function stepTask(taskNuidOrRef, ctx) {
   }
 
   const autonomy = getAutonomySettings(world);
+  const effectiveCommitPolicy =
+    ctx.forceCommitPolicy === 'stage' || ctx.forceCommitPolicy === 'commit'
+      ? ctx.forceCommitPolicy
+      : view.commitPolicy;
+  const maxQuietPasses = Math.max(1, Math.trunc(Number(autonomy.maxQuietPasses ?? TASK_DEFAULT_MAX_QUIET_PASSES)));
+
+  // Sköll & Hati Dual Control brake gate (never double-tick when caller pre-checked).
+  const controlState =
+    ctx.getBehavioralControlState?.() ??
+    state.behavioralControlState ??
+    createDualControlState({ sesMilli: 500, sisMilli: 100 });
+  const gate =
+    ctx.preCheckedBehavioralGate ??
+    evaluateBehavioralControlStep(controlState, {
+      cueSignature: `task:${taskCard.nuid}:step:${view.stepIndex}`,
+      contextFitMilli: 700,
+      sesMilli: Math.max(controlState.sesMilli ?? 500, 550),
+      noveltyMilli: ctx.backgroundWorker ? 300 : 750,
+    });
+  if (ctx.setBehavioralControlState) {
+    ctx.setBehavioralControlState(gate.nextState);
+  } else {
+    state.behavioralControlState = gate.nextState;
+  }
+
+  if (gate.decision === 'halt_brake') {
+    const blockReason = `Paused: SIS brake active (${gate.reason})`;
+    const pausedView = { ...view, status: 'paused', blockReason };
+    updateTaskCardFields(
+      state,
+      world,
+      taskCard.nuid,
+      observer,
+      undefined,
+      {
+        task_status: 'paused',
+        task_block_reason: blockReason,
+      },
+      pausedView,
+    );
+    syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+    recordTrace('Sköll & Hati', 'halt_brake', `${taskCard.nuid}: ${blockReason}`);
+    return {
+      ok: true,
+      pausedByBrake: true,
+      behavioralDecision: gate,
+      committedOps: 0,
+      batchId: null,
+      task: serializeTaskCardView(world.cards.get(taskCard.nuid)),
+    };
+  }
+
+  if (gate.decision === 'defer_brake' || gate.decision === 'refractory_cooldown') {
+    const blockReason = `Deferred: ${gate.reason}`;
+    const deferredView = { ...view, blockReason };
+    updateTaskCardFields(
+      state,
+      world,
+      taskCard.nuid,
+      observer,
+      undefined,
+      { task_block_reason: blockReason },
+      deferredView,
+    );
+    syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
+    return {
+      ok: true,
+      deferredByBrake: true,
+      behavioralDecision: gate,
+      committedOps: 0,
+      batchId: null,
+      task: serializeTaskCardView(world.cards.get(taskCard.nuid)),
+    };
+  }
+
+  // BDI intention commitment: preserve stepIndex across pauses/interruptions.
+  const bdiRuntime = (state.taskBdiRuntime ??= new BdiAgentRuntime());
+  const bdiAgentId = 'odin:task-runner';
+  let activeIntention = bdiRuntime
+    .getIntentions(bdiAgentId)
+    .find((it) => it.taskId === taskCard.nuid);
+  const intentionId = activeIntention?.id ?? view.intentionId ?? `intent:task:${taskCard.nuid}`;
+  if (!activeIntention) {
+    activeIntention = {
+      id: intentionId,
+      desireId: `task:${view.mode}`,
+      goalId: taskCard.nuid,
+      taskId: taskCard.nuid,
+      steps: [...view.steps],
+      currentStepIndex: view.stepIndex,
+      commitment: 'single_minded',
+      dropConditions: [],
+      reconsiderConditions: [],
+      createdTick: world.tick ?? 0,
+    };
+    bdiRuntime.pushIntention(bdiAgentId, activeIntention);
+  } else {
+    activeIntention.currentStepIndex = view.stepIndex;
+  }
+
   const batchId = `task-slice-${Date.now().toString(36)}`;
   let mutatedVault = false;
   let commitOpsCount = 0;
 
-  const { scopedCards, scopedLinks, scopedIds } = gatherTaskScope(engineOrState(state), world, view, {
-    observer,
-    role,
-    isSystemProtectedCard,
-    isLexicalConceptCard,
-  });
+  const { scopedCards, scopedLinks, scopedIds, heimdallBlockedCount, heimdallBlocked } = gatherTaskScope(
+    engineOrState(state),
+    world,
+    view,
+    {
+      observer,
+      role,
+      isSystemProtectedCard,
+      isLexicalConceptCard,
+    },
+  );
+  const scopeSignals = detectTaskScopeSignals(
+    scopedCards,
+    scopedLinks,
+    heimdallBlockedCount,
+    view.openGaps,
+  );
 
-  const stepName = view.steps[view.stepIndex] ?? 'synthesize_findings';
+  const steps = [...view.steps];
+  const stepName = steps[view.stepIndex] ?? 'synthesize_findings';
   let nextStepIndex = view.stepIndex;
   let nextStatus = view.status === 'planned' ? 'running' : view.status;
+  let nextBlockReason = '';
+  if (nextStatus === 'paused' && view.blockReason.startsWith('Paused: SIS brake')) {
+    nextStatus = 'running';
+  }
   let nextQuiet = view.quietPasses;
   let nextLmCalls = view.lmCalls;
+  let nextRepairDepth = view.repairDepth;
   const openGaps = new Set(view.openGaps);
   let findings = [...view.findings];
   let findingsSummary = view.findingsSummary;
@@ -534,6 +713,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
   let frontier = Array.isArray(view.frontier) ? view.frontier.map((x) => ({ ...x })) : [];
   const artifacts = Array.isArray(view.artifacts) ? [...view.artifacts] : [];
   let rootArtifactNuid = view.rootArtifactNuid;
+  const isStageOnly = effectiveCommitPolicy === 'stage';
 
   const canUseBackgroundLm = () =>
     Boolean(
@@ -545,13 +725,57 @@ export async function stepTask(taskNuidOrRef, ctx) {
       !ctx.isChatInFlight?.(),
     );
 
-  if (stepName === 'decompose_curriculum' || stepName === 'architect_blueprint') {
+  const attemptGoapLeafRepair = (failedStep, extraFacts = {}) => {
+    if (heimdallBlocked) {
+      nextStatus = 'needs_input';
+      nextBlockReason =
+        'Blocked by Heimdall boundary: scoped records are sealed or restricted for this observer. Unlock clearance or narrow task scope to continue.';
+      findingsSummary = nextBlockReason;
+      recordTrace('Heimdall Gate', 'needs_input', `${taskCard.nuid}: blocked by sealed boundary (details withheld).`);
+      return true;
+    }
+    if (nextRepairDepth >= TASK_MAX_REPAIR_DEPTH) return false;
+    const repair = planTaskLeafRepair({
+      taskNuid: taskCard.nuid,
+      failedStep,
+      facts: {
+        has_scope_cards: scopeSignals.hasScopeCards,
+        missing_scope_cards: scopeSignals.missingScopeCards,
+        has_tbd_gaps: scopeSignals.hasTbdGaps,
+        has_conflicts: scopeSignals.hasConflicts,
+        heimdall_blocked: scopeSignals.heimdallBlocked,
+        ...extraFacts,
+      },
+      currentRepairDepth: nextRepairDepth,
+      maxRepairDepth: TASK_MAX_REPAIR_DEPTH,
+      world,
+      actionRegistry: ctx.actionRegistry,
+      tick: world.tick ?? 1,
+    });
+    if (!repair.ok || repair.repairSteps.length === 0) return false;
+    const insertAt = Math.min(steps.length, view.stepIndex + 1);
+    const toInsert = repair.repairSteps.filter((st) => st !== steps[insertAt]);
+    if (toInsert.length === 0) return false;
+    steps.splice(insertAt, 0, ...toInsert);
+    nextRepairDepth += 1;
+    nextStepIndex = insertAt;
+    recordTrace('Norn Repair', 'goap_repair', `${taskCard.nuid}: inserted [${toInsert.join(' -> ')}] after "${failedStep}" (depth ${nextRepairDepth}/${TASK_MAX_REPAIR_DEPTH}).`);
+    return true;
+  };
+
+  if (stepName === 'stage_heimdall_needs_input') {
+    nextStatus = 'needs_input';
+    nextBlockReason =
+      'Blocked by Heimdall boundary: scoped records are sealed or restricted for this observer. Unlock clearance or narrow task scope to continue.';
+    findingsSummary = nextBlockReason;
+    recordTrace('Heimdall Gate', 'needs_input', `${taskCard.nuid}: blocked by sealed boundary (details withheld).`);
+  } else if (stepName === 'decompose_curriculum' || stepName === 'architect_blueprint') {
     const topicLabel = stripGoalPrefixForLabel(view.goal).slice(0, 48);
-    if (!rootArtifactNuid || !world.cards.has(rootArtifactNuid)) {
+    if (!isStageOnly && (!rootArtifactNuid || !world.cards.has(rootArtifactNuid))) {
       const existingRoot = findExistingVaultCardByTitle(world, topicLabel);
-      if (existingRoot) {
+      if (existingRoot && !isCanonSealedCard(existingRoot) && !isCardHeimdallBoundaryRestricted(world, existingRoot)) {
         rootArtifactNuid = existingRoot.nuid;
-      } else {
+      } else if (!existingRoot) {
         const rootSig = view.mode === 'create' ? 'LOC' : 'CON';
         rootArtifactNuid = allocateNextNuid(world, 'ODIN', rootSig, topicLabel, 'SYD');
         state.engine.commands.card.create({
@@ -576,7 +800,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
         });
         commitOpsCount += 1;
       }
-      if (!hasDuplicateLink(world, taskCard.nuid, rootArtifactNuid, 'contains', 'forward', 'compositional')) {
+      if (rootArtifactNuid && !hasDuplicateLink(world, taskCard.nuid, rootArtifactNuid, 'contains', 'forward', 'compositional')) {
         state.engine.commands.link.create({
           actor: observer,
           batchId,
@@ -593,7 +817,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
         });
         commitOpsCount += 1;
       }
-      if (!artifacts.includes(rootArtifactNuid)) artifacts.push(rootArtifactNuid);
+      if (rootArtifactNuid && !artifacts.includes(rootArtifactNuid)) artifacts.push(rootArtifactNuid);
     }
 
     if (frontier.length === 0) {
@@ -639,10 +863,13 @@ export async function stepTask(taskNuidOrRef, ctx) {
       frontier = lmItems && lmItems.length > 0 ? lmItems : buildDeterministicFrontier(view.goal, view.mode);
     }
 
-    findingsSummary = `Planned ${frontier.length} sub-topic/entity slot(s) under "${topicLabel}" (policy=${view.commitPolicy}).`;
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+    findingsSummary = `Planned ${frontier.length} sub-topic/entity slot(s) under "${topicLabel}" (policy=${effectiveCommitPolicy}).`;
+    nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
     recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
   } else if (stepName === 'scout_and_materialize' || stepName === 'populate_entities_and_lore') {
+    if (frontier.length === 0) {
+      frontier = buildDeterministicFrontier(view.goal, view.mode === 'create' ? 'create' : 'learn');
+    }
     const pendingItems = frontier.filter((x) => !x.done).slice(0, 2);
     let builtThisSlice = 0;
     let stagedThisSlice = 0;
@@ -681,15 +908,21 @@ export async function stepTask(taskNuidOrRef, ctx) {
         }
       }
 
-      // Sigrún verification: skip empty or duplicate card titles
+      // Sigrún verification: skip duplicate card titles and never touch canon_sealed or restricted cards
       const existingDup = findExistingVaultCardByTitle(world, item.title);
       if (existingDup) {
-        if (!artifacts.includes(existingDup.nuid)) artifacts.push(existingDup.nuid);
+        if (
+          !isCardHeimdallBoundaryRestricted(world, existingDup) &&
+          !isCanonSealedCard(existingDup) &&
+          !artifacts.includes(existingDup.nuid)
+        ) {
+          artifacts.push(existingDup.nuid);
+        }
         item.done = true;
         continue;
       }
 
-      if (view.commitPolicy === 'stage') {
+      if (isStageOnly) {
         stagedLowConf.push({
           kind: 'card',
           title: item.title,
@@ -754,18 +987,47 @@ export async function stepTask(taskNuidOrRef, ctx) {
     if (builtThisSlice === 0 && stagedThisSlice === 0 && pendingItems.length > 0) nextQuiet += 1;
     else nextQuiet = 0;
 
-    findingsSummary =
-      view.commitPolicy === 'stage'
-        ? `Staged ${stagedThisSlice} card(s) for review (${remainingCount} frontier slot(s) remaining).`
-        : `Materialized ${builtThisSlice} provisional card(s) (${artifacts.length} total, ${remainingCount} remaining).`;
+    findingsSummary = isStageOnly
+      ? `Staged ${stagedThisSlice} card(s) for review (${remainingCount} frontier slot(s) remaining).`
+      : `Materialized ${builtThisSlice} provisional card(s) (${artifacts.length} total, ${remainingCount} remaining).`;
     if (remainingCount === 0) {
-      nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
     }
     recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
+  } else if (stepName === 'resolve_tbd_gaps') {
+    let harvested = 0;
+    for (const c of scopedCards) {
+      if (harvested >= 3 || isCanonSealedCard(c)) continue;
+      for (const [k, v] of Object.entries(c.fields ?? {})) {
+        if (harvested >= 3) break;
+        if (typeof v === 'string' && v.includes('[TBD')) {
+          openGaps.add(`${c.title}: unresolved field "${k}"`);
+          stagedLowConf.push({
+            kind: 'finding',
+            label: `Gap on ${c.title} (${k})`,
+            confidenceMilli: 300,
+            reason: `Unresolved [TBD] marker in "${k}"`,
+            sources: [c.nuid],
+          });
+          harvested += 1;
+        }
+      }
+      if (harvested < 3 && typeof c.content === 'string' && c.content.includes('[TBD')) {
+        openGaps.add(`${c.title}: contains unresolved [TBD] note`);
+        harvested += 1;
+      }
+    }
+    if (harvested === 0) nextQuiet += 1;
+    else nextQuiet = 0;
+    findingsSummary = `Scanned scoped cards for [TBD] gaps: flagged ${harvested} gap item(s).`;
+    nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+    recordTrace('Norn Task', 'resolve_tbd_gaps', `${taskCard.nuid}: ${findingsSummary}`);
   } else if (stepName === 'queue_curiosity_and_link' || stepName === 'valkyrie_consistency_audit') {
     let repairedLinks = 0;
     let harvestedWhispers = 0;
-    const artifactCards = artifacts.map((id) => world.cards.get(id)).filter((c) => c && !c.deleted);
+    const artifactCards = artifacts
+      .map((id) => world.cards.get(id))
+      .filter((c) => c && !c.deleted && !isCanonSealedCard(c) && !isCardHeimdallBoundaryRestricted(world, c));
     const anchorTarget = rootArtifactNuid && world.cards.has(rootArtifactNuid) ? rootArtifactNuid : taskCard.nuid;
 
     for (const c of artifactCards) {
@@ -774,26 +1036,37 @@ export async function stepTask(taskNuidOrRef, ctx) {
           (l) => (l.sourceNuid === c.nuid && l.targetNuid === anchorTarget) || (l.targetNuid === c.nuid && l.sourceNuid === anchorTarget),
         );
         if (!hasAnyAnchor) {
-          state.engine.commands.link.create({
-            actor: observer,
-            batchId,
-            mode: 'discovery',
-            link: {
-              id: makeUniqueLinkId('lnk-repaired'),
+          if (isStageOnly) {
+            stagedLowConf.push({
+              kind: 'link',
               sourceNuid: c.nuid,
               targetNuid: anchorTarget,
-              relationshipType: 'part_of',
-              direction: 'forward',
-              axis: 'compositional',
-              isBidirectional: false,
-              weightMilli: 500,
-            },
-          });
+              rel: 'part_of',
+              confidenceMilli: 500,
+              reason: `Repair link from "${c.title}" to task root`,
+            });
+          } else {
+            state.engine.commands.link.create({
+              actor: observer,
+              batchId,
+              mode: 'discovery',
+              link: {
+                id: makeUniqueLinkId('lnk-repaired'),
+                sourceNuid: c.nuid,
+                targetNuid: anchorTarget,
+                relationshipType: 'part_of',
+                direction: 'forward',
+                axis: 'compositional',
+                isBidirectional: false,
+                weightMilli: 500,
+              },
+            });
+            commitOpsCount += 1;
+          }
           repairedLinks += 1;
-          commitOpsCount += 1;
         }
       }
-      if (harvestedWhispers < 3 && ctx.harvestWhispersFromText && c.content) {
+      if (!isStageOnly && harvestedWhispers < 3 && ctx.harvestWhispersFromText && c.content) {
         const res = ctx.harvestWhispersFromText(c.content, { targetNuid: c.nuid, maxNew: 1, observer });
         if (Array.isArray(res)) harvestedWhispers += res.length;
       }
@@ -806,237 +1079,298 @@ export async function stepTask(taskNuidOrRef, ctx) {
         .map((c) => ({
           label: `${c.title}: ${String(c.content ?? '').slice(0, 96)}`,
           confidenceMilli: 560,
-          commitTier: 'provisional',
+          commitTier: isStageOnly ? 'staged' : 'provisional',
           sources: [c.nuid],
           contradictions: [],
           claimText: String(c.content ?? '').slice(0, 240),
         }));
     }
 
-    findingsSummary = `Organ audit complete: ${artifactCards.length} artifact(s), +${repairedLinks} repaired link(s), +${harvestedWhispers} curiosity whisper(s).`;
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
+    findingsSummary = `Organ audit complete: ${artifactCards.length} artifact(s), +${repairedLinks} ${isStageOnly ? 'staged' : 'repaired'} link(s), +${harvestedWhispers} curiosity whisper(s).`;
+    nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
     recordTrace('Norn Task', stepName, `${taskCard.nuid}: ${findingsSummary}`);
   } else if (stepName === 'scope_and_audit_cards') {
-    const audit = auditCardSubgraph(scopedCards, scopedLinks);
-    for (const g of audit.gaps) openGaps.add(g);
-    findingsSummary = `Audited ${audit.cardCount} scoped card(s), ${audit.linkCount} link(s), ${audit.passageCardCount} passage(s).`;
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
-    recordTrace('Norn Task', 'audit', `${taskCard.nuid}: ${findingsSummary}`);
+    if (scopedCards.length === 0) {
+      const repaired = attemptGoapLeafRepair('scope_and_audit_cards', { has_scope_cards: false, missing_scope_cards: true });
+      if (!repaired) {
+        nextQuiet += 1;
+        findingsSummary = 'No visible non-sealed cards found in scope.';
+        nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      } else if (nextStatus !== 'needs_input') {
+        findingsSummary = 'Scope empty; GOAP leaf repair scheduled scouting before retrying audit.';
+      }
+    } else {
+      const audit = auditCardSubgraph(scopedCards, scopedLinks);
+      for (const g of audit.gaps) openGaps.add(g);
+      findingsSummary = `Audited ${audit.cardCount} scoped card(s), ${audit.linkCount} link(s), ${audit.passageCardCount} passage(s).`;
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      recordTrace('Norn Task', 'audit', `${taskCard.nuid}: ${findingsSummary}`);
+    }
   } else if (stepName === 'enrich_card_graph') {
-    // Index visible scoped non-hub entities for Textacy SVO & card prose link mining
-    const entityByTitle = new Map();
-    for (const c of scopedCards) {
-      if (c.sig === 'REF' || c.sig === 'SEC' || c.sig === 'CHP') continue;
-      entityByTitle.set(c.title.trim().toLowerCase(), c);
-    }
-
-    let minedLinks = 0;
-    const cardsToScan = scopedCards.filter(
-      (c) =>
-        !c.tags?.includes('source-box') &&
-        !c.tags?.includes('emergent-thesis') &&
-        c.fields?.odin_container_kind !== 'source_box' &&
-        c.fields?.odin_epistemic_role !== 'emergent_thesis',
-    ).slice(0, 24);
-    let lmTriedThisSlice = false;
-
-    for (const card of cardsToScan) {
-      if (!card.content || card.content.length < 25) continue;
-      const analyzed = analyzeProseWithTextacy(card.content.slice(0, 1800), { sourceDoc: view.scopeDocs[0] ?? 'task' });
-      for (const svo of analyzed.svoTriples ?? []) {
-        const s = entityByTitle.get(String(svo.subject ?? '').trim().toLowerCase());
-        const o = entityByTitle.get(String(svo.object ?? '').trim().toLowerCase());
-        if (!s || !o || s.nuid === o.nuid) continue;
-        const rel = String(svo.predicate ?? 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'related_to';
-        if (hasDuplicateLink(world, s.nuid, o.nuid, rel, 'forward', 'associative')) continue;
-
-        const conf = 520; // deterministic Textacy SVO -> provisional tier by default so it refines safely
-        if (conf >= autonomy.autoCommitProvisionalMilli) {
-          const statusLabel = conf >= autonomy.autoCommitAssertedMilli ? 'asserted' : 'provisional';
-          state.engine.commands.link.create({
-            actor: observer,
-            batchId,
-            mode: 'discovery',
-            link: {
-              id: makeUniqueLinkId('lnk-enrich'),
-              sourceNuid: s.nuid,
-              targetNuid: o.nuid,
-              relationshipType: rel,
-              direction: 'forward',
-              axis: 'associative',
-              isBidirectional: false,
-              weightMilli: conf,
-            },
-          });
-          commitOpsCount += 1;
-          minedLinks += 1;
-        } else {
-          stagedLowConf.push({
-            kind: 'link',
-            sourceNuid: s.nuid,
-            targetNuid: o.nuid,
-            rel,
-            confidenceMilli: conf,
-            reason: `Mined "${s.title} >>${rel}>> ${o.title}" from ${card.title}`,
-          });
-        }
+    if (scopedCards.length === 0) {
+      const repaired = attemptGoapLeafRepair('enrich_card_graph', { has_scope_cards: false, missing_scope_cards: true });
+      if (!repaired) {
+        nextQuiet += 1;
+        findingsSummary = 'No visible cards to enrich in scope.';
+        nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      } else if (nextStatus !== 'needs_input') {
+        findingsSummary = 'Scope empty; GOAP leaf repair scheduled scouting before enrichment.';
+      }
+    } else {
+      // Index visible scoped non-hub entities for Textacy SVO & card prose link mining
+      const entityByTitle = new Map();
+      for (const c of scopedCards) {
+        if (c.sig === 'REF' || c.sig === 'SEC' || c.sig === 'CHP') continue;
+        entityByTitle.set(c.title.trim().toLowerCase(), c);
       }
 
-      // Optional 1 passive LM call on a dense passage/entity card per slice
-      if (!lmTriedThisSlice && (card.sig === 'SEC' || card.content.length >= 160)) {
-        lmTriedThisSlice = true;
-        const lmRes = await extractGroundedClaimsWithPassiveLm(card, view.goal, ctx, nextLmCalls, autonomy);
-        if (lmRes.usedCall) nextLmCalls += 1;
-        for (const cl of lmRes.accepted) {
-          extraCandidates.push(cl);
-        }
-        if (lmRes.rejectedCount > 0) {
-          recordTrace('Norn Task', 'sigrun-rejected-lm', `${taskCard.nuid}: rejected ${lmRes.rejectedCount} ungrounded LM claim(s) on ${card.nuid}.`);
-        }
-      }
-    }
+      let minedLinks = 0;
+      const cardsToScan = scopedCards.filter(
+        (c) =>
+          !isCanonSealedCard(c) &&
+          !c.tags?.includes('source-box') &&
+          !c.tags?.includes('emergent-thesis') &&
+          c.fields?.odin_container_kind !== 'source_box' &&
+          c.fields?.odin_epistemic_role !== 'emergent_thesis',
+      ).slice(0, 24);
+      let lmTriedThisSlice = false;
 
-    if (minedLinks === 0 && extraCandidates.length === 0) nextQuiet += 1;
-    else nextQuiet = 0;
-    findingsSummary = `Enriched card graph: +${minedLinks} link(s), ${extraCandidates.length} grounded LM claim(s).`;
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
-  } else if (stepName === 'discover_graph_structure') {
-    const clusters = clusterCardThreads(scopedCards, scopedLinks);
-    const ordering = inferPartialOrdering(scopedCards, scopedLinks, { trustSectionIndex: false });
-    let orderLinks = 0;
+      for (const card of cardsToScan) {
+        if (!card.content || card.content.length < 25) continue;
+        const analyzed = analyzeProseWithTextacy(card.content.slice(0, 1800), { sourceDoc: view.scopeDocs[0] ?? 'task' });
+        for (const svo of analyzed.svoTriples ?? []) {
+          const s = entityByTitle.get(String(svo.subject ?? '').trim().toLowerCase());
+          const o = entityByTitle.get(String(svo.object ?? '').trim().toLowerCase());
+          if (!s || !o || s.nuid === o.nuid) continue;
+          if (isCanonSealedCard(s) || isCanonSealedCard(o)) continue;
+          const rel = String(svo.predicate ?? 'related_to').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'related_to';
+          if (hasDuplicateLink(world, s.nuid, o.nuid, rel, 'forward', 'associative')) continue;
 
-    for (const ch of ordering.chains) {
-      for (const edge of ch.edges) {
-        if (hasDuplicateLink(world, edge.fromNuid, edge.toNuid, 'precedes', 'forward', 'causal')) continue;
-        if (edge.confidenceMilli >= autonomy.autoCommitProvisionalMilli) {
-          state.engine.commands.link.create({
-            actor: observer,
-            batchId,
-            mode: 'discovery',
-            link: {
-              id: makeUniqueLinkId('lnk-ord'),
-              sourceNuid: edge.fromNuid,
-              targetNuid: edge.toNuid,
-              relationshipType: 'precedes',
-              direction: 'forward',
-              axis: 'causal',
-              isBidirectional: false,
-              weightMilli: edge.confidenceMilli,
-            },
-          });
-          commitOpsCount += 1;
-          orderLinks += 1;
-        } else {
-          stagedLowConf.push({
-            kind: 'link',
-            sourceNuid: edge.fromNuid,
-            targetNuid: edge.toNuid,
-            rel: 'precedes',
-            confidenceMilli: edge.confidenceMilli,
-            reason: edge.reasons.join('; '),
-          });
-        }
-      }
-    }
-
-    orderingChains.length = 0;
-    for (const ch of ordering.chains.slice(0, 12)) orderingChains.push(ch);
-    findingsSummary = `Discovered ${clusters.length} thread cluster(s) and ${ordering.chains.length} partial ordering chain(s) (+${orderLinks} link(s)).`;
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
-    recordTrace('Norn Task', 'structure', `${taskCard.nuid}: ${findingsSummary}`);
-  } else if (stepName === 'hypothesis_tournament') {
-    const scopeBoxTitles = view.scopeBoxes
-      .map((id) => world.cards.get(id)?.title)
-      .filter(Boolean);
-    const tourn = runHypothesisTournament(state.engine, {
-      scopeRootNuids: view.scopeBoxes,
-      scopedCardNuids: Array.from(scopedIds),
-      scopeSourceTitles: Array.from(new Set([...view.scopeDocs, ...scopeBoxTitles])),
-      goalText: view.goal,
-      observer,
-      role,
-      lexicon,
-      extraCandidates,
-      orderingChains,
-      confidenceThresholds: {
-        assertedMilli: autonomy.autoCommitAssertedMilli,
-        provisionalMilli: autonomy.autoCommitProvisionalMilli,
-      },
-      seed: 1337 + view.slicesRun,
-    });
-
-    for (const rec of tourn.trainingTrajectories) {
-      appendRefineryRecord?.(rec);
-    }
-    for (const g of tourn.openGaps) openGaps.add(g);
-
-    const newFindings = [];
-    for (const sc of tourn.ranked.slice(0, 6)) {
-      const entry = {
-        label: sc.hypothesis.label,
-        confidenceMilli: sc.confidenceMilli,
-        commitTier: sc.commitTier,
-        sources: sc.supports.map((s) => s.cardNuid),
-        contradictions: sc.contradictions.map((c) => `${c.cardNuid}: ${c.reason}`),
-        claimText: sc.hypothesis.claimText,
-      };
-      if (sc.commitTier === 'staged_low_confidence') {
-        if (!stagedLowConf.some((x) => x.label === entry.label)) {
-          stagedLowConf.push({
-            kind: 'finding',
-            label: entry.label,
-            confidenceMilli: entry.confidenceMilli,
-            reason: entry.contradictions[0] ?? sc.supports[0]?.reason ?? 'Low confidence conclusion',
-            sources: entry.sources,
-          });
-        }
-      } else {
-        newFindings.push(entry);
-        for (const s of sc.supports.slice(0, 3)) {
-          if (world.cards.has(s.cardNuid) && !hasDuplicateLink(world, s.cardNuid, taskCard.nuid, 'evidence_of', 'forward', 'associative')) {
+          const conf = 520;
+          if (!isStageOnly && conf >= autonomy.autoCommitProvisionalMilli) {
             state.engine.commands.link.create({
               actor: observer,
               batchId,
               mode: 'discovery',
               link: {
-                id: makeUniqueLinkId('lnk-evid'),
-                sourceNuid: s.cardNuid,
-                targetNuid: taskCard.nuid,
-                relationshipType: 'evidence_of',
+                id: makeUniqueLinkId('lnk-enrich'),
+                sourceNuid: s.nuid,
+                targetNuid: o.nuid,
+                relationshipType: rel,
                 direction: 'forward',
                 axis: 'associative',
                 isBidirectional: false,
-                weightMilli: sc.confidenceMilli,
+                weightMilli: conf,
               },
             });
             commitOpsCount += 1;
+            minedLinks += 1;
+          } else {
+            stagedLowConf.push({
+              kind: 'link',
+              sourceNuid: s.nuid,
+              targetNuid: o.nuid,
+              rel,
+              confidenceMilli: conf,
+              reason: `Mined "${s.title} >>${rel}>> ${o.title}" from ${card.title}`,
+            });
+          }
+        }
+
+        // Optional 1 passive LM call on a dense passage/entity card per slice
+        if (!lmTriedThisSlice && (card.sig === 'SEC' || card.content.length >= 160)) {
+          lmTriedThisSlice = true;
+          const lmRes = await extractGroundedClaimsWithPassiveLm(card, view.goal, ctx, nextLmCalls, autonomy);
+          if (lmRes.usedCall) nextLmCalls += 1;
+          for (const cl of lmRes.accepted) {
+            extraCandidates.push(cl);
+          }
+          if (lmRes.rejectedCount > 0) {
+            recordTrace('Norn Task', 'sigrun-rejected-lm', `${taskCard.nuid}: rejected ${lmRes.rejectedCount} ungrounded LM claim(s) on ${card.nuid}.`);
           }
         }
       }
-    }
 
-    if (newFindings.length > 0) {
-      findings = newFindings;
-      nextQuiet = 0;
-    } else {
-      nextQuiet += 1;
+      if (minedLinks === 0 && extraCandidates.length === 0) nextQuiet += 1;
+      else nextQuiet = 0;
+      findingsSummary = `Enriched card graph: +${minedLinks} link(s), ${extraCandidates.length} grounded LM claim(s).`;
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
     }
+  } else if (stepName === 'discover_graph_structure') {
+    if (scopedCards.length === 0) {
+      const repaired = attemptGoapLeafRepair('discover_graph_structure', { has_scope_cards: false, missing_scope_cards: true });
+      if (!repaired) {
+        nextQuiet += 1;
+        findingsSummary = 'No visible cards to analyze structure in scope.';
+        nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      } else if (nextStatus !== 'needs_input') {
+        findingsSummary = 'Scope empty; GOAP leaf repair scheduled scouting before structure discovery.';
+      }
+    } else {
+      const clusters = clusterCardThreads(scopedCards, scopedLinks);
+      const ordering = inferPartialOrdering(scopedCards, scopedLinks, { trustSectionIndex: false });
+      let orderLinks = 0;
 
-    if (findings.length > 0) {
-      const top = findings[0];
-      findingsSummary = `Top conclusion (${top.confidenceMilli}/1000, ${top.commitTier}): ${top.label} [sources: ${top.sources.join(', ')}].`;
-    } else if (stagedLowConf.length > 0) {
-      findingsSummary = `Only low-confidence or contested candidates found (${stagedLowConf.length} staged for review).`;
-    } else {
-      findingsSummary = `No grounded conclusions matched "${view.goal}" across ${scopedCards.length} scoped card(s).`;
+      for (const ch of ordering.chains) {
+        for (const edge of ch.edges) {
+          const fromCard = world.cards.get(edge.fromNuid);
+          const toCard = world.cards.get(edge.toNuid);
+          if (isCanonSealedCard(fromCard) || isCanonSealedCard(toCard)) continue;
+          if (hasDuplicateLink(world, edge.fromNuid, edge.toNuid, 'precedes', 'forward', 'causal')) continue;
+          if (!isStageOnly && edge.confidenceMilli >= autonomy.autoCommitProvisionalMilli) {
+            state.engine.commands.link.create({
+              actor: observer,
+              batchId,
+              mode: 'discovery',
+              link: {
+                id: makeUniqueLinkId('lnk-ord'),
+                sourceNuid: edge.fromNuid,
+                targetNuid: edge.toNuid,
+                relationshipType: 'precedes',
+                direction: 'forward',
+                axis: 'causal',
+                isBidirectional: false,
+                weightMilli: edge.confidenceMilli,
+              },
+            });
+            commitOpsCount += 1;
+            orderLinks += 1;
+          } else {
+            stagedLowConf.push({
+              kind: 'link',
+              sourceNuid: edge.fromNuid,
+              targetNuid: edge.toNuid,
+              rel: 'precedes',
+              confidenceMilli: edge.confidenceMilli,
+              reason: edge.reasons.join('; '),
+            });
+          }
+        }
+      }
+
+      orderingChains.length = 0;
+      for (const ch of ordering.chains.slice(0, 12)) orderingChains.push(ch);
+      findingsSummary = `Discovered ${clusters.length} thread cluster(s) and ${ordering.chains.length} partial ordering chain(s) (+${orderLinks} link(s)).`;
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      recordTrace('Norn Task', 'structure', `${taskCard.nuid}: ${findingsSummary}`);
     }
-    nextStepIndex = Math.min(view.steps.length - 1, view.stepIndex + 1);
-    recordTrace('Norn Task', 'tournament', `${taskCard.nuid}: ${findingsSummary}`);
+  } else if (stepName === 'hypothesis_tournament') {
+    if (scopedCards.length === 0) {
+      const repaired = attemptGoapLeafRepair('hypothesis_tournament', { has_scope_cards: false, missing_scope_cards: true });
+      if (!repaired) {
+        nextQuiet += 1;
+        findingsSummary = 'No visible cards available for hypothesis tournament.';
+        nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      } else if (nextStatus !== 'needs_input') {
+        findingsSummary = 'Scope empty; GOAP leaf repair scheduled scouting before hypothesis tournament.';
+      }
+    } else {
+      const scopeBoxTitles = view.scopeBoxes
+        .map((id) => world.cards.get(id))
+        .filter((c) => c && !isCardHeimdallBoundaryRestricted(world, c))
+        .map((c) => c.title)
+        .filter(Boolean);
+      const tourn = runHypothesisTournament(state.engine, {
+        scopeRootNuids: view.scopeBoxes.filter((id) => scopedIds.has(id) || !isCardHeimdallBoundaryRestricted(world, world.cards.get(id))),
+        scopedCardNuids: Array.from(scopedIds),
+        scopeSourceTitles: Array.from(new Set([...view.scopeDocs, ...scopeBoxTitles])),
+        goalText: view.goal,
+        observer,
+        role,
+        lexicon,
+        extraCandidates,
+        orderingChains,
+        confidenceThresholds: {
+          assertedMilli: autonomy.autoCommitAssertedMilli,
+          provisionalMilli: autonomy.autoCommitProvisionalMilli,
+        },
+        seed: 1337 + view.slicesRun,
+      });
+
+      for (const rec of tourn.trainingTrajectories) {
+        appendRefineryRecord?.(rec);
+      }
+      for (const g of tourn.openGaps) openGaps.add(g);
+
+      const newFindings = [];
+      for (const sc of tourn.ranked.slice(0, 6)) {
+        const safeSources = sc.supports
+          .map((s) => s.cardNuid)
+          .filter((id) => scopedIds.has(id));
+        const safeContras = sc.contradictions
+          .filter((c) => scopedIds.has(c.cardNuid))
+          .map((c) => `${c.cardNuid}: ${c.reason}`);
+        const entry = {
+          label: sc.hypothesis.label,
+          confidenceMilli: sc.confidenceMilli,
+          commitTier: sc.commitTier,
+          sources: safeSources,
+          contradictions: safeContras,
+          claimText: sc.hypothesis.claimText,
+        };
+        if (sc.commitTier === 'staged_low_confidence' || isStageOnly) {
+          if (!stagedLowConf.some((x) => x.label === entry.label)) {
+            stagedLowConf.push({
+              kind: 'finding',
+              label: entry.label,
+              confidenceMilli: entry.confidenceMilli,
+              reason: entry.contradictions[0] ?? sc.supports.find((s) => scopedIds.has(s.cardNuid))?.reason ?? 'Low confidence conclusion',
+              sources: entry.sources,
+            });
+          }
+        } else {
+          newFindings.push(entry);
+          for (const s of sc.supports.slice(0, 3)) {
+            if (
+              scopedIds.has(s.cardNuid) &&
+              world.cards.has(s.cardNuid) &&
+              !isCanonSealedCard(world.cards.get(s.cardNuid)) &&
+              !hasDuplicateLink(world, s.cardNuid, taskCard.nuid, 'evidence_of', 'forward', 'associative')
+            ) {
+              state.engine.commands.link.create({
+                actor: observer,
+                batchId,
+                mode: 'discovery',
+                link: {
+                  id: makeUniqueLinkId('lnk-evid'),
+                  sourceNuid: s.cardNuid,
+                  targetNuid: taskCard.nuid,
+                  relationshipType: 'evidence_of',
+                  direction: 'forward',
+                  axis: 'associative',
+                  isBidirectional: false,
+                  weightMilli: sc.confidenceMilli,
+                },
+              });
+              commitOpsCount += 1;
+            }
+          }
+        }
+      }
+
+      if (newFindings.length > 0) {
+        findings = newFindings;
+        nextQuiet = 0;
+      } else {
+        nextQuiet += 1;
+      }
+
+      if (findings.length > 0) {
+        const top = findings[0];
+        findingsSummary = `Top conclusion (${top.confidenceMilli}/1000, ${top.commitTier}): ${top.label} [sources: ${top.sources.join(', ')}].`;
+      } else if (stagedLowConf.length > 0) {
+        findingsSummary = `Only low-confidence or staged candidates found (${stagedLowConf.length} staged for review).`;
+      } else {
+        findingsSummary = `No grounded conclusions matched "${view.goal}" across ${scopedCards.length} scoped card(s).`;
+      }
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      recordTrace('Norn Task', 'tournament', `${taskCard.nuid}: ${findingsSummary}`);
+    }
   } else {
     // synthesize_findings
     const hasFindings = findings.length > 0;
     const hasLowConfOnly = !hasFindings && stagedLowConf.length > 0;
-    if (hasFindings) {
+    if (hasFindings && !isStageOnly) {
       const top = findings[0];
       const synthTitle = `Synthesis: ${view.goal.slice(0, 36)}`;
       const existingSynth = Array.from(world.cards.values()).find(
@@ -1087,13 +1421,39 @@ export async function stepTask(taskNuidOrRef, ctx) {
         commitOpsCount += 1;
       }
       nextStatus = 'completed';
+    } else if (hasFindings && isStageOnly) {
+      for (const f of findings.slice(0, 4)) {
+        if (!stagedLowConf.some((x) => x.label === f.label)) {
+          stagedLowConf.push({
+            kind: 'finding',
+            label: f.label,
+            confidenceMilli: f.confidenceMilli,
+            reason: f.claimText || 'Staged synthesis finding',
+            sources: f.sources,
+          });
+        }
+      }
+      nextStatus = 'needs_input';
+      nextBlockReason = `Waiting for human review of ${stagedLowConf.length} staged proposal(s).`;
     } else if (hasLowConfOnly) {
       nextStatus = 'needs_input';
+      nextBlockReason = `Waiting for human review of ${stagedLowConf.length} staged proposal(s).`;
     } else {
       nextQuiet += 1;
-      nextStatus = 'completed';
+      nextStatus = 'needs_input';
+      nextBlockReason =
+        'No grounded findings or candidates matched this goal in scope. Add source material, widen scope, or clarify the goal.';
+      findingsSummary = findingsSummary || nextBlockReason;
     }
     recordTrace('Norn Task', nextStatus, `${taskCard.nuid}: finalized task (${nextStatus}).`);
+  }
+
+  // Stall protection: never spin indefinitely on dead-end tasks.
+  if (nextStatus === 'running' && nextQuiet >= maxQuietPasses) {
+    nextStatus = 'needs_input';
+    nextBlockReason =
+      nextBlockReason ||
+      `Paused after ${nextQuiet} quiet passes without new findings or artifacts. Add source material or revise task scope.`;
   }
 
   const nextSlicesRun = view.slicesRun + 1;
@@ -1103,7 +1463,10 @@ export async function stepTask(taskNuidOrRef, ctx) {
       : autonomy.maxIdleSlicesPerTask;
   if (nextStatus === 'running' && nextSlicesRun >= sliceCap) {
     nextStatus = 'paused';
+    nextBlockReason = nextBlockReason || `Paused after reaching slice cap (${nextSlicesRun}/${sliceCap}). Resume to continue.`;
   }
+
+  activeIntention.currentStepIndex = nextStepIndex;
 
   const updatedView = {
     nuid: taskCard.nuid,
@@ -1113,11 +1476,12 @@ export async function stepTask(taskNuidOrRef, ctx) {
     status: nextStatus,
     scopeBoxes: view.scopeBoxes,
     scopeDocs: view.scopeDocs,
-    steps: view.steps,
+    steps,
     stepIndex: nextStepIndex,
     findings,
     findingsSummary,
     openGaps: Array.from(openGaps).slice(0, 12),
+    blockReason: nextBlockReason,
   };
 
   updateTaskCardFields(
@@ -1128,6 +1492,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
     commitOpsCount > 0 ? batchId : undefined,
     {
       task_status: nextStatus,
+      task_steps_json: JSON.stringify(steps),
       task_step_index: String(nextStepIndex),
       task_slices_run: String(nextSlicesRun),
       task_quiet_passes: String(nextQuiet),
@@ -1141,6 +1506,9 @@ export async function stepTask(taskNuidOrRef, ctx) {
       task_staged_low_conf_json: JSON.stringify(stagedLowConf.slice(0, 16)),
       task_extra_claims_json: JSON.stringify(extraCandidates.slice(0, 40)),
       task_chains_json: JSON.stringify(orderingChains.slice(0, 12)),
+      task_block_reason: nextBlockReason,
+      task_repair_depth: String(nextRepairDepth),
+      task_intention_id: intentionId,
       ...(commitOpsCount > 0 ? { task_last_batch_id: batchId } : {}),
     },
     updatedView,
@@ -1158,6 +1526,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
     executedStep: stepName,
     committedOps: commitOpsCount,
     batchId: commitOpsCount > 0 ? batchId : null,
+    behavioralDecision: gate,
     task: serializeTaskCardView(world.cards.get(taskCard.nuid)),
   };
 }
@@ -1172,8 +1541,17 @@ export function controlTaskStatus(taskNuidOrRef, action, ctx) {
   if (!taskCard) return { ok: false, error: 'No matching task card exists in Mimir.' };
   const view = serializeTaskCardView(taskCard);
   const nextStatus = action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'cancelled';
-  const nextView = { ...view, status: nextStatus };
-  updateTaskCardFields(state, world, taskCard.nuid, observer, undefined, { task_status: nextStatus }, nextView);
+  const nextBlockReason = action === 'resume' ? '' : view.blockReason;
+  const nextView = { ...view, status: nextStatus, blockReason: nextBlockReason };
+  updateTaskCardFields(
+    state,
+    world,
+    taskCard.nuid,
+    observer,
+    undefined,
+    { task_status: nextStatus, ...(action === 'resume' ? { task_block_reason: '' } : {}) },
+    nextView,
+  );
   syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
   recordTrace('Norn Task', nextStatus, `Task ${taskCard.nuid} marked ${nextStatus}.`);
   return { ok: true, task: serializeTaskCardView(world.cards.get(taskCard.nuid)) };
@@ -1205,6 +1583,7 @@ export function approveStagedTaskChanges(taskNuidOrRef, ctx) {
   for (const item of view.stagedLowConf) {
     if (item.kind === 'card' && item.title && allocateNextNuid) {
       const existing = findExistingVaultCardByTitle(world, item.title);
+      if (existing && isCanonSealedCard(existing)) continue;
       let artNuid = existing?.nuid;
       if (!artNuid) {
         const sig = normalizeTaskArtifactSig(item.sig, view.mode === 'learn' ? 'CON' : 'LOC');

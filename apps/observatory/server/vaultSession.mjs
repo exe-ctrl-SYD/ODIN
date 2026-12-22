@@ -27,6 +27,7 @@ import {
 import {
   ALCHEMICAL_MARKS,
   ALL_RECOGNIZED_SIGILS,
+  BdiAgentRuntime,
   CalibrationTally,
   ConceptHabitOverlay,
   EchoStateReservoir,
@@ -642,6 +643,7 @@ export function createCleanVaultSession() {
     situationalCortex: new SituationalCortex({ seed: 1 }),
     echoCooling: new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 }),
     behavioralControlState: createDualControlState({ sesMilli: 500, sisMilli: 100 }),
+    taskBdiRuntime: new BdiAgentRuntime(),
     reconciliationProposals: [],
     reconciliationSummary: null,
     reconciliationLastScanAt: null,

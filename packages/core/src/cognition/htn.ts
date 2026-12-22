@@ -173,12 +173,16 @@ export function planHtnTask(options: {
   maxExpansions?: number;
   enableGoapRepair?: boolean;
   goapMaxExploredStates?: number;
+  maxGoapRepairs?: number;
 }): HtnPlanResult {
   const { domain, rootTaskId, arena, entityId, cycle } = options;
   const maxDepth = Math.max(1, Math.min(64, Math.trunc(options.maxDepth ?? 32)));
   const maxExpansions = Math.max(1, Math.min(2048, Math.trunc(options.maxExpansions ?? 256)));
   const enableGoapRepair = options.enableGoapRepair !== false;
   const goapMaxStates = Math.max(16, Math.min(1000, Math.trunc(options.goapMaxExploredStates ?? 256)));
+  const maxGoapRepairs = options.maxGoapRepairs !== undefined
+    ? Math.max(0, Math.trunc(options.maxGoapRepairs))
+    : undefined;
 
   const primitiveById = new Map<string, ActionDefinition>();
   for (const act of domain.primitives) {
@@ -271,6 +275,9 @@ export function planHtnTask(options: {
         maxExploredStates: goapMaxStates,
       });
       if (!repair.ok) {
+        return false;
+      }
+      if (maxGoapRepairs !== undefined && goapRepairs + repair.plan.steps.length > maxGoapRepairs) {
         return false;
       }
       goapRepairs += repair.plan.steps.length;

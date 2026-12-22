@@ -3,8 +3,10 @@
 
 import {
   TASK_DEFAULT_MAX_QUIET_PASSES,
+  TASK_MAX_REPAIR_DEPTH,
   buildCanonicalTaskFields,
   createDualControlState,
+  detectTaskScopeSignals,
   evaluateBehavioralControlStep,
   filterCardForObserver,
   isCanonSealedCard,
@@ -13,6 +15,7 @@ import {
   isSystemProtectedCard,
   isTaskCardRecord,
   normalizeTaskCardView,
+  planTaskLeafRepair,
   renderTaskLoreScriptBlock,
   type CanonicalTaskView,
   type CoreCardRecord,
@@ -245,6 +248,7 @@ export async function executeHeadlessTaskStep(
   }
 
   const scope = gatherHeadlessTaskScope(session, world, view, observer, role);
+  const scopeSignals = detectTaskScopeSignals(scope.scopedCards, scope.scopedLinks, scope.heimdallBlockedCount, view.openGaps);
   const batchId = `mcp-task-slice-${world.tick + 1}-${Date.now().toString(36)}`;
   const stepName = view.steps[view.stepIndex] ?? 'synthesize_findings';
   let steps = [...view.steps];
@@ -254,6 +258,7 @@ export async function executeHeadlessTaskStep(
     nextStatus = 'running';
   }
   let nextQuiet = view.quietPasses;
+  let nextRepairDepth = view.repairDepth;
   let blockReason = '';
   let findingsSummary = view.findingsSummary;
   let findings = [...view.findings];
@@ -263,6 +268,33 @@ export async function executeHeadlessTaskStep(
   const artifacts = [...view.artifacts];
   let rootArtifactNuid = view.rootArtifactNuid;
   let commitOpsCount = 0;
+
+  const attemptGoapRepair = (failedStep: string): boolean => {
+    if (nextRepairDepth >= TASK_MAX_REPAIR_DEPTH) return false;
+    const repair = planTaskLeafRepair({
+      taskNuid: taskCard.nuid,
+      failedStep,
+      facts: {
+        has_scope_cards: scopeSignals.hasScopeCards,
+        missing_scope_cards: scopeSignals.missingScopeCards,
+        has_tbd_gaps: scopeSignals.hasTbdGaps,
+        has_conflicts: scopeSignals.hasConflicts,
+        heimdall_blocked: scopeSignals.heimdallBlocked,
+      },
+      currentRepairDepth: nextRepairDepth,
+      maxRepairDepth: TASK_MAX_REPAIR_DEPTH,
+      world,
+      tick: world.tick ?? 1,
+    });
+    if (!repair.ok || repair.repairSteps.length === 0) return false;
+    const insertAt = Math.min(steps.length, view.stepIndex + 1);
+    const toInsert = repair.repairSteps.filter((st) => st !== steps[insertAt]);
+    if (toInsert.length === 0) return false;
+    steps.splice(insertAt, 0, ...toInsert);
+    nextRepairDepth += 1;
+    nextStepIndex = insertAt;
+    return true;
+  };
 
   if (stepName === 'stage_heimdall_needs_input' || (scope.heimdallBlocked && stepName !== 'scout_and_materialize')) {
     nextStatus = 'needs_input';
@@ -385,15 +417,21 @@ export async function executeHeadlessTaskStep(
     nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
   } else if (stepName === 'scope_and_audit_cards') {
     if (scope.scopedCards.length === 0) {
-      nextQuiet += 1;
-      findingsSummary = 'No visible non-sealed cards found in scope.';
+      const repaired = attemptGoapRepair('scope_and_audit_cards');
+      if (repaired) {
+        findingsSummary = 'Scope empty; GOAP leaf repair scheduled scouting before retrying audit.';
+      } else {
+        nextQuiet += 1;
+        findingsSummary = 'No visible non-sealed cards found in scope.';
+        nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
+      }
     } else {
       const audit = auditCardSubgraph(scope.scopedCards, scope.scopedLinks);
       for (const g of audit.gaps) openGaps.add(g);
       findingsSummary = `Audited ${audit.cardCount} scoped card(s), ${audit.linkCount} link(s), ${audit.passageCardCount} passage(s).`;
       nextQuiet = 0;
+      nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
     }
-    nextStepIndex = Math.min(steps.length - 1, view.stepIndex + 1);
   } else if (stepName === 'enrich_card_graph' || stepName === 'queue_curiosity_and_link' || stepName === 'valkyrie_consistency_audit') {
     findingsSummary = `Completed ${stepName} across ${scope.scopedCards.length} visible card(s) and ${artifacts.length} artifact(s).`;
     if (scope.scopedCards.length === 0 && artifacts.length === 0) nextQuiet += 1;
@@ -526,7 +564,7 @@ export async function executeHeadlessTaskStep(
         blockReason,
         lastBatchId: commitOpsCount > 0 ? batchId : view.lastBatchId,
         updatedAt: nowIso,
-        repairDepth: view.repairDepth,
+        repairDepth: nextRepairDepth,
         intentionId: view.intentionId,
       }),
     },
