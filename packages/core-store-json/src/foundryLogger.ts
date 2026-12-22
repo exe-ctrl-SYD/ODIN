@@ -187,7 +187,7 @@ export class FoundryJsonlLogger {
         if (card && isCardSealedLike(card)) {
           return this.reject(
             'sealed_source_card_blocked',
-            `Source card "${nuid}" is sealed/restricted under Heimdall.`,
+            `Source card "sealed:${sha256Short(nuid)}" is sealed/restricted under Heimdall.`,
           );
         }
       }

@@ -3604,7 +3604,11 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     if (canApply && (remainingBudget <= 0 || reconResigCount >= reconResigCap)) break;
     if (!canApply && job4Staged >= maxStagedPerStage) break;
     const targetCard = world.cards.get(rp.targetCardNuid!);
-    if (targetCard?.fields?.odin_sig_locked === 'true' || targetCard?.fields?.odin_sig_locked === true) {
+    if (
+      targetCard?.fields?.odin_sig_locked === 'true' ||
+      targetCard?.fields?.odin_sig_locked === true ||
+      String(targetCard?.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true'
+    ) {
       continue;
     }
     const okResig = tryApply(

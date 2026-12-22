@@ -50,6 +50,8 @@ export interface BehavioralControlStepInput {
   readonly noveltyResetThresholdMilli?: number;
   /** `SIS` milli boost per persistent failure scar. Default 120. */
   readonly scarBrakeWeightMilli?: number;
+  /** Deterministic failure-scar decay per clean tick without new scars. Default 1. */
+  readonly scarDecayPerTick?: number;
 }
 
 export interface BehavioralControlStepResult {
@@ -146,11 +148,14 @@ export function evaluateBehavioralControlStep(
   const refractoryDuration = Math.max(0, Math.trunc(input.refractoryDurationTicks ?? 3));
   const noveltyResetThreshold = clampMilli(input.noveltyResetThresholdMilli ?? 700);
   const scarWeight = Math.max(0, Math.trunc(input.scarBrakeWeightMilli ?? 120));
+  const rawScarDelta = Math.trunc(input.failureScarsDelta ?? 0);
+  const scarDecay = Math.max(0, Math.trunc(input.scarDecayPerTick ?? 1));
 
-  const nextScars = Math.max(
-    0,
-    Math.trunc(state.failureScarCount + Math.trunc(input.failureScarsDelta ?? 0)),
-  );
+  const nextScars = Math.max(0, Math.trunc(state.failureScarCount + rawScarDelta));
+  // Fresh failure scars hold full brake weight on the current step; clean ticks without new scars gently decay.
+  const decayedScars = rawScarDelta <= 0 && nextScars > 0
+    ? Math.max(0, nextScars - scarDecay)
+    : nextScars;
   const effectiveSesMilli = clampMilli(input.sesMilli ?? state.sesMilli);
   const baseSis = clampMilli(input.sisMilli ?? state.sisMilli);
   const effectiveSisMilli = clampMilli(baseSis + nextScars * scarWeight);
@@ -176,7 +181,7 @@ export function evaluateBehavioralControlStep(
         momentumMilli: 0,
         refractoryRemainingTicks: state.refractoryRemainingTicks,
         lastCueSignature: cueSig,
-        failureScarCount: nextScars,
+        failureScarCount: decayedScars,
       },
     };
   }
@@ -197,7 +202,7 @@ export function evaluateBehavioralControlStep(
         momentumMilli: Math.floor(state.momentumMilli / 2),
         refractoryRemainingTicks: state.refractoryRemainingTicks,
         lastCueSignature: cueSig,
-        failureScarCount: nextScars,
+        failureScarCount: decayedScars,
       },
     };
   }
@@ -219,7 +224,7 @@ export function evaluateBehavioralControlStep(
         momentumMilli: 0,
         refractoryRemainingTicks: refractoryDuration,
         lastCueSignature: cueSig,
-        failureScarCount: nextScars,
+        failureScarCount: decayedScars,
       },
     };
   }
@@ -249,7 +254,7 @@ export function evaluateBehavioralControlStep(
           momentumMilli: 0,
           refractoryRemainingTicks: nextRemaining,
           lastCueSignature: state.lastCueSignature,
-          failureScarCount: nextScars,
+          failureScarCount: decayedScars,
         },
       };
     }
@@ -272,7 +277,7 @@ export function evaluateBehavioralControlStep(
         momentumMilli: Math.floor(state.momentumMilli / 2),
         refractoryRemainingTicks: refractoryRemaining,
         lastCueSignature: cueSig,
-        failureScarCount: nextScars,
+        failureScarCount: decayedScars,
       },
     };
   }
@@ -303,7 +308,7 @@ export function evaluateBehavioralControlStep(
         momentumMilli: nextMomentumMilli,
         refractoryRemainingTicks: refractoryRemaining,
         lastCueSignature: cueSig,
-        failureScarCount: nextScars,
+        failureScarCount: decayedScars,
       },
     };
   }
@@ -323,7 +328,7 @@ export function evaluateBehavioralControlStep(
       momentumMilli: nextMomentumMilli,
       refractoryRemainingTicks: refractoryRemaining,
       lastCueSignature: cueSig,
-      failureScarCount: nextScars,
+      failureScarCount: decayedScars,
     },
   };
 }

@@ -12,11 +12,13 @@ import {
   appendCortexAuditEventsJsonl,
   appendVaultWalDelta,
   createMountedCartridgeIndex,
+  loadOrganControlState,
   loadSituationalCortexSnapshot,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
   resolveWorkspacePaths,
+  saveOrganControlState,
   saveSituationalCortexSnapshot,
   saveWorkspaceManifest,
   saveWorldVaultToDisk,
@@ -27,6 +29,7 @@ import {
   ALL_RECOGNIZED_SIGILS,
   CalibrationTally,
   ConceptHabitOverlay,
+  EchoStateReservoir,
   ExtrapolationPredictionLedger,
   FactArena,
   FactStatus,
@@ -43,6 +46,7 @@ import {
   createActionRegistry,
   createBeliefLedger,
   createBlankYggdrasilLexicon,
+  createDualControlState,
   createEngine,
   createInMemoryStore,
   createSleepDStarRouteCache,
@@ -636,6 +640,8 @@ export function createCleanVaultSession() {
     },
     extrapolationLedger: new ExtrapolationPredictionLedger(),
     situationalCortex: new SituationalCortex({ seed: 1 }),
+    echoCooling: new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 }),
+    behavioralControlState: createDualControlState({ sesMilli: 500, sisMilli: 100 }),
     reconciliationProposals: [],
     reconciliationSummary: null,
     reconciliationLastScanAt: null,
@@ -1038,6 +1044,13 @@ export function persistPersonalVault() {
       if (wsPaths.cortexPath) {
         saveSituationalCortexSnapshot(wsPaths.cortexPath, rt.state.situationalCortex.exportSnapshot());
       }
+    }
+    if (wsPaths.dir && (rt.state.echoCooling || rt.state.behavioralControlState)) {
+      const organStatePath = path.join(wsPaths.dir, 'odin-organ-state.json');
+      saveOrganControlState(organStatePath, {
+        echoCooling: rt.state.echoCooling ? rt.state.echoCooling.getSnapshot() : null,
+        behavioralControl: rt.state.behavioralControlState ?? null,
+      });
     }
   } catch {
     // non-fatal
@@ -1539,6 +1552,21 @@ export function loadWorkspaceIntoSession(workspaceId) {
     if (wsPaths.cortexPath && fs.existsSync(wsPaths.cortexPath)) {
       const savedCortex = loadSituationalCortexSnapshot(wsPaths.cortexPath);
       if (savedCortex) rt.state.situationalCortex.importSnapshot(savedCortex);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    if (wsPaths.dir) {
+      const organStatePath = path.join(wsPaths.dir, 'odin-organ-state.json');
+      const savedOrgans = loadOrganControlState(organStatePath);
+      if (savedOrgans.echoCooling && rt.state.echoCooling?.restoreSnapshot) {
+        rt.state.echoCooling.restoreSnapshot(savedOrgans.echoCooling);
+      }
+      if (savedOrgans.behavioralControl) {
+        rt.state.behavioralControlState = savedOrgans.behavioralControl;
+      }
     }
   } catch {
     // non-fatal

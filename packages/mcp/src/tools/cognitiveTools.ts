@@ -1420,7 +1420,12 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           incremental: staged.incremental,
           sinceChangeCursor: staged.sinceChangeCursor,
           maxActionsPerCycle: staged.maxActions,
+          ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
+          ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
         });
+        if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
+          session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
+        }
         const appliedProposalIds = sleepRes.proposals.filter((p) => p.applied).map((p) => p.id);
         clearStagedSleep(session);
         session.persistVault();
@@ -1466,7 +1471,12 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             incremental: useIncremental,
             sinceChangeCursor: cursorStart,
             maxActionsPerCycle: args.maxActions ?? 10,
+            ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
+            ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
           });
+          if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
+            session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
+          }
           lastSleepChangeCursor = sleepRes.incremental?.changeCursorAfter ?? world.changes.length;
           const unappliedProposals = sleepRes.proposals.filter((p) => !p.applied && !p.blockedByImmune);
           const approvedProposalIds = unappliedProposals.slice(0, args.maxActions ?? 10).map((p) => p.id);

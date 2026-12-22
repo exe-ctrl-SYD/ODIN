@@ -76,6 +76,11 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     getLexicon: () => getDefaultYggdrasilLexicon(),
     getSemanticIndex: () => semanticIndex,
     getSituationalCortex: () => rt.state.situationalCortex,
+    getEchoCooling: () => rt.state.echoCooling,
+    getBehavioralControlState: () => rt.state.behavioralControlState,
+    setBehavioralControlState(next) {
+      rt.state.behavioralControlState = next;
+    },
     getYmirOrgan: () => rt.state.ymirOrgan,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => ensureBeliefLedger(),

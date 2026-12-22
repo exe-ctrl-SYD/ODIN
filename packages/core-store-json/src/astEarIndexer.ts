@@ -357,16 +357,52 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   };
 }
 
-function collectSourceFiles(rootDir: string, currentDir: string, out: string[], maxFiles: number): void {
+function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
+  try {
+    const candidateReal = fs.realpathSync(candidatePath);
+    const rel = path.relative(rootReal, candidateReal);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function collectSourceFiles(
+  rootDir: string,
+  rootReal: string,
+  currentDir: string,
+  out: string[],
+  maxFiles: number,
+  visitedDirs: Set<string>,
+): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
+  if (!isContainedInsideRoot(rootReal, currentDir)) return;
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(currentDir);
+  } catch {
+    return;
+  }
+  if (visitedDirs.has(dirReal)) return;
+  visitedDirs.add(dirReal);
   const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
   for (const entry of entries) {
     if (out.length >= maxFiles) return;
     if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
-    if (entry.isDirectory()) {
-      collectSourceFiles(rootDir, full, out, maxFiles);
-    } else if (entry.isFile() && SOURCE_EXT_RE.test(entry.name)) {
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (lst.isSymbolicLink() && !isContainedInsideRoot(rootReal, full)) {
+      continue;
+    }
+    if (entry.isDirectory() || (lst.isSymbolicLink() && fs.statSync(full).isDirectory())) {
+      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs);
+    } else if ((entry.isFile() || lst.isSymbolicLink()) && SOURCE_EXT_RE.test(entry.name)) {
+      if (!isContainedInsideRoot(rootReal, full)) continue;
       out.push(normalizeRelPath(path.relative(rootDir, full)));
     }
   }
@@ -402,12 +438,20 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
   const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot);
   const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
 
+  let repoRootReal = repoRoot;
+  try {
+    repoRootReal = fs.realpathSync(repoRoot);
+  } catch {
+    repoRootReal = repoRoot;
+  }
+  const visitedDirs = new Set<string>();
   const relFilesSet = new Set<string>();
   const relFiles: string[] = [];
   for (const relRoot of includeRoots) {
     const abs = path.resolve(repoRoot, relRoot);
+    if (!isContainedInsideRoot(repoRootReal, abs)) continue;
     const local: string[] = [];
-    collectSourceFiles(repoRoot, abs, local, maxFiles - relFiles.length);
+    collectSourceFiles(repoRoot, repoRootReal, abs, local, maxFiles - relFiles.length, visitedDirs);
     for (const f of local) {
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);

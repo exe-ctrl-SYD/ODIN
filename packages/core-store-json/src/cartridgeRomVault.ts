@@ -9,6 +9,7 @@ import {
   type CoreLinkRecord,
   type ObserverRole,
 } from '@workspace/core';
+import { writeFileAtomicWithRetry } from './organStateStore';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
@@ -255,7 +256,7 @@ function writeShardBinaryFile(
   header.writeUInt32LE(indexOffset, 20);
 
   const combined = Buffer.concat([header, ...bodyChunks, indexBuf]);
-  fs.writeFileSync(filePath, combined);
+  writeFileAtomicWithRetry(filePath, combined);
   return { recordCount: indexEntries.length, totalBytes: combined.byteLength };
 }
 
@@ -334,7 +335,7 @@ export function compileSealShardedRom(
     beaconsByShard,
     crossingsByShard,
   };
-  fs.writeFileSync(path.join(resolvedDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
+  writeFileAtomicWithRetry(path.join(resolvedDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
 
   return {
     romDir: resolvedDir,

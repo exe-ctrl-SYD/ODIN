@@ -6,11 +6,13 @@ import path from 'node:path';
 import {
   CardBodyBlobStore,
   createMountedCartridgeIndex,
+  loadOrganControlState,
   loadSituationalCortexSnapshot,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
   resolveWorkspacePaths,
+  saveOrganControlState,
   saveSituationalCortexSnapshot,
   saveWorkspaceManifest,
   saveWorldVaultToDisk,
@@ -21,6 +23,7 @@ import {
 } from '@workspace/core-store-json';
 import {
   ALCHEMICAL_MARKS,
+  EchoStateReservoir,
   InMemoryJournalStore,
   MetacognitiveRspEngine,
   SituationalCortex,
@@ -28,6 +31,7 @@ import {
   classifyEdgeVerbToAxis,
   classifyEntitySig,
   createBeliefLedger,
+  createDualControlState,
   createEngine,
   createInMemoryStore,
   filterCardForObserver,
@@ -42,6 +46,7 @@ import {
   type ContainmentAxis,
   type CoreCardRecord,
   type CoreWorldState,
+  type DualControlState,
   type EdgeDirection,
   type LoreEngineInstance,
   type ObserverRole,
@@ -87,6 +92,9 @@ export interface OdinMcpSession {
   getLexicon(): YggdrasilLexicalGraph;
   getSemanticIndex(): LocalSemanticIndex;
   getSituationalCortex(): SituationalCortex;
+  getEchoCooling?(): EchoStateReservoir;
+  getBehavioralControlState?(): DualControlState;
+  setBehavioralControlState?(next: DualControlState): void;
   getYmirOrgan(): YmirOrgan;
   getRspEngine(): MetacognitiveRspEngine;
   getBeliefLedger(): BeliefLedger;
@@ -182,6 +190,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
+  const organStatePath = () => path.join(wsPaths.dir, 'odin-organ-state.json');
+  let echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
+  let behavioralControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
   const crucible = new OdinInwardCrucible({
     workspaceDir: wsPaths.dir,
     initialOptOut: security.crucibleOptOut,
@@ -286,6 +297,20 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       // non-fatal
     }
 
+    echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
+    behavioralControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
+    try {
+      const savedOrgans = loadOrganControlState(organStatePath());
+      if (savedOrgans.echoCooling) {
+        echoCooling.restoreSnapshot(savedOrgans.echoCooling);
+      }
+      if (savedOrgans.behavioralControl) {
+        behavioralControlState = savedOrgans.behavioralControl;
+      }
+    } catch {
+      // non-fatal
+    }
+
     try {
       const savedLex = fs.existsSync(wsPaths.lexiconPath)
         ? loadYggdrasilLexiconFromDisk(wsPaths.lexiconPath)
@@ -384,6 +409,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     saveWorldVaultToDisk(wsPaths.vaultPath, world);
     saveSituationalCortexSnapshot(wsPaths.cortexPath, situationalCortex.exportSnapshot());
     saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, getDefaultYggdrasilLexicon().exportSnapshot());
+    saveOrganControlState(organStatePath(), {
+      echoCooling: echoCooling.getSnapshot(),
+      behavioralControl: behavioralControlState,
+    });
     manifest = { ...manifest, updatedAt: new Date().toISOString() };
     saveWorkspaceManifest(wsPaths.manifestPath, manifest);
   }
@@ -531,6 +560,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getLexicon: () => getDefaultYggdrasilLexicon(),
     getSemanticIndex: () => semanticIndex,
     getSituationalCortex: () => situationalCortex,
+    getEchoCooling: () => echoCooling,
+    getBehavioralControlState: () => behavioralControlState,
+    setBehavioralControlState(next: DualControlState) {
+      behavioralControlState = next;
+    },
     getYmirOrgan: () => ymirOrgan,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => beliefLedger,

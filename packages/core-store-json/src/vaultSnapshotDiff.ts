@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareCodeUnit, type CoreCardRecord } from '@workspace/core';
+import { writeFileAtomicWithRetry } from './organStateStore';
 
 export interface VaultShardHashEntry {
   readonly sha256: string;
@@ -225,9 +226,7 @@ export function diffVaultSnapshots(
 }
 
 export function saveVaultSnapshot(filePath: string, snapshot: VaultSnapshotRecord): void {
-  const resolved = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+  writeFileAtomicWithRetry(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
 }
 
 export function loadVaultSnapshot(filePath: string): VaultSnapshotRecord {

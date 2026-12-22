@@ -354,10 +354,47 @@ export class YmirOrgan {
   public stuckStreak = 0;
   public readonly promiseBook: ImmutablePromiseBook = DEFAULT_IMMUTABLE_PROMISE_BOOK;
 
+  private static readonly MAX_THOUGHT_LOG = 500;
+  private static readonly MAX_LESSON_DIARY = 250;
+  private static readonly MAX_VERSIONED_OVERLAY = 200;
+
   private readonly versionedOverlay: VersionedOverlayEntry[] = [];
   private readonly lessonDiary: YmirLessonEntry[] = [];
   private readonly thoughtLog: YmirThoughtEntry[] = [];
   private thoughtSeq = 0;
+  private nextLessonSeq = 1;
+  private nextOverlayVersion = 1;
+
+  private appendLesson(lesson: Omit<YmirLessonEntry, 'id'>): YmirLessonEntry {
+    const entry: YmirLessonEntry = {
+      id: `lesson_${this.nextLessonSeq++}`,
+      ...lesson,
+    };
+    this.lessonDiary.push(entry);
+    if (this.lessonDiary.length > YmirOrgan.MAX_LESSON_DIARY) {
+      this.lessonDiary.splice(0, this.lessonDiary.length - YmirOrgan.MAX_LESSON_DIARY);
+    }
+    return entry;
+  }
+
+  private pushOverlayEntry(entry: VersionedOverlayEntry): void {
+    this.versionedOverlay.push(entry);
+    if (this.versionedOverlay.length > YmirOrgan.MAX_VERSIONED_OVERLAY) {
+      let overflow = this.versionedOverlay.length - YmirOrgan.MAX_VERSIONED_OVERLAY;
+      for (let i = 0; i < this.versionedOverlay.length && overflow > 0; ) {
+        const st = this.versionedOverlay[i].approvalState;
+        if (st !== 'approved' && st !== 'auto_active' && st !== 'pending') {
+          this.versionedOverlay.splice(i, 1);
+          overflow -= 1;
+        } else {
+          i += 1;
+        }
+      }
+      if (overflow > 0) {
+        this.versionedOverlay.splice(0, overflow);
+      }
+    }
+  }
 
   constructor(options: { mode?: YmirApprovalMode; seed?: number; initialMood?: YmirMood } = {}) {
     this.mode = options.mode === 'auto' ? 'auto' : 'propose_only';
@@ -458,6 +495,9 @@ export class YmirOrgan {
       replayHash: preHash,
     };
     this.thoughtLog.push(entry);
+    if (this.thoughtLog.length > YmirOrgan.MAX_THOUGHT_LOG) {
+      this.thoughtLog.splice(0, this.thoughtLog.length - YmirOrgan.MAX_THOUGHT_LOG);
+    }
     return entry;
   }
 
@@ -494,8 +534,7 @@ export class YmirOrgan {
     );
 
     for (const dropped of selection.droppedUntracedIds) {
-      this.lessonDiary.push({
-        id: `lesson_${this.lessonDiary.length + 1}`,
+      this.appendLesson({
         tick: this.tick,
         wantId: dropped,
         draftLoreScript: '',
@@ -706,15 +745,13 @@ export class YmirOrgan {
     if (this.proposalsUsed >= this.promiseBook.proposalBudget) {
       this.stuckStreak += 1;
       const reason = 'Proposal budget exhausted for this sleep pass ($ProposalBudget = 3).';
-      const lesson: YmirLessonEntry = {
-        id: `lesson_${this.lessonDiary.length + 1}`,
+      const lesson = this.appendLesson({
         tick: this.tick,
         wantId: input.wantId,
         draftLoreScript: input.draftLoreScript,
         reason,
         category: 'score_loss',
-      };
-      this.lessonDiary.push(lesson);
+      });
       const thought = this.appendThought({
         phase: 'decision',
         moodBefore: moodAtStart,
@@ -753,7 +790,7 @@ export class YmirOrgan {
       reasons.push(input.failureReason || 'Draft failed to beat baseline or regressed held-out chain.');
     }
 
-    const nextVersion = this.versionedOverlay.length + 1;
+    const nextVersion = this.nextOverlayVersion;
     const initialApproval: ProposalApprovalState = this.mode === 'auto' ? 'auto_active' : 'pending';
     const candidateProposal: ProposalEvent = {
       id: input.proposalId,
@@ -781,15 +818,13 @@ export class YmirOrgan {
     if (failCategory) {
       this.stuckStreak += 1;
       const reasonText = reasons.join(' | ');
-      const lesson: YmirLessonEntry = {
-        id: `lesson_${this.lessonDiary.length + 1}`,
+      const lesson = this.appendLesson({
         tick: this.tick,
         wantId: input.wantId,
         draftLoreScript: input.draftLoreScript,
         reason: reasonText,
         category: failCategory,
-      };
-      this.lessonDiary.push(lesson);
+      });
       const thought = this.appendThought({
         phase: 'decision',
         moodBefore: moodAtStart,
@@ -828,7 +863,8 @@ export class YmirOrgan {
       replayHash,
       mainWhisperId: `whisper:ymir:${nextVersion}:${input.proposalId}`,
     };
-    this.versionedOverlay.push(entry);
+    this.nextOverlayVersion += 1;
+    this.pushOverlayEntry(entry);
     this.stuckStreak = 0;
 
     const thought = this.appendThought({
