@@ -5,6 +5,7 @@ import {
   NarratorReadingStore,
   bindNarratorIdentity,
   detectUnquotedSelfIntroduction,
+  evaluateAutoTagsForCard,
   hasUnquotedFirstPerson,
   type CoreCardRecord,
   type CoreLinkRecord,
@@ -278,6 +279,8 @@ export interface IngestPassageDeps {
   analysis: TextacyProseAnalysis;
   rootNuid: string;
   splitByHeadings?: boolean;
+  autoTagMode?: 'off' | 'staged';
+  enabledTagPacks?: readonly string[];
   narratorStore?: NarratorReadingStore;
   narratorSidecarPath?: string;
   findCard(title: string): CoreCardRecord | null;
@@ -854,6 +857,17 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
         ...(chunk.heading ? { section_heading: chunk.heading } : {}),
       },
     };
+    if (deps.autoTagMode !== 'off') {
+      const autoRes = evaluateAutoTagsForCard({
+        card: chunkCard,
+        world: deps.world,
+        currentTick: deps.world.tick,
+        enabledPacks: deps.enabledTagPacks,
+      });
+      if (autoRes.nextInferredTags.length > 0) {
+        chunkCard.fields.inferred_tags = autoRes.nextInferredTags;
+      }
+    }
     deps.createCard(chunkCard);
     passageCards.push(chunkCard);
     passageNuids.push(chunkNuid);

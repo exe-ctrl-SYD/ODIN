@@ -7,3 +7,4 @@ export * from './valkyrieSquadBoard';
 export * from './sleepGoapPlanner';
 export * from './smartActions';
 export * from './smartActionBridge';
+export * from './autoTagEvaluator';

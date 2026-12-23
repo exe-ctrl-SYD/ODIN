@@ -78,6 +78,7 @@ import {
   type SlimeMoldSelectionReport,
   type SlimeMoldTemplateOutcome,
 } from './templateMining';
+import { evaluateAutoTagsForCard } from '../tags/autoTagEvaluator';
 import type { ActionRegistry } from '../sim/actionRegistry';
 
 export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence' | 'apply-approved';
@@ -377,6 +378,8 @@ export interface SleepCycleStepInput {
   templateOutcomes?: readonly SlimeMoldTemplateOutcome[];
   enableTemplateMining?: boolean;
   enableCompactAndSeal?: boolean;
+  enableAutoTagRefresh?: boolean;
+  enabledTagPacks?: readonly string[];
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -484,6 +487,8 @@ export interface SleepCycleStepSummary {
   reconcilerApplied: number;
   contradictionsDetected: number;
   compactedAndSealed: number;
+  inferredTagsAdded: number;
+  inferredTagsRemoved: number;
   templatesMined: number;
   templatesPruned: number;
   sigFlipLog: SigFlipRecord[];
@@ -1745,6 +1750,8 @@ function createEmptySummary(): SleepCycleStepSummary {
     reconcilerApplied: 0,
     contradictionsDetected: 0,
     compactedAndSealed: 0,
+    inferredTagsAdded: 0,
+    inferredTagsRemoved: 0,
     templatesMined: 0,
     templatesPruned: 0,
     sigFlipLog: [],
@@ -4220,6 +4227,55 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     summary.templatesMined = minedRules.length;
     summary.templatesPruned = selectionReport.prunedRuleIds.length;
     templateMiningResult = { minedRules, selectionReport };
+  }
+
+  // ── Auto-Tag Refresh & Decay (never mutates card.tags canon) ─────────────
+  if (input.enableAutoTagRefresh !== false && !input.learningFrozen) {
+    for (const card of listScopedWorkingCards()) {
+      if (canApply && remainingBudget <= 0) break;
+      if (String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true') continue;
+      const autoRes = evaluateAutoTagsForCard({
+        card,
+        links: incidentLinks.get(card.nuid) ?? [],
+        world,
+        currentTick: world.tick,
+        enabledPacks: input.enabledTagPacks,
+      });
+      if (!autoRes.changed) continue;
+      tryApply(
+        {
+          id: `autotag:${card.nuid}:${autoRes.activePackDigest}`,
+          job: 'build_context',
+          confidenceMilli: 900,
+          summary: `Refresh inferred tags on "${card.title}" (+${autoRes.added.length}/-${autoRes.removed.length})`,
+          targetNuid: card.nuid,
+          safeToAutoApply: true,
+          detail: {
+            added: autoRes.added.map((t) => t.tag),
+            removed: autoRes.removed,
+            activePackDigest: autoRes.activePackDigest,
+          },
+        },
+        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              fields: {
+                inferred_tags: autoRes.nextInferredTags,
+              },
+            },
+          });
+          summary.inferredTagsAdded += autoRes.added.length;
+          summary.inferredTagsRemoved += autoRes.removed.length;
+          return true;
+        },
+      );
+    }
   }
 
   // ── Job 6: Compact & Seal Settled Canon ───────────────────────────────────

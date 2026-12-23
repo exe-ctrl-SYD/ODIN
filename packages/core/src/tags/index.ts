@@ -8,6 +8,7 @@ export * from './tagRegistry';
 export * from './tagCollision';
 export * from './behavioralTags';
 export * from './tagActionBehaviors';
+export * from './autoTagEvaluator';
 export * from './tagSpec';
 export * from './recipes';
 export * from './vocabulary';
