@@ -24,10 +24,18 @@ const FORBIDDEN_PATTERNS = [
   { id: 'three_pigs_key', re: /three-pigs\/key\.md/i },
   { id: 'practice_world_key', re: /practice-world\/key\.md/i },
   { id: 'legacy_blackboard_md', re: /\bblackboard\.md\b/i },
+  { id: 'practice_reed', re: /\bReed\b/i },
+  { id: 'practice_fern', re: /\bFern\b/i },
+  { id: 'practice_grandmother', re: /\bgrandmother\b/i },
+  { id: 'practice_sheriff', re: /\bSheriff\b/i },
+  { id: 'practice_cole', re: /\bCole\b/i },
+  { id: 'practice_currant', re: /\bcurrant\b/i },
+  { id: 'practice_bram', re: /\bBram\b/i },
+  { id: 'practice_mason', re: /\bMason\b/i },
 ];
 
-// Verified pre-existing boundary-exclusion guards / comments (never practice-story leaks).
-// Any new hit anywhere else — or any practice-story string in any file — fails immediately.
+// Verified pre-existing boundary-exclusion guards / comments and generic catalog entries
+// (never practice-story leaks). Any new hit anywhere else fails immediately.
 const BOUNDARY_EXCLUSION_ALLOWLIST = new Set([
   'packages/core-store-json/src/astEarIndexer.ts:75:odin_sealed',
   'packages/core-store-json/src/astEarIndexer.ts:82:legacy_blackboard_md',
@@ -35,6 +43,10 @@ const BOUNDARY_EXCLUSION_ALLOWLIST = new Set([
   'packages/core-store-json/src/luckMeterHook.ts:90:odin_sealed',
   'packages/core-store-json/src/luckMeterHook.ts:167:odin_sealed',
   'packages/core-store-json/src/odinDoctor.ts:66:odin_sealed',
+  'packages/core/src/cards/lore-templates/templates.json:40258:practice_grandmother',
+  'packages/core/src/tags/masterTagLibrary.ts:48:practice_reed',
+  'packages/linguistics/src/trivetEngine.ts:27:practice_bram',
+  'packages/linguistics/src/zebraCluePicker.ts:70:practice_mason',
 ]);
 
 function isTestFile(relPath) {

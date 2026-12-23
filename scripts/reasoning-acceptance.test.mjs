@@ -76,12 +76,16 @@ test('R6 Acceptance G6: explicit currentDateIso contract (everydayExtensions fal
   assert.ok(rAfter.conflicts.length >= rBefore.conflicts.length);
 });
 
-test('R6 Acceptance G7: extended content hash changes on organStateStore and ROM overlay mutations', () => {
+test('R6 Acceptance G7: extended content hash changes on vault, card bodies, organStateStore, and ROM overlay mutations', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-r6-g7-'));
   try {
+    const vaultPath = path.join(dir, 'odin-personal-vault.json');
+    const cardBodiesPath = path.join(dir, 'odin-card-bodies.blobs.jsonl');
     const organPath = path.join(dir, 'odin-organ-state.json');
     const romDir = path.join(dir, 'rom');
     fs.mkdirSync(romDir, { recursive: true });
+    fs.writeFileSync(vaultPath, '{"version":1,"cards":{}}\n', 'utf8');
+    fs.writeFileSync(cardBodiesPath, '{"nuid":"C-1","body":"alpha"}\n', 'utf8');
     fs.writeFileSync(path.join(romDir, 'overlay-01.json'), '{"v":1}\n', 'utf8');
 
     saveOrganControlState(organPath, {
@@ -90,8 +94,20 @@ test('R6 Acceptance G7: extended content hash changes on organStateStore and ROM
     });
 
     const h1 = computeExtendedWorkspaceContentHash(dir, { romDir, canonicalWorldHash: 'canon-abc' });
+    assert.ok(h1.components.vault);
+    assert.ok(h1.components.cardBodies);
     assert.ok(h1.components.organState);
     assert.ok(h1.components.romOverlays);
+
+    // Mutate odin-personal-vault.json -> hash MUST change
+    fs.writeFileSync(vaultPath, '{"version":1,"cards":{"C-1":{"title":"Updated"}}}\n', 'utf8');
+    const hVault = computeExtendedWorkspaceContentHash(dir, { romDir, canonicalWorldHash: 'canon-abc' });
+    assert.notEqual(hVault.hash, h1.hash);
+
+    // Mutate odin-card-bodies.blobs.jsonl -> hash MUST change
+    fs.writeFileSync(cardBodiesPath, '{"nuid":"C-1","body":"beta"}\n', 'utf8');
+    const hBodies = computeExtendedWorkspaceContentHash(dir, { romDir, canonicalWorldHash: 'canon-abc' });
+    assert.notEqual(hBodies.hash, hVault.hash);
 
     // Mutate organ state -> hash MUST change
     saveOrganControlState(organPath, {
@@ -99,7 +115,7 @@ test('R6 Acceptance G7: extended content hash changes on organStateStore and ROM
       behavioralControl: { sesMilli: 500, sisMilli: 100, contextFitMilli: 500, momentumMilli: 0, refractoryRemainingTicks: 0, lastCueSignature: '', failureScarCount: 0 },
     });
     const h2 = computeExtendedWorkspaceContentHash(dir, { romDir, canonicalWorldHash: 'canon-abc' });
-    assert.notEqual(h2.hash, h1.hash);
+    assert.notEqual(h2.hash, hBodies.hash);
 
     // Mutate ROM overlay -> hash MUST change
     fs.writeFileSync(path.join(romDir, 'overlay-01.json'), '{"v":2}\n', 'utf8');

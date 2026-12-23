@@ -74,7 +74,8 @@ export function computeExtendedWorkspaceContentHash(
   }
 
   const fixedFiles: Array<readonly [string, string]> = [
-    ['vault', 'odin-vault.json'],
+    ['vault', 'odin-personal-vault.json'],
+    ['cardBodies', 'odin-card-bodies.blobs.jsonl'],
     ['cortex', 'odin-situational-cortex.json'],
     ['lexicon', 'odin-yggdrasil-lexicon.json'],
     ['organState', 'odin-organ-state.json'],
