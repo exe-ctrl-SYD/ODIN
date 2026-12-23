@@ -1,6 +1,77 @@
 // @target: /packages/core/src/tags/tagActionBehaviors.ts [new file] | @lang: typescript | @theory: Behavior Trees, Tag-Driven Affordances & Data-Oriented Design
 // @intent: Attach dynamic sets of smart @ACT actions and deterministic Behavior Trees directly to tags (e.g. #archer, #researcher, #engineer, #medic, #guard, #powered) so any entity or card inherits multi-action behavior trees dynamically.
 
+import { deriveEverydayActionBlockers } from '../cognition/everydayExtensions';
+import { compareCodeUnit } from '../kernel/fixedMath';
+
+export type ActionRiskTier =
+  | 'read_only'
+  | 'stage_proposal'
+  | 'confirm_required'
+  | 'privacy_restricted';
+
+export type ActionPrivacyBoundary = 'public' | 'private' | 'sealed';
+
+export interface ActionSafetyMeta {
+  readonly riskTier: ActionRiskTier;
+  readonly requiresConfirm: boolean;
+  readonly privacyBoundary: ActionPrivacyBoundary;
+  readonly packId?: string;
+}
+
+export interface InferredTagMeta {
+  readonly tag: string;
+  readonly inferred: true;
+  readonly ruleId: string;
+  readonly triggerHash: string;
+  readonly evaluatedAtTick: number;
+  readonly packId?: string;
+}
+
+export interface ActionBlockedReceipt {
+  readonly actionId: string;
+  readonly label: string;
+  readonly source: 'tag_behavior' | 'smart_action' | 'action_registry' | 'card_affordance';
+  readonly blockedBy: readonly string[];
+  readonly missingFacts: readonly string[];
+  readonly reason: string;
+  readonly packId?: string;
+}
+
+function hasNonEmptyEffects(effects: unknown): boolean {
+  if (!effects) return false;
+  if (Array.isArray(effects)) return effects.length > 0;
+  if (typeof effects === 'object') return Object.keys(effects as Record<string, unknown>).length > 0;
+  return false;
+}
+
+/**
+ * Resolves action safety metadata with fail-closed defaults:
+ * missing `riskTier` defaults to `confirm_required` when effects are non-empty,
+ * and `read_only` only when effects are empty.
+ */
+export function resolveActionSafetyMeta(spec: {
+  readonly safety?: Partial<ActionSafetyMeta>;
+  readonly effects?: unknown;
+  readonly privacyBoundary?: ActionPrivacyBoundary;
+  readonly packId?: string;
+}): ActionSafetyMeta {
+  const s = spec.safety;
+  const riskTier: ActionRiskTier =
+    s?.riskTier ?? (hasNonEmptyEffects(spec.effects) ? 'confirm_required' : 'read_only');
+  const requiresConfirm =
+    s?.requiresConfirm ?? (riskTier === 'confirm_required' || riskTier === 'privacy_restricted');
+  const privacyBoundary: ActionPrivacyBoundary =
+    s?.privacyBoundary ?? spec.privacyBoundary ?? 'public';
+  const packId = s?.packId ?? spec.packId;
+  return {
+    riskTier,
+    requiresConfirm,
+    privacyBoundary,
+    ...(packId ? { packId } : {}),
+  };
+}
+
 export type BtConditionOp = '<' | '<=' | '>' | '>=' | '==' | '!=' | 'truthy' | 'falsy';
 
 export type BehaviorTreeNode =
@@ -46,6 +117,12 @@ export interface TagActionSpec {
   readonly requiredLinkAxes?: readonly string[];
   readonly blockedBy?: readonly string[];
   readonly description: string;
+  readonly safety?: ActionSafetyMeta;
+  readonly durationMinutes?: number;
+  readonly requiresVehicle?: boolean;
+  readonly requiresNetwork?: boolean;
+  readonly energyCostMilli?: number;
+  readonly constraintTags?: readonly string[];
 }
 
 export interface PrunedTagActionsResult {
@@ -57,9 +134,36 @@ function normalizeBlockerToken(raw: string): string {
   return String(raw ?? '').trim().toLowerCase().replace(/^#/, '');
 }
 
+function deriveBlockersForTagAction(action: TagActionSpec): string[] {
+  const hasEverydayMeta =
+    action.durationMinutes !== undefined ||
+    action.requiresVehicle !== undefined ||
+    action.requiresNetwork !== undefined ||
+    action.energyCostMilli !== undefined ||
+    (action.constraintTags !== undefined && action.constraintTags.length > 0);
+  if (!hasEverydayMeta) {
+    return Array.from(
+      new Set((action.blockedBy ?? []).map(normalizeBlockerToken).filter(Boolean)),
+    ).sort(compareCodeUnit);
+  }
+  const derived = deriveEverydayActionBlockers({
+    id: action.actionId,
+    cost: action.cost,
+    preconditions: [],
+    effects: [],
+    blockedBy: action.blockedBy,
+    durationMinutes: action.durationMinutes,
+    requiresVehicle: action.requiresVehicle,
+    requiresNetwork: action.requiresNetwork,
+    energyCostMilli: action.energyCostMilli,
+    constraintTags: action.constraintTags,
+  });
+  return Array.from(new Set(derived.map(normalizeBlockerToken).filter(Boolean))).sort(compareCodeUnit);
+}
+
 /**
- * Prunes actions whose `blockedBy` constraints match any active blocker token
- * (e.g. `one_arm` prunes `operate_two_handed`, `car_in_shop` prunes `drive_errand`).
+ * Prunes actions whose explicit or everyday-derived `blockedBy` constraints match any active
+ * blocker token (e.g. `one_arm` prunes `operate_two_handed`, `car_in_shop` prunes `drive_errand`).
  */
 export function pruneBlockedTagActions(
   actions: readonly TagActionSpec[],
@@ -72,11 +176,10 @@ export function pruneBlockedTagActions(
   const allowed: TagActionSpec[] = [];
   const pruned: Array<{ action: TagActionSpec; blockedBy: string[] }> = [];
   for (const action of actions) {
-    const matched = (action.blockedBy ?? [])
-      .map(normalizeBlockerToken)
+    const matched = deriveBlockersForTagAction(action)
       .filter((b) => b && blockerSet.has(b));
     if (matched.length > 0) {
-      pruned.push({ action, blockedBy: matched });
+      pruned.push({ action, blockedBy: matched.sort(compareCodeUnit) });
     } else {
       allowed.push(action);
     }
@@ -90,6 +193,8 @@ export interface TagBehaviorBundle {
   readonly summary: string;
   readonly actions: readonly TagActionSpec[];
   readonly tree: BehaviorTreeNode;
+  readonly packId?: string;
+  readonly wave?: 1 | 2;
 }
 
 export interface BehaviorTreeEvalResult {
@@ -107,6 +212,9 @@ export interface TagBehaviorTickResult {
   readonly status: 'success' | 'failure' | 'running';
   readonly trace: readonly string[];
   readonly unlockedActions: readonly TagActionSpec[];
+  readonly prunedActions?: readonly ActionBlockedReceipt[];
+  readonly enabledPacks?: readonly string[];
+  readonly activePackDigest?: string;
 }
 
 function normalizeTagKey(rawTag: string): string {
@@ -893,22 +1001,67 @@ export const DEFAULT_TAG_BEHAVIOR_BUNDLES: readonly TagBehaviorBundle[] = [
   },
 ];
 
+function fnv1aHex(raw: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export interface TagBehaviorRegistryMeta {
+  readonly enabledPacks?: readonly string[];
+  readonly activePackDigest?: string;
+}
+
 /**
  * Dynamic registry mapping tags -> multi-action specs + Behavior Trees.
  */
 export class TagActionBehaviorRegistry {
   private readonly bundles = new Map<string, TagBehaviorBundle>();
+  private readonly packMeta: readonly string[];
+  private readonly explicitDigest?: string;
 
-  constructor(initialBundles: readonly TagBehaviorBundle[] = []) {
+  constructor(initialBundles: readonly TagBehaviorBundle[] = [], meta: TagBehaviorRegistryMeta = {}) {
     for (const b of initialBundles) {
       this.register(b);
     }
+    this.packMeta = meta.enabledPacks
+      ? Array.from(new Set(meta.enabledPacks)).sort(compareCodeUnit)
+      : ['universalCore'];
+    this.explicitDigest = meta.activePackDigest;
+  }
+
+  public get enabledPacks(): readonly string[] {
+    return this.packMeta;
+  }
+
+  public get activePackDigest(): string {
+    if (this.explicitDigest) return this.explicitDigest;
+    const tagList = this.listTags();
+    return fnv1aHex(`packs:${this.packMeta.join(',')}|count:${tagList.length}|tags:${tagList.join(',')}`);
   }
 
   public register(bundle: TagBehaviorBundle): void {
     const key = normalizeTagKey(bundle.tag);
     if (!key) return;
-    this.bundles.set(key, { ...bundle, tag: key });
+    const packId = bundle.packId ?? 'universalCore';
+    const actionsWithSafety = bundle.actions.map((a) => ({
+      ...a,
+      safety: resolveActionSafetyMeta({
+        safety: a.safety,
+        effects: a.effects,
+        packId: a.safety?.packId ?? packId,
+      }),
+    }));
+    this.bundles.set(key, {
+      ...bundle,
+      tag: key,
+      packId,
+      wave: bundle.wave ?? 1,
+      actions: actionsWithSafety,
+    });
   }
 
   public get(tag: string): TagBehaviorBundle | undefined {
@@ -916,7 +1069,7 @@ export class TagActionBehaviorRegistry {
   }
 
   public listTags(): string[] {
-    return Array.from(this.bundles.keys()).sort();
+    return Array.from(this.bundles.keys()).sort(compareCodeUnit);
   }
 
   public listBundles(): TagBehaviorBundle[] {
@@ -933,7 +1086,7 @@ export class TagActionBehaviorRegistry {
   ): TagActionSpec[] {
     const out: TagActionSpec[] = [];
     const seen = new Set<string>();
-    const normTags = tags.map(normalizeTagKey).filter(Boolean).sort();
+    const normTags = tags.map(normalizeTagKey).filter(Boolean).sort(compareCodeUnit);
     for (const t of normTags) {
       const b = this.bundles.get(t);
       if (!b) continue;
@@ -951,16 +1104,33 @@ export class TagActionBehaviorRegistry {
 
   /**
    * Evaluates attached Behavior Trees across all matching tags in deterministic order
-   * and returns the winning action alongside all unlocked actions.
+   * and returns the winning action alongside all unlocked actions and why-blocked receipts.
    */
   public evaluateTagsBehavior(
     tags: readonly string[],
     context: Readonly<Record<string, unknown>> = {},
     options?: { blockers?: readonly string[] },
   ): TagBehaviorTickResult {
-    const normTags = Array.from(new Set(tags.map(normalizeTagKey).filter((t) => t && this.bundles.has(t)))).sort();
+    const normTags = Array.from(
+      new Set(tags.map(normalizeTagKey).filter((t) => t && this.bundles.has(t))),
+    ).sort(compareCodeUnit);
     const activeBlockers = options?.blockers ?? [];
-    const unlockedActions = this.collectActionsForTags(normTags, { blockers: activeBlockers });
+    const allTagActions = this.collectActionsForTags(normTags);
+    const prunedResult = activeBlockers.length > 0
+      ? pruneBlockedTagActions(allTagActions, activeBlockers)
+      : { allowed: allTagActions, pruned: [] };
+    const unlockedActions = prunedResult.allowed;
+    const prunedActions: ActionBlockedReceipt[] = prunedResult.pruned
+      .map((entry) => ({
+        actionId: entry.action.actionId,
+        label: entry.action.label,
+        source: 'tag_behavior' as const,
+        blockedBy: [...entry.blockedBy].sort(compareCodeUnit),
+        missingFacts: [],
+        reason: `blocked_by:${entry.blockedBy.join(',')}`,
+        ...(entry.action.safety?.packId ? { packId: entry.action.safety.packId } : {}),
+      }))
+      .sort((a, b) => compareCodeUnit(a.actionId, b.actionId));
     const allowedActionIds = new Set(unlockedActions.map((a) => a.actionId));
     const allTrace: string[] = [];
 
@@ -982,6 +1152,9 @@ export class TagActionBehaviorRegistry {
           status: 'success',
           trace: allTrace,
           unlockedActions,
+          prunedActions,
+          enabledPacks: this.enabledPacks,
+          activePackDigest: this.activePackDigest,
         };
       }
     }
@@ -994,12 +1167,17 @@ export class TagActionBehaviorRegistry {
       status: 'failure',
       trace: allTrace,
       unlockedActions,
+      prunedActions,
+      enabledPacks: this.enabledPacks,
+      activePackDigest: this.activePackDigest,
     };
   }
 }
 
 export function createDefaultTagBehaviorRegistry(): TagActionBehaviorRegistry {
-  return new TagActionBehaviorRegistry(DEFAULT_TAG_BEHAVIOR_BUNDLES);
+  return new TagActionBehaviorRegistry(DEFAULT_TAG_BEHAVIOR_BUNDLES, {
+    enabledPacks: ['universalCore'],
+  });
 }
 
 export const DEFAULT_TAG_BEHAVIOR_REGISTRY = createDefaultTagBehaviorRegistry();

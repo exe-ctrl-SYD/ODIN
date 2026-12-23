@@ -145,13 +145,22 @@ export interface ActionValidationDiagnostic {
     | 'ACT_UNCLOSED_BLOCK'
     | 'ACT_NO_EFFECTS'
     | 'ACT_INVALID_ID'
-    | 'ACT_TBD_INPUT';
+    | 'ACT_TBD_INPUT'
+    | 'ACT_INVALID_SAFETY';
   severity: 'error' | 'warning';
   actionId: string;
   message: string;
 }
 
 export type ActionAuthorKind = 'user' | 'odin' | 'model' | 'system';
+
+export type CompiledActionRiskTier =
+  | 'read_only'
+  | 'stage_proposal'
+  | 'confirm_required'
+  | 'privacy_restricted';
+
+export type CompiledActionPrivacyBoundary = 'public' | 'private' | 'sealed';
 
 export interface CompiledLoreGoapAction extends ActionDefinition {
   name: string;
@@ -164,6 +173,9 @@ export interface CompiledLoreGoapAction extends ActionDefinition {
   bark?: string;
   beat?: string;
   primitive?: string;
+  riskTier?: CompiledActionRiskTier;
+  requiresConfirm?: boolean;
+  privacyBoundary?: CompiledActionPrivacyBoundary;
 }
 
 export function parseFactScalar(raw: string): FactValue {
@@ -292,6 +304,9 @@ const ALLOWED_ACT_KEYS = new Set([
   'bark',
   'beat',
   'primitive',
+  'risk_tier',
+  'requires_confirm',
+  'privacy_boundary',
 ]);
 
 function parseActListValues(val: string): string[] {
@@ -411,6 +426,9 @@ export function compileLoreScriptGoapActionsWithDiagnostics(source: string): {
     let bark: string | undefined;
     let beat: string | undefined;
     let primitive: string | undefined;
+    let riskTier: CompiledActionRiskTier | undefined;
+    let requiresConfirm: boolean | undefined;
+    let privacyBoundary: CompiledActionPrivacyBoundary | undefined;
 
     for (const rawLine of body.split(/\r?\n/)) {
       const line = rawLine.trim();
@@ -501,6 +519,47 @@ export function compileLoreScriptGoapActionsWithDiagnostics(source: string): {
         beat = String(parseFactScalar(val));
       } else if (key === 'primitive') {
         primitive = String(parseFactScalar(val));
+      } else if (key === 'risk_tier') {
+        const parsedTier = String(parseFactScalar(val)).trim().toLowerCase();
+        if (
+          parsedTier === 'read_only' ||
+          parsedTier === 'stage_proposal' ||
+          parsedTier === 'confirm_required' ||
+          parsedTier === 'privacy_restricted'
+        ) {
+          riskTier = parsedTier;
+        } else {
+          diagnostics.push({
+            code: 'ACT_INVALID_SAFETY',
+            severity: 'error',
+            actionId: actId,
+            message: `Invalid @ACT risk_tier "${val}" on "${actId}".`,
+          });
+        }
+      } else if (key === 'requires_confirm') {
+        const parsedBool = parseFactScalar(val);
+        if (typeof parsedBool === 'boolean') {
+          requiresConfirm = parsedBool;
+        } else {
+          diagnostics.push({
+            code: 'ACT_INVALID_SAFETY',
+            severity: 'error',
+            actionId: actId,
+            message: `Invalid @ACT requires_confirm "${val}" on "${actId}": expected true or false.`,
+          });
+        }
+      } else if (key === 'privacy_boundary') {
+        const parsedBoundary = String(parseFactScalar(val)).trim().toLowerCase();
+        if (parsedBoundary === 'public' || parsedBoundary === 'private' || parsedBoundary === 'sealed') {
+          privacyBoundary = parsedBoundary;
+        } else {
+          diagnostics.push({
+            code: 'ACT_INVALID_SAFETY',
+            severity: 'error',
+            actionId: actId,
+            message: `Invalid @ACT privacy_boundary "${val}" on "${actId}": expected public, private, or sealed.`,
+          });
+        }
       }
     }
 
@@ -530,6 +589,9 @@ export function compileLoreScriptGoapActionsWithDiagnostics(source: string): {
         ...(bark !== undefined ? { bark } : {}),
         ...(beat !== undefined ? { beat } : {}),
         ...(primitive !== undefined ? { primitive } : {}),
+        ...(riskTier !== undefined ? { riskTier } : {}),
+        ...(requiresConfirm !== undefined ? { requiresConfirm } : {}),
+        ...(privacyBoundary !== undefined ? { privacyBoundary } : {}),
       });
     }
   }

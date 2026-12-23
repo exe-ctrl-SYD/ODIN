@@ -10,6 +10,8 @@ import {
   parseFactPredicateToken,
   type ActionAuthorKind,
   type ActionValidationDiagnostic,
+  type CompiledActionPrivacyBoundary,
+  type CompiledActionRiskTier,
   type CompiledLoreGoapAction,
 } from './abilityCompiler';
 import {
@@ -53,6 +55,9 @@ export interface RegisteredActionRecord {
   bark?: string;
   beat?: string;
   primitive?: string;
+  riskTier?: CompiledActionRiskTier;
+  requiresConfirm?: boolean;
+  privacyBoundary?: CompiledActionPrivacyBoundary;
 }
 
 export interface ActionRegistrySnapshot {
@@ -110,6 +115,9 @@ export interface RegisterActionInput {
   bark?: string;
   beat?: string;
   primitive?: string;
+  riskTier?: CompiledActionRiskTier;
+  requiresConfirm?: boolean;
+  privacyBoundary?: CompiledActionPrivacyBoundary;
   run?: ExternalActionRunner;
 }
 
@@ -207,6 +215,9 @@ export function cloneRegisteredActionRecord(rec: RegisteredActionRecord): Regist
     ...(rec.bark !== undefined ? { bark: rec.bark } : {}),
     ...(rec.beat !== undefined ? { beat: rec.beat } : {}),
     ...(rec.primitive !== undefined ? { primitive: rec.primitive } : {}),
+    ...(rec.riskTier !== undefined ? { riskTier: rec.riskTier } : {}),
+    ...(rec.requiresConfirm !== undefined ? { requiresConfirm: rec.requiresConfirm } : {}),
+    ...(rec.privacyBoundary !== undefined ? { privacyBoundary: rec.privacyBoundary } : {}),
   };
 }
 
@@ -456,6 +467,21 @@ export class ActionRegistry {
         : existing?.primitive !== undefined
           ? { primitive: existing.primitive }
           : {}),
+      ...(input.riskTier !== undefined
+        ? { riskTier: input.riskTier }
+        : existing?.riskTier !== undefined
+          ? { riskTier: existing.riskTier }
+          : {}),
+      ...(input.requiresConfirm !== undefined
+        ? { requiresConfirm: input.requiresConfirm }
+        : existing?.requiresConfirm !== undefined
+          ? { requiresConfirm: existing.requiresConfirm }
+          : {}),
+      ...(input.privacyBoundary !== undefined
+        ? { privacyBoundary: input.privacyBoundary }
+        : existing?.privacyBoundary !== undefined
+          ? { privacyBoundary: existing.privacyBoundary }
+          : {}),
     };
 
     this.records.set(id, record);
@@ -505,6 +531,9 @@ export class ActionRegistry {
           ...(act.bark !== undefined ? { bark: act.bark } : {}),
           ...(act.beat !== undefined ? { beat: act.beat } : {}),
           ...(act.primitive !== undefined ? { primitive: act.primitive } : {}),
+          ...(act.riskTier !== undefined ? { riskTier: act.riskTier } : {}),
+          ...(act.requiresConfirm !== undefined ? { requiresConfirm: act.requiresConfirm } : {}),
+          ...(act.privacyBoundary !== undefined ? { privacyBoundary: act.privacyBoundary } : {}),
         },
         { allowOverwrite: options?.allowOverwrite, tick: options?.tick },
       );
@@ -674,8 +703,12 @@ export class ActionRegistry {
       };
     }
 
+    const confirmRequired =
+      rec.requiresConfirm === true ||
+      rec.riskTier === 'confirm_required' ||
+      rec.riskTier === 'privacy_restricted';
     const runner = this.runners.get(actionId);
-    if (rec.requiresPermission || runner) {
+    if (rec.requiresPermission || runner || confirmRequired) {
       const perm = ctx.permission;
       const allowedList = perm?.allowedActionIds;
       const isPermitted =
@@ -686,7 +719,7 @@ export class ActionRegistry {
           ok: false,
           actionId,
           refused: true,
-          reason: 'permission_denied',
+          reason: confirmRequired ? 'confirm_required' : 'permission_denied',
           before: ctx.facts,
           after: ctx.facts,
         };
@@ -899,6 +932,9 @@ export class ActionRegistry {
             ...(act.bark !== undefined ? { bark: act.bark } : {}),
             ...(act.beat !== undefined ? { beat: act.beat } : {}),
             ...(act.primitive !== undefined ? { primitive: act.primitive } : {}),
+            ...(act.riskTier !== undefined ? { riskTier: act.riskTier } : {}),
+            ...(act.requiresConfirm !== undefined ? { requiresConfirm: act.requiresConfirm } : {}),
+            ...(act.privacyBoundary !== undefined ? { privacyBoundary: act.privacyBoundary } : {}),
           },
           { allowOverwrite: true, tick: options?.tick },
         );

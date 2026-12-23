@@ -2,6 +2,7 @@
 // @intent: Advertise real vault cards as Sims-style SmartObjectAffordances derived from gaps, aliases, source spans, and merge candidates without VTT defaults.
 
 import { entityIdentityKey } from '../../cognition/nameFold';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 import {
   scanUnlinkedCardMentions,
   type MissingTemplateFieldGap,
@@ -10,7 +11,15 @@ import {
 import { isSystemProtectedCard } from '../../knowledge/huginn/systemBoundaryGuard';
 import type { ObserverRole } from '../../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreWorldState } from '../../persistence/store';
-import { DEFAULT_TAG_BEHAVIOR_REGISTRY } from '../../tags/tagActionBehaviors';
+import {
+  DEFAULT_TAG_BEHAVIOR_REGISTRY,
+  pruneBlockedTagActions,
+  resolveActionSafetyMeta,
+  type ActionBlockedReceipt,
+  type ActionSafetyMeta,
+  type InferredTagMeta,
+  type TagActionBehaviorRegistry,
+} from '../../tags/tagActionBehaviors';
 import {
   SmartObjectAffordanceRegistry,
   type SmartObjectAffordance,
@@ -37,6 +46,7 @@ export interface CardAffordanceDescriptor extends SmartObjectAffordance {
   actionId?: string;
   relationshipType?: string;
   linkedNuid?: string;
+  safety?: ActionSafetyMeta;
 }
 
 export interface VaultCardAffordancesInput {
@@ -47,12 +57,16 @@ export interface VaultCardAffordancesInput {
   role?: ObserverRole;
   maxAffordances?: number;
   maxPerCard?: number;
+  activeBlockers?: readonly string[];
+  tagRegistry?: TagActionBehaviorRegistry;
+  includeInferredTags?: boolean;
 }
 
 export interface VaultCardAffordanceBundle {
   registry: SmartObjectAffordanceRegistry;
   affordances: CardAffordanceDescriptor[];
   byId: Map<string, CardAffordanceDescriptor>;
+  whyBlocked: ActionBlockedReceipt[];
 }
 
 function slugifyAffordancePart(raw: string, maxLen = 28): string {
@@ -150,6 +164,80 @@ function isWhisperBlocked(
   return false;
 }
 
+function readStagedInferredTagNames(card: CoreCardRecord): string[] {
+  const raw = card.fields?.inferred_tags;
+  if (!raw) return [];
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      return [];
+    }
+  }
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim());
+    } else if (
+      item &&
+      typeof item === 'object' &&
+      (item as Partial<InferredTagMeta>).inferred === true &&
+      typeof (item as Partial<InferredTagMeta>).tag === 'string'
+    ) {
+      out.push((item as InferredTagMeta).tag);
+    }
+  }
+  return out;
+}
+
+function isCardBoundaryHiddenFromNonCreator(card: CoreCardRecord): boolean {
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  return bState === 'sealed' || bState === 'isolated' || clearance === 'author-only';
+}
+
+function selectBalancedCardAffordances(
+  candidates: readonly CardAffordanceDescriptor[],
+  maxPerCard: number,
+): CardAffordanceDescriptor[] {
+  if (candidates.length <= maxPerCard) {
+    return [...candidates].sort((a, b) => a.cost - b.cost || compareCodeUnit(a.id, b.id));
+  }
+  const picked: CardAffordanceDescriptor[] = [];
+  const pickedIds = new Set<string>();
+  const reserveFirst = (kind: CardAffordanceKind): void => {
+    if (picked.length >= maxPerCard) return;
+    const match = candidates
+      .filter((c) => c.kind === kind && !pickedIds.has(c.id))
+      .sort((a, b) => a.cost - b.cost || compareCodeUnit(a.id, b.id))[0];
+    if (match) {
+      picked.push(match);
+      pickedIds.add(match.id);
+    }
+  };
+
+  // Deterministic slot floors: never let tag actions crowd out missing-field, link, or provenance actions.
+  reserveFirst('ask_missing_field');
+  reserveFirst('link_relation_affordance');
+  reserveFirst('propose_link');
+  reserveFirst('open_source_span');
+  reserveFirst('merge_candidate_review');
+
+  const remaining = candidates
+    .filter((c) => !pickedIds.has(c.id))
+    .sort((a, b) => a.cost - b.cost || compareCodeUnit(a.id, b.id));
+  for (const item of remaining) {
+    if (picked.length >= maxPerCard) break;
+    picked.push(item);
+    pickedIds.add(item.id);
+  }
+  return picked;
+}
+
 export function collectCardAffordancesForCard(
   card: CoreCardRecord,
   context: {
@@ -161,23 +249,28 @@ export function collectCardAffordancesForCard(
     observer?: string;
     role?: ObserverRole;
     maxPerCard?: number;
+    activeBlockers?: readonly string[];
+    tagRegistry?: TagActionBehaviorRegistry;
+    includeInferredTags?: boolean;
+    whyBlockedOut?: ActionBlockedReceipt[];
   },
 ): CardAffordanceDescriptor[] {
   if (!isSmartObjectEligibleCard(card)) return [];
   const { world, stagedWhisperIds } = context;
   const maxPerCard = Math.max(1, Math.min(12, Math.trunc(context.maxPerCard ?? 6)));
-  const isCreator =
-    context.role === undefined ||
-    context.role === 'creator' ||
-    String(context.observer ?? '').startsWith('creator:');
+  // P0 fail-closed: only an explicit role === 'creator' receives creator visibility.
+  const isCreator = context.role === 'creator';
+  if (!isCreator && isCardBoundaryHiddenFromNonCreator(card)) {
+    return [];
+  }
   const cardSlug = slugifyAffordancePart(card.title, 20);
-  const out: CardAffordanceDescriptor[] = [];
+  const candidates: CardAffordanceDescriptor[] = [];
   const seenIds = new Set<string>();
 
   const pushUnique = (desc: CardAffordanceDescriptor): void => {
-    if (out.length >= maxPerCard || seenIds.has(desc.id)) return;
+    if (seenIds.has(desc.id)) return;
     seenIds.add(desc.id);
-    out.push(desc);
+    candidates.push(desc);
   };
 
   // 1. ask_missing_field (from scanner gaps OR explicit [TBD] fields)
@@ -348,10 +441,43 @@ export function collectCardAffordancesForCard(
     }
   }
 
-  // 5. tag_dynamic_action (dynamic actions & behavior trees attached to the card's tags)
-  const tagActions = DEFAULT_TAG_BEHAVIOR_REGISTRY.collectActionsForTags(card.tags ?? []);
-  for (const spec of tagActions) {
-    if (out.length >= maxPerCard) break;
+  // 5. tag_dynamic_action (dynamic actions & behavior trees attached to the card's tags + staged inferred tags)
+  const tagRegistry = context.tagRegistry ?? DEFAULT_TAG_BEHAVIOR_REGISTRY;
+  const includeInferred = context.includeInferredTags !== false;
+  const effectiveTags = includeInferred
+    ? [...(card.tags ?? []), ...readStagedInferredTagNames(card)]
+    : [...(card.tags ?? [])];
+  const allTagActions = tagRegistry.collectActionsForTags(effectiveTags);
+  const activeBlockers = context.activeBlockers ?? [];
+  const prunedTagResult = activeBlockers.length > 0
+    ? pruneBlockedTagActions(allTagActions, activeBlockers)
+    : { allowed: allTagActions, pruned: [] };
+
+  if (context.whyBlockedOut && prunedTagResult.pruned.length > 0) {
+    for (const p of prunedTagResult.pruned) {
+      const safety = resolveActionSafetyMeta({
+        safety: p.action.safety,
+        effects: p.action.effects,
+      });
+      if (!isCreator && safety.privacyBoundary === 'sealed') continue;
+      context.whyBlockedOut.push({
+        actionId: p.action.actionId,
+        label: p.action.label,
+        source: 'card_affordance',
+        blockedBy: [...p.blockedBy].sort(compareCodeUnit),
+        missingFacts: [],
+        reason: `blocked_by:${p.blockedBy.join(',')}`,
+        ...(safety.packId ? { packId: safety.packId } : {}),
+      });
+    }
+  }
+
+  for (const spec of prunedTagResult.allowed) {
+    const safety = resolveActionSafetyMeta({
+      safety: spec.safety,
+      effects: spec.effects,
+    });
+    if (!isCreator && safety.privacyBoundary === 'sealed') continue;
     const actSlug = slugifyAffordancePart(spec.actionId.replace(/^@ACT:/i, ''), 24);
     pushUnique({
       id: `tag_act_${cardSlug}_${actSlug}`,
@@ -365,6 +491,7 @@ export function collectCardAffordancesForCard(
       effects: Object.entries(spec.effects).map(([k, v]) => ({ fact: k, operation: 'set' as const, value: v })),
       loreScriptVerb: spec.actionId.replace(/^@ACT:/i, ''),
       actionId: spec.actionId,
+      safety,
     });
   }
 
@@ -389,16 +516,13 @@ export function collectCardAffordancesForCard(
   };
 
   for (const link of world.links) {
-    if (out.length >= maxPerCard) break;
     if (link.sourceNuid !== card.nuid && link.targetNuid !== card.nuid) continue;
     const otherNuid = link.sourceNuid === card.nuid ? link.targetNuid : link.sourceNuid;
     const otherCard = world.cards.get(otherNuid);
     if (!otherCard || otherCard.deleted) continue;
     if (!isCreator) {
       if (link.isSecret) continue;
-      const bState = otherCard.boundary?.state ?? 'open';
-      const clearance = otherCard.boundary?.clearance ?? 'public';
-      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') continue;
+      if (isCardBoundaryHiddenFromNonCreator(otherCard)) continue;
     }
     const relLow = String(link.relationshipType ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
     const mapped = classifyRelAffordance(relLow);
@@ -417,10 +541,11 @@ export function collectCardAffordancesForCard(
       loreScriptVerb: mapped.verb,
       relationshipType: relLow,
       linkedNuid: otherCard.nuid,
+      safety: resolveActionSafetyMeta({ safety: { riskTier: 'read_only', requiresConfirm: false, privacyBoundary: 'public' } }),
     });
   }
 
-  return out;
+  return selectBalancedCardAffordances(candidates, maxPerCard);
 }
 
 /**
@@ -433,17 +558,14 @@ export function buildVaultCardAffordanceRegistry(
 ): VaultCardAffordanceBundle {
   const maxAffordances = Math.max(1, Math.min(256, Math.trunc(input.maxAffordances ?? 64)));
   const maxPerCard = Math.max(1, Math.min(12, Math.trunc(input.maxPerCard ?? 6)));
+  // P0 fail-closed: only an explicit role === 'creator' receives creator visibility.
+  const isCreator = input.role === 'creator';
   const activeCards: CoreCardRecord[] = [];
   const activeByKey = new Map<string, CoreCardRecord[]>();
 
   for (const card of world.cards.values()) {
     if (!isSmartObjectEligibleCard(card)) continue;
-    const isCreator = input.role === undefined || input.role === 'creator' || String(input.observer ?? '').startsWith('creator:');
-    if (!isCreator) {
-      const bState = card.boundary?.state ?? 'open';
-      const clearance = card.boundary?.clearance ?? 'public';
-      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') continue;
-    }
+    if (!isCreator && isCardBoundaryHiddenFromNonCreator(card)) continue;
     activeCards.push(card);
     const k = entityIdentityKey(card.title);
     if (k) {
@@ -484,6 +606,7 @@ export function buildVaultCardAffordanceRegistry(
   const registry = new SmartObjectAffordanceRegistry();
   const affordances: CardAffordanceDescriptor[] = [];
   const byId = new Map<string, CardAffordanceDescriptor>();
+  const whyBlocked: ActionBlockedReceipt[] = [];
 
   for (const card of activeCards) {
     if (affordances.length >= maxAffordances) break;
@@ -496,6 +619,10 @@ export function buildVaultCardAffordanceRegistry(
       observer: input.observer,
       role: input.role,
       maxPerCard,
+      activeBlockers: input.activeBlockers,
+      tagRegistry: input.tagRegistry,
+      includeInferredTags: input.includeInferredTags,
+      whyBlockedOut: whyBlocked,
     });
     for (const aff of cardAffs) {
       if (affordances.length >= maxAffordances) break;
@@ -506,5 +633,6 @@ export function buildVaultCardAffordanceRegistry(
     }
   }
 
-  return { registry, affordances, byId };
+  whyBlocked.sort((a, b) => compareCodeUnit(a.actionId, b.actionId) || compareCodeUnit(a.reason, b.reason));
+  return { registry, affordances, byId, whyBlocked };
 }
