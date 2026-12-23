@@ -25,8 +25,10 @@ import {
   compileUnifiedLoreScriptBundle,
   createCoreDrives,
   createMcpToolDispatcher,
+  createTagBehaviorRegistryForPacks,
   detectTaskScopeSignals,
   evaluateLoreScript,
+  evaluateUnifiedSmartActions,
   executeCatalogueOp,
   executeLoreGraphQuery,
   extractClaimsFromPassages,
@@ -43,7 +45,9 @@ import {
   parseRuneContext,
   planCoreNarrativeFromDrives,
   planHtnTask,
+  readInferredTagsFromCard,
   renderTaskLoreScriptBlock,
+  resolveActionSafetyMeta,
   validateLmProposalAgainstProprioception,
   validateLoreScriptV5AgainstGbnf,
   type BoundaryState,
@@ -3713,18 +3717,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 6. ODIN_NORN — STRIPS/GOAP, HTN Decomposition & Task Queue
   const nornSchema = z.object({
     action: z
-      .enum(['plan', 'htn_decompose', 'task_create', 'task_step', 'task_status'])
+      .enum(['plan', 'htn_decompose', 'task_create', 'task_step', 'task_status', 'list_smart_actions', 'evaluate_tag_actions'])
       .default('plan')
-      .describe('Weave STRIPS/GOAP plans, decompose @TASK/@METHOD HTN domains, or manage persistent Norn task cards.'),
-    focalEntity: z.string().optional().describe('Entity title or NUID for drive/GOAP planning.'),
-    goal: z.string().optional().describe('Goal description or root HTN task ID.'),
-    loreScriptHtn: z.string().optional().describe('Optional @TASK / @METHOD Rune source for htn_decompose.'),
-    drives: z.record(z.number()).optional().describe('Utility drive weights in milli-units (0-1000), e.g. { curiosity: 800, safety: 500 }.'),
-    taskNuid: z.string().optional().describe('Task card NUID for task_step or task_status.'),
-    mode: z.enum(['investigate', 'learn', 'create']).optional().describe('Optional task mode for task_create.'),
-    commitPolicy: z.enum(['stage', 'commit']).optional().describe('Optional commit policy for task_create (defaults to stage).'),
-    scopeBoxes: z.array(z.string()).optional().describe('Optional Source Box NUIDs scoping task_create.'),
-    scopeDocs: z.array(z.string()).optional().describe('Optional source document names scoping task_create.'),
+      .describe('GOAP/HTN plans, tasks, or read-only smart-action/tag checks.'),
+    focalEntity: z.string().optional(),
+    goal: z.string().optional(),
+    loreScriptHtn: z.string().optional(),
+    drives: z.record(z.number()).optional(),
+    taskNuid: z.string().optional(),
+    mode: z.enum(['investigate', 'learn', 'create']).optional(),
+    commitPolicy: z.enum(['stage', 'commit']).optional(),
+    scopeBoxes: z.array(z.string()).optional(),
+    scopeDocs: z.array(z.string()).optional(),
+    cardNuid: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    blockers: z.array(z.string()).optional(),
+    enabledPacks: z.array(z.string()).optional(),
+    context: z.record(z.unknown()).optional(),
+    facts: z.record(z.union([z.boolean(), z.number(), z.string()])).optional(),
+    maxActions: z.number().int().min(1).max(64).optional(),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
   });
@@ -3742,6 +3753,149 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const engine = session.getEngine();
       const world = session.getWorld();
       const worldId = session.getWorldId();
+
+      if (args.action === 'list_smart_actions') {
+        const tagRegistry = createTagBehaviorRegistryForPacks(args.enabledPacks);
+        const maxActions = args.maxActions ?? 32;
+        if (args.cardNuid) {
+          const visibleCard = engine.queries.card.get({
+            worldId,
+            nuid: args.cardNuid,
+            observer: eff.observer,
+            role: eff.role,
+          });
+          if (!visibleCard) {
+            return makeToolResult(
+              `@RUNE_CONTEXT 1\n// Norn list_smart_actions: card unavailable under current clearance (readOnly=true, packDigest=${tagRegistry.activePackDigest})`,
+              {
+                ok: true,
+                action: 'list_smart_actions',
+                readOnly: true,
+                observer: eff.observer,
+                role: eff.role,
+                cardVisible: false,
+                activePackDigest: tagRegistry.activePackDigest,
+                enabledPacks: tagRegistry.enabledPacks,
+                available: [],
+                blocked: [],
+              },
+            );
+          }
+        }
+        const evaluation = evaluateUnifiedSmartActions(
+          world,
+          {
+            actorId: eff.observer,
+            role: eff.role,
+            facts: args.facts ?? {},
+            needs: {},
+          },
+          {
+            cardNuid: args.cardNuid,
+            tags: args.tags,
+            activeBlockers: args.blockers,
+            tagRegistry,
+            maxActions,
+          },
+        );
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Norn list_smart_actions (readOnly=true, packDigest=${evaluation.activePackDigest}): ${evaluation.available.length} available, ${evaluation.blocked.length} blocked`,
+          {
+            ok: true,
+            action: 'list_smart_actions',
+            readOnly: true,
+            ...evaluation,
+          },
+        );
+      }
+
+      if (args.action === 'evaluate_tag_actions') {
+        const tagRegistry = createTagBehaviorRegistryForPacks(args.enabledPacks);
+        const isCreator = eff.role === 'creator';
+        let cardVisible = true;
+        const resolvedTags: string[] = [...(args.tags ?? [])];
+        if (args.cardNuid) {
+          const visibleCard = engine.queries.card.get({
+            worldId,
+            nuid: args.cardNuid,
+            observer: eff.observer,
+            role: eff.role,
+          });
+          if (!visibleCard) {
+            cardVisible = false;
+            return makeToolResult(
+              `@RUNE_CONTEXT 1\n// Norn evaluate_tag_actions: card unavailable under current clearance (readOnly=true, packDigest=${tagRegistry.activePackDigest})`,
+              {
+                ok: true,
+                action: 'evaluate_tag_actions',
+                readOnly: true,
+                observer: eff.observer,
+                role: eff.role,
+                cardVisible: false,
+                activePackDigest: tagRegistry.activePackDigest,
+                enabledPacks: tagRegistry.enabledPacks,
+                matchedTags: [],
+                selectedTag: null,
+                selectedActionId: null,
+                selectedLabel: null,
+                status: 'failure',
+                trace: [],
+                unlockedActions: [],
+                whyBlocked: [],
+              },
+            );
+          }
+          resolvedTags.push(...(visibleCard.tags ?? []));
+          resolvedTags.push(...readInferredTagsFromCard(visibleCard).map((t) => t.tag));
+        }
+
+        const evalRes = tagRegistry.evaluateTagsBehavior(resolvedTags, args.context ?? {}, {
+          blockers: args.blockers,
+        });
+        const maxActions = args.maxActions ?? 32;
+        const filteredUnlocked = evalRes.unlockedActions
+          .filter((a) => {
+            const safety = resolveActionSafetyMeta({ safety: a.safety, effects: a.effects });
+            return isCreator || safety.privacyBoundary !== 'sealed';
+          })
+          .slice(0, maxActions);
+        const filteredWhyBlocked = (evalRes.prunedActions ?? [])
+          .filter((r) => {
+            if (isCreator) return true;
+            const orig = evalRes.matchedTags
+              .map((t) => tagRegistry.get(t)?.actions.find((a) => a.actionId === r.actionId))
+              .find(Boolean);
+            const safety = resolveActionSafetyMeta({ safety: orig?.safety, effects: orig?.effects });
+            return safety.privacyBoundary !== 'sealed';
+          })
+          .slice(0, maxActions);
+        const selectedActionObj = evalRes.selectedActionId
+          ? filteredUnlocked.find((a) => a.actionId === evalRes.selectedActionId)
+          : undefined;
+        const selectedVisible = Boolean(selectedActionObj);
+
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Norn evaluate_tag_actions (readOnly=true, packDigest=${tagRegistry.activePackDigest}): status=${selectedVisible ? evalRes.status : 'failure'} selected=${selectedVisible ? evalRes.selectedActionId : 'none'}`,
+          {
+            ok: true,
+            action: 'evaluate_tag_actions',
+            readOnly: true,
+            observer: eff.observer,
+            role: eff.role,
+            cardVisible,
+            activePackDigest: tagRegistry.activePackDigest,
+            enabledPacks: tagRegistry.enabledPacks,
+            matchedTags: evalRes.matchedTags,
+            selectedTag: selectedVisible ? evalRes.selectedTag : null,
+            selectedActionId: selectedVisible ? evalRes.selectedActionId : null,
+            selectedLabel: selectedVisible ? evalRes.selectedLabel : null,
+            status: selectedVisible ? evalRes.status : 'failure',
+            trace: isCreator ? evalRes.trace : evalRes.trace.filter((t) => !t.includes('sealed')),
+            unlockedActions: filteredUnlocked,
+            whyBlocked: filteredWhyBlocked,
+          },
+        );
+      }
 
       if (args.action === 'htn_decompose') {
         const HTN_SYNTAX_GUIDE = [

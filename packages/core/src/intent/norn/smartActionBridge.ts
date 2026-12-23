@@ -302,11 +302,25 @@ export function evaluateUnifiedSmartActions(
   }
 
   // 2. Official & Card-Carried LoreScript Smart Actions (preserves whisper_secret & hidden fieldMeta gating)
+  const scopedCardHasUnknownHiddenField = Boolean(
+    !isCreator &&
+      scopedCard?.fieldMeta &&
+      Object.entries(scopedCard.fieldMeta).some(([fKey, meta]) => {
+        if (!meta || (meta.visibility !== 'hidden' && meta.visibility !== 'author-only')) return false;
+        return !(
+          safeActor.knownTopics?.has(fKey) ||
+          safeActor.knownSecrets?.has(fKey) ||
+          safeActor.facts[`knows_${fKey}`] === true ||
+          safeActor.facts.actor_knows_secret === true
+        );
+      }),
+  );
   const gathered = gatherSmartActions(world, safeActor, {
     includeOfficialCatalog: options.includeOfficialCatalog !== false,
   });
   for (const act of gathered) {
     if (scopedCard && act.cardNuid && act.cardNuid !== scopedCard.nuid) continue;
+    if (scopedCardHasUnknownHiddenField && (act.id === 'ask_about' || act.id === 'whisper_secret')) continue;
     const safety = resolveActionSafetyMeta({
       safety: {
         ...(act.riskTier ? { riskTier: act.riskTier } : {}),

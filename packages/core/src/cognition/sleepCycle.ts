@@ -4229,55 +4229,6 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     templateMiningResult = { minedRules, selectionReport };
   }
 
-  // ── Auto-Tag Refresh & Decay (never mutates card.tags canon) ─────────────
-  if (input.enableAutoTagRefresh !== false && !input.learningFrozen) {
-    for (const card of listScopedWorkingCards()) {
-      if (canApply && remainingBudget <= 0) break;
-      if (String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true') continue;
-      const autoRes = evaluateAutoTagsForCard({
-        card,
-        links: incidentLinks.get(card.nuid) ?? [],
-        world,
-        currentTick: world.tick,
-        enabledPacks: input.enabledTagPacks,
-      });
-      if (!autoRes.changed) continue;
-      tryApply(
-        {
-          id: `autotag:${card.nuid}:${autoRes.activePackDigest}`,
-          job: 'build_context',
-          confidenceMilli: 900,
-          summary: `Refresh inferred tags on "${card.title}" (+${autoRes.added.length}/-${autoRes.removed.length})`,
-          targetNuid: card.nuid,
-          safeToAutoApply: true,
-          detail: {
-            added: autoRes.added.map((t) => t.tag),
-            removed: autoRes.removed,
-            activePackDigest: autoRes.activePackDigest,
-          },
-        },
-        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
-        () => {
-          engine.commands.card.update({
-            worldId,
-            actor: observer,
-            nuid: card.nuid,
-            batchId: batchId!,
-            mode: 'discovery',
-            patch: {
-              fields: {
-                inferred_tags: autoRes.nextInferredTags,
-              },
-            },
-          });
-          summary.inferredTagsAdded += autoRes.added.length;
-          summary.inferredTagsRemoved += autoRes.removed.length;
-          return true;
-        },
-      );
-    }
-  }
-
   // ── Job 6: Compact & Seal Settled Canon ───────────────────────────────────
   const minSourcesForSeal = input.enableCompactAndSeal === true ? 1 : 2;
   if (input.enableCompactAndSeal !== false && !input.learningFrozen) {
@@ -4343,6 +4294,55 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       );
       if (!canApply) job6Staged += 1;
       if (canApply && !ok && remainingBudget <= 0) break;
+    }
+  }
+
+  // ── Post-Job 6: Auto-Tag Refresh & Decay (never starves Job 6 or mutates card.tags canon) ─
+  if (input.enableAutoTagRefresh !== false && !input.learningFrozen) {
+    for (const card of listScopedWorkingCards()) {
+      if (canApply && remainingBudget <= 0) break;
+      if (String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true') continue;
+      const autoRes = evaluateAutoTagsForCard({
+        card,
+        links: incidentLinks.get(card.nuid) ?? [],
+        world,
+        currentTick: world.tick,
+        enabledPacks: input.enabledTagPacks,
+      });
+      if (!autoRes.changed) continue;
+      tryApply(
+        {
+          id: `autotag:${card.nuid}:${autoRes.activePackDigest}`,
+          job: 'build_context',
+          confidenceMilli: 900,
+          summary: `Refresh inferred tags on "${card.title}" (+${autoRes.added.length}/-${autoRes.removed.length})`,
+          targetNuid: card.nuid,
+          safeToAutoApply: true,
+          detail: {
+            added: autoRes.added.map((t) => t.tag),
+            removed: autoRes.removed,
+            activePackDigest: autoRes.activePackDigest,
+          },
+        },
+        { action: 'context', targetNuid: card.nuid, sourceOrigin: 'rule' },
+        () => {
+          engine.commands.card.update({
+            worldId,
+            actor: observer,
+            nuid: card.nuid,
+            batchId: batchId!,
+            mode: 'discovery',
+            patch: {
+              fields: {
+                inferred_tags: autoRes.nextInferredTags,
+              },
+            },
+          });
+          summary.inferredTagsAdded += autoRes.added.length;
+          summary.inferredTagsRemoved += autoRes.removed.length;
+          return true;
+        },
+      );
     }
   }
 

@@ -4,6 +4,7 @@ import {
   SIMULATION_CONTRACT_VERSION,
   compileLoreScriptGoapActionsWithDiagnostics,
   createEngine,
+  evaluateUnifiedSmartActions,
   gatherSmartActions,
   pickSmartAction,
   planSmartActionsWithDepthCap,
@@ -343,4 +344,49 @@ test('4.5 planSmartActionsWithDepthCap allows 3-step chain <= 4 and blocks 5-ste
   assert.deepEqual(r1, r2);
   // eased=300, ymirBonus=floor(500/10)=50, scoredNeed=350, mood=700, cost=1 -> floor(350*700/1000)=245
   assert.equal(r1.utilityMilli, 245);
+});
+
+test('Phase 0/3: evaluateUnifiedSmartActions preserves whisper_secret & hidden fieldMeta masking', () => {
+  const engine = createEngine();
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-SECRET-META',
+      title: 'Vault Contact',
+      sig: 'PER',
+      type: 'PER',
+      tags: ['public'],
+      content: 'Public bio.',
+      fields: { secret_code: 'ALPHA-99' },
+      fieldMeta: { secret_code: { visibility: 'hidden' } },
+    },
+  });
+  const world = engine.store.getWorld('default');
+  const unaware = evaluateUnifiedSmartActions(
+    world,
+    {
+      actorId: 'player:alice',
+      role: 'player',
+      mood: 'Focused',
+      needs: { curiosity: 500, loyalty: 500 },
+      facts: { actor_can_see_target: true, topic_available: true, ally_present: true },
+    },
+    { cardNuid: 'CARD-SECRET-META' },
+  );
+  assert.ok(!unaware.available.some((a) => a.actionId === 'whisper_secret'));
+  assert.ok(!unaware.available.some((a) => a.actionId === 'ask_about'));
+
+  const creator = evaluateUnifiedSmartActions(
+    world,
+    {
+      actorId: 'creator:odin',
+      role: 'creator',
+      mood: 'Focused',
+      needs: { curiosity: 500, loyalty: 500 },
+      facts: { actor_can_see_target: true, topic_available: true, ally_present: true, actor_knows_secret: true },
+    },
+    { cardNuid: 'CARD-SECRET-META' },
+  );
+  assert.ok(creator.available.some((a) => a.actionId === 'whisper_secret'));
+  assert.ok(creator.available.some((a) => a.actionId === 'ask_about'));
 });

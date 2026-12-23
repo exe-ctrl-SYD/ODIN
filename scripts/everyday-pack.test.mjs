@@ -17,7 +17,10 @@ import {
   RSP_ELEMENT_MAP,
   YggdrasilLexicalGraph,
   applyEverydaySynsetsOverlay,
+  buildVaultCardAffordanceRegistry,
   composeWeightedFacetPriors,
+  createEngine,
+  deriveEverydayActionBlockers,
   evaluateEpistemicChannelVisibility,
   extractCognitiveNode,
   getDefaultCognitiveOntologyRegistry,
@@ -331,4 +334,44 @@ test('3E.2 Keeper 4: ~90 everyday Yggdrasil synsets overlay is non-destructive a
   assert.equal(resolveDomainPack({ domainPack: 'world' }), 'world');
   assert.equal(resolveDomainPack({ domainPack: 'blank' }), 'blank');
   assert.equal(resolveDomainPack({}), 'general');
+});
+
+test('Phase 0/2: deriveEverydayActionBlockers round-trips through cardAffordances and evaluateTagsBehavior', () => {
+  const blockers = deriveEverydayActionBlockers({
+    id: 'act_drive_long',
+    cost: 2,
+    preconditions: [],
+    effects: [],
+    requiresVehicle: true,
+    durationMinutes: 60,
+  });
+  assert.ok(blockers.includes('car_in_shop'));
+  assert.ok(blockers.includes('only_30_min'));
+
+  const engine = createEngine();
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-EV-1',
+      title: 'Long Drive',
+      sig: 'TSK',
+      type: 'TSK',
+      tags: ['#driving_errand', '#deep_work'],
+      content: 'Off-site deep work errand.',
+    },
+  });
+  const world = engine.store.getWorld('default');
+  const bundle = buildVaultCardAffordanceRegistry(world, {
+    observer: 'player:alice',
+    role: 'player',
+    activeBlockers: blockers,
+  });
+  assert.equal(bundle.affordances.filter((a) => a.kind === 'tag_dynamic_action').length, 0);
+  assert.ok(bundle.whyBlocked.some((r) => r.actionId === '@ACT:drive_errand'));
+  assert.ok(bundle.whyBlocked.some((r) => r.actionId === '@ACT:run_deep_work_block'));
+
+  const tick = DEFAULT_TAG_BEHAVIOR_REGISTRY.evaluateTagsBehavior(['#driving_errand', '#deep_work'], {}, { blockers });
+  assert.equal(tick.status, 'failure');
+  assert.equal(tick.unlockedActions.length, 0);
+  assert.equal((tick.prunedActions ?? []).length, 2);
 });
