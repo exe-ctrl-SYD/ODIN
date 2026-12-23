@@ -1008,6 +1008,56 @@ test('M3.2 opt-in Delta packets: endpoint stubs, byte-identical applyRuneContext
         content: 'Primary Turbine online.',
       },
     });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-N1',
+        title: 'Auxiliary Feedwater Pump',
+        sig: 'FAC',
+        type: 'FAC',
+        tags: ['asset'],
+        fields: { status: 'nominal', sector: 'north' },
+        content: 'Auxiliary Feedwater Pump operating nominally in north sector.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-N2',
+        title: 'Steam Pressure Manifold',
+        sig: 'FAC',
+        type: 'FAC',
+        tags: ['asset'],
+        fields: { status: 'nominal', sector: 'central' },
+        content: 'Steam Pressure Manifold regulated at standard operating pressure.',
+      },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: {
+        id: 'L-AN1',
+        sourceNuid: 'ENT-A',
+        targetNuid: 'ENT-N1',
+        relationshipType: 'supplied_by',
+        direction: 'forward',
+        axis: 'causal',
+      },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: {
+        id: 'L-AN2',
+        sourceNuid: 'ENT-A',
+        targetNuid: 'ENT-N2',
+        relationshipType: 'regulated_by',
+        direction: 'forward',
+        axis: 'causal',
+      },
+    });
     session.persistVault();
 
     // 1. Emit Context(r1)
@@ -1140,6 +1190,10 @@ test('M3 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for Proposal
     try {
       const engine = session.getEngine();
       engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-I', title: 'Beacon I', sig: 'FAC', type: 'FAC', content: 'Beacon I active.' } });
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-N1', title: 'Relay Station Alpha', sig: 'FAC', type: 'FAC', fields: { status: 'nominal', sector: 'west' }, content: 'Relay Station Alpha online.' } });
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-N2', title: 'Relay Station Beta', sig: 'FAC', type: 'FAC', fields: { status: 'nominal', sector: 'east' }, content: 'Relay Station Beta online.' } });
+      engine.commands.link.create({ actor: 'creator:t', mode: 'discovery', link: { id: 'L-IN1', sourceNuid: 'ENT-I', targetNuid: 'ENT-N1', relationshipType: 'relays', direction: 'forward', axis: 'causal' } });
+      engine.commands.link.create({ actor: 'creator:t', mode: 'discovery', link: { id: 'L-IN2', sourceNuid: 'ENT-I', targetNuid: 'ENT-N2', relationshipType: 'relays', direction: 'forward', axis: 'causal' } });
       engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'PSG-i', title: 'Log i', sig: 'SEC', type: 'SEC', tags: ['yggdrasil-passage'], content: 'Beacon I verified.' } });
       const r1 = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'context', focalEntity: 'ENT-I', maxTokens: 1600 } } });
       const prop = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'stage_proposal', proposal: { origin: 'agent:loc', parentEnvelopeDigest: r1.result.structuredContent.packetMeta.contentHash, targetScope: 'ENT-I', candidates: [{ id: 'c1', claim: 'Verified.', evidenceRefs: ['PSG-i'] }], riskFlags: [] }, maxTokens: 1600 } } });

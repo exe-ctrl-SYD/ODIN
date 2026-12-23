@@ -58,6 +58,14 @@ export interface McpPacketBuildInput {
   readonly sourceIds?: readonly string[];
   readonly shadowBlock?: LoreShadowBlock;
   readonly memoryReferences?: readonly LoreMemoryReference[];
+  readonly paging?: {
+    readonly offsetChars: number;
+    readonly returnedChars: number;
+    readonly totalChars: number;
+    readonly hasMore: boolean;
+    readonly nextOffsetChars?: number;
+  };
+  readonly pagingHint?: string;
 }
 
 export interface SessionPacketState {
@@ -328,6 +336,8 @@ export interface McpPacketBuildResult {
   readonly passages: readonly RunePacketPassageItem[];
   readonly nodes: readonly LoreContextNode[];
   readonly edges: readonly LoreContextEdge[];
+  readonly memoryReferences: readonly LoreMemoryReference[];
+  readonly payload?: Readonly<Record<string, unknown>>;
   readonly tokensIn: number;
   readonly tokensOut: number;
   readonly estimatedTokens: number;
@@ -392,6 +402,7 @@ function buildStableContentHash(
   passages: readonly RunePacketPassageItem[],
   truncated: boolean,
   customPayload?: Readonly<Record<string, unknown>>,
+  memoryReferences?: readonly LoreMemoryReference[],
 ): string {
   const sortedNodeSigs = [...nodes]
     .sort((a, b) => compareCodeUnit(a.id, b.id))
@@ -414,11 +425,17 @@ function buildStableContentHash(
     p.sourceTitle ?? null,
     fnv1a64Hex(p.text),
   ]);
+  const memSig = memoryReferences && memoryReferences.length > 0
+    ? [...memoryReferences]
+        .sort((a, b) => compareCodeUnit(a.id, b.id))
+        .map((m) => [m.id, fnv1a64Hex(m.summary), [...m.sourceEventIds].sort(compareCodeUnit)])
+    : undefined;
   const material = JSON.stringify({
     b: boundaryState,
     ...(customPayload !== undefined ? { cp: fnv1a64Hex(JSON.stringify(canonicalizeForHash(customPayload))) } : {}),
     e: sortedEdgeSigs,
     ea: epistemicAuthority,
+    ...(memSig !== undefined ? { m: memSig } : {}),
     n: sortedNodeSigs,
     p: passageSig,
     pr: producer,
@@ -487,9 +504,13 @@ function makePayload(
   focalTitle?: string,
   emptyReason?: string,
   customPayload?: Readonly<Record<string, unknown>>,
+  paging?: McpPacketBuildInput['paging'],
+  pagingHint?: string,
 ): Record<string, unknown> {
   if (customPayload) {
     const payload: Record<string, unknown> = { ...customPayload };
+    if (paging) payload.paging = paging;
+    if (pagingHint) payload.pagingHint = pagingHint;
     if (truncated) payload.truncationNotice = `clipped to maxTokens=${maxTokens}`;
     return payload;
   }
@@ -504,8 +525,34 @@ function makePayload(
   if (query) payload.query = query;
   if (focalTitle) payload.focalTitle = focalTitle;
   if (emptyReason) payload.note = emptyReason;
+  if (paging) payload.paging = paging;
+  if (pagingHint) payload.pagingHint = pagingHint;
   if (truncated) payload.truncationNotice = `clipped to maxTokens=${maxTokens}`;
   return payload;
+}
+
+function buildCompactShadowBlocks(sb: LoreShadowBlock): LoreShadowBlock[] {
+  const status = sb.fields.status ?? 'staged';
+  const tier1Fields: Record<string, string> = {
+    commitOpsCount: '0',
+    status,
+  };
+  if (sb.fields.queuedCount !== undefined) tier1Fields.queuedCount = sb.fields.queuedCount;
+  if (sb.fields.quarantineCount !== undefined) tier1Fields.quarantineCount = sb.fields.quarantineCount;
+  const tier1: LoreShadowBlock = {
+    purpose: sb.purpose,
+    systemNote: `${status};commitOpsCount=0`,
+    fields: tier1Fields,
+  };
+  const tier2: LoreShadowBlock = {
+    purpose: sb.purpose,
+    systemNote: status,
+    fields: {
+      commitOpsCount: '0',
+      status,
+    },
+  };
+  return [tier1, tier2];
 }
 
 function settleCandidate(
@@ -517,9 +564,15 @@ function settleCandidate(
   truncated: boolean,
   includePayload: boolean,
   overrideCustomPayload?: Readonly<Record<string, unknown>>,
-): { text: string; meta: RunePacketMeta; tokensOut: number } {
+  memoryReferencesOverride?: readonly LoreMemoryReference[],
+  shadowBlockOverride?: LoreShadowBlock | null,
+): { text: string; meta: RunePacketMeta; tokensOut: number; payload?: Record<string, unknown> } {
   const safeEdges = filterEdgesForNodes(edges, nodes);
   const effectiveCustom = overrideCustomPayload ?? input.customPayload;
+  const effectiveMemories = memoryReferencesOverride ?? input.memoryReferences ?? [];
+  const effectiveShadow = shadowBlockOverride === undefined
+    ? input.shadowBlock
+    : (shadowBlockOverride ?? undefined);
   const sourceIds = [
     ...new Set(
       input.sourceIds !== undefined
@@ -538,6 +591,7 @@ function settleCandidate(
     passages,
     truncated,
     effectiveCustom,
+    effectiveMemories,
   );
   const payload = includePayload
     ? makePayload(
@@ -548,6 +602,8 @@ function settleCandidate(
         input.focalTitle,
         input.emptyReason,
         effectiveCustom,
+        input.paging,
+        input.pagingHint,
       )
     : undefined;
 
@@ -582,8 +638,8 @@ function settleCandidate(
       edges: safeEdges,
       simulationState: null,
       activeEvent: null,
-      memoryReferences: input.memoryReferences ?? [],
-      ...(input.shadowBlock ? { shadowBlock: input.shadowBlock } : {}),
+      memoryReferences: effectiveMemories,
+      ...(effectiveShadow ? { shadowBlock: effectiveShadow } : {}),
       packetMeta: meta,
       ...(payload ? { packetPayload: payload } : {}),
     };
@@ -593,7 +649,7 @@ function settleCandidate(
     tokensOut = measured;
   }
 
-  return { text, meta, tokensOut };
+  return { text, meta, tokensOut, payload };
 }
 
 /**
@@ -618,6 +674,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
   });
   const sortedEdges = [...input.edges].sort((a, b) => compareCodeUnit(a.id, b.id));
   const allPassages = [...input.passages];
+  const allMemories = input.memoryReferences ? [...input.memoryReferences] : [];
 
   const normalizedInput: McpPacketBuildInput = {
     ...input,
@@ -634,6 +691,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
       passages: allPassages,
       nodes: sortedNodes,
       edges: filterEdgesForNodes(sortedEdges, sortedNodes),
+      memoryReferences: allMemories,
+      payload: full.payload,
       tokensIn,
       tokensOut: full.tokensOut,
       estimatedTokens: full.tokensOut,
@@ -643,6 +702,57 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
   }
 
   // 2. Reserve truncation notice up front and trim whole blocks from the end
+  if (allMemories.length > 0) {
+    // Progressive binary-search trim of memoryReferences (keep largest fitting prefix)
+    let lo = 1;
+    let hi = allMemories.length - 1;
+    let bestM: { count: number; text: string; meta: RunePacketMeta; tokensOut: number; payload?: Record<string, unknown> } | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const keptMems = allMemories.slice(0, mid);
+      const memCustom = normalizedInput.customPayload
+        ? {
+            ...normalizedInput.customPayload,
+            ...('count' in normalizedInput.customPayload ? { count: mid } : {}),
+            ...('returnedCount' in normalizedInput.customPayload ? { returnedCount: mid } : {}),
+          }
+        : undefined;
+      const attempt = settleCandidate(
+        normalizedInput,
+        tokensIn,
+        [],
+        [],
+        [],
+        true,
+        true,
+        memCustom,
+        keptMems,
+      );
+      if (fitsHardBudget(attempt.text, maxTokens)) {
+        bestM = { count: mid, text: attempt.text, meta: attempt.meta, tokensOut: attempt.tokensOut, payload: attempt.payload };
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (bestM) {
+      return {
+        text: bestM.text,
+        packetMeta: bestM.meta,
+        passages: [],
+        nodes: [],
+        edges: [],
+        memoryReferences: allMemories.slice(0, bestM.count),
+        payload: bestM.payload,
+        tokensIn,
+        tokensOut: bestM.tokensOut,
+        estimatedTokens: bestM.tokensOut,
+        maxTokens,
+        truncated: true,
+      };
+    }
+  }
+
   if (normalizedInput.customPayload) {
     const working: Record<string, unknown> = { ...normalizedInput.customPayload };
     // First try trimming non-focal nodes while preserving full customPayload
@@ -650,7 +760,17 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     for (let nCount = sortedNodes.length; nCount >= minCustomNodes; nCount -= 1) {
       const keptNodes = sortedNodes.slice(0, nCount);
       const keptEdges = filterEdgesForNodes(sortedEdges, keptNodes);
-      const attempt = settleCandidate(normalizedInput, tokensIn, keptNodes, keptEdges, [], true, true, working);
+      const attempt = settleCandidate(
+        normalizedInput,
+        tokensIn,
+        keptNodes,
+        keptEdges,
+        [],
+        true,
+        true,
+        working,
+        [],
+      );
       if (fitsHardBudget(attempt.text, maxTokens)) {
         return {
           text: attempt.text,
@@ -658,6 +778,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
           passages: [],
           nodes: keptNodes,
           edges: keptEdges,
+          memoryReferences: [],
+          payload: attempt.payload,
           tokensIn,
           tokensOut: attempt.tokensOut,
           estimatedTokens: attempt.tokensOut,
@@ -666,27 +788,86 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         };
       }
     }
-    // Then trim array blocks inside customPayload one whole item at a time
+    // Then binary-search trim array blocks inside customPayload to keep max fitting whole items
     for (const key of TRIM_ARRAY_KEYS) {
       const arr = working[key];
       if (!Array.isArray(arr) || arr.length === 0) continue;
-      for (let len = arr.length - 1; len >= 0; len -= 1) {
-        working[key] = arr.slice(0, len);
-        const attempt = settleCandidate(normalizedInput, tokensIn, [], [], [], true, true, working);
-        if (fitsHardBudget(attempt.text, maxTokens)) {
-          return {
-            text: attempt.text,
-            packetMeta: attempt.meta,
-            passages: [],
-            nodes: [],
-            edges: [],
-            tokensIn,
-            tokensOut: attempt.tokensOut,
-            estimatedTokens: attempt.tokensOut,
-            maxTokens,
-            truncated: true,
-          };
+      let lo = 1;
+      let hi = arr.length - 1;
+      let bestArr: { len: number; text: string; meta: RunePacketMeta; tokensOut: number; payload?: Record<string, unknown> } | null = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const candWorking: Record<string, unknown> = { ...working, [key]: arr.slice(0, mid) };
+        if (key === 'results' || key === 'proposals') {
+          if ('count' in candWorking) candWorking.count = mid;
+          if ('returnedCount' in candWorking) candWorking.returnedCount = mid;
         }
+        const attempt = settleCandidate(
+          normalizedInput,
+          tokensIn,
+          [],
+          [],
+          [],
+          true,
+          true,
+          candWorking,
+          [],
+        );
+        if (fitsHardBudget(attempt.text, maxTokens)) {
+          bestArr = { len: mid, text: attempt.text, meta: attempt.meta, tokensOut: attempt.tokensOut, payload: attempt.payload };
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (bestArr) {
+        return {
+          text: bestArr.text,
+          packetMeta: bestArr.meta,
+          passages: [],
+          nodes: [],
+          edges: [],
+          memoryReferences: [],
+          payload: bestArr.payload,
+          tokensIn,
+          tokensOut: bestArr.tokensOut,
+          estimatedTokens: bestArr.tokensOut,
+          maxTokens,
+          truncated: true,
+        };
+      }
+      // Try empty array for this key before moving on
+      working[key] = [];
+      if (key === 'results' || key === 'proposals') {
+        if ('count' in working) working.count = 0;
+        if ('returnedCount' in working) working.returnedCount = 0;
+      }
+      const emptyArrAttempt = settleCandidate(
+        normalizedInput,
+        tokensIn,
+        [],
+        [],
+        [],
+        true,
+        true,
+        working,
+        [],
+      );
+      if (fitsHardBudget(emptyArrAttempt.text, maxTokens)) {
+        return {
+          text: emptyArrAttempt.text,
+          packetMeta: emptyArrAttempt.meta,
+          passages: [],
+          nodes: [],
+          edges: [],
+          memoryReferences: [],
+          payload: emptyArrAttempt.payload,
+          tokensIn,
+          tokensOut: emptyArrAttempt.tokensOut,
+          estimatedTokens: emptyArrAttempt.tokensOut,
+          maxTokens,
+          truncated: true,
+        };
       }
     }
   } else {
@@ -709,6 +890,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
           passages: keptPassages,
           nodes: sortedNodes,
           edges: filterEdgesForNodes(sortedEdges, sortedNodes),
+          memoryReferences: allMemories,
+          payload: attempt.payload,
           tokensIn,
           tokensOut: attempt.tokensOut,
           estimatedTokens: attempt.tokensOut,
@@ -744,6 +927,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
             passages: [topPassage],
             nodes: candNodes,
             edges: [],
+            memoryReferences: allMemories,
+            payload: wholeAttempt.payload,
             tokensIn,
             tokensOut: wholeAttempt.tokensOut,
             estimatedTokens: wholeAttempt.tokensOut,
@@ -755,7 +940,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         // Binary-search longest clean sentence- or line-bounded prefix
         let lo = 24;
         let hi = topPassage.text.length - 1;
-        let bestPrefix: { text: string; meta: RunePacketMeta; tokensOut: number; passage: RunePacketPassageItem } | null = null;
+        let bestPrefix: { text: string; meta: RunePacketMeta; tokensOut: number; passage: RunePacketPassageItem; payload?: Record<string, unknown> } | null = null;
         while (lo <= hi) {
           const mid = (lo + hi) >> 1;
           const prefixText = trimPassageToSentenceOrLineBoundary(topPassage.text, mid);
@@ -774,7 +959,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
             true,
           );
           if (fitsHardBudget(attempt.text, maxTokens)) {
-            bestPrefix = { text: attempt.text, meta: attempt.meta, tokensOut: attempt.tokensOut, passage: prefixPassage };
+            bestPrefix = { text: attempt.text, meta: attempt.meta, tokensOut: attempt.tokensOut, passage: prefixPassage, payload: attempt.payload };
             lo = mid + 1;
           } else {
             hi = mid - 1;
@@ -787,6 +972,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
             passages: [bestPrefix.passage],
             nodes: candNodes,
             edges: [],
+            memoryReferences: allMemories,
+            payload: bestPrefix.payload,
             tokensIn,
             tokensOut: bestPrefix.tokensOut,
             estimatedTokens: bestPrefix.tokensOut,
@@ -814,6 +1001,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         passages: [],
         nodes: sortedNodes,
         edges: filterEdgesForNodes(sortedEdges, sortedNodes),
+        memoryReferences: allMemories,
+        payload: emptyAttempt.payload,
         tokensIn,
         tokensOut: emptyAttempt.tokensOut,
         estimatedTokens: emptyAttempt.tokensOut,
@@ -828,7 +1017,17 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
   for (let nCount = sortedNodes.length - 1; nCount >= minNodes; nCount -= 1) {
     const keptNodes = sortedNodes.slice(0, nCount);
     const keptEdges = filterEdgesForNodes(sortedEdges, keptNodes);
-    const attempt = settleCandidate(normalizedInput, tokensIn, keptNodes, keptEdges, [], true, !normalizedInput.customPayload);
+    const attempt = settleCandidate(
+      normalizedInput,
+      tokensIn,
+      keptNodes,
+      keptEdges,
+      [],
+      true,
+      !normalizedInput.customPayload,
+      undefined,
+      [],
+    );
     if (fitsHardBudget(attempt.text, maxTokens)) {
       return {
         text: attempt.text,
@@ -836,6 +1035,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         passages: [],
         nodes: keptNodes,
         edges: keptEdges,
+        memoryReferences: [],
+        payload: attempt.payload,
         tokensIn,
         tokensOut: attempt.tokensOut,
         estimatedTokens: attempt.tokensOut,
@@ -845,10 +1046,10 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     }
   }
 
-  // 4. Omit @PACKET_PAYLOAD, keeping @PACKET_META (+ optional focal @NODE)
+  // 4. Omit @PACKET_PAYLOAD, keeping @PACKET_META (+ optional focal @NODE / compact @SHADOW)
   const focalOnly = input.focalNodeId ? sortedNodes.slice(0, 1) : [];
   for (const candNodes of [focalOnly, [] as LoreContextNode[]]) {
-    const attempt = settleCandidate(normalizedInput, tokensIn, candNodes, [], [], true, false);
+    const attempt = settleCandidate(normalizedInput, tokensIn, candNodes, [], [], true, false, undefined, []);
     if (fitsHardBudget(attempt.text, maxTokens)) {
       return {
         text: attempt.text,
@@ -856,6 +1057,26 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         passages: [],
         nodes: candNodes,
         edges: [],
+        memoryReferences: [],
+        tokensIn,
+        tokensOut: attempt.tokensOut,
+        estimatedTokens: attempt.tokensOut,
+        maxTokens,
+        truncated: true,
+      };
+    }
+  }
+  const compactShadows = input.shadowBlock ? buildCompactShadowBlocks(input.shadowBlock) : [];
+  for (const compactSb of compactShadows) {
+    const attempt = settleCandidate(normalizedInput, tokensIn, [], [], [], true, false, undefined, [], compactSb);
+    if (fitsHardBudget(attempt.text, maxTokens)) {
+      return {
+        text: attempt.text,
+        packetMeta: attempt.meta,
+        passages: [],
+        nodes: [],
+        edges: [],
+        memoryReferences: [],
         tokensIn,
         tokensOut: attempt.tokensOut,
         estimatedTokens: attempt.tokensOut,
@@ -865,8 +1086,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     }
   }
 
-  // 5. Ultra-tight budget fallback: preserve compact valid @PACKET_META on ALL packet types
-  //    (tier_b 8-key ~89-94 tok for maxTokens=150 / proposal <300; tier_c 5-key ~55-57 tok for maxTokens=64).
+  // 5. Ultra-tight budget fallback: preserve compact valid @PACKET_META on ALL packet types.
+  //    When a shadowBlock (e.g. proposal_staging) is present, try keeping a compact @SHADOW alongside @PACKET_META first.
   const baseHash = buildStableContentHash(
     input.packetType,
     input.epistemicAuthority,
@@ -878,7 +1099,16 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     [],
     true,
   );
-  for (const tier of ['tier_b', 'tier_c'] as const) {
+  const compactCandidates: Array<{ tier: 'tier_b' | 'tier_c'; shadow?: LoreShadowBlock }> = [];
+  if (compactShadows.length > 0) {
+    compactCandidates.push({ tier: 'tier_b', shadow: compactShadows[0] });
+    compactCandidates.push({ tier: 'tier_b', shadow: compactShadows[1] });
+    compactCandidates.push({ tier: 'tier_c', shadow: compactShadows[1] });
+  }
+  compactCandidates.push({ tier: 'tier_b' });
+  compactCandidates.push({ tier: 'tier_c' });
+
+  for (const cand of compactCandidates) {
     let tokensOut = 0;
     let text = '';
     let compactMeta: RunePacketMeta = {
@@ -899,7 +1129,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
       estimatedTokens: 0,
       maxTokens,
       truncated: true,
-      wireCompact: tier,
+      wireCompact: cand.tier,
     };
     for (let pass = 0; pass < 4; pass += 1) {
       compactMeta = { ...compactMeta, tokensOut, estimatedTokens: tokensOut };
@@ -910,6 +1140,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         simulationState: null,
         activeEvent: null,
         memoryReferences: [],
+        ...(cand.shadow ? { shadowBlock: cand.shadow } : {}),
         packetMeta: compactMeta,
       };
       text = serializeRuneContext(compactDoc, { header: '@RUNE_CONTEXT' });
@@ -924,6 +1155,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
         passages: [],
         nodes: [],
         edges: [],
+        memoryReferences: [],
         tokensIn,
         tokensOut,
         estimatedTokens: tokensOut,
@@ -960,6 +1192,7 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     passages: [],
     nodes: [],
     edges: [],
+    memoryReferences: [],
     tokensIn,
     tokensOut: floorTokensOut,
     estimatedTokens: floorTokensOut,
@@ -1571,26 +1804,27 @@ export function buildRuneContextDeltaPacket(
   const passageOrder = targetPassagesRaw.map((p) => p.passageId);
 
   const wireNodes = [...addedNodes, ...updatedNodes, ...stubWireNodes].sort((a, b) => compareCodeUnit(a.id, b.id));
-  const passagesChanged =
-    addedPassages.length > 0 ||
-    updatedPassages.length > 0 ||
-    removedPassageIds.length > 0 ||
+  const orderChanged =
     JSON.stringify(basePassagesRaw.map((p) => p.passageId)) !== JSON.stringify(passageOrder);
+  const needsPassageOrder =
+    addedPassages.length > 0 || removedPassageIds.length > 0 || orderChanged;
+  const addedEdgeIds = addedEdges.map((e) => e.id);
+  const addedNodeIds = addedNodes.map((n) => n.id);
+  const updatedNodeIds = updatedNodes.map((n) => n.id);
   const payload: Record<string, unknown> = {
-    addedEdges: addedEdges.map((e) => e.id),
-    addedNodes: addedNodes.map((n) => n.id),
-    endpointStubs,
-    fromRevision,
-    removedEdgeIds,
-    removedNodeIds,
     snapshotHash: targetMeta.contentHash,
     targetTokensOut: targetMeta.tokensOut,
-    toRevision,
-    updatedNodes: updatedNodes.map((n) => n.id),
+    ...(addedEdgeIds.length > 0 ? { addedEdges: addedEdgeIds } : {}),
+    ...(addedNodeIds.length > 0 ? { addedNodes: addedNodeIds } : {}),
+    ...(endpointStubs.length > 0 ? { endpointStubs } : {}),
+    ...(removedEdgeIds.length > 0 ? { removedEdgeIds } : {}),
+    ...(removedNodeIds.length > 0 ? { removedNodeIds } : {}),
+    ...(updatedNodeIds.length > 0 ? { updatedNodes: updatedNodeIds } : {}),
     ...(targetMeta.truncated ? { targetTruncated: true } : {}),
-    ...(passagesChanged
-      ? { addedPassages, passageOrder, removedPassageIds, updatedPassages }
-      : {}),
+    ...(addedPassages.length > 0 ? { addedPassages } : {}),
+    ...(updatedPassages.length > 0 ? { updatedPassages } : {}),
+    ...(removedPassageIds.length > 0 ? { removedPassageIds } : {}),
+    ...(needsPassageOrder ? { passageOrder } : {}),
   };
   if (typeof targetDoc.packetPayload?.query === 'string') payload.query = targetDoc.packetPayload.query;
   if (typeof targetDoc.packetPayload?.focalTitle === 'string') payload.focalTitle = targetDoc.packetPayload.focalTitle;
@@ -1645,6 +1879,8 @@ export function buildRuneContextDeltaPacket(
     passages: targetPassagesRaw,
     nodes: wireNodes,
     edges: addedEdges,
+    memoryReferences: [],
+    payload,
     tokensIn,
     tokensOut,
     estimatedTokens: tokensOut,

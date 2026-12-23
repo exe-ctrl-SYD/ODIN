@@ -60,19 +60,21 @@ function validateTypedPacketPayload(meta: RunePacketMeta, payload: RunePacketPay
       return 'Delta packet payload requires non-empty snapshotHash.';
     }
     for (const k of ['addedNodes', 'updatedNodes', 'removedNodeIds', 'addedEdges', 'removedEdgeIds', 'endpointStubs'] as const) {
-      if (!Array.isArray(payload[k])) {
-        return `Delta packet payload requires array field "${k}".`;
+      if (payload[k] !== undefined && !Array.isArray(payload[k])) {
+        return `Delta packet payload field "${k}" must be an array when present.`;
       }
     }
-    for (const stub of payload.endpointStubs as unknown[]) {
-      if (
-        !isRecord(stub) ||
-        typeof stub.id !== 'string' || !stub.id.trim() ||
-        !isNonNegInt(stub.revision) ||
-        stub.zoom !== 0 ||
-        stub.stub !== true
-      ) {
-        return 'Delta endpointStub must have { id, revision, zoom: 0, stub: true }.';
+    if (Array.isArray(payload.endpointStubs)) {
+      for (const stub of payload.endpointStubs as unknown[]) {
+        if (
+          !isRecord(stub) ||
+          typeof stub.id !== 'string' || !stub.id.trim() ||
+          !isNonNegInt(stub.revision) ||
+          stub.zoom !== 0 ||
+          stub.stub !== true
+        ) {
+          return 'Delta endpointStub must have { id, revision, zoom: 0, stub: true }.';
+        }
       }
     }
     return null;
