@@ -431,7 +431,26 @@ export function runHypothesisTournament(
     const c = visibleMap.get(nuid);
     if (c && !c.deleted) scopedCards.push(c);
   }
-  scopedCards.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+  const readExplicitStoryOrder = (card: CoreCardRecord): number | null => {
+    const raw =
+      card.fields?.story_order ??
+      card.fields?.storyOrder ??
+      card.fields?.passage_order;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const parsed = Number(raw.trim());
+      if (Number.isFinite(parsed)) return Math.trunc(parsed);
+    }
+    return null;
+  };
+  scopedCards.sort((a, b) => {
+    const oa = readExplicitStoryOrder(a);
+    const ob = readExplicitStoryOrder(b);
+    if (oa !== null && ob !== null && oa !== ob) return oa - ob;
+    if (oa !== null && ob === null) return -1;
+    if (oa === null && ob !== null) return 1;
+    return compareCodeUnit(a.nuid, b.nuid);
+  });
 
   const resolveCardVoiceKey = (card: CoreCardRecord): string => {
     const explicit = options.speakerByCardNuid?.[card.nuid];
@@ -634,7 +653,8 @@ export function runHypothesisTournament(
     const speakerCard = speakerName
       ? entityCards.find((ec) => ec.title.trim().toLowerCase() === speakerName.toLowerCase())
       : undefined;
-    const cardOrderBase = cardIdx * 1000;
+    const explicitOrder = readExplicitStoryOrder(card);
+    const cardOrderBase = (explicitOrder !== null ? explicitOrder : cardIdx) * 1000;
     const sents = segmentProseSentences(text).slice(0, 32);
 
     for (let sentIdx = 0; sentIdx < sents.length; sentIdx += 1) {
@@ -715,6 +735,11 @@ export function runHypothesisTournament(
         else subj = mentioned[0].card;
       }
 
+      // Skip self-referential entity card echoes like card "Hatch" matching "hatch" inside its own blurb.
+      if (subj && !obj && subj.nuid === card.nuid && (subj.title.trim().toLowerCase() === matchedVerb || stemWord(subj.title) === matchedVerb)) {
+        continue;
+      }
+
       const b = ensureBucket(subj, matchedVerb, obj, sent.slice(0, 220), storyOrder);
       b.sources.add(card.nuid);
       if (isNegated) {
@@ -757,6 +782,9 @@ export function runHypothesisTournament(
       if (!matchedStem) continue;
       const modeInfo = classifyClaimMode(hay);
       if (modeInfo.mode === 'comparison') continue;
+      // Avoid self-referential fallback hypotheses like "Hatch -> hatch" absorbing ledger share.
+      const titleLow = card.title.trim().toLowerCase();
+      if (titleLow === matchedStem || stemWord(card.title) === matchedStem) continue;
       const isNegated = detectWholeWordPolarity(hay).polarity === 'no' || EXPLICIT_REFUTATION_RE.test(hay);
       const b = ensureBucket(
         card,
@@ -1094,11 +1122,16 @@ export function runHypothesisTournament(
     const rawWeights = ranked.map((c) => BigInt(Math.max(0, c.score)));
     const totalRawWeight = rawWeights.reduce((acc, w) => acc + w, 0n);
 
-    const extraDiscardWeight = BigInt(
-      holdingPen.length * 40 +
-        comparisons.length * 20 +
-        rejected.reduce((acc, r) => acc + Math.max(0, r.contradictions.length * 50), 0),
+    const recordedDiscardWeight = Array.from(discardedReasonsMap.values()).reduce(
+      (acc, v) => acc + BigInt(Math.max(0, v)),
+      0n,
     );
+    const extraDiscardWeight =
+      BigInt(
+        holdingPen.length * 40 +
+          comparisons.length * 20 +
+          rejected.reduce((acc, r) => acc + Math.max(0, r.contradictions.length * 50), 0),
+      ) + recordedDiscardWeight;
     const ledgerDenominator =
       scoringMode === 'conserved_slot_budget'
         ? totalRawWeight + extraDiscardWeight
@@ -1136,15 +1169,36 @@ export function runHypothesisTournament(
   }
 
   const supportDiscardedMilli = 1000 - supportAwardedMilli;
-  if (supportDiscardedMilli > 0 && discardedReasonsMap.size === 0) {
-    discardedReasonsMap.set(
-      ranked.length === 0 ? 'no_grounded_hypotheses' : 'unallocated_budget_residual',
-      supportDiscardedMilli,
-    );
+  let discardedReasons: Array<{ reason: string; discardedMilli: number }> = [];
+  if (supportDiscardedMilli > 0) {
+    if (discardedReasonsMap.size === 0) {
+      discardedReasonsMap.set(
+        ranked.length === 0 ? 'no_grounded_hypotheses' : 'unallocated_budget_residual',
+        supportDiscardedMilli,
+      );
+    }
+    const rawEntries = Array.from(discardedReasonsMap.entries())
+      .filter(([, v]) => v > 0)
+      .sort(([a], [b]) => compareCodeUnit(a, b));
+    const totalRawDiscard = rawEntries.reduce((acc, [, v]) => acc + BigInt(v), 0n);
+    const targetBig = BigInt(supportDiscardedMilli);
+    if (totalRawDiscard > 0n) {
+      const floors = rawEntries.map(([, v]) => (BigInt(v) * targetBig) / totalRawDiscard);
+      const rems = rawEntries.map(([, v], idx) => ({
+        idx,
+        rem: (BigInt(v) * targetBig) % totalRawDiscard,
+      }));
+      let remToDist = targetBig - floors.reduce((acc, f) => acc + f, 0n);
+      rems.sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.idx - b.idx));
+      for (let i = 0; i < rems.length && remToDist > 0n; i += 1) {
+        floors[rems[i].idx] += 1n;
+        remToDist -= 1n;
+      }
+      discardedReasons = rawEntries
+        .map(([reason], idx) => ({ reason, discardedMilli: Number(floors[idx]) }))
+        .filter((d) => d.discardedMilli > 0);
+    }
   }
-  const discardedReasons = Array.from(discardedReasonsMap.entries())
-    .sort(([a], [b]) => compareCodeUnit(a, b))
-    .map(([reason, discardedMilli]) => ({ reason, discardedMilli }));
 
   const ledger: TournamentLedger = {
     scoringMode,

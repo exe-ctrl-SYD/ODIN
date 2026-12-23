@@ -4469,3 +4469,9 @@ export {
   loadNarratorReadingSidecar,
   saveNarratorReadingSidecar,
 } from './narratorReadingSidecar.js';
+
+export { computeExtendedWorkspaceContentHash } from './extendedContentHash.js';
+export type {
+  ExtendedContentHashOptions,
+  ExtendedWorkspaceContentHash,
+} from './extendedContentHash.js';

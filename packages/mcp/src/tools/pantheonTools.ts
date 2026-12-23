@@ -3258,7 +3258,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             ...(scopedCardNuids ? { scopedCardNuids } : {}),
             ...(extraCandidates.length > 0 ? { extraCandidates } : {}),
           });
-          const topHypothesis = tourney.ranked[0] ?? null;
+          const isAmbiguous = Boolean(tourney.ambiguityReport);
+          const topHypothesis = isAmbiguous ? null : (tourney.ranked[0] ?? null);
           session.crucible.recordStep({
             tool: 'odin_valkyrie',
             action: 'tournament',
@@ -3279,6 +3280,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const text = [
             `@RUNE_CONTEXT 1\n// 6-Valkyrie Hypothesis Tournament (canonUnmutated=${tourney.mainCanonHashBefore === tourney.mainCanonHashAfter}, scoped=${scopedCardNuids?.length ?? world.cards.size} cards)`,
             `goal: "${goalText}"`,
+            ...(tourney.ambiguityReport ? [`// Ambiguity: ${tourney.ambiguityReport}`] : []),
             ...(rankedLines.length > 0 ? ['// Ranked Hypotheses:', ...rankedLines] : ['// Ranked Hypotheses: none found in scope']),
             ...(tourney.openGaps.length > 0 ? [`// Open Gaps (${tourney.openGaps.length}): ${tourney.openGaps.slice(0, 5).join(' ; ')}`] : []),
           ].join('\n');
@@ -3289,6 +3291,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               action: 'tournament',
               canonUnmutated: tourney.mainCanonHashBefore === tourney.mainCanonHashAfter,
               topHypothesis,
+              ambiguityReport: tourney.ambiguityReport,
+              tiedTopLabels: tourney.tiedTopLabels,
               rankedCount: tourney.ranked.length,
               tournament: tourney,
             },
