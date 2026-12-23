@@ -26,27 +26,50 @@ export function serializeLoreContext(
   const header = options?.header ?? '@LORE_CONTEXT';
   const lines = [`${header} ${document.version}`];
   if (document.packetMeta) {
-    const metaOut: Record<string, unknown> = {
-      packetType: document.packetMeta.packetType,
-      deliveryMode: document.packetMeta.deliveryMode,
-      ...(document.packetMeta.fromRevision !== undefined ? { fromRevision: document.packetMeta.fromRevision } : {}),
-      ...(document.packetMeta.toRevision !== undefined ? { toRevision: document.packetMeta.toRevision } : {}),
-      epistemicAuthority: document.packetMeta.epistemicAuthority,
-      canonMutationAllowed: false,
-      contextRevision: document.packetMeta.contextRevision,
-      contentHash: document.packetMeta.contentHash,
-      producer: document.packetMeta.producer,
-      sourceIds: [...document.packetMeta.sourceIds].sort(compareCodeUnit),
-      boundaryState: document.packetMeta.boundaryState,
-      epistemicPermMilli: document.packetMeta.epistemicPermMilli,
-      causalPermMilli: document.packetMeta.causalPermMilli,
-      ...(document.packetMeta.summaryDigest !== undefined ? { summaryDigest: document.packetMeta.summaryDigest } : {}),
-      tokensIn: document.packetMeta.tokensIn,
-      tokensOut: document.packetMeta.tokensOut,
-      estimatedTokens: document.packetMeta.estimatedTokens,
-      maxTokens: document.packetMeta.maxTokens,
-      truncated: document.packetMeta.truncated,
-    };
+    const pm = document.packetMeta;
+    let metaOut: Record<string, unknown>;
+    if (pm.wireCompact === 'tier_c') {
+      metaOut = {
+        canonMutationAllowed: false,
+        maxTokens: pm.maxTokens,
+        packetType: pm.packetType,
+        tokensOut: pm.tokensOut,
+        truncated: pm.truncated,
+      };
+    } else if (pm.wireCompact === 'tier_b') {
+      metaOut = {
+        canonMutationAllowed: false,
+        epistemicAuthority: pm.epistemicAuthority,
+        estimatedTokens: pm.estimatedTokens,
+        maxTokens: pm.maxTokens,
+        packetType: pm.packetType,
+        producer: pm.producer,
+        tokensOut: pm.tokensOut,
+        truncated: pm.truncated,
+      };
+    } else {
+      metaOut = {
+        packetType: pm.packetType,
+        deliveryMode: pm.deliveryMode,
+        ...(pm.fromRevision !== undefined ? { fromRevision: pm.fromRevision } : {}),
+        ...(pm.toRevision !== undefined ? { toRevision: pm.toRevision } : {}),
+        epistemicAuthority: pm.epistemicAuthority,
+        canonMutationAllowed: false,
+        contextRevision: pm.contextRevision,
+        contentHash: pm.contentHash,
+        producer: pm.producer,
+        sourceIds: [...pm.sourceIds].sort(compareCodeUnit),
+        boundaryState: pm.boundaryState,
+        epistemicPermMilli: pm.epistemicPermMilli,
+        causalPermMilli: pm.causalPermMilli,
+        ...(pm.summaryDigest !== undefined ? { summaryDigest: pm.summaryDigest } : {}),
+        tokensIn: pm.tokensIn,
+        tokensOut: pm.tokensOut,
+        estimatedTokens: pm.estimatedTokens,
+        maxTokens: pm.maxTokens,
+        truncated: pm.truncated,
+      };
+    }
     lines.push(`@PACKET_META ${JSON.stringify(sortRecord(metaOut))}`);
   }
   if (document.packetPayload) {

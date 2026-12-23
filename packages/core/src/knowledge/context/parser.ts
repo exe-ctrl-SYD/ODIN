@@ -372,6 +372,23 @@ function canonicalizeJsonValue(value: unknown): unknown {
   return value;
 }
 
+function validatePacketMetaInvariants(meta: RunePacketMeta): string | null {
+  if (meta.canonMutationAllowed !== false) {
+    return 'canonMutationAllowed must be false.';
+  }
+  const expectedAuth = EXPECTED_AUTHORITY_BY_PACKET_TYPE[meta.packetType];
+  if (meta.epistemicAuthority !== expectedAuth) {
+    return `packetType "${meta.packetType}" requires epistemicAuthority "${expectedAuth}", got "${meta.epistemicAuthority}".`;
+  }
+  if (meta.tokensOut > meta.maxTokens) {
+    return `tokensOut (${meta.tokensOut}) must be <= maxTokens (${meta.maxTokens}).`;
+  }
+  if (meta.estimatedTokens !== meta.tokensOut) {
+    return `estimatedTokens (${meta.estimatedTokens}) must equal tokensOut (${meta.tokensOut}).`;
+  }
+  return null;
+}
+
 function parsePacketMeta(value: unknown): RunePacketMeta | null {
   if (!isRecord(value)) return null;
   const {
@@ -395,11 +412,107 @@ function parsePacketMeta(value: unknown): RunePacketMeta | null {
     maxTokens,
     truncated,
   } = value;
+
+  // Always-required invariants on every @PACKET_META (full or compact)
   if (
     typeof packetType !== 'string' || !VALID_PACKET_TYPES.has(packetType)
-    || typeof deliveryMode !== 'string' || !VALID_DELIVERY_MODES.has(deliveryMode)
-    || typeof epistemicAuthority !== 'string' || !VALID_EPISTEMIC_AUTHORITIES.has(epistemicAuthority)
     || canonMutationAllowed !== false
+    || !isNonNegInt(tokensOut)
+    || !isNonNegInt(maxTokens) || maxTokens < 1
+    || typeof truncated !== 'boolean'
+  ) return null;
+
+  if (tokensOut > maxTokens) return null;
+  if (estimatedTokens !== undefined && (!isNonNegInt(estimatedTokens) || estimatedTokens !== tokensOut)) {
+    return null;
+  }
+  const expectedAuth = EXPECTED_AUTHORITY_BY_PACKET_TYPE[packetType as PacketType];
+  if (epistemicAuthority !== undefined) {
+    if (typeof epistemicAuthority !== 'string' || !VALID_EPISTEMIC_AUTHORITIES.has(epistemicAuthority)) {
+      return null;
+    }
+    if (epistemicAuthority !== expectedAuth) return null;
+  }
+
+  const keys = Object.keys(value);
+  const isCompactTierC =
+    truncated === true &&
+    keys.length === 5 &&
+    deliveryMode === undefined &&
+    epistemicAuthority === undefined &&
+    estimatedTokens === undefined &&
+    producer === undefined &&
+    contextRevision === undefined &&
+    contentHash === undefined &&
+    sourceIds === undefined &&
+    boundaryState === undefined &&
+    epistemicPermMilli === undefined &&
+    causalPermMilli === undefined &&
+    tokensIn === undefined;
+
+  if (isCompactTierC) {
+    return {
+      packetType: packetType as PacketType,
+      deliveryMode: 'full',
+      epistemicAuthority: expectedAuth,
+      canonMutationAllowed: false,
+      contextRevision: 0,
+      contentHash: '',
+      producer: 'odin',
+      sourceIds: [],
+      boundaryState: 'open',
+      epistemicPermMilli: 1000,
+      causalPermMilli: 1000,
+      tokensIn: 0,
+      tokensOut,
+      estimatedTokens: tokensOut,
+      maxTokens,
+      truncated: true,
+      wireCompact: 'tier_c',
+    };
+  }
+
+  const isCompactTierB =
+    truncated === true &&
+    keys.length === 8 &&
+    typeof epistemicAuthority === 'string' &&
+    isNonNegInt(estimatedTokens) &&
+    typeof producer === 'string' && producer.trim().length > 0 &&
+    deliveryMode === undefined &&
+    contextRevision === undefined &&
+    contentHash === undefined &&
+    sourceIds === undefined &&
+    boundaryState === undefined &&
+    epistemicPermMilli === undefined &&
+    causalPermMilli === undefined &&
+    tokensIn === undefined;
+
+  if (isCompactTierB) {
+    return {
+      packetType: packetType as PacketType,
+      deliveryMode: 'full',
+      epistemicAuthority: epistemicAuthority as EpistemicAuthority,
+      canonMutationAllowed: false,
+      contextRevision: 0,
+      contentHash: '',
+      producer: (producer as string).trim(),
+      sourceIds: [],
+      boundaryState: 'open',
+      epistemicPermMilli: 1000,
+      causalPermMilli: 1000,
+      tokensIn: 0,
+      tokensOut,
+      estimatedTokens: estimatedTokens as number,
+      maxTokens,
+      truncated: true,
+      wireCompact: 'tier_b',
+    };
+  }
+
+  // Full strict validation for standard 16+-field @PACKET_META
+  if (
+    typeof deliveryMode !== 'string' || !VALID_DELIVERY_MODES.has(deliveryMode)
+    || typeof epistemicAuthority !== 'string' || !VALID_EPISTEMIC_AUTHORITIES.has(epistemicAuthority)
     || !isNonNegInt(contextRevision)
     || typeof contentHash !== 'string' || !contentHash.trim()
     || typeof producer !== 'string' || !producer.trim()
@@ -409,10 +522,7 @@ function parsePacketMeta(value: unknown): RunePacketMeta | null {
     || !isPermMilli(causalPermMilli)
     || (summaryDigest !== undefined && typeof summaryDigest !== 'string')
     || !isNonNegInt(tokensIn)
-    || !isNonNegInt(tokensOut)
     || !isNonNegInt(estimatedTokens)
-    || !isNonNegInt(maxTokens) || maxTokens < 1
-    || typeof truncated !== 'boolean'
   ) return null;
 
   if (fromRevision !== undefined && !isNonNegInt(fromRevision)) return null;
@@ -589,9 +699,13 @@ export function parseLoreContext(text: string): LoreContextParseResult {
   });
 
   if (!versionSeen) error(1, 'MISSING_VERSION', 'Context documents must begin with @RUNE_CONTEXT 1.');
-  if (packetMeta && packetPayload) {
-    const payloadErr = validateTypedPacketPayload(packetMeta, packetPayload);
-    if (payloadErr) error(1, 'INVALID_PACKET_PAYLOAD', payloadErr);
+  if (packetMeta) {
+    const metaErr = validatePacketMetaInvariants(packetMeta);
+    if (metaErr) error(1, 'INVALID_PACKET_META', metaErr);
+    if (packetPayload) {
+      const payloadErr = validateTypedPacketPayload(packetMeta, packetPayload);
+      if (payloadErr) error(1, 'INVALID_PACKET_PAYLOAD', payloadErr);
+    }
   }
   for (const edge of edges) {
     if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {

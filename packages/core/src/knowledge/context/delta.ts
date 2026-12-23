@@ -62,18 +62,24 @@ export function applyRuneContextDelta(
       nodeMap.set(node.id, node);
     }
   }
-  // Upsert non-stub delta nodes (and payload added/updated nodes)
+  // Upsert non-stub delta nodes (and object entries in payload added/updated nodes for backwards compatibility)
   for (const node of deltaDoc.nodes) {
     if (stubIds.has(node.id)) continue;
     nodeMap.set(node.id, node);
   }
-  const addedNodes = (Array.isArray(payload.addedNodes) ? payload.addedNodes : []) as LoreContextNode[];
-  const updatedNodes = (Array.isArray(payload.updatedNodes) ? payload.updatedNodes : []) as LoreContextNode[];
-  for (const node of addedNodes) {
-    if (!stubIds.has(node.id)) nodeMap.set(node.id, node);
+  const addedNodes = Array.isArray(payload.addedNodes) ? payload.addedNodes : [];
+  const updatedNodes = Array.isArray(payload.updatedNodes) ? payload.updatedNodes : [];
+  for (const entry of addedNodes) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as LoreContextNode).id === 'string') {
+      const node = entry as LoreContextNode;
+      if (!stubIds.has(node.id)) nodeMap.set(node.id, node);
+    }
   }
-  for (const node of updatedNodes) {
-    if (!stubIds.has(node.id)) nodeMap.set(node.id, node);
+  for (const entry of updatedNodes) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as LoreContextNode).id === 'string') {
+      const node = entry as LoreContextNode;
+      if (!stubIds.has(node.id)) nodeMap.set(node.id, node);
+    }
   }
 
   const nextNodes = Array.from(nodeMap.values()).sort((a, b) => compareCodeUnit(a.id, b.id));
@@ -89,35 +95,47 @@ export function applyRuneContextDelta(
   for (const edge of deltaDoc.edges) {
     edgeMap.set(edge.id, edge);
   }
-  const addedEdges = (Array.isArray(payload.addedEdges) ? payload.addedEdges : []) as LoreContextEdge[];
-  for (const edge of addedEdges) {
-    edgeMap.set(edge.id, edge);
+  const addedEdges = Array.isArray(payload.addedEdges) ? payload.addedEdges : [];
+  for (const entry of addedEdges) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as LoreContextEdge).id === 'string') {
+      const edge = entry as LoreContextEdge;
+      edgeMap.set(edge.id, edge);
+    }
   }
   const nextEdges = Array.from(edgeMap.values())
     .filter((e) => validNodeIds.has(e.source) && validNodeIds.has(e.target))
     .sort((a, b) => compareCodeUnit(a.id, b.id));
 
-  // Passages: apply removed/added/updated preserving passageOrder when present
-  const removedPassageIds = new Set(
-    (Array.isArray(payload.removedPassageIds) ? payload.removedPassageIds : []) as string[],
-  );
-  const passageMap = new Map<string, RunePacketPassageItem>();
-  for (const p of readPassageList(baseDoc)) {
-    if (!removedPassageIds.has(p.passageId)) {
+  // Passages: if delta omits all passage diff fields, preserve baseDoc passages verbatim
+  const hasPassageDiff =
+    Array.isArray(payload.addedPassages) ||
+    Array.isArray(payload.updatedPassages) ||
+    Array.isArray(payload.removedPassageIds) ||
+    Array.isArray(payload.passageOrder);
+  let nextPassages: RunePacketPassageItem[];
+  if (!hasPassageDiff) {
+    nextPassages = readPassageList(baseDoc);
+  } else {
+    const removedPassageIds = new Set(
+      (Array.isArray(payload.removedPassageIds) ? payload.removedPassageIds : []) as string[],
+    );
+    const passageMap = new Map<string, RunePacketPassageItem>();
+    for (const p of readPassageList(baseDoc)) {
+      if (!removedPassageIds.has(p.passageId)) {
+        passageMap.set(p.passageId, p);
+      }
+    }
+    for (const p of ((Array.isArray(payload.addedPassages) ? payload.addedPassages : []) as RunePacketPassageItem[])) {
       passageMap.set(p.passageId, p);
     }
+    for (const p of ((Array.isArray(payload.updatedPassages) ? payload.updatedPassages : []) as RunePacketPassageItem[])) {
+      passageMap.set(p.passageId, p);
+    }
+    const order = Array.isArray(payload.passageOrder) ? (payload.passageOrder as string[]) : null;
+    nextPassages = order
+      ? order.map((id) => passageMap.get(id)).filter((p): p is RunePacketPassageItem => p !== undefined)
+      : Array.from(passageMap.values());
   }
-  for (const p of ((Array.isArray(payload.addedPassages) ? payload.addedPassages : []) as RunePacketPassageItem[])) {
-    passageMap.set(p.passageId, p);
-  }
-  for (const p of ((Array.isArray(payload.updatedPassages) ? payload.updatedPassages : []) as RunePacketPassageItem[])) {
-    passageMap.set(p.passageId, p);
-  }
-
-  const order = Array.isArray(payload.passageOrder) ? (payload.passageOrder as string[]) : null;
-  const nextPassages: RunePacketPassageItem[] = order
-    ? order.map((id) => passageMap.get(id)).filter((p): p is RunePacketPassageItem => p !== undefined)
-    : Array.from(passageMap.values());
 
   const nextPayload: Record<string, unknown> = {
     passages: nextPassages.map((p) => ({
@@ -132,8 +150,16 @@ export function applyRuneContextDelta(
   if (typeof payload.note === 'string' && payload.note) nextPayload.note = payload.note;
 
   const targetMetaRaw = payload.targetMeta as RunePacketMeta | undefined;
-  if (targetMetaRaw && targetMetaRaw.truncated) {
-    nextPayload.truncationNotice = `clipped to maxTokens=${targetMetaRaw.maxTokens}`;
+  const targetTokensOut =
+    typeof payload.targetTokensOut === 'number' && Number.isInteger(payload.targetTokensOut) && payload.targetTokensOut >= 0
+      ? payload.targetTokensOut
+      : targetMetaRaw?.tokensOut ?? deltaMeta.tokensOut;
+  const targetTruncated =
+    typeof payload.targetTruncated === 'boolean'
+      ? payload.targetTruncated
+      : Boolean(targetMetaRaw?.truncated);
+  if (targetTruncated) {
+    nextPayload.truncationNotice = `clipped to maxTokens=${targetMetaRaw?.maxTokens ?? deltaMeta.maxTokens}`;
   }
 
   const toRevision = deltaMeta.toRevision ?? deltaMeta.contextRevision;
@@ -153,6 +179,9 @@ export function applyRuneContextDelta(
         contentHash: snapshotHash,
         canonMutationAllowed: false,
         sourceIds: [...new Set(nextPassages.map((p) => p.passageId))].sort(compareCodeUnit),
+        tokensOut: targetTokensOut,
+        estimatedTokens: targetTokensOut,
+        truncated: targetTruncated,
       };
   delete (nextMeta as { fromRevision?: number }).fromRevision;
   delete (nextMeta as { toRevision?: number }).toRevision;

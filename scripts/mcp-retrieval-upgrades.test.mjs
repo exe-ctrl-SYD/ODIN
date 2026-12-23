@@ -1161,3 +1161,279 @@ test('M3 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for Proposal
   const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
   assert.equal(outC, outTr, 'M3 Proposal/Delta packets must be byte-identical across C and tr_TR.UTF-8');
 });
+
+test('Pre-Merge Polish Fixes 1-6: compact @PACKET_META, sentence prefix trim, content-body hash, dual proposal intake + targetNuid guard, slim delta & unconditional parser invariants', async () => {
+  // Fix 6: parser rejects meta invariants even WITHOUT @PACKET_PAYLOAD (legacy packets without @PACKET_META stay valid)
+  const noPayloadBadEst = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"canonMutationAllowed":false,"epistemicAuthority":"canon","estimatedTokens":99,"maxTokens":150,"packetType":"context","producer":"odin_muninn","tokensOut":90,"truncated":true}',
+  ].join('\n');
+  assert.equal(parseRuneContext(noPayloadBadEst).valid, false, 'Must reject estimatedTokens !== tokensOut without payload');
+  assert.ok(parseRuneContext(noPayloadBadEst).diagnostics.some((d) => d.code === 'INVALID_PACKET_META'));
+
+  const noPayloadOverBudget = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"canonMutationAllowed":false,"maxTokens":64,"packetType":"context","tokensOut":70,"truncated":true}',
+  ].join('\n');
+  assert.equal(parseRuneContext(noPayloadOverBudget).valid, false, 'Must reject tokensOut > maxTokens without payload');
+
+  const noPayloadBadAuth = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"canonMutationAllowed":false,"epistemicAuthority":"canon","estimatedTokens":90,"maxTokens":150,"packetType":"reasoning","producer":"odin_muninn","tokensOut":90,"truncated":true}',
+  ].join('\n');
+  assert.equal(parseRuneContext(noPayloadBadAuth).valid, false, 'Must reject mismatched packetType/epistemicAuthority without payload');
+
+  const legacyNoMeta = '@RUNE_CONTEXT 1\n@NODE {"canonicalFacts":{},"id":"N-LEG","label":"Legacy","tags":[],"type":"Asset","utilities":{}}';
+  assert.equal(parseRuneContext(legacyNoMeta).valid, true, 'Legacy packet without @PACKET_META must stay valid');
+
+  const dir = makeTempDir('odin-polish-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    // Create ~2,950-char multi-sentence passage + focal & neighbor nodes
+    const longSentence = 'Turbine intake pressure remained steady at 42.5 psi during inspection cycle. ';
+    const longPassage = longSentence.repeat(Math.ceil(2950 / longSentence.length)).slice(0, 2950).replace(/[^.]*$/, '').trim();
+    assert.ok(longPassage.length >= 2850, `Expected ~2950 chars, got ${longPassage.length}`);
+
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-MAIN', title: 'Main Turbine', sig: 'FAC', type: 'FAC', tags: ['asset'], fields: { status: 'nominal' }, content: 'Main Turbine nominal.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-AUX', title: 'Aux Pump', sig: 'FAC', type: 'FAC', tags: ['asset'], fields: { status: 'standby' }, content: 'Aux Pump standby.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-COOL', title: 'Cooler Loop', sig: 'FAC', type: 'FAC', tags: ['asset'], fields: { status: 'active' }, content: 'Cooler Loop active.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-LONG',
+        title: 'Long Inspection Report',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'long-report.md', source_start: 0 },
+        content: longPassage,
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-SEAL',
+        title: 'Sealed Core',
+        sig: 'FAC',
+        type: 'FAC',
+        boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+        content: 'SEALED_TARGET_CANARY',
+      },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: { id: 'L-MA', sourceNuid: 'ENT-MAIN', targetNuid: 'ENT-AUX', relationshipType: 'feeds', direction: 'forward', axis: 'causal' },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: { id: 'L-MC', sourceNuid: 'ENT-MAIN', targetNuid: 'ENT-COOL', relationshipType: 'uses', direction: 'forward', axis: 'causal' },
+    });
+    session.persistVault();
+
+    // Fix 1: compact @PACKET_META preserved & valid at maxTokens 64 and 150 across context, reasoning, gap, and proposal (<300)
+    const ctxBase = await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'ENT-MAIN', maxTokens: 1600 }, 1);
+    const baseDigest = ctxBase.structuredContent.packetMeta.contentHash;
+    for (const budget of [64, 150]) {
+      for (const pt of ['context', 'reasoning', 'gap']) {
+        const res = await callTool(mcp, 'odin_muninn', {
+          action: 'context',
+          packetType: pt,
+          query: 'turbine intake pressure',
+          maxTokens: budget,
+        }, 10 + budget + pt.length);
+        const txt = res.content[0].text;
+        const sc = res.structuredContent;
+        assert.ok(txt.includes('@PACKET_META '), `${pt}@${budget} must preserve @PACKET_META line`);
+        assert.ok(sc.tokensOut <= budget, `${pt}@${budget}: tokensOut=${sc.tokensOut}`);
+        assert.ok(txt.length <= budget * 4, `${pt}@${budget}: chars=${txt.length}`);
+        const parsed = parseRuneContext(txt);
+        assert.equal(parsed.valid, true, `${pt}@${budget}: ${JSON.stringify(parsed.diagnostics)}`);
+        assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt, `${pt}@${budget} round-trip`);
+      }
+      const propRes = await callTool(mcp, 'odin_muninn', {
+        action: 'stage_proposal',
+        proposal: {
+          origin: 'agent:tight',
+          parentEnvelopeDigest: baseDigest,
+          targetScope: 'ENT-MAIN',
+          candidates: [{ id: 'c1', targetNuid: 'ENT-MAIN', claim: 'Steady.', evidenceRefs: ['PSG-LONG'] }],
+          riskFlags: [],
+        },
+        maxTokens: budget,
+      }, 200 + budget);
+      const pTxt = propRes.content[0].text;
+      assert.ok(pTxt.includes('@PACKET_META '), `proposal@${budget} must preserve @PACKET_META line`);
+      assert.ok(propRes.structuredContent.tokensOut <= budget, `proposal@${budget}`);
+      assert.ok(pTxt.length <= budget * 4, `proposal@${budget} chars`);
+      const pParsed = parseRuneContext(pTxt);
+      assert.equal(pParsed.valid, true, `proposal@${budget}: ${JSON.stringify(pParsed.diagnostics)}`);
+      assert.equal(serializeRuneContext(pParsed.document, { header: '@RUNE_CONTEXT' }), pTxt);
+    }
+
+    // Fix 2: ~2,950-char passage at maxTokens=1200 keeps a clean sentence/line-bounded prefix (never empty!)
+    const longRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'turbine intake pressure steady',
+      maxTokens: 1200,
+    }, 30);
+    const longSc = longRes.structuredContent;
+    const longTxt = longRes.content[0].text;
+    assert.ok(longSc.passages.length >= 1, 'Top passage must keep a clean prefix instead of dropping to []');
+    const keptText = longSc.passages[0].text;
+    assert.ok(keptText.length < longPassage.length, 'Prefix must be shorter than full passage');
+    assert.ok(/[.!?\n]$/.test(keptText), `Prefix must end on sentence/line boundary, got: ...${keptText.slice(-24)}`);
+    assert.equal(longSc.truncated, true);
+    assert.ok(longSc.tokensOut <= 1200);
+    assert.ok(longTxt.length <= 4800);
+    assert.equal(parseRuneContext(longTxt).valid, true);
+
+    // Fix 3: 1-char same-length passage mutation AND 1-fact node edit change contentHash deterministically
+    const hashP1 = (await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'PSG-LONG', maxTokens: 2000 }, 40)).structuredContent.packetMeta.contentHash;
+    const flippedPassage = `${longPassage.slice(0, -2)}${longPassage.slice(-2, -1) === 'e' ? 'a' : 'e'}.`;
+    assert.equal(flippedPassage.length, longPassage.length, 'Same-length 1-char mutation');
+    engine.commands.card.update({ actor: 'creator:tester', nuid: 'PSG-LONG', patch: { content: flippedPassage } });
+    const hashP2 = (await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'PSG-LONG', maxTokens: 2000 }, 41)).structuredContent.packetMeta.contentHash;
+    assert.notEqual(hashP1, hashP2, '1-char same-length passage edit must change contentHash');
+
+    const ctxN1 = await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'ENT-MAIN', maxTokens: 1600 }, 42);
+    const n1Hash = ctxN1.structuredContent.packetMeta.contentHash;
+    const n1Rev = ctxN1.structuredContent.packetMeta.contextRevision;
+    engine.commands.card.update({ actor: 'creator:tester', nuid: 'ENT-MAIN', patch: { fields: { status: 'degraded' } } });
+    const ctxN2 = await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'ENT-MAIN', maxTokens: 1600 }, 43);
+    const n2Hash = ctxN2.structuredContent.packetMeta.contentHash;
+    assert.notEqual(n1Hash, n2Hash, '1-field node edit must change contentHash');
+
+    // Fix 4: Fail-closed targetNuid check + dual @RUNE_CONTEXT text proposal intake + session persistence note
+    const badTarget = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: {
+        origin: 'agent:check',
+        parentEnvelopeDigest: n2Hash,
+        targetScope: 'ENT-NOPE',
+        candidates: [{ id: 'c1', targetNuid: 'ENT-NOPE', claim: 'Check.', evidenceRefs: ['PSG-LONG'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 50);
+    assert.equal(badTarget.structuredContent.ok, false);
+    assert.equal(badTarget.structuredContent.stagedInShadow, false);
+    assert.ok(badTarget.structuredContent.rejectReasons.includes('nonexistent_or_sealed_target_nuid:ENT-NOPE'));
+
+    const sealedTarget = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'player:ext',
+      asRole: 'player',
+      proposal: {
+        origin: 'agent:check',
+        parentEnvelopeDigest: n2Hash,
+        targetScope: 'ENT-SEAL',
+        candidates: [{ id: 'c2', targetNuid: 'ENT-SEAL', claim: 'Peek.', evidenceRefs: ['PSG-LONG'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 51);
+    assert.equal(sealedTarget.structuredContent.ok, false);
+    assert.ok(sealedTarget.structuredContent.rejectReasons.includes('nonexistent_or_sealed_target_nuid:ENT-SEAL'));
+
+    // Valid serialized @RUNE_CONTEXT 1 Proposal text accepted & staged session-memory-only
+    const textProposal = serializeRuneContext({
+      version: LORE_CONTEXT_VERSION,
+      nodes: [],
+      edges: [],
+      simulationState: null,
+      activeEvent: null,
+      memoryReferences: [],
+      packetMeta: {
+        packetType: 'proposal',
+        deliveryMode: 'full',
+        epistemicAuthority: 'unverified_proposal',
+        canonMutationAllowed: false,
+        contextRevision: ctxN2.structuredContent.packetMeta.contextRevision,
+        contentHash: '0123456789abcdef',
+        producer: 'agent:text-intake',
+        sourceIds: ['PSG-LONG'],
+        boundaryState: 'open',
+        epistemicPermMilli: 800,
+        causalPermMilli: 0,
+        tokensIn: 5,
+        tokensOut: 100,
+        estimatedTokens: 100,
+        maxTokens: 1200,
+        truncated: false,
+      },
+      packetPayload: {
+        candidates: [{ evidenceRefs: ['PSG-LONG'], id: 'ct1', targetNuid: 'ENT-MAIN', claim: 'Verified via text.' }],
+        commitOpsCount: 0,
+        origin: 'agent:text-intake',
+        parentEnvelopeDigest: n2Hash,
+        riskFlags: [],
+        targetScope: 'ENT-MAIN',
+      },
+    }, { header: '@RUNE_CONTEXT' });
+    const textPropRes = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: textProposal,
+      maxTokens: 1200,
+    }, 52);
+    assert.equal(textPropRes.structuredContent.ok, true);
+    assert.equal(textPropRes.structuredContent.stagedInShadow, true);
+    assert.equal(textPropRes.structuredContent.commitOpsCount, 0);
+    assert.equal(textPropRes.structuredContent.stagingPersistence, 'session_memory_only');
+    assert.equal(textPropRes.structuredContent.stagingCap, 32);
+
+    const badTextProp = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: '@RUNE_CONTEXT 1\n@PACKET_META {"broken":true}',
+      maxTokens: 1200,
+    }, 53);
+    assert.equal(badTextProp.structuredContent.ok, false);
+    assert.equal(badTextProp.structuredContent.stagedInShadow, false);
+
+    // Fix 5: Slim Delta payload (no full targetMeta) is STRICTLY smaller than full Context on a 1-field edit
+    const slimDelta = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-MAIN',
+      deliveryMode: 'delta',
+      fromRevision: n1Rev,
+      maxTokens: 1600,
+    }, 60);
+    assert.equal(slimDelta.structuredContent.deliveryMode, 'delta');
+    assert.equal(slimDelta.structuredContent.noveltyCoolingApplied, false);
+    const deltaDoc = parseRuneContext(slimDelta.content[0].text).document;
+    assert.equal(deltaDoc.packetPayload.targetMeta, undefined, 'Delta must not embed full targetMeta');
+    assert.ok(
+      slimDelta.content[0].text.length < ctxN2.content[0].text.length,
+      `Slim delta (${slimDelta.content[0].text.length} ch) must be smaller than full Context (${ctxN2.content[0].text.length} ch)`,
+    );
+    const rebuiltFromSlim = serializeRuneContext(
+      applyRuneContextDelta(parseRuneContext(ctxN1.content[0].text).document, deltaDoc),
+      { header: '@RUNE_CONTEXT' },
+    );
+    assert.equal(rebuiltFromSlim, ctxN2.content[0].text, 'Slim delta reconstruction must match full Context(r2) byte-for-byte');
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

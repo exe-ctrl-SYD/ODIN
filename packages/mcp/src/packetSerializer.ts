@@ -9,6 +9,7 @@ import {
   compareCodeUnit,
   extractClaimsFromPassages,
   filterCardForObserver,
+  parseRuneContext,
   serializeRuneContext,
   type BoundaryState,
   type CoreCardRecord,
@@ -342,6 +343,20 @@ function filterEdgesForNodes(
   return edges.filter((e) => ids.has(e.source) && ids.has(e.target));
 }
 
+function canonicalizeForHash(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = Object.create(null);
+    const keys = Object.keys(value as Record<string, unknown>).sort(compareCodeUnit);
+    for (const k of keys) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) out[k] = canonicalizeForHash(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 function buildStableContentHash(
   packetType: PacketType,
   epistemicAuthority: EpistemicAuthority,
@@ -354,15 +369,33 @@ function buildStableContentHash(
   truncated: boolean,
   customPayload?: Readonly<Record<string, unknown>>,
 ): string {
-  const sortedNodeIds = [...nodes].map((n) => n.id).sort(compareCodeUnit);
-  const sortedEdgeIds = [...edges].map((e) => e.id).sort(compareCodeUnit);
-  const passageSig = passages.map((p) => `${p.passageId}:${p.sourceStart ?? ''}:${p.text.length}`);
+  const sortedNodeSigs = [...nodes]
+    .sort((a, b) => compareCodeUnit(a.id, b.id))
+    .map((n) => [
+      n.id,
+      n.label,
+      n.type,
+      n.zoom ?? null,
+      canonicalizeForHash(n.canonicalFacts),
+      [...n.tags].sort(compareCodeUnit),
+      n.boundary ? canonicalizeForHash(n.boundary) : null,
+      n.kinetics ? canonicalizeForHash(n.kinetics) : null,
+    ]);
+  const sortedEdgeSigs = [...edges]
+    .sort((a, b) => compareCodeUnit(a.id, b.id))
+    .map((e) => [e.id, e.source, e.relation, e.target, e.direction, e.axis ?? '']);
+  const passageSig = passages.map((p) => [
+    p.passageId,
+    p.sourceStart ?? null,
+    p.sourceTitle ?? null,
+    fnv1a64Hex(p.text),
+  ]);
   const material = JSON.stringify({
     b: boundaryState,
-    ...(customPayload !== undefined ? { cp: fnv1a64Hex(JSON.stringify(customPayload)) } : {}),
-    e: sortedEdgeIds,
+    ...(customPayload !== undefined ? { cp: fnv1a64Hex(JSON.stringify(canonicalizeForHash(customPayload))) } : {}),
+    e: sortedEdgeSigs,
     ea: epistemicAuthority,
-    n: sortedNodeIds,
+    n: sortedNodeSigs,
     p: passageSig,
     pr: producer,
     pt: packetType,
@@ -370,6 +403,42 @@ function buildStableContentHash(
     t: truncated,
   });
   return fnv1a64Hex(material);
+}
+
+/**
+ * Single-pass helper that trims a passage to the longest clean sentence- or line-boundary
+ * prefix within `maxChars` (skipping decimal points inside numbers).
+ */
+function trimPassageToSentenceOrLineBoundary(text: string, maxChars: number): string {
+  const limit = Math.min(text.length, Math.max(0, Math.trunc(maxChars)));
+  if (limit <= 0) return '';
+  if (limit >= text.length) return text;
+
+  let bestSentenceOrLine = -1;
+  let bestSpace = -1;
+  for (let i = limit - 1; i >= 0; i -= 1) {
+    const ch = text.charCodeAt(i);
+    if (bestSentenceOrLine < 0) {
+      if (ch === 10) {
+        bestSentenceOrLine = i;
+      } else if (ch === 46 || ch === 33 || ch === 63) {
+        const prev = i > 0 ? text.charCodeAt(i - 1) : 0;
+        const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 32;
+        const isDecimal = ch === 46 && prev >= 48 && prev <= 57 && next >= 48 && next <= 57;
+        const nextIsBoundary = next === 32 || next === 9 || next === 10 || next === 13 || i + 1 === limit;
+        if (!isDecimal && nextIsBoundary) {
+          bestSentenceOrLine = i + 1;
+        }
+      }
+    }
+    if (bestSpace < 0 && (ch === 32 || ch === 9 || ch === 10 || ch === 13)) {
+      bestSpace = i;
+    }
+    if (bestSentenceOrLine >= 0) break;
+  }
+
+  const cut = bestSentenceOrLine > 0 ? bestSentenceOrLine : (bestSpace > 0 ? bestSpace : limit);
+  return text.slice(0, cut).trimEnd();
 }
 
 const TRIM_ARRAY_KEYS = [
@@ -595,7 +664,8 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
       }
     }
   } else {
-    for (let pCount = allPassages.length; pCount >= 0; pCount -= 1) {
+    // 2a. Try whole passages with all nodes (pCount = len .. 1)
+    for (let pCount = allPassages.length; pCount >= 1; pCount -= 1) {
       const keptPassages = allPassages.slice(0, pCount);
       const attempt = settleCandidate(
         normalizedInput,
@@ -620,6 +690,110 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
           truncated: true,
         };
       }
+    }
+
+    // 2b. Prioritize the top passage over non-focal neighbor nodes:
+    //     try whole top passage with focalOnly, then binary-search longest sentence/line prefix.
+    if (allPassages.length > 0) {
+      const focalOnlyNodes = input.focalNodeId ? sortedNodes.slice(0, 1) : [];
+      const topPassage = allPassages[0];
+      const nodeCandidates: LoreContextNode[][] = focalOnlyNodes.length > 0
+        ? [focalOnlyNodes, []]
+        : [[]];
+
+      for (const candNodes of nodeCandidates) {
+        const wholeAttempt = settleCandidate(
+          normalizedInput,
+          tokensIn,
+          candNodes,
+          [],
+          [topPassage],
+          true,
+          true,
+        );
+        if (fitsHardBudget(wholeAttempt.text, maxTokens)) {
+          return {
+            text: wholeAttempt.text,
+            packetMeta: wholeAttempt.meta,
+            passages: [topPassage],
+            nodes: candNodes,
+            edges: [],
+            tokensIn,
+            tokensOut: wholeAttempt.tokensOut,
+            estimatedTokens: wholeAttempt.tokensOut,
+            maxTokens,
+            truncated: true,
+          };
+        }
+
+        // Binary-search longest clean sentence- or line-bounded prefix
+        let lo = 24;
+        let hi = topPassage.text.length - 1;
+        let bestPrefix: { text: string; meta: RunePacketMeta; tokensOut: number; passage: RunePacketPassageItem } | null = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const prefixText = trimPassageToSentenceOrLineBoundary(topPassage.text, mid);
+          if (!prefixText) {
+            lo = mid + 1;
+            continue;
+          }
+          const prefixPassage: RunePacketPassageItem = { ...topPassage, text: prefixText };
+          const attempt = settleCandidate(
+            normalizedInput,
+            tokensIn,
+            candNodes,
+            [],
+            [prefixPassage],
+            true,
+            true,
+          );
+          if (fitsHardBudget(attempt.text, maxTokens)) {
+            bestPrefix = { text: attempt.text, meta: attempt.meta, tokensOut: attempt.tokensOut, passage: prefixPassage };
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (bestPrefix) {
+          return {
+            text: bestPrefix.text,
+            packetMeta: bestPrefix.meta,
+            passages: [bestPrefix.passage],
+            nodes: candNodes,
+            edges: [],
+            tokensIn,
+            tokensOut: bestPrefix.tokensOut,
+            estimatedTokens: bestPrefix.tokensOut,
+            maxTokens,
+            truncated: true,
+          };
+        }
+      }
+    }
+
+    // 2c. Fall back to empty passages[] with all nodes if no clean prefix fit
+    const emptyAttempt = settleCandidate(
+      normalizedInput,
+      tokensIn,
+      sortedNodes,
+      sortedEdges,
+      [],
+      true,
+      true,
+    );
+    if (fitsHardBudget(emptyAttempt.text, maxTokens)) {
+      return {
+        text: emptyAttempt.text,
+        packetMeta: emptyAttempt.meta,
+        passages: [],
+        nodes: sortedNodes,
+        edges: filterEdgesForNodes(sortedEdges, sortedNodes),
+        tokensIn,
+        tokensOut: emptyAttempt.tokensOut,
+        estimatedTokens: emptyAttempt.tokensOut,
+        maxTokens,
+        truncated: true,
+      };
     }
   }
 
@@ -665,65 +839,104 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     }
   }
 
-  // 5. Ultra-tight budget fallback (e.g. maxTokens=64 => 256 chars < @PACKET_META fixed key length).
-  // Emits minimal valid, byte-identically round-trippable @RUNE_CONTEXT 1 while returning full packetMeta in structuredContent.
-  const shadowDoc: LoreContextDocument = {
-    version: LORE_CONTEXT_VERSION,
-    nodes: [],
-    edges: [],
-    simulationState: null,
-    activeEvent: null,
-    memoryReferences: [],
-    shadowBlock: {
-      purpose: 'budget',
-      systemNote: `maxTokens=${maxTokens}`,
-      fields: { truncated: 'true' },
-    },
-  };
-  let minimalText = serializeRuneContext(shadowDoc, { header: '@RUNE_CONTEXT' });
-  if (!fitsHardBudget(minimalText, maxTokens)) {
-    minimalText = `@RUNE_CONTEXT ${LORE_CONTEXT_VERSION}`;
+  // 5. Ultra-tight budget fallback: preserve compact valid @PACKET_META on ALL packet types
+  //    (tier_b 8-key ~89-94 tok for maxTokens=150 / proposal <300; tier_c 5-key ~55-57 tok for maxTokens=64).
+  const baseHash = buildStableContentHash(
+    input.packetType,
+    input.epistemicAuthority,
+    normalizedProducer,
+    input.contextRevision,
+    input.boundaryState,
+    [],
+    [],
+    [],
+    true,
+  );
+  for (const tier of ['tier_b', 'tier_c'] as const) {
+    let tokensOut = 0;
+    let text = '';
+    let compactMeta: RunePacketMeta = {
+      packetType: input.packetType,
+      deliveryMode: 'full',
+      epistemicAuthority: input.epistemicAuthority,
+      canonMutationAllowed: false,
+      contextRevision: input.contextRevision,
+      contentHash: baseHash,
+      producer: normalizedProducer,
+      sourceIds: [],
+      boundaryState: input.boundaryState,
+      epistemicPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.epistemicPermMilli))),
+      causalPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.causalPermMilli))),
+      ...(input.summaryDigest !== undefined ? { summaryDigest: input.summaryDigest } : {}),
+      tokensIn,
+      tokensOut: 0,
+      estimatedTokens: 0,
+      maxTokens,
+      truncated: true,
+      wireCompact: tier,
+    };
+    for (let pass = 0; pass < 4; pass += 1) {
+      compactMeta = { ...compactMeta, tokensOut, estimatedTokens: tokensOut };
+      const compactDoc: LoreContextDocument = {
+        version: LORE_CONTEXT_VERSION,
+        nodes: [],
+        edges: [],
+        simulationState: null,
+        activeEvent: null,
+        memoryReferences: [],
+        packetMeta: compactMeta,
+      };
+      text = serializeRuneContext(compactDoc, { header: '@RUNE_CONTEXT' });
+      const measured = estimateTokenCount(text);
+      if (measured === tokensOut) break;
+      tokensOut = measured;
+    }
+    if (fitsHardBudget(text, maxTokens)) {
+      return {
+        text,
+        packetMeta: compactMeta,
+        passages: [],
+        nodes: [],
+        edges: [],
+        tokensIn,
+        tokensOut,
+        estimatedTokens: tokensOut,
+        maxTokens,
+        truncated: true,
+      };
+    }
   }
-  const minimalTokensOut = estimateTokenCount(minimalText);
-  const minimalMeta: RunePacketMeta = {
-    packetType: input.packetType,
-    deliveryMode: 'full',
-    epistemicAuthority: input.epistemicAuthority,
-    canonMutationAllowed: false,
-    contextRevision: input.contextRevision,
-    contentHash: buildStableContentHash(
-      input.packetType,
-      input.epistemicAuthority,
-      normalizedProducer,
-      input.contextRevision,
-      input.boundaryState,
-      [],
-      [],
-      [],
-      true,
-    ),
-    producer: normalizedProducer,
-    sourceIds: [],
-    boundaryState: input.boundaryState,
-    epistemicPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.epistemicPermMilli))),
-    causalPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.causalPermMilli))),
-    ...(input.summaryDigest !== undefined ? { summaryDigest: input.summaryDigest } : {}),
-    tokensIn,
-    tokensOut: minimalTokensOut,
-    estimatedTokens: minimalTokensOut,
-    maxTokens,
-    truncated: true,
-  };
 
+  // Absolute floor for impossibly small budgets (< ~55 tokens)
+  const floorText = `@RUNE_CONTEXT ${LORE_CONTEXT_VERSION}`;
+  const floorTokensOut = estimateTokenCount(floorText);
   return {
-    text: minimalText,
-    packetMeta: minimalMeta,
+    text: floorText,
+    packetMeta: {
+      packetType: input.packetType,
+      deliveryMode: 'full',
+      epistemicAuthority: input.epistemicAuthority,
+      canonMutationAllowed: false,
+      contextRevision: input.contextRevision,
+      contentHash: baseHash,
+      producer: normalizedProducer,
+      sourceIds: [],
+      boundaryState: input.boundaryState,
+      epistemicPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.epistemicPermMilli))),
+      causalPermMilli: Math.max(0, Math.min(1000, Math.trunc(input.causalPermMilli))),
+      ...(input.summaryDigest !== undefined ? { summaryDigest: input.summaryDigest } : {}),
+      tokensIn,
+      tokensOut: floorTokensOut,
+      estimatedTokens: floorTokensOut,
+      maxTokens,
+      truncated: true,
+    },
     passages: [],
     nodes: [],
     edges: [],
     tokensIn,
-    tokensOut: minimalTokensOut,
-    estimatedTokens: minimalTokensOut,
+    tokensOut: floorTokensOut,
+    estimatedTokens: floorTokensOut,
     maxTokens,
     truncated: true,
   };
@@ -758,13 +971,45 @@ export function evaluateAndStageProposal(
     readonly observer: string;
     readonly role: ObserverRole;
     readonly contextRevision: number;
-    readonly rawProposal: Readonly<Record<string, unknown>> | undefined;
+    readonly rawProposal: string | Readonly<Record<string, unknown>> | undefined;
     readonly maxTokens: number;
     readonly readCardBoxContent: (card: CoreCardRecord) => string;
   },
 ): ProposalStageResult {
   const maxTokens = Math.max(64, Math.trunc(opts.maxTokens));
-  const raw = opts.rawProposal ?? {};
+  let raw: Readonly<Record<string, unknown>> = {};
+  if (typeof opts.rawProposal === 'string') {
+    const parsed = parseRuneContext(opts.rawProposal);
+    if (
+      !parsed.valid ||
+      parsed.mode !== 'context' ||
+      parsed.document.packetMeta?.packetType !== 'proposal' ||
+      !parsed.document.packetPayload
+    ) {
+      const reasons = parsed.diagnostics.length > 0
+        ? parsed.diagnostics.map((d) => `invalid_proposal_rune_context:${d.code}`)
+        : ['invalid_proposal_rune_context:expected_proposal_packet'];
+      const rejectText = `[Immune Gate Rejected] commitOpsCount=0 stagedInShadow=false reasons=${reasons.join(', ')}`;
+      const tokensOut = estimateTokenCount(rejectText);
+      return {
+        ok: false,
+        status: 'rejected',
+        stagedInShadow: false,
+        commitOpsCount: 0,
+        rejectReasons: reasons,
+        quarantineReasons: [],
+        text: rejectText,
+        tokensIn: estimateTokenCount(opts.rawProposal.slice(0, 400)),
+        tokensOut,
+        estimatedTokens: tokensOut,
+        maxTokens,
+        truncated: false,
+      };
+    }
+    raw = parsed.document.packetPayload;
+  } else if (opts.rawProposal && typeof opts.rawProposal === 'object') {
+    raw = opts.rawProposal;
+  }
   const origin = typeof raw.origin === 'string' ? raw.origin.trim() : '';
   const parentEnvelopeDigest = typeof raw.parentEnvelopeDigest === 'string' ? raw.parentEnvelopeDigest.trim() : '';
   const targetScope = typeof raw.targetScope === 'string' ? raw.targetScope.trim() : '';
@@ -822,9 +1067,18 @@ export function evaluateAndStageProposal(
           rejectReasons.push(`nonexistent_or_sealed_evidence_ref:${ref}`);
         }
       }
+      // Fail-closed targetNuid existence & Heimdall seal check (BEFORE shadowBlock)
+      const tNuidRaw = typeof cr.targetNuid === 'string' ? cr.targetNuid.trim() : '';
+      if (tNuidRaw) {
+        const rawTarget = world.cards.get(tNuidRaw);
+        const targetMasked = applyHeimdallRoleMask(world, rawTarget, opts.observer, opts.role);
+        if (!targetMasked) {
+          rejectReasons.push(`nonexistent_or_sealed_target_nuid:${tNuidRaw}`);
+        }
+      }
       candidates.push({
         ...(typeof cr.id === 'string' ? { id: cr.id } : {}),
-        ...(typeof cr.targetNuid === 'string' ? { targetNuid: cr.targetNuid } : {}),
+        ...(tNuidRaw ? { targetNuid: tNuidRaw } : {}),
         ...(typeof cr.field === 'string' ? { field: cr.field } : {}),
         ...(typeof cr.proposedValue === 'string' ? { proposedValue: cr.proposedValue } : {}),
         ...(typeof cr.claim === 'string' ? { claim: cr.claim } : {}),
@@ -946,8 +1200,8 @@ export function evaluateAndStageProposal(
   const shadowBlock: LoreShadowBlock = {
     purpose: 'proposal_staging',
     systemNote: status === 'quarantined'
-      ? 'Quarantined in shadowBlock awaiting explicit writer review; commitOpsCount=0.'
-      : 'Staged in shadowBlock awaiting explicit writer review; commitOpsCount=0.',
+      ? 'Quarantined in session-memory shadowBlock (cap 32, non-persistent across restarts); commitOpsCount=0.'
+      : 'Staged in session-memory shadowBlock (cap 32, non-persistent across restarts); commitOpsCount=0.',
     fields: {
       commitOpsCount: '0',
       origin,
@@ -1098,21 +1352,26 @@ export function buildRuneContextDeltaPacket(
   const passageOrder = targetPassagesRaw.map((p) => p.passageId);
 
   const wireNodes = [...addedNodes, ...updatedNodes, ...stubWireNodes].sort((a, b) => compareCodeUnit(a.id, b.id));
+  const passagesChanged =
+    addedPassages.length > 0 ||
+    updatedPassages.length > 0 ||
+    removedPassageIds.length > 0 ||
+    JSON.stringify(basePassagesRaw.map((p) => p.passageId)) !== JSON.stringify(passageOrder);
   const payload: Record<string, unknown> = {
-    addedEdges,
-    addedNodes,
-    addedPassages,
+    addedEdges: addedEdges.map((e) => e.id),
+    addedNodes: addedNodes.map((n) => n.id),
     endpointStubs,
     fromRevision,
-    passageOrder,
     removedEdgeIds,
     removedNodeIds,
-    removedPassageIds,
     snapshotHash: targetMeta.contentHash,
-    targetMeta,
+    targetTokensOut: targetMeta.tokensOut,
     toRevision,
-    updatedNodes,
-    updatedPassages,
+    updatedNodes: updatedNodes.map((n) => n.id),
+    ...(targetMeta.truncated ? { targetTruncated: true } : {}),
+    ...(passagesChanged
+      ? { addedPassages, passageOrder, removedPassageIds, updatedPassages }
+      : {}),
   };
   if (typeof targetDoc.packetPayload?.query === 'string') payload.query = targetDoc.packetPayload.query;
   if (typeof targetDoc.packetPayload?.focalTitle === 'string') payload.focalTitle = targetDoc.packetPayload.focalTitle;

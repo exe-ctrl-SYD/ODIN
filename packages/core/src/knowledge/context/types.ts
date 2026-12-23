@@ -97,6 +97,8 @@ export interface RunePacketMeta {
   estimatedTokens: number;
   maxTokens: number;
   truncated: boolean;
+  /** Internal non-wire hint for compact ultra-tight budget serialization (`tier_b` 8-key or `tier_c` 5-key). */
+  wireCompact?: 'tier_b' | 'tier_c';
 }
 
 export interface RunePacketPassageItem {
@@ -191,10 +193,10 @@ export interface RuneDeltaPacketPayload {
   fromRevision: number;
   toRevision: number;
   snapshotHash: string;
-  addedNodes: readonly LoreContextNode[];
-  updatedNodes: readonly LoreContextNode[];
+  addedNodes: readonly (string | LoreContextNode)[];
+  updatedNodes: readonly (string | LoreContextNode)[];
   removedNodeIds: readonly string[];
-  addedEdges: readonly LoreContextEdge[];
+  addedEdges: readonly (string | LoreContextEdge)[];
   removedEdgeIds: readonly string[];
   endpointStubs: readonly RuneDeltaEndpointStub[];
   addedPassages?: readonly RunePacketPassageItem[];
@@ -202,6 +204,8 @@ export interface RuneDeltaPacketPayload {
   removedPassageIds?: readonly string[];
   passageOrder?: readonly string[];
   targetMeta?: RunePacketMeta;
+  targetTokensOut?: number;
+  targetTruncated?: boolean;
   query?: string;
   focalTitle?: string;
   note?: string;
