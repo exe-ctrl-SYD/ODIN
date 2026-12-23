@@ -105,6 +105,7 @@ export interface RunePacketPassageItem {
   passageId: string;
   sourceTitle: string | null;
   sourceStart: number | null;
+  sourceEnd?: number | null;
   text: string;
 }
 

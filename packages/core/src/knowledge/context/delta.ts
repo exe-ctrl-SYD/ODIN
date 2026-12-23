@@ -19,6 +19,7 @@ function readPassageList(doc: LoreContextDocument): RunePacketPassageItem[] {
     typeof p === 'object' && p !== null && typeof (p as RunePacketPassageItem).passageId === 'string'
   )).map((p) => ({
     passageId: p.passageId,
+    sourceEnd: p.sourceEnd ?? null,
     sourceStart: p.sourceStart ?? null,
     sourceTitle: p.sourceTitle ?? null,
     text: String(p.text ?? ''),
@@ -126,10 +127,22 @@ export function applyRuneContextDelta(
       }
     }
     for (const p of ((Array.isArray(payload.addedPassages) ? payload.addedPassages : []) as RunePacketPassageItem[])) {
-      passageMap.set(p.passageId, p);
+      passageMap.set(p.passageId, {
+        passageId: p.passageId,
+        sourceEnd: p.sourceEnd ?? null,
+        sourceStart: p.sourceStart ?? null,
+        sourceTitle: p.sourceTitle ?? null,
+        text: String(p.text ?? ''),
+      });
     }
     for (const p of ((Array.isArray(payload.updatedPassages) ? payload.updatedPassages : []) as RunePacketPassageItem[])) {
-      passageMap.set(p.passageId, p);
+      passageMap.set(p.passageId, {
+        passageId: p.passageId,
+        sourceEnd: p.sourceEnd ?? null,
+        sourceStart: p.sourceStart ?? null,
+        sourceTitle: p.sourceTitle ?? null,
+        text: String(p.text ?? ''),
+      });
     }
     const order = Array.isArray(payload.passageOrder) ? (payload.passageOrder as string[]) : null;
     nextPassages = order
@@ -140,6 +153,7 @@ export function applyRuneContextDelta(
   const nextPayload: Record<string, unknown> = {
     passages: nextPassages.map((p) => ({
       passageId: p.passageId,
+      sourceEnd: p.sourceEnd ?? null,
       sourceStart: p.sourceStart,
       sourceTitle: p.sourceTitle,
       text: p.text,

@@ -763,6 +763,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             passageId: openMask.card.nuid,
             sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
             sourceStart: offset,
+            sourceEnd: offset + slice.length,
             text: slice,
           }],
           focalTitle: openMask.card.title,
@@ -1648,6 +1649,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         return null;
       };
+      const readSourceEnd = (c: CoreCardRecord): number | null => {
+        const direct = c.fields?.source_end;
+        if (typeof direct === 'number' && Number.isInteger(direct) && direct >= 0) return direct;
+        const span = c.fields?.source_span;
+        if (Array.isArray(span) && typeof span[1] === 'number' && Number.isInteger(span[1]) && span[1] >= 0) {
+          return span[1];
+        }
+        return null;
+      };
       const maxTokens = args.maxTokens ?? 1200;
       const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
       const scopeKey = `${eff.observer}|${eff.role}|${askedFocal}|${question}`;
@@ -2274,6 +2284,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           passageId: card.nuid,
           sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
           sourceStart: readSourceStart(card),
+          sourceEnd: readSourceEnd(card),
           text: body,
         });
       }

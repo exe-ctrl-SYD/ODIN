@@ -2289,3 +2289,477 @@ test('Bug 6.7: proposalShadowSidecar per-entry schema sanitization drops malform
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function buildMultiSectionSpecDoc() {
+  const markers = [
+    'SEC-01', 'SEC-1', 'SEC-05', 'SEC-09', 'SEC-13', 'SEC-17',
+    'SEC-170', 'SEC-21', 'SEC-25', 'SEC-29', 'SEC-33', 'SEC-37',
+  ];
+  const fillerSentence =
+    'Standard telemetry cadence remains nominal across all relay junctions during routine operational monitoring and calibration reviews. ';
+  // ~7.2 KB per section * 12 sections ≈ ~87 KB
+  const filler = fillerSentence.repeat(55);
+  const sections = markers.map((marker, idx) => {
+    const special =
+      marker === 'SEC-21'
+        ? 'Primary diagnostic run recorded sweep 48 with stable harmonics. '
+        : marker === 'SEC-25'
+          ? 'Extended diagnostic run recorded sweep 480 with nominal damping. '
+          : '';
+    return `# Section ${idx + 1} Reference\n\nSection marker ${marker} identifies this section uniquely. ${special}\n\n${filler}\n`;
+  });
+  return { doc: sections.join('\n'), markers };
+}
+
+test('Retrieval Gap 1: mixed keyword/NL queries, whole-token boundaries, and numeric pairs on ~87KB doc', async () => {
+  const dir = makeTempDir('odin-gap1-87k-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const { doc, markers } = buildMultiSectionSpecDoc();
+    assert.ok(doc.length >= 80000 && doc.length <= 100000, `Expected ~87KB doc, got ${doc.length}`);
+    const chunks = splitMarkdownByHeadings(doc);
+    assert.equal(chunks.length, 12);
+
+    const ingestRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'OpsManual87K',
+      prose: doc,
+      splitByHeadings: true,
+    }, 1);
+    assert.equal(ingestRes.structuredContent.ok, true);
+    assert.equal(ingestRes.structuredContent.passageNuids.length, 12);
+    const nuidByMarker = new Map();
+    for (let i = 0; i < markers.length; i += 1) {
+      nuidByMarker.set(markers[i], ingestRes.structuredContent.passageNuids[i]);
+    }
+    const sec17Nuid = nuidByMarker.get('SEC-17');
+    const sec170Nuid = nuidByMarker.get('SEC-170');
+    const sec1Nuid = nuidByMarker.get('SEC-1');
+    const sweep48Nuid = nuidByMarker.get('SEC-21');
+    const sweep480Nuid = nuidByMarker.get('SEC-25');
+
+    session.persistVault();
+    const hashBefore = computeExtendedWorkspaceContentHash(dir).hash;
+
+    // 1. Keyword + NL queries for every marker / SEC-17 at both maxTokens 4000 and 1200
+    const sec17Queries = [
+      'SEC-17',
+      'section marker SEC-17',
+      'Section marker SEC-17 identifies this section uniquely',
+      'What does section marker SEC-17 say?',
+      'Which section has marker SEC-17?',
+      'Tell me about SEC-17',
+    ];
+    let reqId = 10;
+    for (const budget of [4000, 1200]) {
+      for (const query of sec17Queries) {
+        const res = await callTool(mcp, 'odin_muninn', {
+          action: 'context',
+          query,
+          maxTokens: budget,
+        }, reqId++);
+        assert.equal(res.structuredContent.ok, true, `${query}@${budget}`);
+        assert.equal(
+          res.structuredContent.passages[0]?.passageId,
+          sec17Nuid,
+          `Expected SEC-17 #1 for "${query}"@${budget}, got ${res.structuredContent.passages[0]?.passageId}`,
+        );
+      }
+      // All 12 markers rank #1 for both keyword and NL question queries
+      for (const marker of markers) {
+        const expected = nuidByMarker.get(marker);
+        const kw = await callTool(mcp, 'odin_muninn', { action: 'context', query: marker, maxTokens: budget }, reqId++);
+        assert.equal(kw.structuredContent.passages[0]?.passageId, expected, `kw ${marker}@${budget}`);
+        const nl = await callTool(mcp, 'odin_muninn', {
+          action: 'context',
+          query: `What does section marker ${marker} say?`,
+          maxTokens: budget,
+        }, reqId++);
+        assert.equal(nl.structuredContent.passages[0]?.passageId, expected, `nl ${marker}@${budget}`);
+      }
+    }
+
+    // 2. Whole-token boundary: SEC-1 must rank SEC-1 #1 (never SEC-17 or SEC-170)
+    const sec1Res = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'SEC-1',
+      maxTokens: 1200,
+    }, reqId++);
+    assert.equal(sec1Res.structuredContent.passages[0]?.passageId, sec1Nuid);
+    const engine = session.getEngine();
+    const sec1Matches = engine.queries.card
+      .search({ observer: 'creator:tester', role: 'creator', query: 'SEC-1', match: 'terms' });
+    const sec1PassageOnly = sec1Matches
+      .filter((c) => (c.tags ?? []).includes('yggdrasil-passage'))
+      .map((c) => c.nuid);
+    assert.deepEqual(sec1PassageOnly, [sec1Nuid], `SEC-1 must match only SEC-1 passage, got ${JSON.stringify(sec1PassageOnly)}`);
+    assert.ok(!sec1PassageOnly.includes(sec17Nuid), 'SEC-1 must not match SEC-17');
+    assert.ok(!sec1PassageOnly.includes(sec170Nuid), 'SEC-1 must not match SEC-170');
+
+    // 3. Code+number pair: "sweep 48" must rank SEC-21 (#1) strictly ahead of SEC-25 ("sweep 480")
+    //    (SEC-25 may appear lower in the tail only because it shares the generic word "sweep".)
+    const sweepRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'sweep 48',
+      maxTokens: 1200,
+    }, reqId++);
+    assert.equal(sweepRes.structuredContent.passages[0]?.passageId, sweep48Nuid);
+    const sweepCards = engine.queries.card
+      .search({ observer: 'creator:tester', role: 'creator', query: 'sweep 48', match: 'terms' });
+    const sweepPassages = sweepCards
+      .filter((c) => (c.tags ?? []).includes('yggdrasil-passage'))
+      .map((c) => c.nuid);
+    assert.equal(sweepPassages[0], sweep48Nuid);
+    const sweep480Idx = sweepPassages.indexOf(sweep480Nuid);
+    assert.ok(sweep480Idx === -1 || sweep480Idx > 0, 'sweep 480 must never outrank sweep 48');
+
+    // 4. Zero canon writes across all reads
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Retrieval Gap 1 & 2: odin_huginn search NL parity and odin_huginn open sourceEnd slice', async () => {
+  const dir = makeTempDir('odin-gap1-huginn-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const doc = [
+      '# Section 1 Reference',
+      'Section marker SEC-01 identifies this section uniquely. Routine notes alpha beta gamma.',
+      '# Section 2 Reference',
+      'Section marker SEC-17 identifies this section uniquely. Target notes delta epsilon zeta.',
+      '# Section 3 Reference',
+      'Section marker SEC-170 identifies this section uniquely. Decoy notes eta theta iota.',
+    ].join('\n\n');
+    const ingestRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'HuginnDoc',
+      prose: doc,
+      splitByHeadings: true,
+    }, 1);
+    const sec17Nuid = ingestRes.structuredContent.passageNuids[1];
+
+    const searchRes = await callTool(mcp, 'odin_huginn', {
+      action: 'search',
+      query: 'Which section has marker SEC-17?',
+    }, 2);
+    assert.equal(searchRes.structuredContent.ok, true);
+    const searchLids = searchRes.structuredContent.lids;
+    assert.ok(searchLids.length >= 1);
+    const topLid = searchLids[0];
+    assert.ok(
+      topLid.nuid === sec17Nuid || /\bSEC-17\b/.test(String(topLid.title ?? '')),
+      `Expected #1 hit to be SEC-17 passage or extracted SEC-17 card, got ${JSON.stringify(topLid)}`,
+    );
+    assert.ok(searchLids.some((l) => l.nuid === sec17Nuid), 'SEC-17 passage must be in search results');
+    const sec170Nuid = ingestRes.structuredContent.passageNuids[2];
+    const sec170SearchIdx = searchLids.findIndex((l) => l.nuid === sec170Nuid);
+    const sec17SearchIdx = searchLids.findIndex((l) => l.nuid === sec17Nuid);
+    assert.ok(sec170SearchIdx === -1 || sec170SearchIdx > sec17SearchIdx, 'SEC-170 must rank strictly below SEC-17');
+    const engineHuginn = session.getEngine();
+    const huginnPassageHits = engineHuginn.queries.card
+      .search({ observer: 'creator:tester', role: 'creator', query: 'Which section has marker SEC-17?', match: 'terms' })
+      .filter((c) => (c.tags ?? []).includes('yggdrasil-passage'))
+      .map((c) => c.nuid);
+    assert.equal(huginnPassageHits[0], sec17Nuid);
+    // Standalone identifier SEC-17 must NOT falsely match SEC-170
+    const idOnlyHits = engineHuginn.queries.card
+      .search({ observer: 'creator:tester', role: 'creator', query: 'SEC-17', match: 'terms' })
+      .filter((c) => (c.tags ?? []).includes('yggdrasil-passage'))
+      .map((c) => c.nuid);
+    assert.deepEqual(idOnlyHits, [sec17Nuid], `SEC-17 must match only SEC-17 passage, got ${JSON.stringify(idOnlyHits)}`);
+    const parsedSearch = parseRuneContext(searchRes.content[0].text);
+    assert.equal(parsedSearch.valid, true, JSON.stringify(parsedSearch.diagnostics));
+    assert.equal(parsedSearch.document.packetPayload?.results?.[0]?.nuid, topLid.nuid);
+
+    // Non-existent SEC-1 must NOT falsely match SEC-17 or SEC-170
+    const missRes = await callTool(mcp, 'odin_huginn', {
+      action: 'search',
+      query: 'SEC-1',
+    }, 3);
+    assert.equal(missRes.structuredContent.lids.length, 0);
+
+    // odin_huginn open emits sourceStart: offset and sourceEnd: offset + slice.length
+    const openRes = await callTool(mcp, 'odin_huginn', {
+      action: 'open',
+      entity: sec17Nuid,
+      offsetChars: 10,
+      maxTokens: 1200,
+    }, 4);
+    assert.equal(openRes.structuredContent.ok, true);
+    const parsedOpen = parseRuneContext(openRes.content[0].text);
+    assert.equal(parsedOpen.valid, true, JSON.stringify(parsedOpen.diagnostics));
+    const openItem = parsedOpen.document.packetPayload?.passages?.[0];
+    assert.ok(openItem);
+    assert.equal(openItem.sourceStart, 10);
+    assert.equal(openItem.sourceEnd, 10 + openItem.text.length);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Retrieval Gap 2: sourceEnd round-trip, prefix-trim retention, contentHash sensitivity, delta reconstruction & legacy parse', async () => {
+  const dir = makeTempDir('odin-gap2-sourceend-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    const doc = [
+      '# Alpha Intake',
+      'Section marker SEC-10 documents intake valve pressure calibration. ' +
+        'Additional reference measurements confirm steady-state flow across primary and backup lines. '.repeat(12),
+      '# Beta Exhaust',
+      'Section marker SEC-20 documents exhaust damper alignment and baseline checks.',
+    ].join('\n\n');
+    const chunks = splitMarkdownByHeadings(doc);
+    assert.equal(chunks.length, 2);
+
+    const ingestRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'SpanSpec',
+      prose: doc,
+      splitByHeadings: true,
+    }, 1);
+    const p1Nuid = ingestRes.structuredContent.passageNuids[0];
+    const p2Nuid = ingestRes.structuredContent.passageNuids[1];
+
+    // 1. Untruncated context preserves exact sourceStart/sourceEnd matching doc.slice
+    const ctx1 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'SEC-20',
+      maxTokens: 1600,
+    }, 2);
+    assert.equal(ctx1.structuredContent.ok, true);
+    const parsed1 = parseRuneContext(ctx1.content[0].text);
+    assert.equal(parsed1.valid, true, JSON.stringify(parsed1.diagnostics));
+    const scP2 = ctx1.structuredContent.passages[0];
+    const wireP2 = parsed1.document.packetPayload.passages[0];
+    assert.equal(scP2.sourceStart, chunks[1].sourceStart);
+    assert.equal(scP2.sourceEnd, chunks[1].sourceEnd);
+    assert.equal(wireP2.sourceStart, chunks[1].sourceStart);
+    assert.equal(wireP2.sourceEnd, chunks[1].sourceEnd);
+    assert.equal(doc.slice(wireP2.sourceStart, wireP2.sourceEnd), wireP2.text);
+    // Canonical alphabetical key order check
+    assert.deepEqual(Object.keys(wireP2), ['passageId', 'sourceEnd', 'sourceStart', 'sourceTitle', 'text']);
+
+    // 2. Prefix-trimmed context under tight maxTokens keeps the card's FULL sourceEnd with truncated: true
+    const tight = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'SEC-10',
+      maxTokens: 320,
+    }, 3);
+    assert.equal(tight.structuredContent.ok, true);
+    assert.equal(tight.structuredContent.truncated, true);
+    const parsedTight = parseRuneContext(tight.content[0].text);
+    assert.equal(parsedTight.valid, true, JSON.stringify(parsedTight.diagnostics));
+    assert.equal(tight.structuredContent.passages[0].sourceStart, chunks[0].sourceStart);
+    assert.equal(tight.structuredContent.passages[0].sourceEnd, chunks[0].sourceEnd);
+    assert.equal(parsedTight.document.packetPayload.passages[0].sourceEnd, chunks[0].sourceEnd);
+    assert.ok(tight.structuredContent.passages[0].text.length < chunks[0].text.length);
+
+    // 3. Delta(r1 -> r2) preserves sourceEnd byte-identically
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-D-FOCAL', title: 'Span Hub', sig: 'FAC', type: 'FAC', fields: { status: 'nominal' }, content: 'Span Hub monitors valves.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-D-NB1', title: 'Neighbor One', sig: 'FAC', type: 'FAC', fields: { status: 'nominal' }, content: 'Neighbor One.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-D-NB2', title: 'Neighbor Two', sig: 'FAC', type: 'FAC', fields: { status: 'nominal' }, content: 'Neighbor Two.' },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: { id: 'L-DH1', sourceNuid: 'ENT-D-FOCAL', targetNuid: 'ENT-D-NB1', relationshipType: 'monitors', direction: 'forward', axis: 'causal' },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: { id: 'L-DH2', sourceNuid: 'ENT-D-FOCAL', targetNuid: 'ENT-D-NB2', relationshipType: 'monitors', direction: 'forward', axis: 'causal' },
+    });
+    const r1 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-D-FOCAL',
+      query: 'SEC-20',
+      maxTokens: 2048,
+    }, 4);
+    const r1Rev = r1.structuredContent.packetMeta.contextRevision;
+    const r1Doc = parseRuneContext(r1.content[0].text).document;
+    assert.equal(r1Doc.packetPayload.passages[0].sourceEnd, chunks[1].sourceEnd);
+
+    // Mutate only a non-passage field to trigger r2 delta while retaining p2 passage verbatim
+    engine.commands.card.update({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      nuid: 'ENT-D-FOCAL',
+      patch: { fields: { status: 'active' } },
+    });
+    const deltaRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-D-FOCAL',
+      query: 'SEC-20',
+      deliveryMode: 'delta',
+      fromRevision: r1Rev,
+      maxTokens: 2048,
+    }, 5);
+    const fullR2 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-D-FOCAL',
+      query: 'SEC-20',
+      maxTokens: 2048,
+    }, 6);
+    if (deltaRes.structuredContent.deliveryMode === 'delta') {
+      const deltaDoc = parseRuneContext(deltaRes.content[0].text).document;
+      const reconstructed = applyRuneContextDelta(r1Doc, deltaDoc);
+      assert.equal(
+        serializeRuneContext(reconstructed, { header: '@RUNE_CONTEXT' }),
+        fullR2.content[0].text,
+        'Delta reconstruction must be byte-identical and preserve sourceEnd',
+      );
+      assert.equal(reconstructed.packetPayload.passages[0].sourceEnd, chunks[1].sourceEnd);
+    } else {
+      assert.equal(fullR2.structuredContent.passages[0].sourceEnd, chunks[1].sourceEnd);
+    }
+
+    // 4. contentHash changes when source_end changes on the passage card
+    const hashBefore = fullR2.structuredContent.packetMeta.contentHash;
+    const p2Card = session.findVisibleCardByRef(p2Nuid, 'creator:tester', 'creator');
+    engine.commands.card.update({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      nuid: p2Nuid,
+      patch: { fields: { ...p2Card.fields, source_end: chunks[1].sourceEnd + 1 } },
+    });
+    const afterSpanEdit = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-D-FOCAL',
+      query: 'SEC-20',
+      maxTokens: 2048,
+    }, 7);
+    assert.notEqual(afterSpanEdit.structuredContent.packetMeta.contentHash, hashBefore, 'contentHash must depend on sourceEnd');
+
+    // 5. Legacy @RUNE_CONTEXT 1 packet without sourceEnd still parses valid: true
+    const legacyNoSourceEnd = fullR2.content[0].text.replace(`"sourceEnd":${chunks[1].sourceEnd},`, '');
+    assert.ok(!legacyNoSourceEnd.includes('"sourceEnd"'));
+    const legacyParsed = parseRuneContext(legacyNoSourceEnd);
+    assert.equal(legacyParsed.valid, true, JSON.stringify(legacyParsed.diagnostics));
+    assert.equal(legacyParsed.diagnostics.length, 0);
+    assert.ok(p1Nuid);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Retrieval Gap 1: Heimdall DF isolation prevents sealed passages from shifting visible rankings or contentHash', async () => {
+  const runScenario = async (includeSealed) => {
+    const dir = makeTempDir('odin-gap1-df-');
+    const session = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'player', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const engine = session.getEngine();
+      engine.commands.card.create({
+        actor: 'creator:tester',
+        mode: 'discovery',
+        card: {
+          nuid: 'PSG-VIS-1',
+          title: 'Public Alpha',
+          sig: 'SEC',
+          type: 'SEC',
+          tags: ['yggdrasil-passage'],
+          fields: { source_title: 'pub.md', source_start: 0, source_end: 40 },
+          content: 'Section marker SEC-17 describes turbine flow baseline.',
+        },
+      });
+      engine.commands.card.create({
+        actor: 'creator:tester',
+        mode: 'discovery',
+        card: {
+          nuid: 'PSG-VIS-2',
+          title: 'Public Beta',
+          sig: 'SEC',
+          type: 'SEC',
+          tags: ['yggdrasil-passage'],
+          fields: { source_title: 'pub.md', source_start: 41, source_end: 90 },
+          content: 'Routine turbine inspection notes for manifold bay.',
+        },
+      });
+      for (let i = 0; i < 6; i += 1) {
+        engine.commands.card.create({
+          actor: 'creator:tester',
+          mode: 'discovery',
+          card: includeSealed
+            ? {
+                nuid: `PSG-SEAL-${i}`,
+                title: `Sealed ${i}`,
+                sig: 'SEC',
+                type: 'SEC',
+                tags: ['yggdrasil-passage'],
+                boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+                fields: { source_title: 'secret.md', source_start: i * 50, source_end: i * 50 + 40 },
+                content: 'Section marker SEC-17 SEALED_DF_CANARY turbine inspection.',
+              }
+            : {
+                nuid: `PSG-PAD-${i}`,
+                title: `Unrelated ${i}`,
+                sig: 'SEC',
+                type: 'SEC',
+                tags: ['yggdrasil-passage'],
+                fields: { source_title: 'other.md', source_start: i * 50, source_end: i * 50 + 40 },
+                content: 'Completely unrelated archive catalog entry about masonry.',
+              },
+        });
+      }
+      const res = await callTool(mcp, 'odin_muninn', {
+        action: 'context',
+        query: 'What does SEC-17 turbine inspection say?',
+        observer: 'player:alice',
+        role: 'player',
+        maxTokens: 1200,
+      }, 1);
+      assert.equal(res.structuredContent.ok, true);
+      assert.ok(!res.content[0].text.includes('SEALED_DF_CANARY'));
+      return {
+        passageIds: res.structuredContent.passages.map((p) => p.passageId),
+        contentHash: res.structuredContent.packetMeta.contentHash,
+        text: res.content[0].text,
+      };
+    } finally {
+      session.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const withoutSealed = await runScenario(false);
+  const withSealed = await runScenario(true);
+  assert.deepEqual(withSealed.passageIds, withoutSealed.passageIds);
+  assert.equal(withSealed.contentHash, withoutSealed.contentHash);
+  assert.equal(withSealed.text, withoutSealed.text);
+});

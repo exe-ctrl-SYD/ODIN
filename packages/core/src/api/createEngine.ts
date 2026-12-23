@@ -195,11 +195,12 @@ function norm(val: string | number | undefined | null): string {
 const QUERY_STOPWORDS = new Set([
   'a', 'an', 'the', 'of', 'to', 'and', 'or', 'for', 'in', 'on', 'at', 'by', 'with', 'fro' + 'm',
   'that', 'this', 'those', 'these', 'who', 'what', 'where', 'when', 'why', 'how',
-  'did', 'does', 'do', 'was', 'were', 'are', 'be', 'been', 'being', 'it', 'its',
+  'is', 'did', 'does', 'do', 'was', 'were', 'are', 'be', 'been', 'being', 'it', 'its',
   'his', 'her', 'their', 'them', 'they', 'he', 'she', 'we', 'you', 'i', 'my', 'me',
   'our', 'your', 'not', 'no', 'any', 'which', 'than', 'then', 'into', 'about', 'over',
   'after', 'before', 'as', 'if', 'but', 'so', 'just', 'also', 'can', 'could', 'would',
   'should', 'will', 'have', 'has', 'had', 'via', 'per', 'say', 'says', 'said',
+  'tell', 'give', 'list', 'show', 'explain', 'describe', 'find', 'mean', 'means',
 ]);
 
 export type CardSearchMatch = 'terms' | 'phrase';
@@ -223,16 +224,123 @@ export function resolveCardSearchQuery(
   return { text: trimmed, mode: 'terms' };
 }
 
-export function meaningfulQueryTerms(query: string): string[] {
+interface CardSearchSpec {
+  identifiers: string[];
+  codeNumberPairs: Array<{ raw: string; left: string; right: string }>;
+  boundaryTerms: string[];
+  words: string[];
+}
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
+}
+
+function matchesWholeToken(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let startIdx = 0;
+  while (startIdx <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, startIdx);
+    if (idx === -1) return false;
+    const beforeOk = idx === 0 || !isAsciiAlphaNum(haystack.charCodeAt(idx - 1));
+    const afterPos = idx + needle.length;
+    const afterOk = afterPos >= haystack.length || !isAsciiAlphaNum(haystack.charCodeAt(afterPos));
+    if (beforeOk && afterOk) return true;
+    startIdx = idx + 1;
+  }
+  return false;
+}
+
+function matchesCodeNumberPair(haystack: string, left: string, right: string): boolean {
+  return (
+    matchesWholeToken(haystack, `${left} ${right}`) ||
+    matchesWholeToken(haystack, `${left}-${right}`) ||
+    matchesWholeToken(haystack, `${left}_${right}`)
+  );
+}
+
+function extractCardSearchSpec(query: string): CardSearchSpec {
   const folded = query.toLowerCase().replace(/[\x27\u2019]s\b/g, '');
-  const parts = folded.split(/[^a-z0-9]+/);
+  const identifiers: string[] = [];
+  const seenIds = new Set<string>();
+  const words: string[] = [];
+  const seenWords = new Set<string>();
+  const boundaryTerms: string[] = [];
+  const seenBoundary = new Set<string>();
+  const codeNumberPairs: Array<{ raw: string; left: string; right: string }> = [];
+  const seenPairs = new Set<string>();
+
+  const idPattern = /[a-z0-9]+(?:[-_./:][a-z0-9]+)+/g;
+  const remainder = folded.replace(idPattern, (match) => {
+    if (!seenIds.has(match)) {
+      seenIds.add(match);
+      identifiers.push(match);
+    }
+    if (!/\d/.test(match)) {
+      const segs = match.split(/[-_./:]+/);
+      for (const seg of segs) {
+        if (seg.length >= 3 && !QUERY_STOPWORDS.has(seg) && !seenWords.has(seg)) {
+          seenWords.add(seg);
+          words.push(seg);
+        }
+      }
+    }
+    return ' ';
+  });
+
+  const tokenMatches = remainder.match(/[a-z0-9]+/g) ?? [];
+  const isDigits = (s: string): boolean => /^\d+$/.test(s);
+  const isCodePartner = (s: string): boolean =>
+    s.length >= 2 && !isDigits(s) && !QUERY_STOPWORDS.has(s);
+
+  for (let i = 0; i < tokenMatches.length; i += 1) {
+    const tok = tokenMatches[i];
+    if (i + 1 < tokenMatches.length) {
+      const next = tokenMatches[i + 1];
+      const leftNum = isDigits(tok);
+      const rightNum = isDigits(next);
+      if ((leftNum && isCodePartner(next)) || (rightNum && isCodePartner(tok))) {
+        const raw = `${tok} ${next}`;
+        if (!seenPairs.has(raw)) {
+          seenPairs.add(raw);
+          codeNumberPairs.push({ raw, left: tok, right: next });
+        }
+        const numTok = leftNum ? tok : next;
+        if (!seenBoundary.has(numTok)) {
+          seenBoundary.add(numTok);
+          boundaryTerms.push(numTok);
+        }
+      }
+    }
+    if (isDigits(tok)) continue;
+    if (/\d/.test(tok) && tok.length >= 2) {
+      if (!seenIds.has(tok) && !seenBoundary.has(tok)) {
+        seenBoundary.add(tok);
+        boundaryTerms.push(tok);
+      }
+      continue;
+    }
+    if (tok.length >= 3 && !QUERY_STOPWORDS.has(tok) && !seenWords.has(tok)) {
+      seenWords.add(tok);
+      words.push(tok);
+    }
+  }
+
+  return { identifiers, codeNumberPairs, boundaryTerms, words };
+}
+
+export function meaningfulQueryTerms(query: string): string[] {
+  const spec = extractCardSearchSpec(query);
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const part of parts) {
-    if (part.length < 3 || QUERY_STOPWORDS.has(part) || seen.has(part)) continue;
-    seen.add(part);
-    out.push(part);
-  }
+  const pushUnique = (val: string): void => {
+    if (!val || seen.has(val)) return;
+    seen.add(val);
+    out.push(val);
+  };
+  for (const id of spec.identifiers) pushUnique(id);
+  for (const pair of spec.codeNumberPairs) pushUnique(pair.raw);
+  for (const bt of spec.boundaryTerms) pushUnique(bt);
+  for (const word of spec.words) pushUnique(word);
   return out;
 }
 
@@ -465,11 +573,17 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const allVisible = queries.card.list(params);
         const resolved = resolveCardSearchQuery(params.query ?? '', params.match);
         const q = norm(resolved.text);
-        const terms = resolved.mode === 'phrase' ? [] : meaningfulQueryTerms(q);
-        const phraseOnly = resolved.mode === 'phrase' || terms.length === 0;
+        const spec = resolved.mode === 'phrase' ? null : extractCardSearchSpec(q);
+        const hasStructuredTerms =
+          spec !== null &&
+          (spec.identifiers.length > 0 ||
+            spec.codeNumberPairs.length > 0 ||
+            spec.boundaryTerms.length > 0 ||
+            spec.words.length > 0);
+        const phraseOnly = resolved.mode === 'phrase' || !hasStructuredTerms;
         const sigFilter = norm(params.sig);
         const tagSet = params.tags ? new Set(params.tags.map((t) => norm(t))) : null;
-        const ranked: Array<{ card: CoreCardRecord; score: number }> = [];
+        const eligibleCards: CoreCardRecord[] = [];
 
         for (const card of allVisible) {
           if (sigFilter && norm(card.sig) !== sigFilter && norm(card.type) !== sigFilter) {
@@ -486,41 +600,174 @@ export function createEngine(options: CreateEngineOptions = {}) {
             }
             if (!tagsOk) continue;
           }
-          if (!q) {
-            ranked.push({ card, score: 0 });
-            continue;
-          }
+          eligibleCards.push(card);
+        }
+
+        if (!q) {
+          return eligibleCards;
+        }
+
+        const prepared = eligibleCards.map((card) => {
+          const nuid = card.nuid.toLowerCase();
           const title = card.title.toLowerCase();
           const content = String(card.content ?? '').toLowerCase();
           const extra = [...card.tags, ...Object.values(card.fields).map((v) => String(v ?? ''))]
             .join(' ')
             .toLowerCase();
-          const haystack = `${card.nuid.toLowerCase()}\n${title}\n${content}\n${extra}`;
-          const phraseHit = haystack.includes(q);
-          if (phraseOnly) {
+          const haystack = `${nuid}\n${title}\n${content}\n${extra}`;
+          return { card, nuid, title, content, extra, haystack };
+        });
+
+        const ranked: Array<{ card: CoreCardRecord; score: number }> = [];
+
+        if (phraseOnly) {
+          for (const item of prepared) {
+            const phraseHit = item.haystack.includes(q);
             if (!phraseHit) continue;
-            ranked.push({ card, score: (title.includes(q) ? 20 : 0) + (content.includes(q) ? 10 : 0) + 5 });
-            continue;
+            ranked.push({
+              card: item.card,
+              score: (item.title.includes(q) ? 20 : 0) + (item.content.includes(q) ? 10 : 0) + 5,
+            });
           }
-          let score = phraseHit ? 40 : 0;
+          ranked.sort((a, b) => b.score - a.score || compareCodeUnit(a.card.nuid, b.card.nuid));
+          return ranked.map((hit) => hit.card);
+        }
+
+        const activeSpec = spec as CardSearchSpec;
+        const queryNeedsBoundary = /[\d\-_./:]/.test(q);
+        const rarityOf = (df: number): number => Math.floor(1000 / Math.max(1, df));
+
+        // Pure integer DF computed strictly over Heimdall-filtered eligible visible cards.
+        const idDf = new Map<string, number>();
+        for (const id of activeSpec.identifiers) {
+          let df = 0;
+          for (const item of prepared) {
+            if (
+              matchesWholeToken(item.nuid, id) ||
+              matchesWholeToken(item.title, id) ||
+              matchesWholeToken(item.content, id) ||
+              matchesWholeToken(item.extra, id)
+            ) {
+              df += 1;
+            }
+          }
+          idDf.set(id, df);
+        }
+
+        const pairDf = new Map<string, number>();
+        for (const pair of activeSpec.codeNumberPairs) {
+          let df = 0;
+          for (const item of prepared) {
+            if (
+              matchesCodeNumberPair(item.nuid, pair.left, pair.right) ||
+              matchesCodeNumberPair(item.title, pair.left, pair.right) ||
+              matchesCodeNumberPair(item.content, pair.left, pair.right) ||
+              matchesCodeNumberPair(item.extra, pair.left, pair.right)
+            ) {
+              df += 1;
+            }
+          }
+          pairDf.set(pair.raw, df);
+        }
+
+        const btDf = new Map<string, number>();
+        for (const bt of activeSpec.boundaryTerms) {
+          let df = 0;
+          for (const item of prepared) {
+            if (
+              matchesWholeToken(item.nuid, bt) ||
+              matchesWholeToken(item.title, bt) ||
+              matchesWholeToken(item.content, bt) ||
+              matchesWholeToken(item.extra, bt)
+            ) {
+              df += 1;
+            }
+          }
+          btDf.set(bt, df);
+        }
+
+        const wordDf = new Map<string, number>();
+        for (const word of activeSpec.words) {
+          let df = 0;
+          for (const item of prepared) {
+            if (item.title.includes(word) || item.content.includes(word) || item.extra.includes(word)) {
+              df += 1;
+            }
+          }
+          wordDf.set(word, df);
+        }
+
+        for (const item of prepared) {
+          const phraseHit = queryNeedsBoundary
+            ? matchesWholeToken(item.haystack, q)
+            : item.haystack.includes(q);
+          let score = phraseHit ? 400 : 0;
           let termHits = 0;
-          for (const term of terms) {
-            if (title.includes(term)) {
-              score += 8;
+
+          for (const id of activeSpec.identifiers) {
+            const r = rarityOf(idDf.get(id) ?? 1);
+            if (matchesWholeToken(item.title, id) || matchesWholeToken(item.nuid, id)) {
+              score += r * 3 + 3000;
               termHits += 1;
-            } else if (content.includes(term)) {
-              score += 5;
+            } else if (matchesWholeToken(item.content, id)) {
+              score += r * 2 + 2000;
               termHits += 1;
-            } else if (extra.includes(term)) {
-              score += 2;
+            } else if (matchesWholeToken(item.extra, id)) {
+              score += r + 1000;
               termHits += 1;
             }
           }
+
+          for (const pair of activeSpec.codeNumberPairs) {
+            const r = rarityOf(pairDf.get(pair.raw) ?? 1);
+            if (
+              matchesCodeNumberPair(item.title, pair.left, pair.right) ||
+              matchesCodeNumberPair(item.nuid, pair.left, pair.right)
+            ) {
+              score += r * 3 + 2500;
+              termHits += 1;
+            } else if (matchesCodeNumberPair(item.content, pair.left, pair.right)) {
+              score += r * 2 + 1500;
+              termHits += 1;
+            } else if (matchesCodeNumberPair(item.extra, pair.left, pair.right)) {
+              score += r + 800;
+              termHits += 1;
+            }
+          }
+
+          for (const bt of activeSpec.boundaryTerms) {
+            const r = rarityOf(btDf.get(bt) ?? 1);
+            if (matchesWholeToken(item.title, bt) || matchesWholeToken(item.nuid, bt)) {
+              score += r * 3;
+              termHits += 1;
+            } else if (matchesWholeToken(item.content, bt)) {
+              score += r * 2;
+              termHits += 1;
+            } else if (matchesWholeToken(item.extra, bt)) {
+              score += r;
+              termHits += 1;
+            }
+          }
+
+          for (const word of activeSpec.words) {
+            const r = rarityOf(wordDf.get(word) ?? 1);
+            if (item.title.includes(word)) {
+              score += r * 3;
+              termHits += 1;
+            } else if (item.content.includes(word)) {
+              score += r * 2;
+              termHits += 1;
+            } else if (item.extra.includes(word)) {
+              score += r;
+              termHits += 1;
+            }
+          }
+
           if (termHits === 0 && !phraseHit) continue;
-          ranked.push({ card, score });
+          ranked.push({ card: item.card, score });
         }
 
-        ranked.sort((a, b) => b.score - a.score || (a.card.nuid < b.card.nuid ? -1 : a.card.nuid > b.card.nuid ? 1 : 0));
+        ranked.sort((a, b) => b.score - a.score || compareCodeUnit(a.card.nuid, b.card.nuid));
         return ranked.map((hit) => hit.card);
       },
 

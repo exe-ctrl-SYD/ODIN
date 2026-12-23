@@ -421,6 +421,7 @@ function buildStableContentHash(
     .map((e) => [e.id, e.source, e.relation, e.target, e.direction, e.axis ?? '']);
   const passageSig = passages.map((p) => [
     p.passageId,
+    p.sourceEnd ?? null,
     p.sourceStart ?? null,
     p.sourceTitle ?? null,
     fnv1a64Hex(p.text),
@@ -517,6 +518,7 @@ function makePayload(
   const payload: Record<string, unknown> = {
     passages: passages.map((p) => ({
       passageId: p.passageId,
+      sourceEnd: p.sourceEnd ?? null,
       sourceStart: p.sourceStart,
       sourceTitle: p.sourceTitle,
       text: p.text,
@@ -673,7 +675,13 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     return compareCodeUnit(a.id, b.id);
   });
   const sortedEdges = [...input.edges].sort((a, b) => compareCodeUnit(a.id, b.id));
-  const allPassages = [...input.passages];
+  const allPassages: RunePacketPassageItem[] = input.passages.map((p) => ({
+    passageId: p.passageId,
+    sourceEnd: p.sourceEnd ?? null,
+    sourceStart: p.sourceStart ?? null,
+    sourceTitle: p.sourceTitle ?? null,
+    text: p.text,
+  }));
   const allMemories = input.memoryReferences ? [...input.memoryReferences] : [];
 
   const normalizedInput: McpPacketBuildInput = {
