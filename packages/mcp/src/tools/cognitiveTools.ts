@@ -12,6 +12,7 @@ import {
   MetacognitiveRspEngine,
   NEUTRAL_TEST_WORD_TABLES,
   SOURCE_TRUST_TIER_META,
+  assessClaimPairContradiction,
   attendWorkingDesk,
   buildCsrFromWorld,
   buildYmirLoreScriptDraft,
@@ -29,6 +30,8 @@ import {
   deriveTextPolarityForEvidence,
   diffuseChannel,
   discoverSynthesizableClusters,
+  extractClaimsFromPassage,
+  extractContentTerms,
   formatSourceTrustTierDisplay,
   inferPosteriors,
   inferSourceTrustTier,
@@ -796,46 +799,148 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           wordTables: NEUTRAL_TEST_WORD_TABLES,
         });
 
-        const derivedStanceByIdx: Array<'support' | 'contradict'> = rawSources.map((s) => {
-          const excerpt = (s.excerpt ?? '').trim();
-          const exPol = excerpt ? deriveTextPolarityForEvidence(excerpt) : subjectPolarity;
-          return exPol !== subjectPolarity ? 'contradict' : 'support';
-        });
+        const AFFIRMATIVE_SHORT_REPLIES = new Set(['yes', 'true', 'confirmed', 'correct', 'agreed']);
+        const NEGATIVE_SHORT_REPLIES = new Set(['no', 'false', 'denied', 'incorrect', 'disagreed']);
+        const isPropositionalClaim = /\s/.test(subject);
 
-        const parseEvIdx = (passageId: string): number => {
-          if (!passageId.startsWith('ev-')) return -1;
-          const n = Number.parseInt(passageId.slice(3), 10);
-          return Number.isInteger(n) && n >= 0 && n < rawSources.length ? n : -1;
-        };
+        let derivedStanceByIdx: Array<'support' | 'contradict' | 'neutral'>;
 
-        for (const conflict of contradictionReport.conflicts) {
-          const idxA = parseEvIdx(conflict.passageAId);
-          const idxB = parseEvIdx(conflict.passageBId);
-          if (idxA === -1 || idxB === -1) continue;
-          if (derivedStanceByIdx[idxA] !== derivedStanceByIdx[idxB]) continue;
+        if (isPropositionalClaim) {
+          const subjectClaims = extractClaimsFromPassage(
+            { passageId: 'claim-subject', text: subject, speaker: '__claim__' },
+            { wordTables: NEUTRAL_TEST_WORD_TABLES },
+          );
+          const subjectClaim = subjectClaims[0] ?? null;
+          const subjectContentTerms = new Set(extractContentTerms(subject));
+          const subjAnchorSet = new Set(
+            subjectClaim?.subject ? extractContentTerms(subjectClaim.subject) : [],
+          );
+          const predicateTerms = Array.from(subjectContentTerms).filter((t) => !subjAnchorSet.has(t));
+          const subjectRel = subjectClaim ? subjectClaim.relation : '';
 
-          if (conflict.slotFamily && subjectSlot && subjectSlot.familyId === conflict.slotFamily) {
-            const aOpposesSubject =
-              slotAt[idxA] !== null && slotAt[idxA]!.canonicalValue !== subjectSlot.canonicalValue;
-            const bOpposesSubject =
-              slotAt[idxB] !== null && slotAt[idxB]!.canonicalValue !== subjectSlot.canonicalValue;
-            if (aOpposesSubject && !bOpposesSubject) {
-              derivedStanceByIdx[idxA] = 'contradict';
-              continue;
+          derivedStanceByIdx = rawSources.map((s, idx) => {
+            const excerpt = (s.excerpt ?? '').trim();
+            if (!excerpt) return 'neutral';
+
+            const shortLow = excerpt.toLowerCase().replace(/[.!]+$/g, '').trim();
+            if (AFFIRMATIVE_SHORT_REPLIES.has(shortLow)) return 'support';
+            if (NEGATIVE_SHORT_REPLIES.has(shortLow)) return 'contradict';
+
+            const exClaims = extractClaimsFromPassage(
+              { passageId: `ev-${idx}`, text: excerpt, speaker: resolvedFamilyKeys[idx] },
+              { wordTables: NEUTRAL_TEST_WORD_TABLES },
+            );
+
+            if (subjectClaim) {
+              for (const exClaim of exClaims) {
+                const pair = assessClaimPairContradiction(subjectClaim, exClaim, {
+                  wordTables: NEUTRAL_TEST_WORD_TABLES,
+                });
+                if (pair.verdict === 'CONFLICT') {
+                  return 'contradict';
+                }
+              }
             }
-            if (bOpposesSubject && !aOpposesSubject) {
-              derivedStanceByIdx[idxB] = 'contradict';
-              continue;
+
+            const exPol = deriveTextPolarityForEvidence(excerpt);
+            const exTerms = extractContentTerms(excerpt);
+            const exTermSet = new Set(exTerms);
+            const exSlot = slotAt[idx];
+
+            if (subjectSlot && exSlot && subjectSlot.familyId === exSlot.familyId) {
+              const slotNoise = new Set([
+                subjectSlot.canonicalValue,
+                exSlot.canonicalValue,
+                ...extractContentTerms(subjectSlot.canonicalValue),
+                ...extractContentTerms(exSlot.canonicalValue),
+              ]);
+              let sharesTopicTerm = false;
+              for (const term of subjectContentTerms) {
+                if (slotNoise.has(term)) continue;
+                if (term === 'lock' || term === 'unlock' || term === 'open' || term === 'close' || term === 'shut') {
+                  continue;
+                }
+                if (exTermSet.has(term)) {
+                  sharesTopicTerm = true;
+                  break;
+                }
+              }
+              if (sharesTopicTerm) {
+                if (exSlot.canonicalValue !== subjectSlot.canonicalValue) {
+                  return exPol === subjectPolarity ? 'contradict' : 'support';
+                }
+                return exPol !== subjectPolarity ? 'contradict' : 'support';
+              }
             }
+
+            const hasSubjectOverlap =
+              subjAnchorSet.size > 0
+                ? Array.from(subjAnchorSet).some((t) => exTermSet.has(t))
+                : Array.from(subjectContentTerms).some((t) => exTermSet.has(t));
+            const hasPredicateOverlap = predicateTerms.some((t) => exTermSet.has(t));
+            const hasVerbMatch =
+              Boolean(subjectRel) &&
+              subjectRel !== 'is' &&
+              exClaims.some((c) => c.relation === subjectRel);
+
+            if (hasSubjectOverlap && (predicateTerms.length === 0 || hasPredicateOverlap || hasVerbMatch)) {
+              return exPol !== subjectPolarity ? 'contradict' : 'support';
+            }
+
+            return 'neutral';
+          });
+        } else {
+          derivedStanceByIdx = rawSources.map((s) => {
+            const excerpt = (s.excerpt ?? '').trim();
+            const exPol = excerpt ? deriveTextPolarityForEvidence(excerpt) : subjectPolarity;
+            return exPol !== subjectPolarity ? 'contradict' : 'support';
+          });
+
+          const parseEvIdx = (passageId: string): number => {
+            if (!passageId.startsWith('ev-')) return -1;
+            const n = Number.parseInt(passageId.slice(3), 10);
+            return Number.isInteger(n) && n >= 0 && n < rawSources.length ? n : -1;
+          };
+
+          for (const conflict of contradictionReport.conflicts) {
+            const idxA = parseEvIdx(conflict.passageAId);
+            const idxB = parseEvIdx(conflict.passageBId);
+            if (idxA === -1 || idxB === -1) continue;
+            if (derivedStanceByIdx[idxA] !== derivedStanceByIdx[idxB]) continue;
+
+            if (conflict.slotFamily && subjectSlot && subjectSlot.familyId === conflict.slotFamily) {
+              const aOpposesSubject =
+                slotAt[idxA] !== null && slotAt[idxA]!.canonicalValue !== subjectSlot.canonicalValue;
+              const bOpposesSubject =
+                slotAt[idxB] !== null && slotAt[idxB]!.canonicalValue !== subjectSlot.canonicalValue;
+              if (aOpposesSubject && !bOpposesSubject) {
+                derivedStanceByIdx[idxA] = 'contradict';
+                continue;
+              }
+              if (bOpposesSubject && !aOpposesSubject) {
+                derivedStanceByIdx[idxB] = 'contradict';
+                continue;
+              }
+            }
+            derivedStanceByIdx[idxB] = derivedStanceByIdx[idxA] === 'support' ? 'contradict' : 'support';
           }
-          derivedStanceByIdx[idxB] = derivedStanceByIdx[idxA] === 'support' ? 'contradict' : 'support';
         }
 
         const familyMap = new Map<
           string,
           { host: string; count: number; tier: SourceTrustTier; tiers: Set<SourceTrustTier>; stances: Set<string>; contentMatched: boolean }
         >();
-        const evidenceItems = rawSources.map((s, idx) => {
+        const neutralSourceSet = new Set<string>();
+        const evidenceItems: Array<{
+          sourceDoc: string;
+          independentSourceId: string;
+          tier: SourceTrustTier;
+          stance: 'support' | 'contradict';
+          value: string;
+        }> = [];
+        let neutralCount = 0;
+
+        rawSources.forEach((s, idx) => {
           const meta = itemMeta[idx];
           const famKey = resolvedFamilyKeys[idx];
           const derivedStance = derivedStanceByIdx[idx];
@@ -853,18 +958,31 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             fam.tier = meta.resolvedTier;
           }
           if (meta.baseKey !== famKey && meta.contentHash) fam.contentMatched = true;
-          fam.stances.add(derivedStance === 'support' ? 'supports' : 'contradicts');
+          fam.stances.add(
+            derivedStance === 'neutral'
+              ? 'neutral'
+              : derivedStance === 'support'
+                ? 'supports'
+                : 'contradicts',
+          );
           familyMap.set(famKey, fam);
 
-          return {
+          if (derivedStance === 'neutral') {
+            neutralCount += 1;
+            neutralSourceSet.add(s.sourceId);
+            return;
+          }
+
+          evidenceItems.push({
             sourceDoc: s.sourceId,
             independentSourceId: famKey,
             tier: meta.resolvedTier,
             stance: derivedStance,
             value: s.excerpt ?? subject,
-          };
+          });
         });
 
+        const neutralSources = Array.from(neutralSourceSet).sort(compareCodeUnit);
         const verdict = combineSourceEvidence(evidenceItems);
         const corroborated = verdict.independentSourceCount >= 2 && !verdict.disputed && !verdict.isTbd;
         const familyLines = Array.from(familyMap.values()).map((f) => {
@@ -916,6 +1034,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             deduplicatedFamilies: Array.from(familyMap.keys()),
             verdict,
             contradictions: contradictionReport,
+            neutralCount,
+            neutralSources,
             polaritySource: 'text_derived',
           },
         );
