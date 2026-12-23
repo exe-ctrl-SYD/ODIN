@@ -157,6 +157,57 @@ export interface RuneGapPacketPayload {
   truncationNotice?: string;
 }
 
+export interface RuneProposalCandidate {
+  id?: string;
+  targetNuid?: string;
+  field?: string;
+  proposedValue?: string;
+  claim?: string;
+  fillsTbd?: boolean;
+  requiredPermMilli?: number;
+  evidenceRefs: readonly string[];
+}
+
+export interface RuneProposalPacketPayload {
+  origin: string;
+  parentEnvelopeDigest: string;
+  targetScope: string;
+  candidates: readonly RuneProposalCandidate[];
+  riskFlags: readonly string[];
+  status?: 'staged' | 'quarantined';
+  quarantineReasons?: readonly string[];
+  commitOpsCount: 0;
+  truncationNotice?: string;
+}
+
+export interface RuneDeltaEndpointStub {
+  id: string;
+  revision: number;
+  zoom: 0;
+  stub: true;
+}
+
+export interface RuneDeltaPacketPayload {
+  fromRevision: number;
+  toRevision: number;
+  snapshotHash: string;
+  addedNodes: readonly LoreContextNode[];
+  updatedNodes: readonly LoreContextNode[];
+  removedNodeIds: readonly string[];
+  addedEdges: readonly LoreContextEdge[];
+  removedEdgeIds: readonly string[];
+  endpointStubs: readonly RuneDeltaEndpointStub[];
+  addedPassages?: readonly RunePacketPassageItem[];
+  updatedPassages?: readonly RunePacketPassageItem[];
+  removedPassageIds?: readonly string[];
+  passageOrder?: readonly string[];
+  targetMeta?: RunePacketMeta;
+  query?: string;
+  focalTitle?: string;
+  note?: string;
+  truncationNotice?: string;
+}
+
 export type RunePacketPayload = Readonly<Record<string, unknown>>;
 
 export interface LoreContextDocument {

@@ -39,6 +39,7 @@ import {
   normalizeTaskCardView,
   parseCognitiveLidQueryDirective,
   parseLoreScriptQueryDirective,
+  parseRuneContext,
   planCoreNarrativeFromDrives,
   planHtnTask,
   renderTaskLoreScriptBlock,
@@ -64,7 +65,12 @@ import { restoreCanon, snapshotCanon } from '../canonSnapshot';
 import { ingestStoredPassage } from '../passageIngest';
 import {
   applyHeimdallRoleMask,
+  buildRuneContextDeltaPacket,
   computeDynamicZoomWithNovelty,
+  evaluateAndStageProposal,
+  getSessionPacketState,
+  recordSessionContextSnapshot,
+  recordSessionEnvelopeDigest,
   serializeMcpContextPacket,
 } from '../packetSerializer';
 import {
@@ -1257,7 +1263,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 2. ODIN_MUNINN — Token-Budgeted @RUNE_CONTEXT 1 Horizon & Episodic Memory
   const muninnSchema = z.object({
     action: z
-      .enum(['context', 'recall', 'note', 'token_metrics', 'realize'])
+      .enum(['context', 'recall', 'note', 'token_metrics', 'realize', 'stage_proposal'])
       .default('context')
       .describe('Compile @RUNE_CONTEXT 1, recall/note memory, measure compression, or realize grounded EvidencePacket.'),
     focalEntity: z.string().optional().describe('Focal card title or NUID for @RUNE_CONTEXT 1 assembly or focal token_metrics.'),
@@ -1271,6 +1277,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     maxTokens: z.number().int().min(64).max(16384).optional().describe('Hard token budget cap for compiled @RUNE_CONTEXT 1.'),
     packetType: z.enum(['context', 'reasoning', 'gap']).optional().describe('Packet type.'),
     embedGapsInReasoning: z.boolean().optional().describe('Embed gaps in reasoning.'),
+    proposal: z.record(z.unknown()).optional().describe('Proposal.'),
+    deliveryMode: z.enum(['full', 'delta']).optional().describe('full|delta.'),
+    fromRevision: z.number().int().min(0).optional().describe('Delta base rev.'),
     salience: z.number().int().min(0).max(1000).optional().describe('Memory salience (0-1000) for action="note".'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -1424,6 +1433,37 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       };
       const maxTokens = args.maxTokens ?? 1200;
       const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
+      const scopeKey = `${eff.observer}|${eff.role}|${askedFocal}|${question}`;
+
+      if (args.action === 'stage_proposal') {
+        const res = evaluateAndStageProposal(session, world, {
+          observer: eff.observer,
+          role: eff.role,
+          contextRevision,
+          rawProposal: args.proposal,
+          maxTokens,
+          readCardBoxContent: (c) => session.readCardBoxContent(c),
+        });
+        return makeToolResult(
+          res.text,
+          {
+            ok: res.ok,
+            action: 'stage_proposal',
+            status: res.status,
+            stagedInShadow: res.stagedInShadow,
+            commitOpsCount: 0,
+            rejectReasons: res.rejectReasons,
+            quarantineReasons: res.quarantineReasons,
+            tokensIn: res.tokensIn,
+            tokensOut: res.tokensOut,
+            estimatedTokens: res.estimatedTokens,
+            maxTokens: res.maxTokens,
+            truncated: res.truncated,
+            ...(res.packetMeta ? { packetMeta: res.packetMeta } : {}),
+          },
+          !res.ok,
+        );
+      }
 
       // Typed M2 Reasoning / Gap packets (Heimdall sealed-first, zero canon mutation)
       if (args.action === 'context' && (requestedPacketType === 'reasoning' || requestedPacketType === 'gap')) {
@@ -1636,6 +1676,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceIds: resolvedAns.receipt.checkedPassageIds,
             customPayload,
           });
+          recordSessionEnvelopeDigest(session, pkt.packetMeta.contentHash, contextRevision);
           return makeToolResult(pkt.text, {
             ok: true,
             action: 'context',
@@ -1730,6 +1771,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           sourceIds: checkedPassageIds,
           customPayload: gapPayload,
         });
+        recordSessionEnvelopeDigest(session, gapPkt.packetMeta.contentHash, contextRevision);
         return makeToolResult(gapPkt.text, {
           ok: true,
           action: 'context',
@@ -1829,6 +1871,11 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           query: question || undefined,
           emptyReason,
         });
+        recordSessionEnvelopeDigest(session, emptyPacket.packetMeta.contentHash, contextRevision);
+        const parsedEmpty = parseRuneContext(emptyPacket.text);
+        if (parsedEmpty.valid) {
+          recordSessionContextSnapshot(session, `${scopeKey}|${contextRevision}`, parsedEmpty.document);
+        }
         return makeToolResult(emptyPacket.text, {
           ok: true,
           action: args.action,
@@ -1849,6 +1896,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       // Build canonical neighborhood nodes & edges (Heimdall sealed-first + novelty-braked dynamic zoom)
+      const requestedDelta = args.action === 'context' && args.deliveryMode === 'delta';
+      const baseSnap = requestedDelta && args.fromRevision !== undefined
+        ? getSessionPacketState(session).snapshots.get(`${scopeKey}|${args.fromRevision}`)
+        : undefined;
+      const canAttemptDelta = Boolean(
+        requestedDelta && baseSnap && args.fromRevision !== undefined && args.fromRevision <= contextRevision,
+      );
+
       const adj = getWorldAdjacencyIndex(world);
       const visCache = new Map<string, CoreCardRecord | null>();
       const visibleTbdCounts = new Map<string, number>();
@@ -1866,6 +1921,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         isNeighbor: false,
         visibleTbdCount: visibleTbdCounts.get(focalMaskInfo.card.nuid) ?? 0,
         hasConflict: false,
+        skipNoveltyUpdate: canAttemptDelta,
       });
       const packetNodes: LoreContextNode[] = [toPacketNode(focalMaskInfo.card, focalMaskInfo, focalZoom)];
       const packetEdges: LoreContextEdge[] = [];
@@ -1995,6 +2051,65 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
           { ok: true, action: 'token_metrics', focalNuid: focalCard.nuid, metrics },
         );
+      }
+
+      recordSessionEnvelopeDigest(session, packet.packetMeta.contentHash, contextRevision);
+      const parsedTarget = parseRuneContext(packet.text);
+      if (parsedTarget.valid) {
+        recordSessionContextSnapshot(session, `${scopeKey}|${contextRevision}`, parsedTarget.document);
+      }
+
+      if (requestedDelta) {
+        if (canAttemptDelta && baseSnap && parsedTarget.valid) {
+          const deltaPkt = buildRuneContextDeltaPacket(baseSnap, parsedTarget.document, maxTokens, packet.tokensIn);
+          if (deltaPkt) {
+            return makeToolResult(deltaPkt.text, {
+              ok: true,
+              action: 'context',
+              deliveryMode: 'delta',
+              fromRevision: args.fromRevision,
+              toRevision: contextRevision,
+              snapshotHash: packet.packetMeta.contentHash,
+              fallbackToFull: false,
+              focalNuid: focalCard.nuid,
+              focalTitle: focalCard.title,
+              query: question || undefined,
+              passages: packet.passages,
+              passageNuids: packet.passages.map((p) => p.passageId),
+              nodes: deltaPkt.nodes,
+              edges: deltaPkt.edges,
+              tokensIn: deltaPkt.tokensIn,
+              tokensOut: deltaPkt.tokensOut,
+              estimatedTokens: deltaPkt.estimatedTokens,
+              maxTokens: deltaPkt.maxTokens,
+              truncated: deltaPkt.truncated,
+              packetMeta: deltaPkt.packetMeta,
+            });
+          }
+        }
+        return makeToolResult(packet.text, {
+          ok: true,
+          action: 'context',
+          deliveryMode: 'full',
+          fallbackToFull: true,
+          fallbackReason: !baseSnap || args.fromRevision === undefined || args.fromRevision > contextRevision
+            ? 'stale_or_unknown_from_revision'
+            : 'delta_exceeded_max_tokens',
+          focalNuid: focalCard.nuid,
+          focalTitle: focalCard.title,
+          query: question || undefined,
+          passages: packet.passages,
+          passageNuids: packet.passages.map((p) => p.passageId),
+          nodes: packet.nodes,
+          edges: packet.edges,
+          edgeCountIncluded: packet.edges.length,
+          tokensIn: packet.tokensIn,
+          tokensOut: packet.tokensOut,
+          estimatedTokens: packet.estimatedTokens,
+          maxTokens: packet.maxTokens,
+          truncated: packet.truncated,
+          packetMeta: packet.packetMeta,
+        });
       }
 
       return makeToolResult(packet.text, {

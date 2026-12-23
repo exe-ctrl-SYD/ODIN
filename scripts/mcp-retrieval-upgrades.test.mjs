@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   LORE_CONTEXT_VERSION,
+  applyRuneContextDelta,
   parseRuneContext,
   serializeRuneContext,
 } from '../packages/core/dist/index.js';
@@ -777,4 +778,386 @@ test('M2 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for Reasonin
   const outC = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envC, encoding: 'utf8' });
   const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
   assert.equal(outC, outTr, 'M2 Reasoning/Gap packets must be byte-identical across C and tr_TR.UTF-8');
+});
+
+test('M3.1 Proposal two-way staging: 3-tier immune gate, shadowBlock quarantine, zero auto-commit & parser guards', async () => {
+  // Strict parser rejects proposal with commitOpsCount !== 0
+  const badPropText = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"boundaryState":"open","canonMutationAllowed":false,"causalPermMilli":0,"contentHash":"0123456789abcdef","contextRevision":1,"deliveryMode":"full","epistemicAuthority":"unverified_proposal","epistemicPermMilli":500,"estimatedTokens":10,"maxTokens":1200,"packetType":"proposal","producer":"agent:ext","sourceIds":[],"tokensIn":2,"tokensOut":10,"truncated":false}',
+    '@PACKET_PAYLOAD {"candidates":[{"evidenceRefs":["P1"]}],"commitOpsCount":1,"origin":"agent:ext","parentEnvelopeDigest":"0123456789abcdef","riskFlags":[],"targetScope":"scope"}',
+  ].join('\n');
+  assert.equal(parseRuneContext(badPropText).valid, false, 'Proposal with commitOpsCount !== 0 must fail');
+
+  const dir = makeTempDir('odin-m31-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-VALVE',
+        title: 'Main Valve',
+        sig: 'FAC',
+        type: 'FAC',
+        fields: { rating: '[TBD:pressure_rating]' },
+        content: 'Main Valve rating is [TBD:pressure_rating].',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-CLEAN',
+        title: 'Clean Log',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'clean.md', source_start: 0 },
+        content: 'Main Valve operated normally on Tuesday.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-C1',
+        title: 'Log A',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'a.md', source_start: 0 },
+        content: 'Beacon gate was locked at 09:00.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-C2',
+        title: 'Log B',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'b.md', source_start: 0 },
+        content: 'Beacon gate was not locked at 09:00.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-SEALED',
+        title: 'Sealed Note',
+        sig: 'SEC',
+        type: 'SEC',
+        boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+        tags: ['yggdrasil-passage'],
+        content: 'SECRET_PROPOSAL_CANARY',
+      },
+    });
+    session.persistVault();
+    const hashBefore = computeExtendedWorkspaceContentHash(dir).hash;
+
+    // Emit valid Context envelope to get current parentEnvelopeDigest
+    const ctx = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-VALVE',
+      maxTokens: 1200,
+    }, 1);
+    const digest = ctx.structuredContent.packetMeta.contentHash;
+
+    // Tier 1 hard rejects (BEFORE shadowBlock)
+    const rejects = [
+      { label: 'missing origin', args: { origin: '', parentEnvelopeDigest: digest, targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-CLEAN'] }] }, reason: 'missing_origin' },
+      { label: 'spoofed origin', args: { origin: 'creator:odin', parentEnvelopeDigest: digest, targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-CLEAN'] }] }, reason: 'spoofed_origin_creator_odin' },
+      { label: 'missing digest', args: { origin: 'agent:alpha', targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-CLEAN'] }] }, reason: 'missing_parent_envelope_digest' },
+      { label: 'unknown digest', args: { origin: 'agent:alpha', parentEnvelopeDigest: 'deadbeefdeadbeef', targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-CLEAN'] }] }, reason: 'unknown_parent_envelope_digest' },
+      { label: 'nonexistent ref', args: { origin: 'agent:alpha', parentEnvelopeDigest: digest, targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-NOPE'] }] }, reason: 'nonexistent_or_sealed_evidence_ref:PSG-NOPE' },
+      { label: 'sealed ref for player', asRole: 'player', args: { origin: 'agent:alpha', parentEnvelopeDigest: digest, targetScope: 'ENT-VALVE', candidates: [{ evidenceRefs: ['PSG-SEALED'] }] }, reason: 'nonexistent_or_sealed_evidence_ref:PSG-SEALED' },
+    ];
+    for (let i = 0; i < rejects.length; i += 1) {
+      const r = rejects[i];
+      const res = await callTool(mcp, 'odin_muninn', {
+        action: 'stage_proposal',
+        proposal: r.args,
+        ...(r.asRole ? { asRole: r.asRole, asObserver: 'player:ext' } : {}),
+        maxTokens: 1200,
+      }, 10 + i);
+      assert.equal(res.structuredContent.ok, false, r.label);
+      assert.equal(res.structuredContent.status, 'rejected', r.label);
+      assert.equal(res.structuredContent.stagedInShadow, false, r.label);
+      assert.equal(res.structuredContent.commitOpsCount, 0, r.label);
+      assert.ok(res.structuredContent.rejectReasons.includes(r.reason), `${r.label}: got ${res.structuredContent.rejectReasons}`);
+    }
+
+    // Valid staged proposal -> shadowBlock only, commitOpsCount === 0
+    const okProp = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-VALVE',
+        candidates: [{ id: 'c1', targetNuid: 'ENT-VALVE', claim: 'Routine check completed.', evidenceRefs: ['PSG-CLEAN'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 30);
+    assert.equal(okProp.structuredContent.ok, true);
+    assert.equal(okProp.structuredContent.status, 'staged');
+    assert.equal(okProp.structuredContent.stagedInShadow, true);
+    assert.equal(okProp.structuredContent.commitOpsCount, 0);
+    const parsedOk = parseRuneContext(okProp.content[0].text);
+    assert.equal(parsedOk.valid, true, JSON.stringify(parsedOk.diagnostics));
+    assert.equal(parsedOk.document.shadowBlock?.purpose, 'proposal_staging');
+    assert.equal(parsedOk.document.shadowBlock?.fields.commitOpsCount, '0');
+    assert.equal(serializeRuneContext(parsedOk.document, { header: '@RUNE_CONTEXT' }), okProp.content[0].text);
+
+    // Tier 2 quarantine: uncited [TBD] fill + exceeds role perm
+    const qProp = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'player:ext',
+      asRole: 'player',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-VALVE',
+        candidates: [{ id: 'c2', targetNuid: 'ENT-VALVE', field: 'rating', proposedValue: '90 psi', fillsTbd: true, requiredPermMilli: 800, evidenceRefs: [] }],
+        riskFlags: ['uncited'],
+      },
+      maxTokens: 1200,
+    }, 31);
+    assert.equal(qProp.structuredContent.ok, true);
+    assert.equal(qProp.structuredContent.status, 'quarantined');
+    assert.equal(qProp.structuredContent.stagedInShadow, true);
+    assert.equal(qProp.structuredContent.commitOpsCount, 0);
+    assert.ok(qProp.structuredContent.quarantineReasons.some((x) => x.startsWith('uncited_tbd_fill')));
+    assert.ok(qProp.structuredContent.quarantineReasons.some((x) => x.startsWith('exceeds_role_perm')));
+
+    // Tier 2 quarantine: contested passage citation
+    const qContra = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'beacon',
+        candidates: [{ id: 'c3', claim: 'Beacon gate stayed locked.', evidenceRefs: ['PSG-C1'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 32);
+    assert.equal(qContra.structuredContent.status, 'quarantined');
+    assert.equal(qContra.structuredContent.commitOpsCount, 0);
+    assert.ok(qContra.structuredContent.quarantineReasons.some((x) => x.includes('contested')));
+
+    // Zero canon writes across all proposal calls
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore, 'Proposals must never mutate canon');
+
+    // Stale digest rejected after canon write bumps contextRevision
+    engine.commands.card.update({
+      actor: 'creator:tester',
+      nuid: 'ENT-VALVE',
+      patch: { content: 'Main Valve updated inspection note.' },
+    });
+    const staleRes = await callTool(mcp, 'odin_muninn', {
+      action: 'stage_proposal',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-VALVE',
+        candidates: [{ id: 'c4', evidenceRefs: ['PSG-CLEAN'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 33);
+    assert.equal(staleRes.structuredContent.ok, false);
+    assert.equal(staleRes.structuredContent.status, 'rejected');
+    assert.ok(staleRes.structuredContent.rejectReasons.some((x) => x.startsWith('stale_parent_envelope_digest')));
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3.2 opt-in Delta packets: endpoint stubs, byte-identical applyRuneContextDelta & stale fallback', async () => {
+  const dir = makeTempDir('odin-m32-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-A',
+        title: 'Primary Turbine',
+        sig: 'FAC',
+        type: 'FAC',
+        tags: ['asset'],
+        fields: { status: 'online' },
+        content: 'Primary Turbine online.',
+      },
+    });
+    session.persistVault();
+
+    // 1. Emit Context(r1)
+    const r1Res = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-A',
+      maxTokens: 1600,
+    }, 1);
+    const r1Text = r1Res.content[0].text;
+    const r1Doc = parseRuneContext(r1Text).document;
+    const r1Rev = r1Res.structuredContent.packetMeta.contextRevision;
+
+    // 2. Mutate canon: add ENT-B and link ENT-A -> ENT-B (leaving ENT-A unchanged!)
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-B',
+        title: 'Backup Condenser',
+        sig: 'FAC',
+        type: 'FAC',
+        tags: ['asset'],
+        fields: { status: 'standby' },
+        content: 'Backup Condenser standby.',
+      },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: {
+        id: 'L-AB',
+        sourceNuid: 'ENT-A',
+        targetNuid: 'ENT-B',
+        relationshipType: 'feeds',
+        direction: 'forward',
+        axis: 'causal',
+      },
+    });
+    session.persistVault();
+    const hashAfterMut = computeExtendedWorkspaceContentHash(dir).hash;
+
+    // 3. Emit Delta(r1 -> r2)
+    const deltaRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-A',
+      deliveryMode: 'delta',
+      fromRevision: r1Rev,
+      maxTokens: 1600,
+    }, 2);
+    const deltaText = deltaRes.content[0].text;
+    const deltaSc = deltaRes.structuredContent;
+    assert.equal(deltaSc.ok, true);
+    assert.equal(deltaSc.deliveryMode, 'delta');
+    assert.equal(deltaSc.fallbackToFull, false);
+    assert.equal(deltaSc.fromRevision, r1Rev);
+    const parsedDelta = parseRuneContext(deltaText);
+    assert.equal(parsedDelta.valid, true, JSON.stringify(parsedDelta.diagnostics));
+    const stubs = parsedDelta.document.packetPayload.endpointStubs;
+    assert.ok(
+      stubs.some((s) => s.id === 'ENT-A' && s.revision === r1Rev && s.zoom === 0 && s.stub === true),
+      `Expected endpoint stub for unchanged ENT-A, got ${JSON.stringify(stubs)}`,
+    );
+
+    // 4. Reconstruct Context(r2) via applyRuneContextDelta and verify byte-identical match with an independent full Context(r2) session
+    const rebuiltDoc = applyRuneContextDelta(r1Doc, parsedDelta.document);
+    const rebuiltText = serializeRuneContext(rebuiltDoc, { header: '@RUNE_CONTEXT' });
+    const freshSession = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const freshMcp = createOdinMcpServer(freshSession);
+    let independentR2Text = '';
+    try {
+      const freshRes = await callTool(freshMcp, 'odin_muninn', {
+        action: 'context',
+        focalEntity: 'ENT-A',
+        maxTokens: 1600,
+      }, 99);
+      independentR2Text = freshRes.content[0].text;
+    } finally {
+      freshSession.close();
+    }
+    assert.equal(rebuiltText, independentR2Text, 'Rebuilt Context(r2) must match independent full Context(r2) byte-for-byte');
+    assert.equal(rebuiltDoc.packetMeta.deliveryMode, 'full');
+    assert.equal(rebuiltDoc.packetMeta.contextRevision, deltaSc.toRevision);
+    assert.equal(rebuiltDoc.packetMeta.contentHash, deltaSc.snapshotHash);
+    assert.ok(rebuiltDoc.nodes.some((n) => n.id === 'ENT-A' && n.label === 'Primary Turbine' && n.zoom === 2));
+    assert.ok(rebuiltDoc.nodes.some((n) => n.id === 'ENT-B' && n.label === 'Backup Condenser'));
+    assert.ok(rebuiltDoc.edges.some((e) => e.id === 'L-AB'));
+    assert.equal(parseRuneContext(rebuiltText).valid, true);
+
+    // 5. Unknown/stale fromRevision automatically falls back to full Context
+    const fallbackRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-A',
+      deliveryMode: 'delta',
+      fromRevision: 99999,
+      maxTokens: 1600,
+    }, 3);
+    assert.equal(fallbackRes.structuredContent.ok, true);
+    assert.equal(fallbackRes.structuredContent.deliveryMode, 'full');
+    assert.equal(fallbackRes.structuredContent.fallbackToFull, true);
+    assert.equal(fallbackRes.structuredContent.fallbackReason, 'stale_or_unknown_from_revision');
+    assert.equal(parseRuneContext(fallbackRes.content[0].text).valid, true);
+
+    // Zero canon mutation on delta or fallback reads
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashAfterMut);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for Proposal and Delta packets', () => {
+  const childScript = `
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/mcp/dist/index.js')).href)};
+    import { applyRuneContextDelta, parseRuneContext, serializeRuneContext } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-m3-loc-'));
+    const session = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const engine = session.getEngine();
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-I', title: 'Beacon I', sig: 'FAC', type: 'FAC', content: 'Beacon I active.' } });
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'PSG-i', title: 'Log i', sig: 'SEC', type: 'SEC', tags: ['yggdrasil-passage'], content: 'Beacon I verified.' } });
+      const r1 = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'context', focalEntity: 'ENT-I', maxTokens: 1600 } } });
+      const prop = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'stage_proposal', proposal: { origin: 'agent:loc', parentEnvelopeDigest: r1.result.structuredContent.packetMeta.contentHash, targetScope: 'ENT-I', candidates: [{ id: 'c1', claim: 'Verified.', evidenceRefs: ['PSG-i'] }], riskFlags: [] }, maxTokens: 1600 } } });
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-i', title: 'Beacon i', sig: 'FAC', type: 'FAC', content: 'Beacon i standby.' } });
+      engine.commands.link.create({ actor: 'creator:t', mode: 'discovery', link: { id: 'L-Ii', sourceNuid: 'ENT-I', targetNuid: 'ENT-i', relationshipType: 'links', direction: 'forward', axis: 'causal' } });
+      const d = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'context', focalEntity: 'ENT-I', deliveryMode: 'delta', fromRevision: r1.result.structuredContent.packetMeta.contextRevision, maxTokens: 1600 } } });
+      const rebuilt = serializeRuneContext(applyRuneContextDelta(parseRuneContext(r1.result.content[0].text).document, parseRuneContext(d.result.content[0].text).document), { header: '@RUNE_CONTEXT' });
+      process.stdout.write(JSON.stringify({ prop: prop.result.content[0].text, delta: d.result.content[0].text, rebuilt }));
+    } finally {
+      session.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  `;
+  const envC = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+  delete envC.LANGUAGE;
+  const envTr = { ...process.env, LC_ALL: 'tr_TR.UTF-8', LANG: 'tr_TR.UTF-8' };
+  delete envTr.LANGUAGE;
+  const outC = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envC, encoding: 'utf8' });
+  const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
+  assert.equal(outC, outTr, 'M3 Proposal/Delta packets must be byte-identical across C and tr_TR.UTF-8');
 });

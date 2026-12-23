@@ -53,6 +53,58 @@ function validateTypedPacketPayload(meta: RunePacketMeta, payload: RunePacketPay
     return `packetType "${meta.packetType}" requires epistemicAuthority "${expectedAuth}", got "${meta.epistemicAuthority}".`;
   }
   if (meta.deliveryMode === 'delta') {
+    if (meta.fromRevision === undefined || meta.toRevision === undefined) {
+      return 'Delta packet meta requires fromRevision and toRevision.';
+    }
+    if (typeof payload.snapshotHash !== 'string' || !payload.snapshotHash.trim()) {
+      return 'Delta packet payload requires non-empty snapshotHash.';
+    }
+    for (const k of ['addedNodes', 'updatedNodes', 'removedNodeIds', 'addedEdges', 'removedEdgeIds', 'endpointStubs'] as const) {
+      if (!Array.isArray(payload[k])) {
+        return `Delta packet payload requires array field "${k}".`;
+      }
+    }
+    for (const stub of payload.endpointStubs as unknown[]) {
+      if (
+        !isRecord(stub) ||
+        typeof stub.id !== 'string' || !stub.id.trim() ||
+        !isNonNegInt(stub.revision) ||
+        stub.zoom !== 0 ||
+        stub.stub !== true
+      ) {
+        return 'Delta endpointStub must have { id, revision, zoom: 0, stub: true }.';
+      }
+    }
+    return null;
+  }
+  if (meta.packetType === 'proposal') {
+    if (typeof payload.origin !== 'string' || !payload.origin.trim()) {
+      return 'Proposal packet payload requires non-empty string origin.';
+    }
+    if (typeof payload.parentEnvelopeDigest !== 'string' || !payload.parentEnvelopeDigest.trim()) {
+      return 'Proposal packet payload requires non-empty string parentEnvelopeDigest.';
+    }
+    if (typeof payload.targetScope !== 'string' || !payload.targetScope.trim()) {
+      return 'Proposal packet payload requires non-empty string targetScope.';
+    }
+    if (!Array.isArray(payload.candidates) || payload.candidates.length === 0) {
+      return 'Proposal packet payload requires non-empty candidates array.';
+    }
+    for (const cand of payload.candidates) {
+      if (
+        !isRecord(cand) ||
+        !Array.isArray(cand.evidenceRefs) ||
+        !cand.evidenceRefs.every((r) => typeof r === 'string' && r.trim().length > 0)
+      ) {
+        return 'Each proposal candidate requires a string[] evidenceRefs array.';
+      }
+    }
+    if (!Array.isArray(payload.riskFlags) || !payload.riskFlags.every((f) => typeof f === 'string')) {
+      return 'Proposal packet payload requires string[] riskFlags.';
+    }
+    if (payload.commitOpsCount !== 0) {
+      return 'Proposal packet payload requires commitOpsCount === 0.';
+    }
     return null;
   }
   if (meta.packetType === 'context') {

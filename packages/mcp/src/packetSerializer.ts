@@ -4,7 +4,10 @@
 
 import {
   LORE_CONTEXT_VERSION,
+  NEUTRAL_TEST_WORD_TABLES,
+  checkClaimContradictions,
   compareCodeUnit,
+  extractClaimsFromPassages,
   filterCardForObserver,
   serializeRuneContext,
   type BoundaryState,
@@ -18,8 +21,11 @@ import {
   type LoreShadowBlock,
   type ObserverRole,
   type PacketType,
+  type ReasoningPassageInput,
+  type RuneDeltaEndpointStub,
   type RunePacketMeta,
   type RunePacketPassageItem,
+  type RuneProposalCandidate,
 } from '@workspace/core';
 import { estimateTokenCount } from '@workspace/linguistics';
 
@@ -720,5 +726,451 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
     estimatedTokens: minimalTokensOut,
     maxTokens,
     truncated: true,
+  };
+}
+
+export interface ProposalStageResult {
+  readonly ok: boolean;
+  readonly status: 'rejected' | 'staged' | 'quarantined';
+  readonly stagedInShadow: boolean;
+  readonly commitOpsCount: 0;
+  readonly rejectReasons: readonly string[];
+  readonly quarantineReasons: readonly string[];
+  readonly text: string;
+  readonly packetMeta?: RunePacketMeta;
+  readonly tokensIn: number;
+  readonly tokensOut: number;
+  readonly estimatedTokens: number;
+  readonly maxTokens: number;
+  readonly truncated: boolean;
+}
+
+/**
+ * Stateless 3-tier immune gate for two-way Proposal packets:
+ *  Tier 1: Hard reject BEFORE shadowBlock (missing/spoofed origin, missing/stale digest, nonexistent/sealed passage ref).
+ *  Tier 2: Quarantine IN shadowBlock (contested claim, uncited [TBD] fill, exceeds epistemicPermMilli).
+ *  Tier 3: Zero auto-commit (commitOpsCount === 0; ephemeral session storage only).
+ */
+export function evaluateAndStageProposal(
+  session: object,
+  world: CoreWorldState,
+  opts: {
+    readonly observer: string;
+    readonly role: ObserverRole;
+    readonly contextRevision: number;
+    readonly rawProposal: Readonly<Record<string, unknown>> | undefined;
+    readonly maxTokens: number;
+    readonly readCardBoxContent: (card: CoreCardRecord) => string;
+  },
+): ProposalStageResult {
+  const maxTokens = Math.max(64, Math.trunc(opts.maxTokens));
+  const raw = opts.rawProposal ?? {};
+  const origin = typeof raw.origin === 'string' ? raw.origin.trim() : '';
+  const parentEnvelopeDigest = typeof raw.parentEnvelopeDigest === 'string' ? raw.parentEnvelopeDigest.trim() : '';
+  const targetScope = typeof raw.targetScope === 'string' ? raw.targetScope.trim() : '';
+  const rawCandidates = Array.isArray(raw.candidates) ? raw.candidates : [];
+  const riskFlags = Array.isArray(raw.riskFlags)
+    ? raw.riskFlags.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+    : [];
+  const tokensIn = computeTokensIn([origin, targetScope, JSON.stringify(rawCandidates).slice(0, 400)]);
+
+  const rejectReasons: string[] = [];
+  if (!origin) {
+    rejectReasons.push('missing_origin');
+  } else if (origin.toLowerCase() === 'creator:odin') {
+    rejectReasons.push('spoofed_origin_creator_odin');
+  }
+
+  const state = getSessionPacketState(session);
+  if (!parentEnvelopeDigest) {
+    rejectReasons.push('missing_parent_envelope_digest');
+  } else {
+    const digestRev = state.validEnvelopeDigests.get(parentEnvelopeDigest);
+    if (digestRev === undefined) {
+      rejectReasons.push('unknown_parent_envelope_digest');
+    } else if (digestRev !== opts.contextRevision) {
+      rejectReasons.push(`stale_parent_envelope_digest:${digestRev}!=${opts.contextRevision}`);
+    }
+  }
+
+  if (!targetScope) {
+    rejectReasons.push('missing_target_scope');
+  }
+
+  const candidates: RuneProposalCandidate[] = [];
+  if (rawCandidates.length === 0) {
+    rejectReasons.push('empty_candidates');
+  } else {
+    for (let i = 0; i < rawCandidates.length; i += 1) {
+      const c = rawCandidates[i];
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        rejectReasons.push(`invalid_candidate_${i}`);
+        continue;
+      }
+      const cr = c as Record<string, unknown>;
+      const refs = Array.isArray(cr.evidenceRefs)
+        ? cr.evidenceRefs.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).map((r) => r.trim())
+        : null;
+      if (!refs) {
+        rejectReasons.push(`invalid_evidence_refs_${i}`);
+        continue;
+      }
+      for (const ref of refs) {
+        const rawCard = world.cards.get(ref);
+        const masked = applyHeimdallRoleMask(world, rawCard, opts.observer, opts.role);
+        if (!masked) {
+          rejectReasons.push(`nonexistent_or_sealed_evidence_ref:${ref}`);
+        }
+      }
+      candidates.push({
+        ...(typeof cr.id === 'string' ? { id: cr.id } : {}),
+        ...(typeof cr.targetNuid === 'string' ? { targetNuid: cr.targetNuid } : {}),
+        ...(typeof cr.field === 'string' ? { field: cr.field } : {}),
+        ...(typeof cr.proposedValue === 'string' ? { proposedValue: cr.proposedValue } : {}),
+        ...(typeof cr.claim === 'string' ? { claim: cr.claim } : {}),
+        ...(typeof cr.fillsTbd === 'boolean' ? { fillsTbd: cr.fillsTbd } : {}),
+        ...(typeof cr.requiredPermMilli === 'number' && Number.isFinite(cr.requiredPermMilli)
+          ? { requiredPermMilli: Math.trunc(cr.requiredPermMilli) }
+          : {}),
+        evidenceRefs: refs,
+      });
+    }
+  }
+
+  // Tier 1: Hard reject BEFORE shadowBlock
+  if (rejectReasons.length > 0) {
+    const rejectText = `[Immune Gate Rejected] commitOpsCount=0 stagedInShadow=false reasons=${rejectReasons.join(', ')}`;
+    const tokensOut = estimateTokenCount(rejectText);
+    return {
+      ok: false,
+      status: 'rejected',
+      stagedInShadow: false,
+      commitOpsCount: 0,
+      rejectReasons,
+      quarantineReasons: [],
+      text: rejectText,
+      tokensIn,
+      tokensOut,
+      estimatedTokens: tokensOut,
+      maxTokens,
+      truncated: false,
+    };
+  }
+
+  // Tier 2: Quarantine checks against visible passages & Heimdall role-masked permissions
+  const quarantineReasons: string[] = [];
+  const visiblePassages: ReasoningPassageInput[] = [];
+  const knownEntities: string[] = [];
+  let idx = 0;
+  for (const rawCard of world.cards.values()) {
+    const masked = applyHeimdallRoleMask(world, rawCard, opts.observer, opts.role);
+    if (!masked) continue;
+    if ((masked.card.tags ?? []).includes('yggdrasil-passage')) {
+      visiblePassages.push({
+        passageId: masked.card.nuid,
+        text: opts.readCardBoxContent(masked.card),
+        title: masked.card.title,
+        storyOrderBase: idx * 1000,
+        boundary: masked.card.boundary ?? null,
+        parentPlaceNuid: masked.card.parentPlaceNuid ?? null,
+      });
+      idx += 1;
+    } else if (masked.card.title.trim()) {
+      knownEntities.push(masked.card.title.trim());
+    }
+  }
+  const extracted = extractClaimsFromPassages(visiblePassages, {
+    observerRole: opts.role,
+    world,
+    knownEntities,
+    wordTables: NEUTRAL_TEST_WORD_TABLES,
+  });
+  const contra = checkClaimContradictions(extracted.claims, {
+    wordTables: NEUTRAL_TEST_WORD_TABLES,
+  });
+  const contestedSubjects = new Set(contra.conflicts.map((cf) => cf.subject.toLowerCase()));
+  const rolePerm = roleCeilingEpistemicPerm(opts.role);
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    if (cand.fillsTbd === true && cand.evidenceRefs.length === 0) {
+      quarantineReasons.push(`uncited_tbd_fill:${i}`);
+    }
+    if (cand.targetNuid) {
+      const targetMask = applyHeimdallRoleMask(world, world.cards.get(cand.targetNuid), opts.observer, opts.role);
+      if (targetMask) {
+        if (cand.field && cand.evidenceRefs.length === 0) {
+          const curVal = String(targetMask.card.fields?.[cand.field] ?? '');
+          if (curVal.includes('[TBD')) {
+            quarantineReasons.push(`uncited_tbd_fill:${cand.targetNuid}.${cand.field}`);
+          }
+        }
+        if (
+          targetMask.epistemicPermMilli < 500 ||
+          (cand.requiredPermMilli !== undefined && cand.requiredPermMilli > targetMask.epistemicPermMilli)
+        ) {
+          quarantineReasons.push(`exceeds_epistemic_perm:${cand.targetNuid}`);
+        }
+      }
+    }
+    if (cand.requiredPermMilli !== undefined && cand.requiredPermMilli > rolePerm) {
+      quarantineReasons.push(`exceeds_role_perm:${i}`);
+    }
+    const textBlob = `${cand.claim ?? ''} ${cand.proposedValue ?? ''}`.toLowerCase();
+    for (const subj of contestedSubjects) {
+      if (subj && textBlob.includes(subj)) {
+        quarantineReasons.push(`touches_contested_claim:${subj}`);
+      }
+    }
+    if (contra.conflicts.some((cf) => (
+      cand.evidenceRefs.includes(cf.passageAId) || cand.evidenceRefs.includes(cf.passageBId)
+    ))) {
+      quarantineReasons.push(`cites_contested_passage:${i}`);
+    }
+  }
+
+  const dedupQuarantine = [...new Set(quarantineReasons)].sort(compareCodeUnit);
+  const status: 'staged' | 'quarantined' = dedupQuarantine.length > 0 ? 'quarantined' : 'staged';
+
+  // Tier 3: Zero auto-commit — stage ONLY in ephemeral session shadowProposals
+  const shadowPayload: Record<string, unknown> = {
+    candidates,
+    commitOpsCount: 0,
+    origin,
+    parentEnvelopeDigest,
+    quarantineReasons: dedupQuarantine,
+    riskFlags,
+    status,
+    targetScope,
+  };
+  const shadowBlock: LoreShadowBlock = {
+    purpose: 'proposal_staging',
+    systemNote: status === 'quarantined'
+      ? 'Quarantined in shadowBlock awaiting explicit writer review; commitOpsCount=0.'
+      : 'Staged in shadowBlock awaiting explicit writer review; commitOpsCount=0.',
+    fields: {
+      commitOpsCount: '0',
+      origin,
+      parentEnvelopeDigest,
+      quarantineCount: String(dedupQuarantine.length),
+      status,
+      targetScope,
+    },
+  };
+  appendCappedShadowProposal(state, shadowPayload);
+
+  const sourceIds = [...new Set(candidates.flatMap((c) => c.evidenceRefs))].sort(compareCodeUnit);
+  const pkt = serializeMcpContextPacket({
+    packetType: 'proposal',
+    epistemicAuthority: 'unverified_proposal',
+    producer: origin,
+    contextRevision: opts.contextRevision,
+    boundaryState: status === 'quarantined' ? 'isolated' : 'open',
+    epistemicPermMilli: rolePerm,
+    causalPermMilli: 0,
+    queryTextArgs: [origin, targetScope],
+    maxTokens,
+    nodes: [],
+    edges: [],
+    passages: [],
+    sourceIds,
+    customPayload: shadowPayload,
+    shadowBlock,
+  });
+
+  return {
+    ok: true,
+    status,
+    stagedInShadow: true,
+    commitOpsCount: 0,
+    rejectReasons: [],
+    quarantineReasons: dedupQuarantine,
+    text: pkt.text,
+    packetMeta: pkt.packetMeta,
+    tokensIn: pkt.tokensIn,
+    tokensOut: pkt.tokensOut,
+    estimatedTokens: pkt.estimatedTokens,
+    maxTokens: pkt.maxTokens,
+    truncated: pkt.truncated,
+  };
+}
+
+/**
+ * Build an opt-in @RUNE_CONTEXT 1 Delta packet (r1 -> r2) with minimal endpoint stubs
+ * for unchanged r1 nodes touched by addedEdges so strict parseRuneContext stays valid.
+ * Returns null if the delta exceeds maxTokens (caller falls back to full Context).
+ */
+export function buildRuneContextDeltaPacket(
+  baseDoc: LoreContextDocument,
+  targetDoc: LoreContextDocument,
+  maxTokens: number,
+  tokensIn: number,
+): McpPacketBuildResult | null {
+  const baseMeta = baseDoc.packetMeta;
+  const targetMeta = targetDoc.packetMeta;
+  if (!baseMeta || !targetMeta) return null;
+  const fromRevision = baseMeta.contextRevision;
+  const toRevision = targetMeta.contextRevision;
+  if (fromRevision > toRevision) return null;
+
+  const baseNodes = new Map<string, LoreContextNode>(baseDoc.nodes.map((n) => [n.id, n]));
+  const targetNodes = new Map<string, LoreContextNode>(targetDoc.nodes.map((n) => [n.id, n]));
+  const addedNodes: LoreContextNode[] = [];
+  const updatedNodes: LoreContextNode[] = [];
+  const removedNodeIds: string[] = [];
+
+  for (const [id, tNode] of targetNodes.entries()) {
+    const bNode = baseNodes.get(id);
+    if (!bNode) {
+      addedNodes.push(tNode);
+    } else if (JSON.stringify(bNode) !== JSON.stringify(tNode)) {
+      updatedNodes.push(tNode);
+    }
+  }
+  for (const id of baseNodes.keys()) {
+    if (!targetNodes.has(id)) removedNodeIds.push(id);
+  }
+  addedNodes.sort((a, b) => compareCodeUnit(a.id, b.id));
+  updatedNodes.sort((a, b) => compareCodeUnit(a.id, b.id));
+  removedNodeIds.sort(compareCodeUnit);
+
+  const baseEdges = new Map<string, LoreContextEdge>(baseDoc.edges.map((e) => [e.id, e]));
+  const targetEdges = new Map<string, LoreContextEdge>(targetDoc.edges.map((e) => [e.id, e]));
+  const addedEdges: LoreContextEdge[] = [];
+  const removedEdgeIds: string[] = [];
+  for (const [id, tEdge] of targetEdges.entries()) {
+    const bEdge = baseEdges.get(id);
+    if (!bEdge || JSON.stringify(bEdge) !== JSON.stringify(tEdge)) {
+      addedEdges.push(tEdge);
+    }
+  }
+  for (const id of baseEdges.keys()) {
+    if (!targetEdges.has(id)) removedEdgeIds.push(id);
+  }
+  addedEdges.sort((a, b) => compareCodeUnit(a.id, b.id));
+  removedEdgeIds.sort(compareCodeUnit);
+
+  // Build minimal endpoint stubs for unchanged r1 nodes referenced by addedEdges
+  const changedNodeIds = new Set<string>([...addedNodes.map((n) => n.id), ...updatedNodes.map((n) => n.id)]);
+  const stubIdSet = new Set<string>();
+  for (const e of addedEdges) {
+    if (!changedNodeIds.has(e.source) && baseNodes.has(e.source)) stubIdSet.add(e.source);
+    if (!changedNodeIds.has(e.target) && baseNodes.has(e.target)) stubIdSet.add(e.target);
+  }
+  const stubIds = [...stubIdSet].sort(compareCodeUnit);
+  const endpointStubs: RuneDeltaEndpointStub[] = stubIds.map((id) => ({
+    id,
+    revision: fromRevision,
+    zoom: 0,
+    stub: true,
+  }));
+  const stubWireNodes: LoreContextNode[] = stubIds.map((id) => ({
+    id,
+    type: 'Stub',
+    label: id,
+    canonicalFacts: { revision: fromRevision, stub: true },
+    tags: ['delta-endpoint-stub'],
+    utilities: {},
+    zoom: 0,
+  }));
+
+  // Passage diffs
+  const basePassagesRaw = Array.isArray(baseDoc.packetPayload?.passages)
+    ? (baseDoc.packetPayload!.passages as RunePacketPassageItem[])
+    : [];
+  const targetPassagesRaw = Array.isArray(targetDoc.packetPayload?.passages)
+    ? (targetDoc.packetPayload!.passages as RunePacketPassageItem[])
+    : [];
+  const basePassages = new Map(basePassagesRaw.map((p) => [p.passageId, p]));
+  const targetPassages = new Map(targetPassagesRaw.map((p) => [p.passageId, p]));
+  const addedPassages: RunePacketPassageItem[] = [];
+  const updatedPassages: RunePacketPassageItem[] = [];
+  const removedPassageIds: string[] = [];
+  for (const [id, tp] of targetPassages.entries()) {
+    const bp = basePassages.get(id);
+    if (!bp) addedPassages.push(tp);
+    else if (JSON.stringify(bp) !== JSON.stringify(tp)) updatedPassages.push(tp);
+  }
+  for (const id of basePassages.keys()) {
+    if (!targetPassages.has(id)) removedPassageIds.push(id);
+  }
+  removedPassageIds.sort(compareCodeUnit);
+  const passageOrder = targetPassagesRaw.map((p) => p.passageId);
+
+  const wireNodes = [...addedNodes, ...updatedNodes, ...stubWireNodes].sort((a, b) => compareCodeUnit(a.id, b.id));
+  const payload: Record<string, unknown> = {
+    addedEdges,
+    addedNodes,
+    addedPassages,
+    endpointStubs,
+    fromRevision,
+    passageOrder,
+    removedEdgeIds,
+    removedNodeIds,
+    removedPassageIds,
+    snapshotHash: targetMeta.contentHash,
+    targetMeta,
+    toRevision,
+    updatedNodes,
+    updatedPassages,
+  };
+  if (typeof targetDoc.packetPayload?.query === 'string') payload.query = targetDoc.packetPayload.query;
+  if (typeof targetDoc.packetPayload?.focalTitle === 'string') payload.focalTitle = targetDoc.packetPayload.focalTitle;
+  if (typeof targetDoc.packetPayload?.note === 'string') payload.note = targetDoc.packetPayload.note;
+
+  let tokensOut = 0;
+  let text = '';
+  let deltaMeta: RunePacketMeta = {
+    packetType: 'context',
+    deliveryMode: 'delta',
+    fromRevision,
+    toRevision,
+    epistemicAuthority: 'canon',
+    canonMutationAllowed: false,
+    contextRevision: toRevision,
+    contentHash: fnv1a64Hex(JSON.stringify({ f: fromRevision, t: toRevision, sh: targetMeta.contentHash, ae: addedEdges.map((e) => e.id), re: removedEdgeIds, rn: removedNodeIds })),
+    producer: targetMeta.producer,
+    sourceIds: targetMeta.sourceIds,
+    boundaryState: targetMeta.boundaryState,
+    epistemicPermMilli: targetMeta.epistemicPermMilli,
+    causalPermMilli: targetMeta.causalPermMilli,
+    ...(targetMeta.summaryDigest !== undefined ? { summaryDigest: targetMeta.summaryDigest } : {}),
+    tokensIn,
+    tokensOut: 0,
+    estimatedTokens: 0,
+    maxTokens,
+    truncated: false,
+  };
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    deltaMeta = { ...deltaMeta, tokensOut, estimatedTokens: tokensOut };
+    const doc: LoreContextDocument = {
+      version: LORE_CONTEXT_VERSION,
+      nodes: wireNodes,
+      edges: addedEdges,
+      simulationState: null,
+      activeEvent: null,
+      memoryReferences: [],
+      packetMeta: deltaMeta,
+      packetPayload: payload,
+    };
+    text = serializeRuneContext(doc, { header: '@RUNE_CONTEXT' });
+    const measured = estimateTokenCount(text);
+    if (measured === tokensOut) break;
+    tokensOut = measured;
+  }
+
+  if (!fitsHardBudget(text, maxTokens)) return null;
+  return {
+    text,
+    packetMeta: deltaMeta,
+    passages: targetPassagesRaw,
+    nodes: wireNodes,
+    edges: addedEdges,
+    tokensIn,
+    tokensOut,
+    estimatedTokens: tokensOut,
+    maxTokens,
+    truncated: false,
   };
 }

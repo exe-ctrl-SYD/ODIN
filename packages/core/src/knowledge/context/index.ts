@@ -4,4 +4,5 @@
 export * from './types';
 export * from './parser';
 export * from './serializer';
+export * from './delta';
 export * from './fromSemanticGraph';
