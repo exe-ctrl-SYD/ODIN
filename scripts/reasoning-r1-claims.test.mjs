@@ -424,3 +424,83 @@ test('R1 audit cleanups: tightened triple extraction, roleWordTable consultation
   assert.deepEqual(roleSpeech.roleMentions, ['inspector']);
 });
 
+test('R1 Pre-R3 regression: pronoun subjects, am/was + -ed adjectives, passive-with-by, and possessives', () => {
+  const sheNever = extractClaimsFromPassage({
+    passageId: 'P-SHE',
+    text: 'She never went back.',
+  })[0];
+  assert.equal(sheNever.subject, 'she');
+  assert.equal(sheNever.relation, 'go');
+  assert.equal(sheNever.value, 'back');
+  assert.equal(sheNever.polarity, 'no');
+  assert.equal(sheNever.mode, 'fact');
+
+  const heWalked = extractClaimsFromPassage({
+    passageId: 'P-HE',
+    text: 'He walked home.',
+  })[0];
+  assert.equal(heWalked.subject, 'he');
+  assert.equal(heWalked.relation, 'walk');
+  assert.equal(heWalked.value, 'home');
+  assert.equal(heWalked.polarity, 'yes');
+  assert.equal(heWalked.mode, 'fact');
+
+  const iAmTired = extractClaimsFromPassage({
+    passageId: 'P-TIRED',
+    text: 'I am tired.',
+  })[0];
+  assert.equal(iAmTired.subject, 'I');
+  assert.equal(iAmTired.relation, 'is');
+  assert.equal(iAmTired.value, 'tired');
+  assert.equal(iAmTired.polarity, 'yes');
+  assert.equal(iAmTired.mode, 'fact');
+
+  const sheWasTired = extractClaimsFromPassage({
+    passageId: 'P-SHE-TIRED',
+    text: 'She was tired.',
+  })[0];
+  assert.equal(sheWasTired.subject, 'she');
+  assert.equal(sheWasTired.relation, 'is');
+  assert.equal(sheWasTired.value, 'tired');
+
+  const iAmNotTired = extractClaimsFromPassage({
+    passageId: 'P-NOT-TIRED',
+    text: 'I am not tired.',
+  })[0];
+  assert.equal(iAmNotTired.subject, 'I');
+  assert.equal(iAmNotTired.relation, 'is');
+  assert.equal(iAmNotTired.value, 'tired');
+  assert.equal(iAmNotTired.polarity, 'no');
+
+  const passiveBy = extractClaimsFromPassage({
+    passageId: 'P-PASSIVE',
+    text: 'The door was opened by Mara.',
+  })[0];
+  assert.equal(passiveBy.subject, 'door');
+  assert.equal(passiveBy.relation, 'open');
+  assert.equal(passiveBy.value, 'mara');
+
+  const theyKnow = extractClaimsFromPassage({
+    passageId: 'P-THEY-KNOW',
+    text: 'They know the code.',
+  })[0];
+  assert.equal(theyKnow.subject, 'they');
+  assert.equal(theyKnow.relation, 'know');
+  assert.equal(theyKnow.value, 'code');
+
+  const iKnow = extractClaimsFromPassage({
+    passageId: 'P-I-KNOW',
+    text: 'I know the code.',
+  })[0];
+  assert.equal(iKnow.subject, 'I');
+  assert.equal(iKnow.relation, 'know');
+  assert.equal(iKnow.value, 'code');
+
+  const herLamp = extractClaimsFromPassage({
+    passageId: 'P-HER-LAMP',
+    text: 'Her lamp was lit.',
+  })[0];
+  assert.equal(herLamp.subject, 'lamp');
+  assert.equal(herLamp.relation, 'is');
+  assert.equal(herLamp.value, 'lit');
+});

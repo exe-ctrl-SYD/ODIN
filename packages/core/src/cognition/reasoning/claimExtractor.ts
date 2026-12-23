@@ -7,6 +7,7 @@ import type { CoreWorldState } from '../../persistence/store';
 import { fxLog2Micro } from '../../sim/planetary/equilibrium';
 import { isCardHeimdallBoundaryRestricted } from '../taskSchema';
 import {
+  PROTECTED_ED_WORDS,
   detectWholeWordPolarity,
   extractContentTerms,
   tokenizeClaimText,
@@ -789,6 +790,42 @@ const CLAUSE_LEADERS_AND_NON_PREDICATES: ReadonlySet<string> = new Set([
   'slowly',
   'quickly',
   'carefully',
+  'who',
+  'whom',
+  'whose',
+  'which',
+  'what',
+  'why',
+  'how',
+]);
+
+const SUBJECT_PRONOUNS: ReadonlySet<string> = new Set([
+  'he',
+  'she',
+  'they',
+  'you',
+  'it',
+  'we',
+  'i',
+  'someone',
+  'somebody',
+  'anyone',
+  'anybody',
+  'everyone',
+  'everybody',
+]);
+
+const POSSESSIVE_DETERMINERS: ReadonlySet<string> = new Set([
+  'his',
+  'her',
+  'their',
+  'your',
+  'my',
+  'our',
+  'its',
+]);
+
+const NON_PREDICATE_PRONOUNS: ReadonlySet<string> = new Set([
   'he',
   'she',
   'they',
@@ -799,13 +836,10 @@ const CLAUSE_LEADERS_AND_NON_PREDICATES: ReadonlySet<string> = new Set([
   'their',
   'you',
   'your',
-  'who',
-  'whom',
-  'whose',
-  'which',
-  'what',
-  'why',
-  'how',
+  'yours',
+  'ours',
+  'its',
+  'it',
 ]);
 
 const LINKING_VERBS: ReadonlySet<string> = new Set([
@@ -1101,8 +1135,11 @@ function extractTripleFields(
   for (let i = clauseStartIdx; i < allTokens.length; i += 1) {
     const tok = allTokens[i];
     if (tok.isNegation) continue;
-    if (tok.isFirstPerson) {
+    if (tok.isFirstPerson || SUBJECT_PRONOUNS.has(tok.lower)) {
       seenSubjectPosToken = true;
+      continue;
+    }
+    if (POSSESSIVE_DETERMINERS.has(tok.lower) || NON_PREDICATE_PRONOUNS.has(tok.lower)) {
       continue;
     }
     if (CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) {
@@ -1110,19 +1147,28 @@ function extractTripleFields(
     }
 
     if (LINKING_VERBS.has(tok.lower)) {
-      // Check ahead (skipping negation/adverbs) for a progressive or auxiliary main verb.
+      // Check ahead (skipping negation/adverbs) for a progressive or passive 'by' main verb.
       let mainVerbIdx = -1;
       for (let j = i + 1; j < Math.min(allTokens.length, i + 4); j += 1) {
         const nextTok = allTokens[j];
         if (nextTok.isNegation || CLAUSE_LEADERS_AND_NON_PREDICATES.has(nextTok.lower)) continue;
-        const isProgressive = nextTok.lower.endsWith('ing') && nextTok.lower.length > 4;
+        const isProgressive =
+          nextTok.lower.endsWith('ing') &&
+          nextTok.lower.length > 4 &&
+          !lookupSlotFamilyValue(tables, nextTok.lower) &&
+          !lookupSlotFamilyValue(tables, nextTok.stem);
         const isIrregParticiple = IRREGULAR_PAST_PARTICIPLES.has(nextTok.lower);
         const isNonSlotEd =
           nextTok.lower.endsWith('ed') &&
           nextTok.lower.length > 4 &&
           !lookupSlotFamilyValue(tables, nextTok.lower) &&
           !lookupSlotFamilyValue(tables, nextTok.stem);
-        if (COPULA_VERBS.has(tok.lower) && (isProgressive || isIrregParticiple || isNonSlotEd)) {
+        const isPassiveWithBy =
+          (isIrregParticiple || isNonSlotEd) &&
+          !PROTECTED_ED_WORDS.has(nextTok.lower) &&
+          j + 1 < allTokens.length &&
+          allTokens[j + 1].lower === 'by';
+        if (COPULA_VERBS.has(tok.lower) && (isProgressive || isPassiveWithBy)) {
           mainVerbIdx = j;
         }
         break;
@@ -1175,7 +1221,15 @@ function extractTripleFields(
     let skippedSubject = false;
     for (let i = clauseStartIdx; i < allTokens.length; i += 1) {
       const tok = allTokens[i];
-      if (tok.isNegation || tok.isStopWord || tok.isFirstPerson) continue;
+      if (tok.isNegation) continue;
+      if (tok.isFirstPerson || SUBJECT_PRONOUNS.has(tok.lower)) {
+        skippedSubject = true;
+        continue;
+      }
+      if (POSSESSIVE_DETERMINERS.has(tok.lower) || NON_PREDICATE_PRONOUNS.has(tok.lower)) {
+        continue;
+      }
+      if (tok.isStopWord) continue;
       if (CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) continue;
       if (referentSubject && findWholePhrase(referentSubject.toLowerCase(), tok.lower) !== -1) {
         skippedSubject = true;
@@ -1200,7 +1254,16 @@ function extractTripleFields(
     const preTokens: typeof allTokens = [];
     for (let i = clauseStartIdx; i < preLimit; i += 1) {
       const tok = allTokens[i];
-      if (tok.isNegation || tok.isStopWord || CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)) continue;
+      if (
+        tok.isNegation ||
+        tok.isStopWord ||
+        COPULA_VERBS.has(tok.lower) ||
+        AUX_VERBS.has(tok.lower) ||
+        POSSESSIVE_DETERMINERS.has(tok.lower) ||
+        CLAUSE_LEADERS_AND_NON_PREDICATES.has(tok.lower)
+      ) {
+        continue;
+      }
       if (tok.isFirstPerson) continue;
       preTokens.push(tok);
     }
@@ -1217,6 +1280,8 @@ function extractTripleFields(
 
     if (roleSubject) {
       subject = roleSubject;
+    } else if (preTokens.length === 1 && SUBJECT_PRONOUNS.has(preTokens[0].lower)) {
+      subject = preTokens[0].lower;
     } else if (preTokens.length > 0) {
       const allCapitalized = preTokens.every(
         (t) => t.surface.length > 0 && t.surface.charCodeAt(0) >= 65 && t.surface.charCodeAt(0) <= 90,

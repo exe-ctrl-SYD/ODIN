@@ -10,10 +10,12 @@ import {
   CognitiveSymbolTable,
   FactArena,
   MetacognitiveRspEngine,
+  NEUTRAL_TEST_WORD_TABLES,
   SOURCE_TRUST_TIER_META,
   attendWorkingDesk,
   buildCsrFromWorld,
   buildYmirLoreScriptDraft,
+  checkPassageContradictions,
   collapseSuperpositions,
   combineSourceEvidence,
   compareCodeUnit,
@@ -24,6 +26,7 @@ import {
   countCspSolutionsUpTo,
   createInfluenceFieldSet,
   createMctsTreePool,
+  deriveTextPolarityForEvidence,
   diffuseChannel,
   discoverSynthesizableClusters,
   formatSourceTrustTierDisplay,
@@ -31,6 +34,7 @@ import {
   inferSourceTrustTier,
   injectModulationIntoArena,
   loadWorldIntoArena,
+  lookupSlotFamilyValue,
   nextBestClue,
   normalizeSourceTrustTier,
   reconcileCanon,
@@ -38,6 +42,7 @@ import {
   runMctsSearch,
   runSoIsmctsSearch,
   seedChannel,
+  tokenizeClaimText,
   topKInfluencedNodes,
   type BlindClueProbe,
   type CluePickerCandidate,
@@ -665,7 +670,10 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       .array(
         z.object({
           sourceId: z.string().describe('URL, DOI, file path, or witness ID (deduped by canonical independent source family).'),
-          polarity: z.enum(['supports', 'contradicts']),
+          polarity: z
+            .enum(['supports', 'contradicts'])
+            .optional()
+            .describe('Ignored: polarity is derived strictly from excerpt text.'),
           trustTier: z.string().optional().describe('Tier (peer-reviewed, report, textbook, user-note, unverified_claim, model).'),
           excerpt: z.string().optional(),
         }),
@@ -748,11 +756,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         });
 
         const familyKeyByRoot = new Map<number, string>();
-        const familyMap = new Map<
-          string,
-          { host: string; count: number; tier: SourceTrustTier; tiers: Set<SourceTrustTier>; stances: Set<string>; contentMatched: boolean }
-        >();
-        const evidenceItems = rawSources.map((s, idx) => {
+        const resolvedFamilyKeys = rawSources.map((_, idx) => {
           const root = findRoot(idx);
           const meta = itemMeta[idx];
           let famKey = familyKeyByRoot.get(root);
@@ -760,6 +764,81 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             famKey = itemMeta[root].baseKey || meta.baseKey || `src-${root}`;
             familyKeyByRoot.set(root, famKey);
           }
+          return famKey;
+        });
+
+        // Derive polarity strictly from claim/excerpt text — ignore caller-supplied s.polarity completely.
+        const findSlotMatchInText = (text: string) => {
+          const toks = tokenizeClaimText(text, { removeStopWords: false, stem: true, preservePronouns: false });
+          for (let i = toks.length - 1; i >= 0; i -= 1) {
+            const tok = toks[i];
+            if (tok.isStopWord || tok.isNegation) continue;
+            const hit =
+              lookupSlotFamilyValue(NEUTRAL_TEST_WORD_TABLES, tok.lower) ??
+              lookupSlotFamilyValue(NEUTRAL_TEST_WORD_TABLES, tok.stem);
+            if (hit) return hit;
+          }
+          return null;
+        };
+
+        const subjectPolarity = deriveTextPolarityForEvidence(subject);
+        const subjectSlot = findSlotMatchInText(subject);
+        const slotAt = rawSources.map((s) => (s.excerpt?.trim() ? findSlotMatchInText(s.excerpt.trim()) : null));
+        const evPassages = rawSources
+          .map((s, idx) => ({
+            passageId: `ev-${idx}`,
+            text: (s.excerpt ?? '').trim(),
+            speaker: resolvedFamilyKeys[idx],
+            storyOrderBase: idx * 100,
+          }))
+          .filter((p) => p.text.length > 0);
+        const contradictionReport = checkPassageContradictions(evPassages, {
+          wordTables: NEUTRAL_TEST_WORD_TABLES,
+        });
+
+        const derivedStanceByIdx: Array<'support' | 'contradict'> = rawSources.map((s) => {
+          const excerpt = (s.excerpt ?? '').trim();
+          const exPol = excerpt ? deriveTextPolarityForEvidence(excerpt) : subjectPolarity;
+          return exPol !== subjectPolarity ? 'contradict' : 'support';
+        });
+
+        const parseEvIdx = (passageId: string): number => {
+          if (!passageId.startsWith('ev-')) return -1;
+          const n = Number.parseInt(passageId.slice(3), 10);
+          return Number.isInteger(n) && n >= 0 && n < rawSources.length ? n : -1;
+        };
+
+        for (const conflict of contradictionReport.conflicts) {
+          const idxA = parseEvIdx(conflict.passageAId);
+          const idxB = parseEvIdx(conflict.passageBId);
+          if (idxA === -1 || idxB === -1) continue;
+          if (derivedStanceByIdx[idxA] !== derivedStanceByIdx[idxB]) continue;
+
+          if (conflict.slotFamily && subjectSlot && subjectSlot.familyId === conflict.slotFamily) {
+            const aOpposesSubject =
+              slotAt[idxA] !== null && slotAt[idxA]!.canonicalValue !== subjectSlot.canonicalValue;
+            const bOpposesSubject =
+              slotAt[idxB] !== null && slotAt[idxB]!.canonicalValue !== subjectSlot.canonicalValue;
+            if (aOpposesSubject && !bOpposesSubject) {
+              derivedStanceByIdx[idxA] = 'contradict';
+              continue;
+            }
+            if (bOpposesSubject && !aOpposesSubject) {
+              derivedStanceByIdx[idxB] = 'contradict';
+              continue;
+            }
+          }
+          derivedStanceByIdx[idxB] = derivedStanceByIdx[idxA] === 'support' ? 'contradict' : 'support';
+        }
+
+        const familyMap = new Map<
+          string,
+          { host: string; count: number; tier: SourceTrustTier; tiers: Set<SourceTrustTier>; stances: Set<string>; contentMatched: boolean }
+        >();
+        const evidenceItems = rawSources.map((s, idx) => {
+          const meta = itemMeta[idx];
+          const famKey = resolvedFamilyKeys[idx];
+          const derivedStance = derivedStanceByIdx[idx];
           const fam = familyMap.get(famKey) ?? {
             host: famKey,
             count: 0,
@@ -774,14 +853,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             fam.tier = meta.resolvedTier;
           }
           if (meta.baseKey !== famKey && meta.contentHash) fam.contentMatched = true;
-          fam.stances.add(s.polarity);
+          fam.stances.add(derivedStance === 'support' ? 'supports' : 'contradicts');
           familyMap.set(famKey, fam);
 
           return {
             sourceDoc: s.sourceId,
             independentSourceId: famKey,
             tier: meta.resolvedTier,
-            stance: (s.polarity === 'supports' ? 'support' : 'contradict') as 'support' | 'contradict',
+            stance: derivedStance,
             value: s.excerpt ?? subject,
           };
         });
@@ -797,7 +876,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
                   .map(formatSourceTrustTierDisplay)
                   .join('/')})`
               : `tier=${tierLabel}`;
-          return `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, ${tierDisplay}, stance=${Array.from(f.stances).join('/')})`;
+          return `  - family="${f.host}" (submissions=${f.count}${f.contentMatched ? ', crossHostMirrorDedup=true' : ''}, ${tierDisplay}, stance=${Array.from(f.stances).sort(compareCodeUnit).join('/')})`;
         });
 
         session.crucible.recordStep({
@@ -836,6 +915,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             claimSubject: subject,
             deduplicatedFamilies: Array.from(familyMap.keys()),
             verdict,
+            contradictions: contradictionReport,
+            polaritySource: 'text_derived',
           },
         );
       }

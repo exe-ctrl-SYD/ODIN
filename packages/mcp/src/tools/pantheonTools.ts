@@ -1581,8 +1581,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (!card || card.deleted) problems.push(`unrelated_card_removed:${nuid}`);
         }
         const verified = u.ok && problems.length === 0;
+        const undoneChangeIds = verified ? activeRequested.map((c) => c.changeId) : [];
         if (!verified) {
           restoreCanon(engine, worldId, preUndo);
+        } else {
+          const undoneBatches = new Set(activeRequested.map((c) => c.batchId).filter(Boolean));
+          for (const bid of undoneBatches) {
+            session.getNarratorReadingStore?.().undoByBatchId(bid);
+          }
         }
         session.persistVault();
         rpcCtx.notifyResourceUpdated('odin://vault/summary');
@@ -1599,11 +1605,6 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             },
             true,
           );
-        }
-        const undoneChangeIds = activeRequested.map((c) => c.changeId);
-        const undoneBatches = new Set(activeRequested.map((c) => c.batchId).filter(Boolean));
-        for (const bid of undoneBatches) {
-          session.getNarratorReadingStore?.().undoByBatchId(bid);
         }
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Undid ${undoneChangeIds.length} change(s) for "${targetId}"`,
