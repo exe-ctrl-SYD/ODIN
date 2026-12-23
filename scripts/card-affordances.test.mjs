@@ -348,3 +348,82 @@ test('Task 3.6b HTTP: /api/norn/plan and /api/norn/learn surface affordance_* ke
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 0 Security & Slot Budgets: fail-closed role check, live blockers, whyBlocked receipts & balanced slots', () => {
+  const store = createInMemoryStore({ default: { settings: { authoringMode: 'discovery' } } });
+  const engine = createEngine({ store });
+
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-SEALED',
+      title: 'Secret Blueprint',
+      sig: 'OBJ',
+      type: 'OBJ',
+      tags: ['#sealed'],
+      boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+      content: 'Classified schematic.',
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-PUBLIC',
+      title: 'Errand Truck',
+      sig: 'OBJ',
+      type: 'OBJ',
+      tags: ['#driving_errand', '#archer'],
+      content: 'Vehicle ready for errands.',
+      fields: {
+        fuel_level: '[TBD: current tank level?]',
+      },
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-FUEL',
+      title: 'Diesel Tank',
+      sig: 'OBJ',
+      type: 'OBJ',
+      content: 'Backup diesel reservoir.',
+    },
+  });
+  engine.commands.link.create({
+    actor: 'creator:odin',
+    link: {
+      id: 'L-TRUCK-FUEL',
+      sourceNuid: 'CARD-PUBLIC',
+      targetNuid: 'CARD-FUEL',
+      relationshipType: 'powered_by',
+      direction: 'forward',
+      axis: 'causal',
+    },
+  });
+
+  const world = engine.store.getWorld('default');
+
+  // 1. P0 Fail-closed: role undefined or observer spoofing 'creator:' NEVER sees sealed cards
+  const noRole = buildVaultCardAffordanceRegistry(world, { observer: 'anon:1' });
+  assert.ok(!noRole.affordances.some((a) => a.objectNuid === 'CARD-SEALED'), 'role:undefined must fail closed');
+  const spoofed = buildVaultCardAffordanceRegistry(world, { observer: 'creator:spoof', role: 'external' });
+  assert.ok(!spoofed.affordances.some((a) => a.objectNuid === 'CARD-SEALED'), 'creator:spoof must fail closed');
+  const creator = buildVaultCardAffordanceRegistry(world, { observer: 'creator:odin', role: 'creator' });
+  assert.ok(creator.affordances.some((a) => a.objectNuid === 'CARD-SEALED'), 'Explicit creator sees sealed card');
+
+  // 2. Live blockers prune #driving_errand action and emit whyBlocked receipt
+  const blocked = buildVaultCardAffordanceRegistry(world, {
+    observer: 'player:alice',
+    role: 'player',
+    activeBlockers: ['car_in_shop'],
+    maxPerCard: 4,
+  });
+  assert.ok(!blocked.affordances.some((a) => a.actionId === '@ACT:drive_errand'));
+  assert.ok(blocked.whyBlocked.some((r) => r.actionId === '@ACT:drive_errand' && r.blockedBy.includes('car_in_shop')));
+
+  // 3. Balanced slot budget: even with maxPerCard=3 and 6 #archer tag actions, ask_missing_field & link_relation_affordance keep slots
+  const kinds = new Set(blocked.affordances.filter((a) => a.objectNuid === 'CARD-PUBLIC').map((a) => a.kind));
+  assert.ok(kinds.has('ask_missing_field'), 'Balanced budget must reserve ask_missing_field slot');
+  assert.ok(kinds.has('link_relation_affordance'), 'Balanced budget must reserve link_relation_affordance slot');
+  assert.ok(kinds.has('tag_dynamic_action'), 'Remaining slots hold tag_dynamic_action');
+});

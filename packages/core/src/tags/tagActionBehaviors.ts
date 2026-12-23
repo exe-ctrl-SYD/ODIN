@@ -3,6 +3,8 @@
 
 import { deriveEverydayActionBlockers } from '../cognition/everydayExtensions';
 import { compareCodeUnit } from '../kernel/fixedMath';
+import { MILO_BATCH_1_BUNDLES } from './packs/miloBatch1';
+import { VOID_RND_WAVE1_BUNDLES } from './packs/voidRndSystems';
 
 export type ActionRiskTier =
   | 'read_only'
@@ -1175,9 +1177,16 @@ export class TagActionBehaviorRegistry {
 }
 
 export function createDefaultTagBehaviorRegistry(): TagActionBehaviorRegistry {
-  return new TagActionBehaviorRegistry(DEFAULT_TAG_BEHAVIOR_BUNDLES, {
-    enabledPacks: ['universalCore'],
-  });
+  return new TagActionBehaviorRegistry(
+    [
+      ...DEFAULT_TAG_BEHAVIOR_BUNDLES,
+      ...MILO_BATCH_1_BUNDLES,
+      ...VOID_RND_WAVE1_BUNDLES,
+    ],
+    {
+      enabledPacks: ['universalCore', 'miloBatch1', 'voidRndWave1'],
+    },
+  );
 }
 
 export const DEFAULT_TAG_BEHAVIOR_REGISTRY = createDefaultTagBehaviorRegistry();

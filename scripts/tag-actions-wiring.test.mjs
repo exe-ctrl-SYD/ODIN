@@ -6,11 +6,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALL_TAG_PACK_IDS,
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
+  VOID_RND_PARKING_LOT_TAGS,
+  WAVE1_DEFAULT_PACK_IDS,
   buildVaultCardAffordanceRegistry,
+  collectBundlesForPacks,
+  computeActivePackDigest,
   createDefaultTagBehaviorRegistry,
   createEngine,
+  createTagBehaviorRegistryForPacks,
+  detectTagIdCollisions,
   evaluateBehaviorTree,
+  evaluateUnifiedSmartActions,
+  resolveActionSafetyMeta,
 } from '../packages/core/dist/index.js';
 
 async function httpJson(baseUrl, method, route, body) {
@@ -446,8 +455,93 @@ test('Observatory HTTP endpoints: /api/tags/behaviors, /api/ops/execute, /api/ym
     ]) {
       assert.ok(appJs.includes(route), `Missing Observatory UI caller for ${route}`);
     }
+
+    // 7. Observatory GET/POST tag behaviors forward live blockers and pack toggles
+    const getBlocked = await httpJson(
+      baseUrl,
+      'GET',
+      '/api/tags/behaviors?tags=%23driving_errand&blockers=car_in_shop',
+    );
+    assert.equal(getBlocked.status, 200);
+    assert.equal(getBlocked.json.actions.length, 0);
+    assert.ok(getBlocked.json.whyBlocked.some((r) => r.actionId === '@ACT:drive_errand'));
+    assert.match(getBlocked.json.activePackDigest, /^[0-9a-f]{8}$/);
+
+    const postBlocked = await httpJson(baseUrl, 'POST', '/api/tags/behaviors/tick', {
+      tags: ['#driving_errand'],
+      blockers: ['car_in_shop'],
+    });
+    assert.equal(postBlocked.status, 200);
+    assert.equal(postBlocked.json.result.status, 'failure');
+    assert.ok(postBlocked.json.whyBlocked.some((r) => r.actionId === '@ACT:drive_errand'));
+    assert.equal(postBlocked.json.activePackDigest, getBlocked.json.activePackDigest);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Phase 2 Pack Loader: 138 zero-overlap tags, Wave 1 default (68), Wave 2 opt-in, 21 parking-lot & fail-closed safety', () => {
+  const wave1 = collectBundlesForPacks(WAVE1_DEFAULT_PACK_IDS);
+  assert.equal(wave1.bundles.length, 68, 'Wave 1 default must contain 22 + 36 + 10 = 68 tags');
+  assert.equal(DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags().length, 68);
+  assert.equal(DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest, computeActivePackDigest(WAVE1_DEFAULT_PACK_IDS));
+
+  const all = collectBundlesForPacks(ALL_TAG_PACK_IDS);
+  assert.equal(all.bundles.length, 138, 'All packs combined must contain 138 tags');
+  const collisionReport = detectTagIdCollisions(all.bundles);
+  assert.equal(collisionReport.ok, true, `Duplicate tags found: ${JSON.stringify(collisionReport.duplicateTags)}`);
+  assert.equal(collisionReport.uniqueTags, 138);
+
+  // 21 Parking-Lot candidates remain unactivated
+  assert.equal(VOID_RND_PARKING_LOT_TAGS.length, 21);
+  const allRegistry = createTagBehaviorRegistryForPacks(['all']);
+  for (const parked of VOID_RND_PARKING_LOT_TAGS) {
+    assert.equal(allRegistry.get(parked.tag), undefined, `Parking-lot tag ${parked.tag} must not be activated`);
+  }
+
+  // Wave 2 digest differs deterministically from Wave 1
+  assert.notEqual(allRegistry.activePackDigest, DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest);
+
+  // ActionSafetyMeta fail-closed defaults
+  assert.deepEqual(resolveActionSafetyMeta({ effects: { mut: true } }), {
+    riskTier: 'confirm_required',
+    requiresConfirm: true,
+    privacyBoundary: 'public',
+  });
+  assert.deepEqual(resolveActionSafetyMeta({ effects: {} }), {
+    riskTier: 'read_only',
+    requiresConfirm: false,
+    privacyBoundary: 'public',
+  });
+
+  // Unified bridge preserves whisper_secret & sealed redaction
+  const engine = createEngine();
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    card: {
+      nuid: 'CARD-PRIV',
+      title: 'Private Note',
+      sig: 'SEC',
+      type: 'SEC',
+      tags: ['#redacted_vault'],
+      boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+      content: 'Classified text.',
+    },
+  });
+  const world = engine.store.getWorld('default');
+  const playerEval = evaluateUnifiedSmartActions(
+    world,
+    { actorId: 'player:alice', role: 'player', facts: {}, needs: {} },
+    { cardNuid: 'CARD-PRIV' },
+  );
+  assert.equal(playerEval.cardVisible, false);
+  assert.equal(playerEval.available.length, 0);
+  const creatorEval = evaluateUnifiedSmartActions(
+    world,
+    { actorId: 'creator:odin', role: 'creator', facts: {}, needs: {} },
+    { cardNuid: 'CARD-PRIV' },
+  );
+  assert.equal(creatorEval.cardVisible, true);
+  assert.ok(creatorEval.available.some((a) => a.actionId === '@ACT:strip_from_exports'));
 });

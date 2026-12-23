@@ -1,7 +1,39 @@
 // @target: /packages/core/src/tags/tagCollision.ts [new file] | @lang: typescript | @theory: Data-Oriented Design, Collision Matrices & Combinatorial Game Theory
 // @intent: Implements the pan-systemic Tag Collision and Interaction Engine for genre-agnostic rules, homebrew overrides, polarity inversion, and material mitigations.
 
+import { compareCodeUnit } from '../kernel/fixedMath';
 import { parseTagPayload } from './tagRegistry';
+
+export interface TagIdCollisionReport {
+  readonly ok: boolean;
+  readonly totalTags: number;
+  readonly uniqueTags: number;
+  readonly duplicateTags: readonly string[];
+}
+
+/**
+ * Verifies zero duplicate tag IDs across composed behavior-tree tag packs.
+ */
+export function detectTagIdCollisions(
+  bundles: ReadonlyArray<{ readonly tag: string; readonly packId?: string }>,
+): TagIdCollisionReport {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const b of bundles) {
+    const clean = String(b.tag ?? '').trim().toLowerCase();
+    const key = clean.startsWith('#') ? clean : `#${clean}`;
+    if (!clean) continue;
+    if (seen.has(key)) duplicates.add(key);
+    else seen.add(key);
+  }
+  const duplicateTags = Array.from(duplicates).sort(compareCodeUnit);
+  return {
+    ok: duplicateTags.length === 0,
+    totalTags: bundles.length,
+    uniqueTags: seen.size,
+    duplicateTags,
+  };
+}
 
 export type CollisionEffectType =
   | 'invert_polarity'

@@ -10,6 +10,7 @@ import {
   PANTHEON_MANIFEST,
   buildOpCallGbnfGrammar,
   compileLoreScriptProgram,
+  createTagBehaviorRegistryForPacks,
   executeCatalogueOp,
   extractEntryFlags,
   getComponentTemplatesFor,
@@ -985,18 +986,23 @@ if (req.method === 'POST' && url.pathname === '/api/ops/execute') {
 if (req.method === 'GET' && url.pathname === '/api/tags/behaviors') {
     const rawTags = String(url.searchParams.get('tags') ?? '').trim();
     const rawBlockers = String(url.searchParams.get('blockers') ?? '').trim();
+    const rawPacks = String(url.searchParams.get('packs') ?? '').trim();
     const blockers = rawBlockers ? rawBlockers.split(',').map((b) => b.trim()).filter(Boolean) : [];
+    const requestedPacks = rawPacks ? rawPacks.split(',').map((p) => p.trim()).filter(Boolean) : undefined;
+    const registry = requestedPacks
+      ? createTagBehaviorRegistryForPacks(requestedPacks)
+      : DEFAULT_TAG_BEHAVIOR_REGISTRY;
     if (rawTags) {
       const tagList = rawTags.split(',').map((t) => t.trim()).filter(Boolean);
       const bundles = tagList
-        .map((t) => DEFAULT_TAG_BEHAVIOR_REGISTRY.get(t))
+        .map((t) => registry.get(t))
         .filter(Boolean);
-      const allActions = DEFAULT_TAG_BEHAVIOR_REGISTRY.collectActionsForTags(tagList);
+      const allActions = registry.collectActionsForTags(tagList);
       const actions = blockers.length > 0
-        ? DEFAULT_TAG_BEHAVIOR_REGISTRY.collectActionsForTags(tagList, { blockers })
+        ? registry.collectActionsForTags(tagList, { blockers })
         : allActions;
       const tickPreview = blockers.length > 0
-        ? DEFAULT_TAG_BEHAVIOR_REGISTRY.evaluateTagsBehavior(tagList, {}, { blockers })
+        ? registry.evaluateTagsBehavior(tagList, {}, { blockers })
         : null;
       sendJson(res, 200, {
         ok: true,
@@ -1005,17 +1011,17 @@ if (req.method === 'GET' && url.pathname === '/api/tags/behaviors') {
         bundles,
         actions,
         whyBlocked: tickPreview?.prunedActions ?? [],
-        enabledPacks: DEFAULT_TAG_BEHAVIOR_REGISTRY.enabledPacks,
-        activePackDigest: DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest,
+        enabledPacks: registry.enabledPacks,
+        activePackDigest: registry.activePackDigest,
       });
       return true;
     }
     sendJson(res, 200, {
       ok: true,
-      tags: DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags(),
-      bundles: DEFAULT_TAG_BEHAVIOR_REGISTRY.listBundles(),
-      enabledPacks: DEFAULT_TAG_BEHAVIOR_REGISTRY.enabledPacks,
-      activePackDigest: DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest,
+      tags: registry.listTags(),
+      bundles: registry.listBundles(),
+      enabledPacks: registry.enabledPacks,
+      activePackDigest: registry.activePackDigest,
     });
     return true;
   }
@@ -1025,14 +1031,18 @@ if (req.method === 'POST' && url.pathname === '/api/tags/behaviors/tick') {
     const tags = Array.isArray(body.tags) ? body.tags.map(String) : [];
     const context = body.context && typeof body.context === 'object' ? body.context : {};
     const blockers = Array.isArray(body.blockers) ? body.blockers.map(String).filter(Boolean) : [];
-    const result = DEFAULT_TAG_BEHAVIOR_REGISTRY.evaluateTagsBehavior(tags, context, { blockers });
+    const requestedPacks = Array.isArray(body.packs) ? body.packs.map(String).filter(Boolean) : undefined;
+    const registry = requestedPacks
+      ? createTagBehaviorRegistryForPacks(requestedPacks)
+      : DEFAULT_TAG_BEHAVIOR_REGISTRY;
+    const result = registry.evaluateTagsBehavior(tags, context, { blockers });
     sendJson(res, 200, {
       ok: true,
       result,
       blockers,
       whyBlocked: result.prunedActions ?? [],
-      enabledPacks: result.enabledPacks ?? DEFAULT_TAG_BEHAVIOR_REGISTRY.enabledPacks,
-      activePackDigest: result.activePackDigest ?? DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest,
+      enabledPacks: result.enabledPacks ?? registry.enabledPacks,
+      activePackDigest: result.activePackDigest ?? registry.activePackDigest,
     });
     return true;
   }
