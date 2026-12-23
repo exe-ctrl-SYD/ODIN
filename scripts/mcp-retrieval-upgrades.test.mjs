@@ -1837,6 +1837,22 @@ test('M-Series P0: list_proposals Heimdall role-masking & unverified_proposal au
       maxTokens: 1200,
     }, 4);
     assert.equal(pTarget.structuredContent.ok, true);
+
+    // 4. Proposal with public targetNuid & public evidenceRefs whose claim quotes sealed content
+    const pClaimLeak = await callTool(m1, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-PUB',
+        candidates: [{ id: 'p-claim-leak', targetNuid: 'ENT-PUB', claim: 'SEALED_CLAIM_SIDE_CHANNEL quoted in public-target claim.', evidenceRefs: ['PSG-PUB'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 5);
+    assert.equal(pClaimLeak.structuredContent.ok, true);
   } finally {
     s1.close();
   }
@@ -1862,13 +1878,15 @@ test('M-Series P0: list_proposals Heimdall role-masking & unverified_proposal au
 
       assert.equal(sc.ok, true, role);
       assert.equal(sc.commitOpsCount, 0, role);
-      assert.equal(sc.queuedCount, 1, `${role} must see only public proposal`);
+      assert.equal(sc.queuedCount, 0, `${role} must receive empty restricted queue`);
+      assert.equal(sc.proposals.length, 0, `${role} must receive zero proposals`);
+      assert.equal(sc.restricted, true, `${role} must be flagged restricted`);
       assert.equal(sc.packetMeta.packetType, 'proposal', role);
       assert.equal(sc.packetMeta.epistemicAuthority, 'unverified_proposal', role);
       assert.notEqual(sc.packetMeta.epistemicAuthority, 'canon', role);
       assert.equal(sc.packetMeta.canonMutationAllowed, false, role);
 
-      for (const secret of ['PSG-SECRET', 'SEALED_PASSAGE_SECRET', 'ENT-SEALED-TARGET']) {
+      for (const secret of ['PSG-SECRET', 'SEALED_PASSAGE_SECRET', 'ENT-SEALED-TARGET', 'SEALED_CLAIM_SIDE_CHANNEL', 'Pier inspected.']) {
         assert.equal(txt.includes(secret), false, `${role} packet text leaked ${secret}`);
         assert.equal(scJson.includes(secret), false, `${role} structuredContent leaked ${secret}`);
       }
@@ -1885,7 +1903,8 @@ test('M-Series P0: list_proposals Heimdall role-masking & unverified_proposal au
       maxTokens: 4096,
     }, 20);
     assert.equal(creatorRes.structuredContent.ok, true);
-    assert.equal(creatorRes.structuredContent.queuedCount, 3);
+    assert.equal(creatorRes.structuredContent.queuedCount, 4);
+    assert.equal(creatorRes.structuredContent.restricted, undefined);
     assert.equal(creatorRes.structuredContent.packetMeta.packetType, 'proposal');
     assert.equal(creatorRes.structuredContent.packetMeta.epistemicAuthority, 'unverified_proposal');
     assert.equal(creatorRes.structuredContent.packetMeta.canonMutationAllowed, false);
@@ -1950,6 +1969,25 @@ test('Bug 6.2: odin_muninn recall single-copy serialization, progressive trim un
     const firstMarker = sc.memories[0].summary.slice(0, 13);
     const occurrences = txt.split(firstMarker).length - 1;
     assert.equal(occurrences, 1, `Expected marker "${firstMarker}" exactly once, got ${occurrences}`);
+
+    // Tight budget (maxTokens=300) where 0 memories fit reports count=0 / returnedCount=0
+    const tightRecall = await callTool(mcp, 'odin_muninn', {
+      action: 'recall',
+      maxTokens: 300,
+    }, 51);
+    const tSc = tightRecall.structuredContent;
+    const tTxt = tightRecall.content[0].text;
+    assert.equal(tSc.ok, true);
+    assert.equal(tSc.count, 0);
+    assert.equal(tSc.returnedCount, 0);
+    assert.equal(tSc.totalCount, 18);
+    assert.ok(tSc.tokensOut <= 300, `tight recall tokensOut=${tSc.tokensOut} > 300`);
+    const tParsed = parseRuneContext(tTxt);
+    assert.equal(tParsed.valid, true, JSON.stringify(tParsed.diagnostics));
+    if (tParsed.document.packetPayload) {
+      assert.equal(tParsed.document.packetPayload.count, 0);
+      assert.equal(tParsed.document.packetPayload.returnedCount, 0);
+    }
   } finally {
     session.close();
     fs.rmSync(dir, { recursive: true, force: true });

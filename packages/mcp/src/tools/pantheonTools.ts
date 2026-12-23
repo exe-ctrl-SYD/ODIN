@@ -1668,6 +1668,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           action: 'list_proposals',
           proposals: listed.proposals,
           queuedCount: listed.queuedCount,
+          ...(listed.restricted ? { restricted: true } : {}),
           stagingPersistence: listed.stagingPersistence,
           ...(listed.stagingFile ? { stagingFile: listed.stagingFile } : {}),
           stagingCap: 32,
