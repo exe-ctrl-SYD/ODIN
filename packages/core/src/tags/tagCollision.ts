@@ -11,6 +11,13 @@ export interface TagIdCollisionReport {
   readonly duplicateTags: readonly string[];
 }
 
+export interface TagActionIdCollisionReport {
+  readonly ok: boolean;
+  readonly totalActions: number;
+  readonly uniqueActions: number;
+  readonly duplicateActionIds: readonly string[];
+}
+
 /**
  * Verifies zero duplicate tag IDs across composed behavior-tree tag packs.
  */
@@ -32,6 +39,45 @@ export function detectTagIdCollisions(
     totalTags: bundles.length,
     uniqueTags: seen.size,
     duplicateTags,
+  };
+}
+
+/**
+ * Throws when duplicate tag IDs appear across composed behavior-tree tag packs.
+ */
+export function assertNoTagIdCollisions(
+  bundles: ReadonlyArray<{ readonly tag: string; readonly packId?: string }>,
+): void {
+  const report = detectTagIdCollisions(bundles);
+  if (!report.ok) {
+    throw new Error(`Duplicate behavior-tree tag IDs detected: ${report.duplicateTags.join(', ')}`);
+  }
+}
+
+/**
+ * Verifies zero duplicate @ACT:* action IDs across composed behavior-tree tag packs.
+ */
+export function detectTagActionIdCollisions(
+  bundles: ReadonlyArray<{ readonly tag: string; readonly actions?: ReadonlyArray<{ readonly actionId: string }> }>,
+): TagActionIdCollisionReport {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  let totalActions = 0;
+  for (const b of bundles) {
+    for (const a of b.actions ?? []) {
+      const id = String(a.actionId ?? '').trim();
+      if (!id) continue;
+      totalActions += 1;
+      if (seen.has(id)) duplicates.add(id);
+      else seen.add(id);
+    }
+  }
+  const duplicateActionIds = Array.from(duplicates).sort(compareCodeUnit);
+  return {
+    ok: duplicateActionIds.length === 0,
+    totalActions,
+    uniqueActions: seen.size,
+    duplicateActionIds,
   };
 }
 

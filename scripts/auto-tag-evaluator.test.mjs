@@ -177,3 +177,131 @@ test('Phase 1.3: ingest attaches inferred_tags by default (staged) while keeping
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Cleanup 1: sleep auto-tagging skips boundary-sealed/isolated/author-only cards and refreshes under default stage-review', () => {
+  const store = createInMemoryStore({ default: { settings: { authoringMode: 'discovery' } } });
+  const engine = createEngine({ store });
+  engine.commands.card.create({
+    actor: 'creator:tester',
+    mode: 'discovery',
+    card: {
+      nuid: 'CARD-SEALED-SLEEP',
+      title: 'Sealed Bug',
+      sig: 'TSK',
+      type: 'TSK',
+      tags: ['private'],
+      boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+      content: 'Regression in secret path.',
+      fields: { duration_minutes: 3, status: 'pending' },
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:tester',
+    mode: 'discovery',
+    card: {
+      nuid: 'CARD-ISOLATED-SLEEP',
+      title: 'Isolated Bug',
+      sig: 'TSK',
+      type: 'TSK',
+      tags: ['private'],
+      boundary: { state: 'isolated', clearance: 'hidden', epistemicPermMilli: 0, causalPermMilli: 0 },
+      content: 'Regression in isolated path.',
+      fields: { duration_minutes: 3, status: 'pending' },
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:tester',
+    mode: 'discovery',
+    card: {
+      nuid: 'CARD-OPEN-STAGE',
+      title: 'Open Quick Fix',
+      sig: 'TSK',
+      type: 'TSK',
+      tags: ['sprint-8'],
+      content: 'Regression on startup.',
+      fields: { duration_minutes: 4, status: 'pending', source_doc: 'ops.md' },
+    },
+  });
+
+  const hashBeforeStage = engine.queries.canonicalHash();
+
+  // Default stage-review (commitPolicy omitted -> defaults to stage-review):
+  // stages full refresh proposals without mutating world.cards or canonicalHash
+  const step1 = runCoreSleepCycleStep({
+    engine,
+    maxActionsPerCycle: 20,
+    enableCompactAndSeal: false,
+    enableAutoTagRefresh: true,
+  });
+  assert.equal(step1.commitPolicy, 'stage-review');
+  assert.equal(step1.appliedCount, 0, 'stage-review must not apply canon updates');
+  assert.equal(engine.queries.canonicalHash(), hashBeforeStage, 'stage-review must preserve canonicalHash');
+  assert.ok(!step1.proposals.some((p) => p.id.startsWith('autotag:CARD-SEALED-SLEEP:')));
+  assert.ok(!step1.proposals.some((p) => p.id.startsWith('autotag:CARD-ISOLATED-SLEEP:')));
+  assert.equal(readInferredTagsFromCard(engine.store.getWorld('default').cards.get('CARD-SEALED-SLEEP')).length, 0);
+  assert.equal(readInferredTagsFromCard(engine.store.getWorld('default').cards.get('CARD-ISOLATED-SLEEP')).length, 0);
+
+  const stageProp1 = step1.proposals.find((p) => p.id.startsWith('autotag:CARD-OPEN-STAGE:'));
+  assert.ok(stageProp1, 'Expected staged autotag proposal for CARD-OPEN-STAGE');
+  assert.equal(stageProp1.applied, false);
+  assert.ok(stageProp1.detail.added.includes('#quick_hit'));
+  assert.ok(stageProp1.detail.added.includes('#waiting_on'));
+  assert.ok(stageProp1.detail.added.includes('#triage'));
+  assert.ok(Array.isArray(stageProp1.detail.nextInferredTags));
+  assert.ok(step1.summary.inferredTagsAdded >= 3);
+
+  // Promote staged proposal via apply-approved through the undoable journal
+  const apply1 = runCoreSleepCycleStep({
+    engine,
+    commitPolicy: 'apply-approved',
+    approvedProposalIds: [stageProp1.id],
+    maxActionsPerCycle: 20,
+    enableCompactAndSeal: false,
+    enableAutoTagRefresh: true,
+  });
+  assert.ok(apply1.appliedCount >= 1);
+  const openAfter1 = engine.store.getWorld('default').cards.get('CARD-OPEN-STAGE');
+  assert.deepEqual(openAfter1.tags, ['sprint-8'], 'card.tags must stay strictly human-curated');
+  const openTags1 = readInferredTagsFromCard(openAfter1).map((t) => t.tag);
+  assert.ok(openTags1.includes('#quick_hit'));
+  assert.ok(openTags1.includes('#waiting_on'));
+  assert.ok(openTags1.includes('#triage'));
+
+  // Decay under stage-review when trigger conditions stop holding
+  engine.commands.card.update({
+    actor: 'creator:tester',
+    mode: 'discovery',
+    nuid: 'CARD-OPEN-STAGE',
+    patch: { fields: { duration_minutes: 60, status: 'done', severity: 'low' } },
+  });
+  const hashBeforeDecay = engine.queries.canonicalHash();
+  const step2 = runCoreSleepCycleStep({
+    engine,
+    commitPolicy: 'stage-review',
+    maxActionsPerCycle: 20,
+    enableCompactAndSeal: false,
+    enableAutoTagRefresh: true,
+  });
+  assert.equal(step2.appliedCount, 0);
+  assert.equal(engine.queries.canonicalHash(), hashBeforeDecay, 'stage-review decay must preserve canonicalHash');
+  assert.ok(step2.summary.inferredTagsRemoved >= 3);
+  const stageProp2 = step2.proposals.find((p) => p.id.startsWith('autotag:CARD-OPEN-STAGE:'));
+  assert.ok(stageProp2);
+  assert.ok(stageProp2.detail.removed.includes('#quick_hit'));
+  assert.ok(stageProp2.detail.removed.includes('#waiting_on'));
+  assert.ok(stageProp2.detail.removed.includes('#triage'));
+
+  // Approve decay proposal via apply-approved to drop stale inferred tags
+  runCoreSleepCycleStep({
+    engine,
+    commitPolicy: 'apply-approved',
+    approvedProposalIds: [stageProp2.id],
+    maxActionsPerCycle: 20,
+    enableCompactAndSeal: false,
+    enableAutoTagRefresh: true,
+  });
+  const openTags2 = readInferredTagsFromCard(engine.store.getWorld('default').cards.get('CARD-OPEN-STAGE')).map((t) => t.tag);
+  assert.ok(!openTags2.includes('#quick_hit'));
+  assert.ok(!openTags2.includes('#waiting_on'));
+  assert.ok(!openTags2.includes('#triage'));
+});

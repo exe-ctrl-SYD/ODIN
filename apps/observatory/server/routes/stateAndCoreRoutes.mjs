@@ -983,10 +983,39 @@ if (req.method === 'POST' && url.pathname === '/api/ops/execute') {
     return true;
   }
 
+function isSealedPrivacyAction(action) {
+  return action?.safety?.privacyBoundary === 'sealed';
+}
+
+function filterBundleForRole(bundle, isCreator) {
+  if (!bundle) return null;
+  if (isCreator) return bundle;
+  const allActions = Array.isArray(bundle.actions) ? bundle.actions : [];
+  const visibleActions = allActions.filter((a) => !isSealedPrivacyAction(a));
+  if (allActions.length > 0 && visibleActions.length === 0) {
+    return null;
+  }
+  return visibleActions.length === allActions.length
+    ? bundle
+    : { ...bundle, actions: visibleActions };
+}
+
+function isSealedActionId(registry, tagList, actionId) {
+  for (const tag of tagList) {
+    const bundle = registry.get(tag);
+    if (!bundle) continue;
+    const found = bundle.actions.find((a) => a.actionId === actionId);
+    if (found) return isSealedPrivacyAction(found);
+  }
+  return false;
+}
+
 if (req.method === 'GET' && url.pathname === '/api/tags/behaviors') {
     const rawTags = String(url.searchParams.get('tags') ?? '').trim();
     const rawBlockers = String(url.searchParams.get('blockers') ?? '').trim();
     const rawPacks = String(url.searchParams.get('packs') ?? '').trim();
+    const role = url.searchParams.get('role');
+    const isCreator = String(role ?? '').trim().toLowerCase() === 'creator';
     const blockers = rawBlockers ? rawBlockers.split(',').map((b) => b.trim()).filter(Boolean) : [];
     const requestedPacks = rawPacks ? rawPacks.split(',').map((p) => p.trim()).filter(Boolean) : undefined;
     const registry = requestedPacks
@@ -995,31 +1024,38 @@ if (req.method === 'GET' && url.pathname === '/api/tags/behaviors') {
     if (rawTags) {
       const tagList = rawTags.split(',').map((t) => t.trim()).filter(Boolean);
       const bundles = tagList
-        .map((t) => registry.get(t))
+        .map((t) => filterBundleForRole(registry.get(t), isCreator))
         .filter(Boolean);
       const allActions = registry.collectActionsForTags(tagList);
-      const actions = blockers.length > 0
+      const rawActions = blockers.length > 0
         ? registry.collectActionsForTags(tagList, { blockers })
         : allActions;
+      const actions = isCreator ? rawActions : rawActions.filter((a) => !isSealedPrivacyAction(a));
       const tickPreview = blockers.length > 0
         ? registry.evaluateTagsBehavior(tagList, {}, { blockers })
         : null;
+      const whyBlocked = isCreator
+        ? (tickPreview?.prunedActions ?? [])
+        : (tickPreview?.prunedActions ?? []).filter((r) => !isSealedActionId(registry, tagList, r.actionId));
       sendJson(res, 200, {
         ok: true,
-        tags: tagList,
+        tags: isCreator ? tagList : bundles.map((b) => b.tag),
         blockers,
         bundles,
         actions,
-        whyBlocked: tickPreview?.prunedActions ?? [],
+        whyBlocked,
         enabledPacks: registry.enabledPacks,
         activePackDigest: registry.activePackDigest,
       });
       return true;
     }
+    const bundles = registry.listBundles()
+      .map((b) => filterBundleForRole(b, isCreator))
+      .filter(Boolean);
     sendJson(res, 200, {
       ok: true,
-      tags: registry.listTags(),
-      bundles: registry.listBundles(),
+      tags: bundles.map((b) => b.tag),
+      bundles,
       enabledPacks: registry.enabledPacks,
       activePackDigest: registry.activePackDigest,
     });
@@ -1028,6 +1064,7 @@ if (req.method === 'GET' && url.pathname === '/api/tags/behaviors') {
 
 if (req.method === 'POST' && url.pathname === '/api/tags/behaviors/tick') {
     const body = await readJsonBody(req);
+    const isCreator = String(body.role ?? '').trim().toLowerCase() === 'creator';
     const tags = Array.isArray(body.tags) ? body.tags.map(String) : [];
     const context = body.context && typeof body.context === 'object' ? body.context : {};
     const blockers = Array.isArray(body.blockers) ? body.blockers.map(String).filter(Boolean) : [];
@@ -1035,12 +1072,41 @@ if (req.method === 'POST' && url.pathname === '/api/tags/behaviors/tick') {
     const registry = requestedPacks
       ? createTagBehaviorRegistryForPacks(requestedPacks)
       : DEFAULT_TAG_BEHAVIOR_REGISTRY;
-    const result = registry.evaluateTagsBehavior(tags, context, { blockers });
+    const rawResult = registry.evaluateTagsBehavior(tags, context, { blockers });
+    let result = rawResult;
+    let whyBlocked = rawResult.prunedActions ?? [];
+    if (!isCreator) {
+      const visibleBundles = rawResult.matchedTags
+        .map((t) => filterBundleForRole(registry.get(t), false))
+        .filter(Boolean);
+      const visibleTagSet = new Set(visibleBundles.map((b) => b.tag));
+      const unlockedActions = rawResult.unlockedActions.filter((a) => !isSealedPrivacyAction(a));
+      whyBlocked = whyBlocked.filter((r) => !isSealedActionId(registry, rawResult.matchedTags, r.actionId));
+      const selectedVisible =
+        Boolean(rawResult.selectedActionId) &&
+        unlockedActions.some((a) => a.actionId === rawResult.selectedActionId);
+      const trace = rawResult.trace.filter((line) => {
+        const colon = line.indexOf(':');
+        const tagPrefix = colon >= 0 ? line.slice(0, colon) : line;
+        return visibleTagSet.has(tagPrefix);
+      });
+      result = {
+        ...rawResult,
+        matchedTags: rawResult.matchedTags.filter((t) => visibleTagSet.has(t)),
+        selectedTag: selectedVisible ? rawResult.selectedTag : null,
+        selectedActionId: selectedVisible ? rawResult.selectedActionId : null,
+        selectedLabel: selectedVisible ? rawResult.selectedLabel : null,
+        status: selectedVisible ? rawResult.status : 'failure',
+        trace,
+        unlockedActions,
+        prunedActions: whyBlocked,
+      };
+    }
     sendJson(res, 200, {
       ok: true,
       result,
       blockers,
-      whyBlocked: result.prunedActions ?? [],
+      whyBlocked,
       enabledPacks: result.enabledPacks ?? registry.enabledPacks,
       activePackDigest: result.activePackDigest ?? registry.activePackDigest,
     });

@@ -4302,6 +4302,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     for (const card of listScopedWorkingCards()) {
       if (canApply && remainingBudget <= 0) break;
       if (String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true') continue;
+      const bState = card.boundary?.state ?? 'open';
+      const clearance = card.boundary?.clearance ?? 'public';
+      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') continue;
       const autoRes = evaluateAutoTagsForCard({
         card,
         links: incidentLinks.get(card.nuid) ?? [],
@@ -4321,6 +4324,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           detail: {
             added: autoRes.added.map((t) => t.tag),
             removed: autoRes.removed,
+            nextInferredTags: autoRes.nextInferredTags,
             activePackDigest: autoRes.activePackDigest,
           },
         },
@@ -4343,6 +4347,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           return true;
         },
       );
+      // Under default stage-review, record staged refresh/decay counts without mutating
+      // world.cards or canonicalHash; callers promote via apply-approved or auto-high-confidence.
+      if (commitPolicy === 'stage-review') {
+        const lastProposal = proposals[proposals.length - 1];
+        if (lastProposal && !lastProposal.blockedByImmune && !lastProposal.applied) {
+          summary.inferredTagsAdded += autoRes.added.length;
+          summary.inferredTagsRemoved += autoRes.removed.length;
+        }
+      }
     }
   }
 

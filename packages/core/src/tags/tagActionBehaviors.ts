@@ -47,10 +47,26 @@ function hasNonEmptyEffects(effects: unknown): boolean {
   return false;
 }
 
+const VALID_ACTION_RISK_TIERS = new Set<string>([
+  'read_only',
+  'stage_proposal',
+  'confirm_required',
+  'privacy_restricted',
+]);
+
+const VALID_ACTION_PRIVACY_BOUNDARIES = new Set<string>([
+  'public',
+  'private',
+  'sealed',
+]);
+
 /**
  * Resolves action safety metadata with fail-closed defaults:
- * missing `riskTier` defaults to `confirm_required` when effects are non-empty,
- * and `read_only` only when effects are empty.
+ * - rejects unknown `riskTier` or `privacyBoundary` values;
+ * - missing `riskTier` defaults to `confirm_required` when effects are non-empty,
+ *   and `read_only` only when effects are empty;
+ * - `confirm_required` and `privacy_restricted` ALWAYS enforce `requiresConfirm: true`
+ *   even if a caller passes `requiresConfirm: false`.
  */
 export function resolveActionSafetyMeta(spec: {
   readonly safety?: Partial<ActionSafetyMeta>;
@@ -59,12 +75,18 @@ export function resolveActionSafetyMeta(spec: {
   readonly packId?: string;
 }): ActionSafetyMeta {
   const s = spec.safety;
+  if (s?.riskTier !== undefined && !VALID_ACTION_RISK_TIERS.has(String(s.riskTier))) {
+    throw new Error(`Invalid ActionRiskTier "${String(s.riskTier)}"`);
+  }
+  const rawBoundary = s?.privacyBoundary ?? spec.privacyBoundary;
+  if (rawBoundary !== undefined && !VALID_ACTION_PRIVACY_BOUNDARIES.has(String(rawBoundary))) {
+    throw new Error(`Invalid ActionPrivacyBoundary "${String(rawBoundary)}"`);
+  }
   const riskTier: ActionRiskTier =
     s?.riskTier ?? (hasNonEmptyEffects(spec.effects) ? 'confirm_required' : 'read_only');
-  const requiresConfirm =
-    s?.requiresConfirm ?? (riskTier === 'confirm_required' || riskTier === 'privacy_restricted');
-  const privacyBoundary: ActionPrivacyBoundary =
-    s?.privacyBoundary ?? spec.privacyBoundary ?? 'public';
+  const mustConfirm = riskTier === 'confirm_required' || riskTier === 'privacy_restricted';
+  const requiresConfirm = mustConfirm ? true : Boolean(s?.requiresConfirm);
+  const privacyBoundary: ActionPrivacyBoundary = rawBoundary ?? 'public';
   const packId = s?.packId ?? spec.packId;
   return {
     riskTier,
@@ -1045,9 +1067,12 @@ export class TagActionBehaviorRegistry {
     return fnv1aHex(`packs:${this.packMeta.join(',')}|count:${tagList.length}|tags:${tagList.join(',')}`);
   }
 
-  public register(bundle: TagBehaviorBundle): void {
+  public register(bundle: TagBehaviorBundle, options?: { allowOverwrite?: boolean }): void {
     const key = normalizeTagKey(bundle.tag);
     if (!key) return;
+    if (this.bundles.has(key) && !options?.allowOverwrite) {
+      throw new Error(`Duplicate behavior-tree tag "${key}"`);
+    }
     const packId = bundle.packId ?? 'universalCore';
     const actionsWithSafety = bundle.actions.map((a) => ({
       ...a,

@@ -100,8 +100,8 @@ export const VOID_RND_WAVE1_BUNDLES: readonly TagBehaviorBundle[] = [
     ['@ACT:capture_breach_trace', 'Capture Breach Trace', 1, 'read_only', false],
   ]),
   mkBundle('voidRndWave1', 1, '#leakage_risk', 'red_team_method', 'Sealed key or held-out test set guarded against reads.', [
-    ['@ACT:enforce_sealed_barrier', 'Enforce Sealed Barrier', 1, 'privacy_restricted', false, 'sealed'],
-    ['@ACT:audit_access_log', 'Audit Access Log', 1, 'privacy_restricted', true, 'sealed'],
+    ['@ACT:enforce_sealed_barrier', 'Enforce Sealed Barrier', 1, 'privacy_restricted', true, 'sealed'],
+    ['@ACT:audit_leakage_access_log', 'Audit Leakage Access Log', 1, 'privacy_restricted', true, 'sealed'],
     ['@ACT:quarantine_contaminated_run', 'Quarantine Contaminated Run', 2, 'privacy_restricted', true, 'sealed'],
   ]),
   mkBundle('voidRndWave1', 1, '#quota_throttled', 'sim_prototyping', 'Work bound by hard compute, heap, token, or call ceiling.', [

@@ -2,6 +2,7 @@
 // @intent: Compose Wave 1 default (68 tags: 22 universalCore + 36 miloBatch1 + 10 voidRndWave1) and Wave 2 opt-in (70 tags) into 138 zero-overlap tags with deterministic activePackDigest receipts.
 
 import { compareCodeUnit } from '../../kernel/fixedMath';
+import { assertNoTagIdCollisions } from '../tagCollision';
 import {
   DEFAULT_TAG_BEHAVIOR_BUNDLES,
   TagActionBehaviorRegistry,
@@ -153,6 +154,7 @@ export function collectBundlesForPacks(requested?: readonly string[]): {
   for (const id of enabledPacks) {
     bundles.push(...TAG_PACK_MANIFESTS[id].bundles);
   }
+  assertNoTagIdCollisions(bundles);
   return {
     enabledPacks,
     activePackDigest: computeActivePackDigest(enabledPacks),

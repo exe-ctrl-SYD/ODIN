@@ -10,12 +10,14 @@ import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
   VOID_RND_PARKING_LOT_TAGS,
   WAVE1_DEFAULT_PACK_IDS,
+  assertNoTagIdCollisions,
   buildVaultCardAffordanceRegistry,
   collectBundlesForPacks,
   computeActivePackDigest,
   createDefaultTagBehaviorRegistry,
   createEngine,
   createTagBehaviorRegistryForPacks,
+  detectTagActionIdCollisions,
   detectTagIdCollisions,
   evaluateBehaviorTree,
   evaluateUnifiedSmartActions,
@@ -475,6 +477,50 @@ test('Observatory HTTP endpoints: /api/tags/behaviors, /api/ops/execute, /api/ym
     assert.equal(postBlocked.json.result.status, 'failure');
     assert.ok(postBlocked.json.whyBlocked.some((r) => r.actionId === '@ACT:drive_errand'));
     assert.equal(postBlocked.json.activePackDigest, getBlocked.json.activePackDigest);
+
+    // 8. Cleanup 4: Observatory /api/tags/behaviors (+ /tick) hide sealed-privacy tag definitions from non-creators
+    const allDefault = await httpJson(baseUrl, 'GET', '/api/tags/behaviors');
+    assert.equal(allDefault.status, 200);
+    assert.ok(!allDefault.json.tags.includes('#redacted_vault'), 'Omitted role must hide #redacted_vault');
+    assert.ok(!allDefault.json.tags.includes('#leakage_risk'), 'Omitted role must hide #leakage_risk');
+
+    const sealedAsPlayer = await httpJson(
+      baseUrl,
+      'GET',
+      '/api/tags/behaviors?tags=%23redacted_vault,%23leakage_risk,%23archer&role=player',
+    );
+    assert.equal(sealedAsPlayer.status, 200);
+    assert.deepEqual(sealedAsPlayer.json.tags, ['#archer']);
+    assert.equal(sealedAsPlayer.json.bundles.length, 1);
+    assert.ok(!sealedAsPlayer.json.actions.some((a) => a.safety?.privacyBoundary === 'sealed'));
+
+    const sealedAsCreator = await httpJson(
+      baseUrl,
+      'GET',
+      '/api/tags/behaviors?tags=%23redacted_vault,%23leakage_risk&role=creator',
+    );
+    assert.equal(sealedAsCreator.status, 200);
+    assert.equal(sealedAsCreator.json.bundles.length, 2);
+    assert.ok(sealedAsCreator.json.actions.some((a) => a.actionId === '@ACT:audit_access_log'));
+    assert.ok(sealedAsCreator.json.actions.some((a) => a.actionId === '@ACT:audit_leakage_access_log'));
+
+    const tickSealedPlayer = await httpJson(baseUrl, 'POST', '/api/tags/behaviors/tick', {
+      tags: ['#redacted_vault'],
+      role: 'player',
+    });
+    assert.equal(tickSealedPlayer.status, 200);
+    assert.equal(tickSealedPlayer.json.result.status, 'failure');
+    assert.equal(tickSealedPlayer.json.result.selectedActionId, null);
+    assert.equal(tickSealedPlayer.json.result.unlockedActions.length, 0);
+    assert.equal(tickSealedPlayer.json.result.matchedTags.length, 0);
+
+    const tickSealedCreator = await httpJson(baseUrl, 'POST', '/api/tags/behaviors/tick', {
+      tags: ['#redacted_vault'],
+      role: 'creator',
+    });
+    assert.equal(tickSealedCreator.status, 200);
+    assert.equal(tickSealedCreator.json.result.status, 'success');
+    assert.ok(tickSealedCreator.json.result.unlockedActions.length >= 3);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -492,6 +538,39 @@ test('Phase 2 Pack Loader: 138 zero-overlap tags, Wave 1 default (68), Wave 2 op
   const collisionReport = detectTagIdCollisions(all.bundles);
   assert.equal(collisionReport.ok, true, `Duplicate tags found: ${JSON.stringify(collisionReport.duplicateTags)}`);
   assert.equal(collisionReport.uniqueTags, 138);
+  assertNoTagIdCollisions(all.bundles);
+
+  // Cleanup 3: zero duplicate @ACT:* IDs across all 138 tags + load-time duplicate rejection
+  const actionCollisionReport = detectTagActionIdCollisions(all.bundles);
+  assert.equal(
+    actionCollisionReport.ok,
+    true,
+    `Duplicate action IDs found: ${JSON.stringify(actionCollisionReport.duplicateActionIds)}`,
+  );
+  assert.throws(
+    () => assertNoTagIdCollisions([{ tag: '#dup_a' }, { tag: '#dup_a' }]),
+    /Duplicate behavior-tree tag IDs detected/,
+  );
+  const dupReg = createDefaultTagBehaviorRegistry();
+  assert.throws(
+    () =>
+      dupReg.register({
+        tag: '#archer',
+        domain: 'tactical',
+        summary: 'dup',
+        actions: [],
+        tree: { kind: 'action', id: 'x', actionId: '@ACT:x', label: 'X' },
+      }),
+    /Duplicate behavior-tree tag "#archer"/,
+  );
+  assert.equal(
+    all.bundles.find((b) => b.tag === '#redacted_vault')?.actions.some((a) => a.actionId === '@ACT:audit_access_log'),
+    true,
+  );
+  assert.equal(
+    all.bundles.find((b) => b.tag === '#leakage_risk')?.actions.some((a) => a.actionId === '@ACT:audit_leakage_access_log'),
+    true,
+  );
 
   // 21 Parking-Lot candidates remain unactivated
   assert.equal(VOID_RND_PARKING_LOT_TAGS.length, 21);
@@ -503,7 +582,7 @@ test('Phase 2 Pack Loader: 138 zero-overlap tags, Wave 1 default (68), Wave 2 op
   // Wave 2 digest differs deterministically from Wave 1
   assert.notEqual(allRegistry.activePackDigest, DEFAULT_TAG_BEHAVIOR_REGISTRY.activePackDigest);
 
-  // ActionSafetyMeta fail-closed defaults
+  // Cleanup 2: ActionSafetyMeta fail-closed defaults, non-downgradeable confirm, and strict validation
   assert.deepEqual(resolveActionSafetyMeta({ effects: { mut: true } }), {
     riskTier: 'confirm_required',
     requiresConfirm: true,
@@ -514,6 +593,24 @@ test('Phase 2 Pack Loader: 138 zero-overlap tags, Wave 1 default (68), Wave 2 op
     requiresConfirm: false,
     privacyBoundary: 'public',
   });
+  assert.equal(
+    resolveActionSafetyMeta({ safety: { riskTier: 'confirm_required', requiresConfirm: false } }).requiresConfirm,
+    true,
+    'confirm_required must never allow requiresConfirm:false',
+  );
+  assert.equal(
+    resolveActionSafetyMeta({ safety: { riskTier: 'privacy_restricted', requiresConfirm: false } }).requiresConfirm,
+    true,
+    'privacy_restricted must never allow requiresConfirm:false',
+  );
+  assert.throws(
+    () => resolveActionSafetyMeta({ safety: { riskTier: 'magic_bypass' } }),
+    /Invalid ActionRiskTier/,
+  );
+  assert.throws(
+    () => resolveActionSafetyMeta({ safety: { privacyBoundary: 'open_world' } }),
+    /Invalid ActionPrivacyBoundary/,
+  );
 
   // Unified bridge preserves whisper_secret & sealed redaction
   const engine = createEngine();
