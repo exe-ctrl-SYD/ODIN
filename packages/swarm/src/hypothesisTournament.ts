@@ -2,11 +2,19 @@
 // @intent: Domain-general 6-Valkyrie Hypothesis Tournament (Rota, Skuld, Sigrun, Brynhildr, Eir, Freya) over visible Mimir Cards and Links. Zero domain hardcoding and zero mutation of main canon.
 
 import {
+  classifyClaimMode,
+  compareCodeUnit,
+  computeSealedSafeTermIdfMilli,
+  detectWholeWordPolarity,
+  extractContentTerms,
   getDefaultYggdrasilLexicon,
+  type ClaimMode,
+  type ClaimPolarity,
   type CoreCardRecord,
   type CoreLinkRecord,
   type LoreEngineInstance,
   type ObserverRole,
+  type WordTables,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { lemmatizeVerb, segmentProseSentences } from '@workspace/linguistics';
@@ -47,10 +55,51 @@ export interface HypothesisCandidate {
   sourceCardNuids: string[];
 }
 
+export type TournamentScoringMode = 'idf_coverage' | 'conserved_slot_budget';
+
 export interface EvidenceCitation {
   cardNuid: string;
   reason: string;
   weightMilli: number;
+  voiceKey?: string;
+  polarity?: ClaimPolarity;
+  mode?: ClaimMode;
+  storyOrder?: number;
+}
+
+export interface HoldingPenEntry {
+  cardNuid: string;
+  storyOrder: number;
+  sentence: string;
+  matchedVerb: string;
+  polarity: ClaimPolarity;
+  mode: ClaimMode;
+  voiceKey: string;
+  reason: 'zero_referents_rule_out' | 'zero_referents_context';
+}
+
+export interface ComparisonNote {
+  cardNuid: string;
+  storyOrder: number;
+  sentence: string;
+  matchedVerb: string;
+  mode: ClaimMode;
+}
+
+export interface TournamentLedger {
+  readonly scoringMode: TournamentScoringMode;
+  readonly totalBudgetMilli: 1000;
+  readonly supportAwardedMilli: number;
+  readonly supportDiscardedMilli: number;
+  readonly perHypothesisMilli: ReadonlyArray<{
+    readonly hypothesisId: string;
+    readonly label: string;
+    readonly awardedMilli: number;
+  }>;
+  readonly discardedReasons: ReadonlyArray<{
+    readonly reason: string;
+    readonly discardedMilli: number;
+  }>;
 }
 
 export interface HypothesisScorecard {
@@ -63,6 +112,9 @@ export interface HypothesisScorecard {
   openGaps: string[];
   verdicts: ValkyrieDutyVerdict[];
   pivotsTaken: number;
+  firstStoryOrder: number;
+  ledgerAwardedMilli: number;
+  correlatedCappedCount: number;
 }
 
 export interface HypothesisTournamentOptions {
@@ -81,6 +133,16 @@ export interface HypothesisTournamentOptions {
     provisionalMilli?: number;
   };
   seed?: number;
+  /** Switchable R5 scoring mode (Locked Decision #1: defaults to 'idf_coverage'). */
+  scoringMode?: TournamentScoringMode;
+  /** Optional bonus for naming both subject and object (defaults to 0 for name invariance). */
+  nameBonusMilli?: number;
+  /** Max support citations counted per distinct voice per hypothesis (default 1). */
+  maxSupportPerVoice?: number;
+  /** Optional speaker/voice lookup per card NUID (for narrator-bound first-person passages). */
+  speakerByCardNuid?: Readonly<Record<string, string | null | undefined>>;
+  /** Optional neutral word tables for claim extraction / modality checks. */
+  wordTables?: WordTables;
 }
 
 export interface HypothesisTournamentResult {
@@ -91,6 +153,13 @@ export interface HypothesisTournamentResult {
   trainingTrajectories: TrainingTrajectoryRecord[];
   mainCanonHashBefore: string;
   mainCanonHashAfter: string;
+  scoringMode: TournamentScoringMode;
+  nameBonusMilli: number;
+  holdingPen: HoldingPenEntry[];
+  comparisons: ComparisonNote[];
+  ambiguityReport: string | null;
+  tiedTopLabels: string[];
+  ledger: TournamentLedger;
 }
 
 const GOAL_STOPWORDS = new Set([
@@ -103,10 +172,11 @@ const GOAL_STOPWORDS = new Set([
   'tell', 'explain', 'story', 'book', 'document', 'report', 'cards', 'vault', 'case',
 ]);
 
-const NEGATION_MODALITY_RE =
-  /\b(?:not|never|no|neither|nor|didn't|doesn't|don't|wasn't|weren't|isn't|aren't|haven't|hasn't|hadn't|cannot|can't|couldn't|wouldn't|could have|would have|might have|if|allegedly|falsely|denied|denies|alibi|innocent|ruled out|unrelated|uninvolved|not responsible)\b/i;
+const EXPLICIT_REFUTATION_RE =
+  /\b(?:allegedly|falsely|denied|denies|alibi|innocent|ruled out|unrelated|uninvolved|not responsible)\b/i;
 
 const PASSIVE_BY_RE = /\b(?:was|were|is|are|been)\s+([a-z]{3,20})\s+by\s+/i;
+const FIRST_PERSON_I_RE = /\b(?:i|i['’]m|i['’]ve|i['’]d|i['’]ll|my|me|myself)\b/i;
 
 function stemWord(raw: string): string {
   let w = raw.toLowerCase().replace(/[^a-z]/g, '');
@@ -302,6 +372,10 @@ export function runHypothesisTournament(
   const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   const assertedMilli = options.confidenceThresholds?.assertedMilli ?? 600;
   const provisionalMilli = options.confidenceThresholds?.provisionalMilli ?? 350;
+  const scoringMode: TournamentScoringMode =
+    options.scoringMode === 'conserved_slot_budget' ? 'conserved_slot_budget' : 'idf_coverage';
+  const nameBonusMilli = Math.max(0, Math.min(200, Math.trunc(options.nameBonusMilli ?? 0)));
+  const maxSupportPerVoice = Math.max(1, Math.trunc(options.maxSupportPerVoice ?? 1));
   const mainCanonHashBefore = mainEngine.queries.canonicalHash({ worldId });
   const mainWorld = mainEngine.store.getWorld(worldId);
 
@@ -357,6 +431,62 @@ export function runHypothesisTournament(
     const c = visibleMap.get(nuid);
     if (c && !c.deleted) scopedCards.push(c);
   }
+  scopedCards.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+
+  const resolveCardVoiceKey = (card: CoreCardRecord): string => {
+    const explicit = options.speakerByCardNuid?.[card.nuid];
+    if (typeof explicit === 'string' && explicit.trim()) return `voice:${explicit.trim().toLowerCase()}`;
+    const fieldSpeaker =
+      typeof card.fields?.speaker === 'string' && card.fields.speaker.trim()
+        ? card.fields.speaker.trim()
+        : typeof card.fields?.narrator_name === 'string' && card.fields.narrator_name.trim()
+          ? card.fields.narrator_name.trim()
+          : '';
+    if (fieldSpeaker) return `voice:${fieldSpeaker.toLowerCase()}`;
+    return `card:${card.nuid}`;
+  };
+
+  // Pure BigInt IDF strictly over Heimdall-visible scoped cards (zero sealed side-channel).
+  const idfStats = computeSealedSafeTermIdfMilli(
+    scopedCards.map((c) => ({
+      passageId: c.nuid,
+      text: String(c.content ?? ''),
+      title: c.title,
+      boundary: c.boundary ?? null,
+      parentPlaceNuid: c.parentPlaceNuid ?? null,
+    })),
+    {
+      observerRole: role,
+      world: mainWorld,
+      wordTables: options.wordTables,
+    },
+  );
+  let maxIdfMilli = 1;
+  idfStats.idfMilli.forEach((v) => {
+    if (v > maxIdfMilli) maxIdfMilli = v;
+  });
+  const idfForSentence = (sent: string, matchedVerb: string, hasSubj: boolean, hasObj: boolean): number => {
+    const terms = extractContentTerms(sent);
+    const seen = new Set<string>();
+    let sum = 0;
+    for (const t of terms) {
+      if (seen.has(t)) continue;
+      seen.add(t);
+      sum += idfStats.idfMilli.get(t) ?? Math.floor(maxIdfMilli / 2);
+    }
+    const avgIdf = seen.size > 0 ? Math.floor(sum / seen.size) : Math.floor(maxIdfMilli / 2);
+    const normRatioMilli = Math.min(1000, Math.floor((avgIdf * 1000) / Math.max(1, maxIdfMilli)));
+    const verbIdf = idfStats.idfMilli.get(stemWord(matchedVerb)) ?? avgIdf;
+    const verbRatioMilli = Math.min(1000, Math.floor((verbIdf * 1000) / Math.max(1, maxIdfMilli)));
+    // Pure integer coverage weight (default nameBonusMilli === 0 ensures name-rename invariance)
+    const slotBonus = hasSubj && hasObj ? nameBonusMilli : 0;
+    const base =
+      scoringMode === 'conserved_slot_budget'
+        ? 250 + (hasSubj ? 100 : 0) + (hasObj ? 100 : 0) + Math.floor(verbRatioMilli / 10)
+        : 280 + Math.floor((normRatioMilli * 100) / 1000) + Math.floor((verbRatioMilli * 100) / 1000);
+    return Math.max(100, Math.min(600, base + slotBonus));
+  };
+
   const isAuthor = role === 'creator' || observer.startsWith('creator:');
   const scopedLinks: CoreLinkRecord[] = mainWorld.links.filter(
     (l) =>
@@ -407,18 +537,23 @@ export function runHypothesisTournament(
     contradictions: EvidenceCitation[];
     sources: Set<string>;
     claimText: string;
+    firstStoryOrder: number;
+    seqOrder: number;
   }
 
+  let bucketSeq = 0;
   const buckets = new Map<string, RawEvidence>();
   const ensureBucket = (
     subj: CoreCardRecord | undefined,
     pred: string,
     obj: CoreCardRecord | undefined,
     claimText: string,
+    storyOrder: number,
   ): RawEvidence => {
     const key = `${subj?.nuid ?? '_'}|${pred.toLowerCase()}|${obj?.nuid ?? '_'}`;
     let b = buckets.get(key);
     if (!b) {
+      bucketSeq += 1;
       b = {
         key,
         subject: subj,
@@ -428,10 +563,22 @@ export function runHypothesisTournament(
         contradictions: [],
         sources: new Set<string>(),
         claimText,
+        firstStoryOrder: storyOrder,
+        seqOrder: bucketSeq,
       };
       buckets.set(key, b);
+    } else if (storyOrder < b.firstStoryOrder) {
+      b.firstStoryOrder = storyOrder;
     }
     return b;
+  };
+
+  const holdingPen: HoldingPenEntry[] = [];
+  const comparisons: ComparisonNote[] = [];
+  const discardedReasonsMap = new Map<string, number>();
+  const addDiscarded = (reason: string, milli: number): void => {
+    if (milli <= 0) return;
+    discardedReasonsMap.set(reason, (discardedReasonsMap.get(reason) ?? 0) + milli);
   };
 
   // Step 1 (Rota): Mine candidate claims + negation contradictions from scoped links
@@ -451,28 +598,104 @@ export function runHypothesisTournament(
     const tgtMatches = sentenceMatchesQuery(tgt.title.toLowerCase(), queryFrame) || sentenceMatchesQuery(String(tgt.content ?? '').slice(0, 240).toLowerCase(), queryFrame);
     if (predicateMatchesQuery(relLow, queryFrame) || (isClaimSupportRel && (srcMatches || tgtMatches))) {
       const claimTarget = isClaimSupportRel && tgtMatches ? tgt : src;
-      const b = ensureBucket(src, relLow, tgt, `${src.title} ${relLow.replace(/_/g, ' ')} ${tgt.title} (${claimTarget.title})`);
+      const b = ensureBucket(
+        src,
+        relLow,
+        tgt,
+        `${src.title} ${relLow.replace(/_/g, ' ')} ${tgt.title} (${claimTarget.title})`,
+        0,
+      );
       const w = Math.max(200, Math.min(520, Math.round((l.weightMilli ?? 800) * 0.55)));
-      b.supports.push({ cardNuid: src.nuid, reason: `direct graph link "${src.title}" >>${relLow}>> "${tgt.title}"`, weightMilli: w });
+      b.supports.push({
+        cardNuid: src.nuid,
+        reason: `direct graph link "${src.title}" >>${relLow}>> "${tgt.title}"`,
+        weightMilli: w,
+        voiceKey: resolveCardVoiceKey(src),
+        polarity: 'yes',
+        mode: 'fact',
+        storyOrder: 0,
+      });
       b.sources.add(src.nuid);
       b.sources.add(tgt.nuid);
     }
   }
 
-  // Mine prose sentences across scoped Passage & Entity cards
-  for (const card of scopedCards) {
+  // Mine prose sentences across scoped Passage & Entity cards (deterministic story order)
+  for (let cardIdx = 0; cardIdx < scopedCards.length; cardIdx += 1) {
+    const card = scopedCards[cardIdx];
     const text = String(card.content ?? '').trim();
     if (!text) continue;
+    const voiceKey = resolveCardVoiceKey(card);
+    const speakerName =
+      (typeof options.speakerByCardNuid?.[card.nuid] === 'string' && options.speakerByCardNuid[card.nuid]!.trim()) ||
+      (typeof card.fields?.speaker === 'string' && card.fields.speaker.trim()) ||
+      (typeof card.fields?.narrator_name === 'string' && card.fields.narrator_name.trim()) ||
+      null;
+    const speakerCard = speakerName
+      ? entityCards.find((ec) => ec.title.trim().toLowerCase() === speakerName.toLowerCase())
+      : undefined;
+    const cardOrderBase = cardIdx * 1000;
     const sents = segmentProseSentences(text).slice(0, 32);
-    for (const sent of sents) {
+
+    for (let sentIdx = 0; sentIdx < sents.length; sentIdx += 1) {
+      const sent = sents[sentIdx];
+      const storyOrder = cardOrderBase + sentIdx;
       const low = sent.toLowerCase();
       const matchedVerb = sentenceMatchesQuery(low, queryFrame);
       if (!matchedVerb) continue;
 
-      const mentioned = findMentionedEntities(sent);
-      if (mentioned.length === 0) continue;
+      const modeInfo = classifyClaimMode(sent);
+      const polarityInfo = detectWholeWordPolarity(sent);
+      const isNegated = polarityInfo.polarity === 'no' || EXPLICIT_REFUTATION_RE.test(low);
 
-      const isNegated = NEGATION_MODALITY_RE.test(low);
+      // Keep "as if" / comparisons strictly as comparison notes — never collapse into rejection/contradiction!
+      if (modeInfo.mode === 'comparison') {
+        comparisons.push({
+          cardNuid: card.nuid,
+          storyOrder,
+          sentence: sent.slice(0, 220),
+          matchedVerb,
+          mode: modeInfo.mode,
+        });
+        continue;
+      }
+
+      const mentioned = findMentionedEntities(sent);
+      // Bind "I" to explicit narrator speaker card when present in scope
+      if (speakerCard && FIRST_PERSON_I_RE.test(sent) && !mentioned.some((m) => m.card.nuid === speakerCard.nuid)) {
+        mentioned.unshift({ card: speakerCard, pos: 0 });
+      }
+
+      // Holding pen: zero-referent sentences are NEVER dropped; they never lift a claim above 0.
+      if (mentioned.length === 0) {
+        holdingPen.push({
+          cardNuid: card.nuid,
+          storyOrder,
+          sentence: sent.slice(0, 220),
+          matchedVerb,
+          polarity: isNegated ? 'no' : 'yes',
+          mode: modeInfo.mode,
+          voiceKey,
+          reason: isNegated ? 'zero_referents_rule_out' : 'zero_referents_context',
+        });
+        continue;
+      }
+
+      // Non-fact modal statements (intention, expectation, hypothetical) never count as positive fact supports.
+      if (modeInfo.mode !== 'fact') {
+        holdingPen.push({
+          cardNuid: card.nuid,
+          storyOrder,
+          sentence: sent.slice(0, 220),
+          matchedVerb,
+          polarity: isNegated ? 'no' : 'yes',
+          mode: modeInfo.mode,
+          voiceKey,
+          reason: 'zero_referents_context',
+        });
+        continue;
+      }
+
       const passiveMatch = PASSIVE_BY_RE.exec(low);
       let subj: CoreCardRecord | undefined;
       let obj: CoreCardRecord | undefined;
@@ -492,45 +715,77 @@ export function runHypothesisTournament(
         else subj = mentioned[0].card;
       }
 
-      const b = ensureBucket(subj, matchedVerb, obj, sent.slice(0, 220));
+      const b = ensureBucket(subj, matchedVerb, obj, sent.slice(0, 220), storyOrder);
       b.sources.add(card.nuid);
       if (isNegated) {
         b.contradictions.push({
           cardNuid: card.nuid,
-          reason: `negated/hypothetical statement in "${card.title}": "${sent.slice(0, 140)}"`,
+          reason: `negated statement in "${card.title}": "${sent.slice(0, 140)}"`,
           weightMilli: 360,
+          voiceKey,
+          polarity: 'no',
+          mode: modeInfo.mode,
+          storyOrder,
         });
       } else {
+        const w = idfForSentence(sent, matchedVerb, Boolean(subj), Boolean(obj));
         b.supports.push({
           cardNuid: card.nuid,
           reason: `evidence in "${card.title}": "${sent.slice(0, 140)}"`,
-          weightMilli: subj && obj ? 420 : 280,
+          weightMilli: w,
+          voiceKey,
+          polarity: 'yes',
+          mode: modeInfo.mode,
+          storyOrder,
         });
       }
     }
   }
 
   // Fallback: if strict verb-stem matching yielded zero buckets, match explicit claim/evidence cards by query stem overlap
-  if (buckets.size === 0 && queryFrame.predicateStems.length > 0) {
-    for (const card of scopedCards) {
+  if (
+    buckets.size === 0 &&
+    holdingPen.length === 0 &&
+    comparisons.length === 0 &&
+    queryFrame.predicateStems.length > 0
+  ) {
+    for (let cardIdx = 0; cardIdx < scopedCards.length; cardIdx += 1) {
+      const card = scopedCards[cardIdx];
       if (isHubCard(card) || card.deleted || card.boundary?.state === 'sealed' || card.boundary?.state === 'isolated') continue;
       const hay = `${card.title} ${String(card.fields?.summary ?? '')} ${String(card.content ?? '').slice(0, 600)}`.toLowerCase();
       const matchedStem = sentenceMatchesQuery(hay, queryFrame);
       if (!matchedStem) continue;
-      const isNegated = NEGATION_MODALITY_RE.test(hay);
-      const b = ensureBucket(card, matchedStem, undefined, `${card.title}: ${String(card.fields?.summary ?? card.content ?? '').slice(0, 180)}`);
+      const modeInfo = classifyClaimMode(hay);
+      if (modeInfo.mode === 'comparison') continue;
+      const isNegated = detectWholeWordPolarity(hay).polarity === 'no' || EXPLICIT_REFUTATION_RE.test(hay);
+      const b = ensureBucket(
+        card,
+        matchedStem,
+        undefined,
+        `${card.title}: ${String(card.fields?.summary ?? card.content ?? '').slice(0, 180)}`,
+        cardIdx * 1000,
+      );
       b.sources.add(card.nuid);
+      const voiceKey = resolveCardVoiceKey(card);
       if (isNegated) {
         b.contradictions.push({
           cardNuid: card.nuid,
           reason: `negated claim card "${card.title}"`,
           weightMilli: 320,
+          voiceKey,
+          polarity: 'no',
+          mode: modeInfo.mode,
+          storyOrder: cardIdx * 1000,
         });
       } else {
         b.supports.push({
           cardNuid: card.nuid,
           reason: `query-term match "${matchedStem}" in "${card.title}"`,
           weightMilli: 300,
+          voiceKey,
+          polarity: 'yes',
+          mode: modeInfo.mode,
+          storyOrder: cardIdx * 1000,
         });
       }
     }
@@ -541,17 +796,40 @@ export function runHypothesisTournament(
   for (const ec of entityCards) {
     titleToCard.set(ec.title.trim().toLowerCase(), ec);
   }
-  for (const ex of options.extraCandidates ?? []) {
+  for (let exIdx = 0; exIdx < (options.extraCandidates ?? []).length; exIdx += 1) {
+    const ex = options.extraCandidates![exIdx];
     if (!visibleMap.has(ex.sourceCardNuid)) continue;
+    const srcCard = visibleMap.get(ex.sourceCardNuid)!;
     const subj = ex.subjectTitle ? titleToCard.get(ex.subjectTitle.trim().toLowerCase()) : undefined;
     const obj = ex.objectTitle ? titleToCard.get(ex.objectTitle.trim().toLowerCase()) : undefined;
     if (!subj && !obj) continue;
-    const b = ensureBucket(subj, ex.predicate || 'related_to', obj, ex.reason || `${ex.subjectTitle} ${ex.predicate} ${ex.objectTitle}`);
+    const b = ensureBucket(
+      subj,
+      ex.predicate || 'related_to',
+      obj,
+      ex.reason || `${ex.subjectTitle} ${ex.predicate} ${ex.objectTitle}`,
+      scopedCards.length * 1000 + exIdx,
+    );
     b.sources.add(ex.sourceCardNuid);
+    const voiceKey = resolveCardVoiceKey(srcCard);
     if (ex.polarity === 'negative') {
-      b.contradictions.push({ cardNuid: ex.sourceCardNuid, reason: ex.reason || 'contradicted in source card', weightMilli: 340 });
+      b.contradictions.push({
+        cardNuid: ex.sourceCardNuid,
+        reason: ex.reason || 'contradicted in source card',
+        weightMilli: 340,
+        voiceKey,
+        polarity: 'no',
+        mode: 'fact',
+      });
     } else {
-      b.supports.push({ cardNuid: ex.sourceCardNuid, reason: ex.reason || 'extracted card claim', weightMilli: 360 });
+      b.supports.push({
+        cardNuid: ex.sourceCardNuid,
+        reason: ex.reason || 'extracted card claim',
+        weightMilli: 360,
+        voiceKey,
+        polarity: 'yes',
+        mode: 'fact',
+      });
     }
   }
 
@@ -633,8 +911,39 @@ export function runHypothesisTournament(
       }
       return Array.from(seen.values());
     };
-    let supports = dedup(b.supports);
+    const rawDedupSupports = dedup(b.supports);
     const contradictions = dedup(b.contradictions);
+
+    // Correlated-sentence cap: repeated restatements by the same voice do not stack
+    const supportsByVoice = new Map<string, EvidenceCitation[]>();
+    for (const s of rawDedupSupports) {
+      const vk = s.voiceKey ?? `card:${s.cardNuid}`;
+      let list = supportsByVoice.get(vk);
+      if (!list) {
+        list = [];
+        supportsByVoice.set(vk, list);
+      }
+      list.push(s);
+    }
+    let supports: EvidenceCitation[] = [];
+    let correlatedCappedCount = 0;
+    const sortedVoiceKeys = Array.from(supportsByVoice.keys()).sort(compareCodeUnit);
+    for (const vk of sortedVoiceKeys) {
+      const list = supportsByVoice.get(vk)!;
+      list.sort(
+        (a, c) =>
+          c.weightMilli - a.weightMilli ||
+          (a.storyOrder ?? 0) - (c.storyOrder ?? 0) ||
+          compareCodeUnit(a.cardNuid, c.cardNuid),
+      );
+      const kept = list.slice(0, maxSupportPerVoice);
+      const dropped = list.slice(maxSupportPerVoice);
+      for (const k of kept) supports.push(k);
+      for (const d of dropped) {
+        correlatedCappedCount += 1;
+        addDiscarded('correlated_same_voice_cap', d.weightMilli);
+      }
+    }
 
     // Brynhildr: enforce >= 1 visible non-sealed source card
     const visibleSources = Array.from(b.sources).filter((id) => {
@@ -683,7 +992,12 @@ export function runHypothesisTournament(
     if (supports.length > 0 && contradictions.length > 0) {
       // Drop secondary 2-hop transitive guesses when direct contradiction exists (max 1 pivot)
       const directOnly = supports.filter((s) => !s.reason.startsWith('Huginn 2-hop'));
-      if (directOnly.length < supports.length) supports = directOnly;
+      if (directOnly.length < supports.length) {
+        for (const s of supports) {
+          if (s.reason.startsWith('Huginn 2-hop')) addDiscarded('pruned_transitive_contested', s.weightMilli);
+        }
+        supports = directOnly;
+      }
       pivotsTaken = 1;
       verdicts.push({
         valkyrie: 'eir',
@@ -695,10 +1009,11 @@ export function runHypothesisTournament(
 
     const sumSupport = supports.reduce((acc, s) => acc + s.weightMilli, 0);
     const sumContra = contradictions.reduce((acc, c) => acc + c.weightMilli, 0);
-    // Smooth diminishing-returns confidence mapping: 1 direct hit ~450, 2 hits ~720, minus contradictions.
-    const rawConf = supports.length === 0
-      ? 0
-      : Math.round((1 - Math.exp(-sumSupport / 520)) * 960) - sumContra;
+    // Pure integer saturating confidence curve (zero Math.exp float drift)
+    const rawConf =
+      supports.length === 0
+        ? 0
+        : Number((960n * BigInt(sumSupport)) / BigInt(sumSupport + 400)) - sumContra;
     const confidenceMilli = Math.max(0, Math.min(980, rawConf));
     const score = sumSupport - sumContra;
 
@@ -740,22 +1055,119 @@ export function runHypothesisTournament(
       openGaps,
       verdicts,
       pivotsTaken,
+      firstStoryOrder: b.firstStoryOrder,
+      ledgerAwardedMilli: 0,
+      correlatedCappedCount,
     };
 
     if (supports.length === 0 || visibleSources.length === 0) {
+      addDiscarded(
+        supports.length === 0 ? 'rejected_no_positive_support' : 'rejected_missing_provenance',
+        Math.max(0, sumContra),
+      );
       rejected.push(card);
     } else {
       ranked.push(card);
     }
   }
 
+  // Story-order ambiguity tie-break (zero alphabetical tie-break!)
   ranked.sort(
     (a, b) =>
       b.confidenceMilli - a.confidenceMilli ||
       b.score - a.score ||
-      (a.hypothesis.label < b.hypothesis.label ? -1 : 1),
+      a.firstStoryOrder - b.firstStoryOrder ||
+      compareCodeUnit(a.hypothesis.id, b.hypothesis.id),
   );
-  rejected.sort((a, b) => b.contradictions.length - a.contradictions.length);
+  rejected.sort(
+    (a, b) =>
+      b.contradictions.length - a.contradictions.length ||
+      a.firstStoryOrder - b.firstStoryOrder,
+  );
+
+  // Conservation ledger: supportAwardedMilli + supportDiscardedMilli === 1000 ALWAYS in both modes
+  const TOTAL_BUDGET_BIG = 1000n;
+  const perHypothesisMilli: Array<{ hypothesisId: string; label: string; awardedMilli: number }> = [];
+  let supportAwardedMilli = 0;
+
+  if (ranked.length > 0) {
+    const rawWeights = ranked.map((c) => BigInt(Math.max(0, c.score)));
+    const totalRawWeight = rawWeights.reduce((acc, w) => acc + w, 0n);
+
+    const extraDiscardWeight = BigInt(
+      holdingPen.length * 40 +
+        comparisons.length * 20 +
+        rejected.reduce((acc, r) => acc + Math.max(0, r.contradictions.length * 50), 0),
+    );
+    const ledgerDenominator =
+      scoringMode === 'conserved_slot_budget'
+        ? totalRawWeight + extraDiscardWeight
+        : totalRawWeight > 0n
+          ? totalRawWeight + extraDiscardWeight
+          : 0n;
+
+    if (ledgerDenominator > 0n && totalRawWeight > 0n) {
+      const floors = rawWeights.map((w) => (w * TOTAL_BUDGET_BIG) / ledgerDenominator);
+      const rems = rawWeights.map((w, idx) => ({
+        idx,
+        rem: (w * TOTAL_BUDGET_BIG) % ledgerDenominator,
+      }));
+      const awardedSum = floors.reduce((acc, f) => acc + f, 0n);
+      const targetAwarded = (totalRawWeight * TOTAL_BUDGET_BIG) / ledgerDenominator;
+      let remainderToDistribute = targetAwarded - awardedSum;
+
+      rems.sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.idx - b.idx));
+      for (let i = 0; i < rems.length && remainderToDistribute > 0n; i += 1) {
+        floors[rems[i].idx] += 1n;
+        remainderToDistribute -= 1n;
+      }
+
+      for (let i = 0; i < ranked.length; i += 1) {
+        const awarded = Number(floors[i]);
+        ranked[i].ledgerAwardedMilli = awarded;
+        supportAwardedMilli += awarded;
+        perHypothesisMilli.push({
+          hypothesisId: ranked[i].hypothesis.id,
+          label: ranked[i].hypothesis.label,
+          awardedMilli: awarded,
+        });
+      }
+    }
+  }
+
+  const supportDiscardedMilli = 1000 - supportAwardedMilli;
+  if (supportDiscardedMilli > 0 && discardedReasonsMap.size === 0) {
+    discardedReasonsMap.set(
+      ranked.length === 0 ? 'no_grounded_hypotheses' : 'unallocated_budget_residual',
+      supportDiscardedMilli,
+    );
+  }
+  const discardedReasons = Array.from(discardedReasonsMap.entries())
+    .sort(([a], [b]) => compareCodeUnit(a, b))
+    .map(([reason, discardedMilli]) => ({ reason, discardedMilli }));
+
+  const ledger: TournamentLedger = {
+    scoringMode,
+    totalBudgetMilli: 1000,
+    supportAwardedMilli,
+    supportDiscardedMilli,
+    perHypothesisMilli,
+    discardedReasons,
+  };
+
+  // Explicit story-order ambiguity reporting when top candidates tie
+  let tiedTopLabels: string[] = [];
+  let ambiguityReport: string | null = null;
+  if (ranked.length >= 2) {
+    const top = ranked[0];
+    const tied = ranked.filter(
+      (c) => c.confidenceMilli === top.confidenceMilli && c.score === top.score,
+    );
+    if (tied.length >= 2) {
+      tiedTopLabels = tied.map((t) => t.hypothesis.label);
+      ambiguityReport = `ambiguous between ${tiedTopLabels.join(' and ')}`;
+    }
+  }
 
   if (ranked.length === 0) {
     globalGaps.add(`No grounded claims in scoped cards matched "${options.goalText}".`);
@@ -779,6 +1191,8 @@ export function runHypothesisTournament(
         confidenceMilli: win.confidenceMilli,
         commitTier: win.commitTier,
         sourceCardNuids: win.hypothesis.sourceCardNuids,
+        scoringMode,
+        ...(ambiguityReport ? { ambiguityReport } : {}),
       },
     });
     for (const loser of rejected.slice(0, 3)) {
@@ -807,6 +1221,13 @@ export function runHypothesisTournament(
     trainingTrajectories,
     mainCanonHashBefore,
     mainCanonHashAfter,
+    scoringMode,
+    nameBonusMilli,
+    holdingPen,
+    comparisons,
+    ambiguityReport,
+    tiedTopLabels,
+    ledger,
   };
   } finally {
     forkWorld.cards.clear();

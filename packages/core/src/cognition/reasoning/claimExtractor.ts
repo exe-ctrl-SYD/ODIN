@@ -574,13 +574,41 @@ function hasConditionalIfClause(lower: string): boolean {
   return false;
 }
 
+function endsWithQuestionMark(text: string): boolean {
+  let i = text.length - 1;
+  while (i >= 0) {
+    const code = text.charCodeAt(i);
+    if (
+      code === 32 ||
+      code === 9 ||
+      code === 10 ||
+      code === 13 ||
+      code === 34 ||
+      code === 39 ||
+      code === 0x201d ||
+      code === 0x2019 ||
+      code === 41 ||
+      code === 93
+    ) {
+      i -= 1;
+      continue;
+    }
+    return code === 63; // '?'
+  }
+  return false;
+}
+
 /**
  * Classifies sentence modality strictly:
- * comparison ("as if") > intention > expectation > hypothetical > fact.
+ * question ("?") > comparison ("as if") > intention > expectation > hypothetical > fact.
  */
 export function classifyClaimMode(sentence: string): ClaimModeClassification {
   const lower = normalizeForModeMatch(sentence);
   if (!lower) return { mode: 'fact', cue: null };
+
+  if (endsWithQuestionMark(sentence)) {
+    return { mode: 'hypothetical', cue: 'question_mark' };
+  }
 
   for (let i = 0; i < COMPARISON_CUES.length; i += 1) {
     if (findWholePhrase(lower, COMPARISON_CUES[i]) !== -1) {
