@@ -414,3 +414,47 @@ test('R4 question answering and receipt contentHash are byte-identical across C 
   assert.equal(outTr.locale, 'tr-TR');
   assert.deepEqual(outTr.result, outC.result);
 });
+
+test('R4 edge-case fixes: stored "?" questions stay non-fact, odin_huginn ask excludes entity cards, and coordinated subjects keep both actors', async () => {
+  // 1. Stored question ending in '?' must NEVER answer STATED
+  const storedQ = answerQuestionFromPassages(
+    'Did Elena lock the east hatch?',
+    [{ passageId: 'P-Q', text: 'Did Elena lock the east hatch?' }],
+    { knownEntities: ['Elena'], wordTables: NEUTRAL_TEST_WORD_TABLES },
+  );
+  assert.equal(storedQ.verdict, 'NOT STATED');
+  assert.equal(storedQ.receipt.nearestRejected?.rejectionReason, 'mode_not_fact:hypothetical');
+
+  // 2. Coordinated subjects ("Elena and Victor locked...") must return both actors
+  const coord = answerQuestionFromPassages(
+    'Who locked the east hatch?',
+    [{ passageId: 'P-COORD', text: 'Elena and Victor locked the east hatch.' }],
+    { knownEntities: ['Elena', 'Victor'], wordTables: NEUTRAL_TEST_WORD_TABLES },
+  );
+  assert.equal(coord.verdict, 'STATED');
+  assert.equal(coord.answer, 'Elena and Victor');
+
+  // 3. odin_huginn ask filters to yggdrasil-passage cards only (no duplicate hits from yggdrasil-ingested entity cards)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-r4-dedup-'));
+  const { session, mcp } = openSession(dir);
+  try {
+    await callTool(mcp, 1, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'hatch-log',
+      prose: 'Elena locked the east hatch at 09:00.',
+    });
+    const res = await callTool(mcp, 2, 'odin_huginn', {
+      action: 'ask',
+      query: 'Who locked the east hatch?',
+    });
+    const sc = res.result.structuredContent;
+    assert.equal(sc.verdict, 'STATED');
+    assert.equal(sc.answer, 'Elena');
+    assert.equal(sc.citedPassageIds.length, 1);
+    assert.equal(sc.receipt.matchedClaims.length, 1);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

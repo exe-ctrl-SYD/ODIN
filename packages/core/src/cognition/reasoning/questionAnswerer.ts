@@ -903,6 +903,70 @@ function computeRelationFitMilli(
   return 0;
 }
 
+function extractCoordinatedActorSpan(
+  quote: string,
+  askedRelation: string,
+  tables: WordTables,
+): string | null {
+  const toks = tokenizeClaimText(quote, { removeStopWords: false, stem: true, preservePronouns: true });
+  if (toks.length < 4) return null;
+  let verbIdx = -1;
+  const relNorm = normalizeVerbStem(askedRelation);
+  for (let i = 0; i < toks.length; i += 1) {
+    const tNorm = normalizeVerbStem(toks[i].lower);
+    if (relNorm && relNorm !== 'is' && (tNorm === relNorm || toks[i].stem === relNorm)) {
+      verbIdx = i;
+      break;
+    }
+    if (COPULA_FORMS.has(toks[i].lower)) {
+      verbIdx = i;
+      break;
+    }
+  }
+  if (verbIdx < 3) return null;
+  const pre = toks.slice(0, verbIdx);
+  if (!pre.some((t) => t.lower === 'and')) return null;
+
+  const actors: string[] = [];
+  let current: string[] = [];
+  const flush = (): void => {
+    const clean = current.filter((w) => w.length > 0);
+    if (clean.length > 0) {
+      actors.push(clean.join(' '));
+    }
+    current = [];
+  };
+  for (let i = 0; i < pre.length; i += 1) {
+    const tok = pre[i];
+    if (tok.lower === 'and') {
+      flush();
+      continue;
+    }
+    if (tok.isStopWord || tok.isNegation) {
+      continue;
+    }
+    current.push(tok.surface);
+  }
+  flush();
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < actors.length; i += 1) {
+    const key = actors[i].toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(actors[i]);
+  }
+  if (deduped.length < 2) return null;
+  // Verify at least one part looks like a capitalized name or known role word.
+  const hasActorCue = deduped.some((part) => {
+    const firstWord = part.split(' ')[0] ?? '';
+    const isCap = firstWord.length > 0 && firstWord.charCodeAt(0) >= 65 && firstWord.charCodeAt(0) <= 90;
+    return isCap || Boolean(lookupRoleWord(tables, part.toLowerCase()));
+  });
+  return hasActorCue ? deduped.join(' and ') : null;
+}
+
 function extractAnswerValue(
   parsed: ParsedAsk,
   claim: ClaimRecord,
@@ -930,6 +994,10 @@ function extractAnswerValue(
     const passiveActor = extractPassiveByActor(claim.quote);
     if (passiveActor) {
       return { answer: passiveActor, rejectReason: null };
+    }
+    const coordinated = extractCoordinatedActorSpan(claim.quote, parsed.askedRelation, tables);
+    if (coordinated) {
+      return { answer: coordinated, rejectReason: null };
     }
     const rawSubj = claim.subject?.trim() ?? '';
     if (!rawSubj) {

@@ -418,7 +418,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
         const taggedPassages = visibleCards.filter((c) => {
           const tags = c.tags ?? [];
-          return tags.includes('yggdrasil-passage') || tags.includes('yggdrasil-ingested');
+          return tags.includes('yggdrasil-passage');
         });
         const passageCards =
           taggedPassages.length > 0
