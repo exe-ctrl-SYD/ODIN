@@ -657,7 +657,7 @@ test('First Test-Drive Report Regressions: traversal, text replies, source-famil
     });
     assert.equal(ctxRes.result.structuredContent.ok, true);
     assert.ok(ctxRes.result.structuredContent.edgeCountIncluded >= 2);
-    assert.match(ctxRes.result.content[0].text, /DIRECTIONAL NEIGHBORHOOD/);
+    assert.match(ctxRes.result.content[0].text, /@EDGES \[/);
 
     const sampleProse =
       'During an action potential, voltage-gated sodium channels open rapidly, allowing sodium ions to enter the axon and depolarize the neuronal membrane from resting threshold toward positive peak voltage. Subsequently, potassium channels open to repolarize the membrane.';

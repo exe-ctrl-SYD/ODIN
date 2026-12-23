@@ -42,18 +42,23 @@ import {
   renderTaskLoreScriptBlock,
   validateLmProposalAgainstProprioception,
   validateLoreScriptV5AgainstGbnf,
+  type BoundaryState,
   type ContextPurpose,
   type CoreCardRecord,
   type CoreLinkRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
+  type LoreContextEdge,
+  type LoreContextNode,
   type ObserverRole,
   type OdinCatalogueOpName,
   type ReasoningPassageInput,
+  type RunePacketPassageItem,
 } from '@workspace/core';
 import { executeHeadlessTaskStep } from '../taskExecutor';
 import { restoreCanon, snapshotCanon } from '../canonSnapshot';
 import { ingestStoredPassage } from '../passageIngest';
+import { serializeMcpContextPacket } from '../packetSerializer';
 import {
   runOdinDoctor,
   type MountedCartridgeRecord,
@@ -1223,7 +1228,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .enum(['research', 'engineering', 'synthesis', 'analysis', 'writing', 'general', 'dialogue', 'combat', 'travel'])
       .optional()
       .describe('Domain-general context assembly purpose.'),
-    maxTokens: z.number().int().min(64).max(16384).optional().describe('Soft token budget cap for compiled @RUNE_CONTEXT 1.'),
+    maxTokens: z.number().int().min(64).max(16384).optional().describe('Hard token budget cap for compiled @RUNE_CONTEXT 1.'),
     salience: z.number().int().min(0).max(1000).optional().describe('Memory salience (0-1000) for action="note".'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -1350,9 +1355,60 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
         : [];
-      const passageHits = ranked.filter(
-        (c) => (c.tags ?? []).includes('yggdrasil-passage') || String(c.content ?? '').trim().length > 40,
-      );
+      const isPassageCard = (c: CoreCardRecord): boolean =>
+        (c.tags ?? []).includes('yggdrasil-passage');
+      const readSourceStart = (c: CoreCardRecord): number | null => {
+        const direct = c.fields?.source_start;
+        if (typeof direct === 'number' && Number.isInteger(direct) && direct >= 0) return direct;
+        const span = c.fields?.source_span;
+        if (Array.isArray(span) && typeof span[0] === 'number' && Number.isInteger(span[0]) && span[0] >= 0) {
+          return span[0];
+        }
+        return null;
+      };
+      const toPacketNode = (card: CoreCardRecord, zoomLevel: 0 | 1 | 2): LoreContextNode => {
+        const facts: Record<string, string | number | boolean | null> = {};
+        if (card.fields && typeof card.fields === 'object') {
+          for (const [k, v] of Object.entries(card.fields)) {
+            if (
+              v === null
+              || typeof v === 'string'
+              || typeof v === 'boolean'
+              || (typeof v === 'number' && Number.isFinite(v))
+            ) {
+              facts[k] = v as string | number | boolean | null;
+            }
+          }
+        }
+        const rawBoundary = (card as { boundary?: CoreNodeBoundary }).boundary;
+        const bState = (rawBoundary?.state ?? 'open') as BoundaryState;
+        return {
+          id: card.nuid,
+          type: getCardCategoryLabel(card),
+          label: card.title,
+          canonicalFacts: facts,
+          tags: [...new Set((card.tags ?? []).filter((t): t is string => typeof t === 'string' && t.trim().length > 0))].sort(compareCodeUnit),
+          utilities: {},
+          zoom: zoomLevel,
+          ...(rawBoundary
+            ? {
+                boundary: {
+                  state: bState,
+                  epistemicPermMilli: Math.max(0, Math.min(1000, Math.trunc(rawBoundary.epistemicPermMilli ?? 1000))),
+                  causalPermMilli: Math.max(0, Math.min(1000, Math.trunc(rawBoundary.causalPermMilli ?? 1000))),
+                  ...(typeof rawBoundary.summaryDigest === 'string' ? { summaryDigest: rawBoundary.summaryDigest } : {}),
+                },
+              }
+            : {}),
+        };
+      };
+
+      const maxTokens = args.maxTokens ?? 1200;
+      const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
+      const world = session.getWorld();
+      const contextRevision = Number.isInteger(world.tick) && world.tick >= 0 ? world.tick : 0;
+
+      const passageHits = ranked.filter(isPassageCard);
       const focalCard =
         focalByName ??
         passageHits[0] ??
@@ -1364,47 +1420,51 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               .find((c) => c.nuid !== ROOT_ANCHOR_NUID) ?? null);
 
       if (!focalCard) {
-        return makeToolResult(
-          question
-            ? `@RUNE_CONTEXT 1\n// No stored passage matched "${question}".`
-            : '@RUNE_CONTEXT 1\n// Vault has no visible focal cards yet.',
-          {
-            ok: true,
-            action: args.action,
-            loreContext: '@RUNE_CONTEXT 1',
-            estimatedTokens: 4,
-            query: question || undefined,
-            matchCount: 0,
-          },
-        );
+        const emptyReason = question
+          ? `No stored passage matched "${question}".`
+          : 'Vault has no visible focal cards yet.';
+        const emptyPacket = serializeMcpContextPacket({
+          packetType: 'context',
+          epistemicAuthority: 'canon',
+          producer: 'odin_muninn',
+          contextRevision,
+          boundaryState: 'open',
+          epistemicPermMilli: 1000,
+          causalPermMilli: 1000,
+          queryTextArgs,
+          maxTokens,
+          nodes: [],
+          edges: [],
+          passages: [],
+          query: question || undefined,
+          emptyReason,
+        });
+        return makeToolResult(emptyPacket.text, {
+          ok: true,
+          action: args.action,
+          loreContext: emptyPacket.text,
+          passages: [],
+          passageNuids: [],
+          nodes: [],
+          edges: [],
+          tokensIn: emptyPacket.tokensIn,
+          tokensOut: emptyPacket.tokensOut,
+          estimatedTokens: emptyPacket.estimatedTokens,
+          maxTokens: emptyPacket.maxTokens,
+          truncated: emptyPacket.truncated,
+          packetMeta: emptyPacket.packetMeta,
+          query: question || undefined,
+          matchCount: 0,
+        });
       }
 
-      const mappedPurpose: ContextPurpose | undefined = args.purpose
-        ? ((['dialogue', 'combat', 'travel', 'writing'].includes(args.purpose)
-            ? args.purpose
-            : 'writing') as ContextPurpose)
-        : undefined;
-
-      const ctxRes = dispatcher.lore_context(
-        { worldId, observer: eff.observer, role: eff.role },
-        { nuid: focalCard.nuid, purpose: mappedPurpose },
-      );
-      const ctxUnknown = ctxRes as unknown as { text?: string };
-      let rawBlock =
-        typeof ctxRes === 'string'
-          ? ctxRes
-          : typeof ctxUnknown?.text === 'string'
-            ? ctxUnknown.text
-            : JSON.stringify(ctxRes, null, 2);
-
-      // Enrich @RUNE_CONTEXT 1 with incoming & outgoing directional neighborhood edges + neighbor Lids
-      const world = session.getWorld();
+      // Build canonical neighborhood nodes & edges (Heimdall-filtered, zero dangling edges)
       const adj = getWorldAdjacencyIndex(world);
       const visCache = new Map<string, CoreCardRecord | null>();
-      const incidentArrows: string[] = [];
-      const neighborCards: CoreCardRecord[] = [];
+      const packetNodes: LoreContextNode[] = [toPacketNode(focalCard, 2)];
+      const packetEdges: LoreContextEdge[] = [];
+      const seenNodeIds = new Set<string>([focalCard.nuid]);
       const seenEdge = new Set<string>();
-      const seenNb = new Set<string>([focalCard.nuid]);
 
       for (const l of [...(adj.out.get(focalCard.nuid) ?? []), ...(adj.inc.get(focalCard.nuid) ?? [])]) {
         if (seenEdge.has(l.id) || (l.isSecret && eff.role !== 'creator')) continue;
@@ -1413,64 +1473,91 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
         const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
         if (!src || !tgt) continue;
-        incidentArrows.push(`${formatDirectionalLinkArrow(src.title, l.relationshipType, tgt.title, l.direction)} [${l.axis ?? 'associative'}]`);
-        const other = src.nuid === focalCard.nuid ? tgt : src;
-        if (!seenNb.has(other.nuid)) {
-          seenNb.add(other.nuid);
-          neighborCards.push(other);
+        if (!seenNodeIds.has(src.nuid)) {
+          seenNodeIds.add(src.nuid);
+          packetNodes.push(toPacketNode(src, 1));
         }
-        if (incidentArrows.length >= 24) break;
+        if (!seenNodeIds.has(tgt.nuid)) {
+          seenNodeIds.add(tgt.nuid);
+          packetNodes.push(toPacketNode(tgt, 1));
+        }
+        const direction = (l.direction === 'reverse' || l.direction === 'bidirectional' ? l.direction : 'forward') as LoreContextEdge['direction'];
+        packetEdges.push({
+          id: l.id,
+          source: src.nuid,
+          relation: l.relationshipType,
+          target: tgt.nuid,
+          direction,
+          ...(l.axis ? { axis: l.axis as LoreContextEdge['axis'] } : {}),
+        });
+        if (packetEdges.length >= 24) break;
       }
 
-      if (incidentArrows.length > 0) {
-        const nbLidLines = neighborCards
-          .slice(0, 12)
-          .map((nc) => `  @LID [[${nc.title}]] (${nc.nuid}) [${getCardCategoryLabel(nc)}]`);
-        rawBlock = [
-          rawBlock,
-          `--- DIRECTIONAL NEIGHBORHOOD (${incidentArrows.length} edge(s)) ---`,
-          ...incidentArrows,
-          ...(nbLidLines.length > 0 ? ['--- NEIGHBOR LIDS ---', ...nbLidLines] : []),
-        ].join('\n');
-      }
-
-      const passageBlocks = (question ? passageHits : [focalCard])
+      // Confirmed no-question focal-card rule:
+      // emit passages[] ONLY when focalCard carries 'yggdrasil-passage' (non-passage focal entities go in nodes[] only).
+      const candidatePassages = (question ? passageHits : isPassageCard(focalCard) ? [focalCard] : [])
         .filter((card, index, list) => list.findIndex((other) => other.nuid === card.nuid) === index)
-        .slice(0, 3)
-        .map((card) => {
-          const body = session.readCardBoxContent(card).trim();
-          if (!body) return '';
-          return `--- STORED PASSAGE "${card.title}" (${String(card.fields?.source_title ?? card.nuid)}) ---\n${body.slice(0, 1600)}`;
-        })
-        .filter(Boolean);
-      if (passageBlocks.length > 0) {
-        rawBlock = [rawBlock, ...passageBlocks].join('\n');
+        .slice(0, 3);
+
+      const passages: RunePacketPassageItem[] = [];
+      for (const card of candidatePassages) {
+        const body = session.readCardBoxContent(card).trim();
+        if (!body) continue;
+        const sourceTitleRaw = card.fields?.source_title;
+        passages.push({
+          passageId: card.nuid,
+          sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
+          sourceStart: readSourceStart(card),
+          text: body,
+        });
       }
 
-      const maxTokens = args.maxTokens ?? 1200;
-      const charBudget = maxTokens * 4;
-      const clipped = rawBlock.length > charBudget ? `${rawBlock.slice(0, charBudget)}\n// [Muninn horizon clipped to ${maxTokens} token budget]` : rawBlock;
-      const estTokens = estimateTokenCount(clipped);
+      const focalBoundary = (focalCard as { boundary?: CoreNodeBoundary }).boundary;
+      const packet = serializeMcpContextPacket({
+        packetType: 'context',
+        epistemicAuthority: 'canon',
+        producer: 'odin_muninn',
+        contextRevision,
+        boundaryState: (focalBoundary?.state ?? 'open') as BoundaryState,
+        epistemicPermMilli: focalBoundary?.epistemicPermMilli ?? 1000,
+        causalPermMilli: focalBoundary?.causalPermMilli ?? 1000,
+        ...(typeof focalBoundary?.summaryDigest === 'string' ? { summaryDigest: focalBoundary.summaryDigest } : {}),
+        queryTextArgs,
+        maxTokens,
+        nodes: packetNodes,
+        edges: packetEdges,
+        focalNodeId: focalCard.nuid,
+        passages,
+        query: question || undefined,
+        focalTitle: focalCard.title,
+      });
 
       if (args.action === 'token_metrics') {
-        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard) ?? clipped;
-        const metrics = computeCompressionMetrics(rawProse, clipped, clipped);
+        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard) ?? packet.text;
+        const metrics = computeCompressionMetrics(rawProse, packet.text, packet.text);
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
           { ok: true, action: 'token_metrics', focalNuid: focalCard.nuid, metrics },
         );
       }
 
-      return makeToolResult(clipped, {
+      return makeToolResult(packet.text, {
         ok: true,
         action: 'context',
         focalNuid: focalCard.nuid,
         focalTitle: focalCard.title,
         query: question || undefined,
-        passageNuids: passageHits.slice(0, 3).map((c) => c.nuid),
-        edgeCountIncluded: incidentArrows.length,
-        estimatedTokens: estTokens,
-        maxTokens,
+        passages: packet.passages,
+        passageNuids: packet.passages.map((p) => p.passageId),
+        nodes: packet.nodes,
+        edges: packet.edges,
+        edgeCountIncluded: packet.edges.length,
+        tokensIn: packet.tokensIn,
+        tokensOut: packet.tokensOut,
+        estimatedTokens: packet.estimatedTokens,
+        maxTokens: packet.maxTokens,
+        truncated: packet.truncated,
+        packetMeta: packet.packetMeta,
       });
     },
   };
