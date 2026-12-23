@@ -7,6 +7,8 @@ import {
   CognitiveSymbolTable,
   FactArena,
   LORESCRIPT_V5_GBNF_GRAMMAR,
+  NEUTRAL_TEST_WORD_TABLES,
+  answerQuestionFromPassages,
   buildCanonicalTaskFields,
   buildDirectedGraphIndexFromCoreWorld,
   buildEvidencePacket,
@@ -47,6 +49,7 @@ import {
   type CoreWorldState,
   type ObserverRole,
   type OdinCatalogueOpName,
+  type ReasoningPassageInput,
 } from '@workspace/core';
 import { executeHeadlessTaskStep } from '../taskExecutor';
 import { restoreCanon, snapshotCanon } from '../canonSnapshot';
@@ -307,6 +310,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'mount_organ',
         'doctor',
         'trace',
+        'ask',
       ])
       .optional()
       .describe('Graph/Lid op (default "lid"). Use "open" for Box prose/Rune.'),
@@ -326,6 +330,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     limit: z.number().int().min(1).max(200).optional().describe('Max edges/nodes to include in text replies (default 25, up to 200).'),
     maxChars: z.number().int().min(128).max(32768).optional().describe('Max characters when opening a Box via action="open".'),
     offsetChars: z.number().int().min(0).optional().describe('Character offset for paging large Box prose.'),
+    minFitMilli: z.number().int().min(300).max(900).optional().describe('Fit dial 300-900 for ask.'),
     asObserver: z.string().optional().describe('Optional voluntary step-down observer ID (cannot escalate above server ceiling).'),
     asRole: z.string().optional().describe('Step-down role (external, user, agent, vault-assistant, writing-assistant, creator).'),
   });
@@ -399,6 +404,82 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           `@RUNE_CONTEXT 1\n// Deterministic turn trace (bytes=${trace.byteLength}/${trace.maxBytes}, truncated=${trace.truncated}, hash=${trace.traceHash})\n${JSON.stringify(trace)}`,
           { ok: true, action: 'trace', trace },
         );
+      }
+
+      if (action === 'ask') {
+        const question = String(args.query ?? '').trim();
+        if (!question) {
+          return makeToolResult('Provide a non-empty "query" question for action="ask".', { ok: false, error: 'missing_query' }, true);
+        }
+        const visibleCards = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+          .sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+
+        const taggedPassages = visibleCards.filter((c) => {
+          const tags = c.tags ?? [];
+          return tags.includes('yggdrasil-passage') || tags.includes('yggdrasil-ingested');
+        });
+        const passageCards =
+          taggedPassages.length > 0
+            ? taggedPassages
+            : visibleCards.filter((c) => session.readCardBoxContent(c).trim().length > 0);
+        const passageNuids = new Set(passageCards.map((c) => c.nuid));
+
+        const knownEntities = Array.from(
+          new Set(
+            visibleCards
+              .filter((c) => !passageNuids.has(c.nuid))
+              .map((c) => c.title.trim())
+              .filter((t) => t.length > 0),
+          ),
+        ).sort(compareCodeUnit);
+
+        const narratorStore = session.getNarratorReadingStore?.();
+        const passages: ReasoningPassageInput[] = passageCards.map((card, idx) => {
+          const sourceTitle = String(card.fields?.source_title ?? card.title).trim();
+          const activeReading = narratorStore?.getActive(sourceTitle) ?? null;
+          const explicitSpeaker =
+            typeof card.fields?.speaker === 'string' && card.fields.speaker.trim()
+              ? card.fields.speaker.trim()
+              : null;
+          return {
+            passageId: card.nuid,
+            text: session.readCardBoxContent(card),
+            title: card.title,
+            speaker: explicitSpeaker ?? activeReading?.boundName ?? null,
+            storyOrderBase: idx * 1000,
+            boundary: card.boundary ?? null,
+            parentPlaceNuid: card.parentPlaceNuid ?? null,
+          };
+        });
+
+        const res = answerQuestionFromPassages(question, passages, {
+          observerRole: eff.role,
+          world: session.getWorld(),
+          knownEntities,
+          wordTables: NEUTRAL_TEST_WORD_TABLES,
+          ...(args.minFitMilli !== undefined ? { minFitMilli: args.minFitMilli } : {}),
+        });
+
+        const lines: string[] = [
+          `@RUNE_CONTEXT 1`,
+          `// Read-Back Verdict: ${res.verdict}${res.answer !== null ? ` answer="${res.answer}"` : ''}${res.attributedSpeaker ? ` speaker="${res.attributedSpeaker}"` : ''}`,
+          `// Rule: ${res.receipt.decidingRule} | thresholdMilli=${res.receipt.thresholdMilli} | lmCalls=${res.lmCalls} | hash=${res.receipt.contentHash}`,
+        ];
+        if (res.receipt.matchedClaims.length > 0) {
+          lines.push('// Matched Facts:');
+          for (const m of res.receipt.matchedClaims) {
+            lines.push(`  - [${m.passageId}#s${m.sentenceNumber}]${m.speaker ? ` (${m.speaker})` : ''} "${m.quote}"`);
+          }
+        } else {
+          lines.push(`// Checked Passages (${res.receipt.checkedPassageIds.length}): ${res.receipt.checkedPassageIds.join(', ') || 'none'}`);
+          if (res.receipt.nearestRejected) {
+            const nr = res.receipt.nearestRejected;
+            lines.push(`// Nearest Rejected: [${nr.passageId}#s${nr.sentenceNumber}] reason=${nr.rejectionReason} "${nr.quote}"`);
+          }
+        }
+        return makeToolResult(lines.join('\n'), { ok: true, action: 'ask', ...res });
       }
 
       if (action === 'lid') {

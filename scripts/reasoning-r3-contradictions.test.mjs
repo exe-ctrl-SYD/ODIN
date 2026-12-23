@@ -493,3 +493,97 @@ test('R3 respects Heimdall sealed filtering, preserves canon hash (Test 17), and
   assert.equal(outTr.locale, 'tr-TR');
   assert.deepEqual(outTr.result, outC.result);
 });
+
+test('R3 weigh_evidence compares excerpts against propositional claimSubject and keeps unrelated statements neutral', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-r3-weigh-claim-'));
+  const { session, mcp } = openSession(dir);
+  try {
+    const hashBefore = session.getEngine().queries.canonicalHash();
+    const claimSubject = 'The east hatch was locked.';
+
+    // 1. Single meaning-opposite excerpt counts as contradicting (even when caller says supports)
+    const singleContra = await callTool(mcp, 1, 'odin_synthesis', {
+      action: 'weigh_evidence',
+      claimSubject,
+      sources: [
+        { sourceId: 'https://w1.example/log', polarity: 'supports', trustTier: 'report', excerpt: 'The east hatch was open.' },
+      ],
+    });
+    assert.equal(singleContra.result.structuredContent.verdict.supportingCount, 0);
+    assert.equal(singleContra.result.structuredContent.verdict.contradictingCount, 1);
+    assert.equal(singleContra.result.structuredContent.neutralCount, 0);
+
+    // 2. Two meaning-opposite excerpts both count as contradicting
+    const doubleContra = await callTool(mcp, 2, 'odin_synthesis', {
+      action: 'weigh_evidence',
+      claimSubject,
+      sources: [
+        { sourceId: 'https://w1.example/log', polarity: 'supports', trustTier: 'report', excerpt: 'The east hatch was open.' },
+        { sourceId: 'https://w2.example/log', polarity: 'supports', trustTier: 'report', excerpt: 'The east hatch was unlocked.' },
+      ],
+    });
+    assert.equal(doubleContra.result.structuredContent.verdict.supportingCount, 0);
+    assert.equal(doubleContra.result.structuredContent.verdict.contradictingCount, 2);
+    assert.equal(doubleContra.result.structuredContent.neutralCount, 0);
+
+    // 3. Unrelated excerpt stays neutral (isTbd: true, zero support/contradict)
+    const unrelated = await callTool(mcp, 3, 'odin_synthesis', {
+      action: 'weigh_evidence',
+      claimSubject,
+      sources: [
+        { sourceId: 'https://w1.example/log', polarity: 'supports', trustTier: 'report', excerpt: 'Rain fell softly over the harbor.' },
+      ],
+    });
+    assert.equal(unrelated.result.structuredContent.verdict.supportingCount, 0);
+    assert.equal(unrelated.result.structuredContent.verdict.contradictingCount, 0);
+    assert.equal(unrelated.result.structuredContent.neutralCount, 1);
+    assert.equal(unrelated.result.structuredContent.verdict.isTbd, true);
+
+    // 4. Subject-only unrelated attribute stays neutral
+    const unrelatedAttr = await callTool(mcp, 4, 'odin_synthesis', {
+      action: 'weigh_evidence',
+      claimSubject,
+      sources: [
+        { sourceId: 'https://w1.example/log', polarity: 'supports', trustTier: 'report', excerpt: 'The east hatch was painted blue.' },
+      ],
+    });
+    assert.equal(unrelatedAttr.result.structuredContent.verdict.supportingCount, 0);
+    assert.equal(unrelatedAttr.result.structuredContent.verdict.contradictingCount, 0);
+    assert.equal(unrelatedAttr.result.structuredContent.neutralCount, 1);
+
+    // 5. Mixed trio (supporting + contradicting + neutral) invariant across caller polarity permutations
+    const labelPerms = [
+      ['supports', 'supports', 'supports'],
+      ['contradicts', 'contradicts', 'contradicts'],
+      ['contradicts', 'supports', 'contradicts'],
+      [undefined, undefined, undefined],
+    ];
+    let baseline = null;
+    let id = 10;
+    for (const perm of labelPerms) {
+      const res = await callTool(mcp, id++, 'odin_synthesis', {
+        action: 'weigh_evidence',
+        claimSubject,
+        sources: [
+          { sourceId: 'https://a.example/1', trustTier: 'report', excerpt: 'The east hatch was shut.', ...(perm[0] ? { polarity: perm[0] } : {}) },
+          { sourceId: 'https://b.example/2', trustTier: 'report', excerpt: 'The east hatch was open.', ...(perm[1] ? { polarity: perm[1] } : {}) },
+          { sourceId: 'https://c.example/3', trustTier: 'report', excerpt: 'The bakery closed early on Friday.', ...(perm[2] ? { polarity: perm[2] } : {}) },
+        ],
+      });
+      const sc = res.result.structuredContent;
+      assert.equal(sc.verdict.supportingCount, 1);
+      assert.equal(sc.verdict.contradictingCount, 1);
+      assert.equal(sc.neutralCount, 1);
+      assert.equal(sc.verdict.disputed, true);
+      const snap = { text: res.result.content[0].text, structured: sc };
+      if (!baseline) baseline = snap;
+      else assert.deepEqual(snap, baseline);
+    }
+
+    assert.equal(session.getEngine().queries.canonicalHash(), hashBefore);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
