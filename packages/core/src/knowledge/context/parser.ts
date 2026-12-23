@@ -1,6 +1,9 @@
 import {
   LORE_CONTEXT_VERSION,
   emptyLoreContext,
+  type BoundaryState,
+  type DeliveryMode,
+  type EpistemicAuthority,
   type LoreActiveEvent,
   type LoreCanonicalFacts,
   type LoreContextDiagnostic,
@@ -11,12 +14,32 @@ import {
   type LoreMemoryReference,
   type LoreShadowBlock,
   type LoreSimulationState,
+  type PacketType,
+  type RunePacketMeta,
+  type RunePacketPayload,
 } from './types';
 import { compareCodeUnit } from '../../kernel/fixedMath';
 import { CONTAINMENT_AXES } from '../../persistence/store';
 
-const CONTEXT_DIRECTIVE = /^@(RUNE_CONTEXT|CONTEXT|LORE_CONTEXT|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
+const CONTEXT_DIRECTIVE = /^@(RUNE_CONTEXT|CONTEXT|LORE_CONTEXT|PACKET_META|PACKET_PAYLOAD|NODE|EDGES|SIMULATION_STATE|ACTIVE_EVENT|MEMORY_REFERENCES|SHADOW)\b/;
 const KNOWN_DIRECTIVE = /^@([A-Z_]+)\b/;
+
+const VALID_PACKET_TYPES = new Set<string>(['context', 'reasoning', 'gap', 'proposal']);
+const VALID_DELIVERY_MODES = new Set<string>(['full', 'delta']);
+const VALID_EPISTEMIC_AUTHORITIES = new Set<string>([
+  'canon',
+  'derived_receipt',
+  'absence_map',
+  'unverified_proposal',
+]);
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isPermMilli(value: unknown): value is number {
+  return isNonNegInt(value) && value <= 1000;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -226,6 +249,94 @@ function parseMemoryReferences(value: unknown): LoreMemoryReference[] | null {
   return references;
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = Object.create(null);
+    const keys = Object.keys(value).sort(compareCodeUnit);
+    for (const k of keys) {
+      const v = value[k];
+      if (v !== undefined) out[k] = canonicalizeJsonValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parsePacketMeta(value: unknown): RunePacketMeta | null {
+  if (!isRecord(value)) return null;
+  const {
+    packetType,
+    deliveryMode,
+    fromRevision,
+    toRevision,
+    epistemicAuthority,
+    canonMutationAllowed,
+    contextRevision,
+    contentHash,
+    producer,
+    sourceIds,
+    boundaryState,
+    epistemicPermMilli,
+    causalPermMilli,
+    summaryDigest,
+    tokensIn,
+    tokensOut,
+    estimatedTokens,
+    maxTokens,
+    truncated,
+  } = value;
+  if (
+    typeof packetType !== 'string' || !VALID_PACKET_TYPES.has(packetType)
+    || typeof deliveryMode !== 'string' || !VALID_DELIVERY_MODES.has(deliveryMode)
+    || typeof epistemicAuthority !== 'string' || !VALID_EPISTEMIC_AUTHORITIES.has(epistemicAuthority)
+    || canonMutationAllowed !== false
+    || !isNonNegInt(contextRevision)
+    || typeof contentHash !== 'string' || !contentHash.trim()
+    || typeof producer !== 'string' || !producer.trim()
+    || !Array.isArray(sourceIds) || !sourceIds.every(id => typeof id === 'string' && id.trim())
+    || typeof boundaryState !== 'string' || !VALID_BOUNDARY_STATES.has(boundaryState)
+    || !isPermMilli(epistemicPermMilli)
+    || !isPermMilli(causalPermMilli)
+    || (summaryDigest !== undefined && typeof summaryDigest !== 'string')
+    || !isNonNegInt(tokensIn)
+    || !isNonNegInt(tokensOut)
+    || !isNonNegInt(estimatedTokens)
+    || !isNonNegInt(maxTokens) || maxTokens < 1
+    || typeof truncated !== 'boolean'
+  ) return null;
+
+  if (fromRevision !== undefined && !isNonNegInt(fromRevision)) return null;
+  if (toRevision !== undefined && !isNonNegInt(toRevision)) return null;
+  if (deliveryMode === 'delta' && (fromRevision === undefined || toRevision === undefined)) return null;
+
+  const cleanFrom = fromRevision !== undefined ? (fromRevision as number) : undefined;
+  const cleanTo = toRevision !== undefined ? (toRevision as number) : undefined;
+  const cleanSummaryDigest = typeof summaryDigest === 'string' ? summaryDigest : undefined;
+
+  return {
+    packetType: packetType as PacketType,
+    deliveryMode: deliveryMode as DeliveryMode,
+    ...(cleanFrom !== undefined ? { fromRevision: cleanFrom } : {}),
+    ...(cleanTo !== undefined ? { toRevision: cleanTo } : {}),
+    epistemicAuthority: epistemicAuthority as EpistemicAuthority,
+    canonMutationAllowed: false,
+    contextRevision,
+    contentHash: contentHash.trim(),
+    producer: producer.trim(),
+    sourceIds: [...new Set(sourceIds.map(id => id.trim()))].sort(compareCodeUnit),
+    boundaryState: boundaryState as BoundaryState,
+    epistemicPermMilli,
+    causalPermMilli,
+    ...(cleanSummaryDigest !== undefined ? { summaryDigest: cleanSummaryDigest } : {}),
+    tokensIn,
+    tokensOut,
+    estimatedTokens,
+    maxTokens,
+    truncated,
+  };
+}
+
 export function parseLoreContext(text: string): LoreContextParseResult {
   const lines = text.split(/\r?\n/);
   const hasContextDirective = lines.some(line => CONTEXT_DIRECTIVE.test(line.trim()));
@@ -257,6 +368,10 @@ export function parseLoreContext(text: string): LoreContextParseResult {
   let memoryReferencesSeen = false;
   let shadowBlock: LoreShadowBlock | undefined;
   let shadowBlockSeen = false;
+  let packetMeta: RunePacketMeta | undefined;
+  let packetMetaSeen = false;
+  let packetPayload: RunePacketPayload | undefined;
+  let packetPayloadSeen = false;
 
   const error = (line: number, code: LoreContextDiagnostic['code'], message: string) => {
     diagnostics.push({ line, severity: 'error', code, message });
@@ -289,7 +404,18 @@ export function parseLoreContext(text: string): LoreContextParseResult {
     }
     try {
       const value = parseJson(line, `@${directive}`);
-      if (directive === 'NODE') {
+      if (directive === 'PACKET_META') {
+        if (packetMetaSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Packet metadata may appear only once.');
+        packetMetaSeen = true;
+        const parsed = parsePacketMeta(value);
+        if (!parsed) error(lineNumber, 'INVALID_PACKET_META', 'Packet metadata failed RunePacketMeta schema validation.');
+        else packetMeta = parsed;
+      } else if (directive === 'PACKET_PAYLOAD') {
+        if (packetPayloadSeen) return error(lineNumber, 'DUPLICATE_BLOCK', 'Packet payload may appear only once.');
+        packetPayloadSeen = true;
+        if (!isRecord(value)) error(lineNumber, 'INVALID_PACKET_PAYLOAD', 'Packet payload must be a JSON object.');
+        else packetPayload = canonicalizeJsonValue(value) as RunePacketPayload;
+      } else if (directive === 'NODE') {
         const node = parseNode(value);
         if (!node) return error(lineNumber, 'INVALID_NODE', 'Node requires id, type, label, scalar canonicalFacts, string tags, and 0..1 utilities.');
         if (nodeIds.has(node.id)) return error(lineNumber, 'DUPLICATE_NODE', `Duplicate node id ${node.id}.`);
@@ -367,6 +493,8 @@ export function parseLoreContext(text: string): LoreContextParseResult {
     activeEvent,
     memoryReferences,
     ...(shadowBlock ? { shadowBlock } : {}),
+    ...(packetMeta ? { packetMeta } : {}),
+    ...(packetPayload ? { packetPayload } : {}),
   };
   return {
     mode: 'context',

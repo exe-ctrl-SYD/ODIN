@@ -5,12 +5,53 @@ function sortRecord(record: Readonly<Record<string, unknown>>): Record<string, u
   return Object.fromEntries(Object.entries(record).sort(([left], [right]) => compareCodeUnit(left, right)));
 }
 
+function sortValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortValue);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = Object.create(null);
+    const keys = Object.keys(value as Record<string, unknown>).sort(compareCodeUnit);
+    for (const k of keys) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) out[k] = sortValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function serializeLoreContext(
   document: LoreContextDocument,
   options?: { header?: RuneContextHeader },
 ): string {
   const header = options?.header ?? '@LORE_CONTEXT';
   const lines = [`${header} ${document.version}`];
+  if (document.packetMeta) {
+    const metaOut: Record<string, unknown> = {
+      packetType: document.packetMeta.packetType,
+      deliveryMode: document.packetMeta.deliveryMode,
+      ...(document.packetMeta.fromRevision !== undefined ? { fromRevision: document.packetMeta.fromRevision } : {}),
+      ...(document.packetMeta.toRevision !== undefined ? { toRevision: document.packetMeta.toRevision } : {}),
+      epistemicAuthority: document.packetMeta.epistemicAuthority,
+      canonMutationAllowed: false,
+      contextRevision: document.packetMeta.contextRevision,
+      contentHash: document.packetMeta.contentHash,
+      producer: document.packetMeta.producer,
+      sourceIds: [...document.packetMeta.sourceIds].sort(compareCodeUnit),
+      boundaryState: document.packetMeta.boundaryState,
+      epistemicPermMilli: document.packetMeta.epistemicPermMilli,
+      causalPermMilli: document.packetMeta.causalPermMilli,
+      ...(document.packetMeta.summaryDigest !== undefined ? { summaryDigest: document.packetMeta.summaryDigest } : {}),
+      tokensIn: document.packetMeta.tokensIn,
+      tokensOut: document.packetMeta.tokensOut,
+      estimatedTokens: document.packetMeta.estimatedTokens,
+      maxTokens: document.packetMeta.maxTokens,
+      truncated: document.packetMeta.truncated,
+    };
+    lines.push(`@PACKET_META ${JSON.stringify(sortRecord(metaOut))}`);
+  }
+  if (document.packetPayload) {
+    lines.push(`@PACKET_PAYLOAD ${JSON.stringify(sortValue(document.packetPayload))}`);
+  }
   for (const node of [...document.nodes].sort((a, b) => compareCodeUnit(a.id, b.id))) {
     lines.push(`@NODE ${JSON.stringify({
       id: node.id,

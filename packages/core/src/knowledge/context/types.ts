@@ -72,6 +72,42 @@ export interface LoreShadowBlock {
   fields: Readonly<Record<string, string>>;
 }
 
+export type PacketType = 'context' | 'reasoning' | 'gap' | 'proposal';
+export type DeliveryMode = 'full' | 'delta';
+export type EpistemicAuthority = 'canon' | 'derived_receipt' | 'absence_map' | 'unverified_proposal';
+export type BoundaryState = 'open' | 'sealed' | 'isolated' | 'breached' | 'abstract';
+
+export interface RunePacketMeta {
+  packetType: PacketType;
+  deliveryMode: DeliveryMode;
+  fromRevision?: number;
+  toRevision?: number;
+  epistemicAuthority: EpistemicAuthority;
+  canonMutationAllowed: false;
+  contextRevision: number;
+  contentHash: string;
+  producer: string;
+  sourceIds: readonly string[];
+  boundaryState: BoundaryState;
+  epistemicPermMilli: number;
+  causalPermMilli: number;
+  summaryDigest?: string;
+  tokensIn: number;
+  tokensOut: number;
+  estimatedTokens: number;
+  maxTokens: number;
+  truncated: boolean;
+}
+
+export interface RunePacketPassageItem {
+  passageId: string;
+  sourceTitle: string | null;
+  sourceStart: number | null;
+  text: string;
+}
+
+export type RunePacketPayload = Readonly<Record<string, unknown>>;
+
 export interface LoreContextDocument {
   version: LoreContextVersion;
   nodes: readonly LoreContextNode[];
@@ -80,6 +116,8 @@ export interface LoreContextDocument {
   activeEvent: LoreActiveEvent | null;
   memoryReferences: readonly LoreMemoryReference[];
   shadowBlock?: LoreShadowBlock;
+  packetMeta?: RunePacketMeta;
+  packetPayload?: RunePacketPayload;
 }
 
 export interface LoreContextDiagnostic {
@@ -95,6 +133,8 @@ export interface LoreContextDiagnostic {
     | 'INVALID_ACTIVE_EVENT'
     | 'INVALID_MEMORY_REFERENCES'
     | 'INVALID_SHADOW'
+    | 'INVALID_PACKET_META'
+    | 'INVALID_PACKET_PAYLOAD'
     | 'DUPLICATE_NODE'
     | 'DUPLICATE_EDGE'
     | 'DUPLICATE_BLOCK'
