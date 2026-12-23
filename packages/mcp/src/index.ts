@@ -10,4 +10,5 @@ export * from './uiApp';
 export * from './resources';
 export * from './prompts';
 export * from './server';
+export { splitMarkdownByHeadings, type HeadingSectionChunk } from './passageIngest';
 export { buildHlidskjalfUiSnapshot } from './tools/cognitiveTools';

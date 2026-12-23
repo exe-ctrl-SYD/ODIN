@@ -145,8 +145,116 @@ export interface NarratorBinding {
   hypothesisLinks: readonly NarratorHypothesisLink[];
 }
 
+export interface HeadingSectionChunk {
+  heading: string | null;
+  text: string;
+  sourceStart: number;
+  sourceEnd: number;
+}
+
+/**
+ * Single-pass 96 MB-safe Markdown heading splitter (# .. ###).
+ * Never splits inside fenced code blocks (``` or ~~~) or mid-table rows.
+ * Preserves exact offsets such that prose.slice(sourceStart, sourceEnd) === text.
+ */
+export function splitMarkdownByHeadings(prose: string): HeadingSectionChunk[] {
+  const len = prose.length;
+  if (len === 0) return [];
+
+  const headingStarts: Array<{ offset: number; heading: string }> = [];
+  let pos = 0;
+  let fenceChar = 0; // 0 = outside fence, 96 = '`', 126 = '~'
+  let fenceLen = 0;
+
+  while (pos < len) {
+    const nl = prose.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const rawEnd = lineEnd > pos && prose.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+
+    // Count leading spaces (up to 3 allowed for CommonMark fence/heading)
+    let p = pos;
+    let leadSpaces = 0;
+    while (p < rawEnd && prose.charCodeAt(p) === 32 && leadSpaces < 4) {
+      p += 1;
+      leadSpaces += 1;
+    }
+
+    if (leadSpaces <= 3 && p < rawEnd) {
+      const ch = prose.charCodeAt(p);
+      if (ch === 96 || ch === 126) {
+        let run = 0;
+        while (p + run < rawEnd && prose.charCodeAt(p + run) === ch) run += 1;
+        if (run >= 3) {
+          if (fenceChar === 0) {
+            fenceChar = ch;
+            fenceLen = run;
+          } else if (ch === fenceChar && run >= fenceLen) {
+            // Closing fence must have only trailing spaces/tabs
+            let q = p + run;
+            let trailingOk = true;
+            while (q < rawEnd) {
+              const tc = prose.charCodeAt(q);
+              if (tc !== 32 && tc !== 9) {
+                trailingOk = false;
+                break;
+              }
+              q += 1;
+            }
+            if (trailingOk) {
+              fenceChar = 0;
+              fenceLen = 0;
+            }
+          }
+        }
+      } else if (fenceChar === 0 && ch === 35) {
+        let hashes = 0;
+        while (p + hashes < rawEnd && prose.charCodeAt(p + hashes) === 35 && hashes <= 4) hashes += 1;
+        const afterHashes = p + hashes;
+        if (
+          hashes >= 1 &&
+          hashes <= 3 &&
+          afterHashes < rawEnd &&
+          (prose.charCodeAt(afterHashes) === 32 || prose.charCodeAt(afterHashes) === 9)
+        ) {
+          const title = prose.slice(afterHashes + 1, rawEnd).trim();
+          if (title.length > 0) {
+            headingStarts.push({ offset: pos, heading: title });
+          }
+        }
+      }
+    }
+
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  if (headingStarts.length === 0) {
+    return [{ heading: null, text: prose, sourceStart: 0, sourceEnd: len }];
+  }
+
+  const chunks: HeadingSectionChunk[] = [];
+  if (headingStarts[0].offset > 0) {
+    const preText = prose.slice(0, headingStarts[0].offset);
+    if (preText.trim().length > 0) {
+      chunks.push({ heading: null, text: preText, sourceStart: 0, sourceEnd: headingStarts[0].offset });
+    }
+  }
+  for (let i = 0; i < headingStarts.length; i += 1) {
+    const start = headingStarts[i].offset;
+    const end = i + 1 < headingStarts.length ? headingStarts[i + 1].offset : len;
+    chunks.push({
+      heading: headingStarts[i].heading,
+      text: prose.slice(start, end),
+      sourceStart: start,
+      sourceEnd: end,
+    });
+  }
+  return chunks;
+}
+
 export interface IngestPassageResult {
   passageNuid: string;
+  passageNuids: string[];
   passageTitle: string;
   createdNuids: string[];
   mentionedNuids: string[];
@@ -169,6 +277,7 @@ export interface IngestPassageDeps {
   prose: string;
   analysis: TextacyProseAnalysis;
   rootNuid: string;
+  splitByHeadings?: boolean;
   narratorStore?: NarratorReadingStore;
   narratorSidecarPath?: string;
   findCard(title: string): CoreCardRecord | null;
@@ -711,32 +820,50 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     }
   }
 
-  const passageTitle = uniqueTitle(deps.findCard, sourceTitle);
-  const passageSig = 'DOC';
-  const passageNuid = deps.allocateNuid(passageTitle, passageSig);
-  const passageCard: CoreCardRecord = {
-    id: passageNuid,
-    nuid: passageNuid,
-    version: 1,
-    title: passageTitle,
-    sig: passageSig,
-    type: passageSig,
-    templateId: deps.templateId(passageSig),
-    content: deps.prose,
-    tags: [PASSAGE_TAG, INGEST_TAG],
-    fields: {
-      summary: sentences[0]?.slice(0, 180) || `Passage from ${sourceTitle}`,
-      source_title: sourceTitle,
-      passage_id: sourceTitle,
-      source_span: [0, deps.prose.length],
-      source_start: 0,
-      source_end: deps.prose.length,
-    },
-  };
-  deps.createCard(passageCard);
+  const rawChunks: HeadingSectionChunk[] = deps.splitByHeadings
+    ? splitMarkdownByHeadings(deps.prose)
+    : [{ heading: null, text: deps.prose, sourceStart: 0, sourceEnd: deps.prose.length }];
+  const passageCards: CoreCardRecord[] = [];
+  const passageNuids: string[] = [];
+  const takenTitles = new Set<string>();
+  const findUnique = (title: string): CoreCardRecord | null =>
+    takenTitles.has(title.toLowerCase()) ? ({} as CoreCardRecord) : deps.findCard(title);
+
+  for (const chunk of rawChunks) {
+    const chunkTitle = uniqueTitle(findUnique, sourceTitle);
+    takenTitles.add(chunkTitle.toLowerCase());
+    const chunkNuid = deps.allocateNuid(chunkTitle, 'DOC');
+    const chunkSentences = chunk.text === deps.prose ? sentences : splitProseSentences(chunk.text);
+    const chunkCard: CoreCardRecord = {
+      id: chunkNuid,
+      nuid: chunkNuid,
+      version: 1,
+      title: chunkTitle,
+      sig: 'DOC',
+      type: 'DOC',
+      templateId: deps.templateId('DOC'),
+      content: chunk.text,
+      tags: [PASSAGE_TAG, INGEST_TAG],
+      fields: {
+        summary: chunkSentences[0]?.slice(0, 180) || chunk.heading || `Passage from ${sourceTitle}`,
+        source_title: sourceTitle,
+        passage_id: sourceTitle,
+        source_span: [chunk.sourceStart, chunk.sourceEnd],
+        source_start: chunk.sourceStart,
+        source_end: chunk.sourceEnd,
+        ...(chunk.heading ? { section_heading: chunk.heading } : {}),
+      },
+    };
+    deps.createCard(chunkCard);
+    passageCards.push(chunkCard);
+    passageNuids.push(chunkNuid);
+  }
+  const passageCard = passageCards[0];
+  const passageNuid = passageCard.nuid;
+  const passageTitle = passageCard.title;
 
   const byKey = new Map<string, MentionBucket>();
-  const createdNuids: string[] = [passageNuid];
+  const createdNuids: string[] = [...passageNuids];
   const stubNuids: string[] = [];
   const mergedStubs: Record<string, string> = {};
   const sourceSpans: Record<string, [number, number]> = {};
@@ -992,12 +1119,30 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     addLink(subject, object, rel);
   }
 
+  const linkMentionedChunks = (entityCard: CoreCardRecord, mentionSentences: readonly string[]): void => {
+    if (passageCards.length === 1) {
+      addLink(entityCard, passageCard, 'mentioned_in');
+      return;
+    }
+    let linked = 0;
+    for (const chunkCard of passageCards) {
+      const chunkBody = String(chunkCard.content ?? '');
+      if (mentionSentences.some((s) => s && chunkBody.includes(s))) {
+        addLink(entityCard, chunkCard, 'mentioned_in');
+        linked += 1;
+      }
+    }
+    if (linked === 0) {
+      addLink(entityCard, passageCard, 'mentioned_in');
+    }
+  };
+
   for (const bucket of byKey.values()) {
     if (bucket.sentences.length === 0) continue;
     const priorLog = String(bucket.card.fields?.mention_log ?? '').trim();
     const freshLines = bucket.sentences.filter((sentence) => !priorLog.includes(`${sourceTitle}\t${sentence}`));
     if (freshLines.length === 0) {
-      addLink(bucket.card, passageCard, 'mentioned_in');
+      linkMentionedChunks(bucket.card, bucket.sentences);
       continue;
     }
     const line = freshLines.map((sentence) => `${sourceTitle}\t${sentence}`).join('\n');
@@ -1013,11 +1158,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
         mention_count: String(mentionLog.split('\n').filter(Boolean).length),
       },
     });
-    addLink(bucket.card, passageCard, 'mentioned_in');
+    linkMentionedChunks(bucket.card, bucket.sentences);
   }
 
   return {
     passageNuid,
+    passageNuids,
     passageTitle,
     createdNuids,
     mentionedNuids: Array.from(byKey.values())

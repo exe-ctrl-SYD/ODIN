@@ -106,6 +106,57 @@ export interface RunePacketPassageItem {
   text: string;
 }
 
+export interface RuneContextPacketPayload {
+  passages: readonly RunePacketPassageItem[];
+  query?: string;
+  focalTitle?: string;
+  note?: string;
+  truncationNotice?: string;
+}
+
+export interface RuneGapEntry {
+  id: string;
+  nuid?: string;
+  title?: string;
+  field?: string;
+  kind: 'tbd_frontier' | 'unanswered_query' | 'conflicted_claim';
+  question: string;
+}
+
+export interface RuneNextProbe {
+  rank: number;
+  target: string;
+  reason: string;
+  action: string;
+}
+
+export interface RuneReasoningPacketPayload {
+  query: string;
+  verdict: 'STATED' | 'ATTRIBUTED' | 'CONFLICTED' | 'NOT STATED';
+  answer: string | null;
+  attributedSpeaker: string | null;
+  claims: readonly Record<string, unknown>[];
+  verdicts: readonly Record<string, unknown>[];
+  contradictions: readonly Record<string, unknown>[];
+  narratorBindings: readonly Record<string, unknown>[];
+  gapCount: number;
+  gapRef: string | null;
+  embeddedGaps?: readonly RuneGapEntry[];
+  receiptHash: string;
+  decidingRule: string;
+  truncationNotice?: string;
+}
+
+export interface RuneGapPacketPayload {
+  query?: string;
+  gaps: readonly RuneGapEntry[];
+  checkedPassageIds: readonly string[];
+  blockedConclusions: readonly string[];
+  nextProbes: readonly RuneNextProbe[];
+  budgetNote: string;
+  truncationNotice?: string;
+}
+
 export type RunePacketPayload = Readonly<Record<string, unknown>>;
 
 export interface LoreContextDocument {

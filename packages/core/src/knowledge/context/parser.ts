@@ -33,6 +33,63 @@ const VALID_EPISTEMIC_AUTHORITIES = new Set<string>([
   'unverified_proposal',
 ]);
 
+const EXPECTED_AUTHORITY_BY_PACKET_TYPE: Readonly<Record<PacketType, EpistemicAuthority>> = {
+  context: 'canon',
+  reasoning: 'derived_receipt',
+  gap: 'absence_map',
+  proposal: 'unverified_proposal',
+};
+
+const VALID_REASONING_VERDICTS = new Set<string>([
+  'STATED',
+  'ATTRIBUTED',
+  'CONFLICTED',
+  'NOT STATED',
+]);
+
+function validateTypedPacketPayload(meta: RunePacketMeta, payload: RunePacketPayload): string | null {
+  const expectedAuth = EXPECTED_AUTHORITY_BY_PACKET_TYPE[meta.packetType];
+  if (meta.epistemicAuthority !== expectedAuth) {
+    return `packetType "${meta.packetType}" requires epistemicAuthority "${expectedAuth}", got "${meta.epistemicAuthority}".`;
+  }
+  if (meta.deliveryMode === 'delta') {
+    return null;
+  }
+  if (meta.packetType === 'context') {
+    if (!Array.isArray(payload.passages)) {
+      return 'Context packet payload requires a passages array.';
+    }
+    return null;
+  }
+  if (meta.packetType === 'reasoning') {
+    if (typeof payload.query !== 'string') return 'Reasoning packet payload requires string query.';
+    if (typeof payload.verdict !== 'string' || !VALID_REASONING_VERDICTS.has(payload.verdict)) {
+      return 'Reasoning packet payload requires valid verdict.';
+    }
+    if (!Array.isArray(payload.claims)) return 'Reasoning packet payload requires claims array.';
+    if (!Array.isArray(payload.verdicts)) return 'Reasoning packet payload requires verdicts array.';
+    if (!Array.isArray(payload.contradictions)) return 'Reasoning packet payload requires contradictions array.';
+    if (!Array.isArray(payload.narratorBindings)) return 'Reasoning packet payload requires narratorBindings array.';
+    if (!isNonNegInt(payload.gapCount)) return 'Reasoning packet payload requires non-negative integer gapCount.';
+    if (typeof payload.receiptHash !== 'string' || !payload.receiptHash.trim()) {
+      return 'Reasoning packet payload requires non-empty receiptHash.';
+    }
+    if (typeof payload.decidingRule !== 'string' || !payload.decidingRule.trim()) {
+      return 'Reasoning packet payload requires non-empty decidingRule.';
+    }
+    return null;
+  }
+  if (meta.packetType === 'gap') {
+    if (!Array.isArray(payload.gaps)) return 'Gap packet payload requires gaps array.';
+    if (!Array.isArray(payload.checkedPassageIds)) return 'Gap packet payload requires checkedPassageIds array.';
+    if (!Array.isArray(payload.blockedConclusions)) return 'Gap packet payload requires blockedConclusions array.';
+    if (!Array.isArray(payload.nextProbes)) return 'Gap packet payload requires nextProbes array.';
+    if (typeof payload.budgetNote !== 'string') return 'Gap packet payload requires string budgetNote.';
+    return null;
+  }
+  return null;
+}
+
 function isNonNegInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
@@ -480,6 +537,10 @@ export function parseLoreContext(text: string): LoreContextParseResult {
   });
 
   if (!versionSeen) error(1, 'MISSING_VERSION', 'Context documents must begin with @RUNE_CONTEXT 1.');
+  if (packetMeta && packetPayload) {
+    const payloadErr = validateTypedPacketPayload(packetMeta, packetPayload);
+    if (payloadErr) error(1, 'INVALID_PACKET_PAYLOAD', payloadErr);
+  }
   for (const edge of edges) {
     if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
       error(1, 'INVALID_EDGE', `Edge ${edge.id} references a missing node.`);

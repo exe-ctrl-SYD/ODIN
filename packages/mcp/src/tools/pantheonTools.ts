@@ -15,6 +15,7 @@ import {
   buildOpCallGbnfGrammar,
   buildTaskHtnPlan,
   captureDeterministicTurnTrace,
+  checkClaimContradictions,
   classifyTaskMode,
   compareCodeUnit,
   compileAfferentSensoryFrame,
@@ -27,6 +28,7 @@ import {
   evaluateLoreScript,
   executeCatalogueOp,
   executeLoreGraphQuery,
+  extractClaimsFromPassages,
   filterCardForObserver,
   getDomainGeneralGapQuestion,
   isCardHeimdallBoundaryRestricted,
@@ -53,12 +55,18 @@ import {
   type ObserverRole,
   type OdinCatalogueOpName,
   type ReasoningPassageInput,
+  type RuneGapEntry,
+  type RuneNextProbe,
   type RunePacketPassageItem,
 } from '@workspace/core';
 import { executeHeadlessTaskStep } from '../taskExecutor';
 import { restoreCanon, snapshotCanon } from '../canonSnapshot';
 import { ingestStoredPassage } from '../passageIngest';
-import { serializeMcpContextPacket } from '../packetSerializer';
+import {
+  applyHeimdallRoleMask,
+  computeDynamicZoomWithNovelty,
+  serializeMcpContextPacket,
+} from '../packetSerializer';
 import {
   runOdinDoctor,
   type MountedCartridgeRecord,
@@ -425,10 +433,42 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const tags = c.tags ?? [];
           return tags.includes('yggdrasil-passage');
         });
-        const passageCards =
+        const rawPassageCards =
           taggedPassages.length > 0
             ? taggedPassages
             : visibleCards.filter((c) => session.readCardBoxContent(c).trim().length > 0);
+
+        // Opt-in heading-split ordering: only activates when a shared source_title has >= 2 passages
+        // with integer source_start; single-passage docs stay byte-identically ordered by nuid.
+        const sourceGroupCount = new Map<string, number>();
+        const minNuidBySource = new Map<string, string>();
+        for (const c of rawPassageCards) {
+          const st = typeof c.fields?.source_title === 'string' && c.fields.source_title.trim()
+            ? c.fields.source_title.trim()
+            : '';
+          if (!st) continue;
+          sourceGroupCount.set(st, (sourceGroupCount.get(st) ?? 0) + 1);
+          const prev = minNuidBySource.get(st);
+          if (prev === undefined || compareCodeUnit(c.nuid, prev) < 0) {
+            minNuidBySource.set(st, c.nuid);
+          }
+        }
+        const readAskSourceStart = (c: CoreCardRecord): number | null => {
+          const v = c.fields?.source_start;
+          return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
+        };
+        const passageCards = [...rawPassageCards].sort((a, b) => {
+          const stA = typeof a.fields?.source_title === 'string' ? a.fields.source_title.trim() : '';
+          const stB = typeof b.fields?.source_title === 'string' ? b.fields.source_title.trim() : '';
+          const multiA = stA !== '' && (sourceGroupCount.get(stA) ?? 0) >= 2 && readAskSourceStart(a) !== null;
+          const multiB = stB !== '' && (sourceGroupCount.get(stB) ?? 0) >= 2 && readAskSourceStart(b) !== null;
+          if (multiA && multiB && stA === stB) {
+            return (readAskSourceStart(a)! - readAskSourceStart(b)!) || compareCodeUnit(a.nuid, b.nuid);
+          }
+          const keyA = multiA ? (minNuidBySource.get(stA) ?? a.nuid) : a.nuid;
+          const keyB = multiB ? (minNuidBySource.get(stB) ?? b.nuid) : b.nuid;
+          return compareCodeUnit(keyA, keyB) || compareCodeUnit(a.nuid, b.nuid);
+        });
         const passageNuids = new Set(passageCards.map((c) => c.nuid));
 
         const knownEntities = Array.from(
@@ -1229,6 +1269,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .optional()
       .describe('Domain-general context assembly purpose.'),
     maxTokens: z.number().int().min(64).max(16384).optional().describe('Hard token budget cap for compiled @RUNE_CONTEXT 1.'),
+    packetType: z.enum(['context', 'reasoning', 'gap']).optional().describe('Packet type.'),
+    embedGapsInReasoning: z.boolean().optional().describe('Embed gaps in reasoning.'),
     salience: z.number().int().min(0).max(1000).optional().describe('Memory salience (0-1000) for action="note".'),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
@@ -1340,9 +1382,21 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       const askedFocal = String(args.focalEntity ?? '').trim();
       const askedQuery = String(args.query ?? '').trim();
-      const focalByName = askedFocal
+      const requestedPacketType = args.packetType ?? 'context';
+      const world = session.getWorld();
+      const contextRevision =
+        (Number.isInteger(world.tick) && world.tick >= 0 ? world.tick : 0) +
+        (Array.isArray(world.changes) ? world.changes.length : 0);
+
+      // Heimdall sealed-first role mask helper: applied BEFORE zoom, kinetics, claim/gap extraction, or budgeting.
+      const maskVisible = (raw: CoreCardRecord | null | undefined) =>
+        applyHeimdallRoleMask(world, raw, eff.observer, eff.role);
+
+      const focalRaw = askedFocal
         ? session.findVisibleCardByRef(askedFocal, eff.observer, eff.role)
         : null;
+      const focalMasked = focalRaw ? maskVisible(focalRaw) : null;
+      const focalByName = focalMasked?.card ?? null;
       const question = askedQuery || (!focalByName && askedFocal.includes(' ') ? askedFocal : '');
       const ranked = question
         ? engine.queries.card
@@ -1354,6 +1408,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               role: eff.role,
             })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+            .map((c) => maskVisible(c)?.card ?? null)
+            .filter((c): c is CoreCardRecord => c !== null)
         : [];
       const isPassageCard = (c: CoreCardRecord): boolean =>
         (c.tags ?? []).includes('yggdrasil-passage');
@@ -1366,7 +1422,337 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         return null;
       };
-      const toPacketNode = (card: CoreCardRecord, zoomLevel: 0 | 1 | 2): LoreContextNode => {
+      const maxTokens = args.maxTokens ?? 1200;
+      const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
+
+      // Typed M2 Reasoning / Gap packets (Heimdall sealed-first, zero canon mutation)
+      if (args.action === 'context' && (requestedPacketType === 'reasoning' || requestedPacketType === 'gap')) {
+        const allMaskedVisible = engine.queries.card
+          .list({ worldId, observer: eff.observer, role: eff.role })
+          .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+          .map((c) => maskVisible(c))
+          .filter((m): m is NonNullable<typeof m> => m !== null)
+          .sort((a, b) => compareCodeUnit(a.card.nuid, b.card.nuid));
+
+        const visiblePassageMasks = allMaskedVisible.filter((m) => isPassageCard(m.card));
+        const visibleByNuid = new Map<string, CoreCardRecord>();
+        for (const m of allMaskedVisible) visibleByNuid.set(m.card.nuid, m.card);
+
+        // Group-order split sections deterministically (matches huginn ask)
+        const srcCounts = new Map<string, number>();
+        const minBySrc = new Map<string, string>();
+        for (const m of visiblePassageMasks) {
+          const st = typeof m.card.fields?.source_title === 'string' && m.card.fields.source_title.trim()
+            ? m.card.fields.source_title.trim()
+            : '';
+          if (!st) continue;
+          srcCounts.set(st, (srcCounts.get(st) ?? 0) + 1);
+          const prev = minBySrc.get(st);
+          if (prev === undefined || compareCodeUnit(m.card.nuid, prev) < 0) minBySrc.set(st, m.card.nuid);
+        }
+        const orderedPassageMasks = [...visiblePassageMasks].sort((a, b) => {
+          const stA = typeof a.card.fields?.source_title === 'string' ? a.card.fields.source_title.trim() : '';
+          const stB = typeof b.card.fields?.source_title === 'string' ? b.card.fields.source_title.trim() : '';
+          const mA = stA !== '' && (srcCounts.get(stA) ?? 0) >= 2 && readSourceStart(a.card) !== null;
+          const mB = stB !== '' && (srcCounts.get(stB) ?? 0) >= 2 && readSourceStart(b.card) !== null;
+          if (mA && mB && stA === stB) {
+            return (readSourceStart(a.card)! - readSourceStart(b.card)!) || compareCodeUnit(a.card.nuid, b.card.nuid);
+          }
+          const kA = mA ? (minBySrc.get(stA) ?? a.card.nuid) : a.card.nuid;
+          const kB = mB ? (minBySrc.get(stB) ?? b.card.nuid) : b.card.nuid;
+          return compareCodeUnit(kA, kB) || compareCodeUnit(a.card.nuid, b.card.nuid);
+        });
+
+        const passageNuidsSet = new Set(orderedPassageMasks.map((m) => m.card.nuid));
+        const knownEntities = Array.from(
+          new Set(
+            allMaskedVisible
+              .filter((m) => !passageNuidsSet.has(m.card.nuid))
+              .map((m) => m.card.title.trim())
+              .filter((t) => t.length > 0),
+          ),
+        ).sort(compareCodeUnit);
+
+        const narratorStore = session.getNarratorReadingStore?.();
+        const visibleSourceTitles = new Set<string>();
+        const reasoningPassages: ReasoningPassageInput[] = orderedPassageMasks.map((m, idx) => {
+          const st = String(m.card.fields?.source_title ?? m.card.title).trim();
+          if (st) visibleSourceTitles.add(st);
+          const activeReading = narratorStore?.getActive(st) ?? null;
+          const explicitSpeaker =
+            typeof m.card.fields?.speaker === 'string' && m.card.fields.speaker.trim()
+              ? m.card.fields.speaker.trim()
+              : null;
+          return {
+            passageId: m.card.nuid,
+            text: session.readCardBoxContent(m.card),
+            title: m.card.title,
+            speaker: explicitSpeaker ?? activeReading?.boundName ?? null,
+            storyOrderBase: idx * 1000,
+            boundary: m.card.boundary ?? null,
+            parentPlaceNuid: m.card.parentPlaceNuid ?? null,
+          };
+        });
+
+        const narratorBindings = Array.from(visibleSourceTitles)
+          .sort(compareCodeUnit)
+          .map((sourceTitle) => {
+            const r = narratorStore?.getActive(sourceTitle) ?? null;
+            if (!r) return null;
+            return {
+              sourceTitle,
+              boundName: r.boundName,
+              status: r.status,
+              readingId: r.readingId,
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        // Strictly double-check TBD frontier through Heimdall role mask so sealed nodes never leak into gaps/counts
+        const maskedFrontier = engine.queries.tbd
+          .frontier({ worldId, observer: eff.observer, role: eff.role })
+          .filter((f) => visibleByNuid.has(f.nuid))
+          .sort((a, b) => compareCodeUnit(a.nuid, b.nuid) || compareCodeUnit(a.field, b.field));
+
+        const gapEntries: RuneGapEntry[] = maskedFrontier.slice(0, 16).map((f) => {
+          const c = visibleByNuid.get(f.nuid)!;
+          return {
+            id: `tbd:${f.nuid}:${f.field}`,
+            nuid: f.nuid,
+            title: c.title,
+            field: f.field,
+            kind: 'tbd_frontier',
+            question: f.question && !isLegacyTabletopQuestionText(f.question)
+              ? f.question
+              : getDomainGeneralGapQuestion(c.sig ?? 'CPT', c.title, f.field),
+          };
+        });
+
+        const ansRes = question
+          ? answerQuestionFromPassages(question, reasoningPassages, {
+              observerRole: eff.role,
+              world,
+              knownEntities,
+              wordTables: NEUTRAL_TEST_WORD_TABLES,
+            })
+          : null;
+
+        const minEpistemic = allMaskedVisible.length > 0
+          ? Math.min(...allMaskedVisible.map((m) => m.epistemicPermMilli))
+          : (eff.role === 'creator'
+              ? 1000
+              : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800));
+        const minCausal = allMaskedVisible.length > 0
+          ? Math.min(...allMaskedVisible.map((m) => m.causalPermMilli))
+          : 1000;
+
+        if (requestedPacketType === 'reasoning') {
+          const effectiveQuery = question || askedFocal || 'vault status';
+          const resolvedAns = ansRes ?? answerQuestionFromPassages(effectiveQuery, reasoningPassages, {
+            observerRole: eff.role,
+            world,
+            knownEntities,
+            wordTables: NEUTRAL_TEST_WORD_TABLES,
+          });
+          const extracted = extractClaimsFromPassages(reasoningPassages, {
+            observerRole: eff.role,
+            world,
+            knownEntities,
+            wordTables: NEUTRAL_TEST_WORD_TABLES,
+          });
+          const contra = checkClaimContradictions(extracted.claims, {
+            wordTables: NEUTRAL_TEST_WORD_TABLES,
+          });
+
+          const reasoningGaps: RuneGapEntry[] = [...gapEntries];
+          if (resolvedAns.verdict === 'NOT STATED') {
+            reasoningGaps.push({
+              id: `unanswered:${resolvedAns.receipt.contentHash}`,
+              kind: 'unanswered_query',
+              question: effectiveQuery,
+            });
+          } else if (resolvedAns.verdict === 'CONFLICTED') {
+            reasoningGaps.push({
+              id: `conflict:${resolvedAns.receipt.contentHash}`,
+              kind: 'conflicted_claim',
+              question: effectiveQuery,
+            });
+          }
+
+          const customPayload: Record<string, unknown> = {
+            query: effectiveQuery,
+            verdict: resolvedAns.verdict,
+            answer: resolvedAns.answer,
+            attributedSpeaker: resolvedAns.attributedSpeaker,
+            claims: extracted.claims.slice(0, 16).map((c) => ({
+              claimId: c.claimId,
+              mode: c.mode,
+              passageId: c.passageId,
+              polarity: c.polarity,
+              quote: c.quote,
+              relation: c.relation,
+              speaker: c.speaker,
+              subject: c.subject,
+              value: c.value,
+            })),
+            verdicts: [
+              {
+                decidingRule: resolvedAns.receipt.decidingRule,
+                query: effectiveQuery,
+                verdict: resolvedAns.verdict,
+                answer: resolvedAns.answer,
+              },
+            ],
+            contradictions: contra.conflicts.slice(0, 12).map((cf) => ({
+              noteId: cf.noteId,
+              kind: cf.kind,
+              subject: cf.subject,
+              slot: cf.slot,
+              passageAId: cf.passageAId,
+              passageBId: cf.passageBId,
+              summary: cf.summary,
+            })),
+            narratorBindings,
+            gapCount: reasoningGaps.length,
+            gapRef: reasoningGaps.length > 0 ? `gap:${resolvedAns.receipt.contentHash}` : null,
+            ...(args.embedGapsInReasoning ? { embeddedGaps: reasoningGaps } : {}),
+            receiptHash: resolvedAns.receipt.contentHash,
+            decidingRule: resolvedAns.receipt.decidingRule,
+          };
+
+          const pkt = serializeMcpContextPacket({
+            packetType: 'reasoning',
+            epistemicAuthority: 'derived_receipt',
+            producer: 'odin_muninn',
+            contextRevision,
+            boundaryState: 'open',
+            epistemicPermMilli: minEpistemic,
+            causalPermMilli: minCausal,
+            queryTextArgs,
+            maxTokens,
+            nodes: [],
+            edges: [],
+            passages: [],
+            sourceIds: resolvedAns.receipt.checkedPassageIds,
+            customPayload,
+          });
+          return makeToolResult(pkt.text, {
+            ok: true,
+            action: 'context',
+            packetType: 'reasoning',
+            embedGapsInReasoning: Boolean(args.embedGapsInReasoning),
+            verdict: resolvedAns.verdict,
+            answer: resolvedAns.answer,
+            gapCount: reasoningGaps.length,
+            tokensIn: pkt.tokensIn,
+            tokensOut: pkt.tokensOut,
+            estimatedTokens: pkt.estimatedTokens,
+            maxTokens: pkt.maxTokens,
+            truncated: pkt.truncated,
+            packetMeta: pkt.packetMeta,
+            payload: customPayload,
+          });
+        }
+
+        // packetType === 'gap'
+        const checkedPassageIds = ansRes
+          ? [...ansRes.receipt.checkedPassageIds].sort(compareCodeUnit)
+          : orderedPassageMasks.map((m) => m.card.nuid).sort(compareCodeUnit);
+        const blockedConclusions: string[] = [];
+        if (ansRes && ansRes.verdict === 'NOT STATED') {
+          gapEntries.push({
+            id: `unanswered:${ansRes.receipt.contentHash}`,
+            kind: 'unanswered_query',
+            question,
+          });
+          blockedConclusions.push(`Cannot conclude answer for "${question}": NOT STATED in visible passages.`);
+        } else if (ansRes && ansRes.verdict === 'CONFLICTED') {
+          gapEntries.push({
+            id: `conflict:${ansRes.receipt.contentHash}`,
+            kind: 'conflicted_claim',
+            question,
+          });
+          blockedConclusions.push(`Cannot conclude answer for "${question}": conflicting claims across visible passages.`);
+        }
+        for (const f of maskedFrontier.slice(0, 8)) {
+          const c = visibleByNuid.get(f.nuid)!;
+          blockedConclusions.push(`${c.title}.${f.field} is [TBD].`);
+        }
+
+        const nextProbes: RuneNextProbe[] = [];
+        let rank = 1;
+        if (ansRes && ansRes.verdict === 'CONFLICTED') {
+          nextProbes.push({
+            rank: rank++,
+            target: question,
+            reason: 'conflicting_visible_claims',
+            action: 'odin_synthesis:weigh_evidence',
+          });
+        } else if (ansRes && ansRes.verdict === 'NOT STATED') {
+          nextProbes.push({
+            rank: rank++,
+            target: question,
+            reason: 'missing_visible_evidence',
+            action: 'odin_yggdrasil:ingest_or_semantic_search',
+          });
+        }
+        for (const f of maskedFrontier.slice(0, 5)) {
+          nextProbes.push({
+            rank: rank++,
+            target: `${f.nuid}.${f.field}`,
+            reason: 'unresolved_tbd',
+            action: 'odin_yggdrasil:inspect_gap',
+          });
+        }
+
+        const gapPayload: Record<string, unknown> = {
+          ...(question ? { query: question } : {}),
+          gaps: gapEntries,
+          checkedPassageIds,
+          blockedConclusions,
+          nextProbes,
+          budgetNote: `maxTokens=${maxTokens}`,
+        };
+
+        const gapPkt = serializeMcpContextPacket({
+          packetType: 'gap',
+          epistemicAuthority: 'absence_map',
+          producer: 'odin_muninn',
+          contextRevision,
+          boundaryState: 'open',
+          epistemicPermMilli: minEpistemic,
+          causalPermMilli: minCausal,
+          queryTextArgs,
+          maxTokens,
+          nodes: [],
+          edges: [],
+          passages: [],
+          sourceIds: checkedPassageIds,
+          customPayload: gapPayload,
+        });
+        return makeToolResult(gapPkt.text, {
+          ok: true,
+          action: 'context',
+          packetType: 'gap',
+          gapCount: gapEntries.length,
+          checkedPassageIds,
+          blockedConclusions,
+          nextProbes,
+          tokensIn: gapPkt.tokensIn,
+          tokensOut: gapPkt.tokensOut,
+          estimatedTokens: gapPkt.estimatedTokens,
+          maxTokens: gapPkt.maxTokens,
+          truncated: gapPkt.truncated,
+          packetMeta: gapPkt.packetMeta,
+          payload: gapPayload,
+        });
+      }
+
+      const toPacketNode = (
+        card: CoreCardRecord,
+        maskInfo: { boundaryState: BoundaryState; epistemicPermMilli: number; causalPermMilli: number; summaryDigest?: string },
+        zoomResult: { zoom: 0 | 1 | 2; kinetics: { salienceMilli: number; tbdUncertaintyMilli: number; causalRiskMilli: number }; cooledByNovelty: boolean },
+      ): LoreContextNode => {
         const facts: Record<string, string | number | boolean | null> = {};
         if (card.fields && typeof card.fields === 'object') {
           for (const [k, v] of Object.entries(card.fields)) {
@@ -1376,12 +1762,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               || typeof v === 'boolean'
               || (typeof v === 'number' && Number.isFinite(v))
             ) {
+              // When cooled by novelty brake to zoom:1, omit verbose summary/mention_log blobs
+              if (zoomResult.zoom < 2 && (k === 'mention_log' || k === 'summary')) continue;
               facts[k] = v as string | number | boolean | null;
             }
           }
         }
-        const rawBoundary = (card as { boundary?: CoreNodeBoundary }).boundary;
-        const bState = (rawBoundary?.state ?? 'open') as BoundaryState;
+        const hasNonDefaultBoundary =
+          Boolean((card as { boundary?: CoreNodeBoundary }).boundary) ||
+          maskInfo.boundaryState !== 'open' ||
+          maskInfo.epistemicPermMilli !== 1000 ||
+          maskInfo.causalPermMilli !== 1000 ||
+          maskInfo.summaryDigest !== undefined;
         return {
           id: card.nuid,
           type: getCardCategoryLabel(card),
@@ -1389,24 +1781,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           canonicalFacts: facts,
           tags: [...new Set((card.tags ?? []).filter((t): t is string => typeof t === 'string' && t.trim().length > 0))].sort(compareCodeUnit),
           utilities: {},
-          zoom: zoomLevel,
-          ...(rawBoundary
+          zoom: zoomResult.zoom,
+          ...(hasNonDefaultBoundary
             ? {
                 boundary: {
-                  state: bState,
-                  epistemicPermMilli: Math.max(0, Math.min(1000, Math.trunc(rawBoundary.epistemicPermMilli ?? 1000))),
-                  causalPermMilli: Math.max(0, Math.min(1000, Math.trunc(rawBoundary.causalPermMilli ?? 1000))),
-                  ...(typeof rawBoundary.summaryDigest === 'string' ? { summaryDigest: rawBoundary.summaryDigest } : {}),
+                  state: maskInfo.boundaryState,
+                  epistemicPermMilli: maskInfo.epistemicPermMilli,
+                  causalPermMilli: maskInfo.causalPermMilli,
+                  ...(maskInfo.summaryDigest !== undefined ? { summaryDigest: maskInfo.summaryDigest } : {}),
                 },
               }
             : {}),
+          kinetics: zoomResult.kinetics,
         };
       };
-
-      const maxTokens = args.maxTokens ?? 1200;
-      const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
-      const world = session.getWorld();
-      const contextRevision = Number.isInteger(world.tick) && world.tick >= 0 ? world.tick : 0;
 
       const passageHits = ranked.filter(isPassageCard);
       const focalCard =
@@ -1417,7 +1805,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ? null
           : engine.queries.card
               .list({ worldId, observer: eff.observer, role: eff.role })
-              .find((c) => c.nuid !== ROOT_ANCHOR_NUID) ?? null);
+              .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
+              .map((c) => maskVisible(c)?.card ?? null)
+              .find((c): c is CoreCardRecord => c !== null) ?? null);
 
       if (!focalCard) {
         const emptyReason = question
@@ -1458,46 +1848,113 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
       }
 
-      // Build canonical neighborhood nodes & edges (Heimdall-filtered, zero dangling edges)
+      // Build canonical neighborhood nodes & edges (Heimdall sealed-first + novelty-braked dynamic zoom)
       const adj = getWorldAdjacencyIndex(world);
       const visCache = new Map<string, CoreCardRecord | null>();
-      const packetNodes: LoreContextNode[] = [toPacketNode(focalCard, 2)];
+      const visibleTbdCounts = new Map<string, number>();
+      for (const f of engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role })) {
+        visibleTbdCounts.set(f.nuid, (visibleTbdCounts.get(f.nuid) ?? 0) + 1);
+      }
+      const focalMaskInfo = maskVisible(focalCard)!;
+      const focalBodyText = session.readCardBoxContent(focalMaskInfo.card);
+      const focalZoom = computeDynamicZoomWithNovelty(session, {
+        observer: eff.observer,
+        role: eff.role,
+        card: focalMaskInfo.card,
+        bodyText: focalBodyText,
+        isFocal: true,
+        isNeighbor: false,
+        visibleTbdCount: visibleTbdCounts.get(focalMaskInfo.card.nuid) ?? 0,
+        hasConflict: false,
+      });
+      const packetNodes: LoreContextNode[] = [toPacketNode(focalMaskInfo.card, focalMaskInfo, focalZoom)];
       const packetEdges: LoreContextEdge[] = [];
-      const seenNodeIds = new Set<string>([focalCard.nuid]);
+      const seenNodeIds = new Set<string>([focalMaskInfo.card.nuid]);
       const seenEdge = new Set<string>();
 
-      for (const l of [...(adj.out.get(focalCard.nuid) ?? []), ...(adj.inc.get(focalCard.nuid) ?? [])]) {
+      for (const l of [...(adj.out.get(focalMaskInfo.card.nuid) ?? []), ...(adj.inc.get(focalMaskInfo.card.nuid) ?? [])]) {
         if (seenEdge.has(l.id) || (l.isSecret && eff.role !== 'creator')) continue;
-        if (focalCard.nuid !== ROOT_ANCHOR_NUID && (l.sourceNuid === ROOT_ANCHOR_NUID || l.targetNuid === ROOT_ANCHOR_NUID)) continue;
+        if (focalMaskInfo.card.nuid !== ROOT_ANCHOR_NUID && (l.sourceNuid === ROOT_ANCHOR_NUID || l.targetNuid === ROOT_ANCHOR_NUID)) continue;
         seenEdge.add(l.id);
-        const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
-        const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
-        if (!src || !tgt) continue;
-        if (!seenNodeIds.has(src.nuid)) {
-          seenNodeIds.add(src.nuid);
-          packetNodes.push(toPacketNode(src, 1));
+        const srcRaw = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
+        const tgtRaw = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
+        const srcMask = srcRaw ? maskVisible(srcRaw) : null;
+        const tgtMask = tgtRaw ? maskVisible(tgtRaw) : null;
+        if (!srcMask || !tgtMask) continue;
+        if (!seenNodeIds.has(srcMask.card.nuid)) {
+          seenNodeIds.add(srcMask.card.nuid);
+          const z = computeDynamicZoomWithNovelty(session, {
+            observer: eff.observer,
+            role: eff.role,
+            card: srcMask.card,
+            bodyText: session.readCardBoxContent(srcMask.card),
+            isFocal: false,
+            isNeighbor: true,
+            visibleTbdCount: visibleTbdCounts.get(srcMask.card.nuid) ?? 0,
+            hasConflict: false,
+            skipNoveltyUpdate: true,
+          });
+          packetNodes.push(toPacketNode(srcMask.card, srcMask, z));
         }
-        if (!seenNodeIds.has(tgt.nuid)) {
-          seenNodeIds.add(tgt.nuid);
-          packetNodes.push(toPacketNode(tgt, 1));
+        if (!seenNodeIds.has(tgtMask.card.nuid)) {
+          seenNodeIds.add(tgtMask.card.nuid);
+          const z = computeDynamicZoomWithNovelty(session, {
+            observer: eff.observer,
+            role: eff.role,
+            card: tgtMask.card,
+            bodyText: session.readCardBoxContent(tgtMask.card),
+            isFocal: false,
+            isNeighbor: true,
+            visibleTbdCount: visibleTbdCounts.get(tgtMask.card.nuid) ?? 0,
+            hasConflict: false,
+            skipNoveltyUpdate: true,
+          });
+          packetNodes.push(toPacketNode(tgtMask.card, tgtMask, z));
         }
         const direction = (l.direction === 'reverse' || l.direction === 'bidirectional' ? l.direction : 'forward') as LoreContextEdge['direction'];
         packetEdges.push({
           id: l.id,
-          source: src.nuid,
+          source: srcMask.card.nuid,
           relation: l.relationshipType,
-          target: tgt.nuid,
+          target: tgtMask.card.nuid,
           direction,
           ...(l.axis ? { axis: l.axis as LoreContextEdge['axis'] } : {}),
         });
         if (packetEdges.length >= 24) break;
       }
 
-      // Confirmed no-question focal-card rule:
-      // emit passages[] ONLY when focalCard carries 'yggdrasil-passage' (non-passage focal entities go in nodes[] only).
-      const candidatePassages = (question ? passageHits : isPassageCard(focalCard) ? [focalCard] : [])
-        .filter((card, index, list) => list.findIndex((other) => other.nuid === card.nuid) === index)
-        .slice(0, 3);
+      // Confirmed no-question focal-card rule + deterministic two-pass per-source cap (MAX_PASSAGES=3, MAX_PER_SOURCE=2)
+      const dedupedPassages = (question ? passageHits : isPassageCard(focalMaskInfo.card) ? [focalMaskInfo.card] : [])
+        .filter((card, index, list) => list.findIndex((other) => other.nuid === card.nuid) === index);
+      const MAX_PASSAGES = 3;
+      const MAX_PER_SOURCE = 2;
+      const sourceCounts = new Map<string, number>();
+      const candidatePassages: CoreCardRecord[] = [];
+      const selectedNuids = new Set<string>();
+      const sourceKeyFor = (c: CoreCardRecord): string =>
+        typeof c.fields?.source_title === 'string' && c.fields.source_title.trim()
+          ? c.fields.source_title.trim()
+          : c.nuid;
+      // Pass 1: up to 1 highest-ranked passage per distinct source_title
+      for (const c of dedupedPassages) {
+        if (candidatePassages.length >= MAX_PASSAGES) break;
+        const sk = sourceKeyFor(c);
+        if ((sourceCounts.get(sk) ?? 0) >= 1) continue;
+        sourceCounts.set(sk, 1);
+        selectedNuids.add(c.nuid);
+        candidatePassages.push(c);
+      }
+      // Pass 2: fill remaining slots up to MAX_PER_SOURCE per source_title
+      for (const c of dedupedPassages) {
+        if (candidatePassages.length >= MAX_PASSAGES) break;
+        if (selectedNuids.has(c.nuid)) continue;
+        const sk = sourceKeyFor(c);
+        const used = sourceCounts.get(sk) ?? 0;
+        if (used >= MAX_PER_SOURCE) continue;
+        sourceCounts.set(sk, used + 1);
+        selectedNuids.add(c.nuid);
+        candidatePassages.push(c);
+      }
 
       const passages: RunePacketPassageItem[] = [];
       for (const card of candidatePassages) {
@@ -1512,24 +1969,23 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
       }
 
-      const focalBoundary = (focalCard as { boundary?: CoreNodeBoundary }).boundary;
       const packet = serializeMcpContextPacket({
         packetType: 'context',
         epistemicAuthority: 'canon',
         producer: 'odin_muninn',
         contextRevision,
-        boundaryState: (focalBoundary?.state ?? 'open') as BoundaryState,
-        epistemicPermMilli: focalBoundary?.epistemicPermMilli ?? 1000,
-        causalPermMilli: focalBoundary?.causalPermMilli ?? 1000,
-        ...(typeof focalBoundary?.summaryDigest === 'string' ? { summaryDigest: focalBoundary.summaryDigest } : {}),
+        boundaryState: focalMaskInfo.boundaryState,
+        epistemicPermMilli: focalMaskInfo.epistemicPermMilli,
+        causalPermMilli: focalMaskInfo.causalPermMilli,
+        ...(focalMaskInfo.summaryDigest !== undefined ? { summaryDigest: focalMaskInfo.summaryDigest } : {}),
         queryTextArgs,
         maxTokens,
         nodes: packetNodes,
         edges: packetEdges,
-        focalNodeId: focalCard.nuid,
+        focalNodeId: focalMaskInfo.card.nuid,
         passages,
         query: question || undefined,
-        focalTitle: focalCard.title,
+        focalTitle: focalMaskInfo.card.title,
       });
 
       if (args.action === 'token_metrics') {
@@ -2149,6 +2605,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .describe('Chunk-ingest prose, search quantized Int8 semantic index, or inspect/resolve [TBD] whispers via Caller-as-Transducer + Proprioception Gate.'),
     prose: z.string().optional().describe('Document or prose text to ingest via analyzeLargeProseInChunks.'),
     sourceTitle: z.string().optional().describe('Optional title/source label for ingested prose.'),
+    splitByHeadings: z.boolean().optional().describe('Split on #..### headings.'),
     query: z.string().optional().describe('Search query for semantic_search or target whisper ID/term for inspect_gap / resolve_whisper.'),
     whisperId: z.string().optional().describe('Whisper ID to inspect or resolve.'),
     proposedGloss: z.string().optional().describe('Caller LLM proposed definition/value for resolve_whisper.'),
@@ -2163,7 +2620,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     name: 'odin_yggdrasil',
     title: 'Odin Yggdrasil — Ingestion, Taxonomy & Transducer Whispers',
     description:
-      'Ingest large prose in 96 MB-safe chunks (9-POS Textacy + CONtextacy compounds), query the quantized Int8 semantic index, and resolve [TBD] whispers using Caller-as-Transducer validated by Odin proprioception.',
+      'Ingest large prose in 96 MB-safe chunks (pass splitByHeadings: true for #..### section splitting), query Int8 semantic index, and resolve [TBD] whispers via Caller-as-Transducer.',
     schema: yggdrasilSchema,
     readOnlyHint: false,
     organGroup: 'specialist',
@@ -2488,6 +2945,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           prose,
           analysis,
           rootNuid: ROOT_ANCHOR_NUID,
+          splitByHeadings: Boolean(args.splitByHeadings),
           narratorStore: session.getNarratorReadingStore?.(),
           findCard: (title) => session.findVisibleCardByRef(title, eff.observer, eff.role),
           allocateNuid: (title, sig) => session.allocateNextNuid(title, sig),
@@ -2563,6 +3021,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             action: 'ingest',
             batchId,
             passageNuid: ingested.passageNuid,
+            passageNuids: ingested.passageNuids,
             passageTitle: ingested.passageTitle,
             createdCardCount: createdNuids.length,
             createdNuids,

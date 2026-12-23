@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   LORE_CONTEXT_VERSION,
@@ -17,7 +17,7 @@ import {
 } from '../packages/core/dist/index.js';
 import { computeExtendedWorkspaceContentHash } from '../packages/core-store-json/dist/index.js';
 import { estimateTokenCount } from '../packages/linguistics/dist/index.js';
-import { createHeadlessOdinSession, createOdinMcpServer } from '../packages/mcp/dist/index.js';
+import { createHeadlessOdinSession, createOdinMcpServer, splitMarkdownByHeadings } from '../packages/mcp/dist/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -311,8 +311,8 @@ test('M1.5 dual-locale replay hash parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) and b
     import fs from 'node:fs';
     import os from 'node:os';
     import path from 'node:path';
-    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/mcp/dist/index.js'))};
-    import { parseRuneContext } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/core/dist/index.js'))};
+    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/mcp/dist/index.js')).href)};
+    import { parseRuneContext } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-m1-loc-'));
     const session = createHeadlessOdinSession({
@@ -380,4 +380,401 @@ test('M1.5 dual-locale replay hash parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) and b
     encoding: 'utf8',
   });
   assert.equal(outC, outTr, 'Packet output and contentHash must be byte-identical across C and tr_TR.UTF-8');
+});
+
+test('M2.1 splitByHeadings: exact offsets, fence/table safety, ask ordering & per-source cap', async () => {
+  const doc = [
+    'Intro preamble about turbine operations.',
+    '',
+    '# Alpha Section',
+    'I am Elena. Alpha section describes intake pressure.',
+    '',
+    '```markdown',
+    '# Not a heading inside fence',
+    '## Also not a heading',
+    '```',
+    '',
+    '## Beta Table',
+    '| Valve | Setting |',
+    '| --- | --- |',
+    '| V-1 | open |',
+    '### Gamma Notes',
+    'Gamma section confirms V-1 remained locked at 09:00.',
+  ].join('\n');
+
+  const chunks = splitMarkdownByHeadings(doc);
+  assert.equal(chunks.length, 4, 'Must split preamble + 3 real headings, ignoring fenced # lines');
+  assert.equal(chunks[0].heading, null);
+  assert.equal(chunks[1].heading, 'Alpha Section');
+  assert.equal(chunks[2].heading, 'Beta Table');
+  assert.equal(chunks[3].heading, 'Gamma Notes');
+  for (const ch of chunks) {
+    assert.equal(doc.slice(ch.sourceStart, ch.sourceEnd), ch.text, 'Offset slice must match chunk text verbatim');
+    if (ch.heading) {
+      assert.equal(doc.slice(ch.sourceStart, ch.sourceStart + 1), '#', 'Heading chunk sourceStart must point to #');
+    }
+  }
+  assert.ok(chunks[1].text.includes('# Not a heading inside fence'), 'Fenced code block must stay intact');
+  assert.ok(chunks[2].text.includes('| V-1 | open |'), 'Markdown table must stay intact');
+
+  const dir = makeTempDir('odin-m21-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    // 1. Default ingest (splitByHeadings omitted) creates exactly 1 passage card
+    const singleRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'SingleDoc',
+      prose: '# One\nFirst sentence about valve calibration.\n## Two\nSecond sentence about valve pressure.',
+    }, 1);
+    assert.equal(singleRes.structuredContent.ok, true);
+    assert.equal(singleRes.structuredContent.passageNuids.length, 1);
+
+    // 2. Opt-in splitByHeadings: true creates 4 chunk cards sharing source_title with exact source_start
+    const splitRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'SpecDoc',
+      prose: doc,
+      splitByHeadings: true,
+    }, 2);
+    assert.equal(splitRes.structuredContent.ok, true);
+    assert.equal(splitRes.structuredContent.passageNuids.length, 4);
+    const createdChunks = splitRes.structuredContent.passageNuids.map((id) =>
+      session.findVisibleCardByRef(id, 'creator:tester', 'creator'),
+    );
+    for (let i = 0; i < createdChunks.length; i += 1) {
+      const card = createdChunks[i];
+      assert.ok(card);
+      assert.equal(card.fields.source_title, 'SpecDoc');
+      assert.equal(card.fields.source_start, chunks[i].sourceStart);
+      assert.equal(card.fields.source_end, chunks[i].sourceEnd);
+      assert.equal(card.fields.narrator, undefined, 'No narrator fields on canon cards');
+      assert.equal(card.fields.bound_narrator, undefined, 'No narrator fields on canon cards');
+    }
+
+    // 3. Narrator binding stays per-document (SpecDoc bound to Elena)
+    const nStore = session.getNarratorReadingStore?.();
+    assert.ok(nStore);
+    const active = nStore.getActive('SpecDoc');
+    assert.equal(active?.boundName, 'Elena');
+
+    // 4. Per-source cap: ingest a 6-heading doc + a short competing doc; short doc must not be starved
+    const manyHeadings = Array.from({ length: 6 }, (_, i) => `# H${i + 1}\nZetaSignal valve telemetry record ${i + 1}.`).join('\n');
+    await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'ManyDoc',
+      prose: manyHeadings,
+      splitByHeadings: true,
+    }, 3);
+    const shortRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'ShortDoc',
+      prose: 'ZetaSignal valve telemetry concise summary.',
+    }, 4);
+    const shortNuid = shortRes.structuredContent.passageNuid;
+
+    const ctxRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      query: 'ZetaSignal valve telemetry',
+      maxTokens: 1600,
+    }, 5);
+    const returned = ctxRes.structuredContent.passages;
+    const manyCount = returned.filter((p) => p.sourceTitle === 'ManyDoc').length;
+    assert.ok(manyCount <= 2, `ManyDoc must be capped at <= 2 slots, got ${manyCount}`);
+    assert.ok(returned.some((p) => p.passageId === shortNuid), 'ShortDoc must not be starved by ManyDoc');
+
+    // 5. odin_huginn ask preserves document order (storyOrder follows source_start even when NUID order is inverted)
+    const ordRes = await callTool(mcp, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'OrderDoc',
+      prose: [
+        '# Part One',
+        'Victor locked gate one at 09:00.',
+        '## Part Two',
+        'Clara locked gate two at 10:00.',
+      ].join('\n'),
+      splitByHeadings: true,
+    }, 6);
+    const askRes = await callTool(mcp, 'odin_huginn', {
+      action: 'ask',
+      query: 'Who locked gate one?',
+    }, 7);
+    assert.equal(askRes.structuredContent.ok, true);
+    assert.equal(askRes.structuredContent.verdict, 'STATED');
+    const firstMatch = askRes.structuredContent.receipt.matchedClaims[0];
+    assert.ok(firstMatch, 'Expected matched claim for gate one');
+    assert.equal(firstMatch.passageId, ordRes.structuredContent.passageNuids[0]);
+    const askTwo = await callTool(mcp, 'odin_huginn', {
+      action: 'ask',
+      query: 'Who locked gate two?',
+    }, 8);
+    const secondMatch = askTwo.structuredContent.receipt.matchedClaims[0];
+    assert.ok(secondMatch, 'Expected matched claim for gate two');
+    assert.equal(secondMatch.passageId, ordRes.structuredContent.passageNuids[1]);
+    assert.ok(
+      firstMatch.storyOrder < secondMatch.storyOrder,
+      `storyOrder must follow source_start (${firstMatch.storyOrder} < ${secondMatch.storyOrder})`,
+    );
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2.2-M2.3 typed Context/Reasoning/Gap packets, schema guards, A/B gap hook, Heimdall sealed-first mask & novelty-braked zoom', async () => {
+  // Strict schema rejection tests
+  const badAuthText = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"boundaryState":"open","canonMutationAllowed":false,"causalPermMilli":1000,"contentHash":"0123456789abcdef","contextRevision":1,"deliveryMode":"full","epistemicAuthority":"canon","epistemicPermMilli":1000,"estimatedTokens":10,"maxTokens":1200,"packetType":"reasoning","producer":"odin_muninn","sourceIds":[],"tokensIn":2,"tokensOut":10,"truncated":false}',
+    '@PACKET_PAYLOAD {"answer":null,"attributedSpeaker":null,"claims":[],"contradictions":[],"decidingRule":"r","gapCount":0,"gapRef":null,"narratorBindings":[],"query":"q","receiptHash":"abcd","verdict":"NOT STATED","verdicts":[]}',
+  ].join('\n');
+  assert.equal(parseRuneContext(badAuthText).valid, false, 'Mismatched epistemicAuthority for reasoning must fail');
+
+  const badGapText = [
+    '@RUNE_CONTEXT 1',
+    '@PACKET_META {"boundaryState":"open","canonMutationAllowed":false,"causalPermMilli":1000,"contentHash":"0123456789abcdef","contextRevision":1,"deliveryMode":"full","epistemicAuthority":"absence_map","epistemicPermMilli":1000,"estimatedTokens":10,"maxTokens":1200,"packetType":"gap","producer":"odin_muninn","sourceIds":[],"tokensIn":2,"tokensOut":10,"truncated":false}',
+    '@PACKET_PAYLOAD {"gaps":[]}',
+  ].join('\n');
+  assert.equal(parseRuneContext(badGapText).valid, false, 'Incomplete gap payload must fail schema validation');
+
+  const dir = makeTempDir('odin-m22-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    // Public container + public passage + public TBD entity
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-PUBLIC',
+        title: 'North Valve',
+        sig: 'FAC',
+        type: 'FAC',
+        tags: ['asset'],
+        fields: { pressure_psi: '[TBD:measure_pressure]', summary: 'Public intake valve assembly.' },
+        content: 'North Valve has pressure [TBD:measure_pressure].',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-PUB',
+        title: 'Public Log',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'public.md', source_start: 0 },
+        content: 'North Valve was inspected on shift one.',
+      },
+    });
+    // Sealed container + descendant secret passage/entity (must NEVER leak to player across Context/Reasoning/Gap)
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'BOX-SEALED',
+        title: 'Vault Annex',
+        sig: 'LOC',
+        type: 'LOC',
+        boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+        content: 'Top secret annex holding SEALED_CANARY_TOKEN.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-SECRET-CHILD',
+        title: 'Annex Log',
+        sig: 'SEC',
+        type: 'SEC',
+        parentPlaceNuid: 'BOX-SEALED',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'secret.md', source_start: 0, pressure_psi: '[TBD:SEALED_TBD_CANARY]' },
+        content: 'SEALED_CANARY_TOKEN was logged inside the annex.',
+      },
+    });
+    session.persistVault();
+    const hashBefore = computeExtendedWorkspaceContentHash(dir).hash;
+
+    // 1. Reasoning packet (separate Gap) vs embedded Gap (A/B hook)
+    const rSep = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      packetType: 'reasoning',
+      query: 'Who repaired the turbine?',
+      asObserver: 'player:auditor',
+      asRole: 'player',
+      maxTokens: 1200,
+    }, 1);
+    const rEmb = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      packetType: 'reasoning',
+      embedGapsInReasoning: true,
+      query: 'Who repaired the turbine?',
+      asObserver: 'player:auditor',
+      asRole: 'player',
+      maxTokens: 1200,
+    }, 2);
+    const gapPkt = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      packetType: 'gap',
+      query: 'Who repaired the turbine?',
+      asObserver: 'player:auditor',
+      asRole: 'player',
+      maxTokens: 1200,
+    }, 3);
+
+    for (const [label, res] of [['reasoning-sep', rSep], ['reasoning-emb', rEmb], ['gap', gapPkt]]) {
+      const txt = res.content[0].text;
+      const sc = res.structuredContent;
+      assert.equal(sc.ok, true, label);
+      assert.ok(!txt.includes('SEALED_CANARY_TOKEN'), `${label} leaked sealed content`);
+      assert.ok(!txt.includes('SEALED_TBD_CANARY'), `${label} leaked sealed TBD`);
+      assert.ok(!txt.includes('PSG-SECRET-CHILD'), `${label} leaked sealed child ID`);
+      assert.ok(!txt.includes('BOX-SEALED'), `${label} leaked sealed container ID`);
+      const parsed = parseRuneContext(txt);
+      assert.equal(parsed.valid, true, `${label}: ${JSON.stringify(parsed.diagnostics)}`);
+      assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt, `${label} must round-trip byte-identically`);
+      assert.equal(sc.packetMeta.canonMutationAllowed, false);
+    }
+    assert.equal(rSep.structuredContent.packetMeta.epistemicAuthority, 'derived_receipt');
+    assert.equal(rSep.structuredContent.payload.embeddedGaps, undefined);
+    assert.ok(Array.isArray(rEmb.structuredContent.payload.embeddedGaps));
+    assert.ok(rEmb.structuredContent.tokensOut >= rSep.structuredContent.tokensOut, 'Embedded gaps carry extra tokens vs separate Gap');
+    assert.equal(gapPkt.structuredContent.packetMeta.epistemicAuthority, 'absence_map');
+    assert.ok(gapPkt.structuredContent.gapCount >= 1);
+    assert.ok(gapPkt.structuredContent.nextProbes.length >= 1);
+
+    // 2. Creator sees sealed passage in reasoning checkedPassageIds; player does not
+    const rCreator = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      packetType: 'reasoning',
+      query: 'Who repaired the turbine?',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      maxTokens: 1200,
+    }, 4);
+    assert.ok(rCreator.structuredContent.packetMeta.sourceIds.includes('PSG-SECRET-CHILD'));
+    assert.ok(!rSep.structuredContent.packetMeta.sourceIds.includes('PSG-SECRET-CHILD'));
+
+    // 3. Novelty-braked dynamic zoom: 1st call zoom:2 -> 2nd unchanged call cooled to zoom:1 -> after update back to zoom:2
+    const z1 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-PUBLIC',
+      maxTokens: 1200,
+    }, 5);
+    const z1Node = z1.structuredContent.nodes.find((n) => n.id === 'ENT-PUBLIC');
+    assert.equal(z1Node.zoom, 2, 'First view of focal node must be zoom:2');
+    assert.ok(z1Node.kinetics.salienceMilli >= 700);
+
+    const z2 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-PUBLIC',
+      maxTokens: 1200,
+    }, 6);
+    const z2Node = z2.structuredContent.nodes.find((n) => n.id === 'ENT-PUBLIC');
+    assert.equal(z2Node.zoom, 1, 'Unchanged repeated focal node must cool to zoom:1 via novelty brake');
+
+    // Zero canon mutation across all read/reasoning/gap/context calls before our explicit update
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore, 'M2 reads must never mutate canon');
+
+    // Mutate focal card -> novelty brake lifts and zoom returns to 2
+    engine.commands.card.update({
+      actor: 'creator:tester',
+      nuid: 'ENT-PUBLIC',
+      patch: { content: 'North Valve pressure verified at 42 psi after seal replacement.' },
+    });
+    const z3 = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-PUBLIC',
+      maxTokens: 1200,
+    }, 7);
+    const z3Node = z3.structuredContent.nodes.find((n) => n.id === 'ENT-PUBLIC');
+    assert.equal(z3Node.zoom, 2, 'Updated focal node must return to zoom:2');
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for Reasoning and Gap packets', () => {
+  const childScript = `
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/mcp/dist/index.js')).href)};
+    import { parseRuneContext } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-m2-loc-'));
+    const session = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const engine = session.getEngine();
+      engine.commands.card.create({
+        actor: 'creator:tester',
+        mode: 'discovery',
+        card: {
+          nuid: 'PSG-I',
+          title: 'Beacon I',
+          sig: 'SEC',
+          type: 'SEC',
+          tags: ['yggdrasil-passage'],
+          fields: { source_title: 'beacon.md', source_start: 0 },
+          content: 'Beacon I locked the gate at 09:00.',
+        },
+      });
+      engine.commands.card.create({
+        actor: 'creator:tester',
+        mode: 'discovery',
+        card: {
+          nuid: 'PSG-i',
+          title: 'Beacon i',
+          sig: 'SEC',
+          type: 'SEC',
+          tags: ['yggdrasil-passage'],
+          fields: { source_title: 'beacon.md', source_start: 40 },
+          content: 'Beacon i opened the gate at 09:00.',
+        },
+      });
+      const r = await mcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'odin_muninn', arguments: { action: 'context', packetType: 'reasoning', query: 'Who locked the gate?', maxTokens: 1200 } },
+      });
+      const g = await mcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'odin_muninn', arguments: { action: 'context', packetType: 'gap', query: 'Who locked the gate?', maxTokens: 1200 } },
+      });
+      if (!parseRuneContext(r.result.content[0].text).valid) throw new Error('invalid reasoning');
+      if (!parseRuneContext(g.result.content[0].text).valid) throw new Error('invalid gap');
+      process.stdout.write(JSON.stringify({ r: r.result.content[0].text, g: g.result.content[0].text }));
+    } finally {
+      session.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  `;
+  const envC = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+  delete envC.LANGUAGE;
+  const envTr = { ...process.env, LC_ALL: 'tr_TR.UTF-8', LANG: 'tr_TR.UTF-8' };
+  delete envTr.LANGUAGE;
+  const outC = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envC, encoding: 'utf8' });
+  const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
+  assert.equal(outC, outTr, 'M2 Reasoning/Gap packets must be byte-identical across C and tr_TR.UTF-8');
 });
