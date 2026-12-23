@@ -15,7 +15,10 @@ export interface ProposalShadowQueueSnapshot {
   readonly canonWrite: false;
   readonly commitOpsCount: 0;
   readonly entries: readonly Readonly<Record<string, unknown>>[];
+  readonly droppedMalformedCount?: number;
 }
+
+const VALID_PROPOSAL_STATUSES = new Set<string>(['staged', 'quarantined']);
 
 function assertNotSymlink(targetPath: string): void {
   try {
@@ -33,21 +36,116 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function normalizeEntries(raw: unknown): Readonly<Record<string, unknown>>[] {
-  if (!Array.isArray(raw)) return [];
-  const out: Readonly<Record<string, unknown>>[] = [];
+function sanitizeStringArray(raw: unknown): string[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
   for (let i = 0; i < raw.length; i += 1) {
-    const item = raw[i];
-    if (!isPlainRecord(item)) continue;
-    out.push({
-      ...item,
-      commitOpsCount: 0,
-    });
-  }
-  if (out.length > MAX_PROPOSAL_SHADOW_ENTRIES) {
-    return out.slice(out.length - MAX_PROPOSAL_SHADOW_ENTRIES);
+    const v = raw[i];
+    if (typeof v !== 'string') return null;
+    out.push(v);
   }
   return out;
+}
+
+function sanitizeCandidate(raw: unknown): Readonly<Record<string, unknown>> | null {
+  if (!isPlainRecord(raw)) return null;
+  if (!Array.isArray(raw.evidenceRefs)) return null;
+  const evidenceRefs: string[] = [];
+  for (let i = 0; i < raw.evidenceRefs.length; i += 1) {
+    const ref = raw.evidenceRefs[i];
+    if (typeof ref !== 'string' || !ref.trim()) return null;
+    evidenceRefs.push(ref.trim());
+  }
+  const clean: Record<string, unknown> = { evidenceRefs };
+  if (raw.id !== undefined) {
+    if (typeof raw.id !== 'string') return null;
+    clean.id = raw.id;
+  }
+  if (raw.targetNuid !== undefined) {
+    if (typeof raw.targetNuid !== 'string' || !raw.targetNuid.trim()) return null;
+    clean.targetNuid = raw.targetNuid.trim();
+  }
+  if (raw.field !== undefined) {
+    if (typeof raw.field !== 'string') return null;
+    clean.field = raw.field;
+  }
+  if (raw.proposedValue !== undefined) {
+    if (typeof raw.proposedValue !== 'string') return null;
+    clean.proposedValue = raw.proposedValue;
+  }
+  if (raw.claim !== undefined) {
+    if (typeof raw.claim !== 'string') return null;
+    clean.claim = raw.claim;
+  }
+  if (raw.fillsTbd !== undefined) {
+    if (typeof raw.fillsTbd !== 'boolean') return null;
+    clean.fillsTbd = raw.fillsTbd;
+  }
+  if (raw.requiredPermMilli !== undefined) {
+    if (typeof raw.requiredPermMilli !== 'number' || !Number.isFinite(raw.requiredPermMilli) || !Number.isInteger(raw.requiredPermMilli)) {
+      return null;
+    }
+    clean.requiredPermMilli = raw.requiredPermMilli;
+  }
+  return clean;
+}
+
+function sanitizeProposalEntry(raw: unknown): Readonly<Record<string, unknown>> | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.origin !== 'string' || !raw.origin.trim()) return null;
+  const origin = raw.origin.trim();
+  if (origin.toLowerCase() === 'creator:odin') return null;
+  if (typeof raw.status !== 'string' || !VALID_PROPOSAL_STATUSES.has(raw.status)) return null;
+  if (typeof raw.parentEnvelopeDigest !== 'string' || !raw.parentEnvelopeDigest.trim()) return null;
+  if (typeof raw.targetScope !== 'string' || !raw.targetScope.trim()) return null;
+  if (!Array.isArray(raw.candidates) || raw.candidates.length === 0) return null;
+
+  const candidates: Readonly<Record<string, unknown>>[] = [];
+  for (let i = 0; i < raw.candidates.length; i += 1) {
+    const cleanCand = sanitizeCandidate(raw.candidates[i]);
+    if (!cleanCand) return null;
+    candidates.push(cleanCand);
+  }
+  const riskFlags = sanitizeStringArray(raw.riskFlags);
+  if (riskFlags === null) return null;
+  const quarantineReasons = sanitizeStringArray(raw.quarantineReasons);
+  if (quarantineReasons === null) return null;
+
+  return {
+    candidates,
+    commitOpsCount: 0,
+    origin,
+    parentEnvelopeDigest: raw.parentEnvelopeDigest.trim(),
+    quarantineReasons,
+    riskFlags,
+    status: raw.status,
+    targetScope: raw.targetScope.trim(),
+  };
+}
+
+function normalizeEntries(raw: unknown): {
+  entries: Readonly<Record<string, unknown>>[];
+  droppedMalformedCount: number;
+} {
+  if (!Array.isArray(raw)) return { entries: [], droppedMalformedCount: 0 };
+  const out: Readonly<Record<string, unknown>>[] = [];
+  let droppedMalformedCount = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const sanitized = sanitizeProposalEntry(raw[i]);
+    if (!sanitized) {
+      droppedMalformedCount += 1;
+      continue;
+    }
+    out.push(sanitized);
+  }
+  if (out.length > MAX_PROPOSAL_SHADOW_ENTRIES) {
+    return {
+      entries: out.slice(out.length - MAX_PROPOSAL_SHADOW_ENTRIES),
+      droppedMalformedCount,
+    };
+  }
+  return { entries: out, droppedMalformedCount };
 }
 
 /**
@@ -60,18 +158,23 @@ export function saveProposalShadowSidecar(
 ): ProposalShadowQueueSnapshot {
   const resolved = path.resolve(filePath);
   assertNotSymlink(resolved);
-  const clean: ProposalShadowQueueSnapshot = {
+  const { entries: cleanEntries, droppedMalformedCount } = normalizeEntries(entries);
+  const diskSnapshot: ProposalShadowQueueSnapshot = {
     schemaVersion: 1,
     canonWrite: false,
     commitOpsCount: 0,
-    entries: normalizeEntries(entries),
+    entries: cleanEntries,
   };
-  writeFileAtomicWithRetry(resolved, `${JSON.stringify(clean)}\n`, 'utf8');
-  return clean;
+  writeFileAtomicWithRetry(resolved, `${JSON.stringify(diskSnapshot)}\n`, 'utf8');
+  return {
+    ...diskSnapshot,
+    droppedMalformedCount,
+  };
 }
 
 /**
  * Loads and validates a persisted non-canon proposal shadow queue sidecar snapshot.
+ * Drops malformed individual entries cleanly without wiping valid siblings.
  * Returns null if missing, corrupt, symlinked, or oversized.
  */
 export function loadProposalShadowSidecar(filePath: string): ProposalShadowQueueSnapshot | null {
@@ -88,11 +191,13 @@ export function loadProposalShadowSidecar(filePath: string): ProposalShadowQueue
       return null;
     }
     if (!Array.isArray(parsed.entries)) return null;
+    const { entries, droppedMalformedCount } = normalizeEntries(parsed.entries);
     return {
       schemaVersion: 1,
       canonWrite: false,
       commitOpsCount: 0,
-      entries: normalizeEntries(parsed.entries),
+      entries,
+      droppedMalformedCount,
     };
   } catch {
     return null;

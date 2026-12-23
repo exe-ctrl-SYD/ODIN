@@ -16,7 +16,10 @@ import {
   parseRuneContext,
   serializeRuneContext,
 } from '../packages/core/dist/index.js';
-import { computeExtendedWorkspaceContentHash } from '../packages/core-store-json/dist/index.js';
+import {
+  computeExtendedWorkspaceContentHash,
+  loadProposalShadowSidecar,
+} from '../packages/core-store-json/dist/index.js';
 import { estimateTokenCount } from '../packages/linguistics/dist/index.js';
 import { createHeadlessOdinSession, createOdinMcpServer, splitMarkdownByHeadings } from '../packages/mcp/dist/index.js';
 
@@ -1890,6 +1893,361 @@ test('M-Series P0: list_proposals Heimdall role-masking & unverified_proposal au
     assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore, 'list_proposals must never mutate canon');
   } finally {
     s2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bug 6.2: odin_muninn recall single-copy serialization, progressive trim under maxTokens=1200, and empty recall', async () => {
+  const dir = makeTempDir('odin-b6-recall-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    // Empty recall emits valid compact @PACKET_META with count: 0
+    const emptyRes = await callTool(mcp, 'odin_muninn', { action: 'recall' }, 1);
+    assert.equal(emptyRes.structuredContent.ok, true);
+    assert.equal(emptyRes.structuredContent.count, 0);
+    assert.equal(emptyRes.structuredContent.returnedCount, 0);
+    assert.equal(emptyRes.structuredContent.totalCount, 0);
+    assert.equal(parseRuneContext(emptyRes.content[0].text).valid, true);
+
+    // Record 18 memories of ~200 chars each
+    const filler = 'Calibration reading remained within expected tolerances across all intake valves during scheduled audit. ';
+    for (let i = 0; i < 18; i += 1) {
+      const marker = `MEM_UNIQUE_${String(i).padStart(2, '0')}`;
+      const summary = `${marker} ${filler.repeat(2)}`.slice(0, 200);
+      await callTool(mcp, 'odin_muninn', {
+        action: 'note',
+        summary,
+        salience: 750,
+      }, 10 + i);
+    }
+
+    const recallRes = await callTool(mcp, 'odin_muninn', {
+      action: 'recall',
+      maxTokens: 1200,
+    }, 50);
+    const txt = recallRes.content[0].text;
+    const sc = recallRes.structuredContent;
+    assert.equal(sc.ok, true);
+    assert.ok(sc.memories.length >= 1, `Expected >= 1 memory kept under maxTokens=1200, got ${sc.memories.length}`);
+    assert.equal(sc.returnedCount, sc.memories.length);
+    assert.equal(sc.totalCount, 18);
+    assert.equal(sc.truncated, true);
+    assert.ok(sc.tokensOut <= 1200, `tokensOut=${sc.tokensOut} > 1200`);
+    assert.ok(txt.length <= 4800, `chars=${txt.length} > 4800`);
+
+    const parsed = parseRuneContext(txt);
+    assert.equal(parsed.valid, true, JSON.stringify(parsed.diagnostics));
+    assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt);
+    assert.equal(parsed.document.memoryReferences.length, sc.returnedCount);
+    assert.equal(parsed.document.packetPayload.memories, undefined, 'memories must NOT be duplicated in @PACKET_PAYLOAD');
+
+    // Verify marker from first returned memory appears exactly once
+    const firstMarker = sc.memories[0].summary.slice(0, 13);
+    const occurrences = txt.split(firstMarker).length - 1;
+    assert.equal(occurrences, 1, `Expected marker "${firstMarker}" exactly once, got ${occurrences}`);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bug 6.3-6.4: odin_huginn search (60+ hits slim/truncated/budget), open paging hint, and ask caller maxTokens', async () => {
+  const dir = makeTempDir('odin-b6-huginn-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    for (let i = 0; i < 65; i += 1) {
+      engine.commands.card.create({
+        actor: 'creator:tester',
+        mode: 'discovery',
+        card: {
+          nuid: `DOC-${String(i).padStart(3, '0')}`,
+          title: `Turbine Report ${i}`,
+          sig: 'DOC',
+          type: 'DOC',
+          tags: ['inspection'],
+          fields: { summary: `Turbine telemetry entry ${i}. ${'Extra diagnostic context '.repeat(8)}` },
+          content: `Turbine telemetry entry ${i}. ${'Detailed pump inspection record. '.repeat(20)}`,
+        },
+      });
+    }
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-ASK',
+        title: 'Gate Log',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'gate.md', source_start: 0 },
+        content: 'Elena locked the turbine room gate at 08:30. '.repeat(12),
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-ELENA',
+        title: 'Elena',
+        sig: 'CHA',
+        type: 'CHA',
+        content: 'Chief technician.',
+      },
+    });
+
+    // 1. 3-hit search stays compact (< 600 tokens)
+    const threeRes = await callTool(mcp, 'odin_huginn', {
+      action: 'search',
+      query: 'Turbine',
+      limit: 3,
+    }, 1);
+    assert.equal(threeRes.structuredContent.ok, true);
+    assert.equal(threeRes.structuredContent.count, 3);
+    assert.ok(threeRes.structuredContent.tokensOut < 600, `Expected 3-hit search < 600 tokens, got ${threeRes.structuredContent.tokensOut}`);
+    assert.equal(parseRuneContext(threeRes.content[0].text).valid, true);
+
+    // 2. 60+ matches honor caller maxTokens and retain trimmed payload with query/count/totalMatches/results
+    for (const budget of [600, 1200]) {
+      const sRes = await callTool(mcp, 'odin_huginn', {
+        action: 'search',
+        query: 'Turbine',
+        limit: 65,
+        maxTokens: budget,
+      }, 10 + budget);
+      const txt = sRes.content[0].text;
+      const sc = sRes.structuredContent;
+      assert.equal(sc.ok, true);
+      assert.equal(sc.maxTokens, budget);
+      assert.ok(sc.tokensOut <= budget, `search@${budget}: tokensOut=${sc.tokensOut}`);
+      assert.ok(txt.length <= budget * 4, `search@${budget}: chars=${txt.length}`);
+      assert.ok(sc.totalMatches >= 60);
+      const parsed = parseRuneContext(txt);
+      assert.equal(parsed.valid, true, `search@${budget}: ${JSON.stringify(parsed.diagnostics)}`);
+      assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt);
+      const payload = parsed.document.packetPayload;
+      assert.ok(payload, `search@${budget} must preserve @PACKET_PAYLOAD`);
+      assert.equal(payload.query, 'Turbine');
+      assert.ok(payload.totalMatches >= 60);
+      assert.ok(Array.isArray(payload.results) && payload.results.length >= 1, `search@${budget} must retain >=1 result`);
+      assert.equal(payload.count, payload.results.length);
+      assert.equal(sc.returnedCount, payload.results.length);
+    }
+
+    // 3. open includes paging hint in packet text when hasMore=true
+    const openRes = await callTool(mcp, 'odin_huginn', {
+      action: 'open',
+      entity: 'DOC-001',
+      maxChars: 140,
+      offsetChars: 0,
+    }, 20);
+    const openTxt = openRes.content[0].text;
+    const openSc = openRes.structuredContent;
+    assert.equal(openSc.hasMore, true);
+    assert.equal(openSc.nextOffsetChars, 140);
+    assert.ok(openTxt.includes('nextOffsetChars'), 'open packet text must include nextOffsetChars paging hint');
+    assert.ok(openTxt.includes('totalChars'), 'open packet text must include totalChars paging hint');
+    assert.ok(openTxt.includes('hasMore'), 'open packet text must include hasMore paging hint');
+    const openParsed = parseRuneContext(openTxt);
+    assert.equal(openParsed.valid, true, JSON.stringify(openParsed.diagnostics));
+    assert.equal(serializeRuneContext(openParsed.document, { header: '@RUNE_CONTEXT' }), openTxt);
+
+    // 4. ask honors caller maxTokens
+    for (const askBudget of [250, 400]) {
+      const askRes = await callTool(mcp, 'odin_huginn', {
+        action: 'ask',
+        query: 'Who locked the turbine room gate?',
+        maxTokens: askBudget,
+      }, 30 + askBudget);
+      const askTxt = askRes.content[0].text;
+      const askSc = askRes.structuredContent;
+      assert.equal(askSc.ok, true);
+      assert.equal(askSc.maxTokens, askBudget);
+      assert.ok(askSc.tokensOut <= askBudget, `ask@${askBudget}: tokensOut=${askSc.tokensOut}`);
+      assert.ok(askTxt.length <= askBudget * 4, `ask@${askBudget}: chars=${askTxt.length}`);
+      assert.equal(parseRuneContext(askTxt).valid, true, `ask@${askBudget}`);
+    }
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bug 6.5-6.6: compact proposal_staging @SHADOW at 150/250/299 & Delta size guard (delta_not_smaller fallback)', async () => {
+  const dir = makeTempDir('odin-b6-prop-delta-');
+  const session = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const engine = session.getEngine();
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-TINY', title: 'Tiny Valve', sig: 'FAC', type: 'FAC', fields: { status: 'ok' }, content: 'Tiny Valve ok.' },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'PSG-REF', title: 'Ref Log', sig: 'SEC', type: 'SEC', tags: ['yggdrasil-passage'], content: 'Tiny Valve checked.' },
+    });
+    session.persistVault();
+
+    const r1 = await callTool(mcp, 'odin_muninn', { action: 'context', focalEntity: 'ENT-TINY', maxTokens: 1200 }, 1);
+    const digest = r1.structuredContent.packetMeta.contentHash;
+    const r1Rev = r1.structuredContent.packetMeta.contextRevision;
+
+    // Bug 6.5: Proposal replies at 150, 250, 299 keep BOTH @PACKET_META and compact proposal_staging @SHADOW
+    for (const budget of [150, 250, 299]) {
+      const pRes = await callTool(mcp, 'odin_muninn', {
+        action: 'stage_proposal',
+        proposal: {
+          origin: 'agent:compact',
+          parentEnvelopeDigest: digest,
+          targetScope: 'ENT-TINY',
+          candidates: [{ id: `cp-${budget}`, targetNuid: 'ENT-TINY', claim: 'Verified.', evidenceRefs: ['PSG-REF'] }],
+          riskFlags: [],
+        },
+        maxTokens: budget,
+      }, 10 + budget);
+      const txt = pRes.content[0].text;
+      assert.ok(txt.includes('@PACKET_META '), `proposal@${budget} must keep @PACKET_META`);
+      assert.ok(txt.includes('@SHADOW '), `proposal@${budget} must keep @SHADOW`);
+      assert.ok(pRes.structuredContent.tokensOut <= budget, `proposal@${budget}: tokensOut=${pRes.structuredContent.tokensOut}`);
+      assert.ok(txt.length <= budget * 4, `proposal@${budget}: chars=${txt.length}`);
+      const parsed = parseRuneContext(txt);
+      assert.equal(parsed.valid, true, `proposal@${budget}: ${JSON.stringify(parsed.diagnostics)}`);
+      assert.equal(parsed.document.shadowBlock?.purpose, 'proposal_staging', `proposal@${budget} shadow purpose`);
+      assert.equal(parsed.document.shadowBlock?.fields.commitOpsCount, '0', `proposal@${budget} commitOpsCount=0`);
+      assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt, `proposal@${budget} round-trip`);
+    }
+
+    // Bug 6.6: Tiny 1-node world where adding node+link has delta >= full triggers clean delta_not_smaller fallback
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: { nuid: 'ENT-ADDED', title: 'Added Sensor', sig: 'FAC', type: 'FAC', fields: { status: 'online' }, content: 'Added Sensor online.' },
+    });
+    engine.commands.link.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      link: { id: 'L-TA', sourceNuid: 'ENT-TINY', targetNuid: 'ENT-ADDED', relationshipType: 'monitors', direction: 'forward', axis: 'causal' },
+    });
+    const fbRes = await callTool(mcp, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-TINY',
+      deliveryMode: 'delta',
+      fromRevision: r1Rev,
+      maxTokens: 1600,
+    }, 400);
+    assert.equal(fbRes.structuredContent.ok, true);
+    assert.equal(fbRes.structuredContent.deliveryMode, 'full');
+    assert.equal(fbRes.structuredContent.fallbackToFull, true);
+    assert.equal(fbRes.structuredContent.fallbackReason, 'delta_not_smaller');
+    assert.equal(parseRuneContext(fbRes.content[0].text).valid, true);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bug 6.7: proposalShadowSidecar per-entry schema sanitization drops malformed entries while preserving valid siblings', async () => {
+  const dir = makeTempDir('odin-b6-sidecar-');
+  const queueFile = path.join(dir, 'odin-proposal-shadow-queue.json');
+  try {
+    const seededSession = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    seededSession.persistVault();
+    seededSession.close();
+    const hashBefore = computeExtendedWorkspaceContentHash(dir).hash;
+
+    const mixedQueue = {
+      schemaVersion: 1,
+      canonWrite: false,
+      commitOpsCount: 0,
+      entries: [
+        {
+          origin: 'agent:good',
+          status: 'staged',
+          parentEnvelopeDigest: '0123456789abcdef',
+          targetScope: 'ENT-A',
+          candidates: [{ id: 'ok-1', targetNuid: 'ENT-A', claim: 'Valid entry.', evidenceRefs: ['PSG-1'] }],
+          riskFlags: [],
+          quarantineReasons: [],
+          commitOpsCount: 9,
+          _evil: 'drop',
+        },
+        {
+          // missing origin
+          status: 'staged',
+          parentEnvelopeDigest: '0123456789abcdef',
+          targetScope: 'ENT-A',
+          candidates: [{ evidenceRefs: ['PSG-1'] }],
+        },
+        {
+          // bad status
+          origin: 'agent:bad-status',
+          status: 'committed',
+          parentEnvelopeDigest: '0123456789abcdef',
+          targetScope: 'ENT-A',
+          candidates: [{ evidenceRefs: ['PSG-1'] }],
+        },
+        {
+          // non-array evidenceRefs
+          origin: 'agent:bad-refs',
+          status: 'quarantined',
+          parentEnvelopeDigest: '0123456789abcdef',
+          targetScope: 'ENT-A',
+          candidates: [{ evidenceRefs: 'PSG-1' }],
+        },
+      ],
+    };
+    fs.writeFileSync(queueFile, `${JSON.stringify(mixedQueue)}\n`, 'utf8');
+
+    const loaded = loadProposalShadowSidecar(queueFile);
+    assert.ok(loaded);
+    assert.equal(loaded.droppedMalformedCount, 3);
+    assert.equal(loaded.entries.length, 1);
+    assert.equal(loaded.entries[0].origin, 'agent:good');
+    assert.equal(loaded.entries[0].commitOpsCount, 0);
+    assert.equal(loaded.entries[0]._evil, undefined);
+
+    const session = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const listRes = await callTool(mcp, 'odin_muninn', {
+        action: 'list_proposals',
+        maxTokens: 2048,
+      }, 1);
+      assert.equal(listRes.structuredContent.ok, true);
+      assert.equal(listRes.structuredContent.queuedCount, 1);
+      assert.equal(listRes.structuredContent.proposals[0].commitOpsCount, 0);
+      assert.equal(listRes.structuredContent.proposals[0]._evil, undefined);
+      assert.equal(parseRuneContext(listRes.content[0].text).valid, true);
+      assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore);
+    } finally {
+      session.close();
+    }
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
