@@ -2,6 +2,7 @@
 // @intent: Implement Odin MCP Pantheon tools #1-#7 (odin_huginn, odin_muninn, odin_mimir, odin_yggdrasil, odin_lorescript, odin_norn, odin_valkyrie) under Strict Box-and-Lid, Heimdall ceiling clamping, and Two-Stage Crucible flight recording.
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   CognitiveSymbolTable,
@@ -53,6 +54,7 @@ import {
   type CoreWorldState,
   type LoreContextEdge,
   type LoreContextNode,
+  type LoreMemoryReference,
   type ObserverRole,
   type OdinCatalogueOpName,
   type ReasoningPassageInput,
@@ -69,11 +71,13 @@ import {
   computeDynamicZoomWithNovelty,
   evaluateAndStageProposal,
   getSessionPacketState,
+  listStagedProposals,
   recordSessionContextSnapshot,
   recordSessionEnvelopeDigest,
   serializeMcpContextPacket,
 } from '../packetSerializer';
 import {
+  PROPOSAL_SHADOW_SIDECAR_FILENAME,
   runOdinDoctor,
   type MountedCartridgeRecord,
 } from '@workspace/core-store-json';
@@ -513,24 +517,61 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ...(args.minFitMilli !== undefined ? { minFitMilli: args.minFitMilli } : {}),
         });
 
-        const lines: string[] = [
-          `@RUNE_CONTEXT 1`,
-          `// Read-Back Verdict: ${res.verdict}${res.answer !== null ? ` answer="${res.answer}"` : ''}${res.attributedSpeaker ? ` speaker="${res.attributedSpeaker}"` : ''}`,
-          `// Rule: ${res.receipt.decidingRule} | thresholdMilli=${res.receipt.thresholdMilli} | lmCalls=${res.lmCalls} | hash=${res.receipt.contentHash}`,
-        ];
-        if (res.receipt.matchedClaims.length > 0) {
-          lines.push('// Matched Facts:');
-          for (const m of res.receipt.matchedClaims) {
-            lines.push(`  - [${m.passageId}#s${m.sentenceNumber}]${m.speaker ? ` (${m.speaker})` : ''} "${m.quote}"`);
-          }
-        } else {
-          lines.push(`// Checked Passages (${res.receipt.checkedPassageIds.length}): ${res.receipt.checkedPassageIds.join(', ') || 'none'}`);
-          if (res.receipt.nearestRejected) {
-            const nr = res.receipt.nearestRejected;
-            lines.push(`// Nearest Rejected: [${nr.passageId}#s${nr.sentenceNumber}] reason=${nr.rejectionReason} "${nr.quote}"`);
-          }
-        }
-        return makeToolResult(lines.join('\n'), { ok: true, action: 'ask', ...res });
+        const askWorld = session.getWorld();
+        const askRevision =
+          (Number.isInteger(askWorld.tick) && askWorld.tick >= 0 ? askWorld.tick : 0) +
+          (Array.isArray(askWorld.changes) ? askWorld.changes.length : 0);
+        const askRolePerm = eff.role === 'creator'
+          ? 1000
+          : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800);
+        const askPayload: Record<string, unknown> = {
+          query: question,
+          verdict: res.verdict,
+          answer: res.answer,
+          attributedSpeaker: res.attributedSpeaker,
+          claims: res.receipt.matchedClaims.map((m) => ({ ...m })),
+          verdicts: [{
+            query: question,
+            verdict: res.verdict,
+            answer: res.answer,
+            decidingRule: res.receipt.decidingRule,
+          }],
+          contradictions: res.conflicts.map((cf) => ({ ...cf })),
+          narratorBindings: [],
+          gapCount: res.verdict === 'NOT STATED' || res.verdict === 'CONFLICTED' ? 1 : 0,
+          gapRef: null,
+          receiptHash: res.receipt.contentHash,
+          decidingRule: res.receipt.decidingRule,
+          ...(res.receipt.nearestRejected ? { nearestRejected: { ...res.receipt.nearestRejected } } : {}),
+        };
+        const askPkt = serializeMcpContextPacket({
+          packetType: 'reasoning',
+          epistemicAuthority: 'derived_receipt',
+          producer: 'odin_huginn',
+          contextRevision: askRevision,
+          boundaryState: 'open',
+          epistemicPermMilli: askRolePerm,
+          causalPermMilli: 1000,
+          queryTextArgs: [question],
+          maxTokens: 1600,
+          nodes: [],
+          edges: [],
+          passages: [],
+          sourceIds: res.receipt.checkedPassageIds,
+          customPayload: askPayload,
+        });
+        recordSessionEnvelopeDigest(session, askPkt.packetMeta.contentHash, askRevision);
+        return makeToolResult(askPkt.text, {
+          ok: true,
+          action: 'ask',
+          ...res,
+          tokensIn: askPkt.tokensIn,
+          tokensOut: askPkt.tokensOut,
+          estimatedTokens: askPkt.estimatedTokens,
+          maxTokens: askPkt.maxTokens,
+          truncated: askPkt.truncated,
+          packetMeta: askPkt.packetMeta,
+        });
       }
 
       if (action === 'lid') {
@@ -649,14 +690,71 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             true,
           );
         }
-        const text = [
-          '@RUNE_CONTEXT 1',
-          formattedLid.line,
-          `--- BOX [${offset}..${offset + slice.length} of ${fullBody.length} chars] ---`,
-          slice,
-          ...(hasMore ? [`// [Paged: pass offsetChars=${offset + slice.length} for next chunk]`] : []),
-        ].join('\n');
-        return makeToolResult(text, {
+        const openWorld = session.getWorld();
+        const openRevision =
+          (Number.isInteger(openWorld.tick) && openWorld.tick >= 0 ? openWorld.tick : 0) +
+          (Array.isArray(openWorld.changes) ? openWorld.changes.length : 0);
+        const openMask = applyHeimdallRoleMask(openWorld, card, eff.observer, eff.role);
+        if (!openMask) {
+          return makeToolResult(
+            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
+            { ok: false, action: 'open', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
+            true,
+          );
+        }
+        const openFacts: Record<string, string | number | boolean | null> = {};
+        if (openMask.card.fields && typeof openMask.card.fields === 'object') {
+          for (const [k, v] of Object.entries(openMask.card.fields)) {
+            if (v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+              openFacts[k] = v as string | number | boolean | null;
+            }
+          }
+        }
+        const focalOpenNode: LoreContextNode = {
+          id: openMask.card.nuid,
+          type: getCardCategoryLabel(openMask.card),
+          label: openMask.card.title,
+          canonicalFacts: openFacts,
+          tags: [...new Set((openMask.card.tags ?? []).filter((t): t is string => typeof t === 'string' && t.trim().length > 0))].sort(compareCodeUnit),
+          utilities: {},
+          zoom: 2,
+          ...(openMask.boundaryState !== 'open' || openMask.epistemicPermMilli !== 1000 || openMask.causalPermMilli !== 1000
+            ? {
+                boundary: {
+                  state: openMask.boundaryState,
+                  epistemicPermMilli: openMask.epistemicPermMilli,
+                  causalPermMilli: openMask.causalPermMilli,
+                  ...(openMask.summaryDigest !== undefined ? { summaryDigest: openMask.summaryDigest } : {}),
+                },
+              }
+            : {}),
+        };
+        const sourceTitleRaw = openMask.card.fields?.source_title;
+        const openMaxTokens = Math.max(512, Math.ceil(maxChars / 2) + 512);
+        const openPkt = serializeMcpContextPacket({
+          packetType: 'context',
+          epistemicAuthority: 'canon',
+          producer: 'odin_huginn',
+          contextRevision: openRevision,
+          boundaryState: openMask.boundaryState,
+          epistemicPermMilli: openMask.epistemicPermMilli,
+          causalPermMilli: openMask.causalPermMilli,
+          ...(openMask.summaryDigest !== undefined ? { summaryDigest: openMask.summaryDigest } : {}),
+          queryTextArgs: [args.entity],
+          maxTokens: openMaxTokens,
+          nodes: [focalOpenNode],
+          edges: [],
+          focalNodeId: openMask.card.nuid,
+          passages: [{
+            passageId: openMask.card.nuid,
+            sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
+            sourceStart: offset,
+            text: slice,
+          }],
+          focalTitle: openMask.card.title,
+        });
+        recordSessionEnvelopeDigest(session, openPkt.packetMeta.contentHash, openRevision);
+        return makeToolResult(openPkt.text, {
           ok: true,
           action: 'open',
           nuid: card.nuid,
@@ -667,6 +765,11 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           offsetChars: offset,
           hasMore,
           lid: formattedLid.lid,
+          tokensIn: openPkt.tokensIn,
+          tokensOut: openPkt.tokensOut,
+          estimatedTokens: openPkt.estimatedTokens,
+          maxTokens: openPkt.maxTokens,
+          packetMeta: openPkt.packetMeta,
         });
       }
 
@@ -689,12 +792,52 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
         const quoted = q.length >= 2 && q.startsWith('"') && q.endsWith('"');
         const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
-        const moreNote = allHits.length > hits.length ? ` (showing ${hits.length} of ${allHits.length}; pass limit= up to 200)` : '';
-        const text = [
-          `@RUNE_CONTEXT 1\n// Search "${q}" (${how}) -> ${hits.length} Lid(s)${moreNote} (pass action="open" for Box prose)`,
-          ...lids.map((l) => l.line),
-        ].join('\n');
-        return makeToolResult(text, {
+        const searchWorld = session.getWorld();
+        const searchRevision =
+          (Number.isInteger(searchWorld.tick) && searchWorld.tick >= 0 ? searchWorld.tick : 0) +
+          (Array.isArray(searchWorld.changes) ? searchWorld.changes.length : 0);
+        const searchRolePerm = eff.role === 'creator'
+          ? 1000
+          : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800);
+        const matchedNodes: LoreContextNode[] = [];
+        for (const c of hits) {
+          const masked = applyHeimdallRoleMask(searchWorld, c, eff.observer, eff.role);
+          if (!masked) continue;
+          matchedNodes.push({
+            id: masked.card.nuid,
+            type: getCardCategoryLabel(masked.card),
+            label: masked.card.title,
+            canonicalFacts: {},
+            tags: [...new Set((masked.card.tags ?? []).filter((t): t is string => typeof t === 'string' && t.trim().length > 0))].sort(compareCodeUnit),
+            utilities: {},
+            zoom: 1,
+          });
+        }
+        const searchPkt = serializeMcpContextPacket({
+          packetType: 'context',
+          epistemicAuthority: 'canon',
+          producer: 'odin_huginn',
+          contextRevision: searchRevision,
+          boundaryState: 'open',
+          epistemicPermMilli: searchRolePerm,
+          causalPermMilli: 1000,
+          queryTextArgs: [q],
+          maxTokens: 2400,
+          nodes: matchedNodes,
+          edges: [],
+          passages: [],
+          customPayload: {
+            count: hits.length,
+            how,
+            lids: lids.map((l) => l.lid),
+            match,
+            passages: [],
+            query: q,
+            totalMatches: allHits.length,
+          },
+        });
+        recordSessionEnvelopeDigest(session, searchPkt.packetMeta.contentHash, searchRevision);
+        return makeToolResult(searchPkt.text, {
           ok: true,
           action: 'search',
           query: q,
@@ -702,7 +845,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           count: hits.length,
           totalMatches: allHits.length,
           truncated: allHits.length > hits.length,
+          packetTruncated: searchPkt.truncated,
           lids: lids.map((l) => l.lid),
+          tokensIn: searchPkt.tokensIn,
+          tokensOut: searchPkt.tokensOut,
+          estimatedTokens: searchPkt.estimatedTokens,
+          maxTokens: searchPkt.maxTokens,
+          packetMeta: searchPkt.packetMeta,
         });
       }
 
@@ -1263,7 +1412,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 2. ODIN_MUNINN — Token-Budgeted @RUNE_CONTEXT 1 Horizon & Episodic Memory
   const muninnSchema = z.object({
     action: z
-      .enum(['context', 'recall', 'note', 'token_metrics', 'realize', 'stage_proposal'])
+      .enum(['context', 'recall', 'note', 'token_metrics', 'realize', 'stage_proposal', 'list_proposals'])
       .default('context')
       .describe('Compile @RUNE_CONTEXT 1, recall/note memory, measure compression, or realize grounded EvidencePacket.'),
     focalEntity: z.string().optional().describe('Focal card title or NUID for @RUNE_CONTEXT 1 assembly or focal token_metrics.'),
@@ -1305,11 +1454,52 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           { query: args.query },
         );
         const list = Array.isArray(memories) ? memories.slice(0, 15) : [];
-        const lines = list.map((m) => `- [tick=${m.tick} sal=${m.salience}] ${m.summary}`);
-        return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Muninn episodic recall (${list.length})\n${lines.join('\n') || '// none'}`,
-          { ok: true, action: 'recall', count: list.length, memories: list },
-        );
+        const recallWorld = session.getWorld();
+        const recallRevision =
+          (Number.isInteger(recallWorld.tick) && recallWorld.tick >= 0 ? recallWorld.tick : 0) +
+          (Array.isArray(recallWorld.changes) ? recallWorld.changes.length : 0);
+        const recallRolePerm = eff.role === 'creator'
+          ? 1000
+          : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800);
+        const memoryReferences: LoreMemoryReference[] = list.map((m, idx) => ({
+          id: `mem:${m.tick}:${idx}`,
+          summary: String(m.summary ?? ''),
+          sourceEventIds: [`tick:${m.tick}`],
+          provenance: 'odin_muninn:episodic',
+        }));
+        const recallPkt = serializeMcpContextPacket({
+          packetType: 'context',
+          epistemicAuthority: 'canon',
+          producer: 'odin_muninn',
+          contextRevision: recallRevision,
+          boundaryState: 'open',
+          epistemicPermMilli: recallRolePerm,
+          causalPermMilli: 1000,
+          queryTextArgs: [args.query],
+          maxTokens: args.maxTokens ?? 1200,
+          nodes: [],
+          edges: [],
+          passages: [],
+          memoryReferences,
+          customPayload: {
+            memories: list,
+            passages: [],
+            ...(args.query ? { query: args.query } : {}),
+          },
+        });
+        recordSessionEnvelopeDigest(session, recallPkt.packetMeta.contentHash, recallRevision);
+        return makeToolResult(recallPkt.text, {
+          ok: true,
+          action: 'recall',
+          count: list.length,
+          memories: list,
+          tokensIn: recallPkt.tokensIn,
+          tokensOut: recallPkt.tokensOut,
+          estimatedTokens: recallPkt.estimatedTokens,
+          maxTokens: recallPkt.maxTokens,
+          truncated: recallPkt.truncated,
+          packetMeta: recallPkt.packetMeta,
+        });
       }
 
       if (args.action === 'note') {
@@ -1435,6 +1625,34 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
       const scopeKey = `${eff.observer}|${eff.role}|${askedFocal}|${question}`;
 
+      const shadowQueuePath = path.join(session.getWorkspacePaths().dir, PROPOSAL_SHADOW_SIDECAR_FILENAME);
+
+      if (args.action === 'list_proposals') {
+        const listed = listStagedProposals(session, {
+          shadowQueuePath,
+          readOnly: session.security.readOnly,
+          contextRevision,
+          maxTokens,
+          role: eff.role,
+        });
+        return makeToolResult(listed.text, {
+          ok: true,
+          action: 'list_proposals',
+          proposals: listed.proposals,
+          queuedCount: listed.queuedCount,
+          stagingPersistence: listed.stagingPersistence,
+          ...(listed.stagingFile ? { stagingFile: listed.stagingFile } : {}),
+          stagingCap: 32,
+          commitOpsCount: 0,
+          tokensIn: listed.tokensIn,
+          tokensOut: listed.tokensOut,
+          estimatedTokens: listed.estimatedTokens,
+          maxTokens: listed.maxTokens,
+          truncated: listed.truncated,
+          packetMeta: listed.packetMeta,
+        });
+      }
+
       if (args.action === 'stage_proposal') {
         const res = evaluateAndStageProposal(session, world, {
           observer: eff.observer,
@@ -1443,6 +1661,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           rawProposal: args.proposal,
           maxTokens,
           readCardBoxContent: (c) => session.readCardBoxContent(c),
+          shadowQueuePath,
+          readOnly: session.security.readOnly,
         });
         return makeToolResult(
           res.text,
@@ -1451,7 +1671,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             action: 'stage_proposal',
             status: res.status,
             stagedInShadow: res.stagedInShadow,
-            stagingPersistence: 'session_memory_only',
+            stagingPersistence: res.stagingPersistence,
+            ...(res.stagingFile ? { stagingFile: res.stagingFile } : {}),
+            queuedCount: res.queuedCount,
             stagingCap: 32,
             commitOpsCount: 0,
             rejectReasons: res.rejectReasons,

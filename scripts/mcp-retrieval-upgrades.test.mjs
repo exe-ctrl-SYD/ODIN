@@ -1400,7 +1400,8 @@ test('Pre-Merge Polish Fixes 1-6: compact @PACKET_META, sentence prefix trim, co
     assert.equal(textPropRes.structuredContent.ok, true);
     assert.equal(textPropRes.structuredContent.stagedInShadow, true);
     assert.equal(textPropRes.structuredContent.commitOpsCount, 0);
-    assert.equal(textPropRes.structuredContent.stagingPersistence, 'session_memory_only');
+    assert.equal(textPropRes.structuredContent.stagingPersistence, 'disk_shadow_sidecar');
+    assert.equal(textPropRes.structuredContent.stagingFile, 'odin-proposal-shadow-queue.json');
     assert.equal(textPropRes.structuredContent.stagingCap, 32);
 
     const badTextProp = await callTool(mcp, 'odin_muninn', {
@@ -1436,4 +1437,225 @@ test('Pre-Merge Polish Fixes 1-6: compact @PACKET_META, sentence prefix trim, co
     session.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('M4 shared @RUNE_CONTEXT envelope for huginn ask/search/open & muninn recall + persistent non-canon proposal shadow queue', async () => {
+  const dir = makeTempDir('odin-m4-');
+  let hashBeforeQueue = '';
+  let firstDigest = '';
+
+  const s1 = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const m1 = createOdinMcpServer(s1);
+  try {
+    const engine = s1.getEngine();
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-HARBOR',
+        title: 'Harbor Watch Log',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'harbor.md', source_start: 0 },
+        content: 'Elena locked the east harbor gate at 09:00. '.repeat(12),
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-ELENA',
+        title: 'Elena',
+        sig: 'CHA',
+        type: 'CHA',
+        content: 'Harbor watch officer.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-GATE',
+        title: 'East Harbor Gate',
+        sig: 'LOC',
+        type: 'LOC',
+        content: 'Heavy iron gate at the east harbor pier.',
+      },
+    });
+    // Episodic memory note for recall envelope check
+    await callTool(m1, 'odin_muninn', {
+      action: 'note',
+      summary: 'Elena checked the east harbor gate latch.',
+      focalEntity: 'ENT-GATE',
+      salience: 800,
+    }, 1);
+    s1.persistVault();
+    hashBeforeQueue = computeExtendedWorkspaceContentHash(dir).hash;
+
+    // 1. odin_huginn ask -> valid Reasoning @RUNE_CONTEXT 1 envelope
+    const askRes = await callTool(m1, 'odin_huginn', {
+      action: 'ask',
+      query: 'Who locked the east harbor gate?',
+    }, 2);
+    const askTxt = askRes.content[0].text;
+    assert.equal(askRes.structuredContent.ok, true);
+    assert.equal(askRes.structuredContent.verdict, 'STATED');
+    assert.equal(askRes.structuredContent.answer, 'Elena');
+    assert.equal(askRes.structuredContent.packetMeta.packetType, 'reasoning');
+    assert.equal(askRes.structuredContent.packetMeta.epistemicAuthority, 'derived_receipt');
+    assert.equal(askRes.structuredContent.packetMeta.canonMutationAllowed, false);
+    const askParsed = parseRuneContext(askTxt);
+    assert.equal(askParsed.valid, true, JSON.stringify(askParsed.diagnostics));
+    assert.equal(serializeRuneContext(askParsed.document, { header: '@RUNE_CONTEXT' }), askTxt);
+
+    // 2. odin_huginn search -> valid Context @RUNE_CONTEXT 1 envelope
+    const searchRes = await callTool(m1, 'odin_huginn', {
+      action: 'search',
+      query: 'east harbor gate',
+    }, 3);
+    const searchTxt = searchRes.content[0].text;
+    assert.equal(searchRes.structuredContent.ok, true);
+    assert.ok(searchRes.structuredContent.count >= 1);
+    assert.equal(searchRes.structuredContent.packetMeta.packetType, 'context');
+    const searchParsed = parseRuneContext(searchTxt);
+    assert.equal(searchParsed.valid, true, JSON.stringify(searchParsed.diagnostics));
+    assert.equal(serializeRuneContext(searchParsed.document, { header: '@RUNE_CONTEXT' }), searchTxt);
+
+    // 3. odin_huginn open (paged) -> valid Context @RUNE_CONTEXT 1 envelope preserving offset/hasMore
+    const openRes = await callTool(m1, 'odin_huginn', {
+      action: 'open',
+      entity: 'PSG-HARBOR',
+      maxChars: 160,
+      offsetChars: 0,
+    }, 4);
+    const openTxt = openRes.content[0].text;
+    assert.equal(openRes.structuredContent.ok, true);
+    assert.equal(openRes.structuredContent.hasMore, true);
+    assert.equal(openRes.structuredContent.offsetChars, 0);
+    assert.equal(openRes.structuredContent.content.length, 160);
+    const openParsed = parseRuneContext(openTxt);
+    assert.equal(openParsed.valid, true, JSON.stringify(openParsed.diagnostics));
+    assert.equal(serializeRuneContext(openParsed.document, { header: '@RUNE_CONTEXT' }), openTxt);
+
+    // 4. odin_muninn recall -> valid Context @RUNE_CONTEXT 1 envelope with @MEMORY_REFERENCES
+    const recallRes = await callTool(m1, 'odin_muninn', {
+      action: 'recall',
+      query: 'harbor gate',
+    }, 5);
+    const recallTxt = recallRes.content[0].text;
+    assert.equal(recallRes.structuredContent.ok, true);
+    assert.ok(recallRes.structuredContent.count >= 1);
+    assert.ok(recallTxt.includes('@MEMORY_REFERENCES '));
+    const recallParsed = parseRuneContext(recallTxt);
+    assert.equal(recallParsed.valid, true, JSON.stringify(recallParsed.diagnostics));
+    assert.equal(serializeRuneContext(recallParsed.document, { header: '@RUNE_CONTEXT' }), recallTxt);
+    firstDigest = recallRes.structuredContent.packetMeta.contentHash;
+
+    // 5. Stage 35 proposals -> persists atomically to non-canon sidecar, caps at 32, zero G7 hash drift
+    for (let i = 0; i < 35; i += 1) {
+      const pRes = await callTool(m1, 'odin_muninn', {
+        action: 'stage_proposal',
+        proposal: {
+          origin: 'agent:m4',
+          parentEnvelopeDigest: firstDigest,
+          targetScope: 'ENT-GATE',
+          candidates: [{ id: `m4-${i}`, targetNuid: 'ENT-GATE', claim: `Observation ${i}.`, evidenceRefs: ['PSG-HARBOR'] }],
+          riskFlags: [],
+        },
+        maxTokens: 1200,
+      }, 100 + i);
+      assert.equal(pRes.structuredContent.ok, true);
+      assert.equal(pRes.structuredContent.stagingPersistence, 'disk_shadow_sidecar');
+      assert.equal(pRes.structuredContent.commitOpsCount, 0);
+    }
+    const queueFile = path.join(dir, 'odin-proposal-shadow-queue.json');
+    assert.equal(fs.existsSync(queueFile), true, 'Sidecar file must exist on disk');
+    assert.equal(
+      computeExtendedWorkspaceContentHash(dir).hash,
+      hashBeforeQueue,
+      'M4 reads and proposal sidecar staging must NOT change canon or G7 extended content hash',
+    );
+  } finally {
+    s1.close();
+  }
+
+  // 6. Restart session -> list_proposals hydrates last 32 entries from disk sidecar cleanly
+  const s2 = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const m2 = createOdinMcpServer(s2);
+  try {
+    const listRes = await callTool(m2, 'odin_muninn', {
+      action: 'list_proposals',
+      maxTokens: 16384,
+    }, 1);
+    const lSc = listRes.structuredContent;
+    assert.equal(lSc.ok, true);
+    assert.equal(lSc.queuedCount, 32, 'Sidecar queue must be capped at 32 entries');
+    assert.equal(lSc.stagingPersistence, 'disk_shadow_sidecar');
+    assert.equal(lSc.commitOpsCount, 0);
+    assert.equal(lSc.proposals[0].candidates[0].id, 'm4-3', 'Oldest 3 entries must have been evicted');
+    assert.equal(lSc.proposals[31].candidates[0].id, 'm4-34', 'Newest entry must be preserved across restart');
+    assert.equal(parseRuneContext(listRes.content[0].text).valid, true);
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBeforeQueue);
+  } finally {
+    s2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M4 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for ask, search, open, recall & list_proposals', () => {
+  const childScript = `
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/mcp/dist/index.js')).href)};
+    import { parseRuneContext } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-m4-loc-'));
+    const session = createHeadlessOdinSession({
+      dataRootDir: dir,
+      skipLockfile: true,
+      security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+    });
+    const mcp = createOdinMcpServer(session);
+    try {
+      const engine = session.getEngine();
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'ENT-I', title: 'Beacon I', sig: 'FAC', type: 'FAC', content: 'Beacon I active.' } });
+      engine.commands.card.create({ actor: 'creator:t', mode: 'discovery', card: { nuid: 'PSG-i', title: 'Log i', sig: 'SEC', type: 'SEC', tags: ['yggdrasil-passage'], fields: { source_title: 'beacon.md', source_start: 0 }, content: 'Beacon I locked the gate at 09:00.' } });
+      await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'note', summary: 'Checked Beacon I.', focalEntity: 'ENT-I', salience: 700 } } });
+      const ask = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'odin_huginn', arguments: { action: 'ask', query: 'Who locked the gate?' } } });
+      const search = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'odin_huginn', arguments: { action: 'search', query: 'Beacon' } } });
+      const open = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'odin_huginn', arguments: { action: 'open', entity: 'PSG-i', maxChars: 128 } } });
+      const recall = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'recall', query: 'Beacon' } } });
+      const list = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'odin_muninn', arguments: { action: 'list_proposals' } } });
+      for (const [k, r] of [['ask', ask], ['search', search], ['open', open], ['recall', recall], ['list', list]]) {
+        if (!parseRuneContext(r.result.content[0].text).valid) throw new Error('invalid ' + k);
+      }
+      process.stdout.write(JSON.stringify({
+        ask: ask.result.content[0].text,
+        search: search.result.content[0].text,
+        open: open.result.content[0].text,
+        recall: recall.result.content[0].text,
+        list: list.result.content[0].text,
+      }));
+    } finally {
+      session.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  `;
+  const envC = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+  delete envC.LANGUAGE;
+  const envTr = { ...process.env, LC_ALL: 'tr_TR.UTF-8', LANG: 'tr_TR.UTF-8' };
+  delete envTr.LANGUAGE;
+  const outC = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envC, encoding: 'utf8' });
+  const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
+  assert.equal(outC, outTr, 'M4 envelopes must be byte-identical across C and tr_TR.UTF-8');
 });

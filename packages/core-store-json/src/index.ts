@@ -4470,6 +4470,14 @@ export {
   saveNarratorReadingSidecar,
 } from './narratorReadingSidecar.js';
 
+export {
+  MAX_PROPOSAL_SHADOW_ENTRIES,
+  PROPOSAL_SHADOW_SIDECAR_FILENAME,
+  loadProposalShadowSidecar,
+  saveProposalShadowSidecar,
+} from './proposalShadowSidecar.js';
+export type { ProposalShadowQueueSnapshot } from './proposalShadowSidecar.js';
+
 export { computeExtendedWorkspaceContentHash } from './extendedContentHash.js';
 export type {
   ExtendedContentHashOptions,

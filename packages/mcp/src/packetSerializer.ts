@@ -3,6 +3,11 @@
 // @intent: Single shared serializer for MCP read/context tools emitting valid, byte-identically round-trippable @RUNE_CONTEXT 1 packets with @PACKET_META and @PACKET_PAYLOAD under a hard tokensOut <= maxTokens and chars <= maxTokens * 4 budget.
 
 import {
+  PROPOSAL_SHADOW_SIDECAR_FILENAME,
+  loadProposalShadowSidecar,
+  saveProposalShadowSidecar,
+} from '@workspace/core-store-json';
+import {
   LORE_CONTEXT_VERSION,
   NEUTRAL_TEST_WORD_TABLES,
   checkClaimContradictions,
@@ -19,6 +24,7 @@ import {
   type LoreContextDocument,
   type LoreContextEdge,
   type LoreContextNode,
+  type LoreMemoryReference,
   type LoreShadowBlock,
   type ObserverRole,
   type PacketType,
@@ -51,6 +57,7 @@ export interface McpPacketBuildInput {
   readonly customPayload?: Readonly<Record<string, unknown>>;
   readonly sourceIds?: readonly string[];
   readonly shadowBlock?: LoreShadowBlock;
+  readonly memoryReferences?: readonly LoreMemoryReference[];
 }
 
 export interface SessionPacketState {
@@ -58,6 +65,7 @@ export interface SessionPacketState {
   snapshots: Map<string, LoreContextDocument>;
   validEnvelopeDigests: Map<string, number>;
   shadowProposals: Array<Readonly<Record<string, unknown>>>;
+  shadowHydrated: boolean;
 }
 
 const MAX_SHOWN_ZOOM2 = 256;
@@ -75,10 +83,26 @@ export function getSessionPacketState(session: object): SessionPacketState {
       snapshots: new Map(),
       validEnvelopeDigests: new Map(),
       shadowProposals: [],
+      shadowHydrated: false,
     };
     sessionPacketStates.set(session, state);
   }
   return state;
+}
+
+export function hydrateSessionShadowProposals(
+  session: object,
+  shadowQueuePath?: string,
+): ReadonlyArray<Readonly<Record<string, unknown>>> {
+  const state = getSessionPacketState(session);
+  if (!state.shadowHydrated && shadowQueuePath) {
+    state.shadowHydrated = true;
+    const loaded = loadProposalShadowSidecar(shadowQueuePath);
+    if (loaded && loaded.entries.length > 0) {
+      state.shadowProposals = [...loaded.entries].slice(-MAX_SHADOW_PROPOSALS);
+    }
+  }
+  return state.shadowProposals;
 }
 
 export function setCappedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -556,7 +580,7 @@ function settleCandidate(
       edges: safeEdges,
       simulationState: null,
       activeEvent: null,
-      memoryReferences: [],
+      memoryReferences: input.memoryReferences ?? [],
       ...(input.shadowBlock ? { shadowBlock: input.shadowBlock } : {}),
       packetMeta: meta,
       ...(payload ? { packetPayload: payload } : {}),
@@ -946,6 +970,9 @@ export interface ProposalStageResult {
   readonly ok: boolean;
   readonly status: 'rejected' | 'staged' | 'quarantined';
   readonly stagedInShadow: boolean;
+  readonly stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only';
+  readonly stagingFile?: string;
+  readonly queuedCount: number;
   readonly commitOpsCount: 0;
   readonly rejectReasons: readonly string[];
   readonly quarantineReasons: readonly string[];
@@ -960,9 +987,9 @@ export interface ProposalStageResult {
 
 /**
  * Stateless 3-tier immune gate for two-way Proposal packets:
- *  Tier 1: Hard reject BEFORE shadowBlock (missing/spoofed origin, missing/stale digest, nonexistent/sealed passage ref).
+ *  Tier 1: Hard reject BEFORE shadowBlock (missing/spoofed origin, missing/stale digest, nonexistent/sealed passage/target ref).
  *  Tier 2: Quarantine IN shadowBlock (contested claim, uncited [TBD] fill, exceeds epistemicPermMilli).
- *  Tier 3: Zero auto-commit (commitOpsCount === 0; ephemeral session storage only).
+ *  Tier 3: Zero auto-commit (commitOpsCount === 0; persisted only to non-canon sidecar odin-proposal-shadow-queue.json when writable).
  */
 export function evaluateAndStageProposal(
   session: object,
@@ -974,9 +1001,14 @@ export function evaluateAndStageProposal(
     readonly rawProposal: string | Readonly<Record<string, unknown>> | undefined;
     readonly maxTokens: number;
     readonly readCardBoxContent: (card: CoreCardRecord) => string;
+    readonly shadowQueuePath?: string;
+    readonly readOnly?: boolean;
   },
 ): ProposalStageResult {
   const maxTokens = Math.max(64, Math.trunc(opts.maxTokens));
+  const state = getSessionPacketState(session);
+  hydrateSessionShadowProposals(session, opts.shadowQueuePath);
+  const canPersistDisk = Boolean(opts.shadowQueuePath && !opts.readOnly);
   let raw: Readonly<Record<string, unknown>> = {};
   if (typeof opts.rawProposal === 'string') {
     const parsed = parseRuneContext(opts.rawProposal);
@@ -995,6 +1027,9 @@ export function evaluateAndStageProposal(
         ok: false,
         status: 'rejected',
         stagedInShadow: false,
+        stagingPersistence: canPersistDisk ? 'disk_shadow_sidecar' : 'session_memory_only',
+        ...(canPersistDisk ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+        queuedCount: state.shadowProposals.length,
         commitOpsCount: 0,
         rejectReasons: reasons,
         quarantineReasons: [],
@@ -1026,7 +1061,6 @@ export function evaluateAndStageProposal(
     rejectReasons.push('spoofed_origin_creator_odin');
   }
 
-  const state = getSessionPacketState(session);
   if (!parentEnvelopeDigest) {
     rejectReasons.push('missing_parent_envelope_digest');
   } else {
@@ -1099,6 +1133,9 @@ export function evaluateAndStageProposal(
       ok: false,
       status: 'rejected',
       stagedInShadow: false,
+      stagingPersistence: canPersistDisk ? 'disk_shadow_sidecar' : 'session_memory_only',
+      ...(canPersistDisk ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+      queuedCount: state.shadowProposals.length,
       commitOpsCount: 0,
       rejectReasons,
       quarantineReasons: [],
@@ -1186,7 +1223,28 @@ export function evaluateAndStageProposal(
   const dedupQuarantine = [...new Set(quarantineReasons)].sort(compareCodeUnit);
   const status: 'staged' | 'quarantined' = dedupQuarantine.length > 0 ? 'quarantined' : 'staged';
 
-  // Tier 3: Zero auto-commit — stage ONLY in ephemeral session shadowProposals
+  // Tier 3: Zero auto-commit — stage ONLY in non-canon shadowProposals (+ atomic sidecar when writable)
+  appendCappedShadowProposal(state, {
+    candidates,
+    commitOpsCount: 0,
+    origin,
+    parentEnvelopeDigest,
+    quarantineReasons: dedupQuarantine,
+    riskFlags,
+    status,
+    targetScope,
+  });
+
+  let stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only' = 'session_memory_only';
+  if (canPersistDisk && opts.shadowQueuePath) {
+    try {
+      saveProposalShadowSidecar(opts.shadowQueuePath, state.shadowProposals);
+      stagingPersistence = 'disk_shadow_sidecar';
+    } catch {
+      stagingPersistence = 'session_memory_only';
+    }
+  }
+
   const shadowPayload: Record<string, unknown> = {
     candidates,
     commitOpsCount: 0,
@@ -1197,21 +1255,24 @@ export function evaluateAndStageProposal(
     status,
     targetScope,
   };
+  const persistenceLabel = stagingPersistence === 'disk_shadow_sidecar'
+    ? `disk_shadow_sidecar (${PROPOSAL_SHADOW_SIDECAR_FILENAME}, cap ${MAX_SHADOW_PROPOSALS})`
+    : `session-memory shadowBlock (cap ${MAX_SHADOW_PROPOSALS})`;
   const shadowBlock: LoreShadowBlock = {
     purpose: 'proposal_staging',
     systemNote: status === 'quarantined'
-      ? 'Quarantined in session-memory shadowBlock (cap 32, non-persistent across restarts); commitOpsCount=0.'
-      : 'Staged in session-memory shadowBlock (cap 32, non-persistent across restarts); commitOpsCount=0.',
+      ? `Quarantined in ${persistenceLabel}; commitOpsCount=0.`
+      : `Staged in ${persistenceLabel}; commitOpsCount=0.`,
     fields: {
       commitOpsCount: '0',
       origin,
       parentEnvelopeDigest,
       quarantineCount: String(dedupQuarantine.length),
+      stagingPersistence,
       status,
       targetScope,
     },
   };
-  appendCappedShadowProposal(state, shadowPayload);
 
   const sourceIds = [...new Set(candidates.flatMap((c) => c.evidenceRefs))].sort(compareCodeUnit);
   const pkt = serializeMcpContextPacket({
@@ -1236,6 +1297,9 @@ export function evaluateAndStageProposal(
     ok: true,
     status,
     stagedInShadow: true,
+    stagingPersistence,
+    ...(stagingPersistence === 'disk_shadow_sidecar' ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+    queuedCount: state.shadowProposals.length,
     commitOpsCount: 0,
     rejectReasons: [],
     quarantineReasons: dedupQuarantine,
@@ -1246,6 +1310,59 @@ export function evaluateAndStageProposal(
     estimatedTokens: pkt.estimatedTokens,
     maxTokens: pkt.maxTokens,
     truncated: pkt.truncated,
+  };
+}
+
+/**
+ * Read-only listing of staged/quarantined Proposal shadow entries wrapped in @RUNE_CONTEXT 1.
+ * Hydrates from the non-canon sidecar once per session so staged reviews survive restarts.
+ */
+export function listStagedProposals(
+  session: object,
+  opts: {
+    readonly shadowQueuePath?: string;
+    readonly readOnly?: boolean;
+    readonly contextRevision: number;
+    readonly maxTokens: number;
+    readonly role: ObserverRole;
+  },
+): McpPacketBuildResult & {
+  readonly proposals: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly queuedCount: number;
+  readonly stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only';
+  readonly stagingFile?: string;
+} {
+  const proposals = hydrateSessionShadowProposals(session, opts.shadowQueuePath);
+  const stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only' =
+    opts.shadowQueuePath && !opts.readOnly ? 'disk_shadow_sidecar' : 'session_memory_only';
+  const pkt = serializeMcpContextPacket({
+    packetType: 'context',
+    epistemicAuthority: 'canon',
+    producer: 'odin_muninn',
+    contextRevision: opts.contextRevision,
+    boundaryState: 'open',
+    epistemicPermMilli: roleCeilingEpistemicPerm(opts.role),
+    causalPermMilli: 0,
+    queryTextArgs: [],
+    maxTokens: Math.max(64, Math.trunc(opts.maxTokens)),
+    nodes: [],
+    edges: [],
+    passages: [],
+    customPayload: {
+      commitOpsCount: 0,
+      passages: [],
+      proposals,
+      queuedCount: proposals.length,
+      stagingCap: MAX_SHADOW_PROPOSALS,
+      stagingPersistence,
+    },
+  });
+  return {
+    ...pkt,
+    proposals,
+    queuedCount: proposals.length,
+    stagingPersistence,
+    ...(opts.shadowQueuePath ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
   };
 }
 
