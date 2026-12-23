@@ -33,6 +33,7 @@ import { stepTask } from '../../taskRunner.mjs';
 import {
   allocateNextNuid,
   ensureBeliefLedger,
+  ensureNarratorReadingStore,
   findCardByRef,
   getWorkspaceBodyBlobStore,
   loadWorkspaceIntoSession,
@@ -87,6 +88,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     getYmirOrgan: () => rt.state.ymirOrgan,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => ensureBeliefLedger(),
+    getNarratorReadingStore: () => ensureNarratorReadingStore(),
     getMountedCartridges: () => rt.state.mountedCartridges,
     getActiveWorkspaceId: () => rt.activeWorkspaceId || 'default',
     getWorkspacePaths: () => getActiveWorkspacePaths(),

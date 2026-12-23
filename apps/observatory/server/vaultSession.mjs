@@ -7,17 +7,20 @@ import {
   CartridgeConsole,
   ColanderPager,
   FRACTAL_WORKSPACE_TEMPLATES,
+  NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
   VaultDeltaOverlay,
   appendCortexAuditEventsJsonl,
   appendVaultWalDelta,
   createMountedCartridgeIndex,
+  loadNarratorReadingSidecar,
   loadOrganControlState,
   loadSituationalCortexSnapshot,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
   resolveWorkspacePaths,
+  saveNarratorReadingSidecar,
   saveOrganControlState,
   saveSituationalCortexSnapshot,
   saveWorkspaceManifest,
@@ -33,6 +36,7 @@ import {
   EchoStateReservoir,
   ExtrapolationPredictionLedger,
   FactArena,
+  NarratorReadingStore,
   FactStatus,
   InMemoryJournalStore,
   NexusRegistry,
@@ -716,6 +720,13 @@ export function ensureBeliefLedger() {
   return rt.state.beliefLedger;
 }
 
+export function ensureNarratorReadingStore() {
+  if (!rt.state.narratorReadingStore) {
+    rt.state.narratorReadingStore = new NarratorReadingStore();
+  }
+  return rt.state.narratorReadingStore;
+}
+
 export function collectCardBeliefSummary(card) {
   if (!card) return null;
   const ledger = ensureBeliefLedger();
@@ -1054,6 +1065,12 @@ export function persistPersonalVault() {
         echoCooling: rt.state.echoCooling ? rt.state.echoCooling.getSnapshot() : null,
         behavioralControl: rt.state.behavioralControlState ?? null,
       });
+    }
+    if (wsPaths.dir && rt.state.narratorReadingStore) {
+      const narratorPath = path.join(wsPaths.dir, NARRATOR_READINGS_SIDECAR_FILENAME);
+      if (rt.state.narratorReadingStore.size > 0 || fs.existsSync(narratorPath)) {
+        saveNarratorReadingSidecar(narratorPath, rt.state.narratorReadingStore.exportSnapshot());
+      }
     }
   } catch {
     // non-fatal
@@ -1570,6 +1587,19 @@ export function loadWorkspaceIntoSession(workspaceId) {
       }
       if (savedOrgans.behavioralControl) {
         rt.state.behavioralControlState = savedOrgans.behavioralControl;
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    rt.state.narratorReadingStore = new NarratorReadingStore();
+    if (wsPaths.dir) {
+      const narratorPath = path.join(wsPaths.dir, NARRATOR_READINGS_SIDECAR_FILENAME);
+      const savedNarrators = loadNarratorReadingSidecar(narratorPath);
+      if (savedNarrators) {
+        rt.state.narratorReadingStore.restoreSnapshot(savedNarrators);
       }
     }
   } catch {

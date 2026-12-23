@@ -12,6 +12,10 @@ import {
   type NarratorHypothesisLink,
   type NarratorReading,
 } from '@workspace/core';
+import {
+  loadNarratorReadingSidecar,
+  saveNarratorReadingSidecar,
+} from '@workspace/core-store-json';
 import type { TextacyExtractedEntity, TextacyProseAnalysis, TextacySVOTriple } from '@workspace/linguistics';
 
 const fallbackNarratorStores = new WeakMap<CoreWorldState, NarratorReadingStore>();
@@ -166,6 +170,7 @@ export interface IngestPassageDeps {
   analysis: TextacyProseAnalysis;
   rootNuid: string;
   narratorStore?: NarratorReadingStore;
+  narratorSidecarPath?: string;
   findCard(title: string): CoreCardRecord | null;
   allocateNuid(title: string, sig?: string): string;
   inferSig(title: string, explicitSig?: string): string;
@@ -579,6 +584,14 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   const sentenceOneDef = sentences[0] ? extractSentenceOneDefinition(sentences[0]) : null;
 
   const narratorStore = getWorldNarratorStore(deps.world, deps.narratorStore);
+  if (deps.narratorSidecarPath && !deps.narratorStore && narratorStore.size === 0) {
+    try {
+      const saved = loadNarratorReadingSidecar(deps.narratorSidecarPath);
+      if (saved) narratorStore.restoreSnapshot(saved);
+    } catch {
+      // non-fatal sidecar load failure
+    }
+  }
   const priorReading = narratorStore.getActive(sourceTitle);
   const prior = priorReading?.boundName ?? null;
   const knownEntityNames: string[] = [];
@@ -594,7 +607,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       sourceSetId: sourceTitle,
       knownEntities: knownEntityNames,
       priorReading,
-      sequence: narratorStore.list(sourceTitle).length + 1,
+      sequence: narratorStore.nextSequence(sourceTitle),
       batchId: deps.batchId,
     },
   );
@@ -690,6 +703,13 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     };
   }
   narratorStore.record(reading);
+  if (deps.narratorSidecarPath) {
+    try {
+      saveNarratorReadingSidecar(deps.narratorSidecarPath, narratorStore.exportSnapshot());
+    } catch {
+      // non-fatal sidecar save failure
+    }
+  }
 
   const passageTitle = uniqueTitle(deps.findCard, sourceTitle);
   const passageSig = 'DOC';

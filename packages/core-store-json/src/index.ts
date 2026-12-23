@@ -4463,3 +4463,9 @@ export {
   saveOrganControlState,
 } from './organStateStore.js';
 export type { PersistedOrganControlState } from './organStateStore.js';
+
+export {
+  NARRATOR_READINGS_SIDECAR_FILENAME,
+  loadNarratorReadingSidecar,
+  saveNarratorReadingSidecar,
+} from './narratorReadingSidecar.js';

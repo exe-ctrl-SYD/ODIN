@@ -5,13 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CardBodyBlobStore,
+  NARRATOR_READINGS_SIDECAR_FILENAME,
   createMountedCartridgeIndex,
+  loadNarratorReadingSidecar,
   loadOrganControlState,
   loadSituationalCortexSnapshot,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
   loadYggdrasilLexiconFromDisk,
   resolveWorkspacePaths,
+  saveNarratorReadingSidecar,
   saveOrganControlState,
   saveSituationalCortexSnapshot,
   saveWorkspaceManifest,
@@ -195,6 +198,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
   let narratorReadingStore = new NarratorReadingStore();
   const organStatePath = () => path.join(wsPaths.dir, 'odin-organ-state.json');
+  const narratorSidecarPath = () => path.join(wsPaths.dir, NARRATOR_READINGS_SIDECAR_FILENAME);
   let echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
   let behavioralControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
   const crucible = new OdinInwardCrucible({
@@ -292,6 +296,14 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
     beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
     narratorReadingStore = new NarratorReadingStore();
+    try {
+      const savedNarrators = loadNarratorReadingSidecar(narratorSidecarPath());
+      if (savedNarrators) {
+        narratorReadingStore.restoreSnapshot(savedNarrators);
+      }
+    } catch {
+      // non-fatal
+    }
 
     try {
       if (fs.existsSync(wsPaths.cortexPath)) {
@@ -418,6 +430,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       echoCooling: echoCooling.getSnapshot(),
       behavioralControl: behavioralControlState,
     });
+    if (narratorReadingStore.size > 0 || fs.existsSync(narratorSidecarPath())) {
+      saveNarratorReadingSidecar(narratorSidecarPath(), narratorReadingStore.exportSnapshot());
+    }
     manifest = { ...manifest, updatedAt: new Date().toISOString() };
     saveWorkspaceManifest(wsPaths.manifestPath, manifest);
   }

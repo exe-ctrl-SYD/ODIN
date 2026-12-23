@@ -379,3 +379,143 @@ test('R2 narrator binding is byte-identical across C and tr_TR.UTF-8 locales', (
   assert.equal(outTr.locale, 'tr-TR');
   assert.deepEqual(outTr.reading, outC.reading);
 });
+
+test('R2 Pre-R3 regression (Bug #3): monotonic readingId sequence never reuses or overwrites after undo', async () => {
+  // 1. Direct NarratorReadingStore + bindNarratorIdentity check
+  const store = new NarratorReadingStore();
+  const r1 = bindNarratorIdentity([{ passageId: 'P1', text: 'I am Elena.' }], {
+    sourceSetId: 'seq-source',
+    readingStore: store,
+    batchId: 'b1',
+  });
+  store.record(r1);
+  const r2 = bindNarratorIdentity([{ passageId: 'P2', text: 'I checked the valve.' }], {
+    sourceSetId: 'seq-source',
+    readingStore: store,
+    batchId: 'b2',
+  });
+  store.record(r2);
+  const r3 = bindNarratorIdentity([{ passageId: 'P3', text: 'I closed the hatch.' }], {
+    sourceSetId: 'seq-source',
+    readingStore: store,
+    batchId: 'b3',
+  });
+  store.record(r3);
+
+  assert.equal(r1.readingId, 'narr:seq-source:1');
+  assert.equal(r2.readingId, 'narr:seq-source:2');
+  assert.equal(r3.readingId, 'narr:seq-source:3');
+
+  // Undo :1 -> nextSequence MUST be 4 (NOT 3!) and :3 MUST remain intact
+  assert.equal(store.undo('narr:seq-source:1'), true);
+  assert.equal(store.isUndone('narr:seq-source:1'), true);
+  assert.equal(store.nextSequence('seq-source'), 4);
+
+  const r4 = bindNarratorIdentity([{ passageId: 'P4', text: 'I locked the gate.' }], {
+    sourceSetId: 'seq-source',
+    readingStore: store,
+    batchId: 'b4',
+  });
+  store.record(r4);
+  assert.equal(r4.readingId, 'narr:seq-source:4');
+  assert.equal(store.getById('narr:seq-source:3')?.readingId, 'narr:seq-source:3');
+  assert.equal(store.getById('narr:seq-source:3')?.batchId, 'b3');
+  assert.equal(store.isUndone('narr:seq-source:1'), true);
+
+  // Snapshot export/restore preserves monotonic high-water sequence
+  const restored = new NarratorReadingStore();
+  restored.restoreSnapshot(store.exportSnapshot());
+  assert.equal(restored.nextSequence('seq-source'), 5);
+  assert.equal(restored.isUndone('narr:seq-source:1'), true);
+  assert.equal(restored.getById('narr:seq-source:3')?.batchId, 'b3');
+
+  // 2. End-to-end MCP ingest check: undo :1, then ingest 4th -> must be :4
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-r2-seq-'));
+  const { session, mcp } = openSession(dir);
+  try {
+    const i1 = (await callTool(mcp, 1, 'odin_yggdrasil', { action: 'ingest', sourceTitle: 'seq-log', prose: 'I am Elena.' })).result.structuredContent;
+    const i2 = (await callTool(mcp, 2, 'odin_yggdrasil', { action: 'ingest', sourceTitle: 'seq-log', prose: 'I opened the valve.' })).result.structuredContent;
+    const i3 = (await callTool(mcp, 3, 'odin_yggdrasil', { action: 'ingest', sourceTitle: 'seq-log', prose: 'I logged the dial.' })).result.structuredContent;
+    assert.equal(i1.narrator.reading.readingId, 'narr:seq-log:1');
+    assert.equal(i2.narrator.reading.readingId, 'narr:seq-log:2');
+    assert.equal(i3.narrator.reading.readingId, 'narr:seq-log:3');
+
+    await callTool(mcp, 4, 'odin_mimir', { action: 'undo', batchId: i1.batchId });
+    const i4 = (await callTool(mcp, 5, 'odin_yggdrasil', { action: 'ingest', sourceTitle: 'seq-log', prose: 'I sealed the crate.' })).result.structuredContent;
+    assert.equal(i4.narrator.reading.readingId, 'narr:seq-log:4');
+    assert.equal(session.getNarratorReadingStore().getById('narr:seq-log:3')?.batchId, i3.batchId);
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2 Pre-R3 regression (Bug #2): narrator readings persist in separate non-canon sidecar across reloads', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-r2-reload-'));
+  const sidecarPath = path.join(dir, 'odin-narrator-readings.json');
+  const vaultPath = path.join(dir, 'odin-vault.json');
+
+  const s1 = openSession(dir);
+  let b1;
+  try {
+    const res1 = await callTool(s1.mcp, 1, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'reload-journal',
+      prose: 'I am Elena. I checked the south valve.',
+    });
+    b1 = res1.result.structuredContent;
+    assert.equal(b1.narrator.name, 'Elena');
+    assert.equal(b1.narrator.reading.readingId, 'narr:reload-journal:1');
+    assert.equal(fs.existsSync(sidecarPath), true, 'Expected odin-narrator-readings.json sidecar to be persisted');
+
+    const p1 = s1.session.getWorld().cards.get(b1.passageNuid);
+    assert.equal(p1.fields.narrator_name, undefined);
+    assert.equal(p1.fields.narrator_basis, undefined);
+
+    if (fs.existsSync(vaultPath)) {
+      const vaultRaw = fs.readFileSync(vaultPath, 'utf8');
+      assert.equal(vaultRaw.includes('narrator_name'), false);
+      assert.equal(vaultRaw.includes('narrator_basis'), false);
+    }
+  } finally {
+    s1.session.close();
+  }
+
+  // Brand-new session 2 on same dataRootDir must inherit Elena from sidecar
+  const s2 = openSession(dir);
+  let b2;
+  try {
+    assert.equal(s2.session.getNarratorReadingStore().getActive('reload-journal')?.boundName, 'Elena');
+    const res2 = await callTool(s2.mcp, 2, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'reload-journal',
+      prose: 'I locked the intake hatch.',
+    });
+    b2 = res2.result.structuredContent;
+    assert.equal(b2.narrator.name, 'Elena');
+    assert.equal(b2.narrator.basis, 'same-source');
+    assert.equal(b2.narrator.reading.readingId, 'narr:reload-journal:2');
+
+    const p2 = s2.session.getWorld().cards.get(b2.passageNuid);
+    assert.equal(p2.fields.narrator_name, undefined);
+    assert.equal(p2.fields.narrator_basis, undefined);
+
+    // Undo both batches and verify persistence
+    await callTool(s2.mcp, 3, 'odin_mimir', { action: 'undo', batchId: b2.batchId });
+    await callTool(s2.mcp, 4, 'odin_mimir', { action: 'undo', batchId: b1.batchId });
+    assert.equal(s2.session.getNarratorReadingStore().getActive('reload-journal'), null);
+  } finally {
+    s2.session.close();
+  }
+
+  // Brand-new session 3 must see undone active state AND monotonic nextSequence === 3
+  const s3 = openSession(dir);
+  try {
+    assert.equal(s3.session.getNarratorReadingStore().getActive('reload-journal'), null);
+    assert.equal(s3.session.getNarratorReadingStore().nextSequence('reload-journal'), 3);
+  } finally {
+    s3.session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

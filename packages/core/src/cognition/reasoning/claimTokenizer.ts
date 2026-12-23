@@ -25,6 +25,7 @@ const STOP_WORD_LIST: readonly string[] = [
   'as',
   'from',
   'is',
+  'am',
   'are',
   'was',
   'were',
@@ -531,7 +532,7 @@ export function detectWholeWordPolarity(text: string): PolarityDetectionResult {
   };
 }
 
-const PROTECTED_ED_WORDS: ReadonlySet<string> = new Set([
+export const PROTECTED_ED_WORDS: ReadonlySet<string> = new Set([
   'tired',
   'naked',
   'wicked',

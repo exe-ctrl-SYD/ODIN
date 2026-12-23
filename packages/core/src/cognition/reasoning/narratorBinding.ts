@@ -258,6 +258,7 @@ export interface NarratorBindingOptions {
   readonly thresholdMilli?: number;
   readonly priorReading?: NarratorReading | null;
   readonly sequence?: number;
+  readonly readingStore?: NarratorReadingStore | null;
   readonly batchId?: string | null;
   readonly includeSealedForCreator?: boolean;
 }
@@ -284,6 +285,15 @@ export interface NarratorReading {
   readonly voiceSegments: readonly NarratorVoiceSegment[];
   readonly quotedBindings: readonly QuotedUtteranceBinding[];
   readonly batchId?: string | null;
+}
+
+export interface NarratorReadingStoreSnapshot {
+  readonly schemaVersion: 1;
+  readonly canonWrite: false;
+  readonly records: readonly NarratorReading[];
+  readonly historyBySource: Readonly<Record<string, readonly string[]>>;
+  readonly undoneIds: readonly string[];
+  readonly nextSeqBySource: Readonly<Record<string, number>>;
 }
 
 export interface QuoteScopeSpan {
@@ -818,7 +828,10 @@ export function bindNarratorIdentity(
     new Set((options.knownEntities ?? []).map((e) => e.trim()).filter((e) => e.length > 0)),
   ).sort(compareCodeUnit);
   const entityCards = options.entityCards ?? [];
-  const seq = Math.max(1, Math.trunc(options.sequence ?? 1));
+  const seq = Math.max(
+    1,
+    Math.trunc(options.sequence ?? options.readingStore?.nextSequence(options.sourceSetId) ?? 1),
+  );
   const readingId = `narr:${options.sourceSetId}:${seq}`;
 
   const { visible } = filterVisiblePassages(passages, {
@@ -1039,6 +1052,45 @@ export function bindNarratorIdentity(
   };
 }
 
+const hasOwnProp = Object.prototype.hasOwnProperty;
+
+function parseReadingSequence(readingId: string, sourceSetId: string): number {
+  const prefix = `narr:${sourceSetId}:`;
+  if (!readingId.startsWith(prefix)) return 0;
+  const suffix = readingId.slice(prefix.length);
+  if (!suffix) return 0;
+  for (let i = 0; i < suffix.length; i += 1) {
+    const code = suffix.charCodeAt(i);
+    if (code < 48 || code > 57) return 0;
+  }
+  const parsed = Number.parseInt(suffix, 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 0;
+}
+
+function cloneNarratorReading(reading: NarratorReading): NarratorReading {
+  return {
+    ...reading,
+    selfClaim: true,
+    undoable: true,
+    canonWrite: false,
+    candidates: (reading.candidates ?? []).map((c) => ({
+      ...c,
+      evidenceQuotes: [...(c.evidenceQuotes ?? [])],
+      cueKinds: [...(c.cueKinds ?? [])],
+    })),
+    evidenceQuotes: [...(reading.evidenceQuotes ?? [])],
+    hypothesisLinks: (reading.hypothesisLinks ?? []).map((l) => ({
+      ...l,
+      evidenceQuotes: [...(l.evidenceQuotes ?? [])],
+      isEntityMerge: false,
+      undoable: true,
+      canonWrite: false,
+    })),
+    voiceSegments: (reading.voiceSegments ?? []).map((s) => ({ ...s })),
+    quotedBindings: (reading.quotedBindings ?? []).map((q) => ({ ...q, preservesFrameNarrator: true })),
+  };
+}
+
 /**
  * Non-canon, undoable sidecar store for NarratorReading records and hypothesis links.
  * Never mutates canon cards or merges entities.
@@ -1047,6 +1099,28 @@ export class NarratorReadingStore {
   private readonly recordsById = new Map<string, NarratorReading>();
   private readonly historyBySource = new Map<string, string[]>();
   private readonly undoneIds = new Set<string>();
+  private readonly nextSeqBySource = new Map<string, number>();
+
+  get size(): number {
+    return this.recordsById.size;
+  }
+
+  isUndone(readingId: string): boolean {
+    return this.undoneIds.has(readingId);
+  }
+
+  nextSequence(sourceSetId: string): number {
+    let maxUsed = (this.nextSeqBySource.get(sourceSetId) ?? 1) - 1;
+    const stack = this.historyBySource.get(sourceSetId);
+    if (stack) {
+      if (stack.length > maxUsed) maxUsed = stack.length;
+      for (let i = 0; i < stack.length; i += 1) {
+        const parsed = parseReadingSequence(stack[i], sourceSetId);
+        if (parsed > maxUsed) maxUsed = parsed;
+      }
+    }
+    return Math.max(1, maxUsed + 1);
+  }
 
   record(reading: NarratorReading): NarratorReading {
     this.recordsById.set(reading.readingId, reading);
@@ -1059,6 +1133,15 @@ export class NarratorReadingStore {
     const existingIdx = stack.indexOf(reading.readingId);
     if (existingIdx !== -1) stack.splice(existingIdx, 1);
     stack.push(reading.readingId);
+
+    const parsedSeq = parseReadingSequence(reading.readingId, reading.sourceSetId);
+    const prevNext = this.nextSeqBySource.get(reading.sourceSetId) ?? 1;
+    const nextHighWater = Math.max(
+      prevNext,
+      parsedSeq > 0 ? parsedSeq + 1 : prevNext + 1,
+      stack.length + 1,
+    );
+    this.nextSeqBySource.set(reading.sourceSetId, nextHighWater);
     return reading;
   }
 
@@ -1141,9 +1224,132 @@ export class NarratorReadingStore {
     return toUndo.length;
   }
 
+  exportSnapshot(): NarratorReadingStoreSnapshot {
+    const records = Array.from(this.recordsById.values())
+      .sort((a, b) => compareCodeUnit(a.readingId, b.readingId))
+      .map(cloneNarratorReading);
+
+    const historyBySource: Record<string, string[]> = {};
+    const historyKeys = Array.from(this.historyBySource.keys()).sort(compareCodeUnit);
+    for (let i = 0; i < historyKeys.length; i += 1) {
+      const src = historyKeys[i];
+      historyBySource[src] = [...(this.historyBySource.get(src) ?? [])];
+    }
+
+    const undoneIds = Array.from(this.undoneIds).sort(compareCodeUnit);
+
+    const seqSources = new Set<string>();
+    this.historyBySource.forEach((_, src) => seqSources.add(src));
+    this.nextSeqBySource.forEach((_, src) => seqSources.add(src));
+    const nextSeqBySource: Record<string, number> = {};
+    const sortedSeqSources = Array.from(seqSources).sort(compareCodeUnit);
+    for (let i = 0; i < sortedSeqSources.length; i += 1) {
+      const src = sortedSeqSources[i];
+      nextSeqBySource[src] = this.nextSequence(src);
+    }
+
+    return {
+      schemaVersion: 1,
+      canonWrite: false,
+      records,
+      historyBySource,
+      undoneIds,
+      nextSeqBySource,
+    };
+  }
+
+  restoreSnapshot(snapshot: NarratorReadingStoreSnapshot | null | undefined): void {
+    this.clear();
+    if (!snapshot || snapshot.schemaVersion !== 1) return;
+
+    const rawRecords = Array.isArray(snapshot.records) ? snapshot.records : [];
+    for (let i = 0; i < rawRecords.length; i += 1) {
+      const rec = rawRecords[i];
+      if (!rec || typeof rec.readingId !== 'string' || !rec.readingId) continue;
+      if (typeof rec.sourceSetId !== 'string' || !rec.sourceSetId) continue;
+      this.recordsById.set(rec.readingId, cloneNarratorReading(rec));
+    }
+
+    const seenInHistory = new Set<string>();
+    if (snapshot.historyBySource && typeof snapshot.historyBySource === 'object') {
+      const keys = Object.keys(snapshot.historyBySource).sort(compareCodeUnit);
+      for (let i = 0; i < keys.length; i += 1) {
+        const src = keys[i];
+        if (!hasOwnProp.call(snapshot.historyBySource, src)) continue;
+        const arr = snapshot.historyBySource[src];
+        if (!Array.isArray(arr)) continue;
+        const stack: string[] = [];
+        for (let j = 0; j < arr.length; j += 1) {
+          const id = arr[j];
+          if (typeof id !== 'string' || !this.recordsById.has(id) || seenInHistory.has(id)) continue;
+          seenInHistory.add(id);
+          stack.push(id);
+        }
+        if (stack.length > 0) {
+          this.historyBySource.set(src, stack);
+        }
+      }
+    }
+
+    const recIds = Array.from(this.recordsById.keys()).sort(compareCodeUnit);
+    for (let i = 0; i < recIds.length; i += 1) {
+      const id = recIds[i];
+      if (seenInHistory.has(id)) continue;
+      const rec = this.recordsById.get(id)!;
+      let stack = this.historyBySource.get(rec.sourceSetId);
+      if (!stack) {
+        stack = [];
+        this.historyBySource.set(rec.sourceSetId, stack);
+      }
+      stack.push(id);
+      seenInHistory.add(id);
+    }
+
+    const rawUndone = Array.isArray(snapshot.undoneIds) ? snapshot.undoneIds : [];
+    for (let i = 0; i < rawUndone.length; i += 1) {
+      const id = rawUndone[i];
+      if (typeof id === 'string' && this.recordsById.has(id)) {
+        this.undoneIds.add(id);
+      }
+    }
+
+    const allSources = new Set<string>();
+    this.historyBySource.forEach((_, src) => allSources.add(src));
+    if (snapshot.nextSeqBySource && typeof snapshot.nextSeqBySource === 'object') {
+      const seqKeys = Object.keys(snapshot.nextSeqBySource);
+      for (let i = 0; i < seqKeys.length; i += 1) {
+        if (hasOwnProp.call(snapshot.nextSeqBySource, seqKeys[i])) {
+          allSources.add(seqKeys[i]);
+        }
+      }
+    }
+
+    const sortedSources = Array.from(allSources).sort(compareCodeUnit);
+    for (let i = 0; i < sortedSources.length; i += 1) {
+      const src = sortedSources[i];
+      let savedNext = 1;
+      if (
+        snapshot.nextSeqBySource &&
+        typeof snapshot.nextSeqBySource === 'object' &&
+        hasOwnProp.call(snapshot.nextSeqBySource, src)
+      ) {
+        const rawVal = Number(snapshot.nextSeqBySource[src]);
+        if (Number.isFinite(rawVal) && rawVal >= 1) savedNext = Math.trunc(rawVal);
+      }
+      const stack = this.historyBySource.get(src) ?? [];
+      let maxParsed = 0;
+      for (let j = 0; j < stack.length; j += 1) {
+        const p = parseReadingSequence(stack[j], src);
+        if (p > maxParsed) maxParsed = p;
+      }
+      this.nextSeqBySource.set(src, Math.max(savedNext, maxParsed + 1, stack.length + 1));
+    }
+  }
+
   clear(): void {
     this.recordsById.clear();
     this.historyBySource.clear();
     this.undoneIds.clear();
+    this.nextSeqBySource.clear();
   }
 }
