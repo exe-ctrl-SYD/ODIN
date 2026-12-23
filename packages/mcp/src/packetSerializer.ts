@@ -466,6 +466,8 @@ function trimPassageToSentenceOrLineBoundary(text: string, maxChars: number): st
 }
 
 const TRIM_ARRAY_KEYS = [
+  'proposals',
+  'results',
   'claims',
   'verdicts',
   'contradictions',
@@ -1316,14 +1318,17 @@ export function evaluateAndStageProposal(
 /**
  * Read-only listing of staged/quarantined Proposal shadow entries wrapped in @RUNE_CONTEXT 1.
  * Hydrates from the non-canon sidecar once per session so staged reviews survive restarts.
+ * Enforces Heimdall sealed-first filtering for non-creator roles and badges entries as unverified_proposal.
  */
 export function listStagedProposals(
   session: object,
+  world: CoreWorldState,
   opts: {
     readonly shadowQueuePath?: string;
     readonly readOnly?: boolean;
     readonly contextRevision: number;
     readonly maxTokens: number;
+    readonly observer: string;
     readonly role: ObserverRole;
   },
 ): McpPacketBuildResult & {
@@ -1332,15 +1337,112 @@ export function listStagedProposals(
   readonly stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only';
   readonly stagingFile?: string;
 } {
-  const proposals = hydrateSessionShadowProposals(session, opts.shadowQueuePath);
+  const allProposals = hydrateSessionShadowProposals(session, opts.shadowQueuePath);
+  const visibleProposals: Array<Readonly<Record<string, unknown>>> = [];
+  if (opts.role === 'creator') {
+    visibleProposals.push(...allProposals);
+  } else {
+    const hiddenNuids = new Set<string>();
+    const hiddenTitlesLower = new Set<string>();
+    for (const card of world.cards.values()) {
+      const masked = applyHeimdallRoleMask(world, card, opts.observer, opts.role);
+      if (!masked) {
+        hiddenNuids.add(card.nuid);
+        const titleLow = card.title.trim().toLowerCase();
+        if (titleLow) hiddenTitlesLower.add(titleLow);
+      }
+    }
+    for (const entry of allProposals) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if (entry.commitOpsCount !== 0) continue;
+
+      const tsRaw = typeof entry.targetScope === 'string' ? entry.targetScope.trim() : '';
+      if (tsRaw) {
+        if (hiddenNuids.has(tsRaw) || hiddenTitlesLower.has(tsRaw.toLowerCase())) continue;
+        if (world.cards.has(tsRaw)) {
+          if (!applyHeimdallRoleMask(world, world.cards.get(tsRaw), opts.observer, opts.role)) {
+            continue;
+          }
+        }
+      }
+
+      const rawCandidates = entry.candidates;
+      if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) continue;
+      let candidateHidden = false;
+      for (const c of rawCandidates) {
+        if (!c || typeof c !== 'object' || Array.isArray(c)) {
+          candidateHidden = true;
+          break;
+        }
+        const cr = c as Record<string, unknown>;
+        const targetNuid = typeof cr.targetNuid === 'string' ? cr.targetNuid.trim() : '';
+        if (targetNuid) {
+          const targetCard = world.cards.get(targetNuid);
+          if (!targetCard || !applyHeimdallRoleMask(world, targetCard, opts.observer, opts.role)) {
+            candidateHidden = true;
+            break;
+          }
+        }
+        const refs = cr.evidenceRefs;
+        if (!Array.isArray(refs)) {
+          candidateHidden = true;
+          break;
+        }
+        for (const r of refs) {
+          if (typeof r !== 'string' || !r.trim()) {
+            candidateHidden = true;
+            break;
+          }
+          const refTrim = r.trim();
+          const refCard = world.cards.get(refTrim);
+          if (!refCard || !applyHeimdallRoleMask(world, refCard, opts.observer, opts.role)) {
+            candidateHidden = true;
+            break;
+          }
+        }
+        if (candidateHidden) break;
+      }
+      if (candidateHidden) continue;
+
+      const qReasons = entry.quarantineReasons;
+      if (Array.isArray(qReasons)) {
+        let leaksHidden = false;
+        for (const qr of qReasons) {
+          if (typeof qr !== 'string') continue;
+          for (const hn of hiddenNuids) {
+            if (hn && qr.includes(hn)) {
+              leaksHidden = true;
+              break;
+            }
+          }
+          if (leaksHidden) break;
+        }
+        if (leaksHidden) continue;
+      }
+
+      visibleProposals.push(entry);
+    }
+  }
+
   const stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only' =
     opts.shadowQueuePath && !opts.readOnly ? 'disk_shadow_sidecar' : 'session_memory_only';
+  const hasQuarantined = visibleProposals.some((p) => p.status === 'quarantined');
+  const shadowBlock: LoreShadowBlock = {
+    purpose: 'proposal_staging',
+    systemNote: `Proposal shadow queue (${visibleProposals.length} visible; ${stagingPersistence}); commitOpsCount=0.`,
+    fields: {
+      commitOpsCount: '0',
+      queuedCount: String(visibleProposals.length),
+      stagingPersistence,
+      status: 'queue_listing',
+    },
+  };
   const pkt = serializeMcpContextPacket({
-    packetType: 'context',
-    epistemicAuthority: 'canon',
+    packetType: 'proposal',
+    epistemicAuthority: 'unverified_proposal',
     producer: 'odin_muninn',
     contextRevision: opts.contextRevision,
-    boundaryState: 'open',
+    boundaryState: hasQuarantined ? 'isolated' : 'open',
     epistemicPermMilli: roleCeilingEpistemicPerm(opts.role),
     causalPermMilli: 0,
     queryTextArgs: [],
@@ -1350,17 +1452,17 @@ export function listStagedProposals(
     passages: [],
     customPayload: {
       commitOpsCount: 0,
-      passages: [],
-      proposals,
-      queuedCount: proposals.length,
+      proposals: visibleProposals,
+      queuedCount: visibleProposals.length,
       stagingCap: MAX_SHADOW_PROPOSALS,
       stagingPersistence,
     },
+    shadowBlock,
   });
   return {
     ...pkt,
-    proposals,
-    queuedCount: proposals.length,
+    proposals: visibleProposals,
+    queuedCount: visibleProposals.length,
     stagingPersistence,
     ...(opts.shadowQueuePath ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
   };

@@ -1628,11 +1628,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const shadowQueuePath = path.join(session.getWorkspacePaths().dir, PROPOSAL_SHADOW_SIDECAR_FILENAME);
 
       if (args.action === 'list_proposals') {
-        const listed = listStagedProposals(session, {
+        const listed = listStagedProposals(session, world, {
           shadowQueuePath,
           readOnly: session.security.readOnly,
           contextRevision,
           maxTokens,
+          observer: eff.observer,
           role: eff.role,
         });
         return makeToolResult(listed.text, {

@@ -78,6 +78,20 @@ function validateTypedPacketPayload(meta: RunePacketMeta, payload: RunePacketPay
     return null;
   }
   if (meta.packetType === 'proposal') {
+    if (Array.isArray(payload.proposals)) {
+      if (payload.commitOpsCount !== 0) {
+        return 'Proposal queue listing requires commitOpsCount === 0.';
+      }
+      if (!isNonNegInt(payload.queuedCount)) {
+        return 'Proposal queue listing requires non-negative integer queuedCount.';
+      }
+      for (const entry of payload.proposals) {
+        if (!isRecord(entry) || entry.commitOpsCount !== 0) {
+          return 'Each proposal queue entry must be an object with commitOpsCount === 0.';
+        }
+      }
+      return null;
+    }
     if (typeof payload.origin !== 'string' || !payload.origin.trim()) {
       return 'Proposal packet payload requires non-empty string origin.';
     }

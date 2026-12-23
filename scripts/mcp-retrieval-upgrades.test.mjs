@@ -1659,3 +1659,183 @@ test('M4 dual-locale replay parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8) for ask, sea
   const outTr = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], { env: envTr, encoding: 'utf8' });
   assert.equal(outC, outTr, 'M4 envelopes must be byte-identical across C and tr_TR.UTF-8');
 });
+
+test('M-Series P0: list_proposals Heimdall role-masking & unverified_proposal authority badge', async () => {
+  const dir = makeTempDir('odin-m-p0-');
+  let hashBefore = '';
+  const s1 = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const m1 = createOdinMcpServer(s1);
+  try {
+    const engine = s1.getEngine();
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-PUB',
+        title: 'Public Pier',
+        sig: 'LOC',
+        type: 'LOC',
+        content: 'Open public pier.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-PUB',
+        title: 'Public Log',
+        sig: 'SEC',
+        type: 'SEC',
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'public.md', source_start: 0 },
+        content: 'Public Pier was inspected at noon.',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'ENT-SEALED-TARGET',
+        title: 'Sealed Vault Room',
+        sig: 'LOC',
+        type: 'LOC',
+        boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+        content: 'SEALED_TARGET_SECRET_CONTENT',
+      },
+    });
+    engine.commands.card.create({
+      actor: 'creator:tester',
+      mode: 'discovery',
+      card: {
+        nuid: 'PSG-SECRET',
+        title: 'Sealed Ledger',
+        sig: 'SEC',
+        type: 'SEC',
+        boundary: { state: 'sealed', clearance: 'author-only', epistemicPermMilli: 0, causalPermMilli: 0 },
+        tags: ['yggdrasil-passage'],
+        fields: { source_title: 'sealed.md', source_start: 0 },
+        content: 'SEALED_PASSAGE_SECRET is the answer.',
+      },
+    });
+    s1.persistVault();
+    hashBefore = computeExtendedWorkspaceContentHash(dir).hash;
+
+    const ctx = await callTool(m1, 'odin_muninn', {
+      action: 'context',
+      focalEntity: 'ENT-PUB',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      maxTokens: 1200,
+    }, 1);
+    const digest = ctx.structuredContent.packetMeta.contentHash;
+
+    // 1. Public proposal
+    const pPub = await callTool(m1, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-PUB',
+        candidates: [{ id: 'p-pub', targetNuid: 'ENT-PUB', claim: 'Pier inspected.', evidenceRefs: ['PSG-PUB'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 2);
+    assert.equal(pPub.structuredContent.ok, true);
+
+    // 2. Proposal citing sealed passage
+    const pSecret = await callTool(m1, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-PUB',
+        candidates: [{ id: 'p-sec', targetNuid: 'ENT-PUB', claim: 'SEALED_PASSAGE_SECRET is the answer.', evidenceRefs: ['PSG-SECRET'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 3);
+    assert.equal(pSecret.structuredContent.ok, true);
+
+    // 3. Proposal targeting sealed card
+    const pTarget = await callTool(m1, 'odin_muninn', {
+      action: 'stage_proposal',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      proposal: {
+        origin: 'agent:reviewer',
+        parentEnvelopeDigest: digest,
+        targetScope: 'ENT-SEALED-TARGET',
+        candidates: [{ id: 'p-tgt', targetNuid: 'ENT-SEALED-TARGET', claim: 'Hidden target check.', evidenceRefs: ['PSG-PUB'] }],
+        riskFlags: [],
+      },
+      maxTokens: 1200,
+    }, 4);
+    assert.equal(pTarget.structuredContent.ok, true);
+  } finally {
+    s1.close();
+  }
+
+  // Restart session so sidecar hydration runs
+  const s2 = createHeadlessOdinSession({
+    dataRootDir: dir,
+    skipLockfile: true,
+    security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+  });
+  const m2 = createOdinMcpServer(s2);
+  try {
+    for (const [idx, role] of ['external', 'player', 'character'].entries()) {
+      const res = await callTool(m2, 'odin_muninn', {
+        action: 'list_proposals',
+        asObserver: `obs:${role}`,
+        asRole: role,
+        maxTokens: 4096,
+      }, 10 + idx);
+      const txt = res.content[0].text;
+      const sc = res.structuredContent;
+      const scJson = JSON.stringify(sc);
+
+      assert.equal(sc.ok, true, role);
+      assert.equal(sc.commitOpsCount, 0, role);
+      assert.equal(sc.queuedCount, 1, `${role} must see only public proposal`);
+      assert.equal(sc.packetMeta.packetType, 'proposal', role);
+      assert.equal(sc.packetMeta.epistemicAuthority, 'unverified_proposal', role);
+      assert.notEqual(sc.packetMeta.epistemicAuthority, 'canon', role);
+      assert.equal(sc.packetMeta.canonMutationAllowed, false, role);
+
+      for (const secret of ['PSG-SECRET', 'SEALED_PASSAGE_SECRET', 'ENT-SEALED-TARGET']) {
+        assert.equal(txt.includes(secret), false, `${role} packet text leaked ${secret}`);
+        assert.equal(scJson.includes(secret), false, `${role} structuredContent leaked ${secret}`);
+      }
+
+      const parsed = parseRuneContext(txt);
+      assert.equal(parsed.valid, true, `${role}: ${JSON.stringify(parsed.diagnostics)}`);
+      assert.equal(serializeRuneContext(parsed.document, { header: '@RUNE_CONTEXT' }), txt, `${role} round-trip`);
+    }
+
+    const creatorRes = await callTool(m2, 'odin_muninn', {
+      action: 'list_proposals',
+      asObserver: 'creator:tester',
+      asRole: 'creator',
+      maxTokens: 4096,
+    }, 20);
+    assert.equal(creatorRes.structuredContent.ok, true);
+    assert.equal(creatorRes.structuredContent.queuedCount, 3);
+    assert.equal(creatorRes.structuredContent.packetMeta.packetType, 'proposal');
+    assert.equal(creatorRes.structuredContent.packetMeta.epistemicAuthority, 'unverified_proposal');
+    assert.equal(creatorRes.structuredContent.packetMeta.canonMutationAllowed, false);
+    assert.equal(parseRuneContext(creatorRes.content[0].text).valid, true);
+    assert.equal(computeExtendedWorkspaceContentHash(dir).hash, hashBefore, 'list_proposals must never mutate canon');
+  } finally {
+    s2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
