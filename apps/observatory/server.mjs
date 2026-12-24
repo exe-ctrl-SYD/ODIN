@@ -81,6 +81,7 @@ import {
 } from './server/taskWorker.mjs';
 import { handleDiagnosticsAndEvalRoutes } from './server/routes/diagnosticsAndEvalRoutes.mjs';
 import { handleMcpRoutes } from './server/routes/mcpRoutes.mjs';
+import { handleSidecarV1Routes } from './server/routes/sidecarV1Routes.mjs';
 
 function initObservatoryRuntime() {
   registerUploadExitHandlers();
@@ -95,6 +96,7 @@ initObservatoryRuntime();
 
 const ROUTE_HANDLERS = [
   handleMcpRoutes,
+  handleSidecarV1Routes,
   handleStateAndCoreRoutes,
   handleIngestAndVaultRoutes,
   handleLexiconAndWhisperRoutes,

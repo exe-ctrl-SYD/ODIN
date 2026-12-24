@@ -60,6 +60,7 @@ npm run build:store
 npm run build:play
 npm run build:linguistics
 npm run build:swarm
+npm run build:mcp
 
 # 3. Verify static purity, full TypeScript check, core tests, and full integration suite
 node packages/core/scripts/purity-guard.mjs
@@ -116,6 +117,7 @@ npm run build:mcp
 
 ## Documentation & License
 
+- [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) — Self-contained agent onboarding guide (Stdio MCP, HTTP MCP, REST v1 facade, and `odin-sidecar` skill).
 - [docs/ODIN_AI_OPERATOR_GUIDE.md](docs/ODIN_AI_OPERATOR_GUIDE.md) — Architecture overview and integration surfaces (Token Loop, MCP, HTTP, CLI).
 - [docs/LORESCRIPT.md](docs/LORESCRIPT.md) — LoreScript syntax, compilers, fixed-point math, `[TBD]` logic, and diagnostics.
 - [docs/LORESCRIPT_AI_CONTRACT.md](docs/LORESCRIPT_AI_CONTRACT.md) — Compact prompt contract for attached local or frontier LMs.
