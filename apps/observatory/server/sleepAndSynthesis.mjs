@@ -3,6 +3,8 @@
 import fs from 'node:fs';
 import {
   EXTRAPOLATION_LEDGER_SLEEP_BATCH_LIMIT,
+  WORKING_BUFFER_MAX_ENTRIES,
+  appendToWorkingBuffer,
   buildRuneDescentBatchFromLedger,
   computeAdaptiveSleepSchedule,
   createSleepDStarRouteCache,
@@ -96,6 +98,34 @@ import {
   isIgnoredSleepSigField,
   runYmirOrganCycleStep,
 } from './whispersAndInward.mjs';
+export function appendWorkingEpisodicBufferEntry(entry) {
+  const cur = Array.isArray(sleepCycleRunner.workingEpisodicBuffer)
+    ? sleepCycleRunner.workingEpisodicBuffer
+    : [];
+  sleepCycleRunner.workingBufferSeq = (sleepCycleRunner.workingBufferSeq ?? 0) + 1;
+  const entryId =
+    typeof entry?.entryId === 'string' && entry.entryId.trim()
+      ? entry.entryId.trim()
+      : `wb-${String(sleepCycleRunner.workingBufferSeq).padStart(6, '0')}`;
+  const next = appendToWorkingBuffer(
+    cur,
+    {
+      entryId,
+      sourceKind: entry?.sourceKind ?? 'chat',
+      sourceId: String(entry?.sourceId ?? rt.activeWorkspaceId ?? 'default'),
+      text: String(entry?.text ?? ''),
+      salienceSignals: entry?.salienceSignals ?? {},
+      scoreMilli: Number(entry?.scoreMilli ?? 0),
+      ageTicks: Number(entry?.ageTicks ?? 0),
+      triaged: Boolean(entry?.triaged),
+      ...(entry?.sourceFamilyId ? { sourceFamilyId: String(entry.sourceFamilyId) } : {}),
+    },
+    WORKING_BUFFER_MAX_ENTRIES,
+  );
+  sleepCycleRunner.workingEpisodicBuffer = next;
+  return next;
+}
+
 export function computeSleepDisplayState({ capStatus, appliedCount = 0, stagedCount = 0, lmStatus = 'idle', queuedWhispers = 0, deferredWhispers = 0 }) {
   if (capStatus?.heapExceeded || (capStatus?.anyGrowthCapHit && appliedCount === 0 && stagedCount === 0)) {
     return { displayState: 'capped', displayReason: capStatus.reasons?.[0] || 'Database cap reached' };
@@ -182,6 +212,10 @@ export function getSleepCycleStatus(rawWhispers = null) {
     stepAction: sleepCycleRunner.lastStepSummary.stepAction,
     displayState: capStatus.heapExceeded ? 'capped' : sleepCycleRunner.lastStepSummary.displayState,
     displayReason: capStatus.heapExceeded ? (capStatus.reasons?.[0] || 'Heap guard reached') : sleepCycleRunner.lastStepSummary.displayReason,
+    workingBufferCount: Array.isArray(sleepCycleRunner.workingEpisodicBuffer)
+      ? sleepCycleRunner.workingEpisodicBuffer.length
+      : 0,
+    workingBufferMax: WORKING_BUFFER_MAX_ENTRIES,
     stats: {
       ...sleepCycleRunner.stats,
       recentLog: sleepCycleRunner.stats.recentLog.slice(0, 15),
@@ -417,6 +451,11 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       behavioralControl: (rt.state.behavioralControlState ??= createDualControlState({ sesMilli: 500, sisMilli: 100 })),
       ...(sleepCycleRunner.enableTemplateMining !== undefined ? { enableTemplateMining: Boolean(sleepCycleRunner.enableTemplateMining) } : {}),
       ...(sleepCycleRunner.enableCompactAndSeal !== undefined ? { enableCompactAndSeal: Boolean(sleepCycleRunner.enableCompactAndSeal) } : {}),
+      workingBuffer: Array.isArray(sleepCycleRunner.workingEpisodicBuffer)
+        ? sleepCycleRunner.workingEpisodicBuffer
+        : [],
+      enableWorkingBufferTriage: true,
+      wakeUpQueueLimit: 12,
       learningFrozen: Boolean(rt.state.situationalCortex?.isFrozen?.()),
       ...(canRunIncrementalSleep
         ? {
@@ -429,6 +468,16 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
           : {}),
       ...(sleepProprioceptionChecks.length > 0 ? { proprioceptionChecks: sleepProprioceptionChecks } : {}),
     });
+    if (Array.isArray(coreSleep.workingBufferAfter)) {
+      sleepCycleRunner.workingEpisodicBuffer = coreSleep.workingBufferAfter;
+    }
+    if (coreSleep.consolidationReceipt) {
+      sleepCycleRunner.lastConsolidationReceipt = coreSleep.consolidationReceipt;
+      sleepCycleRunner.lastConsolidationReceiptRole = role;
+    }
+    if (Array.isArray(coreSleep.wakeUpActionQueue)) {
+      sleepCycleRunner.lastWakeUpActionQueue = coreSleep.wakeUpActionQueue;
+    }
     if (coreSleep.ok && coreSleep.incremental) {
       rt.state.sleepSyncedEpoch = rt.sessionEpoch;
       rt.state.sleepSweepOffset = coreSleep.incremental.sweepOffsetNext ?? 0;
@@ -973,6 +1022,8 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       promotedWhisper,
       taskStepped,
       coreSleep,
+      consolidationReceipt: coreSleep.consolidationReceipt ?? null,
+      wakeUpActionQueue: coreSleep.wakeUpActionQueue ?? [],
       reconcile: finalScanOut,
       status: postStatus,
     };

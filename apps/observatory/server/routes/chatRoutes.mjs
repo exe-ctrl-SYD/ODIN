@@ -69,7 +69,10 @@ import {
   rt,
   semanticIndex,
 } from '../runtimeState.mjs';
-import { runSingleSleepCycleStep } from '../sleepAndSynthesis.mjs';
+import {
+  appendWorkingEpisodicBufferEntry,
+  runSingleSleepCycleStep,
+} from '../sleepAndSynthesis.mjs';
 import { buildStatePayload } from '../statePayloads.mjs';
 import {
   CHAT_STOPWORDS,
@@ -1307,6 +1310,21 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         role: 'user',
         text: message,
         intent: turnIntent.intent,
+      });
+      // Ring 1 Job 0: route chat turns into the bounded working episodic buffer (never directly into canon cards).
+      appendWorkingEpisodicBufferEntry({
+        sourceKind: 'chat',
+        sourceId: rt.activeWorkspaceId || 'default',
+        text: message.slice(0, 400),
+        salienceSignals: {
+          newEntity: autoLearnedConcepts.length > 0 ? 1 : 0,
+          explicitFact: isCommandSyntax ? 1 : 0,
+          correction: /\b(?:actually|correction|instead|not true|wrong)\b/i.test(message) ? 1 : 0,
+          decision: /\b(?:decided|decision|approved|locked|let's use|we will)\b/i.test(message) ? 1 : 0,
+          repeat: 0,
+        },
+        ageTicks: 0,
+        triaged: false,
       });
       chatSession.append({
         role: 'assistant',

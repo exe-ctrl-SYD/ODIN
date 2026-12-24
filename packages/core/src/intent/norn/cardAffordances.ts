@@ -9,7 +9,7 @@ import {
   type UnlinkedMentionGap,
 } from '../../knowledge/huginn/epistemicGapScanner';
 import { isSystemProtectedCard } from '../../knowledge/huginn/systemBoundaryGuard';
-import type { ObserverRole } from '../../knowledge/huginn/chokePoint';
+import { filterCardForObserver, type ObserverRole } from '../../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreWorldState } from '../../persistence/store';
 import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
@@ -635,4 +635,122 @@ export function buildVaultCardAffordanceRegistry(
 
   whyBlocked.sort((a, b) => compareCodeUnit(a.actionId, b.actionId) || compareCodeUnit(a.reason, b.reason));
   return { registry, affordances, byId, whyBlocked };
+}
+
+export const WAKE_UP_QUEUE_DEFAULT_LIMIT = 12;
+export const WAKE_UP_QUEUE_MAX_LIMIT = 32;
+
+export type WakeUpActionReason =
+  | 'contradiction_detected'
+  | 'tbd_settled'
+  | 'needs_review'
+  | 'stale_claim';
+
+export interface WakeUpActionQueueItem {
+  readonly id: string;
+  readonly cardNuid: string;
+  readonly cardTitle: string;
+  readonly reason: WakeUpActionReason;
+  readonly triggerTag: string;
+  readonly priorityMilli: number;
+  readonly actionId: string;
+  readonly label: string;
+  readonly summary: string;
+  readonly privacyBoundary: 'public' | 'private' | 'sealed';
+}
+
+export interface RankAndFilterWakeUpQueueOptions {
+  readonly world: CoreWorldState;
+  readonly observer?: string;
+  readonly role?: ObserverRole;
+  readonly limit?: number;
+}
+
+const SEALED_TRIGGER_TAGS = new Set<string>(['#leakage_risk', '#redacted_vault']);
+const RESTRICTED_CARD_TAG_RE = /^(?:#?(?:secret|private|sealed|author-only|leakage_risk|redacted_vault))$/i;
+const PRIVILEGED_OBS_RE = /^(?:creator|system)(?::|$)/i;
+
+/** Clamps wake-up action queue limit to 1..32, defaulting to 12. */
+export function clampWakeUpQueueLimit(rawLimit?: number): number {
+  if (rawLimit === undefined || rawLimit === null || !Number.isFinite(Number(rawLimit))) {
+    return WAKE_UP_QUEUE_DEFAULT_LIMIT;
+  }
+  const n = Math.trunc(Number(rawLimit));
+  if (n < 1) return 1;
+  if (n > WAKE_UP_QUEUE_MAX_LIMIT) return WAKE_UP_QUEUE_MAX_LIMIT;
+  return n;
+}
+
+function sanitizeWakeUpObserver(observer: string | undefined, role: ObserverRole): string {
+  const trimmed = String(observer ?? '').trim();
+  if (!trimmed) return role === 'creator' ? 'creator:odin' : `${role}:wakeup`;
+  if (role !== 'creator' && PRIVILEGED_OBS_RE.test(trimmed)) {
+    return `${role}:wakeup`;
+  }
+  return trimmed;
+}
+
+function isCardRestrictedForNonCreator(
+  world: CoreWorldState,
+  card: CoreCardRecord,
+  observer: string,
+  role: ObserverRole,
+): boolean {
+  if (role === 'creator') return false;
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+    return true;
+  }
+  if ((card.tags ?? []).some((t) => RESTRICTED_CARD_TAG_RE.test(String(t).trim()))) {
+    return true;
+  }
+  const filtered = filterCardForObserver(world, card, { observer, role });
+  return filtered === null;
+}
+
+/**
+ * Deterministically ranks and Heimdall-filters wake-up smart-action queue items.
+ * Fails closed when `role` is omitted (`'external'`), clamps spoofed `creator:`/`system:` prefixes,
+ * sorts by descending integer `priorityMilli` then `compareCodeUnit(cardNuid)` then `id`,
+ * and caps at `limit` (default 12, max 32).
+ */
+export function rankAndFilterWakeUpQueue(
+  items: readonly WakeUpActionQueueItem[],
+  options: RankAndFilterWakeUpQueueOptions,
+): WakeUpActionQueueItem[] {
+  const role: ObserverRole = options.role ?? 'external';
+  const isCreator = role === 'creator';
+  const observer = sanitizeWakeUpObserver(options.observer, role);
+  const limit = clampWakeUpQueueLimit(options.limit);
+
+  const deduped = new Map<string, WakeUpActionQueueItem>();
+  for (const item of items) {
+    if (!item || !item.cardNuid) continue;
+    const card = options.world.cards.get(item.cardNuid);
+    if (!card || card.deleted) continue;
+    if (!isCreator) {
+      if (item.privacyBoundary === 'sealed') continue;
+      if (SEALED_TRIGGER_TAGS.has(String(item.triggerTag ?? '').trim().toLowerCase())) continue;
+      if (isCardRestrictedForNonCreator(options.world, card, observer, role)) continue;
+    }
+    const dedupeKey = `${item.cardNuid}:${item.reason}`;
+    const prev = deduped.get(dedupeKey);
+    if (
+      !prev ||
+      item.priorityMilli > prev.priorityMilli ||
+      (item.priorityMilli === prev.priorityMilli && compareCodeUnit(item.id, prev.id) < 0)
+    ) {
+      deduped.set(dedupeKey, item);
+    }
+  }
+
+  const out = Array.from(deduped.values());
+  out.sort(
+    (a, b) =>
+      b.priorityMilli - a.priorityMilli ||
+      compareCodeUnit(a.cardNuid, b.cardNuid) ||
+      compareCodeUnit(a.id, b.id),
+  );
+  return out.slice(0, limit);
 }

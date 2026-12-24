@@ -15,8 +15,10 @@ import {
   buildEvidencePacket,
   buildOpCallGbnfGrammar,
   buildTaskHtnPlan,
+  buildWakeUpActionQueueFromWorld,
   captureDeterministicTurnTrace,
   checkClaimContradictions,
+  clampWakeUpQueueLimit,
   classifyTaskMode,
   compareCodeUnit,
   compileAfferentSensoryFrame,
@@ -3798,13 +3800,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             maxActions,
           },
         );
+        const wakeUpActionQueue = buildWakeUpActionQueueFromWorld(world, {
+          observer: eff.observer,
+          role: eff.role,
+          limit: args.maxActions ? clampWakeUpQueueLimit(args.maxActions) : 12,
+        });
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Norn list_smart_actions (readOnly=true, packDigest=${evaluation.activePackDigest}): ${evaluation.available.length} available, ${evaluation.blocked.length} blocked`,
+          `@RUNE_CONTEXT 1\n// Norn list_smart_actions (readOnly=true, packDigest=${evaluation.activePackDigest}): ${evaluation.available.length} available, ${evaluation.blocked.length} blocked, wakeup=${wakeUpActionQueue.length}`,
           {
             ok: true,
             action: 'list_smart_actions',
             readOnly: true,
             ...evaluation,
+            wakeUpActionQueue,
           },
         );
       }

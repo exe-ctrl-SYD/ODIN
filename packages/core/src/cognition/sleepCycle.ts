@@ -22,7 +22,7 @@ import {
   isSystemProtectedCard,
   sanitizeWhisperTargetTitle,
 } from '../knowledge/huginn/systemBoundaryGuard';
-import type { ObserverRole } from '../knowledge/huginn/chokePoint';
+import { filterCardForObserver, type ObserverRole } from '../knowledge/huginn/chokePoint';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
 import {
   createSleepDStarRouteCache,
@@ -55,6 +55,10 @@ import {
   recordSleepGoapOutcomes,
   type SleepGoapPlanReport,
 } from '../intent/norn/sleepGoapPlanner';
+import {
+  buildWakeUpActionQueueFromWorld,
+  type WakeUpActionQueueItem,
+} from '../intent/norn/smartActionBridge';
 import type { ConceptHabitOverlay } from './conceptHabitOverlay';
 import {
   evaluateBehavioralControlStep,
@@ -81,9 +85,126 @@ import {
 import { evaluateAutoTagsForCard } from '../tags/autoTagEvaluator';
 import type { ActionRegistry } from '../sim/actionRegistry';
 
+export const WORKING_BUFFER_MAX_ENTRIES = 256;
+export const WORKING_BUFFER_EXPIRY_TICKS = 20;
+export const WORKING_BUFFER_STAGE_THRESHOLD_MILLI = 500;
+
+export type WorkingBufferSourceKind = 'chat' | 'sidecar' | 'tool_note';
+
+export interface WorkingBufferSalienceSignals {
+  readonly newEntity?: number | boolean;
+  readonly explicitFact?: number | boolean;
+  readonly correction?: number | boolean;
+  readonly decision?: number | boolean;
+  readonly repeat?: number | boolean;
+}
+
+export interface WorkingBufferEntry {
+  readonly entryId: string;
+  readonly sourceKind: WorkingBufferSourceKind;
+  readonly sourceId: string;
+  readonly text: string;
+  readonly salienceSignals: WorkingBufferSalienceSignals;
+  readonly scoreMilli: number;
+  readonly ageTicks: number;
+  readonly triaged: boolean;
+  /** Reserved Ring 3 provenance hook so re-ingested copies never inflate independent-origin counts. */
+  readonly sourceFamilyId?: string;
+}
+
+export interface SleepConsolidationReceipt {
+  readonly bufferDropped: number;
+  readonly staged: number;
+  readonly promoted: number;
+  readonly contested: number;
+  readonly retracted: number;
+  readonly inputDigest: string;
+  readonly outputDigest: string;
+}
+
+function signalCount(v: number | boolean | undefined): number {
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.trunc(v);
+  return 0;
+}
+
+/** Pure integer salience formula for Ring 1 Job 0 (`triage_working_buffer`). */
+export function scoreWorkingBufferEntryMilli(signals: WorkingBufferSalienceSignals): number {
+  const raw =
+    signalCount(signals.newEntity) * 300 +
+    signalCount(signals.explicitFact) * 300 +
+    signalCount(signals.correction) * 400 +
+    signalCount(signals.decision) * 350 +
+    signalCount(signals.repeat) * 200;
+  if (raw <= 0) return 0;
+  if (raw >= 1000) return 1000;
+  return Math.trunc(raw);
+}
+
+/** Appends to a bounded working episodic buffer (default cap 256), dropping oldest expired/triaged entries first. */
+export function appendToWorkingBuffer(
+  buffer: readonly WorkingBufferEntry[],
+  entry: WorkingBufferEntry,
+  maxEntries: number = WORKING_BUFFER_MAX_ENTRIES,
+): WorkingBufferEntry[] {
+  const cap = Math.max(1, Math.min(WORKING_BUFFER_MAX_ENTRIES, Math.trunc(maxEntries)));
+  const computedScore = scoreWorkingBufferEntryMilli(entry.salienceSignals ?? {});
+  const normalized: WorkingBufferEntry = {
+    entryId: String(entry.entryId),
+    sourceKind: entry.sourceKind,
+    sourceId: String(entry.sourceId),
+    text: String(entry.text),
+    salienceSignals: entry.salienceSignals ?? {},
+    scoreMilli:
+      computedScore > 0
+        ? computedScore
+        : Math.max(0, Math.min(1000, Math.trunc(Number(entry.scoreMilli) || 0))),
+    ageTicks: Math.max(0, Math.trunc(Number(entry.ageTicks) || 0)),
+    triaged: Boolean(entry.triaged),
+    ...(entry.sourceFamilyId ? { sourceFamilyId: String(entry.sourceFamilyId) } : {}),
+  };
+  const next = buffer.slice();
+  next.push(normalized);
+  while (next.length > cap) {
+    const expiredIdx = next.findIndex(
+      (e) => e.triaged || e.ageTicks >= WORKING_BUFFER_EXPIRY_TICKS,
+    );
+    if (expiredIdx >= 0) next.splice(expiredIdx, 1);
+    else next.shift();
+  }
+  return next;
+}
+
+function computeDualLaneDigestHex(raw: string): string {
+  let h1 = 2166136261;
+  let h2 = 2246822507;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 2246822519);
+  }
+  const p1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const p2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `${p1}${p2}`;
+}
+
+const SLEEP_PRIVILEGED_OBS_RE = /^(?:creator|system)(?::|$)/i;
+
+function sanitizeSleepObserverForRole(rawObserver: string | undefined, role: ObserverRole): string {
+  const trimmed = String(rawObserver ?? '').trim();
+  if (!trimmed) return role === 'creator' ? 'odin:sleep-cycle' : `${role}:sleep-cycle`;
+  if (role !== 'creator' && SLEEP_PRIVILEGED_OBS_RE.test(trimmed)) {
+    return `${role}:sleep-cycle`;
+  }
+  return trimmed;
+}
+
 export type SleepCycleCommitPolicy = 'stage-review' | 'auto-high-confidence' | 'apply-approved';
 
 export type SleepJobKind =
+  | 'triage_working_buffer'
   | 'build_context'
   | 'link_ideas'
   | 'revise_confidence'
@@ -93,6 +214,7 @@ export type SleepJobKind =
 
 export interface SleepImmuneCheckInput {
   action:
+  | 'triage_working_buffer'
   | 'context'
   | 'link'
   | 'revise_confidence'
@@ -380,6 +502,14 @@ export interface SleepCycleStepInput {
   enableCompactAndSeal?: boolean;
   enableAutoTagRefresh?: boolean;
   enabledTagPacks?: readonly string[];
+  /** Ring 1 Job 0 bounded working episodic buffer (capped at 256 entries). */
+  workingBuffer?: readonly WorkingBufferEntry[];
+  /** Ring 1 Job 0 toggle (defaults to true). */
+  enableWorkingBufferTriage?: boolean;
+  /** Wake-up smart-action queue cap (default 12, max 32). */
+  wakeUpQueueLimit?: number;
+  /** Reserved Ring 2 hook for per-category integer tick cooldowns (no auto-wake in Ring 1). */
+  cooldownTicksByCategory?: Readonly<Record<string, number>>;
   proprioceptionChecks?: ReadonlyArray<{
     proposalIdPrefix?: string;
     frame: SensoryProprioceptiveFrame;
@@ -491,6 +621,8 @@ export interface SleepCycleStepSummary {
   inferredTagsRemoved: number;
   templatesMined: number;
   templatesPruned: number;
+  workingBufferStaged: number;
+  workingBufferDropped: number;
   sigFlipLog: SigFlipRecord[];
   byJob: Record<SleepJobKind, number>;
 }
@@ -509,6 +641,9 @@ export interface SleepCycleStepResult {
   schedule: AdaptiveSleepSchedule;
   reconciliation: ReconciliationReport;
   incremental: SleepIncrementalTelemetry;
+  consolidationReceipt: SleepConsolidationReceipt;
+  wakeUpActionQueue: WakeUpActionQueueItem[];
+  workingBufferAfter?: WorkingBufferEntry[];
   goapPlan?: SleepGoapPlanReport;
   calibrationGapDrive?: ReturnType<CalibrationTally['computeCalibrationGapDrive']>;
   cortexSummary?: SituationalSleepSummary;
@@ -1754,8 +1889,11 @@ function createEmptySummary(): SleepCycleStepSummary {
     inferredTagsRemoved: 0,
     templatesMined: 0,
     templatesPruned: 0,
+    workingBufferStaged: 0,
+    workingBufferDropped: 0,
     sigFlipLog: [],
     byJob: {
+      triage_working_buffer: 0,
       build_context: 0,
       link_ideas: 0,
       revise_confidence: 0,
@@ -2169,12 +2307,105 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const lexicon = input.lexicon ?? getDefaultYggdrasilLexicon();
   const commitPolicy: SleepCycleCommitPolicy = input.commitPolicy ?? 'stage-review';
   const cycleNumber = Math.max(1, Math.trunc(input.cycleNumber ?? 1));
-  const observer = input.observer ?? 'odin:sleep-cycle';
-  const role: ObserverRole = input.role ?? 'creator';
+  const role: ObserverRole = input.role ?? 'external';
+  const observer = sanitizeSleepObserverForRole(input.observer, role);
+  const isCreatorRole = role === 'creator';
+  const sleepAccessCache = new Map<string, boolean>();
+  const isCardAccessibleForSleep = (card: CoreCardRecord | undefined): card is CoreCardRecord => {
+    if (!isSleepWorkingCard(card)) return false;
+    if (isCreatorRole) return true;
+    const cached = sleepAccessCache.get(card.nuid);
+    if (cached !== undefined) return cached;
+    const bState = card.boundary?.state ?? 'open';
+    const clearance = card.boundary?.clearance ?? 'public';
+    if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+      sleepAccessCache.set(card.nuid, false);
+      return false;
+    }
+    const allowed = filterCardForObserver(world, card, { observer, role }) !== null;
+    sleepAccessCache.set(card.nuid, allowed);
+    return allowed;
+  };
   const highThreshold = input.highConfidenceThreshold ?? DEFAULT_SLEEP_CYCLE_CONFIG.highConfidenceThreshold;
   const caps: SleepCycleCapConfig = {
     ...DEFAULT_SLEEP_CYCLE_CONFIG.caps,
     ...(input.caps ?? {}),
+  };
+
+  const workingBufferEnabled = input.enableWorkingBufferTriage !== false;
+  const boundedWorkingBufferInput: WorkingBufferEntry[] = Array.isArray(input.workingBuffer)
+    ? input.workingBuffer.slice(Math.max(0, input.workingBuffer.length - WORKING_BUFFER_MAX_ENTRIES))
+    : [];
+  const sortedBufferForDigest = boundedWorkingBufferInput
+    .slice()
+    .sort((a, b) => compareCodeUnit(String(a.entryId), String(b.entryId)));
+  const hasUntriagedWorkingBuffer =
+    workingBufferEnabled && sortedBufferForDigest.some((e) => e && !e.triaged);
+
+  const visibleDigestCardLines: string[] = [];
+  for (const c of world.cards.values()) {
+    if (!isCardAccessibleForSleep(c)) continue;
+    visibleDigestCardLines.push(`${c.nuid}:${c.version}:${String(c.fields?.status ?? '')}`);
+  }
+  visibleDigestCardLines.sort(compareCodeUnit);
+  const inputDigest = computeDualLaneDigestHex(
+    [
+      `c=${cycleNumber}`,
+      `r=${role}`,
+      `p=${commitPolicy}`,
+      `cards=${visibleDigestCardLines.join(',')}`,
+      `buf=${sortedBufferForDigest
+        .map((e) => `${e.entryId}:${e.ageTicks}:${e.triaged ? 1 : 0}:${e.scoreMilli}:${e.sourceFamilyId ?? ''}`)
+        .join(',')}`,
+    ].join('|'),
+  );
+
+  const finalizeReceiptAndQueue = (opts: {
+    bufferDropped: number;
+    proposalsList: readonly SleepProposal[];
+    stepSummary: SleepCycleStepSummary;
+    settledTbdNuids?: ReadonlySet<string>;
+    contradictionNuids?: ReadonlySet<string>;
+  }): { consolidationReceipt: SleepConsolidationReceipt; wakeUpActionQueue: WakeUpActionQueueItem[] } => {
+    const queue = buildWakeUpActionQueueFromWorld(world, {
+      observer,
+      role,
+      settledTbdNuids: opts.settledTbdNuids,
+      contradictionNuids: opts.contradictionNuids,
+      pendingProposals: opts.proposalsList,
+      limit: input.wakeUpQueueLimit,
+    });
+    const stagedTotal = opts.proposalsList.filter((p) => !p.applied && !p.blockedByImmune).length;
+    const promoted = opts.stepSummary.promotedToAsserted;
+    const contested = opts.stepSummary.contradictionsDetected + opts.stepSummary.markedDisputed;
+    const retracted = opts.stepSummary.coldStored + opts.stepSummary.inferredTagsRemoved;
+    const outputDigest = computeDualLaneDigestHex(
+      [
+        `in=${inputDigest}`,
+        `bd=${opts.bufferDropped}`,
+        `st=${stagedTotal}`,
+        `pr=${promoted}`,
+        `ct=${contested}`,
+        `rt=${retracted}`,
+        `props=${opts.proposalsList
+          .map((p) => `${p.id}:${p.applied ? 1 : 0}:${p.blockedByImmune ? 1 : 0}`)
+          .sort(compareCodeUnit)
+          .join(',')}`,
+        `wq=${queue.map((q) => `${q.cardNuid}:${q.reason}:${q.priorityMilli}`).join(',')}`,
+      ].join('|'),
+    );
+    return {
+      consolidationReceipt: {
+        bufferDropped: opts.bufferDropped,
+        staged: stagedTotal,
+        promoted,
+        contested,
+        retracted,
+        inputDigest,
+        outputDigest,
+      },
+      wakeUpActionQueue: queue,
+    };
   };
 
   const preSchedule = computeAdaptiveSleepSchedule({
@@ -2195,7 +2426,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const proposals: SleepProposal[] = [];
   let totalActiveCards = 0;
   for (const c of world.cards.values()) {
-    if (isSleepWorkingCard(c)) totalActiveCards += 1;
+    if (isCardAccessibleForSleep(c)) totalActiveCards += 1;
   }
   const createIncrementalTelemetry = (
     partial: Partial<SleepIncrementalTelemetry>,
@@ -2228,6 +2459,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     );
     stepBehavioralDecision = behavioralDecision;
     if (!behavioralDecision.allowed) {
+      const earlyOut = finalizeReceiptAndQueue({ bufferDropped: 0, proposalsList: proposals, stepSummary: summary });
       return {
         ok: false,
         cycle: cycleNumber,
@@ -2248,6 +2480,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           changeCursorBefore: input.sinceChangeCursor ?? 0,
           changeCursorAfter: world.changes.length,
         }),
+        consolidationReceipt: earlyOut.consolidationReceipt,
+        wakeUpActionQueue: earlyOut.wakeUpActionQueue,
+        ...(input.workingBuffer ? { workingBufferAfter: boundedWorkingBufferInput } : {}),
         pausedReason: behavioralDecision.reason,
         behavioralDecision,
       };
@@ -2255,6 +2490,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   }
 
   if (!preSchedule.shouldRun && preSchedule.mode === 'paused') {
+    const earlyOut = finalizeReceiptAndQueue({ bufferDropped: 0, proposalsList: proposals, stepSummary: summary });
     return {
       ok: false,
       cycle: cycleNumber,
@@ -2275,6 +2511,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         changeCursorBefore: input.sinceChangeCursor ?? 0,
         changeCursorAfter: world.changes.length,
       }),
+      consolidationReceipt: earlyOut.consolidationReceipt,
+      wakeUpActionQueue: earlyOut.wakeUpActionQueue,
+      ...(input.workingBuffer ? { workingBufferAfter: boundedWorkingBufferInput } : {}),
       pausedReason: preSchedule.stopReason,
     };
   }
@@ -2351,7 +2590,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   if (
     !dirtyInfo.fullScan &&
     dirtyInfo.neighborhoodNuids.length === 0 &&
-    dirtyInfo.changedLinkIds.length === 0
+    dirtyInfo.changedLinkIds.length === 0 &&
+    !hasUntriagedWorkingBuffer
   ) {
     const idleSchedule = computeAdaptiveSleepSchedule({
       world,
@@ -2363,6 +2603,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         highConfidenceThreshold: highThreshold,
       },
     });
+    const idleOut = finalizeReceiptAndQueue({ bufferDropped: 0, proposalsList: proposals, stepSummary: summary });
     return {
       ok: true,
       cycle: cycleNumber,
@@ -2387,6 +2628,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         changeCursorAfter: dirtyInfo.changeCursorAfter,
         shortCircuitedIdle: true,
       }),
+      consolidationReceipt: idleOut.consolidationReceipt,
+      wakeUpActionQueue: idleOut.wakeUpActionQueue,
+      ...(input.workingBuffer ? { workingBufferAfter: boundedWorkingBufferInput } : {}),
     };
   }
 
@@ -2411,7 +2655,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const listActiveWorkingCards = (): CoreCardRecord[] => {
     const out: CoreCardRecord[] = [];
     for (const c of world.cards.values()) {
-      if (!isSleepWorkingCard(c)) continue;
+      if (!isCardAccessibleForSleep(c)) continue;
       out.push(c);
     }
     return out;
@@ -2443,13 +2687,14 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     const out: CoreCardRecord[] = [];
     for (const nuid of scopeNuidSet) {
       const c = world.cards.get(nuid);
-      if (!isSleepWorkingCard(c)) continue;
+      if (!isCardAccessibleForSleep(c)) continue;
       out.push(c);
     }
     return out;
   };
 
   const blockedByJob: Record<SleepJobKind, number> = {
+    triage_working_buffer: 0,
     build_context: 0,
     link_ideas: 0,
     revise_confidence: 0,
@@ -2526,6 +2771,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const goapPlan = planSleepConsolidationGoap({
     actionBudget,
     pressure: {
+      workingBufferPresent: hasUntriagedWorkingBuffer,
       duplicatesPresent: duplicatesPressure || activeBeforeDiscover.length >= 2,
       unlinkedPresent: underLinkedCount >= 2,
       confidenceWorkPresent: confidencePressure,
@@ -2536,6 +2782,68 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     cycleNumber,
     tick: world.tick,
   });
+
+  // ── Job 0: Triage Bounded Working Episodic Buffer (Ring 1, stage-only) ────
+  let workingBufferDropped = 0;
+  let workingBufferAfter: WorkingBufferEntry[] | undefined = input.workingBuffer
+    ? boundedWorkingBufferInput.slice()
+    : undefined;
+  if (workingBufferEnabled && input.workingBuffer) {
+    const nextBuffer: WorkingBufferEntry[] = [];
+    for (const rawEntry of sortedBufferForDigest) {
+      if (!rawEntry) continue;
+      if (rawEntry.triaged) {
+        nextBuffer.push(rawEntry);
+        continue;
+      }
+      const computedScore = scoreWorkingBufferEntryMilli(rawEntry.salienceSignals ?? {});
+      const scoreMilli =
+        computedScore > 0
+          ? computedScore
+          : Math.max(0, Math.min(1000, Math.trunc(Number(rawEntry.scoreMilli) || 0)));
+      if (scoreMilli >= WORKING_BUFFER_STAGE_THRESHOLD_MILLI) {
+        proposals.push({
+          id: `triage:${rawEntry.entryId}`,
+          job: 'triage_working_buffer',
+          confidenceMilli: scoreMilli,
+          summary: `Stage provisional note from ${rawEntry.sourceKind}:${rawEntry.sourceId} (score=${scoreMilli})`,
+          safeToAutoApply: false,
+          applied: false,
+          blockedByImmune: false,
+          immuneVerdict: { allowed: true, severity: 'ok', reasons: [] },
+          detail: {
+            shadowBlock: true,
+            provisionalStatus: 'provisional',
+            entryId: rawEntry.entryId,
+            sourceKind: rawEntry.sourceKind,
+            sourceId: rawEntry.sourceId,
+            text: rawEntry.text,
+            scoreMilli,
+            ...(rawEntry.sourceFamilyId ? { sourceFamilyId: rawEntry.sourceFamilyId } : {}),
+          },
+        });
+        summary.workingBufferStaged += 1;
+        nextBuffer.push({ ...rawEntry, scoreMilli, triaged: true });
+      } else if (Math.trunc(Number(rawEntry.ageTicks) || 0) >= WORKING_BUFFER_EXPIRY_TICKS) {
+        workingBufferDropped += 1;
+        summary.workingBufferDropped += 1;
+      } else {
+        nextBuffer.push({
+          ...rawEntry,
+          scoreMilli,
+          ageTicks: Math.max(0, Math.trunc(Number(rawEntry.ageTicks) || 0)) + 1,
+        });
+      }
+    }
+    while (nextBuffer.length > WORKING_BUFFER_MAX_ENTRIES) {
+      const expIdx = nextBuffer.findIndex(
+        (e) => e.triaged || e.ageTicks >= WORKING_BUFFER_EXPIRY_TICKS,
+      );
+      if (expIdx >= 0) nextBuffer.splice(expIdx, 1);
+      else nextBuffer.shift();
+    }
+    workingBufferAfter = nextBuffer;
+  }
   const job2AppliedCap =
     goapPlan.budgetByJob.discover_and_settle_tbd > 0
       ? goapPlan.budgetByJob.discover_and_settle_tbd
@@ -4417,6 +4725,12 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       })
     : undefined;
 
+  const finalized = finalizeReceiptAndQueue({
+    bufferDropped: workingBufferDropped,
+    proposalsList: proposals,
+    stepSummary: summary,
+  });
+
   return {
     ok: true,
     cycle: cycleNumber,
@@ -4424,6 +4738,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     batchId: appliedCount > 0 ? batchId : null,
     progressed:
       appliedCount > 0 ||
+      summary.workingBufferStaged > 0 ||
+      workingBufferDropped > 0 ||
       (cortexSummary !== undefined && (cortexSummary.fitNotesCount > 0 || cortexSummary.hebbUpdatedCount > 0)),
     appliedCount,
     stagedCount,
@@ -4432,6 +4748,9 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     summary,
     schedule: postSchedule,
     reconciliation: recon,
+    consolidationReceipt: finalized.consolidationReceipt,
+    wakeUpActionQueue: finalized.wakeUpActionQueue,
+    ...(workingBufferAfter !== undefined ? { workingBufferAfter } : {}),
     goapPlan,
     ...(input.calibrationTally ? { calibrationGapDrive: input.calibrationTally.computeCalibrationGapDrive() } : {}),
     ...(cortexSummary ? { cortexSummary } : {}),
@@ -4537,6 +4856,8 @@ export function runCoreSleepCycles(input: SleepCycleRunInput): SleepCycleRunResu
     totals.compactedAndSealed += step.summary.compactedAndSealed;
     totals.templatesMined += step.summary.templatesMined;
     totals.templatesPruned += step.summary.templatesPruned;
+    totals.workingBufferStaged += step.summary.workingBufferStaged;
+    totals.workingBufferDropped += step.summary.workingBufferDropped;
     for (const k of Object.keys(totals.byJob) as SleepJobKind[]) {
       totals.byJob[k] += step.summary.byJob[k];
     }
@@ -4839,6 +5160,11 @@ export const NOTT_CODENAME = 'Nótt' as const;
 export const Nott = {
   codename: NOTT_CODENAME,
   DEFAULT_SLEEP_CYCLE_CONFIG,
+  WORKING_BUFFER_MAX_ENTRIES,
+  WORKING_BUFFER_EXPIRY_TICKS,
+  WORKING_BUFFER_STAGE_THRESHOLD_MILLI,
+  scoreWorkingBufferEntryMilli,
+  appendToWorkingBuffer,
   collectSleepDirtySet,
   evaluateSleepImmuneGate,
   computeAdaptiveSleepSchedule,

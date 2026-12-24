@@ -159,6 +159,11 @@ export function resetIngestSession() {
   jobs.reset();
   sleepCycleRunner.lmStatus = 'idle';
   sleepCycleRunner.lastStepSummary = { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 };
+  sleepCycleRunner.workingEpisodicBuffer = [];
+  sleepCycleRunner.workingBufferSeq = 0;
+  sleepCycleRunner.lastConsolidationReceipt = null;
+  sleepCycleRunner.lastConsolidationReceiptRole = null;
+  sleepCycleRunner.lastWakeUpActionQueue = [];
   sleepCycleRunner.caps = { ...SLEEP_CYCLE_DEFAULTS.defaultCaps };
   rt.state = createCleanVaultSession();
   setLearningFrozen(false);

@@ -105,6 +105,7 @@ test('core sleep cycle runs cleanly past 1,000 cards using inverted link index w
   const startedAt = Date.now();
   const res = runCoreSleepCycleStep({
     engine,
+    role: 'creator',
     commitPolicy: 'auto-high-confidence',
     maxActionsPerCycle: 16,
     cycleNumber: 1,
@@ -120,6 +121,7 @@ test('core sleep cycle runs cleanly past 1,000 cards using inverted link index w
   // Confirm stage-review on the same 1,000-card vault stages proposals cleanly without stalling
   const staged = runCoreSleepCycleStep({
     engine,
+    role: 'creator',
     commitPolicy: 'stage-review',
     maxActionsPerCycle: 16,
     cycleNumber: 2,

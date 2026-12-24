@@ -16,6 +16,23 @@ import {
   type TagActionBehaviorRegistry,
 } from '../../tags/tagActionBehaviors';
 import { gatherSmartActions, type SmartActionActorState } from './smartActions';
+import {
+  WAKE_UP_QUEUE_DEFAULT_LIMIT,
+  WAKE_UP_QUEUE_MAX_LIMIT,
+  clampWakeUpQueueLimit,
+  rankAndFilterWakeUpQueue,
+  type WakeUpActionQueueItem,
+  type WakeUpActionReason,
+} from './cardAffordances';
+
+export {
+  WAKE_UP_QUEUE_DEFAULT_LIMIT,
+  WAKE_UP_QUEUE_MAX_LIMIT,
+  clampWakeUpQueueLimit,
+  rankAndFilterWakeUpQueue,
+  type WakeUpActionQueueItem,
+  type WakeUpActionReason,
+};
 
 export type UnifiedActionSource = 'tag_behavior' | 'smart_action' | 'action_registry';
 
@@ -474,4 +491,188 @@ export function executeUnifiedSmartAction(
     };
   }
   return actionRegistry.executeAction(actionId, ctx);
+}
+
+export interface BuildWakeUpActionQueueOptions {
+  readonly observer?: string;
+  readonly role?: ObserverRole;
+  readonly settledTbdNuids?: ReadonlySet<string> | readonly string[];
+  readonly contradictionNuids?: ReadonlySet<string> | readonly string[];
+  readonly pendingProposals?: ReadonlyArray<{
+    readonly id: string;
+    readonly job: string;
+    readonly targetNuid?: string;
+    readonly summary?: string;
+    readonly blockedByImmune?: boolean;
+    readonly detail?: Record<string, unknown>;
+  }>;
+  readonly limit?: number;
+}
+
+const WAKE_UP_TAG_SPECS: ReadonlyArray<{
+  readonly tag: string;
+  readonly reason: WakeUpActionReason;
+  readonly priorityMilli: number;
+  readonly actionId: string;
+  readonly label: string;
+}> = [
+  {
+    tag: '#contradiction_detected',
+    reason: 'contradiction_detected',
+    priorityMilli: 950,
+    actionId: '@ACT:resolve_contradiction',
+    label: 'Resolve Contradiction',
+  },
+  {
+    tag: '#needs_review',
+    reason: 'needs_review',
+    priorityMilli: 750,
+    actionId: '@ACT:review_flagged_node',
+    label: 'Review Flagged Node',
+  },
+  {
+    tag: '#stale_claim',
+    reason: 'stale_claim',
+    priorityMilli: 600,
+    actionId: '@ACT:refresh_stale_claim',
+    label: 'Refresh Stale Claim',
+  },
+];
+
+function collectCardAllTagStrings(card: CoreCardRecord): Set<string> {
+  const tags = new Set<string>();
+  for (const t of card.tags ?? []) {
+    const clean = String(t ?? '').trim().toLowerCase();
+    if (clean) tags.add(clean.startsWith('#') ? clean : `#${clean}`);
+  }
+  for (const t of readInferredTagStrings(card)) {
+    const clean = String(t ?? '').trim().toLowerCase();
+    if (clean) tags.add(clean.startsWith('#') ? clean : `#${clean}`);
+  }
+  return tags;
+}
+
+function cardPrivacyBoundaryForWakeUp(card: CoreCardRecord): 'public' | 'private' | 'sealed' {
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+    return 'sealed';
+  }
+  const hasSealedTag = (card.tags ?? []).some((t) => {
+    const low = String(t ?? '').trim().toLowerCase();
+    return low === '#leakage_risk' || low === '#redacted_vault' || low === 'sealed' || low === '#sealed';
+  });
+  if (hasSealedTag) return 'sealed';
+  if (clearance === 'hidden' || clearance === 'known-to-related') return 'private';
+  return 'public';
+}
+
+/**
+ * Builds the deterministic, Heimdall-filtered wake-up smart-action queue from world state and
+ * Sleep proposals. Priority order (integer milli + `compareCodeUnit(cardNuid)` tie-break):
+ * `#contradiction_detected` (950) -> settled `[TBD]` (850) -> `#needs_review` (750) -> `#stale_claim` (600).
+ */
+export function buildWakeUpActionQueueFromWorld(
+  world: CoreWorldState,
+  options: BuildWakeUpActionQueueOptions = {},
+): WakeUpActionQueueItem[] {
+  const settledSet = new Set<string>(
+    options.settledTbdNuids ? Array.from(options.settledTbdNuids) : [],
+  );
+  const contradictionSet = new Set<string>(
+    options.contradictionNuids ? Array.from(options.contradictionNuids) : [],
+  );
+  const stagedTagsByNuid = new Map<string, Set<string>>();
+  for (const prop of options.pendingProposals ?? []) {
+    if (!prop || prop.blockedByImmune || !prop.targetNuid) continue;
+    if (prop.job === 'discover_and_settle_tbd') {
+      settledSet.add(prop.targetNuid);
+    }
+    if (prop.id.startsWith('autotag:') && Array.isArray(prop.detail?.added)) {
+      let bucket = stagedTagsByNuid.get(prop.targetNuid);
+      if (!bucket) {
+        bucket = new Set<string>();
+        stagedTagsByNuid.set(prop.targetNuid, bucket);
+      }
+      for (const rawTag of prop.detail.added as unknown[]) {
+        const clean = String(rawTag ?? '').trim().toLowerCase();
+        if (clean) bucket.add(clean.startsWith('#') ? clean : `#${clean}`);
+      }
+    }
+  }
+
+  const cards = Array.from(world.cards.values())
+    .filter((c) => c && !c.deleted)
+    .sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+
+  const candidates: WakeUpActionQueueItem[] = [];
+  for (const card of cards) {
+    const tagSet = collectCardAllTagStrings(card);
+    const stagedForCard = stagedTagsByNuid.get(card.nuid);
+    if (stagedForCard) {
+      for (const st of stagedForCard) tagSet.add(st);
+    }
+    const privacyBoundary = cardPrivacyBoundaryForWakeUp(card);
+    const statusLow = String(card.fields?.status ?? '').trim().toLowerCase();
+    const isContradicted =
+      tagSet.has('#contradiction_detected') ||
+      contradictionSet.has(card.nuid) ||
+      statusLow === 'disputed' ||
+      String(card.fields?.contradiction_flag ?? '').trim().toLowerCase() === 'true';
+
+    if (isContradicted) {
+      const spec = WAKE_UP_TAG_SPECS[0];
+      candidates.push({
+        id: `wakeup:${card.nuid}:contradiction_detected`,
+        cardNuid: card.nuid,
+        cardTitle: card.title,
+        reason: spec.reason,
+        triggerTag: spec.tag,
+        priorityMilli: spec.priorityMilli,
+        actionId: spec.actionId,
+        label: spec.label,
+        summary: `Resolve contradiction on "${card.title}"`,
+        privacyBoundary,
+      });
+    }
+
+    if (settledSet.has(card.nuid)) {
+      candidates.push({
+        id: `wakeup:${card.nuid}:tbd_settled`,
+        cardNuid: card.nuid,
+        cardTitle: card.title,
+        reason: 'tbd_settled',
+        triggerTag: '#tbd_settled',
+        priorityMilli: 850,
+        actionId: '@ACT:review_settled_tbd',
+        label: 'Review Settled [TBD]',
+        summary: `Review settled [TBD] on "${card.title}"`,
+        privacyBoundary,
+      });
+    }
+
+    for (let i = 1; i < WAKE_UP_TAG_SPECS.length; i += 1) {
+      const spec = WAKE_UP_TAG_SPECS[i];
+      if (!tagSet.has(spec.tag)) continue;
+      candidates.push({
+        id: `wakeup:${card.nuid}:${spec.reason}`,
+        cardNuid: card.nuid,
+        cardTitle: card.title,
+        reason: spec.reason,
+        triggerTag: spec.tag,
+        priorityMilli: spec.priorityMilli,
+        actionId: spec.actionId,
+        label: spec.label,
+        summary: `${spec.label}: "${card.title}"`,
+        privacyBoundary,
+      });
+    }
+  }
+
+  return rankAndFilterWakeUpQueue(candidates, {
+    world,
+    observer: options.observer,
+    role: options.role,
+    limit: options.limit,
+  });
 }

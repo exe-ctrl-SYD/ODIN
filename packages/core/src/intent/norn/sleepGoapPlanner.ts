@@ -17,6 +17,7 @@ import { compareCodeUnit } from '../../kernel/fixedMath';
 import { planGoal } from '../../sim/decisionPipeline';
 
 export type SleepGoapJobKind =
+  | 'triage_working_buffer'
   | 'merge_duplicates'
   | 'link_ideas'
   | 'revise_confidence'
@@ -29,11 +30,13 @@ export const SLEEP_GOAP_ACTION_IDS = [
   'sleep_revise_confidence',
   'sleep_discover_and_settle_tbd',
   'sleep_build_context',
+  'sleep_triage_working_buffer',
 ] as const;
 
 export type SleepGoapActionId = (typeof SLEEP_GOAP_ACTION_IDS)[number];
 
 const ACTION_TO_JOB: Record<string, SleepGoapJobKind> = {
+  sleep_triage_working_buffer: 'triage_working_buffer',
   sleep_merge_duplicates: 'merge_duplicates',
   sleep_link_ideas: 'link_ideas',
   sleep_revise_confidence: 'revise_confidence',
@@ -42,6 +45,7 @@ const ACTION_TO_JOB: Record<string, SleepGoapJobKind> = {
 };
 
 const JOB_TO_ACTION: Record<SleepGoapJobKind, SleepGoapActionId> = {
+  triage_working_buffer: 'sleep_triage_working_buffer',
   merge_duplicates: 'sleep_merge_duplicates',
   link_ideas: 'sleep_link_ideas',
   revise_confidence: 'sleep_revise_confidence',
@@ -51,6 +55,22 @@ const JOB_TO_ACTION: Record<SleepGoapJobKind, SleepGoapActionId> = {
 
 // Distinct parents/tags isolate ActionRegistry failure/success track-record adjustments per Sleep job.
 export const DEFAULT_SLEEP_GOAP_ACTIONS: readonly RegisterActionInput[] = [
+  {
+    id: 'sleep_triage_working_buffer',
+    name: 'Triage Working Episodic Buffer (Job 0)',
+    domain: 'cognitive',
+    cost: 0.95,
+    pre: ['working_buffer_present == true'],
+    eff: ['set working_buffer_triaged = true', 'set consolidation_progressed = true'],
+    tags: ['sleep_triage'],
+    parents: ['sleep_triage_family'],
+    author: 'system',
+    status: 'approved',
+    verb: 'triages_working_buffer',
+    primitive: 'ConsolidateCanon',
+    bark: 'Sleep triaging bounded working buffer entries into staged proposals or expiry.',
+    beat: 'stages salient working-buffer entries and drops expired chatter',
+  },
   {
     id: 'sleep_merge_duplicates',
     name: 'Merge Duplicate & Scope-Confirmed Cards',
@@ -134,6 +154,7 @@ export const DEFAULT_SLEEP_GOAP_ACTIONS: readonly RegisterActionInput[] = [
 ];
 
 export interface SleepGoapPressureSnapshot {
+  workingBufferPresent?: boolean;
   duplicatesPresent: boolean;
   unlinkedPresent: boolean;
   confidenceWorkPresent: boolean;
@@ -175,6 +196,7 @@ export function registerSleepGoapActions(
 
 function emptyBudgetMap(): Record<SleepGoapJobKind, number> {
   return {
+    triage_working_buffer: 0,
     merge_duplicates: 0,
     link_ideas: 0,
     revise_confidence: 0,
@@ -215,6 +237,21 @@ function allocateBalancedBudgets(
     if (remainder <= 0) break;
     budgets[job] += 1;
     remainder -= 1;
+  }
+
+  // Cap Job 0 triage budget when higher-priority consolidation jobs are active so it never starves merges/links/confidence.
+  const highPriorityRecipients = primaryJobs.filter(
+    (j) => j === 'merge_duplicates' || j === 'link_ideas' || j === 'revise_confidence',
+  );
+  if (highPriorityRecipients.length > 0 && budgets.triage_working_buffer > 0) {
+    const maxTriageShare = Math.max(1, Math.floor(safeBudget / 4));
+    if (budgets.triage_working_buffer > maxTriageShare) {
+      const surplus = budgets.triage_working_buffer - maxTriageShare;
+      budgets.triage_working_buffer = maxTriageShare;
+      for (let i = 0; i < surplus; i += 1) {
+        budgets[highPriorityRecipients[i % highPriorityRecipients.length]] += 1;
+      }
+    }
   }
 
   // Prevent discovery from crowding out higher-priority merges/links when both are active.
@@ -269,11 +306,13 @@ export function planSleepConsolidationGoap(params: {
   }
 
   const facts: FactState = {
+    working_buffer_present: Boolean(pressure.workingBufferPresent),
     duplicates_present: pressure.duplicatesPresent,
     unlinked_cards_present: pressure.unlinkedPresent,
     confidence_work_present: pressure.confidenceWorkPresent,
     tbd_or_discovery_present: pressure.tbdOrDiscoveryPresent,
     context_work_present: pressure.contextWorkPresent,
+    working_buffer_triaged: false,
     duplicates_resolved: false,
     graph_connected: false,
     beliefs_calibrated: false,
@@ -283,6 +322,7 @@ export function planSleepConsolidationGoap(params: {
   };
 
   const desiredFacts: GoalDefinition['desiredFacts'][number][] = [];
+  if (pressure.workingBufferPresent) desiredFacts.push({ fact: 'working_buffer_triaged', operator: 'truthy' });
   if (pressure.duplicatesPresent) desiredFacts.push({ fact: 'duplicates_resolved', operator: 'truthy' });
   if (pressure.unlinkedPresent) desiredFacts.push({ fact: 'graph_connected', operator: 'truthy' });
   if (pressure.confidenceWorkPresent) desiredFacts.push({ fact: 'beliefs_calibrated', operator: 'truthy' });
@@ -335,6 +375,7 @@ export function planSleepConsolidationGoap(params: {
   } else {
     // Fallback ordering by lowest effective cost if goal had zero active signals
     const activeFallbackJobs: SleepGoapJobKind[] = [];
+    if (pressure.workingBufferPresent) activeFallbackJobs.push('triage_working_buffer');
     if (pressure.duplicatesPresent) activeFallbackJobs.push('merge_duplicates');
     if (pressure.unlinkedPresent) activeFallbackJobs.push('link_ideas');
     if (pressure.confidenceWorkPresent) activeFallbackJobs.push('revise_confidence');
