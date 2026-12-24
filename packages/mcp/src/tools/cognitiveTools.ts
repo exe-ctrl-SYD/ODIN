@@ -15,8 +15,10 @@ import {
   assessClaimPairContradiction,
   attendWorkingDesk,
   buildCsrFromWorld,
+  buildWakeUpActionQueueFromWorld,
   buildYmirLoreScriptDraft,
   checkPassageContradictions,
+  clampWakeUpQueueLimit,
   collapseSuperpositions,
   combineSourceEvidence,
   compareCodeUnit,
@@ -52,6 +54,8 @@ import {
   type CspConstraintDef,
   type CspProblem,
   type HiddenFactCandidate,
+  type ObserverRole,
+  type SleepConsolidationReceipt,
   type SourceTrustTier,
   type WorkingDeskVisibility,
 } from '@workspace/core';
@@ -85,6 +89,7 @@ interface StagedSleepReview {
 }
 
 const stagedSleepBySession = new WeakMap<OdinMcpSession, StagedSleepReview>();
+const lastReceiptBySession = new WeakMap<OdinMcpSession, { receipt: SleepConsolidationReceipt; role: ObserverRole }>();
 
 function getStagedSleepPath(session: OdinMcpSession): string {
   return path.join(session.getWorkspacePaths().dir, 'odin-staged-sleep.json');
@@ -1137,9 +1142,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
   // 10. ODIN_CORTEX — Situational Cortex GAR, Working Desk v5 + RSP, Ymir Organ & BDI / Midgard
   const cortexSchema = z.object({
     action: z
-      .enum(['gar_recall', 'desk_focus', 'ymir_status', 'ymir_step', 'bdi_view', 'bdi_assert', 'midgard_step'])
+      .enum(['gar_recall', 'desk_focus', 'ymir_status', 'ymir_step', 'bdi_view', 'bdi_assert', 'midgard_step', 'consolidation_status'])
       .default('desk_focus')
-      .describe('Run Situational Cortex novelty & GAR associative check, focus Working Desk v5 attention + RSP kinetics, inspect/step Ymir Wants & Promise Book mood FSM, or manage BDI subjective agent beliefs & Midgard ticks.'),
+      .describe('GAR, Working Desk, Ymir, BDI/Midgard, or read-only Ring 1 consolidation_status.'),
     queryTokens: z.array(z.string()).optional().describe('Situation cues or attention query terms.'),
     topK: z.number().int().min(1).max(16).optional(),
     agentId: z.string().optional().describe('Subjective BDI agent observer ID (for Theory-of-Mind stale/false beliefs).'),
@@ -1165,6 +1170,32 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       const engine = session.getEngine();
       const world = session.getWorld();
       const worldId = session.getWorldId();
+
+      if (args.action === 'consolidation_status') {
+        const limit = args.topK ? clampWakeUpQueueLimit(args.topK) : 12;
+        const wakeUpActionQueue = buildWakeUpActionQueueFromWorld(world, {
+          observer: eff.observer,
+          role: eff.role,
+          limit,
+        });
+        const cached = lastReceiptBySession.get(session) ?? null;
+        const canSeeReceipt =
+          cached !== null && (eff.role === 'creator' || cached.role !== 'creator');
+        const consolidationReceipt = canSeeReceipt ? cached.receipt : null;
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Cortex consolidation_status (readOnly=true): wakeup=${wakeUpActionQueue.length} receipt=${consolidationReceipt ? consolidationReceipt.outputDigest : 'none'}`,
+          {
+            ok: true,
+            action: 'consolidation_status',
+            readOnly: true,
+            observer: eff.observer,
+            role: eff.role,
+            clampedFromEscalation: eff.clampedFromEscalation,
+            wakeUpActionQueue,
+            consolidationReceipt,
+          },
+        );
+      }
 
       if (args.action === 'gar_recall') {
         const cortex = session.getSituationalCortex();
@@ -1622,9 +1653,12 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           incremental: staged.incremental,
           sinceChangeCursor: staged.sinceChangeCursor,
           maxActionsPerCycle: staged.maxActions,
+          observer: eff.observer,
+          role: eff.role,
           ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
           ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
         });
+        lastReceiptBySession.set(session, { receipt: sleepRes.consolidationReceipt, role: eff.role });
         if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
           session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
         }
@@ -1648,6 +1682,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             templatesPruned: sleepRes.summary.templatesPruned,
             echoCoolingHeatMilli: sleepRes.cortexSummary?.echoCoolingHeatMilli ?? null,
             behavioralDecision: sleepRes.behavioralDecision?.decision ?? null,
+            consolidationReceipt: sleepRes.consolidationReceipt,
+            wakeUpActionQueue: sleepRes.wakeUpActionQueue,
           },
         );
       }
@@ -1673,9 +1709,12 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             incremental: useIncremental,
             sinceChangeCursor: cursorStart,
             maxActionsPerCycle: args.maxActions ?? 10,
+            observer: eff.observer,
+            role: eff.role,
             ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
             ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
           });
+          lastReceiptBySession.set(session, { receipt: sleepRes.consolidationReceipt, role: eff.role });
           if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
             session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
           }
@@ -1722,6 +1761,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
               stagedCount: sleepRes.stagedCount,
               proposals: summaries,
               sleepSummary: sleepRes.summary,
+              consolidationReceipt: sleepRes.consolidationReceipt,
+              wakeUpActionQueue: sleepRes.wakeUpActionQueue,
               crucibleFlush: flushed,
             },
           };

@@ -191,6 +191,7 @@ function runSingleForgettingPass(): Omit<ForgettingCheckReport, 'replayIdentical
       beliefLedger: ledger,
       cycleNumber: cycle,
       commitPolicy: 'auto-high-confidence',
+      role: 'creator',
     });
   }
 

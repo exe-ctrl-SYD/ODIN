@@ -307,6 +307,11 @@ export const sleepCycleRunner = {
   modelName: 'qwen2.5:0.5b',
   lmStatus: 'idle',
   lastStepSummary: { stepAction: 'idle', displayState: 'idle', displayReason: 'Idle', appliedCount: 0, stagedCount: 0 },
+  workingEpisodicBuffer: [],
+  workingBufferSeq: 0,
+  lastConsolidationReceipt: null,
+  lastConsolidationReceiptRole: null,
+  lastWakeUpActionQueue: [],
   runAttemptsByWhisperId: new Map(),
   stats: {
     cyclesRun: 0,

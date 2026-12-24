@@ -5,9 +5,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
+  buildWakeUpActionQueueFromWorld,
+  clampWakeUpQueueLimit,
   createTagBehaviorRegistryForPacks,
   evaluateUnifiedSmartActions,
   normalizeSourceTrustTier,
+  rankAndFilterWakeUpQueue,
 } from '../../../../packages/core/dist/index.js';
 import {
   ROOT_ANCHOR_NUID,
@@ -26,7 +29,10 @@ import {
   rt,
   sleepCycleRunner,
 } from '../runtimeState.mjs';
-import { runSingleSleepCycleStep } from '../sleepAndSynthesis.mjs';
+import {
+  appendWorkingEpisodicBufferEntry,
+  runSingleSleepCycleStep,
+} from '../sleepAndSynthesis.mjs';
 import { formatStateCardSummary } from '../statePayloads.mjs';
 import {
   findCardByRef,
@@ -416,6 +422,7 @@ export function buildSidecarOpenApiSpec() {
             { name: 'blockers', in: 'query', schema: { type: 'string' }, description: 'Comma-separated active blocker names.' },
             { name: 'packs', in: 'query', schema: { type: 'string' }, description: 'Comma-separated tag pack IDs.' },
             { name: 'maxActions', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 128, default: 48 } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 32, default: 12 }, description: 'Wake-up smart-action queue cap (default 12, max 32).' },
           ],
           responses: { ...okEnvelope('Read-only smart actions evaluation'), 400: errorResponses[400], 403: errorResponses[403], 405: errorResponses[405], 500: errorResponses[500] },
         },
@@ -431,6 +438,8 @@ export function buildSidecarOpenApiSpec() {
                 schema: {
                   type: 'object',
                   properties: {
+                    limit: { type: 'integer', minimum: 1, maximum: 32, default: 12 },
+                    workingBuffer: { type: 'array', items: { type: 'object', additionalProperties: true } },
                     ...roleAndObserverBodyProps,
                   },
                 },
@@ -817,6 +826,20 @@ export async function handleSidecarV1Routes(req, res, url) {
         blocked = blocked.filter((receipt) => !sealedActionIds.has(receipt.actionId));
       }
 
+      const wakeUpLimit = clampWakeUpQueueLimit(url.searchParams.get('limit') ?? undefined);
+      const wakeUpActionQueue = buildWakeUpActionQueueFromWorld(world, {
+        observer: eff.observer,
+        role: eff.role,
+        limit: wakeUpLimit,
+      });
+      const canSeeLastReceipt =
+        eff.isCreator ||
+        (sleepCycleRunner.lastConsolidationReceipt !== null &&
+          sleepCycleRunner.lastConsolidationReceiptRole !== 'creator');
+      const consolidationReceipt = canSeeLastReceipt
+        ? sleepCycleRunner.lastConsolidationReceipt
+        : null;
+
       sendOk(res, {
         cardVisible: evaluation.cardVisible,
         observer: eff.observer,
@@ -825,6 +848,8 @@ export async function handleSidecarV1Routes(req, res, url) {
         available,
         blocked,
         whyBlocked: blocked,
+        wakeUpActionQueue,
+        consolidationReceipt,
         enabledPacks: evaluation.enabledPacks,
         activePackDigest: evaluation.activePackDigest,
         readOnly: true,
@@ -844,6 +869,14 @@ export async function handleSidecarV1Routes(req, res, url) {
       }
       const body = await readJsonBody(req);
       const eff = resolveSidecarObserver(body.observer, body.role);
+      const wakeUpLimit = clampWakeUpQueueLimit(body.limit);
+      if (Array.isArray(body.workingBuffer)) {
+        for (const item of body.workingBuffer) {
+          if (item && typeof item === 'object') {
+            appendWorkingEpisodicBufferEntry(item);
+          }
+        }
+      }
       const previousPolicy = sleepCycleRunner.commitPolicy;
       let stepRes;
       try {
@@ -860,6 +893,16 @@ export async function handleSidecarV1Routes(req, res, url) {
         sendErr(res, 409, 'CONFLICT', stepRes.error || 'Heap guard reached.');
         return true;
       }
+      const world = rt.state.engine.store.getWorld('default');
+      const wakeUpActionQueue = rankAndFilterWakeUpQueue(
+        Array.isArray(stepRes?.wakeUpActionQueue) ? stepRes.wakeUpActionQueue : [],
+        {
+          world,
+          observer: eff.observer,
+          role: eff.role,
+          limit: wakeUpLimit,
+        },
+      );
       sendOk(res, {
         status: stepRes?.displayState ?? stepRes?.status?.displayState ?? 'idle',
         stepAction: stepRes?.stepAction ?? 'idle',
@@ -867,6 +910,8 @@ export async function handleSidecarV1Routes(req, res, url) {
         stagedCount: Number(stepRes?.stagedCount ?? 0),
         displayReason: stepRes?.displayReason ?? '',
         commitPolicy: 'stage',
+        consolidationReceipt: stepRes?.consolidationReceipt ?? null,
+        wakeUpActionQueue,
         observer: eff.observer,
         role: eff.role,
         clampedFromEscalation: eff.clampedFromEscalation,
