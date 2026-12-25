@@ -166,8 +166,8 @@ test('Observatory build sync: real MCP telemetry, Phases 0-7 endpoints, 6/6 self
     const pantheon = await requestJson(baseUrl, '/api/core/pantheon');
     assert.equal(pantheon.status, 200);
     assert.ok(pantheon.json.pantheonCount >= 26);
-    assert.ok(pantheon.json.liveOrganCount >= 24);
-    assert.equal(pantheon.json.optInOrganCount, 2);
+    assert.ok(pantheon.json.liveOrganCount >= 23);
+    assert.equal(pantheon.json.optInOrganCount, 3);
     assert.ok(pantheon.json.mcpTotalCalls >= 4);
 
     const doctor = await requestJson(baseUrl, '/api/doctor');
@@ -178,8 +178,8 @@ test('Observatory build sync: real MCP telemetry, Phases 0-7 endpoints, 6/6 self
     assert.equal(probe.status, 200);
     assert.equal(probe.json.probe.ok, true);
     assert.ok(probe.json.liveOrgans, 'Expected liveOrgans telemetry on phase7-probe');
-    assert.equal(probe.json.liveOrgans.manifestCounts.live, 24);
-    assert.equal(probe.json.liveOrgans.manifestCounts.optIn, 2);
+    assert.equal(probe.json.liveOrgans.manifestCounts.live, 23);
+    assert.equal(probe.json.liveOrgans.manifestCounts.optIn, 3);
     assert.equal(probe.json.liveOrgans.ratatoskrActive, false);
 
     const proof = await requestJson(baseUrl, '/api/proof-demo/run', { method: 'POST', body: {} });

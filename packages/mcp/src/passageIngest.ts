@@ -909,26 +909,30 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   };
 
   const names: Array<{ name: string; sig?: string; sentence: string }> = [];
+  const sanitizeDerivedText = (text: string): string =>
+    organToggles.syn && !deps.synAlreadyApplied && text
+      ? applyDataJitsuShield(text).sanitizedText
+      : text;
   const pushName = (raw: string, sig: string | undefined, sentence: string): void => {
     const cleaned = stripLeadingDeterminers(stripTrailingClause(raw));
-    if (!cleaned || isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, deps.prose)) return;
-    names.push({ name: cleaned, sig, sentence });
+    if (!cleaned || isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, effectiveProse)) return;
+    names.push({ name: cleaned, sig, sentence: sanitizeDerivedText(sentence) });
   };
 
-  if (narratorName) pushName(narratorName, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? deps.prose);
+  if (narratorName) pushName(narratorName, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? effectiveProse);
   if (conflict && introduced) {
-    pushName(introduced, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? deps.prose);
+    pushName(introduced, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? effectiveProse);
   }
 
   for (const entity of deps.analysis.entities as TextacyExtractedEntity[]) {
-    const evidence = entity.evidenceSentences?.[0] || sentences[0] || deps.prose;
+    const evidence = entity.evidenceSentences?.[0] || sentences[0] || effectiveProse;
     pushName(entity.name, entity.sig, evidence);
   }
   for (const chunk of deps.analysis.nounChunks) {
     const phrase = cleanName(chunk.text || chunk.head || '');
     const head = cleanName(chunk.head || '');
     const chosen = phrase.includes(' ') ? phrase : head || phrase;
-    pushName(chosen, chunk.inferredSig, sentences[0] || deps.prose);
+    pushName(chosen, chunk.inferredSig, sentences[0] || effectiveProse);
   }
   for (const lt of liftedTriples) {
     pushName(lt.subject, undefined, lt.sentence);
@@ -975,7 +979,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     sentence: string,
   ): CoreCardRecord | null => {
     const name = canonicalEntityName(rawName);
-    if (!name || isRejectedEntityName(name, deps.lexicon, verbSurfaces, deps.prose)) return null;
+    if (!name || isRejectedEntityName(name, deps.lexicon, verbSurfaces, effectiveProse)) return null;
     const key = name.toLowerCase();
     const known = byKey.get(key);
     if (known) return known.card;
@@ -985,7 +989,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     }
     const sig = deps.inferSig(name, sigHint);
     const nuid = deps.allocateNuid(name, sig);
-    const span = findSourceSpan(deps.prose, name);
+    const span = findSourceSpan(effectiveProse, name);
     if (span) sourceSpans[nuid] = span;
 
     const isDefSubject =
@@ -994,6 +998,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
         sentenceOneDef!.subject.toLowerCase() === key);
     const summaryText = isDefSubject ? sentenceOneDef!.definition : `Mentioned in ${sourceTitle}`;
     const aliasSet = aliasesByKey.get(key);
+    const safeSentence = sanitizeDerivedText(sentence);
 
     const card: CoreCardRecord = {
       id: nuid,
@@ -1003,7 +1008,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       sig,
       type: sig,
       templateId: deps.templateId(sig),
-      content: sentence.slice(0, 2000),
+      content: safeSentence.slice(0, 2000),
       tags: provenance === 'ingest-stub' ? [INGEST_TAG, STUB_TAG] : [INGEST_TAG],
       fields: {
         summary: summaryText,
@@ -1012,7 +1017,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
         ...(span ? { source_span: span, source_start: span[0], source_end: span[1] } : {}),
         source_title: sourceTitle,
         provenance,
-        provenance_sentence: sentence.slice(0, 500),
+        provenance_sentence: safeSentence.slice(0, 500),
       },
     };
     deps.createCard(card);
@@ -1121,21 +1126,22 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     ) {
       return byKey.get(narratorName.toLowerCase())?.card ?? deps.findCard(narratorName);
     }
-    if (isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, deps.prose)) return null;
+    if (isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, effectiveProse)) return null;
     return (
       byKey.get(lower)?.card ??
       deps.findCard(cleaned) ??
-      ensureCard(cleaned, undefined, 'ingest-stub', sentence || deps.prose)
+      ensureCard(cleaned, undefined, 'ingest-stub', sanitizeDerivedText(sentence || effectiveProse))
     );
   };
 
   for (const triple of deps.analysis.svoTriples.slice(0, 48)) {
-    const subject = resolveEnd(triple.subject, triple.sentence);
-    const object = resolveEnd(triple.object, triple.sentence);
+    const safeTripleSentence = sanitizeDerivedText(triple.sentence);
+    const subject = resolveEnd(triple.subject, safeTripleSentence);
+    const object = resolveEnd(triple.object, safeTripleSentence);
     if (!subject || !object) continue;
     const rel = relSlug(triple.verbLemma || triple.verb || triple.predicate || 'relates_to');
-    addSentence(subject, triple.sentence);
-    addSentence(object, triple.sentence);
+    addSentence(subject, safeTripleSentence);
+    addSentence(object, safeTripleSentence);
     addLink(subject, object, rel);
   }
 

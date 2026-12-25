@@ -2844,12 +2844,22 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     const forsetiBonusById = Object.create(null) as Record<string, number>;
     if (organToggles.forseti && sortedBufferForDigest.length > 0) {
       const cap = Math.min(64, sortedBufferForDigest.length);
-      const querySample = sortedBufferForDigest
-        .slice(0, cap)
-        .map((e) => String(e?.text ?? '').trim())
+      const vaultAnchorTerms = activeBeforeDiscover
+        .slice()
+        .sort((a, b) => compareCodeUnit(a.nuid, b.nuid))
+        .slice(0, 32)
+        .map((c) => `${c.title} ${(c.tags ?? []).join(' ')}`.trim())
         .filter(Boolean)
         .join(' ')
         .slice(0, 240);
+      const querySample =
+        vaultAnchorTerms ||
+        sortedBufferForDigest
+          .slice(0, cap)
+          .map((e) => String(e?.text ?? '').trim())
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 240);
       if (querySample) {
         const bufferCandidates = sortedBufferForDigest.slice(0, cap).map((e) => ({
           id: e.entryId,
@@ -2868,6 +2878,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         }
       }
     }
+    const job0Proposals: SleepProposal[] = [];
     const nextBuffer: WorkingBufferEntry[] = [];
     for (const rawEntry of sortedBufferForDigest) {
       if (!rawEntry) continue;
@@ -2883,14 +2894,11 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         computedScore > 0
           ? computedScore
           : Math.max(0, Math.min(1000, Math.trunc(Number(rawEntry.scoreMilli) || 0)));
-      const scoreMilli =
-        baseScore > 0
-          ? baseScore
-          : forsetiScore >= WORKING_BUFFER_STAGE_THRESHOLD_MILLI && Object.keys(rawEntry.salienceSignals ?? {}).length === 0
-            ? 0
-            : baseScore;
+      const forsetiBonusMilli =
+        organToggles.forseti && baseScore > 0 ? Math.floor(forsetiScore / 5) : 0;
+      const scoreMilli = Math.min(1000, baseScore + forsetiBonusMilli);
       if (scoreMilli >= WORKING_BUFFER_STAGE_THRESHOLD_MILLI) {
-        proposals.push({
+        job0Proposals.push({
           id: `triage:${rawEntry.entryId}`,
           job: 'triage_working_buffer',
           confidenceMilli: scoreMilli,
@@ -2907,6 +2915,8 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
             sourceId: rawEntry.sourceId,
             text: rawEntry.text,
             scoreMilli,
+            baseScoreMilli: baseScore,
+            forsetiBonusMilli,
             ...(rawEntry.sourceFamilyId ? { sourceFamilyId: rawEntry.sourceFamilyId } : {}),
           },
         });
@@ -2922,6 +2932,10 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           ageTicks: Math.max(0, Math.trunc(Number(rawEntry.ageTicks) || 0)) + 1,
         });
       }
+    }
+    job0Proposals.sort((a, b) => b.confidenceMilli - a.confidenceMilli || compareCodeUnit(a.id, b.id));
+    for (let i = 0; i < job0Proposals.length; i += 1) {
+      proposals.push(job0Proposals[i]);
     }
     while (nextBuffer.length > WORKING_BUFFER_MAX_ENTRIES) {
       const expIdx = nextBuffer.findIndex(

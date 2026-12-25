@@ -272,6 +272,25 @@ test('PB-1, PB-2, and PB-3: central bearer auth, race-safe sleep override, strip
     assert.equal(crRecall.status, 200);
     assert.ok(crRecall.json.data.count >= 1);
     assert.ok(crRecall.text.includes(SEALED_CANARY));
+
+    // Legacy GET /api/core/card filters change-log diffs for non-creator roles.
+    for (const ncRole of ['external', 'player', 'writing-assistant']) {
+      const cardRes = await httpRequest(
+        baseUrl,
+        `/api/core/card?nuid=ODIN-CPT-PB-PUB&role=${ncRole}&observer=${ncRole}:test`,
+      );
+      assert.equal(cardRes.status, 200, `Expected 200 for ${ncRole} GET /api/core/card`);
+      const chText = JSON.stringify(cardRes.json.changes ?? []);
+      assert.equal(chText.includes(SHADOW_CANARY), false, `${ncRole} must not see shadow canary in GET /api/core/card changes`);
+      assert.equal(chText.includes(AUTHOR_ONLY_CANARY), false, `${ncRole} must not see author-only canary in GET /api/core/card changes`);
+      assert.equal(chText.includes(SEALED_CANARY), false, `${ncRole} must not see sealed canary in GET /api/core/card changes`);
+    }
+    const crCardRes = await httpRequest(
+      baseUrl,
+      '/api/core/card?nuid=ODIN-CPT-PB-PUB&role=creator&observer=creator:odin',
+    );
+    assert.equal(crCardRes.status, 200);
+    assert.ok(Array.isArray(crCardRes.json.changes) && crCardRes.json.changes.length >= 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
@@ -365,6 +384,32 @@ test('PB-W2-1 & PB-W2-2: odin://changes/recent, readCardBoxContent, odin_crucibl
     });
     const creatorChangesText = creatorChangesRes?.result?.contents?.[0]?.text ?? '';
     assert.ok(creatorChangesText.includes('ODIN-SEC-PB-SEALED'));
+
+    // Sibling fix: odin_mimir (action: 'changes') filters sealed/shadow/author-only history for non-creator roles.
+    for (const ncRole of ['external', 'player', 'writing-assistant']) {
+      const mimirChanges = await mcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 20 + ncRole.length,
+        method: 'tools/call',
+        params: {
+          name: 'odin_mimir',
+          arguments: { action: 'changes', asRole: ncRole, asObserver: `${ncRole}:check` },
+        },
+      });
+      const mimirText = JSON.stringify(mimirChanges?.result ?? {});
+      assert.equal(mimirText.includes(SEALED_CANARY), false, `${ncRole} odin_mimir changes leaked sealed canary`);
+      assert.equal(mimirText.includes(SHADOW_CANARY), false, `${ncRole} odin_mimir changes leaked shadow canary`);
+      assert.equal(mimirText.includes(AUTHOR_ONLY_CANARY), false, `${ncRole} odin_mimir changes leaked author-only canary`);
+      assert.equal(mimirText.includes('ODIN-SEC-PB-SEALED'), false, `${ncRole} odin_mimir changes exposed sealed nuid`);
+      assert.equal(mimirText.includes('ODIN-SEX-PB-SHADOW'), false, `${ncRole} odin_mimir changes exposed shadow nuid`);
+    }
+    const creatorMimirChanges = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 29,
+      method: 'tools/call',
+      params: { name: 'odin_mimir', arguments: { action: 'changes', asRole: 'creator', asObserver: 'creator:odin' } },
+    });
+    assert.ok(JSON.stringify(creatorMimirChanges?.result ?? {}).includes('ODIN-SEC-PB-SEALED'));
 
     // PB-W2-2: Non-creator blocked from odin_crucible predict & score_outcome.
     const ncPredict = await mcp.router.handleMessage({

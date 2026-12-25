@@ -4,6 +4,7 @@
 import {
   buildEvidencePacket,
   classifyEntitySig,
+  createPantheonOrganFireCounts,
   defaultRootSynsetForPos,
   formatConceptId,
   getDefaultYggdrasilLexicon,
@@ -12,6 +13,7 @@ import {
   isSeedSynset,
   isSystemProtectedCard,
   parseCognitiveLidQueryDirective,
+  resolvePantheonOrganToggles,
   verifyAnswerAgainstEvidencePacket,
 } from '../../../../packages/core/dist/index.js';
 import {
@@ -847,7 +849,20 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
 
       let loreContext = '';
       if (!chatAbstained && !isToolTurn && focalNuid && world.cards.has(focalNuid)) {
-        const horizon = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 });
+        const horizon = core.assembleFractalHorizon(
+          world,
+          focalNuid,
+          { observer, role },
+          {
+            maxZoom: 1,
+            queryText: String(message ?? '').trim(),
+            organToggles: resolvePantheonOrganToggles(process.env),
+          },
+        );
+        if (horizon.forsetiApplied && rt.state) {
+          rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+          rt.state.organFireCounts.forseti += 1;
+        }
         loreContext = horizon.text;
       }
 

@@ -6,8 +6,10 @@ import {
   VALKYRIE_FORK_GOAL,
   buildScopeLessonsPromptContext,
   coordinateValkyrieSquadAgent,
+  createPantheonOrganFireCounts,
   getDefaultYggdrasilLexicon,
   recordValkyrieForkOutcomes,
+  resolvePantheonOrganToggles,
   resolveValkyrieActionIdForBranch,
 } from '../../../../packages/core/dist/index.js';
 import {
@@ -774,10 +776,24 @@ if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
         visibleCards.find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid ??
         getFocalNuid(world);
 
-    const loreContext =
+    const horizon =
       focalNuid && visibleMap.has(focalNuid)
-        ? core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 }).text
-        : '';
+        ? core.assembleFractalHorizon(
+            world,
+            focalNuid,
+            { observer, role },
+            {
+              maxZoom: 1,
+              queryText: String(message ?? '').trim(),
+              organToggles: resolvePantheonOrganToggles(process.env),
+            },
+          )
+        : null;
+    if (horizon?.forsetiApplied && rt.state) {
+      rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+      rt.state.organFireCounts.forseti += 1;
+    }
+    const loreContext = horizon ? horizon.text : '';
 
     const orderedPacketCards = [];
     const seenPacketNuids = new Set();

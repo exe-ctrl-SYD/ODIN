@@ -2,11 +2,13 @@
 // @intent: Offline deterministic chat grounding, direct teach parsing, telemetry summary, and askOfflineGrounded.
 import {
   compareCodeUnit,
+  createPantheonOrganFireCounts,
   defaultRootSynsetForPos,
   formatConceptId,
   getDefaultYggdrasilLexicon,
   isColdStorageCard,
   normalizeLexicalPos,
+  resolvePantheonOrganToggles,
 } from '../../../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
@@ -455,7 +457,21 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   const core = getSessionCore();
   let loreContext = '';
   if (focalNuid && world.cards.has(focalNuid)) {
-    loreContext = core.assembleFractalHorizon(world, focalNuid, { observer, role }, { maxZoom: 1 }).text;
+    const horizon = core.assembleFractalHorizon(
+      world,
+      focalNuid,
+      { observer, role },
+      {
+        maxZoom: 1,
+        queryText: String(message ?? '').trim(),
+        organToggles: resolvePantheonOrganToggles(process.env),
+      },
+    );
+    if (horizon.forsetiApplied && rt.state) {
+      rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+      rt.state.organFireCounts.forseti += 1;
+    }
+    loreContext = horizon.text;
   }
   const reply = buildOfflineGroundedReply({
     message: String(message ?? ''),

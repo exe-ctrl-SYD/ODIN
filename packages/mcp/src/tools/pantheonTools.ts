@@ -10,6 +10,7 @@ import {
   LORESCRIPT_V5_GBNF_GRAMMAR,
   NEUTRAL_TEST_WORD_TABLES,
   answerQuestionFromPassages,
+  applyDataJitsuShield,
   buildCanonicalTaskFields,
   buildDirectedGraphIndexFromCoreWorld,
   buildEvidencePacket,
@@ -50,6 +51,7 @@ import {
   readInferredTagsFromCard,
   renderTaskLoreScriptBlock,
   resolveActionSafetyMeta,
+  resolvePantheonOrganToggles,
   validateLmProposalAgainstProprioception,
   validateLoreScriptV5AgainstGbnf,
   type BoundaryState,
@@ -2473,7 +2475,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'changes') {
-        const changes = engine.queries.changes.list({ worldId }).slice(-20);
+        const changes = engine.queries.changes
+          .list({
+            worldId,
+            observer: eff.observer,
+            role: eff.role,
+            actingForCreator: eff.role === 'creator',
+          })
+          .slice(-20);
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Recent journal changes (${changes.length})\n` +
             changes.map((c) => `- ${c.changeId} [${c.command}] batch=${c.batchId} status=${c.status}`).join('\n'),
@@ -3319,10 +3328,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'ingest') {
-        const prose = String(args.prose ?? '').trim();
-        if (!prose) {
+        const rawProse = String(args.prose ?? '').trim();
+        if (!rawProse) {
           return makeToolResult('Provide "prose" to ingest.', { ok: false, error: 'missing_prose' }, true);
         }
+        const organToggles = resolvePantheonOrganToggles(process.env);
+        const synShield = organToggles.syn ? applyDataJitsuShield(rawProse) : null;
+        const prose = synShield ? synShield.sanitizedText : rawProse;
         const analysis = analyzeLargeProseInChunks(prose, { maxChunkChars: 12000, lexicon });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
@@ -3337,6 +3349,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           analysis,
           rootNuid: ROOT_ANCHOR_NUID,
           splitByHeadings: Boolean(args.splitByHeadings),
+          organToggles,
+          synAlreadyApplied: Boolean(synShield),
           narratorStore: session.getNarratorReadingStore?.(),
           findCard: (title) => session.findVisibleCardByRef(title, eff.observer, eff.role),
           allocateNuid: (title, sig) => session.allocateNextNuid(title, sig),
@@ -3424,6 +3438,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             stubNuids: ingested.stubNuids,
             narrator: ingested.narrator,
             discoveredWhispers: compounds.map((c) => c.phrase),
+            ...(synShield ? { synReport: synShield.report } : {}),
           },
         );
       }

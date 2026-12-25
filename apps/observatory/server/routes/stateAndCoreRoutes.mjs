@@ -10,6 +10,7 @@ import {
   PANTHEON_MANIFEST,
   buildOpCallGbnfGrammar,
   compileLoreScriptProgram,
+  createPantheonOrganFireCounts,
   createTagBehaviorRegistryForPacks,
   executeCatalogueOp,
   extractEntryFlags,
@@ -18,6 +19,7 @@ import {
   getDefaultYggdrasilLexicon,
   getTemplateById,
   listTemplates,
+  resolvePantheonOrganToggles,
   resolveSigil,
   validateCardFieldsAgainstTemplate,
   validateCardLinksAgainstTemplate,
@@ -395,7 +397,16 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
       if (l.isSecret && !authorClearance) return false;
       return l.sourceNuid === card.nuid || l.targetNuid === card.nuid;
     });
-    const changes = rt.state.engine.queries.changes.list({ nuid: card.nuid, includeUndone: true }).slice(-15).reverse();
+    const changes = rt.state.engine.queries.changes
+      .list({
+        nuid: card.nuid,
+        includeUndone: true,
+        observer,
+        role,
+        actingForCreator: authorClearance,
+      })
+      .slice(-15)
+      .reverse();
     const cardTemplate = (card.templateId ? getTemplateById(card.templateId) : undefined) ?? getDefaultTemplateForSig(card.sig);
     const templateValidation = validateCardFieldsAgainstTemplate(card, {
       shadowEnabled: Boolean(world.settings.shadowEnabled),
@@ -488,7 +499,19 @@ if (req.method === 'GET' && url.pathname === '/api/core/cognitive-node') {
       });
       return true;
     }
-    const horizon = core.assembleFractalHorizon(world, node.identity.nuid, { observer, role }, { maxZoom: zoom });
+    const queryText =
+      String(url.searchParams.get('query') ?? url.searchParams.get('q') ?? '').trim() ||
+      node.identity.title;
+    const horizon = core.assembleFractalHorizon(
+      world,
+      node.identity.nuid,
+      { observer, role },
+      { maxZoom: zoom, queryText, organToggles: resolvePantheonOrganToggles(process.env) },
+    );
+    if (horizon.forsetiApplied && rt.state) {
+      rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+      rt.state.organFireCounts.forseti += 1;
+    }
     sendJson(res, 200, { node, horizon });
     return true;
   }
