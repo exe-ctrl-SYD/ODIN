@@ -13,6 +13,8 @@ import type { WorldRegistry } from '../../time/worldRegistry';
 import type { EpistemicLens } from '../../time/systems/epistemology';
 import type { CoreCardRecord, CoreLinkRecord } from '../../persistence/store';
 import { getUniversalContainerNuidPort } from '../../ucs/extractUniversalContainer';
+import { rankByHybridRelevance, type RelevanceCandidate } from '../../cognition/relevance/hybridScorer';
+import { compareCodeUnit } from '../../kernel/fixedMath';
 
 export interface PathfindingOptions {
   layer?: NavigationLayer;
@@ -1637,4 +1639,77 @@ export function repairHubRoutesWithDStarLite(params: {
   }
 
   return report;
+}
+
+export const FORSETI_MAX_RERANK_CANDIDATES = 64;
+
+export interface ForsetiRerankOptions {
+  readonly observerRole?: string;
+  readonly parentLidText?: string;
+  readonly maxCandidates?: number;
+  readonly enabled?: boolean;
+}
+
+export interface ForsetiRerankResult<T extends RelevanceCandidate> {
+  readonly ranked: T[];
+  readonly usedForseti: boolean;
+  readonly sealedSkippedCount: number;
+  readonly scoredCount: number;
+  readonly scoresById: Record<string, number>;
+}
+
+/**
+ * Pure bounded Forseti hybrid relevance reranker (cap <= 64 candidates).
+ * Enforces Heimdall sealed-card exclusion before IDF/BM25 and deterministic code-unit tie-breaks.
+ */
+export function rerankCandidatesWithForseti<T extends RelevanceCandidate>(
+  candidates: readonly T[],
+  queryText: string,
+  options: ForsetiRerankOptions = {},
+): ForsetiRerankResult<T> {
+  const scoresById: Record<string, number> = Object.create(null);
+  const cleanQuery = String(queryText ?? '').trim();
+  if (options.enabled === false || !cleanQuery || candidates.length === 0) {
+    return {
+      ranked: candidates.slice(),
+      usedForseti: false,
+      sealedSkippedCount: 0,
+      scoredCount: 0,
+      scoresById,
+    };
+  }
+  const cap = Math.max(1, Math.min(FORSETI_MAX_RERANK_CANDIDATES, Math.trunc(options.maxCandidates ?? FORSETI_MAX_RERANK_CANDIDATES)));
+  const head = candidates.slice(0, cap);
+  const tail = candidates.length > cap ? candidates.slice(cap) : [];
+  const res = rankByHybridRelevance(head, {
+    queryText: cleanQuery,
+    observerRole: options.observerRole,
+    parentLidText: options.parentLidText,
+  });
+  const ordered: T[] = [];
+  for (let i = 0; i < res.ranked.length; i += 1) {
+    const entry = res.ranked[i];
+    scoresById[entry.candidate.id] = entry.scoreMilli;
+    ordered.push(entry.candidate);
+  }
+  // Keep any overflow tail strictly after scored head, filtering sealed cards for non-creators
+  const isCreator = options.observerRole === 'creator';
+  let tailSealed = 0;
+  for (let i = 0; i < tail.length; i += 1) {
+    const c = tail[i];
+    if (!isCreator && c.boundary?.state === 'sealed') {
+      tailSealed += 1;
+      continue;
+    }
+    ordered.push(c);
+  }
+  // Deterministic verification: rankByHybridRelevance already sorts score desc, id asc via compareCodeUnit
+  void compareCodeUnit;
+  return {
+    ranked: ordered,
+    usedForseti: true,
+    sealedSkippedCount: res.sealedSkippedCount + tailSealed,
+    scoredCount: head.length,
+    scoresById,
+  };
 }

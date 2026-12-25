@@ -5,7 +5,13 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { generateSyntheticGraphWalkTask } from '../../../../packages/core/dist/index.js';
+import {
+  PANTHEON_MANIFEST,
+  PANTHEON_ORGAN_ENV_VARS,
+  createPantheonOrganFireCounts,
+  generateSyntheticGraphWalkTask,
+  resolvePantheonOrganToggles,
+} from '../../../../packages/core/dist/index.js';
 import {
   createVaultSnapshot,
   diffVaultSnapshots,
@@ -590,7 +596,22 @@ if (req.method === 'GET' && url.pathname === '/api/doctor') {
 
 if (req.method === 'GET' && url.pathname === '/api/organs/phase7-probe') {
     const probe = runPhase7OrgansSmokeProbe();
-    sendJson(res, 200, { ok: probe.ok, probe });
+    const toggles = resolvePantheonOrganToggles(process.env);
+    const mountedCartridgeCount = rt.state?.cartridgeConsole?.listCartridgeIds?.().length ?? 0;
+    const liveCount = PANTHEON_MANIFEST.filter((e) => (e.status ?? 'live') === 'live').length;
+    const optInCount = PANTHEON_MANIFEST.filter((e) => e.status === 'opt-in').length;
+    sendJson(res, 200, {
+      ok: probe.ok,
+      probe,
+      liveOrgans: {
+        toggles,
+        envVars: PANTHEON_ORGAN_ENV_VARS,
+        fireCounts: { ...(rt.state?.organFireCounts ?? createPantheonOrganFireCounts()) },
+        ratatoskrActive: Boolean(toggles.ratatoskr && mountedCartridgeCount >= 2),
+        mountedCartridgeCount,
+        manifestCounts: { live: liveCount, optIn: optInCount, total: PANTHEON_MANIFEST.length },
+      },
+    });
     return true;
   }
 

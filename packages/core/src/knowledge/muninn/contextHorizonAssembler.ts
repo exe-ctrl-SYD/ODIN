@@ -18,6 +18,8 @@ import type {
   LoreContextNode,
 } from '../context/types';
 import { projectCognitiveNodeForObserver, type ReadObserverContext } from '../huginn/chokePoint';
+import { rerankCandidatesWithForseti } from '../huginn/huginnNavigator';
+import { resolvePantheonOrganToggles, type PantheonOrganToggles } from '../../pantheon';
 
 export interface EpistemicKnowledgeSnapshot {
   clearanceLevel: string;
@@ -180,6 +182,8 @@ export interface FractalHorizonOptions {
   enableCmiDedup?: boolean;
   /** Minimum normalized CMI residual (0..1000 milli) required when `enableCmiDedup` is enabled. Default 1. */
   cmiMinResidualMilli?: number;
+  /** Per-organ kill-switch overrides (default all promoted organs ON). */
+  organToggles?: Partial<PantheonOrganToggles>;
 }
 
 export interface FractalHorizonResult {
@@ -188,6 +192,7 @@ export interface FractalHorizonResult {
   zoomMap: Record<string, 0 | 1 | 2>;
   document: LoreContextDocument;
   text: string;
+  forsetiApplied?: boolean;
 }
 
 function clampUnitScore(milli: number): number {
@@ -346,7 +351,32 @@ export function assembleFractalHorizon(
   const contextNodes: LoreContextNode[] = [cognitiveNodeToLoreContextNode(focalNode, maxZoom)];
 
   let orderedNeighbors = Array.from(neighborZoom.entries());
-  if (orderedNeighbors.length > maxNeighbors) {
+  const organToggles = resolvePantheonOrganToggles(undefined, options.organToggles);
+  let forsetiApplied = false;
+  if (organToggles.forseti && options.queryText && options.queryText.trim().length > 0 && orderedNeighbors.length > 0) {
+    const forsetiCandidates = orderedNeighbors
+      .map(([nuid, z]) => {
+        const card = world.cards.get(nuid);
+        if (!card || card.deleted) return null;
+        return {
+          id: nuid,
+          text: `${card.title} ${card.content ?? ''} ${(card.tags ?? []).join(' ')}`,
+          boundary: card.boundary ? { state: card.boundary.state } : undefined,
+          z,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    const parentLidText = [focalNode.identity.title, focalNode.boundary.summaryDigest ?? ''].filter(Boolean).join(' ');
+    const rr = rerankCandidatesWithForseti(forsetiCandidates, options.queryText, {
+      observerRole: observerCtx.role,
+      parentLidText,
+      enabled: true,
+    });
+    if (rr.usedForseti) {
+      forsetiApplied = true;
+      orderedNeighbors = rr.ranked.map((item) => [item.id, item.z]);
+    }
+  } else if (orderedNeighbors.length > maxNeighbors) {
     const candCards = orderedNeighbors
       .map(([nuid]) => world.cards.get(nuid))
       .filter((c): c is NonNullable<typeof c> => Boolean(c && !c.deleted));
@@ -471,5 +501,6 @@ export function assembleFractalHorizon(
     zoomMap,
     document,
     text: serializeLoreContext(document),
+    forsetiApplied,
   };
 }

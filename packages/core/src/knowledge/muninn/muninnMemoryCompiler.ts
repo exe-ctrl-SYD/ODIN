@@ -19,6 +19,7 @@ import {
 import type { WorldRegistry } from '../../time/worldRegistry';
 import { serializeRuneContext } from '../context/serializer';
 import { assembleContextHorizon, assembleFractalHorizon } from './contextHorizonAssembler';
+import type { PantheonOrganToggles } from '../../pantheon';
 
 export interface CompileContextOptions {
   focalNuid: string;
@@ -34,6 +35,8 @@ export interface CompileContextOptions {
   rsp?: MetacognitiveRspEngine;
   maxZoom?: 0 | 1 | 2;
   maxNeighbors?: number;
+  queryText?: string;
+  organToggles?: Partial<PantheonOrganToggles>;
 }
 
 /** Isolates legacy VTT/TTRPG fields (`cha_*`, `stats`, `vitals`) from the domain-general serializer path. */
@@ -174,6 +177,8 @@ export class MuninnMemoryCompiler {
       boundaries: options.boundaries,
       topology: options.topology,
       rsp: options.rsp,
+      ...(options.queryText ? { queryText: options.queryText } : {}),
+      ...(options.organToggles ? { organToggles: options.organToggles } : {}),
     });
 
     const loreContextPayload = assembled.allowed ? serializeRuneContext(assembled.document) : '';

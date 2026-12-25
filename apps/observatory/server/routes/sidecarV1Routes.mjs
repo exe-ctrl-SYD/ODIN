@@ -5,12 +5,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
+  applyDataJitsuShield,
   buildWakeUpActionQueueFromWorld,
   clampWakeUpQueueLimit,
+  createPantheonOrganFireCounts,
   createTagBehaviorRegistryForPacks,
   evaluateUnifiedSmartActions,
   normalizeSourceTrustTier,
   rankAndFilterWakeUpQueue,
+  rerankCandidatesWithForseti,
+  resolvePantheonOrganToggles,
 } from '../../../../packages/core/dist/index.js';
 import {
   ROOT_ANCHOR_NUID,
@@ -520,7 +524,8 @@ export async function handleSidecarV1Routes(req, res, url) {
       const eff = resolveSidecarObserver(body.observer, body.role);
       const limit = clampInt(body.limit, 1, 50, 12);
       const activeDomainPack = resolveActiveDomainPack();
-      const hitsRaw = rt.state.engine.queries.card
+      const organToggles = resolvePantheonOrganToggles(process.env);
+      const visibleHits = rt.state.engine.queries.card
         .search({
           worldId: 'default',
           query,
@@ -529,8 +534,29 @@ export async function handleSidecarV1Routes(req, res, url) {
           role: eff.role,
           actingForCreator: eff.isCreator,
         })
-        .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)))
-        .slice(0, limit);
+        .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)));
+      let hitsRaw = visibleHits.slice(0, limit);
+      let forsetiReranked = false;
+      if (organToggles.forseti && visibleHits.length > 0) {
+        const rr = rerankCandidatesWithForseti(
+          visibleHits.map((card) => ({
+            id: card.nuid,
+            text: `${card.title} ${card.content ?? ''} ${(card.tags ?? []).join(' ')}`,
+            boundary: card.boundary ? { state: card.boundary.state } : undefined,
+            card,
+          })),
+          query,
+          { observerRole: eff.role, maxCandidates: 64, enabled: true },
+        );
+        if (rr.usedForseti) {
+          forsetiReranked = true;
+          hitsRaw = rr.ranked.slice(0, limit).map((item) => item.card);
+          if (rt.state) {
+            rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+            rt.state.organFireCounts.forseti += 1;
+          }
+        }
+      }
       const hits = hitsRaw.map((c) => formatStateCardSummary(c, activeDomainPack, 240));
       const memories =
         body.includeMemories === false
@@ -552,6 +578,7 @@ export async function handleSidecarV1Routes(req, res, url) {
         count: hits.length,
         hits,
         memories,
+        forsetiReranked,
       });
       return true;
     }
@@ -668,16 +695,29 @@ export async function handleSidecarV1Routes(req, res, url) {
         typeof body.independentSourceId === 'string' && body.independentSourceId.trim()
           ? body.independentSourceId.trim()
           : undefined;
-      const ingestResult = await runIngestion(rawText, {
+      const organToggles = resolvePantheonOrganToggles(process.env);
+      let effectiveText = rawText;
+      let synReport = null;
+      if (organToggles.syn) {
+        const shield = applyDataJitsuShield(rawText);
+        effectiveText = shield.sanitizedText;
+        synReport = shield.report;
+        if (rt.state) {
+          rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+          rt.state.organFireCounts.syn += 1;
+        }
+      }
+      const ingestResult = await runIngestion(effectiveText, {
         actor: eff.observer,
         sourceDoc,
         domainPack,
         sourceTier,
         independentSourceId,
+        synAlreadyApplied: organToggles.syn,
         ...(body.createSourceBox !== undefined ? { createSourceBox: Boolean(body.createSourceBox) } : {}),
       });
       if (!ingestResult.stopped) {
-        harvestWhispersFromText(rawText, { maxNew: 10, observer: eff.observer });
+        harvestWhispersFromText(effectiveText, { maxNew: 10, observer: eff.observer });
         harvestTbdFieldWhispers(eff.observer, eff.role, 10);
         persistPersonalVault();
       }
@@ -687,6 +727,7 @@ export async function handleSidecarV1Routes(req, res, url) {
         clampedFromEscalation: eff.clampedFromEscalation,
         sourceDoc,
         ingestResult,
+        ...(synReport ? { synReport } : {}),
       });
       return true;
     }

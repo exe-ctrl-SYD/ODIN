@@ -30,8 +30,10 @@ import {
   createInfluenceFieldSet,
   createMctsTreePool,
   deriveTextPolarityForEvidence,
+  detectEchoChamberTir,
   diffuseChannel,
   discoverSynthesizableClusters,
+  evaluateOpticalRefraction,
   extractClaimsFromPassage,
   extractContentTerms,
   formatSourceTrustTierDisplay,
@@ -43,6 +45,7 @@ import {
   nextBestClue,
   normalizeSourceTrustTier,
   reconcileCanon,
+  resolvePantheonOrganToggles,
   runCoreSleepCycleStep,
   runMctsSearch,
   runSoIsmctsSearch,
@@ -1107,7 +1110,76 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         selectedNuids: args.selectedNuids,
         maxClusters: 6,
       });
-      const cited = clusters
+      const organToggles = resolvePantheonOrganToggles(process.env);
+      const enrichedClusters = clusters.map((c) => {
+        if (!organToggles.bifrostOptics) return c;
+        const focalCards = c.focalNodes
+          .map((fn) => (fn.cardNuid ? world.cards.get(fn.cardNuid) : undefined))
+          .filter((card): card is NonNullable<typeof card> => Boolean(card));
+        const loopNodes = focalCards.map((card) => {
+          const rawIdx = Number(card.fields?.stance_index_milli);
+          const confMilli = Number(card.fields?.confidence_milli ?? 600);
+          const sourceDoc = String(card.fields?.source_doc ?? '').trim();
+          const indexMilli = Number.isFinite(rawIdx)
+            ? Math.trunc(rawIdx)
+            : sourceDoc
+              ? Math.max(900, Math.min(2000, 1000 + Math.trunc((confMilli - 500) / 2)))
+              : 1650;
+          return {
+            id: card.nuid,
+            indexMilli,
+            incidenceDeg: sourceDoc ? 45 : 65,
+          };
+        });
+        const uniqueSources = new Set<string>();
+        for (const card of focalCards) {
+          const sd = String(card.fields?.source_doc ?? '').trim();
+          if (sd) uniqueSources.add(sd.toLowerCase());
+        }
+        const singleSourceEcho = focalCards.length >= 2 && uniqueSources.size <= 1;
+        let opticsFlag: 'none' | '[BIAS]' | '[BIAS/TIR]' = 'none';
+        let tirDetected = false;
+        let maxIndexDeltaMilli = 0;
+        let detail = 'Clear refraction';
+        if (loopNodes.length >= 2) {
+          const tir = detectEchoChamberTir(
+            singleSourceEcho
+              ? loopNodes.map((n, idx) => ({ ...n, indexMilli: idx % 2 === 0 ? Math.max(n.indexMilli, 1650) : Math.min(n.indexMilli, 900), incidenceDeg: 65 }))
+              : loopNodes,
+          );
+          tirDetected = tir.tirDetected;
+          maxIndexDeltaMilli = tir.maxIndexDeltaMilli;
+          if (tir.tirDetected) {
+            opticsFlag = '[BIAS/TIR]';
+            detail = tir.trappedTransitions[0]?.result.detail ?? '[BIAS/TIR] Echo chamber detected';
+          } else if (tir.flags.includes('[BIAS]')) {
+            opticsFlag = '[BIAS]';
+            detail = `[BIAS] Refractive index delta ${tir.maxIndexDeltaMilli} milli`;
+          }
+        } else if (loopNodes.length === 1) {
+          const ref = evaluateOpticalRefraction({
+            observerIndexMilli: loopNodes[0].indexMilli,
+            sourceIndexMilli: 1000,
+            incidenceDeg: loopNodes[0].incidenceDeg,
+            observerLabel: loopNodes[0].id,
+            sourceLabel: 'canon',
+          });
+          opticsFlag = ref.biasFlag;
+          tirDetected = ref.totalInternalReflection;
+          maxIndexDeltaMilli = ref.refractiveIndexDeltaMilli;
+          detail = ref.detail;
+        }
+        return {
+          ...c,
+          optics: {
+            flag: opticsFlag,
+            tirDetected,
+            maxIndexDeltaMilli,
+            detail,
+          },
+        };
+      });
+      const cited = enrichedClusters
         .flatMap((c) => c.focalNodes.map((n) => n.cardNuid).filter((id): id is string => Boolean(id)))
         .slice(0, 8);
       session.crucible.recordStep({
@@ -1117,24 +1189,27 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         role: eff.role,
         deterministicOrganSolved: true,
         sourceText: 'synthesize_ideas',
-        targetLoreScriptV5: clusters[0]?.proposedLoreScript ?? '// cognitive synthesis',
+        targetLoreScriptV5: enrichedClusters[0]?.proposedLoreScript ?? '// cognitive synthesis',
         citedNuids: cited,
         tbdBefore: tbdCount,
         tbdAfter: tbdCount,
         rejectReason: 'none',
       });
-      const clusterLines = clusters.map(
-        (c, i) =>
-          `  ${i + 1}. [${c.kind}] ${c.proposedThesisTitle} — focal: [${c.focalNodes.map((f) => f.title).join(', ')}]\n` +
+      const clusterLines = enrichedClusters.map((c, i) => {
+        const optTag =
+          'optics' in c && c.optics && c.optics.flag !== 'none' ? ` ${c.optics.flag}` : '';
+        return (
+          `  ${i + 1}. [${c.kind}]${optTag} ${c.proposedThesisTitle} — focal: [${c.focalNodes.map((f) => f.title).join(', ')}]\n` +
           `     summary: ${c.proposedThesisSummary}\n` +
-          `     anchors: [${c.sharedAnchors.slice(0, 5).join(', ')}] tensions: [${c.tensionTokens.slice(0, 5).join(', ')}]`,
-      );
+          `     anchors: [${c.sharedAnchors.slice(0, 5).join(', ')}] tensions: [${c.tensionTokens.slice(0, 5).join(', ')}]`
+        );
+      });
       return makeToolResult(
         [
-          `@RUNE_CONTEXT 1\n// Cognitive Idea Synthesizer (scanned ${targetCards.length} cards): ${clusters.length} cluster(s)`,
+          `@RUNE_CONTEXT 1\n// Cognitive Idea Synthesizer (scanned ${targetCards.length} cards): ${enrichedClusters.length} cluster(s)`,
           ...(clusterLines.length > 0 ? clusterLines : ['// No multi-node synthesis clusters discovered yet.']),
         ].join('\n'),
-        { ok: true, action: 'synthesize_ideas', clusterCount: clusters.length, clusters },
+        { ok: true, action: 'synthesize_ideas', clusterCount: enrichedClusters.length, clusters: enrichedClusters },
       );
     },
   };
@@ -1659,6 +1734,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           maxActionsPerCycle: staged.maxActions,
           observer: eff.observer,
           role: eff.role,
+          organToggles: resolvePantheonOrganToggles(process.env),
           ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
           ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
         });
@@ -1715,6 +1791,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             maxActionsPerCycle: args.maxActions ?? 10,
             observer: eff.observer,
             role: eff.role,
+            organToggles: resolvePantheonOrganToggles(process.env),
             ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
             ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
           });

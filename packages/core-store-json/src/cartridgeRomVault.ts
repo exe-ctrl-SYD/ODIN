@@ -5,11 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   compareCodeUnit,
+  resolvePantheonOrganToggles,
   type CoreCardRecord,
   type CoreLinkRecord,
   type ObserverRole,
+  type PantheonOrganToggles,
 } from '@workspace/core';
 import { writeFileAtomicWithRetry } from './organStateStore';
+import { MyceliumNetwork, type MyceliumRebalanceResult } from './myceliumNetwork';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
@@ -824,9 +827,58 @@ export class SlimeMoldChunkPager {
 export class CartridgeConsole {
   public readonly delta: VaultDeltaOverlay;
   private readonly mounted = new Map<string, SealShardedRomReader>();
+  private mycelium: MyceliumNetwork | null = null;
+  private readonly organToggles?: Partial<PantheonOrganToggles>;
 
-  public constructor(options: { readonly walPath?: string } = {}) {
+  public constructor(options: { readonly walPath?: string; readonly organToggles?: Partial<PantheonOrganToggles> } = {}) {
     this.delta = new VaultDeltaOverlay({ id: 'console-delta', walPath: options.walPath });
+    this.organToggles = options.organToggles;
+  }
+
+  public isRatatoskrActive(envMap?: Readonly<Record<string, string | undefined>>): boolean {
+    return resolvePantheonOrganToggles(envMap, this.organToggles).ratatoskr && this.mounted.size >= 2;
+  }
+
+  /**
+   * Returns the lazily allocated Ratatoskr `MyceliumNetwork` strictly when >= 2 cartridges
+   * are mounted AND the `ODIN_ORGAN_RATATOSKR` kill-switch is enabled (zero single-vault overhead).
+   */
+  public getMyceliumNetwork(envMap?: Readonly<Record<string, string | undefined>>): MyceliumNetwork | null {
+    if (!this.isRatatoskrActive(envMap)) {
+      return null;
+    }
+    if (!this.mycelium) {
+      this.mycelium = new MyceliumNetwork();
+    }
+    return this.mycelium;
+  }
+
+  public rebalanceMultiCartridgeBudgets(
+    options: { readonly envMap?: Readonly<Record<string, string | undefined>>; readonly cycleTick?: number } = {},
+  ): {
+    readonly active: boolean;
+    readonly reason: string;
+    readonly mountedCount: number;
+    readonly report: MyceliumRebalanceResult | null;
+  } {
+    const enabled = resolvePantheonOrganToggles(options.envMap, this.organToggles).ratatoskr;
+    const mountedCount = this.mounted.size;
+    if (!enabled) {
+      return { active: false, reason: 'killed_by_toggle', mountedCount, report: null };
+    }
+    if (mountedCount < 2) {
+      return { active: false, reason: 'single_vault_bypass', mountedCount, report: null };
+    }
+    const network = this.getMyceliumNetwork(options.envMap)!;
+    const ids = this.listCartridgeIds();
+    // Aggregate heat/TBD signals deterministically across mounted readers
+    const firstReader = this.mounted.get(ids[0])!;
+    const pager = new SlimeMoldChunkPager(firstReader);
+    const report = network.rebalanceVerificationBudgets({
+      pager,
+      ...(options.cycleTick !== undefined ? { cycleTick: options.cycleTick } : {}),
+    });
+    return { active: true, reason: 'multi_cartridge_active', mountedCount, report };
   }
 
   public mountCartridge(cartridgeId: string, romDir: string, role: ObserverRole): SealShardedRomReader {
@@ -841,6 +893,9 @@ export class CartridgeConsole {
     if (!existing) return false;
     existing.close();
     this.mounted.delete(cartridgeId);
+    if (this.mounted.size < 2) {
+      this.mycelium = null;
+    }
     return true;
   }
 

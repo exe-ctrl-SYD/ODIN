@@ -84,6 +84,13 @@ import {
 } from './templateMining';
 import { evaluateAutoTagsForCard } from '../tags/autoTagEvaluator';
 import type { ActionRegistry } from '../sim/actionRegistry';
+import {
+  detectEchoChamberTir,
+  evaluateOpticalRefraction,
+  type OpticsBiasFlag,
+} from './optics';
+import { rankByHybridRelevance } from './relevance/hybridScorer';
+import { resolvePantheonOrganToggles, type PantheonOrganToggles } from '../pantheon';
 
 export const WORKING_BUFFER_MAX_ENTRIES = 256;
 export const WORKING_BUFFER_EXPIRY_TICKS = 20;
@@ -520,6 +527,8 @@ export interface SleepCycleStepInput {
   behavioralControl?: DualControlState;
   behavioralInput?: BehavioralControlStepInput;
   echoCooling?: EchoStateReservoir;
+  /** Per-organ kill-switch overrides (default all promoted organs ON). */
+  organToggles?: Partial<PantheonOrganToggles>;
 }
 
 export interface SigFlipRecord {
@@ -655,6 +664,19 @@ export interface SleepCycleStepResult {
   capped?: boolean;
   cappedReason?: string;
   behavioralDecision?: BehavioralControlStepResult;
+  niflheimCooling?: {
+    active: boolean;
+    stepped: boolean;
+    meanHeatMilli: number | null;
+  };
+  organTelemetry?: {
+    toggles: PantheonOrganToggles;
+    skollHatiFired: boolean;
+    forsetiEvaluated: number;
+    niflheimStepped: boolean;
+    bifrostOpticsEvaluated: number;
+    bifrostOpticsFlagged: number;
+  };
 }
 
 export interface SleepCycleRunInput extends Omit<SleepCycleStepInput, 'cycleNumber'> {
@@ -2309,6 +2331,10 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   const cycleNumber = Math.max(1, Math.trunc(input.cycleNumber ?? 1));
   const role: ObserverRole = input.role ?? 'external';
   const observer = sanitizeSleepObserverForRole(input.observer, role);
+  const organToggles = resolvePantheonOrganToggles(undefined, input.organToggles);
+  let forsetiEvaluated = 0;
+  let bifrostOpticsEvaluated = 0;
+  let bifrostOpticsFlagged = 0;
   const isCreatorRole = role === 'creator';
   const sleepAccessCache = new Map<string, boolean>();
   const isCardAccessibleForSleep = (card: CoreCardRecord | undefined): card is CoreCardRecord => {
@@ -2452,7 +2478,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
   });
 
   let stepBehavioralDecision: BehavioralControlStepResult | undefined;
-  if (input.behavioralControl) {
+  if (organToggles.skollHati && input.behavioralControl) {
     const behavioralDecision = evaluateBehavioralControlStep(
       input.behavioralControl,
       input.behavioralInput,
@@ -2485,6 +2511,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         ...(input.workingBuffer ? { workingBufferAfter: boundedWorkingBufferInput } : {}),
         pausedReason: behavioralDecision.reason,
         behavioralDecision,
+        niflheimCooling: {
+          active: Boolean(organToggles.niflheim && input.echoCooling),
+          stepped: false,
+          meanHeatMilli: null,
+        },
+        organTelemetry: {
+          toggles: organToggles,
+          skollHatiFired: true,
+          forsetiEvaluated: 0,
+          niflheimStepped: false,
+          bifrostOpticsEvaluated: 0,
+          bifrostOpticsFlagged: 0,
+        },
       };
     }
   }
@@ -2515,6 +2554,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       wakeUpActionQueue: earlyOut.wakeUpActionQueue,
       ...(input.workingBuffer ? { workingBufferAfter: boundedWorkingBufferInput } : {}),
       pausedReason: preSchedule.stopReason,
+      niflheimCooling: {
+        active: Boolean(organToggles.niflheim && input.echoCooling),
+        stepped: false,
+        meanHeatMilli: null,
+      },
+      organTelemetry: {
+        toggles: organToggles,
+        skollHatiFired: Boolean(stepBehavioralDecision),
+        forsetiEvaluated: 0,
+        niflheimStepped: false,
+        bifrostOpticsEvaluated: 0,
+        bifrostOpticsFlagged: 0,
+      },
     };
   }
 
@@ -2789,6 +2841,33 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ? boundedWorkingBufferInput.slice()
     : undefined;
   if (workingBufferEnabled && input.workingBuffer) {
+    const forsetiBonusById = Object.create(null) as Record<string, number>;
+    if (organToggles.forseti && sortedBufferForDigest.length > 0) {
+      const cap = Math.min(64, sortedBufferForDigest.length);
+      const querySample = sortedBufferForDigest
+        .slice(0, cap)
+        .map((e) => String(e?.text ?? '').trim())
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 240);
+      if (querySample) {
+        const bufferCandidates = sortedBufferForDigest.slice(0, cap).map((e) => ({
+          id: e.entryId,
+          text: String(e.text ?? ''),
+        }));
+        const rr = rankByHybridRelevance(bufferCandidates, {
+          queryText: querySample,
+          observerRole: role,
+        });
+        forsetiEvaluated += bufferCandidates.length;
+        for (let i = 0; i < rr.ranked.length; i += 1) {
+          const entry = rr.ranked[i];
+          if (Number.isFinite(entry.scoreMilli) && entry.scoreMilli >= 0) {
+            forsetiBonusById[entry.candidate.id] = entry.scoreMilli;
+          }
+        }
+      }
+    }
     const nextBuffer: WorkingBufferEntry[] = [];
     for (const rawEntry of sortedBufferForDigest) {
       if (!rawEntry) continue;
@@ -2797,10 +2876,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         continue;
       }
       const computedScore = scoreWorkingBufferEntryMilli(rawEntry.salienceSignals ?? {});
-      const scoreMilli =
+      const forsetiScore = Object.prototype.hasOwnProperty.call(forsetiBonusById, rawEntry.entryId)
+        ? forsetiBonusById[rawEntry.entryId]
+        : 0;
+      const baseScore =
         computedScore > 0
           ? computedScore
           : Math.max(0, Math.min(1000, Math.trunc(Number(rawEntry.scoreMilli) || 0)));
+      const scoreMilli =
+        baseScore > 0
+          ? baseScore
+          : forsetiScore >= WORKING_BUFFER_STAGE_THRESHOLD_MILLI && Object.keys(rawEntry.salienceSignals ?? {}).length === 0
+            ? 0
+            : baseScore;
       if (scoreMilli >= WORKING_BUFFER_STAGE_THRESHOLD_MILLI) {
         proposals.push({
           id: `triage:${rawEntry.entryId}`,
@@ -4317,6 +4405,58 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
 
     if (direction === 'none') continue;
 
+    // Bifröst Optics: integer Snell refraction & [BIAS/TIR] echo-chamber guard (preserves provenance)
+    let opticsFlag: OpticsBiasFlag = 'none';
+    let opticsDetail = '';
+    if (organToggles.bifrostOptics && (direction === 'up' || nextStatus === 'asserted')) {
+      bifrostOpticsEvaluated += 1;
+      const cardIncident = incidentLinks.get(freshCard.nuid) ?? [];
+      const hasSelfLoop = cardIncident.some((l) => l.sourceNuid === l.targetNuid);
+      const rawObsIdx = Number(freshCard.fields?.stance_index_milli);
+      const rawSrcIdx = Number(freshCard.fields?.source_index_milli);
+      const isSingleSourceEcho = independentCount <= 1 && (mentionCount >= 2 || hasSelfLoop);
+      const observerIndexMilli = Number.isFinite(rawObsIdx)
+        ? Math.trunc(rawObsIdx)
+        : isSingleSourceEcho
+          ? 1650
+          : Math.max(1000, 1000 + Math.min(400, currentConf - 500));
+      const sourceIndexMilli = Number.isFinite(rawSrcIdx)
+        ? Math.trunc(rawSrcIdx)
+        : independentCount >= 2
+          ? 1000
+          : 900;
+      const refraction = evaluateOpticalRefraction({
+        observerIndexMilli,
+        sourceIndexMilli,
+        incidenceDeg: hasSelfLoop || isSingleSourceEcho ? 60 : 40,
+        isClosedLoop: hasSelfLoop || (isSingleSourceEcho && mentionCount >= 2),
+        observerLabel: freshCard.nuid,
+        sourceLabel: uniqueDocs[0] ?? 'source',
+      });
+      opticsFlag = refraction.biasFlag;
+      opticsDetail = refraction.detail;
+      if (hasSelfLoop || (isSingleSourceEcho && independentCount <= 1 && nextStatus === 'asserted')) {
+        const tirReport = detectEchoChamberTir([
+          { id: freshCard.nuid, indexMilli: observerIndexMilli, incidenceDeg: 60 },
+          { id: uniqueDocs[0] ?? 'echo_source', indexMilli: sourceIndexMilli, incidenceDeg: 60 },
+        ]);
+        if (tirReport.tirDetected) {
+          opticsFlag = '[BIAS/TIR]';
+          opticsDetail = tirReport.trappedTransitions[0]?.result.detail ?? opticsDetail;
+        }
+      }
+      if (opticsFlag !== 'none') {
+        bifrostOpticsFlagged += 1;
+        rationale = rationale ? `${rationale} ${opticsFlag}` : opticsFlag;
+        if (opticsFlag === '[BIAS/TIR]' && nextStatus === 'asserted') {
+          nextStatus = currentStatus === 'asserted' ? 'asserted' : 'provisional';
+          if (nextStatus === 'provisional' && nextConf >= 850) {
+            nextConf = 800;
+          }
+        }
+      }
+    }
+
     const actionType =
       nextStatus === 'asserted' && currentStatus !== 'asserted'
         ? 'promote_asserted'
@@ -4331,7 +4471,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
         confidenceMilli: nextConf,
         summary: `Revise confidence for "${freshCard.title}": ${currentConf} -> ${nextConf} (${currentStatus} -> ${nextStatus}; ${rationale})`,
         targetNuid: freshCard.nuid,
-        safeToAutoApply: true,
+        safeToAutoApply: opticsFlag !== '[BIAS/TIR]',
         detail: {
           prevConf: currentConf,
           nextConf,
@@ -4340,6 +4480,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
           sourceTier: nextTier,
           independentSources: independentCount,
           rationale,
+          ...(opticsFlag !== 'none' ? { opticsFlag, opticsDetail } : {}),
         },
       },
       {
@@ -4368,6 +4509,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
               sleep_confidence_log: nextLog,
               ...(answerRevision ? { answer_value: answerRevision.value } : {}),
               ...(nextStatus === 'disputed' ? { contradiction_flag: 'true' } : {}),
+              ...(opticsFlag !== 'none' ? { optics_flag: opticsFlag } : {}),
             },
           },
         });
@@ -4715,15 +4857,29 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ? (fullScanBatchCards ? fullScanBatchCards.length : totalActiveCards)
     : Math.min(totalActiveCards, scopeNuidSet.size);
 
+  const passEchoCoolingToCortex = Boolean(organToggles.niflheim && input.echoCooling);
   const cortexSummary = input.situationalCortex
     ? input.situationalCortex.consolidateSleep(input.cortexVerifierReveals ?? [], {
         dryRun: Boolean(input.cortexDryRun || input.learningFrozen),
         day: world.tick,
         lexicon,
-        ...(input.echoCooling ? { echoCooling: input.echoCooling } : {}),
+        ...(passEchoCoolingToCortex ? { echoCooling: input.echoCooling } : {}),
         ...(input.habitOverlay ? { habitOverlay: input.habitOverlay } : {}),
       })
     : undefined;
+
+  // Niflheim single-pass guarantee: step directly ONLY when situationalCortex did not already cool it
+  let niflheimStepped = false;
+  let niflheimMeanHeatMilli: number | null = null;
+  if (passEchoCoolingToCortex && input.echoCooling) {
+    if (cortexSummary && cortexSummary.echoCoolingHeatMilli !== undefined) {
+      niflheimStepped = true;
+      niflheimMeanHeatMilli = cortexSummary.echoCoolingHeatMilli;
+    } else if (!input.situationalCortex) {
+      niflheimMeanHeatMilli = input.echoCooling.coolSteps(1);
+      niflheimStepped = true;
+    }
+  }
 
   const finalized = finalizeReceiptAndQueue({
     bufferDropped: workingBufferDropped,
@@ -4756,6 +4912,19 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ...(cortexSummary ? { cortexSummary } : {}),
     ...(templateMiningResult ? { templateMining: templateMiningResult } : {}),
     ...(stepBehavioralDecision ? { behavioralDecision: stepBehavioralDecision } : {}),
+    niflheimCooling: {
+      active: Boolean(organToggles.niflheim && input.echoCooling),
+      stepped: niflheimStepped,
+      meanHeatMilli: niflheimMeanHeatMilli,
+    },
+    organTelemetry: {
+      toggles: organToggles,
+      skollHatiFired: Boolean(stepBehavioralDecision),
+      forsetiEvaluated,
+      niflheimStepped,
+      bifrostOpticsEvaluated,
+      bifrostOpticsFlagged,
+    },
     incremental: createIncrementalTelemetry({
       incremental: !dirtyInfo.fullScan,
       fullScan: dirtyInfo.fullScan,

@@ -19,12 +19,15 @@ import {
   unmountKnowledgeCartridgeFromWorld,
 } from '../../../../packages/core-store-json/dist/index.js';
 import {
+  applyDataJitsuShield,
   classifyEdgeVerbToAxis,
   classifyEntitySig,
+  createPantheonOrganFireCounts,
   createSleepDStarRouteCache,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   normalizeSourceTrustTier,
+  resolvePantheonOrganToggles,
 } from '../../../../packages/core/dist/index.js';
 import {
   analyzeProseWithTextacy,
@@ -144,12 +147,25 @@ if (req.method === 'POST' && url.pathname === '/api/ingest') {
       categoryCounts: {},
       updatedAt: new Date().toISOString(),
     };
-    const ingestResult = await runIngestion(rawText, {
+    const organToggles = resolvePantheonOrganToggles(process.env);
+    let effectiveText = rawText;
+    let synReport = null;
+    if (organToggles.syn) {
+      const shield = applyDataJitsuShield(rawText);
+      effectiveText = shield.sanitizedText;
+      synReport = shield.report;
+      if (rt.state) {
+        rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+        rt.state.organFireCounts.syn += 1;
+      }
+    }
+    const ingestResult = await runIngestion(effectiveText, {
       actor: observer,
       sourceDoc,
       domainPack,
       sourceTier,
       independentSourceId,
+      synAlreadyApplied: organToggles.syn,
       ...(body.createSourceBox !== undefined ? { createSourceBox: Boolean(body.createSourceBox) } : {}),
     });
     const worldAfterIngest = rt.state.engine.store.getWorld('default');
@@ -171,14 +187,14 @@ if (req.method === 'POST' && url.pathname === '/api/ingest') {
       updatedAt: new Date().toISOString(),
     };
     if (!ingestResult.stopped) {
-      harvestWhispersFromText(rawText, { maxNew: 10, observer });
+      harvestWhispersFromText(effectiveText, { maxNew: 10, observer });
       harvestTbdFieldWhispers(observer, role, 10);
       persistPersonalVault();
     }
     if (wantLightweight) {
-      sendJson(res, 200, { ok: true, ingestResult, ...buildCompactIngestState(observer, role) });
+      sendJson(res, 200, { ok: true, ingestResult, ...(synReport ? { synReport } : {}), ...buildCompactIngestState(observer, role) });
     } else {
-      sendJson(res, 200, { ingestResult, ...buildStatePayload(observer, role) });
+      sendJson(res, 200, { ingestResult, ...(synReport ? { synReport } : {}), ...buildStatePayload(observer, role) });
     }
     return true;
   }

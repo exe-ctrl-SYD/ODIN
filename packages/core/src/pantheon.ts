@@ -122,6 +122,103 @@ export { SYN_CODENAME, Syn } from './infra/dataJitsuDefense';
 export { NOTT_CODENAME, Nott } from './cognition/sleepCycle';
 export { FORSETI_CODENAME, Forseti } from './cognition/relevance';
 
+export type PromotedPantheonOrganId =
+  | 'syn'
+  | 'skollHati'
+  | 'forseti'
+  | 'niflheim'
+  | 'bifrostOptics'
+  | 'ratatoskr';
+
+export type PantheonOrganToggles = Readonly<Record<PromotedPantheonOrganId, boolean>>;
+
+export const PROMOTED_PANTHEON_ORGAN_IDS: readonly PromotedPantheonOrganId[] = Object.freeze([
+  'syn',
+  'skollHati',
+  'forseti',
+  'niflheim',
+  'bifrostOptics',
+  'ratatoskr',
+]);
+
+export const DEFAULT_PANTHEON_ORGAN_TOGGLES: PantheonOrganToggles = Object.freeze({
+  syn: true,
+  skollHati: true,
+  forseti: true,
+  niflheim: true,
+  bifrostOptics: true,
+  ratatoskr: true,
+});
+
+export const PANTHEON_ORGAN_ENV_VARS: Readonly<Record<PromotedPantheonOrganId, string>> = Object.freeze({
+  syn: 'ODIN_ORGAN_SYN',
+  skollHati: 'ODIN_ORGAN_SKOLL_HATI',
+  forseti: 'ODIN_ORGAN_FORSETI',
+  niflheim: 'ODIN_ORGAN_NIFLHEIM',
+  bifrostOptics: 'ODIN_ORGAN_BIFROST_OPTICS',
+  ratatoskr: 'ODIN_ORGAN_RATATOSKR',
+});
+
+export function parseOrganToggleValue(raw: string | boolean | undefined, fallback = true): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw !== 'string') return fallback;
+  const norm = raw.trim().toLowerCase();
+  if (norm === '0' || norm === 'false' || norm === 'off' || norm === 'no' || norm === 'disabled') {
+    return false;
+  }
+  if (norm === '1' || norm === 'true' || norm === 'on' || norm === 'yes' || norm === 'enabled') {
+    return true;
+  }
+  return fallback;
+}
+
+export function resolvePantheonOrganToggles(
+  envMap?: Readonly<Record<string, string | undefined>>,
+  overrides?: Partial<Record<PromotedPantheonOrganId, boolean>>,
+): PantheonOrganToggles {
+  const out: Record<PromotedPantheonOrganId, boolean> = {
+    syn: DEFAULT_PANTHEON_ORGAN_TOGGLES.syn,
+    skollHati: DEFAULT_PANTHEON_ORGAN_TOGGLES.skollHati,
+    forseti: DEFAULT_PANTHEON_ORGAN_TOGGLES.forseti,
+    niflheim: DEFAULT_PANTHEON_ORGAN_TOGGLES.niflheim,
+    bifrostOptics: DEFAULT_PANTHEON_ORGAN_TOGGLES.bifrostOptics,
+    ratatoskr: DEFAULT_PANTHEON_ORGAN_TOGGLES.ratatoskr,
+  };
+  for (let i = 0; i < PROMOTED_PANTHEON_ORGAN_IDS.length; i += 1) {
+    const id = PROMOTED_PANTHEON_ORGAN_IDS[i];
+    if (envMap) {
+      const envKey = PANTHEON_ORGAN_ENV_VARS[id];
+      if (Object.prototype.hasOwnProperty.call(envMap, envKey)) {
+        out[id] = parseOrganToggleValue(envMap[envKey], out[id]);
+      }
+    }
+    if (overrides && Object.prototype.hasOwnProperty.call(overrides, id) && typeof overrides[id] === 'boolean') {
+      out[id] = overrides[id]!;
+    }
+  }
+  return out;
+}
+
+export interface PantheonOrganFireCounts {
+  syn: number;
+  skollHati: number;
+  forseti: number;
+  niflheim: number;
+  bifrostOptics: number;
+  ratatoskr: number;
+}
+
+export function createPantheonOrganFireCounts(): PantheonOrganFireCounts {
+  return {
+    syn: 0,
+    skollHati: 0,
+    forseti: 0,
+    niflheim: 0,
+    bifrostOptics: 0,
+    ratatoskr: 0,
+  };
+}
+
 export interface PantheonEntry {
   norseName: string;
   asciiAlias?: string;
@@ -140,7 +237,7 @@ export const PANTHEON_MANIFEST: readonly PantheonEntry[] = [
   { norseName: 'Mimir', meaning: 'Well of Wisdom', technicalName: 'CoreStoreJson / Mimir Persistence', role: 'Persistent disk snapshots and verified knowledge assimilation', status: 'live' },
   { norseName: 'Gungnir', meaning: 'Odin\'s Spear', technicalName: 'CommandBus', role: 'Authoritative @ACT command execution that never misses its target', status: 'live' },
   { norseName: 'Bifrost', asciiAlias: 'Bifrost', meaning: 'Rainbow Bridge', technicalName: 'EventBus', role: 'Pan-systemic deterministic event pub/sub backbone', status: 'live' },
-  { norseName: 'Bifröst (Optics)', asciiAlias: 'BifrostOptics', meaning: 'Rainbow Prism', technicalName: 'cognition/optics.ts', role: 'Integer Snell refraction & total internal reflection [BIAS/TIR] echo-chamber guard', status: 'opt-in' },
+  { norseName: 'Bifröst (Optics)', asciiAlias: 'BifrostOptics', meaning: 'Rainbow Prism', technicalName: 'cognition/optics.ts', role: 'Integer Snell refraction & total internal reflection [BIAS/TIR] echo-chamber guard', status: 'live' },
   { norseName: 'Midgard', asciiAlias: 'Midgard', meaning: 'The Living Realm', technicalName: 'WorldRuntime', role: 'Active simulation loop stepping CognitiveNodeSystem, OsmoticBleed, and SpatialSystem', status: 'live' },
   { norseName: 'Midgard (Planetary)', asciiAlias: 'MidgardPlanetary', meaning: 'Earthly Physics', technicalName: 'sim/planetary/', role: 'Planetary equilibrium, constraint debt, hydraulic erosion, hillshade & rain shadow physics', status: 'opt-in' },
   { norseName: 'Edda', meaning: 'Canonical Compendium', technicalName: 'WorldRegistry', role: 'Flat Data-Oriented entity and component pool registry', status: 'live' },
@@ -151,11 +248,11 @@ export const PANTHEON_MANIFEST: readonly PantheonEntry[] = [
   { norseName: 'Ymir', meaning: 'The Primal Architect', technicalName: 'YmirOrgan / CalibrationTally', role: 'Awakened inner drive & mood FSM proposing sandboxed Rune v5.1 overlays under ImmutablePromiseBook brakes', status: 'live' },
   { norseName: 'Situational Cortex', meaning: 'Associative Memory & GAR', technicalName: 'SituationalCortex / Huginn GarEngine', role: 'Situation-indexed associative overlay, non-destructive narrowing, OOD novelty damping, unified clue evidence, and 5-stage GAR loop', status: 'live' },
   { norseName: 'Working Desk & RSP', meaning: 'Attention & Chemistry', technicalName: 'WorkingDesk v5 / MetacognitiveRspEngine', role: 'Fixed-point integer attention, RSP equilibrium stress modulation, and Rune Descent habit calibration', status: 'live' },
-  { norseName: 'Ratatoskr', asciiAlias: 'Ratatoskr', meaning: 'World-Tree Messenger', technicalName: 'myceliumNetwork.ts', role: 'Mycelium shard trust & verification-bandwidth trading with Heimdall-scoped Foundry logging', status: 'opt-in' },
-  { norseName: 'Sköll & Hati', asciiAlias: 'SkollHati', meaning: 'Pursuit & Restraint', technicalName: 'cognition/behavioralControl.ts', role: 'Dual Control SES/SIS brake, Basson circular activation & refractory cooldown', status: 'opt-in' },
-  { norseName: 'Niflheim', asciiAlias: 'Niflheim', meaning: 'Realm of Mist & Cooling', technicalName: 'cognition/relevance/echoStateCooling.ts', role: 'Fixed Int32Array Echo State reservoir cooling foreground relevance heat (FactArena non-decay)', status: 'opt-in' },
-  { norseName: 'Syn', asciiAlias: 'Syn', meaning: 'Guardian of the Threshold', technicalName: 'infra/dataJitsuDefense.ts', role: 'Deterministic ingress sanitizer & threshold guard', status: 'opt-in' },
+  { norseName: 'Ratatoskr', asciiAlias: 'Ratatoskr', meaning: 'World-Tree Messenger', technicalName: 'myceliumNetwork.ts', role: 'Mycelium shard trust & verification-bandwidth trading with Heimdall-scoped Foundry logging', status: 'live' },
+  { norseName: 'Sköll & Hati', asciiAlias: 'SkollHati', meaning: 'Pursuit & Restraint', technicalName: 'cognition/behavioralControl.ts', role: 'Dual Control SES/SIS brake, Basson circular activation & refractory cooldown', status: 'live' },
+  { norseName: 'Niflheim', asciiAlias: 'Niflheim', meaning: 'Realm of Mist & Cooling', technicalName: 'cognition/relevance/echoStateCooling.ts', role: 'Fixed Int32Array Echo State reservoir cooling foreground relevance heat (FactArena non-decay)', status: 'live' },
+  { norseName: 'Syn', asciiAlias: 'Syn', meaning: 'Guardian of the Threshold', technicalName: 'infra/dataJitsuDefense.ts', role: 'Deterministic ingress sanitizer & threshold guard', status: 'live' },
   { norseName: 'Nótt', asciiAlias: 'Nott', meaning: 'Night', technicalName: 'cognition/sleepCycle.ts', role: 'Adaptive Sleep Cycle consolidation, immune gate, template mining & cold-storage compaction', status: 'live' },
   { norseName: 'Urðarbrunnr', asciiAlias: 'Urd', meaning: 'Well of Fate', technicalName: 'cartridgeRomVault.ts', role: 'Seal-sharded immutable binary ROM vault (public.bin/guild.bin/secret.bin), LOD 2 beacons & delta overlays', status: 'live' },
-  { norseName: 'Forseti', asciiAlias: 'Forseti', meaning: 'Arbiter of Justice', technicalName: 'cognition/relevance/', role: '4-framework mathematical relevance arbiter (BM25, CMI, NCD, IB, Pearl do-calculus ACE)', status: 'opt-in' },
+  { norseName: 'Forseti', asciiAlias: 'Forseti', meaning: 'Arbiter of Justice', technicalName: 'cognition/relevance/', role: '4-framework mathematical relevance arbiter (BM25, CMI, NCD, IB, Pearl do-calculus ACE)', status: 'live' },
 ];

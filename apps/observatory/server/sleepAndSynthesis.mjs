@@ -19,7 +19,10 @@ import {
   isSystemProtectedCard,
   normalizeLexicalPos,
   EchoStateReservoir,
+  applyDataJitsuShield,
   createDualControlState,
+  createPantheonOrganFireCounts,
+  resolvePantheonOrganToggles,
   runCoreSleepCycleStep,
   runRuneDescentSleepStep,
   tickEpisodicMemoryDecay,
@@ -98,10 +101,22 @@ import {
   isIgnoredSleepSigField,
   runYmirOrganCycleStep,
 } from './whispersAndInward.mjs';
-export function appendWorkingEpisodicBufferEntry(entry) {
+export function appendWorkingEpisodicBufferEntry(entry, opts = {}) {
   const cur = Array.isArray(sleepCycleRunner.workingEpisodicBuffer)
     ? sleepCycleRunner.workingEpisodicBuffer
     : [];
+  const organToggles = resolvePantheonOrganToggles(process.env);
+  let effectiveText = String(entry?.text ?? '');
+  let synReport = null;
+  if (organToggles.syn && !opts.synAlreadyApplied && effectiveText.length > 0) {
+    const shield = applyDataJitsuShield(effectiveText);
+    effectiveText = shield.sanitizedText;
+    synReport = shield.report;
+    if (rt.state) {
+      rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+      rt.state.organFireCounts.syn += 1;
+    }
+  }
   sleepCycleRunner.workingBufferSeq = (sleepCycleRunner.workingBufferSeq ?? 0) + 1;
   const entryId =
     typeof entry?.entryId === 'string' && entry.entryId.trim()
@@ -124,7 +139,7 @@ export function appendWorkingEpisodicBufferEntry(entry) {
       entryId,
       sourceKind: entry?.sourceKind ?? 'chat',
       sourceId: String(entry?.sourceId ?? rt.activeWorkspaceId ?? 'default'),
-      text: String(entry?.text ?? ''),
+      text: effectiveText,
       salienceSignals,
       scoreMilli: 0,
       ageTicks: Number(entry?.ageTicks ?? 0),
@@ -447,6 +462,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
     if (!canRunIncrementalSleep || !rt.state.sleepDStarCache) {
       rt.state.sleepDStarCache = createSleepDStarRouteCache();
     }
+    const stepOrganToggles = resolvePantheonOrganToggles(process.env);
     const coreSleep = runCoreSleepCycleStep({
       engine: rt.state.engine,
       worldId: 'default',
@@ -466,6 +482,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       situationalCortex: rt.state.situationalCortex,
       echoCooling: (rt.state.echoCooling ??= new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 })),
       behavioralControl: (rt.state.behavioralControlState ??= createDualControlState({ sesMilli: 500, sisMilli: 100 })),
+      organToggles: stepOrganToggles,
       ...(sleepCycleRunner.enableTemplateMining !== undefined ? { enableTemplateMining: Boolean(sleepCycleRunner.enableTemplateMining) } : {}),
       ...(sleepCycleRunner.enableCompactAndSeal !== undefined ? { enableCompactAndSeal: Boolean(sleepCycleRunner.enableCompactAndSeal) } : {}),
       workingBuffer: Array.isArray(sleepCycleRunner.workingEpisodicBuffer)
@@ -531,6 +548,13 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
     if (coreSleep.behavioralDecision) {
       rt.state.behavioralControlState = coreSleep.behavioralDecision.nextState;
       sleepCycleRunner.stats.behavioralDecision = coreSleep.behavioralDecision.decision;
+    }
+    if (rt.state) {
+      const counts = (rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts());
+      if (coreSleep.organTelemetry?.skollHatiFired || coreSleep.behavioralDecision) counts.skollHati += 1;
+      if ((coreSleep.organTelemetry?.forsetiEvaluated ?? 0) > 0) counts.forseti += 1;
+      if (coreSleep.niflheimCooling?.stepped || coreSleep.organTelemetry?.niflheimStepped) counts.niflheim += 1;
+      if ((coreSleep.organTelemetry?.bifrostOpticsEvaluated ?? 0) > 0) counts.bifrostOptics += 1;
     }
     sleepCycleRunner.stats.linksAdded += coreSleep.summary.linksAdded;
     sleepCycleRunner.stats.reconciliationsApplied += coreSleep.summary.reconcilerApplied;

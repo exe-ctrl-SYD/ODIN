@@ -3,15 +3,19 @@
 
 import {
   NarratorReadingStore,
+  applyDataJitsuShield,
   bindNarratorIdentity,
   detectUnquotedSelfIntroduction,
   evaluateAutoTagsForCard,
   hasUnquotedFirstPerson,
+  resolvePantheonOrganToggles,
   type CoreCardRecord,
   type CoreLinkRecord,
   type CoreWorldState,
+  type DataJitsuReport,
   type NarratorHypothesisLink,
   type NarratorReading,
+  type PantheonOrganToggles,
 } from '@workspace/core';
 import {
   loadNarratorReadingSidecar,
@@ -266,6 +270,7 @@ export interface IngestPassageResult {
   mergedStubs: Record<string, string>;
   sourceSpans: Record<string, [number, number]>;
   semanticLinks: number;
+  synReport?: DataJitsuReport | null;
 }
 
 export interface IngestPassageDeps {
@@ -281,6 +286,8 @@ export interface IngestPassageDeps {
   splitByHeadings?: boolean;
   autoTagMode?: 'off' | 'staged';
   enabledTagPacks?: readonly string[];
+  organToggles?: Partial<PantheonOrganToggles>;
+  synAlreadyApplied?: boolean;
   narratorStore?: NarratorReadingStore;
   narratorSidecarPath?: string;
   findCard(title: string): CoreCardRecord | null;
@@ -681,8 +688,16 @@ function liftWikiSemanticTriples(sentences: readonly string[]): LiftedSemanticTr
 }
 
 export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResult {
+  const organToggles = resolvePantheonOrganToggles(process.env, deps.organToggles);
+  let effectiveProse = deps.prose;
+  let synReport: DataJitsuReport | null = null;
+  if (organToggles.syn && !deps.synAlreadyApplied) {
+    const shield = applyDataJitsuShield(deps.prose);
+    effectiveProse = shield.sanitizedText;
+    synReport = shield.report;
+  }
   const sourceTitle = cleanName(deps.sourceTitle) || 'Ingested passage';
-  const sentences = splitProseSentences(deps.prose);
+  const sentences = splitProseSentences(effectiveProse);
   const verbSurfaces = new Set<string>();
   for (const triple of deps.analysis.svoTriples) {
     const surfaces = [triple.verb, triple.verbLemma, triple.predicate];
@@ -714,7 +729,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   }
 
   let reading: NarratorReading = bindNarratorIdentity(
-    [{ passageId: sourceTitle, text: deps.prose }],
+    [{ passageId: sourceTitle, text: effectiveProse }],
     {
       sourceSetId: sourceTitle,
       knownEntities: knownEntityNames,
@@ -727,14 +742,14 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   let introduced: string | null = null;
   for (const sentence of sentences) {
     const name = detectSelfIntroduction(sentence);
-    if (name && !isRejectedEntityName(name, deps.lexicon, verbSurfaces, deps.prose)) {
+    if (name && !isRejectedEntityName(name, deps.lexicon, verbSurfaces, effectiveProse)) {
       introduced = name;
       break;
     }
   }
 
   const boundIsRejected = Boolean(
-    reading.boundName && isRejectedEntityName(reading.boundName, deps.lexicon, verbSurfaces, deps.prose),
+    reading.boundName && isRejectedEntityName(reading.boundName, deps.lexicon, verbSurfaces, effectiveProse),
   );
   if (boundIsRejected) {
     reading = {
@@ -768,7 +783,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     narratorName = introduced;
     basis = 'self-introduction';
     if (reading.boundName?.toLowerCase() !== introduced.toLowerCase() || reading.status !== 'bound') {
-      const evidenceLine = sentences.find((s) => detectSelfIntroduction(s) === introduced) ?? deps.prose;
+      const evidenceLine = sentences.find((s) => detectSelfIntroduction(s) === introduced) ?? effectiveProse;
       reading = {
         ...reading,
         boundName: introduced,
@@ -824,8 +839,8 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   }
 
   const rawChunks: HeadingSectionChunk[] = deps.splitByHeadings
-    ? splitMarkdownByHeadings(deps.prose)
-    : [{ heading: null, text: deps.prose, sourceStart: 0, sourceEnd: deps.prose.length }];
+    ? splitMarkdownByHeadings(effectiveProse)
+    : [{ heading: null, text: effectiveProse, sourceStart: 0, sourceEnd: effectiveProse.length }];
   const passageCards: CoreCardRecord[] = [];
   const passageNuids: string[] = [];
   const takenTitles = new Set<string>();
@@ -836,7 +851,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     const chunkTitle = uniqueTitle(findUnique, sourceTitle);
     takenTitles.add(chunkTitle.toLowerCase());
     const chunkNuid = deps.allocateNuid(chunkTitle, 'DOC');
-    const chunkSentences = chunk.text === deps.prose ? sentences : splitProseSentences(chunk.text);
+    const chunkSentences = chunk.text === effectiveProse ? sentences : splitProseSentences(chunk.text);
     const chunkCard: CoreCardRecord = {
       id: chunkNuid,
       nuid: chunkNuid,
@@ -855,6 +870,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
         source_start: chunk.sourceStart,
         source_end: chunk.sourceEnd,
         ...(chunk.heading ? { section_heading: chunk.heading } : {}),
+        ...(synReport && synReport.securityTags.length > 0 ? { syn_security_tags: synReport.securityTags } : {}),
       },
     };
     if (deps.autoTagMode !== 'off') {
@@ -1197,5 +1213,6 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     mergedStubs,
     sourceSpans,
     semanticLinks,
+    ...(synReport ? { synReport } : {}),
   };
 }

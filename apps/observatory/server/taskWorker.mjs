@@ -4,7 +4,9 @@
 import path from 'node:path';
 import {
   createDualControlState,
+  createPantheonOrganFireCounts,
   evaluateBehavioralControlStep,
+  resolvePantheonOrganToggles,
 } from '../../../packages/core/dist/index.js';
 import { saveOrganControlState } from '../../../packages/core-store-json/dist/index.js';
 import { getLoopbackLmMutexStatus } from '../../../packages/linguistics/dist/index.js';
@@ -266,16 +268,24 @@ export async function runBackgroundTaskWorkerTick(options = {}) {
     return { ran: false, reason: 'no_running_tasks' };
   }
 
-  // Gate 5: Sköll & Hati brake check (never double-tick inside stepTask)
-  const controlState =
-    rt.state.behavioralControlState ?? createDualControlState({ sesMilli: 500, sisMilli: 100 });
-  const gate = evaluateBehavioralControlStep(controlState, {
-    cueSignature: `bg-task-worker:${runningTask.nuid}:${runningTask.stepIndex}`,
-    contextFitMilli: 700,
-    sesMilli: Math.max(controlState.sesMilli ?? 500, 550),
-    noveltyMilli: 300,
-  });
-  rt.state.behavioralControlState = gate.nextState;
+  // Gate 5: Sköll & Hati brake check (never double-tick inside stepTask; shares rt.state.behavioralControlState)
+  const skollHatiEnabled = resolvePantheonOrganToggles(process.env).skollHati;
+  let gate = { allowed: true, decision: 'allow', reason: 'killed_by_toggle', nextState: rt.state.behavioralControlState };
+  if (skollHatiEnabled) {
+    const controlState =
+      rt.state.behavioralControlState ?? createDualControlState({ sesMilli: 500, sisMilli: 100 });
+    gate = evaluateBehavioralControlStep(controlState, {
+      cueSignature: `bg-task-worker:${runningTask.nuid}:${runningTask.stepIndex}`,
+      contextFitMilli: 700,
+      sesMilli: Math.max(controlState.sesMilli ?? 500, 550),
+      noveltyMilli: 300,
+    });
+    rt.state.behavioralControlState = gate.nextState;
+    if (rt.state) {
+      rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+      rt.state.organFireCounts.skollHati += 1;
+    }
+  }
   taskWorkerState.ticksRun += 1;
   const workerStamp = `tick:${String(Math.max(0, Math.trunc(world.tick ?? 0)) + 1).padStart(8, '0')}:worker:${String(taskWorkerState.ticksRun).padStart(6, '0')}`;
   taskWorkerState.lastRunAt = workerStamp;
@@ -361,17 +371,23 @@ export async function runBackgroundTaskWorkerTick(options = {}) {
     taskWorkerState.lastSkipReason = 'error';
 
     // Record failure scar into Sköll & Hati so repeated failures brake cleanly.
-    const scarGate = evaluateBehavioralControlStep(
-      rt.state.behavioralControlState ?? createDualControlState({ sesMilli: 500, sisMilli: 100 }),
-      {
-        failureScarsDelta: 1,
-        cueSignature: 'bg-task-worker-error',
-        contextFitMilli: 700,
-        sesMilli: Math.max(rt.state.behavioralControlState?.sesMilli ?? 500, 550),
-        noveltyMilli: 300,
-      },
-    );
-    rt.state.behavioralControlState = scarGate.nextState;
+    if (resolvePantheonOrganToggles(process.env).skollHati) {
+      const scarGate = evaluateBehavioralControlStep(
+        rt.state.behavioralControlState ?? createDualControlState({ sesMilli: 500, sisMilli: 100 }),
+        {
+          failureScarsDelta: 1,
+          cueSignature: 'bg-task-worker-error',
+          contextFitMilli: 700,
+          sesMilli: Math.max(rt.state.behavioralControlState?.sesMilli ?? 500, 550),
+          noveltyMilli: 300,
+        },
+      );
+      rt.state.behavioralControlState = scarGate.nextState;
+      if (rt.state) {
+        rt.state.organFireCounts = rt.state.organFireCounts ?? createPantheonOrganFireCounts();
+        rt.state.organFireCounts.skollHati += 1;
+      }
+    }
 
     if (taskWorkerState.consecutiveErrors >= TASK_WORKER_MAX_CONSECUTIVE_ERRORS) {
       taskWorkerState.pausedByCircuitBreaker = true;
