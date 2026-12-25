@@ -4989,8 +4989,8 @@ function evaluateCompoundingQuestionSet(
   cycle: number,
 ): CompoundingCheckpoint {
   const worldId = input.worldId ?? 'default';
-  const observer = input.observer ?? 'odin:sleep-cycle';
-  const role: ObserverRole = input.role ?? 'creator';
+  const role: ObserverRole = input.role ?? 'external';
+  const observer = sanitizeSleepObserverForRole(input.observer, role);
   const world = input.engine.store.getWorld(worldId);
 
   let activeCardCount = 0;

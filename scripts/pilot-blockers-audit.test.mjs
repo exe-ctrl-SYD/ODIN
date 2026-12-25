@@ -1,0 +1,433 @@
+// @target: /scripts/pilot-blockers-audit.test.mjs [new file] | @lang: javascript | @theory: Pilot Security Audit & Epistemic Isolation Regression Suite
+// @intent: Verify PR 1 pilot blockers: PB-1 (central ODIN_SIDECAR_TOKEN on legacy /api/* mutations and HTTP /mcp), PB-2 (commitPolicyOverride race-safety, writer-only workingBuffer, stripped caller scoreMilli/triaged), PB-W2-1 (role/shadow filtering on odin://changes/recent and readCardBoxContent), PB-W2-2 (odin_crucible predict/score_outcome creator gate & --read-only on odin_crucible/_odin_ui_action), PB-3 (writing-assistant sealed block on REST v1 /recall & /context), and hygiene fixes (sleepCycle.ts:4993 role default, odin_cortex topK=32).
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  WORKING_BUFFER_EXPIRY_TICKS,
+  createEngine,
+  measureSleepCompounding,
+} from '../packages/core/dist/index.js';
+import { createHeadlessOdinSession, createOdinMcpServer } from '../packages/mcp/dist/index.js';
+
+const SEALED_CANARY = 'CANARY_PB_SEALED_7711';
+const SHADOW_CANARY = 'CANARY_PB_SHADOW_9944';
+const AUTHOR_ONLY_CANARY = 'CANARY_PB_AUTHONLY_3322';
+const TOKEN = 'pilot-audit-bearer-token-2026';
+
+function httpRequest(baseUrl, urlPath, { method = 'GET', body = null, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlPath, baseUrl);
+    const payload = body !== null ? JSON.stringify(body) : null;
+    const req = http.request(
+      u,
+      {
+        method,
+        headers: {
+          ...(payload !== null
+            ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+            : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode, text, json });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function withEnv(overrides, fn) {
+  const saved = {};
+  for (const [k, v] of Object.entries(overrides)) {
+    saved[k] = Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined;
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+function seedAuditVault(engine) {
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    mode: 'discovery',
+    card: {
+      nuid: 'ODIN-CPT-PB-PUB',
+      title: 'Public Telemetry Node',
+      sig: 'CPT',
+      type: 'CPT',
+      tags: ['public'],
+      content: 'Open public line.\nsex_secret_line: ' + SHADOW_CANARY + '\n@SHADOW { ' + SHADOW_CANARY + ' }\nSafe closing line.',
+      fields: {
+        summary: 'Open summary',
+        author_note: AUTHOR_ONLY_CANARY,
+        sex_mature_flag: SHADOW_CANARY,
+      },
+      fieldMeta: {
+        author_note: { visibility: 'author-only' },
+        sex_mature_flag: { shadow: true, visibility: 'hidden' },
+      },
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    mode: 'discovery',
+    card: {
+      nuid: 'ODIN-SEC-PB-SEALED',
+      title: `Sealed Secret ${SEALED_CANARY}`,
+      sig: 'SEC',
+      type: 'SEC',
+      tags: ['secret'],
+      content: `Top secret vault body ${SEALED_CANARY}.`,
+      fields: { secret_val: SEALED_CANARY },
+      boundary: { state: 'sealed', clearance: 'author-only', summaryDigest: 'Sealed' },
+    },
+  });
+  engine.commands.card.create({
+    actor: 'creator:odin',
+    mode: 'discovery',
+    card: {
+      nuid: 'ODIN-SEX-PB-SHADOW',
+      title: `Shadow Card ${SHADOW_CANARY}`,
+      sig: 'SEX',
+      type: 'SEX',
+      tags: ['shadow'],
+      content: `Shadow card body ${SHADOW_CANARY}.`,
+      fields: { sex_detail: SHADOW_CANARY },
+    },
+  });
+}
+
+test('PB-1, PB-2, and PB-3: central bearer auth, race-safe sleep override, stripped buffer fields, and writing-assistant sealed block', async () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-http-'));
+  process.env.ODIN_NO_LISTEN = '1';
+  process.env.ODIN_DATA_DIR = tmpDataDir;
+  delete process.env.ODIN_SIDECAR_TOKEN;
+
+  const serverMod = await import('../apps/observatory/server.mjs');
+  const runtimeMod = await import('../apps/observatory/server/runtimeState.mjs');
+  const sleepMod = await import('../apps/observatory/server/sleepAndSynthesis.mjs');
+  const { server, resetIngestSession, getSessionEngine } = serverMod;
+  const { sleepCycleRunner } = runtimeMod;
+  const { appendWorkingEpisodicBufferEntry, runSingleSleepCycleStep } = sleepMod;
+  resetIngestSession();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    seedAuditVault(getSessionEngine());
+
+    // PB-1: ODIN_SIDECAR_TOKEN enforced centrally on mutating legacy /api/* and POST /mcp.
+    await withEnv({ ODIN_SIDECAR_TOKEN: TOKEN }, async () => {
+      const legacyPostNoToken = await httpRequest(baseUrl, '/api/reset', { method: 'POST', body: {} });
+      assert.equal(legacyPostNoToken.status, 401);
+      assert.equal(legacyPostNoToken.json.ok, false);
+      assert.equal(legacyPostNoToken.json.error.code, 'UNAUTHORIZED');
+
+      const legacyPostBadToken = await httpRequest(baseUrl, '/api/ops/execute', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wrong-token' },
+        body: { op: 'noop' },
+      });
+      assert.equal(legacyPostBadToken.status, 401);
+
+      const mcpNoToken = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers: { Accept: 'application/json, text/event-stream' },
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+      });
+      assert.equal(mcpNoToken.status, 401);
+
+      const mcpValidToken = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${TOKEN}`,
+          'Mcp-Session-Id': 'pb1-valid',
+        },
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+      });
+      assert.equal(mcpValidToken.status, 200);
+      assert.equal(mcpValidToken.json?.result?.serverInfo?.name, 'odin-cognition');
+
+      // GET /api/health and read-only /api/v1/sidecar/recall stay accessible without token.
+      const healthOpen = await httpRequest(baseUrl, '/api/health');
+      assert.equal(healthOpen.status, 200);
+      const recallOpen = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
+        method: 'POST',
+        body: { query: 'Public Telemetry' },
+      });
+      assert.equal(recallOpen.status, 200);
+      assert.equal(recallOpen.json.ok, true);
+    });
+
+    // PB-2: Strip caller-supplied scoreMilli & triaged; normalize salienceSignals flags to 0|1.
+    sleepCycleRunner.workingEpisodicBuffer = [];
+    const buf = appendWorkingEpisodicBufferEntry({
+      entryId: 'pb2-forged-chatter',
+      sourceKind: 'chat',
+      sourceId: 'attacker',
+      text: 'just noise',
+      salienceSignals: { repeat: 99 },
+      scoreMilli: 999,
+      ageTicks: WORKING_BUFFER_EXPIRY_TICKS,
+      triaged: true,
+    });
+    assert.equal(buf[0].triaged, false, 'Caller triaged flag must be stripped');
+    assert.equal(buf[0].salienceSignals.repeat, 1, 'Caller signal counts must clamp to 0|1');
+    assert.equal(buf[0].scoreMilli, 200, 'Caller scoreMilli must be recomputed from normalized signals');
+
+    // Non-writer workingBuffer on POST /api/v1/sidecar/sleep is rejected with 403.
+    const nonWriterBuf = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
+      method: 'POST',
+      body: {
+        role: 'player',
+        observer: 'player:one',
+        workingBuffer: [{ entryId: 'pb2-nw', text: 'inject', sourceKind: 'chat' }],
+      },
+    });
+    assert.equal(nonWriterBuf.status, 403);
+    assert.equal(nonWriterBuf.json.error.code, 'FORBIDDEN');
+
+    // Per-call commitPolicyOverride never mutates shared sleepCycleRunner.commitPolicy (race-safe).
+    sleepCycleRunner.commitPolicy = 'auto-high-confidence';
+    const hashBefore = getSessionEngine().queries.canonicalHash();
+    const sleepPromise = runSingleSleepCycleStep('creator:odin', 'creator', {
+      commitPolicyOverride: 'stage-review',
+    });
+    assert.equal(
+      sleepCycleRunner.commitPolicy,
+      'auto-high-confidence',
+      'Shared sleepCycleRunner.commitPolicy must never be mutated while sleep step is in flight',
+    );
+    const sleepRes = await sleepPromise;
+    assert.equal(sleepRes.ok, true);
+    assert.equal(sleepRes.consolidationReceipt.bufferDropped, 1, 'Forged expired chatter must drop');
+    assert.equal(getSessionEngine().queries.canonicalHash(), hashBefore, 'Staged override must not commit canon');
+    assert.equal(sleepCycleRunner.commitPolicy, 'auto-high-confidence');
+
+    // REST v1 sleep also preserves shared commitPolicy when invoked concurrently against auto-high-confidence.
+    const restSleep = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
+      method: 'POST',
+      body: { role: 'creator', observer: 'creator:odin' },
+    });
+    assert.equal(restSleep.status, 200);
+    assert.equal(restSleep.json.data.commitPolicy, 'stage');
+    assert.equal(sleepCycleRunner.commitPolicy, 'auto-high-confidence');
+    sleepCycleRunner.commitPolicy = 'stage-review';
+
+    // PB-3: writing-assistant fails closed on sealed cards on REST v1 /recall and /context.
+    const waRecall = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
+      method: 'POST',
+      body: { query: SEALED_CANARY, role: 'writing-assistant', observer: 'assistant:writer' },
+    });
+    assert.equal(waRecall.status, 200);
+    assert.equal(waRecall.json.data.count, 0);
+    assert.equal(JSON.stringify(waRecall.json.data.hits).includes(SEALED_CANARY), false);
+
+    const waCtxDirect = await httpRequest(baseUrl, '/api/v1/sidecar/context', {
+      method: 'POST',
+      body: { focalNuid: 'ODIN-SEC-PB-SEALED', role: 'writing-assistant', observer: 'assistant:writer' },
+    });
+    assert.equal(waCtxDirect.status, 404);
+    assert.equal(waCtxDirect.text.includes(SEALED_CANARY), false);
+
+    const waCtxQuery = await httpRequest(baseUrl, '/api/v1/sidecar/context', {
+      method: 'POST',
+      body: { query: SEALED_CANARY, role: 'writing-assistant', observer: 'assistant:writer' },
+    });
+    assert.equal(waCtxQuery.status, 200);
+    assert.equal(waCtxQuery.text.includes(SEALED_CANARY), false);
+
+    // Creator still sees sealed card on REST v1 /recall and /context.
+    const crRecall = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
+      method: 'POST',
+      body: { query: SEALED_CANARY, role: 'creator', observer: 'creator:odin' },
+    });
+    assert.equal(crRecall.status, 200);
+    assert.ok(crRecall.json.data.count >= 1);
+    assert.ok(crRecall.text.includes(SEALED_CANARY));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('PB-W2-1 & PB-W2-2: odin://changes/recent, readCardBoxContent, odin_crucible, _odin_ui_action, odin_cortex topK=32', async () => {
+  const mcpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-mcp-'));
+  const session = createHeadlessOdinSession({
+    dataRootDir: mcpDir,
+    security: {
+      defaultObserver: 'creator:odin',
+      maxRole: 'creator',
+      readOnly: false,
+      workspaceLocked: false,
+      profile: 'full',
+      crucibleOptOut: true,
+      crucibleCaptureExplicit: true,
+    },
+  });
+  const mcp = createOdinMcpServer(session);
+
+  const playerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-player-'));
+  const playerSession = createHeadlessOdinSession({
+    dataRootDir: playerDir,
+    security: {
+      defaultObserver: 'player:eval-1',
+      maxRole: 'player',
+      readOnly: false,
+      workspaceLocked: true,
+      profile: 'full',
+      crucibleOptOut: true,
+      crucibleCaptureExplicit: true,
+    },
+  });
+  const playerMcp = createOdinMcpServer(playerSession);
+
+  const roDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-ro-'));
+  const roSession = createHeadlessOdinSession({
+    dataRootDir: roDir,
+    security: {
+      defaultObserver: 'creator:odin',
+      maxRole: 'creator',
+      readOnly: true,
+      workspaceLocked: false,
+      profile: 'full',
+      crucibleOptOut: true,
+      crucibleCaptureExplicit: true,
+    },
+  });
+  const roMcp = createOdinMcpServer(roSession);
+
+  try {
+    seedAuditVault(session.getEngine());
+    seedAuditVault(playerSession.getEngine());
+    seedAuditVault(roSession.getEngine());
+
+    // PB-W2-1: readCardBoxContent strips shadow blocks/lines when shadowEnabled=false and blocks sealed/SEX cards.
+    const world = session.getWorld();
+    const pubCard = world.cards.get('ODIN-CPT-PB-PUB');
+    const sealedCard = world.cards.get('ODIN-SEC-PB-SEALED');
+    const shadowCard = world.cards.get('ODIN-SEX-PB-SHADOW');
+
+    const pubBoxPlayer = session.readCardBoxContent(pubCard, 'player:eval-1', 'player');
+    assert.ok(pubBoxPlayer.includes('Open public line.'));
+    assert.ok(pubBoxPlayer.includes('Safe closing line.'));
+    assert.equal(pubBoxPlayer.includes(SHADOW_CANARY), false, 'Shadow lines/@SHADOW blocks must be stripped');
+    assert.equal(session.readCardBoxContent(sealedCard, 'player:eval-1', 'player'), '');
+    assert.equal(session.readCardBoxContent(shadowCard, 'creator:odin', 'creator'), '');
+
+    // PB-W2-1: odin://changes/recent hides sealed cards, author-only fields, and SEX shadow cards from non-creators.
+    const playerChangesRes = await playerMcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'resources/read',
+      params: { uri: 'odin://changes/recent' },
+    });
+    const playerChangesText = playerChangesRes?.result?.contents?.[0]?.text ?? '';
+    assert.equal(playerChangesText.includes(SEALED_CANARY), false, 'Sealed canary must not leak in odin://changes/recent');
+    assert.equal(playerChangesText.includes(SHADOW_CANARY), false, 'Shadow canary must not leak in odin://changes/recent');
+    assert.equal(playerChangesText.includes(AUTHOR_ONLY_CANARY), false, 'author-only field must not leak in odin://changes/recent');
+    assert.equal(playerChangesText.includes('ODIN-SEC-PB-SEALED'), false);
+    assert.equal(playerChangesText.includes('ODIN-SEX-PB-SHADOW'), false);
+
+    // Creator still sees sealed canary in odin://changes/recent.
+    const creatorChangesRes = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'resources/read',
+      params: { uri: 'odin://changes/recent' },
+    });
+    const creatorChangesText = creatorChangesRes?.result?.contents?.[0]?.text ?? '';
+    assert.ok(creatorChangesText.includes('ODIN-SEC-PB-SEALED'));
+
+    // PB-W2-2: Non-creator blocked from odin_crucible predict & score_outcome.
+    const ncPredict = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'odin_crucible', arguments: { action: 'predict', statement: 'x', asRole: 'player', asObserver: 'player:1' } },
+    });
+    assert.equal(ncPredict?.result?.isError, true);
+    assert.equal(ncPredict?.result?.structuredContent?.error, 'creator_required');
+
+    const ncScore = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'odin_crucible', arguments: { action: 'score_outcome', predictionId: 'p1', outcome: true, asRole: 'player', asObserver: 'player:1' } },
+    });
+    assert.equal(ncScore?.result?.isError, true);
+    assert.equal(ncScore?.result?.structuredContent?.error, 'creator_required');
+
+    // PB-W2-2: readOnly session blocks both odin_crucible mutations and _odin_ui_action handlers directly.
+    const cruTool = roMcp.allTools.find((t) => t.name === 'odin_crucible');
+    const uiActTool = roMcp.allTools.find((t) => t.name === '_odin_ui_action');
+    const dummyCtx = { notifyResourceUpdated: () => {} };
+    const roCruPredict = await cruTool.handler({ action: 'predict', statement: 'x' }, dummyCtx);
+    assert.equal(roCruPredict.isError, true);
+    assert.equal(roCruPredict.structuredContent.error, 'read_only');
+    const roCruScore = await cruTool.handler({ action: 'score_outcome', predictionId: 'p1', outcome: true }, dummyCtx);
+    assert.equal(roCruScore.isError, true);
+    assert.equal(roCruScore.structuredContent.error, 'read_only');
+    const roCruOptOut = await cruTool.handler({ action: 'set_opt_out', optOut: true }, dummyCtx);
+    assert.equal(roCruOptOut.isError, true);
+    assert.equal(roCruOptOut.structuredContent.error, 'read_only');
+    const roUiRes = await uiActTool.handler({ op: 'set_opt_out', optOut: true }, dummyCtx);
+    assert.equal(roUiRes.isError, true);
+    assert.equal(roUiRes.structuredContent.error, 'read_only');
+
+    // Hygiene: odin_cortex accepts topK: 32.
+    const ctxTop32 = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'odin_cortex', arguments: { action: 'consolidation_status', topK: 32 } },
+    });
+    assert.equal(ctxTop32?.result?.isError, undefined);
+    assert.equal(ctxTop32?.result?.structuredContent?.ok, true);
+
+    // Hygiene: measureSleepCompounding (evaluateCompoundingQuestionSet) with omitted role fails closed to 'external'.
+    const compEngine = createEngine({ seed: 11 });
+    seedAuditVault(compEngine);
+    const compReport = measureSleepCompounding({
+      engine: compEngine,
+      totalCycles: 1,
+      questions: [{ id: 'q1', prompt: SEALED_CANARY, expectAbstain: true }],
+    });
+    const baselineText = JSON.stringify(compReport.baseline);
+    assert.equal(baselineText.includes(SEALED_CANARY), false, 'Omitted role must fail closed in evaluateCompoundingQuestionSet');
+  } finally {
+    mcp.close();
+    playerMcp.close();
+    roMcp.close();
+    fs.rmSync(mcpDir, { recursive: true, force: true });
+    fs.rmSync(playerDir, { recursive: true, force: true });
+    fs.rmSync(roDir, { recursive: true, force: true });
+  }
+});

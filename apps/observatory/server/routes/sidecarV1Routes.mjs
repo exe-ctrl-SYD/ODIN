@@ -217,6 +217,13 @@ function collectSealedActionIds(registry) {
   return sealed;
 }
 
+function isCardSealedForNonCreator(card) {
+  if (!card) return true;
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  return bState === 'sealed' || bState === 'isolated' || clearance === 'author-only';
+}
+
 function parseListParam(raw) {
   const s = String(raw ?? '').trim();
   if (!s) return [];
@@ -520,8 +527,9 @@ export async function handleSidecarV1Routes(req, res, url) {
           match: 'terms',
           observer: eff.observer,
           role: eff.role,
+          actingForCreator: eff.isCreator,
         })
-        .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID)
+        .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)))
         .slice(0, limit);
       const hits = hitsRaw.map((c) => formatStateCardSummary(c, activeDomainPack, 240));
       const memories =
@@ -532,6 +540,7 @@ export async function handleSidecarV1Routes(req, res, url) {
                 worldId: 'default',
                 observer: eff.observer,
                 role: eff.role,
+                actingForCreator: eff.isCreator,
                 query,
               })
               .slice(0, limit);
@@ -564,14 +573,16 @@ export async function handleSidecarV1Routes(req, res, url) {
       let focalNuid = null;
       if (requestedRef) {
         const candidate = findCardByRef(world, requestedRef);
-        const visible = candidate
-          ? rt.state.engine.queries.card.get({
-              worldId: 'default',
-              nuid: candidate.nuid,
-              observer: eff.observer,
-              role: eff.role,
-            })
-          : null;
+        const visible =
+          candidate && (eff.isCreator || !isCardSealedForNonCreator(candidate))
+            ? rt.state.engine.queries.card.get({
+                worldId: 'default',
+                nuid: candidate.nuid,
+                observer: eff.observer,
+                role: eff.role,
+                actingForCreator: eff.isCreator,
+              })
+            : null;
         if (!visible) {
           sendErr(res, 404, 'NOT_FOUND', `Focal node "${requestedRef}" not found or sealed to observer "${eff.observer}".`);
           return true;
@@ -585,8 +596,9 @@ export async function handleSidecarV1Routes(req, res, url) {
             match: 'terms',
             observer: eff.observer,
             role: eff.role,
+            actingForCreator: eff.isCreator,
           })
-          .find((c) => c && c.nuid !== ROOT_ANCHOR_NUID);
+          .find((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)));
         focalNuid = topHit ? topHit.nuid : getFocalNuid(world);
       } else {
         focalNuid = getFocalNuid(world);
@@ -597,6 +609,7 @@ export async function handleSidecarV1Routes(req, res, url) {
         focalNuid,
         observer: eff.observer,
         role: eff.role,
+        actingForCreator: eff.isCreator,
         purpose,
       });
 
@@ -870,21 +883,22 @@ export async function handleSidecarV1Routes(req, res, url) {
       const body = await readJsonBody(req);
       const eff = resolveSidecarObserver(body.observer, body.role);
       const wakeUpLimit = clampWakeUpQueueLimit(body.limit);
-      if (Array.isArray(body.workingBuffer)) {
-        for (const item of body.workingBuffer) {
-          if (item && typeof item === 'object') {
-            appendWorkingEpisodicBufferEntry(item);
+      if (body.workingBuffer !== undefined) {
+        if (!SIDECAR_WRITE_ROLES.has(eff.role)) {
+          sendErr(res, 403, 'FORBIDDEN', `Role "${eff.role}" is not permitted to append workingBuffer entries.`);
+          return true;
+        }
+        if (Array.isArray(body.workingBuffer)) {
+          for (const item of body.workingBuffer) {
+            if (item && typeof item === 'object') {
+              appendWorkingEpisodicBufferEntry(item);
+            }
           }
         }
       }
-      const previousPolicy = sleepCycleRunner.commitPolicy;
-      let stepRes;
-      try {
-        sleepCycleRunner.commitPolicy = 'stage-review';
-        stepRes = await runSingleSleepCycleStep(eff.observer, eff.role);
-      } finally {
-        sleepCycleRunner.commitPolicy = previousPolicy;
-      }
+      const stepRes = await runSingleSleepCycleStep(eff.observer, eff.role, {
+        commitPolicyOverride: 'stage-review',
+      });
       if (stepRes?.busy) {
         sendErr(res, 409, 'CONFLICT', stepRes.error || 'A sleep cycle or background job is already in flight.');
         return true;

@@ -170,7 +170,14 @@ export function readOdinMcpResource(
   }
 
   if (uri === 'odin://changes/recent') {
-    const changes = engine.queries.changes.list({ worldId }).slice(-25);
+    const changes = engine.queries.changes
+      .list({
+        worldId,
+        observer: eff.observer,
+        role: eff.role,
+        actingForCreator: eff.actingForCreator,
+      })
+      .slice(-25);
     return { uri, mimeType: 'application/json', text: JSON.stringify({ changes }, null, 2) };
   }
 
@@ -217,11 +224,15 @@ export function readOdinMcpResource(
     const ref = decodeURIComponent(boxMatch[1]);
     const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
     if (!card) return null;
-    if (card.boundary?.state === 'sealed' && eff.role !== 'creator') return null;
+    const bState = card.boundary?.state ?? 'open';
+    const clearance = card.boundary?.clearance ?? 'public';
+    if (eff.role !== 'creator' && (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only')) {
+      return null;
+    }
     return {
       uri,
       mimeType: 'text/plain',
-      text: session.readCardBoxContent(card),
+      text: session.readCardBoxContent(card, eff.observer, eff.role),
     };
   }
 

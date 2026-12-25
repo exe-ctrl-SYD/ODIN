@@ -107,6 +107,17 @@ export function appendWorkingEpisodicBufferEntry(entry) {
     typeof entry?.entryId === 'string' && entry.entryId.trim()
       ? entry.entryId.trim()
       : `wb-${String(sleepCycleRunner.workingBufferSeq).padStart(6, '0')}`;
+  const rawSignals = entry?.salienceSignals && typeof entry.salienceSignals === 'object'
+    ? entry.salienceSignals
+    : {};
+  // PB-2: Strip caller-supplied scoreMilli/triaged and normalize salience signal flags to 0 | 1.
+  const salienceSignals = {
+    newEntity: rawSignals.newEntity ? 1 : 0,
+    explicitFact: rawSignals.explicitFact ? 1 : 0,
+    correction: rawSignals.correction ? 1 : 0,
+    decision: rawSignals.decision ? 1 : 0,
+    repeat: rawSignals.repeat ? 1 : 0,
+  };
   const next = appendToWorkingBuffer(
     cur,
     {
@@ -114,10 +125,10 @@ export function appendWorkingEpisodicBufferEntry(entry) {
       sourceKind: entry?.sourceKind ?? 'chat',
       sourceId: String(entry?.sourceId ?? rt.activeWorkspaceId ?? 'default'),
       text: String(entry?.text ?? ''),
-      salienceSignals: entry?.salienceSignals ?? {},
-      scoreMilli: Number(entry?.scoreMilli ?? 0),
+      salienceSignals,
+      scoreMilli: 0,
       ageTicks: Number(entry?.ageTicks ?? 0),
-      triaged: Boolean(entry?.triaged),
+      triaged: false,
       ...(entry?.sourceFamilyId ? { sourceFamilyId: String(entry.sourceFamilyId) } : {}),
     },
     WORKING_BUFFER_MAX_ENTRIES,
@@ -231,7 +242,13 @@ export function pushSleepLog(entry) {
   if (sleepCycleRunner.stats.recentLog.length > 25) sleepCycleRunner.stats.recentLog.length = 25;
 }
 
-export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'creator') {
+export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', role = 'creator', options = {}) {
+  const effectiveCommitPolicy =
+    options?.commitPolicyOverride === 'stage-review' ||
+    options?.commitPolicyOverride === 'auto-high-confidence' ||
+    options?.commitPolicyOverride === 'apply-approved'
+      ? options.commitPolicyOverride
+      : sleepCycleRunner.commitPolicy;
   if (sleepCycleRunner.inFlight || whisperRunner.inFlight) {
     return { ok: false, busy: true, status: getSleepCycleStatus(), error: 'A background cycle or LM request is already in flight.' };
   }
@@ -436,7 +453,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       lexicon,
       arena: ensureFactBeliefStore(),
       beliefLedger: ensureBeliefLedger(),
-      commitPolicy: sleepCycleRunner.commitPolicy,
+      commitPolicy: effectiveCommitPolicy,
       maxActionsPerCycle: sleepCycleRunner.maxActionsPerCycle,
       highConfidenceThreshold: sleepCycleRunner.highConfidenceThreshold,
       caps: sleepCycleRunner.caps,
@@ -482,7 +499,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       rt.state.sleepSyncedEpoch = rt.sessionEpoch;
       rt.state.sleepSweepOffset = coreSleep.incremental.sweepOffsetNext ?? 0;
       const hitAutoApplyBudget =
-        sleepCycleRunner.commitPolicy === 'auto-high-confidence' &&
+        effectiveCommitPolicy === 'auto-high-confidence' &&
         coreSleep.appliedCount >= sleepCycleRunner.maxActionsPerCycle;
       const sweepStillRunning = coreSleep.incremental.sweepComplete === false;
       const backlogRemains = hitAutoApplyBudget || sweepStillRunning;
@@ -633,7 +650,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
             sleepCycleRunner.stats.whispersResolved += 1;
             sleepCycleRunner.stats.consecutiveErrors = 0;
             sleepCycleRunner.stats.consecutiveGroundingRejections = 0;
-            if (lmRes.status === 'staged_for_review' && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
+            if (lmRes.status === 'staged_for_review' && effectiveCommitPolicy === 'auto-high-confidence') {
               const postStageScan = runScopedCanonCheckForWhisper(nextW.id, observer, role);
               const hasConflict = postStageScan.proposals.some(
                 (p) =>
@@ -702,7 +719,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
     }
 
     // If auto-high-confidence is active and no newly staged whisper was promoted above, promote up to 1 conflict-free staged whisper from stagedQueue
-    if (!promotedWhisper && sleepCycleRunner.commitPolicy === 'auto-high-confidence') {
+    if (!promotedWhisper && effectiveCommitPolicy === 'auto-high-confidence') {
       const capCheck = evaluateDatabaseCapStatus(currentDbUsage(world), sleepCycleRunner.caps);
       if (!capCheck.heapExceeded && (capCheck.canCreateSynset || capCheck.canCreateCard)) {
         const verifyScan = world.cards.size <= 600 && rt.state.stagedWhisperProposals.size > 0
@@ -818,7 +835,7 @@ export async function runSingleSleepCycleStep(observer = 'odin:sleep-cycle', rol
       const synthRes = await runInHouseCognitiveSynthesisPass({
         observer,
         role,
-        commitMode: sleepCycleRunner.commitPolicy === 'auto-high-confidence' ? 'commit' : 'stage',
+        commitMode: effectiveCommitPolicy === 'auto-high-confidence' ? 'commit' : 'stage',
         useLoopbackLm: false,
         maxNew: 1,
       });

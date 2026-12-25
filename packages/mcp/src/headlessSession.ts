@@ -44,6 +44,7 @@ import {
   getCategoryForSig,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
+  isShadowTemplate,
   resetDefaultYggdrasilLexicon,
   type BeliefLedger,
   type CognitiveNodeView,
@@ -111,7 +112,7 @@ export interface OdinMcpSession {
   switchWorkspace(workspaceId: string): FractalWorkspaceManifest;
   allocateNextNuid(title: string, sig?: string): string;
   findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null;
-  readCardBoxContent(card: CoreCardRecord): string;
+  readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
   extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
@@ -472,12 +473,39 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return null;
   }
 
-  function readCardBoxContent(card: CoreCardRecord): string {
-    if (typeof card.content === 'string' && card.content.trim().length > 0) {
-      return card.content;
+  function readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string {
+    const world = engine.store.getWorld('default');
+    const effRole: ObserverRole = role ?? security.maxRole;
+    const effObserver = observer ?? security.defaultObserver;
+    const shadowEnabled = Boolean(world.settings.shadowEnabled);
+    if (
+      !shadowEnabled &&
+      (String(card.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(card.templateId ?? ''))
+    ) {
+      return '';
     }
-    const paged = blobStore.read(card.nuid);
-    return paged ?? card.content ?? '';
+    const liveCard = world.cards.get(card.nuid) ?? card;
+    if (effRole !== 'creator') {
+      const bState = liveCard.boundary?.state ?? card.boundary?.state ?? 'open';
+      const clearance = liveCard.boundary?.clearance ?? card.boundary?.clearance ?? 'public';
+      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+        return '';
+      }
+      if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole })) {
+        return '';
+      }
+    }
+    const raw =
+      typeof card.content === 'string' && card.content.trim().length > 0
+        ? card.content
+        : (blobStore.read(card.nuid) ?? card.content ?? '');
+    if (shadowEnabled) return raw;
+    return raw
+      .replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '')
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line))
+      .join('\n')
+      .trim();
   }
 
   function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null {

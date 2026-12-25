@@ -134,8 +134,8 @@ Relevant environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ODIN_SIDECAR_DEFAULT_ROLE` | `external` | Default Heimdall role when `role` is omitted from REST v1 requests. Never defaults to `creator`. Spoofed `creator:*` observer prefixes are clamped whenever `role !== "creator"`. |
-| `ODIN_SIDECAR_TOKEN` | unset | Opt-in bearer token (`Authorization: Bearer <token>`) required for mutating REST v1 calls (`POST /api/v1/sidecar/ingest`, `POST /api/v1/sidecar/sleep`, and `POST /api/v1/sidecar/lorescript` with `apply: true`), verified via constant-time `crypto.timingSafeEqual`. |
+| `ODIN_SIDECAR_DEFAULT_ROLE` | `external` | Default Heimdall role when `role` is omitted from REST v1 requests. Never defaults to `creator`. Spoofed `creator:*` observer prefixes are clamped whenever `role !== "creator"`. Only `creator` can read sealed, isolated, or `author-only` cards (`writing-assistant` fails closed on sealed cards across REST v1 `/recall`, `/context`, `/smart-actions`, and `/sleep`). |
+| `ODIN_SIDECAR_TOKEN` | unset | Opt-in bearer token (`Authorization: Bearer <token>`) enforced centrally across mutating legacy `/api/*` routes, HTTP `POST /mcp`, and mutating REST v1 calls (`POST /api/v1/sidecar/ingest`, `POST /api/v1/sidecar/sleep`, and `POST /api/v1/sidecar/lorescript` with `apply: true`), verified via constant-time `crypto.timingSafeEqual`. |
 | `ODIN_BUILD_COMMIT` | `unknown` | Optional commit hash surfaced by `GET /api/v1/sidecar/health` without shelling out to `git`. |
 
 ---

@@ -8,6 +8,7 @@ import {
   classifyEntitySig,
   filterCardForObserver,
   getDefaultYggdrasilLexicon,
+  isShadowTemplate,
   projectCognitiveNodeForObserver,
 } from '../../../../packages/core/dist/index.js';
 import {
@@ -346,11 +347,39 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       if (!raw || raw.deleted) return null;
       return filterCardForObserver(world, raw, { observer, role });
     },
-    readCardBoxContent(card) {
-      if (typeof card.content === 'string' && card.content.trim().length > 0) {
-        return card.content;
+    readCardBoxContent(card, observer, role) {
+      const world = rt.state.engine.store.getWorld('default');
+      const effRole = role ?? security.maxRole;
+      const effObserver = observer ?? security.defaultObserver;
+      const shadowEnabled = Boolean(world.settings.shadowEnabled);
+      if (
+        !shadowEnabled &&
+        (String(card.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(card.templateId ?? ''))
+      ) {
+        return '';
       }
-      return getWorkspaceBodyBlobStore().read(card.nuid) ?? card.content ?? '';
+      const liveCard = world.cards.get(card.nuid) ?? card;
+      if (effRole !== 'creator') {
+        const bState = liveCard.boundary?.state ?? card.boundary?.state ?? 'open';
+        const clearance = liveCard.boundary?.clearance ?? card.boundary?.clearance ?? 'public';
+        if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+          return '';
+        }
+        if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole })) {
+          return '';
+        }
+      }
+      const raw =
+        typeof card.content === 'string' && card.content.trim().length > 0
+          ? card.content
+          : (getWorkspaceBodyBlobStore().read(card.nuid) ?? card.content ?? '');
+      if (shadowEnabled) return raw;
+      return raw
+        .replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '')
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line))
+        .join('\n')
+        .trim();
     },
     extractCardLid(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');

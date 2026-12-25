@@ -453,7 +453,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const rawPassageCards =
           taggedPassages.length > 0
             ? taggedPassages
-            : visibleCards.filter((c) => session.readCardBoxContent(c).trim().length > 0);
+            : visibleCards.filter((c) => session.readCardBoxContent(c, eff.observer, eff.role).trim().length > 0);
 
         // Opt-in heading-split ordering: only activates when a shared source_title has >= 2 passages
         // with integer source_start; single-passage docs stay byte-identically ordered by nuid.
@@ -507,7 +507,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               : null;
           return {
             passageId: card.nuid,
-            text: session.readCardBoxContent(card),
+            text: session.readCardBoxContent(card, eff.observer, eff.role),
             title: card.title,
             speaker: explicitSpeaker ?? activeReading?.boundName ?? null,
             storyOrderBase: idx * 1000,
@@ -684,7 +684,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             true,
           );
         }
-        const fullBody = session.readCardBoxContent(card);
+        const fullBody = session.readCardBoxContent(card, eff.observer, eff.role);
         const offset = Math.max(0, args.offsetChars ?? 0);
         const maxChars = Math.max(128, Math.min(32768, args.maxChars ?? 4000));
         const slice = fullBody.slice(offset, offset + maxChars);
@@ -1705,7 +1705,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           contextRevision,
           rawProposal: args.proposal,
           maxTokens,
-          readCardBoxContent: (c) => session.readCardBoxContent(c),
+          readCardBoxContent: (c) => session.readCardBoxContent(c, eff.observer, eff.role),
           shadowQueuePath,
           readOnly: session.security.readOnly,
         });
@@ -1794,7 +1794,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               : null;
           return {
             passageId: m.card.nuid,
-            text: session.readCardBoxContent(m.card),
+            text: session.readCardBoxContent(m.card, eff.observer, eff.role),
             title: m.card.title,
             speaker: explicitSpeaker ?? activeReading?.boundName ?? null,
             storyOrderBase: idx * 1000,
@@ -2180,7 +2180,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         visibleTbdCounts.set(f.nuid, (visibleTbdCounts.get(f.nuid) ?? 0) + 1);
       }
       const focalMaskInfo = maskVisible(focalCard)!;
-      const focalBodyText = session.readCardBoxContent(focalMaskInfo.card);
+      const focalBodyText = session.readCardBoxContent(focalMaskInfo.card, eff.observer, eff.role);
       const focalZoom = computeDynamicZoomWithNovelty(session, {
         observer: eff.observer,
         role: eff.role,
@@ -2212,7 +2212,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             observer: eff.observer,
             role: eff.role,
             card: srcMask.card,
-            bodyText: session.readCardBoxContent(srcMask.card),
+            bodyText: session.readCardBoxContent(srcMask.card, eff.observer, eff.role),
             isFocal: false,
             isNeighbor: true,
             visibleTbdCount: visibleTbdCounts.get(srcMask.card.nuid) ?? 0,
@@ -2227,7 +2227,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             observer: eff.observer,
             role: eff.role,
             card: tgtMask.card,
-            bodyText: session.readCardBoxContent(tgtMask.card),
+            bodyText: session.readCardBoxContent(tgtMask.card, eff.observer, eff.role),
             isFocal: false,
             isNeighbor: true,
             visibleTbdCount: visibleTbdCounts.get(tgtMask.card.nuid) ?? 0,
@@ -2283,7 +2283,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       const passages: RunePacketPassageItem[] = [];
       for (const card of candidatePassages) {
-        const body = session.readCardBoxContent(card).trim();
+        const body = session.readCardBoxContent(card, eff.observer, eff.role).trim();
         if (!body) continue;
         const sourceTitleRaw = card.fields?.source_title;
         passages.push({
@@ -2315,7 +2315,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       });
 
       if (args.action === 'token_metrics') {
-        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard) ?? packet.text;
+        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard, eff.observer, eff.role) ?? packet.text;
         const metrics = computeCompressionMetrics(rawProse, packet.text, packet.text);
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
@@ -3115,7 +3115,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (args.action === 'scan_gaps' && !session.security.readOnly && canDirectlyCommitCanon(eff.role, false)) {
           const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role });
           for (const c of cards.slice(0, 30)) {
-            const body = session.readCardBoxContent(c);
+            const body = session.readCardBoxContent(c, eff.observer, eff.role);
             const compounds = extractCompoundConceptCandidates(body, { lexicon, maxCompounds: 3 });
             for (const cand of compounds) {
               const term = cand.phrase.toLowerCase();
@@ -3176,7 +3176,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const targetCard = whisper.targetNuid
           ? session.findVisibleCardByRef(whisper.targetNuid, eff.observer, eff.role)
           : null;
-        const snippet = targetCard ? session.readCardBoxContent(targetCard).slice(0, 600) : '';
+        const snippet = targetCard ? session.readCardBoxContent(targetCard, eff.observer, eff.role).slice(0, 600) : '';
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Surgical Evidence Packet for [${whisper.id}] (${formatted.targetTitle} [${formatted.category}])\nquestion: ${formatted.question}\ncontext: ${snippet}\n// Submit resolution via odin_yggdrasil({ action: "resolve_whisper", whisperId: "${whisper.id}", proposedHypernym, proposedGloss })`,
           {

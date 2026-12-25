@@ -395,8 +395,8 @@ test('Ring 1 REST v1 & MCP: zero canary leaks on /api/v1/sidecar/sleep, smart-ac
     seedRing1Fixture(getSessionEngine());
     seedRing1Fixture(mcpSession.getEngine());
 
-    // REST v1 sleep with spoofed creator observer & non-creator role
-    const restSleep = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
+    // PB-2: Non-writer cannot append workingBuffer via REST v1 sleep (403 FORBIDDEN).
+    const restSleepRejectBuf = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
       method: 'POST',
       body: {
         role: 'player',
@@ -405,13 +405,36 @@ test('Ring 1 REST v1 & MCP: zero canary leaks on /api/v1/sidecar/sleep, smart-ac
         workingBuffer: buildRing1Buffer(),
       },
     });
+    assert.equal(restSleepRejectBuf.status, 403);
+    assert.equal(restSleepRejectBuf.json.error.code, 'FORBIDDEN');
+
+    // Seed buffer as writer, then trigger staged-only sleep as non-creator with spoofed creator observer.
+    const restSleepWriter = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        limit: 12,
+        workingBuffer: buildRing1Buffer(),
+      },
+    });
+    assert.equal(restSleepWriter.status, 200);
+    assert.equal(restSleepWriter.json.data.consolidationReceipt.bufferDropped, 1);
+
+    const restSleep = await httpRequest(baseUrl, '/api/v1/sidecar/sleep', {
+      method: 'POST',
+      body: {
+        role: 'player',
+        observer: 'creator:spoof',
+        limit: 12,
+      },
+    });
     assert.equal(restSleep.status, 200);
     assert.equal(restSleep.json.ok, true);
     assert.equal(restSleep.json.data.commitPolicy, 'stage');
     assert.equal(restSleep.json.data.observer, 'player:sidecar');
     assert.equal(restSleep.json.data.clampedFromEscalation, true);
     assert.ok(restSleep.json.data.consolidationReceipt);
-    assert.equal(restSleep.json.data.consolidationReceipt.bufferDropped, 1);
     assert.equal(restSleep.text.includes(CANARY_ID), false);
     assert.equal(restSleep.text.includes('ODIN-SEC-R1-CANARY'), false);
     assert.equal(restSleep.json.data.wakeUpActionQueue[0]?.cardNuid, 'ODIN-CPT-R1-CONTRA-A');

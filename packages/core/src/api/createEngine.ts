@@ -12,6 +12,7 @@ import {
 import { serializeLoreContext } from '../knowledge/context/serializer';
 import {
   buildEpistemicWorldIndex,
+  classifyFieldVisibility,
   evaluateEpistemicAccess,
   filterCardForObserver,
   filterMemoriesForObserver,
@@ -20,6 +21,7 @@ import {
   isShadowField,
   type ContextPurpose,
   type EpistemicAccessEvaluation,
+  type ObserverRole,
   type ReadObserverContext,
 } from '../knowledge/huginn/chokePoint';
 import {
@@ -1381,25 +1383,210 @@ export function createEngine(options: CreateEngineOptions = {}) {
           batchId?: string;
           nuid?: string;
           includeUndone?: boolean;
+          observer?: string;
+          role?: ObserverRole;
+          actingForCreator?: boolean;
         } = {},
       ): ChangeLogEntry[] {
         const world = store.getWorld(params.worldId ?? 'default');
-        return world.changes
-          .filter((c) => {
-            if (params.sinceSeq !== undefined && c.seq <= params.sinceSeq) return false;
-            if (params.actor && c.actor !== params.actor) return false;
-            if (params.batchId && c.batchId !== params.batchId) return false;
-            if (!params.includeUndone && c.status !== 'active') return false;
-            if (
-              params.nuid &&
-              !c.cardDiffs.some((cd) => cd.nuid === params.nuid) &&
-              !c.fieldDiffs.some((fd) => fd.nuid === params.nuid)
-            ) {
+        const filterForObserver = params.role !== undefined || params.observer !== undefined;
+        const obsRole: ObserverRole = params.role ?? 'external';
+        const obsCtx: ReadObserverContext | null = filterForObserver
+          ? {
+              observer: params.observer ?? `${obsRole}:changes`,
+              role: obsRole,
+              ...(params.actingForCreator !== undefined ? { actingForCreator: params.actingForCreator } : {}),
+            }
+          : null;
+        const isCreatorObs = obsCtx ? obsCtx.role === 'creator' : true;
+        const shadowEnabled = Boolean(world.settings.shadowEnabled);
+
+        const isCardVisibleForChange = (nuid: string, fallbackCard?: CoreCardRecord | null): boolean => {
+          if (!obsCtx) return true;
+          const card = world.cards.get(nuid) ?? fallbackCard ?? null;
+          if (!card) return isCreatorObs;
+          if (!shadowEnabled && (String(card.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(card.templateId ?? ''))) {
+            return false;
+          }
+          if (!isCreatorObs) {
+            const bState = card.boundary?.state ?? 'open';
+            const clearance = card.boundary?.clearance ?? 'public';
+            if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
               return false;
             }
+            if (!filterCardForObserver(world, card, obsCtx)) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        const out: ChangeLogEntry[] = [];
+        for (const c of world.changes) {
+          if (params.sinceSeq !== undefined && c.seq <= params.sinceSeq) continue;
+          if (params.actor && c.actor !== params.actor) continue;
+          if (params.batchId && c.batchId !== params.batchId) continue;
+          if (!params.includeUndone && c.status !== 'active') continue;
+          if (
+            params.nuid &&
+            !c.cardDiffs.some((cd) => cd.nuid === params.nuid) &&
+            !c.fieldDiffs.some((fd) => fd.nuid === params.nuid)
+          ) {
+            continue;
+          }
+
+          if (!obsCtx) {
+            out.push({ ...c, touchedKeys: [...c.touchedKeys], allocatedNuids: [...c.allocatedNuids] });
+            continue;
+          }
+
+          const hadDiffs =
+            c.cardDiffs.length > 0 ||
+            c.fieldDiffs.length > 0 ||
+            c.linkDiffs.length > 0 ||
+            (c.aliasDiffs?.length ?? 0) > 0 ||
+            c.allocatedNuids.length > 0;
+
+          const hiddenNuids = new Set<string>();
+          for (const cd of c.cardDiffs) {
+            if (!isCardVisibleForChange(cd.nuid, cd.cardBefore)) hiddenNuids.add(cd.nuid);
+          }
+          for (const fd of c.fieldDiffs) {
+            if (!isCardVisibleForChange(fd.nuid)) hiddenNuids.add(fd.nuid);
+          }
+          for (const nuid of c.allocatedNuids) {
+            if (!isCardVisibleForChange(nuid)) hiddenNuids.add(nuid);
+          }
+
+          const stripShadowFromBoxText = (raw: string): string => {
+            if (shadowEnabled) return raw;
+            const noBlocks = raw.replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '');
+            const lines: string[] = [];
+            let pos = 0;
+            while (pos <= noBlocks.length) {
+              const nl = noBlocks.indexOf('\n', pos);
+              const line = nl >= 0 ? noBlocks.slice(pos, nl) : noBlocks.slice(pos);
+              if (!/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line)) {
+                lines.push(line);
+              }
+              if (nl < 0) break;
+              pos = nl + 1;
+            }
+            return lines.join('\n').trim();
+          };
+
+          const sanitizeCardRecordForDiff = (rec: CoreCardRecord | null | undefined): CoreCardRecord | null => {
+            if (!rec) return null;
+            const filtered = filterCardForObserver(world, rec, obsCtx);
+            if (!filtered) return null;
+            if (!shadowEnabled && typeof filtered.content === 'string') {
+              return { ...filtered, content: stripShadowFromBoxText(filtered.content) };
+            }
+            return filtered;
+          };
+
+          const cardDiffs = c.cardDiffs
+            .filter((cd) => !hiddenNuids.has(cd.nuid) && isCardVisibleForChange(cd.nuid, cd.cardAfter ?? cd.cardBefore))
+            .map((cd) => {
+              const filteredBefore = sanitizeCardRecordForDiff(cd.cardBefore);
+              const filteredAfter = cd.cardAfter !== undefined ? sanitizeCardRecordForDiff(cd.cardAfter) : undefined;
+              let filteredAfterPatch = cd.afterPatch;
+              if (cd.afterPatch && typeof cd.afterPatch === 'object') {
+                const nextPatch = { ...cd.afterPatch };
+                if (!shadowEnabled && typeof nextPatch.content === 'string') {
+                  nextPatch.content = stripShadowFromBoxText(nextPatch.content);
+                }
+                if (nextPatch.components) {
+                  const nextComps: typeof nextPatch.components = {};
+                  for (const [cid, compRec] of Object.entries(nextPatch.components)) {
+                    if (!shadowEnabled && (cid === 'core.Shadow' || cid === 'core.Intimacy')) continue;
+                    if (!isCreatorObs && (cid === 'core.Hooks' || cid === 'core.Themes' || cid === 'core.StoryStructure')) continue;
+                    nextComps[cid] = compRec;
+                  }
+                  nextPatch.components = nextComps;
+                }
+                filteredAfterPatch = nextPatch;
+              }
+              return {
+                ...cd,
+                cardBefore: filteredBefore,
+                ...(filteredAfter !== undefined ? { cardAfter: filteredAfter } : {}),
+                ...(filteredAfterPatch !== undefined ? { afterPatch: filteredAfterPatch } : {}),
+              };
+            });
+
+          const fieldDiffs = c.fieldDiffs.filter((fd) => {
+            if (hiddenNuids.has(fd.nuid) || !isCardVisibleForChange(fd.nuid)) return false;
+            const liveCard = world.cards.get(fd.nuid);
+            if (!shadowEnabled && isShadowField(fd.field, liveCard)) return false;
+            if (!isCreatorObs && liveCard) {
+              const vis = classifyFieldVisibility(fd.field, liveCard);
+              if (vis === 'author-only') return false;
+              const filteredCard = filterCardForObserver(world, liveCard, obsCtx);
+              if (!filteredCard || !(fd.field in filteredCard.fields)) return false;
+            }
             return true;
-          })
-          .map((c) => ({ ...c, touchedKeys: [...c.touchedKeys], allocatedNuids: [...c.allocatedNuids] }));
+          });
+
+          const linkDiffs = c.linkDiffs.filter((ld) => {
+            const linkRec = ld.after ?? ld.before;
+            if (!linkRec) return isCreatorObs;
+            if (!isCreatorObs && linkRec.isSecret) return false;
+            return isCardVisibleForChange(linkRec.sourceNuid) && isCardVisibleForChange(linkRec.targetNuid);
+          });
+
+          const aliasDiffs = c.aliasDiffs
+            ? c.aliasDiffs.filter((ad) => {
+                const target = ad.after?.targetNuid ?? ad.before?.targetNuid;
+                return target ? isCardVisibleForChange(target) : isCreatorObs;
+              })
+            : undefined;
+
+          const allocatedNuids = c.allocatedNuids.filter((nuid) => !hiddenNuids.has(nuid) && isCardVisibleForChange(nuid));
+
+          const touchedKeys = c.touchedKeys.filter((tk) => {
+            const lower = tk.toLowerCase();
+            if (!shadowEnabled && (lower.includes('.sex_') || lower.includes('.shadow_') || lower.startsWith('sex_') || lower.startsWith('shadow_'))) {
+              return false;
+            }
+            for (const hn of hiddenNuids) {
+              if (tk.includes(hn)) return false;
+            }
+            if (!isCreatorObs && tk.startsWith('field:')) {
+              const rest = tk.slice('field:'.length);
+              const dotIdx = rest.indexOf('.');
+              if (dotIdx > 0) {
+                const nuid = rest.slice(0, dotIdx);
+                const key = rest.slice(dotIdx + 1);
+                if (!isCardVisibleForChange(nuid)) return false;
+                const liveCard = world.cards.get(nuid);
+                if (liveCard && classifyFieldVisibility(key, liveCard) === 'author-only') return false;
+              }
+            }
+            return true;
+          });
+
+          const survivingDiffs =
+            cardDiffs.length > 0 ||
+            fieldDiffs.length > 0 ||
+            linkDiffs.length > 0 ||
+            (aliasDiffs?.length ?? 0) > 0 ||
+            allocatedNuids.length > 0;
+          if (hadDiffs && !survivingDiffs) {
+            continue;
+          }
+
+          out.push({
+            ...c,
+            cardDiffs,
+            fieldDiffs,
+            linkDiffs,
+            ...(aliasDiffs !== undefined ? { aliasDiffs } : {}),
+            touchedKeys,
+            allocatedNuids,
+          });
+        }
+        return out;
       },
 
       get(params: { worldId?: string; changeId: string }): ChangeLogEntry | null {

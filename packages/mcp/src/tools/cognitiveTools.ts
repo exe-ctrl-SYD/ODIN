@@ -1146,7 +1146,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       .default('desk_focus')
       .describe('GAR, Working Desk, Ymir, BDI/Midgard, or read-only Ring 1 consolidation_status.'),
     queryTokens: z.array(z.string()).optional().describe('Situation cues or attention query terms.'),
-    topK: z.number().int().min(1).max(16).optional(),
+    topK: z.number().int().min(1).max(32).optional(),
     agentId: z.string().optional().describe('Subjective BDI agent observer ID (for Theory-of-Mind stale/false beliefs).'),
     subjectEntity: z.string().optional().describe('Card ref the BDI agent holds a belief about.'),
     beliefKey: z.string().optional(),
@@ -1531,6 +1531,22 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
 
+      if (args.action === 'forgetting_audit') {
+        const audit = session.crucible.runForgettingAudit();
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// 8-Sleep Anti-Catastrophic-Forgetting Audit: passed=${audit.passed} replayIdentical=${audit.replayIdentical}`,
+          { ok: audit.passed, action: 'forgetting_audit', audit },
+        );
+      }
+
+      if (session.security.readOnly) {
+        return makeToolResult('[Heimdall Gate] Session is read-only; Crucible mutations are disabled.', { ok: false, error: 'read_only' }, true);
+      }
+
+      if (eff.role !== 'creator') {
+        return makeToolResult('[Heimdall Gate] Crucible dataset/opt-out/sleep controls require creator clearance.', { ok: false, error: 'creator_required' }, true);
+      }
+
       if (args.action === 'predict') {
         const reg = session.crucible.registerPrediction({
           conceptId: args.conceptId ?? 'CONCEPT:general.01',
@@ -1557,18 +1573,6 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           { ok: scored.found, action: 'score_outcome', ...scored },
           !scored.found,
         );
-      }
-
-      if (args.action === 'forgetting_audit') {
-        const audit = session.crucible.runForgettingAudit();
-        return makeToolResult(
-          `@RUNE_CONTEXT 1\n// 8-Sleep Anti-Catastrophic-Forgetting Audit: passed=${audit.passed} replayIdentical=${audit.replayIdentical}`,
-          { ok: audit.passed, action: 'forgetting_audit', audit },
-        );
-      }
-
-      if (eff.role !== 'creator') {
-        return makeToolResult('[Heimdall Gate] Crucible dataset/opt-out/sleep controls require creator clearance.', { ok: false, error: 'creator_required' }, true);
       }
 
       if (args.action === 'set_opt_out') {
@@ -1822,6 +1826,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     organGroup: 'app',
     _meta: { ui: { visibility: ['app'] } },
     handler: (args, rpcCtx) => {
+      if (session.security.readOnly) {
+        return makeToolResult('Session is read-only.', { ok: false, error: 'read_only' }, true);
+      }
       if (session.security.maxRole !== 'creator') {
         return makeToolResult('Creator clearance required.', { ok: false, error: 'creator_required' }, true);
       }

@@ -81,7 +81,10 @@ import {
 } from './server/taskWorker.mjs';
 import { handleDiagnosticsAndEvalRoutes } from './server/routes/diagnosticsAndEvalRoutes.mjs';
 import { handleMcpRoutes } from './server/routes/mcpRoutes.mjs';
-import { handleSidecarV1Routes } from './server/routes/sidecarV1Routes.mjs';
+import {
+  handleSidecarV1Routes,
+  requireSidecarWriteToken,
+} from './server/routes/sidecarV1Routes.mjs';
 
 function initObservatoryRuntime() {
   registerUploadExitHandlers();
@@ -116,6 +119,22 @@ const server = http.createServer(async (req, res) => {
 
   if (serveStaticAsset(req, res, url, errorStore)) {
     return;
+  }
+
+  // PB-1: Enforce opt-in ODIN_SIDECAR_TOKEN centrally on mutating legacy /api/* routes and HTTP /mcp.
+  const isMutatingMethod = req.method !== 'GET' && req.method !== 'HEAD';
+  const isLegacyApiMutation =
+    isMutatingMethod && url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/v1/');
+  const isMcpMutation = isMutatingMethod && url.pathname === '/mcp';
+  if (isLegacyApiMutation || isMcpMutation) {
+    const tokenCheck = requireSidecarWriteToken(req);
+    if (!tokenCheck.ok) {
+      sendJson(res, tokenCheck.status, {
+        ok: false,
+        error: { code: tokenCheck.code, message: tokenCheck.message },
+      });
+      return;
+    }
   }
 
   try {
