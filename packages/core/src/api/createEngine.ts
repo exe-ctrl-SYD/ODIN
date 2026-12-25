@@ -1411,7 +1411,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
           if (!isCreatorObs) {
             const bState = card.boundary?.state ?? 'open';
             const clearance = card.boundary?.clearance ?? 'public';
-            if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+            if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only' || clearance === 'hidden') {
               return false;
             }
             if (!filterCardForObserver(world, card, obsCtx)) {

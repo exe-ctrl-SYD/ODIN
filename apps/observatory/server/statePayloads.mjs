@@ -85,10 +85,31 @@ export const STATE_SUMMARY_PROPOSAL_CAP = 60;
 
 export const STATE_SUMMARY_RAW_TEXT_CAP = 8192;
 
-export function formatStateCardSummary(c, activeDomainPack, previewMax = 240) {
+export function stripShadowLinesFromPreview(rawText) {
+  const noBlocks = String(rawText ?? '').replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '');
+  const lines = [];
+  let pos = 0;
+  while (pos <= noBlocks.length) {
+    const nl = noBlocks.indexOf('\n', pos);
+    const line = nl >= 0 ? noBlocks.slice(pos, nl) : noBlocks.slice(pos);
+    if (!/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line)) {
+      lines.push(line);
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return lines.join('\n').trim();
+}
+
+export function formatStateCardSummary(c, activeDomainPack, previewMax = 240, options = {}) {
   const resolvedPack = c.fields?.domain_pack === 'science' || c.fields?.domain_pack === 'world'
     ? c.fields.domain_pack
     : activeDomainPack;
+  const shouldMaskShadow =
+    options?.maskShadow === true ||
+    (options?.role !== undefined && options.role !== 'creator' && !options.shadowEnabled);
+  const rawPreview = String(c.content ?? '');
+  const contentPreview = (shouldMaskShadow ? stripShadowLinesFromPreview(rawPreview) : rawPreview).slice(0, previewMax);
   return {
     nuid: c.nuid,
     title: c.title,
@@ -100,7 +121,7 @@ export function formatStateCardSummary(c, activeDomainPack, previewMax = 240) {
     fieldCount: Object.keys(c.fields ?? {}).length,
     hasTbd: cardHasTbd(c),
     boundaryState: c.boundary?.state ?? 'open',
-    contentPreview: String(c.content ?? '').slice(0, previewMax),
+    contentPreview,
     version: c.version,
   };
 }
@@ -162,9 +183,10 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
     selectedRawCards = picked;
   }
 
-  const cards = selectedRawCards.map((c) => formatStateCardSummary(c, activeDomainPack, previewMax));
+  const shadowEnabled = Boolean(world.settings?.shadowEnabled);
+  const cards = selectedRawCards.map((c) => formatStateCardSummary(c, activeDomainPack, previewMax, { role, shadowEnabled }));
   const returnedCardSet = new Set(cards.map((c) => c.nuid));
-  const focalCard = focalVisible ? formatStateCardSummary(focalVisible, activeDomainPack, 240) : null;
+  const focalCard = focalVisible ? formatStateCardSummary(focalVisible, activeDomainPack, 240, { role, shadowEnabled }) : null;
 
   const authorClearance = isAuthorObserver(observer, role);
   const visibleLinksAll = world.links.filter((l) => {

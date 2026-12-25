@@ -375,26 +375,36 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
     const nuid = url.searchParams.get('nuid') ?? '';
     const observer = url.searchParams.get('observer') ?? 'creator:odin';
     const role = url.searchParams.get('role') ?? 'creator';
-    let card = rt.state.engine.queries.card.get({ nuid, observer, role });
+    const actingForCreator = role === 'creator';
+    let card = rt.state.engine.queries.card.get({ nuid, observer, role, actingForCreator });
     if (!card && nuid) {
       pageInVaultFromColander(nuid, { includeOneHopNeighbors: true });
-      card = rt.state.engine.queries.card.get({ nuid, observer, role });
+      card = rt.state.engine.queries.card.get({ nuid, observer, role, actingForCreator });
     }
-    if (!card) {
+    const cardBoundaryState = card?.boundary?.state ?? 'open';
+    const cardClearance = card?.boundary?.clearance ?? 'public';
+    const blockedForNonCreator =
+      !actingForCreator &&
+      Boolean(card) &&
+      (cardBoundaryState === 'sealed' ||
+        cardBoundaryState === 'isolated' ||
+        cardClearance === 'author-only' ||
+        cardClearance === 'hidden');
+    if (!card || blockedForNonCreator) {
       sendJson(res, 404, { error: `Card "${nuid}" not found or blocked by Huginn for observer "${observer}".` });
       return true;
     }
-    const components = rt.state.engine.queries.card.components({ nuid: card.nuid, observer, role });
+    const components = rt.state.engine.queries.card.components({ nuid: card.nuid, observer, role, actingForCreator });
     const loreContext = rt.state.engine.queries.context.loreContext({
       focalNuid: card.nuid,
       observer,
       role,
+      actingForCreator,
       purpose: 'writing',
     });
     const world = rt.state.engine.store.getWorld('default');
-    const authorClearance = isAuthorObserver(observer, role);
     const links = world.links.filter((l) => {
-      if (l.isSecret && !authorClearance) return false;
+      if (l.isSecret && !actingForCreator) return false;
       return l.sourceNuid === card.nuid || l.targetNuid === card.nuid;
     });
     const changes = rt.state.engine.queries.changes
@@ -403,7 +413,7 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
         includeUndone: true,
         observer,
         role,
-        actingForCreator: authorClearance,
+        actingForCreator,
       })
       .slice(-15)
       .reverse();

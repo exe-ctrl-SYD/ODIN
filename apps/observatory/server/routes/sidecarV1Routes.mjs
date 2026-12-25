@@ -37,7 +37,7 @@ import {
   appendWorkingEpisodicBufferEntry,
   runSingleSleepCycleStep,
 } from '../sleepAndSynthesis.mjs';
-import { formatStateCardSummary } from '../statePayloads.mjs';
+import { formatStateCardSummary, stripShadowLinesFromPreview } from '../statePayloads.mjs';
 import {
   findCardByRef,
   getFocalNuid,
@@ -535,16 +535,23 @@ export async function handleSidecarV1Routes(req, res, url) {
           actingForCreator: eff.isCreator,
         })
         .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)));
+      const shadowEnabled = Boolean(rt.state.engine.store.getWorld('default')?.settings?.shadowEnabled);
+      const maskShadow = !eff.isCreator && !shadowEnabled;
       let hitsRaw = visibleHits.slice(0, limit);
       let forsetiReranked = false;
       if (organToggles.forseti && visibleHits.length > 0) {
         const rr = rerankCandidatesWithForseti(
-          visibleHits.map((card) => ({
-            id: card.nuid,
-            text: `${card.title} ${card.content ?? ''} ${(card.tags ?? []).join(' ')}`,
-            boundary: card.boundary ? { state: card.boundary.state } : undefined,
-            card,
-          })),
+          visibleHits.map((card) => {
+            const safeContent = maskShadow
+              ? stripShadowLinesFromPreview(card.content ?? '')
+              : (card.content ?? '');
+            return {
+              id: card.nuid,
+              text: `${card.title} ${safeContent} ${(card.tags ?? []).join(' ')}`,
+              boundary: card.boundary ? { state: card.boundary.state } : undefined,
+              card,
+            };
+          }),
           query,
           { observerRole: eff.role, maxCandidates: 64, enabled: true },
         );
@@ -557,7 +564,9 @@ export async function handleSidecarV1Routes(req, res, url) {
           }
         }
       }
-      const hits = hitsRaw.map((c) => formatStateCardSummary(c, activeDomainPack, 240));
+      const hits = hitsRaw.map((c) =>
+        formatStateCardSummary(c, activeDomainPack, 240, { role: eff.role, shadowEnabled }),
+      );
       const memories =
         body.includeMemories === false
           ? []

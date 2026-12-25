@@ -291,6 +291,38 @@ test('PB-1, PB-2, and PB-3: central bearer auth, race-safe sleep override, strip
     );
     assert.equal(crCardRes.status, 200);
     assert.ok(Array.isArray(crCardRes.json.changes) && crCardRes.json.changes.length >= 1);
+
+    // Fix 1: writing-assistant (and other non-creators) get 404 on sealed card via legacy GET /api/core/card.
+    for (const ncRole of ['external', 'player', 'writing-assistant']) {
+      const sealedCardRes = await httpRequest(
+        baseUrl,
+        `/api/core/card?nuid=ODIN-SEC-PB-SEALED&role=${ncRole}&observer=${ncRole}:test`,
+      );
+      assert.equal(sealedCardRes.status, 404, `${ncRole} must get 404 on sealed GET /api/core/card`);
+      assert.equal(sealedCardRes.text.includes(SEALED_CANARY), false, `${ncRole} must not see sealed canary on GET /api/core/card`);
+    }
+    const crSealedCardRes = await httpRequest(
+      baseUrl,
+      '/api/core/card?nuid=ODIN-SEC-PB-SEALED&role=creator&observer=creator:odin',
+    );
+    assert.equal(crSealedCardRes.status, 200);
+    assert.ok(crSealedCardRes.text.includes(SEALED_CANARY));
+
+    // Fix 3: REST v1 /recall strips sex_* shadow lines and @SHADOW blocks from contentPreview for non-creators.
+    for (const ncRole of ['external', 'player', 'writing-assistant']) {
+      const recRes = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
+        method: 'POST',
+        body: { query: 'Public Telemetry Node', role: ncRole, observer: `${ncRole}:test` },
+      });
+      assert.equal(recRes.status, 200);
+      assert.ok(recRes.json.data.count >= 1, `Expected public hit for ${ncRole}`);
+      const pubHit = recRes.json.data.hits.find((h) => h.nuid === 'ODIN-CPT-PB-PUB');
+      assert.ok(pubHit, `Expected ODIN-CPT-PB-PUB in ${ncRole} recall hits`);
+      assert.ok(pubHit.contentPreview.includes('Open public line.'), 'Public line must remain visible');
+      assert.equal(pubHit.contentPreview.includes(SHADOW_CANARY), false, `${ncRole} preview leaked SHADOW_CANARY`);
+      assert.equal(pubHit.contentPreview.includes('sex_secret_line'), false, `${ncRole} preview leaked sex_secret_line`);
+      assert.equal(pubHit.contentPreview.includes('@SHADOW'), false, `${ncRole} preview leaked @SHADOW`);
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
@@ -410,6 +442,64 @@ test('PB-W2-1 & PB-W2-2: odin://changes/recent, readCardBoxContent, odin_crucibl
       params: { name: 'odin_mimir', arguments: { action: 'changes', asRole: 'creator', asObserver: 'creator:odin' } },
     });
     assert.ok(JSON.stringify(creatorMimirChanges?.result ?? {}).includes('ODIN-SEC-PB-SEALED'));
+
+    // Fix 2: odin_synthesis excludes sealed/isolated/author-only cards for writing-assistant (even when selectedNuids requests them).
+    const waDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-wa-'));
+    const waSession = createHeadlessOdinSession({
+      dataRootDir: waDir,
+      security: {
+        defaultObserver: 'assistant:writer',
+        maxRole: 'writing-assistant',
+        readOnly: false,
+        workspaceLocked: true,
+        profile: 'full',
+        crucibleOptOut: true,
+        crucibleCaptureExplicit: true,
+      },
+    });
+    const waMcp = createOdinMcpServer(waSession);
+    try {
+      seedAuditVault(waSession.getEngine());
+      for (const synthAction of ['synthesize_ideas', 'reconcile_canon']) {
+        const waSynth = await waMcp.router.handleMessage({
+          jsonrpc: '2.0',
+          id: synthAction === 'synthesize_ideas' ? 31 : 32,
+          method: 'tools/call',
+          params: {
+            name: 'odin_synthesis',
+            arguments: {
+              action: synthAction,
+              selectedNuids: ['ODIN-CPT-PB-PUB', 'ODIN-SEC-PB-SEALED'],
+              asRole: 'writing-assistant',
+              asObserver: 'assistant:writer',
+            },
+          },
+        });
+        const waSynthText = JSON.stringify(waSynth?.result ?? {});
+        assert.equal(waSynthText.includes('ODIN-SEC-PB-SEALED'), false, `writing-assistant odin_synthesis ${synthAction} leaked sealed nuid`);
+        assert.equal(waSynthText.includes(SEALED_CANARY), false, `writing-assistant odin_synthesis ${synthAction} leaked sealed canary`);
+      }
+
+      // Fix 4: writing-assistant gets public card entries in odin://changes/recent while sealed/shadow/author-only stay hidden.
+      const waChangesRes = await waMcp.router.handleMessage({
+        jsonrpc: '2.0',
+        id: 33,
+        method: 'resources/read',
+        params: { uri: 'odin://changes/recent' },
+      });
+      const waChangesText = waChangesRes?.result?.contents?.[0]?.text ?? '';
+      const waChangesJson = JSON.parse(waChangesText || '{}');
+      assert.ok(Array.isArray(waChangesJson.changes) && waChangesJson.changes.length >= 1, 'writing-assistant must receive public change entries');
+      assert.ok(waChangesText.includes('ODIN-CPT-PB-PUB'), 'writing-assistant odin://changes/recent must include public card changes');
+      assert.equal(waChangesText.includes(SEALED_CANARY), false, 'Sealed canary must not leak in writing-assistant odin://changes/recent');
+      assert.equal(waChangesText.includes(SHADOW_CANARY), false, 'Shadow canary must not leak in writing-assistant odin://changes/recent');
+      assert.equal(waChangesText.includes(AUTHOR_ONLY_CANARY), false, 'author-only field must not leak in writing-assistant odin://changes/recent');
+      assert.equal(waChangesText.includes('ODIN-SEC-PB-SEALED'), false);
+      assert.equal(waChangesText.includes('ODIN-SEX-PB-SHADOW'), false);
+    } finally {
+      waMcp.close();
+      fs.rmSync(waDir, { recursive: true, force: true });
+    }
 
     // PB-W2-2: Non-creator blocked from odin_crucible predict & score_outcome.
     const ncPredict = await mcp.router.handleMessage({

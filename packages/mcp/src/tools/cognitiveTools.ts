@@ -1049,7 +1049,20 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
 
-      const visibleCards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role });
+      const isCreatorRole = eff.role === 'creator';
+      const visibleCards = engine.queries.card
+        .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: isCreatorRole })
+        .filter((c) => {
+          if (isCreatorRole) return true;
+          const bState = c.boundary?.state ?? 'open';
+          const clearance = c.boundary?.clearance ?? 'public';
+          return (
+            bState !== 'sealed' &&
+            bState !== 'isolated' &&
+            clearance !== 'author-only' &&
+            clearance !== 'hidden'
+          );
+        });
       let targetCards = visibleCards;
       if (visibleCards.length > 500) {
         const adj = getWorldAdjacencyIndex(world);

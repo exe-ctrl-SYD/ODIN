@@ -471,8 +471,12 @@ export function evaluateEpistemicAccess(
     sources.push(source);
   };
 
-  // 1. Public open-card baseline for external observers (non-restricted cards stay readable with field-level masking)
-  if (isExternalObserverRole(ctx.role) && !observerCard && sealedAncestors.length === 0) {
+  // 1. Public open-card baseline for external observers & non-creator-acting writing-assistants
+  if (
+    (isExternalObserverRole(ctx.role) || (ctx.role === 'writing-assistant' && ctx.actingForCreator === false)) &&
+    !observerCard &&
+    sealedAncestors.length === 0
+  ) {
     const selfClearance = subjectCard.boundary?.clearance ?? 'public';
     const hasRestrictedTag =
       Array.isArray(subjectCard.tags) &&
