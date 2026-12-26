@@ -207,6 +207,23 @@ function checkShardManifestIntegrity(romDir?: string): DoctorCheckItem {
       };
 }
 
+function isLivePidLockfile(lockPath: string): boolean {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    const pid = typeof parsed?.pid === 'number' ? parsed.pid : Number.NaN;
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err: unknown) {
+      return (err as { code?: string } | null)?.code === 'EPERM';
+    }
+  } catch {
+    return false;
+  }
+}
+
 function checkSymlinksAndLocks(scanDirs: readonly string[]): DoctorCheckItem {
   const brokenSymlinks: string[] = [];
   const staleLocks: string[] = [];
@@ -241,7 +258,9 @@ function checkSymlinksAndLocks(scanDirs: readonly string[]): DoctorCheckItem {
         entry.name.endsWith('.lck') ||
         entry.name === '.odin.lock'
       ) {
-        staleLocks.push(full);
+        if (!isLivePidLockfile(full)) {
+          staleLocks.push(full);
+        }
       }
     }
   };

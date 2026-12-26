@@ -568,6 +568,7 @@ function settleCandidate(
   overrideCustomPayload?: Readonly<Record<string, unknown>>,
   memoryReferencesOverride?: readonly LoreMemoryReference[],
   shadowBlockOverride?: LoreShadowBlock | null,
+  sourceIdsOverride?: readonly string[],
 ): { text: string; meta: RunePacketMeta; tokensOut: number; payload?: Record<string, unknown> } {
   const safeEdges = filterEdgesForNodes(edges, nodes);
   const effectiveCustom = overrideCustomPayload ?? input.customPayload;
@@ -577,9 +578,11 @@ function settleCandidate(
     : (shadowBlockOverride ?? undefined);
   const sourceIds = [
     ...new Set(
-      input.sourceIds !== undefined
-        ? input.sourceIds
-        : passages.map((p) => p.passageId),
+      sourceIdsOverride !== undefined
+        ? sourceIdsOverride
+        : input.sourceIds !== undefined
+          ? input.sourceIds
+          : passages.map((p) => p.passageId),
     ),
   ].sort(compareCodeUnit);
   const contentHash = buildStableContentHash(
@@ -795,6 +798,53 @@ export function serializeMcpContextPacket(input: McpPacketBuildInput): McpPacket
           tokensIn,
           tokensOut: attempt.tokensOut,
           estimatedTokens: attempt.tokensOut,
+          maxTokens,
+          truncated: true,
+        };
+      }
+    }
+    // If customPayload still didn't fit because @PACKET_META sourceIds is large (e.g. 68+ checked passages),
+    // binary-search sourceIds down to [] before trimming customPayload arrays.
+    if (Array.isArray(normalizedInput.sourceIds) && normalizedInput.sourceIds.length > 0) {
+      const fullSrcs = [...new Set(normalizedInput.sourceIds)].sort(compareCodeUnit);
+      let sLo = 0;
+      let sHi = fullSrcs.length - 1;
+      let bestSrcAttempt: { text: string; meta: RunePacketMeta; tokensOut: number; payload?: Record<string, unknown> } | null = null;
+      while (sLo <= sHi) {
+        const sMid = (sLo + sHi) >> 1;
+        const candSrcs = fullSrcs.slice(0, sMid);
+        const attempt = settleCandidate(
+          normalizedInput,
+          tokensIn,
+          [],
+          [],
+          [],
+          true,
+          true,
+          working,
+          [],
+          undefined,
+          candSrcs,
+        );
+        if (fitsHardBudget(attempt.text, maxTokens)) {
+          bestSrcAttempt = attempt;
+          sLo = sMid + 1;
+        } else {
+          sHi = sMid - 1;
+        }
+      }
+      if (bestSrcAttempt) {
+        return {
+          text: bestSrcAttempt.text,
+          packetMeta: bestSrcAttempt.meta,
+          passages: [],
+          nodes: [],
+          edges: [],
+          memoryReferences: [],
+          payload: bestSrcAttempt.payload,
+          tokensIn,
+          tokensOut: bestSrcAttempt.tokensOut,
+          estimatedTokens: bestSrcAttempt.tokensOut,
           maxTokens,
           truncated: true,
         };

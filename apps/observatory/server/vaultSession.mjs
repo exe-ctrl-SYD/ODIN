@@ -82,6 +82,7 @@ import {
   exportValkyrieScopeLessonsSnapshot,
   hydrateValkyrieScopeLessons,
 } from '../../../packages/swarm/dist/index.js';
+import { acquireWorkspaceLockfile } from '../../../packages/mcp/dist/index.js';
 import { listTaskCards } from '../taskRunner.mjs';
 import { runValkyrieConceptPass } from '../valkyrieConcepts.mjs';
 import {
@@ -1549,11 +1550,46 @@ export function mountWorkspaceRomIntoSession(wsPaths, { role } = {}) {
   return rt.state.romVaultStatus;
 }
 
+let activeObservatoryLock = null;
+let activeObservatoryLockDir = null;
+
+export function acquireObservatoryWorkspaceLock(workspaceDir) {
+  const resolved = path.resolve(workspaceDir);
+  if (activeObservatoryLock && activeObservatoryLockDir === resolved) {
+    return activeObservatoryLock;
+  }
+  const nextLock = acquireWorkspaceLockfile(resolved);
+  if (activeObservatoryLock) {
+    try {
+      activeObservatoryLock.release();
+    } catch {
+      // ignore old lock release error
+    }
+  }
+  activeObservatoryLock = nextLock;
+  activeObservatoryLockDir = resolved;
+  return nextLock;
+}
+
+export function releaseObservatoryWorkspaceLock() {
+  if (!activeObservatoryLock) return;
+  try {
+    activeObservatoryLock.release();
+  } catch {
+    // ignore release error
+  }
+  activeObservatoryLock = null;
+  activeObservatoryLockDir = null;
+}
+
 export function loadWorkspaceIntoSession(workspaceId) {
   stopWhisperAutoRunner('Switched workspace');
   stopRegisteredTaskWorker('Switched workspace');
   closeActiveCartridgeConsole();
   const wsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, workspaceId);
+  if (activeObservatoryLock) {
+    acquireObservatoryWorkspaceLock(wsPaths.dir);
+  }
   rt.activeWorkspaceId = wsPaths.id;
   const loadedManifest = !wsPaths.isDefault ? loadWorkspaceManifest(wsPaths.manifestPath) : null;
   const nowIso = new Date().toISOString();

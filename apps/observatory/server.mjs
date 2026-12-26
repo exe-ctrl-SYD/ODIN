@@ -18,6 +18,7 @@ import {
   chatSession,
   errorStore,
   finishActiveJob,
+  getActiveWorkspacePaths,
   getJobSnapshot,
   initObservatoryTelemetryHooks,
   jobs,
@@ -27,6 +28,7 @@ import {
   sleepCycleRunner,
 } from './server/runtimeState.mjs';
 import {
+  acquireObservatoryWorkspaceLock,
   closeActiveCartridgeConsole,
   createCleanVaultSession,
   currentDbUsage,
@@ -37,6 +39,7 @@ import {
   getSessionCore,
   getSessionEngine,
   loadWorkspaceIntoSession,
+  releaseObservatoryWorkspaceLock,
   resetNuidAllocator,
   runIdleHeartbeatTick,
   setLearningFrozen,
@@ -263,6 +266,17 @@ if (process.env.ODIN_NO_LISTEN !== '1') {
         stack: err instanceof Error ? err.stack : undefined,
       });
     });
+  }
+  if (process.env.ODIN_SKIP_VAULT_LOCK !== '1') {
+    acquireObservatoryWorkspaceLock(getActiveWorkspacePaths().dir);
+    process.once('exit', releaseObservatoryWorkspaceLock);
+    server.once('close', releaseObservatoryWorkspaceLock);
+    const onShutdownSignal = () => {
+      releaseObservatoryWorkspaceLock();
+      process.exit(0);
+    };
+    process.once('SIGINT', onShutdownSignal);
+    process.once('SIGTERM', onShutdownSignal);
   }
   server.listen(PORT, HOST, () => {
     startIdleHeartbeatScheduler();

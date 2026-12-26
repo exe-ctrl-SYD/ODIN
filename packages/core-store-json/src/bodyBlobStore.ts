@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -13,6 +14,10 @@ export interface CardBodyBlobStoreOptions {
   thresholdChars?: number;
 }
 
+function hashBlobContent(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
 /**
  * Byte-offset disk blob store for Odin card bodies ("Box & Lid" persistence).
  * Keeps only compact `{ offset, byteLen, charLen, summary }` metadata in RAM,
@@ -23,6 +28,7 @@ export class CardBodyBlobStore {
   public readonly lruMaxEntries: number;
   public readonly thresholdChars: number;
   private readonly index = new Map<string, BlobBodyMeta>();
+  private readonly contentHashByNuid = new Map<string, string>();
   private readonly lru = new Map<string, string>();
   private totalRecordsOnDisk = 0;
   private fileBytes = 0;
@@ -48,6 +54,7 @@ export class CardBodyBlobStore {
 
   public loadIndexFromDisk(): void {
     this.index.clear();
+    this.contentHashByNuid.clear();
     this.totalRecordsOnDisk = 0;
     this.fileBytes = 0;
     if (!fs.existsSync(this.filePath)) return;
@@ -86,6 +93,7 @@ export class CardBodyBlobStore {
                     charLen: parsed.content.length,
                     summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
                   });
+                  this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
                 }
               } catch {
                 // Skip malformed record
@@ -116,6 +124,7 @@ export class CardBodyBlobStore {
                 charLen: parsed.content.length,
                 summary: parsed.content.slice(0, 160).replace(/\s+/g, ' ').trim(),
               });
+              this.contentHashByNuid.set(parsed.nuid, hashBlobContent(parsed.content));
             }
           } catch {
             // Skip malformed tail
@@ -151,10 +160,26 @@ export class CardBodyBlobStore {
       summary: cleanContent.slice(0, 160).replace(/\s+/g, ' ').trim(),
     };
     this.index.set(nuid, meta);
+    this.contentHashByNuid.set(nuid, hashBlobContent(cleanContent));
     this.totalRecordsOnDisk += 1;
     this.fileBytes = offset + lineBuf.length;
     this.setLru(nuid, cleanContent);
     return meta;
+  }
+
+  public spillIfChanged(nuid: string, content: string): { spilled: boolean; meta: BlobBodyMeta } {
+    const cleanContent = String(content ?? '');
+    const digest = hashBlobContent(cleanContent);
+    const existingMeta = this.index.get(nuid);
+    if (
+      existingMeta &&
+      existingMeta.charLen === cleanContent.length &&
+      this.contentHashByNuid.get(nuid) === digest
+    ) {
+      this.setLru(nuid, cleanContent);
+      return { spilled: false, meta: existingMeta };
+    }
+    return { spilled: true, meta: this.spill(nuid, cleanContent) };
   }
 
   public read(nuid: string): string | null {
@@ -207,6 +232,7 @@ export class CardBodyBlobStore {
     const tmpPath = `${this.filePath}.tmp`;
     const fdOut = fs.openSync(tmpPath, 'w');
     const nextIndex = new Map<string, BlobBodyMeta>();
+    const nextHashes = new Map<string, string>();
     let cursor = 0;
 
     try {
@@ -221,6 +247,7 @@ export class CardBodyBlobStore {
           charLen: body.length,
           summary: body.slice(0, 160).replace(/\s+/g, ' ').trim(),
         });
+        nextHashes.set(nuid, hashBlobContent(body));
         cursor += lineBuf.length;
       }
     } finally {
@@ -229,7 +256,12 @@ export class CardBodyBlobStore {
 
     fs.renameSync(tmpPath, this.filePath);
     this.index.clear();
-    for (const [k, v] of nextIndex.entries()) this.index.set(k, v);
+    this.contentHashByNuid.clear();
+    for (const [k, v] of nextIndex.entries()) {
+      this.index.set(k, v);
+      const h = nextHashes.get(k);
+      if (h !== undefined) this.contentHashByNuid.set(k, h);
+    }
     this.totalRecordsOnDisk = nextIndex.size;
     this.fileBytes = cursor;
     return { compactedCount: nextIndex.size, fileBytes: cursor };

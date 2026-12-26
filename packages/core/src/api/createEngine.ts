@@ -2436,7 +2436,11 @@ export function createEngine(options: CreateEngineOptions = {}) {
         }
 
         const card =
-          params.title !== undefined || params.content !== undefined || params.tags !== undefined || params.templateId !== undefined
+          params.title !== undefined ||
+          params.sig !== undefined ||
+          params.content !== undefined ||
+          params.tags !== undefined ||
+          params.templateId !== undefined
             ? commands.card.update({
                 worldId,
                 actor: params.actor,
@@ -2444,6 +2448,9 @@ export function createEngine(options: CreateEngineOptions = {}) {
                 patch: {
                   ...(params.templateId !== undefined ? { templateId: params.templateId } : {}),
                   ...(params.title !== undefined ? { title: params.title } : {}),
+                  ...(params.sig !== undefined
+                    ? { sig: resolveSigil(params.sig), type: resolveSigil(params.sig) }
+                    : {}),
                   ...(params.content !== undefined ? { content: params.content } : {}),
                   ...(params.tags !== undefined ? { tags: params.tags } : {}),
                   ...(params.fields ? { fields: params.fields } : {}),

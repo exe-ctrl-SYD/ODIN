@@ -197,9 +197,41 @@ function splitTopLevelBodyEntries(body: string): string[] {
   return entries;
 }
 
+function splitSemicolonOrNewlineEntries(body: string): string[] {
+  const entries: string[] = [];
+  let buf = '';
+  let quote: string | null = null;
+  let depth = 0;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\r') continue;
+    if ((ch === '"' || ch === "'") && body[i - 1] !== '\\') {
+      if (quote === ch) quote = null;
+      else if (!quote) quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (!quote) {
+      if (ch === '[' || ch === '{' || ch === '(') depth += 1;
+      else if ((ch === ']' || ch === '}' || ch === ')') && depth > 0) depth -= 1;
+      if (ch === '\n' || (ch === ';' && depth === 0)) {
+        const clean = buf.trim();
+        if (clean) entries.push(clean);
+        buf = '';
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) entries.push(tail);
+  return entries;
+}
+
 function parseBodyKeyValues(body: string): Array<{ key: string; value: string }> {
   const out: Array<{ key: string; value: string }> = [];
-  for (const rawLine of body.split(/\r?\n/)) {
+  for (const rawLine of splitSemicolonOrNewlineEntries(body)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('//')) continue;
     const colonIdx = line.indexOf(':');

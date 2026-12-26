@@ -94,6 +94,7 @@ function postLoopbackMcpJson(
   sessionId?: string,
   timeoutMs = 8000,
 ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+  const sidecarToken = String(process.env.ODIN_SIDECAR_TOKEN ?? '').trim();
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -105,6 +106,7 @@ function postLoopbackMcpJson(
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': Buffer.byteLength(bodyStr, 'utf8'),
+          ...(sidecarToken ? { Authorization: `Bearer ${sidecarToken}` } : {}),
           ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
         },
       },
@@ -144,7 +146,9 @@ function extractJsonRpcRequestId(rawLine: string): { hasId: boolean; id: string 
   }
 }
 
-async function probeLiveObservatoryMcp(port: number): Promise<{ online: boolean; workspaceId?: string }> {
+async function probeLiveObservatoryMcp(
+  port: number,
+): Promise<{ online: boolean; authFailed?: boolean; statusCode?: number; workspaceId?: string }> {
   try {
     const envMs = Number(process.env.ODIN_MCP_PROBE_TIMEOUT_MS);
     const timeoutMs = Number.isFinite(envMs) && envMs > 0 ? Math.max(350, Math.min(10000, envMs)) : 1500;
@@ -153,9 +157,12 @@ async function probeLiveObservatoryMcp(port: number): Promise<{ online: boolean;
     if (res.statusCode === 200) {
       const wsHeader = res.headers['x-odin-workspace-id'];
       const workspaceId = typeof wsHeader === 'string' ? wsHeader.trim() : undefined;
-      return { online: true, workspaceId };
+      return { online: true, statusCode: 200, workspaceId };
     }
-    return { online: false };
+    if (res.statusCode === 401 || res.statusCode === 403) {
+      return { online: false, authFailed: true, statusCode: res.statusCode };
+    }
+    return { online: false, statusCode: res.statusCode };
   } catch {
     return { online: false };
   }
@@ -184,6 +191,13 @@ async function main(): Promise<void> {
 
   if (canBridgeToObservatory) {
     const probe = await probeLiveObservatoryMcp(parsed.port);
+    if (probe.authFailed) {
+      process.stderr.write(
+        `[Odin MCP] Observatory at 127.0.0.1:${parsed.port}/mcp rejected authentication (HTTP ${probe.statusCode}). ` +
+          'Set matching ODIN_SIDECAR_TOKEN or pass --headless-only on a separate --data-dir to avoid split-brain writes.\n',
+      );
+      process.exit(1);
+    }
     const workspaceMatches =
       !effectiveSec.pinnedWorkspaceId ||
       !probe.workspaceId ||
@@ -191,20 +205,32 @@ async function main(): Promise<void> {
 
     if (probe.online && workspaceMatches) {
       let bridgeSessionId = `stdio-bridge-${process.pid}`;
+      let bridgeQueue: Promise<void> = Promise.resolve();
       const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('Content-Length:')) return;
         const reqMeta = extractJsonRpcRequestId(trimmed);
-        void postLoopbackMcpJson(parsed.port, trimmed, bridgeSessionId, 30000)
-          .then((res) => {
+        bridgeQueue = bridgeQueue.then(async () => {
+          try {
+            const res = await postLoopbackMcpJson(parsed.port, trimmed, bridgeSessionId, 30000);
             const hdrSid = res.headers['mcp-session-id'];
             if (typeof hdrSid === 'string' && hdrSid.trim()) bridgeSessionId = hdrSid.trim();
             if (res.statusCode === 200 && res.body.trim()) {
               process.stdout.write(`${res.body.trim()}\n`);
+            } else if (res.statusCode === 202) {
+              // Notification accepted with no response body
+            } else if (reqMeta.hasId) {
+              const snippet = res.body.trim().slice(0, 240) || 'error';
+              process.stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: reqMeta.id,
+                  error: { code: -32603, message: `Observatory bridge HTTP ${res.statusCode}: ${snippet}` },
+                })}\n`,
+              );
             }
-          })
-          .catch((err: unknown) => {
+          } catch (err: unknown) {
             if (!reqMeta.hasId) return;
             const msg = err instanceof Error ? err.message : String(err);
             process.stdout.write(
@@ -214,7 +240,13 @@ async function main(): Promise<void> {
                 error: { code: -32603, message: `Observatory bridge error: ${msg}` },
               })}\n`,
             );
-          });
+          }
+        });
+      });
+      await new Promise<void>((resolve) => {
+        rl.once('close', () => {
+          void bridgeQueue.finally(resolve);
+        });
       });
       return;
     }
