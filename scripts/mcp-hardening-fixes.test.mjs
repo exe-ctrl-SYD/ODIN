@@ -479,3 +479,53 @@ test('Hardening 6: --read-only mount_organ stays truthful and mount_cartridge en
     fs.rmSync(rwDir, { recursive: true, force: true });
   }
 });
+
+test('Hardening 7: doctor ignores live MCP lockfile while flagging dead locks, and ask preserves @PACKET_PAYLOAD with many passages', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-h7-doc-ask-'));
+  const session = createHeadlessOdinSession({
+    dataRootDir: tmpDir,
+    security: { maxRole: 'creator', defaultObserver: 'caller', readOnly: false, profile: 'full' },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    // 1. Live odin.mcp-vault.lock held by this process must NOT fail doctor
+    const docLive = await callTool(mcp, 1, 'odin_huginn', { action: 'doctor' });
+    assert.equal(docLive.result.structuredContent.ok, true, docLive.result.content[0].text);
+
+    // 2. Dead-PID lockfile MUST still be flagged by doctor
+    const deadLock = path.join(tmpDir, 'dead.lock');
+    fs.writeFileSync(deadLock, JSON.stringify({ pid: 999999999 }), 'utf8');
+    const docDead = await callTool(mcp, 2, 'odin_huginn', { action: 'doctor' });
+    assert.equal(docDead.result.structuredContent.ok, false);
+    assert.match(docDead.result.content[0].text, /stale locks:.*dead\.lock/);
+    fs.unlinkSync(deadLock);
+
+    // 3. 70 passages with tight maxTokens=900 must keep @PACKET_PAYLOAD (not drop to 92-token empty @PACKET_META)
+    const eng = session.getEngine();
+    for (let i = 0; i < 70; i += 1) {
+      eng.commands.card.create({
+        actor: 'creator:test',
+        card: {
+          nuid: `ODIN-DOC-P${String(i).padStart(3, '0')}-FE-T`,
+          title: `Passage ${i}`,
+          sig: 'DOC',
+          type: 'DOC',
+          tags: ['yggdrasil-passage'],
+          content: `Section ${i} discusses unrelated subsystem detail ${i}.`,
+        },
+      });
+    }
+    const askRes = await callTool(mcp, 3, 'odin_huginn', {
+      action: 'ask',
+      query: 'How does Heimdall enforce sealed boundaries?',
+      maxTokens: 900,
+    });
+    const text = askRes.result.content[0].text;
+    assert.match(text, /@PACKET_PAYLOAD /);
+    assert.match(text, /"verdict":/);
+    assert.ok(askRes.result.structuredContent.tokensOut <= 900);
+  } finally {
+    mcp.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
