@@ -10,3 +10,5 @@ fixtures/third-party/
 crucible-staging*.jsonl
 *.refinery-private.jsonl
 *.mcp-vault.lock
+odin-self-vault.zip
+.vscode/mcp.json

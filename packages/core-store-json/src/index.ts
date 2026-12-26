@@ -3084,12 +3084,16 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     if (!cacheMatchedFile) {
       try {
         const stBefore = fs.statSync(resolved);
-        const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
-        if (prev && typeof prev === 'object' && prev.version === 1) {
-          const prevHash = hashWorldVaultContent(prev);
-          setLastSavedVaultMeta(resolved, { hash: prevHash, size: stBefore.size, mtimeMs: stBefore.mtimeMs });
-          if (prevHash === nextHash) {
-            return;
+        // Skip cold full-file re-parse + stableJsonStringify on multi-MB vaults to avoid
+        // holding two parsed copies in RAM under the 96 MB heap profile.
+        if (stBefore.size <= 4 * 1024 * 1024) {
+          const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
+          if (prev && typeof prev === 'object' && prev.version === 1) {
+            const prevHash = hashWorldVaultContent(prev);
+            setLastSavedVaultMeta(resolved, { hash: prevHash, size: stBefore.size, mtimeMs: stBefore.mtimeMs });
+            if (prevHash === nextHash) {
+              return;
+            }
           }
         }
       } catch {

@@ -226,6 +226,159 @@ function getVisibleCardCached(
   return vis;
 }
 
+const ARCHITECTURAL_QUERY_STOPWORDS = new Set([
+  'what', 'where', 'when', 'how', 'who', 'why', 'is', 'are', 'the', 'for', 'and',
+  'in', 'of', 'to', 'does', 'do', 'did', 'can', 'with', 'about', 'from', 'this',
+  'that', 'explain', 'list', 'show', 'tell', 'me', 'all', 'work', 'works', 'defined',
+]);
+
+function foldArchitecturalText(raw: string): string {
+  return String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function tokenizeArchitecturalQuery(rawQuery: string): string[] {
+  const folded = foldArchitecturalText(rawQuery);
+  const rawTokens = folded.split(/[^a-z0-9_]+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of rawTokens) {
+    if (tok.length < 2 || ARCHITECTURAL_QUERY_STOPWORDS.has(tok) || seen.has(tok)) continue;
+    seen.add(tok);
+    out.push(tok);
+  }
+  return out;
+}
+
+function isAstTestCard(card: CoreCardRecord): boolean {
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  return tags.includes('test') || String(card.fields?.symbol_kind ?? '') === 'test';
+}
+
+function isArchDocCard(card: CoreCardRecord): boolean {
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  return card.sig === 'DOC' || card.type === 'DOC' || tags.includes('odin-doc');
+}
+
+function isAstEarCard(card: CoreCardRecord): boolean {
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  return tags.includes('ast-ear');
+}
+
+function scoreCardForArchitecturalQuery(
+  card: CoreCardRecord,
+  rawQuery: string,
+  foldedTerms: readonly string[],
+): { score: number; exactMatch: boolean; isDoc: boolean; isAst: boolean; isTest: boolean } {
+  const isTest = isAstTestCard(card);
+  const isDoc = isArchDocCard(card);
+  const isAst = isAstEarCard(card);
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  const isExported = tags.includes('exported') || card.fields?.exported === true;
+
+  const titleFolded = foldArchitecturalText(card.title);
+  const symNameFolded = foldArchitecturalText(typeof card.fields?.symbol_name === 'string' ? card.fields.symbol_name : '');
+  const filePathFolded = foldArchitecturalText(typeof card.fields?.file_path === 'string' ? card.fields.file_path : '');
+  const headingFolded = foldArchitecturalText(typeof card.fields?.section_heading === 'string' ? card.fields.section_heading : '');
+  const summaryFolded = foldArchitecturalText(typeof card.fields?.summary === 'string' ? card.fields.summary : '');
+  const docSummaryFolded = foldArchitecturalText(typeof card.fields?.doc_summary === 'string' ? card.fields.doc_summary : '');
+  const constTableFolded = foldArchitecturalText(
+    typeof card.fields?.const_table_summary === 'string' ? card.fields.const_table_summary : '',
+  );
+  const baseSlashIdx = filePathFolded.lastIndexOf('/');
+  const baseName = baseSlashIdx >= 0 ? filePathFolded.slice(baseSlashIdx + 1) : filePathFolded;
+  const dotIdx = baseName.lastIndexOf('.');
+  const baseStem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+
+  const terms = foldedTerms.length > 0 ? foldedTerms : tokenizeArchitecturalQuery(rawQuery);
+  let exactMatch = false;
+  let detailScore = 0;
+  let matchedAny = false;
+
+  for (const term of terms) {
+    if (
+      symNameFolded === term ||
+      titleFolded === term ||
+      titleFolded.startsWith(`${term} (`) ||
+      (baseName !== '' && (baseName === term || baseStem === term))
+    ) {
+      exactMatch = true;
+      matchedAny = true;
+      detailScore += 1000;
+      continue;
+    }
+    let termHit = false;
+    if (titleFolded.includes(term)) { detailScore += 110; termHit = true; }
+    if (headingFolded.includes(term)) { detailScore += 100; termHit = true; }
+    if (symNameFolded.includes(term)) { detailScore += 90; termHit = true; }
+    if (filePathFolded.includes(term)) { detailScore += 75; termHit = true; }
+    if (constTableFolded.includes(term)) { detailScore += 70; termHit = true; }
+    if (docSummaryFolded.includes(term)) { detailScore += 50; termHit = true; }
+    if (summaryFolded.includes(term)) { detailScore += 40; termHit = true; }
+    if (termHit) matchedAny = true;
+  }
+
+  if (!matchedAny) {
+    return { score: 0, exactMatch: false, isDoc, isAst, isTest };
+  }
+
+  let score = detailScore;
+  if (exactMatch) {
+    score += 1000;
+    if (isExported) score += 60;
+    if (card.sig === 'MOD') score += 40;
+  } else if (isDoc) {
+    score += 200;
+  } else if (isAst && !isTest) {
+    score += 120 + (isExported ? 30 : 0);
+  }
+  if (isTest) {
+    score -= 300;
+  }
+  return { score, exactMatch, isDoc, isAst, isTest };
+}
+
+function buildCardCitation(card: CoreCardRecord): string {
+  const span = typeof card.fields?.span === 'string' && card.fields.span.trim() ? card.fields.span.trim() : '';
+  if (span) return span;
+  const filePath = typeof card.fields?.file_path === 'string' && card.fields.file_path.trim()
+    ? card.fields.file_path.trim()
+    : '';
+  const sourceTitle = typeof card.fields?.source_title === 'string' && card.fields.source_title.trim()
+    ? card.fields.source_title.trim()
+    : '';
+  const start = card.fields?.source_start;
+  const end = card.fields?.source_end;
+  const base = filePath || sourceTitle || card.title;
+  if (typeof start === 'number' && Number.isInteger(start) && typeof end === 'number' && Number.isInteger(end)) {
+    return `${base}@${start}-${end}`;
+  }
+  return base;
+}
+
+function buildGroundedExcerpt(
+  session: OdinMcpSession,
+  card: CoreCardRecord,
+  observer: string,
+  role: ObserverRole,
+): { nuid: string; title: string; citation: string; excerpt: string } | null {
+  const body = session.readCardBoxContent(card, observer, role).trim();
+  const hasConstTable = typeof card.fields?.const_table_summary === 'string' && card.fields.const_table_summary.trim().length > 0;
+  const maxLen = hasConstTable ? 1000 : 320;
+  const raw = body || String(card.fields?.summary ?? '').trim();
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  const excerpt = compact.length <= maxLen ? compact : `${compact.slice(0, maxLen - 1)}…`;
+  return {
+    nuid: card.nuid,
+    title: card.title,
+    citation: buildCardCitation(card),
+    excerpt,
+  };
+}
+
 function formatLidSummaryLine(
   session: OdinMcpSession,
   card: CoreCardRecord,
@@ -466,14 +619,97 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
           .sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
 
+        const foldedAskTerms = tokenizeArchitecturalQuery(question);
+        const scoredVisible = new Map<
+          string,
+          { card: CoreCardRecord; score: number; exactMatch: boolean; isDoc: boolean; isAst: boolean; isTest: boolean }
+        >();
+        for (const c of visibleCards) {
+          const info = scoreCardForArchitecturalQuery(c, question, foldedAskTerms);
+          if (info.score !== 0) {
+            scoredVisible.set(c.nuid, { card: c, ...info });
+          }
+        }
+        const compareScored = (
+          a: { card: CoreCardRecord; score: number; isTest: boolean },
+          b: { card: CoreCardRecord; score: number; isTest: boolean },
+        ): number => {
+          if (a.isTest !== b.isTest) return a.isTest ? 1 : -1;
+          return (b.score - a.score) || compareCodeUnit(a.card.nuid, b.card.nuid);
+        };
+
         const taggedPassages = visibleCards.filter((c) => {
           const tags = c.tags ?? [];
           return tags.includes('yggdrasil-passage');
         });
-        const rawPassageCards =
-          taggedPassages.length > 0
-            ? taggedPassages
-            : visibleCards.filter((c) => session.readCardBoxContent(c, eff.observer, eff.role).trim().length > 0);
+        let rawPassageCards: CoreCardRecord[];
+        let engineSearchMatchedNuids = new Set<string>();
+        if (taggedPassages.length > 0) {
+          const matchingAstCards = Array.from(scoredVisible.values())
+            .filter((e) => e.isAst && !e.isTest && e.score > 0 && (e.card.sig === 'MOD' || e.card.sig === 'TEC'))
+            .sort(compareScored)
+            .slice(0, 24)
+            .map((e) => e.card);
+          rawPassageCards = matchingAstCards.length > 0
+            ? [...taggedPassages, ...matchingAstCards]
+            : taggedPassages;
+        } else if (visibleCards.length <= 64) {
+          rawPassageCards = visibleCards.filter(
+            (c) => session.readCardBoxContent(c, eff.observer, eff.role).trim().length > 0,
+          );
+        } else {
+          const searchHits = engine.queries.card
+            .search({
+              worldId,
+              query: question,
+              match: 'terms',
+              observer: eff.observer,
+              role: eff.role,
+            })
+            .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+          engineSearchMatchedNuids = new Set(searchHits.map((c) => c.nuid));
+          for (const c of searchHits) {
+            if (!scoredVisible.has(c.nuid)) {
+              const isTest = isAstTestCard(c);
+              scoredVisible.set(c.nuid, {
+                card: c,
+                score: isTest ? -250 : 50,
+                exactMatch: false,
+                isDoc: isArchDocCard(c),
+                isAst: isAstEarCard(c),
+                isTest,
+              });
+            }
+          }
+          const rankedAll = Array.from(scoredVisible.values()).sort(compareScored);
+          const picked: CoreCardRecord[] = [];
+          const pickedSet = new Set<string>();
+          const pushCard = (c: CoreCardRecord): void => {
+            if (picked.length >= 24 || pickedSet.has(c.nuid)) return;
+            if (session.readCardBoxContent(c, eff.observer, eff.role).trim().length === 0) return;
+            pickedSet.add(c.nuid);
+            picked.push(c);
+          };
+          // Ensure top exact symbol/module hits and top architecture docs are both represented
+          for (const e of rankedAll) {
+            if (picked.length >= 8) break;
+            if (!e.isTest && e.exactMatch) pushCard(e.card);
+          }
+          let docAdded = 0;
+          for (const e of rankedAll) {
+            if (docAdded >= 10 || picked.length >= 24) break;
+            if (!e.isTest && e.isDoc) {
+              const before = picked.length;
+              pushCard(e.card);
+              if (picked.length > before) docAdded += 1;
+            }
+          }
+          for (const e of rankedAll) {
+            if (picked.length >= 24) break;
+            pushCard(e.card);
+          }
+          rawPassageCards = picked;
+        }
 
         // Opt-in heading-split ordering: only activates when a shared source_title has >= 2 passages
         // with integer source_start; single-passage docs stay byte-identically ordered by nuid.
@@ -508,10 +744,21 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         const passageNuids = new Set(passageCards.map((c) => c.nuid));
 
+        const knownEntitySource =
+          taggedPassages.length === 0 && visibleCards.length > 64
+            ? [
+                ...visibleCards.filter((c) => !passageNuids.has(c.nuid) && !isAstEarCard(c)),
+                ...Array.from(scoredVisible.values())
+                  .filter((e) => !passageNuids.has(e.card.nuid) && !e.isTest && e.score > 0)
+                  .sort(compareScored)
+                  .slice(0, 128)
+                  .map((e) => e.card),
+              ]
+            : visibleCards.filter((c) => !passageNuids.has(c.nuid));
+
         const knownEntities = Array.from(
           new Set(
-            visibleCards
-              .filter((c) => !passageNuids.has(c.nuid))
+            knownEntitySource
               .map((c) => c.title.trim())
               .filter((t) => t.length > 0),
           ),
@@ -551,6 +798,46 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const askRolePerm = eff.role === 'creator'
           ? 1000
           : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800);
+
+        const groundedExcerpts: Array<{ nuid: string; title: string; citation: string; excerpt: string }> = [];
+        if (res.verdict === 'NOT STATED' || res.receipt.checkedPassageIds.length > 24) {
+          const excerptCandidates = Array.from(scoredVisible.values())
+            .filter(
+              (e) =>
+                !e.isTest &&
+                e.score > 0 &&
+                (e.isAst || e.isDoc || e.card.sig === 'MOD' || e.card.sig === 'TEC' || e.card.sig === 'DOC' || engineSearchMatchedNuids.has(e.card.nuid)),
+            )
+            .sort(compareScored);
+          const pickedExcerptNuids = new Set<string>();
+          const pushExcerpt = (c: CoreCardRecord): void => {
+            if (groundedExcerpts.length >= 3 || pickedExcerptNuids.has(c.nuid)) return;
+            const built = buildGroundedExcerpt(session, c, eff.observer, eff.role);
+            if (!built) return;
+            pickedExcerptNuids.add(c.nuid);
+            groundedExcerpts.push(built);
+          };
+          const topExact = excerptCandidates.find((e) => e.exactMatch);
+          if (topExact) pushExcerpt(topExact.card);
+          const topDoc = excerptCandidates.find((e) => e.isDoc && !pickedExcerptNuids.has(e.card.nuid));
+          if (topDoc) pushExcerpt(topDoc.card);
+          for (const e of excerptCandidates) {
+            if (groundedExcerpts.length >= 3) break;
+            pushExcerpt(e.card);
+          }
+        }
+
+        const effectiveSourceIds =
+          res.receipt.checkedPassageIds.length > 24
+            ? Array.from(
+                new Set([
+                  ...res.receipt.matchedClaims.map((m) => m.passageId),
+                  ...groundedExcerpts.map((g) => g.nuid),
+                  ...res.receipt.checkedPassageIds,
+                ]),
+              ).slice(0, 24)
+            : res.receipt.checkedPassageIds;
+
         const askPayload: Record<string, unknown> = {
           query: question,
           verdict: res.verdict,
@@ -570,6 +857,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           receiptHash: res.receipt.contentHash,
           decidingRule: res.receipt.decidingRule,
           ...(res.receipt.nearestRejected ? { nearestRejected: { ...res.receipt.nearestRejected } } : {}),
+          ...(groundedExcerpts.length > 0 ? { groundedExcerpts } : {}),
         };
         const askPkt = serializeMcpContextPacket({
           packetType: 'reasoning',
@@ -584,7 +872,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           nodes: [],
           edges: [],
           passages: [],
-          sourceIds: res.receipt.checkedPassageIds,
+          sourceIds: effectiveSourceIds,
           customPayload: askPayload,
         });
         recordSessionEnvelopeDigest(session, askPkt.packetMeta.contentHash, askRevision);
@@ -592,6 +880,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ok: true,
           action: 'ask',
           ...res,
+          ...(groundedExcerpts.length > 0 ? { groundedExcerpts } : {}),
           tokensIn: askPkt.tokensIn,
           tokensOut: askPkt.tokensOut,
           estimatedTokens: askPkt.estimatedTokens,
@@ -821,7 +1110,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const q = String(args.query ?? args.entity ?? '').trim();
         const match = args.exact ? 'phrase' : 'terms';
         const limit = Math.max(1, Math.min(200, args.limit ?? 25));
-        const allHits = engine.queries.card
+        const rawHits = engine.queries.card
           .search({
             worldId,
             query: q || undefined,
@@ -830,6 +1119,27 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             role: eff.role,
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+        const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
+        const allHits = q
+          ? rawHits
+              .map((card, idx) => {
+                const info = scoreCardForArchitecturalQuery(card, q, foldedSearchTerms);
+                const tags = Array.isArray(card.tags) ? card.tags : [];
+                const isExportedAst = info.isAst && !info.isTest && (tags.includes('exported') || card.fields?.exported === true || card.sig === 'MOD');
+                const tier = info.isTest
+                  ? -1
+                  : info.exactMatch
+                    ? 3
+                    : info.isDoc
+                      ? 2
+                      : isExportedAst
+                        ? 1
+                        : 0;
+                return { card, idx, tier, score: info.score };
+              })
+              .sort((a, b) => (b.tier - a.tier) || (a.tier > 0 ? b.score - a.score : 0) || (a.idx - b.idx))
+              .map((entry) => entry.card)
+          : rawHits;
         const hits = allHits.slice(0, limit);
         const lids = hits
           .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
