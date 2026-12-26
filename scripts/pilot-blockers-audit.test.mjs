@@ -308,6 +308,44 @@ test('PB-1, PB-2, and PB-3: central bearer auth, race-safe sleep override, strip
     assert.equal(crSealedCardRes.status, 200);
     assert.ok(crSealedCardRes.text.includes(SEALED_CANARY));
 
+    // PR A Fix 2: GET /api/state?role=writing-assistant excludes sealed/isolated/author-only/hidden cards and reports sealedNodeCount: 0.
+    const waStateRes = await httpRequest(
+      baseUrl,
+      '/api/state?role=writing-assistant&observer=assistant:writer',
+    );
+    assert.equal(waStateRes.status, 200);
+    assert.equal(waStateRes.json.telemetry?.sealedNodeCount ?? 0, 0);
+    assert.equal(waStateRes.json.sealedNodeCount ?? 0, 0);
+    const leakKeys = Object.entries(waStateRes.json ?? {})
+      .filter(([, v]) => JSON.stringify(v).includes('ODIN-SEC-PB-SEALED'))
+      .map(([k]) => k);
+    assert.equal(waStateRes.text.includes('ODIN-SEC-PB-SEALED'), false, `writing-assistant /api/state leaked sealed nuid in keys: ${leakKeys.join(', ')}`);
+    assert.equal(waStateRes.text.includes(SEALED_CANARY), false, 'writing-assistant /api/state leaked sealed canary');
+    const crStateRes = await httpRequest(
+      baseUrl,
+      '/api/state?role=creator&observer=creator:odin',
+    );
+    assert.equal(crStateRes.status, 200);
+    assert.ok(crStateRes.text.includes('ODIN-SEC-PB-SEALED'), 'creator /api/state must still see sealed card');
+
+    // PR A Fix 3: GET /api/core/card with shadowEnabled: false strips sex_* body lines and keys without mutating canonical card.
+    for (const checkRole of ['creator', 'player', 'writing-assistant']) {
+      const pubCardRes = await httpRequest(
+        baseUrl,
+        `/api/core/card?nuid=ODIN-CPT-PB-PUB&role=${checkRole}&observer=${checkRole}:check`,
+      );
+      assert.equal(pubCardRes.status, 200);
+      assert.ok(pubCardRes.json.card.content.includes('Open public line.'));
+      assert.ok(pubCardRes.json.card.content.includes('Safe closing line.'));
+      assert.equal(pubCardRes.json.card.content.includes('sex_secret_line'), false, `${checkRole} GET /api/core/card leaked sex_secret_line`);
+      assert.equal(pubCardRes.json.card.content.includes('@SHADOW'), false, `${checkRole} GET /api/core/card leaked @SHADOW`);
+      assert.equal(pubCardRes.json.card.content.includes(SHADOW_CANARY), false, `${checkRole} GET /api/core/card leaked SHADOW_CANARY`);
+      assert.equal('sex_mature_flag' in (pubCardRes.json.card.fields ?? {}), false, `${checkRole} GET /api/core/card leaked sex_mature_flag`);
+    }
+    const storedPubCard = getSessionEngine().store.getWorld('default').cards.get('ODIN-CPT-PB-PUB');
+    assert.ok(storedPubCard.content.includes('sex_secret_line'), 'Canonical world card must remain unmutated');
+    assert.ok('sex_mature_flag' in (storedPubCard.fields ?? {}), 'Canonical world card fields must remain unmutated');
+
     // Fix 3: REST v1 /recall strips sex_* shadow lines and @SHADOW blocks from contentPreview for non-creators.
     for (const ncRole of ['external', 'player', 'writing-assistant']) {
       const recRes = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
@@ -442,6 +480,69 @@ test('PB-W2-1 & PB-W2-2: odin://changes/recent, readCardBoxContent, odin_crucibl
       params: { name: 'odin_mimir', arguments: { action: 'changes', asRole: 'creator', asObserver: 'creator:odin' } },
     });
     assert.ok(JSON.stringify(creatorMimirChanges?.result ?? {}).includes('ODIN-SEC-PB-SEALED'));
+
+    // PR A Fix 1: mount_cartridge rejects symlink/junction .cartridge.json escaping allowedRoots.
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-outside-'));
+    try {
+      const outsideCart = path.join(outsideDir, 'escape.cartridge.json');
+      fs.writeFileSync(outsideCart, JSON.stringify({
+        id: 'evil',
+        name: 'Evil',
+        license: 'MIT',
+        credits: 'none',
+        versionTag: '1',
+        subject: 'escape',
+        mountedAt: 'now',
+        mountedCardNuids: [],
+        mountedLinkIds: [],
+        mountedAliasNuids: [],
+        addedMergeCandidates: [],
+        overlapCount: 0,
+      }), 'utf8');
+      const wsDir = session.getWorkspacePaths().dir;
+      let linkTargetPath = '';
+      let restoreRealpath = null;
+      try {
+        const linkDir = path.join(wsDir, 'escape-dir');
+        fs.symlinkSync(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+        linkTargetPath = path.join('escape-dir', 'escape.cartridge.json');
+      } catch (symErr) {
+        if (symErr?.code === 'EPERM' || symErr?.code === 'EACCES') {
+          const decoy = path.join(wsDir, 'escape.cartridge.json');
+          fs.copyFileSync(outsideCart, decoy);
+          linkTargetPath = 'escape.cartridge.json';
+          const origRealpath = fs.realpathSync;
+          fs.realpathSync = (p, ...rest) => {
+            if (path.resolve(String(p)) === path.resolve(decoy)) {
+              return outsideCart;
+            }
+            return origRealpath(p, ...rest);
+          };
+          restoreRealpath = () => {
+            fs.realpathSync = origRealpath;
+          };
+        } else {
+          throw symErr;
+        }
+      }
+      try {
+        const escMount = await mcp.router.handleMessage({
+          jsonrpc: '2.0',
+          id: 30,
+          method: 'tools/call',
+          params: {
+            name: 'odin_mimir',
+            arguments: { action: 'mount_cartridge', cartridgePath: linkTargetPath },
+          },
+        });
+        assert.equal(escMount?.result?.isError, true, 'Escaping symlink cartridge must be rejected');
+        assert.equal(escMount?.result?.structuredContent?.error, 'invalid_cartridge_path');
+      } finally {
+        if (restoreRealpath) restoreRealpath();
+      }
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
 
     // Fix 2: odin_synthesis excludes sealed/isolated/author-only cards for writing-assistant (even when selectedNuids requests them).
     const waDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pb-wa-'));

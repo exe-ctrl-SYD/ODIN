@@ -2550,9 +2550,40 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             true,
           );
         }
+        try {
+          fs.lstatSync(resolvedPath);
+        } catch {
+          return makeToolResult('Cartridge file not found.', { ok: false, error: 'cartridge_not_found' }, true);
+        }
+        let realTarget: string;
+        try {
+          realTarget = fs.realpathSync(resolvedPath);
+        } catch {
+          return makeToolResult(
+            '[Heimdall Gate] cartridgePath target could not be resolved safely inside allowed roots.',
+            { ok: false, error: 'invalid_cartridge_path' },
+            true,
+          );
+        }
+        const isRealContained = allowedRoots.some((root) => {
+          try {
+            const realRoot = fs.realpathSync(root);
+            const rel = path.relative(realRoot, realTarget);
+            return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+          } catch {
+            return false;
+          }
+        });
+        if (!isRealContained || !realTarget.toLowerCase().endsWith('.cartridge.json')) {
+          return makeToolResult(
+            '[Heimdall Gate] cartridgePath symlink target escapes allowed workspace or data directory.',
+            { ok: false, error: 'invalid_cartridge_path' },
+            true,
+          );
+        }
         let stat: fs.Stats;
         try {
-          stat = fs.statSync(resolvedPath);
+          stat = fs.statSync(realTarget);
         } catch {
           return makeToolResult('Cartridge file not found.', { ok: false, error: 'cartridge_not_found' }, true);
         }
@@ -2565,7 +2596,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         let rawJson: unknown;
         try {
-          rawJson = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+          rawJson = JSON.parse(fs.readFileSync(realTarget, 'utf8'));
         } catch {
           return makeToolResult('Cartridge file contains invalid JSON.', { ok: false, error: 'invalid_cartridge_json' }, true);
         }

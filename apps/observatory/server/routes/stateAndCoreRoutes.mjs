@@ -18,6 +18,7 @@ import {
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   getTemplateById,
+  isShadowField,
   listTemplates,
   resolvePantheonOrganToggles,
   resolveSigil,
@@ -49,6 +50,7 @@ import {
   buildStatePayload,
   buildWorldTelemetry,
   formatStateCardSummary,
+  stripShadowLinesFromPreview,
 } from '../statePayloads.mjs';
 import { getMcpStatusSnapshot } from './mcpRoutes.mjs';
 import {
@@ -434,8 +436,22 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
         ),
       }))
       : [];
+    const responseCard = !world.settings.shadowEnabled
+      ? (() => {
+        const cleanFields = {};
+        for (const [k, v] of Object.entries(card.fields ?? {})) {
+          if (/^(?:sex|shadow)_/i.test(k) || isShadowField(k, card)) continue;
+          cleanFields[k] = typeof v === 'string' ? stripShadowLinesFromPreview(v) : v;
+        }
+        return {
+          ...card,
+          content: stripShadowLinesFromPreview(card.content ?? ''),
+          fields: cleanFields,
+        };
+      })()
+      : card;
     const entryFlags = Array.from(
-      new Set([...extractEntryFlags(card.content ?? ''), ...extractEntryFlags(card.fields ?? {})]),
+      new Set([...extractEntryFlags(responseCard.content ?? ''), ...extractEntryFlags(responseCard.fields ?? {})]),
     );
     const linkedTargets = links
       .filter((l) => l.sourceNuid === card.nuid)
@@ -443,9 +459,9 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
         targetNuid: l.targetNuid,
         targetSig: String(world.cards.get(l.targetNuid)?.sig ?? 'CPT'),
       }));
-    const linkValidation = validateCardLinksAgainstTemplate(card, linkedTargets);
+    const linkValidation = validateCardLinksAgainstTemplate(responseCard, linkedTargets);
     sendJson(res, 200, {
-      card,
+      card: responseCard,
       components,
       loreContext,
       links,

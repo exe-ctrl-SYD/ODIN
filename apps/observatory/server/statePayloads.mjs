@@ -132,23 +132,42 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
   const focalNuid = getFocalNuid(world);
   rt.state.focalNuid = focalNuid;
   const focalRaw = world.cards.get(focalNuid);
-  const focalVisible = rt.state.engine.queries.card.get({
+  const actingForCreator = role === 'creator';
+  const isRestrictedForNonCreator = (c) => {
+    if (actingForCreator || !c) return false;
+    const bState = c.boundary?.state ?? 'open';
+    const clearance = c.boundary?.clearance ?? 'public';
+    return (
+      bState === 'sealed' ||
+      bState === 'isolated' ||
+      clearance === 'author-only' ||
+      clearance === 'hidden'
+    );
+  };
+  let focalVisible = rt.state.engine.queries.card.get({
     nuid: focalNuid,
     observer,
     role,
+    actingForCreator,
   });
-  const ctx = focalRaw
+  if (isRestrictedForNonCreator(focalVisible)) {
+    focalVisible = null;
+  }
+  const ctx = focalRaw && !isRestrictedForNonCreator(focalRaw)
     ? rt.state.engine.queries.context.loreContext({
       focalNuid,
       observer,
       role,
+      actingForCreator,
       purpose: 'writing',
     })
     : { allowed: false, text: '' };
   const journalVerification = getJournalVerificationCached();
 
   const activeDomainPack = resolveActiveDomainPack();
-  const visibleCardsRaw = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCardsRaw = rt.state.engine.queries.card
+    .list({ observer, role, actingForCreator })
+    .filter((c) => !isRestrictedForNonCreator(c));
   const visibleNuidSet = new Set(visibleCardsRaw.map((c) => c.nuid));
   const sigDistribution = {};
   let sealedNodeCount = 0;
@@ -188,7 +207,7 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
   const returnedCardSet = new Set(cards.map((c) => c.nuid));
   const focalCard = focalVisible ? formatStateCardSummary(focalVisible, activeDomainPack, 240, { role, shadowEnabled }) : null;
 
-  const authorClearance = isAuthorObserver(observer, role);
+  const authorClearance = actingForCreator;
   const visibleLinksAll = world.links.filter((l) => {
     if (l.isSecret && !authorClearance) return false;
     const srcCard = world.cards.get(l.sourceNuid);
@@ -238,11 +257,11 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       ? allProposals
       : allProposals.slice(-STATE_SUMMARY_PROPOSAL_CAP);
 
-  const tbdFrontierAll = rt.state.engine.queries.tbd.frontier({ observer, role });
+  const tbdFrontierAll = rt.state.engine.queries.tbd.frontier({ observer, role, actingForCreator });
   const tbdFrontierTruncated = !fullDump && tbdFrontierAll.length > STATE_SUMMARY_TBD_CAP;
   const tbdFrontier = tbdFrontierTruncated ? tbdFrontierAll.slice(0, STATE_SUMMARY_TBD_CAP) : tbdFrontierAll;
   const changes = rt.state.engine.queries.changes
-    .list({ includeUndone: true })
+    .list({ includeUndone: true, observer, role, actingForCreator })
     .slice(-25)
     .reverse()
     .map((c) => ({
@@ -435,8 +454,21 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
     pipelineTrace: rt.state.pipelineTrace.slice(0, 40),
     errorCounts: errorStore.counts(),
     recentErrors: errorStore.list().slice(0, 20),
-    whispers: getActiveParsedWhispers().slice(0, 100),
-    whisperRunner: getWhisperRunnerStatus(),
+    whispers: actingForCreator
+      ? getActiveParsedWhispers().slice(0, 100)
+      : getActiveParsedWhispers()
+        .filter((w) => !w?.targetNuid || visibleNuidSet.has(w.targetNuid))
+        .slice(0, 100),
+    whisperRunner: actingForCreator
+      ? getWhisperRunnerStatus()
+      : (() => {
+        const wr = getWhisperRunnerStatus();
+        return {
+          running: Boolean(wr?.running),
+          inFlight: Boolean(wr?.inFlight),
+          queueCount: 0,
+        };
+      })(),
     taskWorker: getTaskWorkerSnapshot(),
     mountedCartridges: rt.state.mountedCartridges
       ? rt.state.mountedCartridges.list().map((m) => ({
