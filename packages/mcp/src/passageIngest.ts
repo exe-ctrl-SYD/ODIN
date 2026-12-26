@@ -21,7 +21,12 @@ import {
   loadNarratorReadingSidecar,
   saveNarratorReadingSidecar,
 } from '@workspace/core-store-json';
-import type { TextacyExtractedEntity, TextacyProseAnalysis, TextacySVOTriple } from '@workspace/linguistics';
+import {
+  scanAndMaskEmbeddedCodeBlocks,
+  type TextacyExtractedEntity,
+  type TextacyProseAnalysis,
+  type TextacySVOTriple,
+} from '@workspace/linguistics';
 
 const fallbackNarratorStores = new WeakMap<CoreWorldState, NarratorReadingStore>();
 
@@ -115,8 +120,8 @@ const NUMBER_WORDS = new Set([
 
 const NAME_LEAD = new Set(['the', 'a', 'an']);
 
-const TAXONOMIC_RELS = new Set(['is_a', 'kind_of', 'type_of', 'instance_of', 'subclass_of', 'a_kind_of']);
-const COMPOSITIONAL_RELS = new Set(['has_part', 'part_of', 'consists_of', 'contains', 'includes', 'composed_of', 'divided_into']);
+const TAXONOMIC_RELS = new Set(['is_a', 'kind_of', 'type_of', 'instance_of', 'subclass_of', 'a_kind_of', 'extends', 'implements']);
+const COMPOSITIONAL_RELS = new Set(['has_part', 'part_of', 'consists_of', 'contains', 'includes', 'composed_of', 'divided_into', 'depends_on', 'imports', 'defines', 'exports', 'reexports']);
 const SPATIAL_RELS = new Set([
   'located_in', 'in_region', 'separates', 'adjacent_to', 'flows_to', 'flows_through',
   'enters', 'exits', 'returns_to', 'connects_to', 'leads_to',
@@ -696,19 +701,26 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     effectiveProse = shield.sanitizedText;
     synReport = shield.report;
   }
-  const sourceTitle = cleanName(deps.sourceTitle) || 'Ingested passage';
-  const sentences = splitProseSentences(effectiveProse);
+  const isCodeMode = deps.analysis.codeMeta?.mode === 'code';
+  const sourceTitle = isCodeMode
+    ? String(deps.sourceTitle ?? '').trim() || 'Ingested code'
+    : cleanName(deps.sourceTitle) || 'Ingested passage';
+  const proseMask = isCodeMode ? null : scanAndMaskEmbeddedCodeBlocks(effectiveProse);
+  const linguisticsText = isCodeMode ? '' : (proseMask ? proseMask.maskedText : effectiveProse);
+  const sentences = isCodeMode ? [] : splitProseSentences(linguisticsText);
   const verbSurfaces = new Set<string>();
-  for (const triple of deps.analysis.svoTriples) {
-    const surfaces = [triple.verb, triple.verbLemma, triple.predicate];
-    for (const surface of surfaces) {
-      const token = cleanName(String(surface ?? '')).toLowerCase();
-      if (token) verbSurfaces.add(token);
+  if (!isCodeMode) {
+    for (const triple of deps.analysis.svoTriples) {
+      const surfaces = [triple.verb, triple.verbLemma, triple.predicate];
+      for (const surface of surfaces) {
+        const token = cleanName(String(surface ?? '')).toLowerCase();
+        if (token) verbSurfaces.add(token);
+      }
     }
   }
 
-  const liftedTriples = liftWikiSemanticTriples(sentences);
-  const sentenceOneDef = sentences[0] ? extractSentenceOneDefinition(sentences[0]) : null;
+  const liftedTriples = isCodeMode ? [] : liftWikiSemanticTriples(sentences);
+  const sentenceOneDef = !isCodeMode && sentences[0] ? extractSentenceOneDefinition(sentences[0]) : null;
 
   const narratorStore = getWorldNarratorStore(deps.world, deps.narratorStore);
   if (deps.narratorSidecarPath && !deps.narratorStore && narratorStore.size === 0) {
@@ -729,7 +741,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   }
 
   let reading: NarratorReading = bindNarratorIdentity(
-    [{ passageId: sourceTitle, text: effectiveProse }],
+    [{ passageId: sourceTitle, text: linguisticsText }],
     {
       sourceSetId: sourceTitle,
       knownEntities: knownEntityNames,
@@ -852,6 +864,9 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     takenTitles.add(chunkTitle.toLowerCase());
     const chunkNuid = deps.allocateNuid(chunkTitle, 'DOC');
     const chunkSentences = chunk.text === effectiveProse ? sentences : splitProseSentences(chunk.text);
+    const chunkSummary = isCodeMode
+      ? deps.analysis.codeMeta?.intentSummary || deps.analysis.loreScriptSummary || `Source file ${sourceTitle}`
+      : chunkSentences[0]?.slice(0, 180) || chunk.heading || `Passage from ${sourceTitle}`;
     const chunkCard: CoreCardRecord = {
       id: chunkNuid,
       nuid: chunkNuid,
@@ -861,14 +876,15 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       type: 'DOC',
       templateId: deps.templateId('DOC'),
       content: chunk.text,
-      tags: [PASSAGE_TAG, INGEST_TAG],
+      tags: isCodeMode ? [PASSAGE_TAG, INGEST_TAG, 'code-module'] : [PASSAGE_TAG, INGEST_TAG],
       fields: {
-        summary: chunkSentences[0]?.slice(0, 180) || chunk.heading || `Passage from ${sourceTitle}`,
+        summary: chunkSummary.slice(0, 240),
         source_title: sourceTitle,
         passage_id: sourceTitle,
         source_span: [chunk.sourceStart, chunk.sourceEnd],
         source_start: chunk.sourceStart,
         source_end: chunk.sourceEnd,
+        ...(isCodeMode && deps.analysis.codeMeta?.language ? { code_language: deps.analysis.codeMeta.language } : {}),
         ...(chunk.heading ? { section_heading: chunk.heading } : {}),
         ...(synReport && synReport.securityTags.length > 0 ? { syn_security_tags: synReport.securityTags } : {}),
       },
@@ -914,6 +930,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       ? applyDataJitsuShield(text).sanitizedText
       : text;
   const pushName = (raw: string, sig: string | undefined, sentence: string): void => {
+    if (isCodeMode) {
+      const exact = String(raw ?? '').trim();
+      if (!exact || exact.toLowerCase() === sourceTitle.toLowerCase()) return;
+      names.push({ name: exact, sig, sentence: sanitizeDerivedText(sentence) });
+      return;
+    }
     const cleaned = stripLeadingDeterminers(stripTrailingClause(raw));
     if (!cleaned || isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, effectiveProse)) return;
     names.push({ name: cleaned, sig, sentence: sanitizeDerivedText(sentence) });
@@ -925,7 +947,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   }
 
   for (const entity of deps.analysis.entities as TextacyExtractedEntity[]) {
-    const evidence = entity.evidenceSentences?.[0] || sentences[0] || effectiveProse;
+    const evidence = entity.evidenceSentences?.[0] || sentences[0] || (isCodeMode ? entity.name : effectiveProse);
     pushName(entity.name, entity.sig, evidence);
   }
   for (const chunk of deps.analysis.nounChunks) {
@@ -939,13 +961,13 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     pushName(lt.object, undefined, lt.sentence);
   }
 
-  const multiWordUnique = Array.from(
-    new Set(names.map((e) => e.name).filter((n) => n.includes(' '))),
-  ).sort((a, b) => b.length - a.length);
+  const multiWordUnique = isCodeMode
+    ? []
+    : Array.from(new Set(names.map((e) => e.name).filter((n) => n.includes(' ')))).sort((a, b) => b.length - a.length);
   const stubAliasMap = new Map<string, string>();
-  const singleWordCandidates = Array.from(
-    new Set(names.map((e) => e.name.toLowerCase()).filter((n) => !n.includes(' '))),
-  );
+  const singleWordCandidates = isCodeMode
+    ? []
+    : Array.from(new Set(names.map((e) => e.name.toLowerCase()).filter((n) => !n.includes(' '))));
   for (const shortName of singleWordCandidates) {
     const tailMatches = multiWordUnique.filter((full) => full.toLowerCase().endsWith(` ${shortName}`));
     if (tailMatches.length === 1) {
@@ -958,17 +980,20 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     }
   }
   const canonicalEntityName = (raw: string): string => {
+    if (isCodeMode) return String(raw ?? '').trim();
     const cleaned = stripLeadingDeterminers(stripTrailingClause(raw));
     return stubAliasMap.get(cleaned.toLowerCase()) ?? cleaned;
   };
 
   const longer = multiWordUnique.map((n) => n.toLowerCase());
   const suppressed = new Set<string>();
-  for (const entry of names) {
-    const lower = entry.name.toLowerCase();
-    if (lower.includes(' ')) continue;
-    if (stubAliasMap.has(lower) || longer.some((full) => full.endsWith(` ${lower}`) || full.startsWith(`${lower} `))) {
-      suppressed.add(lower);
+  if (!isCodeMode) {
+    for (const entry of names) {
+      const lower = entry.name.toLowerCase();
+      if (lower.includes(' ')) continue;
+      if (stubAliasMap.has(lower) || longer.some((full) => full.endsWith(` ${lower}`) || full.startsWith(`${lower} `))) {
+        suppressed.add(lower);
+      }
     }
   }
 
@@ -979,7 +1004,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     sentence: string,
   ): CoreCardRecord | null => {
     const name = canonicalEntityName(rawName);
-    if (!name || isRejectedEntityName(name, deps.lexicon, verbSurfaces, effectiveProse)) return null;
+    if (!name || (!isCodeMode && isRejectedEntityName(name, deps.lexicon, verbSurfaces, effectiveProse))) return null;
     const key = name.toLowerCase();
     const known = byKey.get(key);
     if (known) return known.card;
@@ -989,14 +1014,18 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     }
     const sig = deps.inferSig(name, sigHint);
     const nuid = deps.allocateNuid(name, sig);
-    const span = findSourceSpan(effectiveProse, name);
+    const span = isCodeMode ? null : findSourceSpan(effectiveProse, name);
     if (span) sourceSpans[nuid] = span;
 
     const isDefSubject =
       Boolean(sentenceOneDef) &&
       (canonicalEntityName(sentenceOneDef!.subject).toLowerCase() === key ||
         sentenceOneDef!.subject.toLowerCase() === key);
-    const summaryText = isDefSubject ? sentenceOneDef!.definition : `Mentioned in ${sourceTitle}`;
+    const summaryText = isDefSubject
+      ? sentenceOneDef!.definition
+      : isCodeMode
+        ? sentence.slice(0, 180) || `Referenced in ${sourceTitle}`
+        : `Mentioned in ${sourceTitle}`;
     const aliasSet = aliasesByKey.get(key);
     const safeSentence = sanitizeDerivedText(sentence);
 
@@ -1009,7 +1038,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       type: sig,
       templateId: deps.templateId(sig),
       content: safeSentence.slice(0, 2000),
-      tags: provenance === 'ingest-stub' ? [INGEST_TAG, STUB_TAG] : [INGEST_TAG],
+      tags: provenance === 'ingest-stub' ? [INGEST_TAG, STUB_TAG] : isCodeMode ? [INGEST_TAG, 'code-symbol'] : [INGEST_TAG],
       fields: {
         summary: summaryText,
         ...(isDefSubject ? { definition: sentenceOneDef!.definition } : {}),
@@ -1026,10 +1055,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     return remember(card, true).card;
   };
 
-  for (const entry of names) {
-    const lower = entry.name.toLowerCase();
-    if (lower.includes(' ')) continue;
-    if (longer.some((full) => full.endsWith(` ${lower}`) || full.startsWith(`${lower} `))) suppressed.add(lower);
+  if (!isCodeMode) {
+    for (const entry of names) {
+      const lower = entry.name.toLowerCase();
+      if (lower.includes(' ')) continue;
+      if (longer.some((full) => full.endsWith(` ${lower}`) || full.startsWith(`${lower} `))) suppressed.add(lower);
+    }
   }
 
   for (const entry of names) {
@@ -1118,6 +1149,9 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     const cleaned = canonicalEntityName(raw);
     if (!cleaned) return null;
     const lower = cleaned.toLowerCase();
+    if (isCodeMode && (lower === sourceTitle.toLowerCase() || lower === passageTitle.toLowerCase())) {
+      return passageCard;
+    }
     if (
       narratorName &&
       (((lower === 'i' || lower === 'me') && hasUnquotedFirstPerson(sentence)) ||
@@ -1126,7 +1160,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     ) {
       return byKey.get(narratorName.toLowerCase())?.card ?? deps.findCard(narratorName);
     }
-    if (isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, effectiveProse)) return null;
+    if (!isCodeMode && isRejectedEntityName(cleaned, deps.lexicon, verbSurfaces, effectiveProse)) return null;
     return (
       byKey.get(lower)?.card ??
       deps.findCard(cleaned) ??
@@ -1134,14 +1168,14 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     );
   };
 
-  for (const triple of deps.analysis.svoTriples.slice(0, 48)) {
+  for (const triple of deps.analysis.svoTriples.slice(0, isCodeMode ? 96 : 48)) {
     const safeTripleSentence = sanitizeDerivedText(triple.sentence);
     const subject = resolveEnd(triple.subject, safeTripleSentence);
     const object = resolveEnd(triple.object, safeTripleSentence);
     if (!subject || !object) continue;
     const rel = relSlug(triple.verbLemma || triple.verb || triple.predicate || 'relates_to');
-    addSentence(subject, safeTripleSentence);
-    addSentence(object, safeTripleSentence);
+    if (subject.nuid !== passageCard.nuid) addSentence(subject, safeTripleSentence);
+    if (object.nuid !== passageCard.nuid) addSentence(object, safeTripleSentence);
     addLink(subject, object, rel);
   }
 
