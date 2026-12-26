@@ -118,7 +118,7 @@ import {
   type OdinMcpSession,
 } from '../headlessSession';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
-import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
+import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
 
 const SPECIALIST_TOOL_NAMES = [
@@ -394,17 +394,34 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (action === 'mount_organ') {
         const requested = String(args.query ?? args.entity ?? 'all').trim().toLowerCase();
         const mounted: string[] = [];
+        const skippedReadOnly: string[] = [];
         for (const name of SPECIALIST_TOOL_NAMES) {
           if (requested === 'all' || name.includes(requested)) {
-            if (session.security.readOnly && name === 'odin_valkyrie') continue;
+            if (session.security.readOnly && !READ_ONLY_SAFE_TOOLS.has(name)) {
+              skippedReadOnly.push(name);
+              continue;
+            }
             session.mountedSpecialistOrgans.add(name);
             mounted.push(name);
           }
         }
-        rpcCtx.notifyToolsListChanged();
+        if (mounted.length > 0) {
+          rpcCtx.notifyToolsListChanged();
+        }
+        const activeOrgans = [...session.mountedSpecialistOrgans].filter(
+          (name) => !session.security.readOnly || READ_ONLY_SAFE_TOOLS.has(name),
+        );
+        const skippedNote =
+          skippedReadOnly.length > 0 ? `\n// Skipped in read-only mode: ${skippedReadOnly.join(', ')}` : '';
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}`,
-          { ok: true, action: 'mount_organ', mounted, activeOrgans: [...session.mountedSpecialistOrgans] },
+          `@RUNE_CONTEXT 1\n// Mounted specialist Odin organs: ${mounted.join(', ') || 'none'}${skippedNote}`,
+          {
+            ok: true,
+            action: 'mount_organ',
+            mounted,
+            ...(skippedReadOnly.length > 0 ? { skippedReadOnly } : {}),
+            activeOrgans,
+          },
         );
       }
 
@@ -2518,7 +2535,63 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (eff.role !== 'creator' || !args.cartridgePath) {
           return makeToolResult('Mounting a cartridge requires creator role and "cartridgePath".', { ok: false, error: 'invalid_mount' }, true);
         }
-        const parsed = JSON.parse(fs.readFileSync(args.cartridgePath, 'utf8')) as MountedCartridgeRecord;
+        const rawPath = String(args.cartridgePath).trim();
+        const resolvedPath = path.resolve(session.getWorkspacePaths().dir, rawPath);
+        const allowedRoots = [path.resolve(session.getWorkspacePaths().dir), path.resolve(session.dataRootDir)];
+        const isContained = allowedRoots.some((root) => {
+          const rel = path.relative(root, resolvedPath);
+          return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+        });
+        if (!isContained || !resolvedPath.toLowerCase().endsWith('.cartridge.json')) {
+          return makeToolResult(
+            '[Heimdall Gate] cartridgePath must be a .cartridge.json file contained within the active workspace or data directory.',
+            { ok: false, error: 'invalid_cartridge_path' },
+            true,
+          );
+        }
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(resolvedPath);
+        } catch {
+          return makeToolResult('Cartridge file not found.', { ok: false, error: 'cartridge_not_found' }, true);
+        }
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+          return makeToolResult(
+            'Cartridge must be a regular file no larger than 4 MB.',
+            { ok: false, error: 'invalid_cartridge_file' },
+            true,
+          );
+        }
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+        } catch {
+          return makeToolResult('Cartridge file contains invalid JSON.', { ok: false, error: 'invalid_cartridge_json' }, true);
+        }
+        const cartridgeSchema = z.object({
+          id: z.string().min(1),
+          name: z.string().min(1),
+          license: z.string(),
+          credits: z.string(),
+          versionTag: z.string(),
+          subject: z.string(),
+          mountedAt: z.string(),
+          mountedCardNuids: z.array(z.string()),
+          mountedLinkIds: z.array(z.string()),
+          mountedAliasNuids: z.array(z.string()),
+          addedMergeCandidates: z.array(z.object({ targetNuid: z.string(), token: z.string() })),
+          overlapCount: z.number().int().min(0),
+        });
+        const validated = cartridgeSchema.safeParse(rawJson);
+        if (!validated.success) {
+          const detail = validated.error.issues.map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`).join('; ');
+          return makeToolResult(
+            `Invalid cartridge schema: ${detail}`,
+            { ok: false, error: 'invalid_cartridge_schema', details: detail },
+            true,
+          );
+        }
+        const parsed = validated.data as MountedCartridgeRecord;
         session.getMountedCartridges().set(parsed);
         return makeToolResult(`@RUNE_CONTEXT 1\n// Mounted read-only cartridge "${parsed.id}"`, {
           ok: true,
@@ -2748,29 +2821,37 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
           changeId = engine.queries.changes.list({ worldId }).at(-1)?.changeId;
         } else {
-          engine.commands.authoring.write({
+          const nextBoundary: CoreNodeBoundary | undefined = args.boundaryState
+            ? ({
+                ...(existing.boundary ?? {}),
+                state: args.boundaryState,
+                clearance:
+                  args.clearance ??
+                  existing.boundary?.clearance ??
+                  (args.boundaryState === 'sealed' ? 'hidden' : 'public'),
+                summaryDigest: resolvedSummary || existing.title,
+              } as CoreNodeBoundary)
+            : existing.boundary && args.summary !== undefined
+              ? {
+                  ...existing.boundary,
+                  summaryDigest: resolvedSummary || existing.title,
+                }
+              : undefined;
+
+          engine.commands.card.update({
             worldId,
             actor,
+            nuid,
             batchId,
-            kind: 'field.update',
-            targetNuid: nuid,
-            fields: mergedFields,
-            ...(args.content !== undefined ? { content: args.content } : {}),
-            rationale: `MCP upsert_card (${batchId})`,
-            source: 'bridge',
+            mode: eff.role === 'creator' ? 'creator' : 'discovery',
+            patch: {
+              ...(args.sig ? { sig, type: sig, templateId: getDefaultTemplateIdSafe(sig) } : {}),
+              ...(args.content !== undefined ? { content: args.content } : {}),
+              ...(args.tags ? { tags: [...args.tags] } : {}),
+              ...(nextBoundary ? { boundary: nextBoundary } : {}),
+              fields: mergedFields,
+            },
           });
-          const cur = world.cards.get(nuid);
-          if (cur) {
-            if (args.tags) cur.tags = [...args.tags];
-            if (args.boundaryState) {
-              cur.boundary = {
-                ...(cur.boundary ?? {}),
-                state: args.boundaryState,
-                clearance: args.clearance ?? cur.boundary?.clearance ?? 'public',
-                summaryDigest: resolvedSummary || cur.title,
-              } as CoreNodeBoundary;
-            }
-          }
           changeId = engine.queries.changes.list({ worldId }).at(-1)?.changeId;
         }
 

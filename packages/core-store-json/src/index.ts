@@ -3023,6 +3023,21 @@ export function hashWorldVaultContent(snapshot: WorldVaultSnapshot): string {
   return createHash('sha256').update(stableJsonStringify(rest)).digest('hex');
 }
 
+const MAX_SAVED_VAULT_META_CACHE = 64;
+const LAST_SAVED_VAULT_META = new Map<string, { hash: string; size: number; mtimeMs: number }>();
+
+function setLastSavedVaultMeta(resolved: string, entry: { hash: string; size: number; mtimeMs: number }): void {
+  if (LAST_SAVED_VAULT_META.has(resolved)) {
+    LAST_SAVED_VAULT_META.delete(resolved);
+  }
+  LAST_SAVED_VAULT_META.set(resolved, entry);
+  while (LAST_SAVED_VAULT_META.size > MAX_SAVED_VAULT_META_CACHE) {
+    const oldest = LAST_SAVED_VAULT_META.keys().next().value;
+    if (oldest === undefined) break;
+    LAST_SAVED_VAULT_META.delete(oldest);
+  }
+}
+
 export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
   const activeWhispers: CoreWhisperRecord[] = [];
   const dismissedWhisperIds: string[] = [];
@@ -3053,17 +3068,43 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
   const nextHash = hashWorldVaultContent(snapshot);
   const resolved = path.resolve(filePath);
   if (fs.existsSync(resolved)) {
+    let cacheMatchedFile = false;
     try {
-      const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
-      if (prev && typeof prev === 'object' && prev.version === 1 && hashWorldVaultContent(prev) === nextHash) {
-        return;
+      const st = fs.statSync(resolved);
+      const cached = LAST_SAVED_VAULT_META.get(resolved);
+      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+        cacheMatchedFile = true;
+        if (cached.hash === nextHash) {
+          return;
+        }
       }
     } catch {
-      // Rewrite when the previous canon file cannot be compared.
+      // Fall through to disk comparison below.
+    }
+    if (!cacheMatchedFile) {
+      try {
+        const stBefore = fs.statSync(resolved);
+        const prev = JSON.parse(fs.readFileSync(resolved, 'utf8')) as WorldVaultSnapshot;
+        if (prev && typeof prev === 'object' && prev.version === 1) {
+          const prevHash = hashWorldVaultContent(prev);
+          setLastSavedVaultMeta(resolved, { hash: prevHash, size: stBefore.size, mtimeMs: stBefore.mtimeMs });
+          if (prevHash === nextHash) {
+            return;
+          }
+        }
+      } catch {
+        // Rewrite when the previous canon file cannot be compared.
+      }
     }
   }
   const useCompact = snapshot.cards.length > 500 || snapshot.links.length > 1000;
   writeFileAtomicSync(filePath, useCompact ? JSON.stringify(snapshot) : JSON.stringify(snapshot, null, 2));
+  try {
+    const stAfter = fs.statSync(resolved);
+    setLastSavedVaultMeta(resolved, { hash: nextHash, size: stAfter.size, mtimeMs: stAfter.mtimeMs });
+  } catch {
+    LAST_SAVED_VAULT_META.delete(resolved);
+  }
 }
 
 export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | null {

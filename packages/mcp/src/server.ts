@@ -17,6 +17,7 @@ import {
   listOdinMcpResources,
   readOdinMcpResource,
 } from './resources';
+import { READ_ONLY_SAFE_TOOLS } from './security';
 import { createCognitiveAndCrucibleTools } from './tools/cognitiveTools';
 import { createCorePantheonTools } from './tools/pantheonTools';
 
@@ -28,19 +29,23 @@ export const ODIN_MCP_INSTRUCTIONS = [
   '4. DYNAMIC PROFILES: In `lite` profile, call `odin_huginn({ action: "mount_organ", query: "all" })` to dynamically mount specialist Pantheon tools.',
 ].join('\n');
 
-const READ_ONLY_SAFE_TOOLS = new Set<string>([
-  'odin_huginn',
-  'odin_lorescript',
-  'odin_solver',
-  '_odin_ui_snapshot',
-]);
+export const ODIN_MCP_READ_ONLY_INSTRUCTIONS = [
+  'Odin Neuro-Cognitive Contextual Language Model (NCCLM) MCP Server (READ-ONLY).',
+  '1. STRICT BOX & LID: Use `odin_huginn` (`lid`, `search`, `bfs`, `path`) and read-only `odin://` resources first; only call `odin_huginn` (`action: "open"`) when raw Box prose/LoreScript is needed.',
+  '2. SYMBOLIC CO-PROCESSORS: Use `odin_solver` (`csp_solve`, `next_best_clue`, `bayes_voi`, `mcts_search`, `influence_diffuse`) and `odin_lorescript` (`compile`, `eval`, `query`, `lint`, `gbnf_grammar`).',
+  '3. HONEST [TBD]: Never coerce `[TBD]` unknowns to `0`. Mutating tools (`odin_mimir`, `odin_muninn`, `odin_yggdrasil`, `odin_norn`, `odin_valkyrie`, `odin_synthesis`, `odin_cortex`, `odin_crucible`) are disabled in this read-only session.',
+].join('\n');
 
 export interface OdinMcpServerInstance {
   readonly session: OdinMcpSession;
   readonly router: OdinMcpProtocolRouter;
   readonly allTools: readonly McpToolDefinition[];
   getVisibleTools(): readonly McpToolDefinition[];
-  handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  handleHttp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    options?: { resolvedSessionId?: string },
+  ): Promise<void>;
   attachStdio(options?: {
     input?: NodeJS.ReadableStream;
     output?: NodeJS.WritableStream;
@@ -77,7 +82,7 @@ export function createOdinMcpServer(
   const router = createMcpProtocolRouter({
     serverName: 'odin-cognition',
     serverVersion: '1.0.0',
-    instructions: ODIN_MCP_INSTRUCTIONS,
+    instructions: session.security.readOnly ? ODIN_MCP_READ_ONLY_INSTRUCTIONS : ODIN_MCP_INSTRUCTIONS,
     getVisibleTools,
     findToolForExecution: (name) => {
       const tool = toolByName.get(name);
@@ -101,8 +106,9 @@ export function createOdinMcpServer(
     router,
     allTools,
     getVisibleTools,
-    handleHttp: (req, res) =>
+    handleHttp: (req, res, httpOptions) =>
       handleStreamableHttpMcp(req, res, router, {
+        ...(httpOptions?.resolvedSessionId ? { resolvedSessionId: httpOptions.resolvedSessionId } : {}),
         getExtraHeaders: () => ({
           'X-Odin-Workspace-Id': session.getActiveWorkspaceId(),
           'X-Odin-Mode': session.mode,
