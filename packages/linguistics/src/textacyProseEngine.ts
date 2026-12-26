@@ -35,6 +35,13 @@ import {
   type SigAffinityScore,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
+import {
+  analyzeSourceCodeForTextacy,
+  detectSourceCodeLanguage,
+  scanAndMaskEmbeddedCodeBlocks,
+  type TextacyCodeAnalysisMeta,
+  type TextacyContentMode,
+} from './codeAwareScan';
 
 export type POSCategory =
   | 'PROPN'
@@ -237,6 +244,7 @@ export interface TextacyProseAnalysis {
   taxonomicAssertions?: TextacyTaxonomicAssertion[];
   coinedUnknownNouns?: TextacyCoinedUnknownNoun[];
   discoveredWordCount?: number;
+  codeMeta?: TextacyCodeAnalysisMeta;
 }
 
 export type TextacyAnalysisResult = TextacyProseAnalysis;
@@ -3834,6 +3842,8 @@ export interface TextacyAnalyzeOptions {
   lexicon?: YggdrasilLexicalGraph;
   carryState?: CorefCarryState;
   narratorLabel?: string;
+  contentMode?: TextacyContentMode;
+  skipCodeBlockMasking?: boolean;
 }
 
 /**
@@ -3967,8 +3977,24 @@ export function analyzeProseWithTextacy(
   proseText: string,
   options: TextacyAnalyzeOptions = {},
 ): TextacyProseAnalysis {
+  const detectedLang =
+    options.contentMode === 'prose' ? null : detectSourceCodeLanguage(options.sourceDoc);
+  const isCodeMode =
+    options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
+  if (isCodeMode) {
+    return analyzeSourceCodeForTextacy(proseText, {
+      sourceDoc: options.sourceDoc,
+      language: detectedLang ?? undefined,
+    });
+  }
   if (options.spanOffset === undefined) {
     proseText = cleanAcademicProse(proseText);
+  }
+  const maskRes = options.skipCodeBlockMasking
+    ? null
+    : scanAndMaskEmbeddedCodeBlocks(proseText);
+  if (maskRes && maskRes.maskedCharCount > 0) {
+    proseText = maskRes.maskedText;
   }
   const effectiveLexicon =
     options.lexicon ??
@@ -4480,6 +4506,16 @@ export function analyzeProseWithTextacy(
     interjections,
     taxonomicAssertions,
     coinedUnknownNouns,
+    ...(maskRes && (maskRes.codeBlocks.length > 0 || maskRes.inlineCodeCount > 0)
+      ? {
+          codeMeta: {
+            mode: 'prose' as const,
+            codeBlockCount: maskRes.codeBlocks.length,
+            inlineCodeCount: maskRes.inlineCodeCount,
+            maskedCharCount: maskRes.maskedCharCount,
+          },
+        }
+      : {}),
   };
 }
 
@@ -4494,6 +4530,7 @@ export interface ChunkedProseOptions {
   sourceDoc?: string;
   domainPack?: DomainPackId;
   lexicon?: YggdrasilLexicalGraph;
+  contentMode?: TextacyContentMode;
 }
 
 export interface IngestionCoverage {
@@ -4681,13 +4718,58 @@ function* runChunkedProseAnalysis(
   out: { result?: ChunkedTextacyProseAnalysis },
 ): Generator<ChunkProgressInfo, void, void> {
   const normalizedInput = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
-  const cleanedText = cleanAcademicProse(normalizedInput);
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
   const chunkCap = options.maxChunks !== undefined ? Math.max(1, Math.trunc(options.maxChunks)) : null;
   const entityCap = options.maxEntities !== undefined ? Math.max(1, Math.trunc(options.maxEntities)) : null;
   const maxSvoTriples = Math.max(500, Math.trunc(options.maxSvoTriples ?? 12000));
-  const totalChars = cleanedText.length;
   const sourceDoc = options.sourceDoc ?? 'document';
+
+  const detectedLang =
+    options.contentMode === 'prose' ? null : detectSourceCodeLanguage(sourceDoc);
+  const isCodeMode =
+    options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
+  if (isCodeMode) {
+    const codeResult = analyzeSourceCodeForTextacy(normalizedInput, {
+      sourceDoc,
+      language: detectedLang ?? undefined,
+    });
+    const before = codeResult.entities.length;
+    const entities = entityCap ? codeResult.entities.slice(0, entityCap) : codeResult.entities;
+    const totalChars = normalizedInput.length;
+    out.result = {
+      ...codeResult,
+      entities,
+      chunkCount: 1,
+      sampledChars: totalChars,
+      totalChars,
+      ingestion: coverageReport({
+        fullyRead: true,
+        chunksTotal: 1,
+        chunksRead: 1,
+        charsAnalyzed: totalChars,
+        totalChars,
+        maxChunks: chunkCap,
+        maxEntities: entityCap,
+        entitiesBeforeCap: before,
+        entitiesKept: entities.length,
+      }),
+    };
+    return;
+  }
+
+  const academicCleaned = cleanAcademicProse(normalizedInput);
+  const fullMaskRes = scanAndMaskEmbeddedCodeBlocks(academicCleaned);
+  const cleanedText = fullMaskRes.maskedCharCount > 0 ? fullMaskRes.maskedText : academicCleaned;
+  const totalChars = cleanedText.length;
+  const chunkCodeMeta: TextacyCodeAnalysisMeta | undefined =
+    fullMaskRes.codeBlocks.length > 0 || fullMaskRes.inlineCodeCount > 0
+      ? {
+          mode: 'prose',
+          codeBlockCount: fullMaskRes.codeBlocks.length,
+          inlineCodeCount: fullMaskRes.inlineCodeCount,
+          maskedCharCount: fullMaskRes.maskedCharCount,
+        }
+      : undefined;
   const effectiveLexicon =
     options.lexicon ??
     (options.domainPack === 'blank' ? createBlankYggdrasilLexicon() : getDefaultYggdrasilLexicon());
@@ -4705,12 +4787,15 @@ function* runChunkedProseAnalysis(
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),
       lexicon: effectiveLexicon,
       carryState,
+      contentMode: 'prose',
+      skipCodeBlockMasking: true,
     });
     const before = single.entities.length;
     const entities = entityCap ? single.entities.slice(0, entityCap) : single.entities;
     out.result = {
       ...single,
       entities,
+      ...(chunkCodeMeta ? { codeMeta: chunkCodeMeta } : {}),
       chunkCount: 1,
       sampledChars: totalChars,
       totalChars,
@@ -4788,6 +4873,8 @@ function* runChunkedProseAnalysis(
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),
       lexicon: effectiveLexicon,
       carryState,
+      contentMode: 'prose',
+      skipCodeBlockMasking: true,
     });
     sentenceCount += res.sentenceCount;
     tokenCount += res.tokenCount;
@@ -5036,5 +5123,6 @@ function* runChunkedProseAnalysis(
     sampledChars,
     totalChars,
     ingestion,
+    ...(chunkCodeMeta ? { codeMeta: chunkCodeMeta } : {}),
   };
 }

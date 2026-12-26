@@ -95,6 +95,7 @@ import {
   estimateTokenCount,
   extractCompoundConceptCandidates,
   realizeEvidencePacket,
+  scanAndMaskEmbeddedCodeBlocks,
 } from '@workspace/linguistics';
 import {
   brynhildrAuditConcept,
@@ -3087,6 +3088,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     prose: z.string().optional().describe('Document or prose text to ingest via analyzeLargeProseInChunks.'),
     sourceTitle: z.string().optional().describe('Optional title/source label for ingested prose.'),
     splitByHeadings: z.boolean().optional().describe('Split on #..### headings.'),
+    contentMode: z.enum(['auto', 'prose', 'code']).optional(),
     query: z.string().optional().describe('Search query for semantic_search or target whisper ID/term for inspect_gap / resolve_whisper.'),
     whisperId: z.string().optional().describe('Whisper ID to inspect or resolve.'),
     proposedGloss: z.string().optional().describe('Caller LLM proposed definition/value for resolve_whisper.'),
@@ -3416,7 +3418,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const organToggles = resolvePantheonOrganToggles(process.env);
         const synShield = organToggles.syn ? applyDataJitsuShield(rawProse) : null;
         const prose = synShield ? synShield.sanitizedText : rawProse;
-        const analysis = analyzeLargeProseInChunks(prose, { maxChunkChars: 12000, lexicon });
+        const ingestSourceTitle = String(args.sourceTitle ?? 'mcp-ingest');
+        const analysis = analyzeLargeProseInChunks(prose, {
+          maxChunkChars: 12000,
+          lexicon,
+          sourceDoc: ingestSourceTitle,
+          ...(args.contentMode ? { contentMode: args.contentMode } : {}),
+        });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
         const ingested = ingestStoredPassage({
@@ -3425,7 +3433,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           lexicon,
           actor,
           batchId,
-          sourceTitle: String(args.sourceTitle ?? 'mcp-ingest'),
+          sourceTitle: ingestSourceTitle,
           prose,
           analysis,
           rootNuid: ROOT_ANCHOR_NUID,
@@ -3463,7 +3471,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const createdLinks = ingested.createdLinks;
         const emittedArrows = ingested.arrows;
 
-        const compounds = extractCompoundConceptCandidates(prose, { lexicon, maxCompounds: 6 });
+        const compounds =
+          analysis.codeMeta?.mode === 'code'
+            ? []
+            : extractCompoundConceptCandidates(scanAndMaskEmbeddedCodeBlocks(prose).maskedText, {
+                lexicon,
+                maxCompounds: 6,
+              });
         for (const c of compounds) {
           const wid = `whisper:lex:${c.phrase.toLowerCase().replace(/\s+/g, '_')}`;
           if (!world.whispers.has(wid)) {
@@ -3519,6 +3533,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             stubNuids: ingested.stubNuids,
             narrator: ingested.narrator,
             discoveredWhispers: compounds.map((c) => c.phrase),
+            ...(analysis.codeMeta ? { codeMeta: analysis.codeMeta } : {}),
             ...(synShield ? { synReport: synShield.report } : {}),
           },
         );
