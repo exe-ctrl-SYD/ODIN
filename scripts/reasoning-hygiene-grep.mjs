@@ -37,8 +37,8 @@ const FORBIDDEN_PATTERNS = [
 // Verified pre-existing boundary-exclusion guards / comments and generic catalog entries
 // (never practice-story leaks). Any new hit anywhere else fails immediately.
 const BOUNDARY_EXCLUSION_ALLOWLIST = new Set([
-  'packages/core-store-json/src/astEarIndexer.ts:75:odin_sealed',
-  'packages/core-store-json/src/astEarIndexer.ts:82:legacy_blackboard_md',
+  'packages/core-store-json/src/astEarIndexer.ts:81:odin_sealed',
+  'packages/core-store-json/src/astEarIndexer.ts:88:legacy_blackboard_md',
   'packages/core-store-json/src/luckMeterHook.ts:2:odin_sealed',
   'packages/core-store-json/src/luckMeterHook.ts:90:odin_sealed',
   'packages/core-store-json/src/luckMeterHook.ts:167:odin_sealed',

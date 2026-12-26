@@ -26,6 +26,9 @@ export interface AstSymbolRecord {
   readonly endLine: number;
   readonly span: string;
   readonly calls: readonly string[];
+  readonly docSummary?: string;
+  readonly signature?: string;
+  readonly constTableSummary?: string;
 }
 
 export interface AstImportRecord {
@@ -39,6 +42,7 @@ export interface SourceFileAstSummary {
   readonly lineCount: number;
   readonly imports: readonly AstImportRecord[];
   readonly symbols: readonly AstSymbolRecord[];
+  readonly intentSummary?: string;
 }
 
 export interface AstCallEdge {
@@ -53,6 +57,8 @@ export interface AstEarIndexOptions {
   readonly sealedPaths?: readonly string[];
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
+  /** Defaults to true for backward compatibility with existing tests. Set false in index:self to skip test cards/edges. */
+  readonly includeTests?: boolean;
 }
 
 export interface AstEarIndexResult {
@@ -84,6 +90,7 @@ const EXCLUDED_FILES = new Set([
 ]);
 
 const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs))$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
 const REEXPORT_FROM_RE = /^\s*export\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
@@ -174,9 +181,99 @@ function collectCallNames(text: string, out: Set<string>): void {
   }
 }
 
+const MULTILINE_IMPORT_MAX_LINES = 64;
+const MULTILINE_IMPORT_MAX_CHARS = 4096;
+const DOC_SUMMARY_MAX_CHARS = 400;
+const CONST_TABLE_MAX_ENTRIES = 32;
+const CONST_TABLE_MAX_CHARS = 1600;
+const EXPORT_DECL_KEYWORD_RE = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\b/;
+const IMPORT_START_RE = /^\s*(?:import|export)\b/;
+const INTENT_COMMENT_RE = /@intent:\s*(.+)$/;
+const TABLE_ENTRY_KEY_RE = /(?:norseName|name|id|key)\s*:\s*['"]([^'"]+)['"]/;
+const TABLE_ENTRY_STATUS_RE = /\bstatus\s*:\s*['"]([^'"]+)['"]/;
+
+function clipDocSummary(raw: string, maxChars = DOC_SUMMARY_MAX_CHARS): string {
+  const cleaned = raw
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
+function updateBracketDelta(line: string, state: { inBlockComment: boolean }): number {
+  let delta = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inBlock = state.inBlockComment;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') {
+      inBlock = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inTemplate = true; continue; }
+    if (ch === '[') delta += 1;
+    else if (ch === ']') delta -= 1;
+  }
+  return delta;
+}
+
+function formatConstTableEntries(entries: readonly string[]): string {
+  if (entries.length === 0) return '';
+  const capped = entries.slice(0, CONST_TABLE_MAX_ENTRIES);
+  const joined = capped.join(', ');
+  if (joined.length <= CONST_TABLE_MAX_CHARS) return joined;
+  return `${joined.slice(0, CONST_TABLE_MAX_CHARS - 1)}…`;
+}
+
+function parseConstTableLine(line: string, out: string[]): void {
+  if (out.length >= CONST_TABLE_MAX_ENTRIES) return;
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('//')) return;
+  const km = TABLE_ENTRY_KEY_RE.exec(trimmed);
+  if (km) {
+    const sm = TABLE_ENTRY_STATUS_RE.exec(trimmed);
+    out.push(sm ? `${km[1]} (${sm[1]})` : km[1]);
+    return;
+  }
+  const strItem = /^['"]([^'"]{1,48})['"]\s*,?$/.exec(trimmed);
+  if (strItem) {
+    out.push(strItem[1]);
+  }
+}
+
 /**
  * Single-pass line-oriented AST-Ear extractor returning exact 1-based `startLine`/`endLine`
- * spans for imports, re-exports, exported/top-level declarations, and `test(...)` blocks.
+ * spans for imports, re-exports (including multi-line), exported/top-level declarations,
+ * `@intent:` / JSDoc summaries, const-table summaries, and `test(...)` blocks.
  */
 export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
@@ -185,22 +282,51 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   const state = { inBlockComment: false };
 
   let depth = 0;
+  let bracketDepth = 0;
   let lineNo = 0;
   let start = 0;
+  let intentSummary = '';
+  let pendingDocLines: string[] = [];
+  let inJsDoc = false;
+  let pendingStatement: { text: string; startLine: number; lines: number; isExport: boolean } | null = null;
   const active: {
     name: string;
     kind: AstSymbolKind;
     exported: boolean;
     startLine: number;
     entryDepth: number;
+    entryBracketDepth: number;
+    tracksBracket: boolean;
     calls: Set<string>;
+    docSummary?: string;
+    signature?: string;
+    tableEntries: string[];
   }[] = [];
+
+  const flushPendingStatement = (): void => {
+    if (!pendingStatement) return;
+    const stmt = pendingStatement;
+    pendingStatement = null;
+    const im = IMPORT_FROM_RE.exec(stmt.text) ?? SIDE_EFFECT_IMPORT_RE.exec(stmt.text);
+    if (im) {
+      imports.push({ specifier: im[1], line: stmt.startLine, kind: 'import' });
+      return;
+    }
+    const re = REEXPORT_FROM_RE.exec(stmt.text);
+    if (re) {
+      imports.push({ specifier: re[1], line: stmt.startLine, kind: 'reexport' });
+    }
+  };
 
   const finalizeTop = (endLine: number): void => {
     const top = active.pop();
     if (!top) return;
     const span = `${normPath}:${top.startLine}-${Math.max(top.startLine, endLine)}`;
     top.calls.delete(top.name);
+    const constTableSummary =
+      top.kind === 'const' && top.tableEntries.length > 0
+        ? formatConstTableEntries(top.tableEntries)
+        : undefined;
     symbols.push({
       name: top.name,
       kind: top.kind,
@@ -209,6 +335,9 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
       endLine: Math.max(top.startLine, endLine),
       span,
       calls: Array.from(top.calls).sort(compareCodeUnit),
+      ...(top.docSummary ? { docSummary: top.docSummary } : {}),
+      ...(top.signature ? { signature: top.signature } : {}),
+      ...(constTableSummary ? { constTableSummary } : {}),
     });
   };
 
@@ -221,119 +350,247 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
 
     const trimmed = line.trim();
     const depthBefore = depth;
+    const bracketBefore = bracketDepth;
 
-    if (!state.inBlockComment && depthBefore === 0 && trimmed) {
+    // Capture file-level @intent: header comment
+    if (!intentSummary && lineNo <= 20) {
+      const intentHit = INTENT_COMMENT_RE.exec(trimmed);
+      if (intentHit) {
+        intentSummary = clipDocSummary(intentHit[1]);
+      }
+    }
+
+    // Track preceding JSDoc / header comments cleanly
+    if (depthBefore === 0 && !pendingStatement) {
+      if (inJsDoc) {
+        const endIdx = trimmed.indexOf('*/');
+        if (endIdx >= 0) {
+          const piece = trimmed.slice(0, endIdx).replace(/^\*\s?/, '').trim();
+          if (piece && !piece.startsWith('@')) pendingDocLines.push(piece);
+          inJsDoc = false;
+        } else {
+          const piece = trimmed.replace(/^\*\s?/, '').trim();
+          if (piece && !piece.startsWith('@')) pendingDocLines.push(piece);
+        }
+      } else if (trimmed.startsWith('/**')) {
+        pendingDocLines = [];
+        const rest = trimmed.slice(3);
+        const endIdx = rest.indexOf('*/');
+        if (endIdx >= 0) {
+          const piece = rest.slice(0, endIdx).replace(/^\*\s?/, '').trim();
+          if (piece && !piece.startsWith('@')) pendingDocLines.push(piece);
+        } else {
+          const piece = rest.replace(/^\*\s?/, '').trim();
+          if (piece && !piece.startsWith('@')) pendingDocLines.push(piece);
+          inJsDoc = true;
+        }
+      } else if (trimmed.startsWith('//') && !trimmed.startsWith('// @')) {
+        const piece = trimmed.slice(2).trim();
+        if (piece) {
+          if (pendingDocLines.length < 6) pendingDocLines.push(piece);
+        }
+      }
+    }
+
+    // Handle active multi-line import/re-export statement accumulation
+    if (pendingStatement) {
+      pendingStatement.text += `\n${line}`;
+      pendingStatement.lines += 1;
+      const done =
+        IMPORT_FROM_RE.test(pendingStatement.text) ||
+        REEXPORT_FROM_RE.test(pendingStatement.text) ||
+        SIDE_EFFECT_IMPORT_RE.test(pendingStatement.text) ||
+        trimmed.endsWith(';') ||
+        pendingStatement.lines >= MULTILINE_IMPORT_MAX_LINES ||
+        pendingStatement.text.length >= MULTILINE_IMPORT_MAX_CHARS;
+      if (done) {
+        flushPendingStatement();
+      }
+    } else if (!state.inBlockComment && depthBefore === 0 && trimmed && !inJsDoc) {
       const im = IMPORT_FROM_RE.exec(line) ?? SIDE_EFFECT_IMPORT_RE.exec(line);
       if (im) {
         imports.push({ specifier: im[1], line: lineNo, kind: 'import' });
+        pendingDocLines = [];
       } else {
         const re = REEXPORT_FROM_RE.exec(line);
         if (re) {
           imports.push({ specifier: re[1], line: lineNo, kind: 'reexport' });
+          pendingDocLines = [];
+        } else if (
+          IMPORT_START_RE.test(line) &&
+          !EXPORT_DECL_KEYWORD_RE.test(line) &&
+          !trimmed.endsWith(';')
+        ) {
+          pendingStatement = {
+            text: line,
+            startLine: lineNo,
+            lines: 1,
+            isExport: /^\s*export\b/.test(line),
+          };
+          pendingDocLines = [];
         }
       }
 
-      const fm = FN_DECL_RE.exec(line);
-      const cm = !fm ? CLASS_DECL_RE.exec(line) : null;
-      const imf = !fm && !cm ? IFACE_DECL_RE.exec(line) : null;
-      const tm = !fm && !cm && !imf ? TYPE_DECL_RE.exec(line) : null;
-      const em = !fm && !cm && !imf && !tm ? ENUM_DECL_RE.exec(line) : null;
-      const km = !fm && !cm && !imf && !tm && !em ? CONST_DECL_RE.exec(line) : null;
-      const tsm = !fm && !cm && !imf && !tm && !em && !km ? TEST_DECL_RE.exec(line) : null;
+      if (!pendingStatement && !im && !REEXPORT_FROM_RE.test(line)) {
+        const fm = FN_DECL_RE.exec(line);
+        const cm = !fm ? CLASS_DECL_RE.exec(line) : null;
+        const imf = !fm && !cm ? IFACE_DECL_RE.exec(line) : null;
+        const tm = !fm && !cm && !imf ? TYPE_DECL_RE.exec(line) : null;
+        const em = !fm && !cm && !imf && !tm ? ENUM_DECL_RE.exec(line) : null;
+        const km = !fm && !cm && !imf && !tm && !em ? CONST_DECL_RE.exec(line) : null;
+        const tsm = !fm && !cm && !imf && !tm && !em && !km ? TEST_DECL_RE.exec(line) : null;
 
-      if (fm) {
-        active.push({
-          name: fm[4],
-          kind: 'function',
-          exported: Boolean(fm[1]),
-          startLine: lineNo,
-          entryDepth: depthBefore,
-          calls: new Set(),
-        });
-      } else if (cm) {
-        active.push({
-          name: cm[4],
-          kind: 'class',
-          exported: Boolean(cm[1]),
-          startLine: lineNo,
-          entryDepth: depthBefore,
-          calls: new Set(),
-        });
-      } else if (imf) {
-        active.push({
-          name: imf[2],
-          kind: 'interface',
-          exported: Boolean(imf[1]),
-          startLine: lineNo,
-          entryDepth: depthBefore,
-          calls: new Set(),
-        });
-      } else if (tm) {
-        symbols.push({
-          name: tm[2],
-          kind: 'type',
-          exported: Boolean(tm[1]),
-          startLine: lineNo,
-          endLine: lineNo,
-          span: `${normPath}:${lineNo}-${lineNo}`,
-          calls: [],
-        });
-      } else if (em) {
-        active.push({
-          name: em[3],
-          kind: 'enum',
-          exported: Boolean(em[1]),
-          startLine: lineNo,
-          entryDepth: depthBefore,
-          calls: new Set(),
-        });
-      } else if (km) {
-        const name = km[2];
-        const calls = new Set<string>();
-        collectCallNames(line, calls);
-        if (line.includes('{') && !line.includes('}')) {
+        const docSummary = pendingDocLines.length > 0 ? clipDocSummary(pendingDocLines.join(' ')) : undefined;
+        const hasDecl = Boolean(fm || cm || imf || tm || em || km || tsm);
+        if (hasDecl || (trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('/*') && !trimmed.endsWith('*/'))) {
+          pendingDocLines = [];
+        }
+        const sigText = hasDecl ? clipDocSummary(trimmed, 240) : undefined;
+
+        if (fm) {
           active.push({
-            name,
-            kind: 'const',
-            exported: true,
+            name: fm[4],
+            kind: 'function',
+            exported: Boolean(fm[1]),
             startLine: lineNo,
             entryDepth: depthBefore,
-            calls,
+            entryBracketDepth: bracketBefore,
+            tracksBracket: false,
+            calls: new Set(),
+            docSummary,
+            signature: sigText,
+            tableEntries: [],
           });
-        } else {
-          calls.delete(name);
+        } else if (cm) {
+          active.push({
+            name: cm[4],
+            kind: 'class',
+            exported: Boolean(cm[1]),
+            startLine: lineNo,
+            entryDepth: depthBefore,
+            entryBracketDepth: bracketBefore,
+            tracksBracket: false,
+            calls: new Set(),
+            docSummary,
+            signature: sigText,
+            tableEntries: [],
+          });
+        } else if (imf) {
+          active.push({
+            name: imf[2],
+            kind: 'interface',
+            exported: Boolean(imf[1]),
+            startLine: lineNo,
+            entryDepth: depthBefore,
+            entryBracketDepth: bracketBefore,
+            tracksBracket: false,
+            calls: new Set(),
+            docSummary,
+            signature: sigText,
+            tableEntries: [],
+          });
+        } else if (tm) {
           symbols.push({
-            name,
-            kind: 'const',
-            exported: true,
+            name: tm[2],
+            kind: 'type',
+            exported: Boolean(tm[1]),
             startLine: lineNo,
             endLine: lineNo,
             span: `${normPath}:${lineNo}-${lineNo}`,
-            calls: Array.from(calls).sort(compareCodeUnit),
+            calls: [],
+            ...(docSummary ? { docSummary } : {}),
+            ...(sigText ? { signature: sigText } : {}),
+          });
+        } else if (em) {
+          active.push({
+            name: em[3],
+            kind: 'enum',
+            exported: Boolean(em[1]),
+            startLine: lineNo,
+            entryDepth: depthBefore,
+            entryBracketDepth: bracketBefore,
+            tracksBracket: false,
+            calls: new Set(),
+            docSummary,
+            signature: sigText,
+            tableEntries: [],
+          });
+        } else if (km) {
+          const name = km[2];
+          const calls = new Set<string>();
+          collectCallNames(line, calls);
+          const opensBrace = line.includes('{') && !line.includes('}');
+          const eqIdx = line.indexOf('=');
+          const afterEq = eqIdx >= 0 ? line.slice(eqIdx + 1) : '';
+          const opensBracket = afterEq.includes('[') && !afterEq.includes(']');
+          if (opensBrace || opensBracket) {
+            active.push({
+              name,
+              kind: 'const',
+              exported: true,
+              startLine: lineNo,
+              entryDepth: depthBefore,
+              entryBracketDepth: bracketBefore,
+              tracksBracket: opensBracket && !opensBrace,
+              calls,
+              docSummary,
+              signature: sigText,
+              tableEntries: [],
+            });
+          } else {
+            calls.delete(name);
+            symbols.push({
+              name,
+              kind: 'const',
+              exported: true,
+              startLine: lineNo,
+              endLine: lineNo,
+              span: `${normPath}:${lineNo}-${lineNo}`,
+              calls: Array.from(calls).sort(compareCodeUnit),
+              ...(docSummary ? { docSummary } : {}),
+              ...(sigText ? { signature: sigText } : {}),
+            });
+          }
+        } else if (tsm) {
+          active.push({
+            name: tsm[2].slice(0, 64),
+            kind: 'test',
+            exported: false,
+            startLine: lineNo,
+            entryDepth: depthBefore,
+            entryBracketDepth: bracketBefore,
+            tracksBracket: false,
+            calls: new Set(),
+            docSummary,
+            signature: sigText,
+            tableEntries: [],
           });
         }
-      } else if (tsm) {
-        active.push({
-          name: tsm[2].slice(0, 64),
-          kind: 'test',
-          exported: false,
-          startLine: lineNo,
-          entryDepth: depthBefore,
-          calls: new Set(),
-        });
       }
     }
 
     if (active.length > 0 && !state.inBlockComment) {
-      collectCallNames(line, active[active.length - 1].calls);
+      const top = active[active.length - 1];
+      collectCallNames(line, top.calls);
+      if (top.kind === 'const' && lineNo > top.startLine) {
+        parseConstTableLine(line, top.tableEntries);
+      }
     }
 
+    const bDelta = updateBracketDelta(line, state);
     const delta = updateBraceDelta(line, state);
     depth = Math.max(0, depth + delta);
+    bracketDepth = Math.max(0, bracketDepth + bDelta);
 
     while (active.length > 0) {
       const top = active[active.length - 1];
-      if (lineNo > top.startLine && depth <= top.entryDepth) {
+      if (top.tracksBracket) {
+        if (lineNo > top.startLine && bracketDepth <= top.entryBracketDepth && depth <= top.entryDepth) {
+          finalizeTop(lineNo);
+        } else {
+          break;
+        }
+      } else if (lineNo > top.startLine && depth <= top.entryDepth) {
         finalizeTop(lineNo);
       } else if (lineNo === top.startLine && delta === 0 && (trimmed.endsWith(';') || trimmed.endsWith('{}'))) {
         finalizeTop(lineNo);
@@ -345,6 +602,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     if (nl === -1) break;
   }
 
+  flushPendingStatement();
   while (active.length > 0) {
     finalizeTop(lineNo);
   }
@@ -354,6 +612,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     lineCount: lineNo,
     imports,
     symbols,
+    ...(intentSummary ? { intentSummary } : {}),
   };
 }
 
@@ -435,6 +694,7 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
 export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIndexResult {
   const repoRoot = path.resolve(options.repoRoot);
   const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
+  const includeTests = options.includeTests !== false;
   const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot);
   const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
 
@@ -453,6 +713,7 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
     const local: string[] = [];
     collectSourceFiles(repoRoot, repoRootReal, abs, local, maxFiles - relFiles.length, visitedDirs);
     for (const f of local) {
+      if (!includeTests && TEST_FILE_RE.test(f)) continue;
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);
       relFiles.push(f);
@@ -499,6 +760,9 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
     const fileNuid = `ODIN-MOD-AST_${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
     const sealed = isSealedFile(relPath);
+    const modSummaryText = summary.intentSummary
+      ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
+      : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
     const boundary = sealed
       ? {
           state: 'sealed' as const,
@@ -513,7 +777,7 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
           state: 'open' as const,
           ...defaultPermsForBoundaryState('open'),
           clearance: 'public' as const,
-          summaryDigest: `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`,
+          summaryDigest: modSummaryText.slice(0, 220),
         };
 
     cards.push({
@@ -523,13 +787,19 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
       type: 'MOD',
       sig: 'MOD',
       tags: ['ast-ear', 'module'],
-      content: sealed ? 'Sealed module source.' : `Source module ${relPath} (${summary.lineCount} lines).`,
+      content: sealed
+        ? 'Sealed module source.'
+        : summary.intentSummary
+          ? `Source module ${relPath} (${summary.lineCount} lines).\nIntent: ${summary.intentSummary}`
+          : `Source module ${relPath} (${summary.lineCount} lines).`,
       fields: {
         file_path: relPath,
         line_count: summary.lineCount,
         start_line: 1,
         end_line: summary.lineCount,
         span: `${relPath}:1-${summary.lineCount}`,
+        summary: sealed ? 'Sealed module' : modSummaryText.slice(0, 400),
+        ...(!sealed && summary.intentSummary ? { intent: summary.intentSummary } : {}),
       },
       boundary,
       version: 1,
@@ -545,10 +815,26 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
 
     for (let s = 0; s < summary.symbols.length; s += 1) {
       const sym = summary.symbols[s];
+      if (!includeTests && sym.kind === 'test') continue;
       const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
       if (sym.exported && !exportedSymbolNuidByName.has(sym.name)) {
         exportedSymbolNuidByName.set(sym.name, symNuid);
       }
+      const symContentLines = sealed
+        ? ['Sealed symbol.']
+        : [
+            `${sym.kind} ${sym.name} at ${sym.span}`,
+            ...(sym.signature ? [`Signature: ${sym.signature}`] : []),
+            ...(sym.docSummary ? [`Summary: ${sym.docSummary}`] : []),
+            ...(sym.constTableSummary ? [`Entries: ${sym.constTableSummary}`] : []),
+          ];
+      const symSummaryText = sealed
+        ? 'Sealed symbol'
+        : sym.docSummary
+          ? `${sym.kind} ${sym.name}: ${sym.docSummary}`.slice(0, 400)
+          : sym.constTableSummary
+            ? `${sym.kind} ${sym.name} [${sym.constTableSummary}]`.slice(0, 400)
+            : `${sym.kind} ${sym.name} (${sym.span})`;
       cards.push({
         id: symNuid,
         nuid: symNuid,
@@ -557,7 +843,7 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
         sig: 'TEC',
         tags: ['ast-ear', sym.kind, ...(sym.exported ? ['exported'] : [])],
         parentPlaceNuid: fileNuid,
-        content: sealed ? 'Sealed symbol.' : `${sym.kind} ${sym.name} at ${sym.span}`,
+        content: symContentLines.join('\n'),
         fields: {
           file_path: relPath,
           symbol_name: sym.name,
@@ -566,6 +852,10 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
           start_line: sym.startLine,
           end_line: sym.endLine,
           span: sym.span,
+          summary: symSummaryText,
+          ...(!sealed && sym.docSummary ? { doc_summary: sym.docSummary } : {}),
+          ...(!sealed && sym.signature ? { signature: sym.signature } : {}),
+          ...(!sealed && sym.constTableSummary ? { const_table_summary: sym.constTableSummary } : {}),
         },
         boundary: sealed
           ? {
@@ -581,7 +871,7 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
               state: 'open',
               ...defaultPermsForBoundaryState('open'),
               clearance: 'public',
-              summaryDigest: `${sym.kind} ${sym.name} (${sym.span})`,
+              summaryDigest: symSummaryText.slice(0, 220),
             },
         version: 1,
       });
@@ -606,8 +896,10 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
     }
   }
 
-  // Second pass: resolve relative import edges and call/test edges
+  // Second pass: resolve deduplicated relative import/reexport edges, depends_on edges, and call/test edges
   let linkSeq = 0;
+  const seenImpKeys = new Set<string>();
+  const seenDepKeys = new Set<string>();
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
     const fileNuid = fileNuidByPath.get(file.relPath);
@@ -630,21 +922,44 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
       ];
       const hit = candidates.find((c) => fileNuidByPath.has(c));
       if (!hit) continue;
-      linkSeq += 1;
-      links.push({
-        id: `ast-imp-${linkSeq}`,
-        sourceNuid: fileNuid,
-        targetNuid: fileNuidByPath.get(hit)!,
-        relationshipType: imp.kind === 'reexport' ? 'reexports' : 'imports',
-        direction: 'forward',
-        axis: 'causal',
-        weightMilli: 800,
-        ...(sealedFile || isSealedFile(hit) ? { isSecret: true } : {}),
-      });
+      const tgtFileNuid = fileNuidByPath.get(hit)!;
+      if (tgtFileNuid === fileNuid) continue;
+      const relType = imp.kind === 'reexport' ? 'reexports' : 'imports';
+      const impKey = `${fileNuid}|${tgtFileNuid}|${relType}`;
+      if (!seenImpKeys.has(impKey)) {
+        seenImpKeys.add(impKey);
+        linkSeq += 1;
+        links.push({
+          id: `ast-imp-${linkSeq}`,
+          sourceNuid: fileNuid,
+          targetNuid: tgtFileNuid,
+          relationshipType: relType,
+          direction: 'forward',
+          axis: 'causal',
+          weightMilli: 800,
+          ...(sealedFile || isSealedFile(hit) ? { isSecret: true } : {}),
+        });
+      }
+      const depKey = `${fileNuid}|${tgtFileNuid}`;
+      if (!seenDepKeys.has(depKey)) {
+        seenDepKeys.add(depKey);
+        linkSeq += 1;
+        links.push({
+          id: `ast-dep-${linkSeq}`,
+          sourceNuid: fileNuid,
+          targetNuid: tgtFileNuid,
+          relationshipType: 'depends_on',
+          direction: 'forward',
+          axis: 'compositional',
+          weightMilli: 750,
+          ...(sealedFile || isSealedFile(hit) ? { isSecret: true } : {}),
+        });
+      }
     }
 
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
+      if (!includeTests && sym.kind === 'test') continue;
       const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {

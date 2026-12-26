@@ -224,19 +224,30 @@ export class CardBodyBlobStore {
     };
   }
 
-  public compact(): { compactedCount: number; fileBytes: number } {
+  public compact(options?: { readonly liveNuids?: ReadonlySet<string> }): {
+    compactedCount: number;
+    prunedCount: number;
+    fileBytes: number;
+  } {
     if (!fs.existsSync(this.filePath)) {
-      return { compactedCount: 0, fileBytes: 0 };
+      return { compactedCount: 0, prunedCount: 0, fileBytes: 0 };
     }
     const entries = Array.from(this.index.keys());
+    const liveNuids = options?.liveNuids;
     const tmpPath = `${this.filePath}.tmp`;
     const fdOut = fs.openSync(tmpPath, 'w');
     const nextIndex = new Map<string, BlobBodyMeta>();
     const nextHashes = new Map<string, string>();
     let cursor = 0;
+    let prunedCount = 0;
 
     try {
       for (const nuid of entries) {
+        if (liveNuids && !liveNuids.has(nuid)) {
+          this.lru.delete(nuid);
+          prunedCount += 1;
+          continue;
+        }
         const body = this.read(nuid);
         if (body === null) continue;
         const lineBuf = Buffer.from(`${JSON.stringify({ nuid, content: body })}\n`, 'utf8');
@@ -264,7 +275,7 @@ export class CardBodyBlobStore {
     }
     this.totalRecordsOnDisk = nextIndex.size;
     this.fileBytes = cursor;
-    return { compactedCount: nextIndex.size, fileBytes: cursor };
+    return { compactedCount: nextIndex.size, prunedCount, fileBytes: cursor };
   }
 }
 
