@@ -7,6 +7,13 @@ import type { ObserverRole } from '@workspace/core';
 
 export type McpToolProfile = 'full' | 'lite';
 
+export const READ_ONLY_SAFE_TOOLS: ReadonlySet<string> = new Set<string>([
+  'odin_huginn',
+  'odin_lorescript',
+  'odin_solver',
+  '_odin_ui_snapshot',
+]);
+
 export interface McpSecurityConfig {
   defaultObserver: string;
   maxRole: ObserverRole;

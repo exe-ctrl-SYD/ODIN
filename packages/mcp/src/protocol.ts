@@ -257,33 +257,89 @@ export interface OdinMcpProtocolRouter {
   setSessionRoots(sessionId: string, roots: ReadonlyArray<{ uri: string; name?: string }>): void;
 }
 
+const MAX_ROUTER_SESSIONS = 64;
+const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+
 interface SessionState {
   id: string;
   clientInfo?: { name?: string; version?: string };
   roots: ReadonlyArray<{ uri: string; name?: string }>;
   subscribedUris: Set<string>;
   cleanups: Set<() => void>;
+  lastActivityAt: number;
+}
+
+interface NotificationSinkEntry {
+  sink: (notification: JsonRpcNotification) => void;
+  sessionId?: string;
 }
 
 export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): OdinMcpProtocolRouter {
   const serverName = options.serverName ?? 'odin-cognition';
   const serverVersion = options.serverVersion ?? '1.0.0';
   const sessions = new Map<string, SessionState>();
-  const sinks = new Set<(notification: JsonRpcNotification) => void>();
+  const sinks = new Set<NotificationSinkEntry>();
+
+  const deleteSessionInternal = (sessionId: string): boolean => {
+    const s = sessions.get(sessionId);
+    if (!s) return false;
+    for (const fn of Array.from(s.cleanups)) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    s.cleanups.clear();
+    s.subscribedUris.clear();
+    sessions.delete(sessionId);
+    return true;
+  };
+
+  const pruneSessions = (keepId: string, now: number): void => {
+    for (const [k, st] of sessions.entries()) {
+      if (k !== keepId && now - st.lastActivityAt > SESSION_IDLE_TTL_MS) {
+        deleteSessionInternal(k);
+      }
+    }
+    while (sessions.size >= MAX_ROUTER_SESSIONS) {
+      let oldestId: string | null = null;
+      let oldestAt = Infinity;
+      for (const [k, st] of sessions.entries()) {
+        if (k === keepId) continue;
+        if (st.lastActivityAt < oldestAt) {
+          oldestAt = st.lastActivityAt;
+          oldestId = k;
+        }
+      }
+      if (!oldestId) break;
+      deleteSessionInternal(oldestId);
+    }
+  };
 
   const getOrCreateSession = (sessionId = 'default'): SessionState => {
+    const now = Date.now();
     let s = sessions.get(sessionId);
-    if (!s) {
-      s = { id: sessionId, roots: [], subscribedUris: new Set<string>(), cleanups: new Set<() => void>() };
-      sessions.set(sessionId, s);
+    if (s) {
+      s.lastActivityAt = now;
+      return s;
     }
+    pruneSessions(sessionId, now);
+    s = {
+      id: sessionId,
+      roots: [],
+      subscribedUris: new Set<string>(),
+      cleanups: new Set<() => void>(),
+      lastActivityAt: now,
+    };
+    sessions.set(sessionId, s);
     return s;
   };
 
   const broadcastNotification = (notification: JsonRpcNotification): void => {
-    for (const sink of sinks) {
+    for (const entry of sinks) {
       try {
-        sink(notification);
+        entry.sink(notification);
       } catch {
         // ignore broken sink
       }
@@ -298,11 +354,21 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
   };
 
   const notifyResourceUpdated = (uri: string): void => {
-    broadcastNotification({
+    const notification: JsonRpcNotification = {
       jsonrpc: '2.0',
       method: 'notifications/resources/updated',
       params: { uri },
-    });
+    };
+    for (const entry of sinks) {
+      if (!entry.sessionId) continue;
+      const st = sessions.get(entry.sessionId);
+      if (!st || !st.subscribedUris.has(uri)) continue;
+      try {
+        entry.sink(notification);
+      } catch {
+        // ignore broken sink
+      }
+    }
   };
 
   const makeCtx = (session: SessionState): McpRequestContext => ({
@@ -561,9 +627,10 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
     notifyToolsListChanged,
     notifyResourceUpdated,
     addNotificationSink(sink, sessionId) {
-      sinks.add(sink);
+      const entry: NotificationSinkEntry = sessionId ? { sink, sessionId } : { sink };
+      sinks.add(entry);
       const unsub = () => {
-        sinks.delete(sink);
+        sinks.delete(entry);
       };
       if (sessionId) {
         const s = getOrCreateSession(sessionId);
@@ -583,19 +650,7 @@ export function createMcpProtocolRouter(options: OdinMcpProtocolRouterOptions): 
       };
     },
     deleteSession(sessionId) {
-      const s = sessions.get(sessionId);
-      if (!s) return false;
-      for (const fn of Array.from(s.cleanups)) {
-        try {
-          fn();
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-      s.cleanups.clear();
-      s.subscribedUris.clear();
-      sessions.delete(sessionId);
-      return true;
+      return deleteSessionInternal(sessionId);
     },
     getSessionCount() {
       return sessions.size;
@@ -629,12 +684,15 @@ export function attachStdioTransport(
 
   const unsubscribe = router.addNotificationSink((notification) => {
     writePayload(notification);
-  });
+  }, sessionId);
 
   const rl = readline.createInterface({
     input,
     crlfDelay: Infinity,
   });
+
+  let queue: Promise<void> = Promise.resolve();
+  let cleaned = false;
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -651,27 +709,42 @@ export function attachStdioTransport(
       return;
     }
 
-    if (Array.isArray(parsed)) {
-      void Promise.all(parsed.map((item) => router.handleMessage(item, sessionId))).then((results) => {
-        const responses = results.filter((r): r is JsonRpcResponse => r !== null);
-        if (responses.length > 0) writePayload(responses);
+    queue = queue
+      .then(async () => {
+        if (Array.isArray(parsed)) {
+          const responses: JsonRpcResponse[] = [];
+          for (const item of parsed) {
+            const res = await router.handleMessage(item, sessionId);
+            if (res !== null) responses.push(res);
+          }
+          if (responses.length > 0) writePayload(responses);
+          return;
+        }
+        const res = await router.handleMessage(parsed, sessionId);
+        if (res !== null) writePayload(res);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[Odin MCP stdio] unhandled transport error: ${msg}\n`);
       });
-      return;
-    }
-
-    void router.handleMessage(parsed, sessionId).then((res) => {
-      if (res !== null) writePayload(res);
-    });
   });
 
   const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
     unsubscribe();
     rl.close();
     options.onClose?.();
   };
 
-  rl.on('close', cleanup);
-  return { close: cleanup };
+  rl.on('close', () => {
+    void queue.finally(() => cleanup());
+  });
+  return {
+    close: () => {
+      cleanup();
+    },
+  };
 }
 
 /**
@@ -682,7 +755,11 @@ export async function handleStreamableHttpMcp(
   req: IncomingMessage,
   res: ServerResponse,
   router: OdinMcpProtocolRouter,
-  options: { maxBodyBytes?: number; getExtraHeaders?: () => Record<string, string> } = {},
+  options: {
+    maxBodyBytes?: number;
+    resolvedSessionId?: string;
+    getExtraHeaders?: () => Record<string, string>;
+  } = {},
 ): Promise<void> {
   if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
     res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -692,9 +769,11 @@ export async function handleStreamableHttpMcp(
 
   const incomingSessionHeader = req.headers['mcp-session-id'];
   const sessionId =
-    typeof incomingSessionHeader === 'string' && incomingSessionHeader.trim()
-      ? incomingSessionHeader.trim()
-      : `http-${randomUUID()}`;
+    options.resolvedSessionId && options.resolvedSessionId.trim()
+      ? options.resolvedSessionId.trim()
+      : typeof incomingSessionHeader === 'string' && incomingSessionHeader.trim()
+        ? incomingSessionHeader.trim()
+        : `http-${randomUUID()}`;
   const extraHeaders = options.getExtraHeaders ? options.getExtraHeaders() : {};
 
   if (req.method === 'DELETE') {

@@ -1,6 +1,7 @@
 // @target: /packages/mcp/src/headlessSession.ts | @lang: typescript | @theory: Cognitive Architecture & Persistence
 // @intent: Provide a unified OdinMcpSession interface backed either by an isolated 96 MB headless Mimir vault session or Observatory's live Hlidskjalf runtime.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -223,6 +224,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   );
 
   let nuidSeq = 1;
+  let lastLexiconSaveHash = '';
+  let lastCortexSaveHash = '';
   let manifest: FractalWorkspaceManifest = {
     version: 1,
     id: wsPaths.id,
@@ -276,6 +279,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
     wsPaths = nextPaths;
     activeWorkspaceId = wsPaths.id;
+    lastLexiconSaveHash = '';
+    lastCortexSaveHash = '';
     crucible.rebindWorkspaceDir(wsPaths.dir);
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
@@ -421,12 +426,25 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     for (const card of world.cards.values()) {
       if (!card || card.deleted) continue;
       if (typeof card.content === 'string' && card.content.length >= blobStore.thresholdChars) {
-        blobStore.spill(card.nuid, card.content);
+        blobStore.spillIfChanged(card.nuid, card.content);
       }
     }
+    if (blobStore.getStats().staleEntries > 200) {
+      blobStore.compact();
+    }
     saveWorldVaultToDisk(wsPaths.vaultPath, world);
-    saveSituationalCortexSnapshot(wsPaths.cortexPath, situationalCortex.exportSnapshot());
-    saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, getDefaultYggdrasilLexicon().exportSnapshot());
+    const cortexSnap = situationalCortex.exportSnapshot();
+    const cortexHash = createHash('sha256').update(JSON.stringify(cortexSnap)).digest('hex');
+    if (cortexHash !== lastCortexSaveHash || !fs.existsSync(wsPaths.cortexPath)) {
+      saveSituationalCortexSnapshot(wsPaths.cortexPath, cortexSnap);
+      lastCortexSaveHash = cortexHash;
+    }
+    const lexSnap = getDefaultYggdrasilLexicon().exportSnapshot();
+    const lexHash = createHash('sha256').update(JSON.stringify(lexSnap)).digest('hex');
+    if (lexHash !== lastLexiconSaveHash || !fs.existsSync(wsPaths.lexiconPath)) {
+      saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, lexSnap);
+      lastLexiconSaveHash = lexHash;
+    }
     saveOrganControlState(organStatePath(), {
       echoCooling: echoCooling.getSnapshot(),
       behavioralControl: behavioralControlState,

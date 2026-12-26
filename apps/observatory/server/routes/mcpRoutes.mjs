@@ -1,6 +1,7 @@
 // @target: /apps/observatory/server/routes/mcpRoutes.mjs | @lang: javascript | @theory: Streamable HTTP MCP & Live Hlidskjalf Sync
 // @intent: Mount Odin's @workspace/mcp server directly onto Observatory's loopback HTTP server (/mcp) bound to the live rt.state vault session.
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -468,9 +469,9 @@ export async function handleMcpRoutes(req, res, url) {
   if (url.pathname !== '/mcp') return false;
   const rawSid = req.headers['mcp-session-id'];
   const sessionKey =
-    typeof rawSid === 'string' && rawSid.trim() ? rawSid.trim() : 'default-http';
+    typeof rawSid === 'string' && rawSid.trim() ? rawSid.trim() : `http-${randomUUID()}`;
   const mcpServer = getOrCreateObservatoryMcpServer(sessionKey);
-  await mcpServer.handleHttp(req, res);
+  await mcpServer.handleHttp(req, res, { resolvedSessionId: sessionKey });
   if (req.method === 'DELETE') {
     const entry = httpMcpSessions.get(sessionKey);
     if (entry) {
