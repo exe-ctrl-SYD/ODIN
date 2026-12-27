@@ -651,9 +651,18 @@ export function formatBreakerReceipt(input: FormatBreakerReceiptInput): string {
         }
       }
     }
+  } else if (plan.escalatedToMaster) {
+    lines.push(
+      `- [MAIN BUS] M0:master (${plan.allCircuits.length} circuit${plan.allCircuits.length === 1 ? '' : 's'})`,
+    );
   } else if (plan.selectedCircuits.length > 0) {
-    for (const c of plan.selectedCircuits) {
+    const shown = plan.selectedCircuits.slice(0, 8);
+    for (const c of shown) {
       lines.push(`- [PLAN] ${c.id} (${c.testFiles.length} test file${c.testFiles.length === 1 ? '' : 's'})`);
+    }
+    const remaining = plan.selectedCircuits.length - shown.length;
+    if (remaining > 0) {
+      lines.push(`- ... (+${remaining} more circuit${remaining === 1 ? '' : 's'})`);
     }
   } else if (plan.mode === 'NO_CHANGES') {
     lines.push('- [IDLE] no changedPaths supplied');
@@ -814,6 +823,15 @@ export function planBreakerBoard(
         reasons.add(`HUB_BLAST_RADIUS:${displayPath || owningMod.title}(${pct}%>${hubThresholdPct}%)`);
       }
     }
+  }
+
+  // Escalate when reached circuit fanout exceeds hubThresholdPct across a multi-circuit repo.
+  if (
+    graph.allCircuits.length >= 4 &&
+    selectedCircuitIds.size * 100 > graph.allCircuits.length * hubThresholdPct
+  ) {
+    const pct = Math.round((selectedCircuitIds.size * 100) / graph.allCircuits.length);
+    reasons.add(`HUB_BLAST_RADIUS:circuits(${pct}%>${hubThresholdPct}%)`);
   }
 
   const sortedReasons = Array.from(reasons).sort(compareCodeUnit);

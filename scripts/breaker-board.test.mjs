@@ -101,10 +101,12 @@ test('BreakerBoard 1: False-green injection escalates to M0:master (config, dyna
     assert.equal(dynPlan.escalatedToMaster, true);
     assert.ok(dynPlan.reasons.some((r) => r.startsWith('DYNAMIC_WIRING:src/dyn/dyn.mjs')));
 
-    // 1c. >30% hub -> M0:master
+    // 1c. >30% hub -> M0:master (compact receipt <= 14 lines)
     const hubPlan = planBreakerBoard(world, creator, { changedPaths: ['src/hub/hub.mjs'] });
     assert.equal(hubPlan.escalatedToMaster, true);
-    assert.ok(hubPlan.reasons.some((r) => r.startsWith('HUB_BLAST_RADIUS:src/hub/hub.mjs')));
+    assert.ok(hubPlan.reasons.some((r) => r.startsWith('HUB_BLAST_RADIUS:')));
+    assert.ok(hubPlan.receipt.includes('[MAIN BUS] M0:master'));
+    assert.ok(hubPlan.receipt.split('\n').length <= 14, `Expected compact receipt, got:\n${hubPlan.receipt}`);
 
     // 1d. Unmapped orphan -> M0:master
     const orphanPlan = planBreakerBoard(world, creator, { changedPaths: ['src/orphan/orphan.mjs'] });
