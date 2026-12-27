@@ -76,6 +76,7 @@ import {
 } from '../headlessSession';
 import { getWorldAdjacencyIndex } from './pantheonTools';
 import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
+import { isBreakerPlanAmbiguous, planBreakerBoard } from '../breakerBoard';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -229,16 +230,15 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
   const sharedBdi = new BdiAgentRuntime();
   let lastSleepChangeCursor: number | null = null;
 
-  // 8. ODIN_SOLVER — AC-3 CSP / WFC, Bayesian VoI, Trivet Blind nextBestClue, MCTS & CSR Influence Maps
+  // 8. ODIN_SOLVER — AC-3 CSP / WFC, Bayesian VoI, Trivet Blind nextBestClue, MCTS, CSR Influence Maps & Auto-Breaker Board
   const solverSchema = z.object({
     action: z
-      .enum(['csp_solve', 'bayes_voi', 'next_best_clue', 'mcts_search', 'influence_diffuse'])
-      .describe('Deterministic symbolic CPU co-processor: Bitset AC-3 CSP/WFC, Bayesian Belief Net & [TBD] Value-of-Information, Trivet Blind nextBestClue, MCTS lookahead, or CSR Graph Influence diffusion.'),
-    loreScriptSource: z.string().optional().describe('Optional @CONSTRAINT or @BAYES Rune block to compile and solve.'),
+      .enum(['csp_solve', 'bayes_voi', 'next_best_clue', 'mcts_search', 'influence_diffuse', 'breaker_plan'])
+      .describe('Symbolic co-processor: CSP, Bayes VoI, clue, MCTS, blast_radius, breaker_plan.'),
+    loreScriptSource: z.string().optional(),
     variables: z
       .array(z.object({ id: z.string(), domain: z.array(z.string()) }))
-      .optional()
-      .describe('CSP variables + string domains when solving structured JSON constraints.'),
+      .optional(),
     constraints: z
       .array(
         z.object({
@@ -263,8 +263,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       )
       .optional(),
     cspMode: z.enum(['propagate_only', 'solve_one', 'solve_wfc']).optional(),
-    queryTarget: z.string().optional().describe('Target Bayesian query variable, Trivet question, or seed card ref for influence_diffuse.'),
-    evidence: z.record(z.string()).optional().describe('Observed variable=state evidence map for Bayesian inference / VoI.'),
+    queryTarget: z.string().optional().describe('Query, question, or seed ref.'),
+    changedPaths: z.array(z.string()).optional(),
+    evidence: z.record(z.string()).optional(),
     channel: z.enum(['tbd_uncertainty', 'causal_risk', 'attention', 'blast_radius']).optional(),
     directionMode: z.enum(['forward', 'reverse', 'bidirectional']).optional(),
     iterations: z.number().int().min(1).max(256).optional(),
@@ -279,7 +280,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     name: 'odin_solver',
     title: 'Odin Solver — CSP/WFC, Bayesian VoI, Trivet Clue Picker & MCTS',
     description:
-      'Offload exact constraint solving (Bitset AC-3 & Wave Function Collapse), Bayesian inference & Value-of-Information [TBD] ranking, Trivet blind nextBestClue selection, MCTS lookahead, and CSR Influence Map diffusion out of LLM token space.',
+      'Deterministic CPU solvers: CSP/WFC, Bayes VoI, nextBestClue, MCTS, blast_radius diffusion, and read-only breaker_plan.',
     schema: solverSchema,
     readOnlyHint: true,
     organGroup: 'core',
@@ -290,6 +291,31 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       const world = session.getWorld();
       const worldId = session.getWorldId();
       const tbdCount = session.countVisibleTbds(eff.observer, eff.role);
+
+      if (args.action === 'breaker_plan') {
+        const changedPaths =
+          args.changedPaths && args.changedPaths.length > 0
+            ? args.changedPaths
+            : args.queryTarget
+              ? [args.queryTarget]
+              : [];
+        const planRes = planBreakerBoard(
+          world,
+          { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator },
+          { changedPaths, ...(args.limit !== undefined ? { limit: args.limit } : {}) },
+        );
+        if (isBreakerPlanAmbiguous(planRes)) {
+          return formatRefErrorToolResult(
+            { ok: false, error: 'ambiguous_ref', candidates: planRes.candidates },
+            planRes.ref,
+            { action: 'breaker_plan' },
+          );
+        }
+        return makeToolResult(planRes.receipt, {
+          ...planRes,
+          action: 'breaker_plan',
+        });
+      }
 
       if (args.action === 'csp_solve') {
         let problem: CspProblem | undefined;

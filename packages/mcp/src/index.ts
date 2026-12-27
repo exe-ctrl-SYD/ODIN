@@ -10,6 +10,7 @@ export * from './uiApp';
 export * from './resources';
 export * from './prompts';
 export * from './refResolver';
+export * from './breakerBoard';
 export * from './server';
 export {
   splitMarkdownByHeadings,

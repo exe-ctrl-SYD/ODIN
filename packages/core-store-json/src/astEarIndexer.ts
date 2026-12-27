@@ -43,7 +43,7 @@ export interface SourceFileAstSummary {
   readonly lineCount: number;
   readonly imports: readonly AstImportRecord[];
   readonly symbols: readonly AstSymbolRecord[];
-  readonly intentSummary?: string;
+  readonly intentSummary?: string; readonly isTestFile?: boolean; readonly dynamicSuspect?: boolean; readonly dynamicReasons?: readonly string[];
 }
 
 export interface AstCallEdge {
@@ -91,7 +91,7 @@ const EXCLUDED_FILES = new Set([
 ]);
 
 const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs))$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
 const REEXPORT_FROM_RE = /^\s*export\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
@@ -308,6 +308,138 @@ function clipDocSummary(raw: string, maxChars = DOC_SUMMARY_MAX_CHARS): string {
   return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
+function isIdentCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function skipWs(line: string, idx: number): number {
+  let i = idx;
+  while (i < line.length) {
+    const c = line.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 13) i += 1;
+    else break;
+  }
+  return i;
+}
+
+function matchWordAt(line: string, idx: number, word: string): boolean {
+  if (idx + word.length > line.length) return false;
+  if (line.slice(idx, idx + word.length) !== word) return false;
+  if (idx > 0) {
+    const prev = line.charCodeAt(idx - 1);
+    if (prev === 46 || isIdentCharCode(prev)) return false;
+  }
+  return true;
+}
+
+/**
+ * Single-pass, zero-backtracking scan for dynamic wiring constructs on one source line.
+ * Skips line comments, block comments, and string/template literals without mutating caller state.
+ */
+function scanLineDynamicWiring(
+  line: string,
+  inBlockCommentStart: boolean,
+  outReasons: Set<string>,
+): void {
+  let inBlock = inBlockCommentStart;
+  let quote = 0; // 0 = none, 34 = ", 39 = ', 96 = `
+  let i = 0;
+  while (i < line.length) {
+    const ch = line.charCodeAt(i);
+    const next = i + 1 < line.length ? line.charCodeAt(i + 1) : 0;
+
+    if (inBlock) {
+      if (ch === 42 && next === 47) {
+        inBlock = false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (quote !== 0) {
+      if (ch === 92) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = 0;
+      i += 1;
+      continue;
+    }
+
+    if (ch === 47 && next === 47) break;
+    if (ch === 47 && next === 42) {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === 105 && matchWordAt(line, i, 'import')) {
+      const ws = skipWs(line, i + 6);
+      if (ws < line.length && line.charCodeAt(ws) === 40) {
+        outReasons.add('dynamic_import');
+      }
+      i += 6;
+      continue;
+    }
+    if (ch === 114 && matchWordAt(line, i, 'require')) {
+      const ws = skipWs(line, i + 7);
+      if (ws < line.length && line.charCodeAt(ws) === 40) {
+        const argPos = skipWs(line, ws + 1);
+        if (argPos < line.length) {
+          const argCh = line.charCodeAt(argPos);
+          if (argCh !== 34 && argCh !== 39) {
+            outReasons.add('computed_require');
+          }
+        }
+      }
+      i += 7;
+      continue;
+    }
+    if (ch === 112 && matchWordAt(line, i, 'process.env')) {
+      const end = i + 11;
+      if (end >= line.length || !isIdentCharCode(line.charCodeAt(end))) {
+        outReasons.add('process_env');
+      }
+      i += 11;
+      continue;
+    }
+    if (ch === 101 && matchWordAt(line, i, 'eval')) {
+      const ws = skipWs(line, i + 4);
+      if (ws < line.length && line.charCodeAt(ws) === 40) {
+        outReasons.add('eval_or_function');
+      }
+      i += 4;
+      continue;
+    }
+    if (ch === 110 && matchWordAt(line, i, 'new')) {
+      const ws = skipWs(line, i + 3);
+      if (matchWordAt(line, ws, 'Function')) {
+        const pws = skipWs(line, ws + 8);
+        if (pws < line.length && line.charCodeAt(pws) === 40) {
+          outReasons.add('eval_or_function');
+        }
+      }
+      i += 3;
+      continue;
+    }
+
+    i += 1;
+  }
+}
+
 function updateBracketDelta(line: string, state: { inBlockComment: boolean }): number {
   return scanDelimiterDelta(line, state, '[', ']', false);
 }
@@ -366,6 +498,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   const normPath = normalizeRelPath(relPath);
   const imports: AstImportRecord[] = [];
   const symbols: AstSymbolRecord[] = [];
+  const dynamicReasonSet = new Set<string>();
   const state = { inBlockComment: false };
 
   let depth = 0;
@@ -700,6 +833,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
       }
     }
 
+    scanLineDynamicWiring(line, state.inBlockComment, dynamicReasonSet);
     const bDelta = updateBracketDelta(line, state);
     const delta = updateBraceDelta(line, state);
     depth = Math.max(0, depth + delta);
@@ -730,12 +864,17 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     finalizeTop(lineNo);
   }
 
+  const dynamicReasons = Array.from(dynamicReasonSet).sort(compareCodeUnit);
+  const isTestFile = TEST_FILE_RE.test(normPath);
+
   return {
     relPath: normPath,
     lineCount: lineNo,
     imports,
     symbols,
     ...(intentSummary ? { intentSummary } : {}),
+    ...(isTestFile ? { isTestFile: true } : {}),
+    ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
   };
 }
 
@@ -791,22 +930,28 @@ function collectSourceFiles(
 }
 
 function discoverDefaultIncludeRoots(repoRoot: string): string[] {
-  const roots: string[] = [];
+  const roots = new Set<string>();
   const packagesDir = path.join(repoRoot, 'packages');
   if (fs.existsSync(packagesDir)) {
     for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
       if (!entry.isDirectory()) continue;
       const srcDir = path.join(packagesDir, entry.name, 'src');
-      if (fs.existsSync(srcDir)) roots.push(`packages/${entry.name}/src`);
+      if (fs.existsSync(srcDir)) roots.add(`packages/${entry.name}/src`);
     }
   }
-  if (fs.existsSync(path.join(repoRoot, 'apps', 'observatory'))) {
-    roots.push('apps/observatory');
+  const appsDir = path.join(repoRoot, 'apps');
+  if (fs.existsSync(appsDir)) {
+    for (const entry of fs.readdirSync(appsDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
+      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name)) continue;
+      roots.add(`apps/${entry.name}`);
+    }
   }
-  if (fs.existsSync(path.join(repoRoot, 'scripts'))) {
-    roots.push('scripts');
+  for (const genericRoot of ['src', 'lib', 'scripts', 'tests', 'test']) {
+    if (fs.existsSync(path.join(repoRoot, genericRoot))) {
+      roots.add(genericRoot);
+    }
   }
-  return roots;
+  return Array.from(roots).sort(compareCodeUnit);
 }
 
 /**
@@ -903,13 +1048,20 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
           summaryDigest: modSummaryText.slice(0, 220),
         };
 
+    const modTags = [
+      'ast-ear',
+      'module',
+      ...(summary.isTestFile ? ['test-file'] : []),
+      ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
+    ];
+
     cards.push({
       id: fileNuid,
       nuid: fileNuid,
       title: relPath,
       type: 'MOD',
       sig: 'MOD',
-      tags: ['ast-ear', 'module'],
+      tags: modTags,
       content: sealed
         ? 'Sealed module source.'
         : summary.intentSummary
@@ -923,6 +1075,9 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
         span: `${relPath}:1-${summary.lineCount}`,
         summary: sealed ? 'Sealed module' : modSummaryText.slice(0, 400),
         ...(!sealed && summary.intentSummary ? { intent: summary.intentSummary } : {}),
+        ...(!sealed && summary.dynamicSuspect && summary.dynamicReasons
+          ? { dynamic_reasons: [...summary.dynamicReasons] }
+          : {}),
       },
       boundary,
       version: 1,
