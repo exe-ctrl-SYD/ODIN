@@ -5118,7 +5118,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 : null;
             const sourceNuid = targetCard?.nuid ?? fallbackSourceNuid;
             if (!sourceNuid) return [];
-            const subjectTitle = cw.title ?? targetCard?.title ?? cw.branchName;
+            const trimmedBranch = cw.branchName.trim();
+            const subjectTitle = cw.title ?? (trimmedBranch || targetCard?.title || cw.branchName);
             return [{
               sourceCardNuid: sourceNuid,
               subjectTitle,

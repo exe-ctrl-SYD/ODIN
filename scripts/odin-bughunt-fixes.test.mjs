@@ -281,3 +281,45 @@ test('BugHunt #5: extractUserProfileUpdates ignores third-person "is a man/woman
   assert.equal(firstPerson?.gender, 'man');
   assert.equal(firstPerson?.pronouns, 'he/him');
 });
+
+test('BugHunt #6: odin_valkyrie(tournament) preserves distinct candidateWrites branchName when title is omitted', async () => {
+  const { tmpDir, session } = makeTempSession();
+  const mcp = createOdinMcpServer(session);
+  try {
+    session.getWorld().cards.set('ODIN-MOD-TARGET_1', {
+      id: 'ODIN-MOD-TARGET_1',
+      nuid: 'ODIN-MOD-TARGET_1',
+      version: 1,
+      title: 'packages/mcp/src/gjallarhorn.ts',
+      sig: 'MOD',
+      type: 'MOD',
+      tags: ['ast-ear'],
+      content: 'Breaker board planner.',
+      fields: { file_path: 'packages/mcp/src/gjallarhorn.ts' },
+      boundary: { state: 'open', clearance: 'public' },
+    });
+    const res = await callTool(mcp, 1, 'odin_valkyrie', {
+      action: 'tournament',
+      background: false,
+      focalEntity: 'ODIN-MOD-TARGET_1',
+      goal: 'Pick best fanout reduction strategy',
+      candidateWrites: [
+        { branchName: 'split-observatory-server', summary: 'Split HTTP shell from testable routes' },
+        { branchName: 'function-level-slicing', summary: 'Slice intra-file exports in AST-Ear' },
+        { branchName: 'explicit-title-branch', title: 'Keep Strict Main Bus', summary: 'Retain strict hub escalation' },
+      ],
+    });
+    assert.equal(res.result.structuredContent.ok, true);
+    const ranked = res.result.structuredContent.tournament?.ranked ?? [];
+    const predicates = ranked.map((r) => r.hypothesis.predicate);
+    const claimTexts = ranked.map((r) => r.hypothesis.claimText);
+    assert.ok(predicates.includes('split_observatory_server'), `Missing split_observatory_server in ${JSON.stringify(predicates)}`);
+    assert.ok(predicates.includes('function_level_slicing'), `Missing function_level_slicing in ${JSON.stringify(predicates)}`);
+    assert.ok(predicates.includes('explicit_title_branch'), `Missing explicit_title_branch in ${JSON.stringify(predicates)}`);
+    assert.ok(claimTexts.includes('Split HTTP shell from testable routes'));
+    assert.ok(claimTexts.includes('Slice intra-file exports in AST-Ear'));
+    assert.ok(claimTexts.includes('Retain strict hub escalation'));
+  } finally {
+    cleanup(tmpDir, session);
+  }
+});
