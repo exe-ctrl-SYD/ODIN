@@ -75,6 +75,7 @@ import {
   type OdinMcpSession,
 } from '../headlessSession';
 import { getWorldAdjacencyIndex } from './pantheonTools';
+import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -603,7 +604,11 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             true,
           );
         }
-        const seedCard = session.findVisibleCardByRef(requestedSeed, eff.observer, eff.role);
+        const seedRes = session.resolveVisibleCardRefDetailed(requestedSeed, eff.observer, eff.role);
+        if (isRefAmbiguous(seedRes)) {
+          return formatRefErrorToolResult(seedRes, requestedSeed, { action: 'influence_diffuse' });
+        }
+        const seedCard = seedRes.ok ? seedRes.card : null;
         const forwardCsr = buildCsrFromWorld(world);
         const forwardSeedIdx = seedCard ? forwardCsr.nodeToId.get(seedCard.nuid) : undefined;
         if (!seedCard || forwardSeedIdx === undefined) {
@@ -1182,11 +1187,22 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             clearance !== 'hidden'
           );
         });
+      let resolvedSelectedNuids: string[] | undefined;
+      if (args.selectedNuids && args.selectedNuids.length > 0) {
+        resolvedSelectedNuids = [];
+        for (const rawRef of args.selectedNuids) {
+          const selRes = session.resolveVisibleCardRefDetailed(rawRef, eff.observer, eff.role);
+          if (isRefAmbiguous(selRes)) {
+            return formatRefErrorToolResult(selRes, rawRef, { action: args.action });
+          }
+          if (selRes.ok) resolvedSelectedNuids.push(selRes.card.nuid);
+        }
+      }
       let targetCards = visibleCards;
       if (visibleCards.length > 500) {
         const adj = getWorldAdjacencyIndex(world);
-        if (args.selectedNuids && args.selectedNuids.length > 0) {
-          const selSet = new Set(args.selectedNuids);
+        if (resolvedSelectedNuids && resolvedSelectedNuids.length > 0) {
+          const selSet = new Set(resolvedSelectedNuids);
           targetCards = visibleCards.filter((c) => selSet.has(c.nuid));
         } else {
           targetCards = [...visibleCards]
@@ -1239,7 +1255,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         links: visibleLinks,
         whispers,
         lexicon,
-        selectedNuids: args.selectedNuids,
+        selectedNuids: resolvedSelectedNuids,
         maxClusters: 6,
       });
       const organToggles = resolvePantheonOrganToggles(process.env);
@@ -1656,12 +1672,17 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (args.action === 'bdi_assert') {
         const agent = String(args.agentId ?? eff.observer).trim();
-        const card = args.subjectEntity
-          ? session.findVisibleCardByRef(args.subjectEntity, eff.observer, eff.role)
-          : null;
-        if (!card || !args.beliefKey) {
+        if (!args.subjectEntity || !args.beliefKey) {
           return makeToolResult('Provide visible "subjectEntity" and "beliefKey" for bdi_assert.', { ok: false, error: 'missing_bdi_args' }, true);
         }
+        const cardRes = session.resolveVisibleCardRefDetailed(args.subjectEntity, eff.observer, eff.role);
+        if (isRefFailure(cardRes)) {
+          return formatRefErrorToolResult(cardRes, args.subjectEntity, {
+            action: 'bdi_assert',
+            error: 'missing_bdi_args',
+          });
+        }
+        const card = cardRes.card;
         const entry = sharedBdi.assertBelief(agent, card.nuid, args.beliefKey, args.beliefValue ?? '[TBD]', {
           tick: world.tick,
           authority: 'believed',
