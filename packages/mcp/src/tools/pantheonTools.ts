@@ -3524,6 +3524,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'set_boundary') {
+        if (eff.role !== 'creator') {
+          return makeToolResult(
+            '[Heimdall Gate] Only creator role can mutate card boundaries.',
+            { ok: false, action: 'set_boundary', error: 'creator_only_boundary_mutation', role: eff.role },
+            true,
+          );
+        }
         const ref = String(args.nuid ?? args.title ?? '').trim();
         const cardRes = session.resolveVisibleCardRefDetailed(ref, eff.observer, eff.role);
         if (isKvasirRefFailure(cardRes)) {
@@ -3536,17 +3543,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!args.boundaryState) {
           return makeToolResult('Provide visible card ("nuid" or "title") and "boundaryState".', { ok: false, error: 'invalid_boundary_target' }, true);
         }
-        const raw = world.cards.get(card.nuid)!;
-        raw.boundary = {
-          ...(raw.boundary ?? {}),
+        const nextBoundary = {
+          ...(card.boundary ?? {}),
           state: args.boundaryState,
           clearance: args.clearance ?? (args.boundaryState === 'sealed' ? 'hidden' : 'public'),
         } as CoreNodeBoundary;
+        engine.commands.card.update({
+          worldId,
+          actor,
+          nuid: card.nuid,
+          batchId,
+          mode: 'creator',
+          patch: { boundary: nextBoundary },
+        });
+        session.reindexSemantics();
         session.persistVault();
         rpcCtx.notifyResourceUpdated(`odin://card/${card.nuid}/lid`);
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Boundary on "${raw.title}" (${raw.nuid}) -> state=${raw.boundary.state} clearance=${raw.boundary.clearance}`,
-          { ok: true, action: 'set_boundary', nuid: raw.nuid, boundary: raw.boundary },
+          `@RUNE_CONTEXT 1\n// Boundary on "${card.title}" (${card.nuid}) -> state=${nextBoundary.state} clearance=${nextBoundary.clearance} batchId="${batchId}"`,
+          { ok: true, action: 'set_boundary', nuid: card.nuid, boundary: nextBoundary, batchId },
         );
       }
 

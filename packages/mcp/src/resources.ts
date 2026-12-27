@@ -236,7 +236,13 @@ export function readOdinMcpResource(
     if (!card) return null;
     const bState = card.boundary?.state ?? 'open';
     const clearance = card.boundary?.clearance ?? 'public';
-    if (eff.role !== 'creator' && (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only')) {
+    if (
+      eff.role !== 'creator' &&
+      (bState === 'sealed' ||
+        bState === 'isolated' ||
+        clearance === 'author-only' ||
+        clearance === 'hidden')
+    ) {
       return null;
     }
     return {

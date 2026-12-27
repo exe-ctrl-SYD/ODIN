@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   createEngine,
@@ -180,8 +180,8 @@ test('R5 caps correlated same-voice restatements so repeated claims from one voi
 
 test('R5 tournament scoring and ledger are byte-identical across C and tr_TR.UTF-8 locales', () => {
   const childScript = `
-    import { createEngine, createInMemoryStore, getDefaultYggdrasilLexicon, resetDefaultYggdrasilLexicon } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/core/dist/index.js'))};
-    import { runHypothesisTournament } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/swarm/dist/index.js'))};
+    import { createEngine, createInMemoryStore, getDefaultYggdrasilLexicon, resetDefaultYggdrasilLexicon } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
+    import { runHypothesisTournament } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/swarm/dist/index.js')).href)};
     resetDefaultYggdrasilLexicon();
     const engine = createEngine({ store: createInMemoryStore({ default: {} }) });
     for (const c of [

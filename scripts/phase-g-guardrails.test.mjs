@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   createDualControlState,
@@ -261,7 +261,7 @@ test('G3: semantic_search and next_best_clue tie-breaks match across LANG=C and 
     import fs from 'node:fs';
     import os from 'node:os';
     import path from 'node:path';
-    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/mcp/dist/index.js'))};
+    import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/mcp/dist/index.js')).href)};
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-g3-'));
     const session = createHeadlessOdinSession({

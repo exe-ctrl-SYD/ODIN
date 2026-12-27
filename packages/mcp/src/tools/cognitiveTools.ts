@@ -1225,26 +1225,30 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         }
       }
       let targetCards = visibleCards;
-      if (visibleCards.length > 500) {
+      if (resolvedSelectedNuids && resolvedSelectedNuids.length > 0) {
+        const selSet = new Set(resolvedSelectedNuids);
+        targetCards = visibleCards.filter((c) => selSet.has(c.nuid));
+      } else if (visibleCards.length > 500) {
         const adj = getWorldAdjacencyIndex(world);
-        if (resolvedSelectedNuids && resolvedSelectedNuids.length > 0) {
-          const selSet = new Set(resolvedSelectedNuids);
-          targetCards = visibleCards.filter((c) => selSet.has(c.nuid));
-        } else {
-          targetCards = [...visibleCards]
-            .sort((a, b) => {
-              const da = (adj.out.get(a.nuid)?.length ?? 0) + (adj.inc.get(a.nuid)?.length ?? 0);
-              const db = (adj.out.get(b.nuid)?.length ?? 0) + (adj.inc.get(b.nuid)?.length ?? 0);
-              return db - da;
-            })
-            .slice(0, args.action === 'reconcile_canon' ? 400 : 200);
-        }
+        targetCards = [...visibleCards]
+          .sort((a, b) => {
+            const da = (adj.out.get(a.nuid)?.length ?? 0) + (adj.inc.get(a.nuid)?.length ?? 0);
+            const db = (adj.out.get(b.nuid)?.length ?? 0) + (adj.inc.get(b.nuid)?.length ?? 0);
+            return db !== da ? db - da : compareCodeUnit(a.nuid, b.nuid);
+          })
+          .slice(0, args.action === 'reconcile_canon' ? 400 : 200);
       }
       const targetSet = new Set(targetCards.map((c) => c.nuid));
       const visibleLinks = world.links.filter(
         (l) => (!l.isSecret || eff.role === 'creator') && targetSet.has(l.sourceNuid) && targetSet.has(l.targetNuid),
       );
-      const whispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+      const whispers = [...world.whispers.values()].filter(
+        (w) =>
+          !w.dismissed &&
+          (eff.actingForCreator ||
+            !w.targetNuid ||
+            Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))),
+      );
 
       if (args.action === 'reconcile_canon') {
         const report = reconcileCanon({

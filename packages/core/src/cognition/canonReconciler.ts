@@ -916,11 +916,19 @@ function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSig
       });
     }
 
-    // 3B. Retroactive SIG Upgrade (respects user lock, flip-flop hysteresis & margins)
-    const isCodeOrTechnicalCard =
-      (card.tags ?? []).some((t) => t === 'ast-ear' || t === 'module' || t === 'package') ||
+    // 3B. Retroactive SIG Upgrade (respects user lock, authoritative code/doc cards, flip-flop hysteresis & margins)
+    const isAuthoritativeCodeOrDocCard =
+      (card.tags ?? []).some(
+        (t) => t === 'ast-ear' || t === 'module' || t === 'package' || t === 'self-vault-auto',
+      ) ||
       typeof card.fields?.symbol_kind === 'string' ||
       typeof card.fields?.file_path === 'string' ||
+      curSig === 'MOD' ||
+      curSig === 'TEC' ||
+      curSig === 'DOC' ||
+      curSig === 'SYS';
+    const isCodeOrTechnicalCard =
+      isAuthoritativeCodeOrDocCard ||
       /\b(?:cause|policy|mapper|gateway|timeout|handler|service|system|module|protocol|schema|config|audit|memo)\b/i.test(
         `${card.title} ${bodyText}`,
       );
@@ -930,8 +938,27 @@ function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSig
     const blockedLegacyBleed =
       isCodeOrTechnicalCard &&
       !hasExplicitBioOrItemCue &&
-      (cls.sig === 'FLO' || cls.sig === 'FAU' || cls.sig === 'CRE' || cls.sig === 'ITM');
-    if (!sigLocked && !blockedLegacyBleed && cls.sig !== curSig && cls.sig !== 'CPT' && cls.confidence >= 0.72) {
+      (cls.sig === 'FLO' ||
+        cls.sig === 'FAU' ||
+        cls.sig === 'CRE' ||
+        cls.sig === 'ITM' ||
+        cls.sig === 'CHA' ||
+        cls.sig === 'LOC' ||
+        cls.sig === 'CHP' ||
+        cls.sig === 'LAN' ||
+        cls.sig === 'PER' ||
+        cls.sig === 'NPC' ||
+        cls.sig === 'MON' ||
+        cls.sig === 'SPE' ||
+        cls.sig === 'REL');
+    if (
+      !sigLocked &&
+      !isAuthoritativeCodeOrDocCard &&
+      !blockedLegacyBleed &&
+      cls.sig !== curSig &&
+      cls.sig !== 'CPT' &&
+      cls.confidence >= 0.72
+    ) {
       const { flipCount, prevSigs } = parseSigFlipHistory(card);
       const flipBlockedByHistory = flipCount >= RESIG_MAX_FLIPS_PER_CARD || prevSigs.has(cls.sig);
       const curScore = curAff?.score ?? 0;

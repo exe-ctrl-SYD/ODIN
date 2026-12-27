@@ -276,7 +276,15 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
     lastSemanticShadowEnabled = shadowEnabled;
     for (const c of world.cards.values()) {
-      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c)) continue;
+      if (
+        !c ||
+        c.deleted ||
+        c.nuid === ROOT_ANCHOR_NUID ||
+        isColdStorageCard(c) ||
+        isCardHeimdallBoundaryRestricted(world, c)
+      ) {
+        continue;
+      }
       if (
         !shadowEnabled &&
         (String(c.sig ?? '').toUpperCase() === 'SEX' ||

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   NEUTRAL_TEST_WORD_TABLES,
@@ -328,7 +328,7 @@ test('R6 Acceptance Matrix: Tests 1-19, 21, and 22 (idf_coverage vs conserved_sl
 
 test('R6 Acceptance Test 16: C vs tr_TR.UTF-8 dual-locale replay matches byte-for-byte', () => {
   const childScript = `
-    import { answerQuestionFromPassages, bindNarratorIdentity, checkPassageContradictions, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/core/dist/index.js'))};
+    import { answerQuestionFromPassages, bindNarratorIdentity, checkPassageContradictions, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
     const ps = [
       { passageId: 'P1', speaker: 'Elena', text: 'I am Elena. Beacon I was locked at 09:00.' },
       { passageId: 'P2', speaker: 'Victor', text: 'Beacon i was open at 09:00.' },
