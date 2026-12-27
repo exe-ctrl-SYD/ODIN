@@ -611,6 +611,10 @@ if (req.method === 'GET' && url.pathname === '/api/cold-storage') {
     const observer = String(url.searchParams.get('observer') ?? 'creator:odin');
     const role = String(url.searchParams.get('role') ?? 'creator');
     const actingForCreator = role === 'creator';
+    if (!actingForCreator) {
+      sendJson(res, 200, { ok: true, count: 0, hits: [] });
+      return true;
+    }
     const hits = searchColdStorageCards(world, q, Number.isFinite(limit) ? limit : 50).filter((hit) => {
       const card = world.cards.get(hit.nuid);
       return Boolean(
@@ -1486,7 +1490,11 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
 
   if (req.method === 'POST' && url.pathname === '/api/refinery/export-v2') {
     const body = await readJsonBody(req);
-    const episodes = Array.isArray(body?.episodes) ? body.episodes : [];
+    if (!Array.isArray(body?.episodes)) {
+      sendJson(res, 400, { ok: false, error: 'Invalid request: "episodes" must be an array.' });
+      return true;
+    }
+    const episodes = body.episodes;
     const exported = exportRefineryV2Dataset(episodes);
     const allRows = [...exported.trainRows, ...exported.devRows];
     const census = runRefinerySieveCensus(allRows, Number(body?.holdoutCount ?? 50));

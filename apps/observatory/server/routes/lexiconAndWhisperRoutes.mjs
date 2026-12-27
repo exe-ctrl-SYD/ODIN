@@ -787,7 +787,11 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/plan') {
     const role = body.role ?? 'creator';
     const extractWithTextacy = body.extractWithTextacy !== false;
     const worldCode = String(body.worldCode ?? 'ODIN').toUpperCase();
-    const creatorCode = String(body.creatorCode ?? 'SYD').toUpperCase();
+    const creatorCode = body.creatorCode === undefined ? 'SYD' : String(body.creatorCode).trim().toUpperCase();
+    if (!/^[A-Z]{2,8}$/.test(creatorCode)) {
+      sendJson(res, 400, { ok: false, error: 'Invalid creatorCode: must be 2-8 alphabetic characters.' });
+      return true;
+    }
     const files = Array.isArray(body.files) ? body.files : [];
 
     if (files.length === 0) {
@@ -1217,7 +1221,11 @@ if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
     const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
     const worldForLearn = rt.state.engine.store.getWorld('default');
     const contextProse = typeof body.contextProse === 'string' ? body.contextProse : '';
-    const inwardMentions = gatherInwardMentionsForTerm(worldForLearn, term, contextProse);
+    const inwardMentions = gatherInwardMentionsForTerm(worldForLearn, term, contextProse, {
+      observer,
+      role,
+      actingForCreator: role === 'creator',
+    });
     const learningFrozen = Boolean(rt.state.situationalCortex?.isFrozen?.());
     const learned = await learnUnknownConceptLoop(term, {
       contextProse: contextProse || undefined,

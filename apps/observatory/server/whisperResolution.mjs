@@ -237,7 +237,11 @@ export async function resolveSingleWhisperWithLm(whisperId, config) {
       const lex = getDefaultYggdrasilLexicon();
       const stageOnly = approvalMode !== 'auto-commit';
       const worldForInward = rt.state.engine.store.getWorld('default');
-      const inwardMentions = gatherInwardMentionsForTerm(worldForInward, parsed.term, parsed.contextProse || '');
+      const inwardMentions = gatherInwardMentionsForTerm(worldForInward, parsed.term, parsed.contextProse || '', {
+        observer,
+        role: 'creator',
+        actingForCreator: true,
+      });
       const learned = await learnUnknownConceptLoop(parsed.term, {
         contextProse: parsed.contextProse || undefined,
         inwardMentions,
@@ -343,7 +347,11 @@ export async function resolveSingleWhisperWithLm(whisperId, config) {
         observer: 'creator:odin',
         role: 'creator',
       });
-      const preInwardMentions = gatherInwardMentionsForTerm(world, card.title, '');
+      const preInwardMentions = gatherInwardMentionsForTerm(world, card.title, '', {
+        observer: 'creator:odin',
+        role: 'creator',
+        actingForCreator: true,
+      });
       const hasInwardMentionText = preInwardMentions.some((m) => String(m.snippet ?? '').trim().length >= 20);
       if (!evidencePack.hasSubstantiveEvidence && !hasInwardMentionText) {
         const cardRev = `${card.updatedAt ?? ''}:${card.version ?? 0}:${(card.content ?? '').length}`;
@@ -363,7 +371,11 @@ export async function resolveSingleWhisperWithLm(whisperId, config) {
         return { ok: false, transportError: false, whisperId, status: 'needs_evidence', error: errMsg };
       }
 
-      const inwardFieldMentions = gatherInwardMentionsForTerm(world, card.title, '');
+      const inwardFieldMentions = gatherInwardMentionsForTerm(world, card.title, '', {
+        observer: 'creator:odin',
+        role: 'creator',
+        actingForCreator: true,
+      });
       const seenPackNuids = new Set(evidencePack.sourceNuids ?? []);
       const extraMentionLines = [];
       for (const m of inwardFieldMentions) {

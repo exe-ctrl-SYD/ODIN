@@ -488,21 +488,16 @@ function main() {
       symbolCount = astRes.symbolCount;
 
       for (const card of astRes.cards) {
-        const tags = Array.isArray(card.tags) ? [...card.tags] : [];
-        if (!tags.includes(AUTO_TAG)) tags.push(AUTO_TAG);
+        if (!Array.isArray(card.tags)) card.tags = [];
+        if (!card.tags.includes(AUTO_TAG)) card.tags.push(AUTO_TAG);
         const summary =
           card.fields?.summary ||
           card.boundary?.summaryDigest ||
           String(card.content ?? '').slice(0, 180);
-        world.cards.set(card.nuid, {
-          ...card,
-          tags,
-          fields: {
-            ...(card.fields ?? {}),
-            summary: String(summary),
-          },
-        });
-        if (card.sig === 'MOD' && typeof card.fields?.file_path === 'string') {
+        if (!card.fields) card.fields = {};
+        card.fields.summary = String(summary);
+        world.cards.set(card.nuid, card);
+        if (card.sig === 'MOD' && typeof card.fields.file_path === 'string') {
           fileNuidByPath.set(card.fields.file_path, card.nuid);
         }
       }
@@ -510,6 +505,8 @@ function main() {
       for (const link of astRes.links) {
         world.links.push(link);
       }
+      astRes.cards.length = 0;
+      astRes.links.length = 0;
     }
 
     let attachedModules = 0;
@@ -625,25 +622,33 @@ function main() {
       for (const [nuid, card] of world.cards.entries()) {
         if (card && !card.deleted) validNuids.add(nuid);
       }
-      const seenLinkKeys = new Set();
-      const cleanLinks = [];
-      for (const link of world.links) {
+      const seenBySource = new Map();
+      let writeIdx = 0;
+      for (let i = 0; i < world.links.length; i += 1) {
+        const link = world.links[i];
         if (!link || !validNuids.has(link.sourceNuid) || !validNuids.has(link.targetNuid)) {
           danglingLinksDropped += 1;
           continue;
         }
-        const key = `${link.sourceNuid}|${link.targetNuid}|${link.relationshipType}`;
-        if (seenLinkKeys.has(key)) {
+        let byTarget = seenBySource.get(link.sourceNuid);
+        if (!byTarget) {
+          byTarget = new Map();
+          seenBySource.set(link.sourceNuid, byTarget);
+        }
+        let relSet = byTarget.get(link.targetNuid);
+        if (!relSet) {
+          relSet = new Set();
+          byTarget.set(link.targetNuid, relSet);
+        }
+        if (relSet.has(link.relationshipType)) {
           duplicateLinksDropped += 1;
           continue;
         }
-        seenLinkKeys.add(key);
-        cleanLinks.push(link);
+        relSet.add(link.relationshipType);
+        world.links[writeIdx] = link;
+        writeIdx += 1;
       }
-      world.links.length = 0;
-      for (const link of cleanLinks) {
-        world.links.push(link);
-      }
+      world.links.length = writeIdx;
     }
 
     // Spill large card bodies into CardBodyBlobStore without duplicate writes

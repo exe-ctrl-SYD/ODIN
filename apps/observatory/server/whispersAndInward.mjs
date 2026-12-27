@@ -3,6 +3,8 @@
 import {
   buildYmirLoreScriptDraft,
   discoverSynthesizableClusters,
+  filterCardForObserver,
+  filterMemoriesForObserver,
   formatConceptId,
   getDefaultYggdrasilLexicon,
   isCardHeimdallBoundaryRestricted,
@@ -530,7 +532,13 @@ export function collectIncidentRelationStrings(world, adjMap, card, maxRels = 6,
   return rels;
 }
 
-export function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
+export function gatherInwardMentionsForTerm(
+  world,
+  rawTerm,
+  extraContext = '',
+  { observer = 'external:inward', role = 'external', actingForCreator } = {},
+) {
+  const isCreator = role === 'creator' && actingForCreator !== false;
   const termLow = String(rawTerm ?? '').trim().toLowerCase();
   const termNorm = normalizeLookupPhrase(rawTerm);
   if (!termLow && !termNorm) return [];
@@ -548,14 +556,31 @@ export function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
 
   for (const card of world.cards.values()) {
     if (!card || card.deleted || card.nuid === ROOT_ANCHOR_NUID) continue;
-    const titleLow = String(card.title ?? '').toLowerCase();
-    const titleNorm = normalizeLookupPhrase(card.title);
-    const contentStr = String(card.content ?? '');
+    if (!isCreator) {
+      const bState = card.boundary?.state ?? 'open';
+      const clearance = card.boundary?.clearance ?? 'public';
+      if (
+        bState === 'sealed' ||
+        bState === 'isolated' ||
+        clearance === 'author-only' ||
+        clearance === 'hidden' ||
+        isCardHeimdallBoundaryRestricted(world, card)
+      ) {
+        continue;
+      }
+    }
+    const visCard = world.settings
+      ? filterCardForObserver(world, card, { observer, role, actingForCreator: isCreator })
+      : card;
+    if (!visCard || visCard.deleted) continue;
+    const titleLow = String(visCard.title ?? '').toLowerCase();
+    const titleNorm = normalizeLookupPhrase(visCard.title);
+    const contentStr = String(visCard.content ?? '');
     const contentLow = contentStr.toLowerCase();
-    const fieldAliases = typeof card.fields?.aliases === 'string'
-      ? card.fields.aliases.split('|').map((a) => a.trim()).filter(Boolean)
+    const fieldAliases = typeof visCard.fields?.aliases === 'string'
+      ? visCard.fields.aliases.split('|').map((a) => a.trim()).filter(Boolean)
       : [];
-    const cardAliases = Array.isArray(card.aliases) ? [...card.aliases, ...fieldAliases] : fieldAliases;
+    const cardAliases = Array.isArray(visCard.aliases) ? [...visCard.aliases, ...fieldAliases] : fieldAliases;
     const exactAliasHit = cardAliases.some((a) => {
       const aNorm = normalizeLookupPhrase(a);
       return aNorm === termNorm || String(a).trim().toLowerCase() === termLow;
@@ -566,8 +591,8 @@ export function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
       termMatches(contentLow) ||
       cardAliases.some((a) => termMatches(String(a).toLowerCase()));
     if (!exactTitleHit && !exactAliasHit && !partialHit) continue;
-    if (exactTitleHit || exactAliasHit) exactCardHits.push({ card, contentStr, cardAliases });
-    else proseCardHits.push({ card, contentStr, cardAliases });
+    if (exactTitleHit || exactAliasHit) exactCardHits.push({ card: visCard, contentStr, cardAliases });
+    else proseCardHits.push({ card: visCard, contentStr, cardAliases });
   }
 
   const mentions = [];
@@ -580,12 +605,17 @@ export function gatherInwardMentionsForTerm(world, rawTerm, extraContext = '') {
       sourceId: hit.card.nuid,
       title: hit.card.title,
       snippet: hit.contentStr.replace(/\s+/g, ' ').trim().slice(0, 220),
-      relations: collectIncidentRelationStrings(world, adjMap, hit.card, 6),
+      relations: collectIncidentRelationStrings(world, adjMap, hit.card, 6, { actingForCreator: isCreator }),
       aliases: hit.cardAliases,
     });
   }
 
-  for (const mem of world.memories ?? []) {
+  const visibleMemories = isCreator
+    ? (world.memories ?? [])
+    : world.settings
+      ? filterMemoriesForObserver(world, { observer, role, actingForCreator: false })
+      : (world.memories ?? []).filter((m) => m && m.visibility !== 'author-only' && m.visibility !== 'hidden');
+  for (const mem of visibleMemories) {
     if (mentions.length >= 8) break;
     const text = String(mem.summary ?? mem.content ?? '');
     if (!termMatches(text.toLowerCase())) continue;
@@ -685,7 +715,11 @@ export function lookupVaultAndConceptInward(world, phrase, { message = '', obser
     const prof = lex.lookupWordProfile(tLemma, { contextText: message || cleanPhrase });
     if (prof) synsets.push(prof);
   }
-  const inwardMentions = gatherInwardMentionsForTerm(world, cleanPhrase, '');
+  const inwardMentions = gatherInwardMentionsForTerm(world, cleanPhrase, '', {
+    observer,
+    role,
+    actingForCreator: role === 'creator',
+  });
   return { cards, synsets, inwardMentions };
 }
 

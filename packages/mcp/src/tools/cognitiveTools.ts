@@ -1377,6 +1377,13 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
 
       if (args.action === 'ymir_status') {
+        if (eff.role !== 'creator') {
+          return makeToolResult(
+            '[Heimdall Gate] odin_cortex action "ymir_status" requires creator clearance.',
+            { ok: false, error: 'creator_required', action: 'ymir_status' },
+            true,
+          );
+        }
         const ymir = session.getYmirOrgan();
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}`,

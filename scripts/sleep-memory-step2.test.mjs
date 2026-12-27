@@ -161,19 +161,22 @@ test('Step 2.3 & Gate: Seeded 350-card + 70-whisper sleep cycle preserves exact 
   console.log(`  [Step 2 Sleep Benchmark] 350 cards / 70 whispers | heapUsed=${heapUsedMB} MB | rss=${rssMB} MB | sleep=${sleepMs}ms`);
 });
 
-test('Step 2.5: Observatory sleep status sets default heapGuardMb <= 78 MB', async () => {
+test('Step 2.5: Observatory sleep status sets default heapGuardMb scaled to V8 heap limit', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-step2-guard-'));
   process.env.ODIN_NO_LISTEN = '1';
   process.env.ODIN_DATA_DIR = tmpDir;
   try {
     const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+    const { DEFAULT_SLEEP_HEAP_GUARD_MB, V8_HEAP_LIMIT_MB } = await import('../apps/observatory/server/runtimeState.mjs');
     resetIngestSession();
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
       const port = server.address().port;
       const status = await fetch(`http://127.0.0.1:${port}/api/sleep-cycle/status`).then((r) => r.json());
       const guardMb = Number(status?.status?.caps?.heapGuardMb ?? 0);
-      assert.ok(guardMb >= 72 && guardMb <= 78, `Expected 72 <= heapGuardMb <= 78, got ${guardMb}`);
+      const expectedGuardMb = Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.78));
+      assert.equal(guardMb, DEFAULT_SLEEP_HEAP_GUARD_MB);
+      assert.equal(guardMb, expectedGuardMb, `Expected heapGuardMb == ${expectedGuardMb}, got ${guardMb}`);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

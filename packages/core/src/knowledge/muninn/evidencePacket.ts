@@ -203,8 +203,12 @@ export function buildEvidencePacket(
   const visibleCardByNuid = new Map<string, CoreCardRecord>();
   const queryLows = queryEntities.map((q) => q.trim().toLowerCase()).filter(Boolean);
 
+  const isCreatorObserver = obsCtx.role === 'creator' && obsCtx.actingForCreator !== false;
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
+    if (!isCreatorObserver && String(card.fields?.cold_storage ?? '').trim().toLowerCase() === 'true') {
+      continue;
+    }
     const vis = filterCardForObserver(world, card, obsCtx);
     if (!vis) continue;
     visibleCardByNuid.set(vis.nuid, vis);

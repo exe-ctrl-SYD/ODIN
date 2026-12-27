@@ -437,7 +437,7 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
       if (l.isSecret && !actingForCreator) return false;
       return l.sourceNuid === card.nuid || l.targetNuid === card.nuid;
     });
-    const changes = rt.state.engine.queries.changes
+    const rawChanges = rt.state.engine.queries.changes
       .list({
         nuid: card.nuid,
         includeUndone: true,
@@ -447,6 +447,27 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
       })
       .slice(-15)
       .reverse();
+    const changes = !world.settings.shadowEnabled
+      ? rawChanges.map((entry) => {
+          const scrubbedFieldDiffs = Array.isArray(entry.fieldDiffs)
+            ? entry.fieldDiffs
+                .filter((fd) => {
+                  const key = String(fd?.field ?? '');
+                  return !(/^(?:sex|shadow)_/i.test(key) || isShadowField(key, card));
+                })
+                .map((fd) => ({
+                  ...fd,
+                  ...(typeof fd.before === 'string' ? { before: stripShadowLinesFromPreview(fd.before) } : {}),
+                  ...(typeof fd.after === 'string' ? { after: stripShadowLinesFromPreview(fd.after) } : {}),
+                }))
+            : entry.fieldDiffs;
+          return {
+            ...entry,
+            ...(typeof entry.summary === 'string' ? { summary: stripShadowLinesFromPreview(entry.summary) } : {}),
+            fieldDiffs: scrubbedFieldDiffs,
+          };
+        })
+      : rawChanges;
     const cardTemplate = (card.templateId ? getTemplateById(card.templateId) : undefined) ?? getDefaultTemplateForSig(card.sig);
     const templateValidation = validateCardFieldsAgainstTemplate(card, {
       shadowEnabled: Boolean(world.settings.shadowEnabled),
