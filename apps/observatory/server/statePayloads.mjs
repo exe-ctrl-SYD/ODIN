@@ -9,6 +9,8 @@ import {
   DEFAULT_TAG_BEHAVIOR_REGISTRY,
   getCategoryForSig,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
+  stripShadowBoxText,
   unifyAttentionAndRspParameters,
   verifyJournalHashChain,
 } from '../../../packages/core/dist/index.js';
@@ -86,28 +88,14 @@ export const STATE_SUMMARY_PROPOSAL_CAP = 60;
 export const STATE_SUMMARY_RAW_TEXT_CAP = 8192;
 
 export function stripShadowLinesFromPreview(rawText) {
-  const noBlocks = String(rawText ?? '').replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '');
-  const lines = [];
-  let pos = 0;
-  while (pos <= noBlocks.length) {
-    const nl = noBlocks.indexOf('\n', pos);
-    const line = nl >= 0 ? noBlocks.slice(pos, nl) : noBlocks.slice(pos);
-    if (!/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line)) {
-      lines.push(line);
-    }
-    if (nl < 0) break;
-    pos = nl + 1;
-  }
-  return lines.join('\n').trim();
+  return stripShadowBoxText(String(rawText ?? ''));
 }
 
 export function formatStateCardSummary(c, activeDomainPack, previewMax = 240, options = {}) {
   const resolvedPack = c.fields?.domain_pack === 'science' || c.fields?.domain_pack === 'world'
     ? c.fields.domain_pack
     : activeDomainPack;
-  const shouldMaskShadow =
-    options?.maskShadow === true ||
-    (options?.role !== undefined && options.role !== 'creator' && !options.shadowEnabled);
+  const shouldMaskShadow = options?.maskShadow === true || options?.shadowEnabled === false;
   const rawPreview = String(c.content ?? '');
   const contentPreview = (shouldMaskShadow ? stripShadowLinesFromPreview(rawPreview) : rawPreview).slice(0, previewMax);
   return {
@@ -141,7 +129,8 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       bState === 'sealed' ||
       bState === 'isolated' ||
       clearance === 'author-only' ||
-      clearance === 'hidden'
+      clearance === 'hidden' ||
+      isCardHeimdallBoundaryRestricted(world, c)
     );
   };
   let focalVisible = rt.state.engine.queries.card.get({
@@ -332,6 +321,16 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
   const heapPct = heapCapMB > 0 ? Math.min(100, Math.round((heapUsedMB / heapCapMB) * 100)) : 0;
   const heapTier = heapPct >= 90 ? 'critical' : heapPct >= 80 ? 'warn' : 'safe';
 
+  const allActiveWhispers = getActiveParsedWhispers();
+  const visibleWhispers = actingForCreator
+    ? allActiveWhispers.slice(0, 100)
+    : allActiveWhispers
+        .filter((w) => {
+          if (w?.source === 'ymir' || w?.kind === 'ymir_proposal') return false;
+          return !w?.targetNuid || visibleNuidSet.has(w.targetNuid);
+        })
+        .slice(0, 100);
+
   return {
     activeWorkspace: {
       id: rt.activeWorkspaceId,
@@ -344,8 +343,8 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
     scenario: {
       id: 'vault',
       label: rt.activeWorkspaceManifest.name || 'Odin Personal Cognitive Vault',
-      focalNuid,
-      focalTitle: focalRaw?.title ?? 'Odin Core',
+      focalNuid: actingForCreator ? focalNuid : (focalVisible?.nuid ?? null),
+      focalTitle: (actingForCreator ? focalRaw : focalVisible)?.title ?? 'Odin Core',
       secretField: '',
     },
     vaultStatus,
@@ -385,7 +384,7 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       role,
       allowed: ctx.allowed,
       secretVisible: authorClearance,
-      hiddenFieldKeysCount,
+      hiddenFieldKeysCount: actingForCreator ? hiddenFieldKeysCount : 0,
       sealedNodeCount,
       focalFields: focalVisible?.fields ?? {},
       loreContextText:
@@ -401,10 +400,12 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
     linksTruncated,
     totalTbdFrontier: tbdFrontierAll.length,
     tbdFrontierTruncated,
-    rawTextTruncated: !fullDump && rt.state.rawText.length > STATE_SUMMARY_RAW_TEXT_CAP,
+    rawTextTruncated: actingForCreator ? (!fullDump && rt.state.rawText.length > STATE_SUMMARY_RAW_TEXT_CAP) : false,
     focalCard,
-    rawText: fullDump ? rt.state.rawText : rt.state.rawText.slice(0, STATE_SUMMARY_RAW_TEXT_CAP),
-    textacy: rt.state.textacy
+    rawText: actingForCreator
+      ? (fullDump ? rt.state.rawText : rt.state.rawText.slice(0, STATE_SUMMARY_RAW_TEXT_CAP))
+      : '',
+    textacy: actingForCreator && rt.state.textacy
       ? {
         sentenceCount: rt.state.textacy.sentenceCount,
         ingestion: rt.state.textacy.ingestion ?? null,
@@ -416,7 +417,7 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       : null,
     compression: rt.state.compression,
     sigDistribution,
-    swarm: rt.state.lastSwarm
+    swarm: actingForCreator && rt.state.lastSwarm
       ? {
         mainCanonHashBefore: rt.state.lastSwarm.mainCanonHashBefore,
         mainCanonHashAfter: rt.state.lastSwarm.mainCanonHashAfter,
@@ -426,39 +427,37 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
         branches,
       }
       : null,
-    lastCherryPick: rt.state.lastCherryPick,
-    lastFork: rt.state.lastFork,
-    mergedBatches: rt.state.mergedBatches,
-    lastSynthesis: rt.state.lastSynthesis,
+    lastCherryPick: actingForCreator ? rt.state.lastCherryPick : null,
+    lastFork: actingForCreator ? rt.state.lastFork : null,
+    mergedBatches: actingForCreator ? rt.state.mergedBatches : [],
+    lastSynthesis: actingForCreator ? rt.state.lastSynthesis : null,
     cards,
     links,
-    proposals,
+    proposals: actingForCreator ? proposals : [],
     tbdFrontier,
     changes,
-    yggdrasilHistory: rt.state.yggdrasilHistory.slice(0, 20).map((h) =>
-      fullDump
-        ? h
-        : {
-          ...h,
-          importedCount: Array.isArray(h?.importedNuids) ? h.importedNuids.length : (h?.importedCount ?? 0),
-          importedNuids: Array.isArray(h?.importedNuids) ? h.importedNuids.slice(0, 25) : [],
-        },
-    ),
-    lastYggdrasilPlan: rt.state.lastYggdrasilPlan,
+    yggdrasilHistory: actingForCreator
+      ? rt.state.yggdrasilHistory.slice(0, 20).map((h) =>
+        fullDump
+          ? h
+          : {
+            ...h,
+            importedCount: Array.isArray(h?.importedNuids) ? h.importedNuids.length : (h?.importedCount ?? 0),
+            importedNuids: Array.isArray(h?.importedNuids) ? h.importedNuids.slice(0, 25) : [],
+          },
+      )
+      : [],
+    lastYggdrasilPlan: actingForCreator ? rt.state.lastYggdrasilPlan : null,
     lastSelfTest: rt.state.lastSelfTest,
     trainingTrajectoryCount: rt.state.trainingTrajectories.length,
     lastGraphWalk: rt.state.lastGraphWalk,
     lastBenchmark: rt.state.lastBenchmark,
     lastGraphWalkView: rt.state.lastGraphWalkView,
     lastNornLearningRun: rt.state.lastNornLearningRun,
-    pipelineTrace: rt.state.pipelineTrace.slice(0, 40),
+    pipelineTrace: actingForCreator ? rt.state.pipelineTrace.slice(0, 40) : [],
     errorCounts: errorStore.counts(),
-    recentErrors: errorStore.list().slice(0, 20),
-    whispers: actingForCreator
-      ? getActiveParsedWhispers().slice(0, 100)
-      : getActiveParsedWhispers()
-        .filter((w) => !w?.targetNuid || visibleNuidSet.has(w.targetNuid))
-        .slice(0, 100),
+    recentErrors: actingForCreator ? errorStore.list().slice(0, 20) : [],
+    whispers: visibleWhispers,
     whisperRunner: actingForCreator
       ? getWhisperRunnerStatus()
       : (() => {
@@ -486,81 +485,83 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       }))
       : [],
     availableSigs: AVAILABLE_SIGS,
-    cognitiveOrgans: (() => {
-      const ySnap = rt.state.ymirOrgan.getStateSnapshot();
-      const yOverlay = rt.state.ymirOrgan.getVersionedOverlay();
-      const calSnap = rt.state.ymirCalibrationTally.getSnapshot();
-      const calDrive = rt.state.ymirCalibrationTally.computeCalibrationGapDrive();
-      const cortexTelemetry = rt.state.situationalCortex.getTelemetry();
-      return {
-        ymir: {
-          ...ySnap,
-          overlayCounts: {
-            pending: yOverlay.filter((e) => e.approvalState === 'pending').length,
-            approved: yOverlay.filter((e) => e.approvalState === 'approved').length,
-            dismissed: yOverlay.filter((e) => e.approvalState === 'dismissed').length,
+    cognitiveOrgans: actingForCreator
+      ? (() => {
+        const ySnap = rt.state.ymirOrgan.getStateSnapshot();
+        const yOverlay = rt.state.ymirOrgan.getVersionedOverlay();
+        const calSnap = rt.state.ymirCalibrationTally.getSnapshot();
+        const calDrive = rt.state.ymirCalibrationTally.computeCalibrationGapDrive();
+        const cortexTelemetry = rt.state.situationalCortex.getTelemetry();
+        return {
+          ymir: {
+            ...ySnap,
+            overlayCounts: {
+              pending: yOverlay.filter((e) => e.approvalState === 'pending').length,
+              approved: yOverlay.filter((e) => e.approvalState === 'approved').length,
+              dismissed: yOverlay.filter((e) => e.approvalState === 'dismissed').length,
+            },
+            lessonCount: rt.state.ymirOrgan.getLessonDiary().length,
+            thoughtCount: rt.state.ymirOrgan.getThoughtLog().length,
+            replayHash: rt.state.ymirOrgan.computeReplayHash(),
+            calibration: {
+              totalSamples: calSnap.totalSamples,
+              brierMilli: calSnap.brierMilli,
+              eceMilli: calSnap.eceMilli,
+              gapDriveMilli: calDrive.intensityMilli,
+              traceReason: calDrive.traceReason,
+              overconfidentTier: calDrive.overconfidentTier,
+            },
           },
-          lessonCount: rt.state.ymirOrgan.getLessonDiary().length,
-          thoughtCount: rt.state.ymirOrgan.getThoughtLog().length,
-          replayHash: rt.state.ymirOrgan.computeReplayHash(),
-          calibration: {
-            totalSamples: calSnap.totalSamples,
-            brierMilli: calSnap.brierMilli,
-            eceMilli: calSnap.eceMilli,
-            gapDriveMilli: calDrive.intensityMilli,
-            traceReason: calDrive.traceReason,
-            overconfidentTier: calDrive.overconfidentTier,
+          cortex: {
+            ...cortexTelemetry,
+            auditDiskLines: activePaths.cortexAuditPath ? countNonEmptyLinesFast(activePaths.cortexAuditPath) : 0,
           },
-        },
-        cortex: {
-          ...cortexTelemetry,
-          auditDiskLines: activePaths.cortexAuditPath ? countNonEmptyLinesFast(activePaths.cortexAuditPath) : 0,
-        },
-        rsp: {
-          stressMilli: rt.state.heartbeat?.lastRspStressMilli ?? 0,
-          dominantTag: rt.state.heartbeat?.lastRspDominantTag ?? 'neutral',
-          focalNuid: rt.state.heartbeat?.lastFocalNuid ?? focalNuid,
-        },
-        promiseBook: {
-          maxWantShareMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxWantShareMilli,
-          proposalBudget: DEFAULT_IMMUTABLE_PROMISE_BOOK.proposalBudget,
-          maxHabitStepMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxHabitStepMilli,
-          fitCapMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.fitCapMilli,
-          fitStepMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.fitStepMilli,
-          hebbCeilingMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.hebbCeilingMilli,
-          maxSprouts: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxSprouts,
-          maxContexts: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxContexts,
-          maxFitEntries: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxFitEntries,
-          forbidCanonDirectWrite: DEFAULT_IMMUTABLE_PROMISE_BOOK.forbidCanonDirectWrite,
-          forbidWeightMilliMutation: DEFAULT_IMMUTABLE_PROMISE_BOOK.forbidWeightMilliMutation,
-        },
-        sleepImmuneGate: {
-          quarantineModelArtifacts: true,
-          separateSleepRevisions: true,
-          domainPack: activeDomainPack,
-          lexiconMode: rt.activeWorkspaceManifest.lexiconMode ?? 'seeded-9pos',
-        },
-        appliedDirectives: rt.state.ymirAppliedDirectives ?? [],
-        effectiveDirectives: getEffectiveYmirDirectives(),
-        habitOverlay: {
-          conceptCount: rt.state.conceptHabitOverlay?.getKeys?.().length ?? 0,
-          snapshotHash: rt.state.conceptHabitOverlay?.snapshotHash?.() ?? '00000000',
-          logCount: rt.state.conceptHabitOverlay?.getWeightChangeLog?.().length ?? 0,
-        },
-        extrapolation: rt.state.extrapolationLedger?.getStats?.() ?? { open: 0, confirmed: 0, refuted: 0, total: 0 },
-        episodicDecay: rt.state.lastEpisodicDecayReport,
-        runeDescent: rt.state.lastRuneDescentReport,
-        salienceAttention: unifyAttentionAndRspParameters({
-          ambientEnergyMilli: Math.max(200, 650 - Math.trunc((rt.state.heartbeat?.lastRspStressMilli ?? 0) / 4)),
-          dropThresholdMilli: getEffectiveYmirDirectives().rumorTbdSinkMilli ?? 350,
-          overlayDeltaMilli: 0,
-        }),
-        tagBehaviors: {
-          count: DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags().length,
-          tags: DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags(),
-        },
-      };
-    })(),
+          rsp: {
+            stressMilli: rt.state.heartbeat?.lastRspStressMilli ?? 0,
+            dominantTag: rt.state.heartbeat?.lastRspDominantTag ?? 'neutral',
+            focalNuid: rt.state.heartbeat?.lastFocalNuid ?? focalNuid,
+          },
+          promiseBook: {
+            maxWantShareMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxWantShareMilli,
+            proposalBudget: DEFAULT_IMMUTABLE_PROMISE_BOOK.proposalBudget,
+            maxHabitStepMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxHabitStepMilli,
+            fitCapMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.fitCapMilli,
+            fitStepMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.fitStepMilli,
+            hebbCeilingMilli: DEFAULT_IMMUTABLE_PROMISE_BOOK.hebbCeilingMilli,
+            maxSprouts: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxSprouts,
+            maxContexts: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxContexts,
+            maxFitEntries: DEFAULT_IMMUTABLE_PROMISE_BOOK.maxFitEntries,
+            forbidCanonDirectWrite: DEFAULT_IMMUTABLE_PROMISE_BOOK.forbidCanonDirectWrite,
+            forbidWeightMilliMutation: DEFAULT_IMMUTABLE_PROMISE_BOOK.forbidWeightMilliMutation,
+          },
+          sleepImmuneGate: {
+            quarantineModelArtifacts: true,
+            separateSleepRevisions: true,
+            domainPack: activeDomainPack,
+            lexiconMode: rt.activeWorkspaceManifest.lexiconMode ?? 'seeded-9pos',
+          },
+          appliedDirectives: rt.state.ymirAppliedDirectives ?? [],
+          effectiveDirectives: getEffectiveYmirDirectives(),
+          habitOverlay: {
+            conceptCount: rt.state.conceptHabitOverlay?.getKeys?.().length ?? 0,
+            snapshotHash: rt.state.conceptHabitOverlay?.snapshotHash?.() ?? '00000000',
+            logCount: rt.state.conceptHabitOverlay?.getWeightChangeLog?.().length ?? 0,
+          },
+          extrapolation: rt.state.extrapolationLedger?.getStats?.() ?? { open: 0, confirmed: 0, refuted: 0, total: 0 },
+          episodicDecay: rt.state.lastEpisodicDecayReport,
+          runeDescent: rt.state.lastRuneDescentReport,
+          salienceAttention: unifyAttentionAndRspParameters({
+            ambientEnergyMilli: Math.max(200, 650 - Math.trunc((rt.state.heartbeat?.lastRspStressMilli ?? 0) / 4)),
+            dropThresholdMilli: getEffectiveYmirDirectives().rumorTbdSinkMilli ?? 350,
+            overlayDeltaMilli: 0,
+          }),
+          tagBehaviors: {
+            count: DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags().length,
+            tags: DEFAULT_TAG_BEHAVIOR_REGISTRY.listTags(),
+          },
+        };
+      })()
+      : null,
     systemHealth: {
       heapUsedMB,
       heapTotalMB,
@@ -571,9 +572,9 @@ export function buildStatePayload(observer = 'creator:odin', role = 'creator', o
       uptimeSec: Math.round(process.uptime()),
       totalCards: visibleCardsRaw.length,
       totalLinks: visibleLinksAll.length,
-      pendingProposals,
+      pendingProposals: actingForCreator ? pendingProposals : 0,
       tbdCount: tbdFrontierAll.length,
-      activeWhispers: getActiveParsedWhispers().length,
+      activeWhispers: actingForCreator ? allActiveWhispers.length : visibleWhispers.length,
       journalValid: journalVerification.valid,
       journalCount: journalVerification.count,
       yggdrasilSynsets: vaultStatus.yggdrasilSynsets,

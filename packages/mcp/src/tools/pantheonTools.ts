@@ -221,7 +221,7 @@ function getVisibleCardCached(
     cache.set(nuid, null);
     return null;
   }
-  const vis = filterCardForObserver(world, raw, { observer, role });
+  const vis = filterCardForObserver(world, raw, { observer, role, actingForCreator: role === 'creator' });
   cache.set(nuid, vis);
   return vis;
 }
@@ -599,6 +599,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const trace = captureDeterministicTurnTrace(session.getWorld(), {
           observer: eff.observer,
           role: eff.role,
+          actingForCreator: eff.actingForCreator,
           ...(focalCard ? { focalNuid: focalCard.nuid } : {}),
           ...(args.maxChars ? { maxBytes: args.maxChars } : {}),
           ...(args.depth ? { maxDepth: args.depth } : {}),
@@ -615,7 +616,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult('Provide a non-empty "query" question for action="ask".', { ok: false, error: 'missing_query' }, true);
         }
         const visibleCards = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
           .sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
 
@@ -665,6 +666,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               match: 'terms',
               observer: eff.observer,
               role: eff.role,
+              actingForCreator: eff.actingForCreator,
             })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
           engineSearchMatchedNuids = new Set(searchHits.map((c) => c.nuid));
@@ -893,7 +895,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (action === 'lid') {
         if (!args.entity) {
           const visible = engine.queries.card
-            .list({ worldId, observer: eff.observer, role: eff.role })
+            .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
           const lids = visible
             .slice(0, 16)
@@ -1117,6 +1119,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             match,
             observer: eff.observer,
             role: eff.role,
+            actingForCreator: eff.actingForCreator,
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
@@ -1719,7 +1722,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           text: args.query,
           depth: args.depth,
         },
-        { observer: eff.observer, role: eff.role },
+        { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator },
       );
 
       let textOut = `@RUNE_CONTEXT 1\n${opRes.summary}`;
@@ -1807,7 +1810,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'recall') {
         const memories = dispatcher.memory_recall(
-          { worldId, observer: eff.observer, role: eff.role },
+          { worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator },
           { query: args.query },
         );
         const allMemories = Array.isArray(memories) ? memories : [];
@@ -1896,6 +1899,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const packet = buildEvidencePacket(engine, worldId, queryEntities, {
           observer: eff.observer,
           role: eff.role,
+          actingForCreator: eff.actingForCreator,
           ...(args.maxTokens !== undefined ? { tokenBudget: args.maxTokens } : {}),
           rspEngine: session.getRspEngine(),
         });
@@ -1969,6 +1973,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               match: 'terms',
               observer: eff.observer,
               role: eff.role,
+              actingForCreator: eff.actingForCreator,
             })
             .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
             .map((c) => maskVisible(c)?.card ?? null)
@@ -2067,7 +2072,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       // Typed M2 Reasoning / Gap packets (Heimdall sealed-first, zero canon mutation)
       if (args.action === 'context' && (requestedPacketType === 'reasoning' || requestedPacketType === 'gap')) {
         const allMaskedVisible = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
           .map((c) => maskVisible(c))
           .filter((m): m is NonNullable<typeof m> => m !== null)
@@ -2149,7 +2154,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
         // Strictly double-check TBD frontier through Heimdall role mask so sealed nodes never leak into gaps/counts
         const maskedFrontier = engine.queries.tbd
-          .frontier({ worldId, observer: eff.observer, role: eff.role })
+          .frontier({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((f) => visibleByNuid.has(f.nuid))
           .sort((a, b) => compareCodeUnit(a.nuid, b.nuid) || compareCodeUnit(a.field, b.field));
 
@@ -2445,7 +2450,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         (question
           ? null
           : engine.queries.card
-              .list({ worldId, observer: eff.observer, role: eff.role })
+              .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
               .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
               .map((c) => maskVisible(c)?.card ?? null)
               .find((c): c is CoreCardRecord => c !== null) ?? null);
@@ -2506,7 +2511,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const adj = getWorldAdjacencyIndex(world);
       const visCache = new Map<string, CoreCardRecord | null>();
       const visibleTbdCounts = new Map<string, number>();
-      for (const f of engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role })) {
+      for (const f of engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })) {
         visibleTbdCounts.set(f.nuid, (visibleTbdCounts.get(f.nuid) ?? 0) + 1);
       }
       const focalMaskInfo = maskVisible(focalCard)!;
@@ -3483,7 +3488,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               }
             }
             if (titleScore > 0) {
-              const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role });
+              const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
               if (vis) byNuid.set(vis.nuid, { scoreMilli: titleScore, card: vis });
             }
           }
@@ -3546,7 +3551,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'agenda' || args.action === 'scan_gaps') {
         if (args.action === 'scan_gaps' && !session.security.readOnly && canDirectlyCommitCanon(eff.role, false)) {
-          const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role });
+          const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
           for (const c of cards.slice(0, 30)) {
             const body = session.readCardBoxContent(c, eff.observer, eff.role);
             const compounds = extractCompoundConceptCandidates(body, { lexicon, maxCompounds: 3 });
@@ -3567,9 +3572,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
           session.persistVault();
         }
-        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed && (eff.actingForCreator || !w.targetNuid || Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))));
         const formattedWhispers = activeWhispers.slice(0, 20).map(formatWhisperQuestion);
-        const rawFrontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role });
+        const rawFrontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
         const reframedFrontier = rawFrontier.slice(0, 20).map((f) => {
           const c = session.findVisibleCardByRef(f.nuid, eff.observer, eff.role);
           const q =
@@ -3913,7 +3918,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'gbnf_grammar') {
         const kind = args.grammarKind ?? 'lorescript_v5';
         const visibleTitles = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
           .map((c) => c.title);
         const grammar =
@@ -4046,6 +4051,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             worldId,
             observer: eff.observer,
             role: eff.role,
+            actingForCreator: eff.actingForCreator,
           });
           const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, world.links);
           const res = executeLoreGraphQuery(dgi, graphQuery);
@@ -4217,6 +4223,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             nuid: args.cardNuid,
             observer: eff.observer,
             role: eff.role,
+            actingForCreator: eff.actingForCreator,
           });
           if (!visibleCard) {
             return makeToolResult(
@@ -4280,6 +4287,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             nuid: args.cardNuid,
             observer: eff.observer,
             role: eff.role,
+            actingForCreator: eff.actingForCreator,
           });
           if (!visibleCard) {
             cardVisible = false;
@@ -4416,7 +4424,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'task_status') {
         const tasks = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => isTaskCardRecord(c))
           .map((t) => normalizeTaskCardView(t));
         const filtered = args.taskNuid
@@ -4481,7 +4489,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               heimdallBlockedCount += 1;
               continue;
             }
-            const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role });
+            const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
             if (!vis) {
               heimdallBlockedCount += 1;
               continue;
@@ -4620,7 +4628,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const focal =
         (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
         engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
 
       const drives = createCoreDrives(args.drives ?? { curiosity: 750, safety: 500 });
@@ -4774,7 +4782,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const fallbackSourceNuid =
             (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)?.nuid : undefined) ??
             scopedCardNuids?.[0] ??
-            engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role }).find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid;
+            engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator }).find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid;
           const extraCandidates = (args.candidateWrites ?? []).flatMap((cw) => {
             const targetCard = cw.targetNuid
               ? session.findVisibleCardByRef(cw.targetNuid, eff.observer, eff.role)
@@ -4860,7 +4868,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const focal =
         (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
         engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
 
       if (!focal) {

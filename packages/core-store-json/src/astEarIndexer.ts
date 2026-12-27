@@ -125,49 +125,156 @@ function slugToken(raw: string): string {
     .slice(0, 40) || 'NODE';
 }
 
-function updateBraceDelta(line: string, state: { inBlockComment: boolean }): number {
+const REGEX_PREV_KEYWORDS = new Set([
+  'return',
+  'case',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'throw',
+  'new',
+  'else',
+  'do',
+  'yield',
+  'await',
+]);
+const REGEX_PREV_CHARS = '=(,[:!&|?;{}~^+-*%<>';
+
+function isIdentWordChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 36
+  );
+}
+
+function scanDelimiterDelta(
+  line: string,
+  state: { inBlockComment: boolean },
+  openCh: string,
+  closeCh: string,
+  mutateBlockState: boolean,
+): number {
   let delta = 0;
   let inSingle = false;
   let inDouble = false;
   let inTemplate = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  let inBlock = state.inBlockComment;
+  let lastSigChar = '';
+  let lastWord = '';
+  let curWord = '';
+
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
     const next = line[i + 1];
-    if (state.inBlockComment) {
+    if (inBlock) {
       if (ch === '*' && next === '/') {
-        state.inBlockComment = false;
+        inBlock = false;
         i += 1;
       }
       continue;
     }
     if (inSingle) {
       if (ch === '\\') { i += 1; continue; }
-      if (ch === "'") inSingle = false;
+      if (ch === "'") {
+        inSingle = false;
+        lastSigChar = "'";
+        lastWord = '';
+        curWord = '';
+      }
       continue;
     }
     if (inDouble) {
       if (ch === '\\') { i += 1; continue; }
-      if (ch === '"') inDouble = false;
+      if (ch === '"') {
+        inDouble = false;
+        lastSigChar = '"';
+        lastWord = '';
+        curWord = '';
+      }
       continue;
     }
     if (inTemplate) {
       if (ch === '\\') { i += 1; continue; }
-      if (ch === '`') inTemplate = false;
+      if (ch === '`') {
+        inTemplate = false;
+        lastSigChar = '`';
+        lastWord = '';
+        curWord = '';
+      }
+      continue;
+    }
+    if (inRegex) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '[') { inRegexClass = true; continue; }
+      if (ch === ']') { inRegexClass = false; continue; }
+      if (ch === '/' && !inRegexClass) {
+        inRegex = false;
+        lastSigChar = '/';
+        lastWord = '';
+        curWord = '';
+      }
       continue;
     }
     if (ch === '/' && next === '/') break;
     if (ch === '/' && next === '*') {
-      state.inBlockComment = true;
+      inBlock = true;
       i += 1;
       continue;
     }
     if (ch === "'") { inSingle = true; continue; }
     if (ch === '"') { inDouble = true; continue; }
     if (ch === '`') { inTemplate = true; continue; }
-    if (ch === '{') delta += 1;
-    else if (ch === '}') delta -= 1;
+    if (ch === '/') {
+      if (curWord) {
+        lastWord = curWord;
+        curWord = '';
+      }
+      const canStartRegex =
+        lastSigChar === '' ||
+        (lastWord !== '' && REGEX_PREV_KEYWORDS.has(lastWord)) ||
+        (lastWord === '' && REGEX_PREV_CHARS.includes(lastSigChar));
+      if (canStartRegex) {
+        inRegex = true;
+        inRegexClass = false;
+        continue;
+      }
+      lastSigChar = '/';
+      lastWord = '';
+      continue;
+    }
+    if (ch === openCh) delta += 1;
+    else if (ch === closeCh) delta -= 1;
+
+    if (isIdentWordChar(ch)) {
+      curWord += ch;
+      lastSigChar = ch;
+    } else if (ch === ' ' || ch === '\t' || ch === '\r') {
+      if (curWord) {
+        lastWord = curWord;
+        curWord = '';
+      }
+    } else {
+      curWord = '';
+      lastWord = '';
+      lastSigChar = ch;
+    }
+  }
+  if (mutateBlockState) {
+    state.inBlockComment = inBlock;
   }
   return delta;
+}
+
+function updateBraceDelta(line: string, state: { inBlockComment: boolean }): number {
+  return scanDelimiterDelta(line, state, '{', '}', true);
 }
 
 function collectCallNames(text: string, out: Set<string>): void {
@@ -201,49 +308,7 @@ function clipDocSummary(raw: string, maxChars = DOC_SUMMARY_MAX_CHARS): string {
 }
 
 function updateBracketDelta(line: string, state: { inBlockComment: boolean }): number {
-  let delta = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  let inBlock = state.inBlockComment;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    const next = line[i + 1];
-    if (inBlock) {
-      if (ch === '*' && next === '/') {
-        inBlock = false;
-        i += 1;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === '\\') { i += 1; continue; }
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '\\') { i += 1; continue; }
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (inTemplate) {
-      if (ch === '\\') { i += 1; continue; }
-      if (ch === '`') inTemplate = false;
-      continue;
-    }
-    if (ch === '/' && next === '/') break;
-    if (ch === '/' && next === '*') {
-      inBlock = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") { inSingle = true; continue; }
-    if (ch === '"') { inDouble = true; continue; }
-    if (ch === '`') { inTemplate = true; continue; }
-    if (ch === '[') delta += 1;
-    else if (ch === ']') delta -= 1;
-  }
-  return delta;
+  return scanDelimiterDelta(line, state, '[', ']', false);
 }
 
 function formatConstTableEntries(entries: readonly string[]): string {

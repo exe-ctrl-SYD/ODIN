@@ -38,6 +38,7 @@ import {
   clipText,
   formatNodePreview,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import {
@@ -142,6 +143,7 @@ if (req.method === 'POST' && url.pathname === '/api/graphwalks/run') {
 
 if (req.method === 'POST' && url.pathname === '/api/graphwalks/benchmark') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/graphwalks/benchmark')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const usedLoopbackRequest = Boolean(body.useLoopbackModel);
@@ -359,6 +361,7 @@ if (req.method === 'POST' && url.pathname === '/api/graphwalks/benchmark') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/training/export') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/training/export')) return true;
     if (url.searchParams.get('preview') === '1') {
       sendJson(res, 200, {
         count: rt.state.trainingTrajectories.length,
@@ -377,12 +380,14 @@ if (req.method === 'GET' && url.pathname === '/api/training/export') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/errors') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/errors')) return true;
     sendJson(res, 200, { counts: errorStore.counts(), entries: errorStore.list() });
     return true;
   }
 
 if (req.method === 'POST' && url.pathname === '/api/errors/report') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/errors/report')) return true;
     const entry = errorStore.record({
       severity: body.severity ?? 'error',
       source: body.source ?? 'ui',
@@ -400,6 +405,7 @@ if (req.method === 'POST' && url.pathname === '/api/errors/report') {
 
 if (req.method === 'POST' && url.pathname === '/api/errors/clear') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/errors/clear')) return true;
     errorStore.clear();
     recordTrace('Error Reporter', rt.state.stage, 'Cleared recorded diagnostic errors.');
     sendJson(res, 200, {
@@ -437,10 +443,13 @@ if (req.method === 'POST' && url.pathname === '/api/diagnostics/selftest') {
 
 if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/diagnostics/ai-report') {
     let userNote = url.searchParams.get('note') ?? '';
+    let rawRole = url.searchParams.get('role');
     if (req.method === 'POST') {
       const body = await readJsonBody(req);
+      if (body?.role !== undefined) rawRole = body.role;
       if (typeof body.userNote === 'string') userNote = body.userNote;
     }
+    if (rejectNonCreatorRole(res, rawRole, '/api/diagnostics/ai-report')) return true;
     const markdown = formatAiDiagnosticReport({
       entries: errorStore.list(),
       pipelineTrace: rt.state.pipelineTrace,
@@ -462,6 +471,7 @@ if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/di
   }
 
 if (req.method === 'GET' && url.pathname === '/api/refinery/download') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/refinery/download')) return true;
     const refPath = getActiveWorkspacePaths().refineryPath;
     const content = fs.existsSync(refPath) ? fs.readFileSync(refPath, 'utf8') : '';
     res.writeHead(200, {
@@ -474,6 +484,7 @@ if (req.method === 'GET' && url.pathname === '/api/refinery/download') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/refinery/preview') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/refinery/preview')) return true;
     const diskRecords = readRefineryRecords();
     const bySource = {};
     for (const r of diskRecords) {
@@ -497,6 +508,7 @@ if (req.method === 'GET' && url.pathname === '/api/refinery/preview') {
 
 if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/refinery/clear')) return true;
     rt.state.trainingTrajectories = [];
     if (body.clearDisk === true) {
       try {
@@ -518,6 +530,7 @@ if (req.method === 'POST' && url.pathname === '/api/refinery/clear') {
 
 if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/diagnostics/run-tests')) return true;
     const allowedTargets = new Set(['purity', 'core', 'phase7', 'odin']);
     const target = allowedTargets.has(body.target) ? body.target : 'odin';
     const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
@@ -681,6 +694,7 @@ if (req.method === 'GET' && url.pathname === '/api/rom/status') {
 
 if (req.method === 'POST' && url.pathname === '/api/vault/snapshot-diff') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/vault/snapshot-diff')) return true;
     const status = rt.state?.romVaultStatus;
     const current = createVaultSnapshot({
       romDir: status?.romDir ?? undefined,
@@ -822,6 +836,7 @@ if (req.method === 'GET' && url.pathname === '/api/telemetry/live') {
 
 if (req.method === 'POST' && url.pathname === '/api/gauntlet/run') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/gauntlet/run')) return true;
     const allowedSuites = new Set(['all', 'zebralogic', 'babilong', 'tom', 'planbench', 'cladder']);
     const suite = allowedSuites.has(body.suite) ? body.suite : 'zebralogic';
     const limit = Math.max(1, Math.min(20, Number(body.limit ?? 2)));

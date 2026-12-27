@@ -329,7 +329,7 @@ export function gatherTaskScope(engine, world, taskView, { observer = 'creator:o
       heimdallBlockedCount += 1;
       continue;
     }
-    const filtered = filterCardForObserver(world, raw, { observer, role });
+    const filtered = filterCardForObserver(world, raw, { observer, role, actingForCreator: role === 'creator' });
     if (!filtered) {
       heimdallBlockedCount += 1;
       continue;

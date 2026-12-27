@@ -14,6 +14,7 @@ import {
   compareCodeUnit,
   extractClaimsFromPassages,
   filterCardForObserver,
+  isCardHeimdallBoundaryRestricted,
   parseRuneContext,
   serializeRuneContext,
   type BoundaryState,
@@ -186,17 +187,28 @@ export function applyHeimdallRoleMask(
   role: ObserverRole,
 ): HeimdallMaskedCardResult | null {
   if (!rawCard || rawCard.deleted) return null;
-  const visible = filterCardForObserver(world, rawCard, { observer, role });
+  const isCreator = role === 'creator';
+  const visible = filterCardForObserver(world, rawCard, {
+    observer,
+    role,
+    actingForCreator: isCreator,
+  });
   if (!visible) return null;
 
-  const isCreator = role === 'creator';
   const rawBoundary = (visible as { boundary?: CoreNodeBoundary }).boundary;
   const bState = (rawBoundary?.state ?? 'open') as BoundaryState;
   const rawEpistemic = Math.max(0, Math.min(1000, Math.trunc(rawBoundary?.epistemicPermMilli ?? 1000)));
   const rawCausal = Math.max(0, Math.min(1000, Math.trunc(rawBoundary?.causalPermMilli ?? 1000)));
 
   if (!isCreator) {
-    if (bState === 'sealed' || bState === 'isolated' || rawEpistemic === 0) {
+    if (
+      bState === 'sealed' ||
+      bState === 'isolated' ||
+      rawEpistemic === 0 ||
+      rawBoundary?.clearance === 'author-only' ||
+      rawBoundary?.clearance === 'hidden' ||
+      isCardHeimdallBoundaryRestricted(world, rawCard)
+    ) {
       return null;
     }
     // Downward seal inheritance along parentPlaceNuid chain (cycle-guarded)
@@ -208,12 +220,22 @@ export function applyHeimdallRoleMask(
       hops += 1;
       const anc = world.cards.get(ancestorId);
       if (!anc) break;
-      const ancVis = filterCardForObserver(world, anc, { observer, role });
+      const ancVis = filterCardForObserver(world, anc, {
+        observer,
+        role,
+        actingForCreator: false,
+      });
       if (!ancVis) return null;
       const ancBoundary = (ancVis as { boundary?: CoreNodeBoundary }).boundary;
       const ancState = (ancBoundary?.state ?? 'open') as BoundaryState;
       const ancEpistemic = Math.max(0, Math.min(1000, Math.trunc(ancBoundary?.epistemicPermMilli ?? 1000)));
-      if (ancState === 'sealed' || ancState === 'isolated' || ancEpistemic === 0) {
+      if (
+        ancState === 'sealed' ||
+        ancState === 'isolated' ||
+        ancEpistemic === 0 ||
+        ancBoundary?.clearance === 'author-only' ||
+        ancBoundary?.clearance === 'hidden'
+      ) {
         return null;
       }
       ancestorId = ancVis.parentPlaceNuid;

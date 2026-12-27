@@ -705,7 +705,7 @@ function isCardRestrictedForNonCreator(
   if ((card.tags ?? []).some((t) => RESTRICTED_CARD_TAG_RE.test(String(t).trim()))) {
     return true;
   }
-  const filtered = filterCardForObserver(world, card, { observer, role });
+  const filtered = filterCardForObserver(world, card, { observer, role, actingForCreator: false });
   return filtered === null;
 }
 

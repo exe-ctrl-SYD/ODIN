@@ -16,6 +16,7 @@ import {
   type YggdrasilLexicalGraph,
 } from '../../cognition/yggdrasilLexicalGraph';
 import type { CoreCardRecord } from '../../persistence/store';
+import { isShadowField, stripShadowBoxText } from './chokePoint';
 import {
   isLexicalConceptCard,
   isNuidOrLoreDirective,
@@ -488,6 +489,12 @@ export function scanUnlinkedCardMentions(
   for (const card of cards) {
     if (out.length >= maxTotal) break;
     if (!card || card.deleted) continue;
+    if (
+      !shadowEnabled &&
+      (String(card.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(card.templateId ?? ''))
+    ) {
+      continue;
+    }
     if (isSystemProtectedCard(card) || isExcludedContainerOrSynthesisCard(card)) continue;
     if (targetNorm && card.nuid.toLowerCase() !== targetNorm && String(card.id).toLowerCase() !== targetNorm) {
       continue;
@@ -514,16 +521,18 @@ export function scanUnlinkedCardMentions(
     };
 
     if (typeof card.content === 'string' && card.content.includes('[[')) {
-      scanWikiLinksInText(card.content, recordRef);
+      const scanContent = shadowEnabled ? card.content : stripShadowBoxText(card.content);
+      if (scanContent.includes('[[')) scanWikiLinksInText(scanContent, recordRef);
     }
 
     const fieldsObj = card.fields ?? {};
     for (const key of Object.keys(fieldsObj)) {
       if (!Object.prototype.hasOwnProperty.call(fieldsObj, key)) continue;
-      if (!shadowEnabled && isShadowTemplateFieldKey(key)) continue;
+      if (!shadowEnabled && (isShadowTemplateFieldKey(key) || isShadowField(key, card))) continue;
       const val = fieldsObj[key];
       if (typeof val === 'string' && val.includes('[[')) {
-        scanWikiLinksInText(val, recordRef);
+        const scanVal = shadowEnabled ? val : stripShadowBoxText(val);
+        if (scanVal.includes('[[')) scanWikiLinksInText(scanVal, recordRef);
       }
     }
   }
@@ -582,6 +591,7 @@ export function scanLexicalSeedAndGlossGaps(
     includeSeedGlosses?: boolean;
     includeVaultProse?: boolean;
     includeIncompleteMeronyms?: boolean;
+    shadowEnabled?: boolean;
   } = {},
 ): LexicalSeedGapScanResult {
   const maxSynsetGaps = Math.max(0, Math.min(100, Math.round(options.maxSynsetGaps ?? 15)));
@@ -589,6 +599,7 @@ export function scanLexicalSeedAndGlossGaps(
   const includeSeedGlosses = options.includeSeedGlosses ?? true;
   const includeVaultProse = options.includeVaultProse ?? true;
   const includeIncompleteMeronyms = options.includeIncompleteMeronyms ?? true;
+  const shadowEnabled = options.shadowEnabled ?? false;
 
   const defMeta = getLexicalTemplateFieldMeta('definition');
   const meronymMeta = getLexicalTemplateFieldMeta('meronym_parts');
@@ -767,8 +778,28 @@ export function scanLexicalSeedAndGlossGaps(
     for (const card of cards) {
       if (!card || card.deleted) continue;
       if (isSystemProtectedCard(card) || isExcludedContainerOrSynthesisCard(card)) continue;
+      const bState = card.boundary?.state ?? 'open';
+      const clearance = card.boundary?.clearance ?? 'public';
+      if (
+        bState === 'sealed' ||
+        bState === 'isolated' ||
+        card.boundary?.epistemicPermMilli === 0 ||
+        clearance === 'author-only' ||
+        clearance === 'hidden'
+      ) {
+        continue;
+      }
+      if (
+        !shadowEnabled &&
+        (String(card.sig ?? '').toUpperCase() === 'SEX' ||
+          isShadowTemplate(card.templateId ?? '') ||
+          Boolean(card.boundary?.shadowGated))
+      ) {
+        continue;
+      }
       const titleSlice = String(card.title ?? '').slice(0, 160).replace(/@[a-z0-9_:-]+/gi, ' ');
-      const bodyRaw = String(card.content ?? '').slice(0, 4000).replace(/@[a-z0-9_:-]+/gi, ' ');
+      const rawContent = shadowEnabled ? String(card.content ?? '') : stripShadowBoxText(String(card.content ?? ''));
+      const bodyRaw = rawContent.slice(0, 4000).replace(/@[a-z0-9_:-]+/gi, ' ');
       const bodySlice = bodyRaw.replace(/(?<=[a-z0-9,;:]\s+)[A-Z][a-z]{2,}\b/g, ' ');
       const snippet = `Card "${card.title}" (${card.sig}): ${(bodyRaw || titleSlice).replace(/\s+/g, ' ').slice(0, 160)}`;
       if (titleSlice && !/^[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3}$/.test(titleSlice.trim())) {

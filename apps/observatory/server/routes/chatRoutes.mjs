@@ -6,8 +6,10 @@ import {
   classifyEntitySig,
   createPantheonOrganFireCounts,
   defaultRootSynsetForPos,
+  filterCardForObserver,
   formatConceptId,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
   isLexicalConceptCard,
   isReservedSigOrSystemRef,
   isSeedSynset,
@@ -52,6 +54,7 @@ import {
   ROOT_ANCHOR_NUID,
   YGGDRASIL_MAX_BODY_BYTES,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import { applyLoreScriptFromEntry } from '../ingestionEngine.mjs';
@@ -109,6 +112,7 @@ import {
 
 export async function handleChatRoutes(req, res, url) {
 if (req.method === 'GET' && url.pathname === '/api/chat/history') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/chat/history')) return true;
     sendJson(res, 200, {
       ok: true,
       workspaceId: rt.activeWorkspaceId,
@@ -119,6 +123,8 @@ if (req.method === 'GET' && url.pathname === '/api/chat/history') {
   }
 
 if (req.method === 'POST' && url.pathname === '/api/chat/clear') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/chat/clear')) return true;
     chatSession.clear(getActiveChatHistoryPath());
     sendJson(res, 200, {
       ok: true,
@@ -134,6 +140,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
     const sanitized = sanitizeChatInput(body.message);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    const isCreatorChat = role === 'creator';
     const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
     const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen2.5:0.5b';
     const apiFormat = body.apiFormat === 'openai-compat' ? 'openai-compat' : 'ollama';
@@ -184,7 +191,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
           autoLearnedConcepts: [],
           autoLearnAttempts: [],
           contextacyCompounds: [],
-          historyCount: chatSession.list().length,
+          historyCount: isCreatorChat ? chatSession.list().length : 0,
           odinTelemetry: collectChatOdinTelemetry({
             message,
             world,
@@ -206,12 +213,14 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         return true;
       }
 
-      const lastCtx = chatSession.getLastGroundedContext();
-      const profilePatch = extractUserProfileUpdates(message);
-      if (profilePatch) {
-        chatSession.updateUserProfile(profilePatch);
+      const lastCtx = isCreatorChat ? chatSession.getLastGroundedContext() : { focalNuid: null, focalTitle: null };
+      if (isCreatorChat) {
+        const profilePatch = extractUserProfileUpdates(message);
+        if (profilePatch) {
+          chatSession.updateUserProfile(profilePatch);
+        }
       }
-      const activeUserProfile = chatSession.getUserProfile();
+      const activeUserProfile = isCreatorChat ? chatSession.getUserProfile() : null;
       const userProfileContext = activeUserProfile
         ? [
           activeUserProfile.name ? `Name: ${activeUserProfile.name}` : '',
@@ -223,7 +232,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         : undefined;
 
       const turnIntent = classifyChatTurnIntent(sanitized, {
-        history: chatSession.list(),
+        history: isCreatorChat ? chatSession.list() : [],
         lastFocalNuid: lastCtx.focalNuid,
         lastFocalTitle: lastCtx.focalTitle,
       });
@@ -241,7 +250,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
           if (lidQ) {
             const targetCard = findCardByRef(world, lidQ.targetRef);
             if (targetCard) {
-              const proj = core.projectNode(world, targetCard.nuid, { observer, role }, { zoom: 1 });
+              const proj = core.projectNode(world, targetCard.nuid, { observer, role, actingForCreator: role === 'creator' }, { zoom: 1 });
               interceptedQueries.push({
                 directive: qLine,
                 kind: lidQ.kind,
@@ -262,9 +271,9 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
       let inwardVaultQueryMatch = null;
       const autoLearnedConcepts = [];
       const autoLearnAttempts = [];
-      const directCmd = requestedMode !== 'lm-first' ? parseDirectTeachCommand(message) : null;
+      const directCmd = isCreatorChat && requestedMode !== 'lm-first' ? parseDirectTeachCommand(message) : null;
 
-      if (directCmd) {
+      if (isCreatorChat && directCmd) {
         const lex = getDefaultYggdrasilLexicon();
         const rootFallback = defaultRootSynsetForPos(directCmd.pos);
         const defaultHyp = rootFallback.split('.')[0] || 'entity';
@@ -377,7 +386,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
                   contextProse: message,
                 };
               }
-            } else {
+            } else if (isCreatorChat) {
               learnedConcept = await learnUnknownConceptLoop(parsedQuery.phrase, {
                 contextProse: message,
                 inwardMentions: vaultHit.inwardMentions,
@@ -411,34 +420,59 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
       let loreScriptResult = null;
       if (requestedMode !== 'lm-first' && /@(?:CONCEPT|TASK|METHOD|ACT|FORK|SCOPE|FSM|BAYES|CONSTRAINT|RSP|QUERY\s*:\s*recall)|>>|<<\s*[a-z0-9_:]/i.test(message)) {
         const lsExec = core.executeLoreScriptProgram(message, { commitConcepts: false });
-        const mat = applyLoreScriptFromEntry(core, lsExec, {
-          actor: observer,
-          batchId: `chat-ls-${Date.now().toString(36)}`,
-          source: message,
-          speculative: true,
-        });
-        if (mat.persistedEdges > 0 || mat.createdCardNuids.length > 0 || mat.updatedBoundaryNuids.length > 0) {
-          mutatedWorld = true;
-        }
-        if (lsExec.program.ok && lsExec.program.bundle.actions.length > 0 && !mat.skipped) {
-          core.actionRegistry.syncToWorld(world);
-          mutatedWorld = true;
-        }
-        if (mat.conceptsCommitted.length > 0) {
-          mutatedLexicon = true;
+        let mat;
+        if (isCreatorChat) {
+          mat = applyLoreScriptFromEntry(core, lsExec, {
+            actor: observer,
+            batchId: `chat-ls-${Date.now().toString(36)}`,
+            source: message,
+            speculative: true,
+          });
+          if (mat.persistedEdges > 0 || mat.createdCardNuids.length > 0 || mat.updatedBoundaryNuids.length > 0) {
+            mutatedWorld = true;
+          }
+          if (lsExec.program.ok && lsExec.program.bundle.actions.length > 0 && !mat.skipped) {
+            core.actionRegistry.syncToWorld(world);
+            mutatedWorld = true;
+          }
+          if (mat.conceptsCommitted.length > 0) {
+            mutatedLexicon = true;
+          }
+        } else {
+          mat = {
+            skipped: true,
+            reason: 'read_only_observer',
+            conceptsCommitted: [],
+            persistedEdges: 0,
+            createdCardNuids: [],
+            updatedBoundaryNuids: [],
+            forkResults: [],
+          };
+          rt.state.coreNeedsFullSync = true;
         }
         reindexWorldSemantics();
         const recallMatches = [];
         for (const q of lsExec.program.queries) {
           if (q.kind === 'recall') {
+            const rawHits = semanticIndex.search(q.queryText, q.topK);
+            const hits = isCreatorChat
+              ? rawHits
+              : rawHits.filter((h) => {
+                  const card = world.cards.get(h.nuid);
+                  return Boolean(
+                    card &&
+                    filterCardForObserver(world, card, { observer, role, actingForCreator: false }) &&
+                    !isCardHeimdallBoundaryRestricted(world, card),
+                  );
+                });
             recallMatches.push({
               queryText: q.queryText,
-              hits: semanticIndex.search(q.queryText, q.topK),
+              hits,
             });
           }
         }
         const forkOutcomes = mat.forkResults;
-        if (forkOutcomes.length > 0) mutatedWorld = true;
+        if (isCreatorChat && forkOutcomes.length > 0) mutatedWorld = true;
         loreScriptResult = {
           version: lsExec.program.version,
           ok: lsExec.program.ok,
@@ -463,6 +497,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
       const chatExcludedPhrases = Array.from(chatExclusions.phrases);
 
       if (
+        isCreatorChat &&
         requestedMode === 'odin-plus-ai' &&
         body.autoLearn !== false &&
         !rt.state.situationalCortex?.isFrozen?.() &&
@@ -557,6 +592,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         }
 
         if (
+          isCreatorChat &&
           requestedMode === 'odin-plus-ai' &&
           body.autoLearn !== false &&
           !rt.state.situationalCortex?.isFrozen?.() &&
@@ -615,9 +651,13 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         }
       }
 
+      const actingForCreator = role === 'creator';
+      const visibleCardsForChat = rt.state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator });
+      const visibleCardMapForChat = new Map(visibleCardsForChat.map((c) => [c.nuid, c]));
+
       reindexWorldSemantics();
       const queryForGrounding = turnIntent.strippedQuery || message;
-      const semanticHits = semanticIndex.search(queryForGrounding, 6);
+      const semanticHits = semanticIndex.search(queryForGrounding, 6).filter((h) => visibleCardMapForChat.has(h.nuid));
       const isGapQuery = /\b(?:tbd|unresolved|epistemic\s+gap|gaps?|merge[\s_-]?candidates?)\b/i.test(message);
       const isCommandOrMetaTurn = Boolean(
         directTaught ||
@@ -625,10 +665,9 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         learnedConcept ||
         loreScriptResult ||
         interceptedQueries.length > 0 ||
-        (body.focalNuid && world.cards.has(body.focalNuid)) ||
+        (body.focalNuid && visibleCardMapForChat.has(body.focalNuid)) ||
         isGapQuery,
       );
-      const visibleCardsForChat = rt.state.engine.queries.card.list({ worldId: 'default', observer, role });
       const chatAliasesByTarget = new Map();
       for (const al of world.nuidAliases.values()) {
         if (!al?.surface || !al?.targetNuid) continue;
@@ -680,7 +719,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         turnIntent.intent === 'followup' &&
         !isCommandOrMetaTurn &&
         !isToolTurn &&
-        Boolean(turnIntent.carryFocalNuid && world.cards.has(turnIntent.carryFocalNuid));
+        Boolean(turnIntent.carryFocalNuid && visibleCardMapForChat.has(turnIntent.carryFocalNuid));
 
       let isConceptQueryMatched = false;
       const conceptQueryCards = [];
@@ -754,7 +793,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         chatAbstained = false;
         effectiveSemanticHits = [];
       } else if (isFollowupTurn) {
-        const carriedCard = world.cards.get(turnIntent.carryFocalNuid);
+        const carriedCard = visibleCardMapForChat.get(turnIntent.carryFocalNuid);
         grounding = {
           grounded: true,
           abstained: false,
@@ -811,7 +850,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
           effectiveSemanticHits = semanticHits.filter((h) => matchedSet.has(h.nuid));
           for (const exactId of grounding.exactEntityNuids) {
             if (!effectiveSemanticHits.some((h) => h.nuid === exactId)) {
-              const c = world.cards.get(exactId);
+              const c = visibleCardMapForChat.get(exactId);
               if (c) {
                 effectiveSemanticHits.unshift({ nuid: c.nuid, title: c.title, scoreMilli: 1000, matchedTerms: grounding.distinctiveTerms });
               }
@@ -823,13 +862,13 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
       const msgLower = queryForGrounding.toLowerCase();
       const firstNonConceptNuid = (nuids) =>
         (Array.isArray(nuids) ? nuids : []).find((nuid) => {
-          const c = world.cards.get(nuid);
+          const c = visibleCardMapForChat.get(nuid);
           return Boolean(c && !c.deleted && !isLexicalConceptCard(c) && nuid !== ROOT_ANCHOR_NUID);
         }) ?? null;
       let focalNuid = null;
       if (!chatAbstained && !isPureConversational && !isToolTurn) {
         focalNuid =
-          body.focalNuid && world.cards.has(body.focalNuid)
+          body.focalNuid && visibleCardMapForChat.has(body.focalNuid)
             ? body.focalNuid
             : isFollowupTurn
               ? turnIntent.carryFocalNuid
@@ -839,20 +878,20 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
                   firstNonConceptNuid(effectiveSemanticHits.map((h) => h.nuid)) ??
                   grounding.exactEntityNuids[0] ??
                   effectiveSemanticHits[0]?.nuid ??
-                  Array.from(world.cards.values()).find(
+                  visibleCardsForChat.find(
                     (c) => !c.deleted && (msgLower.includes(c.title.toLowerCase()) || msgLower.includes(c.nuid.toLowerCase())),
                   )?.nuid ??
-                  getFocalNuid(world);
+                  (actingForCreator ? getFocalNuid(world) : visibleCardsForChat.find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid ?? null);
       } else if (isToolTurn && toolResult?.cardNuid) {
         focalNuid = toolResult.cardNuid;
       }
 
       let loreContext = '';
-      if (!chatAbstained && !isToolTurn && focalNuid && world.cards.has(focalNuid)) {
+      if (!chatAbstained && !isToolTurn && focalNuid && visibleCardMapForChat.has(focalNuid)) {
         const horizon = core.assembleFractalHorizon(
           world,
           focalNuid,
-          { observer, role },
+          { observer, role, actingForCreator },
           {
             maxZoom: 1,
             queryText: String(message ?? '').trim(),
@@ -872,7 +911,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         const seenEvIds = new Set();
         const pushCardEv = (c) => {
           if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || seenEvIds.has(c.nuid)) return;
-          const vis = rt.state.engine.queries.card.get({ nuid: c.nuid, observer, role });
+          const vis = rt.state.engine.queries.card.get({ nuid: c.nuid, observer, role, actingForCreator });
           if (!vis || vis.deleted) return;
           seenEvIds.add(c.nuid);
           chatCardEvidence.push({
@@ -880,7 +919,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
             title: vis.title,
             sig: vis.sig,
             snippet: String(vis.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 220),
-            relations: collectIncidentRelationStrings(world, adjForChat, vis, 4),
+            relations: collectIncidentRelationStrings(world, adjForChat, vis, 4, { actingForCreator }),
           });
         };
         for (const c of conceptQueryCards) {
@@ -982,6 +1021,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
           tokenBudget: 600,
           observer,
           role,
+          actingForCreator,
         });
       } catch {
         evidencePacket = null;
@@ -1268,6 +1308,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
       }
 
       if (
+        isCreatorChat &&
         requestedMode !== 'lm-first' &&
         !directCmd &&
         !learnedConcept &&
@@ -1281,9 +1322,10 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         if (harvested.length > 0) mutatedWorld = true;
       }
 
-      const focalCard = focalNuid ? world.cards.get(focalNuid) : null;
+      const focalCard = focalNuid ? visibleCardMapForChat.get(focalNuid) ?? null : null;
       const curiosityQuestions = [];
       if (
+        isCreatorChat &&
         requestedMode !== 'lm-first' &&
         !isToolTurn &&
         !isPureConversational &&
@@ -1317,46 +1359,50 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         }
       }
 
-      if (mutatedWorld || mutatedLexicon) {
+      if (isCreatorChat && (mutatedWorld || mutatedLexicon)) {
         syncWorldAndPersist({ reindex: false, saveVault: mutatedWorld, saveLexicon: mutatedLexicon });
       }
 
-      chatSession.append({
-        role: 'user',
-        text: message,
-        intent: turnIntent.intent,
-      });
-      // Ring 1 Job 0: route chat turns into the bounded working episodic buffer (never directly into canon cards).
-      appendWorkingEpisodicBufferEntry({
-        sourceKind: 'chat',
-        sourceId: rt.activeWorkspaceId || 'default',
-        text: message.slice(0, 400),
-        salienceSignals: {
-          newEntity: autoLearnedConcepts.length > 0 ? 1 : 0,
-          explicitFact: isCommandSyntax ? 1 : 0,
-          correction: /\b(?:actually|correction|instead|not true|wrong)\b/i.test(message) ? 1 : 0,
-          decision: /\b(?:decided|decision|approved|locked|let's use|we will)\b/i.test(message) ? 1 : 0,
-          repeat: 0,
-        },
-        ageTicks: 0,
-        triaged: false,
-      });
-      chatSession.append({
-        role: 'assistant',
-        text: reply,
-        mode: replyMode,
-        intent: turnIntent.intent,
-        ...(focalNuid ? { focalNuid } : {}),
-        ...(focalCard?.title ? { focalTitle: focalCard.title } : {}),
-        abstained: chatAbstained,
-        autoLearned: autoLearnedConcepts.map((c) => c.term),
-      });
-      chatSession.saveToFile(getActiveChatHistoryPath());
-      // Deferred Valkyrie concept pass: deterministic, stages only, adds no latency to this reply.
-      setImmediate(() => runConceptPassSafe({ observer, role }));
+      if (isCreatorChat) {
+        chatSession.append({
+          role: 'user',
+          text: message,
+          intent: turnIntent.intent,
+        });
+        // Ring 1 Job 0: route chat turns into the bounded working episodic buffer (never directly into canon cards).
+        appendWorkingEpisodicBufferEntry({
+          sourceKind: 'chat',
+          sourceId: rt.activeWorkspaceId || 'default',
+          text: message.slice(0, 400),
+          salienceSignals: {
+            newEntity: autoLearnedConcepts.length > 0 ? 1 : 0,
+            explicitFact: isCommandSyntax ? 1 : 0,
+            correction: /\b(?:actually|correction|instead|not true|wrong)\b/i.test(message) ? 1 : 0,
+            decision: /\b(?:decided|decision|approved|locked|let's use|we will)\b/i.test(message) ? 1 : 0,
+            repeat: 0,
+          },
+          ageTicks: 0,
+          triaged: false,
+        });
+        chatSession.append({
+          role: 'assistant',
+          text: reply,
+          mode: replyMode,
+          intent: turnIntent.intent,
+          ...(focalNuid ? { focalNuid } : {}),
+          ...(focalCard?.title ? { focalTitle: focalCard.title } : {}),
+          abstained: chatAbstained,
+          autoLearned: autoLearnedConcepts.map((c) => c.term),
+        });
+        chatSession.saveToFile(getActiveChatHistoryPath());
+        // Deferred Valkyrie concept pass: deterministic, stages only, adds no latency to this reply.
+        setImmediate(() => runConceptPassSafe({ observer, role }));
+      }
 
       const mem = process.memoryUsage();
-      recordTrace('Odin Chat', replyMode, `Prompt (${message.length} chars, intent=${turnIntent.intent}) -> ${replyMode} (req=${requestedMode}), learned=${autoLearnedConcepts.length}, focal=${focalNuid ?? 'none'}`);
+      if (isCreatorChat) {
+        recordTrace('Odin Chat', replyMode, `Prompt (${message.length} chars, intent=${turnIntent.intent}) -> ${replyMode} (req=${requestedMode}), learned=${autoLearnedConcepts.length}, focal=${focalNuid ?? 'none'}`);
+      }
 
       sendJson(res, 200, {
         reply,
@@ -1372,7 +1418,7 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         cardEvidence: chatCardEvidence,
         beliefContext: effectiveSemanticHits
           .slice(0, 6)
-          .map((h) => collectCardBeliefSummary(world.cards.get(h.nuid)))
+          .map((h) => collectCardBeliefSummary(visibleCardMapForChat.get(h.nuid)))
           .filter(Boolean),
         learnedConcept,
         directTaught,
@@ -1382,8 +1428,8 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         contextacyCompounds,
         toolResult,
         curiosityQuestions,
-        userProfile: activeUserProfile,
-        historyCount: chatSession.list().length,
+        userProfile: isCreatorChat ? activeUserProfile : null,
+        historyCount: isCreatorChat ? chatSession.list().length : 0,
         odinTelemetry,
         odinComparison,
         loreScriptResult,

@@ -3,6 +3,7 @@
 
 import { CognitiveSymbolTable, FactArena } from './arena';
 import { planHtnTask, type HtnDomain } from './htn';
+import { getDirectContainerParents } from '../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
 import { createActionRegistry, type ActionRegistry } from '../sim/actionRegistry';
 import {
@@ -485,24 +486,40 @@ export function isCardHeimdallBoundaryRestricted(
   card: CoreCardRecord | null | undefined,
 ): boolean {
   if (!card) return false;
-  const visited = new Set<string>();
-  let current: CoreCardRecord | undefined = card;
-  while (current) {
-    if (visited.has(current.nuid)) break;
-    visited.add(current.nuid);
-    const bState = current.boundary?.state;
-    const clearance = current.boundary?.clearance;
+  const shadowEnabled = Boolean(world?.settings?.shadowEnabled);
+  const visited = new Set<string>([card.nuid]);
+  const queue: CoreCardRecord[] = [card];
+  while (queue.length > 0 && visited.size <= 64) {
+    const current = queue.shift()!;
+    const b = current.boundary;
+    const bState = b?.state;
+    const clearance = b?.clearance;
     if (
       bState === 'sealed' ||
       bState === 'isolated' ||
+      b?.epistemicPermMilli === 0 ||
       clearance === 'hidden' ||
-      clearance === 'author-only'
+      clearance === 'author-only' ||
+      (Boolean(b?.shadowGated) && !shadowEnabled)
     ) {
       return true;
     }
-    const parentId = current.parentPlaceNuid;
-    if (!parentId || !world?.cards) break;
-    current = world.cards.get(parentId);
+    if (!world?.cards) continue;
+    if (current.parentPlaceNuid) {
+      const placeParent = world.cards.get(current.parentPlaceNuid);
+      if (placeParent && !visited.has(placeParent.nuid) && visited.size < 64) {
+        visited.add(placeParent.nuid);
+        queue.push(placeParent);
+      }
+    }
+    if (Array.isArray(world.links)) {
+      for (const parent of getDirectContainerParents(world, current)) {
+        if (!visited.has(parent.nuid) && visited.size < 64) {
+          visited.add(parent.nuid);
+          queue.push(parent);
+        }
+      }
+    }
   }
   return false;
 }

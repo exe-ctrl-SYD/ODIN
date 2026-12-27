@@ -79,7 +79,7 @@ export function buildKnowledgeMapPayload({
   const authorClearance = isAuthorObserver(observer, role);
   const shadowEnabled = Boolean(world.settings.shadowEnabled);
 
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const visibleNuidSet = new Set(visibleCards.map((c) => c.nuid));
   const synsets = lexicon.listSynsets();
   const synsetById = new Map(synsets.map((s) => [s.id, s]));

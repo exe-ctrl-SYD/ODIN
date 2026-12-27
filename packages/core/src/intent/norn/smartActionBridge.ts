@@ -178,6 +178,7 @@ function isHiddenCardForNonCreator(
   const filtered = filterCardForObserver(world, card, {
     observer: actor.actorId,
     role: effectiveRole,
+    actingForCreator: false,
   });
   if (!filtered) return null;
   const bState = filtered.boundary?.state ?? 'open';

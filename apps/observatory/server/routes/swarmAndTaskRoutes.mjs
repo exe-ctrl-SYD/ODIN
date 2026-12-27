@@ -46,6 +46,7 @@ import {
   ROOT_ANCHOR_NUID,
   YGGDRASIL_MAX_BODY_BYTES,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import {
@@ -78,6 +79,7 @@ import {
 export async function handleSwarmAndTaskRoutes(req, res, url) {
 if (req.method === 'POST' && url.pathname === '/api/swarm') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/swarm')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const world = rt.state.engine.store.getWorld('default');
@@ -256,6 +258,7 @@ if (req.method === 'POST' && url.pathname === '/api/cherry-pick') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cherry-pick')) return true;
     if (!rt.state.lastSwarm) {
       sendJson(res, 400, { error: 'Run a speculative swarm or Valkyrie fork first.' });
       return true;
@@ -339,12 +342,14 @@ if (req.method === 'POST' && url.pathname === '/api/cherry-pick') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/concepts/staged') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/concepts/staged')) return true;
     sendJson(res, 200, listConceptProposals(rt.state));
     return true;
   }
 
 if (req.method === 'POST' && url.pathname === '/api/concepts/scan') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/concepts/scan')) return true;
     const scanRes = runConceptPassSafe({ force: true, observer: body.observer ?? 'creator:odin', role: body.role ?? 'creator' });
     sendJson(res, 200, { ...scanRes, ...listConceptProposals(rt.state) });
     return true;
@@ -354,6 +359,7 @@ if (req.method === 'POST' && url.pathname === '/api/concepts/apply') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/concepts/apply')) return true;
     const endpointUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
     const loopback = endpointUrl && isLoopbackEndpoint(endpointUrl)
       ? {
@@ -372,12 +378,14 @@ if (req.method === 'POST' && url.pathname === '/api/concepts/apply') {
 
 if (req.method === 'POST' && url.pathname === '/api/concepts/dismiss') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/concepts/dismiss')) return true;
     const dismissed = dismissConceptProposals(rt.state, typeof body.target === 'string' ? body.target : null);
     sendJson(res, 200, { dismissed, ...listConceptProposals(rt.state) });
     return true;
   }
 
 if (req.method === 'GET' && url.pathname === '/api/tasks') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/tasks')) return true;
     const world = rt.state.engine.store.getWorld('default');
     sendJson(res, 200, {
       ok: true,
@@ -391,6 +399,7 @@ if (req.method === 'GET' && url.pathname === '/api/tasks') {
 
 if (req.method === 'POST' && url.pathname === '/api/tasks') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/tasks')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const ep = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
@@ -423,6 +432,7 @@ if (req.method === 'POST' && taskActionMatch) {
     const body = await readJsonBody(req);
     const taskRef = decodeURIComponent(taskActionMatch[1]);
     const action = taskActionMatch[2];
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), `/api/tasks/${action}`)) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const ep = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
@@ -453,6 +463,7 @@ if (req.method === 'POST' && taskActionMatch) {
 
 if (req.method === 'POST' && url.pathname === '/api/valkyrie/fork') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/valkyrie/fork')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const world = rt.state.engine.store.getWorld('default');
@@ -751,6 +762,7 @@ if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
     }
     const observer = String(body.observer ?? 'creator:odin');
     const role = String(body.role ?? 'creator');
+    const actingForCreator = role === 'creator';
     const loopbackUrl = typeof body.loopbackUrl === 'string' ? body.loopbackUrl.trim() : '';
     if (loopbackUrl && !isLoopbackEndpoint(loopbackUrl)) {
       sendJson(res, 403, {
@@ -767,7 +779,7 @@ if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
 
     reindexWorldSemantics();
     const semanticHits = semanticIndex.search(message, 8);
-    const visibleCards = rt.state.engine.queries.card.list({ worldId: 'default', observer, role });
+    const visibleCards = rt.state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator });
     const visibleMap = new Map(visibleCards.map((c) => [c.nuid, c]));
     const focalNuid =
       body.focalNuid && visibleMap.has(body.focalNuid)
@@ -781,7 +793,7 @@ if (req.method === 'POST' && url.pathname === '/api/lm/propose-verify') {
         ? core.assembleFractalHorizon(
             world,
             focalNuid,
-            { observer, role },
+            { observer, role, actingForCreator },
             {
               maxZoom: 1,
               queryText: String(message ?? '').trim(),

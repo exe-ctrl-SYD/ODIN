@@ -5,6 +5,7 @@ import {
   discoverSynthesizableClusters,
   formatConceptId,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
   isReservedSigOrSystemRef,
   isSystemProtectedCard,
   scanLexicalSeedAndGlossGaps,
@@ -506,17 +507,23 @@ export function normalizeLookupPhrase(raw) {
     .trim();
 }
 
-export function collectIncidentRelationStrings(world, adjMap, card, maxRels = 6) {
+export function collectIncidentRelationStrings(world, adjMap, card, maxRels = 6, options = {}) {
+  const restrict = options?.actingForCreator === false;
   const rels = [];
   const incident = adjMap.get(card.nuid) ?? [];
   for (let i = 0; i < incident.length; i += 1) {
     const l = incident[i];
+    if (restrict && l.isSecret) continue;
     if (l.sourceNuid === card.nuid) {
       const tgt = world.cards.get(l.targetNuid);
-      if (tgt && !tgt.deleted) rels.push(`${l.relationshipType} ${tgt.title}`);
+      if (tgt && !tgt.deleted && (!restrict || !isCardHeimdallBoundaryRestricted(world, tgt))) {
+        rels.push(`${l.relationshipType} ${tgt.title}`);
+      }
     } else if (l.targetNuid === card.nuid) {
       const src = world.cards.get(l.sourceNuid);
-      if (src && !src.deleted) rels.push(`${src.title} ${l.relationshipType}`);
+      if (src && !src.deleted && (!restrict || !isCardHeimdallBoundaryRestricted(world, src))) {
+        rels.push(`${src.title} ${l.relationshipType}`);
+      }
     }
     if (rels.length >= maxRels) break;
   }
@@ -651,7 +658,7 @@ export function lookupVaultAndConceptInward(world, phrase, { message = '', obser
   const pushVisibleCard = (c) => {
     if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) return;
     if (cards.some((existing) => existing.nuid === c.nuid)) return;
-    const vis = rt.state.engine.queries.card.get({ nuid: c.nuid, observer, role });
+    const vis = rt.state.engine.queries.card.get({ nuid: c.nuid, observer, role, actingForCreator: role === 'creator' });
     if (vis && !vis.deleted) cards.push(vis);
   };
 
@@ -808,8 +815,8 @@ export function harvestTbdFieldWhispers(observer = 'creator:odin', role = 'creat
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
-  const frontier = rt.state.engine.queries.tbd.frontier({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
+  const frontier = rt.state.engine.queries.tbd.frontier({ observer, role, actingForCreator: role === 'creator' });
   const created = [];
   for (const item of frontier) {
     if (created.length >= maxNew || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;
@@ -927,7 +934,7 @@ export function harvestMissingSigFieldWhispers(
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const excludeCardFieldKeys = buildMissingSigExcludeSet(world);
   const preferList = [];
   if (Array.isArray(preferNuids)) {
@@ -951,6 +958,7 @@ export function harvestMissingSigFieldWhispers(
   const scan = rt.state.engine.queries.tbd.epistemicGaps({
     observer,
     role,
+    actingForCreator: role === 'creator',
     ...(targetNuid ? { targetNuid } : {}),
     maxPerCard,
     maxTotal,
@@ -1009,10 +1017,11 @@ export function harvestUnlinkedMentionWhispers(
   let activeCount = Array.from(world.whispers.values()).filter((w) => !w.dismissed).length;
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const scan = rt.state.engine.queries.tbd.epistemicGaps({
     observer,
     role,
+    actingForCreator: role === 'creator',
     ...(targetNuid ? { targetNuid } : {}),
     maxTotal,
   });
@@ -1059,7 +1068,7 @@ export function harvestSynsetEnrichmentWhispers(
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
   const lexicon = getDefaultYggdrasilLexicon();
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const scan = scanLexicalSeedAndGlossGaps(lexicon, visibleCards, {
     maxSynsetGaps: maxTotal * 2,
     maxGlossGaps: 0,
@@ -1095,14 +1104,19 @@ export function harvestSeededGlossClosureWhispers(
   if (activeCount >= WHISPER_SAFETY.maxActiveWhispers) return [];
 
   const lexicon = getDefaultYggdrasilLexicon();
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const { singleTokens: excludedEntityTokens } = collectEntityAndSourceExclusionTerms(world);
-  const scan = scanLexicalSeedAndGlossGaps(lexicon, visibleCards, {
-    maxSynsetGaps: 0,
-    maxGlossGaps: maxTotal * 4,
-    includeSeedGlosses,
-    includeVaultProse,
-  });
+  const scan = scanLexicalSeedAndGlossGaps(
+    lexicon,
+    visibleCards.filter((c) => !isCardHeimdallBoundaryRestricted(world, c)),
+    {
+      maxSynsetGaps: 0,
+      maxGlossGaps: maxTotal * 4,
+      includeSeedGlosses,
+      includeVaultProse,
+      shadowEnabled: Boolean(world.settings.shadowEnabled),
+    },
+  );
   const created = [];
   for (const gap of scan.glossClosureGaps) {
     if (created.length >= maxTotal || activeCount >= WHISPER_SAFETY.maxActiveWhispers) break;

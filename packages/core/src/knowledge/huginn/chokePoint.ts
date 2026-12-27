@@ -137,6 +137,116 @@ export function isShadowField(key: string, card?: CoreCardRecord): boolean {
   return isShadowFieldKey(key);
 }
 
+const SHADOW_BOX_TEXT_FAST_RE = /@shadow\s*[:{]|(?:^|\n)[ \t]*(?:sex|shadow)_[a-z0-9_]*[ \t]*[:=]/i;
+const SHADOW_FIELD_LINE_RE = /^[ \t]*(?:sex|shadow)_[a-z0-9_]*[ \t]*[:=]/i;
+
+function isWordCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+/**
+ * Strips `@SHADOW { ... }` blocks, `@SHADOW:` lines, and `sex_*:`/`shadow_*:`/`=` lines
+ * from card prose/field text using O(N) char-code scanning (no whole-doc split).
+ */
+export function stripShadowBoxText(raw: string): string {
+  if (!raw) return '';
+  if (!SHADOW_BOX_TEXT_FAST_RE.test(raw)) return raw;
+
+  const lower = raw.toLowerCase();
+  const len = raw.length;
+  const parts: string[] = [];
+  let cursor = 0;
+  let removedBlock = false;
+
+  while (cursor < len) {
+    const idx = lower.indexOf('@shadow', cursor);
+    if (idx < 0) break;
+    if (idx > 0 && isWordCharCode(raw.charCodeAt(idx - 1))) {
+      parts.push(raw.slice(cursor, idx + 7));
+      cursor = idx + 7;
+      continue;
+    }
+
+    let p = idx + 7;
+    while (p < len) {
+      const ws = raw.charCodeAt(p);
+      if (ws === 32 || ws === 9 || ws === 13 || ws === 10) p += 1;
+      else break;
+    }
+
+    const nextCode = p < len ? raw.charCodeAt(p) : -1;
+    if (nextCode === 123) {
+      removedBlock = true;
+      parts.push(raw.slice(cursor, idx));
+      let depth = 1;
+      let inQuote = 0;
+      p += 1;
+      while (p < len && depth > 0) {
+        const ch = raw.charCodeAt(p);
+        if (inQuote !== 0) {
+          if (ch === 92) {
+            p += 2;
+            continue;
+          }
+          if (ch === inQuote) inQuote = 0;
+        } else {
+          if (ch === 34 || ch === 39) inQuote = ch;
+          else if (ch === 123) depth += 1;
+          else if (ch === 125) depth -= 1;
+        }
+        p += 1;
+      }
+      if (depth > 0) {
+        cursor = len;
+        break;
+      }
+      cursor = p;
+      continue;
+    }
+
+    if (nextCode === 58) {
+      removedBlock = true;
+      parts.push(raw.slice(cursor, idx));
+      const nl = raw.indexOf('\n', p);
+      cursor = nl >= 0 ? nl : len;
+      continue;
+    }
+
+    parts.push(raw.slice(cursor, idx + 7));
+    cursor = idx + 7;
+  }
+
+  let noBlocks = raw;
+  if (removedBlock) {
+    if (cursor < len) parts.push(raw.slice(cursor));
+    noBlocks = parts.join('');
+  }
+
+  const keptLines: string[] = [];
+  let pos = 0;
+  let removedLine = false;
+  while (pos <= noBlocks.length) {
+    const nl = noBlocks.indexOf('\n', pos);
+    const line = nl >= 0 ? noBlocks.slice(pos, nl) : noBlocks.slice(pos);
+    if (SHADOW_FIELD_LINE_RE.test(line)) {
+      removedLine = true;
+    } else {
+      keptLines.push(line);
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+
+  if (!removedBlock && !removedLine) return raw;
+  return keptLines.join('\n').trim();
+}
+
+
 /**
  * Resolves the default visibility of a field key when not explicitly overridden in `card.fieldMeta`.
  */
@@ -628,9 +738,10 @@ export function filterCardForObserver(
     if (!shadowAllowed && isShadowField(key, card)) {
       continue;
     }
+    const safeValue = !shadowAllowed && typeof value === 'string' ? stripShadowBoxText(value) : value;
 
     if (access.level === 'author') {
-      filteredFields[key] = value;
+      filteredFields[key] = safeValue;
       continue;
     }
 
@@ -644,20 +755,20 @@ export function filterCardForObserver(
       if (metaSelf === 'unaware' || selfUnaware.has(key.toLowerCase())) {
         continue;
       }
-      filteredFields[key] = value;
+      filteredFields[key] = safeValue;
       continue;
     }
 
     // Other in-world observer
     if (access.revealedFields.has(key) || access.revealedFields.has('*')) {
-      filteredFields[key] = value;
+      filteredFields[key] = safeValue;
       continue;
     }
 
     const fieldRank = visibilityRank(visibility);
     const observerRank = visibilityRank(access.level);
     if (observerRank >= fieldRank) {
-      filteredFields[key] = value;
+      filteredFields[key] = safeValue;
     }
   }
 
@@ -673,10 +784,22 @@ export function filterCardForObserver(
         continue;
       }
       if (access.level === 'author') {
-        filteredComponents[cid] = {
-          ...inst,
-          fields: { ...inst.fields },
-        };
+        if (shadowAllowed) {
+          filteredComponents[cid] = {
+            ...inst,
+            fields: { ...inst.fields },
+          };
+        } else {
+          const nextCompFields: Record<string, unknown> = {};
+          for (const [fk, fv] of Object.entries(inst.fields)) {
+            if (isShadowField(fk, card)) continue;
+            nextCompFields[fk] = typeof fv === 'string' ? stripShadowBoxText(fv) : fv;
+          }
+          filteredComponents[cid] = {
+            ...inst,
+            fields: nextCompFields,
+          };
+        }
         continue;
       }
       const nextCompFields: Record<string, unknown> = {};
@@ -684,6 +807,7 @@ export function filterCardForObserver(
         if (!shadowAllowed && isShadowField(fk, card)) {
           continue;
         }
+        const safeFv = !shadowAllowed && typeof fv === 'string' ? stripShadowBoxText(fv) : fv;
         const vis = classifyFieldVisibility(fk, card);
         if (vis === 'author-only' || cid === 'core.Hooks' || cid === 'core.Themes' || cid === 'core.StoryStructure') {
           continue;
@@ -693,22 +817,22 @@ export function filterCardForObserver(
           if (metaSelf === 'unaware' || selfUnaware.has(fk.toLowerCase())) {
             continue;
           }
-          nextCompFields[fk] = fv;
+          nextCompFields[fk] = safeFv;
           continue;
         }
         const revealedByField = access.revealedFields.has(fk) || access.revealedFields.has('*');
         if (revealedByField) {
-          nextCompFields[fk] = fv;
+          nextCompFields[fk] = safeFv;
           continue;
         }
         if (cid === 'core.Secrets' || cid === 'core.Knowledge' || cid === 'core.Intent' || cid === 'core.Drives') {
           if (visibilityRank(access.level) >= visibilityRank('hidden')) {
-            nextCompFields[fk] = fv;
+            nextCompFields[fk] = safeFv;
           }
           continue;
         }
         if (visibilityRank(access.level) >= visibilityRank(vis)) {
-          nextCompFields[fk] = fv;
+          nextCompFields[fk] = safeFv;
         }
       }
       filteredComponents[cid] = {
@@ -718,8 +842,14 @@ export function filterCardForObserver(
     }
   }
 
+  const filteredContent =
+    !shadowAllowed && typeof card.content === 'string'
+      ? stripShadowBoxText(card.content)
+      : card.content;
+
   return {
     ...card,
+    content: filteredContent,
     tags: [...card.tags],
     fields: filteredFields,
     ...(filteredComponents !== undefined ? { components: filteredComponents } : {}),
@@ -744,32 +874,38 @@ export function filterMemoriesForObserver(
   const observerNuidNorm = observerCard ? normId(observerCard.nuid) : normId(ctx.observer);
   const qNorm = query?.trim().toLowerCase() ?? '';
 
-  const matched = world.memories.filter((mem) => {
+  const matched: EpisodicMemoryRecord[] = [];
+  for (const mem of world.memories) {
     const subjCard = mem.subjectNuid ? findCardByObserverRef(world, mem.subjectNuid, index) : undefined;
+    let cleanSummary = mem.summary;
     if (!shadowAllowed) {
       if (subjCard && (subjCard.sig.toUpperCase() === 'SEX' || isShadowTemplate(subjCard.templateId ?? ''))) {
-        return false;
+        continue;
       }
       if (mem.sourceFacts.some((fact) => isShadowField(fact, subjCard))) {
-        return false;
+        continue;
       }
       if (mem.summary.includes('[SHADOW]')) {
-        return false;
+        continue;
+      }
+      cleanSummary = stripShadowBoxText(mem.summary);
+      if (cleanSummary.length === 0 && mem.summary.trim().length > 0) {
+        continue;
       }
     }
     if (!authorMode) {
       if (normId(mem.ownerNuid) !== observerNuidNorm && normId(mem.ownerNuid) !== normId(ctx.observer)) {
-        return false;
+        continue;
       }
       if (subjCard && !evaluateEpistemicAccess(world, subjCard, ctx, index).allowed) {
-        return false;
+        continue;
       }
     }
-    if (qNorm && !mem.summary.toLowerCase().includes(qNorm) && !mem.sourceFacts.some((f) => f.toLowerCase().includes(qNorm))) {
-      return false;
+    if (qNorm && !cleanSummary.toLowerCase().includes(qNorm) && !mem.sourceFacts.some((f) => f.toLowerCase().includes(qNorm))) {
+      continue;
     }
-    return true;
-  });
+    matched.push(cleanSummary === mem.summary ? mem : { ...mem, summary: cleanSummary });
+  }
 
   matched.sort((a, b) => {
     if (b.salience !== a.salience) return b.salience - a.salience;
@@ -818,7 +954,7 @@ export function findUnlinkedEpistemicEntities(
   return unlinked.sort();
 }
 
-const ANCESTOR_AXES = new Set<ContainmentAxis>(['spatial', 'scope', 'compositional', 'taxonomic']);
+const ANCESTOR_AXES = new Set<string>(['spatial', 'scope', 'compositional', 'composition', 'taxonomic']);
 const INV_PARENT_VERBS = new Set([
   'contains',
   'has_part',
@@ -858,7 +994,7 @@ function resolveCardByRef(
   return findCardByObserverRef(world, ref, index);
 }
 
-function getDirectContainerParents(
+export function getDirectContainerParents(
   world: CoreWorldState,
   card: CoreCardRecord,
   index?: EpistemicWorldIndex,
@@ -879,7 +1015,9 @@ function getDirectContainerParents(
     }
   }
 
-  const candidateLinks = getCandidateLinksForRefs(world, cardNuidNorm, cardIdNorm, index);
+  const candidateLinks = Array.isArray(world?.links)
+    ? getCandidateLinksForRefs(world, cardNuidNorm, cardIdNorm, index)
+    : [];
   for (const link of candidateLinks) {
     const axis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
     if (!ANCESTOR_AXES.has(axis)) continue;
@@ -944,6 +1082,7 @@ function isCardBoundarySealed(card: CoreCardRecord, shadowEnabled: boolean): boo
   const b = card.boundary;
   if (!b) return false;
   if (b.state === 'sealed' || b.state === 'isolated') return true;
+  if (b.clearance === 'author-only') return true;
   if (b.epistemicPermMilli === 0) return true;
   if (b.shadowGated && !shadowEnabled) return true;
   return false;

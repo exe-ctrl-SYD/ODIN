@@ -43,6 +43,7 @@ import {
   filterCardForObserver,
   isAuthorUnfilteredRole,
   type ObserverRole,
+  type ReadObserverContext,
 } from '../huginn/chokePoint';
 
 export interface EvidenceFactItem {
@@ -166,6 +167,7 @@ export function buildEvidencePacket(
     readonly maxCards?: number;
     readonly observer?: string;
     readonly role?: ObserverRole;
+    readonly actingForCreator?: boolean;
     readonly extraSpans?: readonly EvidenceSpanItem[];
     readonly hypotheses?: readonly EvidenceHypothesisItem[];
     readonly rspEngine?: MetacognitiveRspEngine;
@@ -184,6 +186,11 @@ export function buildEvidencePacket(
   const maxCards = Math.max(1, Math.min(64, Math.trunc(options.maxCards ?? 16)));
   const observer = options.observer ?? 'creator:odin';
   const role: ObserverRole = options.role ?? 'creator';
+  const obsCtx: ReadObserverContext = {
+    observer,
+    role,
+    ...(options.actingForCreator !== undefined ? { actingForCreator: options.actingForCreator } : {}),
+  };
   const world = engine.store.getWorld(worldId);
 
   const facts: EvidenceFactItem[] = [];
@@ -198,7 +205,7 @@ export function buildEvidencePacket(
 
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
-    const vis = filterCardForObserver(world, card, { observer, role });
+    const vis = filterCardForObserver(world, card, obsCtx);
     if (!vis) continue;
     visibleCardByNuid.set(vis.nuid, vis);
     const hit = queryLows.length === 0 || queryLows.some((q) => cardMatchesQuery(vis, q));
@@ -321,7 +328,7 @@ export function buildEvidencePacket(
   }
 
   // 5. Look up canonical NodeBoundaryTable.tbdRollupCount (masking secret rollups for non-privileged observers).
-  const isPrivileged = isAuthorUnfilteredRole({ observer, role });
+  const isPrivileged = isAuthorUnfilteredRole(obsCtx);
   let boundaryTable = options.boundaries;
   let topologyIndex = options.topology;
   if (!boundaryTable || !topologyIndex) {

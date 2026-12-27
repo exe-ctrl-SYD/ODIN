@@ -4,7 +4,13 @@
 import type { LoreEngineInstance } from '../api/createEngine';
 import type { CoreCardRecord, CoreWorldState } from '../persistence/store';
 import { rollCounterPool } from '../rng/splitmix64';
-import { evaluateEpistemicAccess, filterCardForObserver, type ObserverRole } from './huginn/chokePoint';
+import {
+  evaluateEpistemicAccess,
+  filterCardForObserver,
+  isAuthorUnfilteredRole,
+  type ObserverRole,
+  type ReadObserverContext,
+} from './huginn/chokePoint';
 import {
   buildDirectedGraphIndexFromCoreWorld,
   executeLoreGraphQuery,
@@ -64,20 +70,19 @@ function cardHasAlias(card: CoreCardRecord, low: string): boolean {
 function resolveVisibleCard(
   world: CoreWorldState,
   ref: string,
-  observer: string,
-  role: ObserverRole,
+  obsCtx: ReadObserverContext,
 ): CoreCardRecord | null {
   const trimmed = ref.trim();
   if (!trimmed) return null;
   const direct = world.cards.get(trimmed);
   if (direct && !direct.deleted) {
-    return filterCardForObserver(world, direct, { observer, role });
+    return filterCardForObserver(world, direct, obsCtx);
   }
   const low = trimmed.toLowerCase();
   for (const c of world.cards.values()) {
     if (c.deleted) continue;
     if (c.title.trim().toLowerCase() === low || cardHasAlias(c, low)) {
-      return filterCardForObserver(world, c, { observer, role });
+      return filterCardForObserver(world, c, obsCtx);
     }
   }
   return null;
@@ -94,11 +99,18 @@ export function executeCatalogueOp(
   options: {
     readonly observer?: string;
     readonly role?: ObserverRole;
+    readonly actingForCreator?: boolean;
     readonly candidateIds?: ReadonlySet<string>;
   } = {},
 ): OdinOpResult {
   const observer = options.observer ?? 'creator:odin';
   const role: ObserverRole = options.role ?? 'creator';
+  const obsCtx: ReadObserverContext = {
+    observer,
+    role,
+    ...(options.actingForCreator !== undefined ? { actingForCreator: options.actingForCreator } : {}),
+  };
+  const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
   const world = engine.store.getWorld(worldId);
 
   if (!ODIN_OP_CATALOGUE.includes(call.op)) {
@@ -134,7 +146,7 @@ export function executeCatalogueOp(
     const matches: Array<{ nuid: string; title: string; snippet: string }> = [];
     for (const card of world.cards.values()) {
       if (card.deleted) continue;
-      const vis = filterCardForObserver(world, card, { observer, role });
+      const vis = filterCardForObserver(world, card, obsCtx);
       if (!vis) continue;
       const hay = `${vis.title} ${vis.content}`.toLowerCase();
       if (!qLow || hay.includes(qLow)) {
@@ -156,7 +168,7 @@ export function executeCatalogueOp(
     let total = 0;
     for (const card of world.cards.values()) {
       if (card.deleted) continue;
-      const vis = filterCardForObserver(world, card, { observer, role });
+      const vis = filterCardForObserver(world, card, obsCtx);
       if (!vis) continue;
       if (!filterType || vis.sig === filterType || vis.type === filterType) total += 1;
     }
@@ -171,7 +183,12 @@ export function executeCatalogueOp(
 
   if (call.op === 'plan') {
     const goalText = String(call.text ?? call.entity ?? 'close_gap').trim();
-    const tbd = engine.queries.tbd.epistemicGaps({ observer, role, maxTotal: 5 });
+    const tbd = engine.queries.tbd.epistemicGaps({
+      observer,
+      role,
+      ...(options.actingForCreator !== undefined ? { actingForCreator: options.actingForCreator } : {}),
+      maxTotal: 5,
+    });
     return {
       ok: true,
       op: 'plan',
@@ -182,7 +199,7 @@ export function executeCatalogueOp(
   }
 
   const entityRef = String(call.entity ?? '').trim();
-  const card = resolveVisibleCard(world, entityRef, observer, role);
+  const card = resolveVisibleCard(world, entityRef, obsCtx);
   if (!card) {
     return {
       ok: false,
@@ -221,7 +238,14 @@ export function executeCatalogueOp(
   if (call.op === 'relations') {
     const axisFilter = call.axis ? String(call.axis).trim().toLowerCase() : '';
     const rels = world.links
-      .filter((l) => (l.sourceNuid === card.nuid || l.targetNuid === card.nuid) && (!axisFilter || (l.axis ?? '') === axisFilter))
+      .filter((l) => {
+        if (l.sourceNuid !== card.nuid && l.targetNuid !== card.nuid) return false;
+        if (axisFilter && (l.axis ?? '') !== axisFilter) return false;
+        if (l.isSecret && !authorUnfiltered) return false;
+        const otherNuid = l.sourceNuid === card.nuid ? l.targetNuid : l.sourceNuid;
+        const other = world.cards.get(otherNuid);
+        return Boolean(other && !other.deleted && filterCardForObserver(world, other, obsCtx));
+      })
       .map((l) => ({
         id: l.id,
         sourceNuid: l.sourceNuid,
@@ -250,14 +274,15 @@ export function executeCatalogueOp(
     };
     for (const c of world.cards.values()) {
       if (c.deleted) continue;
-      const vis = filterCardForObserver(world, c, { observer, role });
+      const vis = filterCardForObserver(world, c, obsCtx);
       if (vis && vis.parentPlaceNuid === card.nuid) addChild(vis.nuid);
     }
     const containmentRels = new Set(['contains', 'has_part', 'contains_subtype', 'includes', 'comprises', 'anchors', 'mentions']);
     for (const l of world.links) {
+      if (l.isSecret && !authorUnfiltered) continue;
       if (l.sourceNuid === card.nuid && containmentRels.has(l.relationshipType)) {
         const tgt = world.cards.get(l.targetNuid);
-        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, { observer, role })) {
+        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, obsCtx)) {
           addChild(tgt.nuid);
         }
       }
@@ -265,9 +290,9 @@ export function executeCatalogueOp(
     if (children.length === 0) {
       for (const l of world.links) {
         if (l.sourceNuid !== card.nuid) continue;
-        if (l.isSecret && role !== 'creator' && !String(observer).startsWith('creator:')) continue;
+        if (l.isSecret && !authorUnfiltered) continue;
         const tgt = world.cards.get(l.targetNuid);
-        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, { observer, role })) {
+        if (tgt && !tgt.deleted && filterCardForObserver(world, tgt, obsCtx)) {
           addChild(tgt.nuid);
           if (children.length >= 64) break;
         }
@@ -286,15 +311,16 @@ export function executeCatalogueOp(
     const visibleCards: CoreCardRecord[] = [];
     for (const c of world.cards.values()) {
       if (c.deleted) continue;
-      const vis = filterCardForObserver(world, c, { observer, role });
+      const vis = filterCardForObserver(world, c, obsCtx);
       if (vis) visibleCards.push(vis);
     }
-    const graph = buildDirectedGraphIndexFromCoreWorld(visibleCards, world.links);
+    const visibleLinks = world.links.filter((l) => !l.isSecret || authorUnfiltered);
+    const graph = buildDirectedGraphIndexFromCoreWorld(visibleCards, visibleLinks);
     const depth = Math.max(1, Math.min(6, Math.trunc(call.depth ?? 2)));
     let query: LoreGraphQuery;
     if (call.op === 'path') {
       const targetCard = call.targetEntity
-        ? resolveVisibleCard(world, call.targetEntity, observer, role)
+        ? resolveVisibleCard(world, call.targetEntity, obsCtx)
         : null;
       if (!targetCard) {
         return {
@@ -339,7 +365,7 @@ export function executeCatalogueOp(
 
   if (call.op === 'compare') {
     const other = call.targetEntity
-      ? resolveVisibleCard(world, call.targetEntity, observer, role)
+      ? resolveVisibleCard(world, call.targetEntity, obsCtx)
       : null;
     if (!other) {
       return {
@@ -380,7 +406,7 @@ export function executeCatalogueOp(
   }
 
   // who_knows
-  const access = evaluateEpistemicAccess(world, card, { observer, role });
+  const access = evaluateEpistemicAccess(world, card, obsCtx);
   return {
     ok: true,
     op: 'who_knows',

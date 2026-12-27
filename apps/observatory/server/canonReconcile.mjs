@@ -140,7 +140,7 @@ export async function verifyReparentProposalWithLm(proposal, { observer = 'creat
 
 export function runCanonReconciliationScan(observer = 'creator:odin', role = 'creator', options = {}) {
   const world = rt.state.engine.store.getWorld('default');
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const lexicon = getDefaultYggdrasilLexicon();
   const stagedWhispers = buildStagedWhisperFactCheckInputs();
   const mergedOptions = {
@@ -194,7 +194,7 @@ export function runScopedCanonCheckForWhisper(wid, observer = 'creator:odin', ro
   const stagedInputs = buildStagedWhisperFactCheckInputs().filter((sw) => sw.whisperId === wid);
   if (stagedInputs.length === 0) return { proposals: [] };
   const targetNuid = stagedInputs[0]?.targetNuid || stagedInputs[0]?.sourceNuid || '';
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const visibleMap = new Map(visibleCards.map((c) => [c.nuid, c]));
   const scopedNuids = new Set();
   if (targetNuid && visibleMap.has(targetNuid)) scopedNuids.add(targetNuid);

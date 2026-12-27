@@ -181,9 +181,10 @@ export function collectChatOdinTelemetry({
     }
   }
 
+  const actingForCreator = role === 'creator';
   const focalCard =
     focalNuid && world.cards.has(focalNuid)
-      ? rt.state.engine.queries.card.get({ nuid: focalNuid, observer, role })
+      ? rt.state.engine.queries.card.get({ nuid: focalNuid, observer, role, actingForCreator })
       : null;
   const multiSynth = cleanMsg
     ? synthesizeMultiSentenceResponse({
@@ -327,10 +328,11 @@ export function buildOfflineGroundedReply({
   const gapTbdCards = [];
   const gapMergeCards = [];
   let provisionalCount = 0;
+  const actingForCreator = role === 'creator';
   if (isGapQuery) {
     for (const rawCard of world.cards.values()) {
       if (rawCard.nuid === ROOT_ANCHOR_NUID || rawCard.deleted || isColdStorageCard(rawCard)) continue;
-      const visible = rt.state.engine.queries.card.get({ nuid: rawCard.nuid, observer, role });
+      const visible = rt.state.engine.queries.card.get({ nuid: rawCard.nuid, observer, role, actingForCreator });
       if (!visible) continue;
       const fields = visible.fields ?? {};
       if (fields.status === 'provisional') provisionalCount += 1;
@@ -361,7 +363,7 @@ export function buildOfflineGroundedReply({
 
   const cardSummaries = [];
   for (const nuid of topCardNuids.slice(0, 6)) {
-    const visible = rt.state.engine.queries.card.get({ nuid, observer, role });
+    const visible = rt.state.engine.queries.card.get({ nuid, observer, role, actingForCreator });
     if (!visible) continue;
     const sourcesRaw = String(visible.fields?.source_docs ?? visible.fields?.source_doc ?? '').trim();
     const mergeCands = String(visible.fields?.merge_candidates ?? '').trim();
@@ -370,10 +372,11 @@ export function buildOfflineGroundedReply({
     let totalLinkCount = 0;
     for (const link of world.links) {
       if (link.sourceNuid !== visible.nuid && link.targetNuid !== visible.nuid) continue;
+      if (link.isSecret && !actingForCreator) continue;
       totalLinkCount += 1;
       if (visibleLinks.length >= 5) continue;
       const otherNuid = link.sourceNuid === visible.nuid ? link.targetNuid : link.sourceNuid;
-      const otherVisible = rt.state.engine.queries.card.get({ nuid: otherNuid, observer, role });
+      const otherVisible = rt.state.engine.queries.card.get({ nuid: otherNuid, observer, role, actingForCreator });
       if (!otherVisible) continue;
       const srcTitle = link.sourceNuid === visible.nuid ? visible.title : otherVisible.title;
       const tgtTitle = link.targetNuid === visible.nuid ? visible.title : otherVisible.title;
@@ -450,17 +453,23 @@ export function buildOfflineGroundedReply({
 }
 
 export function askOfflineGrounded(message, { observer = 'creator:odin', role = 'creator' } = {}) {
+  const actingForCreator = role === 'creator';
   const world = rt.state.engine.store.getWorld('default');
   reindexWorldSemantics();
-  const semanticHits = semanticIndex.search(String(message ?? ''), 6);
-  const focalNuid = semanticHits[0]?.nuid ?? getFocalNuid(world);
+  const visibleCards = rt.state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator });
+  const visibleMap = new Map(visibleCards.map((c) => [c.nuid, c]));
+  const semanticHits = semanticIndex.search(String(message ?? ''), 6).filter((h) => visibleMap.has(h.nuid));
+  const focalNuid =
+    semanticHits[0]?.nuid ??
+    visibleCards.find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid ??
+    (actingForCreator ? getFocalNuid(world) : null);
   const core = getSessionCore();
   let loreContext = '';
-  if (focalNuid && world.cards.has(focalNuid)) {
+  if (focalNuid && visibleMap.has(focalNuid)) {
     const horizon = core.assembleFractalHorizon(
       world,
       focalNuid,
-      { observer, role },
+      { observer, role, actingForCreator },
       {
         maxZoom: 1,
         queryText: String(message ?? '').trim(),
@@ -489,7 +498,10 @@ export function askOfflineGrounded(message, { observer = 'creator:odin', role = 
   });
   const beliefContext = semanticHits
     .slice(0, 6)
-    .map((h) => collectCardBeliefSummary(world.cards.get(h.nuid)))
+    .map((h) => {
+      const vis = rt.state.engine.queries.card.get({ nuid: h.nuid, observer, role, actingForCreator });
+      return vis ? collectCardBeliefSummary(vis) : null;
+    })
     .filter(Boolean);
   return { reply, semanticHits, focalNuid, beliefContext };
 }

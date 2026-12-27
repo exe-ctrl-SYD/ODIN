@@ -6,9 +6,11 @@ import {
   compareCodeUnit,
   defaultRootSynsetForPos,
   edgeIntroducedCardFields,
+  filterCardForObserver,
   foldEntityName,
   formatConceptId,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
   isReservedSigOrSystemRef,
   normalizeLexicalPos,
 } from '../../../../packages/core/dist/index.js';
@@ -24,6 +26,7 @@ import { extractDocumentText } from '../../pdfExtract.mjs';
 import {
   YGGDRASIL_MAX_BODY_BYTES,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import { getRawUnknownGapScan } from '../ingestionEngine.mjs';
@@ -188,7 +191,23 @@ if (req.method === 'GET' && url.pathname === '/api/lexicon/inspect') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/whispers') {
-    const rawWhispers = getActiveParsedWhispers();
+    const observer = url.searchParams.get('observer') ?? 'creator:odin';
+    const role = url.searchParams.get('role') ?? 'creator';
+    const actingForCreator = role === 'creator';
+    const world = rt.state.engine.store.getWorld('default');
+    const allWhispers = getActiveParsedWhispers();
+    const rawWhispers = actingForCreator
+      ? allWhispers
+      : allWhispers.filter((w) => {
+          if (w.source === 'ymir' || w.kind === 'ymir_proposal') return false;
+          if (!w.targetNuid) return true;
+          const card = world.cards.get(w.targetNuid);
+          if (!card) return false;
+          return Boolean(
+            filterCardForObserver(world, card, { observer, role, actingForCreator: false }) &&
+            !isCardHeimdallBoundaryRestricted(world, card),
+          );
+        });
     sendJson(res, 200, {
       whispers: rawWhispers,
       runner: getWhisperRunnerStatus(rawWhispers),
@@ -199,6 +218,7 @@ if (req.method === 'GET' && url.pathname === '/api/whispers') {
 
 if (req.method === 'POST' && url.pathname === '/api/whispers/scan') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/scan')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const hasManualInput =
@@ -322,6 +342,7 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/dismiss') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/dismiss')) return true;
     const world = rt.state.engine.store.getWorld('default');
     let dismissedCount = 0;
 
@@ -385,6 +406,7 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/resolve') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/resolve')) return true;
     if (whisperRunner.inFlight) {
       sendJson(res, 409, { error: 'Another LM whisper request is currently in flight. Please wait for it to finish.' });
       return true;
@@ -448,6 +470,7 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/approve') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/approve')) return true;
     const action = body.action === 'reject' ? 'reject' : 'approve';
     const targetIds = body.approveAll === true
       ? Array.from(rt.state.stagedWhisperProposals.keys())
@@ -502,6 +525,7 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/approve') {
 
 if (req.method === 'POST' && url.pathname === '/api/whispers/auto') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/auto')) return true;
     const action = String(body.action ?? 'status').trim().toLowerCase();
     if (action === 'stop') {
       stopWhisperAutoRunner('Stopped by user');
@@ -576,6 +600,7 @@ if (req.method === 'POST' && url.pathname === '/api/lexicon/commit') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/lexicon/commit')) return true;
     const lemma = String(body.lemma ?? '').trim();
     const gloss = String(body.gloss ?? '').trim();
     if (!lemma || !gloss) {
@@ -722,6 +747,7 @@ if (req.method === 'DELETE' && url.pathname === '/api/lexicon') {
     const id = String(url.searchParams.get('id') ?? '').trim();
     const observer = url.searchParams.get('observer') ?? 'creator:odin';
     const role = url.searchParams.get('role') ?? 'creator';
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/lexicon')) return true;
     if (!id) {
       sendJson(res, 400, { error: 'Query parameter "id" is required.' });
       return true;
@@ -1095,6 +1121,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/plan') {
 
 if (req.method === 'POST' && url.pathname === '/api/yggdrasil/commit') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/yggdrasil/commit')) return true;
     if (rejectIfJobActive(res)) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
@@ -1178,6 +1205,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/commit') {
 
 if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/learn-concept')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const term = String(body.term ?? '').trim();
@@ -1244,6 +1272,7 @@ if (req.method === 'POST' && url.pathname === '/api/learn-concept') {
 
 if (req.method === 'POST' && url.pathname === '/api/whispers/queue') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/whispers/queue')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const action = String(body.action ?? 'status').trim().toLowerCase();
@@ -1301,6 +1330,7 @@ if (req.method === 'POST' && url.pathname === '/api/whispers/queue') {
 
   if (req.method === 'POST' && url.pathname === '/api/research/quarantine-ingest') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/research/quarantine-ingest')) return true;
     const docs = Array.isArray(body?.documents) ? body.documents : [];
     const onlineEnabled = Boolean(rt.onlineResearchEnabled);
     const blockedDocs = docs.filter((d) => Boolean(d?.requiresNetworkFetch) && !onlineEnabled);

@@ -266,7 +266,11 @@ export function detectEverydayPromisesAndContradictions(
   const currentDateIso = extractIsoDate(options.currentDateIso) ?? '2026-12-21';
   const filterByObserver = options.observer !== undefined || options.role !== undefined;
   const obsCtx = filterByObserver
-    ? { observer: options.observer ?? 'external:check', role: options.role ?? 'external' }
+    ? {
+        observer: options.observer ?? 'external:check',
+        role: options.role ?? 'external',
+        actingForCreator: (options.role ?? 'external') === 'creator',
+      }
     : null;
   const epIdx = obsCtx ? buildEpistemicWorldIndex(world) : undefined;
 

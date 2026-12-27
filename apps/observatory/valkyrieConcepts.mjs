@@ -33,7 +33,7 @@ export function collectConceptScoutInputs({ state, world, chatSession, observer,
   const texts = userTurns.map((t) => ({ text: String(t.text ?? '') }));
 
   const visibleSet = new Set(
-    state.engine.queries.card.list({ worldId: 'default', observer, role }).map((c) => c.nuid),
+    state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator: role === 'creator' }).map((c) => c.nuid),
   );
   const blockedSourceNuids = new Set();
   const hiddenTerms = new Set();

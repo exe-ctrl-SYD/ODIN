@@ -67,6 +67,8 @@ import {
   isColdStorageCard,
   isLexicalConceptCard,
   isProvisionalCoinedCard,
+  isShadowField,
+  isShadowTemplate,
   isSystemProtectedCard,
   normalizeSourceTrustTier,
   registerLearningActions,
@@ -74,6 +76,7 @@ import {
   resetDefaultYggdrasilLexicon,
   resolveSigil,
   resolveTemplateField,
+  stripShadowBoxText,
 } from '../../../packages/core/dist/index.js';
 import { learnCompoundConceptLoop } from '../../../packages/linguistics/dist/index.js';
 import {
@@ -410,18 +413,36 @@ export function computeSemanticWorldFingerprint(world) {
   for (const card of world.cards.values()) {
     if (!card.deleted) versionSum += Number(card.version ?? 1);
   }
-  return `${world.cards.size}:${world.links.length}:${world.nuidAliases.size}:${world.changes.length}:${world.tick}:${versionSum}`;
+  return `${world.cards.size}:${world.links.length}:${world.nuidAliases.size}:${world.changes.length}:${world.tick}:${versionSum}:${world.settings?.shadowEnabled ? 1 : 0}`;
 }
 
-export function buildSemanticCardFieldText(card) {
+export function isShadowCardBlockedFromSemantics(card, shadowEnabled) {
+  return Boolean(
+    !shadowEnabled &&
+      (String(card?.sig ?? '').toUpperCase() === 'SEX' ||
+        isShadowTemplate(card?.templateId ?? '') ||
+        Boolean(card?.boundary?.shadowGated)),
+  );
+}
+
+export function buildSemanticCardFieldText(card, shadowEnabled = false) {
   return Object.entries(card.fields ?? {})
-    .filter(([k, v]) => !INTERNAL_SEMANTIC_FIELD_KEYS.has(k) && v !== undefined && v !== null && String(v).trim() !== '')
-    .map(([k, v]) => `${k.replace(/_/g, ' ')} ${String(v)}`)
+    .filter(([k, v]) => {
+      if (INTERNAL_SEMANTIC_FIELD_KEYS.has(k) || v === undefined || v === null) return false;
+      if (!shadowEnabled && isShadowField(k, card)) return false;
+      const clean = shadowEnabled ? String(v) : stripShadowBoxText(String(v));
+      return clean.trim() !== '';
+    })
+    .map(([k, v]) => {
+      const clean = shadowEnabled ? String(v) : stripShadowBoxText(String(v));
+      return `${k.replace(/_/g, ' ')} ${clean}`;
+    })
     .join(' ');
 }
 
 export function upsertSingleCardSemantics(card, world) {
-  if (!card || card.deleted || isColdStorageCard(card)) {
+  const shadowEnabled = Boolean(world.settings?.shadowEnabled);
+  if (!card || card.deleted || isColdStorageCard(card) || isShadowCardBlockedFromSemantics(card, shadowEnabled)) {
     if (card?.nuid) semanticIndex.remove(card.nuid);
   } else {
     const aliases = [];
@@ -436,16 +457,21 @@ export function upsertSingleCardSemantics(card, world) {
       const rel = String(link.relationshipType ?? 'related_to').replace(/_/g, ' ');
       if (link.sourceNuid === card.nuid) {
         const tgt = world.cards.get(link.targetNuid);
-        if (tgt && !tgt.deleted) relations.push(`${rel} ${tgt.title}`);
+        if (tgt && !tgt.deleted && !isShadowCardBlockedFromSemantics(tgt, shadowEnabled)) {
+          relations.push(`${rel} ${tgt.title}`);
+        }
       } else if (link.targetNuid === card.nuid) {
         const src = world.cards.get(link.sourceNuid);
-        if (src && !src.deleted) relations.push(`${src.title} ${rel}`);
+        if (src && !src.deleted && !isShadowCardBlockedFromSemantics(src, shadowEnabled)) {
+          relations.push(`${src.title} ${rel}`);
+        }
       }
     }
+    const safeContent = shadowEnabled ? (card.content ?? '') : stripShadowBoxText(card.content ?? '');
     semanticIndex.upsert(
       card.nuid,
       card.title,
-      `${card.content ?? ''} ${buildSemanticCardFieldText(card)}`,
+      `${safeContent} ${buildSemanticCardFieldText(card, shadowEnabled)}`,
       card.tags ?? [],
       { aliases, relations },
     );
@@ -463,6 +489,7 @@ export function removeSingleCardSemantics(nuid, world) {
 export function reindexWorldSemantics(force = false) {
   if (!rt.state?.engine) return 0;
   const world = rt.state.engine.store.getWorld('default');
+  const shadowEnabled = Boolean(world.settings?.shadowEnabled);
   const fp = computeSemanticWorldFingerprint(world);
   if (!force && fp === rt.lastSemanticIndexFp && semanticIndex.size > 0) {
     return semanticIndex.size;
@@ -482,7 +509,16 @@ export function reindexWorldSemantics(force = false) {
   for (const link of world.links) {
     const src = world.cards.get(link.sourceNuid);
     const tgt = world.cards.get(link.targetNuid);
-    if (!src || src.deleted || !tgt || tgt.deleted) continue;
+    if (
+      !src ||
+      src.deleted ||
+      !tgt ||
+      tgt.deleted ||
+      isShadowCardBlockedFromSemantics(src, shadowEnabled) ||
+      isShadowCardBlockedFromSemantics(tgt, shadowEnabled)
+    ) {
+      continue;
+    }
     const rel = String(link.relationshipType ?? 'related_to').replace(/_/g, ' ');
     let srcRels = relationsByNuid.get(src.nuid);
     if (!srcRels) {
@@ -498,12 +534,13 @@ export function reindexWorldSemantics(force = false) {
     if (tgtRels.length < 12) tgtRels.push(`${src.title} ${rel}`);
   }
   for (const card of world.cards.values()) {
-    if (card.deleted || isColdStorageCard(card)) continue;
-    const fieldText = buildSemanticCardFieldText(card);
+    if (card.deleted || isColdStorageCard(card) || isShadowCardBlockedFromSemantics(card, shadowEnabled)) continue;
+    const fieldText = buildSemanticCardFieldText(card, shadowEnabled);
+    const safeContent = shadowEnabled ? (card.content ?? '') : stripShadowBoxText(card.content ?? '');
     semanticIndex.upsert(
       card.nuid,
       card.title,
-      `${card.content ?? ''} ${fieldText}`,
+      `${safeContent} ${fieldText}`,
       card.tags ?? [],
       {
         aliases: aliasesByNuid.get(card.nuid),
@@ -1687,7 +1724,9 @@ export function loadWorkspaceIntoSession(workspaceId) {
 }
 
 export function isAuthorObserver(observer, role) {
-  if (role === 'creator' || role === 'system') return true;
+  if (role !== undefined && role !== null && String(role).trim() !== '') {
+    return role === 'creator' || role === 'system';
+  }
   const low = String(observer ?? '').toLowerCase();
   return low === 'creator' || low.startsWith('creator:') || low === 'system' || low.startsWith('system:');
 }

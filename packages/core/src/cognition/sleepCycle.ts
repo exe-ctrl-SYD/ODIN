@@ -15,14 +15,14 @@ import {
 } from './factHistory';
 import { ALCHEMICAL_MARKS, NexusRegistry, resolveSigil } from '../cards/nuid';
 import { classifyEntitySig, inferSemanticRelationVerb } from '../cards/sigClassifier';
-import { getDefaultTemplateForSig } from '../cards/templateRegistry';
+import { getDefaultTemplateForSig, isShadowTemplate } from '../cards/templateRegistry';
 import {
   isLexicalConceptCard,
   isReservedSigOrSystemRef,
   isSystemProtectedCard,
   sanitizeWhisperTargetTitle,
 } from '../knowledge/huginn/systemBoundaryGuard';
-import { filterCardForObserver, type ObserverRole } from '../knowledge/huginn/chokePoint';
+import { filterCardForObserver, stripShadowBoxText, type ObserverRole } from '../knowledge/huginn/chokePoint';
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
 import {
   createSleepDStarRouteCache,
@@ -1392,15 +1392,23 @@ export function searchColdStorageCards(
     aliasesByTarget.set(alias.targetNuid, list);
   }
 
+  const shadowEnabled = Boolean(world.settings?.shadowEnabled);
   const hits: ColdStorageSearchHit[] = [];
   for (const card of world.cards.values()) {
     if (!isColdStorageCard(card)) continue;
+    if (
+      !shadowEnabled &&
+      (String(card.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(card.templateId ?? ''))
+    ) {
+      continue;
+    }
     const aliases = aliasesByTarget.get(card.nuid) ?? [];
     const coldReason = String(card.fields?.cold_reason ?? '').trim();
     const mergedInto = card.fields?.cold_merged_into ? String(card.fields.cold_merged_into).trim() : null;
     const sourceDocs = listCardSourceDocs(card);
+    const safeContent = shadowEnabled ? (card.content ?? '') : stripShadowBoxText(card.content ?? '');
     const haystack = foldEntityName(
-      `${card.title} ${aliases.join(' ')} ${coldReason} ${card.content ?? ''} ${sourceDocs.join(' ')}`,
+      `${card.title} ${aliases.join(' ')} ${coldReason} ${safeContent} ${sourceDocs.join(' ')}`,
     );
 
     let scoreMilli = 0;
@@ -1429,7 +1437,7 @@ export function searchColdStorageCards(
       mergedIntoNuid: mergedInto,
       sourceDocs,
       aliases,
-      snippet: String(card.content ?? '').trim().slice(0, 220),
+      snippet: String(safeContent).trim().slice(0, 220),
       scoreMilli,
     });
   }
@@ -2348,7 +2356,7 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       sleepAccessCache.set(card.nuid, false);
       return false;
     }
-    const allowed = filterCardForObserver(world, card, { observer, role }) !== null;
+    const allowed = filterCardForObserver(world, card, { observer, role, actingForCreator: false }) !== null;
     sleepAccessCache.set(card.nuid, allowed);
     return allowed;
   };

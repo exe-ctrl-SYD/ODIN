@@ -1,7 +1,28 @@
 // @target: /apps/observatory/chatTools.mjs | @lang: javascript | @theory: Cognitive Architecture & Agent Tool Dispatch
 // @intent: Expose Odin's Huginn, Mimir, Whispers, Norn, Valkyrie, Op Catalogue, and Sleep Cycle tools to /api/chat under Heimdall visibility and undoable batchId invariants.
 
-import { executeCatalogueOp } from '../../packages/core/dist/index.js';
+import {
+  executeCatalogueOp,
+  filterCardForObserver,
+  isCardHeimdallBoundaryRestricted,
+} from '../../packages/core/dist/index.js';
+
+const CREATOR_ONLY_CHAT_TOOLS = new Set([
+  'whisper_scan',
+  'mimir_create_card',
+  'mimir_create_link',
+  'mimir_undo',
+  'valkyrie_fork',
+  'concept_proposals',
+  'concept_apply',
+  'concept_dismiss',
+  'sleep_step',
+  'organize_sources',
+  'task_create',
+  'task_step',
+  'task_status',
+  'task_control',
+]);
 
 export async function executeChatTool(toolIntent, ctx) {
   const {
@@ -31,9 +52,32 @@ export async function executeChatTool(toolIntent, ctx) {
   } = ctx;
 
   const sub = toolIntent?.subIntent;
+  const actingForCreator = role === 'creator';
+
+  if (!actingForCreator && CREATOR_ONLY_CHAT_TOOLS.has(sub)) {
+    return {
+      ok: false,
+      tool: sub,
+      mutated: false,
+      summary: `Creator role required for chat tool "${sub}".`,
+      data: { forbidden: true },
+    };
+  }
 
   if (sub === 'learning_agenda') {
-    const whispers = getActiveParsedWhispers();
+    const allWhispers = getActiveParsedWhispers();
+    const whispers = actingForCreator
+      ? allWhispers
+      : allWhispers.filter((w) => {
+          if (w.source === 'ymir' || w.kind === 'ymir_proposal') return false;
+          if (!w.targetNuid) return true;
+          const card = world.cards.get(w.targetNuid);
+          if (!card) return false;
+          return Boolean(
+            filterCardForObserver(world, card, { observer, role, actingForCreator: false }) &&
+            !isCardHeimdallBoundaryRestricted(world, card),
+          );
+        });
     if (whispers.length === 0) {
       return {
         ok: true,
@@ -68,7 +112,7 @@ export async function executeChatTool(toolIntent, ctx) {
 
   if (sub === 'whisper_scan') {
     let added = 0;
-    const visibleCards = state.engine.queries.card.list({ worldId: 'default', observer, role });
+    const visibleCards = state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator: role === 'creator' });
     for (const c of visibleCards.slice(0, 40)) {
       if (!c || c.deleted || c.nuid.startsWith('CONCEPT:')) continue;
       if (c.content) {
@@ -95,7 +139,8 @@ export async function executeChatTool(toolIntent, ctx) {
   if (sub === 'huginn_parents') {
     const targetName = String(toolIntent.target ?? '').trim();
     const rawCard = targetName ? findCardByRef(world, targetName) : null;
-    const card = rawCard ? state.engine.queries.card.get({ nuid: rawCard.nuid, observer, role }) : null;
+    const actingForCreator = role === 'creator';
+    const card = rawCard ? state.engine.queries.card.get({ nuid: rawCard.nuid, observer, role, actingForCreator }) : null;
     if (!card) {
       return {
         ok: false,
@@ -105,12 +150,12 @@ export async function executeChatTool(toolIntent, ctx) {
       };
     }
     const visibleSet = new Set(
-      state.engine.queries.card.list({ worldId: 'default', observer, role }).map((c) => c.nuid),
+      state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator }).map((c) => c.nuid),
     );
     const incoming = [];
     const outgoing = [];
     for (const l of world.links) {
-      if (l.isSecret && role !== 'creator' && !String(observer).startsWith('creator:')) continue;
+      if (l.isSecret && !actingForCreator) continue;
       if (!visibleSet.has(l.sourceNuid) || !visibleSet.has(l.targetNuid)) continue;
       if (l.targetNuid === card.nuid) {
         const other = world.cards.get(l.sourceNuid);
@@ -146,10 +191,11 @@ export async function executeChatTool(toolIntent, ctx) {
   if (sub === 'huginn_path') {
     const fromName = String(toolIntent.from ?? '').trim();
     const toName = String(toolIntent.to ?? '').trim();
+    const actingForCreator = role === 'creator';
     const rawFrom = fromName ? findCardByRef(world, fromName) : null;
     const rawTo = toName ? findCardByRef(world, toName) : null;
-    const fromCard = rawFrom ? state.engine.queries.card.get({ nuid: rawFrom.nuid, observer, role }) : null;
-    const toCard = rawTo ? state.engine.queries.card.get({ nuid: rawTo.nuid, observer, role }) : null;
+    const fromCard = rawFrom ? state.engine.queries.card.get({ nuid: rawFrom.nuid, observer, role, actingForCreator }) : null;
+    const toCard = rawTo ? state.engine.queries.card.get({ nuid: rawTo.nuid, observer, role, actingForCreator }) : null;
     if (!fromCard || !toCard) {
       return {
         ok: false,
@@ -169,11 +215,11 @@ export async function executeChatTool(toolIntent, ctx) {
     }
 
     const visibleSet = new Set(
-      state.engine.queries.card.list({ worldId: 'default', observer, role }).map((c) => c.nuid),
+      state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator }).map((c) => c.nuid),
     );
     const adj = new Map();
     for (const l of world.links) {
-      if (l.isSecret && role !== 'creator' && !String(observer).startsWith('creator:')) continue;
+      if (l.isSecret && !actingForCreator) continue;
       if (!visibleSet.has(l.sourceNuid) || !visibleSet.has(l.targetNuid)) continue;
       const fwd = adj.get(l.sourceNuid) ?? [];
       fwd.push({ next: l.targetNuid, rel: l.relationshipType || 'related_to', dir: 'forward' });
@@ -741,6 +787,7 @@ export async function executeChatTool(toolIntent, ctx) {
     const opRes = executeCatalogueOp(state.engine, 'default', toolIntent, {
       observer,
       role,
+      actingForCreator: role === 'creator',
       ...(toolIntent.candidateIds ? { candidateIds: new Set(toolIntent.candidateIds) } : {}),
     });
     return {

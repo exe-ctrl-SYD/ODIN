@@ -12,6 +12,7 @@ import {
 import type { ContainmentAxis, CoreCardRecord, CoreLinkRecord, CoreWorldState, EdgeDirection } from '../persistence/store';
 import { CognitiveOntologyRegistry } from './cognitiveOntology';
 import { MetacognitiveRspEngine } from './metacognitiveRsp';
+import { isCardHeimdallBoundaryRestricted } from './taskSchema';
 import { attendWorkingDesk, type WorkingDeskVisibility } from './workingDesk';
 
 export interface HeimdallTraceDecision {
@@ -63,6 +64,7 @@ export interface DeterministicTurnTraceOptions {
   readonly turnIndex?: number;
   readonly observer?: string;
   readonly role?: ObserverRole;
+  readonly actingForCreator?: boolean;
   readonly focalNuid?: string;
   readonly queryTerms?: readonly string[];
   readonly maxDepth?: number;
@@ -177,7 +179,11 @@ export function captureDeterministicTurnTrace(
   const maxMuninnSlots = clampInt(options.maxMuninnSlots ?? 8, 0, 64);
   const maxYmirSleepChoices = clampInt(options.maxYmirSleepChoices ?? 8, 0, 32);
 
-  const obsCtx: ReadObserverContext = { observer, role };
+  const obsCtx: ReadObserverContext = {
+    observer,
+    role,
+    ...(options.actingForCreator !== undefined ? { actingForCreator: options.actingForCreator } : {}),
+  };
   const isPrivileged = isAuthorUnfilteredRole(obsCtx);
   const epIdx = !isPrivileged ? buildEpistemicWorldIndex(world) : undefined;
 
@@ -211,12 +217,13 @@ export function captureDeterministicTurnTrace(
 
     const filtered = filterCardForObserver(world, raw, obsCtx, epIdx);
     if (!filtered) {
+      const isRestricted = isSealedOrIsolated || isCardHeimdallBoundaryRestricted(world, raw);
       if (heimdallDecisions.length < maxHeimdallEntries) {
         heimdallDecisions.push({
-          nuid: isSealedOrIsolated ? redactedNuidLabel(nuid) : nuid,
+          nuid: isRestricted ? redactedNuidLabel(nuid) : nuid,
           decision: 'deny',
           boundaryState: bState,
-          reason: isSealedOrIsolated ? 'sealed_boundary_denied' : 'clearance_denied',
+          reason: isRestricted ? 'sealed_boundary_denied' : 'clearance_denied',
           sealedPayloadRedacted: true,
         });
       }

@@ -135,6 +135,17 @@ export function isOriginAllowed(req) {
   return null;
 }
 
+export function rejectNonCreatorRole(res, rawRole, actionLabel) {
+  if (rawRole === undefined || rawRole === null) return false;
+  const normalized = String(rawRole).trim().toLowerCase();
+  if (!normalized || normalized === 'creator') return false;
+  sendJson(res, 403, {
+    ok: false,
+    error: `Creator role required for ${actionLabel}.`,
+  });
+  return true;
+}
+
 export function serveStaticAsset(req, res, url, errorStore) {
   const asset = req.method === 'GET' ? STATIC_ASSETS.get(url.pathname) : undefined;
   if (!asset) return false;

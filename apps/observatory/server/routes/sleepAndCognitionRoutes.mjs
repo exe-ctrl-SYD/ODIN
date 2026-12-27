@@ -17,9 +17,11 @@ import {
   defaultRootSynsetForPos,
   enumerateCspSolutionsUpTo,
   extractYmirOverlayDirectives,
+  filterCardForObserver,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   injectModulationIntoArena,
+  isCardHeimdallBoundaryRestricted,
   isSeedSynset,
   measureSleepCompounding,
   nextBestClue,
@@ -56,6 +58,7 @@ import {
 import {
   ROOT_ANCHOR_NUID,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import { buildKnowledgeMapPayload } from '../knowledgeMapBuilder.mjs';
@@ -115,13 +118,18 @@ if (req.method === 'POST' && url.pathname === '/api/synthesize') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    const actingForCreator = role === 'creator';
     const world = rt.state.engine.store.getWorld('default');
     const focalNuid = body.focalNuid && world.cards.has(body.focalNuid) ? body.focalNuid : getFocalNuid(world);
+    const visibleFocal = world.cards.has(focalNuid)
+      ? rt.state.engine.queries.card.get({ nuid: focalNuid, observer, role, actingForCreator })
+      : null;
     const ctx = world.cards.has(focalNuid)
       ? rt.state.engine.queries.context.loreContext({
         focalNuid,
         observer,
         role,
+        actingForCreator,
         purpose: 'writing',
       })
       : { text: '' };
@@ -129,7 +137,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesize') {
     const synth = await generateGroundedOrLoopback({
       seed: Number(body.seed ?? 42),
       loreContextText: ctx.text,
-      actorLabel: winner?.name ?? world.cards.get(focalNuid)?.title ?? 'Odin',
+      actorLabel: winner?.name ?? visibleFocal?.title ?? 'Odin',
       goalSummary: winner?.selectedGoalId ?? 'vault synthesis',
       planSteps: winner?.planSteps ?? [],
       branchId: winner?.branchId ?? 'canon',
@@ -157,6 +165,7 @@ if (req.method === 'GET' && url.pathname === '/api/actions') {
 
 if (req.method === 'POST' && url.pathname === '/api/actions/outcome') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/actions/outcome')) return true;
     const actionId = String(body.actionId ?? '').trim();
     if (!actionId) {
       sendJson(res, 400, { error: 'actionId is required.' });
@@ -187,6 +196,7 @@ if (req.method === 'POST' && url.pathname === '/api/actions/outcome') {
 
 if (req.method === 'POST' && url.pathname === '/api/norn/plan') {
     const body = await readJsonBody(req);
+    if (body.execute === true && rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/norn/plan (execute)')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
@@ -226,6 +236,7 @@ if (req.method === 'POST' && url.pathname === '/api/norn/plan') {
 
 if (req.method === 'POST' && url.pathname === '/api/norn/learn') {
     const body = await readJsonBody(req);
+    if (body.planOnly !== true && rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/norn/learn')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const actorName = String(body.actorName ?? 'Odin').trim() || 'Odin';
@@ -267,6 +278,7 @@ if (req.method === 'POST' && url.pathname === '/api/norn/learn') {
 
 if (req.method === 'POST' && url.pathname === '/api/reconcile/scan') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reconcile/scan')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const scan = runCanonReconciliationScan(observer, role, body.options ?? {});
@@ -284,6 +296,7 @@ if (req.method === 'POST' && url.pathname === '/api/reconcile/apply') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reconcile/apply')) return true;
     const applyHighConfidence = Boolean(body.applyHighConfidence);
     const minConfidence = Number.isFinite(Number(body.minConfidence)) ? Number(body.minConfidence) : 0.85;
     const result = applyReconciliationBatch({
@@ -308,6 +321,7 @@ if (req.method === 'POST' && url.pathname === '/api/reconcile/undo') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reconcile/undo')) return true;
     const result = undoLastReconciliationBatch({
       batchId: body.batchId ? String(body.batchId) : null,
       observer,
@@ -327,6 +341,7 @@ if (req.method === 'POST' && url.pathname === '/api/reconcile/dismiss') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reconcile/dismiss')) return true;
     if (body.lockSigNuid) {
       const world = rt.state.engine.store.getWorld('default');
       const nuid = String(body.lockSigNuid).trim();
@@ -362,6 +377,7 @@ if (req.method === 'POST' && url.pathname === '/api/reconcile/dismiss') {
 
 if (req.method === 'POST' && url.pathname === '/api/reconcile/verify-reparent') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reconcile/verify-reparent')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const scanBefore = runCanonReconciliationScan(observer, role);
@@ -389,6 +405,7 @@ if (req.method === 'POST' && url.pathname === '/api/reconcile/verify-reparent') 
   }
 
 if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/telemetry') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/sleep-cycle/telemetry')) return true;
     sendJson(res, 200, {
       ok: true,
       telemetry: buildSleepTelemetryAnalysisReport(),
@@ -398,6 +415,7 @@ if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/telemetry') {
 
 if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/telemetry/clear') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/sleep-cycle/telemetry/clear')) return true;
     clearSleepTelemetry({ clearDisk: body.clearDisk !== false });
     sendJson(res, 200, {
       ok: true,
@@ -407,6 +425,7 @@ if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/telemetry/clear'
   }
 
 if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/status') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/sleep-cycle/status')) return true;
     const rawWhispers = getActiveParsedWhispers();
     sendJson(res, 200, {
       ok: true,
@@ -425,6 +444,7 @@ if (req.method === 'GET' && url.pathname === '/api/sleep-cycle/status') {
 
 if (req.method === 'POST' && url.pathname === '/api/sleep-cycle') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/sleep-cycle')) return true;
     const observer = body.observer ?? 'odin:sleep-cycle';
     const role = body.role ?? 'creator';
     const action = String(body.action ?? 'status').trim().toLowerCase();
@@ -588,13 +608,27 @@ if (req.method === 'GET' && url.pathname === '/api/cold-storage') {
     const world = rt.state.engine.store.getWorld('default');
     const q = String(url.searchParams.get('q') ?? '').trim();
     const limit = Number(url.searchParams.get('limit') ?? 50);
-    const hits = searchColdStorageCards(world, q, Number.isFinite(limit) ? limit : 50);
+    const observer = String(url.searchParams.get('observer') ?? 'creator:odin');
+    const role = String(url.searchParams.get('role') ?? 'creator');
+    const actingForCreator = role === 'creator';
+    const hits = searchColdStorageCards(world, q, Number.isFinite(limit) ? limit : 50).filter((hit) => {
+      const card = world.cards.get(hit.nuid);
+      return Boolean(
+        card &&
+        filterCardForObserver(world, card, { observer, role, actingForCreator }) &&
+        (actingForCreator || !isCardHeimdallBoundaryRestricted(world, card)),
+      );
+    });
     sendJson(res, 200, { ok: true, count: hits.length, hits });
     return true;
   }
 
 if (req.method === 'POST' && url.pathname === '/api/cold-storage/revive') {
     const body = await readJsonBody(req);
+    if (body.role !== undefined && String(body.role) !== 'creator') {
+      sendJson(res, 403, { ok: false, error: 'Creator role required to revive cold-storage cards.' });
+      return true;
+    }
     const nuid = String(body.nuid ?? '').trim();
     if (!nuid) {
       sendJson(res, 400, { ok: false, error: 'Missing required "nuid" to revive from cold storage.' });
@@ -621,6 +655,7 @@ if (req.method === 'POST' && url.pathname === '/api/cold-storage/revive') {
 
 if (req.method === 'POST' && url.pathname === '/api/sleep-cycle/compounding') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/sleep-cycle/compounding')) return true;
     const questions = Array.isArray(body.questions) ? body.questions : [];
     if (questions.length === 0) {
       sendJson(res, 400, { ok: false, error: 'Provide a non-empty "questions" array to measure compounding.' });
@@ -665,6 +700,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/mode') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/synthesis/mode')) return true;
     const nextMode = body.mode === 'passive' ? 'passive' : 'manual';
     rt.state.passiveSynthesisMode = nextMode;
     let passivePass = null;
@@ -690,6 +726,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/mode') {
 
 if (req.method === 'POST' && url.pathname === '/api/synthesis/ingest-thought') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/synthesis/ingest-thought')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const rawText = String(body.text ?? '').trim();
@@ -909,6 +946,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/ingest-thought') {
 
 if (req.method === 'POST' && url.pathname === '/api/synthesis/run') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/synthesis/run')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const selectedNuids = Array.isArray(body.selectedNuids)
@@ -944,6 +982,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/promote') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/synthesis/promote')) return true;
     const proposalId = String(body.proposalId ?? body.clusterId ?? '').trim();
     const action = body.action === 'dismiss' ? 'dismiss' : 'promote';
 
@@ -976,6 +1015,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/promote') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/ymir/state') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/ymir/state')) return true;
     const calSnap = rt.state.ymirCalibrationTally.getSnapshot();
     const calDrive = rt.state.ymirCalibrationTally.computeCalibrationGapDrive();
     sendJson(res, 200, {
@@ -998,6 +1038,7 @@ if (req.method === 'GET' && url.pathname === '/api/ymir/state') {
 
 if (req.method === 'POST' && url.pathname === '/api/ymir/mode') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ymir/mode')) return true;
     const nextMode = body.mode === 'auto' ? 'auto' : 'propose_only';
     rt.state.ymirOrgan.setMode(nextMode);
     sendJson(res, 200, {
@@ -1009,6 +1050,7 @@ if (req.method === 'POST' && url.pathname === '/api/ymir/mode') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/ymir/queue') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/ymir/queue')) return true;
     const mainWhisperYmirItems = getActiveParsedWhispers().filter(
       (w) => w.kind === 'ymir_proposal' || w.source === 'ymir',
     );
@@ -1023,6 +1065,7 @@ if (req.method === 'GET' && url.pathname === '/api/ymir/queue') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/ymir/thoughts') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/ymir/thoughts')) return true;
     const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') ?? 100) || 100));
     sendJson(res, 200, {
       ok: true,
@@ -1037,6 +1080,7 @@ if (req.method === 'GET' && url.pathname === '/api/ymir/thoughts') {
 
 if (req.method === 'POST' && url.pathname === '/api/ymir/propose') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ymir/propose')) return true;
     if (body.resetBudget) rt.state.ymirOrgan.resetSleepBudget();
     const draftLoreScript = String(
       body.draftLoreScript ??
@@ -1086,6 +1130,7 @@ if (req.method === 'POST' && url.pathname === '/api/ymir/propose') {
 
 if (req.method === 'POST' && url.pathname === '/api/ymir/tick') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ymir/tick')) return true;
     if (body.resetBudget) rt.state.ymirOrgan.resetSleepBudget();
     const { step: stepRes, proposalOutcome } = runYmirOrganCycleStep({
       drives: body.drives,
@@ -1106,6 +1151,7 @@ if (req.method === 'POST' && url.pathname === '/api/ymir/tick') {
 
 if (req.method === 'POST' && url.pathname === '/api/ymir/approve') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ymir/approve')) return true;
     const version = Number(body.version);
     const entry = rt.state.ymirOrgan.approveOverlayVersion(version);
     if (!entry) {
@@ -1131,6 +1177,7 @@ if (req.method === 'POST' && url.pathname === '/api/ymir/approve') {
 
 if (req.method === 'POST' && url.pathname === '/api/ymir/dismiss') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ymir/dismiss')) return true;
     const version = Number(body.version);
     const reason = String(body.reason ?? 'Dismissed by reviewer');
     const entry = rt.state.ymirOrgan.dismissOverlayVersion(version, reason);
@@ -1152,6 +1199,7 @@ if (req.method === 'POST' && url.pathname === '/api/ymir/dismiss') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/cortex/state') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/cortex/state')) return true;
     const wsPaths = getActiveWorkspacePaths();
     const auditDiskLines = wsPaths.cortexAuditPath ? countNonEmptyLinesFast(wsPaths.cortexAuditPath) : 0;
     sendJson(res, 200, {
@@ -1165,6 +1213,8 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/state') {
 
 if (req.method === 'POST' && url.pathname === '/api/cortex/decide') {
     const body = await readJsonBody(req);
+    const role = typeof body.role === 'string' ? body.role : 'creator';
+    const isCreator = role === 'creator';
     const world = rt.state.engine.store.getWorld('default');
     ensureFactBeliefStore();
     const decision = runRealGraphGarDecision(world, rt.state.situationalCortex, {
@@ -1172,7 +1222,7 @@ if (req.method === 'POST' && url.pathname === '/api/cortex/decide') {
       seeds: Array.isArray(body.seeds) ? body.seeds.map(String) : [],
       clues: body.clues && typeof body.clues === 'object' ? body.clues : undefined,
       observer: typeof body.observer === 'string' ? body.observer : 'creator:odin',
-      role: typeof body.role === 'string' ? body.role : 'creator',
+      role,
       outcomeNuids: Array.isArray(body.outcomeNuids) ? body.outcomeNuids.map(String) : undefined,
       outcomeKeys: Array.isArray(body.outcomeKeys) ? body.outcomeKeys.map(String) : undefined,
       lexicon: getDefaultYggdrasilLexicon(),
@@ -1180,7 +1230,7 @@ if (req.method === 'POST' && url.pathname === '/api/cortex/decide') {
       predictionLedger: rt.state.extrapolationLedger ?? undefined,
       temperature: Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : undefined,
     });
-    if (decision.pendingWhisperAsk && body.stageWhisper !== false) {
+    if (isCreator && decision.pendingWhisperAsk && body.stageWhisper !== false) {
       const ask = decision.pendingWhisperAsk;
       world.whispers.set(ask.id, {
         id: ask.id,
@@ -1192,12 +1242,14 @@ if (req.method === 'POST' && url.pathname === '/api/cortex/decide') {
       });
     }
     const wsPaths = getActiveWorkspacePaths();
-    const pendingEvents = rt.state.situationalCortex.drainPendingAuditEvents();
-    if (wsPaths.cortexAuditPath && pendingEvents.length > 0) {
-      appendCortexAuditEventsJsonl(wsPaths.cortexAuditPath, pendingEvents);
-    }
-    if (wsPaths.cortexPath) {
-      saveSituationalCortexSnapshot(wsPaths.cortexPath, rt.state.situationalCortex.exportSnapshot());
+    if (isCreator) {
+      const pendingEvents = rt.state.situationalCortex.drainPendingAuditEvents();
+      if (wsPaths.cortexAuditPath && pendingEvents.length > 0) {
+        appendCortexAuditEventsJsonl(wsPaths.cortexAuditPath, pendingEvents);
+      }
+      if (wsPaths.cortexPath) {
+        saveSituationalCortexSnapshot(wsPaths.cortexPath, rt.state.situationalCortex.exportSnapshot());
+      }
     }
     sendJson(res, 200, {
       ok: true,
@@ -1209,6 +1261,7 @@ if (req.method === 'POST' && url.pathname === '/api/cortex/decide') {
 
 if (req.method === 'POST' && url.pathname === '/api/cortex/verify') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cortex/verify')) return true;
     const world = rt.state.engine.store.getWorld('default');
     if (typeof body.freeze === 'boolean') {
       setLearningFrozen(body.freeze);
@@ -1269,6 +1322,7 @@ if (req.method === 'POST' && url.pathname === '/api/cortex/verify') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/cortex/audit')) return true;
     const wsPaths = getActiveWorkspacePaths();
     const auditDiskLines = wsPaths.cortexAuditPath ? countNonEmptyLinesFast(wsPaths.cortexAuditPath) : 0;
     sendJson(res, 200, {
@@ -1281,6 +1335,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/notes-drawer') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/notes-drawer')) return true;
     const gapScan = getRawUnknownGapScan({ maxUnknowns: 24, includePromoted: false });
     const rawWhispers = getActiveParsedWhispers();
     const studying = (gapScan.unknowns ?? []).slice(0, 12).map((u) => ({
@@ -1327,6 +1382,14 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
 
   if (req.method === 'POST' && url.pathname === '/api/research/online-switch') {
     const body = await readJsonBody(req);
+    const role = String(body?.role ?? 'creator');
+    if (role !== 'creator') {
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Creator role required to change online research access.',
+      });
+      return true;
+    }
     const wantEnabled = Boolean(body?.enabled);
     if (wantEnabled && body?.confirmed !== true) {
       sendJson(res, 400, {
@@ -1359,6 +1422,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
 
   if (req.method === 'POST' && url.pathname === '/api/colander/evict') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/colander/evict')) return true;
     const maxHot = Math.max(1, Math.trunc(Number(body?.maxHotCards ?? 128)));
     if (body?.autoCap === true) rt.colanderMaxHotCards = maxHot;
     const ev = evictVaultToColander(maxHot);
@@ -1368,6 +1432,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
 
   if (req.method === 'POST' && url.pathname === '/api/colander/page-in') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/colander/page-in')) return true;
     const paged = pageInVaultFromColander(body?.query ?? body?.nuids ?? '', {
       includeOneHopNeighbors: body?.includeOneHopNeighbors !== false,
       maxRestore: Number(body?.maxRestore ?? 16),
@@ -1441,6 +1506,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   // LoreEngine-ported flashpoint trigger: infuse RSP trace(s), step kinetic medium, inject modulation, and flag audit/tension flashpoints.
   if (req.method === 'POST' && url.pathname === '/api/huginn/infuse') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/huginn/infuse')) return true;
     if (!rt.state.rspEngine) {
       rt.state.rspEngine = new MetacognitiveRspEngine();
     }

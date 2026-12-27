@@ -19,6 +19,7 @@ import {
   findUnlinkedEpistemicEntities,
   isAuthorUnfilteredRole,
   isShadowField,
+  stripShadowBoxText,
   type ContextPurpose,
   type EpistemicAccessEvaluation,
   type ObserverRole,
@@ -1458,29 +1459,12 @@ export function createEngine(options: CreateEngineOptions = {}) {
             if (!isCardVisibleForChange(nuid)) hiddenNuids.add(nuid);
           }
 
-          const stripShadowFromBoxText = (raw: string): string => {
-            if (shadowEnabled) return raw;
-            const noBlocks = raw.replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '');
-            const lines: string[] = [];
-            let pos = 0;
-            while (pos <= noBlocks.length) {
-              const nl = noBlocks.indexOf('\n', pos);
-              const line = nl >= 0 ? noBlocks.slice(pos, nl) : noBlocks.slice(pos);
-              if (!/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line)) {
-                lines.push(line);
-              }
-              if (nl < 0) break;
-              pos = nl + 1;
-            }
-            return lines.join('\n').trim();
-          };
-
           const sanitizeCardRecordForDiff = (rec: CoreCardRecord | null | undefined): CoreCardRecord | null => {
             if (!rec) return null;
             const filtered = filterCardForObserver(world, rec, obsCtx);
             if (!filtered) return null;
             if (!shadowEnabled && typeof filtered.content === 'string') {
-              return { ...filtered, content: stripShadowFromBoxText(filtered.content) };
+              return { ...filtered, content: stripShadowBoxText(filtered.content) };
             }
             return filtered;
           };
@@ -1494,7 +1478,7 @@ export function createEngine(options: CreateEngineOptions = {}) {
               if (cd.afterPatch && typeof cd.afterPatch === 'object') {
                 const nextPatch = { ...cd.afterPatch };
                 if (!shadowEnabled && typeof nextPatch.content === 'string') {
-                  nextPatch.content = stripShadowFromBoxText(nextPatch.content);
+                  nextPatch.content = stripShadowBoxText(nextPatch.content);
                 }
                 if (nextPatch.components) {
                   const nextComps: typeof nextPatch.components = {};

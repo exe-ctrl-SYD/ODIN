@@ -124,7 +124,7 @@ export function readOdinMcpResource(
 
   if (uri === 'odin://vault/summary') {
     const visibleCards = engine.queries.card
-      .list({ worldId, observer: eff.observer, role: eff.role })
+      .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
       .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
     const payload = {
       workspaceId: session.getActiveWorkspaceId(),
@@ -144,8 +144,18 @@ export function readOdinMcpResource(
   }
 
   if (uri === 'odin://agenda/unknowns') {
-    const whispers = [...world.whispers.values()].filter((w) => !w.dismissed);
-    const frontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role });
+    const whispers = [...world.whispers.values()].filter((w) => {
+      if (w.dismissed) return false;
+      if (eff.actingForCreator) return true;
+      if (!w.targetNuid) return true;
+      return Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role));
+    });
+    const frontier = engine.queries.tbd.frontier({
+      worldId,
+      observer: eff.observer,
+      role: eff.role,
+      actingForCreator: eff.actingForCreator,
+    });
     return {
       uri,
       mimeType: 'application/json',
@@ -155,7 +165,7 @@ export function readOdinMcpResource(
 
   if (uri === 'odin://tasks/active') {
     const tasks = engine.queries.card
-      .list({ worldId, observer: eff.observer, role: eff.role })
+      .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
       .filter((c) => isTaskCardRecord(c))
       .map((t) => normalizeTaskCardView(t));
     return { uri, mimeType: 'application/json', text: JSON.stringify({ tasks }, null, 2) };
@@ -191,7 +201,7 @@ export function readOdinMcpResource(
 
   if (uri === 'odin://grammar/opcall.gbnf') {
     const candidates = engine.queries.card
-      .list({ worldId, observer: eff.observer, role: eff.role })
+      .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
       .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
       .map((c) => c.title);
     return { uri, mimeType: 'text/plain', text: buildOpCallGbnfGrammar(candidates) };

@@ -18,7 +18,12 @@ import {
 } from '../../cognition/situationalCortex';
 import type { YggdrasilLexicalGraph } from '../../cognition/yggdrasilLexicalGraph';
 import { lookupTag } from '../../tags/tagEncyclopedia';
-import type { ObserverRole } from './chokePoint';
+import {
+  buildEpistemicWorldIndex,
+  evaluateEpistemicAccess,
+  type EpistemicWorldIndex,
+  type ObserverRole,
+} from './chokePoint';
 
 export const GAR_MAX_LAYERS = 3 as const;
 export const GAR_TOP_K_PER_NODE = 3 as const;
@@ -198,16 +203,24 @@ function normalizeKey(raw: string): string {
     .replace(/\s+/g, '_');
 }
 
-function cardVisibleToObserver(card: CoreCardRecord, observer: string, role: ObserverRole): boolean {
+function cardVisibleToObserver(
+  world: CoreWorldState,
+  card: CoreCardRecord,
+  observer: string,
+  role: ObserverRole,
+  index?: EpistemicWorldIndex,
+): boolean {
   if (!card || card.deleted) return false;
-  if (role === 'creator' || observer.startsWith('creator:')) return true;
-  const bState = card.boundary?.state ?? 'open';
-  const clearance = card.boundary?.clearance ?? 'public';
-  if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
-    return false;
-  }
-  if (clearance === 'hidden') return false;
-  return true;
+  return evaluateEpistemicAccess(
+    world,
+    card,
+    {
+      observer,
+      role,
+      actingForCreator: role === 'creator',
+    },
+    index,
+  ).allowed;
 }
 
 function linkVisibleToObserver(link: CoreLinkRecord, isCreator: boolean): boolean {
@@ -323,7 +336,7 @@ export function runCortexForwardPass(
 ): GarForwardResult {
   const observer = options.observer ?? 'creator:odin';
   const role: ObserverRole = options.role ?? (observer.startsWith('creator:') ? 'creator' : 'player');
-  const isCreator = role === 'creator' || observer.startsWith('creator:');
+  const isCreator = role === 'creator';
   const layers = clampInt(options.layers ?? GAR_MAX_LAYERS, 1, 5);
   const topK = clampInt(options.topK ?? GAR_TOP_K_PER_NODE, 1, 8);
 
@@ -346,12 +359,13 @@ export function runCortexForwardPass(
   const cardTags: Set<string>[] = new Array(allCards.length);
   let blockedBySecrecy = 0;
 
+  const epIdx = buildEpistemicWorldIndex(world);
   for (let i = 0; i < allCards.length; i += 1) {
     const c = allCards[i];
     idxByNuid.set(c.nuid, i);
     const tKey = normalizeKey(c.title);
     if (tKey && !idxByTitle.has(tKey)) idxByTitle.set(tKey, i);
-    const vis = cardVisibleToObserver(c, observer, role);
+    const vis = cardVisibleToObserver(world, c, observer, role, epIdx);
     visible[i] = vis;
     if (!vis) blockedBySecrecy += 1;
     cardTags[i] = extractCardFeatureTags(c);
@@ -593,7 +607,7 @@ export function crawlHypothesesWithHuginn(
 ): GarCrawlResult {
   const observer = options.observer ?? 'creator:odin';
   const role: ObserverRole = options.role ?? (observer.startsWith('creator:') ? 'creator' : 'player');
-  const isCreator = role === 'creator' || observer.startsWith('creator:');
+  const isCreator = role === 'creator';
   const maxHops = clampInt(options.maxHops ?? GAR_CRAWL_HOPS, 1, 4);
   const maxNodes = clampInt(options.maxNodes ?? GAR_CRAWL_NODE_BUDGET, 4, 80);
 
@@ -637,11 +651,12 @@ export function crawlHypothesesWithHuginn(
     visitedList.push(nuid);
   };
 
+  const epIdx = buildEpistemicWorldIndex(world);
   for (const g of topGuesses) {
     const clueBag = new Set<string>();
     clueSetsByOutcome.set(g.outcomeKey, clueBag);
     const rootCard = world.cards.get(g.outcomeNuid);
-    if (!rootCard || !cardVisibleToObserver(rootCard, observer, role)) {
+    if (!rootCard || !cardVisibleToObserver(world, rootCard, observer, role, epIdx)) {
       blockedBySecrecy += 1;
       continue;
     }
@@ -662,7 +677,7 @@ export function crawlHypothesesWithHuginn(
           if (cortex.isEdgeDormant(link.id)) continue;
           if (guessNuidSet.has(neighborNuid) && neighborNuid !== g.outcomeNuid) continue;
           const nbCard = world.cards.get(neighborNuid);
-          if (!nbCard || !cardVisibleToObserver(nbCard, observer, role)) {
+          if (!nbCard || !cardVisibleToObserver(world, nbCard, observer, role, epIdx)) {
             blockedBySecrecy += 1;
             continue;
           }
@@ -766,9 +781,10 @@ function lookupClueInVaultOrLedger(
   beliefLedger?: BeliefLedger,
 ): number | null {
   const cleanTag = normalizeKey(clueTag);
+  const epIdx = buildEpistemicWorldIndex(world);
   const cards = Array.from(world.cards.values()).sort((a, b) => (a.nuid < b.nuid ? -1 : 1));
   for (const card of cards) {
-    if (!cardVisibleToObserver(card, observer, role)) continue;
+    if (!cardVisibleToObserver(world, card, observer, role, epIdx)) continue;
     if (beliefLedger) {
       const belief = beliefLedger.getBelief(card.nuid, cleanTag);
       if (belief && belief.observations.length > 0 && belief.kind !== 'tbd') {

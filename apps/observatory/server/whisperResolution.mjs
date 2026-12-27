@@ -71,10 +71,11 @@ export function buildGroundedEvidencePackForCard(
   { observer = 'creator:odin', role = 'creator', maxChars = 2400 } = {},
 ) {
   if (!world || !card) return { text: '', hasSubstantiveEvidence: false, sourceNuids: [] };
+  const actingForCreator = role === 'creator';
   const visibleSet = new Set(
-    rt.state.engine.queries.card.list({ worldId: 'default', observer, role }).map((c) => c.nuid),
+    rt.state.engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator }).map((c) => c.nuid),
   );
-  const isAuthor = role === 'creator' || String(observer).startsWith('creator:');
+  const isAuthor = actingForCreator;
   const chunks = [];
   const sourceNuids = [];
 

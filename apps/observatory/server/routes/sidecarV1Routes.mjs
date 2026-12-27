@@ -536,7 +536,7 @@ export async function handleSidecarV1Routes(req, res, url) {
         })
         .filter((c) => c && c.nuid !== ROOT_ANCHOR_NUID && (eff.isCreator || !isCardSealedForNonCreator(c)));
       const shadowEnabled = Boolean(rt.state.engine.store.getWorld('default')?.settings?.shadowEnabled);
-      const maskShadow = !eff.isCreator && !shadowEnabled;
+      const maskShadow = !shadowEnabled;
       let hitsRaw = visibleHits.slice(0, limit);
       let forsetiReranked = false;
       if (organToggles.forseti && visibleHits.length > 0) {

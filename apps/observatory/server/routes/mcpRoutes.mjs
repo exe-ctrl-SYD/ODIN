@@ -9,8 +9,10 @@ import {
   classifyEntitySig,
   filterCardForObserver,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
   isShadowTemplate,
   projectCognitiveNodeForObserver,
+  stripShadowBoxText,
 } from '../../../../packages/core/dist/index.js';
 import {
   loadWorkspaceManifest,
@@ -284,7 +286,10 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     getWorld: () => rt.state.engine.store.getWorld('default'),
     getWorldId: () => 'default',
     getLexicon: () => getDefaultYggdrasilLexicon(),
-    getSemanticIndex: () => semanticIndex,
+    getSemanticIndex: () => {
+      reindexWorldSemantics(false);
+      return semanticIndex;
+    },
     getSituationalCortex: () => rt.state.situationalCortex,
     getEchoCooling: () => rt.state.echoCooling,
     getBehavioralControlState: () => rt.state.behavioralControlState,
@@ -346,7 +351,11 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       const world = rt.state.engine.store.getWorld('default');
       const raw = findCardByRef(world, ref);
       if (!raw || raw.deleted) return null;
-      return filterCardForObserver(world, raw, { observer, role });
+      return filterCardForObserver(world, raw, {
+        observer,
+        role,
+        actingForCreator: role === 'creator',
+      });
     },
     readCardBoxContent(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
@@ -363,10 +372,16 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       if (effRole !== 'creator') {
         const bState = liveCard.boundary?.state ?? card.boundary?.state ?? 'open';
         const clearance = liveCard.boundary?.clearance ?? card.boundary?.clearance ?? 'public';
-        if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+        if (
+          bState === 'sealed' ||
+          bState === 'isolated' ||
+          clearance === 'author-only' ||
+          clearance === 'hidden' ||
+          isCardHeimdallBoundaryRestricted(world, liveCard)
+        ) {
           return '';
         }
-        if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole })) {
+        if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole, actingForCreator: false })) {
           return '';
         }
       }
@@ -375,22 +390,22 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
           ? card.content
           : (getWorkspaceBodyBlobStore().read(card.nuid) ?? card.content ?? '');
       if (shadowEnabled) return raw;
-      return raw
-        .replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '')
-        .split(/\r?\n/)
-        .filter((line) => !/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line))
-        .join('\n')
-        .trim();
+      return stripShadowBoxText(raw);
     },
     extractCardLid(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
-      return projectCognitiveNodeForObserver(world, card.nuid, { observer, role });
+      return projectCognitiveNodeForObserver(world, card.nuid, {
+        observer,
+        role,
+        actingForCreator: role === 'creator',
+      });
     },
     countVisibleTbds(observer, role) {
       const frontier = rt.state.engine.queries.tbd.frontier({
         worldId: 'default',
         observer,
         role,
+        actingForCreator: role === 'creator',
       });
       if (Array.isArray(frontier)) return frontier.length;
       if (Array.isArray(frontier?.items)) return frontier.items.length;

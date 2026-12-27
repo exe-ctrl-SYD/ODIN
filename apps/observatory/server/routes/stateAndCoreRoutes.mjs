@@ -14,10 +14,12 @@ import {
   createTagBehaviorRegistryForPacks,
   executeCatalogueOp,
   extractEntryFlags,
+  filterCardForObserver,
   getComponentTemplatesFor,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
   getTemplateById,
+  isCardHeimdallBoundaryRestricted,
   isShadowField,
   listTemplates,
   resolvePantheonOrganToggles,
@@ -29,6 +31,7 @@ import { VALKYRIE_ROSTER } from '../../../../packages/swarm/dist/index.js';
 import {
   YGGDRASIL_MAX_BODY_BYTES,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import { applyLoreScriptFromEntry } from '../ingestionEngine.mjs';
@@ -82,6 +85,7 @@ import { clampInt } from '../whispersAndInward.mjs';
 
 export async function handleStateAndCoreRoutes(req, res, url) {
 if (req.method === 'POST' && url.pathname === '/api/uploads/binary') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/uploads/binary')) return true;
     let decodedName = 'upload.pdf';
     try {
       decodedName = decodeURIComponent(String(req.headers['x-file-name'] ?? 'upload.pdf'));
@@ -94,6 +98,7 @@ if (req.method === 'POST' && url.pathname === '/api/uploads/binary') {
   }
 
 if (req.method === 'DELETE' && url.pathname === '/api/uploads/binary') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/uploads/binary')) return true;
     const id = url.searchParams.get('id') ?? '';
     const deleted = cleanupStagedUpload(id.trim());
     sendJson(res, 200, { ok: true, deleted });
@@ -121,7 +126,7 @@ if (req.method === 'GET' && url.pathname === '/api/cards') {
     const offset = clampInt(url.searchParams.get('offset'), 0, 1_000_000, 0);
     const limit = clampInt(url.searchParams.get('limit'), 1, 200, 50);
     const activeDomainPack = resolveActiveDomainPack();
-    const visibleCardsRaw = rt.state.engine.queries.card.list({ observer, role });
+    const visibleCardsRaw = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
 
     let matchedCards = visibleCardsRaw;
     if (sigFilter && sigFilter !== 'ALL') {
@@ -158,7 +163,7 @@ if (req.method === 'GET' && url.pathname === '/api/links') {
     const offset = clampInt(url.searchParams.get('offset'), 0, 1_000_000, 0);
     const limit = clampInt(url.searchParams.get('limit'), 1, 500, 100);
     const world = rt.state.engine.store.getWorld('default');
-    const visibleNuidSet = new Set(rt.state.engine.queries.card.list({ observer, role }).map((c) => c.nuid));
+    const visibleNuidSet = new Set(rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' }).map((c) => c.nuid));
     const authorClearance = isAuthorObserver(observer, role);
     const visibleLinksAll = world.links.filter((l) => {
       if (l.isSecret && !authorClearance) return false;
@@ -211,11 +216,30 @@ if (req.method === 'GET' && url.pathname === '/api/core/heartbeat') {
 
 if (req.method === 'GET' && url.pathname === '/api/core/beliefs') {
     const entity = String(url.searchParams.get('entity') ?? '').trim();
+    const observer = url.searchParams.get('observer') ?? 'creator:odin';
+    const role = url.searchParams.get('role') ?? 'creator';
     const ledger = ensureBeliefLedger();
+    let beliefs = entity ? ledger.getEntityBeliefs(entity) : [];
+    if (entity && role !== 'creator') {
+      const world = rt.state.engine.store.getWorld('default');
+      const entLow = entity.toLowerCase();
+      let matchedCard = world.cards.get(entity) ?? null;
+      if (!matchedCard) {
+        for (const c of world.cards.values()) {
+          if (c && !c.deleted && (c.nuid.toLowerCase() === entLow || c.title.trim().toLowerCase() === entLow)) {
+            matchedCard = c;
+            break;
+          }
+        }
+      }
+      if (matchedCard && !filterCardForObserver(world, matchedCard, { observer, role, actingForCreator: false })) {
+        beliefs = [];
+      }
+    }
     sendJson(res, 200, {
       ok: true,
       entity: entity || null,
-      beliefs: entity ? ledger.getEntityBeliefs(entity) : [],
+      beliefs,
     });
     return true;
   }
@@ -229,6 +253,8 @@ if (
     req.method === 'POST' &&
     (url.pathname === '/api/jobs/stop' || url.pathname === '/api/ingest/stop' || url.pathname === '/api/progress/stop')
   ) {
+    const body = await readJsonBody(req).catch(() => ({}));
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), url.pathname)) return true;
     const stopRequested = requestStopActiveJob('Stopped by user');
     sendJson(res, 200, { ok: true, stopRequested, job: getJobSnapshot() });
     return true;
@@ -236,6 +262,7 @@ if (
 
 if (req.method === 'POST' && url.pathname === '/api/reset') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/reset')) return true;
     const clearErrors = body.clearErrors !== false;
     const clearErrorLogFile = body.clearErrorLogFile !== false;
     rt.state = createCleanVaultSession();
@@ -267,6 +294,7 @@ if (req.method === 'POST' && url.pathname === '/api/reset') {
 
 if (req.method === 'POST' && url.pathname === '/api/undo') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/undo')) return true;
     const batchId = body.batchId ?? rt.state.mergedBatches.pop();
     if (batchId) {
       rt.state.engine.commands.change.undo({
@@ -518,7 +546,8 @@ if (req.method === 'GET' && url.pathname === '/api/core/cognitive-node') {
     const zoom = zoomRaw === 0 ? 0 : zoomRaw === 2 ? 2 : 1;
     const world = rt.state.engine.store.getWorld('default');
     const core = getSessionCore();
-    const node = core.projectNode(world, nuid, { observer, role }, { zoom });
+    const actingForCreator = role === 'creator';
+    const node = core.projectNode(world, nuid, { observer, role, actingForCreator }, { zoom });
     if (!node) {
       sendJson(res, 404, {
         error: `Cognitive node "${nuid}" not found or blocked by Huginn for observer "${observer}".`,
@@ -531,7 +560,7 @@ if (req.method === 'GET' && url.pathname === '/api/core/cognitive-node') {
     const horizon = core.assembleFractalHorizon(
       world,
       node.identity.nuid,
-      { observer, role },
+      { observer, role, actingForCreator },
       { maxZoom: zoom, queryText, organToggles: resolvePantheonOrganToggles(process.env) },
     );
     if (horizon.forsetiApplied && rt.state) {
@@ -546,6 +575,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/card') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/card')) return true;
     const world = rt.state.engine.store.getWorld('default');
     const title = String(body.title ?? '').trim();
     if (!title) {
@@ -647,6 +677,7 @@ if (req.method === 'DELETE' && url.pathname === '/api/core/card') {
     const nuid = url.searchParams.get('nuid') ?? body.nuid ?? '';
     const observer = url.searchParams.get('observer') ?? body.observer ?? 'creator:odin';
     const role = url.searchParams.get('role') ?? body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, url.searchParams.get('role') ?? body?.role, '/api/core/card')) return true;
     const deleted = rt.state.engine.commands.card.softDelete({ actor: 'creator:odin', nuid });
     if (!deleted) {
       sendJson(res, 404, { error: `Card "${nuid}" not found.` });
@@ -663,6 +694,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/link') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/link')) return true;
     const sourceNuid = String(body.sourceNuid ?? '').trim();
     const targetNuid = String(body.targetNuid ?? '').trim();
     const relationshipType = String(body.relationshipType ?? 'relates_to').trim() || 'relates_to';
@@ -702,6 +734,7 @@ if (req.method === 'DELETE' && url.pathname === '/api/core/link') {
     const id = String(url.searchParams.get('id') ?? body.id ?? '').trim();
     const observer = url.searchParams.get('observer') ?? body.observer ?? 'creator:odin';
     const role = url.searchParams.get('role') ?? body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, url.searchParams.get('role') ?? body?.role, '/api/core/link')) return true;
     if (!id) {
       sendJson(res, 400, { error: 'Link id is required.' });
       return true;
@@ -721,6 +754,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/settings') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/settings')) return true;
     const patch = body.settings && typeof body.settings === 'object' ? body.settings : body;
     const settingsPatch = {};
     if (patch.authoringMode === 'outline' || patch.authoringMode === 'discovery') {
@@ -736,7 +770,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/settings') {
       actor: 'creator:odin',
       settings: settingsPatch,
     });
-    syncWorldAndPersist({ reindex: false });
+    syncWorldAndPersist({ reindex: settingsPatch.shadowEnabled !== undefined });
     recordTrace('Core Settings', rt.state.stage, `Updated world settings (${JSON.stringify(settingsPatch)}).`);
     sendJson(res, 200, { settings, state: buildStatePayload(observer, role) });
     return true;
@@ -746,6 +780,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/proposal/decide') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/proposal/decide')) return true;
     const proposalId = String(body.proposalId ?? '').trim();
     const decision = body.decision === 'reject' ? 'reject' : 'approve';
     let ok = false;
@@ -765,6 +800,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/tick') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/tick')) return true;
     const ticks = Math.max(1, Math.trunc(Number(body.ticks ?? 1)));
     const result = rt.state.engine.commands.time.advance({
       actor: 'creator:odin',
@@ -781,6 +817,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/undo') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/core/undo')) return true;
     const targetId = String(body.targetId ?? '').trim();
     if (!targetId) {
       const err = new Error('targetId (changeId or batchId) is required for undo.');
@@ -815,6 +852,7 @@ if (req.method === 'POST' && url.pathname === '/api/core/undo') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/core/export') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/core/export')) return true;
     const world = rt.state.engine.store.getWorld('default');
     const snapshot = {
       version: 1,
@@ -875,28 +913,43 @@ if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
     const source = String(body.source ?? '').trim();
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    const actingForCreator = role === 'creator';
     if (!source) {
       sendJson(res, 400, { error: 'LoreScript source cannot be empty.' });
       return true;
     }
 
+    const applyCanon = body.apply === true;
+    if (applyCanon || body.saveAsSkill) {
+      if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/lorescript/run (write)')) return true;
+    }
+
     const batchId = `ls-run-${Date.now().toString(36)}`;
     const core = getSessionCore();
-    const applyCanon = body.apply === true;
     const exec = core.executeLoreScriptProgram(source, {
       taskName: typeof body.taskName === 'string' && body.taskName.trim() ? body.taskName.trim() : undefined,
       commitConcepts: false,
     });
 
-    const materialized = applyLoreScriptFromEntry(core, exec, {
-      actor: observer,
-      batchId,
-      source,
-      speculative: !applyCanon,
-    });
-    if (!applyCanon || materialized.skipped) rt.state.coreNeedsFullSync = true;
+    const materialized = actingForCreator
+      ? applyLoreScriptFromEntry(core, exec, {
+          actor: observer,
+          batchId,
+          source,
+          speculative: !applyCanon,
+        })
+      : {
+          skipped: true,
+          reason: 'read_only_observer',
+          conceptsCommitted: [],
+          persistedEdges: 0,
+          createdCardNuids: [],
+          updatedBoundaryNuids: [],
+          forkResults: [],
+        };
+    if (!actingForCreator || !applyCanon || materialized.skipped) rt.state.coreNeedsFullSync = true;
 
-    if (materialized.conceptsCommitted.length > 0) {
+    if (actingForCreator && materialized.conceptsCommitted.length > 0) {
       for (const c of materialized.conceptsCommitted) {
         appendRefineryRecord({
           id: `sft-concept-${c.lemma}-${Date.now().toString(36)}`,
@@ -911,23 +964,36 @@ if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
     }
 
     reindexWorldSemantics();
+    const world = rt.state.engine.store.getWorld('default');
     const recallResults = exec.program.queries
       .filter((q) => q.kind === 'recall')
-      .map((q) => ({
-        queryText: q.queryText,
-        topK: q.topK,
-        hits: semanticIndex.search(q.queryText, q.topK),
-      }));
+      .map((q) => {
+        const rawHits = semanticIndex.search(q.queryText, q.topK);
+        const hits = actingForCreator
+          ? rawHits
+          : rawHits.filter((h) => {
+              const card = world.cards.get(h.nuid);
+              return Boolean(
+                card &&
+                filterCardForObserver(world, card, { observer, role, actingForCreator: false }) &&
+                !isCardHeimdallBoundaryRestricted(world, card),
+              );
+            });
+        return {
+          queryText: q.queryText,
+          topK: q.topK,
+          hits,
+        };
+      });
 
-    const world = rt.state.engine.store.getWorld('default');
     const forkResults = materialized.forkResults;
 
-    if (applyCanon && exec.program.ok && exec.program.bundle.actions.length > 0) {
+    if (actingForCreator && applyCanon && exec.program.ok && exec.program.bundle.actions.length > 0) {
       core.actionRegistry.syncToWorld(world);
     }
 
     let savedSkillNuid = null;
-    if (body.saveAsSkill && exec.program.ok) {
+    if (actingForCreator && body.saveAsSkill && exec.program.ok) {
       const rawTitle = String(body.skillTitle ?? 'Custom LoreScript Skill').trim() || 'Custom LoreScript Skill';
       const existingSkill = findCardByRef(world, rawTitle);
       savedSkillNuid = existingSkill?.nuid ?? allocateNextNuid(world, 'ODIN', 'SKL', rawTitle, 'SYD');
@@ -963,7 +1029,7 @@ if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
       getWorldActionRegistry(world);
     }
 
-    if (exec.program.ok && (exec.htnPlan?.ok || exec.program.bundle.actions.length > 0 || body.saveAsSkill)) {
+    if (actingForCreator && exec.program.ok && (exec.htnPlan?.ok || exec.program.bundle.actions.length > 0 || body.saveAsSkill)) {
       appendRefineryRecord({
         id: `sft-ls-${Date.now().toString(36)}`,
         format: 'sft',
@@ -979,12 +1045,14 @@ if (req.method === 'POST' && url.pathname === '/api/lorescript/run') {
       });
     }
 
-    syncWorldAndPersist({ saveLexicon: materialized.conceptsCommitted.length > 0 });
-    recordTrace(
-      'LoreScript v5.0',
-      'executed',
-      `Compiled v${exec.program.version} (concepts=${materialized.conceptsCommitted.length}, persistedEdges=${materialized.persistedEdges}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`,
-    );
+    if (actingForCreator) {
+      syncWorldAndPersist({ saveLexicon: materialized.conceptsCommitted.length > 0 });
+      recordTrace(
+        'LoreScript v5.0',
+        'executed',
+        `Compiled v${exec.program.version} (concepts=${materialized.conceptsCommitted.length}, persistedEdges=${materialized.persistedEdges}, htnOk=${exec.htnPlan?.ok ?? 'none'}).`,
+      );
+    }
 
     sendJson(res, 200, {
       ok: exec.program.ok,
@@ -1023,6 +1091,7 @@ if (req.method === 'POST' && url.pathname === '/api/ops/execute') {
     const opRes = executeCatalogueOp(rt.state.engine, 'default', body, {
       observer,
       role,
+      actingForCreator: role === 'creator',
       ...(candidateIds ? { candidateIds } : {}),
     });
     sendJson(res, opRes.ok ? 200 : 400, {

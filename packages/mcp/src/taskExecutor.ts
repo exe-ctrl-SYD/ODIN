@@ -77,7 +77,7 @@ function gatherHeadlessTaskScope(
       heimdallBlockedCount += 1;
       continue;
     }
-    const filtered = filterCardForObserver(world, raw, { observer, role });
+    const filtered = filterCardForObserver(world, raw, { observer, role, actingForCreator: role === 'creator' });
     if (!filtered) {
       heimdallBlockedCount += 1;
       continue;

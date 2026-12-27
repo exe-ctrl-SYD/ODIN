@@ -40,6 +40,8 @@ import {
   createEngine,
   createInMemoryStore,
   filterCardForObserver,
+  isCardHeimdallBoundaryRestricted,
+  isColdStorageCard,
   projectCognitiveNodeForObserver,
   generateUID,
   getCategoryForSig,
@@ -47,6 +49,7 @@ import {
   getDefaultYggdrasilLexicon,
   isShadowTemplate,
   resetDefaultYggdrasilLexicon,
+  stripShadowBoxText,
   type BeliefLedger,
   type CognitiveNodeView,
   type ContainmentAxis,
@@ -254,12 +257,28 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
   }
 
+  let lastSemanticShadowEnabled: boolean | null = null;
+
   function reindexSemantics(): void {
     semanticIndex.clear();
     const world = engine.store.getWorld('default');
+    const shadowEnabled = Boolean(world.settings.shadowEnabled);
+    lastSemanticShadowEnabled = shadowEnabled;
     for (const c of world.cards.values()) {
-      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) continue;
-      const body = `${getCardSummary(c)} ${String(c.content ?? '').slice(0, 1200)}`.trim();
+      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c)) continue;
+      if (
+        !shadowEnabled &&
+        (String(c.sig ?? '').toUpperCase() === 'SEX' ||
+          isShadowTemplate(c.templateId ?? '') ||
+          Boolean(c.boundary?.shadowGated))
+      ) {
+        continue;
+      }
+      const rawSummary = getCardSummary(c);
+      const rawContent = String(c.content ?? '').slice(0, 1200);
+      const summary = shadowEnabled ? rawSummary : stripShadowBoxText(rawSummary);
+      const content = shadowEnabled ? rawContent : stripShadowBoxText(rawContent);
+      const body = `${summary} ${content}`.trim();
       const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
       const aliases = Array.isArray(rawAliases)
         ? rawAliases.map((a) => String(a).trim()).filter(Boolean)
@@ -460,32 +479,33 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const trimmed = String(ref ?? '').trim();
     if (!trimmed) return null;
     const world = engine.store.getWorld('default');
+    const obsCtx = { observer, role, actingForCreator: role === 'creator' };
     const direct = world.cards.get(trimmed);
     if (direct && !direct.deleted) {
-      return filterCardForObserver(world, direct, { observer, role });
+      return filterCardForObserver(world, direct, obsCtx);
     }
     const aliasRec = world.nuidAliases.get(trimmed);
     if (aliasRec) {
       const target = world.cards.get(aliasRec.targetNuid);
       if (target && !target.deleted) {
-        return filterCardForObserver(world, target, { observer, role });
+        return filterCardForObserver(world, target, obsCtx);
       }
     }
     const low = trimmed.toLowerCase();
     for (const c of world.cards.values()) {
       if (!c || c.deleted) continue;
       if (c.title.trim().toLowerCase() === low) {
-        return filterCardForObserver(world, c, { observer, role });
+        return filterCardForObserver(world, c, obsCtx);
       }
       const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
       if (Array.isArray(rawAliases) && rawAliases.some((a) => String(a).trim().toLowerCase() === low)) {
-        return filterCardForObserver(world, c, { observer, role });
+        return filterCardForObserver(world, c, obsCtx);
       }
       if (
         typeof rawAliases === 'string' &&
         rawAliases.split(',').some((a) => a.trim().toLowerCase() === low)
       ) {
-        return filterCardForObserver(world, c, { observer, role });
+        return filterCardForObserver(world, c, obsCtx);
       }
     }
     return null;
@@ -506,10 +526,16 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (effRole !== 'creator') {
       const bState = liveCard.boundary?.state ?? card.boundary?.state ?? 'open';
       const clearance = liveCard.boundary?.clearance ?? card.boundary?.clearance ?? 'public';
-      if (bState === 'sealed' || bState === 'isolated' || clearance === 'author-only') {
+      if (
+        bState === 'sealed' ||
+        bState === 'isolated' ||
+        clearance === 'author-only' ||
+        clearance === 'hidden' ||
+        isCardHeimdallBoundaryRestricted(world, liveCard)
+      ) {
         return '';
       }
-      if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole })) {
+      if (!filterCardForObserver(world, liveCard, { observer: effObserver, role: effRole, actingForCreator: false })) {
         return '';
       }
     }
@@ -518,30 +544,31 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         ? card.content
         : (blobStore.read(card.nuid) ?? card.content ?? '');
     if (shadowEnabled) return raw;
-    return raw
-      .replace(/@SHADOW\s*\{[\s\S]*?\}/gi, '')
-      .split(/\r?\n/)
-      .filter((line) => !/^\s*(?:sex|shadow)_[a-z0-9_]*\s*:/i.test(line))
-      .join('\n')
-      .trim();
+    return stripShadowBoxText(raw);
   }
 
   function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null {
     const world = engine.store.getWorld('default');
-    return projectCognitiveNodeForObserver(world, card.nuid, { observer, role });
+    return projectCognitiveNodeForObserver(world, card.nuid, {
+      observer,
+      role,
+      actingForCreator: role === 'creator',
+    });
   }
 
   function countVisibleTbds(observer: string, role: ObserverRole): number {
+    const actingForCreator = role === 'creator';
     const frontier = engine.queries.tbd.frontier({
       worldId: 'default',
       observer,
       role,
+      actingForCreator,
     });
     if (Array.isArray(frontier)) return frontier.length;
     if (frontier && typeof frontier === 'object' && Array.isArray((frontier as { items?: unknown[] }).items)) {
       return (frontier as { items: unknown[] }).items.length;
     }
-    const visible = engine.queries.card.list({ worldId: 'default', observer, role });
+    const visible = engine.queries.card.list({ worldId: 'default', observer, role, actingForCreator });
     let count = 0;
     for (const c of visible) {
       for (const val of Object.values(c.fields ?? {})) {
@@ -624,7 +651,12 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getWorld: () => engine.store.getWorld('default'),
     getWorldId: () => 'default',
     getLexicon: () => getDefaultYggdrasilLexicon(),
-    getSemanticIndex: () => semanticIndex,
+    getSemanticIndex: () => {
+      if (lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled)) {
+        reindexSemantics();
+      }
+      return semanticIndex;
+    },
     getSituationalCortex: () => situationalCortex,
     getEchoCooling: () => echoCooling,
     getBehavioralControlState: () => behavioralControlState,

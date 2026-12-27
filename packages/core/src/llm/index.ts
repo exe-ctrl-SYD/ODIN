@@ -294,6 +294,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         query: params.query,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -306,6 +307,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         tags: params.tags,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -317,6 +319,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         purpose: params.purpose,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -327,6 +330,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         subjectNuid: params.targetNuid,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -369,6 +373,9 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         worldId: ctx.worldId,
         sinceSeq: params.sinceSeq,
         actor: params.actor,
+        observer: ctx.observer,
+        role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -397,6 +404,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         worldId: ctx.worldId,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 
@@ -457,6 +465,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         nuid: params.entityNuid,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
       if (!visible) return null;
       const derived = deriveEntityComponentsOnRead(visible, {
@@ -486,6 +495,7 @@ export function createMcpToolDispatcher(engine: LoreEngineInstance) {
         query: params.query,
         observer: ctx.observer,
         role: ctx.role,
+        ...(ctx.actingForCreator !== undefined ? { actingForCreator: ctx.actingForCreator } : {}),
       });
     },
 

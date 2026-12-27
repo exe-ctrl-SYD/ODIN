@@ -191,6 +191,7 @@ export function buildServerLearningContext(observer = 'creator:odin', role = 'cr
   const rawGapScan = rt.state.engine.queries.tbd.epistemicGaps({
     observer,
     role,
+    actingForCreator: role === 'creator',
     maxPerCard: 3,
     maxTotal: 25,
   });
@@ -415,7 +416,7 @@ export function executeOneStagedLearningStep({
   let stagedItem = null;
 
   if (actionId === 'learn_ask_whisper' || chosenAffordance?.kind === 'ask_missing_field') {
-    const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+    const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
     const gap = gapScan.missingTemplateFields[0] ?? null;
     if (gap) {
       const wid = `whisper:sig:${gap.cardNuid}:${gap.fieldKey}`;
@@ -510,7 +511,7 @@ export function executeOneStagedLearningStep({
       }
     }
   } else if (actionId === 'learn_propose_link' || chosenAffordance?.kind === 'propose_link') {
-    const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+    const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
     const item = gapScan.unlinkedMentions[0] ?? null;
     if (item) {
       const wid = `whisper:unlinked:${slugifyToken(item.targetRef)}`;

@@ -1636,7 +1636,7 @@ export async function runInHouseCognitiveSynthesisPass({
 } = {}) {
   const world = rt.state.engine.store.getWorld('default');
   const lexicon = getDefaultYggdrasilLexicon();
-  const visibleCards = rt.state.engine.queries.card.list({ observer, role });
+  const visibleCards = rt.state.engine.queries.card.list({ observer, role, actingForCreator: role === 'creator' });
   const rawWhispers = Array.from(world.whispers.values()).filter((w) => !w.dismissed);
 
   let clusters = discoverSynthesizableClusters({

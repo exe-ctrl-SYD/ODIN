@@ -24,8 +24,10 @@ import {
   classifyEntitySig,
   createPantheonOrganFireCounts,
   createSleepDStarRouteCache,
+  filterCardForObserver,
   getDefaultTemplateForSig,
   getDefaultYggdrasilLexicon,
+  isCardHeimdallBoundaryRestricted,
   normalizeSourceTrustTier,
   resolvePantheonOrganToggles,
 } from '../../../../packages/core/dist/index.js';
@@ -55,6 +57,7 @@ import {
   ROOT_ANCHOR_NUID,
   YGGDRASIL_MAX_BODY_BYTES,
   readJsonBody,
+  rejectNonCreatorRole,
   sendJson,
 } from '../httpUtils.mjs';
 import {
@@ -119,6 +122,7 @@ import {
 export async function handleIngestAndVaultRoutes(req, res, url) {
 if (req.method === 'POST' && url.pathname === '/api/ingest') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/ingest')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const sourceDoc = typeof body.sourceDoc === 'string' && body.sourceDoc.trim() ? body.sourceDoc.trim() : 'ingest';
@@ -207,6 +211,7 @@ if (req.method === 'GET' && url.pathname === '/api/settings/autonomy') {
 
 if (req.method === 'POST' && url.pathname === '/api/settings/autonomy') {
     const body = await readJsonBody(req);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/settings/autonomy')) return true;
     const world = rt.state.engine.store.getWorld('default');
     const settings = updateAutonomySettings(world, body);
     syncWorldAndPersist({ reindex: false, saveVault: true, saveLexicon: false });
@@ -218,7 +223,21 @@ if (req.method === 'POST' && url.pathname === '/api/settings/autonomy') {
 
 if (req.method === 'GET' && url.pathname === '/api/vault/source-boxes') {
     const world = rt.state.engine.store.getWorld('default');
-    sendJson(res, 200, { ok: true, boxes: listSourceBoxes(world) });
+    const observer = url.searchParams.get('observer') ?? 'creator:odin';
+    const role = url.searchParams.get('role') ?? 'creator';
+    const actingForCreator = role === 'creator';
+    const rawBoxes = listSourceBoxes(world);
+    const boxes = actingForCreator
+      ? rawBoxes
+      : rawBoxes.filter((b) => {
+          const boxCard = world.cards.get(b.nuid);
+          return Boolean(
+            boxCard &&
+            filterCardForObserver(world, boxCard, { observer, role, actingForCreator: false }) &&
+            !isCardHeimdallBoundaryRestricted(world, boxCard),
+          );
+        });
+    sendJson(res, 200, { ok: true, boxes });
     return true;
   }
 
@@ -226,6 +245,7 @@ if (req.method === 'POST' && url.pathname === '/api/vault/organize-sources') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/vault/organize-sources')) return true;
     const resOrg = buildSourceOps(observer).organize();
     sendJson(res, 200, {
       ok: true,
@@ -240,6 +260,7 @@ if (req.method === 'POST' && url.pathname === '/api/vault/import') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/vault/import')) return true;
     const snap = body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : body;
     if (!snap || !Array.isArray(snap.cards)) {
       sendJson(res, 400, { error: 'Invalid snapshot JSON: expected an object containing a "cards" array.' });
@@ -344,6 +365,7 @@ if (req.method === 'POST' && url.pathname === '/api/vault/import') {
 
 if (req.method === 'POST' && url.pathname === '/api/files/load') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/files/load')) return true;
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
     const files = Array.isArray(body.files) ? body.files : [];
@@ -700,6 +722,7 @@ if (req.method === 'POST' && url.pathname === '/api/vault/save') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/vault/save')) return true;
     const wsPaths = getActiveWorkspacePaths();
     rt.activeWorkspaceManifest.updatedAt = new Date().toISOString();
     if (!wsPaths.isDefault) {
@@ -733,6 +756,7 @@ if (req.method === 'POST' && url.pathname === '/api/workspaces/new') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/workspaces/new')) return true;
     const rawName = String(body.name ?? '').trim();
     const templateId = String(body.templateId ?? 'blank').trim() || 'blank';
     const tpl = FRACTAL_WORKSPACE_TEMPLATES.find((t) => t.id === templateId) ?? FRACTAL_WORKSPACE_TEMPLATES[0];
@@ -796,6 +820,7 @@ if (req.method === 'POST' && url.pathname === '/api/workspaces/load') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/workspaces/load')) return true;
     const requestedId = String(body.workspaceId ?? '').trim();
     if (!requestedId) {
       sendJson(res, 400, { error: 'workspaceId is required.' });
@@ -821,6 +846,7 @@ if (req.method === 'POST' && url.pathname === '/api/workspaces/save') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/workspaces/save')) return true;
     const saveAsName = String(body.saveAsName ?? '').trim();
     const nowIso = new Date().toISOString();
 
@@ -886,6 +912,7 @@ if (req.method === 'POST' && url.pathname === '/api/workspaces/delete') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/workspaces/delete')) return true;
     const targetId = String(body.workspaceId ?? '').trim().toLowerCase();
     const targetWsPaths = resolveWorkspacePaths(DATA_ROOT_DIR, targetId);
     if (!targetId || targetId === 'default' || targetWsPaths.isDefault) {
@@ -926,6 +953,7 @@ if (req.method === 'GET' && url.pathname === '/api/cartridges') {
 
 if (req.method === 'POST' && url.pathname === '/api/cartridges/save') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cartridges/save')) return true;
     const name = String(body.name ?? '').trim();
     const license = String(body.license ?? '').trim();
     if (!name) {
@@ -978,6 +1006,7 @@ if (req.method === 'POST' && url.pathname === '/api/cartridges/mount') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cartridges/mount')) return true;
     const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
     if (!cartridgeId) {
       sendJson(res, 400, { error: 'cartridgeId is required.' });
@@ -1036,6 +1065,7 @@ if (req.method === 'POST' && url.pathname === '/api/cartridges/unmount') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cartridges/unmount')) return true;
     const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
     if (!cartridgeId) {
       sendJson(res, 400, { error: 'cartridgeId is required.' });
@@ -1089,6 +1119,7 @@ if (req.method === 'POST' && url.pathname === '/api/cartridges/delete') {
     const body = await readJsonBody(req);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
+    if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/cartridges/delete')) return true;
     const cartridgeId = String(body.cartridgeId ?? body.id ?? '').trim();
     if (!cartridgeId) {
       sendJson(res, 400, { error: 'cartridgeId is required.' });
@@ -1180,6 +1211,7 @@ if (req.method === 'POST' && url.pathname === '/api/linguistics/lab') {
   }
 
 if (req.method === 'GET' && url.pathname === '/api/ingest/progress') {
+    if (rejectNonCreatorRole(res, url.searchParams.get('role'), '/api/ingest/progress')) return true;
     sendJson(res, 200, {
       ok: true,
       progress: rt.state.ingestProgress,

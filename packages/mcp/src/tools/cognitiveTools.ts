@@ -181,7 +181,7 @@ export function buildHlidskjalfUiSnapshot(
   const world = session.getWorld();
   const worldId = session.getWorldId();
   const visibleCards = engine.queries.card
-    .list({ worldId, observer: eff.observer, role: eff.role })
+    .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
     .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
   const visibleSet = new Set(visibleCards.map((c) => c.nuid));
 
@@ -1345,7 +1345,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (args.action === 'desk_focus') {
         const visible = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
         const queryTerms = (args.queryTokens ?? []).map((t) => t.toLowerCase());
         const records = visible.slice(0, 64).map((c, idx) => {
@@ -1393,9 +1393,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.action === 'ymir_step') {
         const ymir = session.getYmirOrgan();
         const visibleCards = engine.queries.card
-          .list({ worldId, observer: eff.observer, role: eff.role })
+          .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID && !c.deleted);
-        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed);
+        const activeWhispers = [...world.whispers.values()].filter((w) => {
+          if (w.dismissed) return false;
+          if (eff.actingForCreator) return true;
+          if (!w.targetNuid) return true;
+          return Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role));
+        });
         const tbdCards = visibleCards.filter((c) => {
           const st = String(c.fields?.status ?? '').toLowerCase();
           if (st === 'tbd') return true;
