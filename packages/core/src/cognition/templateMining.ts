@@ -206,6 +206,24 @@ function hasBalancedDelimiters(code: string): boolean {
   return !inSingle && !inDouble && !inTick && stack.length === 0;
 }
 
+function hasUnresolvedTbdMarker(text: string): boolean {
+  let inBacktick = false;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 96) {
+      inBacktick = !inBacktick;
+      i += 1;
+      continue;
+    }
+    if (!inBacktick && code === 91 && text.startsWith('[TBD', i)) {
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
 function isVerifiedCanonCard(card: CoreCardRecord | undefined): card is CoreCardRecord {
   if (!card || card.deleted) return false;
   const bState = card.boundary?.state ?? 'open';
@@ -214,6 +232,7 @@ function isVerifiedCanonCard(card: CoreCardRecord | undefined): card is CoreCard
   if ((card.tags ?? []).some((t) => String(t).trim().toLowerCase() === 'cold-storage')) return false;
 
   const status = String(card.fields?.status ?? '').trim().toLowerCase();
+  if (status === 'tbd') return false;
   const rawConf = Number(card.fields?.confidence_milli ?? card.fields?.confidence ?? 0);
   const confMilli = Number.isFinite(rawConf)
     ? rawConf <= 1 && rawConf > 0
@@ -222,7 +241,7 @@ function isVerifiedCanonCard(card: CoreCardRecord | undefined): card is CoreCard
     : 0;
   if (status !== 'asserted' && confMilli < 750) return false;
 
-  if (typeof card.content === 'string' && card.content.includes('[TBD')) return false;
+  if (typeof card.content === 'string' && hasUnresolvedTbdMarker(card.content)) return false;
   for (const val of Object.values(card.fields ?? {})) {
     if (typeof val === 'string' && val.includes('[TBD')) return false;
   }

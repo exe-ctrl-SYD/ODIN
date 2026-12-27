@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   CardBodyBlobStore,
   CartridgeConsole,
+  MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
   compileSealShardedRom,
@@ -165,6 +166,7 @@ export interface OdinMcpSession {
     deltaCardCount: number;
   };
   getCartridgeConsole?(): CartridgeConsole;
+  getMyceliumNetwork?(): MyceliumNetwork;
   close(): void;
 }
 
@@ -248,6 +250,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let cartridgeConsole = new CartridgeConsole({
     walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
   });
+  const myceliumNetwork = new MyceliumNetwork();
   const autoMountRomIfPresent = (): void => {
     const romDir = path.join(wsPaths.dir, 'rom');
     if (fs.existsSync(path.join(romDir, 'manifest.json'))) {
@@ -812,6 +815,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       }
     },
     getCartridgeConsole: () => cartridgeConsole,
+    getMyceliumNetwork: () => myceliumNetwork,
     close() {
       idleScheduler?.close();
       closeCartridgeConsole();

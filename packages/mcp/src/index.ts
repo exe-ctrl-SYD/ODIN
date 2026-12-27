@@ -14,6 +14,7 @@ export * from './gjallarhorn';
 export * from './idleSleep';
 export * from './reflexEngine';
 export * from './valkyrieDiamonds';
+export * from './invertedTransducer';
 export * from './server';
 export {
   splitMarkdownByHeadings,

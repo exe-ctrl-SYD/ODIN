@@ -16,6 +16,7 @@ import {
 } from '../../../../packages/core/dist/index.js';
 import {
   CartridgeConsole,
+  MyceliumNetwork,
   SealShardedRomReader,
   compileSealShardedRom,
   loadWorkspaceManifest,
@@ -486,6 +487,12 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
         rt.state.cartridgeConsole = new CartridgeConsole({ walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl') });
       }
       return rt.state.cartridgeConsole;
+    },
+    getMyceliumNetwork() {
+      if (!rt.state.myceliumNetwork) {
+        rt.state.myceliumNetwork = new MyceliumNetwork();
+      }
+      return rt.state.myceliumNetwork;
     },
     async stepTaskCard(taskNuidOrRef, observer, role) {
       const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';

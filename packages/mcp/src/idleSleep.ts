@@ -12,6 +12,10 @@ import {
 } from '@workspace/core';
 import { extractCompoundConceptCandidates } from '@workspace/linguistics';
 import type { OdinMcpSession } from './headlessSession';
+import {
+  runRatatoskrMyceliumRebalance,
+  runValkyrieSelfEvolutionPass,
+} from './invertedTransducer';
 import { canDirectlyCommitCanon } from './security';
 
 const ROOT_ANCHOR_ID = 'ODIN-RUNE-ROOT-FE-SYD';
@@ -139,6 +143,10 @@ export interface IdleSleepStatus {
   readonly lastWakeUpCount: number;
   readonly lastReflexRuleCount: number;
   readonly lastReflexTokensSaved: number;
+  readonly lastNiflheimCooledBeacons: number;
+  readonly lastValkyrieStagedConcepts: number;
+  readonly lastCrossBoxBridges: number;
+  readonly lastRatatoskrTransfers: number;
   readonly lastReceiptDigest: string | null;
 }
 
@@ -180,6 +188,10 @@ export function createIdleSleepScheduler(
   let lastWakeUpCount = 0;
   let lastReflexRuleCount = 0;
   let lastReflexTokensSaved = 0;
+  let lastNiflheimCooledBeacons = 0;
+  let lastValkyrieStagedConcepts = 0;
+  let lastCrossBoxBridges = 0;
+  let lastRatatoskrTransfers = 0;
   let lastReceiptEntry: { receipt: SleepConsolidationReceipt; role: ObserverRole } | null = null;
 
   const clearTimer = (): void => {
@@ -206,6 +218,10 @@ export function createIdleSleepScheduler(
     lastWakeUpCount,
     lastReflexRuleCount,
     lastReflexTokensSaved,
+    lastNiflheimCooledBeacons,
+    lastValkyrieStagedConcepts,
+    lastCrossBoxBridges,
+    lastRatatoskrTransfers,
     lastReceiptDigest: lastReceiptEntry?.receipt.outputDigest ?? null,
   });
 
@@ -384,6 +400,37 @@ export function createIdleSleepScheduler(
         const reflexReport = reflexRegistry.mineFromWorld(engine, worldId, observer, role);
         lastReflexRuleCount = reflexReport.activeRuleCount;
         lastReflexTokensSaved = reflexRegistry.getMetrics().estimatedLlmTokensSaved;
+      }
+
+      // F. Niflheim EchoStateReservoir foreground beacon cooling (never decays FactArena truth).
+      const echoCooling = session.getEchoCooling?.();
+      const primaryRom = session.getCartridgeConsole?.().getCartridge('primary');
+      if (echoCooling && primaryRom) {
+        const beacons = primaryRom.getPinnedLod2Beacons().map((b) => ({
+          chunkId: b.chunkId,
+          heatMilli: b.heatMilli,
+        }));
+        const cooled = echoCooling.coolBeaconList(beacons, 1);
+        lastNiflheimCooledBeacons = cooled.cooledCount;
+      }
+
+      // G. Zero-LM 6-Valkyrie concept pass & cross-box structural bridge discovery (stage-only).
+      if (canDirectlyCommitCanon(role, false)) {
+        const evo = runValkyrieSelfEvolutionPass(session, {
+          observer,
+          role,
+          actingForCreator,
+          maxCards: Math.min(12, maxScanCardsPerCycle),
+          runSandbox: false,
+        });
+        lastValkyrieStagedConcepts = evo.stagedConcepts.length;
+        lastCrossBoxBridges = evo.crossBoxBridges.length;
+      }
+
+      // H. Ratatoskr Mycelium shard trust & verification-bandwidth rebalance.
+      if (primaryRom) {
+        const rebal = runRatatoskrMyceliumRebalance(session, role);
+        lastRatatoskrTransfers = rebal.transfers.length;
       }
 
       lastNewWhispers = newWhispersAdded;

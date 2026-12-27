@@ -51,6 +51,7 @@ import {
   parseRuneContext,
   planCoreNarrativeFromDrives,
   planHtnTask,
+  rankByHybridRelevance,
   readInferredTagsFromCard,
   renderTaskLoreScriptBlock,
   resolveActionSafetyMeta,
@@ -126,6 +127,7 @@ import {
   scoreMuninnInformationBottleneck,
   runValkyrieDoCalculusAce,
 } from '../valkyrieDiamonds';
+import { runRatatoskrMyceliumRebalance } from '../invertedTransducer';
 import { scanVisibleProseWhispers } from '../idleSleep';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -1152,6 +1154,43 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
+        let hybridTopHits: Array<{
+          id: string;
+          scoreMilli: number;
+          bm25Milli: number;
+          cmiResidualMilli: number;
+          ncdSimilarityMilli: number;
+        }> | undefined;
+        const hybridScoreByNuid = new Map<string, number>();
+        if (q && !args.exact && rawHits.length >= 2) {
+          const nonTestPool = rawHits
+            .filter((c) => !scoreCardForArchitecturalQuery(c, q, foldedSearchTerms).isTest)
+            .slice(0, 48);
+          if (nonTestPool.length >= 2) {
+            const hybridRes = rankByHybridRelevance(
+              nonTestPool.map((c) => ({
+                id: c.nuid,
+                text: `${c.title} ${getCardSummary(c)}`.trim(),
+                boundary: { state: c.boundary?.state ?? 'open' },
+              })),
+              {
+                queryText: q,
+                observerRole: eff.role,
+                maxResults: 8,
+              },
+            );
+            hybridTopHits = hybridRes.ranked.map((r) => ({
+              id: r.candidate.id,
+              scoreMilli: r.scoreMilli,
+              bm25Milli: r.bm25Milli,
+              cmiResidualMilli: r.cmiResidualMilli,
+              ncdSimilarityMilli: r.ncdSimilarityMilli,
+            }));
+            for (const r of hybridRes.ranked) {
+              hybridScoreByNuid.set(r.candidate.id, r.scoreMilli);
+            }
+          }
+        }
         const allHits = q
           ? rawHits
               .map((card, idx) => {
@@ -1167,9 +1206,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                       : isExportedAst
                         ? 1
                         : 0;
-                return { card, idx, tier, score: info.score };
+                return {
+                  card,
+                  idx,
+                  tier,
+                  score: info.score,
+                  hybridScore: hybridScoreByNuid.get(card.nuid) ?? -1,
+                };
               })
-              .sort((a, b) => (b.tier - a.tier) || (a.tier > 0 ? b.score - a.score : 0) || (a.idx - b.idx))
+              .sort((a, b) =>
+                (b.tier - a.tier) ||
+                (a.tier > 0 ? b.score - a.score : 0) ||
+                (b.hybridScore - a.hybridScore) ||
+                (a.idx - b.idx),
+              )
               .map((entry) => entry.card)
           : rawHits;
         const hits = allHits.slice(0, limit);
@@ -1236,6 +1286,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           truncated: allHits.length > hits.length,
           packetTruncated: searchPkt.truncated,
           lids: lids.map((l) => l.lid),
+          ...(hybridTopHits ? { hybridTopHits } : {}),
           tokensIn: searchPkt.tokensIn,
           tokensOut: searchPkt.tokensOut,
           estimatedTokens: searchPkt.estimatedTokens,
@@ -2888,6 +2939,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'mount_cartridge',
         'compile_rom',
         'rom_status',
+        'mycelium_rebalance',
       ])
       .describe('Canon persistence, directional linking, link retraction/deletion (unlink), boundary sealing, undo batchId, or workspace operation.'),
     linkId: z.string().optional().describe('Exact link ID to retract/delete when action="unlink".'),
@@ -2946,6 +2998,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Urðarbrunnr Binary ROM: mounted=${st.mounted} shards=[${st.openedShards.join(',')}] beacons=${st.beaconCount} crossings=${st.crossingCount} delta=${st.deltaCardCount}`,
           { ok: true, action: 'rom_status', role: eff.role, ...st },
+        );
+      }
+
+      if (args.action === 'mycelium_rebalance') {
+        const res = runRatatoskrMyceliumRebalance(session, eff.role);
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Ratatoskr Mycelium Rebalance (tick=${res.tick}): shards=[${res.visibleShards.join(',')}] transfers=${res.transfers.length} redactedSecret=${res.redactedSecretTransfers} bw=${res.totalBandwidthBeforeMilli}->${res.totalBandwidthAfterMilli}m`,
+          { ...res, action: 'mycelium_rebalance' },
         );
       }
 
