@@ -264,7 +264,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     cspMode: z.enum(['propagate_only', 'solve_one', 'solve_wfc']).optional(),
     queryTarget: z.string().optional().describe('Target Bayesian query variable, Trivet question, or seed card ref for influence_diffuse.'),
     evidence: z.record(z.string()).optional().describe('Observed variable=state evidence map for Bayesian inference / VoI.'),
-    channel: z.enum(['tbd_uncertainty', 'causal_risk', 'attention']).optional(),
+    channel: z.enum(['tbd_uncertainty', 'causal_risk', 'attention', 'blast_radius']).optional(),
+    directionMode: z.enum(['forward', 'reverse', 'bidirectional']).optional(),
     iterations: z.number().int().min(1).max(256).optional(),
     limit: z.number().int().min(1).max(25).optional(),
     mctsActions: z.array(z.record(z.unknown())).optional(),
@@ -454,6 +455,10 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           question,
           rankedCards.map((c) => c.title),
         );
+        const hasCodeSymbols = rankedCards.some(
+          (c) => (c.tags ?? []).includes('ast-ear') || typeof c.fields?.symbol_kind === 'string',
+        );
+        const candidateAttrs: Array<Record<string, string>> = [];
         const candidates: CluePickerCandidate[] = rankedCards.slice(0, 16).map((c) => {
           const attrs: Record<string, string> = {};
           for (const [k, v] of Object.entries(c.fields ?? {})) {
@@ -461,33 +466,84 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
               attrs[k] = String(v);
             }
           }
-          return { id: c.nuid, label: c.title, knownAttributes: attrs };
+          candidateAttrs.push(attrs);
+          const ruledOut = args.evidence?.[c.nuid] === 'clear' || args.evidence?.[c.title] === 'clear';
+          return { id: c.nuid, label: c.title, knownAttributes: attrs, ...(ruledOut ? { ruledOut: true } : {}) };
         });
 
         const probes: BlindClueProbe[] = [];
-        for (const c of rankedCards) {
-          const deg = (adj.out.get(c.nuid)?.length ?? 0) + (adj.inc.get(c.nuid)?.length ?? 0);
-          let addedTbdProbe = false;
-          for (const [fk, fv] of Object.entries(c.fields ?? {})) {
-            if (typeof fv === 'string' && fv.includes('[TBD')) {
-              probes.push({
-                id: `${c.nuid}:${fk}`,
-                kind: 'reveal_attribute',
-                attribute: fk,
-                costMilli: 100,
-                degreeHint: deg,
-              });
-              addedTbdProbe = true;
+        if (hasCodeSymbols && candidates.length >= 3) {
+          // Information-theoretic call-graph bisection: each symbol probe partitions the suspect cone
+          // into symbols within its 2-hop causal reach vs outside, weighted by span line-count cost.
+          const candSet = new Set(candidates.map((c) => c.id));
+          const reachSets = new Map<string, Set<string>>();
+          const hasAnyOut = rankedCards.slice(0, 16).some((p) =>
+            (adj.out.get(p.nuid) ?? []).some((l) => (!l.isSecret || eff.role === 'creator') && l.relationshipType !== 'mentioned_in' && l.relationshipType !== 'part_of'),
+          );
+          for (const p of rankedCards.slice(0, 16)) {
+            const visited = new Set<string>([p.nuid]);
+            const queue: Array<{ id: string; d: number }> = [{ id: p.nuid, d: 0 }];
+            while (queue.length > 0) {
+              const cur = queue.shift()!;
+              if (cur.d >= 2) continue;
+              const edgesToWalk = hasAnyOut
+                ? (adj.out.get(cur.id) ?? [])
+                : [...(adj.out.get(cur.id) ?? []), ...(adj.inc.get(cur.id) ?? [])];
+              for (const l of edgesToWalk) {
+                if (l.isSecret && eff.role !== 'creator') continue;
+                if (l.relationshipType === 'mentioned_in' || l.relationshipType === 'part_of') continue;
+                const nxt = l.sourceNuid === cur.id ? l.targetNuid : l.sourceNuid;
+                if (!visited.has(nxt)) {
+                  visited.add(nxt);
+                  if (candSet.has(nxt) || cur.d < 1) queue.push({ id: nxt, d: cur.d + 1 });
+                }
+              }
             }
-          }
-          if (!addedTbdProbe && deg > 0) {
+            reachSets.set(p.nuid, visited);
+            const attrKey = `cone_${p.nuid}`;
+            for (let ci = 0; ci < candidates.length; ci += 1) {
+              candidateAttrs[ci]![attrKey] = visited.has(candidates[ci]!.id) ? 'in_cone' : 'outside';
+            }
+            const startLine = Number(p.fields?.start_line);
+            const endLine = Number(p.fields?.end_line);
+            const spanLines = Number.isFinite(startLine) && Number.isFinite(endLine) && endLine >= startLine
+              ? Math.max(1, endLine - startLine + 1)
+              : 30;
+            const spanCostMilli = Math.max(80, Math.min(600, 80 + Math.round(spanLines / 2)));
+            const deg = (adj.out.get(p.nuid)?.length ?? 0) + (adj.inc.get(p.nuid)?.length ?? 0);
             probes.push({
-              id: c.nuid,
+              id: p.nuid,
               kind: 'reveal_attribute',
-              attribute: 'summary',
-              costMilli: 120,
+              attribute: attrKey,
+              costMilli: spanCostMilli,
               degreeHint: deg,
             });
+          }
+        } else {
+          for (const c of rankedCards) {
+            const deg = (adj.out.get(c.nuid)?.length ?? 0) + (adj.inc.get(c.nuid)?.length ?? 0);
+            let addedTbdProbe = false;
+            for (const [fk, fv] of Object.entries(c.fields ?? {})) {
+              if (typeof fv === 'string' && fv.includes('[TBD')) {
+                probes.push({
+                  id: `${c.nuid}:${fk}`,
+                  kind: 'reveal_attribute',
+                  attribute: fk,
+                  costMilli: 100,
+                  degreeHint: deg,
+                });
+                addedTbdProbe = true;
+              }
+            }
+            if (!addedTbdProbe && deg > 0) {
+              probes.push({
+                id: c.nuid,
+                kind: 'reveal_attribute',
+                attribute: 'summary',
+                costMilli: 120,
+                degreeHint: deg,
+              });
+            }
           }
         }
 
@@ -548,9 +604,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           );
         }
         const seedCard = session.findVisibleCardByRef(requestedSeed, eff.observer, eff.role);
-        const csr = buildCsrFromWorld(world);
-        const seedIdx = seedCard ? csr.nodeToId.get(seedCard.nuid) : undefined;
-        if (!seedCard || seedIdx === undefined) {
+        const forwardCsr = buildCsrFromWorld(world);
+        const forwardSeedIdx = seedCard ? forwardCsr.nodeToId.get(seedCard.nuid) : undefined;
+        if (!seedCard || forwardSeedIdx === undefined) {
           return makeToolResult(
             `influence_diffuse seed "${requestedSeed}" was not found in the visible vault. Diffusion was not started from the root.`,
             {
@@ -563,9 +619,64 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             true,
           );
         }
+        const hasForwardOut = forwardCsr.rowOffsets[forwardSeedIdx + 1] > forwardCsr.rowOffsets[forwardSeedIdx];
+        const effectiveDirection =
+          args.directionMode ??
+          (ch === 'blast_radius' || !hasForwardOut ? 'bidirectional' : 'forward');
+
+        let csr = forwardCsr;
+        let seedIdx = forwardSeedIdx;
+        if (effectiveDirection !== 'forward') {
+          const idToNode: string[] = [...forwardCsr.idToNode];
+          const nodeToId = forwardCsr.nodeToId;
+          const n = idToNode.length;
+          const dirEdges: Array<[number, number, number]> = [];
+          for (const link of world.links) {
+            if (link.isSecret && eff.role !== 'creator') continue;
+            if (ch === 'blast_radius' && (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of')) {
+              continue;
+            }
+            const u = nodeToId.get(link.sourceNuid);
+            const v = nodeToId.get(link.targetNuid);
+            if (u === undefined || v === undefined) continue;
+            const fwdWeight = link.relationshipType === 'calls' ? 600 : 400;
+            const revWeight = link.relationshipType === 'calls' ? 1000 : 500;
+            if (effectiveDirection === 'bidirectional') {
+              dirEdges.push([u, v, fwdWeight]);
+              dirEdges.push([v, u, revWeight]);
+            } else {
+              dirEdges.push([v, u, revWeight]);
+            }
+          }
+          const rowOffsets = new Int32Array(n + 1);
+          for (const [u] of dirEdges) rowOffsets[u + 1] += 1;
+          for (let i = 1; i <= n; i += 1) rowOffsets[i] += rowOffsets[i - 1];
+          const colIndices = new Int32Array(dirEdges.length);
+          const edgeWeightsMilli = new Int32Array(dirEdges.length);
+          const writePos = new Int32Array(rowOffsets);
+          for (const [u, v, w] of dirEdges) {
+            const p = writePos[u]++;
+            colIndices[p] = v;
+            edgeWeightsMilli[p] = w;
+          }
+          csr = {
+            nodeCount: n,
+            edgeCount: dirEdges.length,
+            rowOffsets,
+            colIndices,
+            edgeWeightsMilli,
+            idToNode,
+            nodeToId,
+          };
+          seedIdx = nodeToId.get(seedCard.nuid)!;
+        }
+
         const fields = createInfluenceFieldSet(csr.nodeCount);
         seedChannel(fields, ch, [{ nodeIdx: seedIdx, valueMilli: 1000 }], { clearFirst: true });
-        diffuseChannel(csr, fields, ch, { iterations: Math.min(12, args.iterations ?? 4) });
+        diffuseChannel(csr, fields, ch, {
+          ...(ch === 'blast_radius' ? { retentionMilli: 350, spreadMilli: 650 } : {}),
+          iterations: Math.min(12, args.iterations ?? 4),
+        });
         const limit = args.limit ?? 12;
         const top = topKInfluencedNodes(csr, fields, ch, limit + 4)
           .filter((n) => n.nodeId !== ROOT_ANCHOR_NUID)
@@ -576,9 +687,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           .filter((x): x is NonNullable<typeof x> => x !== null)
           .slice(0, limit);
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// CSR Influence Diffusion [${ch}] (${top.length} nodes):\n` +
+          `@RUNE_CONTEXT 1\n// CSR Influence Diffusion [${ch}, dir=${effectiveDirection}] (${top.length} nodes):\n` +
             (top.map((t) => `  - ${t.title} (${t.nodeId}) [${t.category}] scoreMilli=${t.scoreMilli}`).join('\n') || '// (none)'),
-          { ok: true, action: 'influence_diffuse', channel: ch, topNodes: top },
+          { ok: true, action: 'influence_diffuse', channel: ch, directionMode: effectiveDirection, topNodes: top },
         );
       }
 
@@ -799,17 +910,6 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const subjectPolarity = deriveTextPolarityForEvidence(subject);
         const subjectSlot = findSlotMatchInText(subject);
         const slotAt = rawSources.map((s) => (s.excerpt?.trim() ? findSlotMatchInText(s.excerpt.trim()) : null));
-        const evPassages = rawSources
-          .map((s, idx) => ({
-            passageId: `ev-${idx}`,
-            text: (s.excerpt ?? '').trim(),
-            speaker: resolvedFamilyKeys[idx],
-            storyOrderBase: idx * 100,
-          }))
-          .filter((p) => p.text.length > 0);
-        const contradictionReport = checkPassageContradictions(evPassages, {
-          wordTables: NEUTRAL_TEST_WORD_TABLES,
-        });
 
         const AFFIRMATIVE_SHORT_REPLIES = new Set(['yes', 'true', 'confirmed', 'correct', 'agreed']);
         const NEGATIVE_SHORT_REPLIES = new Set(['no', 'false', 'denied', 'incorrect', 'disagreed']);
@@ -907,7 +1007,21 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             const exPol = excerpt ? deriveTextPolarityForEvidence(excerpt) : subjectPolarity;
             return exPol !== subjectPolarity ? 'contradict' : 'support';
           });
+        }
 
+        const evPassages = rawSources
+          .map((s, idx) => ({
+            passageId: `ev-${idx}`,
+            text: (s.excerpt ?? '').trim(),
+            speaker: resolvedFamilyKeys[idx],
+            storyOrderBase: idx * 100,
+          }))
+          .filter((p, idx) => p.text.length > 0 && derivedStanceByIdx[idx] !== 'neutral');
+        const contradictionReport = checkPassageContradictions(evPassages, {
+          wordTables: NEUTRAL_TEST_WORD_TABLES,
+        });
+
+        if (!isPropositionalClaim) {
           const parseEvIdx = (passageId: string): number => {
             if (!passageId.startsWith('ev-')) return -1;
             const n = Number.parseInt(passageId.slice(3), 10);
@@ -918,6 +1032,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             const idxA = parseEvIdx(conflict.passageAId);
             const idxB = parseEvIdx(conflict.passageBId);
             if (idxA === -1 || idxB === -1) continue;
+            if (derivedStanceByIdx[idxA] === 'neutral' || derivedStanceByIdx[idxB] === 'neutral') continue;
             if (derivedStanceByIdx[idxA] !== derivedStanceByIdx[idxB]) continue;
 
             if (conflict.slotFamily && subjectSlot && subjectSlot.familyId === conflict.slotFamily) {

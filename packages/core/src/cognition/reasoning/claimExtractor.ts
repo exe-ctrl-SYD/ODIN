@@ -984,6 +984,16 @@ function detectSpeechTagAndQuote(
   }
 
   if (!hasSpeechVerb) {
+    const beforeQuote = sentence.slice(0, firstQuote).trim();
+    if (beforeQuote.endsWith(':')) {
+      const candidate = beforeQuote.slice(0, -1).trim();
+      if (candidate.length >= 2 && candidate.length <= 64) {
+        const ch = candidate.charCodeAt(0);
+        if ((ch >= 65 && ch <= 90) || ch > 127) {
+          return { isQuotedSpeech: true, speechTagSpeaker: candidate };
+        }
+      }
+    }
     return { isQuotedSpeech: true, speechTagSpeaker: null };
   }
 

@@ -512,11 +512,11 @@ const TRIM_ARRAY_KEYS = [
   'verdicts',
   'contradictions',
   'narratorBindings',
+  'checkedPassageIds',
+  'blockedConclusions',
+  'nextProbes',
   'embeddedGaps',
   'gaps',
-  'nextProbes',
-  'blockedConclusions',
-  'checkedPassageIds',
 ] as const;
 
 function makePayload(
