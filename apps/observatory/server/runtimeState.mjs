@@ -265,9 +265,9 @@ export const V8_HEAP_LIMIT_MB = Math.max(
   Math.round((v8.getHeapStatistics().heap_size_limit || 96 * 1024 * 1024) / (1024 * 1024)),
 );
 
-export const DEFAULT_SLEEP_HEAP_GUARD_MB = Math.min(78, Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.75)));
+export const DEFAULT_SLEEP_HEAP_GUARD_MB = Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.78));
 
-export const DEFAULT_WHISPER_HEAP_GUARD_MB = Math.min(82, Math.max(76, Math.round(V8_HEAP_LIMIT_MB * 0.78)));
+export const DEFAULT_WHISPER_HEAP_GUARD_MB = Math.max(76, Math.round(V8_HEAP_LIMIT_MB * 0.78));
 
 export const MAX_SLEEP_HEAP_GUARD_MB = Math.max(86, Math.round(V8_HEAP_LIMIT_MB * 0.88));
 

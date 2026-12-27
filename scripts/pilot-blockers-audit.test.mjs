@@ -2014,6 +2014,264 @@ test('Hotfix #5: Observatory role gates (/api/tasks & remaining mutating/export 
   }
 });
 
+test('8. PR1 regression: learnedConcept, card change history, cold-storage, MCP ymir/changes, heap guard, 400 validation, and vaultStatus counts', async () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr1-audit-'));
+  process.env.ODIN_NO_LISTEN = '1';
+  process.env.ODIN_DATA_DIR = tmpDataDir;
+  delete process.env.ODIN_SIDECAR_TOKEN;
+
+  const { server, resetIngestSession } = await import('../apps/observatory/server.mjs');
+  const { gatherInwardMentionsForTerm } = await import('../apps/observatory/server/whispersAndInward.mjs');
+  const { rt, DEFAULT_SLEEP_HEAP_GUARD_MB, V8_HEAP_LIMIT_MB } = await import('../apps/observatory/server/runtimeState.mjs');
+
+  resetIngestSession();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Switch to clean isolated workspace
+    const wsRes = await httpRequest(baseUrl, '/api/workspaces/new', {
+      method: 'POST',
+      body: { name: 'PR1 Audit', id: 'pr1-audit', role: 'creator', observer: 'creator:odin' },
+    });
+    assert.equal(wsRes.status, 200);
+
+    const SEAL_BOX_CANARY = 'PR1-SEAL-BOX-77';
+    const SEAL_CHILD_CANARY = 'PR1-SEAL-CHILD-88';
+    const COLD_ORD_CANARY = 'PR1-COLD-ORD-55';
+    const SEX_FIELD_CANARY = 'PR1-SEX-DIFF-99';
+
+    // Create public card with sex_* field history, sealed box + composition child, and ordinary cold-storage card
+    const pubUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-CPT-PR1PUB-FE-SYD',
+        title: 'Public Relay',
+        sig: 'CPT',
+        type: 'CPT',
+        content: 'Public relay handles normal telemetry.',
+        fields: { sex_secret_token: SEX_FIELD_CANARY, status: 'active' },
+      },
+    });
+    assert.equal(pubUpsert.status, 200);
+
+    const boxUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-LOC-PR1BOX-FE-SYD',
+        title: 'Obsidian Archive',
+        sig: 'LOC',
+        type: 'LOC',
+        content: `Obsidian Archive holds ${SEAL_BOX_CANARY}.`,
+        boundary: { state: 'sealed', clearance: 'author-only', summaryDigest: 'Restricted' },
+      },
+    });
+    assert.equal(boxUpsert.status, 200);
+
+    const childUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-REF-PR1CHL-FE-SYD',
+        title: 'Cipher Ledger',
+        sig: 'REF',
+        type: 'REF',
+        content: `Cipher Ledger defines ${SEAL_CHILD_CANARY}.`,
+        tags: ['pr1-secret-tag'],
+      },
+    });
+    assert.equal(childUpsert.status, 200);
+
+    const linkRes = await httpRequest(baseUrl, '/api/core/link', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        id: 'lnk-pr1-comp',
+        sourceNuid: 'ODIN-LOC-PR1BOX-FE-SYD',
+        targetNuid: 'ODIN-REF-PR1CHL-FE-SYD',
+        relationshipType: 'contains',
+        direction: 'forward',
+        axis: 'composition',
+      },
+    });
+    assert.equal(linkRes.status, 200);
+
+    const coldUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-CPT-PR1CLD-FE-SYD',
+        title: 'Archived Sensor',
+        sig: 'CPT',
+        type: 'CPT',
+        content: `Archived Sensor recorded ${COLD_ORD_CANARY}.`,
+        fields: { cold_storage: 'true' },
+      },
+    });
+    assert.equal(coldUpsert.status, 200);
+
+    const coldTagUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-CPT-PR1CLDT-FE-SYD',
+        title: 'Dormant Beacon',
+        sig: 'CPT',
+        type: 'CPT',
+        content: 'Dormant Beacon recorded PR1-COLD-STATUS-66.',
+        tags: ['cold-storage'],
+        fields: { status: 'cold' },
+      },
+    });
+    assert.equal(coldTagUpsert.status, 200);
+
+    // 1. P0: /api/chat "What is <sealed/descendant title>?" must not leak into learnedConcept; gatherInwardMentionsForTerm fails closed
+    const world = rt.state.engine.store.getWorld('default');
+    assert.deepEqual(
+      gatherInwardMentionsForTerm(world, 'Cipher Ledger', ''),
+      [],
+      'gatherInwardMentionsForTerm must fail closed to external when observer/role omitted',
+    );
+    for (const ncRole of ['external', 'writing-assistant']) {
+      for (const qTitle of ['Obsidian Archive', 'Cipher Ledger']) {
+        const cRes = await httpRequest(baseUrl, '/api/chat', {
+          method: 'POST',
+          body: {
+            message: `What is ${qTitle}?`,
+            role: ncRole,
+            observer: `${ncRole}:probe`,
+            backendMode: 'odin-direct',
+            useLoopbackModel: false,
+          },
+        });
+        assert.equal(cRes.status, 200);
+        const lcText = JSON.stringify(cRes.json?.learnedConcept ?? null);
+        assert.equal(lcText.includes(SEAL_BOX_CANARY), false, `${ncRole} learnedConcept leaked sealed box canary`);
+        assert.equal(lcText.includes(SEAL_CHILD_CANARY), false, `${ncRole} learnedConcept leaked sealed child canary`);
+        assert.equal(lcText.includes('ODIN-REF-PR1CHL-FE-SYD'), false, `${ncRole} learnedConcept leaked child NUID`);
+        assert.equal(lcText.includes('pr1-secret-tag'), false, `${ncRole} learnedConcept leaked child tag`);
+      }
+    }
+
+    // 2. P1: GET /api/core/card scrubs sex_* from changes[].fieldDiffs and changes[].touchedKeys when shadowEnabled is false without mutating journal
+    const cardGetHidden = await httpRequest(baseUrl, '/api/core/card?nuid=ODIN-CPT-PR1PUB-FE-SYD&role=creator');
+    assert.equal(cardGetHidden.status, 200);
+    assert.equal(cardGetHidden.text.includes(SEX_FIELD_CANARY), false, 'GET /api/core/card must scrub sex_* fieldDiffs when shadowEnabled=false');
+    assert.equal(cardGetHidden.text.includes('sex_secret_token'), false, 'GET /api/core/card must scrub sex_* from changes[].touchedKeys when shadowEnabled=false');
+    await httpRequest(baseUrl, '/api/core/settings', {
+      method: 'POST',
+      body: { role: 'creator', shadowEnabled: true },
+    });
+    const cardGetShadowOn = await httpRequest(baseUrl, '/api/core/card?nuid=ODIN-CPT-PR1PUB-FE-SYD&role=creator');
+    assert.equal(cardGetShadowOn.text.includes(SEX_FIELD_CANARY), true, 'Journal must remain intact when shadowEnabled=true');
+    assert.equal(cardGetShadowOn.text.includes('sex_secret_token'), true, 'Journal touchedKeys must remain intact when shadowEnabled=true');
+    await httpRequest(baseUrl, '/api/core/settings', {
+      method: 'POST',
+      body: { role: 'creator', shadowEnabled: false },
+    });
+
+    // 3. P1: Ordinary non-sealed cold-storage cards (cold_storage=true, status=cold, cold-storage tag) hidden from non-creators on /api/cold-storage and chat evidencePacket
+    for (const ncRole of ['external', 'writing-assistant']) {
+      const cs = await httpRequest(baseUrl, `/api/cold-storage?q=${encodeURIComponent(COLD_ORD_CANARY)}&role=${encodeURIComponent(ncRole)}`);
+      assert.equal(cs.status, 200);
+      assert.equal(cs.json?.count, 0, `${ncRole} /api/cold-storage must return 0 for non-creators`);
+      const chatCold = await httpRequest(baseUrl, '/api/chat', {
+        method: 'POST',
+        body: {
+          message: `Summarize Archived Sensor ${COLD_ORD_CANARY} and Dormant Beacon PR1-COLD-STATUS-66`,
+          role: ncRole,
+          observer: `${ncRole}:probe`,
+          backendMode: 'odin-direct',
+          useLoopbackModel: false,
+        },
+      });
+      assert.equal(chatCold.status, 200);
+      const evText = JSON.stringify(chatCold.json?.evidencePacket ?? null);
+      assert.equal(evText.includes(COLD_ORD_CANARY), false, `${ncRole} evidencePacket leaked cold_storage=true card`);
+      assert.equal(evText.includes('PR1-COLD-STATUS-66'), false, `${ncRole} evidencePacket leaked status=cold / cold-storage tag card`);
+    }
+    const csCreator = await httpRequest(baseUrl, `/api/cold-storage?q=${encodeURIComponent(COLD_ORD_CANARY)}&role=creator`);
+    assert.equal(csCreator.status, 200);
+    assert.equal(csCreator.json?.count, 1, 'creator must still see cold-storage card');
+
+    // 4. P1: MCP odin_cortex ymir_status gate + odin_mimir changes batch provenance filter
+    const mcpSession = createHeadlessOdinSession({ dataDir: tmpDataDir, readOnly: false });
+    try {
+      mcpSession.switchWorkspace('pr1-audit');
+      const mcp = createOdinMcpServer(mcpSession);
+      const callMcp = (id, name, args) =>
+        mcp.router.handleMessage({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+
+      const ymirExt = await callMcp(801, 'odin_cortex', { action: 'ymir_status', asRole: 'external', asObserver: 'external:probe' });
+      assert.equal(ymirExt.result.isError, true, 'odin_cortex ymir_status must reject external');
+      const ymirWa = await callMcp(802, 'odin_cortex', { action: 'ymir_status', asRole: 'writing-assistant', asObserver: 'wa:probe' });
+      assert.equal(ymirWa.result.isError, true, 'odin_cortex ymir_status must reject writing-assistant');
+      const ymirCr = await callMcp(803, 'odin_cortex', { action: 'ymir_status', asRole: 'creator', asObserver: 'creator:odin' });
+      assert.equal(ymirCr.result.isError, undefined, 'odin_cortex ymir_status must allow creator');
+
+      await callMcp(804, 'odin_mimir', {
+        action: 'upsert_card',
+        asRole: 'creator',
+        asObserver: 'creator:odin',
+        nuid: 'ODIN-CPT-PR1MCP-FE-MCP',
+        title: 'MCP Batch Probe',
+        sig: 'CPT',
+        content: 'Public MCP batch probe.',
+        batchId: 'secret-creator-batch-99',
+      });
+      const chgExt = await callMcp(805, 'odin_mimir', { action: 'changes', asRole: 'external', asObserver: 'external:probe' });
+      assert.equal(JSON.stringify(chgExt).includes('secret-creator-batch-99'), false, 'odin_mimir changes must redact batchId for non-creators');
+      const chgCr = await callMcp(806, 'odin_mimir', { action: 'changes', asRole: 'creator', asObserver: 'creator:odin' });
+      assert.equal(JSON.stringify(chgCr).includes('secret-creator-batch-99'), true, 'odin_mimir changes must preserve batchId for creator');
+    } finally {
+      mcpSession.close();
+    }
+
+    // 5. P1: DEFAULT_SLEEP_HEAP_GUARD_MB scales without fixed 78 MB ceiling
+    assert.equal(DEFAULT_SLEEP_HEAP_GUARD_MB, Math.max(72, Math.round(V8_HEAP_LIMIT_MB * 0.78)));
+
+    // 6. P1: HTTP 400 validation on /api/yggdrasil/plan & /api/refinery/export-v2
+    const badYgg = await httpRequest(baseUrl, '/api/yggdrasil/plan', {
+      method: 'POST',
+      body: { creatorCode: 'R6', files: [{ name: 'a.md', content: 'hi' }] },
+    });
+    assert.equal(badYgg.status, 400, 'POST /api/yggdrasil/plan must reject non-alphabetic creatorCode with 400');
+    const badRefinery = await httpRequest(baseUrl, '/api/refinery/export-v2', {
+      method: 'POST',
+      body: { episodes: 'not-an-array' },
+    });
+    assert.equal(badRefinery.status, 400, 'POST /api/refinery/export-v2 must reject non-array episodes with 400');
+
+    // 7. P2: /api/state vaultStatus.cards/links reflect visible counts only for non-creators; REST v1 defaults omitted role to external
+    const stCreator = await httpRequest(baseUrl, '/api/state?role=creator&observer=creator:odin');
+    const stExt = await httpRequest(baseUrl, '/api/state?role=external&observer=external:probe');
+    assert.ok(stExt.json.vaultStatus.cards < stCreator.json.vaultStatus.cards, 'non-creator vaultStatus.cards must exclude sealed cards');
+    assert.ok(stExt.json.vaultStatus.links < stCreator.json.vaultStatus.links, 'non-creator vaultStatus.links must exclude restricted links');
+
+    const restRecall = await httpRequest(baseUrl, '/api/v1/sidecar/recall', {
+      method: 'POST',
+      body: { query: SEAL_CHILD_CANARY, k: 5 },
+    });
+    assert.equal(restRecall.status, 200);
+    assert.equal(restRecall.json?.data?.role, 'external', 'REST v1 omitted role must default strictly to external');
+    assert.equal(restRecall.json?.data?.count, 0, 'REST v1 omitted role must return 0 hits on sealed child');
+    assert.equal(JSON.stringify(restRecall.json?.data?.hits ?? []).includes(SEAL_CHILD_CANARY), false, 'REST v1 hits must not leak sealed child');
+    assert.equal(JSON.stringify(restRecall.json?.data?.memories ?? []).includes(SEAL_CHILD_CANARY), false, 'REST v1 memories must not leak sealed child');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

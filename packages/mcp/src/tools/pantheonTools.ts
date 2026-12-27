@@ -2808,17 +2808,34 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'changes') {
-        const changes = engine.queries.changes
+        const isCreator = eff.role === 'creator';
+        const rawChanges = engine.queries.changes
           .list({
             worldId,
             observer: eff.observer,
             role: eff.role,
-            actingForCreator: eff.role === 'creator',
+            actingForCreator: isCreator,
           })
           .slice(-20);
+        const changes = isCreator
+          ? rawChanges
+          : rawChanges.map((c) => {
+              const { metadata: _meta, ...rest } = c as typeof c & { metadata?: unknown; actor?: unknown };
+              return {
+                ...rest,
+                batchId: 'redacted',
+                ...('actor' in rest ? { actor: 'redacted' } : {}),
+              };
+            });
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Recent journal changes (${changes.length})\n` +
-            changes.map((c) => `- ${c.changeId} [${c.command}] batch=${c.batchId} status=${c.status}`).join('\n'),
+            changes
+              .map((c) =>
+                isCreator
+                  ? `- ${c.changeId} [${c.command}] batch=${c.batchId} status=${c.status}`
+                  : `- ${c.changeId} [${c.command}] status=${c.status}`,
+              )
+              .join('\n'),
           { ok: true, action: 'changes', changes },
         );
       }

@@ -521,7 +521,11 @@ if (req.method === 'POST' && url.pathname === '/api/chat') {
         });
         for (const word of candidates) {
           if (Date.now() > inlineLearnDeadline) break;
-          const inwardMentions = gatherInwardMentionsForTerm(world, word, message);
+          const inwardMentions = gatherInwardMentionsForTerm(world, word, message, {
+            observer,
+            role,
+            actingForCreator: role === 'creator',
+          });
           const learned = await learnUnknownConceptLoop(word, {
             contextProse: message,
             inwardMentions,
