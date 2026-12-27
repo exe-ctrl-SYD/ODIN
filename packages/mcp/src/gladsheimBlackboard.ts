@@ -1,5 +1,5 @@
-// @target: /packages/mcp/src/invertedTransducer.ts | @lang: typescript | @theory: Inverted-Transducer Blackboard, Hybrid Relevance & Self-Evolving Symbolic Brain
-// @intent: Orchestrate EpistemicBlackboard ($rN registers, LLM strictly last-resort fallback), HybridScorer (BM25+CMI+NCD+ACE), TbdFrontierMapper, 6-Valkyrie valkyrieDuties + graphStructure + YmirSandbox self-evolution, and Ratatoskr Mycelium shard rebalancing without mutating canon.
+// @target: /packages/mcp/src/gladsheimBlackboard.ts | @lang: typescript | @theory: Inverted-Transducer Blackboard, Hybrid Relevance & Self-Evolving Symbolic Brain
+// @intent: Gladsheim — Orchestrate EpistemicBlackboard ($rN registers, LLM strictly last-resort fallback), HybridScorer (BM25+CMI+NCD+ACE), TbdFrontierMapper, 6-Valkyrie valkyrieDuties + graphStructure + YmirSandbox self-evolution, and Ratatoskr Mycelium shard rebalancing without mutating canon.
 
 import {
   CognitiveSymbolTable,
@@ -25,9 +25,9 @@ import {
   type ReteRuleDef,
 } from '@workspace/core';
 import {
-  ColanderPager,
+  HelheimPager,
   MyceliumNetwork,
-  type ColanderStatus,
+  type HelheimStatus,
   type MyceliumShardLedgerEntry,
   type MyceliumTransferRecord,
   type RomShardName,
@@ -48,7 +48,9 @@ import {
   type YmirSandboxVerdict,
 } from '@workspace/swarm';
 import { ROOT_ANCHOR_NUID, getCardSummary, type OdinMcpSession } from './headlessSession';
-import { isReflexEarMatch } from './reflexEngine';
+import { isSleipnirEarMatch } from './sleipnirReflex';
+
+export const GLADSHEIM_CODENAME = 'Gladsheim';
 
 const MAX_BLACKBOARD_POOL = 120;
 const MAX_FRONTIER_CARDS = 120;
@@ -133,7 +135,7 @@ function estimateTokens(text: string): number {
   return Math.max(0, Math.ceil(text.length / 4));
 }
 
-export interface InvertedBlackboardOptions {
+export interface GladsheimOptions {
   readonly query: string;
   readonly focalEntity?: string;
   readonly maxTokens?: number;
@@ -142,7 +144,7 @@ export interface InvertedBlackboardOptions {
   readonly actingForCreator: boolean;
 }
 
-export interface InvertedBlackboardHybridHit {
+export interface GladsheimHybridHit {
   readonly id: string;
   readonly title: string;
   readonly scoreMilli: number;
@@ -152,7 +154,7 @@ export interface InvertedBlackboardHybridHit {
   readonly aceLeverageMilli: number;
 }
 
-export interface InvertedBlackboardResult {
+export interface GladsheimResult {
   readonly ok: true;
   readonly query: string;
   readonly resolved: boolean;
@@ -165,7 +167,7 @@ export interface InvertedBlackboardResult {
     readonly r2: readonly string[];
     readonly r3: readonly string[];
   };
-  readonly hybridTopHits: readonly InvertedBlackboardHybridHit[];
+  readonly hybridTopHits: readonly GladsheimHybridHit[];
   readonly frontierGaps: readonly string[];
   readonly reteFiredRules: readonly {
     readonly ruleId: string;
@@ -187,10 +189,10 @@ export interface InvertedBlackboardResult {
  * Executes deterministic symbolic Knowledge Sources over zero-copy `$rN` node-ID registers first,
  * and invokes `isLmFallback` strictly when unresolved `[TBD]` gaps or low-confidence hits remain.
  */
-export function runInvertedBlackboardSolve(
+export function runGladsheimBlackboardSolve(
   session: OdinMcpSession,
-  options: InvertedBlackboardOptions,
-): InvertedBlackboardResult {
+  options: GladsheimOptions,
+): GladsheimResult {
   const engine = session.getEngine();
   const world = session.getWorld();
   const worldId = session.getWorldId();
@@ -225,7 +227,7 @@ export function runInvertedBlackboardSolve(
   const nonTestAccessible = accessibleCards.filter((c) => !isTestStructureCard(c));
   const preferredPool = nonTestAccessible.length > 0 ? nonTestAccessible : accessibleCards;
   if (query.length > 0) {
-    const semHits = session.getSemanticIndex().search(query, 64);
+    const semHits = session.getGeriFrekiIndex().search(query, 64);
     for (const hit of semHits) {
       const card = accessibleByNuid.get(hit.nuid);
       if (card && !isTestStructureCard(card) && poolMap.size < MAX_BLACKBOARD_POOL) {
@@ -258,9 +260,9 @@ export function runInvertedBlackboardSolve(
     }
   }
   // Transparent Colander demand-paging when hot pool misses cold cards
-  const colander = session.getColanderPager?.();
+  const colander = session.getHelheimPager?.();
   if (query.length > 0 && poolMap.size < 6 && colander && colander.getColdCardCount() > 0) {
-    const paged = colander.pageInFromColander(engine, query, {
+    const paged = colander.pageInFromHelheim(engine, query, {
       worldId,
       maxRestore: 6,
       includeOneHopNeighbors: false,
@@ -297,7 +299,7 @@ export function runInvertedBlackboardSolve(
   }
 
   const board = new EpistemicBlackboard();
-  let hybridTopHits: InvertedBlackboardHybridHit[] = [];
+  let hybridTopHits: GladsheimHybridHit[] = [];
   let frontierGaps: string[] = [];
   let reteFiredRules: Array<{ ruleId: string; entityNuids: string[]; salience: number }> = [];
   let pointerLockedAnswer: string | null = null;
@@ -316,10 +318,10 @@ export function runInvertedBlackboardSolve(
     cost: 1,
     canActivate: (ctx) => !ctx.executionCounts.get('ks:reflex_ear') && query.length > 0,
     execute: (ctx) => {
-      const reg = session.getReflexRegistry?.();
+      const reg = session.getSleipnirRegistry?.();
       if (!reg) return { posted: 0, resolved: false };
       const ear = reg.matchEar(query);
-      if (!isReflexEarMatch(ear)) return { posted: 0, resolved: false };
+      if (!isSleipnirEarMatch(ear)) return { posted: 0, resolved: false };
       ctx.board.post({
         id: 'hyp:reflex_ear',
         panel: 'hypotheses',
@@ -1070,7 +1072,7 @@ export function runRatatoskrMyceliumRebalance(
   };
 }
 
-export interface ColanderPagingOptions {
+export interface HelheimPagingOptions {
   readonly mode: 'status' | 'evict' | 'page_in';
   readonly maxHotCards?: number;
   readonly query?: string;
@@ -1078,7 +1080,7 @@ export interface ColanderPagingOptions {
   readonly role: ObserverRole;
 }
 
-export type ColanderPagingResult =
+export type HelheimPagingResult =
   | {
       readonly ok: true;
       readonly mode: 'status' | 'evict' | 'page_in';
@@ -1097,9 +1099,9 @@ export type ColanderPagingResult =
       readonly mode: 'status' | 'evict' | 'page_in';
     };
 
-export function isColanderPagingFailure(
-  res: ColanderPagingResult,
-): res is Extract<ColanderPagingResult, { ok: false }> {
+export function isHelheimPagingFailure(
+  res: HelheimPagingResult,
+): res is Extract<HelheimPagingResult, { ok: false }> {
   return res.ok === false;
 }
 
@@ -1107,11 +1109,11 @@ export function isColanderPagingFailure(
  * Two-tier hot/cold external-memory paging (`The Colander`) keeping low-salience neighborhoods
  * in byte-offset JSONL outside V8's 96 MB heap and restoring them on demand.
  */
-export function runColanderPagingAction(
+export function runHelheimPagingAction(
   session: OdinMcpSession,
-  options: ColanderPagingOptions,
-): ColanderPagingResult {
-  const pager: ColanderPager | undefined = session.getColanderPager?.();
+  options: HelheimPagingOptions,
+): HelheimPagingResult {
+  const pager: HelheimPager | undefined = session.getHelheimPager?.();
   if (!pager) {
     return { ok: false, error: 'colander_unavailable', mode: options.mode };
   }
@@ -1119,7 +1121,7 @@ export function runColanderPagingAction(
   const worldId = session.getWorldId();
   const isCreator = options.role === 'creator';
 
-  const sanitizeStatus = (st: ColanderStatus) => ({
+  const sanitizeStatus = (st: HelheimStatus) => ({
     hotCardCount: st.hotCardCount,
     hotLinkCount: st.hotLinkCount,
     coldCardCount: st.coldCardCount,
@@ -1139,7 +1141,7 @@ export function runColanderPagingAction(
   }
 
   if (options.mode === 'evict') {
-    const ev = pager.evictToColander(engine, {
+    const ev = pager.evictToHelheim(engine, {
       worldId,
       maxHotCards: Math.max(8, Math.trunc(options.maxHotCards ?? 500)),
     });
@@ -1151,7 +1153,7 @@ export function runColanderPagingAction(
     };
   }
 
-  const restore = pager.pageInFromColander(engine, String(options.query ?? ''), {
+  const restore = pager.pageInFromHelheim(engine, String(options.query ?? ''), {
     worldId,
     maxRestore: 16,
     includeOneHopNeighbors: true,

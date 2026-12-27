@@ -34,7 +34,7 @@ import {
   speculativeForkMayMerge,
 } from '../../../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   chooseIngestSig,
   computeCompressionMetrics,
   discoverVocabularyFromProse,
@@ -77,7 +77,7 @@ import {
   cardHasTbd,
   cardSourceDocsList,
   classifyTextSigOrFallback,
-  commitTextacyBeliefs,
+  commitSagaBeliefs,
   ensureBeliefLedger,
   findCardByRef,
   getFocalNuid,
@@ -891,7 +891,7 @@ export async function runIngestion(
       });
     } else {
       await yieldEventLoop();
-      analyzed = analyzeProseWithTextacy(rawText, { sourceDoc: cleanSourceDoc, domainPack: effectiveDomainPack });
+      analyzed = analyzeProseWithSaga(rawText, { sourceDoc: cleanSourceDoc, domainPack: effectiveDomainPack });
     }
     checkStop();
     lastYieldAt = Date.now();
@@ -939,7 +939,7 @@ export async function runIngestion(
     }
     const activeLedger = ensureBeliefLedger();
     arenaMark = activeLedger.checkpoint();
-    beliefsWritten = commitTextacyBeliefs(beliefSource, cleanSourceDoc, {
+    beliefsWritten = commitSagaBeliefs(beliefSource, cleanSourceDoc, {
       sourceTier: effectiveSourceTier,
       independentSourceId: effectiveSourceId,
       domainPack: effectiveDomainPack,

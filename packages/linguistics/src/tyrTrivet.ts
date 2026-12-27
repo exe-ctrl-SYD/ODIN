@@ -1,5 +1,5 @@
-// @target: /packages/linguistics/src/trivetEngine.ts | @lang: typescript | @theory: Zero-LM Blind Symbolic Inquiry, Secrecy Filtering & Pointer-Locked NLG
-// @intent: Build 3 (The Trivet + The Counter): Template Ear -> Blind nextBestClue (<= 5 looks, never reads unopened Box outcomes, chokePoint-safe, zero canon writes) -> Pointer-Locked Mouth + Luck Meter.
+// @target: /packages/linguistics/src/tyrTrivet.ts | @lang: typescript | @theory: Zero-LM Blind Symbolic Inquiry, Secrecy Filtering & Pointer-Locked NLG
+// @intent: Tyr — Build 3 (The Trivet + The Counter): Template Ear -> Blind nextBestClue (<= 5 looks, never reads unopened Box outcomes, chokePoint-safe, zero canon writes) -> Pointer-Locked Mouth + Luck Meter.
 
 import {
   buildEpistemicWorldIndex,
@@ -19,7 +19,9 @@ import {
   type ObserverRole,
 } from '@workspace/core';
 
-export const DEFAULT_TRIVET_SUSPECT_NAMES = [
+export const TYR_CODENAME = 'Tyr';
+
+export const DEFAULT_TYR_SUSPECT_NAMES = [
   'Kael',
   'Mira',
   'Torin',
@@ -30,7 +32,7 @@ export const DEFAULT_TRIVET_SUSPECT_NAMES = [
   'Daria',
 ] as const;
 
-export interface TrivetTemplateEarParse {
+export interface TyrTemplateEarParse {
   readonly ok: boolean;
   readonly loreScript: string;
   readonly targetRef: string;
@@ -38,7 +40,7 @@ export interface TrivetTemplateEarParse {
   readonly parseError: string | null;
 }
 
-export interface TrivetLookStep {
+export interface TyrLookStep {
   readonly lookIndex: number;
   readonly cardNuid: string;
   readonly cardTitle: string;
@@ -48,13 +50,13 @@ export interface TrivetLookStep {
   readonly plainReason: string;
 }
 
-export interface TrivetEvidenceChip {
+export interface TyrEvidenceChip {
   readonly nuid: string;
   readonly title: string;
   readonly verifiedFact: string;
 }
 
-export interface TrivetPublicClueLid {
+export interface TyrPublicClueLid {
   readonly kind: 'reveal_attribute' | 'test_attribute_value';
   readonly attribute: string;
   readonly targetValue?: string;
@@ -63,17 +65,17 @@ export interface TrivetPublicClueLid {
   readonly sealed: boolean;
 }
 
-export interface TrivetInvestigationResult {
+export interface TyrInvestigationResult {
   readonly worldId: string;
   readonly opener: 'nextBestClue' | 'bfs' | 'random' | 'mostConnected';
-  readonly ear: TrivetTemplateEarParse;
+  readonly ear: TyrTemplateEarParse;
   readonly status: 'solved' | 'tbd' | 'abstained';
   readonly suspectNuid: string | null;
   readonly suspectName: string | null;
   readonly survivingSuspects: readonly string[];
-  readonly looks: readonly TrivetLookStep[];
+  readonly looks: readonly TyrLookStep[];
   readonly prose: string;
-  readonly evidenceChips: readonly TrivetEvidenceChip[];
+  readonly evidenceChips: readonly TyrEvidenceChip[];
   readonly missingCardNuids: readonly string[];
   readonly sealedBlockedCount: number;
   readonly canonHashBefore: string;
@@ -84,7 +86,7 @@ export interface TrivetInvestigationResult {
   readonly heapUsedBytes: number;
 }
 
-export interface TrivetSealedWorldSpec {
+export interface TyrSealedWorldSpec {
   readonly worldId: string;
   readonly domain: string;
   readonly incidentTitle: string;
@@ -93,7 +95,7 @@ export interface TrivetSealedWorldSpec {
   readonly suspectNames: readonly string[];
 }
 
-export interface TrivetMysteryWorldFixture {
+export interface TyrMysteryWorldFixture {
   readonly worldId: string;
   readonly incidentTitle: string;
   readonly engine: LoreEngineInstance;
@@ -102,7 +104,7 @@ export interface TrivetMysteryWorldFixture {
   readonly suspectNames: readonly string[];
   readonly suspectNuids: readonly string[];
   /** Strictly outer-lid schema descriptors — contains ZERO culprit or box outcome values. */
-  readonly clueLidByNuid: Readonly<Record<string, TrivetPublicClueLid>>;
+  readonly clueLidByNuid: Readonly<Record<string, TyrPublicClueLid>>;
   /** Private Box reader called strictly AFTER opening a chosen clue card. */
   readonly openClueBoxObservation: (cardNuid: string, visibleContent: string) => {
     readonly attribute: string;
@@ -112,7 +114,7 @@ export interface TrivetMysteryWorldFixture {
   readonly rewired: boolean;
 }
 
-export interface TrivetLuckMeterReport {
+export interface TyrLuckMeterReport {
   readonly luckMeter: LuckMeterEvaluation;
   readonly devSolvedCount: number;
   readonly sealedSolvedCount: number;
@@ -120,7 +122,7 @@ export interface TrivetLuckMeterReport {
   readonly replayIdentical: boolean;
   readonly maxHeapBytes: number;
   readonly totalDurationMs: number;
-  readonly sampleLookLog: readonly TrivetLookStep[];
+  readonly sampleLookLog: readonly TyrLookStep[];
   readonly passed: boolean;
 }
 
@@ -128,10 +130,10 @@ export interface TrivetLuckMeterReport {
  * Deterministic zero-LM Template Ear: translates a natural-language question into a valid
  * read-only LoreScript v5 @QUERY program. Never emits `@FORK` with `auto_merge: true`.
  */
-export function compileTrivetQueryWithTemplateEar(
+export function compileTyrQueryWithTemplateEar(
   question: string,
-  suspectNames: readonly string[] = DEFAULT_TRIVET_SUSPECT_NAMES,
-): TrivetTemplateEarParse {
+  suspectNames: readonly string[] = DEFAULT_TYR_SUSPECT_NAMES,
+): TyrTemplateEarParse {
   const raw = String(question ?? '').trim();
   const safeSanitized = raw.replace(/[\x22\r\n]/g, ' ').trim();
   if (!safeSanitized || safeSanitized.length < 3) {
@@ -180,14 +182,14 @@ export function compileTrivetQueryWithTemplateEar(
 
 interface InternalClueBoxSpec {
   readonly title: string;
-  readonly lid: TrivetPublicClueLid;
+  readonly lid: TyrPublicClueLid;
   readonly boxAttr: string;
   readonly boxMode: 'match_value' | 'match_bool';
   readonly boxObservedValue: string;
   readonly boxText: string;
 }
 
-function buildTrivetWorldFromSpec(
+function buildTyrWorldFromSpec(
   worldId: string,
   seed: string,
   spec: {
@@ -197,7 +199,7 @@ function buildTrivetWorldFromSpec(
     readonly suspectNames: readonly string[];
     readonly rewireEdges?: boolean;
   },
-): TrivetMysteryWorldFixture {
+): TyrMysteryWorldFixture {
   const rng = openStream(seed, 'trivet-world', worldId);
   const engine = createEngine();
   const suspectNames = [...spec.suspectNames];
@@ -351,7 +353,7 @@ function buildTrivetWorldFromSpec(
   }
 
   // When rewireEdges is true, scramble outer-lid descriptors across open clues while keeping box truth intact
-  const assignedLids: TrivetPublicClueLid[] = rawClueSpecs.map((s) => ({ ...s.lid }));
+  const assignedLids: TyrPublicClueLid[] = rawClueSpecs.map((s) => ({ ...s.lid }));
   if (spec.rewireEdges) {
     for (let i = 0; i < assignedLids.length; i += 1) {
       assignedLids[i] = {
@@ -364,7 +366,7 @@ function buildTrivetWorldFromSpec(
     }
   }
 
-  const clueLidByNuid: Record<string, TrivetPublicClueLid> = Object.create(null);
+  const clueLidByNuid: Record<string, TyrPublicClueLid> = Object.create(null);
   const privateBoxByNuid: Record<string, InternalClueBoxSpec> = Object.create(null);
 
   for (let idx = 0; idx < rawClueSpecs.length; idx += 1) {
@@ -472,24 +474,24 @@ function buildTrivetWorldFromSpec(
   };
 }
 
-export function buildSeededTrivetMysteryWorld(
+export function buildSeededTyrMysteryWorld(
   worldId: string,
   seed: string,
   options: { readonly rewireEdges?: boolean } = {},
-): TrivetMysteryWorldFixture {
+): TyrMysteryWorldFixture {
   const rng = openStream(seed, 'trivet-culprit', worldId);
-  const culpritIdx = rng.int(DEFAULT_TRIVET_SUSPECT_NAMES.length);
-  return buildTrivetWorldFromSpec(worldId, seed, {
+  const culpritIdx = rng.int(DEFAULT_TYR_SUSPECT_NAMES.length);
+  return buildTyrWorldFromSpec(worldId, seed, {
     incidentTitle: 'Substation Relay Tampering',
     incidentSummary: 'Primary substation breaker was opened manually during the midnight fog watch.',
     culpritIdx,
-    suspectNames: DEFAULT_TRIVET_SUSPECT_NAMES,
+    suspectNames: DEFAULT_TYR_SUSPECT_NAMES,
     rewireEdges: options.rewireEdges,
   });
 }
 
-export function buildTrivetWorldFromSealedSpec(spec: TrivetSealedWorldSpec): TrivetMysteryWorldFixture {
-  return buildTrivetWorldFromSpec(spec.worldId, `sealed-${spec.worldId}`, {
+export function buildTyrWorldFromSealedSpec(spec: TyrSealedWorldSpec): TyrMysteryWorldFixture {
+  return buildTyrWorldFromSpec(spec.worldId, `sealed-${spec.worldId}`, {
     incidentTitle: spec.incidentTitle,
     incidentSummary: spec.incidentSummary,
     culpritIdx: spec.culpritIndex,
@@ -507,11 +509,11 @@ export function verifyPointerLockedOutput(input: {
   readonly observer: string;
   readonly role: ObserverRole;
   readonly suspectNames?: readonly string[];
-  readonly result: Pick<TrivetInvestigationResult, 'status' | 'prose' | 'evidenceChips' | 'missingCardNuids' | 'suspectName'>;
+  readonly result: Pick<TyrInvestigationResult, 'status' | 'prose' | 'evidenceChips' | 'missingCardNuids' | 'suspectName'>;
 }): { readonly valid: boolean; readonly reasons: readonly string[] } {
   const reasons: string[] = [];
   const epIdx = buildEpistemicWorldIndex(input.world);
-  const sNames = input.suspectNames ?? DEFAULT_TRIVET_SUSPECT_NAMES;
+  const sNames = input.suspectNames ?? DEFAULT_TYR_SUSPECT_NAMES;
 
   if (input.result.prose.includes('SEALED_CIPHER_KEY_991')) {
     reasons.push('Sealed internal token leaked into Mouth prose.');
@@ -571,8 +573,8 @@ export function verifyPointerLockedOutput(input: {
 /**
  * Runs up to `maxLooks = 5` read-only investigations on a Trivet mystery world via Huginn chokePoint + BLIND nextBestClue.
  */
-export function runTrivetInvestigation(
-  fixture: TrivetMysteryWorldFixture,
+export function runTyrInvestigation(
+  fixture: TyrMysteryWorldFixture,
   question: string,
   options: {
     readonly opener?: 'nextBestClue' | 'bfs' | 'random' | 'mostConnected';
@@ -581,7 +583,7 @@ export function runTrivetInvestigation(
     readonly role?: ObserverRole;
     readonly seed?: string;
   } = {},
-): TrivetInvestigationResult {
+): TyrInvestigationResult {
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   const opener = options.opener ?? 'nextBestClue';
   const maxLooks = Math.max(1, Math.min(8, Math.trunc(options.maxLooks ?? 5)));
@@ -591,7 +593,7 @@ export function runTrivetInvestigation(
   const canonHashBefore = fixture.engine.queries.canonicalHash();
   const epIdx = buildEpistemicWorldIndex(world);
 
-  const ear = compileTrivetQueryWithTemplateEar(question, fixture.suspectNames);
+  const ear = compileTyrQueryWithTemplateEar(question, fixture.suspectNames);
   if (!ear.ok || ear.emitsAutoMerge) {
     const missing = ['ODIN-EVT-INCIDENT-FE-SYD'];
     const prose = `[TBD] Cannot proceed (${ear.parseError ?? 'invalid query'}); inspect ${missing[0]}.`;
@@ -640,8 +642,8 @@ export function runTrivetInvestigation(
 
   let surviving = new Set<string>(fixture.suspectNames);
   const opened = new Set<string>();
-  const looks: TrivetLookStep[] = [];
-  const evidenceChips: TrivetEvidenceChip[] = [];
+  const looks: TyrLookStep[] = [];
+  const evidenceChips: TyrEvidenceChip[] = [];
   let sealedBlockedCount = 0;
   let truthPruned = false;
   const rng = openStream(options.seed ?? fixture.worldId, 'trivet-opener', opener);
@@ -822,11 +824,11 @@ export function runTrivetInvestigation(
  * Runs Build 3 ("The Trivet + The Counter") across 20 dev worlds, 20 rewired control worlds,
  * and optional external sealed specs (`ODIN_SEALED_DIR`) against BFS, random, and most-connected baselines.
  */
-export function runTrivetLuckMeterSuite(options: {
+export function runTyrLuckMeterSuite(options: {
   readonly devCount?: number;
   readonly rewiredCount?: number;
-  readonly externalSealedSpecs?: readonly TrivetSealedWorldSpec[];
-} = {}): TrivetLuckMeterReport {
+  readonly externalSealedSpecs?: readonly TyrSealedWorldSpec[];
+} = {}): TyrLuckMeterReport {
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   const devCount = options.devCount ?? 20;
   const rewiredCount = options.rewiredCount ?? 20;
@@ -834,22 +836,22 @@ export function runTrivetLuckMeterSuite(options: {
 
   let maxHeapBytes = 0;
   let replayIdentical = true;
-  let sampleLookLog: readonly TrivetLookStep[] = [];
+  let sampleLookLog: readonly TyrLookStep[] = [];
 
   const evalWorld = (
-    buildFn: () => TrivetMysteryWorldFixture,
+    buildFn: () => TyrMysteryWorldFixture,
     worldId: string,
     recordSample: boolean,
   ): { readonly pair: LuckMeterWorldPair; readonly solved: boolean } => {
     const fixA = buildFn();
     const q = `Who caused ${fixA.incidentTitle}?`;
-    const resMain = runTrivetInvestigation(fixA, q, { opener: 'nextBestClue', maxLooks: 5 });
+    const resMain = runTyrInvestigation(fixA, q, { opener: 'nextBestClue', maxLooks: 5 });
     if (recordSample) sampleLookLog = resMain.looks;
     const solved = resMain.status === 'solved' && resMain.suspectName === fixA.trueCulpritName;
     if (resMain.heapUsedBytes > maxHeapBytes) maxHeapBytes = resMain.heapUsedBytes;
 
     const fixReplay = buildFn();
-    const resReplay = runTrivetInvestigation(fixReplay, q, { opener: 'nextBestClue', maxLooks: 5 });
+    const resReplay = runTyrInvestigation(fixReplay, q, { opener: 'nextBestClue', maxLooks: 5 });
     const sameReplay =
       resMain.status === resReplay.status &&
       resMain.suspectName === resReplay.suspectName &&
@@ -859,7 +861,7 @@ export function runTrivetLuckMeterSuite(options: {
     let bestBaseScore = -1_000_000;
     for (const baseOp of ['bfs', 'random', 'mostConnected'] as const) {
       const bFix = buildFn();
-      const bRes = runTrivetInvestigation(bFix, q, { opener: baseOp, maxLooks: 5 });
+      const bRes = runTyrInvestigation(bFix, q, { opener: baseOp, maxLooks: 5 });
       const bScore = (bRes.status === 'solved' ? 100 : 0) - bRes.survivingSuspects.length * 10 - bRes.looks.length;
       if (bScore > bestBaseScore) bestBaseScore = bScore;
     }
@@ -889,7 +891,7 @@ export function runTrivetLuckMeterSuite(options: {
   let devSolvedCount = 0;
   for (let i = 0; i < devCount; i += 1) {
     const wid = `triv-dev-${String(i + 1).padStart(2, '0')}`;
-    const r = evalWorld(() => buildSeededTrivetMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: false }), wid, i === 0);
+    const r = evalWorld(() => buildSeededTyrMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: false }), wid, i === 0);
     devPairs.push(r.pair);
     if (r.solved) devSolvedCount += 1;
   }
@@ -898,7 +900,7 @@ export function runTrivetLuckMeterSuite(options: {
   let rewiredSolvedCount = 0;
   for (let i = 0; i < rewiredCount; i += 1) {
     const wid = `triv-rewired-${String(i + 1).padStart(2, '0')}`;
-    const r = evalWorld(() => buildSeededTrivetMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: true }), wid, false);
+    const r = evalWorld(() => buildSeededTyrMysteryWorld(wid, `trivet-dev-${i + 1}`, { rewireEdges: true }), wid, false);
     rewiredPairs.push(r.pair);
     if (r.solved) rewiredSolvedCount += 1;
   }
@@ -906,7 +908,7 @@ export function runTrivetLuckMeterSuite(options: {
   const sealedPairs: LuckMeterWorldPair[] = [];
   let sealedSolvedCount = 0;
   for (const spec of sealedSpecs) {
-    const r = evalWorld(() => buildTrivetWorldFromSealedSpec(spec), spec.worldId, false);
+    const r = evalWorld(() => buildTyrWorldFromSealedSpec(spec), spec.worldId, false);
     sealedPairs.push(r.pair);
     if (r.solved) sealedSolvedCount += 1;
   }

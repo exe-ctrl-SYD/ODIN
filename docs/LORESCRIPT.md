@@ -6,7 +6,7 @@
 * **Valkyrie Goal-Bound Forks (`@FORK`)** (`runValkyrieForkFromLoreScript` with holdover learning & terminal deletion)
 * **Boundaries, Reactive Automata & Probabilistic/CSP Solvers** (`@SCOPE`, `@FSM`, `@FUZZY`, `@BAYES`, `@CONSTRAINT`, `@RSP`, `@STORYLET`, `@TRAIT`, `@TAGSET`, `@TRACE`)
 * **Reactive fixed-point math DAGs & Kleene `[TBD]` logic** (`loreScriptRuleset.ts`, `mathParser.ts`, `fixedMath.ts`)
-* **Deterministic graph & semantic vector queries (`@QUERY:parents|bfs|path|lid|children|open|recall`)** (`graphWalkEngine.ts`, `LocalSemanticIndex`)
+* **Deterministic graph & semantic vector queries (`@QUERY:parents|bfs|path|lid|children|open|recall`)** (`graphWalkEngine.ts`, `GeriFrekiIndex`)
 * **Epistemic context exchange (`@LORE_CONTEXT 1`)** (`knowledge/context/parser.ts` & `serializer.ts`)
 
 ---
@@ -265,7 +265,7 @@ Relationship triples fed to `spatialGraph.rebuildGraph(triples)`:
   ```
   Omitting `auto_merge` defaults to `false`. A merge that does run strips `fork_*` and `odin_*` bookkeeping fields instead of copying them into canon.
 * **Semantic Recall Queries (`@QUERY:recall`) & Typed Axes (`>>axis:rel>>`):**
-  - `@QUERY:recall(query: "why did payments stall", topK: 5)` routes to `LocalSemanticIndex`.
+  - `@QUERY:recall(query: "why did payments stall", topK: 5)` routes to `GeriFrekiIndex`.
   - Optional axis prefix `[[Gateway]] >>causal:routes_to>> [[AuthService]]` attaches the ontology axis directly to the directional edge.
 
 ---

@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// @target: /packages/core-store-json/src/proposalShadowSidecar.ts | @lang: typescript | @theory: Non-Canon Atomic Proposal Shadow Queue Persistence
-// @intent: Atomically persist and restore staged/quarantined Proposal packets in a separate non-canon sidecar file (odin-proposal-shadow-queue.json) with symlink guards, 32-entry cap, and commitOpsCount===0 invariant.
+// @target: /packages/core-store-json/src/fensalirShadowSidecar.ts | @lang: typescript | @theory: Non-Canon Atomic Proposal Shadow Queue Persistence
+// @intent: Fensalir — Atomically persist and restore staged/quarantined Proposal packets in a separate non-canon sidecar file (odin-proposal-shadow-queue.json) with symlink guards, 32-entry cap, and commitOpsCount===0 invariant.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomicWithRetry } from './organStateStore.js';
 
-export const PROPOSAL_SHADOW_SIDECAR_FILENAME = 'odin-proposal-shadow-queue.json' as const;
-export const MAX_PROPOSAL_SHADOW_ENTRIES = 32;
+export const FENSALIR_CODENAME = 'Fensalir';
+
+export const FENSALIR_SHADOW_SIDECAR_FILENAME = 'odin-proposal-shadow-queue.json' as const;
+export const MAX_FENSALIR_SHADOW_ENTRIES = 32;
 const MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
 
-export interface ProposalShadowQueueSnapshot {
+export interface FensalirShadowQueueSnapshot {
   readonly schemaVersion: 1;
   readonly canonWrite: false;
   readonly commitOpsCount: 0;
@@ -139,9 +141,9 @@ function normalizeEntries(raw: unknown): {
     }
     out.push(sanitized);
   }
-  if (out.length > MAX_PROPOSAL_SHADOW_ENTRIES) {
+  if (out.length > MAX_FENSALIR_SHADOW_ENTRIES) {
     return {
-      entries: out.slice(out.length - MAX_PROPOSAL_SHADOW_ENTRIES),
+      entries: out.slice(out.length - MAX_FENSALIR_SHADOW_ENTRIES),
       droppedMalformedCount,
     };
   }
@@ -152,14 +154,14 @@ function normalizeEntries(raw: unknown): {
  * Atomically writes staged/quarantined Proposal shadow entries to a non-canon sidecar file.
  * Deliberately excluded from extendedContentHash so staging never mutates canon or G7 hashes.
  */
-export function saveProposalShadowSidecar(
+export function saveFensalirShadowSidecar(
   filePath: string,
   entries: readonly Readonly<Record<string, unknown>>[],
-): ProposalShadowQueueSnapshot {
+): FensalirShadowQueueSnapshot {
   const resolved = path.resolve(filePath);
   assertNotSymlink(resolved);
   const { entries: cleanEntries, droppedMalformedCount } = normalizeEntries(entries);
-  const diskSnapshot: ProposalShadowQueueSnapshot = {
+  const diskSnapshot: FensalirShadowQueueSnapshot = {
     schemaVersion: 1,
     canonWrite: false,
     commitOpsCount: 0,
@@ -177,7 +179,7 @@ export function saveProposalShadowSidecar(
  * Drops malformed individual entries cleanly without wiping valid siblings.
  * Returns null if missing, corrupt, symlinked, or oversized.
  */
-export function loadProposalShadowSidecar(filePath: string): ProposalShadowQueueSnapshot | null {
+export function loadFensalirShadowSidecar(filePath: string): FensalirShadowQueueSnapshot | null {
   try {
     const resolved = path.resolve(filePath);
     assertNotSymlink(resolved);

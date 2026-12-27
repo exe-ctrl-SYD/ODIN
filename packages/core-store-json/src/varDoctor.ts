@@ -1,5 +1,5 @@
-// @target: /packages/core-store-json/src/odinDoctor.ts [new file] | @lang: typescript | @theory: Runtime Self-Diagnostics & Capability Verification
-// @intent: Provide deterministic, read-only health checks for Odin heap headroom, Node >= 20.19.0, shard/manifest integrity, lazy templateRegistry loading, RSP dangling refs, and broken symlinks/stale lock files.
+// @target: /packages/core-store-json/src/varDoctor.ts [new file] | @lang: typescript | @theory: Runtime Self-Diagnostics & Capability Verification
+// @intent: Var — Provide deterministic, read-only health checks for Odin heap headroom, Node >= 20.19.0, shard/manifest integrity, lazy templateRegistry loading, RSP dangling refs, and broken symlinks/stale lock files.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +24,8 @@ import {
   type RomShardName,
 } from './cartridgeRomVault.js';
 
+export const VAR_CODENAME = 'Var';
+
 export interface DoctorCheckItem {
   readonly id:
     | 'heap_headroom'
@@ -38,7 +40,7 @@ export interface DoctorCheckItem {
   readonly detail: string;
 }
 
-export interface OdinDoctorOptions {
+export interface VarDoctorOptions {
   readonly repoRoot?: string;
   readonly dataDir?: string;
   readonly romDir?: string;
@@ -47,7 +49,7 @@ export interface OdinDoctorOptions {
   readonly minHeadroomMb?: number;
 }
 
-export interface OdinDoctorReport {
+export interface VarDoctorReport {
   readonly ok: boolean;
   readonly exitCode: 0 | 1;
   readonly nodeVersion: string;
@@ -293,7 +295,7 @@ function checkSymlinksAndLocks(scanDirs: readonly string[]): DoctorCheckItem {
  * seal-sharded ROM integrity, lazy templateRegistry loading, RSP ontology refs,
  * and broken symlinks / stale locks.
  */
-export function runOdinDoctor(options: OdinDoctorOptions = {}): OdinDoctorReport {
+export function runVarDoctor(options: VarDoctorOptions = {}): VarDoctorReport {
   const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
   const heapLimitMb = Math.round((v8.getHeapStatistics().heap_size_limit / (1024 * 1024)) * 10) / 10;
   const heapHeadroomMb = Math.round((heapLimitMb - heapUsedMb) * 10) / 10;
@@ -413,7 +415,7 @@ export function runOdinDoctor(options: OdinDoctorOptions = {}): OdinDoctorReport
   };
 }
 
-export function formatOdinDoctorReport(report: OdinDoctorReport): string {
+export function formatVarDoctorReport(report: VarDoctorReport): string {
   const lines = [
     `odin doctor: ${report.ok ? 'HEALTHY' : 'UNHEALTHY'} (exit ${report.exitCode})`,
     ...report.checks.map((c) => `  [${c.ok ? 'PASS' : 'FAIL'}] ${c.id}: ${c.detail}`),

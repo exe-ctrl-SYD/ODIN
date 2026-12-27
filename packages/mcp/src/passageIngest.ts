@@ -23,9 +23,9 @@ import {
 } from '@workspace/core-store-json';
 import {
   scanAndMaskEmbeddedCodeBlocks,
-  type TextacyExtractedEntity,
-  type TextacyProseAnalysis,
-  type TextacySVOTriple,
+  type SagaExtractedEntity,
+  type SagaProseAnalysis,
+  type SagaSVOTriple,
 } from '@workspace/linguistics';
 
 const fallbackNarratorStores = new WeakMap<CoreWorldState, NarratorReadingStore>();
@@ -287,7 +287,7 @@ export interface IngestPassageDeps {
   batchId: string;
   sourceTitle: string;
   prose: string;
-  analysis: TextacyProseAnalysis;
+  analysis: SagaProseAnalysis;
   rootNuid: string;
   splitByHeadings?: boolean;
   autoTagMode?: 'off' | 'staged';
@@ -947,7 +947,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     pushName(introduced, undefined, sentences.find((s) => detectSelfIntroduction(s)) ?? sentences[0] ?? effectiveProse);
   }
 
-  for (const entity of deps.analysis.entities as TextacyExtractedEntity[]) {
+  for (const entity of deps.analysis.entities as SagaExtractedEntity[]) {
     const evidence = entity.evidenceSentences?.[0] || sentences[0] || (isCodeMode ? entity.name : effectiveProse);
     pushName(entity.name, entity.sig, evidence);
   }

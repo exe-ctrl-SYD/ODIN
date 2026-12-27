@@ -1,5 +1,5 @@
-// @target: /packages/core-store-json/src/colanderPager.ts [new file] | @lang: typescript | @theory: Two-Tier External-Memory Paging
-// @intent: Build 7 ("The Colander"): pages low-salience cards and incident links out of hot 96 MB V8 CoreWorldState onto disk JSONL with byte-offset stubs, paging requested neighborhoods back into hot RAM on demand.
+// @target: /packages/core-store-json/src/helheimPager.ts [new file] | @lang: typescript | @theory: Two-Tier External-Memory Paging
+// @intent: Helheim — Build 7 ("The Colander"): pages low-salience cards and incident links out of hot 96 MB V8 CoreWorldState onto disk JSONL with byte-offset stubs, paging requested neighborhoods back into hot RAM on demand.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,10 +12,12 @@ import {
   type LoreEngineInstance,
 } from '@workspace/core';
 
+export const HELHEIM_CODENAME = 'Helheim';
+
 const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
 const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
 
-export interface ColanderColdStub {
+export interface HelheimColdStub {
   readonly nuid: string;
   readonly title: string;
   readonly titleFold: string;
@@ -26,12 +28,12 @@ export interface ColanderColdStub {
   readonly byteLength: number;
 }
 
-export interface ColanderColdRow {
+export interface HelheimColdRow {
   readonly card: CoreCardRecord;
   readonly links: readonly CoreLinkRecord[];
 }
 
-export interface ColanderStatus {
+export interface HelheimStatus {
   readonly hotCardCount: number;
   readonly hotLinkCount: number;
   readonly coldCardCount: number;
@@ -43,9 +45,9 @@ export interface ColanderStatus {
  * Two-tier hot/cold vault pager keeping low-salience neighborhoods on disk and loading
  * exact byte-offset JSONL records back into CoreWorldState only on demand.
  */
-export class ColanderPager {
+export class HelheimPager {
   public readonly pageFilePath: string;
-  private readonly stubs = new Map<string, ColanderColdStub>();
+  private readonly stubs = new Map<string, HelheimColdStub>();
   private writeByteCursor = 0;
 
   public constructor(pageFilePath: string) {
@@ -56,7 +58,7 @@ export class ColanderPager {
     }
   }
 
-  public evictToColander(
+  public evictToHelheim(
     engine: LoreEngineInstance,
     options: {
       readonly worldId?: string;
@@ -117,7 +119,7 @@ export class ColanderPager {
 
     const needEvict = activeCards.length - maxHot;
     const evictSet = new Set<string>();
-    const toWrite: ColanderColdRow[] = [];
+    const toWrite: HelheimColdRow[] = [];
 
     for (let i = 0; i < candidates.length && evictSet.size < needEvict; i += 1) {
       const c = candidates[i];
@@ -175,7 +177,7 @@ export class ColanderPager {
     };
   }
 
-  public pageInFromColander(
+  public pageInFromHelheim(
     engine: LoreEngineInstance,
     queryOrNuids: string | readonly string[],
     options: { readonly worldId?: string; readonly maxRestore?: number; readonly includeOneHopNeighbors?: boolean } = {},
@@ -198,7 +200,7 @@ export class ColanderPager {
       } else {
         const qFold = foldEntityName(qRaw);
         const qLow = qRaw.toLowerCase();
-        const matches: ColanderColdStub[] = [];
+        const matches: HelheimColdStub[] = [];
         for (const stub of this.stubs.values()) {
           if (
             stub.nuid.toLowerCase() === qLow ||
@@ -243,7 +245,7 @@ export class ColanderPager {
         if (!stub) continue;
         const buf = Buffer.allocUnsafe(stub.byteLength);
         fs.readSync(fd, buf, 0, stub.byteLength, stub.byteOffset);
-        const parsed = JSON.parse(buf.toString('utf8').trim()) as ColanderColdRow;
+        const parsed = JSON.parse(buf.toString('utf8').trim()) as HelheimColdRow;
         if (parsed.card && !world.cards.has(parsed.card.nuid)) {
           world.cards.set(parsed.card.nuid, parsed.card);
           restoredNuids.push(parsed.card.nuid);
@@ -297,7 +299,7 @@ export class ColanderPager {
       const trimmed = lineBuf.toString('utf8').trim();
       if (!trimmed) return;
       try {
-        const parsed = JSON.parse(trimmed) as ColanderColdRow;
+        const parsed = JSON.parse(trimmed) as HelheimColdRow;
         const card = parsed?.card;
         if (!card?.nuid) return;
         if (hotNuids && hotNuids.has(card.nuid)) return;
@@ -374,7 +376,7 @@ export class ColanderPager {
         try {
           const buf = Buffer.allocUnsafe(stub.byteLength);
           fs.readSync(fd, buf, 0, stub.byteLength, stub.byteOffset);
-          const parsed = JSON.parse(buf.toString('utf8').trim()) as ColanderColdRow;
+          const parsed = JSON.parse(buf.toString('utf8').trim()) as HelheimColdRow;
           if (parsed?.card?.nuid && !mergedCards.has(parsed.card.nuid)) {
             mergedCards.set(parsed.card.nuid, parsed.card);
           }
@@ -397,7 +399,7 @@ export class ColanderPager {
     };
   }
 
-  public getStatus(engine: LoreEngineInstance, worldId = 'default'): ColanderStatus {
+  public getStatus(engine: LoreEngineInstance, worldId = 'default'): HelheimStatus {
     const world = engine.store.getWorld(worldId);
     const coldBytesOnDisk = fs.existsSync(this.pageFilePath) ? fs.statSync(this.pageFilePath).size : 0;
     return {

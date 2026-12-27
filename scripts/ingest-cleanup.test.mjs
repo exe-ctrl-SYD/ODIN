@@ -11,7 +11,7 @@ import {
   uncertainSurfacePairs,
 } from '../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   isFurnitureLine,
   isJunkEntityName,
 } from '../packages/linguistics/dist/index.js';
@@ -143,7 +143,7 @@ test('2.4 junk filters reject verb/dangling fragments and front-matter credits w
     'The sentence ends with then chew food and Kidney per in a stray fragment.',
     'Hippocampus supports memory consolidation.',
   ].join('\n');
-  const analysis = analyzeProseWithTextacy(noisyProse, { sourceDoc: 'noisy-frontmatter', domainPack: 'science' });
+  const analysis = analyzeProseWithSaga(noisyProse, { sourceDoc: 'noisy-frontmatter', domainPack: 'science' });
   const names = analysis.entities.map((e) => entityIdentityKey(e.name));
   assert.equal(names.some((n) => n.includes('chew food')), false, names.join(', '));
   assert.equal(names.some((n) => n.includes('kidney per')), false, names.join(', '));
@@ -204,7 +204,7 @@ test('2.4 Observatory ingest folds singular/plural pairs, promotes core Heart/Bl
   );
 
   // 2. 2-paragraph Heart & Blood fixture -> Heart and Blood cards created with real spans; nothing invented when absent
-  const noHeartNoBlood = analyzeProseWithTextacy(
+  const noHeartNoBlood = analyzeProseWithSaga(
     'Cardiac valves open smoothly during ventricular systole.',
     { sourceDoc: 'no-heart-blood', domainPack: 'science' },
   );

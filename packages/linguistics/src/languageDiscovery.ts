@@ -16,7 +16,7 @@ import {
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   extractAdverbialModifiers,
   extractClauseRelations,
   extractDirectQuotations,
@@ -28,15 +28,15 @@ import {
   segmentProseSentencesWithSpans,
   tagSentencePOS,
   type LinguisticToken,
-  type TextacyAdverbialModifier,
-  type TextacyClauseRelation,
-  type TextacyInterjection,
-  type TextacyNounChunk,
-  type TextacyPrepositionalPhrase,
-  type TextacyProseAnalysis,
-  type TextacySVOTriple,
-  type TextacyTaxonomicAssertion,
-} from './textacyProseEngine';
+  type SagaAdverbialModifier,
+  type SagaClauseRelation,
+  type SagaInterjection,
+  type SagaNounChunk,
+  type SagaPrepositionalPhrase,
+  type SagaProseAnalysis,
+  type SagaSVOTriple,
+  type SagaTaxonomicAssertion,
+} from './sagaProseEngine';
 
 export type DiscoverySignalKind = 'hearst_pattern' | 'selectional_preference' | 'cooccurrence_vector';
 
@@ -74,15 +74,15 @@ export interface NinePosLinguisticProfile {
   coveredPos: LexicalPos[];
   coveredPosCount: number;
   posCounts: Record<LexicalPos, number>;
-  nouns: TextacyNounChunk[];
+  nouns: SagaNounChunk[];
   pronouns: NinePosPronounRecord[];
   verbs: NinePosVerbRecord[];
   adjectives: NinePosAdjectiveRecord[];
-  adverbs: TextacyAdverbialModifier[];
-  prepositions: TextacyPrepositionalPhrase[];
-  conjunctions: TextacyClauseRelation[];
+  adverbs: SagaAdverbialModifier[];
+  prepositions: SagaPrepositionalPhrase[];
+  conjunctions: SagaClauseRelation[];
   determiners: NinePosDeterminerRecord[];
-  interjections: TextacyInterjection[];
+  interjections: SagaInterjection[];
 }
 
 export interface DiscoveredWordSourceSpan {
@@ -122,7 +122,7 @@ export interface VocabularyDiscoveryResult {
   cooccurrenceMatches: number;
 }
 
-export interface FullLanguageDiscoveryAnalysis extends TextacyProseAnalysis {
+export interface FullLanguageDiscoveryAnalysis extends SagaProseAnalysis {
   ninePosProfile: NinePosLinguisticProfile;
   discoveredVocabulary: VocabularyDiscoveryResult;
 }
@@ -274,7 +274,7 @@ export function extractNinePosProfile(text: string): NinePosLinguisticProfile {
   const verbs: NinePosVerbRecord[] = [];
   const adjectives: NinePosAdjectiveRecord[] = [];
   const determiners: NinePosDeterminerRecord[] = [];
-  const mergedNounsByKey = Object.create(null) as Record<string, TextacyNounChunk>;
+  const mergedNounsByKey = Object.create(null) as Record<string, SagaNounChunk>;
   const mergedNounKeys: string[] = [];
   const salientNounKeys = new Set<string>();
   for (const chunk of extractNounChunks(text)) {
@@ -403,7 +403,7 @@ export function extractNinePosProfile(text: string): NinePosLinguisticProfile {
             const inferredSig =
               cls.confidence >= 0.72 && cls.sig !== 'LOR' ? cls.sig : (lastHead.inferredSig ?? 'CPT');
             const prevTok = spanStart > 0 ? tokens[spanStart - 1] : undefined;
-            const role: TextacyNounChunk['grammaticalRole'] =
+            const role: SagaNounChunk['grammaticalRole'] =
               prevTok?.pos === 'ADP'
                 ? 'prepositional'
                 : prevTok?.pos === 'VERB'
@@ -977,7 +977,7 @@ export function analyzeProseWithLanguageDiscovery(
   proseText: string,
   options: VocabularyDiscoveryOptions = {},
 ): FullLanguageDiscoveryAnalysis {
-  const base = analyzeProseWithTextacy(proseText, {
+  const base = analyzeProseWithSaga(proseText, {
     sourceDoc: options.sourceDoc,
     spanOffset: options.spanOffset,
   });

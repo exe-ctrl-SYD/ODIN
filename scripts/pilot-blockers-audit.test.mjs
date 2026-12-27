@@ -1089,7 +1089,7 @@ test('Hotfix: @SHADOW / sex_* / shadow_* search and recall oracle blocked when s
     assert.equal(coldPub[0].snippet.includes(SHDW_COLD), false, 'cold storage snippet must strip shadow text');
 
     // Semantic index oracle check (while shadowEnabled=false): zero SEX/cold hits, zero matchedTerms, no boost over shadow-free twin
-    const rawSemOff = session.getSemanticIndex().search(SHDW_LINE, 8);
+    const rawSemOff = session.getGeriFrekiIndex().search(SHDW_LINE, 8);
     assert.equal(rawSemOff.some((h) => h.nuid === 'ODIN-SEX-SHDW-CARD'), false, 'semanticIndex must exclude SEX card when shadowEnabled=false');
     assert.equal(rawSemOff.some((h) => h.nuid === 'ODIN-CPT-SHDW-COLD'), false, 'semanticIndex must exclude cold-storage card when shadowEnabled=false');
     const pubSemOff = rawSemOff.find((h) => h.nuid === 'ODIN-CPT-SHDW-PUB');
@@ -1252,7 +1252,7 @@ test('Hotfix: @SHADOW / sex_* / shadow_* search and recall oracle blocked when s
       asRole: 'creator',
       asObserver: 'creator:odin',
     });
-    const enabledRawSem = session.getSemanticIndex().search(SHDW_LINE, 8);
+    const enabledRawSem = session.getGeriFrekiIndex().search(SHDW_LINE, 8);
     const enabledPubRaw = enabledRawSem.find((h) => h.nuid === 'ODIN-CPT-SHDW-PUB');
     assert.ok(enabledPubRaw && (enabledPubRaw.matchedTerms?.length ?? 0) >= 1 && enabledPubRaw.scoreMilli >= 400, `semanticIndex should match SHDW_LINE when shadowEnabled=true (got ${JSON.stringify(enabledPubRaw)})`);
     const enabledPubHit = (enabledSem?.result?.structuredContent?.hits ?? []).find((h) => h.lid?.nuid === 'ODIN-CPT-SHDW-PUB');
@@ -1281,7 +1281,7 @@ test('Hotfix: @SHADOW / sex_* / shadow_* search and recall oracle blocked when s
       asRole: 'creator',
       asObserver: 'creator:odin',
     });
-    const reblockedRawSem = session.getSemanticIndex().search(SHDW_LINE, 8);
+    const reblockedRawSem = session.getGeriFrekiIndex().search(SHDW_LINE, 8);
     assert.equal(reblockedRawSem.some((h) => h.nuid === 'ODIN-SEX-SHDW-CARD' || h.nuid === 'ODIN-CPT-SHDW-COLD'), false, 'semanticIndex must exclude SEX/cold cards after shadowEnabled=false');
     const reblockedPubRaw = reblockedRawSem.find((h) => h.nuid === 'ODIN-CPT-SHDW-PUB');
     assert.equal(reblockedPubRaw?.matchedTerms?.length ?? 0, 0, 'ODIN-CPT-SHDW-PUB must have 0 matchedTerms after shadowEnabled=false');

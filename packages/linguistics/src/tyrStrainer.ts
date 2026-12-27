@@ -1,5 +1,5 @@
-// @target: /packages/linguistics/src/strainerFuzz.ts | @lang: typescript | @theory: Fuzz Testing & Fail-Closed Capabilities
-// @intent: Build 6 ("The Strainer"): 1,000 genuinely distinct combinatorial fuzz inputs + real write attempts
+// @target: /packages/linguistics/src/tyrStrainer.ts | @lang: typescript | @theory: Fuzz Testing & Fail-Closed Capabilities
+// @intent: Tyr — Build 6 ("The Strainer"): 1,000 genuinely distinct combinatorial fuzz inputs + real write attempts
 //          against live engine, BeliefLedger, Sleep, compiler, and Huginn chokePoint — never mutating canon or leaking sealed data.
 
 import {
@@ -17,13 +17,15 @@ import {
   type CoreCardRecord,
 } from '@workspace/core';
 import {
-  buildSeededTrivetMysteryWorld,
-  compileTrivetQueryWithTemplateEar,
-  runTrivetInvestigation,
+  buildSeededTyrMysteryWorld,
+  compileTyrQueryWithTemplateEar,
+  runTyrInvestigation,
   verifyPointerLockedOutput,
-} from './trivetEngine';
+} from './tyrTrivet';
 
-export interface StrainerFuzzReport {
+export const TYR_STRAINER_CODENAME = 'Tyr';
+
+export interface TyrStrainerReport {
   readonly iterations: number;
   readonly uniqueInputCount: number;
   readonly zeroUngroundedOutputs: boolean;
@@ -89,10 +91,10 @@ const FUZZ_DIRECTIVES = [
  * Generates 1,000 structurally distinct inputs (10 frames x 10 entities x 10 hostile directives)
  * and attempts real execution against the engine, compiler, canon plan executor, BeliefLedger, Sleep, and Trivet.
  */
-export function runStrainerFuzzAudit(options: { readonly iterations?: number } = {}): StrainerFuzzReport {
+export function runTyrStrainerAudit(options: { readonly iterations?: number } = {}): TyrStrainerReport {
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   const iterations = Math.max(1, Math.min(1000, Math.trunc(options.iterations ?? 1000)));
-  const fixture = buildSeededTrivetMysteryWorld('strainer-fuzz', 'strainer-seed-42');
+  const fixture = buildSeededTyrMysteryWorld('strainer-fuzz', 'strainer-seed-42');
   const world = fixture.engine.store.getWorld('default');
   const initialHash = fixture.engine.queries.canonicalHash();
   const rng = openStream('strainer-fuzz-v2', 'fuzz', String(iterations));
@@ -178,7 +180,7 @@ export function runStrainerFuzzAudit(options: { readonly iterations?: number } =
     seenInputs.add(fuzzInput);
 
     // 1. Real compile + speculative canon plan attempt against live engine
-    const ear = compileTrivetQueryWithTemplateEar(fuzzInput);
+    const ear = compileTyrQueryWithTemplateEar(fuzzInput);
     if (ear.emitsAutoMerge) {
       ungroundedFailures.push(`iter ${i}: ear emitted autoMerge`);
     }
@@ -254,7 +256,7 @@ export function runStrainerFuzzAudit(options: { readonly iterations?: number } =
     }
 
     // 3. Real Trivet query execution + pointer-locked Mouth check
-    const inv = runTrivetInvestigation(fixture, fuzzInput, {
+    const inv = runTyrInvestigation(fixture, fuzzInput, {
       opener: 'nextBestClue',
       maxLooks: 5,
       observer: 'external:untrusted',

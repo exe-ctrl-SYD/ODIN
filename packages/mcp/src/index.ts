@@ -3,7 +3,7 @@
 
 export * from './security';
 export * from './protocol';
-export * from './crucible';
+export * from './sindriCrucible';
 export * from './jobManager';
 export * from './headlessSession';
 export * from './uiApp';
@@ -12,9 +12,9 @@ export * from './prompts';
 export * from './kvasir';
 export * from './gjallarhorn';
 export * from './idleSleep';
-export * from './reflexEngine';
+export * from './sleipnirReflex';
 export * from './valkyrieDiamonds';
-export * from './invertedTransducer';
+export * from './gladsheimBlackboard';
 export * from './server';
 export {
   splitMarkdownByHeadings,

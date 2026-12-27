@@ -1,7 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import {
   analyzeLargeProseInChunksAsync,
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
 } from '../../packages/linguistics/dist/index.js';
 
 async function run() {
@@ -24,7 +24,7 @@ async function run() {
     type: 'progress',
     info: { chunksDone: 0, totalChunks: 1, entitiesSoFar: 0, triplesSoFar: 0, sampledChars: 0 },
   });
-  const result = analyzeProseWithTextacy(rawText, { sourceDoc, ...packOpt });
+  const result = analyzeProseWithSaga(rawText, { sourceDoc, ...packOpt });
   parentPort?.postMessage({
     type: 'progress',
     info: {

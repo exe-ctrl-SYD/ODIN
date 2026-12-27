@@ -62,10 +62,10 @@ test('Round4 #1: Colander hydrateStubsFromDisk and buildLosslessWorldForSave pre
 
     // persistVault must merge cold stubs back into disk JSON without mutating hot RAM
     s1.persistVault();
-    assert.equal(s1.getColanderPager().getColdCardCount(), coldBefore);
+    assert.equal(s1.getHelheimPager().getColdCardCount(), coldBefore);
 
-    // Direct hydrateStubsFromDisk test on a fresh ColanderPager pointing at the cold JSONL
-    const freshPager = new storePkg.ColanderPager(path.join(tmp, 'colander.cold.jsonl'));
+    // Direct hydrateStubsFromDisk test on a fresh HelheimPager pointing at the cold JSONL
+    const freshPager = new storePkg.HelheimPager(path.join(tmp, 'colander.cold.jsonl'));
     const hydrated = freshPager.hydrateStubsFromDisk(new Set());
     assert.ok(hydrated >= coldBefore, `Expected >= ${coldBefore} hydrated stubs, got ${hydrated}`);
   } finally {

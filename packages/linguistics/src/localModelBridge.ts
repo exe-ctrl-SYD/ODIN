@@ -36,13 +36,13 @@ import {
   type SynsetEnrichmentGap,
 } from '@workspace/core';
 import { estimateTokenCount } from './tokenMetrics';
-import { synthesizeGroundedResponse, type GroundedSynthesisInput } from './traceryEngine';
+import { synthesizeGroundedResponse, type GroundedSynthesisInput } from './bragiEngine';
 import {
   composeDeterministicCompoundGloss,
   isCircularCompoundGloss,
   type CompoundConceptCandidate,
   type CompoundConceptSynthesisResult,
-} from './contextacyCompounds';
+} from './sagaCompounds';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 

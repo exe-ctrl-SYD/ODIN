@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 
-test('CardBodyBlobStore, tail-read, log rotation, and stateless Ollama wipe during Sleep Cycle', async () => {
+test('OdrerirBlobStore, tail-read, log rotation, and stateless Ollama wipe during Sleep Cycle', async () => {
   const {
-    CardBodyBlobStore,
+    OdrerirBlobStore,
     readTailLinesSync,
     rotateLogIfLarge,
     appendVaultWalDelta,
@@ -15,9 +15,9 @@ test('CardBodyBlobStore, tail-read, log rotation, and stateless Ollama wipe duri
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-blob-'));
   try {
-    // 1. CardBodyBlobStore spill + LRU + disk reload + compaction
+    // 1. OdrerirBlobStore spill + LRU + disk reload + compaction
     const blobPath = path.join(tmpDir, 'vault-bodies.ndjson');
-    const store = new CardBodyBlobStore(blobPath, { lruMaxEntries: 8, thresholdChars: 128 });
+    const store = new OdrerirBlobStore(blobPath, { lruMaxEntries: 8, thresholdChars: 128 });
     const bodies = [];
     for (let i = 0; i < 12; i += 1) {
       const text = `Full passage #${i}: ${'Alpha Beta Gamma Delta '.repeat(12)} [end-${i}]`;
@@ -35,7 +35,7 @@ test('CardBodyBlobStore, tail-read, log rotation, and stateless Ollama wipe duri
     assert.equal(store.read('ODIN-SEC-000-FE-SYD'), updated0);
 
     // Reload index in a fresh instance
-    const reloaded = new CardBodyBlobStore(blobPath, { lruMaxEntries: 8 });
+    const reloaded = new OdrerirBlobStore(blobPath, { lruMaxEntries: 8 });
     assert.equal(reloaded.getStats().indexedCount, 12);
     assert.equal(reloaded.read('ODIN-SEC-005-FE-SYD'), bodies[5].text);
 

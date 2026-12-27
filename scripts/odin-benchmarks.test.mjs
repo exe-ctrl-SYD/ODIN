@@ -8,7 +8,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
-  LocalSemanticIndex,
+  GeriFrekiIndex,
   buildDefaultCodingBenchmarkSpec,
   buildDefaultWriterBenchmarkSpec,
   defaultDeterministicLightweightCoder,
@@ -203,8 +203,8 @@ test('Writer Worldbuilding Benchmark catches continuity errors, accepts consiste
   assert.equal(report.passed, true);
 });
 
-test('LocalSemanticIndex Unicode accent folding matches accented and ASCII queries cleanly', () => {
-  const index = new LocalSemanticIndex();
+test('GeriFrekiIndex Unicode accent folding matches accented and ASCII queries cleanly', () => {
+  const index = new GeriFrekiIndex();
   index.upsert('C-DANTES', 'Edmond Dantès', 'Escaped Château d’If with Abbé Faria.', ['per'], {
     aliases: ['Comte de Monte-Cristo'],
     relations: ['escaped_from Château d’If'],

@@ -8,12 +8,12 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   detectSourceCodeLanguageFromContent,
 } from '../packages/linguistics/dist/index.js';
 import {
   extractSourceFileAst,
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
 } from '../packages/core-store-json/dist/index.js';
 import {
   createHeadlessOdinSession,
@@ -37,7 +37,7 @@ test('1. contentMode auto detects TS/JS modules without file extension while kee
 
   assert.equal(detectSourceCodeLanguageFromContent(tsSnippet), 'typescript');
 
-  const autoRes = analyzeProseWithTextacy(tsSnippet, {
+  const autoRes = analyzeProseWithSaga(tsSnippet, {
     sourceDoc: 'TokenBucketLimiter',
     contentMode: 'auto',
   });
@@ -54,7 +54,7 @@ test('1. contentMode auto detects TS/JS modules without file extension while kee
   const proseText =
     'In engineering operations, we often import telemetry from external services and export a summary report for the team.';
   assert.equal(detectSourceCodeLanguageFromContent(proseText), null);
-  const proseRes = analyzeProseWithTextacy(proseText, {
+  const proseRes = analyzeProseWithSaga(proseText, {
     sourceDoc: 'Ops Notes',
     contentMode: 'auto',
   });
@@ -101,7 +101,7 @@ test('2. AST-Ear extracts interface/class membersPreview, function calls_preview
     const subAnchor = ast.symbols.find((s) => s.name === 'createDemoTools::odin_demo_probe');
     assert.ok(subAnchor, 'expected sub-anchor for odin_demo_probe inside createDemoTools');
 
-    const idx = indexRepositoryWithAstEar({
+    const idx = indexRepositoryWithVor({
       repoRoot: tmpRepo,
       includeRoots: ['packages/demo/src'],
       includeTests: false,

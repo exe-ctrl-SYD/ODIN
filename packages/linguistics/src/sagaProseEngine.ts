@@ -1,5 +1,5 @@
-// @target: /artifacts/canvas-app/src/lib/textacyProseEngine.ts [1-620] | @lang: typescript | @theory: Computational Linguistics, Dependency Grammar & Textacy Information Extraction
-// @intent: Implements deterministic Textacy-style linguistic prose analysis (POS tagging, Noun Chunks, SVO Triples, Coreference Resolution, Direct Quotations, and SGRank Keyterms) to build LoreScript context directly from natural language rules.
+// @target: /artifacts/canvas-app/src/lib/sagaProseEngine.ts [1-620] | @lang: typescript | @theory: Computational Linguistics, Dependency Grammar & Textacy Information Extraction
+// @intent: Saga — Implements deterministic Textacy-style linguistic prose analysis (POS tagging, Noun Chunks, SVO Triples, Coreference Resolution, Direct Quotations, and SGRank Keyterms) to build LoreScript context directly from natural language rules.
 
 import {
   ALL_NINE_LEXICAL_POS,
@@ -36,13 +36,15 @@ import {
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import {
-  analyzeSourceCodeForTextacy,
+  analyzeSourceCodeForSaga,
   detectSourceCodeLanguage,
   detectSourceCodeLanguageFromContent,
   scanAndMaskEmbeddedCodeBlocks,
-  type TextacyCodeAnalysisMeta,
-  type TextacyContentMode,
+  type SagaCodeAnalysisMeta,
+  type SagaContentMode,
 } from './codeAwareScan';
+
+export const SAGA_CODENAME = 'Saga';
 
 export type POSCategory =
   | 'PROPN'
@@ -102,7 +104,7 @@ export interface LinguisticToken {
   fromYggdrasil?: boolean;
 }
 
-export interface TextacySVOTriple {
+export interface SagaSVOTriple {
   subject: string;
   verb: string;
   verbLemma: string;
@@ -121,7 +123,7 @@ export interface TextacySVOTriple {
   speaker?: string;
 }
 
-export interface TextacyNounChunk {
+export interface SagaNounChunk {
   text: string;
   head: string;
   determiner?: string;
@@ -131,7 +133,7 @@ export interface TextacyNounChunk {
   count: number;
 }
 
-export interface TextacyQuotation {
+export interface SagaQuotation {
   speaker: string;
   cue: string;
   cueVerb: string;
@@ -140,14 +142,14 @@ export interface TextacyQuotation {
   sentence: string;
 }
 
-export interface TextacyKeyterm {
+export interface SagaKeyterm {
   term: string;
   score: number;
   posPattern: string;
   count: number;
 }
 
-export interface TextacyExtractedEntity {
+export interface SagaExtractedEntity {
   name: string;
   sig: string;
   sigLabel: string;
@@ -177,33 +179,33 @@ export interface TextacyExtractedEntity {
   sourceDoc?: string;
 }
 
-export interface TextacyPrepositionalPhrase {
+export interface SagaPrepositionalPhrase {
   preposition: string;
   objectPhrase: string;
   semanticRole: 'compositional' | 'spatial' | 'instrumental' | 'temporal' | 'relational';
   sentence: string;
 }
 
-export interface TextacyClauseRelation {
+export interface SagaClauseRelation {
   conjunction: string;
   relationType: 'additive' | 'contrast' | 'causal' | 'temporal' | 'conditional' | 'alternative';
   leftClause: string;
   rightClause: string;
 }
 
-export interface TextacyAdverbialModifier {
+export interface SagaAdverbialModifier {
   adverb: string;
   target: string;
   targetPos: POSCategory;
 }
 
-export interface TextacyInterjection {
+export interface SagaInterjection {
   word: string;
   tone: string;
   sentence: string;
 }
 
-export interface TextacyTaxonomicAssertion {
+export interface SagaTaxonomicAssertion {
   subject: string;
   hypernym: string;
   parts: string[];
@@ -212,7 +214,7 @@ export interface TextacyTaxonomicAssertion {
   sentence: string;
 }
 
-export interface TextacyCoinedUnknownNoun {
+export interface SagaCoinedUnknownNoun {
   word: string;
   count: number;
   inferredSlot: 'det_noun' | 'verb_noun_det' | 'svo_role';
@@ -221,15 +223,15 @@ export interface TextacyCoinedUnknownNoun {
   spanEnd: number;
 }
 
-export interface TextacyProseAnalysis {
+export interface SagaProseAnalysis {
   engine: 'textacy-linguistic-v1';
   sentenceCount: number;
   tokenCount: number;
-  svoTriples: TextacySVOTriple[];
-  nounChunks: TextacyNounChunk[];
-  quotations: TextacyQuotation[];
-  keyterms: TextacyKeyterm[];
-  entities: TextacyExtractedEntity[];
+  svoTriples: SagaSVOTriple[];
+  nounChunks: SagaNounChunk[];
+  quotations: SagaQuotation[];
+  keyterms: SagaKeyterm[];
+  entities: SagaExtractedEntity[];
   loreScriptContext: string;
   loreScriptSummary: string;
   posDistribution?: Record<LexicalPos, number>;
@@ -238,17 +240,17 @@ export interface TextacyProseAnalysis {
     contentTokens: number;
     ratio: number;
   };
-  prepositionalPhrases?: TextacyPrepositionalPhrase[];
-  clauseRelations?: TextacyClauseRelation[];
-  adverbialModifiers?: TextacyAdverbialModifier[];
-  interjections?: TextacyInterjection[];
-  taxonomicAssertions?: TextacyTaxonomicAssertion[];
-  coinedUnknownNouns?: TextacyCoinedUnknownNoun[];
+  prepositionalPhrases?: SagaPrepositionalPhrase[];
+  clauseRelations?: SagaClauseRelation[];
+  adverbialModifiers?: SagaAdverbialModifier[];
+  interjections?: SagaInterjection[];
+  taxonomicAssertions?: SagaTaxonomicAssertion[];
+  coinedUnknownNouns?: SagaCoinedUnknownNoun[];
   discoveredWordCount?: number;
-  codeMeta?: TextacyCodeAnalysisMeta;
+  codeMeta?: SagaCodeAnalysisMeta;
 }
 
-export type TextacyAnalysisResult = TextacyProseAnalysis;
+export type SagaAnalysisResult = SagaProseAnalysis;
 
 // ── Linguistic Lexicons (Rules of Language backed by Yggdrasil Synset) ────────
 
@@ -1495,13 +1497,13 @@ const QUOTE_SEGMENT_RE = /[“"]([^"”\n]{4,240})[”"]|(?:^|(?<=[\s([—–-])
 export function extractDirectQuotations(
   text: string,
   options?: { sentences?: string[]; lexicon?: YggdrasilLexicalGraph; taggedSentences?: readonly (readonly LinguisticToken[])[] },
-): TextacyQuotation[] {
+): SagaQuotation[] {
   const sentences = options?.sentences ?? segmentProseSentences(text);
   const corefMap = resolvePronounCoreferences(sentences, {
     lexicon: options?.lexicon,
     taggedSentences: options?.taggedSentences,
   });
-  const quotations: TextacyQuotation[] = [];
+  const quotations: SagaQuotation[] = [];
 
   for (let i = 0; i < sentences.length; i++) {
     const sent = sentences[i];
@@ -1812,7 +1814,7 @@ function harvestClosedRelationPatterns(
   maskedText: string,
   sentence: string,
   sentenceStart: number,
-  addTriple: (t: TextacySVOTriple) => void,
+  addTriple: (t: SagaSVOTriple) => void,
   extraMeta: { inQuote?: boolean; speaker?: string } = {},
 ): void {
   const loc = (match: RegExpExecArray): { spanStart: number; spanEnd: number } => {
@@ -2027,9 +2029,9 @@ export function extractSubjectVerbObjectTriples(
     midSentenceCaps?: ReadonlySet<string>;
     carryState?: CorefCarryState;
     narratorLabel?: string;
-    quotations?: readonly TextacyQuotation[];
+    quotations?: readonly SagaQuotation[];
   } = {},
-): TextacySVOTriple[] {
+): SagaSVOTriple[] {
   const lexicon = options.lexicon ?? getDefaultYggdrasilLexicon();
   const grammar = getClosedClassGrammar(lexicon);
   const spanned = options.spannedSentences ?? segmentProseSentencesWithSpans(text);
@@ -2043,11 +2045,11 @@ export function extractSubjectVerbObjectTriples(
   for (const q of options.quotations ?? []) {
     if (q.sentence && q.speaker) quoteSpeakerBySentence.set(q.sentence, q.speaker);
   }
-  const triples: TextacySVOTriple[] = [];
+  const triples: SagaSVOTriple[] = [];
   const seenKeys = new Set<string>();
   const offset = options.spanOffset ?? 0;
 
-  const addTriple = (t: TextacySVOTriple, allowConcreteNouns = false) => {
+  const addTriple = (t: SagaSVOTriple, allowConcreteNouns = false) => {
     const subj = cleanEntityPhrase(t.subject);
     const obj = cleanEntityPhrase(t.object);
     if (!subj || !obj) return;
@@ -2491,9 +2493,9 @@ export function extractNounChunks(
     sentences?: readonly string[];
     taggedSentences?: readonly (readonly LinguisticToken[])[];
   },
-): TextacyNounChunk[] {
+): SagaNounChunk[] {
   const sentences = options?.sentences ?? segmentProseSentences(text);
-  const chunkMap = new Map<string, TextacyNounChunk>();
+  const chunkMap = new Map<string, SagaNounChunk>();
 
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
@@ -2544,7 +2546,7 @@ export function extractNounChunks(
             if (existing) {
               existing.count++;
             } else {
-              const role: TextacyNounChunk['grammaticalRole'] = prepBefore
+              const role: SagaNounChunk['grammaticalRole'] = prepBefore
                 ? 'prepositional'
                 : verbBefore
                   ? 'object'
@@ -2575,12 +2577,12 @@ export function extractNounChunks(
 export function extractKeyterms(
   text: string,
   topN = 12,
-  precomputed?: { chunks?: TextacyNounChunk[]; totalWords?: number },
-): TextacyKeyterm[] {
+  precomputed?: { chunks?: SagaNounChunk[]; totalWords?: number },
+): SagaKeyterm[] {
   const chunks = precomputed?.chunks ?? extractNounChunks(text);
   const totalWords = Math.max(1, precomputed?.totalWords ?? text.split(/\s+/).length);
 
-  const scored: TextacyKeyterm[] = chunks.map((chunk, idx) => {
+  const scored: SagaKeyterm[] = chunks.map((chunk, idx) => {
     const wordCount = chunk.text.split(/\s+/).length;
     const lengthBonus = Math.min(2.0, 1 + (wordCount - 1) * 0.35);
     const positionBonus = 1 + Math.max(0, (chunks.length - idx) / Math.max(1, chunks.length)) * 0.4;
@@ -2602,9 +2604,9 @@ export function extractKeyterms(
 export function extractPrepositionalPhrases(
   text: string,
   precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
-): TextacyPrepositionalPhrase[] {
+): SagaPrepositionalPhrase[] {
   const sentences = precomputed?.sentences ?? segmentProseSentences(text);
-  const out: TextacyPrepositionalPhrase[] = [];
+  const out: SagaPrepositionalPhrase[] = [];
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
     const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
@@ -2629,7 +2631,7 @@ export function extractPrepositionalPhrases(
       }
       if (objParts.length === 0) continue;
       const prep = tok.lower;
-      const semanticRole: TextacyPrepositionalPhrase['semanticRole'] =
+      const semanticRole: SagaPrepositionalPhrase['semanticRole'] =
         prep === 'with' || prep === 'of' || prep === 'without'
           ? 'compositional'
           : ['in', 'on', 'under', 'over', 'across', 'through', 'near', 'inside', 'among', 'at', 'beneath', 'behind', 'beyond'].includes(prep)
@@ -2653,9 +2655,9 @@ export function extractPrepositionalPhrases(
 export function extractClauseRelations(
   text: string,
   precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
-): TextacyClauseRelation[] {
+): SagaClauseRelation[] {
   const sentences = precomputed?.sentences ?? segmentProseSentences(text);
-  const out: TextacyClauseRelation[] = [];
+  const out: SagaClauseRelation[] = [];
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
     const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
@@ -2676,7 +2678,7 @@ export function extractClauseRelations(
           .trim();
         if (leftText.length >= 4 && rightText.length >= 4) {
           const c = tokens[0].lower;
-          const relationType: TextacyClauseRelation['relationType'] =
+          const relationType: SagaClauseRelation['relationType'] =
             c === 'but' || c === 'yet' || c === 'although' || c === 'though' || c === 'whereas'
               ? 'contrast'
               : c === 'because' || c === 'since'
@@ -2719,7 +2721,7 @@ export function extractClauseRelations(
         .trim();
       if (leftText.length < 4 || rightText.length < 4) continue;
       const c = tok.lower;
-      const relationType: TextacyClauseRelation['relationType'] =
+      const relationType: SagaClauseRelation['relationType'] =
         c === 'but' || c === 'yet' || c === 'although' || c === 'though' || c === 'whereas'
           ? 'contrast'
           : c === 'because' || c === 'since'
@@ -2745,9 +2747,9 @@ export function extractClauseRelations(
 export function extractAdverbialModifiers(
   text: string,
   precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[] },
-): TextacyAdverbialModifier[] {
+): SagaAdverbialModifier[] {
   const sentences = precomputed?.sentences ?? segmentProseSentences(text);
-  const out: TextacyAdverbialModifier[] = [];
+  const out: SagaAdverbialModifier[] = [];
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
     const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent);
@@ -2779,10 +2781,10 @@ export function extractAdverbialModifiers(
 export function extractInterjections(
   text: string,
   precomputed?: { sentences?: readonly string[]; taggedSentences?: readonly (readonly LinguisticToken[])[]; lexicon?: YggdrasilLexicalGraph },
-): TextacyInterjection[] {
+): SagaInterjection[] {
   const sentences = precomputed?.sentences ?? segmentProseSentences(text);
   const lexicon = precomputed?.lexicon ?? getDefaultYggdrasilLexicon();
-  const out: TextacyInterjection[] = [];
+  const out: SagaInterjection[] = [];
   for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
     const sent = sentences[sIdx];
     const tokens = precomputed?.taggedSentences?.[sIdx] ?? tagSentencePOS(sent, { lexicon });
@@ -2803,10 +2805,10 @@ export function extractInterjections(
 export function extractTaxonomicAssertions(
   text: string,
   precomputed?: { sentences?: readonly string[]; lexicon?: YggdrasilLexicalGraph; domainPack?: DomainPackId },
-): TextacyTaxonomicAssertion[] {
+): SagaTaxonomicAssertion[] {
   const sentences = precomputed?.sentences ?? segmentProseSentences(text);
   const lexicon = precomputed?.lexicon ?? getDefaultYggdrasilLexicon();
-  const assertions: TextacyTaxonomicAssertion[] = [];
+  const assertions: SagaTaxonomicAssertion[] = [];
   const pattern =
     /^(?:(?:The|An?|This|That)\s+)?([\p{L}][\p{L}\p{M}0-9_-]{1,40})\s+(?:is|are)\s+(?:a|an|the)\s+(?:(?:type|kind|form|sort)\s+of\s+)?([\p{L}][\p{L}\p{M}\s-]{1,48}?)(?:\s+(?:with|having|comprising|containing)\s+(.+?))?(?:(?:,\s*(?:and|but|while|yet)\s+(?:it|they|he|she|we|this|that|which)\b)|[.;]|$)/iu;
 
@@ -3604,7 +3606,7 @@ function mentionsOutsideCitations(
   return hits === 0;
 }
 
-function applyIngestSig(entity: TextacyExtractedEntity, options: { domainPack?: DomainPackId } = {}): void {
+function applyIngestSig(entity: SagaExtractedEntity, options: { domainPack?: DomainPackId } = {}): void {
   const evidence = (entity.evidenceSentences ?? []).find((sentence) => evidenceIsUseful(sentence, entity.name))
     ?? entity.evidenceSentences?.[0]
     ?? '';
@@ -3632,11 +3634,11 @@ function applyIngestSig(entity: TextacyExtractedEntity, options: { domainPack?: 
 }
 
 function finalizeIngestGraph(
-  entities: TextacyExtractedEntity[],
-  triples: TextacySVOTriple[],
+  entities: SagaExtractedEntity[],
+  triples: SagaSVOTriple[],
   proseText = '',
   options: { surname?: boolean; proseLower?: string; domainPack?: DomainPackId } = {},
-): { entities: TextacyExtractedEntity[]; svoTriples: TextacySVOTriple[] } {
+): { entities: SagaExtractedEntity[]; svoTriples: SagaSVOTriple[] } {
   const ranges = proseText ? citationRanges(proseText) : [];
   const proseLower = options.proseLower ?? (ranges.length > 0 ? proseText.toLowerCase() : '');
   const preliminary = entities.filter((entity) => {
@@ -3675,14 +3677,14 @@ function finalizeIngestGraph(
   for (const cluster of clustered.clusters) {
     for (const memberId of cluster.memberIds) clusterById.set(memberId, cluster);
   }
-  const merged = new Map<string, TextacyExtractedEntity>();
+  const merged = new Map<string, SagaExtractedEntity>();
   kept.forEach((entity, index) => {
     const cluster = clusterById.get(String(index));
     const canonical = cluster?.canonical ?? entity.name;
     const key = cluster?.id ?? `solo:${index}`;
     const existing = merged.get(key);
     if (!existing) {
-      const next: TextacyExtractedEntity = {
+      const next: SagaExtractedEntity = {
         ...entity,
         name: canonical,
         aliases: [...(entity.aliases ?? [])],
@@ -3836,14 +3838,14 @@ function finalizeIngestGraph(
 
 // ── 7. Full Textacy Prose Context Synthesis ──────────────────────────────────
 
-export interface TextacyAnalyzeOptions {
+export interface SagaAnalyzeOptions {
   sourceDoc?: string;
   spanOffset?: number;
   domainPack?: DomainPackId;
   lexicon?: YggdrasilLexicalGraph;
   carryState?: CorefCarryState;
   narratorLabel?: string;
-  contentMode?: TextacyContentMode;
+  contentMode?: SagaContentMode;
   skipCodeBlockMasking?: boolean;
 }
 
@@ -3870,12 +3872,12 @@ export function cleanAcademicProse(rawText: string): string {
 }
 
 function promoteCoreHeadNouns(
-  entities: TextacyExtractedEntity[],
+  entities: SagaExtractedEntity[],
   sentences: readonly string[],
   proseText: string,
   proseLower: string,
   offset: number,
-  options: TextacyAnalyzeOptions,
+  options: SagaAnalyzeOptions,
 ): void {
   if (!proseText || entities.length === 0) return;
   const existingExactKeys = new Set<string>();
@@ -3935,7 +3937,7 @@ function promoteCoreHeadNouns(
       if (evidenceSentences.length === 0) continue;
 
       const summary = evidenceSentences.slice(0, 2).join(' ');
-      const promoted: TextacyExtractedEntity = {
+      const promoted: SagaExtractedEntity = {
         name: promotedName,
         sig: 'CPT',
         sigLabel: 'Concept',
@@ -3974,10 +3976,10 @@ function promoteCoreHeadNouns(
   }
 }
 
-export function analyzeProseWithTextacy(
+export function analyzeProseWithSaga(
   proseText: string,
-  options: TextacyAnalyzeOptions = {},
-): TextacyProseAnalysis {
+  options: SagaAnalyzeOptions = {},
+): SagaProseAnalysis {
   const detectedLang =
     options.contentMode === 'prose'
       ? null
@@ -3985,7 +3987,7 @@ export function analyzeProseWithTextacy(
   const isCodeMode =
     options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
   if (isCodeMode) {
-    return analyzeSourceCodeForTextacy(proseText, {
+    return analyzeSourceCodeForSaga(proseText, {
       sourceDoc: options.sourceDoc,
       language: detectedLang ?? undefined,
     });
@@ -4232,7 +4234,7 @@ export function analyzeProseWithTextacy(
     }
   }
 
-  const entities: TextacyExtractedEntity[] = [];
+  const entities: SagaExtractedEntity[] = [];
   for (const cand of entityCandidates.values()) {
     if (cand.sentences.size === 0 && cand.actionsOut.length === 0 && cand.actionsIn.length === 0) continue;
 
@@ -4436,11 +4438,11 @@ export function analyzeProseWithTextacy(
     '',
     ...finalized.svoTriples.map(t => `[[${t.subject}]] >>${t.predicate}>> [[${t.object}]]`),
   ].filter(Boolean).join('\n');
-  const coinedMap = new Map<string, TextacyCoinedUnknownNoun>();
+  const coinedMap = new Map<string, SagaCoinedUnknownNoun>();
   const seenCoinedSentence = new Set<string>();
   const recordCoined = (
     word: string,
-    inferredSlot: TextacyCoinedUnknownNoun['inferredSlot'],
+    inferredSlot: SagaCoinedUnknownNoun['inferredSlot'],
     sentIdx: number,
   ): void => {
     const clean = word.trim().toLowerCase();
@@ -4533,7 +4535,7 @@ export interface ChunkedProseOptions {
   sourceDoc?: string;
   domainPack?: DomainPackId;
   lexicon?: YggdrasilLexicalGraph;
-  contentMode?: TextacyContentMode;
+  contentMode?: SagaContentMode;
 }
 
 export interface IngestionCoverage {
@@ -4553,7 +4555,7 @@ export interface IngestionCoverage {
   stopped?: boolean;
 }
 
-export interface ChunkedTextacyProseAnalysis extends TextacyProseAnalysis {
+export interface ChunkedSagaProseAnalysis extends SagaProseAnalysis {
   chunkCount: number;
   sampledChars: number;
   totalChars: number;
@@ -4675,8 +4677,8 @@ function coverageReport(input: {
 export function analyzeLargeProseInChunks(
   text: string,
   options: ChunkedProseOptions = {},
-): ChunkedTextacyProseAnalysis {
-  const out: { result?: ChunkedTextacyProseAnalysis } = {};
+): ChunkedSagaProseAnalysis {
+  const out: { result?: ChunkedSagaProseAnalysis } = {};
   for (const _info of runChunkedProseAnalysis(text, options, {}, out)) {
     // synchronous execution consumes every chunk step
   }
@@ -4705,8 +4707,8 @@ export interface AsyncChunkedProseOptions extends ChunkedProseOptions {
 export async function analyzeLargeProseInChunksAsync(
   text: string,
   options: AsyncChunkedProseOptions = {},
-): Promise<ChunkedTextacyProseAnalysis> {
-  const out: { result?: ChunkedTextacyProseAnalysis } = {};
+): Promise<ChunkedSagaProseAnalysis> {
+  const out: { result?: ChunkedSagaProseAnalysis } = {};
   for (const info of runChunkedProseAnalysis(text, options, { shouldStop: options.shouldStop }, out)) {
     if (options.onChunkProgress) await options.onChunkProgress(info);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -4718,7 +4720,7 @@ function* runChunkedProseAnalysis(
   text: string,
   options: ChunkedProseOptions,
   control: { shouldStop?: () => boolean },
-  out: { result?: ChunkedTextacyProseAnalysis },
+  out: { result?: ChunkedSagaProseAnalysis },
 ): Generator<ChunkProgressInfo, void, void> {
   const normalizedInput = text.indexOf('\r') !== -1 ? text.replace(/\r\n?/g, '\n') : text;
   const maxChunkChars = Math.max(2000, Math.trunc(options.maxChunkChars ?? 16000));
@@ -4734,7 +4736,7 @@ function* runChunkedProseAnalysis(
   const isCodeMode =
     options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
   if (isCodeMode) {
-    const codeResult = analyzeSourceCodeForTextacy(normalizedInput, {
+    const codeResult = analyzeSourceCodeForSaga(normalizedInput, {
       sourceDoc,
       language: detectedLang ?? undefined,
     });
@@ -4766,7 +4768,7 @@ function* runChunkedProseAnalysis(
   const fullMaskRes = scanAndMaskEmbeddedCodeBlocks(academicCleaned);
   const cleanedText = fullMaskRes.maskedCharCount > 0 ? fullMaskRes.maskedText : academicCleaned;
   const totalChars = cleanedText.length;
-  const chunkCodeMeta: TextacyCodeAnalysisMeta | undefined =
+  const chunkCodeMeta: SagaCodeAnalysisMeta | undefined =
     fullMaskRes.codeBlocks.length > 0 || fullMaskRes.inlineCodeCount > 0
       ? {
           mode: 'prose',
@@ -4787,7 +4789,7 @@ function* runChunkedProseAnalysis(
   };
 
   if (totalChars <= maxChunkChars) {
-    const single = analyzeProseWithTextacy(cleanedText, {
+    const single = analyzeProseWithSaga(cleanedText, {
       sourceDoc,
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),
       lexicon: effectiveLexicon,
@@ -4843,18 +4845,18 @@ function* runChunkedProseAnalysis(
   const posDistribution: Record<LexicalPos, number> = {
     NOUN: 0, PRON: 0, VERB: 0, ADJ: 0, ADV: 0, ADP: 0, CONJ: 0, DET: 0, INTJ: 0,
   };
-  const prepositionalPhrases: TextacyPrepositionalPhrase[] = [];
-  const clauseRelations: TextacyClauseRelation[] = [];
-  const adverbialModifiers: TextacyAdverbialModifier[] = [];
-  const interjections: TextacyInterjection[] = [];
-  const taxonomicAssertions: TextacyTaxonomicAssertion[] = [];
-  const entityMap = new Map<string, TextacyExtractedEntity>();
+  const prepositionalPhrases: SagaPrepositionalPhrase[] = [];
+  const clauseRelations: SagaClauseRelation[] = [];
+  const adverbialModifiers: SagaAdverbialModifier[] = [];
+  const interjections: SagaInterjection[] = [];
+  const taxonomicAssertions: SagaTaxonomicAssertion[] = [];
+  const entityMap = new Map<string, SagaExtractedEntity>();
   const svoSeen = new Set<string>();
-  const svoTriples: TextacySVOTriple[] = [];
-  const chunkMap = new Map<string, TextacyNounChunk>();
+  const svoTriples: SagaSVOTriple[] = [];
+  const chunkMap = new Map<string, SagaNounChunk>();
   const quoteSeen = new Set<string>();
-  const quotations: TextacyQuotation[] = [];
-  const keytermMap = new Map<string, TextacyKeyterm>();
+  const quotations: SagaQuotation[] = [];
+  const keytermMap = new Map<string, SagaKeyterm>();
 
   let chunksDone = 0;
   let stoppedEarly = false;
@@ -4872,7 +4874,7 @@ function* runChunkedProseAnalysis(
     }
     sampledChars += chunk.end - chunk.start;
     const chunkText = cleanedText.slice(chunk.start, chunk.end);
-    const res = analyzeProseWithTextacy(chunkText, {
+    const res = analyzeProseWithSaga(chunkText, {
       sourceDoc,
       spanOffset: chunk.start,
       ...(options.domainPack ? { domainPack: options.domainPack } : {}),

@@ -1,5 +1,5 @@
-// @target: /packages/mcp/src/crucible.ts | @lang: typescript | @theory: Verified Training Data Refinery & Apache-2.0 Data Sovereignty
-// @intent: Two-Stage Inward Crucible recording verified symbolic MCP episodes + contrastive DPO rejections, enforcing opt-out kill switches, entity-mask sidecar isolation, shadow/seal blocks, 50-holdout decontamination, Rune Descent calibration, and Transducer Sovereignty weaning metrics.
+// @target: /packages/mcp/src/sindriCrucible.ts | @lang: typescript | @theory: Verified Training Data Refinery & Apache-2.0 Data Sovereignty
+// @intent: Sindri — Two-Stage Inward Crucible recording verified symbolic MCP episodes + contrastive DPO rejections, enforcing opt-out kill switches, entity-mask sidecar isolation, shadow/seal blocks, 50-holdout decontamination, Rune Descent calibration, and Transducer Sovereignty weaning metrics.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,17 +16,19 @@ import {
 } from '@workspace/core';
 import {
   SEALED_HUMAN_HOLDOUT_HASHES_50,
-  exportRefineryV2Dataset,
-  runRefinerySieveCensus,
-  type RefineryClaimRecord,
-  type RefineryEntityInput,
-  type RefineryProbeRecord,
-  type RefineryRejectReason,
-  type RefinerySieveCensus,
-  type RefineryV2EpisodeInput,
+  exportSindriRefineryDataset,
+  runSindriSieveCensus,
+  type SindriClaimRecord,
+  type SindriEntityInput,
+  type SindriProbeRecord,
+  type SindriRejectReason,
+  type SindriSieveCensus,
+  type SindriRefineryEpisodeInput,
 } from '@workspace/swarm';
 
-export interface CrucibleStepEvent {
+export const SINDRI_CODENAME = 'Sindri';
+
+export interface SindriStepEvent {
   readonly timestampIso: string;
   readonly tool: string;
   readonly action: string;
@@ -38,10 +40,10 @@ export interface CrucibleStepEvent {
   readonly citedNuids: readonly string[];
   readonly tbdBefore: number;
   readonly tbdAfter: number;
-  readonly rejectReason: RefineryRejectReason;
+  readonly rejectReason: SindriRejectReason;
   readonly violatedPromiseId?: string | null;
   readonly touchedShadowOrSecret?: boolean;
-  readonly claims?: readonly RefineryClaimRecord[];
+  readonly claims?: readonly SindriClaimRecord[];
 }
 
 export interface SovereigntyWeaningMetrics {
@@ -56,7 +58,7 @@ export interface SovereigntyWeaningMetrics {
   sovereigntyRatioMilli: number;
 }
 
-export interface CrucibleFlushSummary {
+export interface SindriFlushSummary {
   ok: boolean;
   optedOut: boolean;
   stagedProcessed: number;
@@ -69,16 +71,16 @@ export interface CrucibleFlushSummary {
   leakedRealIdCount: number;
   datasetHash: string;
   holdoutManifestHash: string;
-  census: RefinerySieveCensus | null;
+  census: SindriSieveCensus | null;
   maskedDatasetPath: string | null;
   dpoDatasetPath: string | null;
   localSidecarPath: string | null;
   manifestPath: string | null;
 }
 
-export type CruciblePurgeScope = 'staging' | 'sidecars' | 'all';
+export type SindriPurgeScope = 'staging' | 'sidecars' | 'all';
 
-export interface OdinCrucibleOptions {
+export interface SindriCrucibleOptions {
   workspaceDir: string;
   initialOptOut?: boolean;
   /** When set, this process's on/off choice wins over a saved preference. */
@@ -110,13 +112,13 @@ export function maskEntityTextBoundaryAware(
   return text.replace(combinedRegex, (match) => replacementByExact.get(match) ?? match);
 }
 
-export class OdinInwardCrucible {
+export class SindriCrucible {
   private workspaceDir: string;
   private optOut: boolean;
   private readonly explicitCaptureChoice: boolean;
   private readonly processEnvForcedOptOut: boolean;
   private readonly maxMemoryStaging: number;
-  private stagedSteps: CrucibleStepEvent[] = [];
+  private stagedSteps: SindriStepEvent[] = [];
   private persistedCalibrationSamples: Array<{ statedMilli: number; hit: boolean }> = [];
   private metrics: SovereigntyWeaningMetrics = {
     totalCognitiveOps: 0,
@@ -165,7 +167,7 @@ export class OdinInwardCrucible {
     return out;
   }
 
-  constructor(options: OdinCrucibleOptions) {
+  constructor(options: SindriCrucibleOptions) {
     this.workspaceDir = path.resolve(options.workspaceDir);
     this.explicitCaptureChoice = Boolean(options.explicitCaptureChoice);
     this.processEnvForcedOptOut =
@@ -269,7 +271,7 @@ export class OdinInwardCrucible {
               probabilityMilli: p.probabilityMilli,
               createdAt: p.createdAt,
             });
-            const parsedSeq = OdinInwardCrucible.parsePredictionSeq(p.id);
+            const parsedSeq = SindriCrucible.parsePredictionSeq(p.id);
             if (parsedSeq > maxSeenSeq) maxSeenSeq = parsedSeq;
           }
         }
@@ -361,7 +363,7 @@ export class OdinInwardCrucible {
     return false;
   }
 
-  public recordStep(event: Omit<CrucibleStepEvent, 'timestampIso'>): void {
+  public recordStep(event: Omit<SindriStepEvent, 'timestampIso'>): void {
     if (this.isOptedOut()) return;
 
     this.metrics.totalCognitiveOps += 1;
@@ -377,7 +379,7 @@ export class OdinInwardCrucible {
     }
     this.recomputeSovereigntyRatio();
 
-    const fullEvent: CrucibleStepEvent = {
+    const fullEvent: SindriStepEvent = {
       ...event,
       timestampIso: new Date().toISOString(),
     };
@@ -467,15 +469,15 @@ export class OdinInwardCrucible {
     return runEightSleepForgettingCheck();
   }
 
-  private collectEntitiesForMasking(world: CoreWorldState, citedNuids: readonly string[]): RefineryEntityInput[] {
+  private collectEntitiesForMasking(world: CoreWorldState, citedNuids: readonly string[]): SindriEntityInput[] {
     const seen = new Set<string>();
-    const out: RefineryEntityInput[] = [];
+    const out: SindriEntityInput[] = [];
     const pushCard = (card: CoreCardRecord | undefined): void => {
       if (!card || card.deleted || seen.has(card.nuid)) return;
       if (card.nuid === 'ODIN-RUNE-ROOT-FE-SYD' || card.nuid.startsWith('CONCEPT:')) return;
       seen.add(card.nuid);
       const sig = String(card.sig ?? card.type ?? 'ENT').toUpperCase();
-      const role: RefineryEntityInput['role'] =
+      const role: SindriEntityInput['role'] =
         sig === 'LOC' || sig === 'PLC'
           ? 'LOC'
           : sig === 'ORG' || sig === 'FAC'
@@ -497,7 +499,7 @@ export class OdinInwardCrucible {
     return out;
   }
 
-  public flushToRefineryV2(world: CoreWorldState): CrucibleFlushSummary {
+  public flushToSindriRefinery(world: CoreWorldState): SindriFlushSummary {
     if (this.isOptedOut()) {
       return {
         ok: true,
@@ -520,7 +522,7 @@ export class OdinInwardCrucible {
       };
     }
 
-    const stepsToProcess: CrucibleStepEvent[] = [...this.stagedSteps];
+    const stepsToProcess: SindriStepEvent[] = [...this.stagedSteps];
     if (stepsToProcess.length === 0 && fs.existsSync(this.stagingPath)) {
       try {
         const raw = fs.readFileSync(this.stagingPath, 'utf8');
@@ -530,7 +532,7 @@ export class OdinInwardCrucible {
           const line = (nl === -1 ? raw.slice(cursor) : raw.slice(cursor, nl)).trim();
           cursor = nl === -1 ? raw.length : nl + 1;
           if (!line) continue;
-          stepsToProcess.push(JSON.parse(line) as CrucibleStepEvent);
+          stepsToProcess.push(JSON.parse(line) as SindriStepEvent);
         }
       } catch {
         // ignore corrupt staging line
@@ -538,11 +540,11 @@ export class OdinInwardCrucible {
     }
 
     let quarantinedShadowOrSealCount = 0;
-    const episodes: RefineryV2EpisodeInput[] = [];
-    const rejectedBuffer: Array<{ step: CrucibleStepEvent; episodeId: string }> = [];
+    const episodes: SindriRefineryEpisodeInput[] = [];
+    const rejectedBuffer: Array<{ step: SindriStepEvent; episodeId: string }> = [];
     const dpoPairs: Array<{
       pairId: string;
-      rejectReason: RefineryRejectReason;
+      rejectReason: SindriRejectReason;
       prompt: string;
       rejectedDraft: string;
       chosenVerifiedLoreScriptV5: string;
@@ -552,7 +554,7 @@ export class OdinInwardCrucible {
       const step = stepsToProcess[idx];
       if (
         step.touchedShadowOrSecret ||
-        OdinInwardCrucible.touchesShadowOrPrivateBoundary(world, step.citedNuids)
+        SindriCrucible.touchesShadowOrPrivateBoundary(world, step.citedNuids)
       ) {
         quarantinedShadowOrSealCount += 1;
         continue;
@@ -560,7 +562,7 @@ export class OdinInwardCrucible {
 
       const lsCandidate = step.targetLoreScriptV5.trim() || `// ${step.tool}:${step.action}`;
       const gbnfCheck = validateLoreScriptV5AgainstGbnf(lsCandidate);
-      const effectiveReject: RefineryRejectReason =
+      const effectiveReject: SindriRejectReason =
         step.rejectReason !== 'none'
           ? step.rejectReason
           : !gbnfCheck.valid
@@ -569,7 +571,7 @@ export class OdinInwardCrucible {
 
       const episodeId = `mcp-ep-${String(idx + 1).padStart(4, '0')}`;
       const entities = this.collectEntitiesForMasking(world, step.citedNuids);
-      const probes: RefineryProbeRecord[] = [
+      const probes: SindriProbeRecord[] = [
         {
           probeId: `${step.tool}.${step.action}`,
           tbdBefore: step.tbdBefore,
@@ -609,11 +611,11 @@ export class OdinInwardCrucible {
       }
     }
 
-    const exported = exportRefineryV2Dataset(episodes, {
+    const exported = exportSindriRefineryDataset(episodes, {
       holdoutHashes: SEALED_HUMAN_HOLDOUT_HASHES_50,
     });
     const allRows = [...exported.trainRows, ...exported.devRows, ...exported.rejectedRows];
-    const census = runRefinerySieveCensus(allRows);
+    const census = runSindriSieveCensus(allRows);
 
     fs.mkdirSync(this.workspaceDir, { recursive: true });
     const cleanRows = [...exported.trainRows, ...exported.devRows];
@@ -646,7 +648,7 @@ export class OdinInwardCrucible {
       let existingSidecars: Record<string, unknown> = {};
       if (fs.existsSync(this.sidecarPath)) {
         try {
-          existingSidecars = OdinInwardCrucible.extractFlatSidecars(
+          existingSidecars = SindriCrucible.extractFlatSidecars(
             JSON.parse(fs.readFileSync(this.sidecarPath, 'utf8')),
           );
         } catch {
@@ -724,7 +726,7 @@ export class OdinInwardCrucible {
     };
   }
 
-  public purge(scope: CruciblePurgeScope): { purgedFiles: string[] } {
+  public purge(scope: SindriPurgeScope): { purgedFiles: string[] } {
     const purgedFiles: string[] = [];
     const removeIfExists = (p: string): void => {
       try {

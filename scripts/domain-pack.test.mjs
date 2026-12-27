@@ -10,7 +10,7 @@ import {
   resolveDomainPack,
 } from '../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   chooseIngestSig,
 } from '../packages/linguistics/dist/index.js';
 
@@ -116,7 +116,7 @@ test('2.3 Textacy science extraction vs world-building extraction', () => {
     'Active transport moves ions across membranes.',
     'Ivan Pavlov studied classical conditioning in dogs.',
   ].join(' ');
-  const sciAnalysis = analyzeProseWithTextacy(sciProse, { domainPack: 'science', sourceDoc: 'biology-notes' });
+  const sciAnalysis = analyzeProseWithSaga(sciProse, { domainPack: 'science', sourceDoc: 'biology-notes' });
 
   const findEnt = (needle) => sciAnalysis.entities.find((e) => e.name.toLowerCase() === needle.toLowerCase());
   const heartEnt = findEnt('Heart Sounds');
@@ -142,7 +142,7 @@ test('2.3 Textacy science extraction vs world-building extraction', () => {
   assert.equal(pavlovEnt.category, 'Person');
 
   // World-building mode keeps world categories intact
-  const worldAnalysis = analyzeProseWithTextacy(
+  const worldAnalysis = analyzeProseWithSaga(
     'Lord Malakor forged the Obsidian Blade inside Shadow Keep.',
     { domainPack: 'world', sourceDoc: 'campaign-bible' },
   );

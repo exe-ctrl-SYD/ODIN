@@ -7,10 +7,10 @@ import {
   extractNonTaxonomicRelationMentions,
   reconcileCanon,
 } from '../packages/core/dist/index.js';
-import { analyzeProseWithTextacy } from '../packages/linguistics/dist/index.js';
+import { analyzeProseWithSaga } from '../packages/linguistics/dist/index.js';
 
 test('Domain-general relationship extraction covers equipment, architecture, biology, and avoids false partitive heads', () => {
-  const resArmor = analyzeProseWithTextacy(
+  const resArmor = analyzeProseWithSaga(
     'A breastplate is a piece of armor worn on the chest, made of steel, that protects the wearer.',
   );
   const predsArmor = resArmor.svoTriples.map((t) => `${t.subject.toLowerCase()}>>${t.predicate}>>${t.object.toLowerCase()}`);
@@ -20,7 +20,7 @@ test('Domain-general relationship extraction covers equipment, architecture, bio
   assert.ok(predsArmor.some((p) => p.includes('>>made_of>>steel')), `Expected made_of steel, got: ${predsArmor.join(', ')}`);
   assert.ok(predsArmor.some((p) => p.includes('>>protects>>wearer')), `Expected protects wearer, got: ${predsArmor.join(', ')}`);
 
-  const resFortress = analyzeProseWithTextacy(
+  const resFortress = analyzeProseWithSaga(
     'The Bastille is a fortress located in Paris, crafted from limestone, commanded by Launay.',
   );
   const predsFortress = resFortress.svoTriples.map((t) => `${t.subject.toLowerCase()}>>${t.predicate}>>${t.object.toLowerCase()}`);
@@ -29,7 +29,7 @@ test('Domain-general relationship extraction covers equipment, architecture, bio
   assert.ok(predsFortress.some((p) => p.includes('>>made_of>>limestone')), predsFortress.join(', '));
   assert.ok(predsFortress.some((p) => p.includes('>>controlled_by>>launay')), predsFortress.join(', '));
 
-  const resBio = analyzeProseWithTextacy(
+  const resBio = analyzeProseWithSaga(
     'A pacemaker is a medical device implanted in the torso, powered by a battery, that regulates heart rhythm.',
   );
   const predsBio = resBio.svoTriples.map((t) => `${t.subject.toLowerCase()}>>${t.predicate}>>${t.object.toLowerCase()}`);

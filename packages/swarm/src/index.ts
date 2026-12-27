@@ -72,7 +72,7 @@ import {
 export * from './valkyrieDuties';
 export * from './graphStructure';
 export * from './hypothesisTournament';
-export * from './refineryV2';
+export * from './sindriRefinery';
 export * from './ymirSandbox';
 export * from './causalAce';
 
@@ -128,7 +128,7 @@ export interface BranchOutcomeScore {
 }
 
 export interface CorticalActivationTrace {
-  sensoryTextacy: number;
+  sensorySaga: number;
   muninnCompressor: number;
   huginnGate: number;
   rspDrives: number;
@@ -1274,7 +1274,7 @@ export function deploySubAgent(
   });
 
   const corticalActivation: CorticalActivationTrace = {
-    sensoryTextacy: 1.0,
+    sensorySaga: 1.0,
     muninnCompressor: ctxRes.allowed ? 0.92 : 0.3,
     huginnGate: ctxRes.allowed ? 1.0 : 0.1,
     rspDrives: selectedDriveId ? 0.95 : 0.4,

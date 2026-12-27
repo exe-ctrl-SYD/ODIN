@@ -1,5 +1,5 @@
-// @target: /packages/core-store-json/src/astEarIndexer.ts [new file] | @lang: typescript | @theory: Single-Pass Lexical Scanning & Self-Referential Knowledge Indexing
-// @intent: Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
+// @target: /packages/core-store-json/src/vorIndexer.ts [new file] | @lang: typescript | @theory: Single-Pass Lexical Scanning & Self-Referential Knowledge Indexing
+// @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,8 @@ import {
   type CoreLinkRecord,
   type LoreEngineInstance,
 } from '@workspace/core';
+
+export const VOR_CODENAME = 'Vor';
 
 export type AstSymbolKind = 'function' | 'class' | 'interface' | 'type' | 'enum' | 'const' | 'test';
 
@@ -52,7 +54,7 @@ export interface AstCallEdge {
   readonly kind: 'calls' | 'tests';
 }
 
-export interface AstEarIndexOptions {
+export interface VorIndexOptions {
   readonly repoRoot: string;
   readonly includeRoots?: readonly string[];
   readonly sealedPaths?: readonly string[];
@@ -62,7 +64,7 @@ export interface AstEarIndexOptions {
   readonly includeTests?: boolean;
 }
 
-export interface AstEarIndexResult {
+export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
@@ -292,8 +294,8 @@ function collectCallNames(text: string, out: Set<string>): void {
 const MULTILINE_IMPORT_MAX_LINES = 64;
 const MULTILINE_IMPORT_MAX_CHARS = 4096;
 const DOC_SUMMARY_MAX_CHARS = 400;
-const CONST_TABLE_MAX_ENTRIES = 32;
-const CONST_TABLE_MAX_CHARS = 1600;
+const CONST_TABLE_MAX_ENTRIES = 64;
+const CONST_TABLE_MAX_CHARS = 3200;
 const EXPORT_DECL_KEYWORD_RE = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\b/;
 const IMPORT_START_RE = /^\s*(?:import|export)\b/;
 const INTENT_COMMENT_RE = /@intent:\s*(.+)$/;
@@ -1269,7 +1271,7 @@ function resolveImportTargetPath(
  * (`imports`, `exports`, `calls`, `tests`), and a populated `FactArena` with exact
  * `file:line` spans under the 96 MB heap profile and Heimdall observer isolation.
  */
-export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIndexResult {
+export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult {
   const repoRoot = path.resolve(options.repoRoot);
   const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
   const includeTests = options.includeTests !== false;

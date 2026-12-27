@@ -32,7 +32,7 @@ import {
   resolvePantheonOrganToggles,
 } from '../../../../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   extractImplicitRelationsWithLoopback,
   isLoopbackEndpoint,
   preExtractDeterministicScaffold,
@@ -1172,7 +1172,7 @@ if (req.method === 'POST' && url.pathname === '/api/linguistics/lab') {
       sendJson(res, 400, { error: 'text is required.' });
       return true;
     }
-    const analysis = analyzeProseWithTextacy(text);
+    const analysis = analyzeProseWithSaga(text);
     const tokens = segmentProseSentences(text).flatMap((sent) => tagSentencePOS(sent));
     const affinityScores = getDefaultYggdrasilLexicon().scoreTextSigAffinities(text, { includeNeighbors: true });
     const resolvedFocus =

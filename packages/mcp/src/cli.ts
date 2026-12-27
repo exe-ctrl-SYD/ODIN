@@ -4,7 +4,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
-import { formatOdinDoctorReport, runOdinDoctor } from '@workspace/core-store-json';
+import { formatVarDoctorReport, runVarDoctor } from '@workspace/core-store-json';
 import { createHeadlessOdinSession } from './headlessSession';
 import {
   DEFAULT_IDLE_MAX_CYCLES,
@@ -182,10 +182,10 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === 'doctor') {
     const parsed = parseCliArgs(argv.slice(1));
-    const report = runOdinDoctor({
+    const report = runVarDoctor({
       ...(parsed.dataRootDir ? { dataDir: parsed.dataRootDir, romDir: path.join(parsed.dataRootDir, 'rom') } : {}),
     });
-    console.log(formatOdinDoctorReport(report));
+    console.log(formatVarDoctorReport(report));
     process.exit(report.exitCode);
   }
 

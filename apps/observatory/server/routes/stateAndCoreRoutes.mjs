@@ -74,7 +74,7 @@ import {
   normalizeBoundaryInput,
   normalizeContainmentAxis,
   normalizeEdgeDirection,
-  pageInVaultFromColander,
+  pageInVaultFromHelheim,
   reindexWorldSemantics,
   removeSingleCardSemantics,
   sanitizeFieldMetaMap,
@@ -408,7 +408,7 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
     const actingForCreator = role === 'creator';
     let card = rt.state.engine.queries.card.get({ nuid, observer, role, actingForCreator });
     if (!card && nuid) {
-      pageInVaultFromColander(nuid, { includeOneHopNeighbors: true });
+      pageInVaultFromHelheim(nuid, { includeOneHopNeighbors: true });
       card = rt.state.engine.queries.card.get({ nuid, observer, role, actingForCreator });
     }
     const cardBoundaryState = card?.boundary?.state ?? 'open';

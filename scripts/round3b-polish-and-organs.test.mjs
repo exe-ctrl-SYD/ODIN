@@ -1,5 +1,5 @@
 // @target: /scripts/round3b-polish-and-organs.test.mjs | @lang: javascript | @theory: Round 3B Polish & Organs Verification
-// @intent: Verify Polish #1 (non-test preference in Blackboard + grounded Tracery mouth), Polish #2 (frontier boilerplate tag stripping), ColanderPager hot/cold eviction & restore, 9-POS/Hearst discovery in ymir_evolve & Nótt sleep, NeuroCognitiveBridge PVR verifier, and PR #22 tools/list ceilings.
+// @intent: Verify Polish #1 (non-test preference in Blackboard + grounded Tracery mouth), Polish #2 (frontier boilerplate tag stripping), HelheimPager hot/cold eviction & restore, 9-POS/Hearst discovery in ymir_evolve & Nótt sleep, NeuroCognitiveBridge PVR verifier, and PR #22 tools/list ceilings.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -107,7 +107,7 @@ test('Round3B #1: Blackboard prefers non-test cards, emits grounded Tracery pros
   }
 });
 
-test('Round3B #2: ColanderPager evicts cold cards, restores on demand, and guards external role', async () => {
+test('Round3B #2: HelheimPager evicts cold cards, restores on demand, and guards external role', async () => {
   const tmp = makeTempDir('odin-r3b-colander-');
   const session = makeSeededSession(tmp);
   const server = mcp.createOdinMcpServer(session);
@@ -191,7 +191,7 @@ test('Round3B #3: 9-POS + Hearst Language Discovery runs in ymir_evolve and Nót
     const sleepSt = session.runIdleSleepNow();
     assert.equal(sleepSt.cyclesCompleted, 1);
     assert.equal(typeof sleepSt.lastDiscoveredWords, 'number');
-    assert.equal(typeof sleepSt.lastColanderColdCards, 'number');
+    assert.equal(typeof sleepSt.lastHelheimColdCards, 'number');
   } finally {
     session.close();
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -15,7 +15,7 @@ import {
   evaluateBehavioralControlStep,
 } from '../../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   computeCompressionMetrics,
 } from '../../packages/linguistics/dist/index.js';
 import {
@@ -414,7 +414,7 @@ export function runCoreSelfTests() {
       const prose =
         'Throughout the frozen fourth watch before dawn along the western borderlands, Commander Vaelen maintained careful visual surveillance over the stone spans of Ashen Bridge above Iron Gorge while covert operatives from the Smuggler Guild ferried unmarked ironbound crates beneath Mist Gate. ' +
         'Earlier in the evening, Quartermaster Seren carefully forged two calibrated obsidian signal flares inside the garrison smithy and sent an urgent dispatch warning Commander Vaelen that an aggressive Iron Hound pack stalks the slick southern causeway approaches whenever mist settles over the gorge.';
-      const analysis = analyzeProseWithTextacy(prose);
+      const analysis = analyzeProseWithSaga(prose);
       if (analysis.entities.length < 2) throw new Error(`Expected >=2 entities, got ${analysis.entities.length}`);
       const metrics = computeCompressionMetrics(
         prose,

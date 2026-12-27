@@ -266,7 +266,7 @@ export function compileLoreScriptForks(source: string): CompiledValkyrieForkSpec
   return out;
 }
 
-/** Parses `@QUERY:recall(query: "...", topK: 5)` directives for LocalSemanticIndex vector recall. */
+/** Parses `@QUERY:recall(query: "...", topK: 5)` directives for GeriFrekiIndex vector recall. */
 export function parseRecallQueryDirectives(
   source: string,
 ): Array<{ kind: 'recall'; queryText: string; topK: number; raw: string }> {

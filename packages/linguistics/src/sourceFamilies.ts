@@ -12,7 +12,7 @@ import {
   type FactStatusValue,
   type SourceTrustTier,
 } from '@workspace/core';
-import { analyzeProseWithTextacy, lemmatizeVerb, tagSentencePOS } from './textacyProseEngine';
+import { analyzeProseWithSaga, lemmatizeVerb, tagSentencePOS } from './sagaProseEngine';
 
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
@@ -578,7 +578,7 @@ export function extractDocumentClaimFingerprints(docId: string, text: string): D
     }
 
     // Supplement with Textacy SVO triples / taxonomic assertions on the sentence
-    const analysis = analyzeProseWithTextacy(sent);
+    const analysis = analyzeProseWithSaga(sent);
     for (const t of analysis.svoTriples) {
       for (const piece of [t.subject, t.predicate, t.object]) {
         for (const pw of scanLowerWordsFast(piece)) {

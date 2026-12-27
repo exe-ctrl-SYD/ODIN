@@ -89,8 +89,8 @@ import {
   serializeMcpContextPacket,
 } from '../packetSerializer';
 import {
-  PROPOSAL_SHADOW_SIDECAR_FILENAME,
-  runOdinDoctor,
+  FENSALIR_SHADOW_SIDECAR_FILENAME,
+  runVarDoctor,
   type MountedCartridgeRecord,
 } from '@workspace/core-store-json';
 import {
@@ -128,10 +128,10 @@ import {
   runValkyrieDoCalculusAce,
 } from '../valkyrieDiamonds';
 import {
-  isColanderPagingFailure,
-  runColanderPagingAction,
+  isHelheimPagingFailure,
+  runHelheimPagingAction,
   runRatatoskrMyceliumRebalance,
-} from '../invertedTransducer';
+} from '../gladsheimBlackboard';
 import { scanVisibleProseWhispers } from '../idleSleep';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -278,7 +278,7 @@ function isArchDocCard(card: CoreCardRecord): boolean {
   return card.sig === 'DOC' || card.type === 'DOC' || tags.includes('odin-doc');
 }
 
-function isAstEarCard(card: CoreCardRecord): boolean {
+function isVorCard(card: CoreCardRecord): boolean {
   const tags = Array.isArray(card.tags) ? card.tags : [];
   return tags.includes('ast-ear');
 }
@@ -290,7 +290,7 @@ function scoreCardForArchitecturalQuery(
 ): { score: number; exactMatch: boolean; isDoc: boolean; isAst: boolean; isTest: boolean } {
   const isTest = isAstTestCard(card);
   const isDoc = isArchDocCard(card);
-  const isAst = isAstEarCard(card);
+  const isAst = isVorCard(card);
   const tags = Array.isArray(card.tags) ? card.tags : [];
   const isExported = tags.includes('exported') || card.fields?.exported === true;
 
@@ -601,7 +601,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (action === 'doctor') {
         const wsPaths = session.getWorkspacePaths();
-        const report = runOdinDoctor({
+        const report = runVarDoctor({
           dataDir: wsPaths.dir,
           ...(wsPaths.romDir ? { romDir: wsPaths.romDir } : {}),
         });
@@ -703,7 +703,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 score: isTest ? -250 : 50,
                 exactMatch: false,
                 isDoc: isArchDocCard(c),
-                isAst: isAstEarCard(c),
+                isAst: isVorCard(c),
                 isTest,
               });
             }
@@ -774,7 +774,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const knownEntitySource =
           taggedPassages.length === 0 && visibleCards.length > 64
             ? [
-                ...visibleCards.filter((c) => !passageNuids.has(c.nuid) && !isAstEarCard(c)),
+                ...visibleCards.filter((c) => !passageNuids.has(c.nuid) && !isVorCard(c)),
                 ...Array.from(scoredVisible.values())
                   .filter((e) => !passageNuids.has(e.card.nuid) && !e.isTest && e.score > 0)
                   .sort(compareScored)
@@ -1158,9 +1158,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
         let demandPagedCount = 0;
-        const colander = session.getColanderPager?.();
+        const colander = session.getHelheimPager?.();
         if (q && rawHits.length < 3 && colander && colander.getColdCardCount() > 0) {
-          const paged = colander.pageInFromColander(engine, q, {
+          const paged = colander.pageInFromHelheim(engine, q, {
             worldId,
             maxRestore: 8,
             includeOneHopNeighbors: false,
@@ -2157,7 +2157,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const queryTextArgs = [askedQuery || question, askedFocal, args.purpose];
       const scopeKey = `${eff.observer}|${eff.role}|${askedFocal}|${question}`;
 
-      const shadowQueuePath = path.join(session.getWorkspacePaths().dir, PROPOSAL_SHADOW_SIDECAR_FILENAME);
+      const shadowQueuePath = path.join(session.getWorkspacePaths().dir, FENSALIR_SHADOW_SIDECAR_FILENAME);
 
       if (args.action === 'list_proposals') {
         const listed = listStagedProposals(session, world, {
@@ -3049,14 +3049,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             : typeof args.title === 'string'
               ? args.title
               : '';
-        const res = runColanderPagingAction(session, {
+        const res = runHelheimPagingAction(session, {
           mode,
           ...(maxHotCards !== undefined ? { maxHotCards } : {}),
           query,
           observer: eff.observer,
           role: eff.role,
         });
-        if (isColanderPagingFailure(res)) {
+        if (isHelheimPagingFailure(res)) {
           return makeToolResult(`[Heimdall / Colander] ${res.error}`, { ...res, action: 'colander_page' }, true);
         }
         return makeToolResult(
@@ -3832,7 +3832,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         // 2. Quantized Int8 semantic index hits
-        const rawHits = session.getSemanticIndex().search(q, topK * 2);
+        const rawHits = session.getGeriFrekiIndex().search(q, topK * 2);
         for (const h of rawHits) {
           const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
           if (!c) continue;
@@ -5330,7 +5330,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 if (scoped.size >= Math.floor(maxScope / 2)) break;
               }
             }
-            for (const hit of session.getSemanticIndex().search(goalText, Math.min(60, maxScope))) {
+            for (const hit of session.getGeriFrekiIndex().search(goalText, Math.min(60, maxScope))) {
               scoped.add(hit.nuid);
               for (const l of [...(adj.out.get(hit.nuid) ?? []), ...(adj.inc.get(hit.nuid) ?? [])].slice(0, 4)) {
                 scoped.add(l.sourceNuid);

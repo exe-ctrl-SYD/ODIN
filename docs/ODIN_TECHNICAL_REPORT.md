@@ -15,8 +15,8 @@
 
 **The Bad (Devil's Advocacy — Top 3 Risks):**
 1. **Maintenance Gravity & Monolith Fragility:** `apps/observatory/server.mjs` is **18,522 LOC (716.6 KB)** with **125 HTTP routes**, paired with a **7,457-LOC** `app.js` and **~3.96 MB** of overlapping JSON card catalogs. Even minor edits carry high blast radius (as seen during recent sessions when an external save truncated ~500 lines mid-file).
-2. **Parallel State & Heap Cliffs under 96 MB:** Odin maintains **7 overlapping representations** of world knowledge (`CoreWorldState`, `FactArena`, `Edda`, `DirectedGraphIndex`, `LocalSemanticIndex`, `SituationalCortex`, `CardBodyBlobStore`) alongside **21 `JSON.parse(JSON.stringify(...))` deep clones** and **25 `.split`/`.match(/g)` calls**.
-3. **25 Excluded Test Files & Transducer Fragility:** Only **23 of 48** `scripts/*.test.mjs` files run in `npm run test:odin` — **25 test suites are silently excluded**, while messy real-world ingestion still bottlenecks on regex/heuristic extraction in a 4,352-LOC `textacyProseEngine.ts`.
+2. **Parallel State & Heap Cliffs under 96 MB:** Odin maintains **7 overlapping representations** of world knowledge (`CoreWorldState`, `FactArena`, `Edda`, `DirectedGraphIndex`, `GeriFrekiIndex`, `SituationalCortex`, `OdrerirBlobStore`) alongside **21 `JSON.parse(JSON.stringify(...))` deep clones** and **25 `.split`/`.match(/g)` calls**.
+3. **25 Excluded Test Files & Transducer Fragility:** Only **23 of 48** `scripts/*.test.mjs` files run in `npm run test:odin` — **25 test suites are silently excluded**, while messy real-world ingestion still bottlenecks on regex/heuristic extraction in a 4,352-LOC `sagaProseEngine.ts`.
 
 ---
 
@@ -91,7 +91,7 @@ Inside `packages/core/src`, `cognition` alone accounts for **30,159 LOC across 2
 | **Muninn** | `ContextHorizonAssembler` / `MuninnMemoryCompiler` | `@LORE_CONTEXT` horizon assembly & push compression |
 | **Norn** | `NornEngine` | GOAP/HTN planning, drives, cognitive cartridges |
 | **Yggdrasil** | `YggdrasilLexicalGraph` | Fractal lexical taxonomy & hypernym inheritance |
-| **Mimir** | `CoreStoreJson` / `CardBodyBlobStore` | Atomic disk snapshots, WAL, verified assimilation |
+| **Mimir** | `CoreStoreJson` / `OdrerirBlobStore` | Atomic disk snapshots, WAL, verified assimilation |
 | **Gungnir** | `CommandBus` | Authoritative `@ACT` execution & transactional writes |
 | **Bifröst** | `EventBus` | Pan-systemic deterministic pub/sub backbone |
 | **Midgard** | `WorldRuntime` | Simulation loop (CognitiveNode, OsmoticBleed, Spatial) |
@@ -127,11 +127,11 @@ Every knowledge unit in Odin separates raw authoritative storage from typed stru
    Every mutation in `discovery` mode records a reversible delta tagged by `batchId`; batch undo reverses an entire ingestion or swarm cherry-pick atomically.
 4. **Mimir Disk Store & Sidecars (`packages/core-store-json/`):**
    - `CoreStoreJson`: Atomic JSON vault writes, knowledge cartridge mount/unmount (`packages/core/src/cognition/`), and workspace isolation.
-   - `CardBodyBlobStore` (`bodyBlobStore.ts`): Externalizes large card prose to disk blobs to keep the 96 MB heap lean, plus `readTailLinesSync`, `rotateLogIfLarge` (2 MB cap), and `appendVaultWalDelta`.
+   - `OdrerirBlobStore` (`odrerirBlobStore.ts`): Externalizes large card prose to disk blobs to keep the 96 MB heap lean, plus `readTailLinesSync`, `rotateLogIfLarge` (2 MB cap), and `appendVaultWalDelta`.
    - **`odin-learning-state.json` Sidecar:** Persists approved `ymirAppliedDirectives` and `ConceptHabitOverlay` snapshots (`offsets`, `weightChangeLog`) next to `vaultPath` across restarts (`persistPersonalVault` / `hydrateVaultFileIntoSession`).
 
 > **Reality Check (Chapter 2 — Parallel Representations & Clone Tax):**  
-> Keeping `CoreWorldState` (JS Maps/Arrays), `FactArena` (Int32Array SoA), `Edda` (ECS pools), `DirectedGraphIndex` (CSR), `LocalSemanticIndex` (BM25/IDF vectors), `SituationalCortex` (associative graph), and `CardBodyBlobStore` in sync introduces ongoing synchronization overhead. Worse, **`21` calls to `JSON.parse(JSON.stringify(...))`** still remain (`core-store-json/src/index.ts`: 16, `store.ts`: 3, `swarm/src/index.ts`: 2) — on a 10,000+ card snapshot under a 96 MB heap limit, one full-world JSON round-trip clone can spike semi-space/old-space GC and trigger OOM.
+> Keeping `CoreWorldState` (JS Maps/Arrays), `FactArena` (Int32Array SoA), `Edda` (ECS pools), `DirectedGraphIndex` (CSR), `GeriFrekiIndex` (BM25/IDF vectors), `SituationalCortex` (associative graph), and `OdrerirBlobStore` in sync introduces ongoing synchronization overhead. Worse, **`21` calls to `JSON.parse(JSON.stringify(...))`** still remain (`core-store-json/src/index.ts`: 16, `store.ts`: 3, `swarm/src/index.ts`: 2) — on a 10,000+ card snapshot under a 96 MB heap limit, one full-world JSON round-trip clone can spike semi-space/old-space GC and trigger OOM.
 
 ---
 
@@ -147,7 +147,7 @@ Odin refuses to feed raw prose directly into canonical state without passing thr
          ▼ [pdfExtract.mjs] (streams PDF, skips multi-MB image streams, decodes TeX ligatures)
   Chunked Prose Stream  ──▶ [GET /api/ingest/progress] (live card/link counters, cooperative stop)
          │
-         ▼ [analyzeLargeProseInChunks — textacyProseEngine.ts]
+         ▼ [analyzeLargeProseInChunks — sagaProseEngine.ts]
   Sentence-by-Sentence Pass (avoids whole-book split allocations on clean paths)
     ├─ Entities + junk filter (`isJunkEntityName`) + accent/case folding (`nameFold.ts`)
     ├─ Transparent partitive heads ("piece of armor" ──▶ is_a armor, NOT piece)
@@ -160,17 +160,17 @@ Odin refuses to feed raw prose directly into canonical state without passing thr
     ├─ Pass 1/2: Synset match & non-reparenting guard (blocks reparenting armor -> chest/steel)
     └─ Pass 2b: Emits typed `auto_link` proposals (`worn_on`, `made_of`, `located_in`, `powered_by`)
          │
-         ├──▶ Mode = discovery ──▶ [Single undoable batchId] + `commitTextacyBeliefs` + Vault Box
+         ├──▶ Mode = discovery ──▶ [Single undoable batchId] + `commitSagaBeliefs` + Vault Box
          └──▶ Mode = outline   ──▶ [Staged Proposals / Whispers] (awaiting human or auto approval)
 ```
 
 ### 3.2 Key Linguistic Subsystems
 - **Domain-General Relationship Classification (`packages/core/src/cognition/cognitiveNode.ts`):** Maps verbs and prepositional cues via `classifyEdgeVerbToAxis` onto 7 structured axes (`spatial`, `causal`, `compositional`, `taxonomic`, `epistemic`, `scope`, normalized cleanly to core containment/graph axes).
 - **Yggdrasil Lexical Graph (`yggdrasilLexicalGraph.ts`, 4,849 LOC):** Combines seedless-capable concept discovery (`languageDiscovery.ts`: 9-POS Hearst patterns, selectional slots, co-occurrence) with locked seed synsets and hypernym trees.
-- **Compound Phrases (`contextacyCompounds.ts`):** Recognizes and decomposes multi-word technical/world terms into structural concept cards without external NLP runtimes.
+- **Compound Phrases (`sagaCompounds.ts`):** Recognizes and decomposes multi-word technical/world terms into structural concept cards without external NLP runtimes.
 
 > **Reality Check (Chapter 3 — The Transducer Bottleneck):**  
-> `textacyProseEngine.ts` (4,352 LOC) and `yggdrasilLexicalGraph.ts` (4,849 LOC) are hand-built JS heuristic/regex parsers with **25 `.split('\n')` / global `.match(/.../g)` calls** across `core` and `linguistics`. While domain benchmarks pass and the breastplate reparenting bug is fixed, arbitrary messy fiction (`cains-jawbone.txt`), ellipses, nested appositives, or domain jargon still stress-test brittle regex rules. If upstream extraction drops or mis-types 20% of entities/edges, every downstream organ (Huginn, Muninn, GAR, Norn) reasons over an incomplete graph until Sleep/Valkyries patch it.
+> `sagaProseEngine.ts` (4,352 LOC) and `yggdrasilLexicalGraph.ts` (4,849 LOC) are hand-built JS heuristic/regex parsers with **25 `.split('\n')` / global `.match(/.../g)` calls** across `core` and `linguistics`. While domain benchmarks pass and the breastplate reparenting bug is fixed, arbitrary messy fiction (`cains-jawbone.txt`), ellipses, nested appositives, or domain jargon still stress-test brittle regex rules. If upstream extraction drops or mis-types 20% of entities/edges, every downstream organ (Huginn, Muninn, GAR, Norn) reasons over an incomplete graph until Sleep/Valkyries patch it.
 
 ---
 
@@ -375,14 +375,14 @@ Six specialized Valkyrie personas run inside isolated forked worlds (`forkSpecul
 | **Edge / Local Heap Cost** | **Verified under 96 MB V8 heap** (`0` cloud deps, air-gapped loopback only) | Heavy indexing LLM token cost + Python/Parquet stack | Assumes capable tool-calling LLM (~8B–70B+ or API) | Light core, requires external Python/JS runtime ecosystem |
 | **Solo Maintenance Burden** | **High** (`152k LOC` custom parser, custom server, custom vanilla UI) | Moderate (backed by MS team + ecosystems) | Moderate (focused runtime + SDK) | Low-Mod (declarative orchestration library) |
 
-**Verdict:** Odin legitimately beats GraphRAG, MemGPT, and LangGraph on **multi-observer secrecy, exact fixed-point/symbolic invariants under 96 MB RAM, undoable canon hygiene, and 100% offline/air-gap operation**. Conversely, Odin pays a steep **NIH ("Not Invented Here") tax** in Observatory plumbing (`18.5k-LOC server.mjs`, `7.4k-LOC app.js`) and hand-rolled NLP rules (`textacyProseEngine.ts`), which absorb disproportionate solo-developer attention compared to advancing core NCCLM reasoning.
+**Verdict:** Odin legitimately beats GraphRAG, MemGPT, and LangGraph on **multi-observer secrecy, exact fixed-point/symbolic invariants under 96 MB RAM, undoable canon hygiene, and 100% offline/air-gap operation**. Conversely, Odin pays a steep **NIH ("Not Invented Here") tax** in Observatory plumbing (`18.5k-LOC server.mjs`, `7.4k-LOC app.js`) and hand-rolled NLP rules (`sagaProseEngine.ts`), which absorb disproportionate solo-developer attention compared to advancing core NCCLM reasoning.
 
 ---
 
 ## Chapter 12: Ruthless 6-Axis Devil's-Advocate Audit & Hardening Roadmap
 
 ### 12.1 What Is Genuinely Strong (Evidence-Backed)
-1. **Air-Tight Core Purity & Memory Ceilings:** `@workspace/core` (`153` files, `82,505` LOC) builds zero-dependency TypeScript with `zod` as its lone external runtime import, passes `purity-guard.mjs`, caps `FactArena` at `1 << 20` slots, offloads card bodies via `CardBodyBlobStore`, and executes all 135 `test:odin` tests inside **`--max-old-space-size=96 --max-semi-space-size=2`**.
+1. **Air-Tight Core Purity & Memory Ceilings:** `@workspace/core` (`153` files, `82,505` LOC) builds zero-dependency TypeScript with `zod` as its lone external runtime import, passes `purity-guard.mjs`, caps `FactArena` at `1 << 20` slots, offloads card bodies via `OdrerirBlobStore`, and executes all 135 `test:odin` tests inside **`--max-old-space-size=96 --max-semi-space-size=2`**.
 2. **Real Epistemic & Symbolic Differentiation:** Huginn CSR walks + Heimdall downward seal inheritance + `ImmutablePromiseBook` Kleene invariants + push `EvidencePacket` verification solve structural AI problems (secrecy leaks, `[TBD]`-as-`0` coercion, ungrounded citations, non-reparenting corruption) that vector RAG and unconstrained agent loops fail at fundamentally.
 3. **Recently Closed End-to-End Loops:** Unlike many research prototypes where organs live in isolation, tag-driven Behavior Trees (`DEFAULT_TAG_BEHAVIOR_REGISTRY`), link-derived affordances, Ymir directive persistence (`odin-learning-state.json`), Swarm distillation, Calibration tracking, and Sleep Stage D2/D3 are now wired all the way to HTTP routes and Observatory controls.
 
@@ -393,11 +393,11 @@ Six specialized Valkyrie personas run inside isolated forked worlds (`forkSpecul
 2. **[Axis 3 — Memory & Scaling Cliffs] 21 Hidden Full-Graph Clones & 25 Unchunked Regex Scans:**  
    Despite the 96 MB badge of honor, `packages/core-store-json/src/index.ts` still contains **16** `JSON.parse(JSON.stringify(...))` calls (`store.ts`: 3, `swarm`: 2), and `core` + `linguistics` contain **25** whole-string `.split('/n')` or `.match(/.../g)` allocations. At 25k+ cards or concurrent swarm branching + disk save, these allocate huge temporary heap spikes.
 3. **[Axis 2 & 3 — Parallel State Drift] 7 Overlapping World Representations:**  
-   Cards, links, beliefs, and vectors live across `CoreWorldState`, `FactArena`, `Edda`, `DirectedGraphIndex`, `LocalSemanticIndex`, `SituationalCortex`, and `CardBodyBlobStore`. Every new write path (ingest, card edit, sleep merge, cartridge mount, undo) risks silently leaving one index stale — especially `LocalSemanticIndex` or `FactArena` incremental caches.
+   Cards, links, beliefs, and vectors live across `CoreWorldState`, `FactArena`, `Edda`, `DirectedGraphIndex`, `GeriFrekiIndex`, `SituationalCortex`, and `OdrerirBlobStore`. Every new write path (ingest, card edit, sleep merge, cartridge mount, undo) risks silently leaving one index stale — especially `GeriFrekiIndex` or `FactArena` incremental caches.
 4. **[Axis 5 — False Green Confidence] 25 Orphaned Test Suites Out of 48:**  
    With **52% (`25/48`) of `*.test.mjs` files excluded from `npm run test:odin`**, core regressions in `chat-abstain`, `chat-loop`, `belief-ledger`, `incremental-sleep`, `card-affordances`, `knowledge-first-ui`, or `live-graph` will go completely unnoticed unless you manually invoke those files. Moreover, many unit tests run on synthetic fixtures rather than multi-pass messy document -> chat -> sleep -> reload dogfooding flows (e.g., running full `cains-jawbone.txt` in Observatory UI without hitting stalls).
 5. **[Axis 1 — Transducer Fragility] Small-LM & Regex Limits at the Edge:**  
-   When OpenAI-compat local endpoints are used, `callRawLoopbackLm` drops `grammar` constraints (`server.mjs`), and free-text chat verification falls back to substring title matching (`EvidencePacket`). On the text side, Odin's entire ingest quality depends on a single 4,352-LOC `textacyProseEngine.ts`.
+   When OpenAI-compat local endpoints are used, `callRawLoopbackLm` drops `grammar` constraints (`server.mjs`), and free-text chat verification falls back to substring title matching (`EvidencePacket`). On the text side, Odin's entire ingest quality depends on a single 4,352-LOC `sagaProseEngine.ts`.
 6. **[Axis 4 & 6 — Metaphor vs. Mechanism & Naming Friction]:**  
    Odin mixes **16 Norse names**, technical names (`FactArena`, `DirectedGraphIndex`), and legacy VTT terms (`UniversalContainer`, `vttCartridges`) — doubling onboarding friction when debugging deep stack traces. Meanwhile, `ConceptHabitOverlay` (`±10` offsets) and `Ymir` scalar directives are sound parameter adapters, not genuine policy learning unless external SFT/DPO model fine-tuning runs on the exported refinery JSONL, and Tag Behavior Trees do not yet drive autonomous frame-by-frame ticks on `Midgard` entities out of the box.
 

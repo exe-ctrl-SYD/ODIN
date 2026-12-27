@@ -102,4 +102,4 @@ Emit `@QUERY` directives and pause so Huginn / Semantic Recall injects grounded 
 - **Context Compression**: Muninn (`assembleFractalHorizon` -> `@LORE_CONTEXT 1`)
 - **Planning & Thinking Trees**: Norn (`weaveCognitiveNodeFate`, `planHtnTask`, `planGoal`) + Gungnir (`CommandBus`)
 - **Speculative Branches & Forks**: Valkyries (`runSpeculativeSwarm`, `runValkyrieFork`, `runValkyrieForkFromLoreScript` + Freya merge & SFT/DPO refinery)
-- **Lexical Taxonomy & Recall**: Yggdrasil (`toLoreScript`, `learnUnknownConceptLoop`) + `LocalSemanticIndex` (`@QUERY:recall`)
+- **Lexical Taxonomy & Recall**: Yggdrasil (`toLoreScript`, `learnUnknownConceptLoop`) + `GeriFrekiIndex` (`@QUERY:recall`)

@@ -18,7 +18,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   computeExtendedWorkspaceContentHash,
-  loadProposalShadowSidecar,
+  loadFensalirShadowSidecar,
 } from '../packages/core-store-json/dist/index.js';
 import { estimateTokenCount } from '../packages/linguistics/dist/index.js';
 import { createHeadlessOdinSession, createOdinMcpServer, splitMarkdownByHeadings } from '../packages/mcp/dist/index.js';
@@ -159,7 +159,7 @@ test('M1.2-M1.4 hard budget (64/150/1200), passage-only rule, focal-card rule, v
         content: mdTable,
       },
     });
-    // 3. Blob-backed passage card (spilled via real CardBodyBlobStore on persistVault(), then content cleared in memory)
+    // 3. Blob-backed passage card (spilled via real OdrerirBlobStore on persistVault(), then content cleared in memory)
     const blobText =
       'Blob-backed east station turbine maintenance log entry referencing Valve-A seal check. ' +
       'Recorded telemetry remains within nominal pressure envelope. '.repeat(8) +
@@ -2257,7 +2257,7 @@ test('Bug 6.7: proposalShadowSidecar per-entry schema sanitization drops malform
     };
     fs.writeFileSync(queueFile, `${JSON.stringify(mixedQueue)}\n`, 'utf8');
 
-    const loaded = loadProposalShadowSidecar(queueFile);
+    const loaded = loadFensalirShadowSidecar(queueFile);
     assert.ok(loaded);
     assert.equal(loaded.droppedMalformedCount, 3);
     assert.equal(loaded.entries.length, 1);

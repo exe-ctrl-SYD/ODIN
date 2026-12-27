@@ -4461,14 +4461,14 @@ export function unmountKnowledgeCartridgeFromWorld(params: {
 }
 
 export {
-  CardBodyBlobStore,
+  OdrerirBlobStore,
   readTailLinesSync,
   rotateLogIfLarge,
   appendVaultWalDelta,
-} from './bodyBlobStore.js';
-export type { BlobBodyMeta, CardBodyBlobStoreOptions } from './bodyBlobStore.js';
-export { ColanderPager } from './colanderPager.js';
-export type { ColanderColdStub, ColanderColdRow, ColanderStatus } from './colanderPager.js';
+} from './odrerirBlobStore.js';
+export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
+export { HelheimPager } from './helheimPager.js';
+export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
 export {
   ROM_MAGIC,
   ROM_VERSION,
@@ -4508,26 +4508,26 @@ export type {
 } from './vaultSnapshotDiff.js';
 export {
   extractSourceFileAst,
-  indexRepositoryWithAstEar,
-} from './astEarIndexer.js';
+  indexRepositoryWithVor,
+} from './vorIndexer.js';
 export type {
   AstSymbolKind,
   AstSymbolRecord,
   AstImportRecord,
   SourceFileAstSummary,
   AstCallEdge,
-  AstEarIndexOptions,
-  AstEarIndexResult,
-} from './astEarIndexer.js';
+  VorIndexOptions,
+  VorIndexResult,
+} from './vorIndexer.js';
 export {
-  runOdinDoctor,
-  formatOdinDoctorReport,
-} from './odinDoctor.js';
+  runVarDoctor,
+  formatVarDoctorReport,
+} from './varDoctor.js';
 export type {
   DoctorCheckItem,
-  OdinDoctorOptions,
-  OdinDoctorReport,
-} from './odinDoctor.js';
+  VarDoctorOptions,
+  VarDoctorReport,
+} from './varDoctor.js';
 export {
   collectRepoStatusMetadata,
   generateRepoStatusMarkdown,
@@ -4602,12 +4602,12 @@ export {
 } from './narratorReadingSidecar.js';
 
 export {
-  MAX_PROPOSAL_SHADOW_ENTRIES,
-  PROPOSAL_SHADOW_SIDECAR_FILENAME,
-  loadProposalShadowSidecar,
-  saveProposalShadowSidecar,
-} from './proposalShadowSidecar.js';
-export type { ProposalShadowQueueSnapshot } from './proposalShadowSidecar.js';
+  MAX_FENSALIR_SHADOW_ENTRIES,
+  FENSALIR_SHADOW_SIDECAR_FILENAME,
+  loadFensalirShadowSidecar,
+  saveFensalirShadowSidecar,
+} from './fensalirShadowSidecar.js';
+export type { FensalirShadowQueueSnapshot } from './fensalirShadowSidecar.js';
 
 export { computeExtendedWorkspaceContentHash } from './extendedContentHash.js';
 export type {

@@ -190,7 +190,7 @@ export function resetIngestSession() {
   rt.state = createCleanVaultSession();
   setLearningFrozen(false);
   semanticIndex.clear();
-  rt.lastSemanticIndexFp = '';
+  rt.lastGeriFrekiIndexFp = '';
   rt.cachedJournalCheck = { count: -1, headHash: '', valid: true };
   rt.linkUidCounter = 0;
   rt.onlineResearchEnabled = false;

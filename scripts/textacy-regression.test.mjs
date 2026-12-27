@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   extractAdverbialModifiers,
   extractClauseRelations,
   extractNounChunks,
@@ -84,7 +84,7 @@ test('Step 1.3-1.4: Possessives (Mara\'s, Kel\'s) split owner PROPN from possess
   const t3 = tagSentencePOS(s3);
   assert.ok(t3.some((t) => t.text === 'Mara' && t.pos === 'PROPN'), `Expected standalone PROPN Mara: ${JSON.stringify(t3)}`);
   assert.ok(t3.some((t) => t.lower === 'lantern' && t.pos === 'NOUN'));
-  const a3 = analyzeProseWithTextacy(s3, { sourceDoc: 'step1-s3' });
+  const a3 = analyzeProseWithSaga(s3, { sourceDoc: 'step1-s3' });
   assert.ok(
     a3.entities.some((e) => e.name === 'Mara'),
     `Expected separate entity "Mara", got: ${a3.entities.map((e) => e.name).join(', ')}`,
@@ -94,7 +94,7 @@ test('Step 1.3-1.4: Possessives (Mara\'s, Kel\'s) split owner PROPN from possess
   const t4 = tagSentencePOS(s4);
   assert.ok(t4.some((t) => t.text === 'Kel' && t.pos === 'PROPN'));
   assert.ok(t4.some((t) => t.lower === 'sister' && t.pos === 'NOUN'));
-  const a4 = analyzeProseWithTextacy(s4, { sourceDoc: 'step1-s4' });
+  const a4 = analyzeProseWithSaga(s4, { sourceDoc: 'step1-s4' });
   assert.ok(
     a4.entities.some((e) => e.name === 'Kel'),
     `Expected separate entity "Kel", got: ${a4.entities.map((e) => e.name).join(', ')}`,

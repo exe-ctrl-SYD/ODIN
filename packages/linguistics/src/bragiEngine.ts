@@ -1,5 +1,5 @@
-// @target: /packages/linguistics/src/traceryEngine.ts [new file] | @lang: typescript | @theory: Formal Grammars & Computability Theory
-// @intent: Provide a deterministic SplitMix64 counter-addressed Tracery grammar synthesizer bound strictly to Huginn-filtered @LORE_CONTEXT facts and Norn GOAP plans.
+// @target: /packages/linguistics/src/bragiEngine.ts [new file] | @lang: typescript | @theory: Formal Grammars & Computability Theory
+// @intent: Bragi — Provide a deterministic SplitMix64 counter-addressed Tracery grammar synthesizer bound strictly to Huginn-filtered @LORE_CONTEXT facts and Norn GOAP plans.
 
 import {
   ALL_NINE_LEXICAL_POS,
@@ -14,11 +14,13 @@ import {
   type ScoredSlotCandidate,
   type YggdrasilWordProfile,
 } from '@workspace/core';
-import { analyzeProseWithTextacy, type TextacyProseAnalysis } from './textacyProseEngine';
+import { analyzeProseWithSaga, type SagaProseAnalysis } from './sagaProseEngine';
 
-export type TraceryGrammar = Record<string, string | readonly string[]>;
+export const BRAGI_CODENAME = 'Bragi';
 
-export interface TraceryExpansionResult {
+export type BragiGrammar = Record<string, string | readonly string[]>;
+
+export interface BragiExpansionResult {
   text: string;
   usedSymbols: string[];
   drawCount: number;
@@ -189,12 +191,12 @@ const FORBIDDEN_BINDING_KEYS = new Set(['__proto__', 'constructor', 'prototype']
  * Expands a Tracery grammar deterministically using `@workspace/core`'s `openStream`.
  * Supports `[var:expr]` push, `[var:POP]` pop, `#rule#` expansion, and `#rule.mod1.mod2#` modifiers.
  */
-export function expandTraceryGrammar(
-  grammar: TraceryGrammar,
+export function expandBragiGrammar(
+  grammar: BragiGrammar,
   originRule = 'origin',
   seed: string | number = 42,
   initialBindings: Record<string, string> = {},
-): TraceryExpansionResult {
+): BragiExpansionResult {
   const stacks = new Map<string, string[]>();
   for (const [k, v] of Object.entries(initialBindings)) {
     if (!FORBIDDEN_BINDING_KEYS.has(k)) {
@@ -328,7 +330,7 @@ export function expandTraceryGrammar(
   return { text, usedSymbols, drawCount, bindings: finalBindings };
 }
 
-export const DEFAULT_ODIN_TRACERY_GRAMMAR: TraceryGrammar = {
+export const DEFAULT_ODIN_BRAGI_GRAMMAR: BragiGrammar = {
   cadence_verb: ['recorded', 'verified', 'evaluated', 'confirmed', 'grounded'],
   assurance: [
     'with zero ungrounded side effects',
@@ -369,7 +371,7 @@ export interface GroundedSynthesisInput {
   planSteps?: readonly string[];
   branchId?: string;
   branchScore?: number;
-  grammar?: TraceryGrammar;
+  grammar?: BragiGrammar;
   requireGrounding?: boolean;
 }
 
@@ -377,7 +379,7 @@ export interface GroundedSynthesisInput {
  * Synthesizes surface prose exclusively from Huginn-filtered `@LORE_CONTEXT 1` facts
  * and verified GOAP plan actions. Hidden secrets excluded from `loreContextText` never appear.
  */
-export function synthesizeGroundedResponse(input: GroundedSynthesisInput): TraceryExpansionResult {
+export function synthesizeGroundedResponse(input: GroundedSynthesisInput): BragiExpansionResult {
   const parsed = parseLoreContext(input.loreContextText);
   if (parsed.document.nodes.length === 0 && (input.requireGrounding || !(input.planSteps && input.planSteps.length > 0))) {
     return {
@@ -398,12 +400,12 @@ export function synthesizeGroundedResponse(input: GroundedSynthesisInput): Trace
   const planChain =
     input.planSteps && input.planSteps.length > 0 ? input.planSteps.join(' -> ') : 'observe_only';
 
-  const mergedGrammar: TraceryGrammar = {
-    ...DEFAULT_ODIN_TRACERY_GRAMMAR,
+  const mergedGrammar: BragiGrammar = {
+    ...DEFAULT_ODIN_BRAGI_GRAMMAR,
     ...(input.grammar ?? {}),
   };
 
-  return expandTraceryGrammar(mergedGrammar, 'origin', input.seed ?? 42, {
+  return expandBragiGrammar(mergedGrammar, 'origin', input.seed ?? 42, {
     actor: input.actorLabel ?? focal?.label ?? 'Odin',
     focal_label: focal?.label ?? 'Unknown',
     focal_type: focal?.type ?? 'CORE',
@@ -421,10 +423,10 @@ export function synthesizeGroundedResponse(input: GroundedSynthesisInput): Trace
  * every newly learned word across all 9 POS classes, SIGs, hypernyms, and meronyms
  * automatically expands Tracery's vocabulary.
  */
-export function buildYggdrasilTraceryGrammar(options: {
+export function buildYggdrasilBragiGrammar(options: {
   focusTerms?: readonly string[];
-  extraRules?: TraceryGrammar;
-} = {}): TraceryGrammar {
+  extraRules?: BragiGrammar;
+} = {}): BragiGrammar {
   const lexicon = getDefaultYggdrasilLexicon();
   const allSynsets = lexicon.listSynsets().filter((s) => !s.id.endsWith('.part') && s.status !== 'tbd');
   const posBuckets: Record<LexicalPos, string[]> = {
@@ -587,7 +589,7 @@ export function synthesizeScoredSentence(input: ScoredSentenceInput): ScoredSent
   const lexicon = getDefaultYggdrasilLexicon();
   const seed = input.seed ?? 42;
   const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
-  const textacy = input.promptText?.trim() ? analyzeProseWithTextacy(input.promptText) : undefined;
+  const textacy = input.promptText?.trim() ? analyzeProseWithSaga(input.promptText) : undefined;
   const focalNode = parsed?.document.nodes[0];
   const primaryEnt = textacy?.entities[0];
   const primaryTaxon = textacy?.taxonomicAssertions?.[0];
@@ -887,7 +889,7 @@ export interface MultiSentenceSynthesisResult {
   sentences: string[];
   detectedEntities: Array<{ name: string; sig: string; category: string }>;
   lexicalProfiles: YggdrasilWordProfile[];
-  textacyAnalysis?: TextacyProseAnalysis;
+  textacyAnalysis?: SagaProseAnalysis;
   scoredSentence?: ScoredSentenceResult;
   grammarSymbolsUsed: string[];
 }
@@ -899,7 +901,7 @@ export interface MultiSentenceSynthesisResult {
 export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInput): MultiSentenceSynthesisResult {
   const lexicon = getDefaultYggdrasilLexicon();
   const parsed = input.loreContextText ? parseLoreContext(input.loreContextText) : null;
-  const textacyAnalysis = input.promptText?.trim() ? analyzeProseWithTextacy(input.promptText) : undefined;
+  const textacyAnalysis = input.promptText?.trim() ? analyzeProseWithSaga(input.promptText) : undefined;
   const focalNode = parsed?.document.nodes[0];
 
   const candidateTerms: string[] = [];
@@ -952,14 +954,14 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
     if (!relationDescriptions.includes(desc)) relationDescriptions.push(desc);
   }
 
-  const grammar = buildYggdrasilTraceryGrammar({
+  const grammar = buildYggdrasilBragiGrammar({
     focusTerms: lexicalProfiles.map((p) => p.lemma),
   });
   const seed = input.seed ?? 42;
   const sentences: string[] = [];
   const used = new Set<string>();
 
-  const s1 = expandTraceryGrammar(grammar, 'idea_identity', seed, {
+  const s1 = expandBragiGrammar(grammar, 'idea_identity', seed, {
     focus_term: focusLabel,
     focus_sig: focusSig,
     focus_category: focusCat,
@@ -971,7 +973,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
 
   if (meronymStr || relationDescriptions.length > 0) {
     if (meronymStr) {
-      const s2 = expandTraceryGrammar(grammar, 'idea_parts', `${seed}-parts`, {
+      const s2 = expandBragiGrammar(grammar, 'idea_parts', `${seed}-parts`, {
         focus_term: focusLabel,
         focus_meronyms: meronymStr,
       });
@@ -979,7 +981,7 @@ export function synthesizeMultiSentenceResponse(input: MultiSentenceSynthesisInp
       s2.usedSymbols.forEach((sym) => used.add(sym));
     }
     if (relationDescriptions.length > 0) {
-      const s3 = expandTraceryGrammar(grammar, 'idea_relation', `${seed}-rel`, {
+      const s3 = expandBragiGrammar(grammar, 'idea_relation', `${seed}-rel`, {
         relation_chain: relationDescriptions.join('; '),
       });
       sentences.push(s3.text);
@@ -1172,7 +1174,7 @@ export interface SynthesizeCuriosityQuestionResult {
   usedSymbols: string[];
 }
 
-export const CURIOSITY_QUESTION_GRAMMAR: TraceryGrammar = {
+export const CURIOSITY_QUESTION_GRAMMAR: BragiGrammar = {
   missing_field_linked: [
     'Regarding #field_label#, how does #card_title# relate to #related_title# (#relation_phrase#)#condition_clause#?',
     'What #field_label# explains how #card_title# interacts with #related_title# (#relation_phrase#)#condition_clause#?',
@@ -1196,7 +1198,7 @@ export const CURIOSITY_QUESTION_GRAMMAR: TraceryGrammar = {
   ],
 };
 
-function sanitizeTracerySlot(raw: string, maxLen = 80): string {
+function sanitizeBragiSlot(raw: string, maxLen = 80): string {
   return String(raw ?? '')
     .replace(/[#\[\]]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1308,7 +1310,7 @@ export function synthesizeCuriosityQuestion(
   });
 
   const card = input.card;
-  const cardTitle = sanitizeTracerySlot(card?.title ?? '', 72);
+  const cardTitle = sanitizeBragiSlot(card?.title ?? '', 72);
   if (!card || !card.nuid || !cardTitle) {
     return fallbackResult('unconnected');
   }
@@ -1321,7 +1323,7 @@ export function synthesizeCuriosityQuestion(
 
   if (input.relatedCard) {
     const check = checkCuriosityCardConnectivity(card, input.relatedCard, links);
-    if (!check.connected || !sanitizeTracerySlot(input.relatedCard.title ?? '', 72)) {
+    if (!check.connected || !sanitizeBragiSlot(input.relatedCard.title ?? '', 72)) {
       return fallbackResult('unconnected');
     }
     chosenNeighbor = input.relatedCard;
@@ -1342,7 +1344,7 @@ export function synthesizeCuriosityQuestion(
     }
     for (const [nuid, link] of directNeighbors.entries()) {
       const cand = candByNuid.get(nuid);
-      if (!cand || !sanitizeTracerySlot(cand.title ?? '', 72)) continue;
+      if (!cand || !sanitizeBragiSlot(cand.title ?? '', 72)) continue;
       matches.push({
         cand,
         check: {
@@ -1357,7 +1359,7 @@ export function synthesizeCuriosityQuestion(
     if (matches.length === 0) {
       for (const cand of input.candidateCards) {
         if (!cand || cand.nuid === card.nuid) continue;
-        if (!sanitizeTracerySlot(cand.title ?? '', 72)) continue;
+        if (!sanitizeBragiSlot(cand.title ?? '', 72)) continue;
         if (cardMentionsTitle(card, cand.title) || cardMentionsTitle(cand, card.title)) {
           matches.push({
             cand,
@@ -1383,16 +1385,16 @@ export function synthesizeCuriosityQuestion(
     }
   }
 
-  const rawCond = sanitizeTracerySlot(input.condition ?? '', 72);
+  const rawCond = sanitizeBragiSlot(input.condition ?? '', 72);
   const conditionClause = rawCond
     ? ` when ${rawCond.replace(/^(?:when|under|during|given)\s+/i, '').trim()}`
     : '';
-  const fieldLabel = sanitizeTracerySlot(input.gap?.fieldLabel || input.gap?.fieldKey || 'mechanism', 48) || 'mechanism';
-  const targetRef = sanitizeTracerySlot(input.gap?.targetRef || '', 72);
+  const fieldLabel = sanitizeBragiSlot(input.gap?.fieldLabel || input.gap?.fieldKey || 'mechanism', 48) || 'mechanism';
+  const targetRef = sanitizeBragiSlot(input.gap?.targetRef || '', 72);
 
   if (chosenNeighbor && chosenCheck) {
-    const relatedTitle = sanitizeTracerySlot(chosenNeighbor.title, 72);
-    const relationPhrase = sanitizeTracerySlot(chosenCheck.relationVerb || 'connects to', 40) || 'connects to';
+    const relatedTitle = sanitizeBragiSlot(chosenNeighbor.title, 72);
+    const relationPhrase = sanitizeBragiSlot(chosenCheck.relationVerb || 'connects to', 40) || 'connects to';
     const gapKind = input.gap?.kind ?? 'missing_sig_field';
     const ruleKey =
       gapKind === 'unlinked_mention' && targetRef
@@ -1403,7 +1405,7 @@ export function synthesizeCuriosityQuestion(
             ? 'relation_gap_linked'
             : 'missing_field_linked';
 
-    const expanded = expandTraceryGrammar(CURIOSITY_QUESTION_GRAMMAR, ruleKey, seed, {
+    const expanded = expandBragiGrammar(CURIOSITY_QUESTION_GRAMMAR, ruleKey, seed, {
       card_title: cardTitle,
       related_title: relatedTitle,
       target_ref: targetRef || relatedTitle,
@@ -1430,7 +1432,7 @@ export function synthesizeCuriosityQuestion(
   }
 
   if (input.gap?.kind === 'unlinked_mention' && targetRef && cardMentionsTitle(card, targetRef)) {
-    const expanded = expandTraceryGrammar(CURIOSITY_QUESTION_GRAMMAR, 'unlinked_mention_direct', seed, {
+    const expanded = expandBragiGrammar(CURIOSITY_QUESTION_GRAMMAR, 'unlinked_mention_direct', seed, {
       card_title: cardTitle,
       target_ref: targetRef,
       condition_clause: conditionClause,
@@ -1473,7 +1475,7 @@ export interface RealizedEvidenceResult {
   usedSymbols: string[];
 }
 
-export const EVIDENCE_REALIZATION_GRAMMAR: TraceryGrammar = {
+export const EVIDENCE_REALIZATION_GRAMMAR: BragiGrammar = {
   analytical: [
     'Grounded evidence (#packet_hash#): #facts_clause##spans_clause##hypotheses_clause##gaps_clause#',
   ],
@@ -1598,7 +1600,7 @@ export function realizeEvidencePacket(
 
   // Substitute grounded literal clauses AFTER Tracery expansion so [S:...], [F1], [TBD],
   // and untrusted prose never get interpreted as Tracery [var:val] actions or #rule# calls.
-  const expanded = expandTraceryGrammar(
+  const expanded = expandBragiGrammar(
     EVIDENCE_REALIZATION_GRAMMAR,
     register,
     options.seed ?? packet.packetHash,

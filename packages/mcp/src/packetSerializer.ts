@@ -3,9 +3,9 @@
 // @intent: Single shared serializer for MCP read/context tools emitting valid, byte-identically round-trippable @RUNE_CONTEXT 1 packets with @PACKET_META and @PACKET_PAYLOAD under a hard tokensOut <= maxTokens and chars <= maxTokens * 4 budget.
 
 import {
-  PROPOSAL_SHADOW_SIDECAR_FILENAME,
-  loadProposalShadowSidecar,
-  saveProposalShadowSidecar,
+  FENSALIR_SHADOW_SIDECAR_FILENAME,
+  loadFensalirShadowSidecar,
+  saveFensalirShadowSidecar,
 } from '@workspace/core-store-json';
 import {
   LORE_CONTEXT_VERSION,
@@ -106,7 +106,7 @@ export function hydrateSessionShadowProposals(
   const state = getSessionPacketState(session);
   if (!state.shadowHydrated && shadowQueuePath) {
     state.shadowHydrated = true;
-    const loaded = loadProposalShadowSidecar(shadowQueuePath);
+    const loaded = loadFensalirShadowSidecar(shadowQueuePath);
     if (loaded && loaded.entries.length > 0) {
       state.shadowProposals = [...loaded.entries].slice(-MAX_SHADOW_PROPOSALS);
     }
@@ -1347,7 +1347,7 @@ export function evaluateAndStageProposal(
         status: 'rejected',
         stagedInShadow: false,
         stagingPersistence: canPersistDisk ? 'disk_shadow_sidecar' : 'session_memory_only',
-        ...(canPersistDisk ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+        ...(canPersistDisk ? { stagingFile: FENSALIR_SHADOW_SIDECAR_FILENAME } : {}),
         queuedCount: state.shadowProposals.length,
         commitOpsCount: 0,
         rejectReasons: reasons,
@@ -1453,7 +1453,7 @@ export function evaluateAndStageProposal(
       status: 'rejected',
       stagedInShadow: false,
       stagingPersistence: canPersistDisk ? 'disk_shadow_sidecar' : 'session_memory_only',
-      ...(canPersistDisk ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+      ...(canPersistDisk ? { stagingFile: FENSALIR_SHADOW_SIDECAR_FILENAME } : {}),
       queuedCount: state.shadowProposals.length,
       commitOpsCount: 0,
       rejectReasons,
@@ -1557,7 +1557,7 @@ export function evaluateAndStageProposal(
   let stagingPersistence: 'disk_shadow_sidecar' | 'session_memory_only' = 'session_memory_only';
   if (canPersistDisk && opts.shadowQueuePath) {
     try {
-      saveProposalShadowSidecar(opts.shadowQueuePath, state.shadowProposals);
+      saveFensalirShadowSidecar(opts.shadowQueuePath, state.shadowProposals);
       stagingPersistence = 'disk_shadow_sidecar';
     } catch {
       stagingPersistence = 'session_memory_only';
@@ -1575,7 +1575,7 @@ export function evaluateAndStageProposal(
     targetScope,
   };
   const persistenceLabel = stagingPersistence === 'disk_shadow_sidecar'
-    ? `disk_shadow_sidecar (${PROPOSAL_SHADOW_SIDECAR_FILENAME}, cap ${MAX_SHADOW_PROPOSALS})`
+    ? `disk_shadow_sidecar (${FENSALIR_SHADOW_SIDECAR_FILENAME}, cap ${MAX_SHADOW_PROPOSALS})`
     : `session-memory shadowBlock (cap ${MAX_SHADOW_PROPOSALS})`;
   const shadowBlock: LoreShadowBlock = {
     purpose: 'proposal_staging',
@@ -1617,7 +1617,7 @@ export function evaluateAndStageProposal(
     status,
     stagedInShadow: true,
     stagingPersistence,
-    ...(stagingPersistence === 'disk_shadow_sidecar' ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+    ...(stagingPersistence === 'disk_shadow_sidecar' ? { stagingFile: FENSALIR_SHADOW_SIDECAR_FILENAME } : {}),
     queuedCount: state.shadowProposals.length,
     commitOpsCount: 0,
     rejectReasons: [],
@@ -1700,7 +1700,7 @@ export function listStagedProposals(
       queuedCount: 0,
       restricted: true,
       stagingPersistence,
-      ...(opts.shadowQueuePath ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+      ...(opts.shadowQueuePath ? { stagingFile: FENSALIR_SHADOW_SIDECAR_FILENAME } : {}),
     };
   }
 
@@ -1743,7 +1743,7 @@ export function listStagedProposals(
     proposals: visibleProposals,
     queuedCount: visibleProposals.length,
     stagingPersistence,
-    ...(opts.shadowQueuePath ? { stagingFile: PROPOSAL_SHADOW_SIDECAR_FILENAME } : {}),
+    ...(opts.shadowQueuePath ? { stagingFile: FENSALIR_SHADOW_SIDECAR_FILENAME } : {}),
   };
 }
 

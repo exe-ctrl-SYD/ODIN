@@ -63,7 +63,7 @@ import {
   type WorkingDeskVisibility,
 } from '@workspace/core';
 import {
-  compileTrivetQueryWithTemplateEar,
+  compileTyrQueryWithTemplateEar,
   extractNormalizedSourceHost,
   resolveQuarantinedSourceTier,
 } from '@workspace/linguistics';
@@ -76,15 +76,15 @@ import {
 } from '../headlessSession';
 import { getWorldAdjacencyIndex } from './pantheonTools';
 import { isCodeStructureCard } from '../idleSleep';
-import { isReflexEarMatch, isReflexMouthFailure } from '../reflexEngine';
+import { isSleipnirEarMatch, isSleipnirMouthFailure } from '../sleipnirReflex';
 import { runEpistemicTopographyScout } from '../valkyrieDiamonds';
 import {
   isProposalVerifyFailure,
-  runInvertedBlackboardSolve,
+  runGladsheimBlackboardSolve,
   runNeuroCognitiveProposalVerify,
   runTbdFrontierScout,
   runValkyrieSelfEvolutionPass,
-} from '../invertedTransducer';
+} from '../gladsheimBlackboard';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import { isGjallarhornAmbiguous, soundGjallarhornPlan } from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -236,7 +236,7 @@ export function buildHlidskjalfUiSnapshot(
   };
 }
 
-export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToolDefinition[] {
+export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolDefinition[] {
   const sharedBdi = new BdiAgentRuntime();
   let lastSleepChangeCursor: number | null = null;
 
@@ -337,7 +337,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
 
       if (args.action === 'blackboard_solve') {
-        const res = runInvertedBlackboardSolve(session, {
+        const res = runGladsheimBlackboardSolve(session, {
           query: String(args.queryTarget ?? ''),
           maxTokens: 1200,
           observer: eff.observer,
@@ -537,7 +537,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           if (!prev || score > prev.relScore) relevantMap.set(c.nuid, { card: c, relScore: score });
         };
 
-        for (const hit of session.getSemanticIndex().search(question, 24)) {
+        for (const hit of session.getGeriFrekiIndex().search(question, 24)) {
           const c = session.findVisibleCardByRef(hit.nuid, eff.observer, eff.role);
           addRelevant(c, hit.scoreMilli);
         }
@@ -572,7 +572,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           .slice(0, 24)
           .map((x) => x.card);
 
-        const ear = compileTrivetQueryWithTemplateEar(
+        const ear = compileTyrQueryWithTemplateEar(
           question,
           rankedCards.map((c) => c.title),
         );
@@ -1686,7 +1686,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
         // Surface real visible vault Lids & associative links matching queryTokens
         const qStr = rawTokens.join(' ');
-        const hits = session.getSemanticIndex().search(qStr, args.topK ?? 8);
+        const hits = session.getGeriFrekiIndex().search(qStr, args.topK ?? 8);
         const adj = getWorldAdjacencyIndex(world);
         const recalledLids: Array<{ nuid: string; title: string; category: string; scoreMilli: number; summary: string; edges: string[] }> = [];
         for (const h of hits) {
@@ -2054,7 +2054,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (args.action === 'weaning_gauge') {
         const snap = session.crucible.getSovereigntySnapshot();
-        const reflexMetrics = session.getReflexRegistry?.()?.getMetrics() ?? null;
+        const reflexMetrics = session.getSleipnirRegistry?.()?.getMetrics() ?? null;
         const reflexSuffix = reflexMetrics
           ? ` reflexes=${reflexMetrics.activeRuleCount} hits=${reflexMetrics.reflexParseHits + reflexMetrics.reflexRealizeHits} tokensSaved=~${reflexMetrics.estimatedLlmTokensSaved}`
           : '';
@@ -2070,14 +2070,14 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
 
       if (args.action === 'reflex_run') {
-        const registry = session.getReflexRegistry?.();
+        const registry = session.getSleipnirRegistry?.();
         if (!registry) {
           return makeToolResult('Reflex registry unavailable in this session.', { ok: false, error: 'reflex_unavailable' }, true);
         }
         if (args.bindings) {
           const ruleId = String(args.conceptId ?? '').trim();
           const out = registry.realizeMouth(ruleId, args.bindings);
-          if (!isReflexMouthFailure(out)) {
+          if (!isSleipnirMouthFailure(out)) {
             session.crucible.recordStep({
               tool: 'odin_crucible',
               action: 'reflex_run',
@@ -2104,7 +2104,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         }
         if (args.inputText !== undefined) {
           const ear = registry.matchEar(args.inputText);
-          if (isReflexEarMatch(ear)) {
+          if (isSleipnirEarMatch(ear)) {
             session.crucible.recordStep({
               tool: 'odin_crucible',
               action: 'reflex_run',
@@ -2148,7 +2148,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       }
 
       if (args.action === 'reflex_mine') {
-        const registry = session.getReflexRegistry?.();
+        const registry = session.getSleipnirRegistry?.();
         if (!registry) {
           return makeToolResult('Reflex registry unavailable in this session.', { ok: false, error: 'reflex_unavailable' }, true);
         }
@@ -2378,7 +2378,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           } else {
             clearStagedSleep(session);
           }
-          const flushed = session.crucible.flushToRefineryV2(world);
+          const flushed = session.crucible.flushToSindriRefinery(world);
           session.persistVault();
           rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
 
@@ -2420,7 +2420,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         return makeToolResult(syncOut.text, syncOut.data);
       }
 
-      const flushed = session.crucible.flushToRefineryV2(world);
+      const flushed = session.crucible.flushToSindriRefinery(world);
       rpcCtx.notifyResourceUpdated('odin://crucible/sovereignty');
       return makeToolResult(
         flushed.optedOut
@@ -2470,7 +2470,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (args.op === 'set_opt_out') {
         session.crucible.setOptOut(Boolean(args.optOut), Boolean(args.optOut));
       } else if (args.op === 'flush_refinery') {
-        session.crucible.flushToRefineryV2(session.getWorld());
+        session.crucible.flushToSindriRefinery(session.getWorld());
       } else if (args.op === 'purge') {
         session.crucible.purge(args.scope ?? 'staging');
       }

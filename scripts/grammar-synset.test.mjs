@@ -118,7 +118,7 @@ test('2.2 tagSentencePOS and lemmatizeVerb dynamically obey synset additions', (
 });
 
 test('2.2 Textacy has no duplicate hardcoded closed-class Set declarations', () => {
-  const srcPath = path.resolve(process.cwd(), 'packages/linguistics/src/textacyProseEngine.ts');
+  const srcPath = path.resolve(process.cwd(), 'packages/linguistics/src/sagaProseEngine.ts');
   const src = fs.readFileSync(srcPath, 'utf8');
   const forbidden = [
     /\bconst DETERMINERS\s*=\s*new Set\b/,
