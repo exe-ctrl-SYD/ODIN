@@ -1,60 +1,42 @@
-# ODIN (v1.0.0) — Neuro-Cognitive Contextual Language Model Core
+# ODIN
 
-**Author & Copyright:** Sydian — Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).
+[![CI](https://github.com/exe-ctrl-SYD/ODIN/actions/workflows/ci.yml/badge.svg)](https://github.com/exe-ctrl-SYD/ODIN/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**ODIN** is an open-source, CPU-and-RAM-first neuro-symbolic cognitive architecture designed to elevate lightweight local or frontier language models. Instead of forcing a transformer to hold whole documents, graph topology, deterministic math, planning, or access boundaries inside GPU context weights, ODIN keeps canonical memory, provenance, deterministic logic, and multi-hop reasoning inside a pure, data-oriented cognitive engine where the language model serves cleanly as a grounded linguistic and hypothesis transducer.
+**ODIN is a fast, local, deterministic memory and reasoning sidecar for AI agents.** It keeps facts, files, and relationships on your machine so language models can look things up instead of forgetting them, re-reading whole files, or guessing.
 
----
+Coding agents (Cursor, Antigravity, and other MCP clients) and writers can attach ODIN as a sidecar. The language model stays the writer. ODIN stays the memory.
 
-## Core Design & Safety Principles
+## What it actually does
 
-- **Canon outranks model output:** Every asserted fact carries confidence (`0–1000`), provenance (`sourceDoc`, character offsets), epistemic status (`asserted`, `provisional`, `tbd`, `disputed`, `cold`), and full revision history across `FactArena`, `BeliefLedger`, and a hash-chained journal.
-- **Terminal-Release Protocol (`@workspace/swarm`):** Speculative Valkyrie sub-agent branches (**Freya**, **Skuld**, **Sigrún**, **Brynhildr**, **Róta**, **Eir**) are strictly scope-fenced, bounded, and disposable. Workers never persist across sessions or chase open-ended survival rewards; instead, both successes and verified dead-ends distill cleanly onto Core `@SCOPE` lesson records before each branch terminates, keeping only transparent Core memory persistent.
-- **Heimdall Epistemic Boundaries (`Box & Lid`):** Every container enforces downward seal inheritance (`open`, `sealed`, `isolated`, `breached`), field/component clearance filtering, `self:unaware` overrides, and `[TBD]` count masking for unauthorized observers.
-- **Kleene Three-Valued `[TBD]` Logic:** Unknowns propagate explicitly as `[TBD]` superpositions and provenance-tracked placeholders rather than silently collapsing to `0`.
-- **Norn STRIPS / GOAP Consolidation (`sleepCycle.ts` & `sleepGoapPlanner.ts`):** Adaptive multi-job Sleep cycles plan balanced budgets over `ActionRegistry` outcomes so discovery/reclassification never starves duplicate merges to non-destructive cold storage (`FactStatus.COLD`), semantic linking, or belief revision.
-- **Deterministic & Air-Gapped by Default:** SplitMix64 counter-addressed RNG streams, fixed-point integer arithmetic (`x1000`), `96 MB` heap-budgeted core execution, and strict loopback-only (`127.0.0.1` / `localhost` / `::1`) external model connections.
+### For coding agents
 
----
+ODIN maps your repository locally with **Vör**, its AST indexer. **Kvasir** then resolves plain symbol names and file paths to the matching cards. When you change a file, **Gjallarhorn** and `odin_solver` compute the blast radius and pick the targeted test circuits to run. **Muninn** packs the result into compact delta packets so the agent spends fewer tokens on context.
 
-## Architecture (Norse Pantheon & Workspace Packages)
-
-| Subsystem | Path / Package | Role in ODIN |
-|---|---|---|
-| **Odin** | `@workspace/core` | Unified Cognitive Core (`UnifiedCognitiveCore`), `FactArena` SoA table, `BeliefLedger`, hash-chained journal, Unified Cognitive Nodes (`Box & Lid`) |
-| **Heimdall** | `knowledge/huginn/chokePoint.ts`, `NodeBoundaryTable` | Sealed/isolated boundary enforcement, clearance filtering, downward seal inheritance & `[TBD]` masking |
-| **Huginn** | `knowledge/huginn/` | Graph traversal, GraphWalks, incremental `DStarLitePlanner`, Physarum routing, TBD frontier |
-| **Muninn** | `knowledge/muninn/` | Vertical horizon compression, `@LORE_CONTEXT 1` / `@RUNE_CONTEXT` serialization, incremental causal ripples |
-| **Mimir** | `@workspace/core-store-json` | Persistent disk snapshots, hash-chained journal persistence & verified knowledge assimilation |
-| **Norn & RSP** | `intent/norn/`, `sim/rsp/` | F.E.A.R.-style compositional `@ACT` GOAP + HTN leaf repair, STRIPS Sleep planning, Smart Object Affordance Registry, chemical-physics RSP kinetics |
-| **Yggdrasil** | `cognition/yggdrasilLexicalGraph.ts` | Fractal lexical graph, hypernym/meronym inheritance & context-aware entity identity (`nameFold`) |
-| **Ymir** | `cognition/ymirOrgan.ts` | Awakened inner drive & mood FSM proposing sandboxed Rune v5.1 overlays under `ImmutablePromiseBook` brakes |
-| **Valkyries** | `@workspace/swarm` | Scope-fenced disposable speculative branches (Freya, Skuld, Sigrún, Brynhildr, Róta, Eir), durable `@SCOPE` distillation, SFT/DPO trajectory export |
-| **Rune** | `lorescript/` (`Rune`) | Domain-neutral executable symbolic language compiling math DAGs, semantic graphs, `@ACT`, and `@QUERY` |
-| **Gungnir & Edda** | `time/commandBus.ts`, `time/worldRegistry.ts` | Authoritative `@ACT` command execution bus & flat Data-Oriented entity/component pool registry |
-| **Midgard** | `WorldRuntime` & `sim/planetary/` (`MidgardPlanetary`) | Active simulation loop plus opt-in planetary equilibrium, constraint debt, hydraulic erosion, hillshade & rain shadow physics |
-| **Bifröst** | `EventBus` & `cognition/optics.ts` (`BifrostOptics`) | Deterministic pub/sub event backbone plus opt-in Snell refraction & total internal reflection `[BIAS/TIR]` echo-chamber guard |
-| **Ratatoskr** | `core-store-json/src/myceliumNetwork.ts` | Opt-in mycelium shard trust & verification-bandwidth trading with Heimdall-scoped Foundry logging |
-| **Sköll & Hati** | `cognition/behavioralControl.ts` (`SkollHati`) | Opt-in Dual Control `SES`/`SIS` brake, Basson circular activation & refractory cooldown |
-| **Niflheim** | `cognition/relevance/echoStateCooling.ts` | Opt-in fixed `Int32Array` Echo State reservoir cooling foreground relevance heat (`FactArena` non-decay) |
-| **Syn** | `infra/dataJitsuDefense.ts` | Opt-in deterministic ingress sanitizer & threshold guard |
-| **Nótt** | `cognition/sleepCycle.ts` (`Nott`) | Adaptive Sleep Cycle consolidation, immune gate, template mining & non-destructive cold-storage compaction |
-| **Urðarbrunnr** | `core-store-json/src/cartridgeRomVault.ts` (`Urd`) | Seal-sharded immutable binary ROM vault (`public.bin`/`guild.bin`/`secret.bin`), LOD 2 beacons & delta overlays |
-| **Forseti** | `cognition/relevance/` | Opt-in 4-framework mathematical relevance arbiter (`BM25`, `CMI`, `NCD`, `IB`, Pearl `do`-calculus `ACE`) |
-| **Linguistics & Discovery** | `@workspace/linguistics` | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `GeriFrekiIndex`, SplitMix64 Tracery, loopback bridge |
-| **Hlidskjalf** | `apps/observatory` | Local Observatory web UI, HTTP API, and all-systems action telemetry (`odin-sleep-telemetry.jsonl`) |
-
----
-
-## Quickstart
-
-Requires **Node.js >= 20.19.0**.
+Index this repository, including tests:
 
 ```bash
-# 1. Install dependencies
-npm install
+npm run index:self -- --include-tests
+```
 
-# 2. Build packages in dependency order
+### For writers and worldbuilders
+
+ODIN tracks canon, timelines, and relationships as a living graph. **Heimdall** enforces hard secrecy boundaries, so players and assistants only see what they are allowed to see. Hidden spoilers stay behind sealed lids.
+
+### Deterministic and lightweight
+
+The core engine is pure, local, and deterministic. It runs under a strict **96 MB** Node heap cap, is checked by `purity-guard`, and is tested for byte-identical results under both `LC_ALL=C` and `tr_TR.UTF-8`. The core engine makes zero LLM calls and zero network calls.
+
+## Quick start
+
+Requires **Node.js 20.19+**. Continuous integration runs on Node 22.
+
+```bash
+# 1. Install
+npm ci
+
+# 2. Typecheck and build all 6 packages (96 MB heap)
+npx tsc -b
 npm run build:core
 npm run build:store
 npm run build:play
@@ -62,36 +44,16 @@ npm run build:linguistics
 npm run build:swarm
 npm run build:mcp
 
-# 3. Verify static purity, full TypeScript check, core tests, and full integration suite
-node packages/core/scripts/purity-guard.mjs
-npm run typecheck
-npm run test:core
-npm run test:odin
-
-# 4. (Optional) Start the local Hlidskjalf Observatory server
-npm run dev
+# 3. Index this repo and confirm health
+npm run index:self -- --include-tests
+npm run doctor
 ```
 
-### Benchmark Entrypoints (Run Manually)
+`npm run doctor` should print **HEALTHY**.
 
-```bash
-# 3-pillar synthetic benchmark runner (11-metric Book suite, Coding AI whole-file suite, Writer suite)
-npm run bench:odin -- --suite all
+### Attach an MCP client
 
-# Multi-organ cognitive gauntlet & GraphWalks benchmarks
-npm run bench:gauntlet
-npm run bench:graphwalks
-```
-
----
-
-## MCP Quickstart
-
-Build `@workspace/mcp` on Node `>=20.19.0`, then point your MCP client (`mcpServers`) at `packages/mcp/dist/cli.js`:
-
-```bash
-npm run build:mcp
-```
+Point Cursor (`.cursor/mcp.json`), Antigravity, or any MCP stdio client at the built CLI. Replace the absolute path with your clone. `--no-crucible` keeps training capture off.
 
 ```json
 {
@@ -101,24 +63,91 @@ npm run build:mcp
       "args": [
         "--max-old-space-size=96",
         "--max-semi-space-size=2",
-        "/ABSOLUTE/PATH/TO/ODIN/packages/mcp/dist/cli.js"
+        "/ABSOLUTE/PATH/TO/ODIN/packages/mcp/dist/cli.js",
+        "--no-crucible"
       ],
       "env": {
-        "ODIN_DATA_DIR": "/ABSOLUTE/PATH/TO/ODIN/data",
-        "ODIN_MCP_HEADLESS_ONLY": "1",
-        "ODIN_MCP_PROFILE": "full",
-        "ODIN_MCP_MAX_ROLE": "creator",
-        "ODIN_MCP_READ_ONLY": "0"
+        "ODIN_DATA_DIR": "/ABSOLUTE/PATH/TO/ODIN/data"
       }
     }
   }
 }
 ```
 
-## Documentation & License
+A fuller set of sample configs lives in [`.mcp.json.example`](.mcp.json.example). Agent setup, including HTTP MCP and the REST sidecar, is in [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md).
 
-- [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) — Self-contained agent onboarding guide (Stdio MCP, HTTP MCP, REST v1 facade, and `odin-sidecar` skill).
-- [docs/ODIN_AI_OPERATOR_GUIDE.md](docs/ODIN_AI_OPERATOR_GUIDE.md) — Architecture overview and integration surfaces (Token Loop, MCP, HTTP, CLI).
-- [docs/LORESCRIPT.md](docs/LORESCRIPT.md) — LoreScript syntax, compilers, fixed-point math, `[TBD]` logic, and diagnostics.
-- [docs/LORESCRIPT_AI_CONTRACT.md](docs/LORESCRIPT_AI_CONTRACT.md) — Compact prompt contract for attached local or frontier LMs.
-- **Copyright 2026 Syd.** Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party and fixture attributions.
+### Launch Observatory
+
+```bash
+npm run dev
+```
+
+Then open [http://127.0.0.1:3100/](http://127.0.0.1:3100/). Observatory (**Hlidskjalf**) is the local web UI for the vault, graph, and diagnostics.
+
+## The Pantheon
+
+ODIN names its organs after the Norse pantheon. The live map is `PANTHEON_MANIFEST` in [`packages/core/src/pantheon.ts`](packages/core/src/pantheon.ts): **37 live** organs and **4 opt-in**.
+
+<details>
+<summary>Plain-English map of every live and opt-in organ</summary>
+
+| Organ | Status | What it does |
+|---|---|---|
+| **Odin** | live | Central orchestrator and long-term canon memory |
+| **Huginn** | live | Graph walks and exact symbolic retrieval |
+| **Muninn** | live | Compact context packets and memory compilation |
+| **Norn** | live | Planning, drives, and reusable task cartridges |
+| **Yggdrasil** | live | Lexical taxonomy and concept inheritance |
+| **Mimir** | live | Persistent disk snapshots and verified knowledge |
+| **Gungnir** | live | Authoritative command execution |
+| **Bifrost** | live | Deterministic event backbone |
+| **Bifröst (Optics)** | live | Echo-chamber guard for refracted signals |
+| **Midgard** | live | Active simulation loop |
+| **Midgard (Planetary)** | opt-in | Planetary physics: erosion, hillshade, rain shadow |
+| **Edda** | live | Entity and component registry |
+| **Heimdall** | live | Secrecy boundaries, clearance, and sealed lids |
+| **Hlidskjalf** | opt-in | Local Observatory UI |
+| **Valkyries** | live | Disposable speculative branch workers |
+| **Rune** | live | Executable symbolic language (LoreScript) |
+| **Ymir** | live | Inner drive and sandboxed overlay proposals |
+| **Snotra** | live | Situation recall, clue evidence, and GAR loop |
+| **Iðunn** | live | Attention, equilibrium, and habit calibration |
+| **Ratatoskr** | opt-in | Shard trust and verification-bandwidth trading |
+| **Sköll & Hati** | live | Pursuit and restraint brakes |
+| **Niflheim** | live | Relevance cooling for foreground heat |
+| **Syn** | live | Ingress sanitizer and threshold guard |
+| **Nótt** | live | Sleep-cycle consolidation and cold storage |
+| **Urðarbrunnr** | live | Seal-sharded immutable ROM vault |
+| **Forseti** | live | Mathematical relevance arbiter |
+| **Kvasir** | live | Resolves human names and file paths to cards |
+| **Gjallarhorn** | live | Change blast radius, test circuits, and receipts |
+| **Helheim** | live | Demand paging for cold vault neighborhoods |
+| **Bragi** | live | Deterministic grounded prose realization |
+| **Vör** | live | AST codebase symbol indexer |
+| **Sága** | live | Prose analysis and compound concept synthesis |
+| **Gladsheim** | live | Blackboard solver with hybrid relevance |
+| **Sleipnir** | live | Reflex mining and fast Ear/Mouth path |
+| **Sindri** | opt-in | Training capture and verified trajectory export |
+| **Vár** | live | Vault integrity and workspace readiness checks |
+| **Geri & Freki** | live | Quantized semantic similarity search |
+| **Víðarr** | live | Zero-LLM weaning loop and savings gauge |
+| **Týr** | live | Verification, investigation, and deterministic fuzzing |
+| **Óðrerir** | live | Off-RAM store for large card bodies |
+| **Fensalir** | live | Staging veil for non-canon proposals |
+
+</details>
+
+## Deep docs
+
+- [`docs/README.md`](docs/README.md) — which document an attached AI should load
+- [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) — clone, build, MCP, HTTP, and REST setup
+- [`docs/ODIN_AI_OPERATOR_GUIDE.md`](docs/ODIN_AI_OPERATOR_GUIDE.md) — operator map of organs and interfaces
+- [`docs/ODIN_TECHNICAL_REPORT.md`](docs/ODIN_TECHNICAL_REPORT.md) — architecture specification
+- [`docs/LORESCRIPT.md`](docs/LORESCRIPT.md) — LoreScript language reference
+- [`docs/LORESCRIPT_AI_CONTRACT.md`](docs/LORESCRIPT_AI_CONTRACT.md) — compact prompt contract for attached models
+- [`docs/TEST_GATE_MANIFEST.md`](docs/TEST_GATE_MANIFEST.md) — frozen and extended test gates
+- [`NOTICE`](NOTICE) — copyright and third-party attributions
+
+## License
+
+Copyright 2026 Sydian. Licensed under the [Apache License, Version 2.0](LICENSE).
