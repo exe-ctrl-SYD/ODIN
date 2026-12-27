@@ -7,6 +7,7 @@ import {
   createInfluenceFieldSet,
   diffuseChannel,
   filterCardForObserver,
+  huginnNavigator,
   isColdStorageCard,
   nextBestClue,
   seedChannel,
@@ -15,6 +16,9 @@ import {
   type CoreCardRecord,
   type CoreWorldState,
   type CsrGraph,
+  type DStarLitePlanner,
+  type HuginnPathEdge,
+  type HuginnPathNode,
   type ReadObserverContext,
 } from '@workspace/core';
 import {
@@ -113,6 +117,45 @@ export interface BreakerTriageSuggestion {
   readonly bitsGainMilli: number;
 }
 
+export interface GjallarhornProofChain {
+  readonly circuitId: string;
+  readonly fromPath: string;
+  readonly toTestFile: string;
+  readonly hops: number;
+  readonly totalCostMilli: number;
+  readonly chain: readonly string[];
+  readonly bottlenecks: readonly string[];
+}
+
+export interface GjallarhornHuginnReport {
+  readonly proofChains: readonly GjallarhornProofChain[];
+  readonly physarumVeins: number;
+  readonly physarumBrittleEdges: number;
+  readonly physarumCohesionMilli: number;
+  readonly dstarCacheHits: number;
+  readonly dstarIncrementalExpansions: number;
+  readonly dstarReroutedCount: number;
+}
+
+export interface GjallarhornEdgeUpdate {
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly isBlocked: boolean;
+  readonly newWeight?: number;
+}
+
+export interface GjallarhornRouteCache {
+  readonly sessions: Map<string, DStarLitePlanner>;
+  readonly edgeIdByEndpoints: Map<string, string>;
+}
+
+export function createGjallarhornRouteCache(): GjallarhornRouteCache {
+  return {
+    sessions: new Map<string, DStarLitePlanner>(),
+    edgeIdByEndpoints: new Map<string, string>(),
+  };
+}
+
 export interface BreakerPlanSuccess {
   readonly ok: true;
   readonly mode: 'PARTIAL_CIRCUITS' | 'MAIN_BUS_ESCALATION' | 'NO_CHANGES';
@@ -132,6 +175,7 @@ export interface BreakerPlanSuccess {
   readonly coverage: BreakerCoverage;
   readonly hubThresholdPct: number;
   readonly triage: readonly BreakerTriageSuggestion[];
+  readonly huginn: GjallarhornHuginnReport;
   readonly lotoFooter: string;
   readonly receipt: string;
 }
@@ -168,6 +212,8 @@ export interface PlanBreakerBoardOptions {
   readonly manifest?: BreakerManifest;
   readonly hubThresholdPct?: number;
   readonly limit?: number;
+  readonly routeCache?: GjallarhornRouteCache;
+  readonly edgeUpdates?: readonly GjallarhornEdgeUpdate[];
 }
 
 export interface FormatBreakerReceiptInput {
@@ -676,6 +722,20 @@ export function formatGjallarhornReceipt(input: FormatBreakerReceiptInput): stri
     );
   }
 
+  const h = plan.huginn;
+  if (h && (h.proofChains.length > 0 || h.physarumCohesionMilli > 0)) {
+    const top = h.proofChains[0];
+    if (top) {
+      lines.push(
+        `HUGINN: A* top=${top.circuitId}(${top.hops}h) | Physarum veins=${h.physarumVeins} cohesion=${h.physarumCohesionMilli}m | D* hits=${h.dstarCacheHits} exp=${h.dstarIncrementalExpansions}`,
+      );
+    } else {
+      lines.push(
+        `HUGINN: Physarum veins=${h.physarumVeins} cohesion=${h.physarumCohesionMilli}m | D* hits=${h.dstarCacheHits}`,
+      );
+    }
+  }
+
   const footer =
     masterExecuted && masterPassed ? LOTO_VERIFIED_FOOTER : LOTO_STALE_FOOTER;
   lines.push(footer);
@@ -844,9 +904,254 @@ export function soundGjallarhornPlan(
       ? 'NO_CHANGES'
       : 'PARTIAL_CIRCUITS';
 
-  const selectedCircuits = escalatedToMaster
+  const baseSelectedCircuits = escalatedToMaster
     ? graph.allCircuits
     : graph.allCircuits.filter((c) => selectedCircuitIds.has(c.id));
+
+  // --- Huginn Deep-Trace: Physarum Slime Mold arteries + A* proof chains + D* Lite incremental cache ---
+  const MAX_PHYSARUM_EDGES = 600;
+  const hNodes = new Map<string, HuginnPathNode>();
+  const hModDegree = new Map<string, number>();
+  const modPairKey = (a: string, b: string): string => (compareCodeUnit(a, b) <= 0 ? `${a}|${b}` : `${b}|${a}`);
+  const hEdgeMap = new Map<string, HuginnPathEdge>();
+
+  const testModNuids = new Set(graph.testModCards.map((c) => c.nuid));
+  const testModByPath = new Map<string, CoreCardRecord>();
+  for (const tCard of graph.testModCards) {
+    const fp = readCardFilePath(tCard);
+    if (fp) testModByPath.set(fp, tCard);
+  }
+
+  for (const link of world.links) {
+    if (link.isSecret && obsCtx.role !== 'creator') continue;
+    if (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of') continue;
+    const ownerA = graph.owningModByNuid.get(link.sourceNuid);
+    const ownerB = graph.owningModByNuid.get(link.targetNuid);
+    if (!ownerA || !ownerB || ownerA.nuid === ownerB.nuid) continue;
+    const key = modPairKey(ownerA.nuid, ownerB.nuid);
+    if (hEdgeMap.has(key)) continue;
+    const [src, tgt] = compareCodeUnit(ownerA.nuid, ownerB.nuid) <= 0
+      ? [ownerA.nuid, ownerB.nuid]
+      : [ownerB.nuid, ownerA.nuid];
+    const edgeId = `hg_${key}`;
+    hEdgeMap.set(key, {
+      id: edgeId,
+      source: src,
+      target: tgt,
+      relationshipType: link.relationshipType || 'depends_on',
+      direction: 'bidirectional',
+      baseWeight: link.relationshipType === 'calls' ? 0.8 : 1.0,
+      conductivity: 1.0,
+      prerequisites: [],
+      isBlocked: false,
+    });
+    hModDegree.set(src, (hModDegree.get(src) ?? 0) + 1);
+    hModDegree.set(tgt, (hModDegree.get(tgt) ?? 0) + 1);
+  }
+
+  const allModCards = [...graph.sourceModCards, ...graph.testModCards].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+  for (const mCard of allModCards) {
+    const deg = hModDegree.get(mCard.nuid) ?? 0;
+    const degTag = deg >= 6 ? 'hub-artery' : deg >= 3 ? 'branch-artery' : deg >= 1 ? 'leaf-node' : 'isolated';
+    const tags = [
+      'mod',
+      degTag,
+      ...(deg >= 3 ? ['connected'] : []),
+      ...(testModNuids.has(mCard.nuid) ? ['test-file'] : []),
+      ...(readDynamicReasons(mCard).length > 0 ? ['dynamic-suspect'] : []),
+    ];
+    hNodes.set(mCard.nuid, {
+      id: mCard.nuid,
+      nuid: mCard.nuid,
+      title: readCardFilePath(mCard) || mCard.title,
+      sigType: 'MOD',
+      tags,
+    });
+  }
+
+  const hEdges = Array.from(hEdgeMap.entries())
+    .sort(([a], [b]) => compareCodeUnit(a, b))
+    .map(([, edge]) => edge);
+
+  const physarumEdges = hEdges.slice(0, MAX_PHYSARUM_EDGES);
+  let physarumVeins = 0;
+  let physarumBrittleEdges = 0;
+  let physarumCohesionMilli = 0;
+  if (hNodes.size > 0 && physarumEdges.length > 0) {
+    const pReport = huginnNavigator.computePhysarumConductivities(hNodes, physarumEdges, 10);
+    physarumVeins = pReport.highTrafficVeins.length;
+    physarumBrittleEdges = pReport.brittleEdges.length;
+    physarumCohesionMilli = Math.round(pReport.globalNetworkCohesion * 1000);
+    for (const edge of hEdges) {
+      const cond = pReport.edgeConductivities[edge.id];
+      if (typeof cond === 'number' && Number.isFinite(cond)) {
+        edge.conductivity = cond;
+      }
+    }
+  }
+
+  const routeCache = options.routeCache;
+  if (routeCache) {
+    for (const [key, edge] of hEdgeMap.entries()) {
+      routeCache.edgeIdByEndpoints.set(key, edge.id);
+    }
+  }
+
+  const originMods: CoreCardRecord[] = [];
+  const seenOrigins = new Set<string>();
+  for (const r of resolvedInputs) {
+    const card = graph.cardsByNuid.get(r.nuid);
+    const owner = card ? (graph.owningModByNuid.get(card.nuid) ?? (isModCard(card) ? card : undefined)) : undefined;
+    if (owner && hNodes.has(owner.nuid) && !seenOrigins.has(owner.nuid)) {
+      seenOrigins.add(owner.nuid);
+      originMods.push(owner);
+    }
+  }
+
+  const bestChainByCircuit = new Map<string, GjallarhornProofChain>();
+  let dstarCacheHits = 0;
+  let dstarIncrementalExpansions = 0;
+  let dstarReroutedCount = 0;
+  const maxEvalCircuits = escalatedToMaster ? 8 : 16;
+  const evalCircuits = baseSelectedCircuits.slice(0, maxEvalCircuits);
+
+  const normalizedUpdates = (options.edgeUpdates ?? []).flatMap((upd) => {
+    const modA = graph.modByPath.get(normalizeRepoPath(upd.sourcePath));
+    const modB = graph.modByPath.get(normalizeRepoPath(upd.targetPath));
+    if (!modA || !modB) return [];
+    const key = modPairKey(modA.nuid, modB.nuid);
+    const edgeId = routeCache?.edgeIdByEndpoints.get(key) ?? hEdgeMap.get(key)?.id;
+    if (!edgeId) return [];
+    return [{ edgeId, isBlocked: upd.isBlocked, newWeight: upd.newWeight ?? 1.0 }];
+  });
+
+  for (const origin of originMods) {
+    for (const circuit of evalCircuits) {
+      for (const tf of circuit.testFiles) {
+        const target = testModByPath.get(normalizeRepoPath(tf));
+        if (!target || !hNodes.has(target.nuid)) continue;
+
+        let found = false;
+        let pathNuids: string[] = [];
+        let totalCost = 0;
+        let bottlenecks: string[] = [];
+
+        if (routeCache) {
+          const cacheKey = `${origin.nuid}=>${target.nuid}`;
+          const existingSession = routeCache.sessions.get(cacheKey);
+          if (existingSession) {
+            dstarCacheHits += 1;
+            const prevPath = existingSession.getCurrentPath(0).pathNuids;
+            if (normalizedUpdates.length > 0) {
+              let lastRes = existingSession.getCurrentPath(0);
+              for (const u of normalizedUpdates) {
+                const rep = existingSession.updateEdgeCost(u.edgeId, u.isBlocked, u.newWeight);
+                dstarIncrementalExpansions += rep.nodesExpandedThisRepair;
+                lastRes = rep;
+              }
+              found = lastRes.found;
+              pathNuids = lastRes.pathNuids;
+              totalCost = lastRes.totalCost;
+              bottlenecks = lastRes.causalBottlenecks;
+              if (
+                pathNuids.length !== prevPath.length ||
+                pathNuids.some((id, idx) => id !== prevPath[idx])
+              ) {
+                dstarReroutedCount += 1;
+              }
+            } else {
+              const cur = existingSession.getCurrentPath(0);
+              found = cur.found;
+              pathNuids = cur.pathNuids;
+              totalCost = cur.totalCost;
+              bottlenecks = cur.causalBottlenecks;
+            }
+          } else {
+            const planner = huginnNavigator.createDStarLiteSession(
+              origin.nuid,
+              target.nuid,
+              hNodes,
+              hEdges,
+              { biasPreset: 'direct' },
+            );
+            routeCache.sessions.set(cacheKey, planner);
+            const cur = planner.getCurrentPath();
+            found = cur.found;
+            pathNuids = cur.pathNuids;
+            totalCost = cur.totalCost;
+            bottlenecks = cur.causalBottlenecks;
+          }
+        } else {
+          const astar = huginnNavigator.findLorePath(
+            origin.nuid,
+            target.nuid,
+            hNodes,
+            hEdges,
+            { biasPreset: 'direct' },
+          );
+          found = astar.found;
+          pathNuids = astar.pathNuids;
+          totalCost = astar.totalCost;
+          bottlenecks = astar.causalBottlenecks;
+        }
+
+        if (!found) continue;
+        const hops = Math.max(0, pathNuids.length - 1);
+        const totalCostMilli = Math.round(totalCost * 1000);
+        const chain: GjallarhornProofChain = {
+          circuitId: circuit.id,
+          fromPath: readCardFilePath(origin) || origin.title,
+          toTestFile: tf,
+          hops,
+          totalCostMilli,
+          chain: pathNuids.map((nid) => hNodes.get(nid)?.title ?? nid),
+          bottlenecks: bottlenecks.map((nid) => hNodes.get(nid)?.title ?? nid),
+        };
+        const prev = bestChainByCircuit.get(circuit.id);
+        if (
+          !prev ||
+          chain.totalCostMilli < prev.totalCostMilli ||
+          (chain.totalCostMilli === prev.totalCostMilli && chain.hops < prev.hops) ||
+          (chain.totalCostMilli === prev.totalCostMilli &&
+            chain.hops === prev.hops &&
+            compareCodeUnit(chain.toTestFile, prev.toTestFile) < 0)
+        ) {
+          bestChainByCircuit.set(circuit.id, chain);
+        }
+      }
+    }
+  }
+
+  const proofChains = Array.from(bestChainByCircuit.values()).sort((a, b) => {
+    if (a.totalCostMilli !== b.totalCostMilli) return a.totalCostMilli - b.totalCostMilli;
+    if (a.hops !== b.hops) return a.hops - b.hops;
+    return compareCodeUnit(a.circuitId, b.circuitId);
+  });
+
+  // Fail-fast ordering for partial runs: shortest/cheapest A* proof chain first, never dropping a circuit.
+  const selectedCircuits = escalatedToMaster
+    ? baseSelectedCircuits
+    : [...baseSelectedCircuits].sort((a, b) => {
+        const ca = bestChainByCircuit.get(a.id);
+        const cb = bestChainByCircuit.get(b.id);
+        const costA = ca ? ca.totalCostMilli : Number.MAX_SAFE_INTEGER;
+        const costB = cb ? cb.totalCostMilli : Number.MAX_SAFE_INTEGER;
+        if (costA !== costB) return costA - costB;
+        const hopA = ca ? ca.hops : Number.MAX_SAFE_INTEGER;
+        const hopB = cb ? cb.hops : Number.MAX_SAFE_INTEGER;
+        if (hopA !== hopB) return hopA - hopB;
+        return compareCodeUnit(a.id, b.id);
+      });
+
+  const huginn: GjallarhornHuginnReport = {
+    proofChains,
+    physarumVeins,
+    physarumBrittleEdges,
+    physarumCohesionMilli,
+    dstarCacheHits,
+    dstarIncrementalExpansions,
+    dstarReroutedCount,
+  };
 
   const triage = triageFromGraph(
     world,
@@ -869,6 +1174,7 @@ export function soundGjallarhornPlan(
     coverage,
     hubThresholdPct,
     triage,
+    huginn,
     lotoFooter: LOTO_STALE_FOOTER,
     receipt: '',
   };

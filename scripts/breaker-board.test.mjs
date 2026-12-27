@@ -15,6 +15,7 @@ import {
 } from '../packages/core-store-json/dist/index.js';
 import {
   LOTO_STALE_FOOTER,
+  createGjallarhornRouteCache,
   createHeadlessOdinSession,
   createOdinMcpServer,
   soundGjallarhornPlan,
@@ -313,5 +314,61 @@ test('BreakerBoard 6: PR #22 tools/list ceilings remain intact and CLI rejects p
   } finally {
     fs.rmSync(outsideFile, { force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('BreakerBoard 7: Huginn deep-trace (A* proof chains + fail-fast ordering, Physarum arteries, D* Lite incremental cache)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-gjallarhorn-huginn-'));
+  try {
+    // Chain: leaf <- mid <- far ; near.test imports leaf (1 hop), far.test imports far (3 hops)
+    // Plus 5 isolated sibling modules so editing leaf stays strictly below the 30% hub threshold.
+    writeFile(dir, 'src/leaf/leaf.mjs', `export function leafVal(x) { return x + 1; }\n`);
+    writeFile(dir, 'src/mid/mid.mjs', `import { leafVal } from '../leaf/leaf.mjs';\nexport function midVal(x) { return leafVal(x) * 2; }\n`);
+    writeFile(dir, 'src/far/far.mjs', `import { midVal } from '../mid/mid.mjs';\nexport function farVal(x) { return midVal(x) + 10; }\n`);
+    writeFile(dir, 'src/near/near.test.mjs', `import test from 'node:test';\nimport { leafVal } from '../leaf/leaf.mjs';\ntest('near', () => { leafVal(1); });\n`);
+    writeFile(dir, 'src/far/far.test.mjs', `import test from 'node:test';\nimport { farVal } from './far.mjs';\ntest('far', () => { farVal(1); });\n`);
+    for (let i = 1; i <= 5; i += 1) {
+      writeFile(dir, `src/iso${i}/iso${i}.mjs`, `export function iso${i}() { return ${i}; }\n`);
+      writeFile(dir, `src/iso${i}/iso${i}.test.mjs`, `import test from 'node:test';\nimport { iso${i} } from './iso${i}.mjs';\ntest('iso${i}', () => { iso${i}(); });\n`);
+    }
+
+    const ast = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: true });
+    const world = ast.engine.store.getWorld('default');
+    const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
+    const routeCache = createGjallarhornRouteCache();
+
+    // First run populates D* Lite sessions, Physarum conductivities, and A* proof chains
+    const plan1 = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['src/leaf/leaf.mjs'],
+      routeCache,
+      hubThresholdPct: 45,
+    });
+    assert.equal(plan1.escalatedToMaster, false, `Unexpected escalation: ${plan1.reasons.join(', ')}`);
+    const circuitOrder = plan1.selectedCircuits.map((c) => c.id);
+    const nearIdx = circuitOrder.indexOf('src:near');
+    const farIdx = circuitOrder.indexOf('src:far');
+    assert.ok(nearIdx >= 0 && farIdx >= 0, `Expected both src:near and src:far in ${circuitOrder.join(',')}`);
+    assert.ok(nearIdx < farIdx, `Expected fail-fast A* order src:near before src:far, got ${circuitOrder.join(',')}`);
+
+    const nearChain = plan1.huginn.proofChains.find((p) => p.circuitId === 'src:near');
+    const farChain = plan1.huginn.proofChains.find((p) => p.circuitId === 'src:far');
+    assert.ok(nearChain && farChain, 'Expected A* proof chains for src:near and src:far');
+    assert.ok(nearChain.hops < farChain.hops, `Expected near hops (${nearChain.hops}) < far hops (${farChain.hops})`);
+    assert.ok(nearChain.chain.length >= 2);
+    assert.ok(plan1.huginn.physarumCohesionMilli > 0);
+    assert.ok(plan1.receipt.includes('HUGINN: A*'));
+
+    // Second run reuses warm D* Lite cache and repairs an edge weight incrementally
+    const plan2 = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['src/leaf/leaf.mjs'],
+      routeCache,
+      hubThresholdPct: 45,
+      edgeUpdates: [{ sourcePath: 'src/mid/mid.mjs', targetPath: 'src/leaf/leaf.mjs', isBlocked: false, newWeight: 4.0 }],
+    });
+    assert.ok(plan2.huginn.dstarCacheHits >= 2, `Expected D* cache hits >= 2, got ${plan2.huginn.dstarCacheHits}`);
+    assert.ok(plan2.huginn.dstarIncrementalExpansions >= 0);
+    assert.ok(plan2.receipt.includes('D* hits='));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
