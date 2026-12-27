@@ -126,16 +126,33 @@ function parseCompactFailures(rawOutput) {
   for (let i = 0; i < lines.length && failures.length < 3; i += 1) {
     const line = lines[i].trim();
     if (!line) continue;
+    const tapFail = /^not ok \d+\b/.test(line);
     const isFailHeader =
       line.startsWith('✖ ') ||
       line.startsWith('FAIL ') ||
       /^test at /.test(line) ||
-      /^AssertionError/.test(line);
+      /^AssertionError/.test(line) ||
+      tapFail;
     if (!isFailHeader) continue;
 
     let location = 'test';
     let summary = line.replace(/^[✖\s]+/, '').slice(0, 140);
-    if (/^test at /.test(line)) {
+    if (tapFail) {
+      summary = line.replace(/^not ok \d+\s*-?\s*/, '').slice(0, 140) || line.slice(0, 140);
+      for (let j = i + 1; j < lines.length && j <= i + 24; j += 1) {
+        const look = lines[j].trim();
+        if (!look) continue;
+        if (/^not ok \d+\b/.test(look) || /^# Subtest:/.test(look) || /^1\.\.\d+/.test(look)) break;
+        if (look.startsWith('location:')) {
+          location = look.slice('location:'.length).trim().replace(/^['"]|['"]$/g, '').slice(0, 100);
+        } else if (look === 'error: |-' || look === 'error: |') {
+          const errLine = (lines[j + 1] || '').trim();
+          if (errLine) summary = errLine.slice(0, 140);
+        } else if (look.startsWith('error:') && look !== 'error:') {
+          summary = look.slice('error:'.length).trim().replace(/^['"]|['"]$/g, '').slice(0, 140) || summary;
+        }
+      }
+    } else if (/^test at /.test(line)) {
       location = line.slice('test at '.length).trim().slice(0, 100);
       const next = (lines[i + 1] || '').trim();
       const next2 = (lines[i + 2] || '').trim();
