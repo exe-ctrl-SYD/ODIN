@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Turkish locale
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y locales
+          sudo locale-gen tr_TR.UTF-8
+          locale -a | grep -E 'tr_TR\.(utf8|UTF-8)'
+          LC_ALL=tr_TR.UTF-8 locale charmap | grep -F UTF-8
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc -b
+
+      - name: Build packages
+        run: |
+          npm run build:core
+          npm run build:store
+          npm run build:play
+          npm run build:linguistics
+          npm run build:swarm
+          npm run build:mcp
+
+      - name: Core purity guard
+        run: node packages/core/scripts/purity-guard.mjs
+
+      - name: Core tests
+        run: npm run test:core
+
+      - name: ODIN tests (LC_ALL=C, 96 MB heap)
+        run: LC_ALL=C NODE_OPTIONS="--max-old-space-size=96 --max-semi-space-size=2" npm run test:odin
+
+      - name: ODIN tests (LC_ALL=tr_TR.UTF-8, 96 MB heap)
+        run: LC_ALL=tr_TR.UTF-8 NODE_OPTIONS="--max-old-space-size=96 --max-semi-space-size=2" npm run test:odin
+
+      - name: ODIN extended tests
+        run: npm run test:odin:extended
+
+      - name: Doctor
+        run: npm run doctor
