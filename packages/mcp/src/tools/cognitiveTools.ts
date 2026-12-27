@@ -360,7 +360,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         const lines = [
           `@RUNE_CONTEXT 1\n// Inverted-Transducer Blackboard (resolved=${res.resolved} lmFallback=${res.lmFallbackInvoked} steps=${res.stepsExecuted} canonUnmutated=true)`,
           `// Executed: [${res.executedKsIds.join(' -> ')}]`,
-          `// Registers: $r0=${res.registers.r0.length} $r1=${res.registers.r1.length} $r2=${res.registers.r2.length} $r3=${res.registers.r3.length} sealedSkipped=${res.sealedSkippedCount} estTokensSaved=~${res.estimatedTokensSaved}`,
+          `// Registers: $r0=${res.registers.r0.length} $r1=${res.registers.r1.length} $r2=${res.registers.r2.length} $r3=${res.registers.r3.length} reteRules=${res.reteFiredRules.length} demandPaged=${res.demandPagedCount} sealedSkipped=${res.sealedSkippedCount} estTokensSaved=~${res.estimatedTokensSaved}`,
           ...(res.pointerLockedAnswer
             ? ['// Pointer-Locked Answer:', res.pointerLockedAnswer]
             : res.residualContextPacket

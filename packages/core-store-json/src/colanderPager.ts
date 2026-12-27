@@ -8,6 +8,7 @@ import {
   foldEntityName,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreWorldState,
   type LoreEngineInstance,
 } from '@workspace/core';
 
@@ -263,6 +264,137 @@ export class ColanderPager {
     }
 
     return { restoredNuids, restoredLinkCount };
+  }
+
+  public getColdCardCount(): number {
+    return this.stubs.size;
+  }
+
+  /**
+   * Re-indexes byte-offset stubs from an existing cold JSONL file using bounded 64 KB
+   * Buffer chunks (safe for 96 MB heap and multi-byte UTF-8 / CRLF). Latest row wins.
+   */
+  public hydrateStubsFromDisk(hotNuids?: ReadonlySet<string>): number {
+    this.stubs.clear();
+    if (!fs.existsSync(this.pageFilePath)) {
+      this.writeByteCursor = 0;
+      return 0;
+    }
+    const stat = fs.statSync(this.pageFilePath);
+    const totalSize = stat.size;
+    this.writeByteCursor = totalSize;
+    if (totalSize === 0) return 0;
+
+    const fd = fs.openSync(this.pageFilePath, 'r');
+    const CHUNK = 64 * 1024;
+    const readBuf = Buffer.allocUnsafe(CHUNK);
+    let filePos = 0;
+    let carry: Buffer = Buffer.alloc(0);
+    let carryStartOffset = 0;
+
+    const processLine = (lineBuf: Buffer, byteOffset: number, byteLength: number): void => {
+      if (byteLength <= 0) return;
+      const trimmed = lineBuf.toString('utf8').trim();
+      if (!trimmed) return;
+      try {
+        const parsed = JSON.parse(trimmed) as ColanderColdRow;
+        const card = parsed?.card;
+        if (!card?.nuid) return;
+        if (hotNuids && hotNuids.has(card.nuid)) return;
+        const neighbors = new Set<string>();
+        for (const lnk of parsed.links ?? []) {
+          if (lnk.sourceNuid === card.nuid && lnk.targetNuid !== card.nuid) neighbors.add(lnk.targetNuid);
+          if (lnk.targetNuid === card.nuid && lnk.sourceNuid !== card.nuid) neighbors.add(lnk.sourceNuid);
+        }
+        this.stubs.set(card.nuid, {
+          nuid: card.nuid,
+          title: card.title,
+          titleFold: foldEntityName(card.title),
+          sig: String(card.sig || card.type || 'CPT').toUpperCase(),
+          tags: Array.isArray(card.tags) ? [...card.tags] : [],
+          neighborNuids: Array.from(neighbors).sort(compareCodeUnit),
+          byteOffset,
+          byteLength,
+        });
+      } catch {
+        // skip corrupt trailing/partial JSONL row
+      }
+    };
+
+    try {
+      while (filePos < totalSize) {
+        const toRead = Math.min(CHUNK, totalSize - filePos);
+        const bytesRead = fs.readSync(fd, readBuf, 0, toRead, filePos);
+        if (bytesRead <= 0) break;
+        const slice = readBuf.subarray(0, bytesRead);
+        const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+        let lineStart = 0;
+        let nlIdx = combined.indexOf(0x0a, lineStart);
+        while (nlIdx !== -1) {
+          const lineLen = nlIdx - lineStart + 1;
+          processLine(combined.subarray(lineStart, nlIdx), carryStartOffset + lineStart, lineLen);
+          lineStart = nlIdx + 1;
+          nlIdx = combined.indexOf(0x0a, lineStart);
+        }
+        if (lineStart < combined.length) {
+          carry = Buffer.from(combined.subarray(lineStart));
+          carryStartOffset += lineStart;
+        } else {
+          carry = Buffer.alloc(0);
+          carryStartOffset += combined.length;
+        }
+        filePos += bytesRead;
+      }
+      if (carry.length > 0) {
+        processLine(carry, carryStartOffset, carry.length);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return this.stubs.size;
+  }
+
+  /**
+   * Builds a shallow merged snapshot containing both hot RAM cards/links and cold disk stubs
+   * so `saveWorldVaultToDisk` never loses evicted cards without mutating hot `world.cards`.
+   */
+  public buildLosslessWorldForSave(world: CoreWorldState): CoreWorldState {
+    if (this.stubs.size === 0 || !fs.existsSync(this.pageFilePath)) {
+      return world;
+    }
+    const mergedCards = new Map<string, CoreCardRecord>(world.cards);
+    const mergedLinks: CoreLinkRecord[] = [...world.links];
+    const seenLinkIds = new Set<string>();
+    for (const l of world.links) {
+      seenLinkIds.add(l.id);
+    }
+    const fd = fs.openSync(this.pageFilePath, 'r');
+    try {
+      for (const stub of this.stubs.values()) {
+        try {
+          const buf = Buffer.allocUnsafe(stub.byteLength);
+          fs.readSync(fd, buf, 0, stub.byteLength, stub.byteOffset);
+          const parsed = JSON.parse(buf.toString('utf8').trim()) as ColanderColdRow;
+          if (parsed?.card?.nuid && !mergedCards.has(parsed.card.nuid)) {
+            mergedCards.set(parsed.card.nuid, parsed.card);
+          }
+          for (const lnk of parsed?.links ?? []) {
+            if (!lnk?.id || seenLinkIds.has(lnk.id)) continue;
+            seenLinkIds.add(lnk.id);
+            mergedLinks.push(lnk);
+          }
+        } catch {
+          // skip unreadable cold row
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return {
+      ...world,
+      cards: mergedCards,
+      links: mergedLinks,
+    };
   }
 
   public getStatus(engine: LoreEngineInstance, worldId = 'default'): ColanderStatus {

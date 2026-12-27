@@ -232,14 +232,29 @@ function isVerifiedCanonCard(card: CoreCardRecord | undefined): card is CoreCard
   if ((card.tags ?? []).some((t) => String(t).trim().toLowerCase() === 'cold-storage')) return false;
 
   const status = String(card.fields?.status ?? '').trim().toLowerCase();
-  if (status === 'tbd') return false;
+  if (
+    status === 'tbd' ||
+    status === 'provisional' ||
+    status === 'disputed' ||
+    status === 'rumor' ||
+    status === 'unverified'
+  ) {
+    return false;
+  }
   const rawConf = Number(card.fields?.confidence_milli ?? card.fields?.confidence ?? 0);
   const confMilli = Number.isFinite(rawConf)
     ? rawConf <= 1 && rawConf > 0
       ? Math.round(rawConf * 1000)
       : Math.round(rawConf)
     : 0;
-  if (status !== 'asserted' && confMilli < 750) return false;
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  const isWorkspaceCanonCard =
+    (status === '' || status === 'asserted') &&
+    tags.some((t) => {
+      const low = String(t ?? '').trim().toLowerCase();
+      return low === 'odin-doc' || low === 'ast-ear';
+    });
+  if (status !== 'asserted' && confMilli < 750 && !isWorkspaceCanonCard) return false;
 
   if (typeof card.content === 'string' && hasUnresolvedTbdMarker(card.content)) return false;
   for (const val of Object.values(card.fields ?? {})) {

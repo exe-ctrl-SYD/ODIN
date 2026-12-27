@@ -2,7 +2,10 @@
 // @intent: Orchestrate EpistemicBlackboard ($rN registers, LLM strictly last-resort fallback), HybridScorer (BM25+CMI+NCD+ACE), TbdFrontierMapper, 6-Valkyrie valkyrieDuties + graphStructure + YmirSandbox self-evolution, and Ratatoskr Mycelium shard rebalancing without mutating canon.
 
 import {
+  CognitiveSymbolTable,
   EpistemicBlackboard,
+  FactArena,
+  LeanReteEngine,
   compareCodeUnit,
   deduplicateHorizonByCmi,
   isCardHeimdallBoundaryRestricted,
@@ -19,6 +22,7 @@ import {
   type LoreContextEdge,
   type LoreContextNode,
   type ObserverRole,
+  type ReteRuleDef,
 } from '@workspace/core';
 import {
   ColanderPager,
@@ -163,6 +167,12 @@ export interface InvertedBlackboardResult {
   };
   readonly hybridTopHits: readonly InvertedBlackboardHybridHit[];
   readonly frontierGaps: readonly string[];
+  readonly reteFiredRules: readonly {
+    readonly ruleId: string;
+    readonly entityNuids: readonly string[];
+    readonly salience: number;
+  }[];
+  readonly demandPagedCount: number;
   readonly pointerLockedAnswer: string | null;
   readonly traceryProse: string | null;
   readonly traceryAbstained: boolean;
@@ -211,6 +221,7 @@ export function runInvertedBlackboardSolve(
 
   // Build bounded candidate pool seeded by semantic index + title/summary fallback (non-test preferred)
   const poolMap = new Map<string, CoreCardRecord>();
+  let demandPagedCount = 0;
   const nonTestAccessible = accessibleCards.filter((c) => !isTestStructureCard(c));
   const preferredPool = nonTestAccessible.length > 0 ? nonTestAccessible : accessibleCards;
   if (query.length > 0) {
@@ -246,6 +257,28 @@ export function runInvertedBlackboardSolve(
       }
     }
   }
+  // Transparent Colander demand-paging when hot pool misses cold cards
+  const colander = session.getColanderPager?.();
+  if (query.length > 0 && poolMap.size < 6 && colander && colander.getColdCardCount() > 0) {
+    const paged = colander.pageInFromColander(engine, query, {
+      worldId,
+      maxRestore: 6,
+      includeOneHopNeighbors: false,
+    });
+    for (const nuid of paged.restoredNuids) {
+      const card = world.cards.get(nuid);
+      if (!card || card.deleted || card.nuid === ROOT_ANCHOR_NUID) continue;
+      if (!isCreator && (isCardRestricted(card) || isCardHeimdallBoundaryRestricted(world, card))) {
+        sealedSkippedCount += 1;
+        continue;
+      }
+      accessibleByNuid.set(card.nuid, card);
+      if (!poolMap.has(card.nuid)) {
+        poolMap.set(card.nuid, card);
+        demandPagedCount += 1;
+      }
+    }
+  }
   if (poolMap.size < Math.min(24, preferredPool.length)) {
     const sorted = [...preferredPool].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
     for (const c of sorted) {
@@ -266,6 +299,7 @@ export function runInvertedBlackboardSolve(
   const board = new EpistemicBlackboard();
   let hybridTopHits: InvertedBlackboardHybridHit[] = [];
   let frontierGaps: string[] = [];
+  let reteFiredRules: Array<{ ruleId: string; entityNuids: string[]; salience: number }> = [];
   let pointerLockedAnswer: string | null = null;
   let traceryProse: string | null = null;
   let traceryAbstained = false;
@@ -383,6 +417,104 @@ export function runInvertedBlackboardSolve(
         tick: ctx.tick,
       });
       return { posted: 3, resolved: false, notes: `r1=${neighbors.length} r2=${r2.length} r3=${r3.length}` };
+    },
+  };
+
+  const ksReteDeduce: KnowledgeSourceDef = {
+    id: 'ks:rete_deduce',
+    priority: 75,
+    cost: 2,
+    canActivate: (ctx) =>
+      !ctx.executionCounts.get('ks:rete_deduce') && Boolean(ctx.board.getRegister('$r3')),
+    execute: (ctx) => {
+      const r3 = (ctx.board.getRegister('$r3')?.nodes ?? []).slice(0, MAX_SUBGRAPH_FRONTIER);
+      if (r3.length === 0) return { posted: 0, resolved: false };
+      const symbols = new CognitiveSymbolTable();
+      const arena = new FactArena({ symbols, initialCapacity: Math.max(64, r3.length * 8) });
+      const statusKey = symbols.internKey('status');
+      const sigKey = symbols.internKey('sig');
+      const tbdKey = symbols.internKey('has_tbd');
+      const degKey = symbols.internKey('link_degree');
+      const r3Set = new Set(r3);
+      const degMap = new Map<string, number>();
+      for (const l of world.links) {
+        if (l.isSecret && !isCreator) continue;
+        if (r3Set.has(l.sourceNuid)) degMap.set(l.sourceNuid, (degMap.get(l.sourceNuid) ?? 0) + 1);
+        if (r3Set.has(l.targetNuid)) degMap.set(l.targetNuid, (degMap.get(l.targetNuid) ?? 0) + 1);
+      }
+      for (const nuid of r3) {
+        const c = accessibleByNuid.get(nuid);
+        if (!c) continue;
+        const eid = symbols.internEntity(c.nuid);
+        const st = String(c.fields?.status ?? 'open').trim().toLowerCase() || 'open';
+        const sig = String(c.sig || c.type || 'CPT').trim().toUpperCase();
+        arena.setSymbol(eid, statusKey, st);
+        arena.setSymbol(eid, sigKey, sig);
+        arena.setBool(eid, tbdKey, cardHasTbdMarker(c));
+        arena.setMilli(eid, degKey, (degMap.get(c.nuid) ?? 0) * 1000);
+      }
+      const rules: ReteRuleDef[] = [
+        {
+          id: 'rete:tbd_blocker',
+          salience: 90,
+          target: 'rule',
+          payloadId: 'tbd_blocker',
+          conditions: [{ key: 'has_tbd', op: 'truthy' }],
+        },
+        {
+          id: 'rete:disputed_tension',
+          salience: 85,
+          target: 'rule',
+          payloadId: 'disputed_tension',
+          conditions: [{ key: 'status', op: 'eq', value: 'disputed' }],
+        },
+        {
+          id: 'rete:grounded_hub',
+          salience: 60,
+          target: 'rule',
+          payloadId: 'grounded_hub',
+          conditions: [
+            { key: 'has_tbd', op: 'falsy' },
+            { key: 'link_degree', op: 'gte', value: 1 },
+          ],
+        },
+      ];
+      const rete = new LeanReteEngine(symbols);
+      for (const r of rules) rete.addRule(r);
+      rete.fullSyncFromArena(arena);
+      const agenda = rete.evaluateAgenda(arena);
+      const byRule = new Map<string, { ruleId: string; salience: number; nuids: Set<string> }>();
+      for (const item of agenda) {
+        let entry = byRule.get(item.ruleId);
+        if (!entry) {
+          entry = { ruleId: item.ruleId, salience: item.salience, nuids: new Set<string>() };
+          byRule.set(item.ruleId, entry);
+        }
+        for (const nid of item.entityNuids) entry.nuids.add(nid);
+      }
+      reteFiredRules = Array.from(byRule.values())
+        .map((e) => ({
+          ruleId: e.ruleId,
+          salience: e.salience,
+          entityNuids: Array.from(e.nuids).sort(compareCodeUnit),
+        }))
+        .sort((a, b) => b.salience - a.salience || compareCodeUnit(a.ruleId, b.ruleId));
+      if (reteFiredRules.length > 0) {
+        ctx.board.post({
+          id: 'hyp:rete_deduce',
+          panel: 'hypotheses',
+          key: 'rete_deductions',
+          value: reteFiredRules,
+          visibility: 'public',
+          authorityLayer: 'derived',
+          confidenceMilli: 920,
+          producer: 'ks:rete_deduce',
+          provenance: reteFiredRules.map((r) => r.ruleId),
+          tick: ctx.tick,
+        });
+        return { posted: 1, resolved: false, notes: `reteRules=${reteFiredRules.length}` };
+      }
+      return { posted: 0, resolved: false, notes: 'reteRules=0' };
     },
   };
 
@@ -596,6 +728,7 @@ export function runInvertedBlackboardSolve(
       ks1ReflexEar,
       ks2HybridRelevance,
       ks3HuginnExpand,
+      ksReteDeduce,
       ks4FrontierProbe,
       ks5SymbolicMouth,
       ks6LmFallback,
@@ -628,6 +761,8 @@ export function runInvertedBlackboardSolve(
     },
     hybridTopHits,
     frontierGaps,
+    reteFiredRules,
+    demandPagedCount,
     pointerLockedAnswer,
     traceryProse,
     traceryAbstained,

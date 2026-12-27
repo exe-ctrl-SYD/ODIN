@@ -1147,7 +1147,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const q = String(args.query ?? args.entity ?? '').trim();
         const match = args.exact ? 'phrase' : 'terms';
         const limit = Math.max(1, Math.min(200, args.limit ?? 25));
-        const rawHits = engine.queries.card
+        let rawHits = engine.queries.card
           .search({
             worldId,
             query: q || undefined,
@@ -1157,6 +1157,28 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             actingForCreator: eff.actingForCreator,
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+        let demandPagedCount = 0;
+        const colander = session.getColanderPager?.();
+        if (q && rawHits.length < 3 && colander && colander.getColdCardCount() > 0) {
+          const paged = colander.pageInFromColander(engine, q, {
+            worldId,
+            maxRestore: 8,
+            includeOneHopNeighbors: false,
+          });
+          if (paged.restoredNuids.length > 0) {
+            demandPagedCount = paged.restoredNuids.length;
+            rawHits = engine.queries.card
+              .search({
+                worldId,
+                query: q || undefined,
+                match,
+                observer: eff.observer,
+                role: eff.role,
+                actingForCreator: eff.actingForCreator,
+              })
+              .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+          }
+        }
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
         let hybridTopHits: Array<{
           id: string;
@@ -1291,6 +1313,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           packetTruncated: searchPkt.truncated,
           lids: lids.map((l) => l.lid),
           ...(hybridTopHits ? { hybridTopHits } : {}),
+          ...(demandPagedCount > 0 ? { demandPagedCount } : {}),
           tokensIn: searchPkt.tokensIn,
           tokensOut: searchPkt.tokensOut,
           estimatedTokens: searchPkt.estimatedTokens,

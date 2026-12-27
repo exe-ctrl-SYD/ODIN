@@ -79,6 +79,7 @@ import {
 } from './idleSleep';
 import { OdinMcpJobManager } from './jobManager';
 import {
+  isKvasirRefFailure,
   kvasirResolveCardRef,
   type KvasirResolutionResult,
   type KvasirResolveOptions,
@@ -515,6 +516,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
 
     ensureRootAnchor(world);
+    colanderPager.hydrateStubsFromDisk(new Set(world.cards.keys()));
     nuidSeq = world.cards.size + 1;
     reindexSemantics();
     return manifest;
@@ -535,7 +537,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (blobStore.getStats().staleEntries > 200) {
       blobStore.compact();
     }
-    saveWorldVaultToDisk(wsPaths.vaultPath, world);
+    saveWorldVaultToDisk(wsPaths.vaultPath, colanderPager.buildLosslessWorldForSave(world));
     const cortexSnap = situationalCortex.exportSnapshot();
     const cortexHash = createHash('sha256').update(JSON.stringify(cortexSnap)).digest('hex');
     if (cortexHash !== lastCortexSaveHash || !fs.existsSync(wsPaths.cortexPath)) {
@@ -566,12 +568,38 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     options?: KvasirResolveOptions,
   ): KvasirResolutionResult {
     const world = engine.store.getWorld('default');
-    return kvasirResolveCardRef(
-      world,
-      ref,
-      { observer, role, actingForCreator: role === 'creator' },
-      options,
-    );
+    const ctx = { observer, role, actingForCreator: role === 'creator' };
+    const first = kvasirResolveCardRef(world, ref, ctx, options);
+    if (
+      isKvasirRefFailure(first) &&
+      first.error === 'not_found_or_inaccessible' &&
+      colanderPager.getColdCardCount() > 0
+    ) {
+      const restored = colanderPager.pageInFromColander(engine, ref, {
+        worldId: 'default',
+        maxRestore: 4,
+        includeOneHopNeighbors: true,
+      });
+      if (restored.restoredNuids.length > 0) {
+        for (const nuid of restored.restoredNuids) {
+          const c = world.cards.get(nuid);
+          if (!c || c.deleted) continue;
+          const bState = c.boundary?.state ?? 'open';
+          const clearance = c.boundary?.clearance ?? 'public';
+          if (
+            bState !== 'sealed' &&
+            bState !== 'isolated' &&
+            clearance !== 'author-only' &&
+            clearance !== 'hidden' &&
+            !isCardHeimdallBoundaryRestricted(world, c)
+          ) {
+            semanticIndex.upsert(c.nuid, c.title, `${getCardSummary(c)} ${String(c.content ?? '').slice(0, 600)}`.trim(), c.tags ?? []);
+          }
+        }
+        return kvasirResolveCardRef(world, ref, ctx, options);
+      }
+    }
+    return first;
   }
 
   function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
