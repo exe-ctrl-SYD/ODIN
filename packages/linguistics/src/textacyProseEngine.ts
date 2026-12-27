@@ -38,6 +38,7 @@ import {
 import {
   analyzeSourceCodeForTextacy,
   detectSourceCodeLanguage,
+  detectSourceCodeLanguageFromContent,
   scanAndMaskEmbeddedCodeBlocks,
   type TextacyCodeAnalysisMeta,
   type TextacyContentMode,
@@ -3978,7 +3979,9 @@ export function analyzeProseWithTextacy(
   options: TextacyAnalyzeOptions = {},
 ): TextacyProseAnalysis {
   const detectedLang =
-    options.contentMode === 'prose' ? null : detectSourceCodeLanguage(options.sourceDoc);
+    options.contentMode === 'prose'
+      ? null
+      : (detectSourceCodeLanguage(options.sourceDoc) ?? detectSourceCodeLanguageFromContent(proseText));
   const isCodeMode =
     options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
   if (isCodeMode) {
@@ -4725,7 +4728,9 @@ function* runChunkedProseAnalysis(
   const sourceDoc = options.sourceDoc ?? 'document';
 
   const detectedLang =
-    options.contentMode === 'prose' ? null : detectSourceCodeLanguage(sourceDoc);
+    options.contentMode === 'prose'
+      ? null
+      : (detectSourceCodeLanguage(sourceDoc) ?? detectSourceCodeLanguageFromContent(normalizedInput));
   const isCodeMode =
     options.contentMode === 'code' || (options.contentMode !== 'prose' && detectedLang !== null);
   if (isCodeMode) {

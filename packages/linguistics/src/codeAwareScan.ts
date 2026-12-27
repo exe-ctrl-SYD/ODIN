@@ -387,6 +387,46 @@ export function detectSourceCodeLanguage(sourceDoc?: string): string | null {
   return hasOwn(EXT_TO_LANG, ext) ? EXT_TO_LANG[ext] : null;
 }
 
+const CONTENT_CODE_JS_TS_HEADER_RE =
+  /^(?:import\s+(?:type\s+)?[\{\*\w][^\n]*\bfrom\s+[\x27\x22][^\x27\x22]+[\x27\x22]|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const)\s+[A-Za-z_$][\w$]*|(?:export\s+)?(?:interface|type)\s+[A-Z][\w$]*(?:<[^>\n]+>)?\s*(?:extends\s+[\w$.<>, ]+)?\{|(?:export\s+)?(?:abstract\s+)?class\s+[A-Z][\w$]*(?:\s+(?:extends|implements)\s+[\w$.<>, ]+)?\s*\{)/;
+const CONTENT_CODE_PY_RE =
+  /^(?:from\s+[\w.]+\s+import\s+[\w*, ]+|import\s+[A-Za-z_]\w*|class\s+[A-Za-z_]\w*(?:\([^)]*\))?:\s*$|(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*(?:->\s*[^:\n]+)?:\s*$)/;
+const CONTENT_CODE_GO_RE =
+  /^(?:package\s+[a-z_]\w*|func\s+(?:\([^)]+\)\s*)?[A-Za-z_]\w*\s*\([^)]*\)[^{\n]*\{)/;
+const CONTENT_CODE_RUST_RE =
+  /^(?:pub\s+(?:async\s+)?(?:fn|struct|enum|trait)\s+[A-Za-z_]\w*|use\s+[\w:]+(?:::\{[^}]+\})?;)/;
+const CONTENT_CODE_SYNTAX_SIGNAL_RE = /(?:[{};]|=>|\breturn\s+|\b(?:private|public|protected|readonly)\s+\w+)/;
+
+/**
+ * Conservative content-based code detector for `contentMode: "auto"` when `sourceDoc`
+ * lacks a file extension. Requires the document to start as source code (no markdown fences)
+ * and contain syntax punctuation so prose documents with embedded code blocks stay in prose mode.
+ */
+export function detectSourceCodeLanguageFromContent(sourceText?: string): string | null {
+  if (!sourceText) return null;
+  const head = sourceText.slice(0, 2400);
+  if (/^(?:```|~~~)/m.test(head)) return null;
+  // Find first non-empty, non-comment/shebang line
+  const lines = head.split('\n');
+  let firstCodeLine = '';
+  for (let i = 0; i < lines.length && i < 20; i += 1) {
+    const t = lines[i].trim();
+    if (!t || t.startsWith('//') || t.startsWith('/*') || t.startsWith('*') || t.startsWith('#!') || t.startsWith('#')) {
+      continue;
+    }
+    firstCodeLine = t;
+    break;
+  }
+  if (!firstCodeLine) return null;
+  if (CONTENT_CODE_JS_TS_HEADER_RE.test(firstCodeLine) && CONTENT_CODE_SYNTAX_SIGNAL_RE.test(head)) {
+    return 'typescript';
+  }
+  if (CONTENT_CODE_PY_RE.test(firstCodeLine)) return 'python';
+  if (CONTENT_CODE_GO_RE.test(firstCodeLine)) return 'go';
+  if (CONTENT_CODE_RUST_RE.test(firstCodeLine) && CONTENT_CODE_SYNTAX_SIGNAL_RE.test(head)) return 'rust';
+  return null;
+}
+
 export function inferCodeLanguageFallback(sample: string): string {
   const head = sample.slice(0, 2000);
   if (/^\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+(?:\([^)]*\))?:|from\s+[\w.]+\s+import\s+)/m.test(head)) {

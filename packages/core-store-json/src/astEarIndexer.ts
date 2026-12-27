@@ -29,6 +29,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
+  readonly membersPreview?: string;
 }
 
 export interface AstImportRecord {
@@ -335,6 +336,27 @@ function parseConstTableLine(line: string, out: string[]): void {
   }
 }
 
+const MEMBER_PROP_RE = /^(?:readonly\s+|public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*(\??\s*:|\()/;
+const ENUM_MEMBER_RE = /^([A-Za-z_$][\w$]*)\s*(?:=|,|$)/;
+const SUB_TOOL_NAME_RE = /^\s*name\s*:\s*['"](odin_[a-z0-9_]+|_odin_[a-z0-9_]+)['"]/;
+const NESTED_FN_RE = /^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/;
+
+function parseMemberPreviewLine(line: string, kind: AstSymbolKind, out: string[]): void {
+  if (out.length >= 12) return;
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) return;
+  if (kind === 'enum') {
+    const em = ENUM_MEMBER_RE.exec(trimmed);
+    if (em && !out.includes(em[1])) out.push(em[1]);
+    return;
+  }
+  const mm = MEMBER_PROP_RE.exec(trimmed);
+  if (mm && mm[1] && !JS_KEYWORDS.has(mm[1])) {
+    const entry = mm[2].startsWith('(') ? `${mm[1]}()` : mm[1];
+    if (!out.includes(entry)) out.push(entry);
+  }
+}
+
 /**
  * Single-pass line-oriented AST-Ear extractor returning exact 1-based `startLine`/`endLine`
  * spans for imports, re-exports (including multi-line), exported/top-level declarations,
@@ -366,6 +388,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     docSummary?: string;
     signature?: string;
     tableEntries: string[];
+    memberEntries: string[];
+    subAnchorsCount: number;
   }[] = [];
 
   const flushPendingStatement = (): void => {
@@ -392,6 +416,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
       top.kind === 'const' && top.tableEntries.length > 0
         ? formatConstTableEntries(top.tableEntries)
         : undefined;
+    const membersPreview =
+      top.memberEntries.length > 0 ? top.memberEntries.join(', ').slice(0, 240) : undefined;
     symbols.push({
       name: top.name,
       kind: top.kind,
@@ -403,6 +429,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
       ...(top.docSummary ? { docSummary: top.docSummary } : {}),
       ...(top.signature ? { signature: top.signature } : {}),
       ...(constTableSummary ? { constTableSummary } : {}),
+      ...(membersPreview ? { membersPreview } : {}),
     });
   };
 
@@ -525,6 +552,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             docSummary,
             signature: sigText,
             tableEntries: [],
+            memberEntries: [],
+            subAnchorsCount: 0,
           });
         } else if (cm) {
           active.push({
@@ -539,6 +568,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             docSummary,
             signature: sigText,
             tableEntries: [],
+            memberEntries: [],
+            subAnchorsCount: 0,
           });
         } else if (imf) {
           active.push({
@@ -553,6 +584,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             docSummary,
             signature: sigText,
             tableEntries: [],
+            memberEntries: [],
+            subAnchorsCount: 0,
           });
         } else if (tm) {
           symbols.push({
@@ -579,6 +612,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             docSummary,
             signature: sigText,
             tableEntries: [],
+            memberEntries: [],
+            subAnchorsCount: 0,
           });
         } else if (km) {
           const name = km[2];
@@ -601,6 +636,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
               docSummary,
               signature: sigText,
               tableEntries: [],
+              memberEntries: [],
+              subAnchorsCount: 0,
             });
           } else {
             calls.delete(name);
@@ -629,6 +666,8 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             docSummary,
             signature: sigText,
             tableEntries: [],
+            memberEntries: [],
+            subAnchorsCount: 0,
           });
         }
       }
@@ -639,6 +678,25 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
       collectCallNames(line, top.calls);
       if (top.kind === 'const' && lineNo > top.startLine) {
         parseConstTableLine(line, top.tableEntries);
+      } else if ((top.kind === 'interface' || top.kind === 'class' || top.kind === 'enum') && lineNo > top.startLine) {
+        parseMemberPreviewLine(line, top.kind, top.memberEntries);
+      } else if (top.kind === 'function' && top.exported && lineNo > top.startLine && top.subAnchorsCount < 20) {
+        const tmSub = SUB_TOOL_NAME_RE.exec(line);
+        const subLabel = tmSub?.[1];
+        if (subLabel) {
+          top.subAnchorsCount += 1;
+          symbols.push({
+            name: `${top.name}::${subLabel}`,
+            kind: 'const',
+            exported: false,
+            startLine: lineNo,
+            endLine: lineNo,
+            span: `${normPath}:${lineNo}-${lineNo}`,
+            calls: [],
+            docSummary: `Sub-anchor inside ${top.name} (${normPath}:${lineNo})`,
+            signature: clipDocSummary(trimmed, 140),
+          });
+        }
       }
     }
 
@@ -885,21 +943,26 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
       if (sym.exported && !exportedSymbolNuidByName.has(sym.name)) {
         exportedSymbolNuidByName.set(sym.name, symNuid);
       }
+      const callsPreview = !sealed && sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ').slice(0, 120) : '';
       const symContentLines = sealed
         ? ['Sealed symbol.']
         : [
             `${sym.kind} ${sym.name} at ${sym.span}`,
             ...(sym.signature ? [`Signature: ${sym.signature}`] : []),
             ...(sym.docSummary ? [`Summary: ${sym.docSummary}`] : []),
+            ...(sym.membersPreview ? [`Members: ${sym.membersPreview}`] : []),
+            ...(callsPreview ? [`Calls: ${callsPreview}`] : []),
             ...(sym.constTableSummary ? [`Entries: ${sym.constTableSummary}`] : []),
           ];
       const symSummaryText = sealed
         ? 'Sealed symbol'
         : sym.docSummary
           ? `${sym.kind} ${sym.name}: ${sym.docSummary}`.slice(0, 400)
-          : sym.constTableSummary
-            ? `${sym.kind} ${sym.name} [${sym.constTableSummary}]`.slice(0, 400)
-            : `${sym.kind} ${sym.name} (${sym.span})`;
+          : sym.membersPreview
+            ? `${sym.kind} ${sym.name} { ${sym.membersPreview} }`.slice(0, 400)
+            : sym.constTableSummary
+              ? `${sym.kind} ${sym.name} [${sym.constTableSummary}]`.slice(0, 400)
+              : `${sym.kind} ${sym.name} (${sym.span})`;
       cards.push({
         id: symNuid,
         nuid: symNuid,
@@ -920,6 +983,8 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
           summary: symSummaryText,
           ...(!sealed && sym.docSummary ? { doc_summary: sym.docSummary } : {}),
           ...(!sealed && sym.signature ? { signature: sym.signature } : {}),
+          ...(!sealed && sym.membersPreview ? { members_preview: sym.membersPreview } : {}),
+          ...(!sealed && callsPreview ? { calls_preview: callsPreview } : {}),
           ...(!sealed && sym.constTableSummary ? { const_table_summary: sym.constTableSummary } : {}),
         },
         boundary: sealed
