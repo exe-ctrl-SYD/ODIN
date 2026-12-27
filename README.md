@@ -41,7 +41,7 @@
 | **Nótt** | `cognition/sleepCycle.ts` (`Nott`) | Adaptive Sleep Cycle consolidation, immune gate, template mining & non-destructive cold-storage compaction |
 | **Urðarbrunnr** | `core-store-json/src/cartridgeRomVault.ts` (`Urd`) | Seal-sharded immutable binary ROM vault (`public.bin`/`guild.bin`/`secret.bin`), LOD 2 beacons & delta overlays |
 | **Forseti** | `cognition/relevance/` | Opt-in 4-framework mathematical relevance arbiter (`BM25`, `CMI`, `NCD`, `IB`, Pearl `do`-calculus `ACE`) |
-| **Linguistics & Discovery** | `@workspace/linguistics` | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `LocalSemanticIndex`, SplitMix64 Tracery, loopback bridge |
+| **Linguistics & Discovery** | `@workspace/linguistics` | Unicode-safe Textacy NLP, full 9-POS profiling, Hearst + selectional + co-occurrence vocabulary discovery, `GeriFrekiIndex`, SplitMix64 Tracery, loopback bridge |
 | **Hlidskjalf** | `apps/observatory` | Local Observatory web UI, HTTP API, and all-systems action telemetry (`odin-sleep-telemetry.jsonl`) |
 
 ---

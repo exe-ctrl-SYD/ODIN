@@ -153,7 +153,7 @@ test('BugHunt #2: odin_mimir(set_boundary) enforces creator role, records undoab
     assert.equal(sealed.result.structuredContent.batchId, 'seal-batch-42');
     assert.equal(session.getWorld().cards.get(nuid).boundary?.state, 'sealed');
 
-    const hitWhileSealed = session.getSemanticIndex().search('zymurgy quartz cipher', 5);
+    const hitWhileSealed = session.getGeriFrekiIndex().search('zymurgy quartz cipher', 5);
     assert.equal(
       hitWhileSealed.some((h) => h.nuid === nuid),
       false,

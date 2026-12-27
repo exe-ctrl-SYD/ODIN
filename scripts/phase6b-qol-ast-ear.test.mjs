@@ -20,8 +20,8 @@ import {
   createVaultSnapshot,
   diffVaultSnapshots,
   generateRepoStatusMarkdown,
-  indexRepositoryWithAstEar,
-  runOdinDoctor,
+  indexRepositoryWithVor,
+  runVarDoctor,
   saveVaultSnapshot,
   saveWorldVaultToDisk,
 } from '../packages/core-store-json/dist/index.js';
@@ -64,7 +64,7 @@ test('6B.1 odin doctor exits 0 on healthy vault/checkout, fails on corruption/ol
     ], []);
 
     // Healthy report
-    const okReport = runOdinDoctor({ repoRoot: REPO_ROOT, dataDir: tmpDir, romDir });
+    const okReport = runVarDoctor({ repoRoot: REPO_ROOT, dataDir: tmpDir, romDir });
     assert.equal(okReport.ok, true, JSON.stringify(okReport.checks));
     assert.equal(okReport.exitCode, 0);
     for (const id of [
@@ -107,7 +107,7 @@ test('6B.1 odin doctor exits 0 on healthy vault/checkout, fails on corruption/ol
     }
 
     // Failing Node version check
-    const oldNode = runOdinDoctor({ repoRoot: REPO_ROOT, nodeVersionOverride: '18.20.0' });
+    const oldNode = runVarDoctor({ repoRoot: REPO_ROOT, nodeVersionOverride: '18.20.0' });
     assert.equal(oldNode.ok, false);
     assert.equal(oldNode.exitCode, 1);
     assert.equal(oldNode.checks.find((c) => c.id === 'node_version')?.ok, false);
@@ -123,7 +123,7 @@ test('6B.1 odin doctor exits 0 on healthy vault/checkout, fails on corruption/ol
       // Windows without Developer Mode / admin may throw EPERM on symlink creation
     }
 
-    const badReport = runOdinDoctor({ repoRoot: REPO_ROOT, dataDir: tmpDir, romDir });
+    const badReport = runVarDoctor({ repoRoot: REPO_ROOT, dataDir: tmpDir, romDir });
     assert.equal(badReport.ok, false);
     assert.equal(badReport.exitCode, 1);
     assert.equal(badReport.checks.find((c) => c.id === 'shard_manifest_integrity')?.ok, false);
@@ -383,7 +383,7 @@ test('6B.4 status markdown generator is byte-identical across repeated runs', ()
 });
 
 test('6B.5 AST-Ear dogfooding indexes live ODIN repo under 96 MB heap with exact file:line spans and Heimdall isolation', () => {
-  const res = indexRepositoryWithAstEar({
+  const res = indexRepositoryWithVor({
     repoRoot: REPO_ROOT,
     sealedPaths: ['packages/core/src/llm/colibriGuard.ts'],
   });

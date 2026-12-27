@@ -3,9 +3,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  CardBodyBlobStore,
+  OdrerirBlobStore,
   CartridgeConsole,
-  ColanderPager,
+  HelheimPager,
   FRACTAL_WORKSPACE_TEMPLATES,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
@@ -476,13 +476,13 @@ export function upsertSingleCardSemantics(card, world) {
       { aliases, relations },
     );
   }
-  rt.lastSemanticIndexFp = computeSemanticWorldFingerprint(world);
+  rt.lastGeriFrekiIndexFp = computeSemanticWorldFingerprint(world);
   return semanticIndex.size;
 }
 
 export function removeSingleCardSemantics(nuid, world) {
   if (nuid) semanticIndex.remove(nuid);
-  rt.lastSemanticIndexFp = computeSemanticWorldFingerprint(world);
+  rt.lastGeriFrekiIndexFp = computeSemanticWorldFingerprint(world);
   return semanticIndex.size;
 }
 
@@ -491,7 +491,7 @@ export function reindexWorldSemantics(force = false) {
   const world = rt.state.engine.store.getWorld('default');
   const shadowEnabled = Boolean(world.settings?.shadowEnabled);
   const fp = computeSemanticWorldFingerprint(world);
-  if (!force && fp === rt.lastSemanticIndexFp && semanticIndex.size > 0) {
+  if (!force && fp === rt.lastGeriFrekiIndexFp && semanticIndex.size > 0) {
     return semanticIndex.size;
   }
   semanticIndex.clear();
@@ -548,7 +548,7 @@ export function reindexWorldSemantics(force = false) {
       },
     );
   }
-  rt.lastSemanticIndexFp = fp;
+  rt.lastGeriFrekiIndexFp = fp;
   return semanticIndex.size;
 }
 
@@ -583,7 +583,7 @@ export function createCleanVaultSession() {
   bumpSessionEpoch();
   nodeRoleCache.clear();
   semanticIndex.clear();
-  rt.lastSemanticIndexFp = '';
+  rt.lastGeriFrekiIndexFp = '';
   rt.linkUidCounter = 0;
   const store = createInMemoryStore({
     default: {
@@ -800,7 +800,7 @@ export function collectCardBeliefSummary(card) {
   };
 }
 
-export function commitTextacyBeliefs(
+export function commitSagaBeliefs(
   textacy,
   sourceDoc,
   { sourceTier = undefined, independentSourceId = undefined, domainPack = undefined, stance = undefined } = {},
@@ -1127,12 +1127,12 @@ export function getWorldActionRegistry(world) {
   return registry;
 }
 
-export function getWorkspaceBodyBlobStore() {
+export function getWorkspaceOdrerirBlobStore() {
   const wsPaths = getActiveWorkspacePaths();
   const blobPath = path.join(path.dirname(wsPaths.vaultPath), 'vault-bodies.ndjson');
   let store = bodyBlobStoresByPath.get(blobPath);
   if (!store) {
-    store = new CardBodyBlobStore(blobPath, { lruMaxEntries: 128, thresholdChars: 1200 });
+    store = new OdrerirBlobStore(blobPath, { lruMaxEntries: 128, thresholdChars: 1200 });
     bodyBlobStoresByPath.set(blobPath, store);
   }
   return store;
@@ -1141,7 +1141,7 @@ export function getWorkspaceBodyBlobStore() {
 export function getHydratedCardContent(card) {
   if (!card) return '';
   if (card.fields?.odin_body_spilled === 'true') {
-    const full = getWorkspaceBodyBlobStore().read(card.nuid);
+    const full = getWorkspaceOdrerirBlobStore().read(card.nuid);
     if (typeof full === 'string' && full.length > 0) return full;
   }
   return String(card.content ?? '');
@@ -1158,7 +1158,7 @@ export function hydrateCardRecord(card) {
 
 export function spillColdCardBodies(world, { thresholdChars = 1200, maxPerPass = 40 } = {}) {
   if (!world || world.cards.size < 80) return { spilled: 0 };
-  const store = getWorkspaceBodyBlobStore();
+  const store = getWorkspaceOdrerirBlobStore();
   const focalNuid = getFocalNuid(world);
   let spilled = 0;
   for (const c of world.cards.values()) {
@@ -1258,7 +1258,7 @@ export function syncWorldAndPersist({ reindex = true, saveVault = true, saveLexi
   }
   rt.state.focalNuid = getFocalNuid(world);
   if (rt.colanderMaxHotCards > 0 && world.cards.size > rt.colanderMaxHotCards) {
-    evictVaultToColander(rt.colanderMaxHotCards);
+    evictVaultToHelheim(rt.colanderMaxHotCards);
   }
   syncSessionCoreDeltas();
   if (reindex) reindexWorldSemantics();
@@ -1401,7 +1401,7 @@ export function hydrateVaultFileIntoSession(vaultPath) {
   const remapRootId = (id) => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
   world.cards.clear();
   world.nuidAliases.clear();
-  getWorkspaceBodyBlobStore().loadIndexFromDisk();
+  getWorkspaceOdrerirBlobStore().loadIndexFromDisk();
   for (const alias of vault.nuidAliases ?? []) {
     if (!alias?.aliasNuid || !alias?.targetNuid) continue;
     const targetNuid = remapRootId(alias.targetNuid);
@@ -1839,20 +1839,20 @@ export function allocateNextNuid(world, worldCode, sig, title, creatorCode = 'SY
   return nuid;
 }
 
-export function getOrCreateColanderPager() {
+export function getOrCreateHelheimPager() {
   const wsPaths = getActiveWorkspacePaths();
   const coldPath = path.join(path.dirname(wsPaths.vaultPath), 'colander.cold.jsonl');
   if (!rt.colanderPager || rt.colanderPager.pageFilePath !== path.resolve(coldPath)) {
-    rt.colanderPager = new ColanderPager(coldPath);
+    rt.colanderPager = new HelheimPager(coldPath);
   }
   return rt.colanderPager;
 }
 
-export function evictVaultToColander(maxHotCards = 128) {
+export function evictVaultToHelheim(maxHotCards = 128) {
   if (!rt.state?.engine) return { evictedCount: 0, hotCardCount: 0, coldCardCount: 0 };
-  const pager = getOrCreateColanderPager();
+  const pager = getOrCreateHelheimPager();
   const focal = rt.state.focalNuid ? new Set([rt.state.focalNuid]) : undefined;
-  const res = pager.evictToColander(rt.state.engine, {
+  const res = pager.evictToHelheim(rt.state.engine, {
     maxHotCards,
     protectedNuids: focal,
   });
@@ -1860,10 +1860,10 @@ export function evictVaultToColander(maxHotCards = 128) {
   return res;
 }
 
-export function pageInVaultFromColander(queryOrNuids, { includeOneHopNeighbors = true, maxRestore = 16 } = {}) {
+export function pageInVaultFromHelheim(queryOrNuids, { includeOneHopNeighbors = true, maxRestore = 16 } = {}) {
   if (!rt.state?.engine) return { restoredNuids: [], restoredLinkCount: 0 };
-  const pager = getOrCreateColanderPager();
-  const res = pager.pageInFromColander(rt.state.engine, queryOrNuids, {
+  const pager = getOrCreateHelheimPager();
+  const res = pager.pageInFromHelheim(rt.state.engine, queryOrNuids, {
     includeOneHopNeighbors,
     maxRestore,
   });
@@ -1890,7 +1890,7 @@ export function findCardByRef(world, ref) {
   }
   const activeWorld = rt.state?.engine?.store?.getWorld?.('default');
   if (world === activeWorld && rt.colanderPager && rt.colanderPager.getStatus(rt.state.engine).coldCards > 0) {
-    const paged = pageInVaultFromColander(clean, { includeOneHopNeighbors: true, maxRestore: 8 });
+    const paged = pageInVaultFromHelheim(clean, { includeOneHopNeighbors: true, maxRestore: 8 });
     if (paged.restoredNuids.length > 0) {
       for (const nuid of paged.restoredNuids) {
         const restored = world.cards.get(nuid);

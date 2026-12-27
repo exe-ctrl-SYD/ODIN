@@ -188,19 +188,19 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   buildBabiLongBuiltInTasks,
   buildBlocksworldDomain,
   buildCladderBuiltInTasks,
   buildPlanBenchBuiltInTasks,
   buildTargetedTemplateQuestionPrompt,
   buildTheoryOfMindBuiltInTasks,
-  buildYggdrasilTraceryGrammar,
+  buildYggdrasilBragiGrammar,
   buildZebraLogicBuiltInTasks,
   callLoopbackTextModel,
   computeCompressionMetrics,
   enrichSynsetGapWithLoopback,
-  expandTraceryGrammar,
+  expandBragiGrammar,
   extractContextDomainHints,
   generateGroundedOrLoopback,
   getDefaultMimirMemory,
@@ -209,7 +209,7 @@ import {
   hasCorruptedOrForeignScript,
   isLoopbackEndpoint,
   lemmatizeVerb,
-  LocalSemanticIndex,
+  GeriFrekiIndex,
   extractImplicitRelationsWithLoopback,
   learnUnknownConceptLoop,
   preExtractDeterministicScaffold,
@@ -270,7 +270,7 @@ test('Odin 1: Textacy NLP ingestion classifies Sigils and compresses verbose pro
     'At the exact same moment, Security Auditor flagged an expired TLS certificate sitting on Edge Gateway North that had quietly blocked automated health probes across three separate availability zones, ' +
     'prompting Lead Engineer Reyes to issue a mandatory order requiring full snapshot verification before promoting Standby Cluster Beta so billing transactions cannot drop or corrupt during failover.';
 
-  const analysis = analyzeProseWithTextacy(verboseOpsIncident);
+  const analysis = analyzeProseWithSaga(verboseOpsIncident);
   assert.ok(analysis.entities.length >= 2);
   assert.ok(analysis.svoTriples.length >= 1);
   assert.ok(analysis.loreScriptContext.includes('@'));
@@ -290,8 +290,8 @@ test('Odin 2: SplitMix64 Tracery is deterministic, respects Huginn secrecy, and 
     verb: ['resolved', 'verified', 'synchronized'],
     origin: '#opener# #verb# #target.a# with #branch_id#.',
   };
-  const runA = expandTraceryGrammar(grammar, 'origin', 42, { target: 'outage', branch_id: 'gamma' });
-  const runB = expandTraceryGrammar(grammar, 'origin', 42, { target: 'outage', branch_id: 'gamma' });
+  const runA = expandBragiGrammar(grammar, 'origin', 42, { target: 'outage', branch_id: 'gamma' });
+  const runB = expandBragiGrammar(grammar, 'origin', 42, { target: 'outage', branch_id: 'gamma' });
   assert.equal(runA.text, runB.text);
   assert.ok(runA.text.includes('an outage'));
 
@@ -695,7 +695,7 @@ test('Odin 5b: Streaming PDF scanner skips multi-MB image streams, explains 0-by
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         files: [{ name: 'anatomy-sample.pdf', uploadId: uplData.uploadId }],
-        extractWithTextacy: true,
+        extractWithSaga: true,
         worldCode: 'ODIN',
         creatorCode: 'SYD',
       }),
@@ -880,7 +880,7 @@ test('Odin 7: VERB_LEMMA_MAP prototype-key safety and chunked full-book Textacy 
     'Bishop Myriel valueOf guarded the Silver Candlesticks inside the Cathedral. ' +
     'Sister Simplice hasOwnProperty protected the Sanctuary against soldiers.';
 
-  const singleRes = analyzeProseWithTextacy(protoTrapProse);
+  const singleRes = analyzeProseWithSaga(protoTrapProse);
   assert.ok(singleRes.entities.length >= 2);
   assert.ok(singleRes.svoTriples.length >= 1);
 
@@ -4120,12 +4120,12 @@ test('Unified Core Phase 8: Yggdrasil Fractal Lexical Graph, Native Card/UCS Pro
     assert.ok(posTokens.some((t) => t.lower === 'poodles' && t.lemma === 'poodle'));
     assert.ok(posTokens.some((t) => t.lower === 'leapt' && t.pos === 'VERB' && t.lemma === 'jump'));
 
-    const traceryRunA = expandTraceryGrammar(
+    const traceryRunA = expandBragiGrammar(
       { origin: '#lex:canine.hyponym.a.capitalize# uses #lex:dog.meronym# to #lex:jump.synonym#.' },
       'origin',
       42,
     );
-    const traceryRunB = expandTraceryGrammar(
+    const traceryRunB = expandBragiGrammar(
       { origin: '#lex:canine.hyponym.a.capitalize# uses #lex:dog.meronym# to #lex:jump.synonym#.' },
       'origin',
       42,
@@ -4889,9 +4889,9 @@ test('Unified Core Phase 12: CoW Forks, Mimir Policy Lesson Persistence, Hybrid 
   assert.ok(edda.exportCognitiveNode('NODE-1'));
 });
 
-test('Unified Core Phase 13: LocalSemanticIndex Quantized Recall, Yggdrasil Self-Teaching Loop & Pass-2 Hybrid Extraction', async () => {
-  // 1. LocalSemanticIndex quantized Int8Array recall matches paraphrases & Yggdrasil hypernyms offline
-  const idx = new LocalSemanticIndex();
+test('Unified Core Phase 13: GeriFrekiIndex Quantized Recall, Yggdrasil Self-Teaching Loop & Pass-2 Hybrid Extraction', async () => {
+  // 1. GeriFrekiIndex quantized Int8Array recall matches paraphrases & Yggdrasil hypernyms offline
+  const idx = new GeriFrekiIndex();
   idx.upsert('ODIN-SYS-PAY1-FE-SYD', 'Stripe Webhook Latency', 'Customer billing payment gateway stalled during failover', ['billing', 'payments']);
   idx.upsert('ODIN-FAU-DOG1-FE-SYD', 'Poodle Companion', 'A curly-haired poodle trotting along the garden path', ['poodle']);
   idx.upsert('ODIN-LOC-ICE1-FE-SYD', 'Glacier Station', 'Subzero arctic weather telemetry tower', ['arctic']);
@@ -5208,7 +5208,7 @@ test('Odin Phase 15: RUNE core SIG, v2.1 template defaults, whole-word SIG class
     assert.ok((coref.get(1) ?? '').toLowerCase().includes('taco'));
     assert.ok((coref.get(2) ?? '').toLowerCase().includes('taco'));
 
-    const proseAnalysis = analyzeProseWithTextacy(
+    const proseAnalysis = analyzeProseWithSaga(
       'Tacos are traditional street food. They contain tortilla, filling, and salsa. It tastes delicious.',
     );
     const tacoEntity = proseAnalysis.entities.find((e) => e.name.toLowerCase().includes('taco'));
@@ -5224,16 +5224,16 @@ test('Odin Phase 15: RUNE core SIG, v2.1 template defaults, whole-word SIG class
       act: ['run'],
       past_act: ['#act.ed#'],
     };
-    assert.equal(expandTraceryGrammar(dynGrammar, 'taco_def', 1).text, 'A folded tortilla filled with savory ingredients.');
-    const cuiExpanded = expandTraceryGrammar(dynGrammar, 'cui_word', 2).text;
+    assert.equal(expandBragiGrammar(dynGrammar, 'taco_def', 1).text, 'A folded tortilla filled with savory ingredients.');
+    const cuiExpanded = expandBragiGrammar(dynGrammar, 'cui_word', 2).text;
     assert.ok(cuiExpanded.length > 0 && !cuiExpanded.startsWith('(('), `Expected valid CUI pool expansion, got ${cuiExpanded}`);
-    const cuiCapExpanded = expandTraceryGrammar(dynGrammar, 'cui_cap', 2).text;
+    const cuiCapExpanded = expandBragiGrammar(dynGrammar, 'cui_cap', 2).text;
     assert.ok(/^[A-Z]/.test(cuiCapExpanded) && !cuiCapExpanded.startsWith('(('), `Expected capitalized CUI pool expansion, got ${cuiCapExpanded}`);
-    const verbExpanded = expandTraceryGrammar(dynGrammar, 'verb_word', 3).text;
+    const verbExpanded = expandBragiGrammar(dynGrammar, 'verb_word', 3).text;
     assert.ok(verbExpanded.length > 0 && !verbExpanded.startsWith('(('), `Expected valid VERB pool expansion, got ${verbExpanded}`);
-    assert.equal(expandTraceryGrammar(dynGrammar, 'past_act', 4).text, 'ran');
+    assert.equal(expandBragiGrammar(dynGrammar, 'past_act', 4).text, 'ran');
 
-    const builtGrammar = buildYggdrasilTraceryGrammar({ focusTerms: ['taco'] });
+    const builtGrammar = buildYggdrasilBragiGrammar({ focusTerms: ['taco'] });
     assert.ok(Array.isArray(builtGrammar.ygg_sig_cui) && builtGrammar.ygg_sig_cui.includes('taco'));
     assert.deepEqual(builtGrammar.taco_gloss, ['A folded tortilla filled with savory ingredients.']);
 
@@ -5604,7 +5604,7 @@ test('Odin Phase 18: 9-POS Yggdrasil, empirical positive/negative antonym affini
 
     // 4. Full 9-POS Textacy Parsing & Dynamic Coverage Improvement
     const sample9Pos = 'Hark! An oak is a sturdy tree with bark, branches, and leaves, and it thrives steadily in the valley.';
-    const analysis9 = analyzeProseWithTextacy(sample9Pos);
+    const analysis9 = analyzeProseWithSaga(sample9Pos);
     for (const p of ALL_NINE_LEXICAL_POS) {
       assert.ok((analysis9.posDistribution?.[p] ?? 0) >= 1, `Expected ${p} detected in 9-POS sentence`);
     }
@@ -5620,22 +5620,22 @@ test('Odin Phase 18: 9-POS Yggdrasil, empirical positive/negative antonym affini
     assert.ok(oakTaxon.parts.includes('bark') && oakTaxon.parts.includes('branches') && oakTaxon.parts.includes('leaves'));
 
     const unseenSent = 'Golden citrus shrubs flourish briskly amidst quiet hillsides.';
-    const beforeCov = analyzeProseWithTextacy(unseenSent).lexicalCoverage?.groundedTokens ?? 0;
+    const beforeCov = analyzeProseWithSaga(unseenSent).lexicalCoverage?.groundedTokens ?? 0;
     lex.commitLexicalProposal({ lemma: 'citrus', pos: 'NOUN', sig: 'FLO', hypernymId: 'plant.n.01', gloss: 'Aromatic fruiting tree or shrub genus.', materializeMeronymStubs: false });
     lex.commitLexicalProposal({ lemma: 'briskly', pos: 'ADV', hypernymId: defaultRootSynsetForPos('ADV'), gloss: 'In an energetic, quick manner.' });
     lex.commitLexicalProposal({ lemma: 'amidst', pos: 'ADP', hypernymId: defaultRootSynsetForPos('ADP'), gloss: 'Surrounded by or in the middle of.', tags: ['spatial'] });
-    const afterAnalysis = analyzeProseWithTextacy(unseenSent);
+    const afterAnalysis = analyzeProseWithSaga(unseenSent);
     assert.ok((afterAnalysis.lexicalCoverage?.groundedTokens ?? 0) > beforeCov, 'Teaching new words across POS types must increase Textacy coverage');
     assert.ok(tagSentencePOS(unseenSent).some((t) => t.lower === 'amidst' && t.pos === 'ADP' && t.fromYggdrasil));
 
     // 5. Affinity-Scored Tracery 9-POS Sentence Synthesis (Deterministic + Antonym Negative Penalty)
-    const gram9 = buildYggdrasilTraceryGrammar();
+    const gram9 = buildYggdrasilBragiGrammar();
     for (const key of ['ygg_noun', 'ygg_pron', 'ygg_verb', 'ygg_adj', 'ygg_adv', 'ygg_prep', 'ygg_conj', 'ygg_det', 'ygg_intj']) {
       assert.ok(Array.isArray(gram9[key]) && gram9[key].length > 0, `Tracery grammar missing ${key}`);
     }
-    const prepExpanded = expandTraceryGrammar({ o: ['#lex:PREP.pos#'] }, 'o', 7);
+    const prepExpanded = expandBragiGrammar({ o: ['#lex:PREP.pos#'] }, 'o', 7);
     assert.ok(!prepExpanded.text.includes('((lex:'));
-    const scoredAdjExpanded = expandTraceryGrammar({ o: ['#lex:score:ADJ:FLO#'] }, 'o', 9);
+    const scoredAdjExpanded = expandBragiGrammar({ o: ['#lex:score:ADJ:FLO#'] }, 'o', 9);
     assert.ok(['sturdy', 'leafy', 'wooden'].includes(scoredAdjExpanded.text), `Expected FLO adjective from #lex:score:ADJ:FLO#, got ${scoredAdjExpanded.text}`);
 
     const synthA = synthesizeScoredSentence({ focusTerm: 'oak', seed: 42, includeInterjection: true, includeContrast: true });
@@ -6616,8 +6616,8 @@ test('Odin Phase 24: Air-gap redirects, prototype safety, multi-round Valkyrie a
     assert.equal(learned.status, 'learned_and_committed');
     assert.equal(learned.definition, 'Slightly salty estuarine water mixture.');
 
-    // 2. LocalSemanticIndex keeps offline FNV-1a vector separate from neural embeddings + Tracery prototype safety
-    const sem = new LocalSemanticIndex();
+    // 2. GeriFrekiIndex keeps offline FNV-1a vector separate from neural embeddings + Tracery prototype safety
+    const sem = new GeriFrekiIndex();
     const mode = await sem.upsertWithOptionalLoopback(
       'ODIN-MOD-WAVE-FE-SYD',
       'Photon Waveguide',
@@ -6629,7 +6629,7 @@ test('Odin Phase 24: Air-gap redirects, prototype safety, multi-round Valkyrie a
     const syncHits = sem.search('Photon Waveguide', 5);
     assert.equal(syncHits[0]?.nuid, 'ODIN-MOD-WAVE-FE-SYD');
 
-    const traced = expandTraceryGrammar(
+    const traced = expandBragiGrammar(
       { origin: 'Val=#name.valueOf# Proto=#constructor# Safe=$' + "'" },
       'origin',
       42,

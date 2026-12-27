@@ -12,7 +12,7 @@ import {
 } from '../../../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   resolvePronounCoreferences,
   segmentProseSentences,
   synthesizeMultiSentenceResponse,
@@ -134,7 +134,7 @@ export function collectChatOdinTelemetry({
   }
 
   const analysis =
-    cleanMsg.length > 24000 ? analyzeLargeProseInChunks(cleanMsg) : analyzeProseWithTextacy(cleanMsg);
+    cleanMsg.length > 24000 ? analyzeLargeProseInChunks(cleanMsg) : analyzeProseWithSaga(cleanMsg);
   const detectedEntities = (analysis.entities ?? []).slice(0, 8).map((e) => ({
     name: e.name,
     sig: e.sig,

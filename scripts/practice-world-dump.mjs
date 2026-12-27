@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   segmentProseSentencesWithSpans,
   tagSentencePOS,
 } from '../packages/linguistics/dist/index.js';
@@ -72,7 +72,7 @@ export async function generatePracticeWorldDump({ prosePath, sealPath = null, sp
     } = await import('../apps/observatory/server.mjs');
     resetIngestSession();
 
-    const analysis = analyzeProseWithTextacy(proseText, { sourceDoc: path.basename(absProse) });
+    const analysis = analyzeProseWithSaga(proseText, { sourceDoc: path.basename(absProse) });
     const spanSentences = segmentProseSentencesWithSpans(proseText);
     const sentences = spanSentences.map((s, idx) => ({
       index: idx,

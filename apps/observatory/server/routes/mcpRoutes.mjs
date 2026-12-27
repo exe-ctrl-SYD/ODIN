@@ -16,7 +16,7 @@ import {
 } from '../../../../packages/core/dist/index.js';
 import {
   CartridgeConsole,
-  ColanderPager,
+  HelheimPager,
   MyceliumNetwork,
   SealShardedRomReader,
   compileSealShardedRom,
@@ -24,10 +24,10 @@ import {
   resolveWorkspacePaths,
 } from '../../../../packages/core-store-json/dist/index.js';
 import {
-  OdinInwardCrucible,
+  SindriCrucible,
   OdinMcpJobManager,
   createOdinMcpServer,
-  createOdinReflexRegistry,
+  createSleipnirReflexRegistry,
   createSecurityConfigFromEnv,
   kvasirResolveCardRef,
 } from '../../../../packages/mcp/dist/index.js';
@@ -48,7 +48,7 @@ import {
   ensureBeliefLedger,
   ensureNarratorReadingStore,
   findCardByRef,
-  getWorkspaceBodyBlobStore,
+  getWorkspaceOdrerirBlobStore,
   loadWorkspaceIntoSession,
   reindexWorldSemantics,
   syncWorldAndPersist,
@@ -261,7 +261,7 @@ export async function runLiveMcpSelfTest() {
 
 export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
   const security = createSecurityConfigFromEnv();
-  const crucible = new OdinInwardCrucible({
+  const crucible = new SindriCrucible({
     workspaceDir: wsPaths.dir,
     initialOptOut: security.crucibleOptOut,
     explicitCaptureChoice: security.crucibleCaptureExplicit,
@@ -293,7 +293,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     getWorld: () => rt.state.engine.store.getWorld('default'),
     getWorldId: () => 'default',
     getLexicon: () => getDefaultYggdrasilLexicon(),
-    getSemanticIndex: () => {
+    getGeriFrekiIndex: () => {
       reindexWorldSemantics(false);
       return semanticIndex;
     },
@@ -304,9 +304,9 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       rt.state.behavioralControlState = next;
     },
     getYmirOrgan: () => rt.state.ymirOrgan,
-    getReflexRegistry() {
+    getSleipnirRegistry() {
       if (!rt.state.reflexRegistry) {
-        rt.state.reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: false });
+        rt.state.reflexRegistry = createSleipnirReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: false });
       }
       return rt.state.reflexRegistry;
     },
@@ -409,7 +409,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       const raw =
         typeof card.content === 'string' && card.content.trim().length > 0
           ? card.content
-          : (getWorkspaceBodyBlobStore().read(card.nuid) ?? card.content ?? '');
+          : (getWorkspaceOdrerirBlobStore().read(card.nuid) ?? card.content ?? '');
       if (shadowEnabled) return raw;
       return stripShadowBoxText(raw);
     },
@@ -495,9 +495,9 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       }
       return rt.state.myceliumNetwork;
     },
-    getColanderPager() {
+    getHelheimPager() {
       if (!rt.state.colanderPager) {
-        rt.state.colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+        rt.state.colanderPager = new HelheimPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
       }
       return rt.state.colanderPager;
     },

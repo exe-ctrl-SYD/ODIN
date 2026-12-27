@@ -11,7 +11,7 @@ import test from 'node:test';
 
 import {
   HLIDSKJALF_UI_URI,
-  OdinInwardCrucible,
+  SindriCrucible,
   createHeadlessOdinSession,
   createOdinMcpServer,
 } from '../packages/mcp/dist/index.js';
@@ -845,7 +845,7 @@ test('First Test-Drive Report Regressions: traversal, text replies, source-famil
 test('Phase 0.1: Crucible prediction IDs remain monotonic across scoring and restart', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-p01-pred-'));
   try {
-    const crucible1 = new OdinInwardCrucible({
+    const crucible1 = new SindriCrucible({
       workspaceDir: tmpDir,
       initialOptOut: true,
       explicitCaptureChoice: true,
@@ -861,7 +861,7 @@ test('Phase 0.1: Crucible prediction IDs remain monotonic across scoring and res
     assert.equal(new Set([p1.predictionId, p2.predictionId, p3.predictionId]).size, 3);
 
     // Simulate process restart / reload from persisted config
-    const crucible2 = new OdinInwardCrucible({
+    const crucible2 = new SindriCrucible({
       workspaceDir: tmpDir,
       initialOptOut: true,
       explicitCaptureChoice: true,
@@ -916,7 +916,7 @@ test('Phase 0.2: Crucible repeat flushes keep sidecars flat without sidecars.sid
         tbdAfter: 0,
         rejectReason: 'none',
       });
-      const res = session.crucible.flushToRefineryV2(world);
+      const res = session.crucible.flushToSindriRefinery(world);
       assert.equal(res.ok, true);
       assert.ok(res.localSidecarPath);
       assert.equal(fs.existsSync(res.localSidecarPath), true);

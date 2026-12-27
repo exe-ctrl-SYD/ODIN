@@ -2,13 +2,13 @@
 // @intent: Single-pass 96 MB-safe code-block masking (fenced markdown + braced Rune/LoreScript blocks) and deterministic source-code analysis (imports, exports, inheritance, intent comments) fused with Textacy.
 
 import type {
-  TextacyExtractedEntity,
-  TextacyKeyterm,
-  TextacyProseAnalysis,
-  TextacySVOTriple,
-} from './textacyProseEngine';
+  SagaExtractedEntity,
+  SagaKeyterm,
+  SagaProseAnalysis,
+  SagaSVOTriple,
+} from './sagaProseEngine';
 
-export type TextacyContentMode = 'auto' | 'prose' | 'code';
+export type SagaContentMode = 'auto' | 'prose' | 'code';
 
 export interface MaskedCodeBlockSpan {
   readonly kind: 'fenced' | 'rune_block';
@@ -25,7 +25,7 @@ export interface CodeBlockMaskResult {
   readonly maskedCharCount: number;
 }
 
-export interface TextacyCodeAnalysisMeta {
+export interface SagaCodeAnalysisMeta {
   readonly mode: 'prose' | 'code';
   readonly language?: string;
   readonly codeBlockCount: number;
@@ -476,13 +476,13 @@ export interface AnalyzeSourceCodeOptions {
 }
 
 /**
- * Deterministic, single-pass source-code analyzer producing a TextacyProseAnalysis
+ * Deterministic, single-pass source-code analyzer producing a SagaProseAnalysis
  * compatible payload (depends_on imports, defines symbols, is_a inheritance, intent summary).
  */
-export function analyzeSourceCodeForTextacy(
+export function analyzeSourceCodeForSaga(
   sourceText: string,
   options: AnalyzeSourceCodeOptions = {},
-): TextacyProseAnalysis {
+): SagaProseAnalysis {
   const moduleName = (options.sourceDoc ?? '').trim() || 'module';
   const language = options.language ?? detectSourceCodeLanguage(moduleName) ?? inferCodeLanguageFallback(sourceText);
   const maxSymbols = Math.max(8, Math.trunc(options.maxSymbols ?? 48));
@@ -701,8 +701,8 @@ export function analyzeSourceCodeForTextacy(
 
   const symbols = exportedSymbols.length > 0 ? exportedSymbols : fallbackSymbols;
   const resolvedIntent = intentSummary || fallbackDocComment;
-  const entities: TextacyExtractedEntity[] = [];
-  const svoTriples: TextacySVOTriple[] = [];
+  const entities: SagaExtractedEntity[] = [];
+  const svoTriples: SagaSVOTriple[] = [];
 
   for (const imp of imports) {
     entities.push({
@@ -821,7 +821,7 @@ export function analyzeSourceCodeForTextacy(
     }
   }
 
-  const keyterms: TextacyKeyterm[] = [];
+  const keyterms: SagaKeyterm[] = [];
   for (const sym of symbols) {
     if (keyterms.length >= 12) break;
     keyterms.push({ term: sym.name, score: 0.9, posPattern: 'CODE_SYMBOL', count: 1 });

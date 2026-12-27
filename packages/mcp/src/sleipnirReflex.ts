@@ -1,5 +1,5 @@
-// @target: /packages/mcp/src/reflexEngine.ts | @lang: typescript | @theory: Zero-LLM Symbolic Reflex Compilation (Template Mining + Forseti NCD + Bifröst Optics + Slime-Mold)
-// @intent: Compile verified non-sealed canon into reusable Ear/Mouth bidirectional templates gated by Kolmogorov compression savings and [BIAS/TIR] echo-chamber checks so recurring patterns run on CPU with zero LLM tokens.
+// @target: /packages/mcp/src/sleipnirReflex.ts | @lang: typescript | @theory: Zero-LLM Symbolic Reflex Compilation (Template Mining + Forseti NCD + Bifröst Optics + Slime-Mold)
+// @intent: Sleipnir — Compile verified non-sealed canon into reusable Ear/Mouth bidirectional templates gated by Kolmogorov compression savings and [BIAS/TIR] echo-chamber checks so recurring patterns run on CPU with zero LLM tokens.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,10 +23,12 @@ import {
   type TemplateSeamCheckResult,
 } from '@workspace/core';
 
+export const SLEIPNIR_CODENAME = 'Sleipnir';
+
 const ROOT_ANCHOR_ID = 'ODIN-RUNE-ROOT-FE-SYD';
 const REFLEX_SIDECAR_FILENAME = 'odin-reflex-templates.json';
 
-export interface ReflexRuleEntry {
+export interface SleipnirRuleEntry {
   readonly rule: BidirectionalTemplateRule;
   readonly compressionSavingsMilli: number;
   readonly netSavingsBytes: number;
@@ -35,7 +37,7 @@ export interface ReflexRuleEntry {
   readonly tirVerified: boolean;
 }
 
-export interface ReflexMiningReport {
+export interface SleipnirMiningReport {
   readonly minedCandidates: number;
   readonly acceptedByNcd: number;
   readonly rejectedByNcd: number;
@@ -43,10 +45,10 @@ export interface ReflexMiningReport {
   readonly prunedBySlimeMold: number;
   readonly activeRuleCount: number;
   readonly avgCompressionSavingsMilli: number;
-  readonly rules: readonly ReflexRuleEntry[];
+  readonly rules: readonly SleipnirRuleEntry[];
 }
 
-export type ReflexEarResult =
+export type SleipnirEarResult =
   | {
       readonly matched: true;
       readonly ruleId: string;
@@ -60,7 +62,7 @@ export type ReflexEarResult =
       readonly checkedRules: number;
     };
 
-export type ReflexMouthResult =
+export type SleipnirMouthResult =
   | {
       readonly ok: true;
       readonly ruleId: string;
@@ -73,55 +75,55 @@ export type ReflexMouthResult =
       readonly missingSlots?: readonly string[];
     };
 
-export function isReflexEarMatch(
-  res: ReflexEarResult,
-): res is Extract<ReflexEarResult, { matched: true }> {
+export function isSleipnirEarMatch(
+  res: SleipnirEarResult,
+): res is Extract<SleipnirEarResult, { matched: true }> {
   return res.matched === true;
 }
 
-export function isReflexMouthFailure(
-  res: ReflexMouthResult,
-): res is Extract<ReflexMouthResult, { ok: false }> {
+export function isSleipnirMouthFailure(
+  res: SleipnirMouthResult,
+): res is Extract<SleipnirMouthResult, { ok: false }> {
   return res.ok === false;
 }
 
-export interface ReflexWeaningMetrics {
+export interface SleipnirWeaningMetrics {
   readonly activeRuleCount: number;
   readonly reflexParseHits: number;
   readonly reflexRealizeHits: number;
   readonly reflexMisses: number;
   readonly estimatedLlmTokensSaved: number;
   readonly avgCompressionSavingsMilli: number;
-  readonly lastMiningReport: Omit<ReflexMiningReport, 'rules'> | null;
+  readonly lastMiningReport: Omit<SleipnirMiningReport, 'rules'> | null;
 }
 
-export interface OdinReflexRegistry {
+export interface SleipnirReflexRegistry {
   mineFromWorld(
     engine: LoreEngineInstance,
     worldId: string,
     observer: string,
     role: ObserverRole,
     codeSnippets?: readonly CodeTemplateSnippetInput[],
-  ): ReflexMiningReport;
-  matchEar(inputText: string): ReflexEarResult;
-  realizeMouth(ruleId: string, bindings: Readonly<Record<string, string>>): ReflexMouthResult;
+  ): SleipnirMiningReport;
+  matchEar(inputText: string): SleipnirEarResult;
+  realizeMouth(ruleId: string, bindings: Readonly<Record<string, string>>): SleipnirMouthResult;
   checkSeams(
     stages: readonly (readonly BidirectionalTemplateRule[])[],
     initialFacts?: readonly string[],
   ): TemplateSeamCheckResult;
-  getEntries(): readonly ReflexRuleEntry[];
-  getMetrics(): ReflexWeaningMetrics;
+  getEntries(): readonly SleipnirRuleEntry[];
+  getMetrics(): SleipnirWeaningMetrics;
   rebindWorkspaceDir(nextWorkspaceDir: string): void;
 }
 
 interface PersistedReflexFile {
   version: 1;
-  entries: ReflexRuleEntry[];
+  entries: SleipnirRuleEntry[];
   reflexParseHits: number;
   reflexRealizeHits: number;
   reflexMisses: number;
   estimatedLlmTokensSaved: number;
-  lastMiningReport: Omit<ReflexMiningReport, 'rules'> | null;
+  lastMiningReport: Omit<SleipnirMiningReport, 'rules'> | null;
 }
 
 function isOpenNonSecretCard(card: CoreCardRecord): boolean {
@@ -216,21 +218,21 @@ function estimateTokensSaved(text: string): number {
   return Math.max(12, Math.ceil(String(text ?? '').length / 4) + 12);
 }
 
-export function createOdinReflexRegistry(options: {
+export function createSleipnirReflexRegistry(options: {
   workspaceDir: string;
   readOnly?: boolean;
   maxRules?: number;
-}): OdinReflexRegistry {
+}): SleipnirReflexRegistry {
   let workspaceDir = path.resolve(options.workspaceDir);
   const readOnly = Boolean(options.readOnly);
   const maxRules = Math.max(4, Math.min(256, Math.trunc(options.maxRules ?? 64)));
 
-  let entries: ReflexRuleEntry[] = [];
+  let entries: SleipnirRuleEntry[] = [];
   let reflexParseHits = 0;
   let reflexRealizeHits = 0;
   let reflexMisses = 0;
   let estimatedLlmTokensSaved = 0;
-  let lastMiningReport: Omit<ReflexMiningReport, 'rules'> | null = null;
+  let lastMiningReport: Omit<SleipnirMiningReport, 'rules'> | null = null;
   let pendingOutcomes: SlimeMoldTemplateOutcome[] = [];
 
   const filePath = (): string => path.join(workspaceDir, REFLEX_SIDECAR_FILENAME);
@@ -248,7 +250,7 @@ export function createOdinReflexRegistry(options: {
       if (!fs.existsSync(p)) return;
       const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<PersistedReflexFile>;
       if (parsed && Array.isArray(parsed.entries)) {
-        entries = parsed.entries.filter((e): e is ReflexRuleEntry => Boolean(e?.rule?.id && e?.rule?.pattern));
+        entries = parsed.entries.filter((e): e is SleipnirRuleEntry => Boolean(e?.rule?.id && e?.rule?.pattern));
       }
       if (typeof parsed.reflexParseHits === 'number') reflexParseHits = parsed.reflexParseHits;
       if (typeof parsed.reflexRealizeHits === 'number') reflexRealizeHits = parsed.reflexRealizeHits;
@@ -302,7 +304,7 @@ export function createOdinReflexRegistry(options: {
       observer: string,
       role: ObserverRole,
       codeSnippets: readonly CodeTemplateSnippetInput[] = [],
-    ): ReflexMiningReport {
+    ): SleipnirMiningReport {
       const world = engine.store.getWorld(worldId);
       // Heimdall Gate: strictly open, non-sealed, non-isolated, non-hidden cards (even for creator).
       const openCards = engine.queries.card
@@ -319,14 +321,14 @@ export function createOdinReflexRegistry(options: {
       const codeCandidates = codeSnippets.length > 0 ? mineCodeTemplates(codeSnippets) : [];
       const candidates = [...proseCandidates, ...codeCandidates];
 
-      const existingById = new Map<string, ReflexRuleEntry>();
+      const existingById = new Map<string, SleipnirRuleEntry>();
       for (const e of entries) existingById.set(e.rule.id, e);
 
       let acceptedByNcd = 0;
       let rejectedByNcd = 0;
       let rejectedByTir = 0;
 
-      const mergedById = new Map<string, ReflexRuleEntry>(existingById);
+      const mergedById = new Map<string, SleipnirRuleEntry>(existingById);
 
       for (const rule of candidates) {
         const corpus = buildRuleCorpus(rule, openCardByNuid, openCards, openLinks, codeSnippets);
@@ -385,7 +387,7 @@ export function createOdinReflexRegistry(options: {
       const selection = runSlimeMoldTemplateSelection(allRules, pendingOutcomes);
       pendingOutcomes = [];
       const prunedSet = new Set(selection.prunedRuleIds);
-      const nextEntries: ReflexRuleEntry[] = [];
+      const nextEntries: SleipnirRuleEntry[] = [];
       for (const surviving of selection.survivingRules) {
         if (prunedSet.has(surviving.id)) continue;
         const meta = mergedById.get(surviving.id);
@@ -399,7 +401,7 @@ export function createOdinReflexRegistry(options: {
       entries = nextEntries.slice(0, maxRules);
 
       const avgCompressionSavingsMilli = computeAvgSavings();
-      const summary: Omit<ReflexMiningReport, 'rules'> = {
+      const summary: Omit<SleipnirMiningReport, 'rules'> = {
         minedCandidates: candidates.length,
         acceptedByNcd,
         rejectedByNcd,
@@ -414,7 +416,7 @@ export function createOdinReflexRegistry(options: {
       return { ...summary, rules: [...entries] };
     },
 
-    matchEar(inputText: string): ReflexEarResult {
+    matchEar(inputText: string): SleipnirEarResult {
       const text = String(inputText ?? '').trim();
       let checkedRules = 0;
       for (let i = 0; i < entries.length; i += 1) {
@@ -444,7 +446,7 @@ export function createOdinReflexRegistry(options: {
       return { matched: false, checkedRules };
     },
 
-    realizeMouth(ruleId: string, bindings: Readonly<Record<string, string>>): ReflexMouthResult {
+    realizeMouth(ruleId: string, bindings: Readonly<Record<string, string>>): SleipnirMouthResult {
       const idx = entries.findIndex((e) => e.rule.id === ruleId);
       if (idx < 0) {
         return { ok: false, error: 'rule_not_found' };

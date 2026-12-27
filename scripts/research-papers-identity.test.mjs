@@ -10,8 +10,8 @@ import {
   mentionScope,
 } from '../packages/core/dist/index.js';
 import {
-  LocalSemanticIndex,
-  analyzeProseWithTextacy,
+  GeriFrekiIndex,
+  analyzeProseWithSaga,
   cleanAcademicProse,
 } from '../packages/linguistics/dist/index.js';
 import { extractTextFromPdfBuffer } from '../apps/observatory/pdfExtract.mjs';
@@ -79,14 +79,14 @@ test('academic PDF cleanup decodes TeX ligatures, rejoins hyphenated words, and 
   const body = `${'Memory consolidation transfers hippocampal episodes to neocortex during sleep. '.repeat(70)}\n\narXiv:2304.03442v2 [cs.HC] 6 Aug 2023\n\nReferences\nZiegler et al., 2021. Neural Replay Benchmarks. Proceedings of NeurIPS, pp. 101-112.\nVaswani et al., 2017. Attention is all you need.\n`;
   const trimmed = cleanAcademicProse(body);
   assert.equal(trimmed.includes('Ziegler et al.'), false);
-  const analysis = analyzeProseWithTextacy(body, { sourceDoc: 'paper-sample' });
+  const analysis = analyzeProseWithSaga(body, { sourceDoc: 'paper-sample' });
   const names = analysis.entities.map((e) => entityIdentityKey(e.name));
   assert.equal(names.includes('ziegler'), false);
   assert.equal(names.includes('arxiv'), false);
 });
 
-test('LocalSemanticIndex ranks distinctive technical concepts via IDF and aliases/relations', () => {
-  const index = new LocalSemanticIndex();
+test('GeriFrekiIndex ranks distinctive technical concepts via IDF and aliases/relations', () => {
+  const index = new GeriFrekiIndex();
   index.upsert('C-1', 'Agent Loop', 'An agent observes the environment and runs a loop.', ['cpt']);
   index.upsert('C-2', 'Hippocampus', 'Fast episodic encoder enabling interleaved consolidation.', ['cpt'], {
     aliases: ['hippocampal memory'],

@@ -1,5 +1,5 @@
-// @target: /packages/linguistics/src/contextacyCompounds.ts | @lang: typescript | @theory: Computational Linguistics & Compositional Semantics
-// @intent: CONtextacy — Contextual Compound Concept Recognition & Compositional Synthesis for multi-word concepts ("murder mystery", "race car", "taco tuesday") grounded in Yggdrasil + Textacy.
+// @target: /packages/linguistics/src/sagaCompounds.ts | @lang: typescript | @theory: Computational Linguistics & Compositional Semantics
+// @intent: Saga — CONtextacy — Contextual Compound Concept Recognition & Compositional Synthesis for multi-word concepts ("murder mystery", "race car", "taco tuesday") grounded in Yggdrasil + Textacy.
 
 import {
   getDefaultYggdrasilLexicon,
@@ -12,7 +12,9 @@ import {
   segmentProseSentences,
   tagSentencePOS,
   type LinguisticToken,
-} from './textacyProseEngine';
+} from './sagaProseEngine';
+
+export const SAGA_COMPOUNDS_CODENAME = 'Saga';
 
 export type CompoundPatternKind = 'noun_noun' | 'mod_noun' | 'noun_weekday' | 'adj_noun';
 

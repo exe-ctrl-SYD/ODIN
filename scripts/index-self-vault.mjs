@@ -9,8 +9,8 @@ import {
   defaultPermsForBoundaryState,
 } from '../packages/core/dist/index.js';
 import {
-  CardBodyBlobStore,
-  indexRepositoryWithAstEar,
+  OdrerirBlobStore,
+  indexRepositoryWithVor,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
   resolveWorkspacePaths,
@@ -50,7 +50,7 @@ const ARCHITECTURE_NODES = [
     nuid: 'ODIN-SYS-PKG_STORE',
     title: '@workspace/core-store-json',
     tags: ['package', 'persistence'],
-    summary: 'Mimir JSON vault persistence, CardBodyBlobStore, AST-Ear indexer, odinDoctor, and ROM vault support.',
+    summary: 'Mimir JSON vault persistence, OdrerirBlobStore, AST-Ear indexer, odinDoctor, and ROM vault support.',
     entrypoints: ['packages/core-store-json/src/index.ts'],
   },
   {
@@ -64,7 +64,7 @@ const ARCHITECTURE_NODES = [
     nuid: 'ODIN-SYS-PKG_LINGUISTICS',
     title: '@workspace/linguistics',
     tags: ['package', 'nlp'],
-    summary: 'Textacy NLP prose engine, Int8 LocalSemanticIndex, seeded Tracery, and loopback LM bridge.',
+    summary: 'Textacy NLP prose engine, Int8 GeriFrekiIndex, seeded Tracery, and loopback LM bridge.',
     entrypoints: ['packages/linguistics/src/index.ts'],
   },
   {
@@ -479,7 +479,7 @@ function main() {
     let symbolCount = 0;
     const fileNuidByPath = new Map();
     {
-      const astRes = indexRepositoryWithAstEar({
+      const astRes = indexRepositoryWithVor({
         repoRoot: REPO_ROOT,
         includeTests: flags.includeTests,
         ...(flags.noScripts ? { includeRoots: SRC_ONLY_INCLUDE_ROOTS } : {}),
@@ -651,13 +651,13 @@ function main() {
       world.links.length = writeIdx;
     }
 
-    // Spill large card bodies into CardBodyBlobStore without duplicate writes
+    // Spill large card bodies into OdrerirBlobStore without duplicate writes
     let spilledBodies = 0;
     let blobCompacted = false;
     let blobPruned = 0;
     let blobStats;
     {
-      const blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
       const liveSpilledNuids = new Set();
       for (const card of world.cards.values()) {
         if (!card || card.deleted) continue;

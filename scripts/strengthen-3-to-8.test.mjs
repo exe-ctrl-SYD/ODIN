@@ -19,21 +19,21 @@ import {
   runEightSleepForgettingCheck,
   validateLoreScriptV5AgainstGbnf,
 } from '../packages/core/dist/index.js';
-import { ColanderPager } from '../packages/core-store-json/dist/index.js';
+import { HelheimPager } from '../packages/core-store-json/dist/index.js';
 import {
   runHostileWedgeCanonTest,
-  runStrainerFuzzAudit,
-  runTrivetLuckMeterSuite,
+  runTyrStrainerAudit,
+  runTyrLuckMeterSuite,
   runZebraLogicCluePickerSuite,
 } from '../packages/linguistics/dist/index.js';
 import {
-  REFINERY_REJECT_REASONS,
+  SINDRI_REJECT_REASONS,
   SEALED_HUMAN_HOLDOUT_HASHES_50,
   auditLiveVaultAndTrajectoryCensus,
-  exportRefineryV2Dataset,
+  exportSindriRefineryDataset,
   loadExternalHumanHoldoutJsonl,
   runHostileSwarmWriteTest,
-  runRefinerySieveCensus,
+  runSindriSieveCensus,
 } from '../packages/swarm/dist/index.js';
 
 function getSealedDir() {
@@ -127,14 +127,14 @@ test('Build 4: Blind CluePicker on repo ZebraLogic parser + shuffled clues + fai
 });
 
 test('Build 3: Blind Trivet (zero clueMetaByNuid, shuffled clues) + rewired control + Observatory Notes Drawer HTML', () => {
-  const trivetSrc = fs.readFileSync(path.resolve('packages/linguistics/src/trivetEngine.ts'), 'utf8');
+  const trivetSrc = fs.readFileSync(path.resolve('packages/linguistics/src/tyrTrivet.ts'), 'utf8');
   assert.equal(trivetSrc.includes('clueMetaByNuid'), false);
 
   const sealedDir = getSealedDir();
   const sealedPath = sealedDir ? path.join(sealedDir, 'build3-trivet-sealed-10.json') : '';
   const externalSealedSpecs = sealedPath && fs.existsSync(sealedPath) ? JSON.parse(fs.readFileSync(sealedPath, 'utf8')) : [];
 
-  const report = runTrivetLuckMeterSuite({ devCount: 20, rewiredCount: 20, externalSealedSpecs });
+  const report = runTyrLuckMeterSuite({ devCount: 20, rewiredCount: 20, externalSealedSpecs });
   console.log('[Build 3 Trivet]', JSON.stringify({ devWins: report.luckMeter.dev.wins, devSolved: report.devSolvedCount, sealedWins: report.luckMeter.sealed.wins, sealedSolved: report.sealedSolvedCount, rewiredWins: report.luckMeter.rewired?.wins, rewiredSolved: report.rewiredSolvedCount }));
 
   assert.equal(report.passed, true);
@@ -172,7 +172,7 @@ test('Build 5: Eight-Sleep Forgetting Check where Sleep itself updates supersede
 });
 
 test('Build 6: Strainer 1,000 structurally unique fuzz inputs + real write attempts & Hostile-Wedge Canon Test', () => {
-  const fuzz = runStrainerFuzzAudit({ iterations: 1000 });
+  const fuzz = runTyrStrainerAudit({ iterations: 1000 });
   assert.equal(fuzz.iterations, 1000);
   assert.equal(fuzz.uniqueInputCount, 1000);
   assert.equal(fuzz.zeroUngroundedOutputs, true);
@@ -217,11 +217,11 @@ test('Build 7 & Full Observatory Wiring: live Colander paging, 2a Sleep mirror g
         updatedAt: i,
       });
     }
-    const pager = new ColanderPager(colanderFile);
-    const ev = pager.evictToColander(engine, { maxHotCards: 50, salienceByNuid: { 'CPT-COL-0001': -100 } });
+    const pager = new HelheimPager(colanderFile);
+    const ev = pager.evictToHelheim(engine, { maxHotCards: 50, salienceByNuid: { 'CPT-COL-0001': -100 } });
     assert.equal(ev.hotCardCount, 50);
     assert.equal(ev.coldCardCount, 250);
-    assert.equal(pager.pageInFromColander(engine, 'Archive Node 1').restoredNuids.includes('CPT-COL-0001'), true);
+    assert.equal(pager.pageInFromHelheim(engine, 'Archive Node 1').restoredNuids.includes('CPT-COL-0001'), true);
 
     // 2. Live Observatory HTTP Server
     process.env.ODIN_NO_LISTEN = '1';
@@ -432,7 +432,7 @@ test('Build 8: GBNF validator + Ondine 5-point 50-row Refinery v2 export + non-t
   assert.equal(validateLoreScriptV5AgainstGbnf('INVALID UNQUOTED SYNTAX').valid, false);
 
   // Confirm repo contains zero template HoldoutSubject_ fixtures
-  const refSrc = fs.readFileSync(path.resolve('packages/swarm/src/refineryV2.ts'), 'utf8');
+  const refSrc = fs.readFileSync(path.resolve('packages/swarm/src/sindriRefinery.ts'), 'utf8');
   assert.equal(refSrc.includes('HoldoutSubject_'), false);
 
   const episodes = [];
@@ -495,10 +495,10 @@ test('Build 8: GBNF validator + Ondine 5-point 50-row Refinery v2 export + non-t
     }
   }
 
-  const exportedA = exportRefineryV2Dataset(episodes);
-  const exportedB = exportRefineryV2Dataset(episodes);
+  const exportedA = exportSindriRefineryDataset(episodes);
+  const exportedB = exportSindriRefineryDataset(episodes);
   const allExportedRows = [...exportedA.trainRows, ...exportedA.devRows];
-  const validRejectSet = new Set(REFINERY_REJECT_REASONS);
+  const validRejectSet = new Set(SINDRI_REJECT_REASONS);
 
   assert.equal(exportedA.leakedRealIdCount, 0);
   assert.equal(Object.keys(exportedA.sidecarByMaskMapId).length, 50);
@@ -510,7 +510,7 @@ test('Build 8: GBNF validator + Ondine 5-point 50-row Refinery v2 export + non-t
   assert.ok(allExportedRows.some((r) => r.rejectReason === 'insufficient_provenance'));
   assert.equal(exportedA.skippedHoldoutCount, injectedCount);
 
-  const census = runRefinerySieveCensus(allExportedRows);
+  const census = runSindriSieveCensus(allExportedRows);
   assert.equal(census.totalRows, 50);
   assert.equal(census.holdoutCount, 50);
   assert.equal(census.trainCount, 35);

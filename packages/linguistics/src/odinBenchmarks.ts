@@ -34,11 +34,11 @@ import {
   type LoreEngineInstance,
   type ObserverRole,
 } from '@workspace/core';
-import { LocalSemanticIndex, type SemanticSearchHit } from './semanticIndex';
+import { GeriFrekiIndex, type GeriFrekiSearchHit } from './geriFrekiIndex';
 import {
   analyzeLargeProseInChunks,
-  type ChunkedTextacyProseAnalysis,
-} from './textacyProseEngine';
+  type ChunkedSagaProseAnalysis,
+} from './sagaProseEngine';
 import { estimateTokenCount } from './tokenMetrics';
 
 function hasOwn(obj: object, key: string): boolean {
@@ -237,7 +237,7 @@ export interface BookIngestionBenchmarkResult {
   arena: FactArena;
   worldId: string;
   sourceDoc: string;
-  analysis: ChunkedTextacyProseAnalysis;
+  analysis: ChunkedSagaProseAnalysis;
   stats: {
     totalChars: number;
     readChars: number;
@@ -634,7 +634,7 @@ export function retrieveOdinContextPacket(
       visibleByNuid.has(l.targetNuid),
   );
 
-  const index = new LocalSemanticIndex();
+  const index = new GeriFrekiIndex();
   for (const card of visibleCards) {
     const aliases = aliasesByTarget.get(card.nuid) ?? [];
     const incidentLabels: string[] = [];
@@ -2248,7 +2248,7 @@ export interface VaultQueryGroundingResult {
 
 export function evaluateVaultQueryGrounding(input: {
   query: string;
-  semanticHits: readonly SemanticSearchHit[];
+  semanticHits: readonly GeriFrekiSearchHit[];
   cards: readonly CoreCardRecord[];
   links: readonly CoreLinkRecord[];
   aliasesByTarget?: ReadonlyMap<string, readonly string[]>;

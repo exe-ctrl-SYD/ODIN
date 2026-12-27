@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   scanAndMaskEmbeddedCodeBlocks,
 } from '../packages/linguistics/dist/index.js';
 import { createHeadlessOdinSession, createOdinMcpServer } from '../packages/mcp/dist/index.js';
@@ -102,7 +102,7 @@ test('scanAndMaskEmbeddedCodeBlocks masks fences, unclosed fences, and braced Ru
   assert.equal(res.maskedText.includes('belief_one'), false);
   assert.equal(res.maskedText.includes('UnclosedFenceToken'), false);
 
-  const analysis = analyzeProseWithTextacy(sample, { sourceDoc: 'notes.md' });
+  const analysis = analyzeProseWithSaga(sample, { sourceDoc: 'notes.md' });
   assert.equal(analysis.codeMeta?.mode, 'prose');
   assert.equal(analysis.codeMeta?.codeBlockCount, 4);
   assert.equal(analysis.codeMeta?.inlineCodeCount, 2);

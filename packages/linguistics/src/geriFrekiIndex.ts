@@ -1,12 +1,14 @@
-// @target: /packages/linguistics/src/semanticIndex.ts [new file] | @lang: typescript | @theory: Information Retrieval & Quantized Vector Spaces
-// @intent: Lightweight local semantic vector index using quantized Int8Array projections (offline char-3gram + Yggdrasil hypernym expansion) with optional loopback Ollama /api/embeddings upgrade.
+// @target: /packages/linguistics/src/geriFrekiIndex.ts [new file] | @lang: typescript | @theory: Information Retrieval & Quantized Vector Spaces
+// @intent: GeriFreki — Lightweight local semantic vector index using quantized Int8Array projections (offline char-3gram + Yggdrasil hypernym expansion) with optional loopback Ollama /api/embeddings upgrade.
 
 import { compareCodeUnit, getDefaultYggdrasilLexicon } from '@workspace/core';
 import { isLoopbackEndpoint } from './localModelBridge';
 
-export const SEMANTIC_VECTOR_DIM = 256 as const;
+export const GERI_FREKI_CODENAME = 'GeriFreki';
 
-export interface SemanticSearchHit {
+export const GERI_FREKI_VECTOR_DIM = 256 as const;
+
+export interface GeriFrekiSearchHit {
   nuid: string;
   title: string;
   scoreMilli: number;
@@ -88,19 +90,19 @@ function quantizeFloatToInt8(acc: Float32Array): { vector: Int8Array; normSq: nu
  * 2. Character 3-grams (weight 1.0 — resilient to plurals, suffixes, and typos)
  * 3. Yggdrasil hypernym & synonym expansion (weight 1.8 — connects "poodle" -> "dog" -> "canine" -> "animal")
  */
-export function buildOfflineSemanticVector(text: string): {
+export function buildGeriFrekiVector(text: string): {
   vector: Int8Array;
   normSq: number;
   tokens: Set<string>;
 } {
-  const acc = new Float32Array(SEMANTIC_VECTOR_DIM);
+  const acc = new Float32Array(GERI_FREKI_VECTOR_DIM);
   const tokens = extractNormalizedTokens(text);
   const tokenSet = new Set<string>(tokens);
   const lexicon = getDefaultYggdrasilLexicon();
 
   const addFeature = (feat: string, weight: number): void => {
     const h = fnv1a32(feat);
-    const idx = h & (SEMANTIC_VECTOR_DIM - 1);
+    const idx = h & (GERI_FREKI_VECTOR_DIM - 1);
     const sign = (h & 0x100) === 0 ? 1 : -1;
     acc[idx] += sign * weight;
   };
@@ -174,13 +176,13 @@ export async function embedViaLoopback(
     const data = (await resp.json()) as { embedding?: number[] };
     if (!Array.isArray(data.embedding) || data.embedding.length === 0) return null;
 
-    // Fold arbitrary embedding dimension into SEMANTIC_VECTOR_DIM via signed deterministic CountSketch
-    const acc = new Float32Array(SEMANTIC_VECTOR_DIM);
+    // Fold arbitrary embedding dimension into GERI_FREKI_VECTOR_DIM via signed deterministic CountSketch
+    const acc = new Float32Array(GERI_FREKI_VECTOR_DIM);
     for (let i = 0; i < data.embedding.length; i += 1) {
       const val = Number(data.embedding[i]);
       if (!Number.isFinite(val)) continue;
       const sign = ((Math.imul(i + 1, 2654435761) >>> 31) & 1) === 1 ? -1 : 1;
-      acc[i & (SEMANTIC_VECTOR_DIM - 1)] += val * sign;
+      acc[i & (GERI_FREKI_VECTOR_DIM - 1)] += val * sign;
     }
     return quantizeFloatToInt8(acc);
   } catch {
@@ -190,12 +192,12 @@ export async function embedViaLoopback(
   }
 }
 
-export interface SemanticUpsertOptions {
+export interface GeriFrekiUpsertOptions {
   aliases?: readonly string[];
   relations?: readonly string[];
 }
 
-export class LocalSemanticIndex {
+export class GeriFrekiIndex {
   private readonly entries = new Map<string, IndexedEntry>();
   private readonly docFreq = new Map<string, number>();
 
@@ -235,14 +237,14 @@ export class LocalSemanticIndex {
     title: string,
     body = '',
     tags: readonly string[] = [],
-    extra?: SemanticUpsertOptions,
+    extra?: GeriFrekiUpsertOptions,
   ): void {
     const aliases = extra?.aliases ?? [];
     const relations = extra?.relations ?? [];
     const aliasText = aliases.join(' ');
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
-    const { vector, normSq, tokens } = buildOfflineSemanticVector(combined);
+    const { vector, normSq, tokens } = buildGeriFrekiVector(combined);
     const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
     const prev = this.entries.get(nuid);
     if (prev) this.decrementDocFreq(prev);
@@ -256,14 +258,14 @@ export class LocalSemanticIndex {
     body = '',
     tags: readonly string[] = [],
     loopback?: { endpointUrl?: string; model?: string },
-    extra?: SemanticUpsertOptions,
+    extra?: GeriFrekiUpsertOptions,
   ): Promise<'loopback-embedding' | 'offline-quantized'> {
     const aliases = extra?.aliases ?? [];
     const relations = extra?.relations ?? [];
     const aliasText = aliases.join(' ');
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
-    const offline = buildOfflineSemanticVector(combined);
+    const offline = buildGeriFrekiVector(combined);
     const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
     const prev = this.entries.get(nuid);
     if (prev) this.decrementDocFreq(prev);
@@ -299,7 +301,7 @@ export class LocalSemanticIndex {
     query: string,
     topK = 5,
     loopback?: { endpointUrl?: string; model?: string },
-  ): Promise<SemanticSearchHit[]> {
+  ): Promise<GeriFrekiSearchHit[]> {
     const offlineHits = this.search(query, Math.max(topK * 2, 10));
     if (!loopback?.endpointUrl || !isLoopbackEndpoint(loopback.endpointUrl) || !query.trim()) {
       return offlineHits.slice(0, topK);
@@ -308,13 +310,13 @@ export class LocalSemanticIndex {
     if (!qEmb || qEmb.normSq === 0) return offlineHits.slice(0, topK);
     const qNorm = Math.sqrt(qEmb.normSq);
     const offlineMap = new Map(offlineHits.map((h) => [h.nuid, h]));
-    const blended: SemanticSearchHit[] = [];
+    const blended: GeriFrekiSearchHit[] = [];
     for (const entry of this.entries.values()) {
       const base = offlineMap.get(entry.nuid);
       let neuralCos = 0;
       if (entry.neuralVector && entry.neuralNormSq) {
         let dot = 0;
-        for (let i = 0; i < SEMANTIC_VECTOR_DIM; i += 1) {
+        for (let i = 0; i < GERI_FREKI_VECTOR_DIM; i += 1) {
           dot += qEmb.vector[i] * entry.neuralVector[i];
         }
         neuralCos = Math.max(0, dot / (qNorm * Math.sqrt(entry.neuralNormSq)));
@@ -337,9 +339,9 @@ export class LocalSemanticIndex {
     return blended.slice(0, topK);
   }
 
-  public search(query: string, topK = 5): SemanticSearchHit[] {
+  public search(query: string, topK = 5): GeriFrekiSearchHit[] {
     if (this.entries.size === 0 || !query.trim()) return [];
-    const q = buildOfflineSemanticVector(query);
+    const q = buildGeriFrekiVector(query);
     if (q.normSq === 0) return [];
     const qNorm = Math.sqrt(q.normSq);
     const docCount = Math.max(1, this.entries.size);
@@ -358,13 +360,13 @@ export class LocalSemanticIndex {
       for (const tok of q.tokens) maxPossibleIdf += tokenIdf.get(tok) ?? 1;
     }
 
-    const hits: SemanticSearchHit[] = [];
+    const hits: GeriFrekiSearchHit[] = [];
     for (const entry of this.entries.values()) {
       if (entry.normSq === 0) continue;
       let dot = 0;
       const a = q.vector;
       const b = entry.vector;
-      for (let i = 0; i < SEMANTIC_VECTOR_DIM; i += 1) {
+      for (let i = 0; i < GERI_FREKI_VECTOR_DIM; i += 1) {
         dot += a[i] * b[i];
       }
       const cosine = Math.max(0, dot / (qNorm * Math.sqrt(entry.normSq)));

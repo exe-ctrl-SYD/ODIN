@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
   loadWorldVaultFromDisk,
 } from '../packages/core-store-json/dist/index.js';
 import {
@@ -282,7 +282,7 @@ function main() {
       settings: loaded.settings ?? {},
     };
   } else {
-    const ast = indexRepositoryWithAstEar({ repoRoot: repoReal, includeTests: true });
+    const ast = indexRepositoryWithVor({ repoRoot: repoReal, includeTests: true });
     world = ast.engine.store.getWorld('default');
   }
 

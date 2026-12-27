@@ -15,7 +15,7 @@ import {
 import {
   createVaultSnapshot,
   diffVaultSnapshots,
-  runOdinDoctor,
+  runVarDoctor,
   runPhase7OrgansSmokeProbe,
   runSideBySideProofDemo,
 } from '../../../../packages/core-store-json/dist/index.js';
@@ -602,7 +602,7 @@ if (req.method === 'POST' && url.pathname === '/api/diagnostics/run-tests') {
 
 if (req.method === 'GET' && url.pathname === '/api/doctor') {
     const repoRoot = path.resolve(OBSERVATORY_DIR, '../..');
-    const report = runOdinDoctor({ repoRoot });
+    const report = runVarDoctor({ repoRoot });
     sendJson(res, 200, { ok: report.ok, report });
     return true;
   }

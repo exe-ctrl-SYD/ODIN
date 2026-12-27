@@ -33,19 +33,19 @@ import {
   stepRspMedium,
 } from '../../../../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
-  buildSeededTrivetMysteryWorld,
+  analyzeProseWithSaga,
+  buildSeededTyrMysteryWorld,
   generateGroundedOrLoopback,
   getLoopbackLmMutexStatus,
   isLoopbackEndpoint,
   preExtractDeterministicScaffold,
   runHostileWedgeCanonTest,
-  runStrainerFuzzAudit,
-  runTrivetInvestigation,
+  runTyrStrainerAudit,
+  runTyrInvestigation,
 } from '../../../../packages/linguistics/dist/index.js';
 import {
-  exportRefineryV2Dataset,
-  runRefinerySieveCensus,
+  exportSindriRefineryDataset,
+  runSindriSieveCensus,
   runYmirDraftInSandbox,
 } from '../../../../packages/swarm/dist/index.js';
 import {
@@ -90,16 +90,16 @@ import { buildStatePayload } from '../statePayloads.mjs';
 import {
   allocateNextNuid,
   ensureFactBeliefStore,
-  evictVaultToColander,
+  evictVaultToHelheim,
   findCardByRef,
   getActiveParsedWhispers,
   getFocalNuid,
-  getOrCreateColanderPager,
+  getOrCreateHelheimPager,
   getWorldActionRegistry,
   hasDuplicateLink,
   makeUniqueLinkId,
   materializeConceptCardIntoVault,
-  pageInVaultFromColander,
+  pageInVaultFromHelheim,
   persistPersonalVault,
   resolveRecognizedSigil,
   setLearningFrozen,
@@ -742,7 +742,7 @@ if (req.method === 'POST' && url.pathname === '/api/synthesis/ingest-thought') {
 
     const world = rt.state.engine.store.getWorld('default');
     const lexicon = getDefaultYggdrasilLexicon();
-    const analysis = analyzeProseWithTextacy(rawText || rawTitle);
+    const analysis = analyzeProseWithSaga(rawText || rawTitle);
     const scaffold = preExtractDeterministicScaffold(rawText || rawTitle);
 
     // Derive clean title if not explicitly supplied
@@ -1413,7 +1413,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/colander/status') {
-    const pager = getOrCreateColanderPager();
+    const pager = getOrCreateHelheimPager();
     const liveStatus = pager.getStatus(rt.state.engine);
     rt.colanderStats = liveStatus;
     sendJson(res, 200, {
@@ -1429,7 +1429,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
     if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/colander/evict')) return true;
     const maxHot = Math.max(1, Math.trunc(Number(body?.maxHotCards ?? 128)));
     if (body?.autoCap === true) rt.colanderMaxHotCards = maxHot;
-    const ev = evictVaultToColander(maxHot);
+    const ev = evictVaultToHelheim(maxHot);
     sendJson(res, 200, { ok: true, ...ev, status: rt.colanderStats });
     return true;
   }
@@ -1437,7 +1437,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   if (req.method === 'POST' && url.pathname === '/api/colander/page-in') {
     const body = await readJsonBody(req);
     if (rejectNonCreatorRole(res, body?.role ?? url.searchParams.get('role'), '/api/colander/page-in')) return true;
-    const paged = pageInVaultFromColander(body?.query ?? body?.nuids ?? '', {
+    const paged = pageInVaultFromHelheim(body?.query ?? body?.nuids ?? '', {
       includeOneHopNeighbors: body?.includeOneHopNeighbors !== false,
       maxRestore: Number(body?.maxRestore ?? 16),
     });
@@ -1451,8 +1451,8 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
     const seed = String(body?.seed ?? 'trivet-api-1');
     const question = String(body?.question ?? 'Who caused Substation Relay Tampering?');
     const opener = body?.opener ?? 'nextBestClue';
-    const fixture = buildSeededTrivetMysteryWorld(worldId, seed, { rewireEdges: Boolean(body?.rewireEdges) });
-    const result = runTrivetInvestigation(fixture, question, {
+    const fixture = buildSeededTyrMysteryWorld(worldId, seed, { rewireEdges: Boolean(body?.rewireEdges) });
+    const result = runTyrInvestigation(fixture, question, {
       opener,
       maxLooks: Number(body?.maxLooks ?? 5),
       observer: String(body?.observer ?? 'agent:ops-gamma'),
@@ -1482,7 +1482,7 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
   if (req.method === 'POST' && url.pathname === '/api/strainer/audit') {
     const body = await readJsonBody(req);
     const iterations = Math.max(1, Math.min(200, Math.trunc(Number(body?.iterations ?? 25))));
-    const fuzz = runStrainerFuzzAudit({ iterations });
+    const fuzz = runTyrStrainerAudit({ iterations });
     const wedge = runHostileWedgeCanonTest();
     sendJson(res, 200, { ok: true, fuzz, wedge });
     return true;
@@ -1495,9 +1495,9 @@ if (req.method === 'GET' && url.pathname === '/api/cortex/audit') {
       return true;
     }
     const episodes = body.episodes;
-    const exported = exportRefineryV2Dataset(episodes);
+    const exported = exportSindriRefineryDataset(episodes);
     const allRows = [...exported.trainRows, ...exported.devRows];
-    const census = runRefinerySieveCensus(allRows, Number(body?.holdoutCount ?? 50));
+    const census = runSindriSieveCensus(allRows, Number(body?.holdoutCount ?? 50));
     sendJson(res, 200, {
       ok: true,
       datasetHash: exported.datasetHash,

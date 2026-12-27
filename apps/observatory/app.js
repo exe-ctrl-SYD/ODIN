@@ -4841,7 +4841,7 @@ document.getElementById('ygg-paste-add')?.addEventListener('click', () => {
 
 document.getElementById('ygg-btn-plan')?.addEventListener('click', (e) =>
   withButtonLoading(e.currentTarget, 'Planning Dry-Run...', async () => {
-    const extractWithTextacy = document.getElementById('ygg-parse-mode').value === 'auto';
+    const extractWithSaga = document.getElementById('ygg-parse-mode').value === 'auto';
     const worldCode = document.getElementById('ygg-world-code').value.trim() || 'ODIN';
     const creatorCode = document.getElementById('ygg-creator-code').value.trim() || 'SYD';
     const filesPayload = yggQueue.map((f) => ({
@@ -4853,7 +4853,7 @@ document.getElementById('ygg-btn-plan')?.addEventListener('click', (e) =>
 
     const data = await api('/api/yggdrasil/plan', 'POST', {
       files: filesPayload,
-      extractWithTextacy,
+      extractWithSaga,
       worldCode,
       creatorCode,
     });

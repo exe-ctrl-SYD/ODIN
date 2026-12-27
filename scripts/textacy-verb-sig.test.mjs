@@ -15,7 +15,7 @@ import {
   runCoreSleepCycleStep,
 } from '../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   chooseIngestSig,
   extractEntityVerbRoles,
 } from '../packages/linguistics/dist/index.js';
@@ -111,7 +111,7 @@ test('Step 6.2: World-pack verb roles never dump full sentence into body; Glimme
   assert.equal(vote.voteSig, 'LOC');
   assert.equal(vote.strongOverride, false);
 
-  const analysis = analyzeProseWithTextacy(sentence);
+  const analysis = analyzeProseWithSaga(sentence);
   const glim = analysis.entities.find((e) => e.name === 'Glimmerwick');
   assert.ok(glim, 'Expected Glimmerwick entity');
   assert.ok(['BEI', 'CHA'].includes(glim.sig), `Expected BEI/CHA for Glimmerwick, got ${glim.sig}`);

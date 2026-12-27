@@ -120,13 +120,13 @@ async function waitForServerReady(baseUrl, timeoutMs = 15_000) {
   throw new Error(`Timed out waiting for Observatory at ${baseUrl}`);
 }
 
-test('1. PANTHEON_MANIFEST promotes 5 organs to live (23 live / 3 opt-in; Ratatoskr opt-in) with default-ON toggles', () => {
+test('1. PANTHEON_MANIFEST promotes 5 organs to live (37 live / 4 opt-in; Ratatoskr opt-in) with default-ON toggles', () => {
   const live = PANTHEON_MANIFEST.filter((e) => (e.status ?? 'live') === 'live');
   const optIn = PANTHEON_MANIFEST.filter((e) => e.status === 'opt-in');
-  assert.equal(live.length, 23, `Expected 23 live organs, got ${live.length}`);
-  assert.equal(optIn.length, 3, `Expected 3 opt-in organs, got ${optIn.length}`);
+  assert.equal(live.length, 37, `Expected 37 live organs, got ${live.length}`);
+  assert.equal(optIn.length, 4, `Expected 4 opt-in organs, got ${optIn.length}`);
   const optInNames = optIn.map((e) => e.norseName).sort();
-  assert.deepEqual(optInNames, ['Hlidskjalf', 'Midgard (Planetary)', 'Ratatoskr']);
+  assert.deepEqual(optInNames, ['Hlidskjalf', 'Midgard (Planetary)', 'Ratatoskr', 'Sindri']);
 
   for (const name of ['Syn', 'Sköll & Hati', 'Forseti', 'Niflheim', 'Bifröst (Optics)']) {
     const entry = PANTHEON_MANIFEST.find((e) => e.norseName === name);
@@ -716,8 +716,8 @@ test('8. Observatory /api/organs/phase7-probe reports live toggles, manifest cou
     assert.equal(probeJson.ok, true);
     assert.equal(probeJson.probe.ok, true);
     assert.deepEqual(probeJson.liveOrgans.toggles, DEFAULT_PANTHEON_ORGAN_TOGGLES);
-    assert.equal(probeJson.liveOrgans.manifestCounts.live, 23);
-    assert.equal(probeJson.liveOrgans.manifestCounts.optIn, 3);
+    assert.equal(probeJson.liveOrgans.manifestCounts.live, 37);
+    assert.equal(probeJson.liveOrgans.manifestCounts.optIn, 4);
     assert.equal(probeJson.liveOrgans.ratatoskrActive, false);
     assert.ok(probeJson.liveOrgans.fireCounts.syn >= 1, 'Expected live Syn fire count >= 1');
     assert.ok(probeJson.liveOrgans.fireCounts.forseti >= 1, 'Expected live Forseti fire count >= 1');

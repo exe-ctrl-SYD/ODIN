@@ -10,7 +10,7 @@ import {
   validateUID,
 } from '../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   chooseIngestSig,
   isJunkEntityName,
   lemmatizeVerb,
@@ -120,7 +120,7 @@ test('junk titles are refused and people are not filed under a stray keyword', (
   assert.equal(chooseIngestSig('Hippocampus', 'The hippocampus supports memory.'), 'CPT');
   assert.equal(chooseIngestSig('Classical Conditioning', 'Classical Conditioning reaches Stingray City.'), 'CPT');
 
-  const analysis = analyzeProseWithTextacy(
+  const analysis = analyzeProseWithSaga(
     [
       'Sigmund Freud was a neurologist in Vienna.',
       "Freud's theory described the unconscious.",

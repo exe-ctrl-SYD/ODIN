@@ -16,7 +16,7 @@ import {
   resolveDomainPack,
 } from '../../../packages/core/dist/index.js';
 import {
-  LocalSemanticIndex,
+  GeriFrekiIndex,
   isLoopbackEndpoint,
   setLoopbackTransducerTelemetryListener,
   withLoopbackLmLock,
@@ -61,7 +61,7 @@ export const rt = {
   },
   activeChatRequests: 0,
   idleTaskInFlight: false,
-  lastSemanticIndexFp: '',
+  lastGeriFrekiIndexFp: '',
   refineryCountCache: { path: '', size: -1, mtimeMs: -1, count: 0 },
   idleHeartbeatTimer: null,
   nuidAllocator: null,
@@ -143,7 +143,7 @@ export function clearSleepTelemetry({ clearDisk = true } = {}) {
   }
 }
 
-export const semanticIndex = new LocalSemanticIndex();
+export const semanticIndex = new GeriFrekiIndex();
 
 export function getActiveWorkspacePaths() {
   return resolveWorkspacePaths(DATA_ROOT_DIR, rt.activeWorkspaceId);

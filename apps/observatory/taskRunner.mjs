@@ -20,7 +20,7 @@ import {
   planTaskLeafRepair,
   renderTaskLoreScriptBlock,
 } from '../../packages/core/dist/index.js';
-import { analyzeProseWithTextacy } from '../../packages/linguistics/dist/index.js';
+import { analyzeProseWithSaga } from '../../packages/linguistics/dist/index.js';
 import {
   auditCardSubgraph,
   clusterCardThreads,
@@ -1154,7 +1154,7 @@ export async function stepTask(taskNuidOrRef, ctx) {
 
       for (const card of cardsToScan) {
         if (!card.content || card.content.length < 25) continue;
-        const analyzed = analyzeProseWithTextacy(card.content.slice(0, 1800), { sourceDoc: view.scopeDocs[0] ?? 'task' });
+        const analyzed = analyzeProseWithSaga(card.content.slice(0, 1800), { sourceDoc: view.scopeDocs[0] ?? 'task' });
         for (const svo of analyzed.svoTriples ?? []) {
           const s = entityByTitle.get(String(svo.subject ?? '').trim().toLowerCase());
           const o = entityByTitle.get(String(svo.object ?? '').trim().toLowerCase());

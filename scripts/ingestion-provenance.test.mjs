@@ -20,7 +20,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   tagSentencePOS,
 } from '../packages/linguistics/dist/index.js';
 
@@ -83,7 +83,7 @@ test('Unicode names stay whole and accent or case variants fold to one entity', 
     'DANTES betrayed Dantes.',
     'Mercédès loved Dantès.',
   ].join(' ');
-  const analysis = analyzeProseWithTextacy(text, { sourceDoc: 'names' });
+  const analysis = analyzeProseWithSaga(text, { sourceDoc: 'names' });
   const dantes = analysis.entities.filter((e) => foldEntityName(e.name) === 'dantes');
   assert.equal(dantes.length, 1);
   assert.equal(dantes[0].name, 'Dantès');
@@ -103,7 +103,7 @@ test('Unicode names stay whole and accent or case variants fold to one entity', 
 
 test('prose relation yield on the Monte Cristo opening fixture beats the previous extractor', () => {
   const text = fs.readFileSync(fixturePath, 'utf8');
-  const analysis = analyzeProseWithTextacy(text, { sourceDoc: 'monte-cristo-opening' });
+  const analysis = analyzeProseWithSaga(text, { sourceDoc: 'monte-cristo-opening' });
   assert.equal(analysis.sentenceCount, BASELINE_SENTENCES);
   assert.ok(
     analysis.svoTriples.length > BASELINE_TRIPLES,

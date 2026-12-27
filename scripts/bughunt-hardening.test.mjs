@@ -17,7 +17,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   FoundryJsonlLogger,
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
   loadOrganControlState,
   saveOrganControlState,
 } from '../packages/core-store-json/dist/index.js';
@@ -266,7 +266,7 @@ test('B6: astEarIndexer ignores symlinks escaping repoRoot', () => {
     fs.writeFileSync(path.join(repoDir, 'scripts', 'inside.ts'), 'export function insideFn() { return 1; }\n', 'utf8');
     fs.symlinkSync(outsideFile, path.join(repoDir, 'scripts', 'escape_link.ts'));
 
-    const res = indexRepositoryWithAstEar({
+    const res = indexRepositoryWithVor({
       repoRoot: repoDir,
       includeRoots: ['scripts'],
       maxFiles: 50,

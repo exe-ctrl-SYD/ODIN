@@ -18,7 +18,7 @@ import {
   readOdinMcpResource,
 } from './resources';
 import { READ_ONLY_SAFE_TOOLS } from './security';
-import { createCognitiveAndCrucibleTools } from './tools/cognitiveTools';
+import { createCognitiveAndSindriTools } from './tools/cognitiveTools';
 import { createCorePantheonTools } from './tools/pantheonTools';
 
 export const ODIN_MCP_INSTRUCTIONS = [
@@ -64,7 +64,7 @@ export function createOdinMcpServer(
 ): OdinMcpServerInstance {
   const allTools: McpToolDefinition[] = [
     ...createCorePantheonTools(session),
-    ...createCognitiveAndCrucibleTools(session),
+    ...createCognitiveAndSindriTools(session),
   ];
   const toolByName = new Map<string, McpToolDefinition>(allTools.map((t) => [t.name, t]));
 

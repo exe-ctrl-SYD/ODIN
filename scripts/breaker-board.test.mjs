@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   extractSourceFileAst,
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
 } from '../packages/core-store-json/dist/index.js';
 import {
   LOTO_STALE_FOOTER,
@@ -87,7 +87,7 @@ test('BreakerBoard 1: False-green injection escalates to M0:master (config, dyna
     assert.equal(dynAst.dynamicSuspect, true);
     assert.deepEqual(dynAst.dynamicReasons, ['computed_require', 'dynamic_import', 'eval_or_function', 'process_env']);
 
-    const ast = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: true });
+    const ast = indexRepositoryWithVor({ repoRoot: dir, includeTests: true });
     const world = ast.engine.store.getWorld('default');
     const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
 
@@ -115,7 +115,7 @@ test('BreakerBoard 1: False-green injection escalates to M0:master (config, dyna
     assert.ok(orphanPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')));
 
     // 1e. Vault indexed with includeTests: false -> TESTS_NOT_INDEXED
-    const noTestsAst = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: false });
+    const noTestsAst = indexRepositoryWithVor({ repoRoot: dir, includeTests: false });
     const noTestsWorld = noTestsAst.engine.store.getWorld('default');
     const noTestsPlan = soundGjallarhornPlan(noTestsWorld, creator, { changedPaths: ['src/a/a.mjs'] });
     assert.equal(noTestsPlan.escalatedToMaster, true);
@@ -181,7 +181,7 @@ test('BreakerBoard 3: MCP odin_solver(breaker_plan) resolves human-first refs & 
   });
   const mcp = createOdinMcpServer(session);
   try {
-    const ast = indexRepositoryWithAstEar({ repoRoot: repoDir, includeTests: true });
+    const ast = indexRepositoryWithVor({ repoRoot: repoDir, includeTests: true });
     const world = session.getWorld();
     for (const c of ast.cards) world.cards.set(c.nuid, c);
     for (const l of ast.links) world.links.push(l);
@@ -227,7 +227,7 @@ test('BreakerBoard 4: Heimdall sealed and cold-storage modules never leak into n
     writeFile(dir, 'src/secret/secret.mjs', `export function classified() { return process.env.KEY; }\n`);
     writeFile(dir, 'src/secret/secret.test.mjs', `import test from 'node:test';\nimport { classified } from './secret.mjs';\ntest('s', () => { classified(); });\n`);
 
-    const ast = indexRepositoryWithAstEar({
+    const ast = indexRepositoryWithVor({
       repoRoot: dir,
       includeTests: true,
       sealedPaths: ['src/secret'],
@@ -257,9 +257,9 @@ test('BreakerBoard 5: LC_ALL=C vs LC_ALL=tr_TR.UTF-8 dual-locale byte parity', (
   const dir = makeSyntheticRepo({ failingAlpha: false });
   try {
     const snippet = `
-      import { indexRepositoryWithAstEar } from ${JSON.stringify(STORE_DIST_URL)};
+      import { indexRepositoryWithVor } from ${JSON.stringify(STORE_DIST_URL)};
       import { soundGjallarhornPlan } from ${JSON.stringify(MCP_DIST_URL)};
-      const ast = indexRepositoryWithAstEar({ repoRoot: ${JSON.stringify(dir)}, includeTests: true });
+      const ast = indexRepositoryWithVor({ repoRoot: ${JSON.stringify(dir)}, includeTests: true });
       const w = ast.engine.store.getWorld('default');
       const p = soundGjallarhornPlan(w, { observer: 'syd', role: 'creator', actingForCreator: true }, { changedPaths: ['src/alpha/alpha.mjs'] });
       console.log(JSON.stringify({ mode: p.mode, circuits: p.selectedCircuits.map(c => c.id), reasons: p.reasons, receipt: p.receipt }));
@@ -332,7 +332,7 @@ test('BreakerBoard 7: Huginn deep-trace (A* proof chains + fail-fast ordering, P
       writeFile(dir, `src/iso${i}/iso${i}.test.mjs`, `import test from 'node:test';\nimport { iso${i} } from './iso${i}.mjs';\ntest('iso${i}', () => { iso${i}(); });\n`);
     }
 
-    const ast = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: true });
+    const ast = indexRepositoryWithVor({ repoRoot: dir, includeTests: true });
     const world = ast.engine.store.getWorld('default');
     const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
     const routeCache = createGjallarhornRouteCache();
@@ -414,7 +414,7 @@ test('BreakerBoard 8: Symbol-level barrel piercing, directed impact isolation (n
       writeFile(dir, `src/iso${i}/iso${i}.test.mjs`, `import test from 'node:test';\nimport { iso${i} } from './iso${i}.mjs';\ntest('iso${i}', () => { iso${i}(); });\n`);
     }
 
-    const ast = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: true });
+    const ast = indexRepositoryWithVor({ repoRoot: dir, includeTests: true });
     const world = ast.engine.store.getWorld('default');
     const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
 
@@ -494,7 +494,7 @@ test('BreakerBoard 8: Symbol-level barrel piercing, directed impact isolation (n
     writeFile(dynDir, 'tests/a.test.mjs', `import test from 'node:test';\nimport { aFn } from '../src/pkg/index.mjs';\ntest('a', () => { aFn(); });\n`);
     writeFile(dynDir, 'tests/b.test.mjs', `import test from 'node:test';\nimport { bFn } from '../src/pkg/index.mjs';\ntest('b', () => { bFn(); });\n`);
 
-    const dynAst = indexRepositoryWithAstEar({ repoRoot: dynDir, includeTests: true });
+    const dynAst = indexRepositoryWithVor({ repoRoot: dynDir, includeTests: true });
     const dynWorld = dynAst.engine.store.getWorld('default');
     const dynBarrelImports = dynAst.links.filter((l) => l.relationshipType === 'barrel_via');
     assert.equal(dynBarrelImports.length, 0, 'Dynamic-suspect barrel must never emit barrel_via links');

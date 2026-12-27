@@ -11,7 +11,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   analyzeLargeProseInChunks,
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   chooseIngestSig,
   extractSubjectVerbObjectTriples,
   isJunkEntityName,
@@ -31,7 +31,7 @@ test('1.1 Default domain pack is general and blank lexicon starts seedless', () 
 
   const blank = createBlankYggdrasilLexicon();
   assert.equal(blank.listSynsets().length, 0);
-  const analysis = analyzeProseWithTextacy('Aether binds Quantum.', {
+  const analysis = analyzeProseWithSaga('Aether binds Quantum.', {
     domainPack: 'blank',
     lexicon: blank,
   });
@@ -48,7 +48,7 @@ test('1.2 Narrator/first-person I never collapses onto preceding 3rd-person noun
     'I examined the poisoned decanter on the table.',
     'John Hill shouted, "I found the torn envelope beside the hearth!"',
   ].join(' ');
-  const analysis = analyzeProseWithTextacy(prose, { domainPack: 'general', sourceDoc: 'mystery' });
+  const analysis = analyzeProseWithSaga(prose, { domainPack: 'general', sourceDoc: 'mystery' });
   const decanters = analysis.svoTriples.filter((t) => /decanter/i.test(t.object));
   assert.ok(decanters.length >= 1, 'Expected triple for decanter');
   assert.equal(

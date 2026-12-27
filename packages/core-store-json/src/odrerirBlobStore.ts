@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export const ODRERIR_CODENAME = 'Odrerir';
+
 export interface BlobBodyMeta {
   offset: number;
   byteLen: number;
@@ -9,7 +11,7 @@ export interface BlobBodyMeta {
   summary: string;
 }
 
-export interface CardBodyBlobStoreOptions {
+export interface OdrerirBlobStoreOptions {
   lruMaxEntries?: number;
   thresholdChars?: number;
 }
@@ -23,7 +25,7 @@ function hashBlobContent(content: string): string {
  * Keeps only compact `{ offset, byteLen, charLen, summary }` metadata in RAM,
  * backed by a bounded LRU cache and O(1) seek reads via `fs.readSync`.
  */
-export class CardBodyBlobStore {
+export class OdrerirBlobStore {
   public readonly filePath: string;
   public readonly lruMaxEntries: number;
   public readonly thresholdChars: number;
@@ -33,7 +35,7 @@ export class CardBodyBlobStore {
   private totalRecordsOnDisk = 0;
   private fileBytes = 0;
 
-  constructor(filePath: string, options: CardBodyBlobStoreOptions = {}) {
+  constructor(filePath: string, options: OdrerirBlobStoreOptions = {}) {
     this.filePath = path.resolve(filePath);
     this.lruMaxEntries = Math.max(8, Math.trunc(options.lruMaxEntries ?? 128));
     this.thresholdChars = Math.max(128, Math.trunc(options.thresholdChars ?? 512));

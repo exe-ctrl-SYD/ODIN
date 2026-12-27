@@ -15,9 +15,9 @@ import {
   normalizeLexicalPos,
 } from '../../../../packages/core/dist/index.js';
 import {
-  analyzeProseWithTextacy,
+  analyzeProseWithSaga,
   evaluateSourceFamilyCorpus,
-  expandTraceryGrammar,
+  expandBragiGrammar,
   isLoopbackEndpoint,
   learnUnknownConceptLoop,
 } from '../../../../packages/linguistics/dist/index.js';
@@ -55,7 +55,7 @@ import {
 } from '../uploadStore.mjs';
 import {
   CHAT_STOPWORDS,
-  commitTextacyBeliefs,
+  commitSagaBeliefs,
   ensureBeliefLedger,
   escapeWhisperAttr,
   getActiveParsedWhispers,
@@ -168,13 +168,13 @@ if (req.method === 'GET' && url.pathname === '/api/lexicon/inspect') {
     const wordProfile = lexicon.lookupWordProfile(synset.lemma);
     const traceryPreview = {
       glossRule: `#lex:${synset.lemma}.gloss#`,
-      glossExpanded: expandTraceryGrammar({ o: [`#lex:${synset.lemma}.gloss#`] }, 'o', 7).text,
+      glossExpanded: expandBragiGrammar({ o: [`#lex:${synset.lemma}.gloss#`] }, 'o', 7).text,
       sigRule: `#lex:${synset.sig}.sig#`,
-      sigExpanded: expandTraceryGrammar({ o: [`#lex:${synset.sig}.sig#`] }, 'o', 11).text,
+      sigExpanded: expandBragiGrammar({ o: [`#lex:${synset.sig}.sig#`] }, 'o', 11).text,
       posRule: `#lex:${synset.pos}.pos#`,
-      posExpanded: expandTraceryGrammar({ o: [`#lex:${synset.pos}.pos#`] }, 'o', 13).text,
+      posExpanded: expandBragiGrammar({ o: [`#lex:${synset.pos}.pos#`] }, 'o', 13).text,
       inflectionRule: `#lex:${synset.lemma}.inflection#`,
-      inflectionExpanded: expandTraceryGrammar({ o: [`#lex:${synset.lemma}.inflection#`] }, 'o', 17).text,
+      inflectionExpanded: expandBragiGrammar({ o: [`#lex:${synset.lemma}.inflection#`] }, 'o', 17).text,
     };
     sendJson(res, 200, {
       synset,
@@ -785,7 +785,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/plan') {
     const body = await readJsonBody(req, YGGDRASIL_MAX_BODY_BYTES);
     const observer = body.observer ?? 'creator:odin';
     const role = body.role ?? 'creator';
-    const extractWithTextacy = body.extractWithTextacy !== false;
+    const extractWithSaga = body.extractWithSaga !== false;
     const worldCode = String(body.worldCode ?? 'ODIN').toUpperCase();
     const creatorCode = body.creatorCode === undefined ? 'SYD' : String(body.creatorCode).trim().toUpperCase();
     if (!/^[A-Z]{2,8}$/.test(creatorCode)) {
@@ -893,7 +893,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/plan') {
       const text = extracted.text;
       const structuredMd = (extracted.format === 'md') && isStructuredMarkdown(text);
 
-      if (!extractWithTextacy || structuredMd) {
+      if (!extractWithSaga || structuredMd) {
         markdownFiles.push({ path: extracted.name, content: text });
         fileReports.push({
           name: extracted.name,
@@ -923,7 +923,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/plan') {
               updateActiveJob(planJob, { phase: 'reading_files', chunksDone: info.chunksDone, totalChunks: info.totalChunks });
             },
           })
-          : analyzeProseWithTextacy(text, { sourceDoc: extracted.name });
+          : analyzeProseWithSaga(text, { sourceDoc: extracted.name });
       } catch (err) {
         if (err?.isJobStopped) {
           planStopped = true;
@@ -1173,7 +1173,7 @@ if (req.method === 'POST' && url.pathname === '/api/yggdrasil/commit') {
     for (const uid of uploadIds) {
       if (typeof uid === 'string' && uid.trim()) cleanupStagedUpload(uid.trim());
     }
-    commitTextacyBeliefs(
+    commitSagaBeliefs(
       {
         entities: cards.map((c) => ({
           name: c.title,

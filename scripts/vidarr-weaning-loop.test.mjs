@@ -1,4 +1,4 @@
-// @target: /scripts/zero-llm-weaning-loop.test.mjs | @lang: javascript | @theory: Zero-LLM Symbolic Reflex Compilation & Conceptual Synthesis
+// @target: /scripts/vidarr-weaning-loop.test.mjs | @lang: javascript | @theory: Zero-LLM Symbolic Reflex Compilation & Conceptual Synthesis
 // @intent: Verify prose-focused synthesize_ideas (skipping ast-ear MOD/TEC plumbing), 4-gate reflex mining (Template Mining + Forseti NCD + Bifröst [BIAS/TIR] + Slime-Mold), Heimdall sealed immunity, Ear/Mouth zero-LLM roundtrip with token savings on weaning_gauge, Nótt idle sleep automatic mining, and PR #22 tools/list ceilings.
 
 import assert from 'node:assert/strict';
@@ -265,7 +265,7 @@ test('Weaning 4: Nótt idle sleep automatically mines reflexes without mutating 
     await delay(320);
     const st = session.getIdleSleepStatus();
     assert.equal(st.cyclesCompleted, 1);
-    assert.ok(st.lastReflexRuleCount >= 1, `Expected idle sleep to mine reflexes, got ${JSON.stringify(st)}`);
+    assert.ok(st.lastSleipnirRuleCount >= 1, `Expected idle sleep to mine reflexes, got ${JSON.stringify(st)}`);
     assert.equal(world.cards.size, cardCountBefore, 'Idle reflex mining must not mutate main canon');
   } finally {
     cleanup(tmpDir, session);

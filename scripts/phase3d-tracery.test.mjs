@@ -8,10 +8,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  DEFAULT_ODIN_TRACERY_GRAMMAR,
+  DEFAULT_ODIN_BRAGI_GRAMMAR,
   SCORED_SENTENCE_THRESHOLDS_MILLI,
-  buildYggdrasilTraceryGrammar,
-  expandTraceryGrammar,
+  buildYggdrasilBragiGrammar,
+  expandBragiGrammar,
   realizeEvidencePacket,
   selectRegisterFromRspModulation,
   synthesizeScoredSentence,
@@ -143,20 +143,20 @@ test('3D.1: MCP odin_muninn action="realize" returns grounded EvidencePacket pro
 });
 
 test('3D.2: behold excluded from Tracery INTJ pools and 4 domain-neutral origin registers present', () => {
-  const gram = buildYggdrasilTraceryGrammar();
+  const gram = buildYggdrasilBragiGrammar();
   assert.equal(gram.ygg_intj.includes('behold'), false, 'ygg_intj must not include archaic "behold"');
-  assert.equal(gram.origin.length, 4, 'buildYggdrasilTraceryGrammar origin must expose 4 templates');
+  assert.equal(gram.origin.length, 4, 'buildYggdrasilBragiGrammar origin must expose 4 templates');
 
   for (let seed = 1; seed <= 25; seed += 1) {
     const synth = synthesizeScoredSentence({ focusTerm: 'oak', seed, includeInterjection: true });
     assert.doesNotMatch(synth.text, /\bbehold\b/i);
   }
 
-  assert.equal(DEFAULT_ODIN_TRACERY_GRAMMAR.origin.length, 4);
-  assert.ok(DEFAULT_ODIN_TRACERY_GRAMMAR.register_analytical);
-  assert.ok(DEFAULT_ODIN_TRACERY_GRAMMAR.register_concise);
-  assert.ok(DEFAULT_ODIN_TRACERY_GRAMMAR.register_audit);
-  assert.ok(DEFAULT_ODIN_TRACERY_GRAMMAR.register_exploratory);
+  assert.equal(DEFAULT_ODIN_BRAGI_GRAMMAR.origin.length, 4);
+  assert.ok(DEFAULT_ODIN_BRAGI_GRAMMAR.register_analytical);
+  assert.ok(DEFAULT_ODIN_BRAGI_GRAMMAR.register_concise);
+  assert.ok(DEFAULT_ODIN_BRAGI_GRAMMAR.register_audit);
+  assert.ok(DEFAULT_ODIN_BRAGI_GRAMMAR.register_exploratory);
 });
 
 test('3D.3: integer milli thresholds, dead extractCardSourceDocs removed, phonetic MODIFIERS.a, nested brackets', () => {
@@ -166,7 +166,7 @@ test('3D.3: integer milli thresholds, dead extractCardSourceDocs removed, phonet
     assert.ok(Number.isInteger(v) && v >= 0 && v <= 1000, `Expected int milli threshold, got ${v}`);
   }
 
-  const src = fs.readFileSync(path.resolve('packages/linguistics/src/traceryEngine.ts'), 'utf8');
+  const src = fs.readFileSync(path.resolve('packages/linguistics/src/bragiEngine.ts'), 'utf8');
   assert.equal(src.includes('function extractCardSourceDocs'), false, 'Dead extractCardSourceDocs must be deleted');
 
   // Phonetic a/an cases
@@ -183,14 +183,14 @@ test('3D.3: integer milli thresholds, dead extractCardSourceDocs removed, phonet
     ['URL', 'a URL'],
   ];
   for (const [word, expected] of cases) {
-    const res = expandTraceryGrammar({ term: word, origin: '#term.a#' }, 'origin', 1);
+    const res = expandBragiGrammar({ term: word, origin: '#term.a#' }, 'origin', 1);
     assert.equal(res.text, expected, `Expected MODIFIERS.a("${word}") === "${expected}", got "${res.text}"`);
   }
 
   // Nested bracket variable actions must not truncate at inner ']'
-  const nestedTbd = expandTraceryGrammar({ origin: '[note:status [TBD] pending]#note#' }, 'origin', 1);
+  const nestedTbd = expandBragiGrammar({ origin: '[note:status [TBD] pending]#note#' }, 'origin', 1);
   assert.equal(nestedTbd.text, 'status [TBD] pending');
 
-  const nestedPush = expandTraceryGrammar({ origin: '[outer:[inner:ok]#inner#]#outer#' }, 'origin', 1);
+  const nestedPush = expandBragiGrammar({ origin: '[outer:[inner:ok]#inner#]#outer#' }, 'origin', 1);
   assert.equal(nestedPush.text, 'ok');
 });

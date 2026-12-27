@@ -37,15 +37,15 @@ const FORBIDDEN_PATTERNS = [
 // Verified pre-existing boundary-exclusion guards / comments and generic catalog entries
 // (never practice-story leaks). Any new hit anywhere else fails immediately.
 const BOUNDARY_EXCLUSION_ALLOWLIST = new Set([
-  'packages/core-store-json/src/astEarIndexer.ts:82:odin_sealed',
-  'packages/core-store-json/src/astEarIndexer.ts:89:legacy_blackboard_md',
+  'packages/core-store-json/src/vorIndexer.ts:84:odin_sealed',
+  'packages/core-store-json/src/vorIndexer.ts:91:legacy_blackboard_md',
   'packages/core-store-json/src/luckMeterHook.ts:2:odin_sealed',
   'packages/core-store-json/src/luckMeterHook.ts:90:odin_sealed',
   'packages/core-store-json/src/luckMeterHook.ts:167:odin_sealed',
-  'packages/core-store-json/src/odinDoctor.ts:66:odin_sealed',
+  'packages/core-store-json/src/varDoctor.ts:68:odin_sealed',
   'packages/core/src/cards/lore-templates/templates.json:40258:practice_grandmother',
   'packages/core/src/tags/masterTagLibrary.ts:48:practice_reed',
-  'packages/linguistics/src/trivetEngine.ts:27:practice_bram',
+  'packages/linguistics/src/tyrTrivet.ts:29:practice_bram',
   'packages/linguistics/src/zebraCluePicker.ts:70:practice_mason',
 ]);
 

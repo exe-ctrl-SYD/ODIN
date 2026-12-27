@@ -15,7 +15,7 @@ import type { OdinMcpSession } from './headlessSession';
 import {
   runRatatoskrMyceliumRebalance,
   runValkyrieSelfEvolutionPass,
-} from './invertedTransducer';
+} from './gladsheimBlackboard';
 import { canDirectlyCommitCanon } from './security';
 
 const ROOT_ANCHOR_ID = 'ODIN-RUNE-ROOT-FE-SYD';
@@ -141,14 +141,14 @@ export interface IdleSleepStatus {
   readonly lastStagedCount: number;
   readonly lastYmirMood: string | null;
   readonly lastWakeUpCount: number;
-  readonly lastReflexRuleCount: number;
+  readonly lastSleipnirRuleCount: number;
   readonly lastReflexTokensSaved: number;
   readonly lastNiflheimCooledBeacons: number;
   readonly lastValkyrieStagedConcepts: number;
   readonly lastCrossBoxBridges: number;
   readonly lastRatatoskrTransfers: number;
   readonly lastDiscoveredWords: number;
-  readonly lastColanderColdCards: number;
+  readonly lastHelheimColdCards: number;
   readonly lastReceiptDigest: string | null;
 }
 
@@ -188,14 +188,14 @@ export function createIdleSleepScheduler(
   let lastStagedCount = 0;
   let lastYmirMood: string | null = null;
   let lastWakeUpCount = 0;
-  let lastReflexRuleCount = 0;
+  let lastSleipnirRuleCount = 0;
   let lastReflexTokensSaved = 0;
   let lastNiflheimCooledBeacons = 0;
   let lastValkyrieStagedConcepts = 0;
   let lastCrossBoxBridges = 0;
   let lastRatatoskrTransfers = 0;
   let lastDiscoveredWords = 0;
-  let lastColanderColdCards = 0;
+  let lastHelheimColdCards = 0;
   let lastReceiptEntry: { receipt: SleepConsolidationReceipt; role: ObserverRole } | null = null;
 
   const clearTimer = (): void => {
@@ -220,14 +220,14 @@ export function createIdleSleepScheduler(
     lastStagedCount,
     lastYmirMood,
     lastWakeUpCount,
-    lastReflexRuleCount,
+    lastSleipnirRuleCount,
     lastReflexTokensSaved,
     lastNiflheimCooledBeacons,
     lastValkyrieStagedConcepts,
     lastCrossBoxBridges,
     lastRatatoskrTransfers,
     lastDiscoveredWords,
-    lastColanderColdCards,
+    lastHelheimColdCards,
     lastReceiptDigest: lastReceiptEntry?.receipt.outputDigest ?? null,
   });
 
@@ -401,10 +401,10 @@ export function createIdleSleepScheduler(
       lastWakeUpCount = wakeUp.length;
 
       // E. Zero-LLM reflex mining (Template Mining + Forseti NCD + Bifröst Optics + Slime-Mold).
-      const reflexRegistry = session.getReflexRegistry?.();
+      const reflexRegistry = session.getSleipnirRegistry?.();
       if (reflexRegistry && canDirectlyCommitCanon(role, false)) {
         const reflexReport = reflexRegistry.mineFromWorld(engine, worldId, observer, role);
-        lastReflexRuleCount = reflexReport.activeRuleCount;
+        lastSleipnirRuleCount = reflexReport.activeRuleCount;
         lastReflexTokensSaved = reflexRegistry.getMetrics().estimatedLlmTokensSaved;
       }
 
@@ -441,7 +441,7 @@ export function createIdleSleepScheduler(
       }
 
       // I. Colander cold-storage telemetry (auto-evicts strictly under extreme heap pressure on large vaults).
-      const colander = session.getColanderPager?.();
+      const colander = session.getHelheimPager?.();
       if (colander) {
         let colStatus = colander.getStatus(engine, worldId);
         if (
@@ -450,10 +450,10 @@ export function createIdleSleepScheduler(
           process.memoryUsage().heapUsed > heapSoftLimitBytes * 0.9 &&
           colStatus.hotCardCount > 2500
         ) {
-          colander.evictToColander(engine, { worldId, maxHotCards: 2000 });
+          colander.evictToHelheim(engine, { worldId, maxHotCards: 2000 });
           colStatus = colander.getStatus(engine, worldId);
         }
-        lastColanderColdCards = colStatus.coldCardCount;
+        lastHelheimColdCards = colStatus.coldCardCount;
       }
 
       lastNewWhispers = newWhispersAdded;

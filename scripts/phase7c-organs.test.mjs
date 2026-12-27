@@ -58,7 +58,7 @@ import {
   compileSealShardedRom,
   generateRepoStatusMarkdown,
   readAndValidateFoundryJsonl,
-  runOdinDoctor,
+  runVarDoctor,
   runPhase7OrgansSmokeProbe,
 } from '../packages/core-store-json/dist/index.js';
 import { runValkyrieFork } from '../packages/swarm/dist/index.js';
@@ -451,7 +451,7 @@ test('7C.5 Phase 7 close-out: repoStatusGenerator, odinDoctor readiness probe & 
   assert.equal(Urd.codename, 'Urðarbrunnr');
   assert.equal(Forseti.codename, 'Forseti');
 
-  const doc = runOdinDoctor({ repoRoot: REPO_ROOT });
+  const doc = runVarDoctor({ repoRoot: REPO_ROOT });
   assert.equal(doc.ok, true, JSON.stringify(doc.checks));
   assert.equal(doc.checks.find((c) => c.id === 'phase7_organs_readiness')?.ok, true);
   assert.ok(doc.heapHeadroomMb >= 60, `Expected >= 60 MB headroom, got ${doc.heapHeadroomMb} MB`);

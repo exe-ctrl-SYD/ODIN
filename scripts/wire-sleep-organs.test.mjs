@@ -22,7 +22,7 @@ import {
 import {
   Ratatoskr,
   loadOrganControlState,
-  runOdinDoctor,
+  runVarDoctor,
   saveOrganControlState,
 } from '../packages/core-store-json/dist/index.js';
 
@@ -183,7 +183,7 @@ test('W4 Bifrost optics check, Ratatoskr alias & odinDoctor readiness stay green
   const net = new Ratatoskr();
   assert.equal(typeof net.rebalanceVerificationBudgets, 'function');
 
-  const doctor = runOdinDoctor();
+  const doctor = runVarDoctor();
   const readiness = doctor.checks.find((c) => c.id === 'phase7_organs_readiness');
   assert.equal(readiness?.ok, true);
 });

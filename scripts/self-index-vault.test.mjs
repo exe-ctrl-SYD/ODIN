@@ -10,9 +10,9 @@ import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
   loadWorldVaultFromDisk,
-  runOdinDoctor,
+  runVarDoctor,
 } from '../packages/core-store-json/dist/index.js';
 import {
   ROOT_ANCHOR_NUID,
@@ -118,26 +118,26 @@ test('self-vault Check 1-3, 5-6: AST-Ear extraction, 18 non-sealed docs, graph i
   assert.ok(vault, 'expected saved vault to load from disk');
   const cardByNuid = new Map(vault.cards.map((c) => [c.nuid, c]));
 
-  // Check 1: Multi-line import edge textacyProseEngine.ts -> codeAwareScan.ts
+  // Check 1: Multi-line import edge sagaProseEngine.ts -> codeAwareScan.ts
   const textacyMod = vault.cards.find(
-    (c) => c.sig === 'MOD' && c.fields?.file_path === 'packages/linguistics/src/textacyProseEngine.ts',
+    (c) => c.sig === 'MOD' && c.fields?.file_path === 'packages/linguistics/src/sagaProseEngine.ts',
   );
   const codeAwareMod = vault.cards.find(
     (c) => c.sig === 'MOD' && c.fields?.file_path === 'packages/linguistics/src/codeAwareScan.ts',
   );
-  assert.ok(textacyMod, 'expected MOD card for textacyProseEngine.ts');
+  assert.ok(textacyMod, 'expected MOD card for sagaProseEngine.ts');
   assert.ok(codeAwareMod, 'expected MOD card for codeAwareScan.ts');
   assert.ok(
     vault.links.some(
       (l) => l.sourceNuid === textacyMod.nuid && l.targetNuid === codeAwareMod.nuid && l.relationshipType === 'imports',
     ),
-    'expected multi-line imports edge textacyProseEngine.ts -> codeAwareScan.ts',
+    'expected multi-line imports edge sagaProseEngine.ts -> codeAwareScan.ts',
   );
   assert.ok(
     vault.links.some(
       (l) => l.sourceNuid === textacyMod.nuid && l.targetNuid === codeAwareMod.nuid && l.relationshipType === 'depends_on',
     ),
-    'expected depends_on edge textacyProseEngine.ts -> codeAwareScan.ts',
+    'expected depends_on edge sagaProseEngine.ts -> codeAwareScan.ts',
   );
 
   // Check 2: @intent: and JSDoc summaries bounded at <= 400 chars
@@ -155,7 +155,7 @@ test('self-vault Check 1-3, 5-6: AST-Ear extraction, 18 non-sealed docs, graph i
     );
   }
 
-  // Check 3: PANTHEON_MANIFEST const-table summary contains ALL 26 entries (23 live / 3 opt-in) untruncated
+  // Check 3: PANTHEON_MANIFEST const-table summary contains ALL 41 entries (37 live / 4 opt-in) untruncated
   const manifestCard = vault.cards.find(
     (c) =>
       c.sig === 'TEC' &&
@@ -164,13 +164,13 @@ test('self-vault Check 1-3, 5-6: AST-Ear extraction, 18 non-sealed docs, graph i
   );
   assert.ok(manifestCard, 'expected PANTHEON_MANIFEST TEC card');
   const manifestSummary = String(manifestCard.fields?.const_table_summary ?? '');
-  assert.ok(manifestSummary.length > 0 && manifestSummary.length <= 1600, `unexpected summary len=${manifestSummary.length}`);
+  assert.ok(manifestSummary.length > 0 && manifestSummary.length <= 3200, `unexpected summary len=${manifestSummary.length}`);
   assert.ok(!manifestSummary.endsWith('…'), 'expected PANTHEON_MANIFEST summary to be untruncated');
   const manifestEntries = manifestSummary.split(',').map((s) => s.trim()).filter(Boolean);
-  assert.equal(manifestEntries.length, 26, `expected 26 PANTHEON_MANIFEST entries, got ${manifestEntries.length}: ${manifestSummary}`);
-  assert.equal(manifestEntries.filter((e) => e.endsWith('(live)')).length, 23, 'expected 23 live entries');
-  assert.equal(manifestEntries.filter((e) => e.endsWith('(opt-in)')).length, 3, 'expected 3 opt-in entries');
-  for (const optInName of ['Midgard (Planetary)', 'Hlidskjalf', 'Ratatoskr']) {
+  assert.equal(manifestEntries.length, 41, `expected 41 PANTHEON_MANIFEST entries, got ${manifestEntries.length}: ${manifestSummary}`);
+  assert.equal(manifestEntries.filter((e) => e.endsWith('(live)')).length, 37, 'expected 37 live entries');
+  assert.equal(manifestEntries.filter((e) => e.endsWith('(opt-in)')).length, 4, 'expected 4 opt-in entries');
+  for (const optInName of ['Midgard (Planetary)', 'Hlidskjalf', 'Ratatoskr', 'Sindri']) {
     assert.ok(manifestSummary.includes(`${optInName} (opt-in)`), `missing opt-in entry ${optInName}`);
   }
 
@@ -237,7 +237,7 @@ test('self-vault Check 1-3, 5-6: AST-Ear extraction, 18 non-sealed docs, graph i
     `expected 0 unreachable MOD orphans from ROOT_ANCHOR_NUID, got ${orphanMods.slice(0, 5).map((c) => c.title).join(', ')}`,
   );
 
-  const doctor = runOdinDoctor({ repoRoot: REPO_ROOT, dataDir: sharedTmpDir });
+  const doctor = runVarDoctor({ repoRoot: REPO_ROOT, dataDir: sharedTmpDir });
   assert.equal(doctor.ok, true, `expected doctor ok=true, got ${JSON.stringify(doctor.checks)}`);
   assert.equal(doctor.exitCode, 0, `expected doctor exitCode=0, got ${doctor.exitCode}`);
 });
@@ -280,13 +280,13 @@ test('self-vault Check 4: --include-tests opts in, search ranks non-test above t
     fs.rmSync(tmpTestsDir, { recursive: true, force: true });
   }
 
-  const directAstDefault = indexRepositoryWithAstEar({
+  const directAstDefault = indexRepositoryWithVor({
     repoRoot: REPO_ROOT,
     includeRoots: ['scripts'],
     maxFiles: 80,
   });
   const directTestCards = directAstDefault.cards.filter((c) => c.fields?.symbol_kind === 'test');
-  assert.ok(directTestCards.length > 0, 'expected indexRepositoryWithAstEar default includeTests to remain true');
+  assert.ok(directTestCards.length > 0, 'expected indexRepositoryWithVor default includeTests to remain true');
 });
 
 test('self-vault Check 7: live navigation, 5 odin_huginn(ask) queries, and non-destructive user-note refresh', async () => {

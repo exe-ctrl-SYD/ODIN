@@ -13,16 +13,16 @@ import {
   createVaultSnapshot,
   diffVaultSnapshots,
   formatLuckMeterHookReport,
-  formatOdinDoctorReport,
+  formatVarDoctorReport,
   formatProofDemoSummary,
   generateRepoStatusMarkdown,
-  indexRepositoryWithAstEar,
+  indexRepositoryWithVor,
   loadVaultSnapshot,
   loadWorldVaultFromDisk,
   resolveWorkspacePaths,
   runLuckMeterFromJsonFile,
   runLuckMeterRegressionHook,
-  runOdinDoctor,
+  runVarDoctor,
   runSideBySideProofDemo,
   saveVaultSnapshot,
 } from '../packages/core-store-json/dist/index.js';
@@ -62,7 +62,7 @@ function main() {
     const romDir = flags['rom-dir']
       ? path.resolve(flags['rom-dir'])
       : (dataDir ? path.join(dataDir, 'rom') : undefined);
-    const report = runOdinDoctor({
+    const report = runVarDoctor({
       repoRoot,
       ...(dataDir ? { dataDir } : {}),
       ...(romDir ? { romDir } : {}),
@@ -71,7 +71,7 @@ function main() {
     if (flags.json === '1') {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(formatOdinDoctorReport(report));
+      console.log(formatVarDoctorReport(report));
     }
     process.exitCode = report.exitCode;
     return;
@@ -149,7 +149,7 @@ function main() {
 
   if (cmd === 'ast-ear') {
     const repoRoot = flags['repo-root'] ? path.resolve(flags['repo-root']) : REPO_ROOT;
-    const res = indexRepositoryWithAstEar({ repoRoot });
+    const res = indexRepositoryWithVor({ repoRoot });
     const summary = {
       fileCount: res.fileCount,
       symbolCount: res.symbolCount,

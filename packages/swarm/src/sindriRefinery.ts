@@ -1,5 +1,5 @@
-// @target: /packages/swarm/src/refineryV2.ts | @lang: typescript | @theory: Verified Training Data Refinery & Holdout Separation
-// @intent: Build 8 reconciled Refinery v2 exporter, sidecar entity masking, sealed 50-scenario holdout manifest, and Sieve census.
+// @target: /packages/swarm/src/sindriRefinery.ts | @lang: typescript | @theory: Verified Training Data Refinery & Holdout Separation
+// @intent: Sindri — Build 8 reconciled Refinery v2 exporter, sidecar entity masking, sealed 50-scenario holdout manifest, and Sieve census.
 
 import {
   compareCodeUnit,
@@ -8,7 +8,9 @@ import {
   type LoreEngineInstance,
 } from '@workspace/core';
 
-export const REFINERY_REJECT_REASONS = [
+export const SINDRI_REFINERY_CODENAME = 'Sindri';
+
+export const SINDRI_REJECT_REASONS = [
   'none',
   'gbnf_invalid',
   'seal_leak',
@@ -20,25 +22,25 @@ export const REFINERY_REJECT_REASONS = [
   'tbd_dropped',
 ] as const;
 
-export type RefineryRejectReason = (typeof REFINERY_REJECT_REASONS)[number];
+export type SindriRejectReason = (typeof SINDRI_REJECT_REASONS)[number];
 
-export type RefineryFairness = 'clean' | 'fair_reject' | 'rejected';
-export type RefinerySplit = 'train' | 'dev';
-export type RefineryModelTier = 'deterministic' | 'small_lm' | 'hybrid';
+export type SindriFairness = 'clean' | 'fair_reject' | 'rejected';
+export type SindriSplit = 'train' | 'dev';
+export type SindriModelTier = 'deterministic' | 'small_lm' | 'hybrid';
 
-export interface RefineryEntityInput {
+export interface SindriEntityInput {
   readonly id: string;
   readonly title?: string;
   readonly role?: 'ENT' | 'LOC' | 'ORG' | 'ITEM';
 }
 
-export interface RefineryMaskSidecar {
+export interface SindriMaskSidecar {
   readonly maskMapId: string;
   readonly forwardMap: Record<string, string>;
   readonly reverseMap: Record<string, string>;
 }
 
-export interface RefineryClaimRecord {
+export interface SindriClaimRecord {
   readonly claimId: string;
   readonly status: 'asserted' | 'provisional' | 'tbd' | 'disputed';
   readonly observed?: boolean;
@@ -48,38 +50,38 @@ export interface RefineryClaimRecord {
   readonly refereeCorrect: boolean;
 }
 
-export interface RefineryProbeRecord {
+export interface SindriProbeRecord {
   readonly probeId: string;
   readonly tbdBefore: number;
   readonly tbdAfter: number;
 }
 
-export interface RefineryV2EpisodeInput {
+export interface SindriRefineryEpisodeInput {
   readonly episodeId: string;
-  readonly split: RefinerySplit;
+  readonly split: SindriSplit;
   readonly generator: string;
   readonly seed: number;
   readonly observer: string;
   readonly sealSet?: readonly string[];
-  readonly entities?: readonly RefineryEntityInput[];
+  readonly entities?: readonly SindriEntityInput[];
   readonly sourceText: string;
   readonly targetLoreScriptV5: string;
   readonly proofPathSteps?: readonly string[];
   readonly tbdGold?: readonly string[];
   readonly lmAuthored?: boolean;
-  readonly modelTier?: RefineryModelTier;
-  readonly rejectReason?: RefineryRejectReason;
-  readonly fairness?: RefineryFairness;
+  readonly modelTier?: SindriModelTier;
+  readonly rejectReason?: SindriRejectReason;
+  readonly fairness?: SindriFairness;
   readonly violatedPromiseId?: string | null;
-  readonly claims?: readonly RefineryClaimRecord[];
-  readonly probes?: readonly RefineryProbeRecord[];
+  readonly claims?: readonly SindriClaimRecord[];
+  readonly probes?: readonly SindriProbeRecord[];
 }
 
-export interface RefineryV2Row {
+export interface SindriRefineryRow {
   readonly rowId: string;
   readonly maskMapId: string;
   readonly sealSetHash: string;
-  readonly split: RefinerySplit;
+  readonly split: SindriSplit;
   readonly generator: string;
   readonly seed: number;
   readonly observer: string;
@@ -87,15 +89,15 @@ export interface RefineryV2Row {
   readonly targetLoreScriptV5: string;
   readonly gbnfValid: boolean;
   readonly grammarHash: string;
-  readonly fairness: RefineryFairness;
+  readonly fairness: SindriFairness;
   readonly proofPathHash: string;
   readonly tbdGold: readonly string[];
   readonly lmAuthored: boolean;
-  readonly modelTier: RefineryModelTier;
-  readonly rejectReason: RefineryRejectReason;
+  readonly modelTier: SindriModelTier;
+  readonly rejectReason: SindriRejectReason;
   readonly violatedPromiseId: string | null;
-  readonly claims: readonly RefineryClaimRecord[];
-  readonly probes: readonly RefineryProbeRecord[];
+  readonly claims: readonly SindriClaimRecord[];
+  readonly probes: readonly SindriProbeRecord[];
 }
 
 export interface SealedHoldoutScenario {
@@ -113,18 +115,18 @@ export interface HoldoutManifestResult {
   readonly manifestHash: string;
 }
 
-export interface ExportRefineryV2Result {
-  readonly trainRows: readonly RefineryV2Row[];
-  readonly devRows: readonly RefineryV2Row[];
-  readonly rejectedRows: readonly RefineryV2Row[];
-  readonly sidecarByMaskMapId: Readonly<Record<string, RefineryMaskSidecar>>;
+export interface ExportSindriRefineryResult {
+  readonly trainRows: readonly SindriRefineryRow[];
+  readonly devRows: readonly SindriRefineryRow[];
+  readonly rejectedRows: readonly SindriRefineryRow[];
+  readonly sidecarByMaskMapId: Readonly<Record<string, SindriMaskSidecar>>;
   readonly datasetHash: string;
   readonly holdoutManifestHash: string;
   readonly skippedHoldoutCount: number;
   readonly leakedRealIdCount: number;
 }
 
-export interface RefinerySieveCensus {
+export interface SindriSieveCensus {
   readonly totalRows: number;
   readonly holdoutCount: number;
   readonly trainCount: number;
@@ -135,7 +137,7 @@ export interface RefinerySieveCensus {
   readonly byViolatedPromiseId: Record<string, number>;
 }
 
-const VALID_REJECT_SET = new Set<string>(REFINERY_REJECT_REASONS);
+const VALID_REJECT_SET = new Set<string>(SINDRI_REJECT_REASONS);
 
 function hash64Hex(input: string): string {
   let h1 = 0x811c9dc5;
@@ -220,7 +222,7 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function buildMaskReplacementPlan(entities: readonly RefineryEntityInput[]): {
+function buildMaskReplacementPlan(entities: readonly SindriEntityInput[]): {
   readonly forwardMap: Record<string, string>;
   readonly reverseMap: Record<string, string>;
   readonly patterns: ReadonlyArray<{ readonly token: string; readonly re: RegExp; readonly alias: string }>;
@@ -265,11 +267,11 @@ function applyMaskPatterns(
   return out;
 }
 
-export function maskEntitiesForRefinery(
+export function maskEntitiesForSindri(
   text: string,
-  entities: readonly RefineryEntityInput[],
+  entities: readonly SindriEntityInput[],
   maskMapId: string,
-): { readonly maskedText: string; readonly sidecar: RefineryMaskSidecar } {
+): { readonly maskedText: string; readonly sidecar: SindriMaskSidecar } {
   const plan = buildMaskReplacementPlan(entities);
   return {
     maskedText: applyMaskPatterns(text, plan.patterns),
@@ -283,7 +285,7 @@ export function maskEntitiesForRefinery(
 
 function countRealTokenLeaks(
   rowFields: readonly string[],
-  entities: readonly RefineryEntityInput[],
+  entities: readonly SindriEntityInput[],
 ): number {
   let leaks = 0;
   for (const ent of entities) {
@@ -299,7 +301,7 @@ function countRealTokenLeaks(
   return leaks;
 }
 
-function hasAssertedClaimWithoutCorroboration(claims: readonly RefineryClaimRecord[]): boolean {
+function hasAssertedClaimWithoutCorroboration(claims: readonly SindriClaimRecord[]): boolean {
   for (const c of claims) {
     if (c.status === 'asserted' && !c.observed && c.independentSourceIds.length < 2) {
       return true;
@@ -308,13 +310,13 @@ function hasAssertedClaimWithoutCorroboration(claims: readonly RefineryClaimReco
   return false;
 }
 
-export function exportRefineryV2Dataset(
-  episodes: readonly RefineryV2EpisodeInput[],
+export function exportSindriRefineryDataset(
+  episodes: readonly SindriRefineryEpisodeInput[],
   options?: {
     readonly holdoutHashes?: readonly string[];
     readonly holdouts?: readonly SealedHoldoutScenario[];
   },
-): ExportRefineryV2Result {
+): ExportSindriRefineryResult {
   const manifest = buildHoldoutManifest(options?.holdoutHashes ?? options?.holdouts ?? SEALED_HUMAN_HOLDOUT_HASHES_50);
   const holdoutHashSet = new Set<string>(manifest.holdoutHashes);
 
@@ -322,10 +324,10 @@ export function exportRefineryV2Dataset(
     (a, b) => compareCodeUnit(a.episodeId, b.episodeId) || a.seed - b.seed,
   );
 
-  const trainRows: RefineryV2Row[] = [];
-  const devRows: RefineryV2Row[] = [];
-  const rejectedRows: RefineryV2Row[] = [];
-  const sidecarByMaskMapId: Record<string, RefineryMaskSidecar> = Object.create(null);
+  const trainRows: SindriRefineryRow[] = [];
+  const devRows: SindriRefineryRow[] = [];
+  const rejectedRows: SindriRefineryRow[] = [];
+  const sidecarByMaskMapId: Record<string, SindriMaskSidecar> = Object.create(null);
 
   let skippedHoldoutCount = 0;
   let leakedRealIdCount = 0;
@@ -357,9 +359,9 @@ export function exportRefineryV2Dataset(
     const claims = ep.claims ?? [];
     const probes = ep.probes ?? [];
 
-    let rejectReason: RefineryRejectReason =
+    let rejectReason: SindriRejectReason =
       ep.rejectReason && VALID_REJECT_SET.has(ep.rejectReason) ? ep.rejectReason : 'none';
-    let fairness: RefineryFairness = ep.fairness ?? (rejectReason === 'none' ? 'clean' : 'fair_reject');
+    let fairness: SindriFairness = ep.fairness ?? (rejectReason === 'none' ? 'clean' : 'fair_reject');
     let violatedPromiseId: string | null = ep.violatedPromiseId ?? null;
 
     if (leaks > 0) {
@@ -380,7 +382,7 @@ export function exportRefineryV2Dataset(
     const sealSetHash = `seal-${hash64Hex(sealList.join('|'))}`;
     const proofPathHash = `proof-${hash64Hex((ep.proofPathSteps ?? []).join('->'))}`;
 
-    const row: RefineryV2Row = {
+    const row: SindriRefineryRow = {
       rowId: `row-${hash64Hex(`${ep.episodeId}|${ep.split}|${ep.seed}`)}`,
       maskMapId,
       sealSetHash,
@@ -431,10 +433,10 @@ export function exportRefineryV2Dataset(
   };
 }
 
-export function runRefinerySieveCensus(
-  rows: readonly RefineryV2Row[],
+export function runSindriSieveCensus(
+  rows: readonly SindriRefineryRow[],
   holdoutCount = SEALED_HUMAN_HOLDOUT_HASHES_50.length,
-): RefinerySieveCensus {
+): SindriSieveCensus {
   const bySplit: Record<string, number> = Object.create(null);
   const byFairness: Record<string, number> = Object.create(null);
   const byRejectReason: Record<string, number> = Object.create(null);
@@ -467,19 +469,19 @@ export function runRefinerySieveCensus(
   };
 }
 
-export interface LiveVaultAndRefineryCensus {
+export interface LiveVaultAndSindriCensus {
   readonly realVaultCardCount: number;
   readonly realVaultLinkCount: number;
   readonly realTrajectoryCount: number;
-  readonly sieve: RefinerySieveCensus;
+  readonly sieve: SindriSieveCensus;
 }
 
 export function auditLiveVaultAndTrajectoryCensus(
   engine: LoreEngineInstance,
-  rows: readonly RefineryV2Row[],
+  rows: readonly SindriRefineryRow[],
   realTrajectoryCount = 0,
   worldId = 'default',
-): LiveVaultAndRefineryCensus {
+): LiveVaultAndSindriCensus {
   const world = engine.store.getWorld(worldId);
   let activeCards = 0;
   for (const c of world.cards.values()) {
@@ -489,6 +491,6 @@ export function auditLiveVaultAndTrajectoryCensus(
     realVaultCardCount: activeCards,
     realVaultLinkCount: world.links.length,
     realTrajectoryCount,
-    sieve: runRefinerySieveCensus(rows),
+    sieve: runSindriSieveCensus(rows),
   };
 }

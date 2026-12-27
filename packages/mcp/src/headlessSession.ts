@@ -5,9 +5,9 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  CardBodyBlobStore,
+  OdrerirBlobStore,
   CartridgeConsole,
-  ColanderPager,
+  HelheimPager,
   MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
@@ -69,8 +69,8 @@ import {
   type SleepConsolidationReceipt,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
-import { LocalSemanticIndex } from '@workspace/linguistics';
-import { OdinInwardCrucible } from './crucible';
+import { GeriFrekiIndex } from '@workspace/linguistics';
+import { SindriCrucible } from './sindriCrucible';
 import {
   createIdleSleepScheduler,
   type IdleSleepOptions,
@@ -85,9 +85,9 @@ import {
   type KvasirResolveOptions,
 } from './kvasir';
 import {
-  createOdinReflexRegistry,
-  type OdinReflexRegistry,
-} from './reflexEngine';
+  createSleipnirReflexRegistry,
+  type SleipnirReflexRegistry,
+} from './sleipnirReflex';
 import {
   acquireWorkspaceLockfile,
   createSecurityConfigFromEnv,
@@ -116,20 +116,20 @@ export interface OdinMcpSession {
   readonly mode: 'headless' | 'observatory';
   readonly dataRootDir: string;
   readonly security: McpSecurityConfig;
-  readonly crucible: OdinInwardCrucible;
+  readonly crucible: SindriCrucible;
   readonly jobs: OdinMcpJobManager;
   readonly mountedSpecialistOrgans: Set<string>;
   getEngine(): LoreEngineInstance;
   getWorld(): CoreWorldState;
   getWorldId(): string;
   getLexicon(): YggdrasilLexicalGraph;
-  getSemanticIndex(): LocalSemanticIndex;
+  getGeriFrekiIndex(): GeriFrekiIndex;
   getSituationalCortex(): SituationalCortex;
   getEchoCooling?(): EchoStateReservoir;
   getBehavioralControlState?(): DualControlState;
   setBehavioralControlState?(next: DualControlState): void;
   getYmirOrgan(): YmirOrgan;
-  getReflexRegistry?(): OdinReflexRegistry;
+  getSleipnirRegistry?(): SleipnirReflexRegistry;
   getRspEngine(): MetacognitiveRspEngine;
   getBeliefLedger(): BeliefLedger;
   getNarratorReadingStore?(): NarratorReadingStore;
@@ -169,7 +169,7 @@ export interface OdinMcpSession {
   };
   getCartridgeConsole?(): CartridgeConsole;
   getMyceliumNetwork?(): MyceliumNetwork;
-  getColanderPager?(): ColanderPager;
+  getHelheimPager?(): HelheimPager;
   close(): void;
 }
 
@@ -243,18 +243,18 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let store = createInMemoryStore();
   let journal = new InMemoryJournalStore();
   let engine = createEngine({ store, journal });
-  let blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
-  const semanticIndex = new LocalSemanticIndex();
+  let blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+  const semanticIndex = new GeriFrekiIndex();
   const situationalCortex = new SituationalCortex({ seed: 42 });
   const ymirOrgan = new YmirOrgan({ mode: 'propose_only', seed: 42 });
-  const reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: security.readOnly });
+  const reflexRegistry = createSleipnirReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: security.readOnly });
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
   let cartridgeConsole = new CartridgeConsole({
     walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
   });
   const myceliumNetwork = new MyceliumNetwork();
-  let colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+  let colanderPager = new HelheimPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
   const autoMountRomIfPresent = (): void => {
     const romDir = path.join(wsPaths.dir, 'rom');
     if (fs.existsSync(path.join(romDir, 'manifest.json'))) {
@@ -276,7 +276,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const narratorSidecarPath = () => path.join(wsPaths.dir, NARRATOR_READINGS_SIDECAR_FILENAME);
   let echoCooling = new EchoStateReservoir({ capacity: 16, baselineHeatMilli: 100, initialHeatMilli: 400 });
   let behavioralControlState = createDualControlState({ sesMilli: 500, sisMilli: 100 });
-  const crucible = new OdinInwardCrucible({
+  const crucible = new SindriCrucible({
     workspaceDir: wsPaths.dir,
     initialOptOut: security.crucibleOptOut,
     explicitCaptureChoice: security.crucibleCaptureExplicit,
@@ -385,7 +385,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
     });
     autoMountRomIfPresent();
-    colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+    colanderPager = new HelheimPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
     const nowIso = new Date().toISOString();
@@ -403,7 +403,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     store = createInMemoryStore();
     journal = new InMemoryJournalStore();
     engine = createEngine({ store, journal });
-    blobStore = new CardBodyBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+    blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
     beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
     narratorReadingStore = new NarratorReadingStore();
     try {
@@ -575,7 +575,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       first.error === 'not_found_or_inaccessible' &&
       colanderPager.getColdCardCount() > 0
     ) {
-      const restored = colanderPager.pageInFromColander(engine, ref, {
+      const restored = colanderPager.pageInFromHelheim(engine, ref, {
         worldId: 'default',
         maxRestore: 4,
         includeOneHopNeighbors: true,
@@ -755,7 +755,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getWorld: () => engine.store.getWorld('default'),
     getWorldId: () => 'default',
     getLexicon: () => getDefaultYggdrasilLexicon(),
-    getSemanticIndex: () => {
+    getGeriFrekiIndex: () => {
       if (lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled)) {
         reindexSemantics();
       }
@@ -768,7 +768,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       behavioralControlState = next;
     },
     getYmirOrgan: () => ymirOrgan,
-    getReflexRegistry: () => reflexRegistry,
+    getSleipnirRegistry: () => reflexRegistry,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => beliefLedger,
     getNarratorReadingStore: () => narratorReadingStore,
@@ -848,7 +848,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     },
     getCartridgeConsole: () => cartridgeConsole,
     getMyceliumNetwork: () => myceliumNetwork,
-    getColanderPager: () => colanderPager,
+    getHelheimPager: () => colanderPager,
     close() {
       idleScheduler?.close();
       closeCartridgeConsole();
