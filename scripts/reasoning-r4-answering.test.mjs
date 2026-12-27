@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   NEUTRAL_TEST_WORD_TABLES,
@@ -387,7 +387,7 @@ test('R4 MCP odin_huginn ask is read-only, Heimdall-sealed, narrator-attributed,
 
 test('R4 question answering and receipt contentHash are byte-identical across C and tr_TR.UTF-8 locales', () => {
   const childScript = `
-    import { answerQuestionFromPassages, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/core/dist/index.js'))};
+    import { answerQuestionFromPassages, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
     const res = answerQuestionFromPassages('Was Beacon I locked?', [
       { passageId: 'P1', speaker: 'Elena', text: 'Beacon I was locked at 09:00.' },
       { passageId: 'P2', speaker: 'Victor', text: 'Beacon i was open at 09:00.' },

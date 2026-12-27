@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   EMPTY_WORD_TABLES,
@@ -339,7 +339,7 @@ test('R1 wordTables are empty by default, neutral in fixtures, and prototype-pol
 
 test('R1 claim extraction is byte-identical across C and tr_TR.UTF-8 locales', () => {
   const childScript = `
-    import { extractClaimsFromPassages, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(path.join(REPO_ROOT, 'packages/core/dist/index.js'))};
+    import { extractClaimsFromPassages, NEUTRAL_TEST_WORD_TABLES } from ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'packages/core/dist/index.js')).href)};
     const res = extractClaimsFromPassages([
       { passageId: 'P1', text: 'I noted the Beacon I was open. Beacon i stayed closed.' },
       { passageId: 'P2', text: 'Elena never meant to miss the 09:15 signal.' },

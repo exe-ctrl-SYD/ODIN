@@ -15,6 +15,11 @@ import {
   stripShadowBoxText,
 } from '../../../../packages/core/dist/index.js';
 import {
+  CartridgeConsole,
+  ColanderPager,
+  MyceliumNetwork,
+  SealShardedRomReader,
+  compileSealShardedRom,
   loadWorkspaceManifest,
   resolveWorkspacePaths,
 } from '../../../../packages/core-store-json/dist/index.js';
@@ -22,8 +27,9 @@ import {
   OdinInwardCrucible,
   OdinMcpJobManager,
   createOdinMcpServer,
+  createOdinReflexRegistry,
   createSecurityConfigFromEnv,
-  resolveVisibleCardRef,
+  kvasirResolveCardRef,
 } from '../../../../packages/mcp/dist/index.js';
 import { ROOT_ANCHOR_NUID } from '../httpUtils.mjs';
 import {
@@ -298,6 +304,12 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       rt.state.behavioralControlState = next;
     },
     getYmirOrgan: () => rt.state.ymirOrgan,
+    getReflexRegistry() {
+      if (!rt.state.reflexRegistry) {
+        rt.state.reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: false });
+      }
+      return rt.state.reflexRegistry;
+    },
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => ensureBeliefLedger(),
     getNarratorReadingStore: () => ensureNarratorReadingStore(),
@@ -350,7 +362,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     resolveVisibleCardRefDetailed(ref, observer, role, options) {
       const world = rt.state.engine.store.getWorld('default');
-      return resolveVisibleCardRef(
+      return kvasirResolveCardRef(
         world,
         ref,
         { observer, role, actingForCreator: role === 'creator' },
@@ -359,7 +371,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     findVisibleCardByRef(ref, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
-      const res = resolveVisibleCardRef(world, ref, {
+      const res = kvasirResolveCardRef(world, ref, {
         observer,
         role,
         actingForCreator: role === 'creator',
@@ -425,6 +437,69 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     reindexSemantics() {
       reindexWorldSemantics(true);
+    },
+    touchActivity() {
+      // Observatory manages its own idle heartbeat timer via vaultSession.mjs
+    },
+    getIdleSleepStatus() {
+      return null;
+    },
+    getLastConsolidationReceipt() {
+      return rt.state.lastMcpConsolidationReceipt ?? null;
+    },
+    setLastConsolidationReceipt(entry) {
+      rt.state.lastMcpConsolidationReceipt = entry;
+    },
+    compileWorkspaceRom() {
+      const world = rt.state.engine.store.getWorld('default');
+      const liveCards = Array.from(world.cards.values()).filter((c) => c && !c.deleted);
+      const romDir = path.join(wsPaths.dir, 'rom');
+      const report = compileSealShardedRom(romDir, liveCards, world.links);
+      if (rt.state.cartridgeConsole) {
+        for (const id of rt.state.cartridgeConsole.listCartridgeIds()) {
+          rt.state.cartridgeConsole.unmountCartridge(id);
+        }
+      }
+      rt.state.cartridgeConsole = new CartridgeConsole({ walPath: path.join(romDir, 'delta.wal.jsonl') });
+      rt.state.cartridgeConsole.mountCartridge('primary', romDir, 'creator');
+      return report;
+    },
+    getRomStatus(role) {
+      const romDir = path.join(wsPaths.dir, 'rom');
+      if (!fs.existsSync(path.join(romDir, 'manifest.json'))) {
+        return { mounted: false, romDir, openedShards: [], beaconCount: 0, crossingCount: 0, deltaCardCount: 0 };
+      }
+      const reader = new SealShardedRomReader(romDir, role);
+      try {
+        return {
+          mounted: Boolean(rt.state.cartridgeConsole?.getCartridge('primary')),
+          romDir,
+          openedShards: reader.getOpenedShards(),
+          beaconCount: reader.getPinnedLod2Beacons().length,
+          crossingCount: reader.getVisibleCrossings().length,
+          deltaCardCount: rt.state.cartridgeConsole?.delta.getDeltaCounts().edits ?? 0,
+        };
+      } finally {
+        reader.close();
+      }
+    },
+    getCartridgeConsole() {
+      if (!rt.state.cartridgeConsole) {
+        rt.state.cartridgeConsole = new CartridgeConsole({ walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl') });
+      }
+      return rt.state.cartridgeConsole;
+    },
+    getMyceliumNetwork() {
+      if (!rt.state.myceliumNetwork) {
+        rt.state.myceliumNetwork = new MyceliumNetwork();
+      }
+      return rt.state.myceliumNetwork;
+    },
+    getColanderPager() {
+      if (!rt.state.colanderPager) {
+        rt.state.colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+      }
+      return rt.state.colanderPager;
     },
     async stepTaskCard(taskNuidOrRef, observer, role) {
       const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';

@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createHeadlessOdinSession,
   createOdinMcpServer,
-  resolveVisibleCardRef,
+  kvasirResolveCardRef,
 } from '../packages/mcp/dist/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -97,60 +97,60 @@ test('RefResolver 1: Tier 1-4 resolution (nuid, nuidAliases, file_path, title, s
     const obs = { observer: 'reader', role: 'external', actingForCreator: false };
 
     // Tier 1: NUID & world.nuidAliases
-    const rNuid = resolveVisibleCardRef(world, 'CARD-ALPHA-01', obs);
+    const rNuid = kvasirResolveCardRef(world, 'CARD-ALPHA-01', obs);
     assert.equal(rNuid.ok, true);
     assert.equal(rNuid.matchedBy, 'nuid');
     assert.equal(rNuid.card.nuid, 'CARD-ALPHA-01');
 
-    const rNuidAlias = resolveVisibleCardRef(world, 'LEGACY-ALPHA-99', obs);
+    const rNuidAlias = kvasirResolveCardRef(world, 'LEGACY-ALPHA-99', obs);
     assert.equal(rNuidAlias.ok, true);
     assert.equal(rNuidAlias.matchedBy, 'nuid_alias');
     assert.equal(rNuidAlias.card.nuid, 'CARD-ALPHA-01');
 
     // Tier 2: file_path (with Windows slashes and ./), title_exact, symbol_exact, alias_exact (| and ,)
-    const rPath = resolveVisibleCardRef(world, '.\\packages\\mcp\\src\\budgetCompiler.ts', obs);
+    const rPath = kvasirResolveCardRef(world, '.\\packages\\mcp\\src\\budgetCompiler.ts', obs);
     assert.equal(rPath.ok, true);
     assert.equal(rPath.matchedBy, 'file_path');
     assert.equal(rPath.card.nuid, 'CARD-ALPHA-01');
 
-    const rTitle = resolveVisibleCardRef(world, 'TokenBudgetCompiler', obs);
+    const rTitle = kvasirResolveCardRef(world, 'TokenBudgetCompiler', obs);
     assert.equal(rTitle.ok, true);
     assert.equal(rTitle.matchedBy, 'title_exact');
 
-    const rSym = resolveVisibleCardRef(world, 'compileBudget', obs);
+    const rSym = kvasirResolveCardRef(world, 'compileBudget', obs);
     assert.equal(rSym.ok, true);
     assert.equal(rSym.matchedBy, 'symbol_exact');
 
-    const rAliasPipe = resolveVisibleCardRef(world, 'BudgetEngine', obs);
+    const rAliasPipe = kvasirResolveCardRef(world, 'BudgetEngine', obs);
     assert.equal(rAliasPipe.ok, true);
     assert.equal(rAliasPipe.matchedBy, 'alias_exact');
 
-    const rAliasComma = resolveVisibleCardRef(world, 'token-packer', obs);
+    const rAliasComma = kvasirResolveCardRef(world, 'token-packer', obs);
     assert.equal(rAliasComma.ok, true);
     assert.equal(rAliasComma.matchedBy, 'alias_exact');
 
     // Tier 3: ASCII folded_exact
-    const rFolded = resolveVisibleCardRef(world, 'tokenbudgetcompiler', obs);
+    const rFolded = kvasirResolveCardRef(world, 'tokenbudgetcompiler', obs);
     assert.equal(rFolded.ok, true);
     assert.equal(rFolded.matchedBy, 'folded_exact');
     assert.equal(rFolded.card.nuid, 'CARD-ALPHA-01');
 
     // Tier 4: sub_anchor (file::symbol, file:symbol, parent::subAnchor) & suffix
-    const rSubDouble = resolveVisibleCardRef(world, 'budgetCompiler.ts::compileBudget', obs);
+    const rSubDouble = kvasirResolveCardRef(world, 'budgetCompiler.ts::compileBudget', obs);
     assert.equal(rSubDouble.ok, true);
     assert.equal(rSubDouble.matchedBy, 'sub_anchor');
     assert.equal(rSubDouble.card.nuid, 'CARD-ALPHA-01');
 
-    const rSubSingle = resolveVisibleCardRef(world, 'walker.ts:walkGraph', obs);
+    const rSubSingle = kvasirResolveCardRef(world, 'walker.ts:walkGraph', obs);
     assert.equal(rSubSingle.ok, true);
     assert.equal(rSubSingle.matchedBy, 'sub_anchor');
     assert.equal(rSubSingle.card.nuid, 'CARD-BETA-02');
 
-    const rSubParent = resolveVisibleCardRef(world, 'Budget::compileBudget', obs);
+    const rSubParent = kvasirResolveCardRef(world, 'Budget::compileBudget', obs);
     assert.equal(rSubParent.ok, true);
     assert.equal(rSubParent.card.nuid, 'CARD-ALPHA-01');
 
-    const rSuffix = resolveVisibleCardRef(world, 'src/budgetCompiler.ts', obs);
+    const rSuffix = kvasirResolveCardRef(world, 'src/budgetCompiler.ts', obs);
     assert.equal(rSuffix.ok, true);
     assert.equal(rSuffix.matchedBy, 'suffix');
     assert.equal(rSuffix.card.nuid, 'CARD-ALPHA-01');
@@ -175,22 +175,22 @@ test('RefResolver 1: Tier 1-4 resolution (nuid, nuidAliases, file_path, title, s
       fields: { file_path: 'packages/mcp/src/server.ts', symbol_name: 'fnB' },
     });
 
-    const rModExact = resolveVisibleCardRef(world, 'packages/mcp/src/server.ts', obs);
+    const rModExact = kvasirResolveCardRef(world, 'packages/mcp/src/server.ts', obs);
     assert.equal(rModExact.ok, true);
     assert.equal(rModExact.matchedBy, 'file_path');
     assert.equal(rModExact.card.nuid, 'MOD-SERVER');
 
-    const rModFold = resolveVisibleCardRef(world, 'packages/mcp/src/SERVER.ts', obs);
+    const rModFold = kvasirResolveCardRef(world, 'packages/mcp/src/SERVER.ts', obs);
     assert.equal(rModFold.ok, true);
     assert.equal(rModFold.matchedBy, 'folded_exact');
     assert.equal(rModFold.card.nuid, 'MOD-SERVER');
 
-    const rModSuffix = resolveVisibleCardRef(world, 'src/server.ts', obs);
+    const rModSuffix = kvasirResolveCardRef(world, 'src/server.ts', obs);
     assert.equal(rModSuffix.ok, true);
     assert.equal(rModSuffix.matchedBy, 'suffix');
     assert.equal(rModSuffix.card.nuid, 'MOD-SERVER');
 
-    const rSubFnA = resolveVisibleCardRef(world, 'server.ts::fnA', obs);
+    const rSubFnA = kvasirResolveCardRef(world, 'server.ts::fnA', obs);
     assert.equal(rSubFnA.ok, true);
     assert.equal(rSubFnA.matchedBy, 'sub_anchor');
     assert.equal(rSubFnA.card.nuid, 'SYM-FNA');
@@ -351,19 +351,19 @@ test('RefResolver 3: Heimdall downward-seal and cold-storage pre-filtering (no s
     const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
 
     // Non-creator: sealed/inherited-sealed/cold cards MUST NOT shadow VISIBLE-SPEC
-    const visRes = resolveVisibleCardRef(world, 'ReactorSpec', nonCreator);
+    const visRes = kvasirResolveCardRef(world, 'ReactorSpec', nonCreator);
     assert.equal(visRes.ok, true);
     assert.equal(visRes.card.nuid, 'VISIBLE-SPEC');
 
     // Non-creator direct NUID access to sealed or cold-storage card is opaque miss
     for (const secretId of ['SEALED-FIRST', 'SEALED-CHILD', 'COLD-CARD']) {
-      const hidden = resolveVisibleCardRef(world, secretId, nonCreator);
+      const hidden = kvasirResolveCardRef(world, secretId, nonCreator);
       assert.equal(hidden.ok, false);
       assert.equal(hidden.error, 'not_found_or_inaccessible');
     }
 
     // Creator sees all matching cards as ambiguous_ref (cold-storage included)
-    const creatorRes = resolveVisibleCardRef(world, 'ReactorSpec', creator);
+    const creatorRes = kvasirResolveCardRef(world, 'ReactorSpec', creator);
     assert.equal(creatorRes.ok, false);
     assert.equal(creatorRes.error, 'ambiguous_ref');
     assert.ok(creatorRes.candidates.some((c) => c.nuid === 'COLD-CARD'));
@@ -393,7 +393,7 @@ test('RefResolver 3: Heimdall downward-seal and cold-storage pre-filtering (no s
 
 test('RefResolver 4: LC_ALL=C vs LC_ALL=tr_TR.UTF-8 ASCII folding parity', () => {
   const snippet = `
-    import { createHeadlessOdinSession, resolveVisibleCardRef } from ${JSON.stringify(MCP_DIST_URL)};
+    import { createHeadlessOdinSession, kvasirResolveCardRef } from ${JSON.stringify(MCP_DIST_URL)};
     import fs from 'node:fs';
     import os from 'node:os';
     import path from 'node:path';
@@ -402,9 +402,9 @@ test('RefResolver 4: LC_ALL=C vs LC_ALL=tr_TR.UTF-8 ASCII folding parity', () =>
     try {
       const w = s.getWorld();
       w.cards.set('LOC-1', { id: 'LOC-1', nuid: 'LOC-1', version: 1, title: 'INDEX_MANAGER', sig: 'SYS', type: 'SYS', templateId: 'system', content: '', tags: [], fields: { file_path: 'src/IndexManager.ts' } });
-      const r1 = resolveVisibleCardRef(w, 'index_manager', { observer: 'a', role: 'external', actingForCreator: false });
-      const r2 = resolveVisibleCardRef(w, 'INDEX_MANAGER', { observer: 'a', role: 'external', actingForCreator: false });
-      const r3 = resolveVisibleCardRef(w, 'src/indexmanager.ts', { observer: 'a', role: 'external', actingForCreator: false });
+      const r1 = kvasirResolveCardRef(w, 'index_manager', { observer: 'a', role: 'external', actingForCreator: false });
+      const r2 = kvasirResolveCardRef(w, 'INDEX_MANAGER', { observer: 'a', role: 'external', actingForCreator: false });
+      const r3 = kvasirResolveCardRef(w, 'src/indexmanager.ts', { observer: 'a', role: 'external', actingForCreator: false });
       console.log(JSON.stringify({ r1: r1.ok ? r1.card.nuid + ':' + r1.matchedBy : r1.error, r2: r2.ok ? r2.card.nuid + ':' + r2.matchedBy : r2.error, r3: r3.ok ? r3.card.nuid + ':' + r3.matchedBy : r3.error }));
     } finally {
       s.close();

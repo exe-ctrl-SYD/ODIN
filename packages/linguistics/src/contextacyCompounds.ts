@@ -73,6 +73,9 @@ const GENERIC_MODIFIER_BLOCKLIST = new Set([
   'very', 'really', 'many', 'much', 'more', 'most', 'some', 'any', 'other', 'another',
   'same', 'different', 'first', 'last', 'next', 'own', 'few', 'several', 'certain',
   'various', 'whole', 'entire', 'single', 'real', 'true', 'main', 'full',
+  'persistent', 'default', 'local', 'global', 'active', 'raw', 'public', 'private',
+  'internal', 'external', 'static', 'dynamic', 'pure', 'shared', 'direct', 'strict',
+  'valid', 'invalid', 'empty', 'open', 'closed',
   'best', 'worst', 'better', 'worse', 'fine', 'okay', 'ok', 'happy', 'sad',
   'quick', 'slow', 'fast', 'early', 'late', 'able', 'ready', 'sure',
   'bright', 'dark', 'deep', 'heavy', 'light', 'loud', 'quiet', 'strong', 'weak', 'hot', 'cold', 'warm', 'cool',
@@ -84,6 +87,9 @@ const GENERIC_HEAD_BLOCKLIST = new Set([
   'thing', 'things', 'stuff', 'way', 'ways', 'lot', 'lots', 'kind', 'type', 'sort',
   'part', 'bit', 'one', 'ones', 'someone', 'something', 'anyone', 'anything',
   'person', 'people', 'time', 'times', 'today', 'yesterday', 'tomorrow', 'now', 'odin', 'im', 'ive', 'youre', 'dont', 'cant', 'wont',
+  'main', 'persistent', 'default', 'local', 'global', 'active', 'raw', 'public', 'private',
+  'internal', 'external', 'static', 'dynamic', 'pure', 'shared', 'direct', 'strict',
+  'valid', 'invalid', 'empty', 'open', 'closed',
   'kinda', 'sorta', 'gonna', 'wanna', 'gotta', 'together', 'actually', 'basically', 'literally',
   'aren', 'isn', 'wasn', 'weren', 'doesn', 'didn', 'haven', 'hasn', 'hadn', 'wouldn', 'couldn', 'shouldn',
 ]);
@@ -97,6 +103,10 @@ const GENERIC_ACTION_VERB_BLOCKLIST = new Set([
   'review', 'check', 'organize', 'organise', 'group', 'sort', 'box', 'pause', 'resume',
   'cancel', 'stop', 'step', 'start', 'run', 'scan', 'summarize', 'summarise', 'compare',
   'list', 'read', 'write',
+  'offload', 'mutate', 'avoid', 'preserve', 'coerce', 'strip', 'enforce', 'promote',
+  'export', 'import', 'compile', 'parse', 'render', 'construct', 'guard', 'execute',
+  'verify', 'rename', 'skip', 'track', 'emit', 'store', 'build', 'pass', 'call',
+  'return', 'create', 'update', 'delete', 'load', 'save',
 ]);
 
 const SOCIAL_PHRASE_BLOCKLIST = new Set([
@@ -140,11 +150,13 @@ const COMPOUND_CONTRACTION_MAP: Record<string, string> = {
 
 function cleanCompoundInput(raw: string): string {
   return String(raw ?? '')
+    .replace(/`[^`]+`/g, ' ')
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, ' ')
     .replace(/@[a-z_]+(?::[a-z0-9_.-]+)?/gi, ' ')
     .replace(/#[a-z0-9_-]+/gi, ' ')
     .replace(/\[\[[^\]]+\]\]/g, ' ')
+    .replace(/([a-zA-Z])\/([a-zA-Z])/g, '$1 , $2')
     .replace(
       /\b(?:don['’]?t|doesn['’]?t|didn['’]?t|can['’]?t|cannot|won['’]?t|wouldn['’]?t|couldn['’]?t|shouldn['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|haven['’]?t|hasn['’]?t|hadn['’]?t|i['’]?m|you['’]?re|we['’]?re|they['’]?re|it['’]?s|that['’]?s|what['’]?s|who['’]?s|where['’]?s|when['’]?s|why['’]?s|how['’]?s|here['’]?s|there['’]?s|let['’]?s|im|ive|youre|gonna|wanna)\b/gi,
       (m) => COMPOUND_CONTRACTION_MAP[m.toLowerCase().replace(/’/g, "'")] ?? m,
@@ -175,6 +187,7 @@ function isCleanCompoundWord(tok: LinguisticToken): boolean {
 
 function isNounLikeToken(tok: LinguisticToken, lexicon: YggdrasilLexicalGraph): boolean {
   if (CLOSED_CLASS_POS_SET.has(tok.pos)) return false;
+  if (tok.pos === 'ADJ' && !WEEKDAYS_SET.has(tok.lower)) return false;
   if (tok.pos === 'NOUN' || tok.pos === 'PROPN') return true;
   if (WEEKDAYS_SET.has(tok.lower)) return true;
   const syns = lexicon.lookupSynsetsForWord(tok.lower);

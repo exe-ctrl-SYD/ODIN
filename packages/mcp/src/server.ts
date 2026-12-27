@@ -98,7 +98,10 @@ export function createOdinMcpServer(
     listResourceTemplates: () => listOdinMcpResourceTemplates(),
     readResource: (uri) => readOdinMcpResource(session, uri),
     listPrompts: () => listOdinMcpPrompts(),
-    onToolCall: options.onToolCall,
+    onToolCall: (ev) => {
+      session.touchActivity?.();
+      options.onToolCall?.(ev);
+    },
   });
 
   return {

@@ -6,7 +6,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CardBodyBlobStore,
+  CartridgeConsole,
+  ColanderPager,
+  MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
+  SealShardedRomReader,
+  compileSealShardedRom,
   createMountedCartridgeIndex,
   loadNarratorReadingSidecar,
   loadOrganControlState,
@@ -24,6 +29,8 @@ import {
   type FractalWorkspaceManifest,
   type FractalWorkspacePaths,
   type MountedCartridgeIndex,
+  type RomCompileReport,
+  type RomShardName,
 } from '@workspace/core-store-json';
 import {
   ALCHEMICAL_MARKS,
@@ -59,16 +66,28 @@ import {
   type EdgeDirection,
   type LoreEngineInstance,
   type ObserverRole,
+  type SleepConsolidationReceipt,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { LocalSemanticIndex } from '@workspace/linguistics';
 import { OdinInwardCrucible } from './crucible';
+import {
+  createIdleSleepScheduler,
+  type IdleSleepOptions,
+  type IdleSleepScheduler,
+  type IdleSleepStatus,
+} from './idleSleep';
 import { OdinMcpJobManager } from './jobManager';
 import {
-  resolveVisibleCardRef,
-  type RefResolutionResult,
-  type ResolveVisibleCardRefOptions,
-} from './refResolver';
+  isKvasirRefFailure,
+  kvasirResolveCardRef,
+  type KvasirResolutionResult,
+  type KvasirResolveOptions,
+} from './kvasir';
+import {
+  createOdinReflexRegistry,
+  type OdinReflexRegistry,
+} from './reflexEngine';
 import {
   acquireWorkspaceLockfile,
   createSecurityConfigFromEnv,
@@ -110,6 +129,7 @@ export interface OdinMcpSession {
   getBehavioralControlState?(): DualControlState;
   setBehavioralControlState?(next: DualControlState): void;
   getYmirOrgan(): YmirOrgan;
+  getReflexRegistry?(): OdinReflexRegistry;
   getRspEngine(): MetacognitiveRspEngine;
   getBeliefLedger(): BeliefLedger;
   getNarratorReadingStore?(): NarratorReadingStore;
@@ -125,14 +145,31 @@ export interface OdinMcpSession {
     ref: string,
     observer: string,
     role: ObserverRole,
-    options?: ResolveVisibleCardRefOptions,
-  ): RefResolutionResult;
+    options?: KvasirResolveOptions,
+  ): KvasirResolutionResult;
   readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
   extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
   stepTaskCard?(taskNuidOrRef: string | null, observer: string, role: ObserverRole): Promise<Record<string, unknown>>;
+  touchActivity?(): void;
+  getIdleSleepStatus?(): IdleSleepStatus;
+  runIdleSleepNow?(): IdleSleepStatus;
+  getLastConsolidationReceipt?(): { receipt: SleepConsolidationReceipt; role: ObserverRole } | null;
+  setLastConsolidationReceipt?(entry: { receipt: SleepConsolidationReceipt; role: ObserverRole }): void;
+  compileWorkspaceRom?(): RomCompileReport;
+  getRomStatus?(role: ObserverRole): {
+    mounted: boolean;
+    romDir: string;
+    openedShards: readonly RomShardName[];
+    beaconCount: number;
+    crossingCount: number;
+    deltaCardCount: number;
+  };
+  getCartridgeConsole?(): CartridgeConsole;
+  getMyceliumNetwork?(): MyceliumNetwork;
+  getColanderPager?(): ColanderPager;
   close(): void;
 }
 
@@ -141,6 +178,7 @@ export interface CreateHeadlessOdinSessionOptions {
   workspaceId?: string;
   security?: Partial<McpSecurityConfig>;
   skipLockfile?: boolean;
+  idleSleep?: IdleSleepOptions;
 }
 
 const VALID_AXES = new Set<ContainmentAxis>([
@@ -209,8 +247,29 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const semanticIndex = new LocalSemanticIndex();
   const situationalCortex = new SituationalCortex({ seed: 42 });
   const ymirOrgan = new YmirOrgan({ mode: 'propose_only', seed: 42 });
+  const reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: security.readOnly });
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
+  let cartridgeConsole = new CartridgeConsole({
+    walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
+  });
+  const myceliumNetwork = new MyceliumNetwork();
+  let colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+  const autoMountRomIfPresent = (): void => {
+    const romDir = path.join(wsPaths.dir, 'rom');
+    if (fs.existsSync(path.join(romDir, 'manifest.json'))) {
+      try {
+        cartridgeConsole.mountCartridge('primary', romDir, security.maxRole);
+      } catch {
+        // non-fatal ROM auto-mount failure
+      }
+    }
+  };
+  const closeCartridgeConsole = (): void => {
+    for (const id of cartridgeConsole.listCartridgeIds()) {
+      cartridgeConsole.unmountCartridge(id);
+    }
+  };
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
   let narratorReadingStore = new NarratorReadingStore();
   const organStatePath = () => path.join(wsPaths.dir, 'odin-organ-state.json');
@@ -276,7 +335,15 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
     lastSemanticShadowEnabled = shadowEnabled;
     for (const c of world.cards.values()) {
-      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c)) continue;
+      if (
+        !c ||
+        c.deleted ||
+        c.nuid === ROOT_ANCHOR_NUID ||
+        isColdStorageCard(c) ||
+        isCardHeimdallBoundaryRestricted(world, c)
+      ) {
+        continue;
+      }
       if (
         !shadowEnabled &&
         (String(c.sig ?? '').toUpperCase() === 'SEX' ||
@@ -312,6 +379,13 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     crucible.rebindWorkspaceDir(wsPaths.dir);
+    reflexRegistry.rebindWorkspaceDir(wsPaths.dir);
+    closeCartridgeConsole();
+    cartridgeConsole = new CartridgeConsole({
+      walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
+    });
+    autoMountRomIfPresent();
+    colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
     const nowIso = new Date().toISOString();
@@ -442,6 +516,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
 
     ensureRootAnchor(world);
+    colanderPager.hydrateStubsFromDisk(new Set(world.cards.keys()));
     nuidSeq = world.cards.size + 1;
     reindexSemantics();
     return manifest;
@@ -462,7 +537,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (blobStore.getStats().staleEntries > 200) {
       blobStore.compact();
     }
-    saveWorldVaultToDisk(wsPaths.vaultPath, world);
+    saveWorldVaultToDisk(wsPaths.vaultPath, colanderPager.buildLosslessWorldForSave(world));
     const cortexSnap = situationalCortex.exportSnapshot();
     const cortexHash = createHash('sha256').update(JSON.stringify(cortexSnap)).digest('hex');
     if (cortexHash !== lastCortexSaveHash || !fs.existsSync(wsPaths.cortexPath)) {
@@ -490,15 +565,41 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     ref: string,
     observer: string,
     role: ObserverRole,
-    options?: ResolveVisibleCardRefOptions,
-  ): RefResolutionResult {
+    options?: KvasirResolveOptions,
+  ): KvasirResolutionResult {
     const world = engine.store.getWorld('default');
-    return resolveVisibleCardRef(
-      world,
-      ref,
-      { observer, role, actingForCreator: role === 'creator' },
-      options,
-    );
+    const ctx = { observer, role, actingForCreator: role === 'creator' };
+    const first = kvasirResolveCardRef(world, ref, ctx, options);
+    if (
+      isKvasirRefFailure(first) &&
+      first.error === 'not_found_or_inaccessible' &&
+      colanderPager.getColdCardCount() > 0
+    ) {
+      const restored = colanderPager.pageInFromColander(engine, ref, {
+        worldId: 'default',
+        maxRestore: 4,
+        includeOneHopNeighbors: true,
+      });
+      if (restored.restoredNuids.length > 0) {
+        for (const nuid of restored.restoredNuids) {
+          const c = world.cards.get(nuid);
+          if (!c || c.deleted) continue;
+          const bState = c.boundary?.state ?? 'open';
+          const clearance = c.boundary?.clearance ?? 'public';
+          if (
+            bState !== 'sealed' &&
+            bState !== 'isolated' &&
+            clearance !== 'author-only' &&
+            clearance !== 'hidden' &&
+            !isCardHeimdallBoundaryRestricted(world, c)
+          ) {
+            semanticIndex.upsert(c.nuid, c.title, `${getCardSummary(c)} ${String(c.content ?? '').slice(0, 600)}`.trim(), c.tags ?? []);
+          }
+        }
+        return kvasirResolveCardRef(world, ref, ctx, options);
+      }
+    }
+    return first;
   }
 
   function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
@@ -635,7 +736,15 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return out;
   }
 
-  return {
+  let idleScheduler: IdleSleepScheduler | null = null;
+  const envIdleRaw = process.env.ODIN_IDLE_SLEEP_MS;
+  const envIdleMs = envIdleRaw !== undefined ? Number(envIdleRaw) : 0;
+  const resolvedIdleSleep: IdleSleepOptions = options.idleSleep ?? {
+    enabled: Number.isFinite(envIdleMs) && envIdleMs > 0,
+    ...(Number.isFinite(envIdleMs) && envIdleMs > 0 ? { idleAfterMs: envIdleMs } : {}),
+  };
+
+  const sessionObj: OdinMcpSession = {
     mode: 'headless',
     dataRootDir,
     security,
@@ -659,6 +768,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       behavioralControlState = next;
     },
     getYmirOrgan: () => ymirOrgan,
+    getReflexRegistry: () => reflexRegistry,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => beliefLedger,
     getNarratorReadingStore: () => narratorReadingStore,
@@ -681,12 +791,74 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     countVisibleTbds,
     persistVault,
     reindexSemantics,
+    touchActivity: () => idleScheduler?.touchActivity(),
+    getIdleSleepStatus: () => idleScheduler!.getStatus(),
+    runIdleSleepNow: () => idleScheduler!.runCycleNow('manual'),
+    getLastConsolidationReceipt: () => idleScheduler?.getLastConsolidationReceipt() ?? null,
+    setLastConsolidationReceipt: (entry) => idleScheduler?.setLastConsolidationReceipt(entry),
+    compileWorkspaceRom(): RomCompileReport {
+      const world = engine.store.getWorld('default');
+      const liveCards = Array.from(world.cards.values()).filter((c) => c && !c.deleted);
+      const romDir = path.join(wsPaths.dir, 'rom');
+      closeCartridgeConsole();
+      const report = compileSealShardedRom(romDir, liveCards, world.links);
+      cartridgeConsole = new CartridgeConsole({
+        walPath: path.join(romDir, 'delta.wal.jsonl'),
+      });
+      cartridgeConsole.mountCartridge('primary', romDir, security.maxRole);
+      return report;
+    },
+    getRomStatus(role: ObserverRole) {
+      const romDir = path.join(wsPaths.dir, 'rom');
+      const hasManifest = fs.existsSync(path.join(romDir, 'manifest.json'));
+      if (!hasManifest) {
+        return {
+          mounted: false,
+          romDir,
+          openedShards: [] as readonly RomShardName[],
+          beaconCount: 0,
+          crossingCount: 0,
+          deltaCardCount: 0,
+        };
+      }
+      const existingPrimary = cartridgeConsole.getCartridge('primary');
+      if (existingPrimary && existingPrimary.role === role) {
+        return {
+          mounted: true,
+          romDir,
+          openedShards: existingPrimary.getOpenedShards(),
+          beaconCount: existingPrimary.getPinnedLod2Beacons().length,
+          crossingCount: existingPrimary.getVisibleCrossings().length,
+          deltaCardCount: cartridgeConsole.delta.getDeltaCounts().edits,
+        };
+      }
+      const reader = new SealShardedRomReader(romDir, role);
+      try {
+        return {
+          mounted: Boolean(existingPrimary),
+          romDir,
+          openedShards: reader.getOpenedShards(),
+          beaconCount: reader.getPinnedLod2Beacons().length,
+          crossingCount: reader.getVisibleCrossings().length,
+          deltaCardCount: cartridgeConsole.delta.getDeltaCounts().edits,
+        };
+      } finally {
+        reader.close();
+      }
+    },
+    getCartridgeConsole: () => cartridgeConsole,
+    getMyceliumNetwork: () => myceliumNetwork,
+    getColanderPager: () => colanderPager,
     close() {
+      idleScheduler?.close();
+      closeCartridgeConsole();
       jobs.cancelAll();
       lockHandle?.release();
       lockHandle = null;
     },
   };
+  idleScheduler = createIdleSleepScheduler(sessionObj, resolvedIdleSleep);
+  return sessionObj;
 }
 
 export function getDefaultTemplateIdSafe(sig: string): string {

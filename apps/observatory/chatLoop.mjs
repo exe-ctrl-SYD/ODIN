@@ -291,7 +291,7 @@ export function sanitizeLoopbackChatReply(rawReply, { userPrompt = '' } = {}) {
   return { ok: true, text };
 }
 
-export function extractUserProfileUpdates(rawText) {
+export function extractUserProfileUpdates(rawText, existingProfile = null) {
   const text = String(rawText ?? '').trim();
   if (!text) return null;
   const patch = {};
@@ -312,7 +312,18 @@ export function extractUserProfileUpdates(rawText) {
     patch.pronouns = pronMatch[1].toLowerCase().replace(/\s+/g, '');
   }
 
-  const genderMatch = /\b(?:is\s+a\s+|i\s+am\s+(?:a\s+)?|i'm\s+(?:a\s+)?)(male|female|man|woman|non-?binary)\b/i.exec(text);
+  const firstPersonGender = /\b(?:i\s+am\s+(?:a\s+)?|i'm\s+(?:a\s+)?|im\s+(?:a\s+)?)(male|female|man|woman|non-?binary)\b/i.exec(text);
+  const selfName = typeof existingProfile?.name === 'string' && existingProfile.name.trim() ? existingProfile.name.trim() : '';
+  const escapedSelfName = selfName ? selfName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+  const selfNamedGender =
+    !firstPersonGender && escapedSelfName
+      ? new RegExp(`\\b${escapedSelfName}\\s+is\\s+(?:a\\s+)?(male|female|man|woman|non-?binary)\\b`, 'i').exec(text)
+      : null;
+  const contextualGender =
+    !firstPersonGender && !selfNamedGender && patch.pronouns
+      ? /\b(?:is\s+a\s+)(male|female|man|woman|non-?binary)\b/i.exec(text)
+      : null;
+  const genderMatch = firstPersonGender ?? selfNamedGender ?? contextualGender;
   if (genderMatch && genderMatch[1]) {
     const g = genderMatch[1].toLowerCase();
     patch.gender = g;

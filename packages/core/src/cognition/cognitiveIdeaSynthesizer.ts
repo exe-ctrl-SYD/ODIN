@@ -563,6 +563,17 @@ export function discoverSynthesizableClusters(input: {
 
   const clusters: CognitiveSynthesisCluster[] = [];
   const seenPairs = new Set<string>();
+  const BOILERPLATE_SYNTHESIS_TAGS = new Set<string>([
+    'self-vault-auto',
+    'odin-doc',
+    'passage',
+    'ast-ear',
+    'source-section',
+    'source-box',
+    'odin-task',
+    'cold-storage',
+    'auto-hypernym',
+  ]);
 
   const buildClusterBetween = (
     a: CognitiveNodeRoleProfile,
@@ -577,7 +588,7 @@ export function discoverSynthesizableClusters(input: {
     const bCues = new Set<string>([...b.tags, ...b.contextCueTags, ...b.meronyms].map((x) => x.toLowerCase()));
     const sharedAnchors: string[] = [];
     for (const tok of aCues) {
-      if (tok.length >= 3 && !tok.startsWith('part:') && bCues.has(tok)) {
+      if (tok.length >= 3 && !tok.startsWith('part:') && !BOILERPLATE_SYNTHESIS_TAGS.has(tok) && bCues.has(tok)) {
         sharedAnchors.push(tok);
       }
     }

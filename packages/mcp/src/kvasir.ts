@@ -1,5 +1,5 @@
-// @target: /packages/mcp/src/refResolver.ts | @lang: typescript | @theory: Deterministic Human-First Entity Resolution & Heimdall Pre-Filtering
-// @intent: Resolve human-first card references (NUID, NUID alias, repo-relative file_path, exact title, symbol, alias, ASCII-folded, sub_anchor file::symbol, and path/qualified suffix) strictly over Heimdall-visible, non-cold-storage cards with fail-closed ambiguous_ref reporting.
+// @target: /packages/mcp/src/kvasir.ts | @lang: typescript | @theory: Deterministic Human-First Entity Resolution & Heimdall Pre-Filtering
+// @intent: Kvasir — resolve human-first card references (NUID, NUID alias, repo-relative file_path, exact title, symbol, alias, ASCII-folded, sub_anchor file::symbol, and path/qualified suffix) strictly over Heimdall-visible, non-cold-storage cards with fail-closed ambiguous_ref reporting.
 
 import {
   buildEpistemicWorldIndex,
@@ -13,7 +13,9 @@ import {
 } from '@workspace/core';
 import type { McpToolResult } from './protocol';
 
-export type RefMatchTier =
+export const KVASIR_CODENAME = 'Kvasir';
+
+export type KvasirMatchTier =
   | 'nuid'
   | 'nuid_alias'
   | 'file_path'
@@ -24,43 +26,43 @@ export type RefMatchTier =
   | 'sub_anchor'
   | 'suffix';
 
-export interface RefCandidateSummary {
+export interface KvasirCandidateSummary {
   readonly nuid: string;
   readonly title: string;
   readonly sig: string;
   readonly filePath?: string;
-  readonly matchedBy: RefMatchTier;
+  readonly matchedBy: KvasirMatchTier;
 }
 
-export interface RefResolutionOk {
+export interface KvasirResolutionOk {
   readonly ok: true;
   readonly card: CoreCardRecord;
-  readonly matchedBy: RefMatchTier;
+  readonly matchedBy: KvasirMatchTier;
 }
 
-export interface RefResolutionNotFound {
+export interface KvasirResolutionNotFound {
   readonly ok: false;
   readonly error: 'not_found_or_inaccessible';
 }
 
-export interface RefResolutionAmbiguous {
+export interface KvasirResolutionAmbiguous {
   readonly ok: false;
   readonly error: 'ambiguous_ref';
-  readonly candidates: readonly RefCandidateSummary[];
+  readonly candidates: readonly KvasirCandidateSummary[];
 }
 
-export type RefResolutionFailure = RefResolutionNotFound | RefResolutionAmbiguous;
-export type RefResolutionResult = RefResolutionOk | RefResolutionFailure;
+export type KvasirResolutionFailure = KvasirResolutionNotFound | KvasirResolutionAmbiguous;
+export type KvasirResolutionResult = KvasirResolutionOk | KvasirResolutionFailure;
 
-export function isRefFailure(res: RefResolutionResult): res is RefResolutionFailure {
+export function isKvasirRefFailure(res: KvasirResolutionResult): res is KvasirResolutionFailure {
   return !res.ok;
 }
 
-export function isRefAmbiguous(res: RefResolutionResult): res is RefResolutionAmbiguous {
-  return !res.ok && (res as RefResolutionFailure).error === 'ambiguous_ref';
+export function isKvasirRefAmbiguous(res: KvasirResolutionResult): res is KvasirResolutionAmbiguous {
+  return !res.ok && (res as KvasirResolutionFailure).error === 'ambiguous_ref';
 }
 
-export interface ResolveVisibleCardRefOptions {
+export interface KvasirResolveOptions {
   readonly epistemicIndex?: EpistemicWorldIndex;
   readonly maxCandidates?: number;
   /** Defaults to false for non-creators; creators always see cold-storage cards. */
@@ -147,7 +149,7 @@ function pushUnique(map: Map<string, CoreCardRecord>, card: CoreCardRecord): voi
   }
 }
 
-function toCandidateSummary(card: CoreCardRecord, matchedBy: RefMatchTier): RefCandidateSummary {
+function toCandidateSummary(card: CoreCardRecord, matchedBy: KvasirMatchTier): KvasirCandidateSummary {
   const fp = readCardFilePath(card);
   return {
     nuid: card.nuid,
@@ -160,9 +162,9 @@ function toCandidateSummary(card: CoreCardRecord, matchedBy: RefMatchTier): RefC
 
 function finalizeTier(
   bucket: Map<string, CoreCardRecord>,
-  matchedBy: RefMatchTier,
+  matchedBy: KvasirMatchTier,
   maxCandidates: number,
-): RefResolutionResult | null {
+): KvasirResolutionResult | null {
   if (bucket.size === 0) return null;
   if (bucket.size === 1) {
     const only = bucket.values().next().value as CoreCardRecord;
@@ -184,12 +186,12 @@ function finalizeTier(
  * entering any tier bucket, so sealed or cold cards can never shadow visible cards or
  * leak into `ambiguous_ref` candidate lists.
  */
-export function resolveVisibleCardRef(
+export function kvasirResolveCardRef(
   world: CoreWorldState,
   rawRef: string,
   obsCtx: ReadObserverContext,
-  options: ResolveVisibleCardRefOptions = {},
-): RefResolutionResult {
+  options: KvasirResolveOptions = {},
+): KvasirResolutionResult {
   const trimmed = String(rawRef ?? '').trim();
   if (!trimmed) {
     return { ok: false, error: 'not_found_or_inaccessible' };
@@ -256,7 +258,7 @@ export function resolveVisibleCardRef(
     const isFileLevel = symbols.length === 0;
     const aliases = readCardAliases(raw);
 
-    let matchedTier: RefMatchTier | null = null;
+    let matchedTier: KvasirMatchTier | null = null;
     let foldedFilePathHit = false;
     let pathSuffixHit = false;
 
@@ -361,8 +363,8 @@ export function resolveVisibleCardRef(
  * Format a failed `RefResolutionResult` into an MCP tool result.
  * Opaque misses never reveal whether a sealed or cold-storage card exists.
  */
-export function formatRefErrorToolResult(
-  res: RefResolutionFailure,
+export function formatKvasirRefError(
+  res: KvasirResolutionFailure,
   rawRef: string,
   extra: Record<string, unknown> = {},
 ): McpToolResult {
@@ -372,7 +374,7 @@ export function formatRefErrorToolResult(
       return `  ${idx + 1}. "${c.title}" (${c.nuid}) [${c.sig}]${loc} match=${c.matchedBy}`;
     });
     const text = [
-      `[Heimdall / RefResolver] Ambiguous reference "${rawRef}" matched multiple visible cards. Re-call with an explicit NUID or file::symbol:`,
+      `[Heimdall / Kvasir] Ambiguous reference "${rawRef}" matched multiple visible cards. Re-call with an explicit NUID or file::symbol:`,
       ...lines,
     ].join('\n');
     return {
@@ -393,7 +395,7 @@ export function formatRefErrorToolResult(
     content: [
       {
         type: 'text',
-        text: `[Heimdall / RefResolver] Card "${rawRef}" not found or inaccessible.`,
+        text: `[Heimdall / Kvasir] Card "${rawRef}" not found or inaccessible.`,
       },
     ],
     structuredContent: {

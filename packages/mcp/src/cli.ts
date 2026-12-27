@@ -7,6 +7,11 @@ import readline from 'node:readline';
 import { formatOdinDoctorReport, runOdinDoctor } from '@workspace/core-store-json';
 import { createHeadlessOdinSession } from './headlessSession';
 import {
+  DEFAULT_IDLE_MAX_CYCLES,
+  DEFAULT_IDLE_REPEAT_MS,
+  DEFAULT_IDLE_SLEEP_MS,
+} from './idleSleep';
+import {
   canAttachObservatoryMcpBridge,
   createSecurityConfigFromEnv,
   parseObserverRole,
@@ -252,11 +257,23 @@ async function main(): Promise<void> {
     }
   }
 
-  // Boot isolated single-writer 96 MB headless session
+  // Boot isolated single-writer 96 MB headless session with stage-only Nótt idle sleep
+  const rawIdleMs = process.env.ODIN_IDLE_SLEEP_MS;
+  const idleAfterMs = rawIdleMs !== undefined ? Number(rawIdleMs) : DEFAULT_IDLE_SLEEP_MS;
+  const rawRepeatMs = process.env.ODIN_IDLE_REPEAT_MS;
+  const repeatIntervalMs = rawRepeatMs !== undefined ? Number(rawRepeatMs) : DEFAULT_IDLE_REPEAT_MS;
+  const rawMaxCycles = process.env.ODIN_IDLE_MAX_CYCLES;
+  const maxCyclesPerIdle = rawMaxCycles !== undefined ? Number(rawMaxCycles) : DEFAULT_IDLE_MAX_CYCLES;
   const session = createHeadlessOdinSession({
     ...(parsed.dataRootDir ? { dataRootDir: parsed.dataRootDir } : {}),
     ...(parsed.workspaceId ? { workspaceId: parsed.workspaceId } : {}),
     security: parsed.securityOverrides,
+    idleSleep: {
+      enabled: !effectiveSec.readOnly && Number.isFinite(idleAfterMs) && idleAfterMs > 0,
+      ...(Number.isFinite(idleAfterMs) && idleAfterMs > 0 ? { idleAfterMs } : {}),
+      ...(Number.isFinite(repeatIntervalMs) && repeatIntervalMs > 0 ? { repeatIntervalMs } : {}),
+      ...(Number.isFinite(maxCyclesPerIdle) && maxCyclesPerIdle > 0 ? { maxCyclesPerIdle } : {}),
+    },
   });
   const mcpServer = createOdinMcpServer(session);
 

@@ -31,6 +31,7 @@ import {
   createCoreDrives,
   createMcpToolDispatcher,
   createTagBehaviorRegistryForPacks,
+  deduplicateHorizonByCmi,
   detectTaskScopeSignals,
   evaluateLoreScript,
   evaluateUnifiedSmartActions,
@@ -50,6 +51,7 @@ import {
   parseRuneContext,
   planCoreNarrativeFromDrives,
   planHtnTask,
+  rankByHybridRelevance,
   readInferredTagsFromCard,
   renderTaskLoreScriptBlock,
   resolveActionSafetyMeta,
@@ -120,7 +122,18 @@ import {
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
-import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
+import {
+  isValkyrieDoCalculusFailure,
+  scoreMuninnInformationBottleneck,
+  runValkyrieDoCalculusAce,
+} from '../valkyrieDiamonds';
+import {
+  isColanderPagingFailure,
+  runColanderPagingAction,
+  runRatatoskrMyceliumRebalance,
+} from '../invertedTransducer';
+import { scanVisibleProseWhispers } from '../idleSleep';
+import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -603,8 +616,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let focalCard: CoreCardRecord | null = null;
         if (args.entity) {
           const focalRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-          if (isRefAmbiguous(focalRes)) {
-            return formatRefErrorToolResult(focalRes, args.entity, { action: 'trace' });
+          if (isKvasirRefAmbiguous(focalRes)) {
+            return formatKvasirRefError(focalRes, args.entity, { action: 'trace' });
           }
           focalCard = focalRes.ok ? focalRes.card : null;
         }
@@ -926,8 +939,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           });
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, args.entity, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, args.entity, {
             action: 'lid',
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -968,7 +981,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult('Missing "entity" to open.', { ok: false, error: 'missing_entity' }, true);
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
+        if (isKvasirRefFailure(cardRes)) {
           if (cardRes.error === 'not_found_or_inaccessible') {
             session.crucible.recordStep({
               tool: 'odin_huginn',
@@ -984,7 +997,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               rejectReason: 'seal_leak',
             });
           }
-          return formatRefErrorToolResult(cardRes, args.entity, {
+          return formatKvasirRefError(cardRes, args.entity, {
             action: 'open',
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -1134,7 +1147,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const q = String(args.query ?? args.entity ?? '').trim();
         const match = args.exact ? 'phrase' : 'terms';
         const limit = Math.max(1, Math.min(200, args.limit ?? 25));
-        const rawHits = engine.queries.card
+        let rawHits = engine.queries.card
           .search({
             worldId,
             query: q || undefined,
@@ -1144,7 +1157,66 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             actingForCreator: eff.actingForCreator,
           })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+        let demandPagedCount = 0;
+        const colander = session.getColanderPager?.();
+        if (q && rawHits.length < 3 && colander && colander.getColdCardCount() > 0) {
+          const paged = colander.pageInFromColander(engine, q, {
+            worldId,
+            maxRestore: 8,
+            includeOneHopNeighbors: false,
+          });
+          if (paged.restoredNuids.length > 0) {
+            demandPagedCount = paged.restoredNuids.length;
+            rawHits = engine.queries.card
+              .search({
+                worldId,
+                query: q || undefined,
+                match,
+                observer: eff.observer,
+                role: eff.role,
+                actingForCreator: eff.actingForCreator,
+              })
+              .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+          }
+        }
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
+        let hybridTopHits: Array<{
+          id: string;
+          scoreMilli: number;
+          bm25Milli: number;
+          cmiResidualMilli: number;
+          ncdSimilarityMilli: number;
+        }> | undefined;
+        const hybridScoreByNuid = new Map<string, number>();
+        if (q && !args.exact && rawHits.length >= 2) {
+          const nonTestPool = rawHits
+            .filter((c) => !scoreCardForArchitecturalQuery(c, q, foldedSearchTerms).isTest)
+            .slice(0, 48);
+          if (nonTestPool.length >= 2) {
+            const hybridRes = rankByHybridRelevance(
+              nonTestPool.map((c) => ({
+                id: c.nuid,
+                text: `${c.title} ${getCardSummary(c)}`.trim(),
+                boundary: { state: c.boundary?.state ?? 'open' },
+              })),
+              {
+                queryText: q,
+                observerRole: eff.role,
+                maxResults: 8,
+              },
+            );
+            hybridTopHits = hybridRes.ranked.map((r) => ({
+              id: r.candidate.id,
+              scoreMilli: r.scoreMilli,
+              bm25Milli: r.bm25Milli,
+              cmiResidualMilli: r.cmiResidualMilli,
+              ncdSimilarityMilli: r.ncdSimilarityMilli,
+            }));
+            for (const r of hybridRes.ranked) {
+              hybridScoreByNuid.set(r.candidate.id, r.scoreMilli);
+            }
+          }
+        }
         const allHits = q
           ? rawHits
               .map((card, idx) => {
@@ -1160,9 +1232,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                       : isExportedAst
                         ? 1
                         : 0;
-                return { card, idx, tier, score: info.score };
+                return {
+                  card,
+                  idx,
+                  tier,
+                  score: info.score,
+                  hybridScore: hybridScoreByNuid.get(card.nuid) ?? -1,
+                };
               })
-              .sort((a, b) => (b.tier - a.tier) || (a.tier > 0 ? b.score - a.score : 0) || (a.idx - b.idx))
+              .sort((a, b) =>
+                (b.tier - a.tier) ||
+                (a.tier > 0 ? b.score - a.score : 0) ||
+                (b.hybridScore - a.hybridScore) ||
+                (a.idx - b.idx),
+              )
               .map((entry) => entry.card)
           : rawHits;
         const hits = allHits.slice(0, limit);
@@ -1229,6 +1312,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           truncated: allHits.length > hits.length,
           packetTruncated: searchPkt.truncated,
           lids: lids.map((l) => l.lid),
+          ...(hybridTopHits ? { hybridTopHits } : {}),
+          ...(demandPagedCount > 0 ? { demandPagedCount } : {}),
           tokensIn: searchPkt.tokensIn,
           tokensOut: searchPkt.tokensOut,
           estimatedTokens: searchPkt.estimatedTokens,
@@ -1249,8 +1334,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult(`Missing "entity" for ${action}.`, { ok: false, error: 'missing_entity' }, true);
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, args.entity, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, args.entity, {
             action,
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -1559,8 +1644,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           let targetCard: CoreCardRecord | null = null;
           if (args.targetEntity) {
             const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-            if (isRefFailure(tgtRes)) {
-              return formatRefErrorToolResult(tgtRes, args.targetEntity, {
+            if (isKvasirRefFailure(tgtRes)) {
+              return formatKvasirRefError(tgtRes, args.targetEntity, {
                 action: 'path',
                 error: 'target_not_visible',
               });
@@ -1682,8 +1767,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let other: CoreCardRecord | null = null;
         if (args.targetEntity) {
           const otherRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-          if (isRefFailure(otherRes)) {
-            return formatRefErrorToolResult(otherRes, args.targetEntity, {
+          if (isKvasirRefFailure(otherRes)) {
+            return formatKvasirRefError(otherRes, args.targetEntity, {
               action: 'compare',
               error: 'target_not_visible',
             });
@@ -1755,8 +1840,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let resolvedLookupCard: CoreCardRecord | null = null;
       if (args.entity && (action === 'lookup' || action === 'who_knows')) {
         const entityRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefAmbiguous(entityRes)) {
-          return formatRefErrorToolResult(entityRes, args.entity, { action });
+        if (isKvasirRefAmbiguous(entityRes)) {
+          return formatKvasirRefError(entityRes, args.entity, { action });
         }
         if (entityRes.ok) {
           resolvedCatalogueEntity = entityRes.card.nuid;
@@ -1765,8 +1850,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
       if (args.targetEntity && (action === 'lookup' || action === 'who_knows')) {
         const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(tgtRes)) {
-          return formatRefErrorToolResult(tgtRes, args.targetEntity, { action });
+        if (isKvasirRefAmbiguous(tgtRes)) {
+          return formatKvasirRefError(tgtRes, args.targetEntity, { action });
         }
         if (tgtRes.ok) {
           resolvedCatalogueTarget = tgtRes.card.nuid;
@@ -1939,8 +2024,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let subj: string | undefined;
         if (args.focalEntity) {
           const subjRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-          if (isRefAmbiguous(subjRes)) {
-            return formatRefErrorToolResult(subjRes, args.focalEntity, { action: 'note' });
+          if (isKvasirRefAmbiguous(subjRes)) {
+            return formatKvasirRefError(subjRes, args.focalEntity, { action: 'note' });
           }
           subj = subjRes.ok ? subjRes.card.nuid : undefined;
         }
@@ -2026,8 +2111,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let focalRaw: CoreCardRecord | null = null;
       if (askedFocal) {
         const focalRes = session.resolveVisibleCardRefDetailed(askedFocal, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, askedFocal, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, askedFocal, { action: args.action });
         }
         focalRaw = focalRes.ok ? focalRes.card : null;
       }
@@ -2713,6 +2798,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
       }
 
+      // Apply Forseti CMI redundancy killer over neighbor nodes conditioned on focal Lid (zero context loss).
+      const queryForCmi = question || focalMaskInfo.card.title;
+      let cmiDroppedCount = 0;
+      let finalPacketNodes = packetNodes;
+      let finalPacketEdges = packetEdges;
+      const neighborNodes = packetNodes.filter((n) => n.id !== focalMaskInfo.card.nuid);
+      if (neighborNodes.length > 0 && queryForCmi) {
+        const focalSummary = `${focalMaskInfo.card.title} ${getCardSummary(focalMaskInfo.card)}`;
+        const dedup = deduplicateHorizonByCmi(
+          neighborNodes.map((n) => ({
+            id: n.id,
+            text: `${n.label ?? ''} ${n.canonicalFacts?.summary ?? ''}`.trim(),
+            baseScoreMilli: 500,
+          })),
+          {
+            goalText: queryForCmi,
+            parentLidText: focalSummary,
+            minResidualMilli: 1,
+            maxSelected: neighborNodes.length,
+            observerRole: eff.role,
+          },
+        );
+        cmiDroppedCount = dedup.suppressed.length;
+        if (dedup.selected.length > 0 && cmiDroppedCount > 0) {
+          const keptIds = new Set<string>([focalMaskInfo.card.nuid, ...dedup.selected.map((s) => s.candidate.id)]);
+          finalPacketNodes = packetNodes.filter((n) => keptIds.has(n.id));
+          finalPacketEdges = packetEdges.filter((e) => keptIds.has(e.source) && keptIds.has(e.target));
+        }
+      }
+
       const packet = serializeMcpContextPacket({
         packetType: 'context',
         epistemicAuthority: 'canon',
@@ -2724,13 +2839,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         ...(focalMaskInfo.summaryDigest !== undefined ? { summaryDigest: focalMaskInfo.summaryDigest } : {}),
         queryTextArgs,
         maxTokens,
-        nodes: packetNodes,
-        edges: packetEdges,
+        nodes: finalPacketNodes,
+        edges: finalPacketEdges,
         focalNodeId: focalMaskInfo.card.nuid,
         passages,
         query: question || undefined,
         focalTitle: focalMaskInfo.card.title,
       });
+
+      const ibScore = scoreMuninnInformationBottleneck(
+        focalBodyText || focalMaskInfo.card.title,
+        packet.text,
+        queryForCmi,
+      );
 
       if (args.action === 'token_metrics') {
         const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard, eff.observer, eff.role) ?? packet.text;
@@ -2817,6 +2938,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         nodes: packet.nodes,
         edges: packet.edges,
         edgeCountIncluded: packet.edges.length,
+        cmiDedupApplied: neighborNodes.length > 0 && Boolean(queryForCmi),
+        cmiDroppedCount,
+        informationBottleneck: ibScore,
         tokensIn: packet.tokensIn,
         tokensOut: packet.tokensOut,
         estimatedTokens: packet.estimatedTokens,
@@ -2840,6 +2964,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'workspaces',
         'switch_workspace',
         'mount_cartridge',
+        'compile_rom',
+        'rom_status',
+        'mycelium_rebalance',
+        'colander_page',
       ])
       .describe('Canon persistence, directional linking, link retraction/deletion (unlink), boundary sealing, undo batchId, or workspace operation.'),
     linkId: z.string().optional().describe('Exact link ID to retract/delete when action="unlink".'),
@@ -2887,6 +3015,72 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Workspaces (${list.length}): ${list.map((w) => `${w.id}${w.active ? '*' : ''}`).join(', ')}`,
           { ok: true, action: 'workspaces', activeWorkspaceId: session.getActiveWorkspaceId(), workspaces: list },
+        );
+      }
+
+      if (args.action === 'rom_status') {
+        const st = session.getRomStatus?.(eff.role);
+        if (!st) {
+          return makeToolResult('Urðarbrunnr ROM status unavailable.', { ok: false, error: 'rom_unavailable' }, true);
+        }
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Urðarbrunnr Binary ROM: mounted=${st.mounted} shards=[${st.openedShards.join(',')}] beacons=${st.beaconCount} crossings=${st.crossingCount} delta=${st.deltaCardCount}`,
+          { ok: true, action: 'rom_status', role: eff.role, ...st },
+        );
+      }
+
+      if (args.action === 'mycelium_rebalance') {
+        const res = runRatatoskrMyceliumRebalance(session, eff.role);
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Ratatoskr Mycelium Rebalance (tick=${res.tick}): shards=[${res.visibleShards.join(',')}] transfers=${res.transfers.length} redactedSecret=${res.redactedSecretTransfers} bw=${res.totalBandwidthBeforeMilli}->${res.totalBandwidthAfterMilli}m`,
+          { ...res, action: 'mycelium_rebalance' },
+        );
+      }
+
+      if (args.action === 'colander_page') {
+        const rawMode = String(args.fields?.mode ?? 'status').trim().toLowerCase();
+        const mode: 'status' | 'evict' | 'page_in' =
+          rawMode === 'evict' ? 'evict' : rawMode === 'page_in' ? 'page_in' : 'status';
+        const maxHotCards =
+          typeof args.fields?.maxHotCards === 'number' ? args.fields.maxHotCards : undefined;
+        const query =
+          typeof args.fields?.query === 'string'
+            ? args.fields.query
+            : typeof args.title === 'string'
+              ? args.title
+              : '';
+        const res = runColanderPagingAction(session, {
+          mode,
+          ...(maxHotCards !== undefined ? { maxHotCards } : {}),
+          query,
+          observer: eff.observer,
+          role: eff.role,
+        });
+        if (isColanderPagingFailure(res)) {
+          return makeToolResult(`[Heimdall / Colander] ${res.error}`, { ...res, action: 'colander_page' }, true);
+        }
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Colander Pager (mode=${res.mode}): hot=${res.hotCardCount} cold=${res.coldCardCount} bytes=${res.coldBytesOnDisk}` +
+            (res.evictedCount !== undefined ? ` evicted=${res.evictedCount}` : '') +
+            (res.restoredNuids !== undefined ? ` restored=${res.restoredNuids.length}` : ''),
+          { ...res, action: 'colander_page' },
+        );
+      }
+
+      if (args.action === 'compile_rom') {
+        if (session.security.readOnly) {
+          return makeToolResult('[Heimdall] Session is read-only; ROM compilation disabled.', { ok: false, error: 'read_only' }, true);
+        }
+        if (eff.role !== 'creator') {
+          return makeToolResult('[Heimdall] Compiling seal-sharded ROM requires creator role.', { ok: false, error: 'creator_required' }, true);
+        }
+        if (!session.compileWorkspaceRom) {
+          return makeToolResult('Urðarbrunnr ROM compilation unavailable in this session.', { ok: false, error: 'rom_unavailable' }, true);
+        }
+        const report = session.compileWorkspaceRom();
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Urðarbrunnr Binary ROM Compiled: public=${report.shardCounts.public} guild=${report.shardCounts.guild} secret=${report.shardCounts.secret} chunks=${report.chunkCount} beacons=${report.beaconCount} crossings=${report.crossingCount}`,
+          { ok: true, action: 'compile_rom', report },
         );
       }
 
@@ -3160,20 +3354,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let existing: CoreCardRecord | null = null;
         if (args.nuid) {
           const nuidRes = session.resolveVisibleCardRefDetailed(args.nuid, eff.observer, eff.role);
-          if (isRefAmbiguous(nuidRes)) {
-            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+          if (isKvasirRefAmbiguous(nuidRes)) {
+            return formatKvasirRefError(nuidRes, args.nuid, { action: 'upsert_card' });
           }
           if (nuidRes.ok) {
             existing = nuidRes.card;
-          } else if (isRefFailure(nuidRes) && world.cards.has(args.nuid.trim())) {
+          } else if (isKvasirRefFailure(nuidRes) && world.cards.has(args.nuid.trim())) {
             // Card exists in world but is inaccessible/sealed/cold-storage to this observer — fail closed.
-            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+            return formatKvasirRefError(nuidRes, args.nuid, { action: 'upsert_card' });
           }
         }
         if (!existing && args.title) {
           const titleRes = session.resolveVisibleCardRefDetailed(args.title, eff.observer, eff.role);
-          if (isRefAmbiguous(titleRes)) {
-            return formatRefErrorToolResult(titleRes, args.title, { action: 'upsert_card' });
+          if (isKvasirRefAmbiguous(titleRes)) {
+            return formatKvasirRefError(titleRes, args.title, { action: 'upsert_card' });
           }
           if (titleRes.ok) {
             existing = titleRes.card;
@@ -3368,12 +3562,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const srcRef = String(args.title ?? args.nuid ?? '').trim();
         const tgtRef = String(args.targetEntity ?? '').trim();
         const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
-        if (isRefFailure(srcRes)) {
-          return formatRefErrorToolResult(srcRes, srcRef, { action: 'link', error: 'endpoint_not_found' });
+        if (isKvasirRefFailure(srcRes)) {
+          return formatKvasirRefError(srcRes, srcRef, { action: 'link', error: 'endpoint_not_found' });
         }
         const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
-        if (isRefFailure(tgtRes)) {
-          return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'link', error: 'endpoint_not_found' });
+        if (isKvasirRefFailure(tgtRes)) {
+          return formatKvasirRefError(tgtRes, tgtRef, { action: 'link', error: 'endpoint_not_found' });
         }
         const src = srcRes.card;
         const tgt = tgtRes.card;
@@ -3463,12 +3657,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             );
           }
           const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
-          if (isRefFailure(srcRes)) {
-            return formatRefErrorToolResult(srcRes, srcRef, { action: 'unlink', error: 'endpoint_not_found' });
+          if (isKvasirRefFailure(srcRes)) {
+            return formatKvasirRefError(srcRes, srcRef, { action: 'unlink', error: 'endpoint_not_found' });
           }
           const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
-          if (isRefFailure(tgtRes)) {
-            return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'unlink', error: 'endpoint_not_found' });
+          if (isKvasirRefFailure(tgtRes)) {
+            return formatKvasirRefError(tgtRes, tgtRef, { action: 'unlink', error: 'endpoint_not_found' });
           }
           const src = srcRes.card;
           const tgt = tgtRes.card;
@@ -3524,10 +3718,17 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'set_boundary') {
+        if (eff.role !== 'creator') {
+          return makeToolResult(
+            '[Heimdall Gate] Only creator role can mutate card boundaries.',
+            { ok: false, action: 'set_boundary', error: 'creator_only_boundary_mutation', role: eff.role },
+            true,
+          );
+        }
         const ref = String(args.nuid ?? args.title ?? '').trim();
         const cardRes = session.resolveVisibleCardRefDetailed(ref, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, ref, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, ref, {
             action: 'set_boundary',
             error: 'invalid_boundary_target',
           });
@@ -3536,17 +3737,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!args.boundaryState) {
           return makeToolResult('Provide visible card ("nuid" or "title") and "boundaryState".', { ok: false, error: 'invalid_boundary_target' }, true);
         }
-        const raw = world.cards.get(card.nuid)!;
-        raw.boundary = {
-          ...(raw.boundary ?? {}),
+        const nextBoundary = {
+          ...(card.boundary ?? {}),
           state: args.boundaryState,
           clearance: args.clearance ?? (args.boundaryState === 'sealed' ? 'hidden' : 'public'),
         } as CoreNodeBoundary;
+        engine.commands.card.update({
+          worldId,
+          actor,
+          nuid: card.nuid,
+          batchId,
+          mode: 'creator',
+          patch: { boundary: nextBoundary },
+        });
+        session.reindexSemantics();
         session.persistVault();
         rpcCtx.notifyResourceUpdated(`odin://card/${card.nuid}/lid`);
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Boundary on "${raw.title}" (${raw.nuid}) -> state=${raw.boundary.state} clearance=${raw.boundary.clearance}`,
-          { ok: true, action: 'set_boundary', nuid: raw.nuid, boundary: raw.boundary },
+          `@RUNE_CONTEXT 1\n// Boundary on "${card.title}" (${card.nuid}) -> state=${nextBoundary.state} clearance=${nextBoundary.clearance} batchId="${batchId}"`,
+          { ok: true, action: 'set_boundary', nuid: card.nuid, boundary: nextBoundary, batchId },
         );
       }
 
@@ -3679,26 +3888,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'agenda' || args.action === 'scan_gaps') {
         if (args.action === 'scan_gaps' && !session.security.readOnly && canDirectlyCommitCanon(eff.role, false)) {
-          const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
-          for (const c of cards.slice(0, 30)) {
-            const body = session.readCardBoxContent(c, eff.observer, eff.role);
-            const compounds = extractCompoundConceptCandidates(body, { lexicon, maxCompounds: 3 });
-            for (const cand of compounds) {
-              const term = cand.phrase.toLowerCase();
-              const wid = `whisper:lex:${term.replace(/\s+/g, '_')}`;
-              if (!world.whispers.has(wid)) {
-                world.whispers.set(wid, {
-                  id: wid,
-                  targetNuid: c.nuid,
-                  message: getDomainGeneralGapQuestion('CPT', term),
-                  actor: 'yggdrasil:mcp-scanner',
-                  tick: world.tick,
-                  dismissed: false,
-                });
-              }
-            }
+          const scanRes = scanVisibleProseWhispers(session, {
+            observer: eff.observer,
+            role: eff.role,
+            actingForCreator: eff.actingForCreator,
+            maxCards: 30,
+          });
+          if (scanRes.newWhispersAdded > 0) {
+            session.persistVault();
           }
-          session.persistVault();
         }
         const qFilter = String(args.query ?? '').trim().toLowerCase();
         const visibleWhispers = [...world.whispers.values()].filter((w) => !w.dismissed && (eff.actingForCreator || !w.targetNuid || Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))));
@@ -3734,6 +3932,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${filteredWhispers.length} whisper(s), ${filteredFrontier.length} [TBD] frontier gap(s)` +
             (qFilter ? ` (filtered by "${args.query}")` : '') +
+            (filteredWhispers.length === 0 && !qFilter
+              ? '\n// (0 materialized whispers — run odin_yggdrasil({ action: "scan_gaps" }) to scan DOC/prose cards, or let Nótt idle sleep run automatically)'
+              : '') +
             (formattedWhispers.length > 0 ? '\n' : '') +
             formattedWhispers
               .slice(0, 12)
@@ -4224,8 +4425,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (!clean) return clean;
           const res = session.resolveVisibleCardRefDetailed(clean, eff.observer, eff.role);
           if (res.ok) return res.card.nuid;
-          if (isRefAmbiguous(res) && !refAmbiguityResult) {
-            refAmbiguityResult = formatRefErrorToolResult(res, clean, { action: 'query' });
+          if (isKvasirRefAmbiguous(res) && !refAmbiguityResult) {
+            refAmbiguityResult = formatKvasirRefError(res, clean, { action: 'query' });
           }
           return clean;
         };
@@ -4740,8 +4941,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (Array.isArray(args.scopeBoxes)) {
             for (const rawBoxRef of args.scopeBoxes) {
               const boxRes = session.resolveVisibleCardRefDetailed(rawBoxRef, eff.observer, eff.role);
-              if (isRefAmbiguous(boxRes)) {
-                return formatRefErrorToolResult(boxRes, rawBoxRef, { action: 'task_create' });
+              if (isKvasirRefAmbiguous(boxRes)) {
+                return formatKvasirRefError(boxRes, rawBoxRef, { action: 'task_create' });
               }
               if (boxRes.ok) scopeBoxes.push(boxRes.card.nuid);
             }
@@ -4860,8 +5061,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let taskCard: CoreCardRecord | undefined;
         if (args.taskNuid) {
           const taskRes = session.resolveVisibleCardRefDetailed(args.taskNuid, eff.observer, eff.role);
-          if (isRefFailure(taskRes)) {
-            return formatRefErrorToolResult(taskRes, args.taskNuid, {
+          if (isKvasirRefFailure(taskRes)) {
+            return formatKvasirRefError(taskRes, args.taskNuid, {
               action: 'task_step',
               error: 'task_not_found',
             });
@@ -4913,8 +5114,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let focalFromArg: CoreCardRecord | null = null;
       if (args.focalEntity) {
         const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
         }
         focalFromArg = focalRes.ok ? focalRes.card : null;
       }
@@ -4974,10 +5175,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 7. ODIN_VALKYRIE — Speculative @workspace/swarm Forks, 6-Valkyrie Hypothesis Tournament & Freya Promotion
   const valkyrieSchema = z.object({
     action: z
-      .enum(['branch', 'tournament', 'promote', 'job_status', 'job_list', 'job_cancel'])
+      .enum(['branch', 'tournament', 'promote', 'do_calculus', 'job_status', 'job_list', 'job_cancel'])
       .default('tournament')
-      .describe('Run a scoped speculative Valkyrie fork (zero canon mutation), pit competing hypotheses in a 6-Valkyrie Tournament (auto-runs in background on large vaults), promote a verified winner, or poll/cancel a background job.'),
+      .describe('Scoped Valkyrie fork, 6-Valkyrie Tournament, Pearl do-calculus ACE, Freya promotion, or job control.'),
     focalEntity: z.string().optional().describe('Focal card title or NUID.'),
+    targetEntity: z.string().optional(),
+    treatmentField: z.string().optional(),
+    outcomeField: z.string().optional(),
     goal: z.string().optional().describe('Investigation question or goal for the 6-Valkyrie Hypothesis Tournament.'),
     background: z.boolean().optional().describe('Run tournament asynchronously and return jobId immediately (default true when vault > 1500 cards).'),
     jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),
@@ -5043,6 +5247,53 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         );
       }
 
+      if (args.action === 'do_calculus') {
+        const treatmentRef = String(args.focalEntity ?? '').trim();
+        if (!treatmentRef) {
+          return makeToolResult('Provide "focalEntity" (treatment card) for do_calculus.', { ok: false, error: 'missing_treatment' }, true);
+        }
+        const out = runValkyrieDoCalculusAce(session, {
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+          treatmentRef,
+          outcomeRef: args.targetEntity,
+          treatmentField: args.treatmentField,
+          outcomeField: args.outcomeField,
+          trials: 1,
+        });
+        if (isValkyrieDoCalculusFailure(out)) {
+          if (out.mcpError) return out.mcpError;
+          return makeToolResult(`do_calculus failed: ${out.error}`, { ok: false, error: out.error }, true);
+        }
+        const r = out.result;
+        session.crucible.recordStep({
+          tool: 'odin_valkyrie',
+          action: 'do_calculus',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `do(${treatmentRef}) -> ${args.targetEntity ?? treatmentRef}`,
+          targetLoreScriptV5: `// ACE=${r.aceMilli}m dir=${r.direction}`,
+          citedNuids: [],
+          tbdBefore: 0,
+          tbdAfter: 0,
+          rejectReason: 'none',
+        });
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Pearl do-Calculus ACE (Valkyrie=${out.valkyrieSquad.join('/')} | canonUnmutated=true): do(${out.treatmentTitle}) -> ${out.outcomeTitle} | E[Y|do=1]=${r.expectedDo1Milli}m E[Y|do=0]=${r.expectedDo0Milli}m ACE=${r.aceMilli}m (${r.direction}) blockedByHeimdall=${r.blockedByHeimdall}`,
+          {
+            ok: true,
+            action: 'do_calculus',
+            canonUnmutated: out.canonUnmutated,
+            valkyrieSquad: out.valkyrieSquad,
+            treatmentTitle: out.treatmentTitle,
+            outcomeTitle: out.outcomeTitle,
+            result: r,
+          },
+        );
+      }
+
       if (args.action === 'tournament') {
         const goalText = String(args.goal ?? args.focalEntity ?? 'Evaluate leading hypotheses across visible vault').trim();
         const maxScope = args.maxScopeCards ?? 120;
@@ -5050,8 +5301,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let tournamentFocalNuid: string | undefined;
         if (args.focalEntity) {
           const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-          if (isRefAmbiguous(focalRes)) {
-            return formatRefErrorToolResult(focalRes, args.focalEntity, { action: 'tournament' });
+          if (isKvasirRefAmbiguous(focalRes)) {
+            return formatKvasirRefError(focalRes, args.focalEntity, { action: 'tournament' });
           }
           if (focalRes.ok) tournamentFocalNuid = focalRes.card.nuid;
         }
@@ -5060,8 +5311,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const cw = args.candidateWrites![i];
           if (!cw.targetNuid) continue;
           const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
-          if (isRefAmbiguous(tRes)) {
-            return formatRefErrorToolResult(tRes, cw.targetNuid, { action: 'tournament' });
+          if (isKvasirRefAmbiguous(tRes)) {
+            return formatKvasirRefError(tRes, cw.targetNuid, { action: 'tournament' });
           }
           if (tRes.ok) resolvedCandidateTargets.set(i, tRes.card);
         }
@@ -5103,7 +5354,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 : null;
             const sourceNuid = targetCard?.nuid ?? fallbackSourceNuid;
             if (!sourceNuid) return [];
-            const subjectTitle = cw.title ?? targetCard?.title ?? cw.branchName;
+            const trimmedBranch = cw.branchName.trim();
+            const subjectTitle = cw.title ?? (trimmedBranch || targetCard?.title || cw.branchName);
             return [{
               sourceCardNuid: sourceNuid,
               subjectTitle,
@@ -5180,8 +5432,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let valkFocalFromArg: CoreCardRecord | null = null;
       if (args.focalEntity) {
         const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
         }
         valkFocalFromArg = focalRes.ok ? focalRes.card : null;
       }
@@ -5231,8 +5483,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           continue;
         }
         const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
-        if (isRefFailure(tRes)) {
-          return formatRefErrorToolResult(tRes, cw.targetNuid, { action: args.action });
+        if (isKvasirRefFailure(tRes)) {
+          return formatKvasirRefError(tRes, cw.targetNuid, { action: args.action });
         }
         resolvedBranchTargets.push(tRes.card.nuid);
       }
