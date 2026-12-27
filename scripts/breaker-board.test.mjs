@@ -372,3 +372,140 @@ test('BreakerBoard 7: Huginn deep-trace (A* proof chains + fail-fast ordering, P
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('BreakerBoard 8: Symbol-level barrel piercing, directed impact isolation (no V-path bleed), and fail-closed fallbacks', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-gjallarhorn-barrel-'));
+  const dynDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-gjallarhorn-dynbarrel-'));
+  try {
+    // 1. Multi-hop barrel monorepo fixture (@demo/lib) + dist/ specifier consumer
+    writeFile(dir, 'packages/lib/package.json', JSON.stringify({ name: '@demo/lib', main: 'dist/index.js' }, null, 2));
+    writeFile(dir, 'packages/lib/src/sub/alpha.ts', `export function alphaFn(x: number) { return x + 1; }\n`);
+    writeFile(dir, 'packages/lib/src/sub/beta.ts', `export function betaFn(x: number) { return x * 2; }\n`);
+    writeFile(dir, 'packages/lib/src/sub/index.ts', `export * from './alpha';\nexport * from './beta';\n`);
+    writeFile(dir, 'packages/lib/src/legacy/old.ts', `export function oldFn() { return 'legacy'; }\n`);
+    writeFile(dir, 'packages/lib/src/legacy/index.ts', `export * from './old';\n`);
+    writeFile(
+      dir,
+      'packages/lib/src/index.ts',
+      `export * from './sub/index';\nexport * as legacy from './legacy/index';\n`,
+    );
+
+    // Targeted named-import consumers (dist/js path + workspace package specifier)
+    writeFile(dir, 'tests/alpha.test.mjs', `import test from 'node:test';\nimport { alphaFn } from '../packages/lib/dist/index.js';\ntest('alpha', () => { alphaFn(1); });\n`);
+    writeFile(dir, 'tests/beta.test.mjs', `import test from 'node:test';\nimport { betaFn } from '@demo/lib';\ntest('beta', () => { betaFn(2); });\n`);
+
+    // Conservative fallback consumers
+    writeFile(dir, 'tests/wild.test.mjs', `import test from 'node:test';\nimport * as lib from '@demo/lib';\ntest('wild', () => { void lib; });\n`);
+    writeFile(dir, 'tests/unresolved.test.mjs', `import test from 'node:test';\nimport { missingDynamicExport } from '@demo/lib';\ntest('unresolved', () => { void missingDynamicExport; });\n`);
+    writeFile(dir, 'tests/legacy.test.mjs', `import test from 'node:test';\nimport { legacy } from '@demo/lib';\ntest('legacy', () => { void legacy; });\n`);
+
+    // V-path isolation fixture: wing1 and wing2 both import shared.mjs,
+    // AND wing1 has a private local sharedHelper() colliding with wing2's exported sharedHelper().
+    writeFile(dir, 'src/shared/shared.mjs', `export function sharedUtil() { return 1; }\n`);
+    writeFile(dir, 'src/wing1/wing1.mjs', `import { sharedUtil } from '../shared/shared.mjs';\nfunction sharedHelper() { return 0; }\nexport function wing1Fn() { return sharedUtil() + sharedHelper() + 1; }\n`);
+    writeFile(dir, 'src/wing2/wing2.mjs', `import { sharedUtil } from '../shared/shared.mjs';\nexport function sharedHelper() { return 99; }\nexport function wing2Fn() { return sharedUtil() + sharedHelper() + 2; }\n`);
+    writeFile(dir, 'src/wing1/wing1.test.mjs', `import test from 'node:test';\nimport { wing1Fn } from './wing1.mjs';\ntest('wing1', () => { wing1Fn(); });\n`);
+    writeFile(dir, 'src/wing2/wing2.test.mjs', `import test from 'node:test';\nimport { wing2Fn } from './wing2.mjs';\ntest('wing2', () => { wing2Fn(); });\n`);
+
+    // 9 isolated sibling circuits => 16 total circuits:
+    // 3/16 = 18.75% (partial) for pierced leaf edits, 5/16 = 31.25% (>30% escalation) for direct barrel edit.
+    for (let i = 1; i <= 9; i += 1) {
+      writeFile(dir, `src/iso${i}/iso${i}.mjs`, `export function iso${i}() { return ${i}; }\n`);
+      writeFile(dir, `src/iso${i}/iso${i}.test.mjs`, `import test from 'node:test';\nimport { iso${i} } from './iso${i}.mjs';\ntest('iso${i}', () => { iso${i}(); });\n`);
+    }
+
+    const ast = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: true });
+    const world = ast.engine.store.getWorld('default');
+    const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
+
+    // Verify barrel_via pruning: alpha.test.mjs records ONLY index.ts & sub/index.ts, never legacy/index.ts.
+    const alphaTestMod = ast.cards.find((c) => c.sig === 'MOD' && c.fields?.file_path === 'tests/alpha.test.mjs');
+    const cardPathByNuid = new Map(ast.cards.map((c) => [c.nuid, c.fields?.file_path]));
+    const alphaBarrelTargets = ast.links
+      .filter((l) => l.relationshipType === 'barrel_via' && l.sourceNuid === alphaTestMod?.nuid)
+      .map((l) => cardPathByNuid.get(l.targetNuid))
+      .sort();
+    assert.deepEqual(alphaBarrelTargets, ['packages/lib/src/index.ts', 'packages/lib/src/sub/index.ts']);
+
+    // 8a. Multi-hop barrel piercing + fail-closed wild/unresolved
+    const alphaPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['packages/lib/src/sub/alpha.ts'],
+      hubThresholdPct: 30,
+    });
+    assert.equal(alphaPlan.escalatedToMaster, false, `Unexpected escalation: ${alphaPlan.reasons.join(', ')}`);
+    const alphaIds = alphaPlan.selectedCircuits.map((c) => c.id);
+    assert.ok(alphaIds.includes('tests:alpha'), `Missing tests:alpha in ${alphaIds.join(',')}`);
+    assert.ok(alphaIds.includes('tests:wild'), `Missing fail-closed tests:wild in ${alphaIds.join(',')}`);
+    assert.ok(alphaIds.includes('tests:unresolved'), `Missing fail-closed tests:unresolved in ${alphaIds.join(',')}`);
+    assert.equal(alphaIds.includes('tests:beta'), false, `Did not pierce beta out: ${alphaIds.join(',')}`);
+    assert.equal(alphaIds.includes('tests:legacy'), false, `Did not pierce legacy out: ${alphaIds.join(',')}`);
+
+    // 8e. Proof chain causality: alpha.ts -> tests/alpha.test.mjs is strictly forward-impact
+    const alphaChain = alphaPlan.huginn.proofChains.find((p) => p.circuitId === 'tests:alpha');
+    assert.ok(alphaChain, 'Expected proof chain for tests:alpha');
+    assert.deepEqual(alphaChain.chain, ['packages/lib/src/sub/alpha.ts', 'tests/alpha.test.mjs']);
+
+    // 8b. Namespace re-export `export * as legacy`
+    const legacyPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['packages/lib/src/legacy/old.ts'],
+      hubThresholdPct: 30,
+    });
+    assert.equal(legacyPlan.escalatedToMaster, false, `Unexpected escalation: ${legacyPlan.reasons.join(', ')}`);
+    const legacyIds = legacyPlan.selectedCircuits.map((c) => c.id);
+    assert.ok(legacyIds.includes('tests:legacy'), `Missing tests:legacy in ${legacyIds.join(',')}`);
+    assert.ok(legacyIds.includes('tests:wild'), `Missing fail-closed tests:wild in ${legacyIds.join(',')}`);
+    assert.ok(legacyIds.includes('tests:unresolved'), `Missing fail-closed tests:unresolved in ${legacyIds.join(',')}`);
+    assert.equal(legacyIds.includes('tests:alpha'), false, `Unexpected tests:alpha in ${legacyIds.join(',')}`);
+    assert.equal(legacyIds.includes('tests:beta'), false, `Unexpected tests:beta in ${legacyIds.join(',')}`);
+
+    // 8c. Direct barrel edit activates barrel_via consumers and escalates via HUB_BLAST_RADIUS
+    const barrelPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['packages/lib/src/index.ts'],
+      hubThresholdPct: 30,
+    });
+    assert.equal(barrelPlan.escalatedToMaster, true, 'Expected direct barrel edit to escalate');
+    assert.ok(barrelPlan.reasons.some((r) => r.startsWith('HUB_BLAST_RADIUS:')));
+    const barrelIds = barrelPlan.selectedCircuits.map((c) => c.id);
+    for (const expectedId of ['tests:alpha', 'tests:beta', 'tests:wild', 'tests:unresolved', 'tests:legacy']) {
+      assert.ok(barrelIds.includes(expectedId), `Missing ${expectedId} on direct barrel edit`);
+    }
+
+    // 8d. Strictly directed impact: zero V-path bleed & zero local-helper name-collision bleed
+    const wing1Plan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['src/wing1/wing1.mjs'],
+      hubThresholdPct: 30,
+    });
+    assert.equal(wing1Plan.escalatedToMaster, false, `Unexpected escalation: ${wing1Plan.reasons.join(', ')}`);
+    assert.deepEqual(wing1Plan.selectedCircuits.map((c) => c.id), ['src:wing1']);
+    assert.equal(wing1Plan.impactedFiles.includes('src/shared/shared.mjs'), false);
+    assert.equal(wing1Plan.impactedFiles.includes('src/wing2/wing2.mjs'), false);
+
+    const wing2Plan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['src/wing2/wing2.mjs'],
+      hubThresholdPct: 30,
+    });
+    assert.equal(wing2Plan.escalatedToMaster, false, `Unexpected escalation: ${wing2Plan.reasons.join(', ')}`);
+    assert.deepEqual(wing2Plan.selectedCircuits.map((c) => c.id), ['src:wing2']);
+
+    // 8f. Dynamic-suspect barrel must never be pierced
+    writeFile(dynDir, 'src/pkg/a.mjs', `export function aFn() { return 1; }\n`);
+    writeFile(dynDir, 'src/pkg/b.mjs', `export function bFn() { return 2; }\n`);
+    writeFile(dynDir, 'src/pkg/index.mjs', `export const flag = process.env.FEATURE_FLAG;\nexport * from './a.mjs';\nexport * from './b.mjs';\n`);
+    writeFile(dynDir, 'tests/a.test.mjs', `import test from 'node:test';\nimport { aFn } from '../src/pkg/index.mjs';\ntest('a', () => { aFn(); });\n`);
+    writeFile(dynDir, 'tests/b.test.mjs', `import test from 'node:test';\nimport { bFn } from '../src/pkg/index.mjs';\ntest('b', () => { bFn(); });\n`);
+
+    const dynAst = indexRepositoryWithAstEar({ repoRoot: dynDir, includeTests: true });
+    const dynWorld = dynAst.engine.store.getWorld('default');
+    const dynBarrelImports = dynAst.links.filter((l) => l.relationshipType === 'barrel_via');
+    assert.equal(dynBarrelImports.length, 0, 'Dynamic-suspect barrel must never emit barrel_via links');
+    const dynPlan = soundGjallarhornPlan(dynWorld, creator, {
+      changedPaths: ['src/pkg/a.mjs'],
+      hubThresholdPct: 100,
+    });
+    const dynIds = dynPlan.selectedCircuits.map((c) => c.id);
+    assert.ok(dynIds.includes('tests:a') && dynIds.includes('tests:b'), `Dynamic barrel should conservatively wire both consumers, got ${dynIds.join(',')}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dynDir, { recursive: true, force: true });
+  }
+});

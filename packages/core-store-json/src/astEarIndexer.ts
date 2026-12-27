@@ -35,7 +35,7 @@ export interface AstSymbolRecord {
 export interface AstImportRecord {
   readonly specifier: string;
   readonly line: number;
-  readonly kind: 'import' | 'reexport';
+  readonly kind: 'import' | 'reexport'; readonly importedNames?: readonly string[]; readonly exportedAliases?: Readonly<Record<string, string>>; readonly namespaceAlias?: string; readonly isWildcard?: boolean;
 }
 
 export interface SourceFileAstSummary {
@@ -43,7 +43,7 @@ export interface SourceFileAstSummary {
   readonly lineCount: number;
   readonly imports: readonly AstImportRecord[];
   readonly symbols: readonly AstSymbolRecord[];
-  readonly intentSummary?: string; readonly isTestFile?: boolean; readonly dynamicSuspect?: boolean; readonly dynamicReasons?: readonly string[];
+  readonly intentSummary?: string; readonly isTestFile?: boolean; readonly dynamicSuspect?: boolean; readonly dynamicReasons?: readonly string[]; readonly localExports?: readonly string[];
 }
 
 export interface AstCallEdge {
@@ -489,6 +489,186 @@ function parseMemberPreviewLine(line: string, kind: AstSymbolKind, out: string[]
   }
 }
 
+const DEFAULT_EXPORT_RE = /^\s*export\s+default\b/;
+const IDENT_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const NAMESPACE_REEXPORT_RE = /^\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/;
+
+function stripJsComments(text: string): string {
+  let out = '';
+  let quote = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+    if (quote !== 0) {
+      out += text[i];
+      if (ch === 92 && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = 0;
+      i += 1;
+      continue;
+    }
+    if (ch === 47 && next === 47) {
+      const nl = text.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      out += ' ';
+      i = nl + 1;
+      continue;
+    }
+    if (ch === 47 && next === 42) {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) break;
+      out += ' ';
+      i = end + 2;
+      continue;
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      quote = ch;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
+function findLastFromClauseIndex(cleaned: string): number {
+  let quote = 0;
+  let lastIdx = -1;
+  for (let i = 0; i <= cleaned.length - 4; i += 1) {
+    const ch = cleaned.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === 92) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 34 || ch === 39 || ch === 96) {
+      quote = ch;
+      continue;
+    }
+    if (ch === 102 && cleaned.slice(i, i + 4) === 'from') {
+      const prev = i > 0 ? cleaned.charCodeAt(i - 1) : 0;
+      const prevOk = i === 0 || (!isIdentCharCode(prev) && prev !== 46);
+      if (!prevOk) continue;
+      const ws = skipWs(cleaned, i + 4);
+      const nextCh = ws < cleaned.length ? cleaned.charCodeAt(ws) : 0;
+      if (nextCh === 34 || nextCh === 39) {
+        lastIdx = i;
+      }
+    }
+  }
+  return lastIdx;
+}
+
+function parseNamedBraceList(braceContent: string): Array<{ sourceName: string; exportedName: string }> {
+  const result: Array<{ sourceName: string; exportedName: string }> = [];
+  const parts = braceContent.split(',');
+  for (const rawPart of parts) {
+    let entry = rawPart.trim();
+    if (!entry) continue;
+    if (entry.startsWith('type ') || entry.startsWith('type\t')) {
+      entry = entry.slice(4).trim();
+    }
+    if (!entry) continue;
+    const asMatch = /\s+as\s+/.exec(entry);
+    if (asMatch) {
+      const left = entry.slice(0, asMatch.index).trim();
+      const right = entry.slice(asMatch.index + asMatch[0].length).trim();
+      if (IDENT_NAME_RE.test(left) && IDENT_NAME_RE.test(right)) {
+        result.push({ sourceName: left, exportedName: right });
+      }
+    } else if (IDENT_NAME_RE.test(entry)) {
+      result.push({ sourceName: entry, exportedName: entry });
+    }
+  }
+  return result;
+}
+
+function parseImportStatementDetails(
+  stmtText: string,
+  kind: 'import' | 'reexport',
+  truncated: boolean,
+): Pick<AstImportRecord, 'importedNames' | 'exportedAliases' | 'namespaceAlias' | 'isWildcard'> {
+  if (truncated) return { isWildcard: true };
+  const cleaned = stripJsComments(stmtText).replace(/\s+/g, ' ').trim();
+  const fromIdx = findLastFromClauseIndex(cleaned);
+  if (fromIdx < 0) return { isWildcard: true };
+
+  if (kind === 'import') {
+    let clause = cleaned.slice(0, fromIdx).trim();
+    clause = clause.replace(/^import\s+/, '').trim();
+    if (clause.startsWith('type ') || clause.startsWith('type\t')) {
+      clause = clause.slice(4).trim();
+    }
+    if (!clause || clause.includes('*')) return { isWildcard: true };
+    const names = new Set<string>();
+    const openBrace = clause.indexOf('{');
+    const closeBrace = clause.lastIndexOf('}');
+    if (openBrace >= 0 && closeBrace > openBrace) {
+      const before = clause.slice(0, openBrace).trim().replace(/,+$/, '').trim();
+      if (before && IDENT_NAME_RE.test(before)) {
+        names.add('default');
+      }
+      const inside = clause.slice(openBrace + 1, closeBrace);
+      for (const item of parseNamedBraceList(inside)) {
+        names.add(item.sourceName);
+      }
+    } else if (IDENT_NAME_RE.test(clause)) {
+      names.add('default');
+    }
+    if (names.size === 0) return { isWildcard: true };
+    return { importedNames: Array.from(names).sort(compareCodeUnit) };
+  }
+
+  let clause = cleaned.slice(0, fromIdx).trim();
+  clause = clause.replace(/^export\s+/, '').trim();
+  if (clause.startsWith('type ') || clause.startsWith('type\t')) {
+    clause = clause.slice(4).trim();
+  }
+  const nsMatch = NAMESPACE_REEXPORT_RE.exec(clause);
+  if (nsMatch) {
+    return { isWildcard: true, namespaceAlias: nsMatch[1] };
+  }
+  if (clause === '*') {
+    return { isWildcard: true };
+  }
+  const openBrace = clause.indexOf('{');
+  const closeBrace = clause.lastIndexOf('}');
+  if (openBrace < 0 || closeBrace <= openBrace) {
+    return { isWildcard: true };
+  }
+  const items = parseNamedBraceList(clause.slice(openBrace + 1, closeBrace));
+  if (items.length === 0) {
+    return { isWildcard: true };
+  }
+  const aliases: Record<string, string> = Object.create(null);
+  const srcNames = new Set<string>();
+  for (const item of items) {
+    aliases[item.exportedName] = item.sourceName;
+    srcNames.add(item.sourceName);
+  }
+  return {
+    importedNames: Array.from(srcNames).sort(compareCodeUnit),
+    exportedAliases: aliases,
+  };
+}
+
+function extractLocalNamedExports(stmtText: string, outSet: Set<string>): void {
+  const cleaned = stripJsComments(stmtText).replace(/\s+/g, ' ').trim();
+  if (!/^export\s+/.test(cleaned)) return;
+  const openBrace = cleaned.indexOf('{');
+  const closeBrace = cleaned.lastIndexOf('}');
+  if (openBrace < 0 || closeBrace <= openBrace) return;
+  for (const item of parseNamedBraceList(cleaned.slice(openBrace + 1, closeBrace))) {
+    outSet.add(item.exportedName);
+  }
+}
+
 /**
  * Single-pass line-oriented AST-Ear extractor returning exact 1-based `startLine`/`endLine`
  * spans for imports, re-exports (including multi-line), exported/top-level declarations,
@@ -498,6 +678,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   const normPath = normalizeRelPath(relPath);
   const imports: AstImportRecord[] = [];
   const symbols: AstSymbolRecord[] = [];
+  const localExportSet = new Set<string>();
   const dynamicReasonSet = new Set<string>();
   const state = { inBlockComment: false };
 
@@ -529,14 +710,23 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     if (!pendingStatement) return;
     const stmt = pendingStatement;
     pendingStatement = null;
+    const truncated =
+      stmt.lines >= MULTILINE_IMPORT_MAX_LINES ||
+      stmt.text.length >= MULTILINE_IMPORT_MAX_CHARS;
     const im = IMPORT_FROM_RE.exec(stmt.text) ?? SIDE_EFFECT_IMPORT_RE.exec(stmt.text);
     if (im) {
-      imports.push({ specifier: im[1], line: stmt.startLine, kind: 'import' });
+      const details = parseImportStatementDetails(stmt.text, 'import', truncated);
+      imports.push({ specifier: im[1], line: stmt.startLine, kind: 'import', ...details });
       return;
     }
     const re = REEXPORT_FROM_RE.exec(stmt.text);
     if (re) {
-      imports.push({ specifier: re[1], line: stmt.startLine, kind: 'reexport' });
+      const details = parseImportStatementDetails(stmt.text, 'reexport', truncated);
+      imports.push({ specifier: re[1], line: stmt.startLine, kind: 'reexport', ...details });
+      return;
+    }
+    if (stmt.isExport && !truncated) {
+      extractLocalNamedExports(stmt.text, localExportSet);
     }
   };
 
@@ -634,18 +824,23 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     } else if (!state.inBlockComment && depthBefore === 0 && trimmed && !inJsDoc) {
       const im = IMPORT_FROM_RE.exec(line) ?? SIDE_EFFECT_IMPORT_RE.exec(line);
       if (im) {
-        imports.push({ specifier: im[1], line: lineNo, kind: 'import' });
+        const details = parseImportStatementDetails(line, 'import', false);
+        imports.push({ specifier: im[1], line: lineNo, kind: 'import', ...details });
         pendingDocLines = [];
       } else {
         const re = REEXPORT_FROM_RE.exec(line);
         if (re) {
-          imports.push({ specifier: re[1], line: lineNo, kind: 'reexport' });
+          const details = parseImportStatementDetails(line, 'reexport', false);
+          imports.push({ specifier: re[1], line: lineNo, kind: 'reexport', ...details });
           pendingDocLines = [];
         } else if (
           IMPORT_START_RE.test(line) &&
           !EXPORT_DECL_KEYWORD_RE.test(line) &&
           !trimmed.endsWith(';')
         ) {
+          if (DEFAULT_EXPORT_RE.test(line)) {
+            localExportSet.add('default');
+          }
           pendingStatement = {
             text: line,
             startLine: lineNo,
@@ -653,7 +848,13 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
             isExport: /^\s*export\b/.test(line),
           };
           pendingDocLines = [];
+        } else if (trimmed.endsWith(';') && /^\s*export\s+(?:type\s+)?\{/.test(line)) {
+          extractLocalNamedExports(line, localExportSet);
         }
+      }
+
+      if (DEFAULT_EXPORT_RE.test(line)) {
+        localExportSet.add('default');
       }
 
       if (!pendingStatement && !im && !REEXPORT_FROM_RE.test(line)) {
@@ -865,6 +1066,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   }
 
   const dynamicReasons = Array.from(dynamicReasonSet).sort(compareCodeUnit);
+  const localExports = Array.from(localExportSet).sort(compareCodeUnit);
   const isTestFile = TEST_FILE_RE.test(normPath);
 
   return {
@@ -875,6 +1077,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     ...(intentSummary ? { intentSummary } : {}),
     ...(isTestFile ? { isTestFile: true } : {}),
     ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
+    ...(localExports.length > 0 ? { localExports } : {}),
   };
 }
 
@@ -954,6 +1157,113 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
   return Array.from(roots).sort(compareCodeUnit);
 }
 
+interface WorkspacePackageEntry {
+  readonly entryPath: string;
+  readonly srcDir: string;
+}
+
+function discoverWorkspacePackageEntries(
+  repoRoot: string,
+  repoRootReal: string,
+  fileNuidByPath: ReadonlyMap<string, string>,
+): Map<string, WorkspacePackageEntry> {
+  const map = new Map<string, WorkspacePackageEntry>();
+  const packagesDir = path.join(repoRoot, 'packages');
+  if (!fs.existsSync(packagesDir) || !isContainedInsideRoot(repoRootReal, packagesDir)) {
+    return map;
+  }
+  const entries = fs
+    .readdirSync(packagesDir, { withFileTypes: true })
+    .sort((a, b) => compareCodeUnit(a.name, b.name));
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const pkgJsonPath = path.join(packagesDir, entry.name, 'package.json');
+    if (!fs.existsSync(pkgJsonPath) || !isContainedInsideRoot(repoRootReal, pkgJsonPath)) continue;
+    let pkgName = '';
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { name?: unknown };
+      if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        pkgName = parsed.name.trim();
+      }
+    } catch {
+      continue;
+    }
+    if (!pkgName) continue;
+    const candidates = [
+      `packages/${entry.name}/src/index.ts`,
+      `packages/${entry.name}/src/index.tsx`,
+      `packages/${entry.name}/src/index.js`,
+      `packages/${entry.name}/src/index.mjs`,
+      `packages/${entry.name}/index.ts`,
+      `packages/${entry.name}/index.js`,
+      `packages/${entry.name}/index.mjs`,
+    ];
+    const hit = candidates.find((c) => fileNuidByPath.has(c));
+    if (!hit) continue;
+    const srcDir = hit.includes('/src/')
+      ? `packages/${entry.name}/src`
+      : `packages/${entry.name}`;
+    map.set(pkgName, { entryPath: hit, srcDir });
+  }
+  return map;
+}
+
+function matchFileCandidates(
+  joinedPath: string,
+  fileNuidByPath: ReadonlyMap<string, string>,
+): string | null {
+  const norm = normalizeRelPath(joinedPath);
+  const candidates = [
+    norm,
+    `${norm}.ts`,
+    `${norm}.tsx`,
+    `${norm}.js`,
+    `${norm}.mjs`,
+    `${norm}.cjs`,
+    norm.replace(/\.m?js$/i, '.ts'),
+    norm.replace(/\.m?js$/i, '.tsx'),
+    `${norm}/index.ts`,
+    `${norm}/index.tsx`,
+    `${norm}/index.js`,
+    `${norm}/index.mjs`,
+  ];
+  return candidates.find((c) => fileNuidByPath.has(c)) ?? null;
+}
+
+function resolveImportTargetPath(
+  fromRelPath: string,
+  specifier: string,
+  fileNuidByPath: ReadonlyMap<string, string>,
+  workspacePkgs: ReadonlyMap<string, WorkspacePackageEntry>,
+): string | null {
+  if (specifier.startsWith('.')) {
+    const baseDir = path.posix.dirname(fromRelPath);
+    const joined = normalizeRelPath(path.posix.normalize(path.posix.join(baseDir, specifier)));
+    const direct = matchFileCandidates(joined, fileNuidByPath);
+    if (direct) return direct;
+    if (joined.includes('/dist/')) {
+      const srcJoined = joined.replace('/dist/', '/src/');
+      const fromSrc = matchFileCandidates(srcJoined, fileNuidByPath);
+      if (fromSrc) return fromSrc;
+    } else if (joined.startsWith('dist/')) {
+      const srcJoined = `src/${joined.slice('dist/'.length)}`;
+      const fromSrc = matchFileCandidates(srcJoined, fileNuidByPath);
+      if (fromSrc) return fromSrc;
+    }
+    return null;
+  }
+  const exact = workspacePkgs.get(specifier);
+  if (exact) return exact.entryPath;
+  for (const [pkgName, entry] of workspacePkgs.entries()) {
+    if (specifier.startsWith(`${pkgName}/`)) {
+      const sub = path.posix.join(entry.srcDir, specifier.slice(pkgName.length + 1));
+      const hit = matchFileCandidates(sub, fileNuidByPath);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 /**
  * Indexes repository source files into Odin cards (`MOD` + `TEC`), directional links
  * (`imports`, `exports`, `calls`, `tests`), and a populated `FactArena` with exact
@@ -992,6 +1302,8 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
   const files: SourceFileAstSummary[] = [];
   const fileNuidByPath = new Map<string, string>();
   const exportedSymbolNuidByName = new Map<string, string>();
+  const exportedSymbolsByName = new Map<string, Array<{ relPath: string; symNuid: string }>>();
+  const localSymbolNuidByFile = new Map<string, Map<string, string>>();
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
   const symbols = new CognitiveSymbolTable();
@@ -1091,12 +1403,29 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
     arena.setFact(fEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(`${relPath}:1-${summary.lineCount}`), { visibility: vis });
     arenaFactCount += 4;
 
+    let localSymMap = localSymbolNuidByFile.get(relPath);
+    if (!localSymMap) {
+      localSymMap = new Map<string, string>();
+      localSymbolNuidByFile.set(relPath, localSymMap);
+    }
+
     for (let s = 0; s < summary.symbols.length; s += 1) {
       const sym = summary.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
       const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
-      if (sym.exported && !exportedSymbolNuidByName.has(sym.name)) {
-        exportedSymbolNuidByName.set(sym.name, symNuid);
+      if (!localSymMap.has(sym.name)) {
+        localSymMap.set(sym.name, symNuid);
+      }
+      if (sym.exported) {
+        if (!exportedSymbolNuidByName.has(sym.name)) {
+          exportedSymbolNuidByName.set(sym.name, symNuid);
+        }
+        let expList = exportedSymbolsByName.get(sym.name);
+        if (!expList) {
+          expList = [];
+          exportedSymbolsByName.set(sym.name, expList);
+        }
+        expList.push({ relPath, symNuid });
       }
       const callsPreview = !sealed && sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ').slice(0, 120) : '';
       const symContentLines = sealed
@@ -1181,74 +1510,302 @@ export function indexRepositoryWithAstEar(options: AstEarIndexOptions): AstEarIn
     }
   }
 
-  // Second pass: resolve deduplicated relative import/reexport edges, depends_on edges, and call/test edges
+  // Second pass: resolve workspace/dist specifiers, pierce barrels by imported symbol,
+  // and emit deduplicated imports, reexports, depends_on, barrel_via, and call/test edges.
+  const workspacePkgs = discoverWorkspacePackageEntries(repoRoot, repoRootReal, fileNuidByPath);
+
+  interface FileExportMeta {
+    readonly localExports: Set<string>;
+    readonly namedReexports: Map<string, { targetRelPath: string; sourceName: string }>;
+    readonly namespaceReexports: Map<string, string>;
+    readonly starReexports: string[];
+    readonly isBarrelCandidate: boolean;
+  }
+  const exportMetaByPath = new Map<string, FileExportMeta>();
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    const localExports = new Set<string>();
+    for (const sym of file.symbols) {
+      if (sym.exported) localExports.add(sym.name);
+    }
+    if (file.localExports) {
+      for (const name of file.localExports) localExports.add(name);
+    }
+    const namedReexports = new Map<string, { targetRelPath: string; sourceName: string }>();
+    const namespaceReexports = new Map<string, string>();
+    const starSet = new Set<string>();
+    for (const imp of file.imports) {
+      if (imp.kind !== 'reexport') continue;
+      const hit = resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
+      if (!hit || hit === file.relPath) continue;
+      if (imp.namespaceAlias) {
+        namespaceReexports.set(imp.namespaceAlias, hit);
+      } else if (imp.isWildcard) {
+        starSet.add(hit);
+      } else if (imp.exportedAliases) {
+        for (const exportedName of Object.keys(imp.exportedAliases)) {
+          namedReexports.set(exportedName, {
+            targetRelPath: hit,
+            sourceName: imp.exportedAliases[exportedName],
+          });
+        }
+      }
+    }
+    const starReexports = Array.from(starSet).sort(compareCodeUnit);
+    const isBarrelCandidate =
+      (starReexports.length > 0 || namedReexports.size > 0 || namespaceReexports.size > 0) &&
+      !file.dynamicSuspect;
+    exportMetaByPath.set(file.relPath, {
+      localExports,
+      namedReexports,
+      namespaceReexports,
+      starReexports,
+      isBarrelCandidate,
+    });
+  }
+
+  const barrelOriginMemo = new Map<string, { origins: readonly string[]; barrels: readonly string[] }>();
+  const resolveSymbolOriginsThroughBarrel = (
+    entryRelPath: string,
+    symName: string,
+  ): { origins: readonly string[]; barrels: readonly string[] } => {
+    const memoKey = `${entryRelPath}|${symName}`;
+    const cached = barrelOriginMemo.get(memoKey);
+    if (cached) return cached;
+    const origins = new Set<string>();
+    const barrels = new Set<string>();
+    const visited = new Set<string>();
+    const visit = (curPath: string, curSym: string, depth: number): boolean => {
+      if (depth > 16) return false;
+      const vk = `${curPath}|${curSym}`;
+      if (visited.has(vk)) return false;
+      visited.add(vk);
+      const meta = exportMetaByPath.get(curPath);
+      if (!meta) return false;
+      if (meta.localExports.has(curSym)) {
+        origins.add(curPath);
+        return true;
+      }
+      const nsTarget = meta.namespaceReexports.get(curSym);
+      if (nsTarget) {
+        barrels.add(curPath);
+        origins.add(nsTarget);
+        return true;
+      }
+      const namedTarget = meta.namedReexports.get(curSym);
+      if (namedTarget) {
+        const found = visit(namedTarget.targetRelPath, namedTarget.sourceName, depth + 1);
+        if (found) barrels.add(curPath);
+        return found;
+      }
+      if (meta.starReexports.length > 0) {
+        let foundAny = false;
+        for (const st of meta.starReexports) {
+          if (visit(st, curSym, depth + 1)) foundAny = true;
+        }
+        if (foundAny) barrels.add(curPath);
+        return foundAny;
+      }
+      return false;
+    };
+    visit(entryRelPath, symName, 0);
+    const out = {
+      origins: Array.from(origins).sort(compareCodeUnit),
+      barrels: Array.from(barrels).sort(compareCodeUnit),
+    };
+    barrelOriginMemo.set(memoKey, out);
+    return out;
+  };
+
+  const transitiveReexportMemo = new Map<string, readonly string[]>();
+  const collectTransitiveReexportFiles = (entryRelPath: string): readonly string[] => {
+    const cached = transitiveReexportMemo.get(entryRelPath);
+    if (cached) return cached;
+    const out = new Set<string>();
+    const stack: Array<{ p: string; d: number }> = [{ p: entryRelPath, d: 0 }];
+    while (stack.length > 0) {
+      const { p, d } = stack.pop()!;
+      if (out.has(p) || d > 16) continue;
+      out.add(p);
+      const meta = exportMetaByPath.get(p);
+      if (!meta) continue;
+      for (const st of meta.starReexports) {
+        if (!out.has(st)) stack.push({ p: st, d: d + 1 });
+      }
+      for (const target of meta.namedReexports.values()) {
+        if (!out.has(target.targetRelPath)) stack.push({ p: target.targetRelPath, d: d + 1 });
+      }
+      for (const nsTarget of meta.namespaceReexports.values()) {
+        if (!out.has(nsTarget)) stack.push({ p: nsTarget, d: d + 1 });
+      }
+    }
+    const result = Array.from(out).sort(compareCodeUnit);
+    transitiveReexportMemo.set(entryRelPath, result);
+    return result;
+  };
+
+  const importedTargetPathsByFile = new Map<string, Set<string>>();
+  const recordImportedTarget = (srcRelPath: string, dstRelPath: string): void => {
+    let set = importedTargetPathsByFile.get(srcRelPath);
+    if (!set) {
+      set = new Set<string>();
+      importedTargetPathsByFile.set(srcRelPath, set);
+    }
+    for (const rp of collectTransitiveReexportFiles(dstRelPath)) {
+      set.add(rp);
+    }
+  };
+
   let linkSeq = 0;
   const seenImpKeys = new Set<string>();
   const seenDepKeys = new Set<string>();
+  const seenBarrelViaKeys = new Set<string>();
+  const emitDepEdge = (
+    srcNuid: string,
+    dstNuid: string,
+    relType: 'imports' | 'reexports',
+    isSecret: boolean,
+  ): void => {
+    if (srcNuid === dstNuid) return;
+    const impKey = `${srcNuid}|${dstNuid}|${relType}`;
+    if (!seenImpKeys.has(impKey)) {
+      seenImpKeys.add(impKey);
+      linkSeq += 1;
+      links.push({
+        id: `ast-imp-${linkSeq}`,
+        sourceNuid: srcNuid,
+        targetNuid: dstNuid,
+        relationshipType: relType,
+        direction: 'forward',
+        axis: 'causal',
+        weightMilli: 800,
+        ...(isSecret ? { isSecret: true } : {}),
+      });
+    }
+    const depKey = `${srcNuid}|${dstNuid}`;
+    if (!seenDepKeys.has(depKey)) {
+      seenDepKeys.add(depKey);
+      linkSeq += 1;
+      links.push({
+        id: `ast-dep-${linkSeq}`,
+        sourceNuid: srcNuid,
+        targetNuid: dstNuid,
+        relationshipType: 'depends_on',
+        direction: 'forward',
+        axis: 'compositional',
+        weightMilli: 750,
+        ...(isSecret ? { isSecret: true } : {}),
+      });
+    }
+  };
+  const emitBarrelVia = (srcNuid: string, barrelNuid: string, isSecret: boolean): void => {
+    if (srcNuid === barrelNuid) return;
+    const bvKey = `${srcNuid}|${barrelNuid}`;
+    if (seenBarrelViaKeys.has(bvKey)) return;
+    seenBarrelViaKeys.add(bvKey);
+    linkSeq += 1;
+    links.push({
+      id: `ast-bvia-${linkSeq}`,
+      sourceNuid: srcNuid,
+      targetNuid: barrelNuid,
+      relationshipType: 'barrel_via',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 300,
+      ...(isSecret ? { isSecret: true } : {}),
+    });
+  };
+
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
     const fileNuid = fileNuidByPath.get(file.relPath);
     if (!fileNuid) continue;
-    const baseDir = path.posix.dirname(file.relPath);
     const sealedFile = isSealedFile(file.relPath);
 
     for (const imp of file.imports) {
-      if (!imp.specifier.startsWith('.')) continue;
-      const joined = normalizeRelPath(path.posix.normalize(path.posix.join(baseDir, imp.specifier)));
-      const candidates = [
-        joined,
-        `${joined}.ts`,
-        `${joined}.tsx`,
-        `${joined}.js`,
-        `${joined}.mjs`,
-        `${joined.replace(/\.js$/i, '.ts')}`,
-        `${joined}/index.ts`,
-        `${joined}/index.js`,
-      ];
-      const hit = candidates.find((c) => fileNuidByPath.has(c));
+      const hit = resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
       if (!hit) continue;
       const tgtFileNuid = fileNuidByPath.get(hit)!;
       if (tgtFileNuid === fileNuid) continue;
-      const relType = imp.kind === 'reexport' ? 'reexports' : 'imports';
-      const impKey = `${fileNuid}|${tgtFileNuid}|${relType}`;
-      if (!seenImpKeys.has(impKey)) {
-        seenImpKeys.add(impKey);
-        linkSeq += 1;
-        links.push({
-          id: `ast-imp-${linkSeq}`,
-          sourceNuid: fileNuid,
-          targetNuid: tgtFileNuid,
-          relationshipType: relType,
-          direction: 'forward',
-          axis: 'causal',
-          weightMilli: 800,
-          ...(sealedFile || isSealedFile(hit) ? { isSecret: true } : {}),
-        });
+      const isHitSecret = sealedFile || isSealedFile(hit);
+
+      if (imp.kind === 'reexport') {
+        emitDepEdge(fileNuid, tgtFileNuid, 'reexports', isHitSecret);
+        continue;
       }
-      const depKey = `${fileNuid}|${tgtFileNuid}`;
-      if (!seenDepKeys.has(depKey)) {
-        seenDepKeys.add(depKey);
-        linkSeq += 1;
-        links.push({
-          id: `ast-dep-${linkSeq}`,
-          sourceNuid: fileNuid,
-          targetNuid: tgtFileNuid,
-          relationshipType: 'depends_on',
-          direction: 'forward',
-          axis: 'compositional',
-          weightMilli: 750,
-          ...(sealedFile || isSealedFile(hit) ? { isSecret: true } : {}),
-        });
+
+      const tgtMeta = exportMetaByPath.get(hit);
+      if (
+        tgtMeta?.isBarrelCandidate &&
+        !imp.isWildcard &&
+        imp.importedNames &&
+        imp.importedNames.length > 0
+      ) {
+        const piercedOrigins = new Set<string>();
+        const traversedBarrels = new Set<string>([hit]);
+        let anyUnresolved = false;
+        for (const symName of imp.importedNames) {
+          const resolved = resolveSymbolOriginsThroughBarrel(hit, symName);
+          if (resolved.origins.length === 0) {
+            anyUnresolved = true;
+          } else {
+            for (const o of resolved.origins) piercedOrigins.add(o);
+            for (const b of resolved.barrels) traversedBarrels.add(b);
+          }
+        }
+        const sortedOrigins = Array.from(piercedOrigins).sort(compareCodeUnit);
+        for (const originPath of sortedOrigins) {
+          const oNuid = fileNuidByPath.get(originPath);
+          if (oNuid && oNuid !== fileNuid) {
+            emitDepEdge(fileNuid, oNuid, 'imports', sealedFile || isSealedFile(originPath));
+            recordImportedTarget(file.relPath, originPath);
+          }
+        }
+        if (!anyUnresolved && piercedOrigins.size > 0) {
+          const sortedBarrels = Array.from(traversedBarrels).sort(compareCodeUnit);
+          for (const bPath of sortedBarrels) {
+            if (piercedOrigins.has(bPath)) continue;
+            const bNuid = fileNuidByPath.get(bPath);
+            if (bNuid && bNuid !== fileNuid) {
+              emitBarrelVia(fileNuid, bNuid, sealedFile || isSealedFile(bPath));
+            }
+          }
+        } else {
+          // Fail-closed conservative fallback when any imported symbol cannot be traced.
+          emitDepEdge(fileNuid, tgtFileNuid, 'imports', isHitSecret);
+          recordImportedTarget(file.relPath, hit);
+        }
+      } else {
+        emitDepEdge(fileNuid, tgtFileNuid, 'imports', isHitSecret);
+        recordImportedTarget(file.relPath, hit);
       }
     }
 
+    const localSymMap = localSymbolNuidByFile.get(file.relPath);
+    const importedSet = importedTargetPathsByFile.get(file.relPath);
+    const hasDynamicModuleImport = Boolean(
+      file.dynamicReasons?.includes('dynamic_import') ||
+      file.dynamicReasons?.includes('computed_require'),
+    );
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
       const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {
-        const tgtNuid = exportedSymbolNuidByName.get(callee);
+        let tgtNuid: string | undefined;
+        if (localSymMap?.has(callee)) {
+          tgtNuid = localSymMap.get(callee);
+        } else {
+          const candidates = exportedSymbolsByName.get(callee);
+          if (candidates && importedSet) {
+            const matched = candidates.find((c) => importedSet.has(c.relPath));
+            if (matched) tgtNuid = matched.symNuid;
+          }
+          if (!tgtNuid && hasDynamicModuleImport) {
+            tgtNuid = exportedSymbolNuidByName.get(callee);
+          }
+        }
         if (!tgtNuid || tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
         seenTargets.add(tgtNuid);
         linkSeq += 1;

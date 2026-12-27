@@ -356,12 +356,14 @@ interface VisibleGraph {
   readonly owningModByNuid: Map<string, CoreCardRecord>;
   readonly forwardAdj: Map<string, string[]>;
   readonly reverseAdj: Map<string, string[]>;
+  readonly barrelViaReverseAdj: Map<string, string[]>;
   readonly csr: CsrGraph;
   readonly testModCards: CoreCardRecord[];
   readonly sourceModCards: CoreCardRecord[];
   readonly allCircuits: BreakerCircuit[];
   readonly circuitByTestNuid: Map<string, string>;
   readonly circuitsBySourceNuid: Map<string, Set<string>>;
+  readonly barrelDirectCircuitsByNuid: Map<string, Set<string>>;
 }
 
 function buildVisibleBreakerGraph(
@@ -421,6 +423,7 @@ function buildVisibleBreakerGraph(
 
   const forwardAdj = new Map<string, string[]>();
   const reverseAdj = new Map<string, string[]>();
+  const barrelViaReverseAdj = new Map<string, string[]>();
   const nodeIds = Array.from(cardsByNuid.keys()).sort(compareCodeUnit);
   const nodeToId = new Map<string, number>();
   for (let i = 0; i < nodeIds.length; i += 1) nodeToId.set(nodeIds[i], i);
@@ -451,6 +454,10 @@ function buildVisibleBreakerGraph(
     if (link.isSecret && obsCtx.role !== 'creator') continue;
     if (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of') continue;
     if (!cardsByNuid.has(link.sourceNuid) || !cardsByNuid.has(link.targetNuid)) continue;
+    if (link.relationshipType === 'barrel_via') {
+      pushAdj(barrelViaReverseAdj, link.targetNuid, link.sourceNuid);
+      continue;
+    }
     const u = nodeToId.get(link.sourceNuid);
     const v = nodeToId.get(link.targetNuid);
     if (u === undefined || v === undefined) continue;
@@ -462,10 +469,17 @@ function buildVisibleBreakerGraph(
       pushAdj(reverseAdj, link.sourceNuid, link.targetNuid);
     }
 
+    // Strictly impact-directed CSR: provider (target) -> consumer (source).
+    if (link.relationshipType === 'exports' || link.relationshipType === 'defines') {
+      dirEdges.push([u, v, 1000]);
+      continue;
+    }
     const fwdWeight = link.relationshipType === 'calls' ? 600 : 400;
     const revWeight = link.relationshipType === 'calls' ? 1000 : 500;
-    dirEdges.push([u, v, fwdWeight]);
     dirEdges.push([v, u, revWeight]);
+    if (link.direction === 'bidirectional') {
+      dirEdges.push([u, v, fwdWeight]);
+    }
   }
 
   const n = nodeIds.length;
@@ -555,18 +569,37 @@ function buildVisibleBreakerGraph(
     }
   }
 
+  // Map barrels to circuits covering consumers that pierced through them (used on direct barrel edits).
+  const barrelDirectCircuitsByNuid = new Map<string, Set<string>>();
+  for (const [barrelNuid, consumers] of barrelViaReverseAdj.entries()) {
+    const set = new Set<string>();
+    for (const cNuid of consumers) {
+      const directCircuit = circuitByTestNuid.get(cNuid);
+      if (directCircuit) set.add(directCircuit);
+      const srcCircuits = circuitsBySourceNuid.get(cNuid);
+      if (srcCircuits) {
+        for (const cId of srcCircuits) set.add(cId);
+      }
+    }
+    if (set.size > 0) {
+      barrelDirectCircuitsByNuid.set(barrelNuid, set);
+    }
+  }
+
   return {
     cardsByNuid,
     modByPath,
     owningModByNuid,
     forwardAdj,
     reverseAdj,
+    barrelViaReverseAdj,
     csr,
     testModCards,
     sourceModCards,
     allCircuits,
     circuitByTestNuid,
     circuitsBySourceNuid,
+    barrelDirectCircuitsByNuid,
   };
 }
 
@@ -759,7 +792,10 @@ export function soundGjallarhornPlan(
   const totalSourceFiles = graph.sourceModCards.length;
   let mappedFiles = 0;
   for (const sCard of graph.sourceModCards) {
-    if ((graph.circuitsBySourceNuid.get(sCard.nuid)?.size ?? 0) > 0) {
+    if (
+      (graph.circuitsBySourceNuid.get(sCard.nuid)?.size ?? 0) > 0 ||
+      (graph.barrelDirectCircuitsByNuid.get(sCard.nuid)?.size ?? 0) > 0
+    ) {
       mappedFiles += 1;
     }
   }
@@ -844,9 +880,17 @@ export function soundGjallarhornPlan(
       continue;
     }
 
-    // Reachable circuits for non-test source MOD card.
-    const reachableCircuits = graph.circuitsBySourceNuid.get(owningMod.nuid);
-    if (!reachableCircuits || reachableCircuits.size === 0) {
+    // Reachable circuits for non-test source MOD card (including barrel_via consumers when this file IS a barrel).
+    const reachableCircuits = new Set<string>();
+    const directReach = graph.circuitsBySourceNuid.get(owningMod.nuid);
+    if (directReach) {
+      for (const cId of directReach) reachableCircuits.add(cId);
+    }
+    const barrelReach = graph.barrelDirectCircuitsByNuid.get(owningMod.nuid);
+    if (barrelReach) {
+      for (const cId of barrelReach) reachableCircuits.add(cId);
+    }
+    if (reachableCircuits.size === 0) {
       if (graph.testModCards.length > 0) {
         reasons.add(`UNMAPPED_ORPHAN:${displayPath || owningMod.title}`);
       }
@@ -854,11 +898,19 @@ export function soundGjallarhornPlan(
       for (const cId of reachableCircuits) selectedCircuitIds.add(cId);
     }
 
-    // CSR blast_radius diffusion for hub escalation (>30% of visible indexed source files).
+    // Strictly directed CSR blast_radius diffusion (provider -> consumer) for hub escalation.
     const seedIdx = graph.csr.nodeToId.get(owningMod.nuid);
     if (seedIdx !== undefined && totalSourceFiles > 0) {
+      const seeds: Array<{ nodeIdx: number; valueMilli: number }> = [{ nodeIdx: seedIdx, valueMilli: 1000 }];
+      const barrelConsumers = graph.barrelViaReverseAdj.get(owningMod.nuid);
+      if (barrelConsumers) {
+        for (const cNuid of barrelConsumers) {
+          const cIdx = graph.csr.nodeToId.get(cNuid);
+          if (cIdx !== undefined) seeds.push({ nodeIdx: cIdx, valueMilli: 900 });
+        }
+      }
       const fields = createInfluenceFieldSet(graph.csr.nodeCount);
-      seedChannel(fields, 'blast_radius', [{ nodeIdx: seedIdx, valueMilli: 1000 }], { clearFirst: true });
+      seedChannel(fields, 'blast_radius', seeds, { clearFirst: true });
       diffuseChannel(graph.csr, fields, 'blast_radius', {
         retentionMilli: 350,
         spreadMilli: 650,
@@ -908,11 +960,23 @@ export function soundGjallarhornPlan(
     ? graph.allCircuits
     : graph.allCircuits.filter((c) => selectedCircuitIds.has(c.id));
 
-  // --- Huginn Deep-Trace: Physarum Slime Mold arteries + A* proof chains + D* Lite incremental cache ---
+  // --- Huginn Deep-Trace: Physarum Slime Mold arteries + strictly directed A* proof chains + D* Lite cache ---
+  const originMods: CoreCardRecord[] = [];
+  const seenOrigins = new Set<string>();
+  for (const r of resolvedInputs) {
+    const card = graph.cardsByNuid.get(r.nuid);
+    const owner = card ? (graph.owningModByNuid.get(card.nuid) ?? (isModCard(card) ? card : undefined)) : undefined;
+    if (owner && !seenOrigins.has(owner.nuid)) {
+      seenOrigins.add(owner.nuid);
+      originMods.push(owner);
+    }
+  }
+  const originModNuidSet = new Set(originMods.map((m) => m.nuid));
+
   const MAX_PHYSARUM_EDGES = 600;
   const hNodes = new Map<string, HuginnPathNode>();
   const hModDegree = new Map<string, number>();
-  const modPairKey = (a: string, b: string): string => (compareCodeUnit(a, b) <= 0 ? `${a}|${b}` : `${b}|${a}`);
+  const directedPairKey = (fromNuid: string, toNuid: string): string => `${fromNuid}=>${toNuid}`;
   const hEdgeMap = new Map<string, HuginnPathEdge>();
 
   const testModNuids = new Set(graph.testModCards.map((c) => c.nuid));
@@ -924,22 +988,30 @@ export function soundGjallarhornPlan(
 
   for (const link of world.links) {
     if (link.isSecret && obsCtx.role !== 'creator') continue;
-    if (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of') continue;
-    const ownerA = graph.owningModByNuid.get(link.sourceNuid);
-    const ownerB = graph.owningModByNuid.get(link.targetNuid);
+    if (
+      link.relationshipType === 'mentioned_in' ||
+      link.relationshipType === 'part_of' ||
+      link.relationshipType === 'exports' ||
+      link.relationshipType === 'defines'
+    ) {
+      continue;
+    }
+    const ownerA = graph.owningModByNuid.get(link.sourceNuid); // Consumer
+    const ownerB = graph.owningModByNuid.get(link.targetNuid); // Provider
     if (!ownerA || !ownerB || ownerA.nuid === ownerB.nuid) continue;
-    const key = modPairKey(ownerA.nuid, ownerB.nuid);
+    if (link.relationshipType === 'barrel_via' && !originModNuidSet.has(ownerB.nuid)) continue;
+    // Orient strictly Provider -> Consumer for causal impact proof chains.
+    const src = ownerB.nuid;
+    const tgt = ownerA.nuid;
+    const key = directedPairKey(src, tgt);
     if (hEdgeMap.has(key)) continue;
-    const [src, tgt] = compareCodeUnit(ownerA.nuid, ownerB.nuid) <= 0
-      ? [ownerA.nuid, ownerB.nuid]
-      : [ownerB.nuid, ownerA.nuid];
     const edgeId = `hg_${key}`;
     hEdgeMap.set(key, {
       id: edgeId,
       source: src,
       target: tgt,
       relationshipType: link.relationshipType || 'depends_on',
-      direction: 'bidirectional',
+      direction: link.direction === 'bidirectional' ? 'bidirectional' : 'forward',
       baseWeight: link.relationshipType === 'calls' ? 0.8 : 1.0,
       conductivity: 1.0,
       prerequisites: [],
@@ -997,17 +1069,6 @@ export function soundGjallarhornPlan(
     }
   }
 
-  const originMods: CoreCardRecord[] = [];
-  const seenOrigins = new Set<string>();
-  for (const r of resolvedInputs) {
-    const card = graph.cardsByNuid.get(r.nuid);
-    const owner = card ? (graph.owningModByNuid.get(card.nuid) ?? (isModCard(card) ? card : undefined)) : undefined;
-    if (owner && hNodes.has(owner.nuid) && !seenOrigins.has(owner.nuid)) {
-      seenOrigins.add(owner.nuid);
-      originMods.push(owner);
-    }
-  }
-
   const bestChainByCircuit = new Map<string, GjallarhornProofChain>();
   let dstarCacheHits = 0;
   let dstarIncrementalExpansions = 0;
@@ -1019,8 +1080,13 @@ export function soundGjallarhornPlan(
     const modA = graph.modByPath.get(normalizeRepoPath(upd.sourcePath));
     const modB = graph.modByPath.get(normalizeRepoPath(upd.targetPath));
     if (!modA || !modB) return [];
-    const key = modPairKey(modA.nuid, modB.nuid);
-    const edgeId = routeCache?.edgeIdByEndpoints.get(key) ?? hEdgeMap.get(key)?.id;
+    const keyFwd = directedPairKey(modA.nuid, modB.nuid);
+    const keyRev = directedPairKey(modB.nuid, modA.nuid);
+    const edgeId =
+      routeCache?.edgeIdByEndpoints.get(keyFwd) ??
+      hEdgeMap.get(keyFwd)?.id ??
+      routeCache?.edgeIdByEndpoints.get(keyRev) ??
+      hEdgeMap.get(keyRev)?.id;
     if (!edgeId) return [];
     return [{ edgeId, isBlocked: upd.isBlocked, newWeight: upd.newWeight ?? 1.0 }];
   });
