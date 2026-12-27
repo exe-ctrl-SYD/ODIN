@@ -9,6 +9,7 @@ export * from './headlessSession';
 export * from './uiApp';
 export * from './resources';
 export * from './prompts';
+export * from './refResolver';
 export * from './server';
 export {
   splitMarkdownByHeadings,

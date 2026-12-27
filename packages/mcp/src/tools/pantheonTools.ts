@@ -120,6 +120,7 @@ import {
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
+import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -599,9 +600,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (action === 'trace') {
-        const focalCard = args.entity
-          ? session.findVisibleCardByRef(args.entity, eff.observer, eff.role)
-          : null;
+        let focalCard: CoreCardRecord | null = null;
+        if (args.entity) {
+          const focalRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
+          if (isRefAmbiguous(focalRes)) {
+            return formatRefErrorToolResult(focalRes, args.entity, { action: 'trace' });
+          }
+          focalCard = focalRes.ok ? focalRes.card : null;
+        }
         const trace = captureDeterministicTurnTrace(session.getWorld(), {
           observer: eff.observer,
           role: eff.role,
@@ -919,14 +925,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             lids: lids.map((x) => x.lid),
           });
         }
-        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
-        if (!card) {
-          return makeToolResult(
-            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
-            { ok: false, action: 'lid', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
-            true,
-          );
+        const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
+        if (isRefFailure(cardRes)) {
+          return formatRefErrorToolResult(cardRes, args.entity, {
+            action: 'lid',
+            error: 'not_found_or_sealed',
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
         }
+        const card = cardRes.card;
         const formatted = formatLidSummaryLine(session, card, eff.observer, eff.role);
         if (!formatted) {
           return makeToolResult(
@@ -960,27 +967,30 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!args.entity) {
           return makeToolResult('Missing "entity" to open.', { ok: false, error: 'missing_entity' }, true);
         }
-        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
-        if (!card) {
-          session.crucible.recordStep({
-            tool: 'odin_huginn',
+        const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
+        if (isRefFailure(cardRes)) {
+          if (cardRes.error === 'not_found_or_inaccessible') {
+            session.crucible.recordStep({
+              tool: 'odin_huginn',
+              action: 'open',
+              observer: eff.observer,
+              role: eff.role,
+              deterministicOrganSolved: true,
+              sourceText: `open:${args.entity}`,
+              targetLoreScriptV5: `@QUERY:open("${args.entity.replace(/"/g, '')}")`,
+              citedNuids: [],
+              tbdBefore: tbdCount,
+              tbdAfter: tbdCount,
+              rejectReason: 'seal_leak',
+            });
+          }
+          return formatRefErrorToolResult(cardRes, args.entity, {
             action: 'open',
-            observer: eff.observer,
-            role: eff.role,
-            deterministicOrganSolved: true,
-            sourceText: `open:${args.entity}`,
-            targetLoreScriptV5: `@QUERY:open("${args.entity.replace(/"/g, '')}")`,
-            citedNuids: [],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
-            rejectReason: 'seal_leak',
+            error: 'not_found_or_sealed',
+            clampedFromEscalation: eff.clampedFromEscalation,
           });
-          return makeToolResult(
-            `[Heimdall Seal Gate] Cannot open Box "${args.entity}" — unknown or sealed for observer "${eff.observer}" (${eff.role}).`,
-            { ok: false, action: 'open', error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
-            true,
-          );
         }
+        const card = cardRes.card;
         if (card.boundary?.state === 'sealed' && eff.role !== 'creator') {
           session.crucible.recordStep({
             tool: 'odin_huginn',
@@ -1238,14 +1248,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!args.entity) {
           return makeToolResult(`Missing "entity" for ${action}.`, { ok: false, error: 'missing_entity' }, true);
         }
-        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
-        if (!card) {
-          return makeToolResult(
-            `[Heimdall / Huginn] Card "${args.entity}" not found or sealed to observer "${eff.observer}" (${eff.role}).`,
-            { ok: false, action, error: 'not_found_or_sealed', clampedFromEscalation: eff.clampedFromEscalation },
-            true,
-          );
+        const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
+        if (isRefFailure(cardRes)) {
+          return formatRefErrorToolResult(cardRes, args.entity, {
+            action,
+            error: 'not_found_or_sealed',
+            clampedFromEscalation: eff.clampedFromEscalation,
+          });
         }
+        const card = cardRes.card;
 
         const world = session.getWorld();
         const adj = getWorldAdjacencyIndex(world);
@@ -1545,9 +1556,17 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         if (action === 'path') {
-          const targetCard = args.targetEntity
-            ? session.findVisibleCardByRef(args.targetEntity, eff.observer, eff.role)
-            : null;
+          let targetCard: CoreCardRecord | null = null;
+          if (args.targetEntity) {
+            const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
+            if (isRefFailure(tgtRes)) {
+              return formatRefErrorToolResult(tgtRes, args.targetEntity, {
+                action: 'path',
+                error: 'target_not_visible',
+              });
+            }
+            targetCard = tgtRes.card;
+          }
           if (!targetCard) {
             return makeToolResult(
               `[Heimdall / Huginn] Path target "${args.targetEntity ?? ''}" not found or sealed to observer "${eff.observer}".`,
@@ -1660,9 +1679,17 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         // compare
-        const other = args.targetEntity
-          ? session.findVisibleCardByRef(args.targetEntity, eff.observer, eff.role)
-          : null;
+        let other: CoreCardRecord | null = null;
+        if (args.targetEntity) {
+          const otherRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
+          if (isRefFailure(otherRes)) {
+            return formatRefErrorToolResult(otherRes, args.targetEntity, {
+              action: 'compare',
+              error: 'target_not_visible',
+            });
+          }
+          other = otherRes.card;
+        }
         if (!other) {
           return makeToolResult(
             `[Heimdall / Huginn] Comparison target "${args.targetEntity ?? ''}" not found or sealed.`,
@@ -1723,13 +1750,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
       }
 
+      let resolvedCatalogueEntity = args.entity;
+      let resolvedCatalogueTarget = args.targetEntity;
+      let resolvedLookupCard: CoreCardRecord | null = null;
+      if (args.entity && (action === 'lookup' || action === 'who_knows')) {
+        const entityRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
+        if (isRefAmbiguous(entityRes)) {
+          return formatRefErrorToolResult(entityRes, args.entity, { action });
+        }
+        if (entityRes.ok) {
+          resolvedCatalogueEntity = entityRes.card.nuid;
+          if (action === 'lookup') resolvedLookupCard = entityRes.card;
+        }
+      }
+      if (args.targetEntity && (action === 'lookup' || action === 'who_knows')) {
+        const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
+        if (isRefAmbiguous(tgtRes)) {
+          return formatRefErrorToolResult(tgtRes, args.targetEntity, { action });
+        }
+        if (tgtRes.ok) {
+          resolvedCatalogueTarget = tgtRes.card.nuid;
+        }
+      }
+
       const opRes = executeCatalogueOp(
         engine,
         worldId,
         {
           op: action as OdinCatalogueOpName,
-          entity: args.entity,
-          targetEntity: args.targetEntity,
+          entity: resolvedCatalogueEntity,
+          targetEntity: resolvedCatalogueTarget,
           axis: args.axis,
           text: args.query,
           depth: args.depth,
@@ -1739,14 +1789,11 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       let textOut = `@RUNE_CONTEXT 1\n${opRes.summary}`;
       let lidAttachment: Record<string, unknown> | undefined;
-      if (action === 'lookup' && args.entity) {
-        const card = session.findVisibleCardByRef(args.entity, eff.observer, eff.role);
-        if (card) {
-          const fl = formatLidSummaryLine(session, card, eff.observer, eff.role);
-          if (fl) {
-            textOut = `@RUNE_CONTEXT 1\n${fl.line}`;
-            lidAttachment = fl.lid;
-          }
+      if (action === 'lookup' && resolvedLookupCard) {
+        const fl = formatLidSummaryLine(session, resolvedLookupCard, eff.observer, eff.role);
+        if (fl) {
+          textOut = `@RUNE_CONTEXT 1\n${fl.line}`;
+          lidAttachment = fl.lid;
         }
       }
 
@@ -1889,9 +1936,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!summary) {
           return makeToolResult('Missing "summary" for episodic note.', { ok: false, error: 'missing_summary' }, true);
         }
-        const subj = args.focalEntity
-          ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)?.nuid
-          : undefined;
+        let subj: string | undefined;
+        if (args.focalEntity) {
+          const subjRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
+          if (isRefAmbiguous(subjRes)) {
+            return formatRefErrorToolResult(subjRes, args.focalEntity, { action: 'note' });
+          }
+          subj = subjRes.ok ? subjRes.card.nuid : undefined;
+        }
         const recorded = dispatcher.memory_note(
           { worldId, observer: eff.observer, role: eff.role, actor: `mcp:${eff.observer}` },
           { summary, subjectNuid: subj, salience: args.salience ?? 700 },
@@ -1971,9 +2023,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const maskVisible = (raw: CoreCardRecord | null | undefined) =>
         applyHeimdallRoleMask(world, raw, eff.observer, eff.role);
 
-      const focalRaw = askedFocal
-        ? session.findVisibleCardByRef(askedFocal, eff.observer, eff.role)
-        : null;
+      let focalRaw: CoreCardRecord | null = null;
+      if (askedFocal) {
+        const focalRes = session.resolveVisibleCardRefDetailed(askedFocal, eff.observer, eff.role);
+        if (isRefAmbiguous(focalRes)) {
+          return formatRefErrorToolResult(focalRes, askedFocal, { action: args.action });
+        }
+        focalRaw = focalRes.ok ? focalRes.card : null;
+      }
       const focalMasked = focalRaw ? maskVisible(focalRaw) : null;
       const focalByName = focalMasked?.card ?? null;
       const question = askedQuery || (!focalByName && askedFocal.includes(' ') ? askedFocal : '');
@@ -3100,9 +3157,28 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'upsert_card') {
-        const existing =
-          (args.nuid ? world.cards.get(args.nuid) : null) ??
-          (args.title ? session.findVisibleCardByRef(args.title, eff.observer, eff.role) : null);
+        let existing: CoreCardRecord | null = null;
+        if (args.nuid) {
+          const nuidRes = session.resolveVisibleCardRefDetailed(args.nuid, eff.observer, eff.role);
+          if (isRefAmbiguous(nuidRes)) {
+            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+          }
+          if (nuidRes.ok) {
+            existing = nuidRes.card;
+          } else if (isRefFailure(nuidRes) && world.cards.has(args.nuid.trim())) {
+            // Card exists in world but is inaccessible/sealed/cold-storage to this observer — fail closed.
+            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+          }
+        }
+        if (!existing && args.title) {
+          const titleRes = session.resolveVisibleCardRefDetailed(args.title, eff.observer, eff.role);
+          if (isRefAmbiguous(titleRes)) {
+            return formatRefErrorToolResult(titleRes, args.title, { action: 'upsert_card' });
+          }
+          if (titleRes.ok) {
+            existing = titleRes.card;
+          }
+        }
         const title = String(args.title ?? existing?.title ?? '').trim();
         if (!title) {
           return makeToolResult('Missing "title" for upsert_card.', { ok: false, error: 'missing_title' }, true);
@@ -3291,15 +3367,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'link') {
         const srcRef = String(args.title ?? args.nuid ?? '').trim();
         const tgtRef = String(args.targetEntity ?? '').trim();
-        const src = session.findVisibleCardByRef(srcRef, eff.observer, eff.role);
-        const tgt = session.findVisibleCardByRef(tgtRef, eff.observer, eff.role);
-        if (!src || !tgt) {
-          return makeToolResult(
-            `Cannot link "${srcRef}" -> "${tgtRef}": both cards must exist and be visible.`,
-            { ok: false, error: 'endpoint_not_found' },
-            true,
-          );
+        const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
+        if (isRefFailure(srcRes)) {
+          return formatRefErrorToolResult(srcRes, srcRef, { action: 'link', error: 'endpoint_not_found' });
         }
+        const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
+        if (isRefFailure(tgtRes)) {
+          return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'link', error: 'endpoint_not_found' });
+        }
+        const src = srcRes.card;
+        const tgt = tgtRes.card;
         const rel = String(args.relation ?? 'related_to')
           .trim()
           .toLowerCase()
@@ -3385,15 +3462,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               true,
             );
           }
-          const src = session.findVisibleCardByRef(srcRef, eff.observer, eff.role);
-          const tgt = session.findVisibleCardByRef(tgtRef, eff.observer, eff.role);
-          if (!src || !tgt) {
-            return makeToolResult(
-              `Cannot unlink "${srcRef}" -> "${tgtRef}": both cards must exist and be visible.`,
-              { ok: false, action: 'unlink', error: 'endpoint_not_found' },
-              true,
-            );
+          const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
+          if (isRefFailure(srcRes)) {
+            return formatRefErrorToolResult(srcRes, srcRef, { action: 'unlink', error: 'endpoint_not_found' });
           }
+          const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
+          if (isRefFailure(tgtRes)) {
+            return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'unlink', error: 'endpoint_not_found' });
+          }
+          const src = srcRes.card;
+          const tgt = tgtRes.card;
           const relFilter = args.relation
             ? String(args.relation).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_')
             : null;
@@ -3447,8 +3525,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'set_boundary') {
         const ref = String(args.nuid ?? args.title ?? '').trim();
-        const card = session.findVisibleCardByRef(ref, eff.observer, eff.role);
-        if (!card || !args.boundaryState) {
+        const cardRes = session.resolveVisibleCardRefDetailed(ref, eff.observer, eff.role);
+        if (isRefFailure(cardRes)) {
+          return formatRefErrorToolResult(cardRes, ref, {
+            action: 'set_boundary',
+            error: 'invalid_boundary_target',
+          });
+        }
+        const card = cardRes.card;
+        if (!args.boundaryState) {
           return makeToolResult('Provide visible card ("nuid" or "title") and "boundaryState".', { ok: false, error: 'invalid_boundary_target' }, true);
         }
         const raw = world.cards.get(card.nuid)!;
@@ -4131,14 +4216,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           role: eff.role,
           actingForCreator: eff.actingForCreator,
         });
+        const visibleByNuid = new Map<string, CoreCardRecord>();
+        for (const vc of visibleCards) visibleByNuid.set(vc.nuid, vc);
+        let refAmbiguityResult: McpToolResult | null = null;
         const resolveGraphNodeRef = (ref: string): string => {
           const clean = ref.trim();
           if (!clean) return clean;
-          const byId = visibleCards.find((c) => c.nuid === clean);
-          if (byId) return byId.nuid;
-          const low = clean.toLowerCase();
-          const byTitle = visibleCards.find((c) => c.title.trim().toLowerCase() === low);
-          return byTitle ? byTitle.nuid : clean;
+          const res = session.resolveVisibleCardRefDetailed(clean, eff.observer, eff.role);
+          if (res.ok) return res.card.nuid;
+          if (isRefAmbiguous(res) && !refAmbiguityResult) {
+            refAmbiguityResult = formatRefErrorToolResult(res, clean, { action: 'query' });
+          }
+          return clean;
         };
         const graphQuery = parseLoreScriptQueryDirective(src);
         if (graphQuery) {
@@ -4148,16 +4237,17 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               : graphQuery.op === 'bfs'
                 ? { ...graphQuery, start: resolveGraphNodeRef(graphQuery.start) }
                 : { ...graphQuery, from: resolveGraphNodeRef(graphQuery.from), to: resolveGraphNodeRef(graphQuery.to) };
+          if (refAmbiguityResult) return refAmbiguityResult;
           const visibleLinks = eff.actingForCreator ? world.links : world.links.filter((l) => !l.isSecret);
           const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, visibleLinks);
           const res = executeLoreGraphQuery(dgi, resolvedQuery);
           const resolveTitle = (nuid: string): string => {
-            const c = world.cards.get(nuid);
+            const c = visibleByNuid.get(nuid);
             return c ? `${c.title} (${nuid})` : nuid;
           };
           const edgeLines = res.proofEdges
             .slice(0, 40)
-            .map((e) => `  [[${world.cards.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${world.cards.get(e.target)?.title ?? e.target}]]`);
+            .map((e) => `  [[${visibleByNuid.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${visibleByNuid.get(e.target)?.title ?? e.target}]]`);
           const answerLines = res.answerNodes.slice(0, 40).map((id) => `- ${resolveTitle(id)}`);
           const overflow =
             res.answerNodes.length > 40 ? `\n// (+${res.answerNodes.length - 40} more nodes)` : '';
@@ -4174,7 +4264,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               directive: resolvedQuery,
               resolvedAnswers: res.answerNodes.slice(0, 100).map((id) => ({
                 nuid: id,
-                title: world.cards.get(id)?.title ?? id,
+                title: visibleByNuid.get(id)?.title ?? id,
               })),
               result: res,
             },
@@ -4183,6 +4273,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const lidDir = parseCognitiveLidQueryDirective(src);
         if (lidDir && lidDir.op === 'children') {
           const targetNuid = resolveGraphNodeRef(lidDir.target);
+          if (refAmbiguityResult) return refAmbiguityResult;
           const visibleSet = new Set(visibleCards.map((c) => c.nuid));
           const childNuids: string[] = [];
           const proofEdges: Array<{ source: string; relation: string; target: string }> = [];
@@ -4206,13 +4297,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             }
           }
           const resolveTitle = (nuid: string): string => {
-            const c = world.cards.get(nuid);
+            const c = visibleByNuid.get(nuid);
             return c ? `${c.title} (${nuid})` : nuid;
           };
           const answerLines = childNuids.slice(0, 40).map((id) => `- ${resolveTitle(id)}`);
           const edgeLines = proofEdges
             .slice(0, 40)
-            .map((e) => `  [[${world.cards.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${world.cards.get(e.target)?.title ?? e.target}]]`);
+            .map((e) => `  [[${visibleByNuid.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${visibleByNuid.get(e.target)?.title ?? e.target}]]`);
           return makeToolResult(
             [
               `@RUNE_CONTEXT 1\n// @QUERY(children) -> ${childNuids.length} node(s), ${proofEdges.length} proof edge(s)`,
@@ -4225,7 +4316,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               directive: { ...lidDir, target: targetNuid },
               resolvedAnswers: childNuids.slice(0, 100).map((id) => ({
                 nuid: id,
-                title: world.cards.get(id)?.title ?? id,
+                title: visibleByNuid.get(id)?.title ?? id,
               })),
               result: { answerNodes: childNuids, proofEdges },
             },
@@ -4645,7 +4736,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
         if (args.action === 'task_create') {
           const goal = String(args.goal ?? 'Synthesize vault frontier').trim();
-          const scopeBoxes = Array.isArray(args.scopeBoxes) ? args.scopeBoxes.filter((id) => world.cards.has(id)) : [];
+          const scopeBoxes: string[] = [];
+          if (Array.isArray(args.scopeBoxes)) {
+            for (const rawBoxRef of args.scopeBoxes) {
+              const boxRes = session.resolveVisibleCardRefDetailed(rawBoxRef, eff.observer, eff.role);
+              if (isRefAmbiguous(boxRes)) {
+                return formatRefErrorToolResult(boxRes, rawBoxRef, { action: 'task_create' });
+              }
+              if (boxRes.ok) scopeBoxes.push(boxRes.card.nuid);
+            }
+          }
           const scopeDocs = Array.isArray(args.scopeDocs) ? args.scopeDocs : [];
           const hasExplicitScope = scopeBoxes.length > 0 || scopeDocs.length > 0;
           const taskMode = classifyTaskMode(goal, args.mode, hasExplicitScope);
@@ -4757,9 +4857,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           );
         }
 
-        const taskCard = args.taskNuid
-          ? world.cards.get(args.taskNuid)
-          : [...world.cards.values()].find((c) => isTaskCardRecord(c));
+        let taskCard: CoreCardRecord | undefined;
+        if (args.taskNuid) {
+          const taskRes = session.resolveVisibleCardRefDetailed(args.taskNuid, eff.observer, eff.role);
+          if (isRefFailure(taskRes)) {
+            return formatRefErrorToolResult(taskRes, args.taskNuid, {
+              action: 'task_step',
+              error: 'task_not_found',
+            });
+          }
+          taskCard = taskRes.card;
+        } else {
+          taskCard = [...world.cards.values()].find((c) => isTaskCardRecord(c));
+        }
         if (!taskCard || !isTaskCardRecord(taskCard)) {
           return makeToolResult('No active Norn task card found to step.', { ok: false, error: 'task_not_found' }, true);
         }
@@ -4800,8 +4910,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         );
       }
 
+      let focalFromArg: CoreCardRecord | null = null;
+      if (args.focalEntity) {
+        const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
+        if (isRefAmbiguous(focalRes)) {
+          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        }
+        focalFromArg = focalRes.ok ? focalRes.card : null;
+      }
       const focal =
-        (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
+        focalFromArg ??
         engine.queries.card
           .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
@@ -4929,6 +5047,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const goalText = String(args.goal ?? args.focalEntity ?? 'Evaluate leading hypotheses across visible vault').trim();
         const maxScope = args.maxScopeCards ?? 120;
 
+        let tournamentFocalNuid: string | undefined;
+        if (args.focalEntity) {
+          const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
+          if (isRefAmbiguous(focalRes)) {
+            return formatRefErrorToolResult(focalRes, args.focalEntity, { action: 'tournament' });
+          }
+          if (focalRes.ok) tournamentFocalNuid = focalRes.card.nuid;
+        }
+        const resolvedCandidateTargets = new Map<number, CoreCardRecord>();
+        for (let i = 0; i < (args.candidateWrites ?? []).length; i += 1) {
+          const cw = args.candidateWrites![i];
+          if (!cw.targetNuid) continue;
+          const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
+          if (isRefAmbiguous(tRes)) {
+            return formatRefErrorToolResult(tRes, cw.targetNuid, { action: 'tournament' });
+          }
+          if (tRes.ok) resolvedCandidateTargets.set(i, tRes.card);
+        }
+
         const runTournamentTask = () => {
           let scopedCardNuids: string[] | undefined;
           if (world.cards.size > 200 || args.maxScopeCards !== undefined) {
@@ -4955,12 +5092,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
 
           const fallbackSourceNuid =
-            (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role)?.nuid : undefined) ??
+            tournamentFocalNuid ??
             scopedCardNuids?.[0] ??
             engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator }).find((c) => c.nuid !== ROOT_ANCHOR_NUID)?.nuid;
-          const extraCandidates = (args.candidateWrites ?? []).flatMap((cw) => {
+          const extraCandidates = (args.candidateWrites ?? []).flatMap((cw, idx) => {
             const targetCard = cw.targetNuid
-              ? session.findVisibleCardByRef(cw.targetNuid, eff.observer, eff.role)
+              ? (resolvedCandidateTargets.get(idx) ?? null)
               : fallbackSourceNuid
                 ? session.findVisibleCardByRef(fallbackSourceNuid, eff.observer, eff.role)
                 : null;
@@ -5040,8 +5177,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(syncRes.text, syncRes.data);
       }
 
+      let valkFocalFromArg: CoreCardRecord | null = null;
+      if (args.focalEntity) {
+        const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
+        if (isRefAmbiguous(focalRes)) {
+          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        }
+        valkFocalFromArg = focalRes.ok ? focalRes.card : null;
+      }
       const focal =
-        (args.focalEntity ? session.findVisibleCardByRef(args.focalEntity, eff.observer, eff.role) : null) ??
+        valkFocalFromArg ??
         engine.queries.card
           .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .find((c) => c.nuid !== ROOT_ANCHOR_NUID);
@@ -5079,6 +5224,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         );
       }
 
+      const resolvedBranchTargets: string[] = [];
+      for (const cw of args.candidateWrites) {
+        if (!cw.targetNuid) {
+          resolvedBranchTargets.push(focal.nuid);
+          continue;
+        }
+        const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
+        if (isRefFailure(tRes)) {
+          return formatRefErrorToolResult(tRes, cw.targetNuid, { action: args.action });
+        }
+        resolvedBranchTargets.push(tRes.card.nuid);
+      }
+
       const strategies: SubAgentStrategy[] = args.candidateWrites.map((cw, idx) => ({
         branchId: `valk-br-${idx + 1}`,
         name: cw.branchName,
@@ -5089,7 +5247,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         facts: {},
         candidateWrites: [
           {
-            targetNuid: cw.targetNuid ?? focal.nuid,
+            targetNuid: resolvedBranchTargets[idx],
             ...(cw.title ? { title: cw.title } : {}),
             ...(cw.fields ? { fields: cw.fields } : {}),
           },

@@ -21,6 +21,7 @@ export function listOdinMcpPrompts(): readonly McpPromptDefinition[] {
               text: [
                 `Ground your reasoning on "${args.topic ?? 'the current topic'}" using Odin MCP:`,
                 '1. Call `odin_huginn` (`action: "search"` or `"lid"`) to inspect 5-pillar Lids first without dumping raw Box prose.',
+                '   Pass human titles, symbols, `file::symbol`, aliases, or repo-relative file paths directly (NUIDs are optional — Odin returns `ambiguous_ref` with top-5 candidates if tied).',
                 '2. Call `odin_muninn` (`action: "context"`, `maxTokens: 1200`) on the best focal card to compile a `@RUNE_CONTEXT 1` horizon.',
                 '3. Only call `odin_huginn` (`action: "open"`) on specific cards whose full Box prose/Rune is strictly required, and preserve every `[TBD]` unknown honestly.',
               ].join('\n'),
@@ -46,7 +47,7 @@ export function listOdinMcpPrompts(): readonly McpPromptDefinition[] {
                 `Investigate "${args.question ?? 'the root cause'}" with minimum context waste:`,
                 '1. Run `odin_solver` (`action: "next_best_clue"`, `queryTarget`) or `bayes_voi` to compute the highest-information clue before opening random boxes.',
                 '2. Check constraints deterministically via `odin_solver` (`action: "csp_solve"`).',
-                '3. Report proven facts vs remaining `[TBD]` gaps with cited NUIDs.',
+                '3. Report proven facts vs remaining `[TBD]` gaps with cited human titles or NUIDs.',
               ].join('\n'),
             },
           },

@@ -1,0 +1,407 @@
+// @target: /packages/mcp/src/refResolver.ts | @lang: typescript | @theory: Deterministic Human-First Entity Resolution & Heimdall Pre-Filtering
+// @intent: Resolve human-first card references (NUID, NUID alias, repo-relative file_path, exact title, symbol, alias, ASCII-folded, sub_anchor file::symbol, and path/qualified suffix) strictly over Heimdall-visible, non-cold-storage cards with fail-closed ambiguous_ref reporting.
+
+import {
+  buildEpistemicWorldIndex,
+  compareCodeUnit,
+  filterCardForObserver,
+  isColdStorageCard,
+  type CoreCardRecord,
+  type CoreWorldState,
+  type EpistemicWorldIndex,
+  type ReadObserverContext,
+} from '@workspace/core';
+import type { McpToolResult } from './protocol';
+
+export type RefMatchTier =
+  | 'nuid'
+  | 'nuid_alias'
+  | 'file_path'
+  | 'title_exact'
+  | 'symbol_exact'
+  | 'alias_exact'
+  | 'folded_exact'
+  | 'sub_anchor'
+  | 'suffix';
+
+export interface RefCandidateSummary {
+  readonly nuid: string;
+  readonly title: string;
+  readonly sig: string;
+  readonly filePath?: string;
+  readonly matchedBy: RefMatchTier;
+}
+
+export interface RefResolutionOk {
+  readonly ok: true;
+  readonly card: CoreCardRecord;
+  readonly matchedBy: RefMatchTier;
+}
+
+export interface RefResolutionNotFound {
+  readonly ok: false;
+  readonly error: 'not_found_or_inaccessible';
+}
+
+export interface RefResolutionAmbiguous {
+  readonly ok: false;
+  readonly error: 'ambiguous_ref';
+  readonly candidates: readonly RefCandidateSummary[];
+}
+
+export type RefResolutionFailure = RefResolutionNotFound | RefResolutionAmbiguous;
+export type RefResolutionResult = RefResolutionOk | RefResolutionFailure;
+
+export function isRefFailure(res: RefResolutionResult): res is RefResolutionFailure {
+  return !res.ok;
+}
+
+export function isRefAmbiguous(res: RefResolutionResult): res is RefResolutionAmbiguous {
+  return !res.ok && (res as RefResolutionFailure).error === 'ambiguous_ref';
+}
+
+export interface ResolveVisibleCardRefOptions {
+  readonly epistemicIndex?: EpistemicWorldIndex;
+  readonly maxCandidates?: number;
+  /** Defaults to false for non-creators; creators always see cold-storage cards. */
+  readonly includeColdStorage?: boolean;
+}
+
+/** Pure ASCII lowercase folding — immune to locale-specific rules (e.g. Turkish tr_TR I -> dotless i). */
+export function toAsciiLower(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    out += ch >= 65 && ch <= 90 ? String.fromCharCode(ch + 32) : input[i];
+  }
+  return out;
+}
+
+/** Normalize repository-relative paths (`\` -> `/`, strip leading `./` and leading `/`). */
+export function normalizeRepoPath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  while (s.startsWith('/')) s = s.slice(1);
+  return s;
+}
+
+function readCardAliases(card: CoreCardRecord): string[] {
+  const raw = card.fields?.aliases ?? card.fields?.cpt_synonyms;
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const item of raw) {
+      const s = String(item ?? '').trim();
+      if (s) out.push(s);
+    }
+    return out;
+  }
+  if (typeof raw === 'string' && raw.length > 0) {
+    return raw
+      .split(/[|,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function readCardFilePath(card: CoreCardRecord): string {
+  const fp = card.fields?.file_path;
+  if (typeof fp === 'string' && fp.trim()) return fp.trim();
+  const sf = card.fields?.source_file;
+  if (typeof sf === 'string' && sf.trim()) return sf.trim();
+  return '';
+}
+
+function readCardSymbolNames(card: CoreCardRecord): string[] {
+  const out: string[] = [];
+  const sym = card.fields?.symbol_name;
+  if (typeof sym === 'string' && sym.trim()) out.push(sym.trim());
+  const qname = card.fields?.qualified_name;
+  if (typeof qname === 'string' && qname.trim()) out.push(qname.trim());
+  return out;
+}
+
+function splitSubAnchor(trimmed: string): { lhs: string; rhs: string } | null {
+  const doubleColon = trimmed.lastIndexOf('::');
+  if (doubleColon > 0 && doubleColon + 2 < trimmed.length) {
+    const lhs = trimmed.slice(0, doubleColon).trim();
+    const rhs = trimmed.slice(doubleColon + 2).trim();
+    if (lhs && rhs) return { lhs, rhs };
+  }
+  const singleColon = trimmed.lastIndexOf(':');
+  // Avoid splitting Windows drive prefixes like "C:\foo" or "C:/foo".
+  if (singleColon > 1 && singleColon + 1 < trimmed.length) {
+    const nextCh = trimmed[singleColon + 1];
+    if (nextCh !== '/' && nextCh !== '\\') {
+      const lhs = trimmed.slice(0, singleColon).trim();
+      const rhs = trimmed.slice(singleColon + 1).trim();
+      if (lhs && rhs) return { lhs, rhs };
+    }
+  }
+  return null;
+}
+
+function pushUnique(map: Map<string, CoreCardRecord>, card: CoreCardRecord): void {
+  if (!map.has(card.nuid)) {
+    map.set(card.nuid, card);
+  }
+}
+
+function toCandidateSummary(card: CoreCardRecord, matchedBy: RefMatchTier): RefCandidateSummary {
+  const fp = readCardFilePath(card);
+  return {
+    nuid: card.nuid,
+    title: card.title,
+    sig: String(card.sig || card.type || 'CPT').trim().toUpperCase(),
+    ...(fp ? { filePath: normalizeRepoPath(fp) } : {}),
+    matchedBy,
+  };
+}
+
+function finalizeTier(
+  bucket: Map<string, CoreCardRecord>,
+  matchedBy: RefMatchTier,
+  maxCandidates: number,
+): RefResolutionResult | null {
+  if (bucket.size === 0) return null;
+  if (bucket.size === 1) {
+    const only = bucket.values().next().value as CoreCardRecord;
+    return { ok: true, card: only, matchedBy };
+  }
+  const sorted = Array.from(bucket.values()).sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+  return {
+    ok: false,
+    error: 'ambiguous_ref',
+    candidates: sorted.slice(0, maxCandidates).map((c) => toCandidateSummary(c, matchedBy)),
+  };
+}
+
+/**
+ * Resolve a caller-supplied card reference strictly over Heimdall-visible cards.
+ *
+ * Pre-filter invariant: every candidate must pass `filterCardForObserver(..., epIdx)`
+ * and (for non-creators unless `includeColdStorage`) `!isColdStorageCard(card)` BEFORE
+ * entering any tier bucket, so sealed or cold cards can never shadow visible cards or
+ * leak into `ambiguous_ref` candidate lists.
+ */
+export function resolveVisibleCardRef(
+  world: CoreWorldState,
+  rawRef: string,
+  obsCtx: ReadObserverContext,
+  options: ResolveVisibleCardRefOptions = {},
+): RefResolutionResult {
+  const trimmed = String(rawRef ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'not_found_or_inaccessible' };
+  }
+
+  const maxCandidates = Math.max(1, Math.min(20, options.maxCandidates ?? 5));
+  const includeCold = obsCtx.role === 'creator' || Boolean(options.includeColdStorage);
+  let cachedEpIdx: EpistemicWorldIndex | undefined = options.epistemicIndex;
+  const getEpIdx = (): EpistemicWorldIndex => {
+    if (!cachedEpIdx) cachedEpIdx = buildEpistemicWorldIndex(world);
+    return cachedEpIdx;
+  };
+
+  const visibleOrNull = (raw: CoreCardRecord | undefined): CoreCardRecord | null => {
+    if (!raw || raw.deleted) return null;
+    if (!includeCold && isColdStorageCard(raw)) return null;
+    return filterCardForObserver(world, raw, obsCtx, getEpIdx());
+  };
+
+  // Tier 1: Exact NUID and world.nuidAliases (preserving exact internal identity lookups).
+  const direct = visibleOrNull(world.cards.get(trimmed));
+  if (direct) {
+    return { ok: true, card: direct, matchedBy: 'nuid' };
+  }
+  const aliasRec = world.nuidAliases.get(trimmed);
+  if (aliasRec) {
+    const aliasTarget = visibleOrNull(world.cards.get(aliasRec.targetNuid));
+    if (aliasTarget) {
+      return { ok: true, card: aliasTarget, matchedBy: 'nuid_alias' };
+    }
+  }
+
+  // Prepare normalized needles once for single-pass tier bucketing.
+  const normPathNeedle = normalizeRepoPath(trimmed);
+  const normPathFold = toAsciiLower(normPathNeedle);
+  const foldedNeedle = toAsciiLower(trimmed);
+  const subAnchor = splitSubAnchor(trimmed);
+  const subLhsPathFold = subAnchor ? toAsciiLower(normalizeRepoPath(subAnchor.lhs)) : '';
+  const subLhsFold = subAnchor ? toAsciiLower(subAnchor.lhs) : '';
+  const subRhsFold = subAnchor ? toAsciiLower(subAnchor.rhs) : '';
+  const allowSuffix = normPathFold.length >= 2;
+  const allowQualifiedSuffix = allowSuffix && !normPathFold.includes('/');
+
+  const fileCardPathBucket = new Map<string, CoreCardRecord>();
+  const symbolFilePathBucket = new Map<string, CoreCardRecord>();
+  const titleExactBucket = new Map<string, CoreCardRecord>();
+  const symbolExactBucket = new Map<string, CoreCardRecord>();
+  const aliasExactBucket = new Map<string, CoreCardRecord>();
+  const foldedFileCardPathBucket = new Map<string, CoreCardRecord>();
+  const foldedExactBucket = new Map<string, CoreCardRecord>();
+  const subAnchorBucket = new Map<string, CoreCardRecord>();
+  const fileCardSuffixBucket = new Map<string, CoreCardRecord>();
+  const suffixBucket = new Map<string, CoreCardRecord>();
+
+  for (const raw of world.cards.values()) {
+    if (!raw || raw.deleted) continue;
+
+    const rawFilePath = readCardFilePath(raw);
+    const normFilePath = rawFilePath ? normalizeRepoPath(rawFilePath) : '';
+    const normFilePathFold = normFilePath ? toAsciiLower(normFilePath) : '';
+    const titleTrim = typeof raw.title === 'string' ? raw.title.trim() : '';
+    const titleFold = toAsciiLower(titleTrim);
+    const symbols = readCardSymbolNames(raw);
+    const isFileLevel = symbols.length === 0;
+    const aliases = readCardAliases(raw);
+
+    let matchedTier: RefMatchTier | null = null;
+    let foldedFilePathHit = false;
+    let pathSuffixHit = false;
+
+    if (normFilePath && normFilePath === normPathNeedle) {
+      matchedTier = 'file_path';
+    } else if (titleTrim === trimmed) {
+      matchedTier = 'title_exact';
+    } else if (symbols.some((s) => s === trimmed)) {
+      matchedTier = 'symbol_exact';
+    } else if (aliases.some((a) => a === trimmed)) {
+      matchedTier = 'alias_exact';
+    } else if (normFilePathFold && normFilePathFold === normPathFold) {
+      matchedTier = 'folded_exact';
+      foldedFilePathHit = true;
+    } else if (
+      titleFold === foldedNeedle ||
+      symbols.some((s) => toAsciiLower(s) === foldedNeedle) ||
+      aliases.some((a) => toAsciiLower(a) === foldedNeedle)
+    ) {
+      matchedTier = 'folded_exact';
+    } else if (subAnchor) {
+      const sourceDocFold =
+        typeof raw.fields?.source_doc === 'string'
+          ? toAsciiLower(normalizeRepoPath(raw.fields.source_doc))
+          : '';
+      const lhsMatches =
+        (normFilePathFold &&
+          (normFilePathFold === subLhsPathFold || normFilePathFold.endsWith(`/${subLhsPathFold}`))) ||
+        titleFold === subLhsFold ||
+        (sourceDocFold && sourceDocFold === subLhsPathFold) ||
+        symbols.some((s) => {
+          const sf = toAsciiLower(s);
+          return sf.startsWith(`${subLhsFold}::`) || sf.startsWith(`${subLhsFold}.`);
+        });
+      if (lhsMatches) {
+        const rhsMatches =
+          titleFold === subRhsFold ||
+          symbols.some((s) => {
+            const sf = toAsciiLower(s);
+            return sf === subRhsFold || sf.endsWith(`::${subRhsFold}`) || sf.endsWith(`.${subRhsFold}`);
+          }) ||
+          aliases.some((a) => toAsciiLower(a) === subRhsFold);
+        if (rhsMatches) {
+          matchedTier = 'sub_anchor';
+        }
+      }
+    }
+
+    if (!matchedTier && allowSuffix) {
+      pathSuffixHit =
+        Boolean(normFilePathFold) && normFilePathFold.endsWith(`/${normPathFold}`);
+      const qualSuffixMatch =
+        allowQualifiedSuffix &&
+        (titleFold.endsWith(`::${normPathFold}`) ||
+          titleFold.endsWith(`.${normPathFold}`) ||
+          symbols.some((s) => {
+            const sf = toAsciiLower(s);
+            return sf.endsWith(`::${normPathFold}`) || sf.endsWith(`.${normPathFold}`);
+          }));
+      if (pathSuffixHit || qualSuffixMatch) {
+        matchedTier = 'suffix';
+      }
+    }
+
+    if (!matchedTier) continue;
+
+    // Pre-filter gate: sealed, unauthorized, or non-creator cold-storage cards NEVER enter buckets.
+    const vis = visibleOrNull(raw);
+    if (!vis) continue;
+
+    if (matchedTier === 'file_path') {
+      pushUnique(isFileLevel ? fileCardPathBucket : symbolFilePathBucket, vis);
+    } else if (matchedTier === 'title_exact') pushUnique(titleExactBucket, vis);
+    else if (matchedTier === 'symbol_exact') pushUnique(symbolExactBucket, vis);
+    else if (matchedTier === 'alias_exact') pushUnique(aliasExactBucket, vis);
+    else if (matchedTier === 'folded_exact') {
+      pushUnique(foldedFilePathHit && isFileLevel ? foldedFileCardPathBucket : foldedExactBucket, vis);
+    } else if (matchedTier === 'sub_anchor') pushUnique(subAnchorBucket, vis);
+    else if (matchedTier === 'suffix') {
+      pushUnique(pathSuffixHit && isFileLevel ? fileCardSuffixBucket : suffixBucket, vis);
+    }
+  }
+
+  return (
+    finalizeTier(fileCardPathBucket, 'file_path', maxCandidates) ??
+    finalizeTier(symbolFilePathBucket, 'file_path', maxCandidates) ??
+    finalizeTier(titleExactBucket, 'title_exact', maxCandidates) ??
+    finalizeTier(symbolExactBucket, 'symbol_exact', maxCandidates) ??
+    finalizeTier(aliasExactBucket, 'alias_exact', maxCandidates) ??
+    finalizeTier(foldedFileCardPathBucket, 'folded_exact', maxCandidates) ??
+    finalizeTier(foldedExactBucket, 'folded_exact', maxCandidates) ??
+    finalizeTier(subAnchorBucket, 'sub_anchor', maxCandidates) ??
+    finalizeTier(fileCardSuffixBucket, 'suffix', maxCandidates) ??
+    finalizeTier(suffixBucket, 'suffix', maxCandidates) ?? {
+      ok: false,
+      error: 'not_found_or_inaccessible',
+    }
+  );
+}
+
+/**
+ * Format a failed `RefResolutionResult` into an MCP tool result.
+ * Opaque misses never reveal whether a sealed or cold-storage card exists.
+ */
+export function formatRefErrorToolResult(
+  res: RefResolutionFailure,
+  rawRef: string,
+  extra: Record<string, unknown> = {},
+): McpToolResult {
+  if (res.error === 'ambiguous_ref') {
+    const lines = res.candidates.map((c, idx) => {
+      const loc = c.filePath ? ` file=${c.filePath}` : '';
+      return `  ${idx + 1}. "${c.title}" (${c.nuid}) [${c.sig}]${loc} match=${c.matchedBy}`;
+    });
+    const text = [
+      `[Heimdall / RefResolver] Ambiguous reference "${rawRef}" matched multiple visible cards. Re-call with an explicit NUID or file::symbol:`,
+      ...lines,
+    ].join('\n');
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: {
+        ...extra,
+        ok: false,
+        error: 'ambiguous_ref',
+        ref: rawRef,
+        candidates: res.candidates,
+      },
+      isError: true,
+    };
+  }
+
+  const opaqueError = typeof extra.error === 'string' ? extra.error : 'not_found_or_inaccessible';
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `[Heimdall / RefResolver] Card "${rawRef}" not found or inaccessible.`,
+      },
+    ],
+    structuredContent: {
+      ...extra,
+      ok: false,
+      error: opaqueError,
+      ref: rawRef,
+    },
+    isError: true,
+  };
+}

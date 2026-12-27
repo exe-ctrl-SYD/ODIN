@@ -65,6 +65,11 @@ import { LocalSemanticIndex } from '@workspace/linguistics';
 import { OdinInwardCrucible } from './crucible';
 import { OdinMcpJobManager } from './jobManager';
 import {
+  resolveVisibleCardRef,
+  type RefResolutionResult,
+  type ResolveVisibleCardRefOptions,
+} from './refResolver';
+import {
   acquireWorkspaceLockfile,
   createSecurityConfigFromEnv,
   type McpSecurityConfig,
@@ -116,6 +121,12 @@ export interface OdinMcpSession {
   switchWorkspace(workspaceId: string): FractalWorkspaceManifest;
   allocateNextNuid(title: string, sig?: string): string;
   findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null;
+  resolveVisibleCardRefDetailed(
+    ref: string,
+    observer: string,
+    role: ObserverRole,
+    options?: ResolveVisibleCardRefOptions,
+  ): RefResolutionResult;
   readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
   extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
@@ -475,40 +486,24 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     saveWorkspaceManifest(wsPaths.manifestPath, manifest);
   }
 
-  function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
-    const trimmed = String(ref ?? '').trim();
-    if (!trimmed) return null;
+  function resolveVisibleCardRefDetailed(
+    ref: string,
+    observer: string,
+    role: ObserverRole,
+    options?: ResolveVisibleCardRefOptions,
+  ): RefResolutionResult {
     const world = engine.store.getWorld('default');
-    const obsCtx = { observer, role, actingForCreator: role === 'creator' };
-    const direct = world.cards.get(trimmed);
-    if (direct && !direct.deleted) {
-      return filterCardForObserver(world, direct, obsCtx);
-    }
-    const aliasRec = world.nuidAliases.get(trimmed);
-    if (aliasRec) {
-      const target = world.cards.get(aliasRec.targetNuid);
-      if (target && !target.deleted) {
-        return filterCardForObserver(world, target, obsCtx);
-      }
-    }
-    const low = trimmed.toLowerCase();
-    for (const c of world.cards.values()) {
-      if (!c || c.deleted) continue;
-      if (c.title.trim().toLowerCase() === low) {
-        return filterCardForObserver(world, c, obsCtx);
-      }
-      const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
-      if (Array.isArray(rawAliases) && rawAliases.some((a) => String(a).trim().toLowerCase() === low)) {
-        return filterCardForObserver(world, c, obsCtx);
-      }
-      if (
-        typeof rawAliases === 'string' &&
-        rawAliases.split(',').some((a) => a.trim().toLowerCase() === low)
-      ) {
-        return filterCardForObserver(world, c, obsCtx);
-      }
-    }
-    return null;
+    return resolveVisibleCardRef(
+      world,
+      ref,
+      { observer, role, actingForCreator: role === 'creator' },
+      options,
+    );
+  }
+
+  function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
+    const res = resolveVisibleCardRefDetailed(ref, observer, role);
+    return res.ok ? res.card : null;
   }
 
   function readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string {
@@ -680,6 +675,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     },
     allocateNextNuid,
     findVisibleCardByRef,
+    resolveVisibleCardRefDetailed,
     readCardBoxContent,
     extractCardLid,
     countVisibleTbds,

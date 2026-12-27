@@ -23,6 +23,7 @@ import {
   OdinMcpJobManager,
   createOdinMcpServer,
   createSecurityConfigFromEnv,
+  resolveVisibleCardRef,
 } from '../../../../packages/mcp/dist/index.js';
 import { ROOT_ANCHOR_NUID } from '../httpUtils.mjs';
 import {
@@ -347,15 +348,23 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       const resolvedSig = (sig?.trim() || classifyEntitySig({ title })?.sig || 'CPT').toUpperCase();
       return allocateNextNuid(world, 'ODIN', resolvedSig, title, 'MCP');
     },
+    resolveVisibleCardRefDetailed(ref, observer, role, options) {
+      const world = rt.state.engine.store.getWorld('default');
+      return resolveVisibleCardRef(
+        world,
+        ref,
+        { observer, role, actingForCreator: role === 'creator' },
+        options,
+      );
+    },
     findVisibleCardByRef(ref, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
-      const raw = findCardByRef(world, ref);
-      if (!raw || raw.deleted) return null;
-      return filterCardForObserver(world, raw, {
+      const res = resolveVisibleCardRef(world, ref, {
         observer,
         role,
         actingForCreator: role === 'creator',
       });
+      return res.ok ? res.card : null;
     },
     readCardBoxContent(card, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
