@@ -333,6 +333,24 @@ function predicateMatchesQuery(rel: string, frame: TaskQueryFrame): boolean {
   return false;
 }
 
+function isGenericModuleBlurb(c: CoreCardRecord): boolean {
+  const sig = String(c.sig || c.type || '').trim().toUpperCase();
+  if (sig !== 'MOD') return false;
+  const text = String(c.content ?? '').trim();
+  if (!text.startsWith('Source module ')) return false;
+  return text.includes(' lines).') || text.includes(' lines).\n');
+}
+
+function codeEvidenceBoostMilli(c: CoreCardRecord): number {
+  const sig = String(c.sig || c.type || '').trim().toUpperCase();
+  if (sig === 'DOC' || sig === 'CPT' || sig === 'SEC' || sig === 'CHP') return 80;
+  if (typeof c.fields?.doc_summary === 'string' && c.fields.doc_summary.trim()) return 90;
+  if (typeof c.fields?.intent === 'string' && c.fields.intent.trim()) return 50;
+  if (sig === 'TEC' && typeof c.fields?.signature === 'string' && c.fields.signature.trim()) return 40;
+  if (isGenericModuleBlurb(c)) return -180;
+  return 0;
+}
+
 function isHubCard(c: CoreCardRecord): boolean {
   const sig = String(c.sig ?? '').toUpperCase();
   if (sig === 'REF' || sig === 'SEC' || sig === 'CHP' || sig === 'PRJ' || sig === 'RUNE' || sig === 'TSK') return true;
@@ -659,6 +677,7 @@ export function runHypothesisTournament(
   // Mine prose sentences across scoped Passage & Entity cards (deterministic story order)
   for (let cardIdx = 0; cardIdx < scopedCards.length; cardIdx += 1) {
     const card = scopedCards[cardIdx];
+    if (isGenericModuleBlurb(card)) continue;
     const text = String(card.content ?? '').trim();
     if (!text) continue;
     const voiceKey = resolveCardVoiceKey(card);
@@ -770,7 +789,10 @@ export function runHypothesisTournament(
           storyOrder,
         });
       } else {
-        const w = idfForSentence(sent, matchedVerb, Boolean(subj), Boolean(obj));
+        const w = Math.max(
+          80,
+          Math.min(600, idfForSentence(sent, matchedVerb, Boolean(subj), Boolean(obj)) + codeEvidenceBoostMilli(card)),
+        );
         b.supports.push({
           cardNuid: card.nuid,
           reason: `evidence in "${card.title}": "${sent.slice(0, 140)}"`,
@@ -794,6 +816,7 @@ export function runHypothesisTournament(
     for (let cardIdx = 0; cardIdx < scopedCards.length; cardIdx += 1) {
       const card = scopedCards[cardIdx];
       if (isHubCard(card) || card.deleted || card.boundary?.state === 'sealed' || card.boundary?.state === 'isolated') continue;
+      if (isGenericModuleBlurb(card)) continue;
       const hay = `${card.title} ${String(card.fields?.summary ?? '')} ${String(card.content ?? '').slice(0, 600)}`.toLowerCase();
       const matchedStem = sentenceMatchesQuery(hay, queryFrame);
       if (!matchedStem) continue;
@@ -826,7 +849,7 @@ export function runHypothesisTournament(
         b.supports.push({
           cardNuid: card.nuid,
           reason: `query-term match "${matchedStem}" in "${card.title}"`,
-          weightMilli: 300,
+          weightMilli: Math.max(80, Math.min(600, 300 + codeEvidenceBoostMilli(card))),
           voiceKey,
           polarity: 'yes',
           mode: modeInfo.mode,

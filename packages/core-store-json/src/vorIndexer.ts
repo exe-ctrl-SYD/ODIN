@@ -11,6 +11,9 @@ import {
   compareCodeUnit,
   createEngine,
   defaultPermsForBoundaryState,
+  listPantheonOrganAliases,
+  matchPantheonEntryToModulePaths,
+  PANTHEON_MANIFEST,
   type CoreCardRecord,
   type CoreLinkRecord,
   type LoreEngineInstance,
@@ -118,6 +121,56 @@ const JS_KEYWORDS = new Set([
 
 function normalizeRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function readAliasList(card: CoreCardRecord): string[] {
+  const raw = card.fields?.aliases;
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const item of raw) {
+      const s = String(item ?? '').trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(/[|,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function attachPantheonOrganAliases(cards: CoreCardRecord[]): void {
+  const moduleCards: CoreCardRecord[] = [];
+  const modulePaths: string[] = [];
+  for (const card of cards) {
+    const sig = String(card.sig || card.type || '').trim().toUpperCase();
+    if (sig !== 'MOD') continue;
+    const fp = typeof card.fields?.file_path === 'string' ? normalizeRelPath(card.fields.file_path) : '';
+    if (!fp) continue;
+    moduleCards.push(card);
+    modulePaths.push(fp);
+  }
+  for (const entry of PANTHEON_MANIFEST) {
+    const aliases = listPantheonOrganAliases(entry);
+    if (aliases.length === 0) continue;
+    const hits = matchPantheonEntryToModulePaths(entry, modulePaths);
+    if (hits.length === 0) continue;
+    const hitSet = new Set(hits);
+    for (const card of moduleCards) {
+      const fp = typeof card.fields?.file_path === 'string' ? normalizeRelPath(card.fields.file_path) : '';
+      if (!hitSet.has(fp)) continue;
+      if (!card.fields) card.fields = {};
+      const merged = readAliasList(card);
+      for (const alias of aliases) {
+        if (!merged.includes(alias)) merged.push(alias);
+      }
+      card.fields.aliases = merged;
+      card.fields.pantheon_organ = entry.norseName;
+    }
+  }
 }
 
 function slugToken(raw: string): string {
@@ -1824,6 +1877,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       }
     }
   }
+
+  attachPantheonOrganAliases(cards);
 
   const engine = options.engine ?? createEngine();
   const world = engine.store.getWorld('default');

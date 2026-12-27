@@ -148,6 +148,69 @@ const SPECIALIST_TOOL_NAMES = [
   'odin_crucible',
 ] as const;
 
+const SOURCE_BASELINE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs)$/i;
+const SOURCE_BASELINE_DENY_RE = /(?:^|\/)(?:node_modules|dist|\.git)(?:\/|$)/i;
+
+function isAstIndexedCodeCard(card: CoreCardRecord): boolean {
+  const sig = String(card.sig || card.type || '').trim().toUpperCase();
+  if (sig === 'MOD' || sig === 'TEC') return true;
+  return (card.tags ?? []).includes('ast-ear');
+}
+
+function readCardRepoPath(card: CoreCardRecord): string {
+  const fp = card.fields?.file_path;
+  if (typeof fp === 'string' && fp.trim()) return fp.trim().replace(/\\/g, '/');
+  const sf = card.fields?.source_file;
+  if (typeof sf === 'string' && sf.trim()) return sf.trim().replace(/\\/g, '/');
+  return '';
+}
+
+function tryReadOwningSourceFile(relPath: string): string | null {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm || !SOURCE_BASELINE_EXT_RE.test(norm) || SOURCE_BASELINE_DENY_RE.test(norm)) return null;
+  if (norm.includes('..')) return null;
+  const roots = [process.cwd()];
+  const envRoot = typeof process.env.ODIN_REPO_ROOT === 'string' ? process.env.ODIN_REPO_ROOT.trim() : '';
+  if (envRoot) roots.push(envRoot);
+  for (const root of roots) {
+    const abs = path.resolve(root, norm);
+    const rootAbs = path.resolve(root);
+    if (abs !== rootAbs && !abs.startsWith(rootAbs + path.sep)) continue;
+    try {
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      return fs.readFileSync(abs, 'utf8');
+    } catch {
+      // try next root
+    }
+  }
+  return null;
+}
+
+function resolveOwningSourceFileBaseline(
+  session: OdinMcpSession,
+  world: CoreWorldState,
+  focalCard: CoreCardRecord,
+  observer: string,
+  role: ObserverRole,
+): { text: string; kind: 'owning_source_file' | 'owning_module_cards'; filePath: string } | null {
+  if (!isAstIndexedCodeCard(focalCard)) return null;
+  const filePath = readCardRepoPath(focalCard);
+  if (!filePath) return null;
+  const disk = tryReadOwningSourceFile(filePath);
+  if (disk && disk.trim()) {
+    return { text: disk, kind: 'owning_source_file', filePath };
+  }
+  const parts: string[] = [];
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted) continue;
+    if (readCardRepoPath(card) !== filePath) continue;
+    const body = session.readCardBoxContent(card, observer, role).trim();
+    if (body) parts.push(body);
+  }
+  if (parts.length === 0) return null;
+  return { text: parts.join('\n\n'), kind: 'owning_module_cards', filePath };
+}
+
 function makeToolResult(
   text: string,
   structured: Record<string, unknown>,
@@ -2854,11 +2917,29 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       );
 
       if (args.action === 'token_metrics') {
-        const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard, eff.observer, eff.role) ?? packet.text;
+        const stubText = args.prose ?? args.query ?? session.readCardBoxContent(focalCard, eff.observer, eff.role) ?? packet.text;
+        const owningBaseline = resolveOwningSourceFileBaseline(session, world, focalCard, eff.observer, eff.role);
+        const rawProse = owningBaseline?.text ?? stubText;
         const metrics = computeCompressionMetrics(rawProse, packet.text, packet.text);
+        const stubMetrics = owningBaseline ? computeCompressionMetrics(stubText, packet.text, packet.text) : undefined;
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%`,
-          { ok: true, action: 'token_metrics', focalNuid: focalCard.nuid, metrics },
+          `@RUNE_CONTEXT 1\n// Compression for "${focalCard.title}": rawTokens=${metrics.rawTokens} loreTokens=${metrics.loreContextTokens} savings=${metrics.tokenSavingsPct.toFixed(1)}%` +
+            (owningBaseline
+              ? ` baseline=${owningBaseline.kind} stubTokens=${stubMetrics?.rawTokens ?? 0}`
+              : ''),
+          {
+            ok: true,
+            action: 'token_metrics',
+            focalNuid: focalCard.nuid,
+            metrics,
+            ...(owningBaseline
+              ? {
+                  baselineKind: owningBaseline.kind,
+                  owningFilePath: owningBaseline.filePath,
+                  stubMetrics,
+                }
+              : {}),
+          },
         );
       }
 

@@ -271,3 +271,79 @@ export const PANTHEON_MANIFEST: readonly PantheonEntry[] = [
   { norseName: 'Óðrerir', asciiAlias: 'Odrerir', meaning: 'Cauldron of Inspiration', technicalName: 'odrerirBlobStore.ts / OdrerirBlobStore', role: 'Off-RAM content-addressed large body blob store', status: 'live' },
   { norseName: 'Fensalir', asciiAlias: 'Fensalir', meaning: 'Frigg\'s Marsh Halls', technicalName: 'fensalirShadowSidecar.ts', role: 'Shadow Box / staging veil for non-canon proposal persistence', status: 'live' },
 ];
+
+export function listPantheonOrganAliases(entry: PantheonEntry): string[] {
+  const out: string[] = [];
+  const push = (raw: string | undefined): void => {
+    const t = String(raw ?? '').trim();
+    if (t && !out.includes(t)) out.push(t);
+  };
+  push(entry.norseName);
+  if (entry.asciiAlias && entry.asciiAlias !== entry.norseName) push(entry.asciiAlias);
+  return out;
+}
+
+function isPantheonHintChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    ch === '_' ||
+    ch === '-' ||
+    ch === '.' ||
+    ch === '/' ||
+    ch === '@'
+  );
+}
+
+export function extractPantheonPathHints(technicalName: string): string[] {
+  const src = String(technicalName ?? '');
+  const hints: string[] = [];
+  let i = 0;
+  while (i < src.length) {
+    if (!isPantheonHintChar(src[i]!)) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < src.length && isPantheonHintChar(src[j]!)) j += 1;
+    let tok = src.slice(i, j);
+    i = j;
+    if (tok.startsWith('@')) tok = tok.slice(1);
+    if ((tok.includes('.') || tok.includes('/')) && !hints.includes(tok)) hints.push(tok);
+  }
+  return hints;
+}
+
+export function modulePathMatchesPantheonHint(modulePath: string, hint: string): boolean {
+  const mod = String(modulePath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  let h = String(hint ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (h.startsWith('@')) h = h.slice(1);
+  if (!mod || !h) return false;
+  if (mod === h || mod.endsWith(`/${h}`)) return true;
+  if (h.endsWith('/')) {
+    return mod.startsWith(h) || mod.includes(`/${h}`);
+  }
+  const slash = mod.lastIndexOf('/');
+  const base = slash >= 0 ? mod.slice(slash + 1) : mod;
+  return base === h;
+}
+
+export function matchPantheonEntryToModulePaths(
+  entry: PantheonEntry,
+  modulePaths: readonly string[],
+): string[] {
+  const hints = extractPantheonPathHints(entry.technicalName);
+  if (hints.length === 0) return [];
+  const hits: string[] = [];
+  for (const mod of modulePaths) {
+    for (const hint of hints) {
+      if (modulePathMatchesPantheonHint(mod, hint)) {
+        if (!hits.includes(mod)) hits.push(mod);
+        break;
+      }
+    }
+  }
+  return hits;
+}

@@ -356,6 +356,8 @@ interface VisibleGraph {
   readonly owningModByNuid: Map<string, CoreCardRecord>;
   readonly forwardAdj: Map<string, string[]>;
   readonly reverseAdj: Map<string, string[]>;
+  readonly importAdj: Map<string, string[]>;
+  readonly callAdj: Map<string, string[]>;
   readonly barrelViaReverseAdj: Map<string, string[]>;
   readonly csr: CsrGraph;
   readonly testModCards: CoreCardRecord[];
@@ -423,6 +425,8 @@ function buildVisibleBreakerGraph(
 
   const forwardAdj = new Map<string, string[]>();
   const reverseAdj = new Map<string, string[]>();
+  const importAdj = new Map<string, string[]>();
+  const callAdj = new Map<string, string[]>();
   const barrelViaReverseAdj = new Map<string, string[]>();
   const nodeIds = Array.from(cardsByNuid.keys()).sort(compareCodeUnit);
   const nodeToId = new Map<string, number>();
@@ -467,6 +471,15 @@ function buildVisibleBreakerGraph(
     if (link.direction === 'bidirectional') {
       pushAdj(forwardAdj, link.targetNuid, link.sourceNuid);
       pushAdj(reverseAdj, link.sourceNuid, link.targetNuid);
+    }
+    if (
+      link.relationshipType === 'imports' ||
+      link.relationshipType === 'depends_on' ||
+      link.relationshipType === 'reexports'
+    ) {
+      pushAdj(importAdj, link.sourceNuid, link.targetNuid);
+    } else if (link.relationshipType === 'calls' || link.relationshipType === 'tests') {
+      pushAdj(callAdj, link.sourceNuid, link.targetNuid);
     }
 
     // Strictly impact-directed CSR: provider (target) -> consumer (source).
@@ -533,37 +546,64 @@ function buildVisibleBreakerGraph(
       ...(b.command ? { command: b.command } : {}),
     }));
 
-  // Map each visible source MOD card to all test circuits that can reach it forward.
+  // Map each visible source MOD card to test circuits that can reach it.
+  // Module-load edges (imports/depends_on/reexports) propagate transitively.
+  // Symbol call/tests edges mark the owning module but do not explode that
+  // module's entire import tree — that kept leaf observatory organs on >42% fanout.
   const circuitsBySourceNuid = new Map<string, Set<string>>();
+  const markSourceCircuit = (modNuid: string, cId: string): void => {
+    let set = circuitsBySourceNuid.get(modNuid);
+    if (!set) {
+      set = new Set();
+      circuitsBySourceNuid.set(modNuid, set);
+    }
+    set.add(cId);
+  };
   for (const tCard of testModCards) {
     const cId = circuitByTestNuid.get(tCard.nuid);
     if (!cId) continue;
-    const visited = new Set<string>([tCard.nuid]);
-    const queue: string[] = [tCard.nuid];
-    // Seed any visible symbol cards owned by this test module so `tests` edges count.
+    const visited = new Set<string>();
+    const loadedMods = new Set<string>();
+    const queue: Array<{ id: string; load: boolean }> = [{ id: tCard.nuid, load: true }];
+    visited.add(tCard.nuid);
+    loadedMods.add(tCard.nuid);
     for (const [symNuid, mod] of owningModByNuid.entries()) {
       if (mod.nuid === tCard.nuid && !visited.has(symNuid)) {
         visited.add(symNuid);
-        queue.push(symNuid);
+        queue.push({ id: symNuid, load: false });
       }
     }
     while (queue.length > 0) {
       const cur = queue.shift()!;
-      const curMod = owningModByNuid.get(cur);
+      const curCard = cardsByNuid.get(cur.id);
+      const curMod = owningModByNuid.get(cur.id);
       if (curMod && curMod.nuid !== tCard.nuid && !isTestModCard(curMod, testPathsFromSymbols)) {
-        let set = circuitsBySourceNuid.get(curMod.nuid);
-        if (!set) {
-          set = new Set();
-          circuitsBySourceNuid.set(curMod.nuid, set);
-        }
-        set.add(cId);
+        markSourceCircuit(curMod.nuid, cId);
       }
-      const nexts = forwardAdj.get(cur);
-      if (!nexts) continue;
-      for (const nxt of nexts) {
-        if (!visited.has(nxt)) {
-          visited.add(nxt);
-          queue.push(nxt);
+      if (cur.load && curCard && isModCard(curCard)) {
+        const deps = importAdj.get(cur.id);
+        if (deps) {
+          for (const nxt of deps) {
+            if (!loadedMods.has(nxt)) {
+              loadedMods.add(nxt);
+              visited.add(nxt);
+              queue.push({ id: nxt, load: true });
+            }
+          }
+        }
+      }
+      const calls = callAdj.get(cur.id);
+      if (calls) {
+        for (const nxt of calls) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            queue.push({ id: nxt, load: false });
+          }
+          const owner = owningModByNuid.get(nxt);
+          if (owner && !visited.has(owner.nuid)) {
+            visited.add(owner.nuid);
+            queue.push({ id: owner.nuid, load: false });
+          }
         }
       }
     }
@@ -592,6 +632,8 @@ function buildVisibleBreakerGraph(
     owningModByNuid,
     forwardAdj,
     reverseAdj,
+    importAdj,
+    callAdj,
     barrelViaReverseAdj,
     csr,
     testModCards,

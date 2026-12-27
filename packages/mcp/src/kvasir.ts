@@ -6,6 +6,9 @@ import {
   compareCodeUnit,
   filterCardForObserver,
   isColdStorageCard,
+  listPantheonOrganAliases,
+  matchPantheonEntryToModulePaths,
+  PANTHEON_MANIFEST,
   type CoreCardRecord,
   type CoreWorldState,
   type EpistemicWorldIndex,
@@ -342,7 +345,7 @@ export function kvasirResolveCardRef(
     }
   }
 
-  return (
+  const tierHit =
     finalizeTier(fileCardPathBucket, 'file_path', maxCandidates) ??
     finalizeTier(symbolFilePathBucket, 'file_path', maxCandidates) ??
     finalizeTier(titleExactBucket, 'title_exact', maxCandidates) ??
@@ -352,11 +355,54 @@ export function kvasirResolveCardRef(
     finalizeTier(foldedExactBucket, 'folded_exact', maxCandidates) ??
     finalizeTier(subAnchorBucket, 'sub_anchor', maxCandidates) ??
     finalizeTier(fileCardSuffixBucket, 'suffix', maxCandidates) ??
-    finalizeTier(suffixBucket, 'suffix', maxCandidates) ?? {
-      ok: false,
-      error: 'not_found_or_inaccessible',
+    finalizeTier(suffixBucket, 'suffix', maxCandidates);
+  if (tierHit) return tierHit;
+
+  const pantheonHit = resolvePantheonOrganRef(world, trimmed, visibleOrNull, maxCandidates);
+  if (pantheonHit) return pantheonHit;
+
+  return {
+    ok: false,
+    error: 'not_found_or_inaccessible',
+  };
+}
+
+function resolvePantheonOrganRef(
+  world: CoreWorldState,
+  rawRef: string,
+  visibleOrNull: (raw: CoreCardRecord | undefined) => CoreCardRecord | null,
+  maxCandidates: number,
+): KvasirResolutionResult | null {
+  const foldedNeedle = toAsciiLower(rawRef);
+  let matchedEntry: (typeof PANTHEON_MANIFEST)[number] | undefined;
+  for (const entry of PANTHEON_MANIFEST) {
+    const aliases = listPantheonOrganAliases(entry);
+    if (aliases.some((a) => a === rawRef || toAsciiLower(a) === foldedNeedle)) {
+      matchedEntry = entry;
+      break;
     }
-  );
+  }
+  if (!matchedEntry) return null;
+
+  const modulePaths: string[] = [];
+  const cardsByPath = new Map<string, CoreCardRecord>();
+  for (const raw of world.cards.values()) {
+    if (!raw || raw.deleted) continue;
+    const sig = String(raw.sig || raw.type || '').trim().toUpperCase();
+    if (sig !== 'MOD') continue;
+    const fp = readCardFilePath(raw);
+    if (!fp) continue;
+    const norm = normalizeRepoPath(fp);
+    modulePaths.push(norm);
+    if (!cardsByPath.has(norm)) cardsByPath.set(norm, raw);
+  }
+  const hits = matchPantheonEntryToModulePaths(matchedEntry, modulePaths);
+  const bucket = new Map<string, CoreCardRecord>();
+  for (const hit of hits) {
+    const vis = visibleOrNull(cardsByPath.get(hit));
+    if (vis) pushUnique(bucket, vis);
+  }
+  return finalizeTier(bucket, 'alias_exact', maxCandidates);
 }
 
 /**
