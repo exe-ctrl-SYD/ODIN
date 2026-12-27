@@ -157,9 +157,70 @@ function countTbdOccurrencesFast(text: string): number {
   return count;
 }
 
+const CODE_CARD_SKIP_FIELDS = new Set<string>([
+  'file_path',
+  'source_file',
+  'symbol_name',
+  'symbol_kind',
+  'exported',
+  'start_line',
+  'end_line',
+  'span',
+  'line_count',
+  'signature',
+  'calls_preview',
+  'qualified_name',
+]);
+
+function isCodeStructureCard(card: CoreCardRecord): boolean {
+  const sig = String(card.sig || card.type || '').trim().toUpperCase();
+  if (sig === 'MOD' || sig === 'TEC') return true;
+  return (card.tags ?? []).includes('ast-ear');
+}
+
+const CODE_EVIDENCE_STOP = new Set<string>([
+  'exported', 'function', 'signature', 'packages', 'export', 'technology', 'module',
+  'symbol', 'const', 'class', 'interface', 'enum', 'lines', 'source', 'summary',
+  'async', 'return', 'fr' + 'om', 'with', 'that', 'this', 'over', 'into',
+]);
+
+function collectCodeEvidenceTokens(card: CoreCardRecord): string[] {
+  const chunks: string[] = [];
+  const pushField = (key: string): void => {
+    const v = card.fields?.[key];
+    if (typeof v === 'string' && v.trim()) chunks.push(v);
+  };
+  pushField('doc_summary');
+  pushField('intent');
+  pushField('summary');
+  if (typeof card.content === 'string') {
+    const idx = card.content.indexOf('Summary:');
+    if (idx >= 0) chunks.push(card.content.slice(idx + 8));
+  }
+  const text = chunks.join(' ');
+  const out: string[] = [];
+  let cur = '';
+  const flush = (): void => {
+    if (cur.length >= 4) {
+      const tok = cur.toLowerCase();
+      if (!CODE_EVIDENCE_STOP.has(tok) && !out.includes(tok)) out.push(tok);
+    }
+    cur = '';
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    const isWord = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if (isWord) cur += text[i];
+    else flush();
+  }
+  flush();
+  return out;
+}
+
 function extractCardProseAndFields(card: CoreCardRecord): { text: string; tbdCount: number } {
   const parts: string[] = [];
   let tbdCount = 0;
+  const skipCodeMeta = isCodeStructureCard(card);
   if (typeof card.content === 'string' && card.content.trim()) {
     parts.push(card.content.trim());
     tbdCount += countTbdOccurrencesFast(card.content);
@@ -167,6 +228,7 @@ function extractCardProseAndFields(card: CoreCardRecord): { text: string; tbdCou
   const fields = card.fields ?? {};
   for (const k of Object.keys(fields)) {
     if (!hasOwn(fields, k)) continue;
+    if (skipCodeMeta && CODE_CARD_SKIP_FIELDS.has(k)) continue;
     const v = fields[k];
     if (typeof v === 'string') {
       const clean = v.trim();
@@ -523,15 +585,20 @@ export function discoverSynthesizableClusters(input: {
         : lexicon.lookupSynsetsForWord(card.title)[0]?.id;
     const pairedSyn = synId ? lexicon.getSynset(synId) : undefined;
     if (pairedSyn) seenSynIds.add(pairedSyn.id);
-    profiles.push(
-      analyzeCognitiveNodeRole({
-        card,
-        synset: pairedSyn,
-        lexicon,
-        precomputedDegree: degreeByNuid.get(card.nuid) ?? 0,
-        precomputedWhisperCount: whisperCountByNuid.get(card.nuid) ?? 0,
-      }),
-    );
+    const profile = analyzeCognitiveNodeRole({
+      card,
+      synset: pairedSyn,
+      lexicon,
+      precomputedDegree: degreeByNuid.get(card.nuid) ?? 0,
+      precomputedWhisperCount: whisperCountByNuid.get(card.nuid) ?? 0,
+    });
+    if (isCodeStructureCard(card)) {
+      for (const tok of collectCodeEvidenceTokens(card)) {
+        if (!profile.contextCueTags.includes(tok)) profile.contextCueTags.push(tok);
+        if (!profile.tags.includes(tok)) profile.tags.push(tok);
+      }
+    }
+    profiles.push(profile);
   }
 
   if (!selectedSet && profiles.length < 6) {
@@ -573,6 +640,19 @@ export function discoverSynthesizableClusters(input: {
     'odin-task',
     'cold-storage',
     'auto-hypernym',
+    'exported',
+    'function',
+    'signature',
+    'packages',
+    'export',
+    'technology',
+    'module',
+    'symbol',
+    'const',
+    'class',
+    'interface',
+    'enum',
+    'lines',
   ]);
 
   const buildClusterBetween = (
@@ -618,6 +698,7 @@ export function discoverSynthesizableClusters(input: {
     }
 
     const sameSig = a.sig === b.sig && a.sig !== 'CPT';
+    const codePair = a.sig === 'MOD' || a.sig === 'TEC' || b.sig === 'MOD' || b.sig === 'TEC';
     const hasEdge =
       Boolean(a.cardNuid && b.cardNuid && existingEdgeSet.has(`${a.cardNuid}::${b.cardNuid}`));
 
@@ -627,7 +708,10 @@ export function discoverSynthesizableClusters(input: {
         kind = 'dialectical_tension';
       } else if ((a.tbdCount > 0 || b.tbdCount > 0) && (sameSig || sharedAnchors.length > 0 || selectedSet)) {
         kind = 'epistemic_closure';
-      } else if ((!hasEdge || selectedSet) && (sharedAnchors.length >= 1 || sameSig || selectedSet)) {
+      } else if (
+        (!hasEdge || selectedSet) &&
+        (sharedAnchors.length >= 1 || (!codePair && sameSig) || (selectedSet && !codePair) || (selectedSet && sharedAnchors.length >= 1))
+      ) {
         kind = 'convergent_bridge';
       }
     }
