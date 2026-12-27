@@ -23,7 +23,7 @@ import {
   OdinMcpJobManager,
   createOdinMcpServer,
   createSecurityConfigFromEnv,
-  resolveVisibleCardRef,
+  kvasirResolveCardRef,
 } from '../../../../packages/mcp/dist/index.js';
 import { ROOT_ANCHOR_NUID } from '../httpUtils.mjs';
 import {
@@ -350,7 +350,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     resolveVisibleCardRefDetailed(ref, observer, role, options) {
       const world = rt.state.engine.store.getWorld('default');
-      return resolveVisibleCardRef(
+      return kvasirResolveCardRef(
         world,
         ref,
         { observer, role, actingForCreator: role === 'creator' },
@@ -359,7 +359,7 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     findVisibleCardByRef(ref, observer, role) {
       const world = rt.state.engine.store.getWorld('default');
-      const res = resolveVisibleCardRef(world, ref, {
+      const res = kvasirResolveCardRef(world, ref, {
         observer,
         role,
         actingForCreator: role === 'creator',

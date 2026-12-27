@@ -1,5 +1,5 @@
-// @target: /packages/mcp/src/breakerBoard.ts | @lang: typescript | @theory: Deterministic Impact Analysis & Fail-Closed Main Bus Escalation
-// @intent: Provide a zero-config, repo-agnostic Auto-Breaker Board planner, next_best_clue failure triage helper, and compact LOTO receipt formatter operating strictly on Heimdall-visible AST-Ear graphs.
+// @target: /packages/mcp/src/gjallarhorn.ts | @lang: typescript | @theory: Deterministic Impact Analysis & Fail-Closed Main Bus Escalation
+// @intent: Gjallarhorn — zero-config, repo-agnostic Auto-Breaker Board planner, next_best_clue failure triage helper, and compact LOTO receipt formatter operating strictly on Heimdall-visible AST-Ear graphs.
 
 import {
   buildEpistemicWorldIndex,
@@ -18,12 +18,14 @@ import {
   type ReadObserverContext,
 } from '@workspace/core';
 import {
-  isRefAmbiguous,
+  isKvasirRefAmbiguous,
+  kvasirResolveCardRef,
   normalizeRepoPath,
-  resolveVisibleCardRef,
   toAsciiLower,
-  type RefCandidateSummary,
-} from './refResolver';
+  type KvasirCandidateSummary,
+} from './kvasir';
+
+export const GJALLARHORN_CODENAME = 'Gjallarhorn';
 
 export const DEFAULT_HUB_THRESHOLD_PCT = 30;
 export const LOTO_STALE_FOOTER = 'MASTER CHECK: STALE — required before commit/PR';
@@ -138,12 +140,12 @@ export interface BreakerPlanAmbiguous {
   readonly ok: false;
   readonly error: 'ambiguous_ref';
   readonly ref: string;
-  readonly candidates: readonly RefCandidateSummary[];
+  readonly candidates: readonly KvasirCandidateSummary[];
 }
 
 export type BreakerPlanResult = BreakerPlanSuccess | BreakerPlanAmbiguous;
 
-export function isBreakerPlanAmbiguous(res: BreakerPlanResult): res is BreakerPlanAmbiguous {
+export function isGjallarhornAmbiguous(res: BreakerPlanResult): res is BreakerPlanAmbiguous {
   return !res.ok;
 }
 
@@ -535,7 +537,7 @@ function triageFromGraph(
   const epIdx = buildEpistemicWorldIndex(world);
 
   for (const sym of failingSymbols) {
-    const res = resolveVisibleCardRef(world, sym, obsCtx, { epistemicIndex: epIdx });
+    const res = kvasirResolveCardRef(world, sym, obsCtx, { epistemicIndex: epIdx });
     if (!res.ok || seen.has(res.card.nuid)) continue;
     seen.add(res.card.nuid);
     resolved.push(res.card);
@@ -616,7 +618,7 @@ function triageFromGraph(
     });
 }
 
-export function triageFailingSymbols(
+export function gjallarhornTriageSymbols(
   world: CoreWorldState,
   obsCtx: ReadObserverContext,
   failingSymbols: readonly string[],
@@ -630,7 +632,7 @@ export function triageFailingSymbols(
  * Compute a compact, deterministic, ~10-line Breaker Board receipt panel.
  * Every partial run carries the Lock-Out/Tag-Out footer reminding callers that M0:master is stale.
  */
-export function formatBreakerReceipt(input: FormatBreakerReceiptInput): string {
+export function formatGjallarhornReceipt(input: FormatBreakerReceiptInput): string {
   const { plan, executions, masterExecuted, masterPassed } = input;
   const cov = plan.coverage;
   const lines: string[] = [
@@ -684,7 +686,7 @@ export function formatBreakerReceipt(input: FormatBreakerReceiptInput): string {
  * Plan which test circuits must run for a change set over the caller's Heimdall-visible AST-Ear graph.
  * Strictly read-only, deterministic (`compareCodeUnit` ordered), and fail-closed to `M0:master`.
  */
-export function planBreakerBoard(
+export function soundGjallarhornPlan(
   world: CoreWorldState,
   obsCtx: ReadObserverContext,
   options: PlanBreakerBoardOptions = {},
@@ -736,8 +738,8 @@ export function planBreakerBoard(
       continue;
     }
 
-    const res = resolveVisibleCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
-    if (isRefAmbiguous(res)) {
+    const res = kvasirResolveCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
+    if (isKvasirRefAmbiguous(res)) {
       return {
         ok: false,
         error: 'ambiguous_ref',
@@ -873,6 +875,6 @@ export function planBreakerBoard(
 
   return {
     ...partialPlan,
-    receipt: formatBreakerReceipt({ plan: partialPlan }),
+    receipt: formatGjallarhornReceipt({ plan: partialPlan }),
   };
 }

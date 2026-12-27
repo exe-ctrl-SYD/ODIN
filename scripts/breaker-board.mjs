@@ -11,9 +11,9 @@ import {
   loadWorldVaultFromDisk,
 } from '../packages/core-store-json/dist/index.js';
 import {
-  formatBreakerReceipt,
-  isBreakerPlanAmbiguous,
-  planBreakerBoard,
+  formatGjallarhornReceipt,
+  isGjallarhornAmbiguous,
+  soundGjallarhornPlan,
 } from '../packages/mcp/dist/index.js';
 
 function parseArgs(argv) {
@@ -270,14 +270,14 @@ function main() {
   }
 
   const obsCtx = { observer: 'breaker-cli', role: 'creator', actingForCreator: true };
-  const plan = planBreakerBoard(world, obsCtx, {
+  const plan = soundGjallarhornPlan(world, obsCtx, {
     changedPaths: rawChanged,
     failingSymbols: opts.failingSymbols,
     manifest,
     ...(opts.hubThresholdPct !== undefined ? { hubThresholdPct: opts.hubThresholdPct } : {}),
   });
 
-  if (isBreakerPlanAmbiguous(plan)) {
+  if (isGjallarhornAmbiguous(plan)) {
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
     } else {
@@ -318,7 +318,7 @@ function main() {
     }
   }
 
-  const receipt = formatBreakerReceipt({
+  const receipt = formatGjallarhornReceipt({
     plan,
     executions,
     masterExecuted,

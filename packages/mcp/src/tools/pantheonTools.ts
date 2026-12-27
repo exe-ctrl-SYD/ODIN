@@ -120,7 +120,7 @@ import {
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
-import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
+import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -603,8 +603,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let focalCard: CoreCardRecord | null = null;
         if (args.entity) {
           const focalRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-          if (isRefAmbiguous(focalRes)) {
-            return formatRefErrorToolResult(focalRes, args.entity, { action: 'trace' });
+          if (isKvasirRefAmbiguous(focalRes)) {
+            return formatKvasirRefError(focalRes, args.entity, { action: 'trace' });
           }
           focalCard = focalRes.ok ? focalRes.card : null;
         }
@@ -926,8 +926,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           });
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, args.entity, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, args.entity, {
             action: 'lid',
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -968,7 +968,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult('Missing "entity" to open.', { ok: false, error: 'missing_entity' }, true);
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
+        if (isKvasirRefFailure(cardRes)) {
           if (cardRes.error === 'not_found_or_inaccessible') {
             session.crucible.recordStep({
               tool: 'odin_huginn',
@@ -984,7 +984,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               rejectReason: 'seal_leak',
             });
           }
-          return formatRefErrorToolResult(cardRes, args.entity, {
+          return formatKvasirRefError(cardRes, args.entity, {
             action: 'open',
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -1249,8 +1249,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           return makeToolResult(`Missing "entity" for ${action}.`, { ok: false, error: 'missing_entity' }, true);
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, args.entity, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, args.entity, {
             action,
             error: 'not_found_or_sealed',
             clampedFromEscalation: eff.clampedFromEscalation,
@@ -1559,8 +1559,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           let targetCard: CoreCardRecord | null = null;
           if (args.targetEntity) {
             const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-            if (isRefFailure(tgtRes)) {
-              return formatRefErrorToolResult(tgtRes, args.targetEntity, {
+            if (isKvasirRefFailure(tgtRes)) {
+              return formatKvasirRefError(tgtRes, args.targetEntity, {
                 action: 'path',
                 error: 'target_not_visible',
               });
@@ -1682,8 +1682,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let other: CoreCardRecord | null = null;
         if (args.targetEntity) {
           const otherRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-          if (isRefFailure(otherRes)) {
-            return formatRefErrorToolResult(otherRes, args.targetEntity, {
+          if (isKvasirRefFailure(otherRes)) {
+            return formatKvasirRefError(otherRes, args.targetEntity, {
               action: 'compare',
               error: 'target_not_visible',
             });
@@ -1755,8 +1755,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let resolvedLookupCard: CoreCardRecord | null = null;
       if (args.entity && (action === 'lookup' || action === 'who_knows')) {
         const entityRes = session.resolveVisibleCardRefDetailed(args.entity, eff.observer, eff.role);
-        if (isRefAmbiguous(entityRes)) {
-          return formatRefErrorToolResult(entityRes, args.entity, { action });
+        if (isKvasirRefAmbiguous(entityRes)) {
+          return formatKvasirRefError(entityRes, args.entity, { action });
         }
         if (entityRes.ok) {
           resolvedCatalogueEntity = entityRes.card.nuid;
@@ -1765,8 +1765,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
       if (args.targetEntity && (action === 'lookup' || action === 'who_knows')) {
         const tgtRes = session.resolveVisibleCardRefDetailed(args.targetEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(tgtRes)) {
-          return formatRefErrorToolResult(tgtRes, args.targetEntity, { action });
+        if (isKvasirRefAmbiguous(tgtRes)) {
+          return formatKvasirRefError(tgtRes, args.targetEntity, { action });
         }
         if (tgtRes.ok) {
           resolvedCatalogueTarget = tgtRes.card.nuid;
@@ -1939,8 +1939,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let subj: string | undefined;
         if (args.focalEntity) {
           const subjRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-          if (isRefAmbiguous(subjRes)) {
-            return formatRefErrorToolResult(subjRes, args.focalEntity, { action: 'note' });
+          if (isKvasirRefAmbiguous(subjRes)) {
+            return formatKvasirRefError(subjRes, args.focalEntity, { action: 'note' });
           }
           subj = subjRes.ok ? subjRes.card.nuid : undefined;
         }
@@ -2026,8 +2026,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let focalRaw: CoreCardRecord | null = null;
       if (askedFocal) {
         const focalRes = session.resolveVisibleCardRefDetailed(askedFocal, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, askedFocal, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, askedFocal, { action: args.action });
         }
         focalRaw = focalRes.ok ? focalRes.card : null;
       }
@@ -3160,20 +3160,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let existing: CoreCardRecord | null = null;
         if (args.nuid) {
           const nuidRes = session.resolveVisibleCardRefDetailed(args.nuid, eff.observer, eff.role);
-          if (isRefAmbiguous(nuidRes)) {
-            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+          if (isKvasirRefAmbiguous(nuidRes)) {
+            return formatKvasirRefError(nuidRes, args.nuid, { action: 'upsert_card' });
           }
           if (nuidRes.ok) {
             existing = nuidRes.card;
-          } else if (isRefFailure(nuidRes) && world.cards.has(args.nuid.trim())) {
+          } else if (isKvasirRefFailure(nuidRes) && world.cards.has(args.nuid.trim())) {
             // Card exists in world but is inaccessible/sealed/cold-storage to this observer — fail closed.
-            return formatRefErrorToolResult(nuidRes, args.nuid, { action: 'upsert_card' });
+            return formatKvasirRefError(nuidRes, args.nuid, { action: 'upsert_card' });
           }
         }
         if (!existing && args.title) {
           const titleRes = session.resolveVisibleCardRefDetailed(args.title, eff.observer, eff.role);
-          if (isRefAmbiguous(titleRes)) {
-            return formatRefErrorToolResult(titleRes, args.title, { action: 'upsert_card' });
+          if (isKvasirRefAmbiguous(titleRes)) {
+            return formatKvasirRefError(titleRes, args.title, { action: 'upsert_card' });
           }
           if (titleRes.ok) {
             existing = titleRes.card;
@@ -3368,12 +3368,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const srcRef = String(args.title ?? args.nuid ?? '').trim();
         const tgtRef = String(args.targetEntity ?? '').trim();
         const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
-        if (isRefFailure(srcRes)) {
-          return formatRefErrorToolResult(srcRes, srcRef, { action: 'link', error: 'endpoint_not_found' });
+        if (isKvasirRefFailure(srcRes)) {
+          return formatKvasirRefError(srcRes, srcRef, { action: 'link', error: 'endpoint_not_found' });
         }
         const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
-        if (isRefFailure(tgtRes)) {
-          return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'link', error: 'endpoint_not_found' });
+        if (isKvasirRefFailure(tgtRes)) {
+          return formatKvasirRefError(tgtRes, tgtRef, { action: 'link', error: 'endpoint_not_found' });
         }
         const src = srcRes.card;
         const tgt = tgtRes.card;
@@ -3463,12 +3463,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             );
           }
           const srcRes = session.resolveVisibleCardRefDetailed(srcRef, eff.observer, eff.role);
-          if (isRefFailure(srcRes)) {
-            return formatRefErrorToolResult(srcRes, srcRef, { action: 'unlink', error: 'endpoint_not_found' });
+          if (isKvasirRefFailure(srcRes)) {
+            return formatKvasirRefError(srcRes, srcRef, { action: 'unlink', error: 'endpoint_not_found' });
           }
           const tgtRes = session.resolveVisibleCardRefDetailed(tgtRef, eff.observer, eff.role);
-          if (isRefFailure(tgtRes)) {
-            return formatRefErrorToolResult(tgtRes, tgtRef, { action: 'unlink', error: 'endpoint_not_found' });
+          if (isKvasirRefFailure(tgtRes)) {
+            return formatKvasirRefError(tgtRes, tgtRef, { action: 'unlink', error: 'endpoint_not_found' });
           }
           const src = srcRes.card;
           const tgt = tgtRes.card;
@@ -3526,8 +3526,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       if (args.action === 'set_boundary') {
         const ref = String(args.nuid ?? args.title ?? '').trim();
         const cardRes = session.resolveVisibleCardRefDetailed(ref, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, ref, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, ref, {
             action: 'set_boundary',
             error: 'invalid_boundary_target',
           });
@@ -4224,8 +4224,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (!clean) return clean;
           const res = session.resolveVisibleCardRefDetailed(clean, eff.observer, eff.role);
           if (res.ok) return res.card.nuid;
-          if (isRefAmbiguous(res) && !refAmbiguityResult) {
-            refAmbiguityResult = formatRefErrorToolResult(res, clean, { action: 'query' });
+          if (isKvasirRefAmbiguous(res) && !refAmbiguityResult) {
+            refAmbiguityResult = formatKvasirRefError(res, clean, { action: 'query' });
           }
           return clean;
         };
@@ -4740,8 +4740,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           if (Array.isArray(args.scopeBoxes)) {
             for (const rawBoxRef of args.scopeBoxes) {
               const boxRes = session.resolveVisibleCardRefDetailed(rawBoxRef, eff.observer, eff.role);
-              if (isRefAmbiguous(boxRes)) {
-                return formatRefErrorToolResult(boxRes, rawBoxRef, { action: 'task_create' });
+              if (isKvasirRefAmbiguous(boxRes)) {
+                return formatKvasirRefError(boxRes, rawBoxRef, { action: 'task_create' });
               }
               if (boxRes.ok) scopeBoxes.push(boxRes.card.nuid);
             }
@@ -4860,8 +4860,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let taskCard: CoreCardRecord | undefined;
         if (args.taskNuid) {
           const taskRes = session.resolveVisibleCardRefDetailed(args.taskNuid, eff.observer, eff.role);
-          if (isRefFailure(taskRes)) {
-            return formatRefErrorToolResult(taskRes, args.taskNuid, {
+          if (isKvasirRefFailure(taskRes)) {
+            return formatKvasirRefError(taskRes, args.taskNuid, {
               action: 'task_step',
               error: 'task_not_found',
             });
@@ -4913,8 +4913,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let focalFromArg: CoreCardRecord | null = null;
       if (args.focalEntity) {
         const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
         }
         focalFromArg = focalRes.ok ? focalRes.card : null;
       }
@@ -5050,8 +5050,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         let tournamentFocalNuid: string | undefined;
         if (args.focalEntity) {
           const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-          if (isRefAmbiguous(focalRes)) {
-            return formatRefErrorToolResult(focalRes, args.focalEntity, { action: 'tournament' });
+          if (isKvasirRefAmbiguous(focalRes)) {
+            return formatKvasirRefError(focalRes, args.focalEntity, { action: 'tournament' });
           }
           if (focalRes.ok) tournamentFocalNuid = focalRes.card.nuid;
         }
@@ -5060,8 +5060,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const cw = args.candidateWrites![i];
           if (!cw.targetNuid) continue;
           const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
-          if (isRefAmbiguous(tRes)) {
-            return formatRefErrorToolResult(tRes, cw.targetNuid, { action: 'tournament' });
+          if (isKvasirRefAmbiguous(tRes)) {
+            return formatKvasirRefError(tRes, cw.targetNuid, { action: 'tournament' });
           }
           if (tRes.ok) resolvedCandidateTargets.set(i, tRes.card);
         }
@@ -5180,8 +5180,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       let valkFocalFromArg: CoreCardRecord | null = null;
       if (args.focalEntity) {
         const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isRefAmbiguous(focalRes)) {
-          return formatRefErrorToolResult(focalRes, args.focalEntity, { action: args.action });
+        if (isKvasirRefAmbiguous(focalRes)) {
+          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
         }
         valkFocalFromArg = focalRes.ok ? focalRes.card : null;
       }
@@ -5231,8 +5231,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           continue;
         }
         const tRes = session.resolveVisibleCardRefDetailed(cw.targetNuid, eff.observer, eff.role);
-        if (isRefFailure(tRes)) {
-          return formatRefErrorToolResult(tRes, cw.targetNuid, { action: args.action });
+        if (isKvasirRefFailure(tRes)) {
+          return formatKvasirRefError(tRes, cw.targetNuid, { action: args.action });
         }
         resolvedBranchTargets.push(tRes.card.nuid);
       }

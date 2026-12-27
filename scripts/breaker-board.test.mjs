@@ -17,7 +17,7 @@ import {
   LOTO_STALE_FOOTER,
   createHeadlessOdinSession,
   createOdinMcpServer,
-  planBreakerBoard,
+  soundGjallarhornPlan,
 } from '../packages/mcp/dist/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -91,32 +91,32 @@ test('BreakerBoard 1: False-green injection escalates to M0:master (config, dyna
     const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
 
     // 1a. Config edit -> M0:master
-    const cfgPlan = planBreakerBoard(world, creator, { changedPaths: ['package.json'] });
+    const cfgPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['package.json'] });
     assert.equal(cfgPlan.escalatedToMaster, true);
     assert.equal(cfgPlan.mode, 'MAIN_BUS_ESCALATION');
     assert.ok(cfgPlan.reasons.some((r) => r.startsWith('CONFIG_FILE:')));
 
     // 1b. dynamic-suspect file -> M0:master
-    const dynPlan = planBreakerBoard(world, creator, { changedPaths: ['src/dyn/dyn.mjs'] });
+    const dynPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/dyn/dyn.mjs'] });
     assert.equal(dynPlan.escalatedToMaster, true);
     assert.ok(dynPlan.reasons.some((r) => r.startsWith('DYNAMIC_WIRING:src/dyn/dyn.mjs')));
 
     // 1c. >30% hub -> M0:master (compact receipt <= 14 lines)
-    const hubPlan = planBreakerBoard(world, creator, { changedPaths: ['src/hub/hub.mjs'] });
+    const hubPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/hub/hub.mjs'] });
     assert.equal(hubPlan.escalatedToMaster, true);
     assert.ok(hubPlan.reasons.some((r) => r.startsWith('HUB_BLAST_RADIUS:')));
     assert.ok(hubPlan.receipt.includes('[MAIN BUS] M0:master'));
     assert.ok(hubPlan.receipt.split('\n').length <= 14, `Expected compact receipt, got:\n${hubPlan.receipt}`);
 
     // 1d. Unmapped orphan -> M0:master
-    const orphanPlan = planBreakerBoard(world, creator, { changedPaths: ['src/orphan/orphan.mjs'] });
+    const orphanPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/orphan/orphan.mjs'] });
     assert.equal(orphanPlan.escalatedToMaster, true);
     assert.ok(orphanPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')));
 
     // 1e. Vault indexed with includeTests: false -> TESTS_NOT_INDEXED
     const noTestsAst = indexRepositoryWithAstEar({ repoRoot: dir, includeTests: false });
     const noTestsWorld = noTestsAst.engine.store.getWorld('default');
-    const noTestsPlan = planBreakerBoard(noTestsWorld, creator, { changedPaths: ['src/a/a.mjs'] });
+    const noTestsPlan = soundGjallarhornPlan(noTestsWorld, creator, { changedPaths: ['src/a/a.mjs'] });
     assert.equal(noTestsPlan.escalatedToMaster, true);
     assert.ok(noTestsPlan.reasons.includes('TESTS_NOT_INDEXED'));
   } finally {
@@ -241,7 +241,7 @@ test('BreakerBoard 4: Heimdall sealed and cold-storage modules never leak into n
     }
 
     const external = { observer: 'guest', role: 'external', actingForCreator: false };
-    const plan = planBreakerBoard(world, external, { changedPaths: ['src/alpha/alpha.mjs'] });
+    const plan = soundGjallarhornPlan(world, external, { changedPaths: ['src/alpha/alpha.mjs'] });
     assert.equal(plan.allCircuits.some((c) => c.id.includes('secret')), false);
     assert.equal(plan.coverage.totalFiles, 1);
     assert.equal(plan.coverage.mappedFiles, 1);
@@ -257,10 +257,10 @@ test('BreakerBoard 5: LC_ALL=C vs LC_ALL=tr_TR.UTF-8 dual-locale byte parity', (
   try {
     const snippet = `
       import { indexRepositoryWithAstEar } from ${JSON.stringify(STORE_DIST_URL)};
-      import { planBreakerBoard } from ${JSON.stringify(MCP_DIST_URL)};
+      import { soundGjallarhornPlan } from ${JSON.stringify(MCP_DIST_URL)};
       const ast = indexRepositoryWithAstEar({ repoRoot: ${JSON.stringify(dir)}, includeTests: true });
       const w = ast.engine.store.getWorld('default');
-      const p = planBreakerBoard(w, { observer: 'syd', role: 'creator', actingForCreator: true }, { changedPaths: ['src/alpha/alpha.mjs'] });
+      const p = soundGjallarhornPlan(w, { observer: 'syd', role: 'creator', actingForCreator: true }, { changedPaths: ['src/alpha/alpha.mjs'] });
       console.log(JSON.stringify({ mode: p.mode, circuits: p.selectedCircuits.map(c => c.id), reasons: p.reasons, receipt: p.receipt }));
     `;
     const outC = execFileSync(

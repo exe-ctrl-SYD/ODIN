@@ -75,8 +75,8 @@ import {
   type OdinMcpSession,
 } from '../headlessSession';
 import { getWorldAdjacencyIndex } from './pantheonTools';
-import { formatRefErrorToolResult, isRefAmbiguous, isRefFailure } from '../refResolver';
-import { isBreakerPlanAmbiguous, planBreakerBoard } from '../breakerBoard';
+import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
+import { isGjallarhornAmbiguous, soundGjallarhornPlan } from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -299,13 +299,13 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             : args.queryTarget
               ? [args.queryTarget]
               : [];
-        const planRes = planBreakerBoard(
+        const planRes = soundGjallarhornPlan(
           world,
           { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator },
           { changedPaths, ...(args.limit !== undefined ? { limit: args.limit } : {}) },
         );
-        if (isBreakerPlanAmbiguous(planRes)) {
-          return formatRefErrorToolResult(
+        if (isGjallarhornAmbiguous(planRes)) {
+          return formatKvasirRefError(
             { ok: false, error: 'ambiguous_ref', candidates: planRes.candidates },
             planRes.ref,
             { action: 'breaker_plan' },
@@ -631,8 +631,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           );
         }
         const seedRes = session.resolveVisibleCardRefDetailed(requestedSeed, eff.observer, eff.role);
-        if (isRefAmbiguous(seedRes)) {
-          return formatRefErrorToolResult(seedRes, requestedSeed, { action: 'influence_diffuse' });
+        if (isKvasirRefAmbiguous(seedRes)) {
+          return formatKvasirRefError(seedRes, requestedSeed, { action: 'influence_diffuse' });
         }
         const seedCard = seedRes.ok ? seedRes.card : null;
         const forwardCsr = buildCsrFromWorld(world);
@@ -1218,8 +1218,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         resolvedSelectedNuids = [];
         for (const rawRef of args.selectedNuids) {
           const selRes = session.resolveVisibleCardRefDetailed(rawRef, eff.observer, eff.role);
-          if (isRefAmbiguous(selRes)) {
-            return formatRefErrorToolResult(selRes, rawRef, { action: args.action });
+          if (isKvasirRefAmbiguous(selRes)) {
+            return formatKvasirRefError(selRes, rawRef, { action: args.action });
           }
           if (selRes.ok) resolvedSelectedNuids.push(selRes.card.nuid);
         }
@@ -1702,8 +1702,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           return makeToolResult('Provide visible "subjectEntity" and "beliefKey" for bdi_assert.', { ok: false, error: 'missing_bdi_args' }, true);
         }
         const cardRes = session.resolveVisibleCardRefDetailed(args.subjectEntity, eff.observer, eff.role);
-        if (isRefFailure(cardRes)) {
-          return formatRefErrorToolResult(cardRes, args.subjectEntity, {
+        if (isKvasirRefFailure(cardRes)) {
+          return formatKvasirRefError(cardRes, args.subjectEntity, {
             action: 'bdi_assert',
             error: 'missing_bdi_args',
           });

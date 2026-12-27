@@ -65,10 +65,10 @@ import { LocalSemanticIndex } from '@workspace/linguistics';
 import { OdinInwardCrucible } from './crucible';
 import { OdinMcpJobManager } from './jobManager';
 import {
-  resolveVisibleCardRef,
-  type RefResolutionResult,
-  type ResolveVisibleCardRefOptions,
-} from './refResolver';
+  kvasirResolveCardRef,
+  type KvasirResolutionResult,
+  type KvasirResolveOptions,
+} from './kvasir';
 import {
   acquireWorkspaceLockfile,
   createSecurityConfigFromEnv,
@@ -125,8 +125,8 @@ export interface OdinMcpSession {
     ref: string,
     observer: string,
     role: ObserverRole,
-    options?: ResolveVisibleCardRefOptions,
-  ): RefResolutionResult;
+    options?: KvasirResolveOptions,
+  ): KvasirResolutionResult;
   readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
   extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
@@ -490,10 +490,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     ref: string,
     observer: string,
     role: ObserverRole,
-    options?: ResolveVisibleCardRefOptions,
-  ): RefResolutionResult {
+    options?: KvasirResolveOptions,
+  ): KvasirResolutionResult {
     const world = engine.store.getWorld('default');
-    return resolveVisibleCardRef(
+    return kvasirResolveCardRef(
       world,
       ref,
       { observer, role, actingForCreator: role === 'creator' },
