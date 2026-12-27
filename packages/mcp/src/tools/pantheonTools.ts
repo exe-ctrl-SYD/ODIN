@@ -4087,7 +4087,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               : graphQuery.op === 'bfs'
                 ? { ...graphQuery, start: resolveGraphNodeRef(graphQuery.start) }
                 : { ...graphQuery, from: resolveGraphNodeRef(graphQuery.from), to: resolveGraphNodeRef(graphQuery.to) };
-          const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, world.links);
+          const visibleLinks = eff.actingForCreator ? world.links : world.links.filter((l) => !l.isSecret);
+          const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, visibleLinks);
           const res = executeLoreGraphQuery(dgi, resolvedQuery);
           const resolveTitle = (nuid: string): string => {
             const c = world.cards.get(nuid);

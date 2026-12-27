@@ -315,7 +315,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         }
         if (!problem || problem.variables.length === 0) {
           return makeToolResult(
-            'No CSP variables parsed. Provide "variables"+"constraints" or valid "@CONSTRAINT" (e.g. @CONSTRAINT:p { var A: 1, 2; var B: 1, 2; A != B }) in "loreScriptSource".',
+            'No CSP variables parsed. Provide "variables"+"constraints" or valid "@CONSTRAINT" (e.g. @CONSTRAINT:p { var: A = 1, 2; var: B = 1, 2; all_different: A, B; }) in "loreScriptSource".',
             { ok: false, error: 'missing_csp' },
             true,
           );
