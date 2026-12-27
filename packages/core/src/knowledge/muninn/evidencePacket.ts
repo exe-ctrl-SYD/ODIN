@@ -26,6 +26,7 @@ import {
   type OpticalRefractionInput,
   type OpticalRefractionResult,
 } from '../../cognition/optics';
+import { isColdStorageCard } from '../../cognition/sleepCycle';
 import { compareCodeUnit } from '../../kernel/fixedMath';
 import { scoreMemorySalience } from '../../llm/index';
 import type { CoreCardRecord } from '../../persistence/store';
@@ -206,7 +207,7 @@ export function buildEvidencePacket(
   const isCreatorObserver = obsCtx.role === 'creator' && obsCtx.actingForCreator !== false;
   for (const card of world.cards.values()) {
     if (card.deleted) continue;
-    if (!isCreatorObserver && String(card.fields?.cold_storage ?? '').trim().toLowerCase() === 'true') {
+    if (!isCreatorObserver && isColdStorageCard(card)) {
       continue;
     }
     const vis = filterCardForObserver(world, card, obsCtx);

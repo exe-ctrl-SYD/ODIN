@@ -461,10 +461,18 @@ if (req.method === 'GET' && url.pathname === '/api/core/card') {
                   ...(typeof fd.after === 'string' ? { after: stripShadowLinesFromPreview(fd.after) } : {}),
                 }))
             : entry.fieldDiffs;
+          const scrubbedTouchedKeys = Array.isArray(entry.touchedKeys)
+            ? entry.touchedKeys.filter((tk) => {
+                const raw = String(tk ?? '');
+                const tail = raw.includes(':') ? raw.slice(raw.lastIndexOf(':') + 1) : raw;
+                return !(/^(?:sex|shadow)_/i.test(tail) || isShadowField(tail, card));
+              })
+            : entry.touchedKeys;
           return {
             ...entry,
             ...(typeof entry.summary === 'string' ? { summary: stripShadowLinesFromPreview(entry.summary) } : {}),
             fieldDiffs: scrubbedFieldDiffs,
+            touchedKeys: scrubbedTouchedKeys,
           };
         })
       : rawChanges;

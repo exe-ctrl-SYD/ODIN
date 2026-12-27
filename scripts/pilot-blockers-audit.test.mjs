@@ -2118,6 +2118,22 @@ test('8. PR1 regression: learnedConcept, card change history, cold-storage, MCP 
     });
     assert.equal(coldUpsert.status, 200);
 
+    const coldTagUpsert = await httpRequest(baseUrl, '/api/core/card', {
+      method: 'POST',
+      body: {
+        role: 'creator',
+        observer: 'creator:odin',
+        nuid: 'ODIN-CPT-PR1CLDT-FE-SYD',
+        title: 'Dormant Beacon',
+        sig: 'CPT',
+        type: 'CPT',
+        content: 'Dormant Beacon recorded PR1-COLD-STATUS-66.',
+        tags: ['cold-storage'],
+        fields: { status: 'cold' },
+      },
+    });
+    assert.equal(coldTagUpsert.status, 200);
+
     // 1. P0: /api/chat "What is <sealed/descendant title>?" must not leak into learnedConcept; gatherInwardMentionsForTerm fails closed
     const world = rt.state.engine.store.getWorld('default');
     assert.deepEqual(
@@ -2146,22 +2162,24 @@ test('8. PR1 regression: learnedConcept, card change history, cold-storage, MCP 
       }
     }
 
-    // 2. P1: GET /api/core/card scrubs sex_* from changes[].fieldDiffs when shadowEnabled is false without mutating journal
+    // 2. P1: GET /api/core/card scrubs sex_* from changes[].fieldDiffs and changes[].touchedKeys when shadowEnabled is false without mutating journal
     const cardGetHidden = await httpRequest(baseUrl, '/api/core/card?nuid=ODIN-CPT-PR1PUB-FE-SYD&role=creator');
     assert.equal(cardGetHidden.status, 200);
     assert.equal(cardGetHidden.text.includes(SEX_FIELD_CANARY), false, 'GET /api/core/card must scrub sex_* fieldDiffs when shadowEnabled=false');
+    assert.equal(cardGetHidden.text.includes('sex_secret_token'), false, 'GET /api/core/card must scrub sex_* from changes[].touchedKeys when shadowEnabled=false');
     await httpRequest(baseUrl, '/api/core/settings', {
       method: 'POST',
       body: { role: 'creator', shadowEnabled: true },
     });
     const cardGetShadowOn = await httpRequest(baseUrl, '/api/core/card?nuid=ODIN-CPT-PR1PUB-FE-SYD&role=creator');
     assert.equal(cardGetShadowOn.text.includes(SEX_FIELD_CANARY), true, 'Journal must remain intact when shadowEnabled=true');
+    assert.equal(cardGetShadowOn.text.includes('sex_secret_token'), true, 'Journal touchedKeys must remain intact when shadowEnabled=true');
     await httpRequest(baseUrl, '/api/core/settings', {
       method: 'POST',
       body: { role: 'creator', shadowEnabled: false },
     });
 
-    // 3. P1: Ordinary non-sealed cold-storage card hidden from non-creators on /api/cold-storage and chat evidencePacket
+    // 3. P1: Ordinary non-sealed cold-storage cards (cold_storage=true, status=cold, cold-storage tag) hidden from non-creators on /api/cold-storage and chat evidencePacket
     for (const ncRole of ['external', 'writing-assistant']) {
       const cs = await httpRequest(baseUrl, `/api/cold-storage?q=${encodeURIComponent(COLD_ORD_CANARY)}&role=${encodeURIComponent(ncRole)}`);
       assert.equal(cs.status, 200);
@@ -2169,7 +2187,7 @@ test('8. PR1 regression: learnedConcept, card change history, cold-storage, MCP 
       const chatCold = await httpRequest(baseUrl, '/api/chat', {
         method: 'POST',
         body: {
-          message: `Summarize Archived Sensor ${COLD_ORD_CANARY}`,
+          message: `Summarize Archived Sensor ${COLD_ORD_CANARY} and Dormant Beacon PR1-COLD-STATUS-66`,
           role: ncRole,
           observer: `${ncRole}:probe`,
           backendMode: 'odin-direct',
@@ -2178,7 +2196,8 @@ test('8. PR1 regression: learnedConcept, card change history, cold-storage, MCP 
       });
       assert.equal(chatCold.status, 200);
       const evText = JSON.stringify(chatCold.json?.evidencePacket ?? null);
-      assert.equal(evText.includes(COLD_ORD_CANARY), false, `${ncRole} evidencePacket leaked cold-storage card`);
+      assert.equal(evText.includes(COLD_ORD_CANARY), false, `${ncRole} evidencePacket leaked cold_storage=true card`);
+      assert.equal(evText.includes('PR1-COLD-STATUS-66'), false, `${ncRole} evidencePacket leaked status=cold / cold-storage tag card`);
     }
     const csCreator = await httpRequest(baseUrl, `/api/cold-storage?q=${encodeURIComponent(COLD_ORD_CANARY)}&role=creator`);
     assert.equal(csCreator.status, 200);
