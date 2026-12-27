@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   CardBodyBlobStore,
   CartridgeConsole,
+  ColanderPager,
   MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
@@ -167,6 +168,7 @@ export interface OdinMcpSession {
   };
   getCartridgeConsole?(): CartridgeConsole;
   getMyceliumNetwork?(): MyceliumNetwork;
+  getColanderPager?(): ColanderPager;
   close(): void;
 }
 
@@ -251,6 +253,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
   });
   const myceliumNetwork = new MyceliumNetwork();
+  let colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
   const autoMountRomIfPresent = (): void => {
     const romDir = path.join(wsPaths.dir, 'rom');
     if (fs.existsSync(path.join(romDir, 'manifest.json'))) {
@@ -381,6 +384,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
     });
     autoMountRomIfPresent();
+    colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
     const nowIso = new Date().toISOString();
@@ -816,6 +820,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     },
     getCartridgeConsole: () => cartridgeConsole,
     getMyceliumNetwork: () => myceliumNetwork,
+    getColanderPager: () => colanderPager,
     close() {
       idleScheduler?.close();
       closeCartridgeConsole();

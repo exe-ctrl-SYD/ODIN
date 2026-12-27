@@ -27,6 +27,29 @@ export interface FrontierScanReport {
   totalGapsDiscovered: number;
 }
 
+const FRONTIER_BOILERPLATE_TAGS = new Set<string>([
+  'self-vault-auto',
+  'odin-doc',
+  'passage',
+  'ast-ear',
+  'source-section',
+  'source-box',
+  'odin-task',
+  'cold-storage',
+  'auto-hypernym',
+]);
+
+function stripBoilerplateTags(tags: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of tags) {
+    const clean = String(raw ?? '').trim();
+    if (!clean) continue;
+    if (FRONTIER_BOILERPLATE_TAGS.has(clean.toLowerCase())) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
 export class TbdFrontierMapper {
   public scanFrontier(
     nodes: Map<string, HuginnPathNode>,
@@ -159,16 +182,20 @@ export class TbdFrontierMapper {
         if (seenPairs.has(pairKey)) continue;
         seenPairs.add(pairKey);
 
-        const dist = calculateTagDistance(nodeA.tags, nodeB.tags);
-        const tagAffinity = 1 - dist;
+        const cleanA = stripBoilerplateTags(nodeA.tags);
+        const cleanB = stripBoilerplateTags(nodeB.tags);
+        const dist =
+          cleanA.length > 0 && cleanB.length > 0
+            ? calculateTagDistance(cleanA, cleanB)
+            : 1;
+        const tagAffinity = cleanA.length > 0 && cleanB.length > 0 ? 1 - dist : 0;
 
         const sharedContainer = nodeA.containerId && nodeA.containerId === nodeB.containerId;
         const sharedFaction = nodeA.factionId && nodeA.factionId === nodeB.factionId;
 
         if (tagAffinity >= affinityThreshold || sharedContainer || (sharedFaction && dist < 0.8)) {
-          const sharedTags = nodeA.tags.filter((t) =>
-            nodeB.tags.map((x) => x.toLowerCase()).includes(t.toLowerCase()),
-          );
+          const cleanBLower = new Set(cleanB.map((x) => x.toLowerCase()));
+          const sharedTags = cleanA.filter((t) => cleanBLower.has(t.toLowerCase()));
 
           interpolations.push({
             id: `tbd-interp-${nodeA.nuid}-${nodeB.nuid}`,
@@ -177,7 +204,7 @@ export class TbdFrontierMapper {
             anchorSourceNuid: nodeA.nuid,
             anchorTargetNuid: nodeB.nuid,
             promptQuestion: `Potential narrative bridge: What connects "${nodeA.title}" to "${nodeB.title}"?`,
-            inferredTags: sharedTags.length > 0 ? sharedTags : [...nodeA.tags.slice(0, 2), ...nodeB.tags.slice(0, 2)],
+            inferredTags: sharedTags.length > 0 ? sharedTags : [...cleanA.slice(0, 2), ...cleanB.slice(0, 2)],
             resolutionMode: 'deterministic_interpolation',
           });
         }

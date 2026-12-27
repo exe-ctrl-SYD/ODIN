@@ -10,19 +10,32 @@ import {
   registerIntersect,
   registerUnion,
   runBlackboardCycle,
+  serializeLoreContext,
   tbdFrontierMapper,
   type CoreCardRecord,
   type HuginnPathEdge,
   type HuginnPathNode,
   type KnowledgeSourceDef,
+  type LoreContextEdge,
+  type LoreContextNode,
   type ObserverRole,
 } from '@workspace/core';
 import {
+  ColanderPager,
   MyceliumNetwork,
+  type ColanderStatus,
   type MyceliumShardLedgerEntry,
   type MyceliumTransferRecord,
   type RomShardName,
 } from '@workspace/core-store-json';
+import {
+  discoverVocabularyFromProse,
+  extractNinePosProfile,
+  parseLmCognitiveProposal,
+  synthesizeGroundedResponse,
+  verifyLmCognitiveProposal,
+  type LmProposalVerificationResult,
+} from '@workspace/linguistics';
 import {
   discoverCrossBoxBridges,
   runConceptPass,
@@ -37,6 +50,30 @@ const MAX_BLACKBOARD_POOL = 120;
 const MAX_FRONTIER_CARDS = 120;
 const MAX_SUBGRAPH_FRONTIER = 24;
 const MAX_BOX_GROUPS = 16;
+
+const BOILERPLATE_INDEX_TAGS = new Set<string>([
+  'self-vault-auto',
+  'odin-doc',
+  'passage',
+  'ast-ear',
+  'source-section',
+  'source-box',
+  'odin-task',
+  'cold-storage',
+  'auto-hypernym',
+]);
+
+function isTestStructureCard(card: CoreCardRecord): boolean {
+  const tags = Array.isArray(card.tags) ? card.tags : [];
+  if (tags.some((t) => String(t).trim().toLowerCase() === 'test')) return true;
+  const hay = `${card.title} ${String(card.fields?.file_path ?? '')}`.toLowerCase();
+  return (
+    hay.includes('.test.mjs') ||
+    hay.includes('.test.ts') ||
+    hay.includes('.spec.ts') ||
+    hay.includes('.spec.mjs')
+  );
+}
 
 function isCardRestricted(card: CoreCardRecord): boolean {
   const bState = card.boundary?.state ?? 'open';
@@ -72,12 +109,15 @@ function buildCardPathNode(card: CoreCardRecord, isTbd: boolean): HuginnPathNode
       missingFields.push(k);
     }
   }
+  const cleanTags = Array.isArray(card.tags)
+    ? card.tags.filter((t) => !BOILERPLATE_INDEX_TAGS.has(String(t ?? '').trim().toLowerCase()))
+    : [];
   return {
     id: card.nuid,
     nuid: card.nuid,
     title: card.title,
     sigType: String(card.sig || card.type || 'CPT').toUpperCase(),
-    tags: Array.isArray(card.tags) ? [...card.tags] : [],
+    tags: cleanTags,
     isTbd,
     authorityLayer: isTbd ? 'Unresolved' : 'Authored',
     fields: { ...(card.fields ?? {}) },
@@ -124,6 +164,8 @@ export interface InvertedBlackboardResult {
   readonly hybridTopHits: readonly InvertedBlackboardHybridHit[];
   readonly frontierGaps: readonly string[];
   readonly pointerLockedAnswer: string | null;
+  readonly traceryProse: string | null;
+  readonly traceryAbstained: boolean;
   readonly residualContextPacket: string | null;
   readonly sealedSkippedCount: number;
   readonly estimatedTokensSaved: number;
@@ -167,14 +209,24 @@ export function runInvertedBlackboardSolve(
   const accessibleByNuid = new Map<string, CoreCardRecord>();
   for (const c of accessibleCards) accessibleByNuid.set(c.nuid, c);
 
-  // Build bounded candidate pool seeded by semantic index + title/summary fallback
+  // Build bounded candidate pool seeded by semantic index + title/summary fallback (non-test preferred)
   const poolMap = new Map<string, CoreCardRecord>();
+  const nonTestAccessible = accessibleCards.filter((c) => !isTestStructureCard(c));
+  const preferredPool = nonTestAccessible.length > 0 ? nonTestAccessible : accessibleCards;
   if (query.length > 0) {
     const semHits = session.getSemanticIndex().search(query, 64);
     for (const hit of semHits) {
       const card = accessibleByNuid.get(hit.nuid);
-      if (card && poolMap.size < MAX_BLACKBOARD_POOL) {
+      if (card && !isTestStructureCard(card) && poolMap.size < MAX_BLACKBOARD_POOL) {
         poolMap.set(card.nuid, card);
+      }
+    }
+    if (poolMap.size < 4) {
+      for (const hit of semHits) {
+        const card = accessibleByNuid.get(hit.nuid);
+        if (card && poolMap.size < MAX_BLACKBOARD_POOL) {
+          poolMap.set(card.nuid, card);
+        }
       }
     }
   }
@@ -184,7 +236,7 @@ export function runInvertedBlackboardSolve(
       .split(/[^a-z0-9]+/)
       .filter((t) => t.length >= 2);
     if (qTerms.length > 0) {
-      for (const c of accessibleCards) {
+      for (const c of preferredPool) {
         if (poolMap.size >= MAX_BLACKBOARD_POOL) break;
         if (poolMap.has(c.nuid)) continue;
         const hay = `${c.title} ${getCardSummary(c)}`.toLowerCase();
@@ -194,8 +246,8 @@ export function runInvertedBlackboardSolve(
       }
     }
   }
-  if (poolMap.size < Math.min(24, accessibleCards.length)) {
-    const sorted = [...accessibleCards].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+  if (poolMap.size < Math.min(24, preferredPool.length)) {
+    const sorted = [...preferredPool].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
     for (const c of sorted) {
       if (poolMap.size >= MAX_BLACKBOARD_POOL) break;
       if (!poolMap.has(c.nuid)) poolMap.set(c.nuid, c);
@@ -215,6 +267,8 @@ export function runInvertedBlackboardSolve(
   let hybridTopHits: InvertedBlackboardHybridHit[] = [];
   let frontierGaps: string[] = [];
   let pointerLockedAnswer: string | null = null;
+  let traceryProse: string | null = null;
+  let traceryAbstained = false;
   let residualContextPacket: string | null = null;
   let rawPoolTokens = 0;
   for (const c of pool) {
@@ -255,7 +309,9 @@ export function runInvertedBlackboardSolve(
     cost: 2,
     canActivate: (ctx) => !ctx.executionCounts.get('ks:hybrid_relevance'),
     execute: (ctx) => {
-      const candidates = pool.map((c) => {
+      const nonTestPool = pool.filter((c) => !isTestStructureCard(c));
+      const rankPool = nonTestPool.length > 0 ? nonTestPool : pool;
+      const candidates = rankPool.map((c) => {
         const sum = getCardSummary(c);
         const body = sum || session.readCardBoxContent(c, options.observer, options.role).slice(0, 320);
         return {
@@ -411,12 +467,62 @@ export function runInvertedBlackboardSolve(
         frontierGaps.some((g) => g.startsWith('[missing_sig_field] ' + top.id + ':'));
 
       if (!queryIsTbd && top.scoreMilli >= 500 && !topIsFocusedGap) {
-        const ptrLines = hybridTopHits.slice(0, 3).map((h) => {
+        const topHits = hybridTopHits.slice(0, 3);
+        const ptrLines = topHits.map((h) => {
           const c = accessibleByNuid.get(h.id);
           const sum = c ? getCardSummary(c) : '';
           return `- [${h.id}] ${h.title}${sum ? `: ${sum}` : ''} (hybrid=${h.scoreMilli}m)`;
         });
         pointerLockedAnswer = ptrLines.join('\n');
+
+        // Synthesize deterministic Tracery prose bound strictly to visible Huginn-filtered @LORE_CONTEXT 1 nodes
+        const loreNodes: LoreContextNode[] = [];
+        const loreNodeIds = new Set<string>();
+        for (const h of topHits) {
+          const c = accessibleByNuid.get(h.id);
+          if (!c) continue;
+          loreNodeIds.add(c.nuid);
+          loreNodes.push({
+            id: c.nuid,
+            type: String(c.sig || c.type || 'CPT').toUpperCase(),
+            label: c.title,
+            canonicalFacts: { summary: getCardSummary(c) || c.title },
+            tags: Array.isArray(c.tags) ? c.tags.filter((t) => !BOILERPLATE_INDEX_TAGS.has(String(t).toLowerCase())) : [],
+            utilities: {},
+          });
+        }
+        const loreEdges: LoreContextEdge[] = [];
+        for (const l of world.links) {
+          if (l.isSecret && !isCreator) continue;
+          if (!loreNodeIds.has(l.sourceNuid) || !loreNodeIds.has(l.targetNuid)) continue;
+          loreEdges.push({
+            id: l.id,
+            source: l.sourceNuid,
+            relation: l.relationshipType,
+            target: l.targetNuid,
+            direction: l.direction,
+            axis: l.axis,
+          });
+        }
+        const loreContextText = serializeLoreContext({
+          version: 1,
+          nodes: loreNodes,
+          edges: loreEdges,
+          simulationState: null,
+          activeEvent: null,
+          memoryReferences: [],
+        });
+        const tracery = synthesizeGroundedResponse({
+          seed: 42,
+          loreContextText,
+          actorLabel: 'Odin',
+          goalSummary: query.slice(0, 80),
+          planSteps: ['ks:hybrid_relevance', 'ks:huginn_expand', 'ks:symbolic_pointer_mouth'],
+          requireGrounding: true,
+        });
+        traceryAbstained = Boolean(tracery.abstained);
+        traceryProse = tracery.text;
+
         ctx.board.post({
           id: 'hyp:pointer_mouth',
           panel: 'hypotheses',
@@ -523,6 +629,8 @@ export function runInvertedBlackboardSolve(
     hybridTopHits,
     frontierGaps,
     pointerLockedAnswer,
+    traceryProse,
+    traceryAbstained,
     residualContextPacket,
     sealedSkippedCount,
     estimatedTokensSaved,
@@ -626,12 +734,22 @@ export interface ValkyrieSelfEvolutionOptions {
   readonly runSandbox?: boolean;
 }
 
+export interface DiscoveredWordSummary {
+  readonly word: string;
+  readonly lemma: string;
+  readonly hypernym: string | null;
+  readonly methods: readonly string[];
+  readonly confidenceMilli: number;
+}
+
 export interface ValkyrieSelfEvolutionResult {
   readonly ok: true;
   readonly scannedProseCards: number;
   readonly stagedConcepts: readonly string[];
   readonly rejectedConcepts: readonly string[];
   readonly crossBoxBridges: readonly CrossBoxBridgeProposal[];
+  readonly discoveredWords: readonly DiscoveredWordSummary[];
+  readonly ninePosCoverage: number;
   readonly sandboxVerdict: YmirSandboxVerdict | null;
   readonly canonUnmutated: true;
 }
@@ -706,6 +824,26 @@ export function runValkyrieSelfEvolutionPass(
   );
   const crossBoxBridges = discoverCrossBoxBridges(boxMap, visibleLinks, lexicon);
 
+  const combinedProse = texts.map((t) => t.text).join('\n').slice(0, 8000);
+  const discoveryRes = combinedProse.trim()
+    ? discoverVocabularyFromProse(combinedProse, {
+        lexicon,
+        sourceDoc: 'odin-evolution',
+        maxWords: 12,
+      })
+    : { words: [] };
+  const discoveredWords: DiscoveredWordSummary[] = discoveryRes.words.map((w) => ({
+    word: w.word,
+    lemma: w.lemma,
+    hypernym: w.inferredHypernym ?? null,
+    methods: w.methods,
+    confidenceMilli: w.confidenceMilli,
+  }));
+  const posProfile = combinedProse.trim()
+    ? extractNinePosProfile(combinedProse.slice(0, 4000))
+    : null;
+  const ninePosCoverage = posProfile ? posProfile.coveredPosCount : 0;
+
   let sandboxVerdict: YmirSandboxVerdict | null = null;
   const draft = typeof options.draftLoreScript === 'string' ? options.draftLoreScript.trim() : '';
   if (draft.length > 0 || options.runSandbox) {
@@ -725,6 +863,8 @@ export function runValkyrieSelfEvolutionPass(
     stagedConcepts: conceptRes.staged.map((p) => p.phrase),
     rejectedConcepts: conceptRes.rejected.map((p) => p.phrase),
     crossBoxBridges,
+    discoveredWords,
+    ninePosCoverage,
     sandboxVerdict,
     canonUnmutated: true,
   };
@@ -792,5 +932,183 @@ export function runRatatoskrMyceliumRebalance(
     totalBandwidthBeforeMilli: res.totalBandwidthBeforeMilli,
     totalBandwidthAfterMilli: res.totalBandwidthAfterMilli,
     ledgerSnapshot,
+  };
+}
+
+export interface ColanderPagingOptions {
+  readonly mode: 'status' | 'evict' | 'page_in';
+  readonly maxHotCards?: number;
+  readonly query?: string;
+  readonly observer: string;
+  readonly role: ObserverRole;
+}
+
+export type ColanderPagingResult =
+  | {
+      readonly ok: true;
+      readonly mode: 'status' | 'evict' | 'page_in';
+      readonly hotCardCount: number;
+      readonly hotLinkCount: number;
+      readonly coldCardCount: number;
+      readonly coldBytesOnDisk: number;
+      readonly pageFilePath?: string;
+      readonly evictedCount?: number;
+      readonly restoredNuids?: readonly string[];
+      readonly restoredLinkCount?: number;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly mode: 'status' | 'evict' | 'page_in';
+    };
+
+export function isColanderPagingFailure(
+  res: ColanderPagingResult,
+): res is Extract<ColanderPagingResult, { ok: false }> {
+  return res.ok === false;
+}
+
+/**
+ * Two-tier hot/cold external-memory paging (`The Colander`) keeping low-salience neighborhoods
+ * in byte-offset JSONL outside V8's 96 MB heap and restoring them on demand.
+ */
+export function runColanderPagingAction(
+  session: OdinMcpSession,
+  options: ColanderPagingOptions,
+): ColanderPagingResult {
+  const pager: ColanderPager | undefined = session.getColanderPager?.();
+  if (!pager) {
+    return { ok: false, error: 'colander_unavailable', mode: options.mode };
+  }
+  const engine = session.getEngine();
+  const worldId = session.getWorldId();
+  const isCreator = options.role === 'creator';
+
+  const sanitizeStatus = (st: ColanderStatus) => ({
+    hotCardCount: st.hotCardCount,
+    hotLinkCount: st.hotLinkCount,
+    coldCardCount: st.coldCardCount,
+    coldBytesOnDisk: st.coldBytesOnDisk,
+    ...(isCreator ? { pageFilePath: st.pageFilePath } : {}),
+  });
+
+  if (options.mode === 'status') {
+    return { ok: true, mode: 'status', ...sanitizeStatus(pager.getStatus(engine, worldId)) };
+  }
+
+  if (session.security.readOnly) {
+    return { ok: false, error: 'read_only', mode: options.mode };
+  }
+  if (!isCreator) {
+    return { ok: false, error: 'creator_required', mode: options.mode };
+  }
+
+  if (options.mode === 'evict') {
+    const ev = pager.evictToColander(engine, {
+      worldId,
+      maxHotCards: Math.max(8, Math.trunc(options.maxHotCards ?? 500)),
+    });
+    return {
+      ok: true,
+      mode: 'evict',
+      evictedCount: ev.evictedCount,
+      ...sanitizeStatus(pager.getStatus(engine, worldId)),
+    };
+  }
+
+  const restore = pager.pageInFromColander(engine, String(options.query ?? ''), {
+    worldId,
+    maxRestore: 16,
+    includeOneHopNeighbors: true,
+  });
+  return {
+    ok: true,
+    mode: 'page_in',
+    restoredNuids: restore.restoredNuids,
+    restoredLinkCount: restore.restoredLinkCount,
+    ...sanitizeStatus(pager.getStatus(engine, worldId)),
+  };
+}
+
+export interface ProposalVerifyOptions {
+  readonly rawProposalText: string;
+  readonly fallbackAnswer?: string;
+  readonly observer: string;
+  readonly role: ObserverRole;
+  readonly actingForCreator: boolean;
+}
+
+export type ProposalVerifyResult =
+  | {
+      readonly ok: true;
+      readonly parseOk: true;
+      readonly verified: LmProposalVerificationResult;
+      readonly canonUnmutated: true;
+    }
+  | {
+      readonly ok: false;
+      readonly parseOk: false;
+      readonly error: string;
+      readonly canonUnmutated: true;
+    };
+
+export function isProposalVerifyFailure(
+  res: ProposalVerifyResult,
+): res is Extract<ProposalVerifyResult, { ok: false }> {
+  return res.ok === false;
+}
+
+/**
+ * Propose-Verify-Refine (PVR) boundary verifier for local/external LLM proposals.
+ * Enforces Heimdall visibility filtering, citation checking, and BeliefLedger trust hierarchy without mutating canon.
+ */
+export function runNeuroCognitiveProposalVerify(
+  session: OdinMcpSession,
+  options: ProposalVerifyOptions,
+): ProposalVerifyResult {
+  const parsed = parseLmCognitiveProposal(options.rawProposalText);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      parseOk: false,
+      error: parsed.parseError ?? 'invalid_proposal_json',
+      canonUnmutated: true,
+    };
+  }
+  const engine = session.getEngine();
+  const world = session.getWorld();
+  const worldId = session.getWorldId();
+  const isCreator = options.role === 'creator';
+  const visibleCards = engine.queries.card
+    .list({
+      worldId,
+      observer: options.observer,
+      role: options.role,
+      actingForCreator: options.actingForCreator,
+    })
+    .filter((c) => {
+      if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID) return false;
+      if (!isCreator && (isCardRestricted(c) || isCardHeimdallBoundaryRestricted(world, c))) {
+        return false;
+      }
+      return true;
+    });
+
+  const verified = verifyLmCognitiveProposal({
+    proposal: parsed.proposal,
+    world,
+    lexicon: session.getLexicon(),
+    beliefLedger: session.getBeliefLedger(),
+    observer: options.observer,
+    role: options.role,
+    visibleCards,
+    fallbackGroundedAnswer: options.fallbackAnswer?.trim() || 'Insufficient grounded canon evidence. [TBD]',
+  });
+
+  return {
+    ok: true,
+    parseOk: true,
+    verified,
+    canonUnmutated: true,
   };
 }

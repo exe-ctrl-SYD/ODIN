@@ -127,7 +127,11 @@ import {
   scoreMuninnInformationBottleneck,
   runValkyrieDoCalculusAce,
 } from '../valkyrieDiamonds';
-import { runRatatoskrMyceliumRebalance } from '../invertedTransducer';
+import {
+  isColanderPagingFailure,
+  runColanderPagingAction,
+  runRatatoskrMyceliumRebalance,
+} from '../invertedTransducer';
 import { scanVisibleProseWhispers } from '../idleSleep';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -2940,6 +2944,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'compile_rom',
         'rom_status',
         'mycelium_rebalance',
+        'colander_page',
       ])
       .describe('Canon persistence, directional linking, link retraction/deletion (unlink), boundary sealing, undo batchId, or workspace operation.'),
     linkId: z.string().optional().describe('Exact link ID to retract/delete when action="unlink".'),
@@ -3006,6 +3011,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Ratatoskr Mycelium Rebalance (tick=${res.tick}): shards=[${res.visibleShards.join(',')}] transfers=${res.transfers.length} redactedSecret=${res.redactedSecretTransfers} bw=${res.totalBandwidthBeforeMilli}->${res.totalBandwidthAfterMilli}m`,
           { ...res, action: 'mycelium_rebalance' },
+        );
+      }
+
+      if (args.action === 'colander_page') {
+        const rawMode = String(args.fields?.mode ?? 'status').trim().toLowerCase();
+        const mode: 'status' | 'evict' | 'page_in' =
+          rawMode === 'evict' ? 'evict' : rawMode === 'page_in' ? 'page_in' : 'status';
+        const maxHotCards =
+          typeof args.fields?.maxHotCards === 'number' ? args.fields.maxHotCards : undefined;
+        const query =
+          typeof args.fields?.query === 'string'
+            ? args.fields.query
+            : typeof args.title === 'string'
+              ? args.title
+              : '';
+        const res = runColanderPagingAction(session, {
+          mode,
+          ...(maxHotCards !== undefined ? { maxHotCards } : {}),
+          query,
+          observer: eff.observer,
+          role: eff.role,
+        });
+        if (isColanderPagingFailure(res)) {
+          return makeToolResult(`[Heimdall / Colander] ${res.error}`, { ...res, action: 'colander_page' }, true);
+        }
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Colander Pager (mode=${res.mode}): hot=${res.hotCardCount} cold=${res.coldCardCount} bytes=${res.coldBytesOnDisk}` +
+            (res.evictedCount !== undefined ? ` evicted=${res.evictedCount}` : '') +
+            (res.restoredNuids !== undefined ? ` restored=${res.restoredNuids.length}` : ''),
+          { ...res, action: 'colander_page' },
         );
       }
 

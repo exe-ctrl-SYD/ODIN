@@ -147,6 +147,8 @@ export interface IdleSleepStatus {
   readonly lastValkyrieStagedConcepts: number;
   readonly lastCrossBoxBridges: number;
   readonly lastRatatoskrTransfers: number;
+  readonly lastDiscoveredWords: number;
+  readonly lastColanderColdCards: number;
   readonly lastReceiptDigest: string | null;
 }
 
@@ -192,6 +194,8 @@ export function createIdleSleepScheduler(
   let lastValkyrieStagedConcepts = 0;
   let lastCrossBoxBridges = 0;
   let lastRatatoskrTransfers = 0;
+  let lastDiscoveredWords = 0;
+  let lastColanderColdCards = 0;
   let lastReceiptEntry: { receipt: SleepConsolidationReceipt; role: ObserverRole } | null = null;
 
   const clearTimer = (): void => {
@@ -222,6 +226,8 @@ export function createIdleSleepScheduler(
     lastValkyrieStagedConcepts,
     lastCrossBoxBridges,
     lastRatatoskrTransfers,
+    lastDiscoveredWords,
+    lastColanderColdCards,
     lastReceiptDigest: lastReceiptEntry?.receipt.outputDigest ?? null,
   });
 
@@ -425,12 +431,29 @@ export function createIdleSleepScheduler(
         });
         lastValkyrieStagedConcepts = evo.stagedConcepts.length;
         lastCrossBoxBridges = evo.crossBoxBridges.length;
+        lastDiscoveredWords = evo.discoveredWords.length;
       }
 
       // H. Ratatoskr Mycelium shard trust & verification-bandwidth rebalance.
       if (primaryRom) {
         const rebal = runRatatoskrMyceliumRebalance(session, role);
         lastRatatoskrTransfers = rebal.transfers.length;
+      }
+
+      // I. Colander cold-storage telemetry (auto-evicts strictly under extreme heap pressure on large vaults).
+      const colander = session.getColanderPager?.();
+      if (colander) {
+        let colStatus = colander.getStatus(engine, worldId);
+        if (
+          canDirectlyCommitCanon(role, false) &&
+          !session.security.readOnly &&
+          process.memoryUsage().heapUsed > heapSoftLimitBytes * 0.9 &&
+          colStatus.hotCardCount > 2500
+        ) {
+          colander.evictToColander(engine, { worldId, maxHotCards: 2000 });
+          colStatus = colander.getStatus(engine, worldId);
+        }
+        lastColanderColdCards = colStatus.coldCardCount;
       }
 
       lastNewWhispers = newWhispersAdded;

@@ -79,7 +79,9 @@ import { isCodeStructureCard } from '../idleSleep';
 import { isReflexEarMatch, isReflexMouthFailure } from '../reflexEngine';
 import { runEpistemicTopographyScout } from '../valkyrieDiamonds';
 import {
+  isProposalVerifyFailure,
   runInvertedBlackboardSolve,
+  runNeuroCognitiveProposalVerify,
   runTbdFrontierScout,
   runValkyrieSelfEvolutionPass,
 } from '../invertedTransducer';
@@ -364,6 +366,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             : res.residualContextPacket
               ? [res.residualContextPacket]
               : []),
+          ...(res.traceryProse && !res.traceryAbstained
+            ? [`// Tracery Grounded Mouth: ${res.traceryProse}`]
+            : []),
         ];
         return makeToolResult(lines.join('\n'), {
           ...res,
@@ -907,7 +912,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
   // 9. ODIN_SYNTHESIS — Dialectical Idea Synthesizer, BeliefLedger Source-Family Weighing & Canon Reconciler
   const synthesisSchema = z.object({
     action: z
-      .enum(['synthesize_ideas', 'weigh_evidence', 'reconcile_canon', 'epistemic_topography'])
+      .enum(['synthesize_ideas', 'weigh_evidence', 'reconcile_canon', 'epistemic_topography', 'verify_proposal'])
       .default('synthesize_ideas')
       .describe('Synthesize bridges/tensions, weigh independent source families, reconcile canon, or scout epistemic topography.'),
     selectedNuids: z.array(z.string()).optional(),
@@ -1349,6 +1354,45 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))),
       );
 
+      if (args.action === 'verify_proposal') {
+        const res = runNeuroCognitiveProposalVerify(session, {
+          rawProposalText: String(args.claimSubject ?? ''),
+          fallbackAnswer: args.sources?.[0]?.excerpt,
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+        });
+        session.crucible.recordStep({
+          tool: 'odin_synthesis',
+          action: 'verify_proposal',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: 'verify_proposal',
+          targetLoreScriptV5: isProposalVerifyFailure(res)
+            ? `// PVR parseError=${res.error}`
+            : `// PVR accepted=${res.verified.accepted} score=${res.verified.groundingScoreMilli}m rejected=${res.verified.rejectedClaims.length}`,
+          citedNuids: [],
+          tbdBefore: 0,
+          tbdAfter: 0,
+          rejectReason: 'none',
+        });
+        if (isProposalVerifyFailure(res)) {
+          return makeToolResult(
+            `@RUNE_CONTEXT 1\n// PVR Proposal Parse Error: ${res.error}`,
+            { ...res, action: 'verify_proposal' },
+            true,
+          );
+        }
+        const v = res.verified;
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// PVR Verifier (accepted=${v.accepted} score=${v.groundingScoreMilli}m acceptedClaims=${v.acceptedClaims.length} rejectedClaims=${v.rejectedClaims.length} canonUnmutated=true)\n` +
+            `// Answer: ${v.repairedAnswer}` +
+            (v.diagnostics.length > 0 ? `\n// Diagnostics: ${v.diagnostics.slice(0, 4).join(' | ')}` : ''),
+          { ...res, action: 'verify_proposal' },
+        );
+      }
+
       if (args.action === 'epistemic_topography') {
         const topo = runEpistemicTopographyScout(session, eff.observer, eff.role, eff.actingForCreator);
         session.crucible.recordStep({
@@ -1759,7 +1803,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           ? ` sandboxPassed=${res.sandboxVerdict.passed}(det=${res.sandboxVerdict.deterministic})`
           : '';
         const lines = [
-          `@RUNE_CONTEXT 1\n// Valkyrie Self-Evolution Pass (scanned=${res.scannedProseCards} staged=${res.stagedConcepts.length} rejected=${res.rejectedConcepts.length} bridges=${res.crossBoxBridges.length}${sandboxSummary} canonUnmutated=true)`,
+          `@RUNE_CONTEXT 1\n// Valkyrie Self-Evolution Pass (scanned=${res.scannedProseCards} staged=${res.stagedConcepts.length} rejected=${res.rejectedConcepts.length} bridges=${res.crossBoxBridges.length} discoveredWords=${res.discoveredWords.length} pos9=${res.ninePosCoverage}/9${sandboxSummary} canonUnmutated=true)`,
           ...(res.stagedConcepts.length > 0 ? [`// Staged Concepts: ${res.stagedConcepts.join(', ')}`] : []),
           ...(res.crossBoxBridges.length > 0
             ? res.crossBoxBridges

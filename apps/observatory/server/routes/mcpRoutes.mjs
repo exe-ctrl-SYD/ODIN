@@ -16,6 +16,7 @@ import {
 } from '../../../../packages/core/dist/index.js';
 import {
   CartridgeConsole,
+  ColanderPager,
   MyceliumNetwork,
   SealShardedRomReader,
   compileSealShardedRom,
@@ -493,6 +494,12 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
         rt.state.myceliumNetwork = new MyceliumNetwork();
       }
       return rt.state.myceliumNetwork;
+    },
+    getColanderPager() {
+      if (!rt.state.colanderPager) {
+        rt.state.colanderPager = new ColanderPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
+      }
+      return rt.state.colanderPager;
     },
     async stepTaskCard(taskNuidOrRef, observer, role) {
       const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';
