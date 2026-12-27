@@ -77,6 +77,10 @@ import {
   type KvasirResolveOptions,
 } from './kvasir';
 import {
+  createOdinReflexRegistry,
+  type OdinReflexRegistry,
+} from './reflexEngine';
+import {
   acquireWorkspaceLockfile,
   createSecurityConfigFromEnv,
   type McpSecurityConfig,
@@ -117,6 +121,7 @@ export interface OdinMcpSession {
   getBehavioralControlState?(): DualControlState;
   setBehavioralControlState?(next: DualControlState): void;
   getYmirOrgan(): YmirOrgan;
+  getReflexRegistry?(): OdinReflexRegistry;
   getRspEngine(): MetacognitiveRspEngine;
   getBeliefLedger(): BeliefLedger;
   getNarratorReadingStore?(): NarratorReadingStore;
@@ -222,6 +227,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const semanticIndex = new LocalSemanticIndex();
   const situationalCortex = new SituationalCortex({ seed: 42 });
   const ymirOrgan = new YmirOrgan({ mode: 'propose_only', seed: 42 });
+  const reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: security.readOnly });
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
@@ -333,6 +339,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     crucible.rebindWorkspaceDir(wsPaths.dir);
+    reflexRegistry.rebindWorkspaceDir(wsPaths.dir);
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
     const nowIso = new Date().toISOString();
@@ -688,6 +695,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       behavioralControlState = next;
     },
     getYmirOrgan: () => ymirOrgan,
+    getReflexRegistry: () => reflexRegistry,
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => beliefLedger,
     getNarratorReadingStore: () => narratorReadingStore,

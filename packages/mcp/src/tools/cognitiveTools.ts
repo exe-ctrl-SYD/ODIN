@@ -75,6 +75,8 @@ import {
   type OdinMcpSession,
 } from '../headlessSession';
 import { getWorldAdjacencyIndex } from './pantheonTools';
+import { isCodeStructureCard } from '../idleSleep';
+import { isReflexEarMatch, isReflexMouthFailure } from '../reflexEngine';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import { isGjallarhornAmbiguous, soundGjallarhornPlan } from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -1228,15 +1230,25 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
       if (resolvedSelectedNuids && resolvedSelectedNuids.length > 0) {
         const selSet = new Set(resolvedSelectedNuids);
         targetCards = visibleCards.filter((c) => selSet.has(c.nuid));
-      } else if (visibleCards.length > 500) {
-        const adj = getWorldAdjacencyIndex(world);
-        targetCards = [...visibleCards]
-          .sort((a, b) => {
-            const da = (adj.out.get(a.nuid)?.length ?? 0) + (adj.inc.get(a.nuid)?.length ?? 0);
-            const db = (adj.out.get(b.nuid)?.length ?? 0) + (adj.inc.get(b.nuid)?.length ?? 0);
-            return db !== da ? db - da : compareCodeUnit(a.nuid, b.nuid);
-          })
-          .slice(0, args.action === 'reconcile_canon' ? 400 : 200);
+      } else {
+        let candidatePool = visibleCards;
+        if (args.action === 'synthesize_ideas') {
+          const nonCodeCards = visibleCards.filter((c) => !isCodeStructureCard(c));
+          if (nonCodeCards.length >= 2) candidatePool = nonCodeCards;
+        }
+        const cap = args.action === 'reconcile_canon' ? 400 : 200;
+        if (candidatePool.length > cap) {
+          const adj = getWorldAdjacencyIndex(world);
+          targetCards = [...candidatePool]
+            .sort((a, b) => {
+              const da = (adj.out.get(a.nuid)?.length ?? 0) + (adj.inc.get(a.nuid)?.length ?? 0);
+              const db = (adj.out.get(b.nuid)?.length ?? 0) + (adj.inc.get(b.nuid)?.length ?? 0);
+              return db !== da ? db - da : compareCodeUnit(a.nuid, b.nuid);
+            })
+            .slice(0, cap);
+        } else {
+          targetCards = candidatePool;
+        }
       }
       const targetSet = new Set(targetCards.map((c) => c.nuid));
       const visibleLinks = world.links.filter(
@@ -1772,6 +1784,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         'job_status',
         'job_list',
         'job_cancel',
+        'reflex_mine',
+        'reflex_run',
       ])
       .default('weaning_gauge')
       .describe('Inward Crucible controls: Transducer Sovereignty gauge, Rune Descent Brier/ECE calibration, CPU Sleep Cycle staged for review (sleep_accept writes it), 8-Sleep Forgetting Audit, Refinery v2 sidecar-masked distillation, Opt-Out / Purge, or poll/cancel background sleep jobs.'),
@@ -1786,6 +1800,8 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
     jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),
     maxActions: z.number().int().min(1).max(50).optional().describe('Max actions per sleep step (default 10).'),
     fullScan: z.boolean().optional().describe('Force full-vault sleep scan instead of incremental dirty-card sleep.'),
+    inputText: z.string().optional(),
+    bindings: z.record(z.string(), z.string()).optional(),
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
   });
@@ -1805,10 +1821,81 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (args.action === 'weaning_gauge') {
         const snap = session.crucible.getSovereigntySnapshot();
+        const reflexMetrics = session.getReflexRegistry?.()?.getMetrics() ?? null;
+        const reflexSuffix = reflexMetrics
+          ? ` reflexes=${reflexMetrics.activeRuleCount} hits=${reflexMetrics.reflexParseHits + reflexMetrics.reflexRealizeHits} tokensSaved=~${reflexMetrics.estimatedLlmTokensSaved}`
+          : '';
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Odin Crucible Sovereignty: optOut=${snap.optOut} deterministicRatio=${(snap.metrics.sovereigntyRatioMilli / 10).toFixed(1)}% (${snap.metrics.deterministicOrganSolvedOps}/${snap.metrics.totalCognitiveOps}) brierMilli=${snap.brierScoreMilli}`,
-          { ok: true, action: 'weaning_gauge', sovereignty: snap },
+          `@RUNE_CONTEXT 1\n// Odin Crucible Sovereignty: optOut=${snap.optOut} deterministicRatio=${(snap.metrics.sovereigntyRatioMilli / 10).toFixed(1)}% (${snap.metrics.deterministicOrganSolvedOps}/${snap.metrics.totalCognitiveOps}) brierMilli=${snap.brierScoreMilli}${reflexSuffix}`,
+          {
+            ok: true,
+            action: 'weaning_gauge',
+            sovereignty: snap,
+            ...(reflexMetrics ? { reflexMetrics } : {}),
+          },
         );
+      }
+
+      if (args.action === 'reflex_run') {
+        const registry = session.getReflexRegistry?.();
+        if (!registry) {
+          return makeToolResult('Reflex registry unavailable in this session.', { ok: false, error: 'reflex_unavailable' }, true);
+        }
+        if (args.bindings) {
+          const ruleId = String(args.conceptId ?? '').trim();
+          const out = registry.realizeMouth(ruleId, args.bindings);
+          if (!isReflexMouthFailure(out)) {
+            session.crucible.recordStep({
+              tool: 'odin_crucible',
+              action: 'reflex_run',
+              observer: eff.observer,
+              role: eff.role,
+              deterministicOrganSolved: true,
+              sourceText: ruleId,
+              targetLoreScriptV5: out.text,
+              citedNuids: [],
+              tbdBefore: 0,
+              tbdAfter: 0,
+              rejectReason: 'none',
+            });
+            return makeToolResult(
+              `@RUNE_CONTEXT 1\n// Reflex Mouth [${out.ruleId}] (0 LLM tokens, ~${out.tokensSavedEstimate} saved): ${out.text}`,
+              { ok: true, action: 'reflex_run', mode: 'mouth', ...out },
+            );
+          }
+          return makeToolResult(
+            `Reflex Mouth failed (${out.error})${out.missingSlots ? `: missing ${out.missingSlots.join(', ')}` : ''}.`,
+            { action: 'reflex_run', mode: 'mouth', ...out },
+            true,
+          );
+        }
+        if (args.inputText !== undefined) {
+          const ear = registry.matchEar(args.inputText);
+          if (isReflexEarMatch(ear)) {
+            session.crucible.recordStep({
+              tool: 'odin_crucible',
+              action: 'reflex_run',
+              observer: eff.observer,
+              role: eff.role,
+              deterministicOrganSolved: true,
+              sourceText: args.inputText,
+              targetLoreScriptV5: `// Ear matched ${ear.ruleId}`,
+              citedNuids: [],
+              tbdBefore: 0,
+              tbdAfter: 0,
+              rejectReason: 'none',
+            });
+            return makeToolResult(
+              `@RUNE_CONTEXT 1\n// Reflex Ear [${ear.ruleId}] (0 LLM tokens, ~${ear.tokensSavedEstimate} saved): ${JSON.stringify(ear.bindings)}`,
+              { ok: true, action: 'reflex_run', mode: 'ear', ...ear },
+            );
+          }
+          return makeToolResult(
+            `@RUNE_CONTEXT 1\n// Reflex Ear miss (checked=${ear.checkedRules}): fallback to transducer.`,
+            { ok: true, action: 'reflex_run', mode: 'ear', ...ear },
+          );
+        }
+        return makeToolResult('Provide "inputText" (Ear) or "conceptId" + "bindings" (Mouth).', { ok: false, error: 'missing_reflex_args' }, true);
       }
 
       if (args.action === 'forgetting_audit') {
@@ -1825,6 +1912,37 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
 
       if (eff.role !== 'creator') {
         return makeToolResult('[Heimdall Gate] Crucible dataset/opt-out/sleep controls require creator clearance.', { ok: false, error: 'creator_required' }, true);
+      }
+
+      if (args.action === 'reflex_mine') {
+        const registry = session.getReflexRegistry?.();
+        if (!registry) {
+          return makeToolResult('Reflex registry unavailable in this session.', { ok: false, error: 'reflex_unavailable' }, true);
+        }
+        const report = registry.mineFromWorld(session.getEngine(), session.getWorldId(), eff.observer, eff.role);
+        session.crucible.recordStep({
+          tool: 'odin_crucible',
+          action: 'reflex_mine',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: 'reflex_mine',
+          targetLoreScriptV5: `// Reflex rules=${report.activeRuleCount} avgNcd=${report.avgCompressionSavingsMilli}m`,
+          citedNuids: [],
+          tbdBefore: 0,
+          tbdAfter: 0,
+          rejectReason: 'none',
+        });
+        const topLines = report.rules
+          .slice(0, 6)
+          .map((e) => `  - [${e.rule.id}] fit=${e.rule.fitnessMilli}m ncd=${e.compressionSavingsMilli}m hits=${e.hits} pattern="${e.rule.pattern}"`);
+        return makeToolResult(
+          [
+            `@RUNE_CONTEXT 1\n// Zero-LLM Reflex Mining: active=${report.activeRuleCount} candidates=${report.minedCandidates} acceptedNcd=${report.acceptedByNcd} rejectedNcd=${report.rejectedByNcd} rejectedTir=${report.rejectedByTir} pruned=${report.prunedBySlimeMold} avgSavings=${report.avgCompressionSavingsMilli}m`,
+            ...topLines,
+          ].join('\n'),
+          { ok: true, action: 'reflex_mine', report },
+        );
       }
 
       if (args.action === 'predict') {

@@ -22,6 +22,7 @@ import {
   OdinInwardCrucible,
   OdinMcpJobManager,
   createOdinMcpServer,
+  createOdinReflexRegistry,
   createSecurityConfigFromEnv,
   kvasirResolveCardRef,
 } from '../../../../packages/mcp/dist/index.js';
@@ -298,6 +299,12 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
       rt.state.behavioralControlState = next;
     },
     getYmirOrgan: () => rt.state.ymirOrgan,
+    getReflexRegistry() {
+      if (!rt.state.reflexRegistry) {
+        rt.state.reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: false });
+      }
+      return rt.state.reflexRegistry;
+    },
     getRspEngine: () => rspEngine,
     getBeliefLedger: () => ensureBeliefLedger(),
     getNarratorReadingStore: () => ensureNarratorReadingStore(),

@@ -12,6 +12,7 @@ export * from './prompts';
 export * from './kvasir';
 export * from './gjallarhorn';
 export * from './idleSleep';
+export * from './reflexEngine';
 export * from './server';
 export {
   splitMarkdownByHeadings,

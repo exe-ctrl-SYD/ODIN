@@ -137,6 +137,8 @@ export interface IdleSleepStatus {
   readonly lastStagedCount: number;
   readonly lastYmirMood: string | null;
   readonly lastWakeUpCount: number;
+  readonly lastReflexRuleCount: number;
+  readonly lastReflexTokensSaved: number;
   readonly lastReceiptDigest: string | null;
 }
 
@@ -176,6 +178,8 @@ export function createIdleSleepScheduler(
   let lastStagedCount = 0;
   let lastYmirMood: string | null = null;
   let lastWakeUpCount = 0;
+  let lastReflexRuleCount = 0;
+  let lastReflexTokensSaved = 0;
   let lastReceiptEntry: { receipt: SleepConsolidationReceipt; role: ObserverRole } | null = null;
 
   const clearTimer = (): void => {
@@ -200,6 +204,8 @@ export function createIdleSleepScheduler(
     lastStagedCount,
     lastYmirMood,
     lastWakeUpCount,
+    lastReflexRuleCount,
+    lastReflexTokensSaved,
     lastReceiptDigest: lastReceiptEntry?.receipt.outputDigest ?? null,
   });
 
@@ -371,6 +377,14 @@ export function createIdleSleepScheduler(
       // D. Refresh Norn wakeup queue snapshot count.
       const wakeUp = buildWakeUpActionQueueFromWorld(world, { observer, role, limit: 12 });
       lastWakeUpCount = wakeUp.length;
+
+      // E. Zero-LLM reflex mining (Template Mining + Forseti NCD + Bifröst Optics + Slime-Mold).
+      const reflexRegistry = session.getReflexRegistry?.();
+      if (reflexRegistry && canDirectlyCommitCanon(role, false)) {
+        const reflexReport = reflexRegistry.mineFromWorld(engine, worldId, observer, role);
+        lastReflexRuleCount = reflexReport.activeRuleCount;
+        lastReflexTokensSaved = reflexRegistry.getMetrics().estimatedLlmTokensSaved;
+      }
 
       lastNewWhispers = newWhispersAdded;
       lastCycleAtMs = Date.now();
