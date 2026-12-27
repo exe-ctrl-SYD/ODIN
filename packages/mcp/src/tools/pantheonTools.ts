@@ -7,8 +7,10 @@ import { z } from 'zod';
 import {
   CognitiveSymbolTable,
   FactArena,
+  FactKind,
   LORESCRIPT_V5_GBNF_GRAMMAR,
   NEUTRAL_TEST_WORD_TABLES,
+  TBD_SENTINEL,
   answerQuestionFromPassages,
   applyDataJitsuShield,
   buildCanonicalTaskFields,
@@ -4062,16 +4064,31 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'query') {
+        const visibleCards = engine.queries.card.list({
+          worldId,
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+        });
+        const resolveGraphNodeRef = (ref: string): string => {
+          const clean = ref.trim();
+          if (!clean) return clean;
+          const byId = visibleCards.find((c) => c.nuid === clean);
+          if (byId) return byId.nuid;
+          const low = clean.toLowerCase();
+          const byTitle = visibleCards.find((c) => c.title.trim().toLowerCase() === low);
+          return byTitle ? byTitle.nuid : clean;
+        };
         const graphQuery = parseLoreScriptQueryDirective(src);
         if (graphQuery) {
-          const visibleCards = engine.queries.card.list({
-            worldId,
-            observer: eff.observer,
-            role: eff.role,
-            actingForCreator: eff.actingForCreator,
-          });
+          const resolvedQuery =
+            graphQuery.op === 'parents'
+              ? { ...graphQuery, target: resolveGraphNodeRef(graphQuery.target) }
+              : graphQuery.op === 'bfs'
+                ? { ...graphQuery, start: resolveGraphNodeRef(graphQuery.start) }
+                : { ...graphQuery, from: resolveGraphNodeRef(graphQuery.from), to: resolveGraphNodeRef(graphQuery.to) };
           const dgi = buildDirectedGraphIndexFromCoreWorld(visibleCards, world.links);
-          const res = executeLoreGraphQuery(dgi, graphQuery);
+          const res = executeLoreGraphQuery(dgi, resolvedQuery);
           const resolveTitle = (nuid: string): string => {
             const c = world.cards.get(nuid);
             return c ? `${c.title} (${nuid})` : nuid;
@@ -4085,14 +4102,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           return makeToolResult(
             [
-              `@RUNE_CONTEXT 1\n// @QUERY(${graphQuery.op}) -> ${res.answerNodes.length} node(s), ${res.proofEdges.length} proof edge(s)`,
+              `@RUNE_CONTEXT 1\n// @QUERY(${resolvedQuery.op}) -> ${res.answerNodes.length} node(s), ${res.proofEdges.length} proof edge(s)`,
               ...answerLines,
               ...(edgeLines.length > 0 ? ['// Proof Edges:', ...edgeLines] : []),
             ].join('\n') + overflow,
             {
               ok: true,
               action: 'query',
-              directive: graphQuery,
+              directive: resolvedQuery,
               resolvedAnswers: res.answerNodes.slice(0, 100).map((id) => ({
                 nuid: id,
                 title: world.cards.get(id)?.title ?? id,
@@ -4102,10 +4119,60 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           );
         }
         const lidDir = parseCognitiveLidQueryDirective(src);
+        if (lidDir && lidDir.op === 'children') {
+          const targetNuid = resolveGraphNodeRef(lidDir.target);
+          const visibleSet = new Set(visibleCards.map((c) => c.nuid));
+          const childNuids: string[] = [];
+          const proofEdges: Array<{ source: string; relation: string; target: string }> = [];
+          const seenChildren = new Set<string>();
+          if (visibleSet.has(targetNuid)) {
+            for (const l of world.links) {
+              if (l.isSecret && !eff.actingForCreator) continue;
+              if (l.sourceNuid === targetNuid && visibleSet.has(l.targetNuid)) {
+                if (!seenChildren.has(l.targetNuid)) {
+                  seenChildren.add(l.targetNuid);
+                  childNuids.push(l.targetNuid);
+                }
+                proofEdges.push({ source: l.sourceNuid, relation: l.relationshipType, target: l.targetNuid });
+              } else if (l.direction === 'bidirectional' && l.targetNuid === targetNuid && visibleSet.has(l.sourceNuid)) {
+                if (!seenChildren.has(l.sourceNuid)) {
+                  seenChildren.add(l.sourceNuid);
+                  childNuids.push(l.sourceNuid);
+                }
+                proofEdges.push({ source: l.targetNuid, relation: l.relationshipType, target: l.sourceNuid });
+              }
+            }
+          }
+          const resolveTitle = (nuid: string): string => {
+            const c = world.cards.get(nuid);
+            return c ? `${c.title} (${nuid})` : nuid;
+          };
+          const answerLines = childNuids.slice(0, 40).map((id) => `- ${resolveTitle(id)}`);
+          const edgeLines = proofEdges
+            .slice(0, 40)
+            .map((e) => `  [[${world.cards.get(e.source)?.title ?? e.source}]] >>${e.relation}>> [[${world.cards.get(e.target)?.title ?? e.target}]]`);
+          return makeToolResult(
+            [
+              `@RUNE_CONTEXT 1\n// @QUERY(children) -> ${childNuids.length} node(s), ${proofEdges.length} proof edge(s)`,
+              ...answerLines,
+              ...(edgeLines.length > 0 ? ['// Proof Edges:', ...edgeLines] : []),
+            ].join('\n'),
+            {
+              ok: true,
+              action: 'query',
+              directive: { ...lidDir, target: targetNuid },
+              resolvedAnswers: childNuids.slice(0, 100).map((id) => ({
+                nuid: id,
+                title: world.cards.get(id)?.title ?? id,
+              })),
+              result: { answerNodes: childNuids, proofEdges },
+            },
+          );
+        }
         const prog = compileLoreScriptProgram(src);
         if (!lidDir && (!prog.queries || prog.queries.length === 0)) {
           return makeToolResult(
-            `@RUNE_CONTEXT 1\n// Invalid @QUERY syntax: "${src}"\n// Expected: @QUERY:parents("Card Title") | @QUERY:bfs("Card Title", 2) | @QUERY:path("From", "To") | @QUERY:lid("Card Title")`,
+            `@RUNE_CONTEXT 1\n// Invalid @QUERY syntax: "${src}"\n// Expected: @QUERY:parents("Card Title") | @QUERY:children("Card Title") | @QUERY:bfs("Card Title", 2) | @QUERY:path("From", "To") | @QUERY:lid("Card Title")`,
             { ok: false, action: 'query', error: 'invalid_query_syntax' },
             true,
           );
@@ -4117,16 +4184,33 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'eval') {
+        const v5 = compileLoreScriptProgram(src);
         const evaluated = evaluateLoreScript(src);
+        const safeBindings: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(v5.ruleset.bindings)) {
+          safeBindings[k] = v === TBD_SENTINEL ? '[TBD]' : v;
+        }
+        const allDiags = [...v5.ruleset.diagnostics, ...evaluated.errors];
+        const hasErrors = v5.ruleset.diagnostics.some((d) => d.severity === 'error') || evaluated.errors.length > 0;
+        const bindingLines = Object.entries(safeBindings).map(([k, v]) => `  $${k} = ${String(v)}`);
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Reactive Math & Token DAG (${evaluated.tokens.length} tokens, ${evaluated.errors.length} diagnostics)`,
+          [
+            `@RUNE_CONTEXT 1\n// Reactive Math & Token DAG (${Object.keys(safeBindings).length} bindings, ${evaluated.tokens.length} tokens, ${allDiags.length} diagnostics)`,
+            ...bindingLines,
+          ].join('\n'),
           {
-            ok: evaluated.errors.length === 0,
+            ok: !hasErrors,
             action: 'eval',
+            bindings: safeBindings,
+            tbdBindings: v5.ruleset.tbdBindings,
+            ruleset: {
+              ...v5.ruleset,
+              bindings: safeBindings,
+            },
             tokens: evaluated.tokens,
-            diagnostics: evaluated.errors,
+            diagnostics: allDiags,
           },
-          evaluated.errors.length > 0,
+          hasErrors,
         );
       }
 
@@ -4411,6 +4495,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const symbols = new CognitiveSymbolTable();
         const arena = new FactArena({ symbols });
         loadWorldIntoArena(world, arena);
+        if (args.facts && typeof args.facts === 'object') {
+          for (const [k, v] of Object.entries(args.facts)) {
+            const keyId = symbols.internKey(k);
+            if (typeof v === 'boolean') {
+              arena.setFact(1, keyId, FactKind.BOOL, v ? 1 : 0);
+            } else if (typeof v === 'number' && Number.isFinite(v)) {
+              arena.setFact(1, keyId, FactKind.MILLI, Math.round(v * 1000));
+            } else if (v !== undefined && v !== null) {
+              arena.setFact(1, keyId, FactKind.SYMBOL, symbols.internSymbol(String(v)));
+            }
+          }
+        }
         const rootTaskId = args.goal?.trim() || taskKeys[0] || 'root';
         const plan = planHtnTask({
           domain,

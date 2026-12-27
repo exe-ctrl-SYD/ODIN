@@ -313,8 +313,12 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           });
           problem = { variables: vars, constraints: defs };
         }
-        if (!problem) {
-          return makeToolResult('Provide "variables"+"constraints" or "@CONSTRAINT" in "loreScriptSource".', { ok: false, error: 'missing_csp' }, true);
+        if (!problem || problem.variables.length === 0) {
+          return makeToolResult(
+            'No CSP variables parsed. Provide "variables"+"constraints" or valid "@CONSTRAINT" (e.g. @CONSTRAINT:p { var A: 1, 2; var B: 1, 2; A != B }) in "loreScriptSource".',
+            { ok: false, error: 'missing_csp' },
+            true,
+          );
         }
         const solved = collapseSuperpositions(problem, { mode: args.cspMode ?? 'solve_one', seed: 42 });
         const countRes = countCspSolutionsUpTo(problem, 4);
