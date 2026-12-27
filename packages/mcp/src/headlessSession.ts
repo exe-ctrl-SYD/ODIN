@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CardBodyBlobStore,
+  CartridgeConsole,
   NARRATOR_READINGS_SIDECAR_FILENAME,
+  SealShardedRomReader,
+  compileSealShardedRom,
   createMountedCartridgeIndex,
   loadNarratorReadingSidecar,
   loadOrganControlState,
@@ -24,6 +27,8 @@ import {
   type FractalWorkspaceManifest,
   type FractalWorkspacePaths,
   type MountedCartridgeIndex,
+  type RomCompileReport,
+  type RomShardName,
 } from '@workspace/core-store-json';
 import {
   ALCHEMICAL_MARKS,
@@ -150,6 +155,16 @@ export interface OdinMcpSession {
   runIdleSleepNow?(): IdleSleepStatus;
   getLastConsolidationReceipt?(): { receipt: SleepConsolidationReceipt; role: ObserverRole } | null;
   setLastConsolidationReceipt?(entry: { receipt: SleepConsolidationReceipt; role: ObserverRole }): void;
+  compileWorkspaceRom?(): RomCompileReport;
+  getRomStatus?(role: ObserverRole): {
+    mounted: boolean;
+    romDir: string;
+    openedShards: readonly RomShardName[];
+    beaconCount: number;
+    crossingCount: number;
+    deltaCardCount: number;
+  };
+  getCartridgeConsole?(): CartridgeConsole;
   close(): void;
 }
 
@@ -230,6 +245,24 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   const reflexRegistry = createOdinReflexRegistry({ workspaceDir: wsPaths.dir, readOnly: security.readOnly });
   const rspEngine = new MetacognitiveRspEngine();
   const mountedCartridges = createMountedCartridgeIndex();
+  let cartridgeConsole = new CartridgeConsole({
+    walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
+  });
+  const autoMountRomIfPresent = (): void => {
+    const romDir = path.join(wsPaths.dir, 'rom');
+    if (fs.existsSync(path.join(romDir, 'manifest.json'))) {
+      try {
+        cartridgeConsole.mountCartridge('primary', romDir, security.maxRole);
+      } catch {
+        // non-fatal ROM auto-mount failure
+      }
+    }
+  };
+  const closeCartridgeConsole = (): void => {
+    for (const id of cartridgeConsole.listCartridgeIds()) {
+      cartridgeConsole.unmountCartridge(id);
+    }
+  };
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
   let narratorReadingStore = new NarratorReadingStore();
   const organStatePath = () => path.join(wsPaths.dir, 'odin-organ-state.json');
@@ -340,6 +373,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastCortexSaveHash = '';
     crucible.rebindWorkspaceDir(wsPaths.dir);
     reflexRegistry.rebindWorkspaceDir(wsPaths.dir);
+    closeCartridgeConsole();
+    cartridgeConsole = new CartridgeConsole({
+      walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl'),
+    });
+    autoMountRomIfPresent();
 
     const loadedManifest = loadWorkspaceManifest(wsPaths.manifestPath);
     const nowIso = new Date().toISOString();
@@ -723,8 +761,60 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     runIdleSleepNow: () => idleScheduler!.runCycleNow('manual'),
     getLastConsolidationReceipt: () => idleScheduler?.getLastConsolidationReceipt() ?? null,
     setLastConsolidationReceipt: (entry) => idleScheduler?.setLastConsolidationReceipt(entry),
+    compileWorkspaceRom(): RomCompileReport {
+      const world = engine.store.getWorld('default');
+      const liveCards = Array.from(world.cards.values()).filter((c) => c && !c.deleted);
+      const romDir = path.join(wsPaths.dir, 'rom');
+      closeCartridgeConsole();
+      const report = compileSealShardedRom(romDir, liveCards, world.links);
+      cartridgeConsole = new CartridgeConsole({
+        walPath: path.join(romDir, 'delta.wal.jsonl'),
+      });
+      cartridgeConsole.mountCartridge('primary', romDir, security.maxRole);
+      return report;
+    },
+    getRomStatus(role: ObserverRole) {
+      const romDir = path.join(wsPaths.dir, 'rom');
+      const hasManifest = fs.existsSync(path.join(romDir, 'manifest.json'));
+      if (!hasManifest) {
+        return {
+          mounted: false,
+          romDir,
+          openedShards: [] as readonly RomShardName[],
+          beaconCount: 0,
+          crossingCount: 0,
+          deltaCardCount: 0,
+        };
+      }
+      const existingPrimary = cartridgeConsole.getCartridge('primary');
+      if (existingPrimary && existingPrimary.role === role) {
+        return {
+          mounted: true,
+          romDir,
+          openedShards: existingPrimary.getOpenedShards(),
+          beaconCount: existingPrimary.getPinnedLod2Beacons().length,
+          crossingCount: existingPrimary.getVisibleCrossings().length,
+          deltaCardCount: cartridgeConsole.delta.getDeltaCounts().edits,
+        };
+      }
+      const reader = new SealShardedRomReader(romDir, role);
+      try {
+        return {
+          mounted: Boolean(existingPrimary),
+          romDir,
+          openedShards: reader.getOpenedShards(),
+          beaconCount: reader.getPinnedLod2Beacons().length,
+          crossingCount: reader.getVisibleCrossings().length,
+          deltaCardCount: cartridgeConsole.delta.getDeltaCounts().edits,
+        };
+      } finally {
+        reader.close();
+      }
+    },
+    getCartridgeConsole: () => cartridgeConsole,
     close() {
       idleScheduler?.close();
+      closeCartridgeConsole();
       jobs.cancelAll();
       lockHandle?.release();
       lockHandle = null;

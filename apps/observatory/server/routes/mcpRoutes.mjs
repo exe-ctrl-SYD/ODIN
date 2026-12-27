@@ -15,6 +15,9 @@ import {
   stripShadowBoxText,
 } from '../../../../packages/core/dist/index.js';
 import {
+  CartridgeConsole,
+  SealShardedRomReader,
+  compileSealShardedRom,
   loadWorkspaceManifest,
   resolveWorkspacePaths,
 } from '../../../../packages/core-store-json/dist/index.js';
@@ -444,6 +447,45 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     },
     setLastConsolidationReceipt(entry) {
       rt.state.lastMcpConsolidationReceipt = entry;
+    },
+    compileWorkspaceRom() {
+      const world = rt.state.engine.store.getWorld('default');
+      const liveCards = Array.from(world.cards.values()).filter((c) => c && !c.deleted);
+      const romDir = path.join(wsPaths.dir, 'rom');
+      const report = compileSealShardedRom(romDir, liveCards, world.links);
+      if (rt.state.cartridgeConsole) {
+        for (const id of rt.state.cartridgeConsole.listCartridgeIds()) {
+          rt.state.cartridgeConsole.unmountCartridge(id);
+        }
+      }
+      rt.state.cartridgeConsole = new CartridgeConsole({ walPath: path.join(romDir, 'delta.wal.jsonl') });
+      rt.state.cartridgeConsole.mountCartridge('primary', romDir, 'creator');
+      return report;
+    },
+    getRomStatus(role) {
+      const romDir = path.join(wsPaths.dir, 'rom');
+      if (!fs.existsSync(path.join(romDir, 'manifest.json'))) {
+        return { mounted: false, romDir, openedShards: [], beaconCount: 0, crossingCount: 0, deltaCardCount: 0 };
+      }
+      const reader = new SealShardedRomReader(romDir, role);
+      try {
+        return {
+          mounted: Boolean(rt.state.cartridgeConsole?.getCartridge('primary')),
+          romDir,
+          openedShards: reader.getOpenedShards(),
+          beaconCount: reader.getPinnedLod2Beacons().length,
+          crossingCount: reader.getVisibleCrossings().length,
+          deltaCardCount: rt.state.cartridgeConsole?.delta.getDeltaCounts().edits ?? 0,
+        };
+      } finally {
+        reader.close();
+      }
+    },
+    getCartridgeConsole() {
+      if (!rt.state.cartridgeConsole) {
+        rt.state.cartridgeConsole = new CartridgeConsole({ walPath: path.join(wsPaths.dir, 'rom', 'delta.wal.jsonl') });
+      }
+      return rt.state.cartridgeConsole;
     },
     async stepTaskCard(taskNuidOrRef, observer, role) {
       const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';

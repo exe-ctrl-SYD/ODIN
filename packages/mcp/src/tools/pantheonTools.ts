@@ -31,6 +31,7 @@ import {
   createCoreDrives,
   createMcpToolDispatcher,
   createTagBehaviorRegistryForPacks,
+  deduplicateHorizonByCmi,
   detectTaskScopeSignals,
   evaluateLoreScript,
   evaluateUnifiedSmartActions,
@@ -120,6 +121,11 @@ import {
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
+import {
+  isValkyrieDoCalculusFailure,
+  scoreMuninnInformationBottleneck,
+  runValkyrieDoCalculusAce,
+} from '../valkyrieDiamonds';
 import { scanVisibleProseWhispers } from '../idleSleep';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -2714,6 +2720,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
       }
 
+      // Apply Forseti CMI redundancy killer over neighbor nodes conditioned on focal Lid (zero context loss).
+      const queryForCmi = question || focalMaskInfo.card.title;
+      let cmiDroppedCount = 0;
+      let finalPacketNodes = packetNodes;
+      let finalPacketEdges = packetEdges;
+      const neighborNodes = packetNodes.filter((n) => n.id !== focalMaskInfo.card.nuid);
+      if (neighborNodes.length > 0 && queryForCmi) {
+        const focalSummary = `${focalMaskInfo.card.title} ${getCardSummary(focalMaskInfo.card)}`;
+        const dedup = deduplicateHorizonByCmi(
+          neighborNodes.map((n) => ({
+            id: n.id,
+            text: `${n.label ?? ''} ${n.canonicalFacts?.summary ?? ''}`.trim(),
+            baseScoreMilli: 500,
+          })),
+          {
+            goalText: queryForCmi,
+            parentLidText: focalSummary,
+            minResidualMilli: 1,
+            maxSelected: neighborNodes.length,
+            observerRole: eff.role,
+          },
+        );
+        cmiDroppedCount = dedup.suppressed.length;
+        if (dedup.selected.length > 0 && cmiDroppedCount > 0) {
+          const keptIds = new Set<string>([focalMaskInfo.card.nuid, ...dedup.selected.map((s) => s.candidate.id)]);
+          finalPacketNodes = packetNodes.filter((n) => keptIds.has(n.id));
+          finalPacketEdges = packetEdges.filter((e) => keptIds.has(e.source) && keptIds.has(e.target));
+        }
+      }
+
       const packet = serializeMcpContextPacket({
         packetType: 'context',
         epistemicAuthority: 'canon',
@@ -2725,13 +2761,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         ...(focalMaskInfo.summaryDigest !== undefined ? { summaryDigest: focalMaskInfo.summaryDigest } : {}),
         queryTextArgs,
         maxTokens,
-        nodes: packetNodes,
-        edges: packetEdges,
+        nodes: finalPacketNodes,
+        edges: finalPacketEdges,
         focalNodeId: focalMaskInfo.card.nuid,
         passages,
         query: question || undefined,
         focalTitle: focalMaskInfo.card.title,
       });
+
+      const ibScore = scoreMuninnInformationBottleneck(
+        focalBodyText || focalMaskInfo.card.title,
+        packet.text,
+        queryForCmi,
+      );
 
       if (args.action === 'token_metrics') {
         const rawProse = args.prose ?? args.query ?? session.readCardBoxContent(focalCard, eff.observer, eff.role) ?? packet.text;
@@ -2818,6 +2860,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         nodes: packet.nodes,
         edges: packet.edges,
         edgeCountIncluded: packet.edges.length,
+        cmiDedupApplied: neighborNodes.length > 0 && Boolean(queryForCmi),
+        cmiDroppedCount,
+        informationBottleneck: ibScore,
         tokensIn: packet.tokensIn,
         tokensOut: packet.tokensOut,
         estimatedTokens: packet.estimatedTokens,
@@ -2841,6 +2886,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         'workspaces',
         'switch_workspace',
         'mount_cartridge',
+        'compile_rom',
+        'rom_status',
       ])
       .describe('Canon persistence, directional linking, link retraction/deletion (unlink), boundary sealing, undo batchId, or workspace operation.'),
     linkId: z.string().optional().describe('Exact link ID to retract/delete when action="unlink".'),
@@ -2888,6 +2935,34 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Workspaces (${list.length}): ${list.map((w) => `${w.id}${w.active ? '*' : ''}`).join(', ')}`,
           { ok: true, action: 'workspaces', activeWorkspaceId: session.getActiveWorkspaceId(), workspaces: list },
+        );
+      }
+
+      if (args.action === 'rom_status') {
+        const st = session.getRomStatus?.(eff.role);
+        if (!st) {
+          return makeToolResult('Urðarbrunnr ROM status unavailable.', { ok: false, error: 'rom_unavailable' }, true);
+        }
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Urðarbrunnr Binary ROM: mounted=${st.mounted} shards=[${st.openedShards.join(',')}] beacons=${st.beaconCount} crossings=${st.crossingCount} delta=${st.deltaCardCount}`,
+          { ok: true, action: 'rom_status', role: eff.role, ...st },
+        );
+      }
+
+      if (args.action === 'compile_rom') {
+        if (session.security.readOnly) {
+          return makeToolResult('[Heimdall] Session is read-only; ROM compilation disabled.', { ok: false, error: 'read_only' }, true);
+        }
+        if (eff.role !== 'creator') {
+          return makeToolResult('[Heimdall] Compiling seal-sharded ROM requires creator role.', { ok: false, error: 'creator_required' }, true);
+        }
+        if (!session.compileWorkspaceRom) {
+          return makeToolResult('Urðarbrunnr ROM compilation unavailable in this session.', { ok: false, error: 'rom_unavailable' }, true);
+        }
+        const report = session.compileWorkspaceRom();
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Urðarbrunnr Binary ROM Compiled: public=${report.shardCounts.public} guild=${report.shardCounts.guild} secret=${report.shardCounts.secret} chunks=${report.chunkCount} beacons=${report.beaconCount} crossings=${report.crossingCount}`,
+          { ok: true, action: 'compile_rom', report },
         );
       }
 
@@ -4982,10 +5057,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 7. ODIN_VALKYRIE — Speculative @workspace/swarm Forks, 6-Valkyrie Hypothesis Tournament & Freya Promotion
   const valkyrieSchema = z.object({
     action: z
-      .enum(['branch', 'tournament', 'promote', 'job_status', 'job_list', 'job_cancel'])
+      .enum(['branch', 'tournament', 'promote', 'do_calculus', 'job_status', 'job_list', 'job_cancel'])
       .default('tournament')
-      .describe('Run a scoped speculative Valkyrie fork (zero canon mutation), pit competing hypotheses in a 6-Valkyrie Tournament (auto-runs in background on large vaults), promote a verified winner, or poll/cancel a background job.'),
+      .describe('Scoped Valkyrie fork, 6-Valkyrie Tournament, Pearl do-calculus ACE, Freya promotion, or job control.'),
     focalEntity: z.string().optional().describe('Focal card title or NUID.'),
+    targetEntity: z.string().optional(),
+    treatmentField: z.string().optional(),
+    outcomeField: z.string().optional(),
     goal: z.string().optional().describe('Investigation question or goal for the 6-Valkyrie Hypothesis Tournament.'),
     background: z.boolean().optional().describe('Run tournament asynchronously and return jobId immediately (default true when vault > 1500 cards).'),
     jobId: z.string().optional().describe('Background job ID for job_status or job_cancel.'),
@@ -5048,6 +5126,53 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           `@RUNE_CONTEXT 1\n// Job ${rec.id}: status=${rec.status} progress="${rec.progress}"${rec.error ? ` error="${rec.error}"` : ''}`,
           { ok: rec.status !== 'failed', action: 'job_status', job: rec },
           rec.status === 'failed',
+        );
+      }
+
+      if (args.action === 'do_calculus') {
+        const treatmentRef = String(args.focalEntity ?? '').trim();
+        if (!treatmentRef) {
+          return makeToolResult('Provide "focalEntity" (treatment card) for do_calculus.', { ok: false, error: 'missing_treatment' }, true);
+        }
+        const out = runValkyrieDoCalculusAce(session, {
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+          treatmentRef,
+          outcomeRef: args.targetEntity,
+          treatmentField: args.treatmentField,
+          outcomeField: args.outcomeField,
+          trials: 1,
+        });
+        if (isValkyrieDoCalculusFailure(out)) {
+          if (out.mcpError) return out.mcpError;
+          return makeToolResult(`do_calculus failed: ${out.error}`, { ok: false, error: out.error }, true);
+        }
+        const r = out.result;
+        session.crucible.recordStep({
+          tool: 'odin_valkyrie',
+          action: 'do_calculus',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: `do(${treatmentRef}) -> ${args.targetEntity ?? treatmentRef}`,
+          targetLoreScriptV5: `// ACE=${r.aceMilli}m dir=${r.direction}`,
+          citedNuids: [],
+          tbdBefore: 0,
+          tbdAfter: 0,
+          rejectReason: 'none',
+        });
+        return makeToolResult(
+          `@RUNE_CONTEXT 1\n// Pearl do-Calculus ACE (Valkyrie=${out.valkyrieSquad.join('/')} | canonUnmutated=true): do(${out.treatmentTitle}) -> ${out.outcomeTitle} | E[Y|do=1]=${r.expectedDo1Milli}m E[Y|do=0]=${r.expectedDo0Milli}m ACE=${r.aceMilli}m (${r.direction}) blockedByHeimdall=${r.blockedByHeimdall}`,
+          {
+            ok: true,
+            action: 'do_calculus',
+            canonUnmutated: out.canonUnmutated,
+            valkyrieSquad: out.valkyrieSquad,
+            treatmentTitle: out.treatmentTitle,
+            outcomeTitle: out.outcomeTitle,
+            result: r,
+          },
         );
       }
 

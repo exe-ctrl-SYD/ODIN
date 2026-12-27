@@ -77,6 +77,7 @@ import {
 import { getWorldAdjacencyIndex } from './pantheonTools';
 import { isCodeStructureCard } from '../idleSleep';
 import { isReflexEarMatch, isReflexMouthFailure } from '../reflexEngine';
+import { runEpistemicTopographyScout } from '../valkyrieDiamonds';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import { isGjallarhornAmbiguous, soundGjallarhornPlan } from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -820,9 +821,9 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
   // 9. ODIN_SYNTHESIS — Dialectical Idea Synthesizer, BeliefLedger Source-Family Weighing & Canon Reconciler
   const synthesisSchema = z.object({
     action: z
-      .enum(['synthesize_ideas', 'weigh_evidence', 'reconcile_canon'])
+      .enum(['synthesize_ideas', 'weigh_evidence', 'reconcile_canon', 'epistemic_topography'])
       .default('synthesize_ideas')
-      .describe('Discover Convergent Bridges & Dialectical Tensions in O(N), weigh multi-source claims with independent source-family dedup, or run O(N) Mimir Canon Reconciler.'),
+      .describe('Synthesize bridges/tensions, weigh independent source families, reconcile canon, or scout epistemic topography.'),
     selectedNuids: z.array(z.string()).optional(),
     claimSubject: z.string().optional().describe('Claim or fact key when action="weigh_evidence".'),
     sources: z
@@ -1262,6 +1263,30 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))),
       );
 
+      if (args.action === 'epistemic_topography') {
+        const topo = runEpistemicTopographyScout(session, eff.observer, eff.role, eff.actingForCreator);
+        session.crucible.recordStep({
+          tool: 'odin_synthesis',
+          action: 'epistemic_topography',
+          observer: eff.observer,
+          role: eff.role,
+          deterministicOrganSolved: true,
+          sourceText: 'epistemic_topography',
+          targetLoreScriptV5: `// Topography rainShadow=${topo.rainShadowCount} stability=${topo.epistemicDebt.stabilityScoreMilli}m`,
+          citedNuids: [],
+          tbdBefore: 0,
+          tbdAfter: 0,
+          rejectReason: 'none',
+        });
+        const lines = [
+          `@RUNE_CONTEXT 1\n// Epistemic Topography Scout (Valkyrie=${topo.valkyrieSquad.join('/')} | canonUnmutated=true | mapped=${topo.mappedCardCount}/${topo.gridSize})`,
+          `// Rain Shadows (${topo.rainShadowCount} cells): ${topo.rainShadowedCards.map((c) => c.title).join(' | ') || 'none'}`,
+          `// Erosion Synthesis Basins: ${topo.erosionBasins.map((b) => `${b.title}[flow=${b.flowMilli}m]`).join(' | ') || 'none'}`,
+          `// Goldilocks Debt: stability=${topo.epistemicDebt.stabilityScoreMilli}m totalDebt=${topo.epistemicDebt.totalDebtMilli}m anomalies=${topo.epistemicDebt.anomalyCount} maskedSealed=${topo.epistemicDebt.maskedSealedCount}`,
+        ];
+        return makeToolResult(lines.join('\n'), { action: 'epistemic_topography', ...topo });
+      }
+
       if (args.action === 'reconcile_canon') {
         const report = reconcileCanon({
           cards: targetCards,
@@ -1292,14 +1317,57 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
         );
       }
 
-      const clusters = discoverSynthesizableClusters({
+      const rawClusters = discoverSynthesizableClusters({
         cards: targetCards,
         links: visibleLinks,
         whispers,
         lexicon,
         selectedNuids: resolvedSelectedNuids,
-        maxClusters: 6,
+        maxClusters: resolvedSelectedNuids ? 6 : 64,
       });
+      // Prefer cross-document bridges and cap same-doc clusters so one giant hub doc never shadows others.
+      const clusters = (() => {
+        if (resolvedSelectedNuids || rawClusters.length <= 6) return rawClusters.slice(0, 6);
+        const docGroupForNode = (fn: (typeof rawClusters)[number]['focalNodes'][number] | undefined): string => {
+          const card = fn?.cardNuid ? world.cards.get(fn.cardNuid) : undefined;
+          const sd = String(card?.fields?.source_doc ?? '').trim().toLowerCase();
+          if (sd) return sd;
+          const title = String(fn?.title ?? '');
+          const dashIdx = title.indexOf(' — ');
+          return (dashIdx > 0 ? title.slice(0, dashIdx) : title).trim().toLowerCase();
+        };
+        const crossDoc = rawClusters.filter((c) => {
+          const groups = new Set(c.focalNodes.map(docGroupForNode));
+          return groups.size >= 2;
+        });
+        const sameDoc = rawClusters.filter((c) => {
+          const groups = new Set(c.focalNodes.map(docGroupForNode));
+          return groups.size < 2;
+        });
+        const counts = new Map<string, number>();
+        const picked: typeof rawClusters = [];
+        const deferred: typeof rawClusters = [];
+        for (const c of [...crossDoc, ...sameDoc]) {
+          const pairKey = Array.from(new Set(c.focalNodes.map(docGroupForNode))).sort(compareCodeUnit).join('|');
+          const primaryKey = docGroupForNode(c.focalNodes[0]);
+          const isSameDoc = !pairKey.includes('|');
+          const pairUsed = counts.get(`p:${pairKey}`) ?? 0;
+          const primaryUsed = counts.get(`d:${primaryKey}`) ?? 0;
+          const cap = isSameDoc ? 1 : 2;
+          if (picked.length < 6 && pairUsed < cap && primaryUsed < 3) {
+            counts.set(`p:${pairKey}`, pairUsed + 1);
+            counts.set(`d:${primaryKey}`, primaryUsed + 1);
+            picked.push(c);
+          } else {
+            deferred.push(c);
+          }
+        }
+        for (const c of deferred) {
+          if (picked.length >= 6) break;
+          picked.push(c);
+        }
+        return picked;
+      })();
       const organToggles = resolvePantheonOrganToggles(process.env);
       const enrichedClusters = clusters.map((c) => {
         if (!organToggles.bifrostOptics) return c;
