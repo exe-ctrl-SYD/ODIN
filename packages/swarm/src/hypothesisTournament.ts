@@ -376,8 +376,15 @@ export function runHypothesisTournament(
     options.scoringMode === 'conserved_slot_budget' ? 'conserved_slot_budget' : 'idf_coverage';
   const nameBonusMilli = Math.max(0, Math.min(200, Math.trunc(options.nameBonusMilli ?? 0)));
   const maxSupportPerVoice = Math.max(1, Math.trunc(options.maxSupportPerVoice ?? 1));
-  const mainCanonHashBefore = mainEngine.queries.canonicalHash({ worldId });
   const mainWorld = mainEngine.store.getWorld(worldId);
+  const computeTournamentWorldFingerprint = (): string => {
+    if (mainWorld.cards.size <= 500) {
+      return mainEngine.queries.canonicalHash({ worldId });
+    }
+    const lastChange = mainWorld.changes[mainWorld.changes.length - 1];
+    return `fp:${mainWorld.tick}:${mainWorld.cards.size}:${mainWorld.links.length}:${mainWorld.changes.length}:${mainWorld.whispers.size}:${lastChange?.seq ?? 0}:${lastChange?.batchId ?? ''}`;
+  };
+  const mainCanonHashBefore = computeTournamentWorldFingerprint();
 
   const sourceTitleSet = new Set<string>(
     (options.scopeSourceTitles ?? []).map((t) => String(t ?? '').trim()).filter(Boolean),
@@ -396,13 +403,23 @@ export function runHypothesisTournament(
     scopeSourceTitles: Array.from(sourceTitleSet),
   });
 
-  const visibleList = mainEngine.queries.card.list({ worldId, observer, role });
-  const visibleMap = new Map(visibleList.map((c) => [c.nuid, c]));
+  const hasExplicitScopedNuids = Array.isArray(options.scopedCardNuids) && options.scopedCardNuids.length > 0;
+  const visibleMap = new Map<string, CoreCardRecord>();
+  if (hasExplicitScopedNuids) {
+    for (const id of options.scopedCardNuids!) {
+      const c = mainEngine.queries.card.get({ worldId, nuid: id, observer, role });
+      if (c && !c.deleted) visibleMap.set(c.nuid, c);
+    }
+  } else {
+    for (const c of mainEngine.queries.card.list({ worldId, observer, role })) {
+      if (!c.deleted) visibleMap.set(c.nuid, c);
+    }
+  }
 
   const forkEngine = forkSpeculativeBranch(mainEngine, {
     worldId,
     ...(options.scopeRootNuids && options.scopeRootNuids.length === 1 ? { scopeRootNuid: options.scopeRootNuids[0] } : {}),
-    maxForkCards: 500,
+    ...(hasExplicitScopedNuids ? { scopedCardNuids: Array.from(visibleMap.keys()), maxForkCards: Math.min(500, visibleMap.size) } : { maxForkCards: 500 }),
     queryText: options.goalText,
     observer,
     role,
@@ -410,9 +427,9 @@ export function runHypothesisTournament(
   const forkWorld = forkEngine.store.getWorld(worldId);
 
   let scopedSet: Set<string>;
-  if (options.scopedCardNuids && options.scopedCardNuids.length > 0) {
-    scopedSet = new Set(options.scopedCardNuids.filter((id) => visibleMap.has(id)));
-  } else if (visibleList.length > 500) {
+  if (hasExplicitScopedNuids) {
+    scopedSet = new Set(visibleMap.keys());
+  } else if (visibleMap.size > 500) {
     const forkScoped: string[] = [];
     for (const nuid of forkWorld.cards.keys()) {
       if (visibleMap.has(nuid)) {
@@ -422,7 +439,7 @@ export function runHypothesisTournament(
     }
     scopedSet = new Set(forkScoped);
   } else {
-    scopedSet = new Set(visibleList.map((c) => c.nuid));
+    scopedSet = new Set(visibleMap.keys());
   }
 
   try {
@@ -1266,7 +1283,7 @@ export function runHypothesisTournament(
     }
   }
 
-  const mainCanonHashAfter = mainEngine.queries.canonicalHash({ worldId });
+  const mainCanonHashAfter = computeTournamentWorldFingerprint();
   return {
     queryFrame,
     ranked,

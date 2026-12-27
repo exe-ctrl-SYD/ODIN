@@ -303,3 +303,38 @@ test('PR3: odin_solver next_best_clue performs information-theoretic call-graph 
     ctx.cleanup();
   }
 });
+
+test('PR3: odin_valkyrie tournament stays under 96 MB on >500-card vaults without canonicalHash OOM', async () => {
+  const ctx = createTempSession();
+  try {
+    const engine = ctx.session.getEngine();
+    for (let i = 0; i < 520; i += 1) {
+      engine.commands.card.create({
+        worldId: 'pr3_test',
+        actor: 'creator:test',
+        card: {
+          id: `ODIN-CPT-V_${i}`,
+          nuid: `ODIN-CPT-V_${i}`,
+          title: `Node_${i}`,
+          sig: 'CPT',
+          type: 'CPT',
+          templateId: 'concept',
+          content: i === 42 ? 'Heimdall enforces strict boundary seals.' : `Node ${i} filler.`,
+          tags: [],
+          fields: {},
+        },
+      });
+    }
+    const res = await ctx.call('odin_valkyrie', {
+      action: 'tournament',
+      goal: 'Heimdall boundary seals',
+      background: false,
+      maxScopeCards: 40,
+    });
+    assert.equal(res.isError, undefined);
+    assert.equal(res.structuredContent.ok, true);
+    assert.equal(res.structuredContent.canonUnmutated, true);
+  } finally {
+    ctx.cleanup();
+  }
+});

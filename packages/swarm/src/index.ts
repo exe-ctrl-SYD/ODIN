@@ -410,6 +410,7 @@ export interface ForkSpeculativeBranchOptions {
   scopeRootNuid?: string;
   scopeAxes?: readonly ContainmentAxis[];
   maxForkCards?: number;
+  scopedCardNuids?: readonly string[];
   queryText?: string;
   seedNuids?: readonly string[];
   observer?: string;
@@ -686,21 +687,39 @@ export function forkSpeculativeBranch(
   const epIdx = !isPrivileged ? buildEpistemicWorldIndex(sourceWorld) : undefined;
 
   // Enforce Heimdall clearance filtering BEFORE scoping/selection/cloning so sealed Box cards are never copied.
+  const hasPreScoped = !options.scopeRootNuid && Array.isArray(options.scopedCardNuids) && options.scopedCardNuids.length > 0;
   const eligibleCards = new Map<string, CoreCardRecord>();
-  for (const card of sourceWorld.cards.values()) {
-    if (!card || card.deleted) continue;
-    if (isPrivileged || !obsCtx) {
-      eligibleCards.set(card.nuid, card);
-    } else {
-      const vis = filterCardForObserver(sourceWorld, card, obsCtx, epIdx);
-      if (vis) eligibleCards.set(vis.nuid, vis);
+  if (hasPreScoped) {
+    for (const nuid of options.scopedCardNuids!) {
+      const card = sourceWorld.cards.get(nuid);
+      if (!card || card.deleted) continue;
+      if (isPrivileged || !obsCtx) {
+        eligibleCards.set(card.nuid, card);
+      } else {
+        const vis = filterCardForObserver(sourceWorld, card, obsCtx, epIdx);
+        if (vis) eligibleCards.set(vis.nuid, vis);
+      }
+    }
+  } else {
+    for (const card of sourceWorld.cards.values()) {
+      if (!card || card.deleted) continue;
+      if (isPrivileged || !obsCtx) {
+        eligibleCards.set(card.nuid, card);
+      } else {
+        const vis = filterCardForObserver(sourceWorld, card, obsCtx, epIdx);
+        if (vis) eligibleCards.set(vis.nuid, vis);
+      }
     }
   }
-  const eligibleLinks = isPrivileged
-    ? sourceWorld.links
-    : sourceWorld.links.filter(
-        (l) => !l.isSecret && eligibleCards.has(l.sourceNuid) && eligibleCards.has(l.targetNuid),
-      );
+  const eligibleLinks = hasPreScoped
+    ? sourceWorld.links.filter(
+        (l) => (isPrivileged || !l.isSecret) && eligibleCards.has(l.sourceNuid) && eligibleCards.has(l.targetNuid),
+      )
+    : isPrivileged
+      ? sourceWorld.links
+      : sourceWorld.links.filter(
+          (l) => !l.isSecret && eligibleCards.has(l.sourceNuid) && eligibleCards.has(l.targetNuid),
+        );
 
   let cards: CoreCardRecord[];
   let links: CoreWorldState['links'];
