@@ -120,6 +120,7 @@ import {
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
+import { scanVisibleProseWhispers } from '../idleSleep';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
@@ -3694,26 +3695,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       if (args.action === 'agenda' || args.action === 'scan_gaps') {
         if (args.action === 'scan_gaps' && !session.security.readOnly && canDirectlyCommitCanon(eff.role, false)) {
-          const cards = engine.queries.card.list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
-          for (const c of cards.slice(0, 30)) {
-            const body = session.readCardBoxContent(c, eff.observer, eff.role);
-            const compounds = extractCompoundConceptCandidates(body, { lexicon, maxCompounds: 3 });
-            for (const cand of compounds) {
-              const term = cand.phrase.toLowerCase();
-              const wid = `whisper:lex:${term.replace(/\s+/g, '_')}`;
-              if (!world.whispers.has(wid)) {
-                world.whispers.set(wid, {
-                  id: wid,
-                  targetNuid: c.nuid,
-                  message: getDomainGeneralGapQuestion('CPT', term),
-                  actor: 'yggdrasil:mcp-scanner',
-                  tick: world.tick,
-                  dismissed: false,
-                });
-              }
-            }
+          const scanRes = scanVisibleProseWhispers(session, {
+            observer: eff.observer,
+            role: eff.role,
+            actingForCreator: eff.actingForCreator,
+            maxCards: 30,
+          });
+          if (scanRes.newWhispersAdded > 0) {
+            session.persistVault();
           }
-          session.persistVault();
         }
         const qFilter = String(args.query ?? '').trim().toLowerCase();
         const visibleWhispers = [...world.whispers.values()].filter((w) => !w.dismissed && (eff.actingForCreator || !w.targetNuid || Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))));
@@ -3749,6 +3739,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(
           `@RUNE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${filteredWhispers.length} whisper(s), ${filteredFrontier.length} [TBD] frontier gap(s)` +
             (qFilter ? ` (filtered by "${args.query}")` : '') +
+            (filteredWhispers.length === 0 && !qFilter
+              ? '\n// (0 materialized whispers — run odin_yggdrasil({ action: "scan_gaps" }) to scan DOC/prose cards, or let Nótt idle sleep run automatically)'
+              : '') +
             (formattedWhispers.length > 0 ? '\n' : '') +
             formattedWhispers
               .slice(0, 12)

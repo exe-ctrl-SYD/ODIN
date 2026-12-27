@@ -426,6 +426,18 @@ export function createObservatoryMcpSessionAdapter(sessionKey, wsPaths) {
     reindexSemantics() {
       reindexWorldSemantics(true);
     },
+    touchActivity() {
+      // Observatory manages its own idle heartbeat timer via vaultSession.mjs
+    },
+    getIdleSleepStatus() {
+      return null;
+    },
+    getLastConsolidationReceipt() {
+      return rt.state.lastMcpConsolidationReceipt ?? null;
+    },
+    setLastConsolidationReceipt(entry) {
+      rt.state.lastMcpConsolidationReceipt = entry;
+    },
     async stepTaskCard(taskNuidOrRef, observer, role) {
       const pureMode = process.env.ODIN_PURE_MODE === '1' || process.env.ODIN_DISABLE_LM === '1';
       return stepTask(

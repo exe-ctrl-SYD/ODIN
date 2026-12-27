@@ -1431,12 +1431,16 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           role: eff.role,
           limit,
         });
-        const cached = lastReceiptBySession.get(session) ?? null;
+        const cached = session.getLastConsolidationReceipt?.() ?? lastReceiptBySession.get(session) ?? null;
         const canSeeReceipt =
           cached !== null && (eff.role === 'creator' || cached.role !== 'creator');
         const consolidationReceipt = canSeeReceipt ? cached.receipt : null;
+        const idleSleep = session.getIdleSleepStatus?.() ?? null;
+        const idleSuffix = idleSleep
+          ? ` idleSleep=${idleSleep.state}(cycles=${idleSleep.cyclesCompleted})`
+          : '';
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Cortex consolidation_status (readOnly=true): wakeup=${wakeUpActionQueue.length} receipt=${consolidationReceipt ? consolidationReceipt.outputDigest : 'none'}`,
+          `@RUNE_CONTEXT 1\n// Cortex consolidation_status (readOnly=true): wakeup=${wakeUpActionQueue.length} receipt=${consolidationReceipt ? consolidationReceipt.outputDigest : 'none'}${idleSuffix}`,
           {
             ok: true,
             action: 'consolidation_status',
@@ -1446,6 +1450,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             clampedFromEscalation: eff.clampedFromEscalation,
             wakeUpActionQueue,
             consolidationReceipt,
+            ...(idleSleep ? { idleSleep } : {}),
           },
         );
       }
@@ -1550,14 +1555,19 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           );
         }
         const ymir = session.getYmirOrgan();
+        const idleSleep = session.getIdleSleepStatus?.() ?? null;
+        const idleSuffix = idleSleep
+          ? ` idleSleep=${idleSleep.state}(cycles=${idleSleep.cyclesCompleted})`
+          : '';
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}`,
+          `@RUNE_CONTEXT 1\n// Ymir Organ: mood=${ymir.mood} tick=${ymir.tick} lessons=${ymir.getLessonDiary().length}${idleSuffix}`,
           {
             ok: true,
             action: 'ymir_status',
             snapshot: ymir.getStateSnapshot(),
             recentThoughts: ymir.getThoughtLog(5),
             lessons: ymir.getLessonDiary().slice(-5),
+            ...(idleSleep ? { idleSleep } : {}),
           },
         );
       }
@@ -1934,6 +1944,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
           ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
         });
         lastReceiptBySession.set(session, { receipt: sleepRes.consolidationReceipt, role: eff.role });
+        session.setLastConsolidationReceipt?.({ receipt: sleepRes.consolidationReceipt, role: eff.role });
         if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
           session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
         }
@@ -1991,6 +2002,7 @@ export function createCognitiveAndCrucibleTools(session: OdinMcpSession): McpToo
             ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),
           });
           lastReceiptBySession.set(session, { receipt: sleepRes.consolidationReceipt, role: eff.role });
+          session.setLastConsolidationReceipt?.({ receipt: sleepRes.consolidationReceipt, role: eff.role });
           if (sleepRes.behavioralDecision?.nextState && session.setBehavioralControlState) {
             session.setBehavioralControlState(sleepRes.behavioralDecision.nextState);
           }

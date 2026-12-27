@@ -59,10 +59,17 @@ import {
   type EdgeDirection,
   type LoreEngineInstance,
   type ObserverRole,
+  type SleepConsolidationReceipt,
   type YggdrasilLexicalGraph,
 } from '@workspace/core';
 import { LocalSemanticIndex } from '@workspace/linguistics';
 import { OdinInwardCrucible } from './crucible';
+import {
+  createIdleSleepScheduler,
+  type IdleSleepOptions,
+  type IdleSleepScheduler,
+  type IdleSleepStatus,
+} from './idleSleep';
 import { OdinMcpJobManager } from './jobManager';
 import {
   kvasirResolveCardRef,
@@ -133,6 +140,11 @@ export interface OdinMcpSession {
   persistVault(): void;
   reindexSemantics(): void;
   stepTaskCard?(taskNuidOrRef: string | null, observer: string, role: ObserverRole): Promise<Record<string, unknown>>;
+  touchActivity?(): void;
+  getIdleSleepStatus?(): IdleSleepStatus;
+  runIdleSleepNow?(): IdleSleepStatus;
+  getLastConsolidationReceipt?(): { receipt: SleepConsolidationReceipt; role: ObserverRole } | null;
+  setLastConsolidationReceipt?(entry: { receipt: SleepConsolidationReceipt; role: ObserverRole }): void;
   close(): void;
 }
 
@@ -141,6 +153,7 @@ export interface CreateHeadlessOdinSessionOptions {
   workspaceId?: string;
   security?: Partial<McpSecurityConfig>;
   skipLockfile?: boolean;
+  idleSleep?: IdleSleepOptions;
 }
 
 const VALID_AXES = new Set<ContainmentAxis>([
@@ -643,7 +656,15 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return out;
   }
 
-  return {
+  let idleScheduler: IdleSleepScheduler | null = null;
+  const envIdleRaw = process.env.ODIN_IDLE_SLEEP_MS;
+  const envIdleMs = envIdleRaw !== undefined ? Number(envIdleRaw) : 0;
+  const resolvedIdleSleep: IdleSleepOptions = options.idleSleep ?? {
+    enabled: Number.isFinite(envIdleMs) && envIdleMs > 0,
+    ...(Number.isFinite(envIdleMs) && envIdleMs > 0 ? { idleAfterMs: envIdleMs } : {}),
+  };
+
+  const sessionObj: OdinMcpSession = {
     mode: 'headless',
     dataRootDir,
     security,
@@ -689,12 +710,20 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     countVisibleTbds,
     persistVault,
     reindexSemantics,
+    touchActivity: () => idleScheduler?.touchActivity(),
+    getIdleSleepStatus: () => idleScheduler!.getStatus(),
+    runIdleSleepNow: () => idleScheduler!.runCycleNow('manual'),
+    getLastConsolidationReceipt: () => idleScheduler?.getLastConsolidationReceipt() ?? null,
+    setLastConsolidationReceipt: (entry) => idleScheduler?.setLastConsolidationReceipt(entry),
     close() {
+      idleScheduler?.close();
       jobs.cancelAll();
       lockHandle?.release();
       lockHandle = null;
     },
   };
+  idleScheduler = createIdleSleepScheduler(sessionObj, resolvedIdleSleep);
+  return sessionObj;
 }
 
 export function getDefaultTemplateIdSafe(sig: string): string {
