@@ -1533,7 +1533,8 @@ export function realizeEvidencePacket(
   }
   for (const s of packet.spans) {
     if (s.text.includes('[TBD')) {
-      tbdGapSet.add(`[TBD] unresolved marker in [S:${s.id}]`);
+      const normalizedId = s.id.startsWith('S:') ? s.id : `S:${s.id}`;
+      tbdGapSet.add(`[TBD] unresolved marker in [${normalizedId}]`);
     }
   }
   const tbdGaps = Array.from(tbdGapSet);
@@ -1571,7 +1572,13 @@ export function realizeEvidencePacket(
       spanRef = ` [${normalizedSpanId}]`;
       citedSpanIdSet.add(f.sourceSpanId);
     }
-    factParts.push(`${factRef}${spanRef} ${cleanLiteralText(f.line, 180)}`);
+    let factBody = cleanLiteralText(f.line, 180);
+    if (factBody.startsWith(`${f.id} `)) {
+      factBody = factBody.slice(f.id.length + 1).trimStart();
+    } else if (factBody.startsWith(`${factRef} `)) {
+      factBody = factBody.slice(factRef.length + 1).trimStart();
+    }
+    factParts.push(`${factRef}${spanRef} ${factBody}`);
   }
 
   const spanParts: string[] = [];

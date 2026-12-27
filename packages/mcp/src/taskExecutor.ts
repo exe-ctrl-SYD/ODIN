@@ -66,11 +66,19 @@ function gatherHeadlessTaskScope(
     if (isSystemProtectedCard(raw) || isLexicalConceptCard(raw)) continue;
 
     const docNorm = normalizeDocKey(raw.fields?.source_doc ?? '');
+    const sourceTitleNorm = normalizeDocKey(raw.fields?.source_title ?? '');
+    const filePathNorm = normalizeDocKey(raw.fields?.file_path ?? '');
+    const titleNorm = normalizeDocKey(raw.title ?? '');
+    const nuidNorm = normalizeDocKey(raw.nuid ?? '');
     const inScope =
       !hasExplicitScope ||
       scopeBoxes.has(raw.nuid) ||
       (raw.parentPlaceNuid ? scopeBoxes.has(raw.parentPlaceNuid) : false) ||
-      Boolean(docNorm && scopeDocNorms.has(docNorm));
+      Boolean(docNorm && scopeDocNorms.has(docNorm)) ||
+      Boolean(sourceTitleNorm && scopeDocNorms.has(sourceTitleNorm)) ||
+      Boolean(filePathNorm && scopeDocNorms.has(filePathNorm)) ||
+      Boolean(titleNorm && scopeDocNorms.has(titleNorm)) ||
+      Boolean(nuidNorm && scopeDocNorms.has(nuidNorm));
     if (!inScope) continue;
 
     if (isCardHeimdallBoundaryRestricted(world, raw)) {

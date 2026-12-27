@@ -502,6 +502,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       .optional()
       .describe('Graph/Lid op (default "lid"). Use "open" for Box prose/Rune.'),
     entity: z.string().optional().describe('Target card title, alias, or NUID.'),
+    nuid: z.string().optional(),
     targetEntity: z.string().optional().describe('Destination card title/NUID for path or compare.'),
     query: z.string().optional().describe('Search keyword, tag, or organ name for mount_organ. A multi-word query matches its meaningful words and is ranked. Wrap the query in quotes, or pass exact=true, for one exact phrase.'),
     exact: z.boolean().optional().describe('When true, search requires the whole query as one exact phrase. Otherwise multi-word queries match their meaningful words.'),
@@ -540,7 +541,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         ],
       },
     },
-    handler: (args, rpcCtx) => {
+    handler: (rawArgs, rpcCtx) => {
+      const args = rawArgs.entity === undefined && rawArgs.nuid !== undefined
+        ? { ...rawArgs, entity: rawArgs.nuid }
+        : rawArgs;
       const eff = resolveEffectiveObserver(session.security, args.asObserver, args.asRole);
       const action = args.action ?? 'lid';
       const engine = session.getEngine();
@@ -1050,7 +1054,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             : {}),
         };
         const sourceTitleRaw = openMask.card.fields?.source_title;
-        const openMaxTokens = args.maxTokens ?? Math.max(512, Math.ceil(maxChars / 2) + 512);
+        const sliceTokenEstimate = Math.ceil(slice.length / 2) + 256;
+        const openMaxTokens = args.maxTokens ?? Math.min(16384, Math.max(1024, sliceTokenEstimate + 1024));
         const nextOffsetChars = hasMore ? offset + slice.length : undefined;
         const openPaging = hasMore
           ? {
@@ -1064,31 +1069,36 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const openPagingHint = hasMore
           ? `More content available: totalChars=${fullBody.length}, offsetChars=${offset}, nextOffsetChars=${nextOffsetChars}. Call action="open" with offsetChars=${nextOffsetChars} to continue.`
           : undefined;
-        const openPkt = serializeMcpContextPacket({
-          packetType: 'context',
-          epistemicAuthority: 'canon',
-          producer: 'odin_huginn',
-          contextRevision: openRevision,
-          boundaryState: openMask.boundaryState,
-          epistemicPermMilli: openMask.epistemicPermMilli,
-          causalPermMilli: openMask.causalPermMilli,
-          ...(openMask.summaryDigest !== undefined ? { summaryDigest: openMask.summaryDigest } : {}),
-          queryTextArgs: [args.entity],
-          maxTokens: openMaxTokens,
-          nodes: [focalOpenNode],
-          edges: [],
-          focalNodeId: openMask.card.nuid,
-          passages: [{
-            passageId: openMask.card.nuid,
-            sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
-            sourceStart: offset,
-            sourceEnd: offset + slice.length,
-            text: slice,
-          }],
-          focalTitle: openMask.card.title,
-          ...(openPaging ? { paging: openPaging } : {}),
-          ...(openPagingHint ? { pagingHint: openPagingHint } : {}),
-        });
+        const buildOpenPkt = (budgetTokens: number) =>
+          serializeMcpContextPacket({
+            packetType: 'context',
+            epistemicAuthority: 'canon',
+            producer: 'odin_huginn',
+            contextRevision: openRevision,
+            boundaryState: openMask.boundaryState,
+            epistemicPermMilli: openMask.epistemicPermMilli,
+            causalPermMilli: openMask.causalPermMilli,
+            ...(openMask.summaryDigest !== undefined ? { summaryDigest: openMask.summaryDigest } : {}),
+            queryTextArgs: [args.entity],
+            maxTokens: budgetTokens,
+            nodes: [focalOpenNode],
+            edges: [],
+            focalNodeId: openMask.card.nuid,
+            passages: [{
+              passageId: openMask.card.nuid,
+              sourceTitle: typeof sourceTitleRaw === 'string' && sourceTitleRaw.trim() ? sourceTitleRaw.trim() : null,
+              sourceStart: offset,
+              sourceEnd: offset + slice.length,
+              text: slice,
+            }],
+            focalTitle: openMask.card.title,
+            ...(openPaging ? { paging: openPaging } : {}),
+            ...(openPagingHint ? { pagingHint: openPagingHint } : {}),
+          });
+        let openPkt = buildOpenPkt(openMaxTokens);
+        if (args.maxTokens === undefined && openPkt.truncated && openMaxTokens < 16384) {
+          openPkt = buildOpenPkt(Math.min(16384, openMaxTokens + 2048));
+        }
         recordSessionEnvelopeDigest(session, openPkt.packetMeta.contentHash, openRevision);
         return makeToolResult(openPkt.text, {
           ok: true,
@@ -2503,11 +2513,25 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
       // Build canonical neighborhood nodes & edges (Heimdall sealed-first + novelty-braked dynamic zoom)
       const requestedDelta = args.action === 'context' && args.deliveryMode === 'delta';
-      const baseSnap = requestedDelta && args.fromRevision !== undefined
-        ? getSessionPacketState(session).snapshots.get(`${scopeKey}|${args.fromRevision}`)
+      const pktSnapshots = getSessionPacketState(session).snapshots;
+      let effectiveFromRevision = args.fromRevision;
+      if (requestedDelta && effectiveFromRevision === undefined) {
+        const prefix = `${scopeKey}|`;
+        let bestRev = -1;
+        for (const k of pktSnapshots.keys()) {
+          if (!k.startsWith(prefix)) continue;
+          const rev = Number.parseInt(k.slice(prefix.length), 10);
+          if (Number.isInteger(rev) && rev <= contextRevision && rev > bestRev) {
+            bestRev = rev;
+          }
+        }
+        if (bestRev >= 0) effectiveFromRevision = bestRev;
+      }
+      const baseSnap = requestedDelta && effectiveFromRevision !== undefined
+        ? pktSnapshots.get(`${scopeKey}|${effectiveFromRevision}`)
         : undefined;
       const canAttemptDelta = Boolean(
-        requestedDelta && baseSnap && args.fromRevision !== undefined && args.fromRevision <= contextRevision,
+        requestedDelta && baseSnap && effectiveFromRevision !== undefined && effectiveFromRevision <= contextRevision,
       );
 
       const adj = getWorldAdjacencyIndex(world);
@@ -2675,7 +2699,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               ok: true,
               action: 'context',
               deliveryMode: 'delta',
-              fromRevision: args.fromRevision,
+              fromRevision: effectiveFromRevision,
               toRevision: contextRevision,
               snapshotHash: packet.packetMeta.contentHash,
               fallbackToFull: false,
@@ -2705,7 +2729,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           action: 'context',
           deliveryMode: 'full',
           fallbackToFull: true,
-          fallbackReason: !baseSnap || args.fromRevision === undefined || args.fromRevision > contextRevision
+          fallbackReason: !baseSnap || effectiveFromRevision === undefined || effectiveFromRevision > contextRevision
             ? 'stale_or_unknown_from_revision'
             : (deltaNotSmaller ? 'delta_not_smaller' : 'delta_exceeded_max_tokens'),
           focalNuid: focalCard.nuid,
@@ -3591,10 +3615,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
           session.persistVault();
         }
-        const activeWhispers = [...world.whispers.values()].filter((w) => !w.dismissed && (eff.actingForCreator || !w.targetNuid || Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))));
-        const formattedWhispers = activeWhispers.slice(0, 20).map(formatWhisperQuestion);
+        const qFilter = String(args.query ?? '').trim().toLowerCase();
+        const visibleWhispers = [...world.whispers.values()].filter((w) => !w.dismissed && (eff.actingForCreator || !w.targetNuid || Boolean(session.findVisibleCardByRef(w.targetNuid, eff.observer, eff.role))));
+        const allFormattedWhispers = visibleWhispers.map(formatWhisperQuestion);
+        const filteredWhispers = qFilter
+          ? allFormattedWhispers.filter((w) =>
+              w.id.toLowerCase().includes(qFilter) ||
+              w.targetTitle.toLowerCase().includes(qFilter) ||
+              w.question.toLowerCase().includes(qFilter) ||
+              w.category.toLowerCase().includes(qFilter),
+            )
+          : allFormattedWhispers;
+        const formattedWhispers = filteredWhispers.slice(0, 20);
         const rawFrontier = engine.queries.tbd.frontier({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
-        const reframedFrontier = rawFrontier.slice(0, 20).map((f) => {
+        const allReframedFrontier = rawFrontier.map((f) => {
           const c = session.findVisibleCardByRef(f.nuid, eff.observer, eff.role);
           const q =
             f.question && !isLegacyTabletopQuestionText(f.question)
@@ -3602,9 +3636,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               : getDomainGeneralGapQuestion(c?.sig ?? 'CPT', c?.title ?? f.nuid, f.field);
           return { ...f, title: c?.title ?? f.nuid, question: q };
         });
+        const filteredFrontier = qFilter
+          ? allReframedFrontier.filter((f) =>
+              f.nuid.toLowerCase().includes(qFilter) ||
+              f.title.toLowerCase().includes(qFilter) ||
+              f.field.toLowerCase().includes(qFilter) ||
+              f.question.toLowerCase().includes(qFilter),
+            )
+          : allReframedFrontier;
+        const reframedFrontier = filteredFrontier.slice(0, 20);
 
         return makeToolResult(
-          `@RUNE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${activeWhispers.length} whisper(s), ${rawFrontier.length} [TBD] frontier gap(s)\n` +
+          `@RUNE_CONTEXT 1\n// Yggdrasil Learning Agenda: ${filteredWhispers.length} whisper(s), ${filteredFrontier.length} [TBD] frontier gap(s)` +
+            (qFilter ? ` (filtered by "${args.query}")` : '') +
+            (formattedWhispers.length > 0 ? '\n' : '') +
             formattedWhispers
               .slice(0, 12)
               .map((w) => `- [${w.id}] ${w.targetTitle} [${w.category}]: ${w.question}`)
@@ -3612,7 +3657,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           {
             ok: true,
             action: args.action,
-            totalWhispers: activeWhispers.length,
+            ...(qFilter ? { query: args.query } : {}),
+            totalWhispers: filteredWhispers.length,
             whispers: formattedWhispers,
             tbdFrontier: reframedFrontier,
           },
@@ -3687,7 +3733,22 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           verdicts: [],
           status: 'candidate',
         };
-        const sigrun = sigrunVerifyConcept(proposalObj);
+        let sigrun = sigrunVerifyConcept(proposalObj, lexicon);
+        if (!sigrun.ok && sigrun.codes.every((c) => c === 'unknown_component')) {
+          const unknownComps = parts.filter((comp) => !lexicon.lookupWordProfile(comp));
+          const allSingleTokens = unknownComps.every((comp) => comp.length >= 2);
+          if (allSingleTokens && hypernym !== proposalObj.lemma && gloss.split(/\s+/).length >= 3) {
+            for (const comp of unknownComps) {
+              lexicon.commitLexicalProposal({
+                lemma: comp.toLowerCase(),
+                pos: 'NOUN',
+                gloss: `${comp} (component of ${term}: ${gloss})`,
+                hypernymId: lexicon.lookupSynsetsForWord(hypernym)[0]?.id ?? null,
+              });
+            }
+            sigrun = sigrunVerifyConcept(proposalObj, lexicon);
+          }
+        }
         const brynhildr = brynhildrAuditConcept(proposalObj, {});
 
         if (!propCheck.ok || !sigrun.ok || !brynhildr.ok) {

@@ -159,7 +159,7 @@ const SIG_CUSTOM_KEYWORDS: Record<string, string[]> = {
   ADS: ['adventure site', 'dungeon', 'tomb', 'crypt', 'ruins', 'lair', 'caverns', 'sanctuary', 'stronghold', 'depths', 'labyrinth', 'megadungeon'],
 
   // Species / Ecosystems
-  FLO: ['flora', 'plant', 'herb', 'flower', 'fungus', 'tree', 'root', 'moss', 'botanical', 'medicinal plant', 'vegetation'],
+  FLO: ['flora', 'plant', 'herb', 'flower', 'fungus', 'tree', 'plant root', 'tree root', 'moss', 'botanical', 'medicinal plant', 'vegetation'],
   FAU: ['fauna', 'animal', 'wildlife', 'creature', 'beast', 'predator', 'prey', 'critter', 'hound', 'carnivore', 'herbivore'],
   RAC: ['race', 'species', 'subrace', 'ancestry', 'lineage', 'heritage', 'drakelf', 'elf', 'dwarf', 'human', 'orc', 'tiefling', 'halfling', 'gnome', 'biological traits'],
   ECO: ['ecosystem', 'biome', 'climate', 'food web', 'environment', 'habitat', 'ecology', 'tundra', 'wetland', 'rainforest', 'canopy'],

@@ -917,7 +917,21 @@ function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSig
     }
 
     // 3B. Retroactive SIG Upgrade (respects user lock, flip-flop hysteresis & margins)
-    if (!sigLocked && cls.sig !== curSig && cls.sig !== 'CPT' && cls.confidence >= 0.72) {
+    const isCodeOrTechnicalCard =
+      (card.tags ?? []).some((t) => t === 'ast-ear' || t === 'module' || t === 'package') ||
+      typeof card.fields?.symbol_kind === 'string' ||
+      typeof card.fields?.file_path === 'string' ||
+      /\b(?:cause|policy|mapper|gateway|timeout|handler|service|system|module|protocol|schema|config|audit|memo)\b/i.test(
+        `${card.title} ${bodyText}`,
+      );
+    const hasExplicitBioOrItemCue = /\b(?:plant|herb|flower|fungus|botanical|moss|foliage|weapon|armor|potion|gear|loot|sword|shield|creature|beast|monster)\b/i.test(
+      `${card.title} ${bodyText}`,
+    );
+    const blockedLegacyBleed =
+      isCodeOrTechnicalCard &&
+      !hasExplicitBioOrItemCue &&
+      (cls.sig === 'FLO' || cls.sig === 'FAU' || cls.sig === 'CRE' || cls.sig === 'ITM');
+    if (!sigLocked && !blockedLegacyBleed && cls.sig !== curSig && cls.sig !== 'CPT' && cls.confidence >= 0.72) {
       const { flipCount, prevSigs } = parseSigFlipHistory(card);
       const flipBlockedByHistory = flipCount >= RESIG_MAX_FLIPS_PER_CARD || prevSigs.has(cls.sig);
       const curScore = curAff?.score ?? 0;
@@ -1166,7 +1180,7 @@ function parseSigFlipHistory(card: CoreCardRecord): { flipCount: number; prevSig
         lemma: pairedSynset?.lemma ?? card.title,
         pos: pairedSynset?.pos ?? rawPos ?? 'NOUN',
         gloss: `${bodyText} ${pairedSynset?.gloss ?? ''}`.trim(),
-        sig: cls.confidence >= 0.85 && cls.sig !== 'CPT' ? cls.sig : curSig,
+        sig: !blockedLegacyBleed && cls.confidence >= 0.85 && cls.sig !== 'CPT' ? cls.sig : curSig,
         hypernymId:
           pairedSynset?.hypernymId ??
           (typeof card.fields?.cpt_hypernym === 'string' ? card.fields.cpt_hypernym : null),

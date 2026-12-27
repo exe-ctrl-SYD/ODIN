@@ -64,6 +64,7 @@ const NOT_ENTITIES = new Set([
   'narrator', 'whatever', 'whoever', 'whichever', 'whomever',
   'a', 'an', 'the', 'and', 'or', 'but', 'if', 'of', 'to', 'in', 'on', 'at', 'by', 'for', 'from', 'with', 'as',
   'into', 'onto', 'through', 'between', 'before', 'after', 'during', 'while', 'when', 'where', 'both', 'each', 'all', 'other',
+  'tbd', 'null', 'undefined', 'none', 'nan', 'n/a', 'na', 'unknown',
 ]);
 
 const JUNK_LEADING_VERBS = new Set([
@@ -332,13 +333,13 @@ export function splitProseSentences(text: string): string[] {
 function cleanName(raw: string): string {
   return String(raw ?? '')
     .replace(/\s+/g, ' ')
-    .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '')
+    .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '')
     .trim();
 }
 
 function headWord(name: string): string {
   const parts = name.split(/\s+/);
-  return (parts[parts.length - 1] ?? '').replace(/[^A-Za-z'-]/g, '');
+  return (parts[parts.length - 1] ?? '').replace(/[^\p{L}\p{M}'’-]/gu, '');
 }
 
 function containsWholeTerm(haystack: string, term: string): boolean {
@@ -1173,7 +1174,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     const subject = resolveEnd(triple.subject, safeTripleSentence);
     const object = resolveEnd(triple.object, safeTripleSentence);
     if (!subject || !object) continue;
-    const rel = relSlug(triple.verbLemma || triple.verb || triple.predicate || 'relates_to');
+    const rel = relSlug(triple.predicate || triple.verbLemma || triple.verb || 'relates_to');
     if (subject.nuid !== passageCard.nuid) addSentence(subject, safeTripleSentence);
     if (object.nuid !== passageCard.nuid) addSentence(object, safeTripleSentence);
     addLink(subject, object, rel);
