@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { extractSourceFileAst } from '../packages/core-store-json/dist/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'odin-cli.mjs');
@@ -305,4 +306,19 @@ test('VorSeams #3: dual-locale byte parity (LC_ALL=C vs LC_ALL=tr_TR.UTF-8)', ()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('VorSeams #4: single-line semicolon-separated imports are all extracted by Vor', () => {
+  const ast = extractSourceFileAst(
+    'src/multi.ts',
+    "import a from './a.js'; import { b } from './b.js'; export { c } from './c.js';\n",
+  );
+  assert.deepEqual(
+    ast.imports.map((imp) => ({ specifier: imp.specifier, kind: imp.kind })),
+    [
+      { specifier: './a.js', kind: 'import' },
+      { specifier: './b.js', kind: 'import' },
+      { specifier: './c.js', kind: 'reexport' },
+    ],
+  );
 });

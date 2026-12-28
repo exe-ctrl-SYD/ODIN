@@ -2,7 +2,9 @@
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
 import fs from 'node:fs';
-import path from 'node:path'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
+import path from 'node:path';
+import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
+import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
   FactArena,
@@ -18,9 +20,7 @@ import {
   type CoreLinkRecord,
   type LoreEngineInstance,
 } from '@workspace/core';
-
 export const VOR_CODENAME = 'Vor';
-
 export type AstSymbolKind = 'function' | 'class' | 'interface' | 'type' | 'enum' | 'const' | 'test';
 
 export interface AstSymbolRecord {
@@ -815,6 +815,71 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     subAnchorsCount: number;
   }[] = [];
 
+  const splitSemicolonStatements = (text: string): string[] => {
+    if (!text.includes(';')) return [text];
+    const parts: string[] = [];
+    let quote = 0;
+    let braceDepth = 0;
+    let segStart = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text.charCodeAt(i);
+      if (quote !== 0) {
+        if (ch === 92) {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = 0;
+        continue;
+      }
+      if (ch === 34 || ch === 39 || ch === 96) {
+        quote = ch;
+        continue;
+      }
+      if (ch === 123) {
+        braceDepth += 1;
+      } else if (ch === 125 && braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (ch === 59 && braceDepth === 0) {
+        const piece = text.slice(segStart, i).trim();
+        if (piece) parts.push(piece);
+        segStart = i + 1;
+      }
+    }
+    const tail = text.slice(segStart).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  };
+
+  const emitStatementImports = (
+    stmtText: string,
+    stmtLine: number,
+    truncated: boolean,
+    checkLocalExports: boolean,
+  ): boolean => {
+    let matchedAny = false;
+    for (const part of splitSemicolonStatements(stmtText)) {
+      if (!part) continue;
+      const im = IMPORT_FROM_RE.exec(part) ?? SIDE_EFFECT_IMPORT_RE.exec(part);
+      if (im) {
+        const details = parseImportStatementDetails(part, 'import', truncated);
+        imports.push({ specifier: im[1], line: stmtLine, kind: 'import', ...details });
+        matchedAny = true;
+        continue;
+      }
+      const re = REEXPORT_FROM_RE.exec(part);
+      if (re) {
+        const details = parseImportStatementDetails(part, 'reexport', truncated);
+        imports.push({ specifier: re[1], line: stmtLine, kind: 'reexport', ...details });
+        matchedAny = true;
+        continue;
+      }
+      if (checkLocalExports && !truncated && /^\s*export\b/.test(part)) {
+        extractLocalNamedExports(part, localExportSet);
+      }
+    }
+    return matchedAny;
+  };
+
   const flushPendingStatement = (): void => {
     if (!pendingStatement) return;
     const stmt = pendingStatement;
@@ -822,21 +887,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     const truncated =
       stmt.lines >= MULTILINE_IMPORT_MAX_LINES ||
       stmt.text.length >= MULTILINE_IMPORT_MAX_CHARS;
-    const im = IMPORT_FROM_RE.exec(stmt.text) ?? SIDE_EFFECT_IMPORT_RE.exec(stmt.text);
-    if (im) {
-      const details = parseImportStatementDetails(stmt.text, 'import', truncated);
-      imports.push({ specifier: im[1], line: stmt.startLine, kind: 'import', ...details });
-      return;
-    }
-    const re = REEXPORT_FROM_RE.exec(stmt.text);
-    if (re) {
-      const details = parseImportStatementDetails(stmt.text, 'reexport', truncated);
-      imports.push({ specifier: re[1], line: stmt.startLine, kind: 'reexport', ...details });
-      return;
-    }
-    if (stmt.isExport && !truncated) {
-      extractLocalNamedExports(stmt.text, localExportSet);
-    }
+    emitStatementImports(stmt.text, stmt.startLine, truncated, stmt.isExport);
   };
 
   const finalizeTop = (endLine: number): void => {
@@ -931,42 +982,33 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
         flushPendingStatement();
       }
     } else if (!state.inBlockComment && depthBefore === 0 && trimmed && !inJsDoc) {
-      const im = IMPORT_FROM_RE.exec(line) ?? SIDE_EFFECT_IMPORT_RE.exec(line);
-      if (im) {
-        const details = parseImportStatementDetails(line, 'import', false);
-        imports.push({ specifier: im[1], line: lineNo, kind: 'import', ...details });
+      const matchedImportOrReexport = emitStatementImports(line, lineNo, false, false);
+      if (matchedImportOrReexport) {
         pendingDocLines = [];
-      } else {
-        const re = REEXPORT_FROM_RE.exec(line);
-        if (re) {
-          const details = parseImportStatementDetails(line, 'reexport', false);
-          imports.push({ specifier: re[1], line: lineNo, kind: 'reexport', ...details });
-          pendingDocLines = [];
-        } else if (
-          IMPORT_START_RE.test(line) &&
-          !EXPORT_DECL_KEYWORD_RE.test(line) &&
-          !trimmed.endsWith(';')
-        ) {
-          if (DEFAULT_EXPORT_RE.test(line)) {
-            localExportSet.add('default');
-          }
-          pendingStatement = {
-            text: line,
-            startLine: lineNo,
-            lines: 1,
-            isExport: /^\s*export\b/.test(line),
-          };
-          pendingDocLines = [];
-        } else if (trimmed.endsWith(';') && /^\s*export\s+(?:type\s+)?\{/.test(line)) {
-          extractLocalNamedExports(line, localExportSet);
+      } else if (
+        IMPORT_START_RE.test(line) &&
+        !EXPORT_DECL_KEYWORD_RE.test(line) &&
+        !trimmed.endsWith(';')
+      ) {
+        if (DEFAULT_EXPORT_RE.test(line)) {
+          localExportSet.add('default');
         }
+        pendingStatement = {
+          text: line,
+          startLine: lineNo,
+          lines: 1,
+          isExport: /^\s*export\b/.test(line),
+        };
+        pendingDocLines = [];
+      } else if (trimmed.endsWith(';') && /^\s*export\s+(?:type\s+)?\{/.test(line)) {
+        extractLocalNamedExports(line, localExportSet);
       }
 
       if (DEFAULT_EXPORT_RE.test(line)) {
         localExportSet.add('default');
       }
 
-      if (!pendingStatement && !im && !REEXPORT_FROM_RE.test(line)) {
+      if (!pendingStatement && !matchedImportOrReexport) {
         const fm = FN_DECL_RE.exec(line);
         const cm = !fm ? CLASS_DECL_RE.exec(line) : null;
         const imf = !fm && !cm ? IFACE_DECL_RE.exec(line) : null;

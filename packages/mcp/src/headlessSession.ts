@@ -40,6 +40,7 @@ import {
   NarratorReadingStore,
   SituationalCortex,
   YmirOrgan,
+  buildEpistemicWorldIndex,
   classifyEdgeVerbToAxis,
   classifyEntitySig,
   createBeliefLedger,
@@ -49,6 +50,7 @@ import {
   filterCardForObserver,
   isCardHeimdallBoundaryRestricted,
   isColdStorageCard,
+  isDirectlyHeimdallRestricted,
   projectCognitiveNodeForObserver,
   generateUID,
   getCategoryForSig,
@@ -334,13 +336,21 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const world = engine.store.getWorld('default');
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
     lastSemanticShadowEnabled = shadowEnabled;
+    let hasAnyRestrictedCard = false;
+    for (const card of world.cards.values()) {
+      if (card && !card.deleted && isDirectlyHeimdallRestricted(card, shadowEnabled)) {
+        hasAnyRestrictedCard = true;
+        break;
+      }
+    }
+    const epistemicIndex = hasAnyRestrictedCard ? buildEpistemicWorldIndex(world) : undefined;
     for (const c of world.cards.values()) {
       if (
         !c ||
         c.deleted ||
         c.nuid === ROOT_ANCHOR_NUID ||
         isColdStorageCard(c) ||
-        isCardHeimdallBoundaryRestricted(world, c)
+        (hasAnyRestrictedCard && isCardHeimdallBoundaryRestricted(world, c, epistemicIndex))
       ) {
         continue;
       }
