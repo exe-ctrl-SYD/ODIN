@@ -5123,3 +5123,10 @@ export type {
   CrossServiceSeamSummary,
   CrossServiceSeamReport,
 } from './vorCrossServiceSeams.js';
+
+export {
+  cExtractor,
+  extractCFileAst,
+  resolveCIncludeTargetPath,
+  discoverDefaultCIncludeDirs,
+} from './vorCExtractor.js';

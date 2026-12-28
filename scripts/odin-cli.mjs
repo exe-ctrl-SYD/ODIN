@@ -161,6 +161,10 @@ function main() {
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
       : undefined;
     const includeTests = flags['no-tests'] !== '1';
+    const followIncludes = flags['follow-includes'] === '1';
+    const includeSearchPaths = flags['include-paths']
+      ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
     const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
     const workspaceId = flags.vault ?? flags.workspace;
@@ -176,6 +180,8 @@ function main() {
         includeRoots,
         maxFiles,
         includeTests,
+        followIncludes,
+        includeSearchPaths,
         fresh: flags.fresh === '1',
       });
       console.log(JSON.stringify(saved, null, 2));
@@ -187,6 +193,8 @@ function main() {
       includeTests,
       ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
       ...(maxFiles !== undefined ? { maxFiles } : {}),
+      ...(followIncludes ? { followIncludes: true } : {}),
+      ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
       ...(rawScope ? { scope: rawScope } : {}),
       ...(rawBox ? { serviceBox: rawBox } : {}),
     });
@@ -225,6 +233,10 @@ function main() {
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
       : 500;
     const includeTests = flags['no-tests'] !== '1';
+    const followIncludes = flags['follow-includes'] === '1';
+    const includeSearchPaths = flags['include-paths']
+      ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const dryRun = flags['dry-run'] === '1' || !workspaceId;
 
     if (dryRun) {
@@ -233,6 +245,8 @@ function main() {
         includeTests,
         maxFiles,
         ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(followIncludes ? { followIncludes: true } : {}),
+        ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
         ...(rawScope ? { scope: rawScope } : {}),
         ...(rawBox ? { serviceBox: rawBox } : {}),
       });
@@ -244,6 +258,7 @@ function main() {
         serviceBox: rawBox || null,
         includeRoots: res.includeRoots,
         includeTests,
+        followIncludes,
         maxFiles,
         truncatedByCap: res.truncatedByCap,
         fileCount: res.fileCount,
@@ -265,6 +280,8 @@ function main() {
       includeRoots,
       maxFiles,
       includeTests,
+      followIncludes,
+      includeSearchPaths,
       fresh: flags.fresh === '1',
     });
     console.log(JSON.stringify(saved, null, 2));

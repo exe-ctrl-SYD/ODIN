@@ -753,6 +753,10 @@ export function persistVorIndexToVault(options) {
   const includeRoots = Array.isArray(options.includeRoots) && options.includeRoots.length > 0
     ? options.includeRoots
     : undefined;
+  const followIncludes = Boolean(options.followIncludes);
+  const includeSearchPaths = Array.isArray(options.includeSearchPaths) && options.includeSearchPaths.length > 0
+    ? options.includeSearchPaths
+    : undefined;
 
   const isTargetScopeCard = (card) => {
     if (!rawScope && !scopeTag) return false;
@@ -858,6 +862,8 @@ export function persistVorIndexToVault(options) {
         includeTests,
         maxFiles,
         ...(includeRoots ? { includeRoots } : {}),
+        ...(followIncludes ? { followIncludes: true } : {}),
+        ...(includeSearchPaths ? { includeSearchPaths } : {}),
         ...(rawScope ? { scope: rawScope } : {}),
         ...(rawBox ? { serviceBox: rawBox } : {}),
       });
