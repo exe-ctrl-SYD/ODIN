@@ -503,17 +503,24 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       for (const c of vault.cards) {
         if (!c || !c.nuid) continue;
         const nuid = remap(c.nuid);
-        world.cards.set(nuid, { ...c, id: nuid, nuid });
+        if (nuid !== c.nuid || c.id !== nuid) {
+          c.id = nuid;
+          c.nuid = nuid;
+        }
+        world.cards.set(nuid, c);
       }
       world.links.length = 0;
       for (const l of vault.links ?? []) {
         if (!l) continue;
-        world.links.push({
-          ...l,
-          sourceNuid: remap(l.sourceNuid),
-          targetNuid: remap(l.targetNuid),
-        });
+        const src = remap(l.sourceNuid);
+        const dst = remap(l.targetNuid);
+        if (src !== l.sourceNuid) l.sourceNuid = src;
+        if (dst !== l.targetNuid) l.targetNuid = dst;
+        world.links.push(l);
       }
+      // Release parsed vault container arrays before reindexing semantics
+      vault.cards.length = 0;
+      if (Array.isArray(vault.links)) vault.links.length = 0;
       world.epistemicEvents.length = 0;
       for (const ev of vault.epistemicEvents ?? []) {
         if (!ev) continue;

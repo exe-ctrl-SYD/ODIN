@@ -22,8 +22,24 @@ interface IndexedEntry {
   normSq: number;
   neuralVector?: Int8Array;
   neuralNormSq?: number;
-  tokens: Set<string>;
-  titleTokens: Set<string>;
+  tokenIds: Uint32Array;
+  titleTokenIds: Uint32Array;
+}
+
+const MAX_ENTRY_TOKEN_IDS = 96;
+const MAX_TITLE_TOKEN_IDS = 32;
+
+function hasUint32(sorted: Uint32Array, target: number): boolean {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const val = sorted[mid];
+    if (val === target) return true;
+    if (val < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
 }
 
 function fnv1a32(str: string): number {
@@ -90,12 +106,15 @@ function quantizeFloatToInt8(acc: Float32Array): { vector: Int8Array; normSq: nu
  * 2. Character 3-grams (weight 1.0 — resilient to plurals, suffixes, and typos)
  * 3. Yggdrasil hypernym & synonym expansion (weight 1.8 — connects "poodle" -> "dog" -> "canine" -> "animal")
  */
+const VECTOR_SCRATCH_ACC = new Float32Array(GERI_FREKI_VECTOR_DIM);
+
 export function buildGeriFrekiVector(text: string): {
   vector: Int8Array;
   normSq: number;
   tokens: Set<string>;
 } {
-  const acc = new Float32Array(GERI_FREKI_VECTOR_DIM);
+  const acc = VECTOR_SCRATCH_ACC;
+  acc.fill(0);
   const tokens = extractNormalizedTokens(text);
   const tokenSet = new Set<string>(tokens);
   const lexicon = getDefaultYggdrasilLexicon();
@@ -199,7 +218,9 @@ export interface GeriFrekiUpsertOptions {
 
 export class GeriFrekiIndex {
   private readonly entries = new Map<string, IndexedEntry>();
-  private readonly docFreq = new Map<string, number>();
+  private readonly tokenToId = new Map<string, number>();
+  private readonly idToToken: string[] = [];
+  private readonly docFreqById: number[] = [];
 
   public get size(): number {
     return this.entries.size;
@@ -207,20 +228,51 @@ export class GeriFrekiIndex {
 
   public clear(): void {
     this.entries.clear();
-    this.docFreq.clear();
+    this.tokenToId.clear();
+    this.idToToken.length = 0;
+    this.docFreqById.length = 0;
+  }
+
+  private internToken(tok: string): number {
+    const existing = this.tokenToId.get(tok);
+    if (existing !== undefined) return existing;
+    const id = this.idToToken.length;
+    this.idToToken.push(tok);
+    this.docFreqById.push(0);
+    this.tokenToId.set(tok, id);
+    return id;
+  }
+
+  private packTokenIds(tokens: Iterable<string>, maxCount: number): Uint32Array {
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const tok of tokens) {
+      if (ids.length >= maxCount) break;
+      const id = this.internToken(tok);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    ids.sort((a, b) => a - b);
+    return Uint32Array.from(ids);
   }
 
   private decrementDocFreq(entry: IndexedEntry): void {
-    for (const tok of entry.tokens) {
-      const next = (this.docFreq.get(tok) ?? 0) - 1;
-      if (next <= 0) this.docFreq.delete(tok);
-      else this.docFreq.set(tok, next);
+    const ids = entry.tokenIds;
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id < this.docFreqById.length && this.docFreqById[id] > 0) {
+        this.docFreqById[id] -= 1;
+      }
     }
   }
 
-  private incrementDocFreq(tokens: Set<string>): void {
-    for (const tok of tokens) {
-      this.docFreq.set(tok, (this.docFreq.get(tok) ?? 0) + 1);
+  private incrementDocFreq(tokenIds: Uint32Array): void {
+    for (let i = 0; i < tokenIds.length; i += 1) {
+      const id = tokenIds[i];
+      if (id < this.docFreqById.length) {
+        this.docFreqById[id] += 1;
+      }
     }
   }
 
@@ -245,11 +297,12 @@ export class GeriFrekiIndex {
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const { vector, normSq, tokens } = buildGeriFrekiVector(combined);
-    const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
+    const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
+    const tokenIds = this.packTokenIds(tokens, MAX_ENTRY_TOKEN_IDS);
     const prev = this.entries.get(nuid);
     if (prev) this.decrementDocFreq(prev);
-    this.incrementDocFreq(tokens);
-    this.entries.set(nuid, { nuid, title, vector, normSq, tokens, titleTokens });
+    this.incrementDocFreq(tokenIds);
+    this.entries.set(nuid, { nuid, title, vector, normSq, tokenIds, titleTokenIds });
   }
 
   public async upsertWithOptionalLoopback(
@@ -266,10 +319,11 @@ export class GeriFrekiIndex {
     const relationText = relations.slice(0, 12).join(' ');
     const combined = `${title} ${title} ${aliasText} ${tags.join(' ')} ${relationText} ${body.slice(0, 2400)}`;
     const offline = buildGeriFrekiVector(combined);
-    const titleTokens = new Set<string>(extractNormalizedTokens(`${title} ${aliasText}`));
+    const titleTokenIds = this.packTokenIds(extractNormalizedTokens(`${title} ${aliasText}`), MAX_TITLE_TOKEN_IDS);
+    const tokenIds = this.packTokenIds(offline.tokens, MAX_ENTRY_TOKEN_IDS);
     const prev = this.entries.get(nuid);
     if (prev) this.decrementDocFreq(prev);
-    this.incrementDocFreq(offline.tokens);
+    this.incrementDocFreq(tokenIds);
     if (loopback?.endpointUrl) {
       const emb = await embedViaLoopback(combined, loopback);
       if (emb && emb.normSq > 0) {
@@ -280,8 +334,8 @@ export class GeriFrekiIndex {
           normSq: offline.normSq,
           neuralVector: emb.vector,
           neuralNormSq: emb.normSq,
-          tokens: offline.tokens,
-          titleTokens,
+          tokenIds,
+          titleTokenIds,
         });
         return 'loopback-embedding';
       }
@@ -291,8 +345,8 @@ export class GeriFrekiIndex {
       title,
       vector: offline.vector,
       normSq: offline.normSq,
-      tokens: offline.tokens,
-      titleTokens,
+      tokenIds,
+      titleTokenIds,
     });
     return 'offline-quantized';
   }
@@ -349,15 +403,23 @@ export class GeriFrekiIndex {
     const queryUnique = Array.from(new Set(queryRawTokens));
 
     let maxPossibleIdf = 0;
-    const tokenIdf = new Map<string, number>();
+    const queryTermDefs: Array<{ id: number; tok: string; idf: number; isRaw: boolean }> = [];
     for (const tok of q.tokens) {
-      const df = this.docFreq.get(tok) ?? 0;
+      const id = this.tokenToId.get(tok);
+      const df = id !== undefined ? (this.docFreqById[id] ?? 0) : 0;
       const idf = Math.log(1 + (docCount + 1) / (1 + df));
-      tokenIdf.set(tok, idf);
-      if (queryUnique.includes(tok)) maxPossibleIdf += idf;
+      const isRaw = queryUnique.includes(tok);
+      if (isRaw) maxPossibleIdf += idf;
+      if (id !== undefined) {
+        queryTermDefs.push({ id, tok, idf, isRaw });
+      }
     }
     if (maxPossibleIdf <= 0) {
-      for (const tok of q.tokens) maxPossibleIdf += tokenIdf.get(tok) ?? 1;
+      for (const tok of q.tokens) {
+        const id = this.tokenToId.get(tok);
+        const df = id !== undefined ? (this.docFreqById[id] ?? 0) : 0;
+        maxPossibleIdf += Math.log(1 + (docCount + 1) / (1 + df));
+      }
     }
 
     const hits: GeriFrekiSearchHit[] = [];
@@ -373,13 +435,13 @@ export class GeriFrekiIndex {
       const matchedTerms: string[] = [];
       let matchedIdf = 0;
       let titleBoost = 0;
-      for (const tok of q.tokens) {
-        if (!entry.tokens.has(tok)) continue;
-        matchedTerms.push(tok);
-        const w = tokenIdf.get(tok) ?? 1;
-        matchedIdf += w * (queryUnique.includes(tok) ? 1.0 : 0.35);
-        if (entry.titleTokens.has(tok)) {
-          titleBoost += Math.min(0.18, w * 0.06);
+      for (let j = 0; j < queryTermDefs.length; j += 1) {
+        const qt = queryTermDefs[j];
+        if (!hasUint32(entry.tokenIds, qt.id)) continue;
+        matchedTerms.push(qt.tok);
+        matchedIdf += qt.idf * (qt.isRaw ? 1.0 : 0.35);
+        if (hasUint32(entry.titleTokenIds, qt.id)) {
+          titleBoost += Math.min(0.18, qt.idf * 0.06);
         }
       }
       const idfRatio = maxPossibleIdf > 0 ? Math.min(1, matchedIdf / maxPossibleIdf) : 0;
