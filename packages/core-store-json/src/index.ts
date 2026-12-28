@@ -4781,6 +4781,7 @@ export {
   formatCrossServiceSeamReport,
 } from './vorCrossServiceSeams.js';
 export type {
+  AnalyzeCrossServiceSeamsOptions,
   SeamKind,
   SeamDirection,
   SeamConfidenceTier,

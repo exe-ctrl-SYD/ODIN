@@ -626,7 +626,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const action = args.action ?? 'lid';
       const engine = session.getEngine();
       const worldId = session.getWorldId();
-      const tbdCount = session.countVisibleTbds(eff.observer, eff.role);
+      let cachedTbdCount: number | null = null;
+      const getTbdCount = (): number => {
+        if (cachedTbdCount === null) {
+          cachedTbdCount = session.countVisibleTbds(eff.observer, eff.role);
+        }
+        return cachedTbdCount;
+      };
 
       if (action === 'mount_organ') {
         const requested = String(args.query ?? args.entity ?? 'all').trim().toLowerCase();
@@ -889,8 +895,126 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ? 1000
           : (eff.role === 'player' || eff.role === 'external' || eff.role === 'npc-agent' ? 500 : 800);
 
+        const tryStructuredCodeAnswer = (allowTableOverride: boolean): {
+          verdict: 'STATED';
+          answer: string;
+          decidingRule: 'structured_code_table_match' | 'structured_code_symbol_match';
+          card: CoreCardRecord;
+          citation: string;
+        } | null => {
+          const candidates = Array.from(scoredVisible.values())
+            .filter((e) => !e.isTest && e.score > 0 && (e.card.sig === 'TEC' || e.card.sig === 'MOD'))
+            .sort(compareScored)
+            .slice(0, 16);
+          if (candidates.length === 0) return null;
+
+          const qFold = foldArchitecturalText(question);
+          const qNorm = qFold.replace(/[-_]+/g, ' ');
+          const asksForList = /\b(?:list|entries|members|which|what\s+is\s+in|what\s+are\s+in)\b/.test(qNorm);
+
+          // Rule A1: Status-filtered const_table_summary across ALL candidates first
+          // (e.g. "Entries: Name (opt-in), ..." beats an untagged list card earlier in rank)
+          const entryStatusRe = /^(.*?)\s*\(([^()]{2,24})\)\s*$/;
+          const parsedTables: Array<{
+            card: CoreCardRecord;
+            exactMatch: boolean;
+            symName: string;
+            citation: string;
+            rawTable: string;
+            items: Array<{ raw: string; name: string; status: string | null }>;
+          }> = [];
+          for (const e of candidates) {
+            const rawTable = e.card.fields?.const_table_summary;
+            if (typeof rawTable !== 'string' || !rawTable.trim()) continue;
+            const symName = String(e.card.fields?.symbol_name ?? e.card.title).trim();
+            const citation = String(e.card.fields?.span ?? e.card.fields?.file_path ?? e.card.nuid).trim();
+            const items = rawTable
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((raw) => {
+                const m = entryStatusRe.exec(raw);
+                return m
+                  ? { raw, name: m[1].trim(), status: m[2].trim().toLowerCase() }
+                  : { raw, name: raw, status: null as string | null };
+              });
+            parsedTables.push({ card: e.card, exactMatch: e.exactMatch, symName, citation, rawTable, items });
+            const distinctStatuses = Array.from(
+              new Set(items.map((it) => it.status).filter((s): s is string => Boolean(s))),
+            ).sort(compareCodeUnit);
+            const matchedStatuses = distinctStatuses.filter((st) => {
+              const stFold = st.toLowerCase();
+              const stSpace = stFold.replace(/[-_]+/g, ' ');
+              return qFold.includes(stFold) || qNorm.includes(stSpace);
+            });
+            if (matchedStatuses.length > 0) {
+              const matched = items.filter((it) => it.status !== null && matchedStatuses.includes(it.status));
+              if (matched.length > 0) {
+                const label = matchedStatuses.join('/');
+                return {
+                  verdict: 'STATED',
+                  answer: `In ${symName} (${citation}), the ${matched.length} ${label} entries are: ${matched.map((it) => it.raw).join(', ')}.`,
+                  decidingRule: 'structured_code_table_match',
+                  card: e.card,
+                  citation,
+                };
+              }
+            }
+          }
+
+          // Rule A2 & Rule B: Exact list/symbol fallbacks strictly when prose answerer abstained
+          if (allowTableOverride && res.verdict !== 'NOT STATED') return null;
+          for (const t of parsedTables) {
+            if (t.exactMatch && asksForList) {
+              return {
+                verdict: 'STATED',
+                answer: `${t.symName} (${t.citation}) contains ${t.items.length} entries: ${t.rawTable.slice(0, 600)}.`,
+                decidingRule: 'structured_code_table_match',
+                card: t.card,
+                citation: t.citation,
+              };
+            }
+          }
+          for (const e of candidates) {
+            if (!e.exactMatch) continue;
+            const f = e.card.fields ?? {};
+            const symName = String(f.symbol_name ?? e.card.title).trim();
+            const citation = String(f.span ?? f.file_path ?? e.card.nuid).trim();
+            const docSum = typeof f.doc_summary === 'string' && f.doc_summary.trim() ? f.doc_summary.trim() : '';
+            const sig = typeof f.signature === 'string' && f.signature.trim() ? f.signature.trim() : '';
+            const members = typeof f.members_preview === 'string' && f.members_preview.trim() ? f.members_preview.trim() : '';
+            const intent = typeof f.intent === 'string' && f.intent.trim() ? f.intent.trim() : '';
+            const parts: string[] = [];
+            if (docSum) parts.push(docSum);
+            else if (intent) parts.push(intent);
+            if (sig) parts.push(`Signature: ${sig}`);
+            if (members) parts.push(`Members: ${members}`);
+            if (parts.length > 0) {
+              return {
+                verdict: 'STATED',
+                answer: `${symName} (${citation}): ${parts.join(' ')}`.slice(0, 700),
+                decidingRule: 'structured_code_symbol_match',
+                card: e.card,
+                citation,
+              };
+            }
+          }
+
+          return null;
+        };
+
+        const structuredHit =
+          res.verdict !== 'CONFLICTED' ? tryStructuredCodeAnswer(res.verdict !== 'NOT STATED') : null;
+        const effectiveVerdict = structuredHit ? structuredHit.verdict : res.verdict;
+        const effectiveAnswer = structuredHit ? structuredHit.answer : res.answer;
+        const effectiveDecidingRule = structuredHit ? structuredHit.decidingRule : res.receipt.decidingRule;
+
         const groundedExcerpts: Array<{ nuid: string; title: string; citation: string; excerpt: string }> = [];
-        if (res.verdict === 'NOT STATED' || res.receipt.checkedPassageIds.length > 24) {
+        if (structuredHit) {
+          const sExcerpt = buildGroundedExcerpt(session, structuredHit.card, eff.observer, eff.role);
+          if (sExcerpt) groundedExcerpts.push(sExcerpt);
+        }
+        if (effectiveVerdict === 'NOT STATED' || res.receipt.checkedPassageIds.length > 24) {
           const excerptCandidates = Array.from(scoredVisible.values())
             .filter(
               (e) =>
@@ -899,7 +1023,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
                 (e.isAst || e.isDoc || e.card.sig === 'MOD' || e.card.sig === 'TEC' || e.card.sig === 'DOC' || engineSearchMatchedNuids.has(e.card.nuid)),
             )
             .sort(compareScored);
-          const pickedExcerptNuids = new Set<string>();
+          const pickedExcerptNuids = new Set<string>(groundedExcerpts.map((g) => g.nuid));
           const pushExcerpt = (c: CoreCardRecord): void => {
             if (groundedExcerpts.length >= 3 || pickedExcerptNuids.has(c.nuid)) return;
             const built = buildGroundedExcerpt(session, c, eff.observer, eff.role);
@@ -918,9 +1042,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         }
 
         const effectiveSourceIds =
-          res.receipt.checkedPassageIds.length > 24
+          structuredHit || res.receipt.checkedPassageIds.length > 24
             ? Array.from(
                 new Set([
+                  ...(structuredHit ? [structuredHit.card.nuid] : []),
                   ...res.receipt.matchedClaims.map((m) => m.passageId),
                   ...groundedExcerpts.map((g) => g.nuid),
                   ...res.receipt.checkedPassageIds,
@@ -928,25 +1053,37 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               ).slice(0, 24)
             : res.receipt.checkedPassageIds;
 
+        const structuredClaims = structuredHit
+          ? [
+              {
+                claimId: `${structuredHit.card.nuid}#structured`,
+                passageId: structuredHit.card.nuid,
+                quote: structuredHit.answer,
+                citation: structuredHit.citation,
+                mode: 'structured_code',
+              },
+            ]
+          : res.receipt.matchedClaims.map((m) => ({ ...m }));
+
         const askPayload: Record<string, unknown> = {
           query: question,
-          verdict: res.verdict,
-          answer: res.answer,
+          verdict: effectiveVerdict,
+          answer: effectiveAnswer,
           attributedSpeaker: res.attributedSpeaker,
-          claims: res.receipt.matchedClaims.map((m) => ({ ...m })),
+          claims: structuredClaims,
           verdicts: [{
             query: question,
-            verdict: res.verdict,
-            answer: res.answer,
-            decidingRule: res.receipt.decidingRule,
+            verdict: effectiveVerdict,
+            answer: effectiveAnswer,
+            decidingRule: effectiveDecidingRule,
           }],
           contradictions: res.conflicts.map((cf) => ({ ...cf })),
           narratorBindings: [],
-          gapCount: res.verdict === 'NOT STATED' || res.verdict === 'CONFLICTED' ? 1 : 0,
+          gapCount: effectiveVerdict === 'NOT STATED' || effectiveVerdict === 'CONFLICTED' ? 1 : 0,
           gapRef: null,
           receiptHash: res.receipt.contentHash,
-          decidingRule: res.receipt.decidingRule,
-          ...(res.receipt.nearestRejected ? { nearestRejected: { ...res.receipt.nearestRejected } } : {}),
+          decidingRule: effectiveDecidingRule,
+          ...(!structuredHit && res.receipt.nearestRejected ? { nearestRejected: { ...res.receipt.nearestRejected } } : {}),
           ...(groundedExcerpts.length > 0 ? { groundedExcerpts } : {}),
         };
         const askPkt = serializeMcpContextPacket({
@@ -970,6 +1107,11 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ok: true,
           action: 'ask',
           ...res,
+          verdict: effectiveVerdict,
+          answer: effectiveAnswer,
+          decidingRule: effectiveDecidingRule,
+          gapCount: effectiveVerdict === 'NOT STATED' || effectiveVerdict === 'CONFLICTED' ? 1 : 0,
+          ...(structuredHit ? { structuredClaims } : {}),
           ...(groundedExcerpts.length > 0 ? { groundedExcerpts } : {}),
           tokensIn: askPkt.tokensIn,
           tokensOut: askPkt.tokensOut,
@@ -989,7 +1131,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             .slice(0, 16)
             .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
             .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
-          const header = `@RUNE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${tbdCount}`;
+          const header = `@RUNE_CONTEXT 1\n// Vault="${session.getActiveWorkspaceId()}" observer="${eff.observer}" role="${eff.role}" visible_nodes=${visible.length} visible_tbd=${getTbdCount()}`;
           const text = [header, ...lids.map((x) => x.line)].join('\n');
           return makeToolResult(text, {
             ok: true,
@@ -1027,8 +1169,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           sourceText: `lid:${card.title}`,
           targetLoreScriptV5: `@QUERY:lid("${card.title}")`,
           citedNuids: [card.nuid],
-          tbdBefore: tbdCount,
-          tbdAfter: tbdCount,
+          tbdBefore: getTbdCount(),
+          tbdAfter: getTbdCount(),
           rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
         });
         return makeToolResult(`@RUNE_CONTEXT 1\n${formatted.line}`, {
@@ -1055,8 +1197,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               sourceText: `open:${args.entity}`,
               targetLoreScriptV5: `@QUERY:open("${args.entity.replace(/"/g, '')}")`,
               citedNuids: [],
-              tbdBefore: tbdCount,
-              tbdAfter: tbdCount,
+              tbdBefore: getTbdCount(),
+              tbdAfter: getTbdCount(),
               rejectReason: 'seal_leak',
             });
           }
@@ -1077,8 +1219,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `open:${card.title}`,
             targetLoreScriptV5: `@QUERY:open("${card.title.replace(/"/g, '')}")`,
             citedNuids: [card.nuid],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: 'seal_leak',
           });
           return makeToolResult(
@@ -1463,8 +1605,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `relations:${card.title}`,
             targetLoreScriptV5: shown.slice(0, 6).map((r) => r.arrow).join('\n') || `// relations:${card.title}`,
             citedNuids: [card.nuid],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
           });
 
@@ -1530,8 +1672,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `children:${card.title}`,
             targetLoreScriptV5: `@QUERY:children("${card.title.replace(/"/g, '')}")`,
             citedNuids: [card.nuid, ...shown.map((c) => c.nuid)],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
           });
 
@@ -1596,8 +1738,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `parents:${card.title}`,
             targetLoreScriptV5: `@QUERY:parents("${card.title.replace(/"/g, '')}")`,
             citedNuids: [card.nuid, ...shown.map((p) => p.nuid)],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
           });
 
@@ -1685,8 +1827,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `bfs:${card.title}`,
             targetLoreScriptV5: `@QUERY:bfs("${card.title.replace(/"/g, '')}", ${maxDepth})`,
             citedNuids: [card.nuid, ...shown.map((d) => d.nuid)],
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
           });
 
@@ -1810,8 +1952,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             sourceText: `path:${card.title}->${targetCard.title}`,
             targetLoreScriptV5: `@QUERY:path("${card.title.replace(/"/g, '')}", "${targetCard.title.replace(/"/g, '')}")`,
             citedNuids,
-            tbdBefore: tbdCount,
-            tbdAfter: tbdCount,
+            tbdBefore: getTbdCount(),
+            tbdAfter: getTbdCount(),
             rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
           });
 
@@ -1956,8 +2098,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         sourceText: `${action}:${args.entity ?? args.query ?? ''}`,
         targetLoreScriptV5: lsQuery,
         citedNuids: opRes.citedNuids,
-        tbdBefore: tbdCount,
-        tbdAfter: tbdCount,
+        tbdBefore: getTbdCount(),
+        tbdAfter: getTbdCount(),
         rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
       });
 

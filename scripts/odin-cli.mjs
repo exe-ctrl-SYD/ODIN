@@ -326,7 +326,10 @@ function main() {
       process.exitCode = 1;
       return;
     }
-    const report = analyzeCrossServiceSeams({ cards: vault.cards ?? [] });
+    const report = analyzeCrossServiceSeams(
+      { cards: vault.cards ?? [] },
+      { includeTests: flags['include-tests'] === '1' },
+    );
     if (flags.json === '1') {
       console.log(JSON.stringify(report, null, 2));
     } else {

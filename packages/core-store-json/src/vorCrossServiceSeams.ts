@@ -80,6 +80,10 @@ export interface CrossServiceSingleEntry {
   readonly span: string;
 }
 
+export interface AnalyzeCrossServiceSeamsOptions {
+  readonly includeTests?: boolean;
+}
+
 export interface CrossServiceSeamSummary {
   readonly totalSeams: number;
   readonly matchedCount: number;
@@ -91,6 +95,7 @@ export interface CrossServiceSeamSummary {
   readonly scheduledJobCount: number;
   readonly externalCallCount: number;
   readonly crossServiceLinkCount: number;
+  readonly skippedTestCards: number;
   readonly scopes: readonly string[];
 }
 
@@ -138,6 +143,35 @@ const LOCAL_HOSTS = new Set([
   'example.org',
   'example.net',
 ]);
+
+const RESERVED_HOST_SUFFIXES = [
+  '.example',
+  '.example.com',
+  '.example.org',
+  '.example.net',
+  '.invalid',
+  '.test',
+  '.localhost',
+  '.local',
+];
+
+const TEST_SEAM_PATH_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.[^/]+|[^/]+_test\.[^/]+|test_[^/]+\.[^/]+)$/i;
+
+function isReservedOrLocalHost(hostLower: string): boolean {
+  if (!hostLower || LOCAL_HOSTS.has(hostLower)) return true;
+  for (let i = 0; i < RESERVED_HOST_SUFFIXES.length; i += 1) {
+    if (hostLower.endsWith(RESERVED_HOST_SUFFIXES[i])) return true;
+  }
+  return false;
+}
+
+function isTestSeamCard(card: CoreCardRecord): boolean {
+  if (Array.isArray(card.tags) && (card.tags.includes('test-file') || card.tags.includes('test'))) {
+    return true;
+  }
+  const fp = typeof card.fields?.file_path === 'string' ? card.fields.file_path.replace(/\\/g, '/') : '';
+  return fp.length > 0 && TEST_SEAM_PATH_RE.test(fp);
+}
 
 const SQL_STOP_WORDS = new Set([
   'select',
@@ -387,7 +421,7 @@ export function normalizeSeamRoutePath(rawUrlOrPath: string): {
       dynamicHost = true;
     } else {
       const hostOnly = stripHostPort(toAsciiLower(rawHost));
-      if (hostOnly && hostOnly.includes('.') && !LOCAL_HOSTS.has(hostOnly)) {
+      if (hostOnly && hostOnly.includes('.') && !isReservedOrLocalHost(hostOnly)) {
         externalHost = hostOnly;
       }
     }
@@ -1087,7 +1121,7 @@ export function extractSeamsFromSource(
     let hum: RegExpExecArray | null;
     while ((hum = HTTPS_URL_RE.exec(line)) !== null) {
       const host = stripHostPort(toAsciiLower(hum[1]));
-      if (host && !LOCAL_HOSTS.has(host)) {
+      if (host && !isReservedOrLocalHost(host)) {
         addSeam({
           kind: 'calls_external',
           key: `ext:${host}`,
@@ -1285,9 +1319,13 @@ function isValidVorSeam(v: unknown): v is VorSeamRecord {
  * matched connections, unmatched seams (with confidence tier & `file:line`),
  * shared tables, shared env names, exposed commands, scheduled jobs, and external calls.
  */
-export function analyzeCrossServiceSeams(worldOrCards: {
-  readonly cards: ReadonlyMap<string, CoreCardRecord> | readonly CoreCardRecord[];
-}): CrossServiceSeamReport {
+export function analyzeCrossServiceSeams(
+  worldOrCards: {
+    readonly cards: ReadonlyMap<string, CoreCardRecord> | readonly CoreCardRecord[];
+  },
+  options?: AnalyzeCrossServiceSeamsOptions,
+): CrossServiceSeamReport {
+  const includeTests = Boolean(options?.includeTests);
   const cardIter: Iterable<CoreCardRecord> = Array.isArray(worldOrCards.cards)
     ? worldOrCards.cards
     : (worldOrCards.cards as ReadonlyMap<string, CoreCardRecord>).values();
@@ -1304,11 +1342,16 @@ export function analyzeCrossServiceSeams(worldOrCards: {
   const externalCalls: CrossServiceSingleEntry[] = [];
   const scopeSet = new Set<string>();
   let totalSeams = 0;
+  let skippedTestCards = 0;
 
   for (const card of cardIter) {
     if (!card || card.deleted || card.boundary?.state === 'sealed') continue;
     const rawSeams = card.fields?.seams;
     if (!Array.isArray(rawSeams) || rawSeams.length === 0) continue;
+    if (!includeTests && isTestSeamCard(card)) {
+      skippedTestCards += 1;
+      continue;
+    }
     const cardScope =
       typeof card.fields?.repo_scope === 'string' && card.fields.repo_scope.trim()
         ? card.fields.repo_scope.trim()
@@ -1630,6 +1673,7 @@ export function analyzeCrossServiceSeams(worldOrCards: {
     scheduledJobCount: scheduledJobs.length,
     externalCallCount: externalCalls.length,
     crossServiceLinkCount: crossServiceLinks.length,
+    skippedTestCards,
     scopes,
   };
 
@@ -1657,7 +1701,7 @@ export function formatCrossServiceSeamReport(report: CrossServiceSeamReport): st
     'Vor Cross-Service Seam Report',
     `  scopes: ${s.scopes.length > 0 ? s.scopes.join(', ') : '(none)'}`,
     `  totalSeams=${s.totalSeams} matched=${s.matchedCount} unmatchedIn=${s.unmatchedWaysInCount} unmatchedOut=${s.unmatchedWaysOutCount} links=${s.crossServiceLinkCount}`,
-    `  sharedTables=${s.sharedTableCount} sharedEnvNames=${s.sharedEnvCount} commands=${s.exposedCommandCount} crons=${s.scheduledJobCount} external=${s.externalCallCount}`,
+    `  sharedTables=${s.sharedTableCount} sharedEnvNames=${s.sharedEnvCount} commands=${s.exposedCommandCount} crons=${s.scheduledJobCount} external=${s.externalCallCount}${s.skippedTestCards > 0 ? ` skippedTestCards=${s.skippedTestCards}` : ''}`,
   ];
 
   if (report.matchedConnections.length > 0) {
