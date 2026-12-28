@@ -40,6 +40,7 @@ import {
   NarratorReadingStore,
   SituationalCortex,
   YmirOrgan,
+  buildEpistemicWorldIndex,
   classifyEdgeVerbToAxis,
   classifyEntitySig,
   createBeliefLedger,
@@ -49,6 +50,7 @@ import {
   filterCardForObserver,
   isCardHeimdallBoundaryRestricted,
   isColdStorageCard,
+  isDirectlyHeimdallRestricted,
   projectCognitiveNodeForObserver,
   generateUID,
   getCategoryForSig,
@@ -152,6 +154,11 @@ export interface OdinMcpSession {
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
+  beginBulkIngest?(options?: { readonly chunkSize?: number }): void;
+  endBulkIngest?(options?: { readonly flush?: boolean }): { flushed: boolean; pendingOps: number };
+  isBulkIngestActive?(): boolean;
+  noteBulkCardCreated?(card: CoreCardRecord): void;
+  getBulkLinkKeys?(): Set<string> | undefined;
   stepTaskCard?(taskNuidOrRef: string | null, observer: string, role: ObserverRole): Promise<Record<string, unknown>>;
   touchActivity?(): void;
   getIdleSleepStatus?(): IdleSleepStatus;
@@ -299,6 +306,23 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let nuidSeq = 1;
   let lastLexiconSaveHash = '';
   let lastCortexSaveHash = '';
+  let bulkIngestDepth = 0;
+  let bulkPendingReindex = false;
+  let bulkPendingPersist = false;
+  let bulkPendingOps = 0;
+  let bulkChunkSize = 0;
+  let bulkTitleCache: Map<string, CoreCardRecord> | null = null;
+  let bulkLinkKeys: Set<string> | null = null;
+  const spilledBodySigByNuid = new Map<string, string>();
+  const toAsciiLowerKey = (raw: string): string => {
+    const trimmed = raw.trim();
+    let out = '';
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const code = trimmed.charCodeAt(i);
+      out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : trimmed[i];
+    }
+    return out;
+  };
   let manifest: FractalWorkspaceManifest = {
     version: 1,
     id: wsPaths.id,
@@ -330,17 +354,29 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let lastSemanticShadowEnabled: boolean | null = null;
 
   function reindexSemantics(): void {
+    if (bulkIngestDepth > 0) {
+      bulkPendingReindex = true;
+      return;
+    }
     semanticIndex.clear();
     const world = engine.store.getWorld('default');
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
     lastSemanticShadowEnabled = shadowEnabled;
+    let hasAnyRestrictedCard = false;
+    for (const card of world.cards.values()) {
+      if (card && !card.deleted && isDirectlyHeimdallRestricted(card, shadowEnabled)) {
+        hasAnyRestrictedCard = true;
+        break;
+      }
+    }
+    const epistemicIndex = hasAnyRestrictedCard ? buildEpistemicWorldIndex(world) : undefined;
     for (const c of world.cards.values()) {
       if (
         !c ||
         c.deleted ||
         c.nuid === ROOT_ANCHOR_NUID ||
         isColdStorageCard(c) ||
-        isCardHeimdallBoundaryRestricted(world, c)
+        (hasAnyRestrictedCard && isCardHeimdallBoundaryRestricted(world, c, epistemicIndex))
       ) {
         continue;
       }
@@ -378,6 +414,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     activeWorkspaceId = wsPaths.id;
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
+    spilledBodySigByNuid.clear();
+    bulkTitleCache = null;
+    bulkLinkKeys = null;
     crucible.rebindWorkspaceDir(wsPaths.dir);
     reflexRegistry.rebindWorkspaceDir(wsPaths.dir);
     closeCartridgeConsole();
@@ -524,20 +563,30 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
   loadWorkspaceDiskState(activeWorkspaceId);
 
-  function persistVault(): void {
+  function flushVaultToDisk(options: { readonly intermediate: boolean }): void {
     if (security.readOnly) return;
     fs.mkdirSync(wsPaths.dir, { recursive: true });
     const world = engine.store.getWorld('default');
     for (const card of world.cards.values()) {
       if (!card || card.deleted) continue;
       if (typeof card.content === 'string' && card.content.length >= blobStore.thresholdChars) {
-        blobStore.spillIfChanged(card.nuid, card.content);
+        const sig = `${card.version ?? 0}:${card.content.length}`;
+        if (spilledBodySigByNuid.get(card.nuid) !== sig) {
+          blobStore.spillIfChanged(card.nuid, card.content, { cacheInLru: false });
+          spilledBodySigByNuid.set(card.nuid, sig);
+        }
       }
     }
-    if (blobStore.getStats().staleEntries > 200) {
+    if (!options.intermediate && blobStore.getStats().staleEntries > 200) {
       blobStore.compact();
     }
-    saveWorldVaultToDisk(wsPaths.vaultPath, colanderPager.buildLosslessWorldForSave(world));
+    saveWorldVaultToDisk(wsPaths.vaultPath, world, {
+      coldStreamer: options.intermediate ? undefined : colanderPager,
+      skipContentHash: options.intermediate || world.cards.size > 500,
+    });
+    if (options.intermediate) {
+      return;
+    }
     const cortexSnap = situationalCortex.exportSnapshot();
     const cortexHash = createHash('sha256').update(JSON.stringify(cortexSnap)).digest('hex');
     if (cortexHash !== lastCortexSaveHash || !fs.existsSync(wsPaths.cortexPath)) {
@@ -559,6 +608,80 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
     manifest = { ...manifest, updatedAt: new Date().toISOString() };
     saveWorkspaceManifest(wsPaths.manifestPath, manifest);
+  }
+
+  function persistVault(): void {
+    if (security.readOnly) return;
+    if (bulkIngestDepth > 0) {
+      bulkPendingPersist = true;
+      bulkPendingOps += 1;
+      if (bulkChunkSize > 0 && bulkPendingOps % bulkChunkSize === 0) {
+        flushVaultToDisk({ intermediate: true });
+      }
+      return;
+    }
+    flushVaultToDisk({ intermediate: false });
+  }
+
+  const indexBulkCard = (cache: Map<string, CoreCardRecord>, card: CoreCardRecord): void => {
+    if (card.title) cache.set(toAsciiLowerKey(card.title), card);
+    const fp = card.fields?.file_path;
+    if (typeof fp === 'string' && fp.trim()) {
+      cache.set(toAsciiLowerKey(fp.replace(/\\/g, '/').replace(/^\.\//, '')), card);
+    }
+    const sf = card.fields?.source_file;
+    if (typeof sf === 'string' && sf.trim()) {
+      cache.set(toAsciiLowerKey(sf.replace(/\\/g, '/').replace(/^\.\//, '')), card);
+    }
+  };
+
+  function beginBulkIngest(options?: { readonly chunkSize?: number }): void {
+    bulkIngestDepth += 1;
+    if (options?.chunkSize && options.chunkSize > 0) {
+      bulkChunkSize = Math.max(1, Math.trunc(options.chunkSize));
+    }
+    if (bulkIngestDepth === 1) {
+      const world = engine.store.getWorld('default');
+      bulkTitleCache = new Map<string, CoreCardRecord>();
+      for (const c of world.cards.values()) {
+        if (!c || c.deleted) continue;
+        indexBulkCard(bulkTitleCache, c);
+      }
+      bulkLinkKeys = new Set<string>();
+      for (const l of world.links) {
+        if (!l) continue;
+        bulkLinkKeys.add(`${l.sourceNuid}|${l.relationshipType}|${l.targetNuid}`);
+      }
+    }
+  }
+
+  function noteBulkCardCreated(card: CoreCardRecord): void {
+    if (bulkIngestDepth <= 0 || !bulkTitleCache || !card || card.deleted) return;
+    indexBulkCard(bulkTitleCache, card);
+  }
+
+  function endBulkIngest(options?: { readonly flush?: boolean }): { flushed: boolean; pendingOps: number } {
+    bulkIngestDepth = Math.max(0, bulkIngestDepth - 1);
+    if (bulkIngestDepth > 0) {
+      return { flushed: false, pendingOps: bulkPendingOps };
+    }
+    bulkTitleCache = null;
+    bulkLinkKeys = null;
+    const pendingOps = bulkPendingOps;
+    const shouldFlush = options?.flush !== false;
+    if (shouldFlush) {
+      if (bulkPendingReindex) {
+        bulkPendingReindex = false;
+        reindexSemantics();
+      }
+      if (bulkPendingPersist) {
+        bulkPendingPersist = false;
+        flushVaultToDisk({ intermediate: false });
+      }
+    }
+    bulkPendingOps = 0;
+    bulkChunkSize = 0;
+    return { flushed: shouldFlush && pendingOps > 0, pendingOps };
   }
 
   function resolveVisibleCardRefDetailed(
@@ -603,6 +726,17 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   }
 
   function findVisibleCardByRef(ref: string, observer: string, role: ObserverRole): CoreCardRecord | null {
+    if (bulkIngestDepth > 0 && bulkTitleCache && role === 'creator') {
+      const world = engine.store.getWorld('default');
+      const direct = world.cards.get(ref);
+      if (direct && !direct.deleted) return direct;
+      const normRef = toAsciiLowerKey(ref.replace(/\\/g, '/').replace(/^\.\//, ''));
+      const hit = bulkTitleCache.get(normRef) ?? bulkTitleCache.get(toAsciiLowerKey(ref));
+      if (hit && !hit.deleted) return world.cards.get(hit.nuid) ?? hit;
+      if (!ref.includes('::')) {
+        return null;
+      }
+    }
     const res = resolveVisibleCardRefDetailed(ref, observer, role);
     return res.ok ? res.card : null;
   }
@@ -791,6 +925,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     countVisibleTbds,
     persistVault,
     reindexSemantics,
+    beginBulkIngest,
+    endBulkIngest,
+    isBulkIngestActive: () => bulkIngestDepth > 0,
+    noteBulkCardCreated,
+    getBulkLinkKeys: () => (bulkIngestDepth > 0 && bulkLinkKeys ? bulkLinkKeys : undefined),
     touchActivity: () => idleScheduler?.touchActivity(),
     getIdleSleepStatus: () => idleScheduler!.getStatus(),
     runIdleSleepNow: () => idleScheduler!.runCycleNow('manual'),

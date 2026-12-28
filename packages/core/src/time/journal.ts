@@ -597,6 +597,41 @@ export function computeCanonPushDiff(
   return { addedCards, updatedCards, removedCardNuids, unchangedCount };
 }
 
+const CHANGE_ID_CACHE = new WeakMap<
+  CoreWorldState,
+  { maxSeq: number; seenLen: number; lastRef: ChangeLogEntry | undefined; usedIds: Set<string> }
+>();
+
+const LINK_BY_ID_CACHE = new WeakMap<
+  CoreWorldState,
+  { seenLen: number; lastRef: CoreLinkRecord | undefined; byId: Map<string, CoreLinkRecord> }
+>();
+
+function getLinkByIdFast(state: CoreWorldState, linkId: string): CoreLinkRecord | undefined {
+  if (!linkId) return undefined;
+  let cache = LINK_BY_ID_CACHE.get(state);
+  const len = state.links.length;
+  if (!cache) {
+    cache = { seenLen: 0, lastRef: undefined, byId: new Map<string, CoreLinkRecord>() };
+    LINK_BY_ID_CACHE.set(state, cache);
+  } else if (len < cache.seenLen || (cache.seenLen > 0 && state.links[cache.seenLen - 1] !== cache.lastRef)) {
+    cache.byId.clear();
+    cache.seenLen = 0;
+    cache.lastRef = undefined;
+  }
+  if (len > cache.seenLen) {
+    for (let i = cache.seenLen; i < len; i += 1) {
+      const l = state.links[i];
+      if (l && l.id && !cache.byId.has(l.id)) {
+        cache.byId.set(l.id, l);
+      }
+    }
+    cache.seenLen = len;
+    cache.lastRef = len > 0 ? state.links[len - 1] : undefined;
+  }
+  return cache.byId.get(linkId);
+}
+
 /**
  * Change numbers are `chg-<seq>`. After a vault reload the journal is empty, so a
  * fresh event seq of 1 would reuse `chg-1` already stored in `recentChanges`.
@@ -606,22 +641,37 @@ export function allocateUniqueChangeIdentity(
   state: CoreWorldState,
   eventSeq: number,
 ): { changeId: string; seq: number } {
-  let maxSeq = 0;
-  const usedIds = new Set<string>();
-  for (let i = 0; i < state.changes.length; i += 1) {
-    const change = state.changes[i];
-    if (!change) continue;
-    if (typeof change.seq === 'number' && change.seq > maxSeq) maxSeq = change.seq;
-    if (typeof change.changeId === 'string' && change.changeId) usedIds.add(change.changeId);
+  let cache = CHANGE_ID_CACHE.get(state);
+  const len = state.changes.length;
+  if (!cache) {
+    cache = { maxSeq: 0, seenLen: 0, lastRef: undefined, usedIds: new Set<string>() };
+    CHANGE_ID_CACHE.set(state, cache);
+  } else if (len < cache.seenLen || (cache.seenLen > 0 && state.changes[cache.seenLen - 1] !== cache.lastRef)) {
+    cache.maxSeq = 0;
+    cache.seenLen = 0;
+    cache.lastRef = undefined;
+    cache.usedIds.clear();
+  }
+  if (len > cache.seenLen) {
+    for (let i = cache.seenLen; i < len; i += 1) {
+      const change = state.changes[i];
+      if (!change) continue;
+      if (typeof change.seq === 'number' && change.seq > cache.maxSeq) cache.maxSeq = change.seq;
+      if (typeof change.changeId === 'string' && change.changeId) cache.usedIds.add(change.changeId);
+    }
+    cache.seenLen = len;
+    cache.lastRef = len > 0 ? state.changes[len - 1] : undefined;
   }
   let seq = Math.trunc(eventSeq);
   if (!Number.isFinite(seq) || seq < 1) seq = 1;
-  if (seq <= maxSeq) seq = maxSeq + 1;
+  if (seq <= cache.maxSeq) seq = cache.maxSeq + 1;
   let changeId = `chg-${seq}`;
-  while (usedIds.has(changeId)) {
+  while (cache.usedIds.has(changeId)) {
     seq += 1;
     changeId = `chg-${seq}`;
   }
+  if (seq > cache.maxSeq) cache.maxSeq = seq;
+  cache.usedIds.add(changeId);
   return { changeId, seq };
 }
 
@@ -655,7 +705,7 @@ export function recordChangeFromEventSnapshots(
   const linkDiffs: ChangeLinkDiff[] = [];
   for (const linkId of Array.from(new Set(touchedLinkIds)).sort()) {
     const before = beforeLinks.find((l) => l.id === linkId);
-    const after = state.links.find((l) => l.id === linkId);
+    const after = getLinkByIdFast(state, linkId);
     if (!before && !after) continue;
     linkDiffs.push({
       linkId,
@@ -1058,7 +1108,7 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
           ...(link.isBidirectional !== undefined ? { isBidirectional: link.isBidirectional } : {}),
           ...(link.isSecret !== undefined ? { isSecret: link.isSecret } : {}),
         };
-        const prev = state.links.find((l) => l.id === cleanLink.id);
+        const prev = getLinkByIdFast(state, cleanLink.id);
         state.links.push(cleanLink);
         recordChangeFromEventSnapshots(
           state,
@@ -1075,7 +1125,7 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
     case 'LinkUpdated': {
       const linkId = String(payload.id ?? '');
       const updates = (payload.updates as Partial<CoreLinkRecord> | undefined) ?? {};
-      const existing = linkId ? state.links.find((l) => l.id === linkId) : undefined;
+      const existing = linkId ? getLinkByIdFast(state, linkId) : undefined;
       if (existing) {
         const before = cloneCoreLink(existing);
         Object.assign(existing, updates);
@@ -1091,6 +1141,7 @@ export function applyJournalEventToWorldState(state: CoreWorldState, event: Jour
       if (idx !== -1) {
         const before = cloneCoreLink(state.links[idx]);
         state.links.splice(idx, 1);
+        LINK_BY_ID_CACHE.delete(state);
         recordChangeFromEventSnapshots(state, event, new Map(), [], [before], [linkId]);
       }
       break;

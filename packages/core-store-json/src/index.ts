@@ -3112,7 +3112,150 @@ function setLastSavedVaultMeta(resolved: string, entry: { hash: string; size: nu
   }
 }
 
-export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): void {
+export interface ColdVaultRowStreamer {
+  hasColdStubs(): boolean;
+  forEachColdRow(
+    visitor: (row: { readonly card: CoreCardRecord; readonly links: readonly CoreLinkRecord[] }) => void,
+  ): void;
+}
+
+export interface SaveWorldVaultOptions {
+  readonly coldStreamer?: ColdVaultRowStreamer;
+  readonly skipContentHash?: boolean;
+}
+
+function writeCompactWorldDirectAtomicSync(
+  filePath: string,
+  world: CoreWorldState,
+  activeWhispers: readonly CoreWhisperRecord[],
+  dismissedWhisperIds: readonly string[],
+  coldStreamer?: ColdVaultRowStreamer,
+): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  let fd: number | null = null;
+  const hasCold = Boolean(coldStreamer?.hasColdStubs());
+
+  const writeBatch = (parts: string[], state: { first: boolean }) => {
+    if (parts.length === 0) return;
+    const prefix = state.first ? '' : ',';
+    state.first = false;
+    fs.writeSync(fd as number, `${prefix}${parts.join(',')}`, null, 'utf8');
+    parts.length = 0;
+  };
+
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    const savedAt = new Date().toISOString();
+    fs.writeSync(
+      fd,
+      `{"version":1,"savedAt":${JSON.stringify(savedAt)},"worldId":${JSON.stringify(world.worldId)},"tick":${JSON.stringify(world.tick)},"settings":${JSON.stringify(world.settings)},"cards":[`,
+      null,
+      'utf8',
+    );
+    const cardState = { first: true };
+    const cardParts: string[] = [];
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted) continue;
+      const s = JSON.stringify(c);
+      if (s !== undefined) cardParts.push(s);
+      if (cardParts.length >= 64) writeBatch(cardParts, cardState);
+    }
+    if (hasCold && coldStreamer) {
+      coldStreamer.forEachColdRow((row) => {
+        const c = row?.card;
+        if (!c || !c.nuid || c.deleted || world.cards.has(c.nuid)) return;
+        const s = JSON.stringify(c);
+        if (s !== undefined) cardParts.push(s);
+        if (cardParts.length >= 64) writeBatch(cardParts, cardState);
+      });
+    }
+    writeBatch(cardParts, cardState);
+
+    fs.writeSync(fd, '],"links":[', null, 'utf8');
+    const linkState = { first: true };
+    const linkParts: string[] = [];
+    const seenLinkIds = hasCold ? new Set<string>() : null;
+    for (const l of world.links) {
+      if (!l) continue;
+      if (seenLinkIds && l.id) seenLinkIds.add(l.id);
+      const s = JSON.stringify(l);
+      if (s !== undefined) linkParts.push(s);
+      if (linkParts.length >= 128) writeBatch(linkParts, linkState);
+    }
+    if (hasCold && coldStreamer && seenLinkIds) {
+      coldStreamer.forEachColdRow((row) => {
+        const rowLinks = row?.links;
+        if (!Array.isArray(rowLinks)) return;
+        for (const l of rowLinks) {
+          if (!l || !l.id || seenLinkIds.has(l.id)) continue;
+          seenLinkIds.add(l.id);
+          const s = JSON.stringify(l);
+          if (s !== undefined) linkParts.push(s);
+          if (linkParts.length >= 128) writeBatch(linkParts, linkState);
+        }
+      });
+    }
+    writeBatch(linkParts, linkState);
+
+    const writeArr = (arr: readonly unknown[], batchSize: number) => {
+      const st = { first: true };
+      const parts: string[] = [];
+      for (let i = 0; i < arr.length; i += 1) {
+        const s = JSON.stringify(arr[i]);
+        if (s !== undefined) parts.push(s);
+        if (parts.length >= batchSize) writeBatch(parts, st);
+      }
+      writeBatch(parts, st);
+    };
+
+    fs.writeSync(fd, '],"epistemicEvents":[', null, 'utf8');
+    writeArr(world.epistemicEvents, 64);
+    fs.writeSync(fd, '],"memories":[', null, 'utf8');
+    writeArr(world.memories, 64);
+    fs.writeSync(fd, '],"whispers":[', null, 'utf8');
+    writeArr(activeWhispers.slice(-500), 64);
+    fs.writeSync(fd, ']', null, 'utf8');
+    if (dismissedWhisperIds.length > 0) {
+      fs.writeSync(fd, `,"dismissedWhisperIds":${JSON.stringify(dismissedWhisperIds.slice(-1000))}`, null, 'utf8');
+    }
+    if (world.changes.length > 0) {
+      fs.writeSync(fd, `,"recentChanges":${JSON.stringify(world.changes.slice(-100))}`, null, 'utf8');
+    }
+    if (world.nuidAliases.size > 0) {
+      fs.writeSync(fd, `,"nuidAliases":${JSON.stringify(Array.from(world.nuidAliases.values()))}`, null, 'utf8');
+    }
+    if (world.actions && world.actions.size > 0) {
+      fs.writeSync(fd, `,"actions":${JSON.stringify(Array.from(world.actions.values()))}`, null, 'utf8');
+    }
+    fs.writeSync(fd, '}', null, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup error
+    }
+    throw err;
+  }
+}
+
+export function saveWorldVaultToDisk(
+  filePath: string,
+  world: CoreWorldState,
+  options?: SaveWorldVaultOptions,
+): void {
   const activeWhispers: CoreWhisperRecord[] = [];
   const dismissedWhisperIds: string[] = [];
   for (const w of world.whispers.values()) {
@@ -3122,6 +3265,24 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     } else {
       activeWhispers.push(w);
     }
+  }
+  const hasCold = Boolean(options?.coldStreamer?.hasColdStubs());
+  const useStreamingCompact =
+    Boolean(options?.skipContentHash) ||
+    hasCold ||
+    world.cards.size > 500 ||
+    world.links.length > 1000;
+  const resolved = path.resolve(filePath);
+  if (useStreamingCompact) {
+    writeCompactWorldDirectAtomicSync(
+      filePath,
+      world,
+      activeWhispers,
+      dismissedWhisperIds,
+      options?.coldStreamer,
+    );
+    LAST_SAVED_VAULT_META.delete(resolved);
+    return;
   }
   const snapshot: WorldVaultSnapshot = {
     version: 1,
@@ -3144,7 +3305,6 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
     if (nextHash === null) nextHash = hashWorldVaultContent(snapshot);
     return nextHash;
   };
-  const resolved = path.resolve(filePath);
   if (fs.existsSync(resolved)) {
     let cacheMatchedFile = false;
     try {
@@ -3179,20 +3339,11 @@ export function saveWorldVaultToDisk(filePath: string, world: CoreWorldState): v
       }
     }
   }
-  const useCompact = snapshot.cards.length > 500 || snapshot.links.length > 1000;
-  if (useCompact) {
-    writeCompactWorldSnapshotAtomicSync(filePath, snapshot);
-  } else {
-    writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
-  }
-  if (nextHash !== null || !useCompact) {
-    try {
-      const stAfter = fs.statSync(resolved);
-      setLastSavedVaultMeta(resolved, { hash: getNextHash(), size: stAfter.size, mtimeMs: stAfter.mtimeMs });
-    } catch {
-      LAST_SAVED_VAULT_META.delete(resolved);
-    }
-  } else {
+  writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
+  try {
+    const stAfter = fs.statSync(resolved);
+    setLastSavedVaultMeta(resolved, { hash: getNextHash(), size: stAfter.size, mtimeMs: stAfter.mtimeMs });
+  } catch {
     LAST_SAVED_VAULT_META.delete(resolved);
   }
 }

@@ -296,6 +296,8 @@ export interface IngestPassageDeps {
   synAlreadyApplied?: boolean;
   narratorStore?: NarratorReadingStore;
   narratorSidecarPath?: string;
+  deferSidecarSave?: boolean;
+  existingLinkKeys?: Set<string>;
   findCard(title: string): CoreCardRecord | null;
   allocateNuid(title: string, sig?: string): string;
   inferSig(title: string, explicitSig?: string): string;
@@ -735,10 +737,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
   const priorReading = narratorStore.getActive(sourceTitle);
   const prior = priorReading?.boundName ?? null;
   const knownEntityNames: string[] = [];
-  for (const existing of deps.world.cards.values()) {
-    if (!existing || existing.deleted || existing.nuid === deps.rootNuid) continue;
-    if ((existing.tags ?? []).includes(PASSAGE_TAG)) continue;
-    if (existing.title.trim()) knownEntityNames.push(existing.title.trim());
+  if (!isCodeMode) {
+    for (const existing of deps.world.cards.values()) {
+      if (!existing || existing.deleted || existing.nuid === deps.rootNuid) continue;
+      if ((existing.tags ?? []).includes(PASSAGE_TAG)) continue;
+      if (existing.title.trim()) knownEntityNames.push(existing.title.trim());
+    }
   }
 
   let reading: NarratorReading = bindNarratorIdentity(
@@ -843,7 +847,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     };
   }
   narratorStore.record(reading);
-  if (deps.narratorSidecarPath) {
+  if (!deps.deferSidecarSave && deps.narratorSidecarPath) {
     try {
       saveNarratorReadingSidecar(deps.narratorSidecarPath, narratorStore.exportSnapshot());
     } catch {
@@ -1120,7 +1124,12 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
     if (source.nuid === target.nuid) return;
     const key = `${source.nuid}|${rel}|${target.nuid}`;
     if (linked.has(key)) return;
-    if (
+    if (deps.existingLinkKeys) {
+      if (deps.existingLinkKeys.has(key)) {
+        linked.add(key);
+        return;
+      }
+    } else if (
       deps.world.links.some(
         (link) => link.sourceNuid === source.nuid && link.targetNuid === target.nuid && link.relationshipType === rel,
       )
@@ -1141,6 +1150,7 @@ export function ingestStoredPassage(deps: IngestPassageDeps): IngestPassageResul
       isBidirectional: false,
     });
     linked.add(key);
+    if (deps.existingLinkKeys) deps.existingLinkKeys.add(key);
     createdLinks += 1;
     if (rel !== 'mentioned_in') semanticLinks += 1;
     arrows.push(deps.formatArrow(source.title, rel, target.title));
