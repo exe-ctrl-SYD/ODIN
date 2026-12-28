@@ -26,6 +26,7 @@ import {
   runSideBySideProofDemo,
   saveVaultSnapshot,
 } from '../packages/core-store-json/dist/index.js';
+import { persistVorIndexToVault } from './index-self-vault.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -148,16 +149,123 @@ function main() {
   }
 
   if (cmd === 'ast-ear') {
-    const repoRoot = flags['repo-root'] ? path.resolve(flags['repo-root']) : REPO_ROOT;
-    const res = indexRepositoryWithVor({ repoRoot });
+    const repoRoot = flags['repo-root']
+      ? path.resolve(flags['repo-root'])
+      : (flags.repo ? path.resolve(flags.repo) : REPO_ROOT);
+    const includeRoots = flags['include-roots']
+      ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const maxFiles = flags['max-files'] !== undefined
+      ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
+      : undefined;
+    const includeTests = flags['no-tests'] !== '1';
+    const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
+    const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
+    const workspaceId = flags.vault ?? flags.workspace;
+
+    if (flags.save === '1' && workspaceId && flags['dry-run'] !== '1') {
+      const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
+      const saved = persistVorIndexToVault({
+        repoRoot,
+        dataDir,
+        workspaceId,
+        scope: rawScope || undefined,
+        serviceBox: rawBox || undefined,
+        includeRoots,
+        maxFiles,
+        includeTests,
+        fresh: flags.fresh === '1',
+      });
+      console.log(JSON.stringify(saved, null, 2));
+      return;
+    }
+
+    const res = indexRepositoryWithVor({
+      repoRoot,
+      includeTests,
+      ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+      ...(maxFiles !== undefined ? { maxFiles } : {}),
+      ...(rawScope ? { scope: rawScope } : {}),
+      ...(rawBox ? { serviceBox: rawBox } : {}),
+    });
     const summary = {
       fileCount: res.fileCount,
       symbolCount: res.symbolCount,
       linkCount: res.linkCount,
       arenaFactCount: res.arenaFactCount,
+      includeRoots: res.includeRoots,
+      truncatedByCap: res.truncatedByCap,
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
     };
     console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  if (cmd === 'index-repo') {
+    const repoArg = flags.repo ?? flags['repo-root'];
+    const useSelf = flags.self === '1';
+    if (!repoArg && !useSelf) {
+      console.error(
+        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const repoRoot = useSelf ? REPO_ROOT : path.resolve(repoArg);
+    const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
+    const workspaceId = flags.vault ?? flags.workspace;
+    const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
+    const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
+    const includeRoots = flags['include-roots']
+      ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const maxFiles = flags['max-files'] !== undefined
+      ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
+      : 500;
+    const includeTests = flags['no-tests'] !== '1';
+    const dryRun = flags['dry-run'] === '1' || !workspaceId;
+
+    if (dryRun) {
+      const res = indexRepositoryWithVor({
+        repoRoot,
+        includeTests,
+        maxFiles,
+        ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(rawScope ? { scope: rawScope } : {}),
+        ...(rawBox ? { serviceBox: rawBox } : {}),
+      });
+      const summary = {
+        ok: true,
+        dryRun: true,
+        repoRoot,
+        scope: rawScope || null,
+        serviceBox: rawBox || null,
+        includeRoots: res.includeRoots,
+        includeTests,
+        maxFiles,
+        truncatedByCap: res.truncatedByCap,
+        fileCount: res.fileCount,
+        symbolCount: res.symbolCount,
+        linkCount: res.linkCount,
+        arenaFactCount: res.arenaFactCount,
+        heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+      };
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+
+    const saved = persistVorIndexToVault({
+      repoRoot,
+      dataDir,
+      workspaceId,
+      scope: rawScope || undefined,
+      serviceBox: rawBox || undefined,
+      includeRoots,
+      maxFiles,
+      includeTests,
+      fresh: flags.fresh === '1',
+    });
+    console.log(JSON.stringify(saved, null, 2));
     return;
   }
 
@@ -201,7 +309,7 @@ function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, demo, luck-meter`);
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, demo, luck-meter`);
   process.exitCode = 1;
 }
 

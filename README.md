@@ -51,6 +51,22 @@ npm run doctor
 
 `npm run doctor` should print **HEALTHY**.
 
+### Index any external repository (Vor CLI)
+
+`odin-cli index-repo` runs Vor directly on any external repository with no custom driver script and zero ODIN-only cards. Without `--vault`, it runs strictly read-only (`--dry-run`).
+
+```bash
+# Read-only dry-run summary
+npm run odin -- index-repo --repo /path/to/repo
+
+# Persist multiple services into one shared vault without NUID collisions
+npm run odin -- index-repo --repo /path/to/service-a --vault my-stack --scope service-a
+npm run odin -- index-repo --repo /path/to/service-b --vault my-stack --scope service-b --include-roots src,cmd --max-files 1000 --no-tests
+
+# Refresh only one service scope inside a shared vault
+npm run odin -- index-repo --repo /path/to/service-a --vault my-stack --scope service-a --fresh
+```
+
 ### Attach an MCP client
 
 Point Cursor (`.cursor/mcp.json`), Antigravity, or any MCP stdio client at the built CLI. Replace the absolute path with your clone. `--no-crucible` keeps training capture off.

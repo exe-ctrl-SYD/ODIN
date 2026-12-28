@@ -3,7 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createEngine,
   defaultPermsForBoundaryState,
@@ -737,4 +737,232 @@ function main() {
   }
 }
 
-main();
+export function persistVorIndexToVault(options) {
+  const t0 = performance.now();
+  const repoRoot = path.resolve(options.repoRoot);
+  const dataDir = path.resolve(options.dataDir);
+  const workspaceId = String(options.workspaceId || 'default').trim();
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope).toLowerCase() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug}` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const includeTests = options.includeTests !== false;
+  const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
+  const fresh = Boolean(options.fresh);
+  const includeRoots = Array.isArray(options.includeRoots) && options.includeRoots.length > 0
+    ? options.includeRoots
+    : undefined;
+
+  const isTargetScopeCard = (card) => {
+    if (!rawScope && !scopeTag) return false;
+    if (rawScope && card?.fields?.repo_scope === rawScope) return true;
+    const tags = Array.isArray(card?.tags) ? card.tags : [];
+    return Boolean(scopeTag && tags.includes(scopeTag));
+  };
+  const isTargetScopeLink = (link) => {
+    if (!scopeSlug) return false;
+    const id = String(link?.id ?? '');
+    return id.startsWith(`${scopeSlug.toUpperCase()}-ast-`) || id.startsWith(`${slugToken(rawScope)}-ast-`);
+  };
+
+  const wsPaths = resolveWorkspacePaths(dataDir, workspaceId);
+  fs.mkdirSync(wsPaths.dir, { recursive: true });
+
+  const lock = acquireWorkspaceLockfile(wsPaths.dir);
+  try {
+    const engine = createEngine();
+    const world = engine.store.getWorld('default');
+    const existingManifest = loadWorkspaceManifest(wsPaths.manifestPath);
+
+    if (fs.existsSync(wsPaths.vaultPath) && (!fresh || Boolean(rawScope))) {
+      const priorVault = loadWorldVaultFromDisk(wsPaths.vaultPath);
+      if (priorVault) {
+        const remap = (id) => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
+        for (const alias of priorVault.nuidAliases ?? []) {
+          if (!alias?.aliasNuid || !alias?.targetNuid) continue;
+          world.nuidAliases.set(alias.aliasNuid, { ...alias, targetNuid: remap(alias.targetNuid) });
+        }
+        const removedNuids = new Set();
+        for (const card of priorVault.cards ?? []) {
+          if (!card || !card.nuid) continue;
+          const nuid = remap(card.nuid);
+          if (nuid === ROOT_ANCHOR_NUID) continue;
+          if (fresh && rawScope && isTargetScopeCard(card)) {
+            removedNuids.add(nuid);
+            continue;
+          }
+          if (rawScope && isTargetScopeCard(card)) {
+            removedNuids.add(nuid);
+            continue;
+          }
+          world.cards.set(nuid, { ...card, id: nuid, nuid });
+        }
+        for (const link of priorVault.links ?? []) {
+          if (!link) continue;
+          const src = remap(link.sourceNuid);
+          const dst = remap(link.targetNuid);
+          if (rawScope && (isTargetScopeLink(link) || removedNuids.has(src) || removedNuids.has(dst))) {
+            continue;
+          }
+          world.links.push({ ...link, sourceNuid: src, targetNuid: dst });
+        }
+        for (const ev of priorVault.epistemicEvents ?? []) {
+          if (!ev) continue;
+          world.epistemicEvents.push({
+            ...ev,
+            subjectNuid: remap(ev.subjectNuid),
+            observerNuid: remap(ev.observerNuid),
+          });
+        }
+        for (const mem of priorVault.memories ?? []) world.memories.push(mem);
+        for (const dId of priorVault.dismissedWhisperIds ?? []) {
+          if (dId) {
+            world.whispers.set(dId, {
+              id: dId,
+              message: '[DISMISSED]',
+              actor: 'yggdrasil:dismissed-tombstone',
+              tick: priorVault.tick ?? 0,
+              dismissed: true,
+            });
+          }
+        }
+        for (const w of priorVault.whispers ?? []) {
+          if (!w?.id || typeof w.message !== 'string') continue;
+          world.whispers.set(w.id, {
+            ...w,
+            ...(w.targetNuid ? { targetNuid: remap(w.targetNuid) } : {}),
+          });
+        }
+        for (const chg of priorVault.recentChanges ?? []) {
+          if (chg?.changeId) world.changes.push(chg);
+        }
+        if (typeof priorVault.tick === 'number') world.tick = priorVault.tick;
+        if (priorVault.settings) world.settings = priorVault.settings;
+      }
+    }
+
+    ensureRootAnchor(world);
+
+    let fileCount = 0;
+    let symbolCount = 0;
+    let linkCount = 0;
+    let arenaFactCount = 0;
+    let resolvedRoots = [];
+    let truncatedByCap = false;
+    {
+      const astRes = indexRepositoryWithVor({
+        repoRoot,
+        includeTests,
+        maxFiles,
+        ...(includeRoots ? { includeRoots } : {}),
+        ...(rawScope ? { scope: rawScope } : {}),
+        ...(rawBox ? { serviceBox: rawBox } : {}),
+      });
+      fileCount = astRes.fileCount;
+      symbolCount = astRes.symbolCount;
+      linkCount = astRes.linkCount;
+      arenaFactCount = astRes.arenaFactCount;
+      resolvedRoots = [...astRes.includeRoots];
+      truncatedByCap = Boolean(astRes.truncatedByCap);
+
+      for (const card of astRes.cards) {
+        const summary =
+          card.fields?.summary ||
+          card.boundary?.summaryDigest ||
+          String(card.content ?? '').slice(0, 180);
+        if (!card.fields) card.fields = {};
+        card.fields.summary = String(summary);
+        world.cards.set(card.nuid, card);
+      }
+      for (const link of astRes.links) {
+        world.links.push(link);
+      }
+      astRes.cards.length = 0;
+      astRes.links.length = 0;
+    }
+
+    // Deduplicate links and drop dangling edges
+    const seenLinkKeys = new Set();
+    let writeIdx = 0;
+    for (let i = 0; i < world.links.length; i += 1) {
+      const l = world.links[i];
+      if (!l || !world.cards.has(l.sourceNuid) || !world.cards.has(l.targetNuid)) continue;
+      const key = `${l.sourceNuid}|${l.targetNuid}|${l.relationshipType}|${l.direction}|${l.axis ?? ''}`;
+      if (seenLinkKeys.has(key)) continue;
+      seenLinkKeys.add(key);
+      world.links[writeIdx++] = l;
+    }
+    world.links.length = writeIdx;
+
+    // Spill large card bodies into OdrerirBlobStore without duplicate writes
+    let spilledBodies = 0;
+    {
+      const blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
+      const liveSpilledNuids = new Set();
+      for (const card of world.cards.values()) {
+        if (!card || card.deleted) continue;
+        if (typeof card.content === 'string' && card.content.length >= blobStore.thresholdChars) {
+          liveSpilledNuids.add(card.nuid);
+          const res = blobStore.spillIfChanged(card.nuid, card.content);
+          if (res.spilled) spilledBodies += 1;
+        }
+      }
+      const preCompactStats = blobStore.getStats();
+      if (preCompactStats.staleEntries > 0 || preCompactStats.indexedCount > liveSpilledNuids.size) {
+        blobStore.compact({ liveNuids: liveSpilledNuids });
+      }
+    }
+
+    saveWorldVaultToDisk(wsPaths.vaultPath, world);
+    const nowIso = new Date().toISOString();
+    const label = rawScope || path.basename(repoRoot);
+    saveWorkspaceManifest(wsPaths.manifestPath, {
+      version: 1,
+      id: wsPaths.id,
+      name: existingManifest?.name ?? options.vaultName ?? `ODIN Repo Vault (${label})`,
+      subject: existingManifest?.subject ?? options.vaultSubject ?? `Vor Code Graph (${label})`,
+      templateId: existingManifest?.templateId ?? 'blank',
+      lexiconMode: existingManifest?.lexiconMode ?? 'seeded-9pos',
+      createdAt: existingManifest?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    });
+
+    const vaultKB = Math.round(fs.statSync(wsPaths.vaultPath).size / 1024);
+    const elapsedMs = Math.round(performance.now() - t0);
+    const heapUsedMb = Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10;
+
+    return {
+      ok: true,
+      dryRun: false,
+      repoRoot,
+      workspaceId: wsPaths.id,
+      vaultPath: wsPaths.vaultPath,
+      scope: rawScope || null,
+      serviceBox: rawBox || null,
+      includeRoots: resolvedRoots,
+      includeTests,
+      maxFiles,
+      truncatedByCap,
+      fileCount,
+      symbolCount,
+      linkCount,
+      arenaFactCount,
+      totalCards: world.cards.size,
+      totalLinks: world.links.length,
+      spilledBodies,
+      vaultKB,
+      elapsedMs,
+      heapUsedMb,
+    };
+  } finally {
+    lock.release();
+  }
+}
+
+const isDirectEntry =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectEntry) {
+  main();
+}

@@ -63,15 +63,15 @@ export interface VorIndexOptions {
   readonly sealedPaths?: readonly string[];
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
-  /** Defaults to true for backward compatibility with existing tests. Set false in index:self to skip test cards/edges. */
   readonly includeTests?: boolean;
+  readonly scope?: string; readonly serviceBox?: string;
 }
-
 export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -1153,6 +1153,7 @@ function collectSourceFiles(
   out: string[],
   maxFiles: number,
   visitedDirs: Set<string>,
+  includeTests: boolean,
 ): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
   if (!isContainedInsideRoot(rootReal, currentDir)) return;
@@ -1179,10 +1180,12 @@ function collectSourceFiles(
       continue;
     }
     if (entry.isDirectory() || (lst.isSymbolicLink() && fs.statSync(full).isDirectory())) {
-      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs);
+      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests);
     } else if ((entry.isFile() || lst.isSymbolicLink()) && SOURCE_EXT_RE.test(entry.name)) {
       if (!isContainedInsideRoot(rootReal, full)) continue;
-      out.push(normalizeRelPath(path.relative(rootDir, full)));
+      const rel = normalizeRelPath(path.relative(rootDir, full));
+      if (!includeTests && TEST_FILE_RE.test(rel)) continue;
+      out.push(rel);
     }
   }
 }
@@ -1204,10 +1207,13 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
       roots.add(`apps/${entry.name}`);
     }
   }
-  for (const genericRoot of ['src', 'lib', 'scripts', 'tests', 'test']) {
+  for (const genericRoot of ['src', 'lib', 'cmd', 'internal', 'pkg', 'bot', 'app', 'services', 'scripts', 'tests', 'test']) {
     if (fs.existsSync(path.join(repoRoot, genericRoot))) {
       roots.add(genericRoot);
     }
+  }
+  if (roots.size === 0) {
+    return ['.'];
   }
   return Array.from(roots).sort(compareCodeUnit);
 }
@@ -1337,20 +1343,34 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   } catch {
     repoRootReal = repoRoot;
   }
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
+  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+
   const visitedDirs = new Set<string>();
   const relFilesSet = new Set<string>();
   const relFiles: string[] = [];
+  const probeLimit = maxFiles + 1;
   for (const relRoot of includeRoots) {
+    if (relFiles.length >= probeLimit) break;
     const abs = path.resolve(repoRoot, relRoot);
     if (!isContainedInsideRoot(repoRootReal, abs)) continue;
     const local: string[] = [];
-    collectSourceFiles(repoRoot, repoRootReal, abs, local, maxFiles - relFiles.length, visitedDirs);
+    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests);
     for (const f of local) {
-      if (!includeTests && TEST_FILE_RE.test(f)) continue;
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);
       relFiles.push(f);
+      if (relFiles.length >= probeLimit) break;
     }
+  }
+  const truncatedByCap = relFiles.length > maxFiles;
+  if (truncatedByCap) {
+    relFiles.length = maxFiles;
   }
   relFiles.sort(compareCodeUnit);
 
@@ -1392,7 +1412,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const summary = extractSourceFileAst(relPath, source);
     files.push(summary);
 
-    const fileNuid = `ODIN-MOD-AST_${slugToken(relPath)}_${i}`;
+    const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
     const sealed = isSealedFile(relPath);
     const modSummaryText = summary.intentSummary
@@ -1420,6 +1440,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       'module',
       ...(summary.isTestFile ? ['test-file'] : []),
       ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
+      ...(scopeTag ? [scopeTag] : []),
+      ...(boxTag ? [boxTag] : []),
     ];
 
     cards.push({
@@ -1441,6 +1463,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         end_line: summary.lineCount,
         span: `${relPath}:1-${summary.lineCount}`,
         summary: sealed ? 'Sealed module' : modSummaryText.slice(0, 400),
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
         ...(!sealed && summary.intentSummary ? { intent: summary.intentSummary } : {}),
         ...(!sealed && summary.dynamicSuspect && summary.dynamicReasons
           ? { dynamic_reasons: [...summary.dynamicReasons] }
@@ -1467,7 +1491,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (let s = 0; s < summary.symbols.length; s += 1) {
       const sym = summary.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
+      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
       if (!localSymMap.has(sym.name)) {
         localSymMap.set(sym.name, symNuid);
       }
@@ -1508,7 +1532,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         title: `${sym.name} (${relPath}:${sym.startLine})`,
         type: 'TEC',
         sig: 'TEC',
-        tags: ['ast-ear', sym.kind, ...(sym.exported ? ['exported'] : [])],
+        tags: [
+          'ast-ear',
+          sym.kind,
+          ...(sym.exported ? ['exported'] : []),
+          ...(scopeTag ? [scopeTag] : []),
+          ...(boxTag ? [boxTag] : []),
+        ],
         parentPlaceNuid: fileNuid,
         content: symContentLines.join('\n'),
         fields: {
@@ -1520,6 +1550,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           end_line: sym.endLine,
           span: sym.span,
           summary: symSummaryText,
+          ...(rawScope ? { repo_scope: rawScope } : {}),
+          ...(rawBox ? { service_box: rawBox } : {}),
           ...(!sealed && sym.docSummary ? { doc_summary: sym.docSummary } : {}),
           ...(!sealed && sym.signature ? { signature: sym.signature } : {}),
           ...(!sealed && sym.membersPreview ? { members_preview: sym.membersPreview } : {}),
@@ -1553,7 +1585,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       arenaFactCount += 4;
 
       links.push({
-        id: `ast-exp-${i}-${s}`,
+        id: `${linkPrefix}ast-exp-${i}-${s}`,
         sourceNuid: fileNuid,
         targetNuid: symNuid,
         relationshipType: sym.exported ? 'exports' : 'defines',
@@ -1727,7 +1759,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       seenImpKeys.add(impKey);
       linkSeq += 1;
       links.push({
-        id: `ast-imp-${linkSeq}`,
+        id: `${linkPrefix}ast-imp-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: relType,
@@ -1742,7 +1774,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       seenDepKeys.add(depKey);
       linkSeq += 1;
       links.push({
-        id: `ast-dep-${linkSeq}`,
+        id: `${linkPrefix}ast-dep-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: 'depends_on',
@@ -1760,7 +1792,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     seenBarrelViaKeys.add(bvKey);
     linkSeq += 1;
     links.push({
-      id: `ast-bvia-${linkSeq}`,
+      id: `${linkPrefix}ast-bvia-${linkSeq}`,
       sourceNuid: srcNuid,
       targetNuid: barrelNuid,
       relationshipType: 'barrel_via',
@@ -1845,7 +1877,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
+      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {
         let tgtNuid: string | undefined;
@@ -1865,7 +1897,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         seenTargets.add(tgtNuid);
         linkSeq += 1;
         links.push({
-          id: `ast-call-${linkSeq}`,
+          id: `${linkPrefix}ast-call-${linkSeq}`,
           sourceNuid: symNuid,
           targetNuid: tgtNuid,
           relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
@@ -1894,6 +1926,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     symbolCount: cards.length - files.length,
     linkCount: links.length,
     arenaFactCount,
+    includeRoots: [...includeRoots],
+    truncatedByCap,
     files,
     cards,
     links,
