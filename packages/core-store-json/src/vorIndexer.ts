@@ -3,6 +3,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
+import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
   FactArena,
@@ -18,9 +20,7 @@ import {
   type CoreLinkRecord,
   type LoreEngineInstance,
 } from '@workspace/core';
-
 export const VOR_CODENAME = 'Vor';
-
 export type AstSymbolKind = 'function' | 'class' | 'interface' | 'type' | 'enum' | 'const' | 'test';
 
 export interface AstSymbolRecord {
@@ -63,15 +63,15 @@ export interface VorIndexOptions {
   readonly sealedPaths?: readonly string[];
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
-  /** Defaults to true for backward compatibility with existing tests. Set false in index:self to skip test cards/edges. */
   readonly includeTests?: boolean;
+  readonly scope?: string; readonly serviceBox?: string;
 }
-
 export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -95,7 +95,11 @@ const EXCLUDED_FILES = new Set([
   'cains-jawbone.txt',
 ]);
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs)$/i;
+for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor']) {
+  EXCLUDED_DIRS.add(_extraDir);
+}
+
+const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
@@ -729,7 +733,57 @@ function extractLocalNamedExports(stmtText: string, outSet: Set<string>): void {
  * spans for imports, re-exports (including multi-line), exported/top-level declarations,
  * `@intent:` / JSDoc summaries, const-table summaries, and `test(...)` blocks.
  */
-export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
+function toAsciiLower(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    out += c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : s[i];
+  }
+  return out;
+}
+
+export interface VorRepoContext {
+  readonly repoRoot: string;
+  readonly workspacePkgs: ReadonlyMap<string, WorkspacePackageEntry>;
+  readonly goModulePath: string | null;
+  readonly goFilesByDir: ReadonlyMap<string, readonly string[]>;
+}
+
+export interface VorLanguageExtractor {
+  readonly id: 'ts-js' | 'python' | 'go';
+  readonly extensions: readonly string[];
+  extractFile(relPath: string, sourceText: string): SourceFileAstSummary;
+  resolveImport?(
+    fromRelPath: string,
+    specifier: string,
+    fileNuidByPath: ReadonlyMap<string, string>,
+    ctx: VorRepoContext,
+  ): string | readonly string[] | null;
+}
+
+function readGoModulePath(repoRoot: string): string | null {
+  const goModPath = path.join(repoRoot, 'go.mod');
+  if (!fs.existsSync(goModPath)) return null;
+  try {
+    const stat = fs.statSync(goModPath);
+    if (stat.size <= 0 || stat.size > 65536) return null;
+    const text = fs.readFileSync(goModPath, 'utf8');
+    let start = 0;
+    while (start <= text.length) {
+      const nl = text.indexOf('\n', start);
+      const line = (nl === -1 ? text.slice(start) : text.slice(start, nl)).trim();
+      start = nl === -1 ? text.length + 1 : nl + 1;
+      const m = /^module\s+(\S+)/.exec(line);
+      if (m) return m[1];
+      if (nl === -1) break;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
   const imports: AstImportRecord[] = [];
   const symbols: AstSymbolRecord[] = [];
@@ -761,6 +815,71 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     subAnchorsCount: number;
   }[] = [];
 
+  const splitSemicolonStatements = (text: string): string[] => {
+    if (!text.includes(';')) return [text];
+    const parts: string[] = [];
+    let quote = 0;
+    let braceDepth = 0;
+    let segStart = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text.charCodeAt(i);
+      if (quote !== 0) {
+        if (ch === 92) {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = 0;
+        continue;
+      }
+      if (ch === 34 || ch === 39 || ch === 96) {
+        quote = ch;
+        continue;
+      }
+      if (ch === 123) {
+        braceDepth += 1;
+      } else if (ch === 125 && braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (ch === 59 && braceDepth === 0) {
+        const piece = text.slice(segStart, i).trim();
+        if (piece) parts.push(piece);
+        segStart = i + 1;
+      }
+    }
+    const tail = text.slice(segStart).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  };
+
+  const emitStatementImports = (
+    stmtText: string,
+    stmtLine: number,
+    truncated: boolean,
+    checkLocalExports: boolean,
+  ): boolean => {
+    let matchedAny = false;
+    for (const part of splitSemicolonStatements(stmtText)) {
+      if (!part) continue;
+      const im = IMPORT_FROM_RE.exec(part) ?? SIDE_EFFECT_IMPORT_RE.exec(part);
+      if (im) {
+        const details = parseImportStatementDetails(part, 'import', truncated);
+        imports.push({ specifier: im[1], line: stmtLine, kind: 'import', ...details });
+        matchedAny = true;
+        continue;
+      }
+      const re = REEXPORT_FROM_RE.exec(part);
+      if (re) {
+        const details = parseImportStatementDetails(part, 'reexport', truncated);
+        imports.push({ specifier: re[1], line: stmtLine, kind: 'reexport', ...details });
+        matchedAny = true;
+        continue;
+      }
+      if (checkLocalExports && !truncated && /^\s*export\b/.test(part)) {
+        extractLocalNamedExports(part, localExportSet);
+      }
+    }
+    return matchedAny;
+  };
+
   const flushPendingStatement = (): void => {
     if (!pendingStatement) return;
     const stmt = pendingStatement;
@@ -768,21 +887,7 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     const truncated =
       stmt.lines >= MULTILINE_IMPORT_MAX_LINES ||
       stmt.text.length >= MULTILINE_IMPORT_MAX_CHARS;
-    const im = IMPORT_FROM_RE.exec(stmt.text) ?? SIDE_EFFECT_IMPORT_RE.exec(stmt.text);
-    if (im) {
-      const details = parseImportStatementDetails(stmt.text, 'import', truncated);
-      imports.push({ specifier: im[1], line: stmt.startLine, kind: 'import', ...details });
-      return;
-    }
-    const re = REEXPORT_FROM_RE.exec(stmt.text);
-    if (re) {
-      const details = parseImportStatementDetails(stmt.text, 'reexport', truncated);
-      imports.push({ specifier: re[1], line: stmt.startLine, kind: 'reexport', ...details });
-      return;
-    }
-    if (stmt.isExport && !truncated) {
-      extractLocalNamedExports(stmt.text, localExportSet);
-    }
+    emitStatementImports(stmt.text, stmt.startLine, truncated, stmt.isExport);
   };
 
   const finalizeTop = (endLine: number): void => {
@@ -877,42 +982,33 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
         flushPendingStatement();
       }
     } else if (!state.inBlockComment && depthBefore === 0 && trimmed && !inJsDoc) {
-      const im = IMPORT_FROM_RE.exec(line) ?? SIDE_EFFECT_IMPORT_RE.exec(line);
-      if (im) {
-        const details = parseImportStatementDetails(line, 'import', false);
-        imports.push({ specifier: im[1], line: lineNo, kind: 'import', ...details });
+      const matchedImportOrReexport = emitStatementImports(line, lineNo, false, false);
+      if (matchedImportOrReexport) {
         pendingDocLines = [];
-      } else {
-        const re = REEXPORT_FROM_RE.exec(line);
-        if (re) {
-          const details = parseImportStatementDetails(line, 'reexport', false);
-          imports.push({ specifier: re[1], line: lineNo, kind: 'reexport', ...details });
-          pendingDocLines = [];
-        } else if (
-          IMPORT_START_RE.test(line) &&
-          !EXPORT_DECL_KEYWORD_RE.test(line) &&
-          !trimmed.endsWith(';')
-        ) {
-          if (DEFAULT_EXPORT_RE.test(line)) {
-            localExportSet.add('default');
-          }
-          pendingStatement = {
-            text: line,
-            startLine: lineNo,
-            lines: 1,
-            isExport: /^\s*export\b/.test(line),
-          };
-          pendingDocLines = [];
-        } else if (trimmed.endsWith(';') && /^\s*export\s+(?:type\s+)?\{/.test(line)) {
-          extractLocalNamedExports(line, localExportSet);
+      } else if (
+        IMPORT_START_RE.test(line) &&
+        !EXPORT_DECL_KEYWORD_RE.test(line) &&
+        !trimmed.endsWith(';')
+      ) {
+        if (DEFAULT_EXPORT_RE.test(line)) {
+          localExportSet.add('default');
         }
+        pendingStatement = {
+          text: line,
+          startLine: lineNo,
+          lines: 1,
+          isExport: /^\s*export\b/.test(line),
+        };
+        pendingDocLines = [];
+      } else if (trimmed.endsWith(';') && /^\s*export\s+(?:type\s+)?\{/.test(line)) {
+        extractLocalNamedExports(line, localExportSet);
       }
 
       if (DEFAULT_EXPORT_RE.test(line)) {
         localExportSet.add('default');
       }
 
-      if (!pendingStatement && !im && !REEXPORT_FROM_RE.test(line)) {
+      if (!pendingStatement && !matchedImportOrReexport) {
         const fm = FN_DECL_RE.exec(line);
         const cm = !fm ? CLASS_DECL_RE.exec(line) : null;
         const imf = !fm && !cm ? IFACE_DECL_RE.exec(line) : null;
@@ -1136,6 +1232,37 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   };
 }
 
+const tsJsExtractor: VorLanguageExtractor = {
+  id: 'ts-js',
+  extensions: ['.ts', '.tsx', '.js', '.mjs', '.cjs'],
+  extractFile: extractTsJsFileAst,
+  resolveImport(fromRelPath, specifier, fileNuidByPath, ctx) {
+    return resolveImportTargetPath(fromRelPath, specifier, fileNuidByPath, ctx.workspacePkgs);
+  },
+};
+
+const EXTRACTOR_REGISTRY = new Map<string, VorLanguageExtractor>();
+for (const ext of [tsJsExtractor, pythonExtractor, goExtractor]) {
+  for (const suffix of ext.extensions) {
+    EXTRACTOR_REGISTRY.set(toAsciiLower(suffix), ext);
+  }
+}
+
+export function getVorLanguageExtractor(relPath: string): VorLanguageExtractor {
+  const normPath = normalizeRelPath(relPath);
+  const dot = normPath.lastIndexOf('.');
+  const suffix = dot !== -1 ? toAsciiLower(normPath.slice(dot)) : '';
+  return EXTRACTOR_REGISTRY.get(suffix) ?? tsJsExtractor;
+}
+
+/**
+ * Dispatches single-pass extraction through the VorLanguageExtractor registry
+ * (TS/JS, Python `.py`, Go `.go`).
+ */
+export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
+  return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
+}
+
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
   try {
     const candidateReal = fs.realpathSync(candidatePath);
@@ -1144,15 +1271,6 @@ function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean
   } catch {
     return false;
   }
-}
-
-function toAsciiLower(s: string): string {
-  let out = '';
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    out += c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : s[i];
-  }
-  return out;
 }
 
 const NON_SOURCE_TOP_DIRS = new Set([
@@ -1218,6 +1336,7 @@ function collectSourceFiles(
   out: string[],
   maxFiles: number,
   visitedDirs: Set<string>,
+  includeTests: boolean,
 ): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
   if (!isContainedInsideRoot(rootReal, currentDir)) return;
@@ -1244,10 +1363,12 @@ function collectSourceFiles(
       continue;
     }
     if (entry.isDirectory() || (lst.isSymbolicLink() && fs.statSync(full).isDirectory())) {
-      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs);
+      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests);
     } else if ((entry.isFile() || lst.isSymbolicLink()) && SOURCE_EXT_RE.test(entry.name)) {
       if (!isContainedInsideRoot(rootReal, full)) continue;
-      out.push(normalizeRelPath(path.relative(rootDir, full)));
+      const rel = normalizeRelPath(path.relative(rootDir, full));
+      if (!includeTests && TEST_FILE_RE.test(rel)) continue;
+      out.push(rel);
     }
   }
 }
@@ -1289,6 +1410,9 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
     }
   } catch {
     // non-fatal directory scan failure
+  }
+  if (roots.size === 0) {
+    return ['.'];
   }
   return Array.from(roots).sort(compareCodeUnit);
 }
@@ -1418,20 +1542,34 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   } catch {
     repoRootReal = repoRoot;
   }
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
+  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+
   const visitedDirs = new Set<string>();
   const relFilesSet = new Set<string>();
   const relFiles: string[] = [];
+  const probeLimit = maxFiles + 1;
   for (const relRoot of includeRoots) {
+    if (relFiles.length >= probeLimit) break;
     const abs = path.resolve(repoRoot, relRoot);
     if (!isContainedInsideRoot(repoRootReal, abs)) continue;
     const local: string[] = [];
-    collectSourceFiles(repoRoot, repoRootReal, abs, local, maxFiles - relFiles.length, visitedDirs);
+    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests);
     for (const f of local) {
-      if (!includeTests && TEST_FILE_RE.test(f)) continue;
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);
       relFiles.push(f);
+      if (relFiles.length >= probeLimit) break;
     }
+  }
+  const truncatedByCap = relFiles.length > maxFiles;
+  if (truncatedByCap) {
+    relFiles.length = maxFiles;
   }
   relFiles.sort(compareCodeUnit);
 
@@ -1450,6 +1588,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const kSpan = symbols.internKey('span');
   const kKind = symbols.internKey('symbol_kind');
   let arenaFactCount = 0;
+  let symbolCount = 0;
 
   const isSealedFile = (relPath: string): boolean => {
     if (sealedSet.has(relPath)) return true;
@@ -1473,9 +1612,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const summary = extractSourceFileAst(relPath, source);
     files.push(summary);
 
-    const fileNuid = `ODIN-MOD-AST_${slugToken(relPath)}_${i}`;
+    const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
     const sealed = isSealedFile(relPath);
+    const fileSeams: readonly VorSeamRecord[] = sealed
+      ? []
+      : extractSeamsFromSource(relPath, source, rawScope || undefined);
     const modSummaryText = summary.intentSummary
       ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
       : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
@@ -1501,6 +1643,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       'module',
       ...(summary.isTestFile ? ['test-file'] : []),
       ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
+      ...(scopeTag ? [scopeTag] : []),
+      ...(boxTag ? [boxTag] : []),
     ];
 
     cards.push({
@@ -1522,10 +1666,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         end_line: summary.lineCount,
         span: `${relPath}:1-${summary.lineCount}`,
         summary: sealed ? 'Sealed module' : modSummaryText.slice(0, 400),
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
         ...(!sealed && summary.intentSummary ? { intent: summary.intentSummary } : {}),
         ...(!sealed && summary.dynamicSuspect && summary.dynamicReasons
           ? { dynamic_reasons: [...summary.dynamicReasons] }
           : {}),
+        ...(!sealed && fileSeams.length > 0 ? { seams: [...fileSeams] } : {}),
       },
       boundary,
       version: 1,
@@ -1548,7 +1695,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (let s = 0; s < summary.symbols.length; s += 1) {
       const sym = summary.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
+      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
       if (!localSymMap.has(sym.name)) {
         localSymMap.set(sym.name, symNuid);
       }
@@ -1589,7 +1736,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         title: `${sym.name} (${relPath}:${sym.startLine})`,
         type: 'TEC',
         sig: 'TEC',
-        tags: ['ast-ear', sym.kind, ...(sym.exported ? ['exported'] : [])],
+        tags: [
+          'ast-ear',
+          sym.kind,
+          ...(sym.exported ? ['exported'] : []),
+          ...(scopeTag ? [scopeTag] : []),
+          ...(boxTag ? [boxTag] : []),
+        ],
         parentPlaceNuid: fileNuid,
         content: symContentLines.join('\n'),
         fields: {
@@ -1601,6 +1754,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           end_line: sym.endLine,
           span: sym.span,
           summary: symSummaryText,
+          ...(rawScope ? { repo_scope: rawScope } : {}),
+          ...(rawBox ? { service_box: rawBox } : {}),
           ...(!sealed && sym.docSummary ? { doc_summary: sym.docSummary } : {}),
           ...(!sealed && sym.signature ? { signature: sym.signature } : {}),
           ...(!sealed && sym.membersPreview ? { members_preview: sym.membersPreview } : {}),
@@ -1625,6 +1780,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
             },
         version: 1,
       });
+      symbolCount += 1;
 
       const sEnt = symbols.internEntity(symNuid);
       arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
@@ -1634,7 +1790,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       arenaFactCount += 4;
 
       links.push({
-        id: `ast-exp-${i}-${s}`,
+        id: `${linkPrefix}ast-exp-${i}-${s}`,
         sourceNuid: fileNuid,
         targetNuid: symNuid,
         relationshipType: sym.exported ? 'exports' : 'defines',
@@ -1808,7 +1964,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       seenImpKeys.add(impKey);
       linkSeq += 1;
       links.push({
-        id: `ast-imp-${linkSeq}`,
+        id: `${linkPrefix}ast-imp-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: relType,
@@ -1823,7 +1979,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       seenDepKeys.add(depKey);
       linkSeq += 1;
       links.push({
-        id: `ast-dep-${linkSeq}`,
+        id: `${linkPrefix}ast-dep-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: 'depends_on',
@@ -1841,7 +1997,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     seenBarrelViaKeys.add(bvKey);
     linkSeq += 1;
     links.push({
-      id: `ast-bvia-${linkSeq}`,
+      id: `${linkPrefix}ast-bvia-${linkSeq}`,
       sourceNuid: srcNuid,
       targetNuid: barrelNuid,
       relationshipType: 'barrel_via',
@@ -1852,17 +2008,56 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     });
   };
 
+  const goModulePath = readGoModulePath(repoRoot);
+  const goFilesByDir = new Map<string, string[]>();
+  for (const f of files) {
+    if (f.isTestFile) continue;
+    if (toAsciiLower(path.posix.extname(f.relPath)) !== '.go') continue;
+    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
+    let list = goFilesByDir.get(dir);
+    if (!list) {
+      list = [];
+      goFilesByDir.set(dir, list);
+    }
+    list.push(f.relPath);
+  }
+  for (const list of goFilesByDir.values()) {
+    list.sort(compareCodeUnit);
+  }
+  const repoCtx: VorRepoContext = {
+    repoRoot,
+    workspacePkgs,
+    goModulePath,
+    goFilesByDir,
+  };
+
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
     const fileNuid = fileNuidByPath.get(file.relPath);
     if (!fileNuid) continue;
     const sealedFile = isSealedFile(file.relPath);
+    const extractor = getVorLanguageExtractor(file.relPath);
 
     for (const imp of file.imports) {
-      const hit = resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
-      if (!hit) continue;
-      const tgtFileNuid = fileNuidByPath.get(hit)!;
-      if (tgtFileNuid === fileNuid) continue;
+      const resolvedRaw = extractor.resolveImport
+        ? extractor.resolveImport(file.relPath, imp.specifier, fileNuidByPath, repoCtx)
+        : resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
+      if (!resolvedRaw) continue;
+      if (Array.isArray(resolvedRaw)) {
+        for (const targetPath of resolvedRaw) {
+          const tgtNuid = fileNuidByPath.get(targetPath);
+          if (!tgtNuid || tgtNuid === fileNuid) continue;
+          const isHitSecret = sealedFile || isSealedFile(targetPath);
+          emitDepEdge(fileNuid, tgtNuid, imp.kind === 'reexport' ? 'reexports' : 'imports', isHitSecret);
+          if (imp.kind !== 'reexport') {
+            recordImportedTarget(file.relPath, targetPath);
+          }
+        }
+        continue;
+      }
+      const hit = resolvedRaw as string;
+      const tgtFileNuid = fileNuidByPath.get(hit);
+      if (!tgtFileNuid || tgtFileNuid === fileNuid) continue;
       const isHitSecret = sealedFile || isSealedFile(hit);
 
       if (imp.kind === 'reexport') {
@@ -1919,6 +2114,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
     const importedSet = importedTargetPathsByFile.get(file.relPath);
+    const sameGoPkgFiles =
+      toAsciiLower(path.posix.extname(file.relPath)) === '.go'
+        ? goFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
+        : undefined;
     const hasDynamicModuleImport = Boolean(
       file.dynamicReasons?.includes('dynamic_import') ||
       file.dynamicReasons?.includes('computed_require'),
@@ -1926,7 +2125,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${slugToken(sym.name)}_${i}_${s}`;
+      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {
         let tgtNuid: string | undefined;
@@ -1938,6 +2137,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
             const matched = candidates.find((c) => importedSet.has(c.relPath));
             if (matched) tgtNuid = matched.symNuid;
           }
+          if (!tgtNuid && candidates && sameGoPkgFiles) {
+            const samePkgMatch = candidates.find(
+              (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
+            );
+            if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
+          }
           if (!tgtNuid && hasDynamicModuleImport) {
             tgtNuid = exportedSymbolNuidByName.get(callee);
           }
@@ -1946,7 +2151,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         seenTargets.add(tgtNuid);
         linkSeq += 1;
         links.push({
-          id: `ast-call-${linkSeq}`,
+          id: `${linkPrefix}ast-call-${linkSeq}`,
           sourceNuid: symNuid,
           targetNuid: tgtNuid,
           relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
@@ -1957,6 +2162,101 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         });
       }
     }
+  }
+
+  // Bounded safe config seam scan (names/crons only; NEVER opens secret files)
+  const MAX_CONFIG_FILES = 64;
+  const MAX_CONFIG_BYTES = 256 * 1024;
+  let skippedSecretFilesCount = 0;
+  const seenConfigRel = new Set<string>();
+  const configCandidates: string[] = [];
+  const scanConfigDir = (absDir: string, depth: number, maxDepth: number): void => {
+    if (depth > maxDepth || !isContainedInsideRoot(repoRootReal, absDir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => compareCodeUnit(a.name, b.name));
+    for (const ent of entries) {
+      if (ent.name === '.' || ent.name === '..') continue;
+      if (ent.isDirectory()) {
+        if (EXCLUDED_DIRS.has(ent.name)) continue;
+        if (depth < maxDepth) {
+          scanConfigDir(path.join(absDir, ent.name), depth + 1, maxDepth);
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const absFile = path.join(absDir, ent.name);
+      const relPath = normalizeRelPath(path.relative(repoRoot, absFile));
+      if (!relPath || seenConfigRel.has(relPath)) continue;
+      seenConfigRel.add(relPath);
+      if (isSecretConfigFile(relPath)) {
+        skippedSecretFilesCount += 1;
+        continue;
+      }
+      if (configCandidates.length < MAX_CONFIG_FILES && isAllowedConfigFile(relPath)) {
+        configCandidates.push(relPath);
+      }
+    }
+  };
+  scanConfigDir(repoRoot, 0, 0);
+  for (const relRoot of includeRoots) {
+    const absRoot = path.resolve(repoRoot, relRoot);
+    if (absRoot !== repoRoot && isContainedInsideRoot(repoRootReal, absRoot)) {
+      scanConfigDir(absRoot, 0, 2);
+    }
+  }
+  configCandidates.sort(compareCodeUnit);
+  let cfgIdx = 0;
+  for (const relPath of configCandidates) {
+    if (isSealedFile(relPath) || isSecretConfigFile(relPath)) continue;
+    const absFile = path.join(repoRoot, relPath);
+    if (!isContainedInsideRoot(repoRootReal, absFile)) continue;
+    let content = '';
+    try {
+      const stat = fs.statSync(absFile);
+      if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) continue;
+      content = fs.readFileSync(absFile, 'utf8');
+    } catch {
+      continue;
+    }
+    const cfgSeams = extractSeamsFromConfig(relPath, content, rawScope || undefined);
+    if (cfgSeams.length === 0) continue;
+    const cfgNuid = `ODIN-MOD-CFG_${scopePrefix}${slugToken(relPath)}_${cfgIdx}`;
+    cfgIdx += 1;
+    const summaryText = `Config seam index for ${relPath} (${cfgSeams.length} name-only seams)`;
+    cards.push({
+      id: cfgNuid,
+      nuid: cfgNuid,
+      title: relPath,
+      type: 'MOD',
+      sig: 'MOD',
+      tags: [
+        'ast-ear',
+        'module',
+        'vor-config',
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      content: summaryText,
+      fields: {
+        file_path: relPath,
+        summary: summaryText,
+        seams: [...cfgSeams],
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+      },
+      boundary: {
+        state: 'open' as const,
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public' as const,
+        summaryDigest: summaryText.slice(0, 220),
+      },
+      version: 1,
+    });
   }
 
   attachPantheonOrganAliases(cards);
@@ -1972,9 +2272,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   return {
     fileCount: files.length,
-    symbolCount: cards.length - files.length,
+    symbolCount,
     linkCount: links.length,
     arenaFactCount,
+    includeRoots: [...includeRoots],
+    truncatedByCap,
+    skippedSecretFilesCount,
     files,
     cards,
     links,

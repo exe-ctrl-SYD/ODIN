@@ -4659,6 +4659,7 @@ export type {
 } from './vaultSnapshotDiff.js';
 export {
   extractSourceFileAst,
+  getVorLanguageExtractor,
   indexRepositoryWithVor,
 } from './vorIndexer.js';
 export type {
@@ -4669,6 +4670,8 @@ export type {
   AstCallEdge,
   VorIndexOptions,
   VorIndexResult,
+  VorLanguageExtractor,
+  VorRepoContext,
 } from './vorIndexer.js';
 export {
   runVarDoctor,
@@ -4765,3 +4768,28 @@ export type {
   ExtendedContentHashOptions,
   ExtendedWorkspaceContentHash,
 } from './extendedContentHash.js';
+
+export {
+  toAsciiLower,
+  toAsciiUpper,
+  isSecretConfigFile,
+  isAllowedConfigFile,
+  normalizeSeamRoutePath,
+  extractSeamsFromSource,
+  extractSeamsFromConfig,
+  analyzeCrossServiceSeams,
+  formatCrossServiceSeamReport,
+} from './vorCrossServiceSeams.js';
+export type {
+  SeamKind,
+  SeamDirection,
+  SeamConfidenceTier,
+  VorSeamRecord,
+  CrossServiceMatch,
+  CrossServiceUnmatchedSeam,
+  CrossServiceSeamOccurrence,
+  CrossServiceSharedBucket,
+  CrossServiceSingleEntry,
+  CrossServiceSeamSummary,
+  CrossServiceSeamReport,
+} from './vorCrossServiceSeams.js';
