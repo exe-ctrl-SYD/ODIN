@@ -10,6 +10,7 @@ import {
 } from '../packages/core/dist/index.js';
 import {
   OdrerirBlobStore,
+  analyzeCrossServiceSeams,
   indexRepositoryWithVor,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
@@ -799,6 +800,7 @@ export function persistVorIndexToVault(options) {
         }
         for (const link of priorVault.links ?? []) {
           if (!link) continue;
+          if (String(link.id ?? '').startsWith('seam-')) continue;
           const src = remap(link.sourceNuid);
           const dst = remap(link.targetNuid);
           if (rawScope && (isTargetScopeLink(link) || removedNuids.has(src) || removedNuids.has(dst))) {
@@ -849,6 +851,7 @@ export function persistVorIndexToVault(options) {
     let arenaFactCount = 0;
     let resolvedRoots = [];
     let truncatedByCap = false;
+    let skippedSecretFilesCount = 0;
     {
       const astRes = indexRepositoryWithVor({
         repoRoot,
@@ -864,6 +867,7 @@ export function persistVorIndexToVault(options) {
       arenaFactCount = astRes.arenaFactCount;
       resolvedRoots = [...astRes.includeRoots];
       truncatedByCap = Boolean(astRes.truncatedByCap);
+      skippedSecretFilesCount = astRes.skippedSecretFilesCount ?? 0;
 
       for (const card of astRes.cards) {
         const summary =
@@ -879,6 +883,12 @@ export function persistVorIndexToVault(options) {
       }
       astRes.cards.length = 0;
       astRes.links.length = 0;
+    }
+
+    // Recompute cross-service seam links across all scopes in the vault
+    const seamReport = analyzeCrossServiceSeams(world);
+    for (const seamLink of seamReport.crossServiceLinks) {
+      world.links.push(seamLink);
     }
 
     // Deduplicate links and drop dangling edges
@@ -949,6 +959,8 @@ export function persistVorIndexToVault(options) {
       arenaFactCount,
       totalCards: world.cards.size,
       totalLinks: world.links.length,
+      skippedSecretFilesCount,
+      seamSummary: seamReport.summary,
       spilledBodies,
       vaultKB,
       elapsedMs,

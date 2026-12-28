@@ -9,9 +9,11 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
   createVaultSnapshot,
   diffVaultSnapshots,
+  formatCrossServiceSeamReport,
   formatLuckMeterHookReport,
   formatVarDoctorReport,
   formatProofDemoSummary,
@@ -309,7 +311,31 @@ function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, demo, luck-meter`);
+  if (cmd === 'seams') {
+    const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
+    const workspaceId = flags.vault ?? flags.workspace ?? 'default';
+    const wsPaths = resolveWorkspacePaths(dataDir, workspaceId);
+    if (!fs.existsSync(wsPaths.vaultPath)) {
+      console.error(`Vault not found: ${wsPaths.vaultPath}`);
+      process.exitCode = 1;
+      return;
+    }
+    const vault = loadWorldVaultFromDisk(wsPaths.vaultPath);
+    if (!vault) {
+      console.error(`Failed to load vault: ${wsPaths.vaultPath}`);
+      process.exitCode = 1;
+      return;
+    }
+    const report = analyzeCrossServiceSeams({ cards: vault.cards ?? [] });
+    if (flags.json === '1') {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatCrossServiceSeamReport(report));
+    }
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, demo, luck-meter`);
   process.exitCode = 1;
 }
 

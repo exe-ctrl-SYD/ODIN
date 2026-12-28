@@ -2,7 +2,7 @@
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
 import fs from 'node:fs';
-import path from 'node:path'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
+import path from 'node:path'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
   FactArena,
@@ -71,7 +71,7 @@ export interface VorIndexResult {
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
-  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -1474,6 +1474,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const kSpan = symbols.internKey('span');
   const kKind = symbols.internKey('symbol_kind');
   let arenaFactCount = 0;
+  let symbolCount = 0;
 
   const isSealedFile = (relPath: string): boolean => {
     if (sealedSet.has(relPath)) return true;
@@ -1500,6 +1501,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
     const sealed = isSealedFile(relPath);
+    const fileSeams: readonly VorSeamRecord[] = sealed
+      ? []
+      : extractSeamsFromSource(relPath, source, rawScope || undefined);
     const modSummaryText = summary.intentSummary
       ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
       : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
@@ -1554,6 +1558,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         ...(!sealed && summary.dynamicSuspect && summary.dynamicReasons
           ? { dynamic_reasons: [...summary.dynamicReasons] }
           : {}),
+        ...(!sealed && fileSeams.length > 0 ? { seams: [...fileSeams] } : {}),
       },
       boundary,
       version: 1,
@@ -1661,6 +1666,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
             },
         version: 1,
       });
+      symbolCount += 1;
 
       const sEnt = symbols.internEntity(symNuid);
       arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
@@ -2044,6 +2050,101 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     }
   }
 
+  // Bounded safe config seam scan (names/crons only; NEVER opens secret files)
+  const MAX_CONFIG_FILES = 64;
+  const MAX_CONFIG_BYTES = 256 * 1024;
+  let skippedSecretFilesCount = 0;
+  const seenConfigRel = new Set<string>();
+  const configCandidates: string[] = [];
+  const scanConfigDir = (absDir: string, depth: number, maxDepth: number): void => {
+    if (depth > maxDepth || !isContainedInsideRoot(repoRootReal, absDir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => compareCodeUnit(a.name, b.name));
+    for (const ent of entries) {
+      if (ent.name === '.' || ent.name === '..') continue;
+      if (ent.isDirectory()) {
+        if (EXCLUDED_DIRS.has(ent.name)) continue;
+        if (depth < maxDepth) {
+          scanConfigDir(path.join(absDir, ent.name), depth + 1, maxDepth);
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const absFile = path.join(absDir, ent.name);
+      const relPath = normalizeRelPath(path.relative(repoRoot, absFile));
+      if (!relPath || seenConfigRel.has(relPath)) continue;
+      seenConfigRel.add(relPath);
+      if (isSecretConfigFile(relPath)) {
+        skippedSecretFilesCount += 1;
+        continue;
+      }
+      if (configCandidates.length < MAX_CONFIG_FILES && isAllowedConfigFile(relPath)) {
+        configCandidates.push(relPath);
+      }
+    }
+  };
+  scanConfigDir(repoRoot, 0, 0);
+  for (const relRoot of includeRoots) {
+    const absRoot = path.resolve(repoRoot, relRoot);
+    if (absRoot !== repoRoot && isContainedInsideRoot(repoRootReal, absRoot)) {
+      scanConfigDir(absRoot, 0, 2);
+    }
+  }
+  configCandidates.sort(compareCodeUnit);
+  let cfgIdx = 0;
+  for (const relPath of configCandidates) {
+    if (isSealedFile(relPath) || isSecretConfigFile(relPath)) continue;
+    const absFile = path.join(repoRoot, relPath);
+    if (!isContainedInsideRoot(repoRootReal, absFile)) continue;
+    let content = '';
+    try {
+      const stat = fs.statSync(absFile);
+      if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) continue;
+      content = fs.readFileSync(absFile, 'utf8');
+    } catch {
+      continue;
+    }
+    const cfgSeams = extractSeamsFromConfig(relPath, content, rawScope || undefined);
+    if (cfgSeams.length === 0) continue;
+    const cfgNuid = `ODIN-MOD-CFG_${scopePrefix}${slugToken(relPath)}_${cfgIdx}`;
+    cfgIdx += 1;
+    const summaryText = `Config seam index for ${relPath} (${cfgSeams.length} name-only seams)`;
+    cards.push({
+      id: cfgNuid,
+      nuid: cfgNuid,
+      title: relPath,
+      type: 'MOD',
+      sig: 'MOD',
+      tags: [
+        'ast-ear',
+        'module',
+        'vor-config',
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      content: summaryText,
+      fields: {
+        file_path: relPath,
+        summary: summaryText,
+        seams: [...cfgSeams],
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+      },
+      boundary: {
+        state: 'open' as const,
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public' as const,
+        summaryDigest: summaryText.slice(0, 220),
+      },
+      version: 1,
+    });
+  }
+
   attachPantheonOrganAliases(cards);
 
   const engine = options.engine ?? createEngine();
@@ -2057,11 +2158,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   return {
     fileCount: files.length,
-    symbolCount: cards.length - files.length,
+    symbolCount,
     linkCount: links.length,
     arenaFactCount,
     includeRoots: [...includeRoots],
     truncatedByCap,
+    skippedSecretFilesCount,
     files,
     cards,
     links,

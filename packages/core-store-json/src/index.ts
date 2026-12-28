@@ -4617,3 +4617,28 @@ export type {
   ExtendedContentHashOptions,
   ExtendedWorkspaceContentHash,
 } from './extendedContentHash.js';
+
+export {
+  toAsciiLower,
+  toAsciiUpper,
+  isSecretConfigFile,
+  isAllowedConfigFile,
+  normalizeSeamRoutePath,
+  extractSeamsFromSource,
+  extractSeamsFromConfig,
+  analyzeCrossServiceSeams,
+  formatCrossServiceSeamReport,
+} from './vorCrossServiceSeams.js';
+export type {
+  SeamKind,
+  SeamDirection,
+  SeamConfidenceTier,
+  VorSeamRecord,
+  CrossServiceMatch,
+  CrossServiceUnmatchedSeam,
+  CrossServiceSeamOccurrence,
+  CrossServiceSharedBucket,
+  CrossServiceSingleEntry,
+  CrossServiceSeamSummary,
+  CrossServiceSeamReport,
+} from './vorCrossServiceSeams.js';
