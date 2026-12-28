@@ -3877,7 +3877,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const world = session.getWorld();
       const worldId = session.getWorldId();
       const lexicon = session.getLexicon();
-      const tbdBefore = session.countVisibleTbds(eff.observer, eff.role);
+      const skipBulkTbdBefore =
+        args.action === 'ingest' &&
+        (Boolean((args as { deferSave?: unknown }).deferSave) || Boolean(session.isBulkIngestActive?.()));
+      const tbdBefore = skipBulkTbdBefore ? 0 : session.countVisibleTbds(eff.observer, eff.role);
 
       if (args.action === 'semantic_search') {
         const q = String(args.query ?? '').trim();
@@ -4220,6 +4223,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
+        const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+        const bulkActive = Boolean(session.isBulkIngestActive?.());
+        const skipPerCallScans = explicitDeferSave || bulkActive;
         const ingested = ingestStoredPassage({
           world,
           worldId,
@@ -4234,12 +4240,15 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           organToggles,
           synAlreadyApplied: Boolean(synShield),
           narratorStore: session.getNarratorReadingStore?.(),
+          deferSidecarSave: true,
+          existingLinkKeys: bulkActive ? session.getBulkLinkKeys?.() : undefined,
           findCard: (title) => session.findVisibleCardByRef(title, eff.observer, eff.role),
           allocateNuid: (title, sig) => session.allocateNextNuid(title, sig),
           inferSig: (title, sig) => inferCardSigSafe(title, sig),
           templateId: (sig) => getDefaultTemplateIdSafe(sig),
           createCard: (card) => {
             engine.commands.card.create({ worldId, actor, batchId, card });
+            if (bulkActive) session.noteBulkCardCreated?.(card);
           },
           updateCard: (nuid, patch) => {
             engine.commands.card.update({
@@ -4284,8 +4293,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
         }
 
-        session.reindexSemantics();
-        session.persistVault();
+        if (!explicitDeferSave || bulkActive) {
+          session.reindexSemantics();
+          session.persistVault();
+        }
         session.crucible.recordStep({
           tool: 'odin_yggdrasil',
           action: 'ingest',
@@ -4295,8 +4306,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           sourceText: prose.slice(0, 500),
           targetLoreScriptV5: emittedArrows.slice(0, 8).join('\n') || '// yggdrasil ingest',
           citedNuids: createdNuids,
-          tbdBefore,
-          tbdAfter: session.countVisibleTbds(eff.observer, eff.role),
+          tbdBefore: skipPerCallScans ? 0 : tbdBefore,
+          tbdAfter: skipPerCallScans ? 0 : session.countVisibleTbds(eff.observer, eff.role),
           rejectReason: 'none',
         });
         rpcCtx.notifyResourceUpdated('odin://vault/summary');

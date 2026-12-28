@@ -356,6 +356,35 @@ export class HelheimPager {
     return this.stubs.size;
   }
 
+  public hasColdStubs(): boolean {
+    return this.stubs.size > 0 && fs.existsSync(this.pageFilePath);
+  }
+
+  /**
+   * Streams cold rows one at a time directly from disk without accumulating all evicted
+   * cards/links in RAM.
+   */
+  public forEachColdRow(visitor: (row: HelheimColdRow) => void): void {
+    if (!this.hasColdStubs()) return;
+    const fd = fs.openSync(this.pageFilePath, 'r');
+    try {
+      for (const stub of this.stubs.values()) {
+        try {
+          const buf = Buffer.allocUnsafe(stub.byteLength);
+          fs.readSync(fd, buf, 0, stub.byteLength, stub.byteOffset);
+          const parsed = JSON.parse(buf.toString('utf8').trim()) as HelheimColdRow;
+          if (parsed && typeof parsed === 'object') {
+            visitor(parsed);
+          }
+        } catch {
+          // skip unreadable cold row
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   /**
    * Builds a shallow merged snapshot containing both hot RAM cards/links and cold disk stubs
    * so `saveWorldVaultToDisk` never loses evicted cards without mutating hot `world.cards`.

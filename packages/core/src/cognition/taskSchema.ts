@@ -3,7 +3,7 @@
 
 import { CognitiveSymbolTable, FactArena } from './arena';
 import { planHtnTask, type HtnDomain } from './htn';
-import { getDirectContainerParents } from '../knowledge/huginn/chokePoint';
+import { getDirectContainerParents, type EpistemicWorldIndex } from '../knowledge/huginn/chokePoint';
 import type { CoreCardRecord, CoreLinkRecord, CoreWorldState } from '../persistence/store';
 import { createActionRegistry, type ActionRegistry } from '../sim/actionRegistry';
 import {
@@ -481,9 +481,28 @@ export function isCanonSealedCard(card: CoreCardRecord | null | undefined): bool
   return String(card.fields?.canon_sealed ?? '').trim().toLowerCase() === 'true';
 }
 
+export function isDirectlyHeimdallRestricted(
+  card: CoreCardRecord | null | undefined,
+  shadowEnabled = false,
+): boolean {
+  if (!card) return false;
+  const b = card.boundary;
+  const bState = b?.state;
+  const clearance = b?.clearance;
+  return (
+    bState === 'sealed' ||
+    bState === 'isolated' ||
+    b?.epistemicPermMilli === 0 ||
+    clearance === 'hidden' ||
+    clearance === 'author-only' ||
+    (Boolean(b?.shadowGated) && !shadowEnabled)
+  );
+}
+
 export function isCardHeimdallBoundaryRestricted(
   world: CoreWorldState | null | undefined,
   card: CoreCardRecord | null | undefined,
+  index?: EpistemicWorldIndex,
 ): boolean {
   if (!card) return false;
   const shadowEnabled = Boolean(world?.settings?.shadowEnabled);
@@ -491,17 +510,7 @@ export function isCardHeimdallBoundaryRestricted(
   const queue: CoreCardRecord[] = [card];
   while (queue.length > 0 && visited.size <= 64) {
     const current = queue.shift()!;
-    const b = current.boundary;
-    const bState = b?.state;
-    const clearance = b?.clearance;
-    if (
-      bState === 'sealed' ||
-      bState === 'isolated' ||
-      b?.epistemicPermMilli === 0 ||
-      clearance === 'hidden' ||
-      clearance === 'author-only' ||
-      (Boolean(b?.shadowGated) && !shadowEnabled)
-    ) {
+    if (isDirectlyHeimdallRestricted(current, shadowEnabled)) {
       return true;
     }
     if (!world?.cards) continue;
@@ -513,7 +522,7 @@ export function isCardHeimdallBoundaryRestricted(
       }
     }
     if (Array.isArray(world.links)) {
-      for (const parent of getDirectContainerParents(world, current)) {
+      for (const parent of getDirectContainerParents(world, current, index)) {
         if (!visited.has(parent.nuid) && visited.size < 64) {
           visited.add(parent.nuid);
           queue.push(parent);

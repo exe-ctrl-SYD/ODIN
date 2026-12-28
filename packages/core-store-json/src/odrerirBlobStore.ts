@@ -13,7 +13,12 @@ export interface BlobBodyMeta {
 
 export interface OdrerirBlobStoreOptions {
   lruMaxEntries?: number;
+  lruMaxBytes?: number;
   thresholdChars?: number;
+}
+
+export interface BlobSpillOptions {
+  readonly cacheInLru?: boolean;
 }
 
 function hashBlobContent(content: string): string {
@@ -28,29 +33,53 @@ function hashBlobContent(content: string): string {
 export class OdrerirBlobStore {
   public readonly filePath: string;
   public readonly lruMaxEntries: number;
+  public readonly lruMaxBytes: number;
   public readonly thresholdChars: number;
   private readonly index = new Map<string, BlobBodyMeta>();
   private readonly contentHashByNuid = new Map<string, string>();
   private readonly lru = new Map<string, string>();
+  private lruBytes = 0;
   private totalRecordsOnDisk = 0;
   private fileBytes = 0;
 
   constructor(filePath: string, options: OdrerirBlobStoreOptions = {}) {
     this.filePath = path.resolve(filePath);
     this.lruMaxEntries = Math.max(8, Math.trunc(options.lruMaxEntries ?? 128));
+    this.lruMaxBytes = Math.max(16 * 1024, Math.trunc(options.lruMaxBytes ?? 2 * 1024 * 1024));
     this.thresholdChars = Math.max(128, Math.trunc(options.thresholdChars ?? 512));
     this.loadIndexFromDisk();
   }
 
   private setLru(nuid: string, content: string): void {
-    if (this.lru.has(nuid)) {
+    const entryBytes = content.length * 2;
+    const prev = this.lru.get(nuid);
+    if (prev !== undefined) {
+      this.lruBytes -= prev.length * 2;
       this.lru.delete(nuid);
     }
+    if (entryBytes > this.lruMaxBytes) {
+      return;
+    }
     this.lru.set(nuid, content);
-    while (this.lru.size > this.lruMaxEntries) {
+    this.lruBytes += entryBytes;
+    while (this.lru.size > this.lruMaxEntries || this.lruBytes > this.lruMaxBytes) {
       const oldestKey = this.lru.keys().next().value;
       if (oldestKey === undefined) break;
+      const oldestVal = this.lru.get(oldestKey);
+      if (oldestVal !== undefined) {
+        this.lruBytes -= oldestVal.length * 2;
+      }
       this.lru.delete(oldestKey);
+    }
+    if (this.lruBytes < 0) this.lruBytes = 0;
+  }
+
+  private deleteLru(nuid: string): void {
+    const prev = this.lru.get(nuid);
+    if (prev !== undefined) {
+      this.lruBytes -= prev.length * 2;
+      if (this.lruBytes < 0) this.lruBytes = 0;
+      this.lru.delete(nuid);
     }
   }
 
@@ -138,7 +167,7 @@ export class OdrerirBlobStore {
     }
   }
 
-  public spill(nuid: string, content: string): BlobBodyMeta {
+  public spill(nuid: string, content: string, options?: BlobSpillOptions): BlobBodyMeta {
     const cleanContent = String(content ?? '');
     const lineStr = `${JSON.stringify({ nuid, content: cleanContent })}\n`;
     const lineBuf = Buffer.from(lineStr, 'utf8');
@@ -165,11 +194,17 @@ export class OdrerirBlobStore {
     this.contentHashByNuid.set(nuid, hashBlobContent(cleanContent));
     this.totalRecordsOnDisk += 1;
     this.fileBytes = offset + lineBuf.length;
-    this.setLru(nuid, cleanContent);
+    if (options?.cacheInLru !== false) {
+      this.setLru(nuid, cleanContent);
+    }
     return meta;
   }
 
-  public spillIfChanged(nuid: string, content: string): { spilled: boolean; meta: BlobBodyMeta } {
+  public spillIfChanged(
+    nuid: string,
+    content: string,
+    options?: BlobSpillOptions,
+  ): { spilled: boolean; meta: BlobBodyMeta } {
     const cleanContent = String(content ?? '');
     const digest = hashBlobContent(cleanContent);
     const existingMeta = this.index.get(nuid);
@@ -178,10 +213,12 @@ export class OdrerirBlobStore {
       existingMeta.charLen === cleanContent.length &&
       this.contentHashByNuid.get(nuid) === digest
     ) {
-      this.setLru(nuid, cleanContent);
+      if (options?.cacheInLru !== false) {
+        this.setLru(nuid, cleanContent);
+      }
       return { spilled: false, meta: existingMeta };
     }
-    return { spilled: true, meta: this.spill(nuid, cleanContent) };
+    return { spilled: true, meta: this.spill(nuid, cleanContent, options) };
   }
 
   public read(nuid: string): string | null {
@@ -217,10 +254,17 @@ export class OdrerirBlobStore {
     return this.index.get(nuid) ?? null;
   }
 
-  public getStats(): { indexedCount: number; lruSize: number; fileBytes: number; staleEntries: number } {
+  public getStats(): {
+    indexedCount: number;
+    lruSize: number;
+    lruBytes: number;
+    fileBytes: number;
+    staleEntries: number;
+  } {
     return {
       indexedCount: this.index.size,
       lruSize: this.lru.size,
+      lruBytes: this.lruBytes,
       fileBytes: this.fileBytes,
       staleEntries: Math.max(0, this.totalRecordsOnDisk - this.index.size),
     };
@@ -246,7 +290,7 @@ export class OdrerirBlobStore {
     try {
       for (const nuid of entries) {
         if (liveNuids && !liveNuids.has(nuid)) {
-          this.lru.delete(nuid);
+          this.deleteLru(nuid);
           prunedCount += 1;
           continue;
         }

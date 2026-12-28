@@ -1146,6 +1146,71 @@ function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean
   }
 }
 
+function toAsciiLower(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    out += c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : s[i];
+  }
+  return out;
+}
+
+const NON_SOURCE_TOP_DIRS = new Set([
+  'docs',
+  'data',
+  'assets',
+  'public',
+  'static',
+  'build',
+  'out',
+  'tmp',
+  'vendor',
+  '__pycache__',
+  'venv',
+  '.venv',
+  'secrets',
+  'credentials',
+  '.pytest_cache',
+  '.mypy_cache',
+]);
+
+function isSecretOrEnvEntry(name: string): boolean {
+  const lower = toAsciiLower(name);
+  if (lower === '.env' || lower.startsWith('.env.')) return true;
+  if (lower.startsWith('secrets') || lower.startsWith('credentials')) return true;
+  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx')) {
+    return true;
+  }
+  if (lower.startsWith('id_rsa') || lower.startsWith('id_ed25519')) return true;
+  return false;
+}
+
+function directoryHasSourceFile(dirPath: string, depth: number, budget: { left: number }): boolean {
+  if (depth > 2 || budget.left <= 0) return false;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (budget.left <= 0) return false;
+    budget.left -= 1;
+    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) {
+      continue;
+    }
+    if (entry.isFile() && SOURCE_EXT_RE.test(entry.name)) {
+      return true;
+    }
+    if (entry.isDirectory() && depth < 2) {
+      if (directoryHasSourceFile(path.join(dirPath, entry.name), depth + 1, budget)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function collectSourceFiles(
   rootDir: string,
   rootReal: string,
@@ -1167,7 +1232,7 @@ function collectSourceFiles(
   const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
   for (const entry of entries) {
     if (out.length >= maxFiles) return;
-    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name)) continue;
+    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     let lst: fs.Stats;
     try {
@@ -1192,7 +1257,7 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
   const packagesDir = path.join(repoRoot, 'packages');
   if (fs.existsSync(packagesDir)) {
     for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
       const srcDir = path.join(packagesDir, entry.name, 'src');
       if (fs.existsSync(srcDir)) roots.add(`packages/${entry.name}/src`);
     }
@@ -1200,14 +1265,30 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
   const appsDir = path.join(repoRoot, 'apps');
   if (fs.existsSync(appsDir)) {
     for (const entry of fs.readdirSync(appsDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name)) continue;
+      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
       roots.add(`apps/${entry.name}`);
     }
   }
-  for (const genericRoot of ['src', 'lib', 'scripts', 'tests', 'test']) {
+  for (const genericRoot of ['src', 'lib', 'scripts', 'tests', 'test', 'web-console', 'cmd', 'internal', 'pkg', 'bot', 'app', 'services']) {
     if (fs.existsSync(path.join(repoRoot, genericRoot))) {
       roots.add(genericRoot);
     }
+  }
+  try {
+    const topEntries = fs.readdirSync(repoRoot, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
+    for (const entry of topEntries) {
+      if (!entry.isDirectory()) continue;
+      const name = entry.name;
+      if (name.startsWith('.') || name === 'packages' || name === 'apps') continue;
+      if (roots.has(name) || EXCLUDED_DIRS.has(name) || NON_SOURCE_TOP_DIRS.has(toAsciiLower(name))) continue;
+      if (isSecretOrEnvEntry(name)) continue;
+      const budget = { left: 64 };
+      if (directoryHasSourceFile(path.join(repoRoot, name), 0, budget)) {
+        roots.add(name);
+      }
+    }
+  } catch {
+    // non-fatal directory scan failure
   }
   return Array.from(roots).sort(compareCodeUnit);
 }
