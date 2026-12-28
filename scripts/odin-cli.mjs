@@ -344,7 +344,7 @@ function main() {
       return;
     }
     const report = analyzeCrossServiceSeams(
-      { cards: vault.cards ?? [] },
+      { cards: vault.cards ?? [], links: vault.links ?? [] },
       { includeTests: flags['include-tests'] === '1' },
     );
     if (flags.json === '1') {

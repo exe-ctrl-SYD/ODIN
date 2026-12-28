@@ -17,7 +17,13 @@ export type SeamKind =
   | 'publishes_queue'
   | 'calls_external'
   | 'touches_table'
-  | 'references_env';
+  | 'references_env'
+  | 'exports_symbol'
+  | 'consumes_symbol'
+  | 'exposes_syscall'
+  | 'exposes_uapi'
+  | 'registers_ops'
+  | 'references_kconfig';
 
 export type SeamDirection = 'in' | 'out' | 'shared';
 
@@ -38,7 +44,7 @@ export interface VorSeamRecord {
 
 export interface CrossServiceMatch {
   readonly seamKey: string;
-  readonly channel: 'route' | 'queue';
+  readonly channel: 'route' | 'queue' | 'ksym';
   readonly outSeam: VorSeamRecord;
   readonly inSeam: VorSeamRecord;
   readonly outCardNuid: string;
@@ -94,6 +100,10 @@ export interface CrossServiceSeamSummary {
   readonly exposedCommandCount: number;
   readonly scheduledJobCount: number;
   readonly externalCallCount: number;
+  readonly sharedKconfigCount: number;
+  readonly exposedSyscallCount: number;
+  readonly exposedUapiCount: number;
+  readonly registeredOpsCount: number;
   readonly crossServiceLinkCount: number;
   readonly skippedTestCards: number;
   readonly scopes: readonly string[];
@@ -108,6 +118,10 @@ export interface CrossServiceSeamReport {
   readonly exposedCommands: readonly CrossServiceSingleEntry[];
   readonly scheduledJobs: readonly CrossServiceSingleEntry[];
   readonly externalCalls: readonly CrossServiceSingleEntry[];
+  readonly sharedKconfigSymbols: readonly CrossServiceSharedBucket[];
+  readonly exposedSyscalls: readonly CrossServiceSingleEntry[];
+  readonly exposedUapiEndpoints: readonly CrossServiceSingleEntry[];
+  readonly registeredOpsTables: readonly CrossServiceSingleEntry[];
   readonly crossServiceLinks: readonly CoreLinkRecord[];
   readonly summary: CrossServiceSeamSummary;
 }
@@ -155,7 +169,7 @@ const RESERVED_HOST_SUFFIXES = [
   '.local',
 ];
 
-const TEST_SEAM_PATH_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.[^/]+|[^/]+_test\.[^/]+|test_[^/]+\.[^/]+)$/i;
+const TEST_SEAM_PATH_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.[^/]+|[^/]+[-_]test\.[^/]+|test_[^/]+\.[^/]+|[^/]*kunit[^/]*\.c)$/i;
 
 function isReservedOrLocalHost(hostLower: string): boolean {
   if (!hostLower || LOCAL_HOSTS.has(hostLower)) return true;
@@ -337,6 +351,15 @@ export function isAllowedConfigFile(relPath: string): boolean {
     return true;
   }
   if (baseLower.endsWith('.yml') || baseLower.endsWith('.yaml') || baseLower.endsWith('.toml')) {
+    return true;
+  }
+  if (
+    baseLower === 'kconfig' ||
+    baseLower.startsWith('kconfig.') ||
+    baseLower === 'makefile' ||
+    baseLower.startsWith('makefile.') ||
+    baseLower === 'kbuild'
+  ) {
     return true;
   }
   return false;
@@ -643,10 +666,241 @@ export function extractSeamsFromSource(
 
   const isPy = normFile.endsWith('.py');
   const isGo = normFile.endsWith('.go');
+  const isC = normFile.endsWith('.c') || normFile.endsWith('.h');
   const len = source.length;
   let pos = 0;
   let lineNo = 0;
   let sawSlashCmdBuilder = false;
+  let inCBlockComment = false;
+
+  if (isC) {
+    const C_EXPORT_RE = /\bEXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    const C_SYM_GET_RE = /\b(?:__symbol_get|symbol_get|symbol_request)\s*\(\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*\)/g;
+    const C_SYSCALL_SEAM_RE = /\b(?:COMPAT_)?SYSCALL_DEFINE[0-6]\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    const C_IOCTL_DEF_RE = /^#\s*define\s+([A-Z_][A-Z0-9_]*)\s+_IO[WR]{0,2}\s*\(/;
+    const C_IOCTL_SLOT_RE = /\.(?:unlocked_ioctl|compat_ioctl)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    const C_SYSFS_ATTR_RE = /\b(?:DEVICE|CLASS|BUS|DRIVER|KOBJ)_ATTR(?:_RO|_WO|_RW|_ADMIN_RO|_ADMIN_RW)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    const C_PROCFS_RE = /\bproc_create(?:_data|_single|_seq|_net|_net_single)?\s*\(\s*\x22([^\x22]+)\x22/g;
+    const C_NETLINK_RE = /\b(?:genl_register_family|netlink_kernel_create)\s*\(\s*&?([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    const C_OPS_REG_RE = /\bstruct\s+([A-Za-z_][A-Za-z0-9_]*(?:_ops|_operations|_class|_driver|_bus_type))\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/g;
+    const C_CONFIG_REF_RE = /\bCONFIG_([A-Z][A-Z0-9_]{1,63})\b/g;
+    const seenKconfig = new Set<string>();
+
+    const stripCLineComments = (rawLine: string): string => {
+      let out = '';
+      let quote = 0;
+      for (let i = 0; i < rawLine.length; i += 1) {
+        const c = rawLine.charCodeAt(i);
+        const next = i + 1 < rawLine.length ? rawLine.charCodeAt(i + 1) : 0;
+        if (inCBlockComment) {
+          if (c === 42 && next === 47) {
+            inCBlockComment = false;
+            out += ' ';
+            i += 1;
+          }
+          continue;
+        }
+        if (quote !== 0) {
+          out += rawLine[i];
+          if (c === 92 && i + 1 < rawLine.length) {
+            out += rawLine[i + 1];
+            i += 1;
+            continue;
+          }
+          if (c === quote) quote = 0;
+          continue;
+        }
+        if (c === 47 && next === 47) break;
+        if (c === 47 && next === 42) {
+          inCBlockComment = true;
+          out += ' ';
+          i += 1;
+          continue;
+        }
+        if (c === 34 || c === 39) quote = c;
+        out += rawLine[i];
+      }
+      return out;
+    };
+
+    while (pos < len && seams.length < MAX_SEAMS_PER_FILE) {
+      const nl = source.indexOf('\n', pos);
+      const lineEnd = nl === -1 ? len : nl;
+      const rawEnd = lineEnd > pos && source.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+      lineNo += 1;
+      const rawLine = source.slice(pos, rawEnd);
+      const afterLineEnd = nl === -1 ? len : nl + 1;
+      pos = afterLineEnd;
+
+      const cleaned = stripCLineComments(rawLine);
+      const trimmedC = cleaned.trim();
+      if (!trimmedC) {
+        if (nl === -1) break;
+        continue;
+      }
+
+      C_EXPORT_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = C_EXPORT_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'exports_symbol',
+          key: `ksym:${m[1]}`,
+          direction: 'in',
+          rawTarget: m[1],
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_SYM_GET_RE.lastIndex = 0;
+      while ((m = C_SYM_GET_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'consumes_symbol',
+          key: `ksym:${m[1]}`,
+          direction: 'out',
+          rawTarget: m[1],
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_SYSCALL_SEAM_RE.lastIndex = 0;
+      while ((m = C_SYSCALL_SEAM_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'exposes_syscall',
+          key: `syscall:${m[1]}`,
+          direction: 'in',
+          rawTarget: m[1],
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      const ioctlDef = C_IOCTL_DEF_RE.exec(trimmedC);
+      if (ioctlDef) {
+        addSeam({
+          kind: 'exposes_uapi',
+          key: `uapi:ioctl:${ioctlDef[1]}`,
+          direction: 'in',
+          rawTarget: `ioctl:${ioctlDef[1]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_IOCTL_SLOT_RE.lastIndex = 0;
+      while ((m = C_IOCTL_SLOT_RE.exec(cleaned)) !== null) {
+        if (m[1] === 'NULL') continue;
+        addSeam({
+          kind: 'exposes_uapi',
+          key: `uapi:ioctl:${m[1]}`,
+          direction: 'in',
+          rawTarget: `ioctl:${m[1]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_SYSFS_ATTR_RE.lastIndex = 0;
+      while ((m = C_SYSFS_ATTR_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'exposes_uapi',
+          key: `uapi:sysfs:${m[1]}`,
+          direction: 'in',
+          rawTarget: `sysfs:${m[1]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_PROCFS_RE.lastIndex = 0;
+      while ((m = C_PROCFS_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'exposes_uapi',
+          key: `uapi:procfs:${m[1]}`,
+          direction: 'in',
+          rawTarget: `procfs:${m[1]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_NETLINK_RE.lastIndex = 0;
+      while ((m = C_NETLINK_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'exposes_uapi',
+          key: `uapi:netlink:${m[1]}`,
+          direction: 'in',
+          rawTarget: `netlink:${m[1]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_OPS_REG_RE.lastIndex = 0;
+      while ((m = C_OPS_REG_RE.exec(cleaned)) !== null) {
+        addSeam({
+          kind: 'registers_ops',
+          key: `ops:${m[1]}:${m[2]}`,
+          direction: 'in',
+          rawTarget: `${m[1]}:${m[2]}`,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      C_CONFIG_REF_RE.lastIndex = 0;
+      while ((m = C_CONFIG_REF_RE.exec(cleaned)) !== null) {
+        const cfgName = `CONFIG_${m[1]}`;
+        const cfgKey = `kconfig:${cfgName}`;
+        if (seenKconfig.has(cfgKey)) continue;
+        seenKconfig.add(cfgKey);
+        addSeam({
+          kind: 'references_kconfig',
+          key: cfgKey,
+          direction: 'shared',
+          rawTarget: cfgName,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+
+      if (nl === -1) break;
+    }
+
+    seams.sort(compareSeamRecords);
+    return seams;
+  }
 
   while (pos < len && seams.length < MAX_SEAMS_PER_FILE) {
     const nl = source.indexOf('\n', pos);
@@ -1148,10 +1402,15 @@ const ENV_TEMPLATE_LINE_RE = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{1,63})\s*=/;
 const DOCKERFILE_ENV_RE = /^\s*(?:ENV|ARG)\s+([A-Z][A-Z0-9_]{1,63})(?:\s|=|$)/;
 const STRUCTURED_ENV_KEY_RE = /^\s*(?:-\s*)?([A-Z][A-Z0-9_]{2,63})\s*(?:=|:)/;
 const YAML_CRON_RE = /^\s*(?:cron|schedule)\s*:\s*['"]?([^'"#\r\n]+)['"]?/;
+const KCONFIG_DECL_RE = /^\s*(?:menu)?config\s+([A-Z][A-Z0-9_]{1,63})\b/;
+const KCONFIG_REF_LINE_RE = /^\s*(?:depends\s+on|select|imply)\s+(.+)$/;
+const KCONFIG_TOKEN_RE = /\b([A-Z][A-Z0-9_]{1,63})\b/g;
+const KCONFIG_SKIP_TOKENS = new Set(['IF', 'AND', 'OR', 'NOT', 'TRISTATE', 'BOOL', 'INT', 'HEX', 'STRING']);
+const MAKEFILE_CONFIG_RE = /\bCONFIG_([A-Z][A-Z0-9_]{1,63})\b/g;
 
 /**
  * Single-pass (`indexOf('\n')`) names-only extractor for safe non-secret config files
- * (`.env.example`, `.env.sample`, `.env.template`, `Dockerfile*`, `docker-compose*.yml`, `*.yml`, `*.yaml`, `*.toml`).
+ * (`.env.example`, `.env.sample`, `.env.template`, `Dockerfile*`, `docker-compose*.yml`, `*.yml`, `*.yaml`, `*.toml`, `Kconfig*`, `Makefile*`, `Kbuild`).
  * NEVER emits values or connection strings. Hard-returns `[]` for secret files.
  */
 export function extractSeamsFromConfig(
@@ -1167,6 +1426,9 @@ export function extractSeamsFromConfig(
   const isDockerfile = baseLower === 'dockerfile' || baseLower.startsWith('dockerfile.');
   const isYamlOrToml =
     baseLower.endsWith('.yml') || baseLower.endsWith('.yaml') || baseLower.endsWith('.toml');
+  const isKconfig = baseLower === 'kconfig' || baseLower.startsWith('kconfig.');
+  const isMakefile =
+    baseLower === 'makefile' || baseLower.startsWith('makefile.') || baseLower === 'kbuild';
 
   const seams: VorSeamRecord[] = [];
   const seenKeys = new Set<string>();
@@ -1262,6 +1524,62 @@ export function extractSeamsFromConfig(
           });
         }
       }
+    } else if (isKconfig) {
+      const dm = KCONFIG_DECL_RE.exec(line);
+      if (dm) {
+        const cfgName = `CONFIG_${dm[1]}`;
+        addSeam({
+          kind: 'references_kconfig',
+          key: `kconfig:${cfgName}`,
+          direction: 'shared',
+          rawTarget: cfgName,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
+      const rm = KCONFIG_REF_LINE_RE.exec(line);
+      if (rm) {
+        const expr = rm[1].replace(/#.*$/, '');
+        KCONFIG_TOKEN_RE.lastIndex = 0;
+        let tm: RegExpExecArray | null;
+        while ((tm = KCONFIG_TOKEN_RE.exec(expr)) !== null) {
+          const tok = tm[1];
+          if (KCONFIG_SKIP_TOKENS.has(tok)) continue;
+          const cfgName = tok.startsWith('CONFIG_') ? tok : `CONFIG_${tok}`;
+          addSeam({
+            kind: 'references_kconfig',
+            key: `kconfig:${cfgName}`,
+            direction: 'shared',
+            rawTarget: cfgName,
+            file: normFile,
+            line: lineNo,
+            span: `${normFile}:${lineNo}`,
+            ...(scope ? { scope } : {}),
+            confidenceTier: 'static_match',
+          });
+        }
+      }
+    } else if (isMakefile) {
+      const noComment = line.replace(/#.*$/, '');
+      MAKEFILE_CONFIG_RE.lastIndex = 0;
+      let mm: RegExpExecArray | null;
+      while ((mm = MAKEFILE_CONFIG_RE.exec(noComment)) !== null) {
+        const cfgName = `CONFIG_${mm[1]}`;
+        addSeam({
+          kind: 'references_kconfig',
+          key: `kconfig:${cfgName}`,
+          direction: 'shared',
+          rawTarget: cfgName,
+          file: normFile,
+          line: lineNo,
+          span: `${normFile}:${lineNo}`,
+          ...(scope ? { scope } : {}),
+          confidenceTier: 'static_match',
+        });
+      }
     }
 
     if (nl === -1) break;
@@ -1322,30 +1640,43 @@ function isValidVorSeam(v: unknown): v is VorSeamRecord {
 export function analyzeCrossServiceSeams(
   worldOrCards: {
     readonly cards: ReadonlyMap<string, CoreCardRecord> | readonly CoreCardRecord[];
+    readonly links?: readonly CoreLinkRecord[];
   },
   options?: AnalyzeCrossServiceSeamsOptions,
 ): CrossServiceSeamReport {
   const includeTests = Boolean(options?.includeTests);
-  const cardIter: Iterable<CoreCardRecord> = Array.isArray(worldOrCards.cards)
-    ? worldOrCards.cards
-    : (worldOrCards.cards as ReadonlyMap<string, CoreCardRecord>).values();
+  const cardList: CoreCardRecord[] = Array.isArray(worldOrCards.cards)
+    ? [...worldOrCards.cards]
+    : Array.from((worldOrCards.cards as ReadonlyMap<string, CoreCardRecord>).values());
 
   const routeIns: IndexedSeam[] = [];
   const routeOuts: IndexedSeam[] = [];
   const queueIns: IndexedSeam[] = [];
   const queueOuts: IndexedSeam[] = [];
+  const ksymIns: IndexedSeam[] = [];
+  const ksymOuts: IndexedSeam[] = [];
   const webhookIns: IndexedSeam[] = [];
   const tableMap = new Map<string, { name: string; scopes: Set<string>; occs: CrossServiceSeamOccurrence[] }>();
   const envMap = new Map<string, { name: string; scopes: Set<string>; occs: CrossServiceSeamOccurrence[] }>();
+  const kconfigMap = new Map<string, { name: string; scopes: Set<string>; occs: CrossServiceSeamOccurrence[] }>();
   const exposedCommands: CrossServiceSingleEntry[] = [];
   const scheduledJobs: CrossServiceSingleEntry[] = [];
   const externalCalls: CrossServiceSingleEntry[] = [];
+  const exposedSyscalls: CrossServiceSingleEntry[] = [];
+  const exposedUapiEndpoints: CrossServiceSingleEntry[] = [];
+  const registeredOpsTables: CrossServiceSingleEntry[] = [];
+  const modCardByNuid = new Map<string, CoreCardRecord>();
+  const tecCardByNuid = new Map<string, CoreCardRecord>();
   const scopeSet = new Set<string>();
   let totalSeams = 0;
   let skippedTestCards = 0;
 
-  for (const card of cardIter) {
+  for (const card of cardList) {
     if (!card || card.deleted || card.boundary?.state === 'sealed') continue;
+    const sig = toAsciiUpper(String(card.sig || card.type || ''));
+    if (sig === 'MOD') modCardByNuid.set(card.nuid, card);
+    else if (sig === 'TEC') tecCardByNuid.set(card.nuid, card);
+
     const rawSeams = card.fields?.seams;
     if (!Array.isArray(rawSeams) || rawSeams.length === 0) continue;
     if (!includeTests && isTestSeamCard(card)) {
@@ -1377,6 +1708,10 @@ export function analyzeCrossServiceSeams(
         queueIns.push(entry);
       } else if (seam.kind === 'publishes_queue') {
         queueOuts.push(entry);
+      } else if (seam.kind === 'exports_symbol') {
+        ksymIns.push(entry);
+      } else if (seam.kind === 'consumes_symbol') {
+        ksymOuts.push(entry);
       } else if (seam.kind === 'exposes_webhook') {
         webhookIns.push(entry);
       } else if (seam.kind === 'touches_table') {
@@ -1394,6 +1729,15 @@ export function analyzeCrossServiceSeams(
         if (!bucket) {
           bucket = { name, scopes: new Set<string>(), occs: [] };
           envMap.set(seam.key, bucket);
+        }
+        bucket.scopes.add(scope);
+        bucket.occs.push({ cardNuid: card.nuid, scope, file: seam.file, line: seam.line, span: seam.span });
+      } else if (seam.kind === 'references_kconfig') {
+        const name = seam.rawTarget || seam.key.replace(/^kconfig:/, '');
+        let bucket = kconfigMap.get(seam.key);
+        if (!bucket) {
+          bucket = { name, scopes: new Set<string>(), occs: [] };
+          kconfigMap.set(seam.key, bucket);
         }
         bucket.scopes.add(scope);
         bucket.occs.push({ cardNuid: card.nuid, scope, file: seam.file, line: seam.line, span: seam.span });
@@ -1427,7 +1771,97 @@ export function analyzeCrossServiceSeams(
           line: seam.line,
           span: seam.span,
         });
+      } else if (seam.kind === 'exposes_syscall') {
+        exposedSyscalls.push({
+          key: seam.key,
+          value: seam.rawTarget || seam.key.replace(/^syscall:/, ''),
+          cardNuid: card.nuid,
+          scope,
+          file: seam.file,
+          line: seam.line,
+          span: seam.span,
+        });
+      } else if (seam.kind === 'exposes_uapi') {
+        exposedUapiEndpoints.push({
+          key: seam.key,
+          value: seam.rawTarget || seam.key.replace(/^uapi:/, ''),
+          cardNuid: card.nuid,
+          scope,
+          file: seam.file,
+          line: seam.line,
+          span: seam.span,
+        });
+      } else if (seam.kind === 'registers_ops') {
+        registeredOpsTables.push({
+          key: seam.key,
+          value: seam.rawTarget || seam.key.replace(/^ops:/, ''),
+          cardNuid: card.nuid,
+          scope,
+          file: seam.file,
+          line: seam.line,
+          span: seam.span,
+        });
       }
+    }
+  }
+
+  // Link-assisted ksym consumer matching: synthesize consumes_symbol entries for cross-file calls to EXPORT_SYMBOL* targets
+  if (Array.isArray(worldOrCards.links) && worldOrCards.links.length > 0 && ksymIns.length > 0) {
+    const ksymInsByName = new Set<string>();
+    for (const kIn of ksymIns) {
+      if (kIn.seam.key.startsWith('ksym:')) {
+        ksymInsByName.add(kIn.seam.key.slice('ksym:'.length));
+      }
+    }
+    const seenSynthKsym = new Set<string>();
+    for (const existing of ksymOuts) {
+      seenSynthKsym.add(`${existing.cardNuid}|${existing.seam.key}`);
+    }
+    for (const link of worldOrCards.links) {
+      if (!link || link.relationshipType !== 'calls') continue;
+      const srcCard = tecCardByNuid.get(link.sourceNuid) ?? modCardByNuid.get(link.sourceNuid);
+      const tgtCard = tecCardByNuid.get(link.targetNuid) ?? modCardByNuid.get(link.targetNuid);
+      if (!srcCard || !tgtCard) continue;
+      const symName = typeof tgtCard.fields?.symbol_name === 'string' ? tgtCard.fields.symbol_name : '';
+      if (!symName || !ksymInsByName.has(symName)) continue;
+
+      const srcModNuid = srcCard.parentPlaceNuid || srcCard.nuid;
+      const tgtModNuid = tgtCard.parentPlaceNuid || tgtCard.nuid;
+      if (srcModNuid === tgtModNuid) continue;
+
+      const srcModCard = modCardByNuid.get(srcModNuid) ?? srcCard;
+      if (!includeTests && (isTestSeamCard(srcCard) || isTestSeamCard(srcModCard))) continue;
+      const key = `ksym:${symName}`;
+      const dedup = `${srcModNuid}|${key}`;
+      if (seenSynthKsym.has(dedup)) continue;
+      seenSynthKsym.add(dedup);
+
+      const scope =
+        typeof srcModCard.fields?.repo_scope === 'string' && srcModCard.fields.repo_scope.trim()
+          ? srcModCard.fields.repo_scope.trim()
+          : 'default';
+      const file =
+        typeof srcModCard.fields?.file_path === 'string'
+          ? srcModCard.fields.file_path
+          : (typeof srcCard.fields?.file_path === 'string' ? srcCard.fields.file_path : srcModNuid);
+      const line = typeof srcCard.fields?.start_line === 'number' ? srcCard.fields.start_line : 1;
+      const span = typeof srcCard.fields?.span === 'string' ? srcCard.fields.span : `${file}:${line}`;
+      scopeSet.add(scope);
+      ksymOuts.push({
+        seam: {
+          kind: 'consumes_symbol',
+          key,
+          direction: 'out',
+          rawTarget: symName,
+          file,
+          line,
+          span,
+          scope,
+          confidenceTier: 'static_match',
+        },
+        cardNuid: srcModNuid,
+        scope,
+      });
     }
   }
 
@@ -1442,6 +1876,8 @@ export function analyzeCrossServiceSeams(
   routeOuts.sort(cmpIndexed);
   queueIns.sort(cmpIndexed);
   queueOuts.sort(cmpIndexed);
+  ksymIns.sort(cmpIndexed);
+  ksymOuts.sort(cmpIndexed);
   webhookIns.sort(cmpIndexed);
 
   const matchedConnections: CrossServiceMatch[] = [];
@@ -1449,6 +1885,8 @@ export function analyzeCrossServiceSeams(
   const matchedRouteOutIdx = new Set<number>();
   const matchedQueueInIdx = new Set<number>();
   const matchedQueueOutIdx = new Set<number>();
+  const matchedKsymInIdx = new Set<number>();
+  const matchedKsymOutIdx = new Set<number>();
 
   // Group routeIns by normalized path for O(1) lookup
   const routeInsByPath = new Map<string, Array<{ idx: number; item: IndexedSeam; method: string }>>();
@@ -1544,6 +1982,38 @@ export function analyzeCrossServiceSeams(
     }
   }
 
+  // Match kernel exported symbols (EXPORT_SYMBOL*) against consumers
+  const ksymInsByKey = new Map<string, Array<{ idx: number; item: IndexedSeam }>>();
+  for (let i = 0; i < ksymIns.length; i += 1) {
+    const item = ksymIns[i];
+    let list = ksymInsByKey.get(item.seam.key);
+    if (!list) {
+      list = [];
+      ksymInsByKey.set(item.seam.key, list);
+    }
+    list.push({ idx: i, item });
+  }
+  for (let o = 0; o < ksymOuts.length; o += 1) {
+    const outItem = ksymOuts[o];
+    const matches = ksymInsByKey.get(outItem.seam.key);
+    if (!matches || matches.length === 0) continue;
+    matchedKsymOutIdx.add(o);
+    for (const hit of matches) {
+      matchedKsymInIdx.add(hit.idx);
+      matchedConnections.push({
+        seamKey: outItem.seam.key,
+        channel: 'ksym',
+        outSeam: outItem.seam,
+        inSeam: hit.item.seam,
+        outCardNuid: outItem.cardNuid,
+        inCardNuid: hit.item.cardNuid,
+        outScope: outItem.scope,
+        inScope: hit.item.scope,
+        confidenceTier: 'static_match',
+      });
+    }
+  }
+
   const unmatchedWaysIn: CrossServiceUnmatchedSeam[] = [];
   for (let i = 0; i < routeIns.length; i += 1) {
     if (matchedRouteInIdx.has(i)) continue;
@@ -1558,6 +2028,11 @@ export function analyzeCrossServiceSeams(
   for (let i = 0; i < queueIns.length; i += 1) {
     if (matchedQueueInIdx.has(i)) continue;
     const item = queueIns[i];
+    unmatchedWaysIn.push({ seam: item.seam, cardNuid: item.cardNuid, scope: item.scope, confidenceTier: 'static_match' });
+  }
+  for (let i = 0; i < ksymIns.length; i += 1) {
+    if (matchedKsymInIdx.has(i)) continue;
+    const item = ksymIns[i];
     unmatchedWaysIn.push({ seam: item.seam, cardNuid: item.cardNuid, scope: item.scope, confidenceTier: 'static_match' });
   }
   for (const item of webhookIns) {
@@ -1578,6 +2053,11 @@ export function analyzeCrossServiceSeams(
   for (let o = 0; o < queueOuts.length; o += 1) {
     if (matchedQueueOutIdx.has(o)) continue;
     const item = queueOuts[o];
+    unmatchedWaysOut.push({ seam: item.seam, cardNuid: item.cardNuid, scope: item.scope, confidenceTier: 'static_match' });
+  }
+  for (let o = 0; o < ksymOuts.length; o += 1) {
+    if (matchedKsymOutIdx.has(o)) continue;
+    const item = ksymOuts[o];
     unmatchedWaysOut.push({ seam: item.seam, cardNuid: item.cardNuid, scope: item.scope, confidenceTier: 'static_match' });
   }
 
@@ -1619,6 +2099,7 @@ export function analyzeCrossServiceSeams(
   };
   const sharedTables = finalizeBuckets(tableMap);
   const sharedEnvNames = finalizeBuckets(envMap);
+  const sharedKconfigSymbols = finalizeBuckets(kconfigMap);
 
   const cmpSingle = (a: CrossServiceSingleEntry, b: CrossServiceSingleEntry): number => {
     const kc = compareCodeUnit(a.key, b.key);
@@ -1628,13 +2109,19 @@ export function analyzeCrossServiceSeams(
   exposedCommands.sort(cmpSingle);
   scheduledJobs.sort(cmpSingle);
   externalCalls.sort(cmpSingle);
+  exposedSyscalls.sort(cmpSingle);
+  exposedUapiEndpoints.sort(cmpSingle);
+  registeredOpsTables.sort(cmpSingle);
 
   // Build deterministic cross-service CoreLinkRecord[]
-  const edgeCandidates: Array<{ sourceNuid: string; targetNuid: string; relationshipType: 'calls_route' | 'publishes_queue' }> = [];
+  const edgeCandidates: Array<{ sourceNuid: string; targetNuid: string; relationshipType: 'calls_route' | 'publishes_queue' | 'uses_ksym' }> = [];
   const seenEdge = new Set<string>();
   for (const m of matchedConnections) {
     if (m.outCardNuid === m.inCardNuid) continue;
-    const relType = m.channel === 'route' ? 'calls_route' : 'publishes_queue';
+    const relType =
+      m.channel === 'route'
+        ? 'calls_route'
+        : (m.channel === 'queue' ? 'publishes_queue' : 'uses_ksym');
     const ek = `${m.outCardNuid}|${m.inCardNuid}|${relType}`;
     if (seenEdge.has(ek)) continue;
     seenEdge.add(ek);
@@ -1672,6 +2159,10 @@ export function analyzeCrossServiceSeams(
     exposedCommandCount: exposedCommands.length,
     scheduledJobCount: scheduledJobs.length,
     externalCallCount: externalCalls.length,
+    sharedKconfigCount: sharedKconfigSymbols.length,
+    exposedSyscallCount: exposedSyscalls.length,
+    exposedUapiCount: exposedUapiEndpoints.length,
+    registeredOpsCount: registeredOpsTables.length,
     crossServiceLinkCount: crossServiceLinks.length,
     skippedTestCards,
     scopes,
@@ -1686,6 +2177,10 @@ export function analyzeCrossServiceSeams(
     exposedCommands,
     scheduledJobs,
     externalCalls,
+    sharedKconfigSymbols,
+    exposedSyscalls,
+    exposedUapiEndpoints,
+    registeredOpsTables,
     crossServiceLinks,
     summary,
   };
@@ -1752,6 +2247,35 @@ export function formatCrossServiceSeamReport(report: CrossServiceSeamReport): st
     lines.push('', 'External APIs / Storage:');
     for (const e of report.externalCalls) {
       lines.push(`  ${e.key} @ ${e.scope}:${e.span}`);
+    }
+  }
+  if (s.sharedKconfigCount > 0 || s.exposedSyscallCount > 0 || s.exposedUapiCount > 0 || s.registeredOpsCount > 0) {
+    lines.push(
+      `  kernel: syscalls=${s.exposedSyscallCount} uapi=${s.exposedUapiCount} opsTables=${s.registeredOpsCount} kconfig=${s.sharedKconfigCount}`,
+    );
+  }
+  if (report.exposedSyscalls.length > 0) {
+    lines.push('', 'Kernel Syscalls:');
+    for (const sc of report.exposedSyscalls) {
+      lines.push(`  ${sc.key} @ ${sc.scope}:${sc.span}`);
+    }
+  }
+  if (report.exposedUapiEndpoints.length > 0) {
+    lines.push('', 'Kernel UAPI Endpoints:');
+    for (const u of report.exposedUapiEndpoints) {
+      lines.push(`  ${u.key} @ ${u.scope}:${u.span}`);
+    }
+  }
+  if (report.registeredOpsTables.length > 0) {
+    lines.push('', 'Kernel Ops Tables:');
+    for (const op of report.registeredOpsTables) {
+      lines.push(`  ${op.key} @ ${op.scope}:${op.span}`);
+    }
+  }
+  if (report.sharedKconfigSymbols.length > 0) {
+    lines.push('', 'Kconfig Symbols:');
+    for (const b of report.sharedKconfigSymbols) {
+      lines.push(`  ${b.key} [scopes: ${b.scopes.join(', ')}] (${b.occurrences.map((o) => o.span).join(', ')})`);
     }
   }
   return lines.join('\n');

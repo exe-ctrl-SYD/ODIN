@@ -36,7 +36,7 @@ export const LOTO_STALE_FOOTER = 'MASTER CHECK: STALE — required before commit
 export const LOTO_VERIFIED_FOOTER = 'MASTER CHECK: VERIFIED (M0:master PASS)';
 
 const GENERIC_TEST_FILE_RE =
-  /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.[a-z0-9]+|[^/]+_test\.[a-z0-9]+|test_[^/]+\.[a-z0-9]+)$/i;
+  /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.[a-z0-9]+|[^/]+[-_]test\.[a-z0-9]+|test_[^/]+\.[a-z0-9]+|[^/]*kunit[^/]*\.c)$/i;
 
 const CONFIG_BASENAMES = new Set([
   'package.json',
@@ -55,6 +55,8 @@ const CONFIG_BASENAMES = new Set([
   'go.mod',
   'go.sum',
   'makefile',
+  'kbuild',
+  'kconfig',
   'justfile',
   'breaker-board.json',
   '.gitignore',
@@ -237,6 +239,7 @@ export function isMainBusConfigPath(rawPath: string): boolean {
   const slash = norm.lastIndexOf('/');
   const base = slash >= 0 ? norm.slice(slash + 1) : norm;
   if (CONFIG_BASENAMES.has(base)) return true;
+  if (base.startsWith('kconfig.') || base.startsWith('makefile.')) return true;
   for (const prefix of CONFIG_PREFIXES) {
     if (base.startsWith(prefix)) return true;
   }
@@ -282,14 +285,30 @@ function stripTestSuffix(fileName: string): string {
   const noExt = fileName.replace(/\.[a-z0-9]+$/i, '');
   const stripped = noExt
     .replace(/\.(?:test|spec)$/i, '')
-    .replace(/_test$/i, '')
-    .replace(/^test_/i, '');
+    .replace(/[-_]test$/i, '')
+    .replace(/^test_/i, '')
+    .replace(/[_-]?kunit$/i, '');
   return stripped || noExt || 'suite';
 }
 
 function deriveCircuitId(filePath: string): string {
   const norm = normalizeRepoPath(filePath);
   const parts = norm.split('/').filter(Boolean);
+  if (toAsciiLower(norm).endsWith('.c')) {
+    const selftestIdx = parts.findIndex((p) => toAsciiLower(p) === 'selftests');
+    if (selftestIdx >= 0) {
+      if (parts.length > selftestIdx + 2) {
+        return `kselftest:${parts[selftestIdx + 1]}`;
+      }
+      return `kselftest:${stripTestSuffix(parts[parts.length - 1] ?? 'suite')}`;
+    }
+    if (isGenericTestFilePath(norm)) {
+      const dirParts = parts.slice(0, -1);
+      return dirParts.length > 0
+        ? `kunit:${dirParts.join('/')}`
+        : `kunit:${stripTestSuffix(parts[0] ?? 'suite')}`;
+    }
+  }
   if (parts.length <= 1) {
     return `root:${stripTestSuffix(parts[0] ?? 'suite')}`;
   }
