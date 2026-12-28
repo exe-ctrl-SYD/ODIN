@@ -4508,6 +4508,7 @@ export type {
 } from './vaultSnapshotDiff.js';
 export {
   extractSourceFileAst,
+  getVorLanguageExtractor,
   indexRepositoryWithVor,
 } from './vorIndexer.js';
 export type {
@@ -4518,6 +4519,8 @@ export type {
   AstCallEdge,
   VorIndexOptions,
   VorIndexResult,
+  VorLanguageExtractor,
+  VorRepoContext,
 } from './vorIndexer.js';
 export {
   runVarDoctor,

@@ -2,7 +2,7 @@
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
 import fs from 'node:fs';
-import path from 'node:path';
+import path from 'node:path'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
 import {
   CognitiveSymbolTable,
   FactArena,
@@ -95,7 +95,11 @@ const EXCLUDED_FILES = new Set([
   'cains-jawbone.txt',
 ]);
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs)$/i;
+for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor']) {
+  EXCLUDED_DIRS.add(_extraDir);
+}
+
+const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
@@ -729,7 +733,57 @@ function extractLocalNamedExports(stmtText: string, outSet: Set<string>): void {
  * spans for imports, re-exports (including multi-line), exported/top-level declarations,
  * `@intent:` / JSDoc summaries, const-table summaries, and `test(...)` blocks.
  */
-export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
+function toAsciiLower(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    out += c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : s[i];
+  }
+  return out;
+}
+
+export interface VorRepoContext {
+  readonly repoRoot: string;
+  readonly workspacePkgs: ReadonlyMap<string, WorkspacePackageEntry>;
+  readonly goModulePath: string | null;
+  readonly goFilesByDir: ReadonlyMap<string, readonly string[]>;
+}
+
+export interface VorLanguageExtractor {
+  readonly id: 'ts-js' | 'python' | 'go';
+  readonly extensions: readonly string[];
+  extractFile(relPath: string, sourceText: string): SourceFileAstSummary;
+  resolveImport?(
+    fromRelPath: string,
+    specifier: string,
+    fileNuidByPath: ReadonlyMap<string, string>,
+    ctx: VorRepoContext,
+  ): string | readonly string[] | null;
+}
+
+function readGoModulePath(repoRoot: string): string | null {
+  const goModPath = path.join(repoRoot, 'go.mod');
+  if (!fs.existsSync(goModPath)) return null;
+  try {
+    const stat = fs.statSync(goModPath);
+    if (stat.size <= 0 || stat.size > 65536) return null;
+    const text = fs.readFileSync(goModPath, 'utf8');
+    let start = 0;
+    while (start <= text.length) {
+      const nl = text.indexOf('\n', start);
+      const line = (nl === -1 ? text.slice(start) : text.slice(start, nl)).trim();
+      start = nl === -1 ? text.length + 1 : nl + 1;
+      const m = /^module\s+(\S+)/.exec(line);
+      if (m) return m[1];
+      if (nl === -1) break;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
   const imports: AstImportRecord[] = [];
   const symbols: AstSymbolRecord[] = [];
@@ -1134,6 +1188,37 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
     ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
     ...(localExports.length > 0 ? { localExports } : {}),
   };
+}
+
+const tsJsExtractor: VorLanguageExtractor = {
+  id: 'ts-js',
+  extensions: ['.ts', '.tsx', '.js', '.mjs', '.cjs'],
+  extractFile: extractTsJsFileAst,
+  resolveImport(fromRelPath, specifier, fileNuidByPath, ctx) {
+    return resolveImportTargetPath(fromRelPath, specifier, fileNuidByPath, ctx.workspacePkgs);
+  },
+};
+
+const EXTRACTOR_REGISTRY = new Map<string, VorLanguageExtractor>();
+for (const ext of [tsJsExtractor, pythonExtractor, goExtractor]) {
+  for (const suffix of ext.extensions) {
+    EXTRACTOR_REGISTRY.set(toAsciiLower(suffix), ext);
+  }
+}
+
+export function getVorLanguageExtractor(relPath: string): VorLanguageExtractor {
+  const normPath = normalizeRelPath(relPath);
+  const dot = normPath.lastIndexOf('.');
+  const suffix = dot !== -1 ? toAsciiLower(normPath.slice(dot)) : '';
+  return EXTRACTOR_REGISTRY.get(suffix) ?? tsJsExtractor;
+}
+
+/**
+ * Dispatches single-pass extraction through the VorLanguageExtractor registry
+ * (TS/JS, Python `.py`, Go `.go`).
+ */
+export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
+  return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
 }
 
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
@@ -1803,17 +1888,56 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     });
   };
 
+  const goModulePath = readGoModulePath(repoRoot);
+  const goFilesByDir = new Map<string, string[]>();
+  for (const f of files) {
+    if (f.isTestFile) continue;
+    if (toAsciiLower(path.posix.extname(f.relPath)) !== '.go') continue;
+    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
+    let list = goFilesByDir.get(dir);
+    if (!list) {
+      list = [];
+      goFilesByDir.set(dir, list);
+    }
+    list.push(f.relPath);
+  }
+  for (const list of goFilesByDir.values()) {
+    list.sort(compareCodeUnit);
+  }
+  const repoCtx: VorRepoContext = {
+    repoRoot,
+    workspacePkgs,
+    goModulePath,
+    goFilesByDir,
+  };
+
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
     const fileNuid = fileNuidByPath.get(file.relPath);
     if (!fileNuid) continue;
     const sealedFile = isSealedFile(file.relPath);
+    const extractor = getVorLanguageExtractor(file.relPath);
 
     for (const imp of file.imports) {
-      const hit = resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
-      if (!hit) continue;
-      const tgtFileNuid = fileNuidByPath.get(hit)!;
-      if (tgtFileNuid === fileNuid) continue;
+      const resolvedRaw = extractor.resolveImport
+        ? extractor.resolveImport(file.relPath, imp.specifier, fileNuidByPath, repoCtx)
+        : resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
+      if (!resolvedRaw) continue;
+      if (Array.isArray(resolvedRaw)) {
+        for (const targetPath of resolvedRaw) {
+          const tgtNuid = fileNuidByPath.get(targetPath);
+          if (!tgtNuid || tgtNuid === fileNuid) continue;
+          const isHitSecret = sealedFile || isSealedFile(targetPath);
+          emitDepEdge(fileNuid, tgtNuid, imp.kind === 'reexport' ? 'reexports' : 'imports', isHitSecret);
+          if (imp.kind !== 'reexport') {
+            recordImportedTarget(file.relPath, targetPath);
+          }
+        }
+        continue;
+      }
+      const hit = resolvedRaw as string;
+      const tgtFileNuid = fileNuidByPath.get(hit);
+      if (!tgtFileNuid || tgtFileNuid === fileNuid) continue;
       const isHitSecret = sealedFile || isSealedFile(hit);
 
       if (imp.kind === 'reexport') {
@@ -1870,6 +1994,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
     const importedSet = importedTargetPathsByFile.get(file.relPath);
+    const sameGoPkgFiles =
+      toAsciiLower(path.posix.extname(file.relPath)) === '.go'
+        ? goFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
+        : undefined;
     const hasDynamicModuleImport = Boolean(
       file.dynamicReasons?.includes('dynamic_import') ||
       file.dynamicReasons?.includes('computed_require'),
@@ -1888,6 +2016,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           if (candidates && importedSet) {
             const matched = candidates.find((c) => importedSet.has(c.relPath));
             if (matched) tgtNuid = matched.symNuid;
+          }
+          if (!tgtNuid && candidates && sameGoPkgFiles) {
+            const samePkgMatch = candidates.find(
+              (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
+            );
+            if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
           }
           if (!tgtNuid && hasDynamicModuleImport) {
             tgtNuid = exportedSymbolNuidByName.get(callee);
