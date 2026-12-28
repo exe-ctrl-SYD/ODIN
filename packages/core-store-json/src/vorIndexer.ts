@@ -3,7 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
+import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[];
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -99,8 +99,8 @@ for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy
   EXCLUDED_DIRS.add(_extraDir);
 }
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
+const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go|c|h)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+[-_]test\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|[^/]*kunit[^/]*\.c)$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
 const REEXPORT_FROM_RE = /^\s*export\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
@@ -747,10 +747,11 @@ export interface VorRepoContext {
   readonly workspacePkgs: ReadonlyMap<string, WorkspacePackageEntry>;
   readonly goModulePath: string | null;
   readonly goFilesByDir: ReadonlyMap<string, readonly string[]>;
+  readonly cIncludeDirs: readonly string[];
 }
 
 export interface VorLanguageExtractor {
-  readonly id: 'ts-js' | 'python' | 'go';
+  readonly id: 'ts-js' | 'python' | 'go' | 'c';
   readonly extensions: readonly string[];
   extractFile(relPath: string, sourceText: string): SourceFileAstSummary;
   resolveImport?(
@@ -1242,7 +1243,7 @@ const tsJsExtractor: VorLanguageExtractor = {
 };
 
 const EXTRACTOR_REGISTRY = new Map<string, VorLanguageExtractor>();
-for (const ext of [tsJsExtractor, pythonExtractor, goExtractor]) {
+for (const ext of [tsJsExtractor, pythonExtractor, goExtractor, cExtractor]) {
   for (const suffix of ext.extensions) {
     EXTRACTOR_REGISTRY.set(toAsciiLower(suffix), ext);
   }
@@ -1567,9 +1568,67 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       if (relFiles.length >= probeLimit) break;
     }
   }
-  const truncatedByCap = relFiles.length > maxFiles;
+  let truncatedByCap = relFiles.length > maxFiles;
   if (truncatedByCap) {
     relFiles.length = maxFiles;
+  }
+
+  const cIncludeDirSet = new Set<string>(discoverDefaultCIncludeDirs(repoRoot, repoRootReal));
+  if (options.includeSearchPaths) {
+    for (const p of options.includeSearchPaths) {
+      const norm = normalizeRelPath(String(p ?? '').trim());
+      if (norm && !norm.startsWith('..') && !path.posix.isAbsolute(norm)) {
+        cIncludeDirSet.add(norm);
+      }
+    }
+  }
+  const cIncludeDirs = Array.from(cIncludeDirSet).sort(compareCodeUnit);
+
+  const prefetchedAst = new Map<string, SourceFileAstSummary>();
+  if (options.followIncludes) {
+    const isSafeIncludeRel = (rel: string): boolean => {
+      const parts = rel.split('/');
+      for (const part of parts) {
+        if (EXCLUDED_DIRS.has(part) || isSecretOrEnvEntry(part)) return false;
+      }
+      const base = parts[parts.length - 1] ?? '';
+      return !EXCLUDED_FILES.has(base);
+    };
+    const queue: Array<{ rel: string; depth: number }> = [];
+    for (const rf of relFiles) {
+      const ext = toAsciiLower(path.posix.extname(rf));
+      if (ext === '.c' || ext === '.h') queue.push({ rel: rf, depth: 0 });
+    }
+    let qIdx = 0;
+    while (qIdx < queue.length && relFiles.length < maxFiles) {
+      const item = queue[qIdx];
+      qIdx += 1;
+      if (item.depth >= 2) continue;
+      let summary = prefetchedAst.get(item.rel);
+      if (!summary) {
+        let src = '';
+        try {
+          src = fs.readFileSync(path.join(repoRoot, item.rel), 'utf8');
+        } catch {
+          continue;
+        }
+        summary = extractSourceFileAst(item.rel, src);
+        prefetchedAst.set(item.rel, summary);
+      }
+      for (const imp of summary.imports) {
+        if (relFiles.length >= maxFiles) {
+          truncatedByCap = true;
+          break;
+        }
+        const resolved = resolveCIncludeOnDisk(item.rel, imp.specifier, repoRoot, repoRootReal, cIncludeDirs);
+        if (!resolved || relFilesSet.has(resolved) || !isSafeIncludeRel(resolved)) continue;
+        relFilesSet.add(resolved);
+        relFiles.push(resolved);
+        if (item.depth + 1 < 2) {
+          queue.push({ rel: resolved, depth: item.depth + 1 });
+        }
+      }
+    }
   }
   relFiles.sort(compareCodeUnit);
 
@@ -1609,7 +1668,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const summary = extractSourceFileAst(relPath, source);
+    const summary = prefetchedAst.get(relPath) ?? extractSourceFileAst(relPath, source);
+    prefetchedAst.delete(relPath);
     files.push(summary);
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
@@ -2024,11 +2084,27 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   for (const list of goFilesByDir.values()) {
     list.sort(compareCodeUnit);
   }
+  const cFilesByDir = new Map<string, string[]>();
+  for (const f of files) {
+    const ext = toAsciiLower(path.posix.extname(f.relPath));
+    if (ext !== '.c' && ext !== '.h') continue;
+    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
+    let list = cFilesByDir.get(dir);
+    if (!list) {
+      list = [];
+      cFilesByDir.set(dir, list);
+    }
+    list.push(f.relPath);
+  }
+  for (const list of cFilesByDir.values()) {
+    list.sort(compareCodeUnit);
+  }
   const repoCtx: VorRepoContext = {
     repoRoot,
     workspacePkgs,
     goModulePath,
     goFilesByDir,
+    cIncludeDirs,
   };
 
   for (let i = 0; i < files.length; i += 1) {
@@ -2114,10 +2190,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
     const importedSet = importedTargetPathsByFile.get(file.relPath);
+    const fileExtLower = toAsciiLower(path.posix.extname(file.relPath));
+    const isCFile = fileExtLower === '.c' || fileExtLower === '.h';
     const sameGoPkgFiles =
-      toAsciiLower(path.posix.extname(file.relPath)) === '.go'
+      fileExtLower === '.go'
         ? goFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
         : undefined;
+    const sameCDirFiles = isCFile
+      ? cFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
+      : undefined;
     const hasDynamicModuleImport = Boolean(
       file.dynamicReasons?.includes('dynamic_import') ||
       file.dynamicReasons?.includes('computed_require'),
@@ -2142,6 +2223,35 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
             );
             if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
+          }
+          if (!tgtNuid && isCFile && candidates) {
+            const preferC = (list: Array<{ relPath: string; symNuid: string }>) =>
+              list.find((c) => toAsciiLower(path.posix.extname(c.relPath)) === '.c') ?? list[0];
+            if (sameCDirFiles) {
+              const siblingMatches = candidates.filter(
+                (c) => c.relPath !== file.relPath && sameCDirFiles.includes(c.relPath),
+              );
+              if (siblingMatches.length > 0) tgtNuid = preferC(siblingMatches).symNuid;
+            }
+            if (!tgtNuid && importedSet) {
+              let declaredInIncludedHeader = false;
+              for (const hPath of importedSet) {
+                if (exportMetaByPath.get(hPath)?.localExports.has(callee)) {
+                  declaredInIncludedHeader = true;
+                  break;
+                }
+              }
+              if (declaredInIncludedHeader) {
+                const implMatches = candidates.filter((c) => c.relPath !== file.relPath);
+                if (implMatches.length > 0) tgtNuid = preferC(implMatches).symNuid;
+              }
+            }
+            if (!tgtNuid) {
+              const cImpls = candidates.filter(
+                (c) => c.relPath !== file.relPath && toAsciiLower(path.posix.extname(c.relPath)) === '.c',
+              );
+              if (cImpls.length === 1) tgtNuid = cImpls[0].symNuid;
+            }
           }
           if (!tgtNuid && hasDynamicModuleImport) {
             tgtNuid = exportedSymbolNuidByName.get(callee);
