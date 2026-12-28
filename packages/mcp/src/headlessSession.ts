@@ -125,6 +125,7 @@ export interface OdinMcpSession {
   getWorld(): CoreWorldState;
   getWorldId(): string;
   getLexicon(): YggdrasilLexicalGraph;
+  isLexiconLoaded?(): boolean;
   getGeriFrekiIndex(): GeriFrekiIndex;
   getSituationalCortex(): SituationalCortex;
   getEchoCooling?(): EchoStateReservoir;
@@ -304,6 +305,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   );
 
   let nuidSeq = 1;
+  let lexiconHydrated = false;
   let lastLexiconSaveHash = '';
   let lastCortexSaveHash = '';
   let bulkIngestDepth = 0;
@@ -412,6 +414,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
     wsPaths = nextPaths;
     activeWorkspaceId = wsPaths.id;
+    lexiconHydrated = false;
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     spilledBodySigByNuid.clear();
@@ -477,18 +480,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       // non-fatal
     }
 
-    try {
-      const savedLex = fs.existsSync(wsPaths.lexiconPath)
-        ? loadYggdrasilLexiconFromDisk(wsPaths.lexiconPath)
-        : null;
-      if (savedLex && Array.isArray(savedLex.synsets) && savedLex.synsets.length > 0) {
-        resetDefaultYggdrasilLexicon(savedLex);
-      } else {
-        resetDefaultYggdrasilLexicon();
-      }
-    } catch {
-      resetDefaultYggdrasilLexicon();
-    }
+    lexiconHydrated = false;
 
     const world = engine.store.getWorld('default');
     const vault = fs.existsSync(wsPaths.vaultPath) ? loadWorldVaultFromDisk(wsPaths.vaultPath) : null;
@@ -600,11 +592,13 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       saveSituationalCortexSnapshot(wsPaths.cortexPath, cortexSnap);
       lastCortexSaveHash = cortexHash;
     }
-    const lexSnap = getDefaultYggdrasilLexicon().exportSnapshot();
-    const lexHash = createHash('sha256').update(JSON.stringify(lexSnap)).digest('hex');
-    if (lexHash !== lastLexiconSaveHash || !fs.existsSync(wsPaths.lexiconPath)) {
-      saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, lexSnap);
-      lastLexiconSaveHash = lexHash;
+    if (lexiconHydrated) {
+      const lexSnap = getDefaultYggdrasilLexicon().exportSnapshot();
+      const lexHash = createHash('sha256').update(JSON.stringify(lexSnap)).digest('hex');
+      if (lexHash !== lastLexiconSaveHash || !fs.existsSync(wsPaths.lexiconPath)) {
+        saveYggdrasilLexiconToDisk(wsPaths.lexiconPath, lexSnap);
+        lastLexiconSaveHash = lexHash;
+      }
     }
     saveOrganControlState(organStatePath(), {
       echoCooling: echoCooling.getSnapshot(),
@@ -885,6 +879,25 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     ...(Number.isFinite(envIdleMs) && envIdleMs > 0 ? { idleAfterMs: envIdleMs } : {}),
   };
 
+  function ensureLexiconLoaded(): YggdrasilLexicalGraph {
+    if (!lexiconHydrated) {
+      try {
+        const savedLex = fs.existsSync(wsPaths.lexiconPath)
+          ? loadYggdrasilLexiconFromDisk(wsPaths.lexiconPath)
+          : null;
+        if (savedLex && Array.isArray(savedLex.synsets) && savedLex.synsets.length > 0) {
+          resetDefaultYggdrasilLexicon(savedLex);
+        } else {
+          resetDefaultYggdrasilLexicon();
+        }
+      } catch {
+        resetDefaultYggdrasilLexicon();
+      }
+      lexiconHydrated = true;
+    }
+    return getDefaultYggdrasilLexicon();
+  }
+
   const sessionObj: OdinMcpSession = {
     mode: 'headless',
     dataRootDir,
@@ -895,7 +908,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getEngine: () => engine,
     getWorld: () => engine.store.getWorld('default'),
     getWorldId: () => 'default',
-    getLexicon: () => getDefaultYggdrasilLexicon(),
+    getLexicon: () => ensureLexiconLoaded(),
+    isLexiconLoaded: () => lexiconHydrated,
     getGeriFrekiIndex: () => {
       if (lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled)) {
         reindexSemantics();

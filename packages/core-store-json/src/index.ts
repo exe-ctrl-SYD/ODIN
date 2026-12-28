@@ -4801,3 +4801,20 @@ export {
   resolveCIncludeTargetPath,
   discoverDefaultCIncludeDirs,
 } from './vorCExtractor.js';
+
+export {
+  SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME,
+  compileSubsystemCartridge,
+  loadSubsystemCartridgeCatalog,
+  SubsystemCartridgeShelf,
+} from './subsystemCartridges.js';
+export type {
+  SubsystemCartridgeFileEntry,
+  SubsystemCartridgeSymbolEntry,
+  SubsystemCartridgeCatalog,
+  CompileSubsystemCartridgeOptions,
+  SubsystemCartridgeBuildReport,
+  SubsystemCartridgeSummary,
+  SubsystemCartridgeLookupHit,
+  CrossCartridgeBoundaryReport,
+} from './subsystemCartridges.js';

@@ -9,8 +9,10 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
+  compileSubsystemCartridge,
   createVaultSnapshot,
   diffVaultSnapshots,
   formatCrossServiceSeamReport,
@@ -355,7 +357,86 @@ function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, demo, luck-meter`);
+  if (cmd === 'cartridge') {
+    const action = positional[0] ?? 'list';
+    if (action === 'build') {
+      const repoArg = flags.repo ?? flags['repo-root'];
+      const subsystemId = flags.id ?? flags.subsystem;
+      const outDir = flags['out-dir'] ?? flags.dir;
+      if (!repoArg || !subsystemId || !outDir) {
+        console.error(
+          'Usage: odin-cli cartridge build --repo <path> --id <subsystemId> --out-dir <dir> [--include-roots a,b] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests] [--scope s] [--box b]',
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const includeRoots = flags['include-roots']
+        ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const includeSearchPaths = flags['include-paths']
+        ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const maxFiles = flags['max-files'] !== undefined
+        ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
+        : undefined;
+      const report = compileSubsystemCartridge({
+        repoRoot: path.resolve(repoArg),
+        subsystemId: String(subsystemId),
+        outDir: path.resolve(outDir),
+        includeTests: flags['no-tests'] !== '1',
+        ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
+        ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
+        ...(maxFiles !== undefined ? { maxFiles } : {}),
+        ...(typeof flags.scope === 'string' && flags.scope.trim() ? { scope: flags.scope.trim() } : {}),
+        ...(typeof flags.box === 'string' && flags.box.trim() ? { serviceBox: flags.box.trim() } : {}),
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+
+    const dirArg = flags.dir ?? flags['out-dir'];
+    if (!dirArg) {
+      console.error('Usage: odin-cli cartridge <build|list|query|boundaries> --dir <dir> [...]');
+      process.exitCode = 1;
+      return;
+    }
+    const role = flags.role === 'external' ? 'external' : 'creator';
+    const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg));
+    try {
+      if (action === 'list') {
+        const cartridges = shelf.listAvailable(role);
+        console.log(JSON.stringify({ ok: true, cartridgesDir: shelf.cartridgesDir, count: cartridges.length, cartridges }, null, 2));
+        return;
+      }
+      if (action === 'query') {
+        const sym = flags.symbol;
+        const file = flags.file;
+        if (!sym && !file) {
+          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath>) [--role creator|external]');
+          process.exitCode = 1;
+          return;
+        }
+        const hits = sym
+          ? shelf.lookupSymbol(String(sym), { role, autoMount: false })
+          : shelf.lookupFile(String(file), { role, autoMount: false });
+        console.log(JSON.stringify({ ok: true, hits }, null, 2));
+        return;
+      }
+      if (action === 'boundaries') {
+        const report = shelf.analyzeCrossCartridgeBoundaries(role);
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.error(`Unknown cartridge action: ${action}. Expected one of: build, list, query, boundaries`);
+      process.exitCode = 1;
+    } finally {
+      shelf.closeAll();
+    }
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, demo, luck-meter`);
   process.exitCode = 1;
 }
 
