@@ -375,7 +375,9 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
     }
 
     if (rejectIfJobActive(res)) return true;
-    const batchFiles = files.slice(0, 20);
+    const MAX_BATCH_FILES = 2000;
+    const FILE_SAVE_CHUNK_SIZE = 50;
+    const batchFiles = files.slice(0, MAX_BATCH_FILES);
     const totalFiles = batchFiles.length;
     let totalBytes = 0;
     const fileByteSizes = batchFiles.map((f) => {
@@ -432,8 +434,12 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
     };
     const world = rt.state.engine.store.getWorld('default');
 
+<<<<<<< HEAD
     for (let fileIdx = 0; fileIdx < batchFiles.length; fileIdx += 1) {
       const f = batchFiles[fileIdx];
+=======
+    for (const f of batchFiles) {
+>>>>>>> abd530e (feat(observatory): lift 20-file cap on /api/files/load and batch vault saves)
       if (loadJob?.stopRequested) {
         loadStopped = true;
         break;
@@ -529,6 +535,7 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
           independentSourceId: body.independentSourceId,
           manageJob: false,
           createSourceBox: true,
+          deferSave: true,
         });
       } catch (err) {
         if (err?.isJobStopped) {
@@ -692,6 +699,9 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
       });
       harvestWhispersFromText(text, { targetNuid: nuid, maxNew: 12, observer });
       emitLoadedGraphDelta();
+      if (loadedFiles.length % FILE_SAVE_CHUNK_SIZE === 0) {
+        syncWorldAndPersist({ saveLexicon: loadedFiles.some((lf) => lf.conceptsCommitted > 0) });
+      }
     }
     harvestTbdFieldWhispers(observer, role, 10);
 
