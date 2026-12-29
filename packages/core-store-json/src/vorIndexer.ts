@@ -1,7 +1,7 @@
 // @target: /packages/core-store-json/src/vorIndexer.ts [new file] | @lang: typescript | @theory: Single-Pass Lexical Scanning & Self-Referential Knowledge Indexing
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
-import fs from 'node:fs';
+import fs from 'node:fs'; import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[];
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -1264,6 +1264,94 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
 }
 
+interface VorHeaderCacheEntry {
+  readonly relPath: string;
+  readonly scope: string;
+  readonly contentHash: string;
+  readonly summary: SourceFileAstSummary;
+  readonly seams: readonly VorSeamRecord[];
+}
+
+const HEADER_CACHE_MAX_MEM = 128;
+
+class SharedHeaderCache {
+  private readonly cacheDir: string | null;
+  private readonly mem = new Map<string, VorHeaderCacheEntry>();
+
+  public constructor(cacheDir?: string) {
+    const trimmed = typeof cacheDir === 'string' ? cacheDir.trim() : '';
+    this.cacheDir = trimmed ? path.resolve(trimmed) : null;
+    if (this.cacheDir) {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+    }
+  }
+
+  private diskPathForKey(key: string): string | null {
+    if (!this.cacheDir) return null;
+    const hex = createHash('sha256').update(key).digest('hex').slice(0, 32);
+    return path.join(this.cacheDir, `${hex}.json`);
+  }
+
+  private rememberInMem(key: string, entry: VorHeaderCacheEntry): void {
+    if (this.mem.has(key)) {
+      this.mem.delete(key);
+    } else if (this.mem.size >= HEADER_CACHE_MAX_MEM) {
+      const oldest = this.mem.keys().next().value;
+      if (oldest !== undefined) this.mem.delete(oldest);
+    }
+    this.mem.set(key, entry);
+  }
+
+  public getOrParse(
+    relPath: string,
+    scope: string,
+    sourceText: string,
+  ): { readonly summary: SourceFileAstSummary; readonly seams: readonly VorSeamRecord[] } {
+    const key = `${relPath}\0${scope}`;
+    const contentHash = createHash('sha256').update(sourceText).digest('hex');
+
+    const memHit = this.mem.get(key);
+    if (memHit && memHit.contentHash === contentHash && memHit.relPath === relPath && memHit.scope === scope) {
+      this.rememberInMem(key, memHit);
+      return { summary: memHit.summary, seams: memHit.seams };
+    }
+
+    const diskPath = this.diskPathForKey(key);
+    if (diskPath && fs.existsSync(diskPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as VorHeaderCacheEntry;
+        if (
+          parsed &&
+          parsed.contentHash === contentHash &&
+          parsed.relPath === relPath &&
+          parsed.scope === scope &&
+          parsed.summary
+        ) {
+          this.rememberInMem(key, parsed);
+          return { summary: parsed.summary, seams: parsed.seams ?? [] };
+        }
+      } catch {
+        // corrupt or stale cache entry — fall through to re-parse
+      }
+    }
+
+    const summary = extractSourceFileAst(relPath, sourceText);
+    const seams = extractSeamsFromSource(relPath, sourceText, scope || undefined);
+    const entry: VorHeaderCacheEntry = { relPath, scope, contentHash, summary, seams };
+    this.rememberInMem(key, entry);
+    if (diskPath) {
+      try {
+        const tmpPath = `${diskPath}.tmp-${process.pid}`;
+        fs.writeFileSync(tmpPath, JSON.stringify(entry), 'utf8');
+        fs.renameSync(tmpPath, diskPath);
+      } catch {
+        // non-fatal disk cache write error
+      }
+    }
+    return { summary, seams };
+  }
+}
+
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
   try {
     const candidateReal = fs.realpathSync(candidatePath);
@@ -1584,6 +1672,16 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
   const cIncludeDirs = Array.from(cIncludeDirSet).sort(compareCodeUnit);
 
+  const isSealedFileEarly = (relPath: string): boolean => {
+    if (sealedSet.has(relPath)) return true;
+    for (const prefix of sealedSet) {
+      if (prefix && relPath.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const headerCache = options.headerCacheDir ? new SharedHeaderCache(options.headerCacheDir) : null;
   const prefetchedAst = new Map<string, SourceFileAstSummary>();
   if (options.followIncludes) {
     const isSafeIncludeRel = (rel: string): boolean => {
@@ -1612,8 +1710,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         } catch {
           continue;
         }
-        summary = extractSourceFileAst(item.rel, src);
-        prefetchedAst.set(item.rel, summary);
+        const isHdr = toAsciiLower(path.posix.extname(item.rel)) === '.h';
+        if (headerCache && isHdr && !isSealedFileEarly(item.rel)) {
+          summary = headerCache.getOrParse(item.rel, rawScope, src).summary;
+        } else {
+          summary = extractSourceFileAst(item.rel, src);
+          prefetchedAst.set(item.rel, summary);
+        }
       }
       for (const imp of summary.imports) {
         if (relFiles.length >= maxFiles) {
@@ -1668,16 +1771,20 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const summary = prefetchedAst.get(relPath) ?? extractSourceFileAst(relPath, source);
+    const sealed = isSealedFile(relPath);
+    const isHdr = toAsciiLower(path.posix.extname(relPath)) === '.h';
+    const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, rawScope, source) : null;
+    const summary = cachedHdr ? cachedHdr.summary : (prefetchedAst.get(relPath) ?? extractSourceFileAst(relPath, source));
     prefetchedAst.delete(relPath);
     files.push(summary);
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
-    const sealed = isSealedFile(relPath);
     const fileSeams: readonly VorSeamRecord[] = sealed
       ? []
-      : extractSeamsFromSource(relPath, source, rawScope || undefined);
+      : cachedHdr
+        ? cachedHdr.seams
+        : extractSeamsFromSource(relPath, source, rawScope || undefined);
     const modSummaryText = summary.intentSummary
       ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
       : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
