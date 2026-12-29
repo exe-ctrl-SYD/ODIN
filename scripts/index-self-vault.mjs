@@ -753,6 +753,9 @@ export function persistVorIndexToVault(options) {
   const includeRoots = Array.isArray(options.includeRoots) && options.includeRoots.length > 0
     ? options.includeRoots
     : undefined;
+  const includeExcludedDirs = Array.isArray(options.includeExcludedDirs) && options.includeExcludedDirs.length > 0
+    ? options.includeExcludedDirs
+    : undefined;
 
   const isTargetScopeCard = (card) => {
     if (!rawScope && !scopeTag) return false;
@@ -852,12 +855,15 @@ export function persistVorIndexToVault(options) {
     let resolvedRoots = [];
     let truncatedByCap = false;
     let skippedSecretFilesCount = 0;
+    let skippedExcludedDirs = [];
+    let emptyScanHint;
     {
       const astRes = indexRepositoryWithVor({
         repoRoot,
         includeTests,
         maxFiles,
         ...(includeRoots ? { includeRoots } : {}),
+        ...(includeExcludedDirs ? { includeExcludedDirs } : {}),
         ...(rawScope ? { scope: rawScope } : {}),
         ...(rawBox ? { serviceBox: rawBox } : {}),
       });
@@ -868,6 +874,8 @@ export function persistVorIndexToVault(options) {
       resolvedRoots = [...astRes.includeRoots];
       truncatedByCap = Boolean(astRes.truncatedByCap);
       skippedSecretFilesCount = astRes.skippedSecretFilesCount ?? 0;
+      skippedExcludedDirs = [...(astRes.skippedExcludedDirs ?? [])];
+      emptyScanHint = astRes.emptyScanHint;
 
       for (const card of astRes.cards) {
         const summary =
@@ -960,6 +968,8 @@ export function persistVorIndexToVault(options) {
       totalCards: world.cards.size,
       totalLinks: world.links.length,
       skippedSecretFilesCount,
+      skippedExcludedDirs,
+      ...(emptyScanHint ? { emptyScanHint } : {}),
       seamSummary: seamReport.summary,
       spilledBodies,
       vaultKB,

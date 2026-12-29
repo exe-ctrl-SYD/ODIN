@@ -157,6 +157,9 @@ function main() {
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
+    const includeExcludedDirs = flags['include-excluded-dirs']
+      ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const maxFiles = flags['max-files'] !== undefined
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
       : undefined;
@@ -174,6 +177,7 @@ function main() {
         scope: rawScope || undefined,
         serviceBox: rawBox || undefined,
         includeRoots,
+        includeExcludedDirs,
         maxFiles,
         includeTests,
         fresh: flags.fresh === '1',
@@ -186,6 +190,7 @@ function main() {
       repoRoot,
       includeTests,
       ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+      ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
       ...(maxFiles !== undefined ? { maxFiles } : {}),
       ...(rawScope ? { scope: rawScope } : {}),
       ...(rawBox ? { serviceBox: rawBox } : {}),
@@ -197,6 +202,8 @@ function main() {
       arenaFactCount: res.arenaFactCount,
       includeRoots: res.includeRoots,
       truncatedByCap: res.truncatedByCap,
+      skippedExcludedDirs: res.skippedExcludedDirs ?? [],
+      ...(res.emptyScanHint ? { emptyScanHint: res.emptyScanHint } : {}),
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
     };
     console.log(JSON.stringify(summary, null, 2));
@@ -208,7 +215,7 @@ function main() {
     const useSelf = flags.self === '1';
     if (!repoArg && !useSelf) {
       console.error(
-        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
+        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--include-excluded-dirs a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
       );
       process.exitCode = 1;
       return;
@@ -220,6 +227,9 @@ function main() {
     const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const includeExcludedDirs = flags['include-excluded-dirs']
+      ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
     const maxFiles = flags['max-files'] !== undefined
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
@@ -233,6 +243,7 @@ function main() {
         includeTests,
         maxFiles,
         ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
         ...(rawScope ? { scope: rawScope } : {}),
         ...(rawBox ? { serviceBox: rawBox } : {}),
       });
@@ -250,6 +261,8 @@ function main() {
         symbolCount: res.symbolCount,
         linkCount: res.linkCount,
         arenaFactCount: res.arenaFactCount,
+        skippedExcludedDirs: res.skippedExcludedDirs ?? [],
+        ...(res.emptyScanHint ? { emptyScanHint: res.emptyScanHint } : {}),
         heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
       };
       console.log(JSON.stringify(summary, null, 2));
@@ -263,6 +276,7 @@ function main() {
       scope: rawScope || undefined,
       serviceBox: rawBox || undefined,
       includeRoots,
+      includeExcludedDirs,
       maxFiles,
       includeTests,
       fresh: flags.fresh === '1',
