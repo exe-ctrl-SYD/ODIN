@@ -177,6 +177,17 @@ export class HelheimPager {
     };
   }
 
+  public pruneStubsForHotCards(hotCards: ReadonlyMap<string, unknown>): number {
+    let removed = 0;
+    for (const nuid of this.stubs.keys()) {
+      if (hotCards.has(nuid)) {
+        this.stubs.delete(nuid);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   public pageInFromHelheim(
     engine: LoreEngineInstance,
     queryOrNuids: string | readonly string[],

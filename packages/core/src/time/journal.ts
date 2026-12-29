@@ -341,6 +341,7 @@ function deepFreezeValue<T>(value: T): T {
 export class InMemoryJournalStore implements JournalStorePort {
   private readonly eventsByWorld = new Map<string, JournalEventEnvelope[]>();
   private readonly idempotencyIndex = new Map<string, JournalEventEnvelope>();
+  private readonly nextSeqByWorld = new Map<string, number>();
 
   public append(input: AppendJournalInput): JournalEventEnvelope {
     const worldEvents = this.eventsByWorld.get(input.worldId) ?? [];
@@ -349,7 +350,9 @@ export class InMemoryJournalStore implements JournalStorePort {
     }
 
     const branch = input.branch ?? 'canon';
-    const seq = worldEvents.length + 1;
+    const lastTailSeq = worldEvents.length > 0 ? worldEvents[worldEvents.length - 1].seq : 0;
+    const seq = Math.max(this.nextSeqByWorld.get(input.worldId) ?? 1, lastTailSeq + 1);
+    this.nextSeqByWorld.set(input.worldId, seq + 1);
     const idempotencyKey = input.idempotencyKey ?? `auto:${input.worldId}:${branch}:${seq}:${input.type}`;
     const dedupKey = `${input.worldId}::${idempotencyKey}`;
 
@@ -384,6 +387,19 @@ export class InMemoryJournalStore implements JournalStorePort {
       this.idempotencyIndex.set(dedupKey, envelope);
     }
     return envelope;
+  }
+
+  public pruneWorldEvents(worldId: string, keepLast = 32): number {
+    const worldEvents = this.eventsByWorld.get(worldId);
+    if (!worldEvents) return 0;
+    const keep = Math.max(0, Math.trunc(keepLast));
+    if (worldEvents.length <= keep) return 0;
+    const dropCount = worldEvents.length - keep;
+    const dropped = worldEvents.splice(0, dropCount);
+    for (const ev of dropped) {
+      this.idempotencyIndex.delete(`${worldId}::${ev.idempotencyKey}`);
+    }
+    return dropped.length;
   }
 
   public count(worldId: string): number {

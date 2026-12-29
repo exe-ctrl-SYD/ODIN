@@ -325,7 +325,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let lastDefaultIngestAtMs = 0;
   let autoBulkCallCount = 0;
   let sessionClosed = false;
-  const DEFAULT_BULK_CHUNK_SIZE = 250;
+  const DEFAULT_BULK_CHUNK_SIZE = 50;
   const DEFAULT_AUTO_BULK_WINDOW_MS = 2000;
   const DEFAULT_AUTO_BULK_IDLE_MS = 1200;
   const DEFAULT_AUTO_BULK_MAX_CALLS = 64;
@@ -643,6 +643,26 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let lastPersistedChangeIdx = 0;
   loadWorkspaceDiskState(activeWorkspaceId);
 
+  const BULK_MAX_HOT_CARDS = 250;
+
+  function evictColdCardsDuringBulk(world: ReturnType<typeof engine.store.getWorld>): void {
+    colanderPager.pruneStubsForHotCards(world.cards);
+    if (bulkIngestDepth <= 0 || world.cards.size <= BULK_MAX_HOT_CARDS) return;
+    const res = colanderPager.evictToHelheim(engine, {
+      maxHotCards: BULK_MAX_HOT_CARDS,
+    });
+    if (res.evictedCount <= 0) return;
+    if (bulkTitleCache) {
+      for (const [k, c] of bulkTitleCache) {
+        if (!world.cards.has(c.nuid)) bulkTitleCache.delete(k);
+      }
+    }
+    for (const nuid of spilledBodySigByNuid.keys()) {
+      if (!world.cards.has(nuid)) spilledBodySigByNuid.delete(nuid);
+    }
+    journal.pruneWorldEvents('default', 32);
+  }
+
   function flushVaultToDisk(options: { readonly intermediate: boolean }): void {
     if (security.readOnly) return;
     fs.mkdirSync(wsPaths.dir, { recursive: true });
@@ -698,14 +718,22 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           tick: world.tick,
         },
       });
+      evictColdCardsDuringBulk(world);
+      if (world.changes.length > 64) {
+        world.changes.splice(0, world.changes.length - 32);
+      }
       lastPersistedLinkCount = world.links.length;
       lastPersistedChangeIdx = world.changes.length;
       return;
     }
+    evictColdCardsDuringBulk(world);
     saveWorldVaultToDisk(wsPaths.vaultPath, world, {
       coldStreamer: colanderPager,
-      skipContentHash: options.intermediate || world.cards.size > 500,
+      skipContentHash: options.intermediate || world.cards.size > 500 || colanderPager.getColdCardCount() > 0,
     });
+    if (options.intermediate && world.changes.length > 64) {
+      world.changes.splice(0, world.changes.length - 32);
+    }
     lastPersistedLinkCount = world.links.length;
     lastPersistedChangeIdx = world.changes.length;
     if (options.intermediate) {
@@ -739,7 +767,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (bulkIngestDepth > 0) {
       bulkPendingPersist = true;
       bulkPendingOps += 1;
-      if (bulkChunkSize > 0 && bulkPendingOps % bulkChunkSize === 0) {
+      const hotCount = engine.store.getWorld('default').cards.size;
+      if ((bulkChunkSize > 0 && bulkPendingOps % bulkChunkSize === 0) || hotCount >= BULK_MAX_HOT_CARDS * 2) {
         flushVaultToDisk({ intermediate: true });
       }
       return;

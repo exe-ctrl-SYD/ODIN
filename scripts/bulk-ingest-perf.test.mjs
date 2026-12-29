@@ -96,6 +96,8 @@ test('PR0 #1: 1,050-file bulk ingest is near-linear, bounded under 96 MB heap, a
       trackHeap();
 
       const totalCardsInRam = session.getWorld().cards.size;
+      const coldCards = session.getHelheimPager().getColdCardCount();
+      const totalCards = totalCardsInRam + coldCards;
       const vaultPath = session.getWorkspacePaths().vaultPath;
       const blobPath = path.join(session.getWorkspacePaths().dir, 'odin-card-bodies.blobs.jsonl');
       session.close();
@@ -123,6 +125,8 @@ test('PR0 #1: 1,050-file bulk ingest is near-linear, bounded under 96 MB heap, a
         ok: true,
         flushInfo,
         totalCardsInRam,
+        coldCards,
+        totalCards,
         reopenedCards,
         searchHits,
         tFirstHalfMs: Math.round(tHalf),
@@ -143,8 +147,8 @@ test('PR0 #1: 1,050-file bulk ingest is near-linear, bounded under 96 MB heap, a
     assert.equal(stats.blobExists, true);
     assert.equal(stats.flushInfo.flushed, true);
     assert.equal(stats.flushInfo.pendingOps, 1050);
-    assert.ok(stats.totalCardsInRam >= 2000, `expected >= 2000 cards, got ${stats.totalCardsInRam}`);
-    assert.equal(stats.reopenedCards, stats.totalCardsInRam, 'reopened vault must preserve all cards');
+    assert.ok(stats.totalCards >= 2000, `expected >= 2000 total cards, got ${stats.totalCards}`);
+    assert.equal(stats.reopenedCards, stats.totalCards, 'reopened vault must preserve all cards');
     assert.ok(stats.searchHits > 0, 'reopened search must find ingested symbol');
     assert.ok(stats.peakHeapMb < 90, `expected peakHeapMb < 90 MB under 96 MB cap, got ${stats.peakHeapMb} MB`);
     const maxSecondHalf = Math.max(stats.tFirstHalfMs * 3.0, stats.tFirstHalfMs + 1500);
@@ -647,7 +651,6 @@ test('PR1 #3: flush on close, switchWorkspace, stdin close, auto-batch idle, and
   }
 });
 
-<<<<<<< HEAD
 test('PR5_8 #1: intermediate bulk checkpoints append .delta.jsonl without rewriting base vault, replay on load, and compact on endBulkIngest', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-delta-'));
   try {
@@ -740,6 +743,44 @@ test('PR5_9 #1: incremental semantic index updates only touched cards without cl
       topK: 5,
     });
     assert.ok(searchRes.result.structuredContent.hits.length >= 1, 'semantic_search must find incrementally indexed card');
+    session.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold storage and stay under 96 MB heap cap', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-real1200-'));
+  try {
+    const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp = createOdinMcpServer(session);
+
+    await callTool(mcp, 1, 'odin_yggdrasil', { action: 'bulk_begin' });
+    let peakHeapMb = 0;
+    for (let i = 0; i < 1200; i += 1) {
+      const lines = [`import { dep_${i} } from './dep_${i % 40}';`];
+      for (let j = 0; j < 26; j += 1) {
+        lines.push(`export function fn_${i}_${j}(arg_${j}: string): string { return "val_${i}_${j}_" + arg_${j}; }`);
+      }
+      const prose = lines.join('\n');
+      assert.ok(prose.length >= 2048 && prose.length <= 3500, `Expected 2-3 KB file, got ${prose.length}`);
+      const res = await callTool(mcp, i + 2, 'odin_yggdrasil', {
+        action: 'ingest',
+        title: `src/real_mod_${i}.ts`,
+        prose,
+        contentMode: 'code',
+      });
+      assert.equal(res.error, undefined);
+      if ((i + 1) % 200 === 0) {
+        const mb = process.memoryUsage().heapUsed / (1024 * 1024);
+        if (mb > peakHeapMb) peakHeapMb = mb;
+      }
+    }
+    const endRes = await callTool(mcp, 2000, 'odin_yggdrasil', { action: 'bulk_end' });
+    assert.equal(endRes.error, undefined);
+    const coldCount = session.getHelheimPager().getColdCardCount();
+    assert.ok(coldCount > 0, `Expected cold cards > 0 during realistic 1,200-file bulk ingest, got ${coldCount}`);
+    assert.ok(peakHeapMb < 92, `Expected peak heapUsed < 92 MB, got ${peakHeapMb.toFixed(1)} MB`);
     session.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
