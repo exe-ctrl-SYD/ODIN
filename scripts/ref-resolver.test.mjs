@@ -444,3 +444,161 @@ test('RefResolver 5: PR #22 tools/list schema character ceilings remain intact',
     }
   }
 });
+
+test('LKI-053: Muninn context, Norn plan, and Valkyrie branch/tournament fail closed on unknown focalEntity without substituting first visible card', async () => {
+  const { tmpDir, session, mcp } = makeTempSession();
+  try {
+    const world = session.getWorld();
+    seedCard(world, {
+      nuid: 'CARD-ALPHA',
+      title: 'AlphaFirstCard',
+      sig: 'TEC',
+      type: 'TEC',
+      content: 'AlphaFirstCard handles primary scheduling.',
+      fields: { summary: 'AlphaFirstCard handles primary scheduling.' },
+    });
+    seedCard(world, {
+      nuid: 'CARD-BETA',
+      title: 'BetaSecondCard',
+      sig: 'TEC',
+      type: 'TEC',
+      content: 'BetaSecondCard tracks turbine telemetry.',
+      fields: { summary: 'BetaSecondCard tracks turbine telemetry.' },
+    });
+    seedCard(world, {
+      nuid: 'AMBIG-1',
+      title: 'AmbigDup',
+      sig: 'TEC',
+      type: 'TEC',
+      content: 'First duplicate card.',
+    });
+    seedCard(world, {
+      nuid: 'AMBIG-2',
+      title: 'AmbigDup',
+      sig: 'TEC',
+      type: 'TEC',
+      content: 'Second duplicate card.',
+    });
+    seedCard(world, {
+      nuid: 'CARD-SEALED',
+      title: 'SealedSolo',
+      sig: 'DOC',
+      type: 'DOC',
+      content: 'TOP_SECRET_CANARY_LKI053',
+      boundary: {
+        state: 'sealed',
+        epistemicPermMilli: 0,
+        causalPermMilli: 0,
+        allowedRoles: ['creator'],
+      },
+    });
+    session.reindexSemantics();
+
+    let nextId = 1;
+    const assertNotSubstituted = (res, label, expectedRef) => {
+      const text = res.result?.content?.[0]?.text ?? '';
+      const sc = res.result?.structuredContent ?? {};
+      const serialized = JSON.stringify(sc);
+      assert.equal(res.result?.isError, true, `${label}: expected isError=true`);
+      assert.equal(sc.ok, false, `${label}: expected ok=false`);
+      assert.equal(sc.error, 'not_found_or_inaccessible', `${label}: expected not_found_or_inaccessible`);
+      assert.equal(sc.ref, expectedRef, `${label}: expected ref=${expectedRef}`);
+      assert.ok(text.includes(expectedRef), `${label}: expected message to name ${expectedRef}`);
+      assert.equal(text.includes('AlphaFirstCard'), false, `${label}: must not substitute AlphaFirstCard in text`);
+      assert.equal(text.includes('CARD-ALPHA'), false, `${label}: must not substitute CARD-ALPHA in text`);
+      assert.equal(serialized.includes('AlphaFirstCard'), false, `${label}: must not substitute AlphaFirstCard in payload`);
+      assert.equal(serialized.includes('CARD-ALPHA'), false, `${label}: must not substitute CARD-ALPHA in payload`);
+    };
+
+    // 1. Single-token unknown focalEntity and cartridge-style NUID
+    for (const focalEntity of ['no_such_symbol_xyz', 'ODIN-TEC-SYM_KERNEL_SCHED_SCHEDULE_6_292']) {
+      for (const [label, tool, args] of [
+        ['muninn context', 'odin_muninn', { action: 'context', focalEntity }],
+        ['norn plan', 'odin_norn', { action: 'plan', focalEntity }],
+        ['valkyrie branch', 'odin_valkyrie', { action: 'branch', focalEntity }],
+        ['valkyrie tournament', 'odin_valkyrie', { action: 'tournament', focalEntity, background: false }],
+      ]) {
+        const res = await callTool(mcp, nextId++, tool, args);
+        assertNotSubstituted(res, `${label} (${focalEntity})`, focalEntity);
+      }
+    }
+
+    // 2. Missing single-token focalEntity paired with a matching query on odin_muninn
+    {
+      const res = await callTool(mcp, nextId++, 'odin_muninn', {
+        action: 'context',
+        focalEntity: 'no_such_symbol_xyz',
+        query: 'AlphaFirstCard',
+      });
+      assertNotSubstituted(res, 'muninn context (missing focal + matching query)', 'no_such_symbol_xyz');
+    }
+
+    // 3. Multi-word question focalEntity on odin_muninn
+    {
+      const hitRes = await callTool(mcp, nextId++, 'odin_muninn', {
+        action: 'context',
+        focalEntity: 'Tell me about BetaSecondCard',
+      });
+      assert.notEqual(hitRes.result?.isError, true, 'matching multi-word question should succeed');
+      assert.equal(hitRes.result?.structuredContent?.ok, true);
+      const hitText = hitRes.result?.content?.[0]?.text ?? '';
+      assert.ok(hitText.includes('BetaSecondCard'), 'matching multi-word question should return BetaSecondCard');
+
+      const missRes = await callTool(mcp, nextId++, 'odin_muninn', {
+        action: 'context',
+        focalEntity: 'where is completely_missing_zz99',
+      });
+      const missText = missRes.result?.content?.[0]?.text ?? '';
+      const missSc = missRes.result?.structuredContent ?? {};
+      assert.equal(missSc.matchCount ?? 0, 0, 'non-matching multi-word question must return 0 matches');
+      assert.equal((missSc.nodes ?? []).length, 0, 'non-matching multi-word question must return 0 nodes');
+      assert.ok(missText.includes('completely_missing_zz99'), 'empty/gap packet should mention query');
+      assert.equal(missText.includes('AlphaFirstCard'), false, 'non-matching question must not substitute AlphaFirstCard');
+      assert.equal(missText.includes('CARD-ALPHA'), false, 'non-matching question must not substitute CARD-ALPHA');
+    }
+
+    // 4. Sealed single-word card under non-creator must return opaque not_found_or_inaccessible
+    for (const [label, tool, args] of [
+      ['muninn context sealed', 'odin_muninn', { action: 'context', focalEntity: 'SealedSolo', asObserver: 'player:auditor', asRole: 'player' }],
+      ['norn plan sealed', 'odin_norn', { action: 'plan', focalEntity: 'SealedSolo', asObserver: 'player:auditor', asRole: 'player' }],
+      ['valkyrie branch sealed', 'odin_valkyrie', { action: 'branch', focalEntity: 'SealedSolo', asObserver: 'player:auditor', asRole: 'player' }],
+    ]) {
+      const res = await callTool(mcp, nextId++, tool, args);
+      assertNotSubstituted(res, label, 'SealedSolo');
+      const fullJson = JSON.stringify(res.result ?? {});
+      assert.equal(fullJson.includes('TOP_SECRET_CANARY_LKI053'), false, `${label}: must not leak sealed canary`);
+    }
+
+    // 5. Ambiguous ref fails closed with ambiguous_ref (2 candidates)
+    for (const [label, tool, args] of [
+      ['muninn context ambig', 'odin_muninn', { action: 'context', focalEntity: 'AmbigDup' }],
+      ['norn plan ambig', 'odin_norn', { action: 'plan', focalEntity: 'AmbigDup' }],
+      ['valkyrie branch ambig', 'odin_valkyrie', { action: 'branch', focalEntity: 'AmbigDup' }],
+      ['valkyrie tournament ambig', 'odin_valkyrie', { action: 'tournament', focalEntity: 'AmbigDup', background: false }],
+    ]) {
+      const res = await callTool(mcp, nextId++, tool, args);
+      assert.equal(res.result?.isError, true, `${label}: expected isError=true`);
+      assert.equal(res.result?.structuredContent?.error, 'ambiguous_ref', `${label}: expected ambiguous_ref`);
+      assert.equal(res.result?.structuredContent?.candidates?.length, 2, `${label}: expected 2 candidates`);
+    }
+
+    // 6. Omitted focalEntity still uses default focal
+    {
+      const mRes = await callTool(mcp, nextId++, 'odin_muninn', { action: 'context' });
+      assert.notEqual(mRes.result?.isError, true);
+      assert.equal(mRes.result?.structuredContent?.ok, true);
+      assert.ok((mRes.result?.structuredContent?.nodes ?? []).length >= 1, 'muninn context without focal should select default focal');
+
+      const nRes = await callTool(mcp, nextId++, 'odin_norn', { action: 'plan' });
+      assert.notEqual(nRes.result?.isError, true);
+      assert.equal(nRes.result?.structuredContent?.ok, true);
+      assert.notEqual(nRes.result?.structuredContent?.focalNuid, 'ODIN-RUNE-ROOT-FE-SYD');
+
+      const vRes = await callTool(mcp, nextId++, 'odin_valkyrie', { action: 'branch' });
+      assert.notEqual(vRes.result?.isError, true);
+      assert.equal(vRes.result?.structuredContent?.ok, true);
+    }
+  } finally {
+    cleanup(tmpDir, session);
+  }
+});
