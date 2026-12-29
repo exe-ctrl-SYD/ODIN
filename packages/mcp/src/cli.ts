@@ -258,24 +258,40 @@ async function main(): Promise<void> {
   }
 
   // Boot isolated single-writer 96 MB headless session with stage-only Nótt idle sleep
+  const bootStartMs = performance.now();
   const rawIdleMs = process.env.ODIN_IDLE_SLEEP_MS;
   const idleAfterMs = rawIdleMs !== undefined ? Number(rawIdleMs) : DEFAULT_IDLE_SLEEP_MS;
   const rawRepeatMs = process.env.ODIN_IDLE_REPEAT_MS;
   const repeatIntervalMs = rawRepeatMs !== undefined ? Number(rawRepeatMs) : DEFAULT_IDLE_REPEAT_MS;
   const rawMaxCycles = process.env.ODIN_IDLE_MAX_CYCLES;
   const maxCyclesPerIdle = rawMaxCycles !== undefined ? Number(rawMaxCycles) : DEFAULT_IDLE_MAX_CYCLES;
-  const session = createHeadlessOdinSession({
-    ...(parsed.dataRootDir ? { dataRootDir: parsed.dataRootDir } : {}),
-    ...(parsed.workspaceId ? { workspaceId: parsed.workspaceId } : {}),
-    security: parsed.securityOverrides,
-    idleSleep: {
-      enabled: !effectiveSec.readOnly && Number.isFinite(idleAfterMs) && idleAfterMs > 0,
-      ...(Number.isFinite(idleAfterMs) && idleAfterMs > 0 ? { idleAfterMs } : {}),
-      ...(Number.isFinite(repeatIntervalMs) && repeatIntervalMs > 0 ? { repeatIntervalMs } : {}),
-      ...(Number.isFinite(maxCyclesPerIdle) && maxCyclesPerIdle > 0 ? { maxCyclesPerIdle } : {}),
-    },
-  });
-  const mcpServer = createOdinMcpServer(session);
+  let session;
+  let mcpServer;
+  try {
+    session = createHeadlessOdinSession({
+      ...(parsed.dataRootDir ? { dataRootDir: parsed.dataRootDir } : {}),
+      ...(parsed.workspaceId ? { workspaceId: parsed.workspaceId } : {}),
+      security: parsed.securityOverrides,
+      idleSleep: {
+        enabled: !effectiveSec.readOnly && Number.isFinite(idleAfterMs) && idleAfterMs > 0,
+        ...(Number.isFinite(idleAfterMs) && idleAfterMs > 0 ? { idleAfterMs } : {}),
+        ...(Number.isFinite(repeatIntervalMs) && repeatIntervalMs > 0 ? { repeatIntervalMs } : {}),
+        ...(Number.isFinite(maxCyclesPerIdle) && maxCyclesPerIdle > 0 ? { maxCyclesPerIdle } : {}),
+      },
+    });
+    mcpServer = createOdinMcpServer(session);
+  } catch (err) {
+    const failMs = Math.round(performance.now() - bootStartMs);
+    const detail = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[odin-mcp] startup failed after ${failMs}ms — ODIN is not ready: ${detail}\n`);
+    process.exit(1);
+    return;
+  }
+
+  const bootMs = Math.round(performance.now() - bootStartMs);
+  process.stderr.write(
+    `[odin-mcp] ready in ${bootMs}ms (workspace=${session.getActiveWorkspaceId()}, profile=${effectiveSec.profile}, readOnly=${effectiveSec.readOnly})\n`,
+  );
 
   const shutdown = (): void => {
     mcpServer.close();
@@ -293,4 +309,8 @@ async function main(): Promise<void> {
   mcpServer.attachStdio({ onClose: shutdown });
 }
 
-void main();
+main().catch((err) => {
+  const detail = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`[odin-mcp] fatal startup error — ODIN is not ready: ${detail}\n`);
+  process.exit(1);
+});
