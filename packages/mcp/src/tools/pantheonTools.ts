@@ -4422,16 +4422,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const bulkActive = Boolean(session.isBulkIngestActive?.());
           const skipPerCallScans = explicitDeferSave || bulkActive;
           const coldCount = session.getHelheimPager?.().getColdCardCount?.() ?? 0;
+          const vorPager = session.getHelheimPager?.();
+          const vorIdx = session.nextVorIngestIndex
+            ? session.nextVorIngestIndex()
+            : world.cards.size + coldCount + world.changes.length;
           const vorOut = extractSingleFileWithVor({
             relPath: ingestSourceTitle,
             sourceText: prose,
-            indexOffset: world.cards.size + coldCount + world.changes.length,
+            indexOffset: vorIdx,
           });
           const createdNuids: string[] = [];
           const emittedArrows: string[] = [];
           const existingLinkKeys = bulkActive ? session.getBulkLinkKeys?.() : undefined;
           for (const card of vorOut.cards) {
-            if (!world.cards.has(card.nuid)) {
+            if (!world.cards.has(card.nuid) && !vorPager?.hasColdStub?.(card.nuid)) {
               engine.commands.card.create({ worldId, actor, batchId, card });
               if (bulkActive) session.noteBulkCardCreated?.(card);
               createdNuids.push(card.nuid);

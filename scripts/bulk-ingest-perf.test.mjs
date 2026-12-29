@@ -752,6 +752,8 @@ test('PR5_9 #1: incremental semantic index updates only touched cards without cl
 
 test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold storage and stay under 96 MB heap cap', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-real1200-'));
+  const parityPagedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-real40-paged-'));
+  const parityHotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-real40-hot-'));
   try {
     const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
     const mcp = createOdinMcpServer(session);
@@ -782,9 +784,115 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
     const coldCount = session.getHelheimPager().getColdCardCount();
     assert.ok(coldCount > 0, `Expected cold cards > 0 during realistic 1,200-file bulk ingest, got ${coldCount}`);
     assert.ok(peakHeapMb < 92, `Expected peak heapUsed < 92 MB, got ${peakHeapMb.toFixed(1)} MB`);
+
+    // 1. Journal stays contiguous across disk spilling
+    const jv = session.getEngine().journal.verify('default');
+    assert.equal(jv.valid, true, `Expected contiguous journal, got: ${jv.error}`);
+    assert.ok(jv.count >= 31200, `Expected >= 31200 journal events, got ${jv.count}`);
+
+    // 2. Archived changes exist if world.changes was trimmed during bulk
+    const archivePath = path.join(session.getWorkspacePaths().dir, 'odin-changes.archive.jsonl');
+    assert.ok(fs.existsSync(archivePath), 'Expected odin-changes.archive.jsonl when bulk trims world.changes');
+    assert.ok(fs.statSync(archivePath).size > 0, 'Expected non-empty odin-changes.archive.jsonl');
+
+    const vaultPath = session.getWorkspacePaths().vaultPath;
     session.close();
+
+    // 3. Reopen in a fresh 96 MB subprocess and verify zero lost cards, zero duplicate NUIDs, and spot-checks
+    const storeUrl = new URL('../packages/core-store-json/dist/index.js', import.meta.url).href;
+    const mcpUrl = new URL('../packages/mcp/dist/index.js', import.meta.url).href;
+    const verifyScript = `
+      import assert from 'node:assert/strict';
+      import { loadWorldVaultFromDisk } from ${JSON.stringify(storeUrl)};
+      import { createHeadlessOdinSession } from ${JSON.stringify(mcpUrl)};
+
+      const vaultPath = ${JSON.stringify(vaultPath)};
+      const dataRootDir = ${JSON.stringify(tmpDir)};
+      {
+        const v = loadWorldVaultFromDisk(vaultPath);
+        assert.ok(v && Array.isArray(v.cards), 'Vault must load');
+        const nuids = new Set();
+        const fnTitles = new Set();
+        const depTitles = new Map();
+        for (const c of v.cards) {
+          assert.ok(c?.nuid, 'Every card must have a nuid');
+          assert.equal(nuids.has(c.nuid), false, 'Duplicate NUID detected: ' + c.nuid);
+          nuids.add(c.nuid);
+          if (/^fn_\\d+_\\d+$/.test(c.title)) {
+            fnTitles.add(c.title);
+          } else if (/^\\.\\/dep_\\d+$/.test(c.title)) {
+            depTitles.set(c.title, (depTitles.get(c.title) ?? 0) + 1);
+          }
+        }
+        assert.equal(fnTitles.size, 31200, 'Expected all 31,200 functions to survive reopen, got ' + fnTitles.size);
+        for (let i = 0; i < 1200; i += 1) {
+          for (let j = 0; j < 26; j += 1) {
+            const expected = 'fn_' + i + '_' + j;
+            if (!fnTitles.has(expected)) assert.fail('Missing function card: ' + expected);
+          }
+        }
+        assert.equal(depTitles.size, 40, 'Expected all 40 shared dep cards, got ' + depTitles.size);
+        for (const [dep, cnt] of depTitles) {
+          assert.equal(cnt, 1, 'Expected single dep card for ' + dep + ', got ' + cnt);
+        }
+      }
+      const reopened = createHeadlessOdinSession({ dataRootDir });
+      try {
+        for (const t of ['fn_0_0', 'fn_599_13', 'fn_1199_25']) {
+          const hit = reopened.findVisibleCardByRef(t, 'creator', 'creator');
+          assert.ok(hit, 'Spot-check card missing on reopen: ' + t);
+          assert.equal(hit.title, t, 'Spot-check title mismatch for ' + t + ': got ' + hit.title);
+          assert.notEqual(hit.sig, 'DOC', 'Spot-check resolved to DOC card instead of function: ' + t);
+        }
+      } finally {
+        reopened.close();
+      }
+    `;
+    execFileSync(
+      process.execPath,
+      ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', verifyScript],
+      { cwd: REPO_ROOT, stdio: 'pipe' },
+    );
+
+    // 4. Paged vs non-paged exact card-set parity (40 realistic files)
+    const runParity = async (dir, bulkMaxHotCards) => {
+      const s = createHeadlessOdinSession({ dataRootDir: dir, bulkMaxHotCards });
+      const m = createOdinMcpServer(s);
+      await callTool(m, 1, 'odin_yggdrasil', { action: 'bulk_begin' });
+      for (let i = 0; i < 40; i += 1) {
+        const lines = [`import { dep_${i} } from './dep_${i % 10}';`];
+        for (let j = 0; j < 26; j += 1) {
+          lines.push(`export function fn_${i}_${j}(arg_${j}: string): string { return "val_${i}_${j}_" + arg_${j}; }`);
+        }
+        const res = await callTool(m, i + 2, 'odin_yggdrasil', {
+          action: 'ingest',
+          title: `src/parity_mod_${i}.ts`,
+          prose: lines.join('\n'),
+          contentMode: 'code',
+        });
+        assert.equal(res.error, undefined);
+      }
+      await callTool(m, 999, 'odin_yggdrasil', { action: 'bulk_end' });
+      const cold = s.getHelheimPager().getColdCardCount();
+      const jCheck = s.getEngine().journal.verify('default');
+      assert.equal(jCheck.valid, true, `Parity journal failed: ${jCheck.error}`);
+      const vp = s.getWorkspacePaths().vaultPath;
+      s.close();
+      return { cold, vp };
+    };
+    const paged = await runParity(parityPagedDir, 250);
+    const hot = await runParity(parityHotDir, 10000);
+    assert.ok(paged.cold > 0, `Expected paged parity run to evict cold cards, got ${paged.cold}`);
+    assert.equal(hot.cold, 0, `Expected hot parity run to keep 0 cold cards, got ${hot.cold}`);
+    const sigList = (vp) =>
+      loadWorldVaultFromDisk(vp)
+        .cards.map((c) => `${c.title}\0${c.sig}`)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    assert.deepEqual(sigList(paged.vp), sigList(hot.vp), 'Paged and non-paged vaults must contain identical card sets');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(parityPagedDir, { recursive: true, force: true });
+    fs.rmSync(parityHotDir, { recursive: true, force: true });
   }
 });
 

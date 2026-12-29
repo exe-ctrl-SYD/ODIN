@@ -227,3 +227,75 @@ test('VorCLI #6: odin_yggdrasil(ingest) routes supported code files to Vör, war
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test('VorCLI #7: odin_yggdrasil(ingest) routes .py, .go, and .c files to Vör and emits expected symbols', async () => {
+  const tmpData = makeTempDir('odin-vor-mcp-langs-');
+  const session = mcpPkg.createHeadlessOdinSession({ dataRootDir: tmpData });
+  const mcp = mcpPkg.createOdinMcpServer(session);
+  try {
+    const pyRes = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'pkg/worker.py',
+          prose: 'import os\nclass JobRunner(BaseRunner):\n    pass\ndef start_jobs():\n    return 1\n',
+        },
+      },
+    });
+    const pyBody = pyRes.result.structuredContent;
+    assert.equal(pyBody.routedToVor, true);
+    assert.equal(pyBody.codeMeta?.language, 'python');
+    const pyCards = Array.from(session.getWorld().cards.values()).filter((c) => !c.deleted);
+    assert.ok(pyCards.some((c) => c.title === 'JobRunner'));
+    assert.ok(pyCards.some((c) => c.title === 'start_jobs'));
+    assert.ok(pyCards.some((c) => c.title === 'BaseRunner'));
+
+    const goRes = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'cmd/server.go',
+          prose: 'package main\nimport "fmt"\ntype Server struct {\n    Port int\n}\nfunc StartServer() {\n    fmt.Println("hi")\n}\n',
+        },
+      },
+    });
+    const goBody = goRes.result.structuredContent;
+    assert.equal(goBody.routedToVor, true);
+    assert.equal(goBody.codeMeta?.language, 'go');
+    const goCards = Array.from(session.getWorld().cards.values()).filter((c) => !c.deleted);
+    assert.ok(goCards.some((c) => c.title === 'Server'));
+    assert.ok(goCards.some((c) => c.title === 'StartServer'));
+
+    const cRes = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'kernel/alloc.c',
+          prose: '#include "alloc.h"\nint alloc_page(int order) {\n    return order + 1;\n}\n',
+        },
+      },
+    });
+    const cBody = cRes.result.structuredContent;
+    assert.equal(cBody.routedToVor, true);
+    assert.equal(cBody.codeMeta?.language, 'c');
+    const cCards = Array.from(session.getWorld().cards.values()).filter((c) => !c.deleted);
+    assert.ok(cCards.some((c) => c.title === 'alloc_page'));
+    assert.ok(cCards.some((c) => c.title === 'alloc.h'));
+  } finally {
+    session.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+

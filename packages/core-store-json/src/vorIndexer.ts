@@ -35,6 +35,7 @@ export interface AstSymbolRecord {
   readonly signature?: string;
   readonly constTableSummary?: string;
   readonly membersPreview?: string;
+  readonly bases?: readonly string[];
 }
 
 export interface AstImportRecord {
@@ -1235,7 +1236,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
 
 const tsJsExtractor: VorLanguageExtractor = {
   id: 'ts-js',
-  extensions: ['.ts', '.tsx', '.js', '.mjs', '.cjs'],
+  extensions: ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'],
   extractFile: extractTsJsFileAst,
   resolveImport(fromRelPath, specifier, fileNuidByPath, ctx) {
     return resolveImportTargetPath(fromRelPath, specifier, fileNuidByPath, ctx.workspacePkgs);
@@ -1258,7 +1259,7 @@ export function getVorLanguageExtractor(relPath: string): VorLanguageExtractor {
 
 /**
  * Dispatches single-pass extraction through the VorLanguageExtractor registry
- * (TS/JS, Python `.py`, Go `.go`).
+ * (TS/JS, Python `.py`, Go `.go`, C/H `.c`/`.h`).
  */
 export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
@@ -1268,7 +1269,10 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
  * Returns true if the given file path uses a source extension supported by Vör.
  */
 export function isVorSupportedSourcePath(filePath: string): boolean {
-  return /\.(?:[cm]?[jt]sx?)$/i.test(String(filePath ?? '').trim());
+  const normPath = normalizeRelPath(String(filePath ?? '').trim());
+  const dot = normPath.lastIndexOf('.');
+  if (dot === -1) return false;
+  return EXTRACTOR_REGISTRY.has(toAsciiLower(normPath.slice(dot)));
 }
 
 function detectVorLanguageName(relPath: string): string {
@@ -1277,6 +1281,7 @@ function detectVorLanguageName(relPath: string): string {
   if (/\.(?:[cm]?jsx?)$/i.test(lower)) return 'javascript';
   if (/\.py$/i.test(lower)) return 'python';
   if (/\.go$/i.test(lower)) return 'go';
+  if (/\.[ch]$/i.test(lower)) return 'c';
   return getVorLanguageExtractor(relPath).id;
 }
 
@@ -1379,7 +1384,7 @@ export function extractSingleFileWithVor(options: {
     cards.push({
       id: symNuid,
       nuid: symNuid,
-      title: `${sym.name} (${relPath}:${sym.startLine})`,
+      title: sym.name,
       type: 'TEC',
       sig: 'TEC',
       tags: [
@@ -1490,6 +1495,64 @@ export function extractSingleFileWithVor(options: {
       axis: 'compositional',
       weightMilli: 750,
     });
+  }
+
+  const seenBaseName = new Set<string>();
+  const baseNuidByName = new Map<string, string>();
+  let isaSeq = 0;
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    const symNuid = localSymNuid.get(sym.name);
+    if (!symNuid || !Array.isArray(sym.bases) || sym.bases.length === 0) continue;
+    for (const rawBase of sym.bases) {
+      const baseName = rawBase.trim();
+      if (!baseName || baseName === sym.name) continue;
+      let baseNuid = localSymNuid.get(baseName) ?? baseNuidByName.get(baseName);
+      if (!baseNuid) {
+        baseNuid = `ODIN-TEC-BASE_${scopePrefix}${slugToken(baseName)}`;
+        baseNuidByName.set(baseName, baseNuid);
+        if (!seenBaseName.has(baseName)) {
+          seenBaseName.add(baseName);
+          cards.push({
+            id: baseNuid,
+            nuid: baseNuid,
+            title: baseName,
+            type: 'TEC',
+            sig: 'TEC',
+            tags: [
+              'ast-ear',
+              'code-symbol',
+              'code-base',
+              ...(scopeTag ? [scopeTag] : []),
+              ...(boxTag ? [boxTag] : []),
+            ],
+            content: `Base class or trait "${baseName}" inherited in ${relPath}.`,
+            fields: {
+              symbol_name: baseName,
+              referenced_by: relPath,
+              ...(rawScope ? { repo_scope: rawScope } : {}),
+              ...(rawBox ? { service_box: rawBox } : {}),
+            },
+            boundary: {
+              state: 'open',
+              ...defaultPermsForBoundaryState('open'),
+              clearance: 'public',
+              summaryDigest: `Base ${baseName}`.slice(0, 220),
+            },
+            version: 1,
+          });
+        }
+      }
+      links.push({
+        id: `${linkPrefix}ast-isa-${idx}-${isaSeq++}`,
+        sourceNuid: symNuid,
+        targetNuid: baseNuid,
+        relationshipType: 'is_a',
+        direction: 'forward',
+        axis: 'taxonomic',
+        weightMilli: 850,
+      });
+    }
   }
 
   attachPantheonOrganAliases(cards);

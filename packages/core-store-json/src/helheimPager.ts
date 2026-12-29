@@ -48,6 +48,8 @@ export interface HelheimStatus {
 export class HelheimPager {
   public readonly pageFilePath: string;
   private readonly stubs = new Map<string, HelheimColdStub>();
+  private readonly coldNuidByTitleKey = new Map<string, string>();
+  private maxFallbackSeq = 0;
   private writeByteCursor = 0;
 
   public constructor(pageFilePath: string) {
@@ -55,6 +57,47 @@ export class HelheimPager {
     fs.mkdirSync(path.dirname(this.pageFilePath), { recursive: true });
     if (fs.existsSync(this.pageFilePath)) {
       this.writeByteCursor = fs.statSync(this.pageFilePath).size;
+    }
+  }
+
+  private normalizeTitleKey(raw: string): string {
+    const trimmed = String(raw ?? '').trim();
+    let out = '';
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const code = trimmed.charCodeAt(i);
+      out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : trimmed[i];
+    }
+    return out;
+  }
+
+  private stubTitleKeys(stub: HelheimColdStub): string[] {
+    const keys: string[] = [];
+    const k1 = this.normalizeTitleKey(stub.title);
+    if (k1) keys.push(k1);
+    const k2 = this.normalizeTitleKey(stub.title.replace(/\\/g, '/').replace(/^\.\//, ''));
+    if (k2 && k2 !== k1) keys.push(k2);
+    if (stub.titleFold && stub.titleFold !== k1 && stub.titleFold !== k2) {
+      keys.push(stub.titleFold);
+    }
+    return keys;
+  }
+
+  private recordColdStubIndex(stub: HelheimColdStub): void {
+    const m = /-N(\d+)-/.exec(stub.nuid);
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10);
+      if (parsed > this.maxFallbackSeq) this.maxFallbackSeq = parsed;
+    }
+    for (const k of this.stubTitleKeys(stub)) {
+      this.coldNuidByTitleKey.set(k, stub.nuid);
+    }
+  }
+
+  private removeColdStubIndex(stub: HelheimColdStub): void {
+    for (const k of this.stubTitleKeys(stub)) {
+      if (this.coldNuidByTitleKey.get(k) === stub.nuid) {
+        this.coldNuidByTitleKey.delete(k);
+      }
     }
   }
 
@@ -148,7 +191,9 @@ export class HelheimPager {
         if (l.sourceNuid !== row.card.nuid) neighbors.add(l.sourceNuid);
         if (l.targetNuid !== row.card.nuid) neighbors.add(l.targetNuid);
       }
-      this.stubs.set(row.card.nuid, {
+      const prevStub = this.stubs.get(row.card.nuid);
+      if (prevStub) this.removeColdStubIndex(prevStub);
+      const nextStub: HelheimColdStub = {
         nuid: row.card.nuid,
         title: row.card.title,
         titleFold: foldEntityName(row.card.title),
@@ -157,7 +202,9 @@ export class HelheimPager {
         neighborNuids: Array.from(neighbors).sort(compareCodeUnit),
         byteOffset: offset,
         byteLength: lineBuf.byteLength,
-      });
+      };
+      this.stubs.set(row.card.nuid, nextStub);
+      this.recordColdStubIndex(nextStub);
     }
 
     fs.appendFileSync(this.pageFilePath, Buffer.concat(chunks));
@@ -179,8 +226,9 @@ export class HelheimPager {
 
   public pruneStubsForHotCards(hotCards: ReadonlyMap<string, unknown>): number {
     let removed = 0;
-    for (const nuid of this.stubs.keys()) {
+    for (const [nuid, stub] of this.stubs.entries()) {
       if (hotCards.has(nuid)) {
+        this.removeColdStubIndex(stub);
         this.stubs.delete(nuid);
         removed += 1;
       }
@@ -263,13 +311,16 @@ export class HelheimPager {
         }
         for (const lnk of parsed.links ?? []) {
           if (existingLinkIds.has(lnk.id)) continue;
-          // Restore link when both endpoints are now present in hot world
-          if (world.cards.has(lnk.sourceNuid) && world.cards.has(lnk.targetNuid)) {
+          // Restore link when both endpoints are known (hot or still in cold stubs)
+          const srcKnown = world.cards.has(lnk.sourceNuid) || this.stubs.has(lnk.sourceNuid);
+          const dstKnown = world.cards.has(lnk.targetNuid) || this.stubs.has(lnk.targetNuid);
+          if (srcKnown && dstKnown) {
             world.links.push(lnk);
             existingLinkIds.add(lnk.id);
             restoredLinkCount += 1;
           }
         }
+        this.removeColdStubIndex(stub);
         this.stubs.delete(nuid);
       }
     } finally {
@@ -283,12 +334,45 @@ export class HelheimPager {
     return this.stubs.size;
   }
 
+  public hasColdStub(nuid: string): boolean {
+    return this.stubs.has(nuid);
+  }
+
+  public getColdStubNuids(): IterableIterator<string> {
+    return this.stubs.keys();
+  }
+
+  public getMaxFallbackNuidSeq(): number {
+    return this.maxFallbackSeq;
+  }
+
+  public findColdNuidByTitle(ref: string): string | undefined {
+    const k1 = this.normalizeTitleKey(ref);
+    if (k1) {
+      const hit1 = this.coldNuidByTitleKey.get(k1);
+      if (hit1) return hit1;
+    }
+    const k2 = this.normalizeTitleKey(String(ref ?? '').replace(/\\/g, '/').replace(/^\.\//, ''));
+    if (k2 && k2 !== k1) {
+      const hit2 = this.coldNuidByTitleKey.get(k2);
+      if (hit2) return hit2;
+    }
+    const k3 = foldEntityName(ref);
+    if (k3 && k3 !== k1 && k3 !== k2) {
+      const hit3 = this.coldNuidByTitleKey.get(k3);
+      if (hit3) return hit3;
+    }
+    return undefined;
+  }
+
   /**
    * Re-indexes byte-offset stubs from an existing cold JSONL file using bounded 64 KB
    * Buffer chunks (safe for 96 MB heap and multi-byte UTF-8 / CRLF). Latest row wins.
    */
   public hydrateStubsFromDisk(hotNuids?: ReadonlySet<string>): number {
     this.stubs.clear();
+    this.coldNuidByTitleKey.clear();
+    this.maxFallbackSeq = 0;
     if (!fs.existsSync(this.pageFilePath)) {
       this.writeByteCursor = 0;
       return 0;
@@ -319,7 +403,9 @@ export class HelheimPager {
           if (lnk.sourceNuid === card.nuid && lnk.targetNuid !== card.nuid) neighbors.add(lnk.targetNuid);
           if (lnk.targetNuid === card.nuid && lnk.sourceNuid !== card.nuid) neighbors.add(lnk.sourceNuid);
         }
-        this.stubs.set(card.nuid, {
+        const prevStub = this.stubs.get(card.nuid);
+        if (prevStub) this.removeColdStubIndex(prevStub);
+        const nextStub: HelheimColdStub = {
           nuid: card.nuid,
           title: card.title,
           titleFold: foldEntityName(card.title),
@@ -328,7 +414,9 @@ export class HelheimPager {
           neighborNuids: Array.from(neighbors).sort(compareCodeUnit),
           byteOffset,
           byteLength,
-        });
+        };
+        this.stubs.set(card.nuid, nextStub);
+        this.recordColdStubIndex(nextStub);
       } catch {
         // skip corrupt trailing/partial JSONL row
       }

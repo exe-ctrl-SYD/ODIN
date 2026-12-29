@@ -11,6 +11,7 @@ import {
   MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
+  SpillingJournalStore,
   compileSealShardedRom,
   createMountedCartridgeIndex,
   loadNarratorReadingSidecar,
@@ -35,7 +36,6 @@ import {
 import {
   ALCHEMICAL_MARKS,
   EchoStateReservoir,
-  InMemoryJournalStore,
   MetacognitiveRspEngine,
   NarratorReadingStore,
   SituationalCortex,
@@ -169,6 +169,7 @@ export interface OdinMcpSession {
   isBulkIngestActive?(): boolean;
   noteBulkCardCreated?(card: CoreCardRecord): void;
   getBulkLinkKeys?(): Set<string> | undefined;
+  nextVorIngestIndex?(): number;
   stepTaskCard?(taskNuidOrRef: string | null, observer: string, role: ObserverRole): Promise<Record<string, unknown>>;
   touchActivity?(): void;
   getIdleSleepStatus?(): IdleSleepStatus;
@@ -196,6 +197,7 @@ export interface CreateHeadlessOdinSessionOptions {
   security?: Partial<McpSecurityConfig>;
   skipLockfile?: boolean;
   idleSleep?: IdleSleepOptions;
+  bulkMaxHotCards?: number;
 }
 
 const VALID_AXES = new Set<ContainmentAxis>([
@@ -258,7 +260,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       : acquireWorkspaceLockfile(wsPaths.dir);
 
   let store = createInMemoryStore();
-  let journal = new InMemoryJournalStore();
+  let journal = new SpillingJournalStore(path.join(wsPaths.dir, 'odin-journal.spill.jsonl'), {
+    writable: !security.readOnly,
+    autoSpillThreshold: 512,
+    keepHotOnSpill: 64,
+  });
   let engine = createEngine({ store, journal });
   let blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
   const semanticIndex = new GeriFrekiIndex();
@@ -314,6 +320,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   );
 
   let nuidSeq = 1;
+  let vorIngestSeq = 0;
   let lexiconHydrated = false;
   let lastLexiconSaveHash = '';
   let lastCortexSaveHash = '';
@@ -489,6 +496,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     semanticIndexSeeded = false;
+    lastSemanticShadowEnabled = null;
     lastSemanticChangeIdx = 0;
     spilledBodySigByNuid.clear();
     bulkTitleCache = null;
@@ -516,7 +524,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     };
 
     store = createInMemoryStore();
-    journal = new InMemoryJournalStore();
+    journal = new SpillingJournalStore(path.join(wsPaths.dir, 'odin-journal.spill.jsonl'), {
+      writable: !security.readOnly,
+      autoSpillThreshold: 512,
+      keepHotOnSpill: 64,
+    });
     engine = createEngine({ store, journal });
     blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
     beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
@@ -629,10 +641,21 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
     ensureRootAnchor(world);
     colanderPager.hydrateStubsFromDisk(new Set(world.cards.keys()));
-    nuidSeq = world.cards.size + 1;
+    nuidSeq = Math.max(
+      world.cards.size + colanderPager.getColdCardCount() + 1,
+      colanderPager.getMaxFallbackNuidSeq() + 1,
+    );
+    vorIngestSeq = world.cards.size + colanderPager.getColdCardCount();
     lastPersistedLinkCount = world.links.length;
     lastPersistedChangeIdx = world.changes.length;
-    reindexSemantics();
+    if (world.cards.size > 4000) {
+      semanticIndexSeeded = false;
+      lastSemanticLexiconHydrated = false;
+      lastSemanticShadowEnabled = null;
+      lastSemanticChangeIdx = 0;
+    } else {
+      reindexSemantics();
+    }
     return manifest;
   }
 
@@ -640,7 +663,34 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let lastPersistedChangeIdx = 0;
   loadWorkspaceDiskState(activeWorkspaceId);
 
-  const BULK_MAX_HOT_CARDS = 250;
+  const BULK_MAX_HOT_CARDS = Math.max(16, Math.trunc(options.bulkMaxHotCards ?? 250));
+
+  function archiveAndTrimPersistedChanges(world: ReturnType<typeof engine.store.getWorld>): void {
+    if (security.readOnly || bulkIngestDepth <= 0 || world.changes.length <= 128) return;
+    const persistableCount = Math.min(lastPersistedChangeIdx, world.changes.length - 64);
+    if (persistableCount <= 0) return;
+    const archivePath = path.join(wsPaths.dir, 'odin-changes.archive.jsonl');
+    fs.mkdirSync(wsPaths.dir, { recursive: true });
+    const lines: string[] = [];
+    for (let i = 0; i < persistableCount; i += 1) {
+      lines.push(`${JSON.stringify(world.changes[i])}\n`);
+      if (lines.length >= 64) {
+        fs.appendFileSync(archivePath, lines.join(''), 'utf8');
+        lines.length = 0;
+      }
+    }
+    if (lines.length > 0) {
+      fs.appendFileSync(archivePath, lines.join(''), 'utf8');
+    }
+    world.changes.splice(0, persistableCount);
+    lastPersistedChangeIdx = Math.max(0, lastPersistedChangeIdx - persistableCount);
+    if (lastSemanticChangeIdx < persistableCount) {
+      semanticIndexSeeded = false;
+      lastSemanticChangeIdx = 0;
+    } else {
+      lastSemanticChangeIdx -= persistableCount;
+    }
+  }
 
   function evictColdCardsDuringBulk(world: ReturnType<typeof engine.store.getWorld>): void {
     colanderPager.pruneStubsForHotCards(world.cards);
@@ -657,7 +707,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     for (const nuid of spilledBodySigByNuid.keys()) {
       if (!world.cards.has(nuid)) spilledBodySigByNuid.delete(nuid);
     }
-    journal.pruneWorldEvents('default', 32);
+    journal.spillToDisk('default', 64);
   }
 
   function flushVaultToDisk(options: { readonly intermediate: boolean }): void {
@@ -688,7 +738,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           const cur = world.cards.get(cd.nuid);
           if (cur && !cur.deleted) {
             changedNuids.add(cd.nuid);
-          } else {
+          } else if (!colanderPager.hasColdStub(cd.nuid)) {
             deletedNuids.push(cd.nuid);
           }
         }
@@ -708,6 +758,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         ? world.links.slice(lastPersistedLinkCount)
         : world.links;
       saveWorldVaultToDisk(wsPaths.vaultPath, world, {
+        coldStreamer: colanderPager,
         incrementalDelta: {
           changedCards,
           deletedNuids,
@@ -716,11 +767,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         },
       });
       evictColdCardsDuringBulk(world);
-      if (world.changes.length > 64) {
-        world.changes.splice(0, world.changes.length - 32);
-      }
       lastPersistedLinkCount = world.links.length;
       lastPersistedChangeIdx = world.changes.length;
+      archiveAndTrimPersistedChanges(world);
       return;
     }
     evictColdCardsDuringBulk(world);
@@ -728,12 +777,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       coldStreamer: colanderPager,
       skipContentHash: options.intermediate || world.cards.size > 500 || colanderPager.getColdCardCount() > 0,
     });
-    if (options.intermediate && world.changes.length > 64) {
-      world.changes.splice(0, world.changes.length - 32);
-    }
     lastPersistedLinkCount = world.links.length;
     lastPersistedChangeIdx = world.changes.length;
     if (options.intermediate) {
+      archiveAndTrimPersistedChanges(world);
       return;
     }
     const cortexSnap = situationalCortex.exportSnapshot();
@@ -982,6 +1029,19 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       const normRef = toAsciiLowerKey(ref.replace(/\\/g, '/').replace(/^\.\//, ''));
       const hit = bulkTitleCache.get(normRef) ?? bulkTitleCache.get(toAsciiLowerKey(ref));
       if (hit && !hit.deleted) return world.cards.get(hit.nuid) ?? hit;
+      const coldNuid = colanderPager.hasColdStub(ref) ? ref : colanderPager.findColdNuidByTitle(ref);
+      if (coldNuid) {
+        colanderPager.pageInFromHelheim(engine, [coldNuid], {
+          worldId: 'default',
+          maxRestore: 1,
+          includeOneHopNeighbors: false,
+        });
+        const restored = world.cards.get(coldNuid);
+        if (restored && !restored.deleted) {
+          indexBulkCard(bulkTitleCache, restored);
+          return restored;
+        }
+      }
       if (!ref.includes('::')) {
         return null;
       }
@@ -1060,6 +1120,12 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   function allocateNextNuid(title: string, explicitSig?: string): string {
     const world = engine.store.getWorld('default');
     const sig = inferCardSigSafe(title, explicitSig);
+    const retired = world.settings.retiredNuids;
+    const isTaken = (id: string): boolean =>
+      world.cards.has(id) ||
+      world.nuidAliases.has(id) ||
+      colanderPager.hasColdStub(id) ||
+      (Array.isArray(retired) && retired.includes(id));
     for (let i = 0; i < ALCHEMICAL_MARKS.length; i += 1) {
       try {
         const candidate = generateUID({
@@ -1070,12 +1136,12 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           creator: 'MCP',
           allowCustomSigils: true,
         });
-        if (!world.cards.has(candidate)) return candidate;
+        if (!isTaken(candidate)) return candidate;
       } catch {
         break;
       }
     }
-    let maxExistingSeq = 0;
+    let maxExistingSeq = Math.max(0, colanderPager.getMaxFallbackNuidSeq());
     for (const existingNuid of world.cards.keys()) {
       const m = /-N(\d+)-/.exec(existingNuid);
       if (m) {
@@ -1085,7 +1151,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
     if (nuidSeq <= maxExistingSeq) nuidSeq = maxExistingSeq + 1;
     let fallback = `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
-    while (world.cards.has(fallback)) {
+    while (isTaken(fallback)) {
       fallback = `ODIN-${sig}-N${nuidSeq++}-FE-MCP`;
     }
     return fallback;
@@ -1209,6 +1275,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     isBulkIngestActive: () => bulkIngestDepth > 0,
     noteBulkCardCreated,
     getBulkLinkKeys: () => (bulkIngestDepth > 0 && bulkLinkKeys ? bulkLinkKeys : undefined),
+    nextVorIngestIndex: () => {
+      const idx = vorIngestSeq;
+      vorIngestSeq += 1;
+      return idx;
+    },
     touchActivity: () => idleScheduler?.touchActivity(),
     getIdleSleepStatus: () => idleScheduler!.getStatus(),
     runIdleSleepNow: () => idleScheduler!.runCycleNow('manual'),

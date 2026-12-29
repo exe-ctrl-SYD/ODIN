@@ -4947,6 +4947,8 @@ export {
 export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
 export { HelheimPager } from './helheimPager.js';
 export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
+export { SpillingJournalStore } from './spillingJournalStore.js';
+export type { SpillingJournalStoreOptions } from './spillingJournalStore.js';
 export {
   ROM_MAGIC,
   ROM_VERSION,
