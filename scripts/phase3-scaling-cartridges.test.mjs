@@ -430,3 +430,112 @@ test('Phase3 #4: mm-style 250-file C/H cartridge build with followIncludes stays
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('Phase3 #5: cartridge build-all --jobs N produces byte-identical output to sequential build and reports failed subsystems', () => {
+  const repo = makeTempDir('odin-p3-baset-');
+  const outSeq = makeTempDir('odin-p3-seq-');
+  const outPar = makeTempDir('odin-p3-par-');
+  const outFail = makeTempDir('odin-p3-fail-');
+  try {
+    buildFourSubsystemKernelRepo(repo);
+
+    const seqJson = execFileSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        cliPath,
+        'cartridge',
+        'build-all',
+        '--repo',
+        repo,
+        '--out-dir',
+        outSeq,
+        '--subsystems',
+        'sched,mm,fs_ext4,drivers_nvme',
+        '--follow-includes',
+        '--jobs',
+        '1',
+      ],
+      { encoding: 'utf8', cwd: rootDir },
+    );
+    const seqRes = JSON.parse(seqJson);
+    assert.equal(seqRes.ok, true);
+    assert.equal(seqRes.succeededCount, 4);
+    assert.equal(seqRes.failedCount, 0);
+
+    const parJson = execFileSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        cliPath,
+        'cartridge',
+        'build-all',
+        '--repo',
+        repo,
+        '--out-dir',
+        outPar,
+        '--subsystems',
+        'sched,mm,fs_ext4,drivers_nvme',
+        '--follow-includes',
+        '--jobs',
+        '3',
+      ],
+      { encoding: 'utf8', cwd: rootDir },
+    );
+    const parRes = JSON.parse(parJson);
+    assert.equal(parRes.ok, true);
+    assert.equal(parRes.succeededCount, 4);
+    assert.equal(parRes.failedCount, 0);
+
+    // Byte-identical comparison across all 4 subsystem folders
+    for (const sub of ['sched', 'mm', 'fs_ext4', 'drivers_nvme']) {
+      for (const file of ['cartridge-catalog.json', 'manifest.json', 'public.bin', 'guild.bin', 'secret.bin']) {
+        const a = fs.readFileSync(path.join(outSeq, sub, file));
+        const b = fs.readFileSync(path.join(outPar, sub, file));
+        assert.equal(Buffer.compare(a, b), 0, `${sub}/${file} must be byte-identical between --jobs 1 and --jobs 3`);
+      }
+    }
+
+    // Failed subsystem must be reported clearly without blocking valid siblings
+    let failExit = 0;
+    let failStdout = '';
+    try {
+      failStdout = execFileSync(
+        process.execPath,
+        [
+          '--max-old-space-size=96',
+          '--max-semi-space-size=2',
+          cliPath,
+          'cartridge',
+          'build-all',
+          '--repo',
+          repo,
+          '--out-dir',
+          outFail,
+          '--subsystems',
+          'sched,missing_subsys',
+          '--jobs',
+          '2',
+        ],
+        { encoding: 'utf8', cwd: rootDir },
+      );
+    } catch (err) {
+      failExit = err.status ?? 1;
+      failStdout = String(err.stdout ?? '');
+    }
+    assert.notEqual(failExit, 0, 'build-all with a missing subsystem must exit non-zero');
+    const failRes = JSON.parse(failStdout);
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.succeededCount, 1);
+    assert.equal(failRes.failedCount, 1);
+    assert.equal(failRes.failedSubsystems[0].subsystemId, 'missing_subsys');
+    assert.equal(fs.existsSync(path.join(outFail, 'sched', 'cartridge-catalog.json')), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outSeq, { recursive: true, force: true });
+    fs.rmSync(outPar, { recursive: true, force: true });
+    fs.rmSync(outFail, { recursive: true, force: true });
+  }
+});

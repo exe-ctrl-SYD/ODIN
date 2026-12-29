@@ -5136,6 +5136,7 @@ export {
 export {
   SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME,
   compileSubsystemCartridge,
+  discoverCartridgeSubsystemSpecs,
   loadSubsystemCartridgeCatalog,
   SubsystemCartridgeShelf,
 } from './subsystemCartridges.js';
@@ -5145,6 +5146,7 @@ export type {
   SubsystemCartridgeCatalog,
   CompileSubsystemCartridgeOptions,
   SubsystemCartridgeBuildReport,
+  SubsystemCartridgeBuildSpec,
   SubsystemCartridgeSummary,
   SubsystemCartridgeLookupHit,
   CrossCartridgeBoundaryReport,

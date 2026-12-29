@@ -90,6 +90,104 @@ export interface SubsystemCartridgeBuildReport {
   readonly heapUsedMb: number;
 }
 
+export interface SubsystemCartridgeBuildSpec {
+  readonly subsystemId: string;
+  readonly includeRoots: readonly string[];
+  readonly scope?: string;
+  readonly serviceBox?: string;
+  readonly maxFiles?: number;
+  readonly missingIncludeRoot?: string;
+}
+
+const BUILD_ALL_SKIP_DIRS = new Set([
+  'node_modules',
+  'dist',
+  '.git',
+  'ODIN' + '-sealed',
+  '.next',
+  '.turbo',
+  'coverage',
+  'target',
+  'build',
+  'out',
+  'third_party',
+  'vendor',
+  'docs',
+  'data',
+  'assets',
+  'public',
+  'static',
+  'tmp',
+  'secrets',
+  'credentials',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.pytest_cache',
+  '.mypy_cache',
+  'include',
+]);
+
+/**
+ * Discovers deterministic subsystem cartridge build specs for a repository,
+ * either from an explicit subsystem list or from top-level source directories.
+ */
+export function discoverCartridgeSubsystemSpecs(
+  repoRoot: string,
+  explicitIds?: readonly string[],
+): SubsystemCartridgeBuildSpec[] {
+  const resolvedRoot = path.resolve(repoRoot);
+  if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+    throw new Error(`Repository root does not exist or is not a directory: ${resolvedRoot}`);
+  }
+  const specs: SubsystemCartridgeBuildSpec[] = [];
+  if (explicitIds && explicitIds.length > 0) {
+    const seen = new Set<string>();
+    for (const raw of explicitIds) {
+      const id = validateSubsystemId(raw);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const directPath = path.join(resolvedRoot, id);
+      const slashRel = id.includes('_') ? id.replace(/_/g, '/') : '';
+      const slashPath = slashRel ? path.join(resolvedRoot, slashRel) : '';
+      let includeRoot = id;
+      let missingIncludeRoot: string | undefined;
+      if (fs.existsSync(directPath) && fs.statSync(directPath).isDirectory()) {
+        includeRoot = id;
+      } else if (slashRel && fs.existsSync(slashPath) && fs.statSync(slashPath).isDirectory()) {
+        includeRoot = slashRel;
+      } else {
+        missingIncludeRoot = id;
+      }
+      specs.push({
+        subsystemId: id,
+        includeRoots: [includeRoot],
+        ...(missingIncludeRoot ? { missingIncludeRoot } : {}),
+      });
+    }
+    specs.sort((a, b) => compareCodeUnit(a.subsystemId, b.subsystemId));
+    return specs;
+  }
+
+  const entries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
+  entries.sort((a, b) => compareCodeUnit(a.name, b.name));
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const name = ent.name;
+    if (name.startsWith('.') || BUILD_ALL_SKIP_DIRS.has(name) || BUILD_ALL_SKIP_DIRS.has(toAsciiLower(name))) {
+      continue;
+    }
+    try {
+      const id = validateSubsystemId(name);
+      specs.push({ subsystemId: id, includeRoots: [name] });
+    } catch {
+      // skip directory names that are not valid subsystem IDs
+    }
+  }
+  specs.sort((a, b) => compareCodeUnit(a.subsystemId, b.subsystemId));
+  return specs;
+}
+
 export interface SubsystemCartridgeSummary {
   readonly subsystemId: string;
   readonly scope: string;
