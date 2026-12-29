@@ -646,3 +646,54 @@ test('PR1 #3: flush on close, switchWorkspace, stdin close, auto-batch idle, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('PR5_9 #1: incremental semantic index updates only touched cards without clearing untouched entries', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr59-sem-'));
+  try {
+    const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp = createOdinMcpServer(session);
+
+    await callTool(mcp, 1, 'odin_yggdrasil', { action: 'bulk_begin' });
+    for (let i = 0; i < 40; i += 1) {
+      await callTool(mcp, 10 + i, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: `src/existing_${i}.ts`,
+        contentMode: 'code',
+        deferSave: true,
+        prose: `export function existingFn${i}() { return ${i}; }\n`,
+      });
+    }
+    await callTool(mcp, 99, 'odin_yggdrasil', { action: 'bulk_end' });
+
+    const idx = session.getGeriFrekiIndex();
+    const initialSize = idx.size;
+    assert.ok(initialSize >= 40);
+
+    // Spy on clear() to verify incremental ingest does NOT clear & rebuild all cards
+    let clearCalls = 0;
+    const origClear = idx.clear.bind(idx);
+    idx.clear = () => {
+      clearCalls += 1;
+      origClear();
+    };
+
+    await callTool(mcp, 200, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'src/touched_new.ts',
+      contentMode: 'code',
+      prose: 'export function astrolabeSignal() { return 777; }\n',
+    });
+    assert.equal(clearCalls, 0, 'Incremental ingest must NOT clear the entire semantic index');
+    assert.ok(idx.size > initialSize, 'Incremental ingest must add new touched card to semantic index');
+
+    const searchRes = await callTool(mcp, 201, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'astrolabeSignal',
+      topK: 5,
+    });
+    assert.ok(searchRes.result.structuredContent.hits.length >= 1, 'semantic_search must find incrementally indexed card');
+    session.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
