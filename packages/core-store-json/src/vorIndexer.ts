@@ -1267,7 +1267,16 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
  * Returns true if the given file path uses a source extension supported by Vör.
  */
 export function isVorSupportedSourcePath(filePath: string): boolean {
-  return SOURCE_EXT_RE.test(String(filePath ?? '').trim());
+  return /\.(?:[cm]?[jt]sx?)$/i.test(String(filePath ?? '').trim());
+}
+
+function detectVorLanguageName(relPath: string): string {
+  const lower = toAsciiLower(normalizeRelPath(relPath));
+  if (/\.(?:[cm]?tsx?)$/i.test(lower)) return 'typescript';
+  if (/\.(?:[cm]?jsx?)$/i.test(lower)) return 'javascript';
+  if (/\.py$/i.test(lower)) return 'python';
+  if (/\.go$/i.test(lower)) return 'go';
+  return getVorLanguageExtractor(relPath).id;
 }
 
 /**
@@ -1283,6 +1292,7 @@ export function extractSingleFileWithVor(options: {
   readonly includeTests?: boolean;
 }): {
   readonly summary: SourceFileAstSummary;
+  readonly language: string;
   readonly fileNuid: string;
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -1299,11 +1309,13 @@ export function extractSingleFileWithVor(options: {
   const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
 
   const summary = extractSourceFileAst(relPath, options.sourceText);
+  const language = detectVorLanguageName(relPath);
   const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${idx}`;
   const fileSeams = extractSeamsFromSource(relPath, options.sourceText, rawScope || undefined);
   const modSummaryText = summary.intentSummary
     ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
     : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
+  const sourcePreview = options.sourceText.slice(0, 512);
 
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
@@ -1316,16 +1328,18 @@ export function extractSingleFileWithVor(options: {
     tags: [
       'ast-ear',
       'module',
+      'code-module',
       ...(summary.isTestFile ? ['test-file'] : []),
       ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
       ...(scopeTag ? [scopeTag] : []),
       ...(boxTag ? [boxTag] : []),
     ],
     content: summary.intentSummary
-      ? `Source module ${relPath} (${summary.lineCount} lines).\nIntent: ${summary.intentSummary}`
-      : `Source module ${relPath} (${summary.lineCount} lines).`,
+      ? `Source module ${relPath} (${summary.lineCount} lines).\nIntent: ${summary.intentSummary}\n${sourcePreview}`
+      : `Source module ${relPath} (${summary.lineCount} lines).\n${sourcePreview}`,
     fields: {
       file_path: relPath,
+      code_language: language,
       line_count: summary.lineCount,
       start_line: 1,
       end_line: summary.lineCount,
@@ -1431,8 +1445,54 @@ export function extractSingleFileWithVor(options: {
     }
   }
 
+  const seenImportSpec = new Set<string>();
+  for (let i = 0; i < summary.imports.length; i += 1) {
+    const imp = summary.imports[i];
+    const spec = imp.specifier.trim();
+    if (!spec || seenImportSpec.has(spec)) continue;
+    seenImportSpec.add(spec);
+    const depNuid = `ODIN-MOD-DEP_${scopePrefix}${slugToken(spec)}`;
+    cards.push({
+      id: depNuid,
+      nuid: depNuid,
+      title: spec,
+      type: 'TEC',
+      sig: 'TEC',
+      tags: [
+        'ast-ear',
+        'code-symbol',
+        'code-dependency',
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      content: `External or module dependency "${spec}" imported by ${relPath}.`,
+      fields: {
+        specifier: spec,
+        imported_by: relPath,
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+      },
+      boundary: {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+        summaryDigest: `Dependency ${spec}`.slice(0, 220),
+      },
+      version: 1,
+    });
+    links.push({
+      id: `${linkPrefix}ast-dep-${idx}-${i}`,
+      sourceNuid: fileNuid,
+      targetNuid: depNuid,
+      relationshipType: 'depends_on',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 750,
+    });
+  }
+
   attachPantheonOrganAliases(cards);
-  return { summary, fileNuid, cards, links };
+  return { summary, language, fileNuid, cards, links };
 }
 
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {

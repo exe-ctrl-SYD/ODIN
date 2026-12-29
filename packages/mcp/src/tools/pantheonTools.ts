@@ -4414,12 +4414,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const batchId = `mcp-vor-ingest-${world.tick + 1}-${world.changes.length + 1}`;
           const actor = `mcp:${eff.observer}`;
           const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+          if (explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+            session.beginBulkIngest?.({ chunkSize: 50, singleBatch: true, origin: 'defer' });
+          } else if (!explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+            session.prepareAutoBulkIngest?.();
+          }
           const bulkActive = Boolean(session.isBulkIngestActive?.());
           const skipPerCallScans = explicitDeferSave || bulkActive;
+          const coldCount = session.getHelheimPager?.().getColdCardCount?.() ?? 0;
           const vorOut = extractSingleFileWithVor({
             relPath: ingestSourceTitle,
             sourceText: prose,
-            indexOffset: world.cards.size,
+            indexOffset: world.cards.size + coldCount + world.changes.length,
           });
           const createdNuids: string[] = [];
           const emittedArrows: string[] = [];
@@ -4445,6 +4451,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             }
           }
           if (!explicitDeferSave || bulkActive) {
+            session.reindexSemantics();
+            session.persistVault();
+            if (!explicitDeferSave) {
+              if (bulkActive) {
+                session.completeAutoBulkIngestStep?.();
+              } else {
+                session.noteDefaultIngestCompleted?.();
+              }
+            }
+          } else {
             session.reindexSemantics();
             session.persistVault();
           }
@@ -4473,7 +4489,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               routedToVor: true,
               batchId,
               sourceTitle: ingestSourceTitle,
+              passageNuid: vorOut.fileNuid,
               fileNuid: vorOut.fileNuid,
+              codeMeta: {
+                mode: 'code',
+                language: vorOut.language,
+              },
+              discoveredWhispers: [],
               createdCardCount: createdNuids.length,
               createdNuids,
               createdLinks,
