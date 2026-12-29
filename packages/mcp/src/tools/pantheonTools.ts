@@ -90,6 +90,8 @@ import {
 } from '../packetSerializer';
 import {
   FENSALIR_SHADOW_SIDECAR_FILENAME,
+  extractSingleFileWithVor,
+  isVorSupportedSourcePath,
   runVarDoctor,
   type MountedCartridgeRecord,
 } from '@workspace/core-store-json';
@@ -4006,6 +4008,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     asRole: z.string().optional(),
   });
 
+  let vorSlowPathIngestCount = 0;
+
   const odinYggdrasil: McpToolDefinition<typeof yggdrasilSchema> = {
     name: 'odin_yggdrasil',
     title: 'Odin Yggdrasil — Ingestion, Taxonomy & Transducer Whispers',
@@ -4399,6 +4403,84 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const synShield = organToggles.syn ? applyDataJitsuShield(rawProse) : null;
         const prose = synShield ? synShield.sanitizedText : rawProse;
         const ingestSourceTitle = String(args.sourceTitle ?? 'mcp-ingest');
+        const explicitProseMode = args.contentMode === 'prose';
+        const vorSupported = isVorSupportedSourcePath(ingestSourceTitle);
+        if (vorSupported && !explicitProseMode) {
+          vorSlowPathIngestCount += 1;
+          const slowPathWarning =
+            vorSlowPathIngestCount >= 2
+              ? `Slow-path warning: repeated odin_yggdrasil(ingest) on Vör-supported source files (${vorSlowPathIngestCount} calls). Use "odin-cli index-repo --repo <path> --vault <id>" for bulk repository indexing.`
+              : undefined;
+          const batchId = `mcp-vor-ingest-${world.tick + 1}-${world.changes.length + 1}`;
+          const actor = `mcp:${eff.observer}`;
+          const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+          const bulkActive = Boolean(session.isBulkIngestActive?.());
+          const skipPerCallScans = explicitDeferSave || bulkActive;
+          const vorOut = extractSingleFileWithVor({
+            relPath: ingestSourceTitle,
+            sourceText: prose,
+            indexOffset: world.cards.size,
+          });
+          const createdNuids: string[] = [];
+          const emittedArrows: string[] = [];
+          const existingLinkKeys = bulkActive ? session.getBulkLinkKeys?.() : undefined;
+          for (const card of vorOut.cards) {
+            if (!world.cards.has(card.nuid)) {
+              engine.commands.card.create({ worldId, actor, batchId, card });
+              if (bulkActive) session.noteBulkCardCreated?.(card);
+              createdNuids.push(card.nuid);
+            }
+          }
+          let createdLinks = 0;
+          for (const link of vorOut.links) {
+            const lkKey = `${link.sourceNuid}|${link.targetNuid}|${link.relationshipType}|${link.direction}|${link.axis ?? ''}`;
+            if (existingLinkKeys && existingLinkKeys.has(lkKey)) continue;
+            engine.commands.link.create({ worldId, actor, batchId, link });
+            existingLinkKeys?.add(lkKey);
+            createdLinks += 1;
+            const srcCard = world.cards.get(link.sourceNuid);
+            const dstCard = world.cards.get(link.targetNuid);
+            if (srcCard && dstCard) {
+              emittedArrows.push(formatDirectionalLinkArrow(srcCard.title, link.relationshipType, dstCard.title, 'forward'));
+            }
+          }
+          if (!explicitDeferSave || bulkActive) {
+            session.reindexSemantics();
+            session.persistVault();
+          }
+          session.crucible.recordStep({
+            tool: 'odin_yggdrasil',
+            action: 'ingest',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: prose.slice(0, 500),
+            targetLoreScriptV5: emittedArrows.slice(0, 8).join('\n') || '// vor single-file ingest',
+            citedNuids: createdNuids,
+            tbdBefore: skipPerCallScans ? 0 : tbdBefore,
+            tbdAfter: skipPerCallScans ? 0 : session.countVisibleTbds(eff.observer, eff.role),
+            rejectReason: 'none',
+          });
+          rpcCtx.notifyResourceUpdated('odin://vault/summary');
+          return makeToolResult(
+            `@RUNE_CONTEXT 1\n` +
+              (slowPathWarning ? `// WARNING: ${slowPathWarning}\n` : '') +
+              `// Routed to deterministic Vör extractor batchId="${batchId}": file="${ingestSourceTitle}" +${createdNuids.length} card(s), +${createdLinks} link(s) (pass contentMode="prose" to force prose ingest)\n` +
+              emittedArrows.slice(0, 10).join('\n'),
+            {
+              ok: true,
+              action: 'ingest',
+              routedToVor: true,
+              batchId,
+              sourceTitle: ingestSourceTitle,
+              fileNuid: vorOut.fileNuid,
+              createdCardCount: createdNuids.length,
+              createdNuids,
+              createdLinks,
+              ...(slowPathWarning ? { warning: slowPathWarning } : {}),
+            },
+          );
+        }
         const analysis = analyzeLargeProseInChunks(prose, {
           maxChunkChars: 12000,
           lexicon,

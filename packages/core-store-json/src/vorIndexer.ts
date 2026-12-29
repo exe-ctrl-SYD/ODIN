@@ -1263,6 +1263,178 @@ export function extractSourceFileAst(relPath: string, sourceText: string): Sourc
   return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
 }
 
+/**
+ * Returns true if the given file path uses a source extension supported by Vör.
+ */
+export function isVorSupportedSourcePath(filePath: string): boolean {
+  return SOURCE_EXT_RE.test(String(filePath ?? '').trim());
+}
+
+/**
+ * Deterministically extracts a single source file into Vör `MOD` + `TEC` cards and
+ * intra-file `defines` / `calls` / `tests` links without scanning a repository.
+ */
+export function extractSingleFileWithVor(options: {
+  readonly relPath: string;
+  readonly sourceText: string;
+  readonly indexOffset?: number;
+  readonly scope?: string;
+  readonly serviceBox?: string;
+  readonly includeTests?: boolean;
+}): {
+  readonly summary: SourceFileAstSummary;
+  readonly fileNuid: string;
+  readonly cards: readonly CoreCardRecord[];
+  readonly links: readonly CoreLinkRecord[];
+} {
+  const relPath = normalizeRelPath(options.relPath);
+  const idx = Math.max(0, Math.trunc(options.indexOffset ?? 0));
+  const includeTests = options.includeTests !== false;
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
+  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+
+  const summary = extractSourceFileAst(relPath, options.sourceText);
+  const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${idx}`;
+  const fileSeams = extractSeamsFromSource(relPath, options.sourceText, rawScope || undefined);
+  const modSummaryText = summary.intentSummary
+    ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
+    : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
+
+  const cards: CoreCardRecord[] = [];
+  const links: CoreLinkRecord[] = [];
+  cards.push({
+    id: fileNuid,
+    nuid: fileNuid,
+    title: relPath,
+    type: 'MOD',
+    sig: 'MOD',
+    tags: [
+      'ast-ear',
+      'module',
+      ...(summary.isTestFile ? ['test-file'] : []),
+      ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
+      ...(scopeTag ? [scopeTag] : []),
+      ...(boxTag ? [boxTag] : []),
+    ],
+    content: summary.intentSummary
+      ? `Source module ${relPath} (${summary.lineCount} lines).\nIntent: ${summary.intentSummary}`
+      : `Source module ${relPath} (${summary.lineCount} lines).`,
+    fields: {
+      file_path: relPath,
+      line_count: summary.lineCount,
+      start_line: 1,
+      end_line: summary.lineCount,
+      span: `${relPath}:1-${summary.lineCount}`,
+      symbol_count: summary.symbols.length,
+      summary: modSummaryText,
+      ...(summary.intentSummary ? { intent_summary: summary.intentSummary } : {}),
+      ...(rawScope ? { repo_scope: rawScope } : {}),
+      ...(rawBox ? { service_box: rawBox } : {}),
+      ...(summary.dynamicSuspect ? { dynamic_suspect: true, dynamic_reasons: [...summary.dynamicReasons] } : {}),
+      ...(fileSeams.length > 0 ? { seams: [...fileSeams] } : {}),
+    },
+    boundary: {
+      state: 'open',
+      ...defaultPermsForBoundaryState('open'),
+      clearance: 'public',
+      summaryDigest: modSummaryText.slice(0, 220),
+    },
+    version: 1,
+  });
+
+  const localSymNuid = new Map<string, string>();
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    if (!includeTests && sym.kind === 'test') continue;
+    const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${idx}_${s}`;
+    if (!localSymNuid.has(sym.name)) {
+      localSymNuid.set(sym.name, symNuid);
+    }
+    const callsPreview = sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ').slice(0, 120) : '';
+    const symSummaryText = sym.docSummary
+      ? `${sym.kind} ${sym.name} (${sym.span}): ${sym.docSummary}`.slice(0, 400)
+      : sym.signature
+        ? `${sym.kind} ${sym.name} (${sym.span}) — ${sym.signature}`.slice(0, 400)
+        : `${sym.kind} ${sym.name} (${sym.span})`;
+    cards.push({
+      id: symNuid,
+      nuid: symNuid,
+      title: `${sym.name} (${relPath}:${sym.startLine})`,
+      type: 'TEC',
+      sig: 'TEC',
+      tags: [
+        'ast-ear',
+        sym.kind,
+        ...(sym.exported ? ['exported'] : []),
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      parentPlaceNuid: fileNuid,
+      content: `${sym.kind} ${sym.name} at ${sym.span}${sym.docSummary ? `\nDoc: ${sym.docSummary}` : ''}`,
+      fields: {
+        file_path: relPath,
+        symbol_name: sym.name,
+        symbol_kind: sym.kind,
+        exported: sym.exported,
+        start_line: sym.startLine,
+        end_line: sym.endLine,
+        span: sym.span,
+        summary: symSummaryText,
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(sym.docSummary ? { doc_summary: sym.docSummary } : {}),
+        ...(sym.signature ? { signature: sym.signature } : {}),
+        ...(callsPreview ? { calls_preview: callsPreview } : {}),
+      },
+      boundary: {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+        summaryDigest: symSummaryText.slice(0, 220),
+      },
+      version: 1,
+    });
+    links.push({
+      id: `${linkPrefix}ast-def-${idx}-${s}`,
+      sourceNuid: fileNuid,
+      targetNuid: symNuid,
+      relationshipType: 'defines',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 900,
+    });
+  }
+
+  let edgeSeq = 0;
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    const symNuid = localSymNuid.get(sym.name);
+    if (!symNuid) continue;
+    for (const callee of sym.calls) {
+      if (callee === sym.name) continue;
+      const tgtNuid = localSymNuid.get(callee);
+      if (!tgtNuid) continue;
+      links.push({
+        id: `${linkPrefix}ast-call-${idx}-${edgeSeq++}`,
+        sourceNuid: symNuid,
+        targetNuid: tgtNuid,
+        relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
+        direction: 'forward',
+        axis: 'causal',
+        weightMilli: 700,
+      });
+    }
+  }
+
+  attachPantheonOrganAliases(cards);
+  return { summary, fileNuid, cards, links };
+}
+
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
   try {
     const candidateReal = fs.realpathSync(candidatePath);

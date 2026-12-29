@@ -4985,9 +4985,11 @@ export type {
   CreateVaultSnapshotOptions,
 } from './vaultSnapshotDiff.js';
 export {
+  extractSingleFileWithVor,
   extractSourceFileAst,
   getVorLanguageExtractor,
   indexRepositoryWithVor,
+  isVorSupportedSourcePath,
 } from './vorIndexer.js';
 export type {
   AstSymbolKind,
