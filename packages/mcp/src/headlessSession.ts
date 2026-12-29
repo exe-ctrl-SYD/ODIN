@@ -354,6 +354,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   }
 
   let lastSemanticShadowEnabled: boolean | null = null;
+  let lastSemanticLexiconHydrated = false;
 
   function reindexSemantics(): void {
     if (bulkIngestDepth > 0) {
@@ -364,6 +365,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const world = engine.store.getWorld('default');
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
     lastSemanticShadowEnabled = shadowEnabled;
+    lastSemanticLexiconHydrated = lexiconHydrated;
     let hasAnyRestrictedCard = false;
     for (const card of world.cards.values()) {
       if (card && !card.deleted && isDirectlyHeimdallRestricted(card, shadowEnabled)) {
@@ -415,6 +417,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     wsPaths = nextPaths;
     activeWorkspaceId = wsPaths.id;
     lexiconHydrated = false;
+    lastSemanticLexiconHydrated = false;
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     spilledBodySigByNuid.clear();
@@ -481,6 +484,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
 
     lexiconHydrated = false;
+    lastSemanticLexiconHydrated = false;
 
     const world = engine.store.getWorld('default');
     const vault = fs.existsSync(wsPaths.vaultPath) ? loadWorldVaultFromDisk(wsPaths.vaultPath) : null;
@@ -911,7 +915,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getLexicon: () => ensureLexiconLoaded(),
     isLexiconLoaded: () => lexiconHydrated,
     getGeriFrekiIndex: () => {
-      if (lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled)) {
+      ensureLexiconLoaded();
+      if (
+        lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled) ||
+        !lastSemanticLexiconHydrated
+      ) {
         reindexSemantics();
       }
       return semanticIndex;
