@@ -379,3 +379,54 @@ test('Phase3 #3: LC_ALL=C vs LC_ALL=tr_TR.UTF-8 dual-locale byte parity on catal
     fs.rmSync(cartTr, { recursive: true, force: true });
   }
 });
+
+test('Phase3 #4: mm-style 250-file C/H cartridge build with followIncludes stays under 96 MB heap and failed builds leave no empty folder', () => {
+  const repo = makeTempDir('odin-p3-mm-repo-');
+  const outDir = makeTempDir('odin-p3-mm-out-');
+  try {
+    // 1. Failed build must throw a clear error and leave no empty romDir
+    const missingRepo = path.join(repo, 'does-not-exist');
+    assert.throws(
+      () => storePkg.compileSubsystemCartridge({
+        repoRoot: missingRepo,
+        subsystemId: 'mm_fail',
+        outDir,
+      }),
+      /Failed to compile subsystem cartridge "mm_fail"/,
+    );
+    assert.equal(fs.existsSync(path.join(outDir, 'mm_fail')), false, 'Failed cartridge build must not leave empty romDir');
+
+    // 2. Build 200 C files + 50 shared headers in mm/ and include/mm/
+    for (let h = 0; h < 50; h += 1) {
+      writeFile(
+        path.join(repo, `include/mm/mm_hdr_${h}.h`),
+        `#ifndef _MM_HDR_${h}_H\n#define _MM_HDR_${h}_H\nextern int mm_fn_${h}(int order);\n#endif\n`,
+      );
+    }
+    for (let c = 0; c < 200; c += 1) {
+      const h1 = c % 50;
+      const h2 = (c + 1) % 50;
+      writeFile(
+        path.join(repo, `mm/page_mod_${c}.c`),
+        `#include <mm/mm_hdr_${h1}.h>\n#include <mm/mm_hdr_${h2}.h>\nint mm_impl_${c}(int x) { return mm_fn_${h1}(x) + ${c}; }\nEXPORT_SYMBOL_GPL(mm_impl_${c});\n`,
+      );
+    }
+
+    const report = storePkg.compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'mm',
+      outDir,
+      includeRoots: ['mm'],
+      followIncludes: true,
+      maxFiles: 500,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.fileCount, 250);
+    assert.ok(report.cardCount >= 400);
+    assert.ok(report.heapUsedMb < 85, `Expected heapUsedMb < 85 MB, got ${report.heapUsedMb} MB`);
+    assert.equal(fs.existsSync(report.catalogPath), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});

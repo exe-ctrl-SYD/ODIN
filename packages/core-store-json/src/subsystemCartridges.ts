@@ -166,182 +166,206 @@ export function compileSubsystemCartridge(
   options: CompileSubsystemCartridgeOptions,
 ): SubsystemCartridgeBuildReport {
   const subsystemId = validateSubsystemId(options.subsystemId);
+  const repoRoot = path.resolve(options.repoRoot);
+  if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
+    throw new Error(`Failed to compile subsystem cartridge "${subsystemId}": repository root does not exist (${repoRoot}).`);
+  }
   const scope = (options.scope ?? subsystemId).trim() || subsystemId;
   const serviceBox = (options.serviceBox ?? subsystemId).trim() || subsystemId;
   const outRoot = path.resolve(options.outDir);
   const romDir = path.join(outRoot, subsystemId);
-  fs.mkdirSync(romDir, { recursive: true });
+  const romDirExisted = fs.existsSync(romDir);
 
-  const vorRes = indexRepositoryWithVor({
-    repoRoot: options.repoRoot,
-    scope,
-    serviceBox,
-    includeTests: options.includeTests !== false,
-    ...(options.includeRoots && options.includeRoots.length > 0
-      ? { includeRoots: options.includeRoots }
-      : {}),
-    ...(options.followIncludes ? { followIncludes: true } : {}),
-    ...(options.includeSearchPaths && options.includeSearchPaths.length > 0
-      ? { includeSearchPaths: options.includeSearchPaths }
-      : {}),
-    ...(options.sealedPaths && options.sealedPaths.length > 0
-      ? { sealedPaths: options.sealedPaths }
-      : {}),
-    ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
-  });
+  try {
+    fs.mkdirSync(romDir, { recursive: true });
 
-  const liveCards = vorRes.cards.filter((c) => c && !c.deleted);
-  const seamReport = analyzeCrossServiceSeams(
-    { cards: liveCards, links: vorRes.links },
-    { includeTests: false },
-  );
+    const vorRes = indexRepositoryWithVor({
+      repoRoot,
+      scope,
+      serviceBox,
+      skipEngine: true,
+      skipArena: true,
+      includeTests: options.includeTests !== false,
+      ...(options.includeRoots && options.includeRoots.length > 0
+        ? { includeRoots: options.includeRoots }
+        : {}),
+      ...(options.followIncludes ? { followIncludes: true } : {}),
+      ...(options.includeSearchPaths && options.includeSearchPaths.length > 0
+        ? { includeSearchPaths: options.includeSearchPaths }
+        : {}),
+      ...(options.sealedPaths && options.sealedPaths.length > 0
+        ? { sealedPaths: options.sealedPaths }
+        : {}),
+      ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+    });
 
-  // Build exported/consumed ksym sets including unresolved non-test C call targets so
-  // independently compiled cartridges match EXPORT_SYMBOL producers cold on disk.
-  const exportedKsymSet = new Set<string>();
-  const consumedKsymSet = new Set<string>();
-  const localDefinedCSymbols = new Set<string>();
+    const liveCards = vorRes.cards.filter((c) => c && !c.deleted);
+    const seamReport = analyzeCrossServiceSeams(
+      { cards: liveCards, links: vorRes.links },
+      { includeTests: false },
+    );
 
-  for (const file of vorRes.files) {
-    if (toAsciiLower(path.posix.extname(file.relPath)) === '.c') {
-      for (const sym of file.symbols) {
-        localDefinedCSymbols.add(sym.name);
-      }
-    }
-  }
+    // Build exported/consumed ksym sets including unresolved non-test C call targets so
+    // independently compiled cartridges match EXPORT_SYMBOL producers cold on disk.
+    const exportedKsymSet = new Set<string>();
+    const consumedKsymSet = new Set<string>();
+    const localDefinedCSymbols = new Set<string>();
 
-  for (const card of liveCards) {
-    if (card.boundary?.state === 'sealed') continue;
-    const rawSeams = card.fields?.seams;
-    if (!Array.isArray(rawSeams)) continue;
-    for (const s of rawSeams) {
-      if (!s || typeof s !== 'object') continue;
-      const rec = s as { kind?: string; key?: string };
-      if (rec.kind === 'exports_symbol' && typeof rec.key === 'string' && rec.key.startsWith('ksym:')) {
-        exportedKsymSet.add(rec.key.slice('ksym:'.length));
-      } else if (rec.kind === 'consumes_symbol' && typeof rec.key === 'string' && rec.key.startsWith('ksym:')) {
-        consumedKsymSet.add(rec.key.slice('ksym:'.length));
-      }
-    }
-  }
-
-  for (const file of vorRes.files) {
-    if (file.isTestFile) continue;
-    if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') continue;
-    for (const sym of file.symbols) {
-      if (sym.kind === 'test') continue;
-      for (const callee of sym.calls) {
-        if (consumedKsymSet.size >= MAX_UNRESOLVED_CALL_KSYMS) break;
-        if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee)) {
-          consumedKsymSet.add(callee);
+    for (const file of vorRes.files) {
+      if (toAsciiLower(path.posix.extname(file.relPath)) === '.c') {
+        for (const sym of file.symbols) {
+          localDefinedCSymbols.add(sym.name);
         }
       }
     }
-  }
 
-  const kconfigSet = new Set<string>();
-  for (const b of seamReport.sharedKconfigSymbols) {
-    kconfigSet.add(b.name);
-  }
-  const syscallSet = new Set<string>();
-  for (const sc of seamReport.exposedSyscalls) {
-    syscallSet.add(sc.value);
-  }
-  const uapiSet = new Set<string>();
-  for (const u of seamReport.exposedUapiEndpoints) {
-    uapiSet.add(u.value);
-  }
-  const opsSet = new Set<string>();
-  for (const op of seamReport.registeredOpsTables) {
-    opsSet.add(op.value);
-  }
-
-  const files: SubsystemCartridgeFileEntry[] = [];
-  const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry[]>();
-  for (const card of liveCards) {
-    const sig = String(card.sig || card.type || '').trim().toUpperCase();
-    const shard = classifyCardRomShard(card);
-    const filePath = normalizeRelPath(String(card.fields?.file_path ?? ''));
-    if (sig === 'MOD' && filePath) {
-      files.push({ filePath, nuid: card.nuid, shard });
-    } else if (sig === 'TEC') {
-      const symName = String(card.fields?.symbol_name ?? '').trim();
-      if (!symName) continue;
-      let list = symbolMap.get(symName);
-      if (!list) {
-        list = [];
-        symbolMap.set(symName, list);
+    for (const card of liveCards) {
+      if (card.boundary?.state === 'sealed') continue;
+      const rawSeams = card.fields?.seams;
+      if (!Array.isArray(rawSeams)) continue;
+      for (const s of rawSeams) {
+        if (!s || typeof s !== 'object') continue;
+        const rec = s as { kind?: string; key?: string };
+        if (rec.kind === 'exports_symbol' && typeof rec.key === 'string' && rec.key.startsWith('ksym:')) {
+          exportedKsymSet.add(rec.key.slice('ksym:'.length));
+        } else if (rec.kind === 'consumes_symbol' && typeof rec.key === 'string' && rec.key.startsWith('ksym:')) {
+          consumedKsymSet.add(rec.key.slice('ksym:'.length));
+        }
       }
-      list.push({ nuid: card.nuid, filePath, shard });
     }
-  }
 
-  files.sort((a, b) => {
-    const fc = compareCodeUnit(a.filePath, b.filePath);
-    if (fc !== 0) return fc;
-    return compareCodeUnit(a.nuid, b.nuid);
-  });
+    for (const file of vorRes.files) {
+      if (file.isTestFile) continue;
+      if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') continue;
+      for (const sym of file.symbols) {
+        if (sym.kind === 'test') continue;
+        for (const callee of sym.calls) {
+          if (consumedKsymSet.size >= MAX_UNRESOLVED_CALL_KSYMS) break;
+          if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee)) {
+            consumedKsymSet.add(callee);
+          }
+        }
+      }
+    }
+    // Release full AST file summaries before ROM shard serialization to stay within 96 MB heap.
+    (vorRes.files as unknown[]).length = 0;
+    localDefinedCSymbols.clear();
 
-  const sortedSymbolsObj: Record<string, SubsystemCartridgeSymbolEntry[]> = {};
-  for (const key of Array.from(symbolMap.keys()).sort(compareCodeUnit)) {
-    const entries = symbolMap.get(key)!;
-    entries.sort((a, b) => {
+    const kconfigSet = new Set<string>();
+    for (const b of seamReport.sharedKconfigSymbols) {
+      kconfigSet.add(b.name);
+    }
+    const syscallSet = new Set<string>();
+    for (const sc of seamReport.exposedSyscalls) {
+      syscallSet.add(sc.value);
+    }
+    const uapiSet = new Set<string>();
+    for (const u of seamReport.exposedUapiEndpoints) {
+      uapiSet.add(u.value);
+    }
+    const opsSet = new Set<string>();
+    for (const op of seamReport.registeredOpsTables) {
+      opsSet.add(op.value);
+    }
+
+    const files: SubsystemCartridgeFileEntry[] = [];
+    const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry[]>();
+    for (const card of liveCards) {
+      const sig = String(card.sig || card.type || '').trim().toUpperCase();
+      const shard = classifyCardRomShard(card);
+      const filePath = normalizeRelPath(String(card.fields?.file_path ?? ''));
+      if (sig === 'MOD' && filePath) {
+        files.push({ filePath, nuid: card.nuid, shard });
+      } else if (sig === 'TEC') {
+        const symName = String(card.fields?.symbol_name ?? '').trim();
+        if (!symName) continue;
+        let list = symbolMap.get(symName);
+        if (!list) {
+          list = [];
+          symbolMap.set(symName, list);
+        }
+        list.push({ nuid: card.nuid, filePath, shard });
+      }
+    }
+
+    files.sort((a, b) => {
       const fc = compareCodeUnit(a.filePath, b.filePath);
       if (fc !== 0) return fc;
       return compareCodeUnit(a.nuid, b.nuid);
     });
-    sortedSymbolsObj[key] = entries;
+
+    const sortedSymbolsObj: Record<string, SubsystemCartridgeSymbolEntry[]> = {};
+    for (const key of Array.from(symbolMap.keys()).sort(compareCodeUnit)) {
+      const entries = symbolMap.get(key)!;
+      entries.sort((a, b) => {
+        const fc = compareCodeUnit(a.filePath, b.filePath);
+        if (fc !== 0) return fc;
+        return compareCodeUnit(a.nuid, b.nuid);
+      });
+      sortedSymbolsObj[key] = entries;
+    }
+
+    const romReport = compileSealShardedRom(romDir, liveCards, vorRes.links);
+    const cardCount = liveCards.length;
+    const linkCount = vorRes.links.length;
+    liveCards.length = 0;
+    (vorRes.cards as CoreCardRecord[]).length = 0;
+    (vorRes.links as CoreLinkRecord[]).length = 0;
+
+    const exportedKsyms = Array.from(exportedKsymSet).sort(compareCodeUnit);
+    const consumedKsyms = Array.from(consumedKsymSet).sort(compareCodeUnit);
+    const kconfigSymbols = Array.from(kconfigSet).sort(compareCodeUnit);
+
+    const catalog: SubsystemCartridgeCatalog = {
+      version: 1,
+      subsystemId,
+      scope,
+      includeRoots: [...vorRes.includeRoots],
+      fileCount: vorRes.fileCount,
+      symbolCount: vorRes.symbolCount,
+      cardCount,
+      linkCount,
+      shardCounts: romReport.shardCounts,
+      shardBytes: romReport.shardBytes,
+      exportedKsyms,
+      consumedKsyms,
+      kconfigSymbols,
+      syscalls: Array.from(syscallSet).sort(compareCodeUnit),
+      uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
+      opsTables: Array.from(opsSet).sort(compareCodeUnit),
+      files,
+      symbols: sortedSymbolsObj,
+    };
+
+    const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
+    writeFileAtomicWithRetry(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+
+    return {
+      ok: true,
+      subsystemId,
+      romDir,
+      catalogPath,
+      fileCount: catalog.fileCount,
+      symbolCount: catalog.symbolCount,
+      cardCount,
+      linkCount,
+      shardCounts: romReport.shardCounts,
+      shardBytes: romReport.shardBytes,
+      exportedKsymsCount: exportedKsyms.length,
+      kconfigCount: kconfigSymbols.length,
+      heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+    };
+  } catch (err) {
+    if (!romDirExisted && fs.existsSync(romDir)) {
+      try {
+        fs.rmSync(romDir, { recursive: true, force: true });
+      } catch {
+        // non-fatal cleanup failure
+      }
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to compile subsystem cartridge "${subsystemId}": ${detail}`);
   }
-
-  const romReport = compileSealShardedRom(romDir, liveCards, vorRes.links);
-  const exportedKsyms = Array.from(exportedKsymSet).sort(compareCodeUnit);
-  const consumedKsyms = Array.from(consumedKsymSet).sort(compareCodeUnit);
-  const kconfigSymbols = Array.from(kconfigSet).sort(compareCodeUnit);
-
-  const catalog: SubsystemCartridgeCatalog = {
-    version: 1,
-    subsystemId,
-    scope,
-    includeRoots: [...vorRes.includeRoots],
-    fileCount: vorRes.fileCount,
-    symbolCount: vorRes.symbolCount,
-    cardCount: liveCards.length,
-    linkCount: vorRes.links.length,
-    shardCounts: romReport.shardCounts,
-    shardBytes: romReport.shardBytes,
-    exportedKsyms,
-    consumedKsyms,
-    kconfigSymbols,
-    syscalls: Array.from(syscallSet).sort(compareCodeUnit),
-    uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
-    opsTables: Array.from(opsSet).sort(compareCodeUnit),
-    files,
-    symbols: sortedSymbolsObj,
-  };
-
-  const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
-  writeFileAtomicWithRetry(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
-
-  const cardCount = liveCards.length;
-  const linkCount = vorRes.links.length;
-  (vorRes.cards as CoreCardRecord[]).length = 0;
-  (vorRes.links as CoreLinkRecord[]).length = 0;
-
-  return {
-    ok: true,
-    subsystemId,
-    romDir,
-    catalogPath,
-    fileCount: catalog.fileCount,
-    symbolCount: catalog.symbolCount,
-    cardCount,
-    linkCount,
-    shardCounts: romReport.shardCounts,
-    shardBytes: romReport.shardBytes,
-    exportedKsymsCount: exportedKsyms.length,
-    kconfigCount: kconfigSymbols.length,
-    heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
-  };
 }
 
 /**

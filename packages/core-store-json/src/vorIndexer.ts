@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[];
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly skipEngine?: boolean; readonly skipArena?: boolean;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -1584,7 +1584,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
   const cIncludeDirs = Array.from(cIncludeDirSet).sort(compareCodeUnit);
 
-  const prefetchedAst = new Map<string, SourceFileAstSummary>();
   if (options.followIncludes) {
     const isSafeIncludeRel = (rel: string): boolean => {
       const parts = rel.split('/');
@@ -1604,17 +1603,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       const item = queue[qIdx];
       qIdx += 1;
       if (item.depth >= 2) continue;
-      let summary = prefetchedAst.get(item.rel);
-      if (!summary) {
-        let src = '';
-        try {
-          src = fs.readFileSync(path.join(repoRoot, item.rel), 'utf8');
-        } catch {
-          continue;
-        }
-        summary = extractSourceFileAst(item.rel, src);
-        prefetchedAst.set(item.rel, summary);
+      let src = '';
+      try {
+        src = fs.readFileSync(path.join(repoRoot, item.rel), 'utf8');
+      } catch {
+        continue;
       }
+      const summary = extractSourceFileAst(item.rel, src);
       for (const imp of summary.imports) {
         if (relFiles.length >= maxFiles) {
           truncatedByCap = true;
@@ -1639,13 +1634,17 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const localSymbolNuidByFile = new Map<string, Map<string, string>>();
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
+  const skipArena = Boolean(options.skipArena);
   const symbols = new CognitiveSymbolTable();
-  const arena = new FactArena({ symbols, initialCapacity: Math.max(512, relFiles.length * 8) });
-  const kLineCount = symbols.internKey('line_count');
-  const kStartLine = symbols.internKey('start_line');
-  const kEndLine = symbols.internKey('end_line');
-  const kSpan = symbols.internKey('span');
-  const kKind = symbols.internKey('symbol_kind');
+  const arena = new FactArena({
+    symbols,
+    initialCapacity: skipArena ? 8 : Math.max(512, relFiles.length * 8),
+  });
+  const kLineCount = skipArena ? 0 : symbols.internKey('line_count');
+  const kStartLine = skipArena ? 0 : symbols.internKey('start_line');
+  const kEndLine = skipArena ? 0 : symbols.internKey('end_line');
+  const kSpan = skipArena ? 0 : symbols.internKey('span');
+  const kKind = skipArena ? 0 : symbols.internKey('symbol_kind');
   let arenaFactCount = 0;
   let symbolCount = 0;
 
@@ -1668,8 +1667,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const summary = prefetchedAst.get(relPath) ?? extractSourceFileAst(relPath, source);
-    prefetchedAst.delete(relPath);
+    const summary = extractSourceFileAst(relPath, source);
     files.push(summary);
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
@@ -1738,13 +1736,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       version: 1,
     });
 
-    const fEnt = symbols.internEntity(fileNuid);
     const vis = sealed ? FactVisibilityCode.AUTHOR_ONLY : FactVisibilityCode.PUBLIC;
-    arena.setFact(fEnt, kLineCount, FactKind.MILLI, summary.lineCount, { visibility: vis });
-    arena.setFact(fEnt, kStartLine, FactKind.MILLI, 1, { visibility: vis });
-    arena.setFact(fEnt, kEndLine, FactKind.MILLI, summary.lineCount, { visibility: vis });
-    arena.setFact(fEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(`${relPath}:1-${summary.lineCount}`), { visibility: vis });
-    arenaFactCount += 4;
+    if (!skipArena) {
+      const fEnt = symbols.internEntity(fileNuid);
+      arena.setFact(fEnt, kLineCount, FactKind.MILLI, summary.lineCount, { visibility: vis });
+      arena.setFact(fEnt, kStartLine, FactKind.MILLI, 1, { visibility: vis });
+      arena.setFact(fEnt, kEndLine, FactKind.MILLI, summary.lineCount, { visibility: vis });
+      arena.setFact(fEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(`${relPath}:1-${summary.lineCount}`), { visibility: vis });
+      arenaFactCount += 4;
+    }
 
     let localSymMap = localSymbolNuidByFile.get(relPath);
     if (!localSymMap) {
@@ -1842,12 +1842,14 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       });
       symbolCount += 1;
 
-      const sEnt = symbols.internEntity(symNuid);
-      arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
-      arena.setFact(sEnt, kEndLine, FactKind.MILLI, sym.endLine, { visibility: vis });
-      arena.setFact(sEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(sym.span), { visibility: vis });
-      arena.setFact(sEnt, kKind, FactKind.SYMBOL, symbols.internSymbol(sym.kind), { visibility: vis });
-      arenaFactCount += 4;
+      if (!skipArena) {
+        const sEnt = symbols.internEntity(symNuid);
+        arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
+        arena.setFact(sEnt, kEndLine, FactKind.MILLI, sym.endLine, { visibility: vis });
+        arena.setFact(sEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(sym.span), { visibility: vis });
+        arena.setFact(sEnt, kKind, FactKind.SYMBOL, symbols.internSymbol(sym.kind), { visibility: vis });
+        arenaFactCount += 4;
+      }
 
       links.push({
         id: `${linkPrefix}ast-exp-${i}-${s}`,
@@ -2371,13 +2373,17 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   attachPantheonOrganAliases(cards);
 
-  const engine = options.engine ?? createEngine();
-  const world = engine.store.getWorld('default');
-  for (const card of cards) {
-    world.cards.set(card.nuid, card);
-  }
-  for (const link of links) {
-    world.links.push(link);
+  const engine = options.skipEngine
+    ? (undefined as unknown as LoreEngineInstance)
+    : (options.engine ?? createEngine());
+  if (engine) {
+    const world = engine.store.getWorld('default');
+    for (const card of cards) {
+      world.cards.set(card.nuid, card);
+    }
+    for (const link of links) {
+      world.links.push(link);
+    }
   }
 
   return {
