@@ -154,8 +154,17 @@ export interface OdinMcpSession {
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
-  beginBulkIngest?(options?: { readonly chunkSize?: number }): void;
+  beginBulkIngest?(options?: {
+    readonly chunkSize?: number;
+    readonly singleBatch?: boolean;
+    readonly origin?: 'explicit' | 'defer' | 'auto';
+  }): void;
   endBulkIngest?(options?: { readonly flush?: boolean }): { flushed: boolean; pendingOps: number };
+  flushPendingBulkWrites?(): { flushed: boolean; pendingOps: number };
+  ensureSemanticIndexFresh?(): void;
+  prepareAutoBulkIngest?(): boolean;
+  completeAutoBulkIngestStep?(): boolean;
+  noteDefaultIngestCompleted?(): void;
   isBulkIngestActive?(): boolean;
   noteBulkCardCreated?(card: CoreCardRecord): void;
   getBulkLinkKeys?(): Set<string> | undefined;
@@ -311,6 +320,15 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   let bulkPendingPersist = false;
   let bulkPendingOps = 0;
   let bulkChunkSize = 0;
+  let bulkOrigin: 'explicit' | 'defer' | 'auto' | null = null;
+  let autoBulkTimer: NodeJS.Timeout | null = null;
+  let lastDefaultIngestAtMs = 0;
+  let autoBulkCallCount = 0;
+  let sessionClosed = false;
+  const DEFAULT_BULK_CHUNK_SIZE = 250;
+  const DEFAULT_AUTO_BULK_WINDOW_MS = 2000;
+  const DEFAULT_AUTO_BULK_IDLE_MS = 1200;
+  const DEFAULT_AUTO_BULK_MAX_CALLS = 64;
   let bulkTitleCache: Map<string, CoreCardRecord> | null = null;
   let bulkLinkKeys: Set<string> | null = null;
   const spilledBodySigByNuid = new Map<string, string>();
@@ -353,11 +371,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
   let lastSemanticShadowEnabled: boolean | null = null;
 
-  function reindexSemantics(): void {
-    if (bulkIngestDepth > 0) {
-      bulkPendingReindex = true;
-      return;
-    }
+  function runReindexSemanticsNow(): void {
     semanticIndex.clear();
     const world = engine.store.getWorld('default');
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
@@ -401,6 +415,14 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           : [];
       semanticIndex.upsert(c.nuid, c.title, body, c.tags ?? [], { aliases });
     }
+  }
+
+  function reindexSemantics(): void {
+    if (bulkIngestDepth > 0) {
+      bulkPendingReindex = true;
+      return;
+    }
+    runReindexSemanticsNow();
   }
 
   function loadWorkspaceDiskState(targetWorkspaceId: string): FractalWorkspaceManifest {
@@ -588,7 +610,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       blobStore.compact();
     }
     saveWorldVaultToDisk(wsPaths.vaultPath, world, {
-      coldStreamer: options.intermediate ? undefined : colanderPager,
+      coldStreamer: colanderPager,
       skipContentHash: options.intermediate || world.cards.size > 500,
     });
     if (options.intermediate) {
@@ -642,12 +664,34 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
   };
 
-  function beginBulkIngest(options?: { readonly chunkSize?: number }): void {
+  function clearAutoBulkTimer(): void {
+    if (autoBulkTimer !== null) {
+      clearTimeout(autoBulkTimer);
+      autoBulkTimer = null;
+    }
+  }
+
+  function beginBulkIngest(options?: {
+    readonly chunkSize?: number;
+    readonly singleBatch?: boolean;
+    readonly origin?: 'explicit' | 'defer' | 'auto';
+  }): void {
+    if (security.readOnly) return;
+    if (options?.singleBatch && bulkIngestDepth > 0) {
+      if (options.chunkSize && options.chunkSize > 0 && bulkChunkSize === 0) {
+        bulkChunkSize = Math.max(1, Math.trunc(options.chunkSize));
+      }
+      if (options.origin === 'explicit') bulkOrigin = 'explicit';
+      return;
+    }
     bulkIngestDepth += 1;
     if (options?.chunkSize && options.chunkSize > 0) {
       bulkChunkSize = Math.max(1, Math.trunc(options.chunkSize));
+    } else if (bulkChunkSize === 0) {
+      bulkChunkSize = DEFAULT_BULK_CHUNK_SIZE;
     }
     if (bulkIngestDepth === 1) {
+      bulkOrigin = options?.origin ?? 'explicit';
       const world = engine.store.getWorld('default');
       bulkTitleCache = new Map<string, CoreCardRecord>();
       for (const c of world.cards.values()) {
@@ -668,27 +712,102 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   }
 
   function endBulkIngest(options?: { readonly flush?: boolean }): { flushed: boolean; pendingOps: number } {
+    clearAutoBulkTimer();
     bulkIngestDepth = Math.max(0, bulkIngestDepth - 1);
     if (bulkIngestDepth > 0) {
       return { flushed: false, pendingOps: bulkPendingOps };
     }
-    bulkTitleCache = null;
-    bulkLinkKeys = null;
     const pendingOps = bulkPendingOps;
     const shouldFlush = options?.flush !== false;
     if (shouldFlush) {
       if (bulkPendingReindex) {
+        runReindexSemanticsNow();
         bulkPendingReindex = false;
-        reindexSemantics();
       }
       if (bulkPendingPersist) {
-        bulkPendingPersist = false;
         flushVaultToDisk({ intermediate: false });
+        bulkPendingPersist = false;
       }
     }
+    bulkTitleCache = null;
+    bulkLinkKeys = null;
     bulkPendingOps = 0;
     bulkChunkSize = 0;
+    bulkOrigin = null;
+    autoBulkCallCount = 0;
     return { flushed: shouldFlush && pendingOps > 0, pendingOps };
+  }
+
+  function flushPendingBulkWrites(): { flushed: boolean; pendingOps: number } {
+    clearAutoBulkTimer();
+    if (bulkIngestDepth === 0 && !bulkPendingPersist && !bulkPendingReindex) {
+      return { flushed: false, pendingOps: 0 };
+    }
+    if (bulkIngestDepth > 1) {
+      bulkIngestDepth = 1;
+    }
+    if (bulkIngestDepth === 1) {
+      return endBulkIngest({ flush: true });
+    }
+    const pendingOps = bulkPendingOps;
+    if (bulkPendingReindex) {
+      runReindexSemanticsNow();
+      bulkPendingReindex = false;
+    }
+    if (bulkPendingPersist) {
+      flushVaultToDisk({ intermediate: false });
+      bulkPendingPersist = false;
+    }
+    bulkPendingOps = 0;
+    bulkOrigin = null;
+    autoBulkCallCount = 0;
+    return { flushed: pendingOps > 0, pendingOps };
+  }
+
+  function ensureSemanticIndexFresh(): void {
+    if (bulkPendingReindex) {
+      runReindexSemanticsNow();
+      bulkPendingReindex = false;
+    }
+  }
+
+  function prepareAutoBulkIngest(): boolean {
+    if (security.readOnly) return false;
+    if (bulkIngestDepth > 0) return true;
+    const now = Date.now();
+    if (lastDefaultIngestAtMs > 0 && now - lastDefaultIngestAtMs <= DEFAULT_AUTO_BULK_WINDOW_MS) {
+      beginBulkIngest({ chunkSize: DEFAULT_BULK_CHUNK_SIZE, singleBatch: true, origin: 'auto' });
+      autoBulkCallCount = 0;
+      return true;
+    }
+    return false;
+  }
+
+  function completeAutoBulkIngestStep(): boolean {
+    lastDefaultIngestAtMs = Date.now();
+    if (bulkIngestDepth <= 0 || bulkOrigin !== 'auto') return false;
+    autoBulkCallCount += 1;
+    if (autoBulkCallCount >= DEFAULT_AUTO_BULK_MAX_CALLS) {
+      flushPendingBulkWrites();
+      return true;
+    }
+    clearAutoBulkTimer();
+    autoBulkTimer = setTimeout(() => {
+      autoBulkTimer = null;
+      if (bulkOrigin === 'auto' && !sessionClosed) {
+        try {
+          flushPendingBulkWrites();
+        } catch {
+          // keep pending state intact on background flush failure
+        }
+      }
+    }, DEFAULT_AUTO_BULK_IDLE_MS);
+    autoBulkTimer.unref?.();
+    return false;
+  }
+
+  function noteDefaultIngestCompleted(): void {
+    lastDefaultIngestAtMs = Date.now();
   }
 
   function resolveVisibleCardRefDetailed(
@@ -922,6 +1041,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       if (security.workspaceLocked) {
         throw new Error('Workspace switching is locked by Heimdall security configuration.');
       }
+      flushPendingBulkWrites();
       return loadWorkspaceDiskState(workspaceId);
     },
     allocateNextNuid,
@@ -934,6 +1054,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     reindexSemantics,
     beginBulkIngest,
     endBulkIngest,
+    flushPendingBulkWrites,
+    ensureSemanticIndexFresh,
+    prepareAutoBulkIngest,
+    completeAutoBulkIngestStep,
+    noteDefaultIngestCompleted,
     isBulkIngestActive: () => bulkIngestDepth > 0,
     noteBulkCardCreated,
     getBulkLinkKeys: () => (bulkIngestDepth > 0 && bulkLinkKeys ? bulkLinkKeys : undefined),
@@ -996,11 +1121,18 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getMyceliumNetwork: () => myceliumNetwork,
     getHelheimPager: () => colanderPager,
     close() {
-      idleScheduler?.close();
-      closeCartridgeConsole();
-      jobs.cancelAll();
-      lockHandle?.release();
-      lockHandle = null;
+      if (sessionClosed) return;
+      sessionClosed = true;
+      clearAutoBulkTimer();
+      try {
+        flushPendingBulkWrites();
+      } finally {
+        idleScheduler?.close();
+        closeCartridgeConsole();
+        jobs.cancelAll();
+        lockHandle?.release();
+        lockHandle = null;
+      }
     },
   };
   idleScheduler = createIdleSleepScheduler(sessionObj, resolvedIdleSleep);

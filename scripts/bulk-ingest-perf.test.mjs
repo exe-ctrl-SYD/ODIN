@@ -345,3 +345,304 @@ test('PR0 #4: single-call save unchanged, PR #22 tools/list ceilings intact, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('PR1 #1: deferSave schema, mid-batch semantic_search, bulk_begin/bulk_end 300-file MCP ingest under 96 MB', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr1-300-'));
+  try {
+    // 1. deferSave: true without bulk_begin activates bulk caches, skips per-call rewrite, and mid-batch semantic_search finds pending cards
+    {
+      const session = createHeadlessOdinSession({
+        dataRootDir: tmpDir,
+        workspaceId: 'defer-check',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const mcp = createOdinMcpServer(session);
+      const vaultPath = session.getWorkspacePaths().vaultPath;
+
+      for (let i = 0; i < 5; i += 1) {
+        const res = await callTool(mcp, i + 1, 'odin_yggdrasil', {
+          action: 'ingest',
+          sourceTitle: `src/def_${i}.ts`,
+          contentMode: 'code',
+          deferSave: true,
+          prose: `export function computeDeferred${i}(x: number): number { return x + ${i}; }\n`,
+        });
+        assert.equal(res.result.isError, undefined);
+      }
+      assert.equal(session.isBulkIngestActive(), true, 'deferSave: true must activate bulk mode');
+      assert.equal(fs.existsSync(vaultPath), false, 'deferred calls below chunkSize must not rewrite vault per call');
+
+      // Mid-batch semantic_search must flush/rebuild index and still keep batch active
+      const midSearch = await callTool(mcp, 100, 'odin_yggdrasil', {
+        action: 'semantic_search',
+        query: 'computeDeferred4',
+        topK: 5,
+      });
+      assert.ok((midSearch.result.structuredContent?.hits?.length ?? 0) >= 1, 'mid-batch semantic_search must find pending cards');
+      assert.equal(session.isBulkIngestActive(), true, 'mid-batch semantic_search must keep batch open');
+
+      const endRes = await callTool(mcp, 101, 'odin_yggdrasil', { action: 'bulk_end' });
+      assert.equal(endRes.result.structuredContent?.ok, true);
+      assert.equal(endRes.result.structuredContent?.flushed, true);
+      assert.ok(fs.existsSync(vaultPath), 'bulk_end must persist deferred cards');
+      session.close();
+    }
+
+    // 2. 300 synthetic files via bulk_begin -> ingest -> bulk_end in 96 MB subprocess
+    const childCode = `
+      import { createHeadlessOdinSession, createOdinMcpServer } from './packages/mcp/dist/index.js';
+      const dataRootDir = process.argv[1];
+      const session = createHeadlessOdinSession({
+        dataRootDir,
+        workspaceId: 'bulk-300',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const mcp = createOdinMcpServer(session);
+      const t0 = performance.now();
+      const beginRes = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'odin_yggdrasil', arguments: { action: 'bulk_begin' } } });
+      if (!beginRes?.result?.structuredContent?.ok) throw new Error('bulk_begin failed');
+      for (let i = 0; i < 300; i += 1) {
+        const res = await mcp.router.handleMessage({
+          jsonrpc: '2.0',
+          id: i + 2,
+          method: 'tools/call',
+          params: {
+            name: 'odin_yggdrasil',
+            arguments: {
+              action: 'ingest',
+              sourceTitle: 'src/b300_' + i + '.ts',
+              contentMode: 'code',
+              prose: 'export function fn300_' + i + '(n: number): number { return n + ' + i + '; }\\n',
+            },
+          },
+        });
+        if (res?.result?.isError) throw new Error('ingest 300 failed at ' + i);
+      }
+      const endRes = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 999, method: 'tools/call', params: { name: 'odin_yggdrasil', arguments: { action: 'bulk_end' } } });
+      const elapsedMs = Math.round(performance.now() - t0);
+      const heapMb = Math.round(process.memoryUsage().heapUsed / 104857.6) / 10;
+      const cardsInRam = session.getWorld().cards.size;
+      session.close();
+      console.log(JSON.stringify({ flushed: endRes?.result?.structuredContent?.flushed, pendingOps: endRes?.result?.structuredContent?.pendingOps, elapsedMs, heapMb, cardsInRam }));
+    `;
+    const out = execFileSync(
+      process.execPath,
+      ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', childCode, tmpDir],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out.trim().split(/\r?\n/).pop());
+    assert.equal(parsed.flushed, true);
+    assert.equal(parsed.pendingOps, 300);
+    assert.ok(parsed.cardsInRam >= 300);
+    assert.ok(parsed.heapMb < 96);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR1 #2: 1,200 synthetic files via odin_yggdrasil bulk_begin/bulk_end finish under 60s at 96 MB / 2 MB cap and survive reopen', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr1-1200-'));
+  try {
+    const childCode = `
+      import { createHeadlessOdinSession, createOdinMcpServer } from './packages/mcp/dist/index.js';
+      const dataRootDir = process.argv[1];
+      const session = createHeadlessOdinSession({
+        dataRootDir,
+        workspaceId: 'bulk-1200',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const mcp = createOdinMcpServer(session);
+      const t0 = performance.now();
+      let peakHeapMb = 0;
+      await mcp.router.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'odin_yggdrasil', arguments: { action: 'bulk_begin' } } });
+      for (let i = 0; i < 1200; i += 1) {
+        const res = await mcp.router.handleMessage({
+          jsonrpc: '2.0',
+          id: i + 2,
+          method: 'tools/call',
+          params: {
+            name: 'odin_yggdrasil',
+            arguments: {
+              action: 'ingest',
+              sourceTitle: 'src/m1200_' + i + '.ts',
+              contentMode: 'code',
+              prose: 'export function fn1200_' + i + '(n: number): number { return n + ' + i + '; }\\nexport const PAYLOAD_' + i + ' = "' + 'p'.repeat(420) + '";\\n',
+            },
+          },
+        });
+        if (res?.result?.isError) throw new Error('ingest 1200 failed at ' + i);
+        if (i % 100 === 0) {
+          const mb = process.memoryUsage().heapUsed / (1024 * 1024);
+          if (mb > peakHeapMb) peakHeapMb = mb;
+        }
+      }
+      const endRes = await mcp.router.handleMessage({ jsonrpc: '2.0', id: 5000, method: 'tools/call', params: { name: 'odin_yggdrasil', arguments: { action: 'bulk_end' } } });
+      const mbEnd = process.memoryUsage().heapUsed / (1024 * 1024);
+      if (mbEnd > peakHeapMb) peakHeapMb = mbEnd;
+      const elapsedMs = Math.round(performance.now() - t0);
+      const totalCards = session.getWorld().cards.size;
+      const coldCount = session.getHelheimPager()?.getColdCardCount?.() ?? 0;
+      session.close();
+
+      // Reopen and verify survival (including cold cards via lookup)
+      const reopened = createHeadlessOdinSession({
+        dataRootDir,
+        workspaceId: 'bulk-1200',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: true, profile: 'full', crucibleOptOut: true },
+      });
+      const hit0 = reopened.findVisibleCardByRef('src/m1200_0.ts', 'creator:test', 'creator');
+      const hitLast = reopened.findVisibleCardByRef('src/m1200_1199.ts', 'creator:test', 'creator');
+      reopened.close();
+      console.log(JSON.stringify({
+        flushed: endRes?.result?.structuredContent?.flushed,
+        pendingOps: endRes?.result?.structuredContent?.pendingOps,
+        elapsedMs,
+        peakHeapMb: Math.round(peakHeapMb * 10) / 10,
+        totalCards,
+        coldCount,
+        foundFirst: Boolean(hit0),
+        foundLast: Boolean(hitLast),
+      }));
+    `;
+    const out = execFileSync(
+      process.execPath,
+      ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', childCode, tmpDir],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out.trim().split(/\r?\n/).pop());
+    assert.equal(parsed.flushed, true);
+    assert.equal(parsed.pendingOps, 1200);
+    assert.ok(parsed.elapsedMs < 60000, `1,200-file bulk ingest took ${parsed.elapsedMs}ms (>= 60,000ms)`);
+    assert.ok(parsed.peakHeapMb < 96, `peak heap ${parsed.peakHeapMb}MB >= 96MB`);
+    assert.equal(parsed.foundFirst, true, 'first ingested card must survive reopen (including cold paging)');
+    assert.equal(parsed.foundLast, true, 'last ingested card must survive reopen');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR1 #3: flush on close, switchWorkspace, stdin close, auto-batch idle, and read-only guard', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr1-hooks-'));
+  try {
+    // 1. Read-only session rejects bulk_begin/bulk_end and never writes on deferSave
+    {
+      const ro = createHeadlessOdinSession({
+        dataRootDir: tmpDir,
+        workspaceId: 'ro-ws',
+        skipLockfile: true,
+        security: { maxRole: 'external', readOnly: true, profile: 'full', crucibleOptOut: true },
+      });
+      const roMcp = createOdinMcpServer(ro);
+      const b = await callTool(roMcp, 1, 'odin_yggdrasil', { action: 'bulk_begin' });
+      assert.ok(Boolean(b.error) || b.result?.isError === true);
+      const e = await callTool(roMcp, 2, 'odin_yggdrasil', { action: 'bulk_end' });
+      assert.ok(Boolean(e.error) || e.result?.isError === true);
+      await callTool(roMcp, 3, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/ro.ts',
+        deferSave: true,
+        prose: 'export const RO = 1;\n',
+      });
+      assert.equal(ro.isBulkIngestActive(), false);
+      assert.equal(fs.existsSync(ro.getWorkspacePaths().vaultPath), false);
+      ro.close();
+    }
+
+    // 2. switchWorkspace flushes pending writes to original workspace BEFORE switching
+    {
+      const sw = createHeadlessOdinSession({
+        dataRootDir: tmpDir,
+        workspaceId: 'ws-orig',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const swMcp = createOdinMcpServer(sw);
+      const origVaultPath = sw.getWorkspacePaths().vaultPath;
+      await callTool(swMcp, 1, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/sw_pending.ts',
+        contentMode: 'code',
+        deferSave: true,
+        prose: 'export function swPendingFn() { return 7; }\n',
+      });
+      assert.equal(fs.existsSync(origVaultPath), false);
+      sw.switchWorkspace('ws-next');
+      assert.ok(fs.existsSync(origVaultPath), 'switchWorkspace must flush pending writes to original workspace');
+      const loadedOrig = loadWorldVaultFromDisk(origVaultPath);
+      assert.ok(loadedOrig.cards.some((c) => c.fields?.file_path === 'src/sw_pending.ts' || c.title === 'src/sw_pending.ts'));
+      sw.close();
+    }
+
+    // 3. close() flushes pending deferred writes once cleanly
+    {
+      const cl = createHeadlessOdinSession({
+        dataRootDir: tmpDir,
+        workspaceId: 'ws-close',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const clMcp = createOdinMcpServer(cl);
+      const clVaultPath = cl.getWorkspacePaths().vaultPath;
+      await callTool(clMcp, 1, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/on_close.ts',
+        contentMode: 'code',
+        deferSave: true,
+        prose: 'export function onCloseFn() { return 9; }\n',
+      });
+      assert.equal(fs.existsSync(clVaultPath), false);
+      cl.close();
+      assert.ok(fs.existsSync(clVaultPath), 'close() must flush pending deferred writes');
+    }
+
+    // 4. Auto-batch idle flush after rapid default calls
+    {
+      const ab = createHeadlessOdinSession({
+        dataRootDir: tmpDir,
+        workspaceId: 'ws-autobatch',
+        skipLockfile: true,
+        security: { maxRole: 'creator', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      const abMcp = createOdinMcpServer(ab);
+      await callTool(abMcp, 1, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/ab_1.ts',
+        contentMode: 'code',
+        prose: 'export function ab1() { return 1; }\n',
+      });
+      await callTool(abMcp, 2, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/ab_2.ts',
+        contentMode: 'code',
+        prose: 'export function ab2() { return 2; }\n',
+      });
+      assert.equal(ab.isBulkIngestActive(), true, 'closely-spaced default calls should auto-batch');
+      await new Promise((r) => setTimeout(r, 1500));
+      assert.equal(ab.isBulkIngestActive(), false, 'idle timer should auto-flush and close auto-batch');
+      const v = loadWorldVaultFromDisk(ab.getWorkspacePaths().vaultPath);
+      assert.ok(v.cards.some((c) => c.title === 'src/ab_2.ts' || c.fields?.file_path === 'src/ab_2.ts'));
+      ab.close();
+    }
+
+    // 5. Stdio CLI stdin-close flushes pending deferred writes
+    {
+      const cliInput = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'odin_yggdrasil', arguments: { action: 'ingest', sourceTitle: 'src/stdin_close.ts', contentMode: 'code', deferSave: true, prose: 'export function stdinCloseFn() { return 11; }\n' } } }),
+      ].join('\n') + '\n';
+      execFileSync(
+        process.execPath,
+        ['--max-old-space-size=96', '--max-semi-space-size=2', 'packages/mcp/dist/cli.js', '--data-dir', tmpDir, '--workspace', 'ws-stdin', '--profile', 'full'],
+        { cwd: REPO_ROOT, input: cliInput, encoding: 'utf8' },
+      );
+      const stdinVault = loadWorldVaultFromDisk(path.join(tmpDir, 'workspaces', 'ws-stdin', 'vault.json'));
+      assert.ok(stdinVault && stdinVault.cards.some((c) => c.title === 'src/stdin_close.ts' || c.fields?.file_path === 'src/stdin_close.ts'), 'stdin close must flush deferred writes');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

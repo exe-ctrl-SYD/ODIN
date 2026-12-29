@@ -3989,12 +3989,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 4. ODIN_YGGDRASIL — Chunked Prose Ingestion, Int8 Semantic Search & Caller-as-Transducer Whispers
   const yggdrasilSchema = z.object({
     action: z
-      .enum(['ingest', 'semantic_search', 'agenda', 'inspect_gap', 'resolve_whisper', 'scan_gaps'])
+      .enum(['ingest', 'bulk_begin', 'bulk_end', 'semantic_search', 'agenda', 'inspect_gap', 'resolve_whisper', 'scan_gaps'])
       .describe('Chunk-ingest prose, search quantized Int8 semantic index, or inspect/resolve [TBD] whispers via Caller-as-Transducer + Proprioception Gate.'),
     prose: z.string().optional().describe('Document or prose text to ingest via analyzeLargeProseInChunks.'),
     sourceTitle: z.string().optional().describe('Optional title/source label for ingested prose.'),
     splitByHeadings: z.boolean().optional().describe('Split on #..### headings.'),
     contentMode: z.enum(['auto', 'prose', 'code']).optional(),
+    deferSave: z.boolean().optional().describe('Defer reindex and vault save.'),
     query: z.string().optional().describe('Search query for semantic_search or target whisper ID/term for inspect_gap / resolve_whisper.'),
     whisperId: z.string().optional().describe('Whisper ID to inspect or resolve.'),
     proposedGloss: z.string().optional().describe('Caller LLM proposed definition/value for resolve_whisper.'),
@@ -4021,10 +4022,51 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const lexicon = session.getLexicon();
       const skipBulkTbdBefore =
         args.action === 'ingest' &&
-        (Boolean((args as { deferSave?: unknown }).deferSave) || Boolean(session.isBulkIngestActive?.()));
+        (Boolean(args.deferSave) || Boolean(session.isBulkIngestActive?.()));
       const tbdBefore = skipBulkTbdBefore ? 0 : session.countVisibleTbds(eff.observer, eff.role);
 
+      if (args.action === 'bulk_begin') {
+        if (session.security.readOnly) {
+          return makeToolResult(
+            'Read-only MCP session cannot start a writable bulk ingest.',
+            { ok: false, action: 'bulk_begin', error: 'read_only' },
+            true,
+          );
+        }
+        session.beginBulkIngest?.({ chunkSize: 250, singleBatch: true, origin: 'explicit' });
+        return makeToolResult(
+          'Bulk ingest mode started (chunkSize=250).',
+          { ok: true, action: 'bulk_begin', bulkActive: Boolean(session.isBulkIngestActive?.()), chunkSize: 250 },
+        );
+      }
+
+      if (args.action === 'bulk_end') {
+        if (session.security.readOnly) {
+          return makeToolResult(
+            'Read-only MCP session cannot flush a writable bulk ingest.',
+            { ok: false, action: 'bulk_end', error: 'read_only' },
+            true,
+          );
+        }
+        const flushedInfo = session.endBulkIngest?.({ flush: true }) ?? { flushed: false, pendingOps: 0 };
+        if (flushedInfo.flushed) {
+          rpcCtx.notifyResourceUpdated('odin://vault/summary');
+          rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
+        }
+        return makeToolResult(
+          `Bulk ingest finished (flushed=${flushedInfo.flushed}, pendingOps=${flushedInfo.pendingOps}).`,
+          {
+            ok: true,
+            action: 'bulk_end',
+            flushed: flushedInfo.flushed,
+            pendingOps: flushedInfo.pendingOps,
+            bulkActive: Boolean(session.isBulkIngestActive?.()),
+          },
+        );
+      }
+
       if (args.action === 'semantic_search') {
+        session.ensureSemanticIndexFresh?.();
         const q = String(args.query ?? '').trim();
         const topK = args.topK ?? 8;
         const qLow = q.toLowerCase();
@@ -4365,7 +4407,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
-        const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+        const explicitDeferSave = Boolean(args.deferSave);
+        if (explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+          session.beginBulkIngest?.({ chunkSize: 250, singleBatch: true, origin: 'defer' });
+        } else if (!explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+          session.prepareAutoBulkIngest?.();
+        }
         const bulkActive = Boolean(session.isBulkIngestActive?.());
         const skipPerCallScans = explicitDeferSave || bulkActive;
         const ingested = ingestStoredPassage({
@@ -4438,6 +4485,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!explicitDeferSave || bulkActive) {
           session.reindexSemantics();
           session.persistVault();
+          if (!explicitDeferSave) {
+            if (bulkActive) {
+              session.completeAutoBulkIngestStep?.();
+            } else {
+              session.noteDefaultIngestCompleted?.();
+            }
+          }
         }
         session.crucible.recordStep({
           tool: 'odin_yggdrasil',

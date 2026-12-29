@@ -277,7 +277,10 @@ async function main(): Promise<void> {
   });
   const mcpServer = createOdinMcpServer(session);
 
+  let shuttingDown = false;
   const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     mcpServer.close();
   };
   process.on('SIGINT', () => {
