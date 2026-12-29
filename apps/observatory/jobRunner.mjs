@@ -26,6 +26,10 @@ function makeIdleJobStatus() {
     phase: 'idle',
     cardsSoFar: 0,
     linksSoFar: 0,
+    filesDone: 0,
+    totalFiles: 0,
+    bytesDone: 0,
+    totalBytes: 0,
     chunksDone: 0,
     totalChunks: 0,
     elapsedMs: 0,
@@ -65,6 +69,10 @@ export function createJobRunner({ onStopSleep } = {}) {
       phase: src.phase,
       cardsSoFar: src.cardsSoFar,
       linksSoFar: src.linksSoFar,
+      filesDone: src.filesDone ?? 0,
+      totalFiles: src.totalFiles ?? 0,
+      bytesDone: src.bytesDone ?? 0,
+      totalBytes: src.totalBytes ?? 0,
       chunksDone: src.chunksDone,
       totalChunks: src.totalChunks,
       elapsedMs: activeJob ? Date.now() - activeJob.startedAtMs : src.elapsedMs,
@@ -166,7 +174,9 @@ export function createJobRunner({ onStopSleep } = {}) {
     if (!job || activeJob !== job) return;
     const force =
       (patch.phase !== undefined && patch.phase !== job.phase) ||
-      (job.totalChunks === 0 && Number(patch.totalChunks) > 0);
+      (job.totalChunks === 0 && Number(patch.totalChunks) > 0) ||
+      (job.totalFiles === 0 && Number(patch.totalFiles) > 0) ||
+      (job.totalBytes === 0 && Number(patch.totalBytes) > 0);
     Object.assign(job, patch);
     broadcastJobProgress(force);
   };

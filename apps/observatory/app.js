@@ -7614,6 +7614,14 @@ function formatJobPhaseLabel(phase) {
   return map[phase] || String(phase || 'Working');
 }
 
+function formatJobByteCount(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function renderJobProgress(job) {
   const bar = document.getElementById('global-job-progress-bar');
   if (!bar || !job) return;
@@ -7622,6 +7630,13 @@ function renderJobProgress(job) {
   const msgEl = document.getElementById('job-progress-message');
   const fillEl = document.getElementById('job-progress-fill');
   const stopBtn = document.getElementById('btn-stop-active-job');
+
+  const filesDone = Number(job.filesDone) || 0;
+  const totalFiles = Number(job.totalFiles) || 0;
+  const bytesDone = Number(job.bytesDone) || 0;
+  const totalBytes = Number(job.totalBytes) || 0;
+  const filePart = totalFiles > 0 ? `Files: ${filesDone}/${totalFiles} • ` : '';
+  const bytePart = totalBytes > 0 ? `Bytes: ${formatJobByteCount(bytesDone)}/${formatJobByteCount(totalBytes)} • ` : '';
 
   if (job.active) {
     if (progressHideTimer) {
@@ -7637,11 +7652,19 @@ function renderJobProgress(job) {
     const elapsedSec = ((Number(job.elapsedMs) || 0) / 1000).toFixed(1);
     const chunkPart = job.totalChunks > 0 ? ` • Chunks: ${job.chunksDone}/${job.totalChunks}` : '';
     if (countsEl) {
-      countsEl.textContent = `Cards: ${job.cardsSoFar ?? 0} • Links: ${job.linksSoFar ?? 0}${chunkPart} • Elapsed: ${elapsedSec}s`;
+      countsEl.textContent = `${filePart}${bytePart}Cards: ${job.cardsSoFar ?? 0} • Links: ${job.linksSoFar ?? 0}${chunkPart} • Elapsed: ${elapsedSec}s`;
     }
     if (msgEl) msgEl.textContent = job.message || '';
     if (fillEl) {
-      if (job.totalChunks > 0) {
+      if (totalBytes > 0) {
+        const pct = Math.max(5, Math.min(100, Math.round((bytesDone / totalBytes) * 100)));
+        fillEl.classList.remove('indeterminate');
+        fillEl.style.width = `${pct}%`;
+      } else if (totalFiles > 0) {
+        const pct = Math.max(5, Math.min(100, Math.round((filesDone / totalFiles) * 100)));
+        fillEl.classList.remove('indeterminate');
+        fillEl.style.width = `${pct}%`;
+      } else if (job.totalChunks > 0) {
         const pct = Math.max(5, Math.min(100, Math.round((job.chunksDone / job.totalChunks) * 100)));
         fillEl.classList.remove('indeterminate');
         fillEl.style.width = `${pct}%`;
