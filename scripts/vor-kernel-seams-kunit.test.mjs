@@ -35,6 +35,7 @@ function buildKernelSeamsFixture(dir) {
     `#ifndef _LINUX_SCHED_CORE_H
 #define _LINUX_SCHED_CORE_H
 #define SCHED_IOCTL_PING _IOW('s', 1, int)
+#define EXPORT_SYMBOL_TEMPLATE(x) EXPORT_SYMBOL(x)
 extern int sched_enqueue(int pid);
 #endif
 `,
@@ -180,6 +181,7 @@ test('VorKernelSeams #1: EXPORT_SYMBOL*, SYSCALL, UAPI, ops tables, Kconfig/Make
 
     assert.ok(!out.includes('supersecret'), 'secret .env values must never appear in seam report');
     assert.ok(!report.unmatchedWaysIn.some((u) => u.seam.key.includes('commented_out_should_not_emit')), 'commented-out EXPORT_SYMBOL must not emit');
+    assert.ok(!report.unmatchedWaysIn.some((u) => u.seam.key === 'ksym:x'), 'LK-004: #define EXPORT_SYMBOL(x) macro template must not emit ksym:x');
 
     // ksym match (both direct symbol_get and link-assisted C call)
     assert.ok(
@@ -264,6 +266,10 @@ test('VorKernelSeams #2: Gjallarhorn KUnit & kselftest circuits and Kconfig/Make
       path.join(repo, 'subsys_a/core_kunit_test.c'),
       '#include "core.h"\nstatic void test_a(struct kunit *t) { a_compute(1); }\nstatic struct kunit_case c[] = { KUNIT_CASE(test_a), {} };\n',
     );
+    writeFile(
+      path.join(repo, 'subsys_a/tests/helper-kunit.h'),
+      '#ifndef _HELPER_KUNIT_H\n#define _HELPER_KUNIT_H\nstatic inline void kunit_helper(void) {}\n#endif\n',
+    );
     writeFile(path.join(repo, 'subsys_a/Kconfig'), 'config SUBSYS_A\n\tbool "A"\n');
     writeFile(path.join(repo, 'subsys_a/Makefile'), 'obj-$(CONFIG_SUBSYS_A) += core.o\n');
 
@@ -299,6 +305,7 @@ test('VorKernelSeams #2: Gjallarhorn KUnit & kselftest circuits and Kconfig/Make
       planA.selectedCircuits.map((c) => c.id),
       ['kunit:subsys_a'],
     );
+    assert.ok(planA.allCircuits.some((c) => c.id === 'kunit:subsys_a/tests'), 'LK-009: *-kunit.h headers must group into kunit:* circuit');
     assert.ok(planA.huginn.proofChains.length >= 1, 'expected A* proof chain to KUnit test');
     assert.ok(planA.lotoFooter.includes('MASTER CHECK:'));
 

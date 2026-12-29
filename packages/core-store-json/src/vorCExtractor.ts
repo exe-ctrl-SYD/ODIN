@@ -15,6 +15,7 @@ import type {
 
 export const MAX_C_DEFINE_CONSTS = 32;
 export const MAX_C_SYMBOLS_PER_FILE = 128;
+export const MAX_C_SOURCE_SYMBOLS_PER_FILE = 512;
 const MAX_C_PP_LINES = 32;
 const MAX_C_PP_CHARS = 4096;
 const MAX_C_DECL_LINES = 12;
@@ -268,6 +269,7 @@ function cleanDocCommentLine(raw: string): string {
   if (s.startsWith('Copyright')) return '';
   if (/^[-=*_#]{3,}$/.test(s)) return '';
   if (/^@(?:param|return|retval|arg|ingroup|brief|file)\b/i.test(s)) return '';
+  if (/^@[A-Za-z_][A-Za-z0-9_]*:/.test(s)) return '';
   if (/^(?:Return|Context|Locking|Note):/i.test(s)) return '';
   return s;
 }
@@ -551,8 +553,9 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   const active: ActiveCBlock[] = [];
   let awaitingTypedefBlock: ActiveCBlock | null = null;
 
+  const maxSymbols = isHeader ? MAX_C_SYMBOLS_PER_FILE : MAX_C_SOURCE_SYMBOLS_PER_FILE;
   const emitSymbol = (sym: AstSymbolRecord): void => {
-    if (!sym.name || typeof sym.name !== 'string' || symbols.length >= MAX_C_SYMBOLS_PER_FILE) return;
+    if (!sym.name || typeof sym.name !== 'string' || symbols.length >= maxSymbols) return;
     symbols.push(sym);
   };
 
@@ -640,6 +643,10 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     const fnMacro = C_DEFINE_FN_RE.exec(rawDir.trim());
     if (fnMacro) {
       const name = fnMacro[1];
+      if (name.length < 2 || C_CONTROL_NAMES.has(name) || C_KEYWORDS_AND_HELPERS.has(name)) {
+        pendingDocLines = [];
+        return;
+      }
       const body = fnMacro[3] ?? '';
       const calls = new Set<string>();
       if (body) {
@@ -665,12 +672,12 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     if (objMacro) {
       const name = objMacro[1];
       const value = (objMacro[2] ?? '').trim();
-      // Skip empty include guards like `#define _LINUX_SCHED_H`
-      if (!value) {
+      // Skip empty include guards like `#define _LINUX_SCHED_H`, 1-char macros, and C keywords
+      if (!value || name.length < 2 || C_CONTROL_NAMES.has(name) || C_KEYWORDS_AND_HELPERS.has(name)) {
         pendingDocLines = [];
         return;
       }
-      if (defineConstCount >= MAX_C_DEFINE_CONSTS || symbols.length >= MAX_C_SYMBOLS_PER_FILE) {
+      if (defineConstCount >= MAX_C_DEFINE_CONSTS || symbols.length >= maxSymbols) {
         pendingDocLines = [];
         return;
       }

@@ -739,20 +739,23 @@ export function extractSeamsFromSource(
         continue;
       }
 
-      C_EXPORT_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
-      while ((m = C_EXPORT_RE.exec(cleaned)) !== null) {
-        addSeam({
-          kind: 'exports_symbol',
-          key: `ksym:${m[1]}`,
-          direction: 'in',
-          rawTarget: m[1],
-          file: normFile,
-          line: lineNo,
-          span: `${normFile}:${lineNo}`,
-          ...(scope ? { scope } : {}),
-          confidenceTier: 'static_match',
-        });
+      if (!trimmedC.startsWith('#')) {
+        C_EXPORT_RE.lastIndex = 0;
+        while ((m = C_EXPORT_RE.exec(cleaned)) !== null) {
+          if (m[1].length < 2) continue;
+          addSeam({
+            kind: 'exports_symbol',
+            key: `ksym:${m[1]}`,
+            direction: 'in',
+            rawTarget: m[1],
+            file: normFile,
+            line: lineNo,
+            span: `${normFile}:${lineNo}`,
+            ...(scope ? { scope } : {}),
+            confidenceTier: 'static_match',
+          });
+        }
       }
 
       C_SYM_GET_RE.lastIndex = 0;

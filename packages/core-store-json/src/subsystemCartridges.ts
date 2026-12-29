@@ -363,41 +363,44 @@ export class SubsystemCartridgeShelf {
     return path.join(this.cartridgesDir, safeId);
   }
 
-  private loadAllCatalogs(): SubsystemCartridgeCatalog[] {
-    if (!fs.existsSync(this.cartridgesDir)) return [];
+  private forEachCatalog(fn: (cat: SubsystemCartridgeCatalog) => void | boolean): void {
+    if (!fs.existsSync(this.cartridgesDir)) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(this.cartridgesDir, { withFileTypes: true });
     } catch {
-      return [];
+      return;
     }
     entries.sort((a, b) => compareCodeUnit(a.name, b.name));
-    const out: SubsystemCartridgeCatalog[] = [];
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const romDir = path.join(this.cartridgesDir, ent.name);
       if (!fs.existsSync(path.join(romDir, 'manifest.json'))) continue;
       const cat = loadSubsystemCartridgeCatalog(romDir);
-      if (cat) out.push(cat);
+      if (!cat) continue;
+      if (fn(cat) === false) break;
     }
-    return out;
   }
 
   public listAvailable(_role: ObserverRole = 'creator'): SubsystemCartridgeSummary[] {
     const mountedSet = new Set(this.console.listCartridgeIds());
-    return this.loadAllCatalogs().map((cat) => ({
-      subsystemId: cat.subsystemId,
-      scope: cat.scope,
-      romDir: path.join(this.cartridgesDir, cat.subsystemId),
-      mounted: mountedSet.has(cat.subsystemId),
-      fileCount: cat.fileCount,
-      symbolCount: cat.symbolCount,
-      cardCount: cat.cardCount,
-      shardCounts: cat.shardCounts,
-      exportedKsymsCount: cat.exportedKsyms.length,
-      kconfigCount: cat.kconfigSymbols.length,
-      syscallsCount: cat.syscalls.length,
-    }));
+    const out: SubsystemCartridgeSummary[] = [];
+    this.forEachCatalog((cat) => {
+      out.push({
+        subsystemId: cat.subsystemId,
+        scope: cat.scope,
+        romDir: path.join(this.cartridgesDir, cat.subsystemId),
+        mounted: mountedSet.has(cat.subsystemId),
+        fileCount: cat.fileCount,
+        symbolCount: cat.symbolCount,
+        cardCount: cat.cardCount,
+        shardCounts: cat.shardCounts,
+        exportedKsymsCount: cat.exportedKsyms.length,
+        kconfigCount: cat.kconfigSymbols.length,
+        syscallsCount: cat.syscalls.length,
+      });
+    });
+    return out;
   }
 
   public mount(subsystemId: string, role: ObserverRole = 'creator'): {
@@ -460,14 +463,14 @@ export class SubsystemCartridgeShelf {
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
     const hits: SubsystemCartridgeLookupHit[] = [];
 
-    for (const cat of this.loadAllCatalogs()) {
-      if (filterIds && !filterIds.has(cat.subsystemId)) continue;
+    this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
       const entries = Object.prototype.hasOwnProperty.call(cat.symbols, symbolName)
         ? cat.symbols[symbolName]
         : undefined;
-      if (!entries || entries.length === 0) continue;
+      if (!entries || entries.length === 0) return;
       const visibleEntries = entries.filter((e) => allowed.has(e.shard));
-      if (visibleEntries.length === 0) continue;
+      if (visibleEntries.length === 0) return;
 
       this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
         for (const entry of visibleEntries) {
@@ -482,7 +485,7 @@ export class SubsystemCartridgeShelf {
           });
         }
       });
-    }
+    });
     return hits;
   }
 
@@ -501,10 +504,10 @@ export class SubsystemCartridgeShelf {
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
     const hits: SubsystemCartridgeLookupHit[] = [];
 
-    for (const cat of this.loadAllCatalogs()) {
-      if (filterIds && !filterIds.has(cat.subsystemId)) continue;
+    this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
       const visibleEntries = cat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
-      if (visibleEntries.length === 0) continue;
+      if (visibleEntries.length === 0) return;
 
       this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
         for (const entry of visibleEntries) {
@@ -519,7 +522,7 @@ export class SubsystemCartridgeShelf {
           });
         }
       });
-    }
+    });
     return hits;
   }
 
@@ -643,7 +646,7 @@ export class SubsystemCartridgeShelf {
     role: ObserverRole = 'creator',
   ): CrossCartridgeBoundaryReport {
     const allowed = new Set<RomShardName>(allowedShardsForRole(role));
-    const catalogs = this.loadAllCatalogs();
+    let totalSubsystems = 0;
     let totalColdCards = 0;
 
     const ksymProducers = new Map<string, Set<string>>();
@@ -651,7 +654,8 @@ export class SubsystemCartridgeShelf {
     const kconfigSubs = new Map<string, Set<string>>();
     const headerSubs = new Map<string, Set<string>>();
 
-    for (const cat of catalogs) {
+    this.forEachCatalog((cat) => {
+      totalSubsystems += 1;
       totalColdCards += cat.cardCount;
       for (const sym of cat.exportedKsyms) {
         let s = ksymProducers.get(sym);
@@ -687,7 +691,7 @@ export class SubsystemCartridgeShelf {
         }
         s.add(cat.subsystemId);
       }
-    }
+    });
 
     const matchedKsyms: Array<{ symbol: string; producers: string[]; consumers: string[] }> = [];
     for (const sym of Array.from(ksymProducers.keys()).sort(compareCodeUnit)) {
@@ -720,7 +724,7 @@ export class SubsystemCartridgeShelf {
     }
 
     return {
-      totalSubsystems: catalogs.length,
+      totalSubsystems,
       totalColdCards,
       matchedKsyms,
       sharedKconfig,
