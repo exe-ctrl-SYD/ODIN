@@ -23,15 +23,15 @@ import { createCorePantheonTools } from './tools/pantheonTools';
 
 export const ODIN_MCP_INSTRUCTIONS = [
   'Odin Neuro-Cognitive Contextual Language Model (NCCLM) MCP Server.',
-  '1. STRICT BOX & LID: Use `odin_huginn` (`lid`, `search`, `bfs`, `path`) or `odin_muninn` (`context`) first; only call `odin_huginn` (`action: "open"`) when raw Box prose/LoreScript is needed.',
+  '1. STRICT BOX & LID (Recommended Recipe): Search with `odin_huginn` (`search`, `ask`, `lid`, `bfs`, `path`) or `odin_muninn` (`context`) first, then call `odin_huginn` (`action: "open"`) only for the specific card you need.',
   '2. SYMBOLIC CO-PROCESSORS: Offload constraint puzzles (`odin_solver` `csp_solve`), highest-information clue picking (`next_best_clue`, `bayes_voi`), multi-hypothesis debate (`odin_valkyrie` `tournament`), and multi-source evidence weighing (`odin_synthesis` `weigh_evidence`) to Odin instead of guessing.',
   '3. HONEST [TBD] & VERIFIED WRITES: Never coerce `[TBD]` unknowns to `0`. Mutate canon via `odin_mimir` (with undoable `batchId`) or `odin_valkyrie` (`promote` via Freya).',
-  '4. DYNAMIC PROFILES: In `lite` profile, call `odin_huginn({ action: "mount_organ", query: "all" })` to dynamically mount specialist Pantheon tools.',
+  '4. MEMORY EFFICIENCY (`--profile=lite` Recommended): Use `--profile=lite` for low-memory / lean `tools/list` sessions and call `odin_huginn({ action: "mount_organ", query: "all" })` to mount specialist Pantheon tools on demand.',
 ].join('\n');
 
 export const ODIN_MCP_READ_ONLY_INSTRUCTIONS = [
   'Odin Neuro-Cognitive Contextual Language Model (NCCLM) MCP Server (READ-ONLY).',
-  '1. STRICT BOX & LID: Use `odin_huginn` (`lid`, `search`, `bfs`, `path`) and read-only `odin://` resources first; only call `odin_huginn` (`action: "open"`) when raw Box prose/LoreScript is needed.',
+  '1. STRICT BOX & LID (Recommended Recipe): Search with `odin_huginn` (`search`, `ask`, `lid`, `bfs`, `path`) and read-only `odin://` resources first, then call `odin_huginn` (`action: "open"`) only for the specific card you need.',
   '2. SYMBOLIC CO-PROCESSORS: Use `odin_solver` (`csp_solve`, `next_best_clue`, `bayes_voi`, `mcts_search`, `influence_diffuse`) and `odin_lorescript` (`compile`, `eval`, `query`, `lint`, `gbnf_grammar`).',
   '3. HONEST [TBD]: Never coerce `[TBD]` unknowns to `0`. Mutating tools (`odin_mimir`, `odin_muninn`, `odin_yggdrasil`, `odin_norn`, `odin_valkyrie`, `odin_synthesis`, `odin_cortex`, `odin_crucible`) are disabled in this read-only session.',
 ].join('\n');

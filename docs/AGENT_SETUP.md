@@ -73,7 +73,8 @@ Configure your MCP client with the stdio server pointing at the absolute path to
 
 Optional stdio profiles / flags:
 
-- **Compact local-SLM profile (`--profile=lite`):** keeps `tools/list` lean; call `odin_huginn({ action: "mount_organ", query: "all" })` to mount specialist tools on demand.
+- **Recommended for memory & context efficiency (`--profile=lite`):** Keeps `tools/list` lean (~10.4k chars instead of ~21.9k) so less prompt/RAM budget is consumed up front. Call `odin_huginn({ action: "mount_organ", query: "all" })` only if you need specialist tools on demand.
+  - **Recommended recipe:** 1) Search with `odin_huginn` (`search` / `ask` / `lid`), 2) inspect only the needed card with `odin_huginn({ action: "open", cardRef: "<nuid>" })`.
   ```json
   "args": ["--max-old-space-size=96", "--max-semi-space-size=2", "/ABS/PATH/TO/ODIN/packages/mcp/dist/cli.js", "--profile=lite"]
   ```
