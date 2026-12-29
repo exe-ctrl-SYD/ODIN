@@ -1,6 +1,18 @@
 {
   "mcpServers": {
-    "odin-dual-mode": {
+    "odin-local-slm-lite-recommended": {
+      "command": "node",
+      "args": [
+        "--max-old-space-size=96",
+        "--max-semi-space-size=2",
+        "./packages/mcp/dist/cli.js",
+        "--profile=lite"
+      ],
+      "env": {
+        "ODIN_DATA_DIR": "./data"
+      }
+    },
+    "odin-dual-mode-full": {
       "command": "node",
       "args": [
         "--max-old-space-size=96",
@@ -13,15 +25,6 @@
     },
     "odin-observatory-http": {
       "url": "http://127.0.0.1:3100/mcp"
-    },
-    "odin-local-slm-lite": {
-      "command": "node",
-      "args": [
-        "--max-old-space-size=96",
-        "--max-semi-space-size=2",
-        "./packages/mcp/dist/cli.js",
-        "--profile=lite"
-      ]
     },
     "odin-sealed-eval-player": {
       "command": "node",
