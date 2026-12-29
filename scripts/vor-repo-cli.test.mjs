@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 const rootDir = path.resolve(import.meta.dirname, '..');
 const cliPath = path.join(rootDir, 'scripts/odin-cli.mjs');
 const storePkg = await import(pathToFileURL(path.join(rootDir, 'packages/core-store-json/dist/index.js')).href);
+const mcpPkg = await import(pathToFileURL(path.join(rootDir, 'packages/mcp/dist/index.js')).href);
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -161,5 +162,68 @@ test('VorCLI #4: discovers fallback include roots (app, cmd, dot) and sets trunc
   } finally {
     fs.rmSync(repoRoots, { recursive: true, force: true });
     fs.rmSync(repoFlat, { recursive: true, force: true });
+  }
+});
+
+test('VorCLI #6: odin_yggdrasil(ingest) routes supported code files to Vör, warns on repeated slow-path calls, and honors contentMode="prose"', async () => {
+  const tmpData = makeTempDir('odin-vor-mcp-route-');
+  const session = mcpPkg.createHeadlessOdinSession({ dataRootDir: tmpData });
+  const mcp = mcpPkg.createOdinMcpServer(session);
+  try {
+    const r1 = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'src/math.ts',
+          prose: 'export function addFn(a: number, b: number): number { return a + b; }\n',
+        },
+      },
+    });
+    const p1 = r1.result.structuredContent;
+    assert.equal(p1.routedToVor, true);
+    assert.ok(p1.createdCardCount >= 2, 'Must create MOD + TEC card via Vör');
+    assert.equal(p1.warning, undefined, 'First call must not emit repeated slow-path warning');
+
+    const r2 = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'src/util.ts',
+          prose: 'export function utilFn(): number { return 42; }\n',
+        },
+      },
+    });
+    const p2 = r2.result.structuredContent;
+    assert.equal(p2.routedToVor, true);
+    assert.ok(typeof p2.warning === 'string' && p2.warning.includes('index-repo'), 'Repeated source ingest must warn and point to index-repo');
+
+    const r3 = await mcp.router.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'odin_yggdrasil',
+        arguments: {
+          action: 'ingest',
+          sourceTitle: 'src/notes.ts',
+          contentMode: 'prose',
+          prose: 'Alice builds a telescope in the observatory.',
+        },
+      },
+    });
+    const p3 = r3.result.structuredContent;
+    assert.equal(p3.routedToVor, undefined, 'Explicit contentMode="prose" must bypass Vör routing');
+    assert.ok(p3.passageNuid, 'Prose mode must create passage card');
+  } finally {
+    session.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
