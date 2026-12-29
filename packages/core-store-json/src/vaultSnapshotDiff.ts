@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compareCodeUnit, type CoreCardRecord } from '@workspace/core';
 import { writeFileAtomicWithRetry } from './organStateStore';
+import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
 
 export interface VaultShardHashEntry {
   readonly sha256: string;
@@ -116,21 +117,19 @@ export function createVaultSnapshot(
   const rawKeyToDisplayKey = new Map<string, string>();
 
   if (options.walPath && fs.existsSync(options.walPath)) {
-    const rawWal = fs.readFileSync(options.walPath, 'utf8');
-    let start = 0;
-    while (start < rawWal.length) {
-      const nl = rawWal.indexOf('\n', start);
-      const line = (nl === -1 ? rawWal.slice(start) : rawWal.slice(start, nl)).trim();
-      start = nl === -1 ? rawWal.length : nl + 1;
-      if (!line) continue;
-      let rec: { op?: unknown; nuid?: unknown; seq?: unknown; card?: CoreCardRecord };
+    forEachJsonlLineChunked(options.walPath, (line) => {
+      if (line.indexOf('"put"') === -1 && line.indexOf('"delete"') === -1) return;
+      let rec: { type?: unknown; op?: unknown; nuid?: unknown; seq?: unknown; card?: CoreCardRecord };
       try {
-        rec = JSON.parse(line) as { op?: unknown; nuid?: unknown; seq?: unknown; card?: CoreCardRecord };
+        rec = JSON.parse(line) as { type?: unknown; op?: unknown; nuid?: unknown; seq?: unknown; card?: CoreCardRecord };
       } catch {
-        continue;
+        return;
+      }
+      if (rec.type === 'vault_checkpoint' || rec.type === 'changes_spill') {
+        return;
       }
       if ((rec.op !== 'put' && rec.op !== 'delete') || typeof rec.nuid !== 'string' || !rec.nuid) {
-        continue;
+        return;
       }
       const isSealed = rec.op === 'put'
         ? isSealedLikeCard(rec.card)
@@ -149,7 +148,7 @@ export function createVaultSnapshot(
         seq: typeof rec.seq === 'number' && Number.isFinite(rec.seq) ? Math.trunc(rec.seq) : 0,
         sha256: sha256Hex(line),
       });
-    }
+    });
   }
 
   const deltaEntryHashes: Record<string, VaultDeltaHashEntry> = {};

@@ -11,9 +11,13 @@ import { fileURLToPath } from 'node:url';
 
 import { resetDefaultYggdrasilLexicon } from '../packages/core/dist/index.js';
 import {
+  appendVaultWalDelta,
+  forEachJsonlLineChunked,
   indexRepositoryWithVor,
   loadWorldVaultFromDisk,
   OdrerirBlobStore,
+  saveWorldVaultToDisk,
+  VaultDeltaOverlay,
 } from '../packages/core-store-json/dist/index.js';
 import {
   createHeadlessOdinSession,
@@ -652,8 +656,8 @@ test('PR1 #3: flush on close, switchWorkspace, stdin close, auto-batch idle, and
   }
 });
 
-test('PR5_8 #1: intermediate bulk checkpoints append .delta.jsonl without rewriting base vault, replay on load, and compact on endBulkIngest', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-delta-'));
+test('PR5_8 #1: intermediate bulk checkpoints append vault_checkpoint records to workspace WAL without rewriting base vault, replay on load, and compact on endBulkIngest', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-wal-'));
   try {
     // 1. Seed initial base vault
     const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
@@ -664,13 +668,15 @@ test('PR5_8 #1: intermediate bulk checkpoints append .delta.jsonl without rewrit
       contentMode: 'code',
       prose: 'export function baseFn() { return 1; }\n',
     });
-    const vaultPath = session.getWorkspacePaths().vaultPath;
-    const deltaPath = `${vaultPath}.delta.jsonl`;
+    const wsPaths = session.getWorkspacePaths();
+    const vaultPath = wsPaths.vaultPath;
+    const walPath = wsPaths.walPath;
+    const legacyDeltaPath = `${vaultPath}.delta.jsonl`;
     assert.equal(fs.existsSync(vaultPath), true);
-    assert.equal(fs.existsSync(deltaPath), false);
+    assert.equal(fs.existsSync(legacyDeltaPath), false, 'Must not create legacy .delta.jsonl');
     const baseMtimeBefore = fs.statSync(vaultPath).mtimeMs;
 
-    // 2. Bulk ingest with chunkSize=20 over 35 files -> triggers intermediate delta checkpoint without rewriting base vault
+    // 2. Bulk ingest with chunkSize=20 over 35 files -> triggers intermediate WAL checkpoint without rewriting base vault
     session.beginBulkIngest({ chunkSize: 20 });
     for (let i = 0; i < 35; i += 1) {
       await callTool(mcp, 10 + i, 'odin_yggdrasil', {
@@ -681,19 +687,251 @@ test('PR5_8 #1: intermediate bulk checkpoints append .delta.jsonl without rewrit
         prose: `export function incFn${i}() { return ${i}; }\n`,
       });
     }
-    assert.equal(fs.existsSync(deltaPath), true, 'Intermediate checkpoint must write .delta.jsonl');
-    assert.equal(fs.statSync(vaultPath).mtimeMs, baseMtimeBefore, 'Base vault must NOT be rewritten during intermediate delta checkpoint');
+    assert.equal(fs.existsSync(legacyDeltaPath), false, 'Intermediate checkpoint must NOT create legacy .delta.jsonl');
+    assert.equal(fs.existsSync(walPath), true, 'Intermediate checkpoint must append to workspace WAL');
+    let checkpointLines = 0;
+    forEachJsonlLineChunked(walPath, (line) => {
+      const rec = JSON.parse(line);
+      if (rec.type === 'vault_checkpoint') checkpointLines += 1;
+    });
+    assert.ok(checkpointLines > 0, 'Workspace WAL must contain type: vault_checkpoint entries');
+    assert.equal(fs.statSync(vaultPath).mtimeMs, baseMtimeBefore, 'Base vault must NOT be rewritten during intermediate WAL checkpoint');
 
-    // 3. loadWorldVaultFromDisk must replay base + delta losslessly
+    // 3. loadWorldVaultFromDisk must replay base + WAL checkpoints losslessly
     const replayed = loadWorldVaultFromDisk(vaultPath);
     assert.ok(replayed.cards.some((c) => c.title === 'src/inc_0.ts' || c.fields?.file_path === 'src/inc_0.ts'));
 
-    // 4. endBulkIngest compacts delta into base vault and removes .delta.jsonl
+    // 4. endBulkIngest compacts vault_checkpoint records into base vault and removes them from WAL
     session.endBulkIngest();
-    assert.equal(fs.existsSync(deltaPath), false, 'Full flush/compaction must remove .delta.jsonl');
+    assert.equal(fs.existsSync(legacyDeltaPath), false);
+    let remainingCheckpoints = 0;
+    if (fs.existsSync(walPath)) {
+      forEachJsonlLineChunked(walPath, (line) => {
+        const rec = JSON.parse(line);
+        if (rec.type === 'vault_checkpoint') remainingCheckpoints += 1;
+      });
+    }
+    assert.equal(remainingCheckpoints, 0, 'Full flush/compaction must remove vault_checkpoint lines from WAL');
     const compacted = loadWorldVaultFromDisk(vaultPath);
     assert.ok(compacted.cards.some((c) => c.title === 'src/inc_34.ts' || c.fields?.file_path === 'src/inc_34.ts'));
     session.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR5_8 #1b: crash-simulated WAL checkpoint replay matches full-flush run and keeps ROM overlay isolated from checkpoints and changes_spill', async () => {
+  const dirCrash = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-crash-'));
+  const dirFull = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-full-'));
+  try {
+    const buildFixture = (i) => {
+      const lines = [`import { dep_${i} } from './dep_${i % 10}';`];
+      for (let j = 0; j < 4; j += 1) {
+        lines.push(`export function fn_${i}_${j}(arg_${j}: string): string { return "val_${i}_${j}_" + arg_${j}; }`);
+      }
+      return lines.join('\n');
+    };
+
+    const run = async (dir, crashBeforeFlush) => {
+      const s = createHeadlessOdinSession({ dataRootDir: dir, skipLockfile: true });
+      const m = createOdinMcpServer(s);
+      await callTool(m, 1, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: 'src/seed.ts',
+        contentMode: 'code',
+        prose: 'export function seedFn() { return 0; }\n',
+      });
+      const ws = s.getWorkspacePaths();
+      const baseMtime = fs.statSync(ws.vaultPath).mtimeMs;
+      s.beginBulkIngest({ chunkSize: 10 });
+      for (let i = 0; i < 30; i += 1) {
+        const res = await callTool(m, 10 + i, 'odin_yggdrasil', {
+          action: 'ingest',
+          title: `src/crash_mod_${i}.ts`,
+          prose: buildFixture(i),
+          contentMode: 'code',
+        });
+        assert.equal(res.error, undefined);
+      }
+      const peakHeapMb = process.memoryUsage().heapUsed / (1024 * 1024);
+      if (crashBeforeFlush) {
+        assert.equal(fs.statSync(ws.vaultPath).mtimeMs, baseMtime, 'Crash-sim base vault mtime must stay unchanged');
+        assert.equal(fs.existsSync(ws.walPath), true, 'Crash-sim WAL must exist with checkpoint records');
+        // Snapshot vault before calling close() (which would flush pending writes)
+        const snap = loadWorldVaultFromDisk(ws.vaultPath, { walPath: ws.walPath });
+        return { snap, ws, session: s, peakHeapMb };
+      }
+      s.endBulkIngest();
+      const snap = loadWorldVaultFromDisk(ws.vaultPath, { walPath: ws.walPath });
+      s.close();
+      return { snap, ws, session: null, peakHeapMb };
+    };
+
+    const crash = await run(dirCrash, true);
+    const full = await run(dirFull, false);
+    try {
+      assert.ok(crash.peakHeapMb < 92, `Expected peak heap < 92 MB, got ${crash.peakHeapMb.toFixed(1)} MB`);
+      assert.ok(full.peakHeapMb < 92, `Expected peak heap < 92 MB, got ${full.peakHeapMb.toFixed(1)} MB`);
+
+      const normCards = (v) =>
+        v.cards
+          .filter((c) => c && !c.deleted)
+          .map((c) => `${c.title}\0${c.sig}\0${c.content ?? ''}`)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const normLinks = (v) => {
+        const titleByNuid = new Map(v.cards.map((c) => [c.nuid, c.title]));
+        return v.links
+          .map((l) => `${titleByNuid.get(l.sourceNuid) ?? l.sourceNuid}\0${l.relationshipType}\0${titleByNuid.get(l.targetNuid) ?? l.targetNuid}`)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      };
+      assert.deepEqual(normCards(crash.snap), normCards(full.snap), 'Crash-replayed cards must equal full-flush cards');
+      assert.deepEqual(normLinks(crash.snap), normLinks(full.snap), 'Crash-replayed links must equal full-flush links');
+
+      // Coexistence check: ROM overlay records and changes_spill survive checkpoint compaction and do not mix
+      const walPath = crash.ws.walPath;
+      const romOverlay = new VaultDeltaOverlay({ walPath });
+      romOverlay.putCard({
+        id: 'ODIN-CPT-ROM1-FE-SYD',
+        nuid: 'ODIN-CPT-ROM1-FE-SYD',
+        title: 'ROM Overlay Live Card',
+        type: 'CPT',
+        sig: 'CPT',
+        tags: [],
+        content: 'Kept isolated from vault_checkpoint and changes_spill.',
+        fields: {},
+        parentPlaceNuid: null,
+        factionId: null,
+        version: 1,
+        deleted: false,
+      });
+      appendVaultWalDelta(walPath, {
+        type: 'changes_spill',
+        count: 1,
+        lastSeq: 123,
+        records: [{ changeId: 'chg-123', seq: 123 }],
+      });
+      const replayedOverlay = new VaultDeltaOverlay({ walPath });
+      const overlayCounts = replayedOverlay.getDeltaCounts();
+      assert.equal(overlayCounts.edits, 1, 'VaultDeltaOverlay must ignore vault_checkpoint and changes_spill lines');
+      assert.equal(overlayCounts.tombstones, 0);
+      assert.equal(replayedOverlay.getCard('ODIN-CPT-ROM1-FE-SYD')?.title, 'ROM Overlay Live Card');
+
+      // Compacting vault checkpoints via endBulkIngest must preserve ROM put and changes_spill
+      crash.session.endBulkIngest();
+      let checkpointLeft = 0;
+      let changesSpillLeft = 0;
+      let sentinelSpillLeft = 0;
+      let romOverlayLeft = 0;
+      forEachJsonlLineChunked(walPath, (line) => {
+        const rec = JSON.parse(line);
+        if (rec.type === 'vault_checkpoint') checkpointLeft += 1;
+        if (rec.type === 'changes_spill') {
+          changesSpillLeft += 1;
+          if (rec.lastSeq === 123) sentinelSpillLeft += 1;
+        }
+        if (rec.type === 'rom_overlay' && rec.op === 'put' && rec.nuid === 'ODIN-CPT-ROM1-FE-SYD') romOverlayLeft += 1;
+      });
+      assert.equal(checkpointLeft, 0, 'Checkpoint lines must be compacted away');
+      assert.ok(changesSpillLeft >= 1, 'changes_spill lines must survive checkpoint compaction');
+      assert.equal(sentinelSpillLeft, 1, 'Synthetic changes_spill sentinel must survive checkpoint compaction');
+      assert.equal(romOverlayLeft, 1, 'ROM overlay put line must survive checkpoint compaction');
+    } finally {
+      crash.session?.close();
+    }
+  } finally {
+    fs.rmSync(dirCrash, { recursive: true, force: true });
+    fs.rmSync(dirFull, { recursive: true, force: true });
+  }
+});
+
+test('PR5_8 #1c: legacy .delta.jsonl migrates once into workspace WAL on load, deletes legacy file, and compacts on save', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-mig-'));
+  try {
+    const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp = createOdinMcpServer(session);
+    await callTool(mcp, 1, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'src/mig_base.ts',
+      contentMode: 'code',
+      prose: 'export function migBase() { return 1; }\n',
+    });
+    const ws = session.getWorkspacePaths();
+    const world = session.getEngine().store.getWorld('default');
+    const baseCard = Array.from(world.cards.values()).find((c) => c.title === 'src/mig_base.ts');
+    assert.ok(baseCard);
+    session.close();
+
+    const legacyDeltaPath = `${ws.vaultPath}.delta.jsonl`;
+    const migCard = {
+      id: 'ODIN-CPT-MIG1-FE-SYD',
+      nuid: 'ODIN-CPT-MIG1-FE-SYD',
+      title: 'Migrated Legacy Card',
+      type: 'CPT',
+      sig: 'CPT',
+      tags: ['migrated'],
+      content: 'Came from 655116a .delta.jsonl.',
+      fields: {},
+      parentPlaceNuid: null,
+      factionId: null,
+      version: 1,
+      deleted: false,
+    };
+    const migLink = {
+      id: 'lnk-mig-1',
+      sourceNuid: baseCard.nuid,
+      targetNuid: migCard.nuid,
+      relationshipType: 'migrated_to',
+      direction: 'forward',
+      axis: 'semantic',
+      weightMilli: 1000,
+    };
+    fs.writeFileSync(
+      legacyDeltaPath,
+      [
+        JSON.stringify({ op: 'card', card: migCard }),
+        JSON.stringify({ op: 'link', link: migLink }),
+        JSON.stringify({ op: 'meta', tick: 77 }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const loaded1 = loadWorldVaultFromDisk(ws.vaultPath);
+    assert.equal(fs.existsSync(legacyDeltaPath), false, 'Legacy .delta.jsonl must be deleted after migration');
+    assert.equal(fs.existsSync(ws.walPath), true, 'Migrated entries must live in workspace WAL');
+    assert.equal(loaded1.tick, 77);
+    assert.ok(loaded1.cards.some((c) => c.nuid === 'ODIN-CPT-MIG1-FE-SYD' && c.title === 'Migrated Legacy Card'));
+    assert.ok(loaded1.links.some((l) => l.id === 'lnk-mig-1'));
+
+    let migratedCheckpoints = 0;
+    forEachJsonlLineChunked(ws.walPath, (line) => {
+      const rec = JSON.parse(line);
+      if (rec.type === 'vault_checkpoint') migratedCheckpoints += 1;
+    });
+    assert.equal(migratedCheckpoints, 3);
+
+    // Reloading again reads from WAL identically
+    const loaded2 = loadWorldVaultFromDisk(ws.vaultPath);
+    assert.equal(loaded2.tick, 77);
+    assert.ok(loaded2.cards.some((c) => c.nuid === 'ODIN-CPT-MIG1-FE-SYD'));
+    assert.ok(loaded2.links.some((l) => l.id === 'lnk-mig-1'));
+
+    // Full save compacts the migrated vault_checkpoint records out of WAL
+    const reloadedSession = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    try {
+      saveWorldVaultToDisk(ws.vaultPath, reloadedSession.getEngine().store.getWorld('default'), {
+        walPath: ws.walPath,
+      });
+      let afterSaveCheckpoints = 0;
+      if (fs.existsSync(ws.walPath)) {
+        forEachJsonlLineChunked(ws.walPath, (line) => {
+          const rec = JSON.parse(line);
+          if (rec.type === 'vault_checkpoint') afterSaveCheckpoints += 1;
+        });
+      }
+      assert.equal(afterSaveCheckpoints, 0, 'Full save must compact migrated vault_checkpoint rows');
+    } finally {
+      reloadedSession.close();
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -758,6 +996,17 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
     const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
     const mcp = createOdinMcpServer(session);
 
+    // Record an explicit idempotencyKey event at seq 1 so it spills to disk during the 1,200-file bulk run
+    const firstExplicit = session.getEngine().journal.append({
+      worldId: 'default',
+      tick: 0,
+      type: 'NoteAdded',
+      actor: 'test:pr1',
+      idempotencyKey: 'pr1-spilled-idem-key-1',
+      payload: { marker: 'pr1-restart-check' },
+    });
+    assert.equal(firstExplicit.seq, 1);
+
     await callTool(mcp, 1, 'odin_yggdrasil', { action: 'bulk_begin' });
     let peakHeapMb = 0;
     for (let i = 0; i < 1200; i += 1) {
@@ -785,20 +1034,69 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
     assert.ok(coldCount > 0, `Expected cold cards > 0 during realistic 1,200-file bulk ingest, got ${coldCount}`);
     assert.ok(peakHeapMb < 92, `Expected peak heapUsed < 92 MB, got ${peakHeapMb.toFixed(1)} MB`);
 
-    // 1. Journal stays contiguous across disk spilling
+    // 1. Journal stays contiguous across disk spilling, list() is bounded, and spilled idempotencyKey deduplicates
     const jv = session.getEngine().journal.verify('default');
     assert.equal(jv.valid, true, `Expected contiguous journal, got: ${jv.error}`);
-    assert.ok(jv.count >= 31200, `Expected >= 31200 journal events, got ${jv.count}`);
+    assert.ok(jv.count >= 31201, `Expected >= 31201 journal events, got ${jv.count}`);
+    const boundedList = session.getEngine().journal.list('default');
+    assert.ok(boundedList.length <= 2000, `Expected bounded journal.list() <= 2000, got ${boundedList.length}`);
+    const retrySameSession = session.getEngine().journal.append({
+      worldId: 'default',
+      tick: 5,
+      type: 'NoteAdded',
+      actor: 'test:pr1-retry',
+      idempotencyKey: 'pr1-spilled-idem-key-1',
+      payload: { marker: 'duplicate-attempt' },
+    });
+    assert.equal(retrySameSession.seq, 1, 'Spilled idempotency retry must return seq 1');
+    assert.equal(retrySameSession.hash, firstExplicit.hash, 'Spilled idempotency retry must return original envelope hash');
+    assert.equal(session.getEngine().journal.count('default'), jv.count, 'Spilled idempotency retry must not append a duplicate');
 
-    // 2. Archived changes exist if world.changes was trimmed during bulk
-    const archivePath = path.join(session.getWorkspacePaths().dir, 'odin-changes.archive.jsonl');
-    assert.ok(fs.existsSync(archivePath), 'Expected odin-changes.archive.jsonl when bulk trims world.changes');
-    assert.ok(fs.statSync(archivePath).size > 0, 'Expected non-empty odin-changes.archive.jsonl');
+    // 2. Trimmed changes are spilled to workspace WAL (no separate odin-changes.archive.jsonl)
+    const wsPaths = session.getWorkspacePaths();
+    const archivePath = path.join(wsPaths.dir, 'odin-changes.archive.jsonl');
+    assert.equal(fs.existsSync(archivePath), false, 'Must not create legacy odin-changes.archive.jsonl');
+    assert.ok(fs.existsSync(wsPaths.walPath), 'Expected workspace WAL when bulk trims world.changes');
+    assert.ok(fs.statSync(wsPaths.walPath).size > 0, 'Expected non-empty workspace WAL');
+    let changesSpillEntries = 0;
+    let spilledChangeRecords = 0;
+    let remainingVaultCheckpoints = 0;
+    forEachJsonlLineChunked(wsPaths.walPath, (line) => {
+      const rec = JSON.parse(line);
+      if (rec.type === 'changes_spill') {
+        changesSpillEntries += 1;
+        spilledChangeRecords += Array.isArray(rec.records) ? rec.records.length : 0;
+      } else if (rec.type === 'vault_checkpoint') {
+        remainingVaultCheckpoints += 1;
+      }
+    });
+    assert.ok(changesSpillEntries > 0, 'Expected changes_spill records in workspace WAL');
+    assert.ok(spilledChangeRecords > 0, 'Expected preserved change records inside changes_spill WAL entries');
+    assert.equal(remainingVaultCheckpoints, 0, 'Expected zero uncompacted vault_checkpoint lines after bulk_end');
+    assert.ok(session.getEngine().store.getWorld('default').changes.length > 0, 'world.changes must keep newest entries');
 
-    const vaultPath = session.getWorkspacePaths().vaultPath;
+    // Incremental semantic index still finds new symbol ingested after change spill
+    const postSpillIngest = await callTool(mcp, 2001, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'src/post_spill_beacon.ts',
+      contentMode: 'code',
+      prose: 'export function postSpillBeaconFn() { return 909; }\n',
+    });
+    assert.equal(postSpillIngest.error, undefined);
+    const postSpillSearch = await callTool(mcp, 2002, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'postSpillBeaconFn',
+      topK: 5,
+    });
+    assert.ok(postSpillSearch.result.structuredContent.hits.length >= 1, 'semantic_search must work after change spill');
+
+    const beforeCloseJv = session.getEngine().journal.verify('default');
+    assert.equal(beforeCloseJv.valid, true, `Pre-close journal verify failed: ${beforeCloseJv.error}`);
+
+    const vaultPath = wsPaths.vaultPath;
     session.close();
 
-    // 3. Reopen in a fresh 96 MB subprocess and verify zero lost cards, zero duplicate NUIDs, and spot-checks
+    // 3. Reopen in a fresh 96 MB subprocess and verify zero lost cards, zero duplicate NUIDs, spot-checks, and contiguous restart journal
     const storeUrl = new URL('../packages/core-store-json/dist/index.js', import.meta.url).href;
     const mcpUrl = new URL('../packages/mcp/dist/index.js', import.meta.url).href;
     const verifyScript = `
@@ -808,7 +1106,10 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
 
       const vaultPath = ${JSON.stringify(vaultPath)};
       const dataRootDir = ${JSON.stringify(tmpDir)};
-      {
+      const beforeCloseCount = ${JSON.stringify(beforeCloseJv.count)};
+      const beforeCloseHeadHash = ${JSON.stringify(beforeCloseJv.headHash)};
+      const firstExplicitHash = ${JSON.stringify(firstExplicit.hash)};
+      (() => {
         const v = loadWorldVaultFromDisk(vaultPath);
         assert.ok(v && Array.isArray(v.cards), 'Vault must load');
         const nuids = new Set();
@@ -835,18 +1136,65 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
         for (const [dep, cnt] of depTitles) {
           assert.equal(cnt, 1, 'Expected single dep card for ' + dep + ', got ' + cnt);
         }
-      }
-      const reopened = createHeadlessOdinSession({ dataRootDir });
-      try {
-        for (const t of ['fn_0_0', 'fn_599_13', 'fn_1199_25']) {
-          const hit = reopened.findVisibleCardByRef(t, 'creator', 'creator');
-          assert.ok(hit, 'Spot-check card missing on reopen: ' + t);
-          assert.equal(hit.title, t, 'Spot-check title mismatch for ' + t + ': got ' + hit.title);
-          assert.notEqual(hit.sig, 'DOC', 'Spot-check resolved to DOC card instead of function: ' + t);
+      })();
+      const nextEvHash = (() => {
+        const reopened = createHeadlessOdinSession({ dataRootDir });
+        try {
+          for (const t of ['fn_0_0', 'fn_599_13', 'fn_1199_25']) {
+            const hit = reopened.findVisibleCardByRef(t, 'creator', 'creator');
+            assert.ok(hit, 'Spot-check card missing on reopen: ' + t);
+            assert.equal(hit.title, t, 'Spot-check title mismatch for ' + t + ': got ' + hit.title);
+            assert.notEqual(hit.sig, 'DOC', 'Spot-check resolved to DOC card instead of function: ' + t);
+          }
+          const j = reopened.getEngine().journal;
+          const jv1 = j.verify('default');
+          assert.equal(jv1.valid, true, 'Reopened journal must stay contiguous from seq 1: ' + jv1.error);
+          assert.equal(jv1.count, beforeCloseCount, 'Reopened journal count must include all earlier session events');
+          assert.equal(jv1.headHash, beforeCloseHeadHash, 'Reopened journal headHash must match prior session');
+
+          const retry = j.append({
+            worldId: 'default',
+            tick: 100,
+            type: 'NoteAdded',
+            actor: 'test:pr1-s2-retry',
+            idempotencyKey: 'pr1-spilled-idem-key-1',
+            payload: { marker: 'duplicate-after-restart' },
+          });
+          assert.equal(retry.seq, 1, 'Cross-restart spilled idempotency retry must return seq 1');
+          assert.equal(retry.hash, firstExplicitHash, 'Cross-restart spilled idempotency retry must return original envelope hash');
+          assert.equal(j.count('default'), beforeCloseCount, 'Cross-restart retry must not duplicate event');
+
+          const nextEv = j.append({
+            worldId: 'default',
+            tick: 101,
+            type: 'NoteAdded',
+            actor: 'test:pr1-s2',
+            payload: { marker: 'session-2-event' },
+          });
+          assert.equal(nextEv.seq, beforeCloseCount + 1);
+          assert.equal(nextEv.prevHash, beforeCloseHeadHash);
+
+          const jv2 = j.verify('default');
+          assert.equal(jv2.valid, true, 'Journal must stay valid after session-2 append: ' + jv2.error);
+          assert.equal(jv2.count, beforeCloseCount + 1);
+          assert.ok(j.list('default').length <= 2000, 'Reopened journal.list() must remain bounded');
+          assert.deepEqual(j.list('default', beforeCloseCount).map((e) => e.hash), [nextEv.hash]);
+          return nextEv.hash;
+        } finally {
+          reopened.close();
         }
-      } finally {
-        reopened.close();
-      }
+      })();
+      (() => {
+        const third = createHeadlessOdinSession({ dataRootDir });
+        try {
+          const jv3 = third.getEngine().journal.verify('default');
+          assert.equal(jv3.valid, true, 'Third session journal must remain contiguous (append-only, never truncated): ' + jv3.error);
+          assert.equal(jv3.count, beforeCloseCount + 1);
+          assert.equal(jv3.headHash, nextEvHash);
+        } finally {
+          third.close();
+        }
+      })();
     `;
     execFileSync(
       process.execPath,

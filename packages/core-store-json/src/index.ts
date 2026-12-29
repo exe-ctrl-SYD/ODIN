@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { appendVaultWalDeltas, forEachJsonlLineChunked } from './odrerirBlobStore.js';
 import {
   CATALOG_V2,
   InMemoryJournalStore,
@@ -508,6 +509,10 @@ export function getJournalPathFromDatabasePath(dbPath: string): string {
 
 export function getJournalPath(worldId: string): string {
   return getJournalPathFromDatabasePath(getDatabasePath(worldId));
+}
+
+export function getJournalSpillPathFromVaultPath(vaultPath: string): string {
+  return `${getJournalPathFromDatabasePath(path.resolve(vaultPath))}l`;
 }
 
 export class LoreDatabase {
@@ -3131,106 +3136,333 @@ export interface SaveWorldVaultOptions {
   readonly coldStreamer?: ColdVaultRowStreamer;
   readonly skipContentHash?: boolean;
   readonly incrementalDelta?: IncrementalVaultDelta;
+  readonly walPath?: string;
 }
 
-const VAULT_DELTA_SUFFIX = '.delta.jsonl';
-const MAX_DELTA_FILE_BYTES = 2 * 1024 * 1024;
+export interface LoadWorldVaultOptions {
+  readonly walPath?: string;
+}
 
-function unlinkVaultDeltaIfExists(resolvedVaultPath: string): void {
-  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+const LEGACY_VAULT_DELTA_SUFFIX = '.delta.jsonl';
+const MAX_DELTA_FILE_BYTES = 2 * 1024 * 1024;
+const PENDING_CHECKPOINT_BYTES_BY_WAL = new Map<string, number>();
+
+/**
+ * Resolves the workspace WAL file path corresponding to a vault JSON path, matching
+ * `resolveWorkspacePaths` (`odin-vault-delta.wal.jsonl` for default, `delta.wal.jsonl`
+ * for named workspaces, `<base>.wal.jsonl` otherwise).
+ */
+export function resolveVaultWalPath(vaultPath: string): string {
+  const resolved = path.resolve(vaultPath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  if (base === 'odin-personal-vault.json') {
+    return path.join(dir, 'odin-vault-delta.wal.jsonl');
+  }
+  if (base === 'vault.json') {
+    return path.join(dir, 'delta.wal.jsonl');
+  }
+  const stem = base.endsWith('.json') ? base.slice(0, -5) : base;
+  return path.join(dir, `${stem}.wal.jsonl`);
+}
+
+function unlinkLegacyVaultDeltaIfExists(resolvedVaultPath: string): void {
+  const legacyDeltaPath = `${resolvedVaultPath}${LEGACY_VAULT_DELTA_SUFFIX}`;
   try {
-    if (fs.existsSync(deltaPath)) {
-      fs.unlinkSync(deltaPath);
+    if (fs.existsSync(legacyDeltaPath)) {
+      fs.unlinkSync(legacyDeltaPath);
     }
   } catch {
     // non-fatal cleanup
   }
 }
 
-function appendVaultDeltaSync(
-  resolvedVaultPath: string,
+function getPendingCheckpointBytes(walPath: string): number {
+  const resolvedWal = path.resolve(walPath);
+  const cached = PENDING_CHECKPOINT_BYTES_BY_WAL.get(resolvedWal);
+  if (cached !== undefined) return cached;
+  if (!fs.existsSync(resolvedWal)) {
+    PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+    return 0;
+  }
+  let bytes = 0;
+  try {
+    forEachJsonlLineChunked(resolvedWal, (line, _byteOffset, byteLength) => {
+      if (line.indexOf('vault_checkpoint') === -1) return;
+      try {
+        const rec = JSON.parse(line) as { type?: unknown };
+        if (rec?.type === 'vault_checkpoint') {
+          bytes += byteLength;
+        }
+      } catch {
+        // ignore corrupt trailing line
+      }
+    });
+  } catch {
+    return MAX_DELTA_FILE_BYTES;
+  }
+  PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, bytes);
+  return bytes;
+}
+
+function appendVaultCheckpointToWalSync(
+  walPath: string,
   delta: IncrementalVaultDelta,
 ): void {
-  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
-  let lines = '';
+  const resolvedWal = path.resolve(walPath);
+  const entries: Record<string, unknown>[] = [];
   if (Array.isArray(delta.changedCards)) {
     for (const card of delta.changedCards) {
       if (!card || !card.nuid) continue;
-      lines += `${JSON.stringify({ op: 'card', card })}\n`;
+      entries.push({ type: 'vault_checkpoint', op: 'card', card });
     }
   }
   if (Array.isArray(delta.deletedNuids)) {
     for (const nuid of delta.deletedNuids) {
       if (!nuid) continue;
-      lines += `${JSON.stringify({ op: 'del', nuid })}\n`;
+      entries.push({ type: 'vault_checkpoint', op: 'del', nuid });
     }
   }
   if (Array.isArray(delta.addedLinks)) {
     for (const link of delta.addedLinks) {
       if (!link) continue;
-      lines += `${JSON.stringify({ op: 'link', link })}\n`;
+      entries.push({ type: 'vault_checkpoint', op: 'link', link });
     }
   }
   if (typeof delta.tick === 'number') {
-    lines += `${JSON.stringify({ op: 'meta', tick: delta.tick })}\n`;
+    entries.push({ type: 'vault_checkpoint', op: 'meta', tick: delta.tick });
   }
-  if (lines.length > 0) {
-    fs.mkdirSync(path.dirname(deltaPath), { recursive: true });
-    fs.appendFileSync(deltaPath, lines, 'utf8');
+  if (entries.length === 0) return;
+  const prevBytes = getPendingCheckpointBytes(resolvedWal);
+  const written = appendVaultWalDeltas(resolvedWal, entries, { throwOnError: true });
+  PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, prevBytes + written);
+}
+
+/**
+ * Compacts only `type: 'vault_checkpoint'` records out of `walPath` while preserving
+ * `changes_spill` and ROM overlay (`put`/`delete`) lines verbatim. Unlinks `walPath`
+ * only if zero lines remain.
+ */
+function compactVaultCheckpointsFromWalSync(
+  walPath: string,
+  resolvedVaultPath: string,
+): void {
+  unlinkLegacyVaultDeltaIfExists(resolvedVaultPath);
+  const resolvedWal = path.resolve(walPath);
+  if (!fs.existsSync(resolvedWal)) {
+    PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+    return;
+  }
+  const tmpPath = `${resolvedWal}.compact.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  let fd: number | null = null;
+  let droppedCheckpoints = 0;
+  let keptLines = 0;
+  const batch: string[] = [];
+  const flushBatch = (): void => {
+    if (batch.length === 0) return;
+    if (fd === null) {
+      fd = fs.openSync(tmpPath, 'w');
+    }
+    fs.writeFileSync(fd, batch.join(''), 'utf8');
+    batch.length = 0;
+  };
+  try {
+    forEachJsonlLineChunked(resolvedWal, (line) => {
+      if (line.indexOf('vault_checkpoint') !== -1) {
+        try {
+          const parsed = JSON.parse(line) as { type?: unknown };
+          if (parsed?.type === 'vault_checkpoint') {
+            droppedCheckpoints += 1;
+            return;
+          }
+        } catch {
+          // preserve non-parseable non-checkpoint lines verbatim
+        }
+      }
+      batch.push(`${line}\n`);
+      keptLines += 1;
+      if (batch.length >= 64) flushBatch();
+    });
+    if (droppedCheckpoints === 0) {
+      if (fd !== null) {
+        fs.closeSync(fd);
+        fd = null;
+      }
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+      return;
+    }
+    if (keptLines === 0) {
+      if (fd !== null) {
+        fs.closeSync(fd);
+        fd = null;
+      }
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      fs.unlinkSync(resolvedWal);
+      PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+      return;
+    }
+    flushBatch();
+    if (fd !== null) {
+      fs.closeSync(fd);
+      fd = null;
+    }
+    fs.renameSync(tmpPath, resolvedWal);
+    PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+  } catch {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup error
+    }
   }
 }
 
-function replayVaultDeltaOntoSnapshot(
+interface LegacyCheckpointRecord {
+  type?: unknown;
+  op?: string;
+  card?: CoreCardRecord;
+  nuid?: string;
+  link?: CoreLinkRecord;
+  tick?: number;
+}
+
+function migrateLegacyVaultDeltaIfExists(
+  resolvedVaultPath: string,
+  resolvedWal: string,
+): { migrated: boolean; fallbackUnmigrated: boolean } {
+  const legacyPath = `${resolvedVaultPath}${LEGACY_VAULT_DELTA_SUFFIX}`;
+  if (!fs.existsSync(legacyPath)) {
+    return { migrated: false, fallbackUnmigrated: false };
+  }
+  try {
+    let batch: Record<string, unknown>[] = [];
+    let migratedBytes = 0;
+    const flushBatch = (): void => {
+      if (batch.length === 0) return;
+      migratedBytes += appendVaultWalDeltas(resolvedWal, batch, { throwOnError: true });
+      batch = [];
+    };
+    forEachJsonlLineChunked(legacyPath, (line) => {
+      let rec: LegacyCheckpointRecord;
+      try {
+        rec = JSON.parse(line) as LegacyCheckpointRecord;
+      } catch {
+        return;
+      }
+      if (rec.op === 'card' && rec.card?.nuid) {
+        batch.push({ type: 'vault_checkpoint', op: 'card', card: rec.card });
+      } else if (rec.op === 'del' && rec.nuid) {
+        batch.push({ type: 'vault_checkpoint', op: 'del', nuid: rec.nuid });
+      } else if (rec.op === 'link' && rec.link) {
+        batch.push({ type: 'vault_checkpoint', op: 'link', link: rec.link });
+      } else if (rec.op === 'meta' && typeof rec.tick === 'number') {
+        batch.push({ type: 'vault_checkpoint', op: 'meta', tick: rec.tick });
+      } else {
+        return;
+      }
+      if (batch.length >= 64) flushBatch();
+    });
+    flushBatch();
+    if (PENDING_CHECKPOINT_BYTES_BY_WAL.has(resolvedWal)) {
+      PENDING_CHECKPOINT_BYTES_BY_WAL.set(
+        resolvedWal,
+        (PENDING_CHECKPOINT_BYTES_BY_WAL.get(resolvedWal) ?? 0) + migratedBytes,
+      );
+    }
+    fs.unlinkSync(legacyPath);
+    return { migrated: true, fallbackUnmigrated: false };
+  } catch {
+    return { migrated: false, fallbackUnmigrated: true };
+  }
+}
+
+function replayVaultCheckpointsOntoSnapshot(
   resolvedVaultPath: string,
   snapshot: WorldVaultSnapshot,
+  walPath: string,
 ): WorldVaultSnapshot {
-  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
-  if (!fs.existsSync(deltaPath)) return snapshot;
-  const raw = fs.readFileSync(deltaPath, 'utf8');
-  if (!raw) return snapshot;
-
-  const cardByNuid = new Map<string, CoreCardRecord>();
-  for (const c of snapshot.cards) {
-    if (c?.nuid) cardByNuid.set(c.nuid, c);
+  const resolvedWal = path.resolve(walPath);
+  const migration = migrateLegacyVaultDeltaIfExists(resolvedVaultPath, resolvedWal);
+  const legacyPath = `${resolvedVaultPath}${LEGACY_VAULT_DELTA_SUFFIX}`;
+  const hasWal = fs.existsSync(resolvedWal);
+  if (!hasWal && !migration.fallbackUnmigrated) {
+    PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, 0);
+    return snapshot;
   }
-  const links = [...snapshot.links];
+
+  let cardByNuid: Map<string, CoreCardRecord> | null = null;
+  let links: CoreLinkRecord[] | null = null;
   let tick = snapshot.tick;
+  let appliedCount = 0;
 
-  let pos = 0;
-  const len = raw.length;
-  while (pos < len) {
-    const nl = raw.indexOf('\n', pos);
-    const end = nl === -1 ? len : nl;
-    const line = raw.slice(pos, end).trim();
-    pos = nl === -1 ? len : nl + 1;
-    if (!line) continue;
-    try {
-      const rec = JSON.parse(line) as {
-        op?: string;
-        card?: CoreCardRecord;
-        nuid?: string;
-        link?: CoreLinkRecord;
-        tick?: number;
-      };
-      if (rec.op === 'card' && rec.card?.nuid) {
-        cardByNuid.set(rec.card.nuid, rec.card);
-      } else if (rec.op === 'del' && rec.nuid) {
-        cardByNuid.delete(rec.nuid);
-      } else if (rec.op === 'link' && rec.link) {
-        links.push(rec.link);
-      } else if (rec.op === 'meta' && typeof rec.tick === 'number') {
-        tick = rec.tick;
-      }
-    } catch {
-      // ignore truncated trailing line on crash recovery
+  const ensureContainers = (): void => {
+    if (cardByNuid !== null) return;
+    cardByNuid = new Map<string, CoreCardRecord>();
+    for (const c of snapshot.cards) {
+      if (c?.nuid) cardByNuid.set(c.nuid, c);
     }
+    links = [...snapshot.links];
+  };
+
+  const applyCheckpointRecord = (rec: LegacyCheckpointRecord): void => {
+    if (rec.op === 'card' && rec.card?.nuid) {
+      ensureContainers();
+      cardByNuid!.set(rec.card.nuid, rec.card);
+      appliedCount += 1;
+    } else if (rec.op === 'del' && rec.nuid) {
+      ensureContainers();
+      cardByNuid!.delete(rec.nuid);
+      appliedCount += 1;
+    } else if (rec.op === 'link' && rec.link) {
+      ensureContainers();
+      links!.push(rec.link);
+      appliedCount += 1;
+    } else if (rec.op === 'meta' && typeof rec.tick === 'number') {
+      tick = rec.tick;
+      appliedCount += 1;
+    }
+  };
+
+  if (migration.fallbackUnmigrated && fs.existsSync(legacyPath)) {
+    forEachJsonlLineChunked(legacyPath, (line) => {
+      try {
+        applyCheckpointRecord(JSON.parse(line) as LegacyCheckpointRecord);
+      } catch {
+        // ignore truncated trailing line on crash recovery
+      }
+    });
   }
 
+  let checkpointBytes = 0;
+  if (hasWal) {
+    forEachJsonlLineChunked(resolvedWal, (line, _byteOffset, byteLength) => {
+      if (line.indexOf('vault_checkpoint') === -1) return;
+      try {
+        const rec = JSON.parse(line) as LegacyCheckpointRecord;
+        if (rec?.type !== 'vault_checkpoint') return;
+        checkpointBytes += byteLength;
+        applyCheckpointRecord(rec);
+      } catch {
+        // ignore truncated trailing line on crash recovery
+      }
+    });
+  }
+  PENDING_CHECKPOINT_BYTES_BY_WAL.set(resolvedWal, checkpointBytes);
+
+  if (appliedCount === 0) return snapshot;
   return {
     ...snapshot,
     tick,
-    cards: Array.from(cardByNuid.values()),
-    links,
+    cards: cardByNuid ? Array.from(cardByNuid.values()) : snapshot.cards,
+    links: links ?? snapshot.links,
   };
 }
 
@@ -3377,16 +3609,10 @@ export function saveWorldVaultToDisk(
     }
   }
   const resolved = path.resolve(filePath);
+  const walPath = options?.walPath ? path.resolve(options.walPath) : resolveVaultWalPath(resolved);
   if (options?.incrementalDelta && fs.existsSync(resolved)) {
-    const deltaPath = `${resolved}${VAULT_DELTA_SUFFIX}`;
-    let deltaSize = 0;
-    try {
-      if (fs.existsSync(deltaPath)) deltaSize = fs.statSync(deltaPath).size;
-    } catch {
-      deltaSize = MAX_DELTA_FILE_BYTES;
-    }
-    if (deltaSize < MAX_DELTA_FILE_BYTES) {
-      appendVaultDeltaSync(resolved, options.incrementalDelta);
+    if (getPendingCheckpointBytes(walPath) < MAX_DELTA_FILE_BYTES) {
+      appendVaultCheckpointToWalSync(walPath, options.incrementalDelta);
       LAST_SAVED_VAULT_META.delete(resolved);
       return;
     }
@@ -3405,7 +3631,7 @@ export function saveWorldVaultToDisk(
       dismissedWhisperIds,
       options?.coldStreamer,
     );
-    unlinkVaultDeltaIfExists(resolved);
+    compactVaultCheckpointsFromWalSync(walPath, resolved);
     LAST_SAVED_VAULT_META.delete(resolved);
     return;
   }
@@ -3438,6 +3664,9 @@ export function saveWorldVaultToDisk(
       if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
         cacheMatchedFile = true;
         if (cached.hash === getNextHash()) {
+          if (getPendingCheckpointBytes(walPath) > 0) {
+            compactVaultCheckpointsFromWalSync(walPath, resolved);
+          }
           return;
         }
       }
@@ -3455,6 +3684,9 @@ export function saveWorldVaultToDisk(
             const prevHash = hashWorldVaultContent(prev);
             setLastSavedVaultMeta(resolved, { hash: prevHash, size: stBefore.size, mtimeMs: stBefore.mtimeMs });
             if (prevHash === getNextHash()) {
+              if (getPendingCheckpointBytes(walPath) > 0) {
+                compactVaultCheckpointsFromWalSync(walPath, resolved);
+              }
               return;
             }
           }
@@ -3465,7 +3697,7 @@ export function saveWorldVaultToDisk(
     }
   }
   writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
-  unlinkVaultDeltaIfExists(resolved);
+  compactVaultCheckpointsFromWalSync(walPath, resolved);
   try {
     const stAfter = fs.statSync(resolved);
     setLastSavedVaultMeta(resolved, { hash: getNextHash(), size: stAfter.size, mtimeMs: stAfter.mtimeMs });
@@ -3684,12 +3916,16 @@ function streamParseWorldVaultSync(resolved: string): WorldVaultSnapshot | null 
   }
 }
 
-export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | null {
+export function loadWorldVaultFromDisk(
+  filePath: string,
+  options?: LoadWorldVaultOptions,
+): WorldVaultSnapshot | null {
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) return null;
+  const walPath = options?.walPath ? path.resolve(options.walPath) : resolveVaultWalPath(resolved);
   try {
     const snap = streamParseWorldVaultSync(resolved);
-    return snap ? replayVaultDeltaOntoSnapshot(resolved, snap) : null;
+    return snap ? replayVaultCheckpointsOntoSnapshot(resolved, snap, walPath) : null;
   } catch {
     quarantineCorruptJsonSync(resolved);
     return null;
@@ -4943,12 +5179,13 @@ export {
   readTailLinesSync,
   rotateLogIfLarge,
   appendVaultWalDelta,
+  appendVaultWalDeltas,
+  forEachJsonlLineChunked,
+  createFileJournalSpillPort,
 } from './odrerirBlobStore.js';
 export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
 export { HelheimPager } from './helheimPager.js';
 export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
-export { SpillingJournalStore } from './spillingJournalStore.js';
-export type { SpillingJournalStoreOptions } from './spillingJournalStore.js';
 export {
   ROM_MAGIC,
   ROM_VERSION,

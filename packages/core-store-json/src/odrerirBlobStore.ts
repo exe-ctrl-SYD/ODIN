@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { JournalSpillPort } from '@workspace/core';
 
 export const ODRERIR_CODENAME = 'Odrerir';
 
@@ -377,14 +378,147 @@ export function rotateLogIfLarge(filePath: string, maxBytes = 2 * 1024 * 1024): 
 }
 
 /**
- * Appends one lightweight JSONL delta entry to a workspace WAL file.
+ * Streams a JSONL file line-by-line in bounded Buffer chunks (64 KB default) without loading
+ * the entire file into the V8 heap. Preserves exact UTF-8 byte offsets and lengths for callers
+ * such as HelheimPager. Return `false` from `visitor` to stop early.
  */
-export function appendVaultWalDelta(walPath: string, delta: Record<string, unknown>): void {
+export function forEachJsonlLineChunked(
+  filePath: string,
+  visitor: (line: string, byteOffset: number, byteLength: number) => boolean | void,
+  chunkBytes = 64 * 1024,
+): void {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) return;
+  const totalSize = fs.statSync(resolved).size;
+  if (totalSize === 0) return;
+
+  const chunkSize = Math.max(4096, Math.trunc(chunkBytes));
+  const fd = fs.openSync(resolved, 'r');
+  const readBuf = Buffer.allocUnsafe(chunkSize);
+  let filePos = 0;
+  let carry: Buffer = Buffer.alloc(0);
+  let carryStartOffset = 0;
+  let stopped = false;
+
+  const handleLine = (lineBuf: Buffer, byteOffset: number, byteLength: number): boolean => {
+    if (byteLength <= 0) return true;
+    const trimmed = lineBuf.toString('utf8').trim();
+    if (!trimmed) return true;
+    return visitor(trimmed, byteOffset, byteLength) !== false;
+  };
+
+  try {
+    while (filePos < totalSize && !stopped) {
+      const toRead = Math.min(chunkSize, totalSize - filePos);
+      const bytesRead = fs.readSync(fd, readBuf, 0, toRead, filePos);
+      if (bytesRead <= 0) break;
+      const slice = readBuf.subarray(0, bytesRead);
+      const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+      let lineStart = 0;
+      let nlIdx = combined.indexOf(0x0a, lineStart);
+      while (nlIdx !== -1) {
+        const lineLen = nlIdx - lineStart + 1;
+        if (!handleLine(combined.subarray(lineStart, nlIdx), carryStartOffset + lineStart, lineLen)) {
+          stopped = true;
+          break;
+        }
+        lineStart = nlIdx + 1;
+        nlIdx = combined.indexOf(0x0a, lineStart);
+      }
+      if (stopped) break;
+      if (lineStart < combined.length) {
+        carry = Buffer.from(combined.subarray(lineStart));
+        carryStartOffset += lineStart;
+      } else {
+        carry = Buffer.alloc(0);
+        carryStartOffset += combined.length;
+      }
+      filePos += bytesRead;
+    }
+    if (!stopped && carry.length > 0) {
+      handleLine(carry, carryStartOffset, carry.length);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Appends a batch of JSONL delta entries to a workspace WAL file in chunks of 64 lines.
+ * Returns the UTF-8 byte count written.
+ */
+export function appendVaultWalDeltas(
+  walPath: string,
+  deltas: readonly Record<string, unknown>[],
+  options?: { readonly throwOnError?: boolean },
+): number {
+  if (deltas.length === 0) return 0;
   try {
     const resolved = path.resolve(walPath);
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    fs.appendFileSync(resolved, `${JSON.stringify({ at: new Date().toISOString(), ...delta })}\n`, 'utf8');
-  } catch {
-    // non-fatal WAL append
+    const at = new Date().toISOString();
+    let bytesWritten = 0;
+    const batch: string[] = [];
+    for (let i = 0; i < deltas.length; i += 1) {
+      batch.push(`${JSON.stringify({ at, ...deltas[i] })}\n`);
+      if (batch.length >= 64) {
+        const chunk = batch.join('');
+        fs.appendFileSync(resolved, chunk, 'utf8');
+        bytesWritten += Buffer.byteLength(chunk, 'utf8');
+        batch.length = 0;
+      }
+    }
+    if (batch.length > 0) {
+      const chunk = batch.join('');
+      fs.appendFileSync(resolved, chunk, 'utf8');
+      bytesWritten += Buffer.byteLength(chunk, 'utf8');
+    }
+    return bytesWritten;
+  } catch (err) {
+    if (options?.throwOnError) throw err;
+    return 0;
   }
+}
+
+/**
+ * Appends one lightweight JSONL delta entry to a workspace WAL file.
+ */
+export function appendVaultWalDelta(walPath: string, delta: Record<string, unknown>): void {
+  appendVaultWalDeltas(walPath, [delta]);
+}
+
+/**
+ * Append-only disk backing port for core `InMemoryJournalStore` spilling, reusing
+ * `forEachJsonlLineChunked` so `@workspace/core` remains free of `node:fs`.
+ */
+export function createFileJournalSpillPort(
+  filePath: string,
+  options: { readonly writable?: boolean } = {},
+): JournalSpillPort {
+  const resolved = path.resolve(filePath);
+  const writable = options.writable !== false;
+  return {
+    writable,
+    appendLines(lines: readonly string[]): void {
+      if (!writable || lines.length === 0) return;
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      const batch: string[] = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        batch.push(lines[i]);
+        if (batch.length >= 64) {
+          fs.appendFileSync(resolved, batch.join(''), 'utf8');
+          batch.length = 0;
+        }
+      }
+      if (batch.length > 0) {
+        fs.appendFileSync(resolved, batch.join(''), 'utf8');
+      }
+    },
+    forEachLine(visitor: (line: string) => boolean | void): void {
+      forEachJsonlLineChunked(resolved, (line) => visitor(line));
+    },
+    exists(): boolean {
+      return fs.existsSync(resolved);
+    },
+  };
 }

@@ -11,9 +11,11 @@ import {
   MyceliumNetwork,
   NARRATOR_READINGS_SIDECAR_FILENAME,
   SealShardedRomReader,
-  SpillingJournalStore,
+  appendVaultWalDelta,
   compileSealShardedRom,
+  createFileJournalSpillPort,
   createMountedCartridgeIndex,
+  getJournalSpillPathFromVaultPath,
   loadNarratorReadingSidecar,
   loadOrganControlState,
   loadSituationalCortexSnapshot,
@@ -36,6 +38,7 @@ import {
 import {
   ALCHEMICAL_MARKS,
   EchoStateReservoir,
+  InMemoryJournalStore,
   MetacognitiveRspEngine,
   NarratorReadingStore,
   SituationalCortex,
@@ -260,11 +263,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       : acquireWorkspaceLockfile(wsPaths.dir);
 
   let store = createInMemoryStore();
-  let journal = new SpillingJournalStore(path.join(wsPaths.dir, 'odin-journal.spill.jsonl'), {
-    writable: !security.readOnly,
-    autoSpillThreshold: 512,
-    keepHotOnSpill: 64,
-  });
+  let journal = new InMemoryJournalStore();
   let engine = createEngine({ store, journal });
   let blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
   const semanticIndex = new GeriFrekiIndex();
@@ -484,6 +483,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
   function loadWorkspaceDiskState(targetWorkspaceId: string): FractalWorkspaceManifest {
     const nextPaths = resolveWorkspacePaths(dataRootDir, targetWorkspaceId);
+    if (!security.readOnly && journal.count('default') > 0) {
+      journal.spillToDisk('default', 0);
+    }
     if (!options.skipLockfile && nextPaths.dir !== wsPaths.dir) {
       const nextLock = acquireWorkspaceLockfile(nextPaths.dir);
       lockHandle?.release();
@@ -524,10 +526,13 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     };
 
     store = createInMemoryStore();
-    journal = new SpillingJournalStore(path.join(wsPaths.dir, 'odin-journal.spill.jsonl'), {
-      writable: !security.readOnly,
+    journal = new InMemoryJournalStore({
+      spillPort: createFileJournalSpillPort(getJournalSpillPathFromVaultPath(wsPaths.vaultPath), {
+        writable: !security.readOnly,
+      }),
       autoSpillThreshold: 512,
       keepHotOnSpill: 64,
+      maxListEvents: 2000,
     });
     engine = createEngine({ store, journal });
     blobStore = new OdrerirBlobStore(path.join(wsPaths.dir, 'odin-card-bodies.blobs.jsonl'));
@@ -569,7 +574,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastSemanticLexiconHydrated = false;
 
     const world = engine.store.getWorld('default');
-    const vault = fs.existsSync(wsPaths.vaultPath) ? loadWorldVaultFromDisk(wsPaths.vaultPath) : null;
+    const vault = fs.existsSync(wsPaths.vaultPath)
+      ? loadWorldVaultFromDisk(wsPaths.vaultPath, { walPath: wsPaths.walPath })
+      : null;
     if (vault && Array.isArray(vault.cards) && vault.cards.length > 0) {
       const remap = (id: string): string => (id === LEGACY_ROOT_ANCHOR_NUID ? ROOT_ANCHOR_NUID : id);
       world.cards.clear();
@@ -669,18 +676,17 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (security.readOnly || bulkIngestDepth <= 0 || world.changes.length <= 128) return;
     const persistableCount = Math.min(lastPersistedChangeIdx, world.changes.length - 64);
     if (persistableCount <= 0) return;
-    const archivePath = path.join(wsPaths.dir, 'odin-changes.archive.jsonl');
-    fs.mkdirSync(wsPaths.dir, { recursive: true });
-    const lines: string[] = [];
-    for (let i = 0; i < persistableCount; i += 1) {
-      lines.push(`${JSON.stringify(world.changes[i])}\n`);
-      if (lines.length >= 64) {
-        fs.appendFileSync(archivePath, lines.join(''), 'utf8');
-        lines.length = 0;
-      }
-    }
-    if (lines.length > 0) {
-      fs.appendFileSync(archivePath, lines.join(''), 'utf8');
+    const BATCH_SIZE = 16;
+    for (let i = 0; i < persistableCount; i += BATCH_SIZE) {
+      const end = Math.min(i + BATCH_SIZE, persistableCount);
+      const batch = world.changes.slice(i, end);
+      appendVaultWalDelta(wsPaths.walPath, {
+        type: 'changes_spill',
+        count: batch.length,
+        firstSeq: batch[0]?.seq ?? null,
+        lastSeq: batch[batch.length - 1]?.seq ?? null,
+        records: batch,
+      });
     }
     world.changes.splice(0, persistableCount);
     lastPersistedChangeIdx = Math.max(0, lastPersistedChangeIdx - persistableCount);
@@ -759,6 +765,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         : world.links;
       saveWorldVaultToDisk(wsPaths.vaultPath, world, {
         coldStreamer: colanderPager,
+        walPath: wsPaths.walPath,
         incrementalDelta: {
           changedCards,
           deletedNuids,
@@ -775,6 +782,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     evictColdCardsDuringBulk(world);
     saveWorldVaultToDisk(wsPaths.vaultPath, world, {
       coldStreamer: colanderPager,
+      walPath: wsPaths.walPath,
       skipContentHash: options.intermediate || world.cards.size > 500 || colanderPager.getColdCardCount() > 0,
     });
     lastPersistedLinkCount = world.links.length;
@@ -782,6 +790,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (options.intermediate) {
       archiveAndTrimPersistedChanges(world);
       return;
+    }
+    if (journal.getSpilledCount('default') > 0) {
+      journal.spillToDisk('default', 0);
     }
     const cortexSnap = situationalCortex.exportSnapshot();
     const cortexHash = createHash('sha256').update(JSON.stringify(cortexSnap)).digest('hex');
@@ -1344,6 +1355,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       clearAutoBulkTimer();
       try {
         flushPendingBulkWrites();
+        if (!security.readOnly) {
+          journal.spillToDisk('default', 0);
+        }
       } finally {
         idleScheduler?.close();
         closeCartridgeConsole();
