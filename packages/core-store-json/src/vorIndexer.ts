@@ -60,7 +60,7 @@ export interface AstCallEdge {
 
 export interface VorIndexOptions {
   readonly repoRoot: string;
-  readonly includeRoots?: readonly string[];
+  readonly includeRoots?: readonly string[]; readonly includeExcludedDirs?: readonly string[];
   readonly sealedPaths?: readonly string[];
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
@@ -72,7 +72,7 @@ export interface VorIndexResult {
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
-  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -96,7 +96,7 @@ const EXCLUDED_FILES = new Set([
   'cains-jawbone.txt',
 ]);
 
-for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor']) {
+for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor', 'target', 'build', 'out', 'third_party']) {
   EXCLUDED_DIRS.add(_extraDir);
 }
 
@@ -1579,6 +1579,8 @@ const NON_SOURCE_TOP_DIRS = new Set([
   'out',
   'tmp',
   'vendor',
+  'target',
+  'third_party',
   '__pycache__',
   'venv',
   '.venv',
@@ -1599,7 +1601,56 @@ function isSecretOrEnvEntry(name: string): boolean {
   return false;
 }
 
-function directoryHasSourceFile(dirPath: string, depth: number, budget: { left: number }): boolean {
+function isProtectedDir(name: string): boolean {
+  return name === ('ODIN' + '-sealed') || name === '.git' || isSecretOrEnvEntry(name);
+}
+
+function buildExcludedDirOverrideSet(dirs?: readonly string[]): Set<string> {
+  const set = new Set<string>();
+  if (!dirs) return set;
+  for (const raw of dirs) {
+    const trimmed = String(raw ?? '').trim().replace(/^[/\\]+|[/\\]+$/g, '');
+    if (!trimmed || trimmed === '.' || trimmed === '..') continue;
+    if (isProtectedDir(trimmed) || EXCLUDED_FILES.has(trimmed)) continue;
+    set.add(trimmed);
+    set.add(toAsciiLower(trimmed));
+  }
+  return set;
+}
+
+function isDirExcluded(name: string, overrideSet: ReadonlySet<string>): boolean {
+  if (isProtectedDir(name)) return true;
+  if (overrideSet.has(name) || overrideSet.has(toAsciiLower(name))) return false;
+  return EXCLUDED_DIRS.has(name);
+}
+
+function isTopDirNonSource(name: string, overrideSet: ReadonlySet<string>): boolean {
+  if (isProtectedDir(name)) return true;
+  if (overrideSet.has(name) || overrideSet.has(toAsciiLower(name))) return false;
+  return NON_SOURCE_TOP_DIRS.has(toAsciiLower(name));
+}
+
+function recordSkippedExcludedDir(
+  skippedDirs: Set<string> | undefined,
+  repoRoot: string,
+  dirPath: string,
+  entryName: string,
+): void {
+  if (!skippedDirs || skippedDirs.size >= 64 || isProtectedDir(entryName)) return;
+  const rel = normalizeRelPath(path.relative(repoRoot, dirPath));
+  if (rel && !rel.startsWith('..')) {
+    skippedDirs.add(rel);
+  } else {
+    skippedDirs.add(entryName);
+  }
+}
+
+function directoryHasSourceFile(
+  dirPath: string,
+  depth: number,
+  budget: { left: number },
+  overrideSet: ReadonlySet<string>,
+): boolean {
   if (depth > 2 || budget.left <= 0) return false;
   let entries: fs.Dirent[];
   try {
@@ -1610,16 +1661,18 @@ function directoryHasSourceFile(dirPath: string, depth: number, budget: { left: 
   for (const entry of entries) {
     if (budget.left <= 0) return false;
     budget.left -= 1;
-    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) {
+    if (EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (isDirExcluded(entry.name, overrideSet)) continue;
+      if (depth < 2 && directoryHasSourceFile(path.join(dirPath, entry.name), depth + 1, budget, overrideSet)) {
+        return true;
+      }
       continue;
     }
     if (entry.isFile() && SOURCE_EXT_RE.test(entry.name)) {
       return true;
-    }
-    if (entry.isDirectory() && depth < 2) {
-      if (directoryHasSourceFile(path.join(dirPath, entry.name), depth + 1, budget)) {
-        return true;
-      }
     }
   }
   return false;
@@ -1633,6 +1686,8 @@ function collectSourceFiles(
   maxFiles: number,
   visitedDirs: Set<string>,
   includeTests: boolean,
+  overrideSet: ReadonlySet<string>,
+  skippedDirs?: Set<string>,
 ): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
   if (!isContainedInsideRoot(rootReal, currentDir)) return;
@@ -1647,7 +1702,7 @@ function collectSourceFiles(
   const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
   for (const entry of entries) {
     if (out.length >= maxFiles) return;
-    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+    if (EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     let lst: fs.Stats;
     try {
@@ -1659,7 +1714,11 @@ function collectSourceFiles(
       continue;
     }
     if (entry.isDirectory() || (lst.isSymbolicLink() && fs.statSync(full).isDirectory())) {
-      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests);
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, rootDir, full, entry.name);
+        continue;
+      }
+      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests, overrideSet, skippedDirs);
     } else if ((entry.isFile() || lst.isSymbolicLink()) && SOURCE_EXT_RE.test(entry.name)) {
       if (!isContainedInsideRoot(rootReal, full)) continue;
       const rel = normalizeRelPath(path.relative(rootDir, full));
@@ -1669,12 +1728,20 @@ function collectSourceFiles(
   }
 }
 
-function discoverDefaultIncludeRoots(repoRoot: string): string[] {
+function discoverDefaultIncludeRoots(
+  repoRoot: string,
+  overrideSet: ReadonlySet<string>,
+  skippedDirs?: Set<string>,
+): string[] {
   const roots = new Set<string>();
   const packagesDir = path.join(repoRoot, 'packages');
   if (fs.existsSync(packagesDir)) {
     for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(packagesDir, entry.name), entry.name);
+        continue;
+      }
       const srcDir = path.join(packagesDir, entry.name, 'src');
       if (fs.existsSync(srcDir)) roots.add(`packages/${entry.name}/src`);
     }
@@ -1682,7 +1749,11 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
   const appsDir = path.join(repoRoot, 'apps');
   if (fs.existsSync(appsDir)) {
     for (const entry of fs.readdirSync(appsDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(appsDir, entry.name), entry.name);
+        continue;
+      }
       roots.add(`apps/${entry.name}`);
     }
   }
@@ -1697,10 +1768,13 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
       if (!entry.isDirectory()) continue;
       const name = entry.name;
       if (name.startsWith('.') || name === 'packages' || name === 'apps') continue;
-      if (roots.has(name) || EXCLUDED_DIRS.has(name) || NON_SOURCE_TOP_DIRS.has(toAsciiLower(name))) continue;
-      if (isSecretOrEnvEntry(name)) continue;
+      if (roots.has(name)) continue;
+      if (isDirExcluded(name, overrideSet) || isTopDirNonSource(name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(repoRoot, name), name);
+        continue;
+      }
       const budget = { left: 64 };
-      if (directoryHasSourceFile(path.join(repoRoot, name), 0, budget)) {
+      if (directoryHasSourceFile(path.join(repoRoot, name), 0, budget, overrideSet)) {
         roots.add(name);
       }
     }
@@ -1829,7 +1903,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const repoRoot = path.resolve(options.repoRoot);
   const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
   const includeTests = options.includeTests !== false;
-  const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot);
+  const overrideSet = buildExcludedDirOverrideSet(options.includeExcludedDirs);
+  const skippedDirs = new Set<string>();
+  const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot, overrideSet, skippedDirs);
   const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
 
   let repoRootReal = repoRoot;
@@ -1855,7 +1931,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const abs = path.resolve(repoRoot, relRoot);
     if (!isContainedInsideRoot(repoRootReal, abs)) continue;
     const local: string[] = [];
-    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests);
+    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests, overrideSet, skippedDirs);
     for (const f of local) {
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);
@@ -1882,8 +1958,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   if (options.followIncludes) {
     const isSafeIncludeRel = (rel: string): boolean => {
       const parts = rel.split('/');
-      for (const part of parts) {
-        if (EXCLUDED_DIRS.has(part) || isSecretOrEnvEntry(part)) return false;
+      for (let pi = 0; pi < parts.length; pi += 1) {
+        const part = parts[pi];
+        if (isSecretOrEnvEntry(part)) return false;
+        if (pi < parts.length - 1 && isDirExcluded(part, overrideSet)) {
+          recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(repoRoot, ...parts.slice(0, pi + 1)), part);
+          return false;
+        }
       }
       const base = parts[parts.length - 1] ?? '';
       return !EXCLUDED_FILES.has(base);
@@ -2594,7 +2675,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (const ent of entries) {
       if (ent.name === '.' || ent.name === '..') continue;
       if (ent.isDirectory()) {
-        if (EXCLUDED_DIRS.has(ent.name)) continue;
+        if (isDirExcluded(ent.name, overrideSet)) {
+          recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(absDir, ent.name), ent.name);
+          continue;
+        }
         if (depth < maxDepth) {
           scanConfigDir(path.join(absDir, ent.name), depth + 1, maxDepth);
         }
@@ -2686,6 +2770,11 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     }
   }
 
+  const skippedExcludedDirs = Array.from(skippedDirs).sort(compareCodeUnit);
+  const emptyScanHint = fileCount === 0 && skippedExcludedDirs.length > 0
+    ? `No source files found. Skipped excluded directories: ${skippedExcludedDirs.join(', ')}. Pass --include-excluded-dirs <dir1,dir2> to include any of these non-secret directories.`
+    : undefined;
+
   return {
     fileCount,
     symbolCount,
@@ -2694,6 +2783,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     includeRoots: [...includeRoots],
     truncatedByCap,
     skippedSecretFilesCount,
+    skippedExcludedDirs,
+    ...(emptyScanHint ? { emptyScanHint } : {}),
     files,
     cards,
     links,

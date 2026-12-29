@@ -165,6 +165,64 @@ test('VorCLI #4: discovers fallback include roots (app, cmd, dot) and sets trunc
   }
 });
 
+test('VorCLI #5: skips vendor/build/out/target/third_party in nested and top-level walks, supports --include-excluded-dirs without unlocking sealed/secrets, and reports empty scans', () => {
+  const tmpRepo = makeTempDir('odin-vor-excludes-');
+  const tmpEmpty = makeTempDir('odin-vor-empty-');
+  try {
+    writeFile(path.join(tmpRepo, 'src/main.ts'), 'export function mainEntry(): number { return 1; }\n');
+    writeFile(path.join(tmpRepo, 'src/vendor/x.py'), 'def vendored():\n  return 1\n');
+    writeFile(path.join(tmpRepo, 'src/build/x.js'), 'export function built() { return 2; }\n');
+    writeFile(path.join(tmpRepo, 'src/out/x.ts'), 'export function outFn(): number { return 3; }\n');
+    writeFile(path.join(tmpRepo, 'src/target/x.ts'), 'export function targetFn(): number { return 4; }\n');
+    writeFile(path.join(tmpRepo, 'src/target/x.rs'), 'pub fn target_rs() -> i32 { 4 }\n');
+    writeFile(path.join(tmpRepo, 'src/third_party/x.go'), 'package tp\nfunc Tp() int { return 5 }\n');
+    writeFile(path.join(tmpRepo, 'target/top.ts'), 'export function topTarget(): number { return 6; }\n');
+    writeFile(path.join(tmpRepo, 'third_party/top.py'), 'def top_tp():\n  return 7\n');
+    writeFile(path.join(tmpRepo, 'ODIN-sealed/secret.ts'), 'export function sealedFn(): number { return 99; }\n');
+    writeFile(path.join(tmpRepo, 'secrets/creds.ts'), 'export function secretFn(): number { return 100; }\n');
+    writeFile(path.join(tmpRepo, '.env/prod.ts'), 'export function envFn(): number { return 101; }\n');
+
+    const defaultScan = runCli(['index-repo', '--repo', tmpRepo]);
+    assert.equal(defaultScan.fileCount, 1);
+    assert.ok(!defaultScan.includeRoots.includes('target'));
+    assert.ok(!defaultScan.includeRoots.includes('third_party'));
+    assert.ok(!defaultScan.includeRoots.includes('ODIN-sealed'));
+    assert.ok(!defaultScan.includeRoots.includes('secrets'));
+    assert.ok(defaultScan.skippedExcludedDirs.includes('target'));
+    assert.ok(defaultScan.skippedExcludedDirs.includes('third_party'));
+    assert.ok(!defaultScan.skippedExcludedDirs.some((d) => d.includes('ODIN-sealed') || d.includes('secrets') || d.includes('.env')));
+
+    const overrideScan = runCli([
+      'index-repo',
+      '--repo',
+      tmpRepo,
+      '--include-excluded-dirs',
+      'target,build,ODIN-sealed,secrets,.env',
+    ]);
+    assert.equal(overrideScan.fileCount, 4, 'Should include src/main.ts, src/build/x.js, src/target/x.ts, and target/top.ts');
+    assert.ok(overrideScan.includeRoots.includes('target'));
+    assert.ok(!overrideScan.includeRoots.includes('ODIN-sealed'));
+    assert.ok(!overrideScan.includeRoots.includes('secrets'));
+    assert.ok(!overrideScan.includeRoots.includes('.env'));
+
+    // Empty scan with only excluded folders + sealed folder
+    writeFile(path.join(tmpEmpty, 'build/only.js'), 'export function onlyBuilt() { return 1; }\n');
+    writeFile(path.join(tmpEmpty, 'target/only.ts'), 'export function onlyTarget(): number { return 2; }\n');
+    writeFile(path.join(tmpEmpty, 'ODIN-sealed/hidden.ts'), 'export function hidden(): number { return 3; }\n');
+
+    const emptyScan = runCli(['index-repo', '--repo', tmpEmpty]);
+    assert.equal(emptyScan.fileCount, 0);
+    assert.ok(emptyScan.skippedExcludedDirs.includes('build'));
+    assert.ok(emptyScan.skippedExcludedDirs.includes('target'));
+    assert.ok(!emptyScan.skippedExcludedDirs.some((d) => d.includes('ODIN-sealed')));
+    assert.ok(typeof emptyScan.emptyScanHint === 'string' && emptyScan.emptyScanHint.includes('--include-excluded-dirs'));
+    assert.ok(!emptyScan.emptyScanHint.includes('ODIN-sealed'));
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(tmpEmpty, { recursive: true, force: true });
+  }
+});
+
 test('VorCLI #6: odin_yggdrasil(ingest) routes supported code files to Vör, warns on repeated slow-path calls, and honors contentMode="prose"', async () => {
   const tmpData = makeTempDir('odin-vor-mcp-route-');
   const session = mcpPkg.createHeadlessOdinSession({ dataRootDir: tmpData });
