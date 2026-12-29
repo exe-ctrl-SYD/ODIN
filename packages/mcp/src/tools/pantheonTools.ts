@@ -135,7 +135,12 @@ import {
   runRatatoskrMyceliumRebalance,
 } from '../gladsheimBlackboard';
 import { scanVisibleProseWhispers } from '../idleSleep';
-import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
+import {
+  formatKvasirRefError,
+  isKvasirRefAmbiguous,
+  isKvasirRefFailure,
+  type KvasirResolutionFailure,
+} from '../kvasir';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { READ_ONLY_SAFE_TOOLS, canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -2316,16 +2321,34 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         applyHeimdallRoleMask(world, raw, eff.observer, eff.role);
 
       let focalRaw: CoreCardRecord | null = null;
+      let focalMiss: KvasirResolutionFailure | null = null;
       if (askedFocal) {
         const focalRes = session.resolveVisibleCardRefDetailed(askedFocal, eff.observer, eff.role);
         if (isKvasirRefAmbiguous(focalRes)) {
           return formatKvasirRefError(focalRes, askedFocal, { action: args.action });
         }
-        focalRaw = focalRes.ok ? focalRes.card : null;
+        if (isKvasirRefFailure(focalRes)) {
+          focalMiss = focalRes;
+        } else {
+          focalRaw = focalRes.card;
+        }
       }
       const focalMasked = focalRaw ? maskVisible(focalRaw) : null;
       const focalByName = focalMasked?.card ?? null;
-      const question = askedQuery || (!focalByName && askedFocal.includes(' ') ? askedFocal : '');
+      const focalIsMultiWordQuestion = Boolean(askedFocal && !focalByName && askedFocal.includes(' '));
+      if (askedFocal && !focalByName && !focalIsMultiWordQuestion) {
+        return formatKvasirRefError(
+          focalMiss ?? { ok: false, error: 'not_found_or_inaccessible' },
+          askedFocal,
+          {
+            action: args.action,
+            matchCount: 0,
+            nodes: [],
+            passages: [],
+          },
+        );
+      }
+      const question = askedQuery || (focalIsMultiWordQuestion ? askedFocal : '');
       const ranked = question
         ? engine.queries.card
             .search({
@@ -2808,7 +2831,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         focalByName ??
         passageHits[0] ??
         ranked[0] ??
-        (question
+        (question || askedFocal
           ? null
           : engine.queries.card
               .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
@@ -5507,13 +5530,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         );
       }
 
+      const askedNornFocal = String(args.focalEntity ?? '').trim();
       let focalFromArg: CoreCardRecord | null = null;
-      if (args.focalEntity) {
-        const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isKvasirRefAmbiguous(focalRes)) {
-          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
+      if (askedNornFocal) {
+        const focalRes = session.resolveVisibleCardRefDetailed(askedNornFocal, eff.observer, eff.role);
+        if (isKvasirRefFailure(focalRes)) {
+          return formatKvasirRefError(focalRes, askedNornFocal, { action: args.action });
         }
-        focalFromArg = focalRes.ok ? focalRes.card : null;
+        focalFromArg = focalRes.card;
       }
       const focal =
         focalFromArg ??
@@ -5694,13 +5718,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const goalText = String(args.goal ?? args.focalEntity ?? 'Evaluate leading hypotheses across visible vault').trim();
         const maxScope = args.maxScopeCards ?? 120;
 
+        const askedTourneyFocal = String(args.focalEntity ?? '').trim();
         let tournamentFocalNuid: string | undefined;
-        if (args.focalEntity) {
-          const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-          if (isKvasirRefAmbiguous(focalRes)) {
-            return formatKvasirRefError(focalRes, args.focalEntity, { action: 'tournament' });
+        if (askedTourneyFocal) {
+          const focalRes = session.resolveVisibleCardRefDetailed(askedTourneyFocal, eff.observer, eff.role);
+          if (isKvasirRefFailure(focalRes)) {
+            return formatKvasirRefError(focalRes, askedTourneyFocal, { action: 'tournament' });
           }
-          if (focalRes.ok) tournamentFocalNuid = focalRes.card.nuid;
+          tournamentFocalNuid = focalRes.card.nuid;
         }
         const resolvedCandidateTargets = new Map<number, CoreCardRecord>();
         for (let i = 0; i < (args.candidateWrites ?? []).length; i += 1) {
@@ -5825,13 +5850,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         return makeToolResult(syncRes.text, syncRes.data);
       }
 
+      const askedValkFocal = String(args.focalEntity ?? '').trim();
       let valkFocalFromArg: CoreCardRecord | null = null;
-      if (args.focalEntity) {
-        const focalRes = session.resolveVisibleCardRefDetailed(args.focalEntity, eff.observer, eff.role);
-        if (isKvasirRefAmbiguous(focalRes)) {
-          return formatKvasirRefError(focalRes, args.focalEntity, { action: args.action });
+      if (askedValkFocal) {
+        const focalRes = session.resolveVisibleCardRefDetailed(askedValkFocal, eff.observer, eff.role);
+        if (isKvasirRefFailure(focalRes)) {
+          return formatKvasirRefError(focalRes, askedValkFocal, { action: args.action });
         }
-        valkFocalFromArg = focalRes.ok ? focalRes.card : null;
+        valkFocalFromArg = focalRes.card;
       }
       const focal =
         valkFocalFromArg ??
