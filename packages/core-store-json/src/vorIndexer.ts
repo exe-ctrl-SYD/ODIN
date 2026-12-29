@@ -3,7 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, resolveCIncludeOnDisk } from './vorCExtractor.js';
+import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly skipEngine?: boolean; readonly skipArena?: boolean;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -1841,13 +1841,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       } catch {
         continue;
       }
-      const summary = extractSourceFileAst(item.rel, src);
-      for (const imp of summary.imports) {
+      const incSpecs = extractCIncludeSpecifiers(src);
+      for (const spec of incSpecs) {
         if (relFiles.length >= maxFiles) {
           truncatedByCap = true;
           break;
         }
-        const resolved = resolveCIncludeOnDisk(item.rel, imp.specifier, repoRoot, repoRootReal, cIncludeDirs);
+        const resolved = resolveCIncludeOnDisk(item.rel, spec, repoRoot, repoRootReal, cIncludeDirs);
         if (!resolved || relFilesSet.has(resolved) || !isSafeIncludeRel(resolved)) continue;
         relFilesSet.add(resolved);
         relFiles.push(resolved);
@@ -1879,6 +1879,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const kKind = skipArena ? 0 : symbols.internKey('symbol_kind');
   let arenaFactCount = 0;
   let symbolCount = 0;
+  let fileCount = 0;
 
   const isSealedFile = (relPath: string): boolean => {
     if (sealedSet.has(relPath)) return true;
@@ -1900,7 +1901,11 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       continue;
     }
     const summary = extractSourceFileAst(relPath, source);
-    files.push(summary);
+    fileCount += 1;
+    options.onFileSummary?.(summary);
+    if (!options.skipFilesSummary) {
+      files.push(summary);
+    }
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
@@ -2619,7 +2624,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
 
   return {
-    fileCount: files.length,
+    fileCount,
     symbolCount,
     linkCount: links.length,
     arenaFactCount,

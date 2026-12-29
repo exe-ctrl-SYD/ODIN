@@ -1187,34 +1187,79 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     finalizeTop(lineNo);
   }
 
-  // Post-pass: upgrade EXPORT_SYMBOL*, initcall targets, and KUNIT_CASE targets.
+  const detach = (s: string): string => (s.length <= 12 ? s : Buffer.from(s, 'utf8').toString('utf8'));
+
+  // Post-pass: upgrade EXPORT_SYMBOL*, initcall targets, and KUNIT_CASE targets, and detach V8 SlicedStrings.
   for (let i = 0; i < symbols.length; i += 1) {
     const sym = symbols[i];
     const shouldExport = exportedByMacro.has(sym.name) || initCallRefs.has(sym.name);
     const shouldBeTest = kunitCaseSet.has(sym.name);
-    if ((shouldExport && !sym.exported) || (shouldBeTest && sym.kind !== 'test')) {
-      symbols[i] = {
-        ...sym,
-        ...(shouldExport ? { exported: true } : {}),
-        ...(shouldBeTest ? { kind: 'test' as AstSymbolKind } : {}),
-      };
-    }
+    symbols[i] = {
+      ...sym,
+      name: detach(sym.name),
+      span: detach(sym.span),
+      ...(sym.signature ? { signature: detach(sym.signature) } : {}),
+      ...(sym.docSummary ? { docSummary: detach(sym.docSummary) } : {}),
+      ...(sym.calls.length > 0 ? { calls: sym.calls.map(detach) } : {}),
+      ...(shouldExport ? { exported: true } : {}),
+      ...(shouldBeTest ? { kind: 'test' as AstSymbolKind } : {}),
+    };
+  }
+  for (let i = 0; i < imports.length; i += 1) {
+    const imp = imports[i];
+    imports[i] = {
+      ...imp,
+      specifier: detach(imp.specifier),
+    };
   }
 
   const isTestFile = C_TEST_FILE_RE.test(normPath) || hasKunit;
-  const dynamicReasons = Array.from(dynamicReasonSet).sort(compareCodeUnit);
-  const localExports = Array.from(localExportSet).sort(compareCodeUnit);
+  const dynamicReasons = Array.from(dynamicReasonSet, detach).sort(compareCodeUnit);
+  const localExports = Array.from(localExportSet, detach).sort(compareCodeUnit);
+  const detachedIntent = intentSummary ? detach(intentSummary) : undefined;
 
   return {
     relPath: normPath,
     lineCount: lineNo,
     imports,
     symbols,
-    ...(intentSummary ? { intentSummary } : {}),
+    ...(detachedIntent ? { intentSummary: detachedIntent } : {}),
     ...(isTestFile ? { isTestFile: true } : {}),
     ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
     ...(localExports.length > 0 ? { localExports } : {}),
   };
+}
+
+/**
+ * Lightweight single-pass `#include` extractor for `--follow-includes` BFS so headers
+ * are not full-parsed twice during repository discovery.
+ */
+export function extractCIncludeSpecifiers(sourceText: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const len = sourceText.length;
+  let pos = 0;
+  while (pos < len) {
+    const nl = sourceText.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    let i = pos;
+    while (i < end && (sourceText.charCodeAt(i) === 32 || sourceText.charCodeAt(i) === 9)) i += 1;
+    if (i < end && sourceText.charCodeAt(i) === 35 /* # */) {
+      const line = sourceText.slice(i, end);
+      const m = /^\s*#\s*include\s*(?:"([^"]+)"|(<[^>]+>))/.exec(line);
+      if (m) {
+        const raw = (m[1] ?? m[2] ?? '').trim();
+        const spec = raw.length <= 12 ? raw : Buffer.from(raw, 'utf8').toString('utf8');
+        if (spec && !seen.has(spec)) {
+          seen.add(spec);
+          out.push(spec);
+        }
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return out;
 }
 
 /**

@@ -179,12 +179,31 @@ export function compileSubsystemCartridge(
   try {
     fs.mkdirSync(romDir, { recursive: true });
 
+    const exportedKsymSet = new Set<string>();
+    const consumedKsymSet = new Set<string>();
+    const localDefinedCSymbols = new Set<string>();
+    const rawCExternCalls = new Set<string>();
+
     const vorRes = indexRepositoryWithVor({
       repoRoot,
       scope,
       serviceBox,
       skipEngine: true,
       skipArena: true,
+      skipFilesSummary: true,
+      onFileSummary(file) {
+        if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') return;
+        for (const sym of file.symbols) {
+          localDefinedCSymbols.add(sym.name);
+          if (!file.isTestFile && sym.kind !== 'test') {
+            for (const callee of sym.calls) {
+              if (rawCExternCalls.size < MAX_UNRESOLVED_CALL_KSYMS * 4) {
+                rawCExternCalls.add(callee);
+              }
+            }
+          }
+        }
+      },
       includeTests: options.includeTests !== false,
       ...(options.includeRoots && options.includeRoots.length > 0
         ? { includeRoots: options.includeRoots }
@@ -199,25 +218,11 @@ export function compileSubsystemCartridge(
       ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
     });
 
-    const liveCards = vorRes.cards.filter((c) => c && !c.deleted);
+    const liveCards = vorRes.cards as CoreCardRecord[];
     const seamReport = analyzeCrossServiceSeams(
       { cards: liveCards, links: vorRes.links },
       { includeTests: false },
     );
-
-    // Build exported/consumed ksym sets including unresolved non-test C call targets so
-    // independently compiled cartridges match EXPORT_SYMBOL producers cold on disk.
-    const exportedKsymSet = new Set<string>();
-    const consumedKsymSet = new Set<string>();
-    const localDefinedCSymbols = new Set<string>();
-
-    for (const file of vorRes.files) {
-      if (toAsciiLower(path.posix.extname(file.relPath)) === '.c') {
-        for (const sym of file.symbols) {
-          localDefinedCSymbols.add(sym.name);
-        }
-      }
-    }
 
     for (const card of liveCards) {
       if (card.boundary?.state === 'sealed') continue;
@@ -234,21 +239,13 @@ export function compileSubsystemCartridge(
       }
     }
 
-    for (const file of vorRes.files) {
-      if (file.isTestFile) continue;
-      if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') continue;
-      for (const sym of file.symbols) {
-        if (sym.kind === 'test') continue;
-        for (const callee of sym.calls) {
-          if (consumedKsymSet.size >= MAX_UNRESOLVED_CALL_KSYMS) break;
-          if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee)) {
-            consumedKsymSet.add(callee);
-          }
-        }
+    for (const callee of rawCExternCalls) {
+      if (consumedKsymSet.size >= MAX_UNRESOLVED_CALL_KSYMS) break;
+      if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee)) {
+        consumedKsymSet.add(callee);
       }
     }
-    // Release full AST file summaries before ROM shard serialization to stay within 96 MB heap.
-    (vorRes.files as unknown[]).length = 0;
+    rawCExternCalls.clear();
     localDefinedCSymbols.clear();
 
     const kconfigSet = new Set<string>();

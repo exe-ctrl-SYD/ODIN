@@ -306,6 +306,7 @@ export function compileSealShardedRom(
     );
     shardCounts[shard] = written.recordCount;
     shardBytes[shard] = written.totalBytes;
+    shardChunkLists[shard].length = 0;
   }
 
   const beaconsByShard: Record<RomShardName, Lod2Beacon[]> = {
