@@ -57,6 +57,9 @@ int unused_giant_fn(void);
 #include <linux/types_mini.h>
 
 #define MY_SUBSYS_VERSION 42
+#define if(cond, ...) (cond)
+#define inline inline __attribute__((always_inline))
+#define X(v) (v)
 #define MY_SUBSYS_ROUND(x, a) \\
 \t((x) + ((a) - 1))
 
@@ -250,6 +253,7 @@ test('VorCKernel #1: Linux-idiom C/H extraction, #ifdef brace snapshot, ops vtab
     assert.ok(header, 'header should be indexed');
     assert.ok(!header.symbols.some((s) => s.name === '_LINUX_MY_SUBSYS_H'), 'empty include guard must be skipped');
     assert.ok(header.symbols.some((s) => s.name === 'MY_SUBSYS_VERSION' && s.kind === 'const'));
+    assert.ok(!header.symbols.some((s) => s.name === 'if' || s.name === 'inline' || s.name === 'X'), 'LK-008: C keywords and 1-char #define macros must not emit symbols');
     assert.ok(header.symbols.some((s) => s.name === 'MY_SUBSYS_ROUND' && s.kind === 'function'));
     assert.ok(header.symbols.some((s) => s.name === 'my_subsys_state' && s.kind === 'enum'));
     const ctxStruct = header.symbols.find((s) => s.name === 'my_subsys_ctx');
@@ -270,6 +274,8 @@ test('VorCKernel #1: Linux-idiom C/H extraction, #ifdef brace snapshot, ops vtab
 
     const core = res.files.find((f) => f.relPath === 'subsys/core.c');
     assert.ok(core, 'core.c should be indexed');
+    const coreDispatchSym = core.symbols.find((s) => s.name === 'core_dispatch');
+    assert.ok(coreDispatchSym && coreDispatchSym.docSummary && !coreDispatchSym.docSummary.includes('@ctx:'), 'LK-012: kernel-doc @arg: lines must be stripped');
     assert.ok(!core.dynamicSuspect, '#ifdef CONFIG_DEBUG alone must NOT mark dynamicSuspect');
     assert.ok(core.intentSummary.includes('Core dispatch logic'));
     assert.ok(core.symbols.some((s) => s.name === 'core_cpu_counter' && s.kind === 'const'));
@@ -408,6 +414,14 @@ test('VorCKernel #3: giant #define register header cap (<=128) and 150-file C st
     assert.ok(regHeader, 'regs.h must be indexed');
     assert.ok(regHeader.symbols.length <= 128, `expected <= 128 symbols on regs.h, got ${regHeader.symbols.length}`);
     assert.ok(regHeader.symbols.length <= 32, `expected <= 32 object #define consts on regs.h, got ${regHeader.symbols.length}`);
+
+    // LK-003: mega .c file with 160 functions must not truncate at 128
+    const megaLines = [];
+    for (let i = 0; i < 160; i += 1) {
+      megaLines.push(`int mega_fn_${i}(int v) { return v + ${i}; }`);
+    }
+    const megaAst = storePkg.extractCFileAst('kernel/sched/mega.c', megaLines.join('\n'));
+    assert.equal(megaAst.symbols.length, 160, 'LK-003: .c source cap must allow >128 functions (up to 512)');
 
     const heapUsedMb = process.memoryUsage().heapUsed / (1024 * 1024);
     assert.ok(heapUsedMb < 85, `expected heapUsed < 85 MB, got ${heapUsedMb.toFixed(1)} MB`);

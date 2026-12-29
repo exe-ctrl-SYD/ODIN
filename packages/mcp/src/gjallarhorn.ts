@@ -36,7 +36,7 @@ export const LOTO_STALE_FOOTER = 'MASTER CHECK: STALE — required before commit
 export const LOTO_VERIFIED_FOOTER = 'MASTER CHECK: VERIFIED (M0:master PASS)';
 
 const GENERIC_TEST_FILE_RE =
-  /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.[a-z0-9]+|[^/]+[-_]test\.[a-z0-9]+|test_[^/]+\.[a-z0-9]+|[^/]*kunit[^/]*\.c)$/i;
+  /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.[ch]|[^/]+\.(?:test|spec)\.[a-z0-9]+|[^/]+[-_]test\.[a-z0-9]+|test_[^/]+\.[a-z0-9]+|[^/]*kunit[^/]*\.[ch])$/i;
 
 const CONFIG_BASENAMES = new Set([
   'package.json',
@@ -294,7 +294,8 @@ function stripTestSuffix(fileName: string): string {
 function deriveCircuitId(filePath: string): string {
   const norm = normalizeRepoPath(filePath);
   const parts = norm.split('/').filter(Boolean);
-  if (toAsciiLower(norm).endsWith('.c')) {
+  const lowerNorm = toAsciiLower(norm);
+  if (lowerNorm.endsWith('.c') || lowerNorm.endsWith('.h')) {
     const selftestIdx = parts.findIndex((p) => toAsciiLower(p) === 'selftests');
     if (selftestIdx >= 0) {
       if (parts.length > selftestIdx + 2) {
