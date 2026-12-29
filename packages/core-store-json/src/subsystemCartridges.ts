@@ -72,6 +72,7 @@ export interface CompileSubsystemCartridgeOptions {
   readonly includeTests?: boolean;
   readonly scope?: string;
   readonly serviceBox?: string;
+  readonly headerCacheDir?: string;
 }
 
 export interface SubsystemCartridgeBuildReport {
@@ -278,6 +279,10 @@ export function compileSubsystemCartridge(
   try {
     fs.mkdirSync(romDir, { recursive: true });
 
+    const headerCacheDir = options.headerCacheDir === ''
+      ? undefined
+      : (options.headerCacheDir ?? path.join(outRoot, '.vor-header-cache'));
+
     const exportedKsymSet = new Set<string>();
     const consumedKsymSet = new Set<string>();
     const localDefinedCSymbols = new Set<string>();
@@ -287,6 +292,7 @@ export function compileSubsystemCartridge(
       repoRoot,
       scope,
       serviceBox,
+      ...(headerCacheDir ? { headerCacheDir } : {}),
       skipEngine: true,
       skipArena: true,
       skipFilesSummary: true,

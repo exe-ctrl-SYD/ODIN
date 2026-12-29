@@ -539,3 +539,67 @@ test('Phase3 #5: cartridge build-all --jobs N produces byte-identical output to 
     fs.rmSync(outFail, { recursive: true, force: true });
   }
 });
+
+test('Phase3 #6: shared header cache produces byte-identical cartridges and invalidates on header content change', () => {
+  const repo = makeTempDir('odin-p3-hdrcache-repo-');
+  const outNoCache = makeTempDir('odin-p3-hdrcache-nocache-');
+  const outCached = makeTempDir('odin-p3-hdrcache-cached-');
+  const cacheDir = path.join(outCached, '.vor-header-cache');
+  try {
+    buildFourSubsystemKernelRepo(repo);
+
+    // 1. Uncached build vs cached build must produce byte-identical outputs
+    for (const sub of ['sched', 'mm']) {
+      storePkg.compileSubsystemCartridge({
+        repoRoot: repo,
+        subsystemId: sub,
+        outDir: outNoCache,
+        includeRoots: [sub],
+        followIncludes: true,
+        headerCacheDir: '',
+      });
+      storePkg.compileSubsystemCartridge({
+        repoRoot: repo,
+        subsystemId: sub,
+        outDir: outCached,
+        includeRoots: [sub],
+        followIncludes: true,
+        headerCacheDir: cacheDir,
+      });
+      for (const file of ['cartridge-catalog.json', 'manifest.json', 'public.bin', 'guild.bin', 'secret.bin']) {
+        const a = fs.readFileSync(path.join(outNoCache, sub, file));
+        const b = fs.readFileSync(path.join(outCached, sub, file));
+        assert.equal(Buffer.compare(a, b), 0, `${sub}/${file} must be byte-identical with shared header cache`);
+      }
+    }
+    assert.ok(fs.readdirSync(cacheDir).some((f) => f.endsWith('.json')), 'Shared header cache must persist .json entries on disk');
+
+    // 2. Modifying header content must invalidate the cache entry and reflect the new symbol
+    writeFile(
+      path.join(repo, 'include/linux/kernel_api.h'),
+      `#ifndef _LINUX_KERNEL_API_H
+#define _LINUX_KERNEL_API_H
+extern int sched_pick_next(int cpu);
+extern int mm_alloc_pages(int order);
+extern int ext4_sync_node(int ino);
+static inline int newly_added_header_api(int flag) { return flag; }
+#endif
+`,
+    );
+    const updatedReport = storePkg.compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'mm',
+      outDir: outCached,
+      includeRoots: ['mm'],
+      followIncludes: true,
+      headerCacheDir: cacheDir,
+    });
+    assert.equal(updatedReport.ok, true);
+    const updatedCat = storePkg.loadSubsystemCartridgeCatalog(updatedReport.romDir);
+    assert.ok(updatedCat.symbols.newly_added_header_api, 'Cache invalidation must pick up newly_added_header_api after header edit');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outNoCache, { recursive: true, force: true });
+    fs.rmSync(outCached, { recursive: true, force: true });
+  }
+});
