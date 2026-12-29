@@ -1,9 +1,9 @@
 // @target: /packages/core-store-json/src/vorIndexer.ts [new file] | @lang: typescript | @theory: Single-Pass Lexical Scanning & Self-Referential Knowledge Indexing
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
-import fs from 'node:fs';
+import fs from 'node:fs'; import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js';
+import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
@@ -34,7 +34,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
-  readonly membersPreview?: string;
+  readonly membersPreview?: string; readonly bases?: readonly string[];
 }
 
 export interface AstImportRecord {
@@ -59,19 +59,19 @@ export interface AstCallEdge {
 
 export interface VorIndexOptions {
   readonly repoRoot: string;
-  readonly includeRoots?: readonly string[];
+  readonly includeRoots?: readonly string[]; readonly includeExcludedDirs?: readonly string[];
   readonly sealedPaths?: readonly string[];
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
-  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -95,12 +95,12 @@ const EXCLUDED_FILES = new Set([
   'cains-jawbone.txt',
 ]);
 
-for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor']) {
+for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', 'vendor', 'target', 'build', 'out', 'third_party']) {
   EXCLUDED_DIRS.add(_extraDir);
 }
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
+const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go|c|h)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+[-_]test\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|[^/]*kunit[^/]*\.c)$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
 const REEXPORT_FROM_RE = /^\s*export\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
@@ -747,10 +747,11 @@ export interface VorRepoContext {
   readonly workspacePkgs: ReadonlyMap<string, WorkspacePackageEntry>;
   readonly goModulePath: string | null;
   readonly goFilesByDir: ReadonlyMap<string, readonly string[]>;
+  readonly cIncludeDirs: readonly string[];
 }
 
 export interface VorLanguageExtractor {
-  readonly id: 'ts-js' | 'python' | 'go';
+  readonly id: 'ts-js' | 'python' | 'go' | 'c';
   readonly extensions: readonly string[];
   extractFile(relPath: string, sourceText: string): SourceFileAstSummary;
   resolveImport?(
@@ -1234,7 +1235,7 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
 
 const tsJsExtractor: VorLanguageExtractor = {
   id: 'ts-js',
-  extensions: ['.ts', '.tsx', '.js', '.mjs', '.cjs'],
+  extensions: ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'],
   extractFile: extractTsJsFileAst,
   resolveImport(fromRelPath, specifier, fileNuidByPath, ctx) {
     return resolveImportTargetPath(fromRelPath, specifier, fileNuidByPath, ctx.workspacePkgs);
@@ -1242,7 +1243,7 @@ const tsJsExtractor: VorLanguageExtractor = {
 };
 
 const EXTRACTOR_REGISTRY = new Map<string, VorLanguageExtractor>();
-for (const ext of [tsJsExtractor, pythonExtractor, goExtractor]) {
+for (const ext of [tsJsExtractor, pythonExtractor, goExtractor, cExtractor]) {
   for (const suffix of ext.extensions) {
     EXTRACTOR_REGISTRY.set(toAsciiLower(suffix), ext);
   }
@@ -1257,10 +1258,392 @@ export function getVorLanguageExtractor(relPath: string): VorLanguageExtractor {
 
 /**
  * Dispatches single-pass extraction through the VorLanguageExtractor registry
- * (TS/JS, Python `.py`, Go `.go`).
+ * (TS/JS, Python `.py`, Go `.go`, C/H `.c`/`.h`).
  */
 export function extractSourceFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   return getVorLanguageExtractor(relPath).extractFile(relPath, sourceText);
+}
+
+/**
+ * Returns true if the given file path uses a source extension supported by Vör.
+ */
+export function isVorSupportedSourcePath(filePath: string): boolean {
+  const normPath = normalizeRelPath(String(filePath ?? '').trim());
+  const dot = normPath.lastIndexOf('.');
+  if (dot === -1) return false;
+  return EXTRACTOR_REGISTRY.has(toAsciiLower(normPath.slice(dot)));
+}
+
+function detectVorLanguageName(relPath: string): string {
+  const lower = toAsciiLower(normalizeRelPath(relPath));
+  if (/\.(?:[cm]?tsx?)$/i.test(lower)) return 'typescript';
+  if (/\.(?:[cm]?jsx?)$/i.test(lower)) return 'javascript';
+  if (/\.py$/i.test(lower)) return 'python';
+  if (/\.go$/i.test(lower)) return 'go';
+  if (/\.[ch]$/i.test(lower)) return 'c';
+  return getVorLanguageExtractor(relPath).id;
+}
+
+/**
+ * Deterministically extracts a single source file into Vör `MOD` + `TEC` cards and
+ * intra-file `defines` / `calls` / `tests` links without scanning a repository.
+ */
+export function extractSingleFileWithVor(options: {
+  readonly relPath: string;
+  readonly sourceText: string;
+  readonly indexOffset?: number;
+  readonly scope?: string;
+  readonly serviceBox?: string;
+  readonly includeTests?: boolean;
+}): {
+  readonly summary: SourceFileAstSummary;
+  readonly language: string;
+  readonly fileNuid: string;
+  readonly cards: readonly CoreCardRecord[];
+  readonly links: readonly CoreLinkRecord[];
+} {
+  const relPath = normalizeRelPath(options.relPath);
+  const idx = Math.max(0, Math.trunc(options.indexOffset ?? 0));
+  const includeTests = options.includeTests !== false;
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
+  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+
+  const summary = extractSourceFileAst(relPath, options.sourceText);
+  const language = detectVorLanguageName(relPath);
+  const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${idx}`;
+  const fileSeams = extractSeamsFromSource(relPath, options.sourceText, rawScope || undefined);
+  const modSummaryText = summary.intentSummary
+    ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
+    : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
+  const sourcePreview = options.sourceText.slice(0, 512);
+
+  const cards: CoreCardRecord[] = [];
+  const links: CoreLinkRecord[] = [];
+  cards.push({
+    id: fileNuid,
+    nuid: fileNuid,
+    title: relPath,
+    type: 'MOD',
+    sig: 'MOD',
+    tags: [
+      'ast-ear',
+      'module',
+      'code-module',
+      ...(summary.isTestFile ? ['test-file'] : []),
+      ...(summary.dynamicSuspect ? ['dynamic-suspect'] : []),
+      ...(scopeTag ? [scopeTag] : []),
+      ...(boxTag ? [boxTag] : []),
+    ],
+    content: summary.intentSummary
+      ? `Source module ${relPath} (${summary.lineCount} lines).\nIntent: ${summary.intentSummary}\n${sourcePreview}`
+      : `Source module ${relPath} (${summary.lineCount} lines).\n${sourcePreview}`,
+    fields: {
+      file_path: relPath,
+      code_language: language,
+      line_count: summary.lineCount,
+      start_line: 1,
+      end_line: summary.lineCount,
+      span: `${relPath}:1-${summary.lineCount}`,
+      symbol_count: summary.symbols.length,
+      summary: modSummaryText,
+      ...(summary.intentSummary ? { intent_summary: summary.intentSummary } : {}),
+      ...(rawScope ? { repo_scope: rawScope } : {}),
+      ...(rawBox ? { service_box: rawBox } : {}),
+      ...(summary.dynamicSuspect ? { dynamic_suspect: true, dynamic_reasons: [...summary.dynamicReasons] } : {}),
+      ...(fileSeams.length > 0 ? { seams: [...fileSeams] } : {}),
+    },
+    boundary: {
+      state: 'open',
+      ...defaultPermsForBoundaryState('open'),
+      clearance: 'public',
+      summaryDigest: modSummaryText.slice(0, 220),
+    },
+    version: 1,
+  });
+
+  const localSymNuid = new Map<string, string>();
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    if (!includeTests && sym.kind === 'test') continue;
+    const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${idx}_${s}`;
+    if (!localSymNuid.has(sym.name)) {
+      localSymNuid.set(sym.name, symNuid);
+    }
+    const callsPreview = sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ').slice(0, 120) : '';
+    const symSummaryText = sym.docSummary
+      ? `${sym.kind} ${sym.name} (${sym.span}): ${sym.docSummary}`.slice(0, 400)
+      : sym.signature
+        ? `${sym.kind} ${sym.name} (${sym.span}) — ${sym.signature}`.slice(0, 400)
+        : `${sym.kind} ${sym.name} (${sym.span})`;
+    cards.push({
+      id: symNuid,
+      nuid: symNuid,
+      title: sym.name,
+      type: 'TEC',
+      sig: 'TEC',
+      tags: [
+        'ast-ear',
+        sym.kind,
+        ...(sym.exported ? ['exported'] : []),
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      parentPlaceNuid: fileNuid,
+      content: `${sym.kind} ${sym.name} at ${sym.span}${sym.docSummary ? `\nDoc: ${sym.docSummary}` : ''}`,
+      fields: {
+        file_path: relPath,
+        symbol_name: sym.name,
+        symbol_kind: sym.kind,
+        exported: sym.exported,
+        start_line: sym.startLine,
+        end_line: sym.endLine,
+        span: sym.span,
+        summary: symSummaryText,
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(sym.docSummary ? { doc_summary: sym.docSummary } : {}),
+        ...(sym.signature ? { signature: sym.signature } : {}),
+        ...(callsPreview ? { calls_preview: callsPreview } : {}),
+      },
+      boundary: {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+        summaryDigest: symSummaryText.slice(0, 220),
+      },
+      version: 1,
+    });
+    links.push({
+      id: `${linkPrefix}ast-def-${idx}-${s}`,
+      sourceNuid: fileNuid,
+      targetNuid: symNuid,
+      relationshipType: 'defines',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 900,
+    });
+  }
+
+  let edgeSeq = 0;
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    const symNuid = localSymNuid.get(sym.name);
+    if (!symNuid) continue;
+    for (const callee of sym.calls) {
+      if (callee === sym.name) continue;
+      const tgtNuid = localSymNuid.get(callee);
+      if (!tgtNuid) continue;
+      links.push({
+        id: `${linkPrefix}ast-call-${idx}-${edgeSeq++}`,
+        sourceNuid: symNuid,
+        targetNuid: tgtNuid,
+        relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
+        direction: 'forward',
+        axis: 'causal',
+        weightMilli: 700,
+      });
+    }
+  }
+
+  const seenImportSpec = new Set<string>();
+  for (let i = 0; i < summary.imports.length; i += 1) {
+    const imp = summary.imports[i];
+    const spec = imp.specifier.trim();
+    if (!spec || seenImportSpec.has(spec)) continue;
+    seenImportSpec.add(spec);
+    const depNuid = `ODIN-MOD-DEP_${scopePrefix}${slugToken(spec)}`;
+    cards.push({
+      id: depNuid,
+      nuid: depNuid,
+      title: spec,
+      type: 'TEC',
+      sig: 'TEC',
+      tags: [
+        'ast-ear',
+        'code-symbol',
+        'code-dependency',
+        ...(scopeTag ? [scopeTag] : []),
+        ...(boxTag ? [boxTag] : []),
+      ],
+      content: `External or module dependency "${spec}" imported by ${relPath}.`,
+      fields: {
+        specifier: spec,
+        imported_by: relPath,
+        ...(rawScope ? { repo_scope: rawScope } : {}),
+        ...(rawBox ? { service_box: rawBox } : {}),
+      },
+      boundary: {
+        state: 'open',
+        ...defaultPermsForBoundaryState('open'),
+        clearance: 'public',
+        summaryDigest: `Dependency ${spec}`.slice(0, 220),
+      },
+      version: 1,
+    });
+    links.push({
+      id: `${linkPrefix}ast-dep-${idx}-${i}`,
+      sourceNuid: fileNuid,
+      targetNuid: depNuid,
+      relationshipType: 'depends_on',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 750,
+    });
+  }
+
+  const seenBaseName = new Set<string>();
+  const baseNuidByName = new Map<string, string>();
+  let isaSeq = 0;
+  for (let s = 0; s < summary.symbols.length; s += 1) {
+    const sym = summary.symbols[s];
+    const symNuid = localSymNuid.get(sym.name);
+    if (!symNuid || !Array.isArray(sym.bases) || sym.bases.length === 0) continue;
+    for (const rawBase of sym.bases) {
+      const baseName = rawBase.trim();
+      if (!baseName || baseName === sym.name) continue;
+      let baseNuid = localSymNuid.get(baseName) ?? baseNuidByName.get(baseName);
+      if (!baseNuid) {
+        baseNuid = `ODIN-TEC-BASE_${scopePrefix}${slugToken(baseName)}`;
+        baseNuidByName.set(baseName, baseNuid);
+        if (!seenBaseName.has(baseName)) {
+          seenBaseName.add(baseName);
+          cards.push({
+            id: baseNuid,
+            nuid: baseNuid,
+            title: baseName,
+            type: 'TEC',
+            sig: 'TEC',
+            tags: [
+              'ast-ear',
+              'code-symbol',
+              'code-base',
+              ...(scopeTag ? [scopeTag] : []),
+              ...(boxTag ? [boxTag] : []),
+            ],
+            content: `Base class or trait "${baseName}" inherited in ${relPath}.`,
+            fields: {
+              symbol_name: baseName,
+              referenced_by: relPath,
+              ...(rawScope ? { repo_scope: rawScope } : {}),
+              ...(rawBox ? { service_box: rawBox } : {}),
+            },
+            boundary: {
+              state: 'open',
+              ...defaultPermsForBoundaryState('open'),
+              clearance: 'public',
+              summaryDigest: `Base ${baseName}`.slice(0, 220),
+            },
+            version: 1,
+          });
+        }
+      }
+      links.push({
+        id: `${linkPrefix}ast-isa-${idx}-${isaSeq++}`,
+        sourceNuid: symNuid,
+        targetNuid: baseNuid,
+        relationshipType: 'is_a',
+        direction: 'forward',
+        axis: 'taxonomic',
+        weightMilli: 850,
+      });
+    }
+  }
+
+  attachPantheonOrganAliases(cards);
+  return { summary, language, fileNuid, cards, links };
+}
+
+interface VorHeaderCacheEntry {
+  readonly relPath: string;
+  readonly scope: string;
+  readonly contentHash: string;
+  readonly summary: SourceFileAstSummary;
+  readonly seams: readonly VorSeamRecord[];
+}
+
+const HEADER_CACHE_MAX_MEM = 64;
+
+class SharedHeaderCache {
+  private readonly cacheDir: string | null;
+  private readonly mem = new Map<string, VorHeaderCacheEntry>();
+
+  public constructor(cacheDir?: string) {
+    const trimmed = typeof cacheDir === 'string' ? cacheDir.trim() : '';
+    this.cacheDir = trimmed ? path.resolve(trimmed) : null;
+    if (this.cacheDir) {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+    }
+  }
+
+  private diskPathForKey(key: string): string | null {
+    if (!this.cacheDir) return null;
+    const hex = createHash('sha256').update(key).digest('hex').slice(0, 32);
+    return path.join(this.cacheDir, `${hex}.json`);
+  }
+
+  private rememberInMem(key: string, entry: VorHeaderCacheEntry): void {
+    if (this.mem.has(key)) {
+      this.mem.delete(key);
+    } else if (this.mem.size >= HEADER_CACHE_MAX_MEM) {
+      const oldest = this.mem.keys().next().value;
+      if (oldest !== undefined) this.mem.delete(oldest);
+    }
+    this.mem.set(key, entry);
+  }
+
+  public getOrParse(
+    relPath: string,
+    scope: string,
+    sourceText: string,
+  ): { readonly summary: SourceFileAstSummary; readonly seams: readonly VorSeamRecord[] } {
+    const key = `${relPath}\0${scope}`;
+    const contentHash = createHash('sha256').update(sourceText).digest('hex');
+
+    const memHit = this.mem.get(key);
+    if (memHit && memHit.contentHash === contentHash && memHit.relPath === relPath && memHit.scope === scope) {
+      this.rememberInMem(key, memHit);
+      return { summary: memHit.summary, seams: memHit.seams };
+    }
+
+    const diskPath = this.diskPathForKey(key);
+    if (diskPath && fs.existsSync(diskPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as VorHeaderCacheEntry;
+        if (
+          parsed &&
+          parsed.contentHash === contentHash &&
+          parsed.relPath === relPath &&
+          parsed.scope === scope &&
+          parsed.summary
+        ) {
+          this.rememberInMem(key, parsed);
+          return { summary: parsed.summary, seams: parsed.seams ?? [] };
+        }
+      } catch {
+        // corrupt or stale cache entry — fall through to re-parse
+      }
+    }
+
+    const summary = extractSourceFileAst(relPath, sourceText);
+    const seams = extractSeamsFromSource(relPath, sourceText, scope || undefined);
+    const entry: VorHeaderCacheEntry = { relPath, scope, contentHash, summary, seams };
+    this.rememberInMem(key, entry);
+    if (diskPath) {
+      try {
+        const tmpPath = `${diskPath}.tmp-${process.pid}`;
+        fs.writeFileSync(tmpPath, JSON.stringify(entry), 'utf8');
+        fs.renameSync(tmpPath, diskPath);
+      } catch {
+        // non-fatal disk cache write error
+      }
+    }
+    return { summary, seams };
+  }
 }
 
 function isContainedInsideRoot(rootReal: string, candidatePath: string): boolean {
@@ -1283,6 +1666,8 @@ const NON_SOURCE_TOP_DIRS = new Set([
   'out',
   'tmp',
   'vendor',
+  'target',
+  'third_party',
   '__pycache__',
   'venv',
   '.venv',
@@ -1303,7 +1688,56 @@ function isSecretOrEnvEntry(name: string): boolean {
   return false;
 }
 
-function directoryHasSourceFile(dirPath: string, depth: number, budget: { left: number }): boolean {
+function isProtectedDir(name: string): boolean {
+  return name === ('ODIN' + '-sealed') || name === '.git' || isSecretOrEnvEntry(name);
+}
+
+function buildExcludedDirOverrideSet(dirs?: readonly string[]): Set<string> {
+  const set = new Set<string>();
+  if (!dirs) return set;
+  for (const raw of dirs) {
+    const trimmed = String(raw ?? '').trim().replace(/^[/\\]+|[/\\]+$/g, '');
+    if (!trimmed || trimmed === '.' || trimmed === '..') continue;
+    if (isProtectedDir(trimmed) || EXCLUDED_FILES.has(trimmed)) continue;
+    set.add(trimmed);
+    set.add(toAsciiLower(trimmed));
+  }
+  return set;
+}
+
+function isDirExcluded(name: string, overrideSet: ReadonlySet<string>): boolean {
+  if (isProtectedDir(name)) return true;
+  if (overrideSet.has(name) || overrideSet.has(toAsciiLower(name))) return false;
+  return EXCLUDED_DIRS.has(name);
+}
+
+function isTopDirNonSource(name: string, overrideSet: ReadonlySet<string>): boolean {
+  if (isProtectedDir(name)) return true;
+  if (overrideSet.has(name) || overrideSet.has(toAsciiLower(name))) return false;
+  return NON_SOURCE_TOP_DIRS.has(toAsciiLower(name));
+}
+
+function recordSkippedExcludedDir(
+  skippedDirs: Set<string> | undefined,
+  repoRoot: string,
+  dirPath: string,
+  entryName: string,
+): void {
+  if (!skippedDirs || skippedDirs.size >= 64 || isProtectedDir(entryName)) return;
+  const rel = normalizeRelPath(path.relative(repoRoot, dirPath));
+  if (rel && !rel.startsWith('..')) {
+    skippedDirs.add(rel);
+  } else {
+    skippedDirs.add(entryName);
+  }
+}
+
+function directoryHasSourceFile(
+  dirPath: string,
+  depth: number,
+  budget: { left: number },
+  overrideSet: ReadonlySet<string>,
+): boolean {
   if (depth > 2 || budget.left <= 0) return false;
   let entries: fs.Dirent[];
   try {
@@ -1314,16 +1748,18 @@ function directoryHasSourceFile(dirPath: string, depth: number, budget: { left: 
   for (const entry of entries) {
     if (budget.left <= 0) return false;
     budget.left -= 1;
-    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) {
+    if (EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (isDirExcluded(entry.name, overrideSet)) continue;
+      if (depth < 2 && directoryHasSourceFile(path.join(dirPath, entry.name), depth + 1, budget, overrideSet)) {
+        return true;
+      }
       continue;
     }
     if (entry.isFile() && SOURCE_EXT_RE.test(entry.name)) {
       return true;
-    }
-    if (entry.isDirectory() && depth < 2) {
-      if (directoryHasSourceFile(path.join(dirPath, entry.name), depth + 1, budget)) {
-        return true;
-      }
     }
   }
   return false;
@@ -1337,6 +1773,8 @@ function collectSourceFiles(
   maxFiles: number,
   visitedDirs: Set<string>,
   includeTests: boolean,
+  overrideSet: ReadonlySet<string>,
+  skippedDirs?: Set<string>,
 ): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
   if (!isContainedInsideRoot(rootReal, currentDir)) return;
@@ -1351,7 +1789,7 @@ function collectSourceFiles(
   const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
   for (const entry of entries) {
     if (out.length >= maxFiles) return;
-    if (EXCLUDED_DIRS.has(entry.name) || EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+    if (EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     let lst: fs.Stats;
     try {
@@ -1363,7 +1801,11 @@ function collectSourceFiles(
       continue;
     }
     if (entry.isDirectory() || (lst.isSymbolicLink() && fs.statSync(full).isDirectory())) {
-      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests);
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, rootDir, full, entry.name);
+        continue;
+      }
+      collectSourceFiles(rootDir, rootReal, full, out, maxFiles, visitedDirs, includeTests, overrideSet, skippedDirs);
     } else if ((entry.isFile() || lst.isSymbolicLink()) && SOURCE_EXT_RE.test(entry.name)) {
       if (!isContainedInsideRoot(rootReal, full)) continue;
       const rel = normalizeRelPath(path.relative(rootDir, full));
@@ -1373,12 +1815,20 @@ function collectSourceFiles(
   }
 }
 
-function discoverDefaultIncludeRoots(repoRoot: string): string[] {
+function discoverDefaultIncludeRoots(
+  repoRoot: string,
+  overrideSet: ReadonlySet<string>,
+  skippedDirs?: Set<string>,
+): string[] {
   const roots = new Set<string>();
   const packagesDir = path.join(repoRoot, 'packages');
   if (fs.existsSync(packagesDir)) {
     for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(packagesDir, entry.name), entry.name);
+        continue;
+      }
       const srcDir = path.join(packagesDir, entry.name, 'src');
       if (fs.existsSync(srcDir)) roots.add(`packages/${entry.name}/src`);
     }
@@ -1386,7 +1836,11 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
   const appsDir = path.join(repoRoot, 'apps');
   if (fs.existsSync(appsDir)) {
     for (const entry of fs.readdirSync(appsDir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name))) {
-      if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      if (isDirExcluded(entry.name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(appsDir, entry.name), entry.name);
+        continue;
+      }
       roots.add(`apps/${entry.name}`);
     }
   }
@@ -1401,10 +1855,13 @@ function discoverDefaultIncludeRoots(repoRoot: string): string[] {
       if (!entry.isDirectory()) continue;
       const name = entry.name;
       if (name.startsWith('.') || name === 'packages' || name === 'apps') continue;
-      if (roots.has(name) || EXCLUDED_DIRS.has(name) || NON_SOURCE_TOP_DIRS.has(toAsciiLower(name))) continue;
-      if (isSecretOrEnvEntry(name)) continue;
+      if (roots.has(name)) continue;
+      if (isDirExcluded(name, overrideSet) || isTopDirNonSource(name, overrideSet)) {
+        recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(repoRoot, name), name);
+        continue;
+      }
       const budget = { left: 64 };
-      if (directoryHasSourceFile(path.join(repoRoot, name), 0, budget)) {
+      if (directoryHasSourceFile(path.join(repoRoot, name), 0, budget, overrideSet)) {
         roots.add(name);
       }
     }
@@ -1533,7 +1990,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const repoRoot = path.resolve(options.repoRoot);
   const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
   const includeTests = options.includeTests !== false;
-  const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot);
+  const overrideSet = buildExcludedDirOverrideSet(options.includeExcludedDirs);
+  const skippedDirs = new Set<string>();
+  const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot, overrideSet, skippedDirs);
   const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
 
   let repoRootReal = repoRoot;
@@ -1559,7 +2018,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const abs = path.resolve(repoRoot, relRoot);
     if (!isContainedInsideRoot(repoRootReal, abs)) continue;
     const local: string[] = [];
-    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests);
+    collectSourceFiles(repoRoot, repoRootReal, abs, local, probeLimit - relFiles.length, visitedDirs, includeTests, overrideSet, skippedDirs);
     for (const f of local) {
       if (relFilesSet.has(f)) continue;
       relFilesSet.add(f);
@@ -1567,9 +2026,68 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       if (relFiles.length >= probeLimit) break;
     }
   }
-  const truncatedByCap = relFiles.length > maxFiles;
+  let truncatedByCap = relFiles.length > maxFiles;
   if (truncatedByCap) {
     relFiles.length = maxFiles;
+  }
+
+  const cIncludeDirSet = new Set<string>(discoverDefaultCIncludeDirs(repoRoot, repoRootReal));
+  if (options.includeSearchPaths) {
+    for (const p of options.includeSearchPaths) {
+      const norm = normalizeRelPath(String(p ?? '').trim());
+      if (norm && !norm.startsWith('..') && !path.posix.isAbsolute(norm)) {
+        cIncludeDirSet.add(norm);
+      }
+    }
+  }
+  const cIncludeDirs = Array.from(cIncludeDirSet).sort(compareCodeUnit);
+
+  const headerCache = options.headerCacheDir ? new SharedHeaderCache(options.headerCacheDir) : null;
+  if (options.followIncludes) {
+    const isSafeIncludeRel = (rel: string): boolean => {
+      const parts = rel.split('/');
+      for (let pi = 0; pi < parts.length; pi += 1) {
+        const part = parts[pi];
+        if (isSecretOrEnvEntry(part)) return false;
+        if (pi < parts.length - 1 && isDirExcluded(part, overrideSet)) {
+          recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(repoRoot, ...parts.slice(0, pi + 1)), part);
+          return false;
+        }
+      }
+      const base = parts[parts.length - 1] ?? '';
+      return !EXCLUDED_FILES.has(base);
+    };
+    const queue: Array<{ rel: string; depth: number }> = [];
+    for (const rf of relFiles) {
+      const ext = toAsciiLower(path.posix.extname(rf));
+      if (ext === '.c' || ext === '.h') queue.push({ rel: rf, depth: 0 });
+    }
+    let qIdx = 0;
+    while (qIdx < queue.length && relFiles.length < maxFiles) {
+      const item = queue[qIdx];
+      qIdx += 1;
+      if (item.depth >= 2) continue;
+      let src = '';
+      try {
+        src = fs.readFileSync(path.join(repoRoot, item.rel), 'utf8');
+      } catch {
+        continue;
+      }
+      const incSpecs = extractCIncludeSpecifiers(src);
+      for (const spec of incSpecs) {
+        if (relFiles.length >= maxFiles) {
+          truncatedByCap = true;
+          break;
+        }
+        const resolved = resolveCIncludeOnDisk(item.rel, spec, repoRoot, repoRootReal, cIncludeDirs);
+        if (!resolved || relFilesSet.has(resolved) || !isSafeIncludeRel(resolved)) continue;
+        relFilesSet.add(resolved);
+        relFiles.push(resolved);
+        if (item.depth + 1 < 2) {
+          queue.push({ rel: resolved, depth: item.depth + 1 });
+        }
+      }
+    }
   }
   relFiles.sort(compareCodeUnit);
 
@@ -1580,15 +2098,20 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const localSymbolNuidByFile = new Map<string, Map<string, string>>();
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
+  const skipArena = Boolean(options.skipArena);
   const symbols = new CognitiveSymbolTable();
-  const arena = new FactArena({ symbols, initialCapacity: Math.max(512, relFiles.length * 8) });
-  const kLineCount = symbols.internKey('line_count');
-  const kStartLine = symbols.internKey('start_line');
-  const kEndLine = symbols.internKey('end_line');
-  const kSpan = symbols.internKey('span');
-  const kKind = symbols.internKey('symbol_kind');
+  const arena = new FactArena({
+    symbols,
+    initialCapacity: skipArena ? 8 : Math.max(512, relFiles.length * 8),
+  });
+  const kLineCount = skipArena ? 0 : symbols.internKey('line_count');
+  const kStartLine = skipArena ? 0 : symbols.internKey('start_line');
+  const kEndLine = skipArena ? 0 : symbols.internKey('end_line');
+  const kSpan = skipArena ? 0 : symbols.internKey('span');
+  const kKind = skipArena ? 0 : symbols.internKey('symbol_kind');
   let arenaFactCount = 0;
   let symbolCount = 0;
+  let fileCount = 0;
 
   const isSealedFile = (relPath: string): boolean => {
     if (sealedSet.has(relPath)) return true;
@@ -1609,15 +2132,23 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const summary = extractSourceFileAst(relPath, source);
-    files.push(summary);
+    const sealed = isSealedFile(relPath);
+    const isHdr = toAsciiLower(path.posix.extname(relPath)) === '.h';
+    const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, rawScope, source) : null;
+    const summary = cachedHdr ? cachedHdr.summary : extractSourceFileAst(relPath, source);
+    fileCount += 1;
+    options.onFileSummary?.(summary);
+    if (!options.skipFilesSummary) {
+      files.push(summary);
+    }
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
     fileNuidByPath.set(relPath, fileNuid);
-    const sealed = isSealedFile(relPath);
     const fileSeams: readonly VorSeamRecord[] = sealed
       ? []
-      : extractSeamsFromSource(relPath, source, rawScope || undefined);
+      : cachedHdr
+        ? cachedHdr.seams
+        : extractSeamsFromSource(relPath, source, rawScope || undefined);
     const modSummaryText = summary.intentSummary
       ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
       : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
@@ -1678,13 +2209,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       version: 1,
     });
 
-    const fEnt = symbols.internEntity(fileNuid);
     const vis = sealed ? FactVisibilityCode.AUTHOR_ONLY : FactVisibilityCode.PUBLIC;
-    arena.setFact(fEnt, kLineCount, FactKind.MILLI, summary.lineCount, { visibility: vis });
-    arena.setFact(fEnt, kStartLine, FactKind.MILLI, 1, { visibility: vis });
-    arena.setFact(fEnt, kEndLine, FactKind.MILLI, summary.lineCount, { visibility: vis });
-    arena.setFact(fEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(`${relPath}:1-${summary.lineCount}`), { visibility: vis });
-    arenaFactCount += 4;
+    if (!skipArena) {
+      const fEnt = symbols.internEntity(fileNuid);
+      arena.setFact(fEnt, kLineCount, FactKind.MILLI, summary.lineCount, { visibility: vis });
+      arena.setFact(fEnt, kStartLine, FactKind.MILLI, 1, { visibility: vis });
+      arena.setFact(fEnt, kEndLine, FactKind.MILLI, summary.lineCount, { visibility: vis });
+      arena.setFact(fEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(`${relPath}:1-${summary.lineCount}`), { visibility: vis });
+      arenaFactCount += 4;
+    }
 
     let localSymMap = localSymbolNuidByFile.get(relPath);
     if (!localSymMap) {
@@ -1782,12 +2315,14 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       });
       symbolCount += 1;
 
-      const sEnt = symbols.internEntity(symNuid);
-      arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
-      arena.setFact(sEnt, kEndLine, FactKind.MILLI, sym.endLine, { visibility: vis });
-      arena.setFact(sEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(sym.span), { visibility: vis });
-      arena.setFact(sEnt, kKind, FactKind.SYMBOL, symbols.internSymbol(sym.kind), { visibility: vis });
-      arenaFactCount += 4;
+      if (!skipArena) {
+        const sEnt = symbols.internEntity(symNuid);
+        arena.setFact(sEnt, kStartLine, FactKind.MILLI, sym.startLine, { visibility: vis });
+        arena.setFact(sEnt, kEndLine, FactKind.MILLI, sym.endLine, { visibility: vis });
+        arena.setFact(sEnt, kSpan, FactKind.SYMBOL, symbols.internSymbol(sym.span), { visibility: vis });
+        arena.setFact(sEnt, kKind, FactKind.SYMBOL, symbols.internSymbol(sym.kind), { visibility: vis });
+        arenaFactCount += 4;
+      }
 
       links.push({
         id: `${linkPrefix}ast-exp-${i}-${s}`,
@@ -2024,11 +2559,27 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   for (const list of goFilesByDir.values()) {
     list.sort(compareCodeUnit);
   }
+  const cFilesByDir = new Map<string, string[]>();
+  for (const f of files) {
+    const ext = toAsciiLower(path.posix.extname(f.relPath));
+    if (ext !== '.c' && ext !== '.h') continue;
+    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
+    let list = cFilesByDir.get(dir);
+    if (!list) {
+      list = [];
+      cFilesByDir.set(dir, list);
+    }
+    list.push(f.relPath);
+  }
+  for (const list of cFilesByDir.values()) {
+    list.sort(compareCodeUnit);
+  }
   const repoCtx: VorRepoContext = {
     repoRoot,
     workspacePkgs,
     goModulePath,
     goFilesByDir,
+    cIncludeDirs,
   };
 
   for (let i = 0; i < files.length; i += 1) {
@@ -2114,10 +2665,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
     const importedSet = importedTargetPathsByFile.get(file.relPath);
+    const fileExtLower = toAsciiLower(path.posix.extname(file.relPath));
+    const isCFile = fileExtLower === '.c' || fileExtLower === '.h';
     const sameGoPkgFiles =
-      toAsciiLower(path.posix.extname(file.relPath)) === '.go'
+      fileExtLower === '.go'
         ? goFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
         : undefined;
+    const sameCDirFiles = isCFile
+      ? cFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
+      : undefined;
     const hasDynamicModuleImport = Boolean(
       file.dynamicReasons?.includes('dynamic_import') ||
       file.dynamicReasons?.includes('computed_require'),
@@ -2142,6 +2698,35 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
             );
             if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
+          }
+          if (!tgtNuid && isCFile && candidates) {
+            const preferC = (list: Array<{ relPath: string; symNuid: string }>) =>
+              list.find((c) => toAsciiLower(path.posix.extname(c.relPath)) === '.c') ?? list[0];
+            if (sameCDirFiles) {
+              const siblingMatches = candidates.filter(
+                (c) => c.relPath !== file.relPath && sameCDirFiles.includes(c.relPath),
+              );
+              if (siblingMatches.length > 0) tgtNuid = preferC(siblingMatches).symNuid;
+            }
+            if (!tgtNuid && importedSet) {
+              let declaredInIncludedHeader = false;
+              for (const hPath of importedSet) {
+                if (exportMetaByPath.get(hPath)?.localExports.has(callee)) {
+                  declaredInIncludedHeader = true;
+                  break;
+                }
+              }
+              if (declaredInIncludedHeader) {
+                const implMatches = candidates.filter((c) => c.relPath !== file.relPath);
+                if (implMatches.length > 0) tgtNuid = preferC(implMatches).symNuid;
+              }
+            }
+            if (!tgtNuid) {
+              const cImpls = candidates.filter(
+                (c) => c.relPath !== file.relPath && toAsciiLower(path.posix.extname(c.relPath)) === '.c',
+              );
+              if (cImpls.length === 1) tgtNuid = cImpls[0].symNuid;
+            }
           }
           if (!tgtNuid && hasDynamicModuleImport) {
             tgtNuid = exportedSymbolNuidByName.get(callee);
@@ -2182,7 +2767,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     for (const ent of entries) {
       if (ent.name === '.' || ent.name === '..') continue;
       if (ent.isDirectory()) {
-        if (EXCLUDED_DIRS.has(ent.name)) continue;
+        if (isDirExcluded(ent.name, overrideSet)) {
+          recordSkippedExcludedDir(skippedDirs, repoRoot, path.join(absDir, ent.name), ent.name);
+          continue;
+        }
         if (depth < maxDepth) {
           scanConfigDir(path.join(absDir, ent.name), depth + 1, maxDepth);
         }
@@ -2261,23 +2849,34 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   attachPantheonOrganAliases(cards);
 
-  const engine = options.engine ?? createEngine();
-  const world = engine.store.getWorld('default');
-  for (const card of cards) {
-    world.cards.set(card.nuid, card);
-  }
-  for (const link of links) {
-    world.links.push(link);
+  const engine = options.skipEngine
+    ? (undefined as unknown as LoreEngineInstance)
+    : (options.engine ?? createEngine());
+  if (engine) {
+    const world = engine.store.getWorld('default');
+    for (const card of cards) {
+      world.cards.set(card.nuid, card);
+    }
+    for (const link of links) {
+      world.links.push(link);
+    }
   }
 
+  const skippedExcludedDirs = Array.from(skippedDirs).sort(compareCodeUnit);
+  const emptyScanHint = fileCount === 0 && skippedExcludedDirs.length > 0
+    ? `No source files found. Skipped excluded directories: ${skippedExcludedDirs.join(', ')}. Pass --include-excluded-dirs <dir1,dir2> to include any of these non-secret directories.`
+    : undefined;
+
   return {
-    fileCount: files.length,
+    fileCount,
     symbolCount,
     linkCount: links.length,
     arenaFactCount,
     includeRoots: [...includeRoots],
     truncatedByCap,
     skippedSecretFilesCount,
+    skippedExcludedDirs,
+    ...(emptyScanHint ? { emptyScanHint } : {}),
     files,
     cards,
     links,

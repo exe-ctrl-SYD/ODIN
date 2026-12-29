@@ -90,6 +90,8 @@ import {
 } from '../packetSerializer';
 import {
   FENSALIR_SHADOW_SIDECAR_FILENAME,
+  extractSingleFileWithVor,
+  isVorSupportedSourcePath,
   runVarDoctor,
   type MountedCartridgeRecord,
 } from '@workspace/core-store-json';
@@ -3989,12 +3991,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
   // 4. ODIN_YGGDRASIL — Chunked Prose Ingestion, Int8 Semantic Search & Caller-as-Transducer Whispers
   const yggdrasilSchema = z.object({
     action: z
-      .enum(['ingest', 'semantic_search', 'agenda', 'inspect_gap', 'resolve_whisper', 'scan_gaps'])
+      .enum(['ingest', 'bulk_begin', 'bulk_end', 'semantic_search', 'agenda', 'inspect_gap', 'resolve_whisper', 'scan_gaps'])
       .describe('Chunk-ingest prose, search quantized Int8 semantic index, or inspect/resolve [TBD] whispers via Caller-as-Transducer + Proprioception Gate.'),
     prose: z.string().optional().describe('Document or prose text to ingest via analyzeLargeProseInChunks.'),
     sourceTitle: z.string().optional().describe('Optional title/source label for ingested prose.'),
     splitByHeadings: z.boolean().optional().describe('Split on #..### headings.'),
     contentMode: z.enum(['auto', 'prose', 'code']).optional(),
+    deferSave: z.boolean().optional().describe('Defer reindex and vault save.'),
     query: z.string().optional().describe('Search query for semantic_search or target whisper ID/term for inspect_gap / resolve_whisper.'),
     whisperId: z.string().optional().describe('Whisper ID to inspect or resolve.'),
     proposedGloss: z.string().optional().describe('Caller LLM proposed definition/value for resolve_whisper.'),
@@ -4004,6 +4007,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     asObserver: z.string().optional(),
     asRole: z.string().optional(),
   });
+
+  let vorSlowPathIngestCount = 0;
 
   const odinYggdrasil: McpToolDefinition<typeof yggdrasilSchema> = {
     name: 'odin_yggdrasil',
@@ -4021,10 +4026,51 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       const lexicon = session.getLexicon();
       const skipBulkTbdBefore =
         args.action === 'ingest' &&
-        (Boolean((args as { deferSave?: unknown }).deferSave) || Boolean(session.isBulkIngestActive?.()));
+        (Boolean(args.deferSave) || Boolean(session.isBulkIngestActive?.()));
       const tbdBefore = skipBulkTbdBefore ? 0 : session.countVisibleTbds(eff.observer, eff.role);
 
+      if (args.action === 'bulk_begin') {
+        if (session.security.readOnly) {
+          return makeToolResult(
+            'Read-only MCP session cannot start a writable bulk ingest.',
+            { ok: false, action: 'bulk_begin', error: 'read_only' },
+            true,
+          );
+        }
+        session.beginBulkIngest?.({ chunkSize: 250, singleBatch: true, origin: 'explicit' });
+        return makeToolResult(
+          'Bulk ingest mode started (chunkSize=250).',
+          { ok: true, action: 'bulk_begin', bulkActive: Boolean(session.isBulkIngestActive?.()), chunkSize: 250 },
+        );
+      }
+
+      if (args.action === 'bulk_end') {
+        if (session.security.readOnly) {
+          return makeToolResult(
+            'Read-only MCP session cannot flush a writable bulk ingest.',
+            { ok: false, action: 'bulk_end', error: 'read_only' },
+            true,
+          );
+        }
+        const flushedInfo = session.endBulkIngest?.({ flush: true }) ?? { flushed: false, pendingOps: 0 };
+        if (flushedInfo.flushed) {
+          rpcCtx.notifyResourceUpdated('odin://vault/summary');
+          rpcCtx.notifyResourceUpdated('odin://agenda/unknowns');
+        }
+        return makeToolResult(
+          `Bulk ingest finished (flushed=${flushedInfo.flushed}, pendingOps=${flushedInfo.pendingOps}).`,
+          {
+            ok: true,
+            action: 'bulk_end',
+            flushed: flushedInfo.flushed,
+            pendingOps: flushedInfo.pendingOps,
+            bulkActive: Boolean(session.isBulkIngestActive?.()),
+          },
+        );
+      }
+
       if (args.action === 'semantic_search') {
+        session.ensureSemanticIndexFresh?.();
         const q = String(args.query ?? '').trim();
         const topK = args.topK ?? 8;
         const qLow = q.toLowerCase();
@@ -4357,6 +4403,110 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         const synShield = organToggles.syn ? applyDataJitsuShield(rawProse) : null;
         const prose = synShield ? synShield.sanitizedText : rawProse;
         const ingestSourceTitle = String(args.sourceTitle ?? 'mcp-ingest');
+        const explicitProseMode = args.contentMode === 'prose';
+        const vorSupported = isVorSupportedSourcePath(ingestSourceTitle);
+        if (vorSupported && !explicitProseMode) {
+          vorSlowPathIngestCount += 1;
+          const slowPathWarning =
+            vorSlowPathIngestCount >= 2
+              ? `Slow-path warning: repeated odin_yggdrasil(ingest) on Vör-supported source files (${vorSlowPathIngestCount} calls). Use "odin-cli index-repo --repo <path> --vault <id>" for bulk repository indexing.`
+              : undefined;
+          const batchId = `mcp-vor-ingest-${world.tick + 1}-${world.changes.length + 1}`;
+          const actor = `mcp:${eff.observer}`;
+          const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+          if (explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+            session.beginBulkIngest?.({ chunkSize: 50, singleBatch: true, origin: 'defer' });
+          } else if (!explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+            session.prepareAutoBulkIngest?.();
+          }
+          const bulkActive = Boolean(session.isBulkIngestActive?.());
+          const skipPerCallScans = explicitDeferSave || bulkActive;
+          const coldCount = session.getHelheimPager?.().getColdCardCount?.() ?? 0;
+          const vorPager = session.getHelheimPager?.();
+          const vorIdx = session.nextVorIngestIndex
+            ? session.nextVorIngestIndex()
+            : world.cards.size + coldCount + world.changes.length;
+          const vorOut = extractSingleFileWithVor({
+            relPath: ingestSourceTitle,
+            sourceText: prose,
+            indexOffset: vorIdx,
+          });
+          const createdNuids: string[] = [];
+          const emittedArrows: string[] = [];
+          const existingLinkKeys = bulkActive ? session.getBulkLinkKeys?.() : undefined;
+          for (const card of vorOut.cards) {
+            if (!world.cards.has(card.nuid) && !vorPager?.hasColdStub?.(card.nuid)) {
+              engine.commands.card.create({ worldId, actor, batchId, card });
+              if (bulkActive) session.noteBulkCardCreated?.(card);
+              createdNuids.push(card.nuid);
+            }
+          }
+          let createdLinks = 0;
+          for (const link of vorOut.links) {
+            const lkKey = `${link.sourceNuid}|${link.targetNuid}|${link.relationshipType}|${link.direction}|${link.axis ?? ''}`;
+            if (existingLinkKeys && existingLinkKeys.has(lkKey)) continue;
+            engine.commands.link.create({ worldId, actor, batchId, link });
+            existingLinkKeys?.add(lkKey);
+            createdLinks += 1;
+            const srcCard = world.cards.get(link.sourceNuid);
+            const dstCard = world.cards.get(link.targetNuid);
+            if (srcCard && dstCard) {
+              emittedArrows.push(formatDirectionalLinkArrow(srcCard.title, link.relationshipType, dstCard.title, 'forward'));
+            }
+          }
+          if (!explicitDeferSave || bulkActive) {
+            session.reindexSemantics();
+            session.persistVault();
+            if (!explicitDeferSave) {
+              if (bulkActive) {
+                session.completeAutoBulkIngestStep?.();
+              } else {
+                session.noteDefaultIngestCompleted?.();
+              }
+            }
+          } else {
+            session.reindexSemantics();
+            session.persistVault();
+          }
+          session.crucible.recordStep({
+            tool: 'odin_yggdrasil',
+            action: 'ingest',
+            observer: eff.observer,
+            role: eff.role,
+            deterministicOrganSolved: true,
+            sourceText: prose.slice(0, 500),
+            targetLoreScriptV5: emittedArrows.slice(0, 8).join('\n') || '// vor single-file ingest',
+            citedNuids: createdNuids,
+            tbdBefore: skipPerCallScans ? 0 : tbdBefore,
+            tbdAfter: skipPerCallScans ? 0 : session.countVisibleTbds(eff.observer, eff.role),
+            rejectReason: 'none',
+          });
+          rpcCtx.notifyResourceUpdated('odin://vault/summary');
+          return makeToolResult(
+            `@RUNE_CONTEXT 1\n` +
+              (slowPathWarning ? `// WARNING: ${slowPathWarning}\n` : '') +
+              `// Routed to deterministic Vör extractor batchId="${batchId}": file="${ingestSourceTitle}" +${createdNuids.length} card(s), +${createdLinks} link(s) (pass contentMode="prose" to force prose ingest)\n` +
+              emittedArrows.slice(0, 10).join('\n'),
+            {
+              ok: true,
+              action: 'ingest',
+              routedToVor: true,
+              batchId,
+              sourceTitle: ingestSourceTitle,
+              passageNuid: vorOut.fileNuid,
+              fileNuid: vorOut.fileNuid,
+              codeMeta: {
+                mode: 'code',
+                language: vorOut.language,
+              },
+              discoveredWhispers: [],
+              createdCardCount: createdNuids.length,
+              createdNuids,
+              createdLinks,
+              ...(slowPathWarning ? { warning: slowPathWarning } : {}),
+            },
+          );
+        }
         const analysis = analyzeLargeProseInChunks(prose, {
           maxChunkChars: 12000,
           lexicon,
@@ -4365,7 +4515,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         });
         const batchId = `mcp-ingest-${world.tick + 1}-${world.changes.length + 1}`;
         const actor = `mcp:${eff.observer}`;
-        const explicitDeferSave = Boolean((args as { deferSave?: unknown }).deferSave);
+        const explicitDeferSave = Boolean(args.deferSave);
+        if (explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+          session.beginBulkIngest?.({ chunkSize: 250, singleBatch: true, origin: 'defer' });
+        } else if (!explicitDeferSave && !session.security.readOnly && !session.isBulkIngestActive?.()) {
+          session.prepareAutoBulkIngest?.();
+        }
         const bulkActive = Boolean(session.isBulkIngestActive?.());
         const skipPerCallScans = explicitDeferSave || bulkActive;
         const ingested = ingestStoredPassage({
@@ -4438,6 +4593,13 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!explicitDeferSave || bulkActive) {
           session.reindexSemantics();
           session.persistVault();
+          if (!explicitDeferSave) {
+            if (bulkActive) {
+              session.completeAutoBulkIngestStep?.();
+            } else {
+              session.noteDefaultIngestCompleted?.();
+            }
+          }
         }
         session.crucible.recordStep({
           tool: 'odin_yggdrasil',

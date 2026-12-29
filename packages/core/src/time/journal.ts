@@ -349,13 +349,17 @@ export class InMemoryJournalStore implements JournalStorePort {
     }
 
     const branch = input.branch ?? 'canon';
-    const seq = worldEvents.length + 1;
-    const idempotencyKey = input.idempotencyKey ?? `auto:${input.worldId}:${branch}:${seq}:${input.type}`;
-    const dedupKey = `${input.worldId}::${idempotencyKey}`;
-
-    if (input.idempotencyKey && this.idempotencyIndex.has(dedupKey)) {
-      return this.idempotencyIndex.get(dedupKey)!;
+    const idempotencyKeyInput = input.idempotencyKey;
+    if (idempotencyKeyInput) {
+      const dedupKey = `${input.worldId}::${idempotencyKeyInput}`;
+      if (this.idempotencyIndex.has(dedupKey)) {
+        return this.idempotencyIndex.get(dedupKey)!;
+      }
     }
+
+    const seq = worldEvents.length + 1;
+    const idempotencyKey = idempotencyKeyInput ?? `auto:${input.worldId}:${branch}:${seq}:${input.type}`;
+    const dedupKey = `${input.worldId}::${idempotencyKey}`;
 
     const prevHash =
       worldEvents.length > 0 ? worldEvents[worldEvents.length - 1].hash : JOURNAL_GENESIS_PREV_HASH;

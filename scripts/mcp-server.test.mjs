@@ -1023,3 +1023,56 @@ test('Phase 0.5: MCP tools/list schema token-budget checks for full, lite, and l
     }
   }
 });
+
+test('Phase 5.6: cli.js logs startup timing to stderr while keeping stdout valid JSON-RPC and reports clear error when not ready', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-p56-cli-'));
+  const cliJs = path.resolve(import.meta.dirname, '..', 'packages', 'mcp', 'dist', 'cli.js');
+  try {
+    const runResult = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--max-old-space-size=96', '--max-semi-space-size=2', cliJs, '--data-dir', tmpDir, '--headless-only'],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+      child.stdin.end();
+    });
+    assert.equal(runResult.code, 0, `Expected exit 0, stderr=${runResult.stderr}`);
+    assert.match(runResult.stderr, /\[odin-mcp\] ready in \d+ms/);
+    const firstLine = runResult.stdout.trim().split(/\r?\n/)[0];
+    const parsed = JSON.parse(firstLine);
+    assert.equal(parsed.id, 1);
+    assert.ok(parsed.result?.serverInfo?.name);
+
+    // Locked workspace must fail fast with a clear readiness error on stderr
+    const holder = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    try {
+      const failResult = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ['--max-old-space-size=96', '--max-semi-space-size=2', cliJs, '--data-dir', tmpDir, '--headless-only'],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stderr }));
+      });
+      assert.equal(failResult.code, 1);
+      assert.match(failResult.stderr, /ODIN is not ready:/);
+    } finally {
+      holder.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

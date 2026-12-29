@@ -1,7 +1,9 @@
 // @target: /scripts/odin-cli.mjs [new file] | @lang: javascript | @theory: CLI Tooling & Low-Memory Observability
 // @intent: Unified 96 MB heap-safe CLI for Phase 6B commands: doctor, trace/--trace, snapshot, diff, status, and ast-ear.
 
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,10 +11,13 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
+  compileSubsystemCartridge,
   createVaultSnapshot,
   diffVaultSnapshots,
+  discoverCartridgeSubsystemSpecs,
   formatCrossServiceSeamReport,
   formatLuckMeterHookReport,
   formatVarDoctorReport,
@@ -54,7 +59,43 @@ function parseFlags(args) {
   return { flags, positional };
 }
 
-function main() {
+async function runCartridgeWorker(cliPath, args) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      ['--max-old-space-size=96', '--max-semi-space-size=2', cliPath, ...args],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (err) => {
+      resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    });
+    child.on('close', (code, signal) => {
+      if (code === 0) {
+        try {
+          const report = JSON.parse(stdout);
+          resolve({ ok: true, report });
+          return;
+        } catch (parseErr) {
+          resolve({
+            ok: false,
+            error: `Invalid worker JSON output: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+          });
+          return;
+        }
+      }
+      const detail = stderr.trim() || stdout.trim() || `exit code=${code ?? 'null'} signal=${signal ?? 'none'}`;
+      resolve({ ok: false, error: detail });
+    });
+  });
+}
+
+async function main() {
   const rawArgs = process.argv.slice(2);
   const cmd = rawArgs[0] === '--trace' ? 'trace' : (rawArgs[0] ?? 'doctor');
   const { flags, positional } = parseFlags(rawArgs[0] === '--trace' ? rawArgs.slice(1) : rawArgs.slice(1));
@@ -157,10 +198,17 @@ function main() {
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
+    const includeExcludedDirs = flags['include-excluded-dirs']
+      ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const maxFiles = flags['max-files'] !== undefined
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
       : undefined;
     const includeTests = flags['no-tests'] !== '1';
+    const followIncludes = flags['follow-includes'] === '1';
+    const includeSearchPaths = flags['include-paths']
+      ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
     const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
     const workspaceId = flags.vault ?? flags.workspace;
@@ -174,8 +222,11 @@ function main() {
         scope: rawScope || undefined,
         serviceBox: rawBox || undefined,
         includeRoots,
+        includeExcludedDirs,
         maxFiles,
         includeTests,
+        followIncludes,
+        includeSearchPaths,
         fresh: flags.fresh === '1',
       });
       console.log(JSON.stringify(saved, null, 2));
@@ -186,7 +237,10 @@ function main() {
       repoRoot,
       includeTests,
       ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+      ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
       ...(maxFiles !== undefined ? { maxFiles } : {}),
+      ...(followIncludes ? { followIncludes: true } : {}),
+      ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
       ...(rawScope ? { scope: rawScope } : {}),
       ...(rawBox ? { serviceBox: rawBox } : {}),
     });
@@ -197,6 +251,8 @@ function main() {
       arenaFactCount: res.arenaFactCount,
       includeRoots: res.includeRoots,
       truncatedByCap: res.truncatedByCap,
+      skippedExcludedDirs: res.skippedExcludedDirs ?? [],
+      ...(res.emptyScanHint ? { emptyScanHint: res.emptyScanHint } : {}),
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
     };
     console.log(JSON.stringify(summary, null, 2));
@@ -208,7 +264,7 @@ function main() {
     const useSelf = flags.self === '1';
     if (!repoArg && !useSelf) {
       console.error(
-        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
+        'Usage: odin-cli index-repo (--repo <path> | --self) [--vault <id>] [--data-dir <path>] [--scope <prefix>] [--box <name>] [--include-roots a,b] [--include-excluded-dirs a,b] [--max-files N] [--no-tests] [--fresh] [--dry-run]',
       );
       process.exitCode = 1;
       return;
@@ -221,10 +277,17 @@ function main() {
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
+    const includeExcludedDirs = flags['include-excluded-dirs']
+      ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const maxFiles = flags['max-files'] !== undefined
       ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
       : 500;
     const includeTests = flags['no-tests'] !== '1';
+    const followIncludes = flags['follow-includes'] === '1';
+    const includeSearchPaths = flags['include-paths']
+      ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const dryRun = flags['dry-run'] === '1' || !workspaceId;
 
     if (dryRun) {
@@ -233,6 +296,9 @@ function main() {
         includeTests,
         maxFiles,
         ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
+        ...(followIncludes ? { followIncludes: true } : {}),
+        ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
         ...(rawScope ? { scope: rawScope } : {}),
         ...(rawBox ? { serviceBox: rawBox } : {}),
       });
@@ -244,12 +310,15 @@ function main() {
         serviceBox: rawBox || null,
         includeRoots: res.includeRoots,
         includeTests,
+        followIncludes,
         maxFiles,
         truncatedByCap: res.truncatedByCap,
         fileCount: res.fileCount,
         symbolCount: res.symbolCount,
         linkCount: res.linkCount,
         arenaFactCount: res.arenaFactCount,
+        skippedExcludedDirs: res.skippedExcludedDirs ?? [],
+        ...(res.emptyScanHint ? { emptyScanHint: res.emptyScanHint } : {}),
         heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
       };
       console.log(JSON.stringify(summary, null, 2));
@@ -263,8 +332,11 @@ function main() {
       scope: rawScope || undefined,
       serviceBox: rawBox || undefined,
       includeRoots,
+      includeExcludedDirs,
       maxFiles,
       includeTests,
+      followIncludes,
+      includeSearchPaths,
       fresh: flags.fresh === '1',
     });
     console.log(JSON.stringify(saved, null, 2));
@@ -327,7 +399,7 @@ function main() {
       return;
     }
     const report = analyzeCrossServiceSeams(
-      { cards: vault.cards ?? [] },
+      { cards: vault.cards ?? [], links: vault.links ?? [] },
       { includeTests: flags['include-tests'] === '1' },
     );
     if (flags.json === '1') {
@@ -338,8 +410,251 @@ function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, demo, luck-meter`);
+  if (cmd === 'cartridge') {
+    const action = positional[0] ?? 'list';
+    if (action === 'build') {
+      const repoArg = flags.repo ?? flags['repo-root'];
+      const subsystemId = flags.id ?? flags.subsystem;
+      const outDir = flags['out-dir'] ?? flags.dir;
+      if (!repoArg || !subsystemId || !outDir) {
+        console.error(
+          'Usage: odin-cli cartridge build --repo <path> --id <subsystemId> --out-dir <dir> [--include-roots a,b] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests] [--scope s] [--box b]',
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const includeRoots = flags['include-roots']
+        ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const includeExcludedDirs = flags['include-excluded-dirs']
+        ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const includeSearchPaths = flags['include-paths']
+        ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const maxFiles = flags['max-files'] !== undefined
+        ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
+        : undefined;
+      const report = compileSubsystemCartridge({
+        repoRoot: path.resolve(repoArg),
+        subsystemId: String(subsystemId),
+        outDir: path.resolve(outDir),
+        includeTests: flags['no-tests'] !== '1',
+        ...(includeRoots && includeRoots.length > 0 ? { includeRoots } : {}),
+        ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
+        ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
+        ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
+        ...(maxFiles !== undefined ? { maxFiles } : {}),
+        ...(typeof flags.scope === 'string' && flags.scope.trim() ? { scope: flags.scope.trim() } : {}),
+        ...(typeof flags.box === 'string' && flags.box.trim() ? { serviceBox: flags.box.trim() } : {}),
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+
+    if (action === 'build-all') {
+      const repoArg = flags.repo ?? flags['repo-root'];
+      const outDir = flags['out-dir'] ?? flags.dir;
+      if (!repoArg || !outDir) {
+        console.error(
+          'Usage: odin-cli cartridge build-all --repo <path> --out-dir <dir> [--subsystems a,b] [--manifest <file>] [--jobs N] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests]',
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const repoRoot = path.resolve(repoArg);
+      const resolvedOutDir = path.resolve(outDir);
+      const rawJobs = flags.jobs !== undefined ? Number(flags.jobs) : 1;
+      const maxJobs = Math.min(16, Math.max(1, os.cpus().length || 4));
+      const jobs = Number.isFinite(rawJobs) ? Math.max(1, Math.min(maxJobs, Math.trunc(rawJobs))) : 1;
+      const includeSearchPaths = flags['include-paths']
+        ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const maxFiles = flags['max-files'] !== undefined
+        ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
+        : undefined;
+      const explicitIds = flags.subsystems
+        ? String(flags.subsystems).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      let specs;
+      if (flags.manifest) {
+        const rawManifest = JSON.parse(fs.readFileSync(path.resolve(flags.manifest), 'utf8'));
+        const list = Array.isArray(rawManifest) ? rawManifest : (Array.isArray(rawManifest?.subsystems) ? rawManifest.subsystems : []);
+        specs = list.map((item) => ({
+          subsystemId: String(item.subsystemId ?? item.id ?? ''),
+          includeRoots: Array.isArray(item.includeRoots) ? item.includeRoots.map(String) : [String(item.subsystemId ?? item.id ?? '')],
+          ...(item.scope ? { scope: String(item.scope) } : {}),
+          ...(item.serviceBox ? { serviceBox: String(item.serviceBox) } : {}),
+          ...(item.maxFiles !== undefined ? { maxFiles: Number(item.maxFiles) } : {}),
+        }));
+        specs.sort((a, b) => (a.subsystemId < b.subsystemId ? -1 : a.subsystemId > b.subsystemId ? 1 : 0));
+      } else {
+        specs = discoverCartridgeSubsystemSpecs(repoRoot, explicitIds);
+      }
+
+      if (specs.length === 0) {
+        console.error(`No subsystem directories discovered under ${repoRoot}. Pass --subsystems a,b or --manifest <file>.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      fs.mkdirSync(resolvedOutDir, { recursive: true });
+      const cliSelfPath = fileURLToPath(import.meta.url);
+      const results = new Array(specs.length);
+      let nextIdx = 0;
+
+      const runOne = async (spec) => {
+        if (spec.missingIncludeRoot) {
+          return {
+            ok: false,
+            subsystemId: spec.subsystemId,
+            error: `Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
+          };
+        }
+        if (jobs === 1) {
+          try {
+            const report = compileSubsystemCartridge({
+              repoRoot,
+              subsystemId: spec.subsystemId,
+              outDir: resolvedOutDir,
+              includeTests: flags['no-tests'] !== '1',
+              ...(spec.includeRoots.length > 0 ? { includeRoots: spec.includeRoots } : {}),
+              ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
+              ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
+              ...(spec.maxFiles !== undefined ? { maxFiles: spec.maxFiles } : maxFiles !== undefined ? { maxFiles } : {}),
+              ...(spec.scope ? { scope: spec.scope } : {}),
+              ...(spec.serviceBox ? { serviceBox: spec.serviceBox } : {}),
+            });
+            return { ok: true, subsystemId: spec.subsystemId, report };
+          } catch (err) {
+            return {
+              ok: false,
+              subsystemId: spec.subsystemId,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+        const workerArgs = [
+          'cartridge',
+          'build',
+          '--repo',
+          repoRoot,
+          '--id',
+          spec.subsystemId,
+          '--out-dir',
+          resolvedOutDir,
+          '--include-roots',
+          spec.includeRoots.join(','),
+        ];
+        if (flags['no-tests'] === '1') workerArgs.push('--no-tests');
+        if (flags['follow-includes'] === '1') workerArgs.push('--follow-includes');
+        if (includeSearchPaths && includeSearchPaths.length > 0) {
+          workerArgs.push('--include-paths', includeSearchPaths.join(','));
+        }
+        const effMaxFiles = spec.maxFiles !== undefined ? spec.maxFiles : maxFiles;
+        if (effMaxFiles !== undefined) {
+          workerArgs.push('--max-files', String(effMaxFiles));
+        }
+        if (spec.scope) workerArgs.push('--scope', spec.scope);
+        if (spec.serviceBox) workerArgs.push('--box', spec.serviceBox);
+        const w = await runCartridgeWorker(cliSelfPath, workerArgs);
+        return w.ok
+          ? { ok: true, subsystemId: spec.subsystemId, report: w.report }
+          : { ok: false, subsystemId: spec.subsystemId, error: w.error };
+      };
+
+      const workerCount = Math.min(jobs, specs.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const idx = nextIdx;
+            nextIdx += 1;
+            if (idx >= specs.length) return;
+            results[idx] = await runOne(specs[idx]);
+          }
+        }),
+      );
+
+      const built = [];
+      const failedSubsystems = [];
+      for (const r of results) {
+        if (r.ok) {
+          built.push(r.report);
+        } else {
+          failedSubsystems.push({ subsystemId: r.subsystemId, error: r.error });
+        }
+      }
+      const ok = failedSubsystems.length === 0;
+      if (!ok) {
+        process.exitCode = 1;
+      }
+      console.log(
+        JSON.stringify(
+          {
+            ok,
+            repoRoot,
+            outDir: resolvedOutDir,
+            jobs,
+            totalSubsystems: specs.length,
+            succeededCount: built.length,
+            failedCount: failedSubsystems.length,
+            failedSubsystems,
+            cartridges: built,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const dirArg = flags.dir ?? flags['out-dir'];
+    if (!dirArg) {
+      console.error('Usage: odin-cli cartridge <build|list|query|boundaries> --dir <dir> [...]');
+      process.exitCode = 1;
+      return;
+    }
+    const role = flags.role === 'external' ? 'external' : 'creator';
+    const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg));
+    try {
+      if (action === 'list') {
+        const cartridges = shelf.listAvailable(role);
+        console.log(JSON.stringify({ ok: true, cartridgesDir: shelf.cartridgesDir, count: cartridges.length, cartridges }, null, 2));
+        return;
+      }
+      if (action === 'query') {
+        const sym = flags.symbol;
+        const file = flags.file;
+        if (!sym && !file) {
+          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath>) [--role creator|external]');
+          process.exitCode = 1;
+          return;
+        }
+        const hits = sym
+          ? shelf.lookupSymbol(String(sym), { role, autoMount: false })
+          : shelf.lookupFile(String(file), { role, autoMount: false });
+        console.log(JSON.stringify({ ok: true, hits }, null, 2));
+        return;
+      }
+      if (action === 'boundaries') {
+        const report = shelf.analyzeCrossCartridgeBoundaries(role);
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, list, query, boundaries`);
+      process.exitCode = 1;
+    } finally {
+      shelf.closeAll();
+    }
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, demo, luck-meter`);
   process.exitCode = 1;
 }
 
-main();
+main().catch((err) => {
+  console.error(err instanceof Error ? err.stack || err.message : String(err));
+  process.exitCode = 1;
+});

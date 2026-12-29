@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
   CATALOG_V2,
@@ -3119,9 +3120,118 @@ export interface ColdVaultRowStreamer {
   ): void;
 }
 
+export interface IncrementalVaultDelta {
+  readonly changedCards?: readonly CoreCardRecord[];
+  readonly deletedNuids?: readonly string[];
+  readonly addedLinks?: readonly CoreLinkRecord[];
+  readonly tick?: number;
+}
+
 export interface SaveWorldVaultOptions {
   readonly coldStreamer?: ColdVaultRowStreamer;
   readonly skipContentHash?: boolean;
+  readonly incrementalDelta?: IncrementalVaultDelta;
+}
+
+const VAULT_DELTA_SUFFIX = '.delta.jsonl';
+const MAX_DELTA_FILE_BYTES = 2 * 1024 * 1024;
+
+function unlinkVaultDeltaIfExists(resolvedVaultPath: string): void {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  try {
+    if (fs.existsSync(deltaPath)) {
+      fs.unlinkSync(deltaPath);
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+function appendVaultDeltaSync(
+  resolvedVaultPath: string,
+  delta: IncrementalVaultDelta,
+): void {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  let lines = '';
+  if (Array.isArray(delta.changedCards)) {
+    for (const card of delta.changedCards) {
+      if (!card || !card.nuid) continue;
+      lines += `${JSON.stringify({ op: 'card', card })}\n`;
+    }
+  }
+  if (Array.isArray(delta.deletedNuids)) {
+    for (const nuid of delta.deletedNuids) {
+      if (!nuid) continue;
+      lines += `${JSON.stringify({ op: 'del', nuid })}\n`;
+    }
+  }
+  if (Array.isArray(delta.addedLinks)) {
+    for (const link of delta.addedLinks) {
+      if (!link) continue;
+      lines += `${JSON.stringify({ op: 'link', link })}\n`;
+    }
+  }
+  if (typeof delta.tick === 'number') {
+    lines += `${JSON.stringify({ op: 'meta', tick: delta.tick })}\n`;
+  }
+  if (lines.length > 0) {
+    fs.mkdirSync(path.dirname(deltaPath), { recursive: true });
+    fs.appendFileSync(deltaPath, lines, 'utf8');
+  }
+}
+
+function replayVaultDeltaOntoSnapshot(
+  resolvedVaultPath: string,
+  snapshot: WorldVaultSnapshot,
+): WorldVaultSnapshot {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  if (!fs.existsSync(deltaPath)) return snapshot;
+  const raw = fs.readFileSync(deltaPath, 'utf8');
+  if (!raw) return snapshot;
+
+  const cardByNuid = new Map<string, CoreCardRecord>();
+  for (const c of snapshot.cards) {
+    if (c?.nuid) cardByNuid.set(c.nuid, c);
+  }
+  const links = [...snapshot.links];
+  let tick = snapshot.tick;
+
+  let pos = 0;
+  const len = raw.length;
+  while (pos < len) {
+    const nl = raw.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    const line = raw.slice(pos, end).trim();
+    pos = nl === -1 ? len : nl + 1;
+    if (!line) continue;
+    try {
+      const rec = JSON.parse(line) as {
+        op?: string;
+        card?: CoreCardRecord;
+        nuid?: string;
+        link?: CoreLinkRecord;
+        tick?: number;
+      };
+      if (rec.op === 'card' && rec.card?.nuid) {
+        cardByNuid.set(rec.card.nuid, rec.card);
+      } else if (rec.op === 'del' && rec.nuid) {
+        cardByNuid.delete(rec.nuid);
+      } else if (rec.op === 'link' && rec.link) {
+        links.push(rec.link);
+      } else if (rec.op === 'meta' && typeof rec.tick === 'number') {
+        tick = rec.tick;
+      }
+    } catch {
+      // ignore truncated trailing line on crash recovery
+    }
+  }
+
+  return {
+    ...snapshot,
+    tick,
+    cards: Array.from(cardByNuid.values()),
+    links,
+  };
 }
 
 function writeCompactWorldDirectAtomicSync(
@@ -3266,13 +3376,27 @@ export function saveWorldVaultToDisk(
       activeWhispers.push(w);
     }
   }
+  const resolved = path.resolve(filePath);
+  if (options?.incrementalDelta && fs.existsSync(resolved)) {
+    const deltaPath = `${resolved}${VAULT_DELTA_SUFFIX}`;
+    let deltaSize = 0;
+    try {
+      if (fs.existsSync(deltaPath)) deltaSize = fs.statSync(deltaPath).size;
+    } catch {
+      deltaSize = MAX_DELTA_FILE_BYTES;
+    }
+    if (deltaSize < MAX_DELTA_FILE_BYTES) {
+      appendVaultDeltaSync(resolved, options.incrementalDelta);
+      LAST_SAVED_VAULT_META.delete(resolved);
+      return;
+    }
+  }
   const hasCold = Boolean(options?.coldStreamer?.hasColdStubs());
   const useStreamingCompact =
     Boolean(options?.skipContentHash) ||
     hasCold ||
     world.cards.size > 500 ||
     world.links.length > 1000;
-  const resolved = path.resolve(filePath);
   if (useStreamingCompact) {
     writeCompactWorldDirectAtomicSync(
       filePath,
@@ -3281,6 +3405,7 @@ export function saveWorldVaultToDisk(
       dismissedWhisperIds,
       options?.coldStreamer,
     );
+    unlinkVaultDeltaIfExists(resolved);
     LAST_SAVED_VAULT_META.delete(resolved);
     return;
   }
@@ -3340,6 +3465,7 @@ export function saveWorldVaultToDisk(
     }
   }
   writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
+  unlinkVaultDeltaIfExists(resolved);
   try {
     const stAfter = fs.statSync(resolved);
     setLastSavedVaultMeta(resolved, { hash: getNextHash(), size: stAfter.size, mtimeMs: stAfter.mtimeMs });
@@ -3348,21 +3474,222 @@ export function saveWorldVaultToDisk(
   }
 }
 
+const STREAM_VAULT_ARRAY_KEYS = new Set([
+  'cards',
+  'links',
+  'epistemicEvents',
+  'memories',
+  'whispers',
+  'dismissedWhisperIds',
+  'recentChanges',
+  'nuidAliases',
+]);
+
+function streamParseWorldVaultSync(resolved: string): WorldVaultSnapshot | null {
+  const CHUNK_BYTES = 64 * 1024;
+  const rawBuf = Buffer.allocUnsafe(CHUNK_BYTES);
+  const decoder = new StringDecoder('utf8');
+  const fd = fs.openSync(resolved, 'r');
+  let buf = '';
+  let pos = 0;
+  let eof = false;
+
+  const fill = (): boolean => {
+    if (eof) return false;
+    const bytesRead = fs.readSync(fd, rawBuf, 0, CHUNK_BYTES, null);
+    if (bytesRead <= 0) {
+      eof = true;
+      const tail = decoder.end();
+      if (tail) buf += tail;
+      return buf.length > pos;
+    }
+    const piece = decoder.write(rawBuf.subarray(0, bytesRead));
+    if (piece) buf += piece;
+    return true;
+  };
+
+  const compactIfNeeded = (): void => {
+    if (pos > 32768) {
+      buf = buf.slice(pos);
+      pos = 0;
+    }
+  };
+
+  const ensureAvail = (minChars = 1): boolean => {
+    while (buf.length - pos < minChars && !eof) {
+      fill();
+    }
+    return buf.length - pos >= minChars;
+  };
+
+  const skipWs = (): void => {
+    while (true) {
+      while (pos < buf.length) {
+        const c = buf.charCodeAt(pos);
+        if (c === 32 || c === 9 || c === 10 || c === 13) pos += 1;
+        else return;
+      }
+      compactIfNeeded();
+      if (!fill()) return;
+    }
+  };
+
+  const peekCode = (): number => {
+    if (!ensureAvail(1)) return -1;
+    return buf.charCodeAt(pos);
+  };
+
+  const readBalancedJsonSlice = (): string => {
+    compactIfNeeded();
+    if (!ensureAvail(1)) throw new SyntaxError('Unexpected end of JSON');
+    const start = pos;
+    const first = buf.charCodeAt(pos);
+
+    if (first === 34) {
+      // Quoted string
+      pos += 1;
+      let escaped = false;
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          pos += 1;
+          if (escaped) {
+            escaped = false;
+          } else if (c === 92) {
+            escaped = true;
+          } else if (c === 34) {
+            return buf.slice(start, pos);
+          }
+        }
+        if (!fill()) throw new SyntaxError('Unterminated JSON string');
+      }
+    }
+
+    if (first === 123 || first === 91) {
+      // Object or array
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          pos += 1;
+          if (inStr) {
+            if (escaped) {
+              escaped = false;
+            } else if (c === 92) {
+              escaped = true;
+            } else if (c === 34) {
+              inStr = false;
+            }
+          } else if (c === 34) {
+            inStr = true;
+          } else if (c === 123 || c === 91) {
+            depth += 1;
+          } else if (c === 125 || c === 93) {
+            depth -= 1;
+            if (depth === 0) {
+              return buf.slice(start, pos);
+            }
+          }
+        }
+        if (!fill()) throw new SyntaxError('Unterminated JSON container');
+      }
+    }
+
+    // Primitive (number, true, false, null)
+    while (true) {
+      while (pos < buf.length) {
+        const c = buf.charCodeAt(pos);
+        if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) {
+          if (pos === start) throw new SyntaxError('Unexpected token in JSON');
+          return buf.slice(start, pos);
+        }
+        pos += 1;
+      }
+      if (!fill()) {
+        if (pos === start) throw new SyntaxError('Unexpected end of JSON');
+        return buf.slice(start, pos);
+      }
+    }
+  };
+
+  try {
+    skipWs();
+    if (peekCode() !== 123) throw new SyntaxError('Expected top-level JSON object');
+    pos += 1;
+
+    const out: Record<string, unknown> = {};
+    let firstProp = true;
+    while (true) {
+      skipWs();
+      const ch = peekCode();
+      if (ch === 125) {
+        pos += 1;
+        break;
+      }
+      if (!firstProp) {
+        if (ch !== 44) throw new SyntaxError('Expected "," in top-level JSON object');
+        pos += 1;
+        skipWs();
+      }
+      firstProp = false;
+      if (peekCode() !== 34) throw new SyntaxError('Expected JSON property name');
+      const key = JSON.parse(readBalancedJsonSlice()) as string;
+      skipWs();
+      if (peekCode() !== 58) throw new SyntaxError('Expected ":" after JSON property name');
+      pos += 1;
+      skipWs();
+
+      if (STREAM_VAULT_ARRAY_KEYS.has(key) && peekCode() === 91) {
+        pos += 1;
+        const arr: unknown[] = [];
+        let firstElem = true;
+        while (true) {
+          skipWs();
+          const ech = peekCode();
+          if (ech === 93) {
+            pos += 1;
+            break;
+          }
+          if (!firstElem) {
+            if (ech !== 44) throw new SyntaxError(`Expected "," in "${key}" array`);
+            pos += 1;
+            skipWs();
+          }
+          firstElem = false;
+          const elemSlice = readBalancedJsonSlice();
+          arr.push(JSON.parse(elemSlice));
+        }
+        out[key] = arr;
+      } else {
+        const valSlice = readBalancedJsonSlice();
+        out[key] = JSON.parse(valSlice);
+      }
+    }
+
+    skipWs();
+    if (peekCode() !== -1) throw new SyntaxError('Unexpected trailing characters in JSON');
+
+    if (
+      out.version === 1 &&
+      Array.isArray(out.cards) &&
+      Array.isArray(out.links)
+    ) {
+      return out as unknown as WorldVaultSnapshot;
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | null {
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      parsed.version === 1 &&
-      Array.isArray(parsed.cards) &&
-      Array.isArray(parsed.links)
-    ) {
-      return parsed as WorldVaultSnapshot;
-    }
-    return null;
+    const snap = streamParseWorldVaultSync(resolved);
+    return snap ? replayVaultDeltaOntoSnapshot(resolved, snap) : null;
   } catch {
     quarantineCorruptJsonSync(resolved);
     return null;
@@ -4620,6 +4947,8 @@ export {
 export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
 export { HelheimPager } from './helheimPager.js';
 export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
+export { SpillingJournalStore } from './spillingJournalStore.js';
+export type { SpillingJournalStoreOptions } from './spillingJournalStore.js';
 export {
   ROM_MAGIC,
   ROM_VERSION,
@@ -4658,9 +4987,11 @@ export type {
   CreateVaultSnapshotOptions,
 } from './vaultSnapshotDiff.js';
 export {
+  extractSingleFileWithVor,
   extractSourceFileAst,
   getVorLanguageExtractor,
   indexRepositoryWithVor,
+  isVorSupportedSourcePath,
 } from './vorIndexer.js';
 export type {
   AstSymbolKind,
@@ -4794,3 +5125,29 @@ export type {
   CrossServiceSeamSummary,
   CrossServiceSeamReport,
 } from './vorCrossServiceSeams.js';
+
+export {
+  cExtractor,
+  extractCFileAst,
+  resolveCIncludeTargetPath,
+  discoverDefaultCIncludeDirs,
+} from './vorCExtractor.js';
+
+export {
+  SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME,
+  compileSubsystemCartridge,
+  discoverCartridgeSubsystemSpecs,
+  loadSubsystemCartridgeCatalog,
+  SubsystemCartridgeShelf,
+} from './subsystemCartridges.js';
+export type {
+  SubsystemCartridgeFileEntry,
+  SubsystemCartridgeSymbolEntry,
+  SubsystemCartridgeCatalog,
+  CompileSubsystemCartridgeOptions,
+  SubsystemCartridgeBuildReport,
+  SubsystemCartridgeBuildSpec,
+  SubsystemCartridgeSummary,
+  SubsystemCartridgeLookupHit,
+  CrossCartridgeBoundaryReport,
+} from './subsystemCartridges.js';

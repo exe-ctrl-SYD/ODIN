@@ -375,10 +375,29 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
     }
 
     if (rejectIfJobActive(res)) return true;
+    const MAX_BATCH_FILES = 2000;
+    const FILE_SAVE_CHUNK_SIZE = 50;
+    const batchFiles = files.slice(0, MAX_BATCH_FILES);
+    const totalFiles = batchFiles.length;
+    let totalBytes = 0;
+    const fileByteSizes = batchFiles.map((f) => {
+      const sz = typeof f?.text === 'string'
+        ? Buffer.byteLength(f.text, 'utf8')
+        : typeof f?.contentBase64 === 'string'
+          ? Math.floor((f.contentBase64.length * 3) / 4)
+          : Number(f?.sizeBytes) || 0;
+      totalBytes += sz;
+      return sz;
+    });
+    let bytesDone = 0;
     const loadJob = startActiveJob('files', 'reading_files', {
       ownerReq: req,
-      totalChunks: Math.min(files.length, 20),
-      message: `Loading ${Math.min(files.length, 20)} file(s)`,
+      totalChunks: totalFiles,
+      filesDone: 0,
+      totalFiles,
+      bytesDone: 0,
+      totalBytes,
+      message: `Loading ${totalFiles} file(s)`,
     });
     let loadStopped = false;
     const wantLightweightFiles = body.lightweight === true || body.includeState === false;
@@ -415,12 +434,20 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
     };
     const world = rt.state.engine.store.getWorld('default');
 
-    for (const f of files.slice(0, 20)) {
+    for (let fileIdx = 0; fileIdx < batchFiles.length; fileIdx += 1) {
+      const f = batchFiles[fileIdx];
       if (loadJob?.stopRequested) {
         loadStopped = true;
         break;
       }
-      updateActiveJob(loadJob, { phase: 'reading_files', chunksDone: loadedFiles.length, cardsSoFar: createdNuids.length });
+      updateActiveJob(loadJob, {
+        phase: 'reading_files',
+        chunksDone: loadedFiles.length,
+        filesDone: loadedFiles.length,
+        bytesDone,
+        cardsSoFar: createdNuids.length,
+      });
+      bytesDone += fileByteSizes[fileIdx] ?? 0;
       await yieldEventLoop();
       const name = String(f.name ?? 'untitled.txt').trim();
       let text = typeof f.text === 'string' ? f.text : '';
@@ -504,6 +531,7 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
           independentSourceId: body.independentSourceId,
           manageJob: false,
           createSourceBox: true,
+          deferSave: true,
         });
       } catch (err) {
         if (err?.isJobStopped) {
@@ -667,6 +695,9 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
       });
       harvestWhispersFromText(text, { targetNuid: nuid, maxNew: 12, observer });
       emitLoadedGraphDelta();
+      if (loadedFiles.length % FILE_SAVE_CHUNK_SIZE === 0) {
+        syncWorldAndPersist({ saveLexicon: loadedFiles.some((lf) => lf.conceptsCommitted > 0) });
+      }
     }
     harvestTbdFieldWhispers(observer, role, 10);
 

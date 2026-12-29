@@ -15,7 +15,7 @@ import type {
 const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__\/.*|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+_test\.(?:ts|tsx|js|mjs|cjs|py|go|rs)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs))$/i;
 
-const PY_CLASS_RE = /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:/;
+const PY_CLASS_RE = /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:/;
 const PY_DEF_RE = /^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/;
 const PY_IMPORT_RE = /^import\s+(.+)$/;
 const PY_FROM_IMPORT_RE = /^from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+(.+)$/;
@@ -248,6 +248,7 @@ function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAs
     docSummary?: string;
     signature?: string;
     memberEntries: string[];
+    bases?: string[];
     awaitingDocstring: boolean;
   }
 
@@ -276,6 +277,7 @@ function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAs
       ...(top.docSummary ? { docSummary: top.docSummary } : {}),
       ...(top.signature ? { signature: top.signature } : {}),
       ...(membersPreview ? { membersPreview } : {}),
+      ...(top.bases && top.bases.length > 0 ? { bases: top.bases } : {}),
     });
   };
 
@@ -431,6 +433,22 @@ function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAs
     const cm = PY_CLASS_RE.exec(codeTrim);
     if (cm && indent === 0) {
       const name = cm[1];
+      const baseSet = new Set<string>();
+      if (cm[2]) {
+        const excludedBases = new Set(['object', 'ABC', 'Generic', 'Protocol']);
+        for (const rawPart of cm[2].split(',')) {
+          const part = rawPart.trim();
+          if (!part || part.includes('=')) continue;
+          const bracketIdx = part.indexOf('[');
+          const noGeneric = (bracketIdx === -1 ? part : part.slice(0, bracketIdx)).trim();
+          const parts = noGeneric.split('.');
+          const ident = (parts[parts.length - 1] ?? '').trim();
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident) && !excludedBases.has(ident)) {
+            baseSet.add(ident);
+          }
+        }
+      }
+      const bases = Array.from(baseSet).sort(compareCodeUnit);
       active.push({
         name,
         kind: 'class',
@@ -440,6 +458,7 @@ function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAs
         calls: new Set<string>(),
         signature: clipText(codeTrim, 140),
         memberEntries: [],
+        ...(bases.length > 0 ? { bases } : {}),
         awaitingDocstring: true,
       });
       if (nl === -1) break;
