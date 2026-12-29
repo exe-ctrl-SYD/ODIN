@@ -370,12 +370,44 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   }
 
   let lastSemanticShadowEnabled: boolean | null = null;
+  let semanticIndexSeeded = false;
+  let lastSemanticChangeIdx = 0;
+
+  function upsertCardInSemanticIndex(
+    c: CoreCardRecord | undefined,
+    nuidFallback: string,
+    shadowEnabled: boolean,
+  ): void {
+    if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c)) {
+      semanticIndex.remove(nuidFallback);
+      return;
+    }
+    if (
+      !shadowEnabled &&
+      (String(c.sig ?? '').toUpperCase() === 'SEX' ||
+        isShadowTemplate(c.templateId ?? '') ||
+        Boolean(c.boundary?.shadowGated))
+    ) {
+      semanticIndex.remove(c.nuid);
+      return;
+    }
+    const rawSummary = getCardSummary(c);
+    const rawContent = String(c.content ?? '').slice(0, 1200);
+    const summary = shadowEnabled ? rawSummary : stripShadowBoxText(rawSummary);
+    const content = shadowEnabled ? rawContent : stripShadowBoxText(rawContent);
+    const body = `${summary} ${content}`.trim();
+    const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
+    const aliases = Array.isArray(rawAliases)
+      ? rawAliases.map((a) => String(a).trim()).filter(Boolean)
+      : typeof rawAliases === 'string'
+        ? rawAliases.split(/[|,]/).map((a) => a.trim()).filter(Boolean)
+        : [];
+    semanticIndex.upsert(c.nuid, c.title, body, c.tags ?? [], { aliases });
+  }
 
   function runReindexSemanticsNow(): void {
-    semanticIndex.clear();
     const world = engine.store.getWorld('default');
     const shadowEnabled = Boolean(world.settings.shadowEnabled);
-    lastSemanticShadowEnabled = shadowEnabled;
     let hasAnyRestrictedCard = false;
     for (const card of world.cards.values()) {
       if (card && !card.deleted && isDirectlyHeimdallRestricted(card, shadowEnabled)) {
@@ -383,6 +415,36 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         break;
       }
     }
+
+    if (
+      semanticIndexSeeded &&
+      lastSemanticShadowEnabled === shadowEnabled &&
+      !hasAnyRestrictedCard &&
+      lastSemanticChangeIdx <= world.changes.length
+    ) {
+      const touchedNuids = new Set<string>();
+      for (let ci = lastSemanticChangeIdx; ci < world.changes.length; ci += 1) {
+        const chg = world.changes[ci];
+        if (!chg) continue;
+        for (const cd of chg.cardDiffs ?? []) {
+          if (cd?.nuid) touchedNuids.add(cd.nuid);
+        }
+        for (const fd of chg.fieldDiffs ?? []) {
+          if (fd?.nuid) touchedNuids.add(fd.nuid);
+        }
+        for (const retired of chg.retiredNuids ?? []) {
+          if (retired) touchedNuids.add(retired);
+        }
+      }
+      for (const nuid of touchedNuids) {
+        upsertCardInSemanticIndex(world.cards.get(nuid), nuid, shadowEnabled);
+      }
+      lastSemanticChangeIdx = world.changes.length;
+      return;
+    }
+
+    semanticIndex.clear();
+    lastSemanticShadowEnabled = shadowEnabled;
     const epistemicIndex = hasAnyRestrictedCard ? buildEpistemicWorldIndex(world) : undefined;
     for (const c of world.cards.values()) {
       if (
@@ -394,27 +456,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       ) {
         continue;
       }
-      if (
-        !shadowEnabled &&
-        (String(c.sig ?? '').toUpperCase() === 'SEX' ||
-          isShadowTemplate(c.templateId ?? '') ||
-          Boolean(c.boundary?.shadowGated))
-      ) {
-        continue;
-      }
-      const rawSummary = getCardSummary(c);
-      const rawContent = String(c.content ?? '').slice(0, 1200);
-      const summary = shadowEnabled ? rawSummary : stripShadowBoxText(rawSummary);
-      const content = shadowEnabled ? rawContent : stripShadowBoxText(rawContent);
-      const body = `${summary} ${content}`.trim();
-      const rawAliases = c.fields?.aliases ?? c.fields?.cpt_synonyms;
-      const aliases = Array.isArray(rawAliases)
-        ? rawAliases.map((a) => String(a).trim()).filter(Boolean)
-        : typeof rawAliases === 'string'
-          ? rawAliases.split(/[|,]/).map((a) => a.trim()).filter(Boolean)
-          : [];
-      semanticIndex.upsert(c.nuid, c.title, body, c.tags ?? [], { aliases });
+      upsertCardInSemanticIndex(c, c.nuid, shadowEnabled);
     }
+    semanticIndexSeeded = true;
+    lastSemanticChangeIdx = world.changes.length;
   }
 
   function reindexSemantics(): void {
@@ -436,6 +481,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     activeWorkspaceId = wsPaths.id;
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
+    semanticIndexSeeded = false;
+    lastSemanticChangeIdx = 0;
     spilledBodySigByNuid.clear();
     bulkTitleCache = null;
     bulkLinkKeys = null;
