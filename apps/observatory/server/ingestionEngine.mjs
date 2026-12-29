@@ -838,6 +838,7 @@ export async function runIngestion(
     independentSourceId = undefined,
     manageJob = true,
     createSourceBox = undefined,
+    deferSave = false,
   } = {},
 ) {
   const runningJob = jobs.getActiveJob();
@@ -1543,7 +1544,9 @@ export async function runIngestion(
       rt.state.extrapolationLedger.prune(world.tick);
     }
     rt.state.stage = 'ingested';
-    syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
+    if (!deferSave) {
+      syncWorldAndPersist({ saveLexicon: Boolean(loreExecInfo?.conceptsCommitted) });
+    }
 
     const cardsWithSpan = [...world.cards.values()].filter((card) => !card.deleted && Number(card.fields?.source_start ?? -1) >= 0).length;
     recordTrace(
