@@ -73,6 +73,7 @@ Configure your MCP client with the stdio server pointing at the absolute path to
 
 Optional stdio profiles / flags:
 
+- **Host startup timeout & readiness logs:** Set your MCP host startup timeout to at least `15000`–`30000` ms when opening large vaults. `packages/mcp/dist/cli.js` logs local startup duration (`[odin-mcp] ready in <N>ms`) and clear readiness errors (`ODIN is not ready: ...`) strictly to `stderr` (never logging vault content) so `stdout` stays valid JSON-RPC.
 - **Compact local-SLM profile (`--profile=lite`):** keeps `tools/list` lean; call `odin_huginn({ action: "mount_organ", query: "all" })` to mount specialist tools on demand.
   ```json
   "args": ["--max-old-space-size=96", "--max-semi-space-size=2", "/ABS/PATH/TO/ODIN/packages/mcp/dist/cli.js", "--profile=lite"]
