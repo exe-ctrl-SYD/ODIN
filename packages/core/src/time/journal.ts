@@ -225,74 +225,94 @@ export interface JournalVerificationResult {
   failedSeq?: number;
 }
 
+interface JournalVerifyState {
+  expectedPrevHash: string;
+  expectedSeq: number;
+  verifiedCount: number;
+}
+
+function verifyJournalEnvelopeStep(
+  event: JournalEventEnvelope,
+  state: JournalVerifyState,
+  totalExpectedCount: number,
+): JournalVerificationResult | null {
+  const parsed = JournalEventEnvelopeSchema.safeParse(event);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      count: totalExpectedCount,
+      headHash: state.expectedPrevHash,
+      error: 'Invalid journal envelope shape',
+      failedSeq: typeof (event as { seq?: unknown })?.seq === 'number' ? event.seq : undefined,
+    };
+  }
+
+  if (event.seq !== state.expectedSeq) {
+    return {
+      valid: false,
+      count: totalExpectedCount,
+      headHash: state.expectedPrevHash,
+      error: `Non-contiguous sequence: expected ${state.expectedSeq}, got ${event.seq}`,
+      failedSeq: event.seq,
+    };
+  }
+
+  if (event.prevHash !== state.expectedPrevHash) {
+    return {
+      valid: false,
+      count: totalExpectedCount,
+      headHash: state.expectedPrevHash,
+      error: `Hash chain break at seq ${event.seq}: prevHash mismatch`,
+      failedSeq: event.seq,
+    };
+  }
+
+  const expectedHash = computeJournalEnvelopeHash({
+    seq: event.seq,
+    worldId: event.worldId,
+    branch: event.branch,
+    tick: event.tick,
+    causationId: event.causationId,
+    idempotencyKey: event.idempotencyKey,
+    schemaVersion: event.schemaVersion,
+    actor: event.actor,
+    type: event.type,
+    payload: event.payload,
+    prevHash: event.prevHash,
+  });
+
+  if (event.hash !== expectedHash) {
+    return {
+      valid: false,
+      count: totalExpectedCount,
+      headHash: state.expectedPrevHash,
+      error: `Payload or header tampered at seq ${event.seq}: hash mismatch`,
+      failedSeq: event.seq,
+    };
+  }
+
+  state.expectedPrevHash = event.hash;
+  state.expectedSeq += 1;
+  state.verifiedCount += 1;
+  return null;
+}
+
 export function verifyJournalHashChain(events: readonly JournalEventEnvelope[]): JournalVerificationResult {
-  let expectedPrevHash: string = JOURNAL_GENESIS_PREV_HASH;
-  let expectedSeq = 1;
+  const state: JournalVerifyState = {
+    expectedPrevHash: JOURNAL_GENESIS_PREV_HASH,
+    expectedSeq: 1,
+    verifiedCount: 0,
+  };
 
   for (const event of events) {
-    const parsed = JournalEventEnvelopeSchema.safeParse(event);
-    if (!parsed.success) {
-      return {
-        valid: false,
-        count: events.length,
-        headHash: expectedPrevHash,
-        error: 'Invalid journal envelope shape',
-        failedSeq: typeof (event as { seq?: unknown })?.seq === 'number' ? event.seq : undefined,
-      };
-    }
-
-    if (event.seq !== expectedSeq) {
-      return {
-        valid: false,
-        count: events.length,
-        headHash: expectedPrevHash,
-        error: `Non-contiguous sequence: expected ${expectedSeq}, got ${event.seq}`,
-        failedSeq: event.seq,
-      };
-    }
-
-    if (event.prevHash !== expectedPrevHash) {
-      return {
-        valid: false,
-        count: events.length,
-        headHash: expectedPrevHash,
-        error: `Hash chain break at seq ${event.seq}: prevHash mismatch`,
-        failedSeq: event.seq,
-      };
-    }
-
-    const expectedHash = computeJournalEnvelopeHash({
-      seq: event.seq,
-      worldId: event.worldId,
-      branch: event.branch,
-      tick: event.tick,
-      causationId: event.causationId,
-      idempotencyKey: event.idempotencyKey,
-      schemaVersion: event.schemaVersion,
-      actor: event.actor,
-      type: event.type,
-      payload: event.payload,
-      prevHash: event.prevHash,
-    });
-
-    if (event.hash !== expectedHash) {
-      return {
-        valid: false,
-        count: events.length,
-        headHash: expectedPrevHash,
-        error: `Payload or header tampered at seq ${event.seq}: hash mismatch`,
-        failedSeq: event.seq,
-      };
-    }
-
-    expectedPrevHash = event.hash;
-    expectedSeq += 1;
+    const failure = verifyJournalEnvelopeStep(event, state, events.length);
+    if (failure) return failure;
   }
 
   return {
     valid: true,
     count: events.length,
-    headHash: expectedPrevHash,
+    headHash: state.expectedPrevHash,
   };
 }
 
@@ -310,13 +330,38 @@ export interface AppendJournalInput {
   schemaVersion?: number;
 }
 
+export interface JournalSpillPort {
+  readonly writable?: boolean;
+  appendLines(lines: readonly string[]): void;
+  forEachLine(visitor: (line: string) => boolean | void): void;
+  exists(): boolean;
+}
+
+export interface InMemoryJournalStoreOptions {
+  readonly spillPort?: JournalSpillPort;
+  readonly autoSpillThreshold?: number;
+  readonly keepHotOnSpill?: number;
+  readonly maxListEvents?: number;
+}
+
 export interface JournalStorePort {
   append(input: AppendJournalInput): JournalEventEnvelope;
   count?(worldId: string): number;
-  list(worldId: string, sinceSeq?: number): JournalEventEnvelope[];
+  list(worldId: string, sinceSeq?: number, limit?: number): JournalEventEnvelope[];
   verify(worldId: string): JournalVerificationResult;
   exportJson(worldId: string): string;
   importJson(worldId: string, jsonText: string): JournalVerificationResult;
+}
+
+interface WorldJournalBucket {
+  hotEvents: JournalEventEnvelope[];
+  spilledCount: number;
+  lastSeq: number;
+  lastHash: string;
+}
+
+function isAutoGeneratedIdempotencyKey(ev: JournalEventEnvelope): boolean {
+  return ev.idempotencyKey === `auto:${ev.worldId}:${ev.branch}:${ev.seq}:${ev.type}`;
 }
 
 function deepFreezeValue<T>(value: T): T {
@@ -339,30 +384,128 @@ function deepFreezeValue<T>(value: T): T {
 }
 
 export class InMemoryJournalStore implements JournalStorePort {
-  private readonly eventsByWorld = new Map<string, JournalEventEnvelope[]>();
+  private readonly spillPort: JournalSpillPort | null;
+  private readonly autoSpillThreshold: number;
+  private readonly keepHotOnSpill: number;
+  private readonly maxListEvents: number;
+  private readonly buckets = new Map<string, WorldJournalBucket>();
   private readonly idempotencyIndex = new Map<string, JournalEventEnvelope>();
+  private readonly spilledIdempotencySeq = new Map<string, number>();
+
+  public constructor(options: InMemoryJournalStoreOptions = {}) {
+    this.spillPort = options.spillPort ?? null;
+    this.autoSpillThreshold = Math.max(0, Math.trunc(options.autoSpillThreshold ?? 0));
+    this.keepHotOnSpill = Math.max(0, Math.trunc(options.keepHotOnSpill ?? 64));
+    this.maxListEvents = Math.max(1, Math.trunc(options.maxListEvents ?? 2000));
+    if (this.spillPort && this.spillPort.exists()) {
+      this.hydrateFromSpillPort();
+    }
+  }
+
+  private getOrCreateBucket(worldId: string): WorldJournalBucket {
+    let bucket = this.buckets.get(worldId);
+    if (!bucket) {
+      bucket = {
+        hotEvents: [],
+        spilledCount: 0,
+        lastSeq: 0,
+        lastHash: JOURNAL_GENESIS_PREV_HASH,
+      };
+      this.buckets.set(worldId, bucket);
+    }
+    return bucket;
+  }
+
+  private hydrateFromSpillPort(): void {
+    if (!this.spillPort || !this.spillPort.exists()) return;
+    this.spillPort.forEachLine((line) => {
+      let parsed: JournalEventEnvelope;
+      try {
+        parsed = JSON.parse(line) as JournalEventEnvelope;
+      } catch {
+        return;
+      }
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof parsed.worldId !== 'string' ||
+        !parsed.worldId ||
+        typeof parsed.seq !== 'number' ||
+        !Number.isInteger(parsed.seq) ||
+        parsed.seq <= 0 ||
+        typeof parsed.hash !== 'string' ||
+        !parsed.hash
+      ) {
+        return;
+      }
+      const bucket = this.getOrCreateBucket(parsed.worldId);
+      bucket.spilledCount += 1;
+      if (parsed.seq >= bucket.lastSeq) {
+        bucket.lastSeq = parsed.seq;
+        bucket.lastHash = parsed.hash;
+      }
+      if (
+        typeof parsed.idempotencyKey === 'string' &&
+        parsed.idempotencyKey &&
+        !isAutoGeneratedIdempotencyKey(parsed)
+      ) {
+        this.spilledIdempotencySeq.set(`${parsed.worldId}::${parsed.idempotencyKey}`, parsed.seq);
+      }
+    });
+  }
+
+  private readSpilledEventBySeqAndKey(
+    worldId: string,
+    targetSeq: number,
+    idempotencyKey: string,
+  ): JournalEventEnvelope | null {
+    if (!this.spillPort || !this.spillPort.exists()) return null;
+    let found: JournalEventEnvelope | null = null;
+    this.spillPort.forEachLine((line) => {
+      let ev: JournalEventEnvelope;
+      try {
+        ev = JSON.parse(line) as JournalEventEnvelope;
+      } catch {
+        return;
+      }
+      if (
+        ev &&
+        ev.worldId === worldId &&
+        ev.seq === targetSeq &&
+        ev.idempotencyKey === idempotencyKey
+      ) {
+        found = Object.freeze({
+          ...ev,
+          payload: deepFreezeValue(ev.payload),
+        });
+        return false;
+      }
+    });
+    return found;
+  }
 
   public append(input: AppendJournalInput): JournalEventEnvelope {
-    const worldEvents = this.eventsByWorld.get(input.worldId) ?? [];
-    if (!this.eventsByWorld.has(input.worldId)) {
-      this.eventsByWorld.set(input.worldId, worldEvents);
-    }
-
+    const bucket = this.getOrCreateBucket(input.worldId);
     const branch = input.branch ?? 'canon';
     const idempotencyKeyInput = input.idempotencyKey;
     if (idempotencyKeyInput) {
       const dedupKey = `${input.worldId}::${idempotencyKeyInput}`;
-      if (this.idempotencyIndex.has(dedupKey)) {
-        return this.idempotencyIndex.get(dedupKey)!;
+      const existingHot = this.idempotencyIndex.get(dedupKey);
+      if (existingHot) return existingHot;
+      const spilledSeq = this.spilledIdempotencySeq.get(dedupKey);
+      if (spilledSeq !== undefined) {
+        const existingSpilled = this.readSpilledEventBySeqAndKey(
+          input.worldId,
+          spilledSeq,
+          idempotencyKeyInput,
+        );
+        if (existingSpilled) return existingSpilled;
       }
     }
 
-    const seq = worldEvents.length + 1;
+    const seq = bucket.lastSeq + 1;
     const idempotencyKey = idempotencyKeyInput ?? `auto:${input.worldId}:${branch}:${seq}:${input.type}`;
     const dedupKey = `${input.worldId}::${idempotencyKey}`;
-
-    const prevHash =
-      worldEvents.length > 0 ? worldEvents[worldEvents.length - 1].hash : JOURNAL_GENESIS_PREV_HASH;
 
     const unsigned: Omit<JournalEventEnvelope, 'hash'> = {
       seq,
@@ -375,7 +518,7 @@ export class InMemoryJournalStore implements JournalStorePort {
       actor: input.actor,
       type: input.type,
       payload: deepFreezeValue(JSON.parse(stableJsonStringify(input.payload)) as Record<string, unknown>),
-      prevHash,
+      prevHash: bucket.lastHash,
     };
 
     const envelope: JournalEventEnvelope = Object.freeze({
@@ -383,29 +526,206 @@ export class InMemoryJournalStore implements JournalStorePort {
       hash: computeJournalEnvelopeHash(unsigned),
     });
 
-    worldEvents.push(envelope);
-    if (input.idempotencyKey) {
+    bucket.hotEvents.push(envelope);
+    bucket.lastSeq = seq;
+    bucket.lastHash = envelope.hash;
+    if (idempotencyKeyInput) {
       this.idempotencyIndex.set(dedupKey, envelope);
+    }
+
+    if (
+      this.spillPort &&
+      this.spillPort.writable !== false &&
+      this.autoSpillThreshold > 0 &&
+      bucket.hotEvents.length >= this.autoSpillThreshold
+    ) {
+      this.spillToDisk(input.worldId, this.keepHotOnSpill);
     }
     return envelope;
   }
 
-  public count(worldId: string): number {
-    return (this.eventsByWorld.get(worldId) ?? []).length;
+  public spillToDisk(worldId: string, keepLast = 64): number {
+    if (!this.spillPort || this.spillPort.writable === false) return 0;
+    const bucket = this.buckets.get(worldId);
+    if (!bucket) return 0;
+    const keep = Math.max(0, Math.trunc(keepLast));
+    if (bucket.hotEvents.length <= keep) return 0;
+
+    const spillCount = bucket.hotEvents.length - keep;
+    const toSpill = bucket.hotEvents.slice(0, spillCount);
+    const lines = new Array<string>(spillCount);
+    for (let i = 0; i < spillCount; i += 1) {
+      lines[i] = `${JSON.stringify(toSpill[i])}\n`;
+    }
+    this.spillPort.appendLines(lines);
+
+    bucket.hotEvents.splice(0, spillCount);
+    bucket.spilledCount += spillCount;
+    for (let i = 0; i < spillCount; i += 1) {
+      const ev = toSpill[i];
+      const dedupKey = `${worldId}::${ev.idempotencyKey}`;
+      this.idempotencyIndex.delete(dedupKey);
+      if (!isAutoGeneratedIdempotencyKey(ev)) {
+        this.spilledIdempotencySeq.set(dedupKey, ev.seq);
+      }
+    }
+    return spillCount;
   }
 
-  public list(worldId: string, sinceSeq = 0): JournalEventEnvelope[] {
-    const worldEvents = this.eventsByWorld.get(worldId) ?? [];
-    if (sinceSeq <= 0) return worldEvents.slice();
-    return worldEvents.filter((e) => e.seq > sinceSeq);
+  public getSpilledCount(worldId: string): number {
+    return this.buckets.get(worldId)?.spilledCount ?? 0;
+  }
+
+  public count(worldId: string): number {
+    const bucket = this.buckets.get(worldId);
+    if (!bucket) return 0;
+    return bucket.spilledCount + bucket.hotEvents.length;
+  }
+
+  public list(worldId: string, sinceSeq = 0, limit?: number): JournalEventEnvelope[] {
+    const bucket = this.buckets.get(worldId);
+    if (!bucket) return [];
+    const hotMatches =
+      sinceSeq <= 0
+        ? bucket.hotEvents.slice()
+        : bucket.hotEvents.filter((e) => e.seq > sinceSeq);
+    if (bucket.spilledCount === 0 || sinceSeq >= bucket.spilledCount) {
+      if (limit !== undefined) {
+        const cap = Math.max(0, Math.trunc(limit));
+        return hotMatches.length > cap ? hotMatches.slice(0, cap) : hotMatches;
+      }
+      return hotMatches;
+    }
+
+    const effectiveLimit =
+      limit !== undefined ? Math.max(0, Math.trunc(limit)) : this.maxListEvents;
+    if (effectiveLimit === 0) return [];
+
+    const out: JournalEventEnvelope[] = [];
+    if (this.spillPort && this.spillPort.exists()) {
+      this.spillPort.forEachLine((line) => {
+        let ev: JournalEventEnvelope;
+        try {
+          ev = JSON.parse(line) as JournalEventEnvelope;
+        } catch {
+          return;
+        }
+        if (ev && ev.worldId === worldId && ev.seq > sinceSeq) {
+          out.push(
+            Object.freeze({
+              ...ev,
+              payload: deepFreezeValue(ev.payload),
+            }),
+          );
+          if (out.length >= effectiveLimit) return false;
+        }
+      });
+    }
+    for (let i = 0; i < hotMatches.length && out.length < effectiveLimit; i += 1) {
+      out.push(hotMatches[i]);
+    }
+    return out;
   }
 
   public verify(worldId: string): JournalVerificationResult {
-    return verifyJournalHashChain(this.eventsByWorld.get(worldId) ?? []);
+    const bucket = this.buckets.get(worldId);
+    if (!bucket) {
+      return {
+        valid: true,
+        count: 0,
+        headHash: JOURNAL_GENESIS_PREV_HASH,
+      };
+    }
+
+    const totalExpected = bucket.spilledCount + bucket.hotEvents.length;
+    const state: JournalVerifyState = {
+      expectedPrevHash: JOURNAL_GENESIS_PREV_HASH,
+      expectedSeq: 1,
+      verifiedCount: 0,
+    };
+    let failure: JournalVerificationResult | null = null;
+
+    if (bucket.spilledCount > 0) {
+      if (!this.spillPort || !this.spillPort.exists()) {
+        return {
+          valid: false,
+          count: totalExpected,
+          headHash: state.expectedPrevHash,
+          error: 'Spilled journal file is missing',
+          failedSeq: 1,
+        };
+      }
+      this.spillPort.forEachLine((line) => {
+        let ev: JournalEventEnvelope;
+        try {
+          ev = JSON.parse(line) as JournalEventEnvelope;
+        } catch {
+          failure = {
+            valid: false,
+            count: totalExpected,
+            headHash: state.expectedPrevHash,
+            error: 'Corrupt spilled journal JSONL line',
+            failedSeq: state.expectedSeq,
+          };
+          return false;
+        }
+        if (!ev || ev.worldId !== worldId) return true;
+        const stepFailure = verifyJournalEnvelopeStep(ev, state, totalExpected);
+        if (stepFailure) {
+          failure = stepFailure;
+          return false;
+        }
+        return true;
+      });
+      if (failure) return failure;
+    }
+
+    for (let i = 0; i < bucket.hotEvents.length; i += 1) {
+      const stepFailure = verifyJournalEnvelopeStep(bucket.hotEvents[i], state, totalExpected);
+      if (stepFailure) return stepFailure;
+    }
+
+    if (state.verifiedCount !== totalExpected) {
+      return {
+        valid: false,
+        count: totalExpected,
+        headHash: state.expectedPrevHash,
+        error: `Spilled journal count mismatch: expected ${totalExpected}, verified ${state.verifiedCount}`,
+        failedSeq: state.expectedSeq,
+      };
+    }
+
+    return {
+      valid: true,
+      count: state.verifiedCount,
+      headHash: state.expectedPrevHash,
+    };
   }
 
   public exportJson(worldId: string): string {
-    return stableJsonStringify(this.eventsByWorld.get(worldId) ?? []);
+    const bucket = this.buckets.get(worldId);
+    if (!bucket) return '[]';
+    if (bucket.spilledCount === 0) {
+      return stableJsonStringify(bucket.hotEvents);
+    }
+    const parts: string[] = [];
+    if (this.spillPort && this.spillPort.exists()) {
+      this.spillPort.forEachLine((line) => {
+        let ev: JournalEventEnvelope;
+        try {
+          ev = JSON.parse(line) as JournalEventEnvelope;
+        } catch {
+          return;
+        }
+        if (ev && ev.worldId === worldId) {
+          parts.push(stableJsonStringify(ev));
+        }
+      });
+    }
+    for (let i = 0; i < bucket.hotEvents.length; i += 1) {
+      parts.push(stableJsonStringify(bucket.hotEvents[i]));
+    }
+    return `[${parts.join(',')}]`;
   }
 
   public importJson(worldId: string, jsonText: string): JournalVerificationResult {
@@ -428,7 +748,21 @@ export class InMemoryJournalStore implements JournalStorePort {
     if (!recheck.valid) {
       return recheck;
     }
-    this.eventsByWorld.set(worldId, normalized);
+
+    const prefix = `${worldId}::`;
+    for (const key of Array.from(this.idempotencyIndex.keys())) {
+      if (key.startsWith(prefix)) this.idempotencyIndex.delete(key);
+    }
+    for (const key of Array.from(this.spilledIdempotencySeq.keys())) {
+      if (key.startsWith(prefix)) this.spilledIdempotencySeq.delete(key);
+    }
+
+    this.buckets.set(worldId, {
+      hotEvents: normalized,
+      spilledCount: 0,
+      lastSeq: normalized.length,
+      lastHash: normalized.length > 0 ? normalized[normalized.length - 1].hash : JOURNAL_GENESIS_PREV_HASH,
+    });
     for (const ev of normalized) {
       this.idempotencyIndex.set(`${worldId}::${ev.idempotencyKey}`, ev);
     }

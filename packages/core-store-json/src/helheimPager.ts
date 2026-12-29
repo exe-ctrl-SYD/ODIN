@@ -11,6 +11,7 @@ import {
   type CoreWorldState,
   type LoreEngineInstance,
 } from '@workspace/core';
+import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
 
 export const HELHEIM_CODENAME = 'Helheim';
 
@@ -382,17 +383,7 @@ export class HelheimPager {
     this.writeByteCursor = totalSize;
     if (totalSize === 0) return 0;
 
-    const fd = fs.openSync(this.pageFilePath, 'r');
-    const CHUNK = 64 * 1024;
-    const readBuf = Buffer.allocUnsafe(CHUNK);
-    let filePos = 0;
-    let carry: Buffer = Buffer.alloc(0);
-    let carryStartOffset = 0;
-
-    const processLine = (lineBuf: Buffer, byteOffset: number, byteLength: number): void => {
-      if (byteLength <= 0) return;
-      const trimmed = lineBuf.toString('utf8').trim();
-      if (!trimmed) return;
+    forEachJsonlLineChunked(this.pageFilePath, (trimmed, byteOffset, byteLength) => {
       try {
         const parsed = JSON.parse(trimmed) as HelheimColdRow;
         const card = parsed?.card;
@@ -420,38 +411,7 @@ export class HelheimPager {
       } catch {
         // skip corrupt trailing/partial JSONL row
       }
-    };
-
-    try {
-      while (filePos < totalSize) {
-        const toRead = Math.min(CHUNK, totalSize - filePos);
-        const bytesRead = fs.readSync(fd, readBuf, 0, toRead, filePos);
-        if (bytesRead <= 0) break;
-        const slice = readBuf.subarray(0, bytesRead);
-        const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
-        let lineStart = 0;
-        let nlIdx = combined.indexOf(0x0a, lineStart);
-        while (nlIdx !== -1) {
-          const lineLen = nlIdx - lineStart + 1;
-          processLine(combined.subarray(lineStart, nlIdx), carryStartOffset + lineStart, lineLen);
-          lineStart = nlIdx + 1;
-          nlIdx = combined.indexOf(0x0a, lineStart);
-        }
-        if (lineStart < combined.length) {
-          carry = Buffer.from(combined.subarray(lineStart));
-          carryStartOffset += lineStart;
-        } else {
-          carry = Buffer.alloc(0);
-          carryStartOffset += combined.length;
-        }
-        filePos += bytesRead;
-      }
-      if (carry.length > 0) {
-        processLine(carry, carryStartOffset, carry.length);
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
+    });
     return this.stubs.size;
   }
 

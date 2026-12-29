@@ -13,6 +13,7 @@ import {
 } from '@workspace/core';
 import { writeFileAtomicWithRetry } from './organStateStore';
 import { MyceliumNetwork, type MyceliumRebalanceResult } from './myceliumNetwork';
+import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
@@ -481,6 +482,7 @@ export class SealShardedRomReader {
 }
 
 interface WalDeltaRecord {
+  readonly type?: 'rom_overlay';
   readonly op: 'put' | 'delete';
   readonly nuid: string;
   readonly card?: CoreCardRecord;
@@ -520,20 +522,35 @@ export class VaultDeltaOverlay {
   private appendWal(rec: WalDeltaRecord): void {
     if (!this.walPath) return;
     fs.mkdirSync(path.dirname(this.walPath), { recursive: true });
-    fs.appendFileSync(this.walPath, `${JSON.stringify(rec)}\n`, 'utf8');
+    fs.appendFileSync(this.walPath, `${JSON.stringify({ type: 'rom_overlay', ...rec })}\n`, 'utf8');
   }
 
   public replayWal(): number {
     if (!this.walPath || !fs.existsSync(this.walPath)) return 0;
-    const raw = fs.readFileSync(this.walPath, 'utf8');
     let replayed = 0;
-    let start = 0;
-    while (start < raw.length) {
-      const nl = raw.indexOf('\n', start);
-      const line = (nl === -1 ? raw.slice(start) : raw.slice(start, nl)).trim();
-      start = nl === -1 ? raw.length : nl + 1;
-      if (!line) continue;
-      const rec = JSON.parse(line) as WalDeltaRecord;
+    forEachJsonlLineChunked(this.walPath, (line) => {
+      if (line.indexOf('"put"') === -1 && line.indexOf('"delete"') === -1) return;
+      let rec: {
+        type?: unknown;
+        op?: unknown;
+        nuid?: unknown;
+        card?: CoreCardRecord;
+        seq?: unknown;
+      };
+      try {
+        rec = JSON.parse(line) as {
+          type?: unknown;
+          op?: unknown;
+          nuid?: unknown;
+          card?: CoreCardRecord;
+          seq?: unknown;
+        };
+      } catch {
+        return;
+      }
+      if (rec.type === 'vault_checkpoint' || rec.type === 'changes_spill') return;
+      if (rec.type !== undefined && rec.type !== 'rom_overlay') return;
+      if (typeof rec.nuid !== 'string' || !rec.nuid) return;
       if (rec.op === 'put' && rec.card) {
         this.deleted.delete(rec.nuid);
         this.edits.set(rec.nuid, rec.card);
@@ -542,9 +559,11 @@ export class VaultDeltaOverlay {
         this.edits.delete(rec.nuid);
         this.deleted.add(rec.nuid);
         replayed += 1;
+      } else {
+        return;
       }
-      if (rec.seq > this.seq) this.seq = rec.seq;
-    }
+      if (typeof rec.seq === 'number' && rec.seq > this.seq) this.seq = rec.seq;
+    });
     return replayed;
   }
 
