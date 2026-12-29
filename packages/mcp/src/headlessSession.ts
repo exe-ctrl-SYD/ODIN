@@ -586,10 +586,14 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     ensureRootAnchor(world);
     colanderPager.hydrateStubsFromDisk(new Set(world.cards.keys()));
     nuidSeq = world.cards.size + 1;
+    lastPersistedLinkCount = world.links.length;
+    lastPersistedChangeIdx = world.changes.length;
     reindexSemantics();
     return manifest;
   }
 
+  let lastPersistedLinkCount = 0;
+  let lastPersistedChangeIdx = 0;
   loadWorkspaceDiskState(activeWorkspaceId);
 
   function flushVaultToDisk(options: { readonly intermediate: boolean }): void {
@@ -609,10 +613,54 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (!options.intermediate && blobStore.getStats().staleEntries > 200) {
       blobStore.compact();
     }
+    if (options.intermediate && fs.existsSync(wsPaths.vaultPath)) {
+      const changedNuids = new Set<string>();
+      const deletedNuids: string[] = [];
+      for (let ci = lastPersistedChangeIdx; ci < world.changes.length; ci += 1) {
+        const chg = world.changes[ci];
+        if (!chg) continue;
+        for (const cd of chg.cardDiffs ?? []) {
+          if (!cd?.nuid) continue;
+          const cur = world.cards.get(cd.nuid);
+          if (cur && !cur.deleted) {
+            changedNuids.add(cd.nuid);
+          } else {
+            deletedNuids.push(cd.nuid);
+          }
+        }
+        for (const fd of chg.fieldDiffs ?? []) {
+          if (fd?.nuid) changedNuids.add(fd.nuid);
+        }
+        for (const retired of chg.retiredNuids ?? []) {
+          if (retired) deletedNuids.push(retired);
+        }
+      }
+      const changedCards: CoreCardRecord[] = [];
+      for (const nuid of changedNuids) {
+        const c = world.cards.get(nuid);
+        if (c && !c.deleted) changedCards.push(c);
+      }
+      const addedLinks = lastPersistedLinkCount <= world.links.length
+        ? world.links.slice(lastPersistedLinkCount)
+        : world.links;
+      saveWorldVaultToDisk(wsPaths.vaultPath, world, {
+        incrementalDelta: {
+          changedCards,
+          deletedNuids,
+          addedLinks,
+          tick: world.tick,
+        },
+      });
+      lastPersistedLinkCount = world.links.length;
+      lastPersistedChangeIdx = world.changes.length;
+      return;
+    }
     saveWorldVaultToDisk(wsPaths.vaultPath, world, {
       coldStreamer: colanderPager,
       skipContentHash: options.intermediate || world.cards.size > 500,
     });
+    lastPersistedLinkCount = world.links.length;
+    lastPersistedChangeIdx = world.changes.length;
     if (options.intermediate) {
       return;
     }

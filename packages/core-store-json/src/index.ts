@@ -3120,9 +3120,118 @@ export interface ColdVaultRowStreamer {
   ): void;
 }
 
+export interface IncrementalVaultDelta {
+  readonly changedCards?: readonly CoreCardRecord[];
+  readonly deletedNuids?: readonly string[];
+  readonly addedLinks?: readonly CoreLinkRecord[];
+  readonly tick?: number;
+}
+
 export interface SaveWorldVaultOptions {
   readonly coldStreamer?: ColdVaultRowStreamer;
   readonly skipContentHash?: boolean;
+  readonly incrementalDelta?: IncrementalVaultDelta;
+}
+
+const VAULT_DELTA_SUFFIX = '.delta.jsonl';
+const MAX_DELTA_FILE_BYTES = 2 * 1024 * 1024;
+
+function unlinkVaultDeltaIfExists(resolvedVaultPath: string): void {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  try {
+    if (fs.existsSync(deltaPath)) {
+      fs.unlinkSync(deltaPath);
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+function appendVaultDeltaSync(
+  resolvedVaultPath: string,
+  delta: IncrementalVaultDelta,
+): void {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  let lines = '';
+  if (Array.isArray(delta.changedCards)) {
+    for (const card of delta.changedCards) {
+      if (!card || !card.nuid) continue;
+      lines += `${JSON.stringify({ op: 'card', card })}\n`;
+    }
+  }
+  if (Array.isArray(delta.deletedNuids)) {
+    for (const nuid of delta.deletedNuids) {
+      if (!nuid) continue;
+      lines += `${JSON.stringify({ op: 'del', nuid })}\n`;
+    }
+  }
+  if (Array.isArray(delta.addedLinks)) {
+    for (const link of delta.addedLinks) {
+      if (!link) continue;
+      lines += `${JSON.stringify({ op: 'link', link })}\n`;
+    }
+  }
+  if (typeof delta.tick === 'number') {
+    lines += `${JSON.stringify({ op: 'meta', tick: delta.tick })}\n`;
+  }
+  if (lines.length > 0) {
+    fs.mkdirSync(path.dirname(deltaPath), { recursive: true });
+    fs.appendFileSync(deltaPath, lines, 'utf8');
+  }
+}
+
+function replayVaultDeltaOntoSnapshot(
+  resolvedVaultPath: string,
+  snapshot: WorldVaultSnapshot,
+): WorldVaultSnapshot {
+  const deltaPath = `${resolvedVaultPath}${VAULT_DELTA_SUFFIX}`;
+  if (!fs.existsSync(deltaPath)) return snapshot;
+  const raw = fs.readFileSync(deltaPath, 'utf8');
+  if (!raw) return snapshot;
+
+  const cardByNuid = new Map<string, CoreCardRecord>();
+  for (const c of snapshot.cards) {
+    if (c?.nuid) cardByNuid.set(c.nuid, c);
+  }
+  const links = [...snapshot.links];
+  let tick = snapshot.tick;
+
+  let pos = 0;
+  const len = raw.length;
+  while (pos < len) {
+    const nl = raw.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    const line = raw.slice(pos, end).trim();
+    pos = nl === -1 ? len : nl + 1;
+    if (!line) continue;
+    try {
+      const rec = JSON.parse(line) as {
+        op?: string;
+        card?: CoreCardRecord;
+        nuid?: string;
+        link?: CoreLinkRecord;
+        tick?: number;
+      };
+      if (rec.op === 'card' && rec.card?.nuid) {
+        cardByNuid.set(rec.card.nuid, rec.card);
+      } else if (rec.op === 'del' && rec.nuid) {
+        cardByNuid.delete(rec.nuid);
+      } else if (rec.op === 'link' && rec.link) {
+        links.push(rec.link);
+      } else if (rec.op === 'meta' && typeof rec.tick === 'number') {
+        tick = rec.tick;
+      }
+    } catch {
+      // ignore truncated trailing line on crash recovery
+    }
+  }
+
+  return {
+    ...snapshot,
+    tick,
+    cards: Array.from(cardByNuid.values()),
+    links,
+  };
 }
 
 function writeCompactWorldDirectAtomicSync(
@@ -3267,13 +3376,27 @@ export function saveWorldVaultToDisk(
       activeWhispers.push(w);
     }
   }
+  const resolved = path.resolve(filePath);
+  if (options?.incrementalDelta && fs.existsSync(resolved)) {
+    const deltaPath = `${resolved}${VAULT_DELTA_SUFFIX}`;
+    let deltaSize = 0;
+    try {
+      if (fs.existsSync(deltaPath)) deltaSize = fs.statSync(deltaPath).size;
+    } catch {
+      deltaSize = MAX_DELTA_FILE_BYTES;
+    }
+    if (deltaSize < MAX_DELTA_FILE_BYTES) {
+      appendVaultDeltaSync(resolved, options.incrementalDelta);
+      LAST_SAVED_VAULT_META.delete(resolved);
+      return;
+    }
+  }
   const hasCold = Boolean(options?.coldStreamer?.hasColdStubs());
   const useStreamingCompact =
     Boolean(options?.skipContentHash) ||
     hasCold ||
     world.cards.size > 500 ||
     world.links.length > 1000;
-  const resolved = path.resolve(filePath);
   if (useStreamingCompact) {
     writeCompactWorldDirectAtomicSync(
       filePath,
@@ -3282,6 +3405,7 @@ export function saveWorldVaultToDisk(
       dismissedWhisperIds,
       options?.coldStreamer,
     );
+    unlinkVaultDeltaIfExists(resolved);
     LAST_SAVED_VAULT_META.delete(resolved);
     return;
   }
@@ -3341,6 +3465,7 @@ export function saveWorldVaultToDisk(
     }
   }
   writeFileAtomicSync(filePath, JSON.stringify(snapshot, null, 2));
+  unlinkVaultDeltaIfExists(resolved);
   try {
     const stAfter = fs.statSync(resolved);
     setLastSavedVaultMeta(resolved, { hash: getNextHash(), size: stAfter.size, mtimeMs: stAfter.mtimeMs });
@@ -3563,7 +3688,8 @@ export function loadWorldVaultFromDisk(filePath: string): WorldVaultSnapshot | n
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) return null;
   try {
-    return streamParseWorldVaultSync(resolved);
+    const snap = streamParseWorldVaultSync(resolved);
+    return snap ? replayVaultDeltaOntoSnapshot(resolved, snap) : null;
   } catch {
     quarantineCorruptJsonSync(resolved);
     return null;

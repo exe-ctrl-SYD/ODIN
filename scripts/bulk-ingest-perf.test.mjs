@@ -646,3 +646,50 @@ test('PR1 #3: flush on close, switchWorkspace, stdin close, auto-batch idle, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('PR5_8 #1: intermediate bulk checkpoints append .delta.jsonl without rewriting base vault, replay on load, and compact on endBulkIngest', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr58-delta-'));
+  try {
+    // 1. Seed initial base vault
+    const session = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp = createOdinMcpServer(session);
+    await callTool(mcp, 1, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'src/base.ts',
+      contentMode: 'code',
+      prose: 'export function baseFn() { return 1; }\n',
+    });
+    const vaultPath = session.getWorkspacePaths().vaultPath;
+    const deltaPath = `${vaultPath}.delta.jsonl`;
+    assert.equal(fs.existsSync(vaultPath), true);
+    assert.equal(fs.existsSync(deltaPath), false);
+    const baseMtimeBefore = fs.statSync(vaultPath).mtimeMs;
+
+    // 2. Bulk ingest with chunkSize=20 over 35 files -> triggers intermediate delta checkpoint without rewriting base vault
+    session.beginBulkIngest({ chunkSize: 20 });
+    for (let i = 0; i < 35; i += 1) {
+      await callTool(mcp, 10 + i, 'odin_yggdrasil', {
+        action: 'ingest',
+        sourceTitle: `src/inc_${i}.ts`,
+        contentMode: 'code',
+        deferSave: true,
+        prose: `export function incFn${i}() { return ${i}; }\n`,
+      });
+    }
+    assert.equal(fs.existsSync(deltaPath), true, 'Intermediate checkpoint must write .delta.jsonl');
+    assert.equal(fs.statSync(vaultPath).mtimeMs, baseMtimeBefore, 'Base vault must NOT be rewritten during intermediate delta checkpoint');
+
+    // 3. loadWorldVaultFromDisk must replay base + delta losslessly
+    const replayed = loadWorldVaultFromDisk(vaultPath);
+    assert.ok(replayed.cards.some((c) => c.title === 'src/inc_0.ts' || c.fields?.file_path === 'src/inc_0.ts'));
+
+    // 4. endBulkIngest compacts delta into base vault and removes .delta.jsonl
+    session.endBulkIngest();
+    assert.equal(fs.existsSync(deltaPath), false, 'Full flush/compaction must remove .delta.jsonl');
+    const compacted = loadWorldVaultFromDisk(vaultPath);
+    assert.ok(compacted.cards.some((c) => c.title === 'src/inc_34.ts' || c.fields?.file_path === 'src/inc_34.ts'));
+    session.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
