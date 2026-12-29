@@ -372,6 +372,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   }
 
   let lastSemanticShadowEnabled: boolean | null = null;
+  let lastSemanticLexiconHydrated = false;
   let semanticIndexSeeded = false;
   let lastSemanticChangeIdx = 0;
 
@@ -421,6 +422,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (
       semanticIndexSeeded &&
       lastSemanticShadowEnabled === shadowEnabled &&
+      lastSemanticLexiconHydrated === lexiconHydrated &&
       !hasAnyRestrictedCard &&
       lastSemanticChangeIdx <= world.changes.length
     ) {
@@ -447,6 +449,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
     semanticIndex.clear();
     lastSemanticShadowEnabled = shadowEnabled;
+    lastSemanticLexiconHydrated = lexiconHydrated;
     const epistemicIndex = hasAnyRestrictedCard ? buildEpistemicWorldIndex(world) : undefined;
     for (const c of world.cards.values()) {
       if (
@@ -482,6 +485,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     wsPaths = nextPaths;
     activeWorkspaceId = wsPaths.id;
     lexiconHydrated = false;
+    lastSemanticLexiconHydrated = false;
     lastLexiconSaveHash = '';
     lastCortexSaveHash = '';
     semanticIndexSeeded = false;
@@ -550,6 +554,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     }
 
     lexiconHydrated = false;
+    lastSemanticLexiconHydrated = false;
 
     const world = engine.store.getWorld('default');
     const vault = fs.existsSync(wsPaths.vaultPath) ? loadWorldVaultFromDisk(wsPaths.vaultPath) : null;
@@ -1154,7 +1159,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getLexicon: () => ensureLexiconLoaded(),
     isLexiconLoaded: () => lexiconHydrated,
     getGeriFrekiIndex: () => {
-      if (lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled)) {
+      ensureLexiconLoaded();
+      if (
+        lastSemanticShadowEnabled !== Boolean(engine.store.getWorld('default').settings.shadowEnabled) ||
+        !lastSemanticLexiconHydrated
+      ) {
         reindexSemantics();
       }
       return semanticIndex;

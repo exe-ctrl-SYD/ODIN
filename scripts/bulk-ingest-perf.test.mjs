@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { resetDefaultYggdrasilLexicon } from '../packages/core/dist/index.js';
 import {
   indexRepositoryWithVor,
   loadWorldVaultFromDisk,
@@ -783,6 +784,170 @@ test('PR1 #4: 1,200 realistic-size (2-3 KB) source files page to Helheim cold st
     assert.ok(peakHeapMb < 92, `Expected peak heapUsed < 92 MB, got ${peakHeapMb.toFixed(1)} MB`);
     session.close();
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR4 #1: semantic_search loads saved lexicon before first search and preserves exact score across load, batch flush, and reopen', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-pr4-lex-'));
+  try {
+    const lexPath = path.join(tmpDir, 'odin-yggdrasil-lexicon.json');
+    fs.writeFileSync(
+      lexPath,
+      JSON.stringify({
+        version: 1,
+        synsets: [
+          {
+            id: 'vault_root.n.01',
+            lemma: 'vault_root',
+            pos: 'NOUN',
+            gloss: 'Synthetic root taxon for lexicon load-order verification',
+            sig: 'OBJ',
+            hypernymId: null,
+            hyponymIds: ['zephyrium.n.01', 'chronovault.n.01'],
+            meronymPartIds: [],
+            holonymIds: [],
+            synonyms: [],
+            antonyms: [],
+            inflections: [],
+            tags: ['temporal_anchor', 'zephyr_class', 'chronometry'],
+            contextCueTags: [],
+            status: 'canonical',
+            provenance: 'test',
+          },
+          {
+            id: 'zephyrium.n.01',
+            lemma: 'zephyrium',
+            pos: 'NOUN',
+            gloss: 'Synthetic query term',
+            sig: 'OBJ',
+            hypernymId: 'vault_root.n.01',
+            hyponymIds: [],
+            meronymPartIds: [],
+            holonymIds: [],
+            synonyms: ['chronovault'],
+            antonyms: [],
+            inflections: [],
+            tags: ['temporal_anchor', 'zephyr_class', 'chronometry'],
+            contextCueTags: [],
+            status: 'canonical',
+            provenance: 'test',
+          },
+          {
+            id: 'chronovault.n.01',
+            lemma: 'chronovault',
+            pos: 'NOUN',
+            gloss: 'Synthetic target term',
+            sig: 'OBJ',
+            hypernymId: 'vault_root.n.01',
+            hyponymIds: [],
+            meronymPartIds: [],
+            holonymIds: [],
+            synonyms: ['zephyrium'],
+            antonyms: [],
+            inflections: [],
+            tags: ['temporal_anchor', 'zephyr_class', 'chronometry'],
+            contextCueTags: [],
+            status: 'canonical',
+            provenance: 'test',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    // Seed workspace with one card containing "chronovault" (synonym of query "zephyrium")
+    resetDefaultYggdrasilLexicon();
+    const seedSession = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const seedMcp = createOdinMcpServer(seedSession);
+    const ingestRes = await callTool(seedMcp, 1, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'Archive Vault Alpha',
+      prose: 'The chronovault mechanism stores encrypted temporal checkpoints.',
+    });
+    assert.ok(ingestRes?.result && !ingestRes.result.isError);
+    // Compute baseline score with lexicon explicitly hydrated before search
+    seedSession.getLexicon();
+    seedSession.reindexSemantics();
+    const baselineRes = await callTool(seedMcp, 2, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'zephyrium',
+      topK: 5,
+    });
+    const baselinePayload = baselineRes.result.structuredContent;
+    assert.ok(baselinePayload.hits.length >= 1, 'Baseline semantic_search must find Archive Vault Alpha via saved synset');
+    const expectedScore = baselinePayload.hits[0].scoreMilli;
+    assert.ok(expectedScore > 0, `Expected positive scoreMilli, got ${expectedScore}`);
+    seedSession.close();
+
+    // 1. Fresh session: reset global lexicon to simulate a fresh process before opening session1
+    resetDefaultYggdrasilLexicon();
+    const session1 = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    assert.equal(session1.isLexiconLoaded(), false, 'Lexicon must start unloaded');
+    const mcp1 = createOdinMcpServer(session1);
+    const firstSearchRes = await callTool(mcp1, 3, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'zephyrium',
+      topK: 5,
+    });
+    const firstPayload = firstSearchRes.result.structuredContent;
+    assert.ok(firstPayload.hits.length >= 1, 'First semantic_search after load must find Archive Vault Alpha');
+    assert.equal(
+      firstPayload.hits[0].scoreMilli,
+      expectedScore,
+      'First semantic_search score after load must match lexicon-hydrated baseline',
+    );
+
+    // 2. After a deferred batch flush on a fresh session
+    session1.close();
+    resetDefaultYggdrasilLexicon();
+    const session2 = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp2 = createOdinMcpServer(session2);
+    session2.beginBulkIngest({ chunkSize: 10 });
+    await callTool(mcp2, 4, 'odin_yggdrasil', {
+      action: 'ingest',
+      sourceTitle: 'Secondary Relay',
+      prose: 'Auxiliary relay node.',
+    });
+    session2.endBulkIngest();
+    const postBatchRes = await callTool(mcp2, 5, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'zephyrium',
+      topK: 5,
+    });
+    const postBatchPayload = postBatchRes.result.structuredContent;
+    assert.ok(postBatchPayload.hits.length >= 1);
+    const postBatchScore = postBatchPayload.hits[0].scoreMilli;
+    assert.ok(postBatchScore > 0, `Expected positive scoreMilli after batch flush, got ${postBatchScore}`);
+    session2.getLexicon();
+    session2.reindexSemantics();
+    const reindexedBatchRes = await callTool(mcp2, 51, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'zephyrium',
+      topK: 5,
+    });
+    assert.equal(
+      postBatchScore,
+      reindexedBatchRes.result.structuredContent.hits[0].scoreMilli,
+      'Post-batch semantic_search score must match lexicon-hydrated reindex',
+    );
+    session2.close();
+
+    // 3. After reopening in a fresh process state
+    resetDefaultYggdrasilLexicon();
+    const session3 = createHeadlessOdinSession({ dataRootDir: tmpDir });
+    const mcp3 = createOdinMcpServer(session3);
+    const reopenRes = await callTool(mcp3, 6, 'odin_yggdrasil', {
+      action: 'semantic_search',
+      query: 'zephyrium',
+      topK: 5,
+    });
+    const reopenPayload = reopenRes.result.structuredContent;
+    assert.ok(reopenPayload.hits.length >= 1);
+    assert.equal(reopenPayload.hits[0].scoreMilli, postBatchScore);
+    session3.close();
+  } finally {
+    resetDefaultYggdrasilLexicon();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
