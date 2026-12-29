@@ -34,8 +34,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
-  readonly membersPreview?: string;
-  readonly bases?: readonly string[];
+  readonly membersPreview?: string; readonly bases?: readonly string[];
 }
 
 export interface AstImportRecord {

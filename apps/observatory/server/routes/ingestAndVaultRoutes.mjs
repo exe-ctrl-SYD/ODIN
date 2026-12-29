@@ -434,12 +434,8 @@ if (req.method === 'POST' && url.pathname === '/api/files/load') {
     };
     const world = rt.state.engine.store.getWorld('default');
 
-<<<<<<< HEAD
     for (let fileIdx = 0; fileIdx < batchFiles.length; fileIdx += 1) {
       const f = batchFiles[fileIdx];
-=======
-    for (const f of batchFiles) {
->>>>>>> abd530e (feat(observatory): lift 20-file cap on /api/files/load and batch vault saves)
       if (loadJob?.stopRequested) {
         loadStopped = true;
         break;
