@@ -552,7 +552,7 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   let awaitingTypedefBlock: ActiveCBlock | null = null;
 
   const emitSymbol = (sym: AstSymbolRecord): void => {
-    if (symbols.length >= MAX_C_SYMBOLS_PER_FILE) return;
+    if (!sym.name || typeof sym.name !== 'string' || symbols.length >= MAX_C_SYMBOLS_PER_FILE) return;
     symbols.push(sym);
   };
 
@@ -857,7 +857,7 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       const tdBlock = awaitingTypedefBlock;
       awaitingTypedefBlock = null;
       if (aliasMatch) {
-        const aliasName = aliasMatch[1];
+        const aliasName = aliasMatch[0];
         localExportSet.add(aliasName);
         emitSymbol({
           name: aliasName,

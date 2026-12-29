@@ -32,6 +32,7 @@ function buildKernelFixture(dir) {
 
 typedef unsigned long my_u64_t;
 typedef int (*my_cb_t)(int code);
+typedef struct { unsigned int val; } anon_cap_t;
 
 #endif
 `,
@@ -265,6 +266,7 @@ test('VorCKernel #1: Linux-idiom C/H extraction, #ifdef brace snapshot, ops vtab
     const typesMini = res.files.find((f) => f.relPath === 'include/linux/types_mini.h');
     assert.ok(typesMini.symbols.some((s) => s.name === 'my_u64_t' && s.kind === 'type'));
     assert.ok(typesMini.symbols.some((s) => s.name === 'my_cb_t' && s.kind === 'type'));
+    assert.ok(typesMini.symbols.some((s) => s.name === 'anon_cap_t' && s.kind === 'type'), 'single-line anonymous typedef struct (like capability.h:24) must preserve name');
 
     const core = res.files.find((f) => f.relPath === 'subsys/core.c');
     assert.ok(core, 'core.c should be indexed');
