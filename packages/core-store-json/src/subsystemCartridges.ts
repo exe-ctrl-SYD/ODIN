@@ -64,6 +64,7 @@ export interface CompileSubsystemCartridgeOptions {
   readonly subsystemId: string;
   readonly outDir: string;
   readonly includeRoots?: readonly string[];
+  readonly includeExcludedDirs?: readonly string[];
   readonly followIncludes?: boolean;
   readonly includeSearchPaths?: readonly string[];
   readonly sealedPaths?: readonly string[];
@@ -179,6 +180,9 @@ export function compileSubsystemCartridge(
     includeTests: options.includeTests !== false,
     ...(options.includeRoots && options.includeRoots.length > 0
       ? { includeRoots: options.includeRoots }
+      : {}),
+    ...(options.includeExcludedDirs && options.includeExcludedDirs.length > 0
+      ? { includeExcludedDirs: options.includeExcludedDirs }
       : {}),
     ...(options.followIncludes ? { followIncludes: true } : {}),
     ...(options.includeSearchPaths && options.includeSearchPaths.length > 0

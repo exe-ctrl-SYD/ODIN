@@ -455,3 +455,51 @@ EXPORT_SYMBOL(InitIndex);
   const outTr = runWithLocale('tr_TR.UTF-8');
   assert.equal(outC, outTr, 'C/H extraction JSON must be byte-identical across C and tr_TR.UTF-8 locales');
 });
+
+test('VorCKernel #5: skips C/H files in excluded folders during walk and --follow-includes unless overridden (sealed/secrets stay blocked)', () => {
+  const repo = makeTempDir('odin-vor-c-excludes-');
+  try {
+    writeFile(
+      path.join(repo, 'subsys/main.c'),
+      '#include "target/generated.h"\n#include "build/auto.h"\n#include "secrets/key.h"\nint subsys_main(void) { return target_helper() + build_helper(); }\n',
+    );
+    writeFile(path.join(repo, 'subsys/target/sub.c'), 'int sub_target_fn(void) { return 1; }\n');
+    writeFile(path.join(repo, 'subsys/build/sub.c'), 'int sub_build_fn(void) { return 2; }\n');
+    writeFile(path.join(repo, 'include/target/generated.h'), 'static inline int target_helper(void) { return 10; }\n');
+    writeFile(path.join(repo, 'include/build/auto.h'), 'static inline int build_helper(void) { return 20; }\n');
+    writeFile(path.join(repo, 'include/secrets/key.h'), 'static inline int secret_helper(void) { return 99; }\n');
+    writeFile(path.join(repo, 'ODIN-sealed/sealed.c'), 'int sealed_c_fn(void) { return 100; }\n');
+
+    const defaultRes = storePkg.indexRepositoryWithVor({
+      repoRoot: repo,
+      includeRoots: ['subsys'],
+      followIncludes: true,
+      includeSearchPaths: ['include'],
+      scope: 'subsys',
+    });
+    const defaultPaths = defaultRes.files.map((f) => f.relPath);
+    assert.deepEqual(defaultPaths, ['subsys/main.c'], 'Default walk + --follow-includes must skip target, build, and secrets headers');
+    assert.ok(defaultRes.skippedExcludedDirs.includes('include/target'));
+    assert.ok(defaultRes.skippedExcludedDirs.includes('include/build'));
+    assert.ok(!defaultRes.skippedExcludedDirs.some((d) => d.includes('secrets') || d.includes('ODIN-sealed')));
+
+    const overrideRes = storePkg.indexRepositoryWithVor({
+      repoRoot: repo,
+      includeRoots: ['subsys'],
+      includeExcludedDirs: ['target', 'build', 'secrets', 'ODIN-sealed'],
+      followIncludes: true,
+      includeSearchPaths: ['include'],
+      scope: 'subsys',
+    });
+    const overridePaths = overrideRes.files.map((f) => f.relPath);
+    assert.ok(overridePaths.includes('subsys/main.c'));
+    assert.ok(overridePaths.includes('subsys/target/sub.c'));
+    assert.ok(overridePaths.includes('subsys/build/sub.c'));
+    assert.ok(overridePaths.includes('include/target/generated.h'));
+    assert.ok(overridePaths.includes('include/build/auto.h'));
+    assert.ok(!overridePaths.includes('include/secrets/key.h'), 'secrets must remain blocked even with override');
+    assert.ok(!overridePaths.includes('ODIN-sealed/sealed.c'), 'ODIN-sealed must remain blocked even with override');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
