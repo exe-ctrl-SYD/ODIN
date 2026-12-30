@@ -20,6 +20,7 @@ import {
   compileSealShardedRom,
   type RomShardName,
 } from './cartridgeRomVault.js';
+import { createFileJournalSpillPort } from './odrerirBlobStore.js';
 import { writeFileAtomicWithRetry } from './organStateStore.js';
 import { analyzeCrossServiceSeams, toAsciiLower } from './vorCrossServiceSeams.js';
 import { indexRepositoryWithVor } from './vorIndexer.js';
@@ -739,6 +740,151 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
  * Compiles one repository subsystem into an independent seal-sharded binary ROM
  * cartridge plus a compact `cartridge-catalog.json` index for cold-by-default queries.
  */
+let catalogTmpSeq = 0;
+const CATALOG_WRITE_BATCH_BYTES = 64 * 1024;
+
+function assertCatalogPathNotSymlink(targetPath: string): void {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink path: ${path.basename(targetPath)}`);
+    }
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+function writeCatalogAllSync(fd: number, buf: Buffer): void {
+  let offset = 0;
+  while (offset < buf.byteLength) {
+    const written = fs.writeSync(fd, buf, offset, buf.byteLength - offset);
+    if (written <= 0) {
+      throw new Error('Short write while writing cartridge catalog JSON');
+    }
+    offset += written;
+  }
+}
+
+function writeCatalogJsonStreaming(
+  catalogPath: string,
+  catalogShell: SubsystemCartridgeCatalog,
+  symbolMap: Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>,
+): void {
+  const resolved = path.resolve(catalogPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  assertCatalogPathNotSymlink(resolved);
+
+  const shellJson = JSON.stringify(catalogShell, null, 2);
+  const marker = '\n  "symbols": {},\n';
+  const markerIdx = shellJson.lastIndexOf(marker);
+  if (markerIdx === -1) {
+    throw new Error(`Catalog shell missing expected symbols placeholder for ${resolved}`);
+  }
+  const prefix = shellJson.slice(0, markerIdx + 1);
+  const suffix = shellJson.slice(markerIdx + marker.length);
+
+  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++catalogTmpSeq}`;
+  let fd = -1;
+  const pending: string[] = [];
+  let pendingBytes = 0;
+  const flush = (): void => {
+    if (pending.length === 0) return;
+    const chunk = pending.length === 1 ? pending[0] : pending.join('');
+    pending.length = 0;
+    pendingBytes = 0;
+    writeCatalogAllSync(fd, Buffer.from(chunk, 'utf8'));
+  };
+  const pushStr = (s: string): void => {
+    pending.push(s);
+    pendingBytes += s.length;
+    if (pendingBytes >= CATALOG_WRITE_BATCH_BYTES) {
+      flush();
+    }
+  };
+
+  try {
+    fd = fs.openSync(tmpPath, 'wx');
+    assertCatalogPathNotSymlink(tmpPath);
+    pushStr(prefix);
+    if (symbolMap.size === 0) {
+      pushStr('  "symbols": {},\n');
+    } else {
+      pushStr('  "symbols": {\n');
+      const sortedKeys = Array.from(symbolMap.keys()).sort(compareCodeUnit);
+      for (let kIdx = 0; kIdx < sortedKeys.length; kIdx += 1) {
+        const key = sortedKeys[kIdx];
+        const raw = symbolMap.get(key)!;
+        symbolMap.delete(key);
+        const list = Array.isArray(raw) ? raw : null;
+        if (list && list.length > 1) {
+          list.sort((a, b) => {
+            const fc = compareCodeUnit(a.filePath, b.filePath);
+            if (fc !== 0) return fc;
+            return compareCodeUnit(a.nuid, b.nuid);
+          });
+        }
+        pushStr(`    ${JSON.stringify(key)}: [\n`);
+        const count = list ? list.length : 1;
+        for (let eIdx = 0; eIdx < count; eIdx += 1) {
+          const entry = list ? list[eIdx] : (raw as SubsystemCartridgeSymbolEntry);
+          const trailingComma = eIdx + 1 < count ? ',' : '';
+          pushStr(
+            `      {\n        "nuid": ${JSON.stringify(entry.nuid)},\n        "filePath": ${JSON.stringify(entry.filePath)},\n        "shard": ${JSON.stringify(entry.shard)}\n      }${trailingComma}\n`,
+          );
+        }
+        const keyComma = kIdx + 1 < sortedKeys.length ? ',' : '';
+        pushStr(`    ]${keyComma}\n`);
+      }
+      sortedKeys.length = 0;
+      pushStr('  },\n');
+    }
+    pushStr(suffix);
+    pushStr('\n');
+    flush();
+
+    fs.closeSync(fd);
+    fd = -1;
+
+    assertCatalogPathNotSymlink(tmpPath);
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        return;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+          try {
+            if (fs.existsSync(resolved)) {
+              assertCatalogPathNotSymlink(resolved);
+              fs.unlinkSync(resolved);
+            }
+          } catch {
+            // retry rename on next pass
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (fd !== -1) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // non-fatal close failure
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // non-fatal temp cleanup failure
+    }
+    throw err;
+  }
+}
+
 export function compileSubsystemCartridge(
   options: CompileSubsystemCartridgeOptions,
 ): SubsystemCartridgeBuildReport {
@@ -768,6 +914,87 @@ export function compileSubsystemCartridge(
     let rawCExternCallsOverflowed = false;
     let rawCExternCallsOverflowDrops = 0;
 
+    const CART_LINK_SPILL_MAX_BUFFERED = 1_024;
+    const CART_LINK_SPILL_HEAP_BYTES = 28 * 1024 * 1024;
+    const CART_LINK_SPILL_BATCH_LINES = 64;
+    type CompactRomLinkTuple = readonly [string, string, string];
+    const cartLinkBuffer: CompactRomLinkTuple[] = [];
+    const cartLinkSpillPendingLines: string[] = [];
+    let cartLinkSpillDir: string | null = null;
+    let cartLinkSpillPort: ReturnType<typeof createFileJournalSpillPort> | null = null;
+
+    const flushCartLinkSpillPending = (): void => {
+      if (!cartLinkSpillPort || cartLinkSpillPendingLines.length === 0) return;
+      cartLinkSpillPort.appendLines(cartLinkSpillPendingLines);
+      cartLinkSpillPendingLines.length = 0;
+    };
+    const recordCartLink = (link: CoreLinkRecord): void => {
+      const tuple: CompactRomLinkTuple = [link.sourceNuid, link.targetNuid, link.relationshipType];
+      if (cartLinkSpillPort) {
+        cartLinkSpillPendingLines.push(`${JSON.stringify(tuple)}\n`);
+        if (cartLinkSpillPendingLines.length >= CART_LINK_SPILL_BATCH_LINES) {
+          flushCartLinkSpillPending();
+        }
+        return;
+      }
+      cartLinkBuffer.push(tuple);
+      if (
+        cartLinkBuffer.length >= CART_LINK_SPILL_MAX_BUFFERED ||
+        process.memoryUsage().heapUsed >= CART_LINK_SPILL_HEAP_BYTES
+      ) {
+        cartLinkSpillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-vor-link-spill-'));
+        cartLinkSpillPort = createFileJournalSpillPort(path.join(cartLinkSpillDir, 'cart-links.jsonl'), {
+          writable: true,
+        });
+        for (let k = 0; k < cartLinkBuffer.length; k += 1) {
+          cartLinkSpillPendingLines.push(`${JSON.stringify(cartLinkBuffer[k])}\n`);
+          if (cartLinkSpillPendingLines.length >= CART_LINK_SPILL_BATCH_LINES) {
+            flushCartLinkSpillPending();
+          }
+        }
+        flushCartLinkSpillPending();
+        cartLinkBuffer.length = 0;
+      }
+    };
+    const streamCartLinks = (
+      visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
+    ): void => {
+      flushCartLinkSpillPending();
+      if (cartLinkSpillPort) {
+        cartLinkSpillPort.forEachLine((line) => {
+          const tuple = JSON.parse(line) as CompactRomLinkTuple;
+          visitor({
+            sourceNuid: tuple[0],
+            targetNuid: tuple[1],
+            relationshipType: tuple[2],
+          });
+        });
+        return;
+      }
+      for (let i = 0; i < cartLinkBuffer.length; i += 1) {
+        const tuple = cartLinkBuffer[i];
+        visitor({
+          sourceNuid: tuple[0],
+          targetNuid: tuple[1],
+          relationshipType: tuple[2],
+        });
+      }
+    };
+    const cleanupCartLinkSpill = (): void => {
+      cartLinkBuffer.length = 0;
+      cartLinkSpillPendingLines.length = 0;
+      if (cartLinkSpillDir) {
+        try {
+          fs.rmSync(cartLinkSpillDir, { recursive: true, force: true });
+        } catch {
+          // non-fatal temp spill cleanup failure
+        }
+        cartLinkSpillDir = null;
+      }
+      cartLinkSpillPort = null;
+    };
+
+    try {
     const vorRes = indexRepositoryWithVor({
       repoRoot,
       scope,
@@ -776,6 +1003,8 @@ export function compileSubsystemCartridge(
       skipEngine: true,
       skipArena: true,
       skipFilesSummary: true,
+      skipLinksArray: true,
+      onLink: recordCartLink,
       onFileSummary(file) {
         if (file.symbolsTruncated) {
           truncatedSymbolsByPath.set(normalizeRelPath(file.relPath), {
@@ -818,10 +1047,28 @@ export function compileSubsystemCartridge(
     });
 
     const liveCards = vorRes.cards as CoreCardRecord[];
-    const seamReport = analyzeCrossServiceSeams(
-      { cards: liveCards, links: vorRes.links },
-      { includeTests: false },
-    );
+    const kconfigSet = new Set<string>();
+    const syscallSet = new Set<string>();
+    const uapiSet = new Set<string>();
+    const opsSet = new Set<string>();
+    {
+      const seamReport = analyzeCrossServiceSeams(
+        { cards: liveCards },
+        { includeTests: false },
+      );
+      for (const b of seamReport.sharedKconfigSymbols) {
+        kconfigSet.add(b.name);
+      }
+      for (const sc of seamReport.exposedSyscalls) {
+        syscallSet.add(sc.value);
+      }
+      for (const u of seamReport.exposedUapiEndpoints) {
+        uapiSet.add(u.value);
+      }
+      for (const op of seamReport.registeredOpsTables) {
+        opsSet.add(op.value);
+      }
+    }
 
     for (const card of liveCards) {
       if (card.boundary?.state === 'sealed') continue;
@@ -859,25 +1106,14 @@ export function compileSubsystemCartridge(
     rawCExternCalls.clear();
     localDefinedCSymbols.clear();
 
-    const kconfigSet = new Set<string>();
-    for (const b of seamReport.sharedKconfigSymbols) {
-      kconfigSet.add(b.name);
-    }
-    const syscallSet = new Set<string>();
-    for (const sc of seamReport.exposedSyscalls) {
-      syscallSet.add(sc.value);
-    }
-    const uapiSet = new Set<string>();
-    for (const u of seamReport.exposedUapiEndpoints) {
-      uapiSet.add(u.value);
-    }
-    const opsSet = new Set<string>();
-    for (const op of seamReport.registeredOpsTables) {
-      opsSet.add(op.value);
-    }
+    const { shardCounts, shardBytes } = compileSealShardedRom(romDir, liveCards, [], {
+      forEachLink: streamCartLinks,
+      omitReportArrays: true,
+    });
+    cleanupCartLinkSpill();
 
     const files: SubsystemCartridgeFileEntry[] = [];
-    const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry[]>();
+    const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>();
     let truncatedSymbolFilesCount = 0;
     let nonSealedSymbolsKept = 0;
     let nonSealedDroppedSymbols = 0;
@@ -936,12 +1172,15 @@ export function compileSubsystemCartridge(
         }
         const symName = String(card.fields?.symbol_name ?? '').trim();
         if (!symName) continue;
-        let list = symbolMap.get(symName);
-        if (!list) {
-          list = [];
-          symbolMap.set(symName, list);
+        const entry: SubsystemCartridgeSymbolEntry = { nuid: card.nuid, filePath, shard };
+        const existingSym = symbolMap.get(symName);
+        if (!existingSym) {
+          symbolMap.set(symName, entry);
+        } else if (Array.isArray(existingSym)) {
+          existingSym.push(entry);
+        } else {
+          symbolMap.set(symName, [existingSym, entry]);
         }
-        list.push({ nuid: card.nuid, filePath, shard });
       }
     }
     truncatedSymbolsByPath.clear();
@@ -952,20 +1191,13 @@ export function compileSubsystemCartridge(
       return compareCodeUnit(a.nuid, b.nuid);
     });
 
-    const sortedSymbolsObj: Record<string, SubsystemCartridgeSymbolEntry[]> = {};
-    for (const key of Array.from(symbolMap.keys()).sort(compareCodeUnit)) {
-      const entries = symbolMap.get(key)!;
-      entries.sort((a, b) => {
-        const fc = compareCodeUnit(a.filePath, b.filePath);
-        if (fc !== 0) return fc;
-        return compareCodeUnit(a.nuid, b.nuid);
-      });
-      sortedSymbolsObj[key] = entries;
-    }
-
-    const romReport = compileSealShardedRom(romDir, liveCards, vorRes.links);
     const cardCount = liveCards.length;
-    const linkCount = vorRes.links.length;
+    const linkCount = vorRes.linkCount;
+    const vorFileCount = vorRes.fileCount;
+    const vorSymbolCount = vorRes.symbolCount;
+    const vorIncludeRoots = [...vorRes.includeRoots];
+    const vorTruncatedByCap = vorRes.truncatedByCap;
+    const vorTruncatedSeamFilesCount = vorRes.truncatedSeamFilesCount ?? 0;
     liveCards.length = 0;
     (vorRes.cards as CoreCardRecord[]).length = 0;
     (vorRes.links as CoreLinkRecord[]).length = 0;
@@ -973,67 +1205,78 @@ export function compileSubsystemCartridge(
     const exportedKsyms = Array.from(exportedKsymSet).sort(compareCodeUnit);
     const consumedKsyms = Array.from(consumedKsymSet).sort(compareCodeUnit);
     const kconfigSymbols = Array.from(kconfigSet).sort(compareCodeUnit);
+    const exportedKsymsCount = exportedKsyms.length;
+    const kconfigCount = kconfigSymbols.length;
     const symbolsTruncated = truncatedSymbolFilesCount > 0;
     const symbolsKept = nonSealedSymbolsKept;
     const symbolsSeen = nonSealedSymbolsKept + nonSealedDroppedSymbols;
     const consumedKsymsKept = consumedKsyms.length;
-    const seamsTruncated = truncatedSeamFilesCount > 0 || (vorRes.truncatedSeamFilesCount ?? 0) > 0;
+    const seamsTruncated = truncatedSeamFilesCount > 0 || vorTruncatedSeamFilesCount > 0;
     const seamsKept = nonSealedSeamsKept;
     const seamsSeen = nonSealedSeamsSeen;
     const indexStatus: 'INDEXED' | 'TRUNCATED' =
-      symbolsTruncated || consumedKsymsTruncated || seamsTruncated || vorRes.truncatedByCap
+      symbolsTruncated || consumedKsymsTruncated || seamsTruncated || vorTruncatedByCap
         ? 'TRUNCATED'
         : 'INDEXED';
 
-    const catalog: SubsystemCartridgeCatalog = {
-      version: 1,
-      subsystemId,
-      scope,
-      includeRoots: [...vorRes.includeRoots],
-      fileCount: vorRes.fileCount,
-      symbolCount: vorRes.symbolCount,
-      cardCount,
-      linkCount,
-      shardCounts: romReport.shardCounts,
-      shardBytes: romReport.shardBytes,
-      exportedKsyms,
-      consumedKsyms,
-      kconfigSymbols,
-      syscalls: Array.from(syscallSet).sort(compareCodeUnit),
-      uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
-      opsTables: Array.from(opsSet).sort(compareCodeUnit),
-      files,
-      symbols: sortedSymbolsObj,
-      indexStatus,
-      symbolsTruncated,
-      truncatedSymbolFilesCount,
-      symbolsKept,
-      symbolsSeen,
-      consumedKsymsTruncated,
-      consumedKsymsKept,
-      consumedKsymsSeen,
-      seamsTruncated,
-      truncatedSeamFilesCount,
-      seamsKept,
-      seamsSeen,
-    };
-
     const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
-    writeFileAtomicWithRetry(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+    {
+      const catalogShell: SubsystemCartridgeCatalog = {
+        version: 1,
+        subsystemId,
+        scope,
+        includeRoots: vorIncludeRoots,
+        fileCount: vorFileCount,
+        symbolCount: vorSymbolCount,
+        cardCount,
+        linkCount,
+        shardCounts,
+        shardBytes,
+        exportedKsyms,
+        consumedKsyms,
+        kconfigSymbols,
+        syscalls: Array.from(syscallSet).sort(compareCodeUnit),
+        uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
+        opsTables: Array.from(opsSet).sort(compareCodeUnit),
+        files,
+        symbols: {},
+        indexStatus,
+        symbolsTruncated,
+        truncatedSymbolFilesCount,
+        symbolsKept,
+        symbolsSeen,
+        consumedKsymsTruncated,
+        consumedKsymsKept,
+        consumedKsymsSeen,
+        seamsTruncated,
+        truncatedSeamFilesCount,
+        seamsKept,
+        seamsSeen,
+      };
+      writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
+    }
+    files.length = 0;
+    symbolMap.clear();
+    exportedKsymSet.clear();
+    consumedKsymSet.clear();
+    kconfigSet.clear();
+    syscallSet.clear();
+    uapiSet.clear();
+    opsSet.clear();
 
     return {
       ok: true,
       subsystemId,
       romDir,
       catalogPath,
-      fileCount: catalog.fileCount,
-      symbolCount: catalog.symbolCount,
+      fileCount: vorFileCount,
+      symbolCount: vorSymbolCount,
       cardCount,
       linkCount,
-      shardCounts: romReport.shardCounts,
-      shardBytes: romReport.shardBytes,
-      exportedKsymsCount: exportedKsyms.length,
-      kconfigCount: kconfigSymbols.length,
+      shardCounts,
+      shardBytes,
+      exportedKsymsCount,
+      kconfigCount,
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
       indexStatus,
       symbolsTruncated,
@@ -1048,6 +1291,9 @@ export function compileSubsystemCartridge(
       seamsKept,
       seamsSeen,
     };
+    } finally {
+      cleanupCartLinkSpill();
+    }
   } catch (err) {
     if (!romDirExisted && fs.existsSync(romDir)) {
       try {

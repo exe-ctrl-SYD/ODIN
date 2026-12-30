@@ -118,7 +118,12 @@ function cardHasTbd(card: CoreCardRecord): boolean {
 export function buildCausalChunks(
   cards: readonly CoreCardRecord[],
   links: readonly CoreLinkRecord[],
-  options: { readonly chunkSize?: number } = {},
+  options: {
+    readonly chunkSize?: number;
+    readonly forEachLink?: (
+      visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
+    ) => void;
+  } = {},
 ): CausalChunkBuildResult {
   const chunkSize = Math.max(1, Math.trunc(options.chunkSize ?? 32));
   const byShard: Record<RomShardName, CoreCardRecord[]> = {
@@ -148,14 +153,19 @@ export function buildCausalChunks(
       }
     }
   }
+  byShard.public.length = 0;
+  byShard.guild.length = 0;
+  byShard.secret.length = 0;
 
   // Strictly sorted-pair k1 < k2 crossings
   const crossingMap = new Map<string, { k1: string; k2: string; count: number; rels: Set<string> }>();
   const crossingNeighbors = new Map<string, Set<string>>();
-  for (const l of links) {
+  const visitLink = (
+    l: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>,
+  ): void => {
     const ca = chunkIdByNuid.get(l.sourceNuid);
     const cb = chunkIdByNuid.get(l.targetNuid);
-    if (!ca || !cb || ca === cb) continue;
+    if (!ca || !cb || ca === cb) return;
     const [k1, k2] = compareCodeUnit(ca, cb) < 0 ? [ca, cb] : [cb, ca];
     const pairKey = `${k1}|${k2}`;
     let entry = crossingMap.get(pairKey);
@@ -179,6 +189,13 @@ export function buildCausalChunks(
       crossingNeighbors.set(k2, nb2);
     }
     nb2.add(k1);
+  };
+  if (options.forEachLink) {
+    options.forEachLink(visitLink);
+  } else {
+    for (const l of links) {
+      visitLink(l);
+    }
   }
 
   const crossings: CausalChunkCrossing[] = Array.from(crossingMap.entries())
@@ -191,6 +208,7 @@ export function buildCausalChunks(
       sampleRelTypes: Array.from(e.rels).sort(compareCodeUnit),
       crossingHeatMilli: Math.min(1000, e.count * 200),
     }));
+  crossingMap.clear();
 
   const beacons: Lod2Beacon[] = [];
   for (const chunkId of Array.from(chunks.keys()).sort(compareCodeUnit)) {
@@ -221,8 +239,23 @@ export function buildCausalChunks(
       heatMilli: Math.min(1000, 100 + nbIds.length * 80 + totalTbdCount * 50),
     });
   }
+  crossingNeighbors.clear();
 
   return { chunks, chunkIdByNuid, shardByChunkId, crossings, beacons };
+}
+
+let shardTmpSeq = 0;
+const SHARD_WRITE_BATCH_BYTES = 64 * 1024;
+
+function writeAllSync(fd: number, buf: Buffer): void {
+  let offset = 0;
+  while (offset < buf.byteLength) {
+    const written = fs.writeSync(fd, buf, offset, buf.byteLength - offset);
+    if (written <= 0) {
+      throw new Error('Short write while writing ROM shard file');
+    }
+    offset += written;
+  }
 }
 
 function writeShardBinaryFile(
@@ -230,38 +263,126 @@ function writeShardBinaryFile(
   shard: RomShardName,
   chunkEntries: ReadonlyArray<{ chunkId: string; cards: readonly CoreCardRecord[] }>,
 ): { recordCount: number; totalBytes: number } {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++shardTmpSeq}`;
   const indexEntries: RomRecordIndexEntry[] = [];
-  const bodyChunks: Buffer[] = [];
   let cursor = ROM_HEADER_BYTES;
+  let indexByteLen = 0;
+  let fd = -1;
+  const pending: Buffer[] = [];
+  let pendingBytes = 0;
 
-  for (const { chunkId, cards } of chunkEntries) {
-    for (const card of cards) {
-      const payload = Buffer.from(JSON.stringify(card), 'utf8');
-      const lenPrefix = Buffer.allocUnsafe(4);
-      lenPrefix.writeUInt32LE(payload.byteLength, 0);
-      bodyChunks.push(lenPrefix, payload);
-      indexEntries.push({
-        nuid: card.nuid,
-        chunkId,
-        offset: cursor + 4,
-        byteLen: payload.byteLength,
-      });
-      cursor += 4 + payload.byteLength;
+  const flushPending = (): void => {
+    if (pending.length === 0) return;
+    if (pending.length === 1) {
+      writeAllSync(fd, pending[0]);
+    } else {
+      writeAllSync(fd, Buffer.concat(pending, pendingBytes));
     }
+    pending.length = 0;
+    pendingBytes = 0;
+  };
+  const queueBuf = (buf: Buffer): void => {
+    pending.push(buf);
+    pendingBytes += buf.byteLength;
+    if (pendingBytes >= SHARD_WRITE_BATCH_BYTES) {
+      flushPending();
+    }
+  };
+
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    writeAllSync(fd, Buffer.alloc(ROM_HEADER_BYTES));
+
+    for (const { chunkId, cards } of chunkEntries) {
+      for (const card of cards) {
+        const payload = Buffer.from(JSON.stringify(card), 'utf8');
+        const lenPrefix = Buffer.allocUnsafe(4);
+        lenPrefix.writeUInt32LE(payload.byteLength, 0);
+        queueBuf(lenPrefix);
+        queueBuf(payload);
+        indexEntries.push({
+          nuid: card.nuid,
+          chunkId,
+          offset: cursor + 4,
+          byteLen: payload.byteLength,
+        });
+        cursor += 4 + payload.byteLength;
+      }
+    }
+
+    const indexOffset = cursor;
+    const openBracket = Buffer.from('[', 'utf8');
+    queueBuf(openBracket);
+    indexByteLen += openBracket.byteLength;
+    const commaBuf = Buffer.from(',', 'utf8');
+    for (let i = 0; i < indexEntries.length; i += 1) {
+      if (i > 0) {
+        queueBuf(commaBuf);
+        indexByteLen += commaBuf.byteLength;
+      }
+      const entryBuf = Buffer.from(JSON.stringify(indexEntries[i]), 'utf8');
+      queueBuf(entryBuf);
+      indexByteLen += entryBuf.byteLength;
+    }
+    const closeBracket = Buffer.from(']', 'utf8');
+    queueBuf(closeBracket);
+    indexByteLen += closeBracket.byteLength;
+    flushPending();
+
+    const header = Buffer.alloc(ROM_HEADER_BYTES);
+    header.write(ROM_MAGIC, 0, 8, 'ascii');
+    header.writeUInt32LE(ROM_VERSION, 8);
+    header.writeUInt32LE(SHARD_CODE[shard], 12);
+    header.writeUInt32LE(indexEntries.length, 16);
+    header.writeUInt32LE(indexOffset, 20);
+    fs.writeSync(fd, header, 0, ROM_HEADER_BYTES, 0);
+
+    fs.closeSync(fd);
+    fd = -1;
+
+    const maxAttempts = 4;
+    let renamed = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        renamed = true;
+        break;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+          try {
+            if (fs.existsSync(resolved)) {
+              fs.unlinkSync(resolved);
+            }
+          } catch {
+            // retry rename on next pass
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!renamed) {
+      throw new Error(`Failed to replace ROM shard file: ${resolved}`);
+    }
+    return { recordCount: indexEntries.length, totalBytes: indexOffset + indexByteLen };
+  } catch (err) {
+    if (fd !== -1) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // non-fatal close failure
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // non-fatal temp cleanup failure
+    }
+    throw err;
   }
-
-  const indexOffset = cursor;
-  const indexBuf = Buffer.from(JSON.stringify(indexEntries), 'utf8');
-  const header = Buffer.alloc(ROM_HEADER_BYTES);
-  header.write(ROM_MAGIC, 0, 8, 'ascii');
-  header.writeUInt32LE(ROM_VERSION, 8);
-  header.writeUInt32LE(SHARD_CODE[shard], 12);
-  header.writeUInt32LE(indexEntries.length, 16);
-  header.writeUInt32LE(indexOffset, 20);
-
-  const combined = Buffer.concat([header, ...bodyChunks, indexBuf]);
-  writeFileAtomicWithRetry(filePath, combined);
-  return { recordCount: indexEntries.length, totalBytes: combined.byteLength };
 }
 
 interface ShardManifestFile {
@@ -280,11 +401,19 @@ export function compileSealShardedRom(
   romDir: string,
   cards: readonly CoreCardRecord[],
   links: readonly CoreLinkRecord[] = [],
-  options: { readonly chunkSize?: number } = {},
+  options: {
+    readonly chunkSize?: number;
+    readonly omitReportArrays?: boolean;
+    readonly forEachLink?: (
+      visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
+    ) => void;
+  } = {},
 ): RomCompileReport {
   const resolvedDir = path.resolve(romDir);
   fs.mkdirSync(resolvedDir, { recursive: true });
   const built = buildCausalChunks(cards, links, options);
+  const chunkCount = built.chunks.size;
+  built.chunkIdByNuid.clear();
 
   const shardChunkLists: Record<RomShardName, Array<{ chunkId: string; cards: CoreCardRecord[] }>> = {
     public: [],
@@ -307,8 +436,15 @@ export function compileSealShardedRom(
     );
     shardCounts[shard] = written.recordCount;
     shardBytes[shard] = written.totalBytes;
+    for (const item of shardChunkLists[shard]) {
+      built.chunks.delete(item.chunkId);
+    }
     shardChunkLists[shard].length = 0;
   }
+  built.chunks.clear();
+
+  const crossingCount = built.crossings.length;
+  const beaconCount = built.beacons.length;
 
   const beaconsByShard: Record<RomShardName, Lod2Beacon[]> = {
     public: [],
@@ -332,6 +468,7 @@ export function compileSealShardedRom(
     const targetShard = rankShard(s1) >= rankShard(s2) ? s1 : s2;
     crossingsByShard[targetShard].push(c);
   }
+  built.shardByChunkId.clear();
 
   const manifest: ShardManifestFile = {
     version: 1,
@@ -342,15 +479,26 @@ export function compileSealShardedRom(
   };
   writeFileAtomicWithRetry(path.join(resolvedDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
 
+  if (options.omitReportArrays) {
+    beaconsByShard.public.length = 0;
+    beaconsByShard.guild.length = 0;
+    beaconsByShard.secret.length = 0;
+    crossingsByShard.public.length = 0;
+    crossingsByShard.guild.length = 0;
+    crossingsByShard.secret.length = 0;
+    built.beacons.length = 0;
+    built.crossings.length = 0;
+  }
+
   return {
     romDir: resolvedDir,
     shardCounts,
     shardBytes,
-    chunkCount: built.chunks.size,
-    crossingCount: built.crossings.length,
-    beaconCount: built.beacons.length,
-    crossings: built.crossings,
-    beacons: built.beacons,
+    chunkCount,
+    crossingCount,
+    beaconCount,
+    crossings: options.omitReportArrays ? [] : built.crossings,
+    beacons: options.omitReportArrays ? [] : built.beacons,
   };
 }
 
