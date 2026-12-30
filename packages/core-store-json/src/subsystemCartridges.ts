@@ -1,7 +1,9 @@
 // @target: /packages/core-store-json/src/subsystemCartridges.ts [new file] | @lang: typescript | @theory: Cold-by-Default Multi-Subsystem Cartridges & Demand-Paged ROM Working Sets
 // @intent: Compile independent repository subsystems into seal-sharded Urðarbrunnr ROM cartridges with compact JSON catalogs, enabling 0-RAM cold discovery, cross-cartridge boundary analysis (ksym/Kconfig/shared headers), pread symbol/file lookup with Heimdall shard isolation, and bounded RAM hydrate/evict cycles under the 96 MB heap profile.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   compareCodeUnit,
@@ -23,8 +25,30 @@ import { analyzeCrossServiceSeams, toAsciiLower } from './vorCrossServiceSeams.j
 import { indexRepositoryWithVor } from './vorIndexer.js';
 
 export const SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME = 'cartridge-catalog.json';
+export const SHELF_L0_INDEX_FILENAME = 'l0-routing.bin';
+export const SHELF_L0_MAGIC = 'ODL0IDX1';
+export const SHELF_L0_VERSION = 1;
+export const SHELF_L0_HEADER_BYTES = 32; // [8B magic][4B version][4B flags][8B metaOffset][8B metaLength]
+const DEFAULT_L0_BLOCK_TARGET_BYTES = 16_384;
+const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
+const L0_RUN_READ_CHUNK_BYTES = 16_384;
 const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_UNRESOLVED_CALL_KSYMS = 256;
+
+const SHARD_TO_CODE: Readonly<Record<RomShardName, number>> = {
+  public: 0,
+  guild: 1,
+  secret: 2,
+};
+const CODE_TO_SHARD: readonly RomShardName[] = ['public', 'guild', 'secret'];
+
+export type ShelfL0IndexStatus = 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+export type ShelfL0AnswerLabel =
+  | 'Lid-exact'
+  | 'Lid-routed, Box-confirmed'
+  | 'Lid-only (unconfirmed)'
+  | 'STALE'
+  | 'UNINDEXED';
 
 export interface SubsystemCartridgeFileEntry {
   readonly filePath: string;
@@ -57,6 +81,10 @@ export interface SubsystemCartridgeCatalog {
   readonly opsTables: readonly string[];
   readonly files: readonly SubsystemCartridgeFileEntry[];
   readonly symbols: Readonly<Record<string, readonly SubsystemCartridgeSymbolEntry[]>>;
+  readonly indexStatus?: ShelfL0IndexStatus;
+  readonly symbolsTruncated?: boolean;
+  readonly truncatedSymbolFilesCount?: number;
+  readonly consumedKsymsTruncated?: boolean;
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -473,6 +501,858 @@ export function compileSubsystemCartridge(
   }
 }
 
+export interface ShelfL0CartridgeMeta {
+  readonly subsystemId: string;
+  readonly scope: string;
+  readonly fileCount: number;
+  readonly symbolCount: number;
+  readonly cardCount: number;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly symbolsTruncated: boolean;
+  readonly consumedKsymsTruncated: boolean;
+  readonly truncatedSymbolFilesCount: number;
+  readonly catalogSize: number;
+}
+
+export type ShelfL0FenceEntry = readonly [firstKey: string, offset: number, byteLen: number];
+
+export interface ShelfL0Meta {
+  readonly version: 1;
+  readonly blockTargetBytes: number;
+  readonly fingerprint: string;
+  readonly cartridges: readonly ShelfL0CartridgeMeta[];
+  readonly symbolKeyCount: number;
+  readonly symbolEntryCount: number;
+  readonly fileKeyCount: number;
+  readonly fileEntryCount: number;
+  readonly nuidEntryCount: number;
+  readonly symbolFences: readonly ShelfL0FenceEntry[];
+  readonly fileFences: readonly ShelfL0FenceEntry[];
+  readonly nuidFences: readonly ShelfL0FenceEntry[];
+}
+
+export interface BuildShelfL0IndexOptions {
+  readonly outPath?: string;
+  readonly blockTargetBytes?: number;
+  readonly maxRunEntries?: number;
+}
+
+export interface ShelfL0BuildReport {
+  readonly ok: true;
+  readonly indexPath: string;
+  readonly cartridgeCount: number;
+  readonly symbolKeyCount: number;
+  readonly symbolEntryCount: number;
+  readonly fileKeyCount: number;
+  readonly fileEntryCount: number;
+  readonly nuidEntryCount: number;
+  readonly metaBytes: number;
+  readonly fileBytes: number;
+  readonly spilledRunCount: number;
+  readonly fingerprint: string;
+}
+
+export interface ShelfL0RouteEntry {
+  readonly subsystemId: string;
+  readonly nuid: string;
+  readonly filePath: string;
+  readonly shard: RomShardName;
+}
+
+export interface ShelfL0RouteResult {
+  readonly usedL0Index: boolean;
+  readonly entries: readonly ShelfL0RouteEntry[];
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly truncatedCartridges: readonly string[];
+  readonly canAssertAbsent: boolean;
+  readonly answerLabel: ShelfL0AnswerLabel;
+}
+
+export interface SubsystemCartridgeLookupOptions {
+  readonly role?: ObserverRole;
+  readonly subsystemIds?: readonly string[];
+  readonly autoMount?: boolean;
+  readonly useL0Index?: boolean;
+}
+
+export interface SubsystemCartridgeLookupResult {
+  readonly hits: readonly SubsystemCartridgeLookupHit[];
+  readonly usedL0Index: boolean;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly answerLabel: ShelfL0AnswerLabel;
+  readonly canAssertAbsent: boolean;
+  readonly truncatedCartridges: readonly string[];
+  readonly openedCartridges: readonly string[];
+  readonly catalogsLoaded: number;
+}
+
+export interface SubsystemCartridgeShelfOptions {
+  readonly l0IndexPath?: string;
+  readonly autoBuildL0Index?: boolean;
+}
+
+export interface SubsystemCartridgeShelfStats {
+  readonly catalogLoads: number;
+  readonly romOpens: number;
+  readonly l0BlockReads: number;
+  readonly l0MetaBytes: number;
+  readonly l0IndexActive: boolean;
+}
+
+type L0SymOrFileTuple = readonly [
+  key: string,
+  subIdx: number,
+  shardCode: number,
+  nuid: string,
+  filePath: string,
+];
+type L0NuidTuple = readonly [nuid: string, subIdx: number, shardCode: number, filePath: string];
+
+function compareSymOrFileTuple(a: L0SymOrFileTuple, b: L0SymOrFileTuple): number {
+  return (
+    compareCodeUnit(a[0], b[0]) ||
+    a[1] - b[1] ||
+    compareCodeUnit(a[4], b[4]) ||
+    compareCodeUnit(a[3], b[3]) ||
+    a[2] - b[2]
+  );
+}
+
+function compareNuidTuple(a: L0NuidTuple, b: L0NuidTuple): number {
+  return (
+    compareCodeUnit(a[0], b[0]) ||
+    a[1] - b[1] ||
+    compareCodeUnit(a[3], b[3]) ||
+    a[2] - b[2]
+  );
+}
+
+class L0RunLineReader<T> {
+  private readonly fd: number;
+  private readonly chunk = Buffer.allocUnsafe(L0_RUN_READ_CHUNK_BYTES);
+  private leftover: Buffer = Buffer.alloc(0);
+  private pos = 0;
+  private eof = false;
+  private closed = false;
+
+  public constructor(runPath: string) {
+    this.fd = fs.openSync(runPath, 'r');
+  }
+
+  public next(): T | null {
+    while (!this.closed) {
+      const nl = this.leftover.indexOf(10);
+      if (nl !== -1) {
+        const line = this.leftover.toString('utf8', 0, nl);
+        this.leftover = this.leftover.subarray(nl + 1);
+        if (line.length > 0) {
+          return JSON.parse(line) as T;
+        }
+        continue;
+      }
+      if (this.eof) {
+        if (this.leftover.length > 0) {
+          const tail = this.leftover.toString('utf8');
+          this.leftover = Buffer.alloc(0);
+          return tail.length > 0 ? (JSON.parse(tail) as T) : null;
+        }
+        return null;
+      }
+      const bytesRead = fs.readSync(this.fd, this.chunk, 0, this.chunk.length, this.pos);
+      if (bytesRead <= 0) {
+        this.eof = true;
+        continue;
+      }
+      this.pos += bytesRead;
+      const piece = Buffer.from(this.chunk.subarray(0, bytesRead));
+      this.leftover = this.leftover.length === 0 ? piece : Buffer.concat([this.leftover, piece]);
+    }
+    return null;
+  }
+
+  public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      fs.closeSync(this.fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+class L0RunCollector<T> {
+  private readonly maxRunEntries: number;
+  private readonly tempDir: string;
+  private readonly prefix: string;
+  private readonly compare: (a: T, b: T) => number;
+  private buffer: T[] = [];
+  private readonly runPaths: string[] = [];
+
+  public constructor(
+    maxRunEntries: number,
+    tempDir: string,
+    prefix: string,
+    compare: (a: T, b: T) => number,
+  ) {
+    this.maxRunEntries = maxRunEntries;
+    this.tempDir = tempDir;
+    this.prefix = prefix;
+    this.compare = compare;
+  }
+
+  public push(tuple: T): void {
+    this.buffer.push(tuple);
+    if (this.buffer.length >= this.maxRunEntries) {
+      this.flushRun();
+    }
+  }
+
+  public get spilledRunCount(): number {
+    return this.runPaths.length;
+  }
+
+  private flushRun(): void {
+    if (this.buffer.length === 0) return;
+    this.buffer.sort(this.compare);
+    const runPath = path.join(this.tempDir, `${this.prefix}-run-${this.runPaths.length}.jsonl`);
+    const fd = fs.openSync(runPath, 'w');
+    try {
+      let chunk = '';
+      for (let i = 0; i < this.buffer.length; i += 1) {
+        chunk += `${JSON.stringify(this.buffer[i])}\n`;
+        if (chunk.length >= 65_536) {
+          fs.writeSync(fd, chunk);
+          chunk = '';
+        }
+      }
+      if (chunk.length > 0) {
+        fs.writeSync(fd, chunk);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    this.runPaths.push(runPath);
+    this.buffer = [];
+  }
+
+  public forEachSorted(visitor: (tuple: T) => void): void {
+    if (this.runPaths.length === 0) {
+      this.buffer.sort(this.compare);
+      for (let i = 0; i < this.buffer.length; i += 1) {
+        visitor(this.buffer[i]);
+      }
+      this.buffer = [];
+      return;
+    }
+
+    this.flushRun();
+    const readers = this.runPaths.map((rp) => new L0RunLineReader<T>(rp));
+    try {
+      const heap: Array<{ item: T; readerIdx: number }> = [];
+      const cmp = this.compare;
+      const pushHeap = (node: { item: T; readerIdx: number }) => {
+        heap.push(node);
+        let idx = heap.length - 1;
+        while (idx > 0) {
+          const parent = (idx - 1) >> 1;
+          if (cmp(heap[idx].item, heap[parent].item) >= 0) break;
+          const tmp = heap[idx];
+          heap[idx] = heap[parent];
+          heap[parent] = tmp;
+          idx = parent;
+        }
+      };
+      const popHeap = (): { item: T; readerIdx: number } => {
+        const top = heap[0];
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          let idx = 0;
+          const len = heap.length;
+          while (true) {
+            const left = (idx << 1) + 1;
+            const right = left + 1;
+            let smallest = idx;
+            if (left < len && cmp(heap[left].item, heap[smallest].item) < 0) smallest = left;
+            if (right < len && cmp(heap[right].item, heap[smallest].item) < 0) smallest = right;
+            if (smallest === idx) break;
+            const tmp = heap[idx];
+            heap[idx] = heap[smallest];
+            heap[smallest] = tmp;
+            idx = smallest;
+          }
+        }
+        return top;
+      };
+
+      for (let r = 0; r < readers.length; r += 1) {
+        const first = readers[r].next();
+        if (first !== null) {
+          pushHeap({ item: first, readerIdx: r });
+        }
+      }
+      while (heap.length > 0) {
+        const minNode = popHeap();
+        visitor(minNode.item);
+        const nxt = readers[minNode.readerIdx].next();
+        if (nxt !== null) {
+          pushHeap({ item: nxt, readerIdx: minNode.readerIdx });
+        }
+      }
+    } finally {
+      for (const rd of readers) rd.close();
+    }
+  }
+}
+
+interface DiscoveredCartridgeDir {
+  readonly subsystemId: string;
+  readonly romDir: string;
+  readonly catalogPath: string;
+  readonly catalogSize: number;
+  readonly catalogMtimeMs: number;
+}
+
+function discoverCartridgeDirs(cartridgesDir: string): DiscoveredCartridgeDir[] {
+  if (!fs.existsSync(cartridgesDir)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(cartridgesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => compareCodeUnit(a.name, b.name));
+  const out: DiscoveredCartridgeDir[] = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const romDir = path.join(cartridgesDir, ent.name);
+    if (!fs.existsSync(path.join(romDir, 'manifest.json'))) continue;
+    const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
+    try {
+      const stat = fs.statSync(catalogPath);
+      if (!stat.isFile()) continue;
+      out.push({
+        subsystemId: ent.name,
+        romDir,
+        catalogPath,
+        catalogSize: stat.size,
+        catalogMtimeMs: stat.mtimeMs,
+      });
+    } catch {
+      // skip unreadable cartridge dir
+    }
+  }
+  return out;
+}
+
+function isCatalogTruncated(cat: {
+  readonly indexStatus?: ShelfL0IndexStatus;
+  readonly symbolsTruncated?: boolean;
+  readonly consumedKsymsTruncated?: boolean;
+}): boolean {
+  return (
+    cat.indexStatus === 'TRUNCATED' ||
+    cat.symbolsTruncated === true ||
+    cat.consumedKsymsTruncated === true
+  );
+}
+
+/**
+ * Builds the deterministic L0 sorted binary routing index (`l0-routing.bin`) from
+ * a shelf of Urðarbrunnr subsystem cartridge catalogs using bounded-RAM external
+ * K-way merge sort. Embeds zero timestamps, inodes, or absolute paths so builds
+ * are byte-identical across locales, run counts, and directories.
+ */
+export function buildShelfL0Index(
+  cartridgesDir: string,
+  options: BuildShelfL0IndexOptions = {},
+): ShelfL0BuildReport {
+  const resolvedDir = path.resolve(cartridgesDir);
+  const outPath = options.outPath
+    ? path.resolve(options.outPath)
+    : path.join(resolvedDir, SHELF_L0_INDEX_FILENAME);
+  const blockTargetBytes = Math.max(256, Math.trunc(options.blockTargetBytes ?? DEFAULT_L0_BLOCK_TARGET_BYTES));
+  const maxRunEntries = Math.max(4, Math.trunc(options.maxRunEntries ?? DEFAULT_L0_MAX_RUN_ENTRIES));
+
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-l0-merge-'));
+  const tmpOutPath = `${outPath}.tmp-${process.pid}`;
+  let outFd = -1;
+
+  try {
+    const discovered = discoverCartridgeDirs(resolvedDir);
+    const cartridges: ShelfL0CartridgeMeta[] = [];
+
+    const symCollector = new L0RunCollector<L0SymOrFileTuple>(
+      maxRunEntries,
+      tempDir,
+      'sym',
+      compareSymOrFileTuple,
+    );
+    const fileCollector = new L0RunCollector<L0SymOrFileTuple>(
+      maxRunEntries,
+      tempDir,
+      'file',
+      compareSymOrFileTuple,
+    );
+    const nuidCollector = new L0RunCollector<L0NuidTuple>(
+      maxRunEntries,
+      tempDir,
+      'nuid',
+      compareNuidTuple,
+    );
+
+    for (const disc of discovered) {
+      const cat = loadSubsystemCartridgeCatalog(disc.romDir);
+      if (!cat) continue;
+      const subIdx = cartridges.length;
+      const symbolsTruncated = Boolean(cat.symbolsTruncated);
+      const consumedKsymsTruncated = Boolean(cat.consumedKsymsTruncated);
+      const truncatedSymbolFilesCount =
+        typeof cat.truncatedSymbolFilesCount === 'number' && Number.isFinite(cat.truncatedSymbolFilesCount)
+          ? Math.max(0, Math.trunc(cat.truncatedSymbolFilesCount))
+          : 0;
+      const indexStatus: ShelfL0IndexStatus =
+        cat.indexStatus === 'UNINDEXED'
+          ? 'UNINDEXED'
+          : cat.indexStatus === 'TRUNCATED' || symbolsTruncated || consumedKsymsTruncated
+            ? 'TRUNCATED'
+            : 'INDEXED';
+
+      cartridges.push({
+        subsystemId: cat.subsystemId,
+        scope: cat.scope,
+        fileCount: cat.fileCount,
+        symbolCount: cat.symbolCount,
+        cardCount: cat.cardCount,
+        indexStatus,
+        symbolsTruncated,
+        consumedKsymsTruncated,
+        truncatedSymbolFilesCount,
+        catalogSize: disc.catalogSize,
+      });
+
+      const symKeys = Object.keys(cat.symbols);
+      for (let k = 0; k < symKeys.length; k += 1) {
+        const symName = symKeys[k];
+        const entries = cat.symbols[symName];
+        if (!Array.isArray(entries)) continue;
+        for (let e = 0; e < entries.length; e += 1) {
+          const entry = entries[e];
+          const shardCode = SHARD_TO_CODE[entry.shard] ?? 0;
+          const filePath = normalizeRelPath(entry.filePath);
+          symCollector.push([symName, subIdx, shardCode, entry.nuid, filePath]);
+          nuidCollector.push([entry.nuid, subIdx, shardCode, filePath]);
+        }
+      }
+
+      for (let f = 0; f < cat.files.length; f += 1) {
+        const fileEntry = cat.files[f];
+        const shardCode = SHARD_TO_CODE[fileEntry.shard] ?? 0;
+        const filePath = normalizeRelPath(fileEntry.filePath);
+        fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath]);
+        nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath]);
+      }
+    }
+
+    outFd = fs.openSync(tmpOutPath, 'w');
+    const zeroHeader = Buffer.alloc(SHELF_L0_HEADER_BYTES, 0);
+    fs.writeSync(outFd, zeroHeader, 0, SHELF_L0_HEADER_BYTES, 0);
+    let writeOffset = SHELF_L0_HEADER_BYTES;
+
+    const writeSection = <TTuple, TEntry>(
+      collector: L0RunCollector<TTuple>,
+      getKey: (t: TTuple) => string,
+      toEntry: (t: TTuple) => TEntry,
+      sameTuple: (a: TTuple, b: TTuple) => boolean,
+    ): { fences: ShelfL0FenceEntry[]; keyCount: number; entryCount: number } => {
+      const fences: ShelfL0FenceEntry[] = [];
+      let keyCount = 0;
+      let entryCount = 0;
+
+      let blockChunks: Buffer[] = [];
+      let blockBytes = 0;
+      let blockFirstKey = '';
+
+      const flushBlock = () => {
+        if (blockBytes === 0) return;
+        const joined = blockChunks.length === 1 ? blockChunks[0] : Buffer.concat(blockChunks);
+        fs.writeSync(outFd, joined, 0, joined.length, writeOffset);
+        fences.push([blockFirstKey, writeOffset, joined.length]);
+        writeOffset += joined.length;
+        blockChunks = [];
+        blockBytes = 0;
+        blockFirstKey = '';
+      };
+
+      let curKey: string | null = null;
+      let curEntries: TEntry[] = [];
+      let prevTuple: TTuple | null = null;
+
+      const emitGroup = () => {
+        if (curKey === null || curEntries.length === 0) return;
+        const lineBuf = Buffer.from(`${JSON.stringify([curKey, curEntries])}\n`, 'utf8');
+        if (blockBytes > 0 && blockBytes + lineBuf.length > blockTargetBytes) {
+          flushBlock();
+        }
+        if (blockBytes === 0) {
+          blockFirstKey = curKey;
+        }
+        blockChunks.push(lineBuf);
+        blockBytes += lineBuf.length;
+        keyCount += 1;
+        entryCount += curEntries.length;
+        curEntries = [];
+      };
+
+      collector.forEachSorted((tuple) => {
+        const key = getKey(tuple);
+        if (curKey === null) {
+          curKey = key;
+          curEntries.push(toEntry(tuple));
+          prevTuple = tuple;
+          return;
+        }
+        if (key !== curKey) {
+          emitGroup();
+          curKey = key;
+          curEntries.push(toEntry(tuple));
+          prevTuple = tuple;
+          return;
+        }
+        if (!prevTuple || !sameTuple(prevTuple, tuple)) {
+          curEntries.push(toEntry(tuple));
+          prevTuple = tuple;
+        }
+      });
+
+      emitGroup();
+      flushBlock();
+      return { fences, keyCount, entryCount };
+    };
+
+    const symSection = writeSection<
+      L0SymOrFileTuple,
+      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string]
+    >(
+      symCollector,
+      (t) => t[0],
+      (t) => [t[1], t[2], t[3], t[4]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
+    );
+    const fileSection = writeSection<
+      L0SymOrFileTuple,
+      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string]
+    >(
+      fileCollector,
+      (t) => t[0],
+      (t) => [t[1], t[2], t[3], t[4]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
+    );
+    const nuidSection = writeSection<
+      L0NuidTuple,
+      readonly [subIdx: number, shardCode: number, filePath: string]
+    >(
+      nuidCollector,
+      (t) => t[0],
+      (t) => [t[1], t[2], t[3]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3],
+    );
+
+    const fpHash = createHash('sha256');
+    for (const c of cartridges) {
+      fpHash.update(`${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\n`);
+    }
+    const fingerprint = fpHash.digest('hex');
+
+    const meta: ShelfL0Meta = {
+      version: SHELF_L0_VERSION,
+      blockTargetBytes,
+      fingerprint,
+      cartridges,
+      symbolKeyCount: symSection.keyCount,
+      symbolEntryCount: symSection.entryCount,
+      fileKeyCount: fileSection.keyCount,
+      fileEntryCount: fileSection.entryCount,
+      nuidEntryCount: nuidSection.entryCount,
+      symbolFences: symSection.fences,
+      fileFences: fileSection.fences,
+      nuidFences: nuidSection.fences,
+    };
+
+    const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
+    const metaOffset = writeOffset;
+    fs.writeSync(outFd, metaBuf, 0, metaBuf.length, metaOffset);
+    writeOffset += metaBuf.length;
+
+    const header = Buffer.alloc(SHELF_L0_HEADER_BYTES, 0);
+    header.write(SHELF_L0_MAGIC, 0, 'ascii');
+    header.writeUInt32LE(SHELF_L0_VERSION, 8);
+    header.writeUInt32LE(0, 12);
+    header.writeBigUInt64LE(BigInt(metaOffset), 16);
+    header.writeBigUInt64LE(BigInt(metaBuf.length), 24);
+    fs.writeSync(outFd, header, 0, SHELF_L0_HEADER_BYTES, 0);
+
+    fs.closeSync(outFd);
+    outFd = -1;
+    fs.renameSync(tmpOutPath, outPath);
+
+    return {
+      ok: true,
+      indexPath: outPath,
+      cartridgeCount: cartridges.length,
+      symbolKeyCount: symSection.keyCount,
+      symbolEntryCount: symSection.entryCount,
+      fileKeyCount: fileSection.keyCount,
+      fileEntryCount: fileSection.entryCount,
+      nuidEntryCount: nuidSection.entryCount,
+      metaBytes: metaBuf.length,
+      fileBytes: writeOffset,
+      spilledRunCount:
+        symCollector.spilledRunCount + fileCollector.spilledRunCount + nuidCollector.spilledRunCount,
+      fingerprint,
+    };
+  } catch (err) {
+    if (outFd >= 0) {
+      try {
+        fs.closeSync(outFd);
+      } catch {
+        // ignore close error
+      }
+    }
+    if (fs.existsSync(tmpOutPath)) {
+      try {
+        fs.unlinkSync(tmpOutPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
+}
+
+class ShelfL0IndexReader {
+  public readonly indexPath: string;
+  public readonly meta: ShelfL0Meta;
+  public readonly metaBytes: number;
+  public readonly mtimeMs: number;
+  private readonly fd: number;
+  private closed = false;
+  public blockReads = 0;
+
+  public constructor(indexPath: string) {
+    this.indexPath = path.resolve(indexPath);
+    const stat = fs.statSync(this.indexPath);
+    this.mtimeMs = stat.mtimeMs;
+    if (stat.size < SHELF_L0_HEADER_BYTES) {
+      throw new Error(`Invalid L0 index header size: ${this.indexPath}`);
+    }
+    const fd = fs.openSync(this.indexPath, 'r');
+    try {
+      const hdr = Buffer.allocUnsafe(SHELF_L0_HEADER_BYTES);
+      const readHdr = fs.readSync(fd, hdr, 0, SHELF_L0_HEADER_BYTES, 0);
+      if (readHdr !== SHELF_L0_HEADER_BYTES) {
+        throw new Error(`Short L0 index header read: ${this.indexPath}`);
+      }
+      if (hdr.subarray(0, 8).toString('ascii') !== SHELF_L0_MAGIC) {
+        throw new Error(`Invalid L0 index magic: ${this.indexPath}`);
+      }
+      const version = hdr.readUInt32LE(8);
+      if (version !== SHELF_L0_VERSION) {
+        throw new Error(`Unsupported L0 index version ${version}: ${this.indexPath}`);
+      }
+      const metaOffset = Number(hdr.readBigUInt64LE(16));
+      const metaLength = Number(hdr.readBigUInt64LE(24));
+      if (
+        !Number.isSafeInteger(metaOffset) ||
+        !Number.isSafeInteger(metaLength) ||
+        metaOffset < SHELF_L0_HEADER_BYTES ||
+        metaLength <= 0 ||
+        metaOffset + metaLength > stat.size
+      ) {
+        throw new Error(`Corrupt L0 index metadata bounds: ${this.indexPath}`);
+      }
+      const metaBuf = Buffer.allocUnsafe(metaLength);
+      const readMeta = fs.readSync(fd, metaBuf, 0, metaLength, metaOffset);
+      if (readMeta !== metaLength) {
+        throw new Error(`Short L0 index metadata read: ${this.indexPath}`);
+      }
+      const parsed = JSON.parse(metaBuf.toString('utf8')) as ShelfL0Meta;
+      if (!parsed || parsed.version !== SHELF_L0_VERSION || !Array.isArray(parsed.cartridges)) {
+        throw new Error(`Malformed L0 index metadata: ${this.indexPath}`);
+      }
+      this.fd = fd;
+      this.meta = parsed;
+      this.metaBytes = metaLength;
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+      throw err;
+    }
+  }
+
+  private lookupRawLine(
+    fences: readonly ShelfL0FenceEntry[],
+    key: string,
+  ): unknown[] | null {
+    if (this.closed || fences.length === 0) return null;
+    let lo = 0;
+    let hi = fences.length - 1;
+    let cand = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (compareCodeUnit(fences[mid][0], key) <= 0) {
+        cand = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (cand < 0) return null;
+    const [, offset, byteLen] = fences[cand];
+    if (byteLen <= 0) return null;
+    const buf = Buffer.allocUnsafe(byteLen);
+    const read = fs.readSync(this.fd, buf, 0, byteLen, offset);
+    this.blockReads += 1;
+    if (read <= 0) return null;
+    const slice = read === byteLen ? buf : buf.subarray(0, read);
+    const prefixBuf = Buffer.from(`[${JSON.stringify(key)},`, 'utf8');
+    let start = 0;
+    while (start < slice.length) {
+      const nl = slice.indexOf(10, start);
+      const end = nl === -1 ? slice.length : nl;
+      if (
+        end - start >= prefixBuf.length &&
+        slice.subarray(start, start + prefixBuf.length).equals(prefixBuf)
+      ) {
+        const parsed = JSON.parse(slice.toString('utf8', start, end)) as [string, unknown[]];
+        return Array.isArray(parsed?.[1]) ? parsed[1] : null;
+      }
+      if (nl === -1) break;
+      start = nl + 1;
+    }
+    return null;
+  }
+
+  public lookupSymbol(symbolName: string): ShelfL0RouteEntry[] {
+    const raw = this.lookupRawLine(this.meta.symbolFences, symbolName);
+    if (!raw) return [];
+    const out: ShelfL0RouteEntry[] = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      const tuple = raw[i] as [number, number, string, string];
+      const cart = this.meta.cartridges[tuple[0]];
+      if (!cart) continue;
+      out.push({
+        subsystemId: cart.subsystemId,
+        shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
+        nuid: tuple[2],
+        filePath: tuple[3],
+      });
+    }
+    return out;
+  }
+
+  public lookupFile(relPath: string): ShelfL0RouteEntry[] {
+    const raw = this.lookupRawLine(this.meta.fileFences, relPath);
+    if (!raw) return [];
+    const out: ShelfL0RouteEntry[] = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      const tuple = raw[i] as [number, number, string, string];
+      const cart = this.meta.cartridges[tuple[0]];
+      if (!cart) continue;
+      out.push({
+        subsystemId: cart.subsystemId,
+        shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
+        nuid: tuple[2],
+        filePath: tuple[3],
+      });
+    }
+    return out;
+  }
+
+  public lookupNuid(nuid: string): ShelfL0RouteEntry[] {
+    const raw = this.lookupRawLine(this.meta.nuidFences, nuid);
+    if (!raw) return [];
+    const out: ShelfL0RouteEntry[] = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      const tuple = raw[i] as [number, number, string];
+      const cart = this.meta.cartridges[tuple[0]];
+      if (!cart) continue;
+      out.push({
+        subsystemId: cart.subsystemId,
+        shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
+        nuid,
+        filePath: tuple[2],
+      });
+    }
+    return out;
+  }
+
+  public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      fs.closeSync(this.fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function buildHonestySummary(
+  inScopeMeta: readonly {
+    readonly subsystemId: string;
+    readonly indexStatus?: ShelfL0IndexStatus;
+    readonly symbolsTruncated?: boolean;
+    readonly consumedKsymsTruncated?: boolean;
+  }[],
+  hitCount: number,
+): {
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly truncatedCartridges: readonly string[];
+  readonly canAssertAbsent: boolean;
+  readonly answerLabel: ShelfL0AnswerLabel;
+} {
+  const truncated: string[] = [];
+  let hasUnindexed = false;
+  for (const m of inScopeMeta) {
+    if (m.indexStatus === 'UNINDEXED') {
+      hasUnindexed = true;
+    } else if (isCatalogTruncated(m)) {
+      truncated.push(m.subsystemId);
+    }
+  }
+  truncated.sort(compareCodeUnit);
+  const canAssertAbsent = truncated.length === 0 && !hasUnindexed;
+  let indexStatus: ShelfL0IndexStatus = 'INDEXED';
+  if (truncated.length > 0) {
+    indexStatus = 'TRUNCATED';
+  } else if (hasUnindexed) {
+    indexStatus = 'UNINDEXED';
+  }
+  let answerLabel: ShelfL0AnswerLabel;
+  if (hitCount > 0) {
+    answerLabel = 'Lid-routed, Box-confirmed';
+  } else if (truncated.length > 0) {
+    answerLabel = 'Lid-only (unconfirmed)';
+  } else if (hasUnindexed) {
+    answerLabel = 'UNINDEXED';
+  } else {
+    answerLabel = 'Lid-exact';
+  }
+  return { indexStatus, truncatedCartridges: truncated, canAssertAbsent, answerLabel };
+}
+
 /**
  * Cold-by-default shelf managing multiple Urðarbrunnr subsystem cartridges on disk.
  * Catalogs remain lightweight JSON until a lookup or working-set hydration explicitly
@@ -480,10 +1360,20 @@ export function compileSubsystemCartridge(
  */
 export class SubsystemCartridgeShelf {
   public readonly cartridgesDir: string;
+  public readonly l0IndexPath: string;
+  private readonly autoBuildL0Index: boolean;
   private readonly console: CartridgeConsole;
+  private l0Reader: ShelfL0IndexReader | null = null;
+  private statsCatalogLoads = 0;
+  private statsRomOpens = 0;
+  private statsL0BlockReads = 0;
 
-  public constructor(cartridgesDir: string) {
+  public constructor(cartridgesDir: string, options: SubsystemCartridgeShelfOptions = {}) {
     this.cartridgesDir = path.resolve(cartridgesDir);
+    this.l0IndexPath = options.l0IndexPath
+      ? path.resolve(options.l0IndexPath)
+      : path.join(this.cartridgesDir, SHELF_L0_INDEX_FILENAME);
+    this.autoBuildL0Index = Boolean(options.autoBuildL0Index);
     this.console = new CartridgeConsole();
   }
 
@@ -492,23 +1382,133 @@ export class SubsystemCartridgeShelf {
     return path.join(this.cartridgesDir, safeId);
   }
 
-  private forEachCatalog(fn: (cat: SubsystemCartridgeCatalog) => void | boolean): void {
-    if (!fs.existsSync(this.cartridgesDir)) return;
+  public getStats(): SubsystemCartridgeShelfStats {
+    return {
+      catalogLoads: this.statsCatalogLoads,
+      romOpens: this.statsRomOpens,
+      l0BlockReads: this.statsL0BlockReads,
+      l0MetaBytes: this.l0Reader?.metaBytes ?? 0,
+      l0IndexActive: this.l0Reader !== null,
+    };
+  }
+
+  public resetStats(): void {
+    this.statsCatalogLoads = 0;
+    this.statsRomOpens = 0;
+    this.statsL0BlockReads = 0;
+  }
+
+  public buildL0Index(options: BuildShelfL0IndexOptions = {}): ShelfL0BuildReport {
+    const targetOut = options.outPath ? path.resolve(options.outPath) : this.l0IndexPath;
+    if (this.l0Reader && this.l0Reader.indexPath === targetOut) {
+      this.l0Reader.close();
+      this.l0Reader = null;
+    }
+    const report = buildShelfL0Index(this.cartridgesDir, { ...options, outPath: targetOut });
+    if (targetOut === this.l0IndexPath) {
+      try {
+        this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
+      } catch {
+        this.l0Reader = null;
+      }
+    }
+    return report;
+  }
+
+  private isL0IndexFresh(meta: ShelfL0Meta, l0MtimeMs: number): boolean {
+    const discovered = discoverCartridgeDirs(this.cartridgesDir);
+    if (discovered.length !== meta.cartridges.length) return false;
+    for (let i = 0; i < discovered.length; i += 1) {
+      const d = discovered[i];
+      const m = meta.cartridges[i];
+      if (d.subsystemId !== m.subsystemId) return false;
+      if (d.catalogSize !== m.catalogSize) return false;
+      if (d.catalogMtimeMs > l0MtimeMs) return false;
+    }
+    return true;
+  }
+
+  private getFreshL0Reader(allowAutoBuild: boolean): ShelfL0IndexReader | null {
+    if (!fs.existsSync(this.l0IndexPath)) {
+      if (this.l0Reader) {
+        this.l0Reader.close();
+        this.l0Reader = null;
+      }
+      if (!allowAutoBuild || !this.autoBuildL0Index) {
+        return null;
+      }
+      try {
+        buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
+      } catch {
+        return null;
+      }
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.l0IndexPath);
+    } catch {
+      if (this.l0Reader) {
+        this.l0Reader.close();
+        this.l0Reader = null;
+      }
+      return null;
+    }
+
+    if (this.l0Reader && this.l0Reader.mtimeMs !== stat.mtimeMs) {
+      this.l0Reader.close();
+      this.l0Reader = null;
+    }
+
+    if (!this.l0Reader) {
+      try {
+        this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
+      } catch {
+        this.l0Reader = null;
+        return null;
+      }
+    }
+
+    if (!this.isL0IndexFresh(this.l0Reader.meta, this.l0Reader.mtimeMs)) {
+      this.l0Reader.close();
+      this.l0Reader = null;
+      try {
+        buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
+        this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
+      } catch {
+        this.l0Reader = null;
+        return null;
+      }
+    }
+
+    return this.l0Reader;
+  }
+
+  private forEachCatalog(
+    fn: (cat: SubsystemCartridgeCatalog) => void | boolean,
+    subsystemFilter?: ReadonlySet<string> | null,
+  ): number {
+    if (!fs.existsSync(this.cartridgesDir)) return 0;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(this.cartridgesDir, { withFileTypes: true });
     } catch {
-      return;
+      return 0;
     }
     entries.sort((a, b) => compareCodeUnit(a.name, b.name));
+    let loadedCount = 0;
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
+      if (subsystemFilter && !subsystemFilter.has(ent.name)) continue;
       const romDir = path.join(this.cartridgesDir, ent.name);
       if (!fs.existsSync(path.join(romDir, 'manifest.json'))) continue;
       const cat = loadSubsystemCartridgeCatalog(romDir);
       if (!cat) continue;
+      loadedCount += 1;
+      this.statsCatalogLoads += 1;
       if (fn(cat) === false) break;
     }
+    return loadedCount;
   }
 
   public listAvailable(_role: ObserverRole = 'creator'): SubsystemCartridgeSummary[] {
@@ -540,6 +1540,7 @@ export class SubsystemCartridgeShelf {
     const safeId = validateSubsystemId(subsystemId);
     const romDir = this.getRomDir(safeId);
     const reader = this.console.mountCartridge(safeId, romDir, role);
+    this.statsRomOpens += 1;
     return {
       subsystemId: safeId,
       romDir,
@@ -566,6 +1567,7 @@ export class SubsystemCartridgeShelf {
       return fn(existing);
     }
     const romDir = this.getRomDir(subsystemId);
+    this.statsRomOpens += 1;
     if (autoMount && !existing) {
       const mounted = this.console.mountCartridge(subsystemId, romDir, role);
       return fn(mounted);
@@ -578,22 +1580,153 @@ export class SubsystemCartridgeShelf {
     }
   }
 
-  public lookupSymbol(
+  private routeInL0(
+    kind: 'symbol' | 'file' | 'nuid',
+    key: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): ShelfL0RouteResult {
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+    const role: ObserverRole = options.role ?? 'creator';
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const reader = this.getFreshL0Reader(filterIds === null);
+    if (!reader) {
+      return {
+        usedL0Index: false,
+        entries: [],
+        indexStatus: 'UNINDEXED',
+        truncatedCartridges: [],
+        canAssertAbsent: false,
+        answerLabel: 'UNINDEXED',
+      };
+    }
+
+    const beforeReads = reader.blockReads;
+    const rawEntries =
+      kind === 'symbol'
+        ? reader.lookupSymbol(key)
+        : kind === 'file'
+          ? reader.lookupFile(normalizeRelPath(key))
+          : reader.lookupNuid(key);
+    this.statsL0BlockReads += reader.blockReads - beforeReads;
+
+    const entries = rawEntries.filter(
+      (e) => allowed.has(e.shard) && (!filterIds || filterIds.has(e.subsystemId)),
+    );
+    const inScopeMeta = filterIds
+      ? reader.meta.cartridges.filter((c) => filterIds.has(c.subsystemId))
+      : reader.meta.cartridges;
+    const honesty = buildHonestySummary(inScopeMeta, entries.length);
+    return {
+      usedL0Index: true,
+      entries,
+      indexStatus: honesty.indexStatus,
+      truncatedCartridges: honesty.truncatedCartridges,
+      canAssertAbsent: honesty.canAssertAbsent,
+      answerLabel: entries.length > 0 ? 'Lid-only (unconfirmed)' : honesty.answerLabel,
+    };
+  }
+
+  public routeSymbolInL0(
     symbolName: string,
-    options: {
-      readonly role?: ObserverRole;
-      readonly subsystemIds?: readonly string[];
-      readonly autoMount?: boolean;
-    } = {},
-  ): SubsystemCartridgeLookupHit[] {
+    options: SubsystemCartridgeLookupOptions = {},
+  ): ShelfL0RouteResult {
+    return this.routeInL0('symbol', symbolName, options);
+  }
+
+  public routeFileInL0(
+    relPath: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): ShelfL0RouteResult {
+    return this.routeInL0('file', relPath, options);
+  }
+
+  public routeNuidInL0(
+    nuid: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): ShelfL0RouteResult {
+    return this.routeInL0('nuid', nuid, options);
+  }
+
+  private materializeRoutedEntries(
+    entries: readonly ShelfL0RouteEntry[],
+    role: ObserverRole,
+    autoMount: boolean,
+  ): { hits: SubsystemCartridgeLookupHit[]; openedCartridges: string[] } {
+    const grouped = new Map<string, ShelfL0RouteEntry[]>();
+    for (const e of entries) {
+      let list = grouped.get(e.subsystemId);
+      if (!list) {
+        list = [];
+        grouped.set(e.subsystemId, list);
+      }
+      list.push(e);
+    }
+    const hits: SubsystemCartridgeLookupHit[] = [];
+    const openedCartridges = Array.from(grouped.keys()).sort(compareCodeUnit);
+    for (const subId of openedCartridges) {
+      const subEntries = grouped.get(subId)!;
+      this.withRoleReader(subId, role, autoMount, (reader) => {
+        for (const entry of subEntries) {
+          const card = reader.readCardByNuid(entry.nuid);
+          if (!card) continue;
+          hits.push({
+            subsystemId: subId,
+            nuid: entry.nuid,
+            filePath: entry.filePath,
+            shard: entry.shard,
+            card,
+          });
+        }
+      });
+    }
+    return { hits, openedCartridges };
+  }
+
+  public querySymbolWithHonesty(
+    symbolName: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): SubsystemCartridgeLookupResult {
     const role: ObserverRole = options.role ?? 'creator';
     const autoMount = options.autoMount !== false;
-    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const useL0 = options.useL0Index !== false;
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
-    const hits: SubsystemCartridgeLookupHit[] = [];
 
-    this.forEachCatalog((cat) => {
+    if (useL0) {
+      const route = this.routeInL0('symbol', symbolName, options);
+      if (route.usedL0Index) {
+        const { hits, openedCartridges } = this.materializeRoutedEntries(
+          route.entries,
+          role,
+          autoMount,
+        );
+        const answerLabel: ShelfL0AnswerLabel =
+          hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
+        return {
+          hits,
+          usedL0Index: true,
+          indexStatus: route.indexStatus,
+          answerLabel,
+          canAssertAbsent: route.canAssertAbsent,
+          truncatedCartridges: route.truncatedCartridges,
+          openedCartridges,
+          catalogsLoaded: 0,
+        };
+      }
+    }
+
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const hits: SubsystemCartridgeLookupHit[] = [];
+    const openedCartridges: string[] = [];
+    const inScopeMeta: Array<{
+      subsystemId: string;
+      indexStatus?: ShelfL0IndexStatus;
+      symbolsTruncated?: boolean;
+      consumedKsymsTruncated?: boolean;
+    }> = [];
+
+    const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
+      inScopeMeta.push(cat);
       const entries = Object.prototype.hasOwnProperty.call(cat.symbols, symbolName)
         ? cat.symbols[symbolName]
         : undefined;
@@ -601,6 +1734,7 @@ export class SubsystemCartridgeShelf {
       const visibleEntries = entries.filter((e) => allowed.has(e.shard));
       if (visibleEntries.length === 0) return;
 
+      openedCartridges.push(cat.subsystemId);
       this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
         for (const entry of visibleEntries) {
           const card = reader.readCardByNuid(entry.nuid);
@@ -614,45 +1748,175 @@ export class SubsystemCartridgeShelf {
           });
         }
       });
-    });
-    return hits;
+    }, filterIds);
+
+    const honesty = buildHonestySummary(inScopeMeta, hits.length);
+    return {
+      hits,
+      usedL0Index: false,
+      indexStatus: honesty.indexStatus,
+      answerLabel: honesty.answerLabel,
+      canAssertAbsent: honesty.canAssertAbsent,
+      truncatedCartridges: honesty.truncatedCartridges,
+      openedCartridges,
+      catalogsLoaded,
+    };
+  }
+
+  public queryFileWithHonesty(
+    relPath: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): SubsystemCartridgeLookupResult {
+    const norm = normalizeRelPath(relPath);
+    const role: ObserverRole = options.role ?? 'creator';
+    const autoMount = options.autoMount !== false;
+    const useL0 = options.useL0Index !== false;
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+
+    if (useL0) {
+      const route = this.routeInL0('file', norm, options);
+      if (route.usedL0Index) {
+        const { hits, openedCartridges } = this.materializeRoutedEntries(
+          route.entries,
+          role,
+          autoMount,
+        );
+        const answerLabel: ShelfL0AnswerLabel =
+          hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
+        return {
+          hits,
+          usedL0Index: true,
+          indexStatus: route.indexStatus,
+          answerLabel,
+          canAssertAbsent: route.canAssertAbsent,
+          truncatedCartridges: route.truncatedCartridges,
+          openedCartridges,
+          catalogsLoaded: 0,
+        };
+      }
+    }
+
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const hits: SubsystemCartridgeLookupHit[] = [];
+    const openedCartridges: string[] = [];
+    const inScopeMeta: Array<{
+      subsystemId: string;
+      indexStatus?: ShelfL0IndexStatus;
+      symbolsTruncated?: boolean;
+      consumedKsymsTruncated?: boolean;
+    }> = [];
+
+    const catalogsLoaded = this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
+      inScopeMeta.push(cat);
+      const visibleEntries = cat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
+      if (visibleEntries.length === 0) return;
+
+      openedCartridges.push(cat.subsystemId);
+      this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
+        for (const entry of visibleEntries) {
+          const card = reader.readCardByNuid(entry.nuid);
+          if (!card) continue;
+          hits.push({
+            subsystemId: cat.subsystemId,
+            nuid: entry.nuid,
+            filePath: entry.filePath,
+            shard: entry.shard,
+            card,
+          });
+        }
+      });
+    }, filterIds);
+
+    const honesty = buildHonestySummary(inScopeMeta, hits.length);
+    return {
+      hits,
+      usedL0Index: false,
+      indexStatus: honesty.indexStatus,
+      answerLabel: honesty.answerLabel,
+      canAssertAbsent: honesty.canAssertAbsent,
+      truncatedCartridges: honesty.truncatedCartridges,
+      openedCartridges,
+      catalogsLoaded,
+    };
+  }
+
+  public lookupNuid(
+    nuid: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): SubsystemCartridgeLookupHit | null {
+    const role: ObserverRole = options.role ?? 'creator';
+    const autoMount = options.autoMount !== false;
+    const useL0 = options.useL0Index !== false;
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+
+    if (useL0) {
+      const route = this.routeInL0('nuid', nuid, options);
+      if (route.usedL0Index) {
+        const { hits } = this.materializeRoutedEntries(route.entries, role, autoMount);
+        return hits[0] ?? null;
+      }
+    }
+
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    let found: SubsystemCartridgeLookupHit | null = null;
+    this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
+      for (const f of cat.files) {
+        if (f.nuid === nuid && allowed.has(f.shard)) {
+          this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
+            const card = reader.readCardByNuid(f.nuid);
+            if (card) {
+              found = {
+                subsystemId: cat.subsystemId,
+                nuid: f.nuid,
+                filePath: f.filePath,
+                shard: f.shard,
+                card,
+              };
+            }
+          });
+          if (found) return false;
+        }
+      }
+      for (const symName of Object.keys(cat.symbols)) {
+        const list = cat.symbols[symName];
+        if (!Array.isArray(list)) continue;
+        for (const entry of list) {
+          if (entry.nuid === nuid && allowed.has(entry.shard)) {
+            this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
+              const card = reader.readCardByNuid(entry.nuid);
+              if (card) {
+                found = {
+                  subsystemId: cat.subsystemId,
+                  nuid: entry.nuid,
+                  filePath: entry.filePath,
+                  shard: entry.shard,
+                  card,
+                };
+              }
+            });
+            if (found) return false;
+          }
+        }
+      }
+      return true;
+    }, filterIds);
+    return found;
+  }
+
+  public lookupSymbol(
+    symbolName: string,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): SubsystemCartridgeLookupHit[] {
+    return [...this.querySymbolWithHonesty(symbolName, options).hits];
   }
 
   public lookupFile(
     relPath: string,
-    options: {
-      readonly role?: ObserverRole;
-      readonly subsystemIds?: readonly string[];
-      readonly autoMount?: boolean;
-    } = {},
+    options: SubsystemCartridgeLookupOptions = {},
   ): SubsystemCartridgeLookupHit[] {
-    const norm = normalizeRelPath(relPath);
-    const role: ObserverRole = options.role ?? 'creator';
-    const autoMount = options.autoMount !== false;
-    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
-    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
-    const hits: SubsystemCartridgeLookupHit[] = [];
-
-    this.forEachCatalog((cat) => {
-      if (filterIds && !filterIds.has(cat.subsystemId)) return;
-      const visibleEntries = cat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
-      if (visibleEntries.length === 0) return;
-
-      this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-        for (const entry of visibleEntries) {
-          const card = reader.readCardByNuid(entry.nuid);
-          if (!card) continue;
-          hits.push({
-            subsystemId: cat.subsystemId,
-            nuid: entry.nuid,
-            filePath: entry.filePath,
-            shard: entry.shard,
-            card,
-          });
-        }
-      });
-    });
-    return hits;
+    return [...this.queryFileWithHonesty(relPath, options).hits];
   }
 
   public hydrateWorkingSet(
@@ -862,6 +2126,10 @@ export class SubsystemCartridgeShelf {
   }
 
   public closeAll(): void {
+    if (this.l0Reader) {
+      this.l0Reader.close();
+      this.l0Reader = null;
+    }
     this.console.closeAll();
   }
 }
