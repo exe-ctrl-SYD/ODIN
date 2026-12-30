@@ -920,6 +920,52 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (!question) {
           return makeToolResult('Provide a non-empty "query" question for action="ask".', { ok: false, error: 'missing_query' }, true);
         }
+        const callerQueryMatch = /\b(?:who\s+calls|callers?\s+of|what\s+calls)\s+([A-Za-z_][A-Za-z0-9_]*)\b/i.exec(question);
+        if (callerQueryMatch && session.queryCartridgeCallers) {
+          const calleeName = callerQueryMatch[1];
+          const callerRes = session.queryCartridgeCallers(calleeName, eff.observer, eff.role, {
+            limit: args.limit ?? 25,
+          });
+          if (callerRes && (callerRes.targetNuids.length > 0 || callerRes.callers.length > 0 || callerRes.usedCallLinkIndex)) {
+            const targetLabel = callerRes.targetSymbol ?? calleeName;
+            const lines = [
+              `@RUNE_CONTEXT 1`,
+              `// callers(${targetLabel}): ${callerRes.totalMatches} visible caller(s) [${callerRes.answerLabel}]`,
+              ...callerRes.callers.map((c) => {
+                const guards = c.configGuards && c.configGuards.length > 0 ? ` [guards=${c.configGuards.join(',')}]` : '';
+                return `[[${c.callerSymbol}]]>>${c.relationshipType}>>[[${targetLabel}]] (${c.callerFile})${guards} [${c.confirmation}]`;
+              }),
+              ...(callerRes.callers.length === 0 ? ['// (0 visible callers)'] : []),
+            ];
+            return makeToolResult(lines.join('\n'), {
+              ok: true,
+              action: 'ask',
+              query: question,
+              callee: targetLabel,
+              answerLabel: callerRes.answerLabel,
+              partial: callerRes.partial,
+              graphCompleteness: callerRes.graphCompleteness,
+              usedCallLinkIndex: callerRes.usedCallLinkIndex,
+              totalCallers: callerRes.totalMatches,
+              callers: callerRes.callers.map((c) => ({
+                sourceNuid: c.sourceNuid,
+                targetNuid: c.targetNuid,
+                callerSymbol: c.callerSymbol,
+                callerFile: c.callerFile,
+                subsystemId: c.subsystemId,
+                relationshipType: c.relationshipType,
+                ...(c.configGuards ? { configGuards: c.configGuards } : {}),
+                confirmation: c.confirmation,
+              })),
+              searchedCartridges: callerRes.searchedCartridges,
+              truncatedCartridges: callerRes.truncatedCartridges,
+              citedNuids: [
+                ...callerRes.targetNuids,
+                ...callerRes.callers.map((c) => c.sourceNuid),
+              ],
+            });
+          }
+        }
         const visibleCards = engine.queries.card
           .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
           .filter((c) => c.nuid !== ROOT_ANCHOR_NUID)
@@ -1831,7 +1877,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           (!l.isSecret || eff.role === 'creator') && matchesAxis(l);
 
         if (action === 'relations') {
+          const dirMode = args.directionMode ?? 'both';
           const seenIds = new Set<string>();
+          const seenPairs = new Set<string>();
           const relEntries: Array<{
             id: string;
             sourceNuid: string;
@@ -1840,14 +1888,24 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             axis: string;
             direction: string;
             arrow: string;
+            confirmation?: 'Box-confirmed';
+            configGuards?: readonly string[];
           }> = [];
 
-          for (const l of [...(adj.out.get(card.nuid) ?? []), ...(adj.inc.get(card.nuid) ?? [])]) {
+          const adjCandidates =
+            dirMode === 'outgoing'
+              ? [...(adj.out.get(card.nuid) ?? [])]
+              : dirMode === 'incoming'
+                ? [...(adj.inc.get(card.nuid) ?? [])]
+                : [...(adj.out.get(card.nuid) ?? []), ...(adj.inc.get(card.nuid) ?? [])];
+
+          for (const l of adjCandidates) {
             if (seenIds.has(l.id) || !linkAllowed(l)) continue;
             seenIds.add(l.id);
             const src = getVisibleCardCached(world, l.sourceNuid, eff.observer, eff.role, visCache);
             const tgt = getVisibleCardCached(world, l.targetNuid, eff.observer, eff.role, visCache);
             if (!src || !tgt) continue;
+            seenPairs.add(`${src.nuid}|${tgt.nuid}|${l.relationshipType}`);
             relEntries.push({
               id: l.id,
               sourceNuid: src.nuid,
@@ -1856,24 +1914,86 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               axis: l.axis ?? 'associative',
               direction: l.direction ?? 'forward',
               arrow: formatDirectionalLinkArrow(src.title, l.relationshipType, tgt.title, l.direction),
+              ...(l.configGuards && l.configGuards.length > 0 ? { configGuards: l.configGuards } : {}),
             });
+          }
+
+          let cartCallIndexPresent = false;
+          let cartCallTruncated = false;
+          let cartCallLinksAdded = 0;
+          if (
+            (!axisFilter || axisFilter === 'causal') &&
+            card.fields?.cartridge_subsystem_id &&
+            session.queryCartridgeCallLinksForCard
+          ) {
+            const cartCallRes = session.queryCartridgeCallLinksForCard(
+              card,
+              eff.observer,
+              eff.role,
+              dirMode,
+              limit,
+            );
+            cartCallIndexPresent = cartCallRes.hasCallLinkIndex;
+            cartCallTruncated = cartCallRes.isTruncated;
+            const shelf = session.getCartridgeShelf?.();
+            const readEndpoint = (subId: string, epNuid: string): CoreCardRecord | null => {
+              const cached = getVisibleCardCached(world, epNuid, eff.observer, eff.role, visCache);
+              if (cached) return cached;
+              if (!shelf) return null;
+              const raw = shelf.readCardFromSubsystem(subId, epNuid, eff.role, {
+                autoMount: false,
+                releaseAfterRead: true,
+              });
+              if (!raw) return null;
+              if (eff.role !== 'creator' && raw.boundary?.state === 'sealed') return null;
+              visCache.set(epNuid, raw);
+              return raw;
+            };
+            for (const cl of cartCallRes.links) {
+              const pKey = `${cl.sourceNuid}|${cl.targetNuid}|${cl.relationshipType}`;
+              if (seenPairs.has(pKey)) continue;
+              const src = readEndpoint(cl.subsystemId, cl.sourceNuid);
+              const tgt = readEndpoint(cl.subsystemId, cl.targetNuid);
+              if (!src || !tgt) continue;
+              seenPairs.add(pKey);
+              cartCallLinksAdded += 1;
+              relEntries.push({
+                id: `cartridge-call:${cl.subsystemId}:${cl.sourceNuid}->${cl.targetNuid}`,
+                sourceNuid: src.nuid,
+                targetNuid: tgt.nuid,
+                relationshipType: cl.relationshipType,
+                axis: 'causal',
+                direction: 'forward',
+                arrow: formatDirectionalLinkArrow(src.title, cl.relationshipType, tgt.title, 'forward'),
+                confirmation: 'Box-confirmed',
+                ...(cl.configGuards && cl.configGuards.length > 0 ? { configGuards: cl.configGuards } : {}),
+              });
+            }
           }
 
           const shown = relEntries.slice(0, limit);
           const more = relEntries.length > shown.length ? `\n// (+${relEntries.length - shown.length} more relations; pass limit= up to 100)` : '';
-          const isPartialGraph =
-            card.fields?.cartridge_partial_graph === true ||
-            shown.some(
-              (r) =>
-                world.cards.get(r.sourceNuid)?.fields?.cartridge_partial_graph === true ||
-                world.cards.get(r.targetNuid)?.fields?.cartridge_partial_graph === true,
-            );
-          const partialSuffix = isPartialGraph
-            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
-            : '';
+          const isBoxConfirmedView =
+            cartCallIndexPresent && (dirMode === 'incoming' || cartCallLinksAdded > 0);
+          const isPartialGraph = isBoxConfirmedView
+            ? cartCallTruncated
+            : card.fields?.cartridge_partial_graph === true ||
+              shown.some(
+                (r) =>
+                  world.cards.get(r.sourceNuid)?.fields?.cartridge_partial_graph === true ||
+                  world.cards.get(r.targetNuid)?.fields?.cartridge_partial_graph === true,
+              );
+          const answerLabel = isBoxConfirmedView
+            ? (cartCallTruncated ? 'partial' : 'Box-confirmed')
+            : undefined;
+          const partialSuffix = isBoxConfirmedView
+            ? (cartCallTruncated ? ' [partial: truncated cartridge]' : ' [Box-confirmed]')
+            : isPartialGraph
+              ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+              : '';
           const text = [
             `@RUNE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}${partialSuffix}`,
-            ...shown.map((r) => `${r.arrow} [axis=${r.axis}]`),
+            ...shown.map((r) => `${r.arrow} [axis=${r.axis}]${r.configGuards?.length ? ` [guards=${r.configGuards.join(',')}]` : ''}`),
             ...(shown.length === 0 ? ['// (none)'] : []),
           ].join('\n') + more;
 
@@ -1897,9 +2017,12 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             totalRelations: relEntries.length,
             relations: shown,
             citedNuids: [card.nuid],
-            ...(isPartialGraph
-              ? { partial: true, graphCompleteness: 'partial_containment_only' }
-              : {}),
+            ...(answerLabel ? { answerLabel } : {}),
+            ...(isBoxConfirmedView && !cartCallTruncated
+              ? { graphCompleteness: 'box_confirmed' }
+              : isPartialGraph
+                ? { partial: true, graphCompleteness: cartCallTruncated ? 'partial_truncated' : 'partial_containment_only' }
+                : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }

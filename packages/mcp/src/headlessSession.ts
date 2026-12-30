@@ -35,6 +35,8 @@ import {
   saveWorkspaceManifest,
   saveWorldVaultToDisk,
   saveYggdrasilLexiconToDisk,
+  type CartridgeCallLinkEntry,
+  type CartridgeCallerQueryResult,
   type FractalWorkspaceManifest,
   type FractalWorkspacePaths,
   type MountedCartridgeIndex,
@@ -267,6 +269,27 @@ export interface OdinMcpSession {
       readonly queryTokens?: readonly string[];
     },
   ): CartridgeL0SearchResult;
+  queryCartridgeCallers?(
+    targetRef: string,
+    observer: string,
+    role: ObserverRole,
+    options?: {
+      readonly limit?: number;
+      readonly subsystemIds?: readonly string[];
+      readonly allowCallsPreviewFallback?: boolean;
+    },
+  ): CartridgeCallerQueryResult | null;
+  queryCartridgeCallLinksForCard?(
+    card: CoreCardRecord,
+    observer: string,
+    role: ObserverRole,
+    directionMode?: 'both' | 'incoming' | 'outgoing',
+    limit?: number,
+  ): {
+    readonly links: readonly CartridgeCallLinkEntry[];
+    readonly hasCallLinkIndex: boolean;
+    readonly isTruncated: boolean;
+  };
   getMyceliumNetwork?(): MyceliumNetwork;
   getHelheimPager?(): HelheimPager;
   close(): void;
@@ -2051,6 +2074,40 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       evictedCount: cartridgeEvictedCount,
     }),
     searchCartridgeShelfL0,
+    queryCartridgeCallers(targetRef, _observer, role, options) {
+      if (!cartridgeShelf) return null;
+      const world = engine.store.getWorld('default');
+      return cartridgeShelf.queryCallers(targetRef, {
+        role,
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.subsystemIds ? { subsystemIds: options.subsystemIds } : {}),
+        ...(options?.allowCallsPreviewFallback !== undefined
+          ? { allowCallsPreviewFallback: options.allowCallsPreviewFallback }
+          : {}),
+        releaseAfterRead: world.cards.size >= LARGE_VAULT_CARD_THRESHOLD,
+      });
+    },
+    queryCartridgeCallLinksForCard(card, _observer, role, directionMode = 'both', limit = 50) {
+      const subId =
+        typeof card.fields?.cartridge_subsystem_id === 'string'
+          ? card.fields.cartridge_subsystem_id.trim()
+          : '';
+      if (!cartridgeShelf || !subId) {
+        return { links: [], hasCallLinkIndex: false, isTruncated: false };
+      }
+      const hdr = cartridgeShelf.loadLidHeader(subId);
+      const isTruncated = hdr?.indexStatus === 'TRUNCATED';
+      const res = cartridgeShelf.queryCallLinksForNuid(subId, card.nuid, {
+        role,
+        directionMode,
+        limit,
+      });
+      return {
+        links: res.links,
+        hasCallLinkIndex: res.hasCallLinkIndex,
+        isTruncated,
+      };
+    },
     getMyceliumNetwork: () => myceliumNetwork,
     getHelheimPager: () => colanderPager,
     close() {

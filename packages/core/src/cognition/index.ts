@@ -20,6 +20,7 @@ export * from './loreScriptCompiler';
 export * from './mcts';
 export * from './sensoryProprioception';
 export * from './cognitiveNode';
+export * from './callBridges';
 export * from './workingDesk';
 export * from './conceptHabitOverlay';
 export * from './runeDescent';

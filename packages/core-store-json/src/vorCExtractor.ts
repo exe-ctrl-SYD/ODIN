@@ -22,6 +22,8 @@ const MAX_C_DECL_LINES = 12;
 const MAX_C_DECL_CHARS = 1024;
 const MAX_C_CALLS_FN = 48;
 const MAX_C_CALLS_OPS = 64;
+const MAX_C_OPS_CALLS_FN = 16;
+const MAX_C_CONFIG_GUARDS = 8;
 const MAX_C_MEMBERS = 12;
 const MAX_C_CONST_TABLE_ENTRIES = 64;
 const MAX_C_CONST_TABLE_CHARS = 3200;
@@ -114,6 +116,10 @@ const C_TYPEDEF_SIMPLE_RE = /^typedef\b[\s\S]*\b([A-Za-z_][A-Za-z0-9_]*)\s*$/;
 const C_TYPEDEF_FN_PTR_RE = /^typedef\b[\s\S]*\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(/;
 const C_DESIGNATED_INIT_RE = /\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)\b/g;
 const C_CALL_TOKEN_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+const C_CONFIG_TOKEN_RE = /\b(CONFIG_[A-Z0-9_]+)\b/g;
+const C_IFDEF_CONFIG_RE = /^#\s*ifdef\s+(CONFIG_[A-Z0-9_]+)\b/;
+const C_IFNDEF_CONFIG_RE = /^#\s*ifndef\s+(CONFIG_[A-Z0-9_]+)\b/;
+const C_IF_CONFIG_RE = /^#\s*(?:if|elif)\b/;
 const C_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const C_STATIC_QUAL_RE = /\bstatic\b/;
 const C_INLINE_QUAL_RE = /\b(?:inline|__inline|__inline__|__always_inline)\b/;
@@ -274,17 +280,85 @@ function cleanDocCommentLine(raw: string): string {
   return s;
 }
 
+function extractDirectiveConfigGuards(cleanedDir: string): string[] {
+  const mIfdef = C_IFDEF_CONFIG_RE.exec(cleanedDir);
+  if (mIfdef) return [mIfdef[1]];
+  const mIfndef = C_IFNDEF_CONFIG_RE.exec(cleanedDir);
+  if (mIfndef) return [`!${mIfndef[1]}`];
+  if (!C_IF_CONFIG_RE.test(cleanedDir)) return [];
+  const out = new Set<string>();
+  C_CONFIG_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = C_CONFIG_TOKEN_RE.exec(cleanedDir)) !== null && out.size < MAX_C_CONFIG_GUARDS) {
+    const token = m[1];
+    const before = cleanedDir.slice(Math.max(0, m.index - 12), m.index);
+    const negated = /!\s*$/.test(before) || /!\s*defined\s*\(\s*$/.test(before);
+    out.add(negated ? `!${token}` : token);
+  }
+  return Array.from(out).sort(compareCodeUnit);
+}
+
+function negateConfigGuard(guard: string): string {
+  return guard.startsWith('!') ? guard.slice(1) : `!${guard}`;
+}
+
+function collectActiveConfigGuards(stack: readonly PpDepthFrame[]): string[] {
+  if (stack.length === 0) return [];
+  const seen = new Set<string>();
+  for (let i = 0; i < stack.length; i += 1) {
+    const guards = stack[i].configGuards;
+    for (let j = 0; j < guards.length; j += 1) {
+      if (seen.size >= MAX_C_CONFIG_GUARDS) break;
+      seen.add(guards[j]);
+    }
+  }
+  return seen.size > 0 ? Array.from(seen).sort(compareCodeUnit) : [];
+}
+
+function extractOpsHolderPrefix(text: string, arrowEndIdx: number): string {
+  // arrowEndIdx points at '>' of '->'. Skip '-' too, then walk backward across chained ident->ident.
+  let end = arrowEndIdx - 2;
+  while (end >= 0 && (text.charCodeAt(end) === 32 || text.charCodeAt(end) === 9)) end -= 1;
+  let start = end;
+  while (start >= 0) {
+    const c = text.charCodeAt(start);
+    if (isIdentCharCode(c) || c === 46 /* . */) {
+      start -= 1;
+      continue;
+    }
+    if (c === 62 /* > */ && start > 0 && text.charCodeAt(start - 1) === 45 /* - */) {
+      start -= 2;
+      continue;
+    }
+    break;
+  }
+  return text.slice(start + 1, end + 1).trim();
+}
+
 function collectCCalls(
   text: string,
   selfName: string,
   outCalls: Set<string>,
   cap: number,
   outDynamicReasons: Set<string>,
+  outOpsCalls?: Set<string>,
+  activeGuards?: readonly string[],
+  outCallConfigGuards?: Map<string, Set<string>>,
 ): void {
   C_CALL_TOKEN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = C_CALL_TOKEN_RE.exec(text)) !== null) {
     const id = m[1];
+    // Indirect ops-struct call (`ops->probe(...)` or `dev->ops->start(...)`): record as declared unresolved, NOT direct call!
+    let prev = m.index - 1;
+    while (prev >= 0 && (text.charCodeAt(prev) === 32 || text.charCodeAt(prev) === 9)) prev -= 1;
+    if (prev >= 1 && text.charCodeAt(prev) === 62 /* > */ && text.charCodeAt(prev - 1) === 45 /* - */) {
+      if (outOpsCalls && id.length >= 2 && !C_KEYWORDS_AND_HELPERS.has(id) && outOpsCalls.size < MAX_C_OPS_CALLS_FN) {
+        const prefix = extractOpsHolderPrefix(text, prev);
+        outOpsCalls.add(prefix ? `${prefix}->${id}` : `->${id}`);
+      }
+      continue;
+    }
     if (C_DYNAMIC_CALLS.has(id)) {
       outDynamicReasons.add('dynamic_symbol');
     }
@@ -295,6 +369,16 @@ function collectCCalls(
       outCalls.size < cap
     ) {
       outCalls.add(id);
+      if (activeGuards && activeGuards.length > 0 && outCallConfigGuards) {
+        let gSet = outCallConfigGuards.get(id);
+        if (!gSet) {
+          gSet = new Set<string>();
+          outCallConfigGuards.set(id, gSet);
+        }
+        for (let g = 0; g < activeGuards.length; g += 1) {
+          if (gSet.size < MAX_C_CONFIG_GUARDS) gSet.add(activeGuards[g]);
+        }
+      }
     }
   }
 }
@@ -505,9 +589,13 @@ interface ActiveCBlock {
   name: string;
   kind: AstSymbolKind;
   exported: boolean;
+  isStatic: boolean;
   startLine: number;
   entryDepth: number;
   calls: Set<string>;
+  opsCalls: Set<string>;
+  symbolConfigGuards: string[];
+  callConfigGuards: Map<string, Set<string>>;
   callCap: number;
   signature?: string;
   docSummary?: string;
@@ -521,6 +609,7 @@ interface ActiveCBlock {
 interface PpDepthFrame {
   beforeDepth: number;
   afterThenDepth: number | null;
+  configGuards: string[];
 }
 
 /**
@@ -573,6 +662,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     const top = active.pop();
     if (!top) return;
     const actualEnd = Math.max(top.startLine, endLine);
+    let callConfigGuardsObj: Record<string, string[]> | undefined;
+    if (top.callConfigGuards.size > 0) {
+      callConfigGuardsObj = {};
+      for (const key of Array.from(top.callConfigGuards.keys()).sort(compareCodeUnit)) {
+        callConfigGuardsObj[key] = Array.from(top.callConfigGuards.get(key)!).sort(compareCodeUnit);
+      }
+    }
     const sym: AstSymbolRecord = {
       name: top.name,
       kind: top.kind,
@@ -581,6 +677,11 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       endLine: actualEnd,
       span: `${normPath}:${top.startLine}-${actualEnd}`,
       calls: Array.from(top.calls).sort(compareCodeUnit),
+      ...(top.isStatic ? { isStatic: true } : {}),
+      ...(top.isOpsTable ? { isOpsTable: true } : {}),
+      ...(top.symbolConfigGuards.length > 0 ? { configGuards: top.symbolConfigGuards } : {}),
+      ...(callConfigGuardsObj ? { callConfigGuards: callConfigGuardsObj } : {}),
+      ...(top.opsCalls.size > 0 ? { opsCalls: Array.from(top.opsCalls).sort(compareCodeUnit) } : {}),
       ...(top.signature ? { signature: top.signature } : {}),
       ...(top.docSummary ? { docSummary: top.docSummary } : {}),
       ...(top.memberEntries.length > 0 ? { membersPreview: top.memberEntries.join(', ') } : {}),
@@ -615,9 +716,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       return;
     }
 
-    // #if / #ifdef / #ifndef / #else / #elif / #endif brace-depth snapshotting
+    // #if / #ifdef / #ifndef / #else / #elif / #endif brace-depth snapshotting + CONFIG_* guard tracking
     if (C_PP_IF_RE.test(cleanedDir)) {
-      ppDepthStack.push({ beforeDepth: depth, afterThenDepth: null });
+      ppDepthStack.push({
+        beforeDepth: depth,
+        afterThenDepth: null,
+        configGuards: extractDirectiveConfigGuards(cleanedDir),
+      });
       return;
     }
     if (C_PP_ELSE_RE.test(cleanedDir)) {
@@ -627,6 +732,11 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
           top.afterThenDepth = depth;
         }
         depth = top.beforeDepth;
+        if (/^#\s*elif\b/.test(cleanedDir)) {
+          top.configGuards = extractDirectiveConfigGuards(cleanedDir);
+        } else {
+          top.configGuards = top.configGuards.map(negateConfigGuard);
+        }
       }
       return;
     }
@@ -652,8 +762,10 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       }
       const body = fnMacro[3] ?? '';
       const calls = new Set<string>();
+      const opsCalls = new Set<string>();
+      const fnMacroGuards = collectActiveConfigGuards(ppDepthStack);
       if (body) {
-        collectCCalls(body, name, calls, MAX_C_CALLS_FN, dynamicReasonSet);
+        collectCCalls(body, name, calls, MAX_C_CALLS_FN, dynamicReasonSet, opsCalls);
       }
       const docSummary = consumeDocSummary();
       emitSymbol({
@@ -664,6 +776,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         endLine: dirEndLine,
         span: `${normPath}:${dirStartLine}-${dirEndLine}`,
         calls: Array.from(calls).sort(compareCodeUnit),
+        ...(fnMacroGuards.length > 0 ? { configGuards: fnMacroGuards } : {}),
+        ...(opsCalls.size > 0 ? { opsCalls: Array.from(opsCalls).sort(compareCodeUnit) } : {}),
         signature: clipText(rawDir, 140),
         ...(docSummary ? { docSummary } : {}),
       });
@@ -717,9 +831,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name: fullName,
         kind: 'function',
         exported: true,
+        isStatic: false,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: MAX_C_CALLS_FN,
         signature: clipText(header, 140),
         docSummary: docSummary
@@ -744,9 +862,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name: varName,
         kind: 'const',
         exported: !isStatic,
+        isStatic,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: MAX_C_CALLS_OPS,
         signature: clipText(`${header} { ... }`, 140),
         ...(docSummary ? { docSummary } : {}),
@@ -768,9 +890,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name: tagName || 'anon_typedef',
         kind,
         exported: true,
+        isStatic: false,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: 0,
         signature: clipText(header, 140),
         ...(docSummary ? { docSummary } : {}),
@@ -794,9 +920,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name,
         kind: 'type',
         exported,
+        isStatic,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: 0,
         signature: clipText(header, 140),
         ...(docSummary ? { docSummary } : {}),
@@ -820,9 +950,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name,
         kind: 'enum',
         exported,
+        isStatic,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: 0,
         signature: clipText(header, 140),
         ...(docSummary ? { docSummary } : {}),
@@ -844,9 +978,13 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         name: fnInfo.name,
         kind: 'function',
         exported,
+        isStatic: fnInfo.isStatic,
         startLine: declStartLine,
         entryDepth: depth,
         calls: new Set<string>(),
+        opsCalls: new Set<string>(),
+        symbolConfigGuards: collectActiveConfigGuards(ppDepthStack),
+        callConfigGuards: new Map(),
         callCap: MAX_C_CALLS_FN,
         signature: fnInfo.signature,
         ...(docSummary ? { docSummary } : {}),
@@ -1067,7 +1205,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
           }
         }
       } else {
-        collectCCalls(code, top.name, top.calls, top.callCap, dynamicReasonSet);
+        const lineGuards = ppDepthStack.length > 0 ? collectActiveConfigGuards(ppDepthStack) : undefined;
+        collectCCalls(code, top.name, top.calls, top.callCap, dynamicReasonSet, top.opsCalls, lineGuards, top.callConfigGuards);
       }
 
       depth = Math.max(0, depth + scan.braceDelta);
@@ -1141,7 +1280,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
                 }
               }
             } else if (top.kind === 'function' || top.kind === 'test') {
-              collectCCalls(inside, top.name, top.calls, top.callCap, dynamicReasonSet);
+              const lineGuards = ppDepthStack.length > 0 ? collectActiveConfigGuards(ppDepthStack) : undefined;
+              collectCCalls(inside, top.name, top.calls, top.callCap, dynamicReasonSet, top.opsCalls, lineGuards, top.callConfigGuards);
             }
             if (top.isTypedefAggregate) {
               active.pop();
@@ -1205,6 +1345,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       ...(sym.signature ? { signature: detach(sym.signature) } : {}),
       ...(sym.docSummary ? { docSummary: detach(sym.docSummary) } : {}),
       ...(sym.calls.length > 0 ? { calls: sym.calls.map(detach) } : {}),
+      ...(sym.configGuards && sym.configGuards.length > 0 ? { configGuards: sym.configGuards.map(detach) } : {}),
+      ...(sym.opsCalls && sym.opsCalls.length > 0 ? { opsCalls: sym.opsCalls.map(detach) } : {}),
       ...(shouldExport ? { exported: true } : {}),
       ...(shouldBeTest ? { kind: 'test' as AstSymbolKind } : {}),
     };

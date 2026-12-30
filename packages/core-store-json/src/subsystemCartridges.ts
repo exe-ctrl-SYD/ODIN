@@ -6,11 +6,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  NodeBoundaryTable,
   compareCodeUnit,
+  computeCallBridgeRollup,
+  projectCallBridgeRollupForRole,
+  type CallBridgeNodeInput,
+  type CallBridgeRollupResult,
   type CoreCardRecord,
   type CoreLinkRecord,
   type CoreWorldState,
+  type LeafCallEdgeInput,
   type ObserverRole,
+  type SubsystemPortManifest,
 } from '@workspace/core';
 import {
   CartridgeConsole,
@@ -20,12 +27,15 @@ import {
   compileSealShardedRom,
   type RomShardName,
 } from './cartridgeRomVault.js';
-import { createFileJournalSpillPort } from './odrerirBlobStore.js';
+import { createFileJournalSpillPort, forEachJsonlLineChunked } from './odrerirBlobStore.js';
 import { writeFileAtomicWithRetry } from './organStateStore.js';
 import { analyzeCrossServiceSeams, toAsciiLower } from './vorCrossServiceSeams.js';
 import { indexRepositoryWithVor } from './vorIndexer.js';
 
 export const SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME = 'cartridge-catalog.json';
+export const CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME = 'call-links.public.jsonl';
+export const CARTRIDGE_CALL_LINKS_GUILD_FILENAME = 'call-links.guild.jsonl';
+export const CARTRIDGE_CALL_LINKS_SECRET_FILENAME = 'call-links.secret.jsonl';
 export const SHELF_L0_INDEX_FILENAME = 'l0-routing.bin';
 export const SHELF_L0_MAGIC = 'ODL0IDX1';
 export const SHELF_L0_VERSION = 1;
@@ -766,6 +776,140 @@ function writeCatalogAllSync(fd: number, buf: Buffer): void {
   }
 }
 
+function renameFileAtomicWithRetry(tmpPath: string, resolved: string): void {
+  assertCatalogPathNotSymlink(tmpPath);
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, resolved);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+        try {
+          if (fs.existsSync(resolved)) {
+            assertCatalogPathNotSymlink(resolved);
+            fs.unlinkSync(resolved);
+          }
+        } catch {
+          // retry rename on next pass
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export interface CartridgeCallLinkEntry {
+  readonly sourceNuid: string;
+  readonly targetNuid: string;
+  readonly relationshipType: 'calls' | 'tests';
+  readonly shard: RomShardName;
+  readonly subsystemId: string;
+  readonly configGuards?: readonly string[];
+  readonly confirmation: 'Box-confirmed';
+}
+
+export interface CartridgeCallerHit {
+  readonly subsystemId: string;
+  readonly sourceNuid: string;
+  readonly targetNuid: string;
+  readonly callerSymbol: string;
+  readonly callerFile: string;
+  readonly shard: RomShardName;
+  readonly relationshipType: 'calls' | 'tests';
+  readonly configGuards?: readonly string[];
+  readonly confirmation: 'Box-confirmed' | 'partial';
+  readonly card?: CoreCardRecord | null;
+}
+
+export interface CartridgeCallerQueryResult {
+  readonly targetRef: string;
+  readonly targetSymbol?: string;
+  readonly targetNuids: readonly string[];
+  readonly callers: readonly CartridgeCallerHit[];
+  readonly totalMatches: number;
+  readonly answerLabel: 'Box-confirmed' | 'partial';
+  readonly partial: boolean;
+  readonly graphCompleteness: 'box_confirmed' | 'partial_calls_preview' | 'partial_truncated';
+  readonly usedCallLinkIndex: boolean;
+  readonly truncatedCartridges: readonly string[];
+  readonly searchedCartridges: readonly string[];
+}
+
+function callLinksFilenameForShard(shard: RomShardName): string {
+  if (shard === 'secret') return CARTRIDGE_CALL_LINKS_SECRET_FILENAME;
+  if (shard === 'guild') return CARTRIDGE_CALL_LINKS_GUILD_FILENAME;
+  return CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME;
+}
+
+function makeStreamingJsonlWriter(finalPath: string): {
+  pushLine: (line: string) => void;
+  commit: () => number;
+  abort: () => void;
+} {
+  const resolved = path.resolve(finalPath);
+  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++catalogTmpSeq}`;
+  let fd = -1;
+  let lineCount = 0;
+  let pending: string[] = [];
+  let pendingChars = 0;
+  const flush = (): void => {
+    if (pending.length === 0) return;
+    if (fd === -1) {
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      assertCatalogPathNotSymlink(resolved);
+      fd = fs.openSync(tmpPath, 'wx');
+      assertCatalogPathNotSymlink(tmpPath);
+    }
+    const chunk = pending.length === 1 ? pending[0] : pending.join('');
+    pending = [];
+    pendingChars = 0;
+    writeCatalogAllSync(fd, Buffer.from(chunk, 'utf8'));
+  };
+  return {
+    pushLine(line: string): void {
+      lineCount += 1;
+      pending.push(line);
+      pendingChars += line.length;
+      if (pendingChars >= CATALOG_WRITE_BATCH_BYTES) {
+        flush();
+      }
+    },
+    commit(): number {
+      flush();
+      if (fd === -1) {
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        assertCatalogPathNotSymlink(resolved);
+        fd = fs.openSync(tmpPath, 'wx');
+        assertCatalogPathNotSymlink(tmpPath);
+      }
+      fs.closeSync(fd);
+      fd = -1;
+      renameFileAtomicWithRetry(tmpPath, resolved);
+      return lineCount;
+    },
+    abort(): void {
+      pending = [];
+      pendingChars = 0;
+      if (fd !== -1) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+        fd = -1;
+      }
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup error
+      }
+    },
+  };
+}
+
 function writeCatalogJsonStreaming(
   catalogPath: string,
   catalogShell: SubsystemCartridgeCatalog,
@@ -846,28 +990,8 @@ function writeCatalogJsonStreaming(
     fs.closeSync(fd);
     fd = -1;
 
-    assertCatalogPathNotSymlink(tmpPath);
-    const maxAttempts = 4;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        fs.renameSync(tmpPath, resolved);
-        return;
-      } catch (err: unknown) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
-          try {
-            if (fs.existsSync(resolved)) {
-              assertCatalogPathNotSymlink(resolved);
-              fs.unlinkSync(resolved);
-            }
-          } catch {
-            // retry rename on next pass
-          }
-          continue;
-        }
-        throw err;
-      }
-    }
+    renameFileAtomicWithRetry(tmpPath, resolved);
+    return;
   } catch (err) {
     if (fd !== -1) {
       try {
@@ -923,12 +1047,32 @@ export function compileSubsystemCartridge(
     let cartLinkSpillDir: string | null = null;
     let cartLinkSpillPort: ReturnType<typeof createFileJournalSpillPort> | null = null;
 
+    const callLinksPubPath = path.join(romDir, CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME);
+    const callLinksSecPath = path.join(romDir, CARTRIDGE_CALL_LINKS_SECRET_FILENAME);
+    const callLinksPubWriter = makeStreamingJsonlWriter(callLinksPubPath);
+    const callLinksSecWriter = makeStreamingJsonlWriter(callLinksSecPath);
+    let callLinksSecCount = 0;
+    let callLinksCommitted = false;
+
     const flushCartLinkSpillPending = (): void => {
       if (!cartLinkSpillPort || cartLinkSpillPendingLines.length === 0) return;
       cartLinkSpillPort.appendLines(cartLinkSpillPendingLines);
       cartLinkSpillPendingLines.length = 0;
     };
     const recordCartLink = (link: CoreLinkRecord): void => {
+      if (link.relationshipType === 'calls' || link.relationshipType === 'tests') {
+        const callTuple =
+          link.configGuards && link.configGuards.length > 0
+            ? [link.sourceNuid, link.targetNuid, link.relationshipType, link.configGuards]
+            : [link.sourceNuid, link.targetNuid, link.relationshipType];
+        const callLine = `${JSON.stringify(callTuple)}\n`;
+        if (link.isSecret === true) {
+          callLinksSecCount += 1;
+          callLinksSecWriter.pushLine(callLine);
+        } else {
+          callLinksPubWriter.pushLine(callLine);
+        }
+      }
       const tuple: CompactRomLinkTuple = [link.sourceNuid, link.targetNuid, link.relationshipType];
       if (cartLinkSpillPort) {
         cartLinkSpillPendingLines.push(`${JSON.stringify(tuple)}\n`);
@@ -1255,6 +1399,18 @@ export function compileSubsystemCartridge(
       };
       writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
     }
+    callLinksPubWriter.commit();
+    if (callLinksSecCount > 0) {
+      callLinksSecWriter.commit();
+    } else {
+      callLinksSecWriter.abort();
+      try {
+        if (fs.existsSync(callLinksSecPath)) fs.unlinkSync(callLinksSecPath);
+      } catch {
+        // non-fatal stale secret file cleanup
+      }
+    }
+    callLinksCommitted = true;
     files.length = 0;
     symbolMap.clear();
     exportedKsymSet.clear();
@@ -1292,6 +1448,10 @@ export function compileSubsystemCartridge(
       seamsSeen,
     };
     } finally {
+      if (!callLinksCommitted) {
+        callLinksPubWriter.abort();
+        callLinksSecWriter.abort();
+      }
       cleanupCartLinkSpill();
     }
   } catch (err) {
@@ -3198,6 +3358,428 @@ export class SubsystemCartridgeShelf {
     }
     this.unmount(safeId);
     return { subsystemId: safeId, evictedCount: evictedNuids.size };
+  }
+
+  public hasCallLinkIndex(subsystemId: string): boolean {
+    const safeId = validateSubsystemId(subsystemId);
+    const romDir = this.getRomDir(safeId);
+    return (
+      fs.existsSync(path.join(romDir, CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME)) ||
+      fs.existsSync(path.join(romDir, CARTRIDGE_CALL_LINKS_GUILD_FILENAME)) ||
+      fs.existsSync(path.join(romDir, CARTRIDGE_CALL_LINKS_SECRET_FILENAME))
+    );
+  }
+
+  public queryCallLinksForNuid(
+    subsystemId: string,
+    nuid: string,
+    options: {
+      readonly role?: ObserverRole;
+      readonly directionMode?: 'both' | 'incoming' | 'outgoing';
+      readonly limit?: number;
+    } = {},
+  ): { readonly links: readonly CartridgeCallLinkEntry[]; readonly hasCallLinkIndex: boolean } {
+    const safeId = validateSubsystemId(subsystemId);
+    const role: ObserverRole = options.role ?? 'creator';
+    const dirMode = options.directionMode ?? 'both';
+    const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)));
+    if (!this.hasCallLinkIndex(safeId)) {
+      return { links: [], hasCallLinkIndex: false };
+    }
+    const romDir = this.getRomDir(safeId);
+    const allowedShards = allowedShardsForRole(role);
+    const out: CartridgeCallLinkEntry[] = [];
+    for (const shard of allowedShards) {
+      const filePath = path.join(romDir, callLinksFilenameForShard(shard));
+      if (!fs.existsSync(filePath)) continue;
+      forEachJsonlLineChunked(filePath, (line) => {
+        if (out.length >= limit) return;
+        let tuple: unknown;
+        try {
+          tuple = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!Array.isArray(tuple) || tuple.length < 3) return;
+        const src = String(tuple[0] ?? '');
+        const tgt = String(tuple[1] ?? '');
+        const rel = tuple[2] === 'tests' ? 'tests' : 'calls';
+        const matchOut = (dirMode === 'both' || dirMode === 'outgoing') && src === nuid;
+        const matchIn = (dirMode === 'both' || dirMode === 'incoming') && tgt === nuid;
+        if (!matchOut && !matchIn) return;
+        const guards =
+          Array.isArray(tuple[3]) && tuple[3].length > 0
+            ? tuple[3].filter((g): g is string => typeof g === 'string').sort(compareCodeUnit)
+            : undefined;
+        out.push({
+          sourceNuid: src,
+          targetNuid: tgt,
+          relationshipType: rel,
+          shard,
+          subsystemId: safeId,
+          ...(guards ? { configGuards: guards } : {}),
+          confirmation: 'Box-confirmed',
+        });
+      });
+      if (out.length >= limit) break;
+    }
+    out.sort(
+      (a, b) =>
+        compareCodeUnit(a.sourceNuid, b.sourceNuid) ||
+        compareCodeUnit(a.targetNuid, b.targetNuid) ||
+        compareCodeUnit(a.relationshipType, b.relationshipType),
+    );
+    return { links: out.slice(0, limit), hasCallLinkIndex: true };
+  }
+
+  public queryCallers(
+    targetRefOrSymbol: string,
+    options: {
+      readonly role?: ObserverRole;
+      readonly subsystemIds?: readonly string[];
+      readonly limit?: number;
+      readonly useL0Index?: boolean;
+      readonly allowCallsPreviewFallback?: boolean;
+      readonly releaseAfterRead?: boolean;
+    } = {},
+  ): CartridgeCallerQueryResult {
+    const trimmed = String(targetRefOrSymbol ?? '').trim();
+    const role: ObserverRole = options.role ?? 'creator';
+    const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 25)));
+    const allowPreview = options.allowCallsPreviewFallback !== false;
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = !releaseAfterRead;
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+
+    const resolved = this.resolveRefInShelf(trimmed, {
+      role,
+      ...(options.subsystemIds ? { subsystemIds: options.subsystemIds } : {}),
+      ...(options.useL0Index !== undefined ? { useL0Index: options.useL0Index } : {}),
+      maxCandidates: 8,
+      autoMount,
+      releaseAfterRead,
+    });
+
+    const targetNuidSet = new Set<string>();
+    const targetSubSet = new Set<string>();
+    let targetSymbol: string | undefined;
+    for (const h of resolved.hits) {
+      targetNuidSet.add(h.nuid);
+      targetSubSet.add(h.subsystemId);
+      if (!targetSymbol && typeof h.card.fields?.symbol_name === 'string') {
+        targetSymbol = h.card.fields.symbol_name;
+      }
+    }
+    if (!targetSymbol && trimmed && !trimmed.startsWith('ODIN-') && !trimmed.includes('/')) {
+      targetSymbol = trimmed;
+    }
+
+    if (targetSymbol) {
+      const discovered = discoverCartridgeDirs(this.cartridgesDir);
+      for (const d of discovered) {
+        if (filterIds && !filterIds.has(d.subsystemId)) continue;
+        if (targetSubSet.has(d.subsystemId)) continue;
+        const hdr = loadSubsystemCartridgeLidHeader(d.romDir);
+        if (hdr && hdr.consumedKsyms.includes(targetSymbol)) {
+          targetSubSet.add(d.subsystemId);
+        }
+      }
+    }
+
+    const searchedCartridges = Array.from(targetSubSet).sort(compareCodeUnit);
+    const allowedShards = allowedShardsForRole(role);
+    const truncatedCartridges = new Set<string>(resolved.truncatedCartridges);
+    let usedCallLinkIndex = false;
+    let usedPreviewFallback = false;
+
+    interface RawCallerMatch {
+      subsystemId: string;
+      sourceNuid: string;
+      targetNuid: string;
+      shard: RomShardName;
+      relationshipType: 'calls' | 'tests';
+      configGuards?: readonly string[];
+      confirmation: 'Box-confirmed' | 'partial';
+    }
+    const rawMatches: RawCallerMatch[] = [];
+    const seenPairs = new Set<string>();
+
+    for (const subId of searchedCartridges) {
+      const hdr = this.loadLidHeader(subId);
+      if (hdr && hdr.indexStatus === 'TRUNCATED') {
+        truncatedCartridges.add(subId);
+      }
+      if (this.hasCallLinkIndex(subId)) {
+        usedCallLinkIndex = true;
+        if (targetNuidSet.size === 0) continue;
+        const romDir = this.getRomDir(subId);
+        for (const shard of allowedShards) {
+          const filePath = path.join(romDir, callLinksFilenameForShard(shard));
+          if (!fs.existsSync(filePath)) continue;
+          forEachJsonlLineChunked(filePath, (line) => {
+            let tuple: unknown;
+            try {
+              tuple = JSON.parse(line);
+            } catch {
+              return;
+            }
+            if (!Array.isArray(tuple) || tuple.length < 3) return;
+            const src = String(tuple[0] ?? '');
+            const tgt = String(tuple[1] ?? '');
+            if (!targetNuidSet.has(tgt)) return;
+            const rel = tuple[2] === 'tests' ? 'tests' : 'calls';
+            const dedupeKey = `${subId}|${src}|${tgt}|${rel}`;
+            if (seenPairs.has(dedupeKey)) return;
+            seenPairs.add(dedupeKey);
+            const guards =
+              Array.isArray(tuple[3]) && tuple[3].length > 0
+                ? tuple[3].filter((g): g is string => typeof g === 'string').sort(compareCodeUnit)
+                : undefined;
+            rawMatches.push({
+              subsystemId: subId,
+              sourceNuid: src,
+              targetNuid: tgt,
+              shard,
+              relationshipType: rel,
+              ...(guards ? { configGuards: guards } : {}),
+              confirmation: 'Box-confirmed',
+            });
+          });
+        }
+      } else if (allowPreview && targetSymbol) {
+        usedPreviewFallback = true;
+        const escaped = targetSymbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const previewRe = new RegExp(`\\b${escaped}\\b`);
+        this.withRoleReader(
+          subId,
+          role,
+          autoMount,
+          (reader) => {
+            const nuids = reader.listIndexedNuids();
+            for (const nuid of nuids) {
+              const card = reader.readCardByNuid(nuid);
+              if (!card || String(card.sig || card.type || '').toUpperCase() !== 'TEC') continue;
+              const preview = String(card.fields?.calls_preview ?? '');
+              if (!preview || !previewRe.test(preview)) continue;
+              const dedupeKey = `${subId}|${nuid}|${targetSymbol}|calls`;
+              if (seenPairs.has(dedupeKey)) continue;
+              seenPairs.add(dedupeKey);
+              rawMatches.push({
+                subsystemId: subId,
+                sourceNuid: nuid,
+                targetNuid: resolved.hits[0]?.nuid ?? targetSymbol,
+                shard: classifyCardRomShard(card),
+                relationshipType: 'calls',
+                confirmation: 'partial',
+              });
+            }
+          },
+          releaseAfterRead,
+        );
+      }
+    }
+
+    rawMatches.sort(
+      (a, b) =>
+        compareCodeUnit(a.subsystemId, b.subsystemId) ||
+        compareCodeUnit(a.sourceNuid, b.sourceNuid) ||
+        compareCodeUnit(a.targetNuid, b.targetNuid),
+    );
+    const totalMatches = rawMatches.length;
+    const bounded = rawMatches.slice(0, limit);
+
+    const callers: CartridgeCallerHit[] = [];
+    const bySub = new Map<string, RawCallerMatch[]>();
+    for (const m of bounded) {
+      let list = bySub.get(m.subsystemId);
+      if (!list) {
+        list = [];
+        bySub.set(m.subsystemId, list);
+      }
+      list.push(m);
+    }
+
+    for (const subId of Array.from(bySub.keys()).sort(compareCodeUnit)) {
+      const group = bySub.get(subId)!;
+      this.withRoleReader(
+        subId,
+        role,
+        autoMount,
+        (reader) => {
+          for (const m of group) {
+            const card = reader.readCardByNuid(m.sourceNuid);
+            if (!card) continue;
+            if (role !== 'creator' && card.boundary?.state === 'sealed') continue;
+            callers.push({
+              subsystemId: subId,
+              sourceNuid: m.sourceNuid,
+              targetNuid: m.targetNuid,
+              callerSymbol: String(card.fields?.symbol_name ?? card.title),
+              callerFile: normalizeRelPath(String(card.fields?.file_path ?? '')),
+              shard: m.shard,
+              relationshipType: m.relationshipType,
+              ...(m.configGuards ? { configGuards: m.configGuards } : {}),
+              confirmation: m.confirmation,
+              card,
+            });
+          }
+        },
+        releaseAfterRead,
+      );
+    }
+    callers.sort(
+      (a, b) =>
+        compareCodeUnit(a.callerFile, b.callerFile) ||
+        compareCodeUnit(a.callerSymbol, b.callerSymbol) ||
+        compareCodeUnit(a.sourceNuid, b.sourceNuid),
+    );
+
+    const truncList = Array.from(truncatedCartridges).sort(compareCodeUnit);
+    const isPartial = usedPreviewFallback || truncList.length > 0;
+    const graphCompleteness: CartridgeCallerQueryResult['graphCompleteness'] = usedPreviewFallback
+      ? 'partial_calls_preview'
+      : truncList.length > 0
+        ? 'partial_truncated'
+        : 'box_confirmed';
+
+    return {
+      targetRef: trimmed,
+      ...(targetSymbol ? { targetSymbol } : {}),
+      targetNuids: Array.from(targetNuidSet).sort(compareCodeUnit),
+      callers,
+      totalMatches,
+      answerLabel: isPartial ? 'partial' : 'Box-confirmed',
+      partial: isPartial,
+      graphCompleteness,
+      usedCallLinkIndex,
+      truncatedCartridges: truncList,
+      searchedCartridges,
+    };
+  }
+
+  public buildCallBridgeRollup(
+    options: {
+      readonly role?: ObserverRole;
+      readonly subsystemIds?: readonly string[];
+      readonly rootId?: string;
+      readonly strictConservation?: boolean;
+    } = {},
+  ): CallBridgeRollupResult {
+    const role: ObserverRole = options.role ?? 'creator';
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+    const allowedShards = allowedShardsForRole(role);
+    const allowedShardSet = new Set<RomShardName>(allowedShards);
+    const boundaryTable = new NodeBoundaryTable();
+    const nodes: CallBridgeNodeInput[] = [];
+    const portsBySubsystem = new Map<string, SubsystemPortManifest>();
+    const discovered = discoverCartridgeDirs(this.cartridgesDir).filter(
+      (d) => !filterIds || filterIds.has(d.subsystemId),
+    );
+
+    let nextBoundaryId = 1;
+    const opsUnresolvedEdges: LeafCallEdgeInput[] = [];
+    for (const d of discovered) {
+      const cat = loadSubsystemCartridgeCatalog(d.romDir);
+      if (!cat) continue;
+      portsBySubsystem.set(cat.subsystemId, {
+        exportedKsyms: cat.exportedKsyms,
+        syscalls: cat.syscalls,
+        uapiEndpoints: cat.uapiEndpoints,
+        opsTables: cat.opsTables,
+      });
+      this.withRoleReader(
+        cat.subsystemId,
+        role,
+        false,
+        (reader) => {
+          for (const symName of Object.keys(cat.symbols)) {
+            const entries = cat.symbols[symName];
+            if (!Array.isArray(entries)) continue;
+            for (const entry of entries) {
+              if (!allowedShardSet.has(entry.shard)) continue;
+              const card = reader.readCardByNuid(entry.nuid);
+              if (!card) continue;
+              const bId = nextBoundaryId;
+              nextBoundaryId += 1;
+              if (card.boundary) {
+                boundaryTable.setBoundary(bId, card.boundary);
+              }
+              nodes.push({
+                nuid: card.nuid,
+                symbolName: String(card.fields?.symbol_name ?? symName),
+                filePath: normalizeRelPath(String(card.fields?.file_path ?? entry.filePath)),
+                subsystemId: cat.subsystemId,
+                isStatic: card.fields?.is_static === true,
+                isExported: card.fields?.exported !== false,
+                isOpsTable: card.fields?.is_ops_table === true,
+                boundaryNodeId: bId,
+              });
+              const rawOpsCalls = card.fields?.ops_calls_unresolved;
+              if (Array.isArray(rawOpsCalls) && rawOpsCalls.length > 0) {
+                const symGuards = Array.isArray(card.fields?.config_guards)
+                  ? card.fields.config_guards.filter((g): g is string => typeof g === 'string')
+                  : undefined;
+                for (const slot of rawOpsCalls) {
+                  if (typeof slot !== 'string' || !slot) continue;
+                  opsUnresolvedEdges.push({
+                    sourceNuid: card.nuid,
+                    targetNuid: '',
+                    opsDeclaredUnresolved: true,
+                    opsSlot: slot,
+                    isSecret: entry.shard === 'secret' || card.boundary?.state === 'sealed',
+                    ...(symGuards && symGuards.length > 0 ? { configGuards: symGuards } : {}),
+                  });
+                }
+              }
+            }
+          }
+        },
+        true,
+      );
+    }
+
+    const rollup = computeCallBridgeRollup(
+      nodes,
+      (visitEdge: (edge: LeafCallEdgeInput) => void) => {
+        for (const d of discovered) {
+          for (const shard of allowedShards) {
+            const filePath = path.join(d.romDir, callLinksFilenameForShard(shard));
+            if (!fs.existsSync(filePath)) continue;
+            forEachJsonlLineChunked(filePath, (line) => {
+              let tuple: unknown;
+              try {
+                tuple = JSON.parse(line);
+              } catch {
+                return;
+              }
+              if (!Array.isArray(tuple) || tuple.length < 3) return;
+              const guards =
+                Array.isArray(tuple[3]) && tuple[3].length > 0
+                  ? tuple[3].filter((g): g is string => typeof g === 'string')
+                  : undefined;
+              visitEdge({
+                sourceNuid: String(tuple[0] ?? ''),
+                targetNuid: String(tuple[1] ?? ''),
+                relationshipType: tuple[2] === 'tests' ? 'tests' : 'calls',
+                isSecret: shard === 'secret',
+                ...(guards ? { configGuards: guards } : {}),
+              });
+            });
+          }
+        }
+        for (let i = 0; i < opsUnresolvedEdges.length; i += 1) {
+          visitEdge(opsUnresolvedEdges[i]);
+        }
+      },
+      {
+        ...(options.rootId ? { rootId: options.rootId } : {}),
+        portsBySubsystem,
+        boundaryTable,
+        strictConservation: options.strictConservation !== false,
+      },
+    );
+
+    return projectCallBridgeRollupForRole(rollup, role);
   }
 
   /**

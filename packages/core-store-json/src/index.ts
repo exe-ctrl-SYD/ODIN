@@ -5383,6 +5383,9 @@ export {
   SHELF_L0_HEADER_BYTES,
   CARTRIDGE_KERNEL_ROOT_NUID,
   DEFAULT_SHELF_MAX_OPEN_READERS,
+  CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME,
+  CARTRIDGE_CALL_LINKS_GUILD_FILENAME,
+  CARTRIDGE_CALL_LINKS_SECRET_FILENAME,
   cartridgeLidNuid,
   isDerivedCartridgeCard,
   isDerivedCartridgeLink,
@@ -5394,6 +5397,9 @@ export {
   SubsystemCartridgeShelf,
 } from './subsystemCartridges.js';
 export type {
+  CartridgeCallLinkEntry,
+  CartridgeCallerHit,
+  CartridgeCallerQueryResult,
   SubsystemCartridgeFileEntry,
   SubsystemCartridgeSymbolEntry,
   SubsystemCartridgeCatalog,
