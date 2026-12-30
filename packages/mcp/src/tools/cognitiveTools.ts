@@ -79,7 +79,7 @@ import {
   isTransientCartridgeBoxCard,
   type OdinMcpSession,
 } from '../headlessSession';
-import { getAdjacencyForBatch, getWorldAdjacencyIndex, type WorldAdjacencySlice } from './pantheonTools';
+import { getAdjacencyForBatch, getWorldAdjacencyIndex, resolveOdinRepoRoot, type WorldAdjacencySlice } from './pantheonTools';
 import { isCodeStructureCard } from '../idleSleep';
 import { isSleipnirEarMatch, isSleipnirMouthFailure } from '../sleipnirReflex';
 import { runEpistemicTopographyScout } from '../valkyrieDiamonds';
@@ -94,7 +94,6 @@ import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '
 import {
   isGjallarhornAmbiguous,
   loadChangedFileContentsFromRepo,
-  resolveBreakerRepoRoot,
   soundGjallarhornPlan,
 } from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
@@ -335,7 +334,7 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
             changedPaths,
             ...(args.limit !== undefined ? { limit: args.limit } : {}),
             cartridgeShelf: session.getCartridgeShelf?.() ?? undefined,
-            changedFileContents: loadChangedFileContentsFromRepo(resolveBreakerRepoRoot(), changedPaths),
+            changedFileContents: loadChangedFileContentsFromRepo(resolveOdinRepoRoot(), changedPaths),
           },
         );
         if (isGjallarhornAmbiguous(planRes)) {

@@ -8,6 +8,7 @@ import {
   buildEpistemicWorldIndex,
   compareCodeUnit,
   createInfluenceFieldSet,
+  stableJsonStringify,
   diffuseChannel,
   filterCardForObserver,
   huginnNavigator,
@@ -287,25 +288,112 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function stableJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    let out = '[';
-    for (let i = 0; i < value.length; i += 1) {
-      if (i > 0) out += ',';
-      out += stableJson(value[i]);
+function jsonHasDuplicateObjectKeys(text: string): boolean {
+  let i = 0;
+  const n = text.length;
+  const skipWs = (): void => {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i += 1;
+      else break;
     }
-    return `${out}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort(compareCodeUnit);
-  let out = '{';
-  for (let i = 0; i < keys.length; i += 1) {
-    if (i > 0) out += ',';
-    const key = keys[i]!;
-    out += `${JSON.stringify(key)}:${stableJson(obj[key])}`;
-  }
-  return `${out}}`;
+  };
+  const parseString = (): string | null => {
+    if (text[i] !== '"') return null;
+    i += 1;
+    let out = '';
+    while (i < n) {
+      const c = text[i]!;
+      i += 1;
+      if (c === '"') return out;
+      if (c !== '\\') {
+        out += c;
+        continue;
+      }
+      if (i >= n) return null;
+      const e = text[i]!;
+      i += 1;
+      if (e === 'u') {
+        if (i + 4 > n) return null;
+        out += text.slice(i, i + 4);
+        i += 4;
+        continue;
+      }
+      out += e;
+    }
+    return null;
+  };
+  const walk = (): boolean => {
+    skipWs();
+    if (i >= n) return false;
+    const c = text[i]!;
+    if (c === '"') return parseString() !== null;
+    if (c === '{') {
+      i += 1;
+      skipWs();
+      const keys = new Set<string>();
+      if (text[i] === '}') {
+        i += 1;
+        return true;
+      }
+      while (i < n) {
+        skipWs();
+        const key = parseString();
+        if (key === null) return false;
+        if (keys.has(key)) {
+          duplicateFound = true;
+          return false;
+        }
+        keys.add(key);
+        skipWs();
+        if (text[i] !== ':') return false;
+        i += 1;
+        if (!walk()) return false;
+        skipWs();
+        if (text[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (text[i] === '}') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (c === '[') {
+      i += 1;
+      skipWs();
+      if (text[i] === ']') {
+        i += 1;
+        return true;
+      }
+      while (i < n) {
+        if (!walk()) return false;
+        skipWs();
+        if (text[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (text[i] === ']') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === ',' || ch === '}' || ch === ']' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') break;
+      i += 1;
+    }
+    return true;
+  };
+  let duplicateFound = false;
+  walk();
+  return duplicateFound;
 }
 
 function tokenizeScriptCommand(command: string): string[] {
@@ -331,6 +419,28 @@ function isTestScriptName(name: string): boolean {
   return n === 'test' || n.startsWith('test:');
 }
 
+function isPlainRelativeTestFilePath(raw: string): boolean {
+  const tok = String(raw ?? '');
+  if (!tok || tok.startsWith('/') || tok.startsWith('~') || tok.includes('\\') || tok.includes(':')) return false;
+  for (let i = 0; i < tok.length; i += 1) {
+    const c = tok.charCodeAt(i);
+    const ok =
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 46 ||
+      c === 95 ||
+      c === 47 ||
+      c === 45;
+    if (!ok) return false;
+  }
+  const parts = tok.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') return false;
+  }
+  return isGenericTestFilePath(tok);
+}
+
 function addedTestFilesFromScriptTokens(beforeTokens: readonly string[], afterTokens: readonly string[]): string[] | null {
   const added: string[] = [];
   let i = 0;
@@ -340,7 +450,7 @@ function addedTestFilesFromScriptTokens(beforeTokens: readonly string[], afterTo
       i += 1;
       continue;
     }
-    if (tok.startsWith('-') || !isGenericTestFilePath(tok)) return null;
+    if (tok.startsWith('-') || !isPlainRelativeTestFilePath(tok)) return null;
     added.push(normalizeRepoPath(tok));
   }
   if (i !== beforeTokens.length) return null;
@@ -378,6 +488,9 @@ export function classifyPackageJsonMainBusChange(
   if (!contents || typeof contents.before !== 'string' || typeof contents.after !== 'string') {
     return fail('content_unavailable');
   }
+  if (jsonHasDuplicateObjectKeys(contents.before) || jsonHasDuplicateObjectKeys(contents.after)) {
+    return fail('duplicate_json_keys');
+  }
   let beforeParsed: unknown;
   let afterParsed: unknown;
   try {
@@ -401,7 +514,7 @@ export function classifyPackageJsonMainBusChange(
 
   for (const key of beforeKeys) {
     if (key === 'scripts') continue;
-    if (stableJson(beforeParsed[key]) !== stableJson(afterParsed[key])) {
+    if (stableJsonStringify(beforeParsed[key]) !== stableJsonStringify(afterParsed[key])) {
       if (key === 'dependencies' || key === 'devDependencies' || key === 'optionalDependencies' || key === 'peerDependencies') {
         return fail('dependency_or_field_change');
       }
@@ -447,8 +560,8 @@ export function classifyPackageJsonMainBusChange(
         if (!afterSet.has(tok) && isGenericTestFilePath(tok)) return fail('removed_tests');
       }
       for (const tok of afterTokens) {
-        if (!beforeSet.has(tok) && !tok.startsWith('-') && !isGenericTestFilePath(tok)) {
-          return fail('changed_runner_flags_or_commands');
+        if (!beforeSet.has(tok) && !tok.startsWith('-') && !isPlainRelativeTestFilePath(tok)) {
+          return fail(isGenericTestFilePath(tok) ? 'unsafe_test_path' : 'changed_runner_flags_or_commands');
         }
       }
       return fail('changed_runner_flags_or_commands');
@@ -487,7 +600,7 @@ function fingerprintChangedFileContents(
   return parts.join('\u001e');
 }
 
-function isContainedInside(rootReal: string, candidateReal: string): boolean {
+export function isContainedInside(rootReal: string, candidateReal: string): boolean {
   const rel = path.relative(rootReal, candidateReal);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
@@ -517,13 +630,47 @@ function gitMergeBase(repoRoot: string, ref: string): string | undefined {
   }
 }
 
+function gitRevParse(repoRoot: string, rev: string): string | undefined {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--verify', rev], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolvePlanBaseCommit(repoRoot: string, explicitBase?: string): string | undefined {
+  const refs = explicitBase && explicitBase.trim()
+    ? [explicitBase.trim()]
+    : ['origin/main', 'main', 'origin/master', 'master'];
+  for (const ref of refs) {
+    const merged = gitMergeBase(repoRoot, ref);
+    if (merged) return merged;
+    const parsed = gitRevParse(repoRoot, ref);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+function gitIndexMatchesWorktree(repoRoot: string, rel: string, worktreeText: string): boolean {
+  const indexed = gitShowFile(repoRoot, `:${rel}`);
+  return typeof indexed === 'string' && indexed === worktreeText;
+}
+
 /**
  * Load before/after package.json text from a real repo checkout.
- * Uncommitted edits compare HEAD vs working tree; committed branch edits compare merge-base vs working tree.
+ * Before is the merge-base with the plan base (CLI `--base`, else main).
+ * After is the working tree. Fail closed when the base cannot be determined
+ * or the index differs from the working tree.
  */
 export function loadChangedFileContentsFromRepo(
   repoRoot: string,
   changedPaths: readonly string[],
+  baseRef?: string,
 ): Record<string, ChangedFileContents> {
   const out: Record<string, ChangedFileContents> = Object.create(null);
   let rootReal: string;
@@ -532,6 +679,8 @@ export function loadChangedFileContentsFromRepo(
   } catch {
     return out;
   }
+
+  const baseCommit = resolvePlanBaseCommit(rootReal, baseRef);
 
   for (const raw of changedPaths) {
     if (!isPackageJsonPath(raw)) continue;
@@ -547,42 +696,19 @@ export function loadChangedFileContentsFromRepo(
       after = undefined;
     }
 
-    const head = gitShowFile(rootReal, `HEAD:${rel}`);
     let before: string | undefined;
-    if (typeof head === 'string' && typeof after === 'string' && head !== after) {
-      before = head;
-    } else {
-      const refs = ['origin/main', 'main', 'origin/master', 'master'];
-      for (const ref of refs) {
-        const base = gitMergeBase(rootReal, ref);
-        if (!base) continue;
-        const baseContent = gitShowFile(rootReal, `${base}:${rel}`);
-        if (typeof baseContent === 'string' && typeof after === 'string' && baseContent !== after) {
-          before = baseContent;
-          break;
-        }
-        if (typeof baseContent === 'string' && before === undefined) {
-          before = baseContent;
-        }
-      }
-      if (before === undefined && typeof head === 'string') before = head;
+    if (typeof after === 'string' && gitIndexMatchesWorktree(rootReal, rel, after) && baseCommit) {
+      before = gitShowFile(rootReal, `${baseCommit}:${rel}`);
     }
 
     const entry: ChangedFileContents = {
       ...(typeof before === 'string' ? { before } : {}),
-      ...(typeof after === 'string' ? { after } : {}),
+      ...(typeof after === 'string' && typeof before === 'string' ? { after } : {}),
     };
     out[rel] = entry;
     if (raw !== rel) out[raw] = entry;
   }
   return out;
-}
-
-export function resolveBreakerRepoRoot(explicitRoot?: string): string {
-  const envRoot = typeof process.env.ODIN_REPO_ROOT === 'string' ? process.env.ODIN_REPO_ROOT.trim() : '';
-  if (explicitRoot && explicitRoot.trim()) return path.resolve(explicitRoot.trim());
-  if (envRoot) return path.resolve(envRoot);
-  return process.cwd();
 }
 
 function readCardFilePath(card: CoreCardRecord): string {

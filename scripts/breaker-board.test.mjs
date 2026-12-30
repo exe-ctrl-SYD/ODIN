@@ -525,11 +525,16 @@ function pkgJson(scripts, extra = {}) {
 }
 
 function gitInitCommit(dir) {
-  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'breaker@example.test'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'breaker'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+}
+
+function gitCommitAll(dir, message) {
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', message], { cwd: dir, stdio: 'ignore' });
 }
 
 test('BreakerBoard 9: package.json test-add-only is not main bus; every other config change fail-closes', async () => {
@@ -556,6 +561,7 @@ test('BreakerBoard 9: package.json test-add-only is not main bus; every other co
     writeFile(dir, 'package.json', beforePkg);
     gitInitCommit(dir);
     writeFile(dir, 'package.json', afterAdd);
+    execFileSync('git', ['add', 'package.json'], { cwd: dir, stdio: 'ignore' });
 
     const ast = indexRepositoryWithVor({ repoRoot: dir, includeTests: true });
     const world = ast.engine.store.getWorld('default');
@@ -721,4 +727,197 @@ test('BreakerBoard 10: package.json classifier LC_ALL=C vs tr_TR.UTF-8 byte pari
     { env: { ...process.env, LC_ALL: 'tr_TR.UTF-8', LANG: 'tr_TR.UTF-8' }, encoding: 'utf8' },
   ).trim();
   assert.equal(outC, outTr);
+});
+
+async function withMcpBreakerPlan(repoDir, ast, changedPaths, fn) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-breaker-pkg-mcp-'));
+  const prevRoot = process.env.ODIN_REPO_ROOT;
+  process.env.ODIN_REPO_ROOT = repoDir;
+  const session = createHeadlessOdinSession({
+    dataRootDir: tmpDir,
+    security: { maxRole: 'creator', defaultObserver: 'syd', readOnly: false, profile: 'full' },
+  });
+  const mcp = createOdinMcpServer(session);
+  try {
+    const mcpWorld = session.getWorld();
+    for (const c of ast.cards) mcpWorld.cards.set(c.nuid, c);
+    for (const l of ast.links) mcpWorld.links.push(l);
+    const mcpRes = await callTool(mcp, 11, 'odin_solver', {
+      action: 'breaker_plan',
+      changedPaths,
+    });
+    await fn(mcpRes);
+  } finally {
+    session.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevRoot === undefined) delete process.env.ODIN_REPO_ROOT;
+    else process.env.ODIN_REPO_ROOT = prevRoot;
+  }
+}
+
+function runCliPlan(repoDir, extraArgs = []) {
+  const cliRaw = execFileSync(
+    process.execPath,
+    ['--max-old-space-size=96', '--max-semi-space-size=2', CLI_PATH, '--repo-root', repoDir, '--changed', 'package.json', '--dry-run', '--json', ...extraArgs],
+    { encoding: 'utf8' },
+  );
+  return JSON.parse(cliRaw);
+}
+
+test('BreakerBoard 11: fail-closed package.json shell tokens, whole-diff base, staged index, and duplicate keys', async () => {
+  const dir = makeSyntheticRepo({ failingAlpha: false });
+  const beforeScripts = {
+    test: 'node --test --test-concurrency=1 src/alpha/alpha.test.mjs src/beta/beta.test.mjs',
+    build: 'node build.mjs',
+  };
+  const beforePkg = pkgJson(beforeScripts, { dependencies: { leftpad: '1.0.0' } });
+  const afterAdd = pkgJson(
+    { ...beforeScripts, test: `${beforeScripts.test} src/gamma/gamma.test.mjs` },
+    { dependencies: { leftpad: '1.0.0' } },
+  );
+  try {
+    writeFile(dir, 'src/gamma/gamma.mjs', `export function computeGamma(x) { return x + 3; }\n`);
+    writeFile(dir, 'src/gamma/gamma.test.mjs', `import test from 'node:test';\ntest('gamma', () => {});\n`);
+    writeFile(dir, 'src/gamma/g;touch_pwned.test.mjs', `import test from 'node:test';\ntest('pwn', () => {});\n`);
+    writeFile(dir, 'package.json', beforePkg);
+    gitInitCommit(dir);
+
+    const ast = indexRepositoryWithVor({ repoRoot: dir, includeTests: true });
+    const world = ast.engine.store.getWorld('default');
+    const creator = { observer: 'syd', role: 'creator', actingForCreator: true };
+
+    const shellTokens = [
+      'src/gamma/g;touch_pwned.test.mjs',
+      'src/gamma/$(touch_pwned).test.mjs',
+      'src/gamma/`touch_pwned`.test.mjs',
+      'src/gamma/g&&touch.test.mjs',
+      'src/gamma/g||touch.test.mjs',
+      'src/gamma/g|touch.test.mjs',
+      'src/gamma/g>pwn.test.mjs',
+      'src/gamma/*.test.mjs',
+      'src/gamma/{a,b}.test.mjs',
+      'src/gamma/$HOME.test.mjs',
+      '~/gamma.test.mjs',
+      '/tmp/abs.test.mjs',
+      '../escape.test.mjs',
+      'src/../gamma/gamma.test.mjs',
+    ];
+    for (const tok of shellTokens) {
+      const after = pkgJson(
+        { ...beforeScripts, test: `${beforeScripts.test} ${tok}` },
+        { dependencies: { leftpad: '1.0.0' } },
+      );
+      const verdict = classifyPackageJsonMainBusChange('package.json', { before: beforePkg, after });
+      assert.equal(verdict.treatedAsMainBus, true, `expected fail-closed for token ${tok}`);
+      assert.equal(verdict.reason, 'unsafe_test_path', `token ${tok} reason=${verdict.reason}`);
+    }
+
+    writeFile(
+      dir,
+      'package.json',
+      pkgJson(
+        { ...beforeScripts, test: `${beforeScripts.test} src/gamma/g;touch_pwned.test.mjs` },
+        { dependencies: { leftpad: '1.0.0' } },
+      ),
+    );
+    execFileSync('git', ['add', 'package.json'], { cwd: dir, stdio: 'ignore' });
+    const shellPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['package.json'],
+      changedFileContents: loadChangedFileContentsFromRepo(dir, ['package.json']),
+    });
+    assert.equal(shellPlan.escalatedToMaster, true);
+    assert.equal(shellPlan.packageJsonVerdicts[0].reason, 'unsafe_test_path');
+    const shellCli = runCliPlan(dir);
+    assert.equal(shellCli.plan.escalatedToMaster, true);
+    assert.equal(shellCli.plan.packageJsonVerdicts[0].reason, 'unsafe_test_path');
+    await withMcpBreakerPlan(dir, ast, ['package.json'], async (mcpRes) => {
+      assert.equal(mcpRes.result.structuredContent.escalatedToMaster, true);
+      assert.equal(mcpRes.result.structuredContent.packageJsonVerdicts[0].reason, 'unsafe_test_path');
+    });
+
+    writeFile(dir, 'package.json', beforePkg);
+    execFileSync('git', ['checkout', '-b', 'feat-dep'], { cwd: dir, stdio: 'ignore' });
+    const depBump = pkgJson(beforeScripts, { dependencies: { leftpad: '2.0.0' } });
+    writeFile(dir, 'package.json', depBump);
+    gitCommitAll(dir, 'dep bump');
+    writeFile(
+      dir,
+      'package.json',
+      pkgJson(
+        { ...beforeScripts, test: `${beforeScripts.test} src/gamma/gamma.test.mjs` },
+        { dependencies: { leftpad: '2.0.0' } },
+      ),
+    );
+    execFileSync('git', ['add', 'package.json'], { cwd: dir, stdio: 'ignore' });
+    const wholeDiff = loadChangedFileContentsFromRepo(dir, ['package.json']);
+    assert.equal(wholeDiff['package.json'].before, beforePkg);
+    const depPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['package.json'],
+      changedFileContents: wholeDiff,
+    });
+    assert.equal(depPlan.escalatedToMaster, true);
+    assert.equal(depPlan.packageJsonVerdicts[0].reason, 'dependency_or_field_change');
+    const depCli = runCliPlan(dir);
+    assert.equal(depCli.plan.packageJsonVerdicts[0].reason, 'dependency_or_field_change');
+    await withMcpBreakerPlan(dir, ast, ['package.json'], async (mcpRes) => {
+      assert.equal(mcpRes.result.structuredContent.packageJsonVerdicts[0].reason, 'dependency_or_field_change');
+    });
+
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: dir, stdio: 'ignore' });
+    writeFile(dir, 'package.json', pkgJson(beforeScripts, { dependencies: { leftpad: '3.0.0' } }));
+    execFileSync('git', ['add', 'package.json'], { cwd: dir, stdio: 'ignore' });
+    writeFile(dir, 'package.json', afterAdd);
+    const staged = loadChangedFileContentsFromRepo(dir, ['package.json']);
+    assert.equal(staged['package.json'].before, undefined);
+    const stagedPlan = soundGjallarhornPlan(world, creator, {
+      changedPaths: ['package.json'],
+      changedFileContents: staged,
+    });
+    assert.equal(stagedPlan.escalatedToMaster, true);
+    assert.equal(stagedPlan.packageJsonVerdicts[0].reason, 'content_unavailable');
+    const stagedCli = runCliPlan(dir);
+    assert.equal(stagedCli.plan.packageJsonVerdicts[0].reason, 'content_unavailable');
+    await withMcpBreakerPlan(dir, ast, ['package.json'], async (mcpRes) => {
+      assert.equal(mcpRes.result.structuredContent.packageJsonVerdicts[0].reason, 'content_unavailable');
+    });
+
+    const dupAfter = `{
+  "name": "demo",
+  "private": true,
+  "dependencies": { "leftpad": "9.9.9" },
+  "dependencies": { "leftpad": "1.0.0" },
+  "scripts": ${JSON.stringify({ ...beforeScripts, test: `${beforeScripts.test} src/gamma/gamma.test.mjs` })}
+}
+`;
+    const dupVerdict = classifyPackageJsonMainBusChange('package.json', { before: beforePkg, after: dupAfter });
+    assert.equal(dupVerdict.treatedAsMainBus, true);
+    assert.equal(dupVerdict.reason, 'duplicate_json_keys');
+    writeFile(dir, 'package.json', dupAfter);
+    execFileSync('git', ['add', 'package.json'], { cwd: dir, stdio: 'ignore' });
+    const dupCli = runCliPlan(dir);
+    assert.equal(dupCli.plan.packageJsonVerdicts[0].reason, 'duplicate_json_keys');
+    await withMcpBreakerPlan(dir, ast, ['package.json'], async (mcpRes) => {
+      assert.equal(mcpRes.result.structuredContent.packageJsonVerdicts[0].reason, 'duplicate_json_keys');
+    });
+
+    const noBaseDir = makeSyntheticRepo({ failingAlpha: false });
+    try {
+      writeFile(noBaseDir, 'package.json', beforePkg);
+      execFileSync('git', ['init', '-b', 'trunk'], { cwd: noBaseDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'breaker@example.test'], { cwd: noBaseDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'breaker'], { cwd: noBaseDir, stdio: 'ignore' });
+      gitCommitAll(noBaseDir, 'init');
+      writeFile(noBaseDir, 'package.json', afterAdd);
+      execFileSync('git', ['add', 'package.json'], { cwd: noBaseDir, stdio: 'ignore' });
+      const noBase = loadChangedFileContentsFromRepo(noBaseDir, ['package.json']);
+      assert.equal(noBase['package.json'].before, undefined);
+      const noBaseCli = runCliPlan(noBaseDir);
+      assert.equal(noBaseCli.plan.escalatedToMaster, true);
+      assert.equal(noBaseCli.plan.packageJsonVerdicts[0].reason, 'content_unavailable');
+    } finally {
+      fs.rmSync(noBaseDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

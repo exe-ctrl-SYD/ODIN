@@ -178,13 +178,26 @@ function readCardRepoPath(card: CoreCardRecord): string {
   return '';
 }
 
+export function listOdinRepoRootCandidates(): string[] {
+  const roots = [process.cwd()];
+  const envRoot = typeof process.env.ODIN_REPO_ROOT === 'string' ? process.env.ODIN_REPO_ROOT.trim() : '';
+  if (envRoot) roots.push(envRoot);
+  return roots;
+}
+
+export function resolveOdinRepoRoot(explicitRoot?: string): string {
+  if (explicitRoot && explicitRoot.trim()) return path.resolve(explicitRoot.trim());
+  const roots = listOdinRepoRootCandidates();
+  const envRoot = roots.length > 1 ? roots[roots.length - 1] : '';
+  if (envRoot) return path.resolve(envRoot);
+  return path.resolve(roots[0] ?? process.cwd());
+}
+
 function tryReadOwningSourceFile(relPath: string): string | null {
   const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   if (!norm || !SOURCE_BASELINE_EXT_RE.test(norm) || SOURCE_BASELINE_DENY_RE.test(norm)) return null;
   if (norm.includes('..')) return null;
-  const roots = [process.cwd()];
-  const envRoot = typeof process.env.ODIN_REPO_ROOT === 'string' ? process.env.ODIN_REPO_ROOT.trim() : '';
-  if (envRoot) roots.push(envRoot);
+  const roots = listOdinRepoRootCandidates();
   for (const root of roots) {
     const abs = path.resolve(root, norm);
     const rootAbs = path.resolve(root);
