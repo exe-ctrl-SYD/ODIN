@@ -34,7 +34,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
-  readonly membersPreview?: string; readonly bases?: readonly string[];
+  readonly membersPreview?: string; readonly bases?: readonly string[]; readonly isStatic?: boolean; readonly isOpsTable?: boolean; readonly configGuards?: readonly string[]; readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>; readonly opsCalls?: readonly string[];
 }
 
 export interface AstImportRecord {
@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -2173,6 +2173,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     readonly name: string;
     readonly kind: AstSymbolKind;
     readonly exported: boolean;
+    readonly isStatic?: boolean;
+    readonly configGuards?: readonly string[];
+    readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>;
     readonly calls: readonly string[];
   }
   interface VorLinkInputFile {
@@ -2219,6 +2222,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           name: sym.name,
           kind: sym.kind,
           exported: sym.exported,
+          ...(sym.isStatic ? { isStatic: true } : {}),
+          ...(sym.configGuards && sym.configGuards.length > 0 ? { configGuards: sym.configGuards } : {}),
+          ...(sym.callConfigGuards ? { callConfigGuards: sym.callConfigGuards } : {}),
           calls: sym.calls,
         });
       }
@@ -2478,6 +2484,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           ...(!sealed && callsTotalCount > 0 ? { callsTotalCount } : {}),
           ...(!sealed && callsPreviewTruncated ? { callsPreviewTruncated: true } : {}),
           ...(!sealed && sym.constTableSummary ? { const_table_summary: sym.constTableSummary } : {}),
+          ...(!sealed && sym.isStatic ? { is_static: true } : {}),
+          ...(!sealed && sym.isOpsTable ? { is_ops_table: true } : {}),
+          ...(!sealed && sym.configGuards && sym.configGuards.length > 0 ? { config_guards: [...sym.configGuards] } : {}),
+          ...(!sealed && sym.opsCalls && sym.opsCalls.length > 0 ? { ops_calls_unresolved: [...sym.opsCalls] } : {}),
         },
         boundary: sealed
           ? {
@@ -2518,6 +2528,17 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         weightMilli: 900,
         ...(sealed ? { isSecret: true } : {}),
       });
+      if (options.onOpsCall && sym.opsCalls && sym.opsCalls.length > 0) {
+        const opsGuards = sym.configGuards && sym.configGuards.length > 0 ? sym.configGuards : undefined;
+        for (let oi = 0; oi < sym.opsCalls.length; oi += 1) {
+          options.onOpsCall({
+            sourceNuid: symNuid,
+            opsSlot: sym.opsCalls[oi],
+            isSecret: sealed,
+            ...(opsGuards ? { configGuards: opsGuards } : {}),
+          });
+        }
+      }
     }
   }
 
@@ -2919,6 +2940,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           ? existingLocalSym
           : `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}${symSuffix}`;
       const seenTargets = new Set<string>();
+      let seenUnresolved: Set<string> | null = null;
+      const onUnresolvedCall = options.onUnresolvedCall;
       for (const callee of sym.calls) {
         let tgtNuid: string | undefined;
         if (localSymMap?.has(callee)) {
@@ -3009,10 +3032,52 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
             }
           }
         }
-        if (!tgtNuid || tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
+        if (!tgtNuid) {
+          if (onUnresolvedCall) {
+            if (!seenUnresolved) seenUnresolved = new Set<string>();
+            if (!seenUnresolved.has(callee)) {
+              seenUnresolved.add(callee);
+              const symGuards = sym.configGuards;
+              const calleeGuards = sym.callConfigGuards?.[callee];
+              let mergedGuards: string[] | undefined;
+              if ((symGuards && symGuards.length > 0) || (calleeGuards && calleeGuards.length > 0)) {
+                const gSet = new Set<string>();
+                if (symGuards) {
+                  for (let gi = 0; gi < symGuards.length && gSet.size < 8; gi += 1) gSet.add(symGuards[gi]);
+                }
+                if (calleeGuards) {
+                  for (let gi = 0; gi < calleeGuards.length && gSet.size < 8; gi += 1) gSet.add(calleeGuards[gi]);
+                }
+                mergedGuards = Array.from(gSet).sort(compareCodeUnit);
+              }
+              onUnresolvedCall({
+                sourceNuid: symNuid,
+                targetSymbol: callee,
+                relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
+                isSecret: sealedFile,
+                ...(mergedGuards && mergedGuards.length > 0 ? { configGuards: mergedGuards } : {}),
+              });
+            }
+          }
+          continue;
+        }
+        if (tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
         seenTargets.add(tgtNuid);
         linkSeq += 1;
         const isCallSecret = sealedFile || sealedSymbolNuids.has(tgtNuid);
+        const symGuards = sym.configGuards;
+        const calleeGuards = sym.callConfigGuards?.[callee];
+        let mergedGuards: string[] | undefined;
+        if ((symGuards && symGuards.length > 0) || (calleeGuards && calleeGuards.length > 0)) {
+          const gSet = new Set<string>();
+          if (symGuards) {
+            for (let gi = 0; gi < symGuards.length && gSet.size < 8; gi += 1) gSet.add(symGuards[gi]);
+          }
+          if (calleeGuards) {
+            for (let gi = 0; gi < calleeGuards.length && gSet.size < 8; gi += 1) gSet.add(calleeGuards[gi]);
+          }
+          mergedGuards = Array.from(gSet).sort(compareCodeUnit);
+        }
         emitLink({
           id: `${linkPrefix}ast-call-${linkSeq}`,
           sourceNuid: symNuid,
@@ -3022,6 +3087,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           axis: 'causal',
           weightMilli: 700,
           ...(isCallSecret ? { isSecret: true } : {}),
+          ...(mergedGuards && mergedGuards.length > 0 ? { configGuards: mergedGuards } : {}),
         });
       }
     }

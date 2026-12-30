@@ -261,6 +261,8 @@ export interface CoreLinkRecord {
   weightMilli?: number;
   isBidirectional?: boolean;
   isSecret?: boolean;
+  configGuards?: readonly string[];
+  opsDeclaredUnresolved?: boolean;
 }
 
 export type EpistemicEventKind =
