@@ -1140,6 +1140,7 @@ export function extractCognitiveNode(
   const symTrunc = fields.symbolsTruncated === true || fields.symbols_truncated === true;
   const callsTrunc = fields.callsPreviewTruncated === true || fields.calls_preview_truncated === true;
   const ksymTrunc = fields.consumedKsymsTruncated === true || fields.consumed_ksyms_truncated === true;
+  const seamsTrunc = fields.seamsTruncated === true || fields.seams_truncated === true;
 
   const finiteNonNegInt = (v: unknown): number | undefined =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined;
@@ -1174,6 +1175,14 @@ export function extractCognitiveNode(
       const kSeen = finiteNonNegInt(fields.consumedKsymsSeen ?? fields.consumed_ksyms_seen);
       if (kKept !== undefined && kSeen !== undefined) {
         coverage = { checked: kKept, total: kSeen };
+      } else {
+        const seamKept = finiteNonNegInt(fields.seamsKept ?? fields.seams_kept);
+        const seamSeen = finiteNonNegInt(fields.seamsSeen ?? fields.seams_seen);
+        if (seamsTrunc || (seamKept !== undefined && seamSeen !== undefined)) {
+          const checked = seamKept ?? (Array.isArray(fields.seams) ? fields.seams.length : 0);
+          const total = seamSeen ?? checked;
+          coverage = { checked, total };
+        }
       }
     }
   }
@@ -1186,6 +1195,7 @@ export function extractCognitiveNode(
     symTrunc ||
     callsTrunc ||
     ksymTrunc ||
+    seamsTrunc ||
     (coverage !== undefined && coverage.checked < coverage.total)
   ) {
     indexStatus = 'TRUNCATED';
@@ -1235,6 +1245,9 @@ export function extractCognitiveNode(
   }
   if (ksymTrunc || Array.isArray(fields.consumedKsyms)) {
     setDefaultFidelity('consumedKsyms', ksymTrunc ? 'LOSSY' : 'EXACT');
+  }
+  if (seamsTrunc || Array.isArray(fields.seams)) {
+    setDefaultFidelity('seams', seamsTrunc ? 'LOSSY' : 'EXACT');
   }
   const fieldFidelity: Record<string, LidFieldFidelity> = {};
   for (const key of Object.keys(fidelityAcc).sort(compareCodeUnit)) {

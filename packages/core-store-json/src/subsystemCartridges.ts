@@ -33,6 +33,9 @@ export interface SubsystemCartridgeFileEntry {
   readonly symbolsTruncated?: boolean;
   readonly symbolsKept?: number;
   readonly symbolsSeen?: number;
+  readonly seamsTruncated?: boolean;
+  readonly seamsKept?: number;
+  readonly seamsSeen?: number;
 }
 
 export interface SubsystemCartridgeSymbolEntry {
@@ -68,6 +71,10 @@ export interface SubsystemCartridgeCatalog {
   readonly consumedKsymsTruncated?: boolean;
   readonly consumedKsymsKept?: number;
   readonly consumedKsymsSeen?: number;
+  readonly seamsTruncated?: boolean;
+  readonly truncatedSeamFilesCount?: number;
+  readonly seamsKept?: number;
+  readonly seamsSeen?: number;
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -108,6 +115,10 @@ export interface SubsystemCartridgeBuildReport {
   readonly consumedKsymsTruncated: boolean;
   readonly consumedKsymsKept: number;
   readonly consumedKsymsSeen: number;
+  readonly seamsTruncated: boolean;
+  readonly truncatedSeamFilesCount: number;
+  readonly seamsKept: number;
+  readonly seamsSeen: number;
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -223,6 +234,7 @@ export interface SubsystemCartridgeSummary {
   readonly indexStatus?: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
   readonly symbolsTruncated?: boolean;
   readonly consumedKsymsTruncated?: boolean;
+  readonly seamsTruncated?: boolean;
 }
 
 export interface SubsystemCartridgeLookupHit {
@@ -426,6 +438,9 @@ export function compileSubsystemCartridge(
     let truncatedSymbolFilesCount = 0;
     let nonSealedSymbolsKept = 0;
     let nonSealedDroppedSymbols = 0;
+    let truncatedSeamFilesCount = 0;
+    let nonSealedSeamsKept = 0;
+    let nonSealedSeamsSeen = 0;
     for (const card of liveCards) {
       const sig = String(card.sig || card.type || '').trim().toUpperCase();
       const shard = classifyCardRomShard(card);
@@ -437,6 +452,14 @@ export function compileSubsystemCartridge(
       if (sig === 'MOD' && filePath) {
         if (!isSealedOrSecret) {
           const trunc = truncatedSymbolsByPath.get(filePath);
+          const rawSeams = card.fields?.seams;
+          const seamKept = Array.isArray(rawSeams) ? rawSeams.length : 0;
+          const seamSeen =
+            typeof card.fields?.seamsSeen === 'number' ? card.fields.seamsSeen : seamKept;
+          const seamTrunc = card.fields?.seamsTruncated === true || seamSeen > seamKept;
+          nonSealedSeamsKept += seamKept;
+          nonSealedSeamsSeen += seamSeen;
+          if (seamTrunc) truncatedSeamFilesCount += 1;
           if (trunc) {
             truncatedSymbolFilesCount += 1;
             nonSealedDroppedSymbols += Math.max(0, trunc.seen - trunc.kept);
@@ -447,9 +470,19 @@ export function compileSubsystemCartridge(
               symbolsTruncated: true,
               symbolsKept: trunc.kept,
               symbolsSeen: trunc.seen,
+              ...(seamTrunc
+                ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
+                : {}),
             });
           } else {
-            files.push({ filePath, nuid: card.nuid, shard });
+            files.push({
+              filePath,
+              nuid: card.nuid,
+              shard,
+              ...(seamTrunc
+                ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
+                : {}),
+            });
           }
         } else {
           files.push({ filePath, nuid: card.nuid, shard });
@@ -501,8 +534,13 @@ export function compileSubsystemCartridge(
     const symbolsKept = nonSealedSymbolsKept;
     const symbolsSeen = nonSealedSymbolsKept + nonSealedDroppedSymbols;
     const consumedKsymsKept = consumedKsyms.length;
+    const seamsTruncated = truncatedSeamFilesCount > 0 || (vorRes.truncatedSeamFilesCount ?? 0) > 0;
+    const seamsKept = nonSealedSeamsKept;
+    const seamsSeen = nonSealedSeamsSeen;
     const indexStatus: 'INDEXED' | 'TRUNCATED' =
-      symbolsTruncated || consumedKsymsTruncated || vorRes.truncatedByCap ? 'TRUNCATED' : 'INDEXED';
+      symbolsTruncated || consumedKsymsTruncated || seamsTruncated || vorRes.truncatedByCap
+        ? 'TRUNCATED'
+        : 'INDEXED';
 
     const catalog: SubsystemCartridgeCatalog = {
       version: 1,
@@ -531,6 +569,10 @@ export function compileSubsystemCartridge(
       consumedKsymsTruncated,
       consumedKsymsKept,
       consumedKsymsSeen,
+      seamsTruncated,
+      truncatedSeamFilesCount,
+      seamsKept,
+      seamsSeen,
     };
 
     const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
@@ -558,6 +600,10 @@ export function compileSubsystemCartridge(
       consumedKsymsTruncated,
       consumedKsymsKept,
       consumedKsymsSeen,
+      seamsTruncated: Boolean(seamsTruncated),
+      truncatedSeamFilesCount,
+      seamsKept,
+      seamsSeen,
     };
   } catch (err) {
     if (!romDirExisted && fs.existsSync(romDir)) {
@@ -631,6 +677,7 @@ export class SubsystemCartridgeShelf {
         ...(cat.consumedKsymsTruncated !== undefined
           ? { consumedKsymsTruncated: cat.consumedKsymsTruncated }
           : {}),
+        ...(cat.seamsTruncated !== undefined ? { seamsTruncated: cat.seamsTruncated } : {}),
       });
     });
     return out;
