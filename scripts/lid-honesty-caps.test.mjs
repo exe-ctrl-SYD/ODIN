@@ -1,5 +1,5 @@
 // @target: /scripts/lid-honesty-caps.test.mjs | @lang: javascript | @theory: Honest Box & Lid Caps and UCS Lid Honesty Labels
-// @intent: Verify Phase (a) (Section 3): uncapped O(N) propagateContainerRollups past 512 descendants, uncapped O(V+E) swarm parent Lid re-roll past 512 nodes, C extractor 128/512 symbol truncation metadata, cartridge consumedKsyms 256 truncation metadata, calls_preview 6-callee truncation metadata, UCS Lid honesty labels/helpers, Heimdall seal masking, and dual-locale parity.
+// @intent: Verify Phase (a) (Section 3): uncapped O(N) propagateContainerRollups past 512 descendants, uncapped O(V+E) swarm parent Lid re-roll past 512 nodes, C extractor 128/512 symbol truncation metadata, cartridge consumedKsyms 256 truncation metadata, calls_preview 6-callee truncation metadata, per-file seam cap honesty with EXPORT_SYMBOL exemption, UCS Lid honesty labels/helpers, Heimdall seal masking, and dual-locale parity.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -26,6 +26,7 @@ import {
 import {
   compileSubsystemCartridge,
   extractCFileAst,
+  extractSeamsFromSource,
   extractSingleFileWithVor,
   indexRepositoryWithVor,
   loadSubsystemCartridgeCatalog,
@@ -372,6 +373,126 @@ test('LidHonesty #4: calls_preview records callsPreviewTruncated and callsTotalC
     assert.equal(secretNine.fields.callsTotalCount, undefined);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('LidHonesty #6: per-file seam cap keeps EXPORT_SYMBOL after the 40th seam and flags remaining truncation', () => {
+  const lateExportLines = [];
+  for (let i = 0; i < 45; i += 1) {
+    lateExportLines.push(`int seam_helper_${i}(void) { return IS_ENABLED(CONFIG_SEAM_${i}); }`);
+  }
+  lateExportLines.push('EXPORT_SYMBOL(late_after_cap);');
+  const lateExportSource = `${lateExportLines.join('\n')}\n`;
+
+  const exportOnlyLines = [];
+  for (let i = 0; i < 45; i += 1) {
+    exportOnlyLines.push(`EXPORT_SYMBOL(kept_export_${i});`);
+  }
+  const exportOnlySource = `${exportOnlyLines.join('\n')}\n`;
+
+  const lateSeams = extractSeamsFromSource('kernel/sched/core.c', lateExportSource, 'kern');
+  assert.ok(
+    lateSeams.some((s) => s.kind === 'exports_symbol' && s.key === 'ksym:late_after_cap'),
+    'EXPORT_SYMBOL after the 40th seam must still be captured',
+  );
+  assert.equal(lateSeams.seamsTruncated, true);
+  assert.equal(lateSeams.seamsKept, lateSeams.length);
+  assert.ok(lateSeams.seamsSeen > lateSeams.seamsKept, `expected seamsSeen (${lateSeams.seamsSeen}) > seamsKept (${lateSeams.seamsKept})`);
+  assert.equal(lateSeams.filter((s) => s.kind === 'references_kconfig').length, 40);
+
+  const exportOnlySeams = extractSeamsFromSource('kernel/sched/exports.c', exportOnlySource, 'kern');
+  assert.equal(exportOnlySeams.filter((s) => s.kind === 'exports_symbol').length, 45);
+  assert.equal(exportOnlySeams.seamsTruncated, false);
+  assert.equal(exportOnlySeams.seamsKept, 45);
+  assert.equal(exportOnlySeams.seamsSeen, 45);
+
+  const single = extractSingleFileWithVor({ relPath: 'kernel/sched/core.c', sourceText: lateExportSource, scope: 'kern' });
+  const singleMod = single.cards.find((c) => c.sig === 'MOD' && c.fields?.file_path === 'kernel/sched/core.c');
+  assert.ok(singleMod);
+  assert.ok(Array.isArray(singleMod.fields.seams));
+  assert.ok(singleMod.fields.seams.some((s) => s.key === 'ksym:late_after_cap'));
+  assert.equal(singleMod.fields.seamsTruncated, true);
+  assert.equal(singleMod.fields.seamsKept, singleMod.fields.seams.length);
+  assert.ok(singleMod.fields.seamsSeen > singleMod.fields.seamsKept);
+
+  const lid = extractCognitiveNode(singleMod);
+  CognitiveNodeViewSchema.parse(lid);
+  assert.equal(lid.boundary.indexStatus, 'TRUNCATED');
+  assert.equal(lid.boundary.fieldFidelity?.seams, 'LOSSY');
+  assert.deepEqual(lid.boundary.coverage, {
+    checked: singleMod.fields.seamsKept,
+    total: singleMod.fields.seamsSeen,
+  });
+  assert.equal(canAssertAbsentFromLidField(lid.boundary, 'seams'), false);
+
+  const repo = makeTempDir('odin-lid-honesty-seams-');
+  const outDir = makeTempDir('odin-lid-honesty-seam-cart-');
+  try {
+    writeFile(path.join(repo, 'kernel/sched/core.c'), lateExportSource);
+    writeFile(path.join(repo, 'kernel/sched/secret_core.c'), lateExportSource);
+    writeFile(path.join(repo, 'kernel/sched/exports.c'), exportOnlySource);
+
+    const vorRes = indexRepositoryWithVor({
+      repoRoot: repo,
+      includeRoots: ['kernel'],
+      sealedPaths: ['kernel/sched/secret_core.c'],
+      scope: 'kern',
+    });
+    assert.equal(vorRes.truncatedSeamFilesCount, 1, 'only the non-sealed truncated seam file must be counted');
+
+    const coreMod = vorRes.cards.find((c) => c.sig === 'MOD' && c.fields?.file_path === 'kernel/sched/core.c');
+    assert.ok(coreMod);
+    assert.ok(coreMod.fields.seams.some((s) => s.key === 'ksym:late_after_cap'));
+    assert.equal(coreMod.fields.seamsTruncated, true);
+    assert.equal(coreMod.fields.seamsKept, coreMod.fields.seams.length);
+    assert.ok(coreMod.fields.seamsSeen > coreMod.fields.seamsKept);
+
+    const exportMod = vorRes.cards.find((c) => c.sig === 'MOD' && c.fields?.file_path === 'kernel/sched/exports.c');
+    assert.ok(exportMod);
+    assert.equal(exportMod.fields.seams.filter((s) => s.kind === 'exports_symbol').length, 45);
+    assert.equal(exportMod.fields.seamsTruncated, undefined);
+
+    const secretMod = vorRes.cards.find((c) => c.sig === 'MOD' && c.fields?.file_path === 'kernel/sched/secret_core.c');
+    assert.ok(secretMod);
+    assert.equal(secretMod.fields.seams, undefined);
+    assert.equal(secretMod.fields.seamsTruncated, undefined);
+    assert.equal(secretMod.fields.seamsKept, undefined);
+    assert.equal(secretMod.fields.seamsSeen, undefined);
+
+    const report = compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'kernel_sched',
+      outDir,
+      includeRoots: ['kernel'],
+      sealedPaths: ['kernel/sched/secret_core.c'],
+      scope: 'kern',
+    });
+    assert.equal(report.indexStatus, 'TRUNCATED');
+    assert.equal(report.seamsTruncated, true);
+    assert.equal(report.truncatedSeamFilesCount, 1);
+    assert.ok(report.seamsKept < report.seamsSeen);
+
+    const catalog = loadSubsystemCartridgeCatalog(report.romDir);
+    assert.ok(catalog);
+    assert.equal(catalog.indexStatus, 'TRUNCATED');
+    assert.equal(catalog.seamsTruncated, true);
+    assert.ok(catalog.exportedKsyms.includes('late_after_cap'), 'kernel_sched exportedKsyms must include late EXPORT_SYMBOL');
+    assert.equal(catalog.exportedKsyms.filter((k) => k.startsWith('kept_export_')).length, 45);
+
+    const coreEntry = catalog.files.find((f) => f.filePath === 'kernel/sched/core.c');
+    assert.ok(coreEntry);
+    assert.equal(coreEntry.seamsTruncated, true);
+    assert.equal(coreEntry.seamsKept, coreMod.fields.seamsKept);
+    assert.equal(coreEntry.seamsSeen, coreMod.fields.seamsSeen);
+
+    const secretEntry = catalog.files.find((f) => f.filePath === 'kernel/sched/secret_core.c');
+    assert.ok(secretEntry);
+    assert.equal(secretEntry.seamsTruncated, undefined);
+    assert.equal(secretEntry.seamsKept, undefined);
+    assert.equal(secretEntry.seamsSeen, undefined);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
 

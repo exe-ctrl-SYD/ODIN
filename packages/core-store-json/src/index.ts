@@ -5346,6 +5346,8 @@ export {
   normalizeSeamRoutePath,
   extractSeamsFromSource,
   extractSeamsFromConfig,
+  readVorSeamExtractMeta,
+  reattachVorSeamExtractMeta,
   analyzeCrossServiceSeams,
   formatCrossServiceSeamReport,
 } from './vorCrossServiceSeams.js';
@@ -5355,6 +5357,8 @@ export type {
   SeamDirection,
   SeamConfidenceTier,
   VorSeamRecord,
+  VorSeamExtractMeta,
+  VorSeamExtractList,
   CrossServiceMatch,
   CrossServiceUnmatchedSeam,
   CrossServiceSeamOccurrence,
