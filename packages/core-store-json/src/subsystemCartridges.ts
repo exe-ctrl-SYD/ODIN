@@ -77,6 +77,8 @@ export interface SubsystemCartridgeSymbolEntry {
   readonly nuid: string;
   readonly filePath: string;
   readonly shard: RomShardName;
+  readonly isStatic?: true;
+  readonly exported?: false;
 }
 
 export interface SubsystemCartridgeCatalog {
@@ -973,8 +975,11 @@ function writeCatalogJsonStreaming(
         for (let eIdx = 0; eIdx < count; eIdx += 1) {
           const entry = list ? list[eIdx] : (raw as SubsystemCartridgeSymbolEntry);
           const trailingComma = eIdx + 1 < count ? ',' : '';
+          const extraFlags =
+            (entry.isStatic === true ? `,\n        "isStatic": true` : '') +
+            (entry.exported === false ? `,\n        "exported": false` : '');
           pushStr(
-            `      {\n        "nuid": ${JSON.stringify(entry.nuid)},\n        "filePath": ${JSON.stringify(entry.filePath)},\n        "shard": ${JSON.stringify(entry.shard)}\n      }${trailingComma}\n`,
+            `      {\n        "nuid": ${JSON.stringify(entry.nuid)},\n        "filePath": ${JSON.stringify(entry.filePath)},\n        "shard": ${JSON.stringify(entry.shard)}${extraFlags}\n      }${trailingComma}\n`,
           );
         }
         const keyComma = kIdx + 1 < sortedKeys.length ? ',' : '';
@@ -1149,6 +1154,32 @@ export function compileSubsystemCartridge(
       skipFilesSummary: true,
       skipLinksArray: true,
       onLink: recordCartLink,
+      onUnresolvedCall(rec) {
+        const extTuple =
+          rec.configGuards && rec.configGuards.length > 0
+            ? [rec.sourceNuid, rec.targetSymbol, 'ext_call', rec.configGuards]
+            : [rec.sourceNuid, rec.targetSymbol, 'ext_call'];
+        const extLine = `${JSON.stringify(extTuple)}\n`;
+        if (rec.isSecret) {
+          callLinksSecCount += 1;
+          callLinksSecWriter.pushLine(extLine);
+        } else {
+          callLinksPubWriter.pushLine(extLine);
+        }
+      },
+      onOpsCall(rec) {
+        const opsTuple =
+          rec.configGuards && rec.configGuards.length > 0
+            ? [rec.sourceNuid, rec.opsSlot, 'ops_call', rec.configGuards]
+            : [rec.sourceNuid, rec.opsSlot, 'ops_call'];
+        const opsLine = `${JSON.stringify(opsTuple)}\n`;
+        if (rec.isSecret) {
+          callLinksSecCount += 1;
+          callLinksSecWriter.pushLine(opsLine);
+        } else {
+          callLinksPubWriter.pushLine(opsLine);
+        }
+      },
       onFileSummary(file) {
         if (file.symbolsTruncated) {
           truncatedSymbolsByPath.set(normalizeRelPath(file.relPath), {
@@ -1316,7 +1347,13 @@ export function compileSubsystemCartridge(
         }
         const symName = String(card.fields?.symbol_name ?? '').trim();
         if (!symName) continue;
-        const entry: SubsystemCartridgeSymbolEntry = { nuid: card.nuid, filePath, shard };
+        const entry: SubsystemCartridgeSymbolEntry = {
+          nuid: card.nuid,
+          filePath,
+          shard,
+          ...(card.fields?.is_static === true ? { isStatic: true as const } : {}),
+          ...(card.fields?.exported === false ? { exported: false as const } : {}),
+        };
         const existingSym = symbolMap.get(symName);
         if (!existingSym) {
           symbolMap.set(symName, entry);
@@ -3401,6 +3438,7 @@ export class SubsystemCartridgeShelf {
           return;
         }
         if (!Array.isArray(tuple) || tuple.length < 3) return;
+        if (tuple[2] !== 'calls' && tuple[2] !== 'tests') return;
         const src = String(tuple[0] ?? '');
         const tgt = String(tuple[1] ?? '');
         const rel = tuple[2] === 'tests' ? 'tests' : 'calls';
@@ -3524,6 +3562,7 @@ export class SubsystemCartridgeShelf {
               return;
             }
             if (!Array.isArray(tuple) || tuple.length < 3) return;
+            if (tuple[2] !== 'calls' && tuple[2] !== 'tests') return;
             const src = String(tuple[0] ?? '');
             const tgt = String(tuple[1] ?? '');
             if (!targetNuidSet.has(tgt)) return;
@@ -3663,6 +3702,8 @@ export class SubsystemCartridgeShelf {
       readonly subsystemIds?: readonly string[];
       readonly rootId?: string;
       readonly strictConservation?: boolean;
+      readonly maxBridgeLevel?: 0 | 1 | 2 | 3;
+      readonly omitLeafBoxRollups?: boolean;
     } = {},
   ): CallBridgeRollupResult {
     const role: ObserverRole = options.role ?? 'creator';
@@ -3670,78 +3711,153 @@ export class SubsystemCartridgeShelf {
     const allowedShards = allowedShardsForRole(role);
     const allowedShardSet = new Set<RomShardName>(allowedShards);
     const boundaryTable = new NodeBoundaryTable();
-    const nodes: CallBridgeNodeInput[] = [];
+    // Only populate NodeBoundaryTable for non-default (secret/guild) nodes.
+    const SECRET_BOUNDARY_ID = 1;
+    const GUILD_BOUNDARY_ID = 2;
+    boundaryTable.setBoundary(SECRET_BOUNDARY_ID, {
+      state: 'sealed',
+      epistemicPermMilli: 0,
+      causalPermMilli: 0,
+      kineticPermMilli: 0,
+      physicalPermMilli: 0,
+      clearance: 'author-only',
+    });
+    boundaryTable.setBoundary(GUILD_BOUNDARY_ID, {
+      state: 'open',
+      epistemicPermMilli: 1000,
+      causalPermMilli: 1000,
+      kineticPermMilli: 1000,
+      physicalPermMilli: 1000,
+      clearance: 'known-to-related',
+    });
+
     const portsBySubsystem = new Map<string, SubsystemPortManifest>();
     const discovered = discoverCartridgeDirs(this.cartridgesDir).filter(
       (d) => !filterIds || filterIds.has(d.subsystemId),
     );
 
-    let nextBoundaryId = 1;
-    const opsUnresolvedEdges: LeafCallEdgeInput[] = [];
-    for (const d of discovered) {
-      const cat = loadSubsystemCartridgeCatalog(d.romDir);
-      if (!cat) continue;
-      portsBySubsystem.set(cat.subsystemId, {
-        exportedKsyms: cat.exportedKsyms,
-        syscalls: cat.syscalls,
-        uapiEndpoints: cat.uapiEndpoints,
-        opsTables: cat.opsTables,
-      });
-      this.withRoleReader(
-        cat.subsystemId,
-        role,
-        false,
-        (reader) => {
-          for (const symName of Object.keys(cat.symbols)) {
-            const entries = cat.symbols[symName];
+    interface ExtTarget {
+      readonly nuid: string;
+      readonly subIdx: number;
+      readonly isC: boolean;
+      readonly isKsym: boolean;
+      readonly isSealed: boolean;
+    }
+    const extTargetsByName = new Map<string, ExtTarget | ExtTarget[]>();
+    const addExtTarget = (symName: string, target: ExtTarget): void => {
+      const existing = extTargetsByName.get(symName);
+      if (!existing) {
+        extTargetsByName.set(symName, target);
+      } else if (Array.isArray(existing)) {
+        existing.push(target);
+      } else {
+        extTargetsByName.set(symName, [existing, target]);
+      }
+    };
+
+    const resolveExtTarget = (srcSubIdx: number, symName: string): ExtTarget | 'ambiguous' | null => {
+      const raw = extTargetsByName.get(symName);
+      if (!raw) return null;
+      if (!Array.isArray(raw)) {
+        return raw.subIdx !== srcSubIdx ? raw : null;
+      }
+      // Group candidates from OTHER cartridges by subsystem, preferring `.c` implementations.
+      const bySub = new Map<number, { chosen: ExtTarget | null; ambiguous: boolean; hasC: boolean; isKsym: boolean }>();
+      for (let i = 0; i < raw.length; i += 1) {
+        const c = raw[i];
+        if (c.subIdx === srcSubIdx) continue;
+        let g = bySub.get(c.subIdx);
+        if (!g) {
+          bySub.set(c.subIdx, { chosen: c, ambiguous: false, hasC: c.isC, isKsym: c.isKsym });
+          continue;
+        }
+        if (c.isKsym) g.isKsym = true;
+        if (c.isC && !g.hasC) {
+          g.chosen = c;
+          g.hasC = true;
+          g.ambiguous = false;
+        } else if (c.isC === g.hasC) {
+          g.ambiguous = true;
+          g.chosen = null;
+        }
+      }
+      if (bySub.size === 0) return null;
+      if (bySub.size === 1) {
+        const only = bySub.values().next().value!;
+        return only.ambiguous || !only.chosen ? 'ambiguous' : only.chosen;
+      }
+      let ksymCount = 0;
+      let ksymMatch: { chosen: ExtTarget | null; ambiguous: boolean } | null = null;
+      for (const g of bySub.values()) {
+        if (g.isKsym) {
+          ksymCount += 1;
+          ksymMatch = g;
+        }
+      }
+      if (ksymCount === 1 && ksymMatch && !ksymMatch.ambiguous && ksymMatch.chosen) {
+        return ksymMatch.chosen;
+      }
+      return 'ambiguous';
+    };
+
+    let ambiguousExternalCalls = 0;
+
+    // Stream nodes from cartridge catalogs one at a time — zero `.bin` ROM card reads!
+    const rollup = computeCallBridgeRollup(
+      (visitNode: (node: CallBridgeNodeInput) => void) => {
+        for (let subIdx = 0; subIdx < discovered.length; subIdx += 1) {
+          const d = discovered[subIdx];
+          const cat = loadSubsystemCartridgeCatalog(d.romDir);
+          if (!cat) continue;
+          const ksymSet = new Set(cat.exportedKsyms);
+          portsBySubsystem.set(cat.subsystemId, {
+            exportedKsyms: cat.exportedKsyms,
+            syscalls: cat.syscalls,
+            uapiEndpoints: cat.uapiEndpoints,
+            opsTables: cat.opsTables,
+          });
+          const symsObj = cat.symbols;
+          const symKeys = Object.keys(symsObj);
+          for (let ki = 0; ki < symKeys.length; ki += 1) {
+            const symName = symKeys[ki];
+            const entries = symsObj[symName];
             if (!Array.isArray(entries)) continue;
-            for (const entry of entries) {
+            for (let ei = 0; ei < entries.length; ei += 1) {
+              const entry = entries[ei];
               if (!allowedShardSet.has(entry.shard)) continue;
-              const card = reader.readCardByNuid(entry.nuid);
-              if (!card) continue;
-              const bId = nextBoundaryId;
-              nextBoundaryId += 1;
-              if (card.boundary) {
-                boundaryTable.setBoundary(bId, card.boundary);
-              }
-              nodes.push({
-                nuid: card.nuid,
-                symbolName: String(card.fields?.symbol_name ?? symName),
-                filePath: normalizeRelPath(String(card.fields?.file_path ?? entry.filePath)),
+              const isSealed = entry.shard === 'secret';
+              const isStatic = entry.isStatic === true;
+              const isExported = entry.exported !== false;
+              const normFile = normalizeRelPath(entry.filePath);
+              visitNode({
+                nuid: entry.nuid,
+                symbolName: symName,
+                filePath: normFile,
                 subsystemId: cat.subsystemId,
-                isStatic: card.fields?.is_static === true,
-                isExported: card.fields?.exported !== false,
-                isOpsTable: card.fields?.is_ops_table === true,
-                boundaryNodeId: bId,
+                isStatic,
+                isExported,
+                ...(isSealed
+                  ? { boundaryNodeId: SECRET_BOUNDARY_ID }
+                  : entry.shard === 'guild'
+                    ? { boundaryNodeId: GUILD_BOUNDARY_ID }
+                    : {}),
               });
-              const rawOpsCalls = card.fields?.ops_calls_unresolved;
-              if (Array.isArray(rawOpsCalls) && rawOpsCalls.length > 0) {
-                const symGuards = Array.isArray(card.fields?.config_guards)
-                  ? card.fields.config_guards.filter((g): g is string => typeof g === 'string')
-                  : undefined;
-                for (const slot of rawOpsCalls) {
-                  if (typeof slot !== 'string' || !slot) continue;
-                  opsUnresolvedEdges.push({
-                    sourceNuid: card.nuid,
-                    targetNuid: '',
-                    opsDeclaredUnresolved: true,
-                    opsSlot: slot,
-                    isSecret: entry.shard === 'secret' || card.boundary?.state === 'sealed',
-                    ...(symGuards && symGuards.length > 0 ? { configGuards: symGuards } : {}),
-                  });
-                }
+              if (!isStatic) {
+                addExtTarget(symName, {
+                  nuid: entry.nuid,
+                  subIdx,
+                  isC: toAsciiLower(normFile).endsWith('.c'),
+                  isKsym: ksymSet.has(symName),
+                  isSealed,
+                });
               }
             }
           }
-        },
-        true,
-      );
-    }
-
-    const rollup = computeCallBridgeRollup(
-      nodes,
+        }
+      },
       (visitEdge: (edge: LeafCallEdgeInput) => void) => {
-        for (const d of discovered) {
+        for (let subIdx = 0; subIdx < discovered.length; subIdx += 1) {
+          const d = discovered[subIdx];
           for (const shard of allowedShards) {
             const filePath = path.join(d.romDir, callLinksFilenameForShard(shard));
             if (!fs.existsSync(filePath)) continue;
@@ -3753,33 +3869,76 @@ export class SubsystemCartridgeShelf {
                 return;
               }
               if (!Array.isArray(tuple) || tuple.length < 3) return;
+              const srcNuid = String(tuple[0] ?? '');
+              const tgtRaw = String(tuple[1] ?? '');
+              const kind = tuple[2];
               const guards =
                 Array.isArray(tuple[3]) && tuple[3].length > 0
                   ? tuple[3].filter((g): g is string => typeof g === 'string')
                   : undefined;
-              visitEdge({
-                sourceNuid: String(tuple[0] ?? ''),
-                targetNuid: String(tuple[1] ?? ''),
-                relationshipType: tuple[2] === 'tests' ? 'tests' : 'calls',
-                isSecret: shard === 'secret',
-                ...(guards ? { configGuards: guards } : {}),
-              });
+
+              if (kind === 'ops_call') {
+                visitEdge({
+                  sourceNuid: srcNuid,
+                  targetNuid: '',
+                  opsDeclaredUnresolved: true,
+                  opsSlot: tgtRaw,
+                  isSecret: shard === 'secret',
+                  ...(guards ? { configGuards: guards } : {}),
+                });
+                return;
+              }
+
+              if (kind === 'ext_call') {
+                const resolved = resolveExtTarget(subIdx, tgtRaw);
+                if (!resolved) return;
+                if (resolved === 'ambiguous') {
+                  ambiguousExternalCalls += 1;
+                  return;
+                }
+                visitEdge({
+                  sourceNuid: srcNuid,
+                  targetNuid: resolved.nuid,
+                  relationshipType: 'calls',
+                  isSecret: shard === 'secret' || resolved.isSealed,
+                  ...(guards ? { configGuards: guards } : {}),
+                });
+                return;
+              }
+
+              if (kind === 'calls' || kind === 'tests') {
+                visitEdge({
+                  sourceNuid: srcNuid,
+                  targetNuid: tgtRaw,
+                  relationshipType: kind,
+                  isSecret: shard === 'secret',
+                  ...(guards ? { configGuards: guards } : {}),
+                });
+              }
             });
           }
         }
-        for (let i = 0; i < opsUnresolvedEdges.length; i += 1) {
-          visitEdge(opsUnresolvedEdges[i]);
-        }
+        extTargetsByName.clear();
       },
       {
         ...(options.rootId ? { rootId: options.rootId } : {}),
+        role,
+        includeVisibleProjection: false,
         portsBySubsystem,
         boundaryTable,
         strictConservation: options.strictConservation !== false,
+        ...(options.maxBridgeLevel !== undefined ? { maxBridgeLevel: options.maxBridgeLevel } : {}),
+        ...(options.omitLeafBoxRollups !== undefined ? { omitLeafBoxRollups: options.omitLeafBoxRollups } : {}),
       },
     );
 
-    return projectCallBridgeRollupForRole(rollup, role);
+    extTargetsByName.clear();
+    portsBySubsystem.clear();
+
+    if (ambiguousExternalCalls > 0) {
+      return { ...rollup, ambiguousExternalCalls };
+    }
+    return rollup;
   }
 
   /**

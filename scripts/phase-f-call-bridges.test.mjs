@@ -273,7 +273,7 @@ test('PhaseF A1: 5-level LCA conservation, 25 port crossings vs 5 leaks, null-mo
     assert.equal(b.edgeCount, oracle.bridgeCounts.get(b.pairKey));
   }
 
-  // 4. 2x doubling scaling benchmark (median of 5 runs after warmup)
+  // 4. 2x doubling scaling benchmark (7 interleaved s1/s2 rounds after 2 warmups, p25)
   const makeScaleFixture = (folders) => {
     const ns = buildTreeNodes([{ subId: 'perf', folders, filesPerFolder: 10, funcsPerFile: 10 }]);
     const es = [];
@@ -286,20 +286,25 @@ test('PhaseF A1: 5-level LCA conservation, 25 port crossings vs 5 leaks, null-mo
   };
   const s1 = makeScaleFixture(40); // 4,000 nodes, 12,000 edges
   const s2 = makeScaleFixture(80); // 8,000 nodes, 24,000 edges
-  computeCallBridgeRollup(s1.ns, s1.es, { includeVisibleProjection: false });
-  computeCallBridgeRollup(s2.ns, s2.es, { includeVisibleProjection: false });
-  const benchMedian = (fx) => {
-    const times = [];
-    for (let r = 0; r < 5; r += 1) {
-      const t0 = performance.now();
-      computeCallBridgeRollup(fx.ns, fx.es, { includeVisibleProjection: false });
-      times.push(performance.now() - t0);
-    }
-    times.sort((a, b) => a - b);
-    return times[2];
-  };
-  const t1 = benchMedian(s1);
-  const t2 = benchMedian(s2);
+  const benchOpts = { includeVisibleProjection: false };
+  for (let w = 0; w < 2; w += 1) {
+    computeCallBridgeRollup(s1.ns, s1.es, benchOpts);
+    computeCallBridgeRollup(s2.ns, s2.es, benchOpts);
+  }
+  const t1Samples = [];
+  const t2Samples = [];
+  for (let r = 0; r < 7; r += 1) {
+    let t0 = performance.now();
+    computeCallBridgeRollup(s1.ns, s1.es, benchOpts);
+    t1Samples.push(performance.now() - t0);
+    t0 = performance.now();
+    computeCallBridgeRollup(s2.ns, s2.es, benchOpts);
+    t2Samples.push(performance.now() - t0);
+  }
+  t1Samples.sort((a, b) => a - b);
+  t2Samples.sort((a, b) => a - b);
+  const t1 = t1Samples[1];
+  const t2 = t2Samples[1];
   const ratio = t2 / Math.max(0.01, t1);
   assert.ok(
     ratio >= 1.6 && ratio <= 2.4,
@@ -600,5 +605,307 @@ test('PhaseF #4: kernel_sched Box-confirmed vs partial caller queries, Heimdall 
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('PhaseF #5a: cross-cartridge port crossing, leak tripwire, static exclusion, ksym disambiguation, ambiguity count, and sealed caller isolation', () => {
+  const repo = makeTempDir('odin-pf5a-repo-');
+  const cartDir = makeTempDir('odin-pf5a-cart-');
+  try {
+    writeFile(
+      path.join(repo, 'sub_a/caller.c'),
+      [
+        'static int sub_a_static_caller(int x) {',
+        '  return sub_b_exported(x);',
+        '}',
+        'int sub_a_main(int x) {',
+        '  return sub_a_static_caller(x) + sub_b_internal(x) + same_static_fn(x) + shared_ksym_fn(x) + ambiguous_fn(x);',
+        '}',
+      ].join('\n') + '\n',
+    );
+    writeFile(
+      path.join(repo, 'sub_a/secret_caller.c'),
+      'int sub_a_secret_entry(int x) { return sub_b_exported(x); }\n',
+    );
+    writeFile(
+      path.join(repo, 'sub_b/target.c'),
+      [
+        'int sub_b_exported(int x) { return x + 1; }',
+        'EXPORT_SYMBOL_GPL(sub_b_exported);',
+        'int sub_b_internal(int x) { return x + 2; }',
+        'static int same_static_fn(int x) { return x + 3; }',
+        'int shared_ksym_fn(int x) { return x + 4; }',
+        'EXPORT_SYMBOL_GPL(shared_ksym_fn);',
+        'int ambiguous_fn(int x) { return x + 5; }',
+      ].join('\n') + '\n',
+    );
+    writeFile(
+      path.join(repo, 'sub_c/other.c'),
+      [
+        'int shared_ksym_fn(int x) { return x + 10; }',
+        'int ambiguous_fn(int x) { return x + 20; }',
+      ].join('\n') + '\n',
+    );
+
+    compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'sub_a',
+      outDir: cartDir,
+      includeRoots: ['sub_a'],
+      followIncludes: false,
+      sealedPaths: ['sub_a/secret_caller.c'],
+    });
+    compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'sub_b',
+      outDir: cartDir,
+      includeRoots: ['sub_b'],
+      followIncludes: false,
+    });
+    compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'sub_c',
+      outDir: cartDir,
+      includeRoots: ['sub_c'],
+      followIncludes: false,
+    });
+    buildShelfL0Index(cartDir);
+
+    const shelf = new SubsystemCartridgeShelf(cartDir);
+    try {
+      const creatorRollup = shelf.buildCallBridgeRollup({ role: 'creator' });
+      assert.equal(creatorRollup.conservationOk, true);
+      const abCreator = creatorRollup.bridges.find(
+        (b) => b.lcaLevel === 0 && b.sourceBoxId === 'L1:sub_a' && b.targetBoxId === 'L1:sub_b',
+      );
+      assert.ok(abCreator, 'Expected real cross-cartridge L0 bridge L1:sub_a -> L1:sub_b');
+      // 1 static->sub_b_exported + 1 secret->sub_b_exported + 1 main->shared_ksym_fn (ksym winner sub_b) = 3 port crossings
+      // 1 main->sub_b_internal = 1 leak
+      assert.equal(abCreator.portCrossingCount, 3, `Expected 3 port crossings, got ${abCreator.portCrossingCount}`);
+      assert.equal(abCreator.leakCount, 1, `Expected 1 leak, got ${abCreator.leakCount}`);
+      assert.equal(abCreator.secretEdgeCount, 1, 'Creator must see sealed cross-cartridge caller');
+      assert.equal(
+        creatorRollup.bridges.some((b) => b.lcaLevel === 0 && b.targetBoxId === 'L1:sub_c'),
+        false,
+        'shared_ksym_fn must resolve to single exportedKsyms producer sub_b, not sub_c',
+      );
+      assert.equal(creatorRollup.ambiguousExternalCalls, 1, 'ambiguous_fn must be counted as unresolved ambiguous');
+      assert.ok(
+        creatorRollup.leakTripwires.some(
+          (t) => t.sourceSubsystem === 'sub_a' && t.targetSubsystem === 'sub_b' && t.targetSymbol === 'sub_b_internal',
+        ),
+        'Non-exported sub_b_internal must be flagged as a leak tripwire',
+      );
+      assert.equal(
+        creatorRollup.leakTripwires.some((t) => t.targetSymbol === 'same_static_fn'),
+        false,
+        'same_static_fn must NEVER create a cross-cartridge bridge or leak',
+      );
+
+      const extRollup = shelf.buildCallBridgeRollup({ role: 'external' });
+      assert.equal(extRollup.conservationOk, true);
+      const abExt = extRollup.bridges.find(
+        (b) => b.lcaLevel === 0 && b.sourceBoxId === 'L1:sub_a' && b.targetBoxId === 'L1:sub_b',
+      );
+      assert.ok(abExt);
+      assert.equal(abExt.portCrossingCount, 2, 'External must NOT see sealed caller crossing');
+      assert.equal(abExt.secretEdgeCount, 0, 'External must see zero sealed edge counts');
+      assert.equal(abExt.isSecretOnly, false);
+      assert.equal(abExt.leakCount, 1);
+      const extJson = JSON.stringify(extRollup);
+      assert.equal(extJson.includes('sub_a_secret_entry'), false, 'External rollup must not leak secret symbol name');
+      assert.equal(extJson.includes('secret_caller'), false, 'External rollup must not leak secret file name');
+    } finally {
+      shelf.closeAll();
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cartDir, { recursive: true, force: true });
+  }
+});
+
+test('PhaseF #5b: 5-subsystem ~60k-symbol / ~38k-bridge shelf stays under 96 MB without --expose-gc with cross-cartridge bridges and dual-locale parity', () => {
+  const cartDir = makeTempDir('odin-pf5b-shelf-');
+  try {
+    const subs = ['kernel_sched', 'mm', 'block', 'fs', 'kernel_rcu'];
+    const foldersPerSub = 10;
+    const filesPerFolder = 12;
+    const symsPerFile = 100; // 120 * 100 = 12,000 symbols/sub -> 60,000 symbols total
+
+    const exportBySub = {
+      kernel_sched: ['schedule', 'try_to_wake_up'],
+      mm: ['kmalloc', 'alloc_pages'],
+      block: ['submit_bio'],
+      fs: ['vfs_read'],
+      kernel_rcu: ['rcu_read_lock'],
+    };
+
+    for (let sIdx = 0; sIdx < subs.length; sIdx += 1) {
+      const subId = subs[sIdx];
+      const subDir = path.join(cartDir, subId);
+      fs.mkdirSync(subDir, { recursive: true });
+      const symbolsObj = {};
+      const filesArr = [];
+      const pubLines = [];
+      const secLines = [];
+      let totalSyms = 0;
+
+      // Cross-cartridge targets at known Nuids inside file 0
+      const exported = exportBySub[subId];
+      for (let fo = 0; fo < foldersPerSub; fo += 1) {
+        for (let fi = 0; fi < filesPerFolder; fi += 1) {
+          const fp = `${subId}/d${fo}/m${fi}.c`;
+          const fNuid = `ODIN-MOD-AST_${subId}_${fo}_${fi}`;
+          filesArr.push({ filePath: fp, nuid: fNuid, shard: 'public' });
+          let prevNuid = '';
+          for (let k = 0; k < symsPerFile; k += 1) {
+            const symIdx = fo * filesPerFolder * symsPerFile + fi * symsPerFile + k;
+            const symName =
+              fo === 0 && fi === 0 && k < exported.length
+                ? exported[k]
+                : fo === 0 && fi === 0 && k === 99
+                  ? `${subId}_priv_target`
+                  : fo === 0 && fi === 0 && k === 98
+                    ? `${subId}_static_only`
+                    : `${subId}_fn_${symIdx}`;
+            const isStatic = symName === `${subId}_static_only`;
+            const isSecret = fo === 9 && fi === 11 && k === 99;
+            const shard = isSecret ? 'secret' : 'public';
+            const nuid = `ODIN-TEC-SYM_${subId}_${symIdx}`;
+            symbolsObj[symName] = [
+              {
+                nuid,
+                filePath: fp,
+                shard,
+                ...(isStatic ? { isStatic: true } : {}),
+              },
+            ];
+            totalSyms += 1;
+
+            // Intra-cartridge edges producing ~38k+ bridges across 5 subsystems:
+            // connect every k>=1 to previous symbol in file or cross-file to create L2/L3/L4 bridges.
+            if (prevNuid && k <= 63) {
+              if (isSecret) {
+                secLines.push(JSON.stringify([nuid, prevNuid, 'calls']));
+              } else {
+                pubLines.push(JSON.stringify([nuid, prevNuid, 'calls']));
+              }
+            }
+            if (k === 10 && fi > 0) {
+              const prevFileSym = fo * filesPerFolder * symsPerFile + (fi - 1) * symsPerFile + 10;
+              pubLines.push(JSON.stringify([nuid, `ODIN-TEC-SYM_${subId}_${prevFileSym}`, 'calls']));
+            }
+            if (k === 20 && fo > 0) {
+              const prevFolderSym = (fo - 1) * filesPerFolder * symsPerFile + fi * symsPerFile + 20;
+              pubLines.push(JSON.stringify([nuid, `ODIN-TEC-SYM_${subId}_${prevFolderSym}`, 'calls']));
+            }
+            if (isSecret) {
+              // Sealed caller calls exported function in another subsystem
+              secLines.push(JSON.stringify([nuid, exported[0] === 'schedule' ? 'kmalloc' : 'schedule', 'ext_call']));
+            }
+            prevNuid = nuid;
+          }
+        }
+      }
+
+      // Add real cross-cartridge ext_call links (port crossings, leaks, and static target attempts)
+      const callerA = `ODIN-TEC-SYM_${subId}_5`;
+      if (subId === 'mm') {
+        pubLines.push(JSON.stringify([callerA, 'schedule', 'ext_call']));
+        pubLines.push(JSON.stringify([callerA, 'kernel_sched_priv_target', 'ext_call']));
+        pubLines.push(JSON.stringify([callerA, 'kernel_sched_static_only', 'ext_call']));
+      } else if (subId === 'block') {
+        pubLines.push(JSON.stringify([callerA, 'kmalloc', 'ext_call']));
+      } else if (subId === 'fs') {
+        pubLines.push(JSON.stringify([callerA, 'alloc_pages', 'ext_call']));
+      } else if (subId === 'kernel_rcu') {
+        pubLines.push(JSON.stringify([callerA, 'try_to_wake_up', 'ext_call']));
+      }
+
+      const catalog = {
+        version: 1,
+        subsystemId: subId,
+        scope: subId,
+        includeRoots: [subId],
+        fileCount: filesArr.length,
+        symbolCount: totalSyms,
+        cardCount: filesArr.length + totalSyms,
+        linkCount: totalSyms + pubLines.length + secLines.length,
+        shardCounts: { public: filesArr.length + totalSyms - 1, guild: 0, secret: 1 },
+        shardBytes: { public: 0, guild: 0, secret: 0 },
+        exportedKsyms: exported,
+        consumedKsyms: [],
+        kconfigSymbols: [],
+        syscalls: [],
+        uapiEndpoints: [],
+        opsTables: [],
+        files: filesArr,
+        symbols: symbolsObj,
+        indexStatus: 'INDEXED',
+      };
+      fs.writeFileSync(path.join(subDir, 'cartridge-catalog.json'), `${JSON.stringify(catalog)}\n`, 'utf8');
+      fs.writeFileSync(path.join(subDir, 'manifest.json'), JSON.stringify({ version: 1, magic: 'ODROM001', shardCounts: catalog.shardCounts, beaconsByShard: { public: [], guild: [], secret: [] }, crossingsByShard: { public: [], guild: [], secret: [] } }), 'utf8');
+      fs.writeFileSync(path.join(subDir, CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME), `${pubLines.join('\n')}\n`, 'utf8');
+      if (secLines.length > 0) {
+        fs.writeFileSync(path.join(subDir, CARTRIDGE_CALL_LINKS_SECRET_FILENAME), `${secLines.join('\n')}\n`, 'utf8');
+      }
+    }
+
+    const runRole = (locale, role) => {
+      const script = `
+        import assert from 'node:assert/strict';
+        import { SubsystemCartridgeShelf } from ${JSON.stringify(storePkgUrl)};
+        const shelf = new SubsystemCartridgeShelf(${JSON.stringify(cartDir)});
+        const r = shelf.buildCallBridgeRollup({ role: ${JSON.stringify(role)} });
+        shelf.closeAll();
+        assert.equal(r.conservationOk, true);
+        assert.ok(r.totalAccountedEdges >= 35000, 'totalAccountedEdges=' + r.totalAccountedEdges);
+        const l0 = r.bridges.filter((b) => b.lcaLevel === 0);
+        const pairs = l0.map((b) => b.sourceBoxId + '->' + b.targetBoxId).sort();
+        for (const expected of ['L1:block->L1:mm', 'L1:fs->L1:mm', 'L1:kernel_rcu->L1:kernel_sched', 'L1:mm->L1:kernel_sched']) {
+          assert.ok(pairs.includes(expected), 'missing cross-cartridge L0 bridge ' + expected + ' in ' + pairs.join(','));
+        }
+        assert.equal(r.leakTripwires.some((t) => t.targetSymbol === 'kernel_sched_static_only'), false);
+        assert.ok(r.leakTripwires.some((t) => t.targetSymbol === 'kernel_sched_priv_target'));
+        const secretEdges = l0.reduce((sum, b) => sum + b.secretEdgeCount, 0);
+        if (${JSON.stringify(role)} === 'external') {
+          assert.equal(secretEdges, 0, 'external must see 0 secret edges');
+        } else {
+          assert.ok(secretEdges >= 1, 'creator must see secret cross-cartridge edges');
+        }
+        process.stdout.write(JSON.stringify({
+          totalAccountedEdges: r.totalAccountedEdges,
+          levelStats: r.levelStats,
+          l0,
+          leakCount: r.leakTripwires.length,
+          bridgeCount: r.bridges.length,
+          heapMb: Math.round((process.memoryUsage().heapUsed / 1048576) * 10) / 10,
+        }));
+      `;
+      return execFileSync(
+        process.execPath,
+        ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
+        { encoding: 'utf8', env: { ...process.env, LC_ALL: locale, LANG: locale } },
+      );
+    };
+
+    const creatorC = JSON.parse(runRole('C', 'creator'));
+    const creatorTr = JSON.parse(runRole('tr_TR.UTF-8', 'creator'));
+    const extC = JSON.parse(runRole('C', 'external'));
+    const extTr = JSON.parse(runRole('tr_TR.UTF-8', 'external'));
+
+    assert.ok(creatorC.heapMb < 85, `creatorC heapMb=${creatorC.heapMb} must be < 85 MB`);
+    assert.ok(creatorTr.heapMb < 85, `creatorTr heapMb=${creatorTr.heapMb} must be < 85 MB`);
+    assert.ok(extC.heapMb < 85, `extC heapMb=${extC.heapMb} must be < 85 MB`);
+    assert.ok(extTr.heapMb < 85, `extTr heapMb=${extTr.heapMb} must be < 85 MB`);
+
+    const stripHeap = (obj) => {
+      const { heapMb: _h, ...rest } = obj;
+      return rest;
+    };
+    assert.deepEqual(stripHeap(creatorC), stripHeap(creatorTr), 'creator 60k rollup must match across C and tr_TR.UTF-8');
+    assert.deepEqual(stripHeap(extC), stripHeap(extTr), 'external 60k rollup must match across C and tr_TR.UTF-8');
+  } finally {
+    fs.rmSync(cartDir, { recursive: true, force: true });
   }
 });
