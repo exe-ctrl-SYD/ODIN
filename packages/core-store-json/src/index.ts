@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { appendVaultWalDeltas, forEachJsonlLineChunked } from './odrerirBlobStore.js';
-import { isDerivedCartridgeCard } from './subsystemCartridges.js';
+import { isDerivedCartridgeCard, isDerivedCartridgeLink } from './subsystemCartridges.js';
 import {
   CATALOG_V2,
   InMemoryJournalStore,
@@ -3521,7 +3521,7 @@ function writeCompactWorldDirectAtomicSync(
     const linkParts: string[] = [];
     const seenLinkIds = hasCold ? new Set<string>() : null;
     for (const l of world.links) {
-      if (!l) continue;
+      if (!l || isDerivedCartridgeLink(l)) continue;
       if (seenLinkIds && l.id) seenLinkIds.add(l.id);
       const s = JSON.stringify(l);
       if (s !== undefined) linkParts.push(s);
@@ -3643,7 +3643,7 @@ export function saveWorldVaultToDisk(
     tick: world.tick,
     settings: world.settings,
     cards: Array.from(world.cards.values()).filter((c) => !c.deleted && !isDerivedCartridgeCard(c)),
-    links: world.links,
+    links: world.links.filter((l) => l && !isDerivedCartridgeLink(l)),
     epistemicEvents: world.epistemicEvents,
     memories: world.memories,
     whispers: activeWhispers.slice(-500),
@@ -5382,8 +5382,10 @@ export {
   SHELF_L0_VERSION,
   SHELF_L0_HEADER_BYTES,
   CARTRIDGE_KERNEL_ROOT_NUID,
+  DEFAULT_SHELF_MAX_OPEN_READERS,
   cartridgeLidNuid,
   isDerivedCartridgeCard,
+  isDerivedCartridgeLink,
   loadSubsystemCartridgeLidHeader,
   buildShelfL0Index,
   compileSubsystemCartridge,
@@ -5413,6 +5415,8 @@ export type {
   ShelfL0RouteResult,
   SubsystemCartridgeLookupOptions,
   SubsystemCartridgeLookupResult,
+  ShelfResolveRefOptions,
+  ShelfResolveRefResult,
   SubsystemCartridgeShelfOptions,
   SubsystemCartridgeShelfStats,
 } from './subsystemCartridges.js';

@@ -1890,6 +1890,16 @@ export function createEngine(options: CreateEngineOptions = {}) {
           throw new Error(`NUID "${params.card.nuid}" is reserved by a profile alias and cannot be reallocated`);
         }
         const existing = world.cards.get(params.card.nuid);
+        if (
+          existing &&
+          existing.fields &&
+          typeof existing.fields === 'object' &&
+          (existing.fields.derived_cartridge_lid === true || existing.fields.cartridge_rom_readonly === true)
+        ) {
+          throw new Error(
+            `[Gungnir] Direct canon write refused for read-only cartridge card "${existing.nuid}". Route edits through VaultDeltaOverlay/WAL or Fensalir staging.`,
+          );
+        }
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [params.card.nuid, existing ? cloneCoreCard(existing) : undefined],
         ]);
@@ -1941,6 +1951,15 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const world = store.getWorld(worldId);
         const existing = resolveCardRaw(worldId, params.nuid) ?? world.cards.get(params.nuid);
         if (!existing) return null;
+        if (
+          existing.fields &&
+          typeof existing.fields === 'object' &&
+          (existing.fields.derived_cartridge_lid === true || existing.fields.cartridge_rom_readonly === true)
+        ) {
+          throw new Error(
+            `[Gungnir] Direct canon write refused for read-only cartridge card "${existing.nuid}". Route edits through VaultDeltaOverlay/WAL or Fensalir staging.`,
+          );
+        }
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [existing.nuid, cloneCoreCard(existing)],
         ]);
@@ -2001,6 +2020,15 @@ export function createEngine(options: CreateEngineOptions = {}) {
         const world = store.getWorld(worldId);
         const existing = world.cards.get(params.nuid);
         if (!existing) return null;
+        if (
+          existing.fields &&
+          typeof existing.fields === 'object' &&
+          (existing.fields.derived_cartridge_lid === true || existing.fields.cartridge_rom_readonly === true)
+        ) {
+          throw new Error(
+            `[Gungnir] Direct canon write refused for read-only cartridge card "${existing.nuid}". Route edits through VaultDeltaOverlay/WAL or Fensalir staging.`,
+          );
+        }
         const beforeCards = new Map<string, CoreCardRecord | undefined>([
           [existing.nuid, cloneCoreCard(existing)],
         ]);

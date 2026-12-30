@@ -91,6 +91,7 @@ import {
 import {
   FENSALIR_SHADOW_SIDECAR_FILENAME,
   extractSingleFileWithVor,
+  isDerivedCartridgeCard,
   isVorSupportedSourcePath,
   runVarDoctor,
   type MountedCartridgeRecord,
@@ -121,6 +122,7 @@ import {
   getDefaultTemplateIdSafe,
   inferCardSigSafe,
   normalizeMcpAxis,
+  getWorldAdjacencyEpoch,
   normalizeMcpDirection,
   type OdinMcpSession,
 } from '../headlessSession';
@@ -233,6 +235,7 @@ function makeToolResult(
 const adjacencyCache = new WeakMap<
   CoreWorldState,
   {
+    epoch: number;
     linkCount: number;
     cardCount: number;
     changeCount: number;
@@ -243,9 +246,11 @@ const adjacencyCache = new WeakMap<
 >();
 
 export function getWorldAdjacencyIndex(world: CoreWorldState) {
+  const epoch = getWorldAdjacencyEpoch(world);
   const cached = adjacencyCache.get(world);
   if (
     cached &&
+    cached.epoch === epoch &&
     cached.linkCount === world.links.length &&
     cached.cardCount === world.cards.size &&
     cached.changeCount === world.changes.length
@@ -283,6 +288,7 @@ export function getWorldAdjacencyIndex(world: CoreWorldState) {
   }
 
   const built = {
+    epoch,
     linkCount: world.links.length,
     cardCount: world.cards.size,
     changeCount: world.changes.length,
@@ -600,6 +606,15 @@ function formatLidSummaryLine(
     }
   }
 
+  const answerLabel =
+    typeof fieldsObj?.cartridge_answer_label === 'string'
+      ? fieldsObj.cartridge_answer_label
+      : undefined;
+  const cartridgeSubsystemId =
+    typeof fieldsObj?.cartridge_subsystem_id === 'string'
+      ? fieldsObj.cartridge_subsystem_id
+      : undefined;
+
   return {
     line,
     lid: {
@@ -611,6 +626,8 @@ function formatLidSummaryLine(
       tbdCount,
       totalEdges: totalVisibleEdges,
       summary: summaryDisplay,
+      ...(answerLabel ? { answerLabel } : {}),
+      ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
       ...(ports ? { ports } : {}),
       ...(folders ? { folders } : {}),
       pillars: {
@@ -1245,10 +1262,20 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           tbdAfter: getTbdCount(),
           rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
         });
+        const lidAnswerLabel =
+          typeof card.fields?.cartridge_answer_label === 'string'
+            ? card.fields.cartridge_answer_label
+            : undefined;
+        const lidCartridgeSub =
+          typeof card.fields?.cartridge_subsystem_id === 'string'
+            ? card.fields.cartridge_subsystem_id
+            : undefined;
         return makeToolResult(`@RUNE_CONTEXT 1\n${formatted.line}`, {
           ok: true,
           action: 'lid',
           clampedFromEscalation: eff.clampedFromEscalation,
+          ...(lidAnswerLabel ? { answerLabel: lidAnswerLabel } : {}),
+          ...(lidCartridgeSub ? { cartridgeSubsystemId: lidCartridgeSub } : {}),
           lid: formatted.lid,
         });
       }
@@ -1400,11 +1427,21 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           openPkt = buildOpenPkt(Math.min(16384, openMaxTokens + 2048));
         }
         recordSessionEnvelopeDigest(session, openPkt.packetMeta.contentHash, openRevision);
+        const openAnswerLabel =
+          typeof card.fields?.cartridge_answer_label === 'string'
+            ? card.fields.cartridge_answer_label
+            : undefined;
+        const openCartridgeSub =
+          typeof card.fields?.cartridge_subsystem_id === 'string'
+            ? card.fields.cartridge_subsystem_id
+            : undefined;
         return makeToolResult(openPkt.text, {
           ok: true,
           action: 'open',
           nuid: card.nuid,
           title: card.title,
+          ...(openAnswerLabel ? { answerLabel: openAnswerLabel } : {}),
+          ...(openCartridgeSub ? { cartridgeSubsystemId: openCartridgeSub } : {}),
           fields: card.fields ?? {},
           content: slice,
           totalChars: fullBody.length,
@@ -1662,8 +1699,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           const shown = relEntries.slice(0, limit);
           const more = relEntries.length > shown.length ? `\n// (+${relEntries.length - shown.length} more relations; pass limit= up to 100)` : '';
+          const isPartialGraph =
+            card.fields?.cartridge_partial_graph === true ||
+            shown.some(
+              (r) =>
+                world.cards.get(r.sourceNuid)?.fields?.cartridge_partial_graph === true ||
+                world.cards.get(r.targetNuid)?.fields?.cartridge_partial_graph === true,
+            );
+          const partialSuffix = isPartialGraph
+            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+            : '';
           const text = [
-            `@RUNE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}`,
+            `@RUNE_CONTEXT 1\n// "${card.title}" (${card.nuid}) has ${relEntries.length} visible relation(s)${axisFilter ? ` on axis=${axisFilter}` : ''}${partialSuffix}`,
             ...shown.map((r) => `${r.arrow} [axis=${r.axis}]`),
             ...(shown.length === 0 ? ['// (none)'] : []),
           ].join('\n') + more;
@@ -1688,6 +1735,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             totalRelations: relEntries.length,
             relations: shown,
             citedNuids: [card.nuid],
+            ...(isPartialGraph
+              ? { partial: true, graphCompleteness: 'partial_containment_only' }
+              : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }
@@ -1729,8 +1779,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           const shown = childNodes.slice(0, limit);
           const more = childNodes.length > shown.length ? `\n// (+${childNodes.length - shown.length} more children)` : '';
+          const isPartialChildren =
+            card.fields?.cartridge_partial_graph === true ||
+            shown.some((c) => world.cards.get(c.nuid)?.fields?.cartridge_partial_graph === true);
+          const partialChildSuffix = isPartialChildren
+            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+            : '';
           const text = [
-            `@RUNE_CONTEXT 1\n// children(${card.title}): ${childNodes.length} visible node(s)`,
+            `@RUNE_CONTEXT 1\n// children(${card.title}): ${childNodes.length} visible node(s)${partialChildSuffix}`,
             ...shown.map((c) => `${c.arrow} (${c.nuid}) [${c.sig}] [axis=${c.axis}]`),
             ...(shown.length === 0 ? ['// (no outgoing children or containment links)'] : []),
           ].join('\n') + more;
@@ -1755,6 +1811,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             totalChildren: childNodes.length,
             children: shown,
             citedNuids: [card.nuid, ...shown.map((c) => c.nuid)],
+            ...(isPartialChildren
+              ? { partial: true, graphCompleteness: 'partial_containment_only' }
+              : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }
@@ -1795,8 +1854,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           const shown = parentNodes.slice(0, limit);
           const more = parentNodes.length > shown.length ? `\n// (+${parentNodes.length - shown.length} more parents)` : '';
+          const isPartialParents =
+            card.fields?.cartridge_partial_graph === true ||
+            shown.some((p) => world.cards.get(p.nuid)?.fields?.cartridge_partial_graph === true);
+          const partialParentSuffix = isPartialParents
+            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+            : '';
           const text = [
-            `@RUNE_CONTEXT 1\n// parents(${card.title}): ${parentNodes.length} visible node(s)`,
+            `@RUNE_CONTEXT 1\n// parents(${card.title}): ${parentNodes.length} visible node(s)${partialParentSuffix}`,
             ...shown.map((p) => `${p.arrow} (${p.nuid}) [${p.sig}] [axis=${p.axis}]`),
             ...(shown.length === 0 ? ['// (no visible parent nodes)'] : []),
           ].join('\n') + more;
@@ -1821,6 +1886,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             totalParents: parentNodes.length,
             parents: shown,
             citedNuids: [card.nuid, ...shown.map((p) => p.nuid)],
+            ...(isPartialParents
+              ? { partial: true, graphCompleteness: 'partial_containment_only' }
+              : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }
@@ -1884,8 +1952,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
 
           const shown = discovered.slice(0, limit);
           const more = discovered.length > shown.length ? `\n// (+${discovered.length - shown.length} more nodes reached)` : '';
+          const isPartialBfs =
+            card.fields?.cartridge_partial_graph === true ||
+            shown.some((d) => world.cards.get(d.nuid)?.fields?.cartridge_partial_graph === true);
+          const partialBfsSuffix = isPartialBfs
+            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+            : '';
           const text = [
-            `@RUNE_CONTEXT 1\n// bfs(${card.title}, depth=${maxDepth}, direction=${dirMode}): ${discovered.length} node(s)`,
+            `@RUNE_CONTEXT 1\n// bfs(${card.title}, depth=${maxDepth}, direction=${dirMode}): ${discovered.length} node(s)${partialBfsSuffix}`,
             ...shown.map((d) => `[hop=${d.depth}] ${d.edgeArrow} (${d.nuid}) [${d.sig}]`),
             ...(shown.length === 0 ? ['// (isolated node — 0 visible neighbors)'] : []),
           ].join('\n') + more;
@@ -1913,6 +1987,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             totalNodes: discovered.length,
             nodes: shown,
             citedNuids: [card.nuid, ...shown.map((d) => d.nuid)],
+            ...(isPartialBfs
+              ? { partial: true, graphCompleteness: 'partial_containment_only' }
+              : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }
@@ -2008,12 +2085,19 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
 
           const citedNuids = [card.nuid, ...(chain ?? []).map((h) => h.toNuid)];
+          const isPartialPath =
+            card.fields?.cartridge_partial_graph === true ||
+            targetCard.fields?.cartridge_partial_graph === true ||
+            citedNuids.some((id) => world.cards.get(id)?.fields?.cartridge_partial_graph === true);
+          const partialPathSuffix = isPartialPath
+            ? ' [PARTIAL: cartridge containment only; call/import links pending LKI-046]'
+            : '';
           const text = chain
             ? [
-                `@RUNE_CONTEXT 1\n// path("${card.title}" -> "${targetCard.title}"): ${chain.length} hop(s)${usedUndirectedBridge ? ' (bidirectional traversal)' : ''}`,
+                `@RUNE_CONTEXT 1\n// path("${card.title}" -> "${targetCard.title}"): ${chain.length} hop(s)${usedUndirectedBridge ? ' (bidirectional traversal)' : ''}${partialPathSuffix}`,
                 ...chain.map((h, i) => `  ${i + 1}. ${h.arrow}`),
               ].join('\n')
-            : `@RUNE_CONTEXT 1\n// No visible path within ${maxDepth} hops between "${card.title}" and "${targetCard.title}".`;
+            : `@RUNE_CONTEXT 1\n// No visible path within ${maxDepth} hops between "${card.title}" and "${targetCard.title}".${partialPathSuffix}`;
 
           session.crucible.recordStep({
             tool: 'odin_huginn',
@@ -2036,6 +2120,9 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
             hops: chain?.length ?? 0,
             path: chain ?? [],
             citedNuids,
+            ...(isPartialPath
+              ? { partial: true, graphCompleteness: 'partial_containment_only' }
+              : {}),
             clampedFromEscalation: eff.clampedFromEscalation,
           });
         }
@@ -2175,6 +2262,14 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         rejectReason: eff.clampedFromEscalation ? 'seal_leak' : 'none',
       });
 
+      const lookupAnswerLabel =
+        resolvedLookupCard && typeof resolvedLookupCard.fields?.cartridge_answer_label === 'string'
+          ? resolvedLookupCard.fields.cartridge_answer_label
+          : undefined;
+      const lookupCartridgeSub =
+        resolvedLookupCard && typeof resolvedLookupCard.fields?.cartridge_subsystem_id === 'string'
+          ? resolvedLookupCard.fields.cartridge_subsystem_id
+          : undefined;
       return makeToolResult(
         textOut,
         {
@@ -2182,6 +2277,8 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           action,
           summary: opRes.summary,
           citedNuids: opRes.citedNuids,
+          ...(lookupAnswerLabel ? { answerLabel: lookupAnswerLabel } : {}),
+          ...(lookupCartridgeSub ? { cartridgeSubsystemId: lookupCartridgeSub } : {}),
           ...(lidAttachment ? { lid: lidAttachment } : { data: opRes.data }),
           clampedFromEscalation: eff.clampedFromEscalation,
         },
@@ -3755,6 +3852,67 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           ...(resolvedSummary ? { summary: resolvedSummary } : {}),
           mcp_provenance_actor: actor,
         };
+
+        if (existing && isDerivedCartridgeCard(existing)) {
+          if (existing.fields?.derived_cartridge_lid === true) {
+            return makeToolResult(
+              `[Mimir] Derived cartridge Lid card "${existing.nuid}" is a read-only projection rebuilt from cartridge catalogs.`,
+              { ok: false, action: 'upsert_card', error: 'read_only_cartridge_lid', nuid: existing.nuid },
+              true,
+            );
+          }
+          if (existing.fields?.cartridge_rom_readonly === true) {
+            const consoleRef = session.getCartridgeConsole?.();
+            if (!consoleRef) {
+              return makeToolResult(
+                `[Mimir] VaultDeltaOverlay unavailable for read-only cartridge card "${existing.nuid}".`,
+                { ok: false, action: 'upsert_card', error: 'delta_overlay_unavailable', nuid: existing.nuid },
+                true,
+              );
+            }
+            const subId = existing.fields.cartridge_subsystem_id;
+            const cartTag = typeof subId === 'string' && subId ? `cartridge:${subId}` : null;
+            const nextTags = Array.isArray(args.tags) ? [...args.tags] : Array.isArray(existing.tags) ? [...existing.tags] : [];
+            if (cartTag && !nextTags.includes(cartTag)) nextTags.push(cartTag);
+            const preservedFields: Record<string, unknown> = {
+              ...mergedFields,
+              cartridge_rom_readonly: true,
+              ...(subId !== undefined ? { cartridge_subsystem_id: subId } : {}),
+              ...(existing.fields.cartridge_answer_label !== undefined
+                ? { cartridge_answer_label: existing.fields.cartridge_answer_label }
+                : {}),
+              ...(existing.fields.cartridge_partial_graph !== undefined
+                ? { cartridge_partial_graph: existing.fields.cartridge_partial_graph }
+                : {}),
+            };
+            const updatedCard: CoreCardRecord = {
+              ...existing,
+              version: (existing.version ?? 1) + 1,
+              title,
+              ...(args.sig ? { sig, type: sig, templateId: getDefaultTemplateIdSafe(sig) } : {}),
+              ...(args.content !== undefined ? { content: args.content } : {}),
+              tags: nextTags,
+              fields: preservedFields,
+            };
+            consoleRef.delta.putCard(updatedCard);
+            world.cards.set(existing.nuid, updatedCard);
+            rpcCtx.notifyResourceUpdated(`odin://card/${existing.nuid}/lid`);
+            const flDelta = formatLidSummaryLine(session, updatedCard, eff.observer, eff.role);
+            return makeToolResult(
+              flDelta
+                ? `@RUNE_CONTEXT 1\n// Staged edit in VaultDeltaOverlay (ROM & vault.json unchanged)\n${flDelta.line}`
+                : `@RUNE_CONTEXT 1\n// Staged edit in VaultDeltaOverlay for "${existing.nuid}"`,
+              {
+                ok: true,
+                action: 'upsert_card',
+                writtenTo: 'vault_delta_overlay',
+                nuid: existing.nuid,
+                batchId,
+                ...(flDelta ? { lid: flDelta.lid } : {}),
+              },
+            );
+          }
+        }
 
         let changeId: string | undefined;
         if (!existing) {

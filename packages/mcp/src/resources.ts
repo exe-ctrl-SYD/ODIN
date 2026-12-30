@@ -256,6 +256,14 @@ export function readOdinMcpResource(
         folders = hdr.folders;
       }
     }
+    const answerLabel =
+      typeof fieldsObj?.cartridge_answer_label === 'string'
+        ? fieldsObj.cartridge_answer_label
+        : undefined;
+    const cartridgeSubsystemId =
+      typeof fieldsObj?.cartridge_subsystem_id === 'string'
+        ? fieldsObj.cartridge_subsystem_id
+        : undefined;
     return {
       uri,
       mimeType: 'application/json',
@@ -264,6 +272,8 @@ export function readOdinMcpResource(
           nuid: card.nuid,
           title: card.title,
           sig: card.sig,
+          ...(answerLabel ? { answerLabel } : {}),
+          ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
           ...(ports ? { ports } : {}),
           ...(folders ? { folders } : {}),
           lid,
