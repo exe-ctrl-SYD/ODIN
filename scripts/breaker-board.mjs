@@ -12,7 +12,9 @@ import {
 } from '../packages/core-store-json/dist/index.js';
 import {
   formatGjallarhornReceipt,
+  isContainedInside,
   isGjallarhornAmbiguous,
+  loadChangedFileContentsFromRepo,
   soundGjallarhornPlan,
 } from '../packages/mcp/dist/index.js';
 
@@ -28,6 +30,7 @@ function parseArgs(argv) {
     dryRun: false,
     json: false,
     hubThresholdPct: undefined,
+    base: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -60,14 +63,13 @@ function parseArgs(argv) {
       opts.dryRun = true;
     } else if (arg === '--json') {
       opts.json = true;
+    } else if (arg === '--base' && argv[i + 1]) {
+      opts.base = argv[++i];
+    } else if (arg.startsWith('--base=')) {
+      opts.base = arg.slice('--base='.length);
     }
   }
   return opts;
-}
-
-function isContainedInside(rootReal, candidateReal) {
-  const rel = path.relative(rootReal, candidateReal);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 function assertContainedExistingPath(rootReal, rawPath, label) {
@@ -291,6 +293,7 @@ function main() {
     changedPaths: rawChanged,
     failingSymbols: opts.failingSymbols,
     manifest,
+    changedFileContents: loadChangedFileContentsFromRepo(repoReal, rawChanged, opts.base || undefined),
     ...(opts.hubThresholdPct !== undefined ? { hubThresholdPct: opts.hubThresholdPct } : {}),
   });
 
