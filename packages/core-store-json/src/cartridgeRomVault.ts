@@ -153,6 +153,9 @@ export function buildCausalChunks(
       }
     }
   }
+  byShard.public.length = 0;
+  byShard.guild.length = 0;
+  byShard.secret.length = 0;
 
   // Strictly sorted-pair k1 < k2 crossings
   const crossingMap = new Map<string, { k1: string; k2: string; count: number; rels: Set<string> }>();
@@ -205,6 +208,7 @@ export function buildCausalChunks(
       sampleRelTypes: Array.from(e.rels).sort(compareCodeUnit),
       crossingHeatMilli: Math.min(1000, e.count * 200),
     }));
+  crossingMap.clear();
 
   const beacons: Lod2Beacon[] = [];
   for (const chunkId of Array.from(chunks.keys()).sort(compareCodeUnit)) {
@@ -235,6 +239,7 @@ export function buildCausalChunks(
       heatMilli: Math.min(1000, 100 + nbIds.length * 80 + totalTbdCount * 50),
     });
   }
+  crossingNeighbors.clear();
 
   return { chunks, chunkIdByNuid, shardByChunkId, crossings, beacons };
 }
@@ -398,6 +403,7 @@ export function compileSealShardedRom(
   links: readonly CoreLinkRecord[] = [],
   options: {
     readonly chunkSize?: number;
+    readonly omitReportArrays?: boolean;
     readonly forEachLink?: (
       visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
     ) => void;
@@ -406,6 +412,8 @@ export function compileSealShardedRom(
   const resolvedDir = path.resolve(romDir);
   fs.mkdirSync(resolvedDir, { recursive: true });
   const built = buildCausalChunks(cards, links, options);
+  const chunkCount = built.chunks.size;
+  built.chunkIdByNuid.clear();
 
   const shardChunkLists: Record<RomShardName, Array<{ chunkId: string; cards: CoreCardRecord[] }>> = {
     public: [],
@@ -428,8 +436,15 @@ export function compileSealShardedRom(
     );
     shardCounts[shard] = written.recordCount;
     shardBytes[shard] = written.totalBytes;
+    for (const item of shardChunkLists[shard]) {
+      built.chunks.delete(item.chunkId);
+    }
     shardChunkLists[shard].length = 0;
   }
+  built.chunks.clear();
+
+  const crossingCount = built.crossings.length;
+  const beaconCount = built.beacons.length;
 
   const beaconsByShard: Record<RomShardName, Lod2Beacon[]> = {
     public: [],
@@ -453,6 +468,7 @@ export function compileSealShardedRom(
     const targetShard = rankShard(s1) >= rankShard(s2) ? s1 : s2;
     crossingsByShard[targetShard].push(c);
   }
+  built.shardByChunkId.clear();
 
   const manifest: ShardManifestFile = {
     version: 1,
@@ -463,15 +479,26 @@ export function compileSealShardedRom(
   };
   writeFileAtomicWithRetry(path.join(resolvedDir, 'manifest.json'), JSON.stringify(manifest), 'utf8');
 
+  if (options.omitReportArrays) {
+    beaconsByShard.public.length = 0;
+    beaconsByShard.guild.length = 0;
+    beaconsByShard.secret.length = 0;
+    crossingsByShard.public.length = 0;
+    crossingsByShard.guild.length = 0;
+    crossingsByShard.secret.length = 0;
+    built.beacons.length = 0;
+    built.crossings.length = 0;
+  }
+
   return {
     romDir: resolvedDir,
     shardCounts,
     shardBytes,
-    chunkCount: built.chunks.size,
-    crossingCount: built.crossings.length,
-    beaconCount: built.beacons.length,
-    crossings: built.crossings,
-    beacons: built.beacons,
+    chunkCount,
+    crossingCount,
+    beaconCount,
+    crossings: options.omitReportArrays ? [] : built.crossings,
+    beacons: options.omitReportArrays ? [] : built.beacons,
   };
 }
 

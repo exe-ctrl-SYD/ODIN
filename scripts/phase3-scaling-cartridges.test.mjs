@@ -485,7 +485,13 @@ test('Phase3 #4b: LKI-046 restores cross-file calls and imports links in cartrid
     );
     assert.ok(report.heapUsedMb < 85, `Expected heapUsedMb < 85 MB, got ${report.heapUsedMb} MB`);
 
-    const catalog = JSON.parse(fs.readFileSync(report.catalogPath, 'utf8'));
+    const rawCatalog = fs.readFileSync(report.catalogPath, 'utf8');
+    const catalog = JSON.parse(rawCatalog);
+    assert.equal(
+      rawCatalog,
+      `${JSON.stringify(catalog, null, 2)}\n`,
+      'Streamed cartridge-catalog.json must be byte-identical to JSON.stringify(..., null, 2)',
+    );
     assert.equal(catalog.linkCount, report.linkCount);
     assert.ok(catalog.linkCount > catalog.symbolCount);
 

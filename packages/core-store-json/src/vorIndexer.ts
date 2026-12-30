@@ -2135,8 +2135,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const files: SourceFileAstSummary[] = [];
   const fileIndices: number[] = [];
   const fileNuidByPath = new Map<string, string>();
-  const exportedSymbolNuidByName = new Map<string, string>();
-  const exportedSymbolsByName = new Map<string, Array<{ relPath: string; symNuid: string }>>();
+  type ExportedSymbolEntry = { relPath: string; symNuid: string };
+  const exportedSymbolsByName = new Map<string, ExportedSymbolEntry | ExportedSymbolEntry[]>();
   const localSymbolNuidByFile = new Map<string, Map<string, string>>();
   const sealedSymbolNuids = new Set<string>();
   const cards: CoreCardRecord[] = [];
@@ -2186,8 +2186,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     readonly localExports?: readonly string[];
     readonly symbols: readonly VorLinkInputSymbol[];
   }
-  const LINK_INPUT_SPILL_MAX_FILES = 64;
-  const LINK_INPUT_SPILL_HEAP_BYTES = 32 * 1024 * 1024;
+  const LINK_INPUT_SPILL_MAX_FILES = 32;
+  const LINK_INPUT_SPILL_HEAP_BYTES = 24 * 1024 * 1024;
   const LINK_INPUT_SPILL_BATCH_LINES = 32;
   const linkInputFiles: VorLinkInputFile[] = [];
   const linkSpillPendingLines: string[] = [];
@@ -2412,15 +2412,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         sealedSymbolNuids.add(symNuid);
       }
       if (sym.exported) {
-        if (!exportedSymbolNuidByName.has(sym.name)) {
-          exportedSymbolNuidByName.set(sym.name, symNuid);
+        const entry: ExportedSymbolEntry = { relPath, symNuid };
+        const existingExp = exportedSymbolsByName.get(sym.name);
+        if (!existingExp) {
+          exportedSymbolsByName.set(sym.name, entry);
+        } else if (Array.isArray(existingExp)) {
+          existingExp.push(entry);
+        } else {
+          exportedSymbolsByName.set(sym.name, [existingExp, entry]);
         }
-        let expList = exportedSymbolsByName.get(sym.name);
-        if (!expList) {
-          expList = [];
-          exportedSymbolsByName.set(sym.name, expList);
-        }
-        expList.push({ relPath, symNuid });
       }
       const callsPreviewRaw = !sealed && sym.calls.length > 0 ? sym.calls.slice(0, 6).join(', ') : '';
       const callsPreview = callsPreviewRaw.slice(0, 120);
@@ -2925,50 +2925,88 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           tgtNuid = localSymMap.get(callee);
         } else {
           const candidates = exportedSymbolsByName.get(callee);
-          if (candidates && importedSet.size > 0) {
-            const matched = candidates.find((c) => importedSet.has(c.relPath));
-            if (matched) tgtNuid = matched.symNuid;
-          }
-          if (!tgtNuid && candidates && sameGoPkgFiles) {
-            const samePkgMatch = candidates.find(
-              (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
-            );
-            if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
-          }
-          if (!tgtNuid && isCFile && candidates) {
-            const preferC = (list: Array<{ relPath: string; symNuid: string }>) =>
-              list.find((c) => toAsciiLower(path.posix.extname(c.relPath)) === '.c') ?? list[0];
-            if (sameCDirFiles) {
-              const siblingMatches = candidates.filter(
-                (c) => c.relPath !== file.relPath && sameCDirFiles.includes(c.relPath),
-              );
-              if (siblingMatches.length > 0) tgtNuid = preferC(siblingMatches).symNuid;
-            }
-            if (!tgtNuid && importedSet.size > 0) {
-              let declaredInIncludedHeader = false;
-              for (const hPath of importedSet) {
-                if (
-                  exportMetaByPath.get(hPath)?.localExports.has(callee) ||
-                  localSymbolNuidByFile.get(hPath)?.has(callee)
-                ) {
-                  declaredInIncludedHeader = true;
-                  break;
+          if (candidates) {
+            if (Array.isArray(candidates)) {
+              if (importedSet.size > 0) {
+                const matched = candidates.find((c) => importedSet.has(c.relPath));
+                if (matched) tgtNuid = matched.symNuid;
+              }
+              if (!tgtNuid && sameGoPkgFiles) {
+                const samePkgMatch = candidates.find(
+                  (c) => c.relPath !== file.relPath && sameGoPkgFiles.includes(c.relPath),
+                );
+                if (samePkgMatch) tgtNuid = samePkgMatch.symNuid;
+              }
+              if (!tgtNuid && isCFile) {
+                const preferC = (list: ExportedSymbolEntry[]) =>
+                  list.find((c) => toAsciiLower(path.posix.extname(c.relPath)) === '.c') ?? list[0];
+                if (sameCDirFiles) {
+                  const siblingMatches = candidates.filter(
+                    (c) => c.relPath !== file.relPath && sameCDirFiles.includes(c.relPath),
+                  );
+                  if (siblingMatches.length > 0) tgtNuid = preferC(siblingMatches).symNuid;
+                }
+                if (!tgtNuid && importedSet.size > 0) {
+                  let declaredInIncludedHeader = false;
+                  for (const hPath of importedSet) {
+                    if (
+                      exportMetaByPath.get(hPath)?.localExports.has(callee) ||
+                      localSymbolNuidByFile.get(hPath)?.has(callee)
+                    ) {
+                      declaredInIncludedHeader = true;
+                      break;
+                    }
+                  }
+                  if (declaredInIncludedHeader) {
+                    const implMatches = candidates.filter((c) => c.relPath !== file.relPath);
+                    if (implMatches.length > 0) tgtNuid = preferC(implMatches).symNuid;
+                  }
+                }
+                if (!tgtNuid) {
+                  const cImpls = candidates.filter(
+                    (c) => c.relPath !== file.relPath && toAsciiLower(path.posix.extname(c.relPath)) === '.c',
+                  );
+                  if (cImpls.length === 1) tgtNuid = cImpls[0].symNuid;
                 }
               }
-              if (declaredInIncludedHeader) {
-                const implMatches = candidates.filter((c) => c.relPath !== file.relPath);
-                if (implMatches.length > 0) tgtNuid = preferC(implMatches).symNuid;
+              if (!tgtNuid && hasDynamicModuleImport) {
+                tgtNuid = candidates[0].symNuid;
+              }
+            } else {
+              if (importedSet.size > 0 && importedSet.has(candidates.relPath)) {
+                tgtNuid = candidates.symNuid;
+              } else if (
+                sameGoPkgFiles &&
+                candidates.relPath !== file.relPath &&
+                sameGoPkgFiles.includes(candidates.relPath)
+              ) {
+                tgtNuid = candidates.symNuid;
+              } else if (isCFile && candidates.relPath !== file.relPath) {
+                if (sameCDirFiles && sameCDirFiles.includes(candidates.relPath)) {
+                  tgtNuid = candidates.symNuid;
+                } else if (importedSet.size > 0) {
+                  let declaredInIncludedHeader = false;
+                  for (const hPath of importedSet) {
+                    if (
+                      exportMetaByPath.get(hPath)?.localExports.has(callee) ||
+                      localSymbolNuidByFile.get(hPath)?.has(callee)
+                    ) {
+                      declaredInIncludedHeader = true;
+                      break;
+                    }
+                  }
+                  if (declaredInIncludedHeader) {
+                    tgtNuid = candidates.symNuid;
+                  }
+                }
+                if (!tgtNuid && toAsciiLower(path.posix.extname(candidates.relPath)) === '.c') {
+                  tgtNuid = candidates.symNuid;
+                }
+              }
+              if (!tgtNuid && hasDynamicModuleImport) {
+                tgtNuid = candidates.symNuid;
               }
             }
-            if (!tgtNuid) {
-              const cImpls = candidates.filter(
-                (c) => c.relPath !== file.relPath && toAsciiLower(path.posix.extname(c.relPath)) === '.c',
-              );
-              if (cImpls.length === 1) tgtNuid = cImpls[0].symNuid;
-            }
-          }
-          if (!tgtNuid && hasDynamicModuleImport) {
-            tgtNuid = exportedSymbolNuidByName.get(callee);
           }
         }
         if (!tgtNuid || tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
@@ -2999,7 +3037,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   goFilesByDir.clear();
   cFilesByDir.clear();
   fileNuidByPath.clear();
-  exportedSymbolNuidByName.clear();
   exportedSymbolsByName.clear();
   localSymbolNuidByFile.clear();
   sealedSymbolNuids.clear();
