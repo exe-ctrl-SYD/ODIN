@@ -1,9 +1,9 @@
 // @target: /packages/core-store-json/src/vorIndexer.ts [new file] | @lang: typescript | @theory: Single-Pass Lexical Scanning & Self-Referential Knowledge Indexing
 // @intent: Vor — Deterministically index exe-ctrl-SYD/ODIN source files into CoreCardRecords, directional CoreLinkRecords, and FactArena entries with exact file:line spans under the 96 MB heap profile and Heimdall observer isolation.
 
-import fs from 'node:fs'; import { createHash } from 'node:crypto';
+import fs from 'node:fs'; import { createHash } from 'node:crypto'; import os from 'node:os';
 import path from 'node:path';
-import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
+import { createFileJournalSpillPort } from './odrerirBlobStore.js'; import { goExtractor, pythonExtractor } from './vorLanguageExtractors.js'; import { cExtractor, discoverDefaultCIncludeDirs, extractCIncludeSpecifiers, resolveCIncludeOnDisk } from './vorCExtractor.js';
 import { extractSeamsFromConfig, extractSeamsFromSource, isAllowedConfigFile, isSecretConfigFile, readVorSeamExtractMeta, reattachVorSeamExtractMeta, type VorSeamRecord } from './vorCrossServiceSeams.js';
 import {
   CognitiveSymbolTable,
@@ -2131,7 +2131,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
   relFiles.sort(compareCodeUnit);
 
+  const skipFilesSummary = Boolean(options.skipFilesSummary);
   const files: SourceFileAstSummary[] = [];
+  const fileIndices: number[] = [];
   const fileNuidByPath = new Map<string, string>();
   const exportedSymbolNuidByName = new Map<string, string>();
   const exportedSymbolsByName = new Map<string, Array<{ relPath: string; symNuid: string }>>();
@@ -2155,6 +2157,102 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   let truncatedSymbolFilesCount = 0;
   let truncatedSeamFilesCount = 0;
 
+  interface VorLinkInputSymbol {
+    readonly index?: number;
+    readonly name: string;
+    readonly kind: AstSymbolKind;
+    readonly exported: boolean;
+    readonly calls: readonly string[];
+  }
+  interface VorLinkInputFile {
+    readonly fileIndex: number;
+    readonly relPath: string;
+    readonly isTestFile: boolean;
+    readonly sealed: boolean;
+    readonly dynamicSuspect: boolean;
+    readonly hasDynamicModuleImport: boolean;
+    readonly imports: readonly AstImportRecord[];
+    readonly localExports?: readonly string[];
+    readonly symbols: readonly VorLinkInputSymbol[];
+  }
+  const LINK_INPUT_SPILL_MAX_FILES = 128;
+  const LINK_INPUT_SPILL_HEAP_BYTES = 48 * 1024 * 1024;
+  const LINK_INPUT_SPILL_BATCH_LINES = 32;
+  const linkInputFiles: VorLinkInputFile[] = [];
+  const linkSpillPendingLines: string[] = [];
+  let linkSpillDir: string | null = null;
+  let linkSpillPort: ReturnType<typeof createFileJournalSpillPort> | null = null;
+
+  const flushLinkSpillPending = (): void => {
+    if (!linkSpillPort || linkSpillPendingLines.length === 0) return;
+    linkSpillPort.appendLines(linkSpillPendingLines);
+    linkSpillPendingLines.length = 0;
+  };
+
+  const recordLinkInputFile = (
+    summary: SourceFileAstSummary,
+    fileIndex: number,
+    sealed: boolean,
+  ): void => {
+    const localExportSet = new Set<string>();
+    if (summary.localExports) {
+      for (const name of summary.localExports) localExportSet.add(name);
+    }
+    const linkSymbols: VorLinkInputSymbol[] = [];
+    for (let s = 0; s < summary.symbols.length; s += 1) {
+      const sym = summary.symbols[s];
+      if (sym.exported) localExportSet.add(sym.name);
+      if ((includeTests || sym.kind !== 'test') && sym.calls.length > 0) {
+        linkSymbols.push({
+          index: s,
+          name: sym.name,
+          kind: sym.kind,
+          exported: sym.exported,
+          calls: sym.calls,
+        });
+      }
+    }
+    const rec: VorLinkInputFile = {
+      fileIndex,
+      relPath: summary.relPath,
+      isTestFile: Boolean(summary.isTestFile),
+      sealed,
+      dynamicSuspect: Boolean(summary.dynamicSuspect),
+      hasDynamicModuleImport: Boolean(
+        summary.dynamicReasons?.includes('dynamic_import') ||
+        summary.dynamicReasons?.includes('computed_require'),
+      ),
+      imports: summary.imports,
+      ...(localExportSet.size > 0 ? { localExports: Array.from(localExportSet) } : {}),
+      symbols: linkSymbols,
+    };
+    if (linkSpillPort) {
+      linkSpillPendingLines.push(`${JSON.stringify(rec)}\n`);
+      if (linkSpillPendingLines.length >= LINK_INPUT_SPILL_BATCH_LINES) {
+        flushLinkSpillPending();
+      }
+      return;
+    }
+    linkInputFiles.push(rec);
+    if (
+      linkInputFiles.length >= LINK_INPUT_SPILL_MAX_FILES ||
+      process.memoryUsage().heapUsed >= LINK_INPUT_SPILL_HEAP_BYTES
+    ) {
+      linkSpillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-vor-link-spill-'));
+      linkSpillPort = createFileJournalSpillPort(path.join(linkSpillDir, 'link-inputs.jsonl'), {
+        writable: true,
+      });
+      for (let k = 0; k < linkInputFiles.length; k += 1) {
+        linkSpillPendingLines.push(`${JSON.stringify(linkInputFiles[k])}\n`);
+        if (linkSpillPendingLines.length >= LINK_INPUT_SPILL_BATCH_LINES) {
+          flushLinkSpillPending();
+        }
+      }
+      flushLinkSpillPending();
+      linkInputFiles.length = 0;
+    }
+  };
+
   const isSealedFile = (relPath: string): boolean => {
     if (sealedSet.has(relPath)) return true;
     for (const prefix of sealedSet) {
@@ -2165,6 +2263,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     return false;
   };
 
+  try {
   for (let i = 0; i < relFiles.length; i += 1) {
     const relPath = relFiles[i];
     const abs = path.join(repoRoot, relPath);
@@ -2183,8 +2282,11 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       truncatedSymbolFilesCount += 1;
     }
     options.onFileSummary?.(summary);
-    if (!options.skipFilesSummary) {
+    if (!skipFilesSummary) {
       files.push(summary);
+      fileIndices.push(i);
+    } else {
+      recordLinkInputFile(summary, i, sealed);
     }
 
     const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
@@ -2407,6 +2509,46 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   // Second pass: resolve workspace/dist specifiers, pierce barrels by imported symbol,
   // and emit deduplicated imports, reexports, depends_on, barrel_via, and call/test edges.
+  const forEachLinkInputFile = (
+    visitor: (
+      file: {
+        readonly relPath: string;
+        readonly isTestFile?: boolean;
+        readonly dynamicSuspect?: boolean;
+        readonly imports: readonly AstImportRecord[];
+        readonly localExports?: readonly string[];
+        readonly symbols: readonly VorLinkInputSymbol[];
+      },
+      fileIndex: number,
+      sealedFile: boolean,
+      hasDynamicModuleImport: boolean,
+    ) => void,
+  ): void => {
+    flushLinkSpillPending();
+    if (!skipFilesSummary) {
+      for (let idx = 0; idx < files.length; idx += 1) {
+        const file = files[idx];
+        const hasDyn = Boolean(
+          file.dynamicReasons?.includes('dynamic_import') ||
+          file.dynamicReasons?.includes('computed_require'),
+        );
+        visitor(file, fileIndices[idx], isSealedFile(file.relPath), hasDyn);
+      }
+      return;
+    }
+    if (linkSpillPort) {
+      linkSpillPort.forEachLine((line) => {
+        const rec = JSON.parse(line) as VorLinkInputFile;
+        visitor(rec, rec.fileIndex, rec.sealed, rec.hasDynamicModuleImport);
+      });
+      return;
+    }
+    for (let idx = 0; idx < linkInputFiles.length; idx += 1) {
+      const rec = linkInputFiles[idx];
+      visitor(rec, rec.fileIndex, rec.sealed, rec.hasDynamicModuleImport);
+    }
+  };
+
   const workspacePkgs = discoverWorkspacePackageEntries(repoRoot, repoRootReal, fileNuidByPath);
 
   interface FileExportMeta {
@@ -2417,8 +2559,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     readonly isBarrelCandidate: boolean;
   }
   const exportMetaByPath = new Map<string, FileExportMeta>();
-  for (let i = 0; i < files.length; i += 1) {
-    const file = files[i];
+  const goModulePath = readGoModulePath(repoRoot);
+  const goFilesByDir = new Map<string, string[]>();
+  const cFilesByDir = new Map<string, string[]>();
+
+  // Sub-pass 2A: collect export/barrel metadata plus Go/C directory maps in a single stream.
+  forEachLinkInputFile((file) => {
     const localExports = new Set<string>();
     for (const sym of file.symbols) {
       if (sym.exported) localExports.add(sym.name);
@@ -2457,6 +2603,32 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       starReexports,
       isBarrelCandidate,
     });
+
+    const ext = toAsciiLower(path.posix.extname(file.relPath));
+    if (!file.isTestFile && ext === '.go') {
+      const dir = normalizeRelPath(path.posix.dirname(file.relPath)) || '.';
+      let list = goFilesByDir.get(dir);
+      if (!list) {
+        list = [];
+        goFilesByDir.set(dir, list);
+      }
+      list.push(file.relPath);
+    }
+    if (ext === '.c' || ext === '.h') {
+      const dir = normalizeRelPath(path.posix.dirname(file.relPath)) || '.';
+      let list = cFilesByDir.get(dir);
+      if (!list) {
+        list = [];
+        cFilesByDir.set(dir, list);
+      }
+      list.push(file.relPath);
+    }
+  });
+  for (const list of goFilesByDir.values()) {
+    list.sort(compareCodeUnit);
+  }
+  for (const list of cFilesByDir.values()) {
+    list.sort(compareCodeUnit);
   }
 
   const barrelOriginMemo = new Map<string, { origins: readonly string[]; barrels: readonly string[] }>();
@@ -2611,37 +2783,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     });
   };
 
-  const goModulePath = readGoModulePath(repoRoot);
-  const goFilesByDir = new Map<string, string[]>();
-  for (const f of files) {
-    if (f.isTestFile) continue;
-    if (toAsciiLower(path.posix.extname(f.relPath)) !== '.go') continue;
-    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
-    let list = goFilesByDir.get(dir);
-    if (!list) {
-      list = [];
-      goFilesByDir.set(dir, list);
-    }
-    list.push(f.relPath);
-  }
-  for (const list of goFilesByDir.values()) {
-    list.sort(compareCodeUnit);
-  }
-  const cFilesByDir = new Map<string, string[]>();
-  for (const f of files) {
-    const ext = toAsciiLower(path.posix.extname(f.relPath));
-    if (ext !== '.c' && ext !== '.h') continue;
-    const dir = normalizeRelPath(path.posix.dirname(f.relPath)) || '.';
-    let list = cFilesByDir.get(dir);
-    if (!list) {
-      list = [];
-      cFilesByDir.set(dir, list);
-    }
-    list.push(f.relPath);
-  }
-  for (const list of cFilesByDir.values()) {
-    list.sort(compareCodeUnit);
-  }
   const repoCtx: VorRepoContext = {
     repoRoot,
     workspacePkgs,
@@ -2650,11 +2791,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     cIncludeDirs,
   };
 
-  for (let i = 0; i < files.length; i += 1) {
-    const file = files[i];
+  // Sub-pass 2B: resolve imports, barrel piercing, and calls/tests in exact file order.
+  forEachLinkInputFile((file, fileIndex, sealedFile, hasDynamicModuleImport) => {
     const fileNuid = fileNuidByPath.get(file.relPath);
-    if (!fileNuid) continue;
-    const sealedFile = isSealedFile(file.relPath);
+    if (!fileNuid) return;
     const extractor = getVorLanguageExtractor(file.relPath);
 
     for (const imp of file.imports) {
@@ -2742,14 +2882,11 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const sameCDirFiles = isCFile
       ? cFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
       : undefined;
-    const hasDynamicModuleImport = Boolean(
-      file.dynamicReasons?.includes('dynamic_import') ||
-      file.dynamicReasons?.includes('computed_require'),
-    );
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
+      const symIdx = sym.index !== undefined ? sym.index : s;
+      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${fileIndex}_${symIdx}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {
         let tgtNuid: string | undefined;
@@ -2815,6 +2952,33 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         });
       }
     }
+  });
+
+  exportMetaByPath.clear();
+  barrelOriginMemo.clear();
+  transitiveReexportMemo.clear();
+  importedTargetPathsByFile.clear();
+  seenImpKeys.clear();
+  seenDepKeys.clear();
+  seenBarrelViaKeys.clear();
+  goFilesByDir.clear();
+  cFilesByDir.clear();
+  fileNuidByPath.clear();
+  exportedSymbolNuidByName.clear();
+  exportedSymbolsByName.clear();
+  localSymbolNuidByFile.clear();
+  } finally {
+    linkInputFiles.length = 0;
+    linkSpillPendingLines.length = 0;
+    if (linkSpillDir) {
+      try {
+        fs.rmSync(linkSpillDir, { recursive: true, force: true });
+      } catch {
+        // non-fatal temp spill cleanup failure
+      }
+      linkSpillDir = null;
+    }
+    linkSpillPort = null;
   }
 
   // Bounded safe config seam scan (names/crons only; NEVER opens secret files)

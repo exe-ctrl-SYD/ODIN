@@ -423,11 +423,177 @@ test('Phase3 #4: mm-style 250-file C/H cartridge build with followIncludes stays
     assert.equal(report.ok, true);
     assert.equal(report.fileCount, 250);
     assert.ok(report.cardCount >= 400);
+    assert.ok(
+      report.linkCount > report.symbolCount,
+      `Expected linkCount (${report.linkCount}) > symbolCount (${report.symbolCount})`,
+    );
     assert.ok(report.heapUsedMb < 85, `Expected heapUsedMb < 85 MB, got ${report.heapUsedMb} MB`);
     assert.equal(fs.existsSync(report.catalogPath), true);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase3 #4b: LKI-046 restores cross-file calls and imports links in cartridges with skipFilesSummary: true, spill cleanup, direct-Vor parity, <85 MB heap, and C vs tr_TR.UTF-8 parity', () => {
+  const repo = makeTempDir('odin-p3-lki046-repo-');
+  const outDir = makeTempDir('odin-p3-lki046-out-');
+  const outC = makeTempDir('odin-p3-lki046-c-');
+  const outTr = makeTempDir('odin-p3-lki046-tr-');
+  try {
+    // Build 50 shared headers + 200 C files (0..49 define mm_fn_<i>, all 200 #include headers & call mm_fn_<h1)
+    // plus one sealed C file calling mm_fn_0 to verify isSecret preservation across spill + link passes.
+    for (let h = 0; h < 50; h += 1) {
+      writeFile(
+        path.join(repo, `include/mm/mm_hdr_${h}.h`),
+        `#ifndef _MM_HDR_${h}_H\n#define _MM_HDR_${h}_H\nextern int mm_fn_${h}(int order);\n#endif\n`,
+      );
+    }
+    for (let c = 0; c < 200; c += 1) {
+      const h1 = c % 50;
+      const h2 = (c + 1) % 50;
+      const defImpl = c < 50 ? `int mm_fn_${c}(int order) { return order + ${c}; }\nEXPORT_SYMBOL_GPL(mm_fn_${c});\n` : '';
+      writeFile(
+        path.join(repo, `mm/page_mod_${c}.c`),
+        `#include <mm/mm_hdr_${h1}.h>\n#include <mm/mm_hdr_${h2}.h>\n${defImpl}int mm_impl_${c}(int x) { return mm_fn_${h1}(x) + ${c}; }\nEXPORT_SYMBOL_GPL(mm_impl_${c});\n`,
+      );
+    }
+    writeFile(
+      path.join(repo, 'mm/secret_mm.c'),
+      `#include <mm/mm_hdr_0.h>\nint mm_secret_caller(int x) { return mm_fn_0(x); }\n`,
+    );
+
+    const spillDirsBefore = new Set(
+      fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('odin-vor-link-spill-')),
+    );
+
+    const report = storePkg.compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'mm',
+      outDir,
+      includeRoots: ['mm'],
+      followIncludes: true,
+      sealedPaths: ['mm/secret_mm.c'],
+      maxFiles: 500,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.fileCount, 251);
+    assert.ok(
+      report.linkCount > report.symbolCount,
+      `Expected linkCount (${report.linkCount}) > symbolCount (${report.symbolCount})`,
+    );
+    assert.ok(report.heapUsedMb < 85, `Expected heapUsedMb < 85 MB, got ${report.heapUsedMb} MB`);
+
+    const catalog = JSON.parse(fs.readFileSync(report.catalogPath, 'utf8'));
+    assert.equal(catalog.linkCount, report.linkCount);
+    assert.ok(catalog.linkCount > catalog.symbolCount);
+
+    // Check ROM crossings contain both calls and imports links
+    const reader = new storePkg.SealShardedRomReader(report.romDir, 'creator');
+    try {
+      const crossings = reader.getVisibleCrossings();
+      assert.ok(
+        crossings.some((cr) => cr.sampleRelTypes.includes('calls')),
+        'Expected ROM crossings to include at least one calls link',
+      );
+      assert.ok(
+        crossings.some((cr) => cr.sampleRelTypes.includes('imports')),
+        'Expected ROM crossings to include at least one imports link',
+      );
+    } finally {
+      reader.close();
+    }
+
+    // Verify exact link parity between skipFilesSummary: true (spilled/compact) and direct Vor (skipFilesSummary: false)
+    const cartVor = storePkg.indexRepositoryWithVor({
+      repoRoot: repo,
+      scope: 'mm',
+      serviceBox: 'mm',
+      includeRoots: ['mm'],
+      followIncludes: true,
+      sealedPaths: ['mm/secret_mm.c'],
+      maxFiles: 500,
+      skipEngine: true,
+      skipArena: true,
+      skipFilesSummary: true,
+    });
+    const directVor = storePkg.indexRepositoryWithVor({
+      repoRoot: repo,
+      scope: 'mm',
+      serviceBox: 'mm',
+      includeRoots: ['mm'],
+      followIncludes: true,
+      sealedPaths: ['mm/secret_mm.c'],
+      maxFiles: 500,
+      skipEngine: true,
+      skipArena: true,
+      skipFilesSummary: false,
+    });
+    assert.equal(cartVor.files.length, 0, 'skipFilesSummary: true must keep files summary array empty');
+    assert.equal(cartVor.links.length, report.linkCount);
+    assert.equal(cartVor.links.length, directVor.links.length);
+    assert.ok(cartVor.links.some((l) => l.relationshipType === 'calls'), 'Expected calls links in Vor result');
+    assert.ok(cartVor.links.some((l) => l.relationshipType === 'imports'), 'Expected imports links in Vor result');
+    assert.ok(
+      cartVor.links.some((l) => l.relationshipType === 'calls' && l.isSecret === true),
+      'Expected sealed caller isSecret flag to survive spill',
+    );
+    assert.deepEqual(cartVor.links, directVor.links, 'skipFilesSummary: true link set must match direct Vor identically');
+
+    // Verify no temporary spill directories were left behind
+    const spillDirsAfter = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('odin-vor-link-spill-'));
+    const leaked = spillDirsAfter.filter((n) => !spillDirsBefore.has(n));
+    assert.deepEqual(leaked, [], `Leaked temp spill directories: ${leaked.join(', ')}`);
+
+    // Dual-locale byte parity under 96 MB heap cap
+    const runLocale = (locale, targetOut) => {
+      const script = `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import { compileSubsystemCartridge, indexRepositoryWithVor } from ${JSON.stringify(storePkgUrl)};
+        const report = compileSubsystemCartridge({
+          repoRoot: ${JSON.stringify(repo)},
+          subsystemId: 'mm',
+          outDir: ${JSON.stringify(targetOut)},
+          includeRoots: ['mm'],
+          followIncludes: true,
+          sealedPaths: ['mm/secret_mm.c'],
+          maxFiles: 500,
+        });
+        assert.ok(report.linkCount > report.symbolCount);
+        assert.ok(report.heapUsedMb < 85, 'heapUsedMb=' + report.heapUsedMb);
+        const vor = indexRepositoryWithVor({
+          repoRoot: ${JSON.stringify(repo)},
+          scope: 'mm',
+          serviceBox: 'mm',
+          includeRoots: ['mm'],
+          followIncludes: true,
+          sealedPaths: ['mm/secret_mm.c'],
+          maxFiles: 500,
+          skipEngine: true,
+          skipArena: true,
+          skipFilesSummary: true,
+        });
+        const catalog = fs.readFileSync(path.join(report.romDir, 'cartridge-catalog.json'), 'utf8');
+        const manifest = fs.readFileSync(path.join(report.romDir, 'manifest.json'), 'utf8');
+        process.stdout.write(JSON.stringify({ catalog, manifest, links: vor.links }));
+      `;
+      return execFileSync(
+        process.execPath,
+        ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
+        { encoding: 'utf8', env: { ...process.env, LC_ALL: locale, LANG: locale } },
+      );
+    };
+
+    const resC = runLocale('C', outC);
+    const resTr = runLocale('tr_TR.UTF-8', outTr);
+    assert.equal(resC, resTr, 'LKI-046 cartridge catalog, manifest, and links must be byte-identical across C and tr_TR.UTF-8');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(outC, { recursive: true, force: true });
+    fs.rmSync(outTr, { recursive: true, force: true });
   }
 });
 
