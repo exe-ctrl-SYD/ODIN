@@ -14,6 +14,7 @@ import {
   SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
+  buildShelfL0Index,
   compileSubsystemCartridge,
   createVaultSnapshot,
   diffVaultSnapshots,
@@ -589,6 +590,14 @@ async function main() {
       if (!ok) {
         process.exitCode = 1;
       }
+      let l0Index = null;
+      if (built.length > 0) {
+        try {
+          l0Index = buildShelfL0Index(resolvedOutDir);
+        } catch (err) {
+          l0Index = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
       console.log(
         JSON.stringify(
           {
@@ -601,6 +610,7 @@ async function main() {
             failedCount: failedSubsystems.length,
             failedSubsystems,
             cartridges: built,
+            l0Index,
           },
           null,
           2,
@@ -611,12 +621,21 @@ async function main() {
 
     const dirArg = flags.dir ?? flags['out-dir'];
     if (!dirArg) {
-      console.error('Usage: odin-cli cartridge <build|list|query|boundaries> --dir <dir> [...]');
+      console.error('Usage: odin-cli cartridge <build|build-all|build-index|list|query|boundaries> --dir <dir> [...]');
       process.exitCode = 1;
       return;
     }
+    if (action === 'build-index') {
+      const report = buildShelfL0Index(
+        path.resolve(dirArg),
+        flags.out ? { outPath: path.resolve(String(flags.out)) } : {},
+      );
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
     const role = flags.role === 'external' ? 'external' : 'creator';
-    const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg));
+    const shelfOpts = flags['l0-index'] ? { l0IndexPath: path.resolve(String(flags['l0-index'])) } : {};
+    const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg), shelfOpts);
     try {
       if (action === 'list') {
         const cartridges = shelf.listAvailable(role);
@@ -627,14 +646,39 @@ async function main() {
         const sym = flags.symbol;
         const file = flags.file;
         if (!sym && !file) {
-          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath>) [--role creator|external]');
+          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath>) [--subsystem <id1,id2>] [--l0-index <path>] [--role creator|external]');
           process.exitCode = 1;
           return;
         }
-        const hits = sym
-          ? shelf.lookupSymbol(String(sym), { role, autoMount: false })
-          : shelf.lookupFile(String(file), { role, autoMount: false });
-        console.log(JSON.stringify({ ok: true, hits }, null, 2));
+        const rawSubFilter = flags.subsystem ?? flags.subsystems;
+        const subsystemIds = rawSubFilter
+          ? String(rawSubFilter).split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const qOpts = {
+          role,
+          autoMount: false,
+          ...(subsystemIds && subsystemIds.length > 0 ? { subsystemIds } : {}),
+        };
+        const res = sym
+          ? shelf.querySymbolWithHonesty(String(sym), qOpts)
+          : shelf.queryFileWithHonesty(String(file), qOpts);
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              hits: res.hits,
+              usedL0Index: res.usedL0Index,
+              indexStatus: res.indexStatus,
+              answerLabel: res.answerLabel,
+              canAssertAbsent: res.canAssertAbsent,
+              truncatedCartridges: res.truncatedCartridges,
+              openedCartridges: res.openedCartridges,
+              catalogsLoaded: res.catalogsLoaded,
+            },
+            null,
+            2,
+          ),
+        );
         return;
       }
       if (action === 'boundaries') {
@@ -642,7 +686,7 @@ async function main() {
         console.log(JSON.stringify(report, null, 2));
         return;
       }
-      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, list, query, boundaries`);
+      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, build-index, list, query, boundaries`);
       process.exitCode = 1;
     } finally {
       shelf.closeAll();
