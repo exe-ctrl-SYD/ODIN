@@ -525,6 +525,40 @@ function formatLidSummaryLine(
   const isSealedToNonCreator =
     role !== 'creator' && (boundaryState === 'sealed' || boundaryState === 'isolated');
 
+  let topologyForLid = lidView.topology;
+  if (!isSealedToNonCreator) {
+    const childNuids = adj.childrenByParent.get(card.nuid) ?? [];
+    if (childNuids.length > 0) {
+      const existingSpatial = lidView.topology.childrenByAxis.spatial ?? [];
+      const spatialSet = new Set<string>(existingSpatial);
+      const visibleNewChildren: CoreCardRecord[] = [];
+      for (const childNuid of childNuids) {
+        if (spatialSet.has(childNuid)) continue;
+        const childCard = getVisibleCardCached(world, childNuid, observer, role, visCache);
+        if (!childCard) continue;
+        spatialSet.add(childNuid);
+        visibleNewChildren.push(childCard);
+      }
+      if (visibleNewChildren.length > 0) {
+        visibleNewChildren.sort((a, b) => a.nuid.localeCompare(b.nuid));
+        const mergedSpatial = Array.from(spatialSet).sort((a, b) => a.localeCompare(b));
+        topologyForLid = {
+          ...lidView.topology,
+          childrenByAxis: {
+            ...lidView.topology.childrenByAxis,
+            spatial: mergedSpatial,
+          },
+        };
+        for (const childCard of visibleNewChildren) {
+          totalVisibleEdges += 1;
+          if (edges.length < 8) {
+            edges.push(formatDirectionalLinkArrow(card.title, 'contains_place', childCard.title, 'forward'));
+          }
+        }
+      }
+    }
+  }
+
   const catLabel = getCardCategoryLabel(card);
   const summary = isSealedToNonCreator
     ? String(lidView.boundary.summaryDigest ?? '').trim()
@@ -537,6 +571,11 @@ function formatLidSummaryLine(
     ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}${overflowSuffix}`] : []),
   ].join('\n');
 
+  const rawPorts = !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
+    ? (card.fields as Record<string, unknown>).ports
+    : undefined;
+  const ports = rawPorts && typeof rawPorts === 'object' ? rawPorts : undefined;
+
   return {
     line,
     lid: {
@@ -548,11 +587,12 @@ function formatLidSummaryLine(
       tbdCount,
       totalEdges: totalVisibleEdges,
       summary: summaryDisplay,
+      ...(ports ? { ports } : {}),
       pillars: {
         identity: lidView.identity,
         state: lidView.state,
         boundary: lidView.boundary,
-        topology: lidView.topology,
+        topology: topologyForLid,
         kinetics: lidView.kinetics,
       },
       directionalEdges: edges,

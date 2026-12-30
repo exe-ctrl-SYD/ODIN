@@ -12,6 +12,7 @@ import {
   type LoreEngineInstance,
 } from '@workspace/core';
 import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
+import { isDerivedCartridgeCard } from './subsystemCartridges.js';
 
 export const HELHEIM_CODENAME = 'Helheim';
 
@@ -146,6 +147,7 @@ export class HelheimPager {
     const rspHeat = options.rspHeatByNuid;
     const candidates = activeCards.filter((c) => {
       if (c.nuid === ROOT_ANCHOR_NUID || c.nuid === LEGACY_ROOT_ANCHOR_NUID) return false;
+      if (isDerivedCartridgeCard(c)) return false;
       if (protectedSet && protectedSet.has(c.nuid)) return false;
       if (pinnedBeacons && pinnedBeacons.has(c.nuid)) return false;
       return true;

@@ -8,6 +8,7 @@ import {
   isTaskCardRecord,
   normalizeTaskCardView,
 } from '@workspace/core';
+import { CARTRIDGE_KERNEL_ROOT_NUID } from '@workspace/core-store-json';
 import { ROOT_ANCHOR_NUID, type OdinMcpSession } from './headlessSession';
 import type {
   McpResourceDefinition,
@@ -126,6 +127,7 @@ export function readOdinMcpResource(
     const visibleCards = engine.queries.card
       .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
       .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+    const cartridgeLidsCount = session.getCartridgeLidsCount();
     const payload = {
       workspaceId: session.getActiveWorkspaceId(),
       manifest: session.getWorkspaceManifest(),
@@ -139,6 +141,8 @@ export function readOdinMcpResource(
       visibleTbdCount: session.countVisibleTbds(eff.observer, eff.role),
       tick: world.tick,
       mountedCartridges: session.getMountedCartridges().list(),
+      cartridgeLidsCount,
+      ...(cartridgeLidsCount > 0 ? { cartridgeRootNuid: CARTRIDGE_KERNEL_ROOT_NUID } : {}),
     };
     return { uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) };
   }
