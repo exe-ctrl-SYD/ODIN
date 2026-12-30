@@ -15,6 +15,7 @@ import {
   assessClaimPairContradiction,
   attendWorkingDesk,
   buildCsrFromWorld,
+  buildEpistemicWorldIndex,
   buildWakeUpActionQueueFromWorld,
   buildYmirLoreScriptDraft,
   checkPassageContradictions,
@@ -36,10 +37,12 @@ import {
   evaluateOpticalRefraction,
   extractClaimsFromPassage,
   extractContentTerms,
+  filterCardForObserver,
   formatSourceTrustTierDisplay,
   inferPosteriors,
   inferSourceTrustTier,
   injectModulationIntoArena,
+  isAuthorUnfilteredRole,
   loadWorldIntoArena,
   lookupSlotFamilyValue,
   nextBestClue,
@@ -56,6 +59,7 @@ import {
   type CluePickerCandidate,
   type CspConstraintDef,
   type CspProblem,
+  type EpistemicWorldIndex,
   type HiddenFactCandidate,
   type ObserverRole,
   type SleepConsolidationReceipt,
@@ -72,9 +76,10 @@ import {
   ROOT_ANCHOR_NUID,
   getCardCategoryLabel,
   getCardSummary,
+  isTransientCartridgeBoxCard,
   type OdinMcpSession,
 } from '../headlessSession';
-import { getWorldAdjacencyIndex } from './pantheonTools';
+import { getAdjacencyForBatch, getWorldAdjacencyIndex, type WorldAdjacencySlice } from './pantheonTools';
 import { isCodeStructureCard } from '../idleSleep';
 import { isSleipnirEarMatch, isSleipnirMouthFailure } from '../sleipnirReflex';
 import { runEpistemicTopographyScout } from '../valkyrieDiamonds';
@@ -1692,8 +1697,31 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
         // Surface real visible vault Lids & associative links matching queryTokens
         const topK = args.topK ?? 8;
         const qStr = rawTokens.join(' ');
+        const obsCtx = {
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+        };
+        const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
+        let lazyEpIdx: EpistemicWorldIndex | undefined;
+        const getEpIdx = (): EpistemicWorldIndex | undefined => {
+          if (authorUnfiltered) return undefined;
+          if (!lazyEpIdx) lazyEpIdx = buildEpistemicWorldIndex(world);
+          return lazyEpIdx;
+        };
+
+        // Run bounded L0 cartridge search BEFORE GeriFrekiIndex so transient ROM reads don't stack.
+        const cartSearchHits =
+          originalTokens.length > 0 && session.searchCartridgeShelfL0
+            ? session.searchCartridgeShelfL0(
+                originalTokens.join(' '),
+                eff.observer,
+                eff.role,
+                { maxHits: Math.min(topK, 8), queryTokens: originalTokens },
+              ).hits
+            : [];
+
         const hits = session.getGeriFrekiIndex().search(qStr, topK);
-        const adj = getWorldAdjacencyIndex(world);
         const seenNuids = new Set<string>();
         const recalledLids: Array<{
           nuid: string;
@@ -1705,8 +1733,24 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
           answerLabel?: string;
           cartridgeSubsystemId?: string;
         }> = [];
+        const targetNuidSet = new Set<string>();
+        const matchedSemCards: Array<{ card: typeof world.cards extends Map<string, infer V> ? V : never; scoreMilli: number }> = [];
+        for (const h of hits) {
+          const raw = world.cards.get(h.nuid);
+          if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID || isTransientCartridgeBoxCard(raw)) continue;
+          const c = filterCardForObserver(world, raw, obsCtx, getEpIdx());
+          if (!c || seenNuids.has(c.nuid)) continue;
+          seenNuids.add(c.nuid);
+          targetNuidSet.add(c.nuid);
+          matchedSemCards.push({ card: c, scoreMilli: h.scoreMilli });
+        }
+        for (const ch of cartSearchHits) {
+          targetNuidSet.add(ch.card.nuid);
+        }
+
+        const adjSlice = getAdjacencyForBatch(world, targetNuidSet);
         const collectEdges = (
-          adjIdx: ReturnType<typeof getWorldAdjacencyIndex>,
+          adjIdx: WorldAdjacencySlice,
           nuid: string,
         ): string[] => {
           const edges: string[] = [];
@@ -1720,50 +1764,38 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
           }
           return edges;
         };
-        for (const h of hits) {
-          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
-          if (!c || c.nuid === ROOT_ANCHOR_NUID || seenNuids.has(c.nuid)) continue;
-          seenNuids.add(c.nuid);
+
+        for (const item of matchedSemCards) {
+          const c = item.card;
           recalledLids.push({
             nuid: c.nuid,
             title: c.title,
             category: getCardCategoryLabel(c),
-            scoreMilli: h.scoreMilli,
+            scoreMilli: item.scoreMilli,
             summary: getCardSummary(c).slice(0, 140),
-            edges: collectEdges(adj, c.nuid),
+            edges: collectEdges(adjSlice, c.nuid),
           });
         }
 
         let cartridgeHitsCount = 0;
-        if (originalTokens.length > 0 && session.searchCartridgeShelfL0) {
-          const cartSearch = session.searchCartridgeShelfL0(
-            originalTokens.join(' '),
-            eff.observer,
-            eff.role,
-            { maxHits: Math.min(topK, 8), queryTokens: originalTokens },
+        for (const ch of cartSearchHits) {
+          if (seenNuids.has(ch.card.nuid)) continue;
+          seenNuids.add(ch.card.nuid);
+          const exactMatch = originalTokens.some(
+            (t) => t === ch.card.title || t === ch.card.fields?.symbol_name || t === ch.filePath,
           );
-          if (cartSearch.hits.length > 0) {
-            const adjAfter = getWorldAdjacencyIndex(world);
-            for (const ch of cartSearch.hits) {
-              if (seenNuids.has(ch.card.nuid)) continue;
-              seenNuids.add(ch.card.nuid);
-              const exactMatch = originalTokens.some(
-                (t) => t === ch.card.title || t === ch.card.fields?.symbol_name || t === ch.filePath,
-              );
-              const scoreMilli = exactMatch ? 980 : 860;
-              recalledLids.push({
-                nuid: ch.card.nuid,
-                title: ch.card.title,
-                category: getCardCategoryLabel(ch.card),
-                scoreMilli,
-                summary: getCardSummary(ch.card).slice(0, 140),
-                edges: collectEdges(adjAfter, ch.card.nuid),
-                answerLabel: ch.answerLabel,
-                cartridgeSubsystemId: ch.subsystemId,
-              });
-              cartridgeHitsCount += 1;
-            }
-          }
+          const scoreMilli = exactMatch ? 980 : 860;
+          recalledLids.push({
+            nuid: ch.card.nuid,
+            title: ch.card.title,
+            category: getCardCategoryLabel(ch.card),
+            scoreMilli,
+            summary: getCardSummary(ch.card).slice(0, 140),
+            edges: collectEdges(adjSlice, ch.card.nuid),
+            answerLabel: ch.answerLabel,
+            cartridgeSubsystemId: ch.subsystemId,
+          });
+          cartridgeHitsCount += 1;
         }
 
         recalledLids.sort(

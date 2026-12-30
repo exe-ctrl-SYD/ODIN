@@ -61,6 +61,7 @@ import {
   createInMemoryStore,
   defaultPermsForBoundaryState,
   filterCardForObserver,
+  isAuthorUnfilteredRole,
   isCardHeimdallBoundaryRestricted,
   isColdStorageCard,
   isDirectlyHeimdallRestricted,
@@ -76,9 +77,11 @@ import {
   type CognitiveNodeView,
   type ContainmentAxis,
   type CoreCardRecord,
+  type CoreLinkRecord,
   type CoreWorldState,
   type DualControlState,
   type EdgeDirection,
+  type EpistemicWorldIndex,
   type LoreEngineInstance,
   type ObserverRole,
   type SleepConsolidationReceipt,
@@ -113,6 +116,7 @@ import {
 
 export const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
 export const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
+const LARGE_VAULT_CARD_THRESHOLD = 5_000;
 
 export function getCardSummary(card: CoreCardRecord): string {
   const fieldSum = card.fields?.summary;
@@ -207,7 +211,15 @@ export interface OdinMcpSession {
     options?: KvasirResolveOptions,
   ): KvasirResolutionResult;
   readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
-  extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
+  extractCardLid(
+    card: CoreCardRecord,
+    observer: string,
+    role: ObserverRole,
+    lidOptions?: {
+      readonly index?: EpistemicWorldIndex;
+      readonly candidateLinks?: readonly CoreLinkRecord[];
+    },
+  ): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
@@ -1311,7 +1323,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       fetchParentFile &&
       cartridgeShelf
     ) {
-      const parentRaw = cartridgeShelf.readCardFromSubsystem(subsystemId, resolvedParent, role);
+      const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
+      const parentRaw = cartridgeShelf.readCardFromSubsystem(subsystemId, resolvedParent, role, {
+        autoMount: keepReaderMounted,
+        releaseAfterRead: !keepReaderMounted,
+      });
       if (parentRaw) {
         pageInCartridgeCard(world, subsystemId, parentRaw, role, false, justPagedIn);
       } else {
@@ -1505,7 +1521,18 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       Math.min(searchOptions?.maxHits ?? 8, Math.max(1, maxHotCartridgeCards)),
     );
     const world = engine.store.getWorld('default');
+    const isLargeVault = world.cards.size >= LARGE_VAULT_CARD_THRESHOLD;
+    if (isLargeVault) {
+      cartridgeShelf.unmountAllReaders();
+    }
     const ctx = { observer, role, actingForCreator: role === 'creator' };
+    const authorUnfiltered = isAuthorUnfilteredRole(ctx);
+    let lazyEpIdx: EpistemicWorldIndex | undefined;
+    const getEpIdx = (): EpistemicWorldIndex | undefined => {
+      if (authorUnfiltered) return undefined;
+      if (!lazyEpIdx) lazyEpIdx = buildEpistemicWorldIndex(world);
+      return lazyEpIdx;
+    };
     const statusRank = (s: ShelfL0IndexStatus): number =>
       s === 'TRUNCATED' ? 2 : s === 'INDEXED' ? 1 : 0;
 
@@ -1521,7 +1548,8 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       if (hits.length >= maxHits) break;
       const shelfRes = cartridgeShelf.resolveRefInShelf(term, {
         role,
-        autoMount: true,
+        autoMount: false,
+        releaseAfterRead: true,
         maxCandidates: maxHits - hits.length,
       });
       if (shelfRes.usedL0Index) usedL0Index = true;
@@ -1538,7 +1566,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         if (existing && !isDerivedCartridgeCard(existing)) continue;
         const materialized = pageInCartridgeCard(world, hit.subsystemId, hit.card, role, false, justPagedIn);
         if (!materialized) continue;
-        const vis = filterCardForObserver(world, materialized, ctx);
+        const vis = filterCardForObserver(world, materialized, ctx, getEpIdx());
         if (!vis) continue;
         seenNuids.add(vis.nuid);
         hits.push({
@@ -1553,6 +1581,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
 
     if (justPagedIn.size > 0) {
       evictHotCartridgeCardsIfNeeded(world, justPagedIn);
+    }
+    if (isLargeVault) {
+      cartridgeShelf.unmountAllReaders();
     }
 
     const trimmedQuery = String(query ?? '').trim();
@@ -1606,9 +1637,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         cartridgeShelf &&
         bulkIngestDepth === 0
       ) {
+        const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
         const shelfCheck = cartridgeShelf.resolveRefInShelf(ref, {
           role,
-          autoMount: true,
+          autoMount: keepReaderMounted,
+          releaseAfterRead: !keepReaderMounted,
           maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
         });
         const missingHits = shelfCheck.hits.filter((h) => !world.cards.has(h.nuid));
@@ -1658,9 +1691,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       cartridgeShelf &&
       bulkIngestDepth === 0
     ) {
+      const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
       const shelfRes = cartridgeShelf.resolveRefInShelf(ref, {
         role,
-        autoMount: true,
+        autoMount: keepReaderMounted,
+        releaseAfterRead: !keepReaderMounted,
         maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
       });
       if (shelfRes.hits.length > 0) {
@@ -1743,13 +1778,26 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return stripShadowBoxText(raw);
   }
 
-  function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null {
+  function extractCardLid(
+    card: CoreCardRecord,
+    observer: string,
+    role: ObserverRole,
+    lidOptions?: {
+      readonly index?: EpistemicWorldIndex;
+      readonly candidateLinks?: readonly CoreLinkRecord[];
+    },
+  ): CognitiveNodeView | null {
     const world = engine.store.getWorld('default');
-    return projectCognitiveNodeForObserver(world, card.nuid, {
-      observer,
-      role,
-      actingForCreator: role === 'creator',
-    });
+    return projectCognitiveNodeForObserver(
+      world,
+      card.nuid,
+      {
+        observer,
+        role,
+        actingForCreator: role === 'creator',
+      },
+      lidOptions,
+    );
   }
 
   function countVisibleTbds(observer: string, role: ObserverRole): number {

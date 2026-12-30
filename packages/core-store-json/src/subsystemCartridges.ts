@@ -1132,6 +1132,7 @@ export interface SubsystemCartridgeLookupOptions {
   readonly role?: ObserverRole;
   readonly subsystemIds?: readonly string[];
   readonly autoMount?: boolean;
+  readonly releaseAfterRead?: boolean;
   readonly useL0Index?: boolean;
   readonly maxHits?: number;
 }
@@ -2197,6 +2198,15 @@ export class SubsystemCartridgeShelf {
     return this.console.unmountCartridge(safeId);
   }
 
+  public unmountAllReaders(): number {
+    const ids = this.console.listCartridgeIds();
+    for (const id of ids) {
+      this.console.unmountCartridge(id);
+    }
+    this.readerLruOrder.length = 0;
+    return ids.length;
+  }
+
   public listMounted(): string[] {
     return this.console.listCartridgeIds();
   }
@@ -2206,8 +2216,26 @@ export class SubsystemCartridgeShelf {
     role: ObserverRole,
     autoMount: boolean,
     fn: (reader: SealShardedRomReader) => T,
+    releaseAfterRead = false,
   ): T {
     const existing = this.console.getCartridge(subsystemId);
+    if (releaseAfterRead) {
+      if (existing && existing.role === role) {
+        try {
+          return fn(existing);
+        } finally {
+          this.unmount(subsystemId);
+        }
+      }
+      const romDir = this.getRomDir(subsystemId);
+      this.statsRomOpens += 1;
+      const tempReader = new SealShardedRomReader(romDir, role, { nuidOnly: true });
+      try {
+        return fn(tempReader);
+      } finally {
+        tempReader.close();
+      }
+    }
     if (existing && existing.role === role) {
       this.touchReaderLru(subsystemId);
       return fn(existing);
@@ -2219,7 +2247,7 @@ export class SubsystemCartridgeShelf {
       this.touchReaderLru(subsystemId);
       return fn(mounted);
     }
-    const tempReader = new SealShardedRomReader(romDir, role);
+    const tempReader = new SealShardedRomReader(romDir, role, { nuidOnly: true });
     try {
       return fn(tempReader);
     } finally {
@@ -2231,9 +2259,18 @@ export class SubsystemCartridgeShelf {
     subsystemId: string,
     nuid: string,
     role: ObserverRole = 'creator',
+    options?: { readonly autoMount?: boolean; readonly releaseAfterRead?: boolean },
   ): CoreCardRecord | null {
     const safeId = validateSubsystemId(subsystemId);
-    return this.withRoleReader(safeId, role, true, (reader) => reader.readCardByNuid(nuid));
+    const releaseAfterRead = Boolean(options?.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options?.autoMount !== false;
+    return this.withRoleReader(
+      safeId,
+      role,
+      autoMount,
+      (reader) => reader.readCardByNuid(nuid),
+      releaseAfterRead,
+    );
   }
 
   public resolveRefInShelf(
@@ -2242,7 +2279,8 @@ export class SubsystemCartridgeShelf {
   ): ShelfResolveRefResult {
     const trimmed = String(rawRef ?? '').trim();
     const role: ObserverRole = options.role ?? 'creator';
-    const autoMount = options.autoMount !== false;
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
     const maxCandidates = Math.max(1, Math.min(20, Math.trunc(options.maxCandidates ?? 8)));
     if (!trimmed) {
       return {
@@ -2293,7 +2331,12 @@ export class SubsystemCartridgeShelf {
     ): ShelfResolveRefResult => {
       const sorted = dedupeAndSortEntries(entries);
       const limited = sorted.slice(0, maxCandidates);
-      const { hits, openedCartridges } = this.materializeRoutedEntries(limited, role, autoMount);
+      const { hits, openedCartridges } = this.materializeRoutedEntries(
+        limited,
+        role,
+        autoMount,
+        releaseAfterRead,
+      );
       const answerLabel: ShelfL0AnswerLabel =
         hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
       return {
@@ -2482,6 +2525,7 @@ export class SubsystemCartridgeShelf {
     entries: readonly ShelfL0RouteEntry[],
     role: ObserverRole,
     autoMount: boolean,
+    releaseAfterRead = false,
   ): { hits: SubsystemCartridgeLookupHit[]; openedCartridges: string[] } {
     const grouped = new Map<string, ShelfL0RouteEntry[]>();
     for (const e of entries) {
@@ -2496,19 +2540,25 @@ export class SubsystemCartridgeShelf {
     const openedCartridges = Array.from(grouped.keys()).sort(compareCodeUnit);
     for (const subId of openedCartridges) {
       const subEntries = grouped.get(subId)!;
-      this.withRoleReader(subId, role, autoMount, (reader) => {
-        for (const entry of subEntries) {
-          const card = reader.readCardByNuid(entry.nuid);
-          if (!card) continue;
-          hits.push({
-            subsystemId: subId,
-            nuid: entry.nuid,
-            filePath: entry.filePath,
-            shard: entry.shard,
-            card,
-          });
-        }
-      });
+      this.withRoleReader(
+        subId,
+        role,
+        autoMount,
+        (reader) => {
+          for (const entry of subEntries) {
+            const card = reader.readCardByNuid(entry.nuid);
+            if (!card) continue;
+            hits.push({
+              subsystemId: subId,
+              nuid: entry.nuid,
+              filePath: entry.filePath,
+              shard: entry.shard,
+              card,
+            });
+          }
+        },
+        releaseAfterRead,
+      );
     }
     return { hits, openedCartridges };
   }
@@ -2518,7 +2568,8 @@ export class SubsystemCartridgeShelf {
     options: SubsystemCartridgeLookupOptions = {},
   ): SubsystemCartridgeLookupResult {
     const role: ObserverRole = options.role ?? 'creator';
-    const autoMount = options.autoMount !== false;
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
     const useL0 = options.useL0Index !== false;
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
 
@@ -2529,6 +2580,7 @@ export class SubsystemCartridgeShelf {
           route.entries,
           role,
           autoMount,
+          releaseAfterRead,
         );
         const answerLabel: ShelfL0AnswerLabel =
           hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
@@ -2571,20 +2623,26 @@ export class SubsystemCartridgeShelf {
       const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
 
       openedCartridges.push(cat.subsystemId);
-      this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-        for (const entry of toRead) {
-          const card = reader.readCardByNuid(entry.nuid);
-          if (!card) continue;
-          hits.push({
-            subsystemId: cat.subsystemId,
-            nuid: entry.nuid,
-            filePath: entry.filePath,
-            shard: entry.shard,
-            card,
-          });
-          if (maxHits > 0 && hits.length >= maxHits) break;
-        }
-      });
+      this.withRoleReader(
+        cat.subsystemId,
+        role,
+        autoMount,
+        (reader) => {
+          for (const entry of toRead) {
+            const card = reader.readCardByNuid(entry.nuid);
+            if (!card) continue;
+            hits.push({
+              subsystemId: cat.subsystemId,
+              nuid: entry.nuid,
+              filePath: entry.filePath,
+              shard: entry.shard,
+              card,
+            });
+            if (maxHits > 0 && hits.length >= maxHits) break;
+          }
+        },
+        releaseAfterRead,
+      );
       if (maxHits > 0 && hits.length >= maxHits) return false;
     }, filterIds);
 
@@ -2607,7 +2665,8 @@ export class SubsystemCartridgeShelf {
   ): SubsystemCartridgeLookupResult {
     const norm = normalizeRelPath(relPath);
     const role: ObserverRole = options.role ?? 'creator';
-    const autoMount = options.autoMount !== false;
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
     const useL0 = options.useL0Index !== false;
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
 
@@ -2618,6 +2677,7 @@ export class SubsystemCartridgeShelf {
           route.entries,
           role,
           autoMount,
+          releaseAfterRead,
         );
         const answerLabel: ShelfL0AnswerLabel =
           hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
@@ -2691,14 +2751,20 @@ export class SubsystemCartridgeShelf {
     options: SubsystemCartridgeLookupOptions = {},
   ): SubsystemCartridgeLookupHit | null {
     const role: ObserverRole = options.role ?? 'creator';
-    const autoMount = options.autoMount !== false;
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
     const useL0 = options.useL0Index !== false;
     const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
 
     if (useL0) {
       const route = this.routeInL0('nuid', nuid, options);
       if (route.usedL0Index) {
-        const { hits } = this.materializeRoutedEntries(route.entries, role, autoMount);
+        const { hits } = this.materializeRoutedEntries(
+          route.entries,
+          role,
+          autoMount,
+          releaseAfterRead,
+        );
         return hits[0] ?? null;
       }
     }
@@ -2709,18 +2775,24 @@ export class SubsystemCartridgeShelf {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       for (const f of cat.files) {
         if (f.nuid === nuid && allowed.has(f.shard)) {
-          this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-            const card = reader.readCardByNuid(f.nuid);
-            if (card) {
-              found = {
-                subsystemId: cat.subsystemId,
-                nuid: f.nuid,
-                filePath: f.filePath,
-                shard: f.shard,
-                card,
-              };
-            }
-          });
+          this.withRoleReader(
+            cat.subsystemId,
+            role,
+            autoMount,
+            (reader) => {
+              const card = reader.readCardByNuid(f.nuid);
+              if (card) {
+                found = {
+                  subsystemId: cat.subsystemId,
+                  nuid: f.nuid,
+                  filePath: f.filePath,
+                  shard: f.shard,
+                  card,
+                };
+              }
+            },
+            releaseAfterRead,
+          );
           if (found) return false;
         }
       }
@@ -2729,18 +2801,24 @@ export class SubsystemCartridgeShelf {
         if (!Array.isArray(list)) continue;
         for (const entry of list) {
           if (entry.nuid === nuid && allowed.has(entry.shard)) {
-            this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-              const card = reader.readCardByNuid(entry.nuid);
-              if (card) {
-                found = {
-                  subsystemId: cat.subsystemId,
-                  nuid: entry.nuid,
-                  filePath: entry.filePath,
-                  shard: entry.shard,
-                  card,
-                };
-              }
-            });
+            this.withRoleReader(
+              cat.subsystemId,
+              role,
+              autoMount,
+              (reader) => {
+                const card = reader.readCardByNuid(entry.nuid);
+                if (card) {
+                  found = {
+                    subsystemId: cat.subsystemId,
+                    nuid: entry.nuid,
+                    filePath: entry.filePath,
+                    shard: entry.shard,
+                    card,
+                  };
+                }
+              },
+              releaseAfterRead,
+            );
             if (found) return false;
           }
         }

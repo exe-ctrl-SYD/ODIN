@@ -585,3 +585,342 @@ test('SearchGjallarhorn #4: 556 real Urðarbrunnr ROM cartridges stay bounded un
     fs.rmSync(liveRepoDir, { recursive: true, force: true });
   }
 });
+
+test('SearchGjallarhorn #5: 12,688-card + 23,000-link live vault passes semantic_search, 4-call breaker_plan, and Phase (d) + back-to-back huginn search under 96 MB without --expose-gc', () => {
+  const dataDir = makeTempDir('odin-se-12k-data-');
+  const cartRepoDir = makeTempDir('odin-se-12k-cart-');
+  const cartDir = path.join(dataDir, 'cartridges');
+  try {
+    // 1. Build a 12,688-card + ~23,000-link live vault mimicking linux-kernel-full scale
+    const cards = [];
+    const links = [];
+
+    // Live untested file: kernel/async.c (with async_schedule look-alike)
+    cards.push({
+      id: 'ODIN-MOD-KERNEL_ASYNC',
+      nuid: 'ODIN-MOD-KERNEL_ASYNC',
+      version: 1,
+      title: 'kernel/async.c',
+      sig: 'MOD',
+      type: 'MOD',
+      tags: ['vor-file', 'ast-ear'],
+      content: 'int async_schedule(int cpu) { return cpu + 10; }',
+      fields: { file_path: 'kernel/async.c', summary: 'Async execution scheduling helpers' },
+      boundary: { state: 'open', clearance: 'public', summaryDigest: 'Async execution scheduling helpers' },
+    });
+    cards.push({
+      id: 'ODIN-TEC-ASYNC_SCHEDULE',
+      nuid: 'ODIN-TEC-ASYNC_SCHEDULE',
+      version: 1,
+      title: 'async_schedule',
+      sig: 'TEC',
+      type: 'TEC',
+      parentPlaceNuid: 'ODIN-MOD-KERNEL_ASYNC',
+      tags: ['vor-symbol', 'ast-ear'],
+      content: 'int async_schedule(int cpu) { return cpu + 10; }',
+      fields: {
+        file_path: 'kernel/async.c',
+        symbol_name: 'async_schedule',
+        summary: 'Schedule an asynchronous kernel callback on a target CPU.',
+      },
+      boundary: { state: 'open', clearance: 'public', summaryDigest: 'Schedule an asynchronous kernel callback.' },
+    });
+    links.push({
+      id: 'lnk:async_def',
+      sourceNuid: 'ODIN-MOD-KERNEL_ASYNC',
+      targetNuid: 'ODIN-TEC-ASYNC_SCHEDULE',
+      relationshipType: 'defines',
+      direction: 'forward',
+      axis: 'compositional',
+      weightMilli: 1000,
+      isBidirectional: false,
+    });
+
+    // Tested KUnit modules so TESTS_NOT_INDEXED is not raised
+    for (let t = 0; t < 4; t += 1) {
+      const mId = `ODIN-MOD-KUNIT_M_${t}`;
+      const tId = `ODIN-MOD-KUNIT_T_${t}`;
+      const fp = `kernel/iso_${t}.c`;
+      const tfp = `kernel/iso_${t}_kunit_test.c`;
+      cards.push({
+        id: mId,
+        nuid: mId,
+        version: 1,
+        title: fp,
+        sig: 'MOD',
+        type: 'MOD',
+        tags: ['vor-file', 'ast-ear'],
+        content: `int iso_${t}_fn(void) { return ${t}; }`,
+        fields: { file_path: fp, summary: `Isolated module ${t}` },
+        boundary: { state: 'open', clearance: 'public', summaryDigest: `Isolated module ${t}` },
+      });
+      cards.push({
+        id: tId,
+        nuid: tId,
+        version: 1,
+        title: tfp,
+        sig: 'MOD',
+        type: 'MOD',
+        tags: ['vor-file', 'ast-ear', 'test-file'],
+        content: `static void test_iso_${t}(struct kunit *k) { iso_${t}_fn(); }`,
+        fields: { file_path: tfp, summary: `KUnit test ${t}` },
+        boundary: { state: 'open', clearance: 'public', summaryDigest: `KUnit test ${t}` },
+      });
+      links.push({
+        id: `lnk:kunit_${t}`,
+        sourceNuid: tId,
+        targetNuid: mId,
+        relationshipType: 'imports',
+        direction: 'forward',
+        axis: 'causal',
+        weightMilli: 1000,
+        isBidirectional: false,
+      });
+    }
+
+    // Pad to exactly 12,688 live cards and ~23,000 links
+    const TARGET_CARDS = 12_688;
+    let modSeq = 0;
+    while (cards.length < TARGET_CARDS) {
+      const modNuid = `ODIN-MOD-LK_${modSeq}`;
+      const modPath = `drivers/grp${modSeq % 64}/mod_${modSeq}.c`;
+      cards.push({
+        id: modNuid,
+        nuid: modNuid,
+        version: 1,
+        title: modPath,
+        sig: 'MOD',
+        type: 'MOD',
+        tags: ['vor-file', 'ast-ear'],
+        content: `/* module ${modSeq} */ int lk_mod_${modSeq}_init(void) { return ${modSeq}; }`,
+        fields: { file_path: modPath, summary: `Kernel driver module ${modSeq} handling device queue state.` },
+        boundary: { state: 'open', clearance: 'public', summaryDigest: `Kernel driver module ${modSeq}.` },
+      });
+      for (let s = 0; s < 3 && cards.length < TARGET_CARDS; s += 1) {
+        const symNuid = `ODIN-TEC-LK_${modSeq}_${s}`;
+        const symName = `lk_mod_${modSeq}_op_${s}`;
+        cards.push({
+          id: symNuid,
+          nuid: symNuid,
+          version: 1,
+          title: symName,
+          sig: 'TEC',
+          type: 'TEC',
+          parentPlaceNuid: modNuid,
+          tags: ['vor-symbol', 'ast-ear'],
+          content: `int ${symName}(int arg) { return arg + ${s}; }`,
+          fields: {
+            file_path: modPath,
+            symbol_name: symName,
+            summary: `Helper ${symName} updates queue buffer metrics and flags.`,
+          },
+          boundary: { state: 'open', clearance: 'public', summaryDigest: `Helper ${symName}.` },
+        });
+        links.push({
+          id: `lnk:d_${modSeq}_${s}`,
+          sourceNuid: modNuid,
+          targetNuid: symNuid,
+          relationshipType: 'defines',
+          direction: 'forward',
+          axis: 'compositional',
+          weightMilli: 1000,
+          isBidirectional: false,
+        });
+        if (s > 0) {
+          links.push({
+            id: `lnk:c_${modSeq}_${s}`,
+            sourceNuid: symNuid,
+            targetNuid: `ODIN-TEC-LK_${modSeq}_${s - 1}`,
+            relationshipType: 'calls',
+            direction: 'forward',
+            axis: 'causal',
+            weightMilli: 800,
+            isBidirectional: false,
+          });
+        } else if (modSeq > 0) {
+          links.push({
+            id: `lnk:i_${modSeq}`,
+            sourceNuid: modNuid,
+            targetNuid: `ODIN-MOD-LK_${modSeq - 1}`,
+            relationshipType: 'imports',
+            direction: 'forward',
+            axis: 'causal',
+            weightMilli: 700,
+            isBidirectional: false,
+          });
+        }
+      }
+      modSeq += 1;
+    }
+
+    // Stream-write vault JSON directly to stay lean
+    const vaultPath = path.join(dataDir, 'odin-personal-vault.json');
+    const fd = fs.openSync(vaultPath, 'w');
+    fs.writeSync(fd, '{"version":1,"tick":1,"cards":[');
+    for (let i = 0; i < cards.length; i += 1) {
+      if (i > 0) fs.writeSync(fd, ',');
+      fs.writeSync(fd, JSON.stringify(cards[i]));
+    }
+    fs.writeSync(fd, '],"links":[');
+    for (let i = 0; i < links.length; i += 1) {
+      if (i > 0) fs.writeSync(fd, ',');
+      fs.writeSync(fd, JSON.stringify(links[i]));
+    }
+    fs.writeSync(fd, ']}');
+    fs.closeSync(fd);
+    cards.length = 0;
+    links.length = 0;
+
+    // 2. Build multi-cartridge shelf (kernel_sched + mm + tools_testing + 20 extra cartridges)
+    writeFile(
+      path.join(cartRepoDir, 'kernel/sched/core.c'),
+      `int schedule(int cpu) { return cpu + 1; }\nint sched_helper(int v) { return v + 2; }\nEXPORT_SYMBOL_GPL(schedule);\n`,
+    );
+    writeFile(
+      path.join(cartRepoDir, 'kernel/sched/secret_key.c'),
+      `int sched_secret_policy(void) { return 1337; }\n`,
+    );
+    writeFile(
+      path.join(cartRepoDir, 'mm/slab.c'),
+      `int kmalloc(int size) { return size; }\nint mm_free(int p) { return p; }\nEXPORT_SYMBOL_GPL(kmalloc);\n`,
+    );
+    writeFile(
+      path.join(cartRepoDir, 'tools/testing/mock_sched.c'),
+      `int schedule(int cpu) { return cpu; }\n`,
+    );
+    compileSubsystemCartridge({
+      repoRoot: cartRepoDir,
+      subsystemId: 'kernel_sched',
+      outDir: cartDir,
+      includeRoots: ['kernel/sched'],
+      followIncludes: false,
+      sealedPaths: ['kernel/sched/secret_key.c'],
+    });
+    compileSubsystemCartridge({
+      repoRoot: cartRepoDir,
+      subsystemId: 'mm',
+      outDir: cartDir,
+      includeRoots: ['mm'],
+      followIncludes: false,
+    });
+    compileSubsystemCartridge({
+      repoRoot: cartRepoDir,
+      subsystemId: 'tools_testing',
+      outDir: cartDir,
+      includeRoots: ['tools/testing'],
+      followIncludes: false,
+    });
+    for (let i = 0; i < 20; i += 1) {
+      const id = `extra_${String(i).padStart(2, '0')}`;
+      const rel = `drivers/${id}`;
+      writeFile(path.join(cartRepoDir, rel, 'main.c'), `int ${id}_entry(int x) { return x + ${i}; }\n`);
+      compileSubsystemCartridge({
+        repoRoot: cartRepoDir,
+        subsystemId: id,
+        outDir: cartDir,
+        includeRoots: [rel],
+        followIncludes: false,
+      });
+    }
+    buildShelfL0Index(cartDir);
+
+    // Helper: run an isolated child process WITHOUT --expose-gc under 96 MB cap
+    const runScenario = (mode, locale, role) => {
+      const script = `
+        import assert from 'node:assert/strict';
+        import { createHeadlessOdinSession, createOdinMcpServer } from ${JSON.stringify(mcpPkgUrl)};
+
+        const dataDir = ${JSON.stringify(dataDir)};
+        const mode = ${JSON.stringify(mode)};
+        const role = ${JSON.stringify(role)};
+        const observer = role === 'creator' ? 'creator:syd' : 'external:guest';
+        const session = createHeadlessOdinSession({
+          dataRootDir: dataDir,
+          maxHotCartridgeCards: 16,
+          security: { maxRole: role, defaultObserver: observer, readOnly: false, profile: 'full', crucibleOptOut: true },
+        });
+        const mcp = createOdinMcpServer(session);
+        const call = (id, name, args) => mcp.router.handleMessage({
+          jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
+        });
+        const matchesSym = (title, sym) => title === sym || title.startsWith(\`\${sym} (\`);
+
+        let out;
+        if (mode === 'semantic_search') {
+          const semBefore = session.getGeriFrekiIndex().size;
+          const res = await call(1, 'odin_yggdrasil', { action: 'semantic_search', query: 'schedule', topK: 8 });
+          const data = res.result.structuredContent;
+          assert.equal(data.ok, true);
+          const sched = data.hits.find((h) => h.cartridgeSubsystemId === 'kernel_sched' && matchesSym(h.lid.title, 'schedule'));
+          assert.ok(sched, 'expected kernel_sched schedule hit');
+          assert.equal(sched.answerLabel, 'Lid-routed, Box-confirmed');
+          assert.equal(session.getCartridgeHotCacheStats().mountedReaders, 0, 'mountedReaders must be 0 after semantic_search');
+          assert.equal(session.getGeriFrekiIndex().size, semBefore, 'GeriFrekiIndex must stay clean');
+          out = { hits: data.hits.map((h) => ({ nuid: h.lid.nuid, title: h.lid.title, score: h.scoreMilli, label: h.answerLabel, sub: h.cartridgeSubsystemId })) };
+        } else if (mode === 'breaker_plan_4') {
+          const r1 = (await call(1, 'odin_solver', { action: 'breaker_plan', changedPaths: ['kernel/sched/core.c'] })).result.structuredContent;
+          const r2 = (await call(2, 'odin_solver', { action: 'breaker_plan', changedPaths: ['kernel/async.c'] })).result.structuredContent;
+          const r3 = (await call(3, 'odin_solver', { action: 'breaker_plan', changedPaths: ['kernel/does/not/exist_pr36.c'] })).result.structuredContent;
+          const r4 = (await call(4, 'odin_solver', { action: 'breaker_plan', changedPaths: ['schedule'] })).result.structuredContent;
+          assert.deepEqual(r1.reasons, ['IN_CARTRIDGE:kernel_sched:kernel/sched/core.c']);
+          assert.deepEqual(r2.reasons, ['NO_TEST_CIRCUIT:kernel/async.c']);
+          assert.deepEqual(r3.reasons, ['NOT_IN_VAULT:kernel/does/not/exist_pr36.c']);
+          assert.equal(r4.ok, false);
+          assert.equal(r4.error, 'ambiguous_ref');
+          assert.equal(session.getCartridgeHotCacheStats().mountedReaders, 0, 'mountedReaders must be 0 after breaker_plan');
+          out = { r1: r1.reasons, r2: r2.reasons, r3: r3.reasons, r4Err: r4.error, r4Cands: r4.candidates };
+        } else if (mode === 'phased_plus_huginn_search_2') {
+          const lk = (await call(1, 'odin_huginn', { action: 'lookup', entity: 'kmalloc' })).result.structuredContent;
+          assert.equal(lk.ok, true);
+          const op = (await call(2, 'odin_huginn', { action: 'open', entity: 'kmalloc' })).result.structuredContent;
+          assert.equal(op.ok, true);
+          const pa = (await call(3, 'odin_huginn', { action: 'parents', entity: lk.lid.nuid })).result.structuredContent;
+          assert.equal(pa.ok, true);
+          const s1 = (await call(4, 'odin_huginn', { action: 'search', query: 'schedule', limit: 10 })).result.structuredContent;
+          const s2 = (await call(5, 'odin_huginn', { action: 'search', query: 'nonexistent_symbol_pr36_xyz', limit: 10 })).result.structuredContent;
+          assert.equal(s1.ok, true);
+          assert.equal(s2.ok, true);
+          assert.ok(s1.lids.some((l) => l.cartridgeSubsystemId === 'kernel_sched' && matchesSym(l.title, 'schedule')));
+          assert.equal(s2.lids.length, 0);
+          assert.equal(session.getCartridgeHotCacheStats().mountedReaders, 0, 'mountedReaders must be 0 after search');
+          out = { s1: s1.lids.map((l) => ({ nuid: l.nuid, title: l.title, label: l.answerLabel, sub: l.cartridgeSubsystemId })), s2Count: s2.lids.length };
+        } else if (mode === 'external_heimdall') {
+          const sem = (await call(1, 'odin_yggdrasil', { action: 'semantic_search', query: 'sched_secret_policy', topK: 8 })).result.structuredContent;
+          const bp = (await call(2, 'odin_solver', { action: 'breaker_plan', changedPaths: ['kernel/sched/secret_key.c'] })).result.structuredContent;
+          const s1 = (await call(3, 'odin_huginn', { action: 'search', query: 'schedule', limit: 10 })).result.structuredContent;
+          const s2 = (await call(4, 'odin_huginn', { action: 'search', query: 'sched_secret_policy', limit: 10 })).result.structuredContent;
+          assert.equal(sem.ok, true);
+          assert.equal(sem.hits.some((h) => matchesSym(h.lid.title, 'sched_secret_policy')), false);
+          assert.equal(bp.ok, true);
+          assert.deepEqual(bp.reasons, ['NOT_IN_VAULT:kernel/sched/secret_key.c']);
+          assert.equal(s1.ok, true);
+          assert.equal(s2.ok, true);
+          assert.equal(s2.lids.some((l) => matchesSym(l.title, 'sched_secret_policy')), false);
+          assert.equal(session.getCartridgeHotCacheStats().mountedReaders, 0);
+          out = { semCount: sem.hits.length, bpReasons: bp.reasons, s1Count: s1.lids.length, s2Count: s2.lids.length };
+        }
+        session.close();
+        process.stdout.write(JSON.stringify(out));
+      `;
+      return execFileSync(
+        process.execPath,
+        ['--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
+        { encoding: 'utf8', env: { ...process.env, LC_ALL: locale, LANG: locale } },
+      );
+    };
+
+    for (const [mode, role] of [
+      ['semantic_search', 'creator'],
+      ['breaker_plan_4', 'creator'],
+      ['phased_plus_huginn_search_2', 'creator'],
+      ['external_heimdall', 'external'],
+    ]) {
+      const outC = runScenario(mode, 'C', role);
+      const outTr = runScenario(mode, 'tr_TR.UTF-8', role);
+      assert.equal(outC, outTr, `12,688-card ${mode} (${role}) must be byte-identical across C and tr_TR.UTF-8`);
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(cartRepoDir, { recursive: true, force: true });
+  }
+});

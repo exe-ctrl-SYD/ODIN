@@ -1127,6 +1127,7 @@ export interface ProjectCognitiveNodeOptions {
   topology?: FractalTopologyIndex;
   rsp?: MetacognitiveRspEngine;
   index?: EpistemicWorldIndex;
+  candidateLinks?: readonly CoreLinkRecord[];
 }
 
 /**
@@ -1140,8 +1141,21 @@ export function projectCognitiveNodeForObserver(
   ctx: ReadObserverContext,
   options: ProjectCognitiveNodeOptions = {},
 ): CognitiveNodeView | null {
-  const index = options.index ?? buildEpistemicWorldIndex(world);
-  const rawCard = resolveCardByRef(world, nuidOrRef, index);
+  const authorUnfiltered = isAuthorUnfilteredRole(ctx);
+  let index: EpistemicWorldIndex | undefined = options.index;
+  let rawCard: CoreCardRecord | undefined;
+  if (!index && authorUnfiltered) {
+    const directRaw = world.cards.get(nuidOrRef);
+    if (directRaw && !directRaw.deleted) {
+      rawCard = directRaw;
+    }
+  }
+  if (!rawCard) {
+    if (!index) {
+      index = buildEpistemicWorldIndex(world);
+    }
+    rawCard = resolveCardByRef(world, nuidOrRef, index);
+  }
   if (!rawCard || rawCard.deleted) return null;
 
   const access = evaluateEpistemicAccess(world, rawCard, ctx, index);
@@ -1152,9 +1166,13 @@ export function projectCognitiveNodeForObserver(
 
   const zoom = options.zoom ?? 1;
   const isPrivileged = access.level === 'author' || access.level === 'self';
-  const worldLinks = getCandidateLinksForRefs(world, normId(rawCard.nuid), normId(rawCard.id), index).filter(
+  const rawCardNuidNorm = normId(rawCard.nuid);
+  const worldLinks = (
+    options.candidateLinks ??
+    getCandidateLinksForRefs(world, rawCardNuidNorm, normId(rawCard.id), index)
+  ).filter(
     (l) =>
-      (normId(l.sourceNuid) === normId(rawCard.nuid) || normId(l.targetNuid) === normId(rawCard.nuid)) &&
+      (normId(l.sourceNuid) === rawCardNuidNorm || normId(l.targetNuid) === rawCardNuidNorm) &&
       (isPrivileged || !l.isSecret),
   );
   const rawCardNodeId =
