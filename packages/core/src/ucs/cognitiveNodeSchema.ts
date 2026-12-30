@@ -69,6 +69,33 @@ export interface CognitiveNodeState {
   zoomDepth?: 0 | 1 | 2;
 }
 
+export const LID_INDEX_STATUSES = ['INDEXED', 'UNINDEXED', 'TRUNCATED'] as const;
+export type LidIndexStatus = (typeof LID_INDEX_STATUSES)[number];
+
+export const LID_FIELD_FIDELITIES = ['EXACT', 'LOSSY'] as const;
+export type LidFieldFidelity = (typeof LID_FIELD_FIDELITIES)[number];
+
+export const LID_ANSWER_LABELS = [
+  'Lid-exact',
+  'Lid-routed, Box-confirmed',
+  'Lid-only (unconfirmed)',
+  'STALE',
+  'UNINDEXED',
+] as const;
+export type LidAnswerLabel = (typeof LID_ANSWER_LABELS)[number];
+
+export interface LidCoverage {
+  checked: number;
+  total: number;
+}
+
+export interface CognitiveNodeLidHonesty {
+  indexStatus: LidIndexStatus;
+  coverage?: LidCoverage;
+  fieldFidelity: Record<string, LidFieldFidelity>;
+  answerLabel?: LidAnswerLabel;
+}
+
 export interface CognitiveNodeBoundary {
   state: NodeContainmentState;
   epistemicPermMilli: number;
@@ -80,6 +107,10 @@ export interface CognitiveNodeBoundary {
   summaryDigest: string;
   rolledUpTbdCount: number;
   rolledUpRiskMilli: number;
+  indexStatus?: LidIndexStatus;
+  coverage?: LidCoverage;
+  fieldFidelity?: Record<string, LidFieldFidelity>;
+  answerLabel?: LidAnswerLabel;
 }
 
 export interface CognitiveNodeEdge {
@@ -434,6 +465,64 @@ export const CognitiveNodeStateSchema: CognitiveSchema<CognitiveNodeState> = obj
   zoomDepth: z.union([z.literal(0), z.literal(1), z.literal(2)] as [z.ZodTypeAny, z.ZodTypeAny, z.ZodTypeAny]).optional(),
 });
 
+export const LidIndexStatusSchema: CognitiveSchema<LidIndexStatus> = z.enum(LID_INDEX_STATUSES);
+
+export const LidFieldFidelitySchema: CognitiveSchema<LidFieldFidelity> = z.enum(LID_FIELD_FIDELITIES);
+
+export const LidAnswerLabelSchema: CognitiveSchema<LidAnswerLabel> = z.enum(LID_ANSWER_LABELS);
+
+export const LidCoverageSchema: CognitiveSchema<LidCoverage> = objSchema({
+  checked: z.number().int().min(0),
+  total: z.number().int().min(0),
+});
+
+export const CognitiveNodeLidHonestySchema: CognitiveSchema<CognitiveNodeLidHonesty> = objSchema({
+  indexStatus: LidIndexStatusSchema,
+  coverage: LidCoverageSchema.optional(),
+  fieldFidelity: z.record(z.string(), LidFieldFidelitySchema),
+  answerLabel: LidAnswerLabelSchema.optional(),
+});
+
+export function isLidEmptyAllowed(indexStatus?: LidIndexStatus): boolean {
+  return indexStatus === 'INDEXED';
+}
+
+export function canRouteFromLidField(
+  honesty: Pick<CognitiveNodeBoundary, 'indexStatus' | 'fieldFidelity'> | undefined,
+  fieldName: string,
+): boolean {
+  if (!honesty || honesty.indexStatus === 'UNINDEXED') return false;
+  const map = honesty.fieldFidelity;
+  if (!map || !Object.prototype.hasOwnProperty.call(map, fieldName)) return false;
+  const v = map[fieldName];
+  return v === 'EXACT' || v === 'LOSSY';
+}
+
+export function canAssertAbsentFromLidField(
+  honesty: Pick<CognitiveNodeBoundary, 'indexStatus' | 'fieldFidelity'> | undefined,
+  fieldName: string,
+): boolean {
+  if (!honesty || honesty.indexStatus !== 'INDEXED') return false;
+  const map = honesty.fieldFidelity;
+  if (!map || !Object.prototype.hasOwnProperty.call(map, fieldName)) return false;
+  return map[fieldName] === 'EXACT';
+}
+
+export function resolveLidAnswerLabel(input: {
+  indexStatus?: LidIndexStatus;
+  fieldFidelity?: LidFieldFidelity;
+  boxConfirmed?: boolean;
+  stale?: boolean;
+}): LidAnswerLabel {
+  if (input.indexStatus === 'UNINDEXED') return 'UNINDEXED';
+  if (input.stale === true) return 'STALE';
+  if (input.boxConfirmed === true) return 'Lid-routed, Box-confirmed';
+  if ((input.indexStatus ?? 'INDEXED') === 'INDEXED' && (input.fieldFidelity ?? 'EXACT') === 'EXACT') {
+    return 'Lid-exact';
+  }
+  return 'Lid-only (unconfirmed)';
+}
+
 export const CognitiveNodeBoundarySchema: CognitiveSchema<CognitiveNodeBoundary> = objSchema({
   state: NodeContainmentStateSchema,
   epistemicPermMilli: z.number(),
@@ -445,6 +534,10 @@ export const CognitiveNodeBoundarySchema: CognitiveSchema<CognitiveNodeBoundary>
   summaryDigest: z.string(),
   rolledUpTbdCount: z.number(),
   rolledUpRiskMilli: z.number(),
+  indexStatus: LidIndexStatusSchema.optional(),
+  coverage: LidCoverageSchema.optional(),
+  fieldFidelity: z.record(z.string(), LidFieldFidelitySchema).optional(),
+  answerLabel: LidAnswerLabelSchema.optional(),
 });
 
 export const CognitiveNodeEdgeSchema: CognitiveSchema<CognitiveNodeEdge> = objSchema({

@@ -908,6 +908,21 @@ export class FractalTopologyIndex {
     return children.sort();
   }
 
+  /**
+   * Iterates structural containment edges (axes 0..3: spatial, taxonomic, compositional, scope)
+   * as `(parentId, childId)` integer pairs without string allocations.
+   */
+  public forEachStructuralEdge(fn: (parentId: number, childId: number) => void): void {
+    for (let e = 0; e < this.count; e += 1) {
+      if (this.edgeAxis[e] > 3) continue;
+      const childId = this.edgeSrc[e];
+      const parentId = this.edgeTgt[e];
+      if (childId >= 0 && parentId >= 0) {
+        fn(parentId, childId);
+      }
+    }
+  }
+
   public getAncestors(nuidOrId: string | number, axis?: ContainmentAxis, maxDepth = 16): string[] {
     const start = typeof nuidOrId === 'number' ? this.symbols.getEntityName(nuidOrId) : nuidOrId;
     if (!start) return [];
@@ -1819,62 +1834,253 @@ export function propagateContainerRollups(
   rsp?: MetacognitiveRspEngine,
 ): { nodesProcessed: number; aggregateRiskMilli: number; totalTbdRollup: number } {
   const n = topology.symbols.entityCount;
+  if (n <= 0) {
+    return { nodesProcessed: 0, aggregateRiskMilli: 0, totalTbdRollup: 0 };
+  }
+
   let aggregateRiskMilli = 0;
   let totalTbdRollup = 0;
 
-  for (let nodeId = 0; nodeId < n; nodeId += 1) {
-    const nuid = topology.symbols.getEntityName(nodeId);
-    if (!nuid) continue;
-    const selfBnd = boundaries.getBoundary(nodeId);
-    const selfSealed = isBoundaryHiddenOrSealed(selfBnd);
-    let tbdSum = selfSealed ? 0 : selfBnd.tbdSelfCount;
-    let secretTbdSum = selfSealed ? selfBnd.tbdSelfCount : 0;
-    let riskSum = selfBnd.riskSelfMilli;
+  // Build structural parent/child edge counts (axes 0..3) in O(E).
+  const rawChildCount = new Int32Array(n);
+  topology.forEachStructuralEdge((parentId, childId) => {
+    if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
+      rawChildCount[parentId] += 1;
+    }
+  });
 
-    const visited = new Set<number>([nodeId]);
-    const queue: Array<{ id: number; underSeal: boolean; pathCausalPermMilli: number }> = [];
-    for (const childNuid of topology.getChildren(nodeId)) {
-      const cid = topology.symbols.getEntityId(childNuid);
-      if (cid >= 0 && !visited.has(cid)) {
-        visited.add(cid);
-        queue.push({ id: cid, underSeal: selfSealed, pathCausalPermMilli: selfBnd.causalPermMilli });
+  const rawChildOffsets = new Int32Array(n + 1);
+  for (let u = 0; u < n; u += 1) {
+    rawChildOffsets[u + 1] = rawChildOffsets[u] + rawChildCount[u];
+  }
+  const rawChildIds = new Int32Array(rawChildOffsets[n]);
+  const writeCursor = new Int32Array(rawChildOffsets.subarray(0, n));
+  topology.forEachStructuralEdge((parentId, childId) => {
+    if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
+      rawChildIds[writeCursor[parentId]++] = childId;
+    }
+  });
+
+  // Deduplicate (parentId, childId) pairs across multiple structural axes in O(N + E).
+  const dedupStamp = new Int32Array(n);
+  const childCount = new Int32Array(n);
+  const parentCount = new Int32Array(n);
+  let curStamp = 0;
+  for (let u = 0; u < n; u += 1) {
+    curStamp += 1;
+    const start = rawChildOffsets[u];
+    const end = rawChildOffsets[u + 1];
+    let unique = 0;
+    for (let i = start; i < end; i += 1) {
+      const c = rawChildIds[i];
+      if (dedupStamp[c] !== curStamp) {
+        dedupStamp[c] = curStamp;
+        rawChildIds[start + unique] = c;
+        unique += 1;
+        parentCount[c] += 1;
       }
     }
+    childCount[u] = unique;
+  }
 
-    let depthGuard = 0;
-    while (queue.length > 0 && depthGuard < 512) {
-      depthGuard += 1;
-      const cur = queue.shift()!;
-      const dBnd = boundaries.getBoundary(cur.id);
-      const isHiddenDesc = cur.underSeal || isBoundaryHiddenOrSealed(dBnd);
-      if (isHiddenDesc) {
-        secretTbdSum += dBnd.tbdSelfCount;
-      } else {
-        tbdSum += dBnd.tbdSelfCount;
+  let hasMultiParent = false;
+  const childOffsets = new Int32Array(n + 1);
+  const parentOffsets = new Int32Array(n + 1);
+  for (let u = 0; u < n; u += 1) {
+    if (parentCount[u] > 1) hasMultiParent = true;
+    childOffsets[u + 1] = childOffsets[u] + childCount[u];
+    parentOffsets[u + 1] = parentOffsets[u] + parentCount[u];
+  }
+
+  const childIds = new Int32Array(childOffsets[n]);
+  const parentIds = new Int32Array(parentOffsets[n]);
+  const parentWrite = new Int32Array(parentOffsets.subarray(0, n));
+  for (let u = 0; u < n; u += 1) {
+    const rawStart = rawChildOffsets[u];
+    const dstStart = childOffsets[u];
+    const cnt = childCount[u];
+    for (let i = 0; i < cnt; i += 1) {
+      const c = rawChildIds[rawStart + i];
+      childIds[dstStart + i] = c;
+      parentIds[parentWrite[c]++] = u;
+    }
+  }
+
+  // Iterative Kahn's children-first topological order from leaves upward.
+  const remainingChildren = new Int32Array(childCount);
+  const order = new Int32Array(n);
+  let orderLen = 0;
+  for (let u = 0; u < n; u += 1) {
+    if (remainingChildren[u] === 0) {
+      order[orderLen++] = u;
+    }
+  }
+  for (let head = 0; head < orderLen; head += 1) {
+    const c = order[head];
+    const pStart = parentOffsets[c];
+    const pEnd = parentOffsets[c + 1];
+    for (let i = pStart; i < pEnd; i += 1) {
+      const p = parentIds[i];
+      remainingChildren[p] -= 1;
+      if (remainingChildren[p] === 0) {
+        order[orderLen++] = p;
       }
+    }
+  }
 
-      const attenuatedPerm = Math.min(dBnd.causalPermMilli, cur.pathCausalPermMilli);
-      if (attenuatedPerm > 0 && dBnd.riskSelfMilli > 0) {
-        riskSum += Math.trunc((dBnd.riskSelfMilli * attenuatedPerm) / FIXED_SCALE);
-      }
+  const hasCycle = orderLen < n;
+  const MAX_RISK_BUCKET = FIXED_SCALE * FIXED_SCALE;
 
-      for (const nextNuid of topology.getChildren(cur.id)) {
-        const nextId = topology.symbols.getEntityId(nextNuid);
-        if (nextId >= 0 && !visited.has(nextId)) {
-          visited.add(nextId);
-          queue.push({ id: nextId, underSeal: isHiddenDesc, pathCausalPermMilli: attenuatedPerm });
+  if (!hasMultiParent && !hasCycle) {
+    // Fast path: single O(N) children-first pass over trees/forests with zero cap.
+    const openTbd = new Int32Array(n);
+    const secretTbd = new Int32Array(n);
+    const riskBuckets: Array<Map<number, number> | null> = new Array(n).fill(null);
+
+    for (let idx = 0; idx < n; idx += 1) {
+      const u = order[idx];
+      const selfBnd = boundaries.getBoundary(u);
+      const selfSealed = isBoundaryHiddenOrSealed(selfBnd);
+      const selfPerm = Math.max(0, Math.min(FIXED_SCALE, selfBnd.causalPermMilli));
+      let openSum = selfSealed ? 0 : selfBnd.tbdSelfCount;
+      let secretSum = selfSealed ? selfBnd.tbdSelfCount : 0;
+      let mergedRisk: Map<number, number> | null = null;
+
+      const cStart = childOffsets[u];
+      const cEnd = childOffsets[u + 1];
+      for (let ci = cStart; ci < cEnd; ci += 1) {
+        const c = childIds[ci];
+        if (selfSealed) {
+          secretSum += openTbd[c] + secretTbd[c];
+        } else {
+          openSum += openTbd[c];
+          secretSum += secretTbd[c];
+        }
+
+        const cRisk = riskBuckets[c];
+        riskBuckets[c] = null;
+        if (cRisk && selfPerm > 0) {
+          if (!mergedRisk && selfPerm === FIXED_SCALE) {
+            mergedRisk = cRisk;
+          } else {
+            if (!mergedRisk) mergedRisk = new Map<number, number>();
+            for (const [kPerm, rawRisk] of cRisk) {
+              const effPerm = Math.min(kPerm, selfPerm);
+              if (effPerm <= 0 || rawRisk <= 0) continue;
+              const prev = mergedRisk.get(effPerm) ?? 0;
+              mergedRisk.set(effPerm, Math.min(MAX_RISK_BUCKET, prev + rawRisk));
+            }
+          }
         }
       }
-    }
 
-    const cappedRisk = Math.min(FIXED_SCALE, riskSum);
-    boundaries.setRollups(nodeId, {
-      tbdRollupCount: tbdSum + secretTbdSum,
-      secretTbdRollupCount: secretTbdSum,
-      riskRollupMilli: cappedRisk,
-    });
-    aggregateRiskMilli = Math.max(aggregateRiskMilli, cappedRisk);
-    totalTbdRollup += tbdSum + secretTbdSum;
+      let riskSum = selfBnd.riskSelfMilli;
+      if (mergedRisk && riskSum < FIXED_SCALE) {
+        for (const [effPerm, rawRisk] of mergedRisk) {
+          riskSum += Math.trunc((rawRisk * effPerm) / FIXED_SCALE);
+          if (riskSum >= FIXED_SCALE) break;
+        }
+      }
+      const cappedRisk = Math.min(FIXED_SCALE, riskSum);
+
+      openTbd[u] = openSum;
+      secretTbd[u] = secretSum;
+      if (parentOffsets[u] < parentOffsets[u + 1]) {
+        if (selfBnd.riskSelfMilli > 0 && selfPerm > 0) {
+          if (!mergedRisk) mergedRisk = new Map<number, number>();
+          const prev = mergedRisk.get(selfPerm) ?? 0;
+          mergedRisk.set(selfPerm, Math.min(MAX_RISK_BUCKET, prev + selfBnd.riskSelfMilli));
+        }
+        riskBuckets[u] = mergedRisk;
+      }
+
+      if (topology.symbols.getEntityName(u)) {
+        const totalNodeTbd = openSum + secretSum;
+        boundaries.setRollups(u, {
+          tbdRollupCount: totalNodeTbd,
+          secretTbdRollupCount: secretSum,
+          riskRollupMilli: cappedRisk,
+        });
+        aggregateRiskMilli = Math.max(aggregateRiskMilli, cappedRisk);
+        totalTbdRollup += totalNodeTbd;
+      }
+    }
+  } else {
+    // General DAG / cross-axis cycle fallback: uncapped zero-allocation integer BFS.
+    const visitStamp = new Int32Array(n);
+    const qId = new Int32Array(n);
+    const qSealed = new Uint8Array(n);
+    const qPerm = new Int32Array(n);
+    let stamp = 0;
+
+    for (let nodeId = 0; nodeId < n; nodeId += 1) {
+      const nuid = topology.symbols.getEntityName(nodeId);
+      if (!nuid) continue;
+      const selfBnd = boundaries.getBoundary(nodeId);
+      const selfSealed = isBoundaryHiddenOrSealed(selfBnd);
+      let tbdSum = selfSealed ? 0 : selfBnd.tbdSelfCount;
+      let secretTbdSum = selfSealed ? selfBnd.tbdSelfCount : 0;
+      let riskSum = selfBnd.riskSelfMilli;
+
+      stamp += 1;
+      visitStamp[nodeId] = stamp;
+      let qHead = 0;
+      let qTail = 0;
+      const rootStart = childOffsets[nodeId];
+      const rootEnd = childOffsets[nodeId + 1];
+      for (let i = rootStart; i < rootEnd; i += 1) {
+        const cid = childIds[i];
+        if (visitStamp[cid] !== stamp) {
+          visitStamp[cid] = stamp;
+          qId[qTail] = cid;
+          qSealed[qTail] = selfSealed ? 1 : 0;
+          qPerm[qTail] = selfBnd.causalPermMilli;
+          qTail += 1;
+        }
+      }
+
+      while (qHead < qTail) {
+        const curId = qId[qHead];
+        const underSeal = qSealed[qHead] !== 0;
+        const pathPerm = qPerm[qHead];
+        qHead += 1;
+
+        const dBnd = boundaries.getBoundary(curId);
+        const isHiddenDesc = underSeal || isBoundaryHiddenOrSealed(dBnd);
+        if (isHiddenDesc) {
+          secretTbdSum += dBnd.tbdSelfCount;
+        } else {
+          tbdSum += dBnd.tbdSelfCount;
+        }
+
+        const attenuatedPerm = Math.min(dBnd.causalPermMilli, pathPerm);
+        if (attenuatedPerm > 0 && dBnd.riskSelfMilli > 0) {
+          riskSum += Math.trunc((dBnd.riskSelfMilli * attenuatedPerm) / FIXED_SCALE);
+        }
+
+        const cStart = childOffsets[curId];
+        const cEnd = childOffsets[curId + 1];
+        for (let i = cStart; i < cEnd; i += 1) {
+          const nextId = childIds[i];
+          if (visitStamp[nextId] !== stamp) {
+            visitStamp[nextId] = stamp;
+            qId[qTail] = nextId;
+            qSealed[qTail] = isHiddenDesc ? 1 : 0;
+            qPerm[qTail] = attenuatedPerm;
+            qTail += 1;
+          }
+        }
+      }
+
+      const cappedRisk = Math.min(FIXED_SCALE, riskSum);
+      boundaries.setRollups(nodeId, {
+        tbdRollupCount: tbdSum + secretTbdSum,
+        secretTbdRollupCount: secretTbdSum,
+        riskRollupMilli: cappedRisk,
+      });
+      aggregateRiskMilli = Math.max(aggregateRiskMilli, cappedRisk);
+      totalTbdRollup += tbdSum + secretTbdSum;
+    }
   }
 
   if (rsp) {

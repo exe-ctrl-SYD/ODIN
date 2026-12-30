@@ -42,6 +42,14 @@ export interface VorSeamRecord {
   readonly confidenceTier: SeamConfidenceTier;
 }
 
+export interface VorSeamExtractMeta {
+  readonly seamsTruncated: boolean;
+  readonly seamsKept: number;
+  readonly seamsSeen: number;
+}
+
+export type VorSeamExtractList = readonly VorSeamRecord[] & VorSeamExtractMeta;
+
 export interface CrossServiceMatch {
   readonly seamKey: string;
   readonly channel: 'route' | 'queue' | 'ksym';
@@ -127,6 +135,55 @@ export interface CrossServiceSeamReport {
 }
 
 const MAX_SEAMS_PER_FILE = 40;
+
+function isExportTypeSeam(kind: SeamKind): boolean {
+  return kind === 'exports_symbol';
+}
+
+function attachSeamExtractMeta(seams: VorSeamRecord[], seamsSeen: number): VorSeamExtractList {
+  const list = seams as VorSeamRecord[] & {
+    seamsTruncated: boolean;
+    seamsKept: number;
+    seamsSeen: number;
+  };
+  const seamsKept = seams.length;
+  Object.defineProperties(list, {
+    seamsTruncated: { value: seamsSeen > seamsKept, enumerable: false },
+    seamsKept: { value: seamsKept, enumerable: false },
+    seamsSeen: { value: seamsSeen, enumerable: false },
+  });
+  return list;
+}
+
+function emptySeamExtractList(): VorSeamExtractList {
+  return attachSeamExtractMeta([], 0);
+}
+
+export function readVorSeamExtractMeta(seams: readonly VorSeamRecord[]): VorSeamExtractMeta {
+  const rec = seams as VorSeamExtractList;
+  const seamsKept = typeof rec.seamsKept === 'number' ? rec.seamsKept : seams.length;
+  const seamsSeen = typeof rec.seamsSeen === 'number' ? rec.seamsSeen : seamsKept;
+  return {
+    seamsTruncated: rec.seamsTruncated === true || seamsSeen > seamsKept,
+    seamsKept,
+    seamsSeen,
+  };
+}
+
+export function reattachVorSeamExtractMeta(
+  seams: readonly VorSeamRecord[],
+  meta?: Partial<VorSeamExtractMeta> | null,
+): VorSeamExtractList {
+  const kept = Array.isArray(seams) ? seams.slice() : [];
+  const seamsKept = kept.length;
+  const seamsSeen =
+    typeof meta?.seamsSeen === 'number'
+      ? meta.seamsSeen
+      : meta?.seamsTruncated === true
+        ? seamsKept + 1
+        : seamsKept;
+  return attachSeamExtractMeta(kept, seamsSeen);
+}
 
 const ALLOWED_ENV_TEMPLATE_BASES = new Set([
   '.env.example',
@@ -597,17 +654,23 @@ export function extractSeamsFromSource(
   relPath: string,
   source: string,
   scope?: string,
-): readonly VorSeamRecord[] {
+): VorSeamExtractList {
   const normFile = normalizePosix(relPath);
-  if (!source || isSecretConfigFile(normFile)) return [];
+  if (!source || isSecretConfigFile(normFile)) return emptySeamExtractList();
 
   const seams: VorSeamRecord[] = [];
   const seenKeys = new Set<string>();
+  let seamsSeen = 0;
+  let cappedKept = 0;
   const addSeam = (rec: VorSeamRecord): void => {
-    if (seams.length >= MAX_SEAMS_PER_FILE) return;
     const dedup = `${rec.kind}|${rec.key}|${rec.line}`;
     if (seenKeys.has(dedup)) return;
     seenKeys.add(dedup);
+    seamsSeen += 1;
+    if (!isExportTypeSeam(rec.kind)) {
+      if (cappedKept >= MAX_SEAMS_PER_FILE) return;
+      cappedKept += 1;
+    }
     seams.push(rec);
   };
 
@@ -723,7 +786,7 @@ export function extractSeamsFromSource(
       return out;
     };
 
-    while (pos < len && seams.length < MAX_SEAMS_PER_FILE) {
+    while (pos < len) {
       const nl = source.indexOf('\n', pos);
       const lineEnd = nl === -1 ? len : nl;
       const rawEnd = lineEnd > pos && source.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
@@ -902,10 +965,10 @@ export function extractSeamsFromSource(
     }
 
     seams.sort(compareSeamRecords);
-    return seams;
+    return attachSeamExtractMeta(seams, seamsSeen);
   }
 
-  while (pos < len && seams.length < MAX_SEAMS_PER_FILE) {
+  while (pos < len) {
     const nl = source.indexOf('\n', pos);
     const lineEnd = nl === -1 ? len : nl;
     const rawEnd = lineEnd > pos && source.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
@@ -1398,7 +1461,7 @@ export function extractSeamsFromSource(
   }
 
   seams.sort(compareSeamRecords);
-  return seams;
+  return attachSeamExtractMeta(seams, seamsSeen);
 }
 
 const ENV_TEMPLATE_LINE_RE = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{1,63})\s*=/;
@@ -1420,9 +1483,9 @@ export function extractSeamsFromConfig(
   relPath: string,
   content: string,
   scope?: string,
-): readonly VorSeamRecord[] {
+): VorSeamExtractList {
   const normFile = normalizePosix(relPath);
-  if (!content || isSecretConfigFile(normFile) || !isAllowedConfigFile(normFile)) return [];
+  if (!content || isSecretConfigFile(normFile) || !isAllowedConfigFile(normFile)) return emptySeamExtractList();
 
   const baseLower = toAsciiLower(posixBasename(normFile));
   const isEnvTemplate = ALLOWED_ENV_TEMPLATE_BASES.has(baseLower);
@@ -1435,11 +1498,17 @@ export function extractSeamsFromConfig(
 
   const seams: VorSeamRecord[] = [];
   const seenKeys = new Set<string>();
+  let seamsSeen = 0;
+  let cappedKept = 0;
   const addSeam = (rec: VorSeamRecord): void => {
-    if (seams.length >= MAX_SEAMS_PER_FILE) return;
     const dedup = `${rec.kind}|${rec.key}`;
     if (seenKeys.has(dedup)) return;
     seenKeys.add(dedup);
+    seamsSeen += 1;
+    if (!isExportTypeSeam(rec.kind)) {
+      if (cappedKept >= MAX_SEAMS_PER_FILE) return;
+      cappedKept += 1;
+    }
     seams.push(rec);
   };
 
@@ -1447,7 +1516,7 @@ export function extractSeamsFromConfig(
   let pos = 0;
   let lineNo = 0;
 
-  while (pos < len && seams.length < MAX_SEAMS_PER_FILE) {
+  while (pos < len) {
     const nl = content.indexOf('\n', pos);
     const lineEnd = nl === -1 ? len : nl;
     const rawEnd = lineEnd > pos && content.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
@@ -1590,7 +1659,7 @@ export function extractSeamsFromConfig(
   }
 
   seams.sort(compareSeamRecords);
-  return seams;
+  return attachSeamExtractMeta(seams, seamsSeen);
 }
 
 interface IndexedSeam {
