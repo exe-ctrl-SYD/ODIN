@@ -24,6 +24,7 @@ import type {
 } from '../../persistence/store';
 import {
   computeCognitiveNodeChecksum,
+  resolveLidAnswerLabel,
   type CognitiveNodeView,
 } from '../../ucs/cognitiveNodeSchema';
 import { extractCognitiveNode } from '../../ucs/extractUniversalContainer';
@@ -1282,6 +1283,15 @@ export function projectCognitiveNodeForObserver(
         node.boundary.rolledUpTbdCount = 0;
         node.kinetics.influence.tbdUncertaintyMilli = 0;
       }
+      delete node.boundary.coverage;
+      node.boundary.fieldFidelity = {};
+      if (node.boundary.indexStatus === 'TRUNCATED') {
+        node.boundary.indexStatus = 'INDEXED';
+      }
+      node.boundary.answerLabel = resolveLidAnswerLabel({
+        indexStatus: node.boundary.indexStatus,
+        fieldFidelity: 'EXACT',
+      });
       if (node.facets) delete node.facets.vttEmbodiment;
     } else if (zoom === 0) {
       node.state.facts = {};

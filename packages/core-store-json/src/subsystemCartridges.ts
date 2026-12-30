@@ -30,6 +30,9 @@ export interface SubsystemCartridgeFileEntry {
   readonly filePath: string;
   readonly nuid: string;
   readonly shard: RomShardName;
+  readonly symbolsTruncated?: boolean;
+  readonly symbolsKept?: number;
+  readonly symbolsSeen?: number;
 }
 
 export interface SubsystemCartridgeSymbolEntry {
@@ -57,6 +60,14 @@ export interface SubsystemCartridgeCatalog {
   readonly opsTables: readonly string[];
   readonly files: readonly SubsystemCartridgeFileEntry[];
   readonly symbols: Readonly<Record<string, readonly SubsystemCartridgeSymbolEntry[]>>;
+  readonly indexStatus?: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+  readonly symbolsTruncated?: boolean;
+  readonly truncatedSymbolFilesCount?: number;
+  readonly symbolsKept?: number;
+  readonly symbolsSeen?: number;
+  readonly consumedKsymsTruncated?: boolean;
+  readonly consumedKsymsKept?: number;
+  readonly consumedKsymsSeen?: number;
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -89,6 +100,14 @@ export interface SubsystemCartridgeBuildReport {
   readonly exportedKsymsCount: number;
   readonly kconfigCount: number;
   readonly heapUsedMb: number;
+  readonly indexStatus: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+  readonly symbolsTruncated: boolean;
+  readonly truncatedSymbolFilesCount: number;
+  readonly symbolsKept: number;
+  readonly symbolsSeen: number;
+  readonly consumedKsymsTruncated: boolean;
+  readonly consumedKsymsKept: number;
+  readonly consumedKsymsSeen: number;
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -201,6 +220,9 @@ export interface SubsystemCartridgeSummary {
   readonly exportedKsymsCount: number;
   readonly kconfigCount: number;
   readonly syscallsCount: number;
+  readonly indexStatus?: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+  readonly symbolsTruncated?: boolean;
+  readonly consumedKsymsTruncated?: boolean;
 }
 
 export interface SubsystemCartridgeLookupHit {
@@ -287,6 +309,9 @@ export function compileSubsystemCartridge(
     const consumedKsymSet = new Set<string>();
     const localDefinedCSymbols = new Set<string>();
     const rawCExternCalls = new Set<string>();
+    const truncatedSymbolsByPath = new Map<string, { kept: number; seen: number }>();
+    let rawCExternCallsOverflowed = false;
+    let rawCExternCallsOverflowDrops = 0;
 
     const vorRes = indexRepositoryWithVor({
       repoRoot,
@@ -297,13 +322,24 @@ export function compileSubsystemCartridge(
       skipArena: true,
       skipFilesSummary: true,
       onFileSummary(file) {
+        if (file.symbolsTruncated) {
+          truncatedSymbolsByPath.set(normalizeRelPath(file.relPath), {
+            kept: file.symbolsKept ?? file.symbols.length,
+            seen: file.symbolsSeen ?? file.symbols.length,
+          });
+        }
         if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') return;
         for (const sym of file.symbols) {
           localDefinedCSymbols.add(sym.name);
           if (!file.isTestFile && sym.kind !== 'test') {
             for (const callee of sym.calls) {
-              if (rawCExternCalls.size < MAX_UNRESOLVED_CALL_KSYMS * 4) {
-                rawCExternCalls.add(callee);
+              if (!rawCExternCalls.has(callee)) {
+                if (rawCExternCalls.size < MAX_UNRESOLVED_CALL_KSYMS * 4) {
+                  rawCExternCalls.add(callee);
+                } else {
+                  rawCExternCallsOverflowed = true;
+                  rawCExternCallsOverflowDrops += 1;
+                }
               }
             }
           }
@@ -347,10 +383,22 @@ export function compileSubsystemCartridge(
       }
     }
 
-    for (const callee of rawCExternCalls) {
-      if (consumedKsymSet.size >= MAX_UNRESOLVED_CALL_KSYMS) break;
-      if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee)) {
-        consumedKsymSet.add(callee);
+    let consumedKsymsSeen = consumedKsymSet.size;
+    let consumedKsymsTruncated = false;
+    for (const callee of Array.from(rawCExternCalls).sort(compareCodeUnit)) {
+      if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee) && !consumedKsymSet.has(callee)) {
+        consumedKsymsSeen += 1;
+        if (consumedKsymSet.size < MAX_UNRESOLVED_CALL_KSYMS) {
+          consumedKsymSet.add(callee);
+        } else {
+          consumedKsymsTruncated = true;
+        }
+      }
+    }
+    if (rawCExternCallsOverflowed) {
+      consumedKsymsTruncated = true;
+      if (consumedKsymsSeen <= consumedKsymSet.size) {
+        consumedKsymsSeen = consumedKsymSet.size + Math.max(1, rawCExternCallsOverflowDrops);
       }
     }
     rawCExternCalls.clear();
@@ -375,13 +423,41 @@ export function compileSubsystemCartridge(
 
     const files: SubsystemCartridgeFileEntry[] = [];
     const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry[]>();
+    let truncatedSymbolFilesCount = 0;
+    let nonSealedSymbolsKept = 0;
+    let nonSealedDroppedSymbols = 0;
     for (const card of liveCards) {
       const sig = String(card.sig || card.type || '').trim().toUpperCase();
       const shard = classifyCardRomShard(card);
+      const isSealedOrSecret =
+        shard === 'secret' ||
+        card.boundary?.state === 'sealed' ||
+        card.boundary?.state === 'isolated';
       const filePath = normalizeRelPath(String(card.fields?.file_path ?? ''));
       if (sig === 'MOD' && filePath) {
-        files.push({ filePath, nuid: card.nuid, shard });
+        if (!isSealedOrSecret) {
+          const trunc = truncatedSymbolsByPath.get(filePath);
+          if (trunc) {
+            truncatedSymbolFilesCount += 1;
+            nonSealedDroppedSymbols += Math.max(0, trunc.seen - trunc.kept);
+            files.push({
+              filePath,
+              nuid: card.nuid,
+              shard,
+              symbolsTruncated: true,
+              symbolsKept: trunc.kept,
+              symbolsSeen: trunc.seen,
+            });
+          } else {
+            files.push({ filePath, nuid: card.nuid, shard });
+          }
+        } else {
+          files.push({ filePath, nuid: card.nuid, shard });
+        }
       } else if (sig === 'TEC') {
+        if (!isSealedOrSecret) {
+          nonSealedSymbolsKept += 1;
+        }
         const symName = String(card.fields?.symbol_name ?? '').trim();
         if (!symName) continue;
         let list = symbolMap.get(symName);
@@ -392,6 +468,7 @@ export function compileSubsystemCartridge(
         list.push({ nuid: card.nuid, filePath, shard });
       }
     }
+    truncatedSymbolsByPath.clear();
 
     files.sort((a, b) => {
       const fc = compareCodeUnit(a.filePath, b.filePath);
@@ -420,6 +497,12 @@ export function compileSubsystemCartridge(
     const exportedKsyms = Array.from(exportedKsymSet).sort(compareCodeUnit);
     const consumedKsyms = Array.from(consumedKsymSet).sort(compareCodeUnit);
     const kconfigSymbols = Array.from(kconfigSet).sort(compareCodeUnit);
+    const symbolsTruncated = truncatedSymbolFilesCount > 0;
+    const symbolsKept = nonSealedSymbolsKept;
+    const symbolsSeen = nonSealedSymbolsKept + nonSealedDroppedSymbols;
+    const consumedKsymsKept = consumedKsyms.length;
+    const indexStatus: 'INDEXED' | 'TRUNCATED' =
+      symbolsTruncated || consumedKsymsTruncated || vorRes.truncatedByCap ? 'TRUNCATED' : 'INDEXED';
 
     const catalog: SubsystemCartridgeCatalog = {
       version: 1,
@@ -440,6 +523,14 @@ export function compileSubsystemCartridge(
       opsTables: Array.from(opsSet).sort(compareCodeUnit),
       files,
       symbols: sortedSymbolsObj,
+      indexStatus,
+      symbolsTruncated,
+      truncatedSymbolFilesCount,
+      symbolsKept,
+      symbolsSeen,
+      consumedKsymsTruncated,
+      consumedKsymsKept,
+      consumedKsymsSeen,
     };
 
     const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
@@ -459,6 +550,14 @@ export function compileSubsystemCartridge(
       exportedKsymsCount: exportedKsyms.length,
       kconfigCount: kconfigSymbols.length,
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+      indexStatus,
+      symbolsTruncated,
+      truncatedSymbolFilesCount,
+      symbolsKept,
+      symbolsSeen,
+      consumedKsymsTruncated,
+      consumedKsymsKept,
+      consumedKsymsSeen,
     };
   } catch (err) {
     if (!romDirExisted && fs.existsSync(romDir)) {
@@ -527,6 +626,11 @@ export class SubsystemCartridgeShelf {
         exportedKsymsCount: cat.exportedKsyms.length,
         kconfigCount: cat.kconfigSymbols.length,
         syscallsCount: cat.syscalls.length,
+        ...(cat.indexStatus ? { indexStatus: cat.indexStatus } : {}),
+        ...(cat.symbolsTruncated !== undefined ? { symbolsTruncated: cat.symbolsTruncated } : {}),
+        ...(cat.consumedKsymsTruncated !== undefined
+          ? { consumedKsymsTruncated: cat.consumedKsymsTruncated }
+          : {}),
       });
     });
     return out;

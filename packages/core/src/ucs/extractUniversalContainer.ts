@@ -9,7 +9,7 @@ import {
   getTemplateFieldQuestions,
   validateCardFieldsAgainstTemplate,
 } from '../cards/templateRegistry';
-import { FIXED_SCALE } from '../kernel/fixedMath';
+import { FIXED_SCALE, compareCodeUnit } from '../kernel/fixedMath';
 import { canonicalizeJson, stableJsonStringify } from '../kernel/canonicalJson';
 import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
 import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
@@ -24,6 +24,7 @@ import type {
   NodeContainmentState,
 } from '../persistence/store';
 import {
+  LID_INDEX_STATUSES,
   ROOT_ENTITY_PRIMITIVES,
   clampFacetMilli,
   computeCognitiveNodeChecksum,
@@ -32,12 +33,17 @@ import {
   inferRootPrimitiveFromSig,
   normalizePermeabilityToMilli,
   parseLegacyPermeabilityToMilli,
+  resolveLidAnswerLabel,
   type CognitiveNodeEdge,
   type CognitiveNodeFacets,
   type CognitiveNodeGauge,
   type CognitiveNodeIdentity,
   type CognitiveNodeTbdItem,
   type CognitiveNodeView,
+  type LidAnswerLabel,
+  type LidCoverage,
+  type LidFieldFidelity,
+  type LidIndexStatus,
   type RootEntityPrimitive,
   type WeightedFacetLabel,
 } from './cognitiveNodeSchema';
@@ -1118,6 +1124,127 @@ export function extractCognitiveNode(
     ...(card.updatedAt ? { updatedAt: card.updatedAt } : {}),
   };
 
+  const validIndexStatusSet = new Set<string>(LID_INDEX_STATUSES);
+  const rawIndexStatus =
+    typeof card.boundary?.indexStatus === 'string'
+      ? card.boundary.indexStatus
+      : typeof fields.indexStatus === 'string'
+        ? fields.indexStatus
+        : typeof fields.index_status === 'string'
+          ? fields.index_status
+          : '';
+  const explicitIndexStatus: LidIndexStatus | undefined = validIndexStatusSet.has(rawIndexStatus)
+    ? (rawIndexStatus as LidIndexStatus)
+    : undefined;
+
+  const symTrunc = fields.symbolsTruncated === true || fields.symbols_truncated === true;
+  const callsTrunc = fields.callsPreviewTruncated === true || fields.calls_preview_truncated === true;
+  const ksymTrunc = fields.consumedKsymsTruncated === true || fields.consumed_ksyms_truncated === true;
+
+  const finiteNonNegInt = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined;
+
+  let coverage: LidCoverage | undefined;
+  const rawCov = card.boundary?.coverage;
+  if (rawCov && typeof rawCov === 'object') {
+    const chk = finiteNonNegInt(rawCov.checked);
+    const tot = finiteNonNegInt(rawCov.total);
+    if (chk !== undefined && tot !== undefined && !(explicitIndexStatus === 'UNINDEXED' && tot === 0)) {
+      coverage = { checked: chk, total: tot };
+    }
+  }
+  if (!coverage) {
+    const sKept = finiteNonNegInt(fields.symbolsKept ?? fields.symbols_kept);
+    const sSeen = finiteNonNegInt(fields.symbolsSeen ?? fields.symbols_seen);
+    if (symTrunc || (sKept !== undefined && sSeen !== undefined)) {
+      const checked = sKept ?? finiteNonNegInt(fields.symbol_count) ?? 0;
+      const total = sSeen ?? checked;
+      coverage = { checked, total };
+    } else if (callsTrunc) {
+      const callsTotal = finiteNonNegInt(fields.callsTotalCount ?? fields.calls_total_count);
+      if (callsTotal !== undefined) {
+        const previewCount =
+          typeof fields.calls_preview === 'string' && fields.calls_preview.trim()
+            ? fields.calls_preview.split(',').map((s) => s.trim()).filter(Boolean).length
+            : Math.min(6, callsTotal);
+        coverage = { checked: previewCount, total: callsTotal };
+      }
+    } else {
+      const kKept = finiteNonNegInt(fields.consumedKsymsKept ?? fields.consumed_ksyms_kept);
+      const kSeen = finiteNonNegInt(fields.consumedKsymsSeen ?? fields.consumed_ksyms_seen);
+      if (kKept !== undefined && kSeen !== undefined) {
+        coverage = { checked: kKept, total: kSeen };
+      }
+    }
+  }
+
+  let indexStatus: LidIndexStatus;
+  if (explicitIndexStatus === 'UNINDEXED') {
+    indexStatus = 'UNINDEXED';
+  } else if (
+    explicitIndexStatus === 'TRUNCATED' ||
+    symTrunc ||
+    callsTrunc ||
+    ksymTrunc ||
+    (coverage !== undefined && coverage.checked < coverage.total)
+  ) {
+    indexStatus = 'TRUNCATED';
+  } else {
+    indexStatus = 'INDEXED';
+  }
+
+  if (!coverage && indexStatus !== 'UNINDEXED') {
+    coverage = { checked: 1, total: 1 };
+  }
+
+  const fidelityAcc = Object.create(null) as Record<string, LidFieldFidelity>;
+  const rawFidelity = card.boundary?.fieldFidelity;
+  if (rawFidelity && typeof rawFidelity === 'object') {
+    for (const [fk, fv] of Object.entries(rawFidelity)) {
+      if (fv === 'EXACT' || fv === 'LOSSY') {
+        fidelityAcc[fk] = fv;
+      }
+    }
+  }
+  const setDefaultFidelity = (key: string, val: LidFieldFidelity) => {
+    if (!Object.prototype.hasOwnProperty.call(fidelityAcc, key)) {
+      fidelityAcc[key] = val;
+    }
+  };
+  for (const exactKey of ['file_path', 'symbol_name', 'symbol_kind', 'span', 'exported']) {
+    if (Object.prototype.hasOwnProperty.call(fields, exactKey) && fields[exactKey] !== undefined) {
+      setDefaultFidelity(exactKey, 'EXACT');
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(fields, 'summary') && fields.summary !== undefined) {
+    setDefaultFidelity('summary', 'LOSSY');
+  }
+  if (Object.prototype.hasOwnProperty.call(fields, 'members_preview') && fields.members_preview !== undefined) {
+    setDefaultFidelity('members_preview', 'LOSSY');
+  }
+  if (Object.prototype.hasOwnProperty.call(fields, 'calls_preview') && fields.calls_preview !== undefined) {
+    const hasCallsTotal = finiteNonNegInt(fields.callsTotalCount ?? fields.calls_total_count) !== undefined;
+    const previewCount =
+      typeof fields.calls_preview === 'string' && fields.calls_preview.trim()
+        ? fields.calls_preview.split(',').map((s) => s.trim()).filter(Boolean).length
+        : 0;
+    setDefaultFidelity('calls_preview', callsTrunc || (!hasCallsTotal && previewCount >= 6) ? 'LOSSY' : 'EXACT');
+  }
+  if (symTrunc || typeof fields.symbol_count === 'number') {
+    setDefaultFidelity('symbols', symTrunc ? 'LOSSY' : 'EXACT');
+  }
+  if (ksymTrunc || Array.isArray(fields.consumedKsyms)) {
+    setDefaultFidelity('consumedKsyms', ksymTrunc ? 'LOSSY' : 'EXACT');
+  }
+  const fieldFidelity: Record<string, LidFieldFidelity> = {};
+  for (const key of Object.keys(fidelityAcc).sort(compareCodeUnit)) {
+    fieldFidelity[key] = fidelityAcc[key];
+  }
+  const answerLabel: LidAnswerLabel = resolveLidAnswerLabel({
+    indexStatus,
+    fieldFidelity: indexStatus === 'TRUNCATED' ? 'LOSSY' : 'EXACT',
+  });
+
   const payloadWithoutChecksum: Omit<CognitiveNodeView, 'identity'> & {
     identity: Omit<CognitiveNodeIdentity, 'checksum'>;
   } = {
@@ -1140,6 +1267,10 @@ export function extractCognitiveNode(
       summaryDigest,
       rolledUpTbdCount: unresolvedTbd.length,
       rolledUpRiskMilli: causalRiskMilli,
+      indexStatus,
+      ...(coverage ? { coverage } : {}),
+      fieldFidelity,
+      answerLabel,
     },
     topology: {
       parentsByAxis,
