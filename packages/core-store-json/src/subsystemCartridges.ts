@@ -321,6 +321,12 @@ export function isDerivedCartridgeCard(
   return false;
 }
 
+export function isDerivedCartridgeLink(
+  link: { readonly id?: string } | null | undefined,
+): boolean {
+  return Boolean(link && typeof link.id === 'string' && link.id.startsWith('cartridge-link:'));
+}
+
 export interface SubsystemCartridgeLidHeader {
   readonly version: 1;
   readonly subsystemId: string;
@@ -1127,6 +1133,7 @@ export interface SubsystemCartridgeLookupOptions {
   readonly subsystemIds?: readonly string[];
   readonly autoMount?: boolean;
   readonly useL0Index?: boolean;
+  readonly maxHits?: number;
 }
 
 export interface SubsystemCartridgeLookupResult {
@@ -1140,9 +1147,29 @@ export interface SubsystemCartridgeLookupResult {
   readonly catalogsLoaded: number;
 }
 
+export const DEFAULT_SHELF_MAX_OPEN_READERS = 2;
+
 export interface SubsystemCartridgeShelfOptions {
   readonly l0IndexPath?: string;
   readonly autoBuildL0Index?: boolean;
+  readonly maxOpenReaders?: number;
+}
+
+export interface ShelfResolveRefOptions extends SubsystemCartridgeLookupOptions {
+  readonly maxCandidates?: number;
+}
+
+export interface ShelfResolveRefResult {
+  readonly hits: readonly SubsystemCartridgeLookupHit[];
+  readonly usedL0Index: boolean;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly answerLabel: ShelfL0AnswerLabel;
+  readonly canAssertAbsent: boolean;
+  readonly truncatedCartridges: readonly string[];
+  readonly openedCartridges: readonly string[];
+  readonly totalRoutedEntries: number;
+  readonly hasMoreCandidates: boolean;
+  readonly matchedBy: 'nuid' | 'file_path' | 'sub_anchor' | 'symbol_exact' | 'none';
 }
 
 export interface SubsystemCartridgeShelfStats {
@@ -1151,6 +1178,8 @@ export interface SubsystemCartridgeShelfStats {
   readonly l0BlockReads: number;
   readonly l0MetaBytes: number;
   readonly l0IndexActive: boolean;
+  readonly openReaderCount: number;
+  readonly maxOpenReaders: number;
 }
 
 type L0SymOrFileTuple = readonly [
@@ -1916,7 +1945,9 @@ export class SubsystemCartridgeShelf {
   public readonly cartridgesDir: string;
   public readonly l0IndexPath: string;
   private readonly autoBuildL0Index: boolean;
+  private readonly maxOpenReaders: number;
   private readonly console: CartridgeConsole;
+  private readonly readerLruOrder: string[] = [];
   private l0Reader: ShelfL0IndexReader | null = null;
   private statsCatalogLoads = 0;
   private statsRomOpens = 0;
@@ -1928,7 +1959,30 @@ export class SubsystemCartridgeShelf {
       ? path.resolve(options.l0IndexPath)
       : path.join(this.cartridgesDir, SHELF_L0_INDEX_FILENAME);
     this.autoBuildL0Index = Boolean(options.autoBuildL0Index);
+    this.maxOpenReaders = Math.max(1, Math.trunc(options.maxOpenReaders ?? DEFAULT_SHELF_MAX_OPEN_READERS));
     this.console = new CartridgeConsole();
+  }
+
+  private removeReaderFromLru(subsystemId: string): void {
+    const idx = this.readerLruOrder.indexOf(subsystemId);
+    if (idx !== -1) this.readerLruOrder.splice(idx, 1);
+  }
+
+  private touchReaderLru(subsystemId: string): void {
+    this.removeReaderFromLru(subsystemId);
+    this.readerLruOrder.push(subsystemId);
+    while (this.readerLruOrder.length > this.maxOpenReaders) {
+      const oldest = this.readerLruOrder.shift();
+      if (oldest) this.console.unmountCartridge(oldest);
+    }
+  }
+
+  public getMaxOpenReaders(): number {
+    return this.maxOpenReaders;
+  }
+
+  public getOpenReaderCount(): number {
+    return this.console.listCartridgeIds().length;
   }
 
   private getRomDir(subsystemId: string): string {
@@ -1943,6 +1997,8 @@ export class SubsystemCartridgeShelf {
       l0BlockReads: this.statsL0BlockReads,
       l0MetaBytes: this.l0Reader?.metaBytes ?? 0,
       l0IndexActive: this.l0Reader !== null,
+      openReaderCount: this.getOpenReaderCount(),
+      maxOpenReaders: this.maxOpenReaders,
     };
   }
 
@@ -2126,6 +2182,7 @@ export class SubsystemCartridgeShelf {
     const safeId = validateSubsystemId(subsystemId);
     const romDir = this.getRomDir(safeId);
     const reader = this.console.mountCartridge(safeId, romDir, role);
+    this.touchReaderLru(safeId);
     this.statsRomOpens += 1;
     return {
       subsystemId: safeId,
@@ -2135,7 +2192,9 @@ export class SubsystemCartridgeShelf {
   }
 
   public unmount(subsystemId: string): boolean {
-    return this.console.unmountCartridge(validateSubsystemId(subsystemId));
+    const safeId = validateSubsystemId(subsystemId);
+    this.removeReaderFromLru(safeId);
+    return this.console.unmountCartridge(safeId);
   }
 
   public listMounted(): string[] {
@@ -2150,12 +2209,14 @@ export class SubsystemCartridgeShelf {
   ): T {
     const existing = this.console.getCartridge(subsystemId);
     if (existing && existing.role === role) {
+      this.touchReaderLru(subsystemId);
       return fn(existing);
     }
     const romDir = this.getRomDir(subsystemId);
     this.statsRomOpens += 1;
     if (autoMount && !existing) {
       const mounted = this.console.mountCartridge(subsystemId, romDir, role);
+      this.touchReaderLru(subsystemId);
       return fn(mounted);
     }
     const tempReader = new SealShardedRomReader(romDir, role);
@@ -2164,6 +2225,190 @@ export class SubsystemCartridgeShelf {
     } finally {
       tempReader.close();
     }
+  }
+
+  public readCardFromSubsystem(
+    subsystemId: string,
+    nuid: string,
+    role: ObserverRole = 'creator',
+  ): CoreCardRecord | null {
+    const safeId = validateSubsystemId(subsystemId);
+    return this.withRoleReader(safeId, role, true, (reader) => reader.readCardByNuid(nuid));
+  }
+
+  public resolveRefInShelf(
+    rawRef: string,
+    options: ShelfResolveRefOptions = {},
+  ): ShelfResolveRefResult {
+    const trimmed = String(rawRef ?? '').trim();
+    const role: ObserverRole = options.role ?? 'creator';
+    const autoMount = options.autoMount !== false;
+    const maxCandidates = Math.max(1, Math.min(20, Math.trunc(options.maxCandidates ?? 8)));
+    if (!trimmed) {
+      return {
+        hits: [],
+        usedL0Index: false,
+        indexStatus: 'UNINDEXED',
+        answerLabel: 'UNINDEXED',
+        canAssertAbsent: false,
+        truncatedCartridges: [],
+        openedCartridges: [],
+        totalRoutedEntries: 0,
+        hasMoreCandidates: false,
+        matchedBy: 'none',
+      };
+    }
+
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+    const useL0 = options.useL0Index !== false;
+    const looksLikeNuid = trimmed.startsWith('ODIN-');
+    const looksLikePath = trimmed.includes('/') || trimmed.includes('\\') || /\.[A-Za-z0-9]+$/.test(trimmed);
+    const doubleColonIdx = trimmed.lastIndexOf('::');
+    const subAnchorParts =
+      doubleColonIdx > 0 && doubleColonIdx + 2 < trimmed.length
+        ? {
+            lhs: normalizeRelPath(trimmed.slice(0, doubleColonIdx)),
+            rhs: trimmed.slice(doubleColonIdx + 2).trim(),
+          }
+        : null;
+
+    const dedupeAndSortEntries = (entries: readonly ShelfL0RouteEntry[]): ShelfL0RouteEntry[] => {
+      const seen = new Set<string>();
+      const out: ShelfL0RouteEntry[] = [];
+      for (const e of entries) {
+        if (seen.has(e.nuid)) continue;
+        seen.add(e.nuid);
+        out.push(e);
+      }
+      out.sort(
+        (a, b) => compareCodeUnit(a.nuid, b.nuid) || compareCodeUnit(a.subsystemId, b.subsystemId),
+      );
+      return out;
+    };
+
+    const finalizeFromL0 = (
+      route: ShelfL0RouteResult,
+      entries: readonly ShelfL0RouteEntry[],
+      matchedBy: ShelfResolveRefResult['matchedBy'],
+    ): ShelfResolveRefResult => {
+      const sorted = dedupeAndSortEntries(entries);
+      const limited = sorted.slice(0, maxCandidates);
+      const { hits, openedCartridges } = this.materializeRoutedEntries(limited, role, autoMount);
+      const answerLabel: ShelfL0AnswerLabel =
+        hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
+      return {
+        hits,
+        usedL0Index: true,
+        indexStatus: route.indexStatus,
+        answerLabel,
+        canAssertAbsent: route.canAssertAbsent,
+        truncatedCartridges: route.truncatedCartridges,
+        openedCartridges,
+        totalRoutedEntries: sorted.length,
+        hasMoreCandidates: sorted.length > limited.length,
+        matchedBy: hits.length > 0 ? matchedBy : 'none',
+      };
+    };
+
+    if (useL0) {
+      const reader = this.getFreshL0Reader(filterIds === null);
+      if (reader) {
+        if (looksLikeNuid) {
+          const nuidRoute = this.routeInL0('nuid', trimmed, options);
+          if (nuidRoute.usedL0Index && nuidRoute.entries.length > 0) {
+            return finalizeFromL0(nuidRoute, nuidRoute.entries, 'nuid');
+          }
+        }
+        if (looksLikePath && !subAnchorParts) {
+          const fileRoute = this.routeInL0('file', normalizeRelPath(trimmed), options);
+          if (fileRoute.usedL0Index && fileRoute.entries.length > 0) {
+            return finalizeFromL0(fileRoute, fileRoute.entries, 'file_path');
+          }
+        }
+        if (subAnchorParts && subAnchorParts.lhs && subAnchorParts.rhs) {
+          const subRoute = this.routeInL0('symbol', subAnchorParts.rhs, options);
+          if (subRoute.usedL0Index && subRoute.entries.length > 0) {
+            const matched = subRoute.entries.filter((e) => {
+              const fp = normalizeRelPath(e.filePath);
+              return fp === subAnchorParts.lhs || fp.endsWith(`/${subAnchorParts.lhs}`);
+            });
+            if (matched.length > 0) {
+              return finalizeFromL0(subRoute, matched, 'sub_anchor');
+            }
+          }
+        }
+        const symRoute = this.routeInL0('symbol', trimmed, options);
+        if (symRoute.usedL0Index) {
+          return finalizeFromL0(symRoute, symRoute.entries, 'symbol_exact');
+        }
+      }
+    }
+
+    // Fallback when L0 index is absent on disk (bounded to maxCandidates).
+    if (looksLikeNuid) {
+      const hit = this.lookupNuid(trimmed, { ...options, useL0Index: false });
+      if (hit) {
+        return {
+          hits: [hit],
+          usedL0Index: false,
+          indexStatus: 'INDEXED',
+          answerLabel: 'Lid-routed, Box-confirmed',
+          canAssertAbsent: false,
+          truncatedCartridges: [],
+          openedCartridges: [hit.subsystemId],
+          totalRoutedEntries: 1,
+          hasMoreCandidates: false,
+          matchedBy: 'nuid',
+        };
+      }
+    }
+    if (looksLikePath && !subAnchorParts) {
+      const fileRes = this.queryFileWithHonesty(trimmed, {
+        ...options,
+        useL0Index: false,
+        maxHits: maxCandidates,
+      });
+      const limited = fileRes.hits.slice(0, maxCandidates);
+      if (limited.length > 0) {
+        return {
+          hits: limited,
+          usedL0Index: false,
+          indexStatus: fileRes.indexStatus,
+          answerLabel: 'Lid-routed, Box-confirmed',
+          canAssertAbsent: fileRes.canAssertAbsent,
+          truncatedCartridges: fileRes.truncatedCartridges,
+          openedCartridges: fileRes.openedCartridges,
+          totalRoutedEntries: fileRes.hits.length,
+          hasMoreCandidates: fileRes.hits.length > limited.length,
+          matchedBy: 'file_path',
+        };
+      }
+    }
+    const symQuery = subAnchorParts ? subAnchorParts.rhs : trimmed;
+    const symRes = this.querySymbolWithHonesty(symQuery, {
+      ...options,
+      useL0Index: false,
+      ...(!subAnchorParts ? { maxHits: maxCandidates } : {}),
+    });
+    const filteredHits = subAnchorParts
+      ? symRes.hits.filter((h) => {
+          const fp = normalizeRelPath(h.filePath);
+          return fp === subAnchorParts.lhs || fp.endsWith(`/${subAnchorParts.lhs}`);
+        })
+      : symRes.hits;
+    const limitedSym = filteredHits.slice(0, maxCandidates);
+    return {
+      hits: limitedSym,
+      usedL0Index: false,
+      indexStatus: symRes.indexStatus,
+      answerLabel: limitedSym.length > 0 ? 'Lid-routed, Box-confirmed' : symRes.answerLabel,
+      canAssertAbsent: symRes.canAssertAbsent,
+      truncatedCartridges: symRes.truncatedCartridges,
+      openedCartridges: symRes.openedCartridges,
+      totalRoutedEntries: filteredHits.length,
+      hasMoreCandidates: filteredHits.length > limitedSym.length,
+      matchedBy: limitedSym.length > 0 ? (subAnchorParts ? 'sub_anchor' : 'symbol_exact') : 'none',
+    };
   }
 
   private routeInL0(
@@ -2310,6 +2555,8 @@ export class SubsystemCartridgeShelf {
       consumedKsymsTruncated?: boolean;
     }> = [];
 
+    const maxHits =
+      options.maxHits !== undefined && options.maxHits > 0 ? Math.trunc(options.maxHits) : 0;
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
@@ -2319,10 +2566,13 @@ export class SubsystemCartridgeShelf {
       if (!entries || entries.length === 0) return;
       const visibleEntries = entries.filter((e) => allowed.has(e.shard));
       if (visibleEntries.length === 0) return;
+      const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
+      if (remaining === 0) return false;
+      const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
 
       openedCartridges.push(cat.subsystemId);
       this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-        for (const entry of visibleEntries) {
+        for (const entry of toRead) {
           const card = reader.readCardByNuid(entry.nuid);
           if (!card) continue;
           hits.push({
@@ -2332,8 +2582,10 @@ export class SubsystemCartridgeShelf {
             shard: entry.shard,
             card,
           });
+          if (maxHits > 0 && hits.length >= maxHits) break;
         }
       });
+      if (maxHits > 0 && hits.length >= maxHits) return false;
     }, filterIds);
 
     const honesty = buildHonestySummary(inScopeMeta, hits.length);
@@ -2392,15 +2644,20 @@ export class SubsystemCartridgeShelf {
       consumedKsymsTruncated?: boolean;
     }> = [];
 
+    const maxHits =
+      options.maxHits !== undefined && options.maxHits > 0 ? Math.trunc(options.maxHits) : 0;
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
       const visibleEntries = cat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
       if (visibleEntries.length === 0) return;
+      const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
+      if (remaining === 0) return false;
+      const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
 
       openedCartridges.push(cat.subsystemId);
       this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-        for (const entry of visibleEntries) {
+        for (const entry of toRead) {
           const card = reader.readCardByNuid(entry.nuid);
           if (!card) continue;
           hits.push({
@@ -2410,8 +2667,10 @@ export class SubsystemCartridgeShelf {
             shard: entry.shard,
             card,
           });
+          if (maxHits > 0 && hits.length >= maxHits) break;
         }
       });
+      if (maxHits > 0 && hits.length >= maxHits) return false;
     }, filterIds);
 
     const honesty = buildHonestySummary(inScopeMeta, hits.length);
@@ -2716,6 +2975,7 @@ export class SubsystemCartridgeShelf {
       this.l0Reader.close();
       this.l0Reader = null;
     }
+    this.readerLruOrder.length = 0;
     this.console.closeAll();
   }
 }

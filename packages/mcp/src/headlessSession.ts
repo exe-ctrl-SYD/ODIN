@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   CARTRIDGE_KERNEL_ROOT_NUID,
+  DEFAULT_SHELF_MAX_OPEN_READERS,
   OdrerirBlobStore,
   CartridgeConsole,
   HelheimPager,
@@ -20,6 +21,7 @@ import {
   createMountedCartridgeIndex,
   getJournalSpillPathFromVaultPath,
   isDerivedCartridgeCard,
+  isDerivedCartridgeLink,
   loadNarratorReadingSidecar,
   loadOrganControlState,
   loadSituationalCortexSnapshot,
@@ -123,6 +125,26 @@ export function getCardCategoryLabel(card: CoreCardRecord): string {
   return sig;
 }
 
+const worldAdjacencyEpochs = new WeakMap<CoreWorldState, number>();
+
+export function bumpWorldAdjacencyEpoch(world: CoreWorldState): number {
+  const next = (worldAdjacencyEpochs.get(world) ?? 0) + 1;
+  worldAdjacencyEpochs.set(world, next);
+  return next;
+}
+
+export function getWorldAdjacencyEpoch(world: CoreWorldState): number {
+  return worldAdjacencyEpochs.get(world) ?? 0;
+}
+
+export interface CartridgeHotCacheStats {
+  readonly hotCardCount: number;
+  readonly maxHotCards: number;
+  readonly mountedReaders: number;
+  readonly maxOpenReaders: number;
+  readonly evictedCount: number;
+}
+
 export interface OdinMcpSession {
   readonly mode: 'headless' | 'observatory';
   readonly dataRootDir: string;
@@ -197,6 +219,7 @@ export interface OdinMcpSession {
   getCartridgeConsole?(): CartridgeConsole;
   getCartridgeShelf?(): SubsystemCartridgeShelf | null;
   getCartridgeLidsCount?(): number;
+  getCartridgeHotCacheStats?(): CartridgeHotCacheStats;
   getMyceliumNetwork?(): MyceliumNetwork;
   getHelheimPager?(): HelheimPager;
   close(): void;
@@ -209,6 +232,8 @@ export interface CreateHeadlessOdinSessionOptions {
   skipLockfile?: boolean;
   idleSleep?: IdleSleepOptions;
   bulkMaxHotCards?: number;
+  maxHotCartridgeCards?: number;
+  maxOpenCartridgeReaders?: number;
 }
 
 const VALID_AXES = new Set<ContainmentAxis>([
@@ -285,6 +310,14 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
   });
   let cartridgeShelf: SubsystemCartridgeShelf | null = null;
   let cartridgeLidsCount = 0;
+  const maxHotCartridgeCards = Math.max(4, Math.trunc(options.maxHotCartridgeCards ?? 64));
+  const maxOpenCartridgeReaders = Math.max(
+    1,
+    Math.trunc(options.maxOpenCartridgeReaders ?? DEFAULT_SHELF_MAX_OPEN_READERS),
+  );
+  const cartridgeHotLru = new Map<string, string>();
+  const cartridgeContainmentLinks = new Map<string, string[]>();
+  let cartridgeEvictedCount = 0;
   const myceliumNetwork = new MyceliumNetwork();
   let colanderPager = new HelheimPager(path.join(wsPaths.dir, 'colander.cold.jsonl'));
   const autoMountRomIfPresent = (): void => {
@@ -306,6 +339,9 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       cartridgeShelf = null;
     }
     cartridgeLidsCount = 0;
+    cartridgeHotLru.clear();
+    cartridgeContainmentLinks.clear();
+    cartridgeEvictedCount = 0;
   };
   let beliefLedger = createBeliefLedger({ journal, worldId: 'default' });
   let narratorReadingStore = new NarratorReadingStore();
@@ -666,7 +702,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     cartridgeLidsCount = 0;
     if (fs.existsSync(cartridgesDir)) {
       try {
-        cartridgeShelf = new SubsystemCartridgeShelf(cartridgesDir);
+        cartridgeShelf = new SubsystemCartridgeShelf(cartridgesDir, {
+          autoBuildL0Index: !security.readOnly,
+          maxOpenReaders: maxOpenCartridgeReaders,
+        });
         let cartridgeCount = 0;
         let totalFiles = 0;
         let totalSymbols = 0;
@@ -1133,6 +1172,143 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     lastDefaultIngestAtMs = Date.now();
   }
 
+  function touchHotCartridge(nuid: string, subsystemId: string): void {
+    cartridgeHotLru.delete(nuid);
+    cartridgeHotLru.set(nuid, subsystemId);
+  }
+
+  function removeDerivedLinksForNuids(world: CoreWorldState, evictedNuids: ReadonlySet<string>): boolean {
+    if (evictedNuids.size === 0 || world.links.length === 0) return false;
+    let writeIdx = 0;
+    let removedAny = false;
+    for (let i = 0; i < world.links.length; i += 1) {
+      const l = world.links[i];
+      if (l && isDerivedCartridgeLink(l) && (evictedNuids.has(l.sourceNuid) || evictedNuids.has(l.targetNuid))) {
+        removedAny = true;
+        continue;
+      }
+      world.links[writeIdx] = l;
+      writeIdx += 1;
+    }
+    if (removedAny) world.links.length = writeIdx;
+    return removedAny;
+  }
+
+  function evictHotCartridgeCardsIfNeeded(world: CoreWorldState, protectNuids: ReadonlySet<string>): void {
+    if (cartridgeHotLru.size <= maxHotCartridgeCards) return;
+    const evictedNuids = new Set<string>();
+    for (const [nuid] of Array.from(cartridgeHotLru.entries())) {
+      if (cartridgeHotLru.size <= maxHotCartridgeCards) break;
+      if (protectNuids.has(nuid)) continue;
+      cartridgeHotLru.delete(nuid);
+      cartridgeContainmentLinks.delete(nuid);
+      const existing = world.cards.get(nuid);
+      if (
+        existing &&
+        isDerivedCartridgeCard(existing) &&
+        existing.fields?.derived_cartridge_lid !== true
+      ) {
+        world.cards.delete(nuid);
+        semanticIndex.remove(nuid);
+        evictedNuids.add(nuid);
+        cartridgeEvictedCount += 1;
+      }
+    }
+    if (evictedNuids.size > 0) {
+      removeDerivedLinksForNuids(world, evictedNuids);
+      bumpWorldAdjacencyEpoch(world);
+    }
+  }
+
+  function ensureDerivedContainmentLink(world: CoreWorldState, parentNuid: string, childNuid: string): void {
+    if (!parentNuid || !childNuid || parentNuid === childNuid) return;
+    const linkId = `cartridge-link:${parentNuid}->${childNuid}`;
+    const existingList = cartridgeContainmentLinks.get(childNuid);
+    if (existingList && existingList.includes(linkId)) {
+      if (world.links.some((l) => l && l.id === linkId)) return;
+    }
+    if (!world.links.some((l) => l && l.id === linkId)) {
+      world.links.push({
+        id: linkId,
+        sourceNuid: parentNuid,
+        targetNuid: childNuid,
+        relationshipType: 'contains_place',
+        direction: 'forward',
+        axis: 'spatial',
+        weightMilli: 1000,
+        isBidirectional: false,
+      });
+    }
+    if (existingList) {
+      if (!existingList.includes(linkId)) existingList.push(linkId);
+    } else {
+      cartridgeContainmentLinks.set(childNuid, [linkId]);
+    }
+  }
+
+  function pageInCartridgeCard(
+    world: CoreWorldState,
+    subsystemId: string,
+    rawCard: CoreCardRecord,
+    role: ObserverRole,
+    fetchParentFile: boolean,
+    justPagedIn: Set<string>,
+  ): CoreCardRecord | null {
+    if (cartridgeConsole.delta.isDeleted(rawCard.nuid)) return null;
+    const base = cartridgeConsole.delta.getCard(rawCard.nuid) ?? rawCard;
+    if (base.deleted) return null;
+
+    const existing = world.cards.get(base.nuid);
+    if (existing && !isDerivedCartridgeCard(existing)) {
+      return existing;
+    }
+
+    const lidNuid = cartridgeLidNuid(subsystemId);
+    const sigUpper = String(base.sig || base.type || '').trim().toUpperCase();
+    const rawParent = typeof base.parentPlaceNuid === 'string' ? base.parentPlaceNuid.trim() : '';
+    let resolvedParent = rawParent;
+    if (sigUpper === 'MOD' || !resolvedParent || resolvedParent === ROOT_ANCHOR_NUID) {
+      resolvedParent = lidNuid;
+    } else if (
+      resolvedParent !== lidNuid &&
+      !world.cards.has(resolvedParent) &&
+      fetchParentFile &&
+      cartridgeShelf
+    ) {
+      const parentRaw = cartridgeShelf.readCardFromSubsystem(subsystemId, resolvedParent, role);
+      if (parentRaw) {
+        pageInCartridgeCard(world, subsystemId, parentRaw, role, false, justPagedIn);
+      } else {
+        resolvedParent = lidNuid;
+      }
+    }
+
+    const cartTag = `cartridge:${subsystemId}`;
+    const tags = Array.isArray(base.tags) ? [...base.tags] : [];
+    if (!tags.includes(cartTag)) tags.push(cartTag);
+
+    const materialized: CoreCardRecord = {
+      ...base,
+      parentPlaceNuid: resolvedParent,
+      tags,
+      fields: {
+        ...(base.fields ?? {}),
+        cartridge_subsystem_id: subsystemId,
+        cartridge_rom_readonly: true,
+        cartridge_answer_label: 'Lid-routed, Box-confirmed',
+        cartridge_partial_graph: true,
+      },
+    };
+    world.cards.set(materialized.nuid, materialized);
+    touchHotCartridge(materialized.nuid, subsystemId);
+    justPagedIn.add(materialized.nuid);
+    if (resolvedParent && world.cards.has(resolvedParent)) {
+      ensureDerivedContainmentLink(world, resolvedParent, materialized.nuid);
+    }
+    bumpWorldAdjacencyEpoch(world);
+    return materialized;
+  }
+
   function resolveVisibleCardRefDetailed(
     ref: string,
     observer: string,
@@ -1142,6 +1318,39 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     const world = engine.store.getWorld('default');
     const ctx = { observer, role, actingForCreator: role === 'creator' };
     const first = kvasirResolveCardRef(world, ref, ctx, options);
+    if (
+      first.ok &&
+      isDerivedCartridgeCard(first.card) &&
+      first.card.fields?.derived_cartridge_lid !== true
+    ) {
+      const subId =
+        typeof first.card.fields?.cartridge_subsystem_id === 'string'
+          ? first.card.fields.cartridge_subsystem_id
+          : '';
+      if (subId) touchHotCartridge(first.card.nuid, subId);
+      if (
+        first.matchedBy !== 'nuid' &&
+        first.matchedBy !== 'nuid_alias' &&
+        cartridgeShelf &&
+        bulkIngestDepth === 0
+      ) {
+        const shelfCheck = cartridgeShelf.resolveRefInShelf(ref, {
+          role,
+          autoMount: true,
+          maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
+        });
+        const missingHits = shelfCheck.hits.filter((h) => !world.cards.has(h.nuid));
+        if (missingHits.length > 0) {
+          const justPagedIn = new Set<string>([first.card.nuid]);
+          for (const h of missingHits) {
+            pageInCartridgeCard(world, h.subsystemId, h.card, role, false, justPagedIn);
+          }
+          evictHotCartridgeCardsIfNeeded(world, justPagedIn);
+          return kvasirResolveCardRef(world, ref, ctx, options);
+        }
+      }
+      return first;
+    }
     if (
       isKvasirRefFailure(first) &&
       first.error === 'not_found_or_inaccessible' &&
@@ -1169,6 +1378,29 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
           }
         }
         return kvasirResolveCardRef(world, ref, ctx, options);
+      }
+    }
+    if (
+      isKvasirRefFailure(first) &&
+      first.error === 'not_found_or_inaccessible' &&
+      cartridgeShelf &&
+      bulkIngestDepth === 0
+    ) {
+      const shelfRes = cartridgeShelf.resolveRefInShelf(ref, {
+        role,
+        autoMount: true,
+        maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
+      });
+      if (shelfRes.hits.length > 0) {
+        const justPagedIn = new Set<string>();
+        const fetchParent = shelfRes.hits.length === 1;
+        for (const hit of shelfRes.hits) {
+          pageInCartridgeCard(world, hit.subsystemId, hit.card, role, fetchParent, justPagedIn);
+        }
+        if (justPagedIn.size > 0) {
+          evictHotCartridgeCardsIfNeeded(world, justPagedIn);
+          return kvasirResolveCardRef(world, ref, ctx, options);
+        }
       }
     }
     return first;
@@ -1491,6 +1723,13 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     getCartridgeConsole: () => cartridgeConsole,
     getCartridgeShelf: () => cartridgeShelf,
     getCartridgeLidsCount: () => cartridgeLidsCount,
+    getCartridgeHotCacheStats: () => ({
+      hotCardCount: cartridgeHotLru.size,
+      maxHotCards: maxHotCartridgeCards,
+      mountedReaders: cartridgeShelf?.getOpenReaderCount() ?? 0,
+      maxOpenReaders: cartridgeShelf?.getMaxOpenReaders() ?? maxOpenCartridgeReaders,
+      evictedCount: cartridgeEvictedCount,
+    }),
     getMyceliumNetwork: () => myceliumNetwork,
     getHelheimPager: () => colanderPager,
     close() {
