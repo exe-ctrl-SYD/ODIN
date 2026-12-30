@@ -5,6 +5,7 @@ import {
   buildEpistemicWorldIndex,
   compareCodeUnit,
   filterCardForObserver,
+  isAuthorUnfilteredRole,
   isColdStorageCard,
   listPantheonOrganAliases,
   matchPantheonEntryToModulePaths,
@@ -202,8 +203,10 @@ export function kvasirResolveCardRef(
 
   const maxCandidates = Math.max(1, Math.min(20, options.maxCandidates ?? 5));
   const includeCold = obsCtx.role === 'creator' || Boolean(options.includeColdStorage);
+  const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
   let cachedEpIdx: EpistemicWorldIndex | undefined = options.epistemicIndex;
-  const getEpIdx = (): EpistemicWorldIndex => {
+  const getEpIdx = (): EpistemicWorldIndex | undefined => {
+    if (authorUnfiltered) return undefined;
     if (!cachedEpIdx) cachedEpIdx = buildEpistemicWorldIndex(world);
     return cachedEpIdx;
   };

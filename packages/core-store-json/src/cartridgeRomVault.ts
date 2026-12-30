@@ -369,9 +369,14 @@ export class SealShardedRomReader {
   private readonly visibleCrossings: CausalChunkCrossing[] = [];
   private closed = false;
 
-  public constructor(romDir: string, role: ObserverRole) {
+  public constructor(
+    romDir: string,
+    role: ObserverRole,
+    options?: { readonly nuidOnly?: boolean },
+  ) {
     this.romDir = path.resolve(romDir);
     this.role = role;
+    const nuidOnly = Boolean(options?.nuidOnly);
     const allowed = allowedShardsForRole(role);
 
     for (const shard of allowed) {
@@ -394,25 +399,29 @@ export class SealShardedRomReader {
       const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
       for (const entry of entries) {
         this.nuidIndex.set(entry.nuid, { shard, entry });
-        const list = this.chunkIndex.get(entry.chunkId) ?? [];
-        list.push({ shard, entry });
-        this.chunkIndex.set(entry.chunkId, list);
+        if (!nuidOnly) {
+          const list = this.chunkIndex.get(entry.chunkId) ?? [];
+          list.push({ shard, entry });
+          this.chunkIndex.set(entry.chunkId, list);
+        }
       }
     }
 
-    const manifestPath = path.join(this.romDir, 'manifest.json');
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ShardManifestFile;
-      for (const shard of allowed) {
-        for (const b of manifest.beaconsByShard?.[shard] ?? []) {
-          this.pinnedBeacons.push({ ...b });
+          if (!nuidOnly) {
+            const manifestPath = path.join(this.romDir, 'manifest.json');
+            if (fs.existsSync(manifestPath)) {
+              const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ShardManifestFile;
+              for (const shard of allowed) {
+                for (const b of manifest.beaconsByShard?.[shard] ?? []) {
+                  this.pinnedBeacons.push({ ...b });
+                }
+                for (const c of manifest.crossingsByShard?.[shard] ?? []) {
+                  this.visibleCrossings.push({ ...c });
+                }
+              }
+            }
+          }
         }
-        for (const c of manifest.crossingsByShard?.[shard] ?? []) {
-          this.visibleCrossings.push({ ...c });
-        }
-      }
-    }
-  }
 
   public getOpenedShards(): RomShardName[] {
     return Array.from(this.fds.keys());
@@ -478,6 +487,10 @@ export class SealShardedRomReader {
       }
     }
     this.fds.clear();
+    this.nuidIndex.clear();
+    this.chunkIndex.clear();
+    this.pinnedBeacons.length = 0;
+    this.visibleCrossings.length = 0;
   }
 }
 

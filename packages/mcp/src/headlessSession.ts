@@ -40,6 +40,7 @@ import {
   type MountedCartridgeIndex,
   type RomCompileReport,
   type RomShardName,
+  type ShelfL0IndexStatus,
   type SubsystemCartridgeLidHeader,
 } from '@workspace/core-store-json';
 import {
@@ -53,12 +54,14 @@ import {
   buildEpistemicWorldIndex,
   classifyEdgeVerbToAxis,
   classifyEntitySig,
+  compareCodeUnit,
   createBeliefLedger,
   createDualControlState,
   createEngine,
   createInMemoryStore,
   defaultPermsForBoundaryState,
   filterCardForObserver,
+  isAuthorUnfilteredRole,
   isCardHeimdallBoundaryRestricted,
   isColdStorageCard,
   isDirectlyHeimdallRestricted,
@@ -74,9 +77,11 @@ import {
   type CognitiveNodeView,
   type ContainmentAxis,
   type CoreCardRecord,
+  type CoreLinkRecord,
   type CoreWorldState,
   type DualControlState,
   type EdgeDirection,
+  type EpistemicWorldIndex,
   type LoreEngineInstance,
   type ObserverRole,
   type SleepConsolidationReceipt,
@@ -94,6 +99,7 @@ import { OdinMcpJobManager } from './jobManager';
 import {
   isKvasirRefFailure,
   kvasirResolveCardRef,
+  normalizeRepoPath,
   type KvasirResolutionResult,
   type KvasirResolveOptions,
 } from './kvasir';
@@ -110,6 +116,7 @@ import {
 
 export const ROOT_ANCHOR_NUID = 'ODIN-RUNE-ROOT-FE-SYD';
 export const LEGACY_ROOT_ANCHOR_NUID = 'ODIN-SYS-ROOT-FE-SYD';
+const LARGE_VAULT_CARD_THRESHOLD = 5_000;
 
 export function getCardSummary(card: CoreCardRecord): string {
   const fieldSum = card.fields?.summary;
@@ -143,6 +150,28 @@ export interface CartridgeHotCacheStats {
   readonly mountedReaders: number;
   readonly maxOpenReaders: number;
   readonly evictedCount: number;
+}
+
+export interface CartridgeL0SearchHit {
+  readonly card: CoreCardRecord;
+  readonly subsystemId: string;
+  readonly filePath: string;
+  readonly matchedBy: 'nuid' | 'file_path' | 'sub_anchor' | 'symbol_exact';
+  readonly answerLabel: 'Lid-routed, Box-confirmed';
+}
+
+export interface CartridgeL0SearchResult {
+  readonly hits: readonly CartridgeL0SearchHit[];
+  readonly usedL0Index: boolean;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly truncatedCartridges: readonly string[];
+  readonly openedCartridges: readonly string[];
+}
+
+export function isTransientCartridgeBoxCard(
+  card: { readonly tags?: readonly string[]; readonly fields?: Record<string, unknown> } | null | undefined,
+): boolean {
+  return isDerivedCartridgeCard(card) && card?.fields?.derived_cartridge_lid !== true;
 }
 
 export interface OdinMcpSession {
@@ -182,7 +211,15 @@ export interface OdinMcpSession {
     options?: KvasirResolveOptions,
   ): KvasirResolutionResult;
   readCardBoxContent(card: CoreCardRecord, observer?: string, role?: ObserverRole): string;
-  extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null;
+  extractCardLid(
+    card: CoreCardRecord,
+    observer: string,
+    role: ObserverRole,
+    lidOptions?: {
+      readonly index?: EpistemicWorldIndex;
+      readonly candidateLinks?: readonly CoreLinkRecord[];
+    },
+  ): CognitiveNodeView | null;
   countVisibleTbds(observer: string, role: ObserverRole): number;
   persistVault(): void;
   reindexSemantics(): void;
@@ -220,6 +257,16 @@ export interface OdinMcpSession {
   getCartridgeShelf?(): SubsystemCartridgeShelf | null;
   getCartridgeLidsCount?(): number;
   getCartridgeHotCacheStats?(): CartridgeHotCacheStats;
+  searchCartridgeShelfL0?(
+    query: string,
+    observer: string,
+    role: ObserverRole,
+    options?: {
+      readonly maxHits?: number;
+      readonly exact?: boolean;
+      readonly queryTokens?: readonly string[];
+    },
+  ): CartridgeL0SearchResult;
   getMyceliumNetwork?(): MyceliumNetwork;
   getHelheimPager?(): HelheimPager;
   close(): void;
@@ -438,7 +485,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     nuidFallback: string,
     shadowEnabled: boolean,
   ): void {
-    if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c)) {
+    if (!c || c.deleted || c.nuid === ROOT_ANCHOR_NUID || isColdStorageCard(c) || isTransientCartridgeBoxCard(c)) {
       semanticIndex.remove(nuidFallback);
       return;
     }
@@ -514,6 +561,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         c.deleted ||
         c.nuid === ROOT_ANCHOR_NUID ||
         isColdStorageCard(c) ||
+        isTransientCartridgeBoxCard(c) ||
         (hasAnyRestrictedCard && isCardHeimdallBoundaryRestricted(world, c, epistemicIndex))
       ) {
         continue;
@@ -1275,7 +1323,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       fetchParentFile &&
       cartridgeShelf
     ) {
-      const parentRaw = cartridgeShelf.readCardFromSubsystem(subsystemId, resolvedParent, role);
+      const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
+      const parentRaw = cartridgeShelf.readCardFromSubsystem(subsystemId, resolvedParent, role, {
+        autoMount: keepReaderMounted,
+        releaseAfterRead: !keepReaderMounted,
+      });
       if (parentRaw) {
         pageInCartridgeCard(world, subsystemId, parentRaw, role, false, justPagedIn);
       } else {
@@ -1309,6 +1361,257 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return materialized;
   }
 
+  const L0_SEARCH_STOPWORDS = new Set<string>([
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'where', 'when',
+    'how', 'who', 'does', 'into', 'about', 'find', 'show', 'search', 'function',
+    'file', 'card', 'code', 'in', 'of', 'to', 'on', 'at', 'by', 'is', 'are',
+    'was', 'be', 'or', 'as', 'an', 'it', 'all', 'get', 'set',
+  ]);
+
+  function isEdgePunctChar(ch: number): boolean {
+    return (
+      ch === 40 || ch === 41 || // ( )
+      ch === 44 || ch === 59 || // , ;
+      ch === 63 || ch === 33 || // ? !
+      ch === 39 || ch === 34 || ch === 96 || // ' " `
+      ch === 91 || ch === 93 || // [ ]
+      ch === 123 || ch === 125 // { }
+    );
+  }
+
+  function cleanL0EdgePunct(raw: string): string {
+    let start = 0;
+    let end = raw.length;
+    while (start < end && isEdgePunctChar(raw.charCodeAt(start))) start += 1;
+    while (end > start && isEdgePunctChar(raw.charCodeAt(end - 1))) end -= 1;
+    return raw.slice(start, end);
+  }
+
+  function isIdentStart(ch: number): boolean {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95;
+  }
+
+  function isIdentPart(ch: number): boolean {
+    return isIdentStart(ch) || (ch >= 48 && ch <= 57);
+  }
+
+  function hasWhitespace(str: string): boolean {
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) return true;
+    }
+    return false;
+  }
+
+  function extractCartridgeL0SearchTerms(
+    rawQuery: string,
+    exact: boolean,
+    queryTokens?: readonly string[],
+  ): string[] {
+    const MAX_TERMS = 6;
+    let trimmed = String(rawQuery ?? '').trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      trimmed = trimmed.slice(1, -1).trim();
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushTerm = (term: string, checkStopword: boolean): void => {
+      if (out.length >= MAX_TERMS) return;
+      const t = term.trim();
+      if (!t) return;
+      if (checkStopword && (t.length < 2 || L0_SEARCH_STOPWORDS.has(toAsciiLowerKey(t)))) return;
+      if (seen.has(t)) return;
+      seen.add(t);
+      out.push(t);
+    };
+
+    const hasExplicitTokens = Array.isArray(queryTokens) && queryTokens.length > 0;
+    if (trimmed && !hasWhitespace(trimmed) && !hasExplicitTokens) {
+      pushTerm(trimmed, false);
+      const cleaned = cleanL0EdgePunct(trimmed);
+      if (cleaned && cleaned !== trimmed) pushTerm(cleaned, false);
+      return out;
+    }
+
+    if (trimmed) pushTerm(trimmed, false);
+    if (!exact) {
+      if (hasExplicitTokens) {
+        for (const qt of queryTokens!) {
+          const cleaned = cleanL0EdgePunct(String(qt ?? '').trim());
+          pushTerm(cleaned, true);
+          if (out.length >= MAX_TERMS) break;
+        }
+      }
+      if (trimmed && out.length < MAX_TERMS) {
+        // Whitespace-delimited chunks (preserving /, ., _, -, ::)
+        let i = 0;
+        while (i < trimmed.length && out.length < MAX_TERMS) {
+          while (i < trimmed.length) {
+            const ch = trimmed.charCodeAt(i);
+            if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+            i += 1;
+          }
+          const start = i;
+          while (i < trimmed.length) {
+            const ch = trimmed.charCodeAt(i);
+            if (ch === 32 || ch === 9 || ch === 10 || ch === 13) break;
+            i += 1;
+          }
+          if (i > start) {
+            const cleaned = cleanL0EdgePunct(trimmed.slice(start, i));
+            pushTerm(cleaned, true);
+          }
+        }
+      }
+      if (trimmed && out.length < MAX_TERMS) {
+        // Single-pass identifier token extraction
+        let i = 0;
+        while (i < trimmed.length && out.length < MAX_TERMS) {
+          if (!isIdentStart(trimmed.charCodeAt(i))) {
+            i += 1;
+            continue;
+          }
+          const start = i;
+          i += 1;
+          while (i < trimmed.length && isIdentPart(trimmed.charCodeAt(i))) i += 1;
+          pushTerm(trimmed.slice(start, i), true);
+        }
+      }
+    }
+    return out;
+  }
+
+  function searchCartridgeShelfL0(
+    query: string,
+    observer: string,
+    role: ObserverRole,
+    searchOptions?: {
+      readonly maxHits?: number;
+      readonly exact?: boolean;
+      readonly queryTokens?: readonly string[];
+    },
+  ): CartridgeL0SearchResult {
+    if (!cartridgeShelf || bulkIngestDepth > 0) {
+      return {
+        hits: [],
+        usedL0Index: false,
+        indexStatus: 'UNINDEXED',
+        truncatedCartridges: [],
+        openedCartridges: [],
+      };
+    }
+
+    const terms = extractCartridgeL0SearchTerms(
+      query,
+      Boolean(searchOptions?.exact),
+      searchOptions?.queryTokens,
+    );
+    if (terms.length === 0) {
+      return {
+        hits: [],
+        usedL0Index: false,
+        indexStatus: 'UNINDEXED',
+        truncatedCartridges: [],
+        openedCartridges: [],
+      };
+    }
+
+    const maxHits = Math.max(
+      1,
+      Math.min(searchOptions?.maxHits ?? 8, Math.max(1, maxHotCartridgeCards)),
+    );
+    const world = engine.store.getWorld('default');
+    const isLargeVault = world.cards.size >= LARGE_VAULT_CARD_THRESHOLD;
+    if (isLargeVault) {
+      cartridgeShelf.unmountAllReaders();
+    }
+    const ctx = { observer, role, actingForCreator: role === 'creator' };
+    const authorUnfiltered = isAuthorUnfilteredRole(ctx);
+    let lazyEpIdx: EpistemicWorldIndex | undefined;
+    const getEpIdx = (): EpistemicWorldIndex | undefined => {
+      if (authorUnfiltered) return undefined;
+      if (!lazyEpIdx) lazyEpIdx = buildEpistemicWorldIndex(world);
+      return lazyEpIdx;
+    };
+    const statusRank = (s: ShelfL0IndexStatus): number =>
+      s === 'TRUNCATED' ? 2 : s === 'INDEXED' ? 1 : 0;
+
+    let usedL0Index = false;
+    let indexStatus: ShelfL0IndexStatus = 'UNINDEXED';
+    const truncatedSet = new Set<string>();
+    const openedSet = new Set<string>();
+    const seenNuids = new Set<string>();
+    const justPagedIn = new Set<string>();
+    const hits: CartridgeL0SearchHit[] = [];
+
+    for (const term of terms) {
+      if (hits.length >= maxHits) break;
+      const shelfRes = cartridgeShelf.resolveRefInShelf(term, {
+        role,
+        autoMount: false,
+        releaseAfterRead: true,
+        maxCandidates: maxHits - hits.length,
+      });
+      if (shelfRes.usedL0Index) usedL0Index = true;
+      if (statusRank(shelfRes.indexStatus) > statusRank(indexStatus)) {
+        indexStatus = shelfRes.indexStatus;
+      }
+      for (const tc of shelfRes.truncatedCartridges) truncatedSet.add(tc);
+      for (const oc of shelfRes.openedCartridges) openedSet.add(oc);
+
+      for (const hit of shelfRes.hits) {
+        if (hits.length >= maxHits) break;
+        if (seenNuids.has(hit.nuid)) continue;
+        const existing = world.cards.get(hit.nuid);
+        if (existing && !isDerivedCartridgeCard(existing)) continue;
+        const materialized = pageInCartridgeCard(world, hit.subsystemId, hit.card, role, false, justPagedIn);
+        if (!materialized) continue;
+        const vis = filterCardForObserver(world, materialized, ctx, getEpIdx());
+        if (!vis) continue;
+        seenNuids.add(vis.nuid);
+        hits.push({
+          card: vis,
+          subsystemId: hit.subsystemId,
+          filePath: hit.filePath,
+          matchedBy: shelfRes.matchedBy === 'none' ? 'symbol_exact' : shelfRes.matchedBy,
+          answerLabel: 'Lid-routed, Box-confirmed',
+        });
+      }
+    }
+
+    if (justPagedIn.size > 0) {
+      evictHotCartridgeCardsIfNeeded(world, justPagedIn);
+    }
+    if (isLargeVault) {
+      cartridgeShelf.unmountAllReaders();
+    }
+
+    const trimmedQuery = String(query ?? '').trim();
+    const normQueryPath = normalizeRepoPath(trimmedQuery);
+    const isExactFullMatch = (h: CartridgeL0SearchHit): boolean =>
+      h.card.title === trimmedQuery ||
+      h.card.fields?.symbol_name === trimmedQuery ||
+      (normQueryPath.length > 0 && h.filePath === normQueryPath);
+
+    hits.sort((a, b) => {
+      const ea = isExactFullMatch(a) ? 0 : 1;
+      const eb = isExactFullMatch(b) ? 0 : 1;
+      return (
+        (ea - eb) ||
+        compareCodeUnit(a.card.nuid, b.card.nuid) ||
+        compareCodeUnit(a.subsystemId, b.subsystemId)
+      );
+    });
+
+    return {
+      hits,
+      usedL0Index,
+      indexStatus,
+      truncatedCartridges: Array.from(truncatedSet).sort(compareCodeUnit),
+      openedCartridges: Array.from(openedSet).sort(compareCodeUnit),
+    };
+  }
+
   function resolveVisibleCardRefDetailed(
     ref: string,
     observer: string,
@@ -1334,9 +1637,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
         cartridgeShelf &&
         bulkIngestDepth === 0
       ) {
+        const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
         const shelfCheck = cartridgeShelf.resolveRefInShelf(ref, {
           role,
-          autoMount: true,
+          autoMount: keepReaderMounted,
+          releaseAfterRead: !keepReaderMounted,
           maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
         });
         const missingHits = shelfCheck.hits.filter((h) => !world.cards.has(h.nuid));
@@ -1386,9 +1691,11 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       cartridgeShelf &&
       bulkIngestDepth === 0
     ) {
+      const keepReaderMounted = world.cards.size < LARGE_VAULT_CARD_THRESHOLD;
       const shelfRes = cartridgeShelf.resolveRefInShelf(ref, {
         role,
-        autoMount: true,
+        autoMount: keepReaderMounted,
+        releaseAfterRead: !keepReaderMounted,
         maxCandidates: Math.max(2, options?.maxCandidates ?? 8),
       });
       if (shelfRes.hits.length > 0) {
@@ -1471,13 +1778,26 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     return stripShadowBoxText(raw);
   }
 
-  function extractCardLid(card: CoreCardRecord, observer: string, role: ObserverRole): CognitiveNodeView | null {
+  function extractCardLid(
+    card: CoreCardRecord,
+    observer: string,
+    role: ObserverRole,
+    lidOptions?: {
+      readonly index?: EpistemicWorldIndex;
+      readonly candidateLinks?: readonly CoreLinkRecord[];
+    },
+  ): CognitiveNodeView | null {
     const world = engine.store.getWorld('default');
-    return projectCognitiveNodeForObserver(world, card.nuid, {
-      observer,
-      role,
-      actingForCreator: role === 'creator',
-    });
+    return projectCognitiveNodeForObserver(
+      world,
+      card.nuid,
+      {
+        observer,
+        role,
+        actingForCreator: role === 'creator',
+      },
+      lidOptions,
+    );
   }
 
   function countVisibleTbds(observer: string, role: ObserverRole): number {
@@ -1730,6 +2050,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
       maxOpenReaders: cartridgeShelf?.getMaxOpenReaders() ?? maxOpenCartridgeReaders,
       evictedCount: cartridgeEvictedCount,
     }),
+    searchCartridgeShelfL0,
     getMyceliumNetwork: () => myceliumNetwork,
     getHelheimPager: () => colanderPager,
     close() {

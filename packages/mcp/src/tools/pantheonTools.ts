@@ -15,6 +15,7 @@ import {
   applyDataJitsuShield,
   buildCanonicalTaskFields,
   buildDirectedGraphIndexFromCoreWorld,
+  buildEpistemicWorldIndex,
   buildEvidencePacket,
   buildOpCallGbnfGrammar,
   buildTaskHtnPlan,
@@ -40,6 +41,7 @@ import {
   extractClaimsFromPassages,
   filterCardForObserver,
   getDomainGeneralGapQuestion,
+  isAuthorUnfilteredRole,
   isCardHeimdallBoundaryRestricted,
   isLegacyTabletopQuestionText,
   isTaskCardRecord,
@@ -64,6 +66,7 @@ import {
   type CoreLinkRecord,
   type CoreNodeBoundary,
   type CoreWorldState,
+  type EpistemicWorldIndex,
   type LoreContextEdge,
   type LoreContextNode,
   type LoreMemoryReference,
@@ -121,6 +124,7 @@ import {
   getCardSummary,
   getDefaultTemplateIdSafe,
   inferCardSigSafe,
+  isTransientCartridgeBoxCard,
   normalizeMcpAxis,
   getWorldAdjacencyEpoch,
   normalizeMcpDirection,
@@ -300,12 +304,77 @@ export function getWorldAdjacencyIndex(world: CoreWorldState) {
   return built;
 }
 
+export interface WorldAdjacencySlice {
+  out: Map<string, CoreLinkRecord[]>;
+  inc: Map<string, CoreLinkRecord[]>;
+  childrenByParent: Map<string, string[]>;
+}
+
+/**
+ * Returns adjacency slices for `targetNuids` without building or pinning a full
+ * world adjacency cache on large workspaces (>= 2,000 cards).
+ */
+export function getAdjacencyForBatch(
+  world: CoreWorldState,
+  targetNuids: ReadonlySet<string>,
+): WorldAdjacencySlice {
+  const epoch = getWorldAdjacencyEpoch(world);
+  const cached = adjacencyCache.get(world);
+  if (
+    cached &&
+    cached.epoch === epoch &&
+    cached.linkCount === world.links.length &&
+    cached.cardCount === world.cards.size &&
+    cached.changeCount === world.changes.length
+  ) {
+    return cached;
+  }
+  if (world.cards.size < 2_000) {
+    return getWorldAdjacencyIndex(world);
+  }
+  const out = new Map<string, CoreLinkRecord[]>();
+  const inc = new Map<string, CoreLinkRecord[]>();
+  const childrenByParent = new Map<string, string[]>();
+  if (targetNuids.size === 0) {
+    return { out, inc, childrenByParent };
+  }
+  for (const l of world.links) {
+    if (targetNuids.has(l.sourceNuid)) {
+      let oList = out.get(l.sourceNuid);
+      if (!oList) {
+        oList = [];
+        out.set(l.sourceNuid, oList);
+      }
+      oList.push(l);
+    }
+    if (targetNuids.has(l.targetNuid)) {
+      let iList = inc.get(l.targetNuid);
+      if (!iList) {
+        iList = [];
+        inc.set(l.targetNuid, iList);
+      }
+      iList.push(l);
+    }
+  }
+  for (const c of world.cards.values()) {
+    if (!c || c.deleted || !c.parentPlaceNuid || !targetNuids.has(c.parentPlaceNuid)) continue;
+    let pList = childrenByParent.get(c.parentPlaceNuid);
+    if (!pList) {
+      pList = [];
+      childrenByParent.set(c.parentPlaceNuid, pList);
+    }
+    pList.push(c.nuid);
+  }
+  return { out, inc, childrenByParent };
+}
+
 function getVisibleCardCached(
   world: CoreWorldState,
   nuid: string,
   observer: string,
   role: ObserverRole,
   cache: Map<string, CoreCardRecord | null>,
+  epIdx?: EpistemicWorldIndex,
 ): CoreCardRecord | null {
   if (cache.has(nuid)) return cache.get(nuid) ?? null;
   const raw = world.cards.get(nuid);
@@ -313,7 +382,12 @@ function getVisibleCardCached(
     cache.set(nuid, null);
     return null;
   }
-  const vis = filterCardForObserver(world, raw, { observer, role, actingForCreator: role === 'creator' });
+  const vis = filterCardForObserver(
+    world,
+    raw,
+    { observer, role, actingForCreator: role === 'creator' },
+    epIdx,
+  );
   cache.set(nuid, vis);
   return vis;
 }
@@ -476,19 +550,51 @@ function formatLidSummaryLine(
   card: CoreCardRecord,
   observer: string,
   role: ObserverRole,
+  shared?: {
+    adj?: WorldAdjacencySlice;
+    visCache?: Map<string, CoreCardRecord | null>;
+    epIdx?: EpistemicWorldIndex;
+  },
 ): {
   line: string;
   lid: Record<string, unknown>;
 } | null {
   const world = session.getWorld();
-  const adj = getWorldAdjacencyIndex(world);
-  const visCache = new Map<string, CoreCardRecord | null>();
-  const lidView = session.extractCardLid(card, observer, role);
-  if (!lidView) return null;
-  const edges: string[] = [];
-
+  const adj = shared?.adj ?? getAdjacencyForBatch(world, new Set([card.nuid]));
+  const visCache = shared?.visCache ?? new Map<string, CoreCardRecord | null>();
+  const obsCtx = { observer, role, actingForCreator: role === 'creator' };
+  const epIdx =
+    shared?.epIdx ??
+    (isAuthorUnfilteredRole(obsCtx) ? undefined : buildEpistemicWorldIndex(world));
   const outLinks = adj.out.get(card.nuid) ?? [];
   const incLinks = adj.inc.get(card.nuid) ?? [];
+  let candidateLinks: CoreLinkRecord[];
+  if (outLinks.length === 0) {
+    candidateLinks = incLinks;
+  } else if (incLinks.length === 0) {
+    candidateLinks = outLinks;
+  } else {
+    const seenLinkIds = new Set<string>();
+    candidateLinks = [];
+    for (const l of outLinks) {
+      if (!seenLinkIds.has(l.id)) {
+        seenLinkIds.add(l.id);
+        candidateLinks.push(l);
+      }
+    }
+    for (const l of incLinks) {
+      if (!seenLinkIds.has(l.id)) {
+        seenLinkIds.add(l.id);
+        candidateLinks.push(l);
+      }
+    }
+  }
+  const lidView = session.extractCardLid(card, observer, role, {
+    index: epIdx,
+    candidateLinks,
+  });
+  if (!lidView) return null;
+  const edges: string[] = [];
   const allowedNeighborRefs = new Set<string>();
   for (const e of lidView.topology.lateralEdges) allowedNeighborRefs.add(e.targetNuid);
   for (const list of Object.values(lidView.topology.childrenByAxis)) {
@@ -507,7 +613,7 @@ function formatLidSummaryLine(
 
   for (const l of outLinks) {
     if (!canEmitEdgeTo(l.targetNuid, l.isSecret)) continue;
-    const tgt = getVisibleCardCached(world, l.targetNuid, observer, role, visCache);
+    const tgt = getVisibleCardCached(world, l.targetNuid, observer, role, visCache, epIdx);
     if (tgt) {
       totalVisibleEdges += 1;
       if (edges.length < 8) {
@@ -517,7 +623,7 @@ function formatLidSummaryLine(
   }
   for (const l of incLinks) {
     if (!canEmitEdgeTo(l.sourceNuid, l.isSecret)) continue;
-    const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache);
+    const src = getVisibleCardCached(world, l.sourceNuid, observer, role, visCache, epIdx);
     if (src) {
       totalVisibleEdges += 1;
       if (edges.length < 8) {
@@ -540,7 +646,7 @@ function formatLidSummaryLine(
       const visibleNewChildren: CoreCardRecord[] = [];
       for (const childNuid of childNuids) {
         if (spatialSet.has(childNuid)) continue;
-        const childCard = getVisibleCardCached(world, childNuid, observer, role, visCache);
+        const childCard = getVisibleCardCached(world, childNuid, observer, role, visCache, epIdx);
         if (!childCard) continue;
         spatialSet.add(childNuid);
         visibleNewChildren.push(childCard);
@@ -565,6 +671,22 @@ function formatLidSummaryLine(
     }
   }
 
+  const fieldsObj =
+    !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
+      ? (card.fields as Record<string, unknown>)
+      : undefined;
+  const answerLabel =
+    typeof fieldsObj?.cartridge_answer_label === 'string'
+      ? fieldsObj.cartridge_answer_label
+      : undefined;
+  const cartridgeSubsystemId =
+    typeof fieldsObj?.cartridge_subsystem_id === 'string'
+      ? fieldsObj.cartridge_subsystem_id
+      : undefined;
+  const cartridgeBadge = answerLabel
+    ? ` [${answerLabel}${cartridgeSubsystemId ? ` | cartridge:${cartridgeSubsystemId}` : ''}]`
+    : '';
+
   const catLabel = getCardCategoryLabel(card);
   const summary = isSealedToNonCreator
     ? String(lidView.boundary.summaryDigest ?? '').trim()
@@ -572,15 +694,11 @@ function formatLidSummaryLine(
   const summaryDisplay = summary.length > 240 ? `${summary.slice(0, 239)}…` : summary;
   const overflowSuffix = totalVisibleEdges > edges.length ? ` (+${totalVisibleEdges - edges.length} more)` : '';
   const line = [
-    `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}`,
+    `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}${cartridgeBadge}`,
     ...(summaryDisplay ? [`  summary: ${summaryDisplay}`] : []),
     ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}${overflowSuffix}`] : []),
   ].join('\n');
 
-  const fieldsObj =
-    !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
-      ? (card.fields as Record<string, unknown>)
-      : undefined;
   let ports =
     fieldsObj?.ports && typeof fieldsObj.ports === 'object' ? fieldsObj.ports : undefined;
   let folders: readonly unknown[] | undefined = Array.isArray(fieldsObj?.folders)
@@ -605,15 +723,6 @@ function formatLidSummaryLine(
       folders = hdr.folders;
     }
   }
-
-  const answerLabel =
-    typeof fieldsObj?.cartridge_answer_label === 'string'
-      ? fieldsObj.cartridge_answer_label
-      : undefined;
-  const cartridgeSubsystemId =
-    typeof fieldsObj?.cartridge_subsystem_id === 'string'
-      ? fieldsObj.cartridge_subsystem_id
-      : undefined;
 
   return {
     line,
@@ -1493,6 +1602,28 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
           }
         }
+        // Keep search independent of hot-cache history: drop transient Box copies before merging deterministic L0 hits.
+        rawHits = rawHits.filter((c) => !isTransientCartridgeBoxCard(c));
+        let cartSearch: ReturnType<NonNullable<OdinMcpSession['searchCartridgeShelfL0']>> | undefined;
+        let cartridgeHitsCount = 0;
+        const cartridgeSubsystemSet = new Set<string>();
+        if (q && session.searchCartridgeShelfL0) {
+          cartSearch = session.searchCartridgeShelfL0(q, eff.observer, eff.role, {
+            maxHits: Math.min(limit, 8),
+            exact: Boolean(args.exact),
+          });
+          if (cartSearch.hits.length > 0) {
+            const seenNuids = new Set(rawHits.map((c) => c.nuid));
+            for (const ch of cartSearch.hits) {
+              if (seenNuids.has(ch.card.nuid)) continue;
+              seenNuids.add(ch.card.nuid);
+              rawHits.push(ch.card);
+              cartridgeHitsCount += 1;
+              cartridgeSubsystemSet.add(ch.subsystemId);
+            }
+          }
+        }
+        const cartridgeSubsystems = Array.from(cartridgeSubsystemSet).sort(compareCodeUnit);
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
         let hybridTopHits: Array<{
           id: string;
@@ -1563,12 +1694,22 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               .map((entry) => entry.card)
           : rawHits;
         const hits = allHits.slice(0, limit);
+        const searchWorld = session.getWorld();
+        const searchShared =
+          hits.length > 0
+            ? {
+                adj: getAdjacencyForBatch(searchWorld, new Set(hits.map((c) => c.nuid))),
+                visCache: new Map<string, CoreCardRecord | null>(),
+                epIdx: isAuthorUnfilteredRole(eff)
+                  ? undefined
+                  : buildEpistemicWorldIndex(searchWorld),
+              }
+            : undefined;
         const lids = hits
-          .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role))
+          .map((c) => formatLidSummaryLine(session, c, eff.observer, eff.role, searchShared))
           .filter((x): x is { line: string; lid: Record<string, unknown> } => x !== null);
         const quoted = q.length >= 2 && q.startsWith('"') && q.endsWith('"');
         const how = args.exact || quoted ? 'exact phrase' : 'meaningful words, ranked';
-        const searchWorld = session.getWorld();
         const searchRevision =
           (Number.isInteger(searchWorld.tick) && searchWorld.tick >= 0 ? searchWorld.tick : 0) +
           (Array.isArray(searchWorld.changes) ? searchWorld.changes.length : 0);
@@ -1579,12 +1720,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const lid = entry.lid;
           const rawSummary = typeof lid.summary === 'string' ? lid.summary.trim() : '';
           const shortSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 99)}…` : rawSummary;
+          const answerLabel = typeof lid.answerLabel === 'string' ? lid.answerLabel : '';
+          const cartridgeSubsystemId = typeof lid.cartridgeSubsystemId === 'string' ? lid.cartridgeSubsystemId : '';
           return {
             nuid: String(lid.nuid ?? ''),
             title: String(lid.title ?? ''),
             sig: String(lid.sig ?? ''),
             boundary: String(lid.boundaryState ?? 'open'),
             ...(shortSummary ? { summary: shortSummary } : {}),
+            ...(answerLabel ? { answerLabel } : {}),
+            ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
           };
         });
         const searchPkt = serializeMcpContextPacket({
@@ -1628,6 +1773,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           lids: lids.map((l) => l.lid),
           ...(hybridTopHits ? { hybridTopHits } : {}),
           ...(demandPagedCount > 0 ? { demandPagedCount } : {}),
+          ...(cartridgeHitsCount > 0 ? { cartridgeHitsCount, cartridgeSubsystems } : {}),
+          ...(cartSearch && cartSearch.truncatedCartridges.length > 0
+            ? { truncatedCartridges: cartSearch.truncatedCartridges }
+            : {}),
           tokensIn: searchPkt.tokensIn,
           tokensOut: searchPkt.tokensOut,
           estimatedTokens: searchPkt.estimatedTokens,
@@ -4316,18 +4465,40 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
       }
 
       if (args.action === 'semantic_search') {
-        session.ensureSemanticIndexFresh?.();
         const q = String(args.query ?? '').trim();
         const topK = args.topK ?? 8;
         const qLow = q.toLowerCase();
         const qTokens = qLow.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+        const obsCtx = {
+          observer: eff.observer,
+          role: eff.role,
+          actingForCreator: eff.actingForCreator,
+        };
+        const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
+        let lazyEpIdx: EpistemicWorldIndex | undefined;
+        const getEpIdx = (): EpistemicWorldIndex | undefined => {
+          if (authorUnfiltered) return undefined;
+          if (!lazyEpIdx) lazyEpIdx = buildEpistemicWorldIndex(world);
+          return lazyEpIdx;
+        };
+
+        // 1. Run bounded L0 cartridge shelf routing BEFORE ensureSemanticIndexFresh() so its
+        // transient ROM read does not stack on top of GeriFrekiIndex's peak allocation.
+        const cartSearchHits =
+          q && session.searchCartridgeShelfL0
+            ? session.searchCartridgeShelfL0(q, eff.observer, eff.role, {
+                maxHits: Math.min(topK, 8),
+              }).hits
+            : [];
+
+        session.ensureSemanticIndexFresh?.();
         const byNuid = new Map<string, { scoreMilli: number; card: CoreCardRecord }>();
 
-        // 1. Direct visible card title/alias boost so exact & substring title matches always rank accurately
+        // 2. Direct visible card title/alias boost so exact & substring title matches always rank accurately
         if (qLow) {
           const allCards = world.cards;
           for (const raw of allCards.values()) {
-            if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID) continue;
+            if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID || isTransientCartridgeBoxCard(raw)) continue;
             const titleLow = raw.title.trim().toLowerCase();
             let titleScore = 0;
             if (titleLow === qLow) {
@@ -4343,16 +4514,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               }
             }
             if (titleScore > 0) {
-              const vis = filterCardForObserver(world, raw, { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator });
+              const vis = filterCardForObserver(world, raw, obsCtx, getEpIdx());
               if (vis) byNuid.set(vis.nuid, { scoreMilli: titleScore, card: vis });
             }
           }
         }
 
-        // 2. Quantized Int8 semantic index hits
+        // 3. Quantized Int8 semantic index hits (direct Map lookup + shared epIdx, zero Kvasir scans)
         const rawHits = session.getGeriFrekiIndex().search(q, topK * 2);
         for (const h of rawHits) {
-          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
+          const raw = world.cards.get(h.nuid);
+          if (!raw || raw.deleted || isTransientCartridgeBoxCard(raw)) continue;
+          const c = filterCardForObserver(world, raw, obsCtx, getEpIdx());
           if (!c) continue;
           const prev = byNuid.get(c.nuid);
           if (!prev || h.scoreMilli > prev.scoreMilli) {
@@ -4360,13 +4533,39 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
         }
 
+        // 4. Merge deterministic L0 cartridge hits (never writes cartridge Box cards into GeriFrekiIndex)
+        let cartridgeHitsCount = 0;
+        if (cartSearchHits.length > 0) {
+          const qNormPath = q.replace(/\\/g, '/').replace(/^\.\//, '');
+          for (const ch of cartSearchHits) {
+            const exactCart =
+              ch.card.title === q ||
+              ch.card.fields?.symbol_name === q ||
+              (qNormPath.length > 0 && ch.filePath === qNormPath);
+            const scoreMilli = exactCart ? 980 : 860;
+            const prev = byNuid.get(ch.card.nuid);
+            if (!prev || scoreMilli > prev.scoreMilli) {
+              byNuid.set(ch.card.nuid, { scoreMilli, card: ch.card });
+              if (!prev) cartridgeHitsCount += 1;
+            }
+          }
+        }
+
         const merged = Array.from(byNuid.values())
           .sort((a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.card.title, b.card.title) || compareCodeUnit(a.card.nuid, b.card.nuid))
           .slice(0, topK);
 
+        const semShared =
+          merged.length > 0
+            ? {
+                adj: getAdjacencyForBatch(world, new Set(merged.map((m) => m.card.nuid))),
+                visCache: new Map<string, CoreCardRecord | null>(),
+                epIdx: getEpIdx(),
+              }
+            : undefined;
         const visibleHits = merged
           .map((m) => {
-            const fl = formatLidSummaryLine(session, m.card, eff.observer, eff.role);
+            const fl = formatLidSummaryLine(session, m.card, eff.observer, eff.role, semShared);
             if (!fl) return null;
             return { scoreMilli: m.scoreMilli, ...fl };
           })
@@ -4379,7 +4578,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           {
             ok: true,
             action: 'semantic_search',
-            hits: visibleHits.map((h) => ({ scoreMilli: h.scoreMilli, lid: h.lid })),
+            ...(cartridgeHitsCount > 0 ? { cartridgeHitsCount } : {}),
+            hits: visibleHits.map((h) => {
+              const answerLabel = typeof h.lid.answerLabel === 'string' ? h.lid.answerLabel : '';
+              const cartridgeSubsystemId =
+                typeof h.lid.cartridgeSubsystemId === 'string' ? h.lid.cartridgeSubsystemId : '';
+              return {
+                scoreMilli: h.scoreMilli,
+                lid: h.lid,
+                ...(answerLabel ? { answerLabel } : {}),
+                ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
+              };
+            }),
           },
         );
       }

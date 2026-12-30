@@ -8,7 +8,9 @@ import {
   diffuseChannel,
   filterCardForObserver,
   huginnNavigator,
+  isAuthorUnfilteredRole,
   isColdStorageCard,
+  isShadowTemplate,
   nextBestClue,
   seedChannel,
   type BlindClueProbe,
@@ -17,10 +19,15 @@ import {
   type CoreWorldState,
   type CsrGraph,
   type DStarLitePlanner,
+  type EpistemicWorldIndex,
   type HuginnPathEdge,
   type HuginnPathNode,
   type ReadObserverContext,
 } from '@workspace/core';
+import {
+  isDerivedCartridgeCard,
+  type SubsystemCartridgeShelf,
+} from '@workspace/core-store-json';
 import {
   isKvasirRefAmbiguous,
   kvasirResolveCardRef,
@@ -173,6 +180,8 @@ export interface BreakerPlanSuccess {
     readonly title: string;
     readonly filePath?: string;
     readonly matchedBy: string;
+    readonly cartridgeSubsystemId?: string;
+    readonly answerLabel?: string;
   }[];
   readonly coverage: BreakerCoverage;
   readonly hubThresholdPct: number;
@@ -216,6 +225,8 @@ export interface PlanBreakerBoardOptions {
   readonly limit?: number;
   readonly routeCache?: GjallarhornRouteCache;
   readonly edgeUpdates?: readonly GjallarhornEdgeUpdate[];
+  readonly cartridgeShelf?: SubsystemCartridgeShelf | null;
+  readonly epistemicIndex?: EpistemicWorldIndex;
 }
 
 export interface FormatBreakerReceiptInput {
@@ -388,21 +399,72 @@ interface VisibleGraph {
   readonly barrelDirectCircuitsByNuid: Map<string, Set<string>>;
 }
 
+function isTransientCartridgeBoxCard(
+  card: { readonly tags?: readonly string[]; readonly fields?: Record<string, unknown> } | null | undefined,
+): boolean {
+  return isDerivedCartridgeCard(card) && card?.fields?.derived_cartridge_lid !== true;
+}
+
+function isCardHeimdallVisibleForBreaker(
+  world: CoreWorldState,
+  card: CoreCardRecord,
+  obsCtx: ReadObserverContext,
+  epIdx: EpistemicWorldIndex | undefined,
+): boolean {
+  if (obsCtx.role === 'creator') return true;
+  if (isColdStorageCard(card)) return false;
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  if (
+    bState === 'sealed' ||
+    bState === 'isolated' ||
+    clearance === 'author-only' ||
+    clearance === 'hidden'
+  ) {
+    return false;
+  }
+  return Boolean(filterCardForObserver(world, card, obsCtx, epIdx));
+}
+
+interface BuildVisibleGraphOptions {
+  readonly epIdx?: EpistemicWorldIndex;
+  readonly needCsr?: boolean;
+  readonly needTriageAdj?: boolean;
+}
+
 function buildVisibleBreakerGraph(
   world: CoreWorldState,
   obsCtx: ReadObserverContext,
   manifest?: BreakerManifest,
+  buildOptions: BuildVisibleGraphOptions = {},
 ): VisibleGraph {
-  const epIdx = buildEpistemicWorldIndex(world);
+  const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
+  const epIdx = authorUnfiltered
+    ? undefined
+    : (buildOptions.epIdx ?? buildEpistemicWorldIndex(world));
+  const needCsr = buildOptions.needCsr !== false;
+  const needTriageAdj = buildOptions.needTriageAdj !== false;
+  const shadowAllowed = world.settings.shadowEnabled;
   const includeCold = obsCtx.role === 'creator';
   const cardsByNuid = new Map<string, CoreCardRecord>();
   const modByPath = new Map<string, CoreCardRecord>();
   const testPathsFromSymbols = new Set<string>();
 
   for (const raw of world.cards.values()) {
-    if (!raw || raw.deleted) continue;
+    if (!raw || raw.deleted || isDerivedCartridgeCard(raw)) continue;
     if (!includeCold && isColdStorageCard(raw)) continue;
-    const vis = filterCardForObserver(world, raw, obsCtx, epIdx);
+    let vis: CoreCardRecord | null;
+    if (authorUnfiltered) {
+      if (
+        !shadowAllowed &&
+        (String(raw.sig ?? '').toUpperCase() === 'SEX' || isShadowTemplate(raw.templateId ?? ''))
+      ) {
+        continue;
+      }
+      vis = raw;
+    } else {
+      vis = filterCardForObserver(world, raw, obsCtx, epIdx);
+    }
     if (!vis || isHubAnchorCard(vis)) continue;
     cardsByNuid.set(vis.nuid, vis);
     const fp = readCardFilePath(vis);
@@ -448,11 +510,15 @@ function buildVisibleBreakerGraph(
   const importAdj = new Map<string, string[]>();
   const callAdj = new Map<string, string[]>();
   const barrelViaReverseAdj = new Map<string, string[]>();
-  const nodeIds = Array.from(cardsByNuid.keys()).sort(compareCodeUnit);
+  const nodeIds = needCsr ? Array.from(cardsByNuid.keys()).sort(compareCodeUnit) : [];
   const nodeToId = new Map<string, number>();
-  for (let i = 0; i < nodeIds.length; i += 1) nodeToId.set(nodeIds[i], i);
+  if (needCsr) {
+    for (let i = 0; i < nodeIds.length; i += 1) nodeToId.set(nodeIds[i], i);
+  }
 
-  const dirEdges: Array<[number, number, number]> = [];
+  const edgeU: number[] = [];
+  const edgeV: number[] = [];
+  const edgeW: number[] = [];
   const pushAdj = (map: Map<string, string[]>, from: string, to: string): void => {
     let list = map.get(from);
     if (!list) {
@@ -462,80 +528,116 @@ function buildVisibleBreakerGraph(
     list.push(to);
   };
 
+  const shouldScanLinks = testModCards.length > 0 || needCsr || needTriageAdj;
+
   // Connect symbols to their owning MOD card so symbol edits always propagate cleanly.
-  for (const [nuid, mod] of owningModByNuid.entries()) {
-    if (nuid === mod.nuid) continue;
-    const u = nodeToId.get(nuid);
-    const v = nodeToId.get(mod.nuid);
-    if (u === undefined || v === undefined) continue;
-    pushAdj(forwardAdj, nuid, mod.nuid);
-    pushAdj(reverseAdj, mod.nuid, nuid);
-    dirEdges.push([u, v, 1000]);
-    dirEdges.push([v, u, 1000]);
-  }
-
-  for (const link of world.links) {
-    if (link.isSecret && obsCtx.role !== 'creator') continue;
-    if (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of') continue;
-    if (!cardsByNuid.has(link.sourceNuid) || !cardsByNuid.has(link.targetNuid)) continue;
-    if (link.relationshipType === 'barrel_via') {
-      pushAdj(barrelViaReverseAdj, link.targetNuid, link.sourceNuid);
-      continue;
-    }
-    const u = nodeToId.get(link.sourceNuid);
-    const v = nodeToId.get(link.targetNuid);
-    if (u === undefined || v === undefined) continue;
-
-    pushAdj(forwardAdj, link.sourceNuid, link.targetNuid);
-    pushAdj(reverseAdj, link.targetNuid, link.sourceNuid);
-    if (link.direction === 'bidirectional') {
-      pushAdj(forwardAdj, link.targetNuid, link.sourceNuid);
-      pushAdj(reverseAdj, link.sourceNuid, link.targetNuid);
-    }
-    if (
-      link.relationshipType === 'imports' ||
-      link.relationshipType === 'depends_on' ||
-      link.relationshipType === 'reexports'
-    ) {
-      pushAdj(importAdj, link.sourceNuid, link.targetNuid);
-    } else if (link.relationshipType === 'calls' || link.relationshipType === 'tests') {
-      pushAdj(callAdj, link.sourceNuid, link.targetNuid);
-    }
-
-    // Strictly impact-directed CSR: provider (target) -> consumer (source).
-    if (link.relationshipType === 'exports' || link.relationshipType === 'defines') {
-      dirEdges.push([u, v, 1000]);
-      continue;
-    }
-    const fwdWeight = link.relationshipType === 'calls' ? 600 : 400;
-    const revWeight = link.relationshipType === 'calls' ? 1000 : 500;
-    dirEdges.push([v, u, revWeight]);
-    if (link.direction === 'bidirectional') {
-      dirEdges.push([u, v, fwdWeight]);
+  if (needCsr || needTriageAdj) {
+    for (const [nuid, mod] of owningModByNuid.entries()) {
+      if (nuid === mod.nuid) continue;
+      if (needTriageAdj) {
+        pushAdj(forwardAdj, nuid, mod.nuid);
+        pushAdj(reverseAdj, mod.nuid, nuid);
+      }
+      if (needCsr) {
+        const u = nodeToId.get(nuid);
+        const v = nodeToId.get(mod.nuid);
+        if (u !== undefined && v !== undefined) {
+          edgeU.push(u, v);
+          edgeV.push(v, u);
+          edgeW.push(1000, 1000);
+        }
+      }
     }
   }
 
-  const n = nodeIds.length;
-  const rowOffsets = new Int32Array(n + 1);
-  for (const [u] of dirEdges) rowOffsets[u + 1] += 1;
-  for (let i = 1; i <= n; i += 1) rowOffsets[i] += rowOffsets[i - 1];
-  const colIndices = new Int32Array(dirEdges.length);
-  const edgeWeightsMilli = new Int32Array(dirEdges.length);
-  const writePos = new Int32Array(rowOffsets);
-  for (const [u, v, w] of dirEdges) {
-    const p = writePos[u]++;
-    colIndices[p] = v;
-    edgeWeightsMilli[p] = w;
+  if (shouldScanLinks) {
+    for (const link of world.links) {
+      if (link.isSecret && obsCtx.role !== 'creator') continue;
+      if (link.relationshipType === 'mentioned_in' || link.relationshipType === 'part_of') continue;
+      if (!cardsByNuid.has(link.sourceNuid) || !cardsByNuid.has(link.targetNuid)) continue;
+      if (link.relationshipType === 'barrel_via') {
+        pushAdj(barrelViaReverseAdj, link.targetNuid, link.sourceNuid);
+        continue;
+      }
+
+      if (needTriageAdj) {
+        pushAdj(forwardAdj, link.sourceNuid, link.targetNuid);
+        pushAdj(reverseAdj, link.targetNuid, link.sourceNuid);
+        if (link.direction === 'bidirectional') {
+          pushAdj(forwardAdj, link.targetNuid, link.sourceNuid);
+          pushAdj(reverseAdj, link.sourceNuid, link.targetNuid);
+        }
+      }
+      if (
+        link.relationshipType === 'imports' ||
+        link.relationshipType === 'depends_on' ||
+        link.relationshipType === 'reexports'
+      ) {
+        pushAdj(importAdj, link.sourceNuid, link.targetNuid);
+      } else if (link.relationshipType === 'calls' || link.relationshipType === 'tests') {
+        pushAdj(callAdj, link.sourceNuid, link.targetNuid);
+      }
+
+      // Strictly impact-directed CSR: provider (target) -> consumer (source).
+      if (needCsr) {
+        const u = nodeToId.get(link.sourceNuid);
+        const v = nodeToId.get(link.targetNuid);
+        if (u === undefined || v === undefined) continue;
+        if (link.relationshipType === 'exports' || link.relationshipType === 'defines') {
+          edgeU.push(u);
+          edgeV.push(v);
+          edgeW.push(1000);
+          continue;
+        }
+        const fwdWeight = link.relationshipType === 'calls' ? 600 : 400;
+        const revWeight = link.relationshipType === 'calls' ? 1000 : 500;
+        edgeU.push(v);
+        edgeV.push(u);
+        edgeW.push(revWeight);
+        if (link.direction === 'bidirectional') {
+          edgeU.push(u);
+          edgeV.push(v);
+          edgeW.push(fwdWeight);
+        }
+      }
+    }
   }
-  const csr: CsrGraph = {
-    nodeCount: n,
-    edgeCount: dirEdges.length,
-    rowOffsets,
-    colIndices,
-    edgeWeightsMilli,
-    idToNode: nodeIds,
-    nodeToId,
-  };
+
+  let csr: CsrGraph;
+  if (needCsr) {
+    const n = nodeIds.length;
+    const edgeCount = edgeU.length;
+    const rowOffsets = new Int32Array(n + 1);
+    for (let i = 0; i < edgeCount; i += 1) rowOffsets[edgeU[i] + 1] += 1;
+    for (let i = 1; i <= n; i += 1) rowOffsets[i] += rowOffsets[i - 1];
+    const colIndices = new Int32Array(edgeCount);
+    const edgeWeightsMilli = new Int32Array(edgeCount);
+    const writePos = new Int32Array(rowOffsets);
+    for (let i = 0; i < edgeCount; i += 1) {
+      const p = writePos[edgeU[i]]++;
+      colIndices[p] = edgeV[i];
+      edgeWeightsMilli[p] = edgeW[i];
+    }
+    csr = {
+      nodeCount: n,
+      edgeCount,
+      rowOffsets,
+      colIndices,
+      edgeWeightsMilli,
+      idToNode: nodeIds,
+      nodeToId,
+    };
+  } else {
+    csr = {
+      nodeCount: 0,
+      edgeCount: 0,
+      rowOffsets: new Int32Array(1),
+      colIndices: new Int32Array(0),
+      edgeWeightsMilli: new Int32Array(0),
+      idToNode: [],
+      nodeToId,
+    };
+  }
 
   // Group visible test files into deterministic circuits.
   const manifestMatcher = buildManifestMatcher(manifest);
@@ -671,11 +773,14 @@ function triageFromGraph(
   graph: VisibleGraph,
   failingSymbols: readonly string[],
   limit = 3,
+  precomputedEpIdx?: EpistemicWorldIndex,
 ): BreakerTriageSuggestion[] {
   if (failingSymbols.length === 0) return [];
   const resolved: CoreCardRecord[] = [];
   const seen = new Set<string>();
-  const epIdx = buildEpistemicWorldIndex(world);
+  const epIdx = isAuthorUnfilteredRole(obsCtx)
+    ? undefined
+    : (precomputedEpIdx ?? buildEpistemicWorldIndex(world));
 
   for (const sym of failingSymbols) {
     const res = kvasirResolveCardRef(world, sym, obsCtx, { epistemicIndex: epIdx });
@@ -850,7 +955,163 @@ export function soundGjallarhornPlan(
     1,
     Math.min(100, options.hubThresholdPct ?? options.manifest?.hubThresholdPct ?? DEFAULT_HUB_THRESHOLD_PCT),
   );
-  const graph = buildVisibleBreakerGraph(world, obsCtx, options.manifest);
+  const authorUnfiltered = isAuthorUnfilteredRole(obsCtx);
+  let cachedEpIdx: EpistemicWorldIndex | undefined = options.epistemicIndex;
+  const getEpIdx = (): EpistemicWorldIndex | undefined => {
+    if (authorUnfiltered) return undefined;
+    if (!cachedEpIdx) cachedEpIdx = buildEpistemicWorldIndex(world);
+    return cachedEpIdx;
+  };
+  if (options.cartridgeShelf && world.cards.size >= 5_000) {
+    options.cartridgeShelf.unmountAllReaders?.();
+  }
+
+  const reasons = new Set<string>();
+  const selectedCircuitIds = new Set<string>();
+  const impactedFileSet = new Set<string>();
+  const resolvedInputs: Array<{
+    input: string;
+    nuid: string;
+    title: string;
+    filePath?: string;
+    matchedBy: string;
+    cartridgeSubsystemId?: string;
+    answerLabel?: string;
+  }> = [];
+  const liveTargets: Array<{
+    rawRef: string;
+    card: CoreCardRecord;
+    matchedBy: string;
+  }> = [];
+
+  const rawChanged = (options.changedPaths ?? [])
+    .map((s) => String(s ?? '').trim())
+    .filter(Boolean);
+
+  // Resolve changedPaths BEFORE allocating the full breaker graph / CSR / Huginn structures.
+  for (const rawRef of rawChanged) {
+    if (isMainBusConfigPath(rawRef)) {
+      reasons.add(`CONFIG_FILE:${normalizeRepoPath(rawRef)}`);
+      continue;
+    }
+
+    const epIdx = getEpIdx();
+    const res = kvasirResolveCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
+    let liveCard: CoreCardRecord | undefined;
+    let liveMatchedBy = '';
+    if (isKvasirRefAmbiguous(res)) {
+      const liveCandidates = res.candidates.filter(
+        (cand) => !isTransientCartridgeBoxCard(world.cards.get(cand.nuid)),
+      );
+      if (liveCandidates.length >= 2) {
+        return {
+          ok: false,
+          error: 'ambiguous_ref',
+          ref: rawRef,
+          candidates: liveCandidates,
+        };
+      }
+      if (liveCandidates.length === 1) {
+        const only = liveCandidates[0];
+        const candCard = world.cards.get(only.nuid);
+        if (candCard) {
+          liveCard = filterCardForObserver(world, candCard, obsCtx, epIdx) ?? candCard;
+          liveMatchedBy = only.matchedBy;
+        }
+      }
+    } else if (res.ok && !isTransientCartridgeBoxCard(res.card)) {
+      liveCard = res.card;
+      liveMatchedBy = res.matchedBy;
+    }
+
+    if (liveCard && liveCard.fields?.derived_cartridge_lid === true) {
+      const subId =
+        typeof liveCard.fields.subsystem_id === 'string'
+          ? liveCard.fields.subsystem_id
+          : liveCard.title;
+      const normPath = normalizeRepoPath(rawRef);
+      resolvedInputs.push({
+        input: rawRef,
+        nuid: liveCard.nuid,
+        title: liveCard.title,
+        ...(normPath ? { filePath: normPath } : {}),
+        matchedBy: liveMatchedBy,
+        cartridgeSubsystemId: subId,
+      });
+      reasons.add(`IN_CARTRIDGE:${subId}:${normPath}`);
+      continue;
+    }
+
+    if (!liveCard) {
+      if (options.cartridgeShelf) {
+        const shelfRes = options.cartridgeShelf.resolveRefInShelf(rawRef, {
+          role: obsCtx.role,
+          autoMount: false,
+          releaseAfterRead: true,
+          maxCandidates: 8,
+        });
+        const visibleHits = shelfRes.hits
+          .filter((h) => isCardHeimdallVisibleForBreaker(world, h.card, obsCtx, epIdx))
+          .sort(
+            (a, b) =>
+              compareCodeUnit(a.nuid, b.nuid) ||
+              compareCodeUnit(a.subsystemId, b.subsystemId),
+          );
+        if (
+          visibleHits.length > 1 &&
+          shelfRes.matchedBy !== 'file_path' &&
+          shelfRes.matchedBy !== 'nuid'
+        ) {
+          const candidates: KvasirCandidateSummary[] = visibleHits.map((h) => ({
+            nuid: h.nuid,
+            title: h.card.title,
+            sig: String(h.card.sig || h.card.type || 'CPT'),
+            ...(h.filePath ? { filePath: h.filePath } : {}),
+            matchedBy: shelfRes.matchedBy === 'sub_anchor' ? 'sub_anchor' : 'symbol_exact',
+          }));
+          return {
+            ok: false,
+            error: 'ambiguous_ref',
+            ref: rawRef,
+            candidates,
+          };
+        }
+        if (visibleHits.length > 0) {
+          const orderedHits = [...visibleHits].sort(
+            (a, b) =>
+              compareCodeUnit(a.subsystemId, b.subsystemId) ||
+              compareCodeUnit(a.filePath, b.filePath) ||
+              compareCodeUnit(a.nuid, b.nuid),
+          );
+          for (const hit of orderedHits) {
+            const fp = hit.filePath || normalizeRepoPath(rawRef);
+            resolvedInputs.push({
+              input: rawRef,
+              nuid: hit.nuid,
+              title: hit.card.title,
+              ...(fp ? { filePath: fp } : {}),
+              matchedBy: `cartridge:${shelfRes.matchedBy}`,
+              cartridgeSubsystemId: hit.subsystemId,
+              answerLabel: shelfRes.answerLabel,
+            });
+            if (fp) impactedFileSet.add(fp);
+            reasons.add(`IN_CARTRIDGE:${hit.subsystemId}:${fp}`);
+          }
+          continue;
+        }
+      }
+      reasons.add(`NOT_IN_VAULT:${normalizeRepoPath(rawRef)}`);
+      continue;
+    }
+
+    liveTargets.push({ rawRef, card: liveCard, matchedBy: liveMatchedBy });
+  }
+
+  const graph = buildVisibleBreakerGraph(world, obsCtx, options.manifest, {
+    epIdx: getEpIdx(),
+    needCsr: liveTargets.length > 0,
+    needTriageAdj: (options.failingSymbols?.length ?? 0) > 0,
+  });
   const totalSourceFiles = graph.sourceModCards.length;
   let mappedFiles = 0;
   for (const sCard of graph.sourceModCards) {
@@ -870,48 +1131,12 @@ export function soundGjallarhornPlan(
     coveragePct,
   };
 
-  const epIdx = buildEpistemicWorldIndex(world);
-  const reasons = new Set<string>();
-  const selectedCircuitIds = new Set<string>();
-  const impactedFileSet = new Set<string>();
-  const resolvedInputs: Array<{
-    input: string;
-    nuid: string;
-    title: string;
-    filePath?: string;
-    matchedBy: string;
-  }> = [];
-
-  const rawChanged = (options.changedPaths ?? [])
-    .map((s) => String(s ?? '').trim())
-    .filter(Boolean);
-
   if (graph.testModCards.length === 0) {
     reasons.add('TESTS_NOT_INDEXED');
   }
 
-  for (const rawRef of rawChanged) {
-    if (isMainBusConfigPath(rawRef)) {
-      reasons.add(`CONFIG_FILE:${normalizeRepoPath(rawRef)}`);
-      continue;
-    }
-
-    const res = kvasirResolveCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
-    if (isKvasirRefAmbiguous(res)) {
-      return {
-        ok: false,
-        error: 'ambiguous_ref',
-        ref: rawRef,
-        candidates: res.candidates,
-      };
-    }
-
-    if (!res.ok) {
-      reasons.add(`UNMAPPED_ORPHAN:${normalizeRepoPath(rawRef)}`);
-      continue;
-    }
-
-    const card = res.card;
+  for (const target of liveTargets) {
+    const { rawRef, card, matchedBy: liveMatchedBy } = target;
     const owningMod = graph.owningModByNuid.get(card.nuid) ?? (isModCard(card) ? card : undefined);
     const displayPath = owningMod ? readCardFilePath(owningMod) : readCardFilePath(card);
     resolvedInputs.push({
@@ -919,11 +1144,11 @@ export function soundGjallarhornPlan(
       nuid: card.nuid,
       title: card.title,
       ...(displayPath ? { filePath: displayPath } : {}),
-      matchedBy: res.matchedBy,
+      matchedBy: liveMatchedBy,
     });
 
     if (!owningMod) {
-      reasons.add(`UNMAPPED_ORPHAN:${normalizeRepoPath(rawRef)}`);
+      reasons.add(`NO_TEST_CIRCUIT:${displayPath || normalizeRepoPath(rawRef)}`);
       continue;
     }
 
@@ -954,7 +1179,7 @@ export function soundGjallarhornPlan(
     }
     if (reachableCircuits.size === 0) {
       if (graph.testModCards.length > 0) {
-        reasons.add(`UNMAPPED_ORPHAN:${displayPath || owningMod.title}`);
+        reasons.add(`NO_TEST_CIRCUIT:${displayPath || owningMod.title}`);
       }
     } else {
       for (const cId of reachableCircuits) selectedCircuitIds.add(cId);
@@ -1033,6 +1258,20 @@ export function soundGjallarhornPlan(
       originMods.push(owner);
     }
   }
+
+  let huginn: GjallarhornHuginnReport;
+  let selectedCircuits = baseSelectedCircuits;
+  if (originMods.length === 0) {
+    huginn = {
+      proofChains: [],
+      physarumVeins: 0,
+      physarumBrittleEdges: 0,
+      physarumCohesionMilli: 0,
+      dstarCacheHits: 0,
+      dstarIncrementalExpansions: 0,
+      dstarReroutedCount: 0,
+    };
+  } else {
   const originModNuidSet = new Set(originMods.map((m) => m.nuid));
 
   const MAX_PHYSARUM_EDGES = 600;
@@ -1257,7 +1496,7 @@ export function soundGjallarhornPlan(
   });
 
   // Fail-fast ordering for partial runs: shortest/cheapest A* proof chain first, never dropping a circuit.
-  const selectedCircuits = escalatedToMaster
+  selectedCircuits = escalatedToMaster
     ? baseSelectedCircuits
     : [...baseSelectedCircuits].sort((a, b) => {
         const ca = bestChainByCircuit.get(a.id);
@@ -1271,7 +1510,7 @@ export function soundGjallarhornPlan(
         return compareCodeUnit(a.id, b.id);
       });
 
-  const huginn: GjallarhornHuginnReport = {
+  huginn = {
     proofChains,
     physarumVeins,
     physarumBrittleEdges,
@@ -1280,6 +1519,7 @@ export function soundGjallarhornPlan(
     dstarIncrementalExpansions,
     dstarReroutedCount,
   };
+  }
 
   const triage = triageFromGraph(
     world,
@@ -1287,6 +1527,7 @@ export function soundGjallarhornPlan(
     graph,
     options.failingSymbols ?? [],
     options.limit ?? 3,
+    getEpIdx(),
   );
 
   const partialPlan: BreakerPlanSuccess = {

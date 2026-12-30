@@ -96,7 +96,7 @@ test('Tuning 1: leaf module edits stay PARTIAL_CIRCUITS while hubs/config/orphan
 
     const orphanPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/orphan/orphan.mjs'] });
     assert.equal(orphanPlan.escalatedToMaster, true);
-    assert.ok(orphanPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')));
+    assert.ok(orphanPlan.reasons.includes('NO_TEST_CIRCUIT:src/orphan/orphan.mjs'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

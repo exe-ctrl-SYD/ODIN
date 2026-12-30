@@ -109,10 +109,18 @@ test('BreakerBoard 1: False-green injection escalates to M0:master (config, dyna
     assert.ok(hubPlan.receipt.includes('[MAIN BUS] M0:master'));
     assert.ok(hubPlan.receipt.split('\n').length <= 14, `Expected compact receipt, got:\n${hubPlan.receipt}`);
 
-    // 1d. Unmapped orphan -> M0:master
+    // 1d. Indexed file with no test circuit -> NO_TEST_CIRCUIT -> M0:master (LKI-054)
     const orphanPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/orphan/orphan.mjs'] });
     assert.equal(orphanPlan.escalatedToMaster, true);
-    assert.ok(orphanPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')));
+    assert.ok(orphanPlan.reasons.includes('NO_TEST_CIRCUIT:src/orphan/orphan.mjs'));
+    assert.equal(orphanPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')), false);
+
+    // 1d-ii. Absent file not in vault -> NOT_IN_VAULT -> M0:master (LKI-054)
+    const missingPlan = soundGjallarhornPlan(world, creator, { changedPaths: ['src/missing/does-not-exist.mjs'] });
+    assert.equal(missingPlan.escalatedToMaster, true);
+    assert.equal(missingPlan.mode, 'MAIN_BUS_ESCALATION');
+    assert.ok(missingPlan.reasons.includes('NOT_IN_VAULT:src/missing/does-not-exist.mjs'));
+    assert.equal(missingPlan.reasons.some((r) => r.startsWith('UNMAPPED_ORPHAN:')), false);
 
     // 1e. Vault indexed with includeTests: false -> TESTS_NOT_INDEXED
     const noTestsAst = indexRepositoryWithVor({ repoRoot: dir, includeTests: false });
