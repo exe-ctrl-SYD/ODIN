@@ -1,6 +1,9 @@
 // @target: /packages/mcp/src/gjallarhorn.ts | @lang: typescript | @theory: Deterministic Impact Analysis & Fail-Closed Main Bus Escalation
-// @intent: Gjallarhorn — zero-config, repo-agnostic Auto-Breaker Board planner, next_best_clue failure triage helper, and compact LOTO receipt formatter operating strictly on Heimdall-visible AST-Ear graphs.
+// @intent: Gjallarhorn — zero-config, repo-agnostic Auto-Breaker Board planner, next_best_clue failure triage helper, and compact LOTO receipt formatter operating strictly on Heimdall-visible AST-Ear graphs. package.json is main-bus only after a fail-closed before/after content check that allows solely added test files on existing test scripts.
 
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   buildEpistemicWorldIndex,
   compareCodeUnit,
@@ -156,6 +159,7 @@ export interface GjallarhornEdgeUpdate {
 export interface GjallarhornRouteCache {
   readonly sessions: Map<string, DStarLitePlanner>;
   readonly edgeIdByEndpoints: Map<string, string>;
+  verdictFingerprint?: string;
 }
 
 export function createGjallarhornRouteCache(): GjallarhornRouteCache {
@@ -163,6 +167,18 @@ export function createGjallarhornRouteCache(): GjallarhornRouteCache {
     sessions: new Map<string, DStarLitePlanner>(),
     edgeIdByEndpoints: new Map<string, string>(),
   };
+}
+
+export interface ChangedFileContents {
+  readonly before?: string;
+  readonly after?: string;
+}
+
+export interface PackageJsonMainBusVerdict {
+  readonly path: string;
+  readonly treatedAsMainBus: boolean;
+  readonly reason: string;
+  readonly addedTestFiles: readonly string[];
 }
 
 export interface BreakerPlanSuccess {
@@ -189,6 +205,7 @@ export interface BreakerPlanSuccess {
   readonly huginn: GjallarhornHuginnReport;
   readonly lotoFooter: string;
   readonly receipt: string;
+  readonly packageJsonVerdicts: readonly PackageJsonMainBusVerdict[];
 }
 
 export interface BreakerPlanAmbiguous {
@@ -227,6 +244,7 @@ export interface PlanBreakerBoardOptions {
   readonly edgeUpdates?: readonly GjallarhornEdgeUpdate[];
   readonly cartridgeShelf?: SubsystemCartridgeShelf | null;
   readonly epistemicIndex?: EpistemicWorldIndex;
+  readonly changedFileContents?: Readonly<Record<string, ChangedFileContents>>;
 }
 
 export interface FormatBreakerReceiptInput {
@@ -255,6 +273,316 @@ export function isMainBusConfigPath(rawPath: string): boolean {
     if (base.startsWith(prefix)) return true;
   }
   return false;
+}
+
+export function isPackageJsonPath(rawPath: string): boolean {
+  const norm = toAsciiLower(normalizeRepoPath(rawPath));
+  if (!norm) return false;
+  const slash = norm.lastIndexOf('/');
+  const base = slash >= 0 ? norm.slice(slash + 1) : norm;
+  return base === 'package.json';
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ',';
+      out += stableJson(value[i]);
+    }
+    return `${out}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort(compareCodeUnit);
+  let out = '{';
+  for (let i = 0; i < keys.length; i += 1) {
+    if (i > 0) out += ',';
+    const key = keys[i]!;
+    out += `${JSON.stringify(key)}:${stableJson(obj[key])}`;
+  }
+  return `${out}}`;
+}
+
+function tokenizeScriptCommand(command: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += command[i];
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isTestScriptName(name: string): boolean {
+  const n = toAsciiLower(name);
+  return n === 'test' || n.startsWith('test:');
+}
+
+function addedTestFilesFromScriptTokens(beforeTokens: readonly string[], afterTokens: readonly string[]): string[] | null {
+  const added: string[] = [];
+  let i = 0;
+  for (let j = 0; j < afterTokens.length; j += 1) {
+    const tok = afterTokens[j]!;
+    if (i < beforeTokens.length && tok === beforeTokens[i]) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-') || !isGenericTestFilePath(tok)) return null;
+    added.push(normalizeRepoPath(tok));
+  }
+  if (i !== beforeTokens.length) return null;
+  return added;
+}
+
+function lookupChangedFileContents(
+  contents: Readonly<Record<string, ChangedFileContents>> | undefined,
+  rawPath: string,
+): ChangedFileContents | undefined {
+  if (!contents) return undefined;
+  const norm = normalizeRepoPath(rawPath);
+  if (Object.prototype.hasOwnProperty.call(contents, rawPath)) return contents[rawPath];
+  if (norm && Object.prototype.hasOwnProperty.call(contents, norm)) return contents[norm];
+  const dotted = norm ? `./${norm}` : '';
+  if (dotted && Object.prototype.hasOwnProperty.call(contents, dotted)) return contents[dotted];
+  return undefined;
+}
+
+/**
+ * Fail-closed package.json classifier. The only non-main-bus outcome is a proven
+ * addition of test files onto one or more existing `test` / `test:*` scripts.
+ */
+export function classifyPackageJsonMainBusChange(
+  rawPath: string,
+  contents: ChangedFileContents | undefined,
+): PackageJsonMainBusVerdict {
+  const pathNorm = normalizeRepoPath(rawPath) || 'package.json';
+  const fail = (reason: string): PackageJsonMainBusVerdict => ({
+    path: pathNorm,
+    treatedAsMainBus: true,
+    reason,
+    addedTestFiles: [],
+  });
+  if (!contents || typeof contents.before !== 'string' || typeof contents.after !== 'string') {
+    return fail('content_unavailable');
+  }
+  let beforeParsed: unknown;
+  let afterParsed: unknown;
+  try {
+    beforeParsed = JSON.parse(contents.before);
+    afterParsed = JSON.parse(contents.after);
+  } catch {
+    return fail('malformed_json');
+  }
+  if (!isPlainObject(beforeParsed) || !isPlainObject(afterParsed)) {
+    return fail('malformed_json');
+  }
+
+  const beforeKeys = Object.keys(beforeParsed).sort(compareCodeUnit);
+  const afterKeys = Object.keys(afterParsed).sort(compareCodeUnit);
+  if (beforeKeys.length !== afterKeys.length) {
+    return fail('unknown_or_removed_fields');
+  }
+  for (let i = 0; i < beforeKeys.length; i += 1) {
+    if (beforeKeys[i] !== afterKeys[i]) return fail('unknown_or_removed_fields');
+  }
+
+  for (const key of beforeKeys) {
+    if (key === 'scripts') continue;
+    if (stableJson(beforeParsed[key]) !== stableJson(afterParsed[key])) {
+      if (key === 'dependencies' || key === 'devDependencies' || key === 'optionalDependencies' || key === 'peerDependencies') {
+        return fail('dependency_or_field_change');
+      }
+      return fail('dependency_or_field_change');
+    }
+  }
+
+  const beforeScripts = beforeParsed.scripts;
+  const afterScripts = afterParsed.scripts;
+  if (beforeScripts === undefined && afterScripts === undefined) {
+    return fail('no_test_file_additions');
+  }
+  if (!isPlainObject(beforeScripts) || !isPlainObject(afterScripts)) {
+    return fail('non_test_script_change');
+  }
+  const beforeScriptKeys = Object.keys(beforeScripts).sort(compareCodeUnit);
+  const afterScriptKeys = Object.keys(afterScripts).sort(compareCodeUnit);
+  if (beforeScriptKeys.length !== afterScriptKeys.length) {
+    return fail('non_test_script_change');
+  }
+  for (let i = 0; i < beforeScriptKeys.length; i += 1) {
+    if (beforeScriptKeys[i] !== afterScriptKeys[i]) return fail('non_test_script_change');
+  }
+
+  const addedTestFiles: string[] = [];
+  for (const scriptName of beforeScriptKeys) {
+    const beforeCmd = beforeScripts[scriptName];
+    const afterCmd = afterScripts[scriptName];
+    if (typeof beforeCmd !== 'string' || typeof afterCmd !== 'string') {
+      return fail('non_test_script_change');
+    }
+    if (beforeCmd === afterCmd) continue;
+    if (!isTestScriptName(scriptName)) {
+      return fail('non_test_script_change');
+    }
+    const added = addedTestFilesFromScriptTokens(tokenizeScriptCommand(beforeCmd), tokenizeScriptCommand(afterCmd));
+    if (!added) {
+      const beforeTokens = tokenizeScriptCommand(beforeCmd);
+      const afterTokens = tokenizeScriptCommand(afterCmd);
+      const beforeSet = new Set(beforeTokens);
+      const afterSet = new Set(afterTokens);
+      for (const tok of beforeTokens) {
+        if (!afterSet.has(tok) && isGenericTestFilePath(tok)) return fail('removed_tests');
+      }
+      for (const tok of afterTokens) {
+        if (!beforeSet.has(tok) && !tok.startsWith('-') && !isGenericTestFilePath(tok)) {
+          return fail('changed_runner_flags_or_commands');
+        }
+      }
+      return fail('changed_runner_flags_or_commands');
+    }
+    if (added.length === 0) return fail('changed_runner_flags_or_commands');
+    for (const tf of added) {
+      if (!addedTestFiles.includes(tf)) addedTestFiles.push(tf);
+    }
+  }
+
+  if (addedTestFiles.length === 0) return fail('no_test_file_additions');
+  addedTestFiles.sort(compareCodeUnit);
+  return {
+    path: pathNorm,
+    treatedAsMainBus: false,
+    reason: 'test_add_only',
+    addedTestFiles,
+  };
+}
+
+function fingerprintChangedFileContents(
+  changedPaths: readonly string[],
+  contents: Readonly<Record<string, ChangedFileContents>> | undefined,
+): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of changedPaths) {
+    if (!isPackageJsonPath(raw)) continue;
+    const norm = normalizeRepoPath(raw);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    const hit = lookupChangedFileContents(contents, raw);
+    parts.push(`${norm}\u001f${hit?.before ?? ''}\u001f${hit?.after ?? ''}`);
+  }
+  parts.sort(compareCodeUnit);
+  return parts.join('\u001e');
+}
+
+function isContainedInside(rootReal: string, candidateReal: string): boolean {
+  const rel = path.relative(rootReal, candidateReal);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function gitShowFile(repoRoot: string, revPath: string): string | undefined {
+  try {
+    return execFileSync('git', ['show', revPath], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function gitMergeBase(repoRoot: string, ref: string): string | undefined {
+  try {
+    const out = execFileSync('git', ['merge-base', 'HEAD', ref], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Load before/after package.json text from a real repo checkout.
+ * Uncommitted edits compare HEAD vs working tree; committed branch edits compare merge-base vs working tree.
+ */
+export function loadChangedFileContentsFromRepo(
+  repoRoot: string,
+  changedPaths: readonly string[],
+): Record<string, ChangedFileContents> {
+  const out: Record<string, ChangedFileContents> = Object.create(null);
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync(path.resolve(repoRoot));
+  } catch {
+    return out;
+  }
+
+  for (const raw of changedPaths) {
+    if (!isPackageJsonPath(raw)) continue;
+    const rel = normalizeRepoPath(raw);
+    if (!rel || rel.includes('..')) continue;
+    const abs = path.resolve(rootReal, rel);
+    let after: string | undefined;
+    try {
+      const real = fs.realpathSync(abs);
+      if (!isContainedInside(rootReal, real) || !fs.statSync(real).isFile()) continue;
+      after = fs.readFileSync(real, 'utf8');
+    } catch {
+      after = undefined;
+    }
+
+    const head = gitShowFile(rootReal, `HEAD:${rel}`);
+    let before: string | undefined;
+    if (typeof head === 'string' && typeof after === 'string' && head !== after) {
+      before = head;
+    } else {
+      const refs = ['origin/main', 'main', 'origin/master', 'master'];
+      for (const ref of refs) {
+        const base = gitMergeBase(rootReal, ref);
+        if (!base) continue;
+        const baseContent = gitShowFile(rootReal, `${base}:${rel}`);
+        if (typeof baseContent === 'string' && typeof after === 'string' && baseContent !== after) {
+          before = baseContent;
+          break;
+        }
+        if (typeof baseContent === 'string' && before === undefined) {
+          before = baseContent;
+        }
+      }
+      if (before === undefined && typeof head === 'string') before = head;
+    }
+
+    const entry: ChangedFileContents = {
+      ...(typeof before === 'string' ? { before } : {}),
+      ...(typeof after === 'string' ? { after } : {}),
+    };
+    out[rel] = entry;
+    if (raw !== rel) out[raw] = entry;
+  }
+  return out;
+}
+
+export function resolveBreakerRepoRoot(explicitRoot?: string): string {
+  const envRoot = typeof process.env.ODIN_REPO_ROOT === 'string' ? process.env.ODIN_REPO_ROOT.trim() : '';
+  if (explicitRoot && explicitRoot.trim()) return path.resolve(explicitRoot.trim());
+  if (envRoot) return path.resolve(envRoot);
+  return process.cwd();
 }
 
 function readCardFilePath(card: CoreCardRecord): string {
@@ -889,6 +1217,16 @@ export function formatGjallarhornReceipt(input: FormatBreakerReceiptInput): stri
     lines.push(`MAIN BUS: M0:master | reasons=${plan.reasons.join('; ')}`);
   }
 
+  if (plan.packageJsonVerdicts && plan.packageJsonVerdicts.length > 0) {
+    for (const verdict of plan.packageJsonVerdicts) {
+      const added =
+        verdict.addedTestFiles.length > 0 ? ` added=${verdict.addedTestFiles.join(',')}` : '';
+      lines.push(
+        `PACKAGE.JSON: ${verdict.path} mainBus=${verdict.treatedAsMainBus ? 'yes' : 'no'} reason=${verdict.reason}${added}`,
+      );
+    }
+  }
+
   if (executions && executions.length > 0) {
     for (const ex of executions) {
       const status = ex.passed ? 'PASS' : 'TRIP';
@@ -988,9 +1326,41 @@ export function soundGjallarhornPlan(
     .map((s) => String(s ?? '').trim())
     .filter(Boolean);
 
+  const packageJsonVerdicts: PackageJsonMainBusVerdict[] = [];
+  const pendingChanged = [...rawChanged];
+  const seenChanged = new Set<string>();
+
+  const routeCache = options.routeCache;
+  if (routeCache) {
+    const fingerprint = fingerprintChangedFileContents(rawChanged, options.changedFileContents);
+    if (routeCache.verdictFingerprint !== undefined && routeCache.verdictFingerprint !== fingerprint) {
+      routeCache.sessions.clear();
+      routeCache.edgeIdByEndpoints.clear();
+    }
+    routeCache.verdictFingerprint = fingerprint;
+  }
+
   // Resolve changedPaths BEFORE allocating the full breaker graph / CSR / Huginn structures.
-  for (const rawRef of rawChanged) {
+  for (let pendingIdx = 0; pendingIdx < pendingChanged.length; pendingIdx += 1) {
+    const rawRef = pendingChanged[pendingIdx]!;
+    const seenKey = normalizeRepoPath(rawRef) || rawRef;
+    if (seenChanged.has(seenKey)) continue;
+    seenChanged.add(seenKey);
+
     if (isMainBusConfigPath(rawRef)) {
+      if (isPackageJsonPath(rawRef)) {
+        const verdict = classifyPackageJsonMainBusChange(
+          rawRef,
+          lookupChangedFileContents(options.changedFileContents, rawRef),
+        );
+        packageJsonVerdicts.push(verdict);
+        if (!verdict.treatedAsMainBus) {
+          for (const added of verdict.addedTestFiles) {
+            if (!pendingChanged.includes(added)) pendingChanged.push(added);
+          }
+          continue;
+        }
+      }
       reasons.add(`CONFIG_FILE:${normalizeRepoPath(rawRef)}`);
       continue;
     }
@@ -1363,7 +1733,6 @@ export function soundGjallarhornPlan(
     }
   }
 
-  const routeCache = options.routeCache;
   if (routeCache) {
     for (const [key, edge] of hEdgeMap.entries()) {
       routeCache.edgeIdByEndpoints.set(key, edge.id);
@@ -1546,6 +1915,7 @@ export function soundGjallarhornPlan(
     huginn,
     lotoFooter: LOTO_STALE_FOOTER,
     receipt: '',
+    packageJsonVerdicts: [...packageJsonVerdicts].sort((a, b) => compareCodeUnit(a.path, b.path)),
   };
 
   return {

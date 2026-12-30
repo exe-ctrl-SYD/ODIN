@@ -13,6 +13,7 @@ import {
 import {
   formatGjallarhornReceipt,
   isGjallarhornAmbiguous,
+  loadChangedFileContentsFromRepo,
   soundGjallarhornPlan,
 } from '../packages/mcp/dist/index.js';
 
@@ -291,6 +292,7 @@ function main() {
     changedPaths: rawChanged,
     failingSymbols: opts.failingSymbols,
     manifest,
+    changedFileContents: loadChangedFileContentsFromRepo(repoReal, rawChanged),
     ...(opts.hubThresholdPct !== undefined ? { hubThresholdPct: opts.hubThresholdPct } : {}),
   });
 

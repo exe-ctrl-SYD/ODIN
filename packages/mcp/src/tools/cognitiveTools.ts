@@ -91,7 +91,12 @@ import {
   runValkyrieSelfEvolutionPass,
 } from '../gladsheimBlackboard';
 import { formatKvasirRefError, isKvasirRefAmbiguous, isKvasirRefFailure } from '../kvasir';
-import { isGjallarhornAmbiguous, soundGjallarhornPlan } from '../gjallarhorn';
+import {
+  isGjallarhornAmbiguous,
+  loadChangedFileContentsFromRepo,
+  resolveBreakerRepoRoot,
+  soundGjallarhornPlan,
+} from '../gjallarhorn';
 import type { McpToolDefinition, McpToolResult } from '../protocol';
 import { canDirectlyCommitCanon, resolveEffectiveObserver } from '../security';
 import { HLIDSKJALF_UI_URI } from '../uiApp';
@@ -330,6 +335,7 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
             changedPaths,
             ...(args.limit !== undefined ? { limit: args.limit } : {}),
             cartridgeShelf: session.getCartridgeShelf?.() ?? undefined,
+            changedFileContents: loadChangedFileContentsFromRepo(resolveBreakerRepoRoot(), changedPaths),
           },
         );
         if (isGjallarhornAmbiguous(planRes)) {
