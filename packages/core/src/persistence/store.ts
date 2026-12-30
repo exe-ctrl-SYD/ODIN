@@ -2,7 +2,7 @@
 // @intent: Define the headless core store port and deterministic in-memory world store for cards, links, epistemic events, and episodic memories.
 
 import type { RegisteredActionRecord } from '../sim/actionRegistry';
-import type { WeightedFacetLabel } from '../ucs/cognitiveNodeSchema';
+import type { LidCoverage, LidFieldFidelity, LidIndexStatus, WeightedFacetLabel } from '../ucs/cognitiveNodeSchema';
 
 export type AuthoringMode = 'outline' | 'discovery';
 export type PersonaAuthoringMode = AuthoringMode | 'inherit';
@@ -224,6 +224,9 @@ export interface CoreNodeBoundary {
   clearance?: FieldVisibility;
   shadowGated?: boolean;
   summaryDigest?: string;
+  indexStatus?: LidIndexStatus;
+  coverage?: LidCoverage;
+  fieldFidelity?: Record<string, LidFieldFidelity>;
 }
 
 export interface CoreCardRecord {

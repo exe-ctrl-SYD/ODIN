@@ -1505,6 +1505,37 @@ export function cherryPickBranchToCanon(
 
   // Recompute parent Lid rollups (`tbdRollupCount`, `secretTbdRollupCount`, `riskRollupMilli`) after canon promotion.
   const mainWorld = mainEngine.store.getWorld(worldId);
+  const refToNuid = new Map<string, string>();
+  const childrenByParentPlace = new Map<string, string[]>();
+  for (const c of mainWorld.cards.values()) {
+    if (!c || c.deleted) continue;
+    refToNuid.set(c.nuid.toLowerCase(), c.nuid);
+    refToNuid.set(String(c.id).toLowerCase(), c.nuid);
+    refToNuid.set(c.title.trim().toLowerCase(), c.nuid);
+    if (c.parentPlaceNuid) {
+      let children = childrenByParentPlace.get(c.parentPlaceNuid);
+      if (!children) {
+        children = [];
+        childrenByParentPlace.set(c.parentPlaceNuid, children);
+      }
+      children.push(c.nuid);
+    }
+  }
+  const structuralNeighbors = new Map<string, string[]>();
+  const addStructuralNeighbor = (a: string, b: string) => {
+    let list = structuralNeighbors.get(a);
+    if (!list) {
+      list = [];
+      structuralNeighbors.set(a, list);
+    }
+    list.push(b);
+  };
+  for (const link of mainWorld.links) {
+    const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+    if (!STRUCTURAL_SCOPE_AXES.has(axis)) continue;
+    addStructuralNeighbor(link.sourceNuid, link.targetNuid);
+    addStructuralNeighbor(link.targetNuid, link.sourceNuid);
+  }
   const affectedNuids = new Set<string>([branch.focalNuid]);
   for (const chg of targetChanges) {
     for (const cd of chg.cardDiffs) affectedNuids.add(cd.nuid);
@@ -1522,7 +1553,7 @@ export function cherryPickBranchToCanon(
   }
   const queue = Array.from(affectedNuids);
   let qHead = 0;
-  while (qHead < queue.length && affectedNuids.size < 512) {
+  while (qHead < queue.length) {
     const cur = queue[qHead];
     qHead += 1;
     const curCard = mainWorld.cards.get(cur);
@@ -1530,15 +1561,24 @@ export function cherryPickBranchToCanon(
       affectedNuids.add(curCard.parentPlaceNuid);
       queue.push(curCard.parentPlaceNuid);
     }
-    for (const link of mainWorld.links) {
-      const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
-      if (!STRUCTURAL_SCOPE_AXES.has(axis)) continue;
-      if (link.sourceNuid === cur && !affectedNuids.has(link.targetNuid)) {
-        affectedNuids.add(link.targetNuid);
-        queue.push(link.targetNuid);
-      } else if (link.targetNuid === cur && !affectedNuids.has(link.sourceNuid)) {
-        affectedNuids.add(link.sourceNuid);
-        queue.push(link.sourceNuid);
+    const children = childrenByParentPlace.get(cur);
+    if (children) {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!affectedNuids.has(child)) {
+          affectedNuids.add(child);
+          queue.push(child);
+        }
+      }
+    }
+    const neighbors = structuralNeighbors.get(cur);
+    if (neighbors) {
+      for (let i = 0; i < neighbors.length; i += 1) {
+        const nbr = neighbors[i];
+        if (!affectedNuids.has(nbr)) {
+          affectedNuids.add(nbr);
+          queue.push(nbr);
+        }
       }
     }
   }
@@ -1549,13 +1589,6 @@ export function cherryPickBranchToCanon(
     symbols: topology.symbols,
     initialCapacity: Math.max(64, updatedNuids.length * 2),
   });
-  const refToNuid = new Map<string, string>();
-  for (const c of mainWorld.cards.values()) {
-    if (!c || c.deleted) continue;
-    refToNuid.set(c.nuid.toLowerCase(), c.nuid);
-    refToNuid.set(String(c.id).toLowerCase(), c.nuid);
-    refToNuid.set(c.title.trim().toLowerCase(), c.nuid);
-  }
   for (const nuid of updatedNuids) {
     const c = mainWorld.cards.get(nuid);
     if (c && !c.deleted) {

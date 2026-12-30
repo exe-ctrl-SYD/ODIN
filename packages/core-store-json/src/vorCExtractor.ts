@@ -554,8 +554,11 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   let awaitingTypedefBlock: ActiveCBlock | null = null;
 
   const maxSymbols = isHeader ? MAX_C_SYMBOLS_PER_FILE : MAX_C_SOURCE_SYMBOLS_PER_FILE;
+  let symbolsSeen = 0;
   const emitSymbol = (sym: AstSymbolRecord): void => {
-    if (!sym.name || typeof sym.name !== 'string' || symbols.length >= maxSymbols) return;
+    if (!sym.name || typeof sym.name !== 'string') return;
+    symbolsSeen += 1;
+    if (symbols.length >= maxSymbols) return;
     symbols.push(sym);
   };
 
@@ -678,6 +681,7 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
         return;
       }
       if (defineConstCount >= MAX_C_DEFINE_CONSTS || symbols.length >= maxSymbols) {
+        symbolsSeen += 1;
         pendingDocLines = [];
         return;
       }
@@ -1217,12 +1221,17 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   const dynamicReasons = Array.from(dynamicReasonSet, detach).sort(compareCodeUnit);
   const localExports = Array.from(localExportSet, detach).sort(compareCodeUnit);
   const detachedIntent = intentSummary ? detach(intentSummary) : undefined;
+  const symbolsKept = symbols.length;
+  const symbolsTruncated = symbolsSeen > symbolsKept;
 
   return {
     relPath: normPath,
     lineCount: lineNo,
     imports,
     symbols,
+    symbolsTruncated,
+    symbolsKept,
+    symbolsSeen,
     ...(detachedIntent ? { intentSummary: detachedIntent } : {}),
     ...(isTestFile ? { isTestFile: true } : {}),
     ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
