@@ -348,6 +348,10 @@ export interface SubsystemCartridgeLidHeader {
   readonly consumedKsymsTruncated: boolean;
   readonly consumedKsymsKept: number;
   readonly consumedKsymsSeen: number;
+  readonly seamsTruncated: boolean;
+  readonly truncatedSeamFilesCount: number;
+  readonly seamsKept: number;
+  readonly seamsSeen: number;
 }
 
 /**
@@ -657,10 +661,14 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
 
     const symbolsTruncated = headerObj.symbolsTruncated === true;
     const consumedKsymsTruncated = headerObj.consumedKsymsTruncated === true;
+    const seamsTruncated = headerObj.seamsTruncated === true;
     const indexStatus: ShelfL0IndexStatus =
       headerObj.indexStatus === 'UNINDEXED'
         ? 'UNINDEXED'
-        : headerObj.indexStatus === 'TRUNCATED' || symbolsTruncated || consumedKsymsTruncated
+        : headerObj.indexStatus === 'TRUNCATED' ||
+            symbolsTruncated ||
+            consumedKsymsTruncated ||
+            seamsTruncated
           ? 'TRUNCATED'
           : 'INDEXED';
 
@@ -675,6 +683,7 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       .digest('hex')
       .slice(0, 16);
 
+    const consumedKsyms = strArr(headerObj.consumedKsyms);
     return {
       version: 1,
       subsystemId: headerObj.subsystemId,
@@ -687,7 +696,7 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       shardCounts,
       shardBytes,
       exportedKsyms: strArr(headerObj.exportedKsyms),
-      consumedKsyms: strArr(headerObj.consumedKsyms),
+      consumedKsyms,
       kconfigSymbols: strArr(headerObj.kconfigSymbols),
       syscalls: strArr(headerObj.syscalls),
       uapiEndpoints: strArr(headerObj.uapiEndpoints),
@@ -700,8 +709,12 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       symbolsKept: numVal(headerObj.symbolsKept, symbolCount),
       symbolsSeen: numVal(headerObj.symbolsSeen, symbolCount),
       consumedKsymsTruncated,
-      consumedKsymsKept: numVal(headerObj.consumedKsymsKept, strArr(headerObj.consumedKsyms).length),
-      consumedKsymsSeen: numVal(headerObj.consumedKsymsSeen, strArr(headerObj.consumedKsyms).length),
+      consumedKsymsKept: numVal(headerObj.consumedKsymsKept, consumedKsyms.length),
+      consumedKsymsSeen: numVal(headerObj.consumedKsymsSeen, consumedKsyms.length),
+      seamsTruncated,
+      truncatedSeamFilesCount: numVal(headerObj.truncatedSeamFilesCount),
+      seamsKept: numVal(headerObj.seamsKept),
+      seamsSeen: numVal(headerObj.seamsSeen),
     };
   } catch {
     return null;
@@ -2052,13 +2065,23 @@ export class SubsystemCartridgeShelf {
     return loadedCount;
   }
 
-  public listLidHeaders(): SubsystemCartridgeLidHeader[] {
+  public forEachLidHeader(fn: (hdr: SubsystemCartridgeLidHeader) => void): number {
     const discovered = discoverCartridgeDirs(this.cartridgesDir);
-    const out: SubsystemCartridgeLidHeader[] = [];
+    let count = 0;
     for (let i = 0; i < discovered.length; i += 1) {
       const hdr = loadSubsystemCartridgeLidHeader(discovered[i].romDir);
-      if (hdr) out.push(hdr);
+      if (!hdr) continue;
+      count += 1;
+      fn(hdr);
     }
+    return count;
+  }
+
+  public listLidHeaders(): SubsystemCartridgeLidHeader[] {
+    const out: SubsystemCartridgeLidHeader[] = [];
+    this.forEachLidHeader((hdr) => {
+      out.push(hdr);
+    });
     return out;
   }
 

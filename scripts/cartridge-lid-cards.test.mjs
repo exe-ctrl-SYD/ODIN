@@ -291,79 +291,93 @@ test('CartridgeLids #4: 556-cartridge shelf stays <= 6 MB heapUsed delta and sup
     }
 
     const mcpPkgUrl = pathToFileURL(path.join(rootDir, 'packages/mcp/dist/index.js')).href;
-    const script = `
-      import assert from 'node:assert/strict';
-      import fs from 'node:fs';
-      import path from 'node:path';
-      import { createHeadlessOdinSession, createOdinMcpServer, readOdinMcpResource } from ${JSON.stringify(mcpPkgUrl)};
-      import { isDerivedCartridgeCard } from ${JSON.stringify(storePkgUrl)};
+    const runProbe = (locale) => {
+      const script = `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import { createHeadlessOdinSession, createOdinMcpServer, readOdinMcpResource } from ${JSON.stringify(mcpPkgUrl)};
+        import { isDerivedCartridgeCard } from ${JSON.stringify(storePkgUrl)};
 
-      const dataDir = ${JSON.stringify(dataDir)};
-      global.gc();
-      const baseHeap = process.memoryUsage().heapUsed;
-      const session = createHeadlessOdinSession({
-        dataRootDir: dataDir,
-        security: { maxRole: 'creator', defaultObserver: 'creator:syd', readOnly: false, profile: 'full', crucibleOptOut: true },
-      });
-      global.gc();
-      const afterHeap = process.memoryUsage().heapUsed;
-      const deltaMb = (afterHeap - baseHeap) / (1024 * 1024);
-      assert.ok(deltaMb <= 6.5, \`expected <= 6.5 MB heap delta for 557 Lid cards, got \${deltaMb.toFixed(2)} MB\`);
+        const dataDir = ${JSON.stringify(dataDir)};
+        global.gc();
+        const baseHeap = process.memoryUsage().heapUsed;
+        const session = createHeadlessOdinSession({
+          dataRootDir: dataDir,
+          security: { maxRole: 'creator', defaultObserver: 'creator:syd', readOnly: false, profile: 'full', crucibleOptOut: true },
+        });
+        global.gc();
+        const afterHeap = process.memoryUsage().heapUsed;
+        const deltaMb = (afterHeap - baseHeap) / (1024 * 1024);
+        assert.ok(deltaMb <= 6.0, \`expected <= 6.0 MB heap delta for 557 Lid cards, got \${deltaMb.toFixed(2)} MB\`);
 
-      const world = session.getWorld();
-      assert.equal(world.cards.has('ODIN-BOX-CART_ROOT'), true);
-      assert.equal(world.cards.has('ODIN-BOX-CART_sub_000'), true);
-      const sampleLidCard = world.cards.get('ODIN-BOX-CART_sub_000');
-      assert.equal(sampleLidCard.fields.ports, undefined, 'must not retain ports array in world.cards');
-      assert.equal(sampleLidCard.fields.folders, undefined, 'must not retain folders array in world.cards');
+        const world = session.getWorld();
+        assert.equal(world.cards.has('ODIN-BOX-CART_ROOT'), true);
+        assert.equal(world.cards.has('ODIN-BOX-CART_sub_000'), true);
+        const sampleLidCard = world.cards.get('ODIN-BOX-CART_sub_000');
+        assert.equal(sampleLidCard.fields.ports, undefined, 'must not retain ports array in world.cards');
+        assert.equal(sampleLidCard.fields.folders, undefined, 'must not retain folders array in world.cards');
 
-      // 1. odin://vault/summary & odin://card/ODIN-BOX-CART_sub_000/lid
-      const sumRes = JSON.parse(readOdinMcpResource(session, 'odin://vault/summary').text);
-      assert.equal(sumRes.cartridgeLidsCount, 556);
-      const cardLidRes = JSON.parse(readOdinMcpResource(session, 'odin://card/ODIN-BOX-CART_sub_000/lid').text);
-      assert.equal(cardLidRes.ports.exportedKsyms.length, 120);
-      assert.equal(cardLidRes.folders.length, 8);
+        // 1. odin://vault/summary & odin://card/ODIN-BOX-CART_sub_000/lid
+        const sumRes = JSON.parse(readOdinMcpResource(session, 'odin://vault/summary').text);
+        assert.equal(sumRes.cartridgeLidsCount, 556);
+        const cardLidText = readOdinMcpResource(session, 'odin://card/ODIN-BOX-CART_sub_000/lid').text;
+        const cardLidRes = JSON.parse(cardLidText);
+        assert.equal(cardLidRes.ports.exportedKsyms.length, 120);
+        assert.equal(cardLidRes.folders.length, 8);
 
-      // 2. odin_huginn lid lazily returns ports & folders
-      const mcp = createOdinMcpServer(session);
-      const rootRes = await mcp.router.handleMessage({
-        jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_ROOT' } },
-      });
-      assert.equal(rootRes.result.structuredContent.ok, true);
-      assert.equal(rootRes.result.structuredContent.lid.pillars.topology.childrenByAxis.spatial.length, 556);
+        // 2. odin_huginn lid lazily returns ports & folders
+        const mcp = createOdinMcpServer(session);
+        const rootRes = await mcp.router.handleMessage({
+          jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_ROOT' } },
+        });
+        assert.equal(rootRes.result.structuredContent.ok, true);
+        assert.equal(rootRes.result.structuredContent.lid.pillars.topology.childrenByAxis.spatial.length, 556);
 
-      const subRes = await mcp.router.handleMessage({
-        jsonrpc: '2.0', id: 2, method: 'tools/call',
-        params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_sub_000' } },
-      });
-      assert.equal(subRes.result.structuredContent.ok, true);
-      assert.equal(subRes.result.structuredContent.lid.ports.exportedKsyms.length, 120);
-      assert.equal(subRes.result.structuredContent.lid.folders.length, 8);
+        const subRes = await mcp.router.handleMessage({
+          jsonrpc: '2.0', id: 2, method: 'tools/call',
+          params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_sub_000' } },
+        });
+        assert.equal(subRes.result.structuredContent.ok, true);
+        assert.equal(subRes.result.structuredContent.lid.ports.exportedKsyms.length, 120);
+        assert.equal(subRes.result.structuredContent.lid.folders.length, 8);
 
-      // 3. odin_valkyrie branch on L1 Lid succeeds well under 96 MB
-      const branchRes = await mcp.router.handleMessage({
-        jsonrpc: '2.0', id: 3, method: 'tools/call',
-        params: { name: 'odin_valkyrie', arguments: { action: 'branch', entity: 'ODIN-BOX-CART_sub_000', goal: 'inspect exported ksyms' } },
-      });
-      assert.equal(branchRes.result.structuredContent.ok, true);
+        // 3. odin_valkyrie branch on L1 Lid succeeds well under 96 MB and targets the Lid card directly
+        const branchRes = await mcp.router.handleMessage({
+          jsonrpc: '2.0', id: 3, method: 'tools/call',
+          params: { name: 'odin_valkyrie', arguments: { action: 'branch', focalEntity: 'ODIN-BOX-CART_sub_000', goal: 'inspect exported ksyms' } },
+        });
+        assert.equal(branchRes.result.structuredContent.ok, true);
+        assert.equal(branchRes.result.structuredContent.fork.focalNuid, 'ODIN-BOX-CART_sub_000');
 
-      // 4. persistVault writes 0 derived Lid cards
-      session.persistVault();
-      const vaultJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'odin-personal-vault.json'), 'utf8'));
-      const savedDerived = (vaultJson.cards ?? []).filter((c) => isDerivedCartridgeCard(c));
-      assert.equal(savedDerived.length, 0);
+        // 4. persistVault writes 0 derived Lid cards
+        session.persistVault();
+        const vaultJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'odin-personal-vault.json'), 'utf8'));
+        const savedDerived = (vaultJson.cards ?? []).filter((c) => isDerivedCartridgeCard(c));
+        assert.equal(savedDerived.length, 0);
 
-      session.close();
-      process.stdout.write(JSON.stringify({ ok: true, deltaMb: Number(deltaMb.toFixed(2)) }));
-    `;
-    const out = execFileSync(
-      process.execPath,
-      ['--expose-gc', '--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
-      { encoding: 'utf8' },
-    );
-    const parsed = JSON.parse(out);
-    assert.equal(parsed.ok, true);
+        session.close();
+        process.stdout.write(JSON.stringify({
+          summary: {
+            visibleCardCount: sumRes.visibleCardCount,
+            cartridgeLidsCount: sumRes.cartridgeLidsCount,
+            cartridgeRootNuid: sumRes.cartridgeRootNuid,
+          },
+          rootChildren: rootRes.result.structuredContent.lid.pillars.topology.childrenByAxis.spatial,
+          subLid: subRes.result.structuredContent.lid,
+          cardLidText,
+        }));
+      `;
+      return execFileSync(
+        process.execPath,
+        ['--expose-gc', '--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
+        { encoding: 'utf8', env: { ...process.env, LC_ALL: locale, LANG: locale } },
+      );
+    };
+    const outC = runProbe('C');
+    const outTr = runProbe('tr_TR.UTF-8');
+    assert.equal(outC, outTr, '556-cartridge Lid outputs must be byte-identical across C and tr_TR.UTF-8');
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

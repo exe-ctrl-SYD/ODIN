@@ -1030,6 +1030,7 @@ export function deploySubAgent(
     scopeRootNuid,
     observer: effectiveObserver,
     role: effectiveRole,
+    ...(options.focalNuid ? { seedNuids: [options.focalNuid] } : {}),
   });
   const branchWorld = branchEngine.store.getWorld(worldId);
 
@@ -2391,6 +2392,7 @@ export function runValkyrieFork(
   let forkEngine: LoreEngineInstance | null = forkSpeculativeBranch(mainEngine, {
     worldId,
     scopeRootNuid: options.scopeRootNuid,
+    ...(options.focalNuid ? { seedNuids: [options.focalNuid] } : {}),
   });
 
   const worked: HoldoverLesson[] = [];

@@ -667,22 +667,91 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
     if (fs.existsSync(cartridgesDir)) {
       try {
         cartridgeShelf = new SubsystemCartridgeShelf(cartridgesDir);
-        const headers: SubsystemCartridgeLidHeader[] = cartridgeShelf.listLidHeaders();
-        if (headers.length > 0) {
-          let totalFiles = 0;
-          let totalSymbols = 0;
-          let totalCards = 0;
-          let truncatedCount = 0;
-          let indexedCount = 0;
-          for (const hdr of headers) {
-            totalFiles += hdr.fileCount;
-            totalSymbols += hdr.symbolCount;
-            totalCards += hdr.cardCount;
-            if (hdr.indexStatus === 'TRUNCATED') truncatedCount += 1;
-            else if (hdr.indexStatus === 'INDEXED') indexedCount += 1;
-          }
+        let cartridgeCount = 0;
+        let totalFiles = 0;
+        let totalSymbols = 0;
+        let totalCards = 0;
+        let truncatedCount = 0;
+        let indexedCount = 0;
+        cartridgeShelf.forEachLidHeader((hdr: SubsystemCartridgeLidHeader) => {
+          cartridgeCount += 1;
+          totalFiles += hdr.fileCount;
+          totalSymbols += hdr.symbolCount;
+          totalCards += hdr.cardCount;
+          if (hdr.indexStatus === 'TRUNCATED') truncatedCount += 1;
+          else if (hdr.indexStatus === 'INDEXED') indexedCount += 1;
+
+          const lidNuid = cartridgeLidNuid(hdr.subsystemId);
+          const lidSummary = `L1 Cartridge Lid ${hdr.subsystemId}: ${hdr.fileCount} files, ${hdr.symbolCount} symbols, ports(exp=${hdr.exportedKsyms.length}, con=${hdr.consumedKsyms.length}, kcfg=${hdr.kconfigSymbols.length}) [${hdr.indexStatus}]`;
+          const covChecked = hdr.symbolsTruncated ? hdr.symbolsKept : hdr.fileCount;
+          const covTotal = hdr.symbolsTruncated ? hdr.symbolsSeen : hdr.fileCount;
+          world.cards.set(lidNuid, {
+            id: lidNuid,
+            nuid: lidNuid,
+            version: 1,
+            title: hdr.subsystemId,
+            sig: 'SYS',
+            type: 'SYS',
+            parentPlaceNuid: CARTRIDGE_KERNEL_ROOT_NUID,
+            tags: [`cartridge-lid:${hdr.subsystemId}`, `box:${hdr.subsystemId}`, 'derived-lid'],
+            content: lidSummary,
+            fields: {
+              derived_cartridge_lid: true,
+              lid_level: 'L1',
+              subsystem_id: hdr.subsystemId,
+              scope: hdr.scope,
+              file_count: hdr.fileCount,
+              symbol_count: hdr.symbolCount,
+              card_count: hdr.cardCount,
+              link_count: hdr.linkCount,
+              public_card_count: hdr.shardCounts.public,
+              guild_card_count: hdr.shardCounts.guild,
+              rom_build_id: hdr.romBuildIdentity,
+              l0_pointer: `${cartridgeShelf!.l0IndexPath}#${hdr.subsystemId}`,
+              folder_count: hdr.folders.length,
+              exported_ksyms_count: hdr.exportedKsyms.length,
+              consumed_ksyms_count: hdr.consumedKsyms.length,
+              kconfig_count: hdr.kconfigSymbols.length,
+              syscalls_count: hdr.syscalls.length,
+              uapi_endpoints_count: hdr.uapiEndpoints.length,
+              ops_tables_count: hdr.opsTables.length,
+              indexStatus: hdr.indexStatus,
+              ...(hdr.symbolsTruncated
+                ? {
+                    symbolsTruncated: true,
+                    symbolsKept: hdr.symbolsKept,
+                    symbolsSeen: hdr.symbolsSeen,
+                  }
+                : {}),
+              ...(hdr.consumedKsymsTruncated
+                ? {
+                    consumedKsymsTruncated: true,
+                    consumedKsymsKept: hdr.consumedKsymsKept,
+                    consumedKsymsSeen: hdr.consumedKsymsSeen,
+                  }
+                : {}),
+              ...(hdr.seamsTruncated
+                ? {
+                    seamsTruncated: true,
+                    seamsKept: hdr.seamsKept,
+                    seamsSeen: hdr.seamsSeen,
+                  }
+                : {}),
+              summary: lidSummary,
+            },
+            boundary: {
+              state: 'open',
+              ...defaultPermsForBoundaryState('open'),
+              clearance: 'public',
+              summaryDigest: lidSummary.slice(0, 220),
+              indexStatus: hdr.indexStatus,
+              coverage: { checked: covChecked, total: covTotal },
+            },
+          });
+        });
+        if (cartridgeCount > 0) {
           const rootIndexStatus = truncatedCount > 0 ? 'TRUNCATED' : 'INDEXED';
-          const rootSummary = `Kernel Cartridge Shelf (L0): ${headers.length} subsystem(s), ${totalFiles} file(s), ${totalSymbols} symbol(s) [${rootIndexStatus}]`;
+          const rootSummary = `Kernel Cartridge Shelf (L0): ${cartridgeCount} subsystem(s), ${totalFiles} file(s), ${totalSymbols} symbol(s) [${rootIndexStatus}]`;
           world.cards.set(CARTRIDGE_KERNEL_ROOT_NUID, {
             id: CARTRIDGE_KERNEL_ROOT_NUID,
             nuid: CARTRIDGE_KERNEL_ROOT_NUID,
@@ -696,7 +765,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
             fields: {
               derived_cartridge_lid: true,
               lid_level: 'L0',
-              cartridge_count: headers.length,
+              cartridge_count: cartridgeCount,
               total_files: totalFiles,
               total_symbols: totalSymbols,
               total_cards: totalCards,
@@ -711,74 +780,10 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
               clearance: 'public',
               summaryDigest: rootSummary.slice(0, 220),
               indexStatus: rootIndexStatus,
-              coverage: { checked: indexedCount, total: headers.length },
+              coverage: { checked: indexedCount, total: cartridgeCount },
             },
           });
-
-          for (const hdr of headers) {
-            const lidNuid = cartridgeLidNuid(hdr.subsystemId);
-            const lidSummary = `L1 Cartridge Lid ${hdr.subsystemId}: ${hdr.fileCount} files, ${hdr.symbolCount} symbols, ports(exp=${hdr.exportedKsyms.length}, con=${hdr.consumedKsyms.length}, kcfg=${hdr.kconfigSymbols.length}) [${hdr.indexStatus}]`;
-            const covChecked = hdr.symbolsTruncated ? hdr.symbolsKept : hdr.fileCount;
-            const covTotal = hdr.symbolsTruncated ? hdr.symbolsSeen : hdr.fileCount;
-            world.cards.set(lidNuid, {
-              id: lidNuid,
-              nuid: lidNuid,
-              version: 1,
-              title: hdr.subsystemId,
-              sig: 'SYS',
-              type: 'SYS',
-              parentPlaceNuid: CARTRIDGE_KERNEL_ROOT_NUID,
-              tags: [`cartridge-lid:${hdr.subsystemId}`, `box:${hdr.subsystemId}`, 'derived-lid'],
-              content: lidSummary,
-              fields: {
-                derived_cartridge_lid: true,
-                lid_level: 'L1',
-                subsystem_id: hdr.subsystemId,
-                scope: hdr.scope,
-                file_count: hdr.fileCount,
-                symbol_count: hdr.symbolCount,
-                card_count: hdr.cardCount,
-                link_count: hdr.linkCount,
-                public_card_count: hdr.shardCounts.public,
-                guild_card_count: hdr.shardCounts.guild,
-                rom_build_id: hdr.romBuildIdentity,
-                l0_pointer: `${cartridgeShelf.l0IndexPath}#${hdr.subsystemId}`,
-                folder_count: hdr.folders.length,
-                exported_ksyms_count: hdr.exportedKsyms.length,
-                consumed_ksyms_count: hdr.consumedKsyms.length,
-                kconfig_count: hdr.kconfigSymbols.length,
-                syscalls_count: hdr.syscalls.length,
-                uapi_endpoints_count: hdr.uapiEndpoints.length,
-                ops_tables_count: hdr.opsTables.length,
-                indexStatus: hdr.indexStatus,
-                ...(hdr.symbolsTruncated
-                  ? {
-                      symbolsTruncated: true,
-                      symbolsKept: hdr.symbolsKept,
-                      symbolsSeen: hdr.symbolsSeen,
-                    }
-                  : {}),
-                ...(hdr.consumedKsymsTruncated
-                  ? {
-                      consumedKsymsTruncated: true,
-                      consumedKsymsKept: hdr.consumedKsymsKept,
-                      consumedKsymsSeen: hdr.consumedKsymsSeen,
-                    }
-                  : {}),
-                summary: lidSummary,
-              },
-              boundary: {
-                state: 'open',
-                ...defaultPermsForBoundaryState('open'),
-                clearance: 'public',
-                summaryDigest: lidSummary.slice(0, 220),
-                indexStatus: hdr.indexStatus,
-                coverage: { checked: covChecked, total: covTotal },
-              },
-            });
-          }
-          cartridgeLidsCount = headers.length;
-          headers.length = 0;
+          cartridgeLidsCount = cartridgeCount;
         }
       } catch {
         // non-fatal cartridge Lid hydration failure
