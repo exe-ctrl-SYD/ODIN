@@ -571,10 +571,34 @@ function formatLidSummaryLine(
     ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}${overflowSuffix}`] : []),
   ].join('\n');
 
-  const rawPorts = !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
-    ? (card.fields as Record<string, unknown>).ports
+  const fieldsObj =
+    !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
+      ? (card.fields as Record<string, unknown>)
+      : undefined;
+  let ports =
+    fieldsObj?.ports && typeof fieldsObj.ports === 'object' ? fieldsObj.ports : undefined;
+  let folders: readonly unknown[] | undefined = Array.isArray(fieldsObj?.folders)
+    ? fieldsObj.folders
     : undefined;
-  const ports = rawPorts && typeof rawPorts === 'object' ? rawPorts : undefined;
+  if (
+    !ports &&
+    fieldsObj?.derived_cartridge_lid === true &&
+    fieldsObj?.lid_level === 'L1' &&
+    typeof fieldsObj?.subsystem_id === 'string'
+  ) {
+    const hdr = session.getCartridgeShelf()?.loadLidHeader(fieldsObj.subsystem_id);
+    if (hdr) {
+      ports = {
+        exportedKsyms: hdr.exportedKsyms,
+        consumedKsyms: hdr.consumedKsyms,
+        kconfigSymbols: hdr.kconfigSymbols,
+        syscalls: hdr.syscalls,
+        uapiEndpoints: hdr.uapiEndpoints,
+        opsTables: hdr.opsTables,
+      };
+      folders = hdr.folders;
+    }
+  }
 
   return {
     line,
@@ -588,6 +612,7 @@ function formatLidSummaryLine(
       totalEdges: totalVisibleEdges,
       summary: summaryDisplay,
       ...(ports ? { ports } : {}),
+      ...(folders ? { folders } : {}),
       pillars: {
         identity: lidView.identity,
         state: lidView.state,

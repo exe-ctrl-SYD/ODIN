@@ -743,15 +743,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
                 guild_card_count: hdr.shardCounts.guild,
                 rom_build_id: hdr.romBuildIdentity,
                 l0_pointer: `${cartridgeShelf.l0IndexPath}#${hdr.subsystemId}`,
-                folders: hdr.folders,
-                ports: {
-                  exportedKsyms: hdr.exportedKsyms,
-                  consumedKsyms: hdr.consumedKsyms,
-                  kconfigSymbols: hdr.kconfigSymbols,
-                  syscalls: hdr.syscalls,
-                  uapiEndpoints: hdr.uapiEndpoints,
-                  opsTables: hdr.opsTables,
-                },
+                folder_count: hdr.folders.length,
                 exported_ksyms_count: hdr.exportedKsyms.length,
                 consumed_ksyms_count: hdr.consumedKsyms.length,
                 kconfig_count: hdr.kconfigSymbols.length,
@@ -786,6 +778,7 @@ export function createHeadlessOdinSession(options: CreateHeadlessOdinSessionOpti
             });
           }
           cartridgeLidsCount = headers.length;
+          headers.length = 0;
         }
       } catch {
         // non-fatal cartridge Lid hydration failure

@@ -2016,6 +2016,12 @@ export class SubsystemCartridgeShelf {
     return out;
   }
 
+  public loadLidHeader(subsystemId: string): SubsystemCartridgeLidHeader | null {
+    const safeId = validateSubsystemId(subsystemId);
+    const romDir = this.getRomDir(safeId);
+    return loadSubsystemCartridgeLidHeader(romDir);
+  }
+
   public listAvailable(_role: ObserverRole = 'creator'): SubsystemCartridgeSummary[] {
     const mountedSet = new Set(this.console.listCartridgeIds());
     const out: SubsystemCartridgeSummary[] = [];

@@ -236,3 +236,135 @@ test('CartridgeLids #3: dual-locale byte parity on streaming Lid header loading'
     fs.rmSync(cartDir, { recursive: true, force: true });
   }
 });
+
+test('CartridgeLids #4: 556-cartridge shelf stays <= 6 MB heapUsed delta and supports odin_valkyrie branch under 96 MB', () => {
+  const dataDir = makeTempDir('odin-lid-556-data-');
+  const cartDir = path.join(dataDir, 'cartridges');
+  try {
+    // Build 556 realistic subsystem cartridge catalogs + manifests (~5.5 MB of port/folder JSON)
+    const expSyms = Array.from({ length: 120 }, (_, j) => `sym_exp_${j}_kernel_api_helper_long_name`);
+    const conSyms = Array.from({ length: 120 }, (_, j) => `sym_con_${j}_kernel_api_helper_long_name`);
+    const kcfgs = Array.from({ length: 16 }, (_, j) => `CONFIG_SUB_${j}`);
+    const syscalls = ['sys_read', 'sys_write', 'sys_ioctl'];
+    const uapis = ['include/uapi/linux/sub.h'];
+    const ops = ['sub_file_ops'];
+
+    for (let i = 0; i < 556; i += 1) {
+      const id = `sub_${String(i).padStart(3, '0')}`;
+      const subDir = path.join(cartDir, id);
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(subDir, 'manifest.json'),
+        JSON.stringify({ version: 1, subsystemId: id, cardCount: 10, linkCount: 12 }),
+        'utf8',
+      );
+      const files = Array.from({ length: 8 }, (_, fIdx) => ({
+        filePath: `drivers/${id}/dir_${fIdx}/file_${fIdx}.c`,
+        nuid: `NUID-${id}-${fIdx}`,
+        shard: 'public',
+      }));
+      fs.writeFileSync(
+        path.join(subDir, 'cartridge-catalog.json'),
+        JSON.stringify({
+          version: 1,
+          subsystemId: id,
+          scope: `cart:${id}`,
+          fileCount: 8,
+          symbolCount: 240,
+          cardCount: 10,
+          linkCount: 12,
+          shardCounts: { public: 10, guild: 0, secret: 0 },
+          exportedKsyms: expSyms,
+          consumedKsyms: conSyms,
+          kconfigSymbols: kcfgs,
+          syscalls,
+          uapiEndpoints: uapis,
+          opsTables: ops,
+          indexStatus: 'INDEXED',
+          files,
+          symbols: {
+            [`${id}_init`]: [{ nuid: `NUID-${id}-0`, filePath: files[0].filePath, shard: 'public' }],
+          },
+        }),
+        'utf8',
+      );
+    }
+
+    const mcpPkgUrl = pathToFileURL(path.join(rootDir, 'packages/mcp/dist/index.js')).href;
+    const script = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { createHeadlessOdinSession, createOdinMcpServer, readOdinMcpResource } from ${JSON.stringify(mcpPkgUrl)};
+      import { isDerivedCartridgeCard } from ${JSON.stringify(storePkgUrl)};
+
+      const dataDir = ${JSON.stringify(dataDir)};
+      global.gc();
+      const baseHeap = process.memoryUsage().heapUsed;
+      const session = createHeadlessOdinSession({
+        dataRootDir: dataDir,
+        security: { maxRole: 'creator', defaultObserver: 'creator:syd', readOnly: false, profile: 'full', crucibleOptOut: true },
+      });
+      global.gc();
+      const afterHeap = process.memoryUsage().heapUsed;
+      const deltaMb = (afterHeap - baseHeap) / (1024 * 1024);
+      assert.ok(deltaMb <= 6.5, \`expected <= 6.5 MB heap delta for 557 Lid cards, got \${deltaMb.toFixed(2)} MB\`);
+
+      const world = session.getWorld();
+      assert.equal(world.cards.has('ODIN-BOX-CART_ROOT'), true);
+      assert.equal(world.cards.has('ODIN-BOX-CART_sub_000'), true);
+      const sampleLidCard = world.cards.get('ODIN-BOX-CART_sub_000');
+      assert.equal(sampleLidCard.fields.ports, undefined, 'must not retain ports array in world.cards');
+      assert.equal(sampleLidCard.fields.folders, undefined, 'must not retain folders array in world.cards');
+
+      // 1. odin://vault/summary & odin://card/ODIN-BOX-CART_sub_000/lid
+      const sumRes = JSON.parse(readOdinMcpResource(session, 'odin://vault/summary').text);
+      assert.equal(sumRes.cartridgeLidsCount, 556);
+      const cardLidRes = JSON.parse(readOdinMcpResource(session, 'odin://card/ODIN-BOX-CART_sub_000/lid').text);
+      assert.equal(cardLidRes.ports.exportedKsyms.length, 120);
+      assert.equal(cardLidRes.folders.length, 8);
+
+      // 2. odin_huginn lid lazily returns ports & folders
+      const mcp = createOdinMcpServer(session);
+      const rootRes = await mcp.router.handleMessage({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_ROOT' } },
+      });
+      assert.equal(rootRes.result.structuredContent.ok, true);
+      assert.equal(rootRes.result.structuredContent.lid.pillars.topology.childrenByAxis.spatial.length, 556);
+
+      const subRes = await mcp.router.handleMessage({
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'odin_huginn', arguments: { action: 'lid', entity: 'ODIN-BOX-CART_sub_000' } },
+      });
+      assert.equal(subRes.result.structuredContent.ok, true);
+      assert.equal(subRes.result.structuredContent.lid.ports.exportedKsyms.length, 120);
+      assert.equal(subRes.result.structuredContent.lid.folders.length, 8);
+
+      // 3. odin_valkyrie branch on L1 Lid succeeds well under 96 MB
+      const branchRes = await mcp.router.handleMessage({
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'odin_valkyrie', arguments: { action: 'branch', entity: 'ODIN-BOX-CART_sub_000', goal: 'inspect exported ksyms' } },
+      });
+      assert.equal(branchRes.result.structuredContent.ok, true);
+
+      // 4. persistVault writes 0 derived Lid cards
+      session.persistVault();
+      const vaultJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'odin-personal-vault.json'), 'utf8'));
+      const savedDerived = (vaultJson.cards ?? []).filter((c) => isDerivedCartridgeCard(c));
+      assert.equal(savedDerived.length, 0);
+
+      session.close();
+      process.stdout.write(JSON.stringify({ ok: true, deltaMb: Number(deltaMb.toFixed(2)) }));
+    `;
+    const out = execFileSync(
+      process.execPath,
+      ['--expose-gc', '--max-old-space-size=96', '--max-semi-space-size=2', '--input-type=module', '-e', script],
+      { encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

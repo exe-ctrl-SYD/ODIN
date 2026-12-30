@@ -177,10 +177,20 @@ function clonePlainValue<T>(val: T): T {
   return out as T;
 }
 
+function isDerivedCartridgeLidCard(c: CoreCardRecord): boolean {
+  return Boolean(
+    c.fields &&
+      typeof c.fields === 'object' &&
+      (c.fields as Record<string, unknown>).derived_cartridge_lid === true,
+  );
+}
+
 /**
  * Copy-on-write card clone isolating nested field objects/arrays without full JSON round-trips.
+ * Read-only derived cartridge Lid cards are shared by immutable reference to stay under the 96 MB heap cap.
  */
 function cloneCardCopyOnWrite(c: CoreCardRecord): CoreCardRecord {
+  if (isDerivedCartridgeLidCard(c)) return c;
   const clonedFields: Record<string, unknown> = {};
   if (c.fields) {
     for (const [k, v] of Object.entries(c.fields)) {
@@ -701,8 +711,17 @@ export function forkSpeculativeBranch(
       }
     }
   } else {
+    const seedSet = options.seedNuids && options.seedNuids.length > 0 ? new Set(options.seedNuids) : null;
     for (const card of sourceWorld.cards.values()) {
       if (!card || card.deleted) continue;
+      if (
+        isDerivedCartridgeLidCard(card) &&
+        card.nuid !== options.scopeRootNuid &&
+        card.parentPlaceNuid !== options.scopeRootNuid &&
+        !(seedSet && seedSet.has(card.nuid))
+      ) {
+        continue;
+      }
       if (isPrivileged || !obsCtx) {
         eligibleCards.set(card.nuid, card);
       } else {
