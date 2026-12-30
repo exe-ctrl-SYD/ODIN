@@ -8,6 +8,7 @@ import {
   isTaskCardRecord,
   normalizeTaskCardView,
 } from '@workspace/core';
+import { CARTRIDGE_KERNEL_ROOT_NUID } from '@workspace/core-store-json';
 import { ROOT_ANCHOR_NUID, type OdinMcpSession } from './headlessSession';
 import type {
   McpResourceDefinition,
@@ -126,6 +127,7 @@ export function readOdinMcpResource(
     const visibleCards = engine.queries.card
       .list({ worldId, observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator })
       .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
+    const cartridgeLidsCount = session.getCartridgeLidsCount();
     const payload = {
       workspaceId: session.getActiveWorkspaceId(),
       manifest: session.getWorkspaceManifest(),
@@ -139,6 +141,8 @@ export function readOdinMcpResource(
       visibleTbdCount: session.countVisibleTbds(eff.observer, eff.role),
       tick: world.tick,
       mountedCartridges: session.getMountedCartridges().list(),
+      cartridgeLidsCount,
+      ...(cartridgeLidsCount > 0 ? { cartridgeRootNuid: CARTRIDGE_KERNEL_ROOT_NUID } : {}),
     };
     return { uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) };
   }
@@ -222,10 +226,51 @@ export function readOdinMcpResource(
     if (!card) return null;
     const lid = session.extractCardLid(card, eff.observer, eff.role);
     if (!lid) return null;
+    const isSealedToNonCreator =
+      eff.role !== 'creator' && (lid.boundary.state === 'sealed' || lid.boundary.state === 'isolated');
+    const fieldsObj =
+      !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
+        ? (card.fields as Record<string, unknown>)
+        : undefined;
+    let ports =
+      fieldsObj?.ports && typeof fieldsObj.ports === 'object' ? fieldsObj.ports : undefined;
+    let folders: readonly unknown[] | undefined = Array.isArray(fieldsObj?.folders)
+      ? fieldsObj.folders
+      : undefined;
+    if (
+      !ports &&
+      fieldsObj?.derived_cartridge_lid === true &&
+      fieldsObj?.lid_level === 'L1' &&
+      typeof fieldsObj?.subsystem_id === 'string'
+    ) {
+      const hdr = session.getCartridgeShelf()?.loadLidHeader(fieldsObj.subsystem_id);
+      if (hdr) {
+        ports = {
+          exportedKsyms: hdr.exportedKsyms,
+          consumedKsyms: hdr.consumedKsyms,
+          kconfigSymbols: hdr.kconfigSymbols,
+          syscalls: hdr.syscalls,
+          uapiEndpoints: hdr.uapiEndpoints,
+          opsTables: hdr.opsTables,
+        };
+        folders = hdr.folders;
+      }
+    }
     return {
       uri,
       mimeType: 'application/json',
-      text: JSON.stringify({ nuid: card.nuid, title: card.title, sig: card.sig, lid }, null, 2),
+      text: JSON.stringify(
+        {
+          nuid: card.nuid,
+          title: card.title,
+          sig: card.sig,
+          ...(ports ? { ports } : {}),
+          ...(folders ? { folders } : {}),
+          lid,
+        },
+        null,
+        2,
+      ),
     };
   }
 

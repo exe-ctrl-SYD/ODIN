@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { appendVaultWalDeltas, forEachJsonlLineChunked } from './odrerirBlobStore.js';
+import { isDerivedCartridgeCard } from './subsystemCartridges.js';
 import {
   CATALOG_V2,
   InMemoryJournalStore,
@@ -3499,7 +3500,7 @@ function writeCompactWorldDirectAtomicSync(
     const cardState = { first: true };
     const cardParts: string[] = [];
     for (const c of world.cards.values()) {
-      if (!c || c.deleted) continue;
+      if (!c || c.deleted || isDerivedCartridgeCard(c)) continue;
       const s = JSON.stringify(c);
       if (s !== undefined) cardParts.push(s);
       if (cardParts.length >= 64) writeBatch(cardParts, cardState);
@@ -3641,7 +3642,7 @@ export function saveWorldVaultToDisk(
     worldId: world.worldId,
     tick: world.tick,
     settings: world.settings,
-    cards: Array.from(world.cards.values()).filter((c) => !c.deleted),
+    cards: Array.from(world.cards.values()).filter((c) => !c.deleted && !isDerivedCartridgeCard(c)),
     links: world.links,
     epistemicEvents: world.epistemicEvents,
     memories: world.memories,
@@ -5380,6 +5381,10 @@ export {
   SHELF_L0_MAGIC,
   SHELF_L0_VERSION,
   SHELF_L0_HEADER_BYTES,
+  CARTRIDGE_KERNEL_ROOT_NUID,
+  cartridgeLidNuid,
+  isDerivedCartridgeCard,
+  loadSubsystemCartridgeLidHeader,
   buildShelfL0Index,
   compileSubsystemCartridge,
   discoverCartridgeSubsystemSpecs,
@@ -5390,6 +5395,7 @@ export type {
   SubsystemCartridgeFileEntry,
   SubsystemCartridgeSymbolEntry,
   SubsystemCartridgeCatalog,
+  SubsystemCartridgeLidHeader,
   CompileSubsystemCartridgeOptions,
   SubsystemCartridgeBuildReport,
   SubsystemCartridgeBuildSpec,

@@ -14,7 +14,6 @@ import {
   computeCardTransitionDiffs,
   reapplyChangeInWorld,
   revertChangeInWorld,
-  serializeCanonicalActiveWorldState,
   serializeRuntimeWorldState,
 } from '../authoring/index';
 import {
@@ -93,51 +92,21 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-function utf8Bytes(input: string): Uint8Array {
-  const bytes: number[] = [];
-  for (let i = 0; i < input.length; i += 1) {
-    let code = input.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
-      const low = input.charCodeAt(i + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-        i += 1;
-      }
-    }
-    if (code <= 0x7f) {
-      bytes.push(code);
-    } else if (code <= 0x7ff) {
-      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    } else if (code <= 0xffff) {
-      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    } else {
-      bytes.push(
-        0xf0 | (code >> 18),
-        0x80 | ((code >> 12) & 0x3f),
-        0x80 | ((code >> 6) & 0x3f),
-        0x80 | (code & 0x3f),
-      );
-    }
-  }
-  return new Uint8Array(bytes);
-}
-
 function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n));
 }
 
-export function sha256Hex(input: string): string {
-  const msg = utf8Bytes(input);
-  const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
-  const bitLenLo = (msg.length * 8) >>> 0;
-  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(msg);
-  padded[msg.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, bitLenHi, false);
-  view.setUint32(paddedLen - 4, bitLenLo, false);
+export interface Sha256Hasher {
+  update(chunk: string): void;
+  digestHex(): string;
+}
 
+/**
+ * Incremental FIPS 180-4 SHA-256 over UTF-8 text. Unpaired UTF-16 surrogates
+ * are encoded as 3-byte sequences, matching the historical one-shot hasher.
+ * A high surrogate at a chunk boundary is held until the next update/digest.
+ */
+export function createSha256Hasher(): Sha256Hasher {
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
   let h2 = 0x3c6ef372;
@@ -147,10 +116,17 @@ export function sha256Hex(input: string): string {
   let h6 = 0x1f83d9ab;
   let h7 = 0x5be0cd19;
 
+  const block = new Uint8Array(64);
   const w = new Uint32Array(64);
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  let blockLen = 0;
+  let totalBytes = 0;
+  let pendingHigh = -1;
+  let digested = false;
+
+  const compressBlock = (): void => {
     for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false);
+      const j = i * 4;
+      w[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
     }
     for (let i = 16; i < 64; i += 1) {
       const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
@@ -193,11 +169,116 @@ export function sha256Hex(input: string): string {
     h5 = (h5 + f) >>> 0;
     h6 = (h6 + g) >>> 0;
     h7 = (h7 + h) >>> 0;
-  }
+  };
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => word.toString(16).padStart(8, '0'))
-    .join('');
+  const pushByte = (value: number): void => {
+    block[blockLen] = value;
+    blockLen += 1;
+    totalBytes += 1;
+    if (blockLen === 64) {
+      compressBlock();
+      blockLen = 0;
+    }
+  };
+
+  const pushCodePoint = (code: number): void => {
+    if (code <= 0x7f) {
+      pushByte(code);
+    } else if (code <= 0x7ff) {
+      pushByte(0xc0 | (code >> 6));
+      pushByte(0x80 | (code & 0x3f));
+    } else if (code <= 0xffff) {
+      pushByte(0xe0 | (code >> 12));
+      pushByte(0x80 | ((code >> 6) & 0x3f));
+      pushByte(0x80 | (code & 0x3f));
+    } else {
+      pushByte(0xf0 | (code >> 18));
+      pushByte(0x80 | ((code >> 12) & 0x3f));
+      pushByte(0x80 | ((code >> 6) & 0x3f));
+      pushByte(0x80 | (code & 0x3f));
+    }
+  };
+
+  const flushPendingHigh = (): void => {
+    if (pendingHigh >= 0) {
+      pushCodePoint(pendingHigh);
+      pendingHigh = -1;
+    }
+  };
+
+  return {
+    update(chunk: string): void {
+      if (digested) return;
+      let i = 0;
+      if (pendingHigh >= 0) {
+        if (chunk.length === 0) return;
+        const low = chunk.charCodeAt(0);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          pushCodePoint(0x10000 + ((pendingHigh - 0xd800) << 10) + (low - 0xdc00));
+          i = 1;
+        } else {
+          pushCodePoint(pendingHigh);
+        }
+        pendingHigh = -1;
+      }
+      for (; i < chunk.length; i += 1) {
+        let code = chunk.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          if (i + 1 < chunk.length) {
+            const low = chunk.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+              i += 1;
+            }
+          } else {
+            pendingHigh = code;
+            return;
+          }
+        }
+        pushCodePoint(code);
+      }
+    },
+    digestHex(): string {
+      if (!digested) {
+        flushPendingHigh();
+        const bitLenHi = Math.floor((totalBytes * 8) / 0x100000000);
+        const bitLenLo = (totalBytes * 8) >>> 0;
+        block[blockLen] = 0x80;
+        blockLen += 1;
+        if (blockLen > 56) {
+          while (blockLen < 64) {
+            block[blockLen] = 0;
+            blockLen += 1;
+          }
+          compressBlock();
+          blockLen = 0;
+        }
+        while (blockLen < 56) {
+          block[blockLen] = 0;
+          blockLen += 1;
+        }
+        block[56] = (bitLenHi >>> 24) & 0xff;
+        block[57] = (bitLenHi >>> 16) & 0xff;
+        block[58] = (bitLenHi >>> 8) & 0xff;
+        block[59] = bitLenHi & 0xff;
+        block[60] = (bitLenLo >>> 24) & 0xff;
+        block[61] = (bitLenLo >>> 16) & 0xff;
+        block[62] = (bitLenLo >>> 8) & 0xff;
+        block[63] = bitLenLo & 0xff;
+        compressBlock();
+        digested = true;
+      }
+      return [h0, h1, h2, h3, h4, h5, h6, h7]
+        .map((word) => word.toString(16).padStart(8, '0'))
+        .join('');
+    },
+  };
+}
+
+export function sha256Hex(input: string): string {
+  const hasher = createSha256Hasher();
+  hasher.update(input);
+  return hasher.digestHex();
 }
 
 export function computeJournalEnvelopeHash(envelopeWithoutHash: Omit<JournalEventEnvelope, 'hash'>): string {
@@ -2016,8 +2097,166 @@ export function computeWorldProjectionHash(state: CoreWorldState): string {
   return sha256Hex(serializeWorldProjection(state));
 }
 
+/**
+ * Canonical JSON for one active card, matching cloneCoreCard + stableJsonStringify
+ * without retaining a world-sized clone map.
+ */
+function canonicalActiveCardJson(card: CoreCardRecord): string {
+  let clonedFieldMeta: Record<string, CoreFieldMeta> | undefined;
+  if (card.fieldMeta) {
+    clonedFieldMeta = {};
+    for (const [k, v] of Object.entries(card.fieldMeta)) {
+      if (!v || typeof v !== 'object') continue;
+      clonedFieldMeta[k] = v;
+    }
+  }
+  const snapshot: CoreCardRecord = {
+    ...card,
+    tags: card.tags,
+    fields: card.fields,
+    fieldMeta: clonedFieldMeta,
+    ...(card.components !== undefined ? { components: card.components } : {}),
+    selfUnawareFields: card.selfUnawareFields ? card.selfUnawareFields : undefined,
+    utilities: card.utilities ? card.utilities : undefined,
+    ...(card.boundary !== undefined ? { boundary: card.boundary } : {}),
+  };
+  return stableJsonStringify(snapshot);
+}
+
+function writeCanonicalActiveWorldState(state: CoreWorldState, hasher: Sha256Hasher): void {
+  hasher.update('{"cards":{');
+  const cardNuids = Array.from(state.cards.keys()).sort();
+  let firstCard = true;
+  for (let i = 0; i < cardNuids.length; i += 1) {
+    const nuid = cardNuids[i];
+    const card = state.cards.get(nuid)!;
+    if (card.deleted) continue;
+    if (!firstCard) hasher.update(',');
+    firstCard = false;
+    hasher.update(JSON.stringify(nuid));
+    hasher.update(':');
+    hasher.update(canonicalActiveCardJson(card));
+  }
+  hasher.update('},"epistemicEvents":');
+  hasher.update(stableJsonStringify(state.epistemicEvents));
+  hasher.update(',"intents":{');
+  const intentKeys = Array.from(state.intents.keys()).sort();
+  for (let i = 0; i < intentKeys.length; i += 1) {
+    const key = intentKeys[i];
+    if (i > 0) hasher.update(',');
+    hasher.update(JSON.stringify(key));
+    hasher.update(':');
+    hasher.update(stableJsonStringify(state.intents.get(key)!));
+  }
+  hasher.update('},"links":[');
+  const activeLinks: CoreLinkRecord[] = [];
+  for (let i = 0; i < state.links.length; i += 1) {
+    const link = state.links[i];
+    const src = state.cards.get(link.sourceNuid);
+    const tgt = state.cards.get(link.targetNuid);
+    if ((!src || !src.deleted) && (!tgt || !tgt.deleted)) {
+      activeLinks.push(link);
+    }
+  }
+  activeLinks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (let i = 0; i < activeLinks.length; i += 1) {
+    if (i > 0) hasher.update(',');
+    hasher.update(stableJsonStringify(activeLinks[i]));
+  }
+  hasher.update('],"memories":');
+  hasher.update(stableJsonStringify(state.memories));
+  if (state.nuidAliases.size > 0) {
+    hasher.update(',"nuidAliases":{');
+    const aliasKeys = Array.from(state.nuidAliases.keys()).sort();
+    for (let i = 0; i < aliasKeys.length; i += 1) {
+      const key = aliasKeys[i];
+      if (i > 0) hasher.update(',');
+      hasher.update(JSON.stringify(key));
+      hasher.update(':');
+      hasher.update(stableJsonStringify(cloneAliasRecord(state.nuidAliases.get(key)!)));
+    }
+    hasher.update('}');
+  }
+  hasher.update(',"settings":');
+  hasher.update(
+    stableJsonStringify({
+      authoringMode: state.settings.authoringMode,
+      maxPersonaMode: state.settings.maxPersonaMode ?? null,
+      shadowEnabled: state.settings.shadowEnabled,
+      shadowPurpose: state.settings.shadowPurpose ?? null,
+      timeMode: state.settings.timeMode,
+      markSet: [...state.settings.markSet],
+    }),
+  );
+  hasher.update(',"worldId":');
+  hasher.update(stableJsonStringify(state.worldId));
+  hasher.update('}');
+}
+
 export function computeCanonicalWorldHash(state: CoreWorldState): string {
-  return sha256Hex(serializeCanonicalActiveWorldState(state));
+  const hasher = createSha256Hasher();
+  writeCanonicalActiveWorldState(state, hasher);
+  return hasher.digestHex();
+}
+
+/**
+ * Stream a canonical fingerprint of one Valkyrie scope: the supplied nuid set
+ * (scope root + structural descendants) and the links whose endpoints both sit
+ * inside that set. Uses the same card/link canonical JSON as the whole-world hash.
+ */
+export function computeCanonicalScopedWorldHash(
+  state: CoreWorldState,
+  scopeNuids: ReadonlySet<string>,
+): string {
+  const hasher = createSha256Hasher();
+  hasher.update('{"cards":{');
+  const cardNuids = Array.from(state.cards.keys()).sort();
+  let firstCard = true;
+  for (let i = 0; i < cardNuids.length; i += 1) {
+    const nuid = cardNuids[i];
+    if (!scopeNuids.has(nuid)) continue;
+    const card = state.cards.get(nuid)!;
+    if (card.deleted) continue;
+    if (!firstCard) hasher.update(',');
+    firstCard = false;
+    hasher.update(JSON.stringify(nuid));
+    hasher.update(':');
+    hasher.update(canonicalActiveCardJson(card));
+  }
+  hasher.update('},"intents":{');
+  const intentKeys = Array.from(state.intents.keys()).sort();
+  let firstIntent = true;
+  for (let i = 0; i < intentKeys.length; i += 1) {
+    const key = intentKeys[i];
+    if (!scopeNuids.has(key)) continue;
+    if (!firstIntent) hasher.update(',');
+    firstIntent = false;
+    hasher.update(JSON.stringify(key));
+    hasher.update(':');
+    hasher.update(stableJsonStringify(state.intents.get(key)!));
+  }
+  hasher.update('},"links":[');
+  const activeLinks: CoreLinkRecord[] = [];
+  for (let i = 0; i < state.links.length; i += 1) {
+    const link = state.links[i];
+    if (!scopeNuids.has(link.sourceNuid) || !scopeNuids.has(link.targetNuid)) continue;
+    const src = state.cards.get(link.sourceNuid);
+    const tgt = state.cards.get(link.targetNuid);
+    if ((!src || !src.deleted) && (!tgt || !tgt.deleted)) {
+      activeLinks.push(link);
+    }
+  }
+  activeLinks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (let i = 0; i < activeLinks.length; i += 1) {
+    if (i > 0) hasher.update(',');
+    hasher.update(stableJsonStringify(activeLinks[i]));
+  }
+  hasher.update('],"scopeNuids":');
+  hasher.update(stableJsonStringify(Array.from(scopeNuids).sort()));
+  hasher.update(',"worldId":');
+  hasher.update(stableJsonStringify(state.worldId));
+  hasher.update('}');
+  return hasher.digestHex();
 }
 
 export function computeRuntimeWorldHash(state: CoreWorldState): string {

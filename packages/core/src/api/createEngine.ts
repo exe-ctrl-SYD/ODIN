@@ -137,6 +137,7 @@ import {
   InMemoryJournalStore,
   applyJournalEventToWorldState,
   computeCanonPushDiff,
+  computeCanonicalScopedWorldHash,
   computeCanonicalWorldHash,
   computeRuntimeWorldHash,
   computeWorldProjectionHash,
@@ -1370,9 +1371,13 @@ export function createEngine(options: CreateEngineOptions = {}) {
       };
     },
 
-    canonicalHash(params: { worldId?: string } = {}): string {
+    canonicalHash(params: { worldId?: string; scopeNuids?: readonly string[] } = {}): string {
       const worldId = params.worldId ?? 'default';
-      return computeCanonicalWorldHash(store.getWorld(worldId));
+      const world = store.getWorld(worldId);
+      if (params.scopeNuids && params.scopeNuids.length > 0) {
+        return computeCanonicalScopedWorldHash(world, new Set(params.scopeNuids));
+      }
+      return computeCanonicalWorldHash(world);
     },
 
     changes: {

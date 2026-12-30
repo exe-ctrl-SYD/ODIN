@@ -299,6 +299,61 @@ function normalizeRelPath(p: string): string {
   return String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
+export const CARTRIDGE_KERNEL_ROOT_NUID = 'ODIN-BOX-CART_ROOT';
+
+export function cartridgeLidNuid(subsystemId: string): string {
+  return `ODIN-BOX-CART_${validateSubsystemId(subsystemId)}`;
+}
+
+export function isDerivedCartridgeCard(
+  card: { readonly tags?: readonly string[]; readonly fields?: Record<string, unknown> } | null | undefined,
+): boolean {
+  if (!card) return false;
+  if (card.fields?.derived_cartridge_lid === true) return true;
+  if (Array.isArray(card.tags)) {
+    for (let i = 0; i < card.tags.length; i += 1) {
+      const t = card.tags[i];
+      if (typeof t === 'string' && (t.startsWith('cartridge-lid:') || t.startsWith('cartridge:'))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface SubsystemCartridgeLidHeader {
+  readonly version: 1;
+  readonly subsystemId: string;
+  readonly scope: string;
+  readonly includeRoots: readonly string[];
+  readonly fileCount: number;
+  readonly symbolCount: number;
+  readonly cardCount: number;
+  readonly linkCount: number;
+  readonly shardCounts: { readonly public: number; readonly guild: number };
+  readonly shardBytes: { readonly public: number; readonly guild: number };
+  readonly exportedKsyms: readonly string[];
+  readonly consumedKsyms: readonly string[];
+  readonly kconfigSymbols: readonly string[];
+  readonly syscalls: readonly string[];
+  readonly uapiEndpoints: readonly string[];
+  readonly opsTables: readonly string[];
+  readonly folders: readonly string[];
+  readonly romBuildIdentity: string;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly symbolsTruncated: boolean;
+  readonly truncatedSymbolFilesCount: number;
+  readonly symbolsKept: number;
+  readonly symbolsSeen: number;
+  readonly consumedKsymsTruncated: boolean;
+  readonly consumedKsymsKept: number;
+  readonly consumedKsymsSeen: number;
+  readonly seamsTruncated: boolean;
+  readonly truncatedSeamFilesCount: number;
+  readonly seamsKept: number;
+  readonly seamsSeen: number;
+}
+
 /**
  * Loads a subsystem cartridge catalog JSON file from `romDir`.
  */
@@ -313,6 +368,364 @@ export function loadSubsystemCartridgeCatalog(romDir: string): SubsystemCartridg
     return parsed;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Streams a subsystem cartridge catalog header (`cartridge-catalog.json`) in 64 KB chunks
+ * without loading or parsing the `symbols` map (or retaining `files[]`) in RAM, and
+ * strips `secret` shard counts so sealed counts cannot leak onto Lid cards.
+ */
+export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartridgeLidHeader | null {
+  const resolvedRomDir = path.resolve(romDir);
+  const catalogPath = path.join(resolvedRomDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
+  if (!fs.existsSync(catalogPath)) return null;
+
+  let fd = -1;
+  try {
+    const stat = fs.statSync(catalogPath);
+    if (!stat.isFile()) return null;
+    fd = fs.openSync(catalogPath, 'r');
+    const CHUNK_BYTES = 65_536;
+    const rawBuf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let buf = '';
+    let pos = 0;
+    let eof = false;
+
+    const fill = (): boolean => {
+      if (eof) return false;
+      const bytesRead = fs.readSync(fd, rawBuf, 0, CHUNK_BYTES, null);
+      if (bytesRead <= 0) {
+        eof = true;
+        return false;
+      }
+      if (pos > 0) {
+        buf = buf.slice(pos);
+        pos = 0;
+      }
+      buf += rawBuf.toString('utf8', 0, bytesRead);
+      return true;
+    };
+
+    const ensure = (minChars = 1): boolean => {
+      while (buf.length - pos < minChars) {
+        if (!fill()) return buf.length - pos > 0;
+      }
+      return true;
+    };
+
+    const skipWs = (): void => {
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          if (c === 32 || c === 9 || c === 10 || c === 13) pos += 1;
+          else return;
+        }
+        if (!fill()) return;
+      }
+    };
+
+    const peekCode = (): number => {
+      skipWs();
+      return ensure(1) ? buf.charCodeAt(pos) : -1;
+    };
+
+    const readStringSlice = (): string => {
+      const startPos = pos;
+      pos += 1; // opening quote
+      let out = '"';
+      let segStart = pos;
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          if (c === 92 /* \ */) {
+            pos += 1;
+            if (!ensure(1)) throw new SyntaxError('Unterminated escape in JSON string');
+            pos += 1;
+            continue;
+          }
+          if (c === 34 /* " */) {
+            out += buf.slice(segStart, pos + 1);
+            pos += 1;
+            return out;
+          }
+          pos += 1;
+        }
+        out += buf.slice(segStart, pos);
+        if (!fill()) throw new SyntaxError('Unterminated JSON string');
+        segStart = pos;
+      }
+      void startPos;
+    };
+
+    const readBalancedValueSlice = (): string => {
+      skipWs();
+      if (!ensure(1)) throw new SyntaxError('Unexpected end of JSON');
+      const first = buf.charCodeAt(pos);
+      if (first === 34) return readStringSlice();
+      if (first === 123 || first === 91) {
+        let out = '';
+        let segStart = pos;
+        let depth = 0;
+        while (true) {
+          while (pos < buf.length) {
+            const c = buf.charCodeAt(pos);
+            if (c === 34) {
+              out += buf.slice(segStart, pos);
+              out += readStringSlice();
+              segStart = pos;
+              continue;
+            }
+            if (c === 123 || c === 91) {
+              depth += 1;
+              pos += 1;
+            } else if (c === 125 || c === 93) {
+              depth -= 1;
+              pos += 1;
+              if (depth === 0) {
+                out += buf.slice(segStart, pos);
+                return out;
+              }
+            } else {
+              pos += 1;
+            }
+          }
+          out += buf.slice(segStart, pos);
+          if (!fill()) throw new SyntaxError('Unterminated JSON container');
+          segStart = pos;
+        }
+      }
+      let out = '';
+      let segStart = pos;
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) {
+            out += buf.slice(segStart, pos);
+            if (!out) throw new SyntaxError('Unexpected token in JSON');
+            return out;
+          }
+          pos += 1;
+        }
+        out += buf.slice(segStart, pos);
+        if (!fill()) return out;
+        segStart = pos;
+      }
+    };
+
+    const skipBalancedValue = (): void => {
+      skipWs();
+      if (!ensure(1)) return;
+      const first = buf.charCodeAt(pos);
+      if (first === 34) {
+        pos += 1;
+        while (true) {
+          while (pos < buf.length) {
+            const c = buf.charCodeAt(pos);
+            if (c === 92) {
+              pos += 1;
+              if (!ensure(1)) return;
+              pos += 1;
+              continue;
+            }
+            if (c === 34) {
+              pos += 1;
+              return;
+            }
+            pos += 1;
+          }
+          if (!fill()) return;
+        }
+      }
+      if (first === 123 || first === 91) {
+        let depth = 0;
+        let inStr = false;
+        while (true) {
+          while (pos < buf.length) {
+            const c = buf.charCodeAt(pos);
+            if (inStr) {
+              if (c === 92) {
+                pos += 1;
+                if (!ensure(1)) return;
+                pos += 1;
+                continue;
+              }
+              if (c === 34) inStr = false;
+              pos += 1;
+              continue;
+            }
+            if (c === 34) {
+              inStr = true;
+              pos += 1;
+            } else if (c === 123 || c === 91) {
+              depth += 1;
+              pos += 1;
+            } else if (c === 125 || c === 93) {
+              depth -= 1;
+              pos += 1;
+              if (depth === 0) return;
+            } else {
+              pos += 1;
+            }
+          }
+          if (!fill()) return;
+        }
+      }
+      while (true) {
+        while (pos < buf.length) {
+          const c = buf.charCodeAt(pos);
+          if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) return;
+          pos += 1;
+        }
+        if (!fill()) return;
+      }
+    };
+
+    const folderSet = new Set<string>();
+    const streamFilesForFolders = (): void => {
+      if (peekCode() !== 91 /* [ */) {
+        skipBalancedValue();
+        return;
+      }
+      pos += 1;
+      let firstElem = true;
+      while (true) {
+        const ch = peekCode();
+        if (ch === 93 /* ] */) {
+          pos += 1;
+          return;
+        }
+        if (!firstElem) {
+          if (ch !== 44) throw new SyntaxError('Expected "," in files array');
+          pos += 1;
+        }
+        firstElem = false;
+        const elemRaw = readBalancedValueSlice();
+        const entry = JSON.parse(elemRaw) as SubsystemCartridgeFileEntry;
+        if (entry && entry.shard !== 'secret' && typeof entry.filePath === 'string') {
+          const norm = normalizeRelPath(entry.filePath);
+          const dir = path.posix.dirname(norm);
+          if (dir && dir !== '.') folderSet.add(dir);
+        }
+      }
+    };
+
+    if (peekCode() !== 123 /* { */) return null;
+    pos += 1;
+
+    const headerObj: Record<string, unknown> = {};
+    let firstProp = true;
+    while (true) {
+      const ch = peekCode();
+      if (ch === 125 /* } */ || ch === -1) {
+        if (ch === 125) pos += 1;
+        break;
+      }
+      if (!firstProp) {
+        if (ch !== 44 /* , */) throw new SyntaxError('Expected "," in catalog header');
+        pos += 1;
+      }
+      firstProp = false;
+      if (peekCode() !== 34) throw new SyntaxError('Expected property key in catalog header');
+      const key = JSON.parse(readStringSlice()) as string;
+      if (peekCode() !== 58 /* : */) throw new SyntaxError('Expected ":" after property key');
+      pos += 1;
+
+      if (key === 'symbols') {
+        skipBalancedValue();
+      } else if (key === 'files') {
+        streamFilesForFolders();
+      } else {
+        headerObj[key] = JSON.parse(readBalancedValueSlice());
+      }
+    }
+
+    if (headerObj.version !== 1 || typeof headerObj.subsystemId !== 'string') {
+      return null;
+    }
+
+    const rawShardCounts = (headerObj.shardCounts ?? {}) as Record<string, unknown>;
+    const rawShardBytes = (headerObj.shardBytes ?? {}) as Record<string, unknown>;
+    const shardCounts = {
+      public: typeof rawShardCounts.public === 'number' ? rawShardCounts.public : 0,
+      guild: typeof rawShardCounts.guild === 'number' ? rawShardCounts.guild : 0,
+    };
+    const shardBytes = {
+      public: typeof rawShardBytes.public === 'number' ? rawShardBytes.public : 0,
+      guild: typeof rawShardBytes.guild === 'number' ? rawShardBytes.guild : 0,
+    };
+    const strArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    const numVal = (v: unknown, fallback = 0): number =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : fallback;
+
+    const symbolsTruncated = headerObj.symbolsTruncated === true;
+    const consumedKsymsTruncated = headerObj.consumedKsymsTruncated === true;
+    const seamsTruncated = headerObj.seamsTruncated === true;
+    const indexStatus: ShelfL0IndexStatus =
+      headerObj.indexStatus === 'UNINDEXED'
+        ? 'UNINDEXED'
+        : headerObj.indexStatus === 'TRUNCATED' ||
+            symbolsTruncated ||
+            consumedKsymsTruncated ||
+            seamsTruncated
+          ? 'TRUNCATED'
+          : 'INDEXED';
+
+    const fileCount = numVal(headerObj.fileCount);
+    const symbolCount = numVal(headerObj.symbolCount);
+    const cardCount = numVal(headerObj.cardCount);
+    const linkCount = numVal(headerObj.linkCount);
+    const romBuildIdentity = createHash('sha256')
+      .update(
+        `${headerObj.subsystemId}\0${fileCount}\0${symbolCount}\0${cardCount}\0${linkCount}\0${shardBytes.public}\0${shardBytes.guild}\0${stat.size}`,
+      )
+      .digest('hex')
+      .slice(0, 16);
+
+    const consumedKsyms = strArr(headerObj.consumedKsyms);
+    return {
+      version: 1,
+      subsystemId: headerObj.subsystemId,
+      scope: typeof headerObj.scope === 'string' ? headerObj.scope : headerObj.subsystemId,
+      includeRoots: strArr(headerObj.includeRoots),
+      fileCount,
+      symbolCount,
+      cardCount,
+      linkCount,
+      shardCounts,
+      shardBytes,
+      exportedKsyms: strArr(headerObj.exportedKsyms),
+      consumedKsyms,
+      kconfigSymbols: strArr(headerObj.kconfigSymbols),
+      syscalls: strArr(headerObj.syscalls),
+      uapiEndpoints: strArr(headerObj.uapiEndpoints),
+      opsTables: strArr(headerObj.opsTables),
+      folders: Array.from(folderSet).sort(compareCodeUnit),
+      romBuildIdentity,
+      indexStatus,
+      symbolsTruncated,
+      truncatedSymbolFilesCount: numVal(headerObj.truncatedSymbolFilesCount),
+      symbolsKept: numVal(headerObj.symbolsKept, symbolCount),
+      symbolsSeen: numVal(headerObj.symbolsSeen, symbolCount),
+      consumedKsymsTruncated,
+      consumedKsymsKept: numVal(headerObj.consumedKsymsKept, consumedKsyms.length),
+      consumedKsymsSeen: numVal(headerObj.consumedKsymsSeen, consumedKsyms.length),
+      seamsTruncated,
+      truncatedSeamFilesCount: numVal(headerObj.truncatedSeamFilesCount),
+      seamsKept: numVal(headerObj.seamsKept),
+      seamsSeen: numVal(headerObj.seamsSeen),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
   }
 }
 
@@ -1650,6 +2063,32 @@ export class SubsystemCartridgeShelf {
       if (fn(cat) === false) break;
     }
     return loadedCount;
+  }
+
+  public forEachLidHeader(fn: (hdr: SubsystemCartridgeLidHeader) => void): number {
+    const discovered = discoverCartridgeDirs(this.cartridgesDir);
+    let count = 0;
+    for (let i = 0; i < discovered.length; i += 1) {
+      const hdr = loadSubsystemCartridgeLidHeader(discovered[i].romDir);
+      if (!hdr) continue;
+      count += 1;
+      fn(hdr);
+    }
+    return count;
+  }
+
+  public listLidHeaders(): SubsystemCartridgeLidHeader[] {
+    const out: SubsystemCartridgeLidHeader[] = [];
+    this.forEachLidHeader((hdr) => {
+      out.push(hdr);
+    });
+    return out;
+  }
+
+  public loadLidHeader(subsystemId: string): SubsystemCartridgeLidHeader | null {
+    const safeId = validateSubsystemId(subsystemId);
+    const romDir = this.getRomDir(safeId);
+    return loadSubsystemCartridgeLidHeader(romDir);
   }
 
   public listAvailable(_role: ObserverRole = 'creator'): SubsystemCartridgeSummary[] {
