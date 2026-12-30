@@ -321,7 +321,11 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
         const planRes = soundGjallarhornPlan(
           world,
           { observer: eff.observer, role: eff.role, actingForCreator: eff.actingForCreator },
-          { changedPaths, ...(args.limit !== undefined ? { limit: args.limit } : {}) },
+          {
+            changedPaths,
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+            cartridgeShelf: session.getCartridgeShelf?.() ?? undefined,
+          },
         );
         if (isGjallarhornAmbiguous(planRes)) {
           return formatKvasirRefError(
@@ -1677,7 +1681,8 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
 
       if (args.action === 'gar_recall') {
         const cortex = session.getSituationalCortex();
-        const rawTokens = (args.queryTokens ?? ['general']).map((t) => t.toLowerCase());
+        const originalTokens = (args.queryTokens ?? []).map((t) => String(t).trim()).filter(Boolean);
+        const rawTokens = (originalTokens.length > 0 ? originalTokens : ['general']).map((t) => t.toLowerCase());
         const clueWeights: Record<string, number> = {};
         for (const t of rawTokens) clueWeights[t] = 1000;
         const ctx = cortex.makeContext(rawTokens, clueWeights, eff.observer);
@@ -1685,35 +1690,90 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
         const fitMap = cortex.getFitMapForContext(ctx, session.getLexicon());
 
         // Surface real visible vault Lids & associative links matching queryTokens
+        const topK = args.topK ?? 8;
         const qStr = rawTokens.join(' ');
-        const hits = session.getGeriFrekiIndex().search(qStr, args.topK ?? 8);
+        const hits = session.getGeriFrekiIndex().search(qStr, topK);
         const adj = getWorldAdjacencyIndex(world);
-        const recalledLids: Array<{ nuid: string; title: string; category: string; scoreMilli: number; summary: string; edges: string[] }> = [];
-        for (const h of hits) {
-          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
-          if (!c || c.nuid === ROOT_ANCHOR_NUID) continue;
+        const seenNuids = new Set<string>();
+        const recalledLids: Array<{
+          nuid: string;
+          title: string;
+          category: string;
+          scoreMilli: number;
+          summary: string;
+          edges: string[];
+          answerLabel?: string;
+          cartridgeSubsystemId?: string;
+        }> = [];
+        const collectEdges = (
+          adjIdx: ReturnType<typeof getWorldAdjacencyIndex>,
+          nuid: string,
+        ): string[] => {
           const edges: string[] = [];
-          for (const l of [...(adj.out.get(c.nuid) ?? []), ...(adj.inc.get(c.nuid) ?? [])].slice(0, 4)) {
+          for (const l of [...(adjIdx.out.get(nuid) ?? []), ...(adjIdx.inc.get(nuid) ?? [])].slice(0, 4)) {
             if (l.isSecret && eff.role !== 'creator') continue;
-            const otherId = l.sourceNuid === c.nuid ? l.targetNuid : l.sourceNuid;
+            const otherId = l.sourceNuid === nuid ? l.targetNuid : l.sourceNuid;
             const oc = world.cards.get(otherId);
             if (oc && !oc.deleted) {
-              edges.push(l.sourceNuid === c.nuid ? `>>${l.relationshipType}>> [[${oc.title}]]` : `<<${l.relationshipType}<< [[${oc.title}]]`);
+              edges.push(l.sourceNuid === nuid ? `>>${l.relationshipType}>> [[${oc.title}]]` : `<<${l.relationshipType}<< [[${oc.title}]]`);
             }
           }
+          return edges;
+        };
+        for (const h of hits) {
+          const c = session.findVisibleCardByRef(h.nuid, eff.observer, eff.role);
+          if (!c || c.nuid === ROOT_ANCHOR_NUID || seenNuids.has(c.nuid)) continue;
+          seenNuids.add(c.nuid);
           recalledLids.push({
             nuid: c.nuid,
             title: c.title,
             category: getCardCategoryLabel(c),
             scoreMilli: h.scoreMilli,
             summary: getCardSummary(c).slice(0, 140),
-            edges,
+            edges: collectEdges(adj, c.nuid),
           });
         }
 
-        const lidLines = recalledLids.map(
+        let cartridgeHitsCount = 0;
+        if (originalTokens.length > 0 && session.searchCartridgeShelfL0) {
+          const cartSearch = session.searchCartridgeShelfL0(
+            originalTokens.join(' '),
+            eff.observer,
+            eff.role,
+            { maxHits: Math.min(topK, 8), queryTokens: originalTokens },
+          );
+          if (cartSearch.hits.length > 0) {
+            const adjAfter = getWorldAdjacencyIndex(world);
+            for (const ch of cartSearch.hits) {
+              if (seenNuids.has(ch.card.nuid)) continue;
+              seenNuids.add(ch.card.nuid);
+              const exactMatch = originalTokens.some(
+                (t) => t === ch.card.title || t === ch.card.fields?.symbol_name || t === ch.filePath,
+              );
+              const scoreMilli = exactMatch ? 980 : 860;
+              recalledLids.push({
+                nuid: ch.card.nuid,
+                title: ch.card.title,
+                category: getCardCategoryLabel(ch.card),
+                scoreMilli,
+                summary: getCardSummary(ch.card).slice(0, 140),
+                edges: collectEdges(adjAfter, ch.card.nuid),
+                answerLabel: ch.answerLabel,
+                cartridgeSubsystemId: ch.subsystemId,
+              });
+              cartridgeHitsCount += 1;
+            }
+          }
+        }
+
+        recalledLids.sort(
+          (a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.title, b.title) || compareCodeUnit(a.nuid, b.nuid),
+        );
+        const topRecalled = recalledLids.slice(0, topK);
+
+        const lidLines = topRecalled.map(
           (r) =>
-            `- [[${r.title}]] (${r.nuid}) [${r.category}] score=${r.scoreMilli}${r.summary ? `\n    ${r.summary}` : ''}${r.edges.length ? `\n    edges: ${r.edges.join(' ; ')}` : ''}`,
+            `- [[${r.title}]] (${r.nuid}) [${r.category}] score=${r.scoreMilli}${r.answerLabel ? ` [${r.answerLabel}${r.cartridgeSubsystemId ? ` | cartridge:${r.cartridgeSubsystemId}` : ''}]` : ''}${r.summary ? `\n    ${r.summary}` : ''}${r.edges.length ? `\n    edges: ${r.edges.join(' ; ')}` : ''}`,
         );
 
         return makeToolResult(
@@ -1727,7 +1787,8 @@ export function createCognitiveAndSindriTools(session: OdinMcpSession): McpToolD
             contextSig: ctx.sig,
             novelty,
             fitMap,
-            recalledLids,
+            recalledLids: topRecalled,
+            ...(cartridgeHitsCount > 0 ? { cartridgeHitsCount } : {}),
             telemetry: cortex.getTelemetry(),
           },
         );

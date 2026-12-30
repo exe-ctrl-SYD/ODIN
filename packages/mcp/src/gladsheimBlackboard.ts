@@ -47,7 +47,12 @@ import {
   type CrossBoxBridgeProposal,
   type YmirSandboxVerdict,
 } from '@workspace/swarm';
-import { ROOT_ANCHOR_NUID, getCardSummary, type OdinMcpSession } from './headlessSession';
+import {
+  ROOT_ANCHOR_NUID,
+  getCardSummary,
+  isTransientCartridgeBoxCard,
+  type OdinMcpSession,
+} from './headlessSession';
 import { isSleipnirEarMatch } from './sleipnirReflex';
 
 export const GLADSHEIM_CODENAME = 'Gladsheim';
@@ -212,6 +217,7 @@ export function runGladsheimBlackboardSolve(
   let sealedSkippedCount = 0;
   const accessibleCards: CoreCardRecord[] = [];
   for (const c of allVisible) {
+    if (isTransientCartridgeBoxCard(c)) continue;
     if (!isCreator && (isCardRestricted(c) || isCardHeimdallBoundaryRestricted(world, c))) {
       sealedSkippedCount += 1;
       continue;
@@ -239,6 +245,23 @@ export function runGladsheimBlackboardSolve(
         const card = accessibleByNuid.get(hit.nuid);
         if (card && poolMap.size < MAX_BLACKBOARD_POOL) {
           poolMap.set(card.nuid, card);
+        }
+      }
+    }
+    if (session.searchCartridgeShelfL0 && poolMap.size < MAX_BLACKBOARD_POOL) {
+      const cartRes = session.searchCartridgeShelfL0(query, options.observer, options.role, {
+        maxHits: 6,
+      });
+      for (const ch of cartRes.hits) {
+        if (poolMap.size >= MAX_BLACKBOARD_POOL) break;
+        if (!isCreator && (isCardRestricted(ch.card) || isCardHeimdallBoundaryRestricted(world, ch.card))) {
+          sealedSkippedCount += 1;
+          continue;
+        }
+        accessibleByNuid.set(ch.card.nuid, ch.card);
+        if (!poolMap.has(ch.card.nuid)) {
+          poolMap.set(ch.card.nuid, ch.card);
+          demandPagedCount += 1;
         }
       }
     }

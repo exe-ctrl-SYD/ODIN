@@ -121,6 +121,7 @@ import {
   getCardSummary,
   getDefaultTemplateIdSafe,
   inferCardSigSafe,
+  isTransientCartridgeBoxCard,
   normalizeMcpAxis,
   getWorldAdjacencyEpoch,
   normalizeMcpDirection,
@@ -565,6 +566,22 @@ function formatLidSummaryLine(
     }
   }
 
+  const fieldsObj =
+    !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
+      ? (card.fields as Record<string, unknown>)
+      : undefined;
+  const answerLabel =
+    typeof fieldsObj?.cartridge_answer_label === 'string'
+      ? fieldsObj.cartridge_answer_label
+      : undefined;
+  const cartridgeSubsystemId =
+    typeof fieldsObj?.cartridge_subsystem_id === 'string'
+      ? fieldsObj.cartridge_subsystem_id
+      : undefined;
+  const cartridgeBadge = answerLabel
+    ? ` [${answerLabel}${cartridgeSubsystemId ? ` | cartridge:${cartridgeSubsystemId}` : ''}]`
+    : '';
+
   const catLabel = getCardCategoryLabel(card);
   const summary = isSealedToNonCreator
     ? String(lidView.boundary.summaryDigest ?? '').trim()
@@ -572,15 +589,11 @@ function formatLidSummaryLine(
   const summaryDisplay = summary.length > 240 ? `${summary.slice(0, 239)}…` : summary;
   const overflowSuffix = totalVisibleEdges > edges.length ? ` (+${totalVisibleEdges - edges.length} more)` : '';
   const line = [
-    `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}`,
+    `@LID [[${card.title}]] (${card.nuid}) [${catLabel}] boundary=${boundaryState} tbd=${tbdCount}${cartridgeBadge}`,
     ...(summaryDisplay ? [`  summary: ${summaryDisplay}`] : []),
     ...(edges.length > 0 ? [`  edges: ${edges.join(' ; ')}${overflowSuffix}`] : []),
   ].join('\n');
 
-  const fieldsObj =
-    !isSealedToNonCreator && card.fields && typeof card.fields === 'object'
-      ? (card.fields as Record<string, unknown>)
-      : undefined;
   let ports =
     fieldsObj?.ports && typeof fieldsObj.ports === 'object' ? fieldsObj.ports : undefined;
   let folders: readonly unknown[] | undefined = Array.isArray(fieldsObj?.folders)
@@ -605,15 +618,6 @@ function formatLidSummaryLine(
       folders = hdr.folders;
     }
   }
-
-  const answerLabel =
-    typeof fieldsObj?.cartridge_answer_label === 'string'
-      ? fieldsObj.cartridge_answer_label
-      : undefined;
-  const cartridgeSubsystemId =
-    typeof fieldsObj?.cartridge_subsystem_id === 'string'
-      ? fieldsObj.cartridge_subsystem_id
-      : undefined;
 
   return {
     line,
@@ -1493,6 +1497,28 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
               .filter((c) => c.nuid !== ROOT_ANCHOR_NUID);
           }
         }
+        // Keep search independent of hot-cache history: drop transient Box copies before merging deterministic L0 hits.
+        rawHits = rawHits.filter((c) => !isTransientCartridgeBoxCard(c));
+        let cartSearch: ReturnType<NonNullable<OdinMcpSession['searchCartridgeShelfL0']>> | undefined;
+        let cartridgeHitsCount = 0;
+        const cartridgeSubsystemSet = new Set<string>();
+        if (q && session.searchCartridgeShelfL0) {
+          cartSearch = session.searchCartridgeShelfL0(q, eff.observer, eff.role, {
+            maxHits: Math.min(limit, 8),
+            exact: Boolean(args.exact),
+          });
+          if (cartSearch.hits.length > 0) {
+            const seenNuids = new Set(rawHits.map((c) => c.nuid));
+            for (const ch of cartSearch.hits) {
+              if (seenNuids.has(ch.card.nuid)) continue;
+              seenNuids.add(ch.card.nuid);
+              rawHits.push(ch.card);
+              cartridgeHitsCount += 1;
+              cartridgeSubsystemSet.add(ch.subsystemId);
+            }
+          }
+        }
+        const cartridgeSubsystems = Array.from(cartridgeSubsystemSet).sort(compareCodeUnit);
         const foldedSearchTerms = q ? tokenizeArchitecturalQuery(q) : [];
         let hybridTopHits: Array<{
           id: string;
@@ -1579,12 +1605,16 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           const lid = entry.lid;
           const rawSummary = typeof lid.summary === 'string' ? lid.summary.trim() : '';
           const shortSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 99)}…` : rawSummary;
+          const answerLabel = typeof lid.answerLabel === 'string' ? lid.answerLabel : '';
+          const cartridgeSubsystemId = typeof lid.cartridgeSubsystemId === 'string' ? lid.cartridgeSubsystemId : '';
           return {
             nuid: String(lid.nuid ?? ''),
             title: String(lid.title ?? ''),
             sig: String(lid.sig ?? ''),
             boundary: String(lid.boundaryState ?? 'open'),
             ...(shortSummary ? { summary: shortSummary } : {}),
+            ...(answerLabel ? { answerLabel } : {}),
+            ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
           };
         });
         const searchPkt = serializeMcpContextPacket({
@@ -1628,6 +1658,10 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           lids: lids.map((l) => l.lid),
           ...(hybridTopHits ? { hybridTopHits } : {}),
           ...(demandPagedCount > 0 ? { demandPagedCount } : {}),
+          ...(cartridgeHitsCount > 0 ? { cartridgeHitsCount, cartridgeSubsystems } : {}),
+          ...(cartSearch && cartSearch.truncatedCartridges.length > 0
+            ? { truncatedCartridges: cartSearch.truncatedCartridges }
+            : {}),
           tokensIn: searchPkt.tokensIn,
           tokensOut: searchPkt.tokensOut,
           estimatedTokens: searchPkt.estimatedTokens,
@@ -4327,7 +4361,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
         if (qLow) {
           const allCards = world.cards;
           for (const raw of allCards.values()) {
-            if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID) continue;
+            if (!raw || raw.deleted || raw.nuid === ROOT_ANCHOR_NUID || isTransientCartridgeBoxCard(raw)) continue;
             const titleLow = raw.title.trim().toLowerCase();
             let titleScore = 0;
             if (titleLow === qLow) {
@@ -4360,6 +4394,27 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           }
         }
 
+        // 3. Deterministic L0 cartridge shelf routing (never writes cartridge Box cards into GeriFrekiIndex)
+        let cartridgeHitsCount = 0;
+        if (q && session.searchCartridgeShelfL0) {
+          const qNormPath = q.replace(/\\/g, '/').replace(/^\.\//, '');
+          const cartSearch = session.searchCartridgeShelfL0(q, eff.observer, eff.role, {
+            maxHits: Math.min(topK, 8),
+          });
+          for (const ch of cartSearch.hits) {
+            const exactCart =
+              ch.card.title === q ||
+              ch.card.fields?.symbol_name === q ||
+              (qNormPath.length > 0 && ch.filePath === qNormPath);
+            const scoreMilli = exactCart ? 980 : 860;
+            const prev = byNuid.get(ch.card.nuid);
+            if (!prev || scoreMilli > prev.scoreMilli) {
+              byNuid.set(ch.card.nuid, { scoreMilli, card: ch.card });
+              if (!prev) cartridgeHitsCount += 1;
+            }
+          }
+        }
+
         const merged = Array.from(byNuid.values())
           .sort((a, b) => b.scoreMilli - a.scoreMilli || compareCodeUnit(a.card.title, b.card.title) || compareCodeUnit(a.card.nuid, b.card.nuid))
           .slice(0, topK);
@@ -4379,7 +4434,18 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
           {
             ok: true,
             action: 'semantic_search',
-            hits: visibleHits.map((h) => ({ scoreMilli: h.scoreMilli, lid: h.lid })),
+            ...(cartridgeHitsCount > 0 ? { cartridgeHitsCount } : {}),
+            hits: visibleHits.map((h) => {
+              const answerLabel = typeof h.lid.answerLabel === 'string' ? h.lid.answerLabel : '';
+              const cartridgeSubsystemId =
+                typeof h.lid.cartridgeSubsystemId === 'string' ? h.lid.cartridgeSubsystemId : '';
+              return {
+                scoreMilli: h.scoreMilli,
+                lid: h.lid,
+                ...(answerLabel ? { answerLabel } : {}),
+                ...(cartridgeSubsystemId ? { cartridgeSubsystemId } : {}),
+              };
+            }),
           },
         );
       }

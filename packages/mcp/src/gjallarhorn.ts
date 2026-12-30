@@ -22,6 +22,10 @@ import {
   type ReadObserverContext,
 } from '@workspace/core';
 import {
+  isDerivedCartridgeCard,
+  type SubsystemCartridgeShelf,
+} from '@workspace/core-store-json';
+import {
   isKvasirRefAmbiguous,
   kvasirResolveCardRef,
   normalizeRepoPath,
@@ -173,6 +177,8 @@ export interface BreakerPlanSuccess {
     readonly title: string;
     readonly filePath?: string;
     readonly matchedBy: string;
+    readonly cartridgeSubsystemId?: string;
+    readonly answerLabel?: string;
   }[];
   readonly coverage: BreakerCoverage;
   readonly hubThresholdPct: number;
@@ -216,6 +222,7 @@ export interface PlanBreakerBoardOptions {
   readonly limit?: number;
   readonly routeCache?: GjallarhornRouteCache;
   readonly edgeUpdates?: readonly GjallarhornEdgeUpdate[];
+  readonly cartridgeShelf?: SubsystemCartridgeShelf | null;
 }
 
 export interface FormatBreakerReceiptInput {
@@ -388,6 +395,33 @@ interface VisibleGraph {
   readonly barrelDirectCircuitsByNuid: Map<string, Set<string>>;
 }
 
+function isTransientCartridgeBoxCard(
+  card: { readonly tags?: readonly string[]; readonly fields?: Record<string, unknown> } | null | undefined,
+): boolean {
+  return isDerivedCartridgeCard(card) && card?.fields?.derived_cartridge_lid !== true;
+}
+
+function isCardHeimdallVisibleForBreaker(
+  world: CoreWorldState,
+  card: CoreCardRecord,
+  obsCtx: ReadObserverContext,
+  epIdx: ReturnType<typeof buildEpistemicWorldIndex>,
+): boolean {
+  if (obsCtx.role === 'creator') return true;
+  if (isColdStorageCard(card)) return false;
+  const bState = card.boundary?.state ?? 'open';
+  const clearance = card.boundary?.clearance ?? 'public';
+  if (
+    bState === 'sealed' ||
+    bState === 'isolated' ||
+    clearance === 'author-only' ||
+    clearance === 'hidden'
+  ) {
+    return false;
+  }
+  return Boolean(filterCardForObserver(world, card, obsCtx, epIdx));
+}
+
 function buildVisibleBreakerGraph(
   world: CoreWorldState,
   obsCtx: ReadObserverContext,
@@ -400,7 +434,7 @@ function buildVisibleBreakerGraph(
   const testPathsFromSymbols = new Set<string>();
 
   for (const raw of world.cards.values()) {
-    if (!raw || raw.deleted) continue;
+    if (!raw || raw.deleted || isDerivedCartridgeCard(raw)) continue;
     if (!includeCold && isColdStorageCard(raw)) continue;
     const vis = filterCardForObserver(world, raw, obsCtx, epIdx);
     if (!vis || isHubAnchorCard(vis)) continue;
@@ -880,6 +914,8 @@ export function soundGjallarhornPlan(
     title: string;
     filePath?: string;
     matchedBy: string;
+    cartridgeSubsystemId?: string;
+    answerLabel?: string;
   }> = [];
 
   const rawChanged = (options.changedPaths ?? [])
@@ -897,21 +933,113 @@ export function soundGjallarhornPlan(
     }
 
     const res = kvasirResolveCardRef(world, rawRef, obsCtx, { epistemicIndex: epIdx });
+    let liveCard: CoreCardRecord | undefined;
+    let liveMatchedBy = '';
     if (isKvasirRefAmbiguous(res)) {
-      return {
-        ok: false,
-        error: 'ambiguous_ref',
-        ref: rawRef,
-        candidates: res.candidates,
-      };
+      const liveCandidates = res.candidates.filter(
+        (cand) => !isTransientCartridgeBoxCard(world.cards.get(cand.nuid)),
+      );
+      if (liveCandidates.length >= 2) {
+        return {
+          ok: false,
+          error: 'ambiguous_ref',
+          ref: rawRef,
+          candidates: liveCandidates,
+        };
+      }
+      if (liveCandidates.length === 1) {
+        const only = liveCandidates[0];
+        const candCard = world.cards.get(only.nuid);
+        if (candCard) {
+          liveCard = filterCardForObserver(world, candCard, obsCtx, epIdx) ?? candCard;
+          liveMatchedBy = only.matchedBy;
+        }
+      }
+    } else if (res.ok && !isTransientCartridgeBoxCard(res.card)) {
+      liveCard = res.card;
+      liveMatchedBy = res.matchedBy;
     }
 
-    if (!res.ok) {
-      reasons.add(`UNMAPPED_ORPHAN:${normalizeRepoPath(rawRef)}`);
+    if (liveCard && liveCard.fields?.derived_cartridge_lid === true) {
+      const subId =
+        typeof liveCard.fields.subsystem_id === 'string'
+          ? liveCard.fields.subsystem_id
+          : liveCard.title;
+      const normPath = normalizeRepoPath(rawRef);
+      resolvedInputs.push({
+        input: rawRef,
+        nuid: liveCard.nuid,
+        title: liveCard.title,
+        ...(normPath ? { filePath: normPath } : {}),
+        matchedBy: liveMatchedBy,
+        cartridgeSubsystemId: subId,
+      });
+      reasons.add(`IN_CARTRIDGE:${subId}:${normPath}`);
       continue;
     }
 
-    const card = res.card;
+    if (!liveCard) {
+      if (options.cartridgeShelf) {
+        const shelfRes = options.cartridgeShelf.resolveRefInShelf(rawRef, {
+          role: obsCtx.role,
+          autoMount: true,
+          maxCandidates: 8,
+        });
+        const visibleHits = shelfRes.hits
+          .filter((h) => isCardHeimdallVisibleForBreaker(world, h.card, obsCtx, epIdx))
+          .sort(
+            (a, b) =>
+              compareCodeUnit(a.nuid, b.nuid) ||
+              compareCodeUnit(a.subsystemId, b.subsystemId),
+          );
+        if (
+          visibleHits.length > 1 &&
+          shelfRes.matchedBy !== 'file_path' &&
+          shelfRes.matchedBy !== 'nuid'
+        ) {
+          const candidates: KvasirCandidateSummary[] = visibleHits.map((h) => ({
+            nuid: h.nuid,
+            title: h.card.title,
+            sig: String(h.card.sig || h.card.type || 'CPT'),
+            ...(h.filePath ? { filePath: h.filePath } : {}),
+            matchedBy: shelfRes.matchedBy === 'sub_anchor' ? 'sub_anchor' : 'symbol_exact',
+          }));
+          return {
+            ok: false,
+            error: 'ambiguous_ref',
+            ref: rawRef,
+            candidates,
+          };
+        }
+        if (visibleHits.length > 0) {
+          const orderedHits = [...visibleHits].sort(
+            (a, b) =>
+              compareCodeUnit(a.subsystemId, b.subsystemId) ||
+              compareCodeUnit(a.filePath, b.filePath) ||
+              compareCodeUnit(a.nuid, b.nuid),
+          );
+          for (const hit of orderedHits) {
+            const fp = hit.filePath || normalizeRepoPath(rawRef);
+            resolvedInputs.push({
+              input: rawRef,
+              nuid: hit.nuid,
+              title: hit.card.title,
+              ...(fp ? { filePath: fp } : {}),
+              matchedBy: `cartridge:${shelfRes.matchedBy}`,
+              cartridgeSubsystemId: hit.subsystemId,
+              answerLabel: shelfRes.answerLabel,
+            });
+            if (fp) impactedFileSet.add(fp);
+            reasons.add(`IN_CARTRIDGE:${hit.subsystemId}:${fp}`);
+          }
+          continue;
+        }
+      }
+      reasons.add(`NOT_IN_VAULT:${normalizeRepoPath(rawRef)}`);
+      continue;
+    }
+
+    const card = liveCard;
     const owningMod = graph.owningModByNuid.get(card.nuid) ?? (isModCard(card) ? card : undefined);
     const displayPath = owningMod ? readCardFilePath(owningMod) : readCardFilePath(card);
     resolvedInputs.push({
@@ -919,11 +1047,11 @@ export function soundGjallarhornPlan(
       nuid: card.nuid,
       title: card.title,
       ...(displayPath ? { filePath: displayPath } : {}),
-      matchedBy: res.matchedBy,
+      matchedBy: liveMatchedBy,
     });
 
     if (!owningMod) {
-      reasons.add(`UNMAPPED_ORPHAN:${normalizeRepoPath(rawRef)}`);
+      reasons.add(`NO_TEST_CIRCUIT:${displayPath || normalizeRepoPath(rawRef)}`);
       continue;
     }
 
@@ -954,7 +1082,7 @@ export function soundGjallarhornPlan(
     }
     if (reachableCircuits.size === 0) {
       if (graph.testModCards.length > 0) {
-        reasons.add(`UNMAPPED_ORPHAN:${displayPath || owningMod.title}`);
+        reasons.add(`NO_TEST_CIRCUIT:${displayPath || owningMod.title}`);
       }
     } else {
       for (const cId of reachableCircuits) selectedCircuitIds.add(cId);
