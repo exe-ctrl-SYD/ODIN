@@ -64,7 +64,7 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
@@ -2138,8 +2138,19 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const exportedSymbolNuidByName = new Map<string, string>();
   const exportedSymbolsByName = new Map<string, Array<{ relPath: string; symNuid: string }>>();
   const localSymbolNuidByFile = new Map<string, Map<string, string>>();
+  const sealedSymbolNuids = new Set<string>();
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
+  const skipLinksArray = Boolean(options.skipLinksArray);
+  const onLink = options.onLink;
+  let linkCount = 0;
+  const emitLink = (link: CoreLinkRecord): void => {
+    linkCount += 1;
+    onLink?.(link);
+    if (!skipLinksArray) {
+      links.push(link);
+    }
+  };
   const skipArena = Boolean(options.skipArena);
   const symbols = new CognitiveSymbolTable();
   const arena = new FactArena({
@@ -2175,8 +2186,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     readonly localExports?: readonly string[];
     readonly symbols: readonly VorLinkInputSymbol[];
   }
-  const LINK_INPUT_SPILL_MAX_FILES = 128;
-  const LINK_INPUT_SPILL_HEAP_BYTES = 48 * 1024 * 1024;
+  const LINK_INPUT_SPILL_MAX_FILES = 64;
+  const LINK_INPUT_SPILL_HEAP_BYTES = 32 * 1024 * 1024;
   const LINK_INPUT_SPILL_BATCH_LINES = 32;
   const linkInputFiles: VorLinkInputFile[] = [];
   const linkSpillPendingLines: string[] = [];
@@ -2397,6 +2408,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       if (!localSymMap.has(sym.name)) {
         localSymMap.set(sym.name, symNuid);
       }
+      if (sealed) {
+        sealedSymbolNuids.add(symNuid);
+      }
       if (sym.exported) {
         if (!exportedSymbolNuidByName.has(sym.name)) {
           exportedSymbolNuidByName.set(sym.name, symNuid);
@@ -2494,7 +2508,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         arenaFactCount += 4;
       }
 
-      links.push({
+      emitLink({
         id: `${linkPrefix}ast-exp-${i}-${s}`,
         sourceNuid: fileNuid,
         targetNuid: symNuid,
@@ -2559,32 +2573,33 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     readonly isBarrelCandidate: boolean;
   }
   const exportMetaByPath = new Map<string, FileExportMeta>();
+  const emptyLocalExports = new Set<string>();
+  const emptyNamedReexports = new Map<string, { targetRelPath: string; sourceName: string }>();
+  const emptyNamespaceReexports = new Map<string, string>();
+  const emptyStarReexports: string[] = [];
   const goModulePath = readGoModulePath(repoRoot);
   const goFilesByDir = new Map<string, string[]>();
   const cFilesByDir = new Map<string, string[]>();
 
   // Sub-pass 2A: collect export/barrel metadata plus Go/C directory maps in a single stream.
   forEachLinkInputFile((file) => {
-    const localExports = new Set<string>();
-    for (const sym of file.symbols) {
-      if (sym.exported) localExports.add(sym.name);
-    }
-    if (file.localExports) {
-      for (const name of file.localExports) localExports.add(name);
-    }
-    const namedReexports = new Map<string, { targetRelPath: string; sourceName: string }>();
-    const namespaceReexports = new Map<string, string>();
-    const starSet = new Set<string>();
+    const ext = toAsciiLower(path.posix.extname(file.relPath));
+    let namedReexports: Map<string, { targetRelPath: string; sourceName: string }> | null = null;
+    let namespaceReexports: Map<string, string> | null = null;
+    let starSet: Set<string> | null = null;
     for (const imp of file.imports) {
       if (imp.kind !== 'reexport') continue;
       const hit = resolveImportTargetPath(file.relPath, imp.specifier, fileNuidByPath, workspacePkgs);
       if (!hit || hit === file.relPath) continue;
       if (imp.namespaceAlias) {
+        if (!namespaceReexports) namespaceReexports = new Map();
         namespaceReexports.set(imp.namespaceAlias, hit);
       } else if (imp.isWildcard) {
+        if (!starSet) starSet = new Set();
         starSet.add(hit);
       } else if (imp.exportedAliases) {
         for (const exportedName of Object.keys(imp.exportedAliases)) {
+          if (!namedReexports) namedReexports = new Map();
           namedReexports.set(exportedName, {
             targetRelPath: hit,
             sourceName: imp.exportedAliases[exportedName],
@@ -2592,19 +2607,32 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         }
       }
     }
-    const starReexports = Array.from(starSet).sort(compareCodeUnit);
-    const isBarrelCandidate =
-      (starReexports.length > 0 || namedReexports.size > 0 || namespaceReexports.size > 0) &&
-      !file.dynamicSuspect;
-    exportMetaByPath.set(file.relPath, {
-      localExports,
-      namedReexports,
-      namespaceReexports,
-      starReexports,
-      isBarrelCandidate,
-    });
+    const hasReexports = Boolean(namedReexports || namespaceReexports || starSet);
+    if (ext !== '.c' || hasReexports) {
+      let localExports: Set<string> | null = null;
+      for (const sym of file.symbols) {
+        if (sym.exported) {
+          if (!localExports) localExports = new Set();
+          localExports.add(sym.name);
+        }
+      }
+      if (file.localExports) {
+        for (const name of file.localExports) {
+          if (!localExports) localExports = new Set();
+          localExports.add(name);
+        }
+      }
+      const starReexports = starSet ? Array.from(starSet).sort(compareCodeUnit) : emptyStarReexports;
+      const isBarrelCandidate = hasReexports && !file.dynamicSuspect;
+      exportMetaByPath.set(file.relPath, {
+        localExports: localExports ?? emptyLocalExports,
+        namedReexports: namedReexports ?? emptyNamedReexports,
+        namespaceReexports: namespaceReexports ?? emptyNamespaceReexports,
+        starReexports,
+        isBarrelCandidate,
+      });
+    }
 
-    const ext = toAsciiLower(path.posix.extname(file.relPath));
     if (!file.isTestFile && ext === '.go') {
       const dir = normalizeRelPath(path.posix.dirname(file.relPath)) || '.';
       let list = goFilesByDir.get(dir);
@@ -2711,15 +2739,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     return result;
   };
 
-  const importedTargetPathsByFile = new Map<string, Set<string>>();
-  const recordImportedTarget = (srcRelPath: string, dstRelPath: string): void => {
-    let set = importedTargetPathsByFile.get(srcRelPath);
-    if (!set) {
-      set = new Set<string>();
-      importedTargetPathsByFile.set(srcRelPath, set);
-    }
+  const importedSet = new Set<string>();
+  const recordImportedTarget = (dstRelPath: string): void => {
     for (const rp of collectTransitiveReexportFiles(dstRelPath)) {
-      set.add(rp);
+      importedSet.add(rp);
     }
   };
 
@@ -2738,7 +2761,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     if (!seenImpKeys.has(impKey)) {
       seenImpKeys.add(impKey);
       linkSeq += 1;
-      links.push({
+      emitLink({
         id: `${linkPrefix}ast-imp-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
@@ -2753,7 +2776,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     if (!seenDepKeys.has(depKey)) {
       seenDepKeys.add(depKey);
       linkSeq += 1;
-      links.push({
+      emitLink({
         id: `${linkPrefix}ast-dep-${linkSeq}`,
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
@@ -2771,7 +2794,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     if (seenBarrelViaKeys.has(bvKey)) return;
     seenBarrelViaKeys.add(bvKey);
     linkSeq += 1;
-    links.push({
+    emitLink({
       id: `${linkPrefix}ast-bvia-${linkSeq}`,
       sourceNuid: srcNuid,
       targetNuid: barrelNuid,
@@ -2795,6 +2818,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   forEachLinkInputFile((file, fileIndex, sealedFile, hasDynamicModuleImport) => {
     const fileNuid = fileNuidByPath.get(file.relPath);
     if (!fileNuid) return;
+    seenImpKeys.clear();
+    seenDepKeys.clear();
+    seenBarrelViaKeys.clear();
+    importedSet.clear();
     const extractor = getVorLanguageExtractor(file.relPath);
 
     for (const imp of file.imports) {
@@ -2809,7 +2836,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           const isHitSecret = sealedFile || isSealedFile(targetPath);
           emitDepEdge(fileNuid, tgtNuid, imp.kind === 'reexport' ? 'reexports' : 'imports', isHitSecret);
           if (imp.kind !== 'reexport') {
-            recordImportedTarget(file.relPath, targetPath);
+            recordImportedTarget(targetPath);
           }
         }
         continue;
@@ -2848,7 +2875,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           const oNuid = fileNuidByPath.get(originPath);
           if (oNuid && oNuid !== fileNuid) {
             emitDepEdge(fileNuid, oNuid, 'imports', sealedFile || isSealedFile(originPath));
-            recordImportedTarget(file.relPath, originPath);
+            recordImportedTarget(originPath);
           }
         }
         if (!anyUnresolved && piercedOrigins.size > 0) {
@@ -2863,16 +2890,15 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         } else {
           // Fail-closed conservative fallback when any imported symbol cannot be traced.
           emitDepEdge(fileNuid, tgtFileNuid, 'imports', isHitSecret);
-          recordImportedTarget(file.relPath, hit);
+          recordImportedTarget(hit);
         }
       } else {
         emitDepEdge(fileNuid, tgtFileNuid, 'imports', isHitSecret);
-        recordImportedTarget(file.relPath, hit);
+        recordImportedTarget(hit);
       }
     }
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
-    const importedSet = importedTargetPathsByFile.get(file.relPath);
     const fileExtLower = toAsciiLower(path.posix.extname(file.relPath));
     const isCFile = fileExtLower === '.c' || fileExtLower === '.h';
     const sameGoPkgFiles =
@@ -2886,7 +2912,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
       const symIdx = sym.index !== undefined ? sym.index : s;
-      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${fileIndex}_${symIdx}`;
+      const symSuffix = `_${fileIndex}_${symIdx}`;
+      const existingLocalSym = localSymMap?.get(sym.name);
+      const symNuid =
+        existingLocalSym && existingLocalSym.endsWith(symSuffix)
+          ? existingLocalSym
+          : `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}${symSuffix}`;
       const seenTargets = new Set<string>();
       for (const callee of sym.calls) {
         let tgtNuid: string | undefined;
@@ -2894,7 +2925,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           tgtNuid = localSymMap.get(callee);
         } else {
           const candidates = exportedSymbolsByName.get(callee);
-          if (candidates && importedSet) {
+          if (candidates && importedSet.size > 0) {
             const matched = candidates.find((c) => importedSet.has(c.relPath));
             if (matched) tgtNuid = matched.symNuid;
           }
@@ -2913,10 +2944,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               );
               if (siblingMatches.length > 0) tgtNuid = preferC(siblingMatches).symNuid;
             }
-            if (!tgtNuid && importedSet) {
+            if (!tgtNuid && importedSet.size > 0) {
               let declaredInIncludedHeader = false;
               for (const hPath of importedSet) {
-                if (exportMetaByPath.get(hPath)?.localExports.has(callee)) {
+                if (
+                  exportMetaByPath.get(hPath)?.localExports.has(callee) ||
+                  localSymbolNuidByFile.get(hPath)?.has(callee)
+                ) {
                   declaredInIncludedHeader = true;
                   break;
                 }
@@ -2940,7 +2974,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         if (!tgtNuid || tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
         seenTargets.add(tgtNuid);
         linkSeq += 1;
-        links.push({
+        const isCallSecret = sealedFile || sealedSymbolNuids.has(tgtNuid);
+        emitLink({
           id: `${linkPrefix}ast-call-${linkSeq}`,
           sourceNuid: symNuid,
           targetNuid: tgtNuid,
@@ -2948,7 +2983,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           direction: 'forward',
           axis: 'causal',
           weightMilli: 700,
-          ...(sealedFile ? { isSecret: true } : {}),
+          ...(isCallSecret ? { isSecret: true } : {}),
         });
       }
     }
@@ -2957,7 +2992,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   exportMetaByPath.clear();
   barrelOriginMemo.clear();
   transitiveReexportMemo.clear();
-  importedTargetPathsByFile.clear();
+  importedSet.clear();
   seenImpKeys.clear();
   seenDepKeys.clear();
   seenBarrelViaKeys.clear();
@@ -2967,7 +3002,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   exportedSymbolNuidByName.clear();
   exportedSymbolsByName.clear();
   localSymbolNuidByFile.clear();
+  sealedSymbolNuids.clear();
   } finally {
+    sealedSymbolNuids.clear();
     linkInputFiles.length = 0;
     linkSpillPendingLines.length = 0;
     if (linkSpillDir) {
@@ -3111,7 +3148,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   return {
     fileCount,
     symbolCount,
-    linkCount: links.length,
+    linkCount,
     arenaFactCount,
     includeRoots: [...includeRoots],
     truncatedByCap,

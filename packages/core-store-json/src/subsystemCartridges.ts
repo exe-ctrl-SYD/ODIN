@@ -20,6 +20,7 @@ import {
   compileSealShardedRom,
   type RomShardName,
 } from './cartridgeRomVault.js';
+import { createFileJournalSpillPort } from './odrerirBlobStore.js';
 import { writeFileAtomicWithRetry } from './organStateStore.js';
 import { analyzeCrossServiceSeams, toAsciiLower } from './vorCrossServiceSeams.js';
 import { indexRepositoryWithVor } from './vorIndexer.js';
@@ -768,6 +769,87 @@ export function compileSubsystemCartridge(
     let rawCExternCallsOverflowed = false;
     let rawCExternCallsOverflowDrops = 0;
 
+    const CART_LINK_SPILL_MAX_BUFFERED = 4_096;
+    const CART_LINK_SPILL_HEAP_BYTES = 40 * 1024 * 1024;
+    const CART_LINK_SPILL_BATCH_LINES = 64;
+    type CompactRomLinkTuple = readonly [string, string, string];
+    const cartLinkBuffer: CompactRomLinkTuple[] = [];
+    const cartLinkSpillPendingLines: string[] = [];
+    let cartLinkSpillDir: string | null = null;
+    let cartLinkSpillPort: ReturnType<typeof createFileJournalSpillPort> | null = null;
+
+    const flushCartLinkSpillPending = (): void => {
+      if (!cartLinkSpillPort || cartLinkSpillPendingLines.length === 0) return;
+      cartLinkSpillPort.appendLines(cartLinkSpillPendingLines);
+      cartLinkSpillPendingLines.length = 0;
+    };
+    const recordCartLink = (link: CoreLinkRecord): void => {
+      const tuple: CompactRomLinkTuple = [link.sourceNuid, link.targetNuid, link.relationshipType];
+      if (cartLinkSpillPort) {
+        cartLinkSpillPendingLines.push(`${JSON.stringify(tuple)}\n`);
+        if (cartLinkSpillPendingLines.length >= CART_LINK_SPILL_BATCH_LINES) {
+          flushCartLinkSpillPending();
+        }
+        return;
+      }
+      cartLinkBuffer.push(tuple);
+      if (
+        cartLinkBuffer.length >= CART_LINK_SPILL_MAX_BUFFERED ||
+        process.memoryUsage().heapUsed >= CART_LINK_SPILL_HEAP_BYTES
+      ) {
+        cartLinkSpillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-vor-link-spill-'));
+        cartLinkSpillPort = createFileJournalSpillPort(path.join(cartLinkSpillDir, 'cart-links.jsonl'), {
+          writable: true,
+        });
+        for (let k = 0; k < cartLinkBuffer.length; k += 1) {
+          cartLinkSpillPendingLines.push(`${JSON.stringify(cartLinkBuffer[k])}\n`);
+          if (cartLinkSpillPendingLines.length >= CART_LINK_SPILL_BATCH_LINES) {
+            flushCartLinkSpillPending();
+          }
+        }
+        flushCartLinkSpillPending();
+        cartLinkBuffer.length = 0;
+      }
+    };
+    const streamCartLinks = (
+      visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
+    ): void => {
+      flushCartLinkSpillPending();
+      if (cartLinkSpillPort) {
+        cartLinkSpillPort.forEachLine((line) => {
+          const tuple = JSON.parse(line) as CompactRomLinkTuple;
+          visitor({
+            sourceNuid: tuple[0],
+            targetNuid: tuple[1],
+            relationshipType: tuple[2],
+          });
+        });
+        return;
+      }
+      for (let i = 0; i < cartLinkBuffer.length; i += 1) {
+        const tuple = cartLinkBuffer[i];
+        visitor({
+          sourceNuid: tuple[0],
+          targetNuid: tuple[1],
+          relationshipType: tuple[2],
+        });
+      }
+    };
+    const cleanupCartLinkSpill = (): void => {
+      cartLinkBuffer.length = 0;
+      cartLinkSpillPendingLines.length = 0;
+      if (cartLinkSpillDir) {
+        try {
+          fs.rmSync(cartLinkSpillDir, { recursive: true, force: true });
+        } catch {
+          // non-fatal temp spill cleanup failure
+        }
+        cartLinkSpillDir = null;
+      }
+      cartLinkSpillPort = null;
+    };
+
+    try {
     const vorRes = indexRepositoryWithVor({
       repoRoot,
       scope,
@@ -776,6 +858,8 @@ export function compileSubsystemCartridge(
       skipEngine: true,
       skipArena: true,
       skipFilesSummary: true,
+      skipLinksArray: true,
+      onLink: recordCartLink,
       onFileSummary(file) {
         if (file.symbolsTruncated) {
           truncatedSymbolsByPath.set(normalizeRelPath(file.relPath), {
@@ -819,7 +903,7 @@ export function compileSubsystemCartridge(
 
     const liveCards = vorRes.cards as CoreCardRecord[];
     const seamReport = analyzeCrossServiceSeams(
-      { cards: liveCards, links: vorRes.links },
+      { cards: liveCards },
       { includeTests: false },
     );
 
@@ -875,6 +959,11 @@ export function compileSubsystemCartridge(
     for (const op of seamReport.registeredOpsTables) {
       opsSet.add(op.value);
     }
+
+    const romReport = compileSealShardedRom(romDir, liveCards, [], {
+      forEachLink: streamCartLinks,
+    });
+    cleanupCartLinkSpill();
 
     const files: SubsystemCartridgeFileEntry[] = [];
     const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry[]>();
@@ -952,9 +1041,16 @@ export function compileSubsystemCartridge(
       return compareCodeUnit(a.nuid, b.nuid);
     });
 
+    const cardCount = liveCards.length;
+    const linkCount = vorRes.linkCount;
+    liveCards.length = 0;
+    (vorRes.cards as CoreCardRecord[]).length = 0;
+    (vorRes.links as CoreLinkRecord[]).length = 0;
+
     const sortedSymbolsObj: Record<string, SubsystemCartridgeSymbolEntry[]> = {};
     for (const key of Array.from(symbolMap.keys()).sort(compareCodeUnit)) {
       const entries = symbolMap.get(key)!;
+      symbolMap.delete(key);
       entries.sort((a, b) => {
         const fc = compareCodeUnit(a.filePath, b.filePath);
         if (fc !== 0) return fc;
@@ -962,13 +1058,6 @@ export function compileSubsystemCartridge(
       });
       sortedSymbolsObj[key] = entries;
     }
-
-    const romReport = compileSealShardedRom(romDir, liveCards, vorRes.links);
-    const cardCount = liveCards.length;
-    const linkCount = vorRes.links.length;
-    liveCards.length = 0;
-    (vorRes.cards as CoreCardRecord[]).length = 0;
-    (vorRes.links as CoreLinkRecord[]).length = 0;
 
     const exportedKsyms = Array.from(exportedKsymSet).sort(compareCodeUnit);
     const consumedKsyms = Array.from(consumedKsymSet).sort(compareCodeUnit);
@@ -1048,6 +1137,9 @@ export function compileSubsystemCartridge(
       seamsKept,
       seamsSeen,
     };
+    } finally {
+      cleanupCartLinkSpill();
+    }
   } catch (err) {
     if (!romDirExisted && fs.existsSync(romDir)) {
       try {
