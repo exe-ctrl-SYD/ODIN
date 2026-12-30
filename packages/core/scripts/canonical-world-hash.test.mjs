@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  computeCanonicalScopedWorldHash,
   computeCanonicalWorldHash,
   createEmptyWorldState,
   createSha256Hasher,
@@ -208,4 +209,15 @@ test('computeCanonicalWorldHash matches serializeCanonicalActiveWorldState acros
     engineWorld.cards.set(nuid, makeCard(nuid, { content: i === 7 ? 'İstanbul 😀' : `card ${i}` }));
   }
   assert.equal(computeCanonicalWorldHash(engineWorld), oldCanonicalHash(engineWorld));
+
+  const scoped = createEmptyWorldState('scoped');
+  scoped.cards.set('ROOT', makeCard('ROOT', { title: 'Root' }));
+  scoped.cards.set('CHILD', makeCard('CHILD', { title: 'Child', parentPlaceNuid: 'ROOT' }));
+  scoped.cards.set('OUT', makeCard('OUT', { title: 'Outside' }));
+  const scopeNuids = new Set(['ROOT', 'CHILD']);
+  const scopedBefore = computeCanonicalScopedWorldHash(scoped, scopeNuids);
+  scoped.cards.get('OUT').fields.status = 'changed';
+  assert.equal(computeCanonicalScopedWorldHash(scoped, scopeNuids), scopedBefore);
+  scoped.cards.get('CHILD').fields.status = 'changed';
+  assert.notEqual(computeCanonicalScopedWorldHash(scoped, scopeNuids), scopedBefore);
 });

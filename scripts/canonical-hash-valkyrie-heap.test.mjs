@@ -47,6 +47,21 @@ test('odin_valkyrie branch succeeds under 96 MB on a 12,688-card vault', async (
   try {
     const engine = session.getEngine();
     const worldId = session.getWorldId();
+    engine.commands.card.create({
+      worldId,
+      actor: 'creator:test',
+      card: {
+        id: 'ODIN-CPT-SCOPE',
+        nuid: 'ODIN-CPT-SCOPE',
+        title: 'Heap Scope Root',
+        sig: 'CPT',
+        type: 'CPT',
+        templateId: 'concept',
+        content: 'Scoped Valkyrie root.',
+        tags: [],
+        fields: {},
+      },
+    });
     for (let i = 0; i < CARD_COUNT; i += 1) {
       engine.commands.card.create({
         worldId,
@@ -61,9 +76,22 @@ test('odin_valkyrie branch succeeds under 96 MB on a 12,688-card vault', async (
           content: i === 42 ? 'Türkçe İ/ı focal card for Valkyrie branch.' : `Filler card ${i}.`,
           tags: [],
           fields: {},
+          ...(i === 42 ? { parentPlaceNuid: 'ODIN-CPT-SCOPE' } : {}),
         },
       });
     }
+    engine.commands.link.create({
+      worldId,
+      actor: 'creator:test',
+      link: {
+        id: 'l-heap-scope',
+        sourceNuid: 'ODIN-CPT-SCOPE',
+        targetNuid: 'ODIN-CPT-H_42',
+        relationshipType: 'contains',
+        axis: 'spatial',
+        direction: 'forward',
+      },
+    });
 
     const hashBefore = engine.queries.canonicalHash({ worldId });
     assert.match(hashBefore, /^[0-9a-f]{64}$/);
@@ -78,7 +106,7 @@ test('odin_valkyrie branch succeeds under 96 MB on a 12,688-card vault', async (
         arguments: {
           action: 'branch',
           focalEntity: 'ODIN-CPT-H_42',
-          goal: 'audit streamed canonical hash heap',
+          goal: 'audit scoped streamed canonical hash heap',
         },
       },
     });

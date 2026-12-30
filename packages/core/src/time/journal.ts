@@ -2199,6 +2199,66 @@ export function computeCanonicalWorldHash(state: CoreWorldState): string {
   return hasher.digestHex();
 }
 
+/**
+ * Stream a canonical fingerprint of one Valkyrie scope: the supplied nuid set
+ * (scope root + structural descendants) and the links whose endpoints both sit
+ * inside that set. Uses the same card/link canonical JSON as the whole-world hash.
+ */
+export function computeCanonicalScopedWorldHash(
+  state: CoreWorldState,
+  scopeNuids: ReadonlySet<string>,
+): string {
+  const hasher = createSha256Hasher();
+  hasher.update('{"cards":{');
+  const cardNuids = Array.from(state.cards.keys()).sort();
+  let firstCard = true;
+  for (let i = 0; i < cardNuids.length; i += 1) {
+    const nuid = cardNuids[i];
+    if (!scopeNuids.has(nuid)) continue;
+    const card = state.cards.get(nuid)!;
+    if (card.deleted) continue;
+    if (!firstCard) hasher.update(',');
+    firstCard = false;
+    hasher.update(JSON.stringify(nuid));
+    hasher.update(':');
+    hasher.update(canonicalActiveCardJson(card));
+  }
+  hasher.update('},"intents":{');
+  const intentKeys = Array.from(state.intents.keys()).sort();
+  let firstIntent = true;
+  for (let i = 0; i < intentKeys.length; i += 1) {
+    const key = intentKeys[i];
+    if (!scopeNuids.has(key)) continue;
+    if (!firstIntent) hasher.update(',');
+    firstIntent = false;
+    hasher.update(JSON.stringify(key));
+    hasher.update(':');
+    hasher.update(stableJsonStringify(state.intents.get(key)!));
+  }
+  hasher.update('},"links":[');
+  const activeLinks: CoreLinkRecord[] = [];
+  for (let i = 0; i < state.links.length; i += 1) {
+    const link = state.links[i];
+    if (!scopeNuids.has(link.sourceNuid) || !scopeNuids.has(link.targetNuid)) continue;
+    const src = state.cards.get(link.sourceNuid);
+    const tgt = state.cards.get(link.targetNuid);
+    if ((!src || !src.deleted) && (!tgt || !tgt.deleted)) {
+      activeLinks.push(link);
+    }
+  }
+  activeLinks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (let i = 0; i < activeLinks.length; i += 1) {
+    if (i > 0) hasher.update(',');
+    hasher.update(stableJsonStringify(activeLinks[i]));
+  }
+  hasher.update('],"scopeNuids":');
+  hasher.update(stableJsonStringify(Array.from(scopeNuids).sort()));
+  hasher.update(',"worldId":');
+  hasher.update(stableJsonStringify(state.worldId));
+  hasher.update('}');
+  return hasher.digestHex();
+}
+
 export function computeRuntimeWorldHash(state: CoreWorldState): string {
   return sha256Hex(serializeRuntimeWorldState(state));
 }

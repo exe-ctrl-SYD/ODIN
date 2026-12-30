@@ -445,6 +445,106 @@ const STRUCTURAL_SCOPE_AXES = new Set<ContainmentAxis>([
   'scope',
 ]);
 
+/**
+ * Existing forkSpeculativeBranch structural walk: scope root, parentPlace
+ * descendants, and STRUCTURAL_SCOPE_AXES neighbors. Shared by fork cloning
+ * and scoped canon fingerprints so Valkyries hash the same working set.
+ */
+export function collectForkScopeNuids(
+  eligibleCards: ReadonlyMap<string, CoreCardRecord>,
+  eligibleLinks: readonly CoreWorldState['links'][number][],
+  scopeRootNuid: string,
+  scopeAxes?: readonly ContainmentAxis[],
+): Set<string> {
+  const subtree = new Set<string>();
+  if (!eligibleCards.has(scopeRootNuid)) return subtree;
+  const scopeAxisSet =
+    scopeAxes && scopeAxes.length > 0 ? new Set<ContainmentAxis>(scopeAxes) : STRUCTURAL_SCOPE_AXES;
+  const childrenByParent = new Map<string, string[]>();
+  for (const card of eligibleCards.values()) {
+    if (!card.parentPlaceNuid) continue;
+    let list = childrenByParent.get(card.parentPlaceNuid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(card.parentPlaceNuid, list);
+    }
+    list.push(card.nuid);
+  }
+  const outLinks = new Map<string, CoreWorldState['links']>();
+  const inLinks = new Map<string, CoreWorldState['links']>();
+  for (const link of eligibleLinks) {
+    let ol = outLinks.get(link.sourceNuid);
+    if (!ol) {
+      ol = [];
+      outLinks.set(link.sourceNuid, ol);
+    }
+    ol.push(link);
+    let il = inLinks.get(link.targetNuid);
+    if (!il) {
+      il = [];
+      inLinks.set(link.targetNuid, il);
+    }
+    il.push(link);
+  }
+
+  subtree.add(scopeRootNuid);
+  const queue: string[] = [scopeRootNuid];
+  let qHead = 0;
+  while (qHead < queue.length) {
+    const cur = queue[qHead];
+    qHead += 1;
+    const curCard = eligibleCards.get(cur);
+    for (const childId of childrenByParent.get(cur) ?? []) {
+      if (!subtree.has(childId) && eligibleCards.has(childId)) {
+        subtree.add(childId);
+        queue.push(childId);
+      }
+    }
+    for (const link of outLinks.get(cur) ?? []) {
+      const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+      if (!scopeAxisSet.has(axis)) continue;
+      if (link.direction === 'reverse') continue;
+      if (curCard?.parentPlaceNuid === link.targetNuid) continue;
+      if (eligibleCards.has(link.targetNuid) && !subtree.has(link.targetNuid)) {
+        subtree.add(link.targetNuid);
+        queue.push(link.targetNuid);
+      }
+    }
+    for (const link of inLinks.get(cur) ?? []) {
+      const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
+      if (!scopeAxisSet.has(axis)) continue;
+      if (curCard?.parentPlaceNuid === link.sourceNuid) continue;
+      const allowIncoming =
+        STRUCTURAL_SCOPE_AXES.has(axis) ||
+        link.direction === 'reverse' ||
+        link.direction === 'bidirectional';
+      if (!allowIncoming) continue;
+      if (eligibleCards.has(link.sourceNuid) && !subtree.has(link.sourceNuid)) {
+        subtree.add(link.sourceNuid);
+        queue.push(link.sourceNuid);
+      }
+    }
+  }
+  return subtree;
+}
+
+function fingerprintEngineCanon(
+  engine: LoreEngineInstance,
+  worldId: string,
+  scopeRootNuid?: string,
+): string {
+  if (!scopeRootNuid) return engine.queries.canonicalHash({ worldId });
+  const world = engine.store.getWorld(worldId);
+  const eligibleCards = new Map<string, CoreCardRecord>();
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted) continue;
+    eligibleCards.set(card.nuid, card);
+  }
+  if (!eligibleCards.has(scopeRootNuid)) return engine.queries.canonicalHash({ worldId });
+  const scopeNuids = collectForkScopeNuids(eligibleCards, world.links, scopeRootNuid);
+  return engine.queries.canonicalHash({ worldId, scopeNuids: Array.from(scopeNuids) });
+}
+
 function inferSwarmObserverRole(observer: string): ObserverRole {
   const low = String(observer ?? '').trim().toLowerCase();
   if (low === 'creator' || low.startsWith('creator:')) return 'creator';
@@ -746,75 +846,12 @@ export function forkSpeculativeBranch(
   let memories: CoreWorldState['memories'];
 
   if (options.scopeRootNuid && eligibleCards.has(options.scopeRootNuid)) {
-    const scopeAxisSet =
-      options.scopeAxes && options.scopeAxes.length > 0
-        ? new Set<ContainmentAxis>(options.scopeAxes)
-        : STRUCTURAL_SCOPE_AXES;
-    const childrenByParent = new Map<string, string[]>();
-    for (const card of eligibleCards.values()) {
-      if (!card.parentPlaceNuid) continue;
-      let list = childrenByParent.get(card.parentPlaceNuid);
-      if (!list) {
-        list = [];
-        childrenByParent.set(card.parentPlaceNuid, list);
-      }
-      list.push(card.nuid);
-    }
-    const outLinks = new Map<string, CoreWorldState['links']>();
-    const inLinks = new Map<string, CoreWorldState['links']>();
-    for (const link of eligibleLinks) {
-      let ol = outLinks.get(link.sourceNuid);
-      if (!ol) {
-        ol = [];
-        outLinks.set(link.sourceNuid, ol);
-      }
-      ol.push(link);
-      let il = inLinks.get(link.targetNuid);
-      if (!il) {
-        il = [];
-        inLinks.set(link.targetNuid, il);
-      }
-      il.push(link);
-    }
-
-    const subtree = new Set<string>([options.scopeRootNuid]);
-    const queue: string[] = [options.scopeRootNuid];
-    let qHead = 0;
-    while (qHead < queue.length) {
-      const cur = queue[qHead];
-      qHead += 1;
-      const curCard = eligibleCards.get(cur);
-      for (const childId of childrenByParent.get(cur) ?? []) {
-        if (!subtree.has(childId) && eligibleCards.has(childId)) {
-          subtree.add(childId);
-          queue.push(childId);
-        }
-      }
-      for (const link of outLinks.get(cur) ?? []) {
-        const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
-        if (!scopeAxisSet.has(axis)) continue;
-        if (link.direction === 'reverse') continue;
-        if (curCard?.parentPlaceNuid === link.targetNuid) continue;
-        if (eligibleCards.has(link.targetNuid) && !subtree.has(link.targetNuid)) {
-          subtree.add(link.targetNuid);
-          queue.push(link.targetNuid);
-        }
-      }
-      for (const link of inLinks.get(cur) ?? []) {
-        const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
-        if (!scopeAxisSet.has(axis)) continue;
-        if (curCard?.parentPlaceNuid === link.sourceNuid) continue;
-        const allowIncoming =
-          STRUCTURAL_SCOPE_AXES.has(axis) ||
-          link.direction === 'reverse' ||
-          link.direction === 'bidirectional';
-        if (!allowIncoming) continue;
-        if (eligibleCards.has(link.sourceNuid) && !subtree.has(link.sourceNuid)) {
-          subtree.add(link.sourceNuid);
-          queue.push(link.sourceNuid);
-        }
-      }
-    }
+    const subtree = collectForkScopeNuids(
+      eligibleCards,
+      eligibleLinks,
+      options.scopeRootNuid,
+      options.scopeAxes,
+    );
     const subtreeCards: CoreCardRecord[] = [];
     for (const card of eligibleCards.values()) {
       if (subtree.has(card.nuid)) subtreeCards.push(card);
@@ -1478,11 +1515,24 @@ export function cherryPickBranchToCanon(
     batchId?: string;
     boundaries?: NodeBoundaryTable;
     topology?: FractalTopologyIndex;
+    scopeRootNuid?: string;
+    expectedCanonHash?: string;
   } = {},
 ): CherryPickResult {
   const worldId = options.worldId ?? 'default';
   const actor = options.actor ?? 'creator:odin';
-  const canonHashBefore = mainEngine.queries.canonicalHash({ worldId });
+  const canonHashBefore = fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid);
+  if (options.expectedCanonHash && options.expectedCanonHash !== canonHashBefore) {
+    return {
+      ok: false,
+      batchId: '',
+      appliedChangeCount: 0,
+      adaptedParameters: false,
+      promotedFields: {},
+      canonHashBefore,
+      canonHashAfter: canonHashBefore,
+    };
+  }
   if (branch.score?.verdict === 'failed' && !options.allowFailedOverride) {
     return {
       ok: false,
@@ -1628,7 +1678,7 @@ export function cherryPickBranchToCanon(
     adaptedParameters,
     promotedFields,
     canonHashBefore,
-    canonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+    canonHashAfter: fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid),
     rollups: {
       ...rollupSummary,
       updatedNuids,
@@ -2386,7 +2436,7 @@ export function runValkyrieFork(
   const worldId = options.worldId ?? 'default';
   const maxRounds = Math.max(1, Math.min(8, options.maxRounds ?? 3));
   const baseSeed = options.seed ?? 1337;
-  const mainCanonHashBefore = mainEngine.queries.canonicalHash({ worldId });
+  const mainCanonHashBefore = fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid);
 
   // Spawn isolated goal-bound fork sandbox (never mutates mainEngine until Freya collapses)
   let forkEngine: LoreEngineInstance | null = forkSpeculativeBranch(mainEngine, {
@@ -2452,7 +2502,7 @@ export function runValkyrieFork(
           deleted: true,
           terminalReinforcement: 'collapsed_and_deleted',
           mainCanonHashBefore,
-          mainCanonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+          mainCanonHashAfter: fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid),
         };
       }
     }
@@ -2472,8 +2522,8 @@ export function runValkyrieFork(
           swarm: {
             worldId,
             focalNuid: options.focalNuid,
-            mainCanonHashBefore: forkEngine.queries.canonicalHash({ worldId }),
-            mainCanonHashAfter: forkEngine.queries.canonicalHash({ worldId }),
+            mainCanonHashBefore: fingerprintEngineCanon(forkEngine, worldId, options.scopeRootNuid),
+            mainCanonHashAfter: fingerprintEngineCanon(forkEngine, worldId, options.scopeRootNuid),
             branches: [],
             winner: null,
             marginOverRunnerUp: 0,
@@ -2576,50 +2626,63 @@ export function runValkyrieFork(
     let canonicalized: CherryPickResult | null = null;
     const forkBatchId = `valkyrie-fork-${options.forkId}`;
     if (verdict === 'passed' && winningBranch && options.autoCanonicalizeOnPass !== false && forkEngine) {
-      cherryPickBranchToCanon(forkEngine, winningBranch, {
-        worldId,
-        actor: VALKYRIE_ROSTER.freya.actorId,
-        batchId: `fork-round-${options.forkId}-final`,
-        adaptCoreParameters: false,
-      });
-      const accumulatedChanges = forkEngine.queries.changes.list({ worldId }).filter((c) => c.status === 'active');
-      const replay = replayChangesOntoEngine(mainEngine, accumulatedChanges, {
-        worldId,
-        actor: VALKYRIE_ROSTER.freya.actorId,
-        batchId: forkBatchId,
-      });
-      canonicalized = {
-        ok: true,
-        batchId: forkBatchId,
-        appliedChangeCount: replay.appliedChangeCount,
-        adaptedParameters: false,
-        promotedFields: replay.promotedFields,
-        canonHashBefore: mainCanonHashBefore,
-        canonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
-      };
-
-      // Mimir Policy Lesson Persistence (only when passed, bundled into forkBatchId so undo stays atomic)
-      if (
-        options.persistLessonsToMimir !== false &&
-        (blockedFields.size > 0 || abandonedApproaches.size > 0) &&
-        mainEngine.store.getWorld(worldId).cards.has(options.focalNuid)
-      ) {
-        const lessonPayload = {
-          lastForkId: options.forkId,
-          verdict,
-          blockedFields: Array.from(blockedFields).slice(0, 24),
-          abandonedApproaches: Array.from(abandonedApproaches).slice(0, 24),
-          winningBranch: winningBranch.branchId,
+      const mainCanonHashNow = fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid);
+      if (mainCanonHashNow !== mainCanonHashBefore) {
+        canonicalized = {
+          ok: false,
+          batchId: '',
+          appliedChangeCount: 0,
+          adaptedParameters: false,
+          promotedFields: {},
+          canonHashBefore: mainCanonHashBefore,
+          canonHashAfter: mainCanonHashNow,
         };
-        mainEngine.commands.card.updateFields({
+      } else {
+        cherryPickBranchToCanon(forkEngine, winningBranch, {
           worldId,
           actor: VALKYRIE_ROSTER.freya.actorId,
-          nuid: options.focalNuid,
-          fields: { odin_mimir_lessons_json: JSON.stringify(lessonPayload) },
-          batchId: forkBatchId,
-          mode: 'discovery',
+          batchId: `fork-round-${options.forkId}-final`,
+          adaptCoreParameters: false,
         });
-        canonicalized.canonHashAfter = mainEngine.queries.canonicalHash({ worldId });
+        const accumulatedChanges = forkEngine.queries.changes.list({ worldId }).filter((c) => c.status === 'active');
+        const replay = replayChangesOntoEngine(mainEngine, accumulatedChanges, {
+          worldId,
+          actor: VALKYRIE_ROSTER.freya.actorId,
+          batchId: forkBatchId,
+        });
+        canonicalized = {
+          ok: true,
+          batchId: forkBatchId,
+          appliedChangeCount: replay.appliedChangeCount,
+          adaptedParameters: false,
+          promotedFields: replay.promotedFields,
+          canonHashBefore: mainCanonHashBefore,
+          canonHashAfter: fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid),
+        };
+
+        // Mimir Policy Lesson Persistence (only when passed, bundled into forkBatchId so undo stays atomic)
+        if (
+          options.persistLessonsToMimir !== false &&
+          (blockedFields.size > 0 || abandonedApproaches.size > 0) &&
+          mainEngine.store.getWorld(worldId).cards.has(options.focalNuid)
+        ) {
+          const lessonPayload = {
+            lastForkId: options.forkId,
+            verdict,
+            blockedFields: Array.from(blockedFields).slice(0, 24),
+            abandonedApproaches: Array.from(abandonedApproaches).slice(0, 24),
+            winningBranch: winningBranch.branchId,
+          };
+          mainEngine.commands.card.updateFields({
+            worldId,
+            actor: VALKYRIE_ROSTER.freya.actorId,
+            nuid: options.focalNuid,
+            fields: { odin_mimir_lessons_json: JSON.stringify(lessonPayload) },
+            batchId: forkBatchId,
+            mode: 'discovery',
+          });
+          canonicalized.canonHashAfter = fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid);
+        }
       }
     }
 
@@ -2642,7 +2705,7 @@ export function runValkyrieFork(
       deleted: true,
       terminalReinforcement: 'collapsed_and_deleted',
       mainCanonHashBefore,
-      mainCanonHashAfter: mainEngine.queries.canonicalHash({ worldId }),
+      mainCanonHashAfter: fingerprintEngineCanon(mainEngine, worldId, options.scopeRootNuid),
     };
   } finally {
     // Deletion as Terminal Reinforcement: wipe ephemeral fork & all sub-agent branch worlds
