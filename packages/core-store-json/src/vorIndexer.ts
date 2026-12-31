@@ -34,7 +34,7 @@ export interface AstSymbolRecord {
   readonly docSummary?: string;
   readonly signature?: string;
   readonly constTableSummary?: string;
-  readonly membersPreview?: string; readonly bases?: readonly string[]; readonly isStatic?: boolean; readonly isOpsTable?: boolean; readonly configGuards?: readonly string[]; readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>; readonly opsCalls?: readonly string[];
+  readonly membersPreview?: string; readonly bases?: readonly string[]; readonly isStatic?: boolean; readonly visibility?: 'public' | 'static'; readonly qualifiedName?: string; readonly isOpsTable?: boolean; readonly configGuards?: readonly string[]; readonly callConfigGuards?: Readonly<Record<string, readonly string[]>>; readonly opsCalls?: readonly string[];
 }
 
 export interface AstImportRecord {
@@ -48,7 +48,7 @@ export interface SourceFileAstSummary {
   readonly lineCount: number;
   readonly imports: readonly AstImportRecord[];
   readonly symbols: readonly AstSymbolRecord[];
-  readonly intentSummary?: string; readonly isTestFile?: boolean; readonly dynamicSuspect?: boolean; readonly dynamicReasons?: readonly string[]; readonly localExports?: readonly string[]; readonly symbolsTruncated?: boolean; readonly symbolsKept?: number; readonly symbolsSeen?: number;
+  readonly intentSummary?: string; readonly isTestFile?: boolean; readonly dynamicSuspect?: boolean; readonly dynamicReasons?: readonly string[]; readonly localExports?: readonly string[]; readonly externDecls?: readonly string[]; readonly headerPrototypes?: readonly string[]; readonly symbolsTruncated?: boolean; readonly symbolsKept?: number; readonly symbolsSeen?: number;
 }
 
 export interface AstCallEdge {
@@ -99,7 +99,7 @@ for (const _extraDir of ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy
   EXCLUDED_DIRS.add(_extraDir);
 }
 
-const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go|c|h)$/i;
+const SOURCE_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|py|go|c|cc|cpp|cxx|h|hh|hpp|hxx)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__\/.*|selftests\/.*\.c|[^/]+\.(?:test|spec)\.(?:ts|tsx|js|mjs|cjs)|[^/]+[-_]test\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|test_[^/]+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|c)|[^/]*kunit[^/]*\.c)$/i;
 const IMPORT_FROM_RE = /^\s*import\b[\s\S]*?\bfrom\s*['"]([^'"]+)['"]/;
 const SIDE_EFFECT_IMPORT_RE = /^\s*import\s*['"]([^'"]+)['"]/;
@@ -201,6 +201,23 @@ export function buildLegacyFileNuid(relPath: string, fileIndex: number, scope?: 
   const scopeSlug = rawScope ? slugToken(rawScope) : '';
   const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
   return `ODIN-MOD-AST_${scopePrefix}${slugToken(normPath)}_${Math.max(0, Math.trunc(fileIndex))}`;
+}
+
+export function qualifyStaticSymbolName(repoRelPath: string, name: string): string {
+  return `static:${normalizeRelPath(repoRelPath)}:${name}`;
+}
+
+function isCCppExtLower(extLower: string): boolean {
+  return (
+    extLower === '.c' ||
+    extLower === '.h' ||
+    extLower === '.cc' ||
+    extLower === '.cpp' ||
+    extLower === '.cxx' ||
+    extLower === '.hh' ||
+    extLower === '.hpp' ||
+    extLower === '.hxx'
+  );
 }
 
 export function buildLegacySymbolNuid(
@@ -1316,6 +1333,53 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
     }
 
     scanLineDynamicWiring(line, state.inBlockComment, dynamicReasonSet);
+    if (!state.inBlockComment && trimmed) {
+      // CJS require(...) imports (including destructured bindings).
+      const reqRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+      let reqMatch: RegExpExecArray | null;
+      while ((reqMatch = reqRe.exec(line)) !== null) {
+        const spec = reqMatch[1];
+        if (!spec) continue;
+        const importedNames: string[] = [];
+        const beforeReq = line.slice(0, reqMatch.index);
+        const destrMatch = /\{\s*([^}]+)\}\s*=\s*$/.exec(beforeReq);
+        if (destrMatch) {
+          for (const part of destrMatch[1].split(',')) {
+            const p = part.trim();
+            if (!p) continue;
+            const colon = p.indexOf(':');
+            const orig = (colon >= 0 ? p.slice(0, colon) : p).trim();
+            if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(orig)) importedNames.push(orig);
+          }
+          importedNames.sort(compareCodeUnit);
+        }
+        imports.push({
+          specifier: spec,
+          line: lineNo,
+          kind: 'import',
+          ...(importedNames.length > 0 ? { importedNames } : {}),
+        });
+      }
+      if (depthBefore === 0) {
+        const cjsPropRe = /(?:^|[;\s])(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
+        let propMatch: RegExpExecArray | null;
+        while ((propMatch = cjsPropRe.exec(line)) !== null) {
+          if (propMatch[1] && propMatch[1] !== 'default') localExportSet.add(propMatch[1]);
+        }
+        const cjsObjMatch = /\bmodule\.exports\s*=\s*\{([^}]*)\}/.exec(line);
+        if (cjsObjMatch) {
+          for (const part of cjsObjMatch[1].split(',')) {
+            const p = part.trim();
+            if (!p) continue;
+            const colon = p.indexOf(':');
+            const key = (colon >= 0 ? p.slice(0, colon) : p).trim();
+            if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) && key !== 'default') {
+              localExportSet.add(key);
+            }
+          }
+        }
+      }
+    }
     const bDelta = updateBracketDelta(line, state);
     const delta = updateBraceDelta(line, state);
     depth = Math.max(0, depth + delta);
@@ -1344,6 +1408,22 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
   flushPendingStatement();
   while (active.length > 0) {
     finalizeTop(lineNo);
+  }
+
+  for (let i = 0; i < symbols.length; i += 1) {
+    const sym = symbols[i];
+    if (sym.kind === 'test') continue;
+    if (sym.exported || localExportSet.has(sym.name)) {
+      symbols[i] = { ...sym, exported: true, visibility: 'public' };
+    } else {
+      symbols[i] = {
+        ...sym,
+        exported: false,
+        isStatic: true,
+        visibility: 'static',
+        qualifiedName: qualifyStaticSymbolName(normPath, sym.name),
+      };
+    }
   }
 
   const dynamicReasons = Array.from(dynamicReasonSet).sort(compareCodeUnit);
@@ -2274,7 +2354,7 @@ export function discoverVorSourceFiles(
     const queue: Array<{ rel: string; depth: number }> = [];
     for (const rf of relFiles) {
       const ext = toAsciiLower(path.posix.extname(rf));
-      if (ext === '.c' || ext === '.h') queue.push({ rel: rf, depth: 0 });
+      if (isCCppExtLower(ext)) queue.push({ rel: rf, depth: 0 });
     }
     let qIdx = 0;
     while (qIdx < queue.length && relFiles.length < maxFiles) {
@@ -2713,6 +2793,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           ...(!sealed && callsPreviewTruncated ? { callsPreviewTruncated: true } : {}),
           ...(!sealed && sym.constTableSummary ? { const_table_summary: sym.constTableSummary } : {}),
           ...(!sealed && sym.isStatic ? { is_static: true } : {}),
+          ...(!sealed ? { visibility: sym.visibility ?? (sym.isStatic ? 'static' : 'public') } : {}),
+          ...(!sealed && (sym.visibility === 'static' || sym.isStatic)
+            ? { qualified_name: sym.qualifiedName ?? qualifyStaticSymbolName(relPath, sym.name) }
+            : {}),
           ...(!sealed && sym.isOpsTable ? { is_ops_table: true } : {}),
           ...(!sealed && sym.configGuards && sym.configGuards.length > 0 ? { config_guards: [...sym.configGuards] } : {}),
           ...(!sealed && sym.opsCalls && sym.opsCalls.length > 0 ? { ops_calls_unresolved: [...sym.opsCalls] } : {}),
@@ -2896,7 +2980,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       }
       list.push(file.relPath);
     }
-    if (ext === '.c' || ext === '.h') {
+    if (isCCppExtLower(ext)) {
       const dir = normalizeRelPath(path.posix.dirname(file.relPath)) || '.';
       let list = cFilesByDir.get(dir);
       if (!list) {
@@ -3150,7 +3234,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
     const localSymMap = localSymbolNuidByFile.get(file.relPath);
     const fileExtLower = toAsciiLower(path.posix.extname(file.relPath));
-    const isCFile = fileExtLower === '.c' || fileExtLower === '.h';
+    const isCFile = isCCppExtLower(fileExtLower);
     const sameGoPkgFiles =
       fileExtLower === '.go'
         ? goFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')

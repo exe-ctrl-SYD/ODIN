@@ -266,10 +266,16 @@ function extractPythonFileAst(relPath: string, sourceText: string): SourceFileAs
     const membersPreview = top.memberEntries.length > 0
       ? clipText(top.memberEntries.slice(0, 12).join(', '), 240)
       : '';
+    const isStatic = !top.exported && top.kind !== 'test';
     symbols.push({
       name: top.name,
       kind: top.kind,
       exported: top.exported,
+      ...(isStatic
+        ? { isStatic: true, visibility: 'static' as const, qualifiedName: `static:${normPath}:${top.name}` }
+        : top.exported
+          ? { visibility: 'public' as const }
+          : {}),
       startLine: top.startLine,
       endLine: Math.max(top.startLine, endLine),
       span: `${normPath}:${top.startLine}-${Math.max(top.startLine, endLine)}`,
