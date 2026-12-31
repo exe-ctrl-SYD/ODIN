@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   NodeBoundaryTable,
+  Nott,
   compareCodeUnit,
   computeCallBridgeRollup,
   projectCallBridgeRollupForRole,
@@ -16,26 +17,44 @@ import {
   type CoreLinkRecord,
   type CoreWorldState,
   type LeafCallEdgeInput,
+  type NottCartridgeEscalationReason,
+  type NottCartridgeRebuildMode,
   type ObserverRole,
   type SubsystemPortManifest,
 } from '@workspace/core';
 import {
   CartridgeConsole,
+  ROM_HEADER_BYTES,
+  ROM_MAGIC,
+  ROM_VERSION_CHUNKED,
   SealShardedRomReader,
   allowedShardsForRole,
   classifyCardRomShard,
   compileSealShardedRom,
+  perFileChunkId,
+  removeRomChunkFile,
+  writeRomChunkFile,
+  writeShardChunkDirectory,
   type RomShardName,
+  type ShardChunkDirectoryEntry,
 } from './cartridgeRomVault.js';
 import { createFileJournalSpillPort, forEachJsonlLineChunked } from './odrerirBlobStore.js';
 import { writeFileAtomicWithRetry } from './organStateStore.js';
 import { analyzeCrossServiceSeams, toAsciiLower } from './vorCrossServiceSeams.js';
-import { indexRepositoryWithVor } from './vorIndexer.js';
+import {
+  VOR_INDEXER_VERSION,
+  discoverVorSourceFiles,
+  indexRepositoryWithVor,
+} from './vorIndexer.js';
 
 export const SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME = 'cartridge-catalog.json';
 export const CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME = 'call-links.public.jsonl';
 export const CARTRIDGE_CALL_LINKS_GUILD_FILENAME = 'call-links.guild.jsonl';
 export const CARTRIDGE_CALL_LINKS_SECRET_FILENAME = 'call-links.secret.jsonl';
+export const CARTRIDGE_MERKLE_LIDS_DIR = 'lids';
+export const CARTRIDGE_L1_LID_RELPATH = 'lids/L1/cartridge-lid.json';
+export const KERNEL_ROOT_LID_FILENAME = 'kernel-root-lid.json';
+export const CARTRIDGE_CATALOG_DELTA_FILENAME = 'catalog-delta.jsonl';
 export const SHELF_L0_INDEX_FILENAME = 'l0-routing.bin';
 export const SHELF_L0_MAGIC = 'ODL0IDX1';
 export const SHELF_L0_VERSION = 1;
@@ -112,6 +131,8 @@ export interface SubsystemCartridgeCatalog {
   readonly truncatedSeamFilesCount?: number;
   readonly seamsKept?: number;
   readonly seamsSeen?: number;
+  readonly indexerVersion?: number;
+  readonly merkleLidSha256?: string;
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -128,6 +149,7 @@ export interface CompileSubsystemCartridgeOptions {
   readonly scope?: string;
   readonly serviceBox?: string;
   readonly headerCacheDir?: string;
+  readonly indexerVersion?: number;
 }
 
 export interface SubsystemCartridgeBuildReport {
@@ -156,6 +178,8 @@ export interface SubsystemCartridgeBuildReport {
   readonly truncatedSeamFilesCount: number;
   readonly seamsKept: number;
   readonly seamsSeen: number;
+  readonly indexerVersion?: number;
+  readonly merkleLidSha256?: string;
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -371,20 +395,624 @@ export interface SubsystemCartridgeLidHeader {
   readonly truncatedSeamFilesCount: number;
   readonly seamsKept: number;
   readonly seamsSeen: number;
+  readonly indexerVersion?: number;
+  readonly merkleLidSha256?: string;
+}
+
+export interface CartridgeMerkleSymbolSummary {
+  readonly name: string;
+  readonly nuid: string;
+  readonly kind: string;
+  readonly exported: boolean;
+  readonly isStatic?: true;
+}
+
+export interface CartridgeFileMerkleLid {
+  readonly version: 1;
+  readonly indexerVersion: number;
+  readonly filePath: string;
+  readonly fileNuid: string;
+  readonly shard: RomShardName;
+  readonly contentSha256: string;
+  readonly chunkId: string;
+  readonly chunkSha256: string;
+  readonly cardCount: number;
+  readonly symbolCount: number;
+  readonly symbols: readonly CartridgeMerkleSymbolSummary[];
+  readonly exportedKsyms: readonly string[];
+  readonly consumedKsyms: readonly string[];
+  readonly kconfigSymbols: readonly string[];
+  readonly syscalls: readonly string[];
+  readonly uapiEndpoints: readonly string[];
+  readonly opsTables: readonly string[];
+  readonly imports: readonly string[];
+  readonly lidSha256: string;
+}
+
+export interface CartridgeFolderMerkleLid {
+  readonly version: 1;
+  readonly folderPath: string;
+  readonly files: readonly {
+    readonly filePath?: string;
+    readonly fileHash12: string;
+    readonly shard: RomShardName;
+    readonly lidSha256: string;
+  }[];
+  readonly lidSha256: string;
+  readonly publicLidSha256: string;
+}
+
+export interface CartridgeMerkleConfigEntry {
+  readonly relPath: string;
+  readonly sha256: string;
+}
+
+export interface CartridgeMerkleLid {
+  readonly version: 1;
+  readonly indexerVersion: number;
+  readonly subsystemId: string;
+  readonly scope: string;
+  readonly includeRoots: readonly string[];
+  readonly folders: readonly {
+    readonly folderPath: string;
+    readonly lidSha256: string;
+    readonly publicLidSha256: string;
+  }[];
+  readonly kconfigFiles: readonly CartridgeMerkleConfigEntry[];
+  readonly buildFiles: readonly CartridgeMerkleConfigEntry[];
+  readonly lidSha256: string;
+  readonly publicLidSha256: string;
+}
+
+export interface KernelRootMerkleLid {
+  readonly version: 1;
+  readonly cartridges: readonly {
+    readonly subsystemId: string;
+    readonly lidSha256: string;
+    readonly publicLidSha256: string;
+    readonly indexerVersion: number;
+  }[];
+  readonly rootSha256: string;
+  readonly publicRootSha256: string;
+}
+
+export interface NottIncrementalCartridgeResult {
+  readonly subsystemId: string;
+  readonly mode: NottCartridgeRebuildMode;
+  readonly escalationReasons: readonly NottCartridgeEscalationReason[];
+  readonly dirtyFiles: readonly string[];
+  readonly removedFiles: readonly string[];
+  readonly dirtyFolders: readonly string[];
+  readonly bytesWritten: number;
+  readonly totalCartridgeBytes: number;
+  readonly rewriteRatio: number;
+  readonly lidSha256: string;
+  readonly publicLidSha256: string;
+}
+
+export interface NottIncrementalShelfRebuildOptions {
+  readonly repoRoot: string;
+  readonly outDir: string;
+  readonly specs: readonly {
+    readonly subsystemId: string;
+    readonly includeRoots: readonly string[];
+    readonly includeExcludedDirs?: readonly string[];
+    readonly followIncludes?: boolean;
+    readonly includeSearchPaths?: readonly string[];
+    readonly sealedPaths?: readonly string[];
+    readonly maxFiles?: number;
+    readonly includeTests?: boolean;
+    readonly scope?: string;
+    readonly serviceBox?: string;
+    readonly headerCacheDir?: string;
+  }[];
+  readonly indexerVersion?: number;
+  readonly headerFanoutThresholdMilli?: number;
+  readonly maxIncrementalDirtyRatioMilli?: number;
+  readonly forceFull?: boolean;
+}
+
+export interface NottIncrementalShelfRebuildReport {
+  readonly ok: true;
+  readonly rootSha256: string;
+  readonly publicRootSha256: string;
+  readonly rootLidPath: string;
+  readonly cartridges: readonly NottIncrementalCartridgeResult[];
+}
+
+interface CatalogDeltaLine {
+  readonly op: 'upsert_file' | 'remove_file';
+  readonly filePath: string;
+  readonly fileEntry?: SubsystemCartridgeFileEntry;
+  readonly symbols?: readonly {
+    readonly symbolName: string;
+    readonly entry: SubsystemCartridgeSymbolEntry;
+  }[];
+  readonly merkleLidSha256?: string;
+}
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function hashRelPath12(relPath: string): string {
+  return sha256Text(normalizeRelPath(relPath)).slice(0, 12);
+}
+
+function folderOfRelPath(relPath: string): string {
+  const norm = normalizeRelPath(relPath);
+  const slash = norm.lastIndexOf('/');
+  return slash >= 0 ? norm.slice(0, slash) : '.';
+}
+
+function l3LidRelPath(shard: RomShardName, filePath: string): string {
+  return `${CARTRIDGE_MERKLE_LIDS_DIR}/L3/${shard}/f_${hashRelPath12(filePath)}.json`;
+}
+
+function l2LidRelPath(folderPath: string): string {
+  return `${CARTRIDGE_MERKLE_LIDS_DIR}/L2/d_${hashRelPath12(folderPath)}.json`;
+}
+
+function computeL3LidSha256(lid: Omit<CartridgeFileMerkleLid, 'lidSha256'>): string {
+  return sha256Text(
+    JSON.stringify({
+      version: 1,
+      indexerVersion: lid.indexerVersion,
+      filePath: lid.filePath,
+      fileNuid: lid.fileNuid,
+      shard: lid.shard,
+      contentSha256: lid.contentSha256,
+      chunkId: lid.chunkId,
+      chunkSha256: lid.chunkSha256,
+      cardCount: lid.cardCount,
+      symbolCount: lid.symbolCount,
+      symbols: lid.symbols,
+      exportedKsyms: lid.exportedKsyms,
+      consumedKsyms: lid.consumedKsyms,
+      kconfigSymbols: lid.kconfigSymbols,
+      syscalls: lid.syscalls,
+      uapiEndpoints: lid.uapiEndpoints,
+      opsTables: lid.opsTables,
+      imports: lid.imports,
+    }),
+  );
+}
+
+function buildL2FolderLid(
+  folderPath: string,
+  entries: readonly {
+    readonly filePath: string;
+    readonly fileHash12: string;
+    readonly shard: RomShardName;
+    readonly lidSha256: string;
+  }[],
+): CartridgeFolderMerkleLid {
+  const sorted = [...entries].sort(
+    (a, b) => compareCodeUnit(a.fileHash12, b.fileHash12) || compareCodeUnit(a.shard, b.shard),
+  );
+  const fullFiles = sorted.map((e) => ({
+    ...(e.shard !== 'secret' ? { filePath: e.filePath } : {}),
+    fileHash12: e.fileHash12,
+    shard: e.shard,
+    lidSha256: e.lidSha256,
+  }));
+  const publicDigestRows = sorted
+    .filter((e) => e.shard !== 'secret')
+    .map((e) => [e.filePath, e.fileHash12, e.shard, e.lidSha256]);
+  const fullDigestRows = sorted.map((e) => [e.fileHash12, e.shard, e.lidSha256]);
+  const lidSha256 = sha256Text(JSON.stringify({ version: 1, folderPath, files: fullDigestRows }));
+  const publicLidSha256 = sha256Text(
+    JSON.stringify({ version: 1, folderPath, files: publicDigestRows }),
+  );
+  return {
+    version: 1,
+    folderPath,
+    files: fullFiles,
+    lidSha256,
+    publicLidSha256,
+  };
+}
+
+function buildL1CartridgeLid(
+  indexerVersion: number,
+  subsystemId: string,
+  scope: string,
+  includeRoots: readonly string[],
+  folderLids: readonly {
+    readonly folderPath: string;
+    readonly lidSha256: string;
+    readonly publicLidSha256: string;
+  }[],
+  kconfigFiles: readonly CartridgeMerkleConfigEntry[],
+  buildFiles: readonly CartridgeMerkleConfigEntry[],
+): CartridgeMerkleLid {
+  const sortedFolders = [...folderLids].sort((a, b) => compareCodeUnit(a.folderPath, b.folderPath));
+  const sortedRoots = [...includeRoots].map(normalizeRelPath).sort(compareCodeUnit);
+  const sortedKconfig = [...kconfigFiles].sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+  const sortedBuild = [...buildFiles].sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+  const lidSha256 = sha256Text(
+    JSON.stringify({
+      version: 1,
+      indexerVersion,
+      subsystemId,
+      scope,
+      includeRoots: sortedRoots,
+      folders: sortedFolders.map((f) => [f.folderPath, f.lidSha256]),
+      kconfigFiles: sortedKconfig,
+      buildFiles: sortedBuild,
+    }),
+  );
+  const publicLidSha256 = sha256Text(
+    JSON.stringify({
+      version: 1,
+      indexerVersion,
+      subsystemId,
+      scope,
+      includeRoots: sortedRoots,
+      folders: sortedFolders.map((f) => [f.folderPath, f.publicLidSha256]),
+      kconfigFiles: sortedKconfig,
+      buildFiles: sortedBuild,
+    }),
+  );
+  return {
+    version: 1,
+    indexerVersion,
+    subsystemId,
+    scope,
+    includeRoots: sortedRoots,
+    folders: sortedFolders,
+    kconfigFiles: sortedKconfig,
+    buildFiles: sortedBuild,
+    lidSha256,
+    publicLidSha256,
+  };
+}
+
+function isSealedRelPath(relPath: string, sealedSet: ReadonlySet<string>): boolean {
+  if (sealedSet.has(relPath)) return true;
+  for (const prefix of sealedSet) {
+    if (prefix && relPath.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scanCartridgeConfigFiles(
+  repoRoot: string,
+  includeRoots: readonly string[],
+  sealedPaths?: readonly string[],
+): { kconfigFiles: CartridgeMerkleConfigEntry[]; buildFiles: CartridgeMerkleConfigEntry[] } {
+  const sealedSet = new Set((sealedPaths ?? []).map(normalizeRelPath));
+  const kconfigFiles: CartridgeMerkleConfigEntry[] = [];
+  const buildFiles: CartridgeMerkleConfigEntry[] = [];
+  const seen = new Set<string>();
+  const skipDirs = new Set([
+    '.git',
+    'node_modules',
+    'dist',
+    'ODIN' + '-sealed',
+    'secrets',
+    'credentials',
+    '__pycache__',
+    '.venv',
+    'venv',
+  ]);
+  const walk = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === '.' || ent.name === '..') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (skipDirs.has(ent.name) || skipDirs.has(toAsciiLower(ent.name))) continue;
+        walk(full);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const rel = normalizeRelPath(path.relative(repoRoot, full));
+      if (!rel || seen.has(rel) || isSealedRelPath(rel, sealedSet)) continue;
+      seen.add(rel);
+      const isKc = /^kconfig(?:[._-].*)?$/i.test(ent.name);
+      const isBuild = /^(?:makefile|gnumakefile|kbuild)$/i.test(ent.name);
+      if (!isKc && !isBuild) continue;
+      try {
+        const digest = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+        if (isKc) kconfigFiles.push({ relPath: rel, sha256: digest });
+        else buildFiles.push({ relPath: rel, sha256: digest });
+      } catch {
+        // skip unreadable config file
+      }
+    }
+  };
+  for (const r of includeRoots) {
+    walk(path.resolve(repoRoot, r));
+  }
+  kconfigFiles.sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+  buildFiles.sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+  return { kconfigFiles, buildFiles };
+}
+
+function writeJsonCompactAtomic(absPath: string, value: unknown): number {
+  const payload = JSON.stringify(value);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  writeFileAtomicWithRetry(absPath, payload, 'utf8');
+  return Buffer.byteLength(payload, 'utf8');
+}
+
+function computeDirTotalBytes(dirPath: string): number {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  const walk = (d: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) {
+        try {
+          total += fs.statSync(full).size;
+        } catch {
+          // ignore race
+        }
+      }
+    }
+  };
+  walk(dirPath);
+  return total;
+}
+
+export function loadCartridgeMerkleLid(romDir: string): CartridgeMerkleLid | null {
+  const lidPath = path.join(path.resolve(romDir), CARTRIDGE_L1_LID_RELPATH);
+  if (!fs.existsSync(lidPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lidPath, 'utf8')) as CartridgeMerkleLid;
+    if (!parsed || parsed.version !== 1 || typeof parsed.lidSha256 !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeKernelRootLid(cartridgesDir: string): {
+  readonly rootLid: KernelRootMerkleLid;
+  readonly rootLidPath: string;
+} {
+  const resolvedDir = path.resolve(cartridgesDir);
+  const discovered = discoverCartridgeDirs(resolvedDir);
+  const entries: Array<{
+    subsystemId: string;
+    lidSha256: string;
+    publicLidSha256: string;
+    indexerVersion: number;
+  }> = [];
+  for (const d of discovered) {
+    const l1 = loadCartridgeMerkleLid(d.romDir);
+    if (!l1) continue;
+    entries.push({
+      subsystemId: l1.subsystemId,
+      lidSha256: l1.lidSha256,
+      publicLidSha256: l1.publicLidSha256,
+      indexerVersion: l1.indexerVersion,
+    });
+  }
+  entries.sort((a, b) => compareCodeUnit(a.subsystemId, b.subsystemId));
+  const rootSha256 = sha256Text(
+    JSON.stringify({
+      version: 1,
+      cartridges: entries.map((e) => [e.subsystemId, e.indexerVersion, e.lidSha256]),
+    }),
+  );
+  const publicRootSha256 = sha256Text(
+    JSON.stringify({
+      version: 1,
+      cartridges: entries.map((e) => [e.subsystemId, e.indexerVersion, e.publicLidSha256]),
+    }),
+  );
+  const rootLid: KernelRootMerkleLid = {
+    version: 1,
+    cartridges: entries,
+    rootSha256,
+    publicRootSha256,
+  };
+  const rootLidPath = path.join(resolvedDir, KERNEL_ROOT_LID_FILENAME);
+  writeJsonCompactAtomic(rootLidPath, rootLid);
+  return { rootLid, rootLidPath };
+}
+
+export function loadKernelRootLid(cartridgesDir: string): KernelRootMerkleLid | null {
+  const lidPath = path.join(path.resolve(cartridgesDir), KERNEL_ROOT_LID_FILENAME);
+  if (!fs.existsSync(lidPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lidPath, 'utf8')) as KernelRootMerkleLid;
+    if (!parsed || parsed.version !== 1 || typeof parsed.rootSha256 !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildL3LidFromFileCards(
+  indexerVersion: number,
+  filePath: string,
+  shard: RomShardName,
+  contentSha256: string,
+  chunkId: string,
+  chunkSha256: string,
+  fileCards: readonly CoreCardRecord[],
+  imports: readonly string[],
+): CartridgeFileMerkleLid {
+  let fileNuid = '';
+  const symbols: CartridgeMerkleSymbolSummary[] = [];
+  const exportedKsymSet = new Set<string>();
+  const consumedKsymSet = new Set<string>();
+  const kconfigSet = new Set<string>();
+  const syscallSet = new Set<string>();
+  const uapiSet = new Set<string>();
+  const opsSet = new Set<string>();
+
+  for (const card of fileCards) {
+    const sig = String(card.sig || card.type || '').trim().toUpperCase();
+    if (sig === 'MOD') {
+      fileNuid = card.nuid;
+      if (shard !== 'secret' && Array.isArray(card.fields?.seams)) {
+        for (const s of card.fields.seams) {
+          if (!s || typeof s !== 'object') continue;
+          const rec = s as { kind?: string; key?: string };
+          if (typeof rec.key !== 'string') continue;
+          if (rec.kind === 'exports_symbol' && rec.key.startsWith('ksym:')) {
+            exportedKsymSet.add(rec.key.slice('ksym:'.length));
+          } else if (rec.kind === 'consumes_symbol' && rec.key.startsWith('ksym:')) {
+            consumedKsymSet.add(rec.key.slice('ksym:'.length));
+          } else if (rec.kind === 'kconfig_dep' || rec.kind === 'kconfig_guard') {
+            kconfigSet.add(rec.key);
+          } else if (rec.kind === 'syscall') {
+            syscallSet.add(rec.key);
+          } else if (rec.kind === 'uapi_endpoint') {
+            uapiSet.add(rec.key);
+          } else if (rec.kind === 'ops_table') {
+            opsSet.add(rec.key);
+          }
+        }
+      }
+    } else if (sig === 'TEC') {
+      const symName = String(card.fields?.symbol_name ?? '').trim();
+      if (!symName) continue;
+      symbols.push({
+        name: symName,
+        nuid: card.nuid,
+        kind: String(card.fields?.symbol_kind ?? 'function'),
+        exported: card.fields?.exported !== false,
+        ...(card.fields?.is_static === true ? { isStatic: true as const } : {}),
+      });
+    }
+  }
+  symbols.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+
+  const body: Omit<CartridgeFileMerkleLid, 'lidSha256'> = {
+    version: 1,
+    indexerVersion,
+    filePath: normalizeRelPath(filePath),
+    fileNuid,
+    shard,
+    contentSha256,
+    chunkId,
+    chunkSha256,
+    cardCount: fileCards.length,
+    symbolCount: symbols.length,
+    symbols,
+    exportedKsyms: Array.from(exportedKsymSet).sort(compareCodeUnit),
+    consumedKsyms: Array.from(consumedKsymSet).sort(compareCodeUnit),
+    kconfigSymbols: Array.from(kconfigSet).sort(compareCodeUnit),
+    syscalls: Array.from(syscallSet).sort(compareCodeUnit),
+    uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
+    opsTables: Array.from(opsSet).sort(compareCodeUnit),
+    imports: Array.from(new Set(imports)).sort(compareCodeUnit),
+  };
+  return {
+    ...body,
+    lidSha256: computeL3LidSha256(body),
+  };
 }
 
 /**
- * Loads a subsystem cartridge catalog JSON file from `romDir`.
+ * Loads a subsystem cartridge catalog JSON file from `romDir`, folding any
+ * incremental `catalog-delta.jsonl` lines when present.
  */
 export function loadSubsystemCartridgeCatalog(romDir: string): SubsystemCartridgeCatalog | null {
-  const catalogPath = path.join(path.resolve(romDir), SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
+  const resolvedRomDir = path.resolve(romDir);
+  const catalogPath = path.join(resolvedRomDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
   if (!fs.existsSync(catalogPath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as SubsystemCartridgeCatalog;
     if (!parsed || parsed.version !== 1 || typeof parsed.subsystemId !== 'string') {
       return null;
     }
-    return parsed;
+    const deltaPath = path.join(resolvedRomDir, CARTRIDGE_CATALOG_DELTA_FILENAME);
+    if (!fs.existsSync(deltaPath)) return parsed;
+
+    const filesByPath = new Map<string, SubsystemCartridgeFileEntry>();
+    for (const f of parsed.files) {
+      filesByPath.set(normalizeRelPath(f.filePath), f);
+    }
+    const symbolsMut: Record<string, SubsystemCartridgeSymbolEntry[]> = {};
+    for (const symName of Object.keys(parsed.symbols)) {
+      const list = parsed.symbols[symName];
+      if (Array.isArray(list)) {
+        symbolsMut[symName] = list.map((e) => ({ ...e }));
+      }
+    }
+    let merkleLidSha256 = parsed.merkleLidSha256;
+    const removeFileFromSymbols = (fp: string): void => {
+      for (const symName of Object.keys(symbolsMut)) {
+        const filtered = symbolsMut[symName].filter((e) => normalizeRelPath(e.filePath) !== fp);
+        if (filtered.length === 0) {
+          delete symbolsMut[symName];
+        } else if (filtered.length !== symbolsMut[symName].length) {
+          symbolsMut[symName] = filtered;
+        }
+      }
+    };
+
+    forEachJsonlLineChunked(deltaPath, (line) => {
+      let rec: CatalogDeltaLine;
+      try {
+        rec = JSON.parse(line) as CatalogDeltaLine;
+      } catch {
+        return;
+      }
+      if (!rec || typeof rec.filePath !== 'string') return;
+      const fp = normalizeRelPath(rec.filePath);
+      if (rec.merkleLidSha256) merkleLidSha256 = rec.merkleLidSha256;
+      if (rec.op === 'remove_file') {
+        filesByPath.delete(fp);
+        removeFileFromSymbols(fp);
+        return;
+      }
+      if (rec.op === 'upsert_file') {
+        removeFileFromSymbols(fp);
+        if (rec.fileEntry) {
+          filesByPath.set(fp, rec.fileEntry);
+        }
+        if (Array.isArray(rec.symbols)) {
+          for (const s of rec.symbols) {
+            if (!s || typeof s.symbolName !== 'string' || !s.entry) continue;
+            const list = symbolsMut[s.symbolName] ?? [];
+            list.push(s.entry);
+            symbolsMut[s.symbolName] = list;
+          }
+        }
+      }
+    });
+
+    const files = Array.from(filesByPath.values()).sort(
+      (a, b) => compareCodeUnit(a.filePath, b.filePath) || compareCodeUnit(a.nuid, b.nuid),
+    );
+    let symbolCount = 0;
+    for (const symName of Object.keys(symbolsMut)) {
+      const list = symbolsMut[symName];
+      list.sort(
+        (a, b) => compareCodeUnit(a.filePath, b.filePath) || compareCodeUnit(a.nuid, b.nuid),
+      );
+      symbolCount += list.length;
+    }
+    return {
+      ...parsed,
+      fileCount: files.length,
+      symbolCount,
+      files,
+      symbols: symbolsMut,
+      ...(merkleLidSha256 ? { merkleLidSha256 } : {}),
+    };
   } catch {
     return null;
   }
@@ -734,6 +1362,12 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       truncatedSeamFilesCount: numVal(headerObj.truncatedSeamFilesCount),
       seamsKept: numVal(headerObj.seamsKept),
       seamsSeen: numVal(headerObj.seamsSeen),
+      ...(typeof headerObj.indexerVersion === 'number'
+        ? { indexerVersion: Math.trunc(headerObj.indexerVersion) }
+        : {}),
+      ...(typeof headerObj.merkleLidSha256 === 'string'
+        ? { merkleLidSha256: headerObj.merkleLidSha256 }
+        : {}),
     };
   } catch {
     return null;
@@ -1040,6 +1674,9 @@ export function compileSubsystemCartridge(
     const localDefinedCSymbols = new Set<string>();
     const rawCExternCalls = new Set<string>();
     const truncatedSymbolsByPath = new Map<string, { kept: number; seen: number }>();
+    const contentHashByFile = new Map<string, string>();
+    const importsByFile = new Map<string, string[]>();
+    const effectiveIndexerVersion = options.indexerVersion ?? VOR_INDEXER_VERSION;
     let rawCExternCallsOverflowed = false;
     let rawCExternCallsOverflowDrops = 0;
 
@@ -1154,6 +1791,9 @@ export function compileSubsystemCartridge(
       skipFilesSummary: true,
       skipLinksArray: true,
       onLink: recordCartLink,
+      onFileContentHash(relPath, contentSha256) {
+        contentHashByFile.set(normalizeRelPath(relPath), contentSha256);
+      },
       onUnresolvedCall(rec) {
         const extTuple =
           rec.configGuards && rec.configGuards.length > 0
@@ -1181,8 +1821,19 @@ export function compileSubsystemCartridge(
         }
       },
       onFileSummary(file) {
+        const normRel = normalizeRelPath(file.relPath);
+        if (file.imports && file.imports.length > 0) {
+          const specs = new Set<string>();
+          for (let ii = 0; ii < file.imports.length; ii += 1) {
+            const sp = file.imports[ii]?.specifier;
+            if (typeof sp === 'string' && sp.trim()) specs.add(sp.trim());
+          }
+          if (specs.size > 0) {
+            importsByFile.set(normRel, Array.from(specs).sort(compareCodeUnit));
+          }
+        }
         if (file.symbolsTruncated) {
-          truncatedSymbolsByPath.set(normalizeRelPath(file.relPath), {
+          truncatedSymbolsByPath.set(normRel, {
             kept: file.symbolsKept ?? file.symbols.length,
             seen: file.symbolsSeen ?? file.symbols.length,
           });
@@ -1281,11 +1932,118 @@ export function compileSubsystemCartridge(
     rawCExternCalls.clear();
     localDefinedCSymbols.clear();
 
-    const { shardCounts, shardBytes } = compileSealShardedRom(romDir, liveCards, [], {
+    const romCompileReport = compileSealShardedRom(romDir, liveCards, [], {
+      chunkMode: 'per_file',
+      storageMode: 'per_file_chunks',
       forEachLink: streamCartLinks,
       omitReportArrays: true,
     });
+    const { shardCounts, shardBytes } = romCompileReport;
+    const chunkHashes = romCompileReport.chunkHashes ?? {};
     cleanupCartLinkSpill();
+
+    // Write 4-level SHA-256 Merkle Lids (L3 per-file -> L2 per-folder -> L1 cartridge).
+    const lidsRootDir = path.join(romDir, CARTRIDGE_MERKLE_LIDS_DIR);
+    if (fs.existsSync(lidsRootDir)) {
+      fs.rmSync(lidsRootDir, { recursive: true, force: true });
+    }
+    const staleDeltaPath = path.join(romDir, CARTRIDGE_CATALOG_DELTA_FILENAME);
+    if (fs.existsSync(staleDeltaPath)) {
+      try {
+        fs.unlinkSync(staleDeltaPath);
+      } catch {
+        // ignore stale delta cleanup
+      }
+    }
+
+    const cardsByFile = new Map<string, CoreCardRecord[]>();
+    const shardByFile = new Map<string, RomShardName>();
+    for (const card of liveCards) {
+      const fp = normalizeRelPath(String(card.fields?.file_path ?? ''));
+      if (!fp) continue;
+      const sig = String(card.sig || card.type || '').trim().toUpperCase();
+      if (sig === 'MOD') {
+        shardByFile.set(fp, classifyCardRomShard(card));
+      } else if (!shardByFile.has(fp)) {
+        shardByFile.set(fp, classifyCardRomShard(card));
+      }
+      const list = cardsByFile.get(fp);
+      if (list) list.push(card);
+      else cardsByFile.set(fp, [card]);
+    }
+
+    const folderBuckets = new Map<
+      string,
+      Array<{ filePath: string; fileHash12: string; shard: RomShardName; lidSha256: string }>
+    >();
+    const sortedFilePaths = Array.from(cardsByFile.keys()).sort(compareCodeUnit);
+    for (let fi = 0; fi < sortedFilePaths.length; fi += 1) {
+      const fp = sortedFilePaths[fi];
+      const fCards = cardsByFile.get(fp)!;
+      cardsByFile.delete(fp);
+      const shard = shardByFile.get(fp) ?? 'public';
+      const contentSha256 = contentHashByFile.get(fp) ?? '';
+      if (!contentSha256) continue; // skip config seam pseudo-cards from source L3 Lids
+      const cid = perFileChunkId(shard, fp);
+      const chunkSha256 = chunkHashes[cid] ?? '';
+      const fImports = importsByFile.get(fp) ?? [];
+      const l3 = buildL3LidFromFileCards(
+        effectiveIndexerVersion,
+        fp,
+        shard,
+        contentSha256,
+        cid,
+        chunkSha256,
+        fCards,
+        fImports,
+      );
+      writeJsonCompactAtomic(path.join(romDir, l3LidRelPath(shard, fp)), l3);
+      const folderPath = folderOfRelPath(fp);
+      const fBucket = folderBuckets.get(folderPath) ?? [];
+      fBucket.push({
+        filePath: fp,
+        fileHash12: hashRelPath12(fp),
+        shard,
+        lidSha256: l3.lidSha256,
+      });
+      folderBuckets.set(folderPath, fBucket);
+    }
+    cardsByFile.clear();
+    shardByFile.clear();
+    contentHashByFile.clear();
+    importsByFile.clear();
+
+    const folderSummaryLids: Array<{
+      folderPath: string;
+      lidSha256: string;
+      publicLidSha256: string;
+    }> = [];
+    for (const folderPath of Array.from(folderBuckets.keys()).sort(compareCodeUnit)) {
+      const l2 = buildL2FolderLid(folderPath, folderBuckets.get(folderPath)!);
+      writeJsonCompactAtomic(path.join(romDir, l2LidRelPath(folderPath)), l2);
+      folderSummaryLids.push({
+        folderPath,
+        lidSha256: l2.lidSha256,
+        publicLidSha256: l2.publicLidSha256,
+      });
+    }
+    folderBuckets.clear();
+
+    const { kconfigFiles, buildFiles } = scanCartridgeConfigFiles(
+      repoRoot,
+      options.includeRoots ?? vorRes.includeRoots,
+      options.sealedPaths,
+    );
+    const l1MerkleLid = buildL1CartridgeLid(
+      effectiveIndexerVersion,
+      subsystemId,
+      scope,
+      vorRes.includeRoots,
+      folderSummaryLids,
+      kconfigFiles,
+      buildFiles,
+    );
+    writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_L1_LID_RELPATH), l1MerkleLid);
 
     const files: SubsystemCartridgeFileEntry[] = [];
     const symbolMap = new Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>();
@@ -1433,6 +2191,8 @@ export function compileSubsystemCartridge(
         truncatedSeamFilesCount,
         seamsKept,
         seamsSeen,
+        indexerVersion: effectiveIndexerVersion,
+        merkleLidSha256: l1MerkleLid.publicLidSha256,
       };
       writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
     }
@@ -1483,6 +2243,8 @@ export function compileSubsystemCartridge(
       truncatedSeamFilesCount,
       seamsKept,
       seamsSeen,
+      indexerVersion: effectiveIndexerVersion,
+      merkleLidSha256: l1MerkleLid.publicLidSha256,
     };
     } finally {
       if (!callLinksCommitted) {
@@ -1502,6 +2264,573 @@ export function compileSubsystemCartridge(
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to compile subsystem cartridge "${subsystemId}": ${detail}`);
   }
+}
+
+function readShardChunkDirectoryEntries(
+  romDir: string,
+  shard: RomShardName,
+): ShardChunkDirectoryEntry[] {
+  const shardPath = path.join(path.resolve(romDir), `${shard}.bin`);
+  if (!fs.existsSync(shardPath)) return [];
+  let fd = -1;
+  try {
+    fd = fs.openSync(shardPath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (stat.size < ROM_HEADER_BYTES) return [];
+    const hdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
+    fs.readSync(fd, hdr, 0, ROM_HEADER_BYTES, 0);
+    if (hdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) return [];
+    const version = hdr.readUInt32LE(8);
+    if (version !== ROM_VERSION_CHUNKED) return [];
+    const indexOffset = hdr.readUInt32LE(20);
+    const indexLen = stat.size - indexOffset;
+    if (indexLen <= 0) return [];
+    const idxBuf = Buffer.allocUnsafe(indexLen);
+    fs.readSync(fd, idxBuf, 0, indexLen, indexOffset);
+    const parsed = JSON.parse(idxBuf.toString('utf8'));
+    return Array.isArray(parsed) ? (parsed as ShardChunkDirectoryEntry[]) : [];
+  } catch {
+    return [];
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function loadAllL3LidsForCartridge(romDir: string): Map<string, CartridgeFileMerkleLid> {
+  const out = new Map<string, CartridgeFileMerkleLid>();
+  for (const shard of ['public', 'guild', 'secret'] as const) {
+    const dir = path.join(path.resolve(romDir), CARTRIDGE_MERKLE_LIDS_DIR, 'L3', shard);
+    if (!fs.existsSync(dir)) continue;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir).sort(compareCodeUnit);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const lid = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as CartridgeFileMerkleLid;
+        if (lid && lid.version === 1 && typeof lid.filePath === 'string') {
+          out.set(normalizeRelPath(lid.filePath), lid);
+        }
+      } catch {
+        // ignore corrupt lid
+      }
+    }
+  }
+  return out;
+}
+
+function configEntryListEqual(
+  a: readonly CartridgeMerkleConfigEntry[],
+  b: readonly CartridgeMerkleConfigEntry[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].relPath !== b[i].relPath || a[i].sha256 !== b[i].sha256) return false;
+  }
+  return true;
+}
+
+function importSpecMatchesHeader(spec: string, headerRelPath: string): boolean {
+  const normSpec = normalizeRelPath(spec).replace(/^<|>$/g, '').replace(/^"|"$/g, '');
+  if (!normSpec) return false;
+  const normHdr = normalizeRelPath(headerRelPath);
+  if (normHdr === normSpec) return true;
+  if (normHdr.endsWith(`/${normSpec}`)) return true;
+  const specBase = normSpec.includes('/') ? normSpec.slice(normSpec.lastIndexOf('/') + 1) : normSpec;
+  const hdrBase = normHdr.includes('/') ? normHdr.slice(normHdr.lastIndexOf('/') + 1) : normHdr;
+  if (specBase === hdrBase) {
+    const clean = normSpec.replace(/^(?:\.\.\/)+/, '');
+    if (normHdr.endsWith(clean)) return true;
+  }
+  return false;
+}
+
+function isHeaderRelPath(relPath: string): boolean {
+  const lower = toAsciiLower(relPath);
+  return lower.endsWith('.h') || lower.endsWith('.hh') || lower.endsWith('.hpp') || lower.endsWith('.hxx');
+}
+
+/**
+ * Nótt-scheduled incremental Merkle re-roll across one or more subsystem cartridges.
+ * Unchanged files keep their exact NUIDs, chunks, and L3 Lids; only dirty files,
+ * affected folder L2 Lids, cartridge L1 Lid, touched shard directory pointers, and
+ * the L0 kernel root Lid are rewritten. Escalation rules fall back to a clean full rebuild.
+ */
+export function runNottCartridgeIncrementalRebuild(
+  options: NottIncrementalShelfRebuildOptions,
+): NottIncrementalShelfRebuildReport {
+  const repoRoot = path.resolve(options.repoRoot);
+  const outRoot = path.resolve(options.outDir);
+  const currentIndexerVersion = options.indexerVersion ?? VOR_INDEXER_VERSION;
+  const headerFanoutThresholdMilli = options.headerFanoutThresholdMilli ?? 50;
+  const maxIncrementalDirtyRatioMilli = options.maxIncrementalDirtyRatioMilli ?? 250;
+  fs.mkdirSync(outRoot, { recursive: true });
+
+  const results: NottIncrementalCartridgeResult[] = [];
+  let anyChanged = false;
+  const sortedSpecs = [...options.specs].sort((a, b) =>
+    compareCodeUnit(a.subsystemId, b.subsystemId),
+  );
+
+  for (const spec of sortedSpecs) {
+    const subsystemId = validateSubsystemId(spec.subsystemId);
+    const scope = (spec.scope ?? subsystemId).trim() || subsystemId;
+    const serviceBox = (spec.serviceBox ?? subsystemId).trim() || subsystemId;
+    const romDir = path.join(outRoot, subsystemId);
+
+    const runFull = (
+      reasons: readonly NottCartridgeEscalationReason[],
+      dirtyFiles: readonly string[],
+      removedFiles: readonly string[],
+      dirtyFolders: readonly string[],
+    ): NottIncrementalCartridgeResult => {
+      anyChanged = true;
+      const buildRes = compileSubsystemCartridge({
+        repoRoot,
+        subsystemId,
+        outDir: outRoot,
+        includeRoots: spec.includeRoots,
+        includeExcludedDirs: spec.includeExcludedDirs,
+        followIncludes: spec.followIncludes,
+        includeSearchPaths: spec.includeSearchPaths,
+        sealedPaths: spec.sealedPaths,
+        maxFiles: spec.maxFiles,
+        includeTests: spec.includeTests,
+        scope,
+        serviceBox,
+        headerCacheDir: spec.headerCacheDir,
+        indexerVersion: currentIndexerVersion,
+      });
+      const l1 = loadCartridgeMerkleLid(romDir);
+      const totalBytes = computeDirTotalBytes(romDir);
+      return {
+        subsystemId,
+        mode: 'full_rebuild',
+        escalationReasons: reasons,
+        dirtyFiles,
+        removedFiles,
+        dirtyFolders,
+        bytesWritten: totalBytes,
+        totalCartridgeBytes: totalBytes,
+        rewriteRatio: totalBytes > 0 ? 1 : 0,
+        lidSha256: l1?.lidSha256 ?? buildRes.merkleLidSha256 ?? '',
+        publicLidSha256: l1?.publicLidSha256 ?? buildRes.merkleLidSha256 ?? '',
+      };
+    };
+
+    const existingL1 = loadCartridgeMerkleLid(romDir);
+    if (!existingL1 || options.forceFull) {
+      results.push(
+        runFull(
+          options.forceFull
+            ? ['forced_full']
+            : ['missing_merkle_lid'],
+          [],
+          [],
+          [],
+        ),
+      );
+      continue;
+    }
+
+    const existingL3 = loadAllL3LidsForCartridge(romDir);
+    const { kconfigFiles, buildFiles } = scanCartridgeConfigFiles(
+      repoRoot,
+      spec.includeRoots,
+      spec.sealedPaths,
+    );
+    const kconfigChanged = !configEntryListEqual(existingL1.kconfigFiles, kconfigFiles);
+    const buildFileChanged = !configEntryListEqual(existingL1.buildFiles, buildFiles);
+
+    const disc = discoverVorSourceFiles({
+      repoRoot,
+      includeRoots: spec.includeRoots,
+      includeExcludedDirs: spec.includeExcludedDirs,
+      followIncludes: spec.followIncludes,
+      includeSearchPaths: spec.includeSearchPaths,
+      maxFiles: spec.maxFiles,
+      includeTests: spec.includeTests,
+    });
+
+    const currentHashes = new Map<string, string>();
+    const changedSet = new Set<string>();
+    const addedFiles: string[] = [];
+    const modifiedFiles: string[] = [];
+    const removedFiles: string[] = [];
+
+    for (const relPath of disc.relFiles) {
+      const abs = path.join(repoRoot, relPath);
+      let src = '';
+      try {
+        src = fs.readFileSync(abs, 'utf8');
+      } catch {
+        continue;
+      }
+      const hash = sha256Text(src);
+      currentHashes.set(relPath, hash);
+      const prev = existingL3.get(relPath);
+      if (!prev) {
+        addedFiles.push(relPath);
+        changedSet.add(relPath);
+      } else if (prev.contentSha256 !== hash) {
+        modifiedFiles.push(relPath);
+        changedSet.add(relPath);
+      }
+    }
+    for (const prevPath of existingL3.keys()) {
+      if (!currentHashes.has(prevPath)) {
+        removedFiles.push(prevPath);
+        changedSet.add(prevPath);
+      }
+    }
+    addedFiles.sort(compareCodeUnit);
+    modifiedFiles.sort(compareCodeUnit);
+    removedFiles.sort(compareCodeUnit);
+
+    // Count direct header importers from stored L3 Lids for fanout escalation check.
+    const headerImportersCountByPath: Record<string, number> = {};
+    const importersByHeader = new Map<string, Set<string>>();
+    for (const chPath of changedSet) {
+      if (!isHeaderRelPath(chPath)) continue;
+      let count = 0;
+      const impSet = new Set<string>();
+      for (const [fPath, lid] of existingL3) {
+        if (fPath === chPath) continue;
+        for (const impSpec of lid.imports) {
+          if (importSpecMatchesHeader(impSpec, chPath)) {
+            impSet.add(fPath);
+            count += 1;
+            break;
+          }
+        }
+      }
+      headerImportersCountByPath[chPath] = count;
+      importersByHeader.set(chPath, impSet);
+    }
+
+    const totalFileCount = disc.relFiles.length;
+    const plan = Nott.planNottCartridgeRebuild({
+      subsystemId,
+      totalFileCount,
+      storedIndexerVersion: existingL1.indexerVersion,
+      currentIndexerVersion,
+      changedPaths: Array.from(changedSet),
+      headerImportersCountByPath,
+      kconfigChanged,
+      buildFileChanged,
+      headerFanoutThresholdMilli,
+      maxIncrementalDirtyRatioMilli,
+      forceFull: options.forceFull,
+    });
+
+    if (plan.mode === 'full_rebuild') {
+      results.push(
+        runFull(plan.escalationReasons, plan.dirtyFiles, removedFiles, plan.dirtyFolders),
+      );
+      continue;
+    }
+
+    if (plan.mode === 'noop') {
+      const totalBytes = computeDirTotalBytes(romDir);
+      results.push({
+        subsystemId,
+        mode: 'noop',
+        escalationReasons: [],
+        dirtyFiles: [],
+        removedFiles: [],
+        dirtyFolders: [],
+        bytesWritten: 0,
+        totalCartridgeBytes: totalBytes,
+        rewriteRatio: 0,
+        lidSha256: existingL1.lidSha256,
+        publicLidSha256: existingL1.publicLidSha256,
+      });
+      continue;
+    }
+
+    // Incremental Merkle update: expand dirty files only with direct importers of changed headers (if <= threshold).
+    const dirtyExtractSet = new Set<string>([...addedFiles, ...modifiedFiles]);
+    const dirtyFolderSet = new Set<string>(plan.dirtyFolders);
+    for (const [hdrPath, impSet] of importersByHeader) {
+      void hdrPath;
+      for (const impPath of impSet) {
+        if (currentHashes.has(impPath)) {
+          dirtyExtractSet.add(impPath);
+          dirtyFolderSet.add(folderOfRelPath(impPath));
+        }
+      }
+    }
+    if (totalFileCount > 0 && dirtyExtractSet.size * 1000 > totalFileCount * maxIncrementalDirtyRatioMilli) {
+      results.push(
+        runFull(
+          ['dirty_ratio_exceeded'],
+          Array.from(dirtyExtractSet).sort(compareCodeUnit),
+          removedFiles,
+          Array.from(dirtyFolderSet).sort(compareCodeUnit),
+        ),
+      );
+      continue;
+    }
+
+    anyChanged = true;
+    let bytesWritten = 0;
+
+    // Load current v2 shard directory entries so unchanged chunks are never touched or re-read.
+    const dirEntriesByShard: Record<RomShardName, Map<string, ShardChunkDirectoryEntry>> = {
+      public: new Map(),
+      guild: new Map(),
+      secret: new Map(),
+    };
+    for (const shard of ['public', 'guild', 'secret'] as const) {
+      for (const e of readShardChunkDirectoryEntries(romDir, shard)) {
+        dirEntriesByShard[shard].set(e.chunkId, e);
+      }
+    }
+    const touchedShards = new Set<RomShardName>();
+    const deltaLines: string[] = [];
+
+    // 1. Remove deleted files' chunks & L3 Lids.
+    for (const remPath of removedFiles) {
+      const prev = existingL3.get(remPath);
+      if (!prev) continue;
+      removeRomChunkFile(romDir, prev.shard, prev.chunkId);
+      dirEntriesByShard[prev.shard].delete(prev.chunkId);
+      touchedShards.add(prev.shard);
+      const prevL3Path = path.join(romDir, l3LidRelPath(prev.shard, remPath));
+      if (fs.existsSync(prevL3Path)) fs.unlinkSync(prevL3Path);
+      existingL3.delete(remPath);
+      dirtyFolderSet.add(folderOfRelPath(remPath));
+      deltaLines.push(JSON.stringify({ op: 'remove_file', filePath: remPath } satisfies CatalogDeltaLine));
+    }
+
+    // 2. Re-extract ONLY dirty files via Vör (exact same card/NUID/boundary/seam logic as full build).
+    const dirtyImportsByFile = new Map<string, string[]>();
+    const vorDirty = indexRepositoryWithVor({
+      repoRoot,
+      scope,
+      serviceBox,
+      includeRoots: spec.includeRoots,
+      includeExcludedDirs: spec.includeExcludedDirs,
+      followIncludes: spec.followIncludes,
+      includeSearchPaths: spec.includeSearchPaths,
+      sealedPaths: spec.sealedPaths,
+      maxFiles: spec.maxFiles,
+      includeTests: spec.includeTests,
+      headerCacheDir: spec.headerCacheDir === '' ? undefined : spec.headerCacheDir,
+      skipEngine: true,
+      skipArena: true,
+      skipFilesSummary: true,
+      skipLinksArray: true,
+      skipConfigScan: true,
+      onlyFiles: dirtyExtractSet,
+      onFileSummary(file) {
+        const normRel = normalizeRelPath(file.relPath);
+        if (file.imports && file.imports.length > 0) {
+          const specsSet = new Set<string>();
+          for (let ii = 0; ii < file.imports.length; ii += 1) {
+            const sp = file.imports[ii]?.specifier;
+            if (typeof sp === 'string' && sp.trim()) specsSet.add(sp.trim());
+          }
+          if (specsSet.size > 0) {
+            dirtyImportsByFile.set(normRel, Array.from(specsSet).sort(compareCodeUnit));
+          }
+        }
+      },
+    });
+
+    const dirtyCardsByFile = new Map<string, CoreCardRecord[]>();
+    const dirtyShardByFile = new Map<string, RomShardName>();
+    for (const card of vorDirty.cards as CoreCardRecord[]) {
+      const fp = normalizeRelPath(String(card.fields?.file_path ?? ''));
+      if (!fp) continue;
+      const sig = String(card.sig || card.type || '').trim().toUpperCase();
+      if (sig === 'MOD' || !dirtyShardByFile.has(fp)) {
+        dirtyShardByFile.set(fp, classifyCardRomShard(card));
+      }
+      const list = dirtyCardsByFile.get(fp);
+      if (list) list.push(card);
+      else dirtyCardsByFile.set(fp, [card]);
+    }
+
+    for (const fp of Array.from(dirtyExtractSet).sort(compareCodeUnit)) {
+      const fCards = dirtyCardsByFile.get(fp) ?? [];
+      const newShard = dirtyShardByFile.get(fp) ?? 'public';
+      const prev = existingL3.get(fp);
+      if (prev && prev.shard !== newShard) {
+        removeRomChunkFile(romDir, prev.shard, prev.chunkId);
+        dirEntriesByShard[prev.shard].delete(prev.chunkId);
+        touchedShards.add(prev.shard);
+        const oldL3Path = path.join(romDir, l3LidRelPath(prev.shard, fp));
+        if (fs.existsSync(oldL3Path)) fs.unlinkSync(oldL3Path);
+      }
+      const cid = perFileChunkId(newShard, fp);
+      const writtenChunk = writeRomChunkFile(romDir, newShard, cid, fCards);
+      bytesWritten += writtenChunk.byteLen;
+      dirEntriesByShard[newShard].set(cid, writtenChunk);
+      touchedShards.add(newShard);
+
+      const contentSha256 = currentHashes.get(fp) ?? '';
+      const l3 = buildL3LidFromFileCards(
+        currentIndexerVersion,
+        fp,
+        newShard,
+        contentSha256,
+        cid,
+        writtenChunk.chunkSha256,
+        fCards,
+        dirtyImportsByFile.get(fp) ?? [],
+      );
+      bytesWritten += writeJsonCompactAtomic(path.join(romDir, l3LidRelPath(newShard, fp)), l3);
+      existingL3.set(fp, l3);
+      dirtyFolderSet.add(folderOfRelPath(fp));
+
+      let modNuid = '';
+      const symDelta: Array<{ symbolName: string; entry: SubsystemCartridgeSymbolEntry }> = [];
+      for (const card of fCards) {
+        const sig = String(card.sig || card.type || '').trim().toUpperCase();
+        if (sig === 'MOD') {
+          modNuid = card.nuid;
+        } else if (sig === 'TEC') {
+          const symName = String(card.fields?.symbol_name ?? '').trim();
+          if (!symName) continue;
+          symDelta.push({
+            symbolName: symName,
+            entry: {
+              nuid: card.nuid,
+              filePath: fp,
+              shard: classifyCardRomShard(card),
+              ...(card.fields?.is_static === true ? { isStatic: true as const } : {}),
+              ...(card.fields?.exported === false ? { exported: false as const } : {}),
+            },
+          });
+        }
+      }
+      deltaLines.push(
+        JSON.stringify({
+          op: 'upsert_file',
+          filePath: fp,
+          fileEntry: { filePath: fp, nuid: modNuid, shard: newShard },
+          symbols: symDelta,
+        } satisfies CatalogDeltaLine),
+      );
+    }
+
+    // 3. Recompute ONLY dirty folders' L2 Lids (unlink empty folders).
+    const folderSummaryMap = new Map<
+      string,
+      { folderPath: string; lidSha256: string; publicLidSha256: string }
+    >();
+    for (const f of existingL1.folders) {
+      folderSummaryMap.set(f.folderPath, f);
+    }
+    const dirtyFolders = Array.from(dirtyFolderSet).sort(compareCodeUnit);
+    for (const folderPath of dirtyFolders) {
+      const folderEntries: Array<{
+        filePath: string;
+        fileHash12: string;
+        shard: RomShardName;
+        lidSha256: string;
+      }> = [];
+      for (const [fPath, l3] of existingL3) {
+        if (folderOfRelPath(fPath) !== folderPath) continue;
+        folderEntries.push({
+          filePath: fPath,
+          fileHash12: hashRelPath12(fPath),
+          shard: l3.shard,
+          lidSha256: l3.lidSha256,
+        });
+      }
+      const l2Abs = path.join(romDir, l2LidRelPath(folderPath));
+      if (folderEntries.length === 0) {
+        if (fs.existsSync(l2Abs)) fs.unlinkSync(l2Abs);
+        folderSummaryMap.delete(folderPath);
+      } else {
+        const l2 = buildL2FolderLid(folderPath, folderEntries);
+        bytesWritten += writeJsonCompactAtomic(l2Abs, l2);
+        folderSummaryMap.set(folderPath, {
+          folderPath,
+          lidSha256: l2.lidSha256,
+          publicLidSha256: l2.publicLidSha256,
+        });
+      }
+    }
+
+    // 4. Rewrite L1 cartridge Lid.
+    const nextL1 = buildL1CartridgeLid(
+      currentIndexerVersion,
+      subsystemId,
+      scope,
+      existingL1.includeRoots,
+      Array.from(folderSummaryMap.values()),
+      kconfigFiles,
+      buildFiles,
+    );
+    bytesWritten += writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_L1_LID_RELPATH), nextL1);
+
+    // 5. Rewrite touched shards' compact v2 chunk directory pointer files.
+    for (const shard of touchedShards) {
+      const dirWritten = writeShardChunkDirectory(
+        romDir,
+        shard,
+        Array.from(dirEntriesByShard[shard].values()),
+      );
+      bytesWritten += dirWritten.totalBytes;
+    }
+
+    // 6. Append tiny delta lines for catalog folding without rewriting cartridge-catalog.json.
+    if (deltaLines.length > 0) {
+      deltaLines.push(
+        JSON.stringify({
+          op: 'upsert_file',
+          filePath: '',
+          merkleLidSha256: nextL1.publicLidSha256,
+        } satisfies CatalogDeltaLine),
+      );
+      const deltaPath = path.join(romDir, CARTRIDGE_CATALOG_DELTA_FILENAME);
+      const payload = `${deltaLines.join('\n')}\n`;
+      fs.appendFileSync(deltaPath, payload, 'utf8');
+      bytesWritten += Buffer.byteLength(payload, 'utf8');
+    }
+
+    const totalCartridgeBytes = computeDirTotalBytes(romDir);
+    results.push({
+      subsystemId,
+      mode: 'incremental_merkle',
+      escalationReasons: [],
+      dirtyFiles: Array.from(dirtyExtractSet).sort(compareCodeUnit),
+      removedFiles,
+      dirtyFolders,
+      bytesWritten,
+      totalCartridgeBytes,
+      rewriteRatio: totalCartridgeBytes > 0 ? bytesWritten / totalCartridgeBytes : 0,
+      lidSha256: nextL1.lidSha256,
+      publicLidSha256: nextL1.publicLidSha256,
+    });
+  }
+
+  const rootLidPath = path.join(outRoot, KERNEL_ROOT_LID_FILENAME);
+  let rootLid = loadKernelRootLid(outRoot);
+  if (anyChanged || !rootLid) {
+    const written = writeKernelRootLid(outRoot);
+    rootLid = written.rootLid;
+  }
+
+  return {
+    ok: true,
+    rootSha256: rootLid.rootSha256,
+    publicRootSha256: rootLid.publicRootSha256,
+    rootLidPath,
+    cartridges: results,
+  };
 }
 
 export interface ShelfL0CartridgeMeta {
@@ -2478,6 +3807,14 @@ export class SubsystemCartridgeShelf {
       if (d.subsystemId !== m.subsystemId) return false;
       if (d.catalogSize !== m.catalogSize) return false;
       if (d.catalogMtimeMs > l0MtimeMs) return false;
+      const deltaPath = path.join(d.romDir, CARTRIDGE_CATALOG_DELTA_FILENAME);
+      if (fs.existsSync(deltaPath)) {
+        try {
+          if (fs.statSync(deltaPath).mtimeMs > l0MtimeMs) return false;
+        } catch {
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -4033,6 +5370,20 @@ export class SubsystemCartridgeShelf {
       sharedKconfig,
       sharedHeaders,
     };
+  }
+
+  public syncWithNott(
+    options: Omit<NottIncrementalShelfRebuildOptions, 'outDir'>,
+  ): NottIncrementalShelfRebuildReport {
+    const report = runNottCartridgeIncrementalRebuild({
+      ...options,
+      outDir: this.cartridgesDir,
+    });
+    if (this.l0Reader) {
+      this.l0Reader.close();
+      this.l0Reader = null;
+    }
+    return report;
   }
 
   public closeAll(): void {

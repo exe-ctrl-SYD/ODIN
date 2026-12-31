@@ -1,6 +1,7 @@
 // @target: /packages/core-store-json/src/cartridgeRomVault.ts [new file] | @lang: typescript | @theory: OS-Level Capability Isolation, External-Memory Paging & Copy-on-Write Delta Overlays
 // @intent: Compile settled canon into seal-sharded immutable binary ROMs (Norse codename: **Urðarbrunnr** / `Urd`; public.bin, guild.bin, secret.bin) read via byte-offset pread outside V8 heap, with RAM/WAL delta overlay, zero-copy Valkyrie forks, k1<k2 causal chunks, LOD 2 beacons, slime-mold/RSP heat paging, and hot-swappable CartridgeConsole.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -17,9 +18,30 @@ import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
+export const ROM_VERSION_CHUNKED = 2;
 export const ROM_HEADER_BYTES = 24; // [8B magic][4B version][4B shardCode][4B recordCount][4B indexOffset]
 
 export type RomShardName = 'public' | 'guild' | 'secret';
+export type RomChunkMode = 'fixed' | 'per_file';
+export type RomStorageMode = 'monolithic' | 'per_file_chunks';
+
+export interface ShardChunkDirectoryEntry {
+  readonly chunkId: string;
+  readonly chunkFile: string;
+  readonly chunkSha256: string;
+  readonly cardCount: number;
+  readonly byteLen: number;
+}
+
+export function perFileChunkId(shard: RomShardName, filePath: string): string {
+  const norm = String(filePath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const h12 = createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 12);
+  return `${shard}:f:${h12}`;
+}
+
+export function chunkFilenameForChunkId(chunkId: string): string {
+  return `${String(chunkId ?? '').replace(/[^A-Za-z0-9_-]+/g, '_')}.bin`;
+}
 
 const SHARD_CODE: Readonly<Record<RomShardName, number>> = {
   public: 0,
@@ -101,6 +123,8 @@ export interface RomCompileReport {
   readonly beaconCount: number;
   readonly crossings: CausalChunkCrossing[];
   readonly beacons: Lod2Beacon[];
+  readonly chunkHashes?: Readonly<Record<string, string>>;
+  readonly chunkBytes?: Readonly<Record<string, number>>;
 }
 
 function cardHasTbd(card: CoreCardRecord): boolean {
@@ -120,12 +144,14 @@ export function buildCausalChunks(
   links: readonly CoreLinkRecord[],
   options: {
     readonly chunkSize?: number;
+    readonly chunkMode?: RomChunkMode;
     readonly forEachLink?: (
       visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
     ) => void;
   } = {},
 ): CausalChunkBuildResult {
   const chunkSize = Math.max(1, Math.trunc(options.chunkSize ?? 32));
+  const chunkMode: RomChunkMode = options.chunkMode ?? 'fixed';
   const byShard: Record<RomShardName, CoreCardRecord[]> = {
     public: [],
     guild: [],
@@ -141,15 +167,52 @@ export function buildCausalChunks(
   const shardByChunkId = new Map<string, RomShardName>();
 
   for (const shard of ['public', 'guild', 'secret'] as const) {
-    const sorted = byShard[shard].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
-    for (let i = 0; i < sorted.length; i += chunkSize) {
-      const idx = Math.floor(i / chunkSize);
-      const chunkId = `${shard}:c${String(idx).padStart(4, '0')}`;
-      const slice = sorted.slice(i, i + chunkSize);
-      chunks.set(chunkId, slice);
-      shardByChunkId.set(chunkId, shard);
-      for (const card of slice) {
-        chunkIdByNuid.set(card.nuid, chunkId);
+    if (chunkMode === 'per_file') {
+      const byFile = new Map<string, CoreCardRecord[]>();
+      const fallbackCards: CoreCardRecord[] = [];
+      for (const card of byShard[shard]) {
+        const rawFp = typeof card.fields?.file_path === 'string' ? card.fields.file_path.trim() : '';
+        if (rawFp) {
+          const cid = perFileChunkId(shard, rawFp);
+          const list = byFile.get(cid);
+          if (list) list.push(card);
+          else byFile.set(cid, [card]);
+        } else {
+          fallbackCards.push(card);
+        }
+      }
+      for (const cid of Array.from(byFile.keys()).sort(compareCodeUnit)) {
+        const slice = byFile.get(cid)!.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+        chunks.set(cid, slice);
+        shardByChunkId.set(cid, shard);
+        for (const card of slice) {
+          chunkIdByNuid.set(card.nuid, cid);
+        }
+      }
+      if (fallbackCards.length > 0) {
+        const sortedFb = fallbackCards.sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+        for (let i = 0; i < sortedFb.length; i += chunkSize) {
+          const idx = Math.floor(i / chunkSize);
+          const chunkId = `${shard}:c${String(idx).padStart(4, '0')}`;
+          const slice = sortedFb.slice(i, i + chunkSize);
+          chunks.set(chunkId, slice);
+          shardByChunkId.set(chunkId, shard);
+          for (const card of slice) {
+            chunkIdByNuid.set(card.nuid, chunkId);
+          }
+        }
+      }
+    } else {
+      const sorted = byShard[shard].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+      for (let i = 0; i < sorted.length; i += chunkSize) {
+        const idx = Math.floor(i / chunkSize);
+        const chunkId = `${shard}:c${String(idx).padStart(4, '0')}`;
+        const slice = sorted.slice(i, i + chunkSize);
+        chunks.set(chunkId, slice);
+        shardByChunkId.set(chunkId, shard);
+        for (const card of slice) {
+          chunkIdByNuid.set(card.nuid, chunkId);
+        }
       }
     }
   }
@@ -385,6 +448,185 @@ function writeShardBinaryFile(
   }
 }
 
+function writeRomChunkBinaryFile(
+  filePath: string,
+  shard: RomShardName,
+  chunkId: string,
+  cards: readonly CoreCardRecord[],
+): { recordCount: number; totalBytes: number; sha256: string } {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++shardTmpSeq}`;
+  const sortedCards = [...cards].sort((a, b) => compareCodeUnit(a.nuid, b.nuid));
+  const indexEntries: RomRecordIndexEntry[] = [];
+  let cursor = ROM_HEADER_BYTES;
+  const payloadChunks: Buffer[] = [];
+  for (const card of sortedCards) {
+    const payload = Buffer.from(JSON.stringify(card), 'utf8');
+    const lenPrefix = Buffer.allocUnsafe(4);
+    lenPrefix.writeUInt32LE(payload.byteLength, 0);
+    payloadChunks.push(lenPrefix, payload);
+    indexEntries.push({
+      nuid: card.nuid,
+      chunkId,
+      offset: cursor + 4,
+      byteLen: payload.byteLength,
+    });
+    cursor += 4 + payload.byteLength;
+  }
+  const indexBuf = Buffer.from(JSON.stringify(indexEntries), 'utf8');
+  const header = Buffer.alloc(ROM_HEADER_BYTES);
+  header.write(ROM_MAGIC, 0, 8, 'ascii');
+  header.writeUInt32LE(ROM_VERSION, 8);
+  header.writeUInt32LE(SHARD_CODE[shard], 12);
+  header.writeUInt32LE(indexEntries.length, 16);
+  header.writeUInt32LE(cursor, 20);
+
+  const fullBuf = Buffer.concat([header, ...payloadChunks, indexBuf], cursor + indexBuf.byteLength);
+  const sha256 = createHash('sha256').update(fullBuf).digest('hex');
+
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    writeAllSync(fd, fullBuf);
+    fs.closeSync(fd);
+    fd = -1;
+    const maxAttempts = 4;
+    let renamed = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        renamed = true;
+        break;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+          try {
+            if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+          } catch {
+            // retry rename
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!renamed) throw new Error(`Failed to replace ROM chunk file: ${resolved}`);
+    return { recordCount: indexEntries.length, totalBytes: fullBuf.byteLength, sha256 };
+  } catch (err) {
+    if (fd !== -1) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function writeRomChunkFile(
+  romDir: string,
+  shard: RomShardName,
+  chunkId: string,
+  cards: readonly CoreCardRecord[],
+): ShardChunkDirectoryEntry {
+  const chunkFile = chunkFilenameForChunkId(chunkId);
+  const absPath = path.join(path.resolve(romDir), 'chunks', shard, chunkFile);
+  const written = writeRomChunkBinaryFile(absPath, shard, chunkId, cards);
+  return {
+    chunkId,
+    chunkFile,
+    chunkSha256: written.sha256,
+    cardCount: written.recordCount,
+    byteLen: written.totalBytes,
+  };
+}
+
+export function removeRomChunkFile(
+  romDir: string,
+  shard: RomShardName,
+  chunkId: string,
+): boolean {
+  const chunkFile = chunkFilenameForChunkId(chunkId);
+  const absPath = path.join(path.resolve(romDir), 'chunks', shard, chunkFile);
+  if (!fs.existsSync(absPath)) return false;
+  fs.unlinkSync(absPath);
+  return true;
+}
+
+export function writeShardChunkDirectory(
+  romDir: string,
+  shard: RomShardName,
+  entries: readonly ShardChunkDirectoryEntry[],
+): { recordCount: number; totalBytes: number } {
+  const resolved = path.join(path.resolve(romDir), `${shard}.bin`);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const sorted = [...entries].sort((a, b) => compareCodeUnit(a.chunkId, b.chunkId));
+  let recordCount = 0;
+  for (let i = 0; i < sorted.length; i += 1) {
+    recordCount += sorted[i].cardCount;
+  }
+  const indexBuf = Buffer.from(JSON.stringify(sorted), 'utf8');
+  const header = Buffer.alloc(ROM_HEADER_BYTES);
+  header.write(ROM_MAGIC, 0, 8, 'ascii');
+  header.writeUInt32LE(ROM_VERSION_CHUNKED, 8);
+  header.writeUInt32LE(SHARD_CODE[shard], 12);
+  header.writeUInt32LE(recordCount, 16);
+  header.writeUInt32LE(ROM_HEADER_BYTES, 20);
+  const fullBuf = Buffer.concat([header, indexBuf], ROM_HEADER_BYTES + indexBuf.byteLength);
+
+  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}-${++shardTmpSeq}`;
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    writeAllSync(fd, fullBuf);
+    fs.closeSync(fd);
+    fd = -1;
+    const maxAttempts = 4;
+    let renamed = false;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        renamed = true;
+        break;
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+          try {
+            if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+          } catch {
+            // retry rename
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!renamed) throw new Error(`Failed to replace ROM shard directory: ${resolved}`);
+    return { recordCount, totalBytes: fullBuf.byteLength };
+  } catch (err) {
+    if (fd !== -1) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
 interface ShardManifestFile {
   readonly version: 1;
   readonly magic: string;
@@ -403,6 +645,8 @@ export function compileSealShardedRom(
   links: readonly CoreLinkRecord[] = [],
   options: {
     readonly chunkSize?: number;
+    readonly chunkMode?: RomChunkMode;
+    readonly storageMode?: RomStorageMode;
     readonly omitReportArrays?: boolean;
     readonly forEachLink?: (
       visitor: (link: Pick<CoreLinkRecord, 'sourceNuid' | 'targetNuid' | 'relationshipType'>) => void,
@@ -411,6 +655,7 @@ export function compileSealShardedRom(
 ): RomCompileReport {
   const resolvedDir = path.resolve(romDir);
   fs.mkdirSync(resolvedDir, { recursive: true });
+  const storageMode: RomStorageMode = options.storageMode ?? 'monolithic';
   const built = buildCausalChunks(cards, links, options);
   const chunkCount = built.chunks.size;
   built.chunkIdByNuid.clear();
@@ -427,19 +672,53 @@ export function compileSealShardedRom(
 
   const shardCounts: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
   const shardBytes: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
+  const chunkHashes: Record<string, string> | undefined =
+    storageMode === 'per_file_chunks' ? {} : undefined;
+  const chunkBytes: Record<string, number> | undefined =
+    storageMode === 'per_file_chunks' ? {} : undefined;
 
   for (const shard of ['public', 'guild', 'secret'] as const) {
-    const written = writeShardBinaryFile(
-      path.join(resolvedDir, `${shard}.bin`),
-      shard,
-      shardChunkLists[shard],
-    );
-    shardCounts[shard] = written.recordCount;
-    shardBytes[shard] = written.totalBytes;
-    for (const item of shardChunkLists[shard]) {
-      built.chunks.delete(item.chunkId);
+    if (storageMode === 'per_file_chunks') {
+      const shardChunksDir = path.join(resolvedDir, 'chunks', shard);
+      fs.mkdirSync(shardChunksDir, { recursive: true });
+      const keepFiles = new Set<string>();
+      const dirEntries: ShardChunkDirectoryEntry[] = [];
+      let sumChunkBytes = 0;
+      for (const item of shardChunkLists[shard]) {
+        const entry = writeRomChunkFile(resolvedDir, shard, item.chunkId, item.cards);
+        keepFiles.add(entry.chunkFile);
+        dirEntries.push(entry);
+        sumChunkBytes += entry.byteLen;
+        if (chunkHashes) chunkHashes[item.chunkId] = entry.chunkSha256;
+        if (chunkBytes) chunkBytes[item.chunkId] = entry.byteLen;
+        built.chunks.delete(item.chunkId);
+      }
+      for (const existingName of fs.readdirSync(shardChunksDir)) {
+        if (existingName.endsWith('.bin') && !keepFiles.has(existingName)) {
+          try {
+            fs.unlinkSync(path.join(shardChunksDir, existingName));
+          } catch {
+            // ignore stale cleanup error
+          }
+        }
+      }
+      const dirWritten = writeShardChunkDirectory(resolvedDir, shard, dirEntries);
+      shardCounts[shard] = dirWritten.recordCount;
+      shardBytes[shard] = sumChunkBytes + dirWritten.totalBytes;
+      shardChunkLists[shard].length = 0;
+    } else {
+      const written = writeShardBinaryFile(
+        path.join(resolvedDir, `${shard}.bin`),
+        shard,
+        shardChunkLists[shard],
+      );
+      shardCounts[shard] = written.recordCount;
+      shardBytes[shard] = written.totalBytes;
+      for (const item of shardChunkLists[shard]) {
+        built.chunks.delete(item.chunkId);
+      }
+      shardChunkLists[shard].length = 0;
     }
-    shardChunkLists[shard].length = 0;
   }
   built.chunks.clear();
 
@@ -499,6 +778,8 @@ export function compileSealShardedRom(
     beaconCount,
     crossings: options.omitReportArrays ? [] : built.crossings,
     beacons: options.omitReportArrays ? [] : built.beacons,
+    ...(chunkHashes ? { chunkHashes } : {}),
+    ...(chunkBytes ? { chunkBytes } : {}),
   };
 }
 
@@ -511,8 +792,9 @@ export class SealShardedRomReader {
   public readonly romDir: string;
   public readonly role: ObserverRole;
   private readonly fds = new Map<RomShardName, number>();
-  private readonly nuidIndex = new Map<string, { shard: RomShardName; entry: RomRecordIndexEntry }>();
-  private readonly chunkIndex = new Map<string, Array<{ shard: RomShardName; entry: RomRecordIndexEntry }>>();
+  private readonly chunkFdCache = new Map<string, number>();
+  private readonly nuidIndex = new Map<string, { shard: RomShardName; entry: RomRecordIndexEntry; chunkFile?: string }>();
+  private readonly chunkIndex = new Map<string, Array<{ shard: RomShardName; entry: RomRecordIndexEntry; chunkFile?: string }>>();
   private readonly pinnedBeacons: Lod2Beacon[] = [];
   private readonly visibleCrossings: CausalChunkCrossing[] = [];
   private closed = false;
@@ -538,19 +820,62 @@ export class SealShardedRomReader {
       const hdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
       fs.readSync(fd, hdr, 0, ROM_HEADER_BYTES, 0);
       if (hdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) continue;
+      const version = hdr.readUInt32LE(8);
       const indexOffset = hdr.readUInt32LE(20);
       const indexLen = stat.size - indexOffset;
       if (indexLen <= 0) continue;
 
       const idxBuf = Buffer.allocUnsafe(indexLen);
       fs.readSync(fd, idxBuf, 0, indexLen, indexOffset);
-      const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
-      for (const entry of entries) {
-        this.nuidIndex.set(entry.nuid, { shard, entry });
-        if (!nuidOnly) {
-          const list = this.chunkIndex.get(entry.chunkId) ?? [];
-          list.push({ shard, entry });
-          this.chunkIndex.set(entry.chunkId, list);
+
+      if (version === ROM_VERSION_CHUNKED) {
+        const dirEntries = JSON.parse(idxBuf.toString('utf8')) as ShardChunkDirectoryEntry[];
+        for (const dirEntry of dirEntries) {
+          if (!dirEntry || typeof dirEntry.chunkFile !== 'string') continue;
+          const chunkPath = path.join(this.romDir, 'chunks', shard, dirEntry.chunkFile);
+          if (!fs.existsSync(chunkPath)) continue;
+          let cfd = -1;
+          try {
+            cfd = fs.openSync(chunkPath, 'r');
+            const cStat = fs.fstatSync(cfd);
+            if (cStat.size < ROM_HEADER_BYTES) continue;
+            const cHdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
+            fs.readSync(cfd, cHdr, 0, ROM_HEADER_BYTES, 0);
+            if (cHdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) continue;
+            const cIdxOffset = cHdr.readUInt32LE(20);
+            const cIdxLen = cStat.size - cIdxOffset;
+            if (cIdxLen <= 0) continue;
+            const cIdxBuf = Buffer.allocUnsafe(cIdxLen);
+            fs.readSync(cfd, cIdxBuf, 0, cIdxLen, cIdxOffset);
+            const entries = JSON.parse(cIdxBuf.toString('utf8')) as RomRecordIndexEntry[];
+            for (const entry of entries) {
+              const rec = { shard, entry, chunkFile: dirEntry.chunkFile };
+              this.nuidIndex.set(entry.nuid, rec);
+              if (!nuidOnly) {
+                const list = this.chunkIndex.get(entry.chunkId) ?? [];
+                list.push(rec);
+                this.chunkIndex.set(entry.chunkId, list);
+              }
+            }
+          } finally {
+            if (cfd >= 0) {
+              try {
+                fs.closeSync(cfd);
+              } catch {
+                // ignore close error
+              }
+            }
+          }
+        }
+      } else {
+        const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
+        for (const entry of entries) {
+          this.nuidIndex.set(entry.nuid, { shard, entry });
+          if (!nuidOnly) {
+            const list = this.chunkIndex.get(entry.chunkId) ?? [];
+            list.push({ shard, entry });
+            this.chunkIndex.set(entry.chunkId, list);
+          }
         }
       }
     }
@@ -595,11 +920,41 @@ export class SealShardedRomReader {
     return !this.closed && this.nuidIndex.has(nuid);
   }
 
+  private getFdForHit(hit: { shard: RomShardName; chunkFile?: string }): number | undefined {
+    if (!hit.chunkFile) return this.fds.get(hit.shard);
+    const key = `${hit.shard}/${hit.chunkFile}`;
+    const cached = this.chunkFdCache.get(key);
+    if (cached !== undefined) {
+      this.chunkFdCache.delete(key);
+      this.chunkFdCache.set(key, cached);
+      return cached;
+    }
+    const chunkPath = path.join(this.romDir, 'chunks', hit.shard, hit.chunkFile);
+    if (!fs.existsSync(chunkPath)) return undefined;
+    const fd = fs.openSync(chunkPath, 'r');
+    this.chunkFdCache.set(key, fd);
+    if (this.chunkFdCache.size > 4) {
+      const oldestKey = this.chunkFdCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldFd = this.chunkFdCache.get(oldestKey);
+        this.chunkFdCache.delete(oldestKey);
+        if (oldFd !== undefined) {
+          try {
+            fs.closeSync(oldFd);
+          } catch {
+            // ignore close error
+          }
+        }
+      }
+    }
+    return fd;
+  }
+
   public readCardByNuid(nuid: string): CoreCardRecord | null {
     if (this.closed) return null;
     const hit = this.nuidIndex.get(nuid);
     if (!hit) return null;
-    const fd = this.fds.get(hit.shard);
+    const fd = this.getFdForHit(hit);
     if (fd === undefined) return null;
     const buf = Buffer.allocUnsafe(hit.entry.byteLen);
     const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
@@ -613,7 +968,7 @@ export class SealShardedRomReader {
     if (!list) return [];
     const out: CoreCardRecord[] = [];
     for (const hit of list) {
-      const fd = this.fds.get(hit.shard);
+      const fd = this.getFdForHit(hit);
       if (fd === undefined) continue;
       const buf = Buffer.allocUnsafe(hit.entry.byteLen);
       const read = fs.readSync(fd, buf, 0, hit.entry.byteLen, hit.entry.offset);
@@ -627,6 +982,14 @@ export class SealShardedRomReader {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    for (const fd of this.chunkFdCache.values()) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    this.chunkFdCache.clear();
     for (const fd of this.fds.values()) {
       try {
         fs.closeSync(fd);
@@ -1164,9 +1527,15 @@ export const Urd = {
   codename: URD_CODENAME,
   ROM_MAGIC,
   ROM_VERSION,
+  ROM_VERSION_CHUNKED,
   ROM_HEADER_BYTES,
   classifyCardRomShard,
   allowedShardsForRole,
+  perFileChunkId,
+  chunkFilenameForChunkId,
+  writeRomChunkFile,
+  removeRomChunkFile,
+  writeShardChunkDirectory,
   buildCausalChunks,
   compileSealShardedRom,
   SealShardedRomReader,

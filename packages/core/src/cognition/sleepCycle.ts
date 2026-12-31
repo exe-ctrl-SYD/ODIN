@@ -5344,6 +5344,155 @@ export function measureSleepCompounding(input: CompoundingMeasurementInput): Com
   };
 }
 
+export type NottCartridgeRebuildMode = 'noop' | 'incremental_merkle' | 'full_rebuild';
+
+export type NottCartridgeEscalationReason =
+  | 'forced_full'
+  | 'missing_merkle_lid'
+  | 'indexer_version_changed'
+  | 'kconfig_changed'
+  | 'makefile_or_kbuild_changed'
+  | 'high_fanout_header'
+  | 'dirty_ratio_exceeded';
+
+export interface NottCartridgeRebuildPlanInput {
+  readonly subsystemId: string;
+  readonly totalFileCount: number;
+  readonly storedIndexerVersion: number | null;
+  readonly currentIndexerVersion: number;
+  readonly changedPaths: readonly string[];
+  readonly headerImportersCountByPath?: Readonly<Record<string, number>>;
+  readonly kconfigChanged?: boolean;
+  readonly buildFileChanged?: boolean;
+  readonly headerFanoutThresholdMilli?: number;
+  readonly maxIncrementalDirtyRatioMilli?: number;
+  readonly forceFull?: boolean;
+}
+
+export interface NottCartridgeRebuildPlan {
+  readonly subsystemId: string;
+  readonly mode: NottCartridgeRebuildMode;
+  readonly escalationReasons: readonly NottCartridgeEscalationReason[];
+  readonly dirtyFiles: readonly string[];
+  readonly dirtyFolders: readonly string[];
+  readonly highFanoutHeaders: readonly string[];
+}
+
+function normalizePosixRelForNott(rawPath: string): string {
+  let out = rawPath.replace(/\\/g, '/');
+  while (out.startsWith('./')) out = out.slice(2);
+  while (out.startsWith('/')) out = out.slice(1);
+  return out;
+}
+
+function basenameForNott(relPath: string): string {
+  const slash = relPath.lastIndexOf('/');
+  return slash >= 0 ? relPath.slice(slash + 1) : relPath;
+}
+
+function dirnameForNott(relPath: string): string {
+  const slash = relPath.lastIndexOf('/');
+  return slash >= 0 ? relPath.slice(0, slash) : '.';
+}
+
+function isKconfigPath(relPath: string): boolean {
+  return /^kconfig(?:[._-].*)?$/i.test(basenameForNott(relPath));
+}
+
+function isBuildConfigPath(relPath: string): boolean {
+  return /^(?:makefile|gnumakefile|kbuild)$/i.test(basenameForNott(relPath));
+}
+
+function isHeaderPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return (
+    lower.endsWith('.h') ||
+    lower.endsWith('.hh') ||
+    lower.endsWith('.hpp') ||
+    lower.endsWith('.hxx')
+  );
+}
+
+/**
+ * Pure deterministic rebuild-mode scheduler owned by Nótt (no separate maintainer).
+ * Decides whether a cartridge needs a noop, an incremental Merkle re-roll, or a full rebuild.
+ */
+export function planNottCartridgeRebuild(
+  input: NottCartridgeRebuildPlanInput,
+): NottCartridgeRebuildPlan {
+  const totalFileCount = Math.max(0, Math.trunc(input.totalFileCount));
+  const thresholdMilli = Math.max(
+    0,
+    Math.min(1000, Math.trunc(input.headerFanoutThresholdMilli ?? 50)),
+  );
+  const maxDirtyMilli = Math.max(
+    0,
+    Math.min(1000, Math.trunc(input.maxIncrementalDirtyRatioMilli ?? 250)),
+  );
+
+  const dirtyFileSet = new Set<string>();
+  const dirtyFolderSet = new Set<string>();
+  const highFanoutHeaderSet = new Set<string>();
+  let sawKconfig = Boolean(input.kconfigChanged);
+  let sawBuildFile = Boolean(input.buildFileChanged);
+
+  for (let i = 0; i < input.changedPaths.length; i += 1) {
+    const norm = normalizePosixRelForNott(String(input.changedPaths[i] ?? '').trim());
+    if (!norm) continue;
+    dirtyFileSet.add(norm);
+    dirtyFolderSet.add(dirnameForNott(norm));
+    if (isKconfigPath(norm)) sawKconfig = true;
+    if (isBuildConfigPath(norm)) sawBuildFile = true;
+    if (isHeaderPath(norm) && input.headerImportersCountByPath && totalFileCount > 0) {
+      const importersCount = Object.prototype.hasOwnProperty.call(
+        input.headerImportersCountByPath,
+        norm,
+      )
+        ? Math.max(0, Math.trunc(input.headerImportersCountByPath[norm] ?? 0))
+        : 0;
+      if (importersCount * 1000 > totalFileCount * thresholdMilli) {
+        highFanoutHeaderSet.add(norm);
+      }
+    }
+  }
+
+  const dirtyFiles = Array.from(dirtyFileSet).sort(compareCodeUnit);
+  const dirtyFolders = Array.from(dirtyFolderSet).sort(compareCodeUnit);
+  const highFanoutHeaders = Array.from(highFanoutHeaderSet).sort(compareCodeUnit);
+
+  const escalationReasons: NottCartridgeEscalationReason[] = [];
+  if (input.forceFull) escalationReasons.push('forced_full');
+  if (input.storedIndexerVersion === null) escalationReasons.push('missing_merkle_lid');
+  if (
+    input.storedIndexerVersion !== null &&
+    input.storedIndexerVersion !== input.currentIndexerVersion
+  ) {
+    escalationReasons.push('indexer_version_changed');
+  }
+  if (sawKconfig) escalationReasons.push('kconfig_changed');
+  if (sawBuildFile) escalationReasons.push('makefile_or_kbuild_changed');
+  if (highFanoutHeaders.length > 0) escalationReasons.push('high_fanout_header');
+  if (totalFileCount > 0 && dirtyFiles.length * 1000 > totalFileCount * maxDirtyMilli) {
+    escalationReasons.push('dirty_ratio_exceeded');
+  }
+
+  const mode: NottCartridgeRebuildMode =
+    escalationReasons.length > 0
+      ? 'full_rebuild'
+      : dirtyFiles.length === 0
+        ? 'noop'
+        : 'incremental_merkle';
+
+  return {
+    subsystemId: input.subsystemId,
+    mode,
+    escalationReasons,
+    dirtyFiles,
+    dirtyFolders,
+    highFanoutHeaders,
+  };
+}
+
 /** Norse organ codename for `cognition/sleepCycle.ts` (Sleep Cycle consolidation, template mining & compaction). */
 export const NOTT_CODENAME = 'Nótt' as const;
 
@@ -5365,4 +5514,5 @@ export const Nott = {
   isColdStorageCard,
   searchColdStorageCards,
   reviveColdStorageCard,
+  planNottCartridgeRebuild,
 } as const;
