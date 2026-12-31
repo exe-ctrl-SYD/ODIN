@@ -11,6 +11,7 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  SHELF_VERSION,
   ShelfL0Error,
   SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
@@ -888,11 +889,32 @@ async function main() {
       return;
     }
     if (action === 'build-index') {
-      const report = buildShelfL0Index(
-        path.resolve(dirArg),
-        flags.out ? { outPath: path.resolve(String(flags.out)) } : {},
-      );
-      console.log(JSON.stringify(report, null, 2));
+      try {
+        const report = buildShelfL0Index(
+          path.resolve(dirArg),
+          flags.out ? { outPath: path.resolve(String(flags.out)) } : {},
+        );
+        console.log(JSON.stringify(report, null, 2));
+      } catch (err) {
+        if (err instanceof ShelfL0Error) {
+          console.error(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: err.code,
+                error: err.message,
+                indexPath: err.indexPath,
+                remediation: err.remediation,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
       return;
     }
     const role = flags.role === 'external' ? 'external' : 'creator';
@@ -905,7 +927,29 @@ async function main() {
     const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg), shelfOpts);
     try {
       if (action === 'list') {
-        const cartridges = shelf.listAvailable(role);
+        let cartridges;
+        try {
+          cartridges = shelf.listAvailable(role);
+        } catch (err) {
+          if (err instanceof ShelfL0Error) {
+            console.error(
+              JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: err.code,
+                  error: err.message,
+                  indexPath: err.indexPath,
+                  remediation: err.remediation,
+                },
+                null,
+                2,
+              ),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          throw err;
+        }
         const flagSet = new Set();
         const truncatedCartridges = [];
         for (const c of cartridges) {
@@ -914,14 +958,15 @@ async function main() {
         }
         const aggFlags = Array.from(flagSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
         const truncated = truncatedCartridges.length > 0;
-        const truncatedReason = aggFlags.length > 0 ? aggFlags.join(',') : null;
-        if (truncated) {
-          console.error(`Warning [TRUNCATED]: shelf "${shelf.cartridgesDir}" has truncated cartridge(s): ${truncatedCartridges.join(', ')} (flags=${truncatedReason ?? 'TRUNCATED'})`);
+        const truncatedReason = aggFlags.filter((f) => f !== 'SINGLE_FILE_SPLIT' && f !== 'MISSING_ROOT').join(',') || (truncated ? 'TRUNCATED' : null);
+        if (truncated || aggFlags.includes('CHUNK_OVERFLOW')) {
+          console.error(`Warning [TRUNCATED]: shelf "${shelf.cartridgesDir}" has truncated cartridge(s): ${truncatedCartridges.join(', ')} (flags=${aggFlags.join(',') || 'TRUNCATED'})`);
         }
         console.log(
           JSON.stringify(
             {
               ok: true,
+              shelfVersion: SHELF_VERSION,
               cartridgesDir: shelf.cartridgesDir,
               count: cartridges.length,
               truncated,
@@ -998,7 +1043,29 @@ async function main() {
         return;
       }
       if (action === 'boundaries') {
-        const report = shelf.analyzeCrossCartridgeBoundaries(role);
+        let report;
+        try {
+          report = shelf.analyzeCrossCartridgeBoundaries(role);
+        } catch (err) {
+          if (err instanceof ShelfL0Error) {
+            console.error(
+              JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: err.code,
+                  error: err.message,
+                  indexPath: err.indexPath,
+                  remediation: err.remediation,
+                },
+                null,
+                2,
+              ),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          throw err;
+        }
         console.log(JSON.stringify(report, null, 2));
         return;
       }
