@@ -18,7 +18,7 @@ import { forEachJsonlLineChunked } from './odrerirBlobStore.js';
 
 export const ROM_MAGIC = 'ODROM001';
 export const ROM_VERSION = 1;
-export const ROM_VERSION_CHUNKED = 2;
+export const ROM_VERSION_CHUNKED = 3;
 export const ROM_HEADER_BYTES = 24; // [8B magic][4B version][4B shardCode][4B recordCount][4B indexOffset]
 
 export type RomShardName = 'public' | 'guild' | 'secret';
@@ -33,10 +33,227 @@ export interface ShardChunkDirectoryEntry {
   readonly byteLen: number;
 }
 
-export function perFileChunkId(shard: RomShardName, filePath: string): string {
+export function perFileChunkId(
+  shard: RomShardName,
+  filePath: string,
+  chunkIdx?: number,
+): string {
   const norm = String(filePath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
   const h12 = createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 12);
+  if (chunkIdx !== undefined && Number.isFinite(chunkIdx)) {
+    return `${shard}:f:${h12}:c${Math.max(0, Math.trunc(chunkIdx))}`;
+  }
   return `${shard}:f:${h12}`;
+}
+
+export interface GiantFileChunkDescriptor {
+  readonly canonicalPath: string;
+  readonly chunkId: string;
+  readonly chunkIndex: number;
+  readonly chunkCount: number;
+  readonly startByte: number;
+  readonly endByte: number;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly contentSha256: string;
+  readonly boundarySha256: string;
+}
+
+export interface SplitOversizedFileOptions {
+  readonly shard: RomShardName;
+  readonly targetBytes: number;
+  readonly maxBytes: number;
+  readonly symbolLineStarts?: readonly number[];
+}
+
+export function computeGiantFileChunkBoundaryHash(params: {
+  readonly canonicalPath: string;
+  readonly chunkId: string;
+  readonly chunkCount: number;
+  readonly startByte: number;
+  readonly endByte: number;
+  readonly contentSha256: string;
+}): string {
+  return createHash('sha256')
+    .update(
+      `ODIN_CHUNK_BOUNDARY_V1\0${params.canonicalPath}\0${params.chunkId}\0${params.chunkCount}\0${params.startByte}\0${params.endByte}\0${params.contentSha256}`,
+      'utf8',
+    )
+    .digest('hex');
+}
+
+/**
+ * Deterministically splits an oversized source file using single-pass newline scanning
+ * (zero whole-file `.split('\n')` allocation). Prefers top-level AST declaration line
+ * boundaries near `targetBytes`, falling back to newline-aligned byte cuts so no content
+ * is ever dropped or truncated.
+ */
+export function splitOversizedSourceFile(
+  canonicalPath: string,
+  sourceText: string,
+  options: SplitOversizedFileOptions,
+): { readonly split: boolean; readonly chunks: readonly GiantFileChunkDescriptor[] } {
+  const normPath = String(canonicalPath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const maxBytes = Math.max(256, Math.trunc(options.maxBytes));
+  const targetBytes = Math.max(128, Math.min(maxBytes, Math.trunc(options.targetBytes)));
+  const totalBytes = Buffer.byteLength(sourceText, 'utf8');
+  const fullSha = createHash('sha256').update(sourceText, 'utf8').digest('hex');
+
+  if (totalBytes <= maxBytes) {
+    let lineCount = 1;
+    let pos = 0;
+    while (pos < sourceText.length) {
+      const nl = sourceText.indexOf('\n', pos);
+      if (nl === -1) break;
+      lineCount += 1;
+      pos = nl + 1;
+    }
+    const chunkId = perFileChunkId(options.shard, normPath);
+    return {
+      split: false,
+      chunks: [
+        {
+          canonicalPath: normPath,
+          chunkId,
+          chunkIndex: 0,
+          chunkCount: 1,
+          startByte: 0,
+          endByte: totalBytes,
+          startLine: 1,
+          endLine: lineCount,
+          contentSha256: fullSha,
+          boundarySha256: computeGiantFileChunkBoundaryHash({
+            canonicalPath: normPath,
+            chunkId,
+            chunkCount: 1,
+            startByte: 0,
+            endByte: totalBytes,
+            contentSha256: fullSha,
+          }),
+        },
+      ],
+    };
+  }
+
+  const declLineSet = new Set<number>();
+  if (Array.isArray(options.symbolLineStarts)) {
+    for (let i = 0; i < options.symbolLineStarts.length; i += 1) {
+      const ln = Math.trunc(options.symbolLineStarts[i]);
+      if (ln > 1) declLineSet.add(ln);
+    }
+  }
+
+  const rawRanges: Array<{
+    startByte: number;
+    endByte: number;
+    startLine: number;
+    endLine: number;
+    startChar: number;
+    endChar: number;
+  }> = [];
+
+  let curStartByte = 0;
+  let curStartLine = 1;
+  let curStartChar = 0;
+  let lastDeclBreak: { byte: number; line: number; char: number } | null = null;
+  let byteCursor = 0;
+  let charCursor = 0;
+  let lineNum = 1;
+
+  while (charCursor < sourceText.length) {
+    const nl = sourceText.indexOf('\n', charCursor);
+    const lineEndChar = nl === -1 ? sourceText.length : nl + 1;
+    const lineBytes = Buffer.byteLength(sourceText.slice(charCursor, lineEndChar), 'utf8');
+
+    if (lineNum > curStartLine && declLineSet.has(lineNum)) {
+      const pendingBytes = byteCursor - curStartByte;
+      if (pendingBytes >= Math.floor(targetBytes * 0.5) && pendingBytes <= maxBytes) {
+        lastDeclBreak = { byte: byteCursor, line: lineNum - 1, char: charCursor };
+      }
+    }
+
+    const nextPendingBytes = byteCursor + lineBytes - curStartByte;
+    if (nextPendingBytes > maxBytes && byteCursor > curStartByte) {
+      const cut = lastDeclBreak ?? { byte: byteCursor, line: lineNum - 1, char: charCursor };
+      rawRanges.push({
+        startByte: curStartByte,
+        endByte: cut.byte,
+        startLine: curStartLine,
+        endLine: cut.line,
+        startChar: curStartChar,
+        endChar: cut.char,
+      });
+      curStartByte = cut.byte;
+      curStartLine = cut.line + 1;
+      curStartChar = cut.char;
+      lastDeclBreak = null;
+    } else if (
+      lastDeclBreak &&
+      byteCursor + lineBytes - curStartByte >= targetBytes
+    ) {
+      rawRanges.push({
+        startByte: curStartByte,
+        endByte: lastDeclBreak.byte,
+        startLine: curStartLine,
+        endLine: lastDeclBreak.line,
+        startChar: curStartChar,
+        endChar: lastDeclBreak.char,
+      });
+      curStartByte = lastDeclBreak.byte;
+      curStartLine = lastDeclBreak.line + 1;
+      curStartChar = lastDeclBreak.char;
+      lastDeclBreak = null;
+    }
+
+    byteCursor += lineBytes;
+    charCursor = lineEndChar;
+    lineNum += 1;
+  }
+
+  if (curStartByte < totalBytes || rawRanges.length === 0) {
+    rawRanges.push({
+      startByte: curStartByte,
+      endByte: totalBytes,
+      startLine: curStartLine,
+      endLine: Math.max(curStartLine, lineNum - 1),
+      startChar: curStartChar,
+      endChar: sourceText.length,
+    });
+  }
+
+  const chunkCount = rawRanges.length;
+  const chunks: GiantFileChunkDescriptor[] = [];
+  for (let idx = 0; idx < chunkCount; idx += 1) {
+    const r = rawRanges[idx];
+    const chunkId =
+      chunkCount === 1
+        ? perFileChunkId(options.shard, normPath)
+        : perFileChunkId(options.shard, normPath, idx);
+    const sliceSha = createHash('sha256')
+      .update(sourceText.slice(r.startChar, r.endChar), 'utf8')
+      .digest('hex');
+    chunks.push({
+      canonicalPath: normPath,
+      chunkId,
+      chunkIndex: idx,
+      chunkCount,
+      startByte: r.startByte,
+      endByte: r.endByte,
+      startLine: r.startLine,
+      endLine: r.endLine,
+      contentSha256: sliceSha,
+      boundarySha256: computeGiantFileChunkBoundaryHash({
+        canonicalPath: normPath,
+        chunkId,
+        chunkCount,
+        startByte: r.startByte,
+        endByte: r.endByte,
+        contentSha256: sliceSha,
+      }),
+    });
+  }
+
+  return { split: chunkCount > 1, chunks };
 }
 
 export function chunkFilenameForChunkId(chunkId: string): string {
@@ -171,8 +388,13 @@ export function buildCausalChunks(
       const byFile = new Map<string, CoreCardRecord[]>();
       const fallbackCards: CoreCardRecord[] = [];
       for (const card of byShard[shard]) {
+        const explicitChunkId = typeof card.fields?.chunk_id === 'string' ? card.fields.chunk_id.trim() : '';
         const rawFp = typeof card.fields?.file_path === 'string' ? card.fields.file_path.trim() : '';
-        if (rawFp) {
+        if (explicitChunkId) {
+          const list = byFile.get(explicitChunkId);
+          if (list) list.push(card);
+          else byFile.set(explicitChunkId, [card]);
+        } else if (rawFp) {
           const cid = perFileChunkId(shard, rawFp);
           const list = byFile.get(cid);
           if (list) list.push(card);
@@ -809,75 +1031,107 @@ export class SealShardedRomReader {
     const nuidOnly = Boolean(options?.nuidOnly);
     const allowed = allowedShardsForRole(role);
 
-    for (const shard of allowed) {
-      const shardPath = path.join(this.romDir, `${shard}.bin`);
-      if (!fs.existsSync(shardPath)) continue;
-      const fd = fs.openSync(shardPath, 'r');
-      this.fds.set(shard, fd);
+    try {
+      for (const shard of allowed) {
+        const shardPath = path.join(this.romDir, `${shard}.bin`);
+        if (!fs.existsSync(shardPath)) continue;
+        const fd = fs.openSync(shardPath, 'r');
+        this.fds.set(shard, fd);
 
-      const stat = fs.fstatSync(fd);
-      if (stat.size < ROM_HEADER_BYTES) continue;
-      const hdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
-      fs.readSync(fd, hdr, 0, ROM_HEADER_BYTES, 0);
-      if (hdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) continue;
-      const version = hdr.readUInt32LE(8);
-      const indexOffset = hdr.readUInt32LE(20);
-      const indexLen = stat.size - indexOffset;
-      if (indexLen <= 0) continue;
+        const stat = fs.fstatSync(fd);
+        if (stat.size < ROM_HEADER_BYTES) {
+          throw new Error(
+            `ROM_CORRUPT: Invalid ROM header size (${stat.size} < ${ROM_HEADER_BYTES}) in ${shardPath}`,
+          );
+        }
+        const hdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
+        const hdrRead = fs.readSync(fd, hdr, 0, ROM_HEADER_BYTES, 0);
+        if (hdrRead !== ROM_HEADER_BYTES) {
+          throw new Error(`ROM_CORRUPT: Short ROM header read in ${shardPath}`);
+        }
+        if (hdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) {
+          throw new Error(`ROM_CORRUPT: Invalid ROM magic in ${shardPath}`);
+        }
+        const version = hdr.readUInt32LE(8);
+        if (version !== ROM_VERSION && version !== ROM_VERSION_CHUNKED) {
+          throw new Error(
+            `ROM_VERSION_MISMATCH: Unsupported ROM version ${version} in ${shardPath} (expected ${ROM_VERSION} or ${ROM_VERSION_CHUNKED})`,
+          );
+        }
+        const indexOffset = hdr.readUInt32LE(20);
+        if (indexOffset < ROM_HEADER_BYTES || indexOffset > stat.size) {
+          throw new Error(
+            `ROM_CORRUPT: Invalid ROM index offset ${indexOffset} (size=${stat.size}) in ${shardPath}`,
+          );
+        }
+        const indexLen = stat.size - indexOffset;
+        if (indexLen <= 0) {
+          throw new Error(`ROM_CORRUPT: Empty ROM index section in ${shardPath}`);
+        }
 
-      const idxBuf = Buffer.allocUnsafe(indexLen);
-      fs.readSync(fd, idxBuf, 0, indexLen, indexOffset);
+        const idxBuf = Buffer.allocUnsafe(indexLen);
+        fs.readSync(fd, idxBuf, 0, indexLen, indexOffset);
 
-      if (version === ROM_VERSION_CHUNKED) {
-        const dirEntries = JSON.parse(idxBuf.toString('utf8')) as ShardChunkDirectoryEntry[];
-        for (const dirEntry of dirEntries) {
-          if (!dirEntry || typeof dirEntry.chunkFile !== 'string') continue;
-          const chunkPath = path.join(this.romDir, 'chunks', shard, dirEntry.chunkFile);
-          if (!fs.existsSync(chunkPath)) continue;
-          let cfd = -1;
-          try {
-            cfd = fs.openSync(chunkPath, 'r');
-            const cStat = fs.fstatSync(cfd);
-            if (cStat.size < ROM_HEADER_BYTES) continue;
-            const cHdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
-            fs.readSync(cfd, cHdr, 0, ROM_HEADER_BYTES, 0);
-            if (cHdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) continue;
-            const cIdxOffset = cHdr.readUInt32LE(20);
-            const cIdxLen = cStat.size - cIdxOffset;
-            if (cIdxLen <= 0) continue;
-            const cIdxBuf = Buffer.allocUnsafe(cIdxLen);
-            fs.readSync(cfd, cIdxBuf, 0, cIdxLen, cIdxOffset);
-            const entries = JSON.parse(cIdxBuf.toString('utf8')) as RomRecordIndexEntry[];
-            for (const entry of entries) {
-              const rec = { shard, entry, chunkFile: dirEntry.chunkFile };
-              this.nuidIndex.set(entry.nuid, rec);
-              if (!nuidOnly) {
-                const list = this.chunkIndex.get(entry.chunkId) ?? [];
-                list.push(rec);
-                this.chunkIndex.set(entry.chunkId, list);
+        if (version === ROM_VERSION_CHUNKED) {
+          const dirEntries = JSON.parse(idxBuf.toString('utf8')) as ShardChunkDirectoryEntry[];
+          for (const dirEntry of dirEntries) {
+            if (!dirEntry || typeof dirEntry.chunkFile !== 'string') continue;
+            const chunkPath = path.join(this.romDir, 'chunks', shard, dirEntry.chunkFile);
+            if (!fs.existsSync(chunkPath)) continue;
+            let cfd = -1;
+            try {
+              cfd = fs.openSync(chunkPath, 'r');
+              const cStat = fs.fstatSync(cfd);
+              if (cStat.size < ROM_HEADER_BYTES) {
+                throw new Error(`ROM_CORRUPT: Invalid chunk header size in ${chunkPath}`);
               }
-            }
-          } finally {
-            if (cfd >= 0) {
-              try {
-                fs.closeSync(cfd);
-              } catch {
-                // ignore close error
+              const cHdr = Buffer.allocUnsafe(ROM_HEADER_BYTES);
+              fs.readSync(cfd, cHdr, 0, ROM_HEADER_BYTES, 0);
+              if (cHdr.subarray(0, 8).toString('ascii') !== ROM_MAGIC) {
+                throw new Error(`ROM_CORRUPT: Invalid chunk magic in ${chunkPath}`);
+              }
+              const cIdxOffset = cHdr.readUInt32LE(20);
+              const cIdxLen = cStat.size - cIdxOffset;
+              if (cIdxOffset < ROM_HEADER_BYTES || cIdxLen <= 0) {
+                throw new Error(`ROM_CORRUPT: Invalid chunk index bounds in ${chunkPath}`);
+              }
+              const cIdxBuf = Buffer.allocUnsafe(cIdxLen);
+              fs.readSync(cfd, cIdxBuf, 0, cIdxLen, cIdxOffset);
+              const entries = JSON.parse(cIdxBuf.toString('utf8')) as RomRecordIndexEntry[];
+              for (const entry of entries) {
+                const rec = { shard, entry, chunkFile: dirEntry.chunkFile };
+                this.nuidIndex.set(entry.nuid, rec);
+                if (!nuidOnly) {
+                  const list = this.chunkIndex.get(entry.chunkId) ?? [];
+                  list.push(rec);
+                  this.chunkIndex.set(entry.chunkId, list);
+                }
+              }
+            } finally {
+              if (cfd >= 0) {
+                try {
+                  fs.closeSync(cfd);
+                } catch {
+                  // ignore close error
+                }
               }
             }
           }
-        }
-      } else {
-        const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
-        for (const entry of entries) {
-          this.nuidIndex.set(entry.nuid, { shard, entry });
-          if (!nuidOnly) {
-            const list = this.chunkIndex.get(entry.chunkId) ?? [];
-            list.push({ shard, entry });
-            this.chunkIndex.set(entry.chunkId, list);
+        } else {
+          const entries = JSON.parse(idxBuf.toString('utf8')) as RomRecordIndexEntry[];
+          for (const entry of entries) {
+            this.nuidIndex.set(entry.nuid, { shard, entry });
+            if (!nuidOnly) {
+              const list = this.chunkIndex.get(entry.chunkId) ?? [];
+              list.push({ shard, entry });
+              this.chunkIndex.set(entry.chunkId, list);
+            }
           }
         }
       }
+    } catch (err) {
+      this.close();
+      throw err;
     }
 
           if (!nuidOnly) {
@@ -1532,6 +1786,8 @@ export const Urd = {
   classifyCardRomShard,
   allowedShardsForRole,
   perFileChunkId,
+  computeGiantFileChunkBoundaryHash,
+  splitOversizedSourceFile,
   chunkFilenameForChunkId,
   writeRomChunkFile,
   removeRomChunkFile,
