@@ -11,6 +11,7 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  ShelfL0Error,
   SubsystemCartridgeShelf,
   analyzeCrossServiceSeams,
   buildDefaultLuckMeterDevControlFixture,
@@ -19,24 +20,87 @@ import {
   createVaultSnapshot,
   diffVaultSnapshots,
   discoverCartridgeSubsystemSpecs,
+  extractSingleFileWithVor,
   formatCrossServiceSeamReport,
   formatLuckMeterHookReport,
   formatVarDoctorReport,
   formatProofDemoSummary,
   generateRepoStatusMarkdown,
   indexRepositoryWithVor,
+  loadCartridgeMerkleLid,
+  loadSubsystemCartridgeCatalog,
   loadVaultSnapshot,
   loadWorldVaultFromDisk,
+  normalizeRepoScope,
   resolveWorkspacePaths,
   runLuckMeterFromJsonFile,
   runLuckMeterRegressionHook,
+  runNottCartridgeIncrementalRebuild,
   runVarDoctor,
   runSideBySideProofDemo,
   saveVaultSnapshot,
 } from '../packages/core-store-json/dist/index.js';
-import { persistVorIndexToVault } from './index-self-vault.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function parseMaxFilesFlag(raw, fallback) {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || Math.trunc(n) < 1) {
+    throw new Error(`Invalid --max-files value "${String(raw)}". Expected a positive integer.`);
+  }
+  return Math.trunc(n);
+}
+
+function validateManifestSpecs(repoRoot, rawList, allowMissing) {
+  const specs = [];
+  for (const item of rawList) {
+    const subsystemId = String(item.subsystemId ?? item.id ?? '').trim();
+    const declaredRoots = Array.isArray(item.includeRoots)
+      ? item.includeRoots.map((r) => String(r).trim()).filter(Boolean)
+      : [subsystemId];
+    const existingRoots = [];
+    const missingRoots = [];
+    for (const root of declaredRoots) {
+      const absRoot = path.resolve(repoRoot, root);
+      if (fs.existsSync(absRoot)) {
+        existingRoots.push(root);
+      } else {
+        missingRoots.push(root);
+      }
+    }
+    if (missingRoots.length > 0 && !allowMissing) {
+      specs.push({
+        subsystemId,
+        includeRoots: declaredRoots,
+        missingIncludeRoot: missingRoots.join(', '),
+        ...(item.scope ? { scope: String(item.scope) } : {}),
+        ...(item.serviceBox ? { serviceBox: String(item.serviceBox) } : {}),
+        ...(item.sealedPaths && Array.isArray(item.sealedPaths) ? { sealedPaths: item.sealedPaths.map(String) } : {}),
+        ...(item.maxFiles !== undefined ? { maxFiles: Number(item.maxFiles) } : {}),
+        ...(item.followIncludes !== undefined ? { followIncludes: Boolean(item.followIncludes) } : {}),
+        ...(item.includeSearchPaths && Array.isArray(item.includeSearchPaths) ? { includeSearchPaths: item.includeSearchPaths.map(String) } : {}),
+      });
+      continue;
+    }
+    if (missingRoots.length > 0 && allowMissing) {
+      console.error(`Warning [MISSING_ROOT]: ${subsystemId} missing root(s) skipped due to --allow-missing: ${missingRoots.join(', ')}`);
+      if (existingRoots.length === 0) continue;
+    }
+    specs.push({
+      subsystemId,
+      includeRoots: missingRoots.length > 0 ? existingRoots : declaredRoots,
+      ...(item.scope ? { scope: String(item.scope) } : {}),
+      ...(item.serviceBox ? { serviceBox: String(item.serviceBox) } : {}),
+      ...(item.sealedPaths && Array.isArray(item.sealedPaths) ? { sealedPaths: item.sealedPaths.map(String) } : {}),
+      ...(item.maxFiles !== undefined ? { maxFiles: Number(item.maxFiles) } : {}),
+      ...(item.followIncludes !== undefined ? { followIncludes: Boolean(item.followIncludes) } : {}),
+      ...(item.includeSearchPaths && Array.isArray(item.includeSearchPaths) ? { includeSearchPaths: item.includeSearchPaths.map(String) } : {}),
+    });
+  }
+  specs.sort((a, b) => (a.subsystemId < b.subsystemId ? -1 : a.subsystemId > b.subsystemId ? 1 : 0));
+  return specs;
+}
 
 function parseFlags(args) {
   const flags = Object.create(null);
@@ -193,35 +257,84 @@ async function main() {
   }
 
   if (cmd === 'ast-ear') {
-    const repoRoot = flags['repo-root']
-      ? path.resolve(flags['repo-root'])
-      : (flags.repo ? path.resolve(flags.repo) : REPO_ROOT);
+    const explicitRepoArg = flags['repo-root'] ?? flags.repo;
+    const repoRoot = explicitRepoArg ? path.resolve(String(explicitRepoArg)) : REPO_ROOT;
+    if (explicitRepoArg && (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory())) {
+      console.error(`Error: --repo-root path does not exist or is not a directory: ${repoRoot}`);
+      process.exitCode = 1;
+      return;
+    }
+    const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
+    const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
+    const normScope = rawScope ? normalizeRepoScope(rawScope) : '';
+    const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
+    const includeTests = flags['no-tests'] !== '1';
+
+    if (flags.file !== undefined) {
+      const rawFileArg = String(flags.file).trim();
+      if (!rawFileArg || rawFileArg === '1') {
+        console.error('Error: --file requires a valid path to an existing source file.');
+        process.exitCode = 1;
+        return;
+      }
+      const absFile = path.isAbsolute(rawFileArg) ? path.resolve(rawFileArg) : path.resolve(repoRoot, rawFileArg);
+      if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+        console.error(`Error: --file target does not exist or is not a file: ${absFile}`);
+        process.exitCode = 1;
+        return;
+      }
+      const sourceText = fs.readFileSync(absFile, 'utf8');
+      const relPath = path.relative(repoRoot, absFile).replace(/\\/g, '/');
+      const displayRel = relPath && !relPath.startsWith('..') && !path.isAbsolute(relPath) ? relPath : path.basename(absFile);
+      const single = extractSingleFileWithVor({
+        relPath: displayRel,
+        sourceText,
+        scope: normScope || undefined,
+        serviceBox: normBox || undefined,
+        includeTests,
+      });
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            filePath: displayRel,
+            fileCount: 1,
+            symbolCount: single.summary.symbols.length,
+            linkCount: single.links.length,
+            fileNuid: single.fileNuid,
+            language: single.language,
+            truncatedByCap: Boolean(single.summary.symbolsTruncated),
+            heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = flags['max-files'] !== undefined
-      ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
-      : undefined;
-    const includeTests = flags['no-tests'] !== '1';
+    const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
       ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
-    const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
     const workspaceId = flags.vault ?? flags.workspace;
 
     if (flags.save === '1' && workspaceId && flags['dry-run'] !== '1') {
       const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
+      const { persistVorIndexToVault } = await import('./index-self-vault.mjs');
       const saved = persistVorIndexToVault({
         repoRoot,
         dataDir,
         workspaceId,
-        scope: rawScope || undefined,
-        serviceBox: rawBox || undefined,
+        scope: normScope || undefined,
+        serviceBox: normBox || undefined,
         includeRoots,
         includeExcludedDirs,
         maxFiles,
@@ -242,8 +355,8 @@ async function main() {
       ...(maxFiles !== undefined ? { maxFiles } : {}),
       ...(followIncludes ? { followIncludes: true } : {}),
       ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
-      ...(rawScope ? { scope: rawScope } : {}),
-      ...(rawBox ? { serviceBox: rawBox } : {}),
+      ...(normScope ? { scope: normScope } : {}),
+      ...(normBox ? { serviceBox: normBox } : {}),
     });
     const summary = {
       fileCount: res.fileCount,
@@ -271,19 +384,24 @@ async function main() {
       return;
     }
     const repoRoot = useSelf ? REPO_ROOT : path.resolve(repoArg);
+    if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
+      console.error(`Error: --repo path does not exist or is not a directory: ${repoRoot}`);
+      process.exitCode = 1;
+      return;
+    }
     const dataDir = flags['data-dir'] ? path.resolve(flags['data-dir']) : path.join(REPO_ROOT, 'data');
     const workspaceId = flags.vault ?? flags.workspace;
     const rawBox = typeof flags.box === 'string' ? flags.box.trim() : '';
     const rawScope = typeof flags.scope === 'string' ? flags.scope.trim() : rawBox;
+    const normScope = rawScope ? normalizeRepoScope(rawScope) : '';
+    const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
     const includeRoots = flags['include-roots']
       ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
     const includeExcludedDirs = flags['include-excluded-dirs']
       ? String(flags['include-excluded-dirs']).split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
-    const maxFiles = flags['max-files'] !== undefined
-      ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
-      : 500;
+    const maxFiles = parseMaxFilesFlag(flags['max-files'], 500);
     const includeTests = flags['no-tests'] !== '1';
     const followIncludes = flags['follow-includes'] === '1';
     const includeSearchPaths = flags['include-paths']
@@ -300,15 +418,15 @@ async function main() {
         ...(includeExcludedDirs && includeExcludedDirs.length > 0 ? { includeExcludedDirs } : {}),
         ...(followIncludes ? { followIncludes: true } : {}),
         ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
-        ...(rawScope ? { scope: rawScope } : {}),
-        ...(rawBox ? { serviceBox: rawBox } : {}),
+        ...(normScope ? { scope: normScope } : {}),
+        ...(normBox ? { serviceBox: normBox } : {}),
       });
       const summary = {
         ok: true,
         dryRun: true,
         repoRoot,
-        scope: rawScope || null,
-        serviceBox: rawBox || null,
+        scope: normScope || null,
+        serviceBox: normBox || null,
         includeRoots: res.includeRoots,
         includeTests,
         followIncludes,
@@ -326,12 +444,13 @@ async function main() {
       return;
     }
 
+    const { persistVorIndexToVault } = await import('./index-self-vault.mjs');
     const saved = persistVorIndexToVault({
       repoRoot,
       dataDir,
       workspaceId,
-      scope: rawScope || undefined,
-      serviceBox: rawBox || undefined,
+      scope: normScope || undefined,
+      serviceBox: normBox || undefined,
       includeRoots,
       includeExcludedDirs,
       maxFiles,
@@ -424,6 +543,12 @@ async function main() {
         process.exitCode = 1;
         return;
       }
+      const resolvedRepo = path.resolve(repoArg);
+      if (!fs.existsSync(resolvedRepo) || !fs.statSync(resolvedRepo).isDirectory()) {
+        console.error(`Error: --repo path does not exist or is not a directory: ${resolvedRepo}`);
+        process.exitCode = 1;
+        return;
+      }
       const includeRoots = flags['include-roots']
         ? String(flags['include-roots']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -433,11 +558,9 @@ async function main() {
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = flags['max-files'] !== undefined
-        ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
-        : undefined;
+      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
       const report = compileSubsystemCartridge({
-        repoRoot: path.resolve(repoArg),
+        repoRoot: resolvedRepo,
         subsystemId: String(subsystemId),
         outDir: path.resolve(outDir),
         includeTests: flags['no-tests'] !== '1',
@@ -446,9 +569,12 @@ async function main() {
         ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
         ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
         ...(maxFiles !== undefined ? { maxFiles } : {}),
-        ...(typeof flags.scope === 'string' && flags.scope.trim() ? { scope: flags.scope.trim() } : {}),
-        ...(typeof flags.box === 'string' && flags.box.trim() ? { serviceBox: flags.box.trim() } : {}),
+        ...(typeof flags.scope === 'string' && flags.scope.trim() ? { scope: normalizeRepoScope(flags.scope.trim()) } : {}),
+        ...(typeof flags.box === 'string' && flags.box.trim() ? { serviceBox: normalizeRepoScope(flags.box.trim()) } : {}),
       });
+      if (report.indexStatus === 'TRUNCATED') {
+        console.error(`Warning [TRUNCATED]: cartridge "${report.subsystemId}" was truncated (symbolsTruncated=${report.symbolsTruncated}, consumedKsymsTruncated=${report.consumedKsymsTruncated}, truncatedByCap=${Boolean(report.truncatedByCap)}, unresolvedDroppedCount=${report.unresolvedDroppedCount ?? 0}).`);
+      }
       console.log(JSON.stringify(report, null, 2));
       return;
     }
@@ -458,12 +584,17 @@ async function main() {
       const outDir = flags['out-dir'] ?? flags.dir;
       if (!repoArg || !outDir) {
         console.error(
-          'Usage: odin-cli cartridge build-all --repo <path> --out-dir <dir> [--subsystems a,b] [--manifest <file>] [--jobs N] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests]',
+          'Usage: odin-cli cartridge build-all --repo <path> --out-dir <dir> [--subsystems a,b] [--manifest <file>] [--allow-missing] [--jobs N] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests]',
         );
         process.exitCode = 1;
         return;
       }
       const repoRoot = path.resolve(repoArg);
+      if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
+        console.error(`Error: --repo path does not exist or is not a directory: ${repoRoot}`);
+        process.exitCode = 1;
+        return;
+      }
       const resolvedOutDir = path.resolve(outDir);
       const rawJobs = flags.jobs !== undefined ? Number(flags.jobs) : 1;
       const maxJobs = Math.min(16, Math.max(1, os.cpus().length || 4));
@@ -471,9 +602,8 @@ async function main() {
       const includeSearchPaths = flags['include-paths']
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
-      const maxFiles = flags['max-files'] !== undefined
-        ? Math.max(1, Math.min(2000, Math.trunc(Number(flags['max-files']) || 500)))
-        : undefined;
+      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const allowMissing = flags['allow-missing'] === '1';
       const explicitIds = flags.subsystems
         ? String(flags.subsystems).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -482,14 +612,7 @@ async function main() {
       if (flags.manifest) {
         const rawManifest = JSON.parse(fs.readFileSync(path.resolve(flags.manifest), 'utf8'));
         const list = Array.isArray(rawManifest) ? rawManifest : (Array.isArray(rawManifest?.subsystems) ? rawManifest.subsystems : []);
-        specs = list.map((item) => ({
-          subsystemId: String(item.subsystemId ?? item.id ?? ''),
-          includeRoots: Array.isArray(item.includeRoots) ? item.includeRoots.map(String) : [String(item.subsystemId ?? item.id ?? '')],
-          ...(item.scope ? { scope: String(item.scope) } : {}),
-          ...(item.serviceBox ? { serviceBox: String(item.serviceBox) } : {}),
-          ...(item.maxFiles !== undefined ? { maxFiles: Number(item.maxFiles) } : {}),
-        }));
-        specs.sort((a, b) => (a.subsystemId < b.subsystemId ? -1 : a.subsystemId > b.subsystemId ? 1 : 0));
+        specs = validateManifestSpecs(repoRoot, list, allowMissing);
       } else {
         specs = discoverCartridgeSubsystemSpecs(repoRoot, explicitIds);
       }
@@ -507,10 +630,12 @@ async function main() {
 
       const runOne = async (spec) => {
         if (spec.missingIncludeRoot) {
+          console.error(`Error [MISSING_ROOT]: subsystem "${spec.subsystemId}" declared missing root(s): ${spec.missingIncludeRoot}`);
           return {
             ok: false,
+            errorCode: 'MISSING_ROOT',
             subsystemId: spec.subsystemId,
-            error: `Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
+            error: `MISSING_ROOT: Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
           };
         }
         if (jobs === 1) {
@@ -583,7 +708,11 @@ async function main() {
         if (r.ok) {
           built.push(r.report);
         } else {
-          failedSubsystems.push({ subsystemId: r.subsystemId, error: r.error });
+          failedSubsystems.push({
+            subsystemId: r.subsystemId,
+            ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+            error: r.error,
+          });
         }
       }
       const ok = failedSubsystems.length === 0;
@@ -619,9 +748,142 @@ async function main() {
       return;
     }
 
+    if (action === 'rebuild' || action === 'reroll') {
+      const repoArg = flags.repo ?? flags['repo-root'];
+      const dirArg = flags.dir ?? flags['out-dir'];
+      if (!repoArg || !dirArg) {
+        console.error(
+          'Usage: odin-cli cartridge rebuild --repo <path> --dir <outDir> [--incremental] [--full] [--manifest <file>] [--subsystems a,b] [--allow-missing] [--follow-includes] [--include-paths a,b] [--max-files N] [--no-tests] [--header-fanout-milli N] [--max-dirty-ratio-milli N]',
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const repoRoot = path.resolve(repoArg);
+      if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
+        console.error(`Error: --repo path does not exist or is not a directory: ${repoRoot}`);
+        process.exitCode = 1;
+        return;
+      }
+      const resolvedOutDir = path.resolve(dirArg);
+      const allowMissing = flags['allow-missing'] === '1';
+      const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const includeSearchPaths = flags['include-paths']
+        ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const explicitIds = flags.subsystems
+        ? String(flags.subsystems).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      let specs;
+      if (flags.manifest) {
+        const rawManifest = JSON.parse(fs.readFileSync(path.resolve(flags.manifest), 'utf8'));
+        const list = Array.isArray(rawManifest) ? rawManifest : (Array.isArray(rawManifest?.subsystems) ? rawManifest.subsystems : []);
+        specs = validateManifestSpecs(repoRoot, list, allowMissing);
+        const missing = specs.filter((s) => s.missingIncludeRoot);
+        if (missing.length > 0) {
+          for (const m of missing) {
+            console.error(`Error [MISSING_ROOT]: subsystem "${m.subsystemId}" declared missing root(s): ${m.missingIncludeRoot}`);
+          }
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: 'MISSING_ROOT',
+                failedSubsystems: missing.map((m) => ({
+                  subsystemId: m.subsystemId,
+                  errorCode: 'MISSING_ROOT',
+                  error: `MISSING_ROOT: Subsystem root directory does not exist: ${m.missingIncludeRoot}`,
+                })),
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+      } else if (!explicitIds && fs.existsSync(resolvedOutDir)) {
+        const entries = fs.readdirSync(resolvedOutDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        specs = [];
+        for (const ent of entries) {
+          if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+          const romDir = path.join(resolvedOutDir, ent.name);
+          const l1 = loadCartridgeMerkleLid(romDir);
+          const cat = l1 ? null : loadSubsystemCartridgeCatalog(romDir);
+          if (!l1 && !cat) continue;
+          specs.push({
+            subsystemId: ent.name,
+            includeRoots: l1 ? [...l1.includeRoots] : [...cat.includeRoots],
+            ...(l1?.scope ? { scope: l1.scope } : cat?.scope ? { scope: cat.scope } : {}),
+            ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
+            ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
+            ...(maxFiles !== undefined ? { maxFiles } : {}),
+            includeTests: flags['no-tests'] !== '1',
+          });
+        }
+        if (specs.length === 0) {
+          specs = discoverCartridgeSubsystemSpecs(repoRoot);
+        }
+      } else {
+        specs = discoverCartridgeSubsystemSpecs(repoRoot, explicitIds).map((s) => ({
+          ...s,
+          ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
+          ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
+          ...(maxFiles !== undefined ? { maxFiles } : {}),
+          includeTests: flags['no-tests'] !== '1',
+        }));
+      }
+
+      if (specs.length === 0) {
+        console.error(`No subsystem cartridges found to rebuild under ${resolvedOutDir}`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const forceFull = flags.full === '1' || flags['force-full'] === '1';
+      const report = runNottCartridgeIncrementalRebuild({
+        repoRoot,
+        outDir: resolvedOutDir,
+        specs,
+        forceFull,
+        ...(flags['header-fanout-milli'] !== undefined ? { headerFanoutThresholdMilli: Number(flags['header-fanout-milli']) } : {}),
+        ...(flags['max-dirty-ratio-milli'] !== undefined ? { maxIncrementalDirtyRatioMilli: Number(flags['max-dirty-ratio-milli']) } : {}),
+      });
+      const escalationReasons = Array.from(
+        new Set(report.cartridges.flatMap((c) => c.escalationReasons ?? [])),
+      ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const bytesWritten = report.cartridges.reduce((sum, c) => sum + (c.bytesWritten ?? 0), 0);
+      const totalCartridgeBytes = report.cartridges.reduce((sum, c) => sum + (c.totalCartridgeBytes ?? 0), 0);
+      const mode = report.cartridges.some((c) => c.mode === 'full_rebuild')
+        ? 'full_rebuild'
+        : report.cartridges.some((c) => c.mode === 'incremental_merkle')
+          ? 'incremental_merkle'
+          : 'noop';
+      console.log(
+        JSON.stringify(
+          {
+            ok: report.ok,
+            mode,
+            escalationReasons,
+            bytesWritten,
+            totalCartridgeBytes,
+            rewriteRatio: totalCartridgeBytes > 0 ? bytesWritten / totalCartridgeBytes : 0,
+            merkleLidSha256: report.publicRootSha256,
+            rootSha256: report.rootSha256,
+            publicRootSha256: report.publicRootSha256,
+            rootLidPath: report.rootLidPath,
+            cartridges: report.cartridges,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
     const dirArg = flags.dir ?? flags['out-dir'];
     if (!dirArg) {
-      console.error('Usage: odin-cli cartridge <build|build-all|build-index|list|query|boundaries> --dir <dir> [...]');
+      console.error('Usage: odin-cli cartridge <build|build-all|build-index|rebuild|reroll|list|query|boundaries> --dir <dir> [...]');
       process.exitCode = 1;
       return;
     }
@@ -634,12 +896,44 @@ async function main() {
       return;
     }
     const role = flags.role === 'external' ? 'external' : 'creator';
-    const shelfOpts = flags['l0-index'] ? { l0IndexPath: path.resolve(String(flags['l0-index'])) } : {};
+    const shelfOpts = {
+      ...(flags['l0-index']
+        ? { l0IndexPath: path.resolve(String(flags['l0-index'])), strictL0Index: true }
+        : {}),
+      readOnlyL0Index: true,
+    };
     const shelf = new SubsystemCartridgeShelf(path.resolve(dirArg), shelfOpts);
     try {
       if (action === 'list') {
         const cartridges = shelf.listAvailable(role);
-        console.log(JSON.stringify({ ok: true, cartridgesDir: shelf.cartridgesDir, count: cartridges.length, cartridges }, null, 2));
+        const flagSet = new Set();
+        const truncatedCartridges = [];
+        for (const c of cartridges) {
+          if (c.truncated) truncatedCartridges.push(c.subsystemId);
+          for (const f of c.flags ?? []) flagSet.add(f);
+        }
+        const aggFlags = Array.from(flagSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const truncated = truncatedCartridges.length > 0;
+        const truncatedReason = aggFlags.length > 0 ? aggFlags.join(',') : null;
+        if (truncated) {
+          console.error(`Warning [TRUNCATED]: shelf "${shelf.cartridgesDir}" has truncated cartridge(s): ${truncatedCartridges.join(', ')} (flags=${truncatedReason ?? 'TRUNCATED'})`);
+        }
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              cartridgesDir: shelf.cartridgesDir,
+              count: cartridges.length,
+              truncated,
+              truncatedReason,
+              flags: aggFlags,
+              truncatedCartridges,
+              cartridges,
+            },
+            null,
+            2,
+          ),
+        );
         return;
       }
       if (action === 'query') {
@@ -659,9 +953,31 @@ async function main() {
           autoMount: false,
           ...(subsystemIds && subsystemIds.length > 0 ? { subsystemIds } : {}),
         };
-        const res = sym
-          ? shelf.querySymbolWithHonesty(String(sym), qOpts)
-          : shelf.queryFileWithHonesty(String(file), qOpts);
+        let res;
+        try {
+          res = sym
+            ? shelf.querySymbolWithHonesty(String(sym), qOpts)
+            : shelf.queryFileWithHonesty(String(file), qOpts);
+        } catch (err) {
+          if (err instanceof ShelfL0Error) {
+            console.error(
+              JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: err.code,
+                  error: err.message,
+                  indexPath: err.indexPath,
+                  remediation: err.remediation,
+                },
+                null,
+                2,
+              ),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          throw err;
+        }
         console.log(
           JSON.stringify(
             {
@@ -686,7 +1002,7 @@ async function main() {
         console.log(JSON.stringify(report, null, 2));
         return;
       }
-      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, build-index, list, query, boundaries`);
+      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, build-index, rebuild, reroll, list, query, boundaries`);
       process.exitCode = 1;
     } finally {
       shelf.closeAll();

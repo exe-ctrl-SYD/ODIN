@@ -185,6 +185,14 @@ function slugToken(raw: string): string {
     .slice(0, 40) || 'NODE';
 }
 
+export function normalizeRepoScope(rawScope: string): string {
+  return toAsciiLower(String(rawScope ?? '').trim())
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export const DEFAULT_VOR_MAX_FILES = 500;
+export const HARD_VOR_MAX_FILES = 100_000;
 export const VOR_INDEXER_VERSION = 2;
 
 export function buildLegacyFileNuid(relPath: string, fileIndex: number, scope?: string): string {
@@ -1427,17 +1435,19 @@ export function extractSingleFileWithVor(options: {
   const idx = Math.max(0, Math.trunc(options.indexOffset ?? 0));
   const includeTests = options.includeTests !== false;
   const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
-  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const normScope = rawScope ? normalizeRepoScope(rawScope) : '';
+  const scopeSlug = normScope ? slugToken(normScope) : '';
   const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
   const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
   const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
-  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
-  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+  const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
+  const scopeTag = normScope ? `scope:${normScope}` : '';
+  const boxTag = normBox ? `box:${normBox}` : '';
 
   const summary = extractSourceFileAst(relPath, options.sourceText);
   const language = detectVorLanguageName(relPath);
   const fileNuid = buildStableFileNuid(relPath, rawScope);
-  const fileSeams = extractSeamsFromSource(relPath, options.sourceText, rawScope || undefined);
+  const fileSeams = extractSeamsFromSource(relPath, options.sourceText, normScope || undefined);
   const modSummaryText = summary.intentSummary
     ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
     : `${relPath} (${summary.lineCount} lines, ${summary.symbols.length} symbols)`;
@@ -1487,8 +1497,8 @@ export function extractSingleFileWithVor(options: {
           }
         : {}),
       ...(summary.intentSummary ? { intent_summary: summary.intentSummary } : {}),
-      ...(rawScope ? { repo_scope: rawScope } : {}),
-      ...(rawBox ? { service_box: rawBox } : {}),
+      ...(normScope ? { repo_scope: normScope } : {}),
+      ...(normBox ? { service_box: normBox } : {}),
       ...(summary.dynamicSuspect ? { dynamic_suspect: true, dynamic_reasons: [...summary.dynamicReasons] } : {}),
       ...(fileSeams.length > 0 ? { seams: [...fileSeams] } : {}),
     },
@@ -1548,8 +1558,8 @@ export function extractSingleFileWithVor(options: {
         end_line: sym.endLine,
         span: sym.span,
         summary: symSummaryText,
-        ...(rawScope ? { repo_scope: rawScope } : {}),
-        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(normScope ? { repo_scope: normScope } : {}),
+        ...(normBox ? { service_box: normBox } : {}),
         ...(sym.docSummary ? { doc_summary: sym.docSummary } : {}),
         ...(sym.signature ? { signature: sym.signature } : {}),
         ...(callsPreview ? { calls_preview: callsPreview } : {}),
@@ -1620,8 +1630,8 @@ export function extractSingleFileWithVor(options: {
       fields: {
         specifier: spec,
         imported_by: relPath,
-        ...(rawScope ? { repo_scope: rawScope } : {}),
-        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(normScope ? { repo_scope: normScope } : {}),
+        ...(normBox ? { service_box: normBox } : {}),
       },
       boundary: {
         state: 'open',
@@ -1944,6 +1954,21 @@ function collectSourceFiles(
 ): void {
   if (out.length >= maxFiles || !fs.existsSync(currentDir)) return;
   if (!isContainedInsideRoot(rootReal, currentDir)) return;
+  let lstRoot: fs.Stats;
+  try {
+    lstRoot = fs.lstatSync(currentDir);
+  } catch {
+    return;
+  }
+  if (lstRoot.isFile() || (lstRoot.isSymbolicLink() && !fs.statSync(currentDir).isDirectory())) {
+    const baseName = path.basename(currentDir);
+    if (EXCLUDED_FILES.has(baseName) || isSecretOrEnvEntry(baseName)) return;
+    if (!SOURCE_EXT_RE.test(baseName)) return;
+    const rel = normalizeRelPath(path.relative(rootDir, currentDir));
+    if (!includeTests && TEST_FILE_RE.test(rel)) return;
+    out.push(rel);
+    return;
+  }
   let dirReal: string;
   try {
     dirReal = fs.realpathSync(currentDir);
@@ -2036,6 +2061,18 @@ function discoverDefaultIncludeRoots(
   }
   if (roots.size === 0) {
     return ['.'];
+  }
+  try {
+    const topFiles = fs.readdirSync(repoRoot, { withFileTypes: true }).sort((a, b) => compareCodeUnit(a.name, b.name));
+    for (const entry of topFiles) {
+      if (!entry.isFile()) continue;
+      if (EXCLUDED_FILES.has(entry.name) || isSecretOrEnvEntry(entry.name)) continue;
+      if (SOURCE_EXT_RE.test(entry.name)) {
+        roots.add(entry.name);
+      }
+    }
+  } catch {
+    // non-fatal root file scan failure
   }
   return Array.from(roots).sort(compareCodeUnit);
 }
@@ -2161,6 +2198,7 @@ export function discoverVorSourceFiles(
 ): {
   readonly relFiles: string[];
   readonly includeRoots: string[];
+  readonly maxFiles: number;
   readonly truncatedByCap: boolean;
   readonly skippedDirs: Set<string>;
   readonly cIncludeDirs: string[];
@@ -2169,7 +2207,10 @@ export function discoverVorSourceFiles(
   readonly overrideSet: Set<string>;
 } {
   const repoRoot = path.resolve(options.repoRoot);
-  const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
+  const maxFiles =
+    options.maxFiles !== undefined && Number.isFinite(options.maxFiles)
+      ? Math.max(1, Math.min(HARD_VOR_MAX_FILES, Math.trunc(options.maxFiles)))
+      : DEFAULT_VOR_MAX_FILES;
   const includeTests = options.includeTests !== false;
   const overrideSet = buildExcludedDirOverrideSet(options.includeExcludedDirs);
   const skippedDirs = new Set<string>();
@@ -2263,7 +2304,7 @@ export function discoverVorSourceFiles(
     }
   }
   relFiles.sort(compareCodeUnit);
-  return { relFiles, includeRoots, truncatedByCap, skippedDirs, cIncludeDirs, repoRoot, repoRootReal, overrideSet };
+  return { relFiles, includeRoots, maxFiles, truncatedByCap, skippedDirs, cIncludeDirs, repoRoot, repoRootReal, overrideSet };
 }
 
 /**
@@ -2282,12 +2323,14 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   const skipConfigScan = Boolean(options.skipConfigScan);
 
   const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
-  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const normScope = rawScope ? normalizeRepoScope(rawScope) : '';
+  const scopeSlug = normScope ? slugToken(normScope) : '';
   const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
   const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
   const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
-  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
-  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+  const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
+  const scopeTag = normScope ? `scope:${normScope}` : '';
+  const boxTag = normBox ? `box:${normBox}` : '';
 
   const headerCache = options.headerCacheDir ? new SharedHeaderCache(options.headerCacheDir) : null;
 
@@ -2465,7 +2508,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       onFileContentHash(relPath, createHash('sha256').update(source, 'utf8').digest('hex'), sealed);
     }
     const isHdr = toAsciiLower(path.posix.extname(relPath)) === '.h';
-    const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, rawScope, source) : null;
+    const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, normScope, source) : null;
     const summary = cachedHdr ? cachedHdr.summary : extractSourceFileAst(relPath, source);
     fileCount += 1;
     if (!sealed && summary.symbolsTruncated) {
@@ -2487,7 +2530,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       ? []
       : cachedHdr
         ? cachedHdr.seams
-        : extractSeamsFromSource(relPath, source, rawScope || undefined);
+        : extractSeamsFromSource(relPath, source, normScope || undefined);
     const fileSeamMeta = readVorSeamExtractMeta(fileSeams);
     if (!sealed && fileSeamMeta.seamsTruncated) {
       truncatedSeamFilesCount += 1;
@@ -2540,8 +2583,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         end_line: summary.lineCount,
         span: `${relPath}:1-${summary.lineCount}`,
         summary: sealed ? 'Sealed module' : modSummaryText.slice(0, 400),
-        ...(rawScope ? { repo_scope: rawScope } : {}),
-        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(normScope ? { repo_scope: normScope } : {}),
+        ...(normBox ? { service_box: normBox } : {}),
         ...(!sealed && summary.symbolsTruncated
           ? {
               symbolsTruncated: true,
@@ -2660,8 +2703,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           end_line: sym.endLine,
           span: sym.span,
           summary: symSummaryText,
-          ...(rawScope ? { repo_scope: rawScope } : {}),
-          ...(rawBox ? { service_box: rawBox } : {}),
+          ...(normScope ? { repo_scope: normScope } : {}),
+          ...(normBox ? { service_box: normBox } : {}),
           ...(!sealed && sym.docSummary ? { doc_summary: sym.docSummary } : {}),
           ...(!sealed && sym.signature ? { signature: sym.signature } : {}),
           ...(!sealed && sym.membersPreview ? { members_preview: sym.membersPreview } : {}),
@@ -3352,7 +3395,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   scanConfigDir(repoRoot, 0, 0);
   for (const relRoot of includeRoots) {
     const absRoot = path.resolve(repoRoot, relRoot);
-    if (absRoot !== repoRoot && isContainedInsideRoot(repoRootReal, absRoot)) {
+    if (absRoot !== repoRoot && isContainedInsideRoot(repoRootReal, absRoot) && fs.existsSync(absRoot) && fs.statSync(absRoot).isDirectory()) {
       scanConfigDir(absRoot, 0, 2);
     }
   }
@@ -3370,7 +3413,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     } catch {
       continue;
     }
-    const cfgSeams = extractSeamsFromConfig(relPath, content, rawScope || undefined);
+    const cfgSeams = extractSeamsFromConfig(relPath, content, normScope || undefined);
     if (cfgSeams.length === 0) continue;
     const cfgSeamMeta = readVorSeamExtractMeta(cfgSeams);
     if (cfgSeamMeta.seamsTruncated) truncatedSeamFilesCount += 1;
@@ -3402,8 +3445,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               seamsSeen: cfgSeamMeta.seamsSeen,
             }
           : {}),
-        ...(rawScope ? { repo_scope: rawScope } : {}),
-        ...(rawBox ? { service_box: rawBox } : {}),
+        ...(normScope ? { repo_scope: normScope } : {}),
+        ...(normBox ? { service_box: normBox } : {}),
       },
       boundary: {
         state: 'open' as const,

@@ -27,6 +27,7 @@ function parseArgs(argv) {
     master: false,
     manifestPath: '',
     vaultDir: '',
+    vaultFile: 'vault.json',
     dryRun: false,
     json: false,
     hubThresholdPct: undefined,
@@ -56,6 +57,10 @@ function parseArgs(argv) {
       opts.vaultDir = argv[++i];
     } else if (arg.startsWith('--vault-dir=')) {
       opts.vaultDir = arg.slice('--vault-dir='.length);
+    } else if (arg === '--vault' && argv[i + 1]) {
+      opts.vaultFile = argv[++i];
+    } else if (arg.startsWith('--vault=')) {
+      opts.vaultFile = arg.slice('--vault='.length);
     } else if (arg === '--hub-threshold' && argv[i + 1]) {
       const n = Number(argv[++i]);
       if (Number.isFinite(n) && n > 0 && n <= 100) opts.hubThresholdPct = Math.trunc(n);
@@ -267,7 +272,16 @@ function main() {
   // Load vault or index target repo in-memory with includeTests: true.
   let world;
   if (opts.vaultDir) {
-    const vaultPath = path.join(path.resolve(opts.vaultDir), 'odin-world.json');
+    const resolvedVaultDir = path.resolve(opts.vaultDir);
+    const vaultPath = path.isAbsolute(opts.vaultFile)
+      ? path.resolve(opts.vaultFile)
+      : path.resolve(resolvedVaultDir, opts.vaultFile);
+    if (!path.isAbsolute(opts.vaultFile)) {
+      const rel = path.relative(resolvedVaultDir, vaultPath);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error(`Path escape rejected for --vault "${opts.vaultFile}" (outside vaultDir)`);
+      }
+    }
     const loaded = loadWorldVaultFromDisk(vaultPath);
     if (!loaded) {
       throw new Error(`Failed to load vault from "${vaultPath}"`);

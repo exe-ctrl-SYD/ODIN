@@ -186,9 +186,9 @@ test('VorKernelSeams #1: EXPORT_SYMBOL*, SYSCALL, UAPI, ops tables, Kconfig/Make
     // ksym match (both direct symbol_get and link-assisted C call)
     assert.ok(
       report.matchedConnections.some(
-        (m) => m.channel === 'ksym' && m.seamKey === 'ksym:sched_enqueue' && m.outScope === 'subsys_drv' && m.inScope === 'subsys_core',
+        (m) => m.channel === 'ksym' && m.seamKey === 'ksym:sched_enqueue' && m.outScope === 'subsys-drv' && m.inScope === 'subsys-core',
       ),
-      'expected ksym:sched_enqueue match from subsys_drv -> subsys_core',
+      'expected ksym:sched_enqueue match from subsys-drv -> subsys-core',
     );
     assert.ok(
       report.crossServiceLinks.some((l) => l.relationshipType === 'uses_ksym'),
@@ -211,7 +211,7 @@ test('VorKernelSeams #1: EXPORT_SYMBOL*, SYSCALL, UAPI, ops tables, Kconfig/Make
     // Shared Kconfig spanning both scopes + Kconfig + Makefile
     const schedExt = report.sharedKconfigSymbols.find((b) => b.key === 'kconfig:CONFIG_SCHED_EXT');
     assert.ok(schedExt, 'expected shared kconfig:CONFIG_SCHED_EXT bucket');
-    assert.ok(schedExt.scopes.includes('subsys_core') && schedExt.scopes.includes('subsys_drv'));
+    assert.ok(schedExt.scopes.includes('subsys-core') && schedExt.scopes.includes('subsys-drv'));
     assert.ok(schedExt.occurrences.some((o) => o.file.endsWith('Kconfig')));
     assert.ok(schedExt.occurrences.some((o) => o.file.endsWith('Makefile')));
 

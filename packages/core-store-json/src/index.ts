@@ -5234,7 +5234,10 @@ export type {
   CreateVaultSnapshotOptions,
 } from './vaultSnapshotDiff.js';
 export {
+  DEFAULT_VOR_MAX_FILES,
+  HARD_VOR_MAX_FILES,
   VOR_INDEXER_VERSION,
+  normalizeRepoScope,
   buildLegacyFileNuid,
   buildLegacySymbolNuid,
   buildStableFileNuid,
@@ -5398,6 +5401,8 @@ export {
   SHELF_L0_MAGIC,
   SHELF_L0_VERSION,
   SHELF_L0_HEADER_BYTES,
+  MAX_UNRESOLVED_CALL_KSYMS,
+  ShelfL0Error,
   CARTRIDGE_KERNEL_ROOT_NUID,
   DEFAULT_SHELF_MAX_OPEN_READERS,
   CARTRIDGE_CALL_LINKS_PUBLIC_FILENAME,
@@ -5445,6 +5450,7 @@ export type {
   SubsystemCartridgeLookupHit,
   CrossCartridgeBoundaryReport,
   ShelfL0IndexStatus,
+  ShelfL0ErrorCode,
   ShelfL0AnswerLabel,
   ShelfL0CartridgeMeta,
   ShelfL0FenceEntry,
