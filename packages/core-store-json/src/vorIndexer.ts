@@ -64,14 +64,14 @@ export interface VorIndexOptions {
   readonly engine?: LoreEngineInstance;
   readonly maxFiles?: number;
   readonly includeTests?: boolean;
-  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void;
+  readonly scope?: string; readonly serviceBox?: string; readonly followIncludes?: boolean; readonly includeSearchPaths?: readonly string[]; readonly headerCacheDir?: string; readonly skipEngine?: boolean; readonly skipArena?: boolean; readonly skipFilesSummary?: boolean; readonly onFileSummary?: (summary: SourceFileAstSummary) => void; readonly skipLinksArray?: boolean; readonly onLink?: (link: CoreLinkRecord) => void; readonly onUnresolvedCall?: (rec: { readonly sourceNuid: string; readonly targetSymbol: string; readonly relationshipType: 'calls' | 'tests'; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly onOpsCall?: (rec: { readonly sourceNuid: string; readonly opsSlot: string; readonly isSecret: boolean; readonly configGuards?: readonly string[] }) => void; readonly includeNuidMigrationMap?: boolean; readonly onFileContentHash?: (relPath: string, contentSha256: string, sealed: boolean) => void; readonly onlyFiles?: ReadonlySet<string>; readonly skipConfigScan?: boolean;
 }
 export interface VorIndexResult {
   readonly fileCount: number;
   readonly symbolCount: number;
   readonly linkCount: number;
   readonly arenaFactCount: number;
-  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string; readonly truncatedSymbolFilesCount?: number; readonly truncatedSeamFilesCount?: number;
+  readonly includeRoots: readonly string[]; readonly truncatedByCap: boolean; readonly skippedSecretFilesCount?: number; readonly skippedExcludedDirs?: readonly string[]; readonly emptyScanHint?: string; readonly truncatedSymbolFilesCount?: number; readonly truncatedSeamFilesCount?: number; readonly nuidMigrationMap?: Readonly<Record<string, string>>;
   readonly files: readonly SourceFileAstSummary[];
   readonly cards: readonly CoreCardRecord[];
   readonly links: readonly CoreLinkRecord[];
@@ -183,6 +183,127 @@ function slugToken(raw: string): string {
     .replace(/[^A-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 40) || 'NODE';
+}
+
+export const VOR_INDEXER_VERSION = 2;
+
+export function buildLegacyFileNuid(relPath: string, fileIndex: number, scope?: string): string {
+  const normPath = normalizeRelPath(relPath);
+  const rawScope = typeof scope === 'string' ? scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  return `ODIN-MOD-AST_${scopePrefix}${slugToken(normPath)}_${Math.max(0, Math.trunc(fileIndex))}`;
+}
+
+export function buildLegacySymbolNuid(
+  symbolName: string,
+  fileIndex: number,
+  symbolIndex: number,
+  scope?: string,
+): string {
+  const rawScope = typeof scope === 'string' ? scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  return `ODIN-TEC-SYM_${scopePrefix}${slugToken(symbolName)}_${Math.max(0, Math.trunc(fileIndex))}_${Math.max(0, Math.trunc(symbolIndex))}`;
+}
+
+export function buildStableFileNuid(relPath: string, scope?: string): string {
+  const normPath = normalizeRelPath(relPath);
+  const rawScope = typeof scope === 'string' ? scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const hash12 = createHash('sha256')
+    .update(`${rawScope}\0MOD\0${normPath}`, 'utf8')
+    .digest('hex')
+    .slice(0, 12);
+  return `ODIN-MOD-AST_${scopePrefix}${slugToken(normPath)}_${hash12}`;
+}
+
+export function buildStableSymbolNuid(
+  relPath: string,
+  symbolName: string,
+  symbolKind: AstSymbolKind | string,
+  ordinal = 0,
+  scope?: string,
+): string {
+  const normPath = normalizeRelPath(relPath);
+  const rawScope = typeof scope === 'string' ? scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const kindSlug = slugToken(String(symbolKind)).slice(0, 8);
+  const hash12 = createHash('sha256')
+    .update(`${rawScope}\0TEC\0${normPath}\0${symbolKind}\0${symbolName}`, 'utf8')
+    .digest('hex')
+    .slice(0, 12);
+  const ordSuffix = ordinal > 0 ? `_o${Math.trunc(ordinal)}` : '';
+  return `ODIN-TEC-SYM_${scopePrefix}${slugToken(symbolName)}_${kindSlug}_${hash12}${ordSuffix}`;
+}
+
+export function buildStableLinkId(
+  linkPrefix: string,
+  tag: string,
+  sourceNuid: string,
+  relationshipType: string,
+  targetNuid: string,
+): string {
+  const hash12 = createHash('sha256')
+    .update(`${sourceNuid}\0${relationshipType}\0${targetNuid}`, 'utf8')
+    .digest('hex')
+    .slice(0, 12);
+  return `${linkPrefix}ast-${tag}-${hash12}`;
+}
+
+export function migrateLegacyCatalogNuids(
+  legacyCatalog: {
+    readonly files: readonly { readonly filePath: string; readonly nuid: string }[];
+    readonly symbols: Readonly<Record<string, readonly { readonly filePath: string; readonly nuid: string }[]>>;
+  },
+  currentCatalog: {
+    readonly files: readonly { readonly filePath: string; readonly nuid: string }[];
+    readonly symbols: Readonly<Record<string, readonly { readonly filePath: string; readonly nuid: string }[]>>;
+  },
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  const curFilesByPath = new Map<string, string>();
+  for (const f of currentCatalog.files) {
+    curFilesByPath.set(normalizeRelPath(f.filePath), f.nuid);
+  }
+  for (const f of legacyCatalog.files) {
+    const nextNuid = curFilesByPath.get(normalizeRelPath(f.filePath));
+    if (nextNuid && f.nuid !== nextNuid) {
+      map[f.nuid] = nextNuid;
+    }
+  }
+  for (const symName of Object.keys(legacyCatalog.symbols).sort(compareCodeUnit)) {
+    const oldList = legacyCatalog.symbols[symName];
+    const newList = currentCatalog.symbols[symName];
+    if (!Array.isArray(oldList) || !Array.isArray(newList)) continue;
+    const oldByPath = new Map<string, string[]>();
+    for (const e of oldList) {
+      const p = normalizeRelPath(e.filePath);
+      const arr = oldByPath.get(p) ?? [];
+      arr.push(e.nuid);
+      oldByPath.set(p, arr);
+    }
+    const newByPath = new Map<string, string[]>();
+    for (const e of newList) {
+      const p = normalizeRelPath(e.filePath);
+      const arr = newByPath.get(p) ?? [];
+      arr.push(e.nuid);
+      newByPath.set(p, arr);
+    }
+    for (const [p, olds] of oldByPath) {
+      const news = newByPath.get(p);
+      if (!news) continue;
+      const limit = Math.min(olds.length, news.length);
+      for (let i = 0; i < limit; i += 1) {
+        if (olds[i] !== news[i]) {
+          map[olds[i]] = news[i];
+        }
+      }
+    }
+  }
+  return map;
 }
 
 const REGEX_PREV_KEYWORDS = new Set([
@@ -1315,7 +1436,7 @@ export function extractSingleFileWithVor(options: {
 
   const summary = extractSourceFileAst(relPath, options.sourceText);
   const language = detectVorLanguageName(relPath);
-  const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${idx}`;
+  const fileNuid = buildStableFileNuid(relPath, rawScope);
   const fileSeams = extractSeamsFromSource(relPath, options.sourceText, rawScope || undefined);
   const modSummaryText = summary.intentSummary
     ? `${summary.intentSummary} (${relPath}, ${summary.lineCount} lines, ${summary.symbols.length} symbols)`
@@ -1381,10 +1502,16 @@ export function extractSingleFileWithVor(options: {
   });
 
   const localSymNuid = new Map<string, string>();
+  const localSymNuidByIdx: Array<string | undefined> = new Array(summary.symbols.length);
+  const seenKindName = new Map<string, number>();
   for (let s = 0; s < summary.symbols.length; s += 1) {
     const sym = summary.symbols[s];
     if (!includeTests && sym.kind === 'test') continue;
-    const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${idx}_${s}`;
+    const knKey = `${sym.kind}\0${sym.name}`;
+    const ordinal = seenKindName.get(knKey) ?? 0;
+    seenKindName.set(knKey, ordinal + 1);
+    const symNuid = buildStableSymbolNuid(relPath, sym.name, sym.kind, ordinal, rawScope);
+    localSymNuidByIdx[s] = symNuid;
     if (!localSymNuid.has(sym.name)) {
       localSymNuid.set(sym.name, symNuid);
     }
@@ -1438,7 +1565,7 @@ export function extractSingleFileWithVor(options: {
       version: 1,
     });
     links.push({
-      id: `${linkPrefix}ast-def-${idx}-${s}`,
+      id: buildStableLinkId(linkPrefix, 'def', fileNuid, 'defines', symNuid),
       sourceNuid: fileNuid,
       targetNuid: symNuid,
       relationshipType: 'defines',
@@ -1448,20 +1575,20 @@ export function extractSingleFileWithVor(options: {
     });
   }
 
-  let edgeSeq = 0;
   for (let s = 0; s < summary.symbols.length; s += 1) {
     const sym = summary.symbols[s];
-    const symNuid = localSymNuid.get(sym.name);
+    const symNuid = localSymNuidByIdx[s];
     if (!symNuid) continue;
     for (const callee of sym.calls) {
       if (callee === sym.name) continue;
       const tgtNuid = localSymNuid.get(callee);
       if (!tgtNuid) continue;
+      const relType = sym.kind === 'test' ? 'tests' : 'calls';
       links.push({
-        id: `${linkPrefix}ast-call-${idx}-${edgeSeq++}`,
+        id: buildStableLinkId(linkPrefix, 'call', symNuid, relType, tgtNuid),
         sourceNuid: symNuid,
         targetNuid: tgtNuid,
-        relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
+        relationshipType: relType,
         direction: 'forward',
         axis: 'causal',
         weightMilli: 700,
@@ -1505,7 +1632,7 @@ export function extractSingleFileWithVor(options: {
       version: 1,
     });
     links.push({
-      id: `${linkPrefix}ast-dep-${idx}-${i}`,
+      id: buildStableLinkId(linkPrefix, 'dep', fileNuid, 'depends_on', depNuid),
       sourceNuid: fileNuid,
       targetNuid: depNuid,
       relationshipType: 'depends_on',
@@ -1517,10 +1644,9 @@ export function extractSingleFileWithVor(options: {
 
   const seenBaseName = new Set<string>();
   const baseNuidByName = new Map<string, string>();
-  let isaSeq = 0;
   for (let s = 0; s < summary.symbols.length; s += 1) {
     const sym = summary.symbols[s];
-    const symNuid = localSymNuid.get(sym.name);
+    const symNuid = localSymNuidByIdx[s];
     if (!symNuid || !Array.isArray(sym.bases) || sym.bases.length === 0) continue;
     for (const rawBase of sym.bases) {
       const baseName = rawBase.trim();
@@ -1562,7 +1688,7 @@ export function extractSingleFileWithVor(options: {
         }
       }
       links.push({
-        id: `${linkPrefix}ast-isa-${idx}-${isaSeq++}`,
+        id: buildStableLinkId(linkPrefix, 'isa', symNuid, 'is_a', baseNuid),
         sourceNuid: symNuid,
         targetNuid: baseNuid,
         relationshipType: 'is_a',
@@ -2021,33 +2147,41 @@ function resolveImportTargetPath(
   return null;
 }
 
-/**
- * Indexes repository source files into Odin cards (`MOD` + `TEC`), directional links
- * (`imports`, `exports`, `calls`, `tests`), and a populated `FactArena` with exact
- * `file:line` spans under the 96 MB heap profile and Heimdall observer isolation.
- */
-export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult {
+export function discoverVorSourceFiles(
+  options: Pick<
+    VorIndexOptions,
+    | 'repoRoot'
+    | 'includeRoots'
+    | 'includeExcludedDirs'
+    | 'maxFiles'
+    | 'includeTests'
+    | 'followIncludes'
+    | 'includeSearchPaths'
+  >,
+): {
+  readonly relFiles: string[];
+  readonly includeRoots: string[];
+  readonly truncatedByCap: boolean;
+  readonly skippedDirs: Set<string>;
+  readonly cIncludeDirs: string[];
+  readonly repoRoot: string;
+  readonly repoRootReal: string;
+  readonly overrideSet: Set<string>;
+} {
   const repoRoot = path.resolve(options.repoRoot);
   const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
   const includeTests = options.includeTests !== false;
   const overrideSet = buildExcludedDirOverrideSet(options.includeExcludedDirs);
   const skippedDirs = new Set<string>();
-  const includeRoots = options.includeRoots ?? discoverDefaultIncludeRoots(repoRoot, overrideSet, skippedDirs);
-  const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
-
+  const includeRoots = options.includeRoots
+    ? [...options.includeRoots]
+    : discoverDefaultIncludeRoots(repoRoot, overrideSet, skippedDirs);
   let repoRootReal = repoRoot;
   try {
     repoRootReal = fs.realpathSync(repoRoot);
   } catch {
     repoRootReal = repoRoot;
   }
-  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
-  const scopeSlug = rawScope ? slugToken(rawScope) : '';
-  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
-  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
-  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
-  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
-  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
 
   const visitedDirs = new Set<string>();
   const relFilesSet = new Set<string>();
@@ -2082,7 +2216,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
   const cIncludeDirs = Array.from(cIncludeDirSet).sort(compareCodeUnit);
 
-  const headerCache = options.headerCacheDir ? new SharedHeaderCache(options.headerCacheDir) : null;
   if (options.followIncludes) {
     const isSafeIncludeRel = (rel: string): boolean => {
       const parts = rel.split('/');
@@ -2130,6 +2263,33 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     }
   }
   relFiles.sort(compareCodeUnit);
+  return { relFiles, includeRoots, truncatedByCap, skippedDirs, cIncludeDirs, repoRoot, repoRootReal, overrideSet };
+}
+
+/**
+ * Indexes repository source files into Odin cards (`MOD` + `TEC`), directional links
+ * (`imports`, `exports`, `calls`, `tests`), and a populated `FactArena` with exact
+ * `file:line` spans under the 96 MB heap profile and Heimdall observer isolation.
+ */
+export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult {
+  const discovered = discoverVorSourceFiles(options);
+  const { repoRoot, repoRootReal, overrideSet, skippedDirs, cIncludeDirs, includeRoots } = discovered;
+  const relFiles = discovered.relFiles;
+  const truncatedByCap = discovered.truncatedByCap;
+  const includeTests = options.includeTests !== false;
+  const sealedSet = new Set((options.sealedPaths ?? []).map((p) => normalizeRelPath(p)));
+  const onlyFiles = options.onlyFiles;
+  const skipConfigScan = Boolean(options.skipConfigScan);
+
+  const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
+  const scopeSlug = rawScope ? slugToken(rawScope) : '';
+  const scopePrefix = scopeSlug ? `${scopeSlug}_` : '';
+  const linkPrefix = scopeSlug ? `${scopeSlug}-` : '';
+  const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const scopeTag = scopeSlug ? `scope:${scopeSlug.toLowerCase()}` : '';
+  const boxTag = rawBox ? `box:${slugToken(rawBox).toLowerCase()}` : '';
+
+  const headerCache = options.headerCacheDir ? new SharedHeaderCache(options.headerCacheDir) : null;
 
   const skipFilesSummary = Boolean(options.skipFilesSummary);
   const files: SourceFileAstSummary[] = [];
@@ -2138,7 +2298,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   type ExportedSymbolEntry = { relPath: string; symNuid: string };
   const exportedSymbolsByName = new Map<string, ExportedSymbolEntry | ExportedSymbolEntry[]>();
   const localSymbolNuidByFile = new Map<string, Map<string, string>>();
+  const symNuidsByFileIdx = new Map<string, string[]>();
   const sealedSymbolNuids = new Set<string>();
+  const nuidMigrationMap: Record<string, string> | null = options.includeNuidMigrationMap ? {} : null;
+  const onFileContentHash = options.onFileContentHash;
   const cards: CoreCardRecord[] = [];
   const links: CoreLinkRecord[] = [];
   const skipLinksArray = Boolean(options.skipLinksArray);
@@ -2170,6 +2333,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
 
   interface VorLinkInputSymbol {
     readonly index?: number;
+    readonly symNuid?: string;
     readonly name: string;
     readonly kind: AstSymbolKind;
     readonly exported: boolean;
@@ -2207,6 +2371,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     summary: SourceFileAstSummary,
     fileIndex: number,
     sealed: boolean,
+    symNuidsByIdx: readonly (string | undefined)[],
   ): void => {
     const localExportSet = new Set<string>();
     if (summary.localExports) {
@@ -2217,8 +2382,10 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       const sym = summary.symbols[s];
       if (sym.exported) localExportSet.add(sym.name);
       if ((includeTests || sym.kind !== 'test') && sym.calls.length > 0) {
+        const sn = symNuidsByIdx[s];
         linkSymbols.push({
           index: s,
+          ...(sn ? { symNuid: sn } : {}),
           name: sym.name,
           kind: sym.kind,
           exported: sym.exported,
@@ -2283,6 +2450,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   try {
   for (let i = 0; i < relFiles.length; i += 1) {
     const relPath = relFiles[i];
+    if (onlyFiles && !onlyFiles.has(relPath)) {
+      continue;
+    }
     const abs = path.join(repoRoot, relPath);
     let source = '';
     try {
@@ -2291,6 +2461,9 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       continue;
     }
     const sealed = isSealedFile(relPath);
+    if (onFileContentHash) {
+      onFileContentHash(relPath, createHash('sha256').update(source, 'utf8').digest('hex'), sealed);
+    }
     const isHdr = toAsciiLower(path.posix.extname(relPath)) === '.h';
     const cachedHdr = headerCache && isHdr && !sealed ? headerCache.getOrParse(relPath, rawScope, source) : null;
     const summary = cachedHdr ? cachedHdr.summary : extractSourceFileAst(relPath, source);
@@ -2302,11 +2475,13 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     if (!skipFilesSummary) {
       files.push(summary);
       fileIndices.push(i);
-    } else {
-      recordLinkInputFile(summary, i, sealed);
     }
 
-    const fileNuid = `ODIN-MOD-AST_${scopePrefix}${slugToken(relPath)}_${i}`;
+    const fileNuid = buildStableFileNuid(relPath, rawScope);
+    if (nuidMigrationMap) {
+      const legacyFileNuid = buildLegacyFileNuid(relPath, i, rawScope);
+      if (legacyFileNuid !== fileNuid) nuidMigrationMap[legacyFileNuid] = fileNuid;
+    }
     fileNuidByPath.set(relPath, fileNuid);
     const fileSeams: readonly VorSeamRecord[] = sealed
       ? []
@@ -2407,10 +2582,20 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       localSymbolNuidByFile.set(relPath, localSymMap);
     }
 
+    const seenKindName = new Map<string, number>();
+    const fileSymNuidsByIdx: string[] = new Array(summary.symbols.length).fill('');
     for (let s = 0; s < summary.symbols.length; s += 1) {
       const sym = summary.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
-      const symNuid = `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}_${i}_${s}`;
+      const knKey = `${sym.kind}\0${sym.name}`;
+      const ordinal = seenKindName.get(knKey) ?? 0;
+      seenKindName.set(knKey, ordinal + 1);
+      const symNuid = buildStableSymbolNuid(relPath, sym.name, sym.kind, ordinal, rawScope);
+      fileSymNuidsByIdx[s] = symNuid;
+      if (nuidMigrationMap) {
+        const legacySymNuid = buildLegacySymbolNuid(sym.name, i, s, rawScope);
+        if (legacySymNuid !== symNuid) nuidMigrationMap[legacySymNuid] = symNuid;
+      }
       if (!localSymMap.has(sym.name)) {
         localSymMap.set(sym.name, symNuid);
       }
@@ -2519,7 +2704,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       }
 
       emitLink({
-        id: `${linkPrefix}ast-exp-${i}-${s}`,
+        id: buildStableLinkId(linkPrefix, 'exp', fileNuid, sym.exported ? 'exports' : 'defines', symNuid),
         sourceNuid: fileNuid,
         targetNuid: symNuid,
         relationshipType: sym.exported ? 'exports' : 'defines',
@@ -2539,6 +2724,11 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           });
         }
       }
+    }
+    if (!skipFilesSummary) {
+      symNuidsByFileIdx.set(relPath, fileSymNuidsByIdx);
+    } else {
+      recordLinkInputFile(summary, i, sealed, fileSymNuidsByIdx);
     }
   }
 
@@ -2767,7 +2957,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     }
   };
 
-  let linkSeq = 0;
   const seenImpKeys = new Set<string>();
   const seenDepKeys = new Set<string>();
   const seenBarrelViaKeys = new Set<string>();
@@ -2781,9 +2970,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const impKey = `${srcNuid}|${dstNuid}|${relType}`;
     if (!seenImpKeys.has(impKey)) {
       seenImpKeys.add(impKey);
-      linkSeq += 1;
       emitLink({
-        id: `${linkPrefix}ast-imp-${linkSeq}`,
+        id: buildStableLinkId(linkPrefix, 'imp', srcNuid, relType, dstNuid),
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: relType,
@@ -2796,9 +2984,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const depKey = `${srcNuid}|${dstNuid}`;
     if (!seenDepKeys.has(depKey)) {
       seenDepKeys.add(depKey);
-      linkSeq += 1;
       emitLink({
-        id: `${linkPrefix}ast-dep-${linkSeq}`,
+        id: buildStableLinkId(linkPrefix, 'dep', srcNuid, 'depends_on', dstNuid),
         sourceNuid: srcNuid,
         targetNuid: dstNuid,
         relationshipType: 'depends_on',
@@ -2814,9 +3001,8 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const bvKey = `${srcNuid}|${barrelNuid}`;
     if (seenBarrelViaKeys.has(bvKey)) return;
     seenBarrelViaKeys.add(bvKey);
-    linkSeq += 1;
     emitLink({
-      id: `${linkPrefix}ast-bvia-${linkSeq}`,
+      id: buildStableLinkId(linkPrefix, 'bvia', srcNuid, 'barrel_via', barrelNuid),
       sourceNuid: srcNuid,
       targetNuid: barrelNuid,
       relationshipType: 'barrel_via',
@@ -2836,7 +3022,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   };
 
   // Sub-pass 2B: resolve imports, barrel piercing, and calls/tests in exact file order.
-  forEachLinkInputFile((file, fileIndex, sealedFile, hasDynamicModuleImport) => {
+  forEachLinkInputFile((file, _fileIndex, sealedFile, hasDynamicModuleImport) => {
     const fileNuid = fileNuidByPath.get(file.relPath);
     if (!fileNuid) return;
     seenImpKeys.clear();
@@ -2929,16 +3115,16 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     const sameCDirFiles = isCFile
       ? cFilesByDir.get(normalizeRelPath(path.posix.dirname(file.relPath)) || '.')
       : undefined;
+    const fileSymNuids = symNuidsByFileIdx.get(file.relPath);
     for (let s = 0; s < file.symbols.length; s += 1) {
       const sym = file.symbols[s];
       if (!includeTests && sym.kind === 'test') continue;
       const symIdx = sym.index !== undefined ? sym.index : s;
-      const symSuffix = `_${fileIndex}_${symIdx}`;
-      const existingLocalSym = localSymMap?.get(sym.name);
       const symNuid =
-        existingLocalSym && existingLocalSym.endsWith(symSuffix)
-          ? existingLocalSym
-          : `ODIN-TEC-SYM_${scopePrefix}${slugToken(sym.name)}${symSuffix}`;
+        sym.symNuid ||
+        fileSymNuids?.[symIdx] ||
+        localSymMap?.get(sym.name) ||
+        buildStableSymbolNuid(file.relPath, sym.name, sym.kind, 0, rawScope);
       const seenTargets = new Set<string>();
       let seenUnresolved: Set<string> | null = null;
       const onUnresolvedCall = options.onUnresolvedCall;
@@ -3063,7 +3249,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         }
         if (tgtNuid === symNuid || seenTargets.has(tgtNuid)) continue;
         seenTargets.add(tgtNuid);
-        linkSeq += 1;
         const isCallSecret = sealedFile || sealedSymbolNuids.has(tgtNuid);
         const symGuards = sym.configGuards;
         const calleeGuards = sym.callConfigGuards?.[callee];
@@ -3078,11 +3263,12 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           }
           mergedGuards = Array.from(gSet).sort(compareCodeUnit);
         }
+        const relType = sym.kind === 'test' ? 'tests' : 'calls';
         emitLink({
-          id: `${linkPrefix}ast-call-${linkSeq}`,
+          id: buildStableLinkId(linkPrefix, 'call', symNuid, relType, tgtNuid),
           sourceNuid: symNuid,
           targetNuid: tgtNuid,
-          relationshipType: sym.kind === 'test' ? 'tests' : 'calls',
+          relationshipType: relType,
           direction: 'forward',
           axis: 'causal',
           weightMilli: 700,
@@ -3105,6 +3291,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   fileNuidByPath.clear();
   exportedSymbolsByName.clear();
   localSymbolNuidByFile.clear();
+  symNuidsByFileIdx.clear();
   sealedSymbolNuids.clear();
   } finally {
     sealedSymbolNuids.clear();
@@ -3171,7 +3358,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
   }
   configCandidates.sort(compareCodeUnit);
   let cfgIdx = 0;
-  for (const relPath of configCandidates) {
+  if (!skipConfigScan) for (const relPath of configCandidates) {
     if (isSealedFile(relPath) || isSecretConfigFile(relPath)) continue;
     const absFile = path.join(repoRoot, relPath);
     if (!isContainedInsideRoot(repoRootReal, absFile)) continue;
@@ -3260,6 +3447,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
     truncatedSymbolFilesCount,
     truncatedSeamFilesCount,
     ...(emptyScanHint ? { emptyScanHint } : {}),
+    ...(nuidMigrationMap ? { nuidMigrationMap } : {}),
     files,
     cards,
     links,
