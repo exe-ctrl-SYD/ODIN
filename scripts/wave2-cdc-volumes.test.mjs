@@ -2,7 +2,7 @@
 // @intent: Verify W2-01..W2-04: oversized single-file deterministic AST/newline splitting with :c${chunkIdx} chunkIds, SINGLE_FILE_SPLIT flag, boundary SHA-256 hashes, ROM_VERSION_CHUNKED=3 fail-closed reader, compareCodeUnit-sorted dual-budget CDC partitioning, O(2-volume) rebalance cascade cap, direct rawCExternCalls cap at 4096, multi-volume shelf routing < 60 MB single-volume peak, dual-locale byte parity, and MCP tools/list ceilings.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +33,7 @@ import {
 } from '../packages/mcp/dist/index.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cliPath = path.join(rootDir, 'scripts/odin-cli.mjs');
 const storePkgUrl = pathToFileURL(path.join(rootDir, 'packages/core-store-json/dist/index.js')).href;
 
 function makeTempDir(prefix) {
@@ -338,4 +339,124 @@ test('Wave2 #4: dual-locale LC_ALL=C vs tr_TR.UTF-8 byte parity for multi-volume
     fs.rmSync(outTr, { recursive: true, force: true });
     fs.rmSync(mcpData, { recursive: true, force: true });
   }
+});
+
+test('PR45-Fix Item 2: CLI exposes --enable-multi-volume, --volume-max-bytes, --volume-max-files (serial + parallel) and fails closed on invalid budgets', () => {
+  const repo = makeTempDir('odin-fix2-repo-');
+  const outSerial = makeTempDir('odin-fix2-ser-');
+  const outPar = makeTempDir('odin-fix2-par-');
+  try {
+    for (let i = 0; i < 6; i += 1) {
+      writeFile(
+        path.join(repo, `mv_sub/mod_${i}.c`),
+        `int mv_fn_${i}(int x) { return x + ${i}; }\n` + `/* ${'x'.repeat(240)} */\n`,
+      );
+    }
+    // Serial build with --enable-multi-volume and small --volume-max-bytes
+    const ser = spawnSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        cliPath,
+        'cartridge', 'build',
+        '--repo', repo,
+        '--id', 'mv_sub',
+        '--out-dir', outSerial,
+        '--include-roots', 'mv_sub',
+        '--enable-multi-volume',
+        '--volume-max-bytes', '512',
+        '--volume-max-files', '2',
+      ],
+      { cwd: rootDir, encoding: 'utf8' },
+    );
+    assert.equal(ser.status, 0, ser.stderr);
+    const smSer = loadCartridgeStackManifest(path.join(outSerial, 'mv_sub'));
+    assert.ok(smSer && smSer.volumeCount > 1, `expected volumeCount > 1, got ${smSer?.volumeCount}`);
+
+    // Parallel build-all --jobs 2 forwards all three flags
+    const par = spawnSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        cliPath,
+        'cartridge', 'build-all',
+        '--repo', repo,
+        '--out-dir', outPar,
+        '--subsystems', 'mv_sub',
+        '--jobs', '2',
+        '--enable-multi-volume',
+        '--volume-max-bytes', '512',
+        '--volume-max-files', '2',
+      ],
+      { cwd: rootDir, encoding: 'utf8' },
+    );
+    assert.equal(par.status, 0, par.stderr);
+    const smPar = loadCartridgeStackManifest(path.join(outPar, 'mv_sub'));
+    assert.equal(smPar.volumeCount, smSer.volumeCount);
+
+    // Invalid budget values fail closed with exit code 1
+    for (const badVal of ['0', '-5', 'abc']) {
+      const bad = spawnSync(
+        process.execPath,
+        [
+          '--max-old-space-size=96',
+          '--max-semi-space-size=2',
+          cliPath,
+          'cartridge', 'build',
+          '--repo', repo,
+          '--id', 'mv_sub',
+          '--out-dir', outSerial,
+          '--volume-max-bytes', badVal,
+        ],
+        { cwd: rootDir, encoding: 'utf8' },
+      );
+      assert.equal(bad.status, 1, `expected exit 1 for --volume-max-bytes ${badVal}`);
+      assert.equal(JSON.parse(bad.stderr).errorCode, 'INVALID_FLAG_VALUE');
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outSerial, { recursive: true, force: true });
+    fs.rmSync(outPar, { recursive: true, force: true });
+  }
+});
+
+test('PR45-Fix Item 3: splitOversizedSourceFile splits single oversized ASCII and multi-byte UTF-8 lines <= maxBytes without corruption', () => {
+  const asciiSrc = `const x = "${'a'.repeat(1200)}";\n`;
+  const asciiRes = splitOversizedSourceFile('gen/min.js', asciiSrc, {
+    shard: 'public',
+    targetBytes: 256,
+    maxBytes: 512,
+  });
+  assert.equal(asciiRes.split, true);
+  assert.ok(asciiRes.chunks.length >= 2);
+  const asciiBuf = Buffer.from(asciiSrc, 'utf8');
+  const asciiParts = [];
+  for (const ch of asciiRes.chunks) {
+    assert.ok(ch.endByte - ch.startByte <= 512, `chunk exceeded maxBytes: ${ch.endByte - ch.startByte}`);
+    assert.equal(ch.startLine, 1);
+    assert.equal(ch.endLine, 1);
+    asciiParts.push(asciiBuf.subarray(ch.startByte, ch.endByte));
+  }
+  assert.equal(Buffer.compare(Buffer.concat(asciiParts), asciiBuf), 0);
+
+  // Multi-byte UTF-8 (2B, 3B, and 4B emoji surrogate pairs)
+  const utf8Src = `const u = "${'é中🚀'.repeat(180)}";\n`;
+  const utf8Res = splitOversizedSourceFile('gen/utf8.js', utf8Src, {
+    shard: 'public',
+    targetBytes: 256,
+    maxBytes: 512,
+  });
+  assert.equal(utf8Res.split, true);
+  assert.ok(utf8Res.chunks.length >= 2);
+  const utf8Buf = Buffer.from(utf8Src, 'utf8');
+  const utf8Parts = [];
+  for (const ch of utf8Res.chunks) {
+    assert.ok(ch.endByte - ch.startByte <= 512, `utf8 chunk exceeded maxBytes: ${ch.endByte - ch.startByte}`);
+    const piece = utf8Buf.subarray(ch.startByte, ch.endByte);
+    assert.equal(piece.toString('utf8').includes('\uFFFD'), false, 'UTF-8 boundary split produced U+FFFD');
+    utf8Parts.push(piece);
+  }
+  assert.equal(Buffer.compare(Buffer.concat(utf8Parts), utf8Buf), 0);
 });

@@ -182,6 +182,7 @@ function parseFlags(argv) {
   let includeTests = false;
   let json = false;
 
+  const unknownFlags = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = argv[i + 1];
@@ -203,7 +204,15 @@ function parseFlags(argv) {
       includeTests = true;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg.startsWith('--')) {
+      unknownFlags.push(arg);
     }
+  }
+  if (unknownFlags.length > 0) {
+    console.error(
+      `Error: Unknown flag(s): ${unknownFlags.join(', ')}. Valid flags: --data-dir, --workspace, --fresh, --no-scripts, --include-tests, --json`,
+    );
+    process.exit(1);
   }
 
   return { dataDir: path.resolve(dataDir), workspaceId, fresh, noScripts, includeTests, json };

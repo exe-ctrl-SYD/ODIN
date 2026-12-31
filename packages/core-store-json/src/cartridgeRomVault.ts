@@ -172,6 +172,64 @@ export function splitOversizedSourceFile(
       }
     }
 
+    if (lineBytes > maxBytes) {
+      if (byteCursor > curStartByte) {
+        rawRanges.push({
+          startByte: curStartByte,
+          endByte: byteCursor,
+          startLine: curStartLine,
+          endLine: Math.max(curStartLine, lineNum - 1),
+          startChar: curStartChar,
+          endChar: charCursor,
+        });
+      }
+      // Split single oversized line on UTF-8 code-point boundaries (never splitting multi-byte chars or surrogate pairs).
+      let segStartChar = charCursor;
+      let segStartByte = byteCursor;
+      let segBytes = 0;
+      let pos = charCursor;
+      let posByte = byteCursor;
+      while (pos < lineEndChar) {
+        const cp = sourceText.codePointAt(pos)!;
+        const charStep = cp > 0xffff ? 2 : 1;
+        const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (segBytes > 0 && segBytes + cpBytes > maxBytes) {
+          rawRanges.push({
+            startByte: segStartByte,
+            endByte: posByte,
+            startLine: lineNum,
+            endLine: lineNum,
+            startChar: segStartChar,
+            endChar: pos,
+          });
+          segStartChar = pos;
+          segStartByte = posByte;
+          segBytes = 0;
+        }
+        segBytes += cpBytes;
+        pos += charStep;
+        posByte += cpBytes;
+      }
+      if (segBytes > 0) {
+        rawRanges.push({
+          startByte: segStartByte,
+          endByte: posByte,
+          startLine: lineNum,
+          endLine: lineNum,
+          startChar: segStartChar,
+          endChar: pos,
+        });
+      }
+      byteCursor += lineBytes;
+      charCursor = lineEndChar;
+      lineNum += 1;
+      curStartByte = byteCursor;
+      curStartChar = charCursor;
+      curStartLine = lineNum;
+      lastDeclBreak = null;
+      continue;
+    }
+
     const nextPendingBytes = byteCursor + lineBytes - curStartByte;
     if (nextPendingBytes > maxBytes && byteCursor > curStartByte) {
       const cut = lastDeclBreak ?? { byte: byteCursor, line: lineNum - 1, char: charCursor };
