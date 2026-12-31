@@ -53,11 +53,14 @@ export const CARTRIDGE_CALL_LINKS_GUILD_FILENAME = 'call-links.guild.jsonl';
 export const CARTRIDGE_CALL_LINKS_SECRET_FILENAME = 'call-links.secret.jsonl';
 export const CARTRIDGE_MERKLE_LIDS_DIR = 'lids';
 export const CARTRIDGE_L1_LID_RELPATH = 'lids/L1/cartridge-lid.json';
+export const CARTRIDGE_STACK_MANIFEST_FILENAME = 'stack-manifest.json';
+export const STACK_MANIFEST_VERSION = 1;
+export const SHELF_VERSION = 2;
 export const KERNEL_ROOT_LID_FILENAME = 'kernel-root-lid.json';
 export const CARTRIDGE_CATALOG_DELTA_FILENAME = 'catalog-delta.jsonl';
 export const SHELF_L0_INDEX_FILENAME = 'l0-routing.bin';
 export const SHELF_L0_MAGIC = 'ODL0IDX1';
-export const SHELF_L0_VERSION = 1;
+export const SHELF_L0_VERSION = 2;
 export const SHELF_L0_HEADER_BYTES = 32; // [8B magic][4B version][4B flags][8B metaOffset][8B metaLength]
 const DEFAULT_L0_BLOCK_TARGET_BYTES = 16_384;
 const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
@@ -105,6 +108,140 @@ export type ShelfL0AnswerLabel =
   | 'STALE'
   | 'UNINDEXED';
 
+export type CartridgeHonestyFlag =
+  | 'SINGLE_FILE_SPLIT'
+  | 'CHUNK_OVERFLOW'
+  | 'MISSING_ROOT'
+  | 'MAX_FILES_CAP'
+  | 'SYMBOLS_TRUNCATED'
+  | 'CONSUMED_KSYMS_TRUNCATED'
+  | 'SEAMS_TRUNCATED'
+  | 'TRUNCATED';
+
+export interface CartridgeStackVolumeEntry {
+  readonly volumeIndex: number;
+  readonly relDir: string;
+  readonly merkleLidSha256: string;
+  readonly publicLidSha256: string;
+  readonly fileCount: number;
+  readonly symbolCount: number;
+  readonly cardCount: number;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly flags: readonly CartridgeHonestyFlag[];
+}
+
+export interface CartridgeStackManifest {
+  readonly version: 1;
+  readonly shelfVersion: number;
+  readonly subsystemId: string;
+  readonly scope: string;
+  readonly volumeCount: number;
+  readonly stackLidSha256: string;
+  readonly publicStackLidSha256: string;
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly truncated: boolean;
+  readonly truncatedReason: string | null;
+  readonly flags: readonly CartridgeHonestyFlag[];
+  readonly volumes: readonly CartridgeStackVolumeEntry[];
+  readonly compatAdaptedFromV1?: boolean;
+}
+
+const KNOWN_HONESTY_FLAGS = new Set<string>([
+  'SINGLE_FILE_SPLIT',
+  'CHUNK_OVERFLOW',
+  'MISSING_ROOT',
+  'MAX_FILES_CAP',
+  'SYMBOLS_TRUNCATED',
+  'CONSUMED_KSYMS_TRUNCATED',
+  'SEAMS_TRUNCATED',
+  'TRUNCATED',
+]);
+
+function isIncompleteHonestyFlag(flag: CartridgeHonestyFlag): boolean {
+  return flag !== 'SINGLE_FILE_SPLIT' && flag !== 'MISSING_ROOT';
+}
+
+export function computeStackLidSha256(
+  subsystemId: string,
+  volumeHashes: readonly string[],
+): string {
+  const h = createHash('sha256');
+  h.update(`ODIN_STACK_LID_V1\0${subsystemId}\0${volumeHashes.length}`, 'utf8');
+  for (let i = 0; i < volumeHashes.length; i += 1) {
+    h.update(`\0${volumeHashes[i]}`, 'utf8');
+  }
+  return h.digest('hex');
+}
+
+export function validateCatalogShelfVersion(
+  shelfVersion: unknown,
+  sourcePath: string,
+): number {
+  if (shelfVersion === undefined) return 1; // PR #40 single-volume v1 compat
+  if (shelfVersion === 1 || shelfVersion === SHELF_VERSION) return shelfVersion;
+  throw new ShelfL0Error(
+    'L0_VERSION_MISMATCH',
+    sourcePath,
+    `Unsupported catalog shelfVersion ${String(shelfVersion)} (expected 1 or ${SHELF_VERSION})`,
+    'Rebuild the cartridge with `odin-cli cartridge build` or `odin-cli cartridge build-all`.',
+  );
+}
+
+function collectCartridgeHonestyFlags(input: {
+  readonly indexStatus?: ShelfL0IndexStatus;
+  readonly truncatedByCap?: boolean;
+  readonly symbolsTruncated?: boolean;
+  readonly consumedKsymsTruncated?: boolean;
+  readonly seamsTruncated?: boolean;
+  readonly flags?: readonly string[];
+  readonly files?: readonly { readonly flags?: readonly string[] }[];
+}): CartridgeHonestyFlag[] {
+  const set = new Set<CartridgeHonestyFlag>();
+  if (Array.isArray(input.flags)) {
+    for (const f of input.flags) {
+      if (KNOWN_HONESTY_FLAGS.has(f)) set.add(f as CartridgeHonestyFlag);
+    }
+  }
+  if (Array.isArray(input.files)) {
+    for (let i = 0; i < input.files.length; i += 1) {
+      const fList = input.files[i]?.flags;
+      if (!Array.isArray(fList)) continue;
+      for (const f of fList) {
+        if (KNOWN_HONESTY_FLAGS.has(f)) set.add(f as CartridgeHonestyFlag);
+      }
+    }
+  }
+  if (input.truncatedByCap) set.add('MAX_FILES_CAP');
+  if (input.symbolsTruncated) set.add('SYMBOLS_TRUNCATED');
+  if (input.consumedKsymsTruncated) set.add('CONSUMED_KSYMS_TRUNCATED');
+  if (input.seamsTruncated) set.add('SEAMS_TRUNCATED');
+  const hasIncomplete = Array.from(set).some(isIncompleteHonestyFlag);
+  if (input.indexStatus === 'TRUNCATED' && !hasIncomplete) {
+    set.add('TRUNCATED');
+  }
+  return Array.from(set).sort(compareCodeUnit);
+}
+
+function computeHonestyRollup(
+  flags: readonly CartridgeHonestyFlag[],
+  indexStatus?: ShelfL0IndexStatus,
+): {
+  readonly indexStatus: ShelfL0IndexStatus;
+  readonly truncated: boolean;
+  readonly truncatedReason: string | null;
+} {
+  const incomplete = flags.filter(isIncompleteHonestyFlag);
+  const truncated = incomplete.length > 0 || indexStatus === 'TRUNCATED';
+  const nextStatus: ShelfL0IndexStatus = truncated
+    ? 'TRUNCATED'
+    : indexStatus === 'UNINDEXED'
+      ? 'UNINDEXED'
+      : 'INDEXED';
+  const truncatedReason =
+    incomplete.length > 0 ? incomplete.join(',') : truncated ? 'TRUNCATED' : null;
+  return { indexStatus: nextStatus, truncated, truncatedReason };
+}
+
 export interface SubsystemCartridgeFileEntry {
   readonly filePath: string;
   readonly nuid: string;
@@ -115,6 +252,8 @@ export interface SubsystemCartridgeFileEntry {
   readonly seamsTruncated?: boolean;
   readonly seamsKept?: number;
   readonly seamsSeen?: number;
+  readonly flags?: readonly CartridgeHonestyFlag[];
+  readonly chunkCount?: number;
 }
 
 export interface SubsystemCartridgeSymbolEntry {
@@ -162,6 +301,11 @@ export interface SubsystemCartridgeCatalog {
   readonly seamsSeen?: number;
   readonly indexerVersion?: number;
   readonly merkleLidSha256?: string;
+  readonly shelfVersion?: number;
+  readonly volumeCount?: number;
+  readonly volumeIndex?: number;
+  readonly stackLidSha256?: string;
+  readonly flags?: readonly CartridgeHonestyFlag[];
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -214,6 +358,11 @@ export interface SubsystemCartridgeBuildReport {
   readonly seamsSeen: number;
   readonly indexerVersion?: number;
   readonly merkleLidSha256?: string;
+  readonly shelfVersion?: number;
+  readonly volumeCount?: number;
+  readonly volumeIndex?: number;
+  readonly stackLidSha256?: string;
+  readonly flags?: readonly CartridgeHonestyFlag[];
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -329,7 +478,11 @@ export interface SubsystemCartridgeSummary {
   readonly indexStatus?: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
   readonly truncated: boolean;
   readonly truncatedReason: string | null;
-  readonly flags: readonly string[];
+  readonly flags: readonly CartridgeHonestyFlag[];
+  readonly shelfVersion?: number;
+  readonly volumeCount?: number;
+  readonly volumeIndex?: number;
+  readonly stackLidSha256?: string;
   readonly truncatedByCap?: boolean;
   readonly symbolsTruncated?: boolean;
   readonly consumedKsymsTruncated?: boolean;
@@ -436,6 +589,11 @@ export interface SubsystemCartridgeLidHeader {
   readonly seamsSeen: number;
   readonly indexerVersion?: number;
   readonly merkleLidSha256?: string;
+  readonly shelfVersion?: number;
+  readonly volumeCount?: number;
+  readonly volumeIndex?: number;
+  readonly stackLidSha256?: string;
+  readonly flags?: readonly CartridgeHonestyFlag[];
 }
 
 export interface CartridgeMerkleSymbolSummary {
@@ -976,8 +1134,30 @@ export function loadSubsystemCartridgeCatalog(romDir: string): SubsystemCartridg
     if (!parsed || parsed.version !== 1 || typeof parsed.subsystemId !== 'string') {
       return null;
     }
+    const validShelfVer = validateCatalogShelfVersion(parsed.shelfVersion, catalogPath);
+    const normalizeCatalogEnvelope = (cat: SubsystemCartridgeCatalog): SubsystemCartridgeCatalog => {
+      const effectiveMerkle = cat.merkleLidSha256 ?? '';
+      const flags = collectCartridgeHonestyFlags(cat);
+      return {
+        ...cat,
+        shelfVersion: validShelfVer,
+        volumeCount:
+          typeof cat.volumeCount === 'number' && Number.isFinite(cat.volumeCount) && cat.volumeCount >= 1
+            ? Math.trunc(cat.volumeCount)
+            : 1,
+        volumeIndex:
+          typeof cat.volumeIndex === 'number' && Number.isFinite(cat.volumeIndex) && cat.volumeIndex >= 0
+            ? Math.trunc(cat.volumeIndex)
+            : 0,
+        stackLidSha256:
+          typeof cat.stackLidSha256 === 'string' && cat.stackLidSha256
+            ? cat.stackLidSha256
+            : computeStackLidSha256(cat.subsystemId, [effectiveMerkle || cat.subsystemId]),
+        ...(flags.length > 0 || cat.flags !== undefined ? { flags } : {}),
+      };
+    };
     const deltaPath = path.join(resolvedRomDir, CARTRIDGE_CATALOG_DELTA_FILENAME);
-    if (!fs.existsSync(deltaPath)) return parsed;
+    if (!fs.existsSync(deltaPath)) return normalizeCatalogEnvelope(parsed);
 
     const filesByPath = new Map<string, SubsystemCartridgeFileEntry>();
     for (const f of parsed.files) {
@@ -1044,17 +1224,101 @@ export function loadSubsystemCartridgeCatalog(romDir: string): SubsystemCartridg
       );
       symbolCount += list.length;
     }
-    return {
+    return normalizeCatalogEnvelope({
       ...parsed,
       fileCount: files.length,
       symbolCount,
       files,
       symbols: symbolsMut,
       ...(merkleLidSha256 ? { merkleLidSha256 } : {}),
-    };
-  } catch {
+    });
+  } catch (err) {
+    if (err instanceof ShelfL0Error) throw err;
     return null;
   }
+}
+
+/**
+ * Loads `stack-manifest.json` for a cartridge stack, failing closed on corrupt JSON
+ * or incompatible `shelfVersion`. If absent (PR #40 single-volume v1 cartridge),
+ * synthesizes a 1-volume compatibility envelope without mutating disk.
+ */
+export function loadCartridgeStackManifest(romDir: string): CartridgeStackManifest | null {
+  const resolvedRomDir = path.resolve(romDir);
+  const manifestPath = path.join(resolvedRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+  if (fs.existsSync(manifestPath)) {
+    let parsed: CartridgeStackManifest;
+    try {
+      parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as CartridgeStackManifest;
+    } catch (err) {
+      throw new ShelfL0Error(
+        'L0_CORRUPT',
+        manifestPath,
+        `Malformed stack-manifest.json: ${err instanceof Error ? err.message : String(err)}`,
+        'Rebuild the cartridge with `odin-cli cartridge build` or `odin-cli cartridge build-all`.',
+      );
+    }
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.subsystemId !== 'string' ||
+      !Array.isArray(parsed.volumes)
+    ) {
+      throw new ShelfL0Error(
+        'L0_CORRUPT',
+        manifestPath,
+        'Malformed stack-manifest.json structure',
+        'Rebuild the cartridge with `odin-cli cartridge build` or `odin-cli cartridge build-all`.',
+      );
+    }
+    if (parsed.version !== STACK_MANIFEST_VERSION || parsed.shelfVersion !== SHELF_VERSION) {
+      throw new ShelfL0Error(
+        'L0_VERSION_MISMATCH',
+        manifestPath,
+        `Unsupported stack manifest version=${String(parsed.version)} shelfVersion=${String(parsed.shelfVersion)} (expected version=${STACK_MANIFEST_VERSION}, shelfVersion=${SHELF_VERSION})`,
+        'Rebuild the cartridge with `odin-cli cartridge build` or `odin-cli cartridge build-all`.',
+      );
+    }
+    return parsed;
+  }
+
+  // PR #40 single-volume compatibility adapter (no stack-manifest.json on disk).
+  const cat = loadSubsystemCartridgeCatalog(resolvedRomDir);
+  if (!cat) return null;
+  const l1 = loadCartridgeMerkleLid(resolvedRomDir);
+  const publicLid = l1?.publicLidSha256 ?? cat.merkleLidSha256 ?? '';
+  const creatorLid = l1?.lidSha256 ?? publicLid;
+  const flags = collectCartridgeHonestyFlags(cat);
+  const rollup = computeHonestyRollup(flags, cat.indexStatus);
+  const publicStackLidSha256 = computeStackLidSha256(cat.subsystemId, [publicLid || cat.subsystemId]);
+  const stackLidSha256 = computeStackLidSha256(cat.subsystemId, [creatorLid || cat.subsystemId]);
+  return {
+    version: STACK_MANIFEST_VERSION,
+    shelfVersion: cat.shelfVersion ?? 1,
+    subsystemId: cat.subsystemId,
+    scope: cat.scope,
+    volumeCount: 1,
+    stackLidSha256,
+    publicStackLidSha256,
+    indexStatus: rollup.indexStatus,
+    truncated: rollup.truncated,
+    truncatedReason: rollup.truncatedReason,
+    flags,
+    volumes: [
+      {
+        volumeIndex: 0,
+        relDir: '.',
+        merkleLidSha256: creatorLid,
+        publicLidSha256: publicLid,
+        fileCount: cat.fileCount,
+        symbolCount: cat.symbolCount,
+        cardCount: cat.cardCount,
+        indexStatus: rollup.indexStatus,
+        flags,
+      },
+    ],
+    compatAdaptedFromV1: true,
+  };
 }
 
 /**
@@ -1329,6 +1593,7 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
     if (headerObj.version !== 1 || typeof headerObj.subsystemId !== 'string') {
       return null;
     }
+    const validShelfVer = validateCatalogShelfVersion(headerObj.shelfVersion, catalogPath);
 
     const rawShardCounts = (headerObj.shardCounts ?? {}) as Record<string, unknown>;
     const rawShardBytes = (headerObj.shardBytes ?? {}) as Record<string, unknown>;
@@ -1407,8 +1672,29 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       ...(typeof headerObj.merkleLidSha256 === 'string'
         ? { merkleLidSha256: headerObj.merkleLidSha256 }
         : {}),
+      shelfVersion: validShelfVer,
+      volumeCount:
+        typeof headerObj.volumeCount === 'number' && Number.isFinite(headerObj.volumeCount) && headerObj.volumeCount >= 1
+          ? Math.trunc(headerObj.volumeCount)
+          : 1,
+      volumeIndex:
+        typeof headerObj.volumeIndex === 'number' && Number.isFinite(headerObj.volumeIndex) && headerObj.volumeIndex >= 0
+          ? Math.trunc(headerObj.volumeIndex)
+          : 0,
+      stackLidSha256:
+        typeof headerObj.stackLidSha256 === 'string' && headerObj.stackLidSha256
+          ? headerObj.stackLidSha256
+          : computeStackLidSha256(headerObj.subsystemId, [
+              typeof headerObj.merkleLidSha256 === 'string' && headerObj.merkleLidSha256
+                ? headerObj.merkleLidSha256
+                : headerObj.subsystemId,
+            ]),
+      ...(Array.isArray(headerObj.flags)
+        ? { flags: collectCartridgeHonestyFlags({ indexStatus, truncatedByCap: headerObj.truncatedByCap === true, symbolsTruncated, consumedKsymsTruncated, seamsTruncated, flags: strArr(headerObj.flags) }) }
+        : {}),
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof ShelfL0Error) throw err;
     return null;
   } finally {
     if (fd >= 0) {
@@ -2190,10 +2476,23 @@ export function compileSubsystemCartridge(
     const seamsTruncated = truncatedSeamFilesCount > 0 || vorTruncatedSeamFilesCount > 0;
     const seamsKept = nonSealedSeamsKept;
     const seamsSeen = nonSealedSeamsSeen;
-    const indexStatus: 'INDEXED' | 'TRUNCATED' =
+    const initialIndexStatus: 'INDEXED' | 'TRUNCATED' =
       symbolsTruncated || consumedKsymsTruncated || seamsTruncated || vorTruncatedByCap
         ? 'TRUNCATED'
         : 'INDEXED';
+    const honestyFlags = collectCartridgeHonestyFlags({
+      indexStatus: initialIndexStatus,
+      truncatedByCap: vorTruncatedByCap,
+      symbolsTruncated,
+      consumedKsymsTruncated,
+      seamsTruncated,
+      files,
+    });
+    const honestyRollup = computeHonestyRollup(honestyFlags, initialIndexStatus);
+    const indexStatus: 'INDEXED' | 'TRUNCATED' =
+      honestyRollup.indexStatus === 'TRUNCATED' ? 'TRUNCATED' : 'INDEXED';
+    const stackLidSha256 = computeStackLidSha256(subsystemId, [l1MerkleLid.lidSha256]);
+    const publicStackLidSha256 = computeStackLidSha256(subsystemId, [l1MerkleLid.publicLidSha256]);
 
     const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
     {
@@ -2234,9 +2533,41 @@ export function compileSubsystemCartridge(
         seamsSeen,
         indexerVersion: effectiveIndexerVersion,
         merkleLidSha256: l1MerkleLid.publicLidSha256,
+        shelfVersion: SHELF_VERSION,
+        volumeCount: 1,
+        volumeIndex: 0,
+        stackLidSha256: publicStackLidSha256,
+        flags: honestyFlags,
       };
       writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
     }
+    const stackManifest: CartridgeStackManifest = {
+      version: STACK_MANIFEST_VERSION,
+      shelfVersion: SHELF_VERSION,
+      subsystemId,
+      scope,
+      volumeCount: 1,
+      stackLidSha256,
+      publicStackLidSha256,
+      indexStatus,
+      truncated: honestyRollup.truncated,
+      truncatedReason: honestyRollup.truncatedReason,
+      flags: honestyFlags,
+      volumes: [
+        {
+          volumeIndex: 0,
+          relDir: '.',
+          merkleLidSha256: l1MerkleLid.lidSha256,
+          publicLidSha256: l1MerkleLid.publicLidSha256,
+          fileCount: catalogFileCount,
+          symbolCount: vorSymbolCount,
+          cardCount,
+          indexStatus,
+          flags: honestyFlags,
+        },
+      ],
+    };
+    writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME), stackManifest);
     callLinksPubWriter.commit();
     if (callLinksSecCount > 0) {
       callLinksSecWriter.commit();
@@ -2290,6 +2621,11 @@ export function compileSubsystemCartridge(
       seamsSeen,
       indexerVersion: effectiveIndexerVersion,
       merkleLidSha256: l1MerkleLid.publicLidSha256,
+      shelfVersion: SHELF_VERSION,
+      volumeCount: 1,
+      volumeIndex: 0,
+      stackLidSha256: publicStackLidSha256,
+      flags: honestyFlags,
     };
     } finally {
       if (!callLinksCommitted) {
@@ -2821,6 +3157,28 @@ export function runNottCartridgeIncrementalRebuild(
     );
     bytesWritten += writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_L1_LID_RELPATH), nextL1);
 
+    const prevManifestPath = path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+    if (fs.existsSync(prevManifestPath)) {
+      const prevManifest = loadCartridgeStackManifest(romDir);
+      if (prevManifest && prevManifest.volumeCount === 1 && prevManifest.volumes.length === 1) {
+        const nextPublicStackLid = computeStackLidSha256(subsystemId, [nextL1.publicLidSha256]);
+        const nextCreatorStackLid = computeStackLidSha256(subsystemId, [nextL1.lidSha256]);
+        const updatedManifest: CartridgeStackManifest = {
+          ...prevManifest,
+          stackLidSha256: nextCreatorStackLid,
+          publicStackLidSha256: nextPublicStackLid,
+          volumes: [
+            {
+              ...prevManifest.volumes[0],
+              merkleLidSha256: nextL1.lidSha256,
+              publicLidSha256: nextL1.publicLidSha256,
+            },
+          ],
+        };
+        bytesWritten += writeJsonCompactAtomic(prevManifestPath, updatedManifest);
+      }
+    }
+
     // 5. Rewrite touched shards' compact v2 chunk directory pointer files.
     for (const shard of touchedShards) {
       const dirWritten = writeShardChunkDirectory(
@@ -2890,12 +3248,16 @@ export interface ShelfL0CartridgeMeta {
   readonly truncatedSymbolFilesCount: number;
   readonly catalogSize: number;
   readonly merkleLidSha256?: string;
+  readonly volumeCount: number;
+  readonly stackLidSha256?: string;
+  readonly flags?: readonly CartridgeHonestyFlag[];
 }
 
 export type ShelfL0FenceEntry = readonly [firstKey: string, offset: number, byteLen: number];
 
 export interface ShelfL0Meta {
-  readonly version: 1;
+  readonly version: number;
+  readonly shelfVersion: number;
   readonly blockTargetBytes: number;
   readonly fingerprint: string;
   readonly cartridges: readonly ShelfL0CartridgeMeta[];
@@ -3315,6 +3677,17 @@ export function buildShelfL0Index(
       const cat = loadSubsystemCartridgeCatalog(disc.romDir);
       if (!cat) continue;
       const subIdx = cartridges.length;
+      const stackManifest = loadCartridgeStackManifest(disc.romDir);
+      const flags = collectCartridgeHonestyFlags({
+        indexStatus: cat.indexStatus,
+        truncatedByCap: cat.truncatedByCap,
+        symbolsTruncated: Boolean(cat.symbolsTruncated),
+        consumedKsymsTruncated: Boolean(cat.consumedKsymsTruncated),
+        seamsTruncated: Boolean(cat.seamsTruncated),
+        flags: stackManifest?.flags ?? cat.flags,
+        files: cat.files,
+      });
+      const rollup = computeHonestyRollup(flags, cat.indexStatus);
       const symbolsTruncated = Boolean(cat.symbolsTruncated);
       const consumedKsymsTruncated = Boolean(cat.consumedKsymsTruncated);
       const truncatedSymbolFilesCount =
@@ -3324,11 +3697,16 @@ export function buildShelfL0Index(
       const indexStatus: ShelfL0IndexStatus =
         cat.indexStatus === 'UNINDEXED'
           ? 'UNINDEXED'
-          : cat.indexStatus === 'TRUNCATED' || symbolsTruncated || consumedKsymsTruncated
+          : rollup.truncated || symbolsTruncated || consumedKsymsTruncated
             ? 'TRUNCATED'
             : 'INDEXED';
       const merkleLidSha256 =
         cat.merkleLidSha256 ?? loadCartridgeMerkleLid(disc.romDir)?.publicLidSha256;
+      const volumeCount = stackManifest?.volumeCount ?? cat.volumeCount ?? 1;
+      const stackLidSha256 =
+        stackManifest?.publicStackLidSha256 ??
+        cat.stackLidSha256 ??
+        computeStackLidSha256(cat.subsystemId, [merkleLidSha256 ?? cat.subsystemId]);
 
       sumCatalogFileCount += cat.fileCount;
       cartridges.push({
@@ -3343,6 +3721,9 @@ export function buildShelfL0Index(
         truncatedSymbolFilesCount,
         catalogSize: disc.catalogSize,
         ...(merkleLidSha256 ? { merkleLidSha256 } : {}),
+        volumeCount,
+        stackLidSha256,
+        ...(flags.length > 0 ? { flags } : {}),
       });
 
       const symKeys = Object.keys(cat.symbols);
@@ -3486,12 +3867,13 @@ export function buildShelfL0Index(
 
     const fpHash = createHash('sha256');
     for (const c of cartridges) {
-      fpHash.update(`${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\0${c.merkleLidSha256 ?? ''}\n`);
+      fpHash.update(`${SHELF_VERSION}\0${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\0${c.volumeCount}\0${c.merkleLidSha256 ?? ''}\0${c.stackLidSha256 ?? ''}\n`);
     }
     const fingerprint = fpHash.digest('hex');
 
     const meta: ShelfL0Meta = {
       version: SHELF_L0_VERSION,
+      shelfVersion: SHELF_VERSION,
       blockTargetBytes,
       fingerprint,
       cartridges,
@@ -3683,6 +4065,14 @@ class ShelfL0IndexReader {
           'L0_VERSION_MISMATCH',
           this.indexPath,
           `Unsupported L0 metadata version ${String(parsed.version)} (expected ${SHELF_L0_VERSION})`,
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
+      }
+      if (parsed.shelfVersion !== SHELF_VERSION) {
+        throw new ShelfL0Error(
+          'L0_VERSION_MISMATCH',
+          this.indexPath,
+          `Unsupported L0 shelfVersion ${String(parsed.shelfVersion)} (expected ${SHELF_VERSION})`,
           'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
         );
       }
@@ -3945,6 +4335,7 @@ export class SubsystemCartridgeShelf {
   }
 
   private isL0IndexFresh(meta: ShelfL0Meta, l0MtimeMs: number): boolean {
+    if (meta.shelfVersion !== SHELF_VERSION) return false;
     const discovered = discoverCartridgeDirs(this.cartridgesDir);
     if (discovered.length !== meta.cartridges.length) return false;
     for (let i = 0; i < discovered.length; i += 1) {
@@ -3958,6 +4349,13 @@ export class SubsystemCartridgeShelf {
         try {
           if (fs.statSync(deltaPath).mtimeMs > l0MtimeMs) return false;
         } catch {
+          return false;
+        }
+      }
+      const stackManifestPath = path.join(d.romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      if (fs.existsSync(stackManifestPath)) {
+        const sm = loadCartridgeStackManifest(d.romDir);
+        if (!sm || (m.stackLidSha256 && sm.publicStackLidSha256 !== m.stackLidSha256)) {
           return false;
         }
       }
@@ -4105,18 +4503,22 @@ export class SubsystemCartridgeShelf {
     const mountedSet = new Set(this.console.listCartridgeIds());
     const out: SubsystemCartridgeSummary[] = [];
     this.forEachCatalog((cat) => {
-      const flags: string[] = [];
-      if (cat.truncatedByCap) flags.push('MAX_FILES_CAP');
-      if (cat.symbolsTruncated) flags.push('SYMBOLS_TRUNCATED');
-      if (cat.consumedKsymsTruncated) flags.push('CONSUMED_KSYMS_TRUNCATED');
-      if (cat.seamsTruncated) flags.push('SEAMS_TRUNCATED');
-      if (cat.indexStatus === 'TRUNCATED' && flags.length === 0) flags.push('TRUNCATED');
-      const truncated = flags.length > 0 || cat.indexStatus === 'TRUNCATED';
-      const truncatedReason = flags.length > 0 ? flags.join(',') : null;
+      const romDir = path.join(this.cartridgesDir, cat.subsystemId);
+      const stackManifest = loadCartridgeStackManifest(romDir);
+      const flags = collectCartridgeHonestyFlags({
+        indexStatus: cat.indexStatus,
+        truncatedByCap: cat.truncatedByCap,
+        symbolsTruncated: cat.symbolsTruncated,
+        consumedKsymsTruncated: cat.consumedKsymsTruncated,
+        seamsTruncated: cat.seamsTruncated,
+        flags: stackManifest?.flags ?? cat.flags,
+        files: cat.files,
+      });
+      const rollup = computeHonestyRollup(flags, cat.indexStatus);
       out.push({
         subsystemId: cat.subsystemId,
         scope: cat.scope,
-        romDir: path.join(this.cartridgesDir, cat.subsystemId),
+        romDir,
         mounted: mountedSet.has(cat.subsystemId),
         fileCount: cat.fileCount,
         symbolCount: cat.symbolCount,
@@ -4125,10 +4527,17 @@ export class SubsystemCartridgeShelf {
         exportedKsymsCount: cat.exportedKsyms.length,
         kconfigCount: cat.kconfigSymbols.length,
         syscallsCount: cat.syscalls.length,
-        ...(cat.indexStatus ? { indexStatus: cat.indexStatus } : {}),
-        truncated,
-        truncatedReason,
+        indexStatus: rollup.indexStatus,
+        truncated: rollup.truncated,
+        truncatedReason: rollup.truncatedReason,
         flags,
+        shelfVersion: stackManifest?.shelfVersion ?? cat.shelfVersion ?? 1,
+        volumeCount: stackManifest?.volumeCount ?? cat.volumeCount ?? 1,
+        volumeIndex: 0,
+        stackLidSha256:
+          stackManifest?.publicStackLidSha256 ??
+          cat.stackLidSha256 ??
+          computeStackLidSha256(cat.subsystemId, [cat.merkleLidSha256 ?? cat.subsystemId]),
         ...(cat.truncatedByCap !== undefined ? { truncatedByCap: cat.truncatedByCap } : {}),
         ...(cat.symbolsTruncated !== undefined ? { symbolsTruncated: cat.symbolsTruncated } : {}),
         ...(cat.consumedKsymsTruncated !== undefined
