@@ -420,3 +420,30 @@ test('Wave0 #5 (W0-10, W0-12): CLI decoupling, root-level source discovery, dual
     fs.rmSync(mcpData, { recursive: true, force: true });
   }
 });
+
+test('PR45-Fix Item 7: CLI rejects invalid --subsystem IDs, index-self-vault rejects unknown flags, and usage includes compact', () => {
+  const shelfDir = makeTempDir('odin-fix7-shelf-');
+  const selfVaultScript = path.join(rootDir, 'scripts/index-self-vault.mjs');
+  try {
+    // 1. Invalid --subsystem fails closed with INVALID_SUBSYSTEM_ID
+    const badSub = runCliRaw(['cartridge', 'query', '--dir', shelfDir, '--subsystem', '../evil', '--symbol', 'foo']);
+    assert.equal(badSub.status, 1, `expected exit 1, got ${badSub.status}`);
+    assert.equal(JSON.parse(badSub.stderr).errorCode, 'INVALID_SUBSYSTEM_ID');
+
+    // 2. index-self-vault rejects unknown --vault flag without falling back to data/
+    const badVault = spawnSync(
+      process.execPath,
+      ['--max-old-space-size=96', '--max-semi-space-size=2', selfVaultScript, '--vault', path.join(shelfDir, 'nonexistent')],
+      { cwd: rootDir, encoding: 'utf8' },
+    );
+    assert.equal(badVault.status, 1, `expected exit 1, got ${badVault.status}`);
+    assert.ok(badVault.stderr.includes('--vault'), `expected error naming --vault, got: ${badVault.stderr}`);
+
+    // 3. cartridge list without --dir prints usage containing compact
+    const usage = runCliRaw(['cartridge', 'list']);
+    assert.equal(usage.status, 1);
+    assert.ok(usage.stderr.includes('compact'), `expected usage to include compact, got: ${usage.stderr}`);
+  } finally {
+    fs.rmSync(shelfDir, { recursive: true, force: true });
+  }
+});

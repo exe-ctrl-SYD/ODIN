@@ -53,6 +53,47 @@ function parseMaxFilesFlag(raw, fallback) {
   return Math.trunc(n);
 }
 
+function parsePositiveIntFlagStrict(flagName, raw) {
+  if (raw === undefined) return undefined;
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (!text || !Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_FLAG_VALUE',
+      error: `Invalid --${flagName} value "${String(raw)}". Expected a positive integer.`,
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function parseVolumeBudgetFlags(flags) {
+  const enableMultiVolume = flags['enable-multi-volume'] === '1';
+  const maxBytesParsed = parsePositiveIntFlagStrict('volume-max-bytes', flags['volume-max-bytes']);
+  if (maxBytesParsed && !maxBytesParsed.ok) return maxBytesParsed;
+  const maxFilesParsed = parsePositiveIntFlagStrict('volume-max-files', flags['volume-max-files']);
+  if (maxFilesParsed && !maxFilesParsed.ok) return maxFilesParsed;
+  const hasBudget = Boolean(maxBytesParsed || maxFilesParsed);
+  const volumeBudget = hasBudget
+    ? {
+        ...(maxBytesParsed ? { maxVolumeBytes: maxBytesParsed.value } : {}),
+        ...(maxFilesParsed ? { maxFilesPerVolume: maxFilesParsed.value } : {}),
+      }
+    : undefined;
+  return {
+    ok: true,
+    enableMultiVolume: enableMultiVolume || hasBudget,
+    volumeBudget,
+    maxVolumeBytes: maxBytesParsed?.value,
+    maxFilesPerVolume: maxFilesParsed?.value,
+  };
+}
+
+function isValidCliSubsystemId(rawId) {
+  const id = String(rawId ?? '').trim();
+  return Boolean(id && id !== '.' && id !== '..' && !id.includes('..') && /^[A-Za-z0-9._-]+$/.test(id));
+}
+
 function validateManifestSpecs(repoRoot, rawList, allowMissing) {
   const specs = [];
   for (const item of rawList) {
@@ -560,6 +601,12 @@ async function main() {
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
       const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const volOpts = parseVolumeBudgetFlags(flags);
+      if (!volOpts.ok) {
+        console.error(JSON.stringify(volOpts, null, 2));
+        process.exitCode = 1;
+        return;
+      }
       const report = compileSubsystemCartridge({
         repoRoot: resolvedRepo,
         subsystemId: String(subsystemId),
@@ -570,6 +617,8 @@ async function main() {
         ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
         ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
         ...(maxFiles !== undefined ? { maxFiles } : {}),
+        ...(volOpts.enableMultiVolume ? { enableMultiVolume: true } : {}),
+        ...(volOpts.volumeBudget ? { volumeBudget: volOpts.volumeBudget } : {}),
         ...(typeof flags.scope === 'string' && flags.scope.trim() ? { scope: normalizeRepoScope(flags.scope.trim()) } : {}),
         ...(typeof flags.box === 'string' && flags.box.trim() ? { serviceBox: normalizeRepoScope(flags.box.trim()) } : {}),
       });
@@ -604,6 +653,12 @@ async function main() {
         ? String(flags['include-paths']).split(',').map((s) => s.trim()).filter(Boolean)
         : undefined;
       const maxFiles = parseMaxFilesFlag(flags['max-files'], undefined);
+      const volOpts = parseVolumeBudgetFlags(flags);
+      if (!volOpts.ok) {
+        console.error(JSON.stringify(volOpts, null, 2));
+        process.exitCode = 1;
+        return;
+      }
       const allowMissing = flags['allow-missing'] === '1';
       const explicitIds = flags.subsystems
         ? String(flags.subsystems).split(',').map((s) => s.trim()).filter(Boolean)
@@ -650,6 +705,8 @@ async function main() {
               ...(flags['follow-includes'] === '1' ? { followIncludes: true } : {}),
               ...(includeSearchPaths && includeSearchPaths.length > 0 ? { includeSearchPaths } : {}),
               ...(spec.maxFiles !== undefined ? { maxFiles: spec.maxFiles } : maxFiles !== undefined ? { maxFiles } : {}),
+              ...(volOpts.enableMultiVolume ? { enableMultiVolume: true } : {}),
+              ...(volOpts.volumeBudget ? { volumeBudget: volOpts.volumeBudget } : {}),
               ...(spec.scope ? { scope: spec.scope } : {}),
               ...(spec.serviceBox ? { serviceBox: spec.serviceBox } : {}),
             });
@@ -682,6 +739,13 @@ async function main() {
         const effMaxFiles = spec.maxFiles !== undefined ? spec.maxFiles : maxFiles;
         if (effMaxFiles !== undefined) {
           workerArgs.push('--max-files', String(effMaxFiles));
+        }
+        if (volOpts.enableMultiVolume) workerArgs.push('--enable-multi-volume');
+        if (volOpts.maxVolumeBytes !== undefined) {
+          workerArgs.push('--volume-max-bytes', String(volOpts.maxVolumeBytes));
+        }
+        if (volOpts.maxFilesPerVolume !== undefined) {
+          workerArgs.push('--volume-max-files', String(volOpts.maxFilesPerVolume));
         }
         if (spec.scope) workerArgs.push('--scope', spec.scope);
         if (spec.serviceBox) workerArgs.push('--box', spec.serviceBox);
@@ -884,7 +948,7 @@ async function main() {
 
     const dirArg = flags.dir ?? flags['out-dir'];
     if (!dirArg) {
-      console.error('Usage: odin-cli cartridge <build|build-all|build-index|rebuild|reroll|list|query|boundaries> --dir <dir> [...]');
+      console.error('Usage: odin-cli cartridge <build|build-all|build-index|rebuild|reroll|compact|list|query|boundaries> --dir <dir> [...]');
       process.exitCode = 1;
       return;
     }
@@ -1030,6 +1094,25 @@ async function main() {
         const subsystemIds = rawSubFilter
           ? String(rawSubFilter).split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
+        if (subsystemIds) {
+          for (const sid of subsystemIds) {
+            if (!isValidCliSubsystemId(sid)) {
+              console.error(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    errorCode: 'INVALID_SUBSYSTEM_ID',
+                    error: `Invalid subsystem cartridge id: "${sid}"`,
+                  },
+                  null,
+                  2,
+                ),
+              );
+              process.exitCode = 1;
+              return;
+            }
+          }
+        }
         const maxPrefixHitsRaw = flags['max-prefix-hits'] ?? flags['max-hits'];
         const maxBlocksRaw = flags['max-blocks-scanned'] ?? flags['max-blocks'];
         const qOpts = {

@@ -4033,7 +4033,7 @@ function importSpecMatchesHeader(spec: string, headerRelPath: string): boolean {
   const hdrBase = normHdr.includes('/') ? normHdr.slice(normHdr.lastIndexOf('/') + 1) : normHdr;
   if (specBase === hdrBase) {
     const clean = normSpec.replace(/^(?:\.\.\/)+/, '');
-    if (normHdr.endsWith(clean)) return true;
+    if (normHdr === clean || normHdr.endsWith(`/${clean}`)) return true;
   }
   return false;
 }
@@ -8587,6 +8587,7 @@ export class SubsystemCartridgeShelf {
     };
     let mainBusPromotedCount = 0;
     let mainBusDemotedCount = 0;
+    const seenPrevMainBus = new Set<string>();
 
     const uniqueSymbolsScanned = kwayMerge<SymHeapNode>(
       symSeeds,
@@ -8606,33 +8607,61 @@ export class SubsystemCartridgeShelf {
         };
       },
       (symbol, group) => {
-        let bestLang: BoundaryLanguageClass = 'python';
+        const wasPrevMainBus = previousMainBusSymbols.has(symbol);
+        if (wasPrevMainBus) seenPrevMainBus.add(symbol);
+
         const ksymProdSet = new Set<string>();
         const allProdSet = new Set<string>();
         const consSet = new Set<string>();
+        const prodLangSet = new Set<BoundaryLanguageClass>();
+        const consLangSet = new Set<BoundaryLanguageClass>();
         for (let i = 0; i < group.length; i += 1) {
           const g = group[i];
           const subId = contributions[g.stackIdx].subsystemId;
           if (g.kind === 'prod') {
             allProdSet.add(subId);
+            prodLangSet.add(g.languageClass);
             if (g.languageClass === 'ksym') ksymProdSet.add(subId);
-            if (BOUNDARY_LANG_PRIORITY[g.languageClass] < BOUNDARY_LANG_PRIORITY[bestLang]) {
-              bestLang = g.languageClass;
-            }
           } else {
             consSet.add(subId);
+            consLangSet.add(g.languageClass);
           }
         }
         const prodSet = ksymProdSet.size > 0 ? ksymProdSet : allProdSet;
-        if (prodSet.size === 0 || consSet.size === 0) return;
+        if (prodSet.size === 0 || consSet.size === 0) {
+          if (wasPrevMainBus) mainBusDemotedCount += 1;
+          return;
+        }
         const externalConsumers = Array.from(consSet)
           .filter((cid) => !prodSet.has(cid))
           .sort(compareCodeUnit);
-        if (externalConsumers.length === 0) return;
+        if (externalConsumers.length === 0) {
+          if (wasPrevMainBus) mainBusDemotedCount += 1;
+          return;
+        }
         const producers = Array.from(prodSet).sort(compareCodeUnit);
 
-        // Require at least one producer & consumer sharing a compatible language family,
-        // or Linux ksym matching (which spans ksym/c_cpp seamlessly).
+        // Require compatible language families (treating Linux ksym and c_cpp as mutually compatible).
+        let bestLang: BoundaryLanguageClass | null = null;
+        if (ksymProdSet.size > 0 && (consLangSet.has('ksym') || consLangSet.has('c_cpp'))) {
+          bestLang = 'ksym';
+        } else {
+          for (const lang of prodLangSet) {
+            const isCompat =
+              consLangSet.has(lang) ||
+              (lang === 'ksym' && consLangSet.has('c_cpp')) ||
+              (lang === 'c_cpp' && consLangSet.has('ksym'));
+            if (!isCompat) continue;
+            if (bestLang === null || BOUNDARY_LANG_PRIORITY[lang] < BOUNDARY_LANG_PRIORITY[bestLang]) {
+              bestLang = lang;
+            }
+          }
+        }
+        if (bestLang === null) {
+          if (wasPrevMainBus) mainBusDemotedCount += 1;
+          return;
+        }
+
         boundaryByLanguage[bestLang] += 1;
         const cls = classifyMainBusSymbolWithHysteresis(
           symbol,
@@ -8661,6 +8690,7 @@ export class SubsystemCartridgeShelf {
         }
       },
     );
+    mainBusDemotedCount += previousMainBusSymbols.size - seenPrevMainBus.size;
 
     type StrHeapNode = { key: string; stackIdx: number; itemIdx: number };
     const sharedKconfig: Array<{ configName: string; subsystems: string[] }> = [];

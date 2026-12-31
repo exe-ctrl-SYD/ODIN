@@ -404,3 +404,132 @@ test('Wave4 #5: dual-locale byte parity (LC_ALL=C vs tr_TR.UTF-8) on boundaries 
     fs.rmSync(mcpData, { recursive: true, force: true });
   }
 });
+
+test('PR45-Fix Items 1, 4, 5, 6: cross-language boundary rejection, CJS comment/string masking, vanished MAIN_BUS demotion count, and header suffix boundary', () => {
+  const repo = makeTempDir('odin-w4-fixes-repo-');
+  const out = makeTempDir('odin-w4-fixes-out-');
+  try {
+    // Item 1: JS export `shared_name` vs Python import `shared_name` must NOT match.
+    writeFile(path.join(repo, 'js_prod/m.js'), 'export function shared_name() { return 1; }\n');
+    writeFile(path.join(repo, 'py_cons/u.py'), 'from other import shared_name\ndef run():\n    return shared_name()\n');
+    // Positive pair: JS producer + JS consumer still match.
+    writeFile(path.join(repo, 'js_cons/u.js'), "import { js_real_api } from '../js_prod/api';\nexport const v = js_real_api();\n");
+    writeFile(path.join(repo, 'js_prod/api.js'), 'export function js_real_api() { return 2; }\n');
+    // Positive pair: Linux ksym producer + C consumer still match.
+    writeFile(path.join(repo, 'k_prod/p.c'), 'int k_real_fn(void) { return 3; }\nEXPORT_SYMBOL(k_real_fn);\n');
+    writeFile(path.join(repo, 'c_cons/c.c'), 'int call_k(void) { return k_real_fn(); }\n');
+
+    for (const sub of ['js_prod', 'py_cons', 'js_cons', 'k_prod', 'c_cons']) {
+      compileSubsystemCartridge({ repoRoot: repo, subsystemId: sub, outDir: out, includeRoots: [sub] });
+    }
+
+    const shelf = new SubsystemCartridgeShelf(out);
+    try {
+      const b = shelf.analyzeCrossCartridgeBoundaries('creator');
+      assert.equal(b.matchedKsyms.some((m) => m.symbol === 'shared_name'), false, 'JS export must not match Python import');
+      assert.ok(b.matchedKsyms.some((m) => m.symbol === 'js_real_api' && m.languageClass === 'js_ts'));
+      assert.ok(b.matchedKsyms.some((m) => m.symbol === 'k_real_fn' && m.languageClass === 'ksym'));
+      assert.equal(b.boundaryByLanguage.js_ts, 1);
+      assert.equal(b.boundaryByLanguage.ksym, 1);
+      assert.equal(b.boundaryByLanguage.python, 0);
+    } finally {
+      shelf.closeAll();
+    }
+
+    // Separate pure JS->Python shelf must report all-zero boundaryByLanguage.
+    const polyRepo = makeTempDir('odin-w4-poly-repo-');
+    const polyOut = makeTempDir('odin-w4-poly-out-');
+    try {
+      writeFile(path.join(polyRepo, 'a/a.js'), 'export function shared_name() { return 1; }\n');
+      writeFile(path.join(polyRepo, 'b/b.py'), 'from x import shared_name\n');
+      compileSubsystemCartridge({ repoRoot: polyRepo, subsystemId: 'a', outDir: polyOut, includeRoots: ['a'] });
+      compileSubsystemCartridge({ repoRoot: polyRepo, subsystemId: 'b', outDir: polyOut, includeRoots: ['b'] });
+      const polyShelf = new SubsystemCartridgeShelf(polyOut);
+      try {
+        const pb = polyShelf.analyzeCrossCartridgeBoundaries('creator');
+        assert.equal(pb.matchedKsyms.length, 0);
+        assert.deepEqual(pb.boundaryByLanguage, { ksym: 0, c_cpp: 0, js_ts: 0, python: 0 });
+      } finally {
+        polyShelf.closeAll();
+      }
+
+      // Item 5: vanished MAIN_BUS symbol increments mainBusDemotedCount.
+      const cacheDir = path.join(polyOut, BOUNDARY_CACHE_DIRNAME);
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const mergeStatePath = path.join(cacheDir, 'merge-state.creator.json');
+      fs.writeFileSync(
+        mergeStatePath,
+        JSON.stringify({ version: 1, mainBusSymbols: ['vanished_bus_symbol'] }),
+        'utf8',
+      );
+      const demShelf = new SubsystemCartridgeShelf(polyOut);
+      try {
+        const db = demShelf.analyzeCrossCartridgeBoundaries('creator', {
+          previousMainBusSymbols: new Set(['vanished_bus_symbol']),
+        });
+        assert.equal(db.mergeStats.mainBusDemotedCount, 1);
+      } finally {
+        demShelf.closeAll();
+      }
+      // Also verify cache-seeded path (no explicit previousMainBusSymbols option).
+      fs.writeFileSync(
+        mergeStatePath,
+        JSON.stringify({ version: 1, mainBusSymbols: ['vanished_bus_symbol'] }),
+        'utf8',
+      );
+      const demShelf2 = new SubsystemCartridgeShelf(polyOut);
+      try {
+        const db2 = demShelf2.analyzeCrossCartridgeBoundaries('creator');
+        assert.equal(db2.mergeStats.mainBusDemotedCount, 1);
+        const saved = JSON.parse(fs.readFileSync(mergeStatePath, 'utf8'));
+        assert.equal(saved.mainBusSymbols.includes('vanished_bus_symbol'), false);
+      } finally {
+        demShelf2.closeAll();
+      }
+    } finally {
+      fs.rmSync(polyRepo, { recursive: true, force: true });
+      fs.rmSync(polyOut, { recursive: true, force: true });
+    }
+
+    // Item 4: CJS require()/exports.* inside comments and strings must be ignored.
+    const cjsSrc = [
+      '// require("fake_comment")',
+      'const s = "module.exports.fakeExport = 1; require(\'fake_string\')";',
+      "/* require('fake_block') */",
+      "const { realDep } = require('./real');",
+      'module.exports.realExport = realDep;',
+    ].join('\n');
+    const cjsAst = extractSourceFileAst('mod/app.js', cjsSrc);
+    assert.deepEqual(cjsAst.imports.map((i) => i.specifier), ['./real']);
+    assert.equal(cjsAst.localExports?.includes('fakeExport') ?? false, false);
+    assert.ok(cjsAst.localExports?.includes('realExport'));
+
+    // Item 6: importSpecMatchesHeader requires `/` boundary (no partial dir suffix match).
+    const negBfs = collectTransitiveHeaderImporters(
+      ['src/ba/foo.h'],
+      new Map([
+        ['src/ba/foo.h', []],
+        ['src/consumer.c', ['../a/foo.h']],
+      ]),
+      2,
+      500,
+    );
+    assert.equal(negBfs.headerImportersCountByPath['src/ba/foo.h'], 0);
+    assert.equal(negBfs.importersByHeader.get('src/ba/foo.h').size, 0);
+
+    const posBfs = collectTransitiveHeaderImporters(
+      ['src/ba/foo.h'],
+      new Map([
+        ['src/ba/foo.h', []],
+        ['src/c1.c', ['../ba/foo.h']],
+        ['src/c2.c', ['ba/foo.h']],
+      ]),
+      3,
+      500,
+    );
+    assert.equal(posBfs.headerImportersCountByPath['src/ba/foo.h'], 2);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});

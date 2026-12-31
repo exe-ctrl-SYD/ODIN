@@ -930,6 +930,55 @@ function readGoModulePath(repoRoot: string): string | null {
   return null;
 }
 
+function maskJsLineCommentsAndStrings(line: string, inBlockComment: boolean): string {
+  let out = '';
+  let inBlock = inBlockComment;
+  let quote = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line.charCodeAt(i);
+    const next = i + 1 < line.length ? line.charCodeAt(i + 1) : 0;
+    if (inBlock) {
+      if (ch === 42 && next === 47) {
+        out += '  ';
+        inBlock = false;
+        i += 1;
+      } else {
+        out += ' ';
+      }
+      continue;
+    }
+    if (quote !== 0) {
+      if (ch === 92 && i + 1 < line.length) {
+        out += '  ';
+        i += 1;
+      } else if (ch === quote) {
+        out += ' ';
+        quote = 0;
+      } else {
+        out += ' ';
+      }
+      continue;
+    }
+    if (ch === 47 && next === 47) {
+      out += ' '.repeat(line.length - i);
+      break;
+    }
+    if (ch === 47 && next === 42) {
+      out += '  ';
+      inBlock = true;
+      i += 1;
+      continue;
+    }
+    if (ch === 39 || ch === 34 || ch === 96) {
+      out += ' ';
+      quote = ch;
+      continue;
+    }
+    out += line[i];
+  }
+  return out;
+}
+
 function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
   const imports: AstImportRecord[] = [];
@@ -1334,14 +1383,19 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
 
     scanLineDynamicWiring(line, state.inBlockComment, dynamicReasonSet);
     if (!state.inBlockComment && trimmed) {
-      // CJS require(...) imports (including destructured bindings).
-      const reqRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+      // Mask comments & string interiors without mutating state.inBlockComment (owned by updateBraceDelta).
+      const codeLine = maskJsLineCommentsAndStrings(line, state.inBlockComment);
+      // CJS require(...) imports (including destructured bindings) — code context only.
+      const reqCallRe = /\brequire\s*\(/g;
       let reqMatch: RegExpExecArray | null;
-      while ((reqMatch = reqRe.exec(line)) !== null) {
-        const spec = reqMatch[1];
+      while ((reqMatch = reqCallRe.exec(codeLine)) !== null) {
+        const afterParen = line.slice(reqMatch.index + reqMatch[0].length);
+        const specMatch = /^\s*['"]([^'"]+)['"]\s*\)/.exec(afterParen);
+        if (!specMatch) continue;
+        const spec = specMatch[1];
         if (!spec) continue;
         const importedNames: string[] = [];
-        const beforeReq = line.slice(0, reqMatch.index);
+        const beforeReq = codeLine.slice(0, reqMatch.index);
         const destrMatch = /\{\s*([^}]+)\}\s*=\s*$/.exec(beforeReq);
         if (destrMatch) {
           for (const part of destrMatch[1].split(',')) {
@@ -1363,10 +1417,10 @@ function extractTsJsFileAst(relPath: string, sourceText: string): SourceFileAstS
       if (depthBefore === 0) {
         const cjsPropRe = /(?:^|[;\s])(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
         let propMatch: RegExpExecArray | null;
-        while ((propMatch = cjsPropRe.exec(line)) !== null) {
+        while ((propMatch = cjsPropRe.exec(codeLine)) !== null) {
           if (propMatch[1] && propMatch[1] !== 'default') localExportSet.add(propMatch[1]);
         }
-        const cjsObjMatch = /\bmodule\.exports\s*=\s*\{([^}]*)\}/.exec(line);
+        const cjsObjMatch = /\bmodule\.exports\s*=\s*\{([^}]*)\}/.exec(codeLine);
         if (cjsObjMatch) {
           for (const part of cjsObjMatch[1].split(',')) {
             const p = part.trim();
