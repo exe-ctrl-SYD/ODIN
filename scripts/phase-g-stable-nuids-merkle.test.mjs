@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   CARTRIDGE_L1_LID_RELPATH,
@@ -28,7 +28,7 @@ import {
   writeKernelRootLid,
 } from '../packages/core-store-json/dist/index.js';
 
-const rootDir = path.resolve(import.meta.dirname, '..');
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const storePkgUrl = pathToFileURL(path.join(rootDir, 'packages/core-store-json/dist/index.js')).href;
 
 function makeTempDir(prefix) {

@@ -9,11 +9,14 @@ import {
   defaultPermsForBoundaryState,
 } from '../packages/core/dist/index.js';
 import {
+  DEFAULT_VOR_MAX_FILES,
+  HARD_VOR_MAX_FILES,
   OdrerirBlobStore,
   analyzeCrossServiceSeams,
   indexRepositoryWithVor,
   loadWorkspaceManifest,
   loadWorldVaultFromDisk,
+  normalizeRepoScope,
   resolveWorkspacePaths,
   saveWorkspaceManifest,
   saveWorldVaultToDisk,
@@ -744,11 +747,15 @@ export function persistVorIndexToVault(options) {
   const dataDir = path.resolve(options.dataDir);
   const workspaceId = String(options.workspaceId || 'default').trim();
   const rawScope = typeof options.scope === 'string' ? options.scope.trim() : '';
-  const scopeSlug = rawScope ? slugToken(rawScope).toLowerCase() : '';
-  const scopeTag = scopeSlug ? `scope:${scopeSlug}` : '';
+  const normScope = rawScope ? normalizeRepoScope(rawScope) : '';
+  const scopeSlug = normScope ? slugToken(normScope).toLowerCase() : '';
+  const scopeTag = normScope ? `scope:${normScope}` : '';
   const rawBox = typeof options.serviceBox === 'string' ? options.serviceBox.trim() : '';
+  const normBox = rawBox ? normalizeRepoScope(rawBox) : '';
   const includeTests = options.includeTests !== false;
-  const maxFiles = Math.max(1, Math.min(2000, Math.trunc(options.maxFiles ?? 500)));
+  const maxFiles = options.maxFiles !== undefined && Number.isFinite(options.maxFiles)
+    ? Math.max(1, Math.min(HARD_VOR_MAX_FILES, Math.trunc(options.maxFiles)))
+    : DEFAULT_VOR_MAX_FILES;
   const fresh = Boolean(options.fresh);
   const includeRoots = Array.isArray(options.includeRoots) && options.includeRoots.length > 0
     ? options.includeRoots
@@ -762,15 +769,15 @@ export function persistVorIndexToVault(options) {
     : undefined;
 
   const isTargetScopeCard = (card) => {
-    if (!rawScope && !scopeTag) return false;
-    if (rawScope && card?.fields?.repo_scope === rawScope) return true;
+    if (!normScope && !scopeTag) return false;
+    if (normScope && card?.fields?.repo_scope === normScope) return true;
     const tags = Array.isArray(card?.tags) ? card.tags : [];
     return Boolean(scopeTag && tags.includes(scopeTag));
   };
   const isTargetScopeLink = (link) => {
     if (!scopeSlug) return false;
     const id = String(link?.id ?? '');
-    return id.startsWith(`${scopeSlug.toUpperCase()}-ast-`) || id.startsWith(`${slugToken(rawScope)}-ast-`);
+    return id.startsWith(`${scopeSlug.toUpperCase()}-ast-`) || id.startsWith(`${slugToken(normScope)}-ast-`);
   };
 
   const wsPaths = resolveWorkspacePaths(dataDir, workspaceId);

@@ -63,7 +63,32 @@ const DEFAULT_L0_BLOCK_TARGET_BYTES = 16_384;
 const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
 const L0_RUN_READ_CHUNK_BYTES = 16_384;
 const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
-const MAX_UNRESOLVED_CALL_KSYMS = 256;
+export const MAX_UNRESOLVED_CALL_KSYMS = 4096;
+
+export type ShelfL0ErrorCode =
+  | 'L0_MISSING'
+  | 'L0_CORRUPT'
+  | 'L0_VERSION_MISMATCH'
+  | 'L0_STALE';
+
+export class ShelfL0Error extends Error {
+  public readonly code: ShelfL0ErrorCode;
+  public readonly indexPath: string;
+  public readonly remediation: string;
+
+  public constructor(
+    code: ShelfL0ErrorCode,
+    indexPath: string,
+    message: string,
+    remediation: string,
+  ) {
+    super(`${code}: ${message} (${indexPath}). Remediation: ${remediation}`);
+    this.name = 'ShelfL0Error';
+    this.code = code;
+    this.indexPath = indexPath;
+    this.remediation = remediation;
+  }
+}
 
 const SHARD_TO_CODE: Readonly<Record<RomShardName, number>> = {
   public: 0,
@@ -106,6 +131,7 @@ export interface SubsystemCartridgeCatalog {
   readonly scope: string;
   readonly includeRoots: readonly string[];
   readonly fileCount: number;
+  readonly sourceFileCount?: number;
   readonly symbolCount: number;
   readonly cardCount: number;
   readonly linkCount: number;
@@ -120,6 +146,8 @@ export interface SubsystemCartridgeCatalog {
   readonly files: readonly SubsystemCartridgeFileEntry[];
   readonly symbols: Readonly<Record<string, readonly SubsystemCartridgeSymbolEntry[]>>;
   readonly indexStatus?: ShelfL0IndexStatus;
+  readonly truncatedByCap?: boolean;
+  readonly maxFiles?: number;
   readonly symbolsTruncated?: boolean;
   readonly truncatedSymbolFilesCount?: number;
   readonly symbolsKept?: number;
@@ -127,6 +155,7 @@ export interface SubsystemCartridgeCatalog {
   readonly consumedKsymsTruncated?: boolean;
   readonly consumedKsymsKept?: number;
   readonly consumedKsymsSeen?: number;
+  readonly unresolvedDroppedCount?: number;
   readonly seamsTruncated?: boolean;
   readonly truncatedSeamFilesCount?: number;
   readonly seamsKept?: number;
@@ -145,6 +174,7 @@ export interface CompileSubsystemCartridgeOptions {
   readonly includeSearchPaths?: readonly string[];
   readonly sealedPaths?: readonly string[];
   readonly maxFiles?: number;
+  readonly maxUnresolvedCalls?: number;
   readonly includeTests?: boolean;
   readonly scope?: string;
   readonly serviceBox?: string;
@@ -158,6 +188,7 @@ export interface SubsystemCartridgeBuildReport {
   readonly romDir: string;
   readonly catalogPath: string;
   readonly fileCount: number;
+  readonly sourceFileCount?: number;
   readonly symbolCount: number;
   readonly cardCount: number;
   readonly linkCount: number;
@@ -167,6 +198,8 @@ export interface SubsystemCartridgeBuildReport {
   readonly kconfigCount: number;
   readonly heapUsedMb: number;
   readonly indexStatus: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+  readonly truncatedByCap?: boolean;
+  readonly maxFiles?: number;
   readonly symbolsTruncated: boolean;
   readonly truncatedSymbolFilesCount: number;
   readonly symbolsKept: number;
@@ -174,6 +207,7 @@ export interface SubsystemCartridgeBuildReport {
   readonly consumedKsymsTruncated: boolean;
   readonly consumedKsymsKept: number;
   readonly consumedKsymsSeen: number;
+  readonly unresolvedDroppedCount?: number;
   readonly seamsTruncated: boolean;
   readonly truncatedSeamFilesCount: number;
   readonly seamsKept: number;
@@ -293,8 +327,13 @@ export interface SubsystemCartridgeSummary {
   readonly kconfigCount: number;
   readonly syscallsCount: number;
   readonly indexStatus?: 'INDEXED' | 'UNINDEXED' | 'TRUNCATED';
+  readonly truncated: boolean;
+  readonly truncatedReason: string | null;
+  readonly flags: readonly string[];
+  readonly truncatedByCap?: boolean;
   readonly symbolsTruncated?: boolean;
   readonly consumedKsymsTruncated?: boolean;
+  readonly unresolvedDroppedCount?: number;
   readonly seamsTruncated?: boolean;
 }
 
@@ -1677,7 +1716,10 @@ export function compileSubsystemCartridge(
     const contentHashByFile = new Map<string, string>();
     const importsByFile = new Map<string, string[]>();
     const effectiveIndexerVersion = options.indexerVersion ?? VOR_INDEXER_VERSION;
-    let rawCExternCallsOverflowed = false;
+    const maxUnresolvedCalls =
+      options.maxUnresolvedCalls !== undefined && Number.isFinite(options.maxUnresolvedCalls)
+        ? Math.max(1, Math.trunc(options.maxUnresolvedCalls))
+        : MAX_UNRESOLVED_CALL_KSYMS;
     let rawCExternCallsOverflowDrops = 0;
 
     const CART_LINK_SPILL_MAX_BUFFERED = 1_024;
@@ -1844,10 +1886,9 @@ export function compileSubsystemCartridge(
           if (!file.isTestFile && sym.kind !== 'test') {
             for (const callee of sym.calls) {
               if (!rawCExternCalls.has(callee)) {
-                if (rawCExternCalls.size < MAX_UNRESOLVED_CALL_KSYMS * 4) {
+                if (rawCExternCalls.size < maxUnresolvedCalls) {
                   rawCExternCalls.add(callee);
                 } else {
-                  rawCExternCallsOverflowed = true;
                   rawCExternCallsOverflowDrops += 1;
                 }
               }
@@ -1911,24 +1952,19 @@ export function compileSubsystemCartridge(
       }
     }
 
-    let consumedKsymsSeen = consumedKsymSet.size;
-    let consumedKsymsTruncated = false;
+    let postLoopDroppedCount = 0;
     for (const callee of Array.from(rawCExternCalls).sort(compareCodeUnit)) {
       if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee) && !consumedKsymSet.has(callee)) {
-        consumedKsymsSeen += 1;
-        if (consumedKsymSet.size < MAX_UNRESOLVED_CALL_KSYMS) {
+        if (consumedKsymSet.size < maxUnresolvedCalls) {
           consumedKsymSet.add(callee);
         } else {
-          consumedKsymsTruncated = true;
+          postLoopDroppedCount += 1;
         }
       }
     }
-    if (rawCExternCallsOverflowed) {
-      consumedKsymsTruncated = true;
-      if (consumedKsymsSeen <= consumedKsymSet.size) {
-        consumedKsymsSeen = consumedKsymSet.size + Math.max(1, rawCExternCallsOverflowDrops);
-      }
-    }
+    const unresolvedDroppedCount = rawCExternCallsOverflowDrops + postLoopDroppedCount;
+    const consumedKsymsSeen = consumedKsymSet.size + unresolvedDroppedCount;
+    const consumedKsymsTruncated = unresolvedDroppedCount > 0;
     rawCExternCalls.clear();
     localDefinedCSymbols.clear();
 
@@ -2132,6 +2168,7 @@ export function compileSubsystemCartridge(
 
     const cardCount = liveCards.length;
     const linkCount = vorRes.linkCount;
+    const catalogFileCount = files.length;
     const vorFileCount = vorRes.fileCount;
     const vorSymbolCount = vorRes.symbolCount;
     const vorIncludeRoots = [...vorRes.includeRoots];
@@ -2165,7 +2202,8 @@ export function compileSubsystemCartridge(
         subsystemId,
         scope,
         includeRoots: vorIncludeRoots,
-        fileCount: vorFileCount,
+        fileCount: catalogFileCount,
+        sourceFileCount: vorFileCount,
         symbolCount: vorSymbolCount,
         cardCount,
         linkCount,
@@ -2180,6 +2218,8 @@ export function compileSubsystemCartridge(
         files,
         symbols: {},
         indexStatus,
+        truncatedByCap: vorTruncatedByCap,
+        ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
         symbolsTruncated,
         truncatedSymbolFilesCount,
         symbolsKept,
@@ -2187,6 +2227,7 @@ export function compileSubsystemCartridge(
         consumedKsymsTruncated,
         consumedKsymsKept,
         consumedKsymsSeen,
+        unresolvedDroppedCount,
         seamsTruncated,
         truncatedSeamFilesCount,
         seamsKept,
@@ -2222,7 +2263,8 @@ export function compileSubsystemCartridge(
       subsystemId,
       romDir,
       catalogPath,
-      fileCount: vorFileCount,
+      fileCount: catalogFileCount,
+      sourceFileCount: vorFileCount,
       symbolCount: vorSymbolCount,
       cardCount,
       linkCount,
@@ -2232,6 +2274,8 @@ export function compileSubsystemCartridge(
       kconfigCount,
       heapUsedMb: Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
       indexStatus,
+      truncatedByCap: vorTruncatedByCap,
+      ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
       symbolsTruncated,
       truncatedSymbolFilesCount,
       symbolsKept,
@@ -2239,6 +2283,7 @@ export function compileSubsystemCartridge(
       consumedKsymsTruncated,
       consumedKsymsKept,
       consumedKsymsSeen,
+      unresolvedDroppedCount,
       seamsTruncated: Boolean(seamsTruncated),
       truncatedSeamFilesCount,
       seamsKept,
@@ -2844,6 +2889,7 @@ export interface ShelfL0CartridgeMeta {
   readonly consumedKsymsTruncated: boolean;
   readonly truncatedSymbolFilesCount: number;
   readonly catalogSize: number;
+  readonly merkleLidSha256?: string;
 }
 
 export type ShelfL0FenceEntry = readonly [firstKey: string, offset: number, byteLen: number];
@@ -2877,6 +2923,8 @@ export interface ShelfL0BuildReport {
   readonly symbolEntryCount: number;
   readonly fileKeyCount: number;
   readonly fileEntryCount: number;
+  readonly duplicateFileEntries?: number;
+  readonly totalCatalogFileCount?: number;
   readonly nuidEntryCount: number;
   readonly metaBytes: number;
   readonly fileBytes: number;
@@ -2925,6 +2973,8 @@ export const DEFAULT_SHELF_MAX_OPEN_READERS = 2;
 export interface SubsystemCartridgeShelfOptions {
   readonly l0IndexPath?: string;
   readonly autoBuildL0Index?: boolean;
+  readonly strictL0Index?: boolean;
+  readonly readOnlyL0Index?: boolean;
   readonly maxOpenReaders?: number;
 }
 
@@ -3259,6 +3309,8 @@ export function buildShelfL0Index(
       compareNuidTuple,
     );
 
+    let expectedFileEntries = 0;
+    let sumCatalogFileCount = 0;
     for (const disc of discovered) {
       const cat = loadSubsystemCartridgeCatalog(disc.romDir);
       if (!cat) continue;
@@ -3275,11 +3327,14 @@ export function buildShelfL0Index(
           : cat.indexStatus === 'TRUNCATED' || symbolsTruncated || consumedKsymsTruncated
             ? 'TRUNCATED'
             : 'INDEXED';
+      const merkleLidSha256 =
+        cat.merkleLidSha256 ?? loadCartridgeMerkleLid(disc.romDir)?.publicLidSha256;
 
+      sumCatalogFileCount += cat.fileCount;
       cartridges.push({
         subsystemId: cat.subsystemId,
         scope: cat.scope,
-        fileCount: cat.fileCount,
+        fileCount: cat.files.length,
         symbolCount: cat.symbolCount,
         cardCount: cat.cardCount,
         indexStatus,
@@ -3287,6 +3342,7 @@ export function buildShelfL0Index(
         consumedKsymsTruncated,
         truncatedSymbolFilesCount,
         catalogSize: disc.catalogSize,
+        ...(merkleLidSha256 ? { merkleLidSha256 } : {}),
       });
 
       const symKeys = Object.keys(cat.symbols);
@@ -3303,10 +3359,16 @@ export function buildShelfL0Index(
         }
       }
 
+      const seenFileTuples = new Set<string>();
       for (let f = 0; f < cat.files.length; f += 1) {
         const fileEntry = cat.files[f];
         const shardCode = SHARD_TO_CODE[fileEntry.shard] ?? 0;
         const filePath = normalizeRelPath(fileEntry.filePath);
+        const tupleKey = `${shardCode}\0${fileEntry.nuid}\0${filePath}`;
+        if (!seenFileTuples.has(tupleKey)) {
+          seenFileTuples.add(tupleKey);
+          expectedFileEntries += 1;
+        }
         fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath]);
         nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath]);
       }
@@ -3416,9 +3478,15 @@ export function buildShelfL0Index(
       (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3],
     );
 
+    if (fileSection.entryCount !== expectedFileEntries) {
+      throw new Error(
+        `L0_FILE_KEY_INVARIANT_FAILED: expected ${expectedFileEntries} file entries, wrote ${fileSection.entryCount} (keys=${fileSection.keyCount})`,
+      );
+    }
+
     const fpHash = createHash('sha256');
     for (const c of cartridges) {
-      fpHash.update(`${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\n`);
+      fpHash.update(`${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\0${c.merkleLidSha256 ?? ''}\n`);
     }
     const fingerprint = fpHash.digest('hex');
 
@@ -3462,6 +3530,8 @@ export function buildShelfL0Index(
       symbolEntryCount: symSection.entryCount,
       fileKeyCount: fileSection.keyCount,
       fileEntryCount: fileSection.entryCount,
+      duplicateFileEntries: fileSection.entryCount - fileSection.keyCount,
+      totalCatalogFileCount: sumCatalogFileCount,
       nuidEntryCount: nuidSection.entryCount,
       metaBytes: metaBuf.length,
       fileBytes: writeOffset,
@@ -3505,24 +3575,63 @@ class ShelfL0IndexReader {
 
   public constructor(indexPath: string) {
     this.indexPath = path.resolve(indexPath);
-    const stat = fs.statSync(this.indexPath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.indexPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        throw new ShelfL0Error(
+          'L0_MISSING',
+          this.indexPath,
+          'L0 routing index file does not exist',
+          'Run `odin-cli cartridge build-index --dir <cartridgesDir>` to build it.',
+        );
+      }
+      throw new ShelfL0Error(
+        'L0_CORRUPT',
+        this.indexPath,
+        `Cannot stat L0 routing index: ${err instanceof Error ? err.message : String(err)}`,
+        'Verify permissions and rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+      );
+    }
     this.mtimeMs = stat.mtimeMs;
     if (stat.size < SHELF_L0_HEADER_BYTES) {
-      throw new Error(`Invalid L0 index header size: ${this.indexPath}`);
+      throw new ShelfL0Error(
+        'L0_CORRUPT',
+        this.indexPath,
+        `Invalid L0 index header size (${stat.size} < ${SHELF_L0_HEADER_BYTES})`,
+        'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+      );
     }
     const fd = fs.openSync(this.indexPath, 'r');
     try {
       const hdr = Buffer.allocUnsafe(SHELF_L0_HEADER_BYTES);
       const readHdr = fs.readSync(fd, hdr, 0, SHELF_L0_HEADER_BYTES, 0);
       if (readHdr !== SHELF_L0_HEADER_BYTES) {
-        throw new Error(`Short L0 index header read: ${this.indexPath}`);
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          'Short L0 index header read',
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
       if (hdr.subarray(0, 8).toString('ascii') !== SHELF_L0_MAGIC) {
-        throw new Error(`Invalid L0 index magic: ${this.indexPath}`);
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          'Invalid L0 index magic',
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
       const version = hdr.readUInt32LE(8);
       if (version !== SHELF_L0_VERSION) {
-        throw new Error(`Unsupported L0 index version ${version}: ${this.indexPath}`);
+        throw new ShelfL0Error(
+          'L0_VERSION_MISMATCH',
+          this.indexPath,
+          `Unsupported L0 index version ${version} (expected ${SHELF_L0_VERSION})`,
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
       const metaOffset = Number(hdr.readBigUInt64LE(16));
       const metaLength = Number(hdr.readBigUInt64LE(24));
@@ -3533,16 +3642,49 @@ class ShelfL0IndexReader {
         metaLength <= 0 ||
         metaOffset + metaLength > stat.size
       ) {
-        throw new Error(`Corrupt L0 index metadata bounds: ${this.indexPath}`);
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          'Corrupt L0 index metadata bounds',
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
       const metaBuf = Buffer.allocUnsafe(metaLength);
       const readMeta = fs.readSync(fd, metaBuf, 0, metaLength, metaOffset);
       if (readMeta !== metaLength) {
-        throw new Error(`Short L0 index metadata read: ${this.indexPath}`);
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          'Short L0 index metadata read',
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
-      const parsed = JSON.parse(metaBuf.toString('utf8')) as ShelfL0Meta;
-      if (!parsed || parsed.version !== SHELF_L0_VERSION || !Array.isArray(parsed.cartridges)) {
-        throw new Error(`Malformed L0 index metadata: ${this.indexPath}`);
+      let parsed: ShelfL0Meta;
+      try {
+        parsed = JSON.parse(metaBuf.toString('utf8')) as ShelfL0Meta;
+      } catch (parseErr) {
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          `Malformed L0 index metadata JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cartridges)) {
+        throw new ShelfL0Error(
+          'L0_CORRUPT',
+          this.indexPath,
+          'Malformed L0 index metadata structure',
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
+      }
+      if (parsed.version !== SHELF_L0_VERSION) {
+        throw new ShelfL0Error(
+          'L0_VERSION_MISMATCH',
+          this.indexPath,
+          `Unsupported L0 metadata version ${String(parsed.version)} (expected ${SHELF_L0_VERSION})`,
+          'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+        );
       }
       this.fd = fd;
       this.meta = parsed;
@@ -3718,6 +3860,8 @@ export class SubsystemCartridgeShelf {
   public readonly cartridgesDir: string;
   public readonly l0IndexPath: string;
   private readonly autoBuildL0Index: boolean;
+  private readonly strictL0Index: boolean;
+  private readonly readOnlyL0Index: boolean;
   private readonly maxOpenReaders: number;
   private readonly console: CartridgeConsole;
   private readonly readerLruOrder: string[] = [];
@@ -3732,6 +3876,8 @@ export class SubsystemCartridgeShelf {
       ? path.resolve(options.l0IndexPath)
       : path.join(this.cartridgesDir, SHELF_L0_INDEX_FILENAME);
     this.autoBuildL0Index = Boolean(options.autoBuildL0Index);
+    this.strictL0Index = options.strictL0Index ?? Boolean(options.l0IndexPath);
+    this.readOnlyL0Index = options.readOnlyL0Index ?? Boolean(options.l0IndexPath);
     this.maxOpenReaders = Math.max(1, Math.trunc(options.maxOpenReaders ?? DEFAULT_SHELF_MAX_OPEN_READERS));
     this.console = new CartridgeConsole();
   }
@@ -3815,6 +3961,14 @@ export class SubsystemCartridgeShelf {
           return false;
         }
       }
+      const l1Path = path.join(d.romDir, CARTRIDGE_L1_LID_RELPATH);
+      const hasL1 = fs.existsSync(l1Path);
+      if (m.merkleLidSha256 !== undefined || hasL1) {
+        const currentMerkle = hasL1
+          ? loadCartridgeMerkleLid(d.romDir)?.publicLidSha256
+          : loadSubsystemCartridgeLidHeader(d.romDir)?.merkleLidSha256;
+        if ((m.merkleLidSha256 ?? '') !== (currentMerkle ?? '')) return false;
+      }
     }
     return true;
   }
@@ -3825,25 +3979,46 @@ export class SubsystemCartridgeShelf {
         this.l0Reader.close();
         this.l0Reader = null;
       }
-      if (!allowAutoBuild || !this.autoBuildL0Index) {
+      if (this.strictL0Index) {
+        throw new ShelfL0Error(
+          'L0_MISSING',
+          this.l0IndexPath,
+          'Requested L0 routing index is missing',
+          'Run `odin-cli cartridge build-index --dir <cartridgesDir>` to build it.',
+        );
+      }
+      if (!allowAutoBuild || !this.autoBuildL0Index || this.readOnlyL0Index) {
         return null;
       }
-      try {
-        buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
-      } catch {
-        return null;
-      }
+      buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
     }
 
     let stat: fs.Stats;
     try {
       stat = fs.statSync(this.l0IndexPath);
-    } catch {
+    } catch (err) {
       if (this.l0Reader) {
         this.l0Reader.close();
         this.l0Reader = null;
       }
-      return null;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        if (this.strictL0Index) {
+          throw new ShelfL0Error(
+            'L0_MISSING',
+            this.l0IndexPath,
+            'Requested L0 routing index is missing',
+            'Run `odin-cli cartridge build-index --dir <cartridgesDir>` to build it.',
+          );
+        }
+        return null;
+      }
+      throw new ShelfL0Error(
+        'L0_CORRUPT',
+        this.l0IndexPath,
+        `Cannot stat L0 routing index: ${err instanceof Error ? err.message : String(err)}`,
+        'Rebuild with `odin-cli cartridge build-index --dir <cartridgesDir>`.',
+      );
     }
 
     if (this.l0Reader && this.l0Reader.mtimeMs !== stat.mtimeMs) {
@@ -3852,24 +4027,22 @@ export class SubsystemCartridgeShelf {
     }
 
     if (!this.l0Reader) {
-      try {
-        this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
-      } catch {
-        this.l0Reader = null;
-        return null;
-      }
+      this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
     }
 
     if (!this.isL0IndexFresh(this.l0Reader.meta, this.l0Reader.mtimeMs)) {
       this.l0Reader.close();
       this.l0Reader = null;
-      try {
-        buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
-        this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
-      } catch {
-        this.l0Reader = null;
-        return null;
+      if (this.strictL0Index || this.readOnlyL0Index) {
+        throw new ShelfL0Error(
+          'L0_STALE',
+          this.l0IndexPath,
+          'L0 routing index is stale relative to shelf cartridges or Merkle Lids',
+          'Run `odin-cli cartridge build-index --dir <cartridgesDir>` to refresh it.',
+        );
       }
+      buildShelfL0Index(this.cartridgesDir, { outPath: this.l0IndexPath });
+      this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
     }
 
     return this.l0Reader;
@@ -3932,6 +4105,14 @@ export class SubsystemCartridgeShelf {
     const mountedSet = new Set(this.console.listCartridgeIds());
     const out: SubsystemCartridgeSummary[] = [];
     this.forEachCatalog((cat) => {
+      const flags: string[] = [];
+      if (cat.truncatedByCap) flags.push('MAX_FILES_CAP');
+      if (cat.symbolsTruncated) flags.push('SYMBOLS_TRUNCATED');
+      if (cat.consumedKsymsTruncated) flags.push('CONSUMED_KSYMS_TRUNCATED');
+      if (cat.seamsTruncated) flags.push('SEAMS_TRUNCATED');
+      if (cat.indexStatus === 'TRUNCATED' && flags.length === 0) flags.push('TRUNCATED');
+      const truncated = flags.length > 0 || cat.indexStatus === 'TRUNCATED';
+      const truncatedReason = flags.length > 0 ? flags.join(',') : null;
       out.push({
         subsystemId: cat.subsystemId,
         scope: cat.scope,
@@ -3945,9 +4126,16 @@ export class SubsystemCartridgeShelf {
         kconfigCount: cat.kconfigSymbols.length,
         syscallsCount: cat.syscalls.length,
         ...(cat.indexStatus ? { indexStatus: cat.indexStatus } : {}),
+        truncated,
+        truncatedReason,
+        flags,
+        ...(cat.truncatedByCap !== undefined ? { truncatedByCap: cat.truncatedByCap } : {}),
         ...(cat.symbolsTruncated !== undefined ? { symbolsTruncated: cat.symbolsTruncated } : {}),
         ...(cat.consumedKsymsTruncated !== undefined
           ? { consumedKsymsTruncated: cat.consumedKsymsTruncated }
+          : {}),
+        ...(cat.unresolvedDroppedCount !== undefined
+          ? { unresolvedDroppedCount: cat.unresolvedDroppedCount }
           : {}),
         ...(cat.seamsTruncated !== undefined ? { seamsTruncated: cat.seamsTruncated } : {}),
       });

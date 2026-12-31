@@ -265,12 +265,25 @@ test('LidHonesty #3: C extractor 128/512 caps and cartridge consumedKsyms 256 ca
     assert.equal(secretMod.fields.symbolsKept, undefined);
     assert.equal(secretMod.fields.symbolsSeen, undefined);
 
+    const reportDefault = compileSubsystemCartridge({
+      repoRoot: repo,
+      subsystemId: 'subsys_full',
+      outDir,
+      includeRoots: ['subsys'],
+      sealedPaths: ['subsys/secret_big.c'],
+    });
+    assert.equal(reportDefault.consumedKsymsTruncated, false);
+    assert.equal(reportDefault.consumedKsymsKept, 300);
+    assert.equal(reportDefault.consumedKsymsSeen, 300);
+    assert.equal(reportDefault.unresolvedDroppedCount, 0);
+
     const report = compileSubsystemCartridge({
       repoRoot: repo,
       subsystemId: 'subsys',
       outDir,
       includeRoots: ['subsys'],
       sealedPaths: ['subsys/secret_big.c'],
+      maxUnresolvedCalls: 256,
     });
     assert.equal(report.indexStatus, 'TRUNCATED');
     assert.equal(report.symbolsTruncated, true);
@@ -279,6 +292,7 @@ test('LidHonesty #3: C extractor 128/512 caps and cartridge consumedKsyms 256 ca
     assert.equal(report.consumedKsymsTruncated, true);
     assert.equal(report.consumedKsymsKept, 256);
     assert.equal(report.consumedKsymsSeen, 300);
+    assert.equal(report.unresolvedDroppedCount, 44);
 
     const catalog = loadSubsystemCartridgeCatalog(report.romDir);
     assert.ok(catalog);
@@ -290,6 +304,7 @@ test('LidHonesty #3: C extractor 128/512 caps and cartridge consumedKsyms 256 ca
     assert.equal(catalog.consumedKsymsTruncated, true);
     assert.equal(catalog.consumedKsymsKept, 256);
     assert.equal(catalog.consumedKsymsSeen, 300);
+    assert.equal(catalog.unresolvedDroppedCount, 44);
 
     const bigCEntry = catalog.files.find((f) => f.filePath === 'subsys/big.c');
     assert.ok(bigCEntry);
