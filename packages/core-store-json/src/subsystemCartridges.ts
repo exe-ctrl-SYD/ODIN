@@ -47,6 +47,7 @@ import {
   VOR_INDEXER_VERSION,
   discoverVorSourceFiles,
   indexRepositoryWithVor,
+  qualifyStaticSymbolName,
 } from './vorIndexer.js';
 
 export const SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME = 'cartridge-catalog.json';
@@ -70,6 +71,11 @@ export const DEFAULT_L0_MAX_PREFIX_HITS = 64;
 export const DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED = 8;
 export const DEFAULT_SLOT_HINT_COMPACTION_THRESHOLD = 0.05;
 export const DEFAULT_TOMBSTONE_RETENTION_GENERATIONS = 1;
+export const DEFAULT_MAIN_BUS_PROMOTE_THRESHOLD = 16;
+export const DEFAULT_MAIN_BUS_DEMOTE_THRESHOLD = 12;
+export const MAIN_BUS_MAX_LIST = 256;
+export const BOUNDARY_CACHE_DIRNAME = '.boundary-cache';
+export const BOUNDARY_CACHE_VERSION = 1;
 const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
 const L0_RUN_READ_CHUNK_BYTES = 16_384;
 const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -773,6 +779,8 @@ export interface SubsystemCartridgeSymbolEntry {
   readonly filePath: string;
   readonly shard: RomShardName;
   readonly isStatic?: true;
+  readonly visibility?: 'public' | 'static';
+  readonly qualifiedName?: string;
   readonly exported?: false;
 }
 
@@ -790,6 +798,8 @@ export interface SubsystemCartridgeCatalog {
   readonly shardBytes: Record<RomShardName, number>;
   readonly exportedKsyms: readonly string[];
   readonly consumedKsyms: readonly string[];
+  readonly boundaryExports?: readonly string[];
+  readonly boundaryImports?: readonly string[];
   readonly kconfigSymbols: readonly string[];
   readonly syscalls: readonly string[];
   readonly uapiEndpoints: readonly string[];
@@ -1013,6 +1023,58 @@ export interface SubsystemCartridgeLookupHit {
   readonly card: CoreCardRecord;
 }
 
+export type BoundaryLanguageClass = 'ksym' | 'c_cpp' | 'js_ts' | 'python';
+
+export interface MainBusPostingEntry {
+  readonly symbol: string;
+  readonly role: 'producer_hub' | 'consumer_hub' | 'bidirectional_hub';
+  readonly producerStacks: readonly string[];
+  readonly consumerStacks: readonly string[];
+  readonly producerCount: number;
+  readonly consumerCount: number;
+  readonly totalCount: number;
+  readonly countOnly: boolean;
+  readonly languageClass: BoundaryLanguageClass;
+}
+
+export interface CartridgeBoundaryContribution {
+  readonly version: 1;
+  readonly subsystemId: string;
+  readonly role: ObserverRole;
+  readonly stackLidSha256: string;
+  readonly cardCount: number;
+  readonly producers: readonly { readonly symbol: string; readonly languageClass: BoundaryLanguageClass }[];
+  readonly consumers: readonly { readonly symbol: string; readonly languageClass: BoundaryLanguageClass }[];
+  readonly kconfig: readonly string[];
+  readonly headers: readonly string[];
+}
+
+export interface AnalyzeCrossCartridgeBoundariesOptions {
+  readonly promoteThreshold?: number;
+  readonly demoteThreshold?: number;
+  readonly maxList?: number;
+  readonly useCache?: boolean;
+  readonly previousMainBusSymbols?: ReadonlySet<string>;
+}
+
+export interface CrossCartridgeBoundaryMergeStats {
+  readonly algorithm: 'kway_merge';
+  readonly totalStacks: number;
+  readonly cachedStacksSkipped: number;
+  readonly recomputedStacks: number;
+  readonly uniqueSymbolsScanned: number;
+  readonly mainBusPromotedCount: number;
+  readonly mainBusDemotedCount: number;
+}
+
+export interface TransitiveHeaderImportersResult {
+  readonly headerImportersCountByPath: Readonly<Record<string, number>>;
+  readonly importersByHeader: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly nestedHeaderDetected: boolean;
+  readonly nestedHeaders: readonly string[];
+  readonly fanoutExceeded: boolean;
+}
+
 export interface CrossCartridgeBoundaryReport {
   readonly totalSubsystems: number;
   readonly totalColdCards: number;
@@ -1020,7 +1082,9 @@ export interface CrossCartridgeBoundaryReport {
     readonly symbol: string;
     readonly producers: readonly string[];
     readonly consumers: readonly string[];
+    readonly languageClass?: BoundaryLanguageClass;
   }[];
+  readonly mainBus: readonly MainBusPostingEntry[];
   readonly sharedKconfig: readonly {
     readonly configName: string;
     readonly subsystems: readonly string[];
@@ -1029,6 +1093,169 @@ export interface CrossCartridgeBoundaryReport {
     readonly filePath: string;
     readonly subsystems: readonly string[];
   }[];
+  readonly boundaryByLanguage: Readonly<Record<BoundaryLanguageClass, number>>;
+  readonly mergeStats: CrossCartridgeBoundaryMergeStats;
+}
+
+const BOUNDARY_LANG_PRIORITY: Readonly<Record<BoundaryLanguageClass, number>> = {
+  ksym: 0,
+  c_cpp: 1,
+  js_ts: 2,
+  python: 3,
+};
+
+function isBoundaryLanguageClass(s: string): s is BoundaryLanguageClass {
+  return s === 'ksym' || s === 'c_cpp' || s === 'js_ts' || s === 'python';
+}
+
+function parseBoundaryTaggedEntry(
+  raw: string,
+): { readonly symbol: string; readonly languageClass: BoundaryLanguageClass } | null {
+  const colon = raw.indexOf(':');
+  if (colon <= 0 || colon + 1 >= raw.length) return null;
+  const lang = raw.slice(0, colon);
+  const symbol = raw.slice(colon + 1);
+  if (!isBoundaryLanguageClass(lang) || !symbol || symbol.startsWith('static:')) return null;
+  return { symbol, languageClass: lang };
+}
+
+export function collectTransitiveHeaderImporters(
+  changedPaths: Iterable<string>,
+  importsByFile: ReadonlyMap<string, readonly string[]>,
+  totalFileCount: number,
+  headerFanoutThresholdMilli: number,
+): TransitiveHeaderImportersResult {
+  const headerImportersCountByPath: Record<string, number> = {};
+  const importersByHeader = new Map<string, Set<string>>();
+  const nestedHeaderSet = new Set<string>();
+  let nestedHeaderDetected = false;
+  let fanoutExceeded = false;
+
+  const sortedFiles = Array.from(importsByFile.keys()).sort(compareCodeUnit);
+  const sortedChanged = Array.from(changedPaths).sort(compareCodeUnit);
+
+  for (let c = 0; c < sortedChanged.length; c += 1) {
+    const chPath = sortedChanged[c];
+    if (!isHeaderRelPath(chPath)) continue;
+
+    const visitedHeaders = new Set<string>([chPath]);
+    const importers = new Set<string>();
+    const queue: string[] = [chPath];
+    let head = 0;
+    let stopBfs = false;
+
+    while (head < queue.length && !stopBfs) {
+      const curHdr = queue[head];
+      head += 1;
+      for (let i = 0; i < sortedFiles.length; i += 1) {
+        const fPath = sortedFiles[i];
+        if (fPath === curHdr || importers.has(fPath)) continue;
+        const impSpecs = importsByFile.get(fPath);
+        if (!impSpecs || impSpecs.length === 0) continue;
+        let matches = false;
+        for (let j = 0; j < impSpecs.length; j += 1) {
+          if (importSpecMatchesHeader(impSpecs[j], curHdr)) {
+            matches = true;
+            break;
+          }
+        }
+        if (!matches) continue;
+        importers.add(fPath);
+        if (isHeaderRelPath(fPath) && !visitedHeaders.has(fPath)) {
+          visitedHeaders.add(fPath);
+          nestedHeaderDetected = true;
+          nestedHeaderSet.add(fPath);
+          queue.push(fPath);
+        }
+        if (totalFileCount > 0 && importers.size * 1000 > totalFileCount * headerFanoutThresholdMilli) {
+          fanoutExceeded = true;
+          stopBfs = true;
+          break;
+        }
+      }
+    }
+
+    headerImportersCountByPath[chPath] = importers.size;
+    importersByHeader.set(chPath, importers);
+  }
+
+  return {
+    headerImportersCountByPath,
+    importersByHeader,
+    nestedHeaderDetected,
+    nestedHeaders: Array.from(nestedHeaderSet).sort(compareCodeUnit),
+    fanoutExceeded,
+  };
+}
+
+export function classifyMainBusSymbolWithHysteresis(
+  symbol: string,
+  producers: readonly string[],
+  externalConsumers: readonly string[],
+  previousMainBusSymbols: ReadonlySet<string>,
+  options: {
+    readonly promoteThreshold?: number;
+    readonly demoteThreshold?: number;
+    readonly maxList?: number;
+    readonly languageClass?: BoundaryLanguageClass;
+  } = {},
+): {
+  readonly isMainBus: boolean;
+  readonly promoted: boolean;
+  readonly demoted: boolean;
+  readonly entry?: MainBusPostingEntry;
+} {
+  const promoteThreshold = Math.max(
+    2,
+    Math.trunc(options.promoteThreshold ?? DEFAULT_MAIN_BUS_PROMOTE_THRESHOLD),
+  );
+  const demoteThreshold = Math.max(
+    1,
+    Math.min(
+      promoteThreshold - 1,
+      Math.trunc(options.demoteThreshold ?? DEFAULT_MAIN_BUS_DEMOTE_THRESHOLD),
+    ),
+  );
+  const maxList = Math.max(1, Math.trunc(options.maxList ?? MAIN_BUS_MAX_LIST));
+  const languageClass: BoundaryLanguageClass = options.languageClass ?? 'ksym';
+  const maxFanout = Math.max(producers.length, externalConsumers.length);
+  const wasMainBus = previousMainBusSymbols.has(symbol);
+  const isMainBus = wasMainBus ? maxFanout > demoteThreshold : maxFanout >= promoteThreshold;
+
+  if (!isMainBus) {
+    return {
+      isMainBus: false,
+      promoted: false,
+      demoted: wasMainBus,
+    };
+  }
+
+  const role: MainBusPostingEntry['role'] =
+    producers.length >= promoteThreshold && externalConsumers.length >= promoteThreshold
+      ? 'bidirectional_hub'
+      : producers.length > externalConsumers.length
+        ? 'producer_hub'
+        : 'consumer_hub';
+  const totalCount = producers.length + externalConsumers.length;
+  const countOnly =
+    producers.length > maxList || externalConsumers.length > maxList || totalCount > maxList;
+
+  return {
+    isMainBus: true,
+    promoted: !wasMainBus,
+    demoted: false,
+    entry: {
+      symbol,
+      role,
+      producerStacks: countOnly ? [] : [...producers],
+      consumerStacks: countOnly ? [] : [...externalConsumers],
+      producerCount: producers.length,
+      consumerCount: externalConsumers.length,
+      totalCount,
+      countOnly,
+      languageClass,
+    },
+  };
 }
 
 function validateSubsystemId(rawId: string): string {
@@ -2453,6 +2680,8 @@ function writeCatalogJsonStreaming(
           const trailingComma = eIdx + 1 < count ? ',' : '';
           const extraFlags =
             (entry.isStatic === true ? `,\n        "isStatic": true` : '') +
+            (entry.visibility ? `,\n        "visibility": ${JSON.stringify(entry.visibility)}` : '') +
+            (entry.qualifiedName ? `,\n        "qualifiedName": ${JSON.stringify(entry.qualifiedName)}` : '') +
             (entry.exported === false ? `,\n        "exported": false` : '');
           pushStr(
             `      {\n        "nuid": ${JSON.stringify(entry.nuid)},\n        "filePath": ${JSON.stringify(entry.filePath)},\n        "shard": ${JSON.stringify(entry.shard)}${extraFlags}\n      }${trailingComma}\n`,
@@ -2543,6 +2772,8 @@ export function compileSubsystemCartridge(
         const mergedSymbols = new Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>();
         const mergedExported = new Set<string>();
         const mergedConsumed = new Set<string>();
+        const mergedBoundaryExports = new Set<string>();
+        const mergedBoundaryImports = new Set<string>();
         const mergedKconfig = new Set<string>();
         const mergedSyscalls = new Set<string>();
         const mergedUapi = new Set<string>();
@@ -2640,6 +2871,12 @@ export function compileSubsystemCartridge(
             }
             for (const k of volCat.exportedKsyms) mergedExported.add(k);
             for (const k of volCat.consumedKsyms) mergedConsumed.add(k);
+            if (volCat.boundaryExports) {
+              for (const b of volCat.boundaryExports) mergedBoundaryExports.add(b);
+            }
+            if (volCat.boundaryImports) {
+              for (const b of volCat.boundaryImports) mergedBoundaryImports.add(b);
+            }
             for (const k of volCat.kconfigSymbols) mergedKconfig.add(k);
             for (const k of volCat.syscalls) mergedSyscalls.add(k);
             for (const k of volCat.uapiEndpoints) mergedUapi.add(k);
@@ -2729,6 +2966,12 @@ export function compileSubsystemCartridge(
           shardBytes,
           exportedKsyms,
           consumedKsyms: Array.from(mergedConsumed).sort(compareCodeUnit),
+          ...(mergedBoundaryExports.size > 0
+            ? { boundaryExports: Array.from(mergedBoundaryExports).sort(compareCodeUnit) }
+            : {}),
+          ...(mergedBoundaryImports.size > 0
+            ? { boundaryImports: Array.from(mergedBoundaryImports).sort(compareCodeUnit) }
+            : {}),
           kconfigSymbols,
           syscalls: Array.from(mergedSyscalls).sort(compareCodeUnit),
           uapiEndpoints: Array.from(mergedUapi).sort(compareCodeUnit),
@@ -2810,8 +3053,13 @@ export function compileSubsystemCartridge(
 
     const exportedKsymSet = new Set<string>();
     const consumedKsymSet = new Set<string>();
+    const boundaryExportSet = new Set<string>();
+    const boundaryImportSet = new Set<string>();
+    const staticOnlyCandidates = new Set<string>();
+    const nonStaticDefinedNames = new Set<string>();
     const localDefinedCSymbols = new Set<string>();
     const rawCExternCalls = new Set<string>();
+    const rawCExternDecls = new Set<string>();
     const truncatedSymbolsByPath = new Map<string, { kept: number; seen: number }>();
     const contentHashByFile = new Map<string, string>();
     const importsByFile = new Map<string, string[]>();
@@ -2979,16 +3227,132 @@ export function compileSubsystemCartridge(
             seen: file.symbolsSeen ?? file.symbols.length,
           });
         }
-        if (toAsciiLower(path.posix.extname(file.relPath)) !== '.c') return;
-        for (const sym of file.symbols) {
-          localDefinedCSymbols.add(sym.name);
-          if (!file.isTestFile && sym.kind !== 'test') {
-            for (const callee of sym.calls) {
-              if (!rawCExternCalls.has(callee)) {
-                if (rawCExternCalls.size < maxUnresolvedCalls) {
-                  rawCExternCalls.add(callee);
-                } else {
-                  rawCExternCallsOverflowDrops += 1;
+        const ext = toAsciiLower(path.posix.extname(file.relPath));
+        const isCSource = ext === '.c' || ext === '.cc' || ext === '.cpp' || ext === '.cxx';
+        const isCHeader = ext === '.h' || ext === '.hh' || ext === '.hpp' || ext === '.hxx';
+        const isJsTs =
+          ext === '.ts' ||
+          ext === '.tsx' ||
+          ext === '.mts' ||
+          ext === '.cts' ||
+          ext === '.js' ||
+          ext === '.jsx' ||
+          ext === '.mjs' ||
+          ext === '.cjs';
+        const isPy = ext === '.py';
+
+        if (isCSource || isCHeader) {
+          for (const sym of file.symbols) {
+            localDefinedCSymbols.add(sym.name);
+            const isStat = sym.visibility === 'static' || sym.isStatic === true;
+            if (isStat) {
+              staticOnlyCandidates.add(sym.name);
+            } else {
+              nonStaticDefinedNames.add(sym.name);
+              if (!file.isTestFile && sym.kind !== 'test' && sym.exported && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+                boundaryExportSet.add(`c_cpp:${sym.name}`);
+              }
+            }
+            if (isCSource && !file.isTestFile && sym.kind !== 'test') {
+              for (const callee of sym.calls) {
+                if (!rawCExternCalls.has(callee)) {
+                  if (rawCExternCalls.size < maxUnresolvedCalls) {
+                    rawCExternCalls.add(callee);
+                  } else {
+                    rawCExternCallsOverflowDrops += 1;
+                  }
+                }
+              }
+            }
+          }
+          if (isCHeader && !file.isTestFile && file.headerPrototypes) {
+            const declaredRoots = options.includeRoots && options.includeRoots.length > 0
+              ? options.includeRoots.map((r) => normalizeRelPath(r).replace(/\/+$/, ''))
+              : null;
+            const inOwnRoot =
+              !declaredRoots ||
+              declaredRoots.some((r) => normRel === r || normRel.startsWith(`${r}/`));
+            if (inOwnRoot) {
+              for (const proto of file.headerPrototypes) {
+                if (proto && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+                  boundaryExportSet.add(`c_cpp:${proto}`);
+                }
+              }
+            }
+          }
+          if (isCSource && !file.isTestFile && file.externDecls) {
+            for (const decl of file.externDecls) {
+              if (decl && rawCExternDecls.size < maxUnresolvedCalls) {
+                rawCExternDecls.add(decl);
+              }
+            }
+          }
+          return;
+        }
+
+        if (isJsTs && !file.isTestFile) {
+          for (const sym of file.symbols) {
+            if (sym.kind === 'test') continue;
+            const isStat = sym.visibility === 'static' || sym.isStatic === true;
+            if (isStat) {
+              staticOnlyCandidates.add(sym.name);
+              continue;
+            }
+            nonStaticDefinedNames.add(sym.name);
+            if (sym.exported && sym.name !== 'default' && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+              boundaryExportSet.add(`js_ts:${sym.name}`);
+            }
+          }
+          if (file.localExports) {
+            for (const expName of file.localExports) {
+              if (expName && expName !== 'default' && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+                boundaryExportSet.add(`js_ts:${expName}`);
+              }
+            }
+          }
+          for (const imp of file.imports) {
+            if (!imp.importedNames) continue;
+            for (const impName of imp.importedNames) {
+              if (impName && impName !== 'default' && boundaryImportSet.size < maxUnresolvedCalls * 4) {
+                boundaryImportSet.add(`js_ts:${impName}`);
+              }
+            }
+          }
+          return;
+        }
+
+        if (isPy && !file.isTestFile) {
+          const withoutExt = normRel.slice(0, -ext.length);
+          const modDotted = withoutExt.endsWith('/__init__')
+            ? withoutExt.slice(0, -'/__init__'.length).replace(/\//g, '.')
+            : withoutExt.replace(/\//g, '.');
+          if (modDotted && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+            boundaryExportSet.add(`python:${modDotted}`);
+            const lastDot = modDotted.lastIndexOf('.');
+            if (lastDot >= 0 && lastDot + 1 < modDotted.length) {
+              boundaryExportSet.add(`python:${modDotted.slice(lastDot + 1)}`);
+            }
+          }
+          for (const sym of file.symbols) {
+            if (sym.kind === 'test') continue;
+            const isStat = sym.visibility === 'static' || sym.isStatic === true;
+            if (isStat) {
+              staticOnlyCandidates.add(sym.name);
+              continue;
+            }
+            nonStaticDefinedNames.add(sym.name);
+            if (sym.exported && boundaryExportSet.size < maxUnresolvedCalls * 4) {
+              boundaryExportSet.add(`python:${sym.name}`);
+            }
+          }
+          for (const imp of file.imports) {
+            if (imp.specifier && !imp.specifier.startsWith('.') && boundaryImportSet.size < maxUnresolvedCalls * 4) {
+              boundaryImportSet.add(`python:${imp.specifier}`);
+            }
+            if (imp.importedNames) {
+              for (const impName of imp.importedNames) {
+                if (impName && !impName.startsWith('_') && boundaryImportSet.size < maxUnresolvedCalls * 4) {
+                  boundaryImportSet.add(`python:${impName}`);
                 }
               }
             }
@@ -3060,12 +3424,31 @@ export function compileSubsystemCartridge(
         } else {
           postLoopDroppedCount += 1;
         }
+        if (boundaryImportSet.size < maxUnresolvedCalls * 4) {
+          boundaryImportSet.add(`c_cpp:${callee}`);
+        }
       }
+    }
+    for (const decl of Array.from(rawCExternDecls).sort(compareCodeUnit)) {
+      if (!localDefinedCSymbols.has(decl) && boundaryImportSet.size < maxUnresolvedCalls * 4) {
+        boundaryImportSet.add(`c_cpp:${decl}`);
+      }
+    }
+    // W4-03: Never allow static-only symbols to leak into exportedKsyms or boundaryExports.
+    for (const stName of staticOnlyCandidates) {
+      if (nonStaticDefinedNames.has(stName)) continue;
+      exportedKsymSet.delete(stName);
+      boundaryExportSet.delete(`c_cpp:${stName}`);
+      boundaryExportSet.delete(`js_ts:${stName}`);
+      boundaryExportSet.delete(`python:${stName}`);
     }
     const unresolvedDroppedCount = rawCExternCallsOverflowDrops + postLoopDroppedCount;
     const consumedKsymsSeen = consumedKsymSet.size + unresolvedDroppedCount;
     const consumedKsymsTruncated = unresolvedDroppedCount > 0;
     rawCExternCalls.clear();
+    rawCExternDecls.clear();
+    staticOnlyCandidates.clear();
+    nonStaticDefinedNames.clear();
     localDefinedCSymbols.clear();
 
     // W2-02: Split oversized single files deterministically at AST declaration boundaries
@@ -3332,11 +3715,18 @@ export function compileSubsystemCartridge(
         }
         const symName = String(card.fields?.symbol_name ?? '').trim();
         if (!symName) continue;
+        const isStatEntry = card.fields?.visibility === 'static' || card.fields?.is_static === true;
         const entry: SubsystemCartridgeSymbolEntry = {
           nuid: card.nuid,
           filePath,
           shard,
-          ...(card.fields?.is_static === true ? { isStatic: true as const } : {}),
+          ...(isStatEntry
+            ? {
+                isStatic: true as const,
+                visibility: 'static' as const,
+                qualifiedName: String(card.fields?.qualified_name ?? qualifyStaticSymbolName(filePath, symName)),
+              }
+            : { visibility: 'public' as const }),
           ...(card.fields?.exported === false ? { exported: false as const } : {}),
         };
         const existingSym = symbolMap.get(symName);
@@ -3415,6 +3805,12 @@ export function compileSubsystemCartridge(
         shardBytes,
         exportedKsyms,
         consumedKsyms,
+        ...(boundaryExportSet.size > 0
+          ? { boundaryExports: Array.from(boundaryExportSet).sort(compareCodeUnit) }
+          : {}),
+        ...(boundaryImportSet.size > 0
+          ? { boundaryImports: Array.from(boundaryImportSet).sort(compareCodeUnit) }
+          : {}),
         kconfigSymbols,
         syscalls: Array.from(syscallSet).sort(compareCodeUnit),
         uapiEndpoints: Array.from(uapiSet).sort(compareCodeUnit),
@@ -3489,6 +3885,8 @@ export function compileSubsystemCartridge(
     symbolMap.clear();
     exportedKsymSet.clear();
     consumedKsymSet.clear();
+    boundaryExportSet.clear();
+    boundaryImportSet.clear();
     kconfigSet.clear();
     syscallSet.clear();
     uapiSet.clear();
@@ -3888,28 +4286,23 @@ export function runNottCartridgeIncrementalRebuild(
       return writeJsonCompactAtomic(prevManifestPath, nextManifest);
     };
 
-    // Count direct header importers from stored L3 Lids for fanout escalation check.
-    const headerImportersCountByPath: Record<string, number> = {};
-    const importersByHeader = new Map<string, Set<string>>();
-    for (const chPath of changedSet) {
-      if (!isHeaderRelPath(chPath)) continue;
-      let count = 0;
-      const impSet = new Set<string>();
-      for (const [fPath, lid] of existingL3) {
-        if (fPath === chPath) continue;
-        for (const impSpec of lid.imports) {
-          if (importSpecMatchesHeader(impSpec, chPath)) {
-            impSet.add(fPath);
-            count += 1;
-            break;
-          }
-        }
+    // W4-04: BFS transitive #include header importer traversal for escalation & dirty expansion.
+    const importsByFileForBfs = new Map<string, readonly string[]>();
+    for (const [fPath, lid] of existingL3) {
+      if (lid.imports && lid.imports.length > 0) {
+        importsByFileForBfs.set(fPath, lid.imports);
       }
-      headerImportersCountByPath[chPath] = count;
-      importersByHeader.set(chPath, impSet);
     }
-
     const totalFileCount = disc.relFiles.length;
+    const bfsRes = collectTransitiveHeaderImporters(
+      changedSet,
+      importsByFileForBfs,
+      totalFileCount,
+      headerFanoutThresholdMilli,
+    );
+    const headerImportersCountByPath = bfsRes.headerImportersCountByPath;
+    const importersByHeader = bfsRes.importersByHeader;
+
     const plan = Nott.planNottCartridgeRebuild({
       subsystemId,
       totalFileCount,
@@ -3924,8 +4317,11 @@ export function runNottCartridgeIncrementalRebuild(
       forceFull: options.forceFull,
     });
 
-    if (plan.mode === 'full_rebuild') {
-      const fullRes = runFull(plan.escalationReasons, plan.dirtyFiles, removedFiles, plan.dirtyFolders);
+    if (plan.mode === 'full_rebuild' || bfsRes.nestedHeaderDetected) {
+      const reasons = bfsRes.nestedHeaderDetected && !plan.escalationReasons.includes('high_fanout_header')
+        ? [...plan.escalationReasons, 'high_fanout_header' as const]
+        : plan.escalationReasons;
+      const fullRes = runFull(reasons, plan.dirtyFiles, removedFiles, plan.dirtyFolders);
       if (detectedRenames.length > 0 || prevRedirects.length > 0 || prevGeneration > 0) {
         const refreshedL3 = loadAllL3LidsForCartridge(romDir);
         persistRedirectsIfNeeded(refreshedL3);
@@ -7915,96 +8311,436 @@ export class SubsystemCartridgeShelf {
   }
 
   /**
-   * Analyzes cross-subsystem boundaries strictly from lightweight `cartridge-catalog.json`
-   * files — zero binary `.bin` shards are opened or mapped into RAM.
+   * Analyzes cross-subsystem boundaries via O(N log k) k-way external merge over
+   * sorted canonical names, caching each stack's contribution by `stackLidSha256`
+   * and collapsing high-fanout hubs into `MAIN_BUS` posting lists with hysteresis.
+   * Zero binary `.bin` shards are opened or mapped into RAM.
    */
   public analyzeCrossCartridgeBoundaries(
     role: ObserverRole = 'creator',
+    options: AnalyzeCrossCartridgeBoundariesOptions = {},
   ): CrossCartridgeBoundaryReport {
     const allowed = new Set<RomShardName>(allowedShardsForRole(role));
-    let totalSubsystems = 0;
+    const useCache = options.useCache !== false;
+    const cacheDir = path.join(this.cartridgesDir, BOUNDARY_CACHE_DIRNAME);
+    const contribCachePath = path.join(cacheDir, `contributions.${role}.json`);
+    const mergeStatePath = path.join(cacheDir, `merge-state.${role}.json`);
+
+    let cachedBySub: Record<string, CartridgeBoundaryContribution> = {};
+    if (useCache && fs.existsSync(contribCachePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(contribCachePath, 'utf8')) as {
+          version?: number;
+          entries?: Record<string, CartridgeBoundaryContribution>;
+        };
+        if (parsed?.version === BOUNDARY_CACHE_VERSION && parsed.entries && typeof parsed.entries === 'object') {
+          cachedBySub = parsed.entries;
+        }
+      } catch {
+        cachedBySub = {};
+      }
+    }
+
+    let previousMainBusSymbols: ReadonlySet<string>;
+    if (options.previousMainBusSymbols) {
+      previousMainBusSymbols = options.previousMainBusSymbols;
+    } else if (useCache && fs.existsSync(mergeStatePath)) {
+      try {
+        const parsedState = JSON.parse(fs.readFileSync(mergeStatePath, 'utf8')) as {
+          version?: number;
+          mainBusSymbols?: string[];
+        };
+        previousMainBusSymbols =
+          parsedState?.version === BOUNDARY_CACHE_VERSION && Array.isArray(parsedState.mainBusSymbols)
+            ? new Set(parsedState.mainBusSymbols)
+            : new Set();
+      } catch {
+        previousMainBusSymbols = new Set();
+      }
+    } else {
+      previousMainBusSymbols = new Set();
+    }
+
+    const discovered = discoverCartridgeDirs(this.cartridgesDir);
+    const contributions: CartridgeBoundaryContribution[] = [];
+    const nextCacheEntries: Record<string, CartridgeBoundaryContribution> = {};
     let totalColdCards = 0;
+    let cachedStacksSkipped = 0;
+    let recomputedStacks = 0;
 
-    const ksymProducers = new Map<string, Set<string>>();
-    const ksymConsumers = new Map<string, Set<string>>();
-    const kconfigSubs = new Map<string, Set<string>>();
-    const headerSubs = new Map<string, Set<string>>();
+    for (let dIdx = 0; dIdx < discovered.length; dIdx += 1) {
+      const disc = discovered[dIdx];
+      let stackLid = '';
+      const smPath = path.join(disc.romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      if (fs.existsSync(smPath)) {
+        try {
+          const sm = loadCartridgeStackManifest(disc.romDir);
+          stackLid = sm?.publicStackLidSha256 ?? '';
+        } catch {
+          stackLid = '';
+        }
+      }
+      if (!stackLid) {
+        const l1 = loadCartridgeMerkleLid(disc.romDir);
+        stackLid = l1?.publicLidSha256 ?? '';
+      }
+      const cached = cachedBySub[disc.subsystemId];
+      if (
+        useCache &&
+        stackLid &&
+        cached &&
+        cached.version === BOUNDARY_CACHE_VERSION &&
+        cached.role === role &&
+        cached.stackLidSha256 === stackLid
+      ) {
+        contributions.push(cached);
+        nextCacheEntries[disc.subsystemId] = cached;
+        totalColdCards += cached.cardCount;
+        cachedStacksSkipped += 1;
+        continue;
+      }
 
-    this.forEachCatalog((cat) => {
-      totalSubsystems += 1;
+      const cat = loadSubsystemCartridgeCatalog(disc.romDir);
+      if (!cat) continue;
+      this.statsCatalogLoads += 1;
+      recomputedStacks += 1;
       totalColdCards += cat.cardCount;
-      for (const sym of cat.exportedKsyms) {
-        let s = ksymProducers.get(sym);
-        if (!s) {
-          s = new Set();
-          ksymProducers.set(sym, s);
+
+      const effectiveLid =
+        stackLid ||
+        cat.stackLidSha256 ||
+        cat.merkleLidSha256 ||
+        `${disc.subsystemId}:${disc.catalogSize}:${cat.cardCount}`;
+
+      const prodMap = new Map<string, BoundaryLanguageClass>();
+      const addProd = (sym: string, lang: BoundaryLanguageClass): void => {
+        if (!sym || sym.startsWith('static:')) return;
+        const cur = prodMap.get(sym);
+        if (cur === undefined || BOUNDARY_LANG_PRIORITY[lang] < BOUNDARY_LANG_PRIORITY[cur]) {
+          prodMap.set(sym, lang);
         }
-        s.add(cat.subsystemId);
-      }
-      for (const sym of cat.consumedKsyms) {
-        let s = ksymConsumers.get(sym);
-        if (!s) {
-          s = new Set();
-          ksymConsumers.set(sym, s);
+      };
+      for (const sym of cat.exportedKsyms) addProd(sym, 'ksym');
+      if (cat.boundaryExports) {
+        for (const raw of cat.boundaryExports) {
+          const parsed = parseBoundaryTaggedEntry(raw);
+          if (parsed) addProd(parsed.symbol, parsed.languageClass);
         }
-        s.add(cat.subsystemId);
       }
-      for (const cfg of cat.kconfigSymbols) {
-        let s = kconfigSubs.get(cfg);
-        if (!s) {
-          s = new Set();
-          kconfigSubs.set(cfg, s);
+
+      const consMap = new Map<string, BoundaryLanguageClass>();
+      const addCons = (sym: string, lang: BoundaryLanguageClass): void => {
+        if (!sym || sym.startsWith('static:')) return;
+        const cur = consMap.get(sym);
+        if (cur === undefined || BOUNDARY_LANG_PRIORITY[lang] < BOUNDARY_LANG_PRIORITY[cur]) {
+          consMap.set(sym, lang);
         }
-        s.add(cat.subsystemId);
+      };
+      for (const sym of cat.consumedKsyms) addCons(sym, 'ksym');
+      if (cat.boundaryImports) {
+        for (const raw of cat.boundaryImports) {
+          const parsed = parseBoundaryTaggedEntry(raw);
+          if (parsed) addCons(parsed.symbol, parsed.languageClass);
+        }
       }
+
+      const producers = Array.from(prodMap.entries())
+        .map(([symbol, languageClass]) => ({ symbol, languageClass }))
+        .sort((a, b) => compareCodeUnit(a.symbol, b.symbol));
+      const consumers = Array.from(consMap.entries())
+        .map(([symbol, languageClass]) => ({ symbol, languageClass }))
+        .sort((a, b) => compareCodeUnit(a.symbol, b.symbol));
+      const kconfig = Array.from(new Set(cat.kconfigSymbols)).sort(compareCodeUnit);
+      const headerSet = new Set<string>();
       for (const f of cat.files) {
         if (!allowed.has(f.shard)) continue;
-        if (!toAsciiLower(f.filePath).endsWith('.h')) continue;
-        let s = headerSubs.get(f.filePath);
-        if (!s) {
-          s = new Set();
-          headerSubs.set(f.filePath, s);
+        if (isHeaderRelPath(f.filePath)) headerSet.add(f.filePath);
+      }
+      const headers = Array.from(headerSet).sort(compareCodeUnit);
+
+      const contrib: CartridgeBoundaryContribution = {
+        version: BOUNDARY_CACHE_VERSION,
+        subsystemId: cat.subsystemId,
+        role,
+        stackLidSha256: effectiveLid,
+        cardCount: cat.cardCount,
+        producers,
+        consumers,
+        kconfig,
+        headers,
+      };
+      contributions.push(contrib);
+      nextCacheEntries[cat.subsystemId] = contrib;
+    }
+
+    // Generic O(N log k) k-way min-heap merge helper.
+    const kwayMerge = <TNode extends { key: string }>(
+      initial: TNode[],
+      nextOf: (node: TNode) => TNode | null,
+      onKeyGroup: (key: string, group: TNode[]) => void,
+    ): number => {
+      const heap: TNode[] = [];
+      const push = (n: TNode) => {
+        heap.push(n);
+        let idx = heap.length - 1;
+        while (idx > 0) {
+          const p = (idx - 1) >> 1;
+          if (compareCodeUnit(heap[idx].key, heap[p].key) >= 0) break;
+          const tmp = heap[idx];
+          heap[idx] = heap[p];
+          heap[p] = tmp;
+          idx = p;
         }
-        s.add(cat.subsystemId);
+      };
+      const pop = (): TNode => {
+        const top = heap[0];
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          let idx = 0;
+          const len = heap.length;
+          while (true) {
+            const l = (idx << 1) + 1;
+            const r = l + 1;
+            let sm = idx;
+            if (l < len && compareCodeUnit(heap[l].key, heap[sm].key) < 0) sm = l;
+            if (r < len && compareCodeUnit(heap[r].key, heap[sm].key) < 0) sm = r;
+            if (sm === idx) break;
+            const tmp = heap[idx];
+            heap[idx] = heap[sm];
+            heap[sm] = tmp;
+            idx = sm;
+          }
+        }
+        return top;
+      };
+      for (let i = 0; i < initial.length; i += 1) push(initial[i]);
+      let uniqueKeys = 0;
+      let curKey: string | null = null;
+      let group: TNode[] = [];
+      while (heap.length > 0) {
+        const node = pop();
+        if (curKey === null) {
+          curKey = node.key;
+          group.push(node);
+        } else if (node.key === curKey) {
+          group.push(node);
+        } else {
+          uniqueKeys += 1;
+          onKeyGroup(curKey, group);
+          curKey = node.key;
+          group = [node];
+        }
+        const nxt = nextOf(node);
+        if (nxt) push(nxt);
       }
-    });
+      if (curKey !== null && group.length > 0) {
+        uniqueKeys += 1;
+        onKeyGroup(curKey, group);
+      }
+      return uniqueKeys;
+    };
 
-    const matchedKsyms: Array<{ symbol: string; producers: string[]; consumers: string[] }> = [];
-    for (const sym of Array.from(ksymProducers.keys()).sort(compareCodeUnit)) {
-      const prodSet = ksymProducers.get(sym)!;
-      const consSet = ksymConsumers.get(sym);
-      if (!consSet) continue;
-      const externalConsumers = Array.from(consSet).filter((c) => !prodSet.has(c)).sort(compareCodeUnit);
-      if (externalConsumers.length === 0) continue;
-      matchedKsyms.push({
-        symbol: sym,
-        producers: Array.from(prodSet).sort(compareCodeUnit),
-        consumers: externalConsumers,
-      });
+    type SymHeapNode = {
+      key: string;
+      kind: 'prod' | 'cons';
+      languageClass: BoundaryLanguageClass;
+      stackIdx: number;
+      itemIdx: number;
+    };
+    const symSeeds: SymHeapNode[] = [];
+    for (let s = 0; s < contributions.length; s += 1) {
+      const c = contributions[s];
+      if (c.producers.length > 0) {
+        symSeeds.push({
+          key: c.producers[0].symbol,
+          kind: 'prod',
+          languageClass: c.producers[0].languageClass,
+          stackIdx: s,
+          itemIdx: 0,
+        });
+      }
+      if (c.consumers.length > 0) {
+        symSeeds.push({
+          key: c.consumers[0].symbol,
+          kind: 'cons',
+          languageClass: c.consumers[0].languageClass,
+          stackIdx: s,
+          itemIdx: 0,
+        });
+      }
     }
 
+    const matchedKsyms: Array<{
+      symbol: string;
+      producers: string[];
+      consumers: string[];
+      languageClass?: BoundaryLanguageClass;
+    }> = [];
+    const mainBus: MainBusPostingEntry[] = [];
+    const nextMainBusSymbols: string[] = [];
+    const boundaryByLanguage: Record<BoundaryLanguageClass, number> = {
+      ksym: 0,
+      c_cpp: 0,
+      js_ts: 0,
+      python: 0,
+    };
+    let mainBusPromotedCount = 0;
+    let mainBusDemotedCount = 0;
+
+    const uniqueSymbolsScanned = kwayMerge<SymHeapNode>(
+      symSeeds,
+      (node) => {
+        const list =
+          node.kind === 'prod'
+            ? contributions[node.stackIdx].producers
+            : contributions[node.stackIdx].consumers;
+        const ni = node.itemIdx + 1;
+        if (ni >= list.length) return null;
+        return {
+          key: list[ni].symbol,
+          kind: node.kind,
+          languageClass: list[ni].languageClass,
+          stackIdx: node.stackIdx,
+          itemIdx: ni,
+        };
+      },
+      (symbol, group) => {
+        let bestLang: BoundaryLanguageClass = 'python';
+        const ksymProdSet = new Set<string>();
+        const allProdSet = new Set<string>();
+        const consSet = new Set<string>();
+        for (let i = 0; i < group.length; i += 1) {
+          const g = group[i];
+          const subId = contributions[g.stackIdx].subsystemId;
+          if (g.kind === 'prod') {
+            allProdSet.add(subId);
+            if (g.languageClass === 'ksym') ksymProdSet.add(subId);
+            if (BOUNDARY_LANG_PRIORITY[g.languageClass] < BOUNDARY_LANG_PRIORITY[bestLang]) {
+              bestLang = g.languageClass;
+            }
+          } else {
+            consSet.add(subId);
+          }
+        }
+        const prodSet = ksymProdSet.size > 0 ? ksymProdSet : allProdSet;
+        if (prodSet.size === 0 || consSet.size === 0) return;
+        const externalConsumers = Array.from(consSet)
+          .filter((cid) => !prodSet.has(cid))
+          .sort(compareCodeUnit);
+        if (externalConsumers.length === 0) return;
+        const producers = Array.from(prodSet).sort(compareCodeUnit);
+
+        // Require at least one producer & consumer sharing a compatible language family,
+        // or Linux ksym matching (which spans ksym/c_cpp seamlessly).
+        boundaryByLanguage[bestLang] += 1;
+        const cls = classifyMainBusSymbolWithHysteresis(
+          symbol,
+          producers,
+          externalConsumers,
+          previousMainBusSymbols,
+          {
+            promoteThreshold: options.promoteThreshold,
+            demoteThreshold: options.demoteThreshold,
+            maxList: options.maxList,
+            languageClass: bestLang,
+          },
+        );
+        if (cls.promoted) mainBusPromotedCount += 1;
+        if (cls.demoted) mainBusDemotedCount += 1;
+        if (cls.isMainBus && cls.entry) {
+          mainBus.push(cls.entry);
+          nextMainBusSymbols.push(symbol);
+        } else {
+          matchedKsyms.push({
+            symbol,
+            producers,
+            consumers: externalConsumers,
+            languageClass: bestLang,
+          });
+        }
+      },
+    );
+
+    type StrHeapNode = { key: string; stackIdx: number; itemIdx: number };
     const sharedKconfig: Array<{ configName: string; subsystems: string[] }> = [];
-    for (const cfg of Array.from(kconfigSubs.keys()).sort(compareCodeUnit)) {
-      const subs = Array.from(kconfigSubs.get(cfg)!).sort(compareCodeUnit);
-      if (subs.length >= 2) {
-        sharedKconfig.push({ configName: cfg, subsystems: subs });
+    const kcfgSeeds: StrHeapNode[] = [];
+    for (let s = 0; s < contributions.length; s += 1) {
+      if (contributions[s].kconfig.length > 0) {
+        kcfgSeeds.push({ key: contributions[s].kconfig[0], stackIdx: s, itemIdx: 0 });
       }
     }
+    kwayMerge<StrHeapNode>(
+      kcfgSeeds,
+      (n) => {
+        const list = contributions[n.stackIdx].kconfig;
+        const ni = n.itemIdx + 1;
+        return ni < list.length ? { key: list[ni], stackIdx: n.stackIdx, itemIdx: ni } : null;
+      },
+      (configName, group) => {
+        const subs = Array.from(new Set(group.map((g) => contributions[g.stackIdx].subsystemId))).sort(
+          compareCodeUnit,
+        );
+        if (subs.length >= 2) sharedKconfig.push({ configName, subsystems: subs });
+      },
+    );
 
     const sharedHeaders: Array<{ filePath: string; subsystems: string[] }> = [];
-    for (const fp of Array.from(headerSubs.keys()).sort(compareCodeUnit)) {
-      const subs = Array.from(headerSubs.get(fp)!).sort(compareCodeUnit);
-      if (subs.length >= 2) {
-        sharedHeaders.push({ filePath: fp, subsystems: subs });
+    const hdrSeeds: StrHeapNode[] = [];
+    for (let s = 0; s < contributions.length; s += 1) {
+      if (contributions[s].headers.length > 0) {
+        hdrSeeds.push({ key: contributions[s].headers[0], stackIdx: s, itemIdx: 0 });
+      }
+    }
+    kwayMerge<StrHeapNode>(
+      hdrSeeds,
+      (n) => {
+        const list = contributions[n.stackIdx].headers;
+        const ni = n.itemIdx + 1;
+        return ni < list.length ? { key: list[ni], stackIdx: n.stackIdx, itemIdx: ni } : null;
+      },
+      (filePath, group) => {
+        const subs = Array.from(new Set(group.map((g) => contributions[g.stackIdx].subsystemId))).sort(
+          compareCodeUnit,
+        );
+        if (subs.length >= 2) sharedHeaders.push({ filePath, subsystems: subs });
+      },
+    );
+
+    nextMainBusSymbols.sort(compareCodeUnit);
+    if (useCache && fs.existsSync(this.cartridgesDir) && !options.previousMainBusSymbols) {
+      try {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        writeJsonCompactAtomic(contribCachePath, {
+          version: BOUNDARY_CACHE_VERSION,
+          entries: nextCacheEntries,
+        });
+        writeJsonCompactAtomic(mergeStatePath, {
+          version: BOUNDARY_CACHE_VERSION,
+          mainBusSymbols: nextMainBusSymbols,
+        });
+      } catch {
+        // read-only shelf dir: non-fatal cache skip
       }
     }
 
     return {
-      totalSubsystems,
+      totalSubsystems: contributions.length,
       totalColdCards,
       matchedKsyms,
+      mainBus,
       sharedKconfig,
       sharedHeaders,
+      boundaryByLanguage,
+      mergeStats: {
+        algorithm: 'kway_merge',
+        totalStacks: contributions.length,
+        cachedStacksSkipped,
+        recomputedStacks,
+        uniqueSymbolsScanned,
+        mainBusPromotedCount,
+        mainBusDemotedCount,
+      },
     };
   }
 

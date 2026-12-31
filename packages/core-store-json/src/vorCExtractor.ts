@@ -537,6 +537,9 @@ function parseTopLevelMacroDecls(
         name: rawName,
         kind: 'const',
         exported: !isStatic,
+        ...(isStatic
+          ? { isStatic: true, visibility: 'static' as const, qualifiedName: `static:${normPath}:${rawName}` }
+          : { visibility: 'public' as const }),
         startLine,
         endLine,
         span: `${normPath}:${startLine}-${endLine}`,
@@ -618,11 +621,13 @@ interface PpDepthFrame {
  */
 export function extractCFileAst(relPath: string, sourceText: string): SourceFileAstSummary {
   const normPath = normalizeRelPath(relPath);
-  const isHeader = toAsciiLower(path.posix.extname(normPath)) === '.h';
+  const isHeader = /\.(?:h|hh|hpp|hxx)$/i.test(normPath);
   const imports: AstImportRecord[] = [];
   const symbols: AstSymbolRecord[] = [];
   const localExportSet = new Set<string>();
   const exportedByMacro = new Set<string>();
+  const externDeclSet = new Set<string>();
+  const headerProtoSet = new Set<string>();
   const initCallRefs = new Set<string>();
   const kunitCaseSet = new Set<string>();
   const dynamicReasonSet = new Set<string>();
@@ -677,7 +682,9 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       endLine: actualEnd,
       span: `${normPath}:${top.startLine}-${actualEnd}`,
       calls: Array.from(top.calls).sort(compareCodeUnit),
-      ...(top.isStatic ? { isStatic: true } : {}),
+      ...(top.isStatic
+        ? { isStatic: true, visibility: 'static' as const, qualifiedName: `static:${normPath}:${top.name}` }
+        : { visibility: 'public' as const }),
       ...(top.isOpsTable ? { isOpsTable: true } : {}),
       ...(top.symbolConfigGuards.length > 0 ? { configGuards: top.symbolConfigGuards } : {}),
       ...(callConfigGuardsObj ? { callConfigGuards: callConfigGuardsObj } : {}),
@@ -1078,11 +1085,32 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       return;
     }
 
-    // Header function prototypes: record in localExportSet WITHOUT emitting a duplicate TEC card.
+    // Extern declarations (C/C++ linkage boundaries) and header function prototypes.
+    if (/^extern\s+(?:"C"\s+)?/.test(stmt)) {
+      const strippedExtern = stmt.replace(/^extern\s+(?:"C"\s+)?/, '');
+      const fnProto = parseCFunctionHeader(strippedExtern);
+      if (fnProto && !fnProto.isStatic) {
+        externDeclSet.add(fnProto.name);
+        if (isHeader) {
+          headerProtoSet.add(fnProto.name);
+          localExportSet.add(fnProto.name);
+        }
+        return;
+      }
+      const varMatch = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*$/.exec(strippedExtern);
+      if (varMatch && !C_KEYWORDS_AND_HELPERS.has(varMatch[1])) {
+        externDeclSet.add(varMatch[1]);
+        if (isHeader) headerProtoSet.add(varMatch[1]);
+        return;
+      }
+    }
+
+    // Header function prototypes: record in localExportSet & headerProtoSet WITHOUT emitting a duplicate TEC card.
     if (isHeader) {
       const fnProto = parseCFunctionHeader(stmt);
       if (fnProto && !fnProto.isStatic) {
         localExportSet.add(fnProto.name);
+        headerProtoSet.add(fnProto.name);
       }
     }
   };
@@ -1338,6 +1366,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     const sym = symbols[i];
     const shouldExport = exportedByMacro.has(sym.name) || initCallRefs.has(sym.name);
     const shouldBeTest = kunitCaseSet.has(sym.name);
+    const effExported = shouldExport ? true : sym.exported;
+    const effStatic = !shouldExport && sym.isStatic === true;
     symbols[i] = {
       ...sym,
       name: detach(sym.name),
@@ -1349,6 +1379,11 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
       ...(sym.opsCalls && sym.opsCalls.length > 0 ? { opsCalls: sym.opsCalls.map(detach) } : {}),
       ...(shouldExport ? { exported: true } : {}),
       ...(shouldBeTest ? { kind: 'test' as AstSymbolKind } : {}),
+      ...(effStatic
+        ? { isStatic: true, visibility: 'static' as const, qualifiedName: detach(sym.qualifiedName ?? `static:${normPath}:${sym.name}`) }
+        : effExported
+          ? { visibility: 'public' as const }
+          : {}),
     };
   }
   for (let i = 0; i < imports.length; i += 1) {
@@ -1362,6 +1397,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
   const isTestFile = C_TEST_FILE_RE.test(normPath) || hasKunit;
   const dynamicReasons = Array.from(dynamicReasonSet, detach).sort(compareCodeUnit);
   const localExports = Array.from(localExportSet, detach).sort(compareCodeUnit);
+  const externDecls = Array.from(externDeclSet, detach).sort(compareCodeUnit);
+  const headerPrototypes = Array.from(headerProtoSet, detach).sort(compareCodeUnit);
   const detachedIntent = intentSummary ? detach(intentSummary) : undefined;
   const symbolsKept = symbols.length;
   const symbolsTruncated = symbolsSeen > symbolsKept;
@@ -1378,6 +1415,8 @@ export function extractCFileAst(relPath: string, sourceText: string): SourceFile
     ...(isTestFile ? { isTestFile: true } : {}),
     ...(dynamicReasons.length > 0 ? { dynamicSuspect: true, dynamicReasons } : {}),
     ...(localExports.length > 0 ? { localExports } : {}),
+    ...(externDecls.length > 0 ? { externDecls } : {}),
+    ...(headerPrototypes.length > 0 ? { headerPrototypes } : {}),
   };
 }
 
@@ -1512,7 +1551,7 @@ export function resolveCIncludeOnDisk(
 
 export const cExtractor: VorLanguageExtractor = {
   id: 'c',
-  extensions: ['.c', '.h'],
+  extensions: ['.c', '.h', '.cc', '.cpp', '.cxx', '.hh', '.hpp', '.hxx'],
   extractFile: extractCFileAst,
   resolveImport(fromRelPath, specifier, fileNuidByPath, ctx) {
     return resolveCIncludeTargetPath(fromRelPath, specifier, fileNuidByPath, ctx);
