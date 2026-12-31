@@ -33,8 +33,10 @@ import {
   compileSealShardedRom,
   perFileChunkId,
   removeRomChunkFile,
+  splitOversizedSourceFile,
   writeRomChunkFile,
   writeShardChunkDirectory,
+  type GiantFileChunkDescriptor,
   type RomShardName,
   type ShardChunkDirectoryEntry,
 } from './cartridgeRomVault.js';
@@ -128,6 +130,353 @@ export interface CartridgeStackVolumeEntry {
   readonly cardCount: number;
   readonly indexStatus: ShelfL0IndexStatus;
   readonly flags: readonly CartridgeHonestyFlag[];
+  readonly firstFilePath?: string;
+  readonly lastFilePath?: string;
+}
+
+export interface CartridgeVolumeBudget {
+  readonly minVolumeBytes: number;
+  readonly targetVolumeBytes: number;
+  readonly maxVolumeBytes: number;
+  readonly maxFilesPerVolume: number;
+  readonly maxSymbolsPerVolume: number;
+  readonly maxUnresolvedCallsPerVolume: number;
+}
+
+export const DEFAULT_CARTRIDGE_VOLUME_BUDGET: CartridgeVolumeBudget = {
+  minVolumeBytes: 2 * 1024 * 1024,
+  targetVolumeBytes: 8 * 1024 * 1024,
+  maxVolumeBytes: 16 * 1024 * 1024,
+  maxFilesPerVolume: 250,
+  maxSymbolsPerVolume: 8_000,
+  maxUnresolvedCallsPerVolume: 4_096,
+};
+
+export function resolveCartridgeVolumeBudget(
+  partial?: Partial<CartridgeVolumeBudget>,
+): CartridgeVolumeBudget {
+  const maxVolumeBytes = Math.max(
+    512,
+    Math.trunc(partial?.maxVolumeBytes ?? DEFAULT_CARTRIDGE_VOLUME_BUDGET.maxVolumeBytes),
+  );
+  const targetVolumeBytes = Math.max(
+    256,
+    Math.min(
+      maxVolumeBytes,
+      Math.trunc(partial?.targetVolumeBytes ?? DEFAULT_CARTRIDGE_VOLUME_BUDGET.targetVolumeBytes),
+    ),
+  );
+  const minVolumeBytes = Math.max(
+    1,
+    Math.min(
+      targetVolumeBytes,
+      Math.trunc(partial?.minVolumeBytes ?? DEFAULT_CARTRIDGE_VOLUME_BUDGET.minVolumeBytes),
+    ),
+  );
+  return {
+    minVolumeBytes,
+    targetVolumeBytes,
+    maxVolumeBytes,
+    maxFilesPerVolume: Math.max(
+      1,
+      Math.trunc(partial?.maxFilesPerVolume ?? DEFAULT_CARTRIDGE_VOLUME_BUDGET.maxFilesPerVolume),
+    ),
+    maxSymbolsPerVolume: Math.max(
+      1,
+      Math.trunc(partial?.maxSymbolsPerVolume ?? DEFAULT_CARTRIDGE_VOLUME_BUDGET.maxSymbolsPerVolume),
+    ),
+    maxUnresolvedCallsPerVolume: Math.max(
+      1,
+      Math.trunc(
+        partial?.maxUnresolvedCallsPerVolume ??
+          DEFAULT_CARTRIDGE_VOLUME_BUDGET.maxUnresolvedCallsPerVolume,
+      ),
+    ),
+  };
+}
+
+export interface CdcFileInput {
+  readonly relPath: string;
+  readonly byteLen: number;
+  readonly symbolCount?: number;
+  readonly unresolvedCallCount?: number;
+  readonly contentSha256?: string;
+}
+
+export interface CdcVolumePartition {
+  readonly volumeIndex: number;
+  readonly files: readonly CdcFileInput[];
+  readonly firstFilePath: string;
+  readonly lastFilePath: string;
+  readonly totalBytes: number;
+  readonly totalSymbols: number;
+  readonly totalUnresolvedCalls: number;
+  readonly singleFileSplit: boolean;
+  readonly hashDigest: string;
+}
+
+export interface CdcRebalanceResult {
+  readonly volumes: readonly CdcVolumePartition[];
+  readonly touchedVolumeIndices: readonly number[];
+  readonly untouchedVolumeIndices: readonly number[];
+  readonly cascadeBoundedToTwoVolumes: true;
+}
+
+function updateCdcRollingHash(prev: number, file: CdcFileInput): number {
+  let h = prev >>> 0;
+  const key = `${file.relPath}\0${file.contentSha256 ?? file.byteLen}`;
+  for (let i = 0; i < key.length; i += 1) {
+    h = (Math.imul(h, 31) + key.charCodeAt(i)) >>> 0;
+  }
+  return h;
+}
+
+function finalizeCdcPartition(
+  volumeIndex: number,
+  files: CdcFileInput[],
+  budget: CartridgeVolumeBudget,
+): CdcVolumePartition {
+  let totalBytes = 0;
+  let totalSymbols = 0;
+  let totalUnresolvedCalls = 0;
+  let singleFileSplit = false;
+  const d = createHash('sha256');
+  for (let i = 0; i < files.length; i += 1) {
+    const f = files[i];
+    totalBytes += Math.max(0, Math.trunc(f.byteLen));
+    totalSymbols += Math.max(0, Math.trunc(f.symbolCount ?? 0));
+    totalUnresolvedCalls += Math.max(0, Math.trunc(f.unresolvedCallCount ?? 0));
+    if (f.byteLen > budget.maxVolumeBytes) singleFileSplit = true;
+    d.update(`${f.relPath}\0${f.byteLen}\0${f.contentSha256 ?? ''}\n`, 'utf8');
+  }
+  return {
+    volumeIndex,
+    files,
+    firstFilePath: files[0]?.relPath ?? '',
+    lastFilePath: files[files.length - 1]?.relPath ?? '',
+    totalBytes,
+    totalSymbols,
+    totalUnresolvedCalls,
+    singleFileSplit,
+    hashDigest: d.digest('hex'),
+  };
+}
+
+/**
+ * Partitions code-unit-sorted files into deterministic dual-budget CDC continuation volumes.
+ * Resets the rolling hash state (`h = 0`) at every volume cut boundary for locale-independent stability.
+ */
+export function partitionFilesIntoCdcVolumes(
+  files: readonly CdcFileInput[],
+  budgetInput?: Partial<CartridgeVolumeBudget>,
+): CdcVolumePartition[] {
+  const budget = resolveCartridgeVolumeBudget(budgetInput);
+  if (files.length === 0) return [];
+  const sorted = files
+    .map((f) => ({
+      ...f,
+      relPath: normalizeRelPath(f.relPath),
+      byteLen: Math.max(0, Math.trunc(f.byteLen)),
+      symbolCount: Math.max(0, Math.trunc(f.symbolCount ?? 0)),
+      unresolvedCallCount: Math.max(0, Math.trunc(f.unresolvedCallCount ?? 0)),
+    }))
+    .sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+
+  const volumes: CdcVolumePartition[] = [];
+  let cur: CdcFileInput[] = [];
+  let curBytes = 0;
+  let curSyms = 0;
+  let curUnres = 0;
+  let h = 0; // reset to 0 on every cut boundary
+  const cutMask = 0x1f; // deterministic content-defined cut mask once >= minVolumeBytes
+
+  const flush = (): void => {
+    if (cur.length === 0) return;
+    volumes.push(finalizeCdcPartition(volumes.length, cur, budget));
+    cur = [];
+    curBytes = 0;
+    curSyms = 0;
+    curUnres = 0;
+    h = 0;
+  };
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const f = sorted[i];
+    if (
+      cur.length > 0 &&
+      (curBytes + f.byteLen > budget.maxVolumeBytes ||
+        cur.length + 1 > budget.maxFilesPerVolume ||
+        curSyms + (f.symbolCount ?? 0) > budget.maxSymbolsPerVolume ||
+        curUnres + (f.unresolvedCallCount ?? 0) > budget.maxUnresolvedCallsPerVolume)
+    ) {
+      flush();
+    }
+
+    cur.push(f);
+    curBytes += f.byteLen;
+    curSyms += f.symbolCount ?? 0;
+    curUnres += f.unresolvedCallCount ?? 0;
+    h = updateCdcRollingHash(h, f);
+
+    const hasMore = i + 1 < sorted.length;
+    if (!hasMore) break;
+
+    if (
+      f.byteLen > budget.maxVolumeBytes ||
+      curBytes >= budget.targetVolumeBytes ||
+      cur.length >= budget.maxFilesPerVolume ||
+      curSyms >= budget.maxSymbolsPerVolume ||
+      curUnres >= budget.maxUnresolvedCallsPerVolume ||
+      (curBytes >= budget.minVolumeBytes && (h & cutMask) === 0)
+    ) {
+      flush();
+    }
+  }
+  flush();
+  return volumes;
+}
+
+/**
+ * Rebalances CDC volumes after an edit/insert/delete while strictly capping cascade
+ * blast radius to at most 2 neighboring volumes (`k`, `k+1`). Volumes `k+2` and beyond
+ * are NEVER shifted or re-hashed.
+ */
+export function rebalanceCdcVolumesBounded(
+  previousVolumes: readonly CdcVolumePartition[],
+  nextFiles: readonly CdcFileInput[],
+  budgetInput?: Partial<CartridgeVolumeBudget>,
+): CdcRebalanceResult {
+  const budget = resolveCartridgeVolumeBudget(budgetInput);
+  if (previousVolumes.length === 0) {
+    const built = partitionFilesIntoCdcVolumes(nextFiles, budget);
+    return {
+      volumes: built,
+      touchedVolumeIndices: built.map((_, i) => i),
+      untouchedVolumeIndices: [],
+      cascadeBoundedToTwoVolumes: true,
+    };
+  }
+
+  const normNext = nextFiles
+    .map((f) => ({
+      ...f,
+      relPath: normalizeRelPath(f.relPath),
+      byteLen: Math.max(0, Math.trunc(f.byteLen)),
+      symbolCount: Math.max(0, Math.trunc(f.symbolCount ?? 0)),
+      unresolvedCallCount: Math.max(0, Math.trunc(f.unresolvedCallCount ?? 0)),
+    }))
+    .sort((a, b) => compareCodeUnit(a.relPath, b.relPath));
+
+  const prevByPath = new Map<string, { volIdx: number; file: CdcFileInput }>();
+  for (let v = 0; v < previousVolumes.length; v += 1) {
+    for (const f of previousVolumes[v].files) {
+      prevByPath.set(normalizeRelPath(f.relPath), { volIdx: v, file: f });
+    }
+  }
+
+  const nextByPath = new Map<string, CdcFileInput>();
+  for (const f of normNext) nextByPath.set(f.relPath, f);
+
+  let anchorVol = -1;
+  const checkAnchor = (relPath: string): void => {
+    const prev = prevByPath.get(relPath);
+    let idx: number;
+    if (prev) {
+      idx = prev.volIdx;
+    } else {
+      idx = previousVolumes.length - 1;
+      for (let v = 0; v < previousVolumes.length; v += 1) {
+        if (compareCodeUnit(relPath, previousVolumes[v].lastFilePath) <= 0) {
+          idx = v;
+          break;
+        }
+      }
+    }
+    if (anchorVol === -1 || idx < anchorVol) anchorVol = idx;
+  };
+
+  for (const [p, f] of nextByPath) {
+    const prev = prevByPath.get(p);
+    if (
+      !prev ||
+      prev.file.byteLen !== f.byteLen ||
+      (prev.file.contentSha256 ?? '') !== (f.contentSha256 ?? '') ||
+      (prev.file.symbolCount ?? 0) !== (f.symbolCount ?? 0)
+    ) {
+      checkAnchor(p);
+    }
+  }
+  for (const p of prevByPath.keys()) {
+    if (!nextByPath.has(p)) checkAnchor(p);
+  }
+
+  if (anchorVol === -1) {
+    return {
+      volumes: previousVolumes.map((v) => v),
+      touchedVolumeIndices: [],
+      untouchedVolumeIndices: previousVolumes.map((_, i) => i),
+      cascadeBoundedToTwoVolumes: true,
+    };
+  }
+
+  const k = anchorVol;
+  const hasKPlus1 = k + 1 < previousVolumes.length;
+  const tailStartIdx = hasKPlus1 ? k + 2 : k + 1;
+  const tailFirstPath =
+    tailStartIdx < previousVolumes.length ? previousVolumes[tailStartIdx].firstFilePath : null;
+
+  const prefixVols = previousVolumes.slice(0, k);
+  const tailVols = previousVolumes.slice(tailStartIdx);
+  const windowFiles: CdcFileInput[] = [];
+  const prevEndPath = k > 0 ? previousVolumes[k - 1].lastFilePath : null;
+
+  for (const f of normNext) {
+    if (prevEndPath !== null && compareCodeUnit(f.relPath, prevEndPath) <= 0) continue;
+    if (tailFirstPath !== null && compareCodeUnit(f.relPath, tailFirstPath) >= 0) continue;
+    windowFiles.push(f);
+  }
+
+  // Re-cut strictly within [k, k+1] (hard cut resets h=0 at the end of k+1 so tailVols never move).
+  const recut = windowFiles.length > 0 ? partitionFilesIntoCdcVolumes(windowFiles, budget) : [];
+  let windowVols: CdcVolumePartition[];
+  if (!hasKPlus1 || recut.length <= 2) {
+    windowVols = recut;
+  } else {
+    // Hard-cap rebalance to 2 volume slots (k, k+1) by placing overflow of k+1 back into k+1 with hard cut.
+    const slot0Files = [...recut[0].files];
+    const slot1Files: CdcFileInput[] = [];
+    for (let i = 1; i < recut.length; i += 1) {
+      for (const f of recut[i].files) slot1Files.push(f);
+    }
+    windowVols = [
+      finalizeCdcPartition(0, slot0Files, budget),
+      finalizeCdcPartition(1, slot1Files, budget),
+    ];
+  }
+
+  const merged: CdcVolumePartition[] = [];
+  const touchedVolumeIndices: number[] = [];
+  const untouchedVolumeIndices: number[] = [];
+
+  for (let i = 0; i < prefixVols.length; i += 1) {
+    untouchedVolumeIndices.push(merged.length);
+    merged.push({ ...prefixVols[i], volumeIndex: merged.length });
+  }
+  for (let i = 0; i < windowVols.length; i += 1) {
+    touchedVolumeIndices.push(merged.length);
+    merged.push({ ...windowVols[i], volumeIndex: merged.length });
+  }
+  for (let i = 0; i < tailVols.length; i += 1) {
+    untouchedVolumeIndices.push(merged.length);
+    merged.push({ ...tailVols[i], volumeIndex: merged.length });
+  }
+
+  return {
+    volumes: merged,
+    touchedVolumeIndices,
+    untouchedVolumeIndices,
+    cascadeBoundedToTwoVolumes: true,
+  };
 }
 
 export interface CartridgeStackManifest {
@@ -324,6 +673,9 @@ export interface CompileSubsystemCartridgeOptions {
   readonly serviceBox?: string;
   readonly headerCacheDir?: string;
   readonly indexerVersion?: number;
+  readonly enableMultiVolume?: boolean;
+  readonly volumeBudget?: Partial<CartridgeVolumeBudget>;
+  readonly onlyFiles?: ReadonlySet<string>;
 }
 
 export interface SubsystemCartridgeBuildReport {
@@ -1987,8 +2339,305 @@ export function compileSubsystemCartridge(
   const romDir = path.join(outRoot, subsystemId);
   const romDirExisted = fs.existsSync(romDir);
 
+  const effectiveBudget = resolveCartridgeVolumeBudget(options.volumeBudget);
+  const effectiveIndexerVersion = options.indexerVersion ?? VOR_INDEXER_VERSION;
+
   try {
     fs.mkdirSync(romDir, { recursive: true });
+
+    // Multi-volume CDC continuation compilation when explicitly enabled or budget-partitioned.
+    if (
+      !options.onlyFiles &&
+      (options.enableMultiVolume === true || options.volumeBudget !== undefined)
+    ) {
+      const disc = discoverVorSourceFiles({
+        repoRoot,
+        includeRoots: options.includeRoots,
+        includeExcludedDirs: options.includeExcludedDirs,
+        followIncludes: options.followIncludes,
+        includeSearchPaths: options.includeSearchPaths,
+        maxFiles: options.maxFiles,
+        includeTests: options.includeTests,
+      });
+      const fileInputs: CdcFileInput[] = [];
+      for (const relPath of disc.relFiles) {
+        let byteLen = 0;
+        try {
+          byteLen = fs.statSync(path.join(repoRoot, relPath)).size;
+        } catch {
+          byteLen = 0;
+        }
+        fileInputs.push({ relPath, byteLen });
+      }
+      const partitions = partitionFilesIntoCdcVolumes(fileInputs, effectiveBudget);
+      if (partitions.length > 1) {
+        const volEntries: CartridgeStackVolumeEntry[] = [];
+        const creatorLids: string[] = [];
+        const publicLids: string[] = [];
+        const mergedFiles: SubsystemCartridgeFileEntry[] = [];
+        const mergedSymbols = new Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>();
+        const mergedExported = new Set<string>();
+        const mergedConsumed = new Set<string>();
+        const mergedKconfig = new Set<string>();
+        const mergedSyscalls = new Set<string>();
+        const mergedUapi = new Set<string>();
+        const mergedOps = new Set<string>();
+        const mergedFlagsSet = new Set<CartridgeHonestyFlag>();
+        const shardCounts: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
+        const shardBytes: Record<RomShardName, number> = { public: 0, guild: 0, secret: 0 };
+        let totalFileCount = 0;
+        let totalSourceFileCount = 0;
+        let totalSymbolCount = 0;
+        let totalCardCount = 0;
+        let totalLinkCount = 0;
+        let maxHeapMb = 0;
+        let anySymbolsTruncated = false;
+        let totalTruncatedSymbolFiles = 0;
+        let totalSymbolsKept = 0;
+        let totalSymbolsSeen = 0;
+        let anyConsumedTruncated = false;
+        let totalConsumedKept = 0;
+        let totalConsumedSeen = 0;
+        let totalUnresolvedDropped = 0;
+        let anySeamsTruncated = false;
+        let totalTruncatedSeamFiles = 0;
+        let totalSeamsKept = 0;
+        let totalSeamsSeen = 0;
+        let anyTruncatedByCap = disc.truncatedByCap;
+
+        const headerCacheDirMulti = options.headerCacheDir === ''
+          ? undefined
+          : (options.headerCacheDir ?? path.join(outRoot, '.vor-header-cache'));
+
+        for (let vi = 0; vi < partitions.length; vi += 1) {
+          const part = partitions[vi];
+          const volRelDir = `vol_${String(vi).padStart(3, '0')}`;
+          const volReport = compileSubsystemCartridge({
+            repoRoot,
+            subsystemId: volRelDir,
+            outDir: romDir,
+            includeRoots: options.includeRoots,
+            includeExcludedDirs: options.includeExcludedDirs,
+            followIncludes: options.followIncludes,
+            includeSearchPaths: options.includeSearchPaths,
+            sealedPaths: options.sealedPaths,
+            maxFiles: options.maxFiles,
+            maxUnresolvedCalls: options.maxUnresolvedCalls ?? effectiveBudget.maxUnresolvedCallsPerVolume,
+            includeTests: options.includeTests,
+            scope,
+            serviceBox,
+            headerCacheDir: headerCacheDirMulti === undefined ? '' : headerCacheDirMulti,
+            indexerVersion: effectiveIndexerVersion,
+            volumeBudget: effectiveBudget,
+            onlyFiles: new Set(part.files.map((f) => f.relPath)),
+          });
+          if (volReport.heapUsedMb > maxHeapMb) maxHeapMb = volReport.heapUsedMb;
+          const volL1 = loadCartridgeMerkleLid(volReport.romDir);
+          const volPublicLid = volL1?.publicLidSha256 ?? volReport.merkleLidSha256 ?? '';
+          const volCreatorLid = volL1?.lidSha256 ?? volPublicLid;
+          creatorLids.push(volCreatorLid);
+          publicLids.push(volPublicLid);
+          const volFlags = collectCartridgeHonestyFlags({
+            indexStatus: volReport.indexStatus,
+            truncatedByCap: volReport.truncatedByCap,
+            symbolsTruncated: volReport.symbolsTruncated,
+            consumedKsymsTruncated: volReport.consumedKsymsTruncated,
+            seamsTruncated: volReport.seamsTruncated,
+            flags: volReport.flags,
+          });
+          for (const fl of volFlags) mergedFlagsSet.add(fl);
+          volEntries.push({
+            volumeIndex: vi,
+            relDir: volRelDir,
+            merkleLidSha256: volCreatorLid,
+            publicLidSha256: volPublicLid,
+            fileCount: volReport.fileCount,
+            symbolCount: volReport.symbolCount,
+            cardCount: volReport.cardCount,
+            indexStatus: volReport.indexStatus,
+            flags: volFlags,
+            firstFilePath: part.firstFilePath,
+            lastFilePath: part.lastFilePath,
+          });
+
+          const volCat = loadSubsystemCartridgeCatalog(volReport.romDir);
+          if (volCat) {
+            for (const f of volCat.files) mergedFiles.push(f);
+            for (const symName of Object.keys(volCat.symbols)) {
+              const list = volCat.symbols[symName];
+              if (!Array.isArray(list)) continue;
+              for (const e of list) {
+                const existing = mergedSymbols.get(symName);
+                if (!existing) mergedSymbols.set(symName, e);
+                else if (Array.isArray(existing)) existing.push(e);
+                else mergedSymbols.set(symName, [existing, e]);
+              }
+            }
+            for (const k of volCat.exportedKsyms) mergedExported.add(k);
+            for (const k of volCat.consumedKsyms) mergedConsumed.add(k);
+            for (const k of volCat.kconfigSymbols) mergedKconfig.add(k);
+            for (const k of volCat.syscalls) mergedSyscalls.add(k);
+            for (const k of volCat.uapiEndpoints) mergedUapi.add(k);
+            for (const k of volCat.opsTables) mergedOps.add(k);
+          }
+          totalFileCount += volReport.fileCount;
+          totalSourceFileCount += volReport.sourceFileCount ?? volReport.fileCount;
+          totalSymbolCount += volReport.symbolCount;
+          totalCardCount += volReport.cardCount;
+          totalLinkCount += volReport.linkCount;
+          shardCounts.public += volReport.shardCounts.public;
+          shardCounts.guild += volReport.shardCounts.guild;
+          shardCounts.secret += volReport.shardCounts.secret;
+          shardBytes.public += volReport.shardBytes.public;
+          shardBytes.guild += volReport.shardBytes.guild;
+          shardBytes.secret += volReport.shardBytes.secret;
+          if (volReport.truncatedByCap) anyTruncatedByCap = true;
+          if (volReport.symbolsTruncated) anySymbolsTruncated = true;
+          totalTruncatedSymbolFiles += volReport.truncatedSymbolFilesCount;
+          totalSymbolsKept += volReport.symbolsKept;
+          totalSymbolsSeen += volReport.symbolsSeen;
+          if (volReport.consumedKsymsTruncated) anyConsumedTruncated = true;
+          totalConsumedKept += volReport.consumedKsymsKept;
+          totalConsumedSeen += volReport.consumedKsymsSeen;
+          totalUnresolvedDropped += volReport.unresolvedDroppedCount ?? 0;
+          if (volReport.seamsTruncated) anySeamsTruncated = true;
+          totalTruncatedSeamFiles += volReport.truncatedSeamFilesCount;
+          totalSeamsKept += volReport.seamsKept;
+          totalSeamsSeen += volReport.seamsSeen;
+        }
+
+        mergedFiles.sort((a, b) => compareCodeUnit(a.filePath, b.filePath) || compareCodeUnit(a.nuid, b.nuid));
+        const mergedFlags = Array.from(mergedFlagsSet).sort(compareCodeUnit);
+        const rollup = computeHonestyRollup(
+          mergedFlags,
+          anyTruncatedByCap || anySymbolsTruncated || anyConsumedTruncated || anySeamsTruncated
+            ? 'TRUNCATED'
+            : 'INDEXED',
+        );
+        const indexStatus: 'INDEXED' | 'TRUNCATED' =
+          rollup.indexStatus === 'TRUNCATED' ? 'TRUNCATED' : 'INDEXED';
+        const stackLidSha256 = computeStackLidSha256(subsystemId, creatorLids);
+        const publicStackLidSha256 = computeStackLidSha256(subsystemId, publicLids);
+        const exportedKsyms = Array.from(mergedExported).sort(compareCodeUnit);
+        const kconfigSymbols = Array.from(mergedKconfig).sort(compareCodeUnit);
+
+        const stackManifest: CartridgeStackManifest = {
+          version: STACK_MANIFEST_VERSION,
+          shelfVersion: SHELF_VERSION,
+          subsystemId,
+          scope,
+          volumeCount: volEntries.length,
+          stackLidSha256,
+          publicStackLidSha256,
+          indexStatus,
+          truncated: rollup.truncated,
+          truncatedReason: rollup.truncatedReason,
+          flags: mergedFlags,
+          volumes: volEntries,
+        };
+        writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME), stackManifest);
+        writeFileAtomicWithRetry(
+          path.join(romDir, 'manifest.json'),
+          JSON.stringify({
+            version: 1,
+            magic: ROM_MAGIC,
+            multiVolume: true,
+            volumeCount: volEntries.length,
+            shardCounts,
+            beaconsByShard: { public: [], guild: [], secret: [] },
+            crossingsByShard: { public: [], guild: [], secret: [] },
+          }),
+          'utf8',
+        );
+        const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
+        const mergedCatalogShell: SubsystemCartridgeCatalog = {
+          version: 1,
+          subsystemId,
+          scope,
+          includeRoots: [...disc.includeRoots],
+          fileCount: mergedFiles.length,
+          sourceFileCount: totalSourceFileCount,
+          symbolCount: totalSymbolCount,
+          cardCount: totalCardCount,
+          linkCount: totalLinkCount,
+          shardCounts,
+          shardBytes,
+          exportedKsyms,
+          consumedKsyms: Array.from(mergedConsumed).sort(compareCodeUnit),
+          kconfigSymbols,
+          syscalls: Array.from(mergedSyscalls).sort(compareCodeUnit),
+          uapiEndpoints: Array.from(mergedUapi).sort(compareCodeUnit),
+          opsTables: Array.from(mergedOps).sort(compareCodeUnit),
+          files: mergedFiles,
+          symbols: {},
+          indexStatus,
+          truncatedByCap: anyTruncatedByCap,
+          ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+          symbolsTruncated: anySymbolsTruncated,
+          truncatedSymbolFilesCount: totalTruncatedSymbolFiles,
+          symbolsKept: totalSymbolsKept,
+          symbolsSeen: totalSymbolsSeen,
+          consumedKsymsTruncated: anyConsumedTruncated,
+          consumedKsymsKept: totalConsumedKept,
+          consumedKsymsSeen: totalConsumedSeen,
+          unresolvedDroppedCount: totalUnresolvedDropped,
+          seamsTruncated: anySeamsTruncated,
+          truncatedSeamFilesCount: totalTruncatedSeamFiles,
+          seamsKept: totalSeamsKept,
+          seamsSeen: totalSeamsSeen,
+          indexerVersion: effectiveIndexerVersion,
+          merkleLidSha256: publicStackLidSha256,
+          shelfVersion: SHELF_VERSION,
+          volumeCount: volEntries.length,
+          volumeIndex: 0,
+          stackLidSha256: publicStackLidSha256,
+          flags: mergedFlags,
+        };
+        writeCatalogJsonStreaming(catalogPath, mergedCatalogShell, mergedSymbols);
+
+        return {
+          ok: true,
+          subsystemId,
+          romDir,
+          catalogPath,
+          fileCount: mergedFiles.length,
+          sourceFileCount: totalSourceFileCount,
+          symbolCount: totalSymbolCount,
+          cardCount: totalCardCount,
+          linkCount: totalLinkCount,
+          shardCounts,
+          shardBytes,
+          exportedKsymsCount: exportedKsyms.length,
+          kconfigCount: kconfigSymbols.length,
+          heapUsedMb: Math.max(
+            maxHeapMb,
+            Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10,
+          ),
+          indexStatus,
+          truncatedByCap: anyTruncatedByCap,
+          ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+          symbolsTruncated: anySymbolsTruncated,
+          truncatedSymbolFilesCount: totalTruncatedSymbolFiles,
+          symbolsKept: totalSymbolsKept,
+          symbolsSeen: totalSymbolsSeen,
+          consumedKsymsTruncated: anyConsumedTruncated,
+          consumedKsymsKept: totalConsumedKept,
+          consumedKsymsSeen: totalConsumedSeen,
+          unresolvedDroppedCount: totalUnresolvedDropped,
+          seamsTruncated: anySeamsTruncated,
+          truncatedSeamFilesCount: totalTruncatedSeamFiles,
+          seamsKept: totalSeamsKept,
+          seamsSeen: totalSeamsSeen,
+          indexerVersion: effectiveIndexerVersion,
+          merkleLidSha256: publicStackLidSha256,
+          shelfVersion: SHELF_VERSION,
+          volumeCount: volEntries.length,
+          volumeIndex: 0,
+          stackLidSha256: publicStackLidSha256,
+          flags: mergedFlags,
+        };
+      }
+    }
 
     const headerCacheDir = options.headerCacheDir === ''
       ? undefined
@@ -2001,11 +2650,10 @@ export function compileSubsystemCartridge(
     const truncatedSymbolsByPath = new Map<string, { kept: number; seen: number }>();
     const contentHashByFile = new Map<string, string>();
     const importsByFile = new Map<string, string[]>();
-    const effectiveIndexerVersion = options.indexerVersion ?? VOR_INDEXER_VERSION;
     const maxUnresolvedCalls =
       options.maxUnresolvedCalls !== undefined && Number.isFinite(options.maxUnresolvedCalls)
         ? Math.max(1, Math.trunc(options.maxUnresolvedCalls))
-        : MAX_UNRESOLVED_CALL_KSYMS;
+        : effectiveBudget.maxUnresolvedCallsPerVolume;
     let rawCExternCallsOverflowDrops = 0;
 
     const CART_LINK_SPILL_MAX_BUFFERED = 1_024;
@@ -2197,6 +2845,7 @@ export function compileSubsystemCartridge(
         ? { sealedPaths: options.sealedPaths }
         : {}),
       ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+      ...(options.onlyFiles ? { onlyFiles: options.onlyFiles } : {}),
     });
 
     const liveCards = vorRes.cards as CoreCardRecord[];
@@ -2254,6 +2903,82 @@ export function compileSubsystemCartridge(
     rawCExternCalls.clear();
     localDefinedCSymbols.clear();
 
+    // W2-02: Split oversized single files deterministically at AST declaration boundaries
+    // (fallback: newline-aligned byte cuts) before writing Urðarbrunnr ROM chunks.
+    const splitFileMetaByPath = new Map<
+      string,
+      { readonly chunkCount: number; readonly chunkIds: readonly string[]; readonly descriptors: readonly GiantFileChunkDescriptor[] }
+    >();
+    {
+      const modByFp = new Map<string, CoreCardRecord>();
+      const tecsByFp = new Map<string, CoreCardRecord[]>();
+      for (const card of liveCards) {
+        const fp = normalizeRelPath(String(card.fields?.file_path ?? ''));
+        if (!fp) continue;
+        const sig = String(card.sig || card.type || '').trim().toUpperCase();
+        if (sig === 'MOD' && !modByFp.has(fp)) modByFp.set(fp, card);
+        else if (sig === 'TEC') {
+          const list = tecsByFp.get(fp);
+          if (list) list.push(card);
+          else tecsByFp.set(fp, [card]);
+        }
+      }
+      for (const [fp, modCard] of modByFp) {
+        const absFile = path.join(repoRoot, fp);
+        let fileSize = 0;
+        try {
+          fileSize = fs.statSync(absFile).size;
+        } catch {
+          continue;
+        }
+        if (fileSize <= effectiveBudget.maxVolumeBytes) continue;
+        let src = '';
+        try {
+          src = fs.readFileSync(absFile, 'utf8');
+        } catch {
+          continue;
+        }
+        const shard = classifyCardRomShard(modCard);
+        const tecs = tecsByFp.get(fp) ?? [];
+        const lineStarts: number[] = [];
+        for (const t of tecs) {
+          const sl = Number(t.fields?.start_line);
+          if (Number.isFinite(sl) && sl > 0) lineStarts.push(Math.trunc(sl));
+        }
+        const splitRes = splitOversizedSourceFile(fp, src, {
+          shard,
+          targetBytes: effectiveBudget.targetVolumeBytes,
+          maxBytes: effectiveBudget.maxVolumeBytes,
+          symbolLineStarts: lineStarts,
+        });
+        if (!splitRes.split) continue;
+        splitFileMetaByPath.set(fp, {
+          chunkCount: splitRes.chunks.length,
+          chunkIds: splitRes.chunks.map((c) => c.chunkId),
+          descriptors: splitRes.chunks,
+        });
+        const modFields = (modCard.fields ?? {}) as Record<string, unknown>;
+        modFields.chunk_id = splitRes.chunks[0].chunkId;
+        modFields.chunk_count = splitRes.chunks.length;
+        modFields.chunk_boundary_sha256 = splitRes.chunks[0].boundarySha256;
+        modFields.single_file_split = true;
+        for (const t of tecs) {
+          const sl = Math.trunc(Number(t.fields?.start_line) || 1);
+          let chosen = splitRes.chunks[splitRes.chunks.length - 1];
+          for (let ci = 0; ci < splitRes.chunks.length; ci += 1) {
+            const desc = splitRes.chunks[ci];
+            if (sl >= desc.startLine && sl <= desc.endLine) {
+              chosen = desc;
+              break;
+            }
+          }
+          const tf = (t.fields ?? {}) as Record<string, unknown>;
+          tf.chunk_id = chosen.chunkId;
+          tf.chunk_boundary_sha256 = chosen.boundarySha256;
+        }
+      }
+    }
+
     const romCompileReport = compileSealShardedRom(romDir, liveCards, [], {
       chunkMode: 'per_file',
       storageMode: 'per_file_chunks',
@@ -2306,8 +3031,13 @@ export function compileSubsystemCartridge(
       const shard = shardByFile.get(fp) ?? 'public';
       const contentSha256 = contentHashByFile.get(fp) ?? '';
       if (!contentSha256) continue; // skip config seam pseudo-cards from source L3 Lids
-      const cid = perFileChunkId(shard, fp);
-      const chunkSha256 = chunkHashes[cid] ?? '';
+      const splitMeta = splitFileMetaByPath.get(fp);
+      const cid = splitMeta ? splitMeta.chunkIds[0] : perFileChunkId(shard, fp);
+      const chunkSha256 = splitMeta
+        ? createHash('sha256')
+            .update(splitMeta.chunkIds.map((id) => chunkHashes[id] ?? '').join('\0'), 'utf8')
+            .digest('hex')
+        : (chunkHashes[cid] ?? '');
       const fImports = importsByFile.get(fp) ?? [];
       const l3 = buildL3LidFromFileCards(
         effectiveIndexerVersion,
@@ -2394,6 +3124,8 @@ export function compileSubsystemCartridge(
           nonSealedSeamsKept += seamKept;
           nonSealedSeamsSeen += seamSeen;
           if (seamTrunc) truncatedSeamFilesCount += 1;
+          const splitMeta = splitFileMetaByPath.get(filePath);
+          const fileFlags: CartridgeHonestyFlag[] = splitMeta ? ['SINGLE_FILE_SPLIT'] : [];
           if (trunc) {
             truncatedSymbolFilesCount += 1;
             nonSealedDroppedSymbols += Math.max(0, trunc.seen - trunc.kept);
@@ -2407,6 +3139,7 @@ export function compileSubsystemCartridge(
               ...(seamTrunc
                 ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
                 : {}),
+              ...(splitMeta ? { flags: fileFlags, chunkCount: splitMeta.chunkCount } : {}),
             });
           } else {
             files.push({
@@ -2416,10 +3149,17 @@ export function compileSubsystemCartridge(
               ...(seamTrunc
                 ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
                 : {}),
+              ...(splitMeta ? { flags: fileFlags, chunkCount: splitMeta.chunkCount } : {}),
             });
           }
         } else {
-          files.push({ filePath, nuid: card.nuid, shard });
+          const splitMeta = splitFileMetaByPath.get(filePath);
+          files.push({
+            filePath,
+            nuid: card.nuid,
+            shard,
+            ...(splitMeta ? { flags: ['SINGLE_FILE_SPLIT' as const], chunkCount: splitMeta.chunkCount } : {}),
+          });
         }
       } else if (sig === 'TEC') {
         if (!isSealedOrSecret) {
@@ -4913,10 +5653,68 @@ export class SubsystemCartridgeShelf {
       }
       list.push(e);
     }
+    const findVolumeRelDirForFile = (
+      romDir: string,
+      filePath: string,
+    ): string | null => {
+      const smPath = path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      if (!fs.existsSync(smPath)) return null;
+      const sm = loadCartridgeStackManifest(romDir);
+      if (!sm || sm.volumeCount <= 1 || sm.volumes.length <= 1) return null;
+      const norm = normalizeRelPath(filePath);
+      let lo = 0;
+      let hi = sm.volumes.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const v = sm.volumes[mid];
+        if (v.firstFilePath && compareCodeUnit(norm, v.firstFilePath) < 0) {
+          hi = mid - 1;
+        } else if (v.lastFilePath && compareCodeUnit(norm, v.lastFilePath) > 0) {
+          lo = mid + 1;
+        } else {
+          return v.relDir;
+        }
+      }
+      return null;
+    };
+
     const hits: SubsystemCartridgeLookupHit[] = [];
     const openedCartridges = Array.from(grouped.keys()).sort(compareCodeUnit);
     for (const subId of openedCartridges) {
       const subEntries = grouped.get(subId)!;
+      const baseRomDir = this.getRomDir(subId);
+      const smPath = path.join(baseRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(baseRomDir) : null;
+      if (sm && sm.volumeCount > 1) {
+        const byVol = new Map<string, ShelfL0RouteEntry[]>();
+        for (const entry of subEntries) {
+          const volRel = findVolumeRelDirForFile(baseRomDir, entry.filePath) ?? sm.volumes[0]?.relDir ?? '.';
+          const list = byVol.get(volRel);
+          if (list) list.push(entry);
+          else byVol.set(volRel, [entry]);
+        }
+        for (const [volRel, volEntries] of byVol) {
+          const volRomDir = path.join(baseRomDir, volRel);
+          this.statsRomOpens += 1;
+          const volReader = new SealShardedRomReader(volRomDir, role, { nuidOnly: true });
+          try {
+            for (const entry of volEntries) {
+              const card = volReader.readCardByNuid(entry.nuid);
+              if (!card) continue;
+              hits.push({
+                subsystemId: subId,
+                nuid: entry.nuid,
+                filePath: entry.filePath,
+                shard: entry.shard,
+                card,
+              });
+            }
+          } finally {
+            volReader.close();
+          }
+        }
+        continue;
+      }
       this.withRoleReader(
         subId,
         role,
