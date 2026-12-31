@@ -981,11 +981,48 @@ async function main() {
         );
         return;
       }
+      if (action === 'compact') {
+        const retentionArg = flags['retention-generations'];
+        const retentionGenerations =
+          retentionArg !== undefined ? Number(retentionArg) : undefined;
+        try {
+          const compactReport = shelf.compactL0Index({
+            ...(retentionGenerations !== undefined && Number.isFinite(retentionGenerations)
+              ? { retentionGenerations }
+              : {}),
+            ...(flags.out ? { outPath: path.resolve(String(flags.out)) } : {}),
+          });
+          console.log(JSON.stringify(compactReport, null, 2));
+        } catch (err) {
+          if (err instanceof ShelfL0Error) {
+            console.error(
+              JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: err.code,
+                  error: err.message,
+                  indexPath: err.indexPath,
+                  remediation: err.remediation,
+                },
+                null,
+                2,
+              ),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          throw err;
+        }
+        return;
+      }
       if (action === 'query') {
-        const sym = flags.symbol;
-        const file = flags.file;
+        const symPrefix = flags['symbol-prefix'];
+        const filePrefix = flags['file-prefix'];
+        const isPrefixMode = flags.prefix === '1' || Boolean(symPrefix) || Boolean(filePrefix);
+        const sym = symPrefix ?? flags.symbol;
+        const file = filePrefix ?? flags.file;
         if (!sym && !file) {
-          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath>) [--subsystem <id1,id2>] [--l0-index <path>] [--role creator|external]');
+          console.error('Usage: odin-cli cartridge query --dir <dir> (--symbol <name> | --file <relPath> | --symbol-prefix <pfx> | --file-prefix <pfx>) [--prefix] [--max-hits N] [--max-blocks N] [--subsystem <id1,id2>] [--l0-index <path>] [--role creator|external]');
           process.exitCode = 1;
           return;
         }
@@ -993,16 +1030,30 @@ async function main() {
         const subsystemIds = rawSubFilter
           ? String(rawSubFilter).split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
+        const maxPrefixHitsRaw = flags['max-prefix-hits'] ?? flags['max-hits'];
+        const maxBlocksRaw = flags['max-blocks-scanned'] ?? flags['max-blocks'];
         const qOpts = {
           role,
           autoMount: false,
           ...(subsystemIds && subsystemIds.length > 0 ? { subsystemIds } : {}),
+          ...(maxPrefixHitsRaw !== undefined && Number.isFinite(Number(maxPrefixHitsRaw))
+            ? { maxPrefixHits: Number(maxPrefixHitsRaw) }
+            : {}),
+          ...(maxBlocksRaw !== undefined && Number.isFinite(Number(maxBlocksRaw))
+            ? { maxBlocksScanned: Number(maxBlocksRaw) }
+            : {}),
         };
         let res;
         try {
-          res = sym
-            ? shelf.querySymbolWithHonesty(String(sym), qOpts)
-            : shelf.queryFileWithHonesty(String(file), qOpts);
+          if (isPrefixMode) {
+            res = sym
+              ? shelf.querySymbolPrefixWithHonesty(String(sym), qOpts)
+              : shelf.queryFilePrefixWithHonesty(String(file), qOpts);
+          } else {
+            res = sym
+              ? shelf.querySymbolWithHonesty(String(sym), qOpts)
+              : shelf.queryFileWithHonesty(String(file), qOpts);
+          }
         } catch (err) {
           if (err instanceof ShelfL0Error) {
             console.error(
@@ -1025,17 +1076,35 @@ async function main() {
         }
         console.log(
           JSON.stringify(
-            {
-              ok: true,
-              hits: res.hits,
-              usedL0Index: res.usedL0Index,
-              indexStatus: res.indexStatus,
-              answerLabel: res.answerLabel,
-              canAssertAbsent: res.canAssertAbsent,
-              truncatedCartridges: res.truncatedCartridges,
-              openedCartridges: res.openedCartridges,
-              catalogsLoaded: res.catalogsLoaded,
-            },
+            isPrefixMode
+              ? {
+                  ok: true,
+                  hits: res.hits,
+                  matchedKeys: res.matchedKeys,
+                  usedL0Index: res.usedL0Index,
+                  blocksScanned: res.blocksScanned,
+                  truncated: res.truncated,
+                  truncatedReason: res.truncatedReason,
+                  maxPrefixHits: res.maxPrefixHits,
+                  maxBlocksScanned: res.maxBlocksScanned,
+                  indexStatus: res.indexStatus,
+                  answerLabel: res.answerLabel,
+                  canAssertAbsent: res.canAssertAbsent,
+                  truncatedCartridges: res.truncatedCartridges,
+                  openedCartridges: res.openedCartridges,
+                  catalogsLoaded: res.catalogsLoaded,
+                }
+              : {
+                  ok: true,
+                  hits: res.hits,
+                  usedL0Index: res.usedL0Index,
+                  indexStatus: res.indexStatus,
+                  answerLabel: res.answerLabel,
+                  canAssertAbsent: res.canAssertAbsent,
+                  truncatedCartridges: res.truncatedCartridges,
+                  openedCartridges: res.openedCartridges,
+                  catalogsLoaded: res.catalogsLoaded,
+                },
             null,
             2,
           ),
@@ -1069,7 +1138,7 @@ async function main() {
         console.log(JSON.stringify(report, null, 2));
         return;
       }
-      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, build-index, rebuild, reroll, list, query, boundaries`);
+      console.error(`Unknown cartridge action: ${action}. Expected one of: build, build-all, build-index, rebuild, reroll, compact, list, query, boundaries`);
       process.exitCode = 1;
     } finally {
       shelf.closeAll();

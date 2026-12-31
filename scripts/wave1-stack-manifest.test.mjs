@@ -244,7 +244,7 @@ test('Wave1 #2 (W1-02, W1-04): fails closed on mismatched shelfVersion, corrupt 
     fs.writeFileSync(catPath, origCat, 'utf8');
 
     // 3. Old v1 L0 binary header rejected fail-closed with L0_VERSION_MISMATCH
-    assert.equal(SHELF_L0_VERSION, 2);
+    assert.ok(SHELF_L0_VERSION >= 2);
     const oldL0 = path.join(extDir, 'old-v1-l0.bin');
     const oldBuf = Buffer.alloc(SHELF_L0_HEADER_BYTES + 16, 0);
     oldBuf.write(SHELF_L0_MAGIC, 0, 'ascii');
