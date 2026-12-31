@@ -57,14 +57,19 @@ export const CARTRIDGE_MERKLE_LIDS_DIR = 'lids';
 export const CARTRIDGE_L1_LID_RELPATH = 'lids/L1/cartridge-lid.json';
 export const CARTRIDGE_STACK_MANIFEST_FILENAME = 'stack-manifest.json';
 export const STACK_MANIFEST_VERSION = 1;
-export const SHELF_VERSION = 2;
+export const SHELF_VERSION = 3;
 export const KERNEL_ROOT_LID_FILENAME = 'kernel-root-lid.json';
 export const CARTRIDGE_CATALOG_DELTA_FILENAME = 'catalog-delta.jsonl';
 export const SHELF_L0_INDEX_FILENAME = 'l0-routing.bin';
 export const SHELF_L0_MAGIC = 'ODL0IDX1';
-export const SHELF_L0_VERSION = 2;
+export const SHELF_L0_VERSION = 3;
 export const SHELF_L0_HEADER_BYTES = 32; // [8B magic][4B version][4B flags][8B metaOffset][8B metaLength]
-const DEFAULT_L0_BLOCK_TARGET_BYTES = 16_384;
+export const DEFAULT_L0_BLOCK_TARGET_BYTES = 16_384;
+export const DEFAULT_L0_BLOCK_MAX_KEYS = 128;
+export const DEFAULT_L0_MAX_PREFIX_HITS = 64;
+export const DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED = 8;
+export const DEFAULT_SLOT_HINT_COMPACTION_THRESHOLD = 0.05;
+export const DEFAULT_TOMBSTONE_RETENTION_GENERATIONS = 1;
 const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
 const L0_RUN_READ_CHUNK_BYTES = 16_384;
 const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -479,6 +484,162 @@ export function rebalanceCdcVolumesBounded(
   };
 }
 
+export interface SlotRoutingHeader {
+  readonly slotHint: number;
+  readonly stableNuid: string;
+  readonly subsystemId?: string;
+  readonly filePath?: string;
+  readonly shard?: RomShardName;
+}
+
+export interface CartridgeRenameInput {
+  readonly fromNuid: string;
+  readonly toNuid: string;
+  readonly fromPath: string;
+  readonly toPath: string;
+  readonly contentSha256?: string;
+}
+
+export interface CartridgeRenameRedirectEntry {
+  readonly fromNuid: string;
+  readonly toNuid: string;
+  readonly fromPath: string;
+  readonly toPath: string;
+  readonly redirectDepth: 1;
+  readonly createdGeneration: number;
+  readonly lastUpdatedGeneration: number;
+  readonly contentSha256?: string;
+}
+
+export interface ShelfL0RedirectEntry {
+  readonly subsystemId: string;
+  readonly fromNuid: string;
+  readonly toNuid: string;
+  readonly fromPath: string;
+  readonly toPath: string;
+  readonly redirectDepth: 1;
+}
+
+export interface TombstoneCompactionResult {
+  readonly retained: readonly CartridgeRenameRedirectEntry[];
+  readonly pruned: readonly CartridgeRenameRedirectEntry[];
+  readonly retainedCount: number;
+  readonly prunedCount: number;
+}
+
+export function applyFlattenedRenameRedirects(
+  existingRedirects: readonly CartridgeRenameRedirectEntry[],
+  renames: readonly CartridgeRenameInput[],
+  currentGeneration: number,
+): CartridgeRenameRedirectEntry[] {
+  const byFrom = new Map<string, CartridgeRenameRedirectEntry>();
+  const incomingByTarget = new Map<string, Set<string>>();
+  const addIncoming = (target: string, from: string): void => {
+    let set = incomingByTarget.get(target);
+    if (!set) {
+      set = new Set<string>();
+      incomingByTarget.set(target, set);
+    }
+    set.add(from);
+  };
+  const removeIncoming = (target: string, from: string): void => {
+    const set = incomingByTarget.get(target);
+    if (!set) return;
+    set.delete(from);
+    if (set.size === 0) incomingByTarget.delete(target);
+  };
+
+  for (let i = 0; i < existingRedirects.length; i += 1) {
+    const entry = existingRedirects[i];
+    if (!entry.fromNuid || !entry.toNuid || entry.fromNuid === entry.toNuid) continue;
+    byFrom.set(entry.fromNuid, { ...entry, redirectDepth: 1 });
+    addIncoming(entry.toNuid, entry.fromNuid);
+  }
+
+  for (let i = 0; i < renames.length; i += 1) {
+    const rn = renames[i];
+    const fromNuid = rn.fromNuid;
+    const toNuid = rn.toNuid;
+    if (!fromNuid || !toNuid || fromNuid === toNuid) continue;
+
+    // Eagerly flatten any existing redirects targeting fromNuid so redirectDepth <= 1 always holds.
+    const incoming = incomingByTarget.get(fromNuid);
+    if (incoming) {
+      const prevFroms = Array.from(incoming);
+      incomingByTarget.delete(fromNuid);
+      for (let j = 0; j < prevFroms.length; j += 1) {
+        const prevFrom = prevFroms[j];
+        if (prevFrom === toNuid) {
+          // Rename cycle (e.g. A -> B -> A): collapse and remove redundant tombstone.
+          byFrom.delete(prevFrom);
+          continue;
+        }
+        const prevEntry = byFrom.get(prevFrom);
+        if (!prevEntry) continue;
+        byFrom.set(prevFrom, {
+          ...prevEntry,
+          toNuid,
+          toPath: rn.toPath,
+          redirectDepth: 1,
+          lastUpdatedGeneration: currentGeneration,
+          ...(rn.contentSha256 ? { contentSha256: rn.contentSha256 } : {}),
+        });
+        addIncoming(toNuid, prevFrom);
+      }
+    }
+
+    const existingForFrom = byFrom.get(fromNuid);
+    if (existingForFrom) {
+      removeIncoming(existingForFrom.toNuid, fromNuid);
+    }
+
+    byFrom.set(fromNuid, {
+      fromNuid,
+      toNuid,
+      fromPath: rn.fromPath,
+      toPath: rn.toPath,
+      redirectDepth: 1,
+      createdGeneration: currentGeneration,
+      lastUpdatedGeneration: currentGeneration,
+      ...(rn.contentSha256 ? { contentSha256: rn.contentSha256 } : {}),
+    });
+    addIncoming(toNuid, fromNuid);
+  }
+
+  return Array.from(byFrom.values()).sort((a, b) => compareCodeUnit(a.fromNuid, b.fromNuid));
+}
+
+export function compactRenameTombstones(
+  redirects: readonly CartridgeRenameRedirectEntry[],
+  currentGeneration: number,
+  liveReferencedFromNuids: ReadonlySet<string>,
+  options: { readonly retentionGenerations?: number } = {},
+): TombstoneCompactionResult {
+  const minRetention = Math.max(
+    1,
+    Math.trunc(options.retentionGenerations ?? DEFAULT_TOMBSTONE_RETENTION_GENERATIONS),
+  );
+  const retained: CartridgeRenameRedirectEntry[] = [];
+  const pruned: CartridgeRenameRedirectEntry[] = [];
+  for (let i = 0; i < redirects.length; i += 1) {
+    const entry = redirects[i];
+    const age = currentGeneration - entry.lastUpdatedGeneration;
+    if (age < minRetention || liveReferencedFromNuids.has(entry.fromNuid)) {
+      retained.push(entry);
+    } else {
+      pruned.push(entry);
+    }
+  }
+  retained.sort((a, b) => compareCodeUnit(a.fromNuid, b.fromNuid));
+  pruned.sort((a, b) => compareCodeUnit(a.fromNuid, b.fromNuid));
+  return {
+    retained,
+    pruned,
+    retainedCount: retained.length,
+    prunedCount: pruned.length,
+  };
+}
+
 export interface CartridgeStackManifest {
   readonly version: 1;
   readonly shelfVersion: number;
@@ -493,6 +654,8 @@ export interface CartridgeStackManifest {
   readonly flags: readonly CartridgeHonestyFlag[];
   readonly volumes: readonly CartridgeStackVolumeEntry[];
   readonly compatAdaptedFromV1?: boolean;
+  readonly generation?: number;
+  readonly redirects?: readonly CartridgeRenameRedirectEntry[];
 }
 
 const KNOWN_HONESTY_FLAGS = new Set<string>([
@@ -2121,6 +2284,8 @@ export interface CartridgeCallLinkEntry {
   readonly shard: RomShardName;
   readonly subsystemId: string;
   readonly configGuards?: readonly string[];
+  readonly sourceRouting?: SlotRoutingHeader;
+  readonly targetRouting?: SlotRoutingHeader;
   readonly confirmation: 'Box-confirmed';
 }
 
@@ -3563,6 +3728,11 @@ export function runNottCartridgeIncrementalRebuild(
       continue;
     }
 
+    const prevManifestPath = path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+    const prevStackManifest = fs.existsSync(prevManifestPath) ? loadCartridgeStackManifest(romDir) : null;
+    const prevGeneration = prevStackManifest?.generation ?? 0;
+    const prevRedirects = prevStackManifest?.redirects ?? [];
+
     const existingL3 = loadAllL3LidsForCartridge(romDir);
     const { kconfigFiles, buildFiles } = scanCartridgeConfigFiles(
       repoRoot,
@@ -3617,6 +3787,107 @@ export function runNottCartridgeIncrementalRebuild(
     modifiedFiles.sort(compareCodeUnit);
     removedFiles.sort(compareCodeUnit);
 
+    // Detect exact-content file renames (removed + added with identical contentSha256).
+    const detectedRenames: Array<{
+      fromPath: string;
+      toPath: string;
+      prevL3: CartridgeFileMerkleLid;
+      contentSha256: string;
+    }> = [];
+    if (removedFiles.length > 0 && addedFiles.length > 0) {
+      const removedByHash = new Map<string, CartridgeFileMerkleLid[]>();
+      for (let i = 0; i < removedFiles.length; i += 1) {
+        const rp = removedFiles[i];
+        const prevL3 = existingL3.get(rp);
+        if (!prevL3 || !prevL3.contentSha256) continue;
+        const list = removedByHash.get(prevL3.contentSha256);
+        if (list) list.push(prevL3);
+        else removedByHash.set(prevL3.contentSha256, [prevL3]);
+      }
+      for (let i = 0; i < addedFiles.length; i += 1) {
+        const ap = addedFiles[i];
+        const hash = currentHashes.get(ap);
+        if (!hash) continue;
+        const candidates = removedByHash.get(hash);
+        if (!candidates || candidates.length === 0) continue;
+        const prevL3 = candidates.shift()!;
+        if (candidates.length === 0) removedByHash.delete(hash);
+        detectedRenames.push({
+          fromPath: prevL3.filePath,
+          toPath: ap,
+          prevL3,
+          contentSha256: hash,
+        });
+      }
+    }
+
+    const buildRenameInputs = (
+      newL3ByPath: ReadonlyMap<string, CartridgeFileMerkleLid>,
+    ): CartridgeRenameInput[] => {
+      const out: CartridgeRenameInput[] = [];
+      for (let i = 0; i < detectedRenames.length; i += 1) {
+        const dr = detectedRenames[i];
+        const nextL3 = newL3ByPath.get(dr.toPath);
+        if (!nextL3) continue;
+        if (dr.prevL3.fileNuid && nextL3.fileNuid && dr.prevL3.fileNuid !== nextL3.fileNuid) {
+          out.push({
+            fromNuid: dr.prevL3.fileNuid,
+            toNuid: nextL3.fileNuid,
+            fromPath: dr.fromPath,
+            toPath: dr.toPath,
+            contentSha256: dr.contentSha256,
+          });
+        }
+        const nextSymByKindName = new Map<string, CartridgeMerkleSymbolSummary>();
+        const nextSymByName = new Map<string, CartridgeMerkleSymbolSummary>();
+        for (let s = 0; s < nextL3.symbols.length; s += 1) {
+          const sym = nextL3.symbols[s];
+          const kn = `${sym.kind}\0${sym.name}`;
+          if (!nextSymByKindName.has(kn)) nextSymByKindName.set(kn, sym);
+          if (!nextSymByName.has(sym.name)) nextSymByName.set(sym.name, sym);
+        }
+        for (let s = 0; s < dr.prevL3.symbols.length; s += 1) {
+          const oldSym = dr.prevL3.symbols[s];
+          const match =
+            nextSymByKindName.get(`${oldSym.kind}\0${oldSym.name}`) ??
+            nextSymByName.get(oldSym.name);
+          if (match && oldSym.nuid && match.nuid && oldSym.nuid !== match.nuid) {
+            out.push({
+              fromNuid: oldSym.nuid,
+              toNuid: match.nuid,
+              fromPath: dr.fromPath,
+              toPath: dr.toPath,
+              contentSha256: dr.contentSha256,
+            });
+          }
+        }
+      }
+      return out;
+    };
+
+    const persistRedirectsIfNeeded = (
+      newL3ByPath: ReadonlyMap<string, CartridgeFileMerkleLid>,
+    ): number => {
+      if (detectedRenames.length === 0 && prevRedirects.length === 0 && prevGeneration === 0) {
+        return 0;
+      }
+      if (!fs.existsSync(prevManifestPath)) return 0;
+      const curManifest = loadCartridgeStackManifest(romDir);
+      if (!curManifest) return 0;
+      const nextGeneration = prevGeneration + (detectedRenames.length > 0 ? 1 : 0);
+      const renameInputs = detectedRenames.length > 0 ? buildRenameInputs(newL3ByPath) : [];
+      const nextRedirects =
+        renameInputs.length > 0
+          ? applyFlattenedRenameRedirects(prevRedirects, renameInputs, nextGeneration)
+          : prevRedirects;
+      const nextManifest: CartridgeStackManifest = {
+        ...curManifest,
+        generation: nextGeneration,
+        redirects: nextRedirects,
+      };
+      return writeJsonCompactAtomic(prevManifestPath, nextManifest);
+    };
+
     // Count direct header importers from stored L3 Lids for fanout escalation check.
     const headerImportersCountByPath: Record<string, number> = {};
     const importersByHeader = new Map<string, Set<string>>();
@@ -3654,9 +3925,12 @@ export function runNottCartridgeIncrementalRebuild(
     });
 
     if (plan.mode === 'full_rebuild') {
-      results.push(
-        runFull(plan.escalationReasons, plan.dirtyFiles, removedFiles, plan.dirtyFolders),
-      );
+      const fullRes = runFull(plan.escalationReasons, plan.dirtyFiles, removedFiles, plan.dirtyFolders);
+      if (detectedRenames.length > 0 || prevRedirects.length > 0 || prevGeneration > 0) {
+        const refreshedL3 = loadAllL3LidsForCartridge(romDir);
+        persistRedirectsIfNeeded(refreshedL3);
+      }
+      results.push(fullRes);
       continue;
     }
 
@@ -3691,14 +3965,17 @@ export function runNottCartridgeIncrementalRebuild(
       }
     }
     if (totalFileCount > 0 && dirtyExtractSet.size * 1000 > totalFileCount * maxIncrementalDirtyRatioMilli) {
-      results.push(
-        runFull(
-          ['dirty_ratio_exceeded'],
-          Array.from(dirtyExtractSet).sort(compareCodeUnit),
-          removedFiles,
-          Array.from(dirtyFolderSet).sort(compareCodeUnit),
-        ),
+      const fullRes = runFull(
+        ['dirty_ratio_exceeded'],
+        Array.from(dirtyExtractSet).sort(compareCodeUnit),
+        removedFiles,
+        Array.from(dirtyFolderSet).sort(compareCodeUnit),
       );
+      if (detectedRenames.length > 0 || prevRedirects.length > 0 || prevGeneration > 0) {
+        const refreshedL3 = loadAllL3LidsForCartridge(romDir);
+        persistRedirectsIfNeeded(refreshedL3);
+      }
+      results.push(fullRes);
       continue;
     }
 
@@ -3897,12 +4174,21 @@ export function runNottCartridgeIncrementalRebuild(
     );
     bytesWritten += writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_L1_LID_RELPATH), nextL1);
 
-    const prevManifestPath = path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
     if (fs.existsSync(prevManifestPath)) {
       const prevManifest = loadCartridgeStackManifest(romDir);
       if (prevManifest && prevManifest.volumeCount === 1 && prevManifest.volumes.length === 1) {
         const nextPublicStackLid = computeStackLidSha256(subsystemId, [nextL1.publicLidSha256]);
         const nextCreatorStackLid = computeStackLidSha256(subsystemId, [nextL1.lidSha256]);
+        const hasRedirectState = detectedRenames.length > 0 || prevRedirects.length > 0 || prevGeneration > 0;
+        const nextGeneration = hasRedirectState
+          ? prevGeneration + (detectedRenames.length > 0 ? 1 : 0)
+          : undefined;
+        const renameInputs = detectedRenames.length > 0 ? buildRenameInputs(existingL3) : [];
+        const nextRedirects = hasRedirectState
+          ? (renameInputs.length > 0
+              ? applyFlattenedRenameRedirects(prevRedirects, renameInputs, nextGeneration!)
+              : prevRedirects)
+          : undefined;
         const updatedManifest: CartridgeStackManifest = {
           ...prevManifest,
           stackLidSha256: nextCreatorStackLid,
@@ -3914,6 +4200,8 @@ export function runNottCartridgeIncrementalRebuild(
               publicLidSha256: nextL1.publicLidSha256,
             },
           ],
+          ...(nextGeneration !== undefined ? { generation: nextGeneration } : {}),
+          ...(nextRedirects !== undefined ? { redirects: nextRedirects } : {}),
         };
         bytesWritten += writeJsonCompactAtomic(prevManifestPath, updatedManifest);
       }
@@ -3999,6 +4287,9 @@ export interface ShelfL0Meta {
   readonly version: number;
   readonly shelfVersion: number;
   readonly blockTargetBytes: number;
+  readonly blockMaxKeys: number;
+  readonly maxObservedBlockBytes: number;
+  readonly sparseFenceBytes: number;
   readonly fingerprint: string;
   readonly cartridges: readonly ShelfL0CartridgeMeta[];
   readonly symbolKeyCount: number;
@@ -4009,11 +4300,24 @@ export interface ShelfL0Meta {
   readonly symbolFences: readonly ShelfL0FenceEntry[];
   readonly fileFences: readonly ShelfL0FenceEntry[];
   readonly nuidFences: readonly ShelfL0FenceEntry[];
+  readonly redirects?: readonly ShelfL0RedirectEntry[];
+}
+
+export function computeSparseFenceTableBytes(
+  fences: readonly ShelfL0FenceEntry[],
+): number {
+  let total = 0;
+  for (let i = 0; i < fences.length; i += 1) {
+    // Flat typed-array budget: UTF-8 key bytes + 8B offset + 2B keyLen + 2B flags/pad
+    total += Buffer.byteLength(fences[i][0], 'utf8') + 12;
+  }
+  return total;
 }
 
 export interface BuildShelfL0IndexOptions {
   readonly outPath?: string;
   readonly blockTargetBytes?: number;
+  readonly blockMaxKeys?: number;
   readonly maxRunEntries?: number;
 }
 
@@ -4028,6 +4332,9 @@ export interface ShelfL0BuildReport {
   readonly duplicateFileEntries?: number;
   readonly totalCatalogFileCount?: number;
   readonly nuidEntryCount: number;
+  readonly blockMaxKeys: number;
+  readonly maxObservedBlockBytes: number;
+  readonly sparseFenceBytes: number;
   readonly metaBytes: number;
   readonly fileBytes: number;
   readonly spilledRunCount: number;
@@ -4039,6 +4346,7 @@ export interface ShelfL0RouteEntry {
   readonly nuid: string;
   readonly filePath: string;
   readonly shard: RomShardName;
+  readonly slotHint: number;
 }
 
 export interface ShelfL0RouteResult {
@@ -4048,6 +4356,59 @@ export interface ShelfL0RouteResult {
   readonly truncatedCartridges: readonly string[];
   readonly canAssertAbsent: boolean;
   readonly answerLabel: ShelfL0AnswerLabel;
+  readonly redirectedFrom?: string;
+}
+
+export interface ShelfL0PrefixLookupOptions extends SubsystemCartridgeLookupOptions {
+  readonly maxPrefixHits?: number;
+  readonly maxBlocksScanned?: number;
+}
+
+export interface ShelfL0PrefixRouteResult extends ShelfL0RouteResult {
+  readonly matchedKeys: readonly string[];
+  readonly blocksScanned: number;
+  readonly truncated: boolean;
+  readonly truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null;
+  readonly maxPrefixHits: number;
+  readonly maxBlocksScanned: number;
+}
+
+export interface SubsystemCartridgePrefixLookupResult extends SubsystemCartridgeLookupResult {
+  readonly matchedKeys: readonly string[];
+  readonly blocksScanned: number;
+  readonly truncated: boolean;
+  readonly truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null;
+  readonly maxPrefixHits: number;
+  readonly maxBlocksScanned: number;
+}
+
+export interface ShelfSlotHintDiagnostics {
+  readonly slotHintLookups: number;
+  readonly slotHintMissCount: number;
+  readonly slotHintMissRatio: number;
+  readonly compactionThreshold: number;
+  readonly compactionSuggested: boolean;
+  readonly diagnosticCode: 'SLOT_HINT_MISS' | null;
+}
+
+export interface ShelfRoutingHeaderResolveResult {
+  readonly hit: SubsystemCartridgeLookupHit | null;
+  readonly slotHintHit: boolean;
+  readonly slotHintMiss: boolean;
+  readonly redirected: boolean;
+  readonly redirectedFrom?: string;
+  readonly resolvedSlotHint: number;
+  readonly diagnostics: ShelfSlotHintDiagnostics;
+}
+
+export interface ShelfCompactionReport {
+  readonly ok: true;
+  readonly l0Report: ShelfL0BuildReport;
+  readonly tombstonesRetained: number;
+  readonly tombstonesPruned: number;
+  readonly slotHintMissesBefore: number;
+  readonly slotHintMissesAfter: 0;
+  readonly diagnostics: ShelfSlotHintDiagnostics;
 }
 
 export interface SubsystemCartridgeLookupOptions {
@@ -4105,6 +4466,10 @@ export interface SubsystemCartridgeShelfStats {
   readonly l0IndexActive: boolean;
   readonly openReaderCount: number;
   readonly maxOpenReaders: number;
+  readonly slotHintLookups: number;
+  readonly slotHintMisses: number;
+  readonly slotHintMissRatio: number;
+  readonly compactionSuggested: boolean;
 }
 
 type L0SymOrFileTuple = readonly [
@@ -4113,8 +4478,15 @@ type L0SymOrFileTuple = readonly [
   shardCode: number,
   nuid: string,
   filePath: string,
+  slotHint: number,
 ];
-type L0NuidTuple = readonly [nuid: string, subIdx: number, shardCode: number, filePath: string];
+type L0NuidTuple = readonly [
+  nuid: string,
+  subIdx: number,
+  shardCode: number,
+  filePath: string,
+  slotHint: number,
+];
 
 function compareSymOrFileTuple(a: L0SymOrFileTuple, b: L0SymOrFileTuple): number {
   return (
@@ -4122,7 +4494,8 @@ function compareSymOrFileTuple(a: L0SymOrFileTuple, b: L0SymOrFileTuple): number
     a[1] - b[1] ||
     compareCodeUnit(a[4], b[4]) ||
     compareCodeUnit(a[3], b[3]) ||
-    a[2] - b[2]
+    a[2] - b[2] ||
+    a[5] - b[5]
   );
 }
 
@@ -4131,8 +4504,33 @@ function compareNuidTuple(a: L0NuidTuple, b: L0NuidTuple): number {
     compareCodeUnit(a[0], b[0]) ||
     a[1] - b[1] ||
     compareCodeUnit(a[3], b[3]) ||
-    a[2] - b[2]
+    a[2] - b[2] ||
+    a[4] - b[4]
   );
+}
+
+function resolveVolumeSlotHint(
+  stackManifest: CartridgeStackManifest | null,
+  filePath: string,
+): number {
+  if (!stackManifest || stackManifest.volumeCount <= 1 || stackManifest.volumes.length <= 1) {
+    return 0;
+  }
+  const norm = normalizeRelPath(filePath);
+  let lo = 0;
+  let hi = stackManifest.volumes.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = stackManifest.volumes[mid];
+    if (v.firstFilePath && compareCodeUnit(norm, v.firstFilePath) < 0) {
+      hi = mid - 1;
+    } else if (v.lastFilePath && compareCodeUnit(norm, v.lastFilePath) > 0) {
+      lo = mid + 1;
+    } else {
+      return v.volumeIndex;
+    }
+  }
+  return 0;
 }
 
 class L0RunLineReader<T> {
@@ -4381,6 +4779,7 @@ export function buildShelfL0Index(
     ? path.resolve(options.outPath)
     : path.join(resolvedDir, SHELF_L0_INDEX_FILENAME);
   const blockTargetBytes = Math.max(256, Math.trunc(options.blockTargetBytes ?? DEFAULT_L0_BLOCK_TARGET_BYTES));
+  const blockMaxKeys = Math.max(1, Math.trunc(options.blockMaxKeys ?? DEFAULT_L0_BLOCK_MAX_KEYS));
   const maxRunEntries = Math.max(4, Math.trunc(options.maxRunEntries ?? DEFAULT_L0_MAX_RUN_ENTRIES));
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -4413,11 +4812,26 @@ export function buildShelfL0Index(
 
     let expectedFileEntries = 0;
     let sumCatalogFileCount = 0;
+    const allRedirects: ShelfL0RedirectEntry[] = [];
     for (const disc of discovered) {
       const cat = loadSubsystemCartridgeCatalog(disc.romDir);
       if (!cat) continue;
       const subIdx = cartridges.length;
       const stackManifest = loadCartridgeStackManifest(disc.romDir);
+      if (stackManifest?.redirects && stackManifest.redirects.length > 0) {
+        for (let ri = 0; ri < stackManifest.redirects.length; ri += 1) {
+          const rd = stackManifest.redirects[ri];
+          if (!rd.fromNuid || !rd.toNuid || rd.fromNuid === rd.toNuid) continue;
+          allRedirects.push({
+            subsystemId: cat.subsystemId,
+            fromNuid: rd.fromNuid,
+            toNuid: rd.toNuid,
+            fromPath: rd.fromPath,
+            toPath: rd.toPath,
+            redirectDepth: 1,
+          });
+        }
+      }
       const flags = collectCartridgeHonestyFlags({
         indexStatus: cat.indexStatus,
         truncatedByCap: cat.truncatedByCap,
@@ -4475,8 +4889,9 @@ export function buildShelfL0Index(
           const entry = entries[e];
           const shardCode = SHARD_TO_CODE[entry.shard] ?? 0;
           const filePath = normalizeRelPath(entry.filePath);
-          symCollector.push([symName, subIdx, shardCode, entry.nuid, filePath]);
-          nuidCollector.push([entry.nuid, subIdx, shardCode, filePath]);
+          const slotHint = resolveVolumeSlotHint(stackManifest, filePath);
+          symCollector.push([symName, subIdx, shardCode, entry.nuid, filePath, slotHint]);
+          nuidCollector.push([entry.nuid, subIdx, shardCode, filePath, slotHint]);
         }
       }
 
@@ -4485,13 +4900,14 @@ export function buildShelfL0Index(
         const fileEntry = cat.files[f];
         const shardCode = SHARD_TO_CODE[fileEntry.shard] ?? 0;
         const filePath = normalizeRelPath(fileEntry.filePath);
+        const slotHint = resolveVolumeSlotHint(stackManifest, filePath);
         const tupleKey = `${shardCode}\0${fileEntry.nuid}\0${filePath}`;
         if (!seenFileTuples.has(tupleKey)) {
           seenFileTuples.add(tupleKey);
           expectedFileEntries += 1;
         }
-        fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath]);
-        nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath]);
+        fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath, slotHint]);
+        nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath, slotHint]);
       }
     }
 
@@ -4505,13 +4921,15 @@ export function buildShelfL0Index(
       getKey: (t: TTuple) => string,
       toEntry: (t: TTuple) => TEntry,
       sameTuple: (a: TTuple, b: TTuple) => boolean,
-    ): { fences: ShelfL0FenceEntry[]; keyCount: number; entryCount: number } => {
+    ): { fences: ShelfL0FenceEntry[]; keyCount: number; entryCount: number; maxBlockBytes: number } => {
       const fences: ShelfL0FenceEntry[] = [];
       let keyCount = 0;
       let entryCount = 0;
+      let maxBlockBytes = 0;
 
       let blockChunks: Buffer[] = [];
       let blockBytes = 0;
+      let blockKeyCount = 0;
       let blockFirstKey = '';
 
       const flushBlock = () => {
@@ -4519,9 +4937,11 @@ export function buildShelfL0Index(
         const joined = blockChunks.length === 1 ? blockChunks[0] : Buffer.concat(blockChunks);
         fs.writeSync(outFd, joined, 0, joined.length, writeOffset);
         fences.push([blockFirstKey, writeOffset, joined.length]);
+        if (joined.length > maxBlockBytes) maxBlockBytes = joined.length;
         writeOffset += joined.length;
         blockChunks = [];
         blockBytes = 0;
+        blockKeyCount = 0;
         blockFirstKey = '';
       };
 
@@ -4532,14 +4952,48 @@ export function buildShelfL0Index(
       const emitGroup = () => {
         if (curKey === null || curEntries.length === 0) return;
         const lineBuf = Buffer.from(`${JSON.stringify([curKey, curEntries])}\n`, 'utf8');
-        if (blockBytes > 0 && blockBytes + lineBuf.length > blockTargetBytes) {
-          flushBlock();
+        if (lineBuf.length <= blockTargetBytes) {
+          if (
+            blockBytes > 0 &&
+            (blockKeyCount >= blockMaxKeys || blockBytes + lineBuf.length > blockTargetBytes)
+          ) {
+            flushBlock();
+          }
+          if (blockBytes === 0) {
+            blockFirstKey = curKey;
+          }
+          blockChunks.push(lineBuf);
+          blockBytes += lineBuf.length;
+          blockKeyCount += 1;
+        } else {
+          // Split oversized hub key across consecutive bounded blocks so no normal block exceeds blockTargetBytes.
+          if (blockBytes > 0) flushBlock();
+          const keyOverhead = Buffer.byteLength(JSON.stringify(curKey), 'utf8') + 6; // ["key",[]]\n
+          let chunkEntries: TEntry[] = [];
+          let chunkEstBytes = keyOverhead;
+          const flushHubChunk = () => {
+            if (chunkEntries.length === 0) return;
+            const cBuf = Buffer.from(`${JSON.stringify([curKey, chunkEntries])}\n`, 'utf8');
+            blockFirstKey = curKey!;
+            blockChunks.push(cBuf);
+            blockBytes = cBuf.length;
+            blockKeyCount = 1;
+            flushBlock();
+            chunkEntries = [];
+            chunkEstBytes = keyOverhead;
+          };
+          for (let ei = 0; ei < curEntries.length; ei += 1) {
+            const ent = curEntries[ei];
+            const entLen = Buffer.byteLength(JSON.stringify(ent), 'utf8');
+            const entBytes = entLen + (chunkEntries.length > 0 ? 1 : 0);
+            if (chunkEntries.length > 0 && chunkEstBytes + entBytes > blockTargetBytes) {
+              flushHubChunk();
+            }
+            chunkEntries.push(ent);
+            chunkEstBytes += entLen + (chunkEntries.length > 1 ? 1 : 0);
+          }
+          flushHubChunk();
         }
-        if (blockBytes === 0) {
-          blockFirstKey = curKey;
-        }
-        blockChunks.push(lineBuf);
-        blockBytes += lineBuf.length;
         keyCount += 1;
         entryCount += curEntries.length;
         curEntries = [];
@@ -4568,35 +5022,35 @@ export function buildShelfL0Index(
 
       emitGroup();
       flushBlock();
-      return { fences, keyCount, entryCount };
+      return { fences, keyCount, entryCount, maxBlockBytes };
     };
 
     const symSection = writeSection<
       L0SymOrFileTuple,
-      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string]
+      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string, slotHint: number]
     >(
       symCollector,
       (t) => t[0],
-      (t) => [t[1], t[2], t[3], t[4]],
-      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
+      (t) => [t[1], t[2], t[3], t[4], t[5]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5],
     );
     const fileSection = writeSection<
       L0SymOrFileTuple,
-      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string]
+      readonly [subIdx: number, shardCode: number, nuid: string, filePath: string, slotHint: number]
     >(
       fileCollector,
       (t) => t[0],
-      (t) => [t[1], t[2], t[3], t[4]],
-      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
+      (t) => [t[1], t[2], t[3], t[4], t[5]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5],
     );
     const nuidSection = writeSection<
       L0NuidTuple,
-      readonly [subIdx: number, shardCode: number, filePath: string]
+      readonly [subIdx: number, shardCode: number, filePath: string, slotHint: number]
     >(
       nuidCollector,
       (t) => t[0],
-      (t) => [t[1], t[2], t[3]],
-      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3],
+      (t) => [t[1], t[2], t[3], t[4]],
+      (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
     );
 
     if (fileSection.entryCount !== expectedFileEntries) {
@@ -4605,9 +5059,28 @@ export function buildShelfL0Index(
       );
     }
 
+    allRedirects.sort(
+      (a, b) =>
+        compareCodeUnit(a.fromNuid, b.fromNuid) ||
+        compareCodeUnit(a.subsystemId, b.subsystemId),
+    );
+    const maxObservedBlockBytes = Math.max(
+      symSection.maxBlockBytes,
+      fileSection.maxBlockBytes,
+      nuidSection.maxBlockBytes,
+    );
+    const sparseFenceBytes =
+      computeSparseFenceTableBytes(symSection.fences) +
+      computeSparseFenceTableBytes(fileSection.fences) +
+      computeSparseFenceTableBytes(nuidSection.fences);
+
     const fpHash = createHash('sha256');
     for (const c of cartridges) {
       fpHash.update(`${SHELF_VERSION}\0${c.subsystemId}\0${c.catalogSize}\0${c.cardCount}\0${c.symbolCount}\0${c.fileCount}\0${c.indexStatus}\0${c.volumeCount}\0${c.merkleLidSha256 ?? ''}\0${c.stackLidSha256 ?? ''}\n`);
+    }
+    for (let ri = 0; ri < allRedirects.length; ri += 1) {
+      const rd = allRedirects[ri];
+      fpHash.update(`R\0${rd.subsystemId}\0${rd.fromNuid}\0${rd.toNuid}\n`);
     }
     const fingerprint = fpHash.digest('hex');
 
@@ -4615,6 +5088,9 @@ export function buildShelfL0Index(
       version: SHELF_L0_VERSION,
       shelfVersion: SHELF_VERSION,
       blockTargetBytes,
+      blockMaxKeys,
+      maxObservedBlockBytes,
+      sparseFenceBytes,
       fingerprint,
       cartridges,
       symbolKeyCount: symSection.keyCount,
@@ -4625,6 +5101,7 @@ export function buildShelfL0Index(
       symbolFences: symSection.fences,
       fileFences: fileSection.fences,
       nuidFences: nuidSection.fences,
+      ...(allRedirects.length > 0 ? { redirects: allRedirects } : {}),
     };
 
     const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
@@ -4655,6 +5132,9 @@ export function buildShelfL0Index(
       duplicateFileEntries: fileSection.entryCount - fileSection.keyCount,
       totalCatalogFileCount: sumCatalogFileCount,
       nuidEntryCount: nuidSection.entryCount,
+      blockMaxKeys,
+      maxObservedBlockBytes,
+      sparseFenceBytes,
       metaBytes: metaBuf.length,
       fileBytes: writeOffset,
       spilledRunCount:
@@ -4692,6 +5172,7 @@ class ShelfL0IndexReader {
   public readonly metaBytes: number;
   public readonly mtimeMs: number;
   private readonly fd: number;
+  private readonly redirectByFromNuid: Map<string, ShelfL0RedirectEntry>;
   private closed = false;
   public blockReads = 0;
 
@@ -4819,6 +5300,15 @@ class ShelfL0IndexReader {
       this.fd = fd;
       this.meta = parsed;
       this.metaBytes = metaLength;
+      this.redirectByFromNuid = new Map();
+      if (Array.isArray(parsed.redirects)) {
+        for (let i = 0; i < parsed.redirects.length; i += 1) {
+          const rd = parsed.redirects[i];
+          if (rd && typeof rd.fromNuid === 'string' && typeof rd.toNuid === 'string') {
+            this.redirectByFromNuid.set(rd.fromNuid, rd);
+          }
+        }
+      }
     } catch (err) {
       try {
         fs.closeSync(fd);
@@ -4829,32 +5319,17 @@ class ShelfL0IndexReader {
     }
   }
 
-  private lookupRawLine(
-    fences: readonly ShelfL0FenceEntry[],
-    key: string,
+  private readBlockMatchingKey(
+    fence: ShelfL0FenceEntry,
+    prefixBuf: Buffer,
   ): unknown[] | null {
-    if (this.closed || fences.length === 0) return null;
-    let lo = 0;
-    let hi = fences.length - 1;
-    let cand = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (compareCodeUnit(fences[mid][0], key) <= 0) {
-        cand = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    if (cand < 0) return null;
-    const [, offset, byteLen] = fences[cand];
+    const [, offset, byteLen] = fence;
     if (byteLen <= 0) return null;
     const buf = Buffer.allocUnsafe(byteLen);
     const read = fs.readSync(this.fd, buf, 0, byteLen, offset);
     this.blockReads += 1;
     if (read <= 0) return null;
     const slice = read === byteLen ? buf : buf.subarray(0, read);
-    const prefixBuf = Buffer.from(`[${JSON.stringify(key)},`, 'utf8');
     let start = 0;
     while (start < slice.length) {
       const nl = slice.indexOf(10, start);
@@ -4872,12 +5347,162 @@ class ShelfL0IndexReader {
     return null;
   }
 
+  private lookupRawLine(
+    fences: readonly ShelfL0FenceEntry[],
+    key: string,
+  ): unknown[] | null {
+    if (this.closed || fences.length === 0) return null;
+    let lo = 0;
+    let hi = fences.length - 1;
+    let idx = fences.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (compareCodeUnit(fences[mid][0], key) >= 0) {
+        idx = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    const prefixBuf = Buffer.from(`[${JSON.stringify(key)},`, 'utf8');
+    if (idx < fences.length && fences[idx][0] === key) {
+      // Collect across consecutive continuation blocks if this hub key was split.
+      let combined: unknown[] | null = null;
+      for (let b = idx; b < fences.length && fences[b][0] === key; b += 1) {
+        const part = this.readBlockMatchingKey(fences[b], prefixBuf);
+        if (!part || part.length === 0) continue;
+        if (!combined) {
+          combined = part;
+        } else {
+          for (let i = 0; i < part.length; i += 1) combined.push(part[i]);
+        }
+      }
+      return combined;
+    }
+    if (idx > 0) {
+      return this.readBlockMatchingKey(fences[idx - 1], prefixBuf);
+    }
+    return null;
+  }
+
+  private lookupRawPrefix<TEntry>(
+    fences: readonly ShelfL0FenceEntry[],
+    prefix: string,
+    decodeTuple: (tuple: unknown[], lineKey: string) => TEntry | null,
+    options: {
+      readonly maxPrefixHits?: number;
+      readonly maxBlocksScanned?: number;
+      readonly filter?: (entry: TEntry) => boolean;
+    } = {},
+  ): {
+    entries: TEntry[];
+    matchedKeys: string[];
+    blocksScanned: number;
+    truncated: boolean;
+    truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null;
+  } {
+    const maxPrefixHits = Math.max(1, Math.trunc(options.maxPrefixHits ?? DEFAULT_L0_MAX_PREFIX_HITS));
+    const maxBlocksScanned = Math.max(
+      1,
+      Math.trunc(options.maxBlocksScanned ?? DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED),
+    );
+    const entries: TEntry[] = [];
+    const matchedKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    let blocksScanned = 0;
+    let truncated = false;
+    let truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null = null;
+
+    if (this.closed || fences.length === 0) {
+      return { entries, matchedKeys, blocksScanned, truncated, truncatedReason };
+    }
+
+    let lo = 0;
+    let hi = fences.length - 1;
+    let idx = fences.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (compareCodeUnit(fences[mid][0], prefix) >= 0) {
+        idx = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    const startIdx = idx < fences.length && fences[idx][0] === prefix ? idx : Math.max(0, idx - 1);
+
+    let exitedPrefix = false;
+    for (let b = startIdx; b < fences.length; b += 1) {
+      const [firstKey, offset, byteLen] = fences[b];
+      if (b > startIdx && compareCodeUnit(firstKey, prefix) > 0 && !firstKey.startsWith(prefix)) {
+        break;
+      }
+      if (blocksScanned >= maxBlocksScanned) {
+        truncated = true;
+        truncatedReason = 'MAX_BLOCKS_SCANNED';
+        break;
+      }
+      if (byteLen <= 0) continue;
+      const buf = Buffer.allocUnsafe(byteLen);
+      const read = fs.readSync(this.fd, buf, 0, byteLen, offset);
+      this.blockReads += 1;
+      blocksScanned += 1;
+      if (read <= 0) continue;
+      const slice = read === byteLen ? buf : buf.subarray(0, read);
+
+      let start = 0;
+      while (start < slice.length) {
+        const nl = slice.indexOf(10, start);
+        const end = nl === -1 ? slice.length : nl;
+        if (end > start) {
+          const parsed = JSON.parse(slice.toString('utf8', start, end)) as [string, unknown[]];
+          const lineKey = parsed?.[0];
+          const rawArr = parsed?.[1];
+          if (typeof lineKey === 'string' && Array.isArray(rawArr)) {
+            if (compareCodeUnit(lineKey, prefix) >= 0) {
+              if (!lineKey.startsWith(prefix)) {
+                exitedPrefix = true;
+                break;
+              }
+              let keyAdded = false;
+              for (let i = 0; i < rawArr.length; i += 1) {
+                const decoded = decodeTuple(rawArr[i] as unknown[], lineKey);
+                if (!decoded) continue;
+                if (options.filter && !options.filter(decoded)) continue;
+                if (entries.length >= maxPrefixHits) {
+                  truncated = true;
+                  truncatedReason = 'MAX_PREFIX_HITS';
+                  return { entries, matchedKeys, blocksScanned, truncated, truncatedReason };
+                }
+                entries.push(decoded);
+                if (!keyAdded && !seenKeys.has(lineKey)) {
+                  seenKeys.add(lineKey);
+                  matchedKeys.push(lineKey);
+                  keyAdded = true;
+                }
+              }
+            }
+          }
+        }
+        if (nl === -1) break;
+        start = nl + 1;
+      }
+      if (exitedPrefix) break;
+    }
+
+    return { entries, matchedKeys, blocksScanned, truncated, truncatedReason };
+  }
+
+  public resolveRedirect(fromNuid: string): ShelfL0RedirectEntry | null {
+    return this.redirectByFromNuid.get(fromNuid) ?? null;
+  }
+
   public lookupSymbol(symbolName: string): ShelfL0RouteEntry[] {
     const raw = this.lookupRawLine(this.meta.symbolFences, symbolName);
     if (!raw) return [];
     const out: ShelfL0RouteEntry[] = [];
     for (let i = 0; i < raw.length; i += 1) {
-      const tuple = raw[i] as [number, number, string, string];
+      const tuple = raw[i] as [number, number, string, string, number?];
       const cart = this.meta.cartridges[tuple[0]];
       if (!cart) continue;
       out.push({
@@ -4885,9 +5510,36 @@ class ShelfL0IndexReader {
         shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
         nuid: tuple[2],
         filePath: tuple[3],
+        slotHint: typeof tuple[4] === 'number' ? tuple[4] : 0,
       });
     }
     return out;
+  }
+
+  public lookupSymbolPrefix(
+    prefix: string,
+    options: {
+      readonly maxPrefixHits?: number;
+      readonly maxBlocksScanned?: number;
+      readonly filter?: (entry: ShelfL0RouteEntry) => boolean;
+    } = {},
+  ) {
+    return this.lookupRawPrefix<ShelfL0RouteEntry>(
+      this.meta.symbolFences,
+      prefix,
+      (tuple) => {
+        const cart = this.meta.cartridges[tuple[0] as number];
+        if (!cart) return null;
+        return {
+          subsystemId: cart.subsystemId,
+          shard: CODE_TO_SHARD[tuple[1] as number] ?? 'public',
+          nuid: tuple[2] as string,
+          filePath: tuple[3] as string,
+          slotHint: typeof tuple[4] === 'number' ? tuple[4] : 0,
+        };
+      },
+      options,
+    );
   }
 
   public lookupFile(relPath: string): ShelfL0RouteEntry[] {
@@ -4895,7 +5547,7 @@ class ShelfL0IndexReader {
     if (!raw) return [];
     const out: ShelfL0RouteEntry[] = [];
     for (let i = 0; i < raw.length; i += 1) {
-      const tuple = raw[i] as [number, number, string, string];
+      const tuple = raw[i] as [number, number, string, string, number?];
       const cart = this.meta.cartridges[tuple[0]];
       if (!cart) continue;
       out.push({
@@ -4903,9 +5555,36 @@ class ShelfL0IndexReader {
         shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
         nuid: tuple[2],
         filePath: tuple[3],
+        slotHint: typeof tuple[4] === 'number' ? tuple[4] : 0,
       });
     }
     return out;
+  }
+
+  public lookupFilePrefix(
+    prefix: string,
+    options: {
+      readonly maxPrefixHits?: number;
+      readonly maxBlocksScanned?: number;
+      readonly filter?: (entry: ShelfL0RouteEntry) => boolean;
+    } = {},
+  ) {
+    return this.lookupRawPrefix<ShelfL0RouteEntry>(
+      this.meta.fileFences,
+      prefix,
+      (tuple) => {
+        const cart = this.meta.cartridges[tuple[0] as number];
+        if (!cart) return null;
+        return {
+          subsystemId: cart.subsystemId,
+          shard: CODE_TO_SHARD[tuple[1] as number] ?? 'public',
+          nuid: tuple[2] as string,
+          filePath: tuple[3] as string,
+          slotHint: typeof tuple[4] === 'number' ? tuple[4] : 0,
+        };
+      },
+      options,
+    );
   }
 
   public lookupNuid(nuid: string): ShelfL0RouteEntry[] {
@@ -4913,7 +5592,7 @@ class ShelfL0IndexReader {
     if (!raw) return [];
     const out: ShelfL0RouteEntry[] = [];
     for (let i = 0; i < raw.length; i += 1) {
-      const tuple = raw[i] as [number, number, string];
+      const tuple = raw[i] as [number, number, string, number?];
       const cart = this.meta.cartridges[tuple[0]];
       if (!cart) continue;
       out.push({
@@ -4921,6 +5600,7 @@ class ShelfL0IndexReader {
         shard: CODE_TO_SHARD[tuple[1]] ?? 'public',
         nuid,
         filePath: tuple[2],
+        slotHint: typeof tuple[3] === 'number' ? tuple[3] : 0,
       });
     }
     return out;
@@ -4999,6 +5679,8 @@ export class SubsystemCartridgeShelf {
   private statsCatalogLoads = 0;
   private statsRomOpens = 0;
   private statsL0BlockReads = 0;
+  private statsSlotHintLookups = 0;
+  private statsSlotHintMisses = 0;
 
   public constructor(cartridgesDir: string, options: SubsystemCartridgeShelfOptions = {}) {
     this.cartridgesDir = path.resolve(cartridgesDir);
@@ -5039,7 +5721,21 @@ export class SubsystemCartridgeShelf {
     return path.join(this.cartridgesDir, safeId);
   }
 
+  public getSlotHintDiagnostics(): ShelfSlotHintDiagnostics {
+    const ratio =
+      this.statsSlotHintLookups > 0 ? this.statsSlotHintMisses / this.statsSlotHintLookups : 0;
+    return {
+      slotHintLookups: this.statsSlotHintLookups,
+      slotHintMissCount: this.statsSlotHintMisses,
+      slotHintMissRatio: ratio,
+      compactionThreshold: DEFAULT_SLOT_HINT_COMPACTION_THRESHOLD,
+      compactionSuggested: ratio > DEFAULT_SLOT_HINT_COMPACTION_THRESHOLD,
+      diagnosticCode: this.statsSlotHintMisses > 0 ? 'SLOT_HINT_MISS' : null,
+    };
+  }
+
   public getStats(): SubsystemCartridgeShelfStats {
+    const diag = this.getSlotHintDiagnostics();
     return {
       catalogLoads: this.statsCatalogLoads,
       romOpens: this.statsRomOpens,
@@ -5048,6 +5744,10 @@ export class SubsystemCartridgeShelf {
       l0IndexActive: this.l0Reader !== null,
       openReaderCount: this.getOpenReaderCount(),
       maxOpenReaders: this.maxOpenReaders,
+      slotHintLookups: diag.slotHintLookups,
+      slotHintMisses: diag.slotHintMissCount,
+      slotHintMissRatio: diag.slotHintMissRatio,
+      compactionSuggested: diag.compactionSuggested,
     };
   }
 
@@ -5055,6 +5755,8 @@ export class SubsystemCartridgeShelf {
     this.statsCatalogLoads = 0;
     this.statsRomOpens = 0;
     this.statsL0BlockReads = 0;
+    this.statsSlotHintLookups = 0;
+    this.statsSlotHintMisses = 0;
   }
 
   public buildL0Index(options: BuildShelfL0IndexOptions = {}): ShelfL0BuildReport {
@@ -5065,6 +5767,8 @@ export class SubsystemCartridgeShelf {
     }
     const report = buildShelfL0Index(this.cartridgesDir, { ...options, outPath: targetOut });
     if (targetOut === this.l0IndexPath) {
+      this.statsSlotHintLookups = 0;
+      this.statsSlotHintMisses = 0;
       try {
         this.l0Reader = new ShelfL0IndexReader(this.l0IndexPath);
       } catch {
@@ -5592,12 +6296,23 @@ export class SubsystemCartridgeShelf {
     }
 
     const beforeReads = reader.blockReads;
-    const rawEntries =
+    let rawEntries =
       kind === 'symbol'
         ? reader.lookupSymbol(key)
         : kind === 'file'
           ? reader.lookupFile(normalizeRelPath(key))
           : reader.lookupNuid(key);
+    let redirectedFrom: string | undefined;
+    if (kind === 'nuid' && rawEntries.length === 0) {
+      const redir = reader.resolveRedirect(key);
+      if (redir && redir.toNuid !== key) {
+        const redirEntries = reader.lookupNuid(redir.toNuid);
+        if (redirEntries.length > 0) {
+          rawEntries = redirEntries;
+          redirectedFrom = key;
+        }
+      }
+    }
     this.statsL0BlockReads += reader.blockReads - beforeReads;
 
     const entries = rawEntries.filter(
@@ -5614,6 +6329,488 @@ export class SubsystemCartridgeShelf {
       truncatedCartridges: honesty.truncatedCartridges,
       canAssertAbsent: honesty.canAssertAbsent,
       answerLabel: entries.length > 0 ? 'Lid-only (unconfirmed)' : honesty.answerLabel,
+      ...(redirectedFrom ? { redirectedFrom } : {}),
+    };
+  }
+
+  private routePrefixInL0(
+    kind: 'symbol' | 'file',
+    prefix: string,
+    options: ShelfL0PrefixLookupOptions = {},
+  ): ShelfL0PrefixRouteResult {
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+    const role: ObserverRole = options.role ?? 'creator';
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const maxPrefixHits = Math.max(1, Math.trunc(options.maxPrefixHits ?? DEFAULT_L0_MAX_PREFIX_HITS));
+    const maxBlocksScanned = Math.max(
+      1,
+      Math.trunc(options.maxBlocksScanned ?? DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED),
+    );
+    const reader = this.getFreshL0Reader(filterIds === null);
+    if (!reader) {
+      return {
+        usedL0Index: false,
+        entries: [],
+        matchedKeys: [],
+        blocksScanned: 0,
+        truncated: false,
+        truncatedReason: null,
+        maxPrefixHits,
+        maxBlocksScanned,
+        indexStatus: 'UNINDEXED',
+        truncatedCartridges: [],
+        canAssertAbsent: false,
+        answerLabel: 'UNINDEXED',
+      };
+    }
+
+    const normPrefix = kind === 'file' ? normalizeRelPath(prefix) : prefix;
+    const beforeReads = reader.blockReads;
+    const filterFn = (e: ShelfL0RouteEntry) =>
+      allowed.has(e.shard) && (!filterIds || filterIds.has(e.subsystemId));
+    const prefixRes =
+      kind === 'symbol'
+        ? reader.lookupSymbolPrefix(normPrefix, {
+            maxPrefixHits,
+            maxBlocksScanned,
+            filter: filterFn,
+          })
+        : reader.lookupFilePrefix(normPrefix, {
+            maxPrefixHits,
+            maxBlocksScanned,
+            filter: filterFn,
+          });
+    this.statsL0BlockReads += reader.blockReads - beforeReads;
+
+    const inScopeMeta = filterIds
+      ? reader.meta.cartridges.filter((c) => filterIds.has(c.subsystemId))
+      : reader.meta.cartridges;
+    const honesty = buildHonestySummary(inScopeMeta, prefixRes.entries.length);
+    return {
+      usedL0Index: true,
+      entries: prefixRes.entries,
+      matchedKeys: prefixRes.matchedKeys,
+      blocksScanned: prefixRes.blocksScanned,
+      truncated: prefixRes.truncated,
+      truncatedReason: prefixRes.truncatedReason,
+      maxPrefixHits,
+      maxBlocksScanned,
+      indexStatus: honesty.indexStatus,
+      truncatedCartridges: honesty.truncatedCartridges,
+      canAssertAbsent: prefixRes.truncated ? false : honesty.canAssertAbsent,
+      answerLabel:
+        prefixRes.entries.length > 0 ? 'Lid-only (unconfirmed)' : honesty.answerLabel,
+    };
+  }
+
+  public routeSymbolPrefixInL0(
+    prefix: string,
+    options: ShelfL0PrefixLookupOptions = {},
+  ): ShelfL0PrefixRouteResult {
+    return this.routePrefixInL0('symbol', prefix, options);
+  }
+
+  public routeFilePrefixInL0(
+    prefix: string,
+    options: ShelfL0PrefixLookupOptions = {},
+  ): ShelfL0PrefixRouteResult {
+    return this.routePrefixInL0('file', prefix, options);
+  }
+
+  public querySymbolPrefixWithHonesty(
+    prefix: string,
+    options: ShelfL0PrefixLookupOptions = {},
+  ): SubsystemCartridgePrefixLookupResult {
+    const role: ObserverRole = options.role ?? 'creator';
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
+    const useL0 = options.useL0Index !== false;
+    const maxPrefixHits = Math.max(1, Math.trunc(options.maxPrefixHits ?? DEFAULT_L0_MAX_PREFIX_HITS));
+    const maxBlocksScanned = Math.max(
+      1,
+      Math.trunc(options.maxBlocksScanned ?? DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED),
+    );
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+
+    if (useL0) {
+      const route = this.routePrefixInL0('symbol', prefix, options);
+      if (route.usedL0Index) {
+        const { hits, openedCartridges } = this.materializeRoutedEntries(
+          route.entries,
+          role,
+          autoMount,
+          releaseAfterRead,
+        );
+        const answerLabel: ShelfL0AnswerLabel =
+          hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
+        return {
+          hits,
+          matchedKeys: route.matchedKeys,
+          blocksScanned: route.blocksScanned,
+          truncated: route.truncated,
+          truncatedReason: route.truncatedReason,
+          maxPrefixHits: route.maxPrefixHits,
+          maxBlocksScanned: route.maxBlocksScanned,
+          usedL0Index: true,
+          indexStatus: route.indexStatus,
+          answerLabel,
+          canAssertAbsent: route.canAssertAbsent,
+          truncatedCartridges: route.truncatedCartridges,
+          openedCartridges,
+          catalogsLoaded: 0,
+        };
+      }
+    }
+
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const hits: SubsystemCartridgeLookupHit[] = [];
+    const matchedKeySet = new Set<string>();
+    const openedCartridges: string[] = [];
+    const inScopeMeta: Array<{
+      subsystemId: string;
+      indexStatus?: ShelfL0IndexStatus;
+      symbolsTruncated?: boolean;
+      consumedKsymsTruncated?: boolean;
+    }> = [];
+    let truncated = false;
+    let truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null = null;
+
+    const catalogsLoaded = this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
+      inScopeMeta.push(cat);
+      const keys = Object.keys(cat.symbols).filter((k) => k.startsWith(prefix)).sort(compareCodeUnit);
+      if (keys.length === 0) return;
+      const toRead: SubsystemCartridgeSymbolEntry[] = [];
+      for (const k of keys) {
+        const entries = cat.symbols[k] ?? [];
+        for (const e of entries) {
+          if (!allowed.has(e.shard)) continue;
+          if (hits.length + toRead.length >= maxPrefixHits) {
+            truncated = true;
+            truncatedReason = 'MAX_PREFIX_HITS';
+            break;
+          }
+          toRead.push(e);
+          matchedKeySet.add(k);
+        }
+        if (truncated) break;
+      }
+      if (toRead.length > 0) {
+        openedCartridges.push(cat.subsystemId);
+        this.withRoleReader(
+          cat.subsystemId,
+          role,
+          autoMount,
+          (reader) => {
+            for (const entry of toRead) {
+              const card = reader.readCardByNuid(entry.nuid);
+              if (!card) continue;
+              hits.push({
+                subsystemId: cat.subsystemId,
+                nuid: entry.nuid,
+                filePath: entry.filePath,
+                shard: entry.shard,
+                card,
+              });
+            }
+          },
+          releaseAfterRead,
+        );
+      }
+      if (truncated) return false;
+    }, filterIds);
+
+    const honesty = buildHonestySummary(inScopeMeta, hits.length);
+    return {
+      hits,
+      matchedKeys: Array.from(matchedKeySet).sort(compareCodeUnit),
+      blocksScanned: 0,
+      truncated,
+      truncatedReason,
+      maxPrefixHits,
+      maxBlocksScanned,
+      usedL0Index: false,
+      indexStatus: honesty.indexStatus,
+      answerLabel: honesty.answerLabel,
+      canAssertAbsent: truncated ? false : honesty.canAssertAbsent,
+      truncatedCartridges: honesty.truncatedCartridges,
+      openedCartridges,
+      catalogsLoaded,
+    };
+  }
+
+  public queryFilePrefixWithHonesty(
+    prefix: string,
+    options: ShelfL0PrefixLookupOptions = {},
+  ): SubsystemCartridgePrefixLookupResult {
+    const normPrefix = normalizeRelPath(prefix);
+    const role: ObserverRole = options.role ?? 'creator';
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
+    const useL0 = options.useL0Index !== false;
+    const maxPrefixHits = Math.max(1, Math.trunc(options.maxPrefixHits ?? DEFAULT_L0_MAX_PREFIX_HITS));
+    const maxBlocksScanned = Math.max(
+      1,
+      Math.trunc(options.maxBlocksScanned ?? DEFAULT_L0_MAX_PREFIX_BLOCKS_SCANNED),
+    );
+    const filterIds = options.subsystemIds ? new Set(options.subsystemIds) : null;
+
+    if (useL0) {
+      const route = this.routePrefixInL0('file', normPrefix, options);
+      if (route.usedL0Index) {
+        const { hits, openedCartridges } = this.materializeRoutedEntries(
+          route.entries,
+          role,
+          autoMount,
+          releaseAfterRead,
+        );
+        const answerLabel: ShelfL0AnswerLabel =
+          hits.length > 0 ? 'Lid-routed, Box-confirmed' : route.answerLabel;
+        return {
+          hits,
+          matchedKeys: route.matchedKeys,
+          blocksScanned: route.blocksScanned,
+          truncated: route.truncated,
+          truncatedReason: route.truncatedReason,
+          maxPrefixHits: route.maxPrefixHits,
+          maxBlocksScanned: route.maxBlocksScanned,
+          usedL0Index: true,
+          indexStatus: route.indexStatus,
+          answerLabel,
+          canAssertAbsent: route.canAssertAbsent,
+          truncatedCartridges: route.truncatedCartridges,
+          openedCartridges,
+          catalogsLoaded: 0,
+        };
+      }
+    }
+
+    const allowed = new Set<RomShardName>(allowedShardsForRole(role));
+    const hits: SubsystemCartridgeLookupHit[] = [];
+    const matchedKeySet = new Set<string>();
+    const openedCartridges: string[] = [];
+    const inScopeMeta: Array<{
+      subsystemId: string;
+      indexStatus?: ShelfL0IndexStatus;
+      symbolsTruncated?: boolean;
+      consumedKsymsTruncated?: boolean;
+    }> = [];
+    let truncated = false;
+    let truncatedReason: 'MAX_PREFIX_HITS' | 'MAX_BLOCKS_SCANNED' | null = null;
+
+    const catalogsLoaded = this.forEachCatalog((cat) => {
+      if (filterIds && !filterIds.has(cat.subsystemId)) return;
+      inScopeMeta.push(cat);
+      const toRead: SubsystemCartridgeFileEntry[] = [];
+      for (const f of cat.files) {
+        if (!allowed.has(f.shard) || !f.filePath.startsWith(normPrefix)) continue;
+        if (hits.length + toRead.length >= maxPrefixHits) {
+          truncated = true;
+          truncatedReason = 'MAX_PREFIX_HITS';
+          break;
+        }
+        toRead.push(f);
+        matchedKeySet.add(f.filePath);
+      }
+      if (toRead.length > 0) {
+        openedCartridges.push(cat.subsystemId);
+        this.withRoleReader(
+          cat.subsystemId,
+          role,
+          autoMount,
+          (reader) => {
+            for (const entry of toRead) {
+              const card = reader.readCardByNuid(entry.nuid);
+              if (!card) continue;
+              hits.push({
+                subsystemId: cat.subsystemId,
+                nuid: entry.nuid,
+                filePath: entry.filePath,
+                shard: entry.shard,
+                card,
+              });
+            }
+          },
+          releaseAfterRead,
+        );
+      }
+      if (truncated) return false;
+    }, filterIds);
+
+    const honesty = buildHonestySummary(inScopeMeta, hits.length);
+    return {
+      hits,
+      matchedKeys: Array.from(matchedKeySet).sort(compareCodeUnit),
+      blocksScanned: 0,
+      truncated,
+      truncatedReason,
+      maxPrefixHits,
+      maxBlocksScanned,
+      usedL0Index: false,
+      indexStatus: honesty.indexStatus,
+      answerLabel: honesty.answerLabel,
+      canAssertAbsent: truncated ? false : honesty.canAssertAbsent,
+      truncatedCartridges: honesty.truncatedCartridges,
+      openedCartridges,
+      catalogsLoaded,
+    };
+  }
+
+  public resolveRoutingHeader(
+    ref: SlotRoutingHeader,
+    options: SubsystemCartridgeLookupOptions = {},
+  ): ShelfRoutingHeaderResolveResult {
+    const role: ObserverRole = options.role ?? 'creator';
+    const releaseAfterRead = Boolean(options.releaseAfterRead);
+    const autoMount = releaseAfterRead ? false : options.autoMount !== false;
+    this.statsSlotHintLookups += 1;
+
+    // Fast path: try advisory slotHint directly when subsystemId is provided.
+    if (ref.subsystemId) {
+      const safeId = validateSubsystemId(ref.subsystemId);
+      const baseRomDir = this.getRomDir(safeId);
+      const smPath = path.join(baseRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(baseRomDir) : null;
+      if (sm && sm.volumeCount > 1) {
+        const volEntry = sm.volumes[ref.slotHint];
+        if (volEntry && volEntry.volumeIndex === ref.slotHint) {
+          const volRomDir = path.join(baseRomDir, volEntry.relDir);
+          this.statsRomOpens += 1;
+          const volReader = new SealShardedRomReader(volRomDir, role, { nuidOnly: true });
+          try {
+            const card = volReader.readCardByNuid(ref.stableNuid);
+            if (card) {
+              return {
+                hit: {
+                  subsystemId: safeId,
+                  nuid: ref.stableNuid,
+                  filePath: ref.filePath ?? normalizeRelPath(String(card.fields?.file_path ?? '')),
+                  shard: ref.shard ?? classifyCardRomShard(card),
+                  card,
+                },
+                slotHintHit: true,
+                slotHintMiss: false,
+                redirected: false,
+                resolvedSlotHint: ref.slotHint,
+                diagnostics: this.getSlotHintDiagnostics(),
+              };
+            }
+          } finally {
+            volReader.close();
+          }
+        }
+      } else if (ref.slotHint === 0 && fs.existsSync(path.join(baseRomDir, 'manifest.json'))) {
+        const card = this.readCardFromSubsystem(safeId, ref.stableNuid, role, {
+          autoMount,
+          releaseAfterRead,
+        });
+        if (card) {
+          return {
+            hit: {
+              subsystemId: safeId,
+              nuid: ref.stableNuid,
+              filePath: ref.filePath ?? normalizeRelPath(String(card.fields?.file_path ?? '')),
+              shard: ref.shard ?? classifyCardRomShard(card),
+              card,
+            },
+            slotHintHit: true,
+            slotHintMiss: false,
+            redirected: false,
+            resolvedSlotHint: 0,
+            diagnostics: this.getSlotHintDiagnostics(),
+          };
+        }
+      }
+    }
+
+    // Stale slotHint miss -> emit SLOT_HINT_MISS and fall back once to L0 sparse directory.
+    this.statsSlotHintMisses += 1;
+    const route = this.routeInL0('nuid', ref.stableNuid, options);
+    if (route.usedL0Index && route.entries.length > 0) {
+      const { hits } = this.materializeRoutedEntries(
+        route.entries.slice(0, 1),
+        role,
+        autoMount,
+        releaseAfterRead,
+      );
+      const hit = hits[0] ?? null;
+      return {
+        hit,
+        slotHintHit: false,
+        slotHintMiss: true,
+        redirected: Boolean(route.redirectedFrom),
+        ...(route.redirectedFrom ? { redirectedFrom: route.redirectedFrom } : {}),
+        resolvedSlotHint: route.entries[0]?.slotHint ?? -1,
+        diagnostics: this.getSlotHintDiagnostics(),
+      };
+    }
+
+    return {
+      hit: null,
+      slotHintHit: false,
+      slotHintMiss: true,
+      redirected: false,
+      resolvedSlotHint: -1,
+      diagnostics: this.getSlotHintDiagnostics(),
+    };
+  }
+
+  public compactL0Index(
+    options: {
+      readonly retentionGenerations?: number;
+      readonly outPath?: string;
+      readonly blockTargetBytes?: number;
+      readonly blockMaxKeys?: number;
+      readonly liveReferencedFromNuids?: ReadonlySet<string>;
+    } = {},
+  ): ShelfCompactionReport {
+    const slotHintMissesBefore = this.statsSlotHintMisses;
+    const retentionGenerations = Math.max(
+      1,
+      Math.trunc(options.retentionGenerations ?? DEFAULT_TOMBSTONE_RETENTION_GENERATIONS),
+    );
+    const liveRefs = options.liveReferencedFromNuids ?? new Set<string>();
+    const discovered = discoverCartridgeDirs(this.cartridgesDir);
+    let tombstonesRetained = 0;
+    let tombstonesPruned = 0;
+
+    for (let i = 0; i < discovered.length; i += 1) {
+      const d = discovered[i];
+      const smPath = path.join(d.romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      if (!fs.existsSync(smPath)) continue;
+      const sm = loadCartridgeStackManifest(d.romDir);
+      if (!sm || !sm.redirects || sm.redirects.length === 0) continue;
+      const currentGen = sm.generation ?? 0;
+      const compacted = compactRenameTombstones(sm.redirects, currentGen, liveRefs, {
+        retentionGenerations,
+      });
+      tombstonesRetained += compacted.retainedCount;
+      tombstonesPruned += compacted.prunedCount;
+      if (compacted.prunedCount > 0) {
+        const nextManifest: CartridgeStackManifest = {
+          ...sm,
+          redirects: compacted.retained,
+        };
+        writeJsonCompactAtomic(smPath, nextManifest);
+      }
+    }
+
+    const l0Report = this.buildL0Index({
+      ...(options.outPath ? { outPath: options.outPath } : {}),
+      ...(options.blockTargetBytes !== undefined ? { blockTargetBytes: options.blockTargetBytes } : {}),
+      ...(options.blockMaxKeys !== undefined ? { blockMaxKeys: options.blockMaxKeys } : {}),
+    });
+    this.statsSlotHintLookups = 0;
+    this.statsSlotHintMisses = 0;
+
+    return {
+      ok: true,
+      l0Report,
+      tombstonesRetained,
+      tombstonesPruned,
+      slotHintMissesBefore,
+      slotHintMissesAfter: 0,
+      diagnostics: this.getSlotHintDiagnostics(),
     };
   }
 
@@ -5688,19 +6885,33 @@ export class SubsystemCartridgeShelf {
       if (sm && sm.volumeCount > 1) {
         const byVol = new Map<string, ShelfL0RouteEntry[]>();
         for (const entry of subEntries) {
-          const volRel = findVolumeRelDirForFile(baseRomDir, entry.filePath) ?? sm.volumes[0]?.relDir ?? '.';
+          const hintedVol =
+            entry.slotHint >= 0 && entry.slotHint < sm.volumes.length
+              ? sm.volumes[entry.slotHint]
+              : undefined;
+          const volRel =
+            hintedVol?.relDir ??
+            findVolumeRelDirForFile(baseRomDir, entry.filePath) ??
+            sm.volumes[0]?.relDir ??
+            '.';
           const list = byVol.get(volRel);
           if (list) list.push(entry);
           else byVol.set(volRel, [entry]);
         }
+        const missedEntries: ShelfL0RouteEntry[] = [];
         for (const [volRel, volEntries] of byVol) {
           const volRomDir = path.join(baseRomDir, volRel);
           this.statsRomOpens += 1;
           const volReader = new SealShardedRomReader(volRomDir, role, { nuidOnly: true });
           try {
             for (const entry of volEntries) {
+              this.statsSlotHintLookups += 1;
               const card = volReader.readCardByNuid(entry.nuid);
-              if (!card) continue;
+              if (!card) {
+                this.statsSlotHintMisses += 1;
+                missedEntries.push(entry);
+                continue;
+              }
               hits.push({
                 subsystemId: subId,
                 nuid: entry.nuid,
@@ -5711,6 +6922,36 @@ export class SubsystemCartridgeShelf {
             }
           } finally {
             volReader.close();
+          }
+        }
+        // Fallback once by binary-searching volumes by filePath for any stale slotHint misses.
+        for (let m = 0; m < missedEntries.length; m += 1) {
+          const entry = missedEntries[m];
+          const fallbackRel = findVolumeRelDirForFile(baseRomDir, entry.filePath);
+          const candidateRels = fallbackRel
+            ? [fallbackRel, ...sm.volumes.map((v) => v.relDir).filter((r) => r !== fallbackRel)]
+            : sm.volumes.map((v) => v.relDir);
+          for (let c = 0; c < candidateRels.length; c += 1) {
+            const rel = candidateRels[c];
+            if (byVol.has(rel) && byVol.get(rel)!.includes(entry)) continue;
+            this.statsRomOpens += 1;
+            const fbReader = new SealShardedRomReader(path.join(baseRomDir, rel), role, { nuidOnly: true });
+            let foundCard: CoreCardRecord | null = null;
+            try {
+              foundCard = fbReader.readCardByNuid(entry.nuid);
+            } finally {
+              fbReader.close();
+            }
+            if (foundCard) {
+              hits.push({
+                subsystemId: subId,
+                nuid: entry.nuid,
+                filePath: entry.filePath,
+                shard: entry.shard,
+                card: foundCard,
+              });
+              break;
+            }
           }
         }
         continue;
