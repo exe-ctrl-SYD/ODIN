@@ -108,11 +108,12 @@ test('2. AST-Ear extracts interface/class membersPreview, function calls_preview
     });
     const cfgCard = idx.cards.find((c) => c.fields?.symbol_name === 'RelayConfig');
     assert.ok(cfgCard?.fields?.members_preview?.includes('endpoint'));
-    assert.match(cfgCard?.content ?? '', /Members: .*endpoint/);
+    assert.ok(cfgCard?.fields?.members_preview?.includes('connect()'));
+    assert.equal(cfgCard?.content, '');
 
     const fnCard = idx.cards.find((c) => c.fields?.symbol_name === 'orchestrateRelay');
     assert.ok(fnCard?.fields?.calls_preview?.includes('validateConfig'));
-    assert.match(fnCard?.content ?? '', /Calls: .*validateConfig/);
+    assert.equal(fnCard?.content, '');
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
