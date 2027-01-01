@@ -80,12 +80,28 @@ const DEFAULT_L0_MAX_RUN_ENTRIES = 32_768;
 const L0_RUN_READ_CHUNK_BYTES = 16_384;
 const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
 export const MAX_UNRESOLVED_CALL_KSYMS = 4096;
+export const DEFAULT_CONTINUATION_PAGE_MAX_BYTES = 64 * 1024;
+export const CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME = 'secret-continuation-pages.json';
+
+export type CartridgeContinuationPageKind = 'symbols' | 'seams' | 'unresolved';
+
+export interface CartridgeContinuationPageEntry {
+  readonly kind: CartridgeContinuationPageKind;
+  readonly pageIndex: number;
+  readonly relPath: string;
+  readonly entryCount: number;
+  readonly byteOffset: number;
+  readonly byteLen: number;
+  readonly firstKey: string;
+  readonly lastKey: string;
+}
 
 export type ShelfL0ErrorCode =
   | 'L0_MISSING'
   | 'L0_CORRUPT'
   | 'L0_VERSION_MISMATCH'
-  | 'L0_STALE';
+  | 'L0_STALE'
+  | 'L0_FILE_PARITY_GAP';
 
 export class ShelfL0Error extends Error {
   public readonly code: ShelfL0ErrorCode;
@@ -826,8 +842,13 @@ export interface SubsystemCartridgeCatalog {
   readonly shelfVersion?: number;
   readonly volumeCount?: number;
   readonly volumeIndex?: number;
+  readonly routedViaVolumes?: boolean;
   readonly stackLidSha256?: string;
   readonly flags?: readonly CartridgeHonestyFlag[];
+  readonly continuationPages?: readonly CartridgeContinuationPageEntry[];
+  readonly spilledSymbolsCount?: number;
+  readonly spilledSeamsCount?: number;
+  readonly spilledUnresolvedCount?: number;
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -841,6 +862,7 @@ export interface CompileSubsystemCartridgeOptions {
   readonly sealedPaths?: readonly string[];
   readonly maxFiles?: number;
   readonly maxUnresolvedCalls?: number;
+  readonly disableContinuationSpill?: boolean;
   readonly includeTests?: boolean;
   readonly scope?: string;
   readonly serviceBox?: string;
@@ -886,8 +908,13 @@ export interface SubsystemCartridgeBuildReport {
   readonly shelfVersion?: number;
   readonly volumeCount?: number;
   readonly volumeIndex?: number;
+  readonly routedViaVolumes?: boolean;
   readonly stackLidSha256?: string;
   readonly flags?: readonly CartridgeHonestyFlag[];
+  readonly continuationPages?: readonly CartridgeContinuationPageEntry[];
+  readonly spilledSymbolsCount?: number;
+  readonly spilledSeamsCount?: number;
+  readonly spilledUnresolvedCount?: number;
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -1311,6 +1338,8 @@ export interface SubsystemCartridgeLidHeader {
   readonly shardBytes: { readonly public: number; readonly guild: number };
   readonly exportedKsyms: readonly string[];
   readonly consumedKsyms: readonly string[];
+  readonly boundaryExports?: readonly string[];
+  readonly boundaryImports?: readonly string[];
   readonly kconfigSymbols: readonly string[];
   readonly syscalls: readonly string[];
   readonly uapiEndpoints: readonly string[];
@@ -1334,8 +1363,13 @@ export interface SubsystemCartridgeLidHeader {
   readonly shelfVersion?: number;
   readonly volumeCount?: number;
   readonly volumeIndex?: number;
+  readonly routedViaVolumes?: boolean;
   readonly stackLidSha256?: string;
   readonly flags?: readonly CartridgeHonestyFlag[];
+  readonly continuationPages?: readonly CartridgeContinuationPageEntry[];
+  readonly spilledSymbolsCount?: number;
+  readonly spilledSeamsCount?: number;
+  readonly spilledUnresolvedCount?: number;
 }
 
 export interface CartridgeMerkleSymbolSummary {
@@ -2377,6 +2411,19 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       .slice(0, 16);
 
     const consumedKsyms = strArr(headerObj.consumedKsyms);
+    const boundaryExports = strArr(headerObj.boundaryExports);
+    const boundaryImports = strArr(headerObj.boundaryImports);
+    const continuationPages = Array.isArray(headerObj.continuationPages)
+      ? (headerObj.continuationPages.filter(
+          (p): p is CartridgeContinuationPageEntry =>
+            Boolean(
+              p &&
+                typeof p === 'object' &&
+                typeof (p as CartridgeContinuationPageEntry).relPath === 'string' &&
+                typeof (p as CartridgeContinuationPageEntry).kind === 'string',
+            ),
+        ))
+      : undefined;
     return {
       version: 1,
       subsystemId: headerObj.subsystemId,
@@ -2390,6 +2437,8 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       shardBytes,
       exportedKsyms: strArr(headerObj.exportedKsyms),
       consumedKsyms,
+      ...(boundaryExports.length > 0 ? { boundaryExports } : {}),
+      ...(boundaryImports.length > 0 ? { boundaryImports } : {}),
       kconfigSymbols: strArr(headerObj.kconfigSymbols),
       syscalls: strArr(headerObj.syscalls),
       uapiEndpoints: strArr(headerObj.uapiEndpoints),
@@ -2423,6 +2472,7 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
         typeof headerObj.volumeIndex === 'number' && Number.isFinite(headerObj.volumeIndex) && headerObj.volumeIndex >= 0
           ? Math.trunc(headerObj.volumeIndex)
           : 0,
+      ...(headerObj.routedViaVolumes === true ? { routedViaVolumes: true } : {}),
       stackLidSha256:
         typeof headerObj.stackLidSha256 === 'string' && headerObj.stackLidSha256
           ? headerObj.stackLidSha256
@@ -2433,6 +2483,16 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
             ]),
       ...(Array.isArray(headerObj.flags)
         ? { flags: collectCartridgeHonestyFlags({ indexStatus, truncatedByCap: headerObj.truncatedByCap === true, symbolsTruncated, consumedKsymsTruncated, seamsTruncated, flags: strArr(headerObj.flags) }) }
+        : {}),
+      ...(continuationPages && continuationPages.length > 0 ? { continuationPages } : {}),
+      ...(typeof headerObj.spilledSymbolsCount === 'number'
+        ? { spilledSymbolsCount: numVal(headerObj.spilledSymbolsCount) }
+        : {}),
+      ...(typeof headerObj.spilledSeamsCount === 'number'
+        ? { spilledSeamsCount: numVal(headerObj.spilledSeamsCount) }
+        : {}),
+      ...(typeof headerObj.spilledUnresolvedCount === 'number'
+        ? { spilledUnresolvedCount: numVal(headerObj.spilledUnresolvedCount) }
         : {}),
     };
   } catch (err) {
@@ -2447,6 +2507,265 @@ export function loadSubsystemCartridgeLidHeader(romDir: string): SubsystemCartri
       }
     }
   }
+}
+
+const CONTINUATION_PAGE_FILE_RE = /^(?:secret\.)?(?:symbols|seams|unresolved)\.page_\d+\.jsonl$/;
+
+function cleanupStaleContinuationPages(romDir: string): void {
+  if (!fs.existsSync(romDir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(romDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    if (
+      CONTINUATION_PAGE_FILE_RE.test(ent.name) ||
+      ent.name === CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME
+    ) {
+      try {
+        fs.unlinkSync(path.join(romDir, ent.name));
+      } catch {
+        // ignore stale continuation cleanup error
+      }
+    }
+  }
+}
+
+class ContinuationPageWriter {
+  private readonly romDir: string;
+  private readonly kind: CartridgeContinuationPageKind;
+  private readonly secret: boolean;
+  private readonly maxPageBytes: number;
+  private readonly pages: CartridgeContinuationPageEntry[] = [];
+  private totalEntries = 0;
+  private pageIndex = 0;
+  private curLines: string[] = [];
+  private curBytes = 0;
+  private curEntryCount = 0;
+  private curFirstKey = '';
+  private curLastKey = '';
+
+  public constructor(
+    romDir: string,
+    kind: CartridgeContinuationPageKind,
+    secret: boolean,
+    maxPageBytes = DEFAULT_CONTINUATION_PAGE_MAX_BYTES,
+  ) {
+    this.romDir = romDir;
+    this.kind = kind;
+    this.secret = secret;
+    this.maxPageBytes = Math.max(256, Math.trunc(maxPageBytes));
+  }
+
+  public push(key: string, record: unknown): void {
+    const line = `${JSON.stringify(record)}\n`;
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (this.curEntryCount > 0 && this.curBytes + lineBytes > this.maxPageBytes) {
+      this.flushCurrentPage();
+    }
+    if (this.curEntryCount === 0) {
+      this.curFirstKey = key;
+    }
+    this.curLastKey = key;
+    this.curLines.push(line);
+    this.curBytes += lineBytes;
+    this.curEntryCount += 1;
+    this.totalEntries += 1;
+  }
+
+  private flushCurrentPage(): void {
+    if (this.curEntryCount === 0) return;
+    const prefix = this.secret ? 'secret.' : '';
+    const relPath = `${prefix}${this.kind}.page_${String(this.pageIndex).padStart(3, '0')}.jsonl`;
+    const absPath = path.join(this.romDir, relPath);
+    const payload = Buffer.from(this.curLines.join(''), 'utf8');
+    const tmpPath = `${absPath}.tmp-${process.pid}-${Date.now()}-${++catalogTmpSeq}`;
+    fs.mkdirSync(this.romDir, { recursive: true });
+    let fd = -1;
+    try {
+      fd = fs.openSync(tmpPath, 'wx');
+      writeCatalogAllSync(fd, payload);
+      fs.closeSync(fd);
+      fd = -1;
+      renameFileAtomicWithRetry(tmpPath, absPath);
+    } catch (err) {
+      if (fd !== -1) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+    this.pages.push({
+      kind: this.kind,
+      pageIndex: this.pageIndex,
+      relPath,
+      entryCount: this.curEntryCount,
+      byteOffset: 0,
+      byteLen: payload.length,
+      firstKey: this.curFirstKey,
+      lastKey: this.curLastKey,
+    });
+    this.pageIndex += 1;
+    this.curLines.length = 0;
+    this.curBytes = 0;
+    this.curEntryCount = 0;
+    this.curFirstKey = '';
+    this.curLastKey = '';
+  }
+
+  public finish(): { readonly pages: readonly CartridgeContinuationPageEntry[]; readonly totalEntries: number } {
+    this.flushCurrentPage();
+    return { pages: [...this.pages], totalEntries: this.totalEntries };
+  }
+}
+
+function isMultiVolumeRoutedCatalog(
+  rootCat: SubsystemCartridgeCatalog,
+  stackManifest: CartridgeStackManifest | null,
+): boolean {
+  return Boolean(
+    stackManifest &&
+      stackManifest.volumeCount > 1 &&
+      stackManifest.volumes.length > 0 &&
+      (rootCat.routedViaVolumes === true ||
+        (rootCat.files.length === 0 &&
+          Object.keys(rootCat.symbols).length === 0 &&
+          rootCat.fileCount > 0)),
+  );
+}
+
+function forEachVolumeCatalog(
+  romDir: string,
+  rootCat: SubsystemCartridgeCatalog,
+  stackManifest: CartridgeStackManifest | null,
+  visitor: (
+    volCat: SubsystemCartridgeCatalog,
+    volumeIndex: number,
+    volRelDir: string,
+    volRomDir: string,
+  ) => boolean | void,
+  options?: { readonly onMissingVolume?: (volRelDir: string, volRomDir: string) => void },
+): void {
+  if (!isMultiVolumeRoutedCatalog(rootCat, stackManifest)) {
+    visitor(rootCat, 0, '.', romDir);
+    return;
+  }
+  const vols = [...stackManifest!.volumes].sort((a, b) => a.volumeIndex - b.volumeIndex);
+  for (let i = 0; i < vols.length; i += 1) {
+    const vol = vols[i];
+    const volRomDir = path.join(romDir, vol.relDir);
+    const volCat = loadSubsystemCartridgeCatalog(volRomDir);
+    if (!volCat) {
+      options?.onMissingVolume?.(vol.relDir, volRomDir);
+      continue;
+    }
+    if (visitor(volCat, vol.volumeIndex, vol.relDir, volRomDir) === false) break;
+  }
+}
+
+/**
+ * Reads deterministic append-only continuation spill pages (`symbols`, `seams`, `unresolved`)
+ * from a single-volume or multi-volume cartridge directory, honoring Heimdall role isolation
+ * (secret continuation pages are only visible when `role === 'creator'`).
+ */
+export function readCartridgeContinuationPages(
+  romDir: string,
+  options: {
+    readonly kind?: CartridgeContinuationPageKind;
+    readonly role?: ObserverRole;
+    readonly maxEntries?: number;
+  } = {},
+): {
+  readonly pages: readonly CartridgeContinuationPageEntry[];
+  readonly entries: readonly unknown[];
+  readonly truncated: boolean;
+} {
+  const resolvedRomDir = path.resolve(romDir);
+  const role: ObserverRole = options.role ?? 'creator';
+  const kindFilter = options.kind;
+  const maxEntries =
+    options.maxEntries !== undefined && Number.isFinite(options.maxEntries) && options.maxEntries > 0
+      ? Math.trunc(options.maxEntries)
+      : Infinity;
+
+  const smPath = path.join(resolvedRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+  const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(resolvedRomDir) : null;
+  const targetDirs: string[] =
+    sm && sm.volumeCount > 1 && sm.volumes.length > 0
+      ? [...sm.volumes]
+          .sort((a, b) => a.volumeIndex - b.volumeIndex)
+          .map((v) => path.join(resolvedRomDir, v.relDir))
+      : [resolvedRomDir];
+
+  const allPages: CartridgeContinuationPageEntry[] = [];
+  const entries: unknown[] = [];
+  let truncated = false;
+
+  for (const dir of targetDirs) {
+    const hdr = loadSubsystemCartridgeLidHeader(dir);
+    const dirPages: CartridgeContinuationPageEntry[] = [];
+    if (hdr?.continuationPages && hdr.continuationPages.length > 0) {
+      for (const p of hdr.continuationPages) {
+        if (!kindFilter || p.kind === kindFilter) dirPages.push(p);
+      }
+    }
+    if (role === 'creator') {
+      const secMetaPath = path.join(dir, CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME);
+      if (fs.existsSync(secMetaPath)) {
+        try {
+          const secParsed = JSON.parse(fs.readFileSync(secMetaPath, 'utf8')) as {
+            pages?: CartridgeContinuationPageEntry[];
+          };
+          if (Array.isArray(secParsed?.pages)) {
+            for (const p of secParsed.pages) {
+              if (p && typeof p.relPath === 'string' && (!kindFilter || p.kind === kindFilter)) {
+                dirPages.push(p);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed secret continuation metadata
+        }
+      }
+    }
+    dirPages.sort(
+      (a, b) =>
+        compareCodeUnit(a.kind, b.kind) ||
+        a.pageIndex - b.pageIndex ||
+        compareCodeUnit(a.relPath, b.relPath),
+    );
+    for (const page of dirPages) {
+      allPages.push(page);
+      if (truncated) continue;
+      const absPage = path.join(dir, page.relPath);
+      if (!fs.existsSync(absPage)) continue;
+      forEachJsonlLineChunked(absPage, (line) => {
+        if (entries.length >= maxEntries) {
+          truncated = true;
+          return false;
+        }
+        try {
+          entries.push(JSON.parse(line));
+        } catch {
+          // skip malformed line
+        }
+        return true;
+      });
+    }
+  }
+
+  return { pages: allPages, entries, truncated };
 }
 
 /**
@@ -2767,8 +3086,6 @@ export function compileSubsystemCartridge(
         const volEntries: CartridgeStackVolumeEntry[] = [];
         const creatorLids: string[] = [];
         const publicLids: string[] = [];
-        const mergedFiles: SubsystemCartridgeFileEntry[] = [];
-        const mergedSymbols = new Map<string, SubsystemCartridgeSymbolEntry | SubsystemCartridgeSymbolEntry[]>();
         const mergedExported = new Set<string>();
         const mergedConsumed = new Set<string>();
         const mergedBoundaryExports = new Set<string>();
@@ -2798,6 +3115,10 @@ export function compileSubsystemCartridge(
         let totalTruncatedSeamFiles = 0;
         let totalSeamsKept = 0;
         let totalSeamsSeen = 0;
+        let totalSpilledSymbols = 0;
+        let totalSpilledSeams = 0;
+        let totalSpilledUnresolved = 0;
+        const mergedContinuationPages: CartridgeContinuationPageEntry[] = [];
         let anyTruncatedByCap = disc.truncatedByCap;
 
         const headerCacheDirMulti = options.headerCacheDir === ''
@@ -2817,7 +3138,8 @@ export function compileSubsystemCartridge(
             includeSearchPaths: options.includeSearchPaths,
             sealedPaths: options.sealedPaths,
             maxFiles: options.maxFiles,
-            maxUnresolvedCalls: options.maxUnresolvedCalls ?? effectiveBudget.maxUnresolvedCallsPerVolume,
+            ...(options.maxUnresolvedCalls !== undefined ? { maxUnresolvedCalls: options.maxUnresolvedCalls } : {}),
+            ...(options.disableContinuationSpill ? { disableContinuationSpill: true } : {}),
             includeTests: options.includeTests,
             scope,
             serviceBox,
@@ -2855,31 +3177,28 @@ export function compileSubsystemCartridge(
             lastFilePath: part.lastFilePath,
           });
 
-          const volCat = loadSubsystemCartridgeCatalog(volReport.romDir);
-          if (volCat) {
-            for (const f of volCat.files) mergedFiles.push(f);
-            for (const symName of Object.keys(volCat.symbols)) {
-              const list = volCat.symbols[symName];
-              if (!Array.isArray(list)) continue;
-              for (const e of list) {
-                const existing = mergedSymbols.get(symName);
-                if (!existing) mergedSymbols.set(symName, e);
-                else if (Array.isArray(existing)) existing.push(e);
-                else mergedSymbols.set(symName, [existing, e]);
+          const volHdr = loadSubsystemCartridgeLidHeader(volReport.romDir);
+          if (volHdr) {
+            for (const k of volHdr.exportedKsyms) mergedExported.add(k);
+            for (const k of volHdr.consumedKsyms) mergedConsumed.add(k);
+            if (volHdr.boundaryExports) {
+              for (const b of volHdr.boundaryExports) mergedBoundaryExports.add(b);
+            }
+            if (volHdr.boundaryImports) {
+              for (const b of volHdr.boundaryImports) mergedBoundaryImports.add(b);
+            }
+            for (const k of volHdr.kconfigSymbols) mergedKconfig.add(k);
+            for (const k of volHdr.syscalls) mergedSyscalls.add(k);
+            for (const k of volHdr.uapiEndpoints) mergedUapi.add(k);
+            for (const k of volHdr.opsTables) mergedOps.add(k);
+            if (volHdr.continuationPages) {
+              for (const p of volHdr.continuationPages) {
+                mergedContinuationPages.push({
+                  ...p,
+                  relPath: `${volRelDir}/${p.relPath}`,
+                });
               }
             }
-            for (const k of volCat.exportedKsyms) mergedExported.add(k);
-            for (const k of volCat.consumedKsyms) mergedConsumed.add(k);
-            if (volCat.boundaryExports) {
-              for (const b of volCat.boundaryExports) mergedBoundaryExports.add(b);
-            }
-            if (volCat.boundaryImports) {
-              for (const b of volCat.boundaryImports) mergedBoundaryImports.add(b);
-            }
-            for (const k of volCat.kconfigSymbols) mergedKconfig.add(k);
-            for (const k of volCat.syscalls) mergedSyscalls.add(k);
-            for (const k of volCat.uapiEndpoints) mergedUapi.add(k);
-            for (const k of volCat.opsTables) mergedOps.add(k);
           }
           totalFileCount += volReport.fileCount;
           totalSourceFileCount += volReport.sourceFileCount ?? volReport.fileCount;
@@ -2905,9 +3224,11 @@ export function compileSubsystemCartridge(
           totalTruncatedSeamFiles += volReport.truncatedSeamFilesCount;
           totalSeamsKept += volReport.seamsKept;
           totalSeamsSeen += volReport.seamsSeen;
+          totalSpilledSymbols += volReport.spilledSymbolsCount ?? 0;
+          totalSpilledSeams += volReport.spilledSeamsCount ?? 0;
+          totalSpilledUnresolved += volReport.spilledUnresolvedCount ?? 0;
         }
 
-        mergedFiles.sort((a, b) => compareCodeUnit(a.filePath, b.filePath) || compareCodeUnit(a.nuid, b.nuid));
         const mergedFlags = Array.from(mergedFlagsSet).sort(compareCodeUnit);
         const rollup = computeHonestyRollup(
           mergedFlags,
@@ -2956,7 +3277,7 @@ export function compileSubsystemCartridge(
           subsystemId,
           scope,
           includeRoots: [...disc.includeRoots],
-          fileCount: mergedFiles.length,
+          fileCount: totalFileCount,
           sourceFileCount: totalSourceFileCount,
           symbolCount: totalSymbolCount,
           cardCount: totalCardCount,
@@ -2975,7 +3296,7 @@ export function compileSubsystemCartridge(
           syscalls: Array.from(mergedSyscalls).sort(compareCodeUnit),
           uapiEndpoints: Array.from(mergedUapi).sort(compareCodeUnit),
           opsTables: Array.from(mergedOps).sort(compareCodeUnit),
-          files: mergedFiles,
+          files: [],
           symbols: {},
           indexStatus,
           truncatedByCap: anyTruncatedByCap,
@@ -2997,17 +3318,22 @@ export function compileSubsystemCartridge(
           shelfVersion: SHELF_VERSION,
           volumeCount: volEntries.length,
           volumeIndex: 0,
+          routedViaVolumes: true,
           stackLidSha256: publicStackLidSha256,
           flags: mergedFlags,
+          ...(mergedContinuationPages.length > 0 ? { continuationPages: mergedContinuationPages } : {}),
+          ...(totalSpilledSymbols > 0 ? { spilledSymbolsCount: totalSpilledSymbols } : {}),
+          ...(totalSpilledSeams > 0 ? { spilledSeamsCount: totalSpilledSeams } : {}),
+          ...(totalSpilledUnresolved > 0 ? { spilledUnresolvedCount: totalSpilledUnresolved } : {}),
         };
-        writeCatalogJsonStreaming(catalogPath, mergedCatalogShell, mergedSymbols);
+        writeCatalogJsonStreaming(catalogPath, mergedCatalogShell, new Map());
 
         return {
           ok: true,
           subsystemId,
           romDir,
           catalogPath,
-          fileCount: mergedFiles.length,
+          fileCount: totalFileCount,
           sourceFileCount: totalSourceFileCount,
           symbolCount: totalSymbolCount,
           cardCount: totalCardCount,
@@ -3040,8 +3366,13 @@ export function compileSubsystemCartridge(
           shelfVersion: SHELF_VERSION,
           volumeCount: volEntries.length,
           volumeIndex: 0,
+          routedViaVolumes: true,
           stackLidSha256: publicStackLidSha256,
           flags: mergedFlags,
+          ...(mergedContinuationPages.length > 0 ? { continuationPages: mergedContinuationPages } : {}),
+          ...(totalSpilledSymbols > 0 ? { spilledSymbolsCount: totalSpilledSymbols } : {}),
+          ...(totalSpilledSeams > 0 ? { spilledSeamsCount: totalSpilledSeams } : {}),
+          ...(totalSpilledUnresolved > 0 ? { spilledUnresolvedCount: totalSpilledUnresolved } : {}),
         };
       }
     }
@@ -3066,7 +3397,54 @@ export function compileSubsystemCartridge(
       options.maxUnresolvedCalls !== undefined && Number.isFinite(options.maxUnresolvedCalls)
         ? Math.max(1, Math.trunc(options.maxUnresolvedCalls))
         : effectiveBudget.maxUnresolvedCallsPerVolume;
+    const spillSymbolsAndSeams = options.disableContinuationSpill !== true;
+    const explicitUnresolvedCap =
+      options.maxUnresolvedCalls !== undefined || options.disableContinuationSpill === true;
     let rawCExternCallsOverflowDrops = 0;
+
+    cleanupStaleContinuationPages(romDir);
+    const pubSymPageWriter = spillSymbolsAndSeams
+      ? new ContinuationPageWriter(romDir, 'symbols', false)
+      : null;
+    const secSymPageWriter = spillSymbolsAndSeams
+      ? new ContinuationPageWriter(romDir, 'symbols', true)
+      : null;
+    const pubSeamPageWriter = spillSymbolsAndSeams
+      ? new ContinuationPageWriter(romDir, 'seams', false)
+      : null;
+    const secSeamPageWriter = spillSymbolsAndSeams
+      ? new ContinuationPageWriter(romDir, 'seams', true)
+      : null;
+    const pubUnresolvedPageWriter = !explicitUnresolvedCap
+      ? new ContinuationPageWriter(romDir, 'unresolved', false)
+      : null;
+    let publicSpilledSymbolsCount = 0;
+    let publicSpilledSeamsCount = 0;
+    let unresolvedSpillTempDir: string | null = null;
+    let unresolvedOverflowCollector: L0RunCollector<string> | null = null;
+    const recordUnresolvedOverflow = (callee: string): void => {
+      if (!unresolvedOverflowCollector) {
+        unresolvedSpillTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-unres-spill-'));
+        unresolvedOverflowCollector = new L0RunCollector<string>(
+          DEFAULT_L0_MAX_RUN_ENTRIES,
+          unresolvedSpillTempDir,
+          'unres',
+          compareCodeUnit,
+        );
+      }
+      unresolvedOverflowCollector.push(callee);
+    };
+    const cleanupUnresolvedSpill = (): void => {
+      unresolvedOverflowCollector = null;
+      if (unresolvedSpillTempDir) {
+        try {
+          fs.rmSync(unresolvedSpillTempDir, { recursive: true, force: true });
+        } catch {
+          // non-fatal temp spill cleanup failure
+        }
+        unresolvedSpillTempDir = null;
+      }
+    };
 
     const CART_LINK_SPILL_MAX_BUFFERED = 1_024;
     const CART_LINK_SPILL_HEAP_BYTES = 28 * 1024 * 1024;
@@ -3179,6 +3557,28 @@ export function compileSubsystemCartridge(
       skipFilesSummary: true,
       skipLinksArray: true,
       onLink: recordCartLink,
+      ...(spillSymbolsAndSeams
+        ? {
+            onOverflowSymbol(rec) {
+              const key = `${rec.relPath}\0${rec.symbol.name}\0${rec.symbol.startLine}`;
+              if (rec.isSecret) {
+                secSymPageWriter?.push(key, { relPath: rec.relPath, ...rec.symbol });
+              } else {
+                publicSpilledSymbolsCount += 1;
+                pubSymPageWriter?.push(key, { relPath: rec.relPath, ...rec.symbol });
+              }
+            },
+            onOverflowSeam(rec) {
+              const key = `${rec.relPath}\0${rec.seam.kind}\0${rec.seam.key}\0${rec.seam.line}`;
+              if (rec.isSecret) {
+                secSeamPageWriter?.push(key, { relPath: rec.relPath, ...rec.seam });
+              } else {
+                publicSpilledSeamsCount += 1;
+                pubSeamPageWriter?.push(key, { relPath: rec.relPath, ...rec.seam });
+              }
+            },
+          }
+        : {}),
       onFileContentHash(relPath, contentSha256) {
         contentHashByFile.set(normalizeRelPath(relPath), contentSha256);
       },
@@ -3257,6 +3657,8 @@ export function compileSubsystemCartridge(
                 if (!rawCExternCalls.has(callee)) {
                   if (rawCExternCalls.size < maxUnresolvedCalls) {
                     rawCExternCalls.add(callee);
+                  } else if (!explicitUnresolvedCap) {
+                    recordUnresolvedOverflow(callee);
                   } else {
                     rawCExternCallsOverflowDrops += 1;
                   }
@@ -3416,10 +3818,14 @@ export function compileSubsystemCartridge(
     }
 
     let postLoopDroppedCount = 0;
+    let spilledUnresolvedCount = 0;
     for (const callee of Array.from(rawCExternCalls).sort(compareCodeUnit)) {
       if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee) && !consumedKsymSet.has(callee)) {
         if (consumedKsymSet.size < maxUnresolvedCalls) {
           consumedKsymSet.add(callee);
+        } else if (!explicitUnresolvedCap && pubUnresolvedPageWriter) {
+          pubUnresolvedPageWriter.push(callee, { symbol: callee, kind: 'ext_call' });
+          spilledUnresolvedCount += 1;
         } else {
           postLoopDroppedCount += 1;
         }
@@ -3428,6 +3834,21 @@ export function compileSubsystemCartridge(
         }
       }
     }
+    if (!explicitUnresolvedCap && unresolvedOverflowCollector && pubUnresolvedPageWriter) {
+      let prevCallee: string | null = null;
+      unresolvedOverflowCollector.forEachSorted((callee) => {
+        if (callee === prevCallee) return;
+        prevCallee = callee;
+        if (!localDefinedCSymbols.has(callee) && !exportedKsymSet.has(callee) && !consumedKsymSet.has(callee)) {
+          pubUnresolvedPageWriter.push(callee, { symbol: callee, kind: 'ext_call' });
+          spilledUnresolvedCount += 1;
+          if (boundaryImportSet.size < maxUnresolvedCalls * 4) {
+            boundaryImportSet.add(`c_cpp:${callee}`);
+          }
+        }
+      });
+    }
+    cleanupUnresolvedSpill();
     for (const decl of Array.from(rawCExternDecls).sort(compareCodeUnit)) {
       if (!localDefinedCSymbols.has(decl) && boundaryImportSet.size < maxUnresolvedCalls * 4) {
         boundaryImportSet.add(`c_cpp:${decl}`);
@@ -3441,9 +3862,11 @@ export function compileSubsystemCartridge(
       boundaryExportSet.delete(`js_ts:${stName}`);
       boundaryExportSet.delete(`python:${stName}`);
     }
-    const unresolvedDroppedCount = rawCExternCallsOverflowDrops + postLoopDroppedCount;
-    const consumedKsymsSeen = consumedKsymSet.size + unresolvedDroppedCount;
-    const consumedKsymsTruncated = unresolvedDroppedCount > 0;
+    const unresolvedDroppedCount = explicitUnresolvedCap
+      ? rawCExternCallsOverflowDrops + postLoopDroppedCount
+      : 0;
+    const consumedKsymsSeen = consumedKsymSet.size + unresolvedDroppedCount + spilledUnresolvedCount;
+    const consumedKsymsTruncated = explicitUnresolvedCap && unresolvedDroppedCount > 0;
     rawCExternCalls.clear();
     rawCExternDecls.clear();
     staticOnlyCandidates.clear();
@@ -3674,16 +4097,22 @@ export function compileSubsystemCartridge(
           const splitMeta = splitFileMetaByPath.get(filePath);
           const fileFlags: CartridgeHonestyFlag[] = splitMeta ? ['SINGLE_FILE_SPLIT'] : [];
           if (trunc) {
-            truncatedSymbolFilesCount += 1;
+            if (!spillSymbolsAndSeams) {
+              truncatedSymbolFilesCount += 1;
+            }
             nonSealedDroppedSymbols += Math.max(0, trunc.seen - trunc.kept);
             files.push({
               filePath,
               nuid: card.nuid,
               shard,
-              symbolsTruncated: true,
-              symbolsKept: trunc.kept,
-              symbolsSeen: trunc.seen,
-              ...(seamTrunc
+              ...(!spillSymbolsAndSeams
+                ? {
+                    symbolsTruncated: true,
+                    symbolsKept: trunc.kept,
+                    symbolsSeen: trunc.seen,
+                  }
+                : {}),
+              ...(seamTrunc && !spillSymbolsAndSeams
                 ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
                 : {}),
               ...(splitMeta ? { flags: fileFlags, chunkCount: splitMeta.chunkCount } : {}),
@@ -3693,7 +4122,7 @@ export function compileSubsystemCartridge(
               filePath,
               nuid: card.nuid,
               shard,
-              ...(seamTrunc
+              ...(seamTrunc && !spillSymbolsAndSeams
                 ? { seamsTruncated: true, seamsKept: seamKept, seamsSeen: seamSeen }
                 : {}),
               ...(splitMeta ? { flags: fileFlags, chunkCount: splitMeta.chunkCount } : {}),
@@ -3763,13 +4192,31 @@ export function compileSubsystemCartridge(
     const kconfigSymbols = Array.from(kconfigSet).sort(compareCodeUnit);
     const exportedKsymsCount = exportedKsyms.length;
     const kconfigCount = kconfigSymbols.length;
-    const symbolsTruncated = truncatedSymbolFilesCount > 0;
+    const symbolsTruncated = !spillSymbolsAndSeams && truncatedSymbolFilesCount > 0;
     const symbolsKept = nonSealedSymbolsKept;
     const symbolsSeen = nonSealedSymbolsKept + nonSealedDroppedSymbols;
     const consumedKsymsKept = consumedKsyms.length;
-    const seamsTruncated = truncatedSeamFilesCount > 0 || vorTruncatedSeamFilesCount > 0;
+    const seamsTruncated =
+      !spillSymbolsAndSeams && (truncatedSeamFilesCount > 0 || vorTruncatedSeamFilesCount > 0);
     const seamsKept = nonSealedSeamsKept;
     const seamsSeen = nonSealedSeamsSeen;
+    if (spillSymbolsAndSeams) {
+      truncatedSeamFilesCount = 0;
+    }
+
+    const publicContinuationPages: CartridgeContinuationPageEntry[] = [];
+    if (pubSymPageWriter) publicContinuationPages.push(...pubSymPageWriter.finish().pages);
+    if (pubSeamPageWriter) publicContinuationPages.push(...pubSeamPageWriter.finish().pages);
+    if (pubUnresolvedPageWriter) publicContinuationPages.push(...pubUnresolvedPageWriter.finish().pages);
+    const secretContinuationPages: CartridgeContinuationPageEntry[] = [];
+    if (secSymPageWriter) secretContinuationPages.push(...secSymPageWriter.finish().pages);
+    if (secSeamPageWriter) secretContinuationPages.push(...secSeamPageWriter.finish().pages);
+    if (secretContinuationPages.length > 0) {
+      writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME), {
+        version: 1,
+        pages: secretContinuationPages,
+      });
+    }
     const initialIndexStatus: 'INDEXED' | 'TRUNCATED' =
       symbolsTruncated || consumedKsymsTruncated || seamsTruncated || vorTruncatedByCap
         ? 'TRUNCATED'
@@ -3838,6 +4285,10 @@ export function compileSubsystemCartridge(
         volumeIndex: 0,
         stackLidSha256: publicStackLidSha256,
         flags: honestyFlags,
+        ...(publicContinuationPages.length > 0 ? { continuationPages: publicContinuationPages } : {}),
+        ...(publicSpilledSymbolsCount > 0 ? { spilledSymbolsCount: publicSpilledSymbolsCount } : {}),
+        ...(publicSpilledSeamsCount > 0 ? { spilledSeamsCount: publicSpilledSeamsCount } : {}),
+        ...(spilledUnresolvedCount > 0 ? { spilledUnresolvedCount } : {}),
       };
       writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
     }
@@ -3928,12 +4379,17 @@ export function compileSubsystemCartridge(
       volumeIndex: 0,
       stackLidSha256: publicStackLidSha256,
       flags: honestyFlags,
+      ...(publicContinuationPages.length > 0 ? { continuationPages: publicContinuationPages } : {}),
+      ...(publicSpilledSymbolsCount > 0 ? { spilledSymbolsCount: publicSpilledSymbolsCount } : {}),
+      ...(publicSpilledSeamsCount > 0 ? { spilledSeamsCount: publicSpilledSeamsCount } : {}),
+      ...(spilledUnresolvedCount > 0 ? { spilledUnresolvedCount } : {}),
     };
     } finally {
       if (!callLinksCommitted) {
         callLinksPubWriter.abort();
         callLinksSecWriter.abort();
       }
+      cleanupUnresolvedSpill();
       cleanupCartLinkSpill();
     }
   } catch (err) {
@@ -5261,7 +5717,7 @@ export function buildShelfL0Index(
       cartridges.push({
         subsystemId: cat.subsystemId,
         scope: cat.scope,
-        fileCount: cat.files.length,
+        fileCount: cat.fileCount,
         symbolCount: cat.symbolCount,
         cardCount: cat.cardCount,
         indexStatus,
@@ -5275,34 +5731,61 @@ export function buildShelfL0Index(
         ...(flags.length > 0 ? { flags } : {}),
       });
 
-      const symKeys = Object.keys(cat.symbols);
-      for (let k = 0; k < symKeys.length; k += 1) {
-        const symName = symKeys[k];
-        const entries = cat.symbols[symName];
-        if (!Array.isArray(entries)) continue;
-        for (let e = 0; e < entries.length; e += 1) {
-          const entry = entries[e];
-          const shardCode = SHARD_TO_CODE[entry.shard] ?? 0;
-          const filePath = normalizeRelPath(entry.filePath);
-          const slotHint = resolveVolumeSlotHint(stackManifest, filePath);
-          symCollector.push([symName, subIdx, shardCode, entry.nuid, filePath, slotHint]);
-          nuidCollector.push([entry.nuid, subIdx, shardCode, filePath, slotHint]);
-        }
-      }
-
       const seenFileTuples = new Set<string>();
-      for (let f = 0; f < cat.files.length; f += 1) {
-        const fileEntry = cat.files[f];
-        const shardCode = SHARD_TO_CODE[fileEntry.shard] ?? 0;
-        const filePath = normalizeRelPath(fileEntry.filePath);
-        const slotHint = resolveVolumeSlotHint(stackManifest, filePath);
-        const tupleKey = `${shardCode}\0${fileEntry.nuid}\0${filePath}`;
-        if (!seenFileTuples.has(tupleKey)) {
-          seenFileTuples.add(tupleKey);
-          expectedFileEntries += 1;
-        }
-        fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath, slotHint]);
-        nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath, slotHint]);
+      const missingVolumes: string[] = [];
+      forEachVolumeCatalog(
+        disc.romDir,
+        cat,
+        stackManifest,
+        (volCat, volIdx) => {
+          const symKeys = Object.keys(volCat.symbols);
+          for (let k = 0; k < symKeys.length; k += 1) {
+            const symName = symKeys[k];
+            const entries = volCat.symbols[symName];
+            if (!Array.isArray(entries)) continue;
+            for (let e = 0; e < entries.length; e += 1) {
+              const entry = entries[e];
+              const shardCode = SHARD_TO_CODE[entry.shard] ?? 0;
+              const filePath = normalizeRelPath(entry.filePath);
+              const slotHint =
+                stackManifest && stackManifest.volumeCount > 1 && cat.routedViaVolumes === true
+                  ? volIdx
+                  : resolveVolumeSlotHint(stackManifest, filePath);
+              symCollector.push([symName, subIdx, shardCode, entry.nuid, filePath, slotHint]);
+              nuidCollector.push([entry.nuid, subIdx, shardCode, filePath, slotHint]);
+            }
+          }
+
+          for (let f = 0; f < volCat.files.length; f += 1) {
+            const fileEntry = volCat.files[f];
+            const shardCode = SHARD_TO_CODE[fileEntry.shard] ?? 0;
+            const filePath = normalizeRelPath(fileEntry.filePath);
+            const slotHint =
+              stackManifest && stackManifest.volumeCount > 1 && cat.routedViaVolumes === true
+                ? volIdx
+                : resolveVolumeSlotHint(stackManifest, filePath);
+            const tupleKey = `${shardCode}\0${fileEntry.nuid}\0${filePath}`;
+            if (!seenFileTuples.has(tupleKey)) {
+              seenFileTuples.add(tupleKey);
+              expectedFileEntries += 1;
+            }
+            fileCollector.push([filePath, subIdx, shardCode, fileEntry.nuid, filePath, slotHint]);
+            nuidCollector.push([fileEntry.nuid, subIdx, shardCode, filePath, slotHint]);
+          }
+        },
+        {
+          onMissingVolume(volRelDir) {
+            missingVolumes.push(volRelDir);
+          },
+        },
+      );
+      if (missingVolumes.length > 0) {
+        throw new ShelfL0Error(
+          'L0_FILE_PARITY_GAP',
+          outPath,
+          `Missing volume catalog(s) for "${cat.subsystemId}": ${missingVolumes.join(', ')}`,
+          'Rebuild affected cartridges with `odin-cli cartridge build-all` and re-run `odin-cli cartridge build-index`.',
+        );
       }
     }
 
@@ -5448,9 +5931,12 @@ export function buildShelfL0Index(
       (a, b) => a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4],
     );
 
-    if (fileSection.entryCount !== expectedFileEntries) {
-      throw new Error(
-        `L0_FILE_KEY_INVARIANT_FAILED: expected ${expectedFileEntries} file entries, wrote ${fileSection.entryCount} (keys=${fileSection.keyCount})`,
+    if (fileSection.entryCount !== expectedFileEntries || fileSection.entryCount !== sumCatalogFileCount) {
+      throw new ShelfL0Error(
+        'L0_FILE_PARITY_GAP',
+        outPath,
+        `L0 file entry parity gap: fileEntryCount=${fileSection.entryCount}, expectedFileEntries=${expectedFileEntries}, totalCatalogFileCount=${sumCatalogFileCount} (keys=${fileSection.keyCount})`,
+        'Rebuild affected cartridges with `odin-cli cartridge build-all` and re-run `odin-cli cartridge build-index`.',
       );
     }
 
@@ -6471,6 +6957,100 @@ export class SubsystemCartridgeShelf {
     }
   }
 
+  private readEntriesAcrossVolumeDir(
+    subsystemId: string,
+    volRomDir: string,
+    sm: CartridgeStackManifest | null,
+    entries: readonly { readonly nuid: string; readonly filePath: string; readonly shard: RomShardName }[],
+    role: ObserverRole,
+    autoMount: boolean,
+    releaseAfterRead: boolean,
+    outHits: SubsystemCartridgeLookupHit[],
+    maxHits = 0,
+  ): void {
+    const rootRomDir = this.getRomDir(subsystemId);
+    if (sm && sm.volumeCount > 1 && path.resolve(volRomDir) === path.resolve(rootRomDir)) {
+      const byVolDir = new Map<string, (typeof entries)[number][]>();
+      for (const e of entries) {
+        const slot = resolveVolumeSlotHint(sm, e.filePath);
+        const relDir = sm.volumes[slot]?.relDir ?? sm.volumes[0]?.relDir ?? '.';
+        const absVol = path.join(rootRomDir, relDir);
+        let list = byVolDir.get(absVol);
+        if (!list) {
+          list = [];
+          byVolDir.set(absVol, list);
+        }
+        list.push(e);
+      }
+      for (const [absVol, group] of byVolDir) {
+        this.withDirReader(
+          subsystemId,
+          absVol,
+          role,
+          autoMount,
+          (reader) => {
+            for (const entry of group) {
+              const card = reader.readCardByNuid(entry.nuid);
+              if (!card) continue;
+              outHits.push({
+                subsystemId,
+                nuid: entry.nuid,
+                filePath: entry.filePath,
+                shard: entry.shard,
+                card,
+              });
+              if (maxHits > 0 && outHits.length >= maxHits) break;
+            }
+          },
+          releaseAfterRead,
+        );
+        if (maxHits > 0 && outHits.length >= maxHits) break;
+      }
+      return;
+    }
+    this.withDirReader(
+      subsystemId,
+      volRomDir,
+      role,
+      autoMount,
+      (reader) => {
+        for (const entry of entries) {
+          const card = reader.readCardByNuid(entry.nuid);
+          if (!card) continue;
+          outHits.push({
+            subsystemId,
+            nuid: entry.nuid,
+            filePath: entry.filePath,
+            shard: entry.shard,
+            card,
+          });
+          if (maxHits > 0 && outHits.length >= maxHits) break;
+        }
+      },
+      releaseAfterRead,
+    );
+  }
+
+  private withDirReader<T>(
+    subsystemId: string,
+    volRomDir: string,
+    role: ObserverRole,
+    autoMount: boolean,
+    fn: (reader: SealShardedRomReader) => T,
+    releaseAfterRead = false,
+  ): T {
+    if (path.resolve(volRomDir) === path.resolve(this.getRomDir(subsystemId))) {
+      return this.withRoleReader(subsystemId, role, autoMount, fn, releaseAfterRead);
+    }
+    this.statsRomOpens += 1;
+    const volReader = new SealShardedRomReader(volRomDir, role, { nuidOnly: true });
+    try {
+      return fn(volReader);
+    } finally {
+      volReader.close();
+    }
+  }
+
   public readCardFromSubsystem(
     subsystemId: string,
     nuid: string,
@@ -6873,45 +7453,43 @@ export class SubsystemCartridgeShelf {
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
-      const keys = Object.keys(cat.symbols).filter((k) => k.startsWith(prefix)).sort(compareCodeUnit);
-      if (keys.length === 0) return;
-      const toRead: SubsystemCartridgeSymbolEntry[] = [];
-      for (const k of keys) {
-        const entries = cat.symbols[k] ?? [];
-        for (const e of entries) {
-          if (!allowed.has(e.shard)) continue;
-          if (hits.length + toRead.length >= maxPrefixHits) {
-            truncated = true;
-            truncatedReason = 'MAX_PREFIX_HITS';
-            break;
-          }
-          toRead.push(e);
-          matchedKeySet.add(k);
-        }
-        if (truncated) break;
-      }
-      if (toRead.length > 0) {
-        openedCartridges.push(cat.subsystemId);
-        this.withRoleReader(
-          cat.subsystemId,
-          role,
-          autoMount,
-          (reader) => {
-            for (const entry of toRead) {
-              const card = reader.readCardByNuid(entry.nuid);
-              if (!card) continue;
-              hits.push({
-                subsystemId: cat.subsystemId,
-                nuid: entry.nuid,
-                filePath: entry.filePath,
-                shard: entry.shard,
-                card,
-              });
+      const rootRomDir = this.getRomDir(cat.subsystemId);
+      const smPath = path.join(rootRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(rootRomDir) : null;
+      forEachVolumeCatalog(rootRomDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+        const keys = Object.keys(volCat.symbols).filter((k) => k.startsWith(prefix)).sort(compareCodeUnit);
+        if (keys.length === 0) return;
+        const toRead: SubsystemCartridgeSymbolEntry[] = [];
+        for (const k of keys) {
+          const entries = volCat.symbols[k] ?? [];
+          for (const e of entries) {
+            if (!allowed.has(e.shard)) continue;
+            if (hits.length + toRead.length >= maxPrefixHits) {
+              truncated = true;
+              truncatedReason = 'MAX_PREFIX_HITS';
+              break;
             }
-          },
-          releaseAfterRead,
-        );
-      }
+            toRead.push(e);
+            matchedKeySet.add(k);
+          }
+          if (truncated) break;
+        }
+        if (toRead.length > 0) {
+          if (!openedCartridges.includes(cat.subsystemId)) openedCartridges.push(cat.subsystemId);
+          this.readEntriesAcrossVolumeDir(
+            cat.subsystemId,
+            volRomDir,
+            sm,
+            toRead,
+            role,
+            autoMount,
+            releaseAfterRead,
+            hits,
+            0,
+          );
+        }
+        if (truncated) return false;
+      });
       if (truncated) return false;
     }, filterIds);
 
@@ -6996,39 +7574,37 @@ export class SubsystemCartridgeShelf {
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
-      const toRead: SubsystemCartridgeFileEntry[] = [];
-      for (const f of cat.files) {
-        if (!allowed.has(f.shard) || !f.filePath.startsWith(normPrefix)) continue;
-        if (hits.length + toRead.length >= maxPrefixHits) {
-          truncated = true;
-          truncatedReason = 'MAX_PREFIX_HITS';
-          break;
+      const rootRomDir = this.getRomDir(cat.subsystemId);
+      const smPath = path.join(rootRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(rootRomDir) : null;
+      forEachVolumeCatalog(rootRomDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+        const toRead: SubsystemCartridgeFileEntry[] = [];
+        for (const f of volCat.files) {
+          if (!allowed.has(f.shard) || !f.filePath.startsWith(normPrefix)) continue;
+          if (hits.length + toRead.length >= maxPrefixHits) {
+            truncated = true;
+            truncatedReason = 'MAX_PREFIX_HITS';
+            break;
+          }
+          toRead.push(f);
+          matchedKeySet.add(f.filePath);
         }
-        toRead.push(f);
-        matchedKeySet.add(f.filePath);
-      }
-      if (toRead.length > 0) {
-        openedCartridges.push(cat.subsystemId);
-        this.withRoleReader(
-          cat.subsystemId,
-          role,
-          autoMount,
-          (reader) => {
-            for (const entry of toRead) {
-              const card = reader.readCardByNuid(entry.nuid);
-              if (!card) continue;
-              hits.push({
-                subsystemId: cat.subsystemId,
-                nuid: entry.nuid,
-                filePath: entry.filePath,
-                shard: entry.shard,
-                card,
-              });
-            }
-          },
-          releaseAfterRead,
-        );
-      }
+        if (toRead.length > 0) {
+          if (!openedCartridges.includes(cat.subsystemId)) openedCartridges.push(cat.subsystemId);
+          this.readEntriesAcrossVolumeDir(
+            cat.subsystemId,
+            volRomDir,
+            sm,
+            toRead,
+            role,
+            autoMount,
+            releaseAfterRead,
+            hits,
+            0,
+          );
+        }
+        if (truncated) return false;
+      });
       if (truncated) return false;
     }, filterIds);
 
@@ -7423,37 +7999,34 @@ export class SubsystemCartridgeShelf {
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
-      const entries = Object.prototype.hasOwnProperty.call(cat.symbols, symbolName)
-        ? cat.symbols[symbolName]
-        : undefined;
-      if (!entries || entries.length === 0) return;
-      const visibleEntries = entries.filter((e) => allowed.has(e.shard));
-      if (visibleEntries.length === 0) return;
-      const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
-      if (remaining === 0) return false;
-      const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
+      const rootRomDir = this.getRomDir(cat.subsystemId);
+      const smPath = path.join(rootRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(rootRomDir) : null;
+      forEachVolumeCatalog(rootRomDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+        const entries = Object.prototype.hasOwnProperty.call(volCat.symbols, symbolName)
+          ? volCat.symbols[symbolName]
+          : undefined;
+        if (!entries || entries.length === 0) return;
+        const visibleEntries = entries.filter((e) => allowed.has(e.shard));
+        if (visibleEntries.length === 0) return;
+        const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
+        if (remaining === 0) return false;
+        const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
 
-      openedCartridges.push(cat.subsystemId);
-      this.withRoleReader(
-        cat.subsystemId,
-        role,
-        autoMount,
-        (reader) => {
-          for (const entry of toRead) {
-            const card = reader.readCardByNuid(entry.nuid);
-            if (!card) continue;
-            hits.push({
-              subsystemId: cat.subsystemId,
-              nuid: entry.nuid,
-              filePath: entry.filePath,
-              shard: entry.shard,
-              card,
-            });
-            if (maxHits > 0 && hits.length >= maxHits) break;
-          }
-        },
-        releaseAfterRead,
-      );
+        if (!openedCartridges.includes(cat.subsystemId)) openedCartridges.push(cat.subsystemId);
+        this.readEntriesAcrossVolumeDir(
+          cat.subsystemId,
+          volRomDir,
+          sm,
+          toRead,
+          role,
+          autoMount,
+          releaseAfterRead,
+          hits,
+          maxHits,
+        );
+        if (maxHits > 0 && hits.length >= maxHits) return false;
+      });
       if (maxHits > 0 && hits.length >= maxHits) return false;
     }, filterIds);
 
@@ -7520,26 +8093,29 @@ export class SubsystemCartridgeShelf {
     const catalogsLoaded = this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
       inScopeMeta.push(cat);
-      const visibleEntries = cat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
-      if (visibleEntries.length === 0) return;
-      const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
-      if (remaining === 0) return false;
-      const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
+      const rootRomDir = this.getRomDir(cat.subsystemId);
+      const smPath = path.join(rootRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(rootRomDir) : null;
+      forEachVolumeCatalog(rootRomDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+        const visibleEntries = volCat.files.filter((e) => e.filePath === norm && allowed.has(e.shard));
+        if (visibleEntries.length === 0) return;
+        const remaining = maxHits > 0 ? Math.max(0, maxHits - hits.length) : visibleEntries.length;
+        if (remaining === 0) return false;
+        const toRead = remaining < visibleEntries.length ? visibleEntries.slice(0, remaining) : visibleEntries;
 
-      openedCartridges.push(cat.subsystemId);
-      this.withRoleReader(cat.subsystemId, role, autoMount, (reader) => {
-        for (const entry of toRead) {
-          const card = reader.readCardByNuid(entry.nuid);
-          if (!card) continue;
-          hits.push({
-            subsystemId: cat.subsystemId,
-            nuid: entry.nuid,
-            filePath: entry.filePath,
-            shard: entry.shard,
-            card,
-          });
-          if (maxHits > 0 && hits.length >= maxHits) break;
-        }
+        if (!openedCartridges.includes(cat.subsystemId)) openedCartridges.push(cat.subsystemId);
+        this.readEntriesAcrossVolumeDir(
+          cat.subsystemId,
+          volRomDir,
+          sm,
+          toRead,
+          role,
+          autoMount,
+          releaseAfterRead,
+          hits,
+          maxHits,
+        );
+        if (maxHits > 0 && hits.length >= maxHits) return false;
       });
       if (maxHits > 0 && hits.length >= maxHits) return false;
     }, filterIds);
@@ -7584,46 +8160,25 @@ export class SubsystemCartridgeShelf {
     let found: SubsystemCartridgeLookupHit | null = null;
     this.forEachCatalog((cat) => {
       if (filterIds && !filterIds.has(cat.subsystemId)) return;
-      for (const f of cat.files) {
-        if (f.nuid === nuid && allowed.has(f.shard)) {
-          this.withRoleReader(
-            cat.subsystemId,
-            role,
-            autoMount,
-            (reader) => {
-              const card = reader.readCardByNuid(f.nuid);
-              if (card) {
-                found = {
-                  subsystemId: cat.subsystemId,
-                  nuid: f.nuid,
-                  filePath: f.filePath,
-                  shard: f.shard,
-                  card,
-                };
-              }
-            },
-            releaseAfterRead,
-          );
-          if (found) return false;
-        }
-      }
-      for (const symName of Object.keys(cat.symbols)) {
-        const list = cat.symbols[symName];
-        if (!Array.isArray(list)) continue;
-        for (const entry of list) {
-          if (entry.nuid === nuid && allowed.has(entry.shard)) {
-            this.withRoleReader(
+      const rootRomDir = this.getRomDir(cat.subsystemId);
+      const smPath = path.join(rootRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+      const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(rootRomDir) : null;
+      forEachVolumeCatalog(rootRomDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+        for (const f of volCat.files) {
+          if (f.nuid === nuid && allowed.has(f.shard)) {
+            this.withDirReader(
               cat.subsystemId,
+              volRomDir,
               role,
               autoMount,
               (reader) => {
-                const card = reader.readCardByNuid(entry.nuid);
+                const card = reader.readCardByNuid(f.nuid);
                 if (card) {
                   found = {
                     subsystemId: cat.subsystemId,
-                    nuid: entry.nuid,
-                    filePath: entry.filePath,
-                    shard: entry.shard,
+                    nuid: f.nuid,
+                    filePath: f.filePath,
+                    shard: f.shard,
                     card,
                   };
                 }
@@ -7633,7 +8188,37 @@ export class SubsystemCartridgeShelf {
             if (found) return false;
           }
         }
-      }
+        for (const symName of Object.keys(volCat.symbols)) {
+          const list = volCat.symbols[symName];
+          if (!Array.isArray(list)) continue;
+          for (const entry of list) {
+            if (entry.nuid === nuid && allowed.has(entry.shard)) {
+              this.withDirReader(
+                cat.subsystemId,
+                volRomDir,
+                role,
+                autoMount,
+                (reader) => {
+                  const card = reader.readCardByNuid(entry.nuid);
+                  if (card) {
+                    found = {
+                      subsystemId: cat.subsystemId,
+                      nuid: entry.nuid,
+                      filePath: entry.filePath,
+                      shard: entry.shard,
+                      card,
+                    };
+                  }
+                },
+                releaseAfterRead,
+              );
+              if (found) return false;
+            }
+          }
+        }
+        return true;
+      });
+      if (found) return false;
       return true;
     }, filterIds);
     return found;
@@ -7679,59 +8264,74 @@ export class SubsystemCartridgeShelf {
     }
 
     const tag = `cartridge:${safeId}`;
-    const candidateNuids: string[] = [];
+    const candidateItems: Array<{ nuid: string; volRomDir: string }> = [];
     const seen = new Set<string>();
-    const addNuid = (nuid: string): void => {
+    const addCandidate = (nuid: string, volRomDir: string): void => {
       if (seen.has(nuid)) return;
       seen.add(nuid);
-      candidateNuids.push(nuid);
+      candidateItems.push({ nuid, volRomDir });
     };
 
     const hasFileFilter = Array.isArray(options.filePaths) && options.filePaths.length > 0;
     const hasSymFilter = Array.isArray(options.symbolNames) && options.symbolNames.length > 0;
+    const wantedFiles = hasFileFilter ? new Set(options.filePaths!.map((p) => normalizeRelPath(p))) : null;
+    const smPath = path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+    const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(romDir) : null;
 
-    if (hasFileFilter) {
-      const wanted = new Set(options.filePaths!.map((p) => normalizeRelPath(p)));
-      for (const f of cat.files) {
-        if (allowed.has(f.shard) && wanted.has(f.filePath)) addNuid(f.nuid);
-      }
-    }
-    if (hasSymFilter) {
-      for (const symName of options.symbolNames!) {
-        const list = Object.prototype.hasOwnProperty.call(cat.symbols, symName)
-          ? cat.symbols[symName]
-          : undefined;
-        if (!list) continue;
-        for (const entry of list) {
-          if (allowed.has(entry.shard)) addNuid(entry.nuid);
+    forEachVolumeCatalog(romDir, cat, sm, (volCat, _vi, _vRel, volRomDir) => {
+      if (wantedFiles) {
+        for (const f of volCat.files) {
+          if (allowed.has(f.shard) && wantedFiles.has(f.filePath)) addCandidate(f.nuid, volRomDir);
         }
       }
-    }
-    if (!hasFileFilter && !hasSymFilter) {
-      for (const f of cat.files) {
-        if (allowed.has(f.shard)) addNuid(f.nuid);
-      }
-      for (const key of Object.keys(cat.symbols)) {
-        for (const entry of cat.symbols[key]) {
-          if (allowed.has(entry.shard)) addNuid(entry.nuid);
+      if (hasSymFilter) {
+        for (const symName of options.symbolNames!) {
+          const list = Object.prototype.hasOwnProperty.call(volCat.symbols, symName)
+            ? volCat.symbols[symName]
+            : undefined;
+          if (!list) continue;
+          for (const entry of list) {
+            if (allowed.has(entry.shard)) addCandidate(entry.nuid, volRomDir);
+          }
         }
       }
-    }
-
-    const toLoad = candidateNuids.slice(0, maxCards);
-    const skippedByBudget = Math.max(0, candidateNuids.length - toLoad.length);
-    let hydratedCount = 0;
-
-    this.withRoleReader(safeId, role, true, (reader) => {
-      for (const nuid of toLoad) {
-        const card = reader.readCardByNuid(nuid);
-        if (!card) continue;
-        const tags = Array.isArray(card.tags) ? [...card.tags] : [];
-        if (!tags.includes(tag)) tags.push(tag);
-        world.cards.set(card.nuid, { ...card, tags });
-        hydratedCount += 1;
+      if (!hasFileFilter && !hasSymFilter) {
+        for (const f of volCat.files) {
+          if (allowed.has(f.shard)) addCandidate(f.nuid, volRomDir);
+        }
+        for (const key of Object.keys(volCat.symbols)) {
+          for (const entry of volCat.symbols[key]) {
+            if (allowed.has(entry.shard)) addCandidate(entry.nuid, volRomDir);
+          }
+        }
       }
     });
+
+    const toLoad = candidateItems.slice(0, maxCards);
+    const skippedByBudget = Math.max(0, candidateItems.length - toLoad.length);
+    let hydratedCount = 0;
+
+    const byDir = new Map<string, string[]>();
+    for (const item of toLoad) {
+      let list = byDir.get(item.volRomDir);
+      if (!list) {
+        list = [];
+        byDir.set(item.volRomDir, list);
+      }
+      list.push(item.nuid);
+    }
+    for (const [volRomDir, nuids] of byDir) {
+      this.withDirReader(safeId, volRomDir, role, true, (reader) => {
+        for (const nuid of nuids) {
+          const card = reader.readCardByNuid(nuid);
+          if (!card) continue;
+          const tags = Array.isArray(card.tags) ? [...card.tags] : [];
+          if (!tags.includes(tag)) tags.push(tag);
+          world.cards.set(card.nuid, { ...card, tags });
+          hydratedCount += 1;
+        }
+      });
+    }
 
     return { subsystemId: safeId, hydratedCount, skippedByBudget, tag };
   }
@@ -8184,52 +8784,63 @@ export class SubsystemCartridgeShelf {
             uapiEndpoints: cat.uapiEndpoints,
             opsTables: cat.opsTables,
           });
-          const symsObj = cat.symbols;
-          const symKeys = Object.keys(symsObj);
-          for (let ki = 0; ki < symKeys.length; ki += 1) {
-            const symName = symKeys[ki];
-            const entries = symsObj[symName];
-            if (!Array.isArray(entries)) continue;
-            for (let ei = 0; ei < entries.length; ei += 1) {
-              const entry = entries[ei];
-              if (!allowedShardSet.has(entry.shard)) continue;
-              const isSealed = entry.shard === 'secret';
-              const isStatic = entry.isStatic === true;
-              const isExported = entry.exported !== false;
-              const normFile = normalizeRelPath(entry.filePath);
-              visitNode({
-                nuid: entry.nuid,
-                symbolName: symName,
-                filePath: normFile,
-                subsystemId: cat.subsystemId,
-                isStatic,
-                isExported,
-                ...(isSealed
-                  ? { boundaryNodeId: SECRET_BOUNDARY_ID }
-                  : entry.shard === 'guild'
-                    ? { boundaryNodeId: GUILD_BOUNDARY_ID }
-                    : {}),
-              });
-              if (!isStatic) {
-                addExtTarget(symName, {
+          const smPath = path.join(d.romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+          const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(d.romDir) : null;
+          forEachVolumeCatalog(d.romDir, cat, sm, (volCat) => {
+            const symsObj = volCat.symbols;
+            const symKeys = Object.keys(symsObj);
+            for (let ki = 0; ki < symKeys.length; ki += 1) {
+              const symName = symKeys[ki];
+              const entries = symsObj[symName];
+              if (!Array.isArray(entries)) continue;
+              for (let ei = 0; ei < entries.length; ei += 1) {
+                const entry = entries[ei];
+                if (!allowedShardSet.has(entry.shard)) continue;
+                const isSealed = entry.shard === 'secret';
+                const isStatic = entry.isStatic === true;
+                const isExported = entry.exported !== false;
+                const normFile = normalizeRelPath(entry.filePath);
+                visitNode({
                   nuid: entry.nuid,
-                  subIdx,
-                  isC: toAsciiLower(normFile).endsWith('.c'),
-                  isKsym: ksymSet.has(symName),
-                  isSealed,
+                  symbolName: symName,
+                  filePath: normFile,
+                  subsystemId: cat.subsystemId,
+                  isStatic,
+                  isExported,
+                  ...(isSealed
+                    ? { boundaryNodeId: SECRET_BOUNDARY_ID }
+                    : entry.shard === 'guild'
+                      ? { boundaryNodeId: GUILD_BOUNDARY_ID }
+                      : {}),
                 });
+                if (!isStatic) {
+                  addExtTarget(symName, {
+                    nuid: entry.nuid,
+                    subIdx,
+                    isC: toAsciiLower(normFile).endsWith('.c'),
+                    isKsym: ksymSet.has(symName),
+                    isSealed,
+                  });
+                }
               }
             }
-          }
+          });
         }
       },
       (visitEdge: (edge: LeafCallEdgeInput) => void) => {
         for (let subIdx = 0; subIdx < discovered.length; subIdx += 1) {
           const d = discovered[subIdx];
-          for (const shard of allowedShards) {
-            const filePath = path.join(d.romDir, callLinksFilenameForShard(shard));
-            if (!fs.existsSync(filePath)) continue;
-            forEachJsonlLineChunked(filePath, (line) => {
+          const smPath = path.join(d.romDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+          const sm = fs.existsSync(smPath) ? loadCartridgeStackManifest(d.romDir) : null;
+          const linkDirs =
+            sm && sm.volumeCount > 1 && sm.volumes.length > 0 && !fs.existsSync(path.join(d.romDir, callLinksFilenameForShard('public')))
+              ? [...sm.volumes].sort((a, b) => a.volumeIndex - b.volumeIndex).map((v) => path.join(d.romDir, v.relDir))
+              : [d.romDir];
+          for (const linkDir of linkDirs) {
+            for (const shard of allowedShards) {
+              const filePath = path.join(linkDir, callLinksFilenameForShard(shard));
+              if (!fs.existsSync(filePath)) continue;
+              forEachJsonlLineChunked(filePath, (line) => {
               let tuple: unknown;
               try {
                 tuple = JSON.parse(line);
@@ -8284,6 +8895,7 @@ export class SubsystemCartridgeShelf {
                 });
               }
             });
+            }
           }
         }
         extTargetsByName.clear();
@@ -8451,10 +9063,13 @@ export class SubsystemCartridgeShelf {
         .sort((a, b) => compareCodeUnit(a.symbol, b.symbol));
       const kconfig = Array.from(new Set(cat.kconfigSymbols)).sort(compareCodeUnit);
       const headerSet = new Set<string>();
-      for (const f of cat.files) {
-        if (!allowed.has(f.shard)) continue;
-        if (isHeaderRelPath(f.filePath)) headerSet.add(f.filePath);
-      }
+      const smForHeaders = fs.existsSync(smPath) ? loadCartridgeStackManifest(disc.romDir) : null;
+      forEachVolumeCatalog(disc.romDir, cat, smForHeaders, (volCat) => {
+        for (const f of volCat.files) {
+          if (!allowed.has(f.shard)) continue;
+          if (isHeaderRelPath(f.filePath)) headerSet.add(f.filePath);
+        }
+      });
       const headers = Array.from(headerSet).sort(compareCodeUnit);
 
       const contrib: CartridgeBoundaryContribution = {
