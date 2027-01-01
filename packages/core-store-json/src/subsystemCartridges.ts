@@ -10,11 +10,13 @@ import {
   Nott,
   compareCodeUnit,
   computeCallBridgeRollup,
+  defaultPermsForBoundaryState,
   projectCallBridgeRollupForRole,
   type CallBridgeNodeInput,
   type CallBridgeRollupResult,
   type CoreCardRecord,
   type CoreLinkRecord,
+  type CoreNodeBoundary,
   type CoreWorldState,
   type LeafCallEdgeInput,
   type NottCartridgeEscalationReason,
@@ -82,6 +84,39 @@ const SAFE_SUBSYSTEM_ID_RE = /^[A-Za-z0-9._-]+$/;
 export const MAX_UNRESOLVED_CALL_KSYMS = 4096;
 export const DEFAULT_CONTINUATION_PAGE_MAX_BYTES = 64 * 1024;
 export const CARTRIDGE_SECRET_CONTINUATION_PAGES_FILENAME = 'secret-continuation-pages.json';
+export const CARTRIDGE_BOXES_FILENAME = 'boxes.json';
+
+export interface CartridgeBoxContainerNode {
+  readonly id: string;
+  readonly containerKind: 'box';
+  readonly name: string;
+  readonly parentContainerId: string;
+  readonly childCardNuids: readonly string[];
+  readonly childBoxIds: readonly string[];
+  readonly boundary: CoreNodeBoundary;
+}
+
+export interface CartridgeChildReference {
+  readonly subsystemId: string;
+  readonly relDir: string;
+  readonly containerKind: 'sub-cartridge';
+  readonly parentContainerId: string;
+  readonly stackLidSha256: string;
+  readonly publicStackLidSha256: string;
+  readonly fileCount: number;
+  readonly symbolCount: number;
+  readonly cardCount: number;
+}
+
+export interface CartridgeStackTreeNode {
+  readonly containerId: string;
+  readonly containerKind: 'cartridge' | 'sub-cartridge';
+  readonly parentContainerId: string | null;
+  readonly romDir: string;
+  readonly manifest: CartridgeStackManifest;
+  readonly boxes: readonly CartridgeBoxContainerNode[];
+  readonly children: readonly CartridgeStackTreeNode[];
+}
 
 export type CartridgeContinuationPageKind = 'symbols' | 'seams' | 'unresolved';
 
@@ -101,7 +136,8 @@ export type ShelfL0ErrorCode =
   | 'L0_CORRUPT'
   | 'L0_VERSION_MISMATCH'
   | 'L0_STALE'
-  | 'L0_FILE_PARITY_GAP';
+  | 'L0_FILE_PARITY_GAP'
+  | 'CARTRIDGE_CONTAINER_CYCLE';
 
 export class ShelfL0Error extends Error {
   public readonly code: ShelfL0ErrorCode;
@@ -678,6 +714,10 @@ export interface CartridgeStackManifest {
   readonly compatAdaptedFromV1?: boolean;
   readonly generation?: number;
   readonly redirects?: readonly CartridgeRenameRedirectEntry[];
+  readonly containerKind?: 'cartridge' | 'sub-cartridge';
+  readonly parentContainerId?: string | null;
+  readonly childCartridges?: readonly CartridgeChildReference[];
+  readonly boxNodes?: readonly CartridgeBoxContainerNode[];
 }
 
 const KNOWN_HONESTY_FLAGS = new Set<string>([
@@ -849,6 +889,8 @@ export interface SubsystemCartridgeCatalog {
   readonly spilledSymbolsCount?: number;
   readonly spilledSeamsCount?: number;
   readonly spilledUnresolvedCount?: number;
+  readonly serviceBox?: string;
+  readonly boxNodes?: readonly CartridgeBoxContainerNode[];
 }
 
 export interface CompileSubsystemCartridgeOptions {
@@ -871,6 +913,9 @@ export interface CompileSubsystemCartridgeOptions {
   readonly enableMultiVolume?: boolean;
   readonly volumeBudget?: Partial<CartridgeVolumeBudget>;
   readonly onlyFiles?: ReadonlySet<string>;
+  readonly containerKind?: 'cartridge' | 'sub-cartridge';
+  readonly parentContainerId?: string | null;
+  readonly childSpecs?: readonly SubsystemCartridgeBuildSpec[];
 }
 
 export interface SubsystemCartridgeBuildReport {
@@ -915,6 +960,10 @@ export interface SubsystemCartridgeBuildReport {
   readonly spilledSymbolsCount?: number;
   readonly spilledSeamsCount?: number;
   readonly spilledUnresolvedCount?: number;
+  readonly boxNodes?: readonly CartridgeBoxContainerNode[];
+  readonly containerKind?: 'cartridge' | 'sub-cartridge';
+  readonly parentContainerId?: string | null;
+  readonly childCartridges?: readonly CartridgeChildReference[];
 }
 
 export interface SubsystemCartridgeBuildSpec {
@@ -924,6 +973,7 @@ export interface SubsystemCartridgeBuildSpec {
   readonly serviceBox?: string;
   readonly maxFiles?: number;
   readonly missingIncludeRoot?: string;
+  readonly childSpecs?: readonly SubsystemCartridgeBuildSpec[];
 }
 
 const BUILD_ALL_SKIP_DIRS = new Set([
@@ -3037,6 +3087,247 @@ function writeCatalogJsonStreaming(
   }
 }
 
+/**
+ * Builds lightweight recursive `Box` container nodes from a flat or slash-nested
+ * `serviceBox` path (e.g. `'billing/payments'`), assigning only visible non-secret
+ * card NUIDs to the leaf Box (Heimdall zero-leak).
+ */
+function buildBoxContainerNodes(
+  serviceBox: string,
+  ownerContainerId: string,
+  visibleCardNuids: readonly string[],
+): CartridgeBoxContainerNode[] {
+  const clean = String(serviceBox ?? '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (clean.length === 0) return [];
+  const uniqueVisible = Array.from(new Set(visibleCardNuids)).sort(compareCodeUnit);
+  const openBnd: CoreNodeBoundary = {
+    state: 'open',
+    ...defaultPermsForBoundaryState('open'),
+    clearance: 'public',
+  };
+  const out: CartridgeBoxContainerNode[] = [];
+  for (let i = 0; i < clean.length; i += 1) {
+    const name = clean.slice(0, i + 1).join('/');
+    const id = `box:${name}`;
+    const parentContainerId = i === 0 ? ownerContainerId : `box:${clean.slice(0, i).join('/')}`;
+    const isLeaf = i === clean.length - 1;
+    const childBoxIds = isLeaf ? [] : [`box:${clean.slice(0, i + 2).join('/')}`];
+    out.push({
+      id,
+      containerKind: 'box',
+      name,
+      parentContainerId,
+      childCardNuids: isLeaf ? uniqueVisible : [],
+      childBoxIds,
+      boundary: openBnd,
+    });
+  }
+  return out;
+}
+
+/**
+ * Loads lightweight `Box` container nodes from `boxes.json` (falling back to
+ * `stack-manifest.json` / `cartridge-catalog.json` `boxNodes`). Returns `[]` cleanly
+ * for legacy pre-Wave-D cartridges without `Box` containers.
+ */
+export function loadCartridgeBoxNodes(romDir: string): readonly CartridgeBoxContainerNode[] {
+  const resolvedRomDir = path.resolve(romDir);
+  const boxesPath = path.join(resolvedRomDir, CARTRIDGE_BOXES_FILENAME);
+  if (fs.existsSync(boxesPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(boxesPath, 'utf8')) as {
+        boxes?: CartridgeBoxContainerNode[];
+      };
+      if (Array.isArray(parsed?.boxes)) return parsed.boxes;
+    } catch {
+      return [];
+    }
+  }
+  const smPath = path.join(resolvedRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+  if (fs.existsSync(smPath)) {
+    try {
+      const sm = loadCartridgeStackManifest(resolvedRomDir);
+      if (sm?.boxNodes && sm.boxNodes.length > 0) return sm.boxNodes;
+    } catch {
+      // fall through
+    }
+  }
+  return [];
+}
+
+/**
+ * Recursively loads a cartridge / sub-cartridge / box tree starting from `romDir`,
+ * failing closed with `CARTRIDGE_CONTAINER_CYCLE` on any path escape, duplicate
+ * ancestor container ID, or cyclic `childCartridges` reference.
+ */
+export function loadCartridgeStackTree(romDir: string): CartridgeStackTreeNode {
+  const resolvedRoot = path.resolve(romDir);
+
+  const loadNode = (
+    dir: string,
+    visitedRealPaths: Set<string>,
+    ancestorIds: Set<string>,
+  ): CartridgeStackTreeNode => {
+    const manifestPath = path.join(dir, CARTRIDGE_STACK_MANIFEST_FILENAME);
+    const realDir = fs.realpathSync(dir);
+    if (visitedRealPaths.has(realDir)) {
+      throw new ShelfL0Error(
+        'CARTRIDGE_CONTAINER_CYCLE',
+        manifestPath,
+        `Detected cyclic cartridge directory reference: ${dir}`,
+        'Remove cyclic childCartridges reference and rebuild.',
+      );
+    }
+    const manifest = loadCartridgeStackManifest(dir);
+    if (!manifest) {
+      throw new ShelfL0Error(
+        'L0_MISSING',
+        manifestPath,
+        `Cartridge stack manifest not found in ${dir}`,
+        'Rebuild the cartridge with `odin-cli cartridge build`.',
+      );
+    }
+    const containerKind: 'cartridge' | 'sub-cartridge' = manifest.containerKind ?? 'cartridge';
+    const containerId = `${containerKind}:${manifest.subsystemId}`;
+    if (ancestorIds.has(containerId)) {
+      throw new ShelfL0Error(
+        'CARTRIDGE_CONTAINER_CYCLE',
+        manifestPath,
+        `Detected cyclic container ID "${containerId}"`,
+        'Remove cyclic childCartridges reference and rebuild.',
+      );
+    }
+
+    const nextReal = new Set(visitedRealPaths);
+    nextReal.add(realDir);
+    const nextAncestors = new Set(ancestorIds);
+    nextAncestors.add(containerId);
+
+    const boxes = loadCartridgeBoxNodes(dir);
+    const children: CartridgeStackTreeNode[] = [];
+    const childRefs = manifest.childCartridges ?? [];
+    for (let i = 0; i < childRefs.length; i += 1) {
+      const ref = childRefs[i];
+      if (!ref || typeof ref.relDir !== 'string' || !ref.relDir.trim()) continue;
+      if (path.isAbsolute(ref.relDir)) {
+        throw new ShelfL0Error(
+          'CARTRIDGE_CONTAINER_CYCLE',
+          manifestPath,
+          `Child cartridge relDir must be relative: "${ref.relDir}"`,
+          'Remove invalid childCartridges reference and rebuild.',
+        );
+      }
+      const childAbs = path.resolve(dir, ref.relDir);
+      const relCheck = path.relative(dir, childAbs);
+      if (
+        relCheck === '' ||
+        relCheck === '.' ||
+        relCheck.startsWith('..') ||
+        path.isAbsolute(relCheck)
+      ) {
+        throw new ShelfL0Error(
+          'CARTRIDGE_CONTAINER_CYCLE',
+          manifestPath,
+          `Child cartridge relDir escapes parent or self-references: "${ref.relDir}"`,
+          'Remove cyclic or escaping childCartridges reference and rebuild.',
+        );
+      }
+      if (!fs.existsSync(childAbs)) continue;
+      const childReal = fs.realpathSync(childAbs);
+      if (nextReal.has(childReal)) {
+        throw new ShelfL0Error(
+          'CARTRIDGE_CONTAINER_CYCLE',
+          manifestPath,
+          `Detected cyclic child cartridge reference: "${ref.relDir}"`,
+          'Remove cyclic childCartridges reference and rebuild.',
+        );
+      }
+      children.push(loadNode(childAbs, nextReal, nextAncestors));
+    }
+    children.sort((a, b) => compareCodeUnit(a.containerId, b.containerId));
+    return {
+      containerId,
+      containerKind,
+      parentContainerId: manifest.parentContainerId ?? null,
+      romDir: dir,
+      manifest,
+      boxes,
+      children,
+    };
+  };
+
+  return loadNode(resolvedRoot, new Set<string>(), new Set<string>());
+}
+
+function compileChildSubCartridges(
+  parentOptions: CompileSubsystemCartridgeOptions,
+  parentRomDir: string,
+  parentSubsystemId: string,
+  parentContainerId: string,
+  headerCacheDir?: string,
+): CartridgeChildReference[] {
+  const childSpecs = parentOptions.childSpecs;
+  if (!childSpecs || childSpecs.length === 0) return [];
+  const subOutDir = path.join(parentRomDir, 'sub');
+  const seenIds = new Set<string>();
+  const refs: CartridgeChildReference[] = [];
+  for (let i = 0; i < childSpecs.length; i += 1) {
+    const spec = childSpecs[i];
+    const childId = validateSubsystemId(spec.subsystemId);
+    if (childId === parentSubsystemId || seenIds.has(childId)) {
+      throw new ShelfL0Error(
+        'CARTRIDGE_CONTAINER_CYCLE',
+        path.join(parentRomDir, CARTRIDGE_STACK_MANIFEST_FILENAME),
+        `Invalid recursive childSpec id "${childId}" under "${parentSubsystemId}"`,
+        'Ensure childSpecs use unique IDs distinct from their parent cartridge.',
+      );
+    }
+    seenIds.add(childId);
+    const childReport = compileSubsystemCartridge({
+      repoRoot: parentOptions.repoRoot,
+      subsystemId: childId,
+      outDir: subOutDir,
+      includeRoots: spec.includeRoots,
+      includeExcludedDirs: parentOptions.includeExcludedDirs,
+      followIncludes: parentOptions.followIncludes,
+      includeSearchPaths: parentOptions.includeSearchPaths,
+      sealedPaths: parentOptions.sealedPaths,
+      maxFiles: spec.maxFiles ?? parentOptions.maxFiles,
+      ...(parentOptions.maxUnresolvedCalls !== undefined
+        ? { maxUnresolvedCalls: parentOptions.maxUnresolvedCalls }
+        : {}),
+      ...(parentOptions.disableContinuationSpill ? { disableContinuationSpill: true } : {}),
+      includeTests: parentOptions.includeTests,
+      scope: spec.scope ?? parentOptions.scope,
+      serviceBox: spec.serviceBox ?? parentOptions.serviceBox,
+      headerCacheDir: headerCacheDir === undefined ? '' : headerCacheDir,
+      indexerVersion: parentOptions.indexerVersion,
+      enableMultiVolume: parentOptions.enableMultiVolume,
+      volumeBudget: parentOptions.volumeBudget,
+      containerKind: 'sub-cartridge',
+      parentContainerId,
+      childSpecs: spec.childSpecs,
+    });
+    refs.push({
+      subsystemId: childId,
+      relDir: `sub/${childId}`,
+      containerKind: 'sub-cartridge',
+      parentContainerId,
+      stackLidSha256: childReport.stackLidSha256 ?? childReport.merkleLidSha256 ?? '',
+      publicStackLidSha256: childReport.stackLidSha256 ?? childReport.merkleLidSha256 ?? '',
+      fileCount: childReport.fileCount,
+      symbolCount: childReport.symbolCount,
+      cardCount: childReport.cardCount,
+    });
+  }
+  refs.sort((a, b) => compareCodeUnit(a.subsystemId, b.subsystemId));
+  return refs;
+}
+
 export function compileSubsystemCartridge(
   options: CompileSubsystemCartridgeOptions,
 ): SubsystemCartridgeBuildReport {
@@ -3047,6 +3338,9 @@ export function compileSubsystemCartridge(
   }
   const scope = (options.scope ?? subsystemId).trim() || subsystemId;
   const serviceBox = (options.serviceBox ?? subsystemId).trim() || subsystemId;
+  const containerKind: 'cartridge' | 'sub-cartridge' = options.containerKind ?? 'cartridge';
+  const parentContainerId: string | null = options.parentContainerId ?? null;
+  const ownContainerId = `${containerKind}:${subsystemId}`;
   const outRoot = path.resolve(options.outDir);
   const romDir = path.join(outRoot, subsystemId);
   const romDirExisted = fs.existsSync(romDir);
@@ -3243,6 +3537,31 @@ export function compileSubsystemCartridge(
         const exportedKsyms = Array.from(mergedExported).sort(compareCodeUnit);
         const kconfigSymbols = Array.from(mergedKconfig).sort(compareCodeUnit);
 
+        const visibleBoxCardNuids: string[] = [];
+        for (let vi = 0; vi < volEntries.length; vi += 1) {
+          const vBoxes = loadCartridgeBoxNodes(path.join(romDir, volEntries[vi].relDir));
+          for (const vb of vBoxes) {
+            if (vb.childCardNuids.length > 0) visibleBoxCardNuids.push(...vb.childCardNuids);
+          }
+        }
+        const multiBoxNodes = options.serviceBox
+          ? buildBoxContainerNodes(serviceBox, ownContainerId, visibleBoxCardNuids)
+          : [];
+        if (multiBoxNodes.length > 0) {
+          writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_BOXES_FILENAME), {
+            version: 1,
+            ownerContainerId: ownContainerId,
+            boxes: multiBoxNodes,
+          });
+        }
+        const multiChildCartridges = compileChildSubCartridges(
+          options,
+          romDir,
+          subsystemId,
+          ownContainerId,
+          headerCacheDirMulti,
+        );
+
         const stackManifest: CartridgeStackManifest = {
           version: STACK_MANIFEST_VERSION,
           shelfVersion: SHELF_VERSION,
@@ -3256,6 +3575,9 @@ export function compileSubsystemCartridge(
           truncatedReason: rollup.truncatedReason,
           flags: mergedFlags,
           volumes: volEntries,
+          containerKind,
+          parentContainerId,
+          ...(multiChildCartridges.length > 0 ? { childCartridges: multiChildCartridges } : {}),
         };
         writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME), stackManifest);
         writeFileAtomicWithRetry(
@@ -3325,6 +3647,7 @@ export function compileSubsystemCartridge(
           ...(totalSpilledSymbols > 0 ? { spilledSymbolsCount: totalSpilledSymbols } : {}),
           ...(totalSpilledSeams > 0 ? { spilledSeamsCount: totalSpilledSeams } : {}),
           ...(totalSpilledUnresolved > 0 ? { spilledUnresolvedCount: totalSpilledUnresolved } : {}),
+          ...(options.serviceBox ? { serviceBox } : {}),
         };
         writeCatalogJsonStreaming(catalogPath, mergedCatalogShell, new Map());
 
@@ -3373,6 +3696,10 @@ export function compileSubsystemCartridge(
           ...(totalSpilledSymbols > 0 ? { spilledSymbolsCount: totalSpilledSymbols } : {}),
           ...(totalSpilledSeams > 0 ? { spilledSeamsCount: totalSpilledSeams } : {}),
           ...(totalSpilledUnresolved > 0 ? { spilledUnresolvedCount: totalSpilledUnresolved } : {}),
+          ...(multiBoxNodes.length > 0 ? { boxNodes: multiBoxNodes } : {}),
+          containerKind,
+          parentContainerId,
+          ...(multiChildCartridges.length > 0 ? { childCartridges: multiChildCartridges } : {}),
         };
       }
     }
@@ -4235,6 +4562,39 @@ export function compileSubsystemCartridge(
     const stackLidSha256 = computeStackLidSha256(subsystemId, [l1MerkleLid.lidSha256]);
     const publicStackLidSha256 = computeStackLidSha256(subsystemId, [l1MerkleLid.publicLidSha256]);
 
+    // D2: Build lightweight Box container nodes excluding secret/sealed cards (Heimdall zero-leak).
+    const singleBoxNodes: CartridgeBoxContainerNode[] = (() => {
+      if (!options.serviceBox) return [];
+      const visibleNuids: string[] = [];
+      for (const f of files) {
+        if (f.shard !== 'secret') visibleNuids.push(f.nuid);
+      }
+      for (const rawSym of symbolMap.values()) {
+        if (Array.isArray(rawSym)) {
+          for (const e of rawSym) {
+            if (e.shard !== 'secret') visibleNuids.push(e.nuid);
+          }
+        } else if (rawSym.shard !== 'secret') {
+          visibleNuids.push(rawSym.nuid);
+        }
+      }
+      return buildBoxContainerNodes(serviceBox, ownContainerId, visibleNuids);
+    })();
+    if (singleBoxNodes.length > 0) {
+      writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_BOXES_FILENAME), {
+        version: 1,
+        ownerContainerId: ownContainerId,
+        boxes: singleBoxNodes,
+      });
+    }
+    const singleChildCartridges = compileChildSubCartridges(
+      options,
+      romDir,
+      subsystemId,
+      ownContainerId,
+      headerCacheDir,
+    );
+
     const catalogPath = path.join(romDir, SUBSYSTEM_CARTRIDGE_CATALOG_FILENAME);
     {
       const catalogShell: SubsystemCartridgeCatalog = {
@@ -4289,6 +4649,7 @@ export function compileSubsystemCartridge(
         ...(publicSpilledSymbolsCount > 0 ? { spilledSymbolsCount: publicSpilledSymbolsCount } : {}),
         ...(publicSpilledSeamsCount > 0 ? { spilledSeamsCount: publicSpilledSeamsCount } : {}),
         ...(spilledUnresolvedCount > 0 ? { spilledUnresolvedCount } : {}),
+        ...(options.serviceBox ? { serviceBox } : {}),
       };
       writeCatalogJsonStreaming(catalogPath, catalogShell, symbolMap);
     }
@@ -4317,6 +4678,9 @@ export function compileSubsystemCartridge(
           flags: honestyFlags,
         },
       ],
+      containerKind,
+      parentContainerId,
+      ...(singleChildCartridges.length > 0 ? { childCartridges: singleChildCartridges } : {}),
     };
     writeJsonCompactAtomic(path.join(romDir, CARTRIDGE_STACK_MANIFEST_FILENAME), stackManifest);
     callLinksPubWriter.commit();
@@ -4383,6 +4747,10 @@ export function compileSubsystemCartridge(
       ...(publicSpilledSymbolsCount > 0 ? { spilledSymbolsCount: publicSpilledSymbolsCount } : {}),
       ...(publicSpilledSeamsCount > 0 ? { spilledSeamsCount: publicSpilledSeamsCount } : {}),
       ...(spilledUnresolvedCount > 0 ? { spilledUnresolvedCount } : {}),
+      ...(singleBoxNodes.length > 0 ? { boxNodes: singleBoxNodes } : {}),
+      containerKind,
+      parentContainerId,
+      ...(singleChildCartridges.length > 0 ? { childCartridges: singleChildCartridges } : {}),
     };
     } finally {
       if (!callLinksCommitted) {
@@ -4523,7 +4891,8 @@ export function runNottCartridgeIncrementalRebuild(
   for (const spec of sortedSpecs) {
     const subsystemId = validateSubsystemId(spec.subsystemId);
     const scope = (spec.scope ?? subsystemId).trim() || subsystemId;
-    const serviceBox = (spec.serviceBox ?? subsystemId).trim() || subsystemId;
+    const explicitServiceBox = spec.serviceBox?.trim() || undefined;
+    const serviceBox = explicitServiceBox ?? subsystemId;
     const romDir = path.join(outRoot, subsystemId);
 
     const runFull = (
@@ -4545,7 +4914,7 @@ export function runNottCartridgeIncrementalRebuild(
         maxFiles: spec.maxFiles,
         includeTests: spec.includeTests,
         scope,
-        serviceBox,
+        ...(explicitServiceBox ? { serviceBox: explicitServiceBox } : {}),
         headerCacheDir: spec.headerCacheDir,
         indexerVersion: currentIndexerVersion,
       });

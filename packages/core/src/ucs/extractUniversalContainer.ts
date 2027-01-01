@@ -12,6 +12,11 @@ import {
 import { FIXED_SCALE, compareCodeUnit } from '../kernel/fixedMath';
 import { canonicalizeJson, stableJsonStringify } from '../kernel/canonicalJson';
 import { classifyEdgeVerbToAxis, compileLoreScriptEdges } from '../cognition/cognitiveNode';
+import {
+  isYggdrasilContainerKind,
+  resolveDeterministicParentContainerId,
+  type YggdrasilContainerKind,
+} from '../cognition/containerTree';
 import { compileUnifiedLoreScriptBundle } from '../cognition/loreScriptCompiler';
 import {
   normalizeContainmentAxis,
@@ -439,7 +444,14 @@ export function extractUniversalContainer(
               ? entry.z
               : 0,
       },
-      parentContainerId: fields.parent_container_id ?? struct.spatial?.parentContainerId ?? null,
+      parentContainerId: resolveDeterministicParentContainerId(
+        {
+          parentPlaceNuid: (entry as { parentPlaceNuid?: string | null }).parentPlaceNuid,
+          fields,
+          tags: entry.tags,
+        },
+        struct.spatial?.parentContainerId ?? null,
+      ),
       adjacentNodes: arrayField(
         fields.connections ??
           fields.adjacentNodes ??
@@ -1308,6 +1320,20 @@ export function extractCognitiveNode(
       transcludedRefs,
       ...(localCoordinates ? { localCoordinates } : {}),
       adjacentNodes,
+      parentContainerId: resolveDeterministicParentContainerId(
+        {
+          parentPlaceNuid: (card as { parentPlaceNuid?: string | null }).parentPlaceNuid,
+          fields,
+          tags: card.tags,
+        },
+        parentsByAxis.spatial?.[0] ??
+          parentsByAxis.scope?.[0] ??
+          parentsByAxis.compositional?.[0] ??
+          null,
+      ),
+      containerKind: isYggdrasilContainerKind(fields.container_kind)
+        ? (fields.container_kind as YggdrasilContainerKind)
+        : 'card',
     },
     kinetics: {
       activeRspTraces,

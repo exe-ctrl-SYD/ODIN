@@ -2,6 +2,7 @@
 // @intent: Implement Odin's flat SoA FractalTopologyIndex (6 axes + >>/<< / << >> edge semantics), NodeBoundaryTable (fixed-point permeabilities), LoreScript Box-to-Lid compiler, @FSM runner, and boundary-attenuated container rollups.
 
 import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
+import { clearanceRank, resolveDeterministicParentContainerId } from './containerTree';
 import { evaluateCondition } from '../lorescript/loreScriptCondition';
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
 import { parseLoreScript } from '../lorescript/parseLoreScript';
@@ -1039,6 +1040,58 @@ export class FractalTopologyIndex {
     return false;
   }
 
+  /**
+   * Envelope-isolated BFS traversal: prunes any cross-branch sibling edge that lacks
+   * an explicit clearance-checked seam routed through the lowest common ancestor.
+   */
+  public walkWithEnvelopeIsolation(
+    startRef: string,
+    boundaries: NodeBoundaryTable,
+    options: { readonly maxDepth?: number; readonly observerClearance?: FieldVisibility } = {},
+  ): { readonly reachable: readonly string[]; readonly blockedCrossBranchEdges: number } {
+    const startId = this.symbols.getEntityId(startRef);
+    if (startId < 0 || startId > this.maxNodeId) {
+      return { reachable: [], blockedCrossBranchEdges: 0 };
+    }
+    const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? 16));
+    const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+    const visited = new Set<number>([startId]);
+    const reachable: string[] = [];
+    const queue: Array<{ id: number; depth: number }> = [{ id: startId, depth: 0 }];
+    let qHead = 0;
+    let blockedCrossBranchEdges = 0;
+
+    while (qHead < queue.length) {
+      const cur = queue[qHead];
+      qHead += 1;
+      const curName = this.symbols.getEntityName(cur.id);
+      if (curName) reachable.push(curName);
+      if (cur.depth >= maxDepth) continue;
+
+      const tryNeighbor = (nextId: number): void => {
+        if (nextId < 0 || visited.has(nextId)) return;
+        const gate = canCrossContainerEnvelopes(cur.id, nextId, boundaries, { observerClearance });
+        if (!gate.allowed) {
+          blockedCrossBranchEdges += 1;
+          return;
+        }
+        visited.add(nextId);
+        queue.push({ id: nextId, depth: cur.depth + 1 });
+      };
+
+      for (let idx = this.outHead[cur.id]; idx !== -1; idx = this.outNext[idx]) {
+        tryNeighbor(this.edgeTgt[idx]);
+      }
+      for (let idx = this.inHead[cur.id]; idx !== -1; idx = this.inNext[idx]) {
+        if (this.edgeDir[idx] === 2) {
+          tryNeighbor(this.edgeSrc[idx]);
+        }
+      }
+    }
+
+    return { reachable, blockedCrossBranchEdges };
+  }
+
   public detectCausalCycles(): string[][] {
     const causalCode = AXIS_TO_CODE.causal;
     const nodeCount = this.maxNodeId + 1;
@@ -1139,6 +1192,8 @@ export class NodeBoundaryTable {
   private transcludedRefHead = new Int32Array(this.capacity).fill(-1);
   private fsmSlot = new Int32Array(this.capacity).fill(-1);
   private ruleSlot = new Int32Array(this.capacity).fill(-1);
+  private parentContainerId = new Int32Array(this.capacity).fill(-1);
+  private readonly envelopeSeams = new Map<string, FieldVisibility>();
 
   private poolCapacity = 256;
   private poolCount = 0;
@@ -1237,6 +1292,7 @@ export class NodeBoundaryTable {
     this.transcludedRefHead = growI32(this.transcludedRefHead, -1);
     this.fsmSlot = growI32(this.fsmSlot, -1);
     this.ruleSlot = growI32(this.ruleSlot, -1);
+    this.parentContainerId = growI32(this.parentContainerId, -1);
     this.capacity = nextCap;
   }
 
@@ -1263,12 +1319,68 @@ export class NodeBoundaryTable {
     this.transcludedRefHead.fill(-1);
     this.fsmSlot.fill(-1);
     this.ruleSlot.fill(-1);
+    this.parentContainerId.fill(-1);
+    this.envelopeSeams.clear();
     this.poolCount = 0;
     this.poolNext.fill(-1);
     this.stringPool.length = 0;
     this.stringToId.clear();
     this.fsmSlots.length = 0;
     this.ruleSlots.length = 0;
+  }
+
+  public setParentContainer(nodeId: number, parentNodeId: number): boolean {
+    if (nodeId < 0 || parentNodeId < 0 || nodeId === parentNodeId) return false;
+    this.ensureCapacity(Math.max(nodeId, parentNodeId));
+    // Reject any assignment that would introduce a containment cycle.
+    const seen = new Set<number>([nodeId]);
+    let cur = parentNodeId;
+    while (cur >= 0) {
+      if (seen.has(cur)) return false;
+      seen.add(cur);
+      cur = cur < this.capacity ? this.parentContainerId[cur] : -1;
+    }
+    this.parentContainerId[nodeId] = parentNodeId;
+    return true;
+  }
+
+  public getParentContainer(nodeId: number): number {
+    if (nodeId < 0 || nodeId >= this.capacity) return -1;
+    return this.parentContainerId[nodeId];
+  }
+
+  public forEachParentContainerEdge(visitor: (parentId: number, childId: number) => void): void {
+    const limit = Math.min(this.maxNodeId + 1, this.capacity);
+    for (let childId = 0; childId < limit; childId += 1) {
+      const parentId = this.parentContainerId[childId];
+      if (parentId >= 0) {
+        visitor(parentId, childId);
+      }
+    }
+  }
+
+  public registerEnvelopeSeam(
+    fromNodeId: number,
+    toNodeId: number,
+    lcaNodeId: number,
+    clearance: FieldVisibility = 'public',
+  ): void {
+    const a = fromNodeId < toNodeId ? fromNodeId : toNodeId;
+    const b = fromNodeId < toNodeId ? toNodeId : fromNodeId;
+    this.envelopeSeams.set(`${lcaNodeId}:${a}:${b}`, clearance);
+  }
+
+  public hasEnvelopeSeam(
+    fromNodeId: number,
+    toNodeId: number,
+    lcaNodeId: number,
+    observerClearance: FieldVisibility = 'public',
+  ): boolean {
+    const a = fromNodeId < toNodeId ? fromNodeId : toNodeId;
+    const b = fromNodeId < toNodeId ? toNodeId : fromNodeId;
+    const required = this.envelopeSeams.get(`${lcaNodeId}:${a}:${b}`);
+    if (!required) return false;
+    return clearanceRank(observerClearance) >= clearanceRank(required);
   }
 
   public setBoundary(nodeId: number, b: CoreNodeBoundary): void {
@@ -1663,6 +1775,15 @@ export function compileCardLoreScriptToNode(
   resolveTargetedStatRefs(loreText, nodeId, ctx);
 
   // Boundary priority: card.boundary -> @SCOPE directive -> default open
+  const resolvedParentContainer = resolveDeterministicParentContainerId({
+    parentPlaceNuid: (card as { parentPlaceNuid?: string | null }).parentPlaceNuid,
+    fields: card.fields,
+    tags: card.tags,
+  });
+  if (resolvedParentContainer) {
+    const parentNodeId = ctx.topology.symbols.internEntity(resolvedParentContainer);
+    ctx.boundaries.setParentContainer(nodeId, parentNodeId);
+  }
   const scopeBoundary = bundle?.scopes[0];
   if (card.boundary) {
     ctx.boundaries.setBoundary(nodeId, card.boundary);
@@ -1835,9 +1956,14 @@ export function propagateContainerRollups(
   let aggregateRiskMilli = 0;
   let totalTbdRollup = 0;
 
-  // Build structural parent/child edge counts (axes 0..3) in O(E).
+  // Build structural parent/child edge counts (axes 0..3 + parentContainerId chain) in O(E + N).
   const rawChildCount = new Int32Array(n);
   topology.forEachStructuralEdge((parentId, childId) => {
+    if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
+      rawChildCount[parentId] += 1;
+    }
+  });
+  boundaries.forEachParentContainerEdge((parentId, childId) => {
     if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
       rawChildCount[parentId] += 1;
     }
@@ -1850,6 +1976,11 @@ export function propagateContainerRollups(
   const rawChildIds = new Int32Array(rawChildOffsets[n]);
   const writeCursor = new Int32Array(rawChildOffsets.subarray(0, n));
   topology.forEachStructuralEdge((parentId, childId) => {
+    if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
+      rawChildIds[writeCursor[parentId]++] = childId;
+    }
+  });
+  boundaries.forEachParentContainerEdge((parentId, childId) => {
     if (parentId >= 0 && parentId < n && childId >= 0 && childId < n && parentId !== childId) {
       rawChildIds[writeCursor[parentId]++] = childId;
     }
@@ -2136,6 +2267,108 @@ function evalFsmGuardInArena(
   }
 
   return true;
+}
+
+/**
+ * Structural Envelope non-interference gate across `parentContainerId` chains:
+ * - Same node is always allowed.
+ * - Ancestor/descendant crossings are allowed unless blocked by an `isolated` boundary
+ *   (or a `sealed`/zero-epistemic boundary for non-`author-only` observers).
+ * - Distinct sibling branches FAIL CLOSED unless an explicit clearance-checked seam
+ *   is registered at their lowest common ancestor (or root `-1`).
+ */
+export function canCrossContainerEnvelopes(
+  sourceNodeId: number,
+  targetNodeId: number,
+  boundaries: NodeBoundaryTable,
+  options: { readonly observerClearance?: FieldVisibility } = {},
+): {
+  readonly allowed: boolean;
+  readonly reason:
+    | 'same_node'
+    | 'ancestor_descendant'
+    | 'granted_seam'
+    | 'blocked_sibling_envelope'
+    | 'blocked_sealed_boundary';
+  readonly lcaNodeId: number;
+} {
+  if (sourceNodeId === targetNodeId) {
+    return { allowed: true, reason: 'same_node', lcaNodeId: sourceNodeId };
+  }
+  const observerClearance: FieldVisibility = options.observerClearance ?? 'public';
+  const isAuthor = observerClearance === 'author-only';
+
+  const chainA: number[] = [];
+  const seenA = new Set<number>();
+  let curA = sourceNodeId;
+  while (curA >= 0 && !seenA.has(curA)) {
+    seenA.add(curA);
+    chainA.push(curA);
+    curA = boundaries.getParentContainer(curA);
+  }
+  const indexA = new Map<number, number>();
+  for (let i = 0; i < chainA.length; i += 1) indexA.set(chainA[i], i);
+
+  const chainB: number[] = [];
+  const seenB = new Set<number>();
+  let curB = targetNodeId;
+  let lcaNodeId = -1;
+  let posA = -1;
+  let posB = -1;
+  while (curB >= 0 && !seenB.has(curB)) {
+    seenB.add(curB);
+    const hitA = indexA.get(curB);
+    if (hitA !== undefined) {
+      lcaNodeId = curB;
+      posA = hitA;
+      posB = chainB.length;
+      chainB.push(curB);
+      break;
+    }
+    chainB.push(curB);
+    curB = boundaries.getParentContainer(curB);
+  }
+
+  const isBlockedBoundary = (id: number): boolean => {
+    const b = boundaries.getBoundary(id);
+    if (b.state === 'isolated') return true;
+    if (!isAuthor && (b.state === 'sealed' || b.epistemicPermMilli === 0)) return true;
+    return false;
+  };
+
+  // Ancestor / descendant relationship (one chain terminates directly at LCA)
+  if (lcaNodeId >= 0 && (posA === 0 || posB === 0)) {
+    const limitA = posA === 0 ? 0 : posA;
+    for (let i = 0; i < limitA; i += 1) {
+      if (isBlockedBoundary(chainA[i])) {
+        return { allowed: false, reason: 'blocked_sealed_boundary', lcaNodeId };
+      }
+    }
+    const limitB = posB === 0 ? 0 : posB;
+    for (let j = 0; j < limitB; j += 1) {
+      if (isBlockedBoundary(chainB[j])) {
+        return { allowed: false, reason: 'blocked_sealed_boundary', lcaNodeId };
+      }
+    }
+    return { allowed: true, reason: 'ancestor_descendant', lcaNodeId };
+  }
+
+  // Distinct sibling branches: require explicit clearance-checked seam at LCA.
+  if (isBlockedBoundary(sourceNodeId) || isBlockedBoundary(targetNodeId)) {
+    return { allowed: false, reason: 'blocked_sealed_boundary', lcaNodeId };
+  }
+  const branchA = lcaNodeId >= 0 ? chainA[Math.max(0, posA - 1)] : chainA[chainA.length - 1];
+  const branchB = lcaNodeId >= 0 ? chainB[Math.max(0, posB - 1)] : chainB[chainB.length - 1];
+  if (isBlockedBoundary(branchA) || isBlockedBoundary(branchB)) {
+    return { allowed: false, reason: 'blocked_sealed_boundary', lcaNodeId };
+  }
+  if (
+    boundaries.hasEnvelopeSeam(sourceNodeId, targetNodeId, lcaNodeId, observerClearance) ||
+    boundaries.hasEnvelopeSeam(branchA, branchB, lcaNodeId, observerClearance)
+  ) {
+    return { allowed: true, reason: 'granted_seam', lcaNodeId };
+  }
+  return { allowed: false, reason: 'blocked_sibling_envelope', lcaNodeId };
 }
 
 /**

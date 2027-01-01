@@ -4,6 +4,10 @@
 import { z } from 'zod';
 import { compareCodeUnit } from '../kernel/fixedMath';
 import {
+  YGGDRASIL_CONTAINER_KINDS,
+  type YggdrasilContainerKind,
+} from '../cognition/containerTree';
+import {
   CONTAINMENT_AXES,
   type ContainmentAxis,
   type EdgeDirection,
@@ -131,6 +135,8 @@ export interface CognitiveNodeTopology {
   transcludedRefs: string[];
   localCoordinates?: { x: number; y: number; z?: number };
   adjacentNodes: string[];
+  parentContainerId?: string | null;
+  containerKind?: YggdrasilContainerKind;
 }
 
 export interface CognitiveNodeKinetics {
@@ -558,6 +564,8 @@ export const CognitiveNodeTopologySchema: CognitiveSchema<CognitiveNodeTopology>
   transcludedRefs: z.array(z.string()),
   localCoordinates: z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).optional(),
   adjacentNodes: z.array(z.string()),
+  parentContainerId: z.string().nullable().optional(),
+  containerKind: z.enum(YGGDRASIL_CONTAINER_KINDS).optional(),
 });
 
 export const CognitiveNodeKineticsSchema: CognitiveSchema<CognitiveNodeKinetics> = objSchema({
@@ -827,7 +835,7 @@ export function toLegacyUniversalContainer(node: CognitiveNodeView): UniversalCo
     },
     spatial: {
       localCoordinates: node.topology.localCoordinates ?? { x: 0, y: 0, z: 0 },
-      parentContainerId: parentId,
+      parentContainerId: node.topology.parentContainerId ?? parentId,
       adjacentNodes: [...node.topology.adjacentNodes],
       zoneContext: vtt?.zoneContext ?? `${parsedNuid.world}::${node.identity.sig}`,
     },
@@ -894,6 +902,8 @@ export function fromLegacyUniversalContainer(ucs: UniversalContainer): Cognitive
       rolledUpRiskMilli: Math.max(0, Math.round((ucs.demeanor.threatRating ?? 0) * 100)),
     },
     topology: {
+      parentContainerId:
+        ucs.spatial.parentContainerId != null ? String(ucs.spatial.parentContainerId) : null,
       parentsByAxis: spatialParents.length > 0 ? { spatial: spatialParents } : {},
       childrenByAxis: compChildren.length > 0 ? { compositional: compChildren } : {},
       lateralEdges: [],

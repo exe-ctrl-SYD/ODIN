@@ -460,13 +460,20 @@ export function collectForkScopeNuids(
   if (!eligibleCards.has(scopeRootNuid)) return subtree;
   const scopeAxisSet =
     scopeAxes && scopeAxes.length > 0 ? new Set<ContainmentAxis>(scopeAxes) : STRUCTURAL_SCOPE_AXES;
+  const getCardParent = (card: CoreCardRecord | undefined): string => {
+    if (!card) return '';
+    if (card.parentPlaceNuid) return card.parentPlaceNuid;
+    const raw = card.fields?.parent_container_id;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+  };
   const childrenByParent = new Map<string, string[]>();
   for (const card of eligibleCards.values()) {
-    if (!card.parentPlaceNuid) continue;
-    let list = childrenByParent.get(card.parentPlaceNuid);
+    const parentId = getCardParent(card);
+    if (!parentId) continue;
+    let list = childrenByParent.get(parentId);
     if (!list) {
       list = [];
-      childrenByParent.set(card.parentPlaceNuid, list);
+      childrenByParent.set(parentId, list);
     }
     list.push(card.nuid);
   }
@@ -504,25 +511,44 @@ export function collectForkScopeNuids(
       const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
       if (!scopeAxisSet.has(axis)) continue;
       if (link.direction === 'reverse') continue;
-      if (curCard?.parentPlaceNuid === link.targetNuid) continue;
-      if (eligibleCards.has(link.targetNuid) && !subtree.has(link.targetNuid)) {
-        subtree.add(link.targetNuid);
-        queue.push(link.targetNuid);
+      if (getCardParent(curCard) === link.targetNuid) continue;
+      const neighborCard = eligibleCards.get(link.targetNuid);
+      if (!neighborCard || subtree.has(link.targetNuid)) continue;
+      const neighborParent = getCardParent(neighborCard);
+      // Structural Envelope isolation: never pull cards owned by an external sibling container.
+      if (
+        neighborParent &&
+        neighborParent !== cur &&
+        neighborParent !== scopeRootNuid &&
+        !subtree.has(neighborParent)
+      ) {
+        continue;
       }
+      subtree.add(link.targetNuid);
+      queue.push(link.targetNuid);
     }
     for (const link of inLinks.get(cur) ?? []) {
       const axis: ContainmentAxis = link.axis ?? classifyEdgeVerbToAxis(link.relationshipType);
       if (!scopeAxisSet.has(axis)) continue;
-      if (curCard?.parentPlaceNuid === link.sourceNuid) continue;
+      if (getCardParent(curCard) === link.sourceNuid) continue;
       const allowIncoming =
         STRUCTURAL_SCOPE_AXES.has(axis) ||
         link.direction === 'reverse' ||
         link.direction === 'bidirectional';
       if (!allowIncoming) continue;
-      if (eligibleCards.has(link.sourceNuid) && !subtree.has(link.sourceNuid)) {
-        subtree.add(link.sourceNuid);
-        queue.push(link.sourceNuid);
+      const neighborCard = eligibleCards.get(link.sourceNuid);
+      if (!neighborCard || subtree.has(link.sourceNuid)) continue;
+      const neighborParent = getCardParent(neighborCard);
+      if (
+        neighborParent &&
+        neighborParent !== cur &&
+        neighborParent !== scopeRootNuid &&
+        !subtree.has(neighborParent)
+      ) {
+        continue;
       }
+      subtree.add(link.sourceNuid);
+      queue.push(link.sourceNuid);
     }
   }
   return subtree;
