@@ -1140,7 +1140,11 @@ export function getWorkspaceOdrerirBlobStore() {
 
 export function getHydratedCardContent(card) {
   if (!card) return '';
-  if (card.fields?.odin_body_spilled === 'true' || typeof card.fields?.contentRef === 'string') {
+  const contentRef = typeof card.fields?.contentRef === 'string' ? card.fields.contentRef.trim() : '';
+  if (contentRef.length > 0) {
+    return getWorkspaceOdrerirBlobStore().readByContentRef(contentRef, card.nuid);
+  }
+  if (card.fields?.odin_body_spilled === 'true') {
     const full = getWorkspaceOdrerirBlobStore().read(card.nuid);
     if (typeof full === 'string' && full.length > 0) return full;
   }
@@ -1164,17 +1168,38 @@ export function spillColdCardBodies(world, { thresholdChars = 1200, maxPerPass =
   for (const c of world.cards.values()) {
     if (spilled >= maxPerPass) break;
     if (!c || c.deleted || c.nuid === focalNuid || c.nuid === ROOT_ANCHOR_NUID) continue;
-    if (isSystemProtectedCard(c) || c.sig === 'PRJ' || c.fields?.odin_body_spilled === 'true') continue;
+    if (
+      isSystemProtectedCard(c) ||
+      c.sig === 'PRJ' ||
+      c.fields?.odin_body_spilled === 'true' ||
+      typeof c.fields?.contentRef === 'string'
+    ) {
+      continue;
+    }
     const body = String(c.content ?? '');
     if (body.length < thresholdChars) continue;
     if (c.sig !== 'SEC' && !c.tags?.includes('cold-stored') && !c.tags?.includes('archived')) continue;
     const meta = store.spill(c.nuid, body);
-    c.content = meta.summary;
-    c.fields = { ...(c.fields ?? {}), odin_body_spilled: 'true', odin_body_chars: String(meta.charLen) };
+    const hasSummary = typeof c.fields?.summary === 'string' && c.fields.summary.trim().length > 0;
+    c.content = '';
+    c.fields = {
+      ...(c.fields ?? {}),
+      ...(hasSummary ? {} : { summary: meta.summary }),
+      contentRef: meta.contentRef,
+      odin_body_spilled: 'true',
+      odin_body_chars: String(meta.charLen),
+    };
     spilled += 1;
   }
   if (store.getStats().staleEntries > 200) {
     store.compact();
+    for (const c of world.cards.values()) {
+      if (!c || c.deleted || typeof c.fields?.contentRef !== 'string') continue;
+      const meta = store.getMeta(c.nuid);
+      if (meta && meta.contentRef !== c.fields.contentRef) {
+        c.fields = { ...(c.fields ?? {}), contentRef: meta.contentRef };
+      }
+    }
   }
   return { spilled, stats: store.getStats() };
 }

@@ -845,7 +845,7 @@ async function main() {
           });
         }
       }
-      const ok = failedSubsystems.length === 0;
+      let ok = failedSubsystems.length === 0;
       if (!ok) {
         process.exitCode = 1;
       }
@@ -854,7 +854,14 @@ async function main() {
         try {
           l0Index = buildShelfL0Index(resolvedOutDir);
         } catch (err) {
-          l0Index = { ok: false, error: err instanceof Error ? err.message : String(err) };
+          ok = false;
+          process.exitCode = 1;
+          l0Index = {
+            ok: false,
+            errorCode: 'L0_BUILD_FAILED',
+            ...(err instanceof ShelfL0Error ? { shelfErrorCode: err.code } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          };
         }
       }
       console.log(

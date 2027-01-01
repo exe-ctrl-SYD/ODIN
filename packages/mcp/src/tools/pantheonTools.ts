@@ -797,7 +797,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     axis: z
       .string()
       .optional()
-      .describe('Edge axis filter (spatial, causal, composition, taxonomic, epistemic, temporal, semantic; also accepts compositional, scope, associative).'),
+      .describe('Edge axis filter (compositional, spatial, causal, taxonomic, epistemic, temporal, semantic; legacy alias: composition, scope, associative).'),
     directionMode: z
       .enum(['both', 'outgoing', 'incoming'])
       .optional()
@@ -3679,7 +3679,7 @@ export function createCorePantheonTools(session: OdinMcpSession): McpToolDefinit
     axis: z
       .string()
       .optional()
-      .describe('Edge axis (spatial, causal, composition, taxonomic, epistemic, temporal, semantic).'),
+      .describe('Edge axis (compositional, spatial, causal, taxonomic, epistemic, temporal, semantic; legacy alias: composition).'),
     weightMilli: z.number().int().min(0).max(2000).optional().describe('Fixed-point edge weight in milli-units (default 1000).'),
     boundaryState: z.enum(['open', 'sealed', 'isolated', 'breached', 'abstract']).optional(),
     clearance: z.enum(['public', 'known-to-related', 'hidden', 'author-only']).optional(),

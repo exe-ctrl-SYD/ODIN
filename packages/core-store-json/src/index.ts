@@ -5198,7 +5198,9 @@ export {
 } from './compactCardCodec.js';
 export {
   OdrerirBlobStore,
+  OdrerirContentRefError,
   formatOdrerirContentRef,
+  parseOdrerirContentRef,
   readTailLinesSync,
   rotateLogIfLarge,
   appendVaultWalDelta,
@@ -5206,7 +5208,12 @@ export {
   forEachJsonlLineChunked,
   createFileJournalSpillPort,
 } from './odrerirBlobStore.js';
-export type { BlobBodyMeta, OdrerirBlobStoreOptions } from './odrerirBlobStore.js';
+export type {
+  BlobBodyMeta,
+  OdrerirBlobStoreOptions,
+  OdrerirContentRefErrorCode,
+  ParsedOdrerirContentRef,
+} from './odrerirBlobStore.js';
 export { HelheimPager } from './helheimPager.js';
 export type { HelheimColdStub, HelheimColdRow, HelheimStatus } from './helheimPager.js';
 export {
