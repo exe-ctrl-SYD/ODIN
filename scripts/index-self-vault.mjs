@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createEngine,
   defaultPermsForBoundaryState,
+  resolveDeterministicParentContainerId,
 } from '../packages/core/dist/index.js';
 import {
   DEFAULT_VOR_MAX_FILES,
@@ -29,6 +30,127 @@ import {
 } from '../packages/mcp/dist/index.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function isIdentCharCode(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+/**
+ * Emits lightweight cross-module `references` links for uniquely named exported
+ * symbols (length >= 6) via single-pass char-code scanning (no `.split('\n')` or
+ * global `.match(/.../g)` arrays under the 96 MB heap budget).
+ */
+function emitExportedSymbolReferenceLinks(world, repoRoot, { maxRefsPerFile = 64 } = {}) {
+  const uniqueExports = new Map();
+  const ambiguousNames = new Set();
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted || card.sig !== 'TEC') continue;
+    if (card.boundary?.state === 'sealed' || card.boundary?.state === 'isolated') continue;
+    if (card.fields?.exported !== true) continue;
+    const symName = typeof card.fields?.symbol_name === 'string' ? card.fields.symbol_name.trim() : '';
+    const symPath = typeof card.fields?.file_path === 'string' ? card.fields.file_path : '';
+    if (symName.length < 6 || !symPath || ambiguousNames.has(symName)) continue;
+    if (uniqueExports.has(symName)) {
+      uniqueExports.delete(symName);
+      ambiguousNames.add(symName);
+    } else {
+      uniqueExports.set(symName, { symNuid: card.nuid, filePath: symPath });
+    }
+  }
+  if (uniqueExports.size === 0) return 0;
+
+  let added = 0;
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted || card.sig !== 'MOD') continue;
+    if (card.boundary?.state === 'sealed' || card.boundary?.state === 'isolated') continue;
+    const relPath = typeof card.fields?.file_path === 'string' ? card.fields.file_path : '';
+    if (!relPath) continue;
+    const absPath = path.join(repoRoot, relPath);
+    if (!fs.existsSync(absPath)) continue;
+    let src = '';
+    try {
+      const stat = fs.statSync(absPath);
+      if (!stat.isFile() || stat.size > 512 * 1024) continue;
+      src = fs.readFileSync(absPath, 'utf8');
+    } catch {
+      continue;
+    }
+
+    const seenTargets = new Set();
+    let fileRefs = 0;
+    const len = src.length;
+    let i = 0;
+    while (i < len && fileRefs < maxRefsPerFile) {
+      const code = src.charCodeAt(i);
+      if (!isIdentCharCode(code) || (code >= 48 && code <= 57)) {
+        i += 1;
+        continue;
+      }
+      const start = i;
+      i += 1;
+      while (i < len && isIdentCharCode(src.charCodeAt(i))) {
+        i += 1;
+      }
+      const idLen = i - start;
+      if (idLen < 6) continue;
+      const ident = src.slice(start, i);
+      const target = uniqueExports.get(ident);
+      if (!target || target.filePath === relPath || seenTargets.has(target.symNuid)) continue;
+      seenTargets.add(target.symNuid);
+      world.links.push({
+        id: `ref-${slugToken(relPath)}-${slugToken(ident)}`,
+        sourceNuid: card.nuid,
+        targetNuid: target.symNuid,
+        relationshipType: 'references',
+        direction: 'forward',
+        axis: 'causal',
+        weightMilli: 650,
+      });
+      fileRefs += 1;
+      added += 1;
+    }
+  }
+  return added;
+}
+
+/**
+ * Assigns deterministic non-null `parentContainerId` (and `fields.parent_container_id`)
+ * on every non-deleted card while preserving `parentPlaceNuid` untouched.
+ */
+function assignDeterministicContainerParents(world, vaultId, options = {}) {
+  const explicitOwners = options.explicitOwners;
+  for (const card of world.cards.values()) {
+    if (!card || card.deleted) continue;
+    let parentId = null;
+    if (card.nuid === ROOT_ANCHOR_NUID) {
+      parentId = vaultId;
+    } else if (explicitOwners && explicitOwners.has(card.nuid)) {
+      parentId = explicitOwners.get(card.nuid);
+    } else if (card.parentPlaceNuid) {
+      parentId = card.parentPlaceNuid;
+    } else {
+      parentId = resolveDeterministicParentContainerId(card, vaultId) ?? vaultId;
+    }
+    if (!parentId || parentId === card.nuid) {
+      parentId = vaultId;
+    }
+    card.parentContainerId = parentId;
+    card.fields = { ...(card.fields ?? {}), parent_container_id: parentId };
+  }
+}
+
+function attachDocTargetParents(docSpec, i, secNuid, rootSectionNuid, explicitOwners) {
+  explicitOwners.set(
+    secNuid,
+    i === 0 ? (docSpec.targets[0] ?? ROOT_ANCHOR_NUID) : (rootSectionNuid ?? ROOT_ANCHOR_NUID),
+  );
+}
 const AUTO_TAG = 'self-vault-auto';
 const AST_TAG = 'ast-ear';
 
@@ -444,9 +566,11 @@ function main() {
     }
 
     ensureRootAnchor(world);
+    const explicitOwners = new Map();
 
     // Layer 1: Architecture spine
     for (const node of ARCHITECTURE_NODES) {
+      explicitOwners.set(node.nuid, ROOT_ANCHOR_NUID);
       const tags = Array.from(new Set([AUTO_TAG, ...node.tags]));
       world.cards.set(node.nuid, {
         id: node.nuid,
@@ -524,6 +648,7 @@ function main() {
     let attachedModules = 0;
     for (const [filePath, targetNuid] of fileNuidByPath.entries()) {
       const ownerNuid = resolveModuleOwnerNuid(filePath);
+      explicitOwners.set(targetNuid, ownerNuid);
       world.links.push({
         id: `self-mod-${ownerNuid}-${slugToken(filePath)}`,
         sourceNuid: ownerNuid,
@@ -622,8 +747,12 @@ function main() {
             weightMilli: 800,
           });
         }
+        attachDocTargetParents(docSpec, i, secNuid, rootSectionNuid, explicitOwners);
       }
     }
+
+    assignDeterministicContainerParents(world, `vault:${wsPaths.id}`, { explicitOwners });
+    const callSiteRefLinksAdded = emitExportedSymbolReferenceLinks(world, REPO_ROOT);
 
     // Deduplicate links by (sourceNuid, targetNuid, relationshipType) and drop dangling links
     let duplicateLinksDropped = 0;
@@ -930,6 +1059,9 @@ export function persistVorIndexToVault(options) {
     for (const seamLink of seamReport.crossServiceLinks) {
       world.links.push(seamLink);
     }
+
+    assignDeterministicContainerParents(world, `vault:${wsPaths.id}`);
+    emitExportedSymbolReferenceLinks(world, repoRoot);
 
     // Deduplicate links and drop dangling edges
     const seenLinkKeys = new Set();

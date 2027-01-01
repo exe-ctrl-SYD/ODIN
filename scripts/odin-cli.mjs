@@ -755,6 +755,8 @@ async function main() {
             error: `MISSING_ROOT: Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
           };
         }
+        const effectiveServiceBox =
+          spec.serviceBox === '' ? undefined : (spec.serviceBox ?? spec.subsystemId);
         if (jobs === 1) {
           try {
             const report = compileSubsystemCartridge({
@@ -770,7 +772,7 @@ async function main() {
               ...(volOpts.enableMultiVolume ? { enableMultiVolume: true } : {}),
               ...(volOpts.volumeBudget ? { volumeBudget: volOpts.volumeBudget } : {}),
               ...(spec.scope ? { scope: spec.scope } : {}),
-              ...(spec.serviceBox ? { serviceBox: spec.serviceBox } : {}),
+              ...(effectiveServiceBox ? { serviceBox: effectiveServiceBox } : {}),
             });
             return { ok: true, subsystemId: spec.subsystemId, report };
           } catch (err) {
@@ -813,7 +815,7 @@ async function main() {
           workerArgs.push('--volume-max-files', String(volOpts.maxFilesPerVolume));
         }
         if (spec.scope) workerArgs.push('--scope', spec.scope);
-        if (spec.serviceBox) workerArgs.push('--box', spec.serviceBox);
+        if (effectiveServiceBox) workerArgs.push('--box', effectiveServiceBox);
         const w = await runCartridgeWorker(cliSelfPath, workerArgs);
         return w.ok
           ? { ok: true, subsystemId: spec.subsystemId, report: w.report }
@@ -877,6 +879,7 @@ async function main() {
             failedSubsystems,
             cartridges: built,
             l0Index,
+            ...(l0Index && l0Index.ok ? { l0IndexPath: path.join(resolvedOutDir, 'l0-routing.bin') } : {}),
           },
           null,
           2,

@@ -307,7 +307,15 @@ export function createIdleSleepScheduler(
       const tbdCards = visibleCards.filter((c) => {
         const st = String(c.fields?.status ?? '').toLowerCase();
         if (st === 'tbd') return true;
-        if (typeof c.content === 'string' && c.content.includes('[TBD')) return true;
+        let body = typeof c.content === 'string' ? c.content : '';
+        if (!body && typeof c.fields?.contentRef === 'string' && c.fields.contentRef.trim().length > 0) {
+          try {
+            body = session.readCardBoxContent(c, observer, role);
+          } catch {
+            body = typeof c.fields?.summary === 'string' ? c.fields.summary : '';
+          }
+        }
+        if (body.includes('[TBD')) return true;
         return Object.values(c.fields ?? {}).some((v) => typeof v === 'string' && v.includes('[TBD'));
       });
       const disputedCards = visibleCards.filter(
@@ -385,6 +393,7 @@ export function createIdleSleepScheduler(
         maxActionsPerCycle: maxSleepActions,
         observer: 'odin:idle-sleep',
         role,
+        readCardContent: (card) => session.readCardBoxContent(card, observer, role),
         organToggles: resolvePantheonOrganToggles(process.env),
         ...(session.getEchoCooling ? { echoCooling: session.getEchoCooling() } : {}),
         ...(session.getBehavioralControlState ? { behavioralControl: session.getBehavioralControlState() } : {}),

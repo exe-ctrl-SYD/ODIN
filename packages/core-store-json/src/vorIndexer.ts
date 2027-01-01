@@ -1770,6 +1770,7 @@ export function extractSingleFileWithVor(options: {
       fields: {
         specifier: spec,
         imported_by: relPath,
+        summary: `Dependency ${spec}`.slice(0, 220),
         ...(normScope ? { repo_scope: normScope } : {}),
         ...(normBox ? { service_box: normBox } : {}),
       },
@@ -1777,7 +1778,6 @@ export function extractSingleFileWithVor(options: {
         state: 'open',
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public',
-        summaryDigest: `Dependency ${spec}`.slice(0, 220),
       },
       version: 1,
     });
@@ -1824,6 +1824,7 @@ export function extractSingleFileWithVor(options: {
             fields: {
               symbol_name: baseName,
               referenced_by: relPath,
+              summary: `Base ${baseName}`.slice(0, 220),
               ...(rawScope ? { repo_scope: rawScope } : {}),
               ...(rawBox ? { service_box: rawBox } : {}),
             },
@@ -1831,7 +1832,6 @@ export function extractSingleFileWithVor(options: {
               state: 'open',
               ...defaultPermsForBoundaryState('open'),
               clearance: 'public',
-              summaryDigest: `Base ${baseName}`.slice(0, 220),
             },
             version: 1,
           });
@@ -3635,7 +3635,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
         state: 'open' as const,
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public' as const,
-        summaryDigest: summaryText.slice(0, 220),
       },
       version: 1,
     });

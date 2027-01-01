@@ -256,6 +256,7 @@ export interface CoreCardRecord {
   components?: Record<string, CoreStoredComponentRecord>;
   selfUnawareFields?: string[];
   parentPlaceNuid?: string | null;
+  parentContainerId?: string | null;
   factionId?: string | null;
   utilities?: Record<string, number>;
   boundary?: CoreNodeBoundary;
@@ -548,6 +549,7 @@ export function createInMemoryStore(
           : {}),
         selfUnawareFields: c.selfUnawareFields ? [...c.selfUnawareFields] : undefined,
         parentPlaceNuid: c.parentPlaceNuid ?? (c.fields?.parent_container_id as string | undefined) ?? null,
+        ...(c.parentContainerId !== undefined ? { parentContainerId: c.parentContainerId } : {}),
         factionId: c.factionId ?? (c.fields?.faction as string | undefined) ?? null,
         utilities: c.utilities ? { ...c.utilities } : undefined,
         ...(c.boundary !== undefined ? { boundary: { ...c.boundary } } : {}),
@@ -612,6 +614,11 @@ export function createInMemoryStore(
           card.parentPlaceNuid !== undefined
             ? card.parentPlaceNuid
             : existing?.parentPlaceNuid ?? null,
+        ...(card.parentContainerId !== undefined
+          ? { parentContainerId: card.parentContainerId }
+          : existing?.parentContainerId !== undefined
+            ? { parentContainerId: existing.parentContainerId }
+            : {}),
         factionId: card.factionId !== undefined ? card.factionId : existing?.factionId ?? null,
         utilities: card.utilities ? { ...(existing?.utilities ?? {}), ...card.utilities } : existing?.utilities,
         ...(card.boundary !== undefined

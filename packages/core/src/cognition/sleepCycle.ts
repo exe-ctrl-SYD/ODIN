@@ -30,6 +30,7 @@ import {
   type SleepDStarRouteCache,
 } from '../knowledge/huginn/huginnNavigator';
 import { FactArena, FactKind, FactStatus } from './arena';
+import { resolveDeterministicParentContainerId } from './containerTree';
 import { reconcileCanon, type ReconciliationReport, type StagedWhisperFactCheckInput } from './canonReconciler';
 import {
   clusterPersonalNames,
@@ -260,6 +261,7 @@ export interface SleepProposal {
   targetNuid?: string;
   targetTitle?: string;
   secondaryNuid?: string;
+  parentContainerId?: string | null;
   safeToAutoApply: boolean;
   applied: boolean;
   blockedByImmune: boolean;
@@ -484,6 +486,7 @@ export interface SleepCycleStepInput {
   batchId?: string;
   observer?: string;
   role?: ObserverRole;
+  readCardContent?: (card: CoreCardRecord) => string;
   sinceChangeCursor?: number;
   dirtyNuids?: readonly string[];
   changedLinkIds?: readonly string[];
@@ -2394,6 +2397,18 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     ].join('|'),
   );
 
+  const readContentForSleep = (card: CoreCardRecord): string => {
+    if (typeof input.readCardContent === 'function') {
+      try {
+        const res = input.readCardContent(card);
+        if (typeof res === 'string') return res;
+      } catch {
+        return typeof card.fields?.summary === 'string' ? card.fields.summary : '';
+      }
+    }
+    return typeof card.content === 'string' ? card.content : '';
+  };
+
   const finalizeReceiptAndQueue = (opts: {
     bufferDropped: number;
     proposalsList: readonly SleepProposal[];
@@ -2401,6 +2416,15 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
     settledTbdNuids?: ReadonlySet<string>;
     contradictionNuids?: ReadonlySet<string>;
   }): { consolidationReceipt: SleepConsolidationReceipt; wakeUpActionQueue: WakeUpActionQueueItem[] } => {
+    for (let i = 0; i < opts.proposalsList.length; i += 1) {
+      const p = opts.proposalsList[i];
+      if (!p || p.parentContainerId !== undefined || !p.targetNuid) continue;
+      const targetCard = world.cards.get(p.targetNuid);
+      if (!targetCard) continue;
+      const pid =
+        targetCard.parentContainerId ?? resolveDeterministicParentContainerId(targetCard, null);
+      if (pid) p.parentContainerId = pid;
+    }
     const queue = buildWakeUpActionQueueFromWorld(world, {
       observer,
       role,
@@ -4722,13 +4746,14 @@ export function runCoreSleepCycleStep(input: SleepCycleStepInput): SleepCycleSte
       if (st !== 'asserted') continue;
       if (parseConfidenceMilli(card) < 850) continue;
       if (listIndependentSourcesForCard(card).length < minSourcesForSeal) continue;
+      const resolvedBody = readContentForSleep(card);
       const hasTbd =
-        (typeof card.content === 'string' && card.content.includes('[TBD')) ||
+        resolvedBody.includes('[TBD') ||
         Object.values(card.fields ?? {}).some((v) => typeof v === 'string' && v.includes('[TBD'));
       const compactedTags = Array.from(
         new Set((card.tags ?? []).map((t) => String(t).trim()).filter(Boolean)),
       ).sort(compareCodeUnit);
-      const trimmedContent = typeof card.content === 'string' ? card.content.trimEnd() : card.content;
+      const trimmedContent = resolvedBody.trimEnd();
       const digest = computeSealDigest(`${card.nuid}|${card.title}|${card.sig}|${trimmedContent}|${compactedTags.join(',')}`);
 
       const ok = tryApply(
