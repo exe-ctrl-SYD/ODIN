@@ -177,7 +177,11 @@ function buildSixLevelTree() {
 
 test('Wave E1: exportYggdrasilMermaid covers 6-level hierarchy, seam clearance, downward seal omission, escaping, bounds, and cycle guard', () => {
   const tree = buildSixLevelTree();
-  const mmdPublic = exportYggdrasilMermaid(tree, { role: 'external' });
+  const mmdPublicRes = exportYggdrasilMermaid(tree, { role: 'external' });
+  const mmdPublic = mmdPublicRes.content;
+  assert.equal(mmdPublicRes.stats.omittedNodes, 0);
+  assert.equal(mmdPublicRes.stats.truncatedByNodes, false);
+  assert.equal(mmdPublicRes.stats.truncatedByDepth, false);
   assert.ok(mmdPublic.startsWith('flowchart TD\n'));
   assert.ok(mmdPublic.includes('&#91;vault&#93; Demo Vault'));
   assert.ok(mmdPublic.includes('&#91;shelf&#93; Main Shelf'));
@@ -201,22 +205,30 @@ test('Wave E1: exportYggdrasilMermaid covers 6-level hierarchy, seam clearance, 
   assert.equal(/^\s+subgraph end\[/m.test(mmdPublic), false);
 
   // Creator sees sealed subtree and author-only seam
-  const mmdCreator = exportYggdrasilMermaid(tree, { role: 'creator' });
+  const mmdCreator = exportYggdrasilMermaid(tree, { role: 'creator' }).content;
   assert.ok(mmdCreator.includes('TOP_SECRET_BOX'));
   assert.ok(mmdCreator.includes('SECRET_TOKEN_XYZ'));
   assert.ok(mmdCreator.includes('secret_audit_tap'));
 
   // Hidden root emits empty flowchart
   const hiddenRoot = { ...tree, boundary: sealedBnd('author-only') };
-  assert.equal(exportYggdrasilMermaid(hiddenRoot, { role: 'external' }), 'flowchart TD\n%% empty\n');
+  const hiddenRes = exportYggdrasilMermaid(hiddenRoot, { role: 'external' });
+  assert.equal(hiddenRes.content, 'flowchart TD\n%% empty\n');
+  assert.equal(hiddenRes.stats.emittedNodes, 0);
+  assert.equal(hiddenRes.stats.omittedNodes, 0);
 
   // maxDepth & maxNodes bounding
-  const boundedDepth = exportYggdrasilMermaid(tree, { role: 'external', maxDepth: 2 });
-  assert.ok(boundedDepth.includes('%% truncated: maxDepth=2'));
-  assert.equal(boundedDepth.includes('Alpha Card'), false);
+  const boundedDepthRes = exportYggdrasilMermaid(tree, { role: 'external', maxDepth: 2 });
+  assert.ok(boundedDepthRes.content.includes('%% truncated: maxDepth=2'));
+  assert.equal(boundedDepthRes.content.includes('Alpha Card'), false);
+  assert.equal(boundedDepthRes.stats.truncatedByDepth, true);
+  assert.ok(boundedDepthRes.stats.omittedNodes > 0);
 
-  const boundedNodes = exportYggdrasilMermaid(tree, { role: 'external', maxNodes: 3 });
-  assert.ok(boundedNodes.includes('%% truncated: maxNodes=3'));
+  const boundedNodesRes = exportYggdrasilMermaid(tree, { role: 'external', maxNodes: 3 });
+  assert.ok(boundedNodesRes.content.includes('%% truncated: maxNodes=3'));
+  assert.equal(boundedNodesRes.stats.emittedNodes, 3);
+  assert.equal(boundedNodesRes.stats.truncatedByNodes, true);
+  assert.ok(boundedNodesRes.stats.omittedNodes > 0);
 
   // Cycle guard via nodesById
   const cycA = {
@@ -237,17 +249,19 @@ test('Wave E1: exportYggdrasilMermaid covers 6-level hierarchy, seam clearance, 
   };
   const cycOut = exportYggdrasilMermaid(cycA, {
     nodesById: { 'box:a': cycA, 'box:b': cycB },
-  });
+  }).content;
   assert.ok(cycOut.includes('&#91;box&#93; A'));
   assert.ok(cycOut.includes('&#91;box&#93; B'));
 });
 
 test('Wave E2: exportYggdrasilOpml emits valid deterministic OPML 2.0 with XML escaping and Envelope isolation', () => {
   const tree = buildSixLevelTree();
-  const opmlPublic = exportYggdrasilOpml(tree, {
+  const opmlPublicRes = exportYggdrasilOpml(tree, {
     role: 'external',
     title: 'Map <1> & "2" \'3\'',
   });
+  const opmlPublic = opmlPublicRes.content;
+  assert.equal(opmlPublicRes.stats.omittedNodes, 0);
   assert.ok(opmlPublic.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n'));
   assert.ok(opmlPublic.includes('<title>Map &lt;1&gt; &amp; &quot;2&quot; &apos;3&apos;</title>'));
   assert.equal(opmlPublic.includes('<dateCreated>'), false, 'no wall-clock timestamps allowed');
@@ -263,7 +277,7 @@ test('Wave E2: exportYggdrasilOpml emits valid deterministic OPML 2.0 with XML e
   assert.equal(opmlPublic.includes('TOP_SECRET_BOX'), false);
   assert.equal(opmlPublic.includes('SECRET_TOKEN_XYZ'), false);
 
-  const opmlCreator = exportYggdrasilOpml(tree, { role: 'creator' });
+  const opmlCreator = exportYggdrasilOpml(tree, { role: 'creator' }).content;
   assert.ok(opmlCreator.includes('TOP_SECRET_BOX'));
   assert.ok(opmlCreator.includes('SECRET_TOKEN_XYZ'));
 });
