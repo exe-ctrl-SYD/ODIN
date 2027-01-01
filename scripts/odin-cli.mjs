@@ -755,8 +755,11 @@ async function main() {
             error: `MISSING_ROOT: Subsystem root directory does not exist: ${spec.missingIncludeRoot}`,
           };
         }
-        const effectiveServiceBox =
-          spec.serviceBox === '' ? undefined : (spec.serviceBox ?? spec.subsystemId);
+        const rawEffectiveServiceBox =
+          spec.serviceBox === '' ? '' : (spec.serviceBox ?? spec.subsystemId);
+        const effectiveServiceBox = rawEffectiveServiceBox
+          ? normalizeRepoScope(rawEffectiveServiceBox) || undefined
+          : undefined;
         if (jobs === 1) {
           try {
             const report = compileSubsystemCartridge({
