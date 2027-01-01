@@ -3,9 +3,10 @@
 // @intent: Read-only pure-string Mermaid (.mmd) and OPML 2.0 (.opml) exporters over any recursive Yggdrasil ContainerNode tree, honoring downward Envelope visibility and deterministic compareCodeUnit ordering with zero external dependencies.
 
 import {
-  clearanceRank,
   compareCodeUnit,
   defaultPermsForBoundaryState,
+  observerClearanceRank,
+  requiredClearanceRank,
   resolveDeterministicParentContainerId,
   type ContainerNode,
   type ContainerSeamGrant,
@@ -93,7 +94,7 @@ export function isContainerVisibleToObserver(
 ): boolean {
   const boundary = node.boundary ?? openBoundary();
   const nodeClearance: FieldVisibility = boundary.clearance ?? 'public';
-  if (clearanceRank(observerClearance) < clearanceRank(nodeClearance)) {
+  if (observerClearanceRank(observerClearance) < requiredClearanceRank(nodeClearance)) {
     return false;
   }
   if (observerClearance !== 'author-only') {
@@ -299,7 +300,7 @@ export function exportYggdrasilMermaid(
     for (let i = 0; i < collectedSeams.length; i += 1) {
       const seam = collectedSeams[i];
       if (!seam) continue;
-      if (clearanceRank(observerClearance) < clearanceRank(seam.clearance)) continue;
+      if (observerClearanceRank(observerClearance) < requiredClearanceRank(seam.clearance)) continue;
       const fromId = mermaidIdByContainerId.get(seam.fromContainerId);
       const toId = mermaidIdByContainerId.get(seam.toContainerId);
       if (!fromId || !toId) continue;

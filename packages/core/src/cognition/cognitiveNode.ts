@@ -2,7 +2,11 @@
 // @intent: Implement Odin's flat SoA FractalTopologyIndex (6 axes + >>/<< / << >> edge semantics), NodeBoundaryTable (fixed-point permeabilities), LoreScript Box-to-Lid compiler, @FSM runner, and boundary-attenuated container rollups.
 
 import { FIXED_SCALE, isTbdSentinel } from '../kernel/fixedMath';
-import { clearanceRank, resolveDeterministicParentContainerId } from './containerTree';
+import {
+  observerClearanceRank,
+  requiredClearanceRank,
+  resolveDeterministicParentContainerId,
+} from './containerTree';
 import { evaluateCondition } from '../lorescript/loreScriptCondition';
 import { evaluateLoreScript, extractTrackers } from '../lorescript/loreScriptRuleset';
 import { parseLoreScript } from '../lorescript/parseLoreScript';
@@ -1380,7 +1384,7 @@ export class NodeBoundaryTable {
     const b = fromNodeId < toNodeId ? toNodeId : fromNodeId;
     const required = this.envelopeSeams.get(`${lcaNodeId}:${a}:${b}`);
     if (!required) return false;
-    return clearanceRank(observerClearance) >= clearanceRank(required);
+    return observerClearanceRank(observerClearance) >= requiredClearanceRank(required);
   }
 
   public setBoundary(nodeId: number, b: CoreNodeBoundary): void {

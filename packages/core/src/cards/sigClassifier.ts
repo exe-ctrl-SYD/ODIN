@@ -17,6 +17,7 @@ import {
   getDefaultYggdrasilLexicon,
   type LexicalPos,
   type ResolvedLexicalTaxon,
+  type YggdrasilLexicalGraph,
 } from '../cognition/yggdrasilLexicalGraph';
 
 export interface CatalogFieldDef {
@@ -836,6 +837,7 @@ export interface ClassifyInput {
   lexicalConceptMode?: boolean;
   domainPack?: DomainPackId;
   verbRoles?: readonly EntityVerbRole[];
+  lexicon?: YggdrasilLexicalGraph;
 }
 
 const NARRATIVE_DOC_SIGS = new Set(['CHP', 'LIX', 'RPG', 'TPL', 'ARC', 'SCN']);
@@ -1354,10 +1356,10 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   }
 
   // 5b. Yggdrasil Fractal Lexical Taxonomic Walk (Direct/Head Inheritance)
-  const lexicon = getDefaultYggdrasilLexicon();
+  const lexicon = input.lexicon ?? (isBlankPack ? undefined : getDefaultYggdrasilLexicon());
   const combinedText = `${lowerTitle} ${lowerPath} ${lowerTags.join(' ')} ${lowerBody.slice(0, 10000)}`;
   let lexicalTaxon: ResolvedLexicalTaxon | null = null;
-  if (!isBlankPack && lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
+  if (!isBlankPack && lexicon && lowerTitle && !SIG_LOOKUP.has(normType) && !ALIAS_TO_SIG[lowerType]) {
     lexicalTaxon = lexicon.resolveInheritedSigAndTags(lowerTitle, {
       ...(pos ? { pos } : {}),
       contextTags: lowerTags,
@@ -1398,7 +1400,7 @@ export function classifyEntitySig(input: ClassifyInput): ClassificationResult {
   const titleTokens = `${lowerTitle} ${lowerTags.join(' ')}`
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 2);
-  const affinityScores = isBlankPack
+  const affinityScores = isBlankPack || !lexicon
     ? []
     : lexicon.scoreTextSigAffinities(combinedText, {
         ...(pos ? { posHint: pos } : {}),
