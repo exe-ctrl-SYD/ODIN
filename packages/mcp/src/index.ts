@@ -15,6 +15,7 @@ export * from './idleSleep';
 export * from './sleipnirReflex';
 export * from './valkyrieDiamonds';
 export * from './gladsheimBlackboard';
+export * from './yggdrasilExportLenses';
 export * from './server';
 export {
   splitMarkdownByHeadings,

@@ -11,6 +11,7 @@ import {
   createEngine,
 } from '../packages/core/dist/index.js';
 import {
+  CARTRIDGE_STACK_MANIFEST_FILENAME,
   SHELF_VERSION,
   ShelfL0Error,
   SubsystemCartridgeShelf,
@@ -29,6 +30,7 @@ import {
   generateRepoStatusMarkdown,
   indexRepositoryWithVor,
   loadCartridgeMerkleLid,
+  loadCartridgeStackTree,
   loadSubsystemCartridgeCatalog,
   loadVaultSnapshot,
   loadWorldVaultFromDisk,
@@ -1294,7 +1296,203 @@ async function main() {
     return;
   }
 
-  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, demo, luck-meter`);
+  if (cmd === 'export') {
+    const emitErr = (errorCode, error, extra = {}) => {
+      console.error(JSON.stringify({ ok: false, errorCode, error, ...extra }, null, 2));
+      process.exitCode = 1;
+    };
+
+    const rawFormat = typeof flags.format === 'string' ? flags.format.trim().toLowerCase() : '';
+    const format =
+      rawFormat === 'mmd' || rawFormat === 'mermaid'
+        ? 'mmd'
+        : rawFormat === 'opml'
+          ? 'opml'
+          : '';
+    if (!format) {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        `Invalid or missing --format value "${String(flags.format ?? '')}". Expected mmd, mermaid, or opml.`,
+      );
+      return;
+    }
+
+    const rawRole = flags.role !== undefined ? String(flags.role).trim().toLowerCase() : 'external';
+    if (rawRole !== 'external' && rawRole !== 'creator') {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        `Invalid --role value "${String(flags.role)}". Expected external or creator.`,
+      );
+      return;
+    }
+    const role = rawRole;
+
+    const validClearances = new Set(['public', 'known-to-related', 'hidden', 'author-only']);
+    let observerClearance;
+    if (flags.clearance !== undefined) {
+      const c = String(flags.clearance).trim().toLowerCase();
+      if (!validClearances.has(c)) {
+        emitErr(
+          'INVALID_FLAG_VALUE',
+          `Invalid --clearance value "${String(flags.clearance)}". Expected public, known-to-related, hidden, or author-only.`,
+        );
+        return;
+      }
+      observerClearance = c;
+    }
+
+    const maxDepthParsed = parsePositiveIntFlagStrict('max-depth', flags['max-depth']);
+    if (maxDepthParsed && !maxDepthParsed.ok) {
+      emitErr(maxDepthParsed.errorCode, maxDepthParsed.error);
+      return;
+    }
+    const maxNodesParsed = parsePositiveIntFlagStrict('max-nodes', flags['max-nodes']);
+    if (maxNodesParsed && !maxNodesParsed.ok) {
+      emitErr(maxNodesParsed.errorCode, maxNodesParsed.error);
+      return;
+    }
+
+    const hasCartridge = typeof flags['cartridge-dir'] === 'string' && flags['cartridge-dir'].trim().length > 0;
+    const hasShelf = typeof flags['shelf-dir'] === 'string' && flags['shelf-dir'].trim().length > 0;
+    const hasVaultPath = typeof flags['vault-path'] === 'string' && flags['vault-path'].trim().length > 0;
+    const hasDataDir = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim().length > 0;
+    const inputCount = (hasCartridge ? 1 : 0) + (hasShelf ? 1 : 0) + (hasVaultPath ? 1 : 0) + (hasDataDir ? 1 : 0);
+    if (inputCount === 0) {
+      emitErr(
+        'MISSING_INPUT',
+        'Usage: odin-cli export --format <mmd|opml> (--cartridge-dir <dir> | --shelf-dir <dir> | --vault-path <file> | --data-dir <dir> [--workspace <id>]) [--role external|creator] [--clearance <level>] [--max-depth N] [--max-nodes N] [--no-seams] [--title <text>] [--out <file>]',
+      );
+      return;
+    }
+    if (inputCount > 1) {
+      emitErr(
+        'INVALID_FLAG_VALUE',
+        'Specify exactly one input source: --cartridge-dir, --shelf-dir, --vault-path, or --data-dir.',
+      );
+      return;
+    }
+
+    const {
+      buildExportTreeFromCartridgeStackTree,
+      buildExportTreeFromVault,
+      exportYggdrasilMermaid,
+      exportYggdrasilOpml,
+    } = await import('../packages/mcp/dist/index.js');
+
+    let exportTree;
+    try {
+      if (hasCartridge) {
+        const cartDir = path.resolve(String(flags['cartridge-dir']).trim());
+        if (!fs.existsSync(cartDir) || !fs.statSync(cartDir).isDirectory()) {
+          emitErr('INPUT_NOT_FOUND', `Cartridge directory does not exist: ${cartDir}`);
+          return;
+        }
+        const stackTree = loadCartridgeStackTree(cartDir);
+        exportTree = buildExportTreeFromCartridgeStackTree(stackTree);
+      } else if (hasShelf) {
+        const shelfDir = path.resolve(String(flags['shelf-dir']).trim());
+        if (!fs.existsSync(shelfDir) || !fs.statSync(shelfDir).isDirectory()) {
+          emitErr('INPUT_NOT_FOUND', `Shelf directory does not exist: ${shelfDir}`);
+          return;
+        }
+        const entries = fs
+          .readdirSync(shelfDir, { withFileTypes: true })
+          .filter((e) => e.isDirectory())
+          .map((e) => e.name)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const children = [];
+        for (const name of entries) {
+          const subDir = path.join(shelfDir, name);
+          if (!fs.existsSync(path.join(subDir, CARTRIDGE_STACK_MANIFEST_FILENAME))) continue;
+          const stackTree = loadCartridgeStackTree(subDir);
+          children.push(buildExportTreeFromCartridgeStackTree(stackTree));
+        }
+        children.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const shelfLabel = path.basename(shelfDir) || 'shelf';
+        exportTree = {
+          id: `shelf:${shelfLabel}`,
+          kind: 'shelf',
+          label: shelfLabel,
+          parentContainerId: null,
+          childIds: children.map((c) => c.id),
+          boundary: {
+            state: 'open',
+            epistemicPermMilli: 1000,
+            causalPermMilli: 1000,
+            kineticPermMilli: 1000,
+            physicalPermMilli: 1000,
+            clearance: 'public',
+          },
+          children,
+        };
+      } else {
+        const workspaceId = String(flags.workspace ?? 'default').trim() || 'default';
+        const vaultPath = hasVaultPath
+          ? path.resolve(String(flags['vault-path']).trim())
+          : resolveWorkspacePaths(path.resolve(String(flags['data-dir']).trim()), workspaceId).vaultPath;
+        if (!fs.existsSync(vaultPath) || !fs.statSync(vaultPath).isFile()) {
+          emitErr('INPUT_NOT_FOUND', `Vault file does not exist: ${vaultPath}`);
+          return;
+        }
+        const vault = loadWorldVaultFromDisk(vaultPath);
+        if (!vault) {
+          emitErr('INPUT_NOT_FOUND', `Unable to load vault file: ${vaultPath}`);
+          return;
+        }
+        exportTree = buildExportTreeFromVault({
+          cards: vault.cards ?? [],
+          workspaceId,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ShelfL0Error) {
+        emitErr(err.code, err.message, {
+          indexPath: err.indexPath,
+          remediation: err.remediation,
+        });
+        return;
+      }
+      throw err;
+    }
+
+    const exportOpts = {
+      role,
+      ...(observerClearance ? { observerClearance } : {}),
+      ...(maxDepthParsed ? { maxDepth: maxDepthParsed.value } : {}),
+      ...(maxNodesParsed ? { maxNodes: maxNodesParsed.value } : {}),
+      ...(flags['no-seams'] === '1' ? { includeSeams: false } : {}),
+      ...(typeof flags.title === 'string' && flags.title.trim() ? { title: flags.title.trim() } : {}),
+    };
+    const rendered =
+      format === 'mmd'
+        ? exportYggdrasilMermaid(exportTree, exportOpts)
+        : exportYggdrasilOpml(exportTree, exportOpts);
+
+    if (typeof flags.out === 'string' && flags.out.trim()) {
+      const outPath = path.resolve(flags.out.trim());
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const tmpPath = `${outPath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpPath, rendered, 'utf8');
+      fs.renameSync(tmpPath, outPath);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            format,
+            outPath,
+            bytes: Buffer.byteLength(rendered, 'utf8'),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      process.stdout.write(rendered);
+    }
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}. Expected one of: doctor, trace, snapshot, diff, status, ast-ear, index-repo, seams, cartridge, export, demo, luck-meter`);
   process.exitCode = 1;
 }
 
