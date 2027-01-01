@@ -1648,7 +1648,6 @@ export function extractSingleFileWithVor(options: {
       state: 'open',
       ...defaultPermsForBoundaryState('open'),
       clearance: 'public',
-      summaryDigest: modSummaryText.slice(0, 220),
     },
     version: 1,
   });
@@ -1690,7 +1689,7 @@ export function extractSingleFileWithVor(options: {
         ...(boxTag ? [boxTag] : []),
       ],
       parentPlaceNuid: fileNuid,
-      content: `${sym.kind} ${sym.name} at ${sym.span}${sym.docSummary ? `\nDoc: ${sym.docSummary}` : ''}`,
+      content: '',
       fields: {
         file_path: relPath,
         symbol_name: sym.name,
@@ -1712,7 +1711,6 @@ export function extractSingleFileWithVor(options: {
         state: 'open',
         ...defaultPermsForBoundaryState('open'),
         clearance: 'public',
-        summaryDigest: symSummaryText.slice(0, 220),
       },
       version: 1,
     });
@@ -2737,7 +2735,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
           state: 'open' as const,
           ...defaultPermsForBoundaryState('open'),
           clearance: 'public' as const,
-          summaryDigest: modSummaryText.slice(0, 220),
         };
 
     const modTags = [
@@ -2845,16 +2842,7 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
       const callsPreview = callsPreviewRaw.slice(0, 120);
       const callsTotalCount = !sealed ? sym.calls.length : 0;
       const callsPreviewTruncated = !sealed && (sym.calls.length > 6 || callsPreviewRaw.length > 120);
-      const symContentLines = sealed
-        ? ['Sealed symbol.']
-        : [
-            `${sym.kind} ${sym.name} at ${sym.span}`,
-            ...(sym.signature ? [`Signature: ${sym.signature}`] : []),
-            ...(sym.docSummary ? [`Summary: ${sym.docSummary}`] : []),
-            ...(sym.membersPreview ? [`Members: ${sym.membersPreview}`] : []),
-            ...(callsPreview ? [`Calls: ${callsPreview}`] : []),
-            ...(sym.constTableSummary ? [`Entries: ${sym.constTableSummary}`] : []),
-          ];
+      const symContentLines = sealed ? ['Sealed symbol.'] : [];
       const symSummaryText = sealed
         ? 'Sealed symbol'
         : sym.docSummary
@@ -2920,7 +2908,6 @@ export function indexRepositoryWithVor(options: VorIndexOptions): VorIndexResult
               state: 'open',
               ...defaultPermsForBoundaryState('open'),
               clearance: 'public',
-              summaryDigest: symSummaryText.slice(0, 220),
             },
         version: 1,
       });

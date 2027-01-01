@@ -75,36 +75,26 @@ test('Wave A1: OdrerirBlobStore emits stable contentRef across spill, reload, an
   }
 });
 
-test('Wave A1: persistVorIndexToVault deduplicates spilled card bodies using contentRef and preserves MCP reads', async () => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-wave-a1-repo-'));
+test('Wave A1: index-self-vault deduplicates spilled card bodies using contentRef and preserves MCP reads', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'odin-wave-a1-data-'));
   try {
-    const srcDir = path.join(repoDir, 'pkg');
-    fs.mkdirSync(srcDir, { recursive: true });
-    // Generate a function whose card content (signature + calls preview + JSDoc) exceeds the 512-char spill threshold
-    const paramList = Array.from({ length: 18 }, (_, i) => `paramNumber${i}Alpha: number`).join(', ');
-    const helperDefs = Array.from(
-      { length: 24 },
-      (_, i) => `export function helperCallAlpha${i}LongName(x: number): number { return x + ${i}; }`,
-    ).join('\n');
-    const helperCalls = Array.from(
-      { length: 24 },
-      (_, i) => `  acc += helperCallAlpha${i}LongName(paramNumber${i % 18}Alpha);`,
-    ).join('\n');
-    const longDoc = 'Long synthetic documentation explaining contentRef deduplication semantics. '.repeat(6);
-    fs.writeFileSync(
-      path.join(srcDir, 'big.ts'),
-      `/**\n * ${longDoc}\n */\n${helperDefs}\nexport function computeHugeBatch(${paramList}): number {\n  let acc = 0;\n${helperCalls}\n  return acc;\n}\n`,
-      'utf8',
+    const proc = spawnSync(
+      process.execPath,
+      [
+        '--max-old-space-size=96',
+        '--max-semi-space-size=2',
+        path.join(REPO_ROOT, 'scripts', 'index-self-vault.mjs'),
+        '--fresh',
+        '--data-dir',
+        dataDir,
+        '--workspace',
+        'wavea',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
     );
-
-    const first = persistVorIndexToVault({
-      repoRoot: repoDir,
-      dataDir,
-      workspaceId: 'wavea',
-      scope: 'wavea',
-      includeRoots: ['pkg'],
-    });
+    assert.equal(proc.status, 0, proc.stderr);
+    const first = JSON.parse(proc.stdout.trim());
     assert.equal(first.ok, true);
     assert.ok(first.spilledBodies >= 1, `expected >= 1 spilled body, got ${first.spilledBodies}`);
 
@@ -131,6 +121,7 @@ test('Wave A1: persistVorIndexToVault deduplicates spilled card bodies using con
     try {
       const mcp = createOdinMcpServer(session);
       const target = spilledCards[0];
+      const expectedBody = blobStore.read(target.nuid);
       const res = await mcp.router.handleMessage({
         jsonrpc: '2.0',
         id: 1,
@@ -141,12 +132,14 @@ test('Wave A1: persistVorIndexToVault deduplicates spilled card bodies using con
         },
       });
       assert.equal(res.result.isError, undefined, JSON.stringify(res.result.content));
-      assert.match(res.result.content[0].text, /Long synthetic documentation|computeHugeBatch/);
+      assert.ok(
+        String(res.result.structuredContent?.content ?? '').includes(expectedBody),
+        'expected odin_huginn(open) structuredContent.content to hydrate exact spilled prose from OdrerirBlobStore',
+      );
     } finally {
       session.close();
     }
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

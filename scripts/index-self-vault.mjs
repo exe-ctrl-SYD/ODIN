@@ -228,12 +228,11 @@ function slugToken(raw) {
   );
 }
 
-function openBoundary(summaryDigest) {
+function openBoundary() {
   return {
     state: 'open',
     ...defaultPermsForBoundaryState('open'),
     clearance: 'public',
-    summaryDigest: String(summaryDigest ?? '').slice(0, 220),
   };
 }
 

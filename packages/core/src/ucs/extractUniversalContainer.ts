@@ -635,6 +635,8 @@ export function extractCognitiveNode(
 
   const facts: Record<string, string | number | boolean | null> = {};
   for (const [k, v] of Object.entries(fields)) {
+    // Explicit `<sig>_x_*` extension keys belong strictly to `facets.components['core.Custom']`.
+    if (/^[a-z]{3}_x_/i.test(k)) continue;
     if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
       facts[k] = v;
     } else if (v === null) {
@@ -774,7 +776,14 @@ export function extractCognitiveNode(
   let boundaryPerms = defaultPermsForBoundaryState('open');
   let clearance: FieldVisibility = 'public';
   let shadowGated = sig === 'SEX';
-  let summaryDigest = `${title} (${sig})`;
+  const fieldSummary =
+    typeof fields.summary === 'string' && fields.summary.trim()
+      ? fields.summary.trim().slice(0, 220)
+      : '';
+  let summaryDigest =
+    fieldSummary && card.boundary?.state !== 'sealed' && card.boundary?.state !== 'isolated'
+      ? fieldSummary
+      : `${title} (${sig})`;
 
   if (card.boundary) {
     boundaryState = card.boundary.state;
@@ -1027,7 +1036,11 @@ export function extractCognitiveNode(
       fieldMeta: card.fieldMeta,
       components: card.components,
     },
-    { playEnabled: options.playEnabled, shadowEnabled: options.shadowEnabled },
+    {
+      playEnabled: options.playEnabled,
+      shadowEnabled: options.shadowEnabled,
+      ownedFactKeys: new Set(Object.keys(facts)),
+    },
   );
   const activeCompIds = new Set(derivedComps.componentIds);
   for (const tr of bundle?.traits ?? []) {
